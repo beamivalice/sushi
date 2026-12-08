@@ -1015,11 +1015,11 @@ pub const ENGRAM_PACK_SOURCE =
     \\  const int c0 = b * TG * 4 + int(t) * 4;
     \\  const int n = b < blocks ? 4 : metal::clamp(extra - int(t) * 4, 0, 4);
     \\  if (n == 4 && (D & 3) == 0) {
-    \\    const metal::vec<OT, 4> xv = *(const device metal::vec<OT, 4>*)(x + xo + c0);
-    \\    const metal::vec<KT, 4> kv4 = *(const device metal::vec<KT, 4>*)(kv + ko + c0);
-    \\    const float4 qv = *(const device float4*)(qk + size_t(j) * D + c0);
+    \\    const metal::vec<OT, 4> xv = dsv41_ld4(x + xo + c0);
+    \\    const metal::vec<KT, 4> kv4 = dsv41_ld4(kv + ko + c0);
+    \\    const float4 qv = dsv41_ld4(qk + size_t(j) * D + c0);
     \\    if (j == 0) {
-    \\      *(device metal::vec<KT, 4>*)(out + po + c0) = *(const device metal::vec<KT, 4>*)(kv + vo + c0);
+    \\      *(device metal::vec<KT, 4>*)(out + po + c0) = dsv41_ld4(kv + vo + c0);
     \\    }
     \\    #pragma clang loop unroll(full)
     \\    for (int i = 0; i < 4; ++i) {
@@ -1102,12 +1102,12 @@ pub const ENGRAM_PACK_ABL_SOURCE =
     \\  const int c0 = b * TG * 4 + int(t) * 4;
     \\  const int n = b < blocks ? 4 : metal::clamp(extra - int(t) * 4, 0, 4);
     \\  if (n == 4 && (D & 3) == 0) {
-    \\    const metal::vec<OT, 4> xv = *(const device metal::vec<OT, 4>*)(x + xo + c0);
-    \\    const metal::vec<KT, 4> kv4 = *(const device metal::vec<KT, 4>*)(kv + ko + c0);
-    \\    const float4 qv = *(const device float4*)(qk + size_t(j) * D + c0);
+    \\    const metal::vec<OT, 4> xv = dsv41_ld4(x + xo + c0);
+    \\    const metal::vec<KT, 4> kv4 = dsv41_ld4(kv + ko + c0);
+    \\    const float4 qv = dsv41_ld4(qk + size_t(j) * D + c0);
     \\    if (j == 0) {
-    \\      const metal::vec<KT, 4> vv4 = *(const device metal::vec<KT, 4>*)(kv + vo + c0);
-    \\      const float4 dv4 = *(const device float4*)(dir + c0);
+    \\      const metal::vec<KT, 4> vv4 = dsv41_ld4(kv + vo + c0);
+    \\      const float4 dv4 = dsv41_ld4(dir + c0);
     \\      *(device metal::vec<KT, 4>*)(out + po + c0) = vv4;
     \\      #pragma clang loop unroll(full)
     \\      for (int i = 0; i < 4; ++i) sv = float(vv4[i]) * dv4[i] + sv;
@@ -1195,20 +1195,20 @@ pub const ENGRAM_APPLY_PACKED_SOURCE =
     \\const size_t po = size_t(l) * size_t(P_COLS);
     \\const int n = metal::min(4, D - c0);
     \\if (n == 4 && (D & 3) == 0) {
-    \\  const metal::vec<KT, 4> vv = *(const device metal::vec<KT, 4>*)(packed + po + c0);
+    \\  const metal::vec<KT, 4> vv = dsv41_ld4(packed + po + c0);
     \\  float vf[4];
     \\  #pragma clang loop unroll(full)
     \\  for (int i = 0; i < 4; ++i) vf[i] = float(vv[i]);
     \\  for (int j = 0; j < HC; ++j) {
     \\    float g;
     \\    if constexpr (sizeof(KT) == 2) {
-    \\      const device ushort* src = (const device ushort*)(packed + po + D) + size_t(j) * 2u;
-    \\      g = as_type<float>(uint(src[0]) | (uint(src[1]) << 16u));
+    \\      const size_t go = size_t(j) * 2u;
+    \\      g = as_type<float>(uint(dsv41_ld_u16_at(packed + po + D, go)) | (uint(dsv41_ld_u16_at(packed + po + D, go + 1u)) << 16u));
     \\    } else {
     \\      g = float(packed[po + D + j]);
     \\    }
     \\    const size_t xo = (size_t(l) * HC + j) * D + c0;
-    \\    const metal::vec<OT, 4> xv = *(const device metal::vec<OT, 4>*)(x + xo);
+    \\    const metal::vec<OT, 4> xv = dsv41_ld4(x + xo);
     \\    metal::vec<OT, 4> ov;
     \\    #pragma clang loop unroll(full)
     \\    for (int i = 0; i < 4; ++i) ov[i] = OT(float(xv[i]) + g * vf[i]);
@@ -1218,8 +1218,8 @@ pub const ENGRAM_APPLY_PACKED_SOURCE =
     \\  for (int j = 0; j < HC; ++j) {
     \\    float g;
     \\    if constexpr (sizeof(KT) == 2) {
-    \\      const device ushort* src = (const device ushort*)(packed + po + D) + size_t(j) * 2u;
-    \\      g = as_type<float>(uint(src[0]) | (uint(src[1]) << 16u));
+    \\      const size_t go = size_t(j) * 2u;
+    \\      g = as_type<float>(uint(dsv41_ld_u16_at(packed + po + D, go)) | (uint(dsv41_ld_u16_at(packed + po + D, go + 1u)) << 16u));
     \\    } else {
     \\      g = float(packed[po + D + j]);
     \\    }
@@ -1244,28 +1244,28 @@ pub const ENGRAM_APPLY_PACKED_ABL_SOURCE =
     \\const size_t po = size_t(l) * size_t(P_COLS);
     \\float ds;
     \\if constexpr (sizeof(KT) == 2) {
-    \\  const device ushort* dsrc = (const device ushort*)(packed + po + D) + size_t(HC) * 2u;
-    \\  ds = as_type<float>(uint(dsrc[0]) | (uint(dsrc[1]) << 16u));
+    \\  const size_t doff = size_t(HC) * 2u;
+    \\  ds = as_type<float>(uint(dsv41_ld_u16_at(packed + po + D, doff)) | (uint(dsv41_ld_u16_at(packed + po + D, doff + 1u)) << 16u));
     \\} else {
     \\  ds = float(packed[po + D + HC]);
     \\}
     \\const int n = metal::min(4, D - c0);
     \\if (n == 4 && (D & 3) == 0) {
-    \\  const metal::vec<KT, 4> vv = *(const device metal::vec<KT, 4>*)(packed + po + c0);
-    \\  const float4 dv = *(const device float4*)(dir + c0);
+    \\  const metal::vec<KT, 4> vv = dsv41_ld4(packed + po + c0);
+    \\  const float4 dv = dsv41_ld4(dir + c0);
     \\  float vp[4];
     \\  #pragma clang loop unroll(full)
     \\  for (int i = 0; i < 4; ++i) vp[i] = float(vv[i]) - ds * dv[i];
     \\  for (int j = 0; j < HC; ++j) {
     \\    float g;
     \\    if constexpr (sizeof(KT) == 2) {
-    \\      const device ushort* src = (const device ushort*)(packed + po + D) + size_t(j) * 2u;
-    \\      g = as_type<float>(uint(src[0]) | (uint(src[1]) << 16u));
+    \\      const size_t go = size_t(j) * 2u;
+    \\      g = as_type<float>(uint(dsv41_ld_u16_at(packed + po + D, go)) | (uint(dsv41_ld_u16_at(packed + po + D, go + 1u)) << 16u));
     \\    } else {
     \\      g = float(packed[po + D + j]);
     \\    }
     \\    const size_t xo = (size_t(l) * HC + j) * D + c0;
-    \\    const metal::vec<OT, 4> xv = *(const device metal::vec<OT, 4>*)(x + xo);
+    \\    const metal::vec<OT, 4> xv = dsv41_ld4(x + xo);
     \\    metal::vec<OT, 4> ov;
     \\    #pragma clang loop unroll(full)
     \\    for (int i = 0; i < 4; ++i) ov[i] = OT(float(xv[i]) + g * vp[i]);
@@ -1275,8 +1275,8 @@ pub const ENGRAM_APPLY_PACKED_ABL_SOURCE =
     \\  for (int j = 0; j < HC; ++j) {
     \\    float g;
     \\    if constexpr (sizeof(KT) == 2) {
-    \\      const device ushort* src = (const device ushort*)(packed + po + D) + size_t(j) * 2u;
-    \\      g = as_type<float>(uint(src[0]) | (uint(src[1]) << 16u));
+    \\      const size_t go = size_t(j) * 2u;
+    \\      g = as_type<float>(uint(dsv41_ld_u16_at(packed + po + D, go)) | (uint(dsv41_ld_u16_at(packed + po + D, go + 1u)) << 16u));
     \\    } else {
     \\      g = float(packed[po + D + j]);
     \\    }
@@ -1289,10 +1289,10 @@ pub const ENGRAM_APPLY_PACKED_ABL_SOURCE =
     \\}
 ;
 
-var engram_pack_def = metal_def.Def{ .name = "dsv41_engram_pack", .ins = &.{ "x", "kv", "qk", "cst" }, .outs = &.{"out"}, .source = ENGRAM_PACK_SOURCE };
-var engram_pack_abl_def = metal_def.Def{ .name = "dsv41_engram_pack_abl", .ins = &.{ "x", "kv", "qk", "cst", "dir" }, .outs = &.{"out"}, .source = ENGRAM_PACK_ABL_SOURCE };
-var engram_apply_packed_def = metal_def.Def{ .name = "dsv41_engram_apply_packed", .ins = &.{ "x", "packed" }, .outs = &.{"out"}, .source = ENGRAM_APPLY_PACKED_SOURCE };
-var engram_apply_packed_abl_def = metal_def.Def{ .name = "dsv41_engram_apply_packed_abl", .ins = &.{ "x", "packed", "dir" }, .outs = &.{"out"}, .source = ENGRAM_APPLY_PACKED_ABL_SOURCE };
+var engram_pack_def = metal_def.Def{ .name = "dsv41_engram_pack", .ins = &.{ "x", "kv", "qk", "cst" }, .outs = &.{"out"}, .source = ENGRAM_PACK_SOURCE, .header = kernels.VEC_LOAD_HEADER };
+var engram_pack_abl_def = metal_def.Def{ .name = "dsv41_engram_pack_abl", .ins = &.{ "x", "kv", "qk", "cst", "dir" }, .outs = &.{"out"}, .source = ENGRAM_PACK_ABL_SOURCE, .header = kernels.VEC_LOAD_HEADER };
+var engram_apply_packed_def = metal_def.Def{ .name = "dsv41_engram_apply_packed", .ins = &.{ "x", "packed" }, .outs = &.{"out"}, .source = ENGRAM_APPLY_PACKED_SOURCE, .header = kernels.VEC_LOAD_HEADER };
+var engram_apply_packed_abl_def = metal_def.Def{ .name = "dsv41_engram_apply_packed_abl", .ins = &.{ "x", "packed", "dir" }, .outs = &.{"out"}, .source = ENGRAM_APPLY_PACKED_ABL_SOURCE, .header = kernels.VEC_LOAD_HEADER };
 
 fn engramRowReduceThreads(n: usize) usize {
     if (n <= 64) return 1;

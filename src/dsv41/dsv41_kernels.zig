@@ -365,6 +365,10 @@ pub const VEC_LOAD_HEADER: [:0]const u8 =
     \\template <typename V> inline metal::vec<V, 4> dsv41_ld4(const constant V* p) { return *(const constant metal::vec<V, 4>*)p; }
     \\template <typename V> inline metal::vec<V, 8> dsv41_ld8(const device V* p) { return *(const device metal::vec<V, 8>*)p; }
     \\template <typename V> inline metal::vec<V, 8> dsv41_ld8(const constant V* p) { return *(const constant metal::vec<V, 8>*)p; }
+    \\template <typename V> inline uint4 dsv41_ld_u4(const device V* p) { return *(const device uint4*)p; }
+    \\template <typename V> inline uint4 dsv41_ld_u4(const constant V* p) { return *(const constant uint4*)p; }
+    \\template <typename V> inline ushort dsv41_ld_u16_at(const device V* p, size_t i) { return ((const device ushort*)p)[i]; }
+    \\template <typename V> inline ushort dsv41_ld_u16_at(const constant V* p, size_t i) { return ((const constant ushort*)p)[i]; }
     \\inline ushort dsv41_ld_u16(const device uchar* p) { return *(const device ushort*)p; }
     \\inline ushort dsv41_ld_u16(const constant uchar* p) { return *(const constant ushort*)p; }
     \\inline uint dsv41_ld_u32(const device uchar* p) { return *(const device uint*)p; }
@@ -489,7 +493,7 @@ pub const GATE_LOGITS_NAX_SOURCE: [:0]const u8 =
     \\    const int r = row_l + rr * 16;
     \\    const int gr = l0 + r;
     \\    if (gr < L && col_ok) {
-    \\      *(threadgroup uint4*)(tg.ab.a + r * BK + col_v) = *(const device uint4*)(x + size_t(gr) * D + gc);
+    \\      *(threadgroup uint4*)(tg.ab.a + r * BK + col_v) = dsv41_ld_u4(x + size_t(gr) * D + gc);
     \\    } else if (gr < L && gc < D) {
     \\      for (int i = 0; i < 8; ++i) tg.ab.a[r * BK + col_v + i] = (gc + i < D) ? x[size_t(gr) * D + gc + i] : bfloat(0.0f);
     \\    } else {
@@ -497,7 +501,7 @@ pub const GATE_LOGITS_NAX_SOURCE: [:0]const u8 =
     \\    }
     \\    const int ge = e0 + r;
     \\    if (ge < E && col_ok) {
-    \\      *(threadgroup uint4*)(tg.ab.b + r * BK + col_v) = *(const device uint4*)(w + size_t(ge) * D + gc);
+    \\      *(threadgroup uint4*)(tg.ab.b + r * BK + col_v) = dsv41_ld_u4(w + size_t(ge) * D + gc);
     \\    } else if (ge < E && gc < D) {
     \\      for (int i = 0; i < 8; ++i) tg.ab.b[r * BK + col_v + i] = (gc + i < D) ? w[size_t(ge) * D + gc + i] : bfloat(0.0f);
     \\    } else {
@@ -517,7 +521,7 @@ pub const GATE_LOGITS_NAX_SOURCE: [:0]const u8 =
     \\}
 ;
 
-var gate_logits_nax_def = Def{ .name = "dsv41_gate_logits_nax", .ins = &.{ "x", "w" }, .outs = &.{"logits"}, .source = GATE_LOGITS_NAX_SOURCE, .header = metal_def.NAX_HEADER };
+var gate_logits_nax_def = Def{ .name = "dsv41_gate_logits_nax", .ins = &.{ "x", "w" }, .outs = &.{"logits"}, .source = GATE_LOGITS_NAX_SOURCE, .header = metal_def.NAX_HEADER ++ "\n" ++ VEC_LOAD_HEADER };
 
 /// Test seam for the NAX wide router logits kernel (`null` = ON).
 pub var gate_nax_override: ?bool = null;
@@ -895,8 +899,8 @@ var rope_kv_def = Def{ .name = "dsv41_rope_kv", .ins = &.{ "qx", "kx", "w", "fre
 var rope_tail_def = Def{ .name = "dsv41_rope_tail", .ins = &.{ "x", "freqs", "pos" }, .outs = &.{"out"}, .source = ROPE_TAIL_SOURCE, .header = qat_mod.QAT_HEADER };
 var kv_row_def = Def{ .name = "dsv41_kv_row", .ins = &.{ "x", "w", "freqs", "pos", "eps" }, .outs = &.{"out"}, .source = KV_ROW_SOURCE, .header = qat_mod.QAT_HEADER };
 
-var rope_tail_v4_def = Def{ .name = "dsv41_rope_tail_v4", .ins = &.{ "x", "freqs", "pos" }, .outs = &.{"out"}, .source = ROPE_TAIL_V4_SOURCE, .header = qat_mod.QAT_HEADER };
-var compress_pool_rms_def = Def{ .name = "dsv41_compress_pool_rms", .ins = &.{ "kv", "gate", "w", "eps" }, .outs = &.{"out"}, .source = COMPRESS_POOL_RMS_SOURCE };
+var rope_tail_v4_def = Def{ .name = "dsv41_rope_tail_v4", .ins = &.{ "x", "freqs", "pos" }, .outs = &.{"out"}, .source = ROPE_TAIL_V4_SOURCE, .header = qat_mod.QAT_HEADER ++ "\n" ++ VEC_LOAD_HEADER };
+var compress_pool_rms_def = Def{ .name = "dsv41_compress_pool_rms", .ins = &.{ "kv", "gate", "w", "eps" }, .outs = &.{"out"}, .source = COMPRESS_POOL_RMS_SOURCE, .header = VEC_LOAD_HEADER };
 
 /// Vectorized 4-element-per-thread `ropeTail` (`D % 4 == 0`, `RD % 2 == 0`, `n % 4 == 0`).
 pub const ROPE_TAIL_V4_SOURCE =
@@ -914,7 +918,7 @@ pub const ROPE_TAIL_V4_SOURCE =
     \\}
     \\const int c = int(i % size_t(D)), row = int(i / size_t(ROW));
     \\const int head = D - RD;
-    \\const metal::vec<T, 4> xv = *(const device metal::vec<T, 4>*)(x + i);
+    \\const metal::vec<T, 4> xv = dsv41_ld4(x + i);
     \\float r[4] = { float(xv[0]), float(xv[1]), float(xv[2]), float(xv[3]) };
     \\if (c + 2 >= head) {
     \\  const float pos_r = float(pos[row]);
@@ -959,13 +963,13 @@ pub const COMPRESS_POOL_RMS_SOURCE =
     \\  const int d = d_base + c * 4;
     \\  float4 mx = float4(-INFINITY);
     \\  for (int r = 0; r < R; ++r) {
-    \\    const float4 gv = *(const device float4*)(gate + size_t(g * R + r) * D + d);
+    \\    const float4 gv = dsv41_ld4(gate + size_t(g * R + r) * D + d);
     \\    mx = metal::max(mx, gv);
     \\  }
     \\  float4 se = float4(0.0f), num = float4(0.0f);
     \\  for (int r = 0; r < R; ++r) {
-    \\    const float4 gv = *(const device float4*)(gate + size_t(g * R + r) * D + d);
-    \\    const float4 kvv = *(const device float4*)(kv + size_t(g * R + r) * D + d);
+    \\    const float4 gv = dsv41_ld4(gate + size_t(g * R + r) * D + d);
+    \\    const float4 kvv = dsv41_ld4(kv + size_t(g * R + r) * D + d);
     \\    const float4 e = metal::exp(gv - mx);
     \\    se += e;
     \\    num += kvv * e;
@@ -984,7 +988,7 @@ pub const COMPRESS_POOL_RMS_SOURCE =
     \\for (int c = 0; c < 2; ++c) {
     \\  if (c * 8 >= V) break;
     \\  const int d = d_base + c * 8;
-    \\  const metal::vec<OT, 8> wv = *(const device metal::vec<OT, 8>*)(w + d);
+    \\  const metal::vec<OT, 8> wv = dsv41_ld8(w + d);
     \\  *(device metal::vec<OT, 8>*)(out + size_t(g) * D + d) = metal::vec<OT, 8>(
     \\    wv[0] * OT(pooled[c * 8 + 0] * inv), wv[1] * OT(pooled[c * 8 + 1] * inv),
     \\    wv[2] * OT(pooled[c * 8 + 2] * inv), wv[3] * OT(pooled[c * 8 + 3] * inv),
@@ -2408,17 +2412,17 @@ pub const DEQUANT_COMP_FP4_SOURCE: [:0]const u8 =
     \\if (gid >= total) return;
     \\const uint row = gid / chunks;
     \\const uint ch = gid % chunks;
-    \\const uint4 pk = *(const device uint4*)(ccodes + size_t(row) * (D / 2) + ch * 16);
+    \\const uint4 pk = dsv41_ld_u4(ccodes + size_t(row) * (D / 2) + ch * 16);
     \\uint sb0, sb1, sb2, sb3;
     \\if (G >= 32) {
     \\  sb0 = uint(cscales[size_t(row) * (D / G) + (ch * 32) / G]);
     \\  sb1 = sb0; sb2 = sb0; sb3 = sb0;
     \\} else if (G == 16) {
-    \\  const ushort sc2 = *(const device ushort*)(cscales + size_t(row) * (D / 16) + ch * 2);
+    \\  const ushort sc2 = dsv41_ld_u16(cscales + size_t(row) * (D / 16) + ch * 2);
     \\  sb0 = sc2 & 255u; sb1 = sb0;
     \\  sb2 = sc2 >> 8; sb3 = sb2;
     \\} else {
-    \\  const uint sc4 = *(const device uint*)(cscales + size_t(row) * (D / 8) + ch * 4);
+    \\  const uint sc4 = dsv41_ld_u32(cscales + size_t(row) * (D / 8) + ch * 4);
     \\  sb0 = sc4 & 255u; sb1 = (sc4 >> 8) & 255u; sb2 = (sc4 >> 16) & 255u; sb3 = sc4 >> 24;
     \\}
     \\auto dec8 = [&](uint w, uint sb) -> metal::vec<T, 8> {
@@ -2445,7 +2449,7 @@ pub const DEQUANT_COMP_FP4_SOURCE: [:0]const u8 =
     \\dst[3] = dec8(pk.w, sb3);
 ;
 
-var dequant_comp_fp4_def = Def{ .name = "dsv41_dequant_comp_fp4", .ins = &.{ "ccodes", "cscales" }, .outs = &.{"out"}, .source = DEQUANT_COMP_FP4_SOURCE, .header = ATTN_NAX_FP4_PACK_HEADER };
+var dequant_comp_fp4_def = Def{ .name = "dsv41_dequant_comp_fp4", .ins = &.{ "ccodes", "cscales" }, .outs = &.{"out"}, .source = DEQUANT_COMP_FP4_SOURCE, .header = ATTN_NAX_FP4_PACK_HEADER ++ "\n" ++ VEC_LOAD_HEADER };
 
 /// Fast NAX prefill attention (`HB = 16`, `KT = 32`, `NSG = 8`, `grid.x = H / 16`):
 /// - True `KT = 32` (`matmul2d(16, 32, 32)` QK) halves threadgroup barriers (40 vs 80 at `W=128, K=512`), holds
@@ -3323,7 +3327,7 @@ pub fn attnQtileOn() bool {
 
 /// Maximum compressed-KV row count hoisted into one coalesced `dequantCompFp4` BF16 table per layer (`131072` rows =
 /// 128 MiB at D=512). Tests override via `hoist_fp4_max_nc_override` (`0` forces inline FP4 decode).
-pub const default_hoist_fp4_max_nc: usize = 131072;
+pub const default_hoist_fp4_max_nc: usize = @intCast(@import("dsv41_config.zig").default_hoist_fp4_max_nc);
 pub var hoist_fp4_max_nc_override: ?usize = null;
 
 pub fn hoistFp4MaxNc() usize {
@@ -6225,19 +6229,19 @@ fn hcMixCollapseNaxSource(comptime expand: bool) [:0]const u8 {
     \\const bool va = rl_a < L, vb = rl_b < L;
     \\const int ra = metal::min(rl_a, L - 1);
     \\const int rb = metal::min(rl_b, L - 1);
-    \\const float4 pra = *(const device float4*)(cpre + size_t(ra) * 4);
-    \\const float4 prb = *(const device float4*)(cpre + size_t(rb) * 4);
+    \\const float4 pra = dsv41_ld4(cpre + size_t(ra) * 4);
+    \\const float4 prb = dsv41_ld4(cpre + size_t(rb) * 4);
     ++ "\n" ++ (if (expand)
-        \\const float4 poa = *(const device float4*)(spost + size_t(ra) * 4);
-        \\const float4 pob = *(const device float4*)(spost + size_t(rb) * 4);
-        \\const float4 c0a = *(const device float4*)(scomb + size_t(ra) * 16 + 0);
-        \\const float4 c1a = *(const device float4*)(scomb + size_t(ra) * 16 + 4);
-        \\const float4 c2a = *(const device float4*)(scomb + size_t(ra) * 16 + 8);
-        \\const float4 c3a = *(const device float4*)(scomb + size_t(ra) * 16 + 12);
-        \\const float4 c0b = *(const device float4*)(scomb + size_t(rb) * 16 + 0);
-        \\const float4 c1b = *(const device float4*)(scomb + size_t(rb) * 16 + 4);
-        \\const float4 c2b = *(const device float4*)(scomb + size_t(rb) * 16 + 8);
-        \\const float4 c3b = *(const device float4*)(scomb + size_t(rb) * 16 + 12);
+        \\const float4 poa = dsv41_ld4(spost + size_t(ra) * 4);
+        \\const float4 pob = dsv41_ld4(spost + size_t(rb) * 4);
+        \\const float4 c0a = dsv41_ld4(scomb + size_t(ra) * 16 + 0);
+        \\const float4 c1a = dsv41_ld4(scomb + size_t(ra) * 16 + 4);
+        \\const float4 c2a = dsv41_ld4(scomb + size_t(ra) * 16 + 8);
+        \\const float4 c3a = dsv41_ld4(scomb + size_t(ra) * 16 + 12);
+        \\const float4 c0b = dsv41_ld4(scomb + size_t(rb) * 16 + 0);
+        \\const float4 c1b = dsv41_ld4(scomb + size_t(rb) * 16 + 4);
+        \\const float4 c2b = dsv41_ld4(scomb + size_t(rb) * 16 + 8);
+        \\const float4 c3b = dsv41_ld4(scomb + size_t(rb) * 16 + 12);
     else
         "") ++ "\n" ++
         \\float d[16];
@@ -6250,12 +6254,12 @@ fn hcMixCollapseNaxSource(comptime expand: bool) [:0]const u8 {
         \\  metal::vec<bfloat, 4> x1a[4], x1b[4];
         \\  #pragma clang loop unroll(full)
         \\  for (int k = 0; k < 4; ++k) {
-        \\    x1a[k] = *(const device metal::vec<bfloat, 4>*)(x + x_ra + size_t(k) * D + d_off);
-        \\    x1b[k] = *(const device metal::vec<bfloat, 4>*)(x + x_rb + size_t(k) * D + d_off);
+        \\    x1a[k] = dsv41_ld4(x + x_ra + size_t(k) * D + d_off);
+        \\    x1b[k] = dsv41_ld4(x + x_rb + size_t(k) * D + d_off);
         \\  }
     ++ "\n" ++ (if (expand)
-        \\  const metal::vec<bfloat, 4> ya = *(const device metal::vec<bfloat, 4>*)(y + size_t(ra) * D + d_off + col0);
-        \\  const metal::vec<bfloat, 4> yb = *(const device metal::vec<bfloat, 4>*)(y + size_t(rb) * D + d_off + col0);
+        \\  const metal::vec<bfloat, 4> ya = dsv41_ld4(y + size_t(ra) * D + d_off + col0);
+        \\  const metal::vec<bfloat, 4> yb = dsv41_ld4(y + size_t(rb) * D + d_off + col0);
         \\  const float4 fya = float4(float(ya[0]), float(ya[1]), float(ya[2]), float(ya[3]));
         \\  const float4 fyb = float4(float(yb[0]), float(yb[1]), float(yb[2]), float(yb[3]));
         \\  const float4 fxa0 = float4(float(x1a[0][0]), float(x1a[0][1]), float(x1a[0][2]), float(x1a[0][3]));
@@ -6300,8 +6304,8 @@ fn hcMixCollapseNaxSource(comptime expand: bool) [:0]const u8 {
         \\  #pragma clang loop unroll(full)
         \\  for (int k = 0; k < 4; ++k) {
         \\    const bfloat a[8] = { x1a[k][0], x1a[k][1], x1a[k][2], x1a[k][3], x1b[k][0], x1b[k][1], x1b[k][2], x1b[k][3] };
-        \\    const device uint4* fp = (const device uint4*)fnp + (size_t(k) * d_steps + ds) * 128 + lane;
-        \\    const uint4 u0 = fp[0], u1 = fp[32], u2 = fp[64], u3 = fp[96];
+        \\    const size_t fbase = ((size_t(k) * d_steps + ds) * 128 + lane) * 8;
+        \\    const uint4 u0 = dsv41_ld_u4(fnp + fbase), u1 = dsv41_ld_u4(fnp + fbase + 32 * 8), u2 = dsv41_ld_u4(fnp + fbase + 64 * 8), u3 = dsv41_ld_u4(fnp + fbase + 96 * 8);
         \\    const half4 l0v = as_type<half4>(u0.xy), l1v = as_type<half4>(u0.zw);
         \\    const half4 l2v = as_type<half4>(u1.xy), l3v = as_type<half4>(u1.zw);
         \\    const half4 h0v = as_type<half4>(u2.xy), h1v = as_type<half4>(u2.zw);
@@ -6361,11 +6365,11 @@ pub const HC_RMS_SPLIT_SOURCE: [:0]const u8 =
     \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
     \\const int D = h_tmp_shape[1];
     \\const float inv = inv_h[l];
-    \\const device bfloat* hr = h_tmp + size_t(l) * D;
-    \\device bfloat* ho = h_out + size_t(l) * D;
+    \\const size_t h_off = size_t(l) * D;
+    \\device bfloat* ho = h_out + h_off;
     \\for (int d = int(tid) * 8; d < D; d += TG * 8) {
-    \\  const uint4 hq = *(const device uint4*)(hr + d);
-    \\  const uint4 wq = *(const device uint4*)(w + d);
+    \\  const uint4 hq = dsv41_ld_u4(h_tmp + h_off + d);
+    \\  const uint4 wq = dsv41_ld_u4(w + d);
     \\  const uint hw[4] = { hq.x, hq.y, hq.z, hq.w };
     \\  const uint ww[4] = { wq.x, wq.y, wq.z, wq.w };
     \\  uint ow[4];
@@ -6425,6 +6429,7 @@ var hc_rms_split_def = Def{
     .ins = &.{ "z", "h_tmp", "inv_h", "w", "eps" },
     .outs = &.{ "pre", "post", "comb", "h_out" },
     .source = HC_RMS_SPLIT_SOURCE,
+    .header = VEC_LOAD_HEADER,
 };
 
 /// Whether the active metallib provides the fused wide NAX hyper-connection kernels.
@@ -6865,10 +6870,10 @@ pub const ENGRAM_SOURCE =
     \\for (int b = 0; b <= blocks; ++b) {
     \\  const int c0 = b * TG * 4 + int(t) * 4;
     \\  const int n = b < blocks ? 4 : metal::clamp(extra - int(t) * 4, 0, 4);
-    \\  if (n == 4) {
-    \\    const metal::vec<OT, 4> xv = *(const device metal::vec<OT, 4>*)(x + xo + c0);
-    \\    const metal::vec<KElem, 4> kv4 = *(const device metal::vec<KElem, 4>*)(kv + ko + c0);
-    \\    const float4 qv = *(const device float4*)(qk + size_t(j) * D + c0);
+    \\  if (n == 4 && (D & 3) == 0) {
+    \\    const metal::vec<OT, 4> xv = dsv41_ld4(x + xo + c0);
+    \\    const metal::vec<KElem, 4> kv4 = dsv41_ld4(kv + ko + c0);
+    \\    const float4 qv = dsv41_ld4(qk + size_t(j) * D + c0);
     \\    #pragma clang loop unroll(full)
     \\    for (int i = 0; i < 4; ++i) {
     \\      const float hv = float(xv[i]), kk = float(kv4[i]);
@@ -6923,8 +6928,8 @@ pub const ENGRAM_SOURCE =
     \\  for (int b = 0; b <= blocks; ++b) {
     \\    const int c0 = b * TG * 4 + int(t) * 4;
     \\    const int n = b < blocks ? 4 : metal::clamp(extra - int(t) * 4, 0, 4);
-    \\    if (n == 4) {
-    \\      const metal::vec<KElem, 4> vv = *(const device metal::vec<KElem, 4>*)(kv + vo + c0);
+    \\    if (n == 4 && (D & 3) == 0) {
+    \\      const metal::vec<KElem, 4> vv = dsv41_ld4(kv + vo + c0);
     \\      metal::vec<OT, 4> ov;
     \\      #pragma clang loop unroll(full)
     \\      for (int i = 0; i < 4; ++i) ov[i] = OT(h_buf[b * 4 + i] + g * float(vv[i]));
@@ -6964,12 +6969,12 @@ pub const ENGRAM_ABL_SOURCE =
     \\for (int b = 0; b <= blocks; ++b) {
     \\  const int c0 = b * TG * 4 + int(t) * 4;
     \\  const int n = b < blocks ? 4 : metal::clamp(extra - int(t) * 4, 0, 4);
-    \\  if (n == 4) {
-    \\    const metal::vec<OT, 4> xv = *(const device metal::vec<OT, 4>*)(x + xo + c0);
-    \\    const metal::vec<KElem, 4> kv4 = *(const device metal::vec<KElem, 4>*)(kv + ko + c0);
-    \\    const metal::vec<KElem, 4> vv4 = *(const device metal::vec<KElem, 4>*)(kv + vo + c0);
-    \\    const float4 qv = *(const device float4*)(qk + size_t(j) * D + c0);
-    \\    const float4 dv4 = *(const device float4*)(dir + c0);
+    \\  if (n == 4 && (D & 3) == 0) {
+    \\    const metal::vec<OT, 4> xv = dsv41_ld4(x + xo + c0);
+    \\    const metal::vec<KElem, 4> kv4 = dsv41_ld4(kv + ko + c0);
+    \\    const metal::vec<KElem, 4> vv4 = dsv41_ld4(kv + vo + c0);
+    \\    const float4 qv = dsv41_ld4(qk + size_t(j) * D + c0);
+    \\    const float4 dv4 = dsv41_ld4(dir + c0);
     \\    if (cached) { h_buf[b] = xv; v_buf[b] = vv4; d_buf[b] = dv4; }
     \\    #pragma clang loop unroll(full)
     \\    for (int i = 0; i < 4; ++i) {
@@ -7043,8 +7048,8 @@ pub const ENGRAM_ABL_SOURCE =
     \\}
 ;
 
-var engram_def = Def{ .name = "dsv41_engram", .ins = &.{ "x", "kv", "qk", "cst" }, .outs = &.{"out"}, .source = ENGRAM_SOURCE };
-var engram_abl_def = Def{ .name = "dsv41_engram_abl", .ins = &.{ "x", "kv", "qk", "cst", "dir" }, .outs = &.{"out"}, .source = ENGRAM_ABL_SOURCE };
+var engram_def = Def{ .name = "dsv41_engram", .ins = &.{ "x", "kv", "qk", "cst" }, .outs = &.{"out"}, .source = ENGRAM_SOURCE, .header = VEC_LOAD_HEADER };
+var engram_abl_def = Def{ .name = "dsv41_engram_abl", .ins = &.{ "x", "kv", "qk", "cst", "dir" }, .outs = &.{"out"}, .source = ENGRAM_ABL_SOURCE, .header = VEC_LOAD_HEADER };
 
 /// The Engram gate on the stream `x` `[L, hc, D]` from the `wkv` rows `kv` and `qk` `[hc, D]` (f32): the stream plus
 /// the gated shared value, in `x`'s dtype.

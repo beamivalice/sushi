@@ -972,11 +972,11 @@ fn srcHcExpandV4(a: std.mem.Allocator, arg: usize) ![]const u8 {
 
 fn srcEngram(a: std.mem.Allocator, _: usize) ![]const u8 {
     var s = try repExact(a, k.ENGRAM_SOURCE, "using KElem = metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(kv[0])>>>;\n", "");
-    s = try repExact(a, s, "const metal::vec<OT, 4> xv = *(const device metal::vec<OT, 4>*)(x + xo + c0);", "const float4 xv = sushi_fc_ld4(x, xo + c0, OT_DT);");
-    s = try repExact(a, s, "const metal::vec<KElem, 4> kv4 = *(const device metal::vec<KElem, 4>*)(kv + ko + c0);", "const float4 kv4 = sushi_fc_ld4(kv, ko + c0, KT_DT);");
+    s = try repExact(a, s, "const metal::vec<OT, 4> xv = dsv41_ld4(x + xo + c0);", "const float4 xv = sushi_fc_ld4(x, xo + c0, OT_DT);");
+    s = try repExact(a, s, "const metal::vec<KElem, 4> kv4 = dsv41_ld4(kv + ko + c0);", "const float4 kv4 = sushi_fc_ld4(kv, ko + c0, KT_DT);");
     s = try repExact(a, s, "const float hv = float(x[xo + c0 + i]), kk = float(kv[ko + c0 + i]);", "const float hv = sushi_fc_ld(x, xo + c0 + i, OT_DT), kk = sushi_fc_ld(kv, ko + c0 + i, KT_DT);");
     s = try repExact(a, s,
-        \\      const metal::vec<KElem, 4> vv = *(const device metal::vec<KElem, 4>*)(kv + vo + c0);
+        \\      const metal::vec<KElem, 4> vv = dsv41_ld4(kv + vo + c0);
         \\      metal::vec<OT, 4> ov;
         \\      #pragma clang loop unroll(full)
         \\      for (int i = 0; i < 4; ++i) ov[i] = OT(h_buf[b * 4 + i] + g * float(vv[i]));
@@ -1788,7 +1788,7 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "dsv41_rope_tail_v4",
-        .header = qat.QAT_HEADER,
+        .header = qat.QAT_HEADER ++ "\n" ++ k.VEC_LOAD_HEADER,
         .source = k.ROPE_TAIL_V4_SOURCE,
         .inputs = &.{
             .{ .name = "x", .ty = par("T") },
@@ -1808,6 +1808,7 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "dsv41_compress_pool_rms",
+        .header = k.VEC_LOAD_HEADER,
         .source = k.COMPRESS_POOL_RMS_SOURCE,
         .inputs = &.{
             .{ .name = "kv", .ty = fix(.float32) },
@@ -2255,7 +2256,7 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "dsv41_dequant_comp_fp4",
-        .header = if (custom.is_codegen) k.ATTN_NAX_FP4_PACK_HEADER else "",
+        .header = if (custom.is_codegen) k.ATTN_NAX_FP4_PACK_HEADER ++ "\n" ++ k.VEC_LOAD_HEADER else "",
         .source = if (custom.is_codegen) k.DEQUANT_COMP_FP4_SOURCE else "",
         .inputs = &.{
             .{ .name = "ccodes", .ty = .{ .fixed = .uint8 } },
@@ -3103,6 +3104,7 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "dsv41_engram",
+        .header = if (custom.is_codegen) k.VEC_LOAD_HEADER else "",
         .source_fn = custom.codegenFn(srcEngram),
         .inputs = &.{
             .{ .name = "x", .ty = par("OT") },
@@ -3118,6 +3120,7 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "dsv41_engram_abl",
+        .header = if (custom.is_codegen) k.VEC_LOAD_HEADER else "",
         .source = if (custom.is_codegen) k.ENGRAM_ABL_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("OT") },
@@ -3134,6 +3137,7 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "dsv41_engram_pack",
+        .header = if (custom.is_codegen) k.VEC_LOAD_HEADER else "",
         .source = if (custom.is_codegen) moe.ENGRAM_PACK_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("OT") },
@@ -3149,6 +3153,7 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "dsv41_engram_pack_abl",
+        .header = if (custom.is_codegen) k.VEC_LOAD_HEADER else "",
         .source = if (custom.is_codegen) moe.ENGRAM_PACK_ABL_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("OT") },
@@ -3165,6 +3170,7 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "dsv41_engram_apply_packed",
+        .header = if (custom.is_codegen) k.VEC_LOAD_HEADER else "",
         .source = if (custom.is_codegen) moe.ENGRAM_APPLY_PACKED_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("OT") },
@@ -3178,6 +3184,7 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "dsv41_engram_apply_packed_abl",
+        .header = if (custom.is_codegen) k.VEC_LOAD_HEADER else "",
         .source = if (custom.is_codegen) moe.ENGRAM_APPLY_PACKED_ABL_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("OT") },
@@ -3193,7 +3200,7 @@ pub const specs: []const KernelSpec = &.{
     .{
         .name = "dsv41_gate_logits_nax",
         .nax = true,
-        .header = if (custom.is_codegen) metal_def.NAX_HEADER else "",
+        .header = if (custom.is_codegen) metal_def.NAX_HEADER ++ "\n" ++ k.VEC_LOAD_HEADER else "",
         .source = if (custom.is_codegen) k.GATE_LOGITS_NAX_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = fix(.bfloat16) },
@@ -3257,6 +3264,7 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "dsv41_hc_rms_split",
+        .header = if (custom.is_codegen) k.VEC_LOAD_HEADER else "",
         .source = if (custom.is_codegen) k.HC_RMS_SPLIT_SOURCE else "",
         .inputs = &.{
             .{ .name = "z", .ty = fix(.float32) },

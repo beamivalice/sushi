@@ -3561,7 +3561,7 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
         var eng_a: ?EngramFlight = if (sp_eng_a) |sp| try startMicroEngram(m, &mb_a, eng.?, ectx, sp) else null;
         defer if (eng_a) |*f| f.deinit();
 
-        if (eng_a != null) try landPend(m, &mb_b, &pend_b, active);
+        if (eng_a != null or sp_eng_b != null) try landPend(m, &mb_b, &pend_b, active);
         var eng_b: ?EngramFlight = if (sp_eng_b) |sp| try startMicroEngram(m, &mb_b, eng.?, ectx, sp) else null;
         defer if (eng_b) |*f| f.deinit();
         if (eng_a) |*f| try f.land(ectx, &mb_a.x);
@@ -3573,7 +3573,7 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
         defer fa.deinit();
 
         if (!fuse_b) {
-            if (eng_a == null) try landPend(m, &mb_b, &pend_b, active);
+            if (eng_a == null and eng_b == null) try landPend(m, &mb_b, &pend_b, active);
             if (eng_b) |*f| try f.land(ectx, &mb_b.x);
         }
         var fb = if (fuse_b)

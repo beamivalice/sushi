@@ -7478,3 +7478,290 @@ test "exl3 routed GEMM grid order: column tiles fastest only on a narrowing GEMM
     kernels.prefill_fast_override = false;
     try t.expect(!kernels.gemmGridYx(512, 5120, 1093, 32));
 }
+
+test "exl3 dense i8 fast: column slices OT_STRIDE/OT_LO, bf16/f16/f32 outputs, ROW_MAJOR_OUT, non-NAX fallback, and Cooler poison" {
+    try mlx.requireGpu();
+    if (!kernels.gemmNaxAvailable()) return error.SkipZigTest;
+    const t = std.testing;
+    const alloc = t.allocator;
+    const prev_eng = mlx.engine.enabled;
+    const prev_poison = mlx.engine.poison.byte;
+    const prev_dec = kernels.active_decode;
+    const prev_fast = kernels.dense_i8_fast_force;
+    defer {
+        kernels.setDecodeParams(prev_dec);
+        kernels.dense_i8_fast_force = prev_fast;
+        mlx.engine.poison.byte = prev_poison;
+        mlx.engine.enabled = prev_eng;
+    }
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    kernels.setDecodeParams(dec);
+    try dec.requireTable();
+    if (!kernels.int8NaxServes(dec, .{ .n = 48 }, 128)) return error.SkipZigTest;
+
+    // 1. Non-NAX fallback: device.forceMatrix(false) disables denseI8FastServes cleanly.
+    {
+        const no_nax = device.forceMatrix(false);
+        defer no_nax.end();
+        try t.expect(!kernels.denseI8FastServes(mlx.gpuStream()));
+        try t.expect(!kernels.int8PrefillActive());
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x7e57_d180);
+    const rnd = prng.random();
+    mlx.engine.enabled = true;
+    mlx.engine.poison.byte = 0xFF;
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    // 2. Column slice (`OT_STRIDE = 24` -> 384 cols; `OT_LO = 0, 1, 4, 8` including odd `ot_lo = 1`!)
+    //    over odd rows = 1, 17, 31, 32, 33, 65 across bf16/f16/f32 outputs on Cooler engine with 0xFF poison.
+    const in_dim: usize = 256;
+    const full_out: usize = 384;
+    const slice_out: usize = 128;
+    const it = in_dim / 16;
+    const full_ot = full_out / 16;
+    const slice_ot = slice_out / 16;
+    const n: u32 = 48;
+
+    const tr_h = try alloc.alloc(u16, it * full_ot * n);
+    defer alloc.free(tr_h);
+    for (tr_h) |*v| v.* = rnd.int(u16);
+    const trellis = try host_side.made(mlx.mlx_array_new_data(tr_h.ptr, &[_]c_int{ 1, @intCast(it), @intCast(full_ot), @intCast(n) }, 4, .uint16));
+    defer _ = mlx.mlx_array_free(trellis);
+
+    const suh_h = try alloc.alloc(u16, in_dim);
+    defer alloc.free(suh_h);
+    for (suh_h) |*v| v.* = if ((rnd.int(u8) & 1) == 0) exl3.f32ToF16Bits(1.0) else exl3.f32ToF16Bits(-1.0);
+    const suh = try host_side.made(mlx.mlx_array_new_data(suh_h.ptr, &[_]c_int{ 1, @intCast(in_dim) }, 2, .float16));
+    defer _ = mlx.mlx_array_free(suh);
+
+    const svh_h = try alloc.alloc(u16, slice_out);
+    defer alloc.free(svh_h);
+    for (svh_h) |*v| v.* = if ((rnd.int(u8) & 1) == 0) exl3.f32ToF16Bits(1.0) else exl3.f32ToF16Bits(-1.0);
+    const svh = try host_side.made(mlx.mlx_array_new_data(svh_h.ptr, &[_]c_int{ 1, @intCast(slice_out) }, 2, .float16));
+    defer _ = mlx.mlx_array_free(svh);
+
+    // Unaligned ot_lo (not multiple of 8 tiles = 128 cols) must be rejected consistently across all three entry points.
+    {
+        const bad_ids = [_]u32{0};
+        const bad_slots = try host_side.made(mlx.mlx_array_new_data(&bad_ids, &[_]c_int{1}, 1, .uint32));
+        defer _ = mlx.mlx_array_free(bad_slots);
+        const bad_xh = try alloc.alloc(u16, in_dim);
+        defer alloc.free(bad_xh);
+        @memset(bad_xh, 0);
+        const bad_x = try host_side.made(mlx.mlx_array_new_data(bad_xh.ptr, &[_]c_int{ 1, @intCast(in_dim) }, 2, .bfloat16));
+        defer _ = mlx.mlx_array_free(bad_x);
+        var bad_prep = try kernels.prepareIndexedI8(es, bad_x, suh, bad_slots);
+        defer bad_prep.deinit();
+        for ([_]c_int{ 1, 4 }) |bad_lo| {
+            const bad_view: kernels.TileView = .{ .it = @intCast(it), .it_lo = 0, .ot = @intCast(slice_ot), .ot_lo = bad_lo };
+            try t.expectError(error.BadExl3Shape, kernels.innerDenseNaxI8OnTheFly(es, bad_prep, trellis, bad_view));
+            try t.expectError(error.BadExl3Shape, kernels.innerDenseNaxI8Fast(es, bad_prep, trellis, bad_view));
+            try t.expectError(error.BadExl3Shape, kernels.denseNaxI8FastFused(es, bad_prep, trellis, svh, bad_view, .bfloat16, false));
+        }
+    }
+
+    for ([_]c_int{ 0, 8 }) |ot_lo| {
+        const view: kernels.TileView = .{ .it = @intCast(it), .it_lo = 0, .ot = @intCast(slice_ot), .ot_lo = ot_lo };
+        for ([_]usize{ 1, 17, 31, 32, 33, 65 }) |rows| {
+            const ids = try alloc.alloc(u32, rows);
+            defer alloc.free(ids);
+            @memset(ids, 0);
+            const slots = try host_side.made(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(rows)}, 1, .uint32));
+            defer _ = mlx.mlx_array_free(slots);
+
+            const xh = try alloc.alloc(u16, rows * in_dim);
+            defer alloc.free(xh);
+            for (xh) |*v| {
+                const f: f32 = (rnd.float(f32) - 0.5) * 0.5;
+                v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+            }
+            const x_raw = try host_side.made(mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(rows), @intCast(in_dim) }, 2, .bfloat16));
+            defer _ = mlx.mlx_array_free(x_raw);
+
+            var prep = try kernels.prepareIndexedI8(es, x_raw, suh, slots);
+            defer prep.deinit();
+
+            const inner_ref = try kernels.innerDenseNaxI8OnTheFly(es, prep, trellis, view);
+            defer _ = mlx.mlx_array_free(inner_ref);
+            const inner_fast = try kernels.innerDenseNaxI8Fast(es, prep, trellis, view);
+            defer _ = mlx.mlx_array_free(inner_fast);
+            try mlx.check(mlx.mlx_array_eval(inner_ref));
+            try mlx.check(mlx.mlx_array_eval(inner_fast));
+            const n_el = rows * slice_out;
+            try t.expectEqualSlices(u16, (mlx.mlx_array_data_uint16(inner_ref) orelse return error.Unreadable)[0..n_el], (mlx.mlx_array_data_uint16(inner_fast) orelse return error.Unreadable)[0..n_el]);
+
+            for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| {
+                const fin_ref = try kernels.finishIndexedAs(es, inner_ref, svh, slots, dt);
+                defer _ = mlx.mlx_array_free(fin_ref);
+                const fin_got = try kernels.denseNaxI8FastFused(es, prep, trellis, svh, view, dt, false);
+                defer _ = mlx.mlx_array_free(fin_got);
+                try mlx.check(mlx.mlx_array_eval(fin_ref));
+                try mlx.check(mlx.mlx_array_eval(fin_got));
+                if (dt == .float32) {
+                    try t.expectEqualSlices(u32, (mlx.mlx_array_data_uint32(fin_ref) orelse return error.Unreadable)[0..n_el], (mlx.mlx_array_data_uint32(fin_got) orelse return error.Unreadable)[0..n_el]);
+                } else {
+                    try t.expectEqualSlices(u16, (mlx.mlx_array_data_uint16(fin_ref) orelse return error.Unreadable)[0..n_el], (mlx.mlx_array_data_uint16(fin_got) orelse return error.Unreadable)[0..n_el]);
+                }
+            }
+        }
+    }
+
+    // Multi-group ROW_MAJOR_OUT=true vs grouped finishIndexedAs + transpose/reshape across odd rows and dtypes.
+    {
+        const groups: usize = 3;
+        const rows: usize = 35;
+        const tr_g = try alloc.alloc(u16, groups * it * slice_ot * n);
+        defer alloc.free(tr_g);
+        for (tr_g) |*v| v.* = rnd.int(u16);
+        const tre_g = try host_side.made(mlx.mlx_array_new_data(tr_g.ptr, &[_]c_int{ @intCast(groups), @intCast(it), @intCast(slice_ot), @intCast(n) }, 4, .uint16));
+        defer _ = mlx.mlx_array_free(tre_g);
+        const suh_g_h = try alloc.alloc(u16, groups * in_dim);
+        defer alloc.free(suh_g_h);
+        for (suh_g_h) |*v| v.* = if ((rnd.int(u8) & 1) == 0) exl3.f32ToF16Bits(1.0) else exl3.f32ToF16Bits(-1.0);
+        const suh_g = try host_side.made(mlx.mlx_array_new_data(suh_g_h.ptr, &[_]c_int{ @intCast(groups), @intCast(in_dim) }, 2, .float16));
+        defer _ = mlx.mlx_array_free(suh_g);
+        const svh_g_h = try alloc.alloc(u16, groups * slice_out);
+        defer alloc.free(svh_g_h);
+        for (svh_g_h) |*v| v.* = if ((rnd.int(u8) & 1) == 0) exl3.f32ToF16Bits(1.0) else exl3.f32ToF16Bits(-1.0);
+        const svh_g = try host_side.made(mlx.mlx_array_new_data(svh_g_h.ptr, &[_]c_int{ @intCast(groups), @intCast(slice_out) }, 2, .float16));
+        defer _ = mlx.mlx_array_free(svh_g);
+        const slots_g_h = try alloc.alloc(u32, groups * rows);
+        defer alloc.free(slots_g_h);
+        for (0..groups) |g| @memset(slots_g_h[g * rows .. (g + 1) * rows], @intCast(g));
+        const slots_g = try host_side.made(mlx.mlx_array_new_data(slots_g_h.ptr, &[_]c_int{@intCast(groups * rows)}, 1, .uint32));
+        defer _ = mlx.mlx_array_free(slots_g);
+        const xg_h = try alloc.alloc(u16, groups * rows * in_dim);
+        defer alloc.free(xg_h);
+        for (xg_h) |*v| {
+            const f: f32 = (rnd.float(f32) - 0.5) * 0.5;
+            v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+        }
+        const xg = try host_side.made(mlx.mlx_array_new_data(xg_h.ptr, &[_]c_int{ @intCast(groups * rows), @intCast(in_dim) }, 2, .bfloat16));
+        defer _ = mlx.mlx_array_free(xg);
+        var prep_g = try kernels.prepareIndexedI8(es, xg, suh_g, slots_g);
+        defer prep_g.deinit();
+        const inner_g = try kernels.innerDenseNaxI8OnTheFly(es, prep_g, tre_g, null);
+        defer _ = mlx.mlx_array_free(inner_g);
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| {
+            const fin_g = try kernels.finishIndexedAs(es, inner_g, svh_g, slots_g, dt);
+            defer _ = mlx.mlx_array_free(fin_g);
+            const rm = try kernels.denseNaxI8FastFused(es, prep_g, tre_g, svh_g, null, dt, true);
+            defer _ = mlx.mlx_array_free(rm);
+            try mlx.check(mlx.mlx_array_eval(fin_g));
+            try mlx.check(mlx.mlx_array_eval(rm));
+            const sh = mlx.getShape(rm);
+            try t.expectEqual(@as(c_int, @intCast(rows)), sh[0]);
+            try t.expectEqual(@as(c_int, @intCast(groups * slice_out)), sh[1]);
+            for (0..rows) |r| {
+                for (0..groups) |g| {
+                    const src_off = (g * rows + r) * slice_out;
+                    const dst_off = r * groups * slice_out + g * slice_out;
+                    if (dt == .float32) {
+                        const s32 = (mlx.mlx_array_data_uint32(fin_g) orelse return error.Unreadable)[src_off .. src_off + slice_out];
+                        const d32 = (mlx.mlx_array_data_uint32(rm) orelse return error.Unreadable)[dst_off .. dst_off + slice_out];
+                        try t.expectEqualSlices(u32, s32, d32);
+                    } else {
+                        const s16 = (mlx.mlx_array_data_uint16(fin_g) orelse return error.Unreadable)[src_off .. src_off + slice_out];
+                        const d16 = (mlx.mlx_array_data_uint16(rm) orelse return error.Unreadable)[dst_off .. dst_off + slice_out];
+                        try t.expectEqualSlices(u16, s16, d16);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "exl3 moe_i8_bn64: multi-expert window runs with inactive SGs, KB=1..3, tile_view, yx grid, and poison match BN=32 bit-exact" {
+    try mlx.requireGpu();
+    if (!kernels.gemmNaxAvailable()) return error.SkipZigTest;
+    const t = std.testing;
+    const alloc = t.allocator;
+    const moe_i8_bn64 = @import("moe_i8_bn64.zig");
+    const prev_eng = mlx.engine.enabled;
+    const prev_poison = mlx.engine.poison.byte;
+    const prev_dec = kernels.active_decode;
+    defer {
+        kernels.setDecodeParams(prev_dec);
+        mlx.engine.poison.byte = prev_poison;
+        mlx.engine.enabled = prev_eng;
+    }
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    kernels.setDecodeParams(dec);
+    try dec.requireTable();
+    if (!kernels.int8NaxServes(dec, .{ .n = 48 }, 128)) return error.SkipZigTest;
+
+    mlx.engine.enabled = true;
+    mlx.engine.poison.byte = 0xFF;
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    var prng = std.Random.DefaultPrng.init(0x7e57_b640);
+    const rnd = prng.random();
+    const nexp: usize = 5;
+    const n: u32 = 48;
+    // Test KB=1 (128), KB=2 (256), KB=3 (384, exercises double-buffer wrap kb=0->1->2) with multi-expert runs in one window!
+    for ([_]usize{ 128, 256, 384 }) |in_dim| {
+        const out_dim: usize = 256; // 4 BN=64 column TGs
+        const it = in_dim / 16;
+        const ot = out_dim / 16;
+        // Pair-major (tile_major) layout: [nexp, it, ot, n] words where each opair has it*2 tiles
+        const tr_h = try alloc.alloc(u16, nexp * it * ot * n);
+        defer alloc.free(tr_h);
+        for (tr_h) |*v| v.* = rnd.int(u16);
+        const trellis = try host_side.made(mlx.mlx_array_new_data(tr_h.ptr, &[_]c_int{ @intCast(nexp), @intCast(it), @intCast(ot), @intCast(n) }, 4, .uint16));
+        defer _ = mlx.mlx_array_free(trellis);
+
+        // Craft 2 windows (so yx can activate when nwin > 1):
+        // Window 0: 3 experts packed in one win=64 window: eid=0 (1 row -> 3 inactive SGs), eid=1 (17 rows -> 2 active, 2 inactive), eid=2 (5 rows -> 1 active, 3 inactive), total 23 rows.
+        // Window 1: 2 experts: eid=3 (49 rows -> 4 active SGs, tail 1 row on SG3), eid=4 (15 rows -> 1 active), total 64 rows.
+        const total_rows: usize = 23 + 64;
+        var eids_h: [total_rows]u32 = undefined;
+        @memset(eids_h[0..1], 0);
+        @memset(eids_h[1..18], 1);
+        @memset(eids_h[18..23], 2);
+        @memset(eids_h[23..72], 3);
+        @memset(eids_h[72..87], 4);
+        const eids = try host_side.made(mlx.mlx_array_new_data(&eids_h, &[_]c_int{@intCast(total_rows)}, 1, .uint32));
+        defer _ = mlx.mlx_array_free(eids);
+
+        const starts_h = [_]u32{ 0, 23 };
+        const nlives_h = [_]u32{ 23, 64 };
+        const starts = try host_side.made(mlx.mlx_array_new_data(&starts_h, &[_]c_int{2}, 1, .uint32));
+        defer _ = mlx.mlx_array_free(starts);
+        const nlives = try host_side.made(mlx.mlx_array_new_data(&nlives_h, &[_]c_int{2}, 1, .uint32));
+        defer _ = mlx.mlx_array_free(nlives);
+        const tab: kernels.WindowTable = .{ .starts = starts, .nlives = nlives, .nwin = 2 };
+
+        const suh_h = try alloc.alloc(u16, nexp * in_dim);
+        defer alloc.free(suh_h);
+        for (suh_h) |*v| v.* = if ((rnd.int(u8) & 1) == 0) exl3.f32ToF16Bits(1.0) else exl3.f32ToF16Bits(-1.0);
+        const suh = try host_side.made(mlx.mlx_array_new_data(suh_h.ptr, &[_]c_int{ @intCast(nexp), @intCast(in_dim) }, 2, .float16));
+        defer _ = mlx.mlx_array_free(suh);
+
+        const xh = try alloc.alloc(u16, total_rows * in_dim);
+        defer alloc.free(xh);
+        for (xh) |*v| {
+            const f: f32 = (rnd.float(f32) - 0.5) * 0.5;
+            v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+        }
+        const x_raw = try host_side.made(mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(total_rows), @intCast(in_dim) }, 2, .bfloat16));
+        defer _ = mlx.mlx_array_free(x_raw);
+
+        var prep = try kernels.prepareIndexedI8(es, x_raw, suh, eids);
+        defer prep.deinit();
+
+        const tiles: kernels.TileView = .{ .it = @intCast(it), .ot = @intCast(ot) };
+        const ref = try kernels.residentGemmSorted(es, prep.q, prep.scales, trellis, eids, 64, tab, .tile_major, tiles, null);
+        defer _ = mlx.mlx_array_free(ref);
+        const got = try moe_i8_bn64.gemmSorted(es, prep.q, prep.scales, trellis, eids, 64, tab, tiles, null);
+        defer _ = mlx.mlx_array_free(got);
+        try mlx.check(mlx.mlx_array_eval(ref));
+        try mlx.check(mlx.mlx_array_eval(got));
+        const n_el = total_rows * out_dim;
+        try t.expectEqualSlices(u16, (mlx.mlx_array_data_uint16(ref) orelse return error.Unreadable)[0..n_el], (mlx.mlx_array_data_uint16(got) orelse return error.Unreadable)[0..n_el]);
+    }
+}
