@@ -3209,8 +3209,8 @@ test "an image decodes to the pixels, size and grid each processor has always ma
         .{ .vp = procs.qwen, .url = test_png_1, .want = .{ 64, 64, 4, 4, 2194103195719558942 } },
         .{ .vp = procs.mimo, .url = test_png_0, .want = .{ 128, 96, 6, 8, 9862854407119173112 } },
         .{ .vp = procs.mimo, .url = test_png_1, .want = .{ 128, 96, 6, 8, 4374061203260551084 } },
-        .{ .vp = procs.glm5, .url = test_png_0, .want = .{ 140, 112, 8, 10, 5106878532303169288 } },
-        .{ .vp = procs.glm5, .url = test_png_1, .want = .{ 140, 112, 8, 10, 13315574616504384767 } },
+        .{ .vp = procs.glm5, .url = test_png_0, .want = .{ 140, 112, 8, 10, 5397997143288389027 } },
+        .{ .vp = procs.glm5, .url = test_png_1, .want = .{ 140, 112, 8, 10, 6535369521751602873 } },
         .{ .vp = procs.dsv41, .url = test_png_0, .want = .{ 630, 476, 34, 45, 15322854265658043389 } },
         .{ .vp = procs.dsv41, .url = test_png_1, .want = .{ 630, 476, 34, 45, 811190763718401708 } },
     };
@@ -3228,7 +3228,7 @@ test "a video decodes to the temporal groups its processor has always made, and 
     const rows = [_]struct { vp: ?chat_mod.VisionPreproc, want: ?[4]u64 }{
         .{ .vp = procs.qwen, .want = .{ 2, 4, 6, 9758287172417293698 } },
         .{ .vp = procs.mimo, .want = null },
-        .{ .vp = procs.glm5, .want = .{ 2, 6, 8, 16172933978579232372 } },
+        .{ .vp = procs.glm5, .want = .{ 2, 6, 8, 14908883078156105200 } },
         .{ .vp = procs.dsv41, .want = null },
     };
     for (rows) |r| {

@@ -509,7 +509,7 @@ test "GLM vision resizeNormalizedChw matches scalar CLIP reference on padded and
                         (@as(f32, @floatFromInt(resized[(y * tc.sw + x) * 3 + c])) / 255.0 - MEAN[c]) / STD[c]
                     else
                         pad_v;
-                    try std.testing.expectApproxEqAbs(want, got[c * plane + y * tc.dw + x], 1e-6);
+                    try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got[c * plane + y * tc.dw + x])));
                 }
             }
         }
