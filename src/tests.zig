@@ -30,6 +30,7 @@ test {
     _ = @import("hidden_capture.zig");
     _ = @import("imatrix.zig");
     _ = @import("kld.zig");
+    _ = @import("kld_calib.zig");
     _ = @import("layer_weights.zig");
     _ = @import("model_discovery.zig");
     _ = @import("model_load.zig");

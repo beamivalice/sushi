@@ -908,9 +908,9 @@ const test_domains = [_]TestDomain{
     } },
     // `tests` is the `load` domain's root: its own test only names the files `test-load` reaches.
     .{ .name = "load", .root = "src/tests.zig", .folders = &.{ "arch", "expert_stream", "model_load" }, .compile_gib = 8, .run_gib = 7, .weight = 24, .files = &.{
-        "arch_host_stub", "bills_live_test", "cooler_side", "cooler_warm",   "engram",         "exl3_flat_layout_test", "expert_io",         "expert_store",   "expert_stream",
-        "hidden_capture", "imatrix",         "kld",         "layer_weights", "model_test",     "model_discovery",       "model_load",        "model_registry", "ngram_store",
-        "owned_weights",  "pack_index",      "tests",       "tp",            "transient_peak", "vision_common",         "repack_stamp_test",
+        "arch_host_stub", "bills_live_test", "cooler_side", "cooler_warm", "engram",        "exl3_flat_layout_test", "expert_io",       "expert_store",      "expert_stream",
+        "hidden_capture", "imatrix",         "kld",         "kld_calib",   "layer_weights", "model_test",            "model_discovery", "model_load",        "model_registry",
+        "ngram_store",    "owned_weights",   "pack_index",  "tests",       "tp",            "transient_peak",        "vision_common",   "repack_stamp_test",
     } },
     .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 3, .weight = 32, .needs_version = true, .needs_encoder = true, .files = &.{
         "adaptive_serving", "anthropic",     "bench",             "byte_budget",     "chat_completions", "cli_dispatch",   "cli_flags",     "cli_serve",     "cli_test", "completions",
