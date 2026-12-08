@@ -62,6 +62,9 @@ pub fn smartResize(height: u32, width: u32, factor: u32, min_pixels: u32, max_pi
 /// the two source taps and the far tap's weight, in f32 as torch computes them.
 const Tap = struct { lo: u32, hi: u32, l1: f32 };
 
+/// Lanes per vector store in the host fills below.
+const LANES = 16;
+
 fn bilinearTap(dst: u32, in_len: u32, out_len: u32) Tap {
     const scale: f32 = @as(f32, @floatFromInt(in_len)) / @as(f32, @floatFromInt(out_len));
     const src = @max(scale * (@as(f32, @floatFromInt(dst)) + 0.5) - 0.5, 0);
@@ -597,6 +600,50 @@ pub fn encodeScratchBytes(config: *const ModelConfig, n_patches: u64) u64 {
     return (64 << 20) + n_patches * per_patch;
 }
 
+/// Host fill of the band-attention mask, key0 and key index for `n` patches at
+/// `window`: `mask` is [nb, B, 3B], `key0` is [nb, 3B], `index` is [nb, 3B].
+fn fillBandMasks(mask: []f32, key0: []f32, index: []i32, n: usize, window: u32) void {
+    const b: usize = window;
+    const nb = (n + b - 1) / b;
+    const span = 3 * b;
+    @memset(key0, 0);
+    const Vf = @Vector(LANES, f32);
+    const Vi = @Vector(LANES, i32);
+    const neg_inf: Vf = @splat(-std.math.inf(f32));
+    const zero: Vf = @splat(0.0);
+    const lanes: Vi = std.simd.iota(i32, LANES);
+    for (0..nb) |blk| {
+        // key_index is one run per block: blk*b + 0 .. blk*b + span.
+        const dst = index[blk * span ..][0..span];
+        const base: Vi = @splat(@as(i32, @intCast(blk * b)));
+        var c: usize = 0;
+        while (c + LANES <= span) : (c += LANES) {
+            const off: Vi = @splat(@as(i32, @intCast(c)));
+            dst[c..][0..LANES].* = base + off + lanes;
+        }
+        while (c < span) : (c += 1) dst[c] = @intCast(blk * b + c);
+        // key0 is 1 at the one column whose key row is 0.
+        if (b >= blk * b and b - blk * b < span) key0[blk * span + (b - blk * b)] = 1;
+        // Each mask row is -inf everywhere then 0 on one interval: with
+        // j = blk*b + c - b and i = blk*b + r, `inside` is j >= 0 and j < n
+        // and |r + b - c| <= b, i.e. c in [from, to).
+        for (0..b) |r| {
+            const row = mask[(blk * b + r) * span ..][0..span];
+            var k: usize = 0;
+            while (k + LANES <= span) : (k += LANES) row[k..][0..LANES].* = neg_inf;
+            while (k < span) : (k += 1) row[k] = -std.math.inf(f32);
+            const from: usize = @max(r, if (blk * b >= b) 0 else b - blk * b);
+            const to: usize = @min(r + 2 * b + 1, if (n + b >= blk * b) n + b - blk * b else 0);
+            if (from < to) {
+                const cnt = to - from;
+                var j: usize = 0;
+                while (j + LANES <= cnt) : (j += LANES) row[from + j ..][0..LANES].* = zero;
+                while (j < cnt) : (j += 1) row[from + j] = 0.0;
+            }
+        }
+    }
+}
+
 /// The key rows and masks a band attention reuses across its blocks, built
 /// once per image. Query block b holds rows [bB, bB+B) with B = window and
 /// sees key rows [bB-B, bB+2B), zero-padded past both ends.
@@ -619,21 +666,7 @@ const BandMasks = struct {
         defer a.free(key0);
         const index = try a.alloc(i32, nb * span);
         defer a.free(index);
-        @memset(key0, 0);
-        for (0..nb) |blk| {
-            for (0..span) |c| {
-                index[blk * span + c] = @intCast(blk * b + c);
-                if (blk * b + c == b) key0[blk * span + c] = 1;
-            }
-            for (0..b) |r| {
-                const i: isize = @intCast(blk * b + r);
-                for (0..span) |c| {
-                    const j: isize = @as(isize, @intCast(blk * b + c)) - @as(isize, @intCast(b));
-                    const inside = j >= 0 and j < n and @abs(i - j) <= b;
-                    mask[(blk * b + r) * span + c] = if (inside) 0 else -std.math.inf(f32);
-                }
-            }
-        }
+        fillBandMasks(mask, key0, index, n, window);
         const mask_shape = [_]c_int{ @intCast(nb), 1, @intCast(b), @intCast(span) };
         const key0_shape = [_]c_int{ @intCast(nb), 1, 1, @intCast(span) };
         const mask_f = mlx.mlx_array_new_data(mask.ptr, &mask_shape, 4, .float32);
@@ -1082,4 +1115,102 @@ test "a MiMo image is resized and normalized the vendor way, in Qwen2-VL patch o
     // The last token (merge-block order) sits in the yellow corner; its blue channel.
     const last = pv[(6 * 8 - 1) * feat ..][0..feat];
     try std.testing.expectApproxEqAbs(@as(f32, (20.0 - 103.53) / 57.375), last[2 * 2 * 16 * 16 + 255], 1e-5);
+}
+
+/// Scalar reference for `fillBandMasks`, verbatim from the pre-vector fill.
+fn scalarFillBandMasks(mask: []f32, key0: []f32, index: []i32, n: usize, window: u32) void {
+    const b: usize = window;
+    const nb = (n + b - 1) / b;
+    const span = 3 * b;
+    @memset(key0, 0);
+    for (0..nb) |blk| {
+        for (0..span) |c| {
+            index[blk * span + c] = @intCast(blk * b + c);
+            if (blk * b + c == b) key0[blk * span + c] = 1;
+        }
+        for (0..b) |r| {
+            const i: isize = @intCast(blk * b + r);
+            for (0..span) |c| {
+                const j: isize = @as(isize, @intCast(blk * b + c)) - @as(isize, @intCast(b));
+                const inside = j >= 0 and j < n and @abs(i - j) <= b;
+                mask[(blk * b + r) * span + c] = if (inside) 0 else -std.math.inf(f32);
+            }
+        }
+    }
+}
+
+test "fillBandMasks matches the scalar band fill bit for bit over edge grids and windows" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 1024 }) |n| {
+        for ([_]u32{ 1, 2, 4, 8, 16, 64 }) |window| {
+            const b: usize = window;
+            const nb = (n + b - 1) / b;
+            const span = 3 * b;
+            const mask = try a.alloc(f32, nb * b * span);
+            defer a.free(mask);
+            const key0 = try a.alloc(f32, nb * span);
+            defer a.free(key0);
+            const index = try a.alloc(i32, nb * span);
+            defer a.free(index);
+            const want_mask = try a.alloc(f32, nb * b * span);
+            defer a.free(want_mask);
+            const want_key0 = try a.alloc(f32, nb * span);
+            defer a.free(want_key0);
+            const want_index = try a.alloc(i32, nb * span);
+            defer a.free(want_index);
+
+            scalarFillBandMasks(want_mask, want_key0, want_index, n, window);
+            fillBandMasks(mask, key0, index, n, window);
+
+            // -inf must compare by bits: -inf == -inf holds, but a stray NaN or a
+            // wrong 0 would not, so compare the raw words.
+            for (want_mask, mask) |w, g| try std.testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+            try std.testing.expectEqualSlices(f32, want_key0, key0);
+            try std.testing.expectEqualSlices(i32, want_index, index);
+        }
+    }
+}
+
+test "fillBandMasks keeps the band window and the key-0 column at every block" {
+    const a = std.testing.allocator;
+    // n = 64 patches, window 16: block 0's rows see keys [0, 32) and block 3's
+    // rows see keys [32, 64), so the mask is 0 exactly on |i - j| <= 16.
+    const n: usize = 64;
+    const window: u32 = 16;
+    const b: usize = window;
+    const nb = (n + b - 1) / b;
+    const span = 3 * b;
+    const mask = try a.alloc(f32, nb * b * span);
+    defer a.free(mask);
+    const key0 = try a.alloc(f32, nb * span);
+    defer a.free(key0);
+    const index = try a.alloc(i32, nb * span);
+    defer a.free(index);
+    fillBandMasks(mask, key0, index, n, window);
+
+    for (0..nb) |blk| {
+        for (0..b) |r| {
+            const i: isize = @intCast(blk * b + r);
+            for (0..span) |c| {
+                const j: isize = @as(isize, @intCast(blk * b + c)) - @as(isize, @intCast(b));
+                const inside = j >= 0 and j < n and @abs(i - j) <= b;
+                const got = mask[(blk * b + r) * span + c];
+                if (inside) {
+                    try std.testing.expectEqual(@as(f32, 0.0), got);
+                } else {
+                    try std.testing.expect(std.math.isNegativeInf(got));
+                }
+            }
+        }
+        // key0 is 1 exactly at the column whose key row is 0: block 0's column
+        // `b`, and block 1's column 0 (blk*b + c == b there too).
+        var ones: usize = 0;
+        for (key0[blk * span ..][0..span], 0..) |k, c| {
+            if (k == 1) {
+                ones += 1;
+                try std.testing.expectEqual(@as(i32, @intCast(b)), index[blk * span + c]);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, if (blk <= 1) 1 else 0), ones);
+    }
 }
