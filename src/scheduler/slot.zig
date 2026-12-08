@@ -146,6 +146,9 @@ pub const DecodingPhase = struct {
     planner_last_width: u8 = 255,
     /// Last width the planner's info line named for this row.
     planner_logged_width: u8 = 255,
+    /// Order-independent signature of the slot group for which `planner_last_width` was chosen as
+    /// a non-probe decision (0 = none / invalidated on membership change, drain, probe, or fallback).
+    planner_last_group_sig: u64 = 0,
     planner_force_plain: bool = false,
     /// `decode_ns` at this slot's last publish (`plannerOutputClock`).
     mtp_publish_decode_ns: u64 = 0,

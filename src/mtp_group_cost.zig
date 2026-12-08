@@ -87,8 +87,13 @@ pub const ShapeCell = struct {
     emitted: [MAX_GROUP_ROWS]u32 = @splat(0),
 };
 
+pub const TABLE_SLOTS: usize = 256;
+/// Protected capacity reserved for plain (`width() == 0`) baseline cells so speculative shapes
+/// can never LRU-evict steady-state plain measurements.
+pub const PLAIN_RESERVE: usize = 64;
+
 pub const Table = struct {
-    shapes: [128]ShapeCell = @splat(.{}),
+    shapes: [TABLE_SLOTS]ShapeCell = @splat(.{}),
     shape_seq: u32 = 0,
 
     /// Folds one round of `input`'s shape, `ms` measured around the round's own work.
@@ -101,22 +106,52 @@ pub const Table = struct {
             tokens += count;
         }
         const key = input.canonical();
-        var victim: usize = 0;
-        var oldest: u32 = std.math.maxInt(u32);
+        const is_plain = key.width() == 0;
+        var exact_idx: ?usize = null;
+        var first_empty: ?usize = null;
+        var plain_count: usize = 0;
+        var spec_count: usize = 0;
+        var oldest_plain: ?usize = null;
+        var oldest_plain_age: u32 = 0;
+        var oldest_spec: ?usize = null;
+        var oldest_spec_age: u32 = 0;
         for (self.shapes, 0..) |entry, i| {
-            if (entry.cell.n > 0 and GroupShape.same(entry.shape, key)) {
-                victim = i;
-                break;
-            }
             if (entry.cell.n == 0) {
-                victim = i;
+                if (first_empty == null) first_empty = i;
+                continue;
+            }
+            if (GroupShape.same(entry.shape, key)) {
+                exact_idx = i;
                 break;
             }
-            if (entry.cell.last_seen < oldest) {
-                oldest = entry.cell.last_seen;
-                victim = i;
+            const age = self.shape_seq -% entry.cell.last_seen;
+            if (entry.shape.width() == 0) {
+                plain_count += 1;
+                if (oldest_plain == null or age >= oldest_plain_age) {
+                    oldest_plain = i;
+                    oldest_plain_age = age;
+                }
+            } else {
+                spec_count += 1;
+                if (oldest_spec == null or age >= oldest_spec_age) {
+                    oldest_spec = i;
+                    oldest_spec_age = age;
+                }
             }
         }
+        const spec_cap = self.shapes.len - PLAIN_RESERVE;
+        const victim: usize = exact_idx orelse if (is_plain) blk: {
+            if (plain_count < PLAIN_RESERVE) {
+                if (first_empty) |e| break :blk e;
+                if (oldest_spec) |s| break :blk s;
+            }
+            break :blk oldest_plain orelse first_empty orelse 0;
+        } else blk: {
+            if (spec_count < spec_cap) {
+                if (first_empty) |e| break :blk e;
+            }
+            break :blk oldest_spec orelse first_empty orelse oldest_plain orelse 0;
+        };
         var entry = &self.shapes[victim];
         if (entry.cell.n == 0 or !GroupShape.same(entry.shape, key)) entry.* = .{ .shape = key };
         if (entry.cell.n > 0 and entry.cell.wall != wall) return .wall_mismatch;
@@ -226,4 +261,56 @@ test "stale reseed restarts running mean and variance cleanly without old-regime
     try testing.expectEqual(@as(f32, 40), reseeded.cell.ms);
     try testing.expectEqual(@as(f32, 0), reseeded.variance);
     try testing.expectEqual(@as(f32, 1), reseeded.mean_weight_sq);
+}
+
+test "plain baseline cells are protected from LRU eviction by speculative shapes" {
+    var table: Table = .{};
+    var plain2 = GroupShape{ .n = 2, .kv_format = 8 };
+    plain2.rows[0] = GroupShape.row(0, 0, 0, 4, 0, 0, 0);
+    plain2.rows[1] = GroupShape.row(0, 0, 0, 5, 0, 0, 0);
+    var plain4 = GroupShape{ .n = 4, .kv_format = 8 };
+    @memset(plain4.rows[0..4], GroupShape.row(0, 0, 0, 6, 0, 0, 0));
+    for (0..3) |_| {
+        _ = table.observeShape(plain2, 35, &.{ 1, 1 }, .round);
+        _ = table.observeShape(plain4, 58, &.{ 1, 1, 1, 1 }, .round);
+    }
+
+    // Flood with more distinct speculative shapes than total table capacity.
+    const flood_n = TABLE_SLOTS + 64;
+    for (0..flood_n) |idx| {
+        var spec = GroupShape{ .n = 4, .kv_format = 8, .head_format = 8, .head_calls = @intCast(idx) };
+        @memset(spec.rows[0..4], GroupShape.row(2, 2, 2, 6, 6, 2, 1));
+        try testing.expectEqual(Verdict.reseeded, table.observeShape(spec, 95, &.{ 3, 3, 3, 3 }, .round));
+    }
+
+    // Plain baselines must survive completely untouched.
+    const p2 = table.shapeCell(plain2) orelse return error.TestUnexpectedResult;
+    const p4 = table.shapeCell(plain4) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(f32, 35), p2.cell.ms);
+    try testing.expectEqual(@as(u32, 3), p2.cell.n);
+    try testing.expectEqual(@as(f32, 58), p4.cell.ms);
+    try testing.expectEqual(@as(u32, 3), p4.cell.n);
+
+    // Speculative occupancy stays bounded at TABLE_SLOTS - PLAIN_RESERVE, evicting only oldest spec cells.
+    var spec_live: usize = 0;
+    for (table.shapes) |entry| {
+        if (entry.cell.n > 0 and entry.shape.width() > 0) spec_live += 1;
+    }
+    try testing.expectEqual(TABLE_SLOTS - PLAIN_RESERVE, spec_live);
+
+    // Newest speculative shape is present; oldest speculative shape was evicted.
+    var newest = GroupShape{ .n = 4, .kv_format = 8, .head_format = 8, .head_calls = @intCast(flood_n - 1) };
+    @memset(newest.rows[0..4], GroupShape.row(2, 2, 2, 6, 6, 2, 1));
+    try testing.expect(table.shapeCell(newest) != null);
+    var oldest = GroupShape{ .n = 4, .kv_format = 8, .head_format = 8, .head_calls = 0 };
+    @memset(oldest.rows[0..4], GroupShape.row(2, 2, 2, 6, 6, 2, 1));
+    try testing.expect(table.shapeCell(oldest) == null);
+
+    // Plain insertions beyond PLAIN_RESERVE evict only oldest plain entries, leaving spec intact.
+    for (0..PLAIN_RESERVE + 4) |idx| {
+        var extra_plain = GroupShape{ .n = 1, .kv_format = 8, .head_calls = @intCast(idx + 1) };
+        extra_plain.rows[0] = GroupShape.row(0, 0, 0, 2, 0, 0, 0);
+        _ = table.observeShape(extra_plain, 20, &.{1}, .round);
+    }
+    try testing.expect(table.shapeCell(newest) != null);
 }
