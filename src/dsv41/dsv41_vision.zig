@@ -203,17 +203,61 @@ pub fn preprocess(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, src
     const bytes = try allocator.alloc(u8, byte_len);
     errdefer allocator.free(bytes);
     const fill = normalizePixel(127);
-    for (0..plan.vit_h) |vh| for (0..plan.vit_w) |vw| {
-        const row_base = (vh * plan.vit_w + vw) * feat;
-        for (0..3) |c| for (0..patch) |py| for (0..patch) |px| {
-            const y = vh * patch + py;
-            const x = vw * patch + px;
-            const inside = y >= box.y and y < box.y + box.rh and x >= box.x and x < box.x + box.rw;
-            const val: f32 = if (inside) normalizePixel(content[((y - box.y) * box.rw + (x - box.x)) * 3 + c]) else fill;
-            const off = (row_base + (c * patch + py) * patch + px) * @sizeOf(f32);
-            bytes[off..][0..@sizeOf(f32)].* = @bitCast(val);
-        };
-    };
+    const mean = [3]f32{ 0.5, 0.5, 0.5 };
+    const std_dev = [3]f32{ 0.5, 0.5, 0.5 };
+    const box_y1 = box.y + box.rh;
+    const box_x1 = box.x + box.rw;
+    const floats = @as([*]align(1) f32, @ptrCast(bytes.ptr))[0..elems];
+    for (0..plan.vit_h) |vh| {
+        const y0 = vh * patch;
+        for (0..plan.vit_w) |vw| {
+            const x0 = vw * patch;
+            const row_base = (vh * plan.vit_w + vw) * feat;
+            const r_patch = floats[row_base..][0..pp];
+            const g_patch = floats[row_base + pp ..][0..pp];
+            const b_patch = floats[row_base + 2 * pp ..][0..pp];
+
+            if (y0 >= box.y and y0 + patch <= box_y1 and x0 >= box.x and x0 + patch <= box_x1) {
+                const cx0 = x0 - box.x;
+                for (0..patch) |py| {
+                    const src_off = ((y0 + py - box.y) * box.rw + cx0) * 3;
+                    const dst_off = py * patch;
+                    common.normalizeRgbU8Planes(
+                        r_patch[dst_off..][0..patch],
+                        g_patch[dst_off..][0..patch],
+                        b_patch[dst_off..][0..patch],
+                        content[src_off..][0 .. patch * 3],
+                        mean,
+                        std_dev,
+                    );
+                }
+                continue;
+            }
+
+            @memset(floats[row_base..][0..feat], fill);
+            const y_lo = @max(y0, box.y);
+            const y_hi = @min(y0 + patch, box_y1);
+            const x_lo = @max(x0, box.x);
+            const x_hi = @min(x0 + patch, box_x1);
+            if (y_lo < y_hi and x_lo < x_hi) {
+                const span_w = x_hi - x_lo;
+                const px_off = x_lo - x0;
+                const cx_off = x_lo - box.x;
+                for (y_lo..y_hi) |y| {
+                    const dst_off = (y - y0) * patch + px_off;
+                    const src_off = ((y - box.y) * box.rw + cx_off) * 3;
+                    common.normalizeRgbU8Planes(
+                        r_patch[dst_off..][0..span_w],
+                        g_patch[dst_off..][0..span_w],
+                        b_patch[dst_off..][0..span_w],
+                        content[src_off..][0 .. span_w * 3],
+                        mean,
+                        std_dev,
+                    );
+                }
+            }
+        }
+    }
     return .{ .bytes = bytes, .h = plan.h, .w = plan.w, .grid_h = plan.vit_h, .grid_w = plan.vit_w };
 }
 
@@ -873,6 +917,56 @@ test "dsv41 vision: patches hold the letterboxed image in (c, py, px) order and 
     try testing.expectApproxEqAbs(normalizePixel(127), g[0], 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 1.0), g[4 * 14], 1e-6);
     try testing.expectApproxEqAbs(normalizePixel(127), g[11 * 14], 1e-6);
+}
+
+test "dsv41 vision: vectorized preprocess matches scalar reference across interior and letterboxed patches" {
+    const a = testing.allocator;
+    const extremes = [_]u8{ 0, 1, 127, 128, 254, 255 };
+    const Case = struct { h: u32, w: u32, patch: u32 };
+    const cases = [_]Case{
+        .{ .h = 28, .w = 42, .patch = 14 }, // exact interior patches (14px -> 8 vec + 6 tail)
+        .{ .h = 19, .w = 37, .patch = 14 }, // letterboxed vertically/horizontally
+        .{ .h = 12, .w = 15, .patch = 7 }, // patch < 8 (pure scalar tail)
+        .{ .h = 33, .w = 33, .patch = 17 }, // patch = 17 (16 vec + 1 tail) + border padding
+    };
+    for (cases) |tc| {
+        var proc = release_vision;
+        proc.min_pixels = 0;
+        proc.patch = tc.patch;
+        const plan = planGrid(tc.w, tc.h, proc).?;
+        const box = letterbox(tc.w, tc.h, plan.w, plan.h);
+        const rgb = try a.alloc(u8, @as(usize, tc.h) * tc.w * 3);
+        defer a.free(rgb);
+        for (rgb, 0..) |*b, i| {
+            b.* = if (i < extremes.len * 3) extremes[i % extremes.len] else @truncate((i * 29 + 17) % 256);
+        }
+
+        const px = try preprocess(a, rgb, tc.h, tc.w, proc);
+        defer a.free(px.bytes);
+        const got = @as([*]const f32, @ptrCast(@alignCast(px.bytes.ptr)))[0 .. px.bytes.len / @sizeOf(f32)];
+
+        const resized: ?[]u8 = if (box.rw == tc.w and box.rh == tc.h)
+            null
+        else
+            try common.resizeRgbU8(a, rgb, tc.h, tc.w, box.rh, box.rw, .bicubic);
+        defer if (resized) |r| a.free(r);
+        const content = resized orelse rgb;
+
+        const fill = normalizePixel(127);
+        const feat: usize = 3 * @as(usize, tc.patch) * tc.patch;
+        for (0..plan.vit_h) |vh| for (0..plan.vit_w) |vw| {
+            const row_base = (vh * plan.vit_w + vw) * feat;
+            for (0..3) |c| for (0..tc.patch) |py| for (0..tc.patch) |px_i| {
+                const y = vh * tc.patch + py;
+                const x = vw * tc.patch + px_i;
+                const inside = y >= box.y and y < box.y + box.rh and x >= box.x and x < box.x + box.rw;
+                const want = if (inside) normalizePixel(content[((y - box.y) * box.rw + (x - box.x)) * 3 + c]) else fill;
+                const actual = got[row_base + (c * tc.patch + py) * tc.patch + px_i];
+                try testing.expectApproxEqAbs(want, actual, 1e-6);
+                try testing.expectEqual(bf16Round(want), bf16Round(actual));
+            };
+        };
+    }
 }
 
 test "dsv41 vision: the encode bill grows with the patches and stays under 2 GB at the processor's cap" {
