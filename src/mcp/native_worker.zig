@@ -658,6 +658,41 @@ const HistoryMsg = union(enum) {
     }
 };
 
+/// Optional per-worker sampling overrides. Every field is `null` by default so the
+/// server/model defaults apply and no key is emitted into the chat request body.
+pub const SamplingParams = struct {
+    temperature: ?f32 = null,
+    top_p: ?f32 = null,
+    top_k: ?u32 = null,
+    min_p: ?f32 = null,
+    max_tokens: ?u32 = null,
+
+    /// True when no override is set (request body stays byte-identical to the pre-sampling shape).
+    pub fn isEmpty(self: SamplingParams) bool {
+        return self.temperature == null and self.top_p == null and self.top_k == null and
+            self.min_p == null and self.max_tokens == null;
+    }
+};
+
+/// Appends only the non-null sampling keys, so omitted fields fall back to server defaults.
+/// Rejects non-finite floats so direct Zig callers can never emit invalid JSON.
+fn appendSamplingJson(allocator: std.mem.Allocator, out: *std.ArrayList(u8), sampling: SamplingParams) !void {
+    if (sampling.temperature) |t| {
+        if (!std.math.isFinite(t)) return error.InvalidSamplingParam;
+        try out.print(allocator, ",\"temperature\":{d}", .{t});
+    }
+    if (sampling.top_p) |p| {
+        if (!std.math.isFinite(p)) return error.InvalidSamplingParam;
+        try out.print(allocator, ",\"top_p\":{d}", .{p});
+    }
+    if (sampling.top_k) |k| try out.print(allocator, ",\"top_k\":{d}", .{k});
+    if (sampling.min_p) |m| {
+        if (!std.math.isFinite(m)) return error.InvalidSamplingParam;
+        try out.print(allocator, ",\"min_p\":{d}", .{m});
+    }
+    if (sampling.max_tokens) |mt| try out.print(allocator, ",\"max_tokens\":{d}", .{mt});
+}
+
 fn buildChatRequestJson(
     allocator: std.mem.Allocator,
     model: []const u8,
@@ -665,6 +700,7 @@ fn buildChatRequestJson(
     thinking: ?[]const u8,
     allow: ToolAllowlist,
     history: []const HistoryMsg,
+    sampling: SamplingParams,
 ) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -677,6 +713,7 @@ fn buildChatRequestJson(
     if (thinking) |th| if (th.len > 0) {
         try out.print(allocator, ",\"reasoning_effort\":{f}", .{json_text.Str{ .s = th }});
     };
+    try appendSamplingJson(allocator, &out, sampling);
     try appendToolsJson(allocator, &out, allow);
     try out.appendSlice(allocator, ",\"messages\":[");
     for (history, 0..) |msg, idx| {
@@ -1279,6 +1316,8 @@ pub const SpawnConfig = struct {
     append_system_prompt: ?[]const u8 = null,
     initial_prompt: []const u8,
     board_hooks: ?BoardHooks = null,
+    /// Optional per-worker sampling overrides (all-null = server/model defaults).
+    sampling: SamplingParams = .{},
     max_turns: u64 = MAX_TURNS_PER_BURST,
 };
 
@@ -1307,6 +1346,7 @@ pub const NativeWorker = struct {
     system_prompt_text: []u8,
     allow: ToolAllowlist,
     board_hooks: ?BoardHooks,
+    sampling: SamplingParams = .{},
     max_turns: u64,
 
     // Worker-thread-only board unread cursor & turn number (no mutex needed).
@@ -1399,6 +1439,7 @@ pub const NativeWorker = struct {
             .system_prompt_text = sys_prompt,
             .allow = allow,
             .board_hooks = cfg.board_hooks,
+            .sampling = cfg.sampling,
             .max_turns = @max(@as(u64, 1), cfg.max_turns),
             .abort_pipe = abort_pipe,
         };
@@ -2559,6 +2600,7 @@ pub const NativeWorker = struct {
                     self.thinking,
                     self.allow,
                     history.items,
+                    self.sampling,
                 ) catch |err| {
                     self.settleError("failed to serialize chat request", err);
                     break;
@@ -4430,4 +4472,83 @@ test "mcp_native_worker: board cursor fixes (post preserves unread, limited read
         const msg5 = history.items[history.items.len - 1].user;
         try std.testing.expect(std.mem.indexOf(u8, msg5, "[board] 1 unread peer message(s) (head #1)") != null);
     }
+}
+
+test "mcp_native_worker: buildChatRequestJson omits all-null sampling and emits explicit sampling fields" {
+    const a = std.testing.allocator;
+
+    const history = [_]HistoryMsg{
+        .{ .user = @constCast("hi") },
+    };
+
+    // 1. All-null sampling => byte-identical legacy shape (no sampling keys at all).
+    {
+        const body = try buildChatRequestJson(a, "m", "w1", null, .{}, &history, .{});
+        defer a.free(body);
+        for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "max_tokens" }) |key| {
+            if (std.mem.indexOf(u8, body, key) != null) {
+                std.debug.print("\n[buildChatRequestJson FAIL] unexpected '{s}' in:\n{s}\n", .{ key, body });
+                return error.TestUnexpectedResult;
+            }
+        }
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"model\":\"m\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"prompt_cache_key\":\"w1\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]") != null);
+        // Sampling keys must precede `messages` (server-side request shape stays stable).
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"messages\"") != null);
+    }
+
+    // 2. Explicit sampling => every non-null field emitted exactly once, in a stable order.
+    {
+        const sp: SamplingParams = .{
+            .temperature = 0.7,
+            .top_p = 0.9,
+            .top_k = 40,
+            .min_p = 0.05,
+            .max_tokens = 2048,
+        };
+        const body = try buildChatRequestJson(a, "m", "w1", null, .{}, &history, sp);
+        defer a.free(body);
+        for ([_][]const u8{ "\"temperature\":", "\"top_p\":", "\"top_k\":", "\"min_p\":", "\"max_tokens\":" }) |key| {
+            try std.testing.expect(std.mem.indexOf(u8, body, key) != null);
+        }
+        // Ordering: temperature < top_p < top_k < min_p < max_tokens < messages.
+        const idx_temp = std.mem.indexOf(u8, body, "\"temperature\"").?;
+        const idx_top_p = std.mem.indexOf(u8, body, "\"top_p\"").?;
+        const idx_top_k = std.mem.indexOf(u8, body, "\"top_k\"").?;
+        const idx_min_p = std.mem.indexOf(u8, body, "\"min_p\"").?;
+        const idx_max_tokens = std.mem.indexOf(u8, body, "\"max_tokens\"").?;
+        const idx_msgs = std.mem.indexOf(u8, body, "\"messages\"").?;
+        try std.testing.expect(idx_temp < idx_top_p);
+        try std.testing.expect(idx_top_p < idx_top_k);
+        try std.testing.expect(idx_top_k < idx_min_p);
+        try std.testing.expect(idx_min_p < idx_max_tokens);
+        try std.testing.expect(idx_max_tokens < idx_msgs);
+        // Valid JSON overall.
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectApproxEqAbs(@as(f64, 0.7), obj.get("temperature").?.float, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.9), obj.get("top_p").?.float, 1e-6);
+        try std.testing.expectEqual(@as(i64, 40), obj.get("top_k").?.integer);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.05), obj.get("min_p").?.float, 1e-6);
+        try std.testing.expectEqual(@as(i64, 2048), obj.get("max_tokens").?.integer);
+    }
+
+    // 3. Partial sampling => only the set fields are emitted.
+    {
+        const body = try buildChatRequestJson(a, "m", "w1", null, .{}, &history, .{ .top_k = 0 });
+        defer a.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"top_k\":0") != null);
+        for ([_][]const u8{ "temperature", "top_p", "min_p", "max_tokens" }) |key| {
+            if (std.mem.indexOf(u8, body, key) != null) return error.TestUnexpectedResult;
+        }
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("top_k").?.integer);
+    }
+
+    // 4. `isEmpty` reflects all-null vs any-set.
+    try std.testing.expect((SamplingParams{}).isEmpty());
+    try std.testing.expect(!(SamplingParams{ .min_p = 0.0 }).isEmpty());
 }

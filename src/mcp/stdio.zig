@@ -445,7 +445,7 @@ pub const builtin_tools = [_]ToolDef{
     .{
         .name = "agent_spawn",
         .description = "Spawn a built-in Sushi 5-tool native coding worker (read_file, edit_file, bash, board_post, board_read in-process) pointed at the connected Sushi server.",
-        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the worker.\"},\"name\":{\"type\":\"string\",\"description\":\"Optional human-friendly worker name ([a-z0-9][a-z0-9_-]{0,31}, not 'all') used for @mentions and SUSHI_AGENT_NAME.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist (e.g. 'read_file,edit_file,bash,board_post,board_read').\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking/reasoning effort level.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override.\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt.\"}}}",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the worker.\"},\"name\":{\"type\":\"string\",\"description\":\"Optional human-friendly worker name ([a-z0-9][a-z0-9_-]{0,31}, not 'all') used for @mentions and SUSHI_AGENT_NAME.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist (e.g. 'read_file,edit_file,bash,board_post,board_read').\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking/reasoning effort level.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override.\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt.\"},\"temperature\":{\"type\":\"number\",\"minimum\":0,\"maximum\":2,\"description\":\"Optional sampling temperature (0.0..2.0). Omitted = model default.\"},\"top_p\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"maximum\":1,\"description\":\"Optional nucleus sampling probability (0.0 < top_p <= 1.0). Omitted = model default.\"},\"top_k\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000,\"description\":\"Optional top-k sampling cutoff (0..10000). Omitted = model default.\"},\"min_p\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"Optional min-p sampling floor (0.0..1.0). Omitted = model default.\"},\"max_tokens\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000,\"description\":\"Optional per-turn generation cap (1..1000000). Omitted = model default.\"}}}",
         .handler = handleAgentSpawn,
     },
     .{
@@ -1270,6 +1270,83 @@ fn handleBoardClear(ctx: *ServerCtx, resp_out: Responder, _: ?std.json.ObjectMap
 
 // ── Built-in Sushi Coding Worker Pool Tools ─────────────────────────────
 
+/// Parses one optional bounded float sampling field. `null` JSON values mean "unset".
+fn parseSamplingFloat(
+    allocator: std.mem.Allocator,
+    err_buf: *std.ArrayList(u8),
+    key: []const u8,
+    v: std.json.Value,
+    min: f32,
+    max: f32,
+    exclusive_min: bool,
+) error{InvalidSampling}!?f32 {
+    const raw: f64 = switch (v) {
+        .null => return null,
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => {
+            err_buf.print(allocator, "'{s}' must be a number", .{key}) catch {};
+            return error.InvalidSampling;
+        },
+    };
+    if (!std.math.isFinite(raw)) {
+        err_buf.print(allocator, "'{s}' must be a finite number", .{key}) catch {};
+        return error.InvalidSampling;
+    }
+    const in_range = if (exclusive_min) (raw > min and raw <= max) else (raw >= min and raw <= max);
+    const val: f32 = if (in_range) @floatCast(raw) else 0;
+    const f32_ok = in_range and std.math.isFinite(val) and (!exclusive_min or val > min);
+    if (!f32_ok) {
+        if (exclusive_min) {
+            err_buf.print(allocator, "'{s}' must be greater than {d} and at most {d}", .{ key, min, max }) catch {};
+        } else {
+            err_buf.print(allocator, "'{s}' must be a number between {d} and {d}", .{ key, min, max }) catch {};
+        }
+        return error.InvalidSampling;
+    }
+    return val;
+}
+
+/// Parses one optional bounded integer sampling field. `null` JSON values mean "unset".
+fn parseSamplingU32(
+    allocator: std.mem.Allocator,
+    err_buf: *std.ArrayList(u8),
+    key: []const u8,
+    v: std.json.Value,
+    min: u32,
+    max: u32,
+) error{InvalidSampling}!?u32 {
+    const raw: i64 = switch (v) {
+        .null => return null,
+        .integer => |i| i,
+        else => {
+            err_buf.print(allocator, "'{s}' must be an integer", .{key}) catch {};
+            return error.InvalidSampling;
+        },
+    };
+    if (raw < @as(i64, min) or raw > @as(i64, max)) {
+        err_buf.print(allocator, "'{s}' must be an integer between {d} and {d}", .{ key, min, max }) catch {};
+        return error.InvalidSampling;
+    }
+    return @intCast(raw);
+}
+
+/// Parses the optional `agent_spawn` sampling overrides, rejecting NaN/Inf, wrong types,
+/// and out-of-range values with a precise message in `err_buf`.
+fn parseSamplingParams(
+    allocator: std.mem.Allocator,
+    args: std.json.ObjectMap,
+    err_buf: *std.ArrayList(u8),
+) error{InvalidSampling}!native_worker.SamplingParams {
+    var sp: native_worker.SamplingParams = .{};
+    if (args.get("temperature")) |v| sp.temperature = try parseSamplingFloat(allocator, err_buf, "temperature", v, 0.0, 2.0, false);
+    if (args.get("top_p")) |v| sp.top_p = try parseSamplingFloat(allocator, err_buf, "top_p", v, 0.0, 1.0, true);
+    if (args.get("top_k")) |v| sp.top_k = try parseSamplingU32(allocator, err_buf, "top_k", v, 0, 10_000);
+    if (args.get("min_p")) |v| sp.min_p = try parseSamplingFloat(allocator, err_buf, "min_p", v, 0.0, 1.0, false);
+    if (args.get("max_tokens")) |v| sp.max_tokens = try parseSamplingU32(allocator, err_buf, "max_tokens", v, 1, 1_000_000);
+    return sp;
+}
+
 fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
     const a = ctx.allocator;
     ctx.attachBoardHooks();
@@ -1286,6 +1363,13 @@ fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Ob
         return;
     }
 
+    var serr: std.ArrayList(u8) = .empty;
+    defer serr.deinit(a);
+    const sampling = parseSamplingParams(a, args, &serr) catch {
+        resp_out.sendToolText(if (serr.items.len > 0) serr.items else "Invalid sampling parameters", true);
+        return;
+    };
+
     const res_json = ctx.pool.spawn(.{
         .prompt = prompt,
         .name = getOptString(args, "name"),
@@ -1295,6 +1379,7 @@ fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Ob
         .thinking = getOptString(args, "thinking"),
         .system_prompt = getOptString(args, "system_prompt"),
         .append_system_prompt = getOptString(args, "append_system_prompt"),
+        .sampling = sampling,
     }, cancel_slot) catch |err| {
         const msg = std.fmt.allocPrint(a, "agent_spawn failed: {s}", .{@errorName(err)}) catch return;
         defer a.free(msg);
@@ -3072,4 +3157,167 @@ test "mcp_stdio: agent_log inspects worker logs by id/name, filters categories, 
     )).?;
     defer a.free(unknown_w);
     try expectContains(unknown_w, "\"isError\":true", "agent_log:unknown_worker");
+}
+
+test "mcp_stdio: agent_spawn sampling params (valid accepted, invalid bounds rejected, fields reach the request body)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    // Minimal loopback mock Sushi SSE server: replies "ok" and records the last request body.
+    const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(listen_raw >= 0);
+    const listen_fd: posix.socket_t = @intCast(listen_raw);
+    defer _ = std.c.close(listen_fd);
+    _ = std.c.fcntl(listen_fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    const one: c_int = 1;
+    _ = std.c.setsockopt(listen_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var bind_addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(listen_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(listen_fd, 16));
+    var bound_addr: posix.sockaddr.in = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listen_fd, @ptrCast(&bound_addr), &addr_len));
+    const port = std.mem.bigToNative(u16, bound_addr.port);
+
+    const SamplingMockSrv = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        last_body: [32768]u8 = undefined,
+        last_body_len: usize = 0,
+        mu: std.Io.Mutex = .init,
+
+        fn sendChunk(cfd: posix.socket_t, data: []const u8) bool {
+            var hbuf: [64]u8 = undefined;
+            const hdr = std.fmt.bufPrint(&hbuf, "{x}\r\n", .{data.len}) catch return false;
+            if (std.c.write(cfd, hdr.ptr, hdr.len) <= 0) return false;
+            if (data.len > 0 and std.c.write(cfd, data.ptr, data.len) <= 0) return false;
+            return std.c.write(cfd, "\r\n", 2) > 0;
+        }
+
+        fn handle(self: *@This(), cfd: posix.socket_t) void {
+            defer _ = std.c.close(cfd);
+            var req_buf: [65536]u8 = undefined;
+            var total: usize = 0;
+            while (total < req_buf.len) {
+                const n = std.c.read(cfd, req_buf[total..].ptr, req_buf.len - total);
+                if (n <= 0) break;
+                total += @intCast(n);
+                if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |sep| {
+                    var cl: usize = 0;
+                    if (std.ascii.findIgnoreCase(req_buf[0..sep], "content-length:")) |ci| {
+                        const rest = req_buf[ci + "content-length:".len .. sep];
+                        const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+                        cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
+                    }
+                    if (total >= sep + 4 + cl) break;
+                }
+            }
+            const req = req_buf[0..total];
+            const sep = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return;
+            const body = req[sep + 4 ..];
+            self.mu.lockUncancelable(std.testing.io);
+            self.last_body_len = @min(body.len, self.last_body.len);
+            @memcpy(self.last_body[0..self.last_body_len], body[0..self.last_body_len]);
+            self.mu.unlock(std.testing.io);
+
+            const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if (std.c.write(cfd, hdr.ptr, hdr.len) <= 0) return;
+            _ = sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n");
+            _ = sendChunk(cfd, "data: [DONE]\n\n");
+            _ = sendChunk(cfd, "");
+        }
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                if (self.stop.load(.acquire)) {
+                    _ = std.c.close(cfd);
+                    break;
+                }
+                self.handle(@intCast(cfd));
+            }
+        }
+    };
+
+    var mock = SamplingMockSrv{ .lfd = listen_fd };
+    const srv_t = try std.Thread.spawn(.{}, SamplingMockSrv.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(listen_fd, std.c.SHUT.RDWR);
+        // Wake the blocked `accept` with a throwaway connection so the mock thread can exit.
+        const wake = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (wake >= 0) {
+            var wa: posix.sockaddr.in = .{
+                .family = posix.AF.INET,
+                .port = bound_addr.port,
+                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            _ = std.c.connect(wake, @ptrCast(&wa), @sizeOf(posix.sockaddr.in));
+            _ = std.c.close(wake);
+        }
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(url);
+
+    var ctx = try ServerCtx.init(a, io, url, root_real, null, &builtin_tools, true, null);
+    defer ctx.deinit();
+    var cs: mcp_http.CancelSlot = .{};
+
+    // 1. Invalid bounds / wrong types are rejected BEFORE any spawn (clean tool errors).
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"temperature\":-0.1}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"temperature\":2.1}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"top_p\":0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"top_p\":1.5}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"top_k\":-1}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"top_k\":10001}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"min_p\":1.5}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"max_tokens\":0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"max_tokens\":1000001}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"temperature\":\"hot\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"top_k\":1.5}}}",
+    }) |bad_req| {
+        const resp = (try dispatchJsonRpcLineSync(&ctx, bad_req, &cs)).?;
+        defer a.free(resp);
+        try expectContains(resp, "\"isError\":true", "agent_spawn:sampling_rejected");
+        try expectContains(resp, "must be", "agent_spawn:sampling_message");
+    }
+
+    // 2. Valid sampling args are accepted and reach the outgoing chat request body.
+    const ok_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"sampler\",\"prompt\":\"hi\",\"model\":\"mock\",\"temperature\":0.6,\"top_p\":0.95,\"top_k\":32,\"min_p\":0.02,\"max_tokens\":512}}}",
+        &cs,
+    )).?;
+    defer a.free(ok_resp);
+    try expectContains(ok_resp, "\"isError\":false", "agent_spawn:sampling_ok");
+
+    const st = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"sampler\",\"wait_ms\":3000}}}",
+        &cs,
+    )).?;
+    defer a.free(st);
+    try expectContains(st, "ok", "agent_status:sampling_turn");
+
+    mock.mu.lockUncancelable(io);
+    defer mock.mu.unlock(io);
+    const body = mock.last_body[0..mock.last_body_len];
+    try expectContains(body, "\"temperature\":0.6", "body:temperature");
+    try expectContains(body, "\"top_p\":0.95", "body:top_p");
+    try expectContains(body, "\"top_k\":32", "body:top_k");
+    try expectContains(body, "\"min_p\":0.02", "body:min_p");
+    try expectContains(body, "\"max_tokens\":512", "body:max_tokens");
 }

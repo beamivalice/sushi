@@ -25,6 +25,7 @@ pub const WorkerState = native_worker.WorkerState;
 pub const DeliveryMode = native_worker.DeliveryMode;
 pub const BoardHooks = native_worker.BoardHooks;
 pub const UnreadInfo = native_worker.UnreadInfo;
+pub const SamplingParams = native_worker.SamplingParams;
 
 /// Validates a human-friendly worker name: `1..=32` lowercase ASCII bytes (`[a-z0-9][a-z0-9_-]*`)
 /// and never the reserved broadcast name `"all"`. Reuses `board.isValidSender` directly.
@@ -42,6 +43,8 @@ pub const SpawnRequest = struct {
     append_system_prompt: ?[]const u8 = null,
     /// Optional human-friendly worker name (`isValidWorkerName`); defaults to the worker id.
     name: ?[]const u8 = null,
+    /// Optional per-worker sampling overrides (all-null = server/model defaults).
+    sampling: SamplingParams = .{},
 };
 
 pub const DeliverySummary = struct {
@@ -351,6 +354,7 @@ pub const WorkerPool = struct {
             .append_system_prompt = req.append_system_prompt,
             .initial_prompt = req.prompt,
             .board_hooks = board_hooks_snapshot,
+            .sampling = req.sampling,
         });
 
         // 5. Register atomically under `self.mu`, auto-pruning the oldest `.exited` worker if full.
