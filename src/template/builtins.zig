@@ -195,12 +195,45 @@ fn decode(cs: []const u8) u21 {
     return utf8_seq.decode(cs) orelse 0xFFFD;
 }
 
+fn mapCaseBytes(dst: []u8, src: []const u8, comptime upper: bool) void {
+    @setRuntimeSafety(true);
+    std.debug.assert(dst.len == src.len);
+    const V16 = @Vector(16, u8);
+    const lo16: V16 = @splat(if (upper) 'a' else 'A');
+    const span16: V16 = @splat('z' - 'a');
+    const bit20_16: V16 = @splat(0x20);
+    const zero16: V16 = @splat(0);
+
+    var i: usize = 0;
+    while (i + 16 <= src.len) : (i += 16) {
+        const v: V16 = src[i..][0..16].*;
+        const in_range = (v -% lo16) <= span16;
+        const delta: V16 = @select(u8, in_range, bit20_16, zero16);
+        dst[i..][0..16].* = if (upper) v ^ delta else v | delta;
+    }
+    if (i + 8 <= src.len) {
+        const V8 = @Vector(8, u8);
+        const lo8: V8 = @splat(if (upper) 'a' else 'A');
+        const span8: V8 = @splat('z' - 'a');
+        const bit20_8: V8 = @splat(0x20);
+        const zero8: V8 = @splat(0);
+        const v: V8 = src[i..][0..8].*;
+        const in_range = (v -% lo8) <= span8;
+        const delta: V8 = @select(u8, in_range, bit20_8, zero8);
+        dst[i..][0..8].* = if (upper) v ^ delta else v | delta;
+        i += 8;
+    }
+    for (src[i..], dst[i..]) |c, *o| {
+        o.* = if (upper) std.ascii.toUpper(c) else std.ascii.toLower(c);
+    }
+}
+
 /// ASCII case mapping; other code points are left as they are.
 fn mapCase(r: *Renderer, s: []const u8, comptime upper: bool) Failure![]const u8 {
     @setRuntimeSafety(true);
     try r.charge(s.len);
     const out = try r.arena.alloc(u8, s.len);
-    for (s, out) |c, *o| o.* = if (upper) std.ascii.toUpper(c) else std.ascii.toLower(c);
+    mapCaseBytes(out, s, upper);
     return out;
 }
 
@@ -535,19 +568,67 @@ fn affix(r: *Renderer, s: []const u8, args: []const Value, ends: bool) Failure!b
     return false;
 }
 
+fn escapeHtmlBuf(arena: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8) error{OutOfMemory}!void {
+    @setRuntimeSafety(true);
+    if (s.len > 0) try buf.ensureUnusedCapacity(arena, s.len);
+
+    const V16 = @Vector(16, u8);
+    const B16 = @Vector(16, bool);
+    const all_true: B16 = @splat(true);
+    const v_one: V16 = @splat(0x01);
+    const v_two: V16 = @splat(0x02);
+    const v_amp_sq: V16 = @splat(0x27); // '&' (0x26) and '\'' (0x27)
+    const v_lt_gt: V16 = @splat(0x3E); // '<' (0x3C) and '>' (0x3E)
+    const v_dq: V16 = @splat('"');
+
+    var i: usize = 0;
+    while (i < s.len) {
+        const run_start = i;
+        while (i + 16 <= s.len) {
+            const v: V16 = s[i..][0..16].*;
+            const esc: B16 = @select(
+                bool,
+                (v | v_one) == v_amp_sq,
+                all_true,
+                @select(bool, (v | v_two) == v_lt_gt, all_true, v == v_dq),
+            );
+            if (std.simd.firstTrue(esc)) |lane| {
+                i += @as(usize, lane);
+                break;
+            }
+            i += 16;
+        } else {
+            while (i < s.len) : (i += 1) {
+                switch (s[i]) {
+                    '&', '<', '>', '\'', '"' => break,
+                    else => {},
+                }
+            }
+        }
+        if (i > run_start) {
+            try buf.appendSlice(arena, s[run_start..i]);
+        }
+        if (i == s.len) break;
+
+        const c = s[i];
+        i += 1;
+        switch (c) {
+            '&' => try buf.appendSlice(arena, "&amp;"),
+            '<' => try buf.appendSlice(arena, "&lt;"),
+            '>' => try buf.appendSlice(arena, "&gt;"),
+            '\'' => try buf.appendSlice(arena, "&#39;"),
+            '"' => try buf.appendSlice(arena, "&#34;"),
+            else => unreachable,
+        }
+    }
+}
+
 fn escapeHtml(r: *Renderer, s: []const u8) Failure![]const u8 {
     @setRuntimeSafety(true);
     try r.scan(s.len);
     value.spend(s.len / 64 + 1);
     var buf = std.ArrayList(u8).empty;
-    for (s) |c| switch (c) {
-        '&' => try buf.appendSlice(r.arena, "&amp;"),
-        '<' => try buf.appendSlice(r.arena, "&lt;"),
-        '>' => try buf.appendSlice(r.arena, "&gt;"),
-        '\'' => try buf.appendSlice(r.arena, "&#39;"),
-        '"' => try buf.appendSlice(r.arena, "&#34;"),
-        else => try buf.append(r.arena, c),
-    };
+    try escapeHtmlBuf(r.arena, &buf, s);
     try r.charge(buf.items.len);
     return buf.items;
 }
@@ -2412,4 +2493,175 @@ test "strftime_now: accepts valid 0-byte locale output below 256*fmt.len and rej
         defer testing.allocator.free(out);
         try testing.expectEqualStrings("", out);
     }
+}
+
+fn mapCaseScalarRef(dst: []u8, src: []const u8, comptime upper: bool) void {
+    @setRuntimeSafety(true);
+    for (src, dst) |c, *o| o.* = if (upper) std.ascii.toUpper(c) else std.ascii.toLower(c);
+}
+
+fn expectMapCaseParity(src: []const u8) !void {
+    @setRuntimeSafety(true);
+    const ref_up = try testing.allocator.alloc(u8, src.len);
+    defer testing.allocator.free(ref_up);
+    const got_up = try testing.allocator.alloc(u8, src.len);
+    defer testing.allocator.free(got_up);
+    mapCaseScalarRef(ref_up, src, true);
+    mapCaseBytes(got_up, src, true);
+    try testing.expectEqualSlices(u8, ref_up, got_up);
+
+    const ref_lo = try testing.allocator.alloc(u8, src.len);
+    defer testing.allocator.free(ref_lo);
+    const got_lo = try testing.allocator.alloc(u8, src.len);
+    defer testing.allocator.free(got_lo);
+    mapCaseScalarRef(ref_lo, src, false);
+    mapCaseBytes(got_lo, src, false);
+    try testing.expectEqualSlices(u8, ref_lo, got_lo);
+}
+
+test "mapCase: vectorized ASCII case mapping matches scalar reference across lengths, all 256 bytes, and boundary lanes" {
+    const lengths = [_]usize{ 0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 257 };
+
+    var all257: [257]u8 = undefined;
+    for (&all257, 0..) |*b, idx| b.* = @intCast(idx & 0xFF);
+    for (lengths) |len| {
+        try expectMapCaseParity(all257[0..len]);
+    }
+    // Full 0x00..0xFF slice plus shifted offsets so every byte hits every lane 0..15.
+    try expectMapCaseParity(all257[0..256]);
+    for (0..16) |shift| {
+        var shifted: [256]u8 = undefined;
+        for (&shifted, 0..) |*b, idx| b.* = @intCast((idx + shift) & 0xFF);
+        try expectMapCaseParity(&shifted);
+    }
+
+    // Boundary characters around 'A'..'Z' and 'a'..'z' at every lane 0..15 and in the tail.
+    const boundaries = [_]u8{ '@', 'A', 'Z', '[', '`', 'a', 'z', '{' };
+    for (boundaries) |ch| {
+        for (0..16) |lane| {
+            var buf32: [32]u8 = @splat('0');
+            buf32[lane] = ch;
+            try expectMapCaseParity(&buf32);
+
+            var buf32_hi: [32]u8 = @splat('9');
+            buf32_hi[16 + lane] = ch;
+            try expectMapCaseParity(&buf32_hi);
+        }
+        for (1..16) |tail_len| {
+            var buf: [31]u8 = @splat(' ');
+            for (0..tail_len) |tpos| {
+                @memset(buf[0 .. 16 + tail_len], ' ');
+                buf[16 + tpos] = ch;
+                try expectMapCaseParity(buf[0 .. 16 + tail_len]);
+            }
+        }
+    }
+
+    // End-to-end filter check through template rendering.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var diag = template.Diagnostic{};
+    const got = try renderForTest(
+        arena_state.allocator(),
+        "{{ 'AbCdEfGhIjKlMnOpQrStUvWxYz@[{`}' | upper }}|{{ 'AbCdEfGhIjKlMnOpQrStUvWxYz@[{`}' | lower }}",
+        "[]",
+        null,
+        "{}",
+        false,
+        &diag,
+    );
+    try testing.expectEqualStrings("ABCDEFGHIJKLMNOPQRSTUVWXYZ@[{`}|abcdefghijklmnopqrstuvwxyz@[{`}", got);
+}
+
+fn escapeHtmlScalarRef(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]u8 {
+    @setRuntimeSafety(true);
+    var buf = std.ArrayList(u8).empty;
+    errdefer buf.deinit(arena);
+    for (s) |c| switch (c) {
+        '&' => try buf.appendSlice(arena, "&amp;"),
+        '<' => try buf.appendSlice(arena, "&lt;"),
+        '>' => try buf.appendSlice(arena, "&gt;"),
+        '\'' => try buf.appendSlice(arena, "&#39;"),
+        '"' => try buf.appendSlice(arena, "&#34;"),
+        else => try buf.append(arena, c),
+    };
+    return buf.toOwnedSlice(arena);
+}
+
+fn expectEscapeHtmlParity(s: []const u8) !void {
+    @setRuntimeSafety(true);
+    const ref = try escapeHtmlScalarRef(testing.allocator, s);
+    defer testing.allocator.free(ref);
+
+    var got = std.ArrayList(u8).empty;
+    defer got.deinit(testing.allocator);
+    try escapeHtmlBuf(testing.allocator, &got, s);
+
+    try testing.expectEqualSlices(u8, ref, got.items);
+}
+
+test "escapeHtml: vectorized HTML escaping matches scalar reference across lengths, all 256 bytes, and every lane" {
+    const lengths = [_]usize{ 0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 257 };
+
+    var plain_buf: [257]u8 = undefined;
+    for (&plain_buf, 0..) |*b, idx| {
+        const cand: u8 = @intCast('a' + (idx % 26));
+        b.* = cand;
+    }
+
+    var dense_buf: [257]u8 = undefined;
+    const dense_pat = "&<>'\"x";
+    for (&dense_buf, 0..) |*b, idx| {
+        b.* = dense_pat[idx % dense_pat.len];
+    }
+
+    for (lengths) |len| {
+        try expectEscapeHtmlParity(plain_buf[0..len]);
+        try expectEscapeHtmlParity(dense_buf[0..len]);
+    }
+
+    // All 256 byte values individually and together (verifies bit-mask predicates have zero false positives).
+    var all_bytes: [256]u8 = undefined;
+    for (&all_bytes, 0..) |*b, idx| {
+        b.* = @intCast(idx);
+        try expectEscapeHtmlParity(all_bytes[idx .. idx + 1]);
+    }
+    try expectEscapeHtmlParity(&all_bytes);
+
+    // Every one of the 5 escaped characters at every lane 0..15 (chunks 0 & 1) and in the tail.
+    const specials = [_]u8{ '&', '<', '>', '\'', '"' };
+    for (specials) |sp| {
+        for (0..16) |lane| {
+            var buf32: [32]u8 = @splat('x');
+            buf32[lane] = sp;
+            try expectEscapeHtmlParity(&buf32);
+
+            var buf32_hi: [32]u8 = @splat('y');
+            buf32_hi[16 + lane] = sp;
+            try expectEscapeHtmlParity(&buf32_hi);
+        }
+        for (1..16) |tail_len| {
+            var buf: [31]u8 = @splat('z');
+            for (0..tail_len) |tpos| {
+                @memset(buf[0 .. 16 + tail_len], 'z');
+                buf[16 + tpos] = sp;
+                try expectEscapeHtmlParity(buf[0 .. 16 + tail_len]);
+            }
+        }
+    }
+
+    // End-to-end Markup escaping check through template rendering.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var diag = template.Diagnostic{};
+    const got = try renderForTest(
+        arena_state.allocator(),
+        "{{ ('prefix:' | safe) + '0123456789abcdef<&>\"\\'tail' }}",
+        "[]",
+        null,
+        "{}",
+        false,
+        &diag,
+    );
+    try testing.expectEqualStrings("prefix:0123456789abcdef&lt;&amp;&gt;&#34;&#39;tail", got);
 }
