@@ -935,7 +935,7 @@ test "looseEmitString: the 16-byte ordinary-run copy matches the per-byte walk" 
             defer want.deinit(allocator);
             var got: std.ArrayList(u8) = .empty;
             defer got.deinit(allocator);
-            const want_end = try Scalar.emit(allocator, &want, body, 0, ctx);
+            const want_end = try Scalar(allocator, &want, body, 0, ctx);
             const got_end = try looseEmitString(allocator, &got, body, 0, ctx);
             try testing.expectEqual(want_end, got_end);
             try testing.expectEqualSlices(u8, want.items, got.items);
