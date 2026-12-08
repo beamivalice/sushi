@@ -3643,6 +3643,39 @@ test "qwen4 ngram wide bf16 batched RowCache insert populates cache across worke
     }
     try testing.expect(kept >= 6);
     try testing.expectEqual(@as(usize, 8) - admitted, kept);
+
+    // 4. Adversarial wide BF16 edge cases: empty ids, all-duplicate >64 ids, zero-cap override, and out-of-range id.
+    {
+        var empty_out: [0]u16 = .{};
+        try tbl.gatherBf16Checked(a, &.{}, &empty_out, 0);
+
+        var dup_ids: [80]i64 = @splat(17);
+        const dup_out = try a.alloc(u16, dup_ids.len * dim);
+        defer a.free(dup_out);
+        try tbl.gatherBf16Checked(a, &dup_ids, dup_out, 0);
+        for (0..dup_ids.len) |i| {
+            for (0..dim) |d| {
+                const want: u16 = @truncate(0x3F80 +% 17 *% 17 +% d *% 3);
+                try testing.expectEqual(want, dup_out[i * dim + d]);
+            }
+        }
+
+        // Invalid row id (negative or >= rows) in a wide BF16 batch returns NgramReadFailed cleanly without crashing.
+        var bad_ids: [70]i64 = undefined;
+        for (&bad_ids, 0..) |*r, i| r.* = @intCast(i);
+        bad_ids[35] = -1;
+        const bad_out = try a.alloc(u16, bad_ids.len * dim);
+        defer a.free(bad_out);
+        try testing.expectError(error.NgramReadFailed, tbl.gatherBf16Checked(a, &bad_ids, bad_out, 0));
+
+        // Zero-cap cache override disables row_cache identically in bill & runtime.
+        engram_store.cache_rows_override = 0;
+        defer engram_store.cache_rows_override = null;
+        var tbl_zero = try NgramTable.openBf16WithRamBytes(a, root[0..root_len], 128 * (@as(u64, 1) << 30));
+        defer tbl_zero.close();
+        try testing.expect(tbl_zero.row_cache == null);
+        try tbl_zero.gatherBf16Checked(a, &dup_ids, dup_out, 0);
+    }
 }
 
 test "qwen4 ngram decodeBf16Row matches scalar bf16ToF32 bit-for-bit across lengths, unaligned slices, and special values" {

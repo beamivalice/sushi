@@ -790,6 +790,7 @@ pub fn linkSegAt(fs: *const kv_disk_fs.Fs, writer: ?*disk_writer.Writer, root: [
 }
 
 pub fn deleteSegFilesAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, writer: ?*disk_writer.Writer, dir_abs: []const u8, letter: u8, from: usize, to: usize) void {
+    if (from >= to) return;
     for (from..to) |j| {
         const path = std.fmt.allocPrint(allocator, "{s}/{c}{d:0>5}.safetensors", .{ dir_abs, letter, j }) catch continue;
         defer allocator.free(path);
@@ -829,11 +830,15 @@ pub fn writeSegmentsAt(
             n = 0;
             continue;
         }
-        const need = std.math.cast(c_int, @as(u64, n) * span / g.div) orelse {
+        const seg_rows: u64 = span / g.div;
+        if (seg_rows == 0 or sh[g.axis] <= 0) {
             n = 0;
             continue;
-        };
-        if (sh[g.axis] < need) n = 0;
+        }
+        // Leave at least one row of every growing tensor in the tail file so neither `qsa.safetensors`
+        // nor `spec.safetensors` ever persists a 0-row tensor on off-grid boundaries.
+        const max_n: u32 = @intCast(@min((@as(u64, @intCast(sh[g.axis])) - 1) / seg_rows, std.math.maxInt(u32)));
+        if (n > max_n) n = max_n;
     }
     var segs = std.ArrayList(SideSeg).empty;
     errdefer segs.deinit(allocator);

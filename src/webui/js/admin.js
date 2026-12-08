@@ -265,11 +265,14 @@ function historyRates(prev, row, gapMs, idx = { t: 0, gen: 1, pre: 2 }) {
 // 2s sample-boundary spikes when `inflight_prefill_tokens` steps in whole prefill chunks.
 function liveSessionPrefillRate(sessions) {
   let rate = 0;
-  for (const s of sessions || []) {
+  for (const s of Array.isArray(sessions) ? sessions : []) {
     if (s?.phase !== "prefill" || !s.prefill) continue;
     const fresh = Math.max(0, (Number(s.prefill.processed) || 0) - (Number(s.prefill.cache) || 0));
     const ms = Number(s.prefill.time_ms) || 0;
-    if (fresh > 0 && ms > 0) rate += fresh / (ms / 1000);
+    if (fresh > 0 && ms > 0) {
+      const r = fresh / (ms / 1000);
+      if (Number.isFinite(r) && r > 0) rate += r;
+    }
   }
   return Number.isFinite(rate) && rate > 0 ? rate : 0;
 }

@@ -526,7 +526,10 @@ pub fn sliceExtraKvToPos(
     s: mlx.mlx_stream,
 ) !struct { k: mlx.mlx_array, v: mlx.mlx_array } {
     if (keep_pos == 0) return error.MlxError;
-    if (mlx.mlx_array_dtype(k_arr) == .uint8 and mlx.mlx_array_ndim(k_arr) == 1) {
+    const k_is_u8 = mlx.mlx_array_dtype(k_arr) == .uint8 and mlx.mlx_array_ndim(k_arr) == 1;
+    const v_is_u8 = mlx.mlx_array_dtype(v_arr) == .uint8 and mlx.mlx_array_ndim(v_arr) == 1;
+    if (k_is_u8 != v_is_u8) return error.MlxError;
+    if (k_is_u8) {
         try mlx.check(mlx.mlx_array_eval(k_arr));
         try mlx.check(mlx.mlx_array_eval(v_arr));
         const k_len = mlx.mlx_array_size(k_arr);
@@ -605,7 +608,8 @@ pub fn sliceExtraKvToPos(
 
     const ksh = mlx.getShape(k_arr);
     const vsh = mlx.getShape(v_arr);
-    if (ksh.len != 4 or vsh.len != 4 or ksh[2] != vsh[2]) return error.MlxError;
+    if (mlx.mlx_array_dtype(k_arr) != mlx.mlx_array_dtype(v_arr)) return error.MlxError;
+    if (ksh.len != 4 or vsh.len != 4 or !std.mem.eql(c_int, ksh, vsh) or ksh[2] <= 0) return error.MlxError;
     if (keep_pos > @as(usize, @intCast(ksh[2]))) return error.QsaHistoryGap;
     if (keep_pos == @as(usize, @intCast(ksh[2]))) {
         var ko = mlx.mlx_array_new();
@@ -641,7 +645,10 @@ pub fn splitExtraKvForDisk(
 ) !SplitExtraKv {
     var out: SplitExtraKv = .{};
     errdefer out.deinit();
-    if (mlx.mlx_array_dtype(k_arr) == .uint8 and mlx.mlx_array_ndim(k_arr) == 1) {
+    const k_is_u8 = mlx.mlx_array_dtype(k_arr) == .uint8 and mlx.mlx_array_ndim(k_arr) == 1;
+    const v_is_u8 = mlx.mlx_array_dtype(v_arr) == .uint8 and mlx.mlx_array_ndim(v_arr) == 1;
+    if (k_is_u8 != v_is_u8) return error.MlxError;
+    if (k_is_u8) {
         try mlx.check(mlx.mlx_array_eval(k_arr));
         try mlx.check(mlx.mlx_array_eval(v_arr));
         const k_len = mlx.mlx_array_size(k_arr);
@@ -683,7 +690,8 @@ pub fn splitExtraKvForDisk(
 
     const ksh = mlx.getShape(k_arr);
     const vsh = mlx.getShape(v_arr);
-    if (ksh.len != 4 or vsh.len != 4) return error.MlxError;
+    if (mlx.mlx_array_dtype(k_arr) != mlx.mlx_array_dtype(v_arr)) return error.MlxError;
+    if (ksh.len != 4 or vsh.len != 4 or !std.mem.eql(c_int, ksh, vsh)) return error.MlxError;
     const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
     defer if (owned_wide) |w| w.end();
     const perm = [_]c_int{ 0, 2, 1, 3 };
@@ -1218,7 +1226,9 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
             // Core GDN: pending_a = [E, K-1, C], pending_b = [E, hv, dv, dk]
             const csh = mlx.getShape(le.pending_a);
             const ssh = mlx.getShape(le.pending_b);
-            if (csh.len != 3 or ssh.len != 4 or @as(usize, @intCast(csh[0])) != le.extra_ssm.len or @as(usize, @intCast(ssh[0])) != le.extra_ssm.len) return;
+            if (csh.len != 3 or ssh.len != 4 or csh[0] <= 0 or ssh[0] <= 0 or
+                @as(usize, @intCast(csh[0])) != le.extra_ssm.len or @as(usize, @intCast(ssh[0])) != le.extra_ssm.len)
+                return error.MlxError;
             for (le.extra_ssm, 0..) |*xs, i| {
                 const p: c_int = @intCast(i);
                 var cv = mlx.mlx_array_new();
@@ -1241,7 +1251,10 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
 
         // Core QSA: unpack extra-pass K/V into `le.extra_kv`.
         if (le.extra_kv) |*kv| if (kv.entries.len > 0) {
-            if (mlx.mlx_array_dtype(le.pending_a) == .uint8 and mlx.mlx_array_ndim(le.pending_a) == 1) {
+            const a_is_u8 = mlx.mlx_array_dtype(le.pending_a) == .uint8 and mlx.mlx_array_ndim(le.pending_a) == 1;
+            const b_is_u8 = mlx.mlx_array_dtype(le.pending_b) == .uint8 and mlx.mlx_array_ndim(le.pending_b) == 1;
+            if (a_is_u8 != b_is_u8) return error.MlxError;
+            if (a_is_u8) {
                 // Quantized KV U8 pack: validate identical 24-byte header, positive dims, and exact byte length.
                 try mlx.check(mlx.mlx_array_eval(le.pending_a));
                 try mlx.check(mlx.mlx_array_eval(le.pending_b));
@@ -1292,7 +1305,10 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
                 // Dense BF16 [E, kv_h, pos, hd].
                 const ksh = mlx.getShape(le.pending_a);
                 const vsh = mlx.getShape(le.pending_b);
-                if (ksh.len != 4 or vsh.len != 4 or @as(usize, @intCast(ksh[0])) != kv.entries.len) return;
+                if (mlx.mlx_array_dtype(le.pending_a) != mlx.mlx_array_dtype(le.pending_b) or
+                    ksh.len != 4 or vsh.len != 4 or !std.mem.eql(c_int, ksh, vsh) or
+                    ksh[0] <= 0 or ksh[2] <= 0 or @as(usize, @intCast(ksh[0])) != kv.entries.len)
+                    return error.MlxError;
                 const pos: usize = @intCast(ksh[2]);
                 for (kv.entries, 0..) |*ent, i| {
                     const p: c_int = @intCast(i);
@@ -3033,6 +3049,7 @@ pub fn checkpointQsaCoversPos(cp: *const SSMCheckpoint, src: *const SSMCheckpoin
     var pblocks: c_int = 0;
     var ratio: c_int = 4;
     for (src.layers) |*l| {
+        if (!snapshotHasQsaHistory(l)) continue;
         if (l.qsa_ratio > 0) ratio = l.qsa_ratio;
         if (l.qsa_pooled.ctx == null) continue;
         has_pooled = true;
@@ -6090,5 +6107,72 @@ test "ensureLoopLayerExtra OOM leaves extra_kv null (no double-free) and frees p
 
         try testing.expectError(error.OutOfMemory, ensureLoopLayerExtra(&entry, testing.failing_allocator, 2, null));
         try testing.expect(loopExtraOf(&entry) == null);
+    }
+}
+
+test "deephunt: unpackPendingLoopExtra rejects loop pass-count mismatch and asymmetric extra-KV shapes/dtypes" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    // 1. Dense BF16 extra-pass QSA KV with E=2 unpacked into E=1 slot must return an error, not silently succeed.
+    {
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+        defer ssmFreeQsaState(&entry);
+        const le = try ensureLoopLayerExtra(&entry, a, 1, .dense);
+        try mlx.check(mlx.mlx_ones(&le.pending_a, &[_]c_int{ 2, 2, 8, 16 }, 4, .bfloat16, s));
+        try mlx.check(mlx.mlx_ones(&le.pending_b, &[_]c_int{ 2, 2, 8, 16 }, 4, .bfloat16, s));
+        le.pending_is_qsa = true;
+        try testing.expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
+        try testing.expect(!le.extra_kv.?.entries[0].initialized);
+    }
+
+    // 2. Dense BF16 extra-pass QSA KV with mismatched K/V shapes (`vsh[0] != ksh[0]` or `vsh[2] != ksh[2]`) must error.
+    {
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+        defer ssmFreeQsaState(&entry);
+        const le = try ensureLoopLayerExtra(&entry, a, 2, .dense);
+        try mlx.check(mlx.mlx_ones(&le.pending_a, &[_]c_int{ 2, 2, 8, 16 }, 4, .bfloat16, s));
+        try mlx.check(mlx.mlx_ones(&le.pending_b, &[_]c_int{ 1, 2, 8, 16 }, 4, .bfloat16, s));
+        le.pending_is_qsa = true;
+        try testing.expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
+    }
+
+    // 3. Core GDN stacked extra-pass state with E=2 unpacked into E=1 slot must return an error, not silently succeed.
+    {
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+        defer ssmFreeQsaState(&entry);
+        const le = try ensureLoopLayerExtra(&entry, a, 1, null);
+        try mlx.check(mlx.mlx_ones(&le.pending_a, &[_]c_int{ 2, 3, 8 }, 3, .bfloat16, s));
+        try mlx.check(mlx.mlx_ones(&le.pending_b, &[_]c_int{ 2, 2, 4, 4 }, 4, .float32, s));
+        le.pending_is_qsa = false;
+        try testing.expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
+        try testing.expect(!le.extra_ssm[0].initialized);
+    }
+
+    // 4. Asymmetric dtypes (`k_arr` 1D uint8 vs `v_arr` 4D bf16, and 4D f32 vs 4D bf16) must fail cleanly.
+    {
+        var k_u8 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_u8);
+        try mlx.check(mlx.mlx_zeros(&k_u8, &[_]c_int{32}, 1, .uint8, s));
+        var v_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v_bf);
+        try mlx.check(mlx.mlx_ones(&v_bf, &[_]c_int{ 1, 2, 8, 16 }, 4, .bfloat16, s));
+        try testing.expectError(error.MlxError, sliceExtraKvToPos(a, k_u8, v_bf, 4, s));
+        try testing.expectError(error.MlxError, splitExtraKvForDisk(a, k_u8, v_bf, s));
+
+        var k_f32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_f32);
+        try mlx.check(mlx.mlx_ones(&k_f32, &[_]c_int{ 1, 2, 8, 16 }, 4, .float32, s));
+        try testing.expectError(error.MlxError, sliceExtraKvToPos(a, k_f32, v_bf, 4, s));
+        try testing.expectError(error.MlxError, splitExtraKvForDisk(a, k_f32, v_bf, s));
+
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+        defer ssmFreeQsaState(&entry);
+        const le = try ensureLoopLayerExtra(&entry, a, 1, .dense);
+        try mlx.check(mlx.mlx_ones(&le.pending_a, &[_]c_int{ 1, 2, 8, 16 }, 4, .float32, s));
+        try mlx.check(mlx.mlx_ones(&le.pending_b, &[_]c_int{ 1, 2, 8, 16 }, 4, .bfloat16, s));
+        le.pending_is_qsa = true;
+        try testing.expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
     }
 }

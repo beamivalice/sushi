@@ -575,15 +575,24 @@ fn buildTrimmedQsaSafetensors(
     const Slice = struct {
         key: []const u8,
         dtype: []const u8,
+        dim0: u64,
         new_dim1: u64,
         tail_shape: []const std.json.Value,
-        bytes: []const u8,
+        old_plane_bytes: usize,
+        new_plane_bytes: usize,
+        src_bytes: []const u8,
     };
     var slices = std.ArrayList(Slice).empty;
     defer slices.deinit(allocator);
     var total_data: usize = 0;
 
     const Slicer = struct {
+        fn isExtraKvKey(key: []const u8) bool {
+            return std.mem.endsWith(u8, key, ".xk") or std.mem.endsWith(u8, key, ".xv") or
+                std.mem.endsWith(u8, key, ".xks") or std.mem.endsWith(u8, key, ".xkb") or
+                std.mem.endsWith(u8, key, ".xvs") or std.mem.endsWith(u8, key, ".xvb");
+        }
+
         fn appendFrom(
             alloc: std.mem.Allocator,
             out_slices: *std.ArrayList(Slice),
@@ -591,7 +600,7 @@ fn buildTrimmedQsaSafetensors(
             raw: []const u8,
             data_base: usize,
             root_obj: std.json.ObjectMap,
-            want_kind: enum { pooled, aux },
+            want_kind: enum { growing, aux },
             old_rows_in: ?u32,
             tot_rows: u32,
             t_rows: u32,
@@ -604,9 +613,10 @@ fn buildTrimmedQsaSafetensors(
                 if (std.mem.eql(u8, key, "__metadata__")) continue;
                 if (!isSafeQsaTensorKey(key)) return false;
                 const is_pooled = std.mem.endsWith(u8, key, ".pooled");
+                const is_extra_kv = isExtraKvKey(key);
                 const is_aux = std.mem.endsWith(u8, key, ".aux");
-                if (!is_pooled and !is_aux) return false;
-                if (want_kind == .pooled and !is_pooled) continue;
+                if (!is_pooled and !is_extra_kv and !is_aux) return false;
+                if (want_kind == .growing and !is_pooled and !is_extra_kv) continue;
                 if (want_kind == .aux and !is_aux) continue;
 
                 if (kv.value_ptr.* != .object) return false;
@@ -619,29 +629,30 @@ fn buildTrimmedQsaSafetensors(
                 const shape_v = obj.get("shape") orelse return false;
                 if (shape_v != .array or shape_v.array.items.len < 2) return false;
                 const shape_items = shape_v.array.items;
-                if (shape_items[0] != .integer or shape_items[0].integer != 1) return false;
+                if (shape_items[0] != .integer or shape_items[0].integer <= 0) return false;
                 if (shape_items[1] != .integer or shape_items[1].integer <= 0) return false;
+                const dim0: u64 = @intCast(shape_items[0].integer);
                 const old_dim1: u64 = @intCast(shape_items[1].integer);
 
-                const new_dim1: u64 = switch (want_kind) {
-                    .pooled => blk: {
-                        const nb = @as(u64, t_rows) / @as(u64, rat);
-                        if (nb == 0) {
-                            if (k_segs > 0) continue;
-                            return false;
-                        }
-                        if (nb > old_dim1) return false;
-                        break :blk nb;
-                    },
-                    .aux => blk: {
-                        const old_rows = old_rows_in orelse return false;
-                        if (old_rows < tot_rows or old_dim1 > old_rows) return false;
-                        const old_ring_start: u64 = @as(u64, old_rows) - old_dim1;
-                        if (@as(u64, tot_rows) <= old_ring_start) continue;
-                        const keep = @as(u64, tot_rows) - old_ring_start;
-                        if (keep == 0 or keep > old_dim1) return false;
-                        break :blk keep;
-                    },
+                const new_dim1: u64 = if (is_pooled) blk: {
+                    const nb = @as(u64, t_rows) / @as(u64, rat);
+                    if (nb == 0) {
+                        if (k_segs > 0) continue;
+                        return false;
+                    }
+                    if (nb > old_dim1) return false;
+                    break :blk nb;
+                } else if (is_extra_kv) blk: {
+                    if (t_rows == 0 or @as(u64, t_rows) > old_dim1) return false;
+                    break :blk @as(u64, t_rows);
+                } else blk: {
+                    const old_rows = old_rows_in orelse return false;
+                    if (old_rows < tot_rows or old_dim1 > old_rows) return false;
+                    const old_ring_start: u64 = @as(u64, old_rows) - old_dim1;
+                    if (@as(u64, tot_rows) <= old_ring_start) continue;
+                    const keep = @as(u64, tot_rows) - old_ring_start;
+                    if (keep == 0 or keep > old_dim1) return false;
+                    break :blk keep;
                 };
 
                 var inner: u64 = elem_bytes;
@@ -649,8 +660,14 @@ fn buildTrimmedQsaSafetensors(
                     if (dim_v != .integer or dim_v.integer <= 0) return false;
                     inner = std.math.mul(u64, inner, @intCast(dim_v.integer)) catch return false;
                 }
-                const new_len_u64 = std.math.mul(u64, new_dim1, inner) catch return false;
-                const new_len = std.math.cast(usize, new_len_u64) orelse return false;
+                const old_plane_u64 = std.math.mul(u64, old_dim1, inner) catch return false;
+                const new_plane_u64 = std.math.mul(u64, new_dim1, inner) catch return false;
+                const old_total_u64 = std.math.mul(u64, dim0, old_plane_u64) catch return false;
+                const new_total_u64 = std.math.mul(u64, dim0, new_plane_u64) catch return false;
+                const old_plane_bytes = std.math.cast(usize, old_plane_u64) orelse return false;
+                const new_plane_bytes = std.math.cast(usize, new_plane_u64) orelse return false;
+                const old_total_bytes = std.math.cast(usize, old_total_u64) orelse return false;
+                const new_total_bytes = std.math.cast(usize, new_total_u64) orelse return false;
 
                 const offs_v = obj.get("data_offsets") orelse return false;
                 if (offs_v != .array or offs_v.array.items.len != 2) return false;
@@ -658,25 +675,28 @@ fn buildTrimmedQsaSafetensors(
                 if (offs_v.array.items[0].integer < 0 or offs_v.array.items[1].integer < offs_v.array.items[0].integer) return false;
                 const off0 = std.math.cast(usize, offs_v.array.items[0].integer) orelse return false;
                 const off1 = std.math.cast(usize, offs_v.array.items[1].integer) orelse return false;
-                if (off1 - off0 < new_len) return false;
+                if (off1 - off0 < old_total_bytes) return false;
                 const src_start = std.math.add(usize, data_base, off0) catch return false;
-                const src_end = std.math.add(usize, src_start, new_len) catch return false;
+                const src_end = std.math.add(usize, src_start, old_total_bytes) catch return false;
                 if (src_end > raw.len) return false;
 
-                out_total.* = std.math.add(usize, out_total.*, new_len) catch return false;
+                out_total.* = std.math.add(usize, out_total.*, new_total_bytes) catch return false;
                 out_slices.append(alloc, .{
                     .key = key,
                     .dtype = dtype_v.string,
+                    .dim0 = dim0,
                     .new_dim1 = new_dim1,
                     .tail_shape = shape_items[2..],
-                    .bytes = raw[src_start..src_end],
+                    .old_plane_bytes = old_plane_bytes,
+                    .new_plane_bytes = new_plane_bytes,
+                    .src_bytes = raw[src_start..src_end],
                 }) catch return false;
             }
             return true;
         }
     };
 
-    if (!Slicer.appendFrom(allocator, &slices, &total_data, pooled_raw, pooled_data_base, parsed_pooled.value.object, .pooled, old_rows_opt, total_rows, tail_rows, keep_segs, ratio)) {
+    if (!Slicer.appendFrom(allocator, &slices, &total_data, pooled_raw, pooled_data_base, parsed_pooled.value.object, .growing, old_rows_opt, total_rows, tail_rows, keep_segs, ratio)) {
         return null;
     }
     const aux_obj = if (parsed_aux) |pa| pa.value.object else parsed_pooled.value.object;
@@ -696,12 +716,13 @@ fn buildTrimmedQsaSafetensors(
     hdr.print(allocator, "{{\"__metadata__\":{{\"qsa_ratio\":\"{d}\",\"qsa_rows\":\"{d}\"}}", .{ ratio, total_rows }) catch return null;
     var cur_off: usize = 0;
     for (slices.items) |sl| {
-        hdr.print(allocator, ",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[1,{d}", .{ sl.key, sl.dtype, sl.new_dim1 }) catch return null;
+        const out_bytes = @as(usize, @intCast(sl.dim0)) * sl.new_plane_bytes;
+        hdr.print(allocator, ",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}", .{ sl.key, sl.dtype, sl.dim0, sl.new_dim1 }) catch return null;
         for (sl.tail_shape) |dim_v| {
             hdr.print(allocator, ",{d}", .{dim_v.integer}) catch return null;
         }
-        hdr.print(allocator, "],\"data_offsets\":[{d},{d}]}}", .{ cur_off, cur_off + sl.bytes.len }) catch return null;
-        cur_off += sl.bytes.len;
+        hdr.print(allocator, "],\"data_offsets\":[{d},{d}]}}", .{ cur_off, cur_off + out_bytes }) catch return null;
+        cur_off += out_bytes;
     }
     hdr.append(allocator, '}') catch return null;
     while (hdr.items.len % 8 != 0) hdr.append(allocator, ' ') catch return null;
@@ -712,8 +733,11 @@ fn buildTrimmedQsaSafetensors(
     @memcpy(out[8 .. 8 + hdr.items.len], hdr.items);
     var dst: usize = 8 + hdr.items.len;
     for (slices.items) |sl| {
-        @memcpy(out[dst .. dst + sl.bytes.len], sl.bytes);
-        dst += sl.bytes.len;
+        for (0..@as(usize, @intCast(sl.dim0))) |b| {
+            const sp = b * sl.old_plane_bytes;
+            @memcpy(out[dst .. dst + sl.new_plane_bytes], sl.src_bytes[sp .. sp + sl.new_plane_bytes]);
+            dst += sl.new_plane_bytes;
+        }
     }
     return out;
 }

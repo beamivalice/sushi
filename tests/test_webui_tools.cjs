@@ -808,6 +808,15 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
   assert.equal(perfEl('perfTools').textContent, 'none', 'Last request shows none when tools is undefined');
   perfMon.begin([]);
   assert.equal(perfEl('perfTools').textContent, 'none', 'Last request shows none when tools is empty');
+  // XSS payload in tool name must land in textContent verbatim without HTML interpretation; non-string names skipped.
+  perfMon.begin([
+    { type: 'function', function: { name: '<img src=x onerror=alert(1)>' } },
+    { type: 'function', function: { name: '' } },
+    { type: 'function', function: { name: 42 } },
+    { type: 'function', function: { name: {} } },
+    { name: 'safe_tool' },
+  ]);
+  assert.equal(perfEl('perfTools').textContent, '<img src=x onerror=alert(1)>, safe_tool', 'perfTools renders literal textContent and ignores non-string tool names');
 
   // streamReply passes reqBody.tools ?? null into perfMon.begin.
   const reqBodyToolsSeen = [];
@@ -916,5 +925,16 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
   assert.deepEqual(Array.from(ctx.pendingImages), [], 'forking while editing clears edited pendingImages');
   assert.ok(composerAttachRenders > attachBefore, 'forking while editing refreshes composer attachments');
   assert.ok(autosizeCalls > autosizeBefore, 'forking while editing resizes composer prompt');
+
+  // Edge cases: out-of-range, negative, non-integer, NaN indices and null currentChat return null without mutating chats.
+  const countBefore = ctx.chats.length;
+  assert.equal(ctx.forkChatAt(-1), null);
+  assert.equal(ctx.forkChatAt(999), null);
+  assert.equal(ctx.forkChatAt(1.5), null);
+  assert.equal(ctx.forkChatAt(NaN), null);
+  assert.equal(ctx.forkChatAt('1'), null);
+  ctx.currentChat = null;
+  assert.equal(ctx.forkChatAt(0), null);
+  assert.equal(ctx.chats.length, countBefore, 'invalid forkChatAt calls must not add chats');
   console.log('Web UI forkChatAt: passed');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
