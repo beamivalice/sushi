@@ -759,8 +759,24 @@ pub const EnvelopeStreaming = struct {
     cache_bias_on: bool = false,
     pick_tolerance_on: bool = false,
     borrow_from: usize = std.math.maxInt(usize),
+    /// Non-zero FNV-1a digest of active layer indices pinned via per-layer resident bypass on a streamed engine
+    /// (`!plan.resident and layerResident(li)`). Always 0 on full-resident or all-streamed loads so their keys stay unchanged.
+    resident_layer_hash: u64 = 0,
 
     pub fn fromEngine(streamed: bool, engine: ?*const @import("../expert_stream.zig").Engine) EnvelopeStreaming {
+        var res_hash: u64 = 0;
+        if (engine) |e| if (!e.plan.resident) {
+            var h: u64 = 0xcbf29ce484222325;
+            var any = false;
+            for (0..e.layers.len) |li| {
+                if (e.layerResident(@intCast(li))) {
+                    any = true;
+                    h ^= @as(u64, li) + 1;
+                    h *%= 0x100000001b3;
+                }
+            }
+            if (any) res_hash = if (h == 0) 1 else h;
+        };
         return .{
             .streamed = streamed,
             .resident = if (engine) |e| e.plan.resident else true,
@@ -769,6 +785,7 @@ pub const EnvelopeStreaming = struct {
             .cache_bias_on = if (engine) |e| e.cache_bias > 0 else false,
             .pick_tolerance_on = @import("../expert_plan.zig").pick_tolerance > 0,
             .borrow_from = if (engine) |e| e.borrow_from else std.math.maxInt(usize),
+            .resident_layer_hash = res_hash,
         };
     }
 };
@@ -782,6 +799,7 @@ pub fn addEnvelopeStreaming(d: *manifest.Digest, s: EnvelopeStreaming) void {
     d.addInt("cache bias on", @intFromBool(s.cache_bias_on));
     d.addInt("pick tolerance on", @intFromBool(s.pick_tolerance_on));
     d.addInt("borrow from", s.borrow_from);
+    if (s.resident_layer_hash != 0) d.addInt("resident layer hash", s.resident_layer_hash);
 }
 
 /// Shared Loop-runtime fields hashed into Cooler plan-envelope keys (`dsv41`, `qwen4`, and any future Loop arch).
@@ -1576,6 +1594,9 @@ test "pipelines: stqDecodeCode, beginEnvelopeDigest, and addEnvelopeKv distingui
     var s_bor = s_base;
     s_bor.borrow_from = 8;
     try t.expect(!std.mem.eql(u8, &hs0, &hashStream(key, s_bor)));
+    var s_per_res = s_base;
+    s_per_res.resident_layer_hash = 0xdeadbeef;
+    try t.expect(!std.mem.eql(u8, &hs0, &hashStream(key, s_per_res)));
     var s_bias = s_base;
     s_bias.cache_bias_on = false;
     try t.expect(!std.mem.eql(u8, &hs0, &hashStream(key, s_bias)));

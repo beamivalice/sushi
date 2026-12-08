@@ -2370,10 +2370,11 @@ pub const Engine = struct {
             if (local < 0 or !gl.caches[g].ready[@intCast(local)]) return error.ResidentExpertMissing;
             slot.* = @as(i32, @intCast(gl.slot_base[g])) + local;
         }
-        if (layer.resident_map.ctx != null) _ = mlx.mlx_array_free(layer.resident_map);
         const scope = mlx.engine.enter(self.s);
         defer scope.end();
-        layer.resident_map = try mlx.newData(host.ptr, &[_]c_int{@intCast(host.len)}, .int32);
+        const map = try mlx.newData(host.ptr, &[_]c_int{@intCast(host.len)}, .int32);
+        if (layer.resident_map.ctx != null) _ = mlx.mlx_array_free(layer.resident_map);
+        layer.resident_map = map;
     }
 
     /// The lossy pick on a rate-grouped layer: a missed expert may take any expert already in one of the layer's pools,
@@ -2651,6 +2652,7 @@ pub const Engine = struct {
         var count: u16 = 0;
         for (self.layers, 0..) |*layer, li| {
             if (li < borrow_from or !layer.active) continue;
+            if (!self.plan.resident and layer.resident_map.ctx != null) continue;
             const gl = layer.grouped orelse continue;
             const need = slabs_mod.layerSlabBytes(gl);
             if (budget) |cap| if (total + need > cap) break;
@@ -2696,6 +2698,7 @@ pub const Engine = struct {
         var offset: usize = 0;
         for (self.layers, 0..) |*layer, li| {
             if (li < borrow_from or !layer.active or layer.borrowed or layer.aliased) continue;
+            if (!self.plan.resident and layer.resident_map.ctx != null) continue;
             const gl = layer.grouped orelse continue;
             const need: usize = @intCast(slabs_mod.layerSlabBytes(gl));
             if (need > tail.len - offset) break;
@@ -6410,6 +6413,7 @@ test "expert stream: loop visit_layers allotment promotes core layer to per-laye
         try t.expect(!non_loop.layerResident(1));
         try t.expect(!non_loop.layerResident(2));
         try t.expect(!non_loop.allResident());
+        try t.expectEqual(@as(u16, 2), non_loop.aliasPlan(1, null).layer_count);
     }
 
     // 2. Loop-3 schedule (layer 2 visited 3x, layer 1 visited 1x): sync and async warm both pin layer 2 on GPU.
@@ -6449,6 +6453,10 @@ test "expert stream: loop visit_layers allotment promotes core layer to per-laye
         try t.expect(!eng.prefetchable(2));
         try t.expect((try eng.specGrouped(2)) == null);
         try t.expect(!eng.allResident());
+        // Wide-arena tail aliasing must skip per-layer resident layer 2 so wide prefill never wipes it off GPU.
+        const ap = eng.aliasPlan(1, null);
+        try t.expectEqual(@as(u16, 1), ap.layer_count);
+        try t.expectEqual(slabs_mod.layerSlabBytes(eng.layers[1].grouped.?), ap.total_bytes);
 
         // Verify GPU resident_map on layer 2 matches the exact verified pool slots (never assuming identity blindly).
         const rr = eng.residentRoute(2).?;
