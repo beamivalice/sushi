@@ -298,7 +298,7 @@ fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, in_dt: mlx.mlx_
     try mlx.check(mlx.mlx_vector_array_append_value(ev_vec.*, output));
     queued_bytes.* += est;
     if (grouped and rows > 1) {
-        if (try exl3.linear.linearGroupedRows(sc.s, input, q.p, q.dec, .{ .rows = sc.rows })) |rm| {
+        if (try exl3.linear.linearGroupedRows(sc.s, input, q.p, q.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 26 })) |rm| {
             _ = try sc.keep(rm);
             try mlx.check(mlx.mlx_vector_array_append_value(ev_vec.*, rm));
         }

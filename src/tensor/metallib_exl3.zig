@@ -773,6 +773,9 @@ fn resolveSingleRate(
     } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_i8_pm")) blk: {
         if (!hasResidentGemmArgs(targs)) return false;
         break :blk "sushi_exl3_k4_gemm_nax_i8_tm";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_i8_pm_bn64")) blk: {
+        if (!hasResidentGemmArgs(targs)) return false;
+        break :blk "sushi_exl3_k4_gemm_nax_i8_tm_bn64";
     } else parsed.base;
 
     const spec_name = mapped_base;
@@ -929,6 +932,7 @@ pub fn resolve(
     } else {
         if (custom.resolveSpecs(&moe.static_simd_specs, name, inputs, out_dtypes, targs, out)) return true;
         if (custom.resolveSpecs(&dense.rows_finish_specs, name, inputs, out_dtypes, targs, out)) return true;
+        if (custom.resolveSpecs(&dense.dense_i8_nax_static_specs, name, inputs, out_dtypes, targs, out)) return true;
     }
 
     // 2. Dynamic clamped mid (`sushi_exl3_rg_mid_clamp<L>`, `sushi_exl3_rg_mid_pclamp<L>`)

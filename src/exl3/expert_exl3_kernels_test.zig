@@ -7329,3 +7329,152 @@ test "exl3 int8 sorted gemm rejects zero rows or zero out_dim and Cooler NAX pro
     }
     try t.expectEqual(breaks_before, mlx.rest_breaks.load(.acquire));
 }
+
+test "exl3 dense i8 fast: decode-once BM=32 BN=128 bit-exact inner and fused epilogue across dense and grouped shapes" {
+    try mlx.requireGpu();
+    if (!kernels.gemmNaxAvailable()) return error.SkipZigTest;
+    const t = std.testing;
+    const alloc = t.allocator;
+    const s = mlx.gpuStream();
+    const prev_dec = kernels.active_decode;
+    const prev_fast = kernels.dense_i8_fast_force;
+    defer {
+        kernels.setDecodeParams(prev_dec);
+        kernels.dense_i8_fast_force = prev_fast;
+    }
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    kernels.setDecodeParams(dec);
+    try dec.requireTable();
+    if (!kernels.int8NaxServes(dec, .{ .n = 48 }, 128)) return error.SkipZigTest;
+
+    var prng = std.Random.DefaultPrng.init(0x4a_d3_18_01);
+    const rnd = prng.random();
+
+    const Case = struct { groups: usize, rows: usize, in_dim: usize, out_dim: usize, n: u32 };
+    const cases = [_]Case{
+        // Dense DSv41 shapes (incl. L=4096, K=5120/1280/6144, N=5120/1280/25600)
+        .{ .groups = 1, .rows = 4096, .in_dim = 1280, .out_dim = 5120, .n = 48 },
+        .{ .groups = 1, .rows = 137, .in_dim = 5120, .out_dim = 1280, .n = 48 },
+        .{ .groups = 1, .rows = 65, .in_dim = 6144, .out_dim = 256, .n = 48 },
+        .{ .groups = 1, .rows = 33, .in_dim = 128, .out_dim = 25600, .n = 48 },
+        // Grouped wo_a shapes (G=2, 4, 8)
+        .{ .groups = 2, .rows = 67, .in_dim = 256, .out_dim = 256, .n = 48 },
+        .{ .groups = 4, .rows = 129, .in_dim = 1024, .out_dim = 1024, .n = 48 },
+        .{ .groups = 8, .rows = 35, .in_dim = 256, .out_dim = 256, .n = 48 },
+        .{ .groups = 3, .rows = 1, .in_dim = 256, .out_dim = 128, .n = 48 },
+        .{ .groups = 1, .rows = 96, .in_dim = 512, .out_dim = 384, .n = 48 },
+    };
+
+    for (cases) |c| {
+        const it = c.in_dim / 16;
+        const ot = c.out_dim / 16;
+        const tr_h = try alloc.alloc(u16, c.groups * it * ot * c.n);
+        defer alloc.free(tr_h);
+        for (tr_h) |*v| v.* = rnd.int(u16);
+        const trellis = mlx.mlx_array_new_data(tr_h.ptr, &[_]c_int{ @intCast(c.groups), @intCast(it), @intCast(ot), @intCast(c.n) }, 4, .uint16);
+        defer _ = mlx.mlx_array_free(trellis);
+
+        const suh_h = try alloc.alloc(u16, c.groups * c.in_dim);
+        defer alloc.free(suh_h);
+        for (suh_h) |*v| v.* = if ((rnd.int(u8) & 1) == 0) exl3.f32ToF16Bits(1.0) else exl3.f32ToF16Bits(-1.0);
+        const suh = mlx.mlx_array_new_data(suh_h.ptr, &[_]c_int{ @intCast(c.groups), @intCast(c.in_dim) }, 2, .float16);
+        defer _ = mlx.mlx_array_free(suh);
+
+        const svh_h = try alloc.alloc(u16, c.groups * c.out_dim);
+        defer alloc.free(svh_h);
+        for (svh_h) |*v| v.* = if ((rnd.int(u8) & 1) == 0) exl3.f32ToF16Bits(1.0) else exl3.f32ToF16Bits(-1.0);
+        const svh = mlx.mlx_array_new_data(svh_h.ptr, &[_]c_int{ @intCast(c.groups), @intCast(c.out_dim) }, 2, .float16);
+        defer _ = mlx.mlx_array_free(svh);
+
+        const total_rows = c.groups * c.rows;
+        const ids = try alloc.alloc(u32, total_rows);
+        defer alloc.free(ids);
+        for (0..c.groups) |g| @memset(ids[g * c.rows .. (g + 1) * c.rows], @intCast(g));
+        const slots = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(total_rows)}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(slots);
+
+        const xh = try alloc.alloc(u16, total_rows * c.in_dim);
+        defer alloc.free(xh);
+        for (xh) |*v| {
+            const f: f32 = (rnd.float(f32) - 0.5) * 0.25;
+            v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+        }
+        const x_raw = mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(total_rows), @intCast(c.in_dim) }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(x_raw);
+
+        var prep = try kernels.prepareIndexedI8(s, x_raw, suh, slots);
+        defer prep.deinit();
+
+        // 1. Unfused innerDenseNaxI8Fast must be bit-exact with GEMM_NAX_I8_DENSE_SOURCE.
+        kernels.dense_i8_fast_force = false;
+        const inner_ref = try kernels.innerDenseNaxI8(s, prep, trellis);
+        defer _ = mlx.mlx_array_free(inner_ref);
+        try mlx.check(mlx.mlx_array_eval(inner_ref));
+
+        kernels.dense_i8_fast_force = true;
+        const inner_fast = try kernels.innerDenseNaxI8Fast(s, prep, trellis, null);
+        defer _ = mlx.mlx_array_free(inner_fast);
+        try mlx.check(mlx.mlx_array_eval(inner_fast));
+
+        const n_el = total_rows * c.out_dim;
+        const ref_u16 = (mlx.mlx_array_data_uint16(inner_ref) orelse return error.Unreadable)[0..n_el];
+        const fast_u16 = (mlx.mlx_array_data_uint16(inner_fast) orelse return error.Unreadable)[0..n_el];
+        try t.expectEqualSlices(u16, ref_u16, fast_u16);
+
+        // 2. Fused f32 epilogue (continguous + grouped side-by-side) vs baseline inner + finishIndexedAs.
+        const ref_fin = try kernels.finishIndexedAs(s, inner_ref, svh, slots, .float32);
+        defer _ = mlx.mlx_array_free(ref_fin);
+        try mlx.check(mlx.mlx_array_eval(ref_fin));
+        const ref_f32 = (mlx.mlx_array_data_float32(ref_fin) orelse return error.Unreadable)[0..n_el];
+
+        const fused_contig = try kernels.denseNaxI8FastFused(s, prep, trellis, svh, null, .float32, false);
+        defer _ = mlx.mlx_array_free(fused_contig);
+        try mlx.check(mlx.mlx_array_eval(fused_contig));
+        const fused_f32 = (mlx.mlx_array_data_float32(fused_contig) orelse return error.Unreadable)[0..n_el];
+
+        var max_diff: f32 = 0.0;
+        for (ref_f32, fused_f32) |rv, fv| {
+            try t.expect(std.math.isFinite(fv));
+            const d = @abs(fv - rv);
+            if (d > max_diff) max_diff = d;
+        }
+        try t.expect(max_diff <= 2e-2);
+
+        if (c.groups > 1) {
+            const fused_rm = try kernels.denseNaxI8FastFused(s, prep, trellis, svh, null, .float32, true);
+            defer _ = mlx.mlx_array_free(fused_rm);
+            try mlx.check(mlx.mlx_array_eval(fused_rm));
+            const rm_sh = mlx.getShape(fused_rm);
+            try t.expectEqual(@as(c_int, @intCast(c.rows)), rm_sh[0]);
+            try t.expectEqual(@as(c_int, @intCast(c.groups * c.out_dim)), rm_sh[1]);
+            const rm_f32 = (mlx.mlx_array_data_float32(fused_rm) orelse return error.Unreadable)[0..n_el];
+            for (0..c.groups) |g| {
+                for (0..c.rows) |r| {
+                    const src_off = (g * c.rows + r) * c.out_dim;
+                    const dst_off = r * (c.groups * c.out_dim) + g * c.out_dim;
+                    try t.expectEqualSlices(f32, fused_f32[src_off..][0..c.out_dim], rm_f32[dst_off..][0..c.out_dim]);
+                }
+            }
+        }
+    }
+}
+
+test "exl3 routed GEMM grid order: column tiles fastest only on a narrowing GEMM over a big window table, windows fastest otherwise or switched off" {
+    const t = std.testing;
+    defer {
+        kernels.prefill_fast_override = null;
+        kernels.shape_grid_override = null;
+    }
+    kernels.prefill_fast_override = true;
+    kernels.shape_grid_override = true;
+    try t.expect(!kernels.gemmGridYx(5120, 512, 1093, 32));
+    try t.expect(!kernels.gemmGridYx(5120, 1152, 709, 64));
+    try t.expect(kernels.gemmGridYx(5120, 512, 864, 32));
+    try t.expect(kernels.gemmGridYx(5120, 512, 480, 64));
+    try t.expect(kernels.gemmGridYx(512, 5120, 1093, 32));
+    try t.expect(!kernels.gemmGridYx(5120, 512, 1, 32));
+    kernels.shape_grid_override = false;
+    try t.expect(kernels.gemmGridYx(5120, 512, 1093, 32));
+    kernels.prefill_fast_override = false;
+    try t.expect(!kernels.gemmGridYx(512, 5120, 1093, 32));
+}

@@ -347,14 +347,29 @@ fn attention(c: *const Config, li: usize, L: u64, p0: u64) u64 {
         fp8_int8_nax.scratchBytes(L, c.q_lora)
     else
         0;
-    const wq_a_peak = pool_class.poolBytes(@intCast(L * c.q_lora * act)) + pool_class.poolBytes(@intCast(L * hd * act)) + wq_a_wkv_scratch;
-    const wq_b_peak = 2 * pool_class.poolBytes(@intCast(L * c.q_lora * act)) + pool_class.poolBytes(@intCast(L * hd * act)) +
-        pool_class.poolBytes(@intCast(L * H * hd * act)) + wq_b_scratch;
+    const q_lora_bytes = pool_class.poolBytes(@intCast(L * c.q_lora * act));
+    const hd_bytes = pool_class.poolBytes(@intCast(L * hd * act));
+    const head_bytes = pool_class.poolBytes(@intCast(L * H * hd * act));
+    const wq_a_peak: u64 = if (c.trunk_dec != null) blk: {
+        const wq_a_i8 = trunkProjInt8Active(c, c.dim, c.q_lora);
+        const wq_a_dec = decodedTrunkWeight(c, L, c.dim, c.q_lora, 1);
+        const wq_a_only = stqProjPeak(prepPeakBytes(wq_a_i8, L, c.dim), wq_a_dec, q_lora_bytes, wq_a_i8 and wq_a_dec > 0);
+        const wkv_i8 = trunkProjInt8Active(c, c.dim, hd);
+        const wkv_dec = decodedTrunkWeight(c, L, c.dim, hd, 1);
+        const wkv_only = q_lora_bytes + stqProjPeak(prepPeakBytes(wkv_i8, L, c.dim), wkv_dec, hd_bytes, wkv_i8 and wkv_dec > 0);
+        break :blk @max(wq_a_only, wkv_only);
+    } else q_lora_bytes + hd_bytes + wq_a_wkv_scratch;
+    const wq_b_peak: u64 = if (c.trunk_dec != null) blk: {
+        const wq_b_i8 = trunkProjInt8Active(c, c.q_lora, H * hd);
+        const wq_b_dec = decodedTrunkWeight(c, L, c.q_lora, H * hd, 1);
+        break :blk 2 * q_lora_bytes + hd_bytes + stqProjPeak(prepPeakBytes(wq_b_i8, L, c.q_lora), wq_b_dec, head_bytes, wq_b_i8 and wq_b_dec > 0);
+    } else 2 * q_lora_bytes + hd_bytes + head_bytes + wq_b_scratch;
 
     if (c.trunk_dec != null) {
-        // `exl3.linear.run` holds `prepared` and `inner` live alongside the decoded weight or `finishIndexedAs` output;
-        // on the composed arm, `linearGroupedWith` also flattens transposed `obg` (`flat`).
-        const flat_bytes = if (!fusedHeads(c)) pool_class.poolBytes(@intCast(L * H * hd * act)) else 0;
+        // `exl3.linear.run` / `linearGroupedRows`: fused decode-once INT8 holds `prepared` + decoded `int8` weight `w` +
+        // output (no separate `inner`), while unfused arms hold `prepared` + `inner` + `max(decoded f16 weight, output)`.
+        // On the composed arm, `linearGroupedWith` also flattens transposed `obg` (`flat`).
+        const flat_bytes = if (!fusedHeads(c)) head_bytes else 0;
         const wo_a_in: u64 = H * hd / c.o_groups;
         const wo_b_in: u64 = @as(u64, c.o_groups) * c.o_lora;
         const wo_a_i8 = trunkProjInt8Active(c, wo_a_in, c.o_lora);
@@ -363,8 +378,8 @@ fn attention(c: *const Config, li: usize, L: u64, p0: u64) u64 {
         const wo_b_dec = decodedTrunkWeight(c, L, wo_b_in, c.dim, 1);
         const wo_a_prep = prepPeakBytes(wo_a_i8, L, H * hd);
         const wo_b_prep = prepPeakBytes(wo_b_i8, L, wo_b_in);
-        const wo_a_peak = flat_bytes + wo_a_prep + oa_bytes + @max(wo_a_dec, oa_bytes);
-        const wo_b_peak = oa_bytes + mid_bytes + wo_b_prep + wo_b_out + @max(wo_b_dec, wo_b_out);
+        const wo_a_peak = flat_bytes + stqProjPeak(wo_a_prep, wo_a_dec, oa_bytes, wo_a_i8 and wo_a_dec > 0);
+        const wo_b_peak = oa_bytes + mid_bytes + stqProjPeak(wo_b_prep, wo_b_dec, wo_b_out, wo_b_i8 and wo_b_dec > 0);
         out.bytes += @max(wo_a_peak, wo_b_peak);
     } else {
         const wo_b_in: u64 = c.o_groups * c.o_lora;
@@ -377,18 +392,37 @@ fn attention(c: *const Config, li: usize, L: u64, p0: u64) u64 {
     return @max(@max(wq_a_peak, wq_b_peak), t.bytes + heads.bytes + @max(span, last_heads + out.bytes));
 }
 
-/// Transient f16 bank decoded once by `trunk_gemm.decodeDense` when `Stq.apply` / `Stq.applyGrouped` takes the
-/// decoded NAX GEMM path (`decoded_max_weights = 1 << 26` for wide prefill `L >= DECODED_MIN_ROWS`).
-fn decodedTrunkWeight(c: *const Config, L: u64, in_dim: u64, out_dim: u64, groups: u64) u64 {
-    if (trunkProjInt8Active(c, in_dim, out_dim)) return 0;
-    return decodedWeight(c, L, groups * in_dim * out_dim, 1 << 26);
+/// Peak transient bytes inside `exl3.linear.run` / `linearGroupedRows` for one STQ projection:
+/// fused decode-once INT8 (`denseNaxI8FastFused`) holds `prepared` + `w` (`dec`) + output (no separate `inner`),
+/// while unfused paths hold `prepared` + `inner` + `max(dec, output)`.
+fn stqProjPeak(prep: u64, dec: u64, out_bytes: u64, fused_i8: bool) u64 {
+    return if (fused_i8)
+        prep + dec + out_bytes
+    else
+        prep + out_bytes + @max(dec, out_bytes);
 }
 
-/// Transient f16 bank decoded once by `trunk_gemm.decodeDense` when `rate_groups.sharedGemm` takes the decoded NAX
-/// GEMM path (`DECODED_MAX_WEIGHTS = 1 << 25` for wide prefill `L >= DECODED_MIN_ROWS`).
+/// Transient decoded bank allocated once for `Stq.apply` / `Stq.applyGrouped` / `linearGroupedRows`:
+/// 1-byte `int8` via `decodeDenseI8` when dense INT8 fast is active (`L >= DENSE_I8_FAST_MIN_ROWS`, up to `2 * (1 << 26)` weights),
+/// or 2-byte `f16` via `trunk_gemm.decodeDense` on the FP16 path (`L >= DECODED_MIN_ROWS`, up to `1 << 26` weights).
+fn decodedTrunkWeight(c: *const Config, L: u64, in_dim: u64, out_dim: u64, groups: u64) u64 {
+    const weights = groups * in_dim * out_dim;
+    if (trunkProjInt8Active(c, in_dim, out_dim)) return decodedI8Weight(c, L, weights, 1 << 26);
+    return decodedWeight(c, L, weights, 1 << 26);
+}
+
+/// Transient decoded bank allocated once for `rate_groups.sharedGemm`:
+/// 1-byte `int8` via `decodeDenseI8` when dense INT8 fast is active (`L >= DENSE_I8_FAST_MIN_ROWS`, up to `2 * DECODED_MAX_WEIGHTS`),
+/// or 2-byte `f16` via `trunk_gemm.decodeDense` on the FP16 path (`L >= DECODED_MIN_ROWS`, up to `DECODED_MAX_WEIGHTS`).
 fn decodedSharedWeight(c: *const Config, L: u64, weights: u64) u64 {
-    if (sharedInt8Active(c)) return 0;
+    if (sharedInt8Active(c)) return decodedI8Weight(c, L, weights, sushi_exl3.trunk_gemm.DECODED_MAX_WEIGHTS);
     return decodedWeight(c, L, weights, sushi_exl3.trunk_gemm.DECODED_MAX_WEIGHTS);
+}
+
+fn decodedI8Weight(c: *const Config, L: u64, weights: u64, max_weights: u64) u64 {
+    if (c.trunk_dec == null or !sushi_exl3.kernels.denseI8FastEnabled()) return 0;
+    if (L < @as(u64, @intCast(sushi_exl3.kernels.DENSE_I8_FAST_MIN_ROWS)) or weights > 2 * max_weights) return 0;
+    return pool_class.poolBytes(@intCast(weights));
 }
 
 fn decodedWeight(c: *const Config, L: u64, weights: u64, max_weights: u64) u64 {
@@ -700,7 +734,11 @@ fn sharedOpsPeak(c: *const Config, L: u64, prefix_bytes: u64, shared_bytes: u64)
     }
     const down_i8 = trunkProjInt8Active(c, I, D);
     const down_dec = decodedTrunkWeight(c, L, I, D, 1);
-    return shared_bytes + prepPeakBytes(down_i8, L, I) + @max(down_dec, pool_class.poolBytes(@intCast(L * D * act)));
+    const down_prep = prepPeakBytes(down_i8, L, I);
+    return if (down_i8 and down_dec > 0)
+        shared_bytes + down_prep + down_dec
+    else
+        shared_bytes + down_prep + @max(down_dec, pool_class.poolBytes(@intCast(L * D * act)));
 }
 
 /// `moeWide` over FP4 experts beside the shared expert's ops: the slots, the sort and its inverse, the gathered rows,
@@ -727,14 +765,33 @@ test "dsv41 wide attention prices one grouped head buffer across prefill spans" 
     const rows = 8192;
     const input_bytes = rows * (2 * 1280 + 2 * 512 + 64 * 512) * 2 + 2 * pool_class.page_bytes;
     const head_bytes = rows * 64 * 512 * 2;
-    // `wo_a.applyGrouped` (`prepared` + `inner` + `oa`) exceeds `wo_b` (`oa` + `mid` + `prepared` + `inner` + `out`).
-    const wo_a_peak = prepPeakBytes(trunkInt8Active(&c), rows, 64 * 512) + 2 * pool_class.poolBytes(@intCast(rows * 8 * 1024 * 2));
-    try std.testing.expectEqual(@as(u64, input_bytes + head_bytes + wo_a_peak), attention(&c, 0, rows, 0));
-    // Below DECODED_MIN_ROWS (1024), decoded dense does not run; on release STQ at its 5 resident rate groups,
-    // phased routed dominates attention for L >= 1024.
-    try std.testing.expectEqual(@as(u64, 0), decodedTrunkWeight(&c, 512, 8 * 1024, 5120, 1));
+    const oa_bytes = pool_class.poolBytes(@intCast(rows * 8 * 1024 * 2));
+    const wo_b_out = pool_class.poolBytes(@intCast(rows * 5120 * 2));
+    const wo_a_i8 = trunkInt8Active(&c);
+    const wo_a_dec = decodedTrunkWeight(&c, rows, 4096, 1024, 8);
+    const wo_b_dec = decodedTrunkWeight(&c, rows, 8 * 1024, 5120, 1);
+    const wo_a_peak = stqProjPeak(prepPeakBytes(wo_a_i8, rows, 64 * 512), wo_a_dec, oa_bytes, wo_a_i8 and wo_a_dec > 0);
+    const wo_b_peak = 2 * oa_bytes + stqProjPeak(prepPeakBytes(wo_a_i8, rows, 8 * 1024), wo_b_dec, wo_b_out, wo_a_i8 and wo_b_dec > 0);
+    try std.testing.expectEqual(@as(u64, input_bytes + head_bytes + @max(wo_a_peak, wo_b_peak)), attention(&c, 0, rows, 0));
+    // Below DENSE_I8_FAST_MIN_ROWS (32), decoded dense does not run; on release STQ with INT8 fast active,
+    // L >= 32 bills 1-byte decoded int8 weight while routed still dominates attention for L >= 1024.
+    try std.testing.expectEqual(@as(u64, 0), decodedTrunkWeight(&c, @as(u64, @intCast(sushi_exl3.kernels.DENSE_I8_FAST_MIN_ROWS)) - 1, 8 * 1024, 5120, 1));
+    if (trunkInt8Active(&c) and sushi_exl3.kernels.denseI8FastEnabled()) {
+        try std.testing.expectEqual(pool_class.poolBytes(8 * 1024 * 5120), decodedTrunkWeight(&c, 512, 8 * 1024, 5120, 1));
+    } else {
+        try std.testing.expectEqual(@as(u64, 0), decodedTrunkWeight(&c, 512, 8 * 1024, 5120, 1));
+    }
     for ([_]u64{ 1024, 2048, 8192 }) |L| {
         try std.testing.expect(attention(&c, 0, L, 0) < routed(&c, L, c.rate_groups));
+    }
+    // At small wide prefill widths (L = 33..128) under dense INT8 fast, attention bills the 40 MiB decoded int8 weight
+    // scratch of `wq_b` (`1280 * 32768`) and `wo_b` (`8192 * 5120`), so `bytes(&c, L, L)` never under-bills `decodeDenseI8`.
+    if (trunkInt8Active(&c) and sushi_exl3.kernels.denseI8FastEnabled()) {
+        const dec_40m = pool_class.poolBytes(8 * 1024 * 5120);
+        for ([_]u64{ 33, 64, 96, 128 }) |L| {
+            try std.testing.expect(attention(&c, 0, L, 0) > dec_40m);
+            try std.testing.expect(bytes(&c, L, L) >= attention(&c, 0, L, 0));
+        }
     }
 }
 
@@ -752,19 +809,32 @@ test "dsv41 wide routed prices trunk_dec sharedGemm decoded f16 weight in fusedC
     defer sushi_exl3.kernels.int8_prefill_force = was_i8;
     const was_moe = sushi_exl3.kernels.int8_moe_force;
     defer sushi_exl3.kernels.int8_moe_force = was_moe;
+    const was_fast = sushi_exl3.kernels.dense_i8_fast_force;
+    defer sushi_exl3.kernels.dense_i8_fast_force = was_fast;
     const expected_dec = pool_class.poolBytes(@intCast(D * I * 2));
-    // With NAX + dense INT8 active (default, MoE INT8 off), both trunk and shared expert use dense INT8 (zero decoded f16 weight);
-    // without NAX or with INT8 disabled, both keep FP16 decoded scratch.
+    const expected_i8_dec = pool_class.poolBytes(@intCast(D * I));
+    const min_i8: u64 = @intCast(sushi_exl3.kernels.DENSE_I8_FAST_MIN_ROWS);
+    // With NAX + dense INT8 fast active (default), both trunk and shared expert bill 1-byte decoded int8 scratch from
+    // L >= DENSE_I8_FAST_MIN_ROWS (32); disabling dense_i8_fast drops both to zero-scratch on-the-fly INT8, and
+    // without NAX or with INT8 disabled, both keep 2-byte FP16 decoded scratch from L >= DECODED_MIN_ROWS (1024).
     {
         const nax = sushi_exl3.device.forceMatrix(true);
         defer nax.end();
         sushi_exl3.kernels.int8_prefill_force = true;
+        sushi_exl3.kernels.dense_i8_fast_force = true;
         sushi_exl3.kernels.int8_moe_force = false;
-        try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&fused_cfg, L, D * I));
-        try std.testing.expectEqual(@as(u64, 0), decodedTrunkWeight(&fused_cfg, L, I, D, 1));
+        try std.testing.expectEqual(expected_i8_dec, decodedSharedWeight(&fused_cfg, L, D * I));
+        try std.testing.expectEqual(expected_i8_dec, decodedTrunkWeight(&fused_cfg, L, I, D, 1));
+        try std.testing.expectEqual(expected_i8_dec, decodedSharedWeight(&fused_cfg, min_i8, D * I));
+        try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&fused_cfg, min_i8 - 1, D * I));
+        try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&fused_cfg, L, 2 * sushi_exl3.trunk_gemm.DECODED_MAX_WEIGHTS + 1));
         sushi_exl3.kernels.int8_moe_force = true;
+        try std.testing.expectEqual(expected_i8_dec, decodedSharedWeight(&fused_cfg, L, D * I));
+        try std.testing.expectEqual(expected_i8_dec, decodedTrunkWeight(&fused_cfg, L, I, D, 1));
+        sushi_exl3.kernels.dense_i8_fast_force = false;
         try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&fused_cfg, L, D * I));
         try std.testing.expectEqual(@as(u64, 0), decodedTrunkWeight(&fused_cfg, L, I, D, 1));
+        sushi_exl3.kernels.dense_i8_fast_force = true;
         const no_nax = sushi_exl3.device.forceMatrix(false);
         defer no_nax.end();
         try std.testing.expectEqual(expected_dec, decodedSharedWeight(&fused_cfg, L, D * I));
@@ -889,17 +959,26 @@ test "dsv41 wide bytes bills decodedTrunkWeight when a trunk projection is not 1
     sushi_exl3.kernels.int8_prefill_force = false;
     try std.testing.expectEqual(attention(&unaligned_o, 0, L, 0), attn_i8);
 
-    // 2. Non-128-aligned `o_lora` (960) with `o_groups = 8`: `wo_a` (`out = 960`) bills decoded weight while
-    // `wo_b` (`in = 7680`, `out = 5120`, both 128-aligned) stays on INT8 with zero decoded weight.
+    // 2. Non-128-aligned `o_lora` (960) with `o_groups = 8`: `wo_a` (`out = 960`) bills 2-byte FP16 decoded weight while
+    // `wo_b` (`in = 7680`, `out = 5120`, both 128-aligned) stays on INT8 and bills 1-byte decoded int8 weight (0 when dense_i8_fast is off).
     var split_o = base;
     split_o.o_lora = 960;
+    const was_fast = sushi_exl3.kernels.dense_i8_fast_force;
+    defer sushi_exl3.kernels.dense_i8_fast_force = was_fast;
     sushi_exl3.kernels.int8_prefill_force = true;
+    sushi_exl3.kernels.dense_i8_fast_force = true;
     const split_wo_a_in: u64 = @as(u64, split_o.heads) * split_o.head_dim / split_o.o_groups;
     try std.testing.expectEqual(
         pool_class.poolBytes(@intCast(@as(u64, split_o.heads) * split_o.head_dim * split_o.o_lora * 2)),
         decodedTrunkWeight(&split_o, L, split_wo_a_in, split_o.o_lora, split_o.o_groups),
     );
+    try std.testing.expectEqual(
+        pool_class.poolBytes(@intCast(@as(u64, split_o.o_groups) * split_o.o_lora * split_o.dim)),
+        decodedTrunkWeight(&split_o, L, @as(u64, split_o.o_groups) * split_o.o_lora, split_o.dim, 1),
+    );
+    sushi_exl3.kernels.dense_i8_fast_force = false;
     try std.testing.expectEqual(@as(u64, 0), decodedTrunkWeight(&split_o, L, @as(u64, split_o.o_groups) * split_o.o_lora, split_o.dim, 1));
+    sushi_exl3.kernels.dense_i8_fast_force = was_fast;
 
     // 3. Non-128-aligned `moe_inter` (2240) or `dim` (5056): `sharedOpsPeak` bills FP16 `prepared` + `down_dec`.
     for ([_][2]u32{ .{ 5120, 2240 }, .{ 5056, 2304 } }) |pair| {

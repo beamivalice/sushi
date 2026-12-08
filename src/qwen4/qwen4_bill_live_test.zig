@@ -669,8 +669,8 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
         }
         try fixtures.pinEq("the 32 GB recipe", &.{ 6670866778, 6670866778, 1, 1, 26, 1, 1, 26, 0, 0, 4 }, got.slice());
     }
-    // On NAX hardware, default (routed MoE INT8 opt-in off) keeps the FP16 MoE bill `6_670_866_778`;
-    // opting into routed MoE INT8 drops the bill to `6_625_612_978`, and disabling INT8 restores `6_670_866_778`.
+    // On NAX hardware, routed MoE INT8 (default on) drops the bill to `6_625_612_978`, while opting out (`int8_moe_force = false`)
+    // or disabling INT8 restores the FP16 MoE bill `6_670_866_778`.
     {
         const nax = sushi_exl3.device.forceMatrix(true);
         defer nax.end();

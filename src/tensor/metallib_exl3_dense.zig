@@ -8,6 +8,7 @@ const common = @import("metallib_exl3_common.zig");
 const exl3_mod = @import("sushi_exl3");
 const src_f16 = exl3_mod.kernels_source_f16;
 const src_i8 = exl3_mod.kernels_source_i8;
+const rg_kernels = exl3_mod.rate_groups_kernels;
 const project_rows = exl3_mod.project_rows;
 const trunk_gemm = exl3_mod.trunk_gemm;
 const prefill_grid = exl3_mod.prefill_grid;
@@ -766,12 +767,51 @@ const gemm_sorted_i8_folded_p = gemm_sorted_i8_p ++ gemm_resident_p;
 const dense_nax_i8_folded_p = dense_nax_i8_p ++ [_]custom.ParamSpec{ common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) };
 const dense_row32_i8_folded_p = dense_row32_i8_p ++ [_]custom.ParamSpec{ common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) };
 
+pub const dense_i8_nax_static_specs = [_]KernelSpec{
+    .{
+        .name = "sushi_exl3_dense_i8_gemm",
+        .nax = true,
+        .header = if (custom.is_codegen) src_i8.GEMM_NAX_I8_HEADER else "",
+        .source_fn = common.srcClean(src_i8.GEMM_NAX_I8_FAST_SOURCE),
+        .inputs = &.{
+            common.inSlot("x", common.fix(.int8)),
+            common.inSlot("xs", common.fix(.float32)),
+            common.inSlot("w", common.fix(.int8)),
+        },
+        .outputs = &.{common.outSlot("y", common.fix(.float16))},
+        .params = &.{ common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("INV_SW_H") },
+    },
+    .{
+        .name = "sushi_exl3_dense_i8_gemm_fused",
+        .nax = true,
+        .header = if (custom.is_codegen) src_i8.GEMM_NAX_I8_HEADER else "",
+        .source_fn = common.srcClean(src_i8.GEMM_NAX_I8_FAST_FUSED_SOURCE),
+        .inputs = &.{
+            common.inSlot("x", common.fix(.int8)),
+            common.inSlot("xs", common.fix(.float32)),
+            common.inSlot("w", common.fix(.int8)),
+            common.inSlot("svh", common.fix(.float16)),
+        },
+        .outputs = &.{common.outSlot("y", common.par("OutT"))},
+        .params = &.{
+            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.floats },
+            common.fcInt("IDIM"),
+            common.fcInt("ODIM"),
+            common.fcInt("INV_SW_H"),
+            common.fcIntDefault("ROW_MAJOR_OUT", 0),
+        },
+    },
+};
+
 pub const gemm_nax_specs =
     common.codecSpec("sushi_exl3_k4_gemm_nax", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_f16.GEMM_NAX_SOURCE, false)), &common.gemm_ins, &common.gemm_outs, &gemm_sorted_folded_p) ++
     common.codecSpec("sushi_exl3_k4_gemm_nax_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_f16.GEMM_NAX_TM_SOURCE, true)), &common.gemm_ins, &common.gemm_outs, &gemm_sorted_folded_p) ++
     common.codecSpec("sushi_exl3_k4_gemm_nax_i8", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_i8.GEMM_NAX_I8_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
     common.codecSpec("sushi_exl3_k4_gemm_nax_i8_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_i8.GEMM_NAX_I8_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_exl3_k4_gemm_nax_i8_tm_bn64", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(rg_kernels.MOE_GEMM_I8_BN64_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
     common.codecSpec("sushi_exl3_dense_nax_i8", true, common.hdr_codec_nax, common.srcSingleClean(src_i8.DENSE_I8_FOLD_COLUMNS), &.{ common.inSlot("x", common.fix(.int8)), common.inSlot("xs", common.fix(.float32)), common.inSlot("trellis", common.fix(.uint16)) }, &common.gemm_outs, &dense_nax_i8_folded_p) ++
+    common.codecSpec("sushi_exl3_dense_i8_decode", true, common.hdr_codec_nax, common.srcSingleClean(src_i8.DENSE_I8_DECODE_SOURCE), &.{common.inSlot("trellis", common.fix(.uint16))}, &.{common.outSlot("y", common.fix(.int8))}, &dense_nax_i8_folded_p) ++
+    dense_i8_nax_static_specs ++
     common.codecSpec("sushi_exl3_dense_row32_i8", true, common.hdr_codec_rows_nax, custom.codegenFn(srcDenseRow32I8Fc), &dense_row32_i8_ins, &.{common.outSlot("y", common.par("Y"))}, &dense_row32_i8_folded_p) ++
     common.codecSpec("sushi_exl3_k4_gemm_nax_ref", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.GEMM_NAX_REFERENCE_SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p) ++
     common.codecSpecFiltered("sushi_exl3_trunk_dense_nax", true, common.hdr_codec_nax, common.srcSingleClean(trunk_gemm.DENSE_FOLD_COLUMNS_SOURCE), &.{common.inSlot("trellis", common.fix(.uint16))}, &.{common.outSlot("y", common.fix(.float16))}, &dense_columns_p, trunkDenseColumnsFit) ++

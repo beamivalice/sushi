@@ -658,7 +658,9 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
 
 /// The branch-guarded NAX body GEMM_NAX_SOURCE must reproduce byte for byte (tests only).
 pub const GEMM_NAX_REFERENCE_SOURCE: [:0]const u8 =
-    \\uint win = uint(threadgroup_position_in_grid.y);
+    \\const bool grid_yx = (WIN >= 65536);
+    \\const uint max_win = uint(WIN & 65535);
+    \\uint win = grid_yx ? uint(threadgroup_position_in_grid.x) : uint(threadgroup_position_in_grid.y);
     \\uint sg = uint(simdgroup_index_in_threadgroup);
     \\uint lane = uint(thread_index_in_simdgroup);
     \\constexpr uint TILE = 16u;
@@ -669,7 +671,7 @@ pub const GEMM_NAX_REFERENCE_SOURCE: [:0]const u8 =
     \\constexpr uint OT = uint(ODIM) / TILE;
     \\const uint start = wstarts[win];
     \\const uint n = wnlive[win];
-    \\if (n == 0u || n > uint(WIN)) return;
+    \\if (n == 0u || n > max_win) return;
     \\constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     \\matmul2d<desc, execution_simdgroup> op;
     \\auto left = op.get_left_input_cooperative_tensor<half, half, float>();
@@ -677,7 +679,7 @@ pub const GEMM_NAX_REFERENCE_SOURCE: [:0]const u8 =
     \\auto destination = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
     \\auto dest_hi = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
     \\const short2 origin = nax_origin(lane);
-    \\const uint output_base = uint(threadgroup_position_in_grid.x) * 128u + sg * 32u;
+    \\const uint output_base = (grid_yx ? uint(threadgroup_position_in_grid.y) : uint(threadgroup_position_in_grid.x)) * 128u + sg * 32u;
     \\uint row = start;
     \\const uint end = start + n;
     \\while (row < end) {
@@ -734,7 +736,9 @@ pub const GEMM_NAX_SOURCE: [:0]const u8 = blk: {
         \\
     ;
     break :blk
-    \\uint win = uint(threadgroup_position_in_grid.y);
+    \\const bool grid_yx = (WIN >= 65536);
+    \\const uint max_win = uint(WIN & 65535);
+    \\uint win = grid_yx ? uint(threadgroup_position_in_grid.x) : uint(threadgroup_position_in_grid.y);
     \\uint sg = uint(simdgroup_index_in_threadgroup);
     \\uint lane = uint(thread_index_in_simdgroup);
     \\constexpr uint TILE = 16u;
@@ -745,7 +749,7 @@ pub const GEMM_NAX_SOURCE: [:0]const u8 = blk: {
     \\constexpr uint OT = uint(ODIM) / TILE;
     \\const uint start = wstarts[win];
     \\const uint n = wnlive[win];
-    \\if (n == 0u || n > uint(WIN)) return;
+    \\if (n == 0u || n > max_win) return;
     \\constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     \\matmul2d<desc, execution_simdgroup> op;
     \\auto left = op.get_left_input_cooperative_tensor<half, half, float>();
@@ -753,7 +757,7 @@ pub const GEMM_NAX_SOURCE: [:0]const u8 = blk: {
     \\auto destination = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
     \\auto dest_hi = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
     \\const short2 origin = nax_origin(lane);
-    \\const uint output_base = uint(threadgroup_position_in_grid.x) * 128u + sg * 32u;
+    \\const uint output_base = (grid_yx ? uint(threadgroup_position_in_grid.y) : uint(threadgroup_position_in_grid.x)) * 128u + sg * 32u;
     \\const uint last_row = uint(x_shape[0]) - 1u;
     \\uint row = start;
     \\const uint end = start + n;
@@ -1054,11 +1058,12 @@ pub const FINISH_SOURCE: [:0]const u8 =
     \\const uint sg = uint(simdgroup_index_in_threadgroup);
     \\const ushort lane = thread_index_in_simdgroup;
     \\const uint nslots = uint(slots_shape[0]);
-    \\const uint base = block * 128u;
+    \\const uint base = block * 128u + (uint)lane * 4u;
     \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
     \\const float sc = 0.08838834764831845f;
     \\uint prev_eid = 0xffffffffu;
     \\float4 sh = 0.0f;
+    \\using Out4 = vec<OutT, 4>;
     \\for (uint r = 0u; r < 8u; r++) {
     \\  const uint slot = slot0 + r * 4u;
     \\  if (slot >= nslots) break;
@@ -1066,33 +1071,18 @@ pub const FINISH_SOURCE: [:0]const u8 =
     \\  if (eid != prev_eid) {
     \\    prev_eid = eid;
     \\    const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
-    \\    sh = float4(float(svh[sb + lane]), float(svh[sb + lane + 32u]), float(svh[sb + lane + 64u]), float(svh[sb + lane + 96u]));
+    \\    sh = float4(*(const device half4 *)(svh + sb));
     \\  }
     \\  const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
-    \\  float4 v = float4(
-    \\    float(inner[xb + lane]),
-    \\    float(inner[xb + lane + 32u]),
-    \\    float(inner[xb + lane + 64u]),
-    \\    float(inner[xb + lane + 96u]));
+    \\  float4 v = float4(*(const device half4 *)(inner + xb));
+    \\  const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
+    \\  v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
     \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\    const float p0 = simd_shuffle_xor(v.x, bit);
-    \\    const float p1 = simd_shuffle_xor(v.y, bit);
-    \\    const float p2 = simd_shuffle_xor(v.z, bit);
-    \\    const float p3 = simd_shuffle_xor(v.w, bit);
+    \\    const float4 p = simd_shuffle_xor(v, bit);
     \\    const bool lower = (lane & bit) == 0u;
-    \\    v.x = lower ? v.x + p0 : p0 - v.x;
-    \\    v.y = lower ? v.y + p1 : p1 - v.y;
-    \\    v.z = lower ? v.z + p2 : p2 - v.z;
-    \\    v.w = lower ? v.w + p3 : p3 - v.w;
+    \\    v = lower ? (v + p) : (p - v);
     \\  }
-    \\  const float s0 = v.x + v.y;
-    \\  const float s1 = v.x - v.y;
-    \\  const float s2 = v.z + v.w;
-    \\  const float s3 = v.z - v.w;
-    \\  y[xb + lane] = OutT((s0 + s2) * sc * sh.x);
-    \\  y[xb + lane + 32u] = OutT((s1 + s3) * sc * sh.y);
-    \\  y[xb + lane + 64u] = OutT((s0 - s2) * sc * sh.z);
-    \\  y[xb + lane + 96u] = OutT((s1 - s3) * sc * sh.w);
+    \\  *(device Out4 *)(y + xb) = Out4((v * sc) * sh);
     \\}
 ;
 

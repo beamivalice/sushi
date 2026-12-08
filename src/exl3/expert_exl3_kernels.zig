@@ -30,6 +30,43 @@ pub fn diagEnvValueOn(raw: ?[*:0]const u8) bool {
     return v[0] != 0 and v[0] != '0';
 }
 
+/// Test seam for the fast STQ prefill routed MoE path (`null` = ON).
+pub var prefill_fast_override: ?bool = null;
+
+/// Fast STQ prefill routed MoE path: physical grid transpose on NAX GEMMs, single-plane in-place
+/// group writes, token-order vec4 prep, vectorized mid, and zero-TG vectorized prefill reduce.
+pub fn prefillFastOn() bool {
+    return prefill_fast_override orelse true;
+}
+
+/// A narrowing routed NAX GEMM (`out_dim < in_dim`: gate and up) runs column tiles fastest once its window table holds
+/// at least this many padded rows (`nwin * win`); below it, and on down, windows run fastest. The table's size follows
+/// only the chunk's rows and the group's expert count, so the warm's widest and narrowest chunks make both pipelines.
+/// Tests lower it to reach the column-tiles arm on a small fixture.
+pub var gemm_xy_min_padded_rows: c_int = 32768;
+
+var shape_grid_env: ?bool = null;
+
+/// Test seam for `SUSHI_EXL3_MOE_SHAPE_GRID` (`null` reads the env var, default ON).
+pub var shape_grid_override: ?bool = null;
+
+fn shapeGridOn() bool {
+    if (shape_grid_override) |v| return v;
+    if (shape_grid_env) |v| return v;
+    const raw = std.c.getenv("SUSHI_EXL3_MOE_SHAPE_GRID");
+    const v = if (raw) |r| (r[0] != 0 and r[0] != '0') else true;
+    shape_grid_env = v;
+    return v;
+}
+
+/// Whether a routed NAX GEMM over `nwin` windows of `win` rows runs windows fastest (`WIN + 65536`, the grid
+/// transpose). Grid order changes no product: every arm writes the same bytes.
+pub fn gemmGridYx(in_dim: c_int, out_dim: c_int, nwin: c_int, win: c_int) bool {
+    if (!prefillFastOn() or nwin <= 1) return false;
+    if (!shapeGridOn() or out_dim >= in_dim) return true;
+    return @as(i64, nwin) * win < gemm_xy_min_padded_rows;
+}
+
 /// Maximum `2 * (IDIM / NSPLIT)` half-elements held by `PAIR_GEMV_SOURCE`'s FC-folded
 /// `threadgroup half prepared[7680]` buffer (`metallib_exl3.tg_caps.pair_prepared`).
 pub const PAIR_PREPARED_CAP: u32 = policy.PAIR_PREPARED_CAP;
@@ -398,10 +435,16 @@ var gemm_nax_cfgs: kernel_src.CfgCache(GemmSortedKey, 8) = .{};
 const GemmNaxI8Key = struct { in_dim: c_int, out_dim: c_int, rows: c_int, win: c_int, n: u32, inv_sw_h_bits: u16 };
 
 const DenseNaxI8Key = struct { stride: c_int = 0, lo: c_int = 0, in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: u32, inv_sw_h_bits: u16 };
+const DenseI8DecodeKey = struct { stride: c_int = 0, lo: c_int = 0, in_dim: c_int, out_dim: c_int, groups: c_int, n: u32, inv_sw_h_bits: u16 };
+const DenseI8FastKey = struct { in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, inv_sw_h_bits: u16 };
+const DenseI8FastFusedKey = struct { in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, inv_sw_h_bits: u16, out_dt: mlx.mlx_dtype, row_major_out: bool };
 
 var gemm_nax_i8_cfgs: kernel_src.CfgCache(GemmNaxI8Key, 8) = .{};
 
 var dense_nax_i8_cfgs: kernel_src.CfgCache(DenseNaxI8Key, 32) = .{};
+var dense_i8_decode_cfgs: kernel_src.CfgCache(DenseI8DecodeKey, 32) = .{};
+var dense_i8_fast_cfgs: kernel_src.CfgCache(DenseI8FastKey, 32) = .{};
+var dense_i8_fast_fused_cfgs: kernel_src.CfgCache(DenseI8FastFusedKey, 32) = .{};
 
 var gemm_nax_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
@@ -411,6 +454,9 @@ var gemm_nax_i8_tm_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
 var resident_dense_i8_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 var dense_nax_i8_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+var dense_i8_decode_slots: kernel_src.KernelSlots = kernel_src.no_kernels;
+var dense_i8_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var dense_i8_fast_fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var prepare_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -425,7 +471,20 @@ pub var int8_prefill_force: ?bool = null;
 
 var int8_prefill_env: ?bool = null;
 
-/// Test and bench seam: force int8 NAX routed MoE prefill on (true) or off (false); null reads `SUSHI_EXL3_INT8_MOE` (default off).
+/// Test seam: force decode-once dense INT8 NAX GEMM (`BM=64, BN=128` unfused / `BM=32, BN=128` fused) on/off (`null` = ON).
+pub var dense_i8_fast_force: ?bool = null;
+
+/// Minimum row count where decode-once dense INT8 NAX (`BM=32`) amortizes over zero-scratch on-the-fly decode.
+pub const DENSE_I8_FAST_MIN_ROWS: c_int = 32;
+
+/// Default maximum weight count for direct `innerDenseNaxI8View` decode-once (`1 << 26` weights = `64 MiB` of `int8`,
+/// matching `trunk_gemm.DECODED_MAX_WEIGHTS` f16 bytes and excluding `lm_head`).
+pub const DENSE_I8_FAST_DEFAULT_MAX_WEIGHTS: usize = 1 << 26;
+
+/// Observable counter of `decodeDenseI8` dispatches (tests assert bypass on unbilled / oversized banks).
+pub var dense_i8_decode_calls: usize = 0;
+
+/// Test and bench seam: force int8 NAX routed MoE prefill on (true) or off (false); null reads `SUSHI_EXL3_INT8_MOE` (default on).
 pub var int8_moe_force: ?bool = null;
 
 var int8_moe_env: ?bool = null;
@@ -441,15 +500,38 @@ pub fn int8PrefillEnabled() bool {
     return !off;
 }
 
+pub fn denseI8FastEnabled() bool {
+    return dense_i8_fast_force orelse true;
+}
+
+/// Whether the decode-once dense INT8 NAX path (`BM=64, BN=128` 8-SG unfused / `BM=32, BN=128` 4-SG fused) can serve
+/// stream `s`. Cooler (`host_side.of(s) == 1`) requires `sushi_exl3_dense_i8_decode` / `sushi_exl3_dense_i8_gemm` /
+/// `sushi_exl3_dense_i8_gemm_fused` registered in `metallib_exl3_dense.zig`.
+pub fn denseI8FastServes(s: mlx.mlx_stream) bool {
+    _ = s;
+    return denseI8FastEnabled() and int8PrefillActive();
+}
+
+/// Whether decode-once dense INT8 NAX serves `groups` banks (`in_dim x out_dim`) over `rows` rows within `max_weights`
+/// (`1` byte per weight).
+pub fn denseI8FastServesDims(s: mlx.mlx_stream, rows: usize, in_dim: c_int, out_dim: c_int, groups: usize, min_rows: c_int, max_weights: usize) bool {
+    if (!denseI8FastServes(s)) return false;
+    if (in_dim <= 0 or out_dim <= 0 or groups == 0 or min_rows < 0) return false;
+    if (rows < @as(usize, @intCast(min_rows))) return false;
+    const w_per_group = std.math.mul(usize, @intCast(in_dim), @intCast(out_dim)) catch return false;
+    const total_weights = std.math.mul(usize, groups, w_per_group) catch return false;
+    return total_weights <= max_weights;
+}
+
 pub fn int8MoeEnabled() bool {
     if (int8_moe_force) |v| return v;
     if (int8_moe_env) |v| return v;
-    const on = if (std.c.getenv("SUSHI_EXL3_INT8_MOE")) |raw| blk: {
+    const off = if (std.c.getenv("SUSHI_EXL3_INT8_MOE")) |raw| blk: {
         const s = std.mem.span(raw);
-        break :blk std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+        break :blk std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false");
     } else false;
-    int8_moe_env = on;
-    return on;
+    int8_moe_env = !off;
+    return !off;
 }
 
 /// A NAX launch has worked in this process. A launch that fails after that is the launch's own failure (a pass the
@@ -534,9 +616,15 @@ pub fn int8PrefillActive() bool {
     return int8PrefillEnabled() and gemmNaxOn() and !gemm_nax_i8_failed;
 }
 
-/// Whether zero-middleman `int8 x int8` NAX routed MoE prefill is enabled (opt-in `SUSHI_EXL3_INT8_MOE=1`) and active.
+/// Whether zero-middleman `int8 x int8` NAX routed MoE prefill is enabled (default on, opt-out `SUSHI_EXL3_INT8_MOE=0`) and active.
 pub fn int8MoeActive() bool {
     return int8PrefillActive() and int8MoeEnabled();
+}
+
+/// Records a successful INT8 NAX GEMM dispatch for funnel telemetry and NAX health latching.
+pub fn noteNaxI8Dispatch(n: u32) void {
+    logFunnel(funnelReads(n), n, .nax, .int8);
+    gemm_nax_worked = true;
 }
 
 /// Whether zero-middleman `int8 x int8` NAX prefill serves `(dec, rate, out_dim)`.
@@ -1144,30 +1232,38 @@ pub fn residentGemmSorted(
         mlx.mlx_array_dtype(trellis) != .uint16 or !gemmNaxOn() or tab.nwin <= 0 or win <= 0)
         return error.BadExl3Shape;
     const rate = try packedRate(ts[3]);
+    const out_dim = tiles.ot * 16;
+    if (out_dim <= 0 or @rem(out_dim, 128) != 0) return error.BadExl3Shape;
     const inv_sw: ?u16 = if (xs) |scales| blk: {
         const ss = mlx.getShape(scales);
         if (mlx.mlx_array_dtype(x) != .int8 or mlx.mlx_array_dtype(scales) != .float32 or ss.len != 2 or
-            ss[0] != sh[0] or ss[1] != @divExact(tiles.it, 8) or win > GEMM_I8_WINDOW_MAX_ROWS) return error.BadExl3Shape;
+            @rem(tiles.it, 8) != 0 or ss[0] != sh[0] or ss[1] != @divExact(tiles.it, 8) or win > GEMM_I8_WINDOW_MAX_ROWS) return error.BadExl3Shape;
         break :blk (exl3.int8WeightScale(active_decode, rate) orelse return error.BadExl3Shape).inv_sw_h_bits;
     } else blk: {
         if (mlx.mlx_array_dtype(x) != .float16 or win > GEMM_WINDOW_MAX_ROWS) return error.BadExl3Shape;
         break :blk null;
     };
-    const key: ResidentGemmKey = .{ .tiles = tiles, .it_stride = ts[1], .ot_stride = ts[2], .rows = sh[0], .n = rate.n, .win = win, .inv_sw = inv_sw };
-    const out_dim = tiles.ot * 16;
+    const grid_yx = xs == null and gemmGridYx(sh[1], out_dim, tab.nwin, win);
+    const eff_win: c_int = if (grid_yx) win + 65536 else win;
+    const key: ResidentGemmKey = .{ .tiles = tiles, .it_stride = ts[1], .ot_stride = ts[2], .rows = sh[0], .n = rate.n, .win = eff_win, .inv_sw = inv_sw };
     const cfg = resident_gemm_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ sh[0], out_dim }, 2, .float16));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
-        inline for (.{ "NHW", "IDIM", "ODIM", "WIN", "IT_STRIDE", "OT_STRIDE", "IT_LO", "OT_LO" }, .{ @as(c_int, @intCast(rate.n)), sh[1], out_dim, win, ts[1], ts[2], tiles.it_lo, tiles.ot_lo }) |name, value|
+        inline for (.{ "NHW", "IDIM", "ODIM", "WIN", "IT_STRIDE", "OT_STRIDE", "IT_LO", "OT_LO" }, .{ @as(c_int, @intCast(rate.n)), sh[1], out_dim, eff_win, ts[1], ts[2], tiles.it_lo, tiles.ot_lo }) |name, value|
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, name, value));
         if (inv_sw) |bits| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INV_SW_H", bits));
         resident_gemm_cfgs.put(key, c);
         break :blk c;
     };
-    const grid_x = std.math.mul(c_int, out_dim, if (xs != null) 4 else 1) catch return error.BadExl3Shape;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, tab.nwin, 1));
+    if (grid_yx) {
+        const gx = std.math.mul(c_int, 128, tab.nwin) catch return error.BadExl3Shape;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, @divExact(out_dim, 128), 1));
+    } else {
+        const grid_x = std.math.mul(c_int, out_dim, if (xs != null) 4 else 1) catch return error.BadExl3Shape;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, tab.nwin, 1));
+    }
     const pm = order == .tile_major;
     if (xs) |scales| {
         const k = if (pm) try residentGemmKernel(true, true) else try residentGemmKernel(true, false);
@@ -1348,13 +1444,29 @@ pub fn innerDenseNaxI8(s: mlx.mlx_stream, x: PreparedI8, trellis: mlx.mlx_array)
 }
 
 pub fn innerDenseNaxI8View(s: mlx.mlx_stream, x: PreparedI8, trellis: mlx.mlx_array, columns: ?TileView) !mlx.mlx_array {
+    const tsh = mlx.getShape(trellis);
+    const xsh = mlx.getShape(x.q);
+    if (tsh.len == 4 and xsh.len == 2 and tsh[0] >= 1 and xsh[0] > 0 and @rem(xsh[0], tsh[0]) == 0) {
+        const groups: usize = @intCast(tsh[0]);
+        const rows: usize = @intCast(@divExact(xsh[0], tsh[0]));
+        const in_dim = tsh[1] * 16;
+        const out_dim = (if (columns) |tiles| tiles.ot else tsh[2]) * 16;
+        if (denseI8FastServesDims(s, rows, in_dim, out_dim, groups, DENSE_I8_FAST_MIN_ROWS, DENSE_I8_FAST_DEFAULT_MAX_WEIGHTS))
+            return innerDenseNaxI8Fast(s, x, trellis, columns);
+    }
+    return innerDenseNaxI8OnTheFly(s, x, trellis, columns);
+}
+
+/// Zero-scratch on-the-fly dense INT8 NAX GEMM (`GEMM_NAX_I8_DENSE_SOURCE` / `DENSE_I8_COLUMNS`),
+/// decoding trellis weights in threadgroup memory without allocating a `[G, out_dim, in_dim]` `int8` buffer.
+pub fn innerDenseNaxI8OnTheFly(s: mlx.mlx_stream, x: PreparedI8, trellis: mlx.mlx_array, columns: ?TileView) !mlx.mlx_array {
     const scope = host_side.enter(s);
     defer scope.end();
     const xsh = mlx.getShape(x.q);
     const xssh = mlx.getShape(x.scales);
     const tsh = mlx.getShape(trellis);
     if (xsh.len != 2 or xssh.len != 2 or tsh.len != 4 or tsh[0] < 1) return error.BadExl3Shape;
-    if (mlx.mlx_array_dtype(x.q) != .int8 or mlx.mlx_array_dtype(x.scales) != .float32) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(trellis) != .uint16 or mlx.mlx_array_dtype(x.q) != .int8 or mlx.mlx_array_dtype(x.scales) != .float32) return error.BadExl3Shape;
     const groups = tsh[0];
     const total_rows = xsh[0];
     if (total_rows <= 0 or @rem(total_rows, groups) != 0) return error.BadExl3Shape;
@@ -1401,6 +1513,195 @@ pub fn innerDenseNaxI8View(s: mlx.mlx_stream, x: PreparedI8, trellis: mlx.mlx_ar
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
     logFunnel(funnelReads(rate.n), rate.n, .nax, .int8);
+    gemm_nax_worked = true;
+    return out;
+}
+
+fn getDenseI8FastKernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:0]const u8, source: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+    if (slot.*) |k| return k;
+    const outs = [_][*:0]const u8{"y"};
+    const in_vec = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(name, in_vec, out_vec, source, src_i8.GEMM_NAX_I8_HEADER, true, false);
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    slot.* = kernel;
+    return kernel;
+}
+
+/// Decodes STQ `trellis` `[G, IT, OT_STRIDE, NHW]` (or column view) once into `[G, out_dim, in_dim]` `int8`.
+pub fn decodeDenseI8(s: mlx.mlx_stream, trellis: mlx.mlx_array, columns: ?TileView) !mlx.mlx_array {
+    const scope = host_side.enter(s);
+    defer scope.end();
+    const tsh = mlx.getShape(trellis);
+    if (tsh.len != 4 or tsh[0] < 1 or mlx.mlx_array_dtype(trellis) != .uint16) return error.BadExl3Shape;
+    if (columns) |tiles| if (!tiles.fits(tsh[1], tsh[2]) or tiles.it != tsh[1] or tiles.it_lo != 0) return error.BadExl3Shape;
+    const groups = tsh[0];
+    const in_dim = tsh[1] * 16;
+    const ot = if (columns) |tiles| tiles.ot else tsh[2];
+    const out_dim = ot * 16;
+    if (in_dim <= 0 or out_dim <= 0 or @rem(out_dim, 32) != 0 or @rem(in_dim, 32) != 0) return error.BadExl3Shape;
+    const rate = try packedRate(tsh[3]);
+    const ws = exl3.int8WeightScale(active_decode, rate) orelse return error.BadExl3Shape;
+    const key = DenseI8DecodeKey{
+        .stride = if (columns != null) tsh[2] else 0,
+        .lo = if (columns) |col| col.ot_lo else 0,
+        .in_dim = in_dim,
+        .out_dim = out_dim,
+        .groups = groups,
+        .n = rate.n,
+        .inv_sw_h_bits = ws.inv_sw_h_bits,
+    };
+    const cfg = dense_i8_decode_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ groups, out_dim, in_dim }, 3, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @divFloor(@divExact(ot, 2) + 3, 4) * 128, @divExact(tsh[1], 2), groups));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", in_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", out_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NHW", @intCast(rate.n)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INV_SW_H", @intCast(ws.inv_sw_h_bits)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "OT_STRIDE", key.stride));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "OT_LO", key.lo));
+        dense_i8_decode_cfgs.put(key, c);
+        break :blk c;
+    };
+    const k = try kernel_src.codebookKernelWith(&dense_i8_decode_slots, "sushi_exl3_dense_i8_decode", &.{"trellis"}, &.{"y"}, src_i8.DENSE_I8_DECODE_SOURCE, src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
+    const ov = try applyOuts(s, k, &.{trellis}, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    dense_i8_decode_calls += 1;
+    return out;
+}
+
+pub const DenseI8Args = struct {
+    groups: c_int,
+    total_rows: c_int,
+    rows: c_int,
+    in_dim: c_int,
+    out_dim: c_int,
+    rate: exl3.Rate,
+    inv_sw_h_bits: u16,
+};
+
+pub fn validateDenseI8Args(x: PreparedI8, trellis: mlx.mlx_array, columns: ?TileView) !DenseI8Args {
+    const xsh = mlx.getShape(x.q);
+    const xssh = mlx.getShape(x.scales);
+    const tsh = mlx.getShape(trellis);
+    if (xsh.len != 2 or xssh.len != 2 or tsh.len != 4 or tsh[0] < 1) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(trellis) != .uint16 or mlx.mlx_array_dtype(x.q) != .int8 or mlx.mlx_array_dtype(x.scales) != .float32) return error.BadExl3Shape;
+    const groups = tsh[0];
+    const total_rows = xsh[0];
+    if (total_rows <= 0 or @rem(total_rows, groups) != 0) return error.BadExl3Shape;
+    const rows = @divExact(total_rows, groups);
+    const in_dim = xsh[1];
+    if (columns) |tiles| if (!tiles.fits(tsh[1], tsh[2]) or tiles.it != tsh[1] or tiles.it_lo != 0) return error.BadExl3Shape;
+    const out_dim = (if (columns) |tiles| tiles.ot else tsh[2]) * 16;
+    const rate = try packedRate(tsh[3]);
+    if (in_dim <= 0 or out_dim <= 0) return error.BadExl3Shape;
+    if (tsh[1] * 16 != in_dim or xssh[0] != total_rows or xssh[1] * 128 != in_dim) return error.BadExl3Shape;
+    if (@rem(out_dim, 128) != 0 or !gemmNaxOn()) return error.BadExl3Shape;
+    const ws = exl3.int8WeightScale(active_decode, rate) orelse return error.BadExl3Shape;
+    return .{ .groups = groups, .total_rows = total_rows, .rows = rows, .in_dim = in_dim, .out_dim = out_dim, .rate = rate, .inv_sw_h_bits = ws.inv_sw_h_bits };
+}
+
+/// Decode-once `BM=64, BN=128` 8-SG dense INT8 NAX GEMM returning `inner: float16 [G*rows, out_dim]`.
+pub fn innerDenseNaxI8Fast(s: mlx.mlx_stream, x: PreparedI8, trellis: mlx.mlx_array, columns: ?TileView) !mlx.mlx_array {
+    const scope = host_side.enter(s);
+    defer scope.end();
+    const a = try validateDenseI8Args(x, trellis, columns);
+    const w = try decodeDenseI8(s, trellis, columns);
+    defer _ = mlx.mlx_array_free(w);
+    return innerDenseNaxI8FastW(s, x, a, w);
+}
+
+/// The GEMM of `innerDenseNaxI8Fast` over weights already decoded by `decodeDenseI8`.
+pub fn innerDenseNaxI8FastW(s: mlx.mlx_stream, x: PreparedI8, a: DenseI8Args, w: mlx.mlx_array) !mlx.mlx_array {
+    const scope = host_side.enter(s);
+    defer scope.end();
+    const tile = src_i8.dense_i8_tile;
+    if (@rem(a.out_dim, @as(c_int, @intCast(tile.bn()))) != 0) return error.BadExl3Shape;
+    const grid_x = std.math.cast(c_int, @divExact(@as(i64, a.out_dim), tile.bn()) * tile.threads()) orelse return error.BadExl3Shape;
+    const grid_y = std.math.cast(c_int, @divFloor(@as(i64, a.rows) + tile.bm() - 1, tile.bm())) orelse return error.BadExl3Shape;
+    const k = try getDenseI8FastKernel(&dense_i8_fast_kernel, "sushi_exl3_dense_i8_gemm", &.{ "x", "xs", "w" }, src_i8.GEMM_NAX_I8_FAST_SOURCE);
+    const key = DenseI8FastKey{ .in_dim = a.in_dim, .out_dim = a.out_dim, .rows = a.total_rows, .groups = a.groups, .inv_sw_h_bits = a.inv_sw_h_bits };
+    const cfg = dense_i8_fast_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ a.total_rows, a.out_dim }, 2, .float16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, @intCast(tile.threads()), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", a.in_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", a.out_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INV_SW_H", @intCast(a.inv_sw_h_bits)));
+        dense_i8_fast_cfgs.put(key, c);
+        break :blk c;
+    };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, a.groups));
+    const out = try applyUnary(s, k, &.{ x.q, x.scales, w }, cfg);
+    logFunnel(funnelReads(a.rate.n), a.rate.n, .nax, .int8);
+    gemm_nax_worked = true;
+    return out;
+}
+
+/// Decode-once `BM=32, BN=128` 4-SG dense INT8 NAX GEMM with fused `half`-rounded `H128 * svh` epilogue,
+/// returning `[rows, groups * out_dim]` when `row_major_out` else `[groups * rows, out_dim]` in `out_dt`.
+pub fn denseNaxI8FastFused(
+    s: mlx.mlx_stream,
+    x: PreparedI8,
+    trellis: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    columns: ?TileView,
+    out_dt: mlx.mlx_dtype,
+    row_major_out: bool,
+) !mlx.mlx_array {
+    const scope = host_side.enter(s);
+    defer scope.end();
+    const a = try validateDenseI8Args(x, trellis, columns);
+    const svh_sh = mlx.getShape(svh);
+    if (mlx.mlx_array_dtype(svh) != .float16 or svh_sh.len != 2 or svh_sh[0] != a.groups or svh_sh[1] != a.out_dim) return error.BadExl3Shape;
+    const w = try decodeDenseI8(s, trellis, columns);
+    defer _ = mlx.mlx_array_free(w);
+    return denseNaxI8FastFusedW(s, x, a, w, svh, out_dt, row_major_out);
+}
+
+/// The GEMM of `denseNaxI8FastFused` over weights already decoded by `decodeDenseI8`.
+pub fn denseNaxI8FastFusedW(s: mlx.mlx_stream, x: PreparedI8, a: DenseI8Args, w: mlx.mlx_array, svh: mlx.mlx_array, out_dt: mlx.mlx_dtype, row_major_out: bool) !mlx.mlx_array {
+    const scope = host_side.enter(s);
+    defer scope.end();
+    const tile = src_i8.dense_i8_fused_tile;
+    const grid_x = std.math.cast(c_int, @divExact(@as(i64, a.out_dim), tile.bn()) * tile.threads()) orelse return error.BadExl3Shape;
+    const grid_y = std.math.cast(c_int, @divFloor(@as(i64, a.rows) + tile.bm() - 1, tile.bm())) orelse return error.BadExl3Shape;
+    const k = try getDenseI8FastKernel(&dense_i8_fast_fused_kernel, "sushi_exl3_dense_i8_gemm_fused", &.{ "x", "xs", "w", "svh" }, src_i8.GEMM_NAX_I8_FAST_FUSED_SOURCE);
+    const key = DenseI8FastFusedKey{
+        .in_dim = a.in_dim,
+        .out_dim = a.out_dim,
+        .rows = a.total_rows,
+        .groups = a.groups,
+        .inv_sw_h_bits = a.inv_sw_h_bits,
+        .out_dt = out_dt,
+        .row_major_out = row_major_out,
+    };
+    const cfg = dense_i8_fast_fused_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const out_shape = if (row_major_out) [_]c_int{ a.rows, a.groups * a.out_dim } else [_]c_int{ a.total_rows, a.out_dim };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 2, out_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, @intCast(tile.threads()), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", out_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", a.in_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", a.out_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INV_SW_H", @intCast(a.inv_sw_h_bits)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROW_MAJOR_OUT", @intFromBool(row_major_out)));
+        dense_i8_fast_fused_cfgs.put(key, c);
+        break :blk c;
+    };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, a.groups));
+    const out = try applyUnary(s, k, &.{ x.q, x.scales, w, svh }, cfg);
+    logFunnel(funnelReads(a.rate.n), a.rate.n, .nax, .int8);
     gemm_nax_worked = true;
     return out;
 }
@@ -1458,8 +1759,15 @@ fn gemmSortedInto(
         // decode tick's `MlxFailure`.
         const had_error = mlx.errorPending();
         if (getGemmNaxKernelFor(order, s)) |nk| {
-            const ncfg = try sortedGemmCfg(&gemm_nax_cfgs, key);
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(ncfg, out_dim, tab.nwin, 1));
+            const grid_yx = gemmGridYx(in_dim, out_dim, tab.nwin, win) and !nax_reference_override;
+            const nax_key = GemmSortedKey{ .in_dim = in_dim, .out_dim = out_dim, .rows = n, .win = if (grid_yx) win + 65536 else win, .n = rate.n };
+            const ncfg = try sortedGemmCfg(&gemm_nax_cfgs, nax_key);
+            if (grid_yx) {
+                const gx = std.math.mul(c_int, 128, tab.nwin) catch return error.BadExl3Shape;
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(ncfg, gx, @divExact(out_dim, 128), 1));
+            } else {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(ncfg, out_dim, tab.nwin, 1));
+            }
             const ninputs = [_]mlx.mlx_array{ x, trellis, eids, tab.starts, tab.nlives };
             const ninputs_vec = mlx.mlx_vector_array_new_data(&ninputs, ninputs.len);
             defer _ = mlx.mlx_vector_array_free(ninputs_vec);
