@@ -117,7 +117,9 @@ pub fn chunkBoundsOf(config: *const model_mod.ModelConfig) ChunkBounds {
 /// widest rung (8192, the old global default), so a bound-free load keeps every figure it had at 42dea73af.
 pub fn checkpointStrideBase(config: *const model_mod.ModelConfig) u32 {
     const b = chunkBoundsOf(config);
-    return if (b.max_given) b.max else settings_resolve.chunk_rung_top;
+    if (b.max_given and !b.raised_by_min) return b.max;
+    if (b.raised_by_min) return effectiveLedgerChunkMax(config, b);
+    return settings_resolve.chunk_rung_top;
 }
 
 /// An omitted `--prefill-chunk-min`: the narrowest rung, never above the max.
@@ -637,16 +639,24 @@ test "issue #469: expertStreamingPlannedSeq honors session-pinned context on str
             .expert_streaming = true,
             .dsv41 = .{},
         };
+        cooler_side.forTest(&ds_cfg, true);
+        const status_mod = @import("status.zig");
+        const saved_mem = status_mod.total_mem_override;
+        defer status_mod.total_mem_override = saved_mem;
+        status_mod.total_mem_override = 128 * (@as(u64, 1) << 30);
         ds_cfg.overrides.prefill_chunk_min = 4096;
         ds_cfg.overrides.prefill_chunk_max = null;
         var bbuf: [128]u8 = undefined;
         const pick = prefillChunkBounds(&bbuf, &ds_cfg);
+        try testing.expect(pick.bounds.raised_by_min);
         try testing.expectEqual(@as(u32, 8192), pick.bounds.max);
         try testing.expectEqual(@as(u64, pick.bounds.max), chunkBeforeLoad(&ds_cfg));
+        try testing.expectEqual(@as(u32, 8192), checkpointStrideBase(&ds_cfg));
 
         ds_cfg.overrides.prefill_chunk_max = 4096;
         const pinned = prefillChunkBounds(&bbuf, &ds_cfg);
         try testing.expectEqual(@as(u32, 4096), pinned.bounds.max);
         try testing.expectEqual(@as(u64, 4096), chunkBeforeLoad(&ds_cfg));
+        try testing.expectEqual(@as(u32, 4096), checkpointStrideBase(&ds_cfg));
     }
 }

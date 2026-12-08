@@ -212,7 +212,7 @@ pub const GuardCheck = struct {
         // so a place whose last tenant ran in the open pass goes unpoisoned. A mark at level 0 names no dispatch at all.
         const ran = after >> 32 < sched.seq or @as(u32, @truncate(after)) == 0;
         if (ran and sched.flying.items.len > 0) try sched.waitFor(sched.seq - 1, env);
-        const pending_rdma = @max(sched.rdma.rdma_pending_src_rdma_seq, ar.rdma.get().scratch);
+        const pending_rdma = @max(@max(sched.rdma.rdma_pending_src_rdma_seq, ar.rdma.get().scratch), ar.rdma_freed.get().highest());
         if (ran and pending_rdma > 0) if (env.rdma_cfg) |rs| {
             try sched.commitOpenRdmaPass(env);
             try rs.wait_fn(rs.ctx, pending_rdma);
@@ -1263,4 +1263,117 @@ test "arena: RdmaFreed overflow folds the oldest reader into the floor" {
     try t.expectEqual(@as(u64, 10), f.pendingOver(100_000, 100_256, 0));
     try t.expectEqual(@as(u64, 0), f.pendingOver(100_000, 100_256, 10));
     try t.expectEqual(@as(u64, 99), f.highest());
+}
+
+test "arena: GuardCheck.handOut waits on ar.rdma_freed after flushWait clears rdma_pending_src_rdma_seq" {
+    const t = std.testing;
+    const noopTakeBack = struct {
+        fn f() void {}
+    }.f;
+    const WaitTracker = struct {
+        waited_seq: u64 = 0,
+        calls: usize = 0,
+        fn wait(ctx: *anyopaque, seq: u64) Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            self.waited_seq = @max(self.waited_seq, seq);
+        }
+    };
+
+    var backing: [2048]u8 align(256) = @splat(0x11);
+    var stats: Stats = .{};
+    var refused_fill: pass_mod.RefusedFill = .{};
+    var profiler: pass_mod.KernelProfiler = .{};
+    var retired: std.ArrayList(*Store) = .empty;
+    defer retired.deinit(gpa);
+    var mapped_counters: storage.MappedCounters = .{};
+    var dev: metal.Device = undefined;
+    var gpu_done: std.atomic.Value(u32) = .init(0);
+    var rdma_done: std.atomic.Value(u32) = .init(0);
+    var rdma_tail: std.atomic.Value(u64) = .init(0);
+    var tracker: WaitTracker = .{};
+    const rdma_cfg: RdmaSync = .{
+        .gpu_done_buf = undefined,
+        .rdma_done_buf = undefined,
+        .gpu_done_ptr = &gpu_done,
+        .rdma_done_ptr = &rdma_done,
+        .rdma_done_seq = &rdma_tail,
+        .fence_wait = undefined,
+        .input_coherent = undefined,
+        .fence_update = undefined,
+        .wait_fn = WaitTracker.wait,
+        .ctx = &tracker,
+    };
+    const env: ExecEnv = .{
+        .dev = &dev,
+        .stats = &stats,
+        .narrow_mode = false,
+        .pass_bounds = .{},
+        .phase = 0,
+        .rdma_cfg = rdma_cfg,
+        .use_input_coherent = false,
+        .rdma_cb_stride = 2,
+        .refused_fill = &refused_fill,
+        .counters = null,
+        .profiler = &profiler,
+        .retired = &retired,
+        .mapped_counters = &mapped_counters,
+        .take_back_fn = noopTakeBack,
+    };
+    var sched: Scheduler = .{};
+    sched.seq = 5;
+    sched.done = 5;
+    var guards: GuardCheck = .{};
+    defer guards.guards.deinit(gpa);
+    var guard_hits: u64 = 0;
+    var guard_skipped: u64 = 0;
+    var why: ?[]const u8 = null;
+    const ref: Refusal = .{ .why = &why };
+
+    var mgr: Manager = .{};
+    defer {
+        if (mgr.arena) |*ar| {
+            for (ar.live.items) |st| gpa.destroy(st);
+            ar.live.deinit(gpa);
+            for (ar.spare.items) |st| gpa.destroy(st);
+            ar.spare.deinit(gpa);
+            mgr.arena = null;
+        }
+        mgr.active_arena = null;
+        mgr.region.split.deinit(gpa);
+        mgr.region.split = .{};
+    }
+    mgr.arena = .{
+        .buffer = undefined,
+        .base = &backing,
+        .layout = .{ .g = 2048, .h = 0, .replicas = ring_replicas, .alignment = 256, .guard = 0 },
+        .holders = 1,
+    };
+    var refused_wide: ?WideRefusal = null;
+    try mgr.beginRegion(.wide, null, 0, false, false, &sched, rdma_cfg, &stats, &refused_wide, ref);
+
+    // 1. Allocate `src` [0, 256) in pass 5, mark it as RDMA source seq 1, then simulate `flushWait`
+    //    having cleared `rdma_pending_src_rdma_seq` on an open pass while the RDMA worker still reads `src`.
+    const src = try mgr.arenaStore(256, false, false, &sched, env, &guards, null, &guard_hits, &guard_skipped, &refused_wide, ref);
+    pass_mod.noteArenaLevel(src, 5, 1);
+    src.rdma.update().read_seq = 1;
+    sched.rdma.gpu_waited_rdma = 1;
+    sched.rdma.rdma_pending_src_rdma_seq = 0;
+    sched.seq = 6;
+
+    // 2. Drop `src` while `rdma_tail == 0`: `ar.rdma_freed` holds [0, 256) @ seq 1.
+    const o = src.origin.arena;
+    mgr.dropArenaStore(src, o.owner, o.at, o.len, o.host, &sched, env, &guards);
+    try t.expectEqual(@as(u64, 1), mgr.arena.?.rdma_freed.get().highest());
+
+    // 3. Reusing [0, 256) with `guard_byte = 0xCC` must drain RDMA seq 1 BEFORE CPU-poisoning backing memory.
+    const reused = try mgr.arenaStore(256, false, false, &sched, env, &guards, 0xCC, &guard_hits, &guard_skipped, &refused_wide, ref);
+    defer {
+        const ro = reused.origin.arena;
+        mgr.dropArenaStore(reused, ro.owner, ro.at, ro.len, ro.host, &sched, env, &guards);
+    }
+    try t.expectEqual(@as(u64, 0), reused.at);
+    try t.expectEqual(@as(usize, 1), tracker.calls);
+    try t.expectEqual(@as(u64, 1), tracker.waited_seq);
+    try t.expectEqual(@as(u8, 0xCC), backing[0]);
 }

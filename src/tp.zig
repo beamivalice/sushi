@@ -653,6 +653,9 @@ fn dropGroupFailure() void {
 /// `deinit` for the group a formation replaces: a `cancelLink` meant for that formation stays latched.
 fn takeDown() void {
     if (worker_thread != null and !isLost() and !shutting_down.load(.acquire) and rdma_queue.err_seq.load(.acquire) == 0 and rdma_seq > 0) {
+        if (rdma_sync_installed and rdma_queue.tail.load(.acquire) < rdma_seq) {
+            core.submit() catch {};
+        }
         const deadline_ns: u64 = rdma_queue.deinit_drain_ns;
         const t0 = core.nowNs();
         while (rdma_queue.tail.load(.acquire) < rdma_seq) {
@@ -1045,8 +1048,9 @@ pub fn allGatherAwait(sc: anytype, h: *AsyncSum) !mlx.mlx_array {
 
 /// `x` itself where no wire runs: a sum or a one-rank group passes it through, and `SUSHI_TP_SUM=off` keeps an
 /// allGather's shape (`size` copies) with placeholder values.
-fn passCollective(comptime op: RdmaOp, sc: anytype, x: mlx.mlx_array, esz: u32) !AsyncSum {
-    if (op == .sum or esz <= 1) return .{ .result = x, .active = true, .passthrough = true };
+fn passCollective(comptime op: RdmaOp, comptime allow_concat: bool, sc: anytype, x: mlx.mlx_array, esz: u32) !AsyncSum {
+    if (comptime (op == .sum or !allow_concat)) return .{ .result = x, .active = true, .passthrough = true };
+    if (esz <= 1) return .{ .result = x, .active = true, .passthrough = true };
     var parts: [jaccl.MAX_PEERS]mlx.mlx_array = undefined;
     for (parts[0..esz]) |*p| p.* = x;
     return .{ .result = try sc.concat(parts[0..esz], 0), .active = true, .passthrough = true };
@@ -1060,10 +1064,10 @@ fn execCollective(
     comptime sum_off_passthrough: bool,
 ) !AsyncSum {
     if (isLost()) return error.TpLost;
-    if (!configured() and !(core.dryOn() and planned_size > 1)) return passCollective(op, sc, x, 1);
+    if (!configured() and !(core.dryOn() and planned_size > 1)) return passCollective(op, false, sc, x, 1);
     const esz = effSize();
-    if (sum_off_passthrough and tp_sum_off and !core.dryOn()) return passCollective(op, sc, x, esz);
-    if (esz <= 1) return passCollective(op, sc, x, 1);
+    if (sum_off_passthrough and tp_sum_off and !core.dryOn()) return passCollective(op, sum_off_passthrough, sc, x, esz);
+    if (esz <= 1) return passCollective(op, false, sc, x, 1);
 
     const xc = try sc.contiguous(x);
     const dt = mlx.mlx_array_dtype(xc);
@@ -2559,5 +2563,160 @@ test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort
         try testSeedLiveGroup(t.allocator, pair);
         try t.expectEqual(error.TpLost, allGatherBytesDisposition(error.JacclCollectiveTimeout, false, false));
         try t.expect(isLost());
+    }
+}
+
+test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and collective sc.keep OOM" {
+    const t = std.testing;
+    defer deinit();
+
+    // 1. Multi-epoch 32-bit fence rollover across `fence_epoch_limit = 4`.
+    {
+        deinit();
+        var gpu_done: std.atomic.Value(u32) = .init(0);
+        var rdma_done: std.atomic.Value(u32) = .init(0);
+        size = 2;
+        rank = 0;
+        rdma_seq = 0;
+        rdma_queue = .{ .fence_epoch_limit = 4 };
+        for (1..10) |seq_usize| {
+            const seq: u64 = seq_usize;
+            const tok = try maybeRolloverFenceEpoch(&rdma_queue, seq, &gpu_done, &rdma_done, false);
+            try t.expect(tok >= 1 and tok < 4);
+            // Simulate worker completing seq and advancing hardware fences.
+            rdma_seq = seq;
+            gpu_done.store(tok, .release);
+            rdma_done.store(tok, .release);
+            rdma_queue.tail.store(seq, .release);
+            const expected_tok: u32 = @intCast(((seq - 1) % 3) + 1);
+            try t.expectEqual(expected_tok, tok);
+        }
+        try t.expectEqual(@as(u64, 6), rdma_queue.fence_epoch_base.load(.acquire));
+    }
+
+    // 2. waitRdmaSeq timeout records JacclCollectiveTimeout, cancels queue, marks lost, and returns error.MetalCommand.
+    {
+        deinit();
+        size = 2;
+        rank = 0;
+        rdma_seq = 1;
+        rdma_queue = .{ .wait_timeout_ns = .init(2 * std.time.ns_per_ms) };
+        try t.expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 1));
+        try t.expect(isLost());
+        try t.expect(rdma_queue.stop.load(.acquire));
+        try t.expectEqual(@as(?anyerror, error.JacclCollectiveTimeout), rdma_queue.firstError());
+    }
+
+    // 3. collective() OOM in sc.keep drains/frees cleanly with no double free (tested under dryOn with FailingScope).
+    {
+        deinit();
+        const plan_api = @import("tensor/plan/plan_api.zig");
+        try mlx.requireGpu();
+        const was_enabled = route.enabled;
+        route.enabled = true;
+        defer route.enabled = was_enabled;
+        planned_size = 2;
+        defer planned_size = 1;
+
+        var rec = plan_api.Recorder.begin(t.allocator);
+        defer rec.deinit();
+        var driver: plan_api.Driver = .{ .gpa = t.allocator };
+        defer driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = .zeros } }, &rec);
+        defer core.endRecording() catch {};
+
+        const s = mlx.engine.stream();
+        const Scope = @import("dsv41/dsv41_scope.zig").Scope;
+        var real_sc = Scope.plain(t.allocator, s);
+        defer real_sc.deinit();
+        const x = try real_sc.zeros(&.{ 2, 16 }, .bfloat16);
+
+        const OomKeepScope = struct {
+            inner: *Scope,
+            freed: usize = 0,
+            pub fn contiguous(self: *@This(), a: mlx.mlx_array) !mlx.mlx_array {
+                return self.inner.contiguous(a);
+            }
+            pub fn keep(self: *@This(), a: mlx.mlx_array) !mlx.mlx_array {
+                _ = mlx.mlx_array_free(a);
+                self.freed += 1;
+                return error.OutOfMemory;
+            }
+        };
+        var oom_sc: OomKeepScope = .{ .inner = &real_sc };
+        try t.expectError(error.OutOfMemory, sum(&oom_sc, x));
+        try t.expectEqual(@as(usize, 1), oom_sc.freed);
+    }
+
+    // 4. takeDown() under rdma_cb_stride > 1 flushes an uncommitted open RDMA pass so the worker drains
+    //    the in-flight job cleanly instead of stalling for deinit_drain_ns and cancelling it.
+    {
+        deinit();
+        try mlx.requireGpu();
+        const was_enabled = route.enabled;
+        route.enabled = true;
+        defer route.enabled = was_enabled;
+        const prev_stride = core.rdma_cb_stride;
+        core.rdma_cb_stride = 2;
+        defer core.rdma_cb_stride = prev_stride;
+
+        const dev = try metal.device();
+        const gbuf = try dev.alloc(64);
+        @memset(gbuf.bytes(), 0);
+        gpu_done_buf = gbuf;
+        const rbuf = try dev.alloc(64);
+        @memset(rbuf.bytes(), 0);
+        rdma_done_buf = rbuf;
+        const fence_wait_pipe = try stock.kernel("fence_wait");
+        const input_coherent_pipe = try stock.kernel("input_coherent");
+        const fence_update_pipe = try stock.kernel("fence_update");
+
+        const DrainCtx = struct {
+            exec_calls: std.atomic.Value(usize) = .init(0),
+            fn exec(raw: ?*anyopaque, _: RdmaJob, _: *const std.atomic.Value(bool)) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                _ = self.exec_calls.fetchAdd(1, .monotonic);
+            }
+        };
+        var dctx: DrainCtx = .{};
+        size = 2;
+        rank = 0;
+        rdma_seq = 0;
+        rdma_queue = .{
+            .wait_timeout_ns = .init(2 * std.time.ns_per_s),
+            .deinit_drain_ns = 150 * std.time.ns_per_ms,
+            .exec_fn = DrainCtx.exec,
+            .exec_ctx = &dctx,
+        };
+        worker_thread = try std.Thread.spawn(.{}, workerMain, .{});
+        core.setRdmaSync(.{
+            .gpu_done_buf = gbuf,
+            .rdma_done_buf = rbuf,
+            .gpu_done_ptr = @ptrCast(@alignCast(gbuf.bytes().ptr)),
+            .rdma_done_ptr = @ptrCast(@alignCast(rbuf.bytes().ptr)),
+            .rdma_done_seq = &rdma_queue.tail,
+            .fence_epoch_base = &rdma_queue.fence_epoch_base,
+            .fence_wait = fence_wait_pipe,
+            .input_coherent = input_coherent_pipe,
+            .fence_update = fence_update_pipe,
+            .wait_fn = waitRdmaSeq,
+            .discard_fn = discardRdmaPass,
+            .ctx = &rdma_queue,
+        });
+        rdma_sync_installed = true;
+
+        const s = mlx.engine.stream();
+        const Scope = @import("dsv41/dsv41_scope.zig").Scope;
+        var sc = Scope.plain(t.allocator, s);
+        defer sc.deinit();
+        const x = try sc.zeros(&.{ 2, 16 }, .bfloat16);
+        const y = try sc.zeros(&.{ 2, 16 }, .bfloat16);
+        const t_src = try core.ready(x);
+        const t_dst = try core.ready(y);
+        // Enqueue 1 job with force_commit = false under rdma_cb_stride = 2: leaves pass open & uncommitted.
+        _ = try enqueueWorkerJob(.sum, .bf16, t_src, t_dst, 32, false);
+        // Graceful teardown must flush the open pass so job 1 executes instead of timing out and cancelling.
+        takeDown();
+        try t.expectEqual(@as(usize, 1), dctx.exec_calls.load(.acquire));
     }
 }
