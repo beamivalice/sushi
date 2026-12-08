@@ -402,7 +402,9 @@ pub fn effectiveCaptureGrid(ssm_cp_stride: usize, min_capture_stride: usize) usi
     if (ssm_cp_stride == 0) return 0;
     if (min_capture_stride <= ssm_cp_stride) return ssm_cp_stride;
     const rem = min_capture_stride % ssm_cp_stride;
-    return if (rem == 0) min_capture_stride else min_capture_stride +| (ssm_cp_stride - rem);
+    if (rem == 0) return min_capture_stride;
+    return std.math.add(usize, min_capture_stride, ssm_cp_stride - rem) catch
+        (std.math.maxInt(usize) - (std.math.maxInt(usize) % ssm_cp_stride));
 }
 
 /// Tokens of KV capacity this prefill reserves up front (#353): removes the grow transient a
@@ -1004,6 +1006,10 @@ test "prefill_plan: effectiveCaptureGrid lifts CED interior checkpoints to 32768
     try t.expectEqual(@as(usize, 65536), effectiveCaptureGrid(8192, 65536));
     try t.expectEqual(@as(usize, 24576), effectiveCaptureGrid(8192, 20000));
     try t.expectEqual(@as(usize, 65536), effectiveCaptureGrid(65536, 32768));
+    // Huge overrides near maxInt still preserve the multiple-of-stride invariant instead of saturating to maxInt.
+    const huge = effectiveCaptureGrid(8192, std.math.maxInt(usize) - 1);
+    try t.expectEqual(@as(usize, 0), huge % 8192);
+    try t.expect(huge >= 8192);
 
     // Walk a 100,000-token prompt in 8,192-row chunks with cp_grid = 32,768:
     // interior chunks at 8192, 16384, 24576 have holds_point = false (encoder-only wideState),

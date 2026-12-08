@@ -1364,10 +1364,13 @@ pub const Prefetch = struct {
     pub fn sliceIds(gpa: std.mem.Allocator, ids: []const u32, stride: usize, slices: []const [2]usize) ![]u32 {
         var tokens: usize = 0;
         for (slices) |sl| {
-            if (sl[0] > sl[1] or sl[1] * stride > ids.len) return error.EngramRead;
-            tokens += sl[1] - sl[0];
+            if (sl[0] > sl[1]) return error.EngramRead;
+            const hi_elems = std.math.mul(usize, sl[1], stride) catch return error.EngramRead;
+            if (hi_elems > ids.len) return error.EngramRead;
+            tokens = std.math.add(usize, tokens, sl[1] - sl[0]) catch return error.EngramRead;
         }
-        const out = try gpa.alloc(u32, tokens * stride);
+        const total = std.math.mul(usize, tokens, stride) catch return error.EngramRead;
+        const out = try gpa.alloc(u32, total);
         var at: usize = 0;
         for (slices) |sl| {
             const n = (sl[1] - sl[0]) * stride;
@@ -1637,7 +1640,13 @@ pub const Prefetch = struct {
         if (self.shard_exchange != null) {
             for (self.grids) |g| if (g.at == at and !g.exchanged) return error.EngramShard;
         }
-        return (try self.takeLocal(at, layer, k)).raw;
+        return switch (try self.takeLocal(at, layer, k)) {
+            .raw => |r| r,
+            .shard => |sh| {
+                sh.deinit(self.gpa);
+                return error.EngramShard;
+            },
+        };
     }
 
     /// Materialize this chunk on the inference thread before layer 0. Later layers use ordinary take().
@@ -1813,23 +1822,9 @@ const ADVISE_BELOW = engram_store.ADVISE_BELOW;
 const ADVISE_BELOW_DISK = engram_store.ADVISE_BELOW_DISK;
 const partBounds = engram_store.partBounds;
 const elapsedSince = engram_store.elapsedSince;
-
-/// Most threads a host pass over one chunk's rows takes, and the rows that earn each one past the caller's.
-const HOST_PARTS_MAX = 8;
-const HOST_PART_ROWS = 16384;
-
-fn hostParts(rows: usize) usize {
-    return std.math.clamp(rows / HOST_PART_ROWS, 1, HOST_PARTS_MAX);
-}
-
-/// Runs `run(ctx, part, parts)` for every part: the caller takes part 0, a thread of its own each of the rest (or the
-/// caller, when one does not start). Returns once every part is done.
-fn fanOut(parts: usize, ctx: anytype, comptime run: fn (@TypeOf(ctx), usize, usize) void) void {
-    var threads: [HOST_PARTS_MAX]?std.Thread = @splat(null);
-    for (threads[1..parts], 1..) |*thread, part| thread.* = std.Thread.spawn(.{ .stack_size = 256 << 10 }, run, .{ ctx, part, parts }) catch null;
-    run(ctx, 0, parts);
-    for (threads[1..parts], 1..) |thread, part| if (thread) |t| t.join() else run(ctx, part, parts);
-}
+const HOST_PARTS_MAX = engram_store.HOST_PARTS_MAX;
+const hostParts = engram_store.hostParts;
+const fanOut = engram_store.fanOut;
 threadlocal var peak_readers_for_test: usize = 0;
 
 fn preadAll(fd: c_int, dst: []u8, off: u64) bool {
@@ -1841,6 +1836,12 @@ fn preadAll(fd: c_int, dst: []u8, off: u64) bool {
 }
 
 const testing = std.testing;
+
+test "engram: Prefetch.sliceIds rejects overflowing slice extents" {
+    const ids = [_]u32{ 1, 2, 3, 4 };
+    try testing.expectError(error.EngramRead, Prefetch.sliceIds(testing.allocator, &ids, 2, &.{.{ 0, std.math.maxInt(usize) }}));
+    try testing.expectError(error.EngramRead, Prefetch.sliceIds(testing.allocator, &ids, 0, &.{ .{ 0, std.math.maxInt(usize) }, .{ 0, 1 } }));
+}
 
 test "engram: TP shard reads, exchange, cache and cancellation" {
     try @import("dsv41/dsv41_engram_tp_test.zig").run(writePatternShard);

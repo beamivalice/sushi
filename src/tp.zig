@@ -1014,76 +1014,16 @@ pub const AsyncSum = struct {
 };
 
 fn collective(comptime is_sum: bool, sc: anytype, x: mlx.mlx_array) !mlx.mlx_array {
-    if (isLost()) return error.TpLost;
-    if (!configured() and !(core.dryOn() and planned_size > 1)) return x;
-    if (is_sum and tp_sum_off and !core.dryOn()) return x;
-    const esz = effSize();
-    if (esz <= 1) return x;
-
-    const xc = try sc.contiguous(x);
-    const dt = mlx.mlx_array_dtype(xc);
-    const jd = try toJacclDtype(dt);
-    if (is_sum and dt == .bool_) return error.TpUnsupportedDtype;
-    const ndim = mlx.mlx_array_ndim(xc);
-    if (!is_sum and ndim == 0) return error.TpShape;
-    if (ndim > 16) return error.TpShape;
-    const sh = mlx.mlx_array_shape(xc);
-    var out_dims: [16]c_int = undefined;
-    for (0..ndim) |i| out_dims[i] = sh[i];
-    if (!is_sum) out_dims[0] = sh[0] * @as(c_int, @intCast(esz));
-
-    if (core.dryOn()) {
-        try route.submit();
-        var dst_bytes: []u8 = undefined;
-        const y = route.hostFilled(dt, out_dims[0..ndim], &dst_bytes) orelse return error.OutOfMemory;
-        var y_owned = true;
-        errdefer if (y_owned) {
-            _ = mlx.mlx_array_free(y);
-        };
-        @memset(dst_bytes, 0);
-        const kept = try sc.keep(y);
-        y_owned = false;
-        return kept;
+    var h = try execCollective(if (is_sum) .sum else .all_gather, sc, x, false, is_sum);
+    if (h.passthrough) {
+        h.active = false;
+        return h.result;
     }
-
-    var dst_bytes: []u8 = undefined;
-    const y = route.hostFilled(dt, out_dims[0..ndim], &dst_bytes) orelse return error.OutOfMemory;
-    var y_owned = true;
-    errdefer if (y_owned) {
-        _ = mlx.mlx_array_free(y);
-    };
-
-    if (dst_bytes.len > 0) {
-        const t_src = try core.ready(xc);
-        const t_dst = core.of(y);
-        if (!t_src.rowContiguous()) return error.NotRowContiguous;
-        if (worker_thread == null) {
-            try route.submit();
-            const src_bytes = try core.hostRead(t_src);
-            const g = &(grp orelse return error.TpNotInitialized);
-            const res = if (is_sum)
-                g.allSum(jd, src_bytes.ptr, dst_bytes.ptr, mlx.mlx_array_size(xc))
-            else
-                g.allGather(src_bytes.ptr, dst_bytes.ptr, src_bytes.len);
-            res catch |e| return failTransport(e);
-        } else {
-            _ = try enqueueWorkerJob(
-                if (is_sum) .sum else .all_gather,
-                jd,
-                t_src,
-                t_dst,
-                if (is_sum) mlx.mlx_array_size(xc) else t_src.nbytes(),
-                false,
-            );
-        }
-    } else {
-        try route.submit();
-    }
-
-    _ = sums.fetchAdd(1, .monotonic);
-    _ = sum_bytes.fetchAdd(dst_bytes.len, .monotonic);
-    const kept = try sc.keep(y);
-    y_owned = false;
+    errdefer h.deinit();
+    // `sc.keep` takes unconditional ownership and frees `h.result` on OOM (matching `sumAwait`).
+    h.owns_result = false;
+    const kept = try sc.keep(h.result);
+    h.active = false;
     return kept;
 }
 
@@ -1091,12 +1031,12 @@ fn collective(comptime is_sum: bool, sc: anytype, x: mlx.mlx_array) !mlx.mlx_arr
 /// collective onto `rdma_queue` without blocking the GPU stream from immediately encoding independent work.
 /// Pair with `errdefer h.deinit()` and consume via `sumAwait(sc, &h)`.
 pub fn sumBegin(sc: anytype, x: mlx.mlx_array) !AsyncSum {
-    return beginCollective(.sum, sc, x);
+    return execCollective(.sum, sc, x, true, true);
 }
 
 /// Begins an asynchronous allGather along axis 0 (`[size * d0, ...]`, rank `r`'s rows at `r * d0`).
 pub fn allGatherBegin(sc: anytype, x: mlx.mlx_array) !AsyncSum {
-    return beginCollective(.all_gather, sc, x);
+    return execCollective(.all_gather, sc, x, true, true);
 }
 
 pub fn allGatherAwait(sc: anytype, h: *AsyncSum) !mlx.mlx_array {
@@ -1112,25 +1052,30 @@ fn passCollective(comptime op: RdmaOp, sc: anytype, x: mlx.mlx_array, esz: u32) 
     return .{ .result = try sc.concat(parts[0..esz], 0), .active = true, .passthrough = true };
 }
 
-fn beginCollective(comptime op: RdmaOp, sc: anytype, x: mlx.mlx_array) !AsyncSum {
+fn execCollective(
+    comptime op: RdmaOp,
+    sc: anytype,
+    x: mlx.mlx_array,
+    comptime force_commit: bool,
+    comptime sum_off_passthrough: bool,
+) !AsyncSum {
     if (isLost()) return error.TpLost;
     if (!configured() and !(core.dryOn() and planned_size > 1)) return passCollective(op, sc, x, 1);
     const esz = effSize();
-    if (tp_sum_off and !core.dryOn()) return passCollective(op, sc, x, esz);
+    if (sum_off_passthrough and tp_sum_off and !core.dryOn()) return passCollective(op, sc, x, esz);
     if (esz <= 1) return passCollective(op, sc, x, 1);
 
     const xc = try sc.contiguous(x);
     const dt = mlx.mlx_array_dtype(xc);
     const jd = try toJacclDtype(dt);
+    if (op == .sum and dt == .bool_) return error.TpUnsupportedDtype;
     const ndim = mlx.mlx_array_ndim(xc);
-    if (ndim == 0 and op != .sum) return error.TpShape;
+    if (op != .sum and ndim == 0) return error.TpShape;
     if (ndim > 16) return error.TpShape;
     const sh = mlx.mlx_array_shape(xc);
     var out_dims: [16]c_int = undefined;
     for (0..ndim) |i| out_dims[i] = sh[i];
-    const esz_c: c_int = @intCast(esz);
-    if (op == .sum and dt == .bool_) return error.TpUnsupportedDtype;
-    if (op == .all_gather) out_dims[0] = sh[0] * esz_c;
+    if (op == .all_gather) out_dims[0] = sh[0] * @as(c_int, @intCast(esz));
 
     if (core.dryOn()) {
         try route.submit();
@@ -1163,7 +1108,7 @@ fn beginCollective(comptime op: RdmaOp, sc: anytype, x: mlx.mlx_array) !AsyncSum
             };
             res catch |e| return failTransport(e);
         } else {
-            seq = try enqueueWorkerJob(op, jd, t_src, t_dst, count, true);
+            seq = try enqueueWorkerJob(op, jd, t_src, t_dst, count, force_commit);
         }
     } else {
         try route.submit();

@@ -477,20 +477,6 @@ pub const RowCache = struct {
         return false;
     }
 
-    const HOST_PARTS_MAX = 8;
-    const HOST_PART_ROWS = 16384;
-
-    fn hostParts(rows: usize) usize {
-        return std.math.clamp(rows / HOST_PART_ROWS, 1, HOST_PARTS_MAX);
-    }
-
-    fn fanOut(parts: usize, ctx: anytype, comptime run: fn (@TypeOf(ctx), usize, usize) void) void {
-        var threads: [HOST_PARTS_MAX]?std.Thread = @splat(null);
-        for (threads[1..parts], 1..) |*thread, part| thread.* = std.Thread.spawn(.{ .stack_size = 256 << 10 }, run, .{ ctx, part, parts }) catch null;
-        run(ctx, 0, parts);
-        for (threads[1..parts], 1..) |thread, part| if (thread) |t| t.join() else run(ctx, part, parts);
-    }
-
     /// Lock-held check for whether every row id in `ids` is currently cached (no mutation or stat updates).
     pub fn hasAll(self: *RowCache, ids: []const u32) bool {
         self.lock();
@@ -1493,6 +1479,23 @@ pub fn partBounds(start: usize, end: usize, k: usize, parts: usize) struct { lo:
     const lo = start + k * base + @min(k, rem);
     const hi = lo + base + @intFromBool(k < rem);
     return .{ .lo = lo, .hi = hi };
+}
+
+/// Most threads a host pass over one chunk's rows takes, and the rows that earn each one past the caller's.
+pub const HOST_PARTS_MAX = 8;
+pub const HOST_PART_ROWS = 16384;
+
+pub fn hostParts(rows: usize) usize {
+    return std.math.clamp(rows / HOST_PART_ROWS, 1, HOST_PARTS_MAX);
+}
+
+/// Runs `run(ctx, part, parts)` for every part: the caller takes part 0, a thread of its own each of the rest (or the
+/// caller, when one does not start). Returns once every part is done.
+pub fn fanOut(parts: usize, ctx: anytype, comptime run: fn (@TypeOf(ctx), usize, usize) void) void {
+    var threads: [HOST_PARTS_MAX]?std.Thread = @splat(null);
+    for (threads[1..parts], 1..) |*thread, part| thread.* = std.Thread.spawn(.{ .stack_size = 256 << 10 }, run, .{ ctx, part, parts }) catch null;
+    run(ctx, 0, parts);
+    for (threads[1..parts], 1..) |thread, part| if (thread) |t| t.join() else run(ctx, part, parts);
 }
 
 pub fn parseParThreads(raw: []const u8) ?usize {
