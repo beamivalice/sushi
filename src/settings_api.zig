@@ -3575,14 +3575,14 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
         try testing.expect(!qw_fit.supports_loop_exit);
     }
 
-    // 6. Unloaded Qwen3.8 affine-EXL3 pack with a leftover `loop/` folder is gated off (supported=false, baked_available=false, save refused),
-    //    whereas a Qwen3.8 STQ pack with `loop/` is supported and available.
+    // 6. Unloaded pure affine Qwen3.8 pack with a leftover `loop/` folder is gated off (supported=false, baked_available=false, save refused),
+    //    whereas Qwen3.8 EXL3 (`.mcg`) and STQ (`.spec1`) packs with `loop/` are supported and available.
     if (@import("arch/registry.zig").ofModelType("qwen4_exp") != null) {
         var aff_tmp = testing.tmpDir(.{});
         defer aff_tmp.cleanup();
         try aff_tmp.dir.writeFile(io, .{
             .sub_path = "config.json",
-            .data = "{\"model_type\":\"qwen4_exp\",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\"},\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\",\"window\":14}}",
+            .data = "{\"model_type\":\"qwen4_exp\",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\"}}",
         });
         try aff_tmp.dir.createDirPath(io, "loop");
         try aff_tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{}" });
@@ -3597,6 +3597,25 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
         try testing.expect(!aff_row.loop.supported);
         try testing.expect(!aff_row.loop.baked_available);
         try testing.expect((try save(&host, arena, io, spath, ok_plan, aff_path, aff_row.fit)) == .refused);
+
+        var exl3_tmp = testing.tmpDir(.{});
+        defer exl3_tmp.cleanup();
+        try exl3_tmp.dir.writeFile(io, .{
+            .sub_path = "config.json",
+            .data = "{\"model_type\":\"qwen4_exp\",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\"},\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\",\"window\":15}}",
+        });
+        try exl3_tmp.dir.createDirPath(io, "loop");
+        try exl3_tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{}" });
+        var exl3_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const exl3_path = exl3_buf[0..try exl3_tmp.dir.realPath(io, &exl3_buf)];
+
+        var exl3_row: ModelRow = .{ .id = "qwen-exl3", .path = exl3_path, .state = "unloaded", .bytes = 10 };
+        exl3_row.fit.arch = "qwen4_exp";
+        readPackFacts(io, a, &exl3_row, .{});
+        try testing.expect(exl3_row.fit.supports_loop);
+        try testing.expect(exl3_row.fit.loop_available);
+        try testing.expect(exl3_row.loop.supported);
+        try testing.expect(exl3_row.loop.baked_available);
 
         var stq_tmp = testing.tmpDir(.{});
         defer stq_tmp.cleanup();

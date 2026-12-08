@@ -746,6 +746,44 @@ pub fn writeUnitPreamble(out: *std.ArrayList(u8), a: std.mem.Allocator, is_nax: 
         \\static constexpr constant int SUSHI_DT_BF16 = {d};
         \\
     , .{ @backingInt(Dtype.float16), @backingInt(Dtype.float32), @backingInt(Dtype.bfloat16) });
+    try out.appendSlice(a,
+        \\static inline float sushi_fc_ld(const device uint8_t* p, size_t idx, int dt) {
+        \\  if (dt == SUSHI_DT_BF16) return float(reinterpret_cast<const device bfloat16_t*>(p)[idx]);
+        \\  if (dt == SUSHI_DT_F16) return float(reinterpret_cast<const device float16_t*>(p)[idx]);
+        \\  return reinterpret_cast<const device float*>(p)[idx];
+        \\}
+        \\static inline void sushi_fc_st(device uint8_t* p, size_t idx, float v, int dt) {
+        \\  if (dt == SUSHI_DT_BF16) reinterpret_cast<device bfloat16_t*>(p)[idx] = bfloat16_t(v);
+        \\  else if (dt == SUSHI_DT_F16) reinterpret_cast<device float16_t*>(p)[idx] = float16_t(v);
+        \\  else reinterpret_cast<device float*>(p)[idx] = v;
+        \\}
+        \\static inline float sushi_fc_round(float v, int dt) {
+        \\  if (dt == SUSHI_DT_BF16) return float(bfloat16_t(v));
+        \\  if (dt == SUSHI_DT_F16) return float(float16_t(v));
+        \\  return v;
+        \\}
+        \\static inline float4 sushi_fc_ld4(const device uint8_t* p, size_t elem_idx, int dt) {
+        \\  if (dt == SUSHI_DT_BF16) {
+        \\    const metal::vec<bfloat16_t, 4> v = *reinterpret_cast<const device metal::vec<bfloat16_t, 4>*>(reinterpret_cast<const device bfloat16_t*>(p) + elem_idx);
+        \\    return float4(float(v[0]), float(v[1]), float(v[2]), float(v[3]));
+        \\  }
+        \\  if (dt == SUSHI_DT_F16) {
+        \\    const metal::vec<float16_t, 4> v = *reinterpret_cast<const device metal::vec<float16_t, 4>*>(reinterpret_cast<const device float16_t*>(p) + elem_idx);
+        \\    return float4(float(v[0]), float(v[1]), float(v[2]), float(v[3]));
+        \\  }
+        \\  return *reinterpret_cast<const device float4*>(reinterpret_cast<const device float*>(p) + elem_idx);
+        \\}
+        \\static inline void sushi_fc_st4(device uint8_t* p, size_t elem_idx, float4 v, int dt) {
+        \\  if (dt == SUSHI_DT_BF16) {
+        \\    *reinterpret_cast<device metal::vec<bfloat16_t, 4>*>(reinterpret_cast<device bfloat16_t*>(p) + elem_idx) = metal::vec<bfloat16_t, 4>(bfloat16_t(v[0]), bfloat16_t(v[1]), bfloat16_t(v[2]), bfloat16_t(v[3]));
+        \\  } else if (dt == SUSHI_DT_F16) {
+        \\    *reinterpret_cast<device metal::vec<float16_t, 4>*>(reinterpret_cast<device float16_t*>(p) + elem_idx) = metal::vec<float16_t, 4>(float16_t(v[0]), float16_t(v[1]), float16_t(v[2]), float16_t(v[3]));
+        \\  } else {
+        \\    *reinterpret_cast<device float4*>(reinterpret_cast<device float*>(p) + elem_idx) = v;
+        \\  }
+        \\}
+        \\
+    );
     for (0..spec.fc_int_count) |i| {
         try out.print(a, "constant int FC_I{d} [[function_constant({d})]];\n", .{ i, spec.fc_int_base + i });
     }
@@ -830,6 +868,64 @@ pub fn appendUndefs(out: *std.ArrayList(u8), a: std.mem.Allocator, texts: []cons
     }
 }
 
+/// Returns true if a filtered header `h` can safely be hoisted into a file-scope
+/// `namespace hdr_<id>` and shared across specs in the same `.metal` unit.
+/// Allows top-level single-line `#define` and simple `#ifndef ... #define ... #endif`
+/// include-guard blocks (no `\`, no `#else`/`#elif`/`#if`/`#ifdef`/`#undef`/`#pragma`).
+pub fn canHoistHeader(h: []const u8) bool {
+    if (h.len < 128) return false;
+    var depth: usize = 0;
+    var lines = std.mem.splitScalar(u8, h, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (trimmed.len == 0 or trimmed[0] != '#') {
+            // Reject non-directive code inside `#ifndef` (would behave differently when replayed).
+            if (depth > 0 and trimmed.len > 0) return false;
+            continue;
+        }
+        if (std.mem.startsWith(u8, trimmed, "#define")) {
+            if (trimmed.len <= 7 or (trimmed[7] != ' ' and trimmed[7] != '\t')) return false;
+            if (std.mem.indexOfScalar(u8, trimmed, '\\') != null) return false;
+            continue;
+        }
+        if (std.mem.startsWith(u8, trimmed, "#ifndef")) {
+            if (trimmed.len <= 7 or (trimmed[7] != ' ' and trimmed[7] != '\t')) return false;
+            depth += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, trimmed, "#endif")) {
+            if (depth == 0) return false;
+            depth -= 1;
+            continue;
+        }
+        return false;
+    }
+    return depth == 0;
+}
+
+/// Appends top-level single-line `#define` lines and `#ifndef ... #define ... #endif` macro
+/// guards from a hoistable header `h` (used after `using namespace hdr_<id>;`).
+fn appendSimpleDefines(out: *std.ArrayList(u8), a: std.mem.Allocator, h: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, h, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (trimmed.len == 0 or trimmed[0] != '#') continue;
+        try out.appendSlice(a, line);
+        try out.append(a, '\n');
+    }
+}
+
+const HeaderCache = struct {
+    ids: std.StringHashMapUnmanaged(usize) = .empty,
+    next_id: usize = 0,
+
+    fn deinit(self: *HeaderCache, a: std.mem.Allocator) void {
+        var it = self.ids.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        self.ids.deinit(a);
+    }
+};
+
 const IoSigKey = struct {
     n_in: usize,
     n_out: usize,
@@ -906,6 +1002,19 @@ pub fn emitSpecSharded(
     shard_count: usize,
     inst_cursor: *usize,
 ) !void {
+    try emitSpecShardedCached(out, a, ks, ns_idx, shard_idx, shard_count, inst_cursor, null);
+}
+
+fn emitSpecShardedCached(
+    out: *std.ArrayList(u8),
+    a: std.mem.Allocator,
+    ks: *const KernelSpec,
+    ns_idx: usize,
+    shard_idx: usize,
+    shard_count: usize,
+    inst_cursor: *usize,
+    hdr_cache: ?*HeaderCache,
+) !void {
     // Collect instantiations for this shard and group by IO signature before building Metal source.
     const Inst = struct {
         sig_idx: usize,
@@ -981,9 +1090,41 @@ pub fn emitSpecSharded(
         break;
     };
 
-    try out.print(a, "// Kernel: {s}\nnamespace k_{d} {{\n", .{ ks.name, ns_idx });
+    var hoisted_id: ?usize = null;
+    var filtered_hdr: []u8 = &.{};
+    defer if (filtered_hdr.len > 0) a.free(filtered_hdr);
     if (header.len > 0) {
-        try appendHeaderFiltered(out, a, header);
+        var fh: std.ArrayList(u8) = .empty;
+        errdefer fh.deinit(a);
+        try appendHeaderFiltered(&fh, a, header);
+        filtered_hdr = try fh.toOwnedSlice(a);
+        if (hdr_cache) |hc| {
+            if (canHoistHeader(filtered_hdr)) {
+                if (hc.ids.get(filtered_hdr)) |existing| {
+                    hoisted_id = existing;
+                } else {
+                    const id = hc.next_id;
+                    hc.next_id += 1;
+                    const key = try a.dupe(u8, filtered_hdr);
+                    errdefer a.free(key);
+                    try hc.ids.put(a, key, id);
+                    try out.print(a, "namespace hdr_{d} {{\n", .{id});
+                    try out.appendSlice(a, filtered_hdr);
+                    try out.print(a, "}} // namespace hdr_{d}\n", .{id});
+                    try appendUndefs(out, a, &.{filtered_hdr});
+                    try out.appendSlice(a, "\n");
+                    hoisted_id = id;
+                }
+            }
+        }
+    }
+
+    try out.print(a, "// Kernel: {s}\nnamespace k_{d} {{\n", .{ ks.name, ns_idx });
+    if (hoisted_id) |hid| {
+        try out.print(a, "using namespace hdr_{d};\n", .{hid});
+        try appendSimpleDefines(out, a, filtered_hdr);
+    } else if (filtered_hdr.len > 0) {
+        try out.appendSlice(a, filtered_hdr);
     }
 
     // Emit one template kernel per unique IO signature.
@@ -1154,13 +1295,15 @@ pub fn emitSpecListsSharded(
     shard_count: usize,
 ) !void {
     try writeUnitPreamble(out, a, is_nax);
+    var hdr_cache: HeaderCache = .{};
+    defer hdr_cache.deinit(a);
     if (shard_count <= 1) {
         var ns_idx: usize = 0;
         for (lists) |specs| {
             for (specs) |*ks| {
                 if (ks.nax != is_nax) continue;
                 var dummy: usize = 0;
-                try emitSpecSharded(out, a, ks, ns_idx, 0, 1, &dummy);
+                try emitSpecShardedCached(out, a, ks, ns_idx, 0, 1, &dummy, &hdr_cache);
                 ns_idx += 1;
             }
         }
@@ -1206,7 +1349,7 @@ pub fn emitSpecListsSharded(
             for (entries.items, 0..) |e, ei| {
                 if (assigned[ei] != shard_idx) continue;
                 var dummy: usize = 0;
-                try emitSpecSharded(out, a, e.ks, e.ns_idx, 0, 1, &dummy);
+                try emitSpecShardedCached(out, a, e.ks, e.ns_idx, 0, 1, &dummy, &hdr_cache);
             }
         },
         .by_inst => {
@@ -1215,7 +1358,7 @@ pub fn emitSpecListsSharded(
             for (lists) |specs| {
                 for (specs) |*ks| {
                     if (ks.nax != is_nax) continue;
-                    try emitSpecSharded(out, a, ks, ns_idx, shard_idx, shard_count, &inst_cursor);
+                    try emitSpecShardedCached(out, a, ks, ns_idx, shard_idx, shard_count, &inst_cursor, &hdr_cache);
                     ns_idx += 1;
                 }
             }

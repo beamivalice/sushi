@@ -39,7 +39,6 @@ const log = @import("log.zig");
 const Conn = http_conn.Conn;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
-const MropeData = request_media.MropeData;
 const PrefillNumbers = generation_stream.PrefillNumbers;
 const ThoughtResume = generation_stream.ThoughtResume;
 const Stopwatch = io_util.Stopwatch;
@@ -395,15 +394,15 @@ pub fn handleChatCompletions(
     }, &armed)) return;
 
     const prompt_ids = rendered.ids;
-    const slot_media = armed.takeMediaForSlot();
+    const deferred_media = armed.takeMediaForSlot();
     if (is_stream) {
-        handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, include_usage, return_progress, has_tools, tools_json, allow_parallel_tools, enable_thinking, armed.surface_budget, spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, slot_media.deferred, armed.media.chain, cache_key, slot_media.mrope, kv_quant_override, tokenize_ns, armed.thoughtPtr(), req_id) catch |err| {
+        handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, include_usage, return_progress, has_tools, tools_json, allow_parallel_tools, enable_thinking, armed.surface_budget, spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, deferred_media, armed.media.chain, cache_key, kv_quant_override, tokenize_ns, armed.thoughtPtr(), req_id) catch |err| {
             log.err("  -> streaming error: {}\n", .{err});
             // One mapping with the non-streaming arm: an HTTP status before the SSE head, an SSE `error` event after.
             generation_stream.sendGenerationError(allocator, stream, err, .openai) catch {};
         };
     } else {
-        handleNonStreamingGeneration(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, armed.surface_budget, spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, slot_media.deferred, armed.media.chain, cache_key, slot_media.mrope, kv_quant_override, tokenize_ns, armed.thoughtPtr(), req_id) catch |err| {
+        handleNonStreamingGeneration(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, armed.surface_budget, spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, deferred_media, armed.media.chain, cache_key, kv_quant_override, tokenize_ns, armed.thoughtPtr(), req_id) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             generation_stream.sendGenerationError(allocator, stream, err, .openai) catch {};
         };
@@ -436,7 +435,6 @@ pub fn handleNonStreamingGeneration(
     deferred_media: ?*vision_queue.DeferredMedia,
     media_chain: []const prefix_cache_mod.MediaSpan,
     cache_key: u64,
-    mrope: MropeData,
     /// Wave 1.A: per-request KV-quant override; null = inherit scheduler default.
     kv_quant_override: ?trunk.KVQuantConfig,
     /// Iteration 1: tokenize_ns from the parent handleChatCompletions, so
@@ -465,7 +463,7 @@ pub fn handleNonStreamingGeneration(
         break :blk v;
     };
     // Propagates to `handleChatCompletions`' one error arm, shared with the streaming twin.
-    const result = try generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, request_admission.getTimeoutNs(), slot_ve, media_chain, cache_key, mrope, kv_quant_override, stream, .{ .stops = stop_sequences }, thought, request_id);
+    const result = try generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, request_admission.getTimeoutNs(), slot_ve, media_chain, cache_key, kv_quant_override, stream, .{ .stops = stop_sequences }, thought, request_id);
     defer result.deinit(allocator);
 
     if (std.mem.eql(u8, result.finish_reason, "client_disconnect")) {
@@ -693,7 +691,6 @@ pub fn handleStreamingGeneration(
     deferred_media: ?*vision_queue.DeferredMedia,
     media_chain: []const prefix_cache_mod.MediaSpan,
     cache_key: u64,
-    mrope: MropeData,
     /// Wave 1.A: per-request KV-quant override; null = inherit scheduler default.
     kv_quant_override: ?trunk.KVQuantConfig,
     /// Iteration 1: tokenize_ns measured by the request handler before
@@ -750,9 +747,6 @@ pub fn handleStreamingGeneration(
         .session_tag = stream.session_tag,
         .ablation = stream.ablation,
         .cache_key = cache_key,
-        .mrope_pos = mrope.pos,
-        .mrope_total = mrope.total,
-        .mrope_delta = mrope.delta,
         .kv_quant_config = kv_quant_override,
     }, stream_mode, eos_token_ids, thought);
     defer submitted.deinit(allocator, sch);
@@ -1199,7 +1193,6 @@ test "return_progress keeps cache <= processed <= total and stays monotonic when
         null,
         &.{},
         0,
-        .{},
         null,
         0,
         null,
@@ -1409,7 +1402,7 @@ test "chat SSE characterization: reasoning, content, usage, and tool_calls wire 
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
         var driver = Driver{ .sch = &sch, .tokens = &seq };
         const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-        handleStreamingGeneration(a, &conn, &lm, &tok, &prompt, 32, .{}, &eos, &.{}, "m", true, false, false, null, true, true, -1, false, false, false, null, &.{}, 0, .{}, null, 0, null, 101) catch |err| {
+        handleStreamingGeneration(a, &conn, &lm, &tok, &prompt, 32, .{}, &eos, &.{}, "m", true, false, false, null, true, true, -1, false, false, false, null, &.{}, 0, null, 0, null, 101) catch |err| {
             driver.shutdown();
             _ = std.c.close(sv[0]);
             th.join();
@@ -1487,7 +1480,7 @@ test "chat SSE characterization: reasoning, content, usage, and tool_calls wire 
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
         var driver = Driver{ .sch = &sch, .tokens = seq.items };
         const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-        handleStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, false, true, tools, true, true, -1, false, false, false, null, &.{}, 0, .{}, null, 0, null, 102) catch |err| {
+        handleStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, false, true, tools, true, true, -1, false, false, false, null, &.{}, 0, null, 0, null, 102) catch |err| {
             driver.shutdown();
             _ = std.c.close(sv[0]);
             th.join();
@@ -1587,7 +1580,7 @@ test "chat stream flushes unstreamed preamble before tool_calls (Bug #1)" {
     const eos = [_]u32{eos_id};
     var driver = Driver{ .sch = &sch, .tokens = seq.items };
     const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-    handleStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, false, true, tools, true, false, -1, false, false, false, null, &.{}, 0, .{}, null, 0, null, 103) catch |err| {
+    handleStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, false, true, tools, true, false, -1, false, false, false, null, &.{}, 0, null, 0, null, 103) catch |err| {
         driver.shutdown();
         _ = std.c.close(sv[0]);
         th.join();
@@ -1713,7 +1706,7 @@ test "chat stream surface_budget never overshoots into split_think or post-loop 
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
         var driver = Driver{ .sch = &sch, .tokens = &seq };
         const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-        handleStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, false, true, null, true, true, 3, false, false, false, null, &.{}, 0, .{}, null, 0, null, 104) catch |err| {
+        handleStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, false, true, null, true, true, 3, false, false, false, null, &.{}, 0, null, 0, null, 104) catch |err| {
             driver.shutdown();
             _ = std.c.close(sv[0]);
             th.join();
@@ -1754,7 +1747,7 @@ test "chat stream surface_budget never overshoots into split_think or post-loop 
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
         var driver = Driver{ .sch = &sch, .tokens = &seq };
         const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-        handleStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, false, true, null, true, true, 3, false, false, false, null, &.{}, 0, .{}, null, 0, null, 105) catch |err| {
+        handleStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, false, true, null, true, true, 3, false, false, false, null, &.{}, 0, null, 0, null, 105) catch |err| {
             driver.shutdown();
             _ = std.c.close(sv[0]);
             th.join();
@@ -1860,7 +1853,7 @@ test "chat non-stream omits reasoning_content on budget=0" {
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
         var driver = Driver{ .sch = &sch, .tokens = &seq };
         const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-        handleNonStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, null, true, thinking_flag, 0, false, false, false, null, &.{}, 0, .{}, null, 0, null, @intCast(106 + idx)) catch |err| {
+        handleNonStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, null, true, thinking_flag, 0, false, false, false, null, &.{}, 0, null, 0, null, @intCast(106 + idx)) catch |err| {
             driver.shutdown();
             _ = std.c.close(sv[0]);
             th.join();

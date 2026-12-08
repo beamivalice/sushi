@@ -530,9 +530,7 @@ pub fn linearRope(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.D
 
 fn splitShared(s: mlx.mlx_stream, flat: mlx.mlx_array, rows: c_int, sh: Shared, outs: []mlx.mlx_array) !void {
     var made: usize = 0;
-    errdefer for (outs[0..made]) |o| {
-        _ = mlx.mlx_array_free(o);
-    };
+    errdefer project_rows.freeZeroedArrays(outs[0..made]);
     for (outs, 0..) |*o, i| {
         const c0 = sh.cols[i];
         const c1 = sh.cols[i + 1];
@@ -2792,4 +2790,47 @@ test "exl3 linear: row-32 INT8 segmented, q_norm, grouped rowMajor, hcExpand, ro
             try t.expect(max_diff < 2e-2 * @max(@as(f32, 1.0), max_abs));
         }
     }
+}
+
+test "exl3 linear: splitShared zeroes freed output handles on partial slice or reshape error" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    defer mlx.armLatchingFaultForTest(0);
+
+    var buf: [512]u16 = @splat(0x3f80);
+    const flat = try host_side.made(mlx.mlx_array_new_data(&buf, &.{512}, 1, .bfloat16));
+    defer _ = mlx.mlx_array_free(flat);
+    const sh: Shared = .{
+        .p = undefined,
+        .cols = .{ 0, 128, 256, 0, 0 },
+        .count = 2,
+    };
+
+    var faults: usize = 0;
+    var succeeded = false;
+    for (1..16) |k| {
+        var outs: [2]mlx.mlx_array = @splat(.{});
+        defer for (outs) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        const had = mlx.errorPending();
+        mlx.armLatchingFaultForTest(@intCast(k));
+        if (splitShared(s, flat, 2, sh, &outs)) |_| {
+            mlx.armLatchingFaultForTest(0);
+            try t.expect(outs[0].ctx != null);
+            try t.expect(outs[1].ctx != null);
+            succeeded = true;
+            break;
+        } else |err| {
+            mlx.armLatchingFaultForTest(0);
+            try t.expectEqual(error.MlxError, err);
+            mlx.dropLatchedErrorUnless(had);
+            try t.expect(outs[0].ctx == null);
+            try t.expect(outs[1].ctx == null);
+            faults += 1;
+        }
+    }
+    try t.expect(succeeded);
+    try t.expectEqual(@as(usize, 4), faults);
 }

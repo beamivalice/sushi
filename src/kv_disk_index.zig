@@ -1227,6 +1227,7 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
         .e = .{
             .id = id,
             .tokens = tokens,
+            .tokens_hash = disk_format.hashTokens(tokens),
             .grown = grown,
             .grown_span = grown_span,
             .inherited_grown = @min(grown_inherited, @as(u32, @intCast(grown_valid))),
@@ -1848,6 +1849,7 @@ pub fn Ops(comptime DiskTier: type) type {
             const tail: u64 = @as(u64, e.tokens.len - p) * 4;
             self.allocator.free(e.tokens);
             e.tokens = tokens;
+            e.tokens_hash = disk_format.hashTokens(tokens);
             e.bytes -|= tail;
             e.kv_len = @min(e.kv_len, p);
             // Cutting below the first media row leaves a pure-text prefix; keeping the pixel key would bar text prompts.

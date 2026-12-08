@@ -1245,14 +1245,13 @@ fn un(comptime op: ops.Unary) fn (*A, A, S) c_int {
 /// a bool's dtype through MLX's own kernels for it, and negative refuses a bool as MLX does.
 fn unaryAsMlx(comptime op: ops.Unary, x: *Tensor) core.Error!*Tensor {
     switch (op) {
-        .exp, .log, .sigmoid, .sqrt, .rsqrt => return onFloat(struct {
+        .exp, .log, .sigmoid, .sqrt, .rsqrt, .erf, .tanh, .cos, .sin, .log1p => return onFloat(struct {
             fn g(t: *Tensor) core.Error!*Tensor {
                 return ops.unary(op, t);
             }
         }.g)(x),
-        .abs, .floor => if (!dtype_rule.isFloat(x.dtype)) return stock.unaryOf(if (op == .abs) "Abs" else "Floor", .non_float, x),
         .negative => if (x.dtype == .bool_) return core.refusing("negative of a bool, which MLX refuses", error.TensorDtype),
-        .square => {},
+        .abs, .floor, .square, .sign => {},
     }
     return ops.unary(op, x);
 }
@@ -1626,7 +1625,7 @@ fn powerOf(x: *Tensor, y: *Tensor) core.Error!*Tensor {
     defer core.release(px);
     const py = try dtype_rule.as(y, d);
     defer core.release(py);
-    return stock.binaryOf("Power", .all, px, py);
+    return ops.binary(.power, px, py);
 }
 
 pub fn mlx_tanh(res: *A, a: A, _: S) c_int {

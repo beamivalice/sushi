@@ -2507,3 +2507,124 @@ test "prefix controller rollbackLive preserves ablated live state when a longer 
     try testing.expectEqual(@as(?TestLookupResult, null), plain_res);
     try testing.expect(!live.ready);
 }
+
+test "prefix controller #640 seat handover: respelling a Turn 2 media prompt against Turn 1 text-only live record yields reach > 0 and avoids seat eviction" {
+    const a = testing.allocator;
+    const Adapter = TestAdapter(.{ .require_ssd_first = false, .always_release_wt = true, .support_trim = false, .support_in_place = true, .support_clean = false });
+    const Ctrl = Controller(TestBridge, Adapter);
+
+    const merged: u32 = 300;
+    const img_tok: u32 = 500;
+    const k_img1: u64 = 0xCAFE_BABE_1234_5678;
+
+    const TestSpeller = struct {
+        fn isSpecial(_: *const anyopaque, id: u32) bool {
+            return id == 256 or id == 257;
+        }
+        fn decode(_: *const anyopaque, alloc: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) anyerror!void {
+            for (ids) |id| {
+                if (id == merged) {
+                    try out.appendSlice(alloc, ".\n\n");
+                } else if (id < 256) {
+                    try out.append(alloc, @intCast(id));
+                } else {
+                    return error.UnknownToken;
+                }
+            }
+        }
+    };
+    const dummy_ctx: u8 = 0;
+    const extras = [4]u32{ img_tok, 0, 0, 0 };
+    const sp = (prefix_policy.Speller{
+        .ctx = &dummy_ctx,
+        .is_special = TestSpeller.isSpecial,
+        .decode = TestSpeller.decode,
+    }).withExtraSpecials(&extras);
+
+    var disk: TestDisk = .{};
+    defer disk.deinit(a);
+    var hc: TestCache = .{ .allocator = a, .disk = &disk };
+    defer hc.deinit();
+    TestBridge.active_cache = &hc;
+    defer TestBridge.active_cache = null;
+
+    // Seat 0 holds Turn 1's respelled text-only Live record (160 tokens, with '.', '\n', '\n' at 40..43
+    // and a checkpoint at 128).
+    var seats = [_]TestSeat{
+        .{ .held = false, .used = 1, .turn = .{ .asked = 160, .landed = 0 }, .req = .{ .pos = 160, .epoch = 1, .version = 2 } },
+    };
+    var m: TestModel = .{ .serves_seats = true, .seats = &seats };
+
+    var turn1: [160]u32 = undefined;
+    for (&turn1, 0..) |*t, k| t.* = @intCast('a' + (k % 26));
+    turn1[0] = 256;
+    turn1[39] = 256;
+    turn1[40] = '.';
+    turn1[41] = '\n';
+    turn1[42] = '\n';
+    turn1[159] = 257;
+
+    try hc.lives.recs[0].tokens.appendSlice(a, &turn1);
+    try hc.lives.recs[0].points.append(a, .{ .pos = 128 });
+    hc.lives.recs[0].has_tools = false;
+    hc.lives.recs[0].quant = .dense;
+    hc.lives.recs[0].vision_key = 0;
+    hc.lives.recs[0].media_start = null;
+    hc.lives.recs[0].epoch = 1;
+    hc.lives.recs[0].version = 2;
+    hc.lives.recs[0].ready = true;
+
+    // Turn 2 arrives with an un-respelled pre-image prompt (158 tokens: `merged` at 40 instead of '.', '\n', '\n')
+    // followed by 4 image placeholders at index 158..162 and a trailing text token.
+    var turn2_raw: [163]u32 = undefined;
+    @memcpy(turn2_raw[0..40], turn1[0..40]);
+    turn2_raw[40] = merged;
+    @memcpy(turn2_raw[41..158], turn1[43..160]);
+    turn2_raw[158] = img_tok;
+    turn2_raw[159] = img_tok;
+    turn2_raw[160] = img_tok;
+    turn2_raw[161] = img_tok;
+    turn2_raw[162] = 'z';
+    const raw_chain = [_]prefix_policy.MediaSpan{.{ .start = 158, .len = 4, .key = k_img1 }};
+
+    // 1. Before respelling (#640 failure mode): Turn 2 diverges at index 40 < checkpoint 128 -> reach == 0!
+    const raw_cap = prefix_policy.mediaShareLimit(0, null, k_img1, 158, &raw_chain).?;
+    try testing.expectEqual(@as(usize, 158), raw_cap);
+    var views: [arch_seats.max]arch_seats.View = undefined;
+    const raw_views = Ctrl.seatViews(&hc, &m, .dense, &turn2_raw, false, .{ .cap = raw_cap }, &views);
+    try testing.expectEqual(@as(usize, 0), raw_views[0].reach);
+
+    // 2. After segment-aware respelling against Seat 0's liveRecord: pre-image text aligns (158 -> 160),
+    //    media boundary shifts to 160, seatViews reports reach == 160 > 0, and seatRequest reuses Seat 0
+    //    with ZERO flushes (no "another conversation takes the seat" eviction).
+    const OutRecord = struct {
+        tokens: []const u32,
+        has_tools: bool,
+        quant: kv_quant.KVQuantConfig,
+        vision_key: u64,
+        media_start: ?usize,
+        ready: bool,
+    };
+    const rec0 = Ctrl.liveRecord(OutRecord, &hc.lives, 0) orelse return error.TestExpectedLiveRecord;
+    var scratch: prefix_policy.RespellScratch = .{};
+    defer scratch.deinit(a);
+    const matched = try prefix_policy.respellMatchSegmented(a, &turn2_raw, 158, rec0.tokens, rec0.tokens.len, &raw_chain, sp, &scratch);
+    try testing.expect(matched.changed);
+    try testing.expectEqual(@as(usize, 158), matched.prompt);
+    try testing.expectEqual(@as(usize, 160), matched.record);
+    const spliced = try prefix_policy.respelledWithSpans(a, &turn2_raw, rec0.tokens, matched, &raw_chain, scratch.candStarts(matched.matched_spans));
+    defer spliced.deinit(a);
+    try testing.expectEqual(@as(usize, 165), spliced.tokens.len);
+    try testing.expectEqual(prefix_policy.MediaSpan{ .start = 160, .len = 4, .key = k_img1 }, spliced.spans[0]);
+
+    const respelled_cap = prefix_policy.mediaShareLimit(rec0.vision_key, rec0.media_start, k_img1, spliced.spans[0].start, spliced.spans).?;
+    try testing.expectEqual(@as(usize, 160), respelled_cap);
+    const hit_views = Ctrl.seatViews(&hc, &m, .dense, spliced.tokens, false, .{ .cap = respelled_cap }, &views);
+    try testing.expectEqual(@as(usize, 160), hit_views[0].reach);
+
+    var req2: TestRequest = .{};
+    Ctrl.seatRequest(&hc, &m, &req2, .dense, spliced.tokens, false, .{ .cap = respelled_cap }, 4206);
+    try testing.expectEqual(@as(?usize, 0), req2.seat);
+    try testing.expectEqual(@as(usize, 160), req2.pending_turn.landed);
+    try testing.expectEqual(@as(usize, 0), disk.flushes);
+}

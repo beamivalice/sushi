@@ -488,7 +488,7 @@ pub fn chain(comptime tag: []const u8, comptime expr: []const u8, inputs: []cons
     return elementwise("chain_" ++ tag, comptime exprInputs(expr), inputs, inputs[0].dtype, shape);
 }
 
-pub const Binary = enum { add, subtract, multiply, divide, floor_divide, remainder, maximum, minimum, less, less_equal, greater, greater_equal, equal, logical_and, logical_or, logaddexp };
+pub const Binary = enum { add, subtract, multiply, divide, floor_divide, remainder, maximum, minimum, less, less_equal, greater, greater_equal, equal, logical_and, logical_or, logaddexp, power };
 
 /// MLX's `promote_types` (mlx/dtype.cpp `type_rules`), indexed by `mlx_dtype`.
 const promote_table = blk: {
@@ -527,10 +527,6 @@ pub fn binary(comptime op: Binary, a: *Tensor, b: *Tensor) Error!*Tensor {
         defer core.release(cb);
         return binary(op, ca, cb);
     }
-    // Its arithmetic is MLX's compiled kernel's: a source of ours rounded differently in the last bits.
-    if (op == .logaddexp) return stock.binaryOf("LogAddExp", .float, a, b);
-    // The sign of a divisor's rule, a float's fmod and an integer's in one of MLX's kernels.
-    if (op == .remainder) return stock.binaryOf("Remainder", .all, a, b);
     var shape_buf: [max_dims]c_int = undefined;
     const shape = try broadcastShape(a, b, &shape_buf);
     const compare = switch (op) {
@@ -540,10 +536,10 @@ pub fn binary(comptime op: Binary, a: *Tensor, b: *Tensor) Error!*Tensor {
     return elementwise("bin_" ++ @tagName(op), 2, &.{ a, b }, if (compare) .bool_ else a.dtype, shape);
 }
 
-pub const Unary = enum { exp, log, abs, sigmoid, sqrt, rsqrt, square, floor, negative };
+pub const Unary = enum { exp, log, abs, sigmoid, sqrt, rsqrt, square, floor, negative, erf, tanh, cos, sin, log1p, sign };
 
 pub fn unary(comptime op: Unary, a: *Tensor) Error!*Tensor {
-    if ((op == .log or op == .abs) and a.dtype != .float32 and a.dtype != .float16 and a.dtype != .bfloat16) return core.refusing("log or abs of a non-float here: the seam casts it or takes MLX's integer kernel first", error.TensorDtype);
+    if (op == .log and a.dtype != .float32 and a.dtype != .float16 and a.dtype != .bfloat16) return core.refusing("log of a non-float here: the seam casts it first", error.TensorDtype);
     return elementwise("un_" ++ @tagName(op), 1, &.{a}, a.dtype, a.dims());
 }
 

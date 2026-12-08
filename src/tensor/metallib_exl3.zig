@@ -133,6 +133,28 @@ fn appendFcBool(out: *Resolved, slot: u32, val: bool) bool {
     return true;
 }
 
+fn appendPrimarySingleCodec(out: *Resolved, meta: CodecMeta, n: u32, hm: HashMaskPair) bool {
+    if (meta.cb == .pair1) {
+        const pair = format.pair1Pair(.{ .n = n }) orelse return false;
+        if (!appendFcBool(out, common.fc_a_is_pair1, true)) return false;
+        if (!appendFcU32(out, common.fc_pair1_rot, pair.rot)) return false;
+        if (!appendFcU32(out, common.fc_win_mask, meta.win.mask())) return false;
+        if (!appendFcU32(out, common.fc_pair1_mult, pair.mult)) return false;
+        if (!appendFcU32(out, common.fc_pair1_mask0, pair.mask0)) return false;
+        if (!appendFcU32(out, common.fc_pair1_mask1, pair.mask1)) return false;
+        if (!appendFcBool(out, common.fc_fold_out, meta.fold_out)) return false;
+        return true;
+    }
+    if (!appendFcBool(out, common.fc_a_is_pair1, false)) return false;
+    if (!appendFcInt(out, common.fc_cb_kind, cbKindInt(meta.cb))) return false;
+    if (!appendFcU32(out, common.fc_win_mask, meta.win.mask())) return false;
+    if (!appendFcU32(out, common.fc_hash_mult, hm.mult)) return false;
+    if (!appendFcU32(out, common.fc_hash_mask, hm.mask)) return false;
+    if (!appendFcU32(out, common.fc_pair1_mask1, 0)) return false; // ODR-used inside `if (FC_B11)`
+    if (!appendFcBool(out, common.fc_fold_out, meta.fold_out)) return false;
+    return true;
+}
+
 fn appendSecondaryCodec(out: *Resolved, b_meta: CodecMeta, b_n: u32) bool {
     if (b_meta.cb == .pair1) {
         const pair = format.pair1Pair(.{ .n = b_n }) orelse return false;
@@ -247,10 +269,11 @@ fn rateBit(slice: []const i32, n: u32) ?u32 {
     return null;
 }
 
-/// Verifies every `_<g>x<u>` class token in `s` uses rates covered by both the mixed-rate switch and `meta`'s
-/// codebook table, returning bitmasks of active gate/down (`g`) and up (`u`) rate indices for PSO DCE.
+/// Verifies every `_<g>x<u>` class token in `s` uses rates covered by both the unified mixed-rate switch
+/// (`served_scalar_rates`, which is a superset of `pair1_rates`) and `meta`'s codebook table, returning
+/// bitmasks of active gate/down (`g`) and up (`u`) rate indices for PSO DCE.
 fn parseClassRateMasks(s: []const u8, meta: CodecMeta) ?ClassRateMasks {
-    const rates: []const i32 = if (meta.cb == .pair1) &common.pair1_rates else &common.served_scalar_rates;
+    const rates: []const i32 = &common.served_scalar_rates;
     var it = std.mem.splitScalar(u8, s, '_');
     var saw_any = false;
     var masks: ClassRateMasks = .{ .g = 0, .u = 0 };
@@ -343,15 +366,15 @@ fn resolveMixedRg(
     const table_id = lookupMixedTableId(meta) orelse return false;
     var spec_name_buf: [128]u8 = undefined;
     const spec_name = if (group > 0)
-        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_g{d}_{s}", .{ kind, group, if (cb == .pair1) "pair1" else "scalar" }) catch return false
+        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_g{d}", .{ kind, group }) catch return false
     else
-        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_{s}", .{ kind, if (cb == .pair1) "pair1" else "scalar" }) catch return false;
+        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}", .{kind}) catch return false;
 
     if (!custom.resolveSpecs(&rg.rg_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
-    if (cb != .pair1) {
-        if (!appendFcInt(out, common.fc_cb_kind, cbKindInt(cb))) return false;
-        if (!appendFcInt(out, common.fc_table_id, table_id)) return false;
-    }
+    if (!appendFcBool(out, common.fc_a_is_pair1, cb == .pair1)) return false;
+    // Always populate ODR-used scalar FCs (0 when `cb == .pair1`, dead-code-eliminated at PSO time).
+    if (!appendFcInt(out, common.fc_cb_kind, cbKindInt(cb))) return false;
+    if (!appendFcInt(out, common.fc_table_id, table_id)) return false;
     if (!appendFcU32(out, common.fc_win_mask, win.mask())) return false;
     if (!appendFcBool(out, common.fc_fold_out, true)) return false;
     if (!appendFcBool(out, common.fc_tile_major, tile_major)) return false;
@@ -496,32 +519,27 @@ fn resolveFusedFz(
 
     var spec_buf: [128]u8 = undefined;
     const spec_name = if (is_snax) (if (group > 0)
-        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_g{d}_snax_{s}", .{
+        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_g{d}_snax", .{
             if (is_down) "down" else "pair",
             group,
-            if (a_meta.cb == .pair1) "ap1" else "asc",
         }) catch return false
     else
-        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_snax_{s}", .{
+        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_snax", .{
             if (is_down) "down" else "pair",
-            if (a_meta.cb == .pair1) "ap1" else "asc",
         }) catch return false) else (if (group > 0)
-        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_g{d}_{s}", .{
+        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_g{d}", .{
             if (is_down) "down" else "pair",
             group,
-            if (a_meta.cb == .pair1) "ap1" else "asc",
         }) catch return false
     else
-        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_{s}", .{
+        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}", .{
             if (is_down) "down" else "pair",
-            if (a_meta.cb == .pair1) "ap1" else "asc",
         }) catch return false);
 
     if (!custom.resolveSpecs(if (is_snax) &rg.fz_nax_specs else &rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
-    if (a_meta.cb != .pair1) {
-        if (!appendFcInt(out, common.fc_cb_kind, cbKindInt(a_meta.cb))) return false;
-        if (!appendFcInt(out, common.fc_table_id, a_tid)) return false;
-    }
+    if (!appendFcBool(out, common.fc_a_is_pair1, a_meta.cb == .pair1)) return false;
+    if (!appendFcInt(out, common.fc_cb_kind, cbKindInt(a_meta.cb))) return false;
+    if (!appendFcInt(out, common.fc_table_id, a_tid)) return false;
     if (!appendFcU32(out, common.fc_win_mask, a_meta.win.mask())) return false;
     if (!appendFcBool(out, common.fc_fold_out, true)) return false;
     if (!appendFcBool(out, common.fc_tile_major, tile_major)) return false;
@@ -669,45 +687,29 @@ fn resolveFoldGatedOrRg(
         if (s_chunk <= 0 or @rem(s_chunk, 32) != 0 or @as(i64, s_rows) * @as(i64, s_chunk) > common.tg_caps.rows_prep_halves) return false;
         if (!common.admittedSingleRate(b_meta.cb, b_n)) return false;
         if (common.findIntTarg(targs, "S_NHW") != @as(i32, @intCast(b_n))) return false;
-        const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}{s}_{s}", .{
+        const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}{s}", .{
             prefix,
             @tagName(kind),
             if (with_logit) "_logit" else "",
             if (tr_simd) "_tr_simd" else "_tr",
-            if (a_meta.cb == .pair1) "ap1" else "asc",
         }) catch return false;
         if (!custom.resolveSpecs(if (tr_simd) &rg.fz_simd_specs else &rg.fz_nax_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
         if (!appendSecondaryCodec(out, b_meta, b_n)) return false;
     } else {
-        const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}_{s}", .{
+        const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}", .{
             prefix,
             @tagName(kind),
             if (with_logit) "_logit" else "",
-            if (a_meta.cb == .pair1) "ap1" else "asc",
         }) catch return false;
         if (!custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
     }
 
-    if (a_meta.cb == .pair1) {
-        if (!mixed) {
-            const a_pair = format.pair1Pair(.{ .n = a_nhw }) orelse return false;
-            if (!appendFcU32(out, common.fc_pair1_rot, a_pair.rot)) return false;
-            if (!appendFcU32(out, common.fc_pair1_mult, a_pair.mult)) return false;
-            if (!appendFcU32(out, common.fc_pair1_mask0, a_pair.mask0)) return false;
-            if (!appendFcU32(out, common.fc_pair1_mask1, a_pair.mask1)) return false;
-        }
-    } else {
-        if (!appendFcInt(out, common.fc_cb_kind, cbKindInt(a_meta.cb))) return false;
-        if (mixed) {
-            if (!appendFcInt(out, common.fc_table_id, a_tid)) return false;
-        } else {
-            if (!appendFcU32(out, common.fc_hash_mult, a_hm_single.mult)) return false;
-            if (!appendFcU32(out, common.fc_hash_mask, a_hm_single.mask)) return false;
-        }
-    }
-    if (!appendFcU32(out, common.fc_win_mask, a_meta.win.mask())) return false;
-    if (!appendFcBool(out, common.fc_fold_out, true)) return false;
     if (mixed) {
+        if (!appendFcBool(out, common.fc_a_is_pair1, a_meta.cb == .pair1)) return false;
+        if (!appendFcInt(out, common.fc_cb_kind, cbKindInt(a_meta.cb))) return false;
+        if (!appendFcInt(out, common.fc_table_id, a_tid)) return false;
+        if (!appendFcU32(out, common.fc_win_mask, a_meta.win.mask())) return false;
+        if (!appendFcBool(out, common.fc_fold_out, true)) return false;
         if (!appendFcBool(out, common.fc_tile_major, tile_major)) return false;
         if (!appendFcU32(out, common.fc_rate_mask_g, rate_masks.g)) return false;
         if (!is_down) {
@@ -716,8 +718,19 @@ fn resolveFoldGatedOrRg(
         if (kind == .down) {
             if (!appendFcInt(out, common.fc_clamp_limit, clamp_limit)) return false;
         }
+    } else {
+        var single_meta = a_meta;
+        single_meta.fold_out = true;
+        if (!appendPrimarySingleCodec(out, single_meta, a_nhw, a_hm_single)) return false;
     }
     return sortAndFinalize(out);
+}
+
+fn findDtypeTarg(targs: []const RuntimeTarg, name: []const u8) ?Dtype {
+    for (targs) |ta| {
+        if (std.mem.eql(u8, ta.name, name) and ta.value == .dtype) return ta.value.dtype;
+    }
+    return null;
 }
 
 fn resolveSingleRate(
@@ -762,8 +775,7 @@ fn resolveSingleRate(
         break :blk "sushi_exl3_k4_gemm_nax_i8_tm";
     } else parsed.base;
 
-    var spec_buf: [128]u8 = undefined;
-    const spec_name = std.fmt.bufPrint(&spec_buf, "{s}_{s}", .{ mapped_base, if (parsed.meta.cb == .pair1) "pair1" else "scalar" }) catch return false;
+    const spec_name = mapped_base;
 
     // For `project_rows` SIMD/SMAT/NAX, synthesize the `ROW_CAP` CT param from runtime `ROWS` / `TGRP` / `KPH`.
     var aug_targs: [64]RuntimeTarg = undefined;
@@ -832,6 +844,47 @@ fn resolveSingleRate(
         };
         aug_targs[targs.len] = .{ .name = "ROW_CAP", .value = .{ .int = cap } };
         active_targs = aug_targs[0 .. targs.len + 1];
+
+        // Enforce cross-param dtype/cap invariants that moved out of CT variant filters when OutT/XT/X/Y/FIN folded to FCs.
+        const is_plain_or_dyn_or_pend = std.mem.eql(u8, mapped_base, "sushi_exl3_rows") or
+            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_pend") or
+            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_smat") or
+            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_smat_dyn") or
+            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_nax") or
+            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_nax_dyn") or
+            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_nax_pend");
+        if (is_plain_or_dyn_or_pend) {
+            if (out_dtypes.len < 1) return false;
+            const out_t = findDtypeTarg(targs, "OutT") orelse return false;
+            const y_t = out_dtypes[0];
+            if (y_t != .float32 and y_t != out_t) return false;
+            if (is_rows_simd) {
+                const tgrp = common.findIntTarg(targs, "TGRP") orelse return false;
+                if (tgrp < 4 and y_t != .float32) return false;
+            }
+            if (std.mem.endsWith(u8, mapped_base, "_pend")) {
+                const xt = findDtypeTarg(targs, "XT") orelse return false;
+                if (out_t != xt) return false;
+                if (is_rows_simd) {
+                    const tgrp = common.findIntTarg(targs, "TGRP") orelse return false;
+                    const kph = common.findIntTarg(targs, "KPH") orelse return false;
+                    if (cap == 4 and tgrp == 4 and kph == 4 and (out_t != .bfloat16 or y_t != .float32)) return false;
+                }
+            }
+            if (is_rows_nax and cap == 1 and (out_t != .bfloat16 or y_t != .float32)) return false;
+        } else if (std.mem.eql(u8, mapped_base, "sushi_exl3_rows_thru_counted") or
+            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_nax_thru_counted"))
+        {
+            if (inputs.len < 1 or out_dtypes.len < 2) return false;
+            const out_t = findDtypeTarg(targs, "OutT") orelse return false;
+            const x_t = inputs[0].dtype;
+            const fin_t = out_dtypes[1];
+            if (out_t == .float32) {
+                if (x_t != .bfloat16 or fin_t != .float32 or cap > 4) return false;
+            } else {
+                if (x_t == .bfloat16 and (fin_t != .bfloat16 or cap > 4)) return false;
+            }
+        }
     }
 
     const matched = if (is_rows_nax)
@@ -844,19 +897,7 @@ fn resolveSingleRate(
 
     if (!matched) return false;
 
-    if (parsed.meta.cb == .pair1) {
-        const pair = format.pair1Pair(.{ .n = nhw }) orelse return false;
-        if (!appendFcU32(out, common.fc_pair1_rot, pair.rot)) return false;
-        if (!appendFcU32(out, common.fc_pair1_mult, pair.mult)) return false;
-        if (!appendFcU32(out, common.fc_pair1_mask0, pair.mask0)) return false;
-        if (!appendFcU32(out, common.fc_pair1_mask1, pair.mask1)) return false;
-    } else {
-        if (!appendFcInt(out, common.fc_cb_kind, cbKindInt(parsed.meta.cb))) return false;
-        if (!appendFcU32(out, common.fc_hash_mult, hm.mult)) return false;
-        if (!appendFcU32(out, common.fc_hash_mask, hm.mask)) return false;
-    }
-    if (!appendFcU32(out, common.fc_win_mask, parsed.meta.win.mask())) return false;
-    if (!appendFcBool(out, common.fc_fold_out, parsed.meta.fold_out)) return false;
+    if (!appendPrimarySingleCodec(out, parsed.meta, nhw, hm)) return false;
     return sortAndFinalize(out);
 }
 
@@ -1213,7 +1254,7 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
     tr_args[27].value.int = 2; // NAX `_tr_` requires S_UNR=2 (metallib_exl3.zig:638).
     try testing.expect(resolve("sushi_gated_fold_pair_mcg_w15_tr_spec1_w15_n80_80_t37f72431", &tr_ins, &tr_outs, &tr_args, &r_tr_nax));
     try testing.expect(!std.mem.eql(u8, r_tr_simd.fnName(), r_tr_nax.fnName()));
-    try testing.expect(std.mem.indexOf(u8, r_tr_simd.fnName(), "_tr_simd_") != null);
+    try testing.expect(std.mem.indexOf(u8, r_tr_simd.fnName(), "_tr_simd") != null);
 }
 
 test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and ropeFits resolve across profiles and codebooks" {
@@ -1649,9 +1690,34 @@ test "adaptive dispatch keeps kernel handles distinct for every resident program
 const AdaptiveDispatchCheck = struct {
     runtime: []const u8,
 
+    fn pickFcDtype(spec: *const KernelSpec, pname: []const u8, prefer_f32: bool) Dtype {
+        for (spec.params) |p| {
+            if (!std.mem.eql(u8, p.name, pname)) continue;
+            if (prefer_f32) {
+                for (p.dtypes) |d| if (d == .float32) return .float32;
+            }
+            for (p.dtypes) |d| if (d == .bfloat16) return .bfloat16;
+            if (p.dtypes.len > 0) return p.dtypes[0];
+        }
+        return .bfloat16;
+    }
+
     fn tuple(self: AdaptiveDispatchCheck, spec: *const KernelSpec, vals: []const custom.CtVal, in: []const Dtype, out: []const Dtype, emitted: []const u8) !void {
         var inputs: [custom.max_inputs]RuntimeInput = undefined;
-        for (in, spec.inputs, 0..) |dt, slot, i| inputs[i] = .{ .name = slot.name, .dtype = dt, .scalar = slot.scalar };
+        for (in, spec.inputs, 0..) |dt, slot, i| {
+            const rt_dt: Dtype = if (dt == .uint8 and slot.ty == .param)
+                pickFcDtype(spec, slot.ty.param, false)
+            else
+                dt;
+            inputs[i] = .{ .name = slot.name, .dtype = rt_dt, .scalar = slot.scalar };
+        }
+        var outs: [custom.max_outputs]Dtype = undefined;
+        for (out, spec.outputs, 0..) |dt, slot, i| {
+            outs[i] = if (dt == .uint8 and slot.ty == .param)
+                pickFcDtype(spec, slot.ty.param, std.mem.eql(u8, slot.ty.param, "Y"))
+            else
+                dt;
+        }
         var args: [64]RuntimeTarg = undefined;
         var len: usize = 0;
         var vi: usize = 0;
@@ -1666,6 +1732,10 @@ const AdaptiveDispatchCheck = struct {
                 }
                 if (p.kind == .io_dtype) continue;
                 args[len] = .{ .name = p.name, .value = v };
+            } else if (p.kind == .fc_io_dtype) {
+                continue;
+            } else if (p.kind == .fc_dtype) {
+                args[len] = .{ .name = p.name, .value = .{ .dtype = pickFcDtype(spec, p.name, false) } };
             } else {
                 const key = if (std.mem.startsWith(u8, p.name, "S_")) p.name[2..] else p.name;
                 const fixture = std.StaticStringMap(i32).initComptime(.{
@@ -1685,7 +1755,7 @@ const AdaptiveDispatchCheck = struct {
             len += 1;
         }
         var resolved: Resolved = .{};
-        if (!resolve(self.runtime, inputs[0..in.len], out, args[0..len], &resolved)) {
+        if (!resolve(self.runtime, inputs[0..in.len], outs[0..out.len], args[0..len], &resolved)) {
             std.debug.print("unresolved {s}, emitted function {s}\n", .{ self.runtime, emitted });
             return error.UnresolvedAdaptiveKernel;
         }
@@ -1706,24 +1776,22 @@ test "adaptive runtime names resolve to their emitted metallib signatures" {
     @setEvalBranchQuota(200000);
     const check = AdaptiveDispatchCheck.check;
     inline for (.{ "", "_spec1_w15_t37f72431", "_pair1" }) |codec| {
-        const pair1 = comptime std.mem.eql(u8, codec, "_pair1");
-        const tag = if (pair1) "_pair1" else "_scalar";
         inline for (.{ false, true }) |nax| {
             const spec_base = if (nax) "sushi_exl3_rows_nax" else "sushi_exl3_rows";
             const rt_base = comptime exl3_mod.project_rows.columnVariant(nax).name;
-            try check(spec_base ++ tag, rt_base ++ codec);
+            try check(spec_base, rt_base ++ codec);
         }
         inline for (.{ false, true }) |i8_act| inline for (.{ false, true }) |pm| {
             const spec_base = "sushi_exl3_k4_gemm_nax" ++ (if (i8_act) "_i8" else "") ++ (if (pm) "_tm" else "");
             const rt_base = comptime exl3_mod.kernels.residentGemmVariant(i8_act, pm).name;
-            try check(spec_base ++ tag, rt_base ++ codec);
+            try check(spec_base, rt_base ++ codec);
         };
         inline for (.{
             .{ "sushi_exl3_dense_row32_i8", "sushi_exl3_dense_row32_i8_columns" },
             .{ "sushi_exl3_dense_nax_i8", "sushi_exl3_dense_nax_i8_columns" },
             .{ "sushi_exl3_trunk_dense_nax", "sushi_exl3_trunk_columns_nax" },
         }) |pair|
-            try check(pair[0] ++ tag, pair[1] ++ codec);
+            try check(pair[0], pair[1] ++ codec);
     }
     inline for (.{ "mid_swiglu", "mid_swiglu_i8", "fz_prefill_mid", "fz_prefill_mid_i8", "fz_prefill_mid_shared_i8" }) |arm| {
         try check("sushi_exl3_" ++ arm, "sushi_exl3_" ++ arm ++ "_resident");
@@ -1741,12 +1809,12 @@ test "adaptive runtime names resolve to their emitted metallib signatures" {
                 inline for (.{ "", "_prepared" }) |prepared| inline for (.{ "", "_g2", "_g4" }) |group| {
                     if (prepared.len > 0 or group.len == 0) {
                         const base = "sushi_exl3_rg_" ++ stage ++ prepared;
-                        try check(base ++ group ++ (if (pair1) "_pair1" else "_scalar"), base ++ "_" ++ cb ++ group ++ digest ++ rate ++ order ++ "_resident");
+                        try check(base ++ group, base ++ "_" ++ cb ++ group ++ digest ++ rate ++ order ++ "_resident");
                     }
                 };
                 inline for (.{ "", "_snax" }) |snax| inline for (.{ "", "_g2" }) |group| {
                     const base = "sushi_exl3_fz_" ++ stage;
-                    try check(base ++ group ++ snax ++ (if (pair1) "_ap1" else "_asc"), base ++ "_" ++ cb ++ digest ++ "_sspec1_w15_n64_t37f72431" ++ rate ++ (if (group.len == 0) "_g0" else group) ++ snax ++ order ++ "_resident");
+                    try check(base ++ group ++ snax, base ++ "_" ++ cb ++ digest ++ "_sspec1_w15_n64_t37f72431" ++ rate ++ (if (group.len == 0) "_g0" else group) ++ snax ++ order ++ "_resident");
                 };
             }
         }

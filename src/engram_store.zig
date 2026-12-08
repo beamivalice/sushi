@@ -169,6 +169,10 @@ pub fn envOverrides() EnvOverrides {
     if (std.c.getenv("SUSHI_ENGRAM_NOCACHE")) |p| {
         out.nocache = parseEnvBool(std.mem.sliceTo(p, 0));
     }
+    if (comptime builtin.is_test) {
+        if (cache_rows_override) |v| out.cache_rows = v;
+        if (nocache_override) |v| out.nocache = v;
+    }
     return out;
 }
 
@@ -631,6 +635,19 @@ pub const RowCache = struct {
         self.lock();
         defer self.unlock();
         self.insertI64Locked(row, raw);
+    }
+
+    /// Acquires `mu` once and inserts `rows.len` packed raw-payload rows (`raw` laid out with stride `stride >= self.wl`).
+    /// Preserves exact 2-hit doorkeeper / 8-way LRU semantics while amortizing lock contention across concurrent workers.
+    pub fn insertBatchI64(self: *RowCache, rows: []const i64, raw: []const u8, stride: usize) void {
+        if (rows.len == 0 or self.sl != 0 or stride < self.wl) return;
+        self.lock();
+        defer self.unlock();
+        for (rows, 0..) |row, idx| {
+            const off = std.math.mul(usize, idx, stride) catch break;
+            if (self.wl > raw.len or off > raw.len - self.wl) break;
+            self.insertI64Locked(row, raw[off..][0..self.wl]);
+        }
     }
 };
 
@@ -1304,6 +1321,8 @@ var cached_nocache: std.atomic.Value(u8) = .init(0);
 pub var par_threads_override: ?usize = null;
 /// Tests only: override `noCacheEnabled()` without mutating process environment.
 pub var nocache_override: ?bool = null;
+/// Tests only: override `envOverrides().cache_rows` without mutating process environment.
+pub var cache_rows_override: ?u64 = null;
 /// Smart `F_RDADVISE` cutoffs:
 /// - Disk-backed scales (2 preads/row): fire async read-ahead whenever `n < 256` (no `parts` cap).
 /// - RAM-resident scales / BF16 (1 pread/row): fire only on narrow batches (`parts <= 4` and `n < 48`),

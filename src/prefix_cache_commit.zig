@@ -39,7 +39,7 @@ const PendingDiskFlush = types.PendingDiskFlush;
 const DflashSnap = types.DflashSnap;
 const DflashCommit = types.DflashCommit;
 const diskTextLen = types.diskTextLen;
-const crossKeyBoundary = types.crossKeyBoundary;
+const mediaShareLimit = types.mediaShareLimit;
 const RING_RESTORE_MIN_TOKENS = types.RING_RESTORE_MIN_TOKENS;
 const RING_CHECKPOINT_MAX = types.RING_CHECKPOINT_MAX;
 const RING_CHECKPOINT_RAM_KEEP = types.RING_CHECKPOINT_RAM_KEEP;
@@ -169,16 +169,9 @@ pub fn donorShared(
 ) ?usize {
     if (e.has_tools != has_tools) return null;
     if (!std.meta.eql(e.quant_config, quant_config)) return null;
-    var max_shared = @min(e.tokens.len, tokens.len);
-    if (e.vision_key != vision_key) {
-        // Same rule as `findBestRestorableMatch`: rows before the first
-        // media block the two prompts do not share cross keys.
-        const safe_boundary = crossKeyBoundary(e.vision_key, e.media_start, media_start, media_chain) orelse return null;
-        max_shared = @min(max_shared, safe_boundary);
-    }
-    var shared: usize = 0;
-    while (shared < max_shared and e.tokens[shared] == tokens[shared]) shared += 1;
-    return shared;
+    const limit = mediaShareLimit(e.vision_key, e.media_start, vision_key, media_start, media_chain) orelse return null;
+    const max_shared = @min(@min(e.tokens.len, tokens.len), limit);
+    return prefix_policy.commonPrefixLen(e.tokens, tokens, max_shared);
 }
 
 pub const RingDonor = struct { idx: usize, limit: usize };

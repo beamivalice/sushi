@@ -335,7 +335,10 @@ pub fn writeQwenTrunk(
 pub const NgramSpec = struct { bits: u32 = 4, group: u32 = 32, in_safetensors: bool = false };
 pub const NgramResult = struct { rows: u64, dim: usize, shards: usize };
 
-fn cloneOrCopyShard(io: std.Io, src_dir: std.Io.Dir, src_name: []const u8, out_dir: std.Io.Dir, dst_name: []const u8) !void {
+/// Clones (APFS copy-on-write) or copies `src_name` into `dst_name` through a hidden temp file,
+/// syncing the copy and the parent directory before publishing: a power loss never leaves a
+/// partial shard under the published name that `--resume` would mistake for complete.
+pub fn cloneOrCopyShard(io: std.Io, src_dir: std.Io.Dir, src_name: []const u8, out_dir: std.Io.Dir, dst_name: []const u8) !void {
     var tmp_buf: [256]u8 = undefined;
     const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{dst_name});
     out_dir.deleteFile(io, tmp_name) catch {};
@@ -1272,6 +1275,11 @@ test "pack: cloneOrCopyShard stages through temp file so failures preserve exist
     defer t.allocator.free(replaced);
     try t.expectEqualStrings("NEW_CONTENT", replaced);
     try t.expectError(error.FileNotFound, out.dir.access(io, ".ngram-00000.safetensors.tmp", .{}));
+
+    // A failed publish (a directory blocks the rename) removes the staged temp file.
+    try out.dir.createDirPath(io, "blocked.safetensors");
+    try t.expectError(error.IsDir, cloneOrCopyShard(io, src.dir, "src.safetensors", out.dir, "blocked.safetensors"));
+    try t.expectError(error.FileNotFound, out.dir.access(io, ".blocked.safetensors.tmp", .{}));
 }
 
 test "pack: an n-gram key shorter than the prefix is refused, not sliced backwards" {

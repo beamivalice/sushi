@@ -2013,6 +2013,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             var new_entry: IndexEntry = .{
                 .id = id,
                 .tokens = new_tokens,
+                .tokens_hash = disk_format.hashTokens(new_tokens),
                 .kv_len = kv_len,
                 .has_tools = has_tools,
                 .quant = config,

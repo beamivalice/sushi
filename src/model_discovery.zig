@@ -1194,12 +1194,16 @@ pub const StubMeta = struct {
     /// The window `ModelConfig.contextCap` derives once loaded (YaRN-scaled where the checkpoint is); 0 = unread.
     context_cap: u32 = 0,
     quant_bits: u32 = 0,
+    expert_quant_present: bool = false,
     expert_quant_rate: ?expert_quant.expert_exl3.Rate = null,
-    expert_quant_codebook: expert_quant.expert_exl3.Codebook = .mul1,
+    expert_quant_codebook: ?expert_quant.expert_exl3.Codebook = null,
     expert_quant_rates: ?u128 = null,
     expert_tile_order: expert_quant.expert_exl3.TileOrder = .pack,
+    trunk_quant_present: bool = false,
     trunk_quant_rate: ?expert_quant.expert_exl3.Rate = null,
     trunk_quant_codebook: ?expert_quant.expert_exl3.Codebook = null,
+    mtp_quant_present: bool = false,
+    mtp_quant_codebook: ?expert_quant.expert_exl3.Codebook = null,
     /// The pack carries an `expert_quant` block: its routed experts are already
     /// packed, at widths this config does not state one number for.
     quantized_experts: bool = false,
@@ -1283,7 +1287,10 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     if (root.get("quantization")) |q| {
         if (q == .object) meta.quant_bits = jsonU32(q.object, "bits");
     }
-    if (root.get("expert_quant")) |q| meta.quantized_experts = q == .object;
+    if (root.get("expert_quant")) |q| if (q != .null) {
+        meta.expert_quant_present = true;
+        meta.quantized_experts = q == .object;
+    };
     if (meta.quantized_experts) if (sushi_exl3.parseExpertQuant(root)) |spec| {
         meta.expert_quant_rate = spec.rate;
         meta.expert_quant_codebook = spec.codebook;
@@ -1295,10 +1302,24 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
             meta.expert_tile_order = ord;
         };
     }
-    if (root.get("trunk_quant")) |b| if (sushi_exl3.parseQuantBlock(b)) |spec| {
-        meta.trunk_quant_rate = spec.rate;
-        meta.trunk_quant_codebook = spec.codebook;
-    } else |_| {};
+    if (root.get("trunk_quant")) |b| if (b != .null) {
+        meta.trunk_quant_present = true;
+        if (sushi_exl3.parseQuantBlock(b)) |spec| {
+            meta.trunk_quant_rate = spec.rate;
+            meta.trunk_quant_codebook = spec.codebook;
+        } else |_| {}
+    };
+    if (root.get("mtp_quant")) |b| if (b != .null) {
+        meta.mtp_quant_present = true;
+        if (sushi_exl3.parseQuantBlock(b)) |spec| {
+            const tile_ok = if (b.object.get("tile_order")) |v| blk: {
+                if (v != .string) break :blk false;
+                const ord = expert_quant.expert_exl3.TileOrder.fromName(v.string) orelse break :blk false;
+                break :blk ord != .pair_major;
+            } else true;
+            if (tile_ok) meta.mtp_quant_codebook = spec.codebook;
+        } else |_| {}
+    };
     meta.is_moe = cfgU32(root, text_cfg, "num_experts") > 0 or
         cfgU32(root, text_cfg, "num_local_experts") > 0 or
         cfgU32(root, text_cfg, "n_routed_experts") > 0 or
@@ -2167,6 +2188,44 @@ test "parseStubMeta extracts dims/ctx/quant/MoE + chat/vision capabilities" {
     {
         const m = parseStubMeta(a, "not json", true);
         try testing.expect(!m.found);
+    }
+}
+
+test "parseStubMeta records presence and fails closed on legacy/invalid expert_quant, trunk_quant, and mtp_quant" {
+    const a = testing.allocator;
+    // Legacy `format: "exs"` expert_quant must not default codebook to `.mul1`.
+    {
+        const m = parseStubMeta(a, "{\"model_type\":\"qwen4_exp\",\"expert_quant\":{\"format\":\"exs\",\"k\":2.5,\"codebook\":\"spec1\"}}", true);
+        try testing.expect(m.found and m.expert_quant_present and m.quantized_experts);
+        try testing.expectEqual(@as(?expert_quant.expert_exl3.Codebook, null), m.expert_quant_codebook);
+    }
+    // Non-object expert_quant sets expert_quant_present with null codebook.
+    {
+        const m = parseStubMeta(a, "{\"model_type\":\"qwen4_exp\",\"expert_quant\":4}", true);
+        try testing.expect(m.found and m.expert_quant_present and !m.quantized_experts);
+        try testing.expectEqual(@as(?expert_quant.expert_exl3.Codebook, null), m.expert_quant_codebook);
+    }
+    // Invalid trunk_quant sets trunk_quant_present with null codebook (must not masquerade as affine trunk).
+    {
+        const m = parseStubMeta(a, "{\"model_type\":\"qwen4_exp\",\"trunk_quant\":{\"format\":\"stq\"}}", true);
+        try testing.expect(m.found and m.trunk_quant_present);
+        try testing.expectEqual(@as(?expert_quant.expert_exl3.Codebook, null), m.trunk_quant_codebook);
+    }
+    // Valid EXL3 mtp_quant records codebook; pair_major and invalid mtp_quant leave codebook null with present=true.
+    {
+        const m = parseStubMeta(a, "{\"model_type\":\"qwen4_exp\",\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\",\"window\":15}}", true);
+        try testing.expect(m.found and m.mtp_quant_present);
+        try testing.expectEqual(@as(?expert_quant.expert_exl3.Codebook, .mcg), m.mtp_quant_codebook);
+    }
+    {
+        const m = parseStubMeta(a, "{\"model_type\":\"qwen4_exp\",\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"alpha\",\"window\":15}}", true);
+        try testing.expect(m.found and m.mtp_quant_present);
+        try testing.expectEqual(@as(?expert_quant.expert_exl3.Codebook, .alpha), m.mtp_quant_codebook);
+    }
+    {
+        const m = parseStubMeta(a, "{\"model_type\":\"qwen4_exp\",\"mtp_quant\":{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\",\"tile_order\":\"pair_major\"}}", true);
+        try testing.expect(m.found and m.mtp_quant_present);
+        try testing.expectEqual(@as(?expert_quant.expert_exl3.Codebook, null), m.mtp_quant_codebook);
     }
 }
 

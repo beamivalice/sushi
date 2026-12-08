@@ -164,7 +164,7 @@ pub fn parseFamily(config: *ModelConfig, root: std.json.ObjectMap, cfg_obj: std.
     }
     if (cfgField(root, "mtp_quant")) |block| {
         var spec = sushi_exl3.parseQuantBlock(block) catch return error.InvalidQwen4ConfigField;
-        if (!spec.codebook.hasTable()) return error.InvalidQwen4ConfigField;
+        if (!spec.codebook.hasTable() and spec.codebook != .mcg and spec.codebook != .mul1) return error.InvalidQwen4ConfigField;
         if (block.object.get("tile_order")) |v| {
             if (v != .string) return error.Exl3TileOrderUnsupported;
             spec.tile_order = sushi_exl3.format.TileOrder.fromName(v.string) orelse return error.Exl3TileOrderUnsupported;
@@ -987,7 +987,7 @@ test "qwen4PleInstalledAt accepts the MTP head's deliberate -1 and still refuses
     try testing.expect(!qwen4PleInstalledAt(&.{true}, -1));
 }
 
-test "qwen4_exp config: optional mtp_quant parses tabled STQ spec and rejects non-STQ or pair_major" {
+test "qwen4_exp config: optional mtp_quant parses STQ and EXL3 (.mcg/.mul1) specs and rejects unsupported codebooks or pair_major" {
     const t = testing;
     const base = "\"model_type\":\"qwen4_exp\",\"hidden_size\":2560,\"num_hidden_layers\":48,\"head_dim\":256," ++
         "\"full_attention_interval\":4,\"num_attention_heads\":24,\"num_key_value_heads\":2," ++
@@ -1005,8 +1005,20 @@ test "qwen4_exp config: optional mtp_quant parses tabled STQ spec and rejects no
     try t.expectEqual(@as(u32, 64), mcfg.expert_quant_rate.n);
     try t.expectEqual(sushi_exl3.format.Codebook.spec1, mcfg.expert_quant_codebook);
 
-    const bad_exl3 = "{" ++ base ++ ",\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\",\"window\":15}}";
-    try expectError(error.InvalidQwen4ConfigField, parseConfigFromJson(t.allocator, bad_exl3));
+    const ok_mcg = "{" ++ base ++ ",\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\",\"window\":15}}";
+    const c_mcg = try parseConfigFromJson(t.allocator, ok_mcg);
+    const mq_mcg = c_mcg.mtp_expert_quant orelse return error.TestUnexpectedResult;
+    try t.expectEqual(sushi_exl3.format.Codebook.mcg, mq_mcg.codebook);
+    try t.expectEqual(sushi_exl3.format.Window.w15, mq_mcg.window);
+    try t.expectEqual(@as(?u8, null), mq_mcg.table);
+
+    const ok_mul1 = "{" ++ base ++ ",\"mtp_quant\":{\"format\":\"exl3\",\"k\":3,\"codebook\":\"mul1\",\"window\":16}}";
+    const c_mul1 = try parseConfigFromJson(t.allocator, ok_mul1);
+    try t.expectEqual(sushi_exl3.format.Codebook.mul1, c_mul1.mtp_expert_quant.?.codebook);
+    try t.expectEqual(@as(u32, 48), c_mul1.mtp_expert_quant.?.rate.n);
+
+    const bad_alpha = "{" ++ base ++ ",\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"alpha\",\"window\":15}}";
+    try expectError(error.InvalidQwen4ConfigField, parseConfigFromJson(t.allocator, bad_alpha));
 
     const bad_pm = "{" ++ base ++ ",\"mtp_quant\":{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\",\"tile_order\":\"pair_major\"}}";
     try expectError(error.Exl3TileOrderUnsupported, parseConfigFromJson(t.allocator, bad_pm));

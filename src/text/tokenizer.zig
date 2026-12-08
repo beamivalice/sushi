@@ -789,11 +789,9 @@ pub const Tokenizer = struct {
             }
             fn decodeInto(ctx: *const anyopaque, a: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) anyerror!void {
                 const tok: *const Tokenizer = @ptrCast(@alignCast(ctx));
-                // `decode` skips an id it has no text for: two runs of such ids would read as the same bytes.
+                // `decodeAppend` skips an id it has no text for: two runs of such ids would read as the same bytes.
                 for (ids) |id| if (!tok.id_to_token.contains(id)) return error.TokenWithoutText;
-                const text = try tok.decode(a, ids);
-                defer a.free(text);
-                try out.appendSlice(a, text);
+                for (ids) |id| try tok.decodeAppend(a, id, out);
             }
         };
         return .{ .ctx = self, .is_special = S.special, .decode = S.decodeInto };
@@ -1852,6 +1850,11 @@ test "speller: a run decodes to its bytes, an added token bounds it, and an id w
     try std.testing.expectEqualStrings("ok\n", out.items);
     try std.testing.expect(sp.is_special(sp.ctx, 256) and !sp.is_special(sp.ctx, 'o') and !sp.is_special(sp.ctx, 9999));
     try std.testing.expectError(error.TokenWithoutText, sp.decode(sp.ctx, std.testing.allocator, &.{ 'o', 9999 }, &out));
+    // Decoding into a pre-reserved buffer allocates zero intermediate heap slices.
+    try out.ensureTotalCapacity(std.testing.allocator, 64);
+    out.clearRetainingCapacity();
+    try sp.decode(sp.ctx, std.testing.failing_allocator, &.{ 'o', 'k', '\n' }, &out);
+    try std.testing.expectEqualStrings("ok\n", out.items);
 }
 
 test "isAddedId: tracks every added token id directly, even with duplicate content strings" {

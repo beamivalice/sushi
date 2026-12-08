@@ -112,8 +112,22 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
     const sigmoid = mode == .sigmoid_bias or mode == .sigmoid_bias_grouped;
     const grouped = mode == .sigmoid_bias_grouped;
     const gate = mode == .softmax_gate;
+    const fc_macros =
+        \\#ifdef SUSHI_METALLIB
+        \\#define MR_LD(p, idx, dt) ((dt) == SUSHI_DT_BF16 ? float(reinterpret_cast<const device bfloat16_t*>(p)[idx]) : ((dt) == SUSHI_DT_F16 ? float(reinterpret_cast<const device float16_t*>(p)[idx]) : reinterpret_cast<const device float*>(p)[idx]))
+        \\#define MR_RND(v, dt) ((dt) == SUSHI_DT_BF16 ? float(bfloat16_t(v)) : ((dt) == SUSHI_DT_F16 ? float(float16_t(v)) : (v)))
+        \\#define MR_ST(p, idx, v, dt) do { if ((dt) == SUSHI_DT_BF16) reinterpret_cast<device bfloat16_t*>(p)[idx] = bfloat16_t(v); else if ((dt) == SUSHI_DT_F16) reinterpret_cast<device float16_t*>(p)[idx] = float16_t(v); else reinterpret_cast<device float*>(p)[idx] = (v); } while (0)
+        \\#define MR_LD4(p, idx, dt) ((dt) == SUSHI_DT_BF16 ? float4(*reinterpret_cast<const device metal::vec<bfloat16_t, 4>*>(reinterpret_cast<const device bfloat16_t*>(p) + (idx))) : float4(*reinterpret_cast<const device metal::vec<float16_t, 4>*>(reinterpret_cast<const device float16_t*>(p) + (idx))))
+        \\#else
+        \\#define MR_LD(p, idx, dt) float((p)[idx])
+        \\#define MR_RND(v, dt) float(TOUT(v))
+        \\#define MR_ST(p, idx, v, dt) ((p)[idx] = TOUT(v))
+        \\#define MR_LD4(p, idx, dt) float4(*reinterpret_cast<const device metal::vec<TX, 4>*>((p) + (idx)))
+        \\#endif
+        \\
+    ;
     if (!sigmoid) {
-        return std.fmt.comptimePrint(
+        return fc_macros ++ std.fmt.comptimePrint(
             \\uint row = thread_position_in_grid.y;
             \\uint tid = thread_position_in_threadgroup.x;
             \\uint lane = thread_index_in_simdgroup;
@@ -127,14 +141,14 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
             \\  if (tid < 32) {{
             \\    const uint e0 = lane * 4u;
             \\    const uint e1 = (32u + lane) * 4u;
-            \\    float v0 = (e0 + 0u < uint(NE)) ? float(logits[rbase + e0 + 0u]) : -INFINITY;
-            \\    float v1 = (e0 + 1u < uint(NE)) ? float(logits[rbase + e0 + 1u]) : -INFINITY;
-            \\    float v2 = (e0 + 2u < uint(NE)) ? float(logits[rbase + e0 + 2u]) : -INFINITY;
-            \\    float v3 = (e0 + 3u < uint(NE)) ? float(logits[rbase + e0 + 3u]) : -INFINITY;
-            \\    float v4 = (e1 + 0u < uint(NE)) ? float(logits[rbase + e1 + 0u]) : -INFINITY;
-            \\    float v5 = (e1 + 1u < uint(NE)) ? float(logits[rbase + e1 + 1u]) : -INFINITY;
-            \\    float v6 = (e1 + 2u < uint(NE)) ? float(logits[rbase + e1 + 2u]) : -INFINITY;
-            \\    float v7 = (e1 + 3u < uint(NE)) ? float(logits[rbase + e1 + 3u]) : -INFINITY;
+            \\    float v0 = (e0 + 0u < uint(NE)) ? MR_LD(logits, rbase + e0 + 0u, LT_DT) : -INFINITY;
+            \\    float v1 = (e0 + 1u < uint(NE)) ? MR_LD(logits, rbase + e0 + 1u, LT_DT) : -INFINITY;
+            \\    float v2 = (e0 + 2u < uint(NE)) ? MR_LD(logits, rbase + e0 + 2u, LT_DT) : -INFINITY;
+            \\    float v3 = (e0 + 3u < uint(NE)) ? MR_LD(logits, rbase + e0 + 3u, LT_DT) : -INFINITY;
+            \\    float v4 = (e1 + 0u < uint(NE)) ? MR_LD(logits, rbase + e1 + 0u, LT_DT) : -INFINITY;
+            \\    float v5 = (e1 + 1u < uint(NE)) ? MR_LD(logits, rbase + e1 + 1u, LT_DT) : -INFINITY;
+            \\    float v6 = (e1 + 2u < uint(NE)) ? MR_LD(logits, rbase + e1 + 2u, LT_DT) : -INFINITY;
+            \\    float v7 = (e1 + 3u < uint(NE)) ? MR_LD(logits, rbase + e1 + 3u, LT_DT) : -INFINITY;
             \\    float m0 = metal::max(metal::max(v0, v1), metal::max(v2, v3));
             \\    const float mg0 = simd_max(m0);
             \\    float smax = mg0;
@@ -185,21 +199,21 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
             \\    }}
             \\    float w = 0.0f;
             \\    if (lane < uint(NK)) {{
-            \\      w = float(TOUT(fast::exp(float(logits[rbase + myidx]) - smax) * snorm));
+            \\      w = MR_RND(fast::exp(MR_LD(logits, rbase + myidx, LT_DT) - smax) * snorm, TOUT_DT);
             \\    }}
             \\    float tot = 0.0f;
-            \\    for (int j = 0; j < NK; ++j) tot = float(TOUT(simd_shuffle(w, ushort(j)) + tot));
-            \\    w = w / float(TOUT(tot));
+            \\    for (int j = 0; j < NK; ++j) tot = MR_RND(simd_shuffle(w, ushort(j)) + tot, TOUT_DT);
+            \\    w = w / MR_RND(tot, TOUT_DT);
             \\    if (lane < uint(NK)) {{
             \\      inds[(size_t)row * (size_t)NK + lane] = myidx;
-            \\      scores[(size_t)row * (size_t)NK + lane] = TOUT(w);
+            \\      MR_ST(scores, (size_t)row * (size_t)NK + lane, w, TOUT_DT);
             \\    }}
             \\  }}
             \\{s}
             \\  return;
             \\}}
             \\for (uint e = tid; e < NE; e += TG) {{
-            \\  rk[e] = float(logits[rbase + e]);
+            \\  rk[e] = MR_LD(logits, rbase + e, LT_DT);
             \\}}
             \\threadgroup_barrier(mem_flags::mem_threadgroup);
             \\{s}
@@ -247,14 +261,14 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
             \\  uint myidx = 0;
             \\  if (lane < NK) {{
             \\    myidx = sel[lane];
-            \\    w = float(TOUT(fast::exp(float(logits[rbase + myidx]) - smax) * snorm));
+            \\    w = MR_RND(fast::exp(MR_LD(logits, rbase + myidx, LT_DT) - smax) * snorm, TOUT_DT);
             \\  }}
             \\  float tot = 0.0f;
-            \\  for (int j = 0; j < NK; ++j) tot = float(TOUT(simd_shuffle(w, ushort(j)) + tot));
-            \\  w = w / float(TOUT(tot));
+            \\  for (int j = 0; j < NK; ++j) tot = MR_RND(simd_shuffle(w, ushort(j)) + tot, TOUT_DT);
+            \\  w = w / MR_RND(tot, TOUT_DT);
             \\  if (lane < NK) {{
             \\    inds[(size_t)row * (size_t)NK + lane] = myidx;
-            \\    scores[(size_t)row * (size_t)NK + lane] = TOUT(w);
+            \\    MR_ST(scores, (size_t)row * (size_t)NK + lane, w, TOUT_DT);
             \\  }}
             \\}}
             \\{s}
@@ -269,8 +283,8 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
                 \\      const uint idx = vs * 1024 + lane * 8 + i * 32;
                 \\      if (idx + 8 <= uint(GK)) {
                 \\        for (uint j = 0; j < 8; j += 4) {
-                \\          c += float4(*reinterpret_cast<const device metal::vec<TX, 4>*>(gx + (size_t)row * (size_t)GK + idx + j)) *
-                \\               float4(*reinterpret_cast<const device metal::vec<TX, 4>*>(gw + idx + j));
+                \\          c += MR_LD4(gx, (size_t)row * (size_t)GK + idx + j, TX_DT) *
+                \\               MR_LD4(gw, idx + j, TX_DT);
                 \\        }
                 \\      }
                 \\    }
@@ -285,7 +299,7 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
                 \\  if (tid < 16) {
                 \\    float gt = (tid < GSG) ? gp[tid] : 0.0f;
                 \\    gt = simd_sum(gt);
-                \\    if (tid == 0) glogit[row] = TOUT(gt);
+                \\    if (tid == 0) MR_ST(glogit, row, gt, TOUT_DT);
                 \\  }
             else
                 "",
@@ -298,8 +312,8 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
                 \\    const uint idx = vs * 1024 + lane * 8 + i * 32;
                 \\    if (idx + 8 <= uint(GK)) {
                 \\      for (uint j = 0; j < 8; j += 4) {
-                \\        c += float4(*reinterpret_cast<const device metal::vec<TX, 4>*>(gx + (size_t)row * (size_t)GK + idx + j)) *
-                \\             float4(*reinterpret_cast<const device metal::vec<TX, 4>*>(gw + idx + j));
+                \\        c += MR_LD4(gx, (size_t)row * (size_t)GK + idx + j, TX_DT) *
+                \\             MR_LD4(gw, idx + j, TX_DT);
                 \\      }
                 \\    }
                 \\  }
@@ -314,13 +328,13 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
                 \\if (tid < 16) {
                 \\  float gt = (tid < GSG) ? gp[tid] : 0.0f;
                 \\  gt = simd_sum(gt);
-                \\  if (tid == 0) glogit[row] = TOUT(gt);
+                \\  if (tid == 0) MR_ST(glogit, row, gt, TOUT_DT);
                 \\}
             else
                 "",
         });
     }
-    return std.fmt.comptimePrint(
+    return fc_macros ++ std.fmt.comptimePrint(
         \\uint row = thread_position_in_grid.y;
         \\uint tid = thread_position_in_threadgroup.x;
         \\uint lane = thread_index_in_simdgroup;
@@ -370,7 +384,7 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
         \\{s}
         \\  if (lane < NK) {{
         \\    inds[(size_t)row * (size_t)NK + lane] = myidx;
-        \\    scores[(size_t)row * (size_t)NK + lane] = TOUT(w);
+        \\    MR_ST(scores, (size_t)row * (size_t)NK + lane, w, TOUT_DT);
         \\  }}
         \\}}
         \\{s}
@@ -395,13 +409,13 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
             // below spells `fast::exp` for the mirror-image reason (softmax.h
             // asks for fast explicitly). Costs ~1% of the kernel at an 8192-row
             // prefill width and nothing measurable at decode.
-            \\  float l = float(logits[rbase + e]);
+            \\  float l = MR_LD(logits, rbase + e, LT_DT);
             \\  float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(l)));
             \\  float sg = (l < 0.0f) ? sy : (1.0f - sy);
-            \\  rk[e] = sg + float(bias[e]);
+            \\  rk[e] = sg + MR_LD(bias, e, BT_DT);
             \\  rw[e] = sg;
         else
-            \\  rk[e] = float(logits[rbase + e]);
+            \\  rk[e] = MR_LD(logits, rbase + e, LT_DT);
         ,
         if (gate)
             // MLX's `dot_product` for a bf16/f16 [1,K]x[K,1] matmul, reproduced lane for lane: one
@@ -509,14 +523,14 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
         else
             // softmax(...) writes probabilities in the OUTPUT dtype, so the
             // per-expert rounding happens here, before the top-K sum.
-            \\    w = float(TOUT(fast::exp(float(logits[rbase + myidx]) - smax) * snorm));
+            \\    w = MR_RND(fast::exp(MR_LD(logits, rbase + myidx, LT_DT) - smax) * snorm, TOUT_DT);
         ,
         if (sigmoid)
             // The chain sums FLOAT32 sigmoid scores, so the accumulator is
             // float — but still ascending, still sequential.
             \\  for (int j = 0; j < NK; ++j) tot += simd_shuffle(w, ushort(j));
         else
-            \\  for (int j = 0; j < NK; ++j) tot = float(TOUT(simd_shuffle(w, ushort(j)) + tot));
+            \\  for (int j = 0; j < NK; ++j) tot = MR_RND(simd_shuffle(w, ushort(j)) + tot, TOUT_DT);
         ,
         if (sigmoid)
             \\  if (NORM != 0 && NK > 1) {
@@ -528,7 +542,7 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
         else
             // `sum` over the K probabilities lands back in the output dtype
             // before the divide, exactly as mlx_sum_axis + mlx_divide do.
-            \\  w = w / float(TOUT(tot));
+            \\  w = w / MR_RND(tot, TOUT_DT);
         ,
         if (gate)
             // MLX folds the per-simdgroup sums with a second simd_sum over 16 lanes, zeros past the last.

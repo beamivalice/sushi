@@ -361,11 +361,6 @@ pub const AdmitArmParams = struct {
     thought_resume: ?ThoughtResumeInput = null,
 };
 
-pub const SlotMedia = struct {
-    deferred: ?*vision_queue.DeferredMedia,
-    mrope: request_media.MropeData,
-};
-
 /// Admitted and armed per-request generation state.
 ///
 /// MUST NOT BE MOVED after `admitAndArm` returns `true`: `sampling.constraint`,
@@ -411,13 +406,11 @@ pub const ArmedRequest = struct {
         return if (self.has_thought) &self.thought else null;
     }
 
-    /// Transfer deferred vision and M-RoPE ownership to the scheduler slot at submit time.
-    pub fn takeMediaForSlot(self: *ArmedRequest) SlotMedia {
+    /// Transfer deferred vision ownership to the scheduler slot at submit time.
+    pub fn takeMediaForSlot(self: *ArmedRequest) ?*vision_queue.DeferredMedia {
         const d = self.media.deferred;
         self.media.deferred = null;
-        const m = self.media.mrope;
-        self.media.mrope = .{};
-        return .{ .deferred = d, .mrope = m };
+        return d;
     }
 };
 

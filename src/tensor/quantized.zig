@@ -361,7 +361,11 @@ fn gatherQmv(pr: *const Product, lhs: *const Tensor, rhs: *const Tensor) Error!v
         const fn_name = try stock.named(&fn_buf, "affine_{s}_fc_{s}", .{ stem, ct });
         const ints = affineGroupBits(pr);
         break :blk try stock.kernelConstants(fn_name, hash, &.{}, &ints);
-    } else try stock.kernel(hash);
+    } else blk: {
+        var fn_buf: [64]u8 = undefined;
+        const fn_name = try stock.named(&fn_buf, "fp_{s}_fc_{s}", .{ stem, ct });
+        break :blk try stock.kernelConstants(fn_name, hash, &.{}, &.{.{ .index = stock.affine_fc_bits, .value = @intCast(pr.bits) }});
+    };
     const p = try core.pass();
     p.pipeline(kern);
     _ = pr.bindWeights(p);
@@ -422,7 +426,11 @@ fn gatherQmmRhs(pr: *const Product, x_in: *Tensor, w_in: *Tensor, scales_in: *Te
         const fn_name = try stock.named(&fn_buf, "affine_gather_qmm_rhs{s}_fc_nt_{s}_bm_{d}_bn_{d}_bk_{d}_wm_{d}_wn_{d}", .{ nax_tag, ct, bm, bn, bk, wm, wn });
         const ints = affineGroupBits(pr);
         break :blk try stock.kernelConstants(fn_name, hash, &flags, &ints);
-    } else try stock.kernelFlags(name, hash, &flags);
+    } else blk: {
+        var fn_buf: [128]u8 = undefined;
+        const fn_name = try stock.named(&fn_buf, "fp_gather_qmm_rhs{s}_fc_nt_{s}_bm_{d}_bn_{d}_bk_{d}_wm_{d}_wn_{d}", .{ nax_tag, ct, bm, bn, bk, wm, wn });
+        break :blk try stock.kernelConstants(fn_name, hash, &flags, &.{.{ .index = stock.affine_fc_bits, .value = @intCast(pr.bits) }});
+    };
 
     const offsets = try gatherMmOffsets(indices, e, rows);
     defer core.release(offsets);
@@ -499,7 +507,16 @@ fn qmvQuad(pr: *const Product) Error!void {
             .{ .index = stock.affine_fc_bits, .value = @intCast(pr.bits) },
             .{ .index = stock.affine_fc_d, .value = @intCast(pr.k) },
         });
-    } else try stock.kernel(hash);
+    } else blk: {
+        var fn_buf: [64]u8 = undefined;
+        const fn_name = try stock.named(&fn_buf, "fp_qmv_quad_fc_{s}", .{ct});
+        break :blk try stock.kernelConstants(fn_name, hash, &.{
+            .{ .index = stock.fp_fc_batched, .value = pr.b > 1 },
+        }, &.{
+            .{ .index = stock.affine_fc_bits, .value = @intCast(pr.bits) },
+            .{ .index = stock.affine_fc_d, .value = @intCast(pr.k) },
+        });
+    };
     const p = try core.pass();
     p.pipeline(kern);
     var c = pr.bindWeights(p);
@@ -526,7 +543,15 @@ fn qmv(pr: *const Product) Error!void {
         const fn_name = try stock.named(&fn_buf, "affine_{s}_fc_{s}", .{ stem, ct });
         const ints = affineGroupBits(pr);
         break :blk try stock.kernelConstants(fn_name, hash, &.{}, &ints);
-    } else try stock.kernel(hash);
+    } else blk: {
+        var fn_buf: [64]u8 = undefined;
+        const fn_name = try stock.named(&fn_buf, "fp_{s}_fc_{s}", .{ stem, ct });
+        break :blk try stock.kernelConstants(fn_name, hash, &.{
+            .{ .index = stock.fp_fc_batched, .value = pr.b > 1 },
+        }, &.{
+            .{ .index = stock.affine_fc_bits, .value = @intCast(pr.bits) },
+        });
+    };
     const p = try core.pass();
     p.pipeline(kern);
     _ = pr.bindWeights(p);
@@ -556,7 +581,16 @@ fn qmvWide(pr: *const Product) Error!void {
             .{ .index = stock.affine_fc_bits, .value = @intCast(pr.bits) },
             .{ .index = stock.affine_fc_nv, .value = @intCast(vecs) },
         });
-    } else try stock.kernel(hash);
+    } else blk: {
+        var fn_buf: [64]u8 = undefined;
+        const fn_name = try stock.named(&fn_buf, "fp_qmv_wide_fc_{s}_kl_16", .{ct});
+        break :blk try stock.kernelConstants(fn_name, hash, &.{
+            .{ .index = stock.fp_fc_batched, .value = pr.b > 1 },
+        }, &.{
+            .{ .index = stock.affine_fc_bits, .value = @intCast(pr.bits) },
+            .{ .index = stock.affine_fc_nv, .value = @intCast(vecs) },
+        });
+    };
     const p = try core.pass();
     p.pipeline(kern);
     var c = pr.bindWeights(p);
@@ -617,7 +651,15 @@ fn qmmSplitK(pr: *const Product, g: matmul.Gpu) Error!void {
         const fn_name = try stock.named(&fn_buf, "affine_qmm_t_splitk_fc_{s}", .{ct});
         const ints = affineGroupBits(pr);
         break :blk try stock.kernelConstants(fn_name, hash, &.{.{ .index = stock.affine_fc_aligned, .value = aligned }}, &ints);
-    } else try stock.kernel(hash);
+    } else blk: {
+        var fn_buf: [64]u8 = undefined;
+        const fn_name = try stock.named(&fn_buf, "fp_qmm_t_splitk_fc_{s}", .{ct});
+        break :blk try stock.kernelConstants(fn_name, hash, &.{
+            .{ .index = stock.affine_fc_aligned, .value = aligned },
+        }, &.{
+            .{ .index = stock.affine_fc_bits, .value = @intCast(pr.bits) },
+        });
+    };
     const p = try core.pass();
     p.pipeline(kern);
     const c = pr.bindWeights(p);
@@ -653,7 +695,19 @@ fn qmm(pr: *const Product, g: matmul.Gpu) Error!void {
             try stock.named(&fn_buf, "affine_qmm_t_fc_{s}", .{ct});
         const ints = affineGroupBits(pr);
         break :blk try stock.kernelConstants(fn_name, hash, &.{.{ .index = stock.affine_fc_aligned, .value = aligned }}, &ints);
-    } else try stock.kernel(hash);
+    } else blk: {
+        var fn_buf: [96]u8 = undefined;
+        const fn_name = if (nax)
+            try stock.named(&fn_buf, "fp_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm })
+        else
+            try stock.named(&fn_buf, "fp_qmm_t_fc_{s}", .{ct});
+        break :blk try stock.kernelConstants(fn_name, hash, &.{
+            .{ .index = stock.affine_fc_aligned, .value = aligned },
+            .{ .index = stock.fp_fc_batched, .value = pr.b > 1 },
+        }, &.{
+            .{ .index = stock.affine_fc_bits, .value = @intCast(pr.bits) },
+        });
+    };
     const p = try core.pass();
     p.pipeline(kern);
     _ = pr.bindWeights(p);

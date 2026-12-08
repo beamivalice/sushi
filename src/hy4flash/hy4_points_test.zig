@@ -651,3 +651,108 @@ test "hy4 points: a rollback before the second image restamps the published reco
     try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
     try testing.expectEqual(k_img1, hc.disk.?.entries.items[0].vision_key);
 }
+
+test "hy4 points #640: Turn 2 media prompt respelled via HotPrefixCache.respelledPromptWithMedia against Turn 1 text-only Live record hits Live.serves with reach > 0" {
+    const a = testing.allocator;
+    const prefix_policy = @import("../prefix_policy.zig");
+    const hy4_kv = @import("hy4_kv.zig");
+
+    const merged: u32 = 300;
+    const img_tok: u32 = 500;
+    const TestSpeller = struct {
+        fn isSpecial(_: *const anyopaque, id: u32) bool {
+            return id == 256 or id == 257;
+        }
+        fn decode(_: *const anyopaque, alloc: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) anyerror!void {
+            for (ids) |id| {
+                if (id == merged) {
+                    try out.appendSlice(alloc, ".\n\n");
+                } else if (id < 256) {
+                    try out.append(alloc, @intCast(id));
+                } else {
+                    return error.UnknownToken;
+                }
+            }
+        }
+    };
+    const dummy_ctx: u8 = 0;
+    const extras = [4]u32{ img_tok, 0, 0, 0 };
+    const sp = (prefix_policy.Speller{
+        .ctx = &dummy_ctx,
+        .is_special = TestSpeller.isSpecial,
+        .decode = TestSpeller.decode,
+    }).withExtraSpecials(&extras);
+
+    var hc = pc.HotPrefixCache.init(a, 4);
+    defer hc.deinit();
+
+    // Turn 1 text-only Live record seated on slot 0 (160 respelled tokens, checkpoint at 128).
+    var turn1: [160]u32 = undefined;
+    for (&turn1, 0..) |*t, k| t.* = @intCast('a' + (k % 26));
+    turn1[0] = 256;
+    turn1[39] = 256;
+    turn1[40] = '.';
+    turn1[41] = '\n';
+    turn1[42] = '\n';
+    turn1[159] = 257;
+
+    const live = prefix.liveOf(&hc);
+    live.gpa = a;
+    try live.tokens.appendSlice(a, &turn1);
+    try live.points.append(a, hy4_kv.Point{ .pos = 128, .slot = 0, .take = 1 });
+    live.has_tools = false;
+    live.kv = .engine_default;
+    live.vision_key = 0;
+    live.media_start = null;
+    live.epoch = 1;
+    live.version = 2;
+
+    const seat_req = try a.create(hy4_model.Request);
+    defer a.destroy(seat_req);
+    seat_req.* = .{
+        .pos = turn1.len,
+        .epoch = 1,
+        .version = 2,
+        .kv = .engine_default,
+    };
+
+    // Turn 2 un-respelled media prompt (158 pre-image tokens with `merged` at 40 + 4 image tokens + 'z').
+    var turn2_raw: [163]u32 = undefined;
+    @memcpy(turn2_raw[0..40], turn1[0..40]);
+    turn2_raw[40] = merged;
+    @memcpy(turn2_raw[41..158], turn1[43..160]);
+    turn2_raw[158] = img_tok;
+    turn2_raw[159] = img_tok;
+    turn2_raw[160] = img_tok;
+    turn2_raw[161] = img_tok;
+    turn2_raw[162] = 'z';
+    const raw_chain = [_]pc.MediaSpan{.{ .start = 158, .len = 4, .key = k_img1 }};
+
+    // Before respelling (#640): Live.serves misses completely (reach == 0 -> seat eviction).
+    const raw_cap = pc.mediaShareLimit(live.vision_key, if (live.media_start) |m| @as(usize, m) else null, k_img1, 158, &raw_chain).?;
+    try testing.expectEqual(@as(?prefix.Live.Serve, null), live.serves(seat_req, .engine_default, &turn2_raw, false, raw_cap));
+
+    // Respell Turn 2 against `hc` (discovers Turn 1 via `prefix_arch.liveRecord(&hc.arch, 0)`).
+    const res = (try hc.respelledPromptWithMedia(
+        a,
+        &turn2_raw,
+        false,
+        .engine_default,
+        .{ .vision_key = k_img1, .media_start = 158, .chain = &raw_chain },
+        sp,
+    )) orelse return error.TestExpectedRespell;
+    defer res.deinit(a);
+
+    try testing.expectEqual(@as(usize, 165), res.tokens.len);
+    try testing.expectEqual(@as(?usize, 160), res.media_start);
+    const next_chain = res.media_chain orelse return error.TestExpectedMediaChain;
+    try testing.expectEqual(@as(usize, 1), next_chain.len);
+    try testing.expectEqual(pc.MediaSpan{ .start = 160, .len = 4, .key = k_img1 }, next_chain[0]);
+
+    // After respelling: Live.serves hits in-place at pos == 160 > 0 (no seat flush / eviction).
+    const respelled_cap = pc.mediaShareLimit(live.vision_key, if (live.media_start) |m| @as(usize, m) else null, k_img1, res.media_start, next_chain).?;
+    try testing.expectEqual(@as(usize, 160), respelled_cap);
+    const served = live.serves(seat_req, .engine_default, res.tokens, false, respelled_cap) orelse return error.TestExpectedLiveHit;
+    try testing.expectEqual(@as(usize, 160), served.pos);
+    try testing.expectEqual(@as(?*const hy4_kv.Point, null), served.point);
+}

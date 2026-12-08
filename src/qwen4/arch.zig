@@ -203,19 +203,22 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
     for ([_]struct { []const u8, u64 }{
-        .{ "layers", config.num_hidden_layers },                                              .{ "hidden", config.hidden_size },
-        .{ "heads", config.num_attention_heads },                                             .{ "vocab", config.vocab_size },
-        .{ "experts", config.num_experts },                                                   .{ "expert width", config.moe_intermediate_size },
-        .{ "indexer budget", config.indexer_budget },                                         .{ "indexer head dim", config.indexer_head_dim },
-        .{ "kda sigmoid gate", @intFromBool(config.kda_sigmoid_out_gate) },                   .{ "ple layer", @as(u32, @bitCast(config.ple_layer_idx)) },
-        .{ "expert layout", @backingInt(config.expert_layout) },                              .{ "codebook", @backingInt(config.expert_quant_codebook) },
-        .{ "window", @backingInt(config.expert_quant_window) },                               .{ "table", config.expert_quant_table orelse 0xff },
-        .{ "rate", config.expert_quant_rate.n },                                              .{ "rates lo", @truncate(config.expert_quant_rates orelse 0) },
-        .{ "rates hi", @truncate((config.expert_quant_rates orelse 0) >> 64) },               .{ "tile order", @backingInt(config.expert_tile_order) },
-        .{ "quant bits", config.quant_bits },                                                 .{ "quant group", config.quant_group_size },
-        .{ "trunk codebook", if (config.trunk_quant) |t| @backingInt(t.codebook) else 0xff }, .{ "mtp codebook", if (config.mtp_expert_quant) |m| @backingInt(m.codebook) else 0xff },
-        .{ "mtp window", if (config.mtp_expert_quant) |m| @backingInt(m.window) else 0xff },  .{ "mtp table", if (config.mtp_expert_quant) |m| m.table orelse 0xff else 0xff },
-        .{ "mtp rate", if (config.mtp_expert_quant) |m| m.rate.n else 0 },                    .{ "mtp tile order", if (config.mtp_expert_quant) |m| @backingInt(m.tile_order) else 0xff },
+        .{ "layers", config.num_hidden_layers },                                             .{ "hidden", config.hidden_size },
+        .{ "heads", config.num_attention_heads },                                            .{ "vocab", config.vocab_size },
+        .{ "experts", config.num_experts },                                                  .{ "expert width", config.moe_intermediate_size },
+        .{ "indexer budget", config.indexer_budget },                                        .{ "indexer head dim", config.indexer_head_dim },
+        .{ "kda sigmoid gate", @intFromBool(config.kda_sigmoid_out_gate) },                  .{ "ple layer", @as(u32, @bitCast(config.ple_layer_idx)) },
+        .{ "expert layout", @backingInt(config.expert_layout) },                             .{ "codebook", @backingInt(config.expert_quant_codebook) },
+        .{ "window", @backingInt(config.expert_quant_window) },                              .{ "table", config.expert_quant_table orelse 0xff },
+        .{ "rate", config.expert_quant_rate.n },                                             .{ "rates lo", @truncate(config.expert_quant_rates orelse 0) },
+        .{ "rates hi", @truncate((config.expert_quant_rates orelse 0) >> 64) },              .{ "tile order", @backingInt(config.expert_tile_order) },
+        .{ "expert rate groups", config.expert_rate_groups },                                .{ "quant bits", config.quant_bits },
+        .{ "quant group", config.quant_group_size },                                         .{ "quant mode", @backingInt(config.quant_mode) },
+        .{ "quant overrides", config.quant_overrides_hash },                                 .{ "trunk codebook", if (config.trunk_quant) |t| @backingInt(t.codebook) else 0xff },
+        .{ "trunk window", if (config.trunk_quant) |t| @backingInt(t.window) else 0xff },    .{ "trunk table", if (config.trunk_quant) |t| t.table orelse 0xff else 0xff },
+        .{ "trunk rate", if (config.trunk_quant_rate) |r| r.n else 0 },                      .{ "mtp codebook", if (config.mtp_expert_quant) |m| @backingInt(m.codebook) else 0xff },
+        .{ "mtp window", if (config.mtp_expert_quant) |m| @backingInt(m.window) else 0xff }, .{ "mtp table", if (config.mtp_expert_quant) |m| m.table orelse 0xff else 0xff },
+        .{ "mtp rate", if (config.mtp_expert_quant) |m| m.rate.n else 0 },                   .{ "mtp tile order", if (config.mtp_expert_quant) |m| @backingInt(m.tile_order) else 0xff },
     }) |f| d.addInt(f[0], f[1]);
     // The loop as the launch asked for it + probed/loaded adapter identity: `stampLoopAvailability` stamps the
     // manifest digest, `delta_rms_match`, `w_dtype`, and `core_start..core_end` before `beginPipelinesAsync`
@@ -602,6 +605,66 @@ test "qwen4 coolerPipelineScope hashes both 64-bit halves of expert_quant_rates"
     try std.testing.expect(!std.mem.eql(u8, &s0, &s1));
     try std.testing.expect(!std.mem.eql(u8, &s0, &s2));
     try std.testing.expect(!std.mem.eql(u8, &s1, &s2));
+}
+
+test "qwen4 coolerPipelineScope distinguishes EXL3 (.mcg/.mul1), STQ, windows, and affine vs STQ trunk" {
+    const t = std.testing;
+    const base: Config = .{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 48,
+        .hidden_size = 2560,
+        .num_experts = 512,
+        .moe_intermediate_size = 640,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .mcg,
+        .expert_quant_window = .w15,
+        .expert_quant_rate = .{ .n = 32 },
+        .quant_bits = 8,
+        .quant_group_size = 64,
+        .trunk_quant = null,
+    };
+    const s_mcg_w15 = coolerPipelineScope(&base);
+
+    var mcg_w16 = base;
+    mcg_w16.expert_quant_window = .w16;
+    const s_mcg_w16 = coolerPipelineScope(&mcg_w16);
+
+    var mcg_w12 = base;
+    mcg_w12.expert_quant_window = .w12;
+    const s_mcg_w12 = coolerPipelineScope(&mcg_w12);
+
+    var mul1_w15 = base;
+    mul1_w15.expert_quant_codebook = .mul1;
+    const s_mul1_w15 = coolerPipelineScope(&mul1_w15);
+
+    var spec1_aff = base;
+    spec1_aff.expert_quant_codebook = .spec1;
+    spec1_aff.expert_quant_table = 0;
+    const s_spec1_aff = coolerPipelineScope(&spec1_aff);
+
+    var spec1_stq_trunk = spec1_aff;
+    spec1_stq_trunk.trunk_quant = .{ .codebook = .spec1, .window = .w15, .table = 0 };
+    spec1_stq_trunk.trunk_quant_rate = .{ .n = 96 };
+    const s_spec1_stq = coolerPipelineScope(&spec1_stq_trunk);
+
+    var spec1_stq_w16 = spec1_stq_trunk;
+    spec1_stq_w16.trunk_quant = .{ .codebook = .spec1, .window = .w16, .table = 1 };
+    const s_spec1_stq_w16 = coolerPipelineScope(&spec1_stq_w16);
+
+    var mcg_mixed_gs = base;
+    mcg_mixed_gs.quant_overrides_hash = 0x1234_5678_9abc_def0;
+    const s_mcg_mixed_gs = coolerPipelineScope(&mcg_mixed_gs);
+
+    var mcg_rg2 = base;
+    mcg_rg2.expert_rate_groups = 2;
+    const s_mcg_rg2 = coolerPipelineScope(&mcg_rg2);
+
+    const scopes = [_][16]u8{ s_mcg_w15, s_mcg_w16, s_mcg_w12, s_mul1_w15, s_spec1_aff, s_spec1_stq, s_spec1_stq_w16, s_mcg_mixed_gs, s_mcg_rg2 };
+    for (scopes, 0..) |a, i| {
+        for (scopes[i + 1 ..]) |b| {
+            try t.expect(!std.mem.eql(u8, &a, &b));
+        }
+    }
 }
 
 test "a model stamped as qwen4 is dispatched to qwen4" {
