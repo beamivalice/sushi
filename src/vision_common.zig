@@ -283,6 +283,77 @@ pub fn resizeRgbBicubicNormalizedChw(
     return resizeRgbNormalizedChw(allocator, dst, rgb, source_h, source_w, target_h, target_w, .bicubic);
 }
 
+/// Vectorized conversion of `n` interleaved RGB `u8` pixels (`n * 3` bytes)
+/// into three separate channel `f32` spans (`dst_r`, `dst_g`, `dst_b`, each of
+/// length `n`): `(u8 / 255.0 - mean[c]) / std_dev[c]` via `@Vector(8, f32)` FMA.
+pub fn normalizeRgbU8Planes(
+    dst_r: []align(1) f32,
+    dst_g: []align(1) f32,
+    dst_b: []align(1) f32,
+    rgb: []const u8,
+    mean: [3]f32,
+    std_dev: [3]f32,
+) void {
+    const n = dst_r.len;
+    std.debug.assert(dst_g.len == n and dst_b.len == n);
+    std.debug.assert(rgb.len == n * 3);
+
+    const inv_r: f32 = @floatCast(1.0 / (255.0 * @as(f64, std_dev[0])));
+    const inv_g: f32 = @floatCast(1.0 / (255.0 * @as(f64, std_dev[1])));
+    const inv_b: f32 = @floatCast(1.0 / (255.0 * @as(f64, std_dev[2])));
+    const bias_r: f32 = -mean[0] / std_dev[0];
+    const bias_g: f32 = -mean[1] / std_dev[1];
+    const bias_b: f32 = -mean[2] / std_dev[2];
+
+    const V8f = @Vector(8, f32);
+    const V8u8 = @Vector(8, u8);
+    const V24u8 = @Vector(24, u8);
+    const inv_r_v: V8f = @splat(inv_r);
+    const inv_g_v: V8f = @splat(inv_g);
+    const inv_b_v: V8f = @splat(inv_b);
+    const bias_r_v: V8f = @splat(bias_r);
+    const bias_g_v: V8f = @splat(bias_g);
+    const bias_b_v: V8f = @splat(bias_b);
+
+    var p: usize = 0;
+    while (p + 8 <= n) : (p += 8) {
+        const chunk: V24u8 = rgb[p * 3 ..][0..24].*;
+        const r_u8: V8u8 = @shuffle(u8, chunk, undefined, [8]i32{ 0, 3, 6, 9, 12, 15, 18, 21 });
+        const g_u8: V8u8 = @shuffle(u8, chunk, undefined, [8]i32{ 1, 4, 7, 10, 13, 16, 19, 22 });
+        const b_u8: V8u8 = @shuffle(u8, chunk, undefined, [8]i32{ 2, 5, 8, 11, 14, 17, 20, 23 });
+        dst_r[p..][0..8].* = @mulAdd(V8f, @floatFromInt(r_u8), inv_r_v, bias_r_v);
+        dst_g[p..][0..8].* = @mulAdd(V8f, @floatFromInt(g_u8), inv_g_v, bias_g_v);
+        dst_b[p..][0..8].* = @mulAdd(V8f, @floatFromInt(b_u8), inv_b_v, bias_b_v);
+    }
+    while (p < n) : (p += 1) {
+        const base = p * 3;
+        dst_r[p] = @mulAdd(f32, @floatFromInt(rgb[base]), inv_r, bias_r);
+        dst_g[p] = @mulAdd(f32, @floatFromInt(rgb[base + 1]), inv_g, bias_g);
+        dst_b[p] = @mulAdd(f32, @floatFromInt(rgb[base + 2]), inv_b, bias_b);
+    }
+}
+
+/// Vectorized conversion of interleaved RGB `u8` (`plane * 3` bytes) to planar
+/// CHW `f32` (`[3, plane]`): `(u8 / 255.0 - mean[c]) / std_dev[c]`.
+pub fn normalizeRgbU8ToChw(
+    dst: []f32,
+    rgb: []const u8,
+    mean: [3]f32,
+    std_dev: [3]f32,
+) void {
+    std.debug.assert(rgb.len % 3 == 0);
+    std.debug.assert(dst.len == rgb.len);
+    const plane = rgb.len / 3;
+    normalizeRgbU8Planes(
+        dst[0..plane],
+        dst[plane .. 2 * plane],
+        dst[2 * plane .. 3 * plane],
+        rgb,
+        mean,
+        std_dev,
+    );
+}
+
 /// Pillow-compatible resize of interleaved RGB, followed by float32 CHW
 /// normalization (mean/std 0.5 — both processors use it). Each separable pass
 /// is quantized to uint8, matching the reference's `PIL.Image.resize` boundary.
@@ -304,9 +375,7 @@ pub fn resizeRgbNormalizedChw(
         return error.InvalidImageBuffer;
     const resized = try resizeRgbU8(allocator, rgb, source_h, source_w, target_h, target_w, filter);
     defer allocator.free(resized);
-    for (0..target_plane) |p| {
-        inline for (0..3) |channel| dst[channel * target_plane + p] = normalizeQwenPixel(resized[p * 3 + channel]);
-    }
+    normalizeRgbU8ToChw(dst, resized, .{ 0.5, 0.5, 0.5 }, .{ 0.5, 0.5, 0.5 });
 }
 
 /// Pillow's `Image.resize` of interleaved RGB, uint8 in and out (the caller frees): a horizontal
@@ -619,6 +688,58 @@ test "qwen bicubic RGB preprocessing preserves colors and interpolates" {
     try std.testing.expectApproxEqAbs(pillow_center, upsampled[center], 1e-6);
     try std.testing.expectApproxEqAbs(pillow_center, upsampled[9 + center], 1e-6);
     try std.testing.expectApproxEqAbs(pillow_center, upsampled[18 + center], 1e-6);
+}
+
+test "normalizeRgbU8ToChw vectorized parity across pixel counts, extreme bytes, and asymmetric stats" {
+    const a = std.testing.allocator;
+    const counts = [_]usize{ 0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 100 };
+    const extremes = [_]u8{ 0, 1, 127, 128, 254, 255 };
+    const Stat = struct { mean: [3]f32, std_dev: [3]f32 };
+    const stats = [_]Stat{
+        .{ .mean = .{ 0.5, 0.5, 0.5 }, .std_dev = .{ 0.5, 0.5, 0.5 } },
+        .{ .mean = .{ 0.48145466, 0.4578275, 0.40821073 }, .std_dev = .{ 0.26862954, 0.26130258, 0.27577711 } },
+        .{ .mean = .{ 0.485, 0.456, 0.406 }, .std_dev = .{ 0.229, 0.224, 0.225 } },
+        .{ .mean = .{ 0.1, 0.5, 0.9 }, .std_dev = .{ 0.2, 0.5, 0.8 } },
+    };
+
+    for (counts) |n| {
+        const rgb = try a.alloc(u8, n * 3);
+        defer a.free(rgb);
+        for (0..n) |p| {
+            inline for (0..3) |c| {
+                rgb[p * 3 + c] = if (p < extremes.len)
+                    extremes[(p + c * 2) % extremes.len]
+                else
+                    @truncate((p * 37 + c * 89 + 13) % 256);
+            }
+        }
+        const got = try a.alloc(f32, n * 3);
+        defer a.free(got);
+        const unaligned_bytes = try a.alloc(u8, n * 3 * @sizeOf(f32) + 1);
+        defer a.free(unaligned_bytes);
+        const unaligned_f = @as([*]align(1) f32, @ptrCast(unaligned_bytes.ptr + 1))[0 .. n * 3];
+
+        for (stats) |st| {
+            @memset(got, std.math.nan(f32));
+            normalizeRgbU8ToChw(got, rgb, st.mean, st.std_dev);
+            normalizeRgbU8Planes(
+                unaligned_f[0..n],
+                unaligned_f[n .. 2 * n],
+                unaligned_f[2 * n .. 3 * n],
+                rgb,
+                st.mean,
+                st.std_dev,
+            );
+            for (0..n) |p| {
+                inline for (0..3) |c| {
+                    const want = (@as(f32, @floatFromInt(rgb[p * 3 + c])) / 255.0 - st.mean[c]) / st.std_dev[c];
+                    const idx = c * n + p;
+                    try std.testing.expectApproxEqAbs(want, got[idx], 1e-6);
+                    try std.testing.expectEqual(got[idx], unaligned_f[idx]);
+                }
+            }
+        }
+    }
 }
 
 test "resampleWeightMatrix reproduces torch's antialiased bilinear on one axis" {

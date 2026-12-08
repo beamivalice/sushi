@@ -481,11 +481,7 @@ pub fn normalizeClipChw(dst: []f32, rgb: []const u8, h: u32, w: u32) void {
     const plane: usize = @as(usize, h) * w;
     std.debug.assert(rgb.len == plane * 3);
     std.debug.assert(dst.len == plane * 3);
-    for (0..plane) |p| {
-        inline for (0..3) |c| {
-            dst[c * plane + p] = (@as(f32, @floatFromInt(rgb[p * 3 + c])) / 255.0 - clip_mean[c]) / clip_std[c];
-        }
-    }
+    vision_common.normalizeRgbU8ToChw(dst, rgb, clip_mean, clip_std);
 }
 
 const PaddedRgb = struct {
@@ -1450,4 +1446,34 @@ test "step5 media: maxPatchesFor preserves local crops when max_image_size <= im
         try testing.expectEqual(plannedImageRows(vp, im), rows);
         try testing.expect(rows <= maxImageRows(vp));
     };
+}
+
+test "step5 media: normalizeClipChw vectorized parity across tail sizes and extreme RGB values" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const counts = [_]u32{ 0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 100 };
+    const extremes = [_]u8{ 0, 1, 127, 128, 254, 255 };
+
+    for (counts) |n| {
+        const plane: usize = n;
+        const rgb = try a.alloc(u8, plane * 3);
+        defer a.free(rgb);
+        for (0..plane) |p| {
+            inline for (0..3) |c| {
+                rgb[p * 3 + c] = if (p < extremes.len)
+                    extremes[(p + c * 2) % extremes.len]
+                else
+                    @truncate((p * 53 + c * 97 + 7) % 256);
+            }
+        }
+        const got = try a.alloc(f32, plane * 3);
+        defer a.free(got);
+        normalizeClipChw(got, rgb, 1, n);
+        for (0..plane) |p| {
+            inline for (0..3) |c| {
+                const want = (@as(f32, @floatFromInt(rgb[p * 3 + c])) / 255.0 - clip_mean[c]) / clip_std[c];
+                try testing.expectApproxEqAbs(want, got[c * plane + p], 1e-6);
+            }
+        }
+    }
 }

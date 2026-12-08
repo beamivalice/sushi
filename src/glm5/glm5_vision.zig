@@ -66,17 +66,33 @@ pub fn resizeNormalizedChw(a: std.mem.Allocator, dst: []f32, rgb: []const u8, sh
     if (aligned_frames * sh * sw >= @as(u64, temporal) * factor * factor * min_tokens) scale = @min(1, scale);
     const ch: u32 = @intFromFloat(@max(1, @min(@as(f64, @floatFromInt(dh)), @floor(@as(f64, @floatFromInt(sh)) * scale))));
     const cw: u32 = @intFromFloat(@max(1, @min(@as(f64, @floatFromInt(dw)), @floor(@as(f64, @floatFromInt(sw)) * scale))));
-    const content = try a.alloc(f32, @as(usize, ch) * cw * 3);
-    defer a.free(content);
-    try common.resizeRgbBicubicNormalizedChw(a, content, rgb, sh, sw, ch, cw);
+    const resized = try common.resizeRgbU8(a, rgb, sh, sw, ch, cw, .bicubic);
+    defer a.free(resized);
     const plane = @as(usize, dh) * dw;
-    for (0..3) |c| {
-        @memset(dst[c * plane ..][0..plane], -MEAN[c] / STD[c]);
-        for (0..ch) |y| for (0..cw) |x| {
-            // The reused resampler produces 2*(pixel/255)-1; undo its normalization.
-            const pixel = (content[c * @as(usize, ch) * cw + y * cw + x] + 1) * 0.5;
-            dst[c * plane + y * dw + x] = (pixel - MEAN[c]) / STD[c];
-        };
+    if (ch == dh and cw == dw) {
+        common.normalizeRgbU8ToChw(dst, resized, MEAN, STD);
+        return;
+    }
+    const pad_val = [3]f32{ -MEAN[0] / STD[0], -MEAN[1] / STD[1], -MEAN[2] / STD[2] };
+    const src_stride = @as(usize, cw) * 3;
+    for (0..ch) |y| {
+        const row_off = y * dw;
+        common.normalizeRgbU8Planes(
+            dst[row_off..][0..cw],
+            dst[plane + row_off ..][0..cw],
+            dst[2 * plane + row_off ..][0..cw],
+            resized[y * src_stride ..][0..src_stride],
+            MEAN,
+            STD,
+        );
+        if (cw < dw) {
+            inline for (0..3) |c| @memset(dst[c * plane + row_off + cw ..][0 .. dw - cw], pad_val[c]);
+        }
+    }
+    if (ch < dh) {
+        const tail_off = @as(usize, ch) * dw;
+        const tail_len = @as(usize, dh - ch) * dw;
+        inline for (0..3) |c| @memset(dst[c * plane + tail_off ..][0..tail_len], pad_val[c]);
     }
 }
 
@@ -455,4 +471,47 @@ test "GLM vision smartResize and resizeNormalizedChw use aligned_frames for unal
     // Bottom-right corner is padding (black -> -MEAN[c]/STD[c]), not upscaled white content.
     const pad_idx: usize = (rs.h - 1) * rs.w + (rs.w - 1);
     for (0..3) |c| try std.testing.expectApproxEqAbs(-MEAN[c] / STD[c], chw1[c * @as(usize, rs.h) * rs.w + pad_idx], 1e-6);
+}
+
+test "GLM vision resizeNormalizedChw matches scalar CLIP reference on padded and unpadded canvases" {
+    const a = std.testing.allocator;
+    const extremes = [_]u8{ 0, 1, 127, 128, 254, 255 };
+    const Case = struct { sh: u32, sw: u32, dh: u32, dw: u32 };
+    const cases = [_]Case{
+        // Unpadded fast path (ch == dh and cw == dw), including non-multiple-of-8 width.
+        .{ .sh = 16, .sw = 17, .dh = 16, .dw = 17 },
+        .{ .sh = 32, .sw = 32, .dh = 32, .dw = 32 },
+        // Padded on right only, bottom only, and both (non-multiple-of-8 content widths).
+        .{ .sh = 24, .sw = 17, .dh = 24, .dw = 24 },
+        .{ .sh = 19, .sw = 32, .dh = 24, .dw = 32 },
+        .{ .sh = 15, .sw = 31, .dh = 24, .dw = 40 },
+    };
+    for (cases) |tc| {
+        const src_len = @as(usize, tc.sh) * tc.sw * 3;
+        const rgb = try a.alloc(u8, src_len);
+        defer a.free(rgb);
+        for (rgb, 0..) |*b, i| {
+            b.* = if (i < extremes.len * 3) extremes[i % extremes.len] else @truncate((i * 41 + 19) % 256);
+        }
+        const plane = @as(usize, tc.dh) * tc.dw;
+        const got = try a.alloc(f32, plane * 3);
+        defer a.free(got);
+        // min_tokens = 1 so scale <= 1 keeps (ch, cw) == (sh, sw) when sh <= dh and sw <= dw.
+        try resizeNormalizedChw(a, got, rgb, tc.sh, tc.sw, tc.dh, tc.dw, 2, 2, 8, 1);
+
+        const resized = try common.resizeRgbU8(a, rgb, tc.sh, tc.sw, tc.sh, tc.sw, .bicubic);
+        defer a.free(resized);
+        for (0..3) |c| {
+            const pad_v = -MEAN[c] / STD[c];
+            for (0..tc.dh) |y| {
+                for (0..tc.dw) |x| {
+                    const want = if (y < tc.sh and x < tc.sw)
+                        (@as(f32, @floatFromInt(resized[(y * tc.sw + x) * 3 + c])) / 255.0 - MEAN[c]) / STD[c]
+                    else
+                        pad_v;
+                    try std.testing.expectApproxEqAbs(want, got[c * plane + y * tc.dw + x], 1e-6);
+                }
+            }
+        }
+    }
 }
