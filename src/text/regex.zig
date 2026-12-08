@@ -18,6 +18,10 @@
 //! The compiled form is a Thompson NFA. Matching is performed via simultaneous-states
 //! simulation (no backtracking) so `step()` is O(states × bytes) per byte.
 //!
+//! Storage is flat: every state's outgoing edges live in one contiguous `Nfa.edges`
+//! array addressed by `Nfa.edge_start` run offsets, and the per-state `accept` flags sit
+//! in a parallel array, so a transition walks flat memory instead of chasing a slice per state.
+//!
 //! Lifetime: the NFA borrows the arena passed to `compile`. Free the arena to free the NFA.
 
 const std = @import("std");
@@ -89,13 +93,6 @@ const ByteClass = struct {
     }
 };
 
-const State = struct {
-    /// Outgoing transitions. Index 0 is "primary"; additional indices are alternatives.
-    out: []Edge,
-    /// True if this state is an accepting state.
-    accept: bool,
-};
-
 const Edge = struct {
     transition: Transition,
     /// Target state index.
@@ -136,12 +133,28 @@ fn evalAssert(kind: AssertKind, prev: ?u8, next: ?u8) bool {
 }
 
 pub const Nfa = struct {
-    states: []State,
+    /// Run offsets into `edges`: state `s` owns `edges[edge_start[s]..edge_start[s + 1]]`,
+    /// in compile order. Length is `stateCount() + 1`, so the last entry is `edges.len`.
+    edge_start: []StateIndex,
+    /// Every outgoing edge of every state, contiguous and grouped by source state.
+    edges: []Edge,
+    /// Per-state accepting flag; `accept.len == stateCount()`.
+    accept: []bool,
     classes: []ByteClass,
     start: StateIndex,
 
+    /// Number of NFA states.
+    pub fn stateCount(self: *const Nfa) usize {
+        return self.accept.len;
+    }
+
+    /// A state's outgoing transitions; empty for a zero-edge state (the accept of a literal).
+    fn outEdges(self: *const Nfa, state: usize) []const Edge {
+        return self.edges[self.edge_start[state]..self.edge_start[state + 1]];
+    }
+
     /// Populate `out` with the initial state set using caller-provided `worklist`
-    /// (`worklist.len >= self.states.len`). Boundary assertions are deferred until
+    /// (`worklist.len >= self.stateCount()`). Boundary assertions are deferred until
     /// `stepInto` (when the next byte is known) or `isAccepting` (at end-of-input).
     /// Zero allocations.
     pub fn startStatesInto(self: *const Nfa, out: *StateSet, worklist: []StateIndex) void {
@@ -152,15 +165,15 @@ pub const Nfa = struct {
 
     /// Initial state set.
     pub fn startStates(self: *const Nfa, arena: std.mem.Allocator) Error!StateSet {
-        var ss: StateSet = try .initEmpty(arena, self.states.len);
+        var ss: StateSet = try .initEmpty(arena, self.stateCount());
         errdefer ss.deinit(arena);
         var stack_wl: [512]StateIndex = undefined;
-        const heap_wl: ?[]StateIndex = if (self.states.len > stack_wl.len)
-            try arena.alloc(StateIndex, self.states.len)
+        const heap_wl: ?[]StateIndex = if (self.stateCount() > stack_wl.len)
+            try arena.alloc(StateIndex, self.stateCount())
         else
             null;
         defer if (heap_wl) |wl| arena.free(wl);
-        const wl: []StateIndex = heap_wl orelse stack_wl[0..self.states.len];
+        const wl: []StateIndex = heap_wl orelse stack_wl[0..self.stateCount()];
         self.startStatesInto(&ss, wl);
         return ss;
     }
@@ -168,7 +181,7 @@ pub const Nfa = struct {
     fn hasAccept(self: *const Nfa, states: *const StateSet) bool {
         var it = states.iterator();
         while (it.next()) |s| {
-            if (self.states[s].accept) return true;
+            if (self.accept[s]) return true;
         }
         return false;
     }
@@ -177,13 +190,13 @@ pub const Nfa = struct {
     /// (`(states.prev_byte, null)`) via epsilon and satisfied zero-width assertions.
     /// Zero heap allocations.
     pub fn isAccepting(self: *const Nfa, states: *const StateSet) bool {
-        std.debug.assert(self.states.len <= max_states);
+        std.debug.assert(self.stateCount() <= max_states);
         var visited: StackBitSet = .{};
         var worklist: [max_states]u16 = undefined;
         var sp: usize = 0;
         var it = states.iterator();
         while (it.next()) |s_idx| {
-            if (self.states[s_idx].accept) return true;
+            if (self.accept[s_idx]) return true;
             if (!visited.isSet(s_idx)) {
                 visited.set(s_idx);
                 worklist[sp] = @intCast(s_idx);
@@ -193,14 +206,14 @@ pub const Nfa = struct {
         while (sp > 0) {
             sp -= 1;
             const state = worklist[sp];
-            for (self.states[state].out) |edge| {
+            for (self.outEdges(state)) |edge| {
                 const follow = switch (edge.transition) {
                     .epsilon => true,
                     .assert => |kind| evalAssert(kind, states.prev_byte, null),
                     .byte, .class => false,
                 };
                 if (follow and !visited.isSet(edge.target)) {
-                    if (self.states[edge.target].accept) return true;
+                    if (self.accept[edge.target]) return true;
                     visited.set(edge.target);
                     worklist[sp] = @intCast(edge.target);
                     sp += 1;
@@ -211,7 +224,7 @@ pub const Nfa = struct {
     }
 
     /// Step `current` by one input byte into pre-allocated `next` using caller-provided
-    /// `worklist` (`worklist.len >= self.states.len`). Evaluates all zero-width assertions
+    /// `worklist` (`worklist.len >= self.stateCount()`). Evaluates all zero-width assertions
     /// at the exact `(current.prev_byte, byte)` boundary before consuming `byte`.
     /// Zero heap allocations.
     pub fn stepInto(
@@ -221,7 +234,7 @@ pub const Nfa = struct {
         next: *StateSet,
         worklist: []StateIndex,
     ) void {
-        std.debug.assert(self.states.len <= max_states);
+        std.debug.assert(self.stateCount() <= max_states);
         next.clear();
         next.prev_byte = byte;
         var visited: StackBitSet = .{};
@@ -237,7 +250,7 @@ pub const Nfa = struct {
         while (sp > 0) {
             sp -= 1;
             const state = worklist[sp];
-            for (self.states[state].out) |edge| {
+            for (self.outEdges(state)) |edge| {
                 switch (edge.transition) {
                     .epsilon => if (!visited.isSet(edge.target)) {
                         visited.set(edge.target);
@@ -267,7 +280,7 @@ pub const Nfa = struct {
         next.clear();
         var it = current.iterator();
         while (it.next()) |s_idx| {
-            for (self.states[s_idx].out) |edge| {
+            for (self.outEdges(s_idx)) |edge| {
                 const matched = switch (edge.transition) {
                     .byte => |b| b == byte,
                     .class => |cls_idx| self.classes[cls_idx].contains(byte),
@@ -281,15 +294,15 @@ pub const Nfa = struct {
     /// Step the state set by one input byte. Returns a new (allocated) state set.
     /// Caller frees with `set.deinit(arena)`.
     pub fn step(self: *const Nfa, current: *const StateSet, byte: u8, arena: std.mem.Allocator) Error!StateSet {
-        var next: StateSet = try .initEmpty(arena, self.states.len);
+        var next: StateSet = try .initEmpty(arena, self.stateCount());
         errdefer next.deinit(arena);
         var stack_wl: [512]StateIndex = undefined;
-        const heap_wl: ?[]StateIndex = if (self.states.len > stack_wl.len)
-            try arena.alloc(StateIndex, self.states.len)
+        const heap_wl: ?[]StateIndex = if (self.stateCount() > stack_wl.len)
+            try arena.alloc(StateIndex, self.stateCount())
         else
             null;
         defer if (heap_wl) |wl| arena.free(wl);
-        const wl: []StateIndex = heap_wl orelse stack_wl[0..self.states.len];
+        const wl: []StateIndex = heap_wl orelse stack_wl[0..self.stateCount()];
         self.stepInto(current, byte, &next, wl);
         return next;
     }
@@ -297,7 +310,7 @@ pub const Nfa = struct {
 
 /// Iterative epsilon + assertion closure at a known `(prev, next)` byte boundary using
 /// a bounded caller-supplied worklist (no recursion, no allocation). Every state index
-/// transitions from unset to set at most once, so `worklist.len >= nfa.states.len`
+/// transitions from unset to set at most once, so `worklist.len >= nfa.stateCount()`
 /// can never overflow.
 fn addClosureAt(
     nfa: *const Nfa,
@@ -315,7 +328,7 @@ fn addClosureAt(
     while (sp > 0) {
         sp -= 1;
         const state = worklist[sp];
-        for (nfa.states[state].out) |edge| {
+        for (nfa.outEdges(state)) |edge| {
             const follow = switch (edge.transition) {
                 .epsilon => true,
                 .assert => |kind| evalAssert(kind, prev, next),
@@ -379,22 +392,33 @@ const Frag = struct {
 
 const Builder = struct {
     arena: std.mem.Allocator,
-    states: std.ArrayListUnmanaged(State) = .empty,
+    /// Compile-time adjacency lists: one arena slice of outgoing edges per state.
+    /// `finish` packs them into the flat CSR `Nfa` the matcher reads.
+    out: std.ArrayListUnmanaged([]Edge) = .empty,
     classes: std.ArrayListUnmanaged(ByteClass) = .empty,
     state_limit: usize = max_states,
 
+    fn deinit(self: *Builder) void {
+        for (self.out.items) |out| {
+            if (out.len > 0) self.arena.free(out);
+        }
+        self.out.deinit(self.arena);
+        self.classes.deinit(self.arena);
+    }
+
     fn newState(self: *Builder) Error!StateIndex {
-        if (self.states.items.len >= self.state_limit) return error.InvalidPattern;
-        try self.states.append(self.arena, .{ .out = &.{}, .accept = false });
-        return @intCast(self.states.items.len - 1);
+        if (self.out.items.len >= self.state_limit) return error.InvalidPattern;
+        try self.out.append(self.arena, &.{});
+        return @intCast(self.out.items.len - 1);
     }
 
     fn addEdge(self: *Builder, from: StateIndex, t: Transition, to: StateIndex) Error!void {
-        const old = self.states.items[from].out;
+        const old = self.out.items[from];
         var new = try self.arena.alloc(Edge, old.len + 1);
         @memcpy(new[0..old.len], old);
         new[old.len] = .{ .transition = t, .target = to };
-        self.states.items[from].out = new;
+        if (old.len > 0) self.arena.free(old);
+        self.out.items[from] = new;
     }
 
     fn lit(self: *Builder, b: u8) Error!Frag {
@@ -466,6 +490,46 @@ const Builder = struct {
         const s1 = try self.newState();
         try self.addEdge(s0, .{ .assert = kind }, s1);
         return .{ .start = s0, .accept = s1 };
+    }
+
+    /// Pack the adjacency lists into the flat NFA: every state's edges copied in order into
+    /// one contiguous array, `edge_start` marking each state's run, `accept` a flat flag row.
+    fn finish(self: *Builder, frag: Frag) Error!*const Nfa {
+        const state_count = self.out.items.len;
+        std.debug.assert(state_count > 0);
+        std.debug.assert(frag.start < state_count);
+        std.debug.assert(frag.accept < state_count);
+        var total: usize = 0;
+        for (self.out.items) |out| total += out.len;
+        std.debug.assert(total <= std.math.maxInt(StateIndex));
+
+        const edges = try self.arena.alloc(Edge, total);
+        errdefer self.arena.free(edges);
+        const edge_start = try self.arena.alloc(StateIndex, state_count + 1);
+        errdefer self.arena.free(edge_start);
+        var w: usize = 0;
+        for (self.out.items, 0..) |out, s| {
+            @memcpy(edges[w .. w + out.len], out);
+            edge_start[s] = @intCast(w);
+            w += out.len;
+        }
+        edge_start[state_count] = @intCast(w);
+
+        const accept = try self.arena.alloc(bool, state_count);
+        errdefer self.arena.free(accept);
+        @memset(accept, false);
+        accept[frag.accept] = true;
+
+        const nfa = try self.arena.create(Nfa);
+        errdefer self.arena.destroy(nfa);
+        nfa.* = .{
+            .edge_start = edge_start,
+            .edges = edges,
+            .accept = accept,
+            .classes = try self.classes.toOwnedSlice(self.arena),
+            .start = frag.start,
+        };
+        return nfa;
     }
 };
 
@@ -897,18 +961,11 @@ pub fn compileWithStateLimit(arena: std.mem.Allocator, pattern: []const u8, stat
     const cap = @min(max_states, state_limit);
     if (cap == 0) return error.InvalidPattern;
     var b: Builder = .{ .arena = arena, .state_limit = cap };
+    defer b.deinit();
     var p: Parser = .{ .src = pattern, .b = &b };
     const frag = try p.parseExpr(0);
     if (p.peek() != null) return error.InvalidPattern;
-    b.states.items[frag.accept].accept = true;
-
-    const nfa = try arena.create(Nfa);
-    nfa.* = .{
-        .states = try b.states.toOwnedSlice(arena),
-        .classes = try b.classes.toOwnedSlice(arena),
-        .start = frag.start,
-    };
-    return nfa;
+    return b.finish(frag);
 }
 
 /// Compile a regex pattern. Returns an NFA owned by `arena`.
@@ -919,18 +976,18 @@ pub fn compile(arena: std.mem.Allocator, pattern: []const u8) Error!*const Nfa {
 /// Convenience: full-match a complete string against a pattern using two pre-allocated
 /// ping-pong state buffers (O(states) memory, zero per-byte heap growth).
 pub fn match(arena: std.mem.Allocator, nfa: *const Nfa, input: []const u8) Error!bool {
-    var cur: StateSet = try .initEmpty(arena, nfa.states.len);
+    var cur: StateSet = try .initEmpty(arena, nfa.stateCount());
     defer cur.deinit(arena);
-    var next: StateSet = try .initEmpty(arena, nfa.states.len);
+    var next: StateSet = try .initEmpty(arena, nfa.stateCount());
     defer next.deinit(arena);
 
     var stack_wl: [512]StateIndex = undefined;
-    const heap_wl: ?[]StateIndex = if (nfa.states.len > stack_wl.len)
-        try arena.alloc(StateIndex, nfa.states.len)
+    const heap_wl: ?[]StateIndex = if (nfa.stateCount() > stack_wl.len)
+        try arena.alloc(StateIndex, nfa.stateCount())
     else
         null;
     defer if (heap_wl) |wl| arena.free(wl);
-    const wl: []StateIndex = heap_wl orelse stack_wl[0..nfa.states.len];
+    const wl: []StateIndex = heap_wl orelse stack_wl[0..nfa.stateCount()];
 
     nfa.startStatesInto(&cur, wl);
     if (cur.isEmpty()) return false;
@@ -946,18 +1003,18 @@ pub fn match(arena: std.mem.Allocator, nfa: *const Nfa, input: []const u8) Error
 /// evaluating anchors (`^`, `$`, `\A`, `\z`) and word boundaries (`\b`, `\B`).
 /// Uses O(states) memory and O(states * input.len) time.
 pub fn search(arena: std.mem.Allocator, nfa: *const Nfa, input: []const u8) Error!bool {
-    var cur: StateSet = try .initEmpty(arena, nfa.states.len);
+    var cur: StateSet = try .initEmpty(arena, nfa.stateCount());
     defer cur.deinit(arena);
-    var next: StateSet = try .initEmpty(arena, nfa.states.len);
+    var next: StateSet = try .initEmpty(arena, nfa.stateCount());
     defer next.deinit(arena);
 
     var stack_wl: [512]StateIndex = undefined;
-    const heap_wl: ?[]StateIndex = if (nfa.states.len > stack_wl.len)
-        try arena.alloc(StateIndex, nfa.states.len)
+    const heap_wl: ?[]StateIndex = if (nfa.stateCount() > stack_wl.len)
+        try arena.alloc(StateIndex, nfa.stateCount())
     else
         null;
     defer if (heap_wl) |wl| arena.free(wl);
-    const wl: []StateIndex = heap_wl orelse stack_wl[0..nfa.states.len];
+    const wl: []StateIndex = heap_wl orelse stack_wl[0..nfa.stateCount()];
 
     var i: usize = 0;
     while (true) {
@@ -1105,11 +1162,11 @@ test "anchors enforce start and end positions (M-03)" {
     try testing.expect(!nfa.isAccepting(&s4));
 }
 
-fn streamMatchTest(pattern: []const u8, input: []const u8) !bool {
+/// Streaming `startStates`/`step`/`isAccepting` over an already-compiled NFA.
+fn streamMatch(nfa: *const Nfa, input: []const u8) !bool {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const nfa = try compile(a, pattern);
     var cur = try nfa.startStates(a);
     defer cur.deinit(a);
     for (input) |c| {
@@ -1119,6 +1176,14 @@ fn streamMatchTest(pattern: []const u8, input: []const u8) !bool {
         if (cur.isEmpty()) return false;
     }
     return nfa.isAccepting(&cur);
+}
+
+fn streamMatchTest(pattern: []const u8, input: []const u8) !bool {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const nfa = try compile(a, pattern);
+    return try streamMatch(nfa, input);
 }
 
 test "streaming startStates/step/isAccepting matches match() across all assertions (M-03)" {
@@ -1401,7 +1466,7 @@ test "matching a 1 MiB input uses constant O(states) memory without per-byte are
 
     // Also exercise heap worklist (> 512 states) with long epsilon chain (`a{0,1000}` -> 4001 states).
     const big_nfa = try compile(compile_arena.allocator(), "a{0,1000}");
-    try testing.expect(big_nfa.states.len > 512);
+    try testing.expect(big_nfa.stateCount() > 512);
     var big_buf: [32 * 1024]u8 = undefined;
     var big_fba = std.heap.FixedBufferAllocator.init(&big_buf);
     var big_arena = std.heap.ArenaAllocator.init(big_fba.allocator());
@@ -1418,7 +1483,7 @@ test "single pattern state count and caller state limits are enforced (M-88)" {
     try testing.expectError(error.InvalidPattern, compile(a, "a{1000}a{1000}a{1000}"));
     try testing.expectError(error.InvalidPattern, compileWithStateLimit(a, "a{100}", 100));
     const ok = try compileWithStateLimit(a, "a{10}", 64);
-    try testing.expect(ok.states.len <= 64);
+    try testing.expect(ok.stateCount() <= 64);
 }
 
 test "literal multi-byte UTF-8 atoms quantify as whole codepoints and [...] rejects non-ASCII" {
@@ -1462,4 +1527,149 @@ test "possessive quantifiers return UnsupportedConstruct instead of degrading to
     // Lazy quantifiers remain accepted.
     const lazy = try compile(a, "a*?b+?c??d{1,2}?");
     try testing.expect(try match(a, lazy, "abbd"));
+}
+
+/// The flat-layout contract every compiled NFA holds: `edge_start` is a monotone
+/// run-length partition of `edges` (state `s` owns `edges[edge_start[s]..edge_start[s + 1]]`,
+/// the final offset being `edges.len`), `accept` carries exactly one flag per state, and
+/// every edge names a real state and class.
+fn expectFlatLayout(nfa: *const Nfa) !void {
+    const count = nfa.stateCount();
+    const count_idx: StateIndex = @intCast(count);
+    const class_count: StateIndex = @intCast(nfa.classes.len);
+    try testing.expect(count > 0);
+    try testing.expectEqual(count + 1, nfa.edge_start.len);
+    try testing.expectEqual(count, nfa.accept.len);
+    try testing.expect(nfa.start < count_idx);
+
+    var prev: StateIndex = 0;
+    var accept_count: usize = 0;
+    for (0..count) |s| {
+        const lo = nfa.edge_start[s];
+        const hi = nfa.edge_start[s + 1];
+        try testing.expectEqual(prev, lo);
+        try testing.expect(hi >= lo);
+        prev = hi;
+        if (nfa.accept[s]) accept_count += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), accept_count);
+    // The runs tile the single edge array exactly: no edge lives outside a state's run.
+    try testing.expectEqual(@as(usize, prev), nfa.edges.len);
+    for (nfa.edges) |edge| {
+        try testing.expect(edge.target < count_idx);
+        if (edge.transition == .class) try testing.expect(edge.transition.class < class_count);
+    }
+}
+
+test "flattened NFA holds flat CSR invariants across constructs and zero-edge states" {
+    const patterns = [_][]const u8{
+        "",
+        "a",
+        "cat|dog|bird",
+        "(ab|cd)+ef",
+        "(?:a|b)*c",
+        "a{2,4}b?c*",
+        "[a-z0-9_]+@[a-z0-9.-]+\\.(com|org)",
+        "^\\w+\\s+\\w+$",
+        "\\bfoo\\b",
+        "[^\\d]+",
+        "a\\Bb",
+        "^$",
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var zero_edge_states: usize = 0;
+    for (patterns) |pat| {
+        const nfa = try compile(a, pat);
+        try expectFlatLayout(nfa);
+        for (0..nfa.stateCount()) |s| {
+            if (nfa.edge_start[s] == nfa.edge_start[s + 1]) zero_edge_states += 1;
+        }
+    }
+    // Thompson construction always ends on an accepting state that owns no edges.
+    try testing.expect(zero_edge_states >= patterns.len);
+
+    // The empty pattern is one accepting state, one offset pair, and no edges or classes.
+    const empty = try compile(a, "");
+    try testing.expectEqual(@as(usize, 1), empty.stateCount());
+    try testing.expectEqual(@as(usize, 0), empty.edges.len);
+    try testing.expectEqual(@as(usize, 0), empty.classes.len);
+    try testing.expect(empty.accept[0]);
+    try testing.expect(try match(a, empty, ""));
+    try testing.expect(!try match(a, empty, "a"));
+    try testing.expect(try search(a, empty, ""));
+    try testing.expect(try search(a, empty, "a"));
+    try testing.expect(try streamMatch(empty, ""));
+    try testing.expect(!try streamMatch(empty, "a"));
+
+    // A caller state limit still caps the flattened build.
+    try testing.expectError(error.InvalidPattern, compileWithStateLimit(a, "", 0));
+    try testing.expectError(error.InvalidPattern, compileWithStateLimit(a, "a|b", 5));
+    const limited = try compileWithStateLimit(a, "a|b", 6);
+    try expectFlatLayout(limited);
+    try testing.expectEqual(@as(usize, 6), limited.stateCount());
+    try testing.expect(try match(a, limited, "b"));
+    try testing.expect(!try match(a, limited, "c"));
+}
+
+test "flattened NFA keeps match, streaming, and search results exact (characterization)" {
+    const Case = struct { pat: []const u8, inp: []const u8, want: bool };
+    const cases = [_]Case{
+        .{ .pat = "cat|dog|bird", .inp = "dog", .want = true },
+        .{ .pat = "cat|dog|bird", .inp = "dogg", .want = false },
+        .{ .pat = "(ab|cd)+ef", .inp = "abcdcdef", .want = true },
+        .{ .pat = "(ab|cd)+ef", .inp = "abce", .want = false },
+        .{ .pat = "(?:a|b)*c", .inp = "ababc", .want = true },
+        .{ .pat = "(?:a|b)*c", .inp = "ab", .want = false },
+        .{ .pat = "a{0,2}b", .inp = "b", .want = true },
+        .{ .pat = "a{0,2}b", .inp = "aab", .want = true },
+        .{ .pat = "a{0,2}b", .inp = "bb", .want = false },
+        .{ .pat = "a{2,4}", .inp = "aaaaa", .want = false },
+        .{ .pat = "[a-z]+@[a-z]+\\.(com|org)", .inp = "x@example.com", .want = true },
+        .{ .pat = "[a-z]+@[a-z]+\\.(com|org)", .inp = "x@example.net", .want = false },
+        .{ .pat = "[^0-9]+", .inp = "a_c", .want = true },
+        .{ .pat = "[^0-9]+", .inp = "a1c", .want = false },
+        .{ .pat = "\\w{3,}", .inp = "abc", .want = true },
+        .{ .pat = "^\\w+$", .inp = "abc", .want = true },
+        .{ .pat = "^\\w+$", .inp = "a c", .want = false },
+        .{ .pat = "\\A\\w+\\z", .inp = "abc\n", .want = false },
+        .{ .pat = "\\bfoo\\b", .inp = "foo", .want = true },
+        .{ .pat = "\\bfoo\\b", .inp = "foobar", .want = false },
+        .{ .pat = "a\\Bb", .inp = "ab", .want = true },
+        .{ .pat = "^$", .inp = "", .want = true },
+    };
+    for (cases) |c| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const nfa = try compile(a, c.pat);
+        try expectFlatLayout(nfa);
+        const matched = try match(a, nfa, c.inp);
+        try testing.expectEqual(c.want, matched);
+        // `stepInto` walks the same flat runs; streaming must agree with `match` exactly.
+        try testing.expectEqual(matched, try streamMatch(nfa, c.inp));
+    }
+
+    // `search` reaches the same runs through `addClosureAt` and `stepAtInto`.
+    const search_cases = [_]Case{
+        .{ .pat = "^foo", .inp = "bar\nfoo", .want = true },
+        .{ .pat = "bar\\z", .inp = "foo\nbar", .want = true },
+        .{ .pat = "bar\\z", .inp = "bar\nfoo", .want = false },
+        .{ .pat = "\\bfoo\\b", .inp = "a foo b", .want = true },
+        .{ .pat = "\\bfoo\\b", .inp = "a foob", .want = false },
+        .{ .pat = "(ab|cd)+ef", .inp = "xxabcdcdefyy", .want = true },
+        .{ .pat = "[a-z]+@[a-z]+\\.(com|org)", .inp = "mail x@example.com now", .want = true },
+        .{ .pat = "a{2,4}", .inp = "zaayq", .want = true },
+        .{ .pat = "a{2,4}", .inp = "zayq", .want = false },
+    };
+    for (search_cases) |c| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const nfa = try compile(a, c.pat);
+        try expectFlatLayout(nfa);
+        try testing.expectEqual(c.want, try search(a, nfa, c.inp));
+    }
 }
