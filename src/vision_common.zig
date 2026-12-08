@@ -283,6 +283,18 @@ pub fn resizeRgbBicubicNormalizedChw(
     return resizeRgbNormalizedChw(allocator, dst, rgb, source_h, source_w, target_h, target_w, .bicubic);
 }
 
+/// Returns true when the half-open byte ranges `[a_ptr, a_ptr + a_bytes)` and
+/// `[b_ptr, b_ptr + b_bytes)` do not overlap. Empty ranges are always disjoint.
+pub fn slicesDisjoint(a_ptr: ?*const anyopaque, a_bytes: usize, b_ptr: ?*const anyopaque, b_bytes: usize) bool {
+    if (a_bytes == 0 or b_bytes == 0) return true;
+    const a_start = @intFromPtr(a_ptr);
+    const b_start = @intFromPtr(b_ptr);
+    const a_end, const a_ov = @addWithOverflow(a_start, a_bytes);
+    const b_end, const b_ov = @addWithOverflow(b_start, b_bytes);
+    if (a_ov != 0 or b_ov != 0) return false;
+    return a_end <= b_start or b_end <= a_start;
+}
+
 /// Vectorized conversion of `n` interleaved RGB `u8` pixels (`n * 3` bytes)
 /// into three separate channel `f32` spans (`dst_r`, `dst_g`, `dst_b`, each of
 /// length `n`): bit-exact `(@as(f32, @floatFromInt(u8)) / 255.0 - mean[c]) / std_dev[c]`
@@ -298,7 +310,25 @@ pub fn normalizeRgbU8Planes(
     const n = dst_r.len;
     std.debug.assert(dst_g.len == n and dst_b.len == n);
     std.debug.assert(rgb.len == n * 3);
+    const plane_bytes = n * @sizeOf(f32);
+    std.debug.assert(slicesDisjoint(@ptrCast(dst_r.ptr), plane_bytes, @ptrCast(dst_g.ptr), plane_bytes));
+    std.debug.assert(slicesDisjoint(@ptrCast(dst_r.ptr), plane_bytes, @ptrCast(dst_b.ptr), plane_bytes));
+    std.debug.assert(slicesDisjoint(@ptrCast(dst_g.ptr), plane_bytes, @ptrCast(dst_b.ptr), plane_bytes));
+    std.debug.assert(slicesDisjoint(@ptrCast(dst_r.ptr), plane_bytes, @ptrCast(rgb.ptr), rgb.len));
+    std.debug.assert(slicesDisjoint(@ptrCast(dst_g.ptr), plane_bytes, @ptrCast(rgb.ptr), rgb.len));
+    std.debug.assert(slicesDisjoint(@ptrCast(dst_b.ptr), plane_bytes, @ptrCast(rgb.ptr), rgb.len));
+    normalizeRgbU8PlanesNoalias(dst_r, dst_g, dst_b, rgb, mean, std_dev);
+}
 
+fn normalizeRgbU8PlanesNoalias(
+    noalias dst_r: []align(1) f32,
+    noalias dst_g: []align(1) f32,
+    noalias dst_b: []align(1) f32,
+    noalias rgb: []const u8,
+    mean: [3]f32,
+    std_dev: [3]f32,
+) void {
+    const n = dst_r.len;
     const V8f = @Vector(8, f32);
     const V8u8 = @Vector(8, u8);
     const V24u8 = @Vector(24, u8);
@@ -373,6 +403,121 @@ pub fn resizeRgbNormalizedChw(
     normalizeRgbU8ToChw(dst, resized, .{ 0.5, 0.5, 0.5 }, .{ 0.5, 0.5, 0.5 });
 }
 
+fn resizeRgbHorizontalNoalias(
+    noalias dst: []u8,
+    noalias src: []const u8,
+    noalias bounds: []const ResampleBound,
+    noalias weights_all: []const i32,
+    source_h: usize,
+    source_w: usize,
+    target_w: usize,
+    kernel_size: usize,
+    safe_w: usize,
+) void {
+    const src_row_bytes = source_w * 3;
+    const dst_row_bytes = target_w * 3;
+    const V4i64 = @Vector(4, i64);
+    const V4i32 = @Vector(4, i32);
+    const V8i32 = @Vector(8, i32);
+    const V4u8 = @Vector(4, u8);
+    const V8u8 = @Vector(8, u8);
+
+    for (0..source_h) |y| {
+        const src_row = src[y * src_row_bytes ..][0..src_row_bytes];
+        const dst_row = dst[y * dst_row_bytes ..][0..dst_row_bytes];
+        for (0..safe_w) |x| {
+            const bound = bounds[x];
+            const weights = weights_all[x * kernel_size ..][0..bound.len];
+            var acc0: V4i64 = @splat(RESAMPLE_ROUNDING_BIAS);
+            var acc1: V4i64 = @splat(0);
+            var src_idx = bound.start * 3;
+            var i: usize = 0;
+            while (i + 2 <= weights.len) : (i += 2) {
+                const chunk: V8u8 = src_row[src_idx..][0..8].*;
+                const chunk32: V8i32 = chunk;
+                const p0: V4i32 = @shuffle(i32, chunk32, undefined, [4]i32{ 0, 1, 2, 3 });
+                const p1: V4i32 = @shuffle(i32, chunk32, undefined, [4]i32{ 3, 4, 5, 6 });
+                const w0: V4i32 = @splat(weights[i]);
+                const w1: V4i32 = @splat(weights[i + 1]);
+                acc0 += @as(V4i64, p0) * @as(V4i64, w0);
+                acc1 += @as(V4i64, p1) * @as(V4i64, w1);
+                src_idx += 6;
+            }
+            var acc = acc0 + acc1;
+            while (i < weights.len) : (i += 1) {
+                const px_u8: V4u8 = src_row[src_idx..][0..4].*;
+                const px32: V4i32 = px_u8;
+                const w32: V4i32 = @splat(weights[i]);
+                acc += @as(V4i64, px32) * @as(V4i64, w32);
+                src_idx += 3;
+            }
+            const clamped = clipFixedResampleVec(4, acc);
+            const dst_idx = x * 3;
+            dst_row[dst_idx] = clamped[0];
+            dst_row[dst_idx + 1] = clamped[1];
+            dst_row[dst_idx + 2] = clamped[2];
+        }
+        for (safe_w..target_w) |x| {
+            const bound = bounds[x];
+            const weights = weights_all[x * kernel_size ..][0..bound.len];
+            var acc: V4i64 = @splat(RESAMPLE_ROUNDING_BIAS);
+            var src_idx = bound.start * 3;
+            for (weights) |weight| {
+                const px32: V4i32 = .{ src_row[src_idx], src_row[src_idx + 1], src_row[src_idx + 2], 0 };
+                const w32: V4i32 = @splat(weight);
+                acc += @as(V4i64, px32) * @as(V4i64, w32);
+                src_idx += 3;
+            }
+            const clamped = clipFixedResampleVec(4, acc);
+            const dst_idx = x * 3;
+            dst_row[dst_idx] = clamped[0];
+            dst_row[dst_idx + 1] = clamped[1];
+            dst_row[dst_idx + 2] = clamped[2];
+        }
+    }
+}
+
+fn resizeRgbVerticalNoalias(
+    noalias dst: []u8,
+    noalias src: []const u8,
+    noalias bounds: []const ResampleBound,
+    noalias weights_all: []const i32,
+    target_h: usize,
+    row_bytes: usize,
+    kernel_size: usize,
+) void {
+    const V = 16;
+    const Vi64 = @Vector(V, i64);
+    const Vi32 = @Vector(V, i32);
+    const Vu8 = @Vector(V, u8);
+
+    for (0..target_h) |y| {
+        const bound = bounds[y];
+        const weights = weights_all[y * kernel_size ..][0..bound.len];
+        const dst_row = dst[y * row_bytes ..][0..row_bytes];
+        var c: usize = 0;
+        while (c + V <= row_bytes) : (c += V) {
+            var acc: Vi64 = @splat(RESAMPLE_ROUNDING_BIAS);
+            for (weights, 0..) |weight, source_offset| {
+                const src_base = (bound.start + source_offset) * row_bytes + c;
+                const px_u8: Vu8 = src[src_base..][0..V].*;
+                const px32: Vi32 = px_u8;
+                const w32: Vi32 = @splat(weight);
+                acc += @as(Vi64, px32) * @as(Vi64, w32);
+            }
+            dst_row[c..][0..V].* = clipFixedResampleVec(V, acc);
+        }
+        while (c < row_bytes) : (c += 1) {
+            var sum: i64 = RESAMPLE_ROUNDING_BIAS;
+            for (weights, 0..) |weight, source_offset| {
+                const src_idx = (bound.start + source_offset) * row_bytes + c;
+                sum += @as(i64, src[src_idx]) * @as(i64, weight);
+            }
+            dst_row[c] = clipFixedResample(sum);
+        }
+    }
+}
+
 /// Pillow's `Image.resize` of interleaved RGB, uint8 in and out (the caller frees): a horizontal
 /// pass then a vertical one, each rounded to uint8 as Pillow does.
 pub fn resizeRgbU8(
@@ -398,14 +543,6 @@ pub fn resizeRgbU8(
         var coefficients = try buildResampleCoefficients(allocator, source_w, target_w, filter);
         defer coefficients.deinit(allocator);
 
-        const src_row_bytes = @as(usize, source_w) * 3;
-        const dst_row_bytes = @as(usize, target_w) * 3;
-        const V4i64 = @Vector(4, i64);
-        const V4i32 = @Vector(4, i32);
-        const V8i32 = @Vector(8, i32);
-        const V4u8 = @Vector(4, u8);
-        const V8u8 = @Vector(8, u8);
-
         // `bounds[x].start + bounds[x].len` is monotonically non-decreasing in `x`.
         // For every `x < safe_w`, `end < source_w` guarantees `3 * end + 2 <= src_row_bytes`,
         // so both 2-tap 8-byte loads and 1-tap 4-byte loads stay strictly inside `src_row`.
@@ -416,59 +553,26 @@ pub fn resizeRgbU8(
             safe_w -= 1;
         }
 
-        for (0..source_h) |y| {
-            const src_row = rgb[y * src_row_bytes ..][0..src_row_bytes];
-            const dst_row = buffer[y * dst_row_bytes ..][0..dst_row_bytes];
-            for (0..safe_w) |x| {
-                const bound = coefficients.bounds[x];
-                const weights = coefficients.weights[x * coefficients.kernel_size ..][0..bound.len];
-                var acc0: V4i64 = @splat(RESAMPLE_ROUNDING_BIAS);
-                var acc1: V4i64 = @splat(0);
-                var src_idx = bound.start * 3;
-                var i: usize = 0;
-                while (i + 2 <= weights.len) : (i += 2) {
-                    const chunk: V8u8 = src_row[src_idx..][0..8].*;
-                    const chunk32: V8i32 = chunk;
-                    const p0: V4i32 = @shuffle(i32, chunk32, undefined, [4]i32{ 0, 1, 2, 3 });
-                    const p1: V4i32 = @shuffle(i32, chunk32, undefined, [4]i32{ 3, 4, 5, 6 });
-                    const w0: V4i32 = @splat(weights[i]);
-                    const w1: V4i32 = @splat(weights[i + 1]);
-                    acc0 += @as(V4i64, p0) * @as(V4i64, w0);
-                    acc1 += @as(V4i64, p1) * @as(V4i64, w1);
-                    src_idx += 6;
-                }
-                var acc = acc0 + acc1;
-                while (i < weights.len) : (i += 1) {
-                    const px_u8: V4u8 = src_row[src_idx..][0..4].*;
-                    const px32: V4i32 = px_u8;
-                    const w32: V4i32 = @splat(weights[i]);
-                    acc += @as(V4i64, px32) * @as(V4i64, w32);
-                    src_idx += 3;
-                }
-                const clamped = clipFixedResampleVec(4, acc);
-                const dst_idx = x * 3;
-                dst_row[dst_idx] = clamped[0];
-                dst_row[dst_idx + 1] = clamped[1];
-                dst_row[dst_idx + 2] = clamped[2];
-            }
-            for (safe_w..target_w) |x| {
-                const bound = coefficients.bounds[x];
-                const weights = coefficients.weights[x * coefficients.kernel_size ..][0..bound.len];
-                var acc: V4i64 = @splat(RESAMPLE_ROUNDING_BIAS);
-                var src_idx = bound.start * 3;
-                for (weights) |weight| {
-                    const px32: V4i32 = .{ src_row[src_idx], src_row[src_idx + 1], src_row[src_idx + 2], 0 };
-                    const w32: V4i32 = @splat(weight);
-                    acc += @as(V4i64, px32) * @as(V4i64, w32);
-                    src_idx += 3;
-                }
-                const clamped = clipFixedResampleVec(4, acc);
-                const dst_idx = x * 3;
-                dst_row[dst_idx] = clamped[0];
-                dst_row[dst_idx + 1] = clamped[1];
-                dst_row[dst_idx + 2] = clamped[2];
-            }
-        }
+        const bounds_bytes = coefficients.bounds.len * @sizeOf(ResampleBound);
+        const weights_bytes = coefficients.weights.len * @sizeOf(i32);
+        std.debug.assert(slicesDisjoint(@ptrCast(buffer.ptr), buffer.len, @ptrCast(rgb.ptr), rgb.len));
+        std.debug.assert(slicesDisjoint(@ptrCast(buffer.ptr), buffer.len, @ptrCast(coefficients.bounds.ptr), bounds_bytes));
+        std.debug.assert(slicesDisjoint(@ptrCast(buffer.ptr), buffer.len, @ptrCast(coefficients.weights.ptr), weights_bytes));
+        std.debug.assert(slicesDisjoint(@ptrCast(rgb.ptr), rgb.len, @ptrCast(coefficients.bounds.ptr), bounds_bytes));
+        std.debug.assert(slicesDisjoint(@ptrCast(rgb.ptr), rgb.len, @ptrCast(coefficients.weights.ptr), weights_bytes));
+        std.debug.assert(slicesDisjoint(@ptrCast(coefficients.bounds.ptr), bounds_bytes, @ptrCast(coefficients.weights.ptr), weights_bytes));
+
+        resizeRgbHorizontalNoalias(
+            buffer,
+            rgb,
+            coefficients.bounds,
+            coefficients.weights,
+            source_h,
+            source_w,
+            target_w,
+            coefficients.kernel_size,
+            safe_w,
+        );
         break :resize buffer;
     } else rgb;
 
@@ -479,36 +583,24 @@ pub fn resizeRgbU8(
         defer coefficients.deinit(allocator);
 
         const row_bytes = @as(usize, target_w) * 3;
-        const V = 16;
-        const Vi64 = @Vector(V, i64);
-        const Vi32 = @Vector(V, i32);
-        const Vu8 = @Vector(V, u8);
+        const bounds_bytes = coefficients.bounds.len * @sizeOf(ResampleBound);
+        const weights_bytes = coefficients.weights.len * @sizeOf(i32);
+        std.debug.assert(slicesDisjoint(@ptrCast(out.ptr), out.len, @ptrCast(horizontal.ptr), horizontal.len));
+        std.debug.assert(slicesDisjoint(@ptrCast(out.ptr), out.len, @ptrCast(coefficients.bounds.ptr), bounds_bytes));
+        std.debug.assert(slicesDisjoint(@ptrCast(out.ptr), out.len, @ptrCast(coefficients.weights.ptr), weights_bytes));
+        std.debug.assert(slicesDisjoint(@ptrCast(horizontal.ptr), horizontal.len, @ptrCast(coefficients.bounds.ptr), bounds_bytes));
+        std.debug.assert(slicesDisjoint(@ptrCast(horizontal.ptr), horizontal.len, @ptrCast(coefficients.weights.ptr), weights_bytes));
+        std.debug.assert(slicesDisjoint(@ptrCast(coefficients.bounds.ptr), bounds_bytes, @ptrCast(coefficients.weights.ptr), weights_bytes));
 
-        for (0..target_h) |y| {
-            const bound = coefficients.bounds[y];
-            const weights = coefficients.weights[y * coefficients.kernel_size ..][0..bound.len];
-            const dst_row = out[y * row_bytes ..][0..row_bytes];
-            var c: usize = 0;
-            while (c + V <= row_bytes) : (c += V) {
-                var acc: Vi64 = @splat(RESAMPLE_ROUNDING_BIAS);
-                for (weights, 0..) |weight, source_offset| {
-                    const src_base = (bound.start + source_offset) * row_bytes + c;
-                    const px_u8: Vu8 = horizontal[src_base..][0..V].*;
-                    const px32: Vi32 = px_u8;
-                    const w32: Vi32 = @splat(weight);
-                    acc += @as(Vi64, px32) * @as(Vi64, w32);
-                }
-                dst_row[c..][0..V].* = clipFixedResampleVec(V, acc);
-            }
-            while (c < row_bytes) : (c += 1) {
-                var sum: i64 = RESAMPLE_ROUNDING_BIAS;
-                for (weights, 0..) |weight, source_offset| {
-                    const src_idx = (bound.start + source_offset) * row_bytes + c;
-                    sum += @as(i64, horizontal[src_idx]) * @as(i64, weight);
-                }
-                dst_row[c] = clipFixedResample(sum);
-            }
-        }
+        resizeRgbVerticalNoalias(
+            out,
+            horizontal,
+            coefficients.bounds,
+            coefficients.weights,
+            target_h,
+            row_bytes,
+            coefficients.kernel_size,
+        );
     } else @memcpy(out, horizontal);
     return out;
 }
@@ -520,7 +612,7 @@ pub fn imageTokenCount(resized: Resized, patch: u32, merge: u32) u32 {
     return (gh / merge) * (gw / merge);
 }
 
-inline fn copyPatchRowFixed(comptime P: comptime_int, dst: *[P]f32, src: *const [P]f32) void {
+inline fn copyPatchRowFixed(comptime P: comptime_int, noalias dst: *[P]f32, noalias src: *const [P]f32) void {
     if (P == 14) {
         // Two overlapping 8-float NEON vector loads/stores (56 bytes, zero memcpy call overhead).
         const V8 = @Vector(8, f32);
@@ -545,8 +637,8 @@ inline fn copyPatchRowFixed(comptime P: comptime_int, dst: *[P]f32, src: *const 
 
 fn buildPixelValuesVideoImpl(
     comptime fixed_patch: ?comptime_int,
-    out: []f32,
-    frames: []const []const f32,
+    noalias out: []f32,
+    noalias frames: []const []const f32,
     C: u32,
     rh: u32,
     rw: u32,
@@ -624,6 +716,11 @@ pub fn buildPixelValuesVideo(
     patch: u32,
     merge: u32,
 ) void {
+    const out_bytes = out.len * @sizeOf(f32);
+    std.debug.assert(slicesDisjoint(@ptrCast(out.ptr), out_bytes, @ptrCast(frames.ptr), frames.len * @sizeOf([]const f32)));
+    for (frames) |frame| {
+        std.debug.assert(slicesDisjoint(@ptrCast(out.ptr), out_bytes, @ptrCast(frame.ptr), frame.len * @sizeOf(f32)));
+    }
     switch (patch) {
         4 => buildPixelValuesVideoImpl(4, out, frames, C, rh, rw, 4, merge),
         14 => buildPixelValuesVideoImpl(14, out, frames, C, rh, rw, 14, merge),
@@ -1151,6 +1248,87 @@ test "buildPixelValues and buildPixelValuesVideo bit-exact parity across patch, 
             std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)),
         ));
     }
+}
+
+test "slicesDisjoint handles empty, adjacent, overlapping, contained, and overflowing byte ranges" {
+    var buf: [64]u8 = undefined;
+    const base: *const anyopaque = @ptrCast(&buf[0]);
+    const mid: *const anyopaque = @ptrCast(&buf[16]);
+    const inner: *const anyopaque = @ptrCast(&buf[8]);
+    const far: *const anyopaque = @ptrCast(&buf[20]);
+
+    // Empty ranges never overlap, even at the same or null address.
+    try std.testing.expect(slicesDisjoint(base, 0, base, 0));
+    try std.testing.expect(slicesDisjoint(null, 0, base, 16));
+    try std.testing.expect(slicesDisjoint(base, 16, null, 0));
+    try std.testing.expect(slicesDisjoint(inner, 0, base, 32));
+    try std.testing.expect(slicesDisjoint(base, 32, inner, 0));
+
+    // Adjacent and separated non-overlapping ranges (both orders).
+    try std.testing.expect(slicesDisjoint(base, 16, mid, 16));
+    try std.testing.expect(slicesDisjoint(mid, 16, base, 16));
+    try std.testing.expect(slicesDisjoint(base, 16, far, 12));
+    try std.testing.expect(slicesDisjoint(far, 12, base, 16));
+
+    // Identical, 1-byte overlap, and contained ranges (both orders).
+    try std.testing.expect(!slicesDisjoint(base, 16, base, 16));
+    try std.testing.expect(!slicesDisjoint(base, 17, mid, 16));
+    try std.testing.expect(!slicesDisjoint(mid, 16, base, 17));
+    try std.testing.expect(!slicesDisjoint(base, 32, inner, 8));
+    try std.testing.expect(!slicesDisjoint(inner, 8, base, 32));
+
+    // Address-space wrap overflow conservatively reports overlap.
+    const high: *const anyopaque = @ptrFromInt(std.math.maxInt(usize) - 7);
+    try std.testing.expect(!slicesDisjoint(high, 16, base, 16));
+    try std.testing.expect(!slicesDisjoint(base, 16, high, 16));
+}
+
+test "noalias vision kernels preserve bit-exact output with immediately adjacent buffers" {
+    const a = std.testing.allocator;
+    // Carve `dst` (f32 CHW) immediately adjacent to `rgb` (u8) in one backing buffer.
+    const n: usize = 33;
+    const dst_bytes = n * 3 * @sizeOf(f32);
+    const rgb_bytes = n * 3;
+    const backing_u32 = try a.alloc(u32, (dst_bytes + rgb_bytes + 3) / 4);
+    defer a.free(backing_u32);
+    const backing = std.mem.sliceAsBytes(backing_u32);
+    const dst: []f32 = @as([*]f32, @ptrCast(@alignCast(backing.ptr)))[0 .. n * 3];
+    const rgb = backing[dst_bytes .. dst_bytes + rgb_bytes];
+    for (rgb, 0..) |*px, idx| px.* = @truncate(idx * 41 + 7);
+    const mean = [3]f32{ 0.485, 0.456, 0.406 };
+    const std_dev = [3]f32{ 0.229, 0.224, 0.225 };
+    normalizeRgbU8ToChw(dst, rgb, mean, std_dev);
+    for (0..n) |p| {
+        inline for (0..3) |c| {
+            const want = (@as(f32, @floatFromInt(rgb[p * 3 + c])) / 255.0 - mean[c]) / std_dev[c];
+            try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(dst[c * n + p])));
+        }
+    }
+
+    // Carve `out` immediately adjacent to `img_chw` for `buildPixelValues`.
+    const C: u32 = 3;
+    const patch: u32 = 14;
+    const merge: u32 = 2;
+    const tps: u32 = 2;
+    const rh: u32 = patch * merge;
+    const rw: u32 = patch * merge;
+    const img_len: usize = @as(usize, C) * rh * rw;
+    const out_len: usize = img_len * tps;
+    const pv_backing = try a.alloc(f32, img_len + out_len);
+    defer a.free(pv_backing);
+    const img_chw = pv_backing[0..img_len];
+    const pv_out = pv_backing[img_len .. img_len + out_len];
+    for (img_chw, 0..) |*v, idx| v.* = @bitCast(@as(u32, @truncate(idx *% 2654435761 +% 19)));
+    const want_pv = try a.alloc(f32, out_len);
+    defer a.free(want_pv);
+    const reps = [_][]const f32{ img_chw, img_chw };
+    scalarBuildPixelValuesVideoReference(want_pv, &reps, C, rh, rw, patch, merge);
+    buildPixelValues(pv_out, img_chw, C, rh, rw, patch, tps, merge);
+    try std.testing.expect(std.mem.eql(
+        u32,
+        std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want_pv)),
+        std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(pv_out)),
+    ));
 }
 
 test "qwen image token count" {

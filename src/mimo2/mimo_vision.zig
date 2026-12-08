@@ -69,20 +69,80 @@ fn bilinearTap(dst: u32, in_len: u32, out_len: u32) Tap {
     return .{ .lo = lo, .hi = if (lo + 1 < in_len) lo + 1 else lo, .l1 = src - @as(f32, @floatFromInt(lo)) };
 }
 
+fn resizeNormalizedChwRowNoalias(
+    noalias dst_r: []f32,
+    noalias dst_g: []f32,
+    noalias dst_b: []f32,
+    row_lo: []const u8,
+    row_hi: []const u8,
+    scale_x: f32,
+    sw_m1: u32,
+    dw: usize,
+    fast_dw: usize,
+    w0y: @Vector(4, f32),
+    w1y: @Vector(4, f32),
+) void {
+    const V4 = @Vector(4, f32);
+    const V8 = @Vector(8, f32);
+    const V4u8 = @Vector(4, u8);
+    const V8u8 = @Vector(8, u8);
+    const mean_v: V4 = .{ PIXEL_MEAN[0], PIXEL_MEAN[1], PIXEL_MEAN[2], 0.0 };
+    const std_v: V4 = .{ PIXEL_STD[0], PIXEL_STD[1], PIXEL_STD[2], 1.0 };
+
+    for (0..fast_dw) |x| {
+        const src_x = @max(scale_x * (@as(f32, @floatFromInt(x)) + 0.5) - 0.5, 0.0);
+        const x_lo: u32 = @intFromFloat(src_x);
+        const l1x = src_x - @as(f32, @floatFromInt(x_lo));
+        const w1x: V4 = @splat(l1x);
+        const w0x: V4 = @splat(1.0 - l1x);
+        const lo3 = @as(usize, x_lo) * 3;
+        const ab_f: V8 = @floatFromInt(@as(V8u8, row_lo[lo3..][0..8].*));
+        const de_f: V8 = @floatFromInt(@as(V8u8, row_hi[lo3..][0..8].*));
+        const a: V4 = @shuffle(f32, ab_f, undefined, [4]i32{ 0, 1, 2, 3 });
+        const b: V4 = @shuffle(f32, ab_f, undefined, [4]i32{ 3, 4, 5, 6 });
+        const d: V4 = @shuffle(f32, de_f, undefined, [4]i32{ 0, 1, 2, 3 });
+        const e: V4 = @shuffle(f32, de_f, undefined, [4]i32{ 3, 4, 5, 6 });
+        const top = w0x * a + w1x * b;
+        const bottom = w0x * d + w1x * e;
+        const v = w0y * top + w1y * bottom;
+        const norm = (v - mean_v) / std_v;
+        dst_r[x] = norm[0];
+        dst_g[x] = norm[1];
+        dst_b[x] = norm[2];
+    }
+    for (fast_dw..dw) |x| {
+        const src_x = @max(scale_x * (@as(f32, @floatFromInt(x)) + 0.5) - 0.5, 0.0);
+        const x_lo: u32 = @intFromFloat(src_x);
+        const x_hi: u32 = if (x_lo < sw_m1) x_lo + 1 else x_lo;
+        const l1x = src_x - @as(f32, @floatFromInt(x_lo));
+        const w1x: V4 = @splat(l1x);
+        const w0x: V4 = @splat(1.0 - l1x);
+        const lo3 = @as(usize, x_lo) * 3;
+        const hi3 = @as(usize, x_hi) * 3;
+        const a: V4 = @floatFromInt(V4u8{ row_lo[lo3], row_lo[lo3 + 1], row_lo[lo3 + 2], 0 });
+        const b: V4 = @floatFromInt(V4u8{ row_lo[hi3], row_lo[hi3 + 1], row_lo[hi3 + 2], 0 });
+        const d: V4 = @floatFromInt(V4u8{ row_hi[lo3], row_hi[lo3 + 1], row_hi[lo3 + 2], 0 });
+        const e: V4 = @floatFromInt(V4u8{ row_hi[hi3], row_hi[hi3 + 1], row_hi[hi3 + 2], 0 });
+        const top = w0x * a + w1x * b;
+        const bottom = w0x * d + w1x * e;
+        const v = w0y * top + w1y * bottom;
+        const norm = (v - mean_v) / std_v;
+        dst_r[x] = norm[0];
+        dst_g[x] = norm[1];
+        dst_b[x] = norm[2];
+    }
+}
+
 /// Interleaved RGB8 [sh, sw, 3] -> normalized f32 CHW [3, dh, dw].
 pub fn resizeNormalizedChw(dst: []f32, rgb: []const u8, sh: u32, sw: u32, dh: u32, dw: u32) !void {
     if (sh == 0 or sw == 0 or dh == 0 or dw == 0) return error.InvalidImageDimensions;
     const plane: usize = @as(usize, dh) * dw;
     if (dst.len != 3 * plane or rgb.len != @as(usize, sh) * sw * 3) return error.InvalidImageDimensions;
+    std.debug.assert(vision_common.slicesDisjoint(@ptrCast(dst.ptr), dst.len * @sizeOf(f32), @ptrCast(rgb.ptr), rgb.len));
 
     const V4 = @Vector(4, f32);
-    const V8 = @Vector(8, f32);
-    const V4u8 = @Vector(4, u8);
-    const V8u8 = @Vector(8, u8);
     const src_row_bytes: usize = @as(usize, sw) * 3;
     const scale_x: f32 = @as(f32, @floatFromInt(sw)) / @as(f32, @floatFromInt(dw));
-    const mean_v: V4 = .{ PIXEL_MEAN[0], PIXEL_MEAN[1], PIXEL_MEAN[2], 0.0 };
-    const std_v: V4 = .{ PIXEL_STD[0], PIXEL_STD[1], PIXEL_STD[2], 1.0 };
     const sw_m1: u32 = sw - 1;
 
     // `bilinearTap(x).lo` is monotonically non-decreasing in `x`. For every `x < fast_dw`,
@@ -108,49 +168,7 @@ pub fn resizeNormalizedChw(dst: []f32, rgb: []const u8, sh: u32, sw: u32, dh: u3
         const dst_r = dst[y * dw ..][0..dw];
         const dst_g = dst[plane + y * dw ..][0..dw];
         const dst_b = dst[2 * plane + y * dw ..][0..dw];
-
-        for (0..fast_dw) |x| {
-            const src_x = @max(scale_x * (@as(f32, @floatFromInt(x)) + 0.5) - 0.5, 0.0);
-            const x_lo: u32 = @intFromFloat(src_x);
-            const l1x = src_x - @as(f32, @floatFromInt(x_lo));
-            const w1x: V4 = @splat(l1x);
-            const w0x: V4 = @splat(1.0 - l1x);
-            const lo3 = @as(usize, x_lo) * 3;
-            const ab_f: V8 = @floatFromInt(@as(V8u8, row_lo[lo3..][0..8].*));
-            const de_f: V8 = @floatFromInt(@as(V8u8, row_hi[lo3..][0..8].*));
-            const a: V4 = @shuffle(f32, ab_f, undefined, [4]i32{ 0, 1, 2, 3 });
-            const b: V4 = @shuffle(f32, ab_f, undefined, [4]i32{ 3, 4, 5, 6 });
-            const d: V4 = @shuffle(f32, de_f, undefined, [4]i32{ 0, 1, 2, 3 });
-            const e: V4 = @shuffle(f32, de_f, undefined, [4]i32{ 3, 4, 5, 6 });
-            const top = w0x * a + w1x * b;
-            const bottom = w0x * d + w1x * e;
-            const v = w0y * top + w1y * bottom;
-            const norm = (v - mean_v) / std_v;
-            dst_r[x] = norm[0];
-            dst_g[x] = norm[1];
-            dst_b[x] = norm[2];
-        }
-        for (fast_dw..dw) |x| {
-            const src_x = @max(scale_x * (@as(f32, @floatFromInt(x)) + 0.5) - 0.5, 0.0);
-            const x_lo: u32 = @intFromFloat(src_x);
-            const x_hi: u32 = if (x_lo < sw_m1) x_lo + 1 else x_lo;
-            const l1x = src_x - @as(f32, @floatFromInt(x_lo));
-            const w1x: V4 = @splat(l1x);
-            const w0x: V4 = @splat(1.0 - l1x);
-            const lo3 = @as(usize, x_lo) * 3;
-            const hi3 = @as(usize, x_hi) * 3;
-            const a: V4 = @floatFromInt(V4u8{ row_lo[lo3], row_lo[lo3 + 1], row_lo[lo3 + 2], 0 });
-            const b: V4 = @floatFromInt(V4u8{ row_lo[hi3], row_lo[hi3 + 1], row_lo[hi3 + 2], 0 });
-            const d: V4 = @floatFromInt(V4u8{ row_hi[lo3], row_hi[lo3 + 1], row_hi[lo3 + 2], 0 });
-            const e: V4 = @floatFromInt(V4u8{ row_hi[hi3], row_hi[hi3 + 1], row_hi[hi3 + 2], 0 });
-            const top = w0x * a + w1x * b;
-            const bottom = w0x * d + w1x * e;
-            const v = w0y * top + w1y * bottom;
-            const norm = (v - mean_v) / std_v;
-            dst_r[x] = norm[0];
-            dst_g[x] = norm[1];
-            dst_b[x] = norm[2];
-        }
+        resizeNormalizedChwRowNoalias(dst_r, dst_g, dst_b, row_lo, row_hi, scale_x, sw_m1, dw, fast_dw, w0y, w1y);
     }
 }
 
@@ -879,6 +897,45 @@ test "resizeNormalizedChw vectorized path matches scalar reference across edge a
                 }
             }
             for (want, got) |w, g| try testing.expectEqual(w, g);
+        }
+    }
+}
+
+test "resizeNormalizedChw noalias row kernel matches scalar reference bit-for-bit on adjacent buffers and 1-row inputs" {
+    const a = testing.allocator;
+    const cases = [_]struct { sh: u32, sw: u32, dh: u32, dw: u32 }{
+        .{ .sh = 1, .sw = 1, .dh = 1, .dw = 1 },
+        .{ .sh = 1, .sw = 9, .dh = 4, .dw = 13 }, // row_lo == row_hi on every output row
+        .{ .sh = 5, .sw = 17, .dh = 7, .dw = 11 },
+    };
+    for (cases) |tc| {
+        const plane: usize = @as(usize, tc.dh) * tc.dw;
+        const dst_bytes = 3 * plane * @sizeOf(f32);
+        const rgb_bytes = @as(usize, tc.sh) * tc.sw * 3;
+        const backing_u32 = try a.alloc(u32, (dst_bytes + rgb_bytes + 3) / 4);
+        defer a.free(backing_u32);
+        const backing = std.mem.sliceAsBytes(backing_u32);
+        const got: []f32 = @as([*]f32, @ptrCast(@alignCast(backing.ptr)))[0 .. 3 * plane];
+        const rgb = backing[dst_bytes .. dst_bytes + rgb_bytes];
+        for (rgb, 0..) |*px, idx| px.* = @truncate(idx * 53 + 11);
+
+        try resizeNormalizedChw(got, rgb, tc.sh, tc.sw, tc.dh, tc.dw);
+        for (0..tc.dh) |y| {
+            const ty = bilinearTap(@intCast(y), tc.sh, tc.dh);
+            for (0..tc.dw) |x| {
+                const tx = bilinearTap(@intCast(x), tc.sw, tc.dw);
+                for (0..3) |c| {
+                    const pa: f32 = @floatFromInt(rgb[(@as(usize, ty.lo) * tc.sw + tx.lo) * 3 + c]);
+                    const pb: f32 = @floatFromInt(rgb[(@as(usize, ty.lo) * tc.sw + tx.hi) * 3 + c]);
+                    const pd: f32 = @floatFromInt(rgb[(@as(usize, ty.hi) * tc.sw + tx.lo) * 3 + c]);
+                    const pe: f32 = @floatFromInt(rgb[(@as(usize, ty.hi) * tc.sw + tx.hi) * 3 + c]);
+                    const top = (1 - tx.l1) * pa + tx.l1 * pb;
+                    const bottom = (1 - tx.l1) * pd + tx.l1 * pe;
+                    const v = (1 - ty.l1) * top + ty.l1 * bottom;
+                    const want = (v - PIXEL_MEAN[c]) / PIXEL_STD[c];
+                    try testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got[c * plane + y * tc.dw + x])));
+                }
+            }
         }
     }
 }

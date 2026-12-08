@@ -240,10 +240,25 @@ pub const Bf16NgramStore = struct {
     }
 };
 
+fn slicesDisjoint(a_ptr: ?*const anyopaque, a_bytes: usize, b_ptr: ?*const anyopaque, b_bytes: usize) bool {
+    if (a_bytes == 0 or b_bytes == 0) return true;
+    const a_start = @intFromPtr(a_ptr);
+    const b_start = @intFromPtr(b_ptr);
+    const a_end, const a_ov = @addWithOverflow(a_start, a_bytes);
+    const b_end, const b_ov = @addWithOverflow(b_start, b_bytes);
+    if (a_ov != 0 or b_ov != 0) return false;
+    return a_end <= b_start or b_end <= a_start;
+}
+
 /// Decodes `out.len` little-endian BF16 values from `bytes` (`bytes.len == out.len * 2`) into
 /// bit-exact IEEE-754 FP32 values (zero-extending each 16-bit lane and shifting left by 16 bits).
 pub fn decodeBf16Row(bytes: []const u8, out: []f32) void {
     std.debug.assert(bytes.len == out.len * 2);
+    std.debug.assert(slicesDisjoint(@ptrCast(bytes.ptr), bytes.len, @ptrCast(out.ptr), out.len * @sizeOf(f32)));
+    decodeBf16RowNoalias(bytes, out);
+}
+
+fn decodeBf16RowNoalias(noalias bytes: []const u8, noalias out: []f32) void {
     var i: usize = 0;
     if (comptime builtin.cpu.arch.endian() == .little) {
         const shift16: @Vector(16, u5) = @splat(16);
@@ -401,4 +416,61 @@ test "ngram: vectorized bf16 decodeRowBytes matches scalar bit-for-bit across le
     };
     try t.expectError(error.InvalidNgramOutput, store8.decodeRowBytes(raw_backing[0..14], out_backing[0..8]));
     try t.expectError(error.InvalidNgramOutput, store8.decodeRowBytes(raw_backing[0..16], out_backing[0..7]));
+}
+
+test "ngram: slicesDisjoint handles empty, adjacent, overlapping, and overflowing ranges" {
+    const t = std.testing;
+    var buf: [64]u8 = undefined;
+    const base: *const anyopaque = @ptrCast(&buf[0]);
+    const mid: *const anyopaque = @ptrCast(&buf[16]);
+    const inner: *const anyopaque = @ptrCast(&buf[8]);
+
+    try t.expect(slicesDisjoint(base, 0, base, 0));
+    try t.expect(slicesDisjoint(null, 0, base, 16));
+    try t.expect(slicesDisjoint(base, 16, null, 0));
+    try t.expect(slicesDisjoint(base, 16, mid, 16));
+    try t.expect(slicesDisjoint(mid, 16, base, 16));
+    try t.expect(!slicesDisjoint(base, 16, base, 16));
+    try t.expect(!slicesDisjoint(base, 17, mid, 16));
+    try t.expect(!slicesDisjoint(mid, 16, base, 17));
+    try t.expect(!slicesDisjoint(base, 32, inner, 8));
+    try t.expect(!slicesDisjoint(inner, 8, base, 32));
+    const high: *const anyopaque = @ptrFromInt(std.math.maxInt(usize) - 7);
+    try t.expect(!slicesDisjoint(high, 16, base, 16));
+}
+
+test "ngram: decodeBf16Row preserves bit-exact output on immediately adjacent buffers" {
+    const t = std.testing;
+    const lengths = [_]usize{ 0, 1, 7, 8, 15, 16, 17, 33 };
+    for (lengths) |len| {
+        const out_bytes = len * @sizeOf(f32);
+        const raw_bytes = len * 2;
+        const backing_u32 = try t.allocator.alloc(u32, @max(1, (out_bytes + raw_bytes + 3) / 4));
+        defer t.allocator.free(backing_u32);
+        const backing = std.mem.sliceAsBytes(backing_u32);
+
+        // Layout 1: `out` immediately followed by `raw`.
+        const out1: []f32 = @as([*]f32, @ptrCast(@alignCast(backing.ptr)))[0..len];
+        const raw1 = backing[out_bytes .. out_bytes + raw_bytes];
+        for (0..len) |j| std.mem.writeInt(u16, raw1[j * 2 ..][0..2], @truncate(0x3F80 +% j *% 0x0101), .little);
+        decodeBf16Row(raw1, out1);
+        for (0..len) |j| {
+            const want: u32 = @as(u32, std.mem.readInt(u16, raw1[j * 2 ..][0..2], .little)) << 16;
+            try t.expectEqual(want, @as(u32, @bitCast(out1[j])));
+        }
+
+        // Layout 2: `raw` immediately followed by `out` (4-byte aligned via `pad`).
+        const pad = (4 - (raw_bytes % 4)) % 4;
+        const backing2_u32 = try t.allocator.alloc(u32, @max(1, (pad + raw_bytes + out_bytes + 3) / 4));
+        defer t.allocator.free(backing2_u32);
+        const backing2 = std.mem.sliceAsBytes(backing2_u32);
+        const raw2 = backing2[pad .. pad + raw_bytes];
+        const out2: []f32 = @as([*]f32, @ptrCast(@alignCast(backing2.ptr + pad + raw_bytes)))[0..len];
+        for (0..len) |j| std.mem.writeInt(u16, raw2[j * 2 ..][0..2], @truncate(0xBF80 +% j *% 0x0203), .little);
+        decodeBf16Row(raw2, out2);
+        for (0..len) |j| {
+            const want: u32 = @as(u32, std.mem.readInt(u16, raw2[j * 2 ..][0..2], .little)) << 16;
+            try t.expectEqual(want, @as(u32, @bitCast(out2[j])));
+        }
+    }
 }
