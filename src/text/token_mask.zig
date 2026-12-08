@@ -8,9 +8,12 @@
 //! Performance
 //! -----------
 //! A step probes only tokens whose first two bytes the grammar can accept
-//! (`by_first` + `second_off` under `allowedBytes`), and inside a string body
-//! every quote-free token is admitted without a walk. The naive full-vocab
-//! walk cost up to a second per generated token on a 248k vocabulary.
+//! (`by_first_single` / `by_first_multi` + `second_off` under `allowedBytes`),
+//! and inside a string body every quote-free token is admitted without a walk.
+//! Probed buckets pack their token bytes contiguously into `probe_bytes` in
+//! walk order so probing streams linearly instead of chasing `bytes[id]`.
+//! The naive full-vocab walk cost up to a second per generated token on a 248k
+//! vocabulary.
 
 const std = @import("std");
 const grammar_mod = @import("json_grammar.zig");
@@ -24,6 +27,14 @@ pub const PlainToken = struct {
     chars: u32,
 };
 
+/// Probed token entry stored in `TokenBytes.string_other` and
+/// `TokenBytes.by_first_multi` (SoA), indexing into `TokenBytes.probe_bytes`.
+pub const ProbeToken = struct {
+    id: u32,
+    off: u32,
+    len: u32,
+};
+
 /// Decoded byte sequence for every token id in a tokenizer's vocabulary.
 /// Built once per server load and reused across all requests.
 pub const TokenBytes = struct {
@@ -35,20 +46,26 @@ pub const TokenBytes = struct {
     bytes: []const ?[]const u8,
     /// EOS token id, if known. Allowed only when the grammar's root value is fully parsed.
     eos_id: ?u32,
-    /// Probe-able token ids (non-null, non-empty, not EOS) grouped by first
-    /// byte, each bucket ordered by `secondClass`.
-    by_first: [256][]const u32,
-    /// `by_first[b][second_off[b][k]..second_off[b][k+1]]` is the run of
-    /// second-byte class `k` inside bucket `b`.
-    second_off: [256][SECOND_CLASSES + 1]u32,
+    /// Contiguous decoded bytes for all probed tokens: `string_other` first,
+    /// followed by each `by_first_multi[b]` bucket in `(b, second_byte)` walk order.
+    probe_bytes: []const u8,
+    /// Single-byte probe-able token ids (non-null, not EOS) grouped by first byte.
+    by_first_single: [256][]const u32,
+    /// Multi-byte probe-able tokens grouped by first byte and ordered by second
+    /// byte, stored in a SoA layout indexing into `probe_bytes`.
+    by_first_multi: [256]std.MultiArrayList(ProbeToken).Slice,
+    /// `by_first_multi[b]` slice `second_off[b][c]..second_off[b][c + 1]` is the
+    /// run of multi-byte tokens with second byte `c` inside bucket `b`.
+    second_off: [256][SECOND_BYTES + 1]u32,
     /// Probe-able tokens legal anywhere in a JSON string body: valid complete
     /// UTF-8 with no quote, backslash, or control byte, stored in a SoA layout
     /// with precomputed UTF-8 character counts.
     string_plain: std.MultiArrayList(PlainToken).Slice,
     /// Maximum `chars` across all entries in `string_plain` (0 when empty).
     max_plain_chars: u32,
-    /// The remaining probe-able tokens, walked individually inside a string.
-    string_other: []const u32,
+    /// The remaining probe-able tokens, walked individually inside a string,
+    /// stored in a SoA layout indexing into `probe_bytes`.
+    string_other: std.MultiArrayList(ProbeToken).Slice,
     arena: std.heap.ArenaAllocator,
 
     /// Index `bytes` (which must live in `arena`); takes ownership of the arena.
@@ -56,63 +73,120 @@ pub const TokenBytes = struct {
         var self: TokenBytes = .{
             .bytes = bytes,
             .eos_id = eos_id,
-            .by_first = undefined,
-            .second_off = undefined,
+            .probe_bytes = &.{},
+            .by_first_single = @splat(&.{}),
+            .by_first_multi = @splat(.empty),
+            .second_off = @splat(@splat(0)),
             .string_plain = .empty,
             .max_plain_chars = 0,
-            .string_other = &.{},
+            .string_other = .empty,
             .arena = arena,
         };
         errdefer self.arena.deinit();
         const a = self.arena.allocator();
 
-        var counts: [256]u32 = @splat(0);
+        var single_counts: [256]u32 = @splat(0);
         var n_plain: usize = 0;
         var n_other: usize = 0;
+        var total_probe_bytes: u64 = 0;
         for (bytes, 0..) |maybe, id| {
             const b = probeable(maybe, id, eos_id) orelse continue;
-            counts[b[0]] += 1;
-            if (isStringPlain(b)) n_plain += 1 else n_other += 1;
+            if (b.len == 1) {
+                single_counts[b[0]] += 1;
+            } else {
+                self.second_off[b[0]][@as(usize, b[1]) + 1] += 1;
+                total_probe_bytes += b.len;
+            }
+            if (isStringPlain(b)) {
+                n_plain += 1;
+            } else {
+                n_other += 1;
+                total_probe_bytes += b.len;
+            }
         }
-        var buckets: [256][]u32 = undefined;
-        for (&buckets, counts) |*bucket, n| bucket.* = try a.alloc(u32, n);
+        const total_probe_len = std.math.cast(u32, total_probe_bytes) orelse return error.OutOfMemory;
+
+        for (&self.second_off) |*offs| {
+            var acc: u32 = 0;
+            for (offs[1..]) |*slot| {
+                acc += slot.*;
+                slot.* = acc;
+            }
+        }
+
+        const probe_buf = try a.alloc(u8, total_probe_len);
+        var single_buckets: [256][]u32 = undefined;
+        for (&single_buckets, single_counts) |*bucket, n| bucket.* = try a.alloc(u32, n);
+
+        var multi_lists: [256]std.MultiArrayList(ProbeToken) = @splat(.empty);
+        for (&multi_lists, self.second_off) |*list, offs| {
+            const multi_len = offs[SECOND_BYTES];
+            if (multi_len > 0) {
+                try list.setCapacity(a, multi_len);
+                list.len = multi_len;
+            }
+        }
+
         var plain: std.MultiArrayList(PlainToken) = .empty;
         if (n_plain > 0) try plain.setCapacity(a, n_plain);
-        const other = try a.alloc(u32, n_other);
-        var fill: [256]usize = @splat(0);
+        var other: std.MultiArrayList(ProbeToken) = .empty;
+        if (n_other > 0) try other.setCapacity(a, n_other);
+
+        var single_fill: [256]usize = @splat(0);
         var max_plain_chars: u32 = 0;
-        n_other = 0;
+        var probe_cursor: u32 = 0;
+
         for (bytes, 0..) |maybe, id| {
             const b = probeable(maybe, id, eos_id) orelse continue;
-            const id32: u32 = @intCast(id);
-            buckets[b[0]][fill[b[0]]] = id32;
-            fill[b[0]] += 1;
+            const id32 = std.math.cast(u32, id) orelse return error.OutOfMemory;
+            if (b.len == 1) {
+                const first_byte = b[0];
+                single_buckets[first_byte][single_fill[first_byte]] = id32;
+                single_fill[first_byte] += 1;
+            } else {
+                const first_byte = b[0];
+                const second_byte = b[1];
+                const pos = self.second_off[first_byte][second_byte];
+                self.second_off[first_byte][second_byte] = pos + 1;
+                multi_lists[first_byte].items(.id)[pos] = id32;
+            }
             if (isStringPlain(b)) {
                 const chars: u32 = @intCast(charCount(b));
                 std.debug.assert(chars > 0);
                 plain.appendAssumeCapacity(.{ .id = id32, .chars = chars });
                 if (chars > max_plain_chars) max_plain_chars = chars;
             } else {
-                other[n_other] = id32;
-                n_other += 1;
+                const tok_len: u32 = @intCast(b.len);
+                @memcpy(probe_buf[probe_cursor..][0..b.len], b);
+                other.appendAssumeCapacity(.{ .id = id32, .off = probe_cursor, .len = tok_len });
+                probe_cursor += tok_len;
             }
         }
-        for (buckets, 0..) |ids, b| {
-            std.mem.sort(u32, ids, bytes, struct {
-                fn lt(ctx: []const ?[]const u8, x: u32, y: u32) bool {
-                    return secondClass(ctx[x].?) < secondClass(ctx[y].?);
-                }
-            }.lt);
-            var i: u32 = 0;
-            for (&self.second_off[b], 0..) |*off, k| {
-                while (i < ids.len and secondClass(bytes[ids[i]].?) < k) i += 1;
-                off.* = i;
+
+        for (0..256) |b| {
+            std.mem.copyBackwards(u32, self.second_off[b][1 .. SECOND_BYTES + 1], self.second_off[b][0..SECOND_BYTES]);
+            self.second_off[b][0] = 0;
+            self.by_first_single[b] = single_buckets[b];
+            const slice = multi_lists[b].slice();
+            const ids = slice.items(.id);
+            const offs = slice.items(.off);
+            const lens = slice.items(.len);
+            for (ids, offs, lens) |id, *off, *len| {
+                const tok = bytes[id].?;
+                const tok_len: u32 = @intCast(tok.len);
+                @memcpy(probe_buf[probe_cursor..][0..tok.len], tok);
+                off.* = probe_cursor;
+                len.* = tok_len;
+                probe_cursor += tok_len;
             }
-            self.by_first[b] = ids;
+            self.by_first_multi[b] = slice;
         }
+        std.debug.assert(probe_cursor == total_probe_len);
+
+        self.probe_bytes = probe_buf;
         self.string_plain = plain.slice();
         self.max_plain_chars = max_plain_chars;
-        self.string_other = other;
+        self.string_other = other.slice();
         return self;
     }
 
@@ -121,17 +195,13 @@ pub const TokenBytes = struct {
     }
 };
 
-/// Class 0 = single-byte token, 1 + c = second byte c.
-const SECOND_CLASSES = 257;
+/// Number of distinct second-byte values for multi-byte tokens (`0..255`).
+const SECOND_BYTES = 256;
 
 fn probeable(maybe: ?[]const u8, id: usize, eos_id: ?u32) ?[]const u8 {
     const b = maybe orelse return null;
     if (b.len == 0 or (eos_id != null and id == eos_id.?)) return null;
     return b;
-}
-
-fn secondClass(b: []const u8) usize {
-    return if (b.len == 1) 0 else 1 + @as(usize, b[1]);
 }
 
 fn isStringPlain(b: []const u8) bool {
@@ -265,9 +335,12 @@ pub fn buildMask(
                 count += @intFromBool(ok);
             }
         }
-        for (token_bytes.string_other) |id| {
+        const other_ids = token_bytes.string_other.items(.id);
+        const other_offs = token_bytes.string_other.items(.off);
+        const other_lens = token_bytes.string_other.items(.len);
+        for (other_ids, other_offs, other_lens) |id, off, len| {
             probed += 1;
-            if (try probeToken(grammar, snap, token_bytes.bytes[id].?)) {
+            if (try probeToken(grammar, snap, token_bytes.probe_bytes[off..][0..len])) {
                 mask[id] = true;
                 count += 1;
             }
@@ -278,21 +351,27 @@ pub fn buildMask(
         // byte leaves behind. Single-byte tokens are decided by the first
         // level alone.
         const first = try grammar.allowedBytes();
-        for (token_bytes.by_first, 0..) |bucket, b| {
+        for (0..256) |b| {
             if (!first.contains(@intCast(b))) continue;
-            const off = token_bytes.second_off[b];
-            for (bucket[off[0]..off[1]]) |id| {
-                mask[id] = true;
-                count += 1;
-            }
+            const singles = token_bytes.by_first_single[b];
+            for (singles) |id| mask[id] = true;
+            count += @intCast(singles.len);
+            const multi = token_bytes.by_first_multi[b];
+            if (multi.len == 0) continue;
             try grammar.restoreFrom(snap);
             _ = try grammar.acceptByteFast(@intCast(b));
             const second = try grammar.allowedBytes();
-            for (1..SECOND_CLASSES) |k| {
-                if (!second.contains(@intCast(k - 1))) continue;
-                for (bucket[off[k]..off[k + 1]]) |id| {
+            const ids = multi.items(.id);
+            const offs = multi.items(.off);
+            const lens = multi.items(.len);
+            const sec_off = token_bytes.second_off[b];
+            for (0..SECOND_BYTES) |c| {
+                if (!second.contains(@intCast(c))) continue;
+                const lo = sec_off[c];
+                const hi = sec_off[c + 1];
+                for (ids[lo..hi], offs[lo..hi], lens[lo..hi]) |id, off, len| {
                     probed += 1;
-                    if (try probeToken(grammar, snap, token_bytes.bytes[id].?)) {
+                    if (try probeToken(grammar, snap, token_bytes.probe_bytes[off..][0..len])) {
                         mask[id] = true;
                         count += 1;
                     }
@@ -1009,4 +1088,310 @@ test "buildMask: empty string_plain has max_plain_chars == 0 and matches bruteMa
         try testing.expectEqualSlices(bool, &brute, &fast);
         try testing.expectEqual(naive_allowed, res.allowed);
     }
+}
+
+fn verifyProbeSoAInvariants(tb: *const TokenBytes) !void {
+    var expected_probeable: usize = 0;
+    for (tb.bytes, 0..) |maybe, id| {
+        if (probeable(maybe, id, tb.eos_id) != null) expected_probeable += 1;
+    }
+
+    var cursor: u32 = 0;
+
+    // 1. string_other SoA entries occupy the front of `probe_bytes` sequentially.
+    const other_ids = tb.string_other.items(.id);
+    const other_offs = tb.string_other.items(.off);
+    const other_lens = tb.string_other.items(.len);
+    try testing.expectEqual(tb.string_other.len, other_ids.len);
+    try testing.expectEqual(tb.string_other.len, other_offs.len);
+    try testing.expectEqual(tb.string_other.len, other_lens.len);
+    for (other_ids, other_offs, other_lens) |id, off, len| {
+        const tok = tb.bytes[id].?;
+        try testing.expect(!isStringPlain(tok));
+        try testing.expectEqual(cursor, off);
+        try testing.expectEqual(@as(u32, @intCast(tok.len)), len);
+        try testing.expectEqualSlices(u8, tok, tb.probe_bytes[off..][0..len]);
+        cursor += len;
+    }
+
+    // 2. by_first_single and by_first_multi (in `(b, c)` walk order).
+    var bucket_total: usize = 0;
+    for (0..256) |b| {
+        for (tb.by_first_single[b]) |id| {
+            const tok = tb.bytes[id].?;
+            try testing.expectEqual(@as(usize, 1), tok.len);
+            try testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
+            bucket_total += 1;
+        }
+        const multi = tb.by_first_multi[b];
+        const offs_table = tb.second_off[b];
+        try testing.expectEqual(@as(u32, 0), offs_table[0]);
+        try testing.expectEqual(@as(u32, @intCast(multi.len)), offs_table[SECOND_BYTES]);
+        const ids = multi.items(.id);
+        const offs = multi.items(.off);
+        const lens = multi.items(.len);
+        try testing.expectEqual(multi.len, ids.len);
+        try testing.expectEqual(multi.len, offs.len);
+        try testing.expectEqual(multi.len, lens.len);
+        for (0..SECOND_BYTES) |c| {
+            const lo = offs_table[c];
+            const hi = offs_table[c + 1];
+            try testing.expect(lo <= hi);
+            for (ids[lo..hi], offs[lo..hi], lens[lo..hi]) |id, off, len| {
+                const tok = tb.bytes[id].?;
+                try testing.expect(tok.len >= 2);
+                try testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
+                try testing.expectEqual(@as(u8, @intCast(c)), tok[1]);
+                try testing.expectEqual(cursor, off);
+                try testing.expectEqual(@as(u32, @intCast(tok.len)), len);
+                try testing.expectEqualSlices(u8, tok, tb.probe_bytes[off..][0..len]);
+                cursor += len;
+                bucket_total += 1;
+            }
+        }
+    }
+
+    try testing.expectEqual(tb.probe_bytes.len, @as(usize, cursor));
+    try testing.expectEqual(expected_probeable, bucket_total);
+    try testing.expectEqual(expected_probeable, tb.string_plain.len + tb.string_other.len);
+}
+
+fn countMaskTrue(mask: []const bool) u32 {
+    var n: u32 = 0;
+    for (mask) |v| n += @intFromBool(v);
+    return n;
+}
+
+/// Comprehensive vocab covering all 256 single bytes, all 256 second-byte classes
+/// across key prefixes, multi-byte JSON fragments, `string_other` edge cases, and
+/// duplicate byte sequences at distinct token IDs.
+fn comprehensiveProbeVocab(a: std.mem.Allocator) ![]?[]const u8 {
+    var list: std.ArrayList(?[]const u8) = .empty;
+
+    // All 256 single-byte tokens.
+    for (0..256) |b| try list.append(a, try a.dupe(u8, &[_]u8{@intCast(b)}));
+
+    // Duplicate single-byte tokens at distinct IDs.
+    for ([_]u8{ '{', '}', '[', ']', '"', ',', ':', '\\', 't', 'f', '0', '-', 'a', '\n', 0x00, 0x80 }) |b| {
+        try list.append(a, try a.dupe(u8, &[_]u8{b}));
+    }
+
+    // All 256 second-byte classes (0x00..0xFF) for multiple representative first bytes.
+    for ([_]u8{ '{', '"', '[', 't', 'f', '-', '0', ',', ':', '\\', 'a' }) |first_b| {
+        for (0..256) |sec_b| {
+            try list.append(a, try a.dupe(u8, &[_]u8{ first_b, @intCast(sec_b) }));
+        }
+    }
+
+    // Multi-byte JSON tokens, escapes, control chars, incomplete/invalid UTF-8, and duplicates.
+    const frags = [_][]const u8{
+        "{\"",
+        "{\"ok\":",
+        "\"ok\":true,",
+        "\"ok\":false,",
+        "\"num\":-12.5e+2,",
+        "\"arr\":[1,2,3],",
+        "\"mode\":\"fast\",",
+        "\"mode\":\"slow\",",
+        "\"text\":\"",
+        "true",
+        "true", // duplicate
+        "false",
+        "false", // duplicate
+        "null",
+        "fast",
+        "slow",
+        "\"fast\"",
+        "\"slow\"",
+        "\"fast\"", // duplicate
+        "-12.5e+2",
+        "0.25",
+        "1e-3",
+        "123",
+        "[1,",
+        "2,3]",
+        "],\"",
+        "}\n",
+        "\"\"",
+        "\\\"",
+        "\\\\",
+        "\\n",
+        "\\n", // duplicate string_other
+        "\\t",
+        "\\u00",
+        "\\u00e9",
+        "\\u00e9\"",
+        "a\"b",
+        "a\"b", // duplicate string_other
+        "x\\y",
+        "hi\x00lo",
+        "hi\x1flo",
+        "line\nbreak",
+        "tab\there",
+        "\xc3", // truncated 2-byte UTF-8
+        "\xe4\xb8", // truncated 3-byte UTF-8
+        "\xf0\x9f\x98", // truncated 4-byte UTF-8
+        "\x80\xbf", // stray continuations
+        "a\x80b", // invalid interior continuation
+        "\xff\xfe", // invalid UTF-8 bytes
+        "hello",
+        "hello", // duplicate string_plain
+        "日本",
+        "😀!",
+        "\"}}",
+    };
+    for (frags) |f| try list.append(a, try a.dupe(u8, f));
+
+    // Non-probeable entries (empty, null, EOS).
+    try list.append(a, try a.dupe(u8, ""));
+    try list.append(a, null);
+    try list.append(a, null); // EOS at last index
+    return list.toOwnedSlice(a);
+}
+
+test "TokenBytes ProbeToken SoA: probe_bytes layout, second_off ranges, and byte invariants" {
+    // 1. Synthetic vocab
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        const vocab = try syntheticVocab(arena.allocator());
+        var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
+        defer tb.deinit();
+        try verifyProbeSoAInvariants(&tb);
+    }
+    // 2. UTF-8 rich vocab
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        const vocab = try utf8RichVocab(arena.allocator());
+        var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
+        defer tb.deinit();
+        try verifyProbeSoAInvariants(&tb);
+    }
+    // 3. Comprehensive vocab with all 256 second-byte classes and duplicates
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        const vocab = try comprehensiveProbeVocab(arena.allocator());
+        var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
+        defer tb.deinit();
+        try verifyProbeSoAInvariants(&tb);
+    }
+    // 4. Completely empty / non-probeable vocab
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        const a = arena.allocator();
+        const vocab = try a.alloc(?[]const u8, 3);
+        vocab[0] = try a.dupe(u8, "");
+        vocab[1] = null;
+        vocab[2] = null;
+        var tb = try TokenBytes.init(arena, vocab, 2);
+        defer tb.deinit();
+        try verifyProbeSoAInvariants(&tb);
+        try testing.expectEqual(@as(usize, 0), tb.probe_bytes.len);
+        try testing.expectEqual(@as(usize, 0), tb.string_other.len);
+        try testing.expectEqual(@as(usize, 0), tb.string_plain.len);
+    }
+}
+
+test "buildMask: ProbeToken SoA bit-exact parity across JSON states, second classes, duplicates, and string_other" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","properties":{
+        \\  "ok":{"type":"boolean"},
+        \\  "num":{"type":"number"},
+        \\  "arr":{"type":"array","items":{"type":"integer"}},
+        \\  "mode":{"enum":["fast","slow"]},
+        \\  "text":{"type":"string","maxLength":16},
+        \\  "nested":{"type":"object","properties":{"flag":{"type":"boolean"}},"required":["flag"],"additionalProperties":false}
+        \\},"required":["ok","num","arr","mode","text","nested"],"additionalProperties":false}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const vocab = try comprehensiveProbeVocab(arena.allocator());
+    var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
+    defer tb.deinit();
+
+    const fast = try testing.allocator.alloc(bool, vocab.len);
+    defer testing.allocator.free(fast);
+    const brute = try testing.allocator.alloc(bool, vocab.len);
+    defer testing.allocator.free(brute);
+
+    const doc = "{\"ok\":false,\"num\":-12.5e+2,\"arr\":[0,1,23],\"mode\":\"fast\",\"text\":\"a\\\"b\\\\\\n\\u00e9日本\",\"nested\":{\"flag\":true}}";
+    for (doc) |byte| {
+        const res = try buildMask(&g, &tb, fast);
+        try bruteMask(&g, &tb, brute);
+        try testing.expectEqualSlices(bool, brute, fast);
+        try testing.expectEqual(countMaskTrue(brute), res.allowed);
+        try testing.expect(try g.acceptByte(byte));
+    }
+    try testing.expect(g.isComplete());
+
+    // Final complete state (EOS allowed, trailing structural rejected).
+    const final_res = try buildMask(&g, &tb, fast);
+    try bruteMask(&g, &tb, brute);
+    try testing.expectEqualSlices(bool, brute, fast);
+    try testing.expectEqual(countMaskTrue(brute), final_res.allowed);
+    try testing.expect(fast[vocab.len - 1]);
+}
+
+test "buildMask: empty buckets, single-only buckets, multi-only buckets, and duplicates match bruteMask" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","properties":{"a":{"type":"string","maxLength":4},"b":{"type":"boolean"}},"required":["a","b"],"additionalProperties":false}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const a = arena.allocator();
+    const pieces = [_]?[]const u8{
+        "{", // single-only bucket '{' (duplicated below)
+        "{",
+        "\"a\":", // multi-only bucket '"' has both single & multi; 't' below is multi-only
+        "\"",
+        "\"b\":",
+        "\"x\"",
+        "\"x\"", // duplicate multi-byte string_other
+        "x", // single-only bucket 'x'
+        "true", // multi-only bucket 't' (no single-byte 't')
+        "true", // duplicate multi-only
+        "tr",
+        ",", // single-only bucket ','
+        "}", // single-only bucket '}'
+        "\\n", // multi-only bucket '\\'
+        "\x80", // single-only invalid UTF-8
+        "\xc3", // single-only truncated UTF-8
+        "",
+        null, // EOS
+    };
+    const vocab = try a.alloc(?[]const u8, pieces.len);
+    for (pieces, 0..) |maybe, i| vocab[i] = if (maybe) |p| try a.dupe(u8, p) else null;
+
+    var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
+    defer tb.deinit();
+    try verifyProbeSoAInvariants(&tb);
+
+    // Verify expected bucket shapes: empty, single-only, multi-only.
+    try testing.expectEqual(@as(usize, 0), tb.by_first_single['z'].len);
+    try testing.expectEqual(@as(usize, 0), tb.by_first_multi['z'].len);
+    try testing.expectEqual(@as(usize, 2), tb.by_first_single['{'].len);
+    try testing.expectEqual(@as(usize, 0), tb.by_first_multi['{'].len);
+    try testing.expectEqual(@as(usize, 0), tb.by_first_single['t'].len);
+    try testing.expectEqual(@as(usize, 3), tb.by_first_multi['t'].len);
+
+    var fast: [pieces.len]bool = undefined;
+    var brute: [pieces.len]bool = undefined;
+
+    const doc = "{\"a\":\"x\\n\",\"b\":true}";
+    for (doc) |byte| {
+        const res = try buildMask(&g, &tb, &fast);
+        try bruteMask(&g, &tb, &brute);
+        try testing.expectEqualSlices(bool, &brute, &fast);
+        try testing.expectEqual(countMaskTrue(&brute), res.allowed);
+        try testing.expect(try g.acceptByte(byte));
+    }
+    const final_res = try buildMask(&g, &tb, &fast);
+    try bruteMask(&g, &tb, &brute);
+    try testing.expectEqualSlices(bool, &brute, &fast);
+    try testing.expectEqual(countMaskTrue(&brute), final_res.allowed);
 }
