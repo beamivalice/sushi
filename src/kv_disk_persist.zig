@@ -790,6 +790,7 @@ pub fn linkSegAt(fs: *const kv_disk_fs.Fs, writer: ?*disk_writer.Writer, root: [
 }
 
 pub fn deleteSegFilesAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, writer: ?*disk_writer.Writer, dir_abs: []const u8, letter: u8, from: usize, to: usize) void {
+    if (from >= to) return;
     for (from..to) |j| {
         const path = std.fmt.allocPrint(allocator, "{s}/{c}{d:0>5}.safetensors", .{ dir_abs, letter, j }) catch continue;
         defer allocator.free(path);

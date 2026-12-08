@@ -3670,11 +3670,11 @@ test "qwen4 ngram wide bf16 batched RowCache insert populates cache across worke
 
         // Zero-cap cache override disables row_cache identically in bill & runtime.
         engram_store.cache_rows_override = 0;
+        defer engram_store.cache_rows_override = null;
         var tbl_zero = try NgramTable.openBf16WithRamBytes(a, root[0..root_len], 128 * (@as(u64, 1) << 30));
         defer tbl_zero.close();
         try testing.expect(tbl_zero.row_cache == null);
         try tbl_zero.gatherBf16Checked(a, &dup_ids, dup_out, 0);
-        engram_store.cache_rows_override = null;
     }
 }
 

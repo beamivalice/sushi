@@ -174,8 +174,8 @@ fn writeQsaHistory(self: *DiskTier, dir_rel: []const u8, cp: *const trunk_mod.SS
     defer meta.deinit(self.allocator);
     var ratio_buf: [16]u8 = undefined;
     var rows_buf: [16]u8 = undefined;
-    var ratio: u32 = 1;
-    var ratio_written = false;
+    var hist_ratio: ?u32 = null;
+    var loop_ratio: ?u32 = null;
     const rows = DiskTier.qsaHistoryRowsOf(cp);
     if (rows > 0) {
         const rs = try std.fmt.bufPrint(&rows_buf, "{d}\x00", .{rows});
@@ -213,21 +213,25 @@ fn writeQsaHistory(self: *DiskTier, dir_rel: []const u8, cp: *const trunk_mod.SS
                 }
             }
         }
-        if (!ratio_written and (l.aux_state.ctx != null or l.qsa_pooled.ctx != null or has_loop_kv)) {
-            if (l.qsa_ratio > 0) ratio = @intCast(l.qsa_ratio);
-            const rs = try std.fmt.bufPrint(&ratio_buf, "{d}\x00", .{l.qsa_ratio});
-            try meta.append(self.allocator, .{ .key = "qsa_ratio", .value = rs[0 .. rs.len - 1] });
-            ratio_written = true;
+        if (has_hist and hist_ratio == null and l.qsa_ratio > 0) {
+            hist_ratio = @intCast(l.qsa_ratio);
+        } else if (has_loop_kv and loop_ratio == null and l.qsa_ratio > 0) {
+            loop_ratio = @intCast(l.qsa_ratio);
         }
     }
     if (list.items.len == 0) return .{};
+    const ratio: u32 = hist_ratio orelse loop_ratio orelse 1;
+    {
+        const rs = try std.fmt.bufPrint(&ratio_buf, "{d}\x00", .{ratio});
+        try meta.append(self.allocator, .{ .key = "qsa_ratio", .value = rs[0 .. rs.len - 1] });
+    }
     // A pooled row covers `ratio` tokens from position 0; extra-pass K/V covers 1 token per row.
     for (list.items) |*t| if (qsaGrowth(t.key, ratio)) |g| {
         t.rows = .{ .axis = @intCast(g.axis), .per_row = g.div };
     };
     const seg = try self.writeSegments(dir_rel, 'q', &list, @intCast(DiskTier.qsaHistoryRowsOf(cp)), qsaGrowth, ratio, prev, .qsa, s);
     errdefer {
-        self.deleteSegFiles(dir_rel, 'q', prev.own.len, seg.segs.len);
+        if (seg.segs.len > prev.own.len) self.deleteSegFiles(dir_rel, 'q', prev.own.len, seg.segs.len);
         self.allocator.free(seg.segs);
     }
     const path = try std.fmt.allocPrint(self.allocator, "{s}/qsa.safetensors", .{dir_rel});
@@ -3969,4 +3973,91 @@ test "deephunt: linkInheritedQsa cleans up already-linked segment files when a l
     defer testing.allocator.free(hseg0);
     try testing.expect(tier.fs.size(hqsa) == null);
     try testing.expect(tier.fs.size(hseg0) == null);
+
+    // Inverted range `from > to` in `deleteSegFiles` must be a safe no-op, never panic.
+    tier.deleteSegFiles(heir_dir, 'q', 3, 1);
+}
+
+test "deephunt: QSA ratio=8 survives when preceded by non-QSA loop extra-KV layer with default ratio=4" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const ssm_cache = @import("../ssm_cache.zig");
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-qsa-loop-ratio-order", 0, 128);
+    defer tier.deinit();
+    tier.seg_span = 256;
+
+    const total_len: usize = 512;
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    try fillCache(&cache, s, 3, total_len, 8, 0.0, .float32);
+    var tokens: [total_len]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 1201);
+
+    // Layer 0: non-QSA looped attention layer (default qsa_ratio=4). Layer 2: QSA layer with qsa_ratio=8.
+    var live: [3]SSMCacheEntry = .{
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4 },
+        .{ .conv_state = makeArange(s, &[_]c_int{ 1, 4, 6 }, 100.0), .ssm_state = makeArange(s, &[_]c_int{ 1, 2, 4, 4 }, 500.0), .initialized = true, .qsa_ratio = 4 },
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 8 },
+    };
+    defer {
+        qwen4_qsa_state.ssmFreeQsaState(&live[0]);
+        qwen4_qsa_state.ssmFreeQsaState(&live[2]);
+        freeHybridEntries(&live);
+    }
+    const le0 = try qwen4_qsa_state.ensureLoopLayerExtra(&live[0], testing.allocator, 2, .dense);
+    le0.extra_kv.?.bound(total_len);
+    for (0..le0.extra_kv.?.entries.len) |ei| {
+        const k_f32 = makeArange(s, &[_]c_int{ 1, 2, @intCast(total_len), 64 }, @floatFromInt(ei + 1));
+        defer _ = mlx.mlx_array_free(k_f32);
+        var k_full = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_full);
+        try mlx.check(mlx.mlx_astype(&k_full, k_f32, .bfloat16, s));
+        const v_f32 = makeArange(s, &[_]c_int{ 1, 2, @intCast(total_len), 64 }, @as(f32, @floatFromInt(ei + 1)) * 100.0);
+        defer _ = mlx.mlx_array_free(v_f32);
+        var v_full = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v_full);
+        try mlx.check(mlx.mlx_astype(&v_full, v_f32, .bfloat16, s));
+        var vw = try le0.extra_kv.?.update(@intCast(ei), k_full, v_full, s, 0);
+        vw.deinit();
+    }
+    live[2].aux_state = makeArange(s, &[_]c_int{ 1, 32, 8 }, 700.0);
+    live[2].qsa_pooled = makeArange(s, &[_]c_int{ 1, 64, 8 }, 800.0);
+    live[2].qsa_ratio = 8;
+    live[2].qsa_hist_rows = @intCast(total_len);
+
+    var cps = [_]trunk_mod.SSMCheckpoint{
+        try ssm_cache.captureSsmCheckpointWith(testing.allocator, &live, total_len, s, &qwen4_qsa_state.ssm_hooks),
+    };
+    defer cps[0].deinit(testing.allocator);
+    try qwen4_qsa_state.attachLoopExtraToCheckpoint(&cps[0], &live, s);
+    try qwen4_qsa_state.attachQsaHistoryToLatest(&cps, &live, s);
+
+    _ = try tier.appendCommit(cache.entries, total_len, cache.config, &tokens, false, &cps, s);
+    try testing.expectEqual(@as(usize, 1), tier.entries.items[0].qsa_segs.len);
+    const eid = tier.entries.items[0].id;
+    const q0_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/q00000.safetensors", .{ tier.root, eid });
+    defer testing.allocator.free(q0_path);
+    {
+        const rd = tier.reading();
+        defer rd.end();
+        var loaded = try tier.fs.loadTensors(q0_path, rd.s);
+        defer loaded.deinit();
+        const seg0 = loaded.get("l2.pooled") orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(c_int, 32), mlx.getShape(seg0)[1]);
+    }
+    const qpath = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/qsa.safetensors", .{ tier.root, eid });
+    defer testing.allocator.free(qpath);
+    {
+        const rd = tier.reading();
+        defer rd.end();
+        var loaded = try tier.fs.loadTensors(qpath, rd.s);
+        defer loaded.deinit();
+        try testing.expectEqualStrings("8", loaded.getMeta("qsa_ratio") orelse return error.TestUnexpectedResult);
+    }
 }
