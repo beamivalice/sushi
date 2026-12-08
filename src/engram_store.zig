@@ -319,6 +319,11 @@ pub const RowCache = struct {
     pub const WAYS = 8;
     const VecU32 = @Vector(WAYS, u32);
     pub const EMPTY = std.math.maxInt(u32);
+    /// Minimum `keys.len` before issuing software cache prefetches (`32768` u32s = `128 KiB`, exceeding L1D).
+    /// Smaller caches stay L1-resident and skip all prefetch instructions.
+    pub const PREFETCH_MIN_KEYS: usize = 32768;
+    /// Lookahead distance in elements for batched `RowCache` key-set prefetches.
+    pub const PREFETCH_DIST: usize = 8;
     pub const DOORKEEPER_MIN_BITS: u64 = 1024;
     pub const DOORKEEPER_MAX_BITS: u64 = 64 << 20;
 
@@ -431,12 +436,27 @@ pub const RowCache = struct {
         return (id % (self.keys.len / WAYS)) * WAYS;
     }
 
-    fn find(self: *const RowCache, id: u32) ?usize {
+    fn findInSet(self: *const RowCache, base: usize, id: u32) ?usize {
         if (id == EMPTY) return null;
-        const base = self.set(id);
         const kv: VecU32 = self.keys[base..][0..WAYS].*;
         const eq = kv == @as(VecU32, @splat(id));
         return if (std.simd.firstTrue(eq)) |lane| base + @as(usize, lane) else null;
+    }
+
+    fn find(self: *const RowCache, id: u32) ?usize {
+        if (id == EMPTY) return null;
+        return self.findInSet(self.set(id), id);
+    }
+
+    inline fn prefetchKeyBase(self: *const RowCache, base: usize) void {
+        // Locality 3 (`prfm pldl1keep` on ARM64 / `prefetcht0` on x86-64) pulls the 8-way key set
+        // into L1D/L2; lower locality hints (`pldl3keep`) do not hide L2/SLC/DRAM stalls on Apple Silicon.
+        @prefetch(&self.keys[base], .{ .rw = .read, .locality = 3, .cache = .data });
+    }
+
+    inline fn prefetchKeySet(self: *const RowCache, id: u32) void {
+        if (id == EMPTY) return;
+        self.prefetchKeyBase(self.set(id));
     }
 
     /// Probes all `WAYS` keys in the set at `base` in one `@Vector(WAYS, u32)` load.
@@ -518,6 +538,13 @@ pub const RowCache = struct {
         defer self.unlock();
         const parts = hostParts(ids.len);
         if (parts <= 1) {
+            if (self.keys.len >= PREFETCH_MIN_KEYS and ids.len > PREFETCH_DIST) {
+                for (ids, 0..) |id, i| {
+                    if (i + PREFETCH_DIST < ids.len) self.prefetchKeySet(ids[i + PREFETCH_DIST]);
+                    if (self.find(id) == null) return false;
+                }
+                return true;
+            }
             for (ids) |id| if (self.find(id) == null) return false;
             return true;
         }
@@ -528,15 +555,60 @@ pub const RowCache = struct {
             fn run(p: *@This(), part: usize, nparts: usize) void {
                 const lo = part * p.ids.len / nparts;
                 const hi = (part + 1) * p.ids.len / nparts;
-                for (p.ids[lo..hi]) |id| {
-                    if (p.missed.load(.monotonic)) return;
-                    if (p.cache.find(id) == null) return p.missed.store(true, .monotonic);
+                const slice = p.ids[lo..hi];
+                if (p.cache.keys.len >= PREFETCH_MIN_KEYS and slice.len > PREFETCH_DIST) {
+                    for (slice, 0..) |id, idx| {
+                        if (p.missed.load(.monotonic)) return;
+                        if (idx + PREFETCH_DIST < slice.len) p.cache.prefetchKeySet(slice[idx + PREFETCH_DIST]);
+                        if (p.cache.find(id) == null) return p.missed.store(true, .monotonic);
+                    }
+                } else {
+                    for (slice) |id| {
+                        if (p.missed.load(.monotonic)) return;
+                        if (p.cache.find(id) == null) return p.missed.store(true, .monotonic);
+                    }
                 }
             }
         };
         var probe: Probe = .{ .cache = self, .ids = ids };
         fanOut(parts, &probe, Probe.run);
         return !probe.missed.load(.monotonic);
+    }
+
+    inline fn tryLookupAllSerialLocked(
+        self: *RowCache,
+        comptime do_prefetch: bool,
+        ids: []const u32,
+        w: []u8,
+        s: []u8,
+        scales_ram: ?[]const u8,
+        sdim: u32,
+    ) bool {
+        for (ids, 0..) |id, i| {
+            if (comptime do_prefetch) {
+                if (i + PREFETCH_DIST < ids.len) self.prefetchKeySet(ids[i + PREFETCH_DIST]);
+            }
+            if (self.find(id) == null) return false;
+            if (sdim > 0 and self.sl == 0) {
+                const need_end = (@as(u64, id) + 1) * @as(u64, sdim);
+                if (need_end > scales_ram.?.len) return false;
+            }
+        }
+        for (ids, 0..) |id, i| {
+            if (comptime do_prefetch) {
+                if (i + PREFETCH_DIST < ids.len) self.prefetchKeySet(ids[i + PREFETCH_DIST]);
+            }
+            const slot = self.find(id).?;
+            self.bump(slot);
+            if (self.wl > 0) @memcpy(w[i * self.wl ..][0..self.wl], self.w[slot * self.wl ..][0..self.wl]);
+            if (self.sl > 0) {
+                @memcpy(s[i * self.sl ..][0..self.sl], self.s[slot * self.sl ..][0..self.sl]);
+            } else if (sdim > 0) {
+                @memcpy(s[i * sdim ..][0..sdim], scales_ram.?[@as(usize, id) * sdim ..][0..sdim]);
+            }
+        }
+        self.hits += ids.len;
+        return true;
     }
 
     /// Copies all rows of `ids` into `w` and `s` iff every id is resident in the cache; on any miss returns `false`
@@ -552,25 +624,10 @@ pub const RowCache = struct {
         defer self.unlock();
         const parts = hostParts(ids.len);
         if (parts <= 1) {
-            for (ids) |id| {
-                if (self.find(id) == null) return false;
-                if (sdim > 0 and self.sl == 0) {
-                    const need_end = (@as(u64, id) + 1) * @as(u64, sdim);
-                    if (need_end > scales_ram.?.len) return false;
-                }
+            if (self.keys.len >= PREFETCH_MIN_KEYS and ids.len > PREFETCH_DIST) {
+                return self.tryLookupAllSerialLocked(true, ids, w, s, scales_ram, sdim);
             }
-            for (ids, 0..) |id, i| {
-                const slot = self.find(id).?;
-                self.bump(slot);
-                if (self.wl > 0) @memcpy(w[i * self.wl ..][0..self.wl], self.w[slot * self.wl ..][0..self.wl]);
-                if (self.sl > 0) {
-                    @memcpy(s[i * self.sl ..][0..self.sl], self.s[slot * self.sl ..][0..self.sl]);
-                } else if (sdim > 0) {
-                    @memcpy(s[i * sdim ..][0..sdim], scales_ram.?[@as(usize, id) * sdim ..][0..sdim]);
-                }
-            }
-            self.hits += ids.len;
-            return true;
+            return self.tryLookupAllSerialLocked(false, ids, w, s, scales_ram, sdim);
         }
         const Probe = struct {
             cache: *const RowCache,
@@ -581,12 +638,25 @@ pub const RowCache = struct {
             fn run(p: *@This(), part: usize, nparts: usize) void {
                 const lo = part * p.ids.len / nparts;
                 const hi = (part + 1) * p.ids.len / nparts;
-                for (p.ids[lo..hi]) |id| {
-                    if (p.missed.load(.monotonic)) return;
-                    if (p.cache.find(id) == null) return p.missed.store(true, .monotonic);
-                    if (p.sdim > 0 and p.cache.sl == 0) {
-                        const need_end = (@as(u64, id) + 1) * @as(u64, p.sdim);
-                        if (need_end > p.scales_ram.?.len) return p.missed.store(true, .monotonic);
+                const slice = p.ids[lo..hi];
+                if (p.cache.keys.len >= PREFETCH_MIN_KEYS and slice.len > PREFETCH_DIST) {
+                    for (slice, 0..) |id, idx| {
+                        if (p.missed.load(.monotonic)) return;
+                        if (idx + PREFETCH_DIST < slice.len) p.cache.prefetchKeySet(slice[idx + PREFETCH_DIST]);
+                        if (p.cache.find(id) == null) return p.missed.store(true, .monotonic);
+                        if (p.sdim > 0 and p.cache.sl == 0) {
+                            const need_end = (@as(u64, id) + 1) * @as(u64, p.sdim);
+                            if (need_end > p.scales_ram.?.len) return p.missed.store(true, .monotonic);
+                        }
+                    }
+                } else {
+                    for (slice) |id| {
+                        if (p.missed.load(.monotonic)) return;
+                        if (p.cache.find(id) == null) return p.missed.store(true, .monotonic);
+                        if (p.sdim > 0 and p.cache.sl == 0) {
+                            const need_end = (@as(u64, id) + 1) * @as(u64, p.sdim);
+                            if (need_end > p.scales_ram.?.len) return p.missed.store(true, .monotonic);
+                        }
                     }
                 }
             }
@@ -604,12 +674,13 @@ pub const RowCache = struct {
             scales_ram: ?[]const u8,
             sdim: u32,
             base_tick: u32,
-            fn run(c: *const @This(), part: usize, nparts: usize) void {
-                const lo = part * c.ids.len / nparts;
-                const hi = (part + 1) * c.ids.len / nparts;
+            inline fn copySlice(c: *const @This(), comptime do_prefetch: bool, slice: []const u32, lo: usize) void {
                 const wl = c.cache.wl;
                 const sl = c.cache.sl;
-                for (c.ids[lo..hi], lo..) |id, i| {
+                for (slice, lo.., 0..) |id, i, idx| {
+                    if (comptime do_prefetch) {
+                        if (idx + PREFETCH_DIST < slice.len) c.cache.prefetchKeySet(slice[idx + PREFETCH_DIST]);
+                    }
                     const slot = c.cache.find(id).?;
                     if (wl > 0) @memcpy(c.w[i * wl ..][0..wl], c.cache.w[slot * wl ..][0..wl]);
                     if (sl > 0) {
@@ -618,11 +689,57 @@ pub const RowCache = struct {
                         @memcpy(c.s[i * c.sdim ..][0..c.sdim], c.scales_ram.?[@as(usize, id) * c.sdim ..][0..c.sdim]);
                     }
                 }
+            }
+            fn run(c: *const @This(), part: usize, nparts: usize) void {
+                const lo = part * c.ids.len / nparts;
+                const hi = (part + 1) * c.ids.len / nparts;
+                const slice = c.ids[lo..hi];
+                const do_prefetch = c.cache.keys.len >= PREFETCH_MIN_KEYS;
+                if (do_prefetch and slice.len > PREFETCH_DIST) {
+                    c.copySlice(true, slice, lo);
+                } else {
+                    c.copySlice(false, slice, lo);
+                }
                 const nsets = c.cache.keys.len / WAYS;
-                for (c.ids, 1..) |id, step| {
-                    const si = id % nsets;
-                    if (si % nparts != part) continue;
-                    if (c.cache.find(id)) |slot| c.cache.ages[slot] = c.base_tick +% @as(u32, @truncate(step));
+                if (do_prefetch) {
+                    const Pending = struct { base: usize, id: u32, step: u32 };
+                    var ring: [PREFETCH_DIST]Pending = undefined;
+                    var head: usize = 0;
+                    var count: usize = 0;
+                    for (c.ids, 1..) |id, step| {
+                        if (id == EMPTY) continue;
+                        const si = id % nsets;
+                        if (si % nparts != part) continue;
+                        const base = si * WAYS;
+                        c.cache.prefetchKeyBase(base);
+                        const entry: Pending = .{ .base = base, .id = id, .step = @truncate(step) };
+                        if (count == PREFETCH_DIST) {
+                            const old = ring[head];
+                            if (c.cache.findInSet(old.base, old.id)) |slot| {
+                                c.cache.ages[slot] = c.base_tick +% old.step;
+                            }
+                            ring[head] = entry;
+                            head = if (head + 1 == PREFETCH_DIST) 0 else head + 1;
+                        } else {
+                            ring[count] = entry;
+                            count += 1;
+                        }
+                    }
+                    for (0..count) |k| {
+                        const old = ring[(head + k) % PREFETCH_DIST];
+                        if (c.cache.findInSet(old.base, old.id)) |slot| {
+                            c.cache.ages[slot] = c.base_tick +% old.step;
+                        }
+                    }
+                } else {
+                    for (c.ids, 1..) |id, step| {
+                        if (id == EMPTY) continue;
+                        const si = id % nsets;
+                        if (si % nparts != part) continue;
+                        if (c.cache.findInSet(si * WAYS, id)) |slot| {
+                            c.cache.ages[slot] = c.base_tick +% @as(u32, @truncate(step));
+                        }
+                    }
                 }
             }
         };
@@ -633,18 +750,21 @@ pub const RowCache = struct {
         return true;
     }
 
-    /// Copies each cached row of `ids` into its row of `w` and `s`; the positions of the others go to `missed`, whose
-    /// count it returns.
-    pub fn lookup(self: *RowCache, ids: []const u32, w: []u8, s: []u8, missed: []u32) usize {
-        return self.lookupWithScales(ids, w, s, missed, null, 0);
-    }
-
-    /// Like `lookup`, sourcing scale bytes for hits from `scales_ram` when `self.sl == 0` and `sdim > 0`.
-    pub fn lookupWithScales(self: *RowCache, ids: []const u32, w: []u8, s: []u8, missed: []u32, scales_ram: ?[]const u8, sdim: u32) usize {
-        self.lock();
-        defer self.unlock();
+    inline fn lookupWithScalesLocked(
+        self: *RowCache,
+        comptime do_prefetch: bool,
+        ids: []const u32,
+        w: []u8,
+        s: []u8,
+        missed: []u32,
+        scales_ram: ?[]const u8,
+        sdim: u32,
+    ) usize {
         var k: usize = 0;
         for (ids, 0..) |id, i| {
+            if (comptime do_prefetch) {
+                if (i + PREFETCH_DIST < ids.len) self.prefetchKeySet(ids[i + PREFETCH_DIST]);
+            }
             const slot = self.find(id) orelse {
                 missed[k] = @intCast(i);
                 k += 1;
@@ -672,6 +792,22 @@ pub const RowCache = struct {
         self.hits += ids.len - k;
         self.misses += k;
         return k;
+    }
+
+    /// Copies each cached row of `ids` into its row of `w` and `s`; the positions of the others go to `missed`, whose
+    /// count it returns.
+    pub fn lookup(self: *RowCache, ids: []const u32, w: []u8, s: []u8, missed: []u32) usize {
+        return self.lookupWithScales(ids, w, s, missed, null, 0);
+    }
+
+    /// Like `lookup`, sourcing scale bytes for hits from `scales_ram` when `self.sl == 0` and `sdim > 0`.
+    pub fn lookupWithScales(self: *RowCache, ids: []const u32, w: []u8, s: []u8, missed: []u32, scales_ram: ?[]const u8, sdim: u32) usize {
+        self.lock();
+        defer self.unlock();
+        if (self.keys.len >= PREFETCH_MIN_KEYS and ids.len > PREFETCH_DIST) {
+            return self.lookupWithScalesLocked(true, ids, w, s, missed, scales_ram, sdim);
+        }
+        return self.lookupWithScalesLocked(false, ids, w, s, missed, scales_ram, sdim);
     }
 
     fn insertPairLocked(self: *RowCache, id: u32, w_src: []const u8, s_src: []const u8) void {
@@ -1905,5 +2041,263 @@ test "engram_store RowCache insertPairLocked and parallel insert preserve exact 
                 try testing.expect(ka != wide_cache.keys[base + b]);
             }
         }
+    }
+}
+
+test "engram_store RowCache guarded prefetch: exact hasAll, tryLookupAllWithScales, and lookupWithScales across small and large caches" {
+    const testing = std.testing;
+    const wl: u32 = 4;
+    const sl: u32 = 2;
+    const batch_lens = [_]usize{ 0, 1, 3, 4, 5, 8, 9, 64 };
+    const cache_sizes = [_]u64{ 64, RowCache.PREFETCH_MIN_KEYS };
+
+    for (cache_sizes) |rows| {
+        // Test both cached-scales (`sl > 0`) and RAM-resident-scales (`sl == 0`) modes.
+        for ([_]bool{ false, true }) |resident_scales| {
+            const cache_sl: u32 = if (resident_scales) 0 else sl;
+            var cache = try RowCache.init(testing.allocator, rows, wl, cache_sl);
+            defer cache.deinit();
+
+            // Populate 48 resident ids spread across distinct sets (well within both 64-row and 32768-row caches).
+            const n_resident: usize = 48;
+            const ram_rows: usize = 256;
+            const scales_ram: ?[]u8 = if (resident_scales) try testing.allocator.alloc(u8, ram_rows * sl) else null;
+            defer if (scales_ram) |buf| testing.allocator.free(buf);
+            if (scales_ram) |buf| {
+                for (0..ram_rows) |r| {
+                    buf[r * sl] = @truncate(r ^ 0xA5);
+                    buf[r * sl + 1] = @truncate((r * 7) ^ 0x5A);
+                }
+            }
+
+            {
+                const ins_ids = try testing.allocator.alloc(u32, n_resident);
+                defer testing.allocator.free(ins_ids);
+                const ins_pos = try testing.allocator.alloc(u32, n_resident);
+                defer testing.allocator.free(ins_pos);
+                const ins_w = try testing.allocator.alloc(u8, n_resident * wl);
+                defer testing.allocator.free(ins_w);
+                const ins_s = try testing.allocator.alloc(u8, n_resident * sl);
+                defer testing.allocator.free(ins_s);
+                for (0..n_resident) |i| {
+                    const id: u32 = @intCast(i * 3 + 1); // stays < ram_rows (max = 142)
+                    ins_ids[i] = id;
+                    ins_pos[i] = @intCast(i);
+                    std.mem.writeInt(u32, ins_w[i * wl ..][0..wl], id ^ 0x1357_2468, .little);
+                    ins_s[i * sl] = @truncate(id ^ 0xA5);
+                    ins_s[i * sl + 1] = @truncate((id * 7) ^ 0x5A);
+                }
+                cache.insert(ins_ids, ins_pos, ins_w, if (resident_scales) &.{} else ins_s);
+            }
+
+            // Also insert one high id >= ram_rows to test scales_ram out-of-bounds rejection.
+            const oob_scale_id: u32 = @intCast(ram_rows + 5);
+            {
+                const one_id = [_]u32{oob_scale_id};
+                const one_pos = [_]u32{0};
+                var one_w: [wl]u8 = undefined;
+                std.mem.writeInt(u32, &one_w, oob_scale_id ^ 0x1357_2468, .little);
+                const one_s = [_]u8{ 0x11, 0x22 };
+                cache.insert(&one_id, &one_pos, &one_w, if (resident_scales) &.{} else &one_s);
+            }
+
+            for (batch_lens) |len| {
+                const ids = try testing.allocator.alloc(u32, len);
+                defer testing.allocator.free(ids);
+                const w_out = try testing.allocator.alloc(u8, len * wl);
+                defer testing.allocator.free(w_out);
+                const s_out = try testing.allocator.alloc(u8, len * sl);
+                defer testing.allocator.free(s_out);
+                const missed = try testing.allocator.alloc(u32, len);
+                defer testing.allocator.free(missed);
+
+                // 1. All-hit batch (with deliberate repeats when len > n_resident) + tick wrap-around.
+                for (0..len) |i| ids[i] = @intCast((i % n_resident) * 3 + 1);
+                try testing.expect(cache.hasAll(ids));
+
+                cache.tick = std.math.maxInt(u32) - 2;
+                const hits_before = cache.hits;
+                const misses_before = cache.misses;
+                @memset(w_out, 0xCC);
+                @memset(s_out, 0xDD);
+                try testing.expect(cache.tryLookupAllWithScales(ids, w_out, s_out, scales_ram, sl));
+                try testing.expectEqual(hits_before + len, cache.hits);
+                try testing.expectEqual(misses_before, cache.misses);
+                const expected_tick = (std.math.maxInt(u32) - 2) +% @as(u32, @truncate(len));
+                try testing.expectEqual(expected_tick, cache.tick);
+
+                for (ids, 0..) |id, i| {
+                    try testing.expectEqual(id ^ 0x1357_2468, std.mem.readInt(u32, w_out[i * wl ..][0..wl], .little));
+                    try testing.expectEqual(@as(u8, @truncate(id ^ 0xA5)), s_out[i * sl]);
+                    try testing.expectEqual(@as(u8, @truncate((id * 7) ^ 0x5A)), s_out[i * sl + 1]);
+                }
+                // Verify each resident id's LRU age reflects its last occurrence in `ids` under wrap-around.
+                for (ids, 0..) |id, i| {
+                    var last = i;
+                    for (i + 1..len) |j| if (ids[j] == id) {
+                        last = j;
+                    };
+                    if (last == i) {
+                        const slot = cache.find(id).?;
+                        const want_age = (std.math.maxInt(u32) - 2) +% @as(u32, @truncate(i + 1));
+                        try testing.expectEqual(want_age, cache.ages[slot]);
+                    }
+                }
+
+                // 2. Mixed hits, misses, and EMPTY sentinels: verify hasAll == false,
+                //    tryLookupAllWithScales == false (zero stat/tick mutation), and exact lookupWithScales.
+                if (len > 0) {
+                    var expected_misses: [64]u32 = undefined;
+                    var exp_k: usize = 0;
+                    for (0..len) |i| {
+                        if (i == len - 1) {
+                            ids[i] = RowCache.EMPTY;
+                            expected_misses[exp_k] = @intCast(i);
+                            exp_k += 1;
+                        } else if (i % 4 == 1) {
+                            ids[i] = 900_000 + @as(u32, @intCast(i)); // absent miss
+                            expected_misses[exp_k] = @intCast(i);
+                            exp_k += 1;
+                        } else if (resident_scales and i % 7 == 3) {
+                            ids[i] = oob_scale_id; // cached key, but scales_ram OOB -> miss
+                            expected_misses[exp_k] = @intCast(i);
+                            exp_k += 1;
+                        } else {
+                            ids[i] = @intCast((i % n_resident) * 3 + 1);
+                        }
+                    }
+
+                    // hasAll must be false whenever any miss or EMPTY is present (last element is always EMPTY).
+                    try testing.expect(!cache.hasAll(ids));
+
+                    const saved_tick = cache.tick;
+                    const saved_hits = cache.hits;
+                    const saved_misses = cache.misses;
+                    try testing.expect(!cache.tryLookupAllWithScales(ids, w_out, s_out, scales_ram, sl));
+                    try testing.expectEqual(saved_tick, cache.tick);
+                    try testing.expectEqual(saved_hits, cache.hits);
+                    try testing.expectEqual(saved_misses, cache.misses);
+
+                    // lookupWithScales with wrap-around tick must return exact miss indices and hit payloads.
+                    cache.tick = std.math.maxInt(u32) - 1;
+                    const l_hits_before = cache.hits;
+                    const l_misses_before = cache.misses;
+                    @memset(w_out, 0xEE);
+                    @memset(s_out, 0xFF);
+                    const got_k = cache.lookupWithScales(ids, w_out, s_out, missed, scales_ram, sl);
+                    try testing.expectEqual(exp_k, got_k);
+                    try testing.expectEqualSlices(u32, expected_misses[0..exp_k], missed[0..got_k]);
+                    try testing.expectEqual(l_hits_before + (len - exp_k), cache.hits);
+                    try testing.expectEqual(l_misses_before + exp_k, cache.misses);
+                    try testing.expectEqual((std.math.maxInt(u32) - 1) +% @as(u32, @truncate(len - exp_k)), cache.tick);
+
+                    var hit_step: u32 = 0;
+                    var mi: usize = 0;
+                    for (ids, 0..) |id, i| {
+                        if (mi < exp_k and expected_misses[mi] == i) {
+                            mi += 1;
+                            continue;
+                        }
+                        hit_step += 1;
+                        try testing.expectEqual(id ^ 0x1357_2468, std.mem.readInt(u32, w_out[i * wl ..][0..wl], .little));
+                        try testing.expectEqual(@as(u8, @truncate(id ^ 0xA5)), s_out[i * sl]);
+                        try testing.expectEqual(@as(u8, @truncate((id * 7) ^ 0x5A)), s_out[i * sl + 1]);
+                    }
+                    try testing.expectEqual(len - exp_k, @as(usize, hit_step));
+                } else {
+                    // Empty batch lookupWithScales must be an exact no-op.
+                    const saved_tick = cache.tick;
+                    const saved_hits = cache.hits;
+                    const saved_misses = cache.misses;
+                    try testing.expectEqual(@as(usize, 0), cache.lookupWithScales(ids, w_out, s_out, missed, scales_ram, sl));
+                    try testing.expectEqual(saved_tick, cache.tick);
+                    try testing.expectEqual(saved_hits, cache.hits);
+                    try testing.expectEqual(saved_misses, cache.misses);
+                }
+            }
+        }
+    }
+}
+
+test "engram_store RowCache guarded prefetch parallel hasAll and tryLookupAllWithScales match serial ages and payloads" {
+    const testing = std.testing;
+    const wl: u32 = 4;
+    const sl: u32 = 2;
+    const n_wide: usize = HOST_PART_ROWS * 2; // forces parts >= 2 (fanOut)
+    try testing.expect(hostParts(n_wide) >= 2);
+
+    const ids = try testing.allocator.alloc(u32, n_wide);
+    defer testing.allocator.free(ids);
+    const w_out = try testing.allocator.alloc(u8, n_wide * wl);
+    defer testing.allocator.free(w_out);
+    const s_out = try testing.allocator.alloc(u8, n_wide * sl);
+    defer testing.allocator.free(s_out);
+
+    for ([_]u64{ 1024, RowCache.PREFETCH_MIN_KEYS }) |rows| {
+        var cache = try RowCache.init(testing.allocator, rows, wl, sl);
+        defer cache.deinit();
+
+        const n_resident: usize = 256;
+        const ins_ids = try testing.allocator.alloc(u32, n_resident);
+        defer testing.allocator.free(ins_ids);
+        const ins_pos = try testing.allocator.alloc(u32, n_resident);
+        defer testing.allocator.free(ins_pos);
+        const ins_w = try testing.allocator.alloc(u8, n_resident * wl);
+        defer testing.allocator.free(ins_w);
+        const ins_s = try testing.allocator.alloc(u8, n_resident * sl);
+        defer testing.allocator.free(ins_s);
+        for (0..n_resident) |i| {
+            const id: u32 = @intCast(i * 5 + 3);
+            ins_ids[i] = id;
+            ins_pos[i] = @intCast(i);
+            std.mem.writeInt(u32, ins_w[i * wl ..][0..wl], id ^ 0xCAFE_BABE, .little);
+            ins_s[i * sl] = @truncate(id);
+            ins_s[i * sl + 1] = @truncate(id >> 4);
+        }
+        cache.insert(ins_ids, ins_pos, ins_w, ins_s);
+
+        // Build a pseudo-random all-hit batch with heavy repeats across partitions.
+        var last_step: [n_resident]u32 = @splat(0);
+        var rng = std.Random.DefaultPrng.init(0x5054_1E57);
+        for (0..n_wide) |i| {
+            const idx = rng.random().uintLessThan(usize, n_resident);
+            ids[i] = ins_ids[idx];
+            last_step[idx] = @intCast(i + 1);
+        }
+
+        try testing.expect(cache.hasAll(ids));
+
+        // Force tick wrap-around across the 32768-element parallel batch.
+        const start_tick: u32 = std.math.maxInt(u32) - 100;
+        cache.tick = start_tick;
+        @memset(w_out, 0);
+        @memset(s_out, 0);
+        try testing.expect(cache.tryLookupAllWithScales(ids, w_out, s_out, null, 0));
+        try testing.expectEqual(start_tick +% @as(u32, @truncate(n_wide)), cache.tick);
+        try testing.expectEqual(@as(u64, n_wide), cache.hits);
+
+        // Verify sampled & boundary outputs and exact last-occurrence LRU age for every resident id.
+        for (0..n_wide) |i| {
+            const id = ids[i];
+            try testing.expectEqual(id ^ 0xCAFE_BABE, std.mem.readInt(u32, w_out[i * wl ..][0..wl], .little));
+            try testing.expectEqual(@as(u8, @truncate(id)), s_out[i * sl]);
+            try testing.expectEqual(@as(u8, @truncate(id >> 4)), s_out[i * sl + 1]);
+        }
+        for (ins_ids, 0..) |id, idx| {
+            if (last_step[idx] == 0) continue;
+            const slot = cache.find(id).?;
+            try testing.expectEqual(start_tick +% last_step[idx], cache.ages[slot]);
+        }
+
+        // Inject a single EMPTY sentinel near the end of part 1: both hasAll and tryLookupAllWithScales must fail cleanly.
+        const saved_tick = cache.tick;
+        const saved_hits = cache.hits;
+        const saved_id = ids[n_wide - 3];
+        ids[n_wide - 3] = RowCache.EMPTY;
+        try testing.expect(!cache.hasAll(ids));
+        try testing.expect(!cache.tryLookupAllWithScales(ids, w_out, s_out, null, 0));
+        try testing.expectEqual(saved_tick, cache.tick);
+        try testing.expectEqual(saved_hits, cache.hits);
+        ids[n_wide - 3] = saved_id;
     }
 }
