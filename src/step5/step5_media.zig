@@ -1472,7 +1472,7 @@ test "step5 media: normalizeClipChw vectorized parity across tail sizes and extr
         for (0..plane) |p| {
             inline for (0..3) |c| {
                 const want = (@as(f32, @floatFromInt(rgb[p * 3 + c])) / 255.0 - clip_mean[c]) / clip_std[c];
-                try testing.expectApproxEqAbs(want, got[c * plane + p], 1e-6);
+                try testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got[c * plane + p])));
             }
         }
     }

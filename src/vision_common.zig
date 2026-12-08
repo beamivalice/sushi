@@ -285,7 +285,8 @@ pub fn resizeRgbBicubicNormalizedChw(
 
 /// Vectorized conversion of `n` interleaved RGB `u8` pixels (`n * 3` bytes)
 /// into three separate channel `f32` spans (`dst_r`, `dst_g`, `dst_b`, each of
-/// length `n`): `(u8 / 255.0 - mean[c]) / std_dev[c]` via `@Vector(8, f32)` FMA.
+/// length `n`): bit-exact `(@as(f32, @floatFromInt(u8)) / 255.0 - mean[c]) / std_dev[c]`
+/// via `@Vector(8, f32)`.
 pub fn normalizeRgbU8Planes(
     dst_r: []align(1) f32,
     dst_g: []align(1) f32,
@@ -298,22 +299,16 @@ pub fn normalizeRgbU8Planes(
     std.debug.assert(dst_g.len == n and dst_b.len == n);
     std.debug.assert(rgb.len == n * 3);
 
-    const inv_r: f32 = @floatCast(1.0 / (255.0 * @as(f64, std_dev[0])));
-    const inv_g: f32 = @floatCast(1.0 / (255.0 * @as(f64, std_dev[1])));
-    const inv_b: f32 = @floatCast(1.0 / (255.0 * @as(f64, std_dev[2])));
-    const bias_r: f32 = -mean[0] / std_dev[0];
-    const bias_g: f32 = -mean[1] / std_dev[1];
-    const bias_b: f32 = -mean[2] / std_dev[2];
-
     const V8f = @Vector(8, f32);
     const V8u8 = @Vector(8, u8);
     const V24u8 = @Vector(24, u8);
-    const inv_r_v: V8f = @splat(inv_r);
-    const inv_g_v: V8f = @splat(inv_g);
-    const inv_b_v: V8f = @splat(inv_b);
-    const bias_r_v: V8f = @splat(bias_r);
-    const bias_g_v: V8f = @splat(bias_g);
-    const bias_b_v: V8f = @splat(bias_b);
+    const v255: V8f = @splat(255.0);
+    const mean_r_v: V8f = @splat(mean[0]);
+    const mean_g_v: V8f = @splat(mean[1]);
+    const mean_b_v: V8f = @splat(mean[2]);
+    const std_r_v: V8f = @splat(std_dev[0]);
+    const std_g_v: V8f = @splat(std_dev[1]);
+    const std_b_v: V8f = @splat(std_dev[2]);
 
     var p: usize = 0;
     while (p + 8 <= n) : (p += 8) {
@@ -321,15 +316,15 @@ pub fn normalizeRgbU8Planes(
         const r_u8: V8u8 = @shuffle(u8, chunk, undefined, [8]i32{ 0, 3, 6, 9, 12, 15, 18, 21 });
         const g_u8: V8u8 = @shuffle(u8, chunk, undefined, [8]i32{ 1, 4, 7, 10, 13, 16, 19, 22 });
         const b_u8: V8u8 = @shuffle(u8, chunk, undefined, [8]i32{ 2, 5, 8, 11, 14, 17, 20, 23 });
-        dst_r[p..][0..8].* = @mulAdd(V8f, @floatFromInt(r_u8), inv_r_v, bias_r_v);
-        dst_g[p..][0..8].* = @mulAdd(V8f, @floatFromInt(g_u8), inv_g_v, bias_g_v);
-        dst_b[p..][0..8].* = @mulAdd(V8f, @floatFromInt(b_u8), inv_b_v, bias_b_v);
+        dst_r[p..][0..8].* = (@as(V8f, @floatFromInt(r_u8)) / v255 - mean_r_v) / std_r_v;
+        dst_g[p..][0..8].* = (@as(V8f, @floatFromInt(g_u8)) / v255 - mean_g_v) / std_g_v;
+        dst_b[p..][0..8].* = (@as(V8f, @floatFromInt(b_u8)) / v255 - mean_b_v) / std_b_v;
     }
     while (p < n) : (p += 1) {
         const base = p * 3;
-        dst_r[p] = @mulAdd(f32, @floatFromInt(rgb[base]), inv_r, bias_r);
-        dst_g[p] = @mulAdd(f32, @floatFromInt(rgb[base + 1]), inv_g, bias_g);
-        dst_b[p] = @mulAdd(f32, @floatFromInt(rgb[base + 2]), inv_b, bias_b);
+        dst_r[p] = (@as(f32, @floatFromInt(rgb[base])) / 255.0 - mean[0]) / std_dev[0];
+        dst_g[p] = (@as(f32, @floatFromInt(rgb[base + 1])) / 255.0 - mean[1]) / std_dev[1];
+        dst_b[p] = (@as(f32, @floatFromInt(rgb[base + 2])) / 255.0 - mean[2]) / std_dev[2];
     }
 }
 
@@ -785,8 +780,8 @@ test "normalizeRgbU8ToChw vectorized parity across pixel counts, extreme bytes, 
                 inline for (0..3) |c| {
                     const want = (@as(f32, @floatFromInt(rgb[p * 3 + c])) / 255.0 - st.mean[c]) / st.std_dev[c];
                     const idx = c * n + p;
-                    try std.testing.expectApproxEqAbs(want, got[idx], 1e-6);
-                    try std.testing.expectEqual(got[idx], unaligned_f[idx]);
+                    try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got[idx])));
+                    try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(unaligned_f[idx])));
                 }
             }
         }

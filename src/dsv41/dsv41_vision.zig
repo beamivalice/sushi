@@ -962,8 +962,7 @@ test "dsv41 vision: vectorized preprocess matches scalar reference across interi
                 const inside = y >= box.y and y < box.y + box.rh and x >= box.x and x < box.x + box.rw;
                 const want = if (inside) normalizePixel(content[((y - box.y) * box.rw + (x - box.x)) * 3 + c]) else fill;
                 const actual = got[row_base + (c * tc.patch + py) * tc.patch + px_i];
-                try testing.expectApproxEqAbs(want, actual, 1e-6);
-                try testing.expectEqual(bf16Round(want), bf16Round(actual));
+                try testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(actual)));
             };
         };
     }
