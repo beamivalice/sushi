@@ -41,7 +41,12 @@ pub const Factor = struct {
         var diag: f64 = 0;
         for (0..n) |i| diag += h[i * n + i];
         const ridge = damp * diag / @as(f64, @floatFromInt(n));
-        for (m, h) |*o, v| o.* = v;
+        var wi: usize = 0;
+        while (wi + 8 <= m.len) : (wi += 8) {
+            const v: @Vector(8, f32) = h[wi..][0..8].*;
+            m[wi..][0..8].* = @as(@Vector(8, f64), @floatCast(v));
+        }
+        while (wi < m.len) : (wi += 1) m[wi] = h[wi];
         for (0..n) |i| m[i * n + i] += ridge;
         if (quantize.choleskyLower(m, n) != 0) return error.TargetNotPositiveDefinite;
         const tile = 32;

@@ -653,27 +653,29 @@ fn seTruth(
     defer alloc.free(hvals);
     const xf = try alloc.alloc(f32, rows * hidden);
     defer alloc.free(xf);
-    for (xf, 0..) |*v, i| v.* = seBf16(x[i]);
-    const bf4 = struct {
-        inline fn load(ptr: [*]const u16) @Vector(4, f32) {
-            const raw: @Vector(4, u16) = ptr[0..4].*;
-            return @bitCast(@as(@Vector(4, u32), raw) << @splat(16));
+    const bf8 = struct {
+        inline fn load(ptr: [*]const u16) @Vector(8, f32) {
+            const raw: @Vector(8, u16) = ptr[0..8].*;
+            return @bitCast(@as(@Vector(8, u32), raw) << @splat(@as(u5, 16)));
         }
     }.load;
+    var xi: usize = 0;
+    while (xi + 8 <= xf.len) : (xi += 8) xf[xi..][0..8].* = bf8(x + xi);
+    while (xi < xf.len) : (xi += 1) xf[xi] = seBf16(x[xi]);
     for (0..rows) |r| {
         const xr = xf[r * hidden ..][0..hidden];
         for (0..topk) |k| {
             const slot: usize = @intCast(slots[r * topk + k]);
             for (0..inter) |j| {
-                var gv: @Vector(4, f32) = @splat(0);
-                var uv: @Vector(4, f32) = @splat(0);
+                var gv: @Vector(8, f32) = @splat(0);
+                var uv: @Vector(8, f32) = @splat(0);
                 const grow = (slot * 2 * inter + j) * hidden;
                 const urow = (slot * 2 * inter + inter + j) * hidden;
                 var c: usize = 0;
-                while (c + 4 <= hidden) : (c += 4) {
-                    const xv: @Vector(4, f32) = xr[c..][0..4].*;
-                    gv += xv * bf4(gu + grow + c);
-                    uv += xv * bf4(gu + urow + c);
+                while (c + 8 <= hidden) : (c += 8) {
+                    const xv: @Vector(8, f32) = xr[c..][0..8].*;
+                    gv += xv * bf8(gu + grow + c);
+                    uv += xv * bf8(gu + urow + c);
                 }
                 var g: f32 = @reduce(.Add, gv);
                 var u: f32 = @reduce(.Add, uv);
@@ -685,12 +687,12 @@ fn seTruth(
             }
             const wv = seBf16(w[r * topk + k]);
             for (0..hidden) |o| {
-                var av: @Vector(4, f32) = @splat(0);
+                var av: @Vector(8, f32) = @splat(0);
                 const drow = (slot * hidden + o) * inter;
                 var j: usize = 0;
-                while (j + 4 <= inter) : (j += 4) {
-                    const hv: @Vector(4, f32) = hvals[j..][0..4].*;
-                    av += hv * bf4(dn + drow + j);
+                while (j + 8 <= inter) : (j += 8) {
+                    const hv: @Vector(8, f32) = hvals[j..][0..8].*;
+                    av += hv * bf8(dn + drow + j);
                 }
                 var acc: f32 = @reduce(.Add, av);
                 while (j < inter) : (j += 1) acc += hvals[j] * seBf16(dn[drow + j]);

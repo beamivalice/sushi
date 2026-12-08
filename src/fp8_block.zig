@@ -872,13 +872,13 @@ const DequantRef = struct {
 };
 
 fn dotTruthVec(x_row: []const f32, w_row: []const f64) struct { truth: f64, summands: f64 } {
-    var truth_v: @Vector(4, f64) = @splat(0);
-    var sum_v: @Vector(4, f64) = @splat(0);
+    var truth_v: @Vector(8, f64) = @splat(0);
+    var sum_v: @Vector(8, f64) = @splat(0);
     var j: usize = 0;
-    while (j + 4 <= x_row.len) : (j += 4) {
-        const xv32: @Vector(4, f32) = x_row[j..][0..4].*;
-        const xv: @Vector(4, f64) = xv32;
-        const wv: @Vector(4, f64) = w_row[j..][0..4].*;
+    while (j + 8 <= x_row.len) : (j += 8) {
+        const xv32: @Vector(8, f32) = x_row[j..][0..8].*;
+        const xv: @Vector(8, f64) = xv32;
+        const wv: @Vector(8, f64) = w_row[j..][0..8].*;
         const term = xv * wv;
         truth_v += term;
         sum_v += @abs(term);
