@@ -38,7 +38,11 @@ pub fn utf8Sanitize(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     while (i < input.len) {
         if (input[i] >= 0x80) {
             const seq = utf8Next(input, i);
-            try clean.appendSlice(allocator, if (seq.valid) input[i..seq.end] else "\u{FFFD}");
+            const slice = if (seq.valid) input[i..seq.end] else blk: {
+                @branchHint(.unlikely);
+                break :blk "\u{FFFD}";
+            };
+            try clean.appendSlice(allocator, slice);
             i = seq.end;
             continue;
         }
@@ -47,6 +51,7 @@ pub fn utf8Sanitize(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
             const v: V16 = input[i..][0..16].*;
             const non_ascii = v >= high_bit;
             if (std.simd.firstTrue(non_ascii)) |lane| {
+                @branchHint(.unlikely);
                 i += lane;
                 break;
             }

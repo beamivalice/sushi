@@ -295,6 +295,7 @@ fn writeStringImpl(w: *std.ArrayList(u8), gpa: Allocator, s: []const u8, comptim
             const end = @min(s.len, i + len);
             const cp = utf8_seq.decode(s[i..end]) orelse 0xFFFD;
             if (cp >= 0x10000) {
+                @branchHint(.unlikely);
                 const v = cp - 0x10000;
                 try writeUnicodeEscape(w, gpa, @intCast(0xD800 + (v >> 10)));
                 try writeUnicodeEscape(w, gpa, @intCast(0xDC00 + (v & 0x3FF)));
@@ -311,10 +312,22 @@ fn writeStringImpl(w: *std.ArrayList(u8), gpa: Allocator, s: []const u8, comptim
             '\n' => try w.appendSlice(gpa, "\\n"),
             '\r' => try w.appendSlice(gpa, "\\r"),
             '\t' => try w.appendSlice(gpa, "\\t"),
-            0x7F => if (ensure_ascii) try w.appendSlice(gpa, "\\u007f") else unreachable,
-            0x08 => try w.appendSlice(gpa, "\\b"),
-            0x0C => try w.appendSlice(gpa, "\\f"),
-            0...0x07, 0x0B, 0x0E...0x1F => try writeUnicodeEscape(w, gpa, c),
+            0x7F => {
+                @branchHint(.unlikely);
+                if (ensure_ascii) try w.appendSlice(gpa, "\\u007f") else unreachable;
+            },
+            0x08 => {
+                @branchHint(.unlikely);
+                try w.appendSlice(gpa, "\\b");
+            },
+            0x0C => {
+                @branchHint(.unlikely);
+                try w.appendSlice(gpa, "\\f");
+            },
+            0...0x07, 0x0B, 0x0E...0x1F => {
+                @branchHint(.unlikely);
+                try writeUnicodeEscape(w, gpa, c);
+            },
             else => unreachable,
         }
     }

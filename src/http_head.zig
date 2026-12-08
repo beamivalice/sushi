@@ -37,7 +37,10 @@ const tchar_lut: [256]bool = blk: {
 };
 
 fn isToken(s: []const u8) bool {
-    if (s.len == 0) return false;
+    if (s.len == 0) {
+        @branchHint(.unlikely);
+        return false;
+    }
     const V = @Vector(16, u8);
     var i: usize = 0;
     while (i + 16 <= s.len) : (i += 16) {
@@ -49,10 +52,17 @@ fn isToken(s: []const u8) bool {
         const is_under: @Vector(16, u1) = @bitCast(v == @as(V, @splat('_')));
         const common: @Vector(16, bool) = @bitCast(is_alpha | is_digit | is_dash | is_under);
         if (!@reduce(.And, common)) {
-            for (s[i..][0..16]) |b| if (!tchar_lut[b]) return false;
+            @branchHint(.unlikely);
+            for (s[i..][0..16]) |b| if (!tchar_lut[b]) {
+                @branchHint(.unlikely);
+                return false;
+            };
         }
     }
-    while (i < s.len) : (i += 1) if (!tchar_lut[s[i]]) return false;
+    while (i < s.len) : (i += 1) if (!tchar_lut[s[i]]) {
+        @branchHint(.unlikely);
+        return false;
+    };
     return true;
 }
 
@@ -69,11 +79,17 @@ fn isFieldValue(s: []const u8) bool {
         const ne_tab: @Vector(16, u1) = @bitCast(v != tab);
         const eq_del: @Vector(16, u1) = @bitCast(v == del);
         const bad: @Vector(16, bool) = @bitCast((lt_sp & ne_tab) | eq_del);
-        if (@reduce(.Or, bad)) return false;
+        if (@reduce(.Or, bad)) {
+            @branchHint(.unlikely);
+            return false;
+        }
     }
     while (i < s.len) : (i += 1) {
         const b = s[i];
-        if (b != '\t' and (b < 0x20 or b == 0x7f)) return false;
+        if (b != '\t' and (b < 0x20 or b == 0x7f)) {
+            @branchHint(.unlikely);
+            return false;
+        }
     }
     return true;
 }
@@ -89,11 +105,17 @@ fn isTarget(s: []const u8) bool {
         const le_sp: @Vector(16, u1) = @bitCast(v <= sp);
         const eq_del: @Vector(16, u1) = @bitCast(v == del);
         const bad: @Vector(16, bool) = @bitCast(le_sp | eq_del);
-        if (@reduce(.Or, bad)) return false;
+        if (@reduce(.Or, bad)) {
+            @branchHint(.unlikely);
+            return false;
+        }
     }
     while (i < s.len) : (i += 1) {
         const b = s[i];
-        if (b <= 0x20 or b == 0x7f) return false;
+        if (b <= 0x20 or b == 0x7f) {
+            @branchHint(.unlikely);
+            return false;
+        }
     }
     return true;
 }
@@ -102,13 +124,22 @@ fn isTarget(s: []const u8) bool {
 fn hasBareCrLf(head: []const u8) bool {
     if (head.len < 17) {
         for (head, 0..) |b, i| switch (b) {
-            '\r' => if (i + 1 >= head.len or head[i + 1] != '\n') return true,
-            '\n' => if (i == 0 or head[i - 1] != '\r') return true,
+            '\r' => if (i + 1 >= head.len or head[i + 1] != '\n') {
+                @branchHint(.unlikely);
+                return true;
+            },
+            '\n' => if (i == 0 or head[i - 1] != '\r') {
+                @branchHint(.unlikely);
+                return true;
+            },
             else => {},
         };
         return false;
     }
-    if (head[0] == '\n' or head[head.len - 1] == '\r') return true;
+    if (head[0] == '\n' or head[head.len - 1] == '\r') {
+        @branchHint(.unlikely);
+        return true;
+    }
     const n = head.len - 1;
     const V = @Vector(16, u8);
     const cr: V = @splat('\r');
@@ -117,10 +148,16 @@ fn hasBareCrLf(head: []const u8) bool {
     while (i + 16 <= n) : (i += 16) {
         const cur: V = head[i..][0..16].*;
         const nxt: V = head[i + 1 ..][0..16].*;
-        if (@reduce(.Or, (cur == cr) != (nxt == lf))) return true;
+        if (@reduce(.Or, (cur == cr) != (nxt == lf))) {
+            @branchHint(.unlikely);
+            return true;
+        }
     }
     while (i < n) : (i += 1) {
-        if ((head[i] == '\r') != (head[i + 1] == '\n')) return true;
+        if ((head[i] == '\r') != (head[i + 1] == '\n')) {
+            @branchHint(.unlikely);
+            return true;
+        }
     }
     return false;
 }
@@ -134,19 +171,34 @@ pub const Error = error{
 
 /// Checks `head` (through its blank line) whole.
 pub fn check(head: []const u8) Error!void {
-    if (hasBareCrLf(head)) return error.BadHead;
+    if (hasBareCrLf(head)) {
+        @branchHint(.unlikely);
+        return error.BadHead;
+    }
     const text = skipEmptyLines(head);
     const first = text[0 .. std.mem.indexOf(u8, text, "\r\n") orelse text.len];
     const line = splitLine(first);
-    if (!isToken(line.method) or line.target.len == 0 or first.len != line.method.len + line.target.len + line.version.len + 2) return error.BadHead;
-    if (!isTarget(line.target)) return error.BadHead;
-    if (!std.mem.eql(u8, line.version, "HTTP/1.1") and !std.mem.eql(u8, line.version, "HTTP/1.0")) return error.BadHead;
+    if (!isToken(line.method) or line.target.len == 0 or first.len != line.method.len + line.target.len + line.version.len + 2) {
+        @branchHint(.unlikely);
+        return error.BadHead;
+    }
+    if (!isTarget(line.target)) {
+        @branchHint(.unlikely);
+        return error.BadHead;
+    }
+    if (!std.mem.eql(u8, line.version, "HTTP/1.1") and !std.mem.eql(u8, line.version, "HTTP/1.0")) {
+        @branchHint(.unlikely);
+        return error.BadHead;
+    }
     var hosts: usize = 0;
     var it = fieldLines(head);
     while (try it.next()) |field| {
         if (std.ascii.eqlIgnoreCase(field.name, "host")) hosts += 1;
     }
-    if (hosts > 1) return error.BadHead;
+    if (hosts > 1) {
+        @branchHint(.unlikely);
+        return error.BadHead;
+    }
 }
 
 /// One field line: its name, and its value with the optional whitespace trimmed.
@@ -162,8 +214,14 @@ pub const FieldLines = struct {
     pub fn next(it: *FieldLines) Error!?FieldLine {
         const line = it.lines.next() orelse return null;
         if (line.len == 0) return null;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.BadHead;
-        if (!isToken(line[0..colon]) or !isFieldValue(line[colon + 1 ..])) return error.BadHead;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse {
+            @branchHint(.unlikely);
+            return error.BadHead;
+        };
+        if (!isToken(line[0..colon]) or !isFieldValue(line[colon + 1 ..])) {
+            @branchHint(.unlikely);
+            return error.BadHead;
+        }
         return .{ .name = line[0..colon], .value = std.mem.trim(u8, line[colon + 1 ..], ows) };
     }
 };
