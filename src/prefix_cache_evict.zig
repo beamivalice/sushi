@@ -201,17 +201,29 @@ pub fn trimmedCheckpointBytes(list: []const SSMCheckpoint, index: usize) u64 {
     if (index == list.len - 1 or !checkpointHasQsaPooled(src)) return bytes;
     if (dst.layers.len != src.layers.len) return bytes;
     for (dst.layers, src.layers) |d, from| {
-        if (!prefix_arch.aux.snapshotHasQsaHistory(&from)) continue;
-        if (d.initialized and d.conv_state.ctx != null and mlx.mlx_array_size(d.conv_state) > 0) continue;
-        if (from.qsa_pooled.ctx == null) continue;
-        if (d.qsa_pooled.ctx != null)
-            bytes -|= @as(u64, mlx.mlx_array_size(d.qsa_pooled)) * @as(u64, mlx.mlx_array_itemsize(d.qsa_pooled));
-        const shape = mlx.getShape(from.qsa_pooled);
-        if (shape.len < 2 or shape[1] <= 0) continue;
-        const blocks: u64 = @intCast(shape[1]);
-        const retained = @min(blocks, dst.pos / @as(usize, @intCast(@max(from.qsa_ratio, 1))));
-        bytes +|= (@as(u64, mlx.mlx_array_size(from.qsa_pooled)) / blocks) *
-            @as(u64, mlx.mlx_array_itemsize(from.qsa_pooled)) * retained;
+        if (prefix_arch.aux.snapshotHasQsaHistory(&from) and
+            !(d.initialized and d.conv_state.ctx != null and mlx.mlx_array_size(d.conv_state) > 0) and
+            from.qsa_pooled.ctx != null)
+        {
+            if (d.qsa_pooled.ctx != null)
+                bytes -|= @as(u64, mlx.mlx_array_size(d.qsa_pooled)) * @as(u64, mlx.mlx_array_itemsize(d.qsa_pooled));
+            const shape = mlx.getShape(from.qsa_pooled);
+            if (shape.len >= 2 and shape[1] > 0) {
+                const blocks: u64 = @intCast(shape[1]);
+                const retained = @min(blocks, dst.pos / @as(usize, @intCast(@max(from.qsa_ratio, 1))));
+                bytes +|= (@as(u64, mlx.mlx_array_size(from.qsa_pooled)) / blocks) *
+                    @as(u64, mlx.mlx_array_itemsize(from.qsa_pooled)) * retained;
+            }
+        }
+        // `sliceQsaHistoryOntoCheckpoint` also re-slices packed loop extra-pass QSA K/V from `src`
+        // onto `dst` (which `keepOnlyLatestQsaHistory` thinned off older checkpoints).
+        if (prefix_arch.aux.snapshotHasLoopExtraKv(&from) and !d.initialized) {
+            if (d.conv_state.ctx != null)
+                bytes -|= @as(u64, mlx.mlx_array_size(d.conv_state)) * @as(u64, mlx.mlx_array_itemsize(d.conv_state));
+            if (d.ssm_state.ctx != null)
+                bytes -|= @as(u64, mlx.mlx_array_size(d.ssm_state)) * @as(u64, mlx.mlx_array_itemsize(d.ssm_state));
+            bytes +|= prefix_arch.aux.slicedLoopExtraKvBytes(&from, src.pos, dst.pos);
+        }
     }
     return bytes;
 }

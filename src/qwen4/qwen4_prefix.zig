@@ -62,6 +62,7 @@ pub const aux = struct {
     pub const sliceQsaHistoryOntoCheckpoint = qsa_state.sliceQsaHistoryOntoCheckpoint;
     pub const snapshotHasQsaHistory = qsa_state.snapshotHasQsaHistory;
     pub const snapshotHasLoopExtraKv = qsa_state.snapshotHasLoopExtraKv;
+    pub const slicedLoopExtraKvBytes = qsa_state.slicedLoopExtraKvBytes;
 };
 
 /// The in-checkpoint MTP head's snapshot (KV and QSA aux together) adopted into the model's own head. Null leaves

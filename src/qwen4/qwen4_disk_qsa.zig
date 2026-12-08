@@ -3306,7 +3306,9 @@ test "DiskTier: loop extra-pass QSA KV edge cases (E=2 clamped donor, bank-less 
             _ = mlx.mlx_array_free(cps[0].layers[2].aux_state);
             cps[0].layers[2].aux_state = .{ .ctx = null };
         }
-        try qwen4_qsa_state.attachQsaHistoryToLatest(&cps, &live, s);
+        // Legacy fixture: keep `cps[0]`'s packed extra-pass K/V intact for `test_ssm_write_qsa_aux = true`
+        // while attaching the pooled QSA bank onto `cps[1]` only.
+        try qwen4_qsa_state.attachQsaHistoryToLatest(cps[1..], &live, s);
 
         disk_placement.test_ssm_write_qsa_aux = true;
         defer disk_placement.test_ssm_write_qsa_aux = false;

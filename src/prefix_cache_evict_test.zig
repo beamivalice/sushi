@@ -2858,8 +2858,19 @@ test "R2L-01: trimmedCheckpointBytes bills looped core QSA pooled transfer and s
 
     const base_bytes = ssmCheckpointBytes(&cps[0]);
     const trimmed_bytes = evict.trimmedCheckpointBytes(&cps, 0);
-    // Layer 0 transfers [2, 4, 8] bf16 = 128 B; layer 1 (initialized GDN) adds 0 B.
+    // Layer 0 transfers [2, 4, 8] bf16 = 128 B; layer 1 (initialized GDN) adds 0 B;
+    // already-populated `cps[0]` loop extra K/V is not double-billed.
     try testing.expectEqual(base_bytes + 2 * 4 * 8 * 2, trimmed_bytes);
+
+    // Once `cps[0]` has its loop extra-pass QSA K/V thinned (as `keepOnlyLatestQsaHistory` does),
+    // `trimmedCheckpointBytes` must bill BOTH the transferred `qsa_pooled` AND the re-sliced extra K/V.
+    const thinned_kv_bytes: u64 = 2 * (1 * 2 * 16 * 8 * 2);
+    _ = mlx.mlx_array_free(cps[0].layers[0].conv_state);
+    _ = mlx.mlx_array_free(cps[0].layers[0].ssm_state);
+    cps[0].layers[0].conv_state = .{ .ctx = null };
+    cps[0].layers[0].ssm_state = .{ .ctx = null };
+    try testing.expectEqual(base_bytes - thinned_kv_bytes, ssmCheckpointBytes(&cps[0]));
+    try testing.expectEqual(base_bytes + 2 * 4 * 8 * 2, evict.trimmedCheckpointBytes(&cps, 0));
 }
 
 test "HotPrefixCache: a budget shrink under a sole checked-out entry settles once checkout releases" {
