@@ -261,6 +261,42 @@ function historyRates(prev, row, gapMs, idx = { t: 0, gen: 1, pre: 2 }) {
   const pre = idx.pre >= 0 ? Math.max(0, curPre < prevPre ? curPre : curPre - prevPre) / (ms / 1000) : 0;
   return { gen: Number.isFinite(gen) ? gen : 0, pre: Number.isFinite(pre) ? pre : 0 };
 }
+// Live prefill throughput from active session counters (`processed - cache` over cumulative `time_ms`), avoiding
+// 2s sample-boundary spikes when `inflight_prefill_tokens` steps in whole prefill chunks.
+function liveSessionPrefillRate(sessions) {
+  let rate = 0;
+  for (const s of sessions || []) {
+    if (s?.phase !== "prefill" || !s.prefill) continue;
+    const fresh = Math.max(0, (Number(s.prefill.processed) || 0) - (Number(s.prefill.cache) || 0));
+    const ms = Number(s.prefill.time_ms) || 0;
+    if (fresh > 0 && ms > 0) rate += fresh / (ms / 1000);
+  }
+  return Number.isFinite(rate) && rate > 0 ? rate : 0;
+}
+// Fallback prefill rate tracker over consecutive history samples when session `prefill` telemetry is absent: integrates
+// across the whole active prefill run so chunk-sized jumps divide by elapsed run time instead of one 2s interval.
+function nextPrefillRun(run, prev, row, stepPre, gapMs, idx = { t: 0, pre: 2, pref: 5 }) {
+  if (idx.t < 0 || idx.pre < 0 || idx.pref == null || idx.pref < 0) return { run: null, rate: stepPre };
+  const pref = row[idx.pref] ?? 0;
+  if (!(pref > 0)) return { run: null, rate: 0 };
+  const t = row[idx.t] ?? 0;
+  const curPre = row[idx.pre] ?? 0;
+  const prevT = prev ? (prev[idx.t] ?? 0) : 0;
+  const prevPre = prev ? (prev[idx.pre] ?? 0) : 0;
+  const prevPref = prev ? (prev[idx.pref] ?? 0) : 0;
+  const gap = !prev || !(t > prevT) || t - prevT > gapMs;
+  const dec = !gap && curPre < prevPre;
+  let next = !run || gap || !(prevPref > 0)
+    ? { t0: gap || dec ? t : prevT, pre0: gap || dec ? curPre : prevPre, lastRate: 0 }
+    : dec
+      ? { t0: curPre > 0 ? t : prevT, pre0: curPre, lastRate: curPre > 0 ? run.lastRate : 0 }
+      : { t0: run.t0, pre0: run.pre0, lastRate: run.lastRate };
+  if (curPre !== prevPre && curPre > next.pre0 && t > next.t0) {
+    const r = (curPre - next.pre0) / ((t - next.t0) / 1000);
+    if (Number.isFinite(r) && r > 0) next = { t0: next.t0, pre0: next.pre0, lastRate: r };
+  }
+  return { run: next, rate: next.lastRate };
+}
 // Compact (the default) shows the essentials; Advanced adds detail. The choice is remembered.
 function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact"; }
 (() => {

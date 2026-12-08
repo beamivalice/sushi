@@ -219,6 +219,9 @@ and the page tooltip share them.
 - One axis per chart: two measures of different scale get two charts (prompt and generation speed) or a common base (the GPU
   clock as a share of its top speed beside utilization). Parts of a whole stack, so the top edge is the total (Requests,
   Memory); a subset of a part is a line over the stack (answered together).
+- Live Prompt speed prefers active session progress (`liveSessionPrefillRate`: `(processed - cache) / time_ms`), falling
+  back to cumulative run tracking (`nextPrefillRun`) so chunk-stepped `inflight_prefill_tokens` updates never spike on
+  2 s sample boundaries or drop to `0` between chunks (`tests/test_webui_admin.cjs`).
 - Two series over the same buckets share one histogram, side by side per bucket (first and last token, prompt and
   generated length); a single share is a number, not a two-slice donut (Prompt cache reuse).
 - Series colours follow the meaning across cards: prompt `--c2`, generated `--c1`; waiting is `--text-3`.
