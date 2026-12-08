@@ -183,6 +183,25 @@ pub fn appendJsonString(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s
     buf.* = out.toArrayList();
 }
 
+/// Direct-writer counterpart to `jsonEscape`: strips any internal reply tag lead
+/// (`reply_tags.withoutLead`), sanitizes ill-formed UTF-8, and writes `generated`
+/// quoted and JSON-escaped directly into `w` with no intermediate escape buffer.
+/// Zero allocations when `generated` has no tag lead; falls back to `allocator` only
+/// for stripped payloads larger than the 512 B stack scratch buffer.
+pub fn writeGenerated(
+    w: *std.Io.Writer,
+    allocator: std.mem.Allocator,
+    generated: []const u8,
+) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+    if (!reply_tags.hasLead(generated)) return write(w, generated);
+    var stack_buf: [512]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
+    const scratch = bfa.allocator();
+    const bare = (try reply_tags.withoutLead(scratch, generated)).?;
+    defer scratch.free(bare);
+    try write(w, bare);
+}
+
 /// THE JSON string escaper for every response body. Strips any internal reply tag lead
 /// (`reply_tags.withoutLead`), sanitizes ill-formed UTF-8 (one U+FFFD per invalid sequence),
 /// and escapes quotes, backslashes, and control bytes < 0x20.
@@ -586,4 +605,41 @@ test "json text: vectorized write matches scalar reference on unbuffered / 1-byt
 
     try write(&sink.writer, input);
     try testing.expectEqualStrings(expected.written(), sink.list.items);
+}
+
+test "writeGenerated matches jsonEscape bit-for-bit with zero heap allocations on normal and small lead-bearing tokens" {
+    const a = testing.allocator;
+    const lead = reply_tags.Reading.token.lead();
+
+    // Small lead-bearing input (< 512 B) and large lead-bearing input (> 512 B fallback).
+    const with_small_lead = try std.fmt.allocPrint(a, "hi \"q\"\\b\n\x01é{s}<think>ok", .{lead});
+    defer a.free(with_small_lead);
+
+    var big_lead_buf: std.ArrayList(u8) = .empty;
+    defer big_lead_buf.deinit(a);
+    try big_lead_buf.appendSlice(a, lead);
+    for (0..700) |_| try big_lead_buf.append(a, 'x');
+    try big_lead_buf.appendSlice(a, "\"\n\x1b");
+
+    const cases = [_]struct { text: []const u8, zero_alloc: bool }{
+        .{ .text = "", .zero_alloc = true },
+        .{ .text = "hello world", .zero_alloc = true },
+        .{ .text = "a\"b\\c\n\r\t\x00\x08\x0c\x1f", .zero_alloc = true },
+        .{ .text = "héllo \u{4e2d}\u{6587} \u{1F600} \xff\xc3x", .zero_alloc = true },
+        .{ .text = with_small_lead, .zero_alloc = true },
+        .{ .text = big_lead_buf.items, .zero_alloc = false },
+    };
+
+    for (cases) |c| {
+        const expected = try jsonEscape(a, c.text);
+        defer a.free(expected);
+
+        var stack_buf: [2048]u8 = undefined;
+        var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, if (c.zero_alloc) testing.failing_allocator else a);
+        var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+        defer out.deinit();
+
+        try writeGenerated(&out.writer, if (c.zero_alloc) testing.failing_allocator else a, c.text);
+        try testing.expectEqualStrings(expected, out.written());
+    }
 }
