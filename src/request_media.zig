@@ -731,13 +731,48 @@ fn imageCountFault(n_images: usize) MediaFault {
     return MediaFault.init(false, "the request carries {d} images; at most {d} are accepted", .{ n_images, chat_mod.MAX_REQUEST_IMAGES });
 }
 
+inline fn base64ValidMask16(v: @Vector(16, u8)) @Vector(16, u1) {
+    const V16 = @Vector(16, u8);
+    const M16 = @Vector(16, u1);
+    // Bit 5 (0x20) maps 'A'..'Z' (0x41..0x5A) onto 'a'..'z' (0x61..0x7A) with no false positives in 0x00..0xFF.
+    const is_alpha: M16 = @bitCast(((v | @as(V16, @splat(0x20))) -% @as(V16, @splat('a'))) <= @as(V16, @splat(25)));
+    const is_digit: M16 = @bitCast((v -% @as(V16, @splat('0'))) <= @as(V16, @splat(9)));
+    const is_plus: M16 = @bitCast(v == @as(V16, @splat('+')));
+    const is_slash: M16 = @bitCast(v == @as(V16, @splat('/')));
+    const is_eq: M16 = @bitCast(v == @as(V16, @splat('=')));
+    return is_alpha | is_digit | is_plus | is_slash | is_eq;
+}
+
+/// True when every byte of `b64` is in the standard base64 alphabet (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=`).
+fn isBase64PayloadValid(b64: []const u8) bool {
+    const V16 = @Vector(16, u8);
+    const B16 = @Vector(16, bool);
+    var i: usize = 0;
+    while (i + 64 <= b64.len) : (i += 64) {
+        const m0 = base64ValidMask16(b64[i..][0..16].*);
+        const m1 = base64ValidMask16(b64[i + 16 ..][0..16].*);
+        const m2 = base64ValidMask16(b64[i + 32 ..][0..16].*);
+        const m3 = base64ValidMask16(b64[i + 48 ..][0..16].*);
+        const valid: B16 = @bitCast((m0 & m1) & (m2 & m3));
+        if (!@reduce(.And, valid)) return false;
+    }
+    while (i + 16 <= b64.len) : (i += 16) {
+        const v: V16 = b64[i..][0..16].*;
+        const valid: B16 = @bitCast(base64ValidMask16(v));
+        if (!@reduce(.And, valid)) return false;
+    }
+    while (i < b64.len) : (i += 1) {
+        const c = b64[i];
+        if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '/' and c != '=') return false;
+    }
+    return true;
+}
+
 /// Why an image URL did not decode, in words a client can act on.
 fn imageRejectReason(url: []const u8) []const u8 {
     if (!std.mem.startsWith(u8, url, "data:")) return "remote URLs are not fetched; send a base64 data URL (data:image/jpeg|png|gif|bmp|webp;base64,...)";
     const sep = std.mem.indexOf(u8, url, ";base64,") orelse return "the data URL is not base64 (data:image/jpeg|png|gif|bmp|webp;base64,...)";
-    for (url[sep + 8 ..]) |c| {
-        if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '/' and c != '=') return "the base64 payload is malformed";
-    }
+    if (!isBase64PayloadValid(url[sep + 8 ..])) return "the base64 payload is malformed";
     return "the payload is not a readable JPEG, PNG, GIF, BMP or WebP image";
 }
 
@@ -2263,10 +2298,8 @@ fn parseVideoDataUrl(url: []const u8) VideoDataUrl {
         return .{ .err = "unsupported video MIME type; use video/mp4, video/quicktime, or video/x-matroska" };
     };
     const b64 = url[sep + 8 ..];
-    for (b64) |c| {
-        if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '/' and c != '=') {
-            return .{ .err = "the base64 payload is malformed" };
-        }
+    if (!isBase64PayloadValid(b64)) {
+        return .{ .err = "the base64 payload is malformed" };
     }
     return .{ .ok = .{ .ext = ext, .b64 = b64 } };
 }
@@ -4111,6 +4144,88 @@ test "R3A-07: x-mlx-pixels rejects non-multiple-of-4 trailing bytes" {
         try std.testing.expectEqual(@as(u32, 1), got.width);
         try std.testing.expectEqual(@as(u32, 1), got.height);
         try std.testing.expectEqual(@as(usize, 12), got.pixels.len);
+    }
+}
+
+test "isBase64PayloadValid vectorized parity across lengths, lanes, and boundary bytes" {
+    const a = std.testing.allocator;
+    const scalarRef = struct {
+        fn ok(b64: []const u8) bool {
+            for (b64) |c| {
+                if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '/' and c != '=') return false;
+            }
+            return true;
+        }
+    }.ok;
+
+    // 1. Exhaustive single-byte parity for all 256 byte values in scalar tail, 16-byte lane, and 64-byte lane.
+    for (0..256) |byte_val| {
+        const b: u8 = @intCast(byte_val);
+        const want = scalarRef(&.{b});
+        try std.testing.expectEqual(want, isBase64PayloadValid(&.{b}));
+
+        var buf16: [16]u8 = @splat('A');
+        buf16[0] = b;
+        try std.testing.expectEqual(want, isBase64PayloadValid(&buf16));
+        buf16[0] = 'A';
+        buf16[15] = b;
+        try std.testing.expectEqual(want, isBase64PayloadValid(&buf16));
+
+        var buf64: [64]u8 = @splat('z');
+        buf64[63] = b;
+        try std.testing.expectEqual(want, isBase64PayloadValid(&buf64));
+    }
+
+    // 2. All valid alphabet characters across lengths exercising empty, scalar-only, 16B, 64B, and mixed tails.
+    const valid_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+    const lengths = [_]usize{ 0, 1, 7, 15, 16, 17, 31, 32, 33, 64, 65, 127, 128, 257 };
+    for (lengths) |len| {
+        const buf = try a.alloc(u8, len);
+        defer a.free(buf);
+        for (buf, 0..) |*dst, idx| dst.* = valid_alphabet[idx % valid_alphabet.len];
+        try std.testing.expect(isBase64PayloadValid(buf));
+        try std.testing.expectEqual(scalarRef(buf), isBase64PayloadValid(buf));
+    }
+
+    // 3. Invalid boundary bytes placed at every lane offset 0..15 (especially lane 15), 64B body, and scalar tail.
+    const invalid_bytes = [_]u8{ 0x00, ' ', '*', ',', '-', '.', ':', '@', '[', '`', '{', 0x7F, 0x80, 0xFF };
+    for (invalid_bytes) |bad| {
+        // Every lane 0..15 in an exact 16-byte buffer and in a 33-byte buffer (16B + 16B + 1B tail).
+        for (0..16) |lane| {
+            var b16: [16]u8 = @splat('Q');
+            b16[lane] = bad;
+            try std.testing.expect(!isBase64PayloadValid(&b16));
+
+            var b33: [33]u8 = @splat('9');
+            b33[16 + lane] = bad;
+            try std.testing.expect(!isBase64PayloadValid(&b33));
+        }
+        // Every chunk boundary inside a 64-byte unrolled iteration (lanes 0, 15, 16, 31, 32, 47, 48, 63).
+        for ([_]usize{ 0, 15, 16, 31, 32, 47, 48, 63 }) |pos| {
+            var b64: [64]u8 = @splat('+');
+            b64[pos] = bad;
+            try std.testing.expect(!isBase64PayloadValid(&b64));
+        }
+        // Tail positions across lengths with non-zero scalar remainders.
+        for ([_]usize{ 1, 7, 15, 17, 31, 33, 65, 257 }) |len| {
+            const buf = try a.alloc(u8, len);
+            defer a.free(buf);
+            @memset(buf, '/');
+            buf[len - 1] = bad;
+            try std.testing.expect(!isBase64PayloadValid(buf));
+        }
+    }
+
+    // 4. End-to-end check through imageRejectReason and parseVideoDataUrl.
+    try std.testing.expect(std.mem.indexOf(u8, imageRejectReason("data:image/png;base64,AAAAAAAAAAAAAAAA-"), "malformed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, imageRejectReason("data:image/png;base64,AAAAAAAAAAAAAAAA"), "readable") != null);
+    switch (parseVideoDataUrl("data:video/mp4;base64,AAAAAAAAAAAAAAA!")) {
+        .err => |msg| try std.testing.expect(std.mem.indexOf(u8, msg, "malformed") != null),
+        .ok => return error.ExpectedMalformedVideoBase64,
+    }
+    switch (parseVideoDataUrl("data:video/mp4;base64,ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/==")) {
+        .ok => |res| try std.testing.expectEqual(@as(usize, 66), res.b64.len),
+        .err => return error.ExpectedValidVideoBase64,
     }
 }
 
