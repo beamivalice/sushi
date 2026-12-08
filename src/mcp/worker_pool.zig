@@ -1356,3 +1356,94 @@ test "worker_pool: deliverBoardNotificationWithMode handles wake, none, self-ski
     defer by_name_exited.release();
     try testing.expectEqualStrings(wid2, by_name_exited.id);
 }
+
+test "worker_pool: auto delivery steers running workers without duplicates and stale board items are pruned" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    var srv: MockSushiServer = .{
+        .lfd = -1,
+        .port = 0,
+        .pause_on_marker = "PAUSE_TURN_2",
+    };
+    try srv.start();
+    defer srv.shutdown();
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.port});
+    defer a.free(url);
+
+    var pool = WorkerPool.init(a, io, url, root_real, null);
+    defer pool.deinit();
+
+    const sp = try pool.spawn(.{ .prompt = "hello", .model = "m", .name = "alpha" }, null);
+    defer a.free(sp);
+    const st1 = try pool.status("alpha", 3000, 10, null);
+    defer a.free(st1);
+
+    // Put the worker back into `.running` and keep it there so `.auto` must steer (not wake).
+    const fu = try pool.followUp("alpha", "PAUSE_TURN_2");
+    defer a.free(fu);
+    for (0..200) |_| {
+        if (srv.paused.load(.acquire)) break;
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expect(srv.paused.load(.acquire));
+
+    const w = pool.findWorker("alpha") orelse return error.TestUnexpectedResult;
+    defer w.release();
+    const nw = w.native orelse return error.TestUnexpectedResult;
+
+    // `.auto` on a running worker steers (non-interrupting) instead of waking it.
+    const auto1 = pool.deliverBoardNotificationWithMode("coordinator", 5, 0, "BOARD_PING", &.{"alpha"}, false, .auto);
+    try testing.expectEqual(@as(usize, 1), auto1.steered);
+    try testing.expectEqual(@as(usize, 0), auto1.woken);
+    try testing.expectEqual(@as(usize, 0), auto1.queued);
+    try testing.expectEqual(@as(usize, 1), nw.queuedSteers());
+    {
+        const st = try pool.status("alpha", 0, 10, null);
+        defer a.free(st);
+        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
+        defer p.deinit();
+        try testing.expectEqualStrings("running", p.value.object.get("state").?.string);
+        try testing.expectEqual(@as(i64, 1), p.value.object.get("queued_steers").?.integer);
+    }
+
+    // Retried delivery of the SAME board seq must never leave a duplicate notification behind:
+    // it reports the existing outcome but the mailbox length stays at 1.
+    const auto1_dup = pool.deliverBoardNotificationWithMode("coordinator", 5, 0, "BOARD_PING", &.{"alpha"}, false, .auto);
+    try testing.expectEqual(@as(usize, 1), auto1_dup.steered);
+    try testing.expectEqual(@as(usize, 0), auto1_dup.woken);
+    try testing.expectEqual(@as(usize, 0), auto1_dup.queued);
+    try testing.expectEqual(@as(usize, 1), nw.queuedSteers());
+
+    // Simulate the worker having read past seq #5 (`board_read`) -> the stale board steer is pruned.
+    nw.last_seen_board_seq = 5;
+    try testing.expectEqual(@as(usize, 1), nw.pruneStaleBoardMailbox());
+    try testing.expectEqual(@as(usize, 0), nw.queuedSteers());
+    try testing.expectEqual(@as(usize, 0), nw.tel.queued_steers);
+
+    // A newer board follow_up (#6 > last_seen_board_seq) IS preserved.
+    const fu6 = pool.deliverBoardNotificationWithMode("coordinator", 6, 0, "BOARD_PING", &.{"alpha"}, false, .follow_up);
+    try testing.expectEqual(@as(usize, 1), fu6.queued);
+    try testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
+    try testing.expectEqual(@as(usize, 0), nw.pruneStaleBoardMailbox());
+    try testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
+
+    // A direct (non-board) follow_up is NEVER pruned, even with the cursor at the head.
+    const direct = try pool.followUp("alpha", "direct-follow-up");
+    defer a.free(direct);
+    try testing.expectEqual(@as(usize, 2), nw.queuedFollowUps());
+    nw.last_seen_board_seq = 6;
+    try testing.expectEqual(@as(usize, 1), nw.pruneStaleBoardMailbox());
+    try testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
+    try testing.expectEqual(@as(usize, 1), nw.tel.queued_follow_ups);
+
+    // `.none` never delivers anything.
+    const none_res = pool.deliverBoardNotificationWithMode("coordinator", 7, 0, "BOARD_PING", &.{"alpha"}, false, .none);
+    try testing.expectEqual(@as(usize, 0), none_res.steered + none_res.woken + none_res.queued);
+}

@@ -157,6 +157,10 @@ pub const Telemetry = struct {
     completion_tokens: u64 = 0,
     cached_tokens: u64 = 0,
     last_event_ms: i64 = 0,
+    /// Mirror of `NativeWorker.steer_queue.len` / `follow_up_queue.len`, refreshed by
+    /// `pruneStaleBoardMailboxLocked` (status JSON reads the queues directly under `mailbox_mu`).
+    queued_steers: usize = 0,
+    queued_follow_ups: usize = 0,
     active_tool: ?[]u8 = null,
     active_tool_args: ?[]u8 = null,
     last_error: ?[]u8 = null,
@@ -1323,9 +1327,11 @@ pub const SpawnConfig = struct {
 
 const QueuedPrompt = struct {
     text: []u8,
-    /// Non-zero when delivered verbatim from a board `@mention` at this sequence number,
-    /// so `maybeInjectUnreadBoardNotice` never double-notifies for the exact same message.
-    board_seq: u64 = 0,
+    /// `null` for direct user `prompt`/`steer`/`follow_up` commands (NEVER pruned).
+    /// `?u64` when delivered verbatim from a board `@mention` at this sequence number, so
+    /// (a) `maybeInjectUnreadBoardNotice` never double-notifies for the exact same message and
+    /// (b) `pruneStaleBoardMailboxLocked` can drop it once the worker has read past `seq`.
+    board_seq: ?u64 = null,
     /// Board `clear_gen` at the time `board_seq` was posted, so stale pre-clear mentions
     /// never advance the post-clear cursor.
     board_clear_gen: u64 = 0,
@@ -1646,6 +1652,16 @@ pub const NativeWorker = struct {
             return .exited;
         }
 
+        // Dedup: never leave a duplicate notification for the same board `(seq, clear_gen)` behind (a retried
+        // `delivery="auto"` post must not queue/wake the worker twice).
+        if (seq != 0) {
+            if (self.queuedBoardSeqLocked(seq, clear_gen)) |existing| {
+                self.mailbox_mu.unlock(self.io);
+                allocatorFreeSlice(self.allocator, msg_copy);
+                return existing;
+            }
+        }
+
         self.tel.mu.lockUncancelable(self.io);
         const turn_snap = self.tel.turns;
         const st = self.tel.state;
@@ -1668,12 +1684,12 @@ pub const NativeWorker = struct {
         }
 
         if (outcome == .steered) {
-            self.steer_queue.append(self.allocator, .{ .text = msg_copy, .board_seq = seq, .board_clear_gen = clear_gen }) catch |err| {
+            self.steer_queue.append(self.allocator, .{ .text = msg_copy, .board_seq = if (seq != 0) seq else null, .board_clear_gen = clear_gen }) catch |err| {
                 self.mailbox_mu.unlock(self.io);
                 return err;
             };
         } else {
-            self.follow_up_queue.append(self.allocator, .{ .text = msg_copy, .board_seq = seq, .board_clear_gen = clear_gen }) catch |err| {
+            self.follow_up_queue.append(self.allocator, .{ .text = msg_copy, .board_seq = if (seq != 0) seq else null, .board_clear_gen = clear_gen }) catch |err| {
                 if (outcome == .woken) {
                     self.tel.mu.lockUncancelable(self.io);
                     if (self.tel.state == .running) self.tel.state = st;
@@ -1820,6 +1836,74 @@ pub const NativeWorker = struct {
         defer self.mailbox_mu.unlock(self.io);
         if (self.follow_up_queue.items.len == 0) return null;
         return self.follow_up_queue.orderedRemove(0);
+    }
+
+    /// Caller must hold `mailbox_mu`. Returns where a board-tagged item for `(seq, clear_gen)` is
+    /// already queued (`null` when absent), so a retried delivery never duplicates the notification.
+    fn queuedBoardSeqLocked(self: *NativeWorker, seq: u64, clear_gen: u64) ?DeliverOutcome {
+        for (self.steer_queue.items) |m| {
+            if (m.board_seq) |s| if (s == seq and m.board_clear_gen == clear_gen) return .steered;
+        }
+        for (self.follow_up_queue.items) |m| {
+            if (m.board_seq) |s| if (s == seq and m.board_clear_gen == clear_gen) return .queued;
+        }
+        return null;
+    }
+
+    /// Prunes mailbox items whose board `seq` the worker has already read (either from an older
+    /// `board_clear_gen` or `board_clear_gen == last_board_clear_gen` with `board_seq <= last_seen_board_seq`),
+    /// freeing their owned text and updating telemetry counters under `mailbox_mu` -> `tel.mu` lock order.
+    /// Direct user commands (`board_seq == null`) and post-clear items from newer generations are NEVER pruned.
+    /// Returns the number of pruned items.
+    fn pruneStaleBoardMailboxLocked(self: *NativeWorker) usize {
+        const seen = self.last_seen_board_seq;
+        const cur_gen = self.last_board_clear_gen;
+        var pruned: usize = 0;
+
+        var i: usize = 0;
+        while (i < self.steer_queue.items.len) {
+            const m = self.steer_queue.items[i];
+            if (m.board_seq) |s| {
+                const is_stale = (m.board_clear_gen < cur_gen) or (m.board_clear_gen == cur_gen and s <= seen);
+                if (is_stale) {
+                    self.allocator.free(m.text);
+                    _ = self.steer_queue.orderedRemove(i);
+                    pruned += 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+
+        i = 0;
+        while (i < self.follow_up_queue.items.len) {
+            const m = self.follow_up_queue.items[i];
+            if (m.board_seq) |s| {
+                const is_stale = (m.board_clear_gen < cur_gen) or (m.board_clear_gen == cur_gen and s <= seen);
+                if (is_stale) {
+                    self.allocator.free(m.text);
+                    _ = self.follow_up_queue.orderedRemove(i);
+                    pruned += 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+
+        if (pruned > 0) {
+            self.tel.mu.lockUncancelable(self.io);
+            self.tel.queued_steers = self.steer_queue.items.len;
+            self.tel.queued_follow_ups = self.follow_up_queue.items.len;
+            self.tel.mu.unlock(self.io);
+        }
+        return pruned;
+    }
+
+    /// Prunes stale already-read board mailbox items under `mailbox_mu`.
+    pub fn pruneStaleBoardMailbox(self: *NativeWorker) usize {
+        self.mailbox_mu.lockUncancelable(self.io);
+        defer self.mailbox_mu.unlock(self.io);
+        return self.pruneStaleBoardMailboxLocked();
     }
 
     fn execBash(self: *NativeWorker, args: std.json.ObjectMap) !ToolExecResult {
@@ -2240,6 +2324,7 @@ pub const NativeWorker = struct {
                     self.last_seen_board_seq = 0;
                     self.last_notified_board_seq = 0;
                     self.delivered_mention_len = 0;
+                    _ = self.pruneStaleBoardMailbox();
                 }
             }
         };
@@ -2260,6 +2345,9 @@ pub const NativeWorker = struct {
             self.last_seen_board_seq = max_seq;
             self.last_notified_board_seq = @max(self.last_notified_board_seq, max_seq);
             self.compactDeliveredMentionSeqs();
+            // The worker just read past these seqs: drop any queued board mention for them so a
+            // stale `follow_up` never re-wakes the worker after it finishes.
+            _ = self.pruneStaleBoardMailbox();
         }
     }
 
@@ -2272,6 +2360,7 @@ pub const NativeWorker = struct {
             self.last_seen_board_seq = 0;
             self.last_notified_board_seq = 0;
             self.delivered_mention_len = 0;
+            _ = self.pruneStaleBoardMailbox();
         }
     }
 
@@ -2484,6 +2573,9 @@ pub const NativeWorker = struct {
                     self.mailbox_mu.unlock(self.io);
                     break :outer;
                 }
+                // Drop any board mention the worker has already read past before popping, so a
+                // stale `follow_up` never re-wakes the worker after it finished.
+                _ = self.pruneStaleBoardMailboxLocked();
                 if (self.steer_queue.items.len > 0) {
                     next_prompt = self.steer_queue.orderedRemove(0);
                     break;
@@ -2536,7 +2628,7 @@ pub const NativeWorker = struct {
             self.drainAbortPipe();
 
             const first_item = next_prompt.?;
-            if (first_item.board_seq > 0) self.recordDeliveredBoardSeq(first_item.board_seq, first_item.board_clear_gen);
+            if (first_item.board_seq) |bs| self.recordDeliveredBoardSeq(bs, first_item.board_clear_gen);
             history.append(a, .{ .user = first_item.text }) catch {
                 a.free(first_item.text);
                 continue;
@@ -2891,6 +2983,7 @@ pub const NativeWorker = struct {
                             self.settleAborted();
                             break :burst;
                         }
+                        _ = self.pruneStaleBoardMailboxLocked();
                         if (self.steer_queue.items.len == 0) {
                             self.mailbox_mu.unlock(self.io);
                             break;
@@ -2898,7 +2991,7 @@ pub const NativeWorker = struct {
                         const steer_item = self.steer_queue.orderedRemove(0);
                         self.mailbox_mu.unlock(self.io);
                         steered_any = true;
-                        if (steer_item.board_seq > 0) self.recordDeliveredBoardSeq(steer_item.board_seq, steer_item.board_clear_gen);
+                        if (steer_item.board_seq) |bs| self.recordDeliveredBoardSeq(bs, steer_item.board_clear_gen);
                         history.append(a, .{ .user = steer_item.text }) catch a.free(steer_item.text);
                     }
                     if (steered_any) burst_turns = 0;
@@ -2946,10 +3039,13 @@ pub const NativeWorker = struct {
                     self.settleAborted();
                     break :burst;
                 }
+                // Prune board mentions already read past BEFORE deciding to wake again, so a stale
+                // `follow_up` cannot re-wake the worker after it posts `[DONE]`.
+                _ = self.pruneStaleBoardMailboxLocked();
                 if (self.steer_queue.items.len > 0) {
                     const sm = self.steer_queue.orderedRemove(0);
                     self.mailbox_mu.unlock(self.io);
-                    if (sm.board_seq > 0) self.recordDeliveredBoardSeq(sm.board_seq, sm.board_clear_gen);
+                    if (sm.board_seq) |bs| self.recordDeliveredBoardSeq(bs, sm.board_clear_gen);
                     history.append(a, .{ .user = sm.text }) catch a.free(sm.text);
                     burst_turns = 0;
                     continue;
@@ -2957,7 +3053,7 @@ pub const NativeWorker = struct {
                 if (self.follow_up_queue.items.len > 0) {
                     const fm = self.follow_up_queue.orderedRemove(0);
                     self.mailbox_mu.unlock(self.io);
-                    if (fm.board_seq > 0) self.recordDeliveredBoardSeq(fm.board_seq, fm.board_clear_gen);
+                    if (fm.board_seq) |bs| self.recordDeliveredBoardSeq(bs, fm.board_clear_gen);
                     history.append(a, .{ .user = fm.text }) catch a.free(fm.text);
                     burst_turns = 0;
                     continue;
@@ -2979,6 +3075,7 @@ pub const NativeWorker = struct {
             } else {
                 // Reached `max_turns` safety guard: settle cleanly to `idle` only if mailbox is empty.
                 self.mailbox_mu.lockUncancelable(self.io);
+                _ = self.pruneStaleBoardMailboxLocked();
                 const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
                 self.tel.mu.lockUncancelable(self.io);
                 self.tel.thinking_chars = 0;
@@ -3033,6 +3130,7 @@ pub const NativeWorker = struct {
     fn settleAborted(self: *NativeWorker) void {
         self.mailbox_mu.lockUncancelable(self.io);
         self.abort_requested = false;
+        _ = self.pruneStaleBoardMailboxLocked();
         const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
         self.tel.mu.lockUncancelable(self.io);
         const turn_snap = self.tel.turns;
@@ -3063,6 +3161,7 @@ pub const NativeWorker = struct {
 
     fn settleErrorMessage(self: *NativeWorker, msg: []const u8) void {
         self.mailbox_mu.lockUncancelable(self.io);
+        _ = self.pruneStaleBoardMailboxLocked();
         const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
         self.tel.mu.lockUncancelable(self.io);
         const turn_snap = self.tel.turns;
@@ -4417,8 +4516,8 @@ test "mcp_native_worker: board cursor fixes (post preserves unread, limited read
         try std.testing.expectEqual(@as(usize, 1), nw.queuedSteers());
 
         const popped4 = nw.popNextSteer().?;
-        try std.testing.expectEqual(@as(u64, 4), popped4.board_seq);
-        nw.recordDeliveredBoardSeq(popped4.board_seq, popped4.board_clear_gen);
+        try std.testing.expectEqual(@as(u64, 4), popped4.board_seq.?);
+        nw.recordDeliveredBoardSeq(popped4.board_seq.?, popped4.board_clear_gen);
         try history.append(a, .{ .user = popped4.text });
         nw.maybeInjectUnreadBoardNotice(&history);
         const msg2 = history.items[history.items.len - 1].user;
@@ -4435,7 +4534,7 @@ test "mcp_native_worker: board cursor fixes (post preserves unread, limited read
         try std.testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
 
         const popped6 = nw.popNextFollowUp().?;
-        nw.recordDeliveredBoardSeq(popped6.board_seq, popped6.board_clear_gen);
+        nw.recordDeliveredBoardSeq(popped6.board_seq.?, popped6.board_clear_gen);
         try history.append(a, .{ .user = popped6.text });
         nw.maybeInjectUnreadBoardNotice(&history);
         const msg3 = history.items[history.items.len - 1].user;
@@ -4449,7 +4548,7 @@ test "mcp_native_worker: board cursor fixes (post preserves unread, limited read
         const out7 = try nw.deliverBoardMessageWithSeq(p7.seq, p7.clear_gen, "[Board #7 from @bob]\n@alice follow-up ping", .auto);
         try std.testing.expectEqual(NativeWorker.DeliverOutcome.steered, out7);
         const popped7 = nw.popNextSteer().?;
-        nw.recordDeliveredBoardSeq(popped7.board_seq, popped7.board_clear_gen);
+        nw.recordDeliveredBoardSeq(popped7.board_seq.?, popped7.board_clear_gen);
         try history.append(a, .{ .user = popped7.text });
         nw.maybeInjectUnreadBoardNotice(&history);
         const msg4 = history.items[history.items.len - 1].user;
@@ -4551,4 +4650,148 @@ test "mcp_native_worker: buildChatRequestJson omits all-null sampling and emits 
     // 4. `isEmpty` reflects all-null vs any-set.
     try std.testing.expect((SamplingParams{}).isEmpty());
     try std.testing.expect(!(SamplingParams{ .min_p = 0.0 }).isEmpty());
+}
+
+test "mcp_native_worker: stale board follow-ups are pruned once read, newer kept, direct commands never pruned" {
+    const mcp_board = @import("board.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var board = mcp_board.Board.init(a, io);
+    defer board.deinit();
+
+    const HooksBridge = struct {
+        b: *mcp_board.Board,
+        fn post(raw: *anyopaque, alloc: std.mem.Allocator, agent: []const u8, text: []const u8, _: DeliveryMode) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var r = try self.b.post(agent, text);
+            defer r.deinit(self.b.allocator);
+            return std.fmt.allocPrint(alloc, "{{\"seq\":{d},\"head\":{d},\"steered\":0,\"woken\":0,\"queued\":0,\"failed\":0}}", .{ r.seq, r.head });
+        }
+        fn read(raw: *anyopaque, alloc: std.mem.Allocator, since: u64, limit: usize) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.b.readJson(alloc, since, limit);
+        }
+        fn unread(raw: *anyopaque, since_seq: u64, self_agent: []const u8) UnreadInfo {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const info = self.b.unreadInfo(since_seq, self_agent);
+            return .{ .head = info.head, .unread_from_others = info.unread_from_others, .clear_gen = info.clear_gen };
+        }
+    };
+    var hb: HooksBridge = .{ .b = &board };
+    const hooks: BoardHooks = .{
+        .ctx = &hb,
+        .postFn = HooksBridge.post,
+        .readFn = HooksBridge.read,
+        .unreadInfoFn = HooksBridge.unread,
+    };
+
+    var abort_pipe: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&abort_pipe));
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    var nw: NativeWorker = .{
+        .allocator = a,
+        .io = io,
+        .tel = &tel,
+        .worker_id = try a.dupe(u8, "wprune"),
+        .worker_name = try a.dupe(u8, "alice"),
+        .cwd = try a.dupe(u8, "/tmp"),
+        .model = try a.dupe(u8, "mock"),
+        .sushi_url = try a.dupe(u8, "http://127.0.0.1:1"),
+        .api_key = null,
+        .thinking = null,
+        .system_prompt_text = try a.dupe(u8, "sys"),
+        .allow = .{},
+        .board_hooks = hooks,
+        .max_turns = 8,
+        .abort_pipe = abort_pipe,
+    };
+    defer {
+        _ = std.c.close(nw.abort_pipe[0]);
+        _ = std.c.close(nw.abort_pipe[1]);
+        for (nw.steer_queue.items) |m| a.free(m.text);
+        nw.steer_queue.deinit(a);
+        for (nw.follow_up_queue.items) |m| a.free(m.text);
+        nw.follow_up_queue.deinit(a);
+        a.free(nw.worker_id);
+        a.free(nw.worker_name);
+        a.free(nw.cwd);
+        a.free(nw.model);
+        a.free(nw.sushi_url);
+        a.free(nw.system_prompt_text);
+    }
+
+    // Worker is `.running` by default -> `.follow_up` deliveries queue instead of waking.
+    try std.testing.expectEqual(WorkerState.running, tel.state);
+
+    // (a) Stale board follow_up: queued at seq #1, then the worker reads past #1 -> pruned, no re-wake.
+    var p1 = try board.post("bob", "@alice stale ping");
+    defer p1.deinit(a);
+    try std.testing.expectEqual(@as(u64, 1), p1.seq);
+    const out1 = try nw.deliverBoardMessageWithSeq(p1.seq, p1.clear_gen, "[Board #1 from @bob]\n@alice stale ping", .follow_up);
+    try std.testing.expectEqual(NativeWorker.DeliverOutcome.queued, out1);
+    try std.testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
+
+    // Retried delivery of the SAME seq must not duplicate the queued item.
+    const dup1 = try nw.deliverBoardMessageWithSeq(p1.seq, p1.clear_gen, "[Board #1 from @bob]\n@alice stale ping", .follow_up);
+    try std.testing.expectEqual(NativeWorker.DeliverOutcome.queued, dup1);
+    try std.testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
+
+    // Worker reads the board (advances `last_seen_board_seq` to #1) -> stale follow_up pruned.
+    var read_args = try std.json.parseFromSlice(std.json.Value, a, "{\"since\":0,\"limit\":10}", .{});
+    defer read_args.deinit();
+    const read_res = try nw.execBoardRead(read_args.value.object);
+    defer a.free(read_res.output);
+    try std.testing.expectEqual(@as(u64, 1), nw.last_seen_board_seq);
+    try std.testing.expectEqual(@as(usize, 0), nw.queuedFollowUps());
+    try std.testing.expectEqual(@as(usize, 0), tel.queued_follow_ups);
+
+    // (b) Newer board follow_up (#2, unread) IS preserved.
+    var p2 = try board.post("bob", "@alice fresh ping");
+    defer p2.deinit(a);
+    try std.testing.expectEqual(@as(u64, 2), p2.seq);
+    const out2 = try nw.deliverBoardMessageWithSeq(p2.seq, p2.clear_gen, "[Board #2 from @bob]\n@alice fresh ping", .follow_up);
+    try std.testing.expectEqual(NativeWorker.DeliverOutcome.queued, out2);
+    try std.testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
+    // Pruning with the current cursor must keep it (2 > 1).
+    try std.testing.expectEqual(@as(usize, 0), nw.pruneStaleBoardMailbox());
+    try std.testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
+
+    // (c) Direct (non-board) follow_up / steer are NEVER pruned, even after reading past everything.
+    const direct_id = try nw.followUp("direct user follow-up");
+    defer a.free(direct_id);
+    const direct_steer_id = try nw.steer("direct user steer");
+    defer a.free(direct_steer_id);
+    try std.testing.expectEqual(@as(usize, 2), nw.queuedFollowUps());
+    try std.testing.expectEqual(@as(usize, 1), nw.queuedSteers());
+
+    var read2_args = try std.json.parseFromSlice(std.json.Value, a, "{\"since\":1,\"limit\":10}", .{});
+    defer read2_args.deinit();
+    const read2_res = try nw.execBoardRead(read2_args.value.object);
+    defer a.free(read2_res.output);
+    try std.testing.expectEqual(@as(u64, 2), nw.last_seen_board_seq);
+
+    // Board #2 is now read -> pruned; the two direct commands survive untouched.
+    try std.testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
+    try std.testing.expectEqual(@as(usize, 1), nw.queuedSteers());
+
+    const popped = nw.popNextFollowUp().?;
+    defer a.free(popped.text);
+    try std.testing.expect(popped.board_seq == null);
+    try std.testing.expectEqualStrings("direct user follow-up", popped.text);
+
+    const popped_steer = nw.popNextSteer().?;
+    defer a.free(popped_steer.text);
+    try std.testing.expect(popped_steer.board_seq == null);
+    try std.testing.expectEqualStrings("direct user steer", popped_steer.text);
+
+    // A board steer tagged at an already-read seq is pruned too.
+    const out3 = try nw.deliverBoardMessageWithSeq(1, p1.clear_gen, "[Board #1 from @bob]\n@alice stale ping", .auto);
+    try std.testing.expectEqual(NativeWorker.DeliverOutcome.steered, out3);
+    try std.testing.expectEqual(@as(usize, 1), nw.queuedSteers());
+    try std.testing.expectEqual(@as(usize, 1), nw.pruneStaleBoardMailbox());
+    try std.testing.expectEqual(@as(usize, 0), nw.queuedSteers());
+    try std.testing.expectEqual(@as(usize, 0), tel.queued_steers);
 }
