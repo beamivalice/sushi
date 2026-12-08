@@ -3,6 +3,7 @@
 //! escaping (`innerAlloc`), and model-output escaping (`jsonEscape` / `jsonEscapeOrEmpty`,
 //! stripping internal reply tag leads via `reply_tags.withoutLead`).
 const std = @import("std");
+const builtin = @import("builtin");
 const utf8_seq = @import("utf8_seq.zig");
 const reply_tags = @import("../reply_tags.zig");
 
@@ -16,39 +17,127 @@ pub const Str = struct {
     }
 };
 
+inline fn write2(w: *std.Io.Writer, a: u8, b: u8) std.Io.Writer.Error!void {
+    if (w.buffer.len - w.end >= 2) {
+        @branchHint(.likely);
+        w.buffer[w.end] = a;
+        w.buffer[w.end + 1] = b;
+        w.end += 2;
+        return;
+    }
+    const buf = [2]u8{ a, b };
+    try w.writeAll(&buf);
+}
+
+inline fn emitAsciiEscape(w: *std.Io.Writer, c: u8) std.Io.Writer.Error!void {
+    const b: u8 = switch (c) {
+        '"' => '"',
+        '\\' => '\\',
+        '\n' => 'n',
+        '\r' => 'r',
+        '\t' => 't',
+        // Every other control char (e.g. ESC from ANSI codes in tool
+        // results) must be \u-escaped: a strict JSON parser rejects raw
+        // control bytes.
+        0...8, 0x0B, 0x0C, 0x0E...0x1F => {
+            const hex = "0123456789abcdef";
+            const esc6 = [6]u8{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0F] };
+            return w.writeAll(&esc6);
+        },
+        else => unreachable,
+    };
+    try write2(w, '\\', b);
+}
+
+inline fn flushRun(w: *std.Io.Writer, slice: []const u8) std.Io.Writer.Error!void {
+    if (slice.len == 0) return;
+    if (slice.len == 1) return w.writeByte(slice[0]);
+    try w.writeAll(slice);
+}
+
+fn writeInner(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
+    const V16 = @Vector(16, u8);
+    const I16 = @Vector(16, i8);
+    const B16 = @Vector(16, bool);
+    const all_true: B16 = @splat(true);
+
+    var run_start: usize = 0;
+    var i: usize = 0;
+
+    while (i + 16 <= s.len) {
+        const v: V16 = s[i..][0..16].*;
+        // Signed i8 < 0x20 matches both 0x00..0x1F (0..31) and 0x80..0xFF (-128..-1) in one compare.
+        const need_esc: B16 = @select(
+            bool,
+            @as(I16, @bitCast(v)) < @as(I16, @splat(0x20)),
+            all_true,
+            @select(bool, v == @as(V16, @splat('"')), all_true, v == @as(V16, @splat('\\'))),
+        );
+        if (!@reduce(.Or, need_esc)) {
+            i += 16;
+            continue;
+        }
+        const raw_mask: u16 = @bitCast(need_esc);
+        var mask: u16 = if (comptime builtin.cpu.arch.endian() == .big) @bitReverse(raw_mask) else raw_mask;
+        const base = i;
+        while (mask != 0) {
+            const lane: usize = @ctz(mask);
+            const pos = base + lane;
+            const c = s[pos];
+            if (c >= 0x80) {
+                // A strict JSON parser rejects ill-formed UTF-8 like a raw control byte.
+                const seq = utf8_seq.utf8Next(s, pos);
+                if (!seq.valid) {
+                    try flushRun(w, s[run_start..pos]);
+                    try w.writeAll("\u{FFFD}");
+                    run_start = seq.end;
+                }
+                const skip = seq.end - base;
+                if (skip >= 16) {
+                    i = seq.end;
+                    break;
+                }
+                mask &= ~((@as(u16, 1) << @intCast(skip)) - 1);
+            } else {
+                try flushRun(w, s[run_start..pos]);
+                try emitAsciiEscape(w, c);
+                run_start = pos + 1;
+                mask &= mask - 1;
+            }
+        } else {
+            i = base + 16;
+        }
+    }
+
+    while (i < s.len) {
+        const c = s[i];
+        if (c >= 0x80) {
+            const seq = utf8_seq.utf8Next(s, i);
+            if (!seq.valid) {
+                try flushRun(w, s[run_start..i]);
+                try w.writeAll("\u{FFFD}");
+                run_start = seq.end;
+            }
+            i = seq.end;
+        } else if (c < 0x20 or c == '"' or c == '\\') {
+            try flushRun(w, s[run_start..i]);
+            try emitAsciiEscape(w, c);
+            i += 1;
+            run_start = i;
+        } else {
+            i += 1;
+        }
+    }
+
+    try flushRun(w, s[run_start..]);
+}
+
 /// THE single core JSON string escaper: wraps `s` in quotes, escapes `"`, `\`, `\n`, `\r`, `\t`,
 /// and all other control bytes < 0x20 as `\u00xx`, passes valid UTF-8 through verbatim, and
 /// replaces ill-formed UTF-8 subparts with U+FFFD.
 pub fn write(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
     try w.writeByte('"');
-    var i: usize = 0;
-    while (i < s.len) {
-        const c = s[i];
-        if (c >= 0x80) {
-            // A strict JSON parser rejects ill-formed UTF-8 like a raw control byte.
-            const seq = utf8_seq.utf8Next(s, i);
-            try w.writeAll(if (seq.valid) s[i..seq.end] else "\u{FFFD}");
-            i = seq.end;
-            continue;
-        }
-        i += 1;
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            // Every other control char (e.g. ESC from ANSI codes in tool
-            // results) must be \u-escaped: a strict JSON parser rejects raw
-            // control bytes.
-            0...8, 0x0B, 0x0C, 0x0E...0x1F => {
-                var esc: [6]u8 = undefined;
-                const n = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c}) catch unreachable;
-                try w.writeAll(n);
-            },
-            else => try w.writeByte(c),
-        }
-    }
+    try writeInner(w, s);
     try w.writeByte('"');
 }
 
@@ -79,14 +168,15 @@ pub fn callArguments(allocator: std.mem.Allocator, value: ?std.json.Value) std.m
 
 /// The escaped content without its outer quotes, for a format string that supplies them. Caller frees.
 pub fn innerAlloc(allocator: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-    write(&out.writer, s) catch return error.OutOfMemory;
-    return allocator.dupe(u8, out.written()[1 .. out.written().len - 1]);
+    var out: std.Io.Writer.Allocating = try .initCapacity(allocator, s.len);
+    errdefer out.deinit();
+    writeInner(&out.writer, s) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 /// Append `s` as a quoted, escaped JSON string to `buf`.
 pub fn appendJsonString(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8) std.mem.Allocator.Error!void {
+    try buf.ensureUnusedCapacity(allocator, std.math.add(usize, s.len, 2) catch return error.OutOfMemory);
     var out: std.Io.Writer.Allocating = .fromArrayList(allocator, buf);
     errdefer buf.* = out.toArrayList();
     write(&out.writer, s) catch return error.OutOfMemory;
@@ -99,9 +189,10 @@ pub fn appendJsonString(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s
 pub fn jsonEscape(allocator: std.mem.Allocator, generated: []const u8) std.mem.Allocator.Error![]const u8 {
     const bare = try reply_tags.withoutLead(allocator, generated);
     defer if (bare) |b| allocator.free(b);
-    var out: std.Io.Writer.Allocating = .init(allocator);
+    const src = bare orelse generated;
+    var out: std.Io.Writer.Allocating = try .initCapacity(allocator, std.math.add(usize, src.len, 2) catch return error.OutOfMemory);
     errdefer out.deinit();
-    write(&out.writer, bare orelse generated) catch return error.OutOfMemory;
+    write(&out.writer, src) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
@@ -303,4 +394,196 @@ test "jsonEscapeOrEmpty: escaping an empty string is OWNED and OOM falls back to
     const oom = jsonEscapeOrEmpty(failing.allocator(), "anything");
     try testing.expect(!oom.owned);
     try testing.expectEqualStrings("\"\"", oom.slice);
+}
+
+fn writeScalarRef(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
+    try w.writeByte('"');
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c >= 0x80) {
+            const seq = utf8_seq.utf8Next(s, i);
+            try w.writeAll(if (seq.valid) s[i..seq.end] else "\u{FFFD}");
+            i = seq.end;
+            continue;
+        }
+        i += 1;
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0...8, 0x0B, 0x0C, 0x0E...0x1F => {
+                var esc: [6]u8 = undefined;
+                const n = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c}) catch unreachable;
+                try w.writeAll(n);
+            },
+            else => try w.writeByte(c),
+        }
+    }
+    try w.writeByte('"');
+}
+
+fn expectScalarParity(input: []const u8) !void {
+    const a = testing.allocator;
+    var ref_out: std.Io.Writer.Allocating = .init(a);
+    defer ref_out.deinit();
+    try writeScalarRef(&ref_out.writer, input);
+
+    var got_out: std.Io.Writer.Allocating = .init(a);
+    defer got_out.deinit();
+    try write(&got_out.writer, input);
+
+    try testing.expectEqualStrings(ref_out.written(), got_out.written());
+
+    const inner = try innerAlloc(a, input);
+    defer a.free(inner);
+    try testing.expectEqualStrings(ref_out.written()[1 .. ref_out.written().len - 1], inner);
+}
+
+test "json text: vectorized write matches scalar reference across boundary lengths" {
+    const lengths = [_]usize{ 0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 257 };
+    var ascii_buf: [257]u8 = undefined;
+    for (&ascii_buf, 0..) |*b, idx| {
+        // Cycle printable ASCII excluding '"' (0x22) and '\\' (0x5C).
+        const cand: u8 = @intCast(0x20 + (idx % 0x60));
+        b.* = if (cand == '"' or cand == '\\') 'A' else cand;
+    }
+
+    var dense_buf: [257]u8 = undefined;
+    const dense_pat = "\"\\\n\r\t\x08\x0c\x00\x1fa";
+    for (&dense_buf, 0..) |*b, idx| {
+        b.* = dense_pat[idx % dense_pat.len];
+    }
+
+    for (lengths) |len| {
+        try expectScalarParity(ascii_buf[0..len]);
+        try expectScalarParity(dense_buf[0..len]);
+    }
+}
+
+test "json text: vectorized write matches scalar reference for every special byte at every lane offset and tail" {
+    const specials = [_]u8{ '"', '\\', '\n', '\r', '\t', 0x08, 0x0C, 0x00, 0x1F, 0x7F };
+
+    // Inside chunk 0 (offset 0..15) of a 32-byte string, and inside chunk 1 (offset 16..31).
+    for (specials) |sp| {
+        for (0..16) |lane| {
+            var buf32: [32]u8 = @splat('x');
+            buf32[lane] = sp;
+            try expectScalarParity(&buf32);
+
+            var buf32_hi: [32]u8 = @splat('y');
+            buf32_hi[16 + lane] = sp;
+            try expectScalarParity(&buf32_hi);
+        }
+        // In the < 16-byte tail after a full 16-byte chunk (offsets 16..30 across lengths 17..31).
+        for (1..16) |tail_len| {
+            var buf: [31]u8 = @splat('z');
+            for (0..tail_len) |tpos| {
+                @memset(buf[0 .. 16 + tail_len], 'z');
+                buf[16 + tpos] = sp;
+                try expectScalarParity(buf[0 .. 16 + tail_len]);
+            }
+        }
+    }
+
+    // All 256 byte values individually and packed together.
+    var all_bytes: [256]u8 = undefined;
+    for (&all_bytes, 0..) |*b, idx| {
+        b.* = @intCast(idx);
+        try expectScalarParity(all_bytes[idx .. idx + 1]);
+    }
+    try expectScalarParity(&all_bytes);
+}
+
+test "json text: vectorized write matches scalar reference for valid and invalid UTF-8 at all lane offsets and chunk boundaries" {
+    const sequences = [_][]const u8{
+        // Valid 2, 3, and 4-byte UTF-8.
+        "\xC3\xA9", // é
+        "\xE4\xB8\xAD", // 中
+        "\xF0\x9F\x98\x80", // 😀
+        // Invalid UTF-8: lone continuation, overlong, surrogate, out-of-range, truncated 2/3/4-byte.
+        "\x80",
+        "\xC0\xAF",
+        "\xED\xA0\x80",
+        "\xF4\x90\x80\x80",
+        "\xC3",
+        "\xE4\xB8",
+        "\xF0\x9F\x98",
+        "\xFF",
+    };
+
+    for (sequences) |seq| {
+        // Place at every lane offset 0..15 with ASCII before and after, covering intra-chunk and chunk-straddling cases.
+        for (0..16) |lane| {
+            var buf: [48]u8 = @splat('a');
+            @memcpy(buf[lane..][0..seq.len], seq);
+            // Full 48-byte string (seq inside chunk 0 or straddling 16-byte boundary into chunk 1).
+            try expectScalarParity(&buf);
+            // Exact end immediately after seq (tests truncated sequences at EOF across all offsets).
+            try expectScalarParity(buf[0 .. lane + seq.len]);
+            // Sequence followed by an escape byte right after it.
+            if (lane + seq.len < buf.len) {
+                buf[lane + seq.len] = '"';
+                try expectScalarParity(&buf);
+                try expectScalarParity(buf[0 .. lane + seq.len + 1]);
+            }
+        }
+        // Also place spanning the 16->17 boundary with a full prefix chunk before it (lanes 16..31).
+        for (13..20) |pos| {
+            var buf: [40]u8 = @splat('b');
+            @memcpy(buf[pos..][0..seq.len], seq);
+            try expectScalarParity(&buf);
+            try expectScalarParity(buf[0 .. pos + seq.len]);
+        }
+    }
+
+    // Multiple adjacent valid + invalid UTF-8 sequences mixed with ASCII escapes in one chunk.
+    try expectScalarParity("a\xC3\xA9\"\xE4\xB8\xAD\\\x80\xF0\x9F\x98\x80\n\xED\xA0\x80\x00bcdefghijklmnop\xF0\x9F");
+}
+
+test "json text: vectorized write matches scalar reference on unbuffered / 1-byte-buffered writer" {
+    const input = "0123456789abcdef\"\\\n\r\t\x00\x08\x0c\x1f\xC3\xA9\x80\xF0\x9F\x98\x80tail\"";
+    var expected: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer expected.deinit();
+    try writeScalarRef(&expected.writer, input);
+
+    // Custom writer with 0-byte buffer forces write2's fallback path on every escape.
+    const UnbufferedSink = struct {
+        list: std.ArrayList(u8) = .empty,
+        allocator: std.mem.Allocator,
+        writer: std.Io.Writer,
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            var total: usize = 0;
+            if (w.end > 0) {
+                self.list.appendSlice(self.allocator, w.buffer[0..w.end]) catch return error.WriteFailed;
+                w.end = 0;
+            }
+            for (data[0 .. data.len - 1]) |slice| {
+                self.list.appendSlice(self.allocator, slice) catch return error.WriteFailed;
+                total += slice.len;
+            }
+            const last = data[data.len - 1];
+            for (0..splat) |_| {
+                self.list.appendSlice(self.allocator, last) catch return error.WriteFailed;
+                total += last.len;
+            }
+            return total;
+        }
+    };
+
+    var sink = UnbufferedSink{
+        .allocator = testing.allocator,
+        .writer = .{
+            .buffer = &.{},
+            .vtable = &.{ .drain = UnbufferedSink.drain },
+        },
+    };
+    defer sink.list.deinit(testing.allocator);
+
+    try write(&sink.writer, input);
+    try testing.expectEqualStrings(expected.written(), sink.list.items);
 }
