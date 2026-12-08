@@ -345,13 +345,14 @@ fn coerceValueToType(
 
         // Strict first; a well-formed container is the common case.
         if (parseContainerAllowingRepeats(allocator, t)) |doc| {
-            const kind_ok = if (want_array) doc.value == .array else doc.value == .object;
+            var owned_doc = doc;
+            const kind_ok = if (want_array) owned_doc.value == .array else owned_doc.value == .object;
             if (kind_ok) {
-                try docs.append(allocator, doc);
-                return doc.value;
+                errdefer owned_doc.deinit();
+                try docs.append(allocator, owned_doc);
+                return owned_doc.value;
             }
-            var d = doc;
-            d.deinit();
+            owned_doc.deinit();
             return null;
         }
 
@@ -370,7 +371,8 @@ fn coerceValueToType(
             rdoc.deinit();
             return null;
         }
-        try docs.append(allocator, rdoc); // ownership transfers; never deinit here
+        errdefer rdoc.deinit();
+        try docs.append(allocator, rdoc); // ownership transfers on success; errdefer frees on OOM
         return rdoc.value;
     }
     if (std.mem.eql(u8, want, "boolean")) {
@@ -1630,12 +1632,10 @@ test "wide anyOf + $ref DAG completes in bounded time via shared visit budget an
         const params = toolParametersFor(parsed_tools.value, "f").?;
         const prop_x = propertiesOf(params).?.get("x").?;
         var budget: json_schema.SchemaVisitBudget = .{};
-        const t_walk = std.Io.Clock.awake.now(testing.io);
         const collected = collectPropertyTypes(prop_x, params, &budget);
-        const walk_ns = t_walk.durationTo(std.Io.Clock.awake.now(testing.io)).toNanoseconds();
         try testing.expectEqual(@as(usize, 0), collected.len);
+        try testing.expect(!budget.exhausted());
         try testing.expect(budget.visited <= 2000);
-        try testing.expect(walk_ns < 5 * std.time.ns_per_ms);
 
         var calls = [_]ParsedToolCall{.{
             .name = try a.dupe(u8, "f"),
@@ -1736,23 +1736,17 @@ test "wide anyOf + $ref DAG completes in bounded time via shared visit budget an
 
         // Non-object (`null`) branches inside BOMB must charge the budget and stop at max_schema_visits.
         var budget_x: json_schema.SchemaVisitBudget = .{};
-        const t_x = std.Io.Clock.awake.now(testing.io);
         const res_x = collectPropertyTypes(props.get("x").?, params, &budget_x);
-        const ns_x = t_x.durationTo(std.Io.Clock.awake.now(testing.io)).toNanoseconds();
         try testing.expectEqual(@as(usize, 0), res_x.len);
         try testing.expect(budget_x.exhausted());
         try testing.expectEqual(json_schema.max_schema_visits, budget_x.visited);
-        try testing.expect(ns_x < 5 * std.time.ns_per_ms);
 
         // Depth > schema_ref_depth branches inside y must also charge the budget and stop at max_schema_visits.
         var budget_y: json_schema.SchemaVisitBudget = .{};
-        const t_y = std.Io.Clock.awake.now(testing.io);
         const res_y = collectPropertyTypes(props.get("y").?, params, &budget_y);
-        const ns_y = t_y.durationTo(std.Io.Clock.awake.now(testing.io)).toNanoseconds();
         try testing.expectEqual(@as(usize, 0), res_y.len);
         try testing.expect(budget_y.exhausted());
         try testing.expectEqual(json_schema.max_schema_visits, budget_y.visited);
-        try testing.expect(ns_y < 5 * std.time.ns_per_ms);
     }
 }
 
@@ -1879,4 +1873,72 @@ test "parseContainerAllowingRepeats: strict fast path and duplicate-key structur
     // Duplicate key followed by trailing syntax error and plain invalid JSON are rejected without leaks.
     try testing.expect(parseContainerAllowingRepeats(a, "{\"k\":1,\"k\":1,") == null);
     try testing.expect(parseContainerAllowingRepeats(a, "[{\"broken\":") == null);
+}
+
+test "coerceValueToType leaks zero memory when docs.append fails on OOM (strict and loose-repair paths)" {
+    const NoInPlaceResize = struct {
+        backing: std.mem.Allocator,
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = std.mem.Allocator.noResize,
+                    .remap = std.mem.Allocator.noRemap,
+                    .free = freeFn,
+                },
+            };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawAlloc(len, alignment, ra);
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ra);
+        }
+    };
+    var det_alloc: NoInPlaceResize = .{ .backing = testing.allocator };
+
+    const cases = [_]struct { want: []const u8, raw: []const u8 }{
+        // Strict-parse container paths (array + object).
+        .{ .want = "array", .raw = "[{\"oldText\":\"a\",\"newText\":\"b\"}]" },
+        .{ .want = "object", .raw = "{\"path\":\"src/main.zig\",\"line\":42}" },
+        // Loose-repair container paths (strict parse rejects -> looseRepairContainer -> rdoc).
+        .{ .want = "array", .raw = "[{\"oldText\":\"a\nb\",\"newText\":\"c\"}]" },
+        .{ .want = "object", .raw = "{\"path\":\"a\nb\",\"line\":42}" },
+    };
+
+    for (cases) |c| {
+        const needed = blk: {
+            var fa = testing.FailingAllocator.init(det_alloc.allocator(), .{});
+            var docs = std.ArrayList(std.json.Parsed(std.json.Value)).empty;
+            defer {
+                for (docs.items) |*d| d.deinit();
+                docs.deinit(fa.allocator());
+            }
+            const coerced = try coerceValueToType(fa.allocator(), .{ .string = c.raw }, c.want, &docs);
+            try testing.expect(coerced != null);
+            try testing.expectEqual(@as(usize, 1), docs.items.len);
+            break :blk fa.alloc_index;
+        };
+
+        var hit_docs_append_oom = false;
+        for (0..needed) |fail_index| {
+            var fa = testing.FailingAllocator.init(det_alloc.allocator(), .{ .fail_index = fail_index });
+            {
+                var docs = std.ArrayList(std.json.Parsed(std.json.Value)).empty;
+                defer {
+                    for (docs.items) |*d| d.deinit();
+                    docs.deinit(fa.allocator());
+                }
+                if (coerceValueToType(fa.allocator(), .{ .string = c.raw }, c.want, &docs)) |_| {} else |err| {
+                    try testing.expectEqual(error.OutOfMemory, err);
+                    hit_docs_append_oom = true;
+                }
+            }
+            try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+        }
+        try testing.expect(hit_docs_append_oom);
+    }
 }

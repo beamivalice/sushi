@@ -357,11 +357,8 @@ pub fn looseRepairToolCallJson(allocator: std.mem.Allocator, text: []const u8) ?
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     const obj_start = std.mem.indexOfScalar(u8, trimmed, '{') orelse return null;
     var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    _ = looseEmitObject(allocator, &out, trimmed, obj_start, 0) catch {
-        out.deinit(allocator);
-        return null;
-    };
+    defer out.deinit(allocator);
+    _ = looseEmitObject(allocator, &out, trimmed, obj_start, 0) catch return null;
     return out.toOwnedSlice(allocator) catch null;
 }
 
@@ -375,11 +372,8 @@ pub fn looseRepairContainer(allocator: std.mem.Allocator, text: []const u8) ?[]c
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0 or (trimmed[0] != '[' and trimmed[0] != '{')) return null;
     var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    _ = looseEmitValue(allocator, &out, trimmed, 0, 0, .object_value) catch {
-        out.deinit(allocator);
-        return null;
-    };
+    defer out.deinit(allocator);
+    _ = looseEmitValue(allocator, &out, trimmed, 0, 0, .object_value) catch return null;
     return out.toOwnedSlice(allocator) catch null;
 }
 
@@ -979,6 +973,60 @@ test "looseEmitString: the 16-byte ordinary-run copy matches the per-byte walk" 
             @memset(body, 'q');
             body[n - 1] = tail;
             for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, body, ctx);
+        }
+    }
+}
+
+test "looseRepairToolCallJson and looseRepairContainer leak zero memory on OOM (including toOwnedSlice)" {
+    const testing = std.testing;
+    const NoInPlaceResize = struct {
+        backing: std.mem.Allocator,
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = std.mem.Allocator.noResize,
+                    .remap = std.mem.Allocator.noRemap,
+                    .free = freeFn,
+                },
+            };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawAlloc(len, alignment, ra);
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ra);
+        }
+    };
+    var det_alloc: NoInPlaceResize = .{ .backing = testing.allocator };
+
+    const inputs = [_]struct { container: bool, raw: []const u8 }{
+        .{ .container = false, .raw = "{\"name\":\"edit\",\"arguments\":{\"path\":\"a\nb\"}}" },
+        .{ .container = true, .raw = "[{\"oldText\":\"a\nb\",\"newText\":\"c\"}]" },
+    };
+
+    for (inputs) |inp| {
+        const needed = blk: {
+            var fa = testing.FailingAllocator.init(det_alloc.allocator(), .{});
+            const repaired = (if (inp.container)
+                looseRepairContainer(fa.allocator(), inp.raw)
+            else
+                looseRepairToolCallJson(fa.allocator(), inp.raw)) orelse return error.ExpectedRepair;
+            fa.allocator().free(repaired);
+            break :blk fa.alloc_index;
+        };
+        try testing.expect(needed >= 2); // at least buffer grow + toOwnedSlice fallback
+        for (0..needed) |fail_index| {
+            var fa = testing.FailingAllocator.init(det_alloc.allocator(), .{ .fail_index = fail_index });
+            const repaired = if (inp.container)
+                looseRepairContainer(fa.allocator(), inp.raw)
+            else
+                looseRepairToolCallJson(fa.allocator(), inp.raw);
+            try testing.expect(repaired == null);
+            try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
         }
     }
 }

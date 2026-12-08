@@ -2461,7 +2461,36 @@ test "parseRequest leaks zero memory on OOM across ownership transfers" {
             }
         }
     };
-    try testing.checkAllAllocationFailures(testing.allocator, Run.call, .{doc.value.object});
+    // Wrap `testing.allocator` (`std.heap.SafeAllocator`) so `resize`/`remap` always fall back
+    // to `alloc`+`free`. `SafeAllocator.remap` succeeds or fails depending on remaining space in
+    // its bump bucket, which shifts across iterations of `checkAllAllocationFailures` and causes
+    // spurious `error.NondeterministicMemoryUsage` whenever a `toOwnedSlice`/growth `remap`
+    // crosses a bucket boundary. Disabling in-place resize also exercises OOM on every fallback
+    // `toOwnedSlice` and growth allocation while preserving `SafeAllocator`'s full leak checks.
+    const NoInPlaceResize = struct {
+        backing: std.mem.Allocator,
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = std.mem.Allocator.noResize,
+                    .remap = std.mem.Allocator.noRemap,
+                    .free = freeFn,
+                },
+            };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawAlloc(len, alignment, ra);
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ra);
+        }
+    };
+    var det_alloc: NoInPlaceResize = .{ .backing = testing.allocator };
+    try testing.checkAllAllocationFailures(det_alloc.allocator(), Run.call, .{doc.value.object});
 }
 
 test "parseRequest refuses negative generationConfig.seed by name and accepts zero" {
