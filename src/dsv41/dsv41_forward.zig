@@ -1109,6 +1109,9 @@ pub fn extendLazy(m: *Model, id: A, host: *[1]u32) !A {
     }
     try dsv41_model.adoptInitialPassFixed(m, &pass);
     try dsv41_model.passLayer(m, &pass, 0);
+    // Commit Layer 0 even if warm SpecHistory enabled K=2 CB riding so Layer 0 runs on GPU while the host waits on `id`
+    // and hashes/prefetches Engram rows.
+    try dsv41_model.ensureFrontSubmitted(m, &pass.spec_ring);
     // Wait only on the pass that wrote `id` so Layer 0 stays in flight on GPU while the host hashes Engram rows.
     if (mlx.engine.isOurs(id)) {
         try mlx.engine.waitWritten(id);

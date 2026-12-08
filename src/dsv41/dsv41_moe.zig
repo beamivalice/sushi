@@ -919,11 +919,13 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
 ///   when streaming resumes (e.g. coda `36..47`).
 /// - 3-tier miss-rate-aware depth curve:
 ///   - Cold / high-miss (`> 20%` EMA, `< 4` samples, cooldown/probe, `>= 2` consecutive misses, or `>= 3` misses
-///     in the last 10 layers): `D = 1, K = 1`.
-///   - Typical warm streamed (`4%..20%` EMA, e.g. 2–5 misses/forward): `D = 2, K = 2` (2-layer CB coalescing with
-///     at most 1 lookahead layer rolled back on miss, instead of discarding 3 layers at `D = 4`).
-///   - Ultra-hot (`< 4%` EMA and `hit_streak >= 8`, e.g. 0–1 miss/forward): `D = 4, K = 2`.
-///   - Isolated single miss soft-decays `D = 4 -> D = 2` instead of collapsing subsequent layers to `D = 1`.
+///     in the last 10 layers): `D = 1, K = 1` (1-layer GPU runway, 1-layer max rollback).
+///   - Typical warm streamed (`4%..20%` EMA, e.g. 2–5 misses/forward): `D = 3, K = 1` (2-layer submitted GPU runway
+///     behind the settled layer with zero queue drains and at most 2 lookahead layers rolled back on miss, instead
+///     of discarding 3 layers at `D = 4` or draining the GPU under `D < 2 * K`).
+///   - Ultra-hot (`< 4%` EMA and `hit_streak >= 8`, e.g. 0–1 miss/forward): `D = 4, K = 2` (2-layer CB coalescing
+///     with a full subsequent 2-layer CB flying on the GPU before settling the prior CB).
+///   - Isolated single miss soft-decays `D = 4 -> D = 3` instead of collapsing subsequent layers to `D = 1`.
 /// - Independent of layer index `li`, so Loop-3 core pass wraparound (`35 -> 24`) never shrinks the budget.
 pub const SpecGate = struct {
     pub const window_len: u8 = 10;
@@ -931,13 +933,13 @@ pub const SpecGate = struct {
     pub const cooldown_max: u8 = 32;
     pub const resident_reset_run: u8 = 4;
     pub const max_spec_depth: usize = 4;
-    pub const warm_spec_depth: usize = 2;
+    pub const warm_spec_depth: usize = 3;
     pub const warm_min_samples: u8 = 4;
     pub const deep_streak_min: u8 = 8;
     pub const deep_cb_stride: usize = 2;
     pub const ema_window: u8 = 16;
     pub const ema_scale: u16 = 16384;
-    /// ~20.0% miss rate (`3277 / 16384 = 20.001%`): upper bound for `D = 2, K = 2`.
+    /// ~20.0% miss rate (`3277 / 16384 = 20.001%`): upper bound for `D = 3, K = 1`.
     pub const warm_miss_max_q14: u16 = 3277;
     /// ~4.0% miss rate (`655 / 16384 = 3.998%`): strict upper bound for `D = 4, K = 2`.
     pub const hot_miss_max_q14: u16 = 655;
@@ -993,10 +995,10 @@ pub const SpecGate = struct {
         return self.cooldown == 0;
     }
 
-    /// Adaptive speculative pipeline depth (`1`, `2`, or `max_spec_depth = 4`):
+    /// Adaptive speculative pipeline depth (`1`, `3`, or `max_spec_depth = 4`):
     /// - `.dry` mode always returns `max_spec_depth` (`4`) so D97 static-bill planning measures the exact peak.
-    /// - Cold start (`samples < 4`), cooldown/probe, burst misses, or high miss rate (`> 20%`): `1`.
-    /// - Warm streamed regime (`<= 20%` EMA, including soft decay after an isolated miss): `2` (`K = 2`).
+    /// - Cold start (`samples < 4`), cooldown/probe, burst misses, or high miss rate (`> 20%`): `1` (`K = 1`).
+    /// - Warm streamed regime (`<= 20%` EMA, including soft decay after an isolated miss): `3` (`K = 1`).
     /// - Ultra-hot near-0-miss regime (`< 4%` EMA and `hit_streak >= 8`): `4` (`K = 2`).
     pub fn targetDepth(self: *const SpecGate) usize {
         if (plan_api.session.mode == .dry) return max_spec_depth;
@@ -1010,9 +1012,11 @@ pub const SpecGate = struct {
     }
 
     /// Multi-layer CB coalescing stride `K` (`1` or `deep_cb_stride = 2`) for streamed speculative layers.
+    /// Coalescing `K` layers per CB requires `eff >= 2 * K` ring slots so a complete subsequent `K`-layer CB is
+    /// submitted and flying on the GPU before settling the oldest entry of the prior CB (avoiding GPU queue drains).
     pub fn cbStride(self: *const SpecGate, max_depth: usize) usize {
         const eff = @min(self.targetDepth(), max_depth);
-        return if (eff >= deep_cb_stride) deep_cb_stride else 1;
+        return if (eff >= 2 * deep_cb_stride) deep_cb_stride else 1;
     }
 
     /// Records a settled speculative layer that kept its queued output (no rollback).
@@ -1036,7 +1040,7 @@ pub const SpecGate = struct {
 
     /// Records a settled speculative layer that missed the cache map and required an exact settle/rebuild.
     pub fn noteMiss(self: *SpecGate, limit: usize) void {
-        self.rollbacks += 1;
+        self.rollbacks +|= 1;
         self.resident_run = 0;
         self.hit_streak = 0;
         self.miss_streak +|= 1;
@@ -1090,7 +1094,7 @@ pub const SpecGate = struct {
 /// Cross-forward speculative routing history persisted on `Model` (streamed loads only; zero GPU memory).
 /// Seeds each forward's `SpecGate` with the smoothed layer-miss regime (`miss_ema`, `samples`, `hit_streak`) while
 /// keeping per-forward `rollbacks = 0`, `cooldown = 0`, `probing = false`, `window = 0`, and `miss_streak = 0` so
-/// steady-state forwards start immediately at `D = 2` or `D = 4` on Layer 0 and cold prompt shifts recover cleanly.
+/// steady-state forwards start immediately at `D = 3` or `D = 4` on Layer 0 and cold prompt shifts recover cleanly.
 pub const SpecHistory = struct {
     miss_ema: u16 = 0,
     samples: u8 = 0,
@@ -2050,12 +2054,12 @@ test "dsv41 SpecGate: 3-tier miss-rate depth curve, soft decay, burst drop, and 
         try t.expectEqual(@as(usize, 1), g.cbStride(SpecGate.max_spec_depth));
     }
 
-    // 2. 4th..7th hits unlock warm tier (D = 2, K = 2), capped by max_depth == 1 (PassFixed / MLX).
+    // 2. 4th..7th hits unlock warm tier (D = 3, K = 1), capped by max_depth == 1 (PassFixed / MLX).
     for (SpecGate.warm_min_samples..SpecGate.deep_streak_min) |s| {
         g.noteHit();
         try t.expectEqual(@as(u8, @intCast(s)), g.hit_streak);
         try t.expectEqual(SpecGate.warm_spec_depth, g.targetDepth());
-        try t.expectEqual(SpecGate.deep_cb_stride, g.cbStride(SpecGate.max_spec_depth));
+        try t.expectEqual(@as(usize, 1), g.cbStride(SpecGate.max_spec_depth));
         try t.expectEqual(@as(usize, 1), g.cbStride(1));
     }
 
@@ -2071,22 +2075,24 @@ test "dsv41 SpecGate: 3-tier miss-rate depth curve, soft decay, burst drop, and 
     try t.expectEqual(@as(u16, 0), g.miss_ema);
     try t.expectEqual(SpecGate.max_spec_depth, g.targetDepth());
 
-    // 4. Single isolated miss soft-decays D = 4 -> D = 2, K = 2 (NOT down to D = 1!).
+    // 4. Single isolated miss soft-decays D = 4 -> D = 3, K = 1 (NOT down to D = 1!).
     g.noteMiss(limit);
     try t.expectEqual(@as(u8, 0), g.hit_streak);
     try t.expectEqual(@as(u8, 1), g.miss_streak);
     try t.expectEqual(SpecGate.warm_spec_depth, g.targetDepth());
-    try t.expectEqual(SpecGate.deep_cb_stride, g.cbStride(SpecGate.max_spec_depth));
+    try t.expectEqual(@as(usize, 1), g.cbStride(SpecGate.max_spec_depth));
 
     // 8 consecutive hits recover ultra-hot D = 4, K = 2 smoothly.
     for (0..SpecGate.deep_streak_min - 1) |_| {
         g.noteHit();
         try t.expectEqual(SpecGate.warm_spec_depth, g.targetDepth());
+        try t.expectEqual(@as(usize, 1), g.cbStride(SpecGate.max_spec_depth));
     }
     g.noteHit();
     try t.expectEqual(SpecGate.max_spec_depth, g.targetDepth());
+    try t.expectEqual(SpecGate.deep_cb_stride, g.cbStride(SpecGate.max_spec_depth));
 
-    // 5. Burst misses: 2 back-to-back misses immediately drop D = 4 -> D = 2 -> D = 1, K = 1.
+    // 5. Burst misses: 2 back-to-back misses immediately drop D = 4 -> D = 3 -> D = 1, K = 1.
     g.noteMiss(limit);
     try t.expectEqual(SpecGate.warm_spec_depth, g.targetDepth());
     g.noteMiss(limit);
@@ -2108,14 +2114,14 @@ test "dsv41 SpecGate: 3-tier miss-rate depth curve, soft decay, burst drop, and 
     for (0..20) |_| g.noteHit();
     try t.expect(g.targetDepth() >= SpecGate.warm_spec_depth);
 
-    // 7. Sustained 10% miss rate (1 miss every 10 layers) locks solidly in D = 2, K = 2 (no D = 4 overshoot, no D = 1 drop).
+    // 7. Sustained 10% miss rate (1 miss every 10 layers) locks solidly in D = 3, K = 1 (no D = 4 overshoot, no D = 1 drop).
     {
         var g10: SpecGate = .{};
         for (0..60) |i| {
             if (i % 10 == 9) g10.noteMiss(limit) else g10.noteHit();
             if (i >= 15) {
                 try t.expectEqual(SpecGate.warm_spec_depth, g10.targetDepth());
-                try t.expectEqual(SpecGate.deep_cb_stride, g10.cbStride(SpecGate.max_spec_depth));
+                try t.expectEqual(@as(usize, 1), g10.cbStride(SpecGate.max_spec_depth));
             }
         }
     }
@@ -2169,7 +2175,7 @@ test "dsv41 SpecHistory: cross-forward seeding, coda preservation after L21 miss
     }
 
     // 3. Warm ~10% miss forward (28 streamed layers with misses at L7, L16, L21 + resident core 24..35 + coda 36..39):
-    //    coda stays at D = 2, K = 2 after the L21 miss, and the next forward starts immediately at D = 2, K = 2 on Layer 0.
+    //    coda stays at D = 3, K = 1 after the L21 miss, and the next forward starts immediately at D = 3, K = 1 on Layer 0.
     {
         hist.reset();
         var g = hist.seed();
@@ -2179,7 +2185,7 @@ test "dsv41 SpecHistory: cross-forward seeding, coda preservation after L21 miss
         for (24..36) |_| g.noteResident();
         for (36..40) |_| {
             try t.expectEqual(SpecGate.warm_spec_depth, g.targetDepth());
-            try t.expectEqual(SpecGate.deep_cb_stride, g.cbStride(SpecGate.max_spec_depth));
+            try t.expectEqual(@as(usize, 1), g.cbStride(SpecGate.max_spec_depth));
             g.noteHit();
         }
         hist.record(&g);
@@ -2187,7 +2193,7 @@ test "dsv41 SpecHistory: cross-forward seeding, coda preservation after L21 miss
         const next = hist.seed();
         try t.expectEqual(@as(u32, 0), next.rollbacks);
         try t.expectEqual(SpecGate.warm_spec_depth, next.targetDepth());
-        try t.expectEqual(SpecGate.deep_cb_stride, next.cbStride(SpecGate.max_spec_depth));
+        try t.expectEqual(@as(usize, 1), next.cbStride(SpecGate.max_spec_depth));
     }
 
     // 4. Non-spec forward (e.g. prefill: settled_hits == 0 and rollbacks == 0) never clobbers warm history.
@@ -2215,6 +2221,119 @@ test "dsv41 SpecHistory: cross-forward seeding, coda preservation after L21 miss
     const after_reset = hist.seed();
     try t.expectEqual(@as(usize, 1), after_reset.targetDepth());
     try t.expectEqual(@as(usize, 1), after_reset.cbStride(SpecGate.max_spec_depth));
+}
+
+test "dsv41 SpecGate + SpecRing: zero GPU queue drains across D=1/3/4, transitions, and extendLazy L0 commit" {
+    const t = std.testing;
+    const Entry = struct {
+        li: usize,
+        cb_seq: usize,
+        uses_fixed_undo: bool = false,
+        idx_submitted: bool = false,
+
+        pub fn dropUndo(_: *@This()) void {}
+        pub fn deinit(_: *@This()) void {}
+    };
+    const Ring = SpecRing(Entry);
+
+    const Sim = struct {
+        fn run(seed_gate: SpecGate, n_layers: usize, lazy_l0: bool, miss_layer: ?usize) !usize {
+            var sg = seed_gate;
+            var ring: Ring = .{};
+            defer ring.deinit();
+            var cur_cb: usize = 1;
+            var settles: usize = 0;
+
+            for (0..n_layers) |li| {
+                const max_depth = SpecGate.max_spec_depth;
+                var depth = @min(sg.targetDepth(), max_depth);
+                while (ring.len >= Ring.cap or (depth > 1 and ring.len >= depth)) {
+                    const oldest = ring.popFront().?;
+                    // Front entry must already be committed (never forces an uncommitted mid-batch flush).
+                    try t.expect(oldest.idx_submitted);
+                    // At least one newer submitted CB must already be flying on the GPU behind `oldest.cb_seq`
+                    // so `waitForKeepWarm` never sees `has_work_behind == false` (zero GPU idle bubbles).
+                    var has_submitted_behind = false;
+                    for (0..ring.len) |i| {
+                        const e = ring.atConst(i);
+                        if (e.idx_submitted and e.cb_seq > oldest.cb_seq) {
+                            has_submitted_behind = true;
+                            break;
+                        }
+                    }
+                    try t.expect(has_submitted_behind);
+                    settles += 1;
+                    if (miss_layer != null and oldest.li == miss_layer.?) {
+                        var last_li: ?usize = null;
+                        while (ring.popBack()) |rb| {
+                            if (last_li == null) last_li = rb.li;
+                        }
+                        sg.noteMiss(3);
+                        cur_cb += 1; // exact submit
+                        if (last_li) |rli| {
+                            ring.push(.{ .li = rli, .cb_seq = cur_cb, .idx_submitted = true });
+                            ring.markAllSubmitted();
+                            cur_cb += 1;
+                        }
+                    } else {
+                        sg.noteHit();
+                        ring.dropFrontUndo();
+                    }
+                    depth = @min(sg.targetDepth(), max_depth);
+                }
+
+                const cb_stride = sg.cbStride(max_depth);
+                const ride_cb = shouldRideSpecCB(true, cb_stride, ring.cb_batch_pos, li + 1 < n_layers);
+                const committed = !ride_cb;
+                ring.push(.{ .li = li, .cb_seq = cur_cb, .idx_submitted = committed });
+                if (committed) {
+                    ring.markAllSubmitted();
+                    cur_cb += 1;
+                } else {
+                    ring.cb_batch_pos += 1;
+                }
+
+                // Mirrors `extendLazy` calling `ensureFrontSubmitted` right after `passLayer(0)`.
+                if (lazy_l0 and li == 0) {
+                    if (ring.frontConst()) |f| if (!f.idx_submitted) {
+                        ring.markAllSubmitted();
+                        cur_cb += 1;
+                    };
+                }
+
+                while (ring.len > depth) {
+                    const oldest = ring.popFront().?;
+                    try t.expect(oldest.idx_submitted);
+                    var has_submitted_behind = false;
+                    for (0..ring.len) |i| {
+                        const e = ring.atConst(i);
+                        if (e.idx_submitted and e.cb_seq > oldest.cb_seq) {
+                            has_submitted_behind = true;
+                            break;
+                        }
+                    }
+                    try t.expect(has_submitted_behind);
+                    settles += 1;
+                    sg.noteHit();
+                    ring.dropFrontUndo();
+                }
+            }
+            return settles;
+        }
+    };
+
+    // 1. Cold start transitions D=1 -> D=3 -> D=4 with zero GPU queue drains.
+    try t.expect((try Sim.run(.{}, 24, false, null)) >= 20);
+    // 2. Warm D=3, K=1 steady state with zero GPU queue drains.
+    const warm_seed: SpecGate = .{ .samples = 16, .miss_ema = 1638, .hit_streak = 4 };
+    try t.expectEqual(SpecGate.warm_spec_depth, warm_seed.targetDepth());
+    try t.expect((try Sim.run(warm_seed, 24, false, null)) >= 20);
+    // 3. Ultra-hot D=4, K=2 steady state (normal and extendLazy L0 commit), plus isolated miss D=4 -> D=3 -> D=4.
+    const hot_seed: SpecGate = .{ .samples = 16, .miss_ema = 0, .hit_streak = 16 };
+    try t.expectEqual(SpecGate.max_spec_depth, hot_seed.targetDepth());
+    try t.expect((try Sim.run(hot_seed, 24, false, null)) >= 20);
+    try t.expect((try Sim.run(hot_seed, 24, true, null)) >= 20);
+    try t.expect((try Sim.run(hot_seed, 24, false, 6)) >= 15);
 }
 
 test "dsv41 SpecRing: FIFO settle, LIFO rollback order, fixed undo arbitration, and shouldRideSpecCB" {
