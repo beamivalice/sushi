@@ -2341,6 +2341,22 @@ test "qwen4_moe: fused loraUpPairSwigluStacked / loraUpPairSwiglu matches unfuse
             defer a.free(got_f);
             try testing.expect(maxAbsDiff(ref_f, got_f) < 1e-2);
         }
+
+        // Negative or out-of-bounds LoRA rank offsets and null `mid` must fail with `error.TensorShape` (never wrap).
+        const mid_gu = try qwen4_common.computeStackedMid(s, x, a_gu);
+        defer _ = mlx.mlx_array_free(mid_gu);
+        var bad_neg: qwen4_common.LayerLoraGpu = .{};
+        bad_neg.shared_gate = .{ .b = b_g, .rank = r_g, .r_off = -1 };
+        bad_neg.shared_up = .{ .b = b_u, .rank = r_u, .r_off = r_g };
+        try testing.expectError(error.TensorShape, qwen4_moe.applySharedGateUpSwiglu(&tr, sg, su, mid_gu, &bad_neg));
+
+        var bad_oob: qwen4_common.LayerLoraGpu = .{};
+        bad_oob.shared_gate = .{ .b = b_g, .rank = r_g, .r_off = r_g + 1 };
+        try testing.expectError(error.TensorShape, qwen4_moe.applySharedGateUpSwiglu(&tr, sg, su, mid_gu, &bad_oob));
+
+        var ok_pair: qwen4_common.LayerLoraGpu = .{};
+        ok_pair.shared_gate = .{ .b = b_g, .rank = r_g, .r_off = 0 };
+        try testing.expectError(error.TensorShape, qwen4_moe.applySharedGateUpSwiglu(&tr, sg, su, .{ .ctx = null }, &ok_pair));
     }
 }
 

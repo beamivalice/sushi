@@ -890,7 +890,7 @@ pub fn forwardQwen4VerifyRows(
             }
         }
 
-        var join_lmhead = true;
+        var join_lmhead = initialized >= 2;
         var lmhead_total: c_int = 0;
         var lmhead_widths: [MAX_BATCH_ROWS]c_int = undefined;
         if (join_lmhead) {
@@ -899,7 +899,16 @@ pub fn forwardQwen4VerifyRows(
                 lmhead_widths[i] = row.seq;
                 lmhead_total += row.seq;
             }
-            join_lmhead = join_lmhead and lmhead_total <= qwen4_common.joinedMaxRows(self.s);
+            var lmhead_cap: c_int = qwen4_common.joinedMaxRows(self.s);
+            if (ex.plans) |p| if (@import("../tensor/core.zig").poolGate() != .open) {
+                if (p.verify_joined_fixed[0]) |b| {
+                    const v: usize = @max(self.config.vocab_size, 1);
+                    lmhead_cap = @min(lmhead_cap, @as(c_int, @intCast(mlx.mlx_array_size(b) / v)));
+                } else {
+                    lmhead_cap = 0;
+                }
+            };
+            join_lmhead = join_lmhead and lmhead_total <= lmhead_cap;
         }
         var lmhead_inputs: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
         defer for (lmhead_inputs[0..initialized]) |value| {

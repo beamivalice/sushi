@@ -199,11 +199,18 @@ pub fn applySharedGateUpSwiglu(
         try mlx.check(mlx.mlx_array_set(&su2, su));
     }
 
+    if (mid.ctx == null) return error.TensorShape;
     const msh = mlx.getShape(mid);
+    if (msh.len != 2 or msh[0] != rows) return error.TensorShape;
     const act2: mlx.mlx_array = blk: {
         if (has_g and has_u) {
             const rg = l.shared_gate.rank;
             const ru = l.shared_up.rank;
+            if (l.shared_gate.r_off < 0 or l.shared_up.r_off < 0 or
+                rg > msh[1] - l.shared_gate.r_off or ru > msh[1] - l.shared_up.r_off)
+            {
+                return error.TensorShape;
+            }
             if (l.shared_gate.r_off == 0 and l.shared_up.r_off == rg and msh[1] == rg + ru) {
                 break :blk try loop_ops.loraUpPairSwigluStacked(
                     self.s,
@@ -294,6 +301,7 @@ pub fn applySharedGateUpSwiglu(
             );
         }
         const active_pair = if (has_g) l.shared_gate else l.shared_up;
+        if (active_pair.r_off < 0 or active_pair.rank > msh[1] - active_pair.r_off) return error.TensorShape;
         var mid_one = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(mid_one);
         if (active_pair.r_off == 0 and active_pair.rank == msh[1]) {

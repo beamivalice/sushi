@@ -2293,10 +2293,9 @@ pub fn hcReadJoinedWidths(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []con
     if (w.inject_flat.ctx == null) return null;
     var total: c_int = 0;
     for (inputs, widths) |input, width| {
-        if (width < 1 or input.ctx == null or mlx.mlx_array_dtype(input) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(input), &.{ 1, width, 10240 })) return null;
+        if (width < 1 or width > max_rows - total or input.ctx == null or mlx.mlx_array_dtype(input) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(input), &.{ 1, width, 10240 })) return null;
         total += width;
     }
-    if (total > max_rows) return null;
     if (pending) |values| {
         if (values.len != inputs.len) return null;
         for (values, widths) |p, width| {
