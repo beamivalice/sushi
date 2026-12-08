@@ -212,17 +212,31 @@ pub const DegenerateTail = struct {
 /// disagree about what was convicted.
 fn exactCyclePeriod(tokens: []const u32, min_period: usize, max_period: usize, reps: usize, min_span: usize) ?usize {
     if (max_period == 0 or reps < 2) return null;
+    const V = @Vector(8, u32);
     var p: usize = @max(min_period, 1);
     while (p <= max_period) : (p += 1) {
         const span = @max(p * reps, min_span);
         if (tokens.len < span) continue;
         const tail = tokens[tokens.len - span ..];
+        // The healthy case bails on the FIRST compare, so keep it scalar: only a period that
+        // survives the first lane earns the 8-lane block loop.
+        if (tail[p] != tail[0]) continue;
         var periodic = true;
-        var i: usize = p;
-        while (i < tail.len) : (i += 1) {
-            if (tail[i] != tail[i - p]) {
+        var i: usize = p + 1;
+        while (i + 8 <= tail.len) : (i += 8) {
+            const a: V = tail[i..][0..8].*;
+            const b: V = tail[i - p ..][0..8].*;
+            if (@reduce(.Or, a != b)) {
                 periodic = false;
                 break;
+            }
+        }
+        if (periodic) {
+            while (i < tail.len) : (i += 1) {
+                if (tail[i] != tail[i - p]) {
+                    periodic = false;
+                    break;
+                }
             }
         }
         if (periodic) return p;
@@ -468,6 +482,87 @@ test "isDegenerateTailLoop catches a repeated channel-opener cycle" {
         while (k < degenerate_loop_min_span + 1) : (k += 1) try ids.append(testing.allocator, 42);
         try testing.expect(isDegenerateTailLoop(ids.items, P, R));
     }
+}
+
+// The scalar `exactCyclePeriod` the 8-lane block compare must reproduce.
+fn exactCyclePeriodScalar(tokens: []const u32, min_period: usize, max_period: usize, reps: usize, min_span: usize) ?usize {
+    if (max_period == 0 or reps < 2) return null;
+    var p: usize = @max(min_period, 1);
+    while (p <= max_period) : (p += 1) {
+        const span = @max(p * reps, min_span);
+        if (tokens.len < span) continue;
+        const tail = tokens[tokens.len - span ..];
+        var periodic = true;
+        var i: usize = p;
+        while (i < tail.len) : (i += 1) {
+            if (tail[i] != tail[i - p]) {
+                periodic = false;
+                break;
+            }
+        }
+        if (periodic) return p;
+    }
+    return null;
+}
+
+test "exactCyclePeriod: the 8-lane block compare finds the same period as the scalar walk" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 129, 256, 1024 };
+    var prng = std.Random.DefaultPrng.init(0x0c1e_5e11);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const tokens = try a.alloc(u32, n);
+        defer a.free(tokens);
+        for (0..5) |kind| {
+            switch (kind) {
+                // pure noise: no period ever matches
+                0 => for (tokens) |*x| {
+                    x.* = rnd.int(u32);
+                },
+                // one token repeated: period 1
+                1 => @memset(tokens, 42),
+                // a period-3 cycle
+                2 => for (tokens, 0..) |*x, i| {
+                    x.* = @intCast(i % 3);
+                },
+                // a period-7 cycle, so the 8-lane blocks straddle the period
+                3 => for (tokens, 0..) |*x, i| {
+                    x.* = @intCast(i % 7);
+                },
+                // noise then a periodic tail
+                else => {
+                    for (tokens) |*x| x.* = rnd.int(u32);
+                    if (n >= 16) {
+                        var i: usize = n - 8;
+                        while (i >= 8) : (i -= 8) @memcpy(tokens[i - 8 ..][0..8], tokens[i..][0..8]);
+                    }
+                },
+            }
+            for ([_]usize{ 1, 2, 3, 7, 8, 9 }) |min_p| {
+                for ([_]usize{ 1, 2, 3, 8, 9, 16, 64 }) |max_p| {
+                    for ([_]usize{ 2, 3, 4, 16 }) |reps| {
+                        for ([_]usize{ 0, 8, 16, 128 }) |min_span| {
+                            try t.expectEqual(
+                                exactCyclePeriodScalar(tokens, min_p, max_p, reps, min_span),
+                                exactCyclePeriod(tokens, min_p, max_p, reps, min_span),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "exactCyclePeriod: a period whose first lane already differs is skipped, and reps < 2 never convicts" {
+    const tokens = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    try std.testing.expectEqual(@as(?usize, null), exactCyclePeriod(&tokens, 1, 16, 2, 0));
+    try std.testing.expectEqual(@as(?usize, null), exactCyclePeriod(&tokens, 1, 16, 1, 0));
+    try std.testing.expectEqual(@as(?usize, null), exactCyclePeriod(&tokens, 1, 0, 2, 0));
+    // An all-equal tail: period 1 wins as soon as the span is met.
+    const same = [_]u32{ 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5 };
+    try std.testing.expectEqual(@as(?usize, 1), exactCyclePeriod(&same, 1, 16, 2, 0));
 }
 
 test "degenerateTail: a short exact cycle convicts only past the minimum span" {

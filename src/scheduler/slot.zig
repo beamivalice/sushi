@@ -378,7 +378,22 @@ pub fn firstMediaPlaceholder(
     // The placeholder ids are ordinary vocabulary entries, so a text-only
     // prompt can contain one; a boundary exists only where media rows do.
     if (!has_media) return null;
-    for (tokens, 0..) |token, i| {
+    const V = @Vector(8, u32);
+    const B = @Vector(8, u1);
+    const img: V = @splat(image_token_id);
+    const vid: V = @splat(video_token_id);
+    const img_on: B = @splat(@intFromBool(image_token_id > 0));
+    const vid_on: B = @splat(@intFromBool(video_token_id > 0));
+    var i: usize = 0;
+    while (i + 8 <= tokens.len) : (i += 8) {
+        const v: V = tokens[i..][0..8].*;
+        const is_img: B = @bitCast(v == img);
+        const is_vid: B = @bitCast(v == vid);
+        const hit: @Vector(8, bool) = @bitCast((img_on & is_img) | (vid_on & is_vid));
+        if (std.simd.firstTrue(hit)) |lane| return i + lane;
+    }
+    while (i < tokens.len) : (i += 1) {
+        const token = tokens[i];
         if ((image_token_id > 0 and token == image_token_id) or
             (video_token_id > 0 and token == video_token_id)) return i;
     }
@@ -1706,6 +1721,57 @@ test "slot: firstMediaPlaceholder finds every dynamic media kind and ignores dis
     try testing.expectEqual(@as(?usize, 2), firstMediaPlaceholder(true, &tokens, 22, 44));
     try testing.expect(firstMediaPlaceholder(true, &tokens, 0, 0) == null);
     try testing.expect(firstMediaPlaceholder(false, &tokens, 22, 44) == null);
+}
+
+// The scalar early-exit scan the 8-lane block compare must reproduce.
+fn firstMediaPlaceholderScalar(has_media: bool, tokens: []const u32, image_token_id: u32, video_token_id: u32) ?usize {
+    if (!has_media) return null;
+    for (tokens, 0..) |token, i| {
+        if ((image_token_id > 0 and token == image_token_id) or
+            (video_token_id > 0 and token == video_token_id)) return i;
+    }
+    return null;
+}
+
+test "slot: firstMediaPlaceholder's 8-lane scan matches the scalar over edge lengths and placements" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    var prng = std.Random.DefaultPrng.init(0x5e01_9a3c);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const tokens = try a.alloc(u32, n);
+        defer a.free(tokens);
+        for (0..5) |kind| {
+            for (tokens, 0..) |*x, i| {
+                x.* = switch (kind) {
+                    // no placeholder at all
+                    0 => @intCast(i),
+                    // every token is the image placeholder
+                    1 => 22,
+                    // every token is the video placeholder
+                    2 => 44,
+                    // placeholders only at the very end
+                    3 => if (i + 1 == n) 22 else @intCast(i),
+                    // random mix
+                    else => rnd.intRangeAtMost(u32, 0, 50),
+                };
+            }
+            for ([_]u32{ 0, 1, 22, 44 }) |img| {
+                for ([_]u32{ 0, 1, 22, 44 }) |vid| {
+                    try t.expectEqual(
+                        firstMediaPlaceholderScalar(true, tokens, img, vid),
+                        firstMediaPlaceholder(true, tokens, img, vid),
+                    );
+                    try t.expectEqual(@as(?usize, null), firstMediaPlaceholder(false, tokens, img, vid));
+                }
+            }
+        }
+    }
+    // A placeholder exactly at a lane boundary and one just past the last full block.
+    const boundary = [_]u32{ 0, 0, 0, 0, 0, 0, 0, 22, 0, 0, 0, 0, 0, 0, 0, 0, 44 };
+    try t.expectEqual(@as(?usize, 7), firstMediaPlaceholder(true, &boundary, 22, 44));
+    try t.expectEqual(@as(?usize, 16), firstMediaPlaceholder(true, &boundary, 0, 44));
 }
 
 test "slot: CancelReason precedence, output channel draining, and finish/error latches" {

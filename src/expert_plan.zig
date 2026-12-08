@@ -447,7 +447,16 @@ pub fn parseCacheBias(raw: []const u8) error{InvalidCacheBias}!ExpertCacheBias {
 
 /// The pick-score penalty of each expert: 0 where the cache holds it ready (`host_map` slot >= 0), -`bias` elsewhere.
 pub fn biasPenalty(host_map: []const i32, bias: f32, out: []f32) void {
-    for (out, host_map) |*v, slot| v.* = if (slot >= 0) 0 else -bias;
+    const V = @Vector(8, i32);
+    const F = @Vector(8, f32);
+    const zero: F = @splat(0);
+    const neg: F = @splat(-bias);
+    var i: usize = 0;
+    while (i + 8 <= out.len) : (i += 8) {
+        const slot: V = host_map[i..][0..8].*;
+        out[i..][0..8].* = @select(f32, slot >= @as(V, @splat(0)), zero, neg);
+    }
+    while (i < out.len) : (i += 1) out[i] = if (host_map[i] >= 0) 0 else -bias;
 }
 
 pub const PICK_STARVE_LIMIT: u8 = 3;
@@ -456,6 +465,50 @@ pub const PICK_STARVE_LIMIT: u8 = 3;
 pub fn pickInertLine(resident: bool, tolerance: f32) ?[]const u8 {
     if (!resident or tolerance <= 0) return null;
     return "[expert-swap] --expert-pick-tolerance has no effect: every routed expert is resident, so nothing misses";
+}
+
+/// The resident expert that may stand in for the missed `missed`: the highest logit among the
+/// candidates that are not `taken` and are `cached` or `loading`, provided it clears `floor_gap`
+/// above the missed expert. The masked argmax runs 8 lanes at a time; the lowest lane wins a tie,
+/// exactly as the scalar's `logit > best_logit` does.
+fn pickCandidateVec(row_logits: []const f32, taken: []const bool, cached: []const bool, loading: []const bool, missed: usize, floor_gap: f32) ?usize {
+    const V = @Vector(8, f32);
+    const B = @Vector(8, u1);
+    const base: V = @splat(row_logits[missed]);
+    const gap: V = @splat(floor_gap);
+    const neg_inf: V = @splat(-std.math.inf(f32));
+    var best: ?usize = null;
+    var best_logit: f32 = -std.math.inf(f32);
+    var candidate: usize = 0;
+    while (candidate + 8 <= row_logits.len) : (candidate += 8) {
+        const logit: V = row_logits[candidate..][0..8].*;
+        // Ineligible lanes become -inf, so they can never win `@reduce(.Max)`.
+        const tk: B = @bitCast(@as(@Vector(8, bool), taken[candidate..][0..8].*));
+        const cd: B = @bitCast(@as(@Vector(8, bool), cached[candidate..][0..8].*));
+        const ld: B = @bitCast(@as(@Vector(8, bool), loading[candidate..][0..8].*));
+        const eligible = (~tk) & (cd | ld);
+        // The same subtraction and rounding as the scalar's `logit - missed >= floor_gap`.
+        const pass: B = @bitCast((logit - base) >= gap);
+        // NaN never wins the scalar's `logit > best_logit`, so drop it too.
+        const finite: B = @bitCast(logit == logit);
+        const mask: @Vector(8, bool) = @bitCast(eligible & pass & finite);
+        const masked = @select(f32, mask, logit, neg_inf);
+        const top: f32 = @reduce(.Max, masked);
+        if (top > best_logit) {
+            // The lowest lane equal to the block max: the scalar's first-index-wins rule.
+            const hit: @Vector(8, bool) = masked == @as(V, @splat(top));
+            best = candidate + std.simd.firstTrue(hit).?;
+            best_logit = top;
+        }
+    }
+    while (candidate < row_logits.len) : (candidate += 1) {
+        if (taken[candidate] or !(cached[candidate] or loading[candidate])) continue;
+        const logit = row_logits[candidate];
+        if (!(logit - row_logits[missed] >= floor_gap) or !(logit > best_logit)) continue;
+        best = candidate;
+        best_logit = logit;
+    }
+    return best;
 }
 
 pub fn substituteMisses(ids: []u16, logits: []const f32, cached: []const bool, tolerance: f32, k: usize, taken: []bool, loading: []bool, starved: []u8) u32 {
@@ -487,15 +540,7 @@ pub fn substituteMisses(ids: []u16, logits: []const f32, cached: []const bool, t
                 loading[missed] = true;
                 continue;
             }
-            var best: ?usize = null;
-            var best_logit: f32 = -std.math.inf(f32);
-            for (0..experts) |candidate| {
-                if (taken[candidate] or !(cached[candidate] or loading[candidate])) continue;
-                const logit = row_logits[candidate];
-                if (!(logit - row_logits[missed] >= floor_gap) or !(logit > best_logit)) continue;
-                best = candidate;
-                best_logit = logit;
-            }
+            const best = pickCandidateVec(row_logits, taken, cached, loading, missed, floor_gap);
             if (best) |pick| {
                 taken[pick] = true;
                 row_ids[pos] = @intCast(pick);
@@ -508,6 +553,102 @@ pub fn substituteMisses(ids: []u16, logits: []const f32, cached: []const bool, t
         }
     }
     return swapped;
+}
+
+test "biasPenalty: the 8-lane sign select matches the scalar over edge lengths and both signs" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    var prng = std.Random.DefaultPrng.init(0xb1a5_0e77);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const host_map = try a.alloc(i32, n);
+        defer a.free(host_map);
+        const want = try a.alloc(f32, n);
+        defer a.free(want);
+        const got = try a.alloc(f32, n);
+        defer a.free(got);
+        for (0..5) |kind| {
+            for (host_map, 0..) |*x, i| {
+                x.* = switch (kind) {
+                    // every expert resident
+                    0 => @intCast(i),
+                    // every expert pooled
+                    1 => -1,
+                    // alternating
+                    2 => if (i % 2 == 0) 0 else -1,
+                    // the int32 extremes
+                    3 => if (i % 2 == 0) std.math.maxInt(i32) else std.math.minInt(i32),
+                    else => rnd.intRangeAtMost(i32, -2, 2),
+                };
+            }
+            for ([_]f32{ 0, 0.5, -0.5, 1e30, std.math.nan(f32) }) |bias| {
+                for (want, host_map) |*v, slot| v.* = if (slot >= 0) 0 else -bias;
+                @memset(got, 1234.5);
+                biasPenalty(host_map, bias, got);
+                // Bit-exact, NaN included: the same `-bias` value lands in the same lanes.
+                try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+            }
+        }
+    }
+}
+
+/// The scalar masked argmax `substituteMisses` used before the 8-lane scan.
+fn pickCandidateScalar(row_logits: []const f32, taken: []const bool, cached: []const bool, loading: []const bool, missed: usize, floor_gap: f32) ?usize {
+    var best: ?usize = null;
+    var best_logit: f32 = -std.math.inf(f32);
+    for (0..row_logits.len) |candidate| {
+        if (taken[candidate] or !(cached[candidate] or loading[candidate])) continue;
+        const logit = row_logits[candidate];
+        if (!(logit - row_logits[missed] >= floor_gap) or !(logit > best_logit)) continue;
+        best = candidate;
+        best_logit = logit;
+    }
+    return best;
+}
+
+test "substituteMisses: the 8-lane masked argmax picks the same expert as the scalar scan" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 512 };
+    var prng = std.Random.DefaultPrng.init(0x5ab5_71ce);
+    const rnd = prng.random();
+    for (lens) |experts| {
+        const row_logits = try a.alloc(f32, experts);
+        defer a.free(row_logits);
+        const taken = try a.alloc(bool, experts);
+        defer a.free(taken);
+        const cached = try a.alloc(bool, experts);
+        defer a.free(cached);
+        const loading = try a.alloc(bool, experts);
+        defer a.free(loading);
+        for (0..5) |kind| {
+            for (row_logits) |*v| v.* = switch (kind) {
+                0 => rnd.floatNorm(f32),
+                1 => 1.25, // every tie
+                2 => -1.0,
+                3 => std.math.nan(f32),
+                else => rnd.floatNorm(f32) * 100.0,
+            };
+            for (taken) |*v| v.* = switch (kind) {
+                0 => rnd.boolean(),
+                1 => false,
+                2 => true, // nothing is a candidate
+                else => rnd.boolean(),
+            };
+            for (cached) |*v| v.* = rnd.boolean();
+            for (loading) |*v| v.* = rnd.boolean();
+            for ([_]f32{ 0.05, 0.2, MAX_PICK_TOLERANCE }) |tolerance| {
+                const floor_gap: f32 = @log(1.0 - @min(tolerance, MAX_PICK_TOLERANCE));
+                for (0..experts) |missed| {
+                    try t.expectEqual(
+                        pickCandidateScalar(row_logits, taken, cached, loading, missed, floor_gap),
+                        pickCandidateVec(row_logits, taken, cached, loading, missed, floor_gap),
+                    );
+                }
+            }
+        }
+    }
 }
 
 test "a lossy pick on a resident load is named, never silent" {

@@ -823,28 +823,61 @@ pub fn arange(start: f64, stop: f64, step: f64, dtype: Dtype) (Error || error{ A
             if (!(start >= lo and start <= hi) or (!lone and !(start + step >= lo and start + step <= hi))) return error.ArangeOutOfRange;
             const first: i32 = @intFromFloat(start);
             const delta: u32 = if (lone) 0 else @bitCast(@as(i32, @intFromFloat(start + step)) -% first);
-            for (@as([]i32, @alignCast(std.mem.bytesAsSlice(i32, bytes))), 0..) |*v, i| {
-                v.* = @bitCast(@as(u32, @bitCast(first)) +% @as(u32, @intCast(i)) *% delta);
-            }
+            fillArangeI32(@as([]i32, @alignCast(std.mem.bytesAsSlice(i32, bytes))), first, delta);
         },
         .uint32 => {
             const hi: f64 = std.math.maxInt(u32);
             if (!(start >= 0 and start <= hi) or (!lone and !(start + step >= 0 and start + step <= hi))) return error.ArangeOutOfRange;
             const first: u32 = @intFromFloat(start);
             const delta: u32 = if (lone) 0 else @as(u32, @intFromFloat(start + step)) -% first;
-            for (@as([]u32, @alignCast(std.mem.bytesAsSlice(u32, bytes))), 0..) |*v, i| v.* = first +% @as(u32, @intCast(i)) *% delta;
+            fillArangeU32(@as([]u32, @alignCast(std.mem.bytesAsSlice(u32, bytes))), first, delta);
         },
         .float32 => {
             const first: f32 = @floatCast(start);
             const delta: f32 = if (lone) 0 else @as(f32, @floatCast(start + step)) - first;
-            for (@as([]f32, @alignCast(std.mem.bytesAsSlice(f32, bytes))), 0..) |*v, i| {
-                // MLX's kernel computes `start + index * step`, which Metal contracts into one fused multiply-add.
-                v.* = @mulAdd(f32, @floatFromInt(@as(u32, @intCast(i))), delta, first);
-            }
+            fillArangeF32(@as([]f32, @alignCast(std.mem.bytesAsSlice(f32, bytes))), first, delta);
         },
         else => return core.refusing("arange in a dtype other than int32, uint32 and f32", error.TensorDtype),
     }
     return out;
+}
+
+/// `first + i * delta` as a wrapping u32, 8 lanes at a time; the scalar tail is the same expression.
+fn fillArangeI32(out: []i32, first: i32, delta: u32) void {
+    fillArangeU32(@ptrCast(out), @bitCast(first), delta);
+}
+
+/// `first +% i *% delta`, 8 lanes at a time. The lane index is `base +% iota`, so lane `k` of block
+/// `i` computes exactly `first +% (i + k) *% delta` — the same wrapping arithmetic as the scalar.
+fn fillArangeU32(out: []u32, first: u32, delta: u32) void {
+    const V = @Vector(8, u32);
+    const fv: V = @splat(first);
+    const dv: V = @splat(delta);
+    const iota: V = std.simd.iota(u32, 8);
+    var i: usize = 0;
+    while (i + 8 <= out.len) : (i += 8) {
+        const idx: V = @as(V, @splat(@as(u32, @intCast(i)))) +% iota;
+        out[i..][0..8].* = fv +% idx *% dv;
+    }
+    while (i < out.len) : (i += 1) out[i] = first +% @as(u32, @intCast(i)) *% delta;
+}
+
+/// `@mulAdd(i, delta, first)`, 8 lanes at a time: MLX's kernel computes `start + index * step`, which
+/// Metal contracts into one fused multiply-add, so the vector form must fuse too.
+fn fillArangeF32(out: []f32, first: f32, delta: f32) void {
+    const V = @Vector(8, f32);
+    const U = @Vector(8, u32);
+    const fv: V = @splat(first);
+    const dv: V = @splat(delta);
+    const iota: U = std.simd.iota(u32, 8);
+    var i: usize = 0;
+    while (i + 8 <= out.len) : (i += 8) {
+        // The lane index is an exact u32 before the widening, so lane k converts `i + k` — never
+        // `f32(i) + k`, which would round differently past 2^24.
+        const idx: V = @floatFromInt(@as(U, @splat(@as(u32, @intCast(i)))) +% iota);
+        out[i..][0..8].* = @mulAdd(V, idx, dv, fv);
+    }
+    while (i < out.len) : (i += 1) out[i] = @mulAdd(f32, @floatFromInt(@as(u32, @intCast(i))), delta, first);
 }
 
 /// MLX's `full`: `vals` cast to `dtype` and broadcast to `shape`, written out (the `Full` primitive's copy).
@@ -1219,4 +1252,55 @@ pub fn argmax(t: *Tensor, axis_in: c_int, keepdims: bool) Error!*Tensor {
     const squeezed = try squeeze(out, &.{@intCast(axis)});
     core.release(out);
     return squeezed;
+}
+
+test "arange fills: the 8-lane writers are bit-exact against the scalar expression over edge lengths" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    for (lens) |n| {
+        const i32s = try a.alloc(i32, n);
+        defer a.free(i32s);
+        const u32s = try a.alloc(u32, n);
+        defer a.free(u32s);
+        const f32s = try a.alloc(f32, n);
+        defer a.free(f32s);
+        // int32: the extremes wrap, exactly as the scalar's `+%`/`*%` does.
+        for ([_]struct { first: i32, delta: u32 }{
+            .{ .first = 0, .delta = 1 },
+            .{ .first = -7, .delta = 3 },
+            .{ .first = std.math.maxInt(i32), .delta = 1 },
+            .{ .first = std.math.minInt(i32), .delta = 0xFFFF_FFFF },
+            .{ .first = 5, .delta = 0x8000_0000 },
+        }) |c| {
+            fillArangeI32(i32s, c.first, c.delta);
+            for (i32s, 0..) |got, i| {
+                const want: i32 = @bitCast(@as(u32, @bitCast(c.first)) +% @as(u32, @intCast(i)) *% c.delta);
+                try t.expectEqual(want, got);
+            }
+        }
+        for ([_]struct { first: u32, delta: u32 }{
+            .{ .first = 0, .delta = 1 },
+            .{ .first = 9, .delta = 0 },
+            .{ .first = std.math.maxInt(u32), .delta = 1 },
+            .{ .first = 0, .delta = 0xFFFF_FFFF },
+        }) |c| {
+            fillArangeU32(u32s, c.first, c.delta);
+            for (u32s, 0..) |got, i| try t.expectEqual(c.first +% @as(u32, @intCast(i)) *% c.delta, got);
+        }
+        // f32: `@mulAdd` must fuse in the vector path too, so the bits match the scalar exactly.
+        for ([_]struct { first: f32, delta: f32 }{
+            .{ .first = 0, .delta = 1 },
+            .{ .first = -0.5, .delta = 0.25 },
+            .{ .first = 1e30, .delta = 1e30 },
+            .{ .first = std.math.floatMin(f32), .delta = std.math.floatMin(f32) },
+            .{ .first = -0.0, .delta = 0 },
+        }) |c| {
+            fillArangeF32(f32s, c.first, c.delta);
+            for (f32s, 0..) |got, i| {
+                const want = @mulAdd(f32, @floatFromInt(@as(u32, @intCast(i))), c.delta, c.first);
+                try t.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+            }
+        }
+    }
 }

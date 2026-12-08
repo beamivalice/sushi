@@ -17,12 +17,14 @@ test {
     _ = @import("disk_placement.zig");
     _ = @import("disk_placement_test.zig");
     _ = @import("kv_disk_fs.zig");
+    _ = @import("kv_disk_index.zig");
     _ = @import("kv_disk_index_test.zig");
     _ = @import("kv_disk_persist_test.zig");
     _ = @import("kv_disk_restore_test.zig");
     _ = @import("live_points.zig");
     _ = @import("prefix_cache.zig");
     _ = @import("prefix_cache_admin.zig");
+    _ = @import("prefix_cache_commit.zig");
     _ = @import("prefix_cache_commit_test.zig");
     _ = @import("prefix_cache_evict_test.zig");
     _ = @import("prefix_cache_index_test.zig");

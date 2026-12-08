@@ -42,6 +42,7 @@ test {
     _ = @import("log.zig");
     _ = @import("test_models.zig");
     _ = @import("test_expect.zig");
+    _ = @import("kld_capture_util.zig");
     _ = @import("kld_fixture.zig");
     _ = @import("io_util.zig");
     _ = @import("folder_identity.zig");

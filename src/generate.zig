@@ -3192,6 +3192,31 @@ pub fn computeTokenLogprob(
     return computeTokenLogprobFromSlice(allocator, ptr[0..vocab], chosen_id, top_n, defined_vocab);
 }
 
+/// The largest finite value of a logits row, 8 lanes at a time; a row with no finite value reports 0.
+/// `@max` is order-independent and f32->f64 is exact, so the result equals the scalar `v > max` scan.
+fn rowMaxFinite(row: []const f32) f64 {
+    const F = @Vector(8, f32);
+    const B = @Vector(8, u1);
+    const inf: F = @splat(std.math.inf(f32));
+    var acc: F = @splat(-std.math.inf(f32));
+    var i: usize = 0;
+    while (i + 8 <= row.len) : (i += 8) {
+        const v: F = row[i..][0..8].*;
+        // `v > acc` is already false for a NaN lane; the abs test drops ±inf.
+        const gt: B = @bitCast(v > acc);
+        const finite: B = @bitCast(@abs(v) != inf);
+        acc = @select(f32, @as(@Vector(8, bool), @bitCast(gt & finite)), v, acc);
+    }
+    var m: f32 = -std.math.inf(f32);
+    inline for (0..8) |l| m = @max(m, acc[l]);
+    while (i < row.len) : (i += 1) {
+        const v = row[i];
+        if (!std.math.isFinite(v)) continue;
+        if (v > m) m = v;
+    }
+    return if (std.math.isFinite(m)) @floatCast(m) else 0.0;
+}
+
 pub fn computeTokenLogprobFromSlice(
     allocator: std.mem.Allocator,
     raw_logits: []const f32,
@@ -3200,12 +3225,7 @@ pub fn computeTokenLogprobFromSlice(
     defined_vocab: usize,
 ) !TokenLogprob {
     const valid_vocab: usize = if (defined_vocab > 0) @min(raw_logits.len, defined_vocab) else raw_logits.len;
-    var max_val: f64 = -std.math.inf(f64);
-    for (raw_logits[0..valid_vocab]) |x| {
-        const v: f64 = @floatCast(x);
-        if (std.math.isFinite(v) and v > max_val) max_val = v;
-    }
-    if (!std.math.isFinite(max_val)) max_val = 0.0;
+    const max_val: f64 = rowMaxFinite(raw_logits[0..valid_vocab]);
 
     var sum_exp: f64 = 0.0;
     for (raw_logits[0..valid_vocab]) |x| {
@@ -3238,42 +3258,67 @@ pub fn computeTokenLogprobFromSlice(
     const heap = try allocator.alloc(Cand, k);
     defer allocator.free(heap);
 
-    var filled: usize = 0;
-    for (raw_logits[0..valid_vocab], 0..) |x, idx| {
-        const v_raw: f64 = @floatCast(x);
-        const v: f64 = if (std.math.isFinite(v_raw)) v_raw else -std.math.inf(f64);
-        const cand = Cand{ .val = v, .id = @intCast(idx) };
-        if (filled < k) {
-            heap[filled] = cand;
-            // Sift up to keep min-heap (root is worst of top-k).
-            var cur = filled;
-            while (cur > 0) {
-                const parent = (cur - 1) / 2;
-                if (isBetter(heap[parent], heap[cur])) {
-                    const tmp = heap[parent];
-                    heap[parent] = heap[cur];
-                    heap[cur] = tmp;
-                    cur = parent;
-                } else break;
-            }
-            filled += 1;
-        } else if (isBetter(cand, heap[0])) {
-            heap[0] = cand;
+    // Offer one candidate to the k-element min-heap, sifting down only when it beats the root.
+    const offerTopK = struct {
+        fn f(logits: []const f32, idx: usize, kk: usize, hp: []Cand) void {
+            const v_raw: f64 = @floatCast(logits[idx]);
+            const cand = Cand{ .val = if (std.math.isFinite(v_raw)) v_raw else -std.math.inf(f64), .id = @intCast(idx) };
+            if (!isBetter(cand, hp[0])) return;
+            hp[0] = cand;
             var cur: usize = 0;
             while (true) {
                 const left = cur * 2 + 1;
-                if (left >= k) break;
+                if (left >= kk) break;
                 const right = left + 1;
-                const worst_child = if (right < k and isBetter(heap[left], heap[right])) right else left;
-                if (isBetter(heap[cur], heap[worst_child])) {
-                    const tmp = heap[cur];
-                    heap[cur] = heap[worst_child];
-                    heap[worst_child] = tmp;
+                const worst_child = if (right < kk and isBetter(hp[left], hp[right])) right else left;
+                if (isBetter(hp[cur], hp[worst_child])) {
+                    const tmp = hp[cur];
+                    hp[cur] = hp[worst_child];
+                    hp[worst_child] = tmp;
                     cur = worst_child;
                 } else break;
             }
         }
+    }.f;
+
+    var filled: usize = 0;
+    var idx: usize = 0;
+    // Fill phase: the first k elements, scalar and identical.
+    while (idx < valid_vocab and filled < k) : (idx += 1) {
+        const v_raw: f64 = @floatCast(raw_logits[idx]);
+        const v: f64 = if (std.math.isFinite(v_raw)) v_raw else -std.math.inf(f64);
+        heap[filled] = .{ .val = v, .id = @intCast(idx) };
+        // Sift up to keep min-heap (root is worst of top-k).
+        var cur = filled;
+        while (cur > 0) {
+            const parent = (cur - 1) / 2;
+            if (isBetter(heap[parent], heap[cur])) {
+                const tmp = heap[parent];
+                heap[parent] = heap[cur];
+                heap[cur] = tmp;
+                cur = parent;
+            } else break;
+        }
+        filled += 1;
     }
+    // Scan phase: a block whose every lane is below the heap root skips the k-way sift entirely.
+    // `v >= root` in f32 is exact — the root value came from an f32.
+    const F = @Vector(8, f32);
+    const B = @Vector(8, u1);
+    while (idx + 8 <= valid_vocab) : (idx += 8) {
+        const thr: f32 = @floatCast(heap[0].val);
+        const v: F = raw_logits[idx..][0..8].*;
+        // A NaN lane scores -inf, which still beats an all -inf root on id: keep it then.
+        const ge: B = @bitCast(v >= @as(F, @splat(thr)));
+        const nan: B = @bitCast(v != v);
+        const keep_nan: B = @splat(@intFromBool(thr == -std.math.inf(f32)));
+        const hit: @Vector(8, bool) = @bitCast(ge | (nan & keep_nan));
+        if (!@reduce(.Or, hit)) continue;
+        inline for (0..8) |l| {
+            if (hit[l]) offerTopK(raw_logits, idx + l, k, heap);
+        }
+    }
+    while (idx < valid_vocab) : (idx += 1) offerTopK(raw_logits, idx, k, heap);
 
     std.mem.sort(Cand, heap, {}, struct {
         fn lessThan(_: void, a: Cand, b: Cand) bool {
@@ -3309,6 +3354,140 @@ test "computeTokenLogprobFromSlice: exact f64 log_softmax, descending order, and
     try testing.expectEqual(@as(u32, 2), res.top[1].token_id);
     try testing.expectApproxEqAbs(3.0 - z, res.top[0].logprob, 1e-12);
     try testing.expectApproxEqAbs(2.0 - z, res.top[1].logprob, 1e-12);
+}
+
+// The pre-vector top-k: every element pushed through the k-element min-heap, no block prefilter.
+fn topKReference(allocator: std.mem.Allocator, raw_logits: []const f32, top_n: u32, defined_vocab: usize) ![]u32 {
+    const valid_vocab: usize = if (defined_vocab > 0) @min(raw_logits.len, defined_vocab) else raw_logits.len;
+    const k: usize = @min(@as(usize, top_n), valid_vocab);
+    const out = try allocator.alloc(u32, k);
+    if (k == 0) return out;
+    const Cand = struct { val: f64, id: u32 };
+    const isBetter = struct {
+        fn f(a: Cand, b: Cand) bool {
+            if (a.val != b.val) return a.val > b.val;
+            return a.id < b.id;
+        }
+    }.f;
+    const heap = try allocator.alloc(Cand, k);
+    defer allocator.free(heap);
+    var filled: usize = 0;
+    for (raw_logits[0..valid_vocab], 0..) |x, idx| {
+        const v_raw: f64 = @floatCast(x);
+        const cand = Cand{ .val = if (std.math.isFinite(v_raw)) v_raw else -std.math.inf(f64), .id = @intCast(idx) };
+        if (filled < k) {
+            heap[filled] = cand;
+            var cur = filled;
+            while (cur > 0) {
+                const parent = (cur - 1) / 2;
+                if (isBetter(heap[parent], heap[cur])) {
+                    const tmp = heap[parent];
+                    heap[parent] = heap[cur];
+                    heap[cur] = tmp;
+                    cur = parent;
+                } else break;
+            }
+            filled += 1;
+        } else if (isBetter(cand, heap[0])) {
+            heap[0] = cand;
+            var cur: usize = 0;
+            while (true) {
+                const left = cur * 2 + 1;
+                if (left >= k) break;
+                const right = left + 1;
+                const worst_child = if (right < k and isBetter(heap[left], heap[right])) right else left;
+                if (isBetter(heap[cur], heap[worst_child])) {
+                    const tmp = heap[cur];
+                    heap[cur] = heap[worst_child];
+                    heap[worst_child] = tmp;
+                    cur = worst_child;
+                } else break;
+            }
+        }
+    }
+    std.mem.sort(Cand, heap, {}, struct {
+        fn lessThan(_: void, a: Cand, b: Cand) bool {
+            return isBetter(a, b);
+        }
+    }.lessThan);
+    for (heap, out) |c, *dst| dst.* = c.id;
+    return out;
+}
+
+test "computeTokenLogprobFromSlice: the 8-lane prefilter picks the same top-k as the unfiltered heap" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    var prng = std.Random.DefaultPrng.init(0x70b1_2e44);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const logits = try a.alloc(f32, n);
+        defer a.free(logits);
+        for (0..7) |kind| {
+            switch (kind) {
+                0 => for (logits) |*x| {
+                    x.* = rnd.floatNorm(f32) * 2.5;
+                },
+                1 => for (logits) |*x| {
+                    x.* = @floatFromInt(rnd.intRangeAtMost(i32, -3, 3));
+                },
+                2 => @memset(logits, 0),
+                3 => @memset(logits, 1.25),
+                4 => {
+                    for (logits) |*x| x.* = -1.0;
+                    if (n > 0) logits[n - 1] = 7.5;
+                },
+                5 => {
+                    for (logits) |*x| x.* = rnd.floatNorm(f32);
+                    if (n > 0) logits[0] = std.math.nan(f32);
+                    if (n > 1) logits[1] = std.math.inf(f32);
+                    if (n > 2) logits[2] = -std.math.inf(f32);
+                    if (n > 3) logits[3] = -0.0;
+                },
+                else => for (logits) |*x| {
+                    x.* = rnd.floatNorm(f32) * 0.001;
+                },
+            }
+            for ([_]u32{ 0, 1, 2, 3, 8, 9, 16, 33 }) |top_n| {
+                for ([_]usize{ 0, 1, n / 2, n }) |defined| {
+                    const want = try topKReference(a, logits, top_n, defined);
+                    defer a.free(want);
+                    const res = try computeTokenLogprobFromSlice(a, logits, 0, top_n, defined);
+                    defer res.deinit(a);
+                    try t.expectEqual(want.len, res.top.len);
+                    for (want, res.top) |w, e| try t.expectEqual(w, e.token_id);
+                }
+            }
+        }
+    }
+}
+
+test "rowMaxFinite: the 8-lane scan matches the scalar finite-max over edge lengths and adversarial rows" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    for (lens) |n| {
+        const row = try a.alloc(f32, n);
+        defer a.free(row);
+        for (0..5) |kind| {
+            for (row, 0..) |*x, i| {
+                x.* = switch (kind) {
+                    0 => @floatFromInt(@as(i32, @intCast(i)) - 3),
+                    1 => std.math.nan(f32),
+                    2 => std.math.inf(f32),
+                    3 => -std.math.inf(f32),
+                    else => if (i % 2 == 0) 1.5 else -2.5,
+                };
+            }
+            var want: f64 = -std.math.inf(f64);
+            for (row) |x| {
+                const v: f64 = @floatCast(x);
+                if (std.math.isFinite(v) and v > want) want = v;
+            }
+            if (!std.math.isFinite(want)) want = 0.0;
+            try t.expectEqual(want, rowMaxFinite(row));
+        }
+    }
 }
 
 test "Tokenizer.utf8ReplaceAlloc: maximal subpart U+FFFD replacement matches Python utf-8 replace" {

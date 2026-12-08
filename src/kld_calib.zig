@@ -3,6 +3,7 @@
 //! input, f32) folded per layer into `trunk-LL.<windows>.safetensors` off the inference thread, and the run's ledger
 //! (`layer-major.json` binds the run, `windows.jsonl` commits a window once every file of its batch is synced).
 const std = @import("std");
+const builtin = @import("builtin");
 const io_util = @import("io_util.zig");
 const mlx = @import("mlx.zig");
 const fixture = @import("kld_fixture.zig");
@@ -106,6 +107,24 @@ pub fn sumsPath(a: std.mem.Allocator, dir: []const u8, layer: ?usize, windows: u
     return std.fmt.allocPrint(a, "{s}/trunk-head.{d:0>6}{s}", .{ dir, windows, suffix });
 }
 
+/// Add a little-endian f32 blob into `data`, 8 lanes at a time. The same f32 add per element in the
+/// same order, so the sum is bit-exact with the scalar `readInt` loop.
+fn addLeF32(data: []f32, raw: []const u8) void {
+    std.debug.assert(raw.len >= data.len * 4);
+    var i: usize = 0;
+    if (builtin.cpu.arch.endian() == .little) {
+        while (i + 8 <= data.len) : (i += 8) {
+            const words: @Vector(8, u32) = @bitCast(raw[i * 4 ..][0..32].*);
+            const add: @Vector(8, f32) = @bitCast(words);
+            const cur: @Vector(8, f32) = data[i..][0..8].*;
+            data[i..][0..8].* = cur + add;
+        }
+    }
+    while (i < data.len) : (i += 1) {
+        data[i] += @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+    }
+}
+
 /// Adds the previous file's sums into the job's, writes the new file whole and renames it into place.
 pub fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -123,7 +142,7 @@ pub fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
         for (job.entries) |*e| {
             const span = try tensorSpan(parsed.value, e.name, body.len);
             if (span[1] - span[0] != e.data.len * 4) return error.CalibSumsCorrupt;
-            for (e.data, 0..) |*v, i| v.* += @bitCast(std.mem.readInt(u32, body[span[0] + i * 4 ..][0..4], .little));
+            addLeF32(e.data, body[span[0]..][0 .. e.data.len * 4]);
             var key_buf: [160]u8 = undefined;
             const rows = try tensorSpan(parsed.value, try std.fmt.bufPrint(&key_buf, "{s}.rows", .{e.name}), body.len);
             if (rows[1] - rows[0] != 8) return error.CalibSumsCorrupt;
@@ -430,3 +449,49 @@ pub const Ledger = struct {
         } else |_| {}
     }
 };
+
+test "addLeF32: the 8-lane LE fold is bit-exact against the scalar readInt add over edge lengths" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    var prng = std.Random.DefaultPrng.init(0x3f0d_11a7);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const want = try a.alloc(f32, n);
+        defer a.free(want);
+        const got = try a.alloc(f32, n);
+        defer a.free(got);
+        const raw = try a.alloc(u8, n * 4);
+        defer a.free(raw);
+        for (0..4) |kind| {
+            for (want, got) |*w, *g| {
+                const v: f32 = @bitCast(rnd.int(u32));
+                w.* = switch (kind) {
+                    0 => v,
+                    1 => 0.0,
+                    2 => 1.25,
+                    else => std.math.nan(f32),
+                };
+                g.* = w.*;
+            }
+            for (raw) |*b| b.* = @truncate(rnd.int(u32));
+            for (want, 0..) |*w, i| w.* += @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+            addLeF32(got, raw);
+            // Bit-exact, NaN payloads included: the same f32 add per element, same order.
+            try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+        }
+    }
+    // The adversarial values through the vector path (8 lanes, so the block loop runs).
+    const vals = [_]u32{ 0x7fc0_0000, 0xffc0_0000, 0x7f80_0000, 0xff80_0000, 0x8000_0000, 0x0000_0001, 0x7f7f_ffff, 0x0080_0000 };
+    var want: [8]f32 = undefined;
+    var got: [8]f32 = undefined;
+    var raw: [32]u8 = undefined;
+    for (vals, 0..) |bits, i| {
+        std.mem.writeInt(u32, raw[i * 4 ..][0..4], bits, .little);
+        want[i] = @bitCast(bits);
+        got[i] = @bitCast(bits);
+    }
+    for (&want, 0..) |*w, i| w.* += @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+    addLeF32(&got, &raw);
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&want), std.mem.sliceAsBytes(&got));
+}

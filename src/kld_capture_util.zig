@@ -17,11 +17,68 @@ pub fn json(a: std.mem.Allocator, io: std.Io, directory: []const u8, name: []con
 }
 
 pub fn greedy(row: []const f32) u32 {
-    var best: usize = 0;
-    for (row, 0..) |v, i| if (v > row[best]) {
-        best = i;
-    };
-    return @intCast(best);
+    return rowScan(row).chosen;
+}
+
+/// What the layer-major captures read off one logits row: is every lane finite, is any lane nonzero,
+/// and which token greedy decoding picks. One 8-lane pass instead of three full-vocab walks.
+pub const RowScan = struct {
+    finite: bool,
+    nonzero: bool,
+    chosen: u32,
+};
+
+/// The fused finiteness / nonzero / argmax scan. The argmax is the scalar's: the first index of the
+/// maximum, ties to the lowest index, and a NaN row keeps index 0 (`v > NaN` is false everywhere).
+pub fn rowScan(row: []const f32) RowScan {
+    const F = @Vector(8, f32);
+    const I = @Vector(8, u32);
+    const B = @Vector(8, u1);
+    const inf: F = @splat(std.math.inf(f32));
+    var bad: B = @splat(0);
+    var nz: B = @splat(0);
+    // Seeded from `row[0]` exactly as the scalar is, so a NaN head keeps index 0.
+    var best_v: F = @splat(if (row.len > 0) row[0] else -std.math.inf(f32));
+    var best_i: I = @splat(0);
+    var lane_base: I = std.simd.iota(u32, 8);
+    var i: usize = 0;
+    while (i + 8 <= row.len) : (i += 8) {
+        const v: F = row[i..][0..8].*;
+        // NaN != v, so a NaN lane is caught here too.
+        const nan: B = @bitCast(v != v);
+        const infinite: B = @bitCast(@abs(v) == inf);
+        const zero: B = @bitCast(v != @as(F, @splat(0)));
+        bad |= nan | infinite;
+        nz |= zero;
+        const gt = v > best_v;
+        best_i = @select(u32, gt, lane_base, best_i);
+        best_v = @select(f32, gt, v, best_v);
+        lane_base += @splat(@as(u32, 8));
+    }
+    var any_bad = @reduce(.Or, bad) != 0;
+    var any_nz = @reduce(.Or, nz) != 0;
+    var out: u32 = best_i[0];
+    var out_v: f32 = best_v[0];
+    inline for (1..8) |l| {
+        const lv = best_v[l];
+        const li = best_i[l];
+        if (lv > out_v or (lv == out_v and li < out)) {
+            out_v = lv;
+            out = li;
+        }
+    }
+    while (i < row.len) : (i += 1) {
+        const v = row[i];
+        if (!std.math.isFinite(v)) any_bad = true;
+        if (v != 0) any_nz = true;
+        if (v > out_v or (v == out_v and @as(u32, @intCast(i)) < out)) {
+            out_v = v;
+            out = @intCast(i);
+        }
+    }
+    // `chosen` is the scalar `greedy`'s answer for EVERY row, non-finite included: the callers
+    // check `finite` first and error out, but `greedy` itself is still asked about such rows.
+    return .{ .finite = !any_bad, .nonzero = any_nz, .chosen = out };
 }
 
 pub fn shaHex(bytes: []const u8) [64]u8 {
@@ -120,4 +177,80 @@ pub fn jsonNumber(value: std.json.Value) !f64 {
         .integer => |i| @floatFromInt(i),
         else => error.NotANumber,
     };
+}
+
+/// The scalar `greedy` the fused scan must reproduce.
+fn greedyScalar(row: []const f32) u32 {
+    var best: usize = 0;
+    for (row, 0..) |v, i| if (v > row[best]) {
+        best = i;
+    };
+    return @intCast(best);
+}
+
+/// The three-pass scalar scan `rowScan` fuses.
+fn rowScanScalar(row: []const f32) RowScan {
+    var finite = true;
+    var nonzero = false;
+    for (row) |v| {
+        if (!std.math.isFinite(v)) finite = false;
+        nonzero = nonzero or v != 0;
+    }
+    return .{ .finite = finite, .nonzero = nonzero, .chosen = greedyScalar(row) };
+}
+
+test "rowScan: the fused 8-lane pass matches the three scalar passes over edge lengths and adversarial rows" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    var prng = std.Random.DefaultPrng.init(0x2c1e_9f04);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const row = try a.alloc(f32, n);
+        defer a.free(row);
+        for (0..7) |kind| {
+            for (row, 0..) |*x, i| {
+                x.* = switch (kind) {
+                    0 => rnd.floatNorm(f32) * 2.5,
+                    1 => @floatFromInt(rnd.intRangeAtMost(i32, -3, 3)),
+                    2 => 0.0, // all zero: nonzero is false
+                    3 => -1.0,
+                    4 => std.math.nan(f32),
+                    5 => std.math.inf(f32),
+                    else => if (i % 2 == 0) 1.5 else -2.5,
+                };
+            }
+            if (kind == 3 and n > 0) row[n - 1] = 7.5;
+            if (kind == 4 and n > 3) row[3] = 1.0; // a NaN head, a finite tail
+            try t.expectEqual(rowScanScalar(row), rowScan(row));
+            try t.expectEqual(greedyScalar(row), greedy(row));
+        }
+    }
+    // Ties go to the lowest index, and a NaN head keeps index 0.
+    const ties = [_]f32{ 1.0, 3.0, 3.0, 3.0, 2.0 };
+    try t.expectEqual(@as(u32, 1), greedy(&ties));
+    const nan_head = [_]f32{ std.math.nan(f32), 1.0, 2.0 };
+    try t.expectEqual(@as(u32, 0), greedy(&nan_head));
+    try t.expect(!rowScan(&nan_head).finite);
+    try t.expectEqual(@as(u32, 0), greedy(&[_]f32{}));
+    // A non-finite lane AFTER the head: `chosen` is still the scalar greedy answer, never 0.
+    const nan_tail = [_]f32{ 1.0, 5.0, std.math.nan(f32) };
+    try t.expectEqual(@as(u32, 1), greedy(&nan_tail));
+    try t.expectEqual(@as(u32, 1), rowScan(&nan_tail).chosen);
+    try t.expect(!rowScan(&nan_tail).finite);
+    const neg_inf_tail = [_]f32{ 1.0, 5.0, -std.math.inf(f32) };
+    try t.expectEqual(@as(u32, 1), greedy(&neg_inf_tail));
+    try t.expect(!rowScan(&neg_inf_tail).finite);
+    // A NaN lane inside a full 8-lane block, past the head: NaN never wins, so 5.0 at index 1 does.
+    const nan_block = [_]f32{ 1.0, 5.0, 2.0, 3.0, std.math.nan(f32), 4.0, 0.5, -1.0 };
+    try t.expectEqual(@as(u32, 1), greedy(&nan_block));
+    try t.expectEqual(@as(u32, 1), rowScan(&nan_block).chosen);
+    try t.expect(!rowScan(&nan_block).finite);
+    try t.expect(rowScan(&nan_block).nonzero);
+    // A +inf lane does win: it is the maximum, and it still reports the row non-finite.
+    const inf_block = [_]f32{ 1.0, 5.0, 2.0, 3.0, std.math.inf(f32), 4.0, 0.5, -1.0 };
+    try t.expectEqual(@as(u32, 4), greedy(&inf_block));
+    try t.expectEqual(@as(u32, 4), rowScan(&inf_block).chosen);
+    try t.expect(!rowScan(&inf_block).finite);
+    try t.expect(rowScan(&inf_block).nonzero);
 }

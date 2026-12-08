@@ -5,6 +5,7 @@
 //! `kv_disk_persist.zig`, `mlx.zig`, `trunk.zig`, or `arch/prefix.zig`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const cache_stats = @import("cache_stats.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
@@ -922,6 +923,24 @@ pub fn billChunksOnceAt(fs: *const kv_disk_fs.Fs, root: []const u8, e: *IndexEnt
     e.bytes = billed;
 }
 
+/// Decode a `tokens.bin` record: `raw` holds `tokens.len` little-endian u32 words. 8 tokens (32
+/// bytes) per step as one 32-byte load and one 8-lane store; the byte order is the same on a
+/// little-endian host, so every u32 (including `0x8000_0000` and `0xFFFF_FFFF`) is bit-exact.
+fn decodeTokensLe(raw: []const u8, tokens: []u32) void {
+    std.debug.assert(raw.len >= tokens.len * 4);
+    var i: usize = 0;
+    if (builtin.cpu.arch.endian() == .little) {
+        while (i + 8 <= tokens.len) : (i += 8) {
+            const bytes: @Vector(32, u8) = raw[i * 4 ..][0..32].*;
+            const words: @Vector(8, u32) = @bitCast(bytes);
+            tokens[i..][0..8].* = words;
+        }
+    }
+    while (i < tokens.len) : (i += 1) {
+        tokens[i] = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
+    }
+}
+
 pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root: []const u8, tier_chunk_tokens: u32, id: u64) ?LoadedEntry {
     var ep = EntryPath.init(root, id) catch return null;
     const meta_path = ep.file("meta.json") catch return null;
@@ -1001,10 +1020,7 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
         allocator.free(chunk_bytes);
         return null;
     };
-    for (tokens, 0..) |*t, i| {
-        t.* = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
-    }
-
+    decodeTokensLe(raw[0..@intCast(want_tok_bytes)], tokens);
     const inherited: u32 = @intCast(@min(inherited_rec, chunk_bytes.len));
     var total: u64 = @as(u64, tokens.len) * 4;
     for (chunk_bytes[inherited..]) |cb| total += cb;
@@ -2361,4 +2377,58 @@ pub fn Ops(comptime DiskTier: type) type {
             // `thinOffGridPointsMode` credit the inode's size only when its last link (`nlink <= 1`) goes.
         }
     };
+}
+
+test "decodeTokensLe: the 32-byte vector load is bit-exact against the scalar readInt over edge lengths" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    var prng = std.Random.DefaultPrng.init(0x70be_11d3);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const raw = try a.alloc(u8, n * 4);
+        defer a.free(raw);
+        const want = try a.alloc(u32, n);
+        defer a.free(want);
+        const got = try a.alloc(u32, n);
+        defer a.free(got);
+        for (0..6) |kind| {
+            switch (kind) {
+                0 => @memset(raw, 0x00),
+                1 => @memset(raw, 0xFF),
+                2 => @memset(raw, 0x80),
+                3 => @memset(raw, 0x7F),
+                4 => for (raw, 0..) |*b, i| {
+                    b.* = @truncate(i);
+                },
+                // 0x00 0x00 0x00 0x80 repeating: every token is 0x8000_0000
+                else => for (raw, 0..) |*b, i| {
+                    b.* = if (i % 4 == 3) 0x80 else 0x00;
+                },
+            }
+            for (want, 0..) |*w, i| w.* = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
+            @memset(got, 0xDEAD_BEEF);
+            decodeTokensLe(raw, got);
+            try t.expectEqualSlices(u32, want, got);
+        }
+        // Random bytes, including every u32 boundary value.
+        for (raw) |*b| b.* = @truncate(rnd.int(u32));
+        for (want, 0..) |*w, i| w.* = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
+        @memset(got, 0);
+        decodeTokensLe(raw, got);
+        try t.expectEqualSlices(u32, want, got);
+    }
+    // The u32 extremes, eight at a time so the vector path (not the tail) decodes them.
+    const raw = [_]u8{
+        0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+        0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF, 0xFF, 0x7F,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x80,
+    };
+    var got: [8]u32 = undefined;
+    decodeTokensLe(&raw, &got);
+    try t.expectEqualSlices(u32, &.{
+        0,           0xFFFF_FFFF, 0x8000_0000, 0x7FFF_FFFF,
+        1,           0x0100_0000, 0x7FFF_FFFF, 0x8000_0000,
+    }, &got);
 }
