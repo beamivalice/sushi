@@ -206,7 +206,8 @@ fn outScales(weight: []const f32, in: usize, out: usize, out_scales: []f32) void
             total += block;
         }
         const n: HadVec = @splat(@as(f32, @floatFromInt(in)));
-        out_scales[c..][0..had_lanes].* = @sqrt(total / n);
+        const root: HadVec = @sqrt(total / n);
+        out_scales[c..][0..had_lanes].* = root;
     }
     while (c < out) : (c += 1) {
         var total: f32 = 0;
