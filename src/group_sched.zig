@@ -205,6 +205,36 @@ pub fn recordGroupSlotCensusWithGate(
     plain_ns: u64,
     gate_suppressed: bool,
 ) void {
+    recordGroupSlotCensusWithSuppression(
+        gen,
+        draft_idx,
+        slot_max_rows,
+        desired_w,
+        final_w_slot,
+        probs,
+        refused_drafts,
+        refused_exp_tok,
+        cap_blocked_first,
+        plain_ns,
+        if (gate_suppressed) .gate else .none,
+    );
+}
+
+/// Like `recordGroupSlotCensusWithGate`, classifying a non-drafted eligible slot suppressed by either
+/// `.plain` copy-only cooldown (`.gate`) or streamed pre-draft slot gating (`.gain`) instead of `.ineligible`.
+pub fn recordGroupSlotCensusWithSuppression(
+    gen: *Generator,
+    draft_idx: ?usize,
+    slot_max_rows: usize,
+    desired_w: usize,
+    final_w_slot: usize,
+    probs: []const f32,
+    refused_drafts: u32,
+    refused_exp_tok: f64,
+    cap_blocked_first: bool,
+    plain_ns: u64,
+    suppression_reason: group_policy.PlainReason,
+) void {
     if (!gen.drafter_on) return;
     var extra_drafts: u64 = refused_drafts;
     var extra_exp_tok: f64 = refused_exp_tok;
@@ -224,8 +254,8 @@ pub fn recordGroupSlotCensusWithGate(
     gen.drafter_stats.group_refused_exp_tok += extra_exp_tok;
     if (final_w_slot < 2) {
         const cap_blocked = cap_blocked_first or desired_w >= 2;
-        const reason: group_policy.PlainReason = if (gate_suppressed and draft_idx == null)
-            .gate
+        const reason: group_policy.PlainReason = if (suppression_reason != .none and draft_idx == null)
+            suppression_reason
         else
             group_policy.classifyGroupPlain(draft_idx, slot_max_rows, cap_blocked);
         recordGroupPlainSlot(gen, plain_ns, reason);
@@ -243,7 +273,7 @@ pub fn recordGroupPlainPostDraft(
     total_ns: u64,
     template_cap_blocked: bool,
 ) void {
-    recordGroupPlainPostDraftWithGate(batch, slot_draft_idx, max_rows_slot, desired_rows, census, total_ns, template_cap_blocked, null);
+    recordGroupPlainPostDraftWithSuppression(batch, slot_draft_idx, max_rows_slot, desired_rows, census, total_ns, template_cap_blocked, null, null);
 }
 
 /// Like `recordGroupPlainPostDraft`, classifying eligible siblings suppressed by `copy_only_gate`
@@ -258,6 +288,22 @@ pub fn recordGroupPlainPostDraftWithGate(
     template_cap_blocked: bool,
     gate_wants_draft: ?[]const bool,
 ) void {
+    recordGroupPlainPostDraftWithSuppression(batch, slot_draft_idx, max_rows_slot, desired_rows, census, total_ns, template_cap_blocked, gate_wants_draft, null);
+}
+
+/// Like `recordGroupPlainPostDraftWithGate`, also classifying streamed pre-draft gated slots
+/// (`predraft_gated[i] == true` and `slot_draft_idx[i] == null`) as `.gain` instead of `.ineligible`.
+pub fn recordGroupPlainPostDraftWithSuppression(
+    batch: []const *Slot,
+    slot_draft_idx: []const ?usize,
+    max_rows_slot: []const usize,
+    desired_rows: []const usize,
+    census: *const group_policy.AllocCensus,
+    total_ns: u64,
+    template_cap_blocked: bool,
+    gate_wants_draft: ?[]const bool,
+    predraft_gated: ?[]const bool,
+) void {
     for (batch, 0..) |slot, i| {
         const gen = if (slot.legacy_gen) |*g| g else continue;
         if (!gen.drafter_on) continue;
@@ -266,6 +312,8 @@ pub fn recordGroupPlainPostDraftWithGate(
         const cap_blocked = census.cap_blocked_first_draft[i] or (template_cap_blocked and desired_rows[i] >= 2);
         const reason: group_policy.PlainReason = if (gate_wants_draft != null and gate_wants_draft.?[i] and slot_draft_idx[i] == null)
             .gate
+        else if (predraft_gated != null and predraft_gated.?[i] and slot_draft_idx[i] == null)
+            .gain
         else
             group_policy.classifyGroupPlain(slot_draft_idx[i], max_rows_slot[i], cap_blocked);
         recordGroupPlainSlot(gen, total_ns, reason);
@@ -1296,7 +1344,7 @@ pub fn Runtime(comptime Traits: type) type {
             round_draft_ms: ?f64,
             epoch_moved: bool,
         ) !PlainForwardResult {
-            return plainBatchedForwardTimedWithKind(sch, allocator, xfm, batch, next_tokens, ctxs, observe_gate, round_draft_ms, false, epoch_moved);
+            return plainBatchedForwardTimedWithKind(sch, allocator, xfm, batch, next_tokens, ctxs, observe_gate, round_draft_ms, false, false, epoch_moved);
         }
 
         fn plainBatchedForwardTimedWithKind(
@@ -1309,6 +1357,7 @@ pub fn Runtime(comptime Traits: type) type {
             observe_gate: bool,
             round_draft_ms: ?f64,
             lookup_plain: bool,
+            predraft_plain: bool,
             epoch_moved: bool,
         ) !PlainForwardResult {
             const m = Traits.modelOf(xfm) orelse return Traits.NoModelErr;
@@ -1328,6 +1377,10 @@ pub fn Runtime(comptime Traits: type) type {
             var forwarded = false;
             errdefer if (forwarded) resetAllSlotsOnError(m, ctxs, reqs[0..n]);
             const nax_ok = batchAllowsLmHeadNax(Traits.lmHeadNaxEligible(m), batch, n);
+            const prev_stream_fwd: u64 = if (!builtin.is_test and !xfm.config.expert_resident)
+                if (xfm.expert_stream) |engine| engine.breakdown().forward else 0
+            else
+                0;
             const raw = try Traits.forwardPlain(
                 allocator,
                 xfm,
@@ -1338,6 +1391,13 @@ pub fn Runtime(comptime Traits: type) type {
                 if (!Traits.deferred_tick_obs and observe) &timer else null,
                 &forwarded,
             );
+            const plain_fill_ms: ?f64 = if (!builtin.is_test and !xfm.config.expert_resident)
+                if (xfm.expert_stream) |engine| blk: {
+                    const bd = engine.breakdown();
+                    break :blk if (bd.forward != prev_stream_fwd and bd.rows == n) @as(f64, @floatFromInt(bd.fill_ns)) / 1e6 else null;
+                } else null
+            else
+                null;
             var plain_ns: u64 = 0;
             if (comptime Traits.deferred_tick_obs) {
                 plain_ns = gs.estimatedPlainNs(n);
@@ -1346,7 +1406,9 @@ pub fn Runtime(comptime Traits: type) type {
                         gs.pending_tick_obs = .{ .plain = .{
                             .n = n,
                             .round_draft_ms = round_draft_ms,
+                            .fill_ms = plain_fill_ms,
                             .lookup_plain = lookup_plain,
+                            .predraft_plain = predraft_plain,
                             .epoch_moved = epoch_moved or anyEpochMoved(batch),
                         } };
                     }
@@ -1357,9 +1419,11 @@ pub fn Runtime(comptime Traits: type) type {
                     if (comptime !builtin.is_test) {
                         const ms: f64 = @as(f64, @floatFromInt(plain_ns)) / 1e6;
                         if (lookup_plain) {
-                            gs.observePlainLookup(n, ms, epoch_moved or anyEpochMoved(batch));
+                            gs.observePlainLookupWithFill(n, ms, plain_fill_ms, epoch_moved or anyEpochMoved(batch));
+                        } else if (predraft_plain) {
+                            gs.observePlainPredraft(n, ms, plain_fill_ms, epoch_moved or anyEpochMoved(batch));
                         } else {
-                            gs.observePlain(n, ms, round_draft_ms, epoch_moved or anyEpochMoved(batch));
+                            gs.observePlainWithFill(n, ms, plain_fill_ms, round_draft_ms, epoch_moved or anyEpochMoved(batch));
                         }
                     }
                 } else {
@@ -1452,6 +1516,8 @@ pub fn Runtime(comptime Traits: type) type {
                 return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, true, null, epoch_moved, .gate);
             }
 
+            gs.tick_all_copy = false;
+            gs.tick_predraft_skip = false;
             var draft_scope: Traits.DraftScope = .{};
             defer draft_scope.deinit();
             const draft_fallback = if (comptime @hasDecl(Traits, "draftGroupWithCopy"))
@@ -1459,6 +1525,27 @@ pub fn Runtime(comptime Traits: type) type {
             else
                 try Traits.draftGroup(sch, xfm, m, gs, batch.*, ctxs, reqs[0..n], wants_draft[0..n], cap, &draft_scope);
             if (draft_fallback) |fallback_reason| {
+                const predraft_skip = gs.tick_predraft_skip and !copy_only_gate;
+                gs.tick_predraft_skip = false;
+                if (predraft_skip) {
+                    const res = try plainBatchedForwardTimedWithKind(
+                        sch,
+                        allocator,
+                        xfm,
+                        batch.*,
+                        next_tokens,
+                        ctxs,
+                        true,
+                        null,
+                        false,
+                        true,
+                        epoch_moved,
+                    );
+                    if (Traits.hasDrafter(xfm)) {
+                        recordPlainBatch(Traits.modelOf(xfm), batch.*, ctxs, res.plain_ns, fallback_reason);
+                    }
+                    return res.out;
+                }
                 return plainBatchedForward(
                     sch,
                     allocator,
@@ -1473,6 +1560,7 @@ pub fn Runtime(comptime Traits: type) type {
                 );
             }
             const all_copy = if (comptime @hasDecl(Traits.DraftScope, "allCopy")) draft_scope.allCopy() else false;
+            gs.tick_all_copy = all_copy;
             const draft_ns = draft_scope.draft_ns;
             const draft_ms: f64 = @as(f64, @floatFromInt(draft_ns)) / 1e6;
 
@@ -1535,6 +1623,19 @@ pub fn Runtime(comptime Traits: type) type {
                 )) {
                     .proceed => {},
                     .plain_fallback => |fb| {
+                        if (gs.cost.stream_mode) {
+                            if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
+                                for (batch.*, 0..) |slot, i| {
+                                    if (slot.legacy_gen) |*gen| if (gen.drafter_on) {
+                                        const slot_is_copy = if (draft_scope.slot_draft_idx[i]) |d|
+                                            (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
+                                        else
+                                            false;
+                                        if (!slot_is_copy) Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[i], prob_slices[i]);
+                                    };
+                                }
+                            }
+                        }
                         const lookup_plain = all_copy and !copy_only_gate;
                         const res = try plainBatchedForwardTimedWithKind(
                             sch,
@@ -1546,9 +1647,15 @@ pub fn Runtime(comptime Traits: type) type {
                             fb.allow_plain or copy_only_gate,
                             if (all_copy or copy_only_gate) null else draft_ms,
                             lookup_plain,
+                            false,
                             epoch_moved or anyEpochMoved(batch.*),
                         );
-                        recordGroupPlainPostDraftWithGate(
+                        var predraft_flags: [max_rows]bool = @splat(false);
+                        const predraft_slice: ?[]const bool = if (comptime @hasDecl(Traits.DraftScope, "predraftGated")) blk: {
+                            for (0..n) |i| predraft_flags[i] = draft_scope.predraftGated(i);
+                            break :blk predraft_flags[0..n];
+                        } else null;
+                        recordGroupPlainPostDraftWithSuppression(
                             batch.*,
                             draft_scope.slot_draft_idx[0..n],
                             max_rows_slot[0..n],
@@ -1557,6 +1664,7 @@ pub fn Runtime(comptime Traits: type) type {
                             draft_ns + res.plain_ns,
                             fb.template_cap_blocked,
                             if (copy_only_gate) wants_draft[0..n] else null,
+                            predraft_slice,
                         );
                         return res.out;
                     },
@@ -1674,13 +1782,14 @@ pub fn Runtime(comptime Traits: type) type {
                         gs.pending_tick_obs = .{ .plain = .{
                             .n = n,
                             .round_draft_ms = round_draft_opt,
+                            .fill_ms = verify_fill_ms,
                             .lookup_plain = lookup_plain,
                             .epoch_moved = moved,
                         } };
                     } else if (lookup_plain) {
-                        gs.observePlainLookup(n, verify_ms, moved);
+                        gs.observePlainLookupWithFill(n, verify_ms, verify_fill_ms, moved);
                     } else {
-                        gs.observePlain(n, verify_ms, round_draft_opt, moved);
+                        gs.observePlainWithFill(n, verify_ms, verify_fill_ms, round_draft_opt, moved);
                     }
                 }
                 for (batch.*, ctxs, reqs[0..n], 0..) |slot, ctx, req, i| {
@@ -1698,8 +1807,11 @@ pub fn Runtime(comptime Traits: type) type {
                         }
                         gen.drafter_stats.group_refused_drafts += alloc_census.refused_drafts[i];
                         gen.drafter_stats.group_refused_exp_tok += alloc_census.refused_exp_tok[i];
+                        const is_predraft_gated = if (comptime @hasDecl(Traits.DraftScope, "predraftGated")) draft_scope.predraftGated(i) else false;
                         const plain_reason: group_policy.PlainReason = if (copy_only_gate and wants_draft[i] and draft_scope.slot_draft_idx[i] == null)
                             .gate
+                        else if (is_predraft_gated and draft_scope.slot_draft_idx[i] == null)
+                            .gain
                         else
                             group_policy.classifyGroupPlain(draft_scope.slot_draft_idx[i], max_rows_slot[i], alloc_census.cap_blocked_first_draft[i]);
                         recordGroupPlainSlot(gen, draft_ns + verify_ns, plain_reason);
@@ -1832,7 +1944,14 @@ pub fn Runtime(comptime Traits: type) type {
                 const w = final_rows[orig];
                 ctx.cache.step = Traits.requestPos(req).?;
                 if (slot.legacy_gen) |*gen| {
-                    recordGroupSlotCensusWithGate(
+                    const is_predraft_gated = if (comptime @hasDecl(Traits.DraftScope, "predraftGated")) draft_scope.predraftGated(orig) else false;
+                    const suppression: group_policy.PlainReason = if (copy_only_gate and wants_draft[orig])
+                        .gate
+                    else if (is_predraft_gated)
+                        .gain
+                    else
+                        .none;
+                    recordGroupSlotCensusWithSuppression(
                         gen,
                         draft_scope.slot_draft_idx[orig],
                         max_rows_slot[orig],
@@ -1843,7 +1962,7 @@ pub fn Runtime(comptime Traits: type) type {
                         alloc_census.refused_exp_tok[orig],
                         alloc_census.cap_blocked_first_draft[orig],
                         draft_ns + finish_ns,
-                        copy_only_gate and wants_draft[orig],
+                        suppression,
                     );
                 }
                 if (slot_verify_idx[orig]) |vi| {
@@ -1933,6 +2052,8 @@ pub fn Runtime(comptime Traits: type) type {
             gs.ensure(Traits.cost_policy, xfm.config.expert_resident);
             gs.pending_tick_obs = null;
             gs.plain_gain_probed = false;
+            gs.tick_all_copy = false;
+            gs.tick_predraft_skip = false;
             const n = ctxs.len;
             if (n < Traits.joined_rows_min or n > max_rows) return Traits.RowsWidthErr;
             const epoch_moved = anyEpochMoved(batch.*);
@@ -2519,4 +2640,37 @@ test "group_sched: evalGroupVerdictsWithPlain fuses verifying verdicts and greed
     try testing.expectError(error.TestRowsWidth, Rt.evalGroupVerdictsWithPlain(&xfm, &batch, &.{0}, &.{logits[0]}, &.{&v0_ids}, &.{2}, &.{logits[2]}, false, &got_verdicts, null, &.{}));
     slots[2].legacy_gen = null;
     try testing.expectError(error.TestNoGen, Rt.evalGroupVerdictsWithPlain(&xfm, &batch, &.{0}, &.{logits[0]}, &.{&v0_ids}, &.{2}, &.{logits[2]}, false, &got_verdicts, null, &got_plain));
+}
+
+test "group_sched: streamed pre-draft gated slots classify as .gain (not .ineligible) in slot and post-draft census" {
+    var gen_a: Generator = undefined;
+    gen_a.drafter_on = true;
+    gen_a.drafter_stats = .{};
+    const gen_b = gen_a;
+
+    // Mixed tick: slot A was pre-draft gated (draft_idx == null, suppression = .gain) -> .gain, not .ineligible.
+    recordGroupSlotCensusWithSuppression(&gen_a, null, 1, 1, 1, &.{}, 0, 0.0, false, 63_000_000, .gain);
+    try testing.expectEqual(@as(u64, 1), gen_a.drafter_stats.group_plain_gain);
+    try testing.expectEqual(@as(u64, 0), gen_a.drafter_stats.group_plain_inelig);
+
+    // Post-draft plain fallback with mixed copy_only_gate and predraft_gated slices.
+    var s_a = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    var s_b = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    s_a.legacy_gen = gen_a;
+    s_b.legacy_gen = gen_b;
+    const census_empty: group_policy.AllocCensus = .{};
+    recordGroupPlainPostDraftWithSuppression(
+        &.{ &s_a, &s_b },
+        &.{ null, null },
+        &.{ 1, 1 },
+        &.{ 1, 1 },
+        &census_empty,
+        63_000_000,
+        false,
+        null,
+        &.{ true, false },
+    );
+    try testing.expectEqual(@as(u64, 2), s_a.legacy_gen.?.drafter_stats.group_plain_gain);
+    try testing.expectEqual(@as(u64, 0), s_a.legacy_gen.?.drafter_stats.group_plain_inelig);
+    try testing.expectEqual(@as(u64, 1), s_b.legacy_gen.?.drafter_stats.group_plain_inelig);
 }

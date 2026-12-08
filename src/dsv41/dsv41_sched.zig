@@ -208,35 +208,84 @@ fn allocateDraftWidths(
     rr_offset: usize,
     out_widths: []u32,
 ) void {
-    if (n_drafting == 0 or n_drafting > max_rows or cap < n_drafting or min_d.len < n_drafting or max_d.len < n_drafting or priors.len < n_drafting or out_widths.len < n_drafting) {
+    allocateDraftWidthsWithFloor(n_drafting, cap, min_d, max_d, priors, &.{}, 0.0, rr_offset, out_widths);
+}
+
+/// Like `allocateDraftWidths`, with an optional streamed acceptance-prior floor (`min_prior > 0`):
+/// non-forced slots whose clamped `priors[i] < min_prior` receive `0` drafts (excluded from `dsv41DraftBatch`)
+/// so draft budget concentrates on slots that can beat `q_min`. When `min_prior <= 0`, reduces identically
+/// to `allocateDraftWidths` (100% unchanged for full-resident loads and periodic exploration probes).
+fn allocateDraftWidthsWithFloor(
+    n_drafting: usize,
+    cap: usize,
+    min_d: []const usize,
+    max_d: []const usize,
+    priors: []const f32,
+    forced: []const bool,
+    min_prior: f64,
+    rr_offset: usize,
+    out_widths: []u32,
+) void {
+    if (n_drafting == 0 or n_drafting > max_rows or min_d.len < n_drafting or max_d.len < n_drafting or priors.len < n_drafting or out_widths.len < n_drafting) {
         @memset(out_widths[0..@min(n_drafting, out_widths.len)], 0);
         return;
     }
-    for (max_d[0..n_drafting]) |hi| if (hi == 0) {
-        @memset(out_widths[0..n_drafting], 0);
-        return;
-    };
+    const use_floor = std.math.isFinite(min_prior) and min_prior > 0.0;
+    var active: [max_rows]bool = @splat(false);
+    var clamped: [max_rows]f64 = @splat(0.0);
+    var n_active: usize = 0;
+    if (!use_floor) {
+        if (cap < n_drafting) {
+            @memset(out_widths[0..n_drafting], 0);
+            return;
+        }
+        for (max_d[0..n_drafting]) |hi| if (hi == 0) {
+            @memset(out_widths[0..n_drafting], 0);
+            return;
+        };
+        for (0..n_drafting) |i| {
+            active[i] = true;
+            clamped[i] = clampGroupPrior(priors[i]);
+        }
+        n_active = n_drafting;
+    } else {
+        for (0..n_drafting) |i| {
+            const p = clampGroupPrior(priors[i]);
+            clamped[i] = p;
+            const is_forced = i < forced.len and forced[i];
+            if (max_d[i] > 0 and (is_forced or p >= min_prior)) {
+                active[i] = true;
+                n_active += 1;
+            } else {
+                out_widths[i] = 0;
+            }
+        }
+        if (n_active == 0 or cap < n_active) {
+            @memset(out_widths[0..n_drafting], 0);
+            return;
+        }
+    }
+
     var used: usize = 0;
     var surv: [max_rows]f64 = @splat(0.0);
-    var clamped: [max_rows]f64 = @splat(0.0);
+    var rem_active: usize = n_active;
     for (0..n_drafting) |i| {
-        const rem_slots = n_drafting - 1 - i;
-        const cap_here = @max(@as(usize, 1), cap -| used -| rem_slots);
+        if (!active[i]) continue;
+        rem_active -= 1;
+        const cap_here = @max(@as(usize, 1), cap -| used -| rem_active);
         const lo = @max(@as(usize, 1), @min(@min(min_d[i], max_d[i]), cap_here));
         out_widths[i] = @intCast(lo);
         used += lo;
-        const p = clampGroupPrior(priors[i]);
-        clamped[i] = p;
-        surv[i] = std.math.pow(f64, p, @floatFromInt(lo));
+        surv[i] = std.math.pow(f64, clamped[i], @floatFromInt(lo));
     }
-    const fair_d = cap / n_drafting;
+    const fair_d = cap / n_active;
     if (fair_d >= 2) {
         while (used < cap) {
             var best_i: ?usize = null;
             var best_surv: f64 = -1.0;
             for (0..n_drafting) |k| {
                 const idx = (rr_offset + k) % n_drafting;
-                if (clamped[idx] < fair_draft_min_prior) continue;
+                if (!active[idx] or clamped[idx] < fair_draft_min_prior) continue;
                 const lim = @min(max_d[idx], fair_d);
                 if (out_widths[idx] >= lim) continue;
                 if (surv[idx] > best_surv) {
@@ -255,7 +304,7 @@ fn allocateDraftWidths(
         var best_surv: f64 = -1.0;
         for (0..n_drafting) |k| {
             const idx = (rr_offset + k) % n_drafting;
-            if (out_widths[idx] >= max_d[idx]) continue;
+            if (!active[idx] or out_widths[idx] >= max_d[idx]) continue;
             if (surv[idx] > best_surv) {
                 best_surv = surv[idx];
                 best_i = idx;
@@ -323,6 +372,7 @@ const GroupTraits = struct {
         block_idx: [max_rows]?usize = @splat(null),
         is_copy: [max_rows]bool = @splat(false),
         copy_strong: [max_rows]bool = @splat(false),
+        predraft_gated: [max_rows]bool = @splat(false),
         slot_draft_idx: [max_rows]?usize = @splat(null),
         n_drafting: usize = 0,
         draft_ns: u64 = 0,
@@ -337,8 +387,13 @@ const GroupTraits = struct {
             if (self.wide) |w| w.end();
             for (self.blocks[0..self.n_dspark_blocks]) |*b| b.deinit();
             self.wide = null;
+            self.predraft_gated = @splat(false);
             self.n_dspark_blocks = 0;
             self.n_drafting = 0;
+        }
+
+        pub fn predraftGated(self: *const DraftScope, slot_i: usize) bool {
+            return slot_i < max_rows and self.predraft_gated[slot_i];
         }
 
         pub fn idsFor(self: *const DraftScope, d: usize) []const u32 {
@@ -519,8 +574,10 @@ const GroupTraits = struct {
         var slot_min_d: [max_rows]usize = undefined;
         var slot_max_d: [max_rows]usize = undefined;
         var slot_priors: [max_rows]f32 = undefined;
+        var slot_forced: [max_rows]bool = @splat(false);
         var dspark_copy_elig: [max_rows]bool = @splat(false);
         var n_dspark: usize = 0;
+        var any_dspark_forced = false;
 
         for (batch, reqs, 0..) |slot, req, i| {
             if (!wants_draft[i]) continue;
@@ -571,12 +628,15 @@ const GroupTraits = struct {
             }
             if (copy_only) continue;
 
+            const forced = group_sched.slotForcesDraft(gen);
             dspark_slot_idx[n_dspark] = i;
             draft_reqs[n_dspark] = req;
             draft_t1s[n_dspark] = gen.next_token_id;
             slot_min_d[n_dspark] = min_d;
             slot_max_d[n_dspark] = max_d;
             slot_priors[n_dspark] = gen.drafter_policy.group_accept_prior;
+            slot_forced[n_dspark] = forced;
+            if (forced) any_dspark_forced = true;
             dspark_copy_elig[n_dspark] = copy_elig;
             n_dspark += 1;
         }
@@ -584,6 +644,54 @@ const GroupTraits = struct {
 
         const dspark_cap = group_policy.dsparkDraftCapWithCopy(cap, n, n_dspark, copy_draft_lens[0..n_copy]);
         if (n_copy == 0 and dspark_cap == 0) return .cap;
+
+        var dspark_widths: [max_rows]u32 = undefined;
+        if (n_dspark > 0 and dspark_cap > 0) {
+            // Streamed-only pre-draft batch/slot gating: skip `dsv41DraftBatch` (`~5.4 ms` + GPU drain) when
+            // slot priors cannot beat `plainAt(n)` after paying `draft_ms`, and allow low-prior slots to take
+            // `0` drafts on non-probe ticks while keeping periodic exploration probes to prevent death spirals.
+            if (gs.shouldSkipPredraftBatch(n, cap, slot_priors[0..n_dspark], slot_max_d[0..n_dspark], any_dspark_forced)) {
+                for (dspark_slot_idx[0..n_dspark]) |si| scope.predraft_gated[si] = true;
+                n_dspark = 0;
+                if (n_copy == 0) {
+                    gs.tick_predraft_skip = true;
+                    return .gain;
+                }
+            } else {
+                const min_prior = gs.predraftSlotMinPrior(n, any_dspark_forced);
+                allocateDraftWidthsWithFloor(
+                    n_dspark,
+                    dspark_cap,
+                    slot_min_d[0..n_dspark],
+                    slot_max_d[0..n_dspark],
+                    slot_priors[0..n_dspark],
+                    slot_forced[0..n_dspark],
+                    min_prior,
+                    gs.draft_rr,
+                    dspark_widths[0..n_dspark],
+                );
+                var n_active: usize = 0;
+                for (0..n_dspark) |k| {
+                    if (dspark_widths[k] == 0) {
+                        scope.predraft_gated[dspark_slot_idx[k]] = true;
+                        continue;
+                    }
+                    if (n_active != k) {
+                        dspark_slot_idx[n_active] = dspark_slot_idx[k];
+                        draft_reqs[n_active] = draft_reqs[k];
+                        draft_t1s[n_active] = draft_t1s[k];
+                        dspark_widths[n_active] = dspark_widths[k];
+                        dspark_copy_elig[n_active] = dspark_copy_elig[k];
+                    }
+                    n_active += 1;
+                }
+                n_dspark = n_active;
+                if (n_dspark == 0 and n_copy == 0) {
+                    gs.tick_predraft_skip = true;
+                    return .gain;
+                }
+            }
+        }
 
         // A load whose plans hold the tick runs its draft, verify rows, verdicts, and finish as narrow
         // executions on the arena. Any other planned load takes the wide region only once grouped DSpark runs.
@@ -602,17 +710,6 @@ const GroupTraits = struct {
             warmDraftScopeEngram(m, batch, reqs, scope);
             return null;
         }
-
-        var dspark_widths: [max_rows]u32 = undefined;
-        allocateDraftWidths(
-            n_dspark,
-            dspark_cap,
-            slot_min_d[0..n_dspark],
-            slot_max_d[0..n_dspark],
-            slot_priors[0..n_dspark],
-            gs.draft_rr,
-            dspark_widths[0..n_dspark],
-        );
         gs.draft_rr +%= 1;
 
         var draft_timer = io_util.Stopwatch.init(sch.io);
@@ -750,11 +847,25 @@ const GroupTraits = struct {
             prob_slices,
             final_rows,
         );
+        var any_verify = false;
         for (final_rows[0..n]) |w| {
             if (w >= 2) {
-                gs.resetPlainGain();
-                return .proceed;
+                any_verify = true;
+                break;
             }
+        }
+        // Streamed-only `draft_ms`-aware gate: reject marginal 1-draft rounds (e.g. `rows=4` at `5.4 + 74.6 ms`
+        // for `3.65 tok` < plain `3 / 63.1`) so they do not underperform plain while resetting `plain_gain_streak`
+        // and starving `EpisodeGate`. Full-resident loads and zero-draft all-copy ticks are untouched.
+        if (any_verify and gs.cost.stream_mode and !any_forced and !gs.tick_all_copy and gs.cost.plainReady(n) and gs.cost.verifyReady()) {
+            if (!group_policy.allocationBeatsPlainWithDraft(&gs.cost, n, final_rows[0..n], prob_slices, gs.cost.draft_ms)) {
+                @memset(final_rows[0..n], 1);
+                any_verify = false;
+            }
+        }
+        if (any_verify) {
+            gs.resetPlainGain();
+            return .proceed;
         }
         if (comptime !@import("builtin").is_test) {
             if (!any_forced and n > 0 and n <= max_rows and gs.gates[n].mode != .plain and gs.maybeProbePlainGain(n, cap, max_rows_slot, prob_slices, final_rows)) {
@@ -2918,5 +3029,153 @@ test "dsv41 streamed c=3 Loop-3 resists fwd=2112 SSD cold-miss spikes without pl
         }
         try testing.expect(saw_plain_gain);
         try testing.expect(gs.cost.row_ms > 17.2);
+    }
+}
+
+test "dsv41 Wave-4B: allocateDraftWidthsWithFloor zeroes doomed streamed slots while preserving forced slots and full-resident parity" {
+    const testing = std.testing;
+    const min_d = [_]usize{ 1, 1, 1 };
+    const max_d = [_]usize{ 5, 5, 5 };
+    const priors = [_]f32{ 0.88, 0.38, 0.35 };
+    const not_forced = [_]bool{ false, false, false };
+    const slot1_forced = [_]bool{ false, true, false };
+
+    // 1. Full-resident / exploration probe (min_prior == 0.0): matches allocateDraftWidths identically (lo >= 1).
+    var w_legacy: [3]u32 = undefined;
+    var w_floor0: [3]u32 = undefined;
+    allocateDraftWidths(3, 13, &min_d, &max_d, &priors, 0, &w_legacy);
+    allocateDraftWidthsWithFloor(3, 13, &min_d, &max_d, &priors, &not_forced, 0.0, 0, &w_floor0);
+    try testing.expectEqual(w_legacy, w_floor0);
+    for (w_floor0) |w| try testing.expect(w >= 1);
+
+    // 2. Streamed floor (q_min * 0.85 = 0.562 * 0.85 = 0.478): slots 1 & 2 (< 0.478) get 0 drafts,
+    //    concentrating full draft depth on slot 0 (0.88).
+    var w_gated: [3]u32 = undefined;
+    allocateDraftWidthsWithFloor(3, 13, &min_d, &max_d, &priors, &not_forced, 0.478, 0, &w_gated);
+    try testing.expectEqual([3]u32{ 5, 0, 0 }, w_gated);
+
+    // 3. Forced slot (e.g. --mtp-min-depth / diag.rows) keeps >= 1 draft even below min_prior.
+    var w_forced: [3]u32 = undefined;
+    allocateDraftWidthsWithFloor(3, 13, &min_d, &max_d, &priors, &slot1_forced, 0.478, 0, &w_forced);
+    try testing.expectEqual(@as(u32, 5), w_forced[0]);
+    try testing.expect(w_forced[1] >= 1);
+    try testing.expectEqual(@as(u32, 0), w_forced[2]);
+
+    // 4. All slots below floor -> all widths 0 (signals skip dsv41DraftBatch).
+    var w_all_low: [3]u32 = undefined;
+    allocateDraftWidthsWithFloor(3, 13, &min_d, &max_d, &.{ 0.40, 0.38, 0.35 }, &not_forced, 0.478, 0, &w_all_low);
+    try testing.expectEqual([3]u32{ 0, 0, 0 }, w_all_low);
+}
+
+test "dsv41 Wave-4B: streamed B=3 skips wasted drafting on low prior, approves rows=6, rejects unprofitable rows=4, and recovers on high-accept shift" {
+    const testing = std.testing;
+    var m_dummy: dsv41_model.Model = undefined;
+    m_dummy.plans = null;
+
+    const mins3: [3]usize = @splat(1);
+    const maxs3: [3]usize = @splat(4);
+    const desired_dummy: [3]usize = @splat(1);
+    var perm_dummy: [3]usize = .{ 0, 1, 2 };
+
+    // 1. Live Wave-3 B=3 numbers: rows=3 63.1ms (fill=3.4), rows=6 98.6ms (fill=4.2), rows=8 139.3ms (fill=14.1), draft=5.4ms.
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(cost_policy, false);
+    gs.cost.observePlainWithFill(3, 63.1, 3.4);
+    gs.gates[3].serial_ms = 63.1 / 3.0;
+    for (0..25) |i| {
+        if (i % 5 < 3) {
+            gs.observeVerifyWithLookupFill(3, 6, 5.4, 98.6, 1.0, 4.2, 5, false, false, false);
+        } else {
+            gs.observeVerifyWithLookupFill(3, 8, 5.4, 139.3, 1.0, 14.1, 6, false, false, false);
+        }
+    }
+    try testing.expect(gs.cost.row_ms >= 11.5 and gs.cost.row_ms <= 12.2);
+
+    // 2. GroupTraits.finalizeWidths approves profitable rows=6 (p=0.65..0.85) and rejects unprofitable rows=4
+    //    (1 slot at 0.65 -> 5.4 + 74.9 = 80.3ms for 3.65 tok < plain 47.5 tok/s) without resetting plain_gain_streak.
+    const p65 = [_]f32{ 0.65, 0.45, 0.35 };
+    const p85 = [_]f32{ 0.85, 0.80, 0.75 };
+    const p40 = [_]f32{ 0.40, 0.30, 0.20 };
+    {
+        var out6: [3]usize = @splat(1);
+        const dec6 = GroupTraits.finalizeWidths(&m_dummy, &gs, 3, 16, false, &mins3, &maxs3, &.{ &p65, &p65, &p65 }, &desired_dummy, &perm_dummy, &out6);
+        try testing.expect(dec6 == .proceed);
+        try testing.expectEqual([3]usize{ 2, 2, 2 }, out6);
+
+        var out6_hi: [3]usize = @splat(1);
+        const dec6_hi = GroupTraits.finalizeWidths(&m_dummy, &gs, 3, 16, false, &mins3, &maxs3, &.{ &p85, &p85, &p85 }, &desired_dummy, &perm_dummy, &out6_hi);
+        try testing.expect(dec6_hi == .proceed);
+        for (out6_hi) |w| try testing.expect(w >= 3);
+
+        gs.plain_gain_streak = 2;
+        var out4: [3]usize = @splat(1);
+        const dec4 = GroupTraits.finalizeWidths(&m_dummy, &gs, 3, 16, false, &mins3, &maxs3, &.{ &p65, &p40, &p40 }, &desired_dummy, &perm_dummy, &out4);
+        try testing.expect(dec4 == .plain_fallback);
+        try testing.expectEqual([3]usize{ 1, 1, 1 }, out4);
+        // Unprofitable rows=4 did NOT reset plain_gain_streak back to 0!
+        try testing.expectEqual(@as(u32, 2), gs.plain_gain_streak);
+
+        // Zero-draft all-copy tick (tick_all_copy = true) is NOT penalized by draft_ms.
+        gs.tick_all_copy = true;
+        var out4_copy: [3]usize = @splat(1);
+        const dec4_copy = GroupTraits.finalizeWidths(&m_dummy, &gs, 3, 16, false, &mins3, &maxs3, &.{ &p65, &p40, &p40 }, &desired_dummy, &perm_dummy, &out4_copy);
+        gs.tick_all_copy = false;
+        try testing.expect(dec4_copy == .proceed);
+        try testing.expectEqual([3]usize{ 2, 1, 1 }, out4_copy);
+    }
+
+    // 3. Full-resident parity: identical marginal rows=4 on resident (!stream_mode) is untouched by draft_ms gate.
+    {
+        var gs_res: group_policy.GroupSchedState = .{};
+        gs_res.ensure(cost_policy, true);
+        gs_res.cost.observePlain(3, 63.1);
+        gs_res.cost.row_ms = 11.83;
+        gs_res.cost.row_samples = 8;
+        gs_res.cost.draft_ms = 5.4;
+        var out_res: [3]usize = @splat(1);
+        const dec_res = GroupTraits.finalizeWidths(&m_dummy, &gs_res, 3, 16, false, &mins3, &maxs3, &.{ &p65, &p40, &p40 }, &desired_dummy, &perm_dummy, &out_res);
+        try testing.expect(dec_res == .proceed);
+        try testing.expectEqual([3]usize{ 2, 1, 1 }, out_res);
+    }
+
+    // 4. Low-acceptance phase skips >=85% of drafting, then high-acceptance shift (p=0.88) recovers via periodic probe.
+    {
+        var priors = [_]f32{ 0.40, 0.38, 0.36 };
+        const max5 = [_]usize{ 5, 5, 5 };
+        var drafts_low: usize = 0;
+        var skips_low: usize = 0;
+        for (0..30) |_| {
+            if (gs.shouldSkipPredraftBatch(3, 16, &priors, &max5, false)) {
+                skips_low += 1;
+                gs.observePlainPredraft(3, 63.1, 3.4, false);
+            } else {
+                drafts_low += 1;
+                gs.observePlainWithFill(3, 63.1, 3.4, 5.4, false);
+            }
+        }
+        try testing.expect(skips_low >= 26); // >= 86% of wasted 5.4ms drafts eliminated!
+        try testing.expect(drafts_low >= 2 and drafts_low <= 4);
+
+        // Context shifts to high-acceptance code (true p = 0.88): periodic probe fires within <= 10 ticks,
+        // verifies rows>=6, lifts priors above q_min, and sustains full speculation afterwards!
+        var recovered_tick: ?usize = null;
+        var spec_after_recovery: usize = 0;
+        for (0..25) |tick| {
+            if (gs.shouldSkipPredraftBatch(3, 16, &priors, &max5, false)) {
+                gs.observePlainPredraft(3, 63.1, 3.4, false);
+                continue;
+            }
+            var out_rec: [3]usize = @splat(1);
+            const dec = GroupTraits.finalizeWidths(&m_dummy, &gs, 3, 16, false, &mins3, &maxs3, &.{ &p85, &p85, &p85 }, &desired_dummy, &perm_dummy, &out_rec);
+            try testing.expect(dec == .proceed);
+            if (recovered_tick == null) recovered_tick = tick;
+            spec_after_recovery += 1;
+            // Simulate observeGroupPrior lift after verified round.
+            for (&priors) |*pr| pr.* = 0.75 * pr.* + 0.25 * 0.88 + 0.25;
+            for (&priors) |*pr| pr.* = @min(pr.*, 0.88);
+            gs.observeVerifyWithLookupFill(3, 6, 5.4, 98.6, 1.0, 4.2, 5, false, false, false);
+        }
+        try testing.expect(recovered_tick != null and recovered_tick.? <= group_policy.GroupSchedState.predraft_probe_interval);
+        try testing.expect(spec_after_recovery >= 15);
     }
 }
