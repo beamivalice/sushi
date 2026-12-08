@@ -1,0 +1,5 @@
+.{
+    .tools = .{
+        .{ .option = "inkling2-generate", .help = "Build the offline Inkling-2 generator (raw prompt, greedy)" },
+    },
+}

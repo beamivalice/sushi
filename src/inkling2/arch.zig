@@ -24,6 +24,10 @@ pub const flags = @import("inkling2_flags.zig"); // slot:flags
 pub const sched = @import("inkling2_sched.zig"); // slot:sched
 pub const chat = @import("inkling2_chat.zig"); // slot:chat
 
+pub const tools = struct {
+    pub const @"inkling2-generate" = @import("inkling2_cli.zig");
+};
+
 // The slots below are empty until the forward lands: no drafter, no prefix codec, no own bill terms, text only.
 pub const drafter = struct { // slot:drafter
     pub const kinds = [_]@import("../spec_kind.zig").Kind{};
