@@ -1537,7 +1537,7 @@ inline fn maskOf(v: @Vector(16, bool)) Mask16 {
 /// Printable ASCII, 0x21..0x7E: the one range `byte_to_unicode` maps to itself, so a 16-byte
 /// block of it is its own UTF-8 encoding and its own reverse-map decode.
 inline fn printableMask(v: Vec16) Mask16 {
-    return maskOf((v >= @as(Vec16, @splat('!'))) & (v <= @as(Vec16, @splat('~'))));
+    return maskOf(v >= @as(Vec16, @splat('!'))) & maskOf(v <= @as(Vec16, @splat('~')));
 }
 
 inline fn isPrintableBlock(v: Vec16) bool {
@@ -1604,8 +1604,8 @@ inline fn cpLenAt(text: []const u8, pos: usize) usize {
 
 /// ASCII letters (`ruleWord` for `cp < 0x80`) as a mask.
 inline fn asciiAlphaMask(v: Vec16) Mask16 {
-    const lower = maskOf((v >= @as(Vec16, @splat('a'))) & (v <= @as(Vec16, @splat('z'))));
-    const upper = maskOf((v >= @as(Vec16, @splat('A'))) & (v <= @as(Vec16, @splat('Z'))));
+    const lower = maskOf(v >= @as(Vec16, @splat('a'))) & maskOf(v <= @as(Vec16, @splat('z')));
+    const upper = maskOf(v >= @as(Vec16, @splat('A'))) & maskOf(v <= @as(Vec16, @splat('Z')));
     return lower | upper;
 }
 
@@ -1644,7 +1644,7 @@ fn punctRunEnd(text: []const u8, start: usize, rules: WordRules) usize {
     while (i + 16 <= text.len) {
         const v: Vec16 = text[i..][0..16].*;
         if (maskOf(v >= @as(Vec16, @splat(0x80))) != 0) break;
-        const digit = maskOf((v >= @as(Vec16, @splat('0'))) & (v <= @as(Vec16, @splat('9'))));
+        const digit = maskOf(v >= @as(Vec16, @splat('0'))) & maskOf(v <= @as(Vec16, @splat('9')));
         const punct = ~(asciiWsMask(v) | digit | asciiAlphaMask(v));
         if (punct == 0xFFFF) {
             i += 16;
@@ -4302,7 +4302,7 @@ test "Tokenizer.expandByteLevelWord: printable-ASCII block copy matches the per-
         }
     }.ref;
 
-    const table = buildBytesToUnicode();
+    const table = comptime buildBytesToUnicode();
     const check = struct {
         fn run(allocator: std.mem.Allocator, word: []const u8) !void {
             const want = try expand(allocator, &table, word);
@@ -4410,6 +4410,9 @@ test "Tokenizer.decode/decodeAppend: printable-ASCII block copy matches the per-
         // The same long token between two short ones: the vector path must not swallow a neighbour.
         const got_stream = try tok.decode(a, &.{ 'a', id, 'b' });
         defer a.free(got_stream);
-        try testing.expectEqualSlices(u8, "aqqb", got_stream);
+        try testing.expectEqual(n + 2, got_stream.len);
+        try testing.expectEqual(@as(u8, 'a'), got_stream[0]);
+        try testing.expectEqual(@as(u8, 'b'), got_stream[n + 1]);
+        try testing.expectEqualSlices(u8, want.items, got_stream[1 .. n + 1]);
     }
 }

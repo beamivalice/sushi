@@ -325,7 +325,7 @@ inline fn maskOf(v: @Vector(16, bool)) u16 {
 
 /// ASCII whitespace as `std.ascii.isWhitespace` sees it: 0x09..0x0D is one contiguous range, plus 0x20.
 inline fn wsMask(v: Vec16) u16 {
-    const ctl = maskOf((v >= @as(Vec16, @splat(0x09))) & (v <= @as(Vec16, @splat(0x0D))));
+    const ctl = maskOf(v >= @as(Vec16, @splat(0x09))) & maskOf(v <= @as(Vec16, @splat(0x0D)));
     return ctl | maskOf(v == @as(Vec16, @splat(' ')));
 }
 
@@ -990,7 +990,7 @@ pub const TermFilter = struct {
 
     /// Bytes the `.text` state passes through as themselves: 0x20..0x7E (not 0x7F), plus `\n` and `\t`.
     inline fn passMask(v: Vec16) u16 {
-        const printable = maskOf((v >= @as(Vec16, @splat(0x20))) & (v <= @as(Vec16, @splat(0x7E))));
+        const printable = maskOf(v >= @as(Vec16, @splat(0x20))) & maskOf(v <= @as(Vec16, @splat(0x7E)));
         return printable | maskOf(v == @as(Vec16, @splat('\n'))) | maskOf(v == @as(Vec16, @splat('\t')));
     }
 

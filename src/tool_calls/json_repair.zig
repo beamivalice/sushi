@@ -948,7 +948,7 @@ test "looseEmitString: the 16-byte ordinary-run copy matches the per-byte walk" 
     for (0..256) |b0| {
         triple[0] = '"';
         triple[1] = @intCast(b0);
-        for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, triple[1..2], ctx);
+        for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, triple[0..2], ctx);
         for (0..256) |b1| {
             triple[2] = @intCast(b1);
             for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, triple[0..3], ctx);
