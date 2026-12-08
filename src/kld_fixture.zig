@@ -103,11 +103,34 @@ fn dotAndNorms(teacher: []const f32, model: []const f32) DotNorms {
     return out;
 }
 
-pub fn rowNll(row: []const f32, chosen: u32) f64 {
+pub const RowStats = struct {
+    nll: f64,
+    entropy: f64,
+};
+
+/// Exact negative log-likelihood of `chosen` and full-vocab Shannon entropy (nats) for one logits row:
+/// `H = log(Z) - sum_i exp(u_i) * u_i / Z` where `u_i = v_i - max <= 0`, so every term is bounded and
+/// both contributions to `H` are non-negative with zero catastrophic cancellation.
+pub fn rowNllAndEntropy(row: []const f32, chosen: u32) RowStats {
     const max = rowMax(row);
     var sum: f64 = 0;
-    for (row) |v| sum += @exp(@as(f64, v) - max);
-    return max + @log(sum) - @as(f64, row[chosen]);
+    var weighted: f64 = 0;
+    for (row) |v| {
+        const u = @as(f64, v) - max;
+        const e = @exp(u);
+        sum += e;
+        weighted += e * u;
+    }
+    const log_z = @log(sum);
+    const ent = log_z - weighted / sum;
+    return .{
+        .nll = max + log_z - @as(f64, row[chosen]),
+        .entropy = if (ent < 0 and ent > -1e-12) 0 else ent,
+    };
+}
+
+pub fn rowNll(row: []const f32, chosen: u32) f64 {
+    return rowNllAndEntropy(row, chosen).nll;
 }
 
 /// The largest value of a logits row, 8 lanes at a time. `@max` is order-independent and f32->f64 is
@@ -351,6 +374,7 @@ pub const PromptRecord = struct {
     generated_tokens: usize,
     strict_nll_mean: f64,
     strict_perplexity: f64,
+    entropy_mean: f64 = 0,
 
     pub fn deinit(self: *const PromptRecord, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -451,6 +475,7 @@ pub const FixturePrompt = struct {
     generated_tokens: usize = 0,
     strict_nll_mean: f64 = 0,
     strict_perplexity: f64 = 0,
+    entropy_mean: f64 = 0,
 };
 
 pub const Baseline = struct {
@@ -567,6 +592,7 @@ pub fn readBaseline(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !
             .generated_tokens = @intCast(intField(obj, "generated_tokens")),
             .strict_nll_mean = floatField(obj, "strict_nll_mean"),
             .strict_perplexity = floatField(obj, "strict_perplexity"),
+            .entropy_mean = floatField(obj, "entropy_mean"),
         });
     }
     b.prompts = try prompts.toOwnedSlice(allocator);
@@ -638,11 +664,12 @@ pub fn writeBaseline(
         try writeJsonString(w, r.id);
         try w.writeAll(", \"dir\": ");
         try writeJsonString(w, r.dir);
-        try w.print(", \"prompt_tokens\": {d}, \"generated_tokens\": {d}, \"strict_nll_mean\": {d}, \"strict_perplexity\": {d}}}", .{
+        try w.print(", \"prompt_tokens\": {d}, \"generated_tokens\": {d}, \"strict_nll_mean\": {d}, \"strict_perplexity\": {d}, \"entropy_mean\": {d}}}", .{
             r.prompt_tokens,
             r.generated_tokens,
             r.strict_nll_mean,
             r.strict_perplexity,
+            r.entropy_mean,
         });
         if (i + 1 < records.len) try w.writeAll(",");
         try w.writeAll("\n");
@@ -722,9 +749,11 @@ pub const PromptWriter = struct {
     abs_dir: []u8,
     id: []u8,
     fd: std.c.fd_t,
+    write_logits: bool = true,
     rows: usize = 0,
     vocab: usize = 0,
     nll_sum: f64 = 0,
+    entropy_sum: f64 = 0,
 
     pub fn begin(
         allocator: std.mem.Allocator,
@@ -732,6 +761,17 @@ pub const PromptWriter = struct {
         out_root: []const u8,
         index: usize,
         id: []const u8,
+    ) !PromptWriter {
+        return beginWithLogits(allocator, io, out_root, index, id, true);
+    }
+
+    pub fn beginWithLogits(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        out_root: []const u8,
+        index: usize,
+        id: []const u8,
+        write_logits: bool,
     ) !PromptWriter {
         const safe = try sanitizeDirName(allocator, id);
         defer allocator.free(safe);
@@ -742,10 +782,13 @@ pub const PromptWriter = struct {
         const own_id = try allocator.dupe(u8, id);
         errdefer allocator.free(own_id);
         try io_util.makeDirPath(io, abs_dir);
-        const logits_path = try std.fmt.allocPrintSentinel(allocator, "{s}/logits.f32", .{abs_dir}, 0);
-        defer allocator.free(logits_path);
-        const fd = std.c.open(logits_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-        if (fd < 0) return error.LogitsCreateFailed;
+        var fd: std.c.fd_t = -1;
+        if (write_logits) {
+            const logits_path = try std.fmt.allocPrintSentinel(allocator, "{s}/logits.f32", .{abs_dir}, 0);
+            defer allocator.free(logits_path);
+            fd = std.c.open(logits_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            if (fd < 0) return error.LogitsCreateFailed;
+        }
         return .{
             .allocator = allocator,
             .io = io,
@@ -753,6 +796,7 @@ pub const PromptWriter = struct {
             .abs_dir = abs_dir,
             .id = own_id,
             .fd = fd,
+            .write_logits = write_logits,
         };
     }
 
@@ -763,8 +807,12 @@ pub const PromptWriter = struct {
             return error.LogitsRowWidthChanged;
         }
         if (chosen >= row.len) return error.ChosenTokenOutOfRange;
-        try writeAllFd(self.fd, std.mem.sliceAsBytes(row));
-        self.nll_sum += rowNll(row, chosen);
+        if (self.write_logits) {
+            try writeAllFd(self.fd, std.mem.sliceAsBytes(row));
+        }
+        const st = rowNllAndEntropy(row, chosen);
+        self.nll_sum += st.nll;
+        self.entropy_sum += st.entropy;
         self.rows += 1;
     }
 
@@ -787,6 +835,7 @@ pub const PromptWriter = struct {
         try writeIdListFile(self.io, dir, "prompt_tokens.txt", prompt_ids);
         try writeIdListFile(self.io, dir, "generated_tokens.txt", generated_ids);
         const mean = if (self.rows == 0) 0 else self.nll_sum / @as(f64, @floatFromInt(self.rows));
+        const mean_ent = if (self.rows == 0) 0 else self.entropy_sum / @as(f64, @floatFromInt(self.rows));
         const id = try self.allocator.dupe(u8, self.id);
         errdefer self.allocator.free(id);
         const rel = try self.allocator.dupe(u8, self.rel_dir);
@@ -797,6 +846,7 @@ pub const PromptWriter = struct {
             .generated_tokens = generated_ids.len,
             .strict_nll_mean = mean,
             .strict_perplexity = @exp(mean),
+            .entropy_mean = mean_ent,
         };
     }
 
@@ -1613,4 +1663,39 @@ test "kld fixture: loadPrompts preserves non-empty prompt_ids from an ids-based 
     defer rb.deinit(allocator);
     try writeBaseline(allocator, io, bad_root, meta, &.{rb});
     try testing.expectError(error.EmptyFixturePrompt, loadPrompts(allocator, io, bad_root, 0));
+}
+
+test "kld_fixture: rowNllAndEntropy matches exact Shannon entropy and beginWithLogits(false) omits logits.f32" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // Uniform over 4 tokens: NLL = ln(4), H = ln(4).
+    const uni = rowNllAndEntropy(&.{ 3.0, 3.0, 3.0, 3.0 }, 2);
+    try testing.expectApproxEqAbs(@log(@as(f64, 4.0)), uni.nll, 1e-12);
+    try testing.expectApproxEqAbs(@log(@as(f64, 4.0)), uni.entropy, 1e-12);
+
+    // Non-uniform [0, -1]: p0 = 1/(1+e^-1), p1 = e^-1/(1+e^-1).
+    const z = 1.0 + @exp(@as(f64, -1.0));
+    const p0 = 1.0 / z;
+    const p1 = @exp(@as(f64, -1.0)) / z;
+    const expected_h = -(p0 * @log(p0) + p1 * @log(p1));
+    const skewed = rowNllAndEntropy(&.{ 10.0, 9.0 }, 0);
+    try testing.expectApproxEqAbs(-@log(p0), skewed.nll, 1e-12);
+    try testing.expectApproxEqAbs(expected_h, skewed.entropy, 1e-12);
+
+    // beginWithLogits(false) records exact NLL/PPL/entropy without creating logits.f32.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var pw = try PromptWriter.beginWithLogits(a, io, root, 0, "p0", false);
+    defer pw.deinit();
+    try pw.appendRow(&.{ 10.0, 9.0 }, 0);
+    const rec = try pw.finish("hi", "hi", &.{1}, &.{0});
+    defer rec.deinit(a);
+    try testing.expectApproxEqAbs(-@log(p0), rec.strict_nll_mean, 1e-12);
+    try testing.expectApproxEqAbs(expected_h, rec.entropy_mean, 1e-12);
+    const logits_path = try std.fmt.allocPrint(a, "{s}/logits.f32", .{rec.dir});
+    defer a.free(logits_path);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, logits_path, .{}));
 }

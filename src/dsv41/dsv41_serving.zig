@@ -163,10 +163,12 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
             log.err("[dsv41] {s}\n", .{why});
             return error.LoopRefused;
         }
-        const eff_depth = config.loop.spec.effectiveDepth(ex.meta.passes, ex.meta.control);
+        const eff_depth = ex.meta.effectiveDepth(config.loop.spec);
+        const eff_omega = ex.meta.effectiveCdOmega(config.loop.spec, eff_depth);
+        const eff_ref = ex.meta.effectiveCdRef(config.loop.spec);
         try dsv41_model.attachLoopWithFolded(mdl, &ex, eff_depth, loop_dir, model_dir, config.loop.spec);
-        mdl.loop.?.cd_omega = config.loop.spec.cd_omega;
-        mdl.loop.?.cd_ref = config.loop.spec.cd_ref;
+        mdl.loop.?.cd_omega = eff_omega;
+        mdl.loop.?.cd_ref = eff_ref;
         shell.config.loop.active = true;
         shell.config.loop.planned_active = true;
         shell.config.loop.probed = true;
@@ -182,8 +184,8 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         shell.config.loop.folded_dspark_block_size = mdl.loop.?.folded_dspark_block_size;
         shell.config.dsv41.?.dspark.block = mdl.cfg.dspark.block;
         shell.config.loop.delta_rms_match = ex.meta.delta_rms_match;
-        shell.config.loop.cd_omega = config.loop.spec.cd_omega;
-        shell.config.loop.cd_ref = config.loop.spec.cd_ref;
+        shell.config.loop.cd_omega = eff_omega;
+        shell.config.loop.cd_ref = eff_ref;
         shell.config.loop.exit_cos = if (mdl.loop.?.earlyExitActive()) mdl.loop.?.early_exit_cos else @import("../loop_spec.zig").default_exit_cos;
         shell.config.dsv41.?.setLoopStats(mdl.cfg.loopExtraLayers(), mdl.cfg.loopResidentBytes());
         var loop_line_buf: [256]u8 = undefined;

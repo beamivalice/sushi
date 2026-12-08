@@ -36,6 +36,14 @@ pub const folded_matrix_tails = [8][]const u8{
 /// Maximum pass count supported: every pass past the first holds a window ring per core layer.
 pub const max_depth = loop_spec.max_depth;
 pub const max_cd_omega = loop_spec.max_cd_omega;
+/// Default recurrent pass count for DeepSeek-V4.1 when `--loop` is enabled without an explicit
+/// `--loop-depth` or `model-settings.json` `loop_depth`.
+pub const default_depth: u32 = 3;
+/// Default LoopCD-Hidden extrapolation weight for DeepSeek-V4.1 when `--loop` is enabled without
+/// an explicit `--loopcd-omega` / `loop_cd_omega`. Explicit `0` disables LoopCD.
+pub const default_cd_omega: f32 = 0.15;
+/// Default LoopCD-Hidden reference pass for DeepSeek-V4.1 (`prev` = pass `T - 2`).
+pub const default_cd_ref: loop_spec.CdRef = .prev;
 pub const baked_subdir = loop_spec.baked_subdir;
 /// Internal opt-in env var for token-level adaptive early exit (`(0.0, 1.0)` active; unset, `0`, or `1` = disabled).
 pub const early_exit_cos_env = "SUSHI_LOOP_EXIT_COS";
@@ -182,6 +190,29 @@ pub const Meta = struct {
     /// The entry a pass p >= 1 runs: clamped to the last trained slot past the trained depth.
     pub fn entryOf(self: Meta, pass: usize) usize {
         return @min(pass, self.passes - 1);
+    }
+
+    /// Effective pass count for a DeepSeek-V4.1 loop export: `1` for control exports, explicit
+    /// `--loop-depth` / `loop_depth`, otherwise `min(passes, default_depth)` (`3`).
+    pub fn effectiveDepth(self: Meta, spec: LoopSpec) u32 {
+        if (self.control) return 1;
+        if (spec.depth) |d| return d;
+        return @min(self.passes, default_depth);
+    }
+
+    /// Effective LoopCD-Hidden omega: `0` when `depth_t < 2` or control export; explicit
+    /// `--loopcd-omega` / `loop_cd_omega` (`spec.cd_omega_given`) wins (including `0` to disable);
+    /// otherwise `default_cd_omega` (`0.15`).
+    pub fn effectiveCdOmega(self: Meta, spec: LoopSpec, depth_t: usize) f32 {
+        if (depth_t < 2 or self.control) return 0.0;
+        if (spec.cd_omega_given or spec.cd_omega != 0) return spec.cd_omega;
+        return default_cd_omega;
+    }
+
+    /// Effective LoopCD-Hidden reference pass: explicit `--loopcd-ref` / `loop_cd_ref` wins,
+    /// otherwise `default_cd_ref` (`.prev`).
+    pub fn effectiveCdRef(_: Meta, spec: LoopSpec) CdRef {
+        return if (spec.cd_ref_given) spec.cd_ref else default_cd_ref;
     }
 };
 

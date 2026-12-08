@@ -2716,6 +2716,30 @@ pub fn attachLoopWithFolded(
     m.loop = lp;
 }
 
+/// Reconfigures an already-attached loop adapter in place (`depth`, `cd_omega`, `cd_ref`, `early_exit_cos`)
+/// for zero-reload offline KLD sweeps. Requires all decode state to have been reset (`m.dec_state == null`
+/// and `m.plans == null`) so extra-pass rings and stock/folded layer bindings match the new arm cleanly.
+pub fn setLoopParams(m: *Model, depth: usize, cd_omega: f32, cd_ref: loop_mod.CdRef, exit_cos: f32) !void {
+    const default_exit = @import("../loop_spec.zig").default_exit_cos;
+    const lp = m.loop orelse {
+        if (depth == 1 and cd_omega == 0 and exit_cos >= default_exit) return;
+        return error.LoopMissing;
+    };
+    if (m.plans != null) return error.LoopSweepUnsupported;
+    if (depth < 1 or depth > loop_mod.max_depth or (lp.meta.control and depth > 1)) return error.LoopDepth;
+    if (m.dec_state != null) return error.LoopAttachLate;
+    restoreLoopStock(m, lp);
+    lp.depth = depth;
+    lp.cd_omega = if (depth > 1) cd_omega else 0;
+    lp.cd_ref = cd_ref;
+    lp.early_exit_cos = if (depth >= 3 and !tp.on() and std.math.isFinite(exit_cos) and exit_cos > 0.0 and exit_cos < default_exit)
+        exit_cos
+    else
+        0;
+    lp.resetEarlyExitStats();
+    m.cfg.setLoopStats(@intCast(lp.extraLayers()), lp.resident_bytes);
+}
+
 /// Each layer from `first` on runs `set[li - first]` (null: stock layer).
 pub fn setLora(m: *Model, first: usize, set: ?[]const w_mod.LayerLora, n: usize) void {
     for (first..first + n) |li| m.layers[li].lora = if (set) |s| &s[li - first] else null;
@@ -3636,7 +3660,8 @@ fn landPend(m: *const Model, mb: *Micro, pend: *?Flight, active: ?@import("../ab
 /// Runs backbone layers `[from, to)` for single-request `p`, inserting the Cooler-native loop core
 /// (`entryApply`, `swapPassRings`, core/coda LoRAs, and `loopCdHidden`) when `m.loop != null`.
 pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
-    const lp = m.loop orelse {
+    const lp_active = if (m.loop) |lp| (if (lp.depth > 1 or lp.meta.control) lp else null) else null;
+    const lp = lp_active orelse {
         var start = from;
         if (from == 0) {
             if (m.ced_split) |split| if (split <= to) {

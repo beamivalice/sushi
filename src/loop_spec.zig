@@ -490,6 +490,204 @@ pub fn cdReference(out: []f32, final: []const f32, ref: []const f32, omega: f32)
     for (out, final, ref) |*o, f, r| o.* = @floatCast((@as(f64, f) + @as(f64, omega) * (@as(f64, f) - @as(f64, r))) * scale);
 }
 
+/// One arm of an in-process zero-reload loop sweep (`sushi kld ... --loop-sweep <spec>`).
+pub const SweepArm = struct {
+    label: []u8,
+    depth: u32,
+    cd_omega: f32 = 0,
+    cd_ref: CdRef = .prev,
+    exit_cos: f32 = default_exit_cos,
+    /// Optional per-arm override of `--think` / `--no-think`; `null` inherits the command's flag.
+    think: ?bool = null,
+
+    pub fn deinit(self: SweepArm, allocator: std.mem.Allocator) void {
+        allocator.free(self.label);
+    }
+};
+
+pub const SweepList = struct {
+    allocator: std.mem.Allocator,
+    items: []SweepArm = &.{},
+
+    pub fn deinit(self: *SweepList) void {
+        for (self.items) |arm| arm.deinit(self.allocator);
+        self.allocator.free(self.items);
+        self.items = &.{};
+    }
+
+    /// Maximum pass depth across all arms (`1` if empty). Used to load the loop adapter once at the
+    /// sweep's highest depth before running every arm in-place without reloading the model.
+    pub fn maxDepth(self: *const SweepList) u32 {
+        var hi: u32 = 1;
+        for (self.items) |arm| if (arm.depth > hi) {
+            hi = arm.depth;
+        };
+        return hi;
+    }
+
+    /// True when any arm requests `depth >= 2` (so the model must load its loop adapter once upfront).
+    pub fn needsLoopAdapter(self: *const SweepList) bool {
+        return self.maxDepth() >= 2;
+    }
+};
+
+pub const SweepParseError = error{
+    EmptySweep,
+    BadSweepArm,
+    DuplicateSweepLabel,
+    SweepFileUnreadable,
+    OutOfMemory,
+};
+
+fn isValidSweepLabel(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    if (std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..")) return false;
+    for (s) |c| {
+        const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or
+            c == '_' or c == '-' or c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// Parses one arm descriptor into a `SweepArm`:
+/// - `stock` (shorthand for `depth=1, cd_omega=0`)
+/// - `[label:]d=<1..8>[:w=<0..4>][:ref=<first|prev>][:exit=<0.95..1>][:think=<0|1>]`
+///   (`depth=`, `omega=`, `cd_omega=`, `cd_ref=`, `exit_cos=` are accepted aliases).
+pub fn parseSweepArm(allocator: std.mem.Allocator, raw: []const u8) SweepParseError!SweepArm {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return error.BadSweepArm;
+    if (std.mem.eql(u8, trimmed, "stock")) {
+        return .{
+            .label = try allocator.dupe(u8, "stock"),
+            .depth = 1,
+        };
+    }
+
+    var label_opt: ?[]const u8 = null;
+    var depth_opt: ?u32 = null;
+    var cd_omega: f32 = 0;
+    var cd_omega_given = false;
+    var cd_ref: CdRef = .prev;
+    var cd_ref_given = false;
+    var exit_cos: f32 = default_exit_cos;
+    var exit_cos_given = false;
+    var think: ?bool = null;
+
+    var part_idx: usize = 0;
+    var it = std.mem.splitScalar(u8, trimmed, ':');
+    while (it.next()) |raw_part| : (part_idx += 1) {
+        const part = std.mem.trim(u8, raw_part, " \t");
+        if (part.len == 0) return error.BadSweepArm;
+        if (std.mem.indexOfScalar(u8, part, '=')) |eq| {
+            const k = part[0..eq];
+            const v = part[eq + 1 ..];
+            if (k.len == 0 or v.len == 0) return error.BadSweepArm;
+            if (std.mem.eql(u8, k, "d") or std.mem.eql(u8, k, "depth")) {
+                depth_opt = parseDepth(v) orelse return error.BadSweepArm;
+            } else if (std.mem.eql(u8, k, "w") or std.mem.eql(u8, k, "omega") or std.mem.eql(u8, k, "cd_omega")) {
+                cd_omega = parseCdOmega(v) orelse return error.BadSweepArm;
+                cd_omega_given = true;
+            } else if (std.mem.eql(u8, k, "ref") or std.mem.eql(u8, k, "cd_ref")) {
+                cd_ref = parseCdRef(v) orelse return error.BadSweepArm;
+                cd_ref_given = true;
+            } else if (std.mem.eql(u8, k, "exit") or std.mem.eql(u8, k, "exit_cos")) {
+                exit_cos = parseExitCos(v) orelse return error.BadSweepArm;
+                exit_cos_given = true;
+            } else if (std.mem.eql(u8, k, "think")) {
+                if (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") or std.mem.eql(u8, v, "on")) {
+                    think = true;
+                } else if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false") or std.mem.eql(u8, v, "off")) {
+                    think = false;
+                } else {
+                    return error.BadSweepArm;
+                }
+            } else {
+                return error.BadSweepArm;
+            }
+        } else if (part_idx == 0) {
+            if (!isValidSweepLabel(part)) return error.BadSweepArm;
+            label_opt = part;
+        } else {
+            return error.BadSweepArm;
+        }
+    }
+
+    const depth = depth_opt orelse return error.BadSweepArm;
+    if (depth == 1) {
+        if ((cd_omega_given and cd_omega > 0) or cd_ref_given) return error.BadSweepArm;
+        if (exit_cos_given and exit_cos < default_exit_cos) return error.BadSweepArm;
+    }
+    if (depth < 3 and exit_cos_given and exit_cos < default_exit_cos) return error.BadSweepArm;
+
+    const label = if (label_opt) |l|
+        try allocator.dupe(u8, l)
+    else if (depth == 1)
+        try allocator.dupe(u8, "stock")
+    else if (cd_omega == 0)
+        try std.fmt.allocPrint(allocator, "loop{d}", .{depth})
+    else if (cd_ref_given or depth >= 3)
+        try std.fmt.allocPrint(allocator, "loop{d}_w{d:.2}_{s}", .{ depth, cd_omega, @tagName(cd_ref) })
+    else
+        try std.fmt.allocPrint(allocator, "loop{d}_w{d:.2}", .{ depth, cd_omega });
+
+    return .{
+        .label = label,
+        .depth = depth,
+        .cd_omega = if (depth > 1) cd_omega else 0,
+        .cd_ref = cd_ref,
+        .exit_cos = if (depth >= 3) exit_cos else default_exit_cos,
+        .think = think,
+    };
+}
+
+/// Parses comma-, semicolon-, or newline-separated sweep arms (ignoring blank lines and `#` comments)
+/// and appends them into `out`, refusing duplicate labels.
+pub fn appendSweepText(allocator: std.mem.Allocator, text: []const u8, out: *std.ArrayList(SweepArm)) SweepParseError!void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const no_comment = if (std.mem.indexOfScalar(u8, raw_line, '#')) |hash| raw_line[0..hash] else raw_line;
+        var it = std.mem.tokenizeAny(u8, no_comment, ",;\r");
+        while (it.next()) |tok| {
+            const item = std.mem.trim(u8, tok, " \t");
+            if (item.len == 0) continue;
+            const arm = try parseSweepArm(allocator, item);
+            errdefer arm.deinit(allocator);
+            for (out.items) |existing| {
+                if (std.mem.eql(u8, existing.label, arm.label)) return error.DuplicateSweepLabel;
+            }
+            try out.append(allocator, arm);
+        }
+    }
+}
+
+/// Loads one or more `--loop-sweep` specs (inline comma-separated lists or `@<path>` files) into a `SweepList`.
+pub fn loadSweepSpecs(allocator: std.mem.Allocator, io: std.Io, specs: []const []const u8) SweepParseError!SweepList {
+    var list: std.ArrayList(SweepArm) = .empty;
+    errdefer {
+        for (list.items) |arm| arm.deinit(allocator);
+        list.deinit(allocator);
+    }
+    for (specs) |spec| {
+        const s = std.mem.trim(u8, spec, " \t\r\n");
+        if (s.len == 0) return error.BadSweepArm;
+        if (s[0] == '@') {
+            const path = s[1..];
+            if (path.len == 0) return error.BadSweepArm;
+            const body = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20)) catch return error.SweepFileUnreadable;
+            defer allocator.free(body);
+            try appendSweepText(allocator, body, &list);
+        } else {
+            try appendSweepText(allocator, s, &list);
+        }
+    }
+    if (list.items.len == 0) return error.EmptySweep;
+    return .{
+        .allocator = allocator,
+        .items = try list.toOwnedSlice(allocator),
+    };
+}
+
 /// True iff `path` is a safe relative path (no leading `/`, no empty segments, no `.` / `..`, no backslashes).
 pub fn safeRelativePath(path: []const u8) bool {
     if (path.len == 0 or path[0] == '/') return false;
@@ -1848,4 +2046,76 @@ test "loop spec: optional CatalogFile is skipped when absent, validated when pre
     // Truncated header-length optional safetensors file is refused before atomic install.
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = "tiny" });
     try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
+}
+
+test "loop_spec: parseSweepArm and loadSweepSpecs parse valid arms and refuse invalid or duplicate specs" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    {
+        var list = try loadSweepSpecs(a, io, &.{
+            "stock,loop2:d=2:w=0,loop2_cd015:d=2:w=0.15,loop3_cd015_first:d=3:w=0.15:ref=first,loop3_cd015_prev:d=3:w=0.15:ref=prev:exit=0.995:think=1",
+        });
+        defer list.deinit();
+        try testing.expectEqual(@as(usize, 5), list.items.len);
+        try testing.expectEqual(@as(u32, 3), list.maxDepth());
+        try testing.expect(list.needsLoopAdapter());
+
+        try testing.expectEqualStrings("stock", list.items[0].label);
+        try testing.expectEqual(@as(u32, 1), list.items[0].depth);
+        try testing.expectEqual(@as(f32, 0), list.items[0].cd_omega);
+
+        try testing.expectEqualStrings("loop2", list.items[1].label);
+        try testing.expectEqual(@as(u32, 2), list.items[1].depth);
+        try testing.expectEqual(@as(f32, 0), list.items[1].cd_omega);
+
+        try testing.expectEqualStrings("loop2_cd015", list.items[2].label);
+        try testing.expectEqual(@as(u32, 2), list.items[2].depth);
+        try testing.expectApproxEqAbs(@as(f32, 0.15), list.items[2].cd_omega, 1e-6);
+
+        try testing.expectEqualStrings("loop3_cd015_first", list.items[3].label);
+        try testing.expectEqual(@as(u32, 3), list.items[3].depth);
+        try testing.expectEqual(CdRef.first, list.items[3].cd_ref);
+        try testing.expectEqual(default_exit_cos, list.items[3].exit_cos);
+
+        try testing.expectEqualStrings("loop3_cd015_prev", list.items[4].label);
+        try testing.expectEqual(@as(u32, 3), list.items[4].depth);
+        try testing.expectEqual(CdRef.prev, list.items[4].cd_ref);
+        try testing.expectApproxEqAbs(@as(f32, 0.995), list.items[4].exit_cos, 1e-6);
+        try testing.expectEqual(@as(?bool, true), list.items[4].think);
+    }
+
+    // File-backed `@path` sweep with comments and auto-generated labels.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "sweep.txt",
+            .data =
+            \\# LoopCD ablation
+            \\stock
+            \\d=2
+            \\d=3:w=0.10:ref=first
+            \\
+            ,
+        });
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+        const at_path = try std.fmt.allocPrint(a, "@{s}/sweep.txt", .{root});
+        defer a.free(at_path);
+        var list = try loadSweepSpecs(a, io, &.{at_path});
+        defer list.deinit();
+        try testing.expectEqual(@as(usize, 3), list.items.len);
+        try testing.expectEqualStrings("stock", list.items[0].label);
+        try testing.expectEqualStrings("loop2", list.items[1].label);
+        try testing.expectEqualStrings("loop3_w0.10_first", list.items[2].label);
+    }
+
+    // Refusals: empty, duplicate label, d=1 with omega>0, d=2 with exit<1, traversal label, missing file.
+    try testing.expectError(error.EmptySweep, loadSweepSpecs(a, io, &.{"# only comment"}));
+    try testing.expectError(error.DuplicateSweepLabel, loadSweepSpecs(a, io, &.{"stock,stock"}));
+    try testing.expectError(error.BadSweepArm, loadSweepSpecs(a, io, &.{"bad:d=1:w=0.1"}));
+    try testing.expectError(error.BadSweepArm, loadSweepSpecs(a, io, &.{"bad:d=2:exit=0.98"}));
+    try testing.expectError(error.BadSweepArm, loadSweepSpecs(a, io, &.{"../evil:d=2"}));
+    try testing.expectError(error.SweepFileUnreadable, loadSweepSpecs(a, io, &.{"@/nonexistent/sweep.txt"}));
 }

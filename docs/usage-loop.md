@@ -44,8 +44,8 @@ Open the Sushi Web UI (`http://127.0.0.1:12345`), go to **Models** (`⌘3`), and
 The controls map directly to `model-settings.json` and CLI flags:
 
 - **Enable looped reasoning (`loop`):** `Default (Off)`, `On`, or `Off`. Turning it on auto-discovers `<model-dir>/loop/` at the next load.
-- **Pass depth (`loop_depth`):** `1` to `8`. Leave blank to use the architecture default (`2` on Qwen4 / Qwen3.8-Flash-Next; trained depth `3` on DeepSeek-V4.1).
-- **LoopCD ω (`loop_cd_omega`):** `0` to `4` (step `0.05`, default `0.25` on Qwen4 / Qwen3.8-Flash-Next, `0` = off on DeepSeek-V4.1). Applies **LoopCD-Hidden** contrastive extrapolation on thinking-enabled requests (`enable_thinking`) by amplifying the residual delta between the final pass and the reference pass at the final pass's RMS. Pass `--loopcd-omega 0` (or save `0`) to disable LoopCD explicitly.
+- **Pass depth (`loop_depth`):** `1` to `8`. Leave blank to use the architecture default (`2` on Qwen4 / Qwen3.8-Flash-Next; `3` on DeepSeek-V4.1).
+- **LoopCD ω (`loop_cd_omega`):** `0` to `4` (step `0.05`, default `0.25` on Qwen4 / Qwen3.8-Flash-Next, `0.15` on DeepSeek-V4.1). Applies **LoopCD-Hidden** contrastive extrapolation on thinking-enabled requests (`enable_thinking`) by amplifying the residual delta between the final pass and the reference pass at the final pass's RMS. Pass `--loopcd-omega 0` (or save `0`) to disable LoopCD explicitly.
 - **Reference pass (`loop_cd_ref`):** `Previous pass (prev)` (pass `T - 2`, default) or `First pass (first)` (pass `0`).
 - **Adaptive early exit (%) (`loop_exit_cos`, DeepSeek-V4.1 only):** displayed as `95.0%` to `100.0%` (step `0.1%`, default `100%` = off; stored as `0.95` to `1.0` in `model-settings.json` with step `0.001`). Skips pass 3 on easy tokens once pass 2 already agrees with pass 1 (`depth >= 3`), while still giving harder tokens the full 3 passes and keeping extra-pass KV rings synchronized. Recommended starting value: `98.0%` (`0.98`); `99.9%` (`0.999`) is strictest and `95.0%` (`0.95`) is fastest.
 
@@ -66,13 +66,13 @@ sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw \
 sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw \
   --loop --loop-depth 3 --loopcd-omega 0.15 --loopcd-ref first
 
-# DeepSeek-V4.1-Flash: baked loop/ at trained depth (T = 3)
+# DeepSeek-V4.1-Flash: bare --loop defaults to depth 3, LoopCD omega 0.15, ref prev
 sushi serve --model ~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw \
   --loop
 
-# DeepSeek-V4.1-Flash: T = 2 with LoopCD-Hidden (recommended balance of speed + reasoning)
+# DeepSeek-V4.1-Flash: T = 2 with LoopCD-Hidden (fastest looped trade-off)
 sushi serve --model ~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw \
-  --loop --loop-depth 2 --loopcd-omega 0.3 --loopcd-ref prev
+  --loop --loop-depth 2 --loopcd-omega 0.20 --loopcd-ref prev
 
 # Qwen3.8-Flash-Next: bare --loop defaults to depth 2, LoopCD omega 0.25
 sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw \
@@ -91,8 +91,8 @@ sushi serve --model <pack> --no-loop
 |---|---|---|
 | `--loop [<dir\|off>]` | off | Enable looped decoding using baked `<model-dir>/loop/` (when bare) or explicit `<dir>`; `--loop off` disables looping and overrides `model-settings.json` |
 | `--no-loop` | off | Disable looped decoding and override any per-model `loop: true` in `model-settings.json` |
-| `--loop-depth <1..8>` | `2` (Qwen4) / trained passes (DeepSeek-V4.1) | Recurrent pass count (`>= 2` requests baked `loop/` even without bare `--loop`, unless `--no-loop` / `--loop off` is set) |
-| `--loopcd-omega <0..4>` | `0.25` (Qwen4) / `0` (DeepSeek-V4.1) | LoopCD-Hidden extrapolation weight applied to thinking-enabled requests (`enable_thinking`); `0` disables LoopCD |
+| `--loop-depth <1..8>` | `2` (Qwen4) / `3` (DeepSeek-V4.1) | Recurrent pass count (`>= 2` requests baked `loop/` even without bare `--loop`, unless `--no-loop` / `--loop off` is set) |
+| `--loopcd-omega <0..4>` | `0.25` (Qwen4) / `0.15` (DeepSeek-V4.1) | LoopCD-Hidden extrapolation weight applied to thinking-enabled requests (`enable_thinking`); `0` disables LoopCD |
 | `--loopcd-ref <prev\|first>` | `prev` | Earlier pass used as the LoopCD-Hidden reference (`prev` = pass `T - 2`, `first` = pass `0`) |
 | `--loop-exit-cos <0.95..1>` | `1` (off) | DeepSeek-V4.1 at `depth >= 3`: token-level adaptive early-exit cosine threshold in `0.001` steps (`0.999` strictest, `0.98` balanced, `0.95` fastest; `1` = off; shown as `95.0%–100.0%` in the Web UI) |
 

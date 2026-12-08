@@ -110,6 +110,50 @@ pub fn beforeLoad(_: *model.ModelConfig, opts: kld.Options) !void {
     if (try @import("../tensor/matmul.zig").rereadTf32()) return error.Dsv41KldTf32AlreadyRead;
 }
 
+/// Switches loop parameters (`depth`, `cd_omega`, `cd_ref`, `exit_cos`) in place on an already-loaded
+/// DeepSeek-V4.1 model so `sushi kld --loop-sweep` chains arms without unloading/reloading weights.
+pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *model.ModelConfig, arm: @import("../loop_spec.zig").SweepArm) !void {
+    const loop_spec = @import("../loop_spec.zig");
+    const dsv41_loop = @import("dsv41_loop.zig");
+    try xfm.resetCache();
+    const m = dsv41_state.modelOf(xfm) orelse return error.Dsv41NoModel;
+    try dsv.setLoopParams(m, arm.depth, arm.cd_omega, arm.cd_ref, arm.exit_cos);
+    if (xfm.expert_stream) |engine| {
+        if (m.loop) |lp| {
+            if (lp.depth > 1) {
+                const n_visits = dsv41_loop.visits(lp.meta, m.cfg.layers, lp.depth);
+                const sched = try allocator.alloc(u16, n_visits);
+                defer allocator.free(sched);
+                for (sched, 0..) |*dst, v| dst.* = @intCast(dsv41_loop.visitLayer(lp.meta, lp.depth, v));
+                try engine.setVisitSchedule(sched);
+            } else {
+                try engine.setVisitSchedule(null);
+            }
+        } else {
+            try engine.setVisitSchedule(null);
+        }
+    }
+    if (m.loop) |lp| {
+        const active = lp.depth > 1 or lp.meta.control;
+        xfm.config.loop.active = active;
+        xfm.config.loop.depth = @intCast(lp.depth);
+        xfm.config.loop.cd_omega = lp.cd_omega;
+        xfm.config.loop.cd_ref = lp.cd_ref;
+        xfm.config.loop.exit_cos = if (lp.earlyExitActive()) lp.early_exit_cos else loop_spec.default_exit_cos;
+        if (xfm.config.dsv41) |*c| c.setLoopStats(m.cfg.loopExtraLayers(), m.cfg.loopResidentBytes());
+    } else {
+        xfm.config.loop.active = false;
+        xfm.config.loop.depth = 1;
+        xfm.config.loop.cd_omega = 0;
+        xfm.config.loop.cd_ref = .prev;
+        xfm.config.loop.exit_cos = loop_spec.default_exit_cos;
+    }
+    config.loop = xfm.config.loop;
+    if (config.dsv41) |*c| if (xfm.config.dsv41) |xc| {
+        c.setLoopStats(xc.loopExtraLayers(), xc.loopResidentBytes());
+    };
+}
+
 pub fn accepts(cfg: *const model.ModelConfig, opts: kld.Options) !bool {
     if (!arch_config.isOf(cfg, "dsv41") or opts.command != .capture or !opts.layer_major) return false;
     if (opts.kv_quant_config.isQuant()) return error.Dsv41KvQuantUnsupported;

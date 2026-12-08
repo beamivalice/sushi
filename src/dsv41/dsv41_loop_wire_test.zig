@@ -361,6 +361,8 @@ const TinyServed = struct {
         cfg.expert_source_dir = try gpa.dupe(u8, dir);
         cfg.test_skip_warm = true;
         cfg.loop.spec = loop_spec;
+        // Explicit test LoopSpec literals omit cd_omega_given when testing cd_omega == 0.
+        if (!cfg.loop.spec.cd_omega_given and cfg.loop.spec.cd_omega == 0) cfg.loop.spec.cd_omega_given = true;
         cooler_side.forTest(&cfg, on_engine);
 
         var weights = try model_weights.loadWeightsForConfig(io, gpa, dir, &cfg, false);

@@ -34,6 +34,34 @@ pub fn afterLoad(xfm: *trunk_mod.Trunk, config: model.ModelConfig, kv: trunk_mod
     qwen4_hc.compileQwen4Hc(xfm);
 }
 
+/// Switches loop parameters (`depth`, `cd_omega`, `cd_ref`) in place on an already-loaded Qwen4 model
+/// so `sushi kld --loop-sweep` chains arms without unloading/reloading weights.
+pub fn setLoopArm(_: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *model.ModelConfig, arm: @import("../loop_spec.zig").SweepArm) !void {
+    const loop_spec = @import("../loop_spec.zig");
+    if (arm.exit_cos < loop_spec.default_exit_cos) return error.LaunchFlagUnsupported;
+    if (arm.depth < 1 or arm.depth > loop_spec.max_depth) return error.LoopDepth;
+    try xfm.resetCache();
+    const lp = xfm.arch_state.qwen4.loop orelse {
+        if (arm.depth == 1 and arm.cd_omega == 0) {
+            xfm.config.loop.active = false;
+            xfm.config.loop.depth = 1;
+            xfm.config.loop.cd_omega = 0;
+            xfm.config.loop.cd_ref = .prev;
+            config.loop = xfm.config.loop;
+            return;
+        }
+        return error.LoopMissing;
+    };
+    lp.depth = arm.depth;
+    lp.cd_omega = if (arm.depth >= 2) arm.cd_omega else 0;
+    lp.cd_ref = arm.cd_ref;
+    xfm.config.loop.active = lp.isActive();
+    xfm.config.loop.depth = lp.depth;
+    xfm.config.loop.cd_omega = lp.cd_omega;
+    xfm.config.loop.cd_ref = lp.cd_ref;
+    config.loop = xfm.config.loop;
+}
+
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 test "a hidden-capture row is the hidden size times every hyper-connection stream" {
