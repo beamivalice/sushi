@@ -2776,7 +2776,7 @@ test "dsv41 serving: warmJoinedEngramEarly gates on pool/cache and warms RowCach
     const w_bytes: usize = @intCast(geom.rows[0] * head_dim);
     const s_bytes: usize = @intCast(geom.rows[0] * sdim);
     var hdr_buf: [512]u8 = undefined;
-    const hdr = try std.fmt.bufPrint(&hdr_buf, "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"layers.1.engram.embed.scale\":{{\"dtype\":\"U8\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{
+    const hdr = try std.fmt.bufPrint(&hdr_buf, "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"layers.1.engram.embed.scale\":{{\"dtype\":\"F8_E8M0\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{
         geom.rows[0], head_dim, w_bytes, geom.rows[0], sdim, w_bytes, w_bytes + s_bytes,
     });
     const raw_file = try t.allocator.alloc(u8, 8 + hdr.len + w_bytes + s_bytes);
