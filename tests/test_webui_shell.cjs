@@ -21,15 +21,17 @@ const html = assembleWebuiHtml();
 const ORIGIN = 'http://sushi.test';
 const PHONE = { width: 390, height: 844 };
 
-function makeServer({ metrics = 200, loaded = true, down = false, apiKey = null } = {}) {
+function makeServer({ metrics = 200, loaded = true, down = false, apiKey = null, adminKey = null } = {}) {
   const calls = [];
   const state = { loaded };
+  const adminPaths = new Set(['/v1/settings', '/v1/prefix-cache', '/v1/downloads', '/v1/load-model', '/metrics/enable']);
   const json = (body, status = 200) => ({ status, contentType: 'application/json', body: JSON.stringify(body) });
   async function handle(route) {
     const request = route.request(), url = new URL(request.url()), p = url.pathname;
     if (/^\/(chat|dashboard|models|settings|downloads|board)?$/.test(p)) return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
     calls.push({ path: p, method: request.method() });
-    if (apiKey && request.headers().authorization !== `Bearer ${apiKey}`) return route.fulfill(json({ error: { message: 'bad key' } }, 401));
+    if (adminKey && adminPaths.has(p) && request.headers().authorization !== `Bearer ${adminKey}`) return route.fulfill(json({ error: { message: 'bad admin key' } }, 401));
+    if (apiKey && request.headers().authorization !== `Bearer ${apiKey}` && (!adminKey || request.headers().authorization !== `Bearer ${adminKey}`)) return route.fulfill(json({ error: { message: 'bad key' } }, 401));
     if (down) return route.abort();
     switch (p) {
       case '/v1/models': if (state.modelsReply) return route.fulfill(state.modelsReply); return route.fulfill(json({ data: [{ id: 'Chat-A', state: state.loaded ? 'ready' : 'unloaded', loaded: state.loaded, capabilities: ['chat'], context_length: 8192, bytes_on_disk: 2 ** 30, input_modalities: ['text'] }] }));
@@ -1226,6 +1228,37 @@ async function main() {
       await page.waitForFunction(() => document.getElementById('modelSelect').options.length === 1);
       await page.waitForFunction(() => document.activeElement.id === 'promptInput', null, { timeout: 3000 });
       assert.equal(await page.evaluate(() => document.getElementById('appShell').inert), false, 'the page works again after unlocking');
+      await context.close();
+    }
+
+    {
+      // With --admin-key only, Chat stays keyless (even after the 3s background /v1/downloads probe gets 401),
+      // while opening Settings prompts the overlay and keyless /v1/models 200 polls do not dismiss it.
+      const srv = makeServer({ adminKey: 'adm-sekret' });
+      const { page, context } = await open(browser, srv, '/chat', { clock: true });
+      await page.waitForFunction(() => document.getElementById('modelSelect').options.length === 1);
+      const bgDone = page.waitForResponse((r) => new URL(r.url()).pathname === '/v1/downloads' && r.status() === 401);
+      await page.clock.runFor(4000);
+      await bgDone;
+      assert.equal(await page.evaluate(() => document.getElementById('keyOverlay').hidden), true, 'keyless Chat is not blocked by background /v1/downloads 401');
+
+      await page.click('#navSettings');
+      await page.waitForSelector('#keyOverlay:not([hidden])');
+      // Keyless /v1/models 200 poll must NOT close the overlay opened by admin /v1/settings 401.
+      const modelsPoll = page.waitForResponse((r) => new URL(r.url()).pathname === '/v1/models' && r.status() === 200);
+      await page.clock.runFor(31000);
+      await modelsPoll;
+      assert.equal(await page.evaluate(() => document.getElementById('keyOverlay').hidden), false, 'keyless /v1/models 200 does not dismiss admin key overlay');
+
+      await page.fill('#keyInput', 'wrong');
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('#keyOverlay:not([hidden])');
+      assert.match(await page.textContent('#keyError'), /not accepted/);
+
+      await page.fill('#keyInput', 'adm-sekret');
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('#keyOverlay', { state: 'hidden' });
+      assert.equal(await page.evaluate(() => document.getElementById('appShell').inert), false, 'Settings unlocks with the admin key');
       await context.close();
     }
 

@@ -959,9 +959,100 @@ fn isIpv6WildcardHost(host: []const u8) bool {
     return std.mem.eql(u8, host, "::") or std.mem.eql(u8, host, "[::]");
 }
 
+/// Strict decimal port parser (`1..65535`, no leading zero, no sign/underscores).
+fn parseStrictPort(s: []const u8) ?u16 {
+    if (s.len == 0 or s.len > 5 or s[0] == '0') return null;
+    for (s) |c| if (!std.ascii.isDigit(c)) return null;
+    const p = std.fmt.parseInt(u16, s, 10) catch return null;
+    return if (p == 0) null else p;
+}
+
+const LoopbackHost = enum { ipv4, localhost, ipv6 };
+const LoopbackAuthority = struct { host: LoopbackHost, port: u16 };
+
+/// Parses `127.0.0.1[:port]`, `localhost[:port]` (ASCII case-insensitive), or `[::1][:port]`.
+/// Omitted port defaults to HTTP port 80; any trailing junk or invalid port returns null.
+fn parseLoopbackAuthority(raw: []const u8) ?LoopbackAuthority {
+    const parsed: struct { host: LoopbackHost, rest: []const u8 } = if (std.mem.startsWith(u8, raw, "[::1]"))
+        .{ .host = .ipv6, .rest = raw["[::1]".len..] }
+    else if (std.mem.startsWith(u8, raw, "127.0.0.1"))
+        .{ .host = .ipv4, .rest = raw["127.0.0.1".len..] }
+    else if (raw.len >= "localhost".len and std.ascii.eqlIgnoreCase(raw[0.."localhost".len], "localhost"))
+        .{ .host = .localhost, .rest = raw["localhost".len..] }
+    else
+        return null;
+    if (parsed.rest.len == 0) return .{ .host = parsed.host, .port = 80 };
+    if (parsed.rest[0] != ':') return null;
+    const port = parseStrictPort(parsed.rest[1..]) orelse return null;
+    return .{ .host = parsed.host, .port = port };
+}
+
+/// True when `origin` is `http://<loopback>[:<p>]` and the single `Host` header names that exact
+/// same loopback host and port (handling implicit `:80`). Allows SSH local port forwards such as
+/// `ssh -L 12355:127.0.0.1:12345` while still refusing cross-port local CSRF (`Origin` port !=
+/// `Host` port) and host mismatches.
+fn loopbackForwardedOriginMatches(origin: []const u8, headers: []const u8) bool {
+    if (!std.mem.startsWith(u8, origin, "http://")) return false;
+    const origin_auth = parseLoopbackAuthority(origin["http://".len..]) orelse return false;
+    var host_it = http_head.fields(headers, "host");
+    const host_hdr = std.mem.trim(u8, host_it.next() orelse return false, " \t");
+    if (host_it.next() != null) return false;
+    const host_auth = parseLoopbackAuthority(host_hdr) orelse return false;
+    return origin_auth.host == host_auth.host and origin_auth.port == host_auth.port;
+}
+
+const HostNamePort = struct { name: []const u8, port: ?u16 };
+
+/// Parses a single non-bracketed `Host` header into its hostname and optional explicit port.
+fn hostHeaderNamePort(headers: []const u8) ?HostNamePort {
+    var it = http_head.fields(headers, "host");
+    const raw = std.mem.trim(u8, it.next() orelse return null, " \t");
+    if (it.next() != null) return null;
+    if (raw.len == 0 or raw[0] == '[') return null;
+    if (std.mem.indexOfScalar(u8, raw, ':')) |colon| {
+        const name = raw[0..colon];
+        if (name.len == 0) return null;
+        const port = parseStrictPort(raw[colon + 1 ..]) orelse return null;
+        return .{ .name = name, .port = port };
+    }
+    return .{ .name = raw, .port = null };
+}
+
+/// True when `origin` is `http://<expected_host>:<port>` (or `http://<expected_host>` when
+/// `port == 80`), matching the hostname ASCII case-insensitively.
+fn originMatchesHostCaseInsensitive(origin: []const u8, expected_host: []const u8, port: u16) bool {
+    if (!std.mem.startsWith(u8, origin, "http://")) return false;
+    const rest = origin["http://".len..];
+    if (rest.len < expected_host.len) return false;
+    if (!std.ascii.eqlIgnoreCase(rest[0..expected_host.len], expected_host)) return false;
+    const tail = rest[expected_host.len..];
+    if (tail.len == 0) return port == 80;
+    if (tail[0] != ':') return false;
+    const parsed_port = parseStrictPort(tail[1..]) orelse return false;
+    return parsed_port == port;
+}
+
 /// Model load/unload/rescan and the Responses WebSocket change server state, so a request that carries an
 /// Origin (a browser) must come from this server's own page; clients that send none (curl, SDKs) pass.
 pub fn crossOriginRefused(method: []const u8, path: []const u8, headers: []const u8, host: []const u8, port: u16) bool {
+    return crossOriginRefusedForPeer(method, path, headers, host, port, false, null);
+}
+
+/// Cross-origin guard with TCP peer locality and this machine's own `.local` mDNS hostname:
+/// - Loopback peers (including `ssh -L <local>:127.0.0.1:<listen>`) are allowed when `Origin` is
+///   `http://<loopback>[:<p>]` and `Host` names that exact same loopback host and port.
+/// - On a wildcard bind (`0.0.0.0`, `::`, `[::]`), `Host` naming this machine's own `<hostname>.local`
+///   (case-insensitive, port omitted or equal to `port`) matches `Origin` against that exact `.local`
+///   name and `port`. Arbitrary DNS names and other `.local` hosts remain refused (DNS rebinding guard).
+pub fn crossOriginRefusedForPeer(
+    method: []const u8,
+    path: []const u8,
+    headers: []const u8,
+    host: []const u8,
+    port: u16,
+    peer_is_loopback: bool,
+    own_local_host: ?[]const u8,
+) bool {
     const guarded = switch (http_routes.crossOriginGuard(path)) {
         .none => false,
         .always => true,
@@ -969,11 +1060,21 @@ pub fn crossOriginRefused(method: []const u8, path: []const u8, headers: []const
     };
     if (!guarded) return false;
     const origin = http_head.value(headers, "origin") orelse return false;
+    if (peer_is_loopback and loopbackForwardedOriginMatches(origin, headers)) return false;
     // A wildcard bind (`0.0.0.0`, `::`, `[::]`) has no host of its own: a page opened at any IP address the
-    // server answers on is its own page, so match the Origin against the Host the client reached. Only an IP
-    // literal counts: a DNS name can be rebound to this Mac and would then send itself as both Origin and Host.
+    // server answers on, or at this machine's own `.local` mDNS hostname, is its own page. Arbitrary DNS
+    // names remain refused because an external domain can be rebound to this Mac.
     if (isWildcardHost(host)) {
         if (hostHeaderIp(headers)) |ip| return !update_mod.originMatches(origin, ip, port);
+        if (own_local_host) |own| {
+            if (own.len > ".local".len and std.ascii.endsWithIgnoreCase(own, ".local")) {
+                if (hostHeaderNamePort(headers)) |hp| {
+                    if (std.ascii.eqlIgnoreCase(hp.name, own) and (hp.port == null or hp.port.? == port)) {
+                        return !originMatchesHostCaseInsensitive(origin, own, port);
+                    }
+                }
+            }
+        }
         if (update_mod.originMatches(origin, "127.0.0.1", port)) return false;
         if (isIpv6WildcardHost(host) and update_mod.originMatches(origin, "[::1]", port)) return false;
         return true;
@@ -1576,32 +1677,71 @@ fn basicAuthMatches(enc: []const u8, key: []const u8) bool {
     return constTimeEql(pass, key);
 }
 
+/// True if the request carries `expected` in any supported credential slot (constant-time compare):
+/// `Authorization: Bearer <key>`, HTTP Basic (key as the password), `x-api-key: <key>` (Anthropic),
+/// `x-goog-api-key: <key>` (Gemini), and `?api_key=` / `?key=`.
+pub fn keyMatches(expected: []const u8, raw_headers: []const u8, raw_path: []const u8) bool {
+    if (http_head.value(raw_headers, "authorization")) |auth| {
+        if (std.ascii.startsWithIgnoreCase(auth, "Bearer ")) {
+            if (constTimeEql(std.mem.trim(u8, auth["Bearer ".len..], " \t"), expected)) return true;
+        } else if (std.ascii.startsWithIgnoreCase(auth, "Basic ")) {
+            if (basicAuthMatches(std.mem.trim(u8, auth["Basic ".len..], " \t"), expected)) return true;
+        }
+    }
+    if (http_head.value(raw_headers, "x-api-key")) |xk| {
+        if (constTimeEql(xk, expected)) return true;
+    }
+    if (http_head.value(raw_headers, "x-goog-api-key")) |gk| {
+        if (constTimeEql(gk, expected)) return true;
+    }
+    if (queryParamValue(raw_path, "api_key")) |q| {
+        if (constTimeEql(q, expected)) return true;
+    }
+    if (queryParamValue(raw_path, "key")) |q| {
+        if (constTimeEql(q, expected)) return true;
+    }
+    return false;
+}
+
 /// True if the request is authorized for the configured `g_api_key` (or no key
 /// is set). Accepts, in order: `Authorization: Bearer <key>`, HTTP Basic (key as
 /// the password), `x-api-key: <key>` (Anthropic), `x-goog-api-key: <key>` (Gemini),
 /// and `?api_key=` / `?key=`.
 pub fn apiKeyAuthorized(raw_headers: []const u8, raw_path: []const u8) bool {
     const key = server_state.g_api_key orelse return true;
-    if (http_head.value(raw_headers, "authorization")) |auth| {
-        if (std.ascii.startsWithIgnoreCase(auth, "Bearer ")) {
-            if (constTimeEql(std.mem.trim(u8, auth["Bearer ".len..], " \t"), key)) return true;
-        } else if (std.ascii.startsWithIgnoreCase(auth, "Basic ")) {
-            if (basicAuthMatches(std.mem.trim(u8, auth["Basic ".len..], " \t"), key)) return true;
-        }
+    return keyMatches(key, raw_headers, raw_path);
+}
+
+/// Pure request-level authorization decision across `--api-key`, `--admin-key`, `--api-key-strict`,
+/// peer locality, route exemption, and admin-route classification:
+/// - Exempt GET/HEAD routes with no body (`/health`, Web UI HTML pages) stay open.
+/// - Loopback peers are exempt unless `strict` (`--api-key-strict`) is set.
+/// - Admin routes require `admin_key` when set, else `api_key` when set, else open.
+/// - Non-admin (inference/read-only) routes require `api_key` (or `admin_key`) when `api_key` is
+///   set, and stay open when only `admin_key` is set (keyless LAN inference).
+pub fn requestAuthorized(
+    api_key: ?[]const u8,
+    admin_key: ?[]const u8,
+    strict: bool,
+    peer_loopback: bool,
+    exempt_get_no_body: bool,
+    is_admin: bool,
+    raw_headers: []const u8,
+    raw_path: []const u8,
+) bool {
+    if (exempt_get_no_body) return true;
+    if (peer_loopback and !strict) return true;
+    if (is_admin) {
+        if (admin_key) |ak| return keyMatches(ak, raw_headers, raw_path);
+        if (api_key) |k| return keyMatches(k, raw_headers, raw_path);
+        return true;
     }
-    if (http_head.value(raw_headers, "x-api-key")) |xk| {
-        if (constTimeEql(xk, key)) return true;
+    if (api_key) |k| {
+        if (keyMatches(k, raw_headers, raw_path)) return true;
+        if (admin_key) |ak| return keyMatches(ak, raw_headers, raw_path);
+        return false;
     }
-    if (http_head.value(raw_headers, "x-goog-api-key")) |gk| {
-        if (constTimeEql(gk, key)) return true;
-    }
-    if (queryParamValue(raw_path, "api_key")) |q| {
-        if (constTimeEql(q, key)) return true;
-    }
-    if (queryParamValue(raw_path, "key")) |q| {
-        if (constTimeEql(q, key)) return true;
-    }
-    return false;
+    return true;
 }
 
 /// A 401 with a Basic-auth challenge, so browsers prompt for the key on the index and metrics pages; API clients
@@ -1645,6 +1785,37 @@ test "apiKeyAuthorized accepts Bearer, x-api-key, Basic, and query param" {
     // No key configured ⇒ always authorized (open mode)
     server_state.g_api_key = null;
     try std.testing.expect(apiKeyAuthorized("", "/v1/chat/completions"));
+}
+
+test "requestAuthorized: --admin-key gates admin routes while keeping LAN inference keyless" {
+    const t = std.testing;
+    // 1. --admin-key only (no --api-key): inference open, admin gated on non-loopback.
+    try t.expect(requestAuthorized(null, "adm-secret", false, false, false, false, "", "/v1/chat/completions"));
+    try t.expect(requestAuthorized(null, "adm-secret", false, false, false, false, "", "/v1/models"));
+    try t.expect(requestAuthorized(null, "adm-secret", false, false, false, false, "", "/props"));
+    try t.expect(!requestAuthorized(null, "adm-secret", false, false, false, true, "", "/v1/settings"));
+    try t.expect(!requestAuthorized(null, "adm-secret", false, false, false, true, "Authorization: Bearer wrong\r\n", "/v1/downloads"));
+    try t.expect(requestAuthorized(null, "adm-secret", false, false, false, true, "Authorization: Bearer adm-secret\r\n", "/v1/downloads"));
+    try t.expect(requestAuthorized(null, "adm-secret", false, false, false, true, "x-api-key: adm-secret\r\n", "/v1/models/loop/download"));
+    try t.expect(requestAuthorized(null, "adm-secret", false, false, false, true, "", "/v1/settings?api_key=adm-secret"));
+    // Loopback exempt unless --api-key-strict is set.
+    try t.expect(requestAuthorized(null, "adm-secret", false, true, false, true, "", "/v1/settings"));
+    try t.expect(!requestAuthorized(null, "adm-secret", true, true, false, true, "", "/v1/settings"));
+    try t.expect(requestAuthorized(null, "adm-secret", true, true, false, true, "Authorization: Bearer adm-secret\r\n", "/v1/settings"));
+    // Under --api-key-strict with --admin-key only, inference still stays keyless.
+    try t.expect(requestAuthorized(null, "adm-secret", true, true, false, false, "", "/v1/chat/completions"));
+
+    // 2. Both --api-key and --admin-key: inference accepts either; admin requires --admin-key only.
+    try t.expect(!requestAuthorized("inf-key", "adm-key", false, false, false, false, "", "/v1/chat/completions"));
+    try t.expect(requestAuthorized("inf-key", "adm-key", false, false, false, false, "Authorization: Bearer inf-key\r\n", "/v1/chat/completions"));
+    try t.expect(requestAuthorized("inf-key", "adm-key", false, false, false, false, "Authorization: Bearer adm-key\r\n", "/v1/chat/completions"));
+    try t.expect(!requestAuthorized("inf-key", "adm-key", false, false, false, true, "", "/v1/load-model"));
+    try t.expect(!requestAuthorized("inf-key", "adm-key", false, false, false, true, "Authorization: Bearer inf-key\r\n", "/v1/load-model"));
+    try t.expect(requestAuthorized("inf-key", "adm-key", false, false, false, true, "Authorization: Bearer adm-key\r\n", "/v1/load-model"));
+
+    // 3. Exempt GET/HEAD with no body stays open regardless of keys or strictness.
+    try t.expect(requestAuthorized("inf-key", "adm-key", true, false, true, false, "", "/health"));
+    try t.expect(requestAuthorized("inf-key", "adm-key", true, false, true, false, "", "/settings"));
 }
 
 test "routeExists answers endpoint existence without consulting the model" {
@@ -2403,6 +2574,81 @@ test "cross-origin policy: a foreign Origin is refused on the state-changing rou
         .{ .method = "POST", .path = "/v1/chat/completions", .headers = "Origin: http://evil.test\r\n", .refused = false },
         .{ .method = "GET", .path = "/v1/responses", .headers = "Origin: http://evil.test\r\n", .refused = false },
     }) |c| try t.expectEqual(c.refused, crossOriginRefused(c.method, c.path, c.headers, c.host, 12345));
+}
+
+test "cross-origin policy: SSH loopback port-forward allows exact Origin == http://Host and refuses cross-port CSRF" {
+    const t = std.testing;
+    const Case = struct {
+        headers: []const u8,
+        host: []const u8 = "127.0.0.1",
+        peer_loopback: bool = true,
+        refused: bool,
+    };
+    for ([_]Case{
+        // SSH local port forwards (`ssh -L 12355:127.0.0.1:12345`): exact Host + Origin loopback match allowed.
+        .{ .headers = "Host: 127.0.0.1:12355\r\nOrigin: http://127.0.0.1:12355\r\n", .refused = false },
+        .{ .headers = "Host: localhost:12355\r\nOrigin: http://localhost:12355\r\n", .refused = false },
+        .{ .headers = "Host: LOCALHOST:12355\r\nOrigin: http://localhost:12355\r\n", .refused = false },
+        .{ .headers = "Host: [::1]:12355\r\nOrigin: http://[::1]:12355\r\n", .refused = false },
+        // Implicit HTTP :80 port matching.
+        .{ .headers = "Host: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\n", .refused = false },
+        .{ .headers = "Host: 127.0.0.1:80\r\nOrigin: http://127.0.0.1\r\n", .refused = false },
+        .{ .headers = "Host: localhost\r\nOrigin: http://localhost\r\n", .refused = false },
+        .{ .headers = "Host: [::1]\r\nOrigin: http://[::1]\r\n", .refused = false },
+        // Also works when the server itself bound wildcard `0.0.0.0`.
+        .{ .headers = "Host: 127.0.0.1:12355\r\nOrigin: http://127.0.0.1:12355\r\n", .host = "0.0.0.0", .refused = false },
+        // Security invariant: cross-port local CSRF MUST be refused.
+        .{ .headers = "Host: 127.0.0.1:12345\r\nOrigin: http://127.0.0.1:12355\r\n", .refused = true },
+        .{ .headers = "Host: 127.0.0.1:12345\r\nOrigin: http://localhost:12355\r\n", .refused = true },
+        .{ .headers = "Host: 127.0.0.1:12355\r\nOrigin: http://localhost:12355\r\n", .refused = true },
+        .{ .headers = "Host: 127.0.0.1:12355\r\nOrigin: https://127.0.0.1:12355\r\n", .refused = true },
+        .{ .headers = "Host: 127.0.0.1:12355\r\nOrigin: http://evil.test:12355\r\n", .refused = true },
+        .{ .headers = "Host: localhost.evil.test:12355\r\nOrigin: http://localhost.evil.test:12355\r\n", .refused = true },
+        .{ .headers = "Origin: http://127.0.0.1:12355\r\n", .refused = true },
+        // Duplicate Host header refused.
+        .{ .headers = "Host: 127.0.0.1:12355\r\nHost: 127.0.0.1:12355\r\nOrigin: http://127.0.0.1:12355\r\n", .refused = true },
+        // Security invariant: non-loopback peer spoofing loopback Host + Origin MUST be refused.
+        .{ .headers = "Host: 127.0.0.1:12355\r\nOrigin: http://127.0.0.1:12355\r\n", .peer_loopback = false, .refused = true },
+        .{ .headers = "Host: 127.0.0.1:12355\r\nOrigin: http://127.0.0.1:12355\r\n", .host = "0.0.0.0", .peer_loopback = false, .refused = true },
+        .{ .headers = "Host: localhost:12355\r\nOrigin: http://localhost:12355\r\n", .host = "0.0.0.0", .peer_loopback = false, .refused = true },
+        .{ .headers = "Host: [::1]:12355\r\nOrigin: http://[::1]:12355\r\n", .host = "::", .peer_loopback = false, .refused = true },
+    }) |c| {
+        try t.expectEqual(c.refused, crossOriginRefusedForPeer("POST", "/v1/settings", c.headers, c.host, 12345, c.peer_loopback, null));
+    }
+}
+
+test "cross-origin policy: wildcard bind allows own .local mDNS hostname and refuses foreign/rebound names" {
+    const t = std.testing;
+    const Case = struct {
+        headers: []const u8,
+        host: []const u8 = "0.0.0.0",
+        port: u16 = 12345,
+        own_local: ?[]const u8 = "msmax.local",
+        refused: bool,
+    };
+    for ([_]Case{
+        // Own .local hostname on IPv4/IPv6 wildcard bind (case-insensitive, port explicit or omitted on Host).
+        .{ .headers = "Host: msmax.local:12345\r\nOrigin: http://msmax.local:12345\r\n", .refused = false },
+        .{ .headers = "Host: MSMAX.local:12345\r\nOrigin: http://msmax.local:12345\r\n", .refused = false },
+        .{ .headers = "Host: msmax.local:12345\r\nOrigin: http://MSMAX.LOCAL:12345\r\n", .refused = false },
+        .{ .headers = "Host: msmax.local\r\nOrigin: http://msmax.local:12345\r\n", .refused = false },
+        .{ .headers = "Host: msmax.local:12345\r\nOrigin: http://msmax.local:12345\r\n", .host = "::", .refused = false },
+        .{ .headers = "Host: msmax.local\r\nOrigin: http://msmax.local\r\n", .port = 80, .refused = false },
+        // Security invariants: wrong .local, external DNS rebinding, port mismatch, non-wildcard bind, null own host MUST be refused.
+        .{ .headers = "Host: other.local:12345\r\nOrigin: http://other.local:12345\r\n", .refused = true },
+        .{ .headers = "Host: evil.com:12345\r\nOrigin: http://evil.com:12345\r\n", .refused = true },
+        .{ .headers = "Host: msmax.local.evil.com:12345\r\nOrigin: http://msmax.local.evil.com:12345\r\n", .refused = true },
+        .{ .headers = "Host: msmax.local:12345\r\nOrigin: http://evil.com:12345\r\n", .refused = true },
+        .{ .headers = "Host: msmax.local:12345\r\nOrigin: http://msmax.local:12346\r\n", .refused = true },
+        .{ .headers = "Host: msmax.local:12346\r\nOrigin: http://msmax.local:12345\r\n", .refused = true },
+        .{ .headers = "Host: msmax.local:12345\r\nOrigin: https://msmax.local:12345\r\n", .refused = true },
+        .{ .headers = "Origin: http://msmax.local:12345\r\n", .refused = true },
+        .{ .headers = "Host: msmax.local:12345\r\nOrigin: http://msmax.local:12345\r\n", .host = "127.0.0.1", .refused = true },
+        .{ .headers = "Host: msmax.local:12345\r\nOrigin: http://msmax.local:12345\r\n", .host = "192.168.1.42", .refused = true },
+        .{ .headers = "Host: msmax.local:12345\r\nOrigin: http://msmax.local:12345\r\n", .own_local = null, .refused = true },
+    }) |c| {
+        try t.expectEqual(c.refused, crossOriginRefusedForPeer("POST", "/v1/load-model", c.headers, c.host, c.port, false, c.own_local));
+    }
 }
 
 test "seedRequestBuf drops bytes past the allocation" {

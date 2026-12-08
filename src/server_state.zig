@@ -112,8 +112,19 @@ pub var g_api_key: ?[]const u8 = null;
 /// generates a fresh key per start wants "only the process holding the key
 /// can drive inference", and loopback exemption made any local process (and
 /// any browser page via a simple no-preflight POST) a key holder. No effect
-/// unless `--api-key` is set.
+/// unless `--api-key` or `--admin-key` is set.
 pub var g_api_key_strict: bool = false;
+
+/// Optional admin-only key (`--admin-key` / `--admin-key-env`). When set without
+/// `--api-key`, inference and read-only routes stay open on the LAN while admin,
+/// state-mutating, and network-reaching routes (`/v1/settings`, `/v1/downloads`,
+/// `/v1/models/loop/*`, `/v1/load-model`, `/v1/unload-model`, `/v1/models/rescan`,
+/// `/v1/prefix-cache*`, `/v1/slots/cancel`, `/metrics/enable`, `/v1/update`,
+/// `/v1/tools`) require this key from non-loopback peers (or all peers with
+/// `--api-key-strict`), unlocking remote downloads and admin from another Mac.
+/// When both `--api-key` and `--admin-key` are set, inference routes accept either
+/// key while admin routes require `--admin-key`.
+pub var g_admin_key: ?[]const u8 = null;
 
 pub var adaptive_tp = false;
 
@@ -135,6 +146,66 @@ pub var listen_port: u16 = default_port;
 
 pub const default_host: []const u8 = "127.0.0.1";
 pub const default_port: u16 = @import("default_port.zig").port;
+
+/// Normalizes a raw host name (from `gethostname`) into this machine's lowercase
+/// mDNS `.local` name (e.g. `"MSMAX"` or `"msmax.local"` or `"msmax.lan"` ->
+/// `"msmax.local"`). Returns null for empty, invalid, numeric-only, or `localhost`
+/// names so wildcard cross-origin checks never match bogus hostnames.
+pub fn normalizeOwnLocalHost(raw: []const u8, buf: []u8) ?[]const u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len > 0 and s[s.len - 1] == '.') s = s[0 .. s.len - 1];
+    if (s.len == 0) return null;
+    const base = if (std.ascii.endsWithIgnoreCase(s, ".local"))
+        s[0 .. s.len - ".local".len]
+    else if (std.mem.indexOfScalar(u8, s, '.')) |dot|
+        s[0..dot]
+    else
+        s;
+    if (base.len == 0 or base.len > 63) return null;
+    if (!std.ascii.isAlphanumeric(base[0]) or !std.ascii.isAlphanumeric(base[base.len - 1])) return null;
+    var all_digits = true;
+    for (base) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-') return null;
+        if (!std.ascii.isDigit(c)) all_digits = false;
+    }
+    if (all_digits) return null;
+    if (std.ascii.eqlIgnoreCase(base, "localhost")) return null;
+    const suffix = ".local";
+    if (buf.len < base.len + suffix.len) return null;
+    for (base, 0..) |c, i| buf[i] = std.ascii.toLower(c);
+    @memcpy(buf[base.len .. base.len + suffix.len], suffix);
+    return buf[0 .. base.len + suffix.len];
+}
+
+var own_local_host_state = std.atomic.Value(u8).init(0);
+var own_local_host_buf: [128]u8 = undefined;
+var own_local_host_len: usize = 0;
+
+/// This Mac's own mDNS `.local` hostname (e.g. `"msmax.local"`), resolved once via
+/// `posix.gethostname` without blocking or shelling out. Null if unavailable.
+pub fn ownLocalHost() ?[]const u8 {
+    while (true) {
+        switch (own_local_host_state.load(.acquire)) {
+            2 => return if (own_local_host_len > 0) own_local_host_buf[0..own_local_host_len] else null,
+            1 => std.atomic.spinLoopHint(),
+            else => {
+                if (own_local_host_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) continue;
+                var raw_buf: [std.posix.HOST_NAME_MAX]u8 = @splat(0);
+                if (std.posix.gethostname(&raw_buf)) |raw| {
+                    if (normalizeOwnLocalHost(raw, &own_local_host_buf)) |norm| {
+                        own_local_host_len = norm.len;
+                    } else {
+                        own_local_host_len = 0;
+                    }
+                } else |_| {
+                    own_local_host_len = 0;
+                }
+                own_local_host_state.store(2, .release);
+                return if (own_local_host_len > 0) own_local_host_buf[0..own_local_host_len] else null;
+            },
+        }
+    }
+}
 
 /// Server-level configuration. Single source of truth for all process-wide
 /// defaults that handlers might consult. Populated once by `serve()` from
@@ -685,4 +756,36 @@ test "gauge sampler: stop closes the gate, reset re-arms, and parked sampler wak
     try t.expectEqual(@as(u32, 2), probe.starts.load(.acquire));
     try t.expectEqual(@as(u32, 2), probe.stayed_running.load(.acquire));
     try t.expectEqual(@as(u32, 2), probe.exits.load(.acquire));
+}
+
+test "normalizeOwnLocalHost normalizes mDNS .local hostnames and rejects invalid/numeric/localhost" {
+    const t = std.testing;
+    var buf: [128]u8 = undefined;
+    try t.expectEqualStrings("msmax.local", normalizeOwnLocalHost("msmax", &buf).?);
+    try t.expectEqualStrings("msmax.local", normalizeOwnLocalHost("msmax.local", &buf).?);
+    try t.expectEqualStrings("msmax.local", normalizeOwnLocalHost("MSMAX.LOCAL", &buf).?);
+    try t.expectEqualStrings("msmax.local", normalizeOwnLocalHost("msmax.local.", &buf).?);
+    try t.expectEqualStrings("m5-ultra.local", normalizeOwnLocalHost("M5-Ultra.lan", &buf).?);
+    try t.expectEqualStrings("studio-1.local", normalizeOwnLocalHost("  Studio-1.home.arpa. \n", &buf).?);
+
+    for ([_][]const u8{
+        "",
+        "   ",
+        ".",
+        ".local",
+        "localhost",
+        "LOCALHOST.local",
+        "127.0.0.1",
+        "192.168.1.42",
+        "12345",
+        "-leading",
+        "trailing-",
+        "bad host",
+        "bad_under",
+    }) |bad| {
+        try t.expect(normalizeOwnLocalHost(bad, &buf) == null);
+    }
+
+    var tiny: [8]u8 = undefined;
+    try t.expect(normalizeOwnLocalHost("msmax", &tiny) == null);
 }

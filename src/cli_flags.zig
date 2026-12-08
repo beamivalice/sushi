@@ -318,6 +318,24 @@ pub fn parseLaunchArgs(
                 std.process.exit(1);
             }
             server_state.g_api_key = key;
+        } else if (std.mem.eql(u8, args[i], "--admin-key") and flag_value.follows(args, i)) {
+            i += 1;
+            if (args[i].len == 0) {
+                log.err("--admin-key: the key is empty, so admin routes would start without authentication; leave the flag out to run open\n", .{});
+                std.process.exit(1);
+            }
+            // Borrowed from argv (lives for the process).
+            server_state.g_admin_key = args[i];
+        } else if (std.mem.eql(u8, args[i], "--admin-key-env") and flag_value.follows(args, i)) {
+            i += 1;
+            const name = std.fmt.allocPrintSentinel(allocator, "{s}", .{args[i]}, 0) catch null;
+            defer if (name) |n| allocator.free(n);
+            const key: []const u8 = if (name) |name_z| (if (std.c.getenv(name_z.ptr)) |value| std.mem.span(value) else "") else "";
+            if (key.len == 0) {
+                log.err("--admin-key-env: environment variable '{s}' is unset or empty, so admin routes would start without authentication\n", .{args[i]});
+                std.process.exit(1);
+            }
+            server_state.g_admin_key = key;
         } else if (std.mem.eql(u8, args[i], "--drafter-min-depth") or std.mem.eql(u8, args[i], "--drafter-max-depth")) {
             const is_min = std.mem.eql(u8, args[i], "--drafter-min-depth");
             i += 1;
@@ -570,7 +588,7 @@ pub fn takesValue(arg: []const u8) bool {
 /// `--api-key-strict` hardens key checks on a server that has a key; alone it would boot an open server that
 /// looks hardened, so it is refused. Null when the pair is coherent.
 pub fn apiKeyStrictRefusal(strict: bool, key: ?[]const u8) ?[]const u8 {
-    if (strict and key == null) return "--api-key-strict requires --api-key or --api-key-env; without a key the server would start open";
+    if (strict and key == null) return "--api-key-strict requires --api-key, --api-key-env, --admin-key, or --admin-key-env; without a key the server would start open";
     return null;
 }
 
@@ -586,7 +604,7 @@ pub fn validateAndFinalize(
         log.err("{s}\n", .{streaming_budget.budget_flags_conflict_msg});
         std.process.exit(1);
     };
-    if (apiKeyStrictRefusal(server_state.g_api_key_strict, server_state.g_api_key)) |why| {
+    if (apiKeyStrictRefusal(server_state.g_api_key_strict, server_state.g_api_key orelse server_state.g_admin_key)) |why| {
         log.err("{s}\n", .{why});
         std.process.exit(1);
     }
@@ -1127,9 +1145,39 @@ fn helpDocuments(flag: []const u8) bool {
 }
 
 test "launch flags: --api-key-strict without a key is refused by name" {
-    try std.testing.expectEqualStrings("--api-key-strict requires --api-key or --api-key-env; without a key the server would start open", apiKeyStrictRefusal(true, null).?);
+    try std.testing.expectEqualStrings("--api-key-strict requires --api-key, --api-key-env, --admin-key, or --admin-key-env; without a key the server would start open", apiKeyStrictRefusal(true, null).?);
     try std.testing.expect(apiKeyStrictRefusal(true, "k") == null);
     try std.testing.expect(apiKeyStrictRefusal(false, null) == null);
+}
+
+test "launch flags: --admin-key sets g_admin_key and pairs with --api-key-strict" {
+    const a = std.testing.allocator;
+    const prev_api = server_state.g_api_key;
+    const prev_admin = server_state.g_admin_key;
+    const prev_strict = server_state.g_api_key_strict;
+    defer {
+        server_state.g_api_key = prev_api;
+        server_state.g_admin_key = prev_admin;
+        server_state.g_api_key_strict = prev_strict;
+    }
+    server_state.g_api_key = null;
+    server_state.g_admin_key = null;
+    server_state.g_api_key_strict = false;
+
+    const args = [_][]const u8{ "sushi", "--model", "/tmp/m", "--prompt", "hi", "--admin-key", "adm-s3cret", "--api-key-strict" };
+    var parsed = switch (parseLaunchArgs(a, std.testing.io, &args, 1)) {
+        .ok => |p| p,
+        else => return error.UnexpectedNonOk,
+    };
+    try std.testing.expect(server_state.g_api_key == null);
+    try std.testing.expectEqualStrings("adm-s3cret", server_state.g_admin_key.?);
+    try std.testing.expect(server_state.g_api_key_strict);
+    try std.testing.expect(apiKeyStrictRefusal(server_state.g_api_key_strict, server_state.g_api_key orelse server_state.g_admin_key) == null);
+    try validateAndFinalize(a, std.testing.io, &parsed, .{
+        .has_bench_run = false,
+        .has_run_model_dir = false,
+        .use_default_models_root = false,
+    });
 }
 
 test "R3A-10: CLI --temp and --top-k bounds match request_fields" {

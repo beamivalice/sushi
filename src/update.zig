@@ -1009,7 +1009,7 @@ fn rollbackInstall(arena: Allocator, io: std.Io, inst: Install) !void {
     log.info("rolled back {s} -> {s}\n", .{ version, first["sushi ".len..] });
 }
 
-/// The argv as one log line with the `--api-key` secret replaced; exec still takes the real argv.
+/// The argv as one log line with `--api-key` and `--admin-key` secrets replaced; exec still takes the real argv.
 fn redactedLine(arena: Allocator, argv: []const []const u8) ![]u8 {
     var out = std.ArrayList(u8).empty;
     var hide_next = false;
@@ -1018,11 +1018,13 @@ fn redactedLine(arena: Allocator, argv: []const []const u8) ![]u8 {
         if (hide_next) {
             hide_next = false;
             try out.appendSlice(arena, "<redacted>");
-        } else if (eql(u8, arg, "--api-key")) {
+        } else if (eql(u8, arg, "--api-key") or eql(u8, arg, "--admin-key")) {
             hide_next = true;
             try out.appendSlice(arena, arg);
         } else if (std.mem.startsWith(u8, arg, "--api-key=")) {
             try out.appendSlice(arena, "--api-key=<redacted>");
+        } else if (std.mem.startsWith(u8, arg, "--admin-key=")) {
+            try out.appendSlice(arena, "--admin-key=<redacted>");
         } else try out.appendSlice(arena, arg);
     }
     return out.toOwnedSlice(arena);
@@ -1074,6 +1076,10 @@ test "update: the relaunch log line never carries the api key" {
     const joined = try redactedLine(arena, &.{ "/i/sushi", "--api-key=s3cret", "--api-key-env", "KEYVAR" });
     try testing.expectEqualStrings("/i/sushi --api-key=<redacted> --api-key-env KEYVAR", joined);
     try testing.expectEqualStrings("/i/sushi --api-key", try redactedLine(arena, &.{ "/i/sushi", "--api-key" }));
+    const admin_spaced = try redactedLine(arena, &.{ "/i/sushi", "--admin-key", "adm3cret", "--admin-key-env", "ADMVAR" });
+    try testing.expectEqualStrings("/i/sushi --admin-key <redacted> --admin-key-env ADMVAR", admin_spaced);
+    const admin_joined = try redactedLine(arena, &.{ "/i/sushi", "--admin-key=adm3cret" });
+    try testing.expectEqualStrings("/i/sushi --admin-key=<redacted>", admin_joined);
 }
 
 test "update: SemVer order: a prerelease sorts below its release, and nothing lower is ever newer" {

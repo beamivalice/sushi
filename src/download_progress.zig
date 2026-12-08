@@ -80,7 +80,7 @@ pub fn freeOrgPacks(allocator: std.mem.Allocator, ids: []const []u8) void {
     allocator.free(ids);
 }
 
-/// A download from another machine takes the API key: without `--api-key` only this Mac may start one.
+/// A download from another machine takes an auth key: without `--api-key` or `--admin-key` only this Mac may start one.
 pub fn startRefused(loopback: bool, has_key: bool) bool {
     return !loopback and !has_key;
 }

@@ -198,6 +198,7 @@ pub fn serve(
 
     server_state.listen_host = host;
     server_state.listen_port = port;
+    _ = server_state.ownLocalHost();
     var listener: ?std.Io.net.Server = if (cfg.embedded_client != null) null else http_conn.startListener(host, port) catch |err| {
         var msg_buf: [512]u8 = undefined;
         if (http.startupRefusal(err, host, port, &msg_buf)) |msg| {
@@ -408,6 +409,9 @@ pub fn serve(
     if (listener != null) {
         if (server_state.g_api_key != null) {
             log.info("API key auth: ENABLED for non-loopback requests (localhost is trusted; /health and the chat page stay open)\n", .{});
+        }
+        if (server_state.g_admin_key != null) {
+            log.info("Admin key auth: ENABLED for non-loopback admin routes (localhost is trusted; inference stays open unless --api-key is also set)\n", .{});
         }
         log.info("  GET  /, /chat (chat page)\n", .{});
         log.info("  GET  /health\n", .{});
@@ -897,11 +901,18 @@ pub fn handleConnection(
         .length => |n| n == 0,
         .chunked => false,
     };
-    if (http_conn.apiKeyGateApplies(server_state.g_api_key != null, server_state.g_api_key_strict, http_conn.peerIsLoopback(stream)) and
-        !exempt_get_no_body and
-        !http_conn.apiKeyAuthorized(head, raw_path))
-    {
-        log.debug("{s} {s} -> 401 (missing/invalid API key)\n", .{ method, path });
+    const is_admin = if (route) |r| r.admin else false;
+    if (!http_conn.requestAuthorized(
+        server_state.g_api_key,
+        server_state.g_admin_key,
+        server_state.g_api_key_strict,
+        http_conn.peerIsLoopback(stream),
+        exempt_get_no_body,
+        is_admin,
+        head,
+        raw_path,
+    )) {
+        log.debug("{s} {s} -> 401 (missing/invalid {s})\n", .{ method, path, if (is_admin and server_state.g_admin_key != null) "admin key" else "API key" });
         try http_conn.sendUnauthorized(allocator, stream);
         return;
     }
@@ -965,7 +976,7 @@ pub fn handleConnection(
         return;
     }
 
-    if (http_conn.crossOriginRefused(method, path, headers, server_state.listen_host, server_state.listen_port)) {
+    if (http_conn.crossOriginRefusedForPeer(method, path, headers, server_state.listen_host, server_state.listen_port, http_conn.peerIsLoopback(stream), server_state.ownLocalHost())) {
         log.debug("{s} {s} -> 403 (foreign Origin)\n", .{ method, path });
         try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "This route accepts browser requests from this server's own page only", 403);
         return;
@@ -1099,8 +1110,8 @@ pub fn handleConnection(
             if (is_get) {
                 try downloads.handleGet(allocator, stream, raw_path);
             } else if (is_post) {
-                if (@import("download_progress.zig").startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null)) {
-                    try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "A download from another machine needs the server started with --api-key", 403);
+                if (@import("download_progress.zig").startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
+                    try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "A download from another machine needs the server started with --api-key or --admin-key", 403);
                     return;
                 }
                 try downloads.handleStart(allocator, stream, request_body);
@@ -1116,8 +1127,8 @@ pub fn handleConnection(
             return;
         },
         .board_messages, .board_wait, .board_post, .board_clear, .board_workers, .board_workers_abort, .board_worker_log => {
-            if (http_routes.boardRemoteRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null)) {
-                try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "permission_error", "MCP message board access from another machine requires --api-key", 403);
+            if (http_routes.boardRemoteRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
+                try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "permission_error", "MCP message board access from another machine requires --api-key or --admin-key", 403);
                 return;
             }
             const ms = server_state.global_mcp_server orelse {
@@ -1762,13 +1773,14 @@ fn handleUpdate(allocator: std.mem.Allocator, stream: *http_conn.Conn, headers: 
     var rbuf: [512]u8 = undefined;
     var vbuf: [64]u8 = undefined;
     const latest = update_mod.availableVersion(&vbuf);
+    const update_key = server_state.g_admin_key orelse server_state.g_api_key;
     const ask: update_mod.Ask = .{
         .bind_host = server_state.listen_host,
         .port = server_state.listen_port,
         .peer_loopback = http_conn.peerIsLoopback(stream),
         .origin = http_head.value(headers, "origin"),
-        .key_set = server_state.g_api_key != null,
-        .key_ok = http_conn.apiKeyAuthorized(headers, raw_path),
+        .key_set = update_key != null,
+        .key_ok = if (update_key) |k| http_conn.keyMatches(k, headers, raw_path) else true,
         .host_managed = server_state.host_managed,
         .busy = busyForUpdate(stream.io),
         .install = update_mod.selfInstallRefusal(stream.io, &ebuf, &rbuf),

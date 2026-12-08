@@ -57,6 +57,7 @@ pub const Spec = struct {
     match: MatchKind = .exact,
     allow: []const u8,
     auth_exempt_get: bool = false,
+    admin: bool = false,
     cross_origin: CrossOriginGuard = .none,
     text_gen_post: bool = false,
     text_gen_get: bool = false,
@@ -106,7 +107,7 @@ pub const table = [_]Spec{
     .{ .id = .health, .pattern = "/health", .allow = "GET, HEAD", .auth_exempt_get = true },
     .{ .id = .metrics, .pattern = "/metrics", .allow = "GET, HEAD" },
     .{ .id = .metrics_json, .pattern = "/metrics.json", .allow = "GET, HEAD" },
-    .{ .id = .metrics_enable, .pattern = "/metrics/enable", .allow = "POST", .cross_origin = .always },
+    .{ .id = .metrics_enable, .pattern = "/metrics/enable", .allow = "POST", .admin = true, .cross_origin = .always },
     .{ .id = .props, .pattern = "/props", .allow = "GET, HEAD", .status_get = true },
     .{ .id = .tokenize, .pattern = "/tokenize", .allow = "POST", .tokenize_post = true },
     .{ .id = .detokenize, .pattern = "/detokenize", .allow = "POST", .tokenize_post = true },
@@ -122,31 +123,31 @@ pub const table = [_]Spec{
     // Model discovery, residency, settings, cache, downloads, tools, updates.
     .{ .id = .models, .pattern = "/v1/models", .allow = "GET, HEAD" },
     .{ .id = .models_load_preview, .pattern = "/v1/models/load-preview", .allow = "GET, HEAD" },
-    .{ .id = .models_rescan, .pattern = "/v1/models/rescan", .allow = "POST", .cross_origin = .always },
-    .{ .id = .models_loop_download, .pattern = "/v1/models/loop/download", .allow = "POST", .cross_origin = .always },
-    .{ .id = .models_loop_check, .pattern = "/v1/models/loop/check", .allow = "POST", .cross_origin = .always },
-    .{ .id = .load_model, .pattern = "/v1/load-model", .allow = "POST", .cross_origin = .always },
-    .{ .id = .unload_model, .pattern = "/v1/unload-model", .allow = "POST", .cross_origin = .always },
-    .{ .id = .settings, .pattern = "/v1/settings", .allow = "GET, HEAD, POST", .cross_origin = .always },
-    .{ .id = .prefix_cache, .pattern = "/v1/prefix-cache", .allow = "GET, HEAD", .cross_origin = .always },
-    .{ .id = .prefix_cache_clear, .pattern = "/v1/prefix-cache/clear", .allow = "POST", .cross_origin = .always },
-    .{ .id = .downloads, .pattern = "/v1/downloads", .allow = "GET, HEAD, POST", .cross_origin = .always },
-    .{ .id = .downloads_cancel, .pattern = "/v1/downloads/cancel", .allow = "POST", .cross_origin = .always },
-    .{ .id = .slots_cancel, .pattern = "/v1/slots/cancel", .allow = "POST", .cross_origin = .always },
-    .{ .id = .board_messages, .pattern = "/api/board/messages", .allow = "GET, HEAD", .cross_origin = .always },
-    .{ .id = .board_wait, .pattern = "/api/board/wait", .allow = "GET", .cross_origin = .always },
-    .{ .id = .board_post, .pattern = "/api/board/post", .allow = "POST", .cross_origin = .always },
-    .{ .id = .board_clear, .pattern = "/api/board/clear", .allow = "POST", .cross_origin = .always },
-    .{ .id = .board_workers, .pattern = "/api/board/workers", .allow = "GET, HEAD", .cross_origin = .always },
-    .{ .id = .board_workers_abort, .pattern = "/api/board/workers/abort", .allow = "POST", .cross_origin = .always },
-    .{ .id = .tools, .pattern = "/v1/tools", .allow = "POST" },
-    .{ .id = .update, .pattern = "/v1/update", .allow = "POST" },
+    .{ .id = .models_rescan, .pattern = "/v1/models/rescan", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .models_loop_download, .pattern = "/v1/models/loop/download", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .models_loop_check, .pattern = "/v1/models/loop/check", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .load_model, .pattern = "/v1/load-model", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .unload_model, .pattern = "/v1/unload-model", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .settings, .pattern = "/v1/settings", .allow = "GET, HEAD, POST", .admin = true, .cross_origin = .always },
+    .{ .id = .prefix_cache, .pattern = "/v1/prefix-cache", .allow = "GET, HEAD", .admin = true, .cross_origin = .always },
+    .{ .id = .prefix_cache_clear, .pattern = "/v1/prefix-cache/clear", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .downloads, .pattern = "/v1/downloads", .allow = "GET, HEAD, POST", .admin = true, .cross_origin = .always },
+    .{ .id = .downloads_cancel, .pattern = "/v1/downloads/cancel", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .slots_cancel, .pattern = "/v1/slots/cancel", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .board_messages, .pattern = "/api/board/messages", .allow = "GET, HEAD", .admin = true, .cross_origin = .always },
+    .{ .id = .board_wait, .pattern = "/api/board/wait", .allow = "GET", .admin = true, .cross_origin = .always },
+    .{ .id = .board_post, .pattern = "/api/board/post", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .board_clear, .pattern = "/api/board/clear", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .board_workers, .pattern = "/api/board/workers", .allow = "GET, HEAD", .admin = true, .cross_origin = .always },
+    .{ .id = .board_workers_abort, .pattern = "/api/board/workers/abort", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .tools, .pattern = "/v1/tools", .allow = "POST", .admin = true },
+    .{ .id = .update, .pattern = "/v1/update", .allow = "POST", .admin = true },
 
     // Prefix routes (`/v1/responses/{id}`, `/v1/models/{id}`, `/v1beta/models/{model}:{action}`, `/api/board/workers/{id}/log`).
     .{ .id = .responses_item, .pattern = "/v1/responses/", .match = .prefix, .allow = "GET, HEAD, DELETE", .cross_origin = .always },
     .{ .id = .models_item, .pattern = "/v1/models/", .match = .prefix, .allow = "GET, HEAD" },
     .{ .id = .gemini_models, .pattern = "/v1beta/models/", .match = .prefix, .allow = "POST", .text_gen_post = true },
-    .{ .id = .board_worker_log, .pattern = "/api/board/workers/", .match = .prefix, .allow = "GET, HEAD", .cross_origin = .always },
+    .{ .id = .board_worker_log, .pattern = "/api/board/workers/", .match = .prefix, .allow = "GET, HEAD", .admin = true, .cross_origin = .always },
 };
 
 /// Extracts `<id>` from `/api/board/workers/<id>/log` (rejecting empty or multi-segment ids).
@@ -218,10 +219,15 @@ pub fn isTextGenRoute(method: []const u8, path: []const u8) bool {
     return if (find(path)) |r| r.isTextGen(method) else false;
 }
 
-/// True when `/api/board/*` must be refused on `:12345`: without `--api-key`, only loopback
-/// peers may read/post to the message board or steer/abort MCP workers.
-pub fn boardRemoteRefused(peer_is_loopback: bool, has_api_key: bool) bool {
-    return !peer_is_loopback and !has_api_key;
+/// True when `/api/board/*` must be refused on `:12345`: without `--api-key` or `--admin-key`,
+/// only loopback peers may read/post to the message board or steer/abort MCP workers.
+pub fn boardRemoteRefused(peer_is_loopback: bool, has_key: bool) bool {
+    return !peer_is_loopback and !has_key;
+}
+
+/// True for administrative, state-mutating, or network-reaching routes gated by `--admin-key`.
+pub fn isAdminRoute(path: []const u8) bool {
+    return if (find(path)) |r| r.admin else false;
 }
 
 // ── Tests (MLX-free, host tier) ──
@@ -374,4 +380,61 @@ test "http_routes: /api/board/workers/<id>/log prefix route matches worker log a
     try testing.expect(find("/api/board/workers//log") == null);
     try testing.expect(find("/api/board/workers/w1/extra/log") == null);
     try testing.expect(find("/api/board/workers/w1/other") == null);
+}
+
+test "http_routes: isAdminRoute separates admin/mutating/download/board routes from inference and read-only routes" {
+    for ([_][]const u8{
+        "/metrics/enable",
+        "/v1/models/rescan",
+        "/v1/models/loop/download",
+        "/v1/models/loop/check",
+        "/v1/load-model",
+        "/v1/unload-model",
+        "/v1/settings",
+        "/v1/prefix-cache",
+        "/v1/prefix-cache/clear",
+        "/v1/downloads",
+        "/v1/downloads/cancel",
+        "/v1/slots/cancel",
+        "/api/board/messages",
+        "/api/board/wait",
+        "/api/board/post",
+        "/api/board/clear",
+        "/api/board/workers",
+        "/api/board/workers/abort",
+        "/api/board/workers/w1/log",
+        "/v1/tools",
+        "/v1/update",
+    }) |p| {
+        try testing.expect(isAdminRoute(p));
+    }
+    for ([_][]const u8{
+        "/",
+        "/chat",
+        "/dashboard",
+        "/downloads",
+        "/models",
+        "/settings",
+        "/board",
+        "/health",
+        "/metrics",
+        "/metrics.json",
+        "/props",
+        "/tokenize",
+        "/detokenize",
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/messages",
+        "/v1/messages/count_tokens",
+        "/v1/responses",
+        "/v1/responses/compact",
+        "/v1/responses/resp_1",
+        "/v1/models",
+        "/v1/models/load-preview",
+        "/v1/models/some-model",
+        "/v1beta/models/local-pack:generateContent",
+        "/nope",
+    }) |p| {
+        try testing.expect(!isAdminRoute(p));
+    }
 }
