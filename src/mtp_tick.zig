@@ -855,7 +855,7 @@ fn canFusePlainWithVerify(xfm: *const Trunk, positives: []const *Slot, plains: [
     }
     for (plains) |slot| {
         const gen = if (slot.legacy_gen) |*g| g else return false;
-        if (gen.pending != null or gen.ctx.ssm_entries == null or gen.opts.logprobs) return false;
+        if (gen.pending != null or gen.ctx.ssm_entries == null or gen.top_logprobs != null) return false;
         if (arch_state.mropeOf(&gen.ctx.arch_ctx) != null or gen.ctx.vision_embeddings != null) return false;
         if (gen.ctx.capture_hidden != null or gen.ctx.capture_hidden_all != null or gen.ctx.capture_layers != null or gen.ctx.batch_slots != null) return false;
         if (sampler.penaltyActive(slot.sampling) or sampler.penaltyActive(gen.sampling) or slot.sampling.constraint != null or gen.sampling.constraint != null) return false;
