@@ -57,18 +57,7 @@ fn resetEngineCaches(engine: *expert_stream.Engine) void {
         resetGroupCache(&layer.cache);
         if (layer.grouped) |gl| for (gl.caches[0..gl.caches_made]) |*c| resetGroupCache(c);
         if (!layer.spec_fixed) {
-            if (layer.spec_slots.ctx != null) {
-                _ = mlx.mlx_array_free(layer.spec_slots);
-                layer.spec_slots = .{ .ctx = null };
-            }
-            if (layer.spec_raw.ctx != null) {
-                _ = mlx.mlx_array_free(layer.spec_raw);
-                layer.spec_raw = .{ .ctx = null };
-            }
-            if (layer.spec_pen.ctx != null) {
-                _ = mlx.mlx_array_free(layer.spec_pen);
-                layer.spec_pen = .{ .ctx = null };
-            }
+            layer.freeSpecMaps();
         } else {
             layer.spec_dirty = true;
         }

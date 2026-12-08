@@ -478,11 +478,45 @@ pub const LayerState = struct {
     spec_host: []i32 = &.{},
     spec_slots: mlx.mlx_array = .{ .ctx = null },
     spec_raw: mlx.mlx_array = .{ .ctx = null },
+    /// The idle half of the `spec_slots`/`spec_raw`/`spec_pen` ping-pong: `refreshSpec` overwrites these while the maps
+    /// the in-flight GPU pass binds are still live, so its `hostWritable` does not wait on that pass. Pre-allocated
+    /// alongside the live half when `spec_fixed` is true so refreshes never allocate under a sealed Cooler pool.
+    spec_slots_idle: mlx.mlx_array = .{ .ctx = null },
+    spec_raw_idle: mlx.mlx_array = .{ .ctx = null },
     /// f32 `[experts]` pick-score penalty of `spec_host` (`biasPenalty`); null context while the engine's bias is off.
     spec_pen: mlx.mlx_array = .{ .ctx = null },
+    spec_pen_idle: mlx.mlx_array = .{ .ctx = null },
     /// True once pre-allocated on Cooler so subsequent updates overwrite in place (`hostWritable`) with zero allocs.
     spec_fixed: bool = false,
     spec_dirty: bool = false,
+
+    /// Frees every GPU map the layer holds (both halves of the ping-pong), leaving none bound.
+    pub fn freeSpecMaps(self: *LayerState) void {
+        for ([_]*mlx.mlx_array{
+            &self.spec_slots,
+            &self.spec_slots_idle,
+            &self.spec_raw,
+            &self.spec_raw_idle,
+            &self.spec_pen,
+            &self.spec_pen_idle,
+        }) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
+            a.* = .{ .ctx = null };
+        }
+    }
+
+    /// An int32 `[experts]` map of `spec_host` for the GPU (`true`) or of it raw (`false`); null context on empty host.
+    fn makeSpecMap(allocator: std.mem.Allocator, spec_host: []const i32, slots: bool) !mlx.mlx_array {
+        if (spec_host.len == 0) return .{ .ctx = null };
+        const n: c_int = @intCast(spec_host.len);
+        if (slots) {
+            const gpu = try allocator.alloc(i32, spec_host.len);
+            defer allocator.free(gpu);
+            for (gpu, spec_host) |*slot, host| slot.* = @max(host, 0);
+            return mlx.newData(gpu.ptr, &[_]c_int{n}, .int32);
+        }
+        return mlx.newData(spec_host.ptr, &[_]c_int{n}, .int32);
+    }
 
     /// Brings the host map and its GPU copy up to the cache. The pair only ever
     /// changes together: a failure leaves no GPU map and a host map that forces
@@ -492,61 +526,79 @@ pub const LayerState = struct {
         try self.refreshSpecHost(allocator);
         if (self.spec_fixed and self.spec_slots.ctx != null) {
             if (!self.spec_dirty) return;
-            const slots_dst = std.mem.bytesAsSlice(i32, @as([]align(4) u8, @alignCast(try mlx.engine.hostWritable(self.spec_slots))));
+            // Write into the pre-allocated idle half of the ping-pong so a pass still binding the live half never stalls
+            // and refreshes never allocate under a sealed Cooler pool.
+            const swap_slots = self.spec_slots_idle.ctx != null;
+            const slots_target = if (swap_slots) self.spec_slots_idle else self.spec_slots;
+            const slots_dst = std.mem.bytesAsSlice(i32, @as([]align(4) u8, @alignCast(try mlx.engine.hostWritable(slots_target))));
             for (slots_dst, self.spec_host) |*dst, host| dst.* = @max(host, 0);
+            const swap_raw = self.spec_raw.ctx != null and self.spec_raw_idle.ctx != null;
             if (self.spec_raw.ctx != null) {
-                const raw_dst = std.mem.bytesAsSlice(i32, @as([]align(4) u8, @alignCast(try mlx.engine.hostWritable(self.spec_raw))));
+                const raw_target = if (swap_raw) self.spec_raw_idle else self.spec_raw;
+                const raw_dst = std.mem.bytesAsSlice(i32, @as([]align(4) u8, @alignCast(try mlx.engine.hostWritable(raw_target))));
                 @memcpy(raw_dst, self.spec_host);
             }
+            const swap_pen = cache_bias > 0 and self.spec_pen.ctx != null and self.spec_pen_idle.ctx != null;
             if (cache_bias > 0 and self.spec_pen.ctx != null) {
-                const pen_dst = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(try mlx.engine.hostWritable(self.spec_pen))));
+                const pen_target = if (swap_pen) self.spec_pen_idle else self.spec_pen;
+                const pen_dst = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(try mlx.engine.hostWritable(pen_target))));
                 plan_mod.biasPenalty(self.spec_host, cache_bias, pen_dst);
             }
+            if (swap_slots) std.mem.swap(mlx.mlx_array, &self.spec_slots, &self.spec_slots_idle);
+            if (swap_raw) std.mem.swap(mlx.mlx_array, &self.spec_raw, &self.spec_raw_idle);
+            if (swap_pen) std.mem.swap(mlx.mlx_array, &self.spec_pen, &self.spec_pen_idle);
             self.spec_dirty = false;
             return;
         }
         if (self.spec_slots.ctx != null) return;
         const experts = self.spec_host.len;
         errdefer {
-            if (self.spec_slots.ctx != null) _ = mlx.mlx_array_free(self.spec_slots);
-            self.spec_slots = .{ .ctx = null };
-            if (self.spec_raw.ctx != null) _ = mlx.mlx_array_free(self.spec_raw);
-            self.spec_raw = .{ .ctx = null };
-            if (self.spec_pen.ctx != null) _ = mlx.mlx_array_free(self.spec_pen);
-            self.spec_pen = .{ .ctx = null };
+            self.freeSpecMaps();
             @memset(self.spec_host, -2);
         }
-        const gpu = try allocator.alloc(i32, experts);
-        defer allocator.free(gpu);
-        for (gpu, self.spec_host) |*slot, host| slot.* = @max(host, 0);
         if (builtin.is_test and spec_alloc_fail_for_test) {
             spec_alloc_fail_for_test = false;
             return error.ExpertSpecMapAlloc;
         }
         const scope = mlx.engine.enter(s);
         defer scope.end();
-        const fresh = try mlx.newData(gpu.ptr, &[_]c_int{@intCast(experts)}, .int32);
+        const fresh = try makeSpecMap(allocator, self.spec_host, true);
         if (fresh.ctx == null) return error.ExpertSpecMapAlloc;
         errdefer _ = mlx.mlx_array_free(fresh);
+        const fresh_idle: mlx.mlx_array = if (self.spec_fixed) try makeSpecMap(allocator, self.spec_host, true) else .{ .ctx = null };
+        errdefer if (fresh_idle.ctx != null) {
+            _ = mlx.mlx_array_free(fresh_idle);
+        };
         var pen: mlx.mlx_array = .{ .ctx = null };
+        var pen_idle: mlx.mlx_array = .{ .ctx = null };
+        errdefer {
+            if (pen.ctx != null) _ = mlx.mlx_array_free(pen);
+            if (pen_idle.ctx != null) _ = mlx.mlx_array_free(pen_idle);
+        }
         if (cache_bias > 0) {
             const host_pen = try allocator.alloc(f32, experts);
             defer allocator.free(host_pen);
             plan_mod.biasPenalty(self.spec_host, cache_bias, host_pen);
             pen = try mlx.newData(host_pen.ptr, &[_]c_int{@intCast(experts)}, .float32);
+            if (self.spec_fixed) {
+                pen_idle = try mlx.newData(host_pen.ptr, &[_]c_int{@intCast(experts)}, .float32);
+            }
         }
-        errdefer if (pen.ctx != null) {
-            _ = mlx.mlx_array_free(pen);
-        };
-        const raw = try mlx.newData(self.spec_host.ptr, &[_]c_int{@intCast(experts)}, .int32);
+        const raw = try makeSpecMap(allocator, self.spec_host, false);
         if (raw.ctx == null) return error.ExpertSpecMapAlloc;
-        if (self.spec_slots.ctx != null) _ = mlx.mlx_array_free(self.spec_slots);
+        errdefer _ = mlx.mlx_array_free(raw);
+        const raw_idle: mlx.mlx_array = if (self.spec_fixed) try makeSpecMap(allocator, self.spec_host, false) else .{ .ctx = null };
+        errdefer if (raw_idle.ctx != null) {
+            _ = mlx.mlx_array_free(raw_idle);
+        };
+        self.freeSpecMaps();
         self.spec_slots = fresh;
-        if (self.spec_raw.ctx != null) _ = mlx.mlx_array_free(self.spec_raw);
+        self.spec_slots_idle = fresh_idle;
         self.spec_raw = raw;
-        if (self.spec_pen.ctx != null) _ = mlx.mlx_array_free(self.spec_pen);
+        self.spec_raw_idle = raw_idle;
         self.spec_pen = pen;
-        // Freshly allocated `spec_slots`/`spec_raw`/`spec_pen` already match `spec_host`.
+        self.spec_pen_idle = pen_idle;
+        // Freshly allocated `spec_slots`/`spec_raw`/`spec_pen` (and idle halves when fixed) already match `spec_host`.
         self.spec_dirty = false;
     }
 
@@ -565,10 +617,7 @@ pub const LayerState = struct {
             self.spec_dirty = true;
             return;
         }
-        for ([_]*mlx.mlx_array{ &self.spec_slots, &self.spec_raw, &self.spec_pen }) |a| {
-            if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
-            a.* = .{ .ctx = null };
-        }
+        self.freeSpecMaps();
     }
 };
 
@@ -887,6 +936,140 @@ test "the spec map refresh builds the cache-bias penalty only while the bias is 
     try layer.refreshSpec(t.allocator, s, 0.25);
     const pen = mlx.mlx_array_data_float32(layer.spec_pen).?;
     for (layer.spec_host, 0..) |host, e| try t.expectEqual(if (host >= 0) @as(f32, 0) else -0.25, pen[e]);
+}
+
+test "expert stream: a fixed spec map pre-allocates both ping-pong halves and refreshes into the idle half under a closed Cooler pool" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+
+    var layer = LayerState{ .cache = try GroupCache.init(t.allocator, 2, 4) };
+    defer {
+        layer.freeSpecMaps();
+        t.allocator.free(layer.spec_host);
+        layer.cache.deinit();
+    }
+    var resolved = try layer.cache.resolve(t.allocator, &.{ 0, 1 });
+    defer resolved.deinit(t.allocator);
+    markResolvedReady(&layer.cache, &resolved);
+
+    layer.spec_fixed = true;
+    try layer.refreshSpec(t.allocator, s, 0.25);
+    const live = layer.spec_slots;
+    const live_raw = layer.spec_raw;
+    const live_pen = layer.spec_pen;
+    const idle = layer.spec_slots_idle;
+    const idle_raw = layer.spec_raw_idle;
+    const idle_pen = layer.spec_pen_idle;
+    try t.expect(live.ctx != null and idle.ctx != null and live.ctx != idle.ctx);
+    try t.expect(live_raw.ctx != null and idle_raw.ctx != null and live_raw.ctx != idle_raw.ctx);
+    try t.expect(live_pen.ctx != null and idle_pen.ctx != null and live_pen.ctx != idle_pen.ctx);
+    try t.expect(mlx.engine.isOurs(live) and mlx.engine.isOurs(idle));
+    try t.expect(mlx.engine.isOurs(live_raw) and mlx.engine.isOurs(idle_raw));
+    try t.expect(mlx.engine.isOurs(live_pen) and mlx.engine.isOurs(idle_pen));
+
+    // Gate Cooler's pool to prove dirty refreshes never allocate once fixed.
+    mlx.engine.gatePool(.refuse);
+    defer mlx.engine.gatePool(.open);
+
+    // Clean refresh is a no-op.
+    try layer.refreshSpec(t.allocator, s, 0.25);
+    try t.expectEqual(live.ctx, layer.spec_slots.ctx);
+    try t.expectEqual(live_raw.ctx, layer.spec_raw.ctx);
+    try t.expectEqual(live_pen.ctx, layer.spec_pen.ctx);
+
+    // First miss writes into the idle half and swaps, leaving the old live half untouched.
+    var second = try layer.cache.resolve(t.allocator, &.{ 0, 2 });
+    defer second.deinit(t.allocator);
+    markResolvedReady(&layer.cache, &second);
+    try layer.refreshSpec(t.allocator, s, 0.25);
+    try t.expectEqual(idle.ctx, layer.spec_slots.ctx);
+    try t.expectEqual(idle_raw.ctx, layer.spec_raw.ctx);
+    try t.expectEqual(idle_pen.ctx, layer.spec_pen.ctx);
+    try t.expectEqual(live.ctx, layer.spec_slots_idle.ctx);
+    try t.expectEqual(live_raw.ctx, layer.spec_raw_idle.ctx);
+    try t.expectEqual(live_pen.ctx, layer.spec_pen_idle.ctx);
+    for (layer.spec_host, 0..) |host, e| {
+        try t.expectEqual(@max(host, 0), mlx.mlx_array_data_int32(layer.spec_slots).?[e]);
+        try t.expectEqual(host, mlx.mlx_array_data_int32(layer.spec_raw).?[e]);
+        try t.expectEqual(if (host >= 0) @as(f32, 0) else -0.25, mlx.mlx_array_data_float32(layer.spec_pen).?[e]);
+    }
+    // The stale half (previously live) keeps the old map (experts 0 & 1 ready, 2 absent), untouched.
+    try t.expectEqual(@as(i32, 0), mlx.mlx_array_data_int32(layer.spec_raw_idle).?[0]);
+    try t.expectEqual(@as(i32, 1), mlx.mlx_array_data_int32(layer.spec_raw_idle).?[1]);
+    try t.expectEqual(@as(i32, -1), mlx.mlx_array_data_int32(layer.spec_raw_idle).?[2]);
+    try t.expectEqual(@as(f32, 0), mlx.mlx_array_data_float32(layer.spec_pen_idle).?[1]);
+    try t.expectEqual(@as(f32, -0.25), mlx.mlx_array_data_float32(layer.spec_pen_idle).?[2]);
+
+    // Second miss swaps back onto the original live half, still with zero pool allocations.
+    var third = try layer.cache.resolve(t.allocator, &.{ 0, 3 });
+    defer third.deinit(t.allocator);
+    markResolvedReady(&layer.cache, &third);
+    try layer.refreshSpec(t.allocator, s, 0.25);
+    try t.expectEqual(live.ctx, layer.spec_slots.ctx);
+    try t.expectEqual(live_raw.ctx, layer.spec_raw.ctx);
+    try t.expectEqual(live_pen.ctx, layer.spec_pen.ctx);
+    for (layer.spec_host, 0..) |host, e| {
+        try t.expectEqual(@max(host, 0), mlx.mlx_array_data_int32(layer.spec_slots).?[e]);
+        try t.expectEqual(host, mlx.mlx_array_data_int32(layer.spec_raw).?[e]);
+        try t.expectEqual(if (host >= 0) @as(f32, 0) else -0.25, mlx.mlx_array_data_float32(layer.spec_pen).?[e]);
+    }
+}
+
+test "expert stream: an unfixed spec map allocates only the live half and leaves idle ping-pong halves null" {
+    const t = std.testing;
+    var layer = LayerState{ .cache = try GroupCache.init(t.allocator, 2, 4) };
+    defer {
+        layer.freeSpecMaps();
+        t.allocator.free(layer.spec_host);
+        layer.cache.deinit();
+    }
+    var resolved = try layer.cache.resolve(t.allocator, &.{ 0, 1 });
+    defer resolved.deinit(t.allocator);
+    markResolvedReady(&layer.cache, &resolved);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    try layer.refreshSpec(t.allocator, s, 0.25);
+    try t.expect(layer.spec_slots.ctx != null);
+    try t.expect(layer.spec_raw.ctx != null);
+    try t.expect(layer.spec_pen.ctx != null);
+    try t.expect(layer.spec_slots_idle.ctx == null);
+    try t.expect(layer.spec_raw_idle.ctx == null);
+    try t.expect(layer.spec_pen_idle.ctx == null);
+}
+
+test "expert stream: freeSpecMaps frees both halves of the fixed ping-pong including penalty maps" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+
+    var layer = LayerState{ .cache = try GroupCache.init(t.allocator, 2, 4) };
+    defer {
+        layer.freeSpecMaps();
+        t.allocator.free(layer.spec_host);
+        layer.cache.deinit();
+    }
+    var resolved = try layer.cache.resolve(t.allocator, &.{ 0, 1 });
+    defer resolved.deinit(t.allocator);
+    markResolvedReady(&layer.cache, &resolved);
+    layer.spec_fixed = true;
+    try layer.refreshSpec(t.allocator, s, 0.25);
+    try t.expect(layer.spec_slots_idle.ctx != null);
+    try t.expect(layer.spec_raw_idle.ctx != null);
+    try t.expect(layer.spec_pen_idle.ctx != null);
+    layer.freeSpecMaps();
+    try t.expect(layer.spec_slots.ctx == null);
+    try t.expect(layer.spec_raw.ctx == null);
+    try t.expect(layer.spec_slots_idle.ctx == null);
+    try t.expect(layer.spec_raw_idle.ctx == null);
+    try t.expect(layer.spec_pen.ctx == null);
+    try t.expect(layer.spec_pen_idle.ctx == null);
 }
 
 test "expert stream: a slab an engine pass bound is unmapped by its release, though the engine has not waited since" {
