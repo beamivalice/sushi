@@ -637,6 +637,9 @@ pub const aux = firstWith("aux") orelse struct {
     pub fn snapshotHasLoopExtraKv(_: *const ssm_cache.SSMCacheEntrySnapshot) bool {
         return false;
     }
+    pub fn slicedLoopExtraKvBytes(_: *const ssm_cache.SSMCacheEntrySnapshot, _: usize, _: usize) u64 {
+        return 0;
+    }
 };
 
 /// The QSA-history section of an SSD record: the same arch's, with the sidecar file it writes.
