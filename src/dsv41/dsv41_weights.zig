@@ -1653,6 +1653,13 @@ pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, 
             return .{ .mix = .{ .z = st.z }, .h = st.h, .x1 = st.x1 };
         }
         const sp = if (ex) |e| try e.prev.split(sc, c) else null;
+        if (hc_mix_nax and kernels.hcFastOn() and kernels.hcPreNaxFits(x, norm_w, hw) and (!mlx.engine.isStream(sc.s) or kernels.hcPreNaxReady(ex != null, c.hc_iters))) {
+            const out = if (ex) |e|
+                try kernels.hcPreExNax(sc, x, e.y, sp.?.post, sp.?.comb, sp.?.pre, norm_w, hw, c.hc_iters, eps)
+            else
+                try kernels.hcPreNax(sc, x, cpre, norm_w, hw, c.hc_iters, eps);
+            return .{ .mix = .{ .sp = .{ .pre = out.sp.pre, .post = out.sp.post, .comb = out.sp.comb } }, .h = out.h, .x1 = out.x1 };
+        }
         const x1 = if (ex) |e| try hcExpand(sc, fused, x, e.y, sp.?.post, sp.?.comb) else x;
         const nax = hc_mix_nax and mlx.mlx_array_dtype(x1) == .bfloat16 and kernels.hcMixNaxFits(c.hc_mult, dim(x1, 2), dim(hc.fn_w, 0));
         const z = if (nax) try kernels.hcMixNax(sc, x1, hw, eps) else try kernels.hcMix(sc, x1, hw, eps);

@@ -768,7 +768,10 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
         for (ctx.ahead_ids, ahead_u32) |t, *o| o.* = @intCast(t);
         try leadForward(m.gpa, dsv41_state.requestOf(ctx), is_fresh, ctx.cache.end_tokens, ctx.lazy_logits, ctx.ahead_min_rows, ctx.holds_point, ctx.want_logprobs, m.greedy_head, m.use_suppress, host_live, ahead_u32, ctx.vision_embeddings, ctx.vision_splice_offset);
     }
+    const prev_borrowable = m.borrowable_pools;
+    defer m.borrowable_pools = prev_borrowable;
     if (self.expert_stream) |engine| {
+        m.borrowable_pools = (self.config.static_ledger == null);
         if (self.config.static_ledger == null)
             try dsv41_borrow.beforeForward(engine, &self.config, &m.cfg, n, st.n + n, ctx.prefill_rest, .{ .model = m, .request = dsv41_state.requestOf(ctx) });
         engine.beginForward();
@@ -1144,7 +1147,10 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
         const rid: u64 = if (req) |r| @intFromPtr(r) else 0;
         try tp.lead(.verify, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = @intCast(ids.len) }, ids);
     }
+    const prev_borrowable = m.borrowable_pools;
+    defer m.borrowable_pools = prev_borrowable;
     if (self.expert_stream) |engine| {
+        m.borrowable_pools = (m.plans == null and self.config.static_ledger == null);
         if (m.plans == null and self.config.static_ledger == null)
             try dsv41_borrow.beforeForward(engine, &self.config, &m.cfg, ids.len, st.n + ids.len, 0, .{ .model = m, .request = dsv41_state.requestOf(ctx) });
         engine.beginForward();
@@ -1963,6 +1969,7 @@ test "dsv41 widthExact and copyArm gate early_exit_cos, streamed bias/tolerance,
     m.dspark = null;
     m.loop = null;
     m.experts = .{ .resident = &.{} };
+    m.borrowable_pools = false;
     m.dspark_exact = true;
 
     var xfm = @import("../test_support.zig").testTrunk("deepseek_v41");
@@ -2064,4 +2071,466 @@ test "dsv41 widthExact and copyArm gate early_exit_cos, streamed bias/tolerance,
     try t.expect(dsv41_dspark.Hooks.copyArm(&xfm) == null);
     mock.penalty = false;
     try t.expect(m.widthExact());
+}
+
+test "dsv41_bill: Cooler static-bill defaults to 8192 chunk, steps down 8192->4096->2048->1024->512, and honors explicit max" {
+    const t = std.testing;
+    const dsv41_bill = @import("dsv41_bill.zig");
+    const bills_ledger = @import("../bills_ledger.zig");
+    const bills_policy = @import("../bills_policy.zig");
+    const bills_server_state = @import("../server_state.zig");
+    const cooler_side = @import("../cooler_side.zig");
+    const settings_resolve = @import("../settings_resolve.zig");
+    const saved_launch = settings_resolve.launch;
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    defer {
+        settings_resolve.launch = saved_launch;
+        bills_server_state.server_config.max_context_size = saved_ctx;
+    }
+    settings_resolve.launch = .{};
+    bills_server_state.server_config.max_context_size = 0;
+
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true };
+    cfg.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
+    cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.overrides.ctx = 16_384;
+    cooler_side.forTest(&cfg, true);
+    defer cooler_side.forTest(&cfg, false);
+
+    var buf: [256]u8 = undefined;
+    const bounds = switch (bills_ledger.prefillChunkBounds(&buf, &cfg)) {
+        .bounds => |b| b,
+        .refused => return error.TestUnexpectedResult,
+    };
+    try t.expectEqual(@as(u32, 512), bounds.min);
+    try t.expectEqual(@as(u32, 8192), bounds.max);
+    try t.expect(!bounds.max_given);
+
+    // Explicit --prefill-chunk-max caps prefillChunkBounds without widening past the user's bound.
+    settings_resolve.launch.prefill_chunk_max = 2048;
+    const capped = switch (bills_ledger.prefillChunkBounds(&buf, &cfg)) {
+        .bounds => |b| b,
+        .refused => return error.TestUnexpectedResult,
+    };
+    try t.expectEqual(@as(u32, 2048), capped.max);
+    try t.expect(capped.max_given);
+    settings_resolve.launch.prefill_chunk_max = null;
+
+    // Monotonic step-down 8192 -> 4096 -> 2048 -> 1024 -> 512 -> refused as room tightens.
+    const MockArena = struct {
+        pub fn of(_: @This(), chunk: u32) !u64 {
+            return (256 << 20) + @as(u64, chunk) * (1 << 20);
+        }
+    };
+    const kv = bills_policy.defaultKvBits(&cfg);
+    const ctx: u64 = 16_384;
+    for ([_]u32{ 8192, 4096, 2048, 1024, 512 }) |rung| {
+        const room = (try (MockArena{}).of(rung)) + dsv41_bill.ledgerTerms(&cfg, kv, rung).?.at(ctx);
+        const pick = try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = room, .arena = MockArena{} });
+        try t.expectEqual(rung, pick.chunk);
+    }
+    const min_room = (try (MockArena{}).of(512)) + dsv41_bill.ledgerTerms(&cfg, kv, 512).?.at(ctx);
+    const refused = try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = min_room - 1, .arena = MockArena{} });
+    try t.expect(refused == .refused);
+
+    // recordReach / planReach cover two 8192-row chunks even when manual ctx is narrow.
+    cfg.overrides.ctx = 1024;
+    try t.expect(bills_ledger.planReach(&cfg) >= 2 * 8192 + 128);
+    try t.expect(bills_ledger.recordReach(&cfg) >= 2 * 8192 + 128);
+
+    // CED interior checkpoint stride hook activates encoder-only tailUnread on interior 8192-row chunks.
+    try t.expectEqual(@as(?usize, 32768), dsv41_bill.cedCaptureStride(&cfg));
+    try t.expect(tailUnread(cfg.dsv41.?.window, 8192, 8192, false));
+    try t.expect(!tailUnread(cfg.dsv41.?.window, 8192, 8192, true));
+}
+
+test "dsv41 microbatch: tpMicrobatchEnabledWith and microbatchSplit alignment" {
+    const t = std.testing;
+    try t.expect(dsv41_model.tpMicrobatchEnabledWith(null));
+    try t.expect(dsv41_model.tpMicrobatchEnabledWith(""));
+    try t.expect(dsv41_model.tpMicrobatchEnabledWith("1"));
+    try t.expect(dsv41_model.tpMicrobatchEnabledWith("true"));
+    try t.expect(!dsv41_model.tpMicrobatchEnabledWith("0"));
+    try t.expect(!dsv41_model.tpMicrobatchEnabledWith("off"));
+    try t.expect(!dsv41_model.tpMicrobatchEnabledWith("FALSE"));
+
+    const saved_force = dsv41_model.force_tp_microbatch_for_test;
+    const saved_min = dsv41_model.tp_microbatch_min_rows_for_test;
+    const saved_sp = dsv41_model.tp_sp_sim_for_test;
+    defer {
+        dsv41_model.force_tp_microbatch_for_test = saved_force;
+        dsv41_model.tp_microbatch_min_rows_for_test = saved_min;
+        dsv41_model.tp_sp_sim_for_test = saved_sp;
+    }
+
+    var m: dsv41_model.Model = undefined;
+    m.cfg = try dsv41_config.parseText(dsv41_config.release_config);
+    m.ced_split = m.cfg.cedSplit();
+    m.loop = null;
+    m.tap = null;
+    m.trace = null;
+    m.profile = null;
+    m.experts = .{ .resident = &.{} };
+    m.borrowable_pools = false;
+
+    // TP1 without test force returns null.
+    dsv41_model.force_tp_microbatch_for_test = false;
+    dsv41_model.tp_microbatch_min_rows_for_test = null;
+    try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 8192, dsv41_weights.SPAN, 20));
+
+    // TP active (via test seam): aligns to 16, ratio=2, and SPAN=256 when L >= 512.
+    dsv41_model.force_tp_microbatch_for_test = true;
+    try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 1, dsv41_weights.SPAN, 20));
+    try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 16, dsv41_weights.SPAN, 20));
+    try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 1024, dsv41_weights.SPAN, 20));
+    try t.expectEqual(@as(?usize, 1024), dsv41_model.microbatchSplit(&m, 2048, dsv41_weights.SPAN, 20));
+    try t.expectEqual(@as(?usize, 2048), dsv41_model.microbatchSplit(&m, 4096, dsv41_weights.SPAN, 20));
+    try t.expectEqual(@as(?usize, 4096), dsv41_model.microbatchSplit(&m, 8192, dsv41_weights.SPAN, 20));
+    try t.expectEqual(@as(?usize, 1280), dsv41_model.microbatchSplit(&m, 3000, dsv41_weights.SPAN, 20));
+    try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 8192, dsv41_weights.SPAN, 19));
+
+    // Non-power-of-2 TP shard sizes also align `half` so sharded Engram/indexer splits stay exact.
+    {
+        const prev_sim = dsv41_model.tp_sp_sim_for_test;
+        defer dsv41_model.tp_sp_sim_for_test = prev_sim;
+        dsv41_model.tp_sp_sim_for_test = 3;
+        const h3 = dsv41_model.microbatchSplit(&m, 2064, dsv41_weights.SPAN, 20) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(usize, 0), h3 % 3);
+        try t.expectEqual(@as(usize, 0), h3 % 16);
+        try t.expectEqual(@as(usize, 0), (2064 - h3) % 3);
+    }
+
+    // Off-ledger backend (`static_ledger == null`, e.g. --ds41-mlx-engine): even when both ranks
+    // start with equal resident plans, one rank may borrow a decoder layer (`all_resident = false`)
+    // under local headroom pressure while its peer stays resident (`all_resident = true`).
+    // `borrowable_pools` forces whole chunks on BOTH ranks so collectives never diverge.
+    {
+        const sc_mod = @import("dsv41_scope.zig");
+        const MockBorrow = struct {
+            resident: bool,
+            fn apply(_: *anyopaque, _: *sc_mod.Scope, _: usize, _: mlx.mlx_array, _: mlx.mlx_array, _: mlx.mlx_array, _: mlx.mlx_array, _: mlx.mlx_array, _: ?dsv41_weights.SharedOp) anyerror!mlx.mlx_array {
+                unreachable;
+            }
+            fn lease(_: *anyopaque, _: *sc_mod.Scope, _: usize, _: mlx.mlx_array) anyerror!dsv41_weights.Experts.Lease {
+                unreachable;
+            }
+            fn release(_: *anyopaque) void {}
+            fn allResident(ctx: *anyopaque) bool {
+                return @as(*const @This(), @ptrCast(@alignCast(ctx))).resident;
+            }
+        };
+        var rank0_state: MockBorrow = .{ .resident = true };
+        var rank1_state: MockBorrow = .{ .resident = false };
+
+        // Scope mirrors `forwardDsv41With`'s `defer` restore: an off-ledger pre-ledger forward
+        // (e.g. `SUSHI_DECODE_FWD_UBENCH=1`) restores `borrowable_pools` on exit so subsequent
+        // ledger planning and planned 2,048+ row forwards still take the split schedule.
+        {
+            const prev_bp = m.borrowable_pools;
+            defer m.borrowable_pools = prev_bp;
+            m.borrowable_pools = true;
+            m.experts = .{ .hook = .{
+                .ctx = &rank0_state,
+                .apply = MockBorrow.apply,
+                .lease = MockBorrow.lease,
+                .release = MockBorrow.release,
+                .all_resident = MockBorrow.allResident,
+            } };
+            try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 8192, dsv41_weights.SPAN, 20));
+            m.experts = .{ .hook = .{
+                .ctx = &rank1_state,
+                .apply = MockBorrow.apply,
+                .lease = MockBorrow.lease,
+                .release = MockBorrow.release,
+                .all_resident = MockBorrow.allResident,
+            } };
+            try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 8192, dsv41_weights.SPAN, 20));
+        }
+        try t.expect(!m.borrowable_pools);
+        m.experts = .{ .hook = .{
+            .ctx = &rank0_state,
+            .apply = MockBorrow.apply,
+            .lease = MockBorrow.lease,
+            .release = MockBorrow.release,
+            .all_resident = MockBorrow.allResident,
+        } };
+        try t.expectEqual(@as(?usize, 1024), dsv41_model.microbatchSplit(&m, 2048, dsv41_weights.SPAN, 20));
+        try t.expectEqual(@as(?usize, 4096), dsv41_model.microbatchSplit(&m, 8192, dsv41_weights.SPAN, 20));
+        m.experts = .{ .resident = &.{} };
+    }
+
+    // Loop mode gates off microbatching.
+    var lp: dsv41_model.Loop = undefined;
+    m.loop = &lp;
+    try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 8192, dsv41_weights.SPAN, 20));
+}
+
+test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV state (win, comp, idx_k)" {
+    const t = std.testing;
+    const sc_mod = @import("dsv41_scope.zig");
+    try mlx.requireGpu();
+
+    const s = mlx.gpuStream();
+    const gpa = t.allocator;
+    const ci = sc_mod.ci;
+
+    var cfg: dsv41_config.Config = .{
+        .vocab = 64,
+        .dim = 64,
+        .layers = 4,
+        .heads = 4,
+        .head_dim = 64,
+        .rope_dim = 16,
+        .q_lora = 32,
+        .o_lora = 32,
+        .o_groups = 2,
+        .window = 16,
+        .eps = 1e-6,
+        .max_pos = 512,
+        .experts = 4,
+        .top_k = 2,
+        .moe_inter = 32,
+        .swiglu_limit = 7.0,
+        .route_scale = 1.0,
+        .norm_topk = true,
+        .index_heads = 2,
+        .index_head_dim = 32,
+        .index_topk = 8,
+        .hc_mult = 2,
+        .hc_iters = 2,
+        .hc_eps = 1e-6,
+    };
+    cfg.ratios[0] = 2;
+    cfg.ratios[1] = 2;
+    cfg.ratios[2] = 1;
+    cfg.ratios[3] = 1;
+    cfg.kv_sources = (@as(u64, 1) << 0) | (@as(u64, 1) << 2);
+    cfg.index_sources = (@as(u64, 1) << 0) | (@as(u64, 1) << 2);
+    try t.expectEqual(@as(?usize, 2), cfg.cedSplit());
+
+    const Fill = struct {
+        prng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(0x5eed_d541),
+
+        fn putF32(self: *@This(), map: *Weights, name: []const u8, shape: []const c_int, scale: f32, bias: f32) !void {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try map.allocator.alloc(f32, n);
+            defer map.allocator.free(buf);
+            const rand = self.prng.random();
+            for (buf) |*v| v.* = (rand.float(f32) * 2.0 - 1.0) * scale + bias;
+            const arr = try mlx.newData(buf.ptr, shape, .float32);
+            errdefer _ = mlx.mlx_array_free(arr);
+            try map.map.put(try map.allocator.dupe(u8, name), arr);
+        }
+
+        fn putFp4Bank(self: *@This(), map: *Weights, wname: []const u8, sname: []const u8, rows: usize, cols: usize) !void {
+            const wbuf = try map.allocator.alloc(i8, rows * (cols / 2));
+            defer map.allocator.free(wbuf);
+            const sbuf = try map.allocator.alloc(u8, rows * (cols / 32));
+            defer map.allocator.free(sbuf);
+            const rand = self.prng.random();
+            for (wbuf) |*v| v.* = @bitCast(rand.int(u8));
+            @memset(sbuf, 123);
+            const warr = try mlx.newData(wbuf.ptr, &.{ ci(rows), ci(cols / 2) }, .int8);
+            errdefer _ = mlx.mlx_array_free(warr);
+            try map.map.put(try map.allocator.dupe(u8, wname), warr);
+            const sarr = try mlx.newData(sbuf.ptr, &.{ ci(rows), ci(cols / 32) }, .uint8);
+            errdefer _ = mlx.mlx_array_free(sarr);
+            try map.map.put(try map.allocator.dupe(u8, sname), sarr);
+        }
+
+        fn buildWeights(a: std.mem.Allocator, c: *const dsv41_config.Config) !Weights {
+            var weights = Weights.init(a);
+            errdefer weights.deinit();
+            var fill: @This() = .{};
+            try fill.putF32(&weights, "embed.weight", &.{ ci(c.vocab), ci(c.dim) }, 0.2, 0.0);
+            try fill.putF32(&weights, "head.weight", &.{ ci(c.vocab), ci(c.dim) }, 0.1, 0.0);
+            try fill.putF32(&weights, "norm.weight", &.{ci(c.dim)}, 0.1, 1.0);
+
+            const mix: usize = (2 + c.hc_mult) * c.hc_mult;
+            var name_buf: dsv41_weights.NameBuf = undefined;
+            var name_buf2: dsv41_weights.NameBuf = undefined;
+            for (0..c.layers) |li| {
+                try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn_norm.weight", .{li}), &.{ci(c.dim)}, 0.1, 1.0);
+                try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.ffn_norm.weight", .{li}), &.{ci(c.dim)}, 0.1, 1.0);
+                try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn.q_norm.weight", .{li}), &.{ci(c.q_lora)}, 0.1, 1.0);
+                try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn.kv_norm.weight", .{li}), &.{ci(c.head_dim)}, 0.1, 1.0);
+                for ([_][]const u8{ "attn", "ffn" }) |which| {
+                    try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.hc_{s}_fn", .{ li, which }), &.{ ci(mix), ci(c.hc_mult * c.dim) }, 0.05, 0.0);
+                    try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.hc_{s}_scale", .{ li, which }), &.{3}, 0.05, 0.1);
+                    try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.hc_{s}_base", .{ li, which }), &.{ci(mix)}, 0.05, 0.0);
+                }
+                try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn.wq_a.weight", .{li}), &.{ ci(c.q_lora), ci(c.dim) }, 0.08, 0.0);
+                try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn.wq_b.weight", .{li}), &.{ ci(c.heads * c.head_dim), ci(c.q_lora) }, 0.08, 0.0);
+                try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn.wkv.weight", .{li}), &.{ ci(c.head_dim), ci(c.dim) }, 0.08, 0.0);
+                try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn.wo_a.weight", .{li}), &.{ ci(c.o_groups * c.o_lora), ci((c.heads / c.o_groups) * c.head_dim) }, 0.08, 0.0);
+                try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn.wo_b.weight", .{li}), &.{ ci(c.dim), ci(c.o_groups * c.o_lora) }, 0.08, 0.0);
+                try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn.attn_sink", .{li}), &.{ci(c.heads)}, 0.2, 0.0);
+                try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.ffn.gate.weight", .{li}), &.{ ci(c.experts), ci(c.dim) }, 0.1, 0.0);
+                try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.ffn.gate.bias", .{li}), &.{ci(c.experts)}, 0.05, 0.0);
+                try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.ffn.shared_experts.w1.weight", .{li}), &.{ ci(c.moe_inter), ci(c.dim) }, 0.08, 0.0);
+                try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.ffn.shared_experts.w3.weight", .{li}), &.{ ci(c.moe_inter), ci(c.dim) }, 0.08, 0.0);
+                try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.ffn.shared_experts.w2.weight", .{li}), &.{ ci(c.dim), ci(c.moe_inter) }, 0.08, 0.0);
+                for (0..c.experts) |e| {
+                    try fill.putFp4Bank(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.ffn.experts.{d}.w1.weight", .{ li, e }), try dsv41_weights.key(&name_buf2, "layers.{d}.ffn.experts.{d}.w1.scale", .{ li, e }), c.moe_inter, c.dim);
+                    try fill.putFp4Bank(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.ffn.experts.{d}.w3.weight", .{ li, e }), try dsv41_weights.key(&name_buf2, "layers.{d}.ffn.experts.{d}.w3.scale", .{ li, e }), c.moe_inter, c.dim);
+                    try fill.putFp4Bank(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.ffn.experts.{d}.w2.weight", .{ li, e }), try dsv41_weights.key(&name_buf2, "layers.{d}.ffn.experts.{d}.w2.scale", .{ li, e }), c.dim, c.moe_inter);
+                }
+                if (c.isKvSource(li)) {
+                    try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn.compressor.wkv.weight", .{li}), &.{ ci(c.head_dim), ci(c.dim) }, 0.08, 0.0);
+                    if (c.ratios[li] > 1) {
+                        try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn.compressor.wgate.weight", .{li}), &.{ ci(c.head_dim), ci(c.dim) }, 0.08, 0.0);
+                    }
+                    try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn.compressor.norm.weight", .{li}), &.{ci(c.head_dim)}, 0.1, 1.0);
+                }
+                if (c.isIndexSource(li)) {
+                    try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn.indexer.wq_b.weight", .{li}), &.{ ci(c.index_heads * c.index_head_dim), ci(c.q_lora) }, 0.08, 0.0);
+                    try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn.indexer.weights_proj.weight", .{li}), &.{ ci(c.index_heads), ci(c.dim) }, 0.08, 0.0);
+                    if (c.isKvSource(li)) {
+                        try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn.indexer.wk.weight", .{li}), &.{ ci(c.index_head_dim), ci(c.head_dim) }, 0.08, 0.0);
+                        try fill.putF32(&weights, try dsv41_weights.key(&name_buf, "layers.{d}.attn.indexer.k_norm.weight", .{li}), &.{ci(c.index_head_dim)}, 0.1, 1.0);
+                    }
+                }
+            }
+            return weights;
+        }
+    };
+
+    const saved_force = dsv41_model.force_tp_microbatch_for_test;
+    const saved_min = dsv41_model.tp_microbatch_min_rows_for_test;
+    const saved_sp = dsv41_model.tp_sp_sim_for_test;
+    defer {
+        dsv41_model.force_tp_microbatch_for_test = saved_force;
+        dsv41_model.tp_microbatch_min_rows_for_test = saved_min;
+        dsv41_model.tp_sp_sim_for_test = saved_sp;
+    }
+
+    // Chunk 1 runs encoder-only `extendState` (48 tokens), chunk 2 runs full `extendSpan` (64 tokens)
+    // so both `extendState` and `runLayers` microbatch paths are verified against unsplit execution
+    // on both MLX (f32) and Cooler engine (bf16, exercising cross-layer PendB carry-over).
+    var ids1: [48]u32 = undefined;
+    for (&ids1, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % cfg.vocab);
+    var ids2: [64]u32 = undefined;
+    for (&ids2, 0..) |*v, i| v.* = @intCast((i * 11 + 5) % cfg.vocab);
+
+    const Snapshot = struct {
+        logits: []f32,
+        win0: []f32,
+        win1: []f32,
+        comp0: []f32,
+        idx0: []f32,
+        comp2: []f32,
+        idx2: []f32,
+
+        fn deinit(self: @This(), a: std.mem.Allocator) void {
+            a.free(self.logits);
+            a.free(self.win0);
+            a.free(self.win1);
+            a.free(self.comp0);
+            a.free(self.idx0);
+            a.free(self.comp2);
+            a.free(self.idx2);
+        }
+    };
+
+    // `sp`: simulate row-sharded index picks across that many ranks in one process.
+    const Arm = struct { mb: bool, span: usize = 16, sp: ?usize = null, ablation: ?@import("../ablation.zig").Active = null };
+    const runTwoChunks = struct {
+        fn run(mod: *dsv41_model.Model, a: std.mem.Allocator, c1: []const u32, c2: []const u32, arm: Arm) !Snapshot {
+            dsv41_model.force_tp_microbatch_for_test = arm.mb;
+            dsv41_model.tp_microbatch_min_rows_for_test = if (arm.mb) 48 else null;
+            dsv41_model.tp_sp_sim_for_test = arm.sp;
+            dsv41_model.resetState(mod);
+            (try dsv41_model.ensureState(mod)).ablation = arm.ablation;
+            try dsv41_forward.extendState(mod, c1, arm.span, null, &.{});
+            const l2 = try dsv41_model.extendSpan(mod, c2, .last, arm.span);
+            defer _ = mlx.mlx_array_free(l2);
+
+            const st = &mod.dec_state.?;
+            var sc = mod.scope();
+            defer sc.deinit();
+            const logits = try a.dupe(f32, try sc_mod.hostF32(try sc.astype(l2, .float32)));
+            errdefer a.free(logits);
+            const win0 = try a.dupe(f32, try sc_mod.hostF32(try sc.astype(try st.layers[0].win.read(&sc, st.n - mod.cfg.window, st.n), .float32)));
+            errdefer a.free(win0);
+            const win1 = try a.dupe(f32, try sc_mod.hostF32(try sc.astype(try st.layers[1].win.read(&sc, st.n - mod.cfg.window, st.n), .float32)));
+            errdefer a.free(win1);
+            const comp0 = try a.dupe(f32, try sc_mod.hostF32(try sc.astype(try st.layers[0].comp.?.rows(&sc, st.layers[0].comp.?.used), .float32)));
+            errdefer a.free(comp0);
+            const idx0 = try a.dupe(f32, try sc_mod.hostF32(try sc.astype(try st.layers[0].idx_k.?.rows(&sc, st.layers[0].idx_k.?.used), .float32)));
+            errdefer a.free(idx0);
+            const comp2 = try a.dupe(f32, try sc_mod.hostF32(try sc.astype(try st.layers[2].comp.?.rows(&sc, st.layers[2].comp.?.used), .float32)));
+            errdefer a.free(comp2);
+            const idx2 = try a.dupe(f32, try sc_mod.hostF32(try sc.astype(try st.layers[2].idx_k.?.rows(&sc, st.layers[2].idx_k.?.used), .float32)));
+            return .{ .logits = logits, .win0 = win0, .win1 = win1, .comp0 = comp0, .idx0 = idx0, .comp2 = comp2, .idx2 = idx2 };
+        }
+    }.run;
+
+    const expectClose = struct {
+        fn check(a_slice: []const f32, b_slice: []const f32, tol: f32) !void {
+            try t.expectEqual(a_slice.len, b_slice.len);
+            var worst: f32 = 0;
+            for (a_slice, b_slice) |av, bv| {
+                worst = @max(worst, @abs(av - bv));
+            }
+            try t.expect(worst <= tol);
+        }
+    }.check;
+
+    const expectSame = struct {
+        fn check(ref: Snapshot, got: Snapshot, tol: f32) !void {
+            try expectClose(ref.logits, got.logits, tol);
+            try expectClose(ref.win0, got.win0, tol);
+            try expectClose(ref.win1, got.win1, tol);
+            try expectClose(ref.comp0, got.comp0, tol);
+            try expectClose(ref.idx0, got.idx0, tol);
+            try expectClose(ref.comp2, got.comp2, tol);
+            try expectClose(ref.idx2, got.idx2, tol);
+        }
+    }.check;
+
+    var ids1_sp: [192]u32 = undefined;
+    for (&ids1_sp, 0..) |*v, i| v.* = @intCast((i * 13 + 1) % cfg.vocab);
+    var ids2_sp: [256]u32 = undefined;
+    for (&ids2_sp, 0..) |*v, i| v.* = @intCast((i * 5 + 9) % cfg.vocab);
+    var ids1_sp4: [128]u32 = undefined;
+    for (&ids1_sp4, 0..) |*v, i| v.* = @intCast((i * 3 + 7) % cfg.vocab);
+    var ids2_sp4: [384]u32 = undefined;
+    for (&ids2_sp4, 0..) |*v, i| v.* = @intCast((i * 17 + 2) % cfg.vocab);
+
+    const Mode = struct { sync_layers: bool, act: mlx.mlx_dtype, tol: f32 };
+    for ([_]Mode{
+        .{ .sync_layers = true, .act = .float32, .tol = 1e-5 },
+        .{ .sync_layers = false, .act = .bfloat16, .tol = 5e-3 },
+    }) |mode| {
+        var weights = try Fill.buildWeights(gpa, &cfg);
+        defer weights.deinit();
+        const m = try dsv41_model.init(gpa, cfg, &weights, "", s, .{ .act = mode.act, .qat = false, .experts = true, .dspark = false, .on_engine = false });
+        defer m.deinit();
+        m.sync_layers = mode.sync_layers;
+
+        const ref = try runTwoChunks(m, gpa, &ids1, &ids2, .{ .mb = false });
+        defer ref.deinit(gpa);
+        const got = try runTwoChunks(m, gpa, &ids1, &ids2, .{ .mb = true });
+        defer got.deinit(gpa);
+        try expectSame(ref, got, mode.tol);
+
+        // Row-sharded indexer over 2 ranks on 64-row index spans, under a scalar ablation.
+        var dir: [64]f32 = undefined;
+        for (&dir, 0..) |*v, i| v.* = if (i == 3) 0.6 else if (i == 17) 0.8 else 0;
+        const ablate: @import("../ablation.zig").Active = .{ .direction = &dir, .strength = 0.5, .profile_idx = 0, .hash = 1 };
+        const sp_ref = try runTwoChunks(m, gpa, &ids1_sp, &ids2_sp, .{ .mb = false, .span = 64, .ablation = ablate });
+        defer sp_ref.deinit(gpa);
+        const sp_got = try runTwoChunks(m, gpa, &ids1_sp, &ids2_sp, .{ .mb = true, .span = 64, .sp = 2, .ablation = ablate });
+        defer sp_got.deinit(gpa);
+        try expectSame(sp_ref, sp_got, mode.tol);
+
+        // Four ranks: 16-row shards of each 64-row index span.
+        const sp4_ref = try runTwoChunks(m, gpa, &ids1_sp4, &ids2_sp4, .{ .mb = false, .span = 64, .ablation = ablate });
+        defer sp4_ref.deinit(gpa);
+        const sp4_got = try runTwoChunks(m, gpa, &ids1_sp4, &ids2_sp4, .{ .mb = true, .span = 64, .sp = 4, .ablation = ablate });
+        defer sp4_got.deinit(gpa);
+        try expectSame(sp4_ref, sp4_got, mode.tol);
+    }
 }
