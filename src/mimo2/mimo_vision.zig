@@ -74,26 +74,84 @@ pub fn resizeNormalizedChw(dst: []f32, rgb: []const u8, sh: u32, sw: u32, dh: u3
     if (sh == 0 or sw == 0 or dh == 0 or dw == 0) return error.InvalidImageDimensions;
     const plane: usize = @as(usize, dh) * dw;
     if (dst.len != 3 * plane or rgb.len != @as(usize, sh) * sw * 3) return error.InvalidImageDimensions;
-    for (0..dh) |y| {
-        const ty = bilinearTap(@intCast(y), sh, dh);
-        for (0..dw) |x| {
-            const tx = bilinearTap(@intCast(x), sw, dw);
-            for (0..3) |c| {
-                const a = pixel(rgb, sw, ty.lo, tx.lo, c);
-                const b = pixel(rgb, sw, ty.lo, tx.hi, c);
-                const d = pixel(rgb, sw, ty.hi, tx.lo, c);
-                const e = pixel(rgb, sw, ty.hi, tx.hi, c);
-                const top = (1 - tx.l1) * a + tx.l1 * b;
-                const bottom = (1 - tx.l1) * d + tx.l1 * e;
-                const v = (1 - ty.l1) * top + ty.l1 * bottom;
-                dst[c * plane + y * dw + x] = (v - PIXEL_MEAN[c]) / PIXEL_STD[c];
-            }
+
+    const V4 = @Vector(4, f32);
+    const V8 = @Vector(8, f32);
+    const V4u8 = @Vector(4, u8);
+    const V8u8 = @Vector(8, u8);
+    const src_row_bytes: usize = @as(usize, sw) * 3;
+    const scale_x: f32 = @as(f32, @floatFromInt(sw)) / @as(f32, @floatFromInt(dw));
+    const mean_v: V4 = .{ PIXEL_MEAN[0], PIXEL_MEAN[1], PIXEL_MEAN[2], 0.0 };
+    const std_v: V4 = .{ PIXEL_STD[0], PIXEL_STD[1], PIXEL_STD[2], 1.0 };
+    const sw_m1: u32 = sw - 1;
+
+    // `bilinearTap(x).lo` is monotonically non-decreasing in `x`. For every `x < fast_dw`,
+    // `x_lo + 3 <= sw` guarantees `x_hi == x_lo + 1` and `row[x_lo * 3 ..][0..8]` stays in-bounds,
+    // loading both adjacent RGB taps in one 8-byte vector load per source row.
+    var fast_dw: usize = dw;
+    if (sw < 3) {
+        fast_dw = 0;
+    } else {
+        while (fast_dw > 0) {
+            const tx = bilinearTap(@intCast(fast_dw - 1), sw, dw);
+            if (tx.lo + 3 <= sw) break;
+            fast_dw -= 1;
         }
     }
-}
 
-fn pixel(rgb: []const u8, sw: u32, y: u32, x: u32, c: usize) f32 {
-    return @floatFromInt(rgb[(@as(usize, y) * sw + x) * 3 + c]);
+    for (0..dh) |y| {
+        const ty = bilinearTap(@intCast(y), sh, dh);
+        const w1y: V4 = @splat(ty.l1);
+        const w0y: V4 = @splat(1.0 - ty.l1);
+        const row_lo = rgb[@as(usize, ty.lo) * src_row_bytes ..][0..src_row_bytes];
+        const row_hi = rgb[@as(usize, ty.hi) * src_row_bytes ..][0..src_row_bytes];
+        const dst_r = dst[y * dw ..][0..dw];
+        const dst_g = dst[plane + y * dw ..][0..dw];
+        const dst_b = dst[2 * plane + y * dw ..][0..dw];
+
+        for (0..fast_dw) |x| {
+            const src_x = @max(scale_x * (@as(f32, @floatFromInt(x)) + 0.5) - 0.5, 0.0);
+            const x_lo: u32 = @intFromFloat(src_x);
+            const l1x = src_x - @as(f32, @floatFromInt(x_lo));
+            const w1x: V4 = @splat(l1x);
+            const w0x: V4 = @splat(1.0 - l1x);
+            const lo3 = @as(usize, x_lo) * 3;
+            const ab_f: V8 = @floatFromInt(@as(V8u8, row_lo[lo3..][0..8].*));
+            const de_f: V8 = @floatFromInt(@as(V8u8, row_hi[lo3..][0..8].*));
+            const a: V4 = @shuffle(f32, ab_f, undefined, [4]i32{ 0, 1, 2, 3 });
+            const b: V4 = @shuffle(f32, ab_f, undefined, [4]i32{ 3, 4, 5, 6 });
+            const d: V4 = @shuffle(f32, de_f, undefined, [4]i32{ 0, 1, 2, 3 });
+            const e: V4 = @shuffle(f32, de_f, undefined, [4]i32{ 3, 4, 5, 6 });
+            const top = w0x * a + w1x * b;
+            const bottom = w0x * d + w1x * e;
+            const v = w0y * top + w1y * bottom;
+            const norm = (v - mean_v) / std_v;
+            dst_r[x] = norm[0];
+            dst_g[x] = norm[1];
+            dst_b[x] = norm[2];
+        }
+        for (fast_dw..dw) |x| {
+            const src_x = @max(scale_x * (@as(f32, @floatFromInt(x)) + 0.5) - 0.5, 0.0);
+            const x_lo: u32 = @intFromFloat(src_x);
+            const x_hi: u32 = if (x_lo < sw_m1) x_lo + 1 else x_lo;
+            const l1x = src_x - @as(f32, @floatFromInt(x_lo));
+            const w1x: V4 = @splat(l1x);
+            const w0x: V4 = @splat(1.0 - l1x);
+            const lo3 = @as(usize, x_lo) * 3;
+            const hi3 = @as(usize, x_hi) * 3;
+            const a: V4 = @floatFromInt(V4u8{ row_lo[lo3], row_lo[lo3 + 1], row_lo[lo3 + 2], 0 });
+            const b: V4 = @floatFromInt(V4u8{ row_lo[hi3], row_lo[hi3 + 1], row_lo[hi3 + 2], 0 });
+            const d: V4 = @floatFromInt(V4u8{ row_hi[lo3], row_hi[lo3 + 1], row_hi[lo3 + 2], 0 });
+            const e: V4 = @floatFromInt(V4u8{ row_hi[hi3], row_hi[hi3 + 1], row_hi[hi3 + 2], 0 });
+            const top = w0x * a + w1x * b;
+            const bottom = w0x * d + w1x * e;
+            const v = w0y * top + w1y * bottom;
+            const norm = (v - mean_v) / std_v;
+            dst_r[x] = norm[0];
+            dst_g[x] = norm[1];
+            dst_b[x] = norm[2];
+        }
+    }
 }
 
 // ── The tower ──
@@ -772,6 +830,57 @@ test "resizeNormalizedChw matches torch bilinear (align_corners=False) and Image
         .{ .i = 176, .v = 0.0430501 }, .{ .i = 200, .v = 1.7993391 },  .{ .i = 263, .v = -1.2467102 },
     };
     for (picks) |p| try testing.expectApproxEqAbs(p.v, up[p.i], 2e-5);
+}
+
+test "resizeNormalizedChw vectorized path matches scalar reference across edge and odd widths" {
+    const a = testing.allocator;
+    const widths = [_]u32{ 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 33 };
+    for (widths, 0..) |sw, wi| {
+        const sh: u32 = if (wi % 2 == 0) 5 else 9;
+        const rgb = try a.alloc(u8, @as(usize, sh) * sw * 3);
+        defer a.free(rgb);
+        for (0..sh) |r| for (0..sw) |c| for (0..3) |ch| {
+            rgb[(r * sw + c) * 3 + ch] = if ((r + c) % 4 == 0)
+                255
+            else if ((r + c) % 4 == 1)
+                0
+            else
+                @truncate(r * 37 + c * 91 + ch * 53);
+        };
+        const targets = [_][2]u32{
+            .{ sh, sw },
+            .{ 1, 1 },
+            .{ 4, widths[(wi + 3) % widths.len] },
+            .{ 11, widths[(widths.len - 1) - wi] },
+        };
+        for (targets) |t| {
+            const dh = t[0];
+            const dw = t[1];
+            const plane: usize = @as(usize, dh) * dw;
+            const got = try a.alloc(f32, 3 * plane);
+            defer a.free(got);
+            const want = try a.alloc(f32, 3 * plane);
+            defer a.free(want);
+            try resizeNormalizedChw(got, rgb, sh, sw, dh, dw);
+            for (0..dh) |y| {
+                const ty = bilinearTap(@intCast(y), sh, dh);
+                for (0..dw) |x| {
+                    const tx = bilinearTap(@intCast(x), sw, dw);
+                    for (0..3) |c| {
+                        const pa: f32 = @floatFromInt(rgb[(@as(usize, ty.lo) * sw + tx.lo) * 3 + c]);
+                        const pb: f32 = @floatFromInt(rgb[(@as(usize, ty.lo) * sw + tx.hi) * 3 + c]);
+                        const pd: f32 = @floatFromInt(rgb[(@as(usize, ty.hi) * sw + tx.lo) * 3 + c]);
+                        const pe: f32 = @floatFromInt(rgb[(@as(usize, ty.hi) * sw + tx.hi) * 3 + c]);
+                        const top = (1 - tx.l1) * pa + tx.l1 * pb;
+                        const bottom = (1 - tx.l1) * pd + tx.l1 * pe;
+                        const v = (1 - ty.l1) * top + ty.l1 * bottom;
+                        want[c * plane + y * dw + x] = (v - PIXEL_MEAN[c]) / PIXEL_STD[c];
+                    }
+                }
+            }
+            for (want, got) |w, g| try testing.expectEqual(w, g);
+        }
+    }
 }
 
 fn tinyConfig() model_mod.ModelConfig {
