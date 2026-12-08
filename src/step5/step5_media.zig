@@ -879,7 +879,7 @@ test "step5 media: preproc bounds overflow, squareSide has no 728 fallback, and 
     var huge_cfg = testConfig();
     huge_cfg.step5.?.vision_config.?.image_size = 70_000;
     const ovf_vp = preproc(&huge_cfg);
-    try testing.expectEqual(arch_media.Mode.gemma, ovf_vp.mode);
+    try testing.expectEqual(arch_media.Mode.none, ovf_vp.mode);
 
     // 2. squareSide returns 0 (no dead 728*728 fallback) when max_pixels is 0.
     const empty_vp: chat.VisionPreproc = .{ .mode = .step5, .patch = 14, .max_pixels = 0 };

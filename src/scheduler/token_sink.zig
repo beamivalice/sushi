@@ -963,7 +963,7 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
         for (0..50) |_| try gen.generated_ids.appendSlice(testing.allocator, &.{ 7, 8, 9 });
         gen.completion_tokens = @intCast(gen.generated_ids.items.len);
         gen.max_tokens = 512;
-        var proto = rp_mod.Protocol{ .kind = .bare_think };
+        var proto = rp_mod.Protocol{};
         var constraint: decode_constraints.Constraint = .{
             .grammar = undefined,
             .token_bytes = undefined,
@@ -989,7 +989,7 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
         for (0..50) |_| try gen.generated_ids.appendSlice(testing.allocator, &.{ 7, 8, 9 });
         gen.completion_tokens = @intCast(gen.generated_ids.items.len);
         gen.max_tokens = 512;
-        var proto = rp_mod.Protocol{ .kind = .bare_think };
+        var proto = rp_mod.Protocol{};
         var constraint: decode_constraints.Constraint = .{
             .grammar = undefined,
             .token_bytes = undefined,

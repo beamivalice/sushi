@@ -263,7 +263,7 @@ test "spec_commit: mtpRegimeWallMs and specObserveRound track epochs and width t
 
 test "spec_commit: judgeConstraintPending distinguishes reasoning force_boundary, stop, and pad runs" {
     const eos = [_]u32{ 2, 9 };
-    var proto = rp_mod.Protocol{ .kind = .bare_think, .closer_atomic = 9 };
+    var proto = rp_mod.Protocol{ .closer_atomic = 9 };
     var c = Constraint{
         .grammar = undefined,
         .token_bytes = undefined,

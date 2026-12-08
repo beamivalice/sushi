@@ -25,12 +25,11 @@ pub const ImageDetail = enum { auto, low, high };
 
 /// Raw image pixel data for vision encoder (float32, CHW format).
 pub const ImageData = struct {
-    pixels: []const u8, // Gemma: CHW float32 [3*H*W*4]. Qwen: merge-order patches [N*1536*4].
+    pixels: []const u8, // merge-order patches [N*1536*4] for a patch-grid tower.
     width: u32,
     height: u32,
-    // Qwen3-VL only: full patch grid (h=resized_H/patch, w=resized_W/patch). 0 ⇒
-    // Gemma CHW layout. When >0, `pixels` holds the processor's merge-order
-    // pixel_values and the encoder is QwenVision (see src/qwen_vision.zig).
+    // Full patch grid (h=resized_H/patch, w=resized_W/patch): `pixels` holds the
+    // processor's merge-order pixel_values. Every served processor plans one.
     grid_h: u32 = 0,
     grid_w: u32 = 0,
     /// `pixels` is still the encoded file (JPEG/PNG/WebP) and `width`/`height`/`grid_*` are the plan the
@@ -44,9 +43,9 @@ pub const ImageData = struct {
 /// config. Threaded into `parseImageUrlContent`/`decodeImageToPixels` so decode
 /// stays race-safe (no global state) under `--max-concurrent ≥ 2`.
 pub const VisionPreproc = struct {
-    /// Which processor produced `ImageData.pixels`: Gemma's fixed CHW square,
-    /// or one of the patch-grid towers (each with its own resize + patch order).
-    mode: media_mode.Mode = .gemma,
+    /// Which processor produced `ImageData.pixels`: `none` when no enabled arch claims the config, else one of the
+    /// patch-grid towers (each with its own resize + patch order).
+    mode: media_mode.Mode = .none,
     patch: u32 = 16,
     tps: u32 = 2,
     merge: u32 = 2,
@@ -60,8 +59,8 @@ pub const VisionPreproc = struct {
     max_wh_ratio: u32 = 0,
 };
 
-/// Raw mono 16 kHz audio samples for the Gemma 4 12B unified audio embedder.
-/// Bytes are little-endian float32 PCM; the encoder frames them into 640-sample
+/// Raw mono 16 kHz audio samples for a unified audio embedder.
+/// Bytes are little-endian float32 PCM; an encoder frames them into 640-sample
 /// tokens (40 ms @ 16 kHz) and projects each straight into language-model space.
 pub const AudioData = struct {
     samples: []const u8, // Raw float32-LE bytes (n_samples * 4)
@@ -214,7 +213,7 @@ pub const Message = struct {
     /// (`reasoning_content`/`reasoning` on chat completions, `thinking`
     /// blocks on /v1/messages). Templates that persist reasoning across
     /// turns read it; templates that strip history reasoning
-    /// (Qwen, Gemma) never reference the field and render unchanged.
+    /// never reference the field and render unchanged.
     reasoning_content: ?[]const u8 = null,
     /// DeepSeek-V4.1's quick instruction (`action`, `query`, `authority`, ...): the template opens this message's
     /// transition with the instruction's own token instead of a plain assistant turn.
@@ -571,13 +570,9 @@ pub const asks = struct {
         }
         return found;
     }
-    /// It prints Gemma 4's `<|channel>`.
-    pub fn channels(f: *const Facts) bool {
-        return f.emits("<|channel>");
-    }
     /// It reads `enable_thinking` or prints a think opener: the model can produce reasoning_content.
     pub fn reasoning(f: *const Facts) bool {
-        return enableThinking(f) or f.emits("<think>") or f.emits("thought") or f.emits("<|channel>");
+        return enableThinking(f) or f.emits("<think>") or f.emits("thought");
     }
 };
 
@@ -1998,8 +1993,7 @@ pub fn templateConsumesEffort(chat_config: *const ChatConfig) bool {
     return asks.effort(chat_config.facts());
 }
 
-/// The model can produce reasoning_content: its template reads `enable_thinking` or prints a think opener (`<think>`,
-/// Gemma 4's `<|channel>thought`).
+/// The model can produce reasoning_content: its template reads `enable_thinking` or prints a think opener (`<think>`).
 pub fn templateSupportsThinking(chat_config: *const ChatConfig) bool {
     return asks.reasoning(chat_config.facts());
 }
@@ -2008,11 +2002,6 @@ pub fn templateSupportsThinking(chat_config: *const ChatConfig) bool {
 /// a generated tag needs one unambiguous literal spelling, else the unsupported-format fallback stays.
 pub fn templateThinkOpener(chat_config: *const ChatConfig) ?[]const u8 {
     return asks.thinkOpener(chat_config.facts());
-}
-
-/// It prints Gemma 4's `<|channel>`: reasoning rides channels, not think tags.
-pub fn templateUsesChannels(chat_config: *const ChatConfig) bool {
-    return asks.channels(chat_config.facts());
 }
 
 /// OpenAI's effort vocabulary -> the scale dialect, the JSON value a `thinking_mode` encoder takes (DeepSeek-V4.1):

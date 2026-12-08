@@ -160,7 +160,7 @@ const Fixture = struct {
         errdefer self.schema.deinit();
         self.grammar = try json_grammar.Grammar.init(a, &self.schema);
         self.candidates = .{ think_close, think_close_json, think_close_bad };
-        self.proto = .{ .kind = .bare_think };
+        self.proto = .{};
         try testing.expect(self.proto.setCloser(rp.BARE_THINK_CLOSER));
         self.proto.closer_span_candidates = &self.candidates;
         self.pstate = .{ .phase = start };

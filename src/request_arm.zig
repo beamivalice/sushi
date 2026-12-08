@@ -303,35 +303,24 @@ pub fn resolveReasoningProtocol(
     defer allocator.free(tail);
     const trimmed = std.mem.trimEnd(u8, tail, "\n\r\t ");
 
-    const kind: rp_mod.Kind = if (chat_mod.templateUsesChannels(chat_config))
-        .gemma
-    else
-        .bare_think;
-    proto_out.* = .{ .kind = kind };
     const proto = proto_out;
-    if (kind != .bare_think) {
-        proto.configureChannels();
-        if (!proto.startFromPrompt(tail)) return false;
-    } else {
-        switch (think_tags.promptThinkTailClass(trimmed)) {
-            .bare => {
-                proto.kind = .bare_think;
+    proto_out.* = .{};
+    switch (think_tags.promptThinkTailClass(trimmed)) {
+        .bare => {
+            if (!proto.setCloser(think_tags.BARE_THINK_CLOSER)) return false;
+        },
+        .none => {
+            // A turn the template opens and then fills leaves the opener behind text (e.g.
+            // DeepSeek-V4.1's `latest_reminder`), so scan the whole prompt for a plain `<think>`.
+            if (promptOpensThink(allocator, tok, prompt_ids)) {
                 if (!proto.setCloser(think_tags.BARE_THINK_CLOSER)) return false;
-            },
-            .none => {
-                // A turn the template opens and then fills leaves the opener behind text (e.g.
-                // DeepSeek-V4.1's `latest_reminder`), so scan the whole prompt for a plain `<think>`.
-                if (promptOpensThink(allocator, tok, prompt_ids)) {
-                    proto.kind = .bare_think;
-                    if (!proto.setCloser(think_tags.BARE_THINK_CLOSER)) return false;
-                } else {
-                    const opener = chat_mod.templateThinkOpener(chat_config) orelse return false;
-                    var closer_buf: [rp_mod.MAX_MARKER_BYTES]u8 = undefined;
-                    const close = std.fmt.bufPrint(&closer_buf, "</{s}", .{opener[1..]}) catch return false;
-                    if (!proto.setOpener(opener) or !proto.setCloser(close)) return false;
-                }
-            },
-        }
+            } else {
+                const opener = chat_mod.templateThinkOpener(chat_config) orelse return false;
+                var closer_buf: [rp_mod.MAX_MARKER_BYTES]u8 = undefined;
+                const close = std.fmt.bufPrint(&closer_buf, "</{s}", .{opener[1..]}) catch return false;
+                if (!proto.setOpener(opener) or !proto.setCloser(close)) return false;
+            }
+        },
     }
 
     var final_header: [rp_mod.MAX_MARKER_BYTES]u8 = undefined;
@@ -366,14 +355,6 @@ pub fn resolveReasoningProtocol(
     if (proto.closer_atomic) |id| {
         proto.specials[proto.special_len] = .{ .id = id, .text = closer.text };
         proto.special_len += 1;
-    }
-    for ([_][]const u8{
-        "<|channel>", "<channel|>",
-    }) |text| {
-        if (tok.specialTokenId(text)) |id| {
-            proto.specials[proto.special_len] = .{ .id = id, .text = text };
-            proto.special_len += 1;
-        }
     }
     return true;
 }

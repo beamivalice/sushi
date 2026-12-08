@@ -159,7 +159,6 @@ test "Step-5's template probes: function_tag dialect, <tool_call> opener, forced
     try std.testing.expect(chat.templateConsumesEffort(&config));
     try std.testing.expect(chat.templateTakesPreserveThinking(&config));
     try std.testing.expect(chat.templateSupportsThinking(&config));
-    try std.testing.expect(!chat.templateUsesChannels(&config));
     try std.testing.expectEqualStrings("<think>", chat.templateThinkOpener(&config).?);
 
     try std.testing.expectEqual(@as(?@import("../tool_syntax.zig").Dialect, .function_tag), try chat.callDialect(a, &config));

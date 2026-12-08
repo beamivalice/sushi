@@ -1,5 +1,6 @@
-//! Which image processor produced a request's pixels: `gemma`'s fixed square, or the mode each enabled arch's `media`
-//! declares as an enum literal (`pub const mode = .qwen;`). A separate file so `chat.zig`, which is MLX-free, can name it.
+//! Which image processor produced a request's pixels: `none` when no enabled arch claims the config, or the mode each
+//! enabled arch's `media` declares as an enum literal (`pub const mode = .qwen;`). A separate file so `chat.zig`, which
+//! is MLX-free, can name it.
 const std = @import("std");
 const registry = @import("registry.zig");
 
@@ -7,7 +8,7 @@ pub const Mode = blk: {
     const tags = std.meta.tags(registry.Tag);
     var names: [tags.len + 1][]const u8 = undefined;
     var values: [tags.len + 1]u8 = undefined;
-    names[0] = "gemma";
+    names[0] = "none";
     values[0] = 0;
     for (tags, 1..) |t, i| {
         names[i] = @tagName(registry.Mod(t).media.mode);

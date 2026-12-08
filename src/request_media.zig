@@ -787,6 +787,7 @@ pub fn responsesMediaRefusal(pi: *const responses_mod.ParsedInput) ?MediaFault {
 
 /// `responses.ImageUrlDecoder`: decode into `list`, or say why not.
 pub fn decodeImageUrlInto(allocator: std.mem.Allocator, list: *std.ArrayList(chat_mod.ImageData), url: []const u8, vp: chat_mod.VisionPreproc) ?[]const u8 {
+    if (!arch_media.servesMode(vp.mode)) return "image_url is not supported by this model";
     return appendImageUrlContentWithReason(allocator, list, url, .auto, vp);
 }
 
@@ -1380,8 +1381,8 @@ fn monotonicNs() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
-/// Decode an `input_audio.data` payload into raw float32-LE PCM samples for the
-/// Gemma 4 12B unified audio embedder. Accepts a bare base64 string or a
+/// Decode an `input_audio.data` payload into raw float32-LE PCM samples for a
+/// unified audio embedder. Accepts a bare base64 string or a
 /// `data:audio/...;base64,...` URL. The decoded bytes are interpreted as
 /// little-endian float32 mono samples at 16 kHz (the client resamples). Returns
 /// null on decode failure or a non-multiple-of-4 byte length.
@@ -1397,10 +1398,7 @@ fn parseAudioContent(allocator: std.mem.Allocator, data: []const u8) ?chat_mod.A
     return .{ .samples = raw_buf };
 }
 
-/// Decode a JPEG/PNG/GIF/BMP image buffer to float32 CHW pixels, resized to target_size.
-/// Uses stb_image for decoding, then nearest-neighbor resize + CHW conversion.
-/// Decode an image content URL into preprocessed float32 CHW pixels. Supports:
-///   data:image/x-mlx-pixels;base64,... (already-preprocessed float32 CHW)
+/// Decode an image content URL into the processor's pixel buffer. Supports:
 ///   data:image/jpeg|png|webp|...;base64,... (decoded + resized via stb_image / libwebp)
 /// Returns null on any decode failure (caller treats as missing image).
 /// Derive per-request image preprocessing params from the loaded model config.
@@ -1409,7 +1407,7 @@ pub fn visionPreprocFromConfig(config: *const model_mod.ModelConfig) chat_mod.Vi
 }
 
 test "visionPreprocFromConfig threads each tower's processor bounds" {
-    try std.testing.expectEqual(.gemma, visionPreprocFromConfig(&.{}).mode);
+    try std.testing.expectEqual(.none, visionPreprocFromConfig(&.{}).mode);
 
     const qwen_config: model_mod.ModelConfig = .{
         .qwen_vision = true,
@@ -1455,20 +1453,17 @@ test "visionPreprocFromConfig threads each tower's processor bounds" {
     }
 }
 
-test "an x-mlx-pixels payload is refused by a patch-grid tower (it is a Gemma format)" {
-    // Live crash 2026-08-11: the app preprocesses images into Gemma's square
-    // `x-mlx-pixels` buffer unless it recognises the arch, so a patch-grid model got
+test "an x-mlx-pixels payload is refused by every served processor" {
+    // Live crash 2026-08-11: a client preprocessed images into a fixed-square
+    // `x-mlx-pixels` buffer unless it recognised the arch, so a patch-grid model got
     // one. That buffer carries NO patch grid, so the encode routed to the SigLIP
     // `forward` — whose weights are null sentinels on a patch-grid encoder —
     // and killed the server. The original image is unrecoverable from it (already
     // resized and normalized), so the only honest answer is to refuse the block.
     const url = "data:image/x-mlx-pixels;base64,AAAAAM3MzD3NzEw+mpmZPs3MzD4AAAA/mpkZPzMzMz/NzEw/ZmZmPwAAgD/NzIw/";
-    const gemma = parseImageUrlContent(std.testing.allocator, url, .{}) orelse return error.GemmaMustAccept;
-    defer std.testing.allocator.free(gemma.pixels);
-    try std.testing.expectEqual(@as(u32, 2), gemma.width);
-    try std.testing.expectEqual(@as(u32, 0), gemma.grid_h);
+    try std.testing.expect(parseImageUrlContent(std.testing.allocator, url, .{}) == null);
 
-    for ([_]chat_mod.VisionPreproc{ .{ .mode = arch_media.modeNamed("mimo") orelse .gemma }, .{ .mode = arch_media.modeNamed("qwen") orelse .gemma } }) |vp| {
+    for ([_]chat_mod.VisionPreproc{ .{ .mode = arch_media.modeNamed("mimo") orelse .none }, .{ .mode = arch_media.modeNamed("qwen") orelse .none } }) |vp| {
         if (!arch_media.servesMode(vp.mode)) continue;
         try std.testing.expect(parseImageUrlContent(std.testing.allocator, url, vp) == null);
     }
@@ -1740,40 +1735,17 @@ fn parseImageUrlContentResult(allocator: std.mem.Allocator, url: []const u8, vp:
 
     const mime = url[0..sep];
     if (std.mem.eql(u8, mime, "data:image/x-mlx-pixels")) {
-        // Already preprocessed float32 CHW pixels — a GEMMA format. It carries
-        // no patch grid and the source image cannot be recovered from it, so a
-        // patch-grid tower has to refuse rather than hand a gridless buffer to
-        // an encoder that has no SigLIP weights.
-        if (vp.mode != .gemma) {
-            log.warn("Dropping x-mlx-pixels image: {s} needs server-side preprocessing (send the encoded image instead)\n", .{@tagName(vp.mode)});
-            allocator.free(raw_buf);
-            return .unreadable;
-        }
-        if (raw_buf.len % 4 != 0) {
-            allocator.free(raw_buf);
-            return .unreadable;
-        }
-        const n_pixels = raw_buf.len / 4;
-        const per_channel = n_pixels / 3;
-        const side = std.math.sqrt(per_channel);
-        if (side > 0 and side * side == per_channel and n_pixels == 3 * side * side) {
-            if (side > MAX_IMAGE_EDGE or !imageDimsWithinCap(@intCast(side), @intCast(side))) {
-                allocator.free(raw_buf);
-                return .too_large;
-            }
-            return .{ .ok = .{
-                .pixels = raw_buf,
-                .width = @intCast(side),
-                .height = @intCast(side),
-            } };
-        }
+        // A retired client-side preprocessing format: float32 CHW pixels with no
+        // patch grid and no recoverable source image. No served processor takes
+        // it, so the block is refused by name rather than handed to an encoder.
+        log.warn("Dropping x-mlx-pixels image: {s} takes no preprocessed pixels (send the encoded image instead)\n", .{@tagName(vp.mode)});
         allocator.free(raw_buf);
         return .unreadable;
     }
 
     if (std.mem.startsWith(u8, mime, "data:image/")) {
         // JPEG/PNG/GIF/BMP/WebP — probe header before allocating decode buffers, then
-        // decode + resize + convert to float32 CHW (Gemma) or smart-resized patches.
+        // decode + resize + convert to the processor's pixel_values.
         defer allocator.free(raw_buf);
         switch (probeImageHeader(raw_buf)) {
             .too_large => return .too_large,
@@ -1853,7 +1825,7 @@ fn imageUrlContent(allocator: std.mem.Allocator, url: []const u8, vp: chat_mod.V
 }
 
 fn imageUrlContentResult(allocator: std.mem.Allocator, url: []const u8, vp: chat_mod.VisionPreproc) ImageUrlOutcome {
-    if (vp.mode != .gemma) if (std.mem.indexOf(u8, url, ";base64,")) |sep| {
+    if (vp.mode != .none) if (std.mem.indexOf(u8, url, ";base64,")) |sep| {
         if (isDecodedImageMime(url[0..sep])) return planEncodedImageResult(allocator, url[sep + 8 ..], vp);
     };
     return parseImageUrlContentResult(allocator, url, vp);
@@ -1955,6 +1927,10 @@ pub const RequestMedia = struct {
     pub fn addImageWithDetail(self: *RequestMedia, slot: usize, url: ?[]const u8, detail: chat_mod.ImageDetail, vp: chat_mod.VisionPreproc, pos: WirePos) bool {
         self.n_images += 1;
         if (self.n_images > chat_mod.MAX_REQUEST_IMAGES or self.fault != null) return false;
+        if (!arch_media.servesMode(vp.mode)) {
+            self.fault = MediaFault.init(false, "{s}[{d}]: image_url is not supported by this model", .{ pos.list, pos.index });
+            return false;
+        }
         const u = url orelse {
             self.fault = imageDecodeFault(pos, "the part carries no image URL or base64 data");
             return false;
@@ -2304,8 +2280,9 @@ fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8) ?DecodedRgb
 }
 
 fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp: chat_mod.VisionPreproc) ?chat_mod.ImageData {
+    // No enabled arch serves this processor: refuse before spending the decode.
+    if (!arch_media.servesMode(vp.mode)) return null;
     if (archDecodeTilePayload(allocator, encoded, vp)) |tile| return tile;
-    const target: u32 = 768; // Gemma 4 default for square images
 
     const src = decodeRgbOwned(allocator, encoded) orelse return null;
     defer src.deinit(allocator);
@@ -2319,61 +2296,28 @@ fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp: ch
     // (x/255−0.5)/0.5 (both processors use mean/std 0.5), then emit that
     // processor's pixel_values. `grid_h/grid_w` carry the full patch grid;
     // token count = (gh/merge)·(gw/merge). Qwen bounds the PIXEL area.
-    if (vp.mode != .gemma) {
-        const plan = arch_media.planImage(vp, src_w, src_h) orelse return null;
-        const rh = plan.height;
-        const rw = plan.width;
-        const C: u32 = 3;
-        const gh = rh / vp.patch;
-        const gw = rw / vp.patch;
-        const n: usize = @as(usize, gh) * gw;
-        const feat: usize = @as(usize, C) * vp.tps * vp.patch * vp.patch;
-        const plane: usize = @as(usize, rh) * rw;
+    const plan = arch_media.planImage(vp, src_w, src_h) orelse return null;
+    const rh = plan.height;
+    const rw = plan.width;
+    const C: u32 = 3;
+    const gh = rh / vp.patch;
+    const gw = rw / vp.patch;
+    const n: usize = @as(usize, gh) * gw;
+    const feat: usize = @as(usize, C) * vp.tps * vp.patch * vp.patch;
+    const plane: usize = @as(usize, rh) * rw;
 
-        const chw = allocator.alloc(f32, @as(usize, C) * plane) catch return null;
-        defer allocator.free(chw);
-        const source_len: usize = @as(usize, src_h) * src_w * C;
-        arch_media.normalizeChw(allocator, vp, chw, px[0..source_len], src_h, src_w, rh, rw, vp.tps) catch return null;
+    const chw = allocator.alloc(f32, @as(usize, C) * plane) catch return null;
+    defer allocator.free(chw);
+    const source_len: usize = @as(usize, src_h) * src_w * C;
+    arch_media.normalizeChw(allocator, vp, chw, px[0..source_len], src_h, src_w, rh, rw, vp.tps) catch return null;
 
-        const pv_f32 = allocator.alloc(f32, n * feat) catch return null;
-        defer allocator.free(pv_f32);
-        vision_common.buildPixelValues(pv_f32, chw, C, rh, rw, vp.patch, vp.tps, vp.merge);
-        const pv_bytes = allocator.alloc(u8, n * feat * 4) catch return null;
-        @memcpy(pv_bytes, std.mem.sliceAsBytes(pv_f32));
-        log.info("  Decoded {d}x{d} image → {s} grid {d}x{d} ({d} tokens, resized {d}x{d})\n", .{ src_w, src_h, @tagName(vp.mode), gh, gw, n / (@as(usize, vp.merge) * vp.merge), rw, rh });
-        return .{ .pixels = pv_bytes, .width = rw, .height = rh, .grid_h = gh, .grid_w = gw };
-    }
-
-    // Allocate float32 CHW output: [3, target, target]
-    const out_size = 3 * target * target;
-    const out_buf = allocator.alloc(u8, out_size * 4) catch return null;
-
-    // Bilinear resize + HWC→CHW + rescale to [0,1]
-    for (0..target) |ty| {
-        for (0..target) |tx| {
-            // Map target pixel to source coordinates
-            const sx_f: f32 = @as(f32, @floatFromInt(tx)) * @as(f32, @floatFromInt(src_w)) / @as(f32, @floatFromInt(target));
-            const sy_f: f32 = @as(f32, @floatFromInt(ty)) * @as(f32, @floatFromInt(src_h)) / @as(f32, @floatFromInt(target));
-
-            // Nearest-neighbor for simplicity (bilinear adds complexity for marginal benefit here)
-            const sx: u32 = @min(@as(u32, @intFromFloat(sx_f)), src_w - 1);
-            const sy: u32 = @min(@as(u32, @intFromFloat(sy_f)), src_h - 1);
-
-            const src_idx = (sy * src_w + sx) * 3;
-            const dst_idx = ty * target + tx;
-
-            // CHW: channel 0 (R), channel 1 (G), channel 2 (B)
-            const r: f32 = @as(f32, @floatFromInt(px[src_idx + 0])) / 255.0;
-            const g: f32 = @as(f32, @floatFromInt(px[src_idx + 1])) / 255.0;
-            const b: f32 = @as(f32, @floatFromInt(px[src_idx + 2])) / 255.0;
-            @memcpy(out_buf[(0 * target * target + dst_idx) * 4 ..][0..4], std.mem.asBytes(&r));
-            @memcpy(out_buf[(1 * target * target + dst_idx) * 4 ..][0..4], std.mem.asBytes(&g));
-            @memcpy(out_buf[(2 * target * target + dst_idx) * 4 ..][0..4], std.mem.asBytes(&b));
-        }
-    }
-
-    log.info("  Decoded {d}x{d} image → {d}x{d} float32 CHW\n", .{ src_w, src_h, target, target });
-    return .{ .pixels = out_buf, .width = target, .height = target };
+    const pv_f32 = allocator.alloc(f32, n * feat) catch return null;
+    defer allocator.free(pv_f32);
+    vision_common.buildPixelValues(pv_f32, chw, C, rh, rw, vp.patch, vp.tps, vp.merge);
+    const pv_bytes = allocator.alloc(u8, n * feat * 4) catch return null;
+    @memcpy(pv_bytes, std.mem.sliceAsBytes(pv_f32));
+    log.info("  Decoded {d}x{d} image → {s} grid {d}x{d} ({d} tokens, resized {d}x{d})\n", .{ src_w, src_h, @tagName(vp.mode), gh, gw, n / (@as(usize, vp.merge) * vp.merge), rw, rh });
+    return .{ .pixels = pv_bytes, .width = rw, .height = rh, .grid_h = gh, .grid_w = gw };
 }
 
 const VideoDecodeOutcome = union(enum) {
@@ -4170,14 +4114,15 @@ test "R3A-02: image and video pixel decoders do not alignCast 1-byte-aligned buf
         }
     };
 
-    // Gemma image decode with shifted FixedBufferAllocator.
+    // Patch-grid image decode with shifted FixedBufferAllocator.
     {
         const backing = try std.testing.allocator.alloc(u8, 16 * 1024 * 1024);
         defer std.testing.allocator.free(backing);
         var fba = std.heap.FixedBufferAllocator.init(backing);
         const a = fba.allocator();
         _ = try a.alloc(u8, 1);
-        const vp: chat_mod.VisionPreproc = .{ .mode = .gemma };
+        const vp: chat_mod.VisionPreproc = .{ .mode = arch_media.modeNamed("qwen") orelse .none, .patch = 16, .merge = 2, .tps = 2 };
+        if (!arch_media.servesMode(vp.mode)) return error.SkipZigTest;
         const img = parseImageUrlContent(a, test_png_1x1, vp) orelse return error.DecodeFailed;
         try std.testing.expect(img.width > 0 and img.height > 0);
     }
@@ -4223,11 +4168,12 @@ test "R3A-02: image and video pixel decoders do not alignCast 1-byte-aligned buf
     }
 }
 
-test "R3A-07: x-mlx-pixels rejects non-multiple-of-4 trailing bytes" {
+test "R3A-07: x-mlx-pixels is refused whatever its byte length" {
     const a = std.testing.allocator;
-    const vp: chat_mod.VisionPreproc = .{ .mode = .gemma };
+    const vp: chat_mod.VisionPreproc = .{ .mode = arch_media.modeNamed("qwen") orelse .none };
+    if (!arch_media.servesMode(vp.mode)) return error.SkipZigTest;
 
-    // 13 bytes = 3 f32 values (1x1x3 CHW) + 1 trailing corrupt byte -> must be rejected.
+    // 13 bytes = 3 f32 values (1x1x3 CHW) + 1 trailing corrupt byte -> rejected.
     {
         const raw: [13]u8 = @splat(0);
         const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
@@ -4240,7 +4186,8 @@ test "R3A-07: x-mlx-pixels rejects non-multiple-of-4 trailing bytes" {
         try std.testing.expect(got == null);
     }
 
-    // Exact 12 bytes (1x1x3 f32 CHW) -> accepted.
+    // Exact 12 bytes (1x1x3 f32 CHW) -> still rejected: the format is retired and
+    // carries no patch grid, so no served processor can take it.
     {
         const raw: [12]u8 = @splat(0);
         const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
@@ -4248,11 +4195,9 @@ test "R3A-07: x-mlx-pixels rejects non-multiple-of-4 trailing bytes" {
         _ = std.base64.standard.Encoder.encode(b64, &raw);
         const url = try std.fmt.allocPrint(a, "data:image/x-mlx-pixels;base64,{s}", .{b64});
         defer a.free(url);
-        const got = parseImageUrlContent(a, url, vp) orelse return error.ExpectedValidPixels;
-        defer a.free(got.pixels);
-        try std.testing.expectEqual(@as(u32, 1), got.width);
-        try std.testing.expectEqual(@as(u32, 1), got.height);
-        try std.testing.expectEqual(@as(usize, 12), got.pixels.len);
+        const got = parseImageUrlContent(a, url, vp);
+        defer if (got) |img| a.free(img.pixels);
+        try std.testing.expect(got == null);
     }
 }
 

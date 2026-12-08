@@ -275,7 +275,7 @@ test "mtpRefusal: a constraint speculates only where the drafter verifies rows u
     c.row_masks = true;
     try testing.expect(mtpRefusal(.{ .constraint = &c }) == null);
     try testing.expect(drafterEligible(.{ .constraint = &c }));
-    var proto = rp_mod.Protocol{ .kind = .bare_think };
+    var proto = rp_mod.Protocol{};
     c.proto = &proto;
     c.pstate = .{ .phase = .reasoning };
     try testing.expect(mtpRefusal(.{ .constraint = &c }) == null);
