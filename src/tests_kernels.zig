@@ -38,6 +38,7 @@ test {
     _ = @import("verify_qmm.zig");
     _ = @import("tensor/arena.zig");
     _ = @import("tensor/core_test.zig");
+    _ = @import("tensor/ops.zig");
     _ = @import("tensor/pass.zig");
     _ = @import("tensor/pool.zig");
     _ = @import("tensor/kernel.zig");
