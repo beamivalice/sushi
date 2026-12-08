@@ -731,14 +731,16 @@ fn encodeF32ToDtype(allocator: std.mem.Allocator, dtype: OutDtype, src: []const 
             return out;
         },
         .bf16 => {
-            const halves = try allocator.alloc(u16, src.len);
-            defer allocator.free(halves);
-            pack.bf16FromF32Slice(src, halves);
-            if (comptime @import("builtin").cpu.arch.endian() == .big) {
-                for (halves) |*h| h.* = @byteSwap(h.*);
-            }
             const out = try allocator.alloc(u8, src.len * 2);
-            @memcpy(out, std.mem.sliceAsBytes(halves));
+            // Convert in stack chunks straight into the LE output: no second full-size buffer.
+            var chunk: [1024]u16 = undefined;
+            var i: usize = 0;
+            while (i < src.len) {
+                const n = @min(chunk.len, src.len - i);
+                pack.bf16FromF32Slice(src[i..][0..n], chunk[0..n]);
+                for (chunk[0..n], 0..) |h, k| std.mem.writeInt(u16, out[(i + k) * 2 ..][0..2], h, .little);
+                i += n;
+            }
             return out;
         },
         .f16 => {

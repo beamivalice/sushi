@@ -620,3 +620,91 @@ test "gptq: the eight-lane dequantized weights keep Inf, NaN and signed-zero sca
         try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
     }
 }
+
+// `propagateBlock` runs eight columns per vector and finishes the rest one at a time: a width that is not a
+// multiple of eight must still match the scalar accumulation bit for bit.
+test "gptq: the eight-lane block propagation matches the scalar tail at odd widths" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(74);
+    const r = prng.random();
+    // in = 128 + width, so the last block leaves a width of 1..15 columns.
+    const widths = [_]usize{ 1, 2, 3, 7, 8, 9, 12, 13, 15 };
+    for (widths) |width| {
+        const in = block + width;
+        const u = try t.allocator.alloc(f32, in * in);
+        defer t.allocator.free(u);
+        const errs = try t.allocator.alloc(f32, row_tile * block);
+        defer t.allocator.free(errs);
+        const acc = try t.allocator.alloc(f32, row_tile * in);
+        defer t.allocator.free(acc);
+        const want = try t.allocator.alloc(f32, row_tile * in);
+        defer t.allocator.free(want);
+        const got = try t.allocator.alloc(f32, row_tile * in);
+        defer t.allocator.free(got);
+        for (u) |*v| v.* = r.floatNorm(f32);
+        for (errs) |*v| v.* = r.floatNorm(f32);
+        for (want) |*v| v.* = r.floatNorm(f32);
+        @memcpy(got, want);
+        const b0: usize = 0;
+        const b1: usize = block;
+        for (0..row_tile) |i| @memset(acc[i * in ..][0..width], 0);
+        for (b0..b1) |k| {
+            const urow = u[k * in + b1 ..][0..width];
+            for (0..row_tile) |i| {
+                const e = errs[i * block + (k - b0)];
+                for (acc[i * in ..][0..width], urow) |*x, uv| x.* += e * uv;
+            }
+        }
+        for (0..row_tile) |i| {
+            for (want[i * in + b1 ..][0..width], acc[i * in ..][0..width]) |*x, d| x.* -= d;
+        }
+        propagateBlock(acc, got, errs, u, in, b0, b1, row_tile, in);
+        for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+// `materializeDeq` runs eight codes per vector and finishes the rest one at a time: a group whose length is not a
+// multiple of eight, and a last group shorter than `g`, must both match the scalar materialization.
+test "gptq: the eight-lane dequantized weights match the scalar tail at odd group lengths" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(75);
+    const r = prng.random();
+    const cases = [_][3]usize{
+        .{ 1, 13, 8 },  .{ 2, 15, 8 },  .{ 3, 17, 8 },  .{ 5, 31, 16 },
+        .{ 7, 33, 16 }, .{ 9, 63, 32 }, .{ 4, 65, 64 }, .{ 11, 127, 64 },
+        .{ 6, 129, 128 }, .{ 3, 200, 64 },
+    };
+    for (cases) |c| {
+        const out = c[0];
+        const in = c[1];
+        const g = c[2];
+        const groups = (in + g - 1) / g;
+        const codes = try t.allocator.alloc(u8, out * in);
+        defer t.allocator.free(codes);
+        const scales = try t.allocator.alloc(u16, out * groups);
+        defer t.allocator.free(scales);
+        const biases = try t.allocator.alloc(u16, out * groups);
+        defer t.allocator.free(biases);
+        const want = try t.allocator.alloc(f32, out * in);
+        defer t.allocator.free(want);
+        const got = try t.allocator.alloc(f32, out * in);
+        defer t.allocator.free(got);
+        for (codes) |*v| v.* = r.int(u8);
+        for (scales) |*v| {
+            var bits: u16 = r.int(u16);
+            if ((bits & 0x7F80) == 0x7F80) bits &= 0x807F;
+            v.* = bits;
+        }
+        for (biases) |*v| {
+            var bits: u16 = r.int(u16);
+            if ((bits & 0x7F80) == 0x7F80) bits &= 0x807F;
+            v.* = bits;
+        }
+        for (0..out) |i| for (0..in) |c2| {
+            const grp = c2 / g;
+            want[i * in + c2] = @as(f32, @floatFromInt(codes[i * in + c2])) * bf16Value(scales[i * groups + grp]) + bf16Value(biases[i * groups + grp]);
+        };
+        for (0..out) |i| materializeDeq(got[i * in ..][0..in], codes[i * in ..][0..in], scales[i * groups ..][0..groups], biases[i * groups ..][0..groups], in, g);
+        for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}

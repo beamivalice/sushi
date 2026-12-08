@@ -188,11 +188,13 @@ fn record(trunk: *Trunk, tensor: []const u8, file: []const u8) !void {
 
 pub fn bf16FromF32(v: f32) u16 {
     const bits: u32 = @bitCast(v);
-    return @truncate((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+    // Wrapping: a negative NaN with a low half >= 0x8000 (e.g. 0xFFFF_FFFF) carries past u32.
+    return @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
 }
 
 const Bf16Words = @Vector(8, u32);
 const Bf16Halves = @Vector(8, u16);
+const Bf16Shift = @Vector(8, u5);
 
 /// `bf16FromF32` over a whole slice, eight elements per vector: the identical integer expression on
 /// `@Vector(8, u32)` lanes and the same `@truncate`, so every input (NaN, Inf, subnormals, ties) narrows to
@@ -201,11 +203,11 @@ pub fn bf16FromF32Slice(src: []const f32, out: []u16) void {
     std.debug.assert(out.len >= src.len);
     const bias: Bf16Words = @splat(0x7fff);
     const one: Bf16Words = @splat(1);
-    const shift: Bf16Words = @splat(16);
+    const shift: Bf16Shift = @splat(16);
     var i: usize = 0;
     while (i + 8 <= src.len) : (i += 8) {
         const bits: Bf16Words = @bitCast(src[i..][0..8].*);
-        const rounded = (bits + bias + ((bits >> shift) & one)) >> shift;
+        const rounded = (bits +% bias +% ((bits >> shift) & one)) >> shift;
         const narrow: Bf16Halves = @truncate(rounded);
         out[i..][0..8].* = narrow;
     }
@@ -1390,7 +1392,7 @@ test "pack: the eight-lane bf16 narrowing keeps every NaN, Inf, subnormal and ti
         0x0000_0000, 0x8000_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0xFFC0_0000,
         0x0000_0001, 0x807F_FFFF, 0x7F7F_FFFF, 0xFF7F_FFFF, 0x3F80_0000, 0xBF80_0000,
         0x0080_0000, 0x8080_0000, 0x7FFF_FFFF, 0x3F80_8000, 0x3F80_7FFF,
-        0x7F7F_8000, 0x7F7F_FFFF, 0x0000_8000, 0x0000_7FFF,
+        0x7F7F_8000, 0x7F7F_FFFF, 0x0000_8000, 0x0000_7FFF, 0xFFFF_8000, 0xFFFF_FFFF,
     };
     const n = specials.len * 8;
     const src = try t.allocator.alloc(f32, n);

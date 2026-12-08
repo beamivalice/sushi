@@ -147,7 +147,7 @@ fn hadamardRowsF32(m: []f32, rows: usize, cols: usize) void {
             }
         }
         var c: usize = 0;
-        while (c + had_lanes <= blk.len) : (c += had_lanes) blk[c..][0..had_lanes].* = blk[c..][0..had_lanes].* * vs;
+        while (c + had_lanes <= blk.len) : (c += had_lanes) blk[c..][0..had_lanes].* = @as(HadVec, blk[c..][0..had_lanes].*) * vs;
         while (c < blk.len) : (c += 1) blk[c] *= scale;
     }
 }
@@ -1608,6 +1608,65 @@ test "quantize: the eight-lane LDLQ feedback row keeps NaN, Inf, subnormals and 
     for (want, err) |*c, e| c.* = @mulAdd(f32, lv, e, c.*);
     fmaRow(dst, err, lv);
     for (want, dst) |x, y| {
+        if (std.math.isNan(x) and std.math.isNan(y)) continue;
+        try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+// `hadamardRowsF32` runs eight columns per vector and finishes the rest one at a time, so a column count that is
+// not a multiple of eight must still match the scalar transform bit for bit.
+test "quantize: the eight-lane row Hadamard equals the scalar transform at odd column counts" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(66);
+    const r = prng.random();
+    const cases = [_][2]usize{
+        .{ 128, 1 },  .{ 128, 7 },  .{ 128, 13 }, .{ 128, 15 }, .{ 128, 17 }, .{ 128, 31 },
+        .{ 128, 33 }, .{ 256, 13 }, .{ 384, 129 }, .{ 128, 255 }, .{ 128, 257 },
+    };
+    for (cases) |c| {
+        const rows = c[0];
+        const cols = c[1];
+        const m = try t.allocator.alloc(f32, rows * cols);
+        defer t.allocator.free(m);
+        for (m) |*v| v.* = r.floatNorm(f32);
+        const want = try t.allocator.dupe(f32, m);
+        defer t.allocator.free(want);
+        var v: [had_dim]f32 = undefined;
+        var b: usize = 0;
+        while (b < rows) : (b += had_dim) for (0..cols) |c2| {
+            for (0..had_dim) |k| v[k] = want[(b + k) * cols + c2];
+            fwht(f32, &v);
+            for (0..had_dim) |k| want[(b + k) * cols + c2] = v[k];
+        };
+        hadamardRows(f32, m, rows, cols);
+        for (want, m) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "quantize: the eight-lane row Hadamard keeps NaN, Inf, subnormals and signed zeros at odd column counts" {
+    const t = std.testing;
+    const rows = 128;
+    const cols = 13;
+    const m = try t.allocator.alloc(f32, rows * cols);
+    defer t.allocator.free(m);
+    const specials = [_]f32{
+        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
+        -1.0,              0.5,               -0.5,                   3.0,
+    };
+    for (m, 0..) |*v, i| v.* = specials[i % specials.len];
+    const want = try t.allocator.dupe(f32, m);
+    defer t.allocator.free(want);
+    var v: [had_dim]f32 = undefined;
+    var b: usize = 0;
+    while (b < rows) : (b += had_dim) for (0..cols) |c| {
+        for (0..had_dim) |k| v[k] = want[(b + k) * cols + c];
+        fwht(f32, &v);
+        for (0..had_dim) |k| want[(b + k) * cols + c] = v[k];
+    };
+    hadamardRows(f32, m, rows, cols);
+    for (want, m) |x, y| {
         if (std.math.isNan(x) and std.math.isNan(y)) continue;
         try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
     }

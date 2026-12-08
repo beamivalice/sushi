@@ -37,12 +37,12 @@ const offline = @import("arch/offline.zig");
 pub const ENV_VAR = "SUSHI_IMATRIX_OUT";
 
 const decode_lanes = 8;
-const DecodeWords = @Vector(decode_lanes, u32);
 const DecodeFloats = @Vector(decode_lanes, f32);
 
 /// Little-endian f32 blob decode: one 32-byte load and `@bitCast` to eight lanes, so the load combine is not
 /// blocked by a per-element `readInt`. On a little-endian host the bytes are identical for every u32.
 fn decodeF32Le(slice: []const u8, vals: []f32) void {
+    std.debug.assert(slice.len >= vals.len * 4);
     if (comptime @import("builtin").cpu.arch.endian() != .little) {
         for (vals, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, slice[i * 4 ..][0..4], .little));
         return;
@@ -50,7 +50,7 @@ fn decodeF32Le(slice: []const u8, vals: []f32) void {
     var i: usize = 0;
     while (i + decode_lanes <= vals.len) : (i += decode_lanes) {
         const bytes: @Vector(decode_lanes * 4, u8) = slice[i * 4 ..][0 .. decode_lanes * 4].*;
-        vals[i..][0..decode_lanes].* = @bitCast(@as(DecodeWords, @bitCast(bytes)));
+        vals[i..][0..decode_lanes].* = @as(DecodeFloats, @bitCast(bytes));
     }
     while (i < vals.len) : (i += 1) vals[i] = @bitCast(std.mem.readInt(u32, slice[i * 4 ..][0..4], .little));
 }
@@ -1019,6 +1019,13 @@ test "imatrix: the eight-lane LE f32 decode equals readInt for every length" {
         for (slice) |*v| v.* = r.int(u8);
         for (want, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, slice[i * 4 ..][0..4], .little));
         decodeF32Le(slice, got);
+        for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+        // An unaligned start: the 32-byte loads must not assume the slice is 4-byte aligned.
+        const off = try t.allocator.alloc(u8, n * 4 + 1);
+        defer t.allocator.free(off);
+        @memcpy(off[1..], slice);
+        @memset(got, 0);
+        decodeF32Le(off[1..], got);
         for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
     }
 }
