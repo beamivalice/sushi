@@ -1029,7 +1029,7 @@ const perfMon = {
     host.textContent = text;
     if (unit) host.appendChild(el("em", null, unit));
   },
-  begin() {
+  begin(tools = null) {
     this.startedAt = performance.now();
     this.firstAt = 0;
     this.deltas = 0;
@@ -1037,6 +1037,10 @@ const perfMon = {
     $("perfStatus").style.color = "var(--accent)";
     for (const id of ["perfFirstToken", "perfPrompt", "perfPrefill", "perfGeneration"]) this.set(id, "…");
     this.set("perfTokens", "0");
+    if ($("perfTools")) {
+      const toolNames = Array.isArray(tools) ? tools.map((t) => t?.function?.name || t?.name).filter(Boolean) : [];
+      this.set("perfTools", toolNames.length ? toolNames.join(", ") : "none");
+    }
     clearInterval(this.timer);
     this.timer = setInterval(() => this.renderLive(), 250);
   },
