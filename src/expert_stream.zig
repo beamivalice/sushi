@@ -123,7 +123,7 @@ pub const Options = struct {
 
 /// Every engine's lent decoder pools (`Engine.lentOutstanding`), the process's: a promise that outlives a lease counts
 /// them in use (`gpu_mem.lentBytes`). Written only by `Engine.publishLent`.
-pub var lent_total: std.atomic.Value(u64) = .init(0);
+pub var lent_total: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0);
 
 /// Admission's own reading of what a release frees (`bills.admissionAvailableFor`), on either engine: the active bytes,
 /// MLX's and the engine's, and the engine's free buffers it credits. A buffer that leaves those in use for the free ones
@@ -262,7 +262,10 @@ pub fn freePrefetchBiases(gpa: std.mem.Allocator, biases: []?[]f32) void {
 }
 
 pub const Engine = struct {
-    allocator: std.mem.Allocator,
+    /// Cross-thread cooperative hosted decode tick counter, isolated on its own cache line.
+    hosted_ticks_total: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
+
+    allocator: std.mem.Allocator align(std.atomic.cache_line),
     geometry: Geometry,
     kept: ?KeptScales = null,
     drop_owned: ?*expert_usage.Drop = null,
@@ -299,7 +302,6 @@ pub const Engine = struct {
     hosted_ns_forward: u64 = 0,
     hosted_overshoot_ns_forward: u64 = 0,
     hosted_ns_total: u64 = 0,
-    hosted_ticks_total: std.atomic.Value(u64) = .init(0),
     /// Full cache copies a route took to be able to undo itself (`CacheUndo`).
     cache_snapshots: u64 = 0,
     /// The ages a hit-only resolve overwrote, kept between routes.
@@ -6279,4 +6281,26 @@ test "expert stream: Cooler fixSpecMaps pins bf16_fused spec_pen in place only w
     try res.fixSpecMaps();
     try t.expect(!res.layers[0].spec_fixed);
     try t.expect(res.layers[0].spec_pen.ctx == null);
+}
+
+test "expert stream isolates lent_total and Engine.hosted_ticks_total on dedicated cache lines" {
+    const t = std.testing;
+    const cl = std.atomic.cache_line;
+
+    try t.expectEqual(@as(usize, 0), @intFromPtr(&lent_total) % cl);
+    try t.expect(@alignOf(Engine) >= cl);
+    const ticks_line = @offsetOf(Engine, "hosted_ticks_total") / cl;
+    inline for (.{
+        "allocator",
+        "hosted_ns_forward",
+        "hosted_overshoot_ns_forward",
+        "hosted_ns_total",
+        "fill_ns_total",
+        "layers",
+        "io_pool",
+        "prefetcher",
+        "prefill_task",
+    }) |field_name| {
+        try t.expect(ticks_line != @offsetOf(Engine, field_name) / cl);
+    }
 }

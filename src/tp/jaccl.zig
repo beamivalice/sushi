@@ -374,18 +374,24 @@ pub const WidePool = struct {
     pub const MAX_WORKERS: usize = 12;
     const TaskFn = *const fn (ctx: *const anyopaque, worker_id: usize, num_workers: usize) void;
 
-    max_threads: usize,
-    threads: [MAX_WORKERS]std.Thread = undefined,
-    num_helpers: usize = 0,
-    started: bool = false,
-    mu: std.Io.Mutex = .init,
+    // Dedicated cache line for the contended worker-completion atomic written by every helper
+    // (`fetchAdd`) and spun on by the dispatching thread, isolated from dispatch/sync traffic.
+    done_count: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(0),
+
+    // Cold lifecycle thread handles on their own cache line.
+    threads: [MAX_WORKERS]std.Thread align(std.atomic.cache_line) = undefined,
+
+    // Dispatch/synchronization state grouped on a separate cache line from `done_count` and `threads`.
+    mu: std.Io.Mutex align(std.atomic.cache_line) = .init,
     cv_work: std.Io.Condition = .init,
     gen: std.atomic.Value(u64) = .init(0),
-    done_count: std.atomic.Value(usize) = .init(0),
     stop: std.atomic.Value(bool) = .init(false),
     task_fn: ?TaskFn = null,
     task_ctx: *const anyopaque = undefined,
     active_workers: usize = 1,
+    max_threads: usize,
+    num_helpers: usize = 0,
+    started: bool = false,
 
     pub fn create(allocator: std.mem.Allocator, max_threads: usize) !*WidePool {
         const p = try allocator.create(WidePool);
@@ -7032,4 +7038,31 @@ test "jaccl: vectorized f16, f32, u32, and u8 reductions are bit-exact across si
             }
         }
     }
+}
+
+test "jaccl: WidePool isolates done_count on its own cache line" {
+    const t = std.testing;
+    const cl = std.atomic.cache_line;
+
+    try t.expect(@alignOf(WidePool) >= cl);
+    const done_line = @offsetOf(WidePool, "done_count") / cl;
+    inline for (.{
+        "mu",
+        "cv_work",
+        "gen",
+        "stop",
+        "task_fn",
+        "task_ctx",
+        "active_workers",
+        "max_threads",
+        "threads",
+        "num_helpers",
+        "started",
+    }) |field_name| {
+        try t.expect(done_line != @offsetOf(WidePool, field_name) / cl);
+    }
+
+    const pool = try WidePool.create(t.allocator, 4);
+    defer pool.destroy(t.allocator);
+    try t.expectEqual(@as(usize, 0), @intFromPtr(pool) % cl);
 }

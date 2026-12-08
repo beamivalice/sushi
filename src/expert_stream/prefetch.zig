@@ -45,12 +45,15 @@ pub const AsyncTask = struct {
 /// Persistent background coordinator for overlapping prefill SSD fills (`startPrefillSplit` / `finishPrefillSplit`
 /// and cooperative yield during `runFill`).
 pub const PrefillTask = struct {
-    thread: std.Thread = undefined,
-    mu: std.Io.Mutex = .init,
+    /// Lock-free completion flag polled by the inference thread during cooperative fill-wait yield,
+    /// isolated on its own cache line from mutex/job-state writes.
+    done: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(true),
+
+    mu: std.Io.Mutex align(std.atomic.cache_line) = .init,
     cv: std.Io.Condition = .init,
+    thread: std.Thread = undefined,
     quit: bool = false,
     has_job: bool = false,
-    done: std.atomic.Value(bool) = .init(true),
     pool: *io_mod.FillPool,
     fds: []const std.c.fd_t,
     plan: ?io_mod.FillPlan = null,
@@ -319,10 +322,14 @@ pub const Prefetcher = struct {
         }
     };
 
+    /// Jobs queued or running; zero lets the host skip the lock on every layer.
+    /// Isolated on its own cache line from lock traffic and worker telemetry counters.
+    live: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+
+    mu: std.Io.Mutex align(std.atomic.cache_line) = .init,
     host: Host,
     pool: *io_mod.FillPool,
     thread: std.Thread,
-    mu: std.Io.Mutex = .init,
     /// Read budget; `mu` guards it, the host refills it and the thread spends it.
     credit: PrefetchCredit,
     /// The fewest bytes one expert read takes; below it in credit no prediction is worth making.
@@ -333,8 +340,6 @@ pub const Prefetcher = struct {
     len: usize = 0,
     busy: i32 = -1,
     quit: bool = false,
-    /// Jobs queued or running; zero lets the host skip the lock.
-    live: std.atomic.Value(u32) = .init(0),
     jobs_queued: std.atomic.Value(u64) = .init(0),
     jobs_run: std.atomic.Value(u64) = .init(0),
     experts_read: std.atomic.Value(u64) = .init(0),
@@ -727,4 +732,35 @@ test "prefetcher: VisitSchedule and VisitSpecCache keep distinct picks across re
     cache.record(3, 1, &.{ 19, 21 }, &.{ 0.95, 0.6 }, 1, 2);
     try t.expectEqualSlices(u16, &.{ 4, 7 }, cache.get(1).?.candidates());
     try t.expectEqualSlices(u16, &.{ 19, 21 }, cache.get(3).?.candidates());
+}
+
+test "PrefillTask and Prefetcher isolate lock-free poll atomics on dedicated cache lines" {
+    const t = std.testing;
+    const cl = std.atomic.cache_line;
+
+    try t.expect(@alignOf(PrefillTask) >= cl);
+    const done_line = @offsetOf(PrefillTask, "done") / cl;
+    inline for (.{ "mu", "cv", "quit", "has_job", "plan", "err", "elapsed_ns" }) |field_name| {
+        try t.expect(done_line != @offsetOf(PrefillTask, field_name) / cl);
+    }
+
+    try t.expect(@alignOf(Prefetcher) >= cl);
+    const live_line = @offsetOf(Prefetcher, "live") / cl;
+    inline for (.{
+        "mu",
+        "cv",
+        "credit",
+        "head",
+        "len",
+        "busy",
+        "quit",
+        "jobs_queued",
+        "jobs_run",
+        "experts_read",
+        "experts_skipped",
+        "host_wait_ns",
+        "job_ns",
+    }) |field_name| {
+        try t.expect(live_line != @offsetOf(Prefetcher, field_name) / cl);
+    }
 }
