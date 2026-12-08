@@ -234,27 +234,43 @@ pub fn ledgerContext(config: *const model_mod.ModelConfig, fits: u32) LedgerCont
     return .{ .tokens = fits, .source = .auto };
 }
 
+/// Minimum per-slot context (matching `expertStreamingPlannedSeq` for unpinned streamed loads) that an
+/// auto-context static-bill load preserves across all `max_concurrent` slots before widening its prefill arena.
+pub const AUTO_CONC_FLOOR_TOKENS: u64 = 65_536;
+
 /// The chunk a load on the ledger fixes (D4, docs/bill_redesign.md part 9): the context first, at the narrowest
-/// candidate's terms (`ledgerContext` over the room its arena leaves), then the widest candidate whose arena and
-/// `max(1, max_concurrent)` requests at that context fit `room`, the load's budget less what it holds now and its
-/// margin. Staying at `b.min` when `room` holds a single full-context request but fewer than `max_concurrent` keeps
-/// the choice monotonic in `room` and avoids widening the arena out of concurrent KV room. An auto context of no token
-/// refuses as a min that does not fit.
+/// candidate's terms (`ledgerContext` over the room its arena leaves), then the widest candidate whose arena fits
+/// `room`, the load's budget less what it holds now and its margin:
+/// - for an explicit/setting/pinned context (`ctx.source != .auto`), beside `max(1, max_concurrent)` requests at
+///   that context (staying at `b.min` when `room` holds a single request but fewer than `max_concurrent`);
+/// - for an auto context (`ctx.source == .auto`) with `conc == 1`, beside one request at `ctx.tokens`;
+/// - for an auto context (`ctx.source == .auto`) with `conc > 1`, beside both one full auto-window request and
+///   `conc` concurrent requests at `min(auto_window, AUTO_CONC_FLOOR_TOKENS)` (keeping the choice unconditionally
+///   monotonic in `room`, protecting concurrent KV room on tight boxes, and letting roomy hosts widen to `b.max`
+///   rather than demanding `conc` simultaneous full-window requests that exceed physical RAM).
+/// An auto context of no token refuses as a min that does not fit.
 pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBounds, choice: anytype) anyerror!StaticChunkChoice {
     const kv = bills_policy.defaultKvBits(config);
     const room = choice.room;
     const conc: u64 = @max(1, config.max_concurrent);
     const narrow = ledgerTermsAt(config, kv, b.min).?;
     const narrow_arena = try choice.arena.of(b.min);
-    const ctx = ledgerContext(config, ledger_mod.contextFor(room -| narrow_arena, narrow, ledgerAutoWindow(config)));
+    const auto_window = ledgerAutoWindow(config);
+    const ctx = ledgerContext(config, ledger_mod.contextFor(room -| narrow_arena, narrow, auto_window));
     const tokens: u64 = @max(ctx.tokens, 1);
+    const auto_conc = ctx.source == .auto and conc > 1;
+    const auto_conc_floor: u64 = @min(@as(u64, auto_window), AUTO_CONC_FLOOR_TOKENS);
     var buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
     if (ctx.tokens > 0) {
         const cands = staticChunkCandidates(b, &buf);
         for (cands) |c| {
             const a = if (c == b.min) narrow_arena else try choice.arena.of(c);
             const t = if (c == b.min) narrow else ledgerTermsAt(config, kv, c).?;
-            if (a +| conc *| t.at(tokens) <= room) return .{ .chunk = c };
+            const req_need = if (auto_conc)
+                @max(t.at(auto_window), conc *| t.at(auto_conc_floor))
+            else
+                conc *| t.at(tokens);
+            if (a +| req_need <= room) return .{ .chunk = c };
         }
         if (conc > 1 and cands.len > 0 and narrow_arena +| narrow.at(tokens) <= room) return .{ .chunk = b.min };
     }

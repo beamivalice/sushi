@@ -3735,3 +3735,141 @@ test "qwen4 cooler: host-tier EXL3/STQ/BF16 routing, config, flags, contract, an
     try t.expect(sm_ok_mcg.expert_quant_present and sm_ok_mcg.expert_quant_codebook == .mcg);
     try t.expect(sm_ok_mcg.mtp_quant_present and sm_ok_mcg.mtp_quant_codebook == .mcg);
 }
+
+test "chooseLedgerPrefillChunk: Qwen3.8-Flash-Next L3 c=4 picks 4096 at 71 GiB room, stays monotonic in room, steps down on tight boxes, and honors explicit ctx" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const t = std.testing;
+    const cooler_side = @import("../cooler_side.zig");
+    const qb = @import("qwen4_bill.zig");
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+
+    const saved_ctx = launch_state.server_config.max_context_size;
+    const saved_kv = launch_state.configured_kv_quant;
+    const saved_stride = launch_state.ssm_checkpoint_stride;
+    const saved_cp_max = launch_state.ssm_checkpoint_max;
+    const tiers = TierGuard.pin(true, 20 * GiB);
+    defer {
+        launch_state.server_config.max_context_size = saved_ctx;
+        launch_state.configured_kv_quant = saved_kv;
+        launch_state.ssm_checkpoint_stride = saved_stride;
+        launch_state.ssm_checkpoint_max = saved_cp_max;
+        tiers.restore();
+    }
+    launch_state.server_config.max_context_size = 0;
+    launch_state.configured_kv_quant = trunk.KVQuantConfig.affine(8);
+    launch_state.ssm_checkpoint_stride = 4096;
+    launch_state.ssm_checkpoint_max = 4;
+
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    cfg.expert_layout = .exl3_k4;
+    cfg.expert_quant_codebook = .spec1;
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.max_concurrent = 4;
+    cfg.pinned_context = 0;
+    cfg.overrides.ctx = 0;
+    cfg.loop = .{
+        .active = true,
+        .depth = 3,
+        .trained_passes = 3,
+        .core_start = 16,
+        .core_end = 32,
+    };
+    cooler_side.forTest(&cfg, true);
+    defer cooler_side.forTest(&cfg, false);
+    try t.expect(bills_ledger.ledgerArch(&cfg));
+
+    const StubArena = struct {
+        pub fn of(_: @This(), chunk: u32) anyerror!u64 {
+            return switch (chunk) {
+                512 => 512 * MiB,
+                1024 => 896 * MiB,
+                2048 => 1536 * MiB,
+                4096 => 2560 * MiB,
+                else => 4096 * MiB,
+            };
+        }
+    };
+    const arena = StubArena{};
+    const bounds: bills_ledger.ChunkBounds = .{ .min = 512, .max = 4096 };
+    const narrow = qb.ledgerTerms(&cfg, 8, 512).?;
+    const auto_win = bills_ledger.ledgerAutoWindow(&cfg);
+    try t.expectEqual(@as(u32, 1_048_576), auto_win);
+    const t1m = narrow.at(auto_win);
+    const t_conc = 4 *| narrow.at(@min(@as(u64, auto_win), bills_ledger.AUTO_CONC_FLOOR_TOKENS));
+    // Sanity check: 128 GB class free room (~71 GiB) holds 1M + 4096 arena and 4x64k concurrent KV,
+    // while 4 simultaneous 1M requests (~234 GB) far exceed 71 GiB.
+    try t.expect(4 *| t1m > 71 * GiB);
+    try t.expect((try arena.of(4096)) +| @max(t1m, t_conc) <= 71 * GiB);
+
+    // 1. Live M5 Max 128 GB case (`room = 71 GiB`, auto context, `c = 4`): must pick 4096 (not 512).
+    const at_71 = try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = 71 * GiB, .arena = arena });
+    try t.expectEqual(@as(u32, 4096), at_71.chunk);
+
+    // 2. Tight memory boxes step down cleanly (512 -> 1024 -> 2048 -> 4096) and never lose monotonicity in `room`.
+    const base_need = @max(t1m, t_conc);
+    const a512 = try arena.of(512);
+    const a1024 = try arena.of(1024);
+    const a2048 = try arena.of(2048);
+    const a4096 = try arena.of(4096);
+    try t.expectEqual(@as(u32, 512), (try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = 24 * GiB, .arena = arena })).chunk);
+    try t.expectEqual(@as(u32, 512), (try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = 48 * GiB, .arena = arena })).chunk);
+    try t.expectEqual(@as(u32, 512), (try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = a1024 + base_need - 1, .arena = arena })).chunk);
+    try t.expectEqual(@as(u32, 1024), (try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = a1024 + base_need, .arena = arena })).chunk);
+    try t.expectEqual(@as(u32, 1024), (try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = a2048 + base_need - 1, .arena = arena })).chunk);
+    try t.expectEqual(@as(u32, 2048), (try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = a2048 + base_need, .arena = arena })).chunk);
+    try t.expectEqual(@as(u32, 2048), (try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = a4096 + base_need - 1, .arena = arena })).chunk);
+    try t.expectEqual(@as(u32, 4096), (try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = a4096 + base_need, .arena = arena })).chunk);
+
+    // 3. Monotonicity sweep from tiny room (past 1-token threshold) through 300 GiB (past 4x1M).
+    const min_fit_room = a512 + narrow.at(1);
+    const sweep = [_]u64{
+        min_fit_room,
+        a512 + narrow.at(511),
+        a512 + narrow.at(512) - 1,
+        a512 + narrow.at(512),
+        a512 + narrow.at(65_536),
+        a512 + t_conc - 1,
+        a512 + t_conc,
+        a4096 + t_conc,
+        a512 + t1m - 1,
+        a512 + t1m,
+        a1024 + base_need - 1,
+        a1024 + base_need,
+        a2048 + base_need - 1,
+        a2048 + base_need,
+        a4096 + base_need - 1,
+        a4096 + base_need,
+        71 * GiB,
+        a512 + 4 *| t1m - 1,
+        a512 + 4 *| t1m,
+        a4096 + 4 *| t1m,
+    };
+    var prev_chunk: u32 = 0;
+    for (sweep) |r| {
+        const pick = try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = r, .arena = arena });
+        try t.expect(pick == .chunk);
+        try t.expect(pick.chunk >= prev_chunk);
+        prev_chunk = pick.chunk;
+    }
+    try t.expectEqual(@as(u32, 4096), prev_chunk);
+
+    // 4. High concurrency on tight boxes still protects concurrent 64k KV slots before widening arena.
+    var hi_conc = cfg;
+    hi_conc.max_concurrent = 16;
+    const t_conc_16 = 16 *| narrow.at(@min(@as(u64, auto_win), bills_ledger.AUTO_CONC_FLOOR_TOKENS));
+    try t.expect(t_conc_16 > 71 * GiB);
+    try t.expectEqual(@as(u32, 512), (try bills_ledger.chooseLedgerPrefillChunk(&hi_conc, bounds, .{ .room = 71 * GiB, .arena = arena })).chunk);
+
+    // 5. Explicit --ctx-size / overrides.ctx / pinned_context still honors conc * t.at(ctx).
+    launch_state.server_config.max_context_size = 1_048_576;
+    try t.expectEqual(@as(u32, 512), (try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = 71 * GiB, .arena = arena })).chunk);
+    launch_state.server_config.max_context_size = 131_072;
+    try t.expectEqual(@as(u32, 4096), (try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = 71 * GiB, .arena = arena })).chunk);
+    launch_state.server_config.max_context_size = 0;
+    cfg.overrides.ctx = 1_048_576;
+    try t.expectEqual(@as(u32, 512), (try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = 71 * GiB, .arena = arena })).chunk);
+    cfg.overrides.ctx = 0;
+    cfg.pinned_context = 1_048_576;
+    try t.expectEqual(@as(u32, 512), (try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = 71 * GiB, .arena = arena })).chunk);
+}
