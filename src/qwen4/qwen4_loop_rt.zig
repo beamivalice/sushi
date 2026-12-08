@@ -717,7 +717,7 @@ pub fn initFromLoaded(
     defer if (owned_wide) |w| w.end();
 
     const mt = loaded.meta;
-    const eff_depth: u32 = spec.effectiveDepth(mt.num_passes, false);
+    const eff_depth: u32 = mt.effectiveDepth(spec);
     const eff_omega: f32 = mt.effectiveCdOmega(spec, eff_depth);
     const eff_ref: qwen4_loop.CdRef = mt.effectiveCdRef(spec);
     const w_dt: mlx.mlx_dtype = switch (mt.dtype) {
@@ -904,7 +904,7 @@ pub fn loadForConfig(
         return error.LoopRefused;
     }
 
-    const eff_depth: u32 = @intCast(spec.effectiveDepth(loaded.meta.num_passes, false));
+    const eff_depth: u32 = loaded.meta.effectiveDepth(spec);
     const w_tag: u8 = switch (loaded.meta.dtype) {
         .bfloat16 => 1,
         .float16 => 2,

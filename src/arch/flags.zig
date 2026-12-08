@@ -182,6 +182,14 @@ fn archSupportsLoopExit(comptime t: registry.Tag) bool {
     return comptime archSupportsLoop(t) and hasDecl(t, "supports_loop_exit") and flagsOf(t).supports_loop_exit;
 }
 
+fn archDefaultLoopDepth(comptime t: registry.Tag) u32 {
+    return if (comptime archSupportsLoop(t) and hasDecl(t, "default_loop_depth")) flagsOf(t).default_loop_depth else 0;
+}
+
+fn archDefaultLoopCdOmega(comptime t: registry.Tag) f32 {
+    return if (comptime archSupportsLoop(t) and hasDecl(t, "default_loop_cd_omega")) flagsOf(t).default_loop_cd_omega else 0;
+}
+
 /// True iff the named architecture declares looped-decoder support (`supports_loop = true`),
 /// ignoring runtime pack/Cooler eligibility.
 pub fn archDeclaresLoop(model_type: []const u8) bool {
@@ -221,6 +229,26 @@ pub fn supportsLoopExit(config: *const model.ModelConfig) bool {
     const tag = arch_config.tagOf(config) orelse return false;
     return switch (tag) {
         inline else => |t| comptime archSupportsLoopExit(t),
+    };
+}
+
+/// Architecture default loop pass depth when `--loop` / `loop: true` is enabled without an explicit
+/// `--loop-depth` or `loop_depth` (`0` = use the adapter export's trained pass count).
+pub fn defaultLoopDepth(config: *const model.ModelConfig) u32 {
+    if (!supportsLoop(config)) return 0;
+    const tag = arch_config.tagOf(config) orelse return 0;
+    return switch (tag) {
+        inline else => |t| comptime archDefaultLoopDepth(t),
+    };
+}
+
+/// Architecture default LoopCD-Hidden omega when `--loop` / `loop: true` is enabled without an explicit
+/// `--loopcd-omega` / `loop_cd_omega` and the adapter manifest leaves `loop_cd_omega == 0`.
+pub fn defaultLoopCdOmega(config: *const model.ModelConfig) f32 {
+    if (!supportsLoop(config)) return 0;
+    const tag = arch_config.tagOf(config) orelse return 0;
+    return switch (tag) {
+        inline else => |t| comptime archDefaultLoopCdOmega(t),
     };
 }
 

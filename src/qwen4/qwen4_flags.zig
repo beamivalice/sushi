@@ -11,6 +11,8 @@ const qwen4_loop = @import("qwen4_loop.zig");
 
 /// Flash-Next (`qwen4_exp`) accepts `--loop*` launch flags via the arch-flags capability seam.
 pub const supports_loop = true;
+pub const default_loop_depth: u32 = qwen4_loop.default_depth;
+pub const default_loop_cd_omega: f32 = qwen4_loop.default_cd_omega;
 
 pub const options = [_]flags.Option{
     .{ .name = "--mtp-head-kv-quant", .takes_value = false, .apply = setMtpHeadKvQuant, .boot_line = mtpHeadKvLine },
@@ -96,7 +98,7 @@ fn qwenGdnLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]co
 pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, meta_opt: ?qwen4_loop.Meta, buf: []u8) ?[]const u8 {
     if (!arch_config.isOf(config, "qwen4") or !use.loop.isRequested()) return null;
     const mt = meta_opt orelse return null;
-    const eff_depth = use.loop.effectiveDepth(mt.num_passes, false);
+    const eff_depth = mt.effectiveDepth(use.loop);
     const eff_omega = mt.effectiveCdOmega(use.loop, eff_depth);
     const eff_ref = mt.effectiveCdRef(use.loop);
     return std.fmt.bufPrint(
@@ -127,7 +129,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     const dir = dir_opt orelse return;
     defer gpa.free(dir);
     const mt = qwen4_loop.readMetaFromDir(gpa, io, dir) catch return;
-    const eff_depth: u32 = @intCast(config.loop.spec.effectiveDepth(mt.num_passes, false));
+    const eff_depth: u32 = mt.effectiveDepth(config.loop.spec);
     const planned = eff_depth >= 2;
     const resident = if (planned) (qwen4_loop.estimateResidentBytesFromDir(gpa, io, dir) catch 0) else 0;
     config.loop.planned_active = planned;
@@ -139,6 +141,8 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     config.loop.resident_bytes = resident;
     config.loop.digest = mt.runtimeDigest(config.loop.spec);
     config.loop.delta_rms_match = mt.delta_rms_match;
+    config.loop.cd_omega = mt.effectiveCdOmega(config.loop.spec, eff_depth);
+    config.loop.cd_ref = mt.effectiveCdRef(config.loop.spec);
     config.loop.w_dtype_tag = switch (mt.dtype) {
         .bfloat16 => 1,
         .float16 => 2,
@@ -245,4 +249,11 @@ test "qwen4 flags: qwen4_moe Cooler pack supportsLoop and loopBootLine tags delt
     mt.delta_rms_match = true;
     const v4_line = loopBootLine(&c, .{ .loop = .{ .enabled = true, .depth = 3 } }, mt, &buf).?;
     try std.testing.expect(std.mem.indexOf(u8, v4_line, ", delta_rms_match,") != null);
+
+    // Bare --loop defaults to depth=2, cd_omega=0.25 on qwen4.
+    try std.testing.expectEqual(@as(u32, 2), flags.defaultLoopDepth(&c));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), flags.defaultLoopCdOmega(&c), 1e-6);
+    const bare_line = loopBootLine(&c, .{ .loop = .{ .enabled = true } }, mt, &buf).?;
+    try std.testing.expect(std.mem.indexOf(u8, bare_line, "run 2 pass(es) (3 trained") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bare_line, "cd=0.250/") != null);
 }

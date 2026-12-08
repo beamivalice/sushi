@@ -402,10 +402,15 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (spec.name === "yarn_factor") return "Model default";
     if (spec.name === "loop") return "Default (Off)";
     if (spec.name === "loop_depth") {
-      const tp = loopMeta(m)?.trained_passes;
+      const l = loopMeta(m);
+      if (l?.default_depth > 1) return `Default (${l.default_depth})`;
+      const tp = l?.trained_passes;
       return tp && tp > 1 ? `Default (${tp} trained)` : "Default";
     }
-    if (spec.name === "loop_cd_omega") return "Default (0)";
+    if (spec.name === "loop_cd_omega") {
+      const dw = loopMeta(m)?.default_cd_omega;
+      return dw != null && dw > 0 ? `Default (${dw})` : "Default (0)";
+    }
     if (spec.name === "loop_cd_ref") return "Default (Previous pass)";
     if (spec.name === "loop_exit_cos") return "Default (100% · Off)";
     if (spec.name === "max_kv_tokens" && !Number(m.defaults?.[spec.name] ?? 0)) return "No cap";
@@ -970,6 +975,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         const depthText = "loop_depth" in P.texts ? P.texts.loop_depth : m.settings.loop_depth?.locked ? m.settings.loop_depth.flag : adminFileText(m.settings.loop_depth?.file);
         const l = loopMeta(m);
         const effDepth = depthText !== "" && Number(depthText) > 0 ? Number(depthText)
+          : l?.default_depth > 1 ? Number(l.default_depth)
           : l?.trained_passes > 1 ? Number(l.trained_passes)
           : l?.active && l?.depth > 0 ? Number(l.depth)
           : null;
