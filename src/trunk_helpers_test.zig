@@ -403,12 +403,12 @@ pub fn swaSinkTruth(
             var m: f64 = sinks[h];
             for (lo..p + 1, 0..) |j, i| {
                 const krow = k[(kh * g.t + j) * g.qk ..][0..g.qk];
-                var dot_v: @Vector(4, f64) = @splat(0);
+                var dot_v: @Vector(8, f64) = @splat(0);
                 var c: usize = 0;
-                while (c + 4 <= g.qk) : (c += 4) {
-                    const qv: @Vector(4, f32) = qrow[c..][0..4].*;
-                    const kv: @Vector(4, f32) = krow[c..][0..4].*;
-                    dot_v += @as(@Vector(4, f64), qv) * @as(@Vector(4, f64), kv);
+                while (c + 8 <= g.qk) : (c += 8) {
+                    const qv: @Vector(8, f32) = qrow[c..][0..8].*;
+                    const kv: @Vector(8, f32) = krow[c..][0..8].*;
+                    dot_v += @as(@Vector(8, f64), qv) * @as(@Vector(8, f64), kv);
                 }
                 var dot: f64 = @reduce(.Add, dot_v);
                 while (c < g.qk) : (c += 1) dot += @as(f64, qrow[c]) * krow[c];
@@ -416,18 +416,23 @@ pub fn swaSinkTruth(
                 m = @max(m, logits[i]);
             }
             var denom: f64 = @exp(@as(f64, sinks[h]) - m);
-            for (logits[0 .. p + 1 - lo]) |l| denom += @exp(l - m);
+            for (logits[0 .. p + 1 - lo]) |*l| {
+                const e = @exp(l.* - m);
+                l.* = e;
+                denom += e;
+            }
+            const inv_denom = 1.0 / denom;
             const orow = out[(h * ql + r) * g.vd ..][0..g.vd];
             for (lo..p + 1, 0..) |j, i| {
-                const w = @exp(logits[i] - m) / denom;
-                const w_v: @Vector(4, f64) = @splat(w);
+                const w = logits[i] * inv_denom;
+                const w_v: @Vector(8, f64) = @splat(w);
                 const vrow = v[(kh * g.t + j) * g.vd ..][0..g.vd];
                 var c: usize = 0;
-                while (c + 4 <= g.vd) : (c += 4) {
-                    const vv: @Vector(4, f32) = vrow[c..][0..4].*;
-                    var ov: @Vector(4, f64) = orow[c..][0..4].*;
-                    ov += w_v * @as(@Vector(4, f64), vv);
-                    orow[c..][0..4].* = ov;
+                while (c + 8 <= g.vd) : (c += 8) {
+                    const vv: @Vector(8, f32) = vrow[c..][0..8].*;
+                    var ov: @Vector(8, f64) = orow[c..][0..8].*;
+                    ov += w_v * @as(@Vector(8, f64), vv);
+                    orow[c..][0..8].* = ov;
                 }
                 while (c < g.vd) : (c += 1) orow[c] += w * vrow[c];
             }

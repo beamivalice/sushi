@@ -20,87 +20,150 @@ pub const RowScore = struct {
 
 pub fn scoreRow(teacher: []const f32, model: []const f32, token: u32) !RowScore {
     if (model.len != teacher.len or token >= teacher.len) return error.KldShapeMismatch;
-    var teacher_max = -std.math.inf(f64);
-    var candidate_max = -std.math.inf(f64);
-    var candidate_top: usize = 0;
-    for (teacher, 0..) |value, i| {
-        if (!std.math.isFinite(value) or !std.math.isFinite(model[i])) return error.NonFinite;
-        if (value > teacher_max) teacher_max = value;
-        if (model[i] > candidate_max) {
-            candidate_max = model[i];
-            candidate_top = i;
-        }
-    }
-    const acc = dotAndNorms(teacher, model);
-    const dot = acc.dot;
-    const teacher_norm_sq = acc.teacher_norm_sq;
-    const candidate_norm_sq = acc.candidate_norm_sq;
+    const scan = scanRow(teacher, model);
+    if (!scan.finite) return error.NonFinite;
+    const dot = scan.dot;
+    const teacher_norm_sq = scan.teacher_norm_sq;
+    const candidate_norm_sq = scan.candidate_norm_sq;
     if (!std.math.isFinite(dot) or !std.math.isFinite(teacher_norm_sq) or !std.math.isFinite(candidate_norm_sq)) return error.NonFinite;
     if (teacher_norm_sq == 0 or candidate_norm_sq == 0) return error.ZeroNorm;
     const cosine_similarity = dot / (@sqrt(teacher_norm_sq) * @sqrt(candidate_norm_sq));
     if (!std.math.isFinite(cosine_similarity)) return error.NonFinite;
+    const teacher_max = scan.teacher_max;
+    const candidate_max = scan.candidate_max;
+    // Fuse the two softmax normalizers with the KL numerator:
+    //   sum_i exp(log_p_i) * (log_p_i - log_q_i)
+    //     = (sum_i exp(dt_i) * (dt_i - dc_i)) / Z_t + (log(Z_c) - log(Z_t))
+    // where dt_i = t_i - max(t) <= 0 and dc_i = c_i - max(c) <= 0. Both differences are shift-invariant,
+    // exp(dt_i) is already computed for Z_t, and the third pass + third exp() per vocab entry vanish.
     var teacher_sum: f64 = 0;
     var candidate_sum: f64 = 0;
-    for (teacher, 0..) |value, i| {
-        teacher_sum += @exp(@as(f64, value) - teacher_max);
-        candidate_sum += @exp(@as(f64, model[i]) - candidate_max);
+    var weighted_diff: f64 = 0;
+    for (teacher, model) |tv, cv| {
+        const dt = @as(f64, tv) - teacher_max;
+        const dc = @as(f64, cv) - candidate_max;
+        const et = @exp(dt);
+        teacher_sum += et;
+        candidate_sum += @exp(dc);
+        weighted_diff = @mulAdd(f64, et, dt - dc, weighted_diff);
     }
-    const teacher_log_z = teacher_max + @log(teacher_sum);
-    const candidate_log_z = candidate_max + @log(candidate_sum);
-    var kld: f64 = 0;
-    for (teacher, 0..) |value, i| {
-        const log_p = @as(f64, value) - teacher_log_z;
-        const log_q = @as(f64, model[i]) - candidate_log_z;
-        kld += @exp(log_p) * (log_p - log_q);
-    }
+    const teacher_log_sum = @log(teacher_sum);
+    const candidate_log_sum = @log(candidate_sum);
+    const candidate_log_z = candidate_max + candidate_log_sum;
+    const kld = weighted_diff / teacher_sum + (candidate_log_sum - teacher_log_sum);
     return .{
         .kld = kld,
         .nll = candidate_log_z - model[token],
-        .top1 = candidate_top == token,
+        .top1 = scan.candidate_top == token,
         .cosine_similarity = cosine_similarity,
         .cosine_loss = 1.0 - cosine_similarity,
     };
 }
 
-/// The raw-logit cosine's three accumulators. Four `@Vector(2, f64)` accumulators hide the FMA
-/// latency of a 128-bit NEON register; the sums are reassociated, so the result is within a few ULP
-/// of the scalar's (never a different sign, never a different finiteness class).
-const DotNorms = struct { dot: f64, teacher_norm_sq: f64, candidate_norm_sq: f64 };
+/// Fused first pass for `scoreRow`: checks finiteness, computes both row maxima and candidate's lowest-index
+/// argmax on `@Vector(8, f32)`, and accumulates the cosine dot and squared norms in four `@Vector(2, f64)`
+/// accumulators in one memory walk over `teacher` and `model`.
+const RowScan = struct {
+    finite: bool,
+    teacher_max: f64,
+    candidate_max: f64,
+    candidate_top: usize,
+    dot: f64,
+    teacher_norm_sq: f64,
+    candidate_norm_sq: f64,
+};
 
-fn dotAndNorms(teacher: []const f32, model: []const f32) DotNorms {
-    const F = @Vector(2, f64);
-    const unroll = 4;
-    const step = 2 * unroll;
-    var dot: [unroll]F = @splat(@as(F, @splat(0)));
-    var tn: [unroll]F = @splat(@as(F, @splat(0)));
-    var cn: [unroll]F = @splat(@as(F, @splat(0)));
+fn scanRow(teacher: []const f32, model: []const f32) RowScan {
+    const F32 = @Vector(8, f32);
+    const U32 = @Vector(8, u32);
+    const U1 = @Vector(8, u1);
+    const F64 = @Vector(2, f64);
+    const exp_mask: U32 = @splat(0x7F80_0000);
+    var bad: U1 = @splat(0);
+    var t_max_v: F32 = @splat(-std.math.inf(f32));
+    var c_max_v: F32 = @splat(-std.math.inf(f32));
+    var c_top_v: U32 = @splat(0);
+    var lane_base: U32 = std.simd.iota(u32, 8);
+    var dot: [4]F64 = @splat(@as(F64, @splat(0)));
+    var tn: [4]F64 = @splat(@as(F64, @splat(0)));
+    var cn: [4]F64 = @splat(@as(F64, @splat(0)));
     var i: usize = 0;
-    while (i + step <= teacher.len) : (i += step) {
-        inline for (0..unroll) |u| {
-            const t: F = @floatCast(@as(@Vector(2, f32), teacher[i + u * 2 ..][0..2].*));
-            const c: F = @floatCast(@as(@Vector(2, f32), model[i + u * 2 ..][0..2].*));
-            dot[u] += t * c;
-            tn[u] += t * t;
-            cn[u] += c * c;
+    while (i + 8 <= teacher.len) : (i += 8) {
+        const tv: F32 = teacher[i..][0..8].*;
+        const cv: F32 = model[i..][0..8].*;
+        const t_inf: U1 = @bitCast((@as(U32, @bitCast(tv)) & exp_mask) == exp_mask);
+        const c_inf: U1 = @bitCast((@as(U32, @bitCast(cv)) & exp_mask) == exp_mask);
+        bad |= t_inf | c_inf;
+        t_max_v = @select(f32, tv > t_max_v, tv, t_max_v);
+        const c_gt = cv > c_max_v;
+        c_top_v = @select(u32, c_gt, lane_base, c_top_v);
+        c_max_v = @select(f32, c_gt, cv, c_max_v);
+        lane_base += @splat(@as(u32, 8));
+        inline for (0..4) |u| {
+            const pair_mask = [2]i32{ u * 2, u * 2 + 1 };
+            const t2: F64 = @floatCast(@shuffle(f32, tv, undefined, pair_mask));
+            const c2: F64 = @floatCast(@shuffle(f32, cv, undefined, pair_mask));
+            dot[u] += t2 * c2;
+            tn[u] += t2 * t2;
+            cn[u] += c2 * c2;
         }
     }
-    var d: F = @splat(0);
-    var a: F = @splat(0);
-    var b: F = @splat(0);
-    inline for (0..unroll) |u| {
+    var finite = !@reduce(.Or, @as(@Vector(8, bool), @bitCast(bad)));
+    var t_max: f32 = -std.math.inf(f32);
+    inline for (0..8) |l| t_max = @max(t_max, t_max_v[l]);
+    var c_max: f32 = c_max_v[0];
+    var c_top: u32 = c_top_v[0];
+    inline for (1..8) |l| {
+        const lv = c_max_v[l];
+        const li = c_top_v[l];
+        if (lv > c_max or (lv == c_max and li < c_top)) {
+            c_max = lv;
+            c_top = li;
+        }
+    }
+    var d: F64 = @splat(0);
+    var a: F64 = @splat(0);
+    var b: F64 = @splat(0);
+    inline for (0..4) |u| {
         d += dot[u];
         a += tn[u];
         b += cn[u];
     }
-    var out = DotNorms{ .dot = d[0] + d[1], .teacher_norm_sq = a[0] + a[1], .candidate_norm_sq = b[0] + b[1] };
+    var dot_s = d[0] + d[1];
+    var tn_s = a[0] + a[1];
+    var cn_s = b[0] + b[1];
     while (i < teacher.len) : (i += 1) {
-        const t: f64 = @floatCast(teacher[i]);
-        const c: f64 = @floatCast(model[i]);
-        out.dot += t * c;
-        out.teacher_norm_sq += t * t;
-        out.candidate_norm_sq += c * c;
+        const tv = teacher[i];
+        const cv = model[i];
+        if (!std.math.isFinite(tv) or !std.math.isFinite(cv)) finite = false;
+        if (tv > t_max) t_max = tv;
+        if (cv > c_max or (cv == c_max and @as(u32, @intCast(i)) < c_top)) {
+            c_max = cv;
+            c_top = @intCast(i);
+        }
+        const t64: f64 = @floatCast(tv);
+        const c64: f64 = @floatCast(cv);
+        dot_s += t64 * c64;
+        tn_s += t64 * t64;
+        cn_s += c64 * c64;
     }
-    return out;
+    return .{
+        .finite = finite,
+        .teacher_max = @floatCast(t_max),
+        .candidate_max = @floatCast(c_max),
+        .candidate_top = c_top,
+        .dot = dot_s,
+        .teacher_norm_sq = tn_s,
+        .candidate_norm_sq = cn_s,
+    };
+}
+
+/// The raw-logit cosine's three accumulators.
+const DotNorms = struct { dot: f64, teacher_norm_sq: f64, candidate_norm_sq: f64 };
+
+fn dotAndNorms(teacher: []const f32, model: []const f32) DotNorms {
+    const s = scanRow(teacher, model);
+    return .{ .dot = s.dot, .teacher_norm_sq = s.teacher_norm_sq, .candidate_norm_sq = s.candidate_norm_sq };
 }
 
 pub const RowStats = struct {
@@ -1089,6 +1152,73 @@ test "kld fixture: scoreRow rejects nonfinite and zero-norm cosine rows" {
     try testing.expectError(error.NonFinite, scoreRow(&valid, &inf_row, 0));
     try testing.expectError(error.ZeroNorm, scoreRow(&zero, &valid, 0));
     try testing.expectError(error.ZeroNorm, scoreRow(&valid, &zero, 0));
+
+    // Also catch non-finite values inside full 8-lane vector blocks and in the scalar tail.
+    var t_long: [19]f32 = @splat(1.0);
+    var m_long: [19]f32 = @splat(2.0);
+    for ([_]usize{ 0, 4, 7, 8, 15, 16, 18 }) |pos| {
+        for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+            t_long[pos] = bad;
+            try testing.expectError(error.NonFinite, scoreRow(&t_long, &m_long, 0));
+            t_long[pos] = 1.0;
+            m_long[pos] = bad;
+            try testing.expectError(error.NonFinite, scoreRow(&t_long, &m_long, 0));
+            m_long[pos] = 2.0;
+        }
+    }
+}
+
+test "kld fixture: fused scoreRow matches 3-pass refScore across edge lengths, ties and shifts" {
+    const a = testing.allocator;
+    const lens = [_]usize{ 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 127, 1024 };
+    var prng = std.Random.DefaultPrng.init(0x51a7_2b0f);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const teacher = try a.alloc(f32, n);
+        defer a.free(teacher);
+        const model = try a.alloc(f32, n);
+        defer a.free(model);
+        for (0..5) |kind| {
+            for (teacher, model, 0..) |*tv, *mv, idx| {
+                switch (kind) {
+                    0 => {
+                        tv.* = rnd.floatNorm(f32) * 3.0;
+                        mv.* = tv.* + rnd.floatNorm(f32) * 0.25;
+                    },
+                    1 => {
+                        tv.* = 1.5;
+                        mv.* = 2.5; // all ties -> index 0 wins
+                    },
+                    2 => {
+                        tv.* = if (idx == n - 1) 40.0 else -30.0;
+                        mv.* = if (idx == 0) 35.0 else -25.0;
+                    },
+                    3 => {
+                        tv.* = 90000.0 + rnd.floatNorm(f32) * 2.0;
+                        mv.* = 90000.0 + rnd.floatNorm(f32) * 2.0;
+                    },
+                    else => {
+                        const v = rnd.floatNorm(f32) * 4.0;
+                        tv.* = v;
+                        mv.* = v; // identical -> exact 0 KLD
+                    },
+                }
+            }
+            const tok: u32 = @intCast(n / 2);
+            const got = try scoreRow(teacher, model, tok);
+            const want = refScore(teacher, model, tok);
+            // refScore adds +90000 into tlz/mlz before subtracting, losing ~2e-11 on kind==3.
+            const tol_scale: f64 = if (kind == 3) 1e-9 else 1e-11;
+            const kld_tol = tol_scale * @max(1.0, @abs(want.kld));
+            const nll_tol = tol_scale * @max(1.0, @abs(want.nll));
+            try testing.expectApproxEqAbs(want.kld, got.kld, kld_tol);
+            try testing.expectApproxEqAbs(want.nll, got.nll, nll_tol);
+            try testing.expectEqual(want.top1, got.top1);
+            try testing.expectApproxEqAbs(want.cosine_similarity, got.cosine_similarity, 1e-12);
+            try testing.expectApproxEqAbs(want.cosine_loss, got.cosine_loss, 1e-12);
+            if (kind == 4) try testing.expectEqual(@as(f64, 0.0), got.kld);
+        }
+    }
 }
 
 fn refScore(teacher: []const f32, model: []const f32, token: usize) RowScore {
