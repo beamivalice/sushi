@@ -1114,8 +1114,8 @@ fn placeMedia(
             if (has_img) m |= @bitCast(v == img);
             if (has_vid) m |= @bitCast(v == vid);
             const mb: @Vector(media_lanes, bool) = @bitCast(m);
-            if (@reduce(.Or, mb)) {
-                hit = i + (std.simd.firstTrue(mb) orelse 0);
+            if (std.simd.firstTrue(mb)) |lane| {
+                hit = i + lane;
                 break;
             }
         }
@@ -4527,18 +4527,19 @@ test "placeMedia keeps a placeholder on the last id and back-to-back placeholder
     const images = [_]chat_mod.ImageData{ testGridImage(4, 4, "a"), testGridImage(2, 2, "b") };
     // A placeholder at the very end, two adjacent ones with no text between, and
     // runs long enough to reach the 16-lane scan (at most one placeholder per
-    // image in `images`).
+    // image in `images`). Filler is 10, never 8: 8 is `video_token_id` and this
+    // test sends no videos.
     const cases = [_][]const u32{
         &.{ 1, 2, 9 },
         &.{ 9, 9 },
         &.{ 9 },
         &.{ 1, 9, 9, 2 },
         // 16 ids: the scan consumes exactly one full lane, placeholder at lane 0.
-        &.{ 9, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7 },
+        &.{ 9, 1, 2, 3, 4, 5, 6, 7, 10, 1, 2, 3, 4, 5, 6, 7 },
         // 17 ids: one full lane then a scalar tail, placeholder in the tail.
-        &.{ 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 9 },
+        &.{ 1, 2, 3, 4, 5, 6, 7, 10, 1, 2, 3, 4, 5, 6, 7, 10, 9 },
         // 32 ids: two full lanes, placeholder on the last lane.
-        &.{ 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 9 },
+        &.{ 1, 2, 3, 4, 5, 6, 7, 10, 1, 2, 3, 4, 5, 6, 7, 10, 1, 2, 3, 4, 5, 6, 7, 10, 1, 2, 3, 4, 5, 6, 7, 9 },
     };
     for (cases) |ids| {
         var placed = try placeMedia(std.testing.allocator, ids, &config, &images, &.{}, &.{}, null);
