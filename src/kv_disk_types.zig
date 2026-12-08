@@ -222,3 +222,107 @@ pub const HeldMatch = enum { none, orphan, extended };
 
 /// `shared`: the leading tokens whose rows the donor and the heir provably agree on.
 pub const ChunkDonor = struct { idx: usize, id: u64, chunks: u32, shared: u32 };
+
+test "kv_disk_types: commonPrefixLen bit-exact scalar parity across lengths, asymmetry, lane offsets, and extreme u32 values" {
+    const testing = std.testing;
+    const Scalar = struct {
+        fn ref(a: []const u32, b: []const u32) usize {
+            const n = @min(a.len, b.len);
+            for (a[0..n], b[0..n], 0..) |x, y, i| {
+                if (x != y) return i;
+            }
+            return n;
+        }
+    };
+
+    const max_len: usize = 1025;
+    var buf_a: [max_len]u32 = undefined;
+    var buf_b: [max_len]u32 = undefined;
+    const extremes = [_]u32{ 0, 1, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFE, 0xFFFF_FFFF };
+    for (0..max_len) |i| {
+        const v: u32 = if (i % 11 == 0) extremes[(i / 11) % extremes.len] else @truncate((i *% 2654435761) ^ 0xA5A5_5A5A);
+        buf_a[i] = v;
+        buf_b[i] = v;
+    }
+
+    const lengths = [_]usize{ 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 1025 };
+    for (lengths) |len| {
+        const a = buf_a[0..len];
+        const b = buf_b[0..len];
+
+        // Full match (distinct and aliased).
+        try testing.expectEqual(Scalar.ref(a, b), commonPrefixLen(a, b));
+        try testing.expectEqual(Scalar.ref(a, a), commonPrefixLen(a, a));
+
+        // Immediate mismatch at index 0.
+        if (len > 0) {
+            buf_b[0] ^= 1;
+            try testing.expectEqual(@as(usize, 0), commonPrefixLen(a, b));
+            buf_b[0] ^= 1;
+        }
+
+        // Mismatch at every position for <= 64, and every lane offset 0..7 in first/middle/last
+        // full chunk plus the scalar tail for 1025.
+        if (len <= 64) {
+            for (0..len) |pos| {
+                buf_b[pos] ^= 1;
+                try testing.expectEqual(Scalar.ref(a, b), commonPrefixLen(a, b));
+                buf_b[pos] ^= 1;
+            }
+        } else {
+            for ([_]usize{ 0, 512, 1016 }) |base| {
+                for (0..8) |lane| {
+                    const pos = base + lane;
+                    buf_b[pos] ^= 0x8000_0000;
+                    try testing.expectEqual(Scalar.ref(a, b), commonPrefixLen(a, b));
+                    buf_b[pos] ^= 0x8000_0000;
+                }
+            }
+            buf_b[1024] ^= 1;
+            try testing.expectEqual(Scalar.ref(a, b), commonPrefixLen(a, b));
+            buf_b[1024] ^= 1;
+        }
+    }
+
+    // Asymmetric lengths (a.len < b.len, a.len > b.len, one empty).
+    const asym_pairs = [_][2]usize{
+        .{ 0, 0 },  .{ 0, 1 },   .{ 1, 0 },   .{ 0, 17 },    .{ 17, 0 },
+        .{ 3, 19 }, .{ 19, 3 },  .{ 7, 8 },   .{ 8, 7 },     .{ 8, 33 },
+        .{ 33, 8 }, .{ 16, 65 }, .{ 65, 16 }, .{ 31, 1025 }, .{ 1025, 31 },
+    };
+    for (asym_pairs) |pair| {
+        const a = buf_a[0..pair[0]];
+        const b = buf_b[0..pair[1]];
+        try testing.expectEqual(Scalar.ref(a, b), commonPrefixLen(a, b));
+        const shorter = @min(pair[0], pair[1]);
+        if (shorter > 0) {
+            for ([_]usize{ 0, shorter / 2, shorter - 1 }) |pos| {
+                buf_b[pos] ^= 1;
+                try testing.expectEqual(Scalar.ref(a, b), commonPrefixLen(a, b));
+                buf_b[pos] ^= 1;
+            }
+        }
+    }
+
+    // Extreme u32 boundary values at every lane offset 0..7 and in the scalar tail.
+    const boundary_pairs = [_][2]u32{
+        .{ 0, 1 },
+        .{ 0, 0x8000_0000 },
+        .{ 0, 0xFFFF_FFFF },
+        .{ 0x7FFF_FFFF, 0x8000_0000 },
+        .{ 0x7FFF_FFFF, 0xFFFF_FFFF },
+        .{ 0x8000_0000, 0xFFFF_FFFF },
+    };
+    var ext_a: [11]u32 = undefined;
+    var ext_b: [11]u32 = undefined;
+    for (boundary_pairs) |bp| {
+        @memset(&ext_a, bp[0]);
+        @memset(&ext_b, bp[0]);
+        try testing.expectEqual(ext_a.len, commonPrefixLen(&ext_a, &ext_b));
+        for (0..ext_a.len) |pos| {
+            ext_b[pos] = bp[1];
+            try testing.expectEqual(Scalar.ref(&ext_a, &ext_b), commonPrefixLen(&ext_a, &ext_b));
+            ext_b[pos] = bp[0];
+        }
+    }
+}
