@@ -323,6 +323,7 @@ pub fn forwardQwen4VerifyRows(
     errdefer qwen4_plan.abortExec(&ex);
     var generation = self.fwd_gen;
     var completed: usize = 0;
+    errdefer self.releaseJoinedVerifyLogits();
     errdefer for (0..completed) |i| {
         _ = mlx.mlx_array_free(out_logits[i]);
         _ = mlx.mlx_array_free(out_last[i]);
@@ -592,6 +593,7 @@ pub fn forwardQwen4VerifyRows(
                 }
                 // The block stays published for the accept side; `out_logits`
                 // are views of it either way.
+                self.releaseJoinedVerifyLogits();
                 self.spec.verify_joined_logits = logits;
                 var offset: c_int = 0;
                 for (rows[0..initialized], 0..) |row, i| {

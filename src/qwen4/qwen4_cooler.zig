@@ -990,3 +990,146 @@ test "issue #483: qwen4_cooler ownBuiltWeights moves loop adapter weights into m
     cfg_oob.loop = .{ .spec = .{ .enabled = true, .dir = oob_dir, .depth = 2 } };
     try t.expectError(error.LoopRefused, qwen4_loop_rt.loadForConfig(io, a, &cfg_oob, model_dir, s));
 }
+
+test "qwen4 plan_exec (issue #661): concurrent solo MTP rows spill across all pre-allocated mtp_*_fixed rows on a sealed pool and still refuse when every row is held" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const qwen4_plan = @import("qwen4_plan.zig");
+
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
+    xfm.s = s;
+    xfm.config.vocab_size = 64;
+    xfm.config.hidden_size = 32;
+    xfm.config.hc_count = 4;
+    xfm.config.max_concurrent = 6;
+
+    // 6-slot serve (`--max-concurrent 6`, MTP on): `makePassFixed` pre-allocates 8 MTP rows
+    // (32 stream slots, 32 mixed slots, 16 logits slots) for `joined = 0` and 16 rows for `joined = 32`.
+    const p = try t.allocator.create(qwen4_plan.Plans);
+    p.* = .{ .gpa = t.allocator, .reach = 64, .joined = 0, .has_mtp = true };
+    defer {
+        p.deinit();
+        t.allocator.destroy(p);
+    }
+    try p.makeLogitsBlocks(&xfm);
+    try p.makeIdsBlock(&xfm);
+    try p.makePassFixed(&xfm);
+
+    // Build transient bf16 source tensors matching MTP stream `[1, 1, hc*H]`, mixed `[1, 1, H]`, logits `[1, 1, V]`.
+    var stream_src = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(stream_src);
+    var mixed_src = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mixed_src);
+    var logits_src = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(logits_src);
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try mlx.check(mlx.mlx_zeros(&stream_src, &[_]c_int{ 1, 1, 128 }, 3, .bfloat16, s));
+        try mlx.check(mlx.mlx_zeros(&mixed_src, &[_]c_int{ 1, 1, 32 }, 3, .bfloat16, s));
+        try mlx.check(mlx.mlx_zeros(&logits_src, &[_]c_int{ 1, 1, 64 }, 3, .bfloat16, s));
+        try mlx.check(mlx.mlx_array_eval(stream_src));
+        try mlx.check(mlx.mlx_array_eval(mixed_src));
+        try mlx.check(mlx.mlx_array_eval(logits_src));
+    }
+
+    const prev_gate = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.gatePool(prev_gate);
+    const asks0 = core.stats().closed_asks;
+
+    // 1. Reproduce Issue #661: 6 concurrent solo MTP rows (every one calling `qwen4MtpForwardLive`
+    //    with `preferred_row = 0`) each retain `mtp_pre_draft.h_chain` across ticks, then advance a
+    //    multi-step draft chain (holding old `h_chain` while retaining the next `h` before freeing old).
+    //    Previously failed deterministically with `error.Qwen4FixedBlocksHeld` on the 4th row because
+    //    `mtp_stream_fixed[0]` has only 4 slots (`mtp_stream_slots == 4`).
+    var h_chains: [6]mlx.mlx_array = @splat(.{});
+    defer for (&h_chains) |*a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(a.*);
+        a.* = .{};
+    };
+    for (&h_chains) |*hc| {
+        var cur = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&cur, stream_src));
+        errdefer _ = mlx.mlx_array_free(cur);
+        try qwen4_plan.keepMtpStream(p, 0, &cur, s);
+        hc.* = cur;
+    }
+    // Simulate 3 rounds of concurrent chunk-B / pre-draft chain steps across all 6 solo rows
+    // (old `h_chain` remains live while the new step's `h` is kept, plus mixed & logits keeps).
+    for (0..3) |_| {
+        for (0..6) |slot_i| {
+            for (0..4) |_| {
+                var next_h = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&next_h, stream_src));
+                errdefer _ = mlx.mlx_array_free(next_h);
+                try qwen4_plan.keepMtpStream(p, 0, &next_h, s);
+
+                var next_m = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&next_m, mixed_src));
+                defer _ = mlx.mlx_array_free(next_m);
+                try qwen4_plan.keepMtpMixed(p, 0, &next_m, s);
+
+                var next_l = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&next_l, logits_src));
+                defer _ = mlx.mlx_array_free(next_l);
+                try qwen4_plan.keepMtpLogits(p, 0, &next_l, s);
+
+                _ = mlx.mlx_array_free(h_chains[slot_i]);
+                h_chains[slot_i] = next_h;
+            }
+        }
+    }
+    // Interleaved batched MTP rows 0..5 also succeed while all 6 solo `h_chains` remain pinned.
+    {
+        var batch_h: [6]mlx.mlx_array = @splat(.{});
+        defer for (&batch_h) |*a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a.*);
+            a.* = .{};
+        };
+        for (0..6) |ri| {
+            var cur = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&cur, stream_src));
+            errdefer _ = mlx.mlx_array_free(cur);
+            try qwen4_plan.keepMtpStream(p, ri, &cur, s);
+            batch_h[ri] = cur;
+        }
+    }
+    for (&h_chains) |*a| {
+        _ = mlx.mlx_array_free(a.*);
+        a.* = .{};
+    }
+
+    // 2. Sealed-pool invariant: holding EVERY pre-allocated `mtp_stream_fixed` slot across all
+    //    8 pre-allocated rows (`8 * 4 = 32` slots) MUST refuse with `error.Qwen4FixedBlocksHeld`
+    //    and MUST NOT allocate row 8 (`p.mtp_stream_fixed[8][0] == null`).
+    const total_prealloc = 8 * qwen4_plan.mtp_stream_slots;
+    var held_all: [total_prealloc]mlx.mlx_array = @splat(.{});
+    defer for (&held_all) |*a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(a.*);
+        a.* = .{};
+    };
+    for (&held_all) |*out| {
+        var cur = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&cur, stream_src));
+        errdefer _ = mlx.mlx_array_free(cur);
+        try qwen4_plan.keepMtpStream(p, 0, &cur, s);
+        out.* = cur;
+    }
+    {
+        var extra = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&extra, stream_src));
+        defer _ = mlx.mlx_array_free(extra);
+        try t.expectError(error.Qwen4FixedBlocksHeld, qwen4_plan.keepMtpStream(p, 0, &extra, s));
+        try t.expect(p.mtp_stream_fixed[8][0] == null);
+    }
+    try t.expectEqual(asks0, core.stats().closed_asks);
+}
