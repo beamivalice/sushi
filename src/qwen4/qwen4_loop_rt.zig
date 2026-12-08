@@ -170,6 +170,19 @@ pub const LoopRuntime = struct {
     /// Fused `FourStreamWorkspaceEntry` on Qwen4 `[B, L, hc * D]` streams (`pass >= 1`).
     /// Zero `mlx_tile` broadcast copies, zero RMS recomputation, fused v3 and v4 `delta_rms_match`.
     pub fn applyEntry(self: *const LoopRuntime, s: S, anchor_bhc: A, prev_bhc: A, pass: usize) !A {
+        var out = mlx.mlx_array_new();
+        errdefer if (out.ctx != null) {
+            _ = mlx.mlx_array_free(out);
+        };
+        try mlx.check(mlx.mlx_array_set(&out, prev_bhc));
+        try self.applyEntryIntoPrev(s, anchor_bhc, &out, pass);
+        return out;
+    }
+
+    /// Direct-destination `FourStreamWorkspaceEntry` overwriting `prev_bhc.*` in place via
+    /// `loop_ops.entryUpMixInto` when `prev_bhc.*` is sole-owned on Cooler (0 B output allocation),
+    /// falling back transparently to `loop_ops.entryUpMix` when shared or on legacy MLX.
+    pub fn applyEntryIntoPrev(self: *const LoopRuntime, s: S, anchor_bhc: A, prev_bhc: *A, pass: usize) !void {
         const sh = mlx.getShape(anchor_bhc);
         if (sh.len != 3) return error.TensorShape;
         const b_dim = sh[0];
@@ -182,9 +195,18 @@ pub const LoopRuntime = struct {
         var anchor3 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(anchor3);
         try mlx.check(mlx.mlx_reshape(&anchor3, anchor_bhc, &[_]c_int{ rows, hc, d }, 3, s));
+
+        // Transfer sole ownership into 3D view so `entryUpMixInto` can write in-place (0 B allocation).
         var prev3 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(prev3);
-        try mlx.check(mlx.mlx_reshape(&prev3, prev_bhc, &[_]c_int{ rows, hc, d }, 3, s));
+        var prev_live = prev_bhc.*;
+        prev_bhc.* = .{ .ctx = null };
+        errdefer if (prev_live.ctx != null) {
+            _ = mlx.mlx_array_free(prev_live);
+        };
+        try mlx.check(mlx.mlx_reshape(&prev3, prev_live, &[_]c_int{ rows, hc, d }, 3, s));
+        _ = mlx.mlx_array_free(prev_live);
+        prev_live = .{ .ctx = null };
 
         const nc = try loop_ops.entryNormConcat(
             s,
@@ -212,7 +234,7 @@ pub const LoopRuntime = struct {
         defer _ = mlx.mlx_array_free(mid1);
         try mlx.check(mlx.mlx_reshape(&mid1, mid2, &[_]c_int{ rows, 1, self.entry.rank }, 3, s));
 
-        const out3 = try loop_ops.entryUpMix(s, anchor3, prev3, nc.stats, mid1, .{
+        const entry_bufs: loop_ops.EntryBuffers = .{
             .gs = self.entry.gs_tanh[p_slot],
             .gm = self.entry.gm[p_slot],
             .a_t = self.entry.a_flat_t,
@@ -223,13 +245,22 @@ pub const LoopRuntime = struct {
             .gs_is_tanh = true,
             .delta_rms_match = self.meta.delta_rms_match,
             .eps = 1e-6,
-        });
+        };
+        if (try loop_ops.entryUpMixInto(s, prev3, anchor3, prev3, nc.stats, mid1, entry_bufs)) {
+            var out_bhc = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out_bhc);
+            try mlx.check(mlx.mlx_reshape(&out_bhc, prev3, &[_]c_int{ b_dim, l_dim, hc * d }, 3, s));
+            prev_bhc.* = out_bhc;
+            return;
+        }
+
+        const out3 = try loop_ops.entryUpMix(s, anchor3, prev3, nc.stats, mid1, entry_bufs);
         defer _ = mlx.mlx_array_free(out3);
 
         var out_bhc = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(out_bhc);
         try mlx.check(mlx.mlx_reshape(&out_bhc, out3, &[_]c_int{ b_dim, l_dim, hc * d }, 3, s));
-        return out_bhc;
+        prev_bhc.* = out_bhc;
     }
 
     /// Fused `GroupedCrossPassMixer` in-place on `h_cur_bhc.*` (`[B, L, hc * D]`) if `lid` is in `mixer_layers`.
@@ -294,34 +325,62 @@ pub const LoopRuntime = struct {
     /// LoopCD-Hidden on `[B, L, hc * D]` streams honoring `cd_rms_mode` (`.global` / `.per_stream`) and
     /// per-row `thinking_mask`. Short-circuits with 0 dispatches when `cd_omega == 0` or `thinking_mask == 0`.
     pub fn applyLoopCd(self: *const LoopRuntime, s: S, final_bhc: A, ref_bhc: A, thinking_mask: u32) !A {
-        if (self.cd_omega == 0.0 or thinking_mask == 0) {
-            var shared = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(shared);
-            try mlx.check(mlx.mlx_array_set(&shared, final_bhc));
-            return shared;
-        }
-        const sh = mlx.getShape(final_bhc);
+        var out = mlx.mlx_array_new();
+        errdefer if (out.ctx != null) {
+            _ = mlx.mlx_array_free(out);
+        };
+        try mlx.check(mlx.mlx_array_set(&out, final_bhc));
+        try self.applyLoopCdInto(s, &out, ref_bhc, thinking_mask);
+        return out;
+    }
+
+    /// Direct-destination LoopCD-Hidden overwriting `final_bhc.*` in place via `loop_ops.loopCdHiddenModeInto`
+    /// when `final_bhc.*` is sole-owned on Cooler (0 B output allocation for both `.per_stream` and `.global`
+    /// RMS modes), falling back transparently to `loop_ops.loopCdHiddenMode` when shared or on legacy MLX.
+    pub fn applyLoopCdInto(self: *const LoopRuntime, s: S, final_bhc: *A, ref_bhc: A, thinking_mask: u32) !void {
+        if (self.cd_omega == 0.0 or thinking_mask == 0) return;
+        const sh = mlx.getShape(final_bhc.*);
         if (sh.len != 3) return error.TensorShape;
         const b_dim = sh[0];
         const l_dim = sh[1];
         const hc: c_int = @intCast(self.meta.hc_count);
         const d: c_int = @intCast(self.meta.hidden_size);
         const rows = b_dim * l_dim;
+        // Pre-folding `.global` into `[rows, 1, hc * d]` lets `.per_stream` skip its internal reshape
+        // view so sole-owned `f3` keeps `refs == 1` and writes 0-B in place for both RMS modes.
+        const s_dim: c_int = if (self.cd_rms_mode == .per_stream) hc else 1;
+        const w_dim: c_int = if (self.cd_rms_mode == .per_stream) d else hc * d;
 
         var f3 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(f3);
-        try mlx.check(mlx.mlx_reshape(&f3, final_bhc, &[_]c_int{ rows, hc, d }, 3, s));
+        var f_live = final_bhc.*;
+        final_bhc.* = .{ .ctx = null };
+        errdefer if (f_live.ctx != null) {
+            _ = mlx.mlx_array_free(f_live);
+        };
+        try mlx.check(mlx.mlx_reshape(&f3, f_live, &[_]c_int{ rows, s_dim, w_dim }, 3, s));
+        _ = mlx.mlx_array_free(f_live);
+        f_live = .{ .ctx = null };
+
         var r3 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(r3);
-        try mlx.check(mlx.mlx_reshape(&r3, ref_bhc, &[_]c_int{ rows, hc, d }, 3, s));
+        try mlx.check(mlx.mlx_reshape(&r3, ref_bhc, &[_]c_int{ rows, s_dim, w_dim }, 3, s));
 
-        const out3 = try loop_ops.loopCdHiddenMode(s, f3, r3, self.cd_omega, thinking_mask, self.cd_rms_mode, 1e-6);
+        if (try loop_ops.loopCdHiddenModeInto(s, f3, f3, r3, self.cd_omega, thinking_mask, .per_stream, 1e-6)) {
+            var out_bhc = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out_bhc);
+            try mlx.check(mlx.mlx_reshape(&out_bhc, f3, &[_]c_int{ b_dim, l_dim, hc * d }, 3, s));
+            final_bhc.* = out_bhc;
+            return;
+        }
+
+        const out3 = try loop_ops.loopCdHiddenMode(s, f3, r3, self.cd_omega, thinking_mask, .per_stream, 1e-6);
         defer _ = mlx.mlx_array_free(out3);
 
         var out_bhc = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(out_bhc);
         try mlx.check(mlx.mlx_reshape(&out_bhc, out3, &[_]c_int{ b_dim, l_dim, hc * d }, 3, s));
-        return out_bhc;
+        final_bhc.* = out_bhc;
     }
 
     /// Pre-warms every loop PSO (decode, wide prefill, entry, cross-mix, LoRA, LoopCD, plus adapter `w_dtype`
@@ -440,6 +499,13 @@ pub fn warmCrossDtypeLoopPsos(s: S, act_dt: mlx.mlx_dtype, w_dt: mlx.mlx_dtype) 
     for ([_]A{ x1_2, xd2, xp2 }) |x2| {
         const y = try loop_ops.loraAdd(s, x2, x2, .{ .a_t = la, .b = lb, .scale = 1.0, .round = .sushi });
         _ = mlx.mlx_array_free(y);
+    }
+    // Fused shared-expert gate+up LoRA + SwiGLU (`sushi_loop_lora_pair_swiglu`) for cross-dtype `(act_dt, w_dt)`.
+    {
+        const mid2 = try loop_ops.loraDown(s, xd2, la);
+        defer _ = mlx.mlx_array_free(mid2);
+        const sw = try loop_ops.loraUpPairSwiglu(s, xd2, xd2, mid2, mid2, lb, lb, 1.0, 1.0, .sushi, .sushi, 0.0, act_dt);
+        _ = mlx.mlx_array_free(sw);
     }
     // Counted split-K loraDown (`sushi_loop_lora_down_splitk`, K >= 1024, L <= joined_rows_cap)
     // for `(act_dt, w_dt)` (core/coda LoRAs) and `(w_dt, w_dt)` (`applyEntry` / `applyCrossMixInto`).

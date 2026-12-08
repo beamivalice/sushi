@@ -3705,8 +3705,9 @@ fn tryGdnDecodeRecur(
     inv_sqrt_sc: mlx.mlx_array,
 ) !?mlx.mlx_array {
     const cfg = &self.config;
+    const capture = self.spec_capture_ssm and dims.seq_len >= 2;
     if (!(dims.batch == 1 and dims.kernel == 4 and ssm.initialized and ssm.conv_state.ctx != null and
-        ssm.ssm_state.ctx != null and (if (self.spec_capture_ssm) dims.seq_len >= 2 else dims.seq_len == 1) and
+        ssm.ssm_state.ctx != null and (if (capture) dims.seq_len >= 2 else dims.seq_len == 1) and
         !cfg.kda_vector_gate and !qwen4Standin().gdn_recur and
         !diagEnvOnCached(&gdn_check_env, "QWEN4_GDN_CHECK") and gdnDecodeRecurEnabled()))
     {
@@ -3734,7 +3735,7 @@ fn tryGdnDecodeRecur(
     const direct_conv = pickDirectRingSlot(&ssm.conv_fixed, ssm.conv_turn, inputs.conv_state, conv_elems, .bfloat16, self.s);
     const direct_ssm = pickDirectRingSlot(&ssm.ssm_fixed, ssm.ssm_turn, inputs.ssm_state, ssm_elems, ssm_dtype, self.s);
 
-    if (self.spec_capture_ssm and gdnVerifyFoldFor(dims.seq_len)) {
+    if (capture and gdnVerifyFoldFor(dims.seq_len)) {
         const ci_elems: usize = @as(usize, @intCast(3 + dims.seq_len)) * @as(usize, @intCast(dims.conv_dim));
         const seq_elems: usize = @as(usize, @intCast(dims.seq_len - 1)) * ssm_elems;
         const direct_ci = pickDirectSingleSlot(ssm.spec_conv_fixed, &.{ inputs.conv_state, inputs.qkv }, ci_elems, .bfloat16, self.s);
@@ -3760,7 +3761,7 @@ fn tryGdnDecodeRecur(
             return if (dims.skip_output) try standinRef(f.gated) else try applyGdnOutProj(self, f.gated, la);
         }
     }
-    if (dims.seq_len == 1 and !self.spec_capture_ssm and gdnDecodeFusedEnabled()) {
+    if (dims.seq_len == 1 and !capture and gdnDecodeFusedEnabled()) {
         const dsts = gdn_decode.DirectDsts{
             .conv_out = if (direct_conv) |d| d.owner else null,
             .ssm_out = if (direct_ssm) |d| d.owner else null,
@@ -3777,7 +3778,7 @@ fn tryGdnDecodeRecur(
             return if (dims.skip_output) try standinRef(f.gated) else try applyGdnOutProj(self, f.gated, la);
         }
     }
-    if (self.spec_capture_ssm and dims.seq_len >= 2 and gdnDecodeFusedEnabled()) {
+    if (capture and dims.seq_len >= 2 and gdnDecodeFusedEnabled()) {
         const ci_elems: usize = @as(usize, @intCast(3 + dims.seq_len)) * @as(usize, @intCast(dims.conv_dim));
         const direct_ci = pickDirectSingleSlot(ssm.spec_conv_fixed, &.{ inputs.conv_state, inputs.qkv }, ci_elems, .bfloat16, self.s);
         const dsts = gdn_decode.DirectDsts{
@@ -3808,7 +3809,7 @@ fn tryGdnDecodeRecur(
     defer r.deinit();
     const flat = (try gdnNormGateFused(self.s, r.y, proj.z, 0, dims.value_dim, la.norm_w, eps, !cfg.kda_sigmoid_out_gate, dims.num_v_heads, dims.dv, 1, dims.seq_len)) orelse return null;
     defer _ = mlx.mlx_array_free(flat);
-    if (self.spec_capture_ssm) {
+    if (capture) {
         // Rollback slices the conv INPUT, as the chain stashes it.
         var conv_input = blk: {
             var made = mlx.mlx_array_new();
@@ -3826,7 +3827,7 @@ fn tryGdnDecodeRecur(
         try holdSpecReplay(ssm, geo, inputs, proj.ab_packed, self.s);
     }
     try commitConvState(ssm, &r.conv_state, direct_conv, self.s);
-    try commitSsmState(ssm, &r.ssm_state, direct_ssm, !self.spec_capture_ssm, self.s);
+    try commitSsmState(ssm, &r.ssm_state, direct_ssm, !capture, self.s);
     const once = if (dims.seq_len == 1) &gdn_decode_recur_engaged else &gdn_verify_recur_engaged;
     if (!once.*) {
         once.* = true;
@@ -4251,6 +4252,12 @@ fn finishGdnOutput(
         if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
         if (try gdnNormGateFused(self.s, y_bthd.*, z_proj.*, 0, dims.value_dim, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, dims.num_v_heads, dims.dv, dims.batch, dims.seq_len)) |flat| {
             defer _ = mlx.mlx_array_free(flat);
+            if (!dims.skip_output) {
+                _ = mlx.mlx_array_free(y_bthd.*);
+                y_bthd.* = .{};
+                _ = mlx.mlx_array_free(z_proj.*);
+                z_proj.* = .{};
+            }
             return if (dims.skip_output) standinRef(flat) else applyGdnOutProj(self, flat, la);
         }
     }
