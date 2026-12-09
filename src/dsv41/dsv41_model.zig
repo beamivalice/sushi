@@ -795,6 +795,7 @@ pub const Model = struct {
 
     pub fn prepareSuppressSlice(self: *Model, suppress_mask: A) !bool {
         if (!self.vocabSharded() or suppress_mask.ctx == null) return false;
+        if (mlx.mlx_array_size(suppress_mask) < self.vocab_hi) return false;
         if (self.suppress_src != suppress_mask.ctx or self.suppress_slice == null) {
             const mask_bools = mlx.mlx_array_data_bool(suppress_mask) orelse blk: {
                 if (mlx.engine.isOurs(suppress_mask)) {
@@ -808,7 +809,6 @@ pub const Model = struct {
             };
             const mask_bytes: [*]const u8 = @ptrCast(mask_bools);
             const n = self.localVocab();
-            if (mlx.mlx_array_size(suppress_mask) < self.vocab_hi) return false;
             if (self.suppress_slice) |old| {
                 _ = mlx.mlx_array_free(old);
                 self.suppress_slice = null;
@@ -4480,7 +4480,7 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     const local = try projectHead(&sc, m, xs, ps);
     const rows: usize = if (want == .last) 1 else L;
     const greedy = m.greedy_head and !m.want_logprobs;
-    if (m.vocabSharded() and (want == .last or L == 1 or rows <= @as(usize, @intCast(m.logits_rows))) and
+    if (m.vocabSharded() and (want == .last or L == 1 or (m.logits_rows > 0 and rows <= @as(usize, @intCast(m.logits_rows)))) and
         (if (m.adaptive_tp) plan_api.choose(@src(), bool, greedy) else greedy and plan_api.session.mode != .dry))
     {
         if (@import("builtin").is_test and plan_api.session.mode == .dry) dry_greedy_heads_for_test += 1;
@@ -4488,7 +4488,7 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
         const packed_local = try kernels.localMaxIdxMasked(&sc, local, m.vocab_lo, mask_opt);
         const gathered = try tp.allGather(&sc, packed_local);
         const pick = sc.out(try kernels.globalPickU32Rows(&sc, gathered, rows));
-        if (m.pick_fixed[0] != null and rows <= @as(usize, @intCast(m.logits_rows))) {
+        if (m.pick_fixed[0] != null and m.logits_rows > 0 and rows <= @as(usize, @intCast(m.logits_rows))) {
             defer _ = mlx.mlx_array_free(pick);
             const blocks: *[2]?A = if (m.bound) |r| &r.pick_fixed else &m.pick_fixed;
             const turn_ptr: *u1 = if (m.bound) |r| &r.pick_turn else &m.pick_turn;
@@ -4503,7 +4503,7 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
         return pick;
     }
     const raw = sc.out(if (m.vocabSharded()) try mla.allGatherVocab(&sc, local, m.head_plan.?) else local);
-    if (m.logits_fixed[0] != null and rows <= @as(usize, @intCast(m.logits_rows))) {
+    if (m.logits_fixed[0] != null and m.logits_rows > 0 and rows <= @as(usize, @intCast(m.logits_rows))) {
         defer _ = mlx.mlx_array_free(raw);
         const blocks: *[2]?A = if (m.bound) |r| &r.logits_fixed else &m.logits_fixed;
         const turn_ptr: *u1 = if (m.bound) |r| &r.logits_turn else &m.logits_turn;

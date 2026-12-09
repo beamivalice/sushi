@@ -4948,6 +4948,12 @@ pub fn globalPickU32(sc: *Scope, gathered: A) !A {
 }
 
 pub fn globalPickU32Rows(sc: *Scope, gathered: A, rows: usize) !A {
+    if (rows == 0 or mlx.mlx_array_ndim(gathered) != 2 or dim(gathered, 1) != 2) return error.TensorShape;
+    if (rows > 1) {
+        const g0 = dim(gathered, 0);
+        const stride = std.math.mul(usize, rows, 32) catch return error.TensorShape;
+        if (g0 == 0 or g0 % stride != 0) return error.TensorShape;
+    }
     var pick: [1]A = undefined;
     try launch(sc, &global_pick_u32_def, &.{gathered}, &.{.{ .shape = &.{ci(rows)}, .dt = .uint32 }}, .{ 256, rows, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &pick);
     return pick[0];
@@ -4992,11 +4998,11 @@ pub const HC_SPLIT_PART_SOURCE: [:0]const u8 =
 ++ "\n" ++ HC_SPLIT_GLOBAL ++ HC_SPLIT_BODY;
 
 /// Fast decode-width plain hyper-connection stage (`HC = 4, MIX = 24, D <= 8192, D % 4 == 0`):
-/// splits the 24 mixes across the 4 streams (`48` TGs, 2 mixes x 1 stream per TG + `RBLK` norm TGs, `256` threads/TG)
+/// splits the 24 mixes across the 4 streams (`96` TGs, 1 mix x 1 stream per TG + `RBLK` norm TGs, `256` threads/TG)
 /// with coalesced `float4` loads and multi-row `fn` weight reuse (`RBLK <= 8`), writing compact stream partials
 /// `[L, 125]` reduced inside the downstream riding HC split (`HC_SPLIT_GLOBAL`) with zero extra dispatch.
 pub const HC_STAGE_FAST_SOURCE: [:0]const u8 =
-    \\threadgroup float t_m[16][8];
+    \\threadgroup float t_m[8][8];
     \\auto stage = [&](int L, int D, int chunks) {
 ++ "\n" ++ HC_STAGE_FAST_BODY ++ "\n" ++
     \\};
@@ -6701,13 +6707,15 @@ fn hcExpandFusedDefInto(sc: *Scope, dst: A, x: A, y: A, post: A, comb: A, fp32: 
     if (!mlx.engine.isStream(sc.s) or dst.ctx == null or !mlx.engine.isOurs(dst)) return false;
     const sh = mlx.getShape(x);
     if (sh.len != 3 or sh[1] != 4 or sh[0] <= 0 or sh[2] <= 0 or @rem(sh[2], 4) != 0) return false;
+    const ysh = mlx.getShape(y);
+    if (ysh.len != 2 or ysh[0] != sh[0] or ysh[1] != sh[2]) return false;
     const dt = mlx.mlx_array_dtype(x);
     if (dt != .bfloat16 and dt != .float32) return false;
-    if (mlx.mlx_array_dtype(dst) != dt) return false;
+    if (mlx.mlx_array_dtype(y) != dt or mlx.mlx_array_dtype(dst) != dt) return false;
     const L: usize = @intCast(sh[0]);
     const D: usize = @intCast(sh[2]);
     const dsh = mlx.getShape(dst);
-    if (dsh.len != 2 or dsh[1] != 1 or dsh[0] < 0 or L * 4 * D > @as(usize, @intCast(dsh[0]))) return false;
+    if (dsh.len != 2 or dsh[1] != 1 or dsh[0] < 0 or mlx.mlx_array_size(x) > @as(usize, @intCast(dsh[0]))) return false;
     if (!(mlx.engine.sole(dst) catch false)) return false;
     const def = if (fp32) &hc_expand_v4_fp32_def else &hc_expand_v4_def;
     const chunks: usize = if (fp32) (D + 7) / 8 else D / 4;

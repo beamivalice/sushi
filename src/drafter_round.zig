@@ -390,8 +390,10 @@ pub fn Rounds(comptime A: type) type {
                 }
             }
             const prev_argmax = self.ctx.argmax_only;
-            self.ctx.argmax_only = prev_argmax and !rows_masked and !sampler.penaltyActive(self.sampling) and
+            self.ctx.argmax_only = prev_argmax and !rows_masked and !self.ctx.want_logprobs and
+                self.top_logprobs == null and sampler.argmaxOnlyRequest(self.sampling) and
                 sampler.isGreedyTemperature(self.sampling.temperature) and
+                (self.sampling.suppress_mask == null or self.ctx.allow_suppress) and
                 generate_mod.sameMaskHandle(self.sampling.suppress_mask, self.xfm.suppress_mask);
             defer self.ctx.argmax_only = prev_argmax;
             const logits = if (comptime @hasDecl(A, "verifyPlain"))
@@ -700,6 +702,7 @@ pub fn Rounds(comptime A: type) type {
             greedy: bool = true,
             held: [3]mlx.mlx_array = @splat(mlx.mlx_array_new()),
             n_held: usize = 0,
+            /// Borrowed from `in.logits` when the verify head already produced `[L]` uint32 picks (not freed in `deinit`).
             pre_picked: mlx.mlx_array = mlx.mlx_array_new(),
             verified: ?@import("spec_types.zig").CommittedArgmax = null,
             draws: mlx.mlx_array = mlx.mlx_array_new(),
@@ -720,7 +723,7 @@ pub fn Rounds(comptime A: type) type {
                 var accepted: u32 = 0;
                 if (self.pre_picked.ctx != null) {
                     const best = try mlx.hostResult(u32, self.pre_picked, null);
-                    if (best.len < self.rows) return error.SpecDecodeUnsupported;
+                    if (self.rows == 0 or best.len < self.rows or drafts.len + 1 < self.rows) return error.SpecDecodeUnsupported;
                     while (accepted + 1 < self.rows and best[accepted] == drafts[accepted]) accepted += 1;
                     return .{ .accepted = accepted, .pending = best[accepted] };
                 }
@@ -741,6 +744,9 @@ pub fn Rounds(comptime A: type) type {
             const s = in.streams.ops;
             const rows = in.ids.len;
             if (mlx.mlx_array_dtype(in.logits) == .uint32 and mlx.mlx_array_ndim(in.logits) == 1) {
+                if (in.committed != null or in.masks != null or !sampler.isGreedyTemperature(in.sampling.temperature) or
+                    !sampler.argmaxOnlyRequest(in.sampling) or rows == 0 or mlx.mlx_array_size(in.logits) < rows)
+                    return error.SpecDecodeUnsupported;
                 return .{
                     .rows = rows,
                     .vocab = 0,
@@ -1809,4 +1815,329 @@ test "drafter_round: commitGroupedVerdict accounts copy_rounds/drafted/accepted,
     try testing.expectEqual(@as(u64, 3), gen.drafter_stats.copy_accepted);
     try testing.expectEqual(ref_policy.calib.seen, gen.drafter_policy.calib.seen);
     try testing.expectEqual(ref_policy.calib.hit, gen.drafter_policy.calib.hit);
+}
+
+test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read validation and measuredRound argmax_only gates" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const State = struct {
+        var last_verify_argmax: bool = false;
+        var return_pre_picked: bool = false;
+        var mask_rows: bool = false;
+    };
+    const StubGrammar = struct {
+        const rg = @import("text/row_grammar.zig");
+        pub const View = rg.View;
+        pub const Plan = struct { rows: usize, masked: bool };
+        pub fn maskFor(_: anytype, _: []bool) !rg.Mask {
+            return .open;
+        }
+        pub fn plan(_: anytype, _: u32, drafts: []const u32, masks: []bool, _: usize) !Plan {
+            if (State.mask_rows) @memset(masks, true);
+            return .{ .rows = drafts.len + 1, .masked = State.mask_rows };
+        }
+    };
+    const StubAdapter = struct {
+        pub const max_verify_rows: u8 = 8;
+        pub const copy_narrow: usize = 5;
+        pub const diag_env = "SUSHI_TEST_DRAFTER_DIAG";
+        pub const row_grammar = StubGrammar;
+        pub const Draft = struct {
+            ids: []const u32,
+            conf: []const f32,
+            pub fn deinit(_: *Draft) void {}
+        };
+        const full_ids = [_]u32{ 5, 6, 7, 8 };
+        const full_conf = [_]f32{ 2.0, 2.0, 2.0 };
+        pub fn draftMeasured(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32, limit: ?u32, _: ?*RoundMeter) !Draft {
+            const n_d: usize = @min(limit orelse 3, 3);
+            return .{ .ids = full_ids[0 .. n_d + 1], .conf = full_conf[0..n_d] };
+        }
+        pub fn verify(xfm: *Trunk, ctx: *@import("trunk.zig").ForwardCtx, ids: []const u32) !mlx.mlx_array {
+            State.last_verify_argmax = ctx.argmax_only;
+            const rows: usize = ids.len;
+            if (State.return_pre_picked and ctx.argmax_only) {
+                var picks: [8]u32 = @splat(0);
+                for (0..rows) |r| picks[r] = if (r + 1 < rows) ids[r + 1] else 11;
+                const sh = [_]c_int{@intCast(rows)};
+                const raw = mlx.mlx_array_new_data(&picks, &sh, 1, .uint32);
+                defer _ = mlx.mlx_array_free(raw);
+                var out = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_astype(&out, raw, .uint32, xfm.s));
+                return out;
+            }
+            const n_vocab: usize = 16;
+            var data: [8 * 16]f32 = @splat(0);
+            for (0..rows) |r| {
+                const target: usize = if (r + 1 < rows) ids[r + 1] else 11;
+                data[r * n_vocab + target] = 10.0;
+            }
+            const shape = [_]c_int{ 1, @intCast(rows), @intCast(n_vocab) };
+            const raw = mlx.mlx_array_new_data(&data, &shape, 3, .float32);
+            defer _ = mlx.mlx_array_free(raw);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, raw, .float32, xfm.s));
+            return out;
+        }
+        pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, st: mlx.mlx_stream) mlx.mlx_stream {
+            return st;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, logits: mlx.mlx_array, rows: usize, st: mlx.mlx_stream) !mlx.mlx_array {
+            // Greedy argmax stand-in so non-greedy measuredRound test cases can complete cleanly.
+            var idx = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(idx);
+            try mlx.check(mlx.mlx_argmax_axis(&idx, logits, 2, false, st));
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            const sh = [_]c_int{@intCast(rows)};
+            try mlx.check(mlx.mlx_reshape(&out, idx, &sh, 1, st));
+            _ = mlx.mlx_array_free(idx);
+            var out_i32 = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out_i32);
+            try mlx.check(mlx.mlx_astype(&out_i32, out, .int32, st));
+            _ = mlx.mlx_array_free(out);
+            return out_i32;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 16;
+        }
+        pub fn stageBlock(_: *const Trunk) u32 {
+            return 3;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return null;
+        }
+        pub fn widthExact(_: *const Trunk) bool {
+            return true;
+        }
+    };
+    const R = Rounds(StubAdapter);
+
+    // 1. Direct pre_picked verdictBegin / LazyVerdict.read / sampleVerdict acceptance and rejections.
+    const picks_data = [_]u32{ 6, 7, 11 };
+    const picks_sh = [_]c_int{3};
+    const picks_arr = mlx.mlx_array_new_data(&picks_data, &picks_sh, 1, .uint32);
+    defer _ = mlx.mlx_array_free(picks_arr);
+    const streams: R.Streams = .{ .ops = s, .greedy = s, .draws = s };
+
+    // 1a. Valid acceptance (partial and full prefix match).
+    {
+        var lv = try R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0 }, .streams = streams });
+        defer lv.deinit();
+        try testing.expectEqual(picks_arr.ctx, lv.lazy().ctx);
+        const v_full = try lv.read(&.{ 6, 7 });
+        try testing.expectEqual(@as(u32, 2), v_full.accepted);
+        try testing.expectEqual(@as(u32, 11), v_full.pending);
+        const v_part = try lv.read(&.{ 6, 9 });
+        try testing.expectEqual(@as(u32, 1), v_part.accepted);
+        try testing.expectEqual(@as(u32, 7), v_part.pending);
+        const v_zero = try lv.read(&.{ 9, 7 });
+        try testing.expectEqual(@as(u32, 0), v_zero.accepted);
+        try testing.expectEqual(@as(u32, 6), v_zero.pending);
+        // LazyVerdict.read bounds checks: short drafts slice rejected without panic.
+        try testing.expectError(error.SpecDecodeUnsupported, lv.read(&.{6}));
+    }
+    // 1b. LazyVerdict.read direct rows == 0 and short best checks.
+    {
+        const zero_lv: R.LazyVerdict = .{ .rows = 0, .greedy = true, .pre_picked = picks_arr };
+        try testing.expectError(error.SpecDecodeUnsupported, zero_lv.read(&.{}));
+        const over_lv: R.LazyVerdict = .{ .rows = 4, .greedy = true, .pre_picked = picks_arr };
+        try testing.expectError(error.SpecDecodeUnsupported, over_lv.read(&.{ 6, 7, 8 }));
+    }
+    // 1c. verdictBegin rejections for pre_picked: committed, masks, non-greedy, penalty, call_force, constraint, rows==0, short logits.
+    {
+        const committed = [_]u32{1};
+        const masks: [48]bool = @splat(true);
+        var cf: decode_constraints.CallForce = undefined;
+        var con: Constraint = undefined;
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0 }, .committed = &committed, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0, .repeat_penalty = 1.1 }, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0 }, .masks = &masks, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.7 }, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.8, .top_k = 1 }, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0, .call_force = &cf }, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0, .constraint = &con }, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{}, .sampling = .{ .temperature = 0.0 }, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7, 8 }, .sampling = .{ .temperature = 0.0 }, .streams = streams }));
+    }
+
+    // 2. measuredRound argmax_only gates + sampleVerdict pre_picked integration.
+    var xfm = @import("test_support.zig").testTrunk("");
+    xfm.s = s;
+    _ = @import("arch/handle.zig").fixtureHandle(&xfm);
+    const mask_a_data: [16]bool = @splat(false);
+    const mask_sh = [_]c_int{16};
+    const mask_a = mlx.mlx_array_new_data(&mask_a_data, &mask_sh, 1, .bool_);
+    defer _ = mlx.mlx_array_free(mask_a);
+    const mask_b = mlx.mlx_array_new_data(&mask_a_data, &mask_sh, 1, .bool_);
+    defer _ = mlx.mlx_array_free(mask_b);
+
+    var cache = try @import("trunk.zig").KVCache.init(testing.allocator, 0);
+    defer cache.deinit();
+    var moe_off: usize = 0;
+
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null, .argmax_only = true, .allow_suppress = true };
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.done = false;
+    gen.drafter_on = true;
+    gen.drafter_diag = .off;
+    gen.drafter_copy = false;
+    gen.drafter_pending = false;
+    gen.drafter_round_ends_at = null;
+    gen.drafter_stats = .{};
+    gen.drafter_policy = drafter_rows.Policy.init(.{ .max = 3 }, 3);
+    gen.drafter_copy_backoff = .{};
+    gen.drafter_timing = .{ .draft_ms = 2.0, .plain_ms = 10.0, .step_ms = 3.0 };
+    gen.spec_disabled_runtime = false;
+    gen.spec_disable_reason = .none;
+    gen.opts = .{};
+    gen.sampling = .{ .temperature = 0.0 };
+    gen.top_logprobs = null;
+    gen.eos_token_ids = &.{};
+    gen.prompt_ids_owned = &.{};
+    gen.drafter_masks = .empty;
+    defer gen.drafter_masks.deinit(testing.allocator);
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.completion_tokens = 0;
+    gen.max_tokens = 128;
+    gen.step = 0;
+    gen.last_cache_clear_step = 0;
+    gen.consecutive_pad = 0;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    gen.finish_reason = "length";
+    gen.stop_token = null;
+    gen.next_token_id = 5;
+    gen.pending = null;
+    gen.work_epoch = 1;
+    gen.epoch_moved = false;
+    gen.mtp_regime_clock = .{};
+    gen.mtp_serial_clock = .{};
+    gen.mtp_serial_warm = 0;
+    gen.spec_round_prev_width = null;
+    gen.spec_round_prev_width2 = null;
+
+    // 2a. sampleVerdict accepts valid pre_picked and rejects invalid pre_picked.
+    {
+        const v = try R.sampleVerdict(&gen, picks_arr, &.{ 5, 6, 7 }, null);
+        try testing.expectEqual(@as(u32, 2), v.accepted);
+        try testing.expectEqual(@as(u32, 11), v.pending);
+        gen.sampling.temperature = 0.5;
+        try testing.expectError(error.SpecDecodeUnsupported, R.sampleVerdict(&gen, picks_arr, &.{ 5, 6, 7 }, null));
+        gen.sampling.temperature = 0.0;
+    }
+
+    // 2b. All gates satisfied (matching suppress_mask + allow_suppress=true): argmax_only stays true and pre_picked verdict commits.
+    xfm.suppress_mask = mask_a;
+    gen.sampling.suppress_mask = mask_a;
+    State.return_pre_picked = true;
+    State.mask_rows = false;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(State.last_verify_argmax);
+        try testing.expect(gen.ctx.argmax_only);
+        try testing.expectEqual(@as(u32, 11), gen.next_token_id);
+    }
+
+    // 2c. allow_suppress == false with active matching suppress_mask must disable argmax_only.
+    State.return_pre_picked = false;
+    gen.ctx.allow_suppress = false;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+        try testing.expect(gen.ctx.argmax_only);
+    }
+    gen.ctx.allow_suppress = true;
+
+    // 2d. Mismatched suppress_mask handles must disable argmax_only.
+    gen.sampling.suppress_mask = mask_b;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+    }
+    gen.sampling.suppress_mask = mask_a;
+
+    // 2e. Active penalty must disable argmax_only.
+    gen.sampling.repeat_penalty = 1.1;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+    }
+    gen.sampling.repeat_penalty = 1.0;
+
+    // 2f. Non-greedy temperature must disable argmax_only.
+    gen.sampling.temperature = 0.7;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+    }
+    gen.sampling.temperature = 0.0;
+
+    // 2g. want_logprobs and top_logprobs must each disable argmax_only.
+    gen.ctx.want_logprobs = true;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+    }
+    gen.ctx.want_logprobs = false;
+
+    gen.top_logprobs = 5;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+    }
+    gen.top_logprobs = null;
+
+    // 2h. call_force must disable argmax_only.
+    var cf_dummy: decode_constraints.CallForce = undefined;
+    gen.sampling.call_force = &cf_dummy;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+    }
+    gen.sampling.call_force = null;
+
+    // 2i. Grammar constraint (both rows_masked == false and rows_masked == true) must disable argmax_only.
+    const rp_mod = @import("reasoning_protocol.zig");
+    const tm_mod = @import("text/token_mask.zig");
+    const jg_mod = @import("text/json_grammar.zig");
+    var dummy_gram: jg_mod.Grammar = undefined;
+    var dummy_tb: tm_mod.TokenBytes = undefined;
+    dummy_tb.bytes = &.{};
+    dummy_tb.eos_id = null;
+    var dummy_mask_buf: [16]bool = @splat(true);
+    const dummy_proto: rp_mod.Protocol = .{};
+    var con_dummy: Constraint = .{
+        .grammar = &dummy_gram,
+        .token_bytes = &dummy_tb,
+        .mask_buf = &dummy_mask_buf,
+        .proto = &dummy_proto,
+        .pstate = .{ .phase = .reasoning },
+        .row_masks = true,
+    };
+    gen.sampling.constraint = &con_dummy;
+    for ([_]bool{ false, true }) |masked| {
+        State.mask_rows = masked;
+        gen.drafter_pending = false;
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+    }
+    gen.sampling.constraint = null;
+    gen.drafter_pending = false;
 }

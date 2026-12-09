@@ -606,7 +606,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
         const v_max = @min(verifyMax(m), reach);
         const spec_v_max = @min(@as(usize, cfg_mod.route_spec_rows), v_max);
         if (v_max >= 2) {
-            var vrows_buf: [4]usize = undefined;
+            var vrows_buf: [5]usize = undefined;
             for (plan.cliffs.verifyCliffWidths(v_max, &vrows_buf)) |vrows| {
                 const max_v = reach -| vrows;
                 const pend_v = pendPos(max_v, max_r);

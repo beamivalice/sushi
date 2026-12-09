@@ -90,7 +90,9 @@ pub const DEDUP_MAX_NC: usize = (1 << 20) - 1;
 pub const MQ_Q_TILE: usize = 2;
 
 /// Single-threadgroup (`256` threads) deduplicator for a slot's `topk[L, K]` compressed picks
-/// (`N = L * K <= 4096`, `nc < 2^20`): sorts packed `(uint(c) << 12) | idx` via in-TG bitonic sort,
+/// (`N = L * K <= 4096`, `nc < 2^20`): for `nc <= 65536` uses a 16 KiB TG bitset + prefix scan
+/// (4 barriers for `nc <= 8192`, `2 + 2 * ceil(nc / 8192)` up to 18 barriers at `nc = 65536`),
+/// falling back to in-TG bitonic sort of packed `(uint(c) << 12) | idx` for `nc > 65536`;
 /// emits sorted unique compressed row ids `u_ids[0..U-1]` (`-1` past `U`), exact per-entry compact
 /// remapping `remap[L, K]` (`u in 0..U-1`, or `-1`), and `u_count[0] = U` with zero host sync.
 pub const TOPK_DEDUP_SOURCE: [:0]const u8 =
@@ -1867,6 +1869,135 @@ test "dsv41_mla_joined: unpackPicksDedup matches qat.unpackPicks bit-identically
     for (empty_ids) |v| try testing.expectEqual(@as(i32, -1), v);
     const empty_row0 = try sc_mod.hostF32(try sc.astype(try sc.slice(got_empty.rows, 0, 0, 1), .float32));
     for (empty_row0) |v| try testing.expectEqual(@as(f32, 0.0), v);
+}
+
+test "dsv41_mla_joined: topk_dedup bitset multi-chunk (nc>8192), boundary nc=65536, nc=0, and nc=65537 bitonic parity" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    const runDedup = struct {
+        fn run(scope: *Scope, host_topk: []const i32, L: usize, K: usize, nc: usize) !struct {
+            u_ids: []i32,
+            remap: []i32,
+            u_count: i32,
+        } {
+            const n = L * K;
+            const topk = try scope.ints(host_topk, &.{ ci(L), ci(K) });
+            const meta = try scope.ints(&.{ci(nc)}, &.{1});
+            var out: [3]A = undefined;
+            try launch(scope, &topk_dedup_def, &.{ topk, meta }, &.{
+                .{ .shape = &.{ci(n)}, .dt = .int32 },
+                .{ .shape = &.{ ci(L), ci(K) }, .dt = .int32 },
+                .{ .shape = &.{1}, .dt = .int32 },
+            }, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &out);
+            const u_ids_raw = try sc_mod.hostI32(out[0]);
+            const remap_raw = try sc_mod.hostI32(out[1]);
+            const u_cnt_raw = try sc_mod.hostI32(out[2]);
+            const u_ids = try scope.a.dupe(i32, u_ids_raw);
+            errdefer scope.a.free(u_ids);
+            const remap = try scope.a.dupe(i32, remap_raw);
+            return .{ .u_ids = u_ids, .remap = remap, .u_count = u_cnt_raw[0] };
+        }
+
+        fn verifyAgainstRef(a: std.mem.Allocator, host_topk: []const i32, nc: usize, u_ids: []const i32, remap: []const i32, u_count: i32) !void {
+            var uniq = std.ArrayList(i32).empty;
+            defer uniq.deinit(a);
+            for (host_topk) |c| {
+                if (c < 0 or @as(usize, @intCast(c)) >= nc) continue;
+                var seen = false;
+                for (uniq.items) |u| {
+                    if (u == c) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) try uniq.append(a, c);
+            }
+            std.mem.sort(i32, uniq.items, {}, std.sort.asc(i32));
+            try testing.expectEqual(@as(i32, @intCast(uniq.items.len)), u_count);
+            for (0..uniq.items.len) |i| try testing.expectEqual(uniq.items[i], u_ids[i]);
+            for (uniq.items.len..u_ids.len) |i| try testing.expectEqual(@as(i32, -1), u_ids[i]);
+            for (host_topk, 0..) |c, i| {
+                if (c < 0 or @as(usize, @intCast(c)) >= nc) {
+                    try testing.expectEqual(@as(i32, -1), remap[i]);
+                } else {
+                    const pos = std.sort.binarySearch(i32, uniq.items, c, struct {
+                        fn cmp(key: i32, item: i32) std.math.Order {
+                            return std.math.order(key, item);
+                        }
+                    }.cmp).?;
+                    try testing.expectEqual(@as(i32, @intCast(pos)), remap[i]);
+                }
+            }
+        }
+    };
+
+    const L: usize = 4;
+    const K: usize = 64;
+    const N = L * K;
+
+    // 1. nc = 0: every pick is OOB -> u_count == 0, all remap == -1, all u_ids == -1.
+    {
+        var ids: [N]i32 = undefined;
+        for (&ids, 0..) |*v, i| v.* = if (i % 3 == 0) -1 else @intCast(i);
+        const got = try runDedup.run(&sc, &ids, L, K, 0);
+        defer sc.a.free(got.u_ids);
+        defer sc.a.free(got.remap);
+        try runDedup.verifyAgainstRef(sc.a, &ids, 0, got.u_ids, got.remap, got.u_count);
+    }
+
+    // 2. Multi-chunk bitset (nc = 20000 > 8192, spanning 3 chunks: 0..8191, 8192..16383, 16384..19999).
+    {
+        var ids: [N]i32 = undefined;
+        const probes = [_]i32{ 0, 31, 32, 8191, 8192, 8193, 16383, 16384, 19999, 20000, -1, 12345, 8192, 0 };
+        for (&ids, 0..) |*v, i| {
+            v.* = if (i < probes.len) probes[i] else @intCast((i * 197 + 17) % 20000);
+        }
+        const got = try runDedup.run(&sc, &ids, L, K, 20000);
+        defer sc.a.free(got.u_ids);
+        defer sc.a.free(got.remap);
+        try runDedup.verifyAgainstRef(sc.a, &ids, 20000, got.u_ids, got.remap, got.u_count);
+    }
+
+    // 3. Exact boundary nc = 65536 (hits word 2047 / bit 31 = 65535 and wbase[2047] at tg_kv[4095])
+    //    plus direct bit-exact parity against nc = 65537 bitonic fallback.
+    {
+        var ids: [N]i32 = undefined;
+        const edge = [_]i32{ 0, 1, 31, 32, 8191, 8192, 16383, 16384, 32767, 32768, 65503, 65504, 65534, 65535, 65535, -1, 65536, 65537 };
+        for (&ids, 0..) |*v, i| {
+            v.* = if (i < edge.len) edge[i] else @intCast((i * 1009 + 7) % 65536);
+        }
+        const got_65536 = try runDedup.run(&sc, &ids, L, K, 65536);
+        defer sc.a.free(got_65536.u_ids);
+        defer sc.a.free(got_65536.remap);
+        try runDedup.verifyAgainstRef(sc.a, &ids, 65536, got_65536.u_ids, got_65536.remap, got_65536.u_count);
+
+        // nc = 65537 uses bitonic fallback: 65536 is now valid, 65537 is OOB.
+        const got_65537 = try runDedup.run(&sc, &ids, L, K, 65537);
+        defer sc.a.free(got_65537.u_ids);
+        defer sc.a.free(got_65537.remap);
+        try runDedup.verifyAgainstRef(sc.a, &ids, 65537, got_65537.u_ids, got_65537.remap, got_65537.u_count);
+
+        // With all valid ids < 65536, bitset (nc=65536) and bitonic fallback (nc=65537) must match bit-identically.
+        var shared_ids = ids;
+        for (&shared_ids) |*v| {
+            if (v.* == 65536) v.* = 65535;
+        }
+        const bset = try runDedup.run(&sc, &shared_ids, L, K, 65536);
+        defer sc.a.free(bset.u_ids);
+        defer sc.a.free(bset.remap);
+        const bton = try runDedup.run(&sc, &shared_ids, L, K, 65537);
+        defer sc.a.free(bton.u_ids);
+        defer sc.a.free(bton.remap);
+        try testing.expectEqual(bset.u_count, bton.u_count);
+        try testing.expectEqualSlices(i32, bset.u_ids, bton.u_ids);
+        try testing.expectEqualSlices(i32, bset.remap, bton.remap);
+    }
 }
 
 test "dsv41_mla_joined: attnDecodeSpan MQ KV-sharing matches single-Q attnDecode across L=1..6, causal tails, sink, RoPE, QAT, unpacked + packed FP4" {

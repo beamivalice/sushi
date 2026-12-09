@@ -649,7 +649,7 @@ pub fn record(
     if (drafter) |d| {
         const mtp_d = d.num_layers;
         if (verify_max >= 2) {
-            var vrows_buf: [4]usize = undefined;
+            var vrows_buf: [5]usize = undefined;
             for (plan.cliffs.verifyCliffWidths(verify_max, &vrows_buf)) |vr| {
                 const n_deep = reach -| vr;
                 try measureProbe(m, p, .{ .rows = vr, .readout = .all, .keep_hidden = true, .kv = kv, .n = n_deep });
