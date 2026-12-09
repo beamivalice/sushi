@@ -664,7 +664,7 @@ fn splitOfNax(m: usize, n: usize, k: usize, group: usize, ultra: bool) usize {
     // Prefer 4 splits over 3 on ~96..127-tile shapes (e.g. N=7168 -> 112x4 = 448 = 7x64 TGs) and
     // avoid the 160-TG (2.5x64) fractional-wave cliff on 64-core Class.d.
     if (ultra and split == 3 and n_tiles < 128) split = 4;
-    if (ultra and n_tiles * split == 160) split = @min(@as(usize, 16), split * 2);
+    if (ultra and split < 16 and n_tiles * split == 160) split = @min(@as(usize, 16), split * 2);
     const k_align = @max(group, @as(usize, 64));
     split = @min(split, k / k_align);
     while (split > 1 and k % (split * k_align) != 0) split -= 1;

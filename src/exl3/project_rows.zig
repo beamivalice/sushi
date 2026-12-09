@@ -4479,10 +4479,18 @@ test "exl3 NAX joined rows: one launch at every row total gives each row its one
             try std.testing.expectEqual(@as(usize, 2), try dynTemplates(@intCast(sh[0]), @intCast(sh[1]), @intCast(sh[2]), n, exact, .{ .kph = g1.kph, .nsplit = g1.nsplit }));
         }
     }
-    const profile = device.withProfile(device.Profile.from("g17d", .{ .major = 26, .minor = 2 }, false));
-    defer profile.end();
-    try std.testing.expectEqual(@as(usize, 2), try dynTemplates(8192, 5120, 1, 80, exact, .{ .kph = 1, .nsplit = 8 }));
-    try std.testing.expectEqual(@as(usize, 2), try dynTemplates(8192, 5120, 1, 64, exact, .{ .kph = 2, .nsplit = 4 }));
+    {
+        const profile = device.withProfile(device.Profile.from("g17d", .{ .major = 26, .minor = 2 }, false));
+        defer profile.end();
+        try std.testing.expectEqual(@as(usize, 2), try dynTemplates(8192, 5120, 1, 80, exact, .{ .kph = 1, .nsplit = 8 }));
+        // Class.d (`ultra_all`) uses kph=1, nsplit=8 across all rates on 8192 -> 5120 to avoid the 160-TG cliff.
+        try std.testing.expectEqual(@as(usize, 2), try dynTemplates(8192, 5120, 1, 64, exact, .{ .kph = 1, .nsplit = 8 }));
+    }
+    {
+        const profile = device.withProfile(device.Profile.from("g17s", .{ .major = 26, .minor = 2 }, false));
+        defer profile.end();
+        try std.testing.expectEqual(@as(usize, 2), try dynTemplates(8192, 5120, 1, 64, exact, .{ .kph = 2, .nsplit = 4 }));
+    }
 }
 
 test "exl3 multi-row projection is one dispatch on an lm_head-wide output and two on a narrower one" {

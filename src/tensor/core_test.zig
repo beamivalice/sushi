@@ -1428,14 +1428,19 @@ test "core: fault.armEvery refuses every ask until disarmed and stays mutually e
             hits: [4]bool = .{ false, false, false, false },
             len: usize = 0,
         };
+        noinline fn hit() bool {
+            const fired = core.test_hooks.faultHit();
+            std.mem.doNotOptimizeAway(fired);
+            return fired;
+        }
         noinline fn viaTarget(out: *Outcome, tag: usize) void {
-            out.hits[out.len] = core.test_hooks.faultHit();
+            out.hits[out.len] = hit();
             out.len += 1;
             std.mem.doNotOptimizeAway(tag +% 11);
         }
         noinline fn viaOther(out: *Outcome, tag: usize) void {
             // Distinct body so ICF cannot fold viaOther into viaTarget.
-            out.hits[out.len] = core.test_hooks.faultHit();
+            out.hits[out.len] = hit();
             out.len += 1;
             std.mem.doNotOptimizeAway(tag *% 37 +% 5);
         }
@@ -1443,12 +1448,16 @@ test "core: fault.armEvery refuses every ask until disarmed and stays mutually e
             viaTarget(out, idx);
             std.mem.doNotOptimizeAway(idx +% 1);
         }
-        fn run(out: *Outcome) anyerror!void {
+        noinline fn run(out: *Outcome) anyerror!void {
             out.* = .{};
             viaOther(out, 0);
+            // Hide the trip count so ReleaseFast cannot unroll `step` into two distinct call sites.
+            var n: usize = 2;
+            std.mem.doNotOptimizeAway(&n);
             var i: usize = 0;
-            while (i < 2) : (i += 1) step(out, i);
+            while (i < n) : (i += 1) step(out, i);
             viaOther(out, 9);
+            std.mem.doNotOptimizeAway(out.len);
         }
     };
 
