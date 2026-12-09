@@ -45,6 +45,12 @@ fn vectorLimit(g: matmul.Gpu, k: usize, n: usize) usize {
     const small = k <= 2048 and n <= 2048;
     const mid = k <= 4096 and n <= 4096;
     const ultra = g.class == .d;
+    // M5 Ultra (Class.d, matrix_g17) routes K-aligned shapes (K >= 512, K % 64 == 0) into Split-K NAX
+    // from M = 4 upward instead of falling through to legacy M1-M3 Ultra SIMD limits (32/18/12).
+    if (g.gen >= 17 and ultra) {
+        if (g.nax and k >= 512 and k % 64 == 0) return 4;
+        return if (small) 16 else if (mid) 12 else 8;
+    }
     if (g.gen >= 17 and !ultra) return if (small) 33 else if (mid) 25 else 13;
     if (g.gen >= 15 and !ultra) return if (small) 13 else if (mid) 15 else 13;
     if (g.gen >= 13) {
@@ -183,7 +189,14 @@ pub fn quantizedMatmulForGpu(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, b
     if (out.size() == 0) return out;
     var pr: Product = .{ .x = x, .w = w, .scales = scales, .biases = biases, .out = out, .mode = mode, .group = group, .bits = bits, .m = m, .n = n, .k = k, .b = out.size() / m / n };
 
-    if (m >= vectorLimit(g, k, n)) {
+    const vlimit = blk: {
+        const base = vectorLimit(g, k, n);
+        // Sub-8-bit weights (e.g. aff4/mxfp4) saturate SIMD `qmvWide` in one pass up to M=4
+        // on M5 Ultra, whereas 2-pass Split-K NAX wins from M>=5 (measured 1.08x-3.61x).
+        if (g.gen >= 17 and g.class == .d and g.nax and bits <= 4 and base < 5) break :blk 5;
+        break :blk base;
+    };
+    if (m >= vlimit) {
         if (pr.b == 1) try qmmSplitK(&pr, g) else try qmm(&pr, g);
     } else if ((k == 128 or k == 64) and std.math.isPowerOfTwo(bits)) {
         try qmvQuad(&pr);
@@ -617,15 +630,86 @@ fn splitOf(m: usize, n: usize, k: usize, group: usize) usize {
     return @max(split, 1);
 }
 
+/// The K split `qmm_t_splitk_nax` takes for one `n` x `k` weight at `group` over `m` rows on NAX GPUs; 1 for none.
+fn splitOfNax(m: usize, n: usize, k: usize, group: usize, ultra: bool) usize {
+    if (m == 0 or n == 0 or k < 64 or k % 64 != 0) return 1;
+    const bm: usize = if (m <= 32) 32 else 64;
+    const n_tiles = (n + 63) / 64;
+    const m_tiles = (m + bm - 1) / bm;
+    const tiles = n_tiles * m_tiles;
+    if (tiles == 0) return 1;
+    if (k < 512 and tiles >= 64) return 1;
+    const occupancy_cap: usize = if (m <= 64) (if (ultra) 256 else 160) else 64;
+    if (tiles >= occupancy_cap) return 1;
+    const target: usize = if (ultra) 320 else 256;
+    var split = @min(@as(usize, 16), @max(@as(usize, 1), (target + tiles - 1) / tiles));
+    // Prefer 4 splits over 3 on ~96..127-tile shapes (e.g. N=7168 -> 112x4 = 448 = 7x64 TGs) and
+    // avoid the 160-TG (2.5x64) fractional-wave cliff on 64-core Class.d.
+    if (ultra and split == 3 and tiles < 128) split = 4;
+    if (ultra and tiles * split == 160) split = @min(@as(usize, 16), split * 2);
+    const k_align = @max(group, @as(usize, 64));
+    split = @min(split, k / k_align);
+    while (split > 1 and k % (split * k_align) != 0) split -= 1;
+    return @max(split, 1);
+}
+
 /// What one product of a single `n` x `k` weight over `m` rows may make and free beside its output on any GPU: split-K's
 /// partials `[split, m, n]` of x's dtype (`x_bytes` a value), or 0 where it takes no split. A bill of the product reads
 /// it; the vector kernels' limit only the device knows, so a bill made without the device never falls short.
 pub fn partialsBytesMost(m: usize, n: usize, k: usize, group: usize, x_bytes: usize) usize {
-    const split = splitOf(m, n, k, group);
+    const split = @max(splitOf(m, n, k, group), splitOfNax(m, n, k, group, true));
     return if (split > 1) split * m * n * x_bytes else 0;
 }
 
+fn qmmSplitKNax(pr: *const Product, split: usize) Error!void {
+    std.debug.assert(pr.b == 1);
+    const bm: usize = if (pr.m <= 32) 32 else 64;
+    const bn: usize = 64;
+    const n_tiles = (pr.n + bn - 1) / bn;
+    const m_tiles = (pr.m + bm - 1) / bm;
+
+    const parts = try core.fresh(pr.x.dtype, &.{ @intCast(split), @intCast(pr.m), @intCast(pr.n) });
+    defer core.release(parts);
+
+    const aligned = pr.n % bn == 0;
+    const ct = try pr.tname();
+    var buf: [192]u8 = undefined;
+    const hash = try stock.named(&buf, "{s}_qmm_t_splitk_nax_{s}_gs_{d}_b_{d}_bm{d}_bn64_bk64_wm2_wn2_alN_{s}", .{ @tagName(pr.mode), ct, pr.group, pr.bits, bm, if (aligned) "true" else "false" });
+    const kern = if (pr.mode == .affine) blk: {
+        var fn_buf: [96]u8 = undefined;
+        const fn_name = try stock.named(&fn_buf, "affine_qmm_t_splitk_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm });
+        const ints = affineGroupBits(pr);
+        break :blk try stock.kernelConstants(fn_name, hash, &.{.{ .index = stock.affine_fc_aligned, .value = aligned }}, &ints);
+    } else blk: {
+        var fn_buf: [96]u8 = undefined;
+        const fn_name = try stock.named(&fn_buf, "fp_qmm_t_splitk_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm });
+        break :blk try stock.kernelConstants(fn_name, hash, &.{
+            .{ .index = stock.affine_fc_aligned, .value = aligned },
+        }, &.{
+            .{ .index = stock.affine_fc_bits, .value = @intCast(pr.bits) },
+        });
+    };
+    const p = try core.pass();
+    p.pipeline(kern);
+    const c = pr.bindWeights(p);
+    core.bind(p, pr.x, c);
+    core.bindOut(p, parts, c + 1);
+    p.constant(@as(c_int, @intCast(pr.k)), c + 2);
+    p.constant(@as(c_int, @intCast(pr.n)), c + 3);
+    p.constant(@as(c_int, @intCast(pr.m)), c + 4);
+    p.constant(@as(c_int, @intCast(pr.k / split)), c + 5);
+    p.constant(@as(c_int, @intCast(pr.m * pr.n)), c + 6);
+    core.dispatchGroups(p, .{ .x = n_tiles, .y = m_tiles, .z = split }, .{ .x = 32, .y = 2, .z = 2 });
+    try reduce.strided(.sum, parts, pr.out, 0);
+}
+
 fn qmmSplitK(pr: *const Product, g: matmul.Gpu) Error!void {
+    const nax = g.nax and pr.k % 64 == 0 and (pr.x.dtype != .float32 or g.tf32);
+    if (nax) {
+        const split = splitOfNax(pr.m, pr.n, pr.k, pr.group, g.class == .d);
+        if (split <= 1) return qmm(pr, g);
+        return qmmSplitKNax(pr, split);
+    }
     const n_tiles = (pr.n + 31) / 32;
     const m_tiles = (pr.m + 31) / 32;
     const split = splitOf(pr.m, pr.n, pr.k, pr.group);

@@ -87,11 +87,15 @@ pub const QSA_ATTN_NSPLIT_DEFAULT: c_int = 16;
 /// (and default `indexer_budget = 2048` / `BK = 32` only has 64 tiles total).
 pub const QSA_ATTN_MAX_NSPLIT: c_int = 64;
 
-/// Target threadgroup grid cap (`seq_len * h_kv * nsplit`) for adaptive split-K scaling on 32+ core
-/// Apple Silicon GPUs (Max / Ultra). At `S=1..2` (non-MTP decode / 2-row batches), targeting 128 TGs
-/// avoids leaving wide GPUs under-occupied and skips the `tgs=64` (`nsgt=8`) cliff without inflating
-/// `S >= 3` `pacc` partial traffic.
+/// Target threadgroup grid cap (`seq_len * h_kv * nsplit`) for adaptive split-K scaling on 32..40 core
+/// Apple Silicon GPUs (Max). At `S=1..2` (non-MTP decode / 2-row batches), targeting 128 TGs avoids
+/// leaving wide GPUs under-occupied and skips the `tgs=64` (`nsgt=8`) cliff without inflating `S >= 3`
+/// `pacc` partial traffic.
 pub const QSA_ATTN_TARGET_TGS_CAP: c_int = 128;
+
+/// Target threadgroup grid cap for 60+ core `Class.d` (Ultra) GPUs (e.g. 64-core M5 Ultra = `4 TGs/core`),
+/// keeping `S=2..4` (`h_kv=2`) saturated at `192..256` TGs instead of capping at `2 TGs/core` (`128` TGs).
+pub const QSA_ATTN_ULTRA_TARGET_TGS_CAP: c_int = 256;
 
 /// Test and microbench seam: forces the split count.
 pub var qsa_attn_nsplit_override: ?c_int = null;
@@ -115,10 +119,9 @@ pub fn qsaAttnNSplit() c_int {
 
 /// Adaptive split-K count for `(seq_len, h_kv)`: on 32+ core Max/Ultra Apple Silicon GPUs,
 /// doubles from `QSA_ATTN_NSPLIT_DEFAULT` (16) up to `QSA_ATTN_MAX_NSPLIT` (64) while
-/// `seq_len * h_kv * (nsplit * 2) <= QSA_ATTN_TARGET_TGS_CAP` (128 TGs: `S=1 -> 64`, `S=2 -> 32`,
-/// `S>=3 -> 16` at `h_kv=2`). Targeting 128 TGs avoids the `tgs=64` (`nsgt=8`) cliff measured on
-/// 32c M1 Max (+39–49% at `S=1..2`), captures `S=1..2` wins on 40c M5 Max (+5–32%) and 64c M5
-/// Ultra (+8–29%), and keeps `S>=4` MTP verify at 16 (zero regression). Base/Pro Macs (< 32 cores)
+/// `seq_len * h_kv * (nsplit * 2) <= cap`, where `cap = 128` on 32..59 core Max GPUs (`S=1 -> 64`,
+/// `S=2 -> 32`, `S>=3 -> 16` at `h_kv=2`) and `cap = 256` on 60+ core `Class.d` Ultra GPUs (`S=1..2 -> 64`,
+/// `S=3..4 -> 32`, `S>=5 -> 16` at `h_kv=2`, `4 TGs/core` on 64-core M5 Ultra). Base/Pro Macs (< 32 cores)
 /// and unavailable core counts stay at 16 everywhere.
 pub fn qsaAttnNSplitFor(seq_len: c_int, h_kv: c_int) c_int {
     const forced = qsa_attn_nsplit_override orelse 0;
@@ -129,11 +132,12 @@ pub fn qsaAttnNSplitFor(seq_len: c_int, h_kv: c_int) c_int {
     }
     const cores = status.getGpuCoreCount();
     if (cores < 32) return QSA_ATTN_NSPLIT_DEFAULT;
-    if (seq_len > QSA_ATTN_TARGET_TGS_CAP or h_kv > QSA_ATTN_TARGET_TGS_CAP) return QSA_ATTN_NSPLIT_DEFAULT;
+    const target_cap: c_int = if (cores >= 60) QSA_ATTN_ULTRA_TARGET_TGS_CAP else QSA_ATTN_TARGET_TGS_CAP;
+    if (seq_len > target_cap or h_kv > target_cap) return QSA_ATTN_NSPLIT_DEFAULT;
     var nsplit: c_int = QSA_ATTN_NSPLIT_DEFAULT;
     const rows: u64 = @intCast(@max(seq_len, 1));
     const heads: u64 = @intCast(@max(h_kv, 1));
-    const cap: u64 = @intCast(QSA_ATTN_TARGET_TGS_CAP);
+    const cap: u64 = @intCast(target_cap);
     while (nsplit < QSA_ATTN_MAX_NSPLIT and rows *| heads *| @as(u64, @intCast(nsplit * 2)) <= cap) {
         nsplit *= 2;
     }
@@ -2562,9 +2566,9 @@ test "qsa sparse attn: adaptive NSPLIT scales with gpu_cores and seq_len, overri
         status.gpu_core_count_override = c;
         for ([_]c_int{ 1, 2, 4, 6 }) |seq| try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(seq, 2));
     }
-    // Max & Ultra (>= 32 cores: 32c M1/M2 Max, 40c M3/M4/M5 Max, 60-80c Ultra):
+    // Max (32..40 cores: 32c M1/M2 Max, 40c M3/M4/M5 Max):
     // target 128 TGs -> 64 at S=1, 32 at S=2, 16 at S>=3.
-    for ([_]u32{ 32, 40, 60, 64, 80 }) |c| {
+    for ([_]u32{ 32, 40 }) |c| {
         status.gpu_core_count_override = c;
         try std.testing.expectEqual(@as(c_int, 64), qsaAttnNSplitFor(1, 2));
         try std.testing.expectEqual(@as(c_int, 32), qsaAttnNSplitFor(2, 2));
@@ -2577,6 +2581,20 @@ test "qsa sparse attn: adaptive NSPLIT scales with gpu_cores and seq_len, overri
         try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(std.math.maxInt(c_int), std.math.maxInt(c_int)));
         try std.testing.expectEqual(@as(c_int, 64), qsaAttnNSplitFor(std.math.minInt(c_int), 2));
         try std.testing.expectEqual(@as(c_int, 64), qsaAttnNSplitFor(1, std.math.minInt(c_int)));
+    }
+    // Ultra / Class.d (60+ cores: 60-80c Ultra):
+    // target 256 TGs (4 TGs/core on 64-core M5 Ultra) -> 64 at S=1..2, 32 at S=3..4, 16 at S>=5.
+    for ([_]u32{ 60, 64, 80 }) |c| {
+        status.gpu_core_count_override = c;
+        try std.testing.expectEqual(@as(c_int, 64), qsaAttnNSplitFor(1, 2));
+        try std.testing.expectEqual(@as(c_int, 64), qsaAttnNSplitFor(2, 2));
+        try std.testing.expectEqual(@as(c_int, 32), qsaAttnNSplitFor(3, 2));
+        try std.testing.expectEqual(@as(c_int, 32), qsaAttnNSplitFor(4, 2));
+        try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(5, 2));
+        try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(6, 2));
+        try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(std.math.maxInt(c_int), 2));
+        try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(2, std.math.maxInt(c_int)));
+        try std.testing.expectEqual(@as(c_int, 64), qsaAttnNSplitFor(std.math.minInt(c_int), 2));
     }
     status.gpu_core_count_override = null;
 
