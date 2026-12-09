@@ -7,6 +7,7 @@ pub const tests = .{
     @import("arch.zig"),
     @import("inkling2_ops.zig"),
     @import("inkling2_load.zig"),
+    @import("inkling2_mtp_load.zig"),
     @import("inkling2_experts.zig"),
     @import("inkling2_real.zig"),
 };
