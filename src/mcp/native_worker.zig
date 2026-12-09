@@ -15,7 +15,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
 const json_text = @import("../text/json_text.zig");
-const repl_tools = @import("../repl_tools.zig");
+const workspace_fs = @import("../workspace_fs.zig");
 const mcp_http = @import("http_client.zig");
 const worker_log = @import("worker_log.zig");
 
@@ -237,43 +237,9 @@ pub const BoardHooks = struct {
 };
 
 /// Truncates `s` to at most `max_bytes` without splitting a multi-byte UTF-8 codepoint.
-pub fn truncateUtf8(s: []const u8, max_bytes: usize) []const u8 {
-    if (s.len <= max_bytes) return s;
-    var end = max_bytes;
-    while (end > 0 and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
-    return s[0..end];
-}
-
-/// Advances past any leading UTF-8 continuation bytes so a tail slice starts on a valid codepoint boundary.
-fn trimLeadingUtf8Continuation(s: []const u8) []const u8 {
-    var start: usize = 0;
-    while (start < s.len and (s[start] & 0xC0) == 0x80) : (start += 1) {}
-    return s[start..];
-}
-
-/// Trims any incomplete trailing multi-byte UTF-8 sequence from `s` (for bounded head buffers).
-fn trimTrailingIncompleteUtf8(s: []const u8) []const u8 {
-    if (s.len == 0) return s;
-    var i = s.len;
-    var cont: usize = 0;
-    while (i > 0 and cont < 3 and (s[i - 1] & 0xC0) == 0x80) : (cont += 1) {
-        i -= 1;
-    }
-    if (i == 0) return s[0..0];
-    const lead_idx = i - 1;
-    const lead = s[lead_idx];
-    const expected: usize = if (lead < 0x80)
-        1
-    else if ((lead & 0xE0) == 0xC0)
-        2
-    else if ((lead & 0xF0) == 0xE0)
-        3
-    else if ((lead & 0xF8) == 0xF0)
-        4
-    else
-        return s[0..lead_idx];
-    return if (s.len - lead_idx < expected) s[0..lead_idx] else s;
-}
+pub const truncateUtf8 = workspace_fs.truncateUtf8;
+const trimLeadingUtf8Continuation = workspace_fs.trimLeadingUtf8Continuation;
+const trimTrailingIncompleteUtf8 = workspace_fs.trimTrailingIncompleteUtf8;
 
 /// Shared worker telemetry & status state embedded by `worker_pool.Worker` (and usable standalone in tests).
 /// Lock order: `Telemetry.mu` is always a leaf lock (`WorkerPool.mu` -> `mailbox_mu` -> `Telemetry.mu`).
@@ -445,142 +411,31 @@ const refuse_missing = "no such file or directory";
 const refuse_symlink_write = "refused: cannot write through a symlink";
 const refuse_not_a_file = "refused: path is a directory or invalid file name";
 
-fn withinRoot(root: []const u8, path: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, path, root)) return "";
-    if (root.len == 1 and path.len > 0 and path[0] == '/') return path[1..];
-    if (path.len > root.len and std.mem.startsWith(u8, path, root) and path[root.len] == '/') {
-        return path[root.len + 1 ..];
-    }
-    return null;
-}
-
-fn codingComponentRefusal(rel: []const u8) ?[]const u8 {
-    if (std.mem.indexOfScalar(u8, rel, 0) != null) return refuse_outside;
-    var it = std.mem.tokenizeScalar(u8, rel, '/');
-    while (it.next()) |c| {
-        if (std.mem.eql(u8, c, ".")) continue;
-        if (std.mem.eql(u8, c, "..")) return refuse_outside;
-        if (repl_tools.isSecretName(c)) return refuse_secret;
-    }
-    return null;
+fn mapCodingConfined(c: workspace_fs.Confined) Confined {
+    return switch (c) {
+        .ok => |p| .{ .ok = p },
+        .refused => |r| .{ .refused = switch (r) {
+            .outside, .hidden => refuse_outside,
+            .secret => refuse_secret,
+            .missing, .missing_parent => refuse_missing,
+            .symlink_write => refuse_symlink_write,
+            .not_a_file => refuse_not_a_file,
+        } },
+    };
 }
 
 /// Resolves an existing file/directory path confined strictly inside `root` (a realpath).
-/// Blocks `..`, outside escapes, symlinks resolving outside `root`, and `repl_tools.isSecretName`
+/// Blocks `..`, outside escapes, symlinks resolving outside `root`, and `workspace_fs.isSecretName`
 /// components while allowing non-secret repo dotfiles such as `.github/` and `.gitignore`.
 pub fn confineCodingPath(allocator: std.mem.Allocator, io: std.Io, root: []const u8, user_path: []const u8) !Confined {
-    const trimmed = std.mem.trim(u8, user_path, " \t\r\n");
-    if (trimmed.len == 0 or std.mem.indexOfScalar(u8, trimmed, 0) != null) return .{ .refused = refuse_outside };
-    const rel = if (std.fs.path.isAbsolute(trimmed))
-        withinRoot(root, trimmed) orelse return .{ .refused = refuse_outside }
-    else
-        trimmed;
-    if (codingComponentRefusal(rel)) |msg| return .{ .refused = msg };
-
-    const joined = try std.fs.path.join(allocator, &.{ root, rel });
-    defer allocator.free(joined);
-    const real_z = std.Io.Dir.realPathFileAbsoluteAlloc(io, joined, allocator) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .refused = refuse_missing },
-    };
-    defer allocator.free(real_z);
-
-    const real_rel = withinRoot(root, real_z) orelse return .{ .refused = refuse_outside };
-    if (codingComponentRefusal(real_rel)) |msg| return .{ .refused = msg };
-    return .{ .ok = try allocator.dupe(u8, real_z) };
+    return mapCodingConfined(try workspace_fs.confinePath(allocator, io, root, user_path, workspace_fs.coding_policy));
 }
 
 /// Resolves a write target confined strictly inside `root` (a realpath).
 /// Rejects outside paths, `..`, secret names, directories, and BOTH existing and dangling symlinks.
 /// Permits brand-new files (including inside new non-secret subdirectories under `root`).
 pub fn confineCodingWriteTarget(allocator: std.mem.Allocator, io: std.Io, root: []const u8, user_path: []const u8) !Confined {
-    const trimmed = std.mem.trim(u8, user_path, " \t\r\n");
-    if (trimmed.len == 0 or trimmed[trimmed.len - 1] == '/' or std.mem.indexOfScalar(u8, trimmed, 0) != null) {
-        return .{ .refused = refuse_not_a_file };
-    }
-    const rel = if (std.fs.path.isAbsolute(trimmed))
-        withinRoot(root, trimmed) orelse return .{ .refused = refuse_outside }
-    else
-        trimmed;
-    if (rel.len == 0 or rel[rel.len - 1] == '/') return .{ .refused = refuse_not_a_file };
-    if (codingComponentRefusal(rel)) |msg| return .{ .refused = msg };
-
-    var comps: std.ArrayList([]const u8) = .empty;
-    defer comps.deinit(allocator);
-    var it = std.mem.tokenizeScalar(u8, rel, '/');
-    while (it.next()) |c| {
-        if (std.mem.eql(u8, c, ".")) continue;
-        try comps.append(allocator, c);
-    }
-    if (comps.items.len == 0) return .{ .refused = refuse_not_a_file };
-
-    // Nullable ownership: `cur` is the current path prefix, `next` the candidate extension.
-    // Every manual `free` clears the slot first so `errdefer` can never double-free on OOM.
-    var cur: ?[]u8 = try allocator.dupe(u8, root);
-    defer if (cur) |p| allocator.free(p);
-
-    for (comps.items, 0..) |comp, idx| {
-        const is_last = (idx + 1 == comps.items.len);
-        const dir = std.Io.Dir.openDirAbsolute(io, cur.?, .{}) catch {
-            return .{ .refused = refuse_outside };
-        };
-        defer dir.close(io);
-
-        var next: ?[]u8 = try std.fs.path.join(allocator, &.{ cur.?, comp });
-        defer if (next) |p| allocator.free(p);
-
-        if (dir.statFile(io, comp, .{ .follow_symlinks = false })) |st| {
-            if (st.kind == .sym_link) {
-                if (is_last) return .{ .refused = refuse_symlink_write };
-                // Intermediate symlink: must resolve to an existing non-secret directory inside `root`.
-                const resolved = std.Io.Dir.realPathFileAbsoluteAlloc(io, next.?, allocator) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return .{ .refused = refuse_symlink_write },
-                };
-                defer allocator.free(resolved);
-                const res_rel = withinRoot(root, resolved) orelse return .{ .refused = refuse_outside };
-                if (codingComponentRefusal(res_rel)) |msg| return .{ .refused = msg };
-                var sub_d = std.Io.Dir.openDirAbsolute(io, resolved, .{}) catch {
-                    return .{ .refused = refuse_not_a_file };
-                };
-                sub_d.close(io);
-                const dup = try allocator.dupe(u8, resolved);
-                allocator.free(cur.?);
-                cur = dup;
-            } else if (st.kind == .directory) {
-                if (is_last) return .{ .refused = refuse_not_a_file };
-                allocator.free(cur.?);
-                cur = next;
-                next = null;
-            } else {
-                if (!is_last) return .{ .refused = refuse_not_a_file };
-                allocator.free(cur.?);
-                cur = null;
-                const out = next.?;
-                next = null;
-                return .{ .ok = out };
-            }
-        } else |err| switch (err) {
-            error.FileNotFound => {
-                // Remaining components do not exist yet and have already passed `codingComponentRefusal`.
-                allocator.free(cur.?);
-                cur = next;
-                next = null;
-                for (comps.items[idx + 1 ..]) |rem_comp| {
-                    const extended = try std.fs.path.join(allocator, &.{ cur.?, rem_comp });
-                    allocator.free(cur.?);
-                    cur = extended;
-                }
-                const out = cur.?;
-                cur = null;
-                return .{ .ok = out };
-            },
-            else => return .{ .refused = refuse_outside },
-        }
-    }
-    const out = cur.?;
-    cur = null;
-    return .{ .ok = out };
+    return mapCodingConfined(try workspace_fs.confineWriteTarget(allocator, io, root, user_path, workspace_fs.coding_policy));
 }
 
 // ── Tool Allowlist & Compact OpenAI Schemas ─────────────────────────────
@@ -931,43 +786,8 @@ const ToolExecResult = struct {
     is_error: bool,
 };
 
-/// `openat(2)` flags for `openRegularFile*`: `O_NONBLOCK` makes a writer-less FIFO open return
-/// immediately instead of parking the thread; `O_NOFOLLOW` keeps the final component from being
-/// swapped for a symlink; `O_NOCTTY` stops a device open from acquiring a controlling terminal;
-/// `O_CLOEXEC` keeps the fd out of `bash` children.
-const regular_open_flags: posix.O = .{
-    .ACCMODE = .RDONLY,
-    .NONBLOCK = true,
-    .NOFOLLOW = true,
-    .NOCTTY = true,
-    .CLOEXEC = true,
-};
-
-/// Shared tail of `openRegularFile*`: `fstat` the freshly opened fd, refuse (and close) anything that
-/// is not `S_ISREG`, then clear `O_NONBLOCK` so subsequent reads use normal blocking semantics.
-fn finishRegularFile(io: std.Io, fd: posix.fd_t) !std.Io.File {
-    errdefer _ = std.c.close(fd);
-    const f: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
-    const st = try f.stat(io);
-    if (st.kind != .file) return error.NotRegularFile;
-    const cur_fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
-    if (cur_fl >= 0) {
-        const nonblock: c_int = @bitCast(posix.O{ .NONBLOCK = true });
-        _ = std.c.fcntl(fd, std.c.F.SETFL, cur_fl & ~nonblock);
-    }
-    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
-}
-
-pub fn openRegularFile(io: std.Io, abs_path: []const u8) !std.Io.File {
-    const fd = try std.posix.openat(std.posix.AT.FDCWD, abs_path, regular_open_flags, 0);
-    return finishRegularFile(io, fd);
-}
-
-/// Like `openRegularFile`, but relative to an already-open directory handle (used by directory walks).
-pub fn openRegularFileAt(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !std.Io.File {
-    const fd = try std.posix.openat(dir.handle, sub_path, regular_open_flags, 0);
-    return finishRegularFile(io, fd);
-}
+pub const openRegularFile = workspace_fs.openRegularFile;
+pub const openRegularFileAt = workspace_fs.openRegularFileAt;
 
 fn execReadFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std.json.ObjectMap) !ToolExecResult {
     const path = getOptString(args, "path") orelse {
@@ -1006,89 +826,22 @@ fn execReadFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args:
     defer allocator.free(abs_path);
 
     // Reject directories, FIFOs, and other non-regular files without ever blocking on open(2).
-    var f = openRegularFile(io, abs_path) catch |err| switch (err) {
-        error.NotRegularFile => return .{ .output = try allocator.dupe(u8, "error: path is not a regular file"), .is_error = true },
-        else => return .{ .output = try std.fmt.allocPrint(allocator, "error: cannot open file: {s}", .{@errorName(err)}), .is_error = true },
-    };
-    defer f.close(io);
-
-    var rbuf: [8192]u8 = undefined;
-    var r = f.reader(io, &rbuf);
-    const data = r.interface.allocRemaining(allocator, .limited(MAX_FILE_LOAD_BYTES)) catch |err| {
-        return .{ .output = try std.fmt.allocPrint(allocator, "error: cannot read file: {s}", .{@errorName(err)}), .is_error = true };
+    const data = workspace_fs.readRegularFileAlloc(allocator, io, abs_path, MAX_FILE_LOAD_BYTES) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.IsDir, error.NotRegularFile => return .{ .output = try allocator.dupe(u8, "error: path is not a regular file"), .is_error = true },
+        else => return .{ .output = try std.fmt.allocPrint(allocator, "error: cannot read file: {s}", .{@errorName(err)}), .is_error = true },
     };
     defer allocator.free(data);
 
-    if (data.len == 0) {
-        return .{ .output = try allocator.dupe(u8, "[empty file: 0 lines]"), .is_error = false };
-    }
-
-    // Collect line slices (strip trailing `\r`; ignore a final empty slice after trailing `\n`).
-    var lines: std.ArrayList([]const u8) = .empty;
-    defer lines.deinit(allocator);
-    var pos: usize = 0;
-    while (pos < data.len) {
-        if (std.mem.indexOfScalarPos(u8, data, pos, '\n')) |nl| {
-            const raw_line = data[pos..nl];
-            const clean = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r') raw_line[0 .. raw_line.len - 1] else raw_line;
-            try lines.append(allocator, clean);
-            pos = nl + 1;
-        } else {
-            const raw_line = data[pos..];
-            const clean = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r') raw_line[0 .. raw_line.len - 1] else raw_line;
-            try lines.append(allocator, clean);
-            break;
-        }
-    }
-
-    const total_lines = lines.items.len;
-    if (start_line > total_lines) {
-        return .{
-            .output = try std.fmt.allocPrint(allocator, "[start_line {d} exceeds file length ({d} lines)]", .{ start_line, total_lines }),
-            .is_error = false,
-        };
-    }
-
-    const cap_end = @min(total_lines, start_line + MAX_READ_LINES - 1);
-    const target_end = if (end_line_opt) |el| @min(cap_end, el) else cap_end;
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    var shown_end: usize = start_line - 1;
-    var byte_truncated = false;
-    var line_no: usize = start_line;
-    while (line_no <= target_end) : (line_no += 1) {
-        const line_text = lines.items[line_no - 1];
-        var prefix_buf: [32]u8 = undefined;
-        const prefix = std.fmt.bufPrint(&prefix_buf, "{d}: ", .{line_no}) catch unreachable;
-        const needed = prefix.len + line_text.len + 1;
-        if (out.items.len + needed > MAX_READ_OUTPUT_BYTES) {
-            if (out.items.len == 0) {
-                // Single oversized line: emit UTF-8 safe prefix so the call still makes progress.
-                const avail = MAX_READ_OUTPUT_BYTES -| (prefix.len + 1);
-                try out.appendSlice(allocator, prefix);
-                try out.appendSlice(allocator, truncateUtf8(line_text, avail));
-                try out.append(allocator, '\n');
-                shown_end = line_no;
-            }
-            byte_truncated = true;
-            break;
-        }
-        try out.appendSlice(allocator, prefix);
-        try out.appendSlice(allocator, line_text);
-        try out.append(allocator, '\n');
-        shown_end = line_no;
-    }
-
-    if (start_line > 1 or shown_end < total_lines or byte_truncated) {
-        try out.print(
-            allocator,
-            "[showing lines {d}-{d} of {d}; pass start_line/end_line for more]",
-            .{ start_line, shown_end, total_lines },
-        );
-    }
-    return .{ .output = try out.toOwnedSlice(allocator), .is_error = false };
+    const formatted = try workspace_fs.formatLineWindow(
+        allocator,
+        data,
+        start_line,
+        end_line_opt,
+        MAX_READ_LINES,
+        MAX_READ_OUTPUT_BYTES,
+    );
+    return .{ .output = formatted, .is_error = false };
 }
 
 // ── Confined Read-Only `grep` ───────────────────────────────────────────
@@ -1102,67 +855,7 @@ pub const GREP_MAX_DEPTH: usize = 16;
 pub const GREP_MAX_OUTPUT_BYTES: usize = 24 * 1024;
 pub const GREP_MAX_LINE_BYTES: usize = 240;
 
-/// Directories never descended into by `grep` (build caches, VCS, vendored trees).
-fn grepSkipDir(name: []const u8) bool {
-    for ([_][]const u8{ ".git", ".zig-cache", "zig-out", "node_modules", ".mlx-build" }) |d| {
-        if (std.mem.eql(u8, name, d)) return true;
-    }
-    return false;
-}
-
-/// Binary sniff: a NUL byte in the first 1024 bytes.
-fn grepLooksBinary(data: []const u8) bool {
-    return std.mem.indexOfScalar(u8, data[0..@min(data.len, 1024)], 0) != null;
-}
-
-/// `extension` filter: accepts `".zig"` or `"zig"`; empty means no filter.
-fn grepExtMatches(ext: []const u8, path: []const u8) bool {
-    const want = if (ext.len > 0 and ext[0] == '.') ext[1..] else ext;
-    if (want.len == 0) return true;
-    const have = std.fs.path.extension(path);
-    const have_bare = if (have.len > 0 and have[0] == '.') have[1..] else have;
-    return std.ascii.eqlIgnoreCase(have_bare, want);
-}
-
-fn grepLineMatches(line: []const u8, pattern: []const u8, case_insensitive: bool) bool {
-    if (case_insensitive) return std.ascii.findIgnoreCase(line, pattern) != null;
-    return std.mem.indexOf(u8, line, pattern) != null;
-}
-
-/// Scans `data` for `pattern`, appending `<rel_path>:<line_no>: <trimmed_line>` lines to `out`.
-/// Returns true when the caller must stop (match cap or output cap reached).
-fn grepScanBytes(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    rel_path: []const u8,
-    data: []const u8,
-    pattern: []const u8,
-    case_insensitive: bool,
-    max_matches: usize,
-    matches: *usize,
-) !bool {
-    var pos: usize = 0;
-    var line_no: usize = 0;
-    while (pos < data.len) {
-        const nl = std.mem.indexOfScalarPos(u8, data, pos, '\n');
-        const end = nl orelse data.len;
-        const raw = data[pos..end];
-        const line = if (raw.len > 0 and raw[raw.len - 1] == '\r') raw[0 .. raw.len - 1] else raw;
-        line_no += 1;
-        pos = if (nl) |n| n + 1 else data.len;
-        if (!grepLineMatches(line, pattern, case_insensitive)) continue;
-
-        const trimmed = std.mem.trim(u8, line, " \t");
-        const shown = truncateUtf8(trimmed, GREP_MAX_LINE_BYTES);
-        // `<rel_path>:<line_no>: <shown>\n`
-        const needed = rel_path.len + 24 + shown.len + 1;
-        if (out.items.len + needed > GREP_MAX_OUTPUT_BYTES) return true;
-        try out.print(allocator, "{s}:{d}: {s}\n", .{ rel_path, line_no, shown });
-        matches.* += 1;
-        if (matches.* >= max_matches) return true;
-    }
-    return false;
-}
+const grep_skip_dirs = [_][]const u8{ ".git", ".zig-cache", "zig-out", "node_modules", ".mlx-build" };
 
 fn execGrep(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std.json.ObjectMap) !ToolExecResult {
     const pattern = getOptString(args, "pattern") orelse {
@@ -1214,29 +907,54 @@ fn execGrep(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std
     };
     defer allocator.free(real);
 
-    const rel_prefix = withinRoot(cwd, real) orelse "";
+    const rel_prefix = workspace_fs.withinRoot(cwd, real) orelse "";
+    const search_opts: workspace_fs.SearchOptions = .{
+        .policy = workspace_fs.coding_policy,
+        .skip_dirs = &grep_skip_dirs,
+        .extension = extension,
+        .max_matches = max_matches,
+        .max_files = GREP_MAX_FILES,
+        .max_file_bytes = GREP_MAX_FILE_BYTES,
+        .max_depth = GREP_MAX_DEPTH,
+        .max_output_bytes = GREP_MAX_OUTPUT_BYTES,
+        .max_line_bytes = GREP_MAX_LINE_BYTES,
+        .binary_sniff_bytes = 1024,
+        .trim_matched_line = true,
+    };
+    const LiteralMatcher = struct {
+        pat: []const u8,
+        icase: bool,
 
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var matches: usize = 0;
-    var truncated = false;
-    var files_scanned: usize = 0;
+        pub fn matches(self: @This(), line: []const u8) !bool {
+            return if (self.icase)
+                std.ascii.findIgnoreCase(line, self.pat) != null
+            else
+                std.mem.indexOf(u8, line, self.pat) != null;
+        }
+    };
+    const matcher: LiteralMatcher = .{ .pat = pattern, .icase = case_insensitive };
 
-    // Single-file search: `path` names a regular file. Non-regular targets (FIFOs, devices) are refused
-    // without blocking, and directories fall through to the walk below.
-    const as_file: ?std.Io.File = openRegularFile(io, real) catch |err| switch (err) {
-        error.NotRegularFile => null,
+    // Single-file search: regular files scan directly, FIFOs/devices fail immediately, dirs walk.
+    const as_file: ?std.Io.File = workspace_fs.openRegularFile(io, real) catch |err| switch (err) {
+        error.IsDir => null,
+        error.NotRegularFile => return .{ .output = try allocator.dupe(u8, "error: path is not a regular file"), .is_error = true },
         else => return .{
             .output = try std.fmt.allocPrint(allocator, "error: cannot open {s}: {s}", .{ path, @errorName(err) }),
             .is_error = true,
         },
     };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var matches: usize = 0;
+    var truncated = false;
+
     if (as_file) |f| {
         defer f.close(io);
-        if (grepExtMatches(extension, real)) {
+        if (workspace_fs.extensionMatches(extension, real)) {
             var rbuf: [8192]u8 = undefined;
             var fr = f.reader(io, &rbuf);
             const data = fr.interface.allocRemaining(allocator, .limited(GREP_MAX_FILE_BYTES)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
                 error.StreamTooLong => {
                     out.deinit(allocator);
                     const shown_path = if (rel_prefix.len > 0) rel_prefix else path;
@@ -1251,91 +969,24 @@ fn execGrep(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std
                 },
             };
             defer allocator.free(data);
-            if (!grepLooksBinary(data)) {
+            if (!workspace_fs.looksBinary(data, 1024)) {
                 const shown_path = if (rel_prefix.len > 0) rel_prefix else path;
-                truncated = try grepScanBytes(allocator, &out, shown_path, data, pattern, case_insensitive, max_matches, &matches);
+                truncated = try workspace_fs.scanLines(allocator, &out, shown_path, data, search_opts, matcher, &matches);
             }
         }
     } else {
-        var dir = std.Io.Dir.openDirAbsolute(io, real, .{ .iterate = true }) catch |err| switch (err) {
+        const res = workspace_fs.searchDir(allocator, io, real, rel_prefix, search_opts, matcher) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
             error.NotDir => return .{ .output = try allocator.dupe(u8, "error: path is not a regular file"), .is_error = true },
             else => return .{
                 .output = try std.fmt.allocPrint(allocator, "error: cannot open folder {s}: {s}", .{ path, @errorName(err) }),
                 .is_error = true,
             },
         };
-        defer dir.close(io);
-
-        var walker = try dir.walkSelectively(allocator);
-        defer {
-            while (walker.stack.items.len > 1) walker.leave(io);
-            walker.deinit();
-        }
-        walk: while (true) {
-            const entry_opt = walker.next(io) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => continue :walk,
-            };
-            const entry = entry_opt orelse break :walk;
-            switch (entry.kind) {
-                .directory => {
-                    if (grepSkipDir(entry.basename) or repl_tools.isSecretName(entry.basename)) continue;
-                    if (entry.depth() >= GREP_MAX_DEPTH) continue;
-                    walker.enter(io, entry) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => {},
-                    };
-                    continue;
-                },
-                .file => {},
-                // Symlinks (and anything exotic) are skipped outright: no escape, no loop.
-                else => continue,
-            }
-            if (repl_tools.isSecretName(entry.basename)) continue;
-            if (!grepExtMatches(extension, entry.basename)) continue;
-            files_scanned += 1;
-            if (files_scanned > GREP_MAX_FILES) {
-                truncated = true;
-                break :walk;
-            }
-            // Never `readFileAlloc` a walk entry directly: a FIFO/device reported as a file (or DT_UNKNOWN)
-            // would block. `openRegularFileAt` fstats and refuses anything that is not `S_ISREG`.
-            var wf = openRegularFileAt(io, entry.dir, entry.basename) catch continue;
-            defer wf.close(io);
-            var rbuf: [8192]u8 = undefined;
-            var fr = wf.reader(io, &rbuf);
-            const data = fr.interface.allocRemaining(allocator, .limited(GREP_MAX_FILE_BYTES)) catch continue;
-            if (grepLooksBinary(data)) {
-                allocator.free(data);
-                continue;
-            }
-
-            var rel_buf: std.ArrayList(u8) = .empty;
-            if (rel_prefix.len > 0) {
-                rel_buf.print(allocator, "{s}/{s}", .{ rel_prefix, entry.path }) catch {
-                    rel_buf.deinit(allocator);
-                    allocator.free(data);
-                    continue;
-                };
-            } else {
-                rel_buf.appendSlice(allocator, entry.path) catch {
-                    rel_buf.deinit(allocator);
-                    allocator.free(data);
-                    continue;
-                };
-            }
-            const stop = grepScanBytes(allocator, &out, rel_buf.items, data, pattern, case_insensitive, max_matches, &matches) catch |err| {
-                rel_buf.deinit(allocator);
-                allocator.free(data);
-                return err;
-            };
-            rel_buf.deinit(allocator);
-            allocator.free(data);
-            if (stop) {
-                truncated = true;
-                break :walk;
-            }
-        }
+        defer allocator.free(res.output);
+        try out.appendSlice(allocator, res.output);
+        matches = res.matches;
+        truncated = res.truncated;
     }
 
     if (matches == 0) {
@@ -1376,7 +1027,7 @@ fn execEditFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args:
     };
     defer allocator.free(abs_path);
 
-    const open_res = openRegularFile(io, abs_path);
+    const open_res = workspace_fs.openRegularFile(io, abs_path);
     if (old_string.len == 0) {
         if (open_res) |f| {
             f.close(io);
@@ -1386,7 +1037,7 @@ fn execEditFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args:
             };
         } else |err| switch (err) {
             error.FileNotFound => {},
-            error.NotRegularFile => return .{
+            error.IsDir, error.NotRegularFile => return .{
                 .output = try allocator.dupe(u8, "error: target exists but is not a regular file"),
                 .is_error = true,
             },
@@ -1395,7 +1046,7 @@ fn execEditFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args:
                 .is_error = true,
             },
         }
-        mcp_http.writeFileAtomic(allocator, io, abs_path, new_string) catch |err| {
+        workspace_fs.writeFileAtomic(io, abs_path, new_string, .{ .create_parents = true, .preserve_permissions = true }) catch |err| {
             return .{
                 .output = try std.fmt.allocPrint(allocator, "error: failed to create file: {s}", .{@errorName(err)}),
                 .is_error = true,
@@ -1407,29 +1058,26 @@ fn execEditFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args:
         };
     }
 
-    var f = open_res catch |err| {
-        if (err == error.FileNotFound) {
-            return .{
-                .output = try allocator.dupe(u8, "error: file does not exist (pass empty old_string to create a new file)"),
-                .is_error = true,
-            };
-        }
-        if (err == error.NotRegularFile) {
-            return .{
-                .output = try allocator.dupe(u8, "error: path is not a regular file"),
-                .is_error = true,
-            };
-        }
-        return .{
+    var f = open_res catch |err| switch (err) {
+        error.FileNotFound => return .{
+            .output = try allocator.dupe(u8, "error: file does not exist (pass empty old_string to create a new file)"),
+            .is_error = true,
+        },
+        error.IsDir, error.NotRegularFile => return .{
+            .output = try allocator.dupe(u8, "error: path is not a regular file"),
+            .is_error = true,
+        },
+        else => return .{
             .output = try std.fmt.allocPrint(allocator, "error: cannot open file: {s}", .{@errorName(err)}),
             .is_error = true,
-        };
+        },
     };
     defer f.close(io);
 
     var rbuf: [8192]u8 = undefined;
     var r = f.reader(io, &rbuf);
     const existing = r.interface.allocRemaining(allocator, .limited(MAX_FILE_LOAD_BYTES)) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{
             .output = try std.fmt.allocPrint(allocator, "error: cannot read file: {s}", .{@errorName(err)}),
             .is_error = true,
@@ -1437,44 +1085,24 @@ fn execEditFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args:
     };
     defer allocator.free(existing);
 
-    var count: usize = 0;
-    var scan: usize = 0;
-    while (std.mem.indexOfPos(u8, existing, scan, old_string)) |idx| {
-        count += 1;
-        scan = idx + old_string.len;
-    }
-
-    if (count == 0) {
-        return .{
+    const edit = switch (try workspace_fs.applyTextEdit(allocator, existing, old_string, new_string, replace_all)) {
+        .not_found => return .{
             .output = try std.fmt.allocPrint(allocator, "error: old_string not found in {s}", .{path}),
             .is_error = true,
-        };
-    }
-    if (count > 1 and !replace_all) {
-        return .{
+        },
+        .ambiguous => |count| return .{
             .output = try std.fmt.allocPrint(
                 allocator,
                 "error: old_string matched {d} times in {s}; add more surrounding context or set replace_all=true",
                 .{ count, path },
             ),
             .is_error = true,
-        };
-    }
+        },
+        .ok => |ok| ok,
+    };
+    defer allocator.free(edit.bytes);
 
-    var updated: std.ArrayList(u8) = .empty;
-    defer updated.deinit(allocator);
-    var cursor: usize = 0;
-    var replaced: usize = 0;
-    while (std.mem.indexOfPos(u8, existing, cursor, old_string)) |idx| {
-        try updated.appendSlice(allocator, existing[cursor..idx]);
-        try updated.appendSlice(allocator, new_string);
-        cursor = idx + old_string.len;
-        replaced += 1;
-        if (!replace_all) break;
-    }
-    try updated.appendSlice(allocator, existing[cursor..]);
-
-    mcp_http.writeFileAtomic(allocator, io, abs_path, updated.items) catch |err| {
+    workspace_fs.writeFileAtomic(io, abs_path, edit.bytes, .{ .create_parents = true, .preserve_permissions = true }) catch |err| {
         return .{
             .output = try std.fmt.allocPrint(allocator, "error: failed to write file: {s}", .{@errorName(err)}),
             .is_error = true,
@@ -1484,7 +1112,7 @@ fn execEditFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args:
         .output = try std.fmt.allocPrint(
             allocator,
             "Edited {s}: replaced {d} occurrence(s) ({d} -> {d} bytes)",
-            .{ path, replaced, existing.len, updated.items.len },
+            .{ path, edit.replaced, existing.len, edit.bytes.len },
         ),
         .is_error = false,
     };
@@ -2094,7 +1722,7 @@ pub const NativeWorker = struct {
         return self.follow_up_queue.items.len;
     }
 
-    pub fn steer(self: *NativeWorker, message: []const u8) ![]u8 {
+    fn enqueueDirectCommand(self: *NativeWorker, message: []const u8, is_steer: bool) ![]u8 {
         var msg_owned: ?[]u8 = try self.allocator.dupe(u8, message);
         errdefer if (msg_owned) |m| self.allocator.free(m);
 
@@ -2112,11 +1740,13 @@ pub const NativeWorker = struct {
             // Pre-allocate command id and queue capacity before mutating any state so an OOM
             // can never leave `mailbox_mu` locked, mutate queues partially, or free `msg_copy` after queuing.
             const next_seq = self.cmd_seq + 1;
-            cmd_id = try std.fmt.allocPrint(self.allocator, "steer-{d}", .{next_seq});
+            const prefix: []const u8 = if (is_steer) "steer" else "prompt";
+            cmd_id = try std.fmt.allocPrint(self.allocator, "{s}-{d}", .{ prefix, next_seq });
             errdefer self.allocator.free(cmd_id);
-            try self.steer_queue.ensureUnusedCapacity(self.allocator, 1);
+            const queue = if (is_steer) &self.steer_queue else &self.follow_up_queue;
+            try queue.ensureUnusedCapacity(self.allocator, 1);
 
-            self.steer_queue.appendAssumeCapacity(.{ .text = msg_owned.? });
+            queue.appendAssumeCapacity(.{ .text = msg_owned.? });
             msg_owned = null;
             self.cmd_seq = next_seq;
             turn_snap = self.tel.turns;
@@ -2134,7 +1764,7 @@ pub const NativeWorker = struct {
             self.tel.appendLog(.{
                 .turn = turn_snap,
                 .category = .board,
-                .kind = "steer",
+                .kind = if (is_steer) "steer" else "follow_up",
                 .summary = sum orelse worker_log.truncateUtf8(message, worker_log.MAX_SUMMARY_BYTES),
                 .text = message,
             });
@@ -2142,50 +1772,12 @@ pub const NativeWorker = struct {
         return cmd_id;
     }
 
+    pub fn steer(self: *NativeWorker, message: []const u8) ![]u8 {
+        return self.enqueueDirectCommand(message, true);
+    }
+
     pub fn followUp(self: *NativeWorker, message: []const u8) ![]u8 {
-        var msg_owned: ?[]u8 = try self.allocator.dupe(u8, message);
-        errdefer if (msg_owned) |m| self.allocator.free(m);
-
-        var cmd_id: []u8 = undefined;
-        var turn_snap: u64 = 0;
-        {
-            self.mailbox_mu.lockUncancelable(self.io);
-            defer self.mailbox_mu.unlock(self.io);
-            if (self.terminating) return error.WorkerNotRunning;
-
-            self.tel.mu.lockUncancelable(self.io);
-            defer self.tel.mu.unlock(self.io);
-            if (self.tel.state == .exited) return error.WorkerNotRunning;
-
-            const next_seq = self.cmd_seq + 1;
-            cmd_id = try std.fmt.allocPrint(self.allocator, "prompt-{d}", .{next_seq});
-            errdefer self.allocator.free(cmd_id);
-            try self.follow_up_queue.ensureUnusedCapacity(self.allocator, 1);
-
-            self.follow_up_queue.appendAssumeCapacity(.{ .text = msg_owned.? });
-            msg_owned = null;
-            self.cmd_seq = next_seq;
-            turn_snap = self.tel.turns;
-            if (self.tel.state == .idle or self.tel.state == .@"error") {
-                self.tel.state = .running;
-                self.tel.run_had_error = false;
-                self.tel.aborted = false;
-            }
-        }
-
-        self.mailbox_cv.broadcast(self.io);
-        {
-            const sum = worker_log.makeCompactSummary(self.allocator, message, worker_log.MAX_SUMMARY_BYTES) catch null;
-            defer if (sum) |s| self.allocator.free(s);
-            self.tel.appendLog(.{
-                .turn = turn_snap,
-                .category = .board,
-                .kind = "follow_up",
-                .summary = sum orelse worker_log.truncateUtf8(message, worker_log.MAX_SUMMARY_BYTES),
-                .text = message,
-            });
-        }
-        return cmd_id;
+        return self.enqueueDirectCommand(message, false);
     }
 
     /// Delivers a board mention atomically without races (`auto`/`steer` vs `follow_up`),

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const regex = @import("text/regex.zig");
+const workspace_fs = @import("workspace_fs.zig");
 
 // ── Safety ──────────────────────────────────────────────────────────────
 
@@ -62,12 +63,7 @@ pub fn hostNameRefused(host: []const u8) bool {
 }
 
 /// One path component that may hold credentials.
-pub fn isSecretName(name: []const u8) bool {
-    for ([_][]const u8{ ".ssh", ".aws", ".gnupg" }) |n| if (std.ascii.eqlIgnoreCase(name, n)) return true;
-    for ([_][]const u8{ ".env", "id_", "credentials" }) |p| if (startsWithIgnoreCase(name, p)) return true;
-    for ([_][]const u8{ ".pem", ".key", ".p12", ".pfx" }) |x| if (endsWithIgnoreCase(name, x)) return true;
-    return std.ascii.findIgnoreCase(name, ".keychain") != null;
-}
+pub const isSecretName = workspace_fs.isSecretName;
 
 pub const Confined = union(enum) { ok: []u8, refused: []const u8 };
 
@@ -75,90 +71,42 @@ const refuse_outside = "refused: that path is outside the folder the file tools 
 const refuse_hidden = "refused: hidden files and folders are off limits";
 const refuse_secret = "refused: that file may hold secrets";
 const refuse_missing = "no such file or folder";
+const refuse_missing_parent = "refused: that folder does not exist; the parent of a written file has to";
 const refuse_not_a_file = "refused: that names a folder; the write tools need a file name";
 const refuse_write_off = "refused: writing files is off; the user turns it on with the Edit chip in the chat page or /edit on in the REPL, so ask for that instead of trying other paths";
 
-fn componentRefusal(rel: []const u8) ?[]const u8 {
-    var it = std.mem.tokenizeScalar(u8, rel, '/');
-    while (it.next()) |c| {
-        if (std.mem.eql(u8, c, ".")) continue;
-        if (std.mem.eql(u8, c, "..")) return refuse_outside;
-        if (isSecretName(c)) return refuse_secret;
-        if (c[0] == '.') return refuse_hidden;
-    }
-    return null;
-}
-
-/// `path` relative to `root`, or null when it is not inside it.
-fn within(root: []const u8, path: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, path, root)) return "";
-    if (root.len == 1 and path.len > 0 and path[0] == '/') return path[1..];
-    if (path.len > root.len and std.mem.startsWith(u8, path, root) and path[root.len] == '/') return path[root.len + 1 ..];
-    return null;
+fn mapConfined(c: workspace_fs.Confined) Confined {
+    return switch (c) {
+        .ok => |p| .{ .ok = p },
+        .refused => |r| .{ .refused = switch (r) {
+            .outside, .symlink_write => refuse_outside,
+            .hidden => refuse_hidden,
+            .secret => refuse_secret,
+            .missing => refuse_missing,
+            .missing_parent => refuse_missing_parent,
+            .not_a_file => refuse_not_a_file,
+        } },
+    };
 }
 
 /// The real path of `user_path` when it names an existing entry inside `root`
 /// (itself a real path), checked both as typed and after symlinks resolve.
 pub fn confinePath(allocator: std.mem.Allocator, io: std.Io, root: []const u8, user_path: []const u8) !Confined {
-    var rel = std.mem.trim(u8, user_path, " \t\r\n");
-    if (std.fs.path.isAbsolute(rel)) rel = within(root, rel) orelse return .{ .refused = refuse_outside };
-    if (componentRefusal(rel)) |msg| return .{ .refused = msg };
-    const joined = try std.fs.path.join(allocator, &.{ root, rel });
-    defer allocator.free(joined);
-    const real_z = std.Io.Dir.realPathFileAbsoluteAlloc(io, joined, allocator) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .refused = refuse_missing },
-    };
-    defer allocator.free(real_z);
-    const real_rel = within(root, real_z) orelse return .{ .refused = refuse_outside };
-    if (componentRefusal(real_rel)) |msg| return .{ .refused = msg };
-    return .{ .ok = try allocator.dupe(u8, real_z) };
+    return mapConfined(try workspace_fs.confinePath(allocator, io, root, user_path, workspace_fs.repl_policy));
 }
 
 /// The real path a write to `user_path` may land on when that name does not exist yet.
 /// `confinePath` cannot answer for it — realpath(3) fails on a missing final component — so a new
 /// file is confined through its parent folder, which must exist and stay inside `root`.
 pub fn confineNewPath(allocator: std.mem.Allocator, io: std.Io, root: []const u8, user_path: []const u8) !Confined {
-    var rel = std.mem.trim(u8, user_path, " \t\r\n");
-    if (std.fs.path.isAbsolute(rel)) rel = within(root, rel) orelse return .{ .refused = refuse_outside };
-    if (rel.len == 0 or rel[rel.len - 1] == '/') return .{ .refused = refuse_not_a_file };
-    if (componentRefusal(rel)) |msg| return .{ .refused = msg };
-    const joined = try std.fs.path.join(allocator, &.{ root, rel });
-    defer allocator.free(joined);
-    const base = std.fs.path.basename(joined);
-    if (base.len == 0 or std.mem.eql(u8, base, ".")) return .{ .refused = refuse_not_a_file };
-    const parent = std.fs.path.dirname(joined) orelse return .{ .refused = refuse_outside };
-    const real_parent = std.Io.Dir.realPathFileAbsoluteAlloc(io, parent, allocator) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .refused = "refused: that folder does not exist; the parent of a written file has to" },
-    };
-    defer allocator.free(real_parent);
-    const parent_rel = within(root, real_parent) orelse return .{ .refused = refuse_outside };
-    if (componentRefusal(parent_rel)) |msg| return .{ .refused = msg };
-    // Refuse if `base` itself already exists as a symlink (e.g. a dangling symlink pointing outside `root`,
-    // to a hidden/secret path, or into a symlink loop): `realpath` in `confinePath` fails when the target
-    // does not exist, so falling through here must never admit a symlink entry.
-    var parent_dir = std.Io.Dir.openDirAbsolute(io, real_parent, .{}) catch
-        return .{ .refused = "refused: that folder does not exist; the parent of a written file has to" };
-    defer parent_dir.close(io);
-    if (parent_dir.statFile(io, base, .{ .follow_symlinks = false })) |st| {
-        if (st.kind == .sym_link) return .{ .refused = refuse_outside };
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return .{ .refused = refuse_outside },
-    }
-    return .{ .ok = try std.fs.path.join(allocator, &.{ real_parent, base }) };
+    return mapConfined(try workspace_fs.confineNewPath(allocator, io, root, user_path, workspace_fs.repl_policy));
 }
 
 /// The real path a write may change: `confinePath` when the name already exists, its parent
 /// folder when it does not. Anything else the reads refuse (outside, hidden, secret, escaping
 /// symlink) the writes refuse too.
 pub fn confineWriteTarget(allocator: std.mem.Allocator, io: std.Io, root: []const u8, user_path: []const u8) !Confined {
-    switch (try confinePath(allocator, io, root, user_path)) {
-        .ok => |real| return .{ .ok = real },
-        .refused => |msg| if (!std.mem.eql(u8, msg, refuse_missing)) return .{ .refused = msg },
-    }
-    return confineNewPath(allocator, io, root, user_path);
+    return mapConfined(try workspace_fs.confineWriteTarget(allocator, io, root, user_path, workspace_fs.repl_policy));
 }
 
 /// `missing` is a path that names nothing; `refused` names why an existing one cannot be used.
@@ -1357,24 +1305,7 @@ fn fetchUrl(ctx: Context, url: []const u8) !Output {
     return textOut(a, "URL: {s}\nHTTP {d}{s}\n\n{s}", .{ page.url, page.status, status_note, text });
 }
 
-/// Returns the largest index `<= @min(slice.len, max_len)` that does not split
-/// a multi-byte UTF-8 codepoint.
-fn utf8Floor(slice: []const u8, max_len: usize) usize {
-    const cut = @min(slice.len, max_len);
-    if (cut == 0) return 0;
-    var start = cut - 1;
-    var cont: usize = 0;
-    while (start > 0 and cont < 3 and (slice[start] & 0xC0) == 0x80) : (cont += 1) {
-        start -= 1;
-    }
-    const lead = slice[start];
-    if (lead < 0x80) {
-        return if (start == cut - 1) cut else start + 1;
-    }
-    const seq_len = std.unicode.utf8ByteSequenceLength(lead) catch return start;
-    if (cut - start >= seq_len) return start + seq_len;
-    return start;
-}
+const utf8Floor = workspace_fs.utf8Floor;
 
 fn plainText(allocator: std.mem.Allocator, body: []const u8, max: usize) ![]u8 {
     if (body.len <= max) return allocator.dupe(u8, body);
@@ -1383,21 +1314,7 @@ fn plainText(allocator: std.mem.Allocator, body: []const u8, max: usize) ![]u8 {
 }
 
 fn looksBinary(bytes: []const u8) bool {
-    return std.mem.indexOfScalar(u8, bytes[0..@min(bytes.len, 8192)], 0) != null;
-}
-
-/// Opens `sub_path` in `dir` as a regular file without blocking. A FIFO or device would hang
-/// `open(2)` on the REPL thread forever, and `openat` retries `EINTR`, so Ctrl-C could not break it;
-/// the open is non-blocking and does not follow symlinks, and the descriptor's own kind decides:
-/// anything but a regular file is closed and refused.
-fn openRegularFile(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !std.Io.File {
-    const fd = try std.posix.openat(dir.handle, sub_path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true }, 0);
-    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
-    errdefer file.close(io);
-    const st = try file.stat(io);
-    if (st.kind == .directory) return error.IsDir;
-    if (st.kind != .file) return error.NotRegularFile;
-    return file;
+    return workspace_fs.looksBinary(bytes, 8192);
 }
 
 /// The message for a path the file tools cannot open: a folder, or something that is not a regular
@@ -1417,7 +1334,7 @@ fn readFile(ctx: Context, path: []const u8) !Output {
         .ok => |p| p,
     };
     defer a.free(real);
-    const file = openRegularFile(ctx.io, .cwd(), real) catch |err| return .{ .text = try openRefusal(a, path, err, "use list_dir") };
+    const file = workspace_fs.openRegularFile(ctx.io, real) catch |err| return .{ .text = try openRefusal(a, path, err, "use list_dir") };
     defer file.close(ctx.io);
     const st = file.stat(ctx.io) catch |err| return textOut(a, "error: cannot stat {s} ({t})", .{ path, err });
     const want: usize = @intCast(@min(st.size, max_read_bytes));
@@ -1445,38 +1362,16 @@ fn listDir(ctx: Context, path: []const u8) !Output {
         .ok => |p| p,
     };
     defer a.free(real);
-    var dir = std.Io.Dir.openDirAbsolute(ctx.io, real, .{ .iterate = true }) catch |err| return textOut(a, "error: cannot open folder {s} ({t})", .{ path, err });
-    defer dir.close(ctx.io);
-    var names = std.ArrayList([]u8).empty;
-    defer {
-        for (names.items) |n| a.free(n);
-        names.deinit(a);
-    }
-    var hidden: usize = 0;
-    var it = dir.iterate();
-    while (it.next(ctx.io) catch null) |entry| {
-        if (entry.name.len == 0 or entry.name[0] == '.' or isSecretName(entry.name)) {
-            hidden += 1;
-            continue;
-        }
-        if (names.items.len == max_list_entries) break;
-        const suffix: []const u8 = switch (entry.kind) {
-            .directory => "/",
-            .sym_link => "@",
-            else => "",
-        };
-        try names.append(a, try std.mem.concat(a, u8, &.{ entry.name, suffix }));
-    }
-    std.mem.sort([]u8, names.items, {}, struct {
-        fn lt(_: void, x: []u8, y: []u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lt);
+    const listed = workspace_fs.listDir(a, ctx.io, real, workspace_fs.repl_policy, max_list_entries) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return textOut(a, "error: cannot open folder {s} ({t})", .{ path, err }),
+    };
+    defer listed.deinit(a);
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(a);
-    for (names.items) |n| try out.print(a, "{s}\n", .{n});
-    if (names.items.len == 0) try out.appendSlice(a, "(empty)\n");
-    if (hidden > 0) try out.print(a, "({d} hidden or protected entries not shown)\n", .{hidden});
+    for (listed.entries) |n| try out.print(a, "{s}\n", .{n});
+    if (listed.entries.len == 0) try out.appendSlice(a, "(empty)\n");
+    if (listed.hidden_count > 0) try out.print(a, "({d} hidden or protected entries not shown)\n", .{listed.hidden_count});
     return .{ .text = try out.toOwnedSlice(a) };
 }
 
@@ -1487,8 +1382,6 @@ fn searchFiles(ctx: Context, pattern: []const u8, path: []const u8) !Output {
         .ok => |p| p,
     };
     defer a.free(real);
-    var dir = std.Io.Dir.openDirAbsolute(ctx.io, real, .{ .iterate = true }) catch |err| return textOut(a, "error: cannot open folder {s} ({t})", .{ path, err });
-    defer dir.close(ctx.io);
 
     // A line matches on the literal text, or on the pattern as a regex.
     var regex_arena = std.heap.ArenaAllocator.init(a);
@@ -1502,118 +1395,59 @@ fn searchFiles(ctx: Context, pattern: []const u8, path: []const u8) !Output {
     var line_arena = std.heap.ArenaAllocator.init(a);
     defer line_arena.deinit();
 
-    const prefix = within(ctx.root, real).?;
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(a);
-    var hits: usize = 0;
-    var files: usize = 0;
-    var walker = try dir.walkSelectively(a);
-    defer walker.deinit();
-    walk: while (walker.next(ctx.io) catch null) |entry| {
-        if (entry.basename[0] == '.' or isSecretName(entry.basename)) continue;
-        switch (entry.kind) {
-            .directory => {
-                walker.enter(ctx.io, entry) catch {};
-                continue;
-            },
-            .file => {},
-            else => continue,
-        }
-        files += 1;
-        if (files > max_search_files) break;
-        const file = openRegularFile(ctx.io, entry.dir, entry.basename) catch continue;
-        defer file.close(ctx.io);
-        var rbuf: [4096]u8 = undefined;
-        var fr = file.reader(ctx.io, &rbuf);
-        const data = fr.interface.allocRemaining(a, .limited(max_search_file_bytes)) catch continue;
-        defer a.free(data);
-        if (looksBinary(data)) continue;
-        var lines = std.mem.splitScalar(u8, data, '\n');
-        var line_no: usize = 0;
-        while (lines.next()) |line_raw| {
-            line_no += 1;
-            const line = std.mem.trimEnd(u8, line_raw, "\r");
-            var hit = std.mem.indexOf(u8, line, pattern) != null;
-            if (!hit and nfa != null) {
-                _ = line_arena.reset(.retain_capacity);
-                hit = regex.search(line_arena.allocator(), nfa.?, line) catch |err| switch (err) {
+    const Matcher = struct {
+        pat: []const u8,
+        nfa: ?*const regex.Nfa,
+        arena: *std.heap.ArenaAllocator,
+
+        pub fn matches(self: *@This(), line: []const u8) !bool {
+            if (std.mem.indexOf(u8, line, self.pat) != null) return true;
+            if (self.nfa) |compiled| {
+                _ = self.arena.reset(.retain_capacity);
+                return regex.search(self.arena.allocator(), compiled, line) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => false,
                 };
             }
-            if (!hit) continue;
-            const shown = if (line.len > 200) line[0..utf8Floor(line, 200)] else line;
-            if (prefix.len > 0) try out.print(a, "{s}/", .{prefix});
-            try out.print(a, "{s}:{d}: {s}\n", .{ entry.path, line_no, shown });
-            hits += 1;
-            if (hits == max_search_hits) {
-                try out.print(a, "[stopped at {d} matches]\n", .{max_search_hits});
-                break :walk;
-            }
+            return false;
         }
-    }
-    if (hits == 0) {
-        out.deinit(a);
+    };
+    var matcher: Matcher = .{ .pat = pattern, .nfa = nfa, .arena = &line_arena };
+    const prefix = workspace_fs.withinRoot(ctx.root, real).?;
+    const res = workspace_fs.searchDir(a, ctx.io, real, prefix, .{
+        .policy = workspace_fs.repl_policy,
+        .max_matches = max_search_hits,
+        .max_files = max_search_files,
+        .max_file_bytes = max_search_file_bytes,
+        .max_line_bytes = 200,
+        .binary_sniff_bytes = 8192,
+    }, &matcher) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return textOut(a, "error: cannot open folder {s} ({t})", .{ path, err }),
+    };
+    if (res.matches == 0) {
+        a.free(res.output);
         if (regex_err) |err| {
             return textOut(a, "no matches for \"{s}\" in {s} (note: regex failed to compile ({t}); used literal search)", .{ pattern, path, err });
         }
         return textOut(a, "no matches for \"{s}\" in {s}", .{ pattern, path });
     }
-    return .{ .text = try out.toOwnedSlice(a) };
+    if (res.matches >= max_search_hits) {
+        defer a.free(res.output);
+        return textOut(a, "{s}[stopped at {d} matches]\n", .{ res.output, max_search_hits });
+    }
+    return .{ .text = res.output };
 }
 
 // ── Writing ─────────────────────────────────────────────────────────────
 
-/// Non-overlapping matches of `needle` in `hay`.
-fn countMatches(hay: []const u8, needle: []const u8) usize {
-    var n: usize = 0;
-    var i: usize = 0;
-    while (std.mem.indexOfPos(u8, hay, i, needle)) |at| {
-        n += 1;
-        i = at + needle.len;
-    }
-    return n;
-}
-
-/// `hay` with every match of `needle` (or just the first) replaced by `with`.
-fn replaceMatches(allocator: std.mem.Allocator, hay: []const u8, needle: []const u8, with: []const u8, all: bool) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    const want: usize = if (all) std.math.maxInt(usize) else 1;
-    var i: usize = 0;
-    var done: usize = 0;
-    while (done < want) : (done += 1) {
-        const at = std.mem.indexOfPos(u8, hay, i, needle) orelse break;
-        try out.appendSlice(allocator, hay[i..at]);
-        try out.appendSlice(allocator, with);
-        i = at + needle.len;
-    }
-    try out.appendSlice(allocator, hay[i..]);
-    return out.toOwnedSlice(allocator);
-}
-
 /// Writes `bytes` over `real_target`, a real path already confined to the tools' folder, through a
-/// temp file and one rename, so a write that fails partway leaves the original whole. A replaced
-/// file keeps its permissions. null on success, else the message for the model.
+/// temp file and one rename, preserving permissions. null on success, else the message for the model.
 fn replaceFileBytes(allocator: std.mem.Allocator, io: std.Io, real_target: []const u8, bytes: []const u8) !?[]u8 {
-    const parent = std.fs.path.dirname(real_target) orelse
-        return try std.fmt.allocPrint(allocator, "error: {s} has no parent folder to write in", .{real_target});
-    const base = std.fs.path.basename(real_target);
-    var dir = std.Io.Dir.openDirAbsolute(io, parent, .{}) catch |err|
-        return try std.fmt.allocPrint(allocator, "error: cannot open the folder of {s} ({t})", .{ base, err });
-    defer dir.close(io);
-    const old = dir.statFile(io, base, .{}) catch null;
-    var staged = dir.createFileAtomic(io, base, .{ .replace = true }) catch |err|
-        return try std.fmt.allocPrint(allocator, "error: cannot create {s} ({t})", .{ base, err });
-    defer staged.deinit(io);
-    if (old) |st| staged.file.setPermissions(io, .fromMode(st.permissions.toMode() & 0o7777)) catch {};
-    var wbuf: [8192]u8 = undefined;
-    var fw = staged.file.writer(io, &wbuf);
-    fw.interface.writeAll(bytes) catch {};
-    fw.interface.flush() catch {};
-    if (fw.err) |err| return try std.fmt.allocPrint(allocator, "error: writing {s} failed ({t}); the original is unchanged", .{ base, err });
-    staged.replace(io) catch |err|
-        return try std.fmt.allocPrint(allocator, "error: could not put {s} in place ({t}); the original is unchanged", .{ base, err });
+    workspace_fs.writeFileAtomic(io, real_target, bytes, .{ .create_parents = false, .preserve_permissions = true }) catch |err| {
+        const base = std.fs.path.basename(real_target);
+        return try std.fmt.allocPrint(allocator, "error: writing {s} failed ({t}); the original is unchanged", .{ base, err });
+    };
     return null;
 }
 
@@ -1621,7 +1455,7 @@ fn replaceFileBytes(allocator: std.mem.Allocator, io: std.Io, real_target: []con
 /// or what is there is text, else the message for the model.
 fn blockedTextOverwrite(ctx: Context, path: []const u8, real: []const u8) !?[]u8 {
     const a = ctx.allocator;
-    const file = openRegularFile(ctx.io, .cwd(), real) catch |err| switch (err) {
+    const file = workspace_fs.openRegularFile(ctx.io, real) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return try openRefusal(a, path, err, "give a file name inside it"),
     };
@@ -1664,28 +1498,26 @@ fn editFileTool(ctx: Context, path: []const u8, old_string: []const u8, new_stri
             textOut(a, "{s}", .{msg}),
     };
     defer a.free(real);
-    const file = openRegularFile(ctx.io, .cwd(), real) catch |err| return .{ .text = try openRefusal(a, path, err, "edit_file needs a text file") };
-    defer file.close(ctx.io);
-    var rbuf: [4096]u8 = undefined;
-    var fr = file.reader(ctx.io, &rbuf);
     // Read to the end rather than to the size just stat'ed: a rewrite of a partial read would drop
     // whatever the file had grown by.
-    const data = fr.interface.allocRemaining(a, .limited(max_write_bytes)) catch |err| switch (err) {
+    const data = workspace_fs.readRegularFileAlloc(a, ctx.io, real, max_write_bytes) catch |err| switch (err) {
+        error.IsDir, error.NotRegularFile => return .{ .text = try openRefusal(a, path, err, "edit_file needs a text file") },
         error.StreamTooLong => return textOut(a, "error: {s} is over {d} bytes, too large to edit safely; the read tools would only see part of it", .{ path, max_write_bytes }),
+        error.OutOfMemory => return error.OutOfMemory,
         else => return textOut(a, "error: reading {s} failed ({t})", .{ path, err }),
     };
     defer a.free(data);
     if (looksBinary(data)) return textOut(a, "refused: {s} is not a text file", .{path});
-    const matches = countMatches(data, old_string);
-    if (matches == 0) return textOut(a, "error: no match for old_string in {s}; read the file and copy the exact text", .{path});
-    if (matches > 1 and !replace_all)
-        return textOut(a, "refused: old_string has {d} matches in {s}; give a longer old_string or set replace_all to true", .{ matches, path });
-    const edited = try replaceMatches(a, data, old_string, new_string, replace_all);
-    defer a.free(edited);
-    if (edited.len > max_write_bytes)
-        return textOut(a, "error: the edited file would be {d} bytes, more than the {d} bytes a file tool can hold", .{ edited.len, max_write_bytes });
-    if (try replaceFileBytes(a, ctx.io, real, edited)) |msg| return .{ .text = msg };
-    return textOut(a, "edited {s}: {d} replacement{s}, {d} bytes", .{ path, matches, if (matches == 1) @as([]const u8, "") else "s", edited.len });
+    const edit = switch (try workspace_fs.applyTextEdit(a, data, old_string, new_string, replace_all)) {
+        .not_found => return textOut(a, "error: no match for old_string in {s}; read the file and copy the exact text", .{path}),
+        .ambiguous => |count| return textOut(a, "refused: old_string has {d} matches in {s}; give a longer old_string or set replace_all to true", .{ count, path }),
+        .ok => |ok| ok,
+    };
+    defer a.free(edit.bytes);
+    if (edit.bytes.len > max_write_bytes)
+        return textOut(a, "error: the edited file would be {d} bytes, more than the {d} bytes a file tool can hold", .{ edit.bytes.len, max_write_bytes });
+    if (try replaceFileBytes(a, ctx.io, real, edit.bytes)) |msg| return .{ .text = msg };
+    return textOut(a, "edited {s}: {d} replacement{s}, {d} bytes", .{ path, edit.replaced, if (edit.replaced == 1) @as([]const u8, "") else "s", edit.bytes.len });
 }
 
 /// The data-URL media type of an image the server can decode, by magic bytes.
@@ -1765,15 +1597,9 @@ pub fn loadUserImage(allocator: std.mem.Allocator, io: std.Io, root: []const u8,
         else if (std.mem.startsWith(u8, msg, "refused: ")) msg["refused: ".len..] else msg },
     };
     defer allocator.free(real);
-    const file = openRegularFile(io, .cwd(), real) catch |err| switch (err) {
-        error.IsDir, error.NotRegularFile => return .{ .refused = "not a regular file" },
-        else => return .{ .refused = "cannot read it" },
-    };
-    defer file.close(io);
-    var rbuf: [4096]u8 = undefined;
-    var fr = file.reader(io, &rbuf);
-    const bytes = fr.interface.allocRemaining(allocator, .limited(max_image_bytes)) catch |err| switch (err) {
+    const bytes = workspace_fs.readRegularFileAlloc(allocator, io, real, max_image_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.IsDir, error.NotRegularFile => return .{ .refused = "not a regular file" },
         error.StreamTooLong => return .{ .refused = std.fmt.comptimePrint("the image is larger than {d} MB", .{max_image_bytes / (1024 * 1024)}) },
         else => return .{ .refused = "cannot read it" },
     };
@@ -1799,11 +1625,8 @@ fn viewImage(ctx: Context, src: []const u8) !Output {
         .ok => |p| p,
     };
     defer a.free(real);
-    const file = openRegularFile(ctx.io, .cwd(), real) catch |err| return .{ .text = try openRefusal(a, src, err, "view_image needs an image file") };
-    defer file.close(ctx.io);
-    var rbuf: [4096]u8 = undefined;
-    var fr = file.reader(ctx.io, &rbuf);
-    const bytes = fr.interface.allocRemaining(a, .limited(max_image_bytes)) catch |err| switch (err) {
+    const bytes = workspace_fs.readRegularFileAlloc(a, ctx.io, real, max_image_bytes) catch |err| switch (err) {
+        error.IsDir, error.NotRegularFile => return .{ .text = try openRefusal(a, src, err, "view_image needs an image file") },
         error.StreamTooLong => return textOut(a, "error: {s} is larger than {d} MB", .{ src, max_image_bytes / (1024 * 1024) }),
         error.OutOfMemory => return error.OutOfMemory,
         else => return textOut(a, "error: cannot read {s} ({t})", .{ src, err }),

@@ -64,6 +64,7 @@ test {
     _ = @import("boot_gate.zig");
     _ = @import("repl_input.zig");
     _ = @import("repl_tools.zig");
+    _ = @import("workspace_fs.zig");
     _ = @import("update.zig");
     _ = @import("pack_stamp.zig");
     _ = @import("checkpoint_catalog.zig");
