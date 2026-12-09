@@ -103,14 +103,19 @@ const RdmaJob = struct {
 const WorkerExecFn = *const fn (ctx: ?*anyopaque, job: RdmaJob, stop: *const std.atomic.Value(bool)) anyerror!void;
 
 const RdmaQueue = struct {
-    ring: [queue_cap]RdmaJob = @splat(.{}),
-    head: std.atomic.Value(u64) align(64) = .init(0),
-    tail: std.atomic.Value(u64) align(64) = .init(0),
-    fence_epoch_base: std.atomic.Value(u64) align(64) = .init(0),
-    parked: std.atomic.Value(u32) align(64) = .init(0),
-    err_seq: std.atomic.Value(u64) align(64) = .init(0),
-    err_code: std.atomic.Value(QueueErrorInt) align(64) = .init(0),
-    stop: std.atomic.Value(bool) = .init(false),
+    // Producer/consumer ring indices, fence, park, error, and stop atomics each isolated at
+    // `2 * cache_line` ahead of the `cache_line`-aligned `ring` sentinel so Zig's unstable
+    // alignment sort can never pack unaligned config fields onto these lines.
+    head: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(0),
+    tail: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(0),
+    fence_epoch_base: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(0),
+    parked: std.atomic.Value(u32) align(2 * std.atomic.cache_line) = .init(0),
+    err_seq: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(0),
+    err_code: std.atomic.Value(QueueErrorInt) align(2 * std.atomic.cache_line) = .init(0),
+    stop: std.atomic.Value(bool) align(2 * std.atomic.cache_line) = .init(false),
+    park_mu: std.Io.Mutex align(2 * std.atomic.cache_line) = .init,
+    // Ring storage and read-mostly queue config placed after all isolated atomics.
+    ring: [queue_cap]RdmaJob align(std.atomic.cache_line) = @splat(.{}),
     wait_timeout_ns: std.atomic.Value(u64) = .init(@intCast(jaccl.DEFAULT_COLLECTIVE_TIMEOUT_NS)),
     deinit_drain_ns: u64 = default_deinit_drain_ns,
     fence_epoch_limit: u32 = default_fence_epoch_limit,
@@ -118,7 +123,6 @@ const RdmaQueue = struct {
     rdma_done_override: ?*std.atomic.Value(u32) = null,
     exec_fn: ?WorkerExecFn = null,
     exec_ctx: ?*anyopaque = null,
-    park_mu: std.Io.Mutex = .init,
     park_cv: std.Io.Condition = .init,
 
     fn firstError(self: *const RdmaQueue) ?anyerror {
@@ -2718,5 +2722,30 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
         // Graceful teardown must flush the open pass so job 1 executes instead of timing out and cancelling.
         takeDown();
         try t.expectEqual(@as(usize, 1), dctx.exec_calls.load(.acquire));
+    }
+}
+
+test "RdmaQueue isolates producer, consumer, fence, park and error atomics on distinct cache lines" {
+    const t = std.testing;
+    const cl = std.atomic.cache_line;
+
+    try t.expect(@alignOf(RdmaQueue) >= cl);
+    const isolated = [_]usize{
+        @offsetOf(RdmaQueue, "head") / cl,
+        @offsetOf(RdmaQueue, "tail") / cl,
+        @offsetOf(RdmaQueue, "fence_epoch_base") / cl,
+        @offsetOf(RdmaQueue, "parked") / cl,
+        @offsetOf(RdmaQueue, "err_seq") / cl,
+        @offsetOf(RdmaQueue, "err_code") / cl,
+        @offsetOf(RdmaQueue, "stop") / cl,
+        @offsetOf(RdmaQueue, "park_mu") / cl,
+    };
+    for (isolated, 0..) |line_a, i| {
+        for (isolated[i + 1 ..]) |line_b| {
+            try t.expect(line_a != line_b);
+        }
+        inline for (.{ "ring", "wait_timeout_ns", "exec_fn", "park_cv" }) |tail_field| {
+            try t.expect(line_a != @offsetOf(RdmaQueue, tail_field) / cl);
+        }
     }
 }
