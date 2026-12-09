@@ -1,6 +1,6 @@
 //! Shared STQ trellis trunk bank & host LRU embedding gather machinery (`sushi_exl3`).
 //!
-//! Unifies the mechanical STQ bank plumbing shared by Hy4-Flash and Step-5:
+//! Unifies the mechanical STQ bank plumbing shared across STQ architectures:
 //! - `Quant` config-block parsing (`trunk_quant`, `expert_quant`, `synthetic`)
 //! - `Bank` / `Lin` trunk descriptors & dense/decoded/i8/row32/counted/normed/SwiGLU dispatch
 //! - `routedClamped` pair-major/pack-order routed MoE dispatch (pre-SiLU or post-SiLU clamp)
@@ -106,11 +106,27 @@ fn isEngineStream(s: mlx.mlx_stream) bool {
     return if (comptime @hasDecl(mlx, "engine")) mlx.engine.isStream(s) else false;
 }
 
+const DtypeView = struct {
+    arr: Arr,
+    owned: bool,
+
+    fn deinit(self: DtypeView) void {
+        if (self.owned) _ = mlx.mlx_array_free(self.arr);
+    }
+};
+
 fn castArray(s: mlx.mlx_stream, x: Arr, dt: mlx.mlx_dtype) !Arr {
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_astype(&out, x, dt, s));
     return out;
+}
+
+/// Borrows `x` directly when its dtype already equals `dt` (zero copy / zero MLX graph node),
+/// otherwise casts to `dt` and owns the temporary until `deinit`.
+fn asDtype(s: mlx.mlx_stream, x: Arr, dt: mlx.mlx_dtype) !DtypeView {
+    if (mlx.mlx_array_dtype(x) == dt) return .{ .arr = x, .owned = false };
+    return .{ .arr = try castArray(s, x, dt), .owned = true };
 }
 
 /// Whether a wide chunk's rows through the bank can take `applyInner`: past the multi-row arms, as wide as the bank,
@@ -181,11 +197,11 @@ pub fn applyPreparedInner(s: mlx.mlx_stream, prepared: Arr, b: Bank) !Arr {
 pub fn applyInner(s: mlx.mlx_stream, x: Arr, b: Bank) !Arr {
     try b.dec.requireTable();
     kernels.setDecodeParams(b.dec);
-    const xb = try castArray(s, x, .bfloat16);
-    defer _ = mlx.mlx_array_free(xb);
-    const rows = mlx.getShape(xb)[0];
+    const xb = try asDtype(s, x, .bfloat16);
+    defer xb.deinit();
+    const rows = mlx.getShape(xb.arr)[0];
     const inputs = try linear.gemmInputs(1, @intCast(rows), kernels.gemmWindowRows());
-    const prepared = try kernels.prepareIndexed(s, xb, b.suh, inputs.slots);
+    const prepared = try kernels.prepareIndexed(s, xb.arr, b.suh, inputs.slots);
     defer _ = mlx.mlx_array_free(prepared);
     return applyPreparedInner(s, prepared, b);
 }
@@ -207,11 +223,11 @@ pub fn applyPreparedInnerI8(s: mlx.mlx_stream, prepared: kernels.PreparedI8, b: 
 pub fn applyInnerI8(s: mlx.mlx_stream, x: Arr, b: Bank) !Arr {
     try b.dec.requireTable();
     kernels.setDecodeParams(b.dec);
-    const xb = try castArray(s, x, .bfloat16);
-    defer _ = mlx.mlx_array_free(xb);
-    const rows = mlx.getShape(xb)[0];
+    const xb = try asDtype(s, x, .bfloat16);
+    defer xb.deinit();
+    const rows = mlx.getShape(xb.arr)[0];
     const inputs = try linear.gemmInputs(1, @intCast(rows), kernels.gemmWindowRows());
-    var prepared = try kernels.prepareIndexedI8(s, xb, b.suh, inputs.slots);
+    var prepared = try kernels.prepareIndexedI8(s, xb.arr, b.suh, inputs.slots);
     defer prepared.deinit();
     return kernels.innerDenseNaxI8(s, prepared, b.w);
 }
@@ -242,10 +258,10 @@ pub fn applyWideDecoded(s: mlx.mlx_stream, x: Arr, b: Bank, skip_if_int8: bool) 
     if (!exact_order and !isEngineStream(s)) return null;
     try b.dec.requireTable();
     kernels.setDecodeParams(b.dec);
-    const xb = try castArray(s, x, .bfloat16);
-    defer _ = mlx.mlx_array_free(xb);
+    const xb = try asDtype(s, x, .bfloat16);
+    defer xb.deinit();
     const inputs = try linear.gemmInputs(1, @intCast(rows), kernels.gemmWindowRows());
-    const prepared = try kernels.prepareIndexed(s, xb, b.suh, inputs.slots);
+    const prepared = try kernels.prepareIndexed(s, xb.arr, b.suh, inputs.slots);
     defer _ = mlx.mlx_array_free(prepared);
     return try applyPreparedStored(s, prepared, b);
 }
@@ -266,9 +282,9 @@ pub fn apply(s: mlx.mlx_stream, x: Arr, b: Bank, opts: ApplyOpts) !Arr {
             defer _ = mlx.mlx_array_free(xf);
             return linear.linearWith(s, xf, .{ .trellis = b.w, .suh = b.suh, .svh = b.svh }, b.dec, lopts);
         }
-        const xb = try castArray(s, x, .bfloat16);
-        defer _ = mlx.mlx_array_free(xb);
-        const y = try linear.linearWith(s, xb, .{ .trellis = b.w, .suh = b.suh, .svh = b.svh }, b.dec, lopts);
+        const xb = try asDtype(s, x, .bfloat16);
+        defer xb.deinit();
+        const y = try linear.linearWith(s, xb.arr, .{ .trellis = b.w, .suh = b.suh, .svh = b.svh }, b.dec, lopts);
         defer _ = mlx.mlx_array_free(y);
         return castArray(s, y, .float32);
     }
@@ -285,25 +301,25 @@ pub fn apply(s: mlx.mlx_stream, x: Arr, b: Bank, opts: ApplyOpts) !Arr {
 /// `apply` returning BF16 rows directly. Caller owns the returned array.
 pub fn applyStored(s: mlx.mlx_stream, x: Arr, b: Bank, opts: ApplyOpts) !Arr {
     if (joinedRow32(x, opts.joined_rows_max)) {
-        const xb = try castArray(s, x, .bfloat16);
-        defer _ = mlx.mlx_array_free(xb);
+        const xb = try asDtype(s, x, .bfloat16);
+        defer xb.deinit();
         const lopts: linear.Opts = .{
             .rows = .{ .exact = true, .wide = true, .i8_row32 = opts.i8_row32 },
             .decoded_billed = true,
         };
-        return linear.linearWith(s, xb, .{ .trellis = b.w, .suh = b.suh, .svh = b.svh }, b.dec, lopts);
+        return linear.linearWith(s, xb.arr, .{ .trellis = b.w, .suh = b.suh, .svh = b.svh }, b.dec, lopts);
     }
     const wide = joinedWide(x, opts.joined_rows_max);
     if (!wide) {
         if (try applyWideDecoded(s, x, b, opts.wide_decoded_skip_i8)) |y| return y;
         if (mlx.mlx_array_dtype(x) == .float32) return trunk.matmulThruBf16Stored(s, x, b.w, b.suh, b.svh, b.dec);
-        const xb = try castArray(s, x, .bfloat16);
-        defer _ = mlx.mlx_array_free(xb);
-        return trunk.matmul(s, xb, b.w, b.suh, b.svh, b.dec, false);
+        const xb = try asDtype(s, x, .bfloat16);
+        defer xb.deinit();
+        return trunk.matmul(s, xb.arr, b.w, b.suh, b.svh, b.dec, false);
     }
-    const xb = try castArray(s, x, .bfloat16);
-    defer _ = mlx.mlx_array_free(xb);
-    return trunk.matmul(s, xb, b.w, b.suh, b.svh, b.dec, true);
+    const xb = try asDtype(s, x, .bfloat16);
+    defer xb.deinit();
+    return trunk.matmul(s, xb.arr, b.w, b.suh, b.svh, b.dec, true);
 }
 
 /// `RMSNorm_w(apply(x, b))` with the bank's finish and the norm in one dispatch, `x` [T, in]; null where one launch
@@ -367,11 +383,11 @@ pub fn decodeDenseWithEye(s: mlx.mlx_stream, b: Bank, eye_bf16: Arr) !Arr {
     var t = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(t);
     try mlx.check(mlx.mlx_transpose_axes(&t, wt, &[_]c_int{ 1, 0 }, 2, s));
-    const bf = try castArray(s, t, .bfloat16);
-    defer _ = mlx.mlx_array_free(bf);
+    const bf = try asDtype(s, t, .bfloat16);
+    defer bf.deinit();
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_contiguous(&out, bf, false, s));
+    try mlx.check(mlx.mlx_contiguous(&out, bf.arr, false, s));
     try mlx.check(mlx.mlx_array_eval(out));
     return out;
 }
@@ -400,40 +416,40 @@ pub fn routedClamped(
     const sh = mlx.getShape(picks);
     const t = sh[0];
     const k = sh[1];
-    const picks_u = try castArray(s, picks, .uint32);
-    defer _ = mlx.mlx_array_free(picks_u);
+    const picks_u = try asDtype(s, picks, .uint32);
+    defer picks_u.deinit();
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
-    try mlx.check(mlx.mlx_reshape(&flat, picks_u, &[_]c_int{t * k}, 1, s));
+    try mlx.check(mlx.mlx_reshape(&flat, picks_u.arr, &[_]c_int{t * k}, 1, s));
 
-    const weights_f = try castArray(s, weights, .float32);
-    defer _ = mlx.mlx_array_free(weights_f);
+    const weights_f = try asDtype(s, weights, .float32);
+    defer weights_f.deinit();
     var scores = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(scores);
-    try mlx.check(mlx.mlx_reshape(&scores, weights_f, &[_]c_int{t * k}, 1, s));
+    try mlx.check(mlx.mlx_reshape(&scores, weights_f.arr, &[_]c_int{t * k}, 1, s));
 
-    const xb = try castArray(s, x, .bfloat16);
-    defer _ = mlx.mlx_array_free(xb);
+    const xb = try asDtype(s, x, .bfloat16);
+    defer xb.deinit();
 
     try dec.requireTable();
     kernels.setDecodeParams(dec);
     const y = if (@as(usize, @intCast(t)) <= kernels.DECODE_ROWS_MAX) switch (clamp_mode) {
-        .pre_silu => try rate_groups.moeDecodeClampedWith(s, xb, rb, flat, scores, k, .float32, null, null, lim, .{
+        .pre_silu => try rate_groups.moeDecodeClampedWith(s, xb.arr, rb, flat, scores, k, .float32, null, null, lim, .{
             .routed_nax_off = !routed_nax,
             .nax_out_dtype = out_dt,
         }),
-        .post_silu => try rate_groups.moeDecodePostSiluClamped(s, xb, rb, flat, scores, k, .float32, null, null, lim),
+        .post_silu => try rate_groups.moeDecodePostSiluClamped(s, xb.arr, rb, flat, scores, k, .float32, null, null, lim),
     } else switch (clamp_mode) {
-        .pre_silu => try rate_groups.moePrefillEarlyTo(s, xb, rb, flat, scores, k, lim, null, out_dt),
-        .post_silu => try rate_groups.moePrefillEarlyTo(s, xb, rb, flat, scores, k, try root.signedClampLimit(.post_silu, lim), null, out_dt),
+        .pre_silu => try rate_groups.moePrefillEarlyTo(s, xb.arr, rb, flat, scores, k, lim, null, out_dt),
+        .post_silu => try rate_groups.moePrefillEarlyTo(s, xb.arr, rb, flat, scores, k, try root.signedClampLimit(.post_silu, lim), null, out_dt),
     };
     defer _ = mlx.mlx_array_free(y);
 
-    const yc = try castArray(s, y, out_dt);
-    defer _ = mlx.mlx_array_free(yc);
+    const yc = try asDtype(s, y, out_dt);
+    defer yc.deinit();
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_reshape(&out, yc, &[_]c_int{ t, mlx.getShape(x)[1] }, 2, s));
+    try mlx.check(mlx.mlx_reshape(&out, yc.arr, &[_]c_int{ t, mlx.getShape(x)[1] }, 2, s));
     return out;
 }
 
@@ -483,13 +499,16 @@ pub const EmbedGather = struct {
     /// The slots `cache_bytes` holds at `dim`.
     fn slotsFor(dim: usize, cache_bytes: u64) usize {
         if (dim == 0) return 0;
-        return @intCast(cache_bytes / (@as(u64, dim) * 128 * @sizeOf(f32)));
+        const slot_bytes = std.math.mul(u64, @as(u64, dim), 128 * @sizeOf(f32)) catch return 0;
+        return std.math.cast(usize, cache_bytes / slot_bytes) orelse std.math.maxInt(usize);
     }
 
     /// Bytes held by the host LRU block cache beside its copy of the bank, including `@sizeOf(Blocks)`.
     pub fn cacheBytes(dim: usize, cache_bytes: u64) u64 {
         const slots = slotsFor(dim, cache_bytes);
-        return if (slots == 0) 0 else @as(u64, slots) * (@as(u64, dim) * 128 * @sizeOf(f32) + @sizeOf(u32) + @sizeOf(u64)) + @sizeOf(Blocks);
+        if (slots == 0) return 0;
+        const per_slot = (@as(u64, dim) *| 128 *| @sizeOf(f32)) +| @sizeOf(u32) +| @sizeOf(u64);
+        return (@as(u64, slots) *| per_slot) +| @sizeOf(Blocks);
     }
 
     /// Test seam: the blocks `rows` has decoded in this process.
@@ -508,14 +527,21 @@ pub const EmbedGather = struct {
         for ([_]Arr{ b.w, b.suh, b.svh }) |a| try mlx.check(mlx.mlx_array_eval(a));
         const sh = mlx.getShape(b.w);
         if (sh.len != 4 or sh[0] != 1 or sh[1] <= 0 or sh[2] <= 0 or sh[3] <= 0) return error.BadExl3Shape;
-        const dim: usize = @intCast(sh[1] * 16);
-        const vocab: usize = @intCast(sh[2] * 16);
+        const in_tiles: usize = @intCast(sh[1]);
+        const out_tiles: usize = @intCast(sh[2]);
+        const dim = std.math.mul(usize, in_tiles, 16) catch return error.BadExl3Shape;
+        const vocab = std.math.mul(usize, out_tiles, 16) catch return error.BadExl3Shape;
         if (dim % 128 != 0 or vocab % 128 != 0) return error.BadExl3Shape;
         const n: u32 = @intCast(sh[3]);
         if (format.kFromPackedDim(n) == null) return error.BadExl3Shape;
+        if (mlx.mlx_array_dtype(b.w) != .uint16 or
+            mlx.mlx_array_dtype(b.suh) != .float16 or
+            mlx.mlx_array_dtype(b.svh) != .float16) return error.BadExl3Shape;
         if (mlx.mlx_array_size(b.suh) < dim or mlx.mlx_array_size(b.svh) < vocab) return error.BadExl3Shape;
+        const words_len = std.math.mul(usize, std.math.mul(usize, in_tiles, out_tiles) catch return error.BadExl3Shape, n) catch return error.BadExl3Shape;
+        if (mlx.mlx_array_size(b.w) < words_len) return error.BadExl3Shape;
         try b.dec.requireTable();
-        const words_src = (mlx.mlx_array_data_uint16(b.w) orelse return error.HostRead)[0 .. (dim / 16) * (vocab / 16) * n];
+        const words_src = (mlx.mlx_array_data_uint16(b.w) orelse return error.HostRead)[0..words_len];
         const suh_src: [*]const u16 = @ptrCast(mlx.mlx_array_data_float16(b.suh) orelse return error.HostRead);
         const svh_src: [*]const u16 = @ptrCast(mlx.mlx_array_data_float16(b.svh) orelse return error.HostRead);
         const words = try gpa.dupe(u16, words_src);
@@ -526,9 +552,11 @@ pub const EmbedGather = struct {
         errdefer gpa.free(svh);
         const slots = slotsFor(dim, cache_bytes);
         const cache: ?*Blocks = if (slots == 0) null else c: {
+            const block_elems = std.math.mul(usize, dim, 128) catch return error.OutOfMemory;
+            const kept_len = std.math.mul(usize, slots, block_elems) catch return error.OutOfMemory;
             const c = try gpa.create(Blocks);
             errdefer gpa.destroy(c);
-            const kept = try gpa.alloc(f32, slots * dim * 128);
+            const kept = try gpa.alloc(f32, kept_len);
             errdefer gpa.free(kept);
             const block = try gpa.alloc(u32, slots);
             errdefer gpa.free(block);
@@ -562,15 +590,21 @@ pub const EmbedGather = struct {
 
     /// Bytes the gather holds: the bank's stored bytes plus its decoded blocks, ids, ticks, and `Blocks` header.
     pub fn bytes(self: EmbedGather) u64 {
-        const kept: u64 = if (self.cache) |c| 4 * c.rows.len + 4 * c.block.len + 8 * c.used.len + @sizeOf(Blocks) else 0;
-        return 2 * (self.words.len + self.suh.len + self.svh.len) + kept;
+        const kept: u64 = if (self.cache) |c|
+            @as(u64, c.rows.len) * @sizeOf(f32) + @as(u64, c.block.len) * @sizeOf(u32) + @as(u64, c.used.len) * @sizeOf(u64) + @sizeOf(Blocks)
+        else
+            0;
+        return @as(u64, @sizeOf(u16)) * (@as(u64, self.words.len) + self.suh.len + self.svh.len) + kept;
     }
 
     /// Each id's row into `out` `[ids.len * dim]`, f32. Any id past the vocabulary is refused before mutating cache.
     pub fn rows(self: EmbedGather, gpa: std.mem.Allocator, ids: []const u32, out: []f32) !void {
         const d = self.dim;
-        if (out.len != ids.len * d) return error.BadExl3Shape;
+        const want_out = std.math.mul(usize, ids.len, d) catch return error.BadExl3Shape;
+        if (out.len != want_out) return error.BadExl3Shape;
         for (ids) |id| if (id >= self.vocab) return error.TokenOutOfRange;
+        if (ids.len == 0) return;
+        if (ids.len > std.math.maxInt(u32)) return error.BadExl3Shape;
         const order = try gpa.alloc(u32, ids.len);
         defer gpa.free(order);
         for (order, 0..) |*o, i| o.* = @intCast(i);
@@ -587,13 +621,14 @@ pub const EmbedGather = struct {
         var i: usize = 0;
         while (i < order.len) {
             const b = ids[order[i]] / 128;
+            const b_usize: usize = b;
             const blk = (if (self.cache) |c| c.find(b) else null) orelse blk: {
                 const s: ?usize = if (self.cache) |c| c.oldest() else null;
                 const into = if (s) |k| self.cache.?.slot(k) else own;
                 if (s) |k| self.cache.?.block[k] = Blocks.none;
                 // The block's 8 output tiles over every input tile, in the bank's own order.
-                for (0..d / 16) |tk| @memcpy(sub[tk * 8 * self.n ..][0 .. 8 * self.n], self.words[(tk * ot + b * 8) * self.n ..][0 .. 8 * self.n]);
-                try linear.decodeDense(gpa, sub, self.suh, self.svh[b * 128 ..][0..128], d, 128, self.n, self.dec, into);
+                for (0..d / 16) |tk| @memcpy(sub[tk * 8 * self.n ..][0 .. 8 * self.n], self.words[(tk * ot + b_usize * 8) * self.n ..][0 .. 8 * self.n]);
+                try linear.decodeDense(gpa, sub, self.suh, self.svh[b_usize * 128 ..][0..128], d, 128, self.n, self.dec, into);
                 if (builtin.is_test) blocks_decoded += 1;
                 if (s) |k| {
                     self.cache.?.block[k] = b;
@@ -610,13 +645,15 @@ pub const EmbedGather = struct {
     }
 };
 
-test "stq_bank: EmbedGather.cacheBytes accounts for Blocks header and zero-slot budgets" {
+test "stq_bank: EmbedGather.cacheBytes accounts for Blocks header, zero-slot budgets, and overflow bounds" {
     const t = std.testing;
     const dim: usize = 256;
     const block_bytes: u64 = dim * 128 * @sizeOf(f32);
     try t.expectEqual(@as(u64, 0), EmbedGather.cacheBytes(dim, 0));
     try t.expectEqual(@as(u64, 0), EmbedGather.cacheBytes(dim, block_bytes - 1));
     try t.expectEqual(@as(u64, 0), EmbedGather.cacheBytes(0, block_bytes));
+    try t.expectEqual(@as(u64, 0), EmbedGather.cacheBytes(std.math.maxInt(usize), block_bytes));
+    try t.expectEqual(std.math.maxInt(u64), EmbedGather.cacheBytes(1, std.math.maxInt(u64)));
     const two_slots = EmbedGather.cacheBytes(dim, 2 * block_bytes);
     const want = 2 * (block_bytes + @sizeOf(u32) + @sizeOf(u64)) + @sizeOf(EmbedGather.Blocks);
     try t.expectEqual(want, two_slots);

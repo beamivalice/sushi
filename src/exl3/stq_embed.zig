@@ -1,4 +1,4 @@
-//! Shared STQ embedding gather on GPU (`sushi_exl3`), unified across Hy4-Flash and Step-5.
+//! Shared STQ embedding gather on GPU (`sushi_exl3`), unified across STQ architectures.
 //!
 //! Decodes only the 128-id blocks touched by `ids` (`trunk_gemm.decodeDense` over each block's 8 output tiles),
 //! applies the 128-point Hadamard transform down every 128-row chunk and along each token's column, and scales by
@@ -167,20 +167,11 @@ fn launchOne(
 
 /// Writes one group's rows `[0, tn)` into the fixed-shape engine destination `whole` at `[t0, t0 + tn)` and settles
 /// immediately so pending group scratch does not accumulate across groups. Only called on engine streams.
-fn landEngineSlice(whole: *Arr, part: Arr, t0: usize, tn: usize, dim: usize, s: mlx.mlx_stream) !void {
+fn landEngineSlice(whole: *Arr, part: Arr, t0: usize, tn: usize, dim: usize) !void {
     if (comptime !@hasDecl(mlx, "engine")) unreachable;
-    const up = blk: {
-        var next = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(next);
-        const start = [_]c_int{ ci(t0), 0 };
-        const stop = [_]c_int{ ci(t0 + tn), ci(dim) };
-        const strides = [_]c_int{ 1, 1 };
-        try mlx.check(mlx.mlx_slice_update(&next, whole.*, part, &start, 2, &stop, 2, &strides, 2, s));
-        break :blk next;
-    };
-    _ = mlx.mlx_array_free(whole.*);
-    whole.* = up;
-    if (mlx.engine.isOurs(whole.*)) try mlx.engine.settleNow(whole.*);
+    const start = [_]c_int{ ci(t0), 0 };
+    const stop = [_]c_int{ ci(t0 + tn), ci(dim) };
+    try mlx.engine.writeSlice(whole, part, &start, &stop);
 }
 
 /// Minimal scoped temporary owner for MLX arrays inside `Gather` (mirrors `src/mlx_ops.zig:Ops` without leaving `src/exl3/`).
@@ -196,6 +187,13 @@ const Scope = struct {
             _ = mlx.mlx_array_free(self.list[i]);
         }
         self.n = 0;
+    }
+
+    fn slot(self: *Scope) !*Arr {
+        if (self.n >= self.list.len) return error.OutOfMemory;
+        self.list[self.n] = mlx.mlx_array_new();
+        self.n += 1;
+        return &self.list[self.n - 1];
     }
 
     fn own(self: *Scope, a: Arr) !Arr {
@@ -216,86 +214,86 @@ const Scope = struct {
     }
 
     fn take(self: *Scope, a: Arr, idx: Arr, axis: c_int) !Arr {
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_take_axis(&out, a, idx, axis, self.s));
-        return self.own(out);
+        const out = try self.slot();
+        try mlx.check(mlx.mlx_take_axis(out, a, idx, axis, self.s));
+        return out.*;
     }
 
     fn contiguous(self: *Scope, a: Arr) !Arr {
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_contiguous(&out, a, false, self.s));
-        return self.own(out);
+        const out = try self.slot();
+        try mlx.check(mlx.mlx_contiguous(out, a, false, self.s));
+        return out.*;
     }
 
     fn slice(self: *Scope, a: Arr, axis: usize, lo: c_int, hi: c_int) !Arr {
         const sh = mlx.getShape(a);
+        if (sh.len > 8 or axis >= sh.len or lo < 0 or hi < lo or hi > sh[axis]) return error.BadExl3Shape;
         var start: [8]c_int = @splat(0);
         var stop: [8]c_int = @splat(0);
         const strides: [8]c_int = @splat(1);
         for (sh, 0..) |d, i| stop[i] = d;
         start[axis] = lo;
         stop[axis] = hi;
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_slice(&out, a, &start, sh.len, &stop, sh.len, &strides, sh.len, self.s));
-        return self.own(out);
+        const out = try self.slot();
+        try mlx.check(mlx.mlx_slice(out, a, &start, sh.len, &stop, sh.len, &strides, sh.len, self.s));
+        return out.*;
     }
 
     fn concat(self: *Scope, items: []const Arr, axis: c_int) !Arr {
         const vec = mlx.mlx_vector_array_new_data(items.ptr, items.len);
         defer _ = mlx.mlx_vector_array_free(vec);
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_concatenate_axis(&out, vec, axis, self.s));
-        return self.own(out);
+        const out = try self.slot();
+        try mlx.check(mlx.mlx_concatenate_axis(out, vec, axis, self.s));
+        return out.*;
     }
 
     fn cast(self: *Scope, a: Arr, dt: mlx.mlx_dtype) !Arr {
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_astype(&out, a, dt, self.s));
-        return self.own(out);
+        if (mlx.mlx_array_dtype(a) == dt) return a;
+        const out = try self.slot();
+        try mlx.check(mlx.mlx_astype(out, a, dt, self.s));
+        return out.*;
     }
 
     fn reshape(self: *Scope, a: Arr, shape: []const c_int) !Arr {
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_reshape(&out, a, shape.ptr, shape.len, self.s));
-        return self.own(out);
+        const out = try self.slot();
+        try mlx.check(mlx.mlx_reshape(out, a, shape.ptr, shape.len, self.s));
+        return out.*;
     }
 
     fn floorDiv(self: *Scope, a: Arr, b: Arr) !Arr {
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_floor_divide(&out, a, b, self.s));
-        return self.own(out);
+        const out = try self.slot();
+        try mlx.check(mlx.mlx_floor_divide(out, a, b, self.s));
+        return out.*;
     }
 
     fn mul(self: *Scope, a: Arr, b: Arr) !Arr {
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_multiply(&out, a, b, self.s));
-        return self.own(out);
+        const out = try self.slot();
+        try mlx.check(mlx.mlx_multiply(out, a, b, self.s));
+        return out.*;
     }
 
     fn add(self: *Scope, a: Arr, b: Arr) !Arr {
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_add(&out, a, b, self.s));
-        return self.own(out);
+        const out = try self.slot();
+        try mlx.check(mlx.mlx_add(out, a, b, self.s));
+        return out.*;
     }
 };
 
 fn validateBankShape(b: stq_bank.Bank) !struct { dim: usize, vocab: usize } {
     const sh = mlx.getShape(b.w);
     if (sh.len != 4 or sh[0] != 1 or sh[1] <= 0 or sh[2] <= 0 or sh[3] <= 0) return error.BadExl3Shape;
-    const dim: usize = @intCast(sh[1] * 16);
-    const vocab: usize = @intCast(sh[2] * 16);
+    const in_tiles: usize = @intCast(sh[1]);
+    const out_tiles: usize = @intCast(sh[2]);
+    const dim = std.math.mul(usize, in_tiles, 16) catch return error.BadExl3Shape;
+    const vocab = std.math.mul(usize, out_tiles, 16) catch return error.BadExl3Shape;
+    if (dim > std.math.maxInt(c_int) or vocab > std.math.maxInt(c_int)) return error.BadExl3Shape;
     if (dim % block != 0 or vocab % block != 0) return error.BadExl3Shape;
     if (format.kFromPackedDim(@intCast(sh[3])) == null) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(b.w) != .uint16 or
+        mlx.mlx_array_dtype(b.suh) != .float16 or
+        mlx.mlx_array_dtype(b.svh) != .float16) return error.BadExl3Shape;
     if (mlx.mlx_array_size(b.suh) < dim or mlx.mlx_array_size(b.svh) < vocab) return error.BadExl3Shape;
+    try b.dec.requireTable();
     return .{ .dim = dim, .vocab = vocab };
 }
 
@@ -309,6 +307,7 @@ pub const Gather = struct {
         const geom = try validateBankShape(b);
         const dim = geom.dim;
         const vocab = geom.vocab;
+        if (ids.len > @as(usize, std.math.maxInt(c_int)) / 2) return error.BadExl3Shape;
         for (ids) |id| if (id >= vocab) return error.TokenOutOfRange;
         if (ids.len == 0) {
             var none = mlx.mlx_array_new();
@@ -389,7 +388,10 @@ pub const Gather = struct {
             _ = mlx.mlx_array_free(l);
         };
         var parts: std.ArrayList(Arr) = .empty;
-        defer parts.deinit(gpa);
+        defer {
+            for (parts.items) |p| _ = mlx.mlx_array_free(p);
+            parts.deinit(gpa);
+        }
         if (comptime @hasDecl(mlx, "engine")) {
             if (most_blocks > group_blocks and mlx.engine.isStream(s)) {
                 var whole = mlx.mlx_array_new();
@@ -447,13 +449,16 @@ pub const Gather = struct {
             );
             if (landed) |*whole| {
                 const part = try o.slice(try o.own(eo), 0, 0, ci(tn));
-                try landEngineSlice(whole, part, t0, tn, dim, s);
+                try landEngineSlice(whole, part, t0, tn, dim);
                 continue;
             }
             // Evaluated in its scope: the group's decode and transform go with it, and `tiles` is host data.
-            const part = try outer.own(eo);
-            if (!isEngineStream(s) or gi + 1 < n_groups) try mlx.check(mlx.mlx_array_eval(part));
-            try parts.append(gpa, part);
+            // `parts` owns each group's slice directly so `outer` never overflows even for huge vocabularies.
+            {
+                errdefer _ = mlx.mlx_array_free(eo);
+                if (!isEngineStream(s) or gi + 1 < n_groups) try mlx.check(mlx.mlx_array_eval(eo));
+                try parts.append(gpa, eo);
+            }
         }
         const all = if (landed) |l| l else if (parts.items.len == 1) parts.items[0] else try outer.concat(parts.items, 0);
         // One row's order is its own whatever its id: a decode step takes no permutation.
