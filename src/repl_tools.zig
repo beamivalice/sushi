@@ -1376,6 +1376,30 @@ fn looksBinary(bytes: []const u8) bool {
     return std.mem.indexOfScalar(u8, bytes[0..@min(bytes.len, 8192)], 0) != null;
 }
 
+/// Opens `sub_path` in `dir` as a regular file without blocking. A FIFO or device would hang
+/// `open(2)` on the REPL thread forever, and `openat` retries `EINTR`, so Ctrl-C could not break it;
+/// the open is non-blocking and does not follow symlinks, and the descriptor's own kind decides:
+/// anything but a regular file is closed and refused.
+fn openRegularFile(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !std.Io.File {
+    const fd = try std.posix.openat(dir.handle, sub_path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true }, 0);
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    errdefer file.close(io);
+    const st = try file.stat(io);
+    if (st.kind == .directory) return error.IsDir;
+    if (st.kind != .file) return error.NotRegularFile;
+    return file;
+}
+
+/// The message for a path the file tools cannot open: a folder, or something that is not a regular
+/// file, else the open error.
+fn openRefusal(a: std.mem.Allocator, path: []const u8, err: anyerror, folder_hint: []const u8) ![]u8 {
+    return switch (err) {
+        error.IsDir => std.fmt.allocPrint(a, "error: {s} is a folder; {s}", .{ path, folder_hint }),
+        error.NotRegularFile => std.fmt.allocPrint(a, "refused: {s} is not a regular file; the file tools read regular files only", .{path}),
+        else => std.fmt.allocPrint(a, "error: cannot open {s} ({t})", .{ path, err }),
+    };
+}
+
 fn readFile(ctx: Context, path: []const u8) !Output {
     const a = ctx.allocator;
     const real = switch (try confinePath(a, ctx.io, ctx.root, path)) {
@@ -1383,10 +1407,9 @@ fn readFile(ctx: Context, path: []const u8) !Output {
         .ok => |p| p,
     };
     defer a.free(real);
-    const file = std.Io.Dir.openFileAbsolute(ctx.io, real, .{}) catch |err| return textOut(a, "error: cannot open {s} ({t})", .{ path, err });
+    const file = openRegularFile(ctx.io, .cwd(), real) catch |err| return .{ .text = try openRefusal(a, path, err, "use list_dir") };
     defer file.close(ctx.io);
     const st = file.stat(ctx.io) catch |err| return textOut(a, "error: cannot stat {s} ({t})", .{ path, err });
-    if (st.kind == .directory) return textOut(a, "error: {s} is a folder; use list_dir", .{path});
     const want: usize = @intCast(@min(st.size, max_read_bytes));
     const buf = try a.alloc(u8, want);
     defer a.free(buf);
@@ -1488,7 +1511,11 @@ fn searchFiles(ctx: Context, pattern: []const u8, path: []const u8) !Output {
         }
         files += 1;
         if (files > max_search_files) break;
-        const data = entry.dir.readFileAlloc(ctx.io, entry.basename, a, .limited(max_search_file_bytes)) catch continue;
+        const file = openRegularFile(ctx.io, entry.dir, entry.basename) catch continue;
+        defer file.close(ctx.io);
+        var rbuf: [4096]u8 = undefined;
+        var fr = file.reader(ctx.io, &rbuf);
+        const data = fr.interface.allocRemaining(a, .limited(max_search_file_bytes)) catch continue;
         defer a.free(data);
         if (looksBinary(data)) continue;
         var lines = std.mem.splitScalar(u8, data, '\n');
@@ -1584,13 +1611,12 @@ fn replaceFileBytes(allocator: std.mem.Allocator, io: std.Io, real_target: []con
 /// or what is there is text, else the message for the model.
 fn blockedTextOverwrite(ctx: Context, path: []const u8, real: []const u8) !?[]u8 {
     const a = ctx.allocator;
-    var file = std.Io.Dir.openFileAbsolute(ctx.io, real, .{}) catch |err| switch (err) {
+    const file = openRegularFile(ctx.io, .cwd(), real) catch |err| switch (err) {
         error.FileNotFound => return null,
-        else => return try std.fmt.allocPrint(a, "error: cannot open {s} ({t})", .{ path, err }),
+        else => return try openRefusal(a, path, err, "give a file name inside it"),
     };
     defer file.close(ctx.io);
     const st = file.stat(ctx.io) catch |err| return try std.fmt.allocPrint(a, "error: cannot stat {s} ({t})", .{ path, err });
-    if (st.kind == .directory) return try std.fmt.allocPrint(a, "error: {s} is a folder; give a file name inside it", .{path});
     const sniff: usize = @intCast(@min(st.size, 8192));
     if (sniff == 0) return null;
     const buf = try a.alloc(u8, sniff);
@@ -1628,11 +1654,8 @@ fn editFileTool(ctx: Context, path: []const u8, old_string: []const u8, new_stri
             textOut(a, "{s}", .{msg}),
     };
     defer a.free(real);
-    var file = std.Io.Dir.openFileAbsolute(ctx.io, real, .{}) catch |err|
-        return textOut(a, "error: cannot open {s} ({t})", .{ path, err });
+    const file = openRegularFile(ctx.io, .cwd(), real) catch |err| return .{ .text = try openRefusal(a, path, err, "edit_file needs a text file") };
     defer file.close(ctx.io);
-    const st = file.stat(ctx.io) catch |err| return textOut(a, "error: cannot stat {s} ({t})", .{ path, err });
-    if (st.kind == .directory) return textOut(a, "error: {s} is a folder; edit_file needs a text file", .{path});
     var rbuf: [4096]u8 = undefined;
     var fr = file.reader(ctx.io, &rbuf);
     // Read to the end rather than to the size just stat'ed: a rewrite of a partial read would drop
@@ -1732,7 +1755,14 @@ pub fn loadUserImage(allocator: std.mem.Allocator, io: std.Io, root: []const u8,
         else if (std.mem.startsWith(u8, msg, "refused: ")) msg["refused: ".len..] else msg },
     };
     defer allocator.free(real);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, real, allocator, .limited(max_image_bytes)) catch |err| switch (err) {
+    const file = openRegularFile(io, .cwd(), real) catch |err| switch (err) {
+        error.IsDir, error.NotRegularFile => return .{ .refused = "not a regular file" },
+        else => return .{ .refused = "cannot read it" },
+    };
+    defer file.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var fr = file.reader(io, &rbuf);
+    const bytes = fr.interface.allocRemaining(allocator, .limited(max_image_bytes)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return .{ .refused = std.fmt.comptimePrint("the image is larger than {d} MB", .{max_image_bytes / (1024 * 1024)}) },
         else => return .{ .refused = "cannot read it" },
@@ -1759,7 +1789,11 @@ fn viewImage(ctx: Context, src: []const u8) !Output {
         .ok => |p| p,
     };
     defer a.free(real);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(ctx.io, real, a, .limited(max_image_bytes)) catch |err| switch (err) {
+    const file = openRegularFile(ctx.io, .cwd(), real) catch |err| return .{ .text = try openRefusal(a, src, err, "view_image needs an image file") };
+    defer file.close(ctx.io);
+    var rbuf: [4096]u8 = undefined;
+    var fr = file.reader(ctx.io, &rbuf);
+    const bytes = fr.interface.allocRemaining(a, .limited(max_image_bytes)) catch |err| switch (err) {
         error.StreamTooLong => return textOut(a, "error: {s} is larger than {d} MB", .{ src, max_image_bytes / (1024 * 1024) }),
         error.OutOfMemory => return error.OutOfMemory,
         else => return textOut(a, "error: cannot read {s} ({t})", .{ src, err }),
@@ -2033,6 +2067,47 @@ test "repl tools: file tools read, list and grep inside the folder only" {
     defer refused.deinit(allocator);
     try testing.expect(refused.image == null);
     try expectStartsWith("error: this model cannot see images", refused.text);
+}
+
+test "repl tools: a FIFO in the folder is refused at once, never opened" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "hello world\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const fifo = try std.fs.path.join(allocator, &.{ root, "pipe" });
+    defer allocator.free(fifo);
+    var fifo_z: [std.fs.max_path_bytes]u8 = undefined;
+    try testing.expect(fifo.len < fifo_z.len);
+    @memcpy(fifo_z[0..fifo.len], fifo);
+    fifo_z[fifo.len] = 0;
+    try testing.expectEqual(@as(c_int, 0), c.mkfifo(@ptrCast(&fifo_z), 0o600));
+    const ctx: Context = .{ .allocator = allocator, .io = io, .root = root, .vision = true, .writable = true };
+
+    // A blocking open(2) on the FIFO would hang the REPL thread forever, so each tool answers at once.
+    for ([_][2][]const u8{
+        .{ "read_file", "{\"path\":\"pipe\"}" },
+        .{ "write_file", "{\"path\":\"pipe\",\"content\":\"x\\n\"}" },
+        .{ "edit_file", "{\"path\":\"pipe\",\"old_string\":\"a\",\"new_string\":\"b\"}" },
+        .{ "view_image", "{\"path_or_url\":\"pipe\"}" },
+    }) |case| {
+        const text = try runForTest(ctx, case[0], case[1]);
+        defer allocator.free(text);
+        try expectContains("not a regular file", text, true);
+    }
+    // The `/image` command opens the same way, and answers at once too.
+    const loaded = try loadUserImage(allocator, io, root, "", "pipe");
+    try testing.expectEqualStrings("not a regular file", loaded.refused);
+    // search_files walks past the FIFO instead of opening it, and still reads the text file.
+    const found = try runForTest(ctx, "search_files", "{\"pattern\":\"hello\"}");
+    defer allocator.free(found);
+    try expectContains("notes.txt:1: hello world", found, true);
+    try expectContains("pipe", found, false);
 }
 
 test "repl tools: a path outside the folder tells the model the user can move it with /cd" {
