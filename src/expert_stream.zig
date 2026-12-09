@@ -1052,6 +1052,10 @@ pub const Engine = struct {
         layer.stats.union_members += distinct;
         layer.stats.hits += distinct;
         layer.stats.groups += 1;
+        // Mirror `prepareHost`'s pending-reader drain: callers only confirm a spec hit after waiting on
+        // this layer's router ids, so any deferred reader leases from an earlier missed layer are retired
+        // instead of lingering in `.leased` across a streak of hits and blocking `Prefetcher.fillJob`.
+        self.drainPendingReaders();
         return true;
     }
 
@@ -1399,6 +1403,11 @@ pub const Engine = struct {
         const count: usize = gl.groups.count;
         if (layer.slabs.len != n or self.grouped_union.len != n) return null;
         for (layer.slabs) |op| {
+            const slab = op.slab orelse return null;
+            const st = slab.stateOf();
+            if (st != .free and st != .reclaimable) return null;
+        }
+        for (self.grouped_union) |op| {
             const slab = op.slab orelse return null;
             const st = slab.stateOf();
             if (st != .free and st != .reclaimable) return null;
@@ -1933,6 +1942,7 @@ pub const Engine = struct {
     /// Installs or clears an optional visit-to-physical-layer schedule. Quiesces in-flight prefetch jobs first
     /// and allocates per-visit speculative pick storage only when `visit_layers != null`.
     pub fn setVisitSchedule(self: *Engine, visit_layers: ?[]const u16) !void {
+        if (self.async_task != null) return error.AsyncLoadActive;
         self.prefetchQuiesce();
         if (visit_layers) |vl| {
             if (vl.len > std.math.maxInt(u16) + 1) return error.InvalidVisitSchedule;
@@ -7162,7 +7172,28 @@ test "expert stream: tryConfirmSpecHit and prepareGrouped zero-miss route skip f
     }
     try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
 
-    // 5. Borrowed layer returns false from tryConfirmSpecHit.
+    // 5. Confirmed spec hit drains deferred reader leases left by an earlier miss (so slabs return to
+    //    reclaimable and Prefetcher/tryBeginFill is never blocked by stale `.leased` leases) with 0 allocs.
+    {
+        var missed = try eng.prepareHost(1, &.{ 0, 2 });
+        missed.deinit();
+        try t.expect(eng.pendingReaders() > 0);
+        try t.expect(layer.slabs[0].slab.?.stateOf() == .leased);
+        var map02 = [_]i32{ -1, -1, -1, -1 };
+        map02[0] = @intCast(gl.slot_base[0] + @as(u32, @intCast(gl.caches[0].expert_to_slot[0])));
+        map02[2] = @intCast(gl.slot_base[1] + @as(u32, @intCast(gl.caches[1].expert_to_slot[0])));
+        const allocs_pre = failing.alloc_index;
+        failing.fail_index = failing.alloc_index;
+        const ok = eng.tryConfirmSpecHit(1, &.{ 0, 2 }, &map02);
+        failing.fail_index = std.math.maxInt(usize);
+        try t.expect(ok);
+        try t.expectEqual(allocs_pre, failing.alloc_index);
+        try t.expectEqual(@as(usize, 0), eng.pendingReaders());
+        try t.expect(layer.slabs[0].slab.?.stateOf() != .leased);
+        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    }
+
+    // 6. Borrowed layer returns false from tryConfirmSpecHit.
     _ = try eng.borrowLayer(1);
     try t.expect(!eng.tryConfirmSpecHit(1, &.{ 1, 3 }, &map));
 }
@@ -7247,6 +7278,38 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
     }
     try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
 
+    // Leased or filling slab in grouped_union also causes beginDecodeOverlap to return null cleanly
+    // (allowing applyScored to fall back to prepareHost on layer.slabs) instead of failing with SlabLeased.
+    {
+        const uslab = eng.grouped_union[0].slab.?;
+        _ = try uslab.tryBeginFill();
+        _ = try uslab.publish();
+        const lease = try uslab.lease();
+        defer {
+            uslab.release(lease) catch {};
+            uslab.retire() catch {};
+        }
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
+        // Non-overflowing prepareHost fallback on layer.slabs still succeeds while grouped_union is leased.
+        var fb = try eng.prepareHost(1, &.{ 0, 2 });
+        fb.deinit();
+        eng.drainPendingReaders();
+    }
+    {
+        // Re-warm {0, 3} so {0, 2} is a partial hit+miss again before testing grouped_union `.filling`.
+        var p = try eng.prepareHost(1, &.{ 0, 3 });
+        p.deinit();
+        eng.drainPendingReaders();
+        const uslab = eng.grouped_union[0].slab.?;
+        _ = try uslab.tryBeginFill();
+        defer {
+            _ = uslab.publish() catch {};
+            uslab.retire() catch {};
+        }
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
+    }
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
     // Abort before finishDecodeOverlap: joins background task, clears all fill_marks, and restores GroupCache.
     var snap0 = try CacheSnapshot.take(t.allocator, &gl.caches[0]);
     defer snap0.deinit(t.allocator);
@@ -7261,4 +7324,14 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
     for (eng.grouped_union) |op| try t.expect(op.slab.?.stateOf() != .filling);
     for (layer.slabs) |op| try t.expect(op.slab.?.stateOf() != .filling);
     try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // setVisitSchedule must refuse concurrent mutation while an async bulk load/warm task is active.
+    var dummy_task: AsyncTask = undefined;
+    dummy_task.kind = .warm_cache;
+    eng.async_task = &dummy_task;
+    defer eng.async_task = null;
+    try t.expectError(error.AsyncLoadActive, eng.setVisitSchedule(&.{ 0, 1 }));
+    eng.async_task = null;
+    try eng.setVisitSchedule(&.{ 0, 1 });
+    try eng.setVisitSchedule(null);
 }

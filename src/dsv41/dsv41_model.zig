@@ -4010,7 +4010,11 @@ const AnchorPin = struct {
     }
 };
 
-fn canNextSpecSolo(m: *const Model, p: *const Pass, li: usize) bool {
+pub fn activeLoopCoreEnd(m: *const Model) usize {
+    return if (m.loop) |lp| (if (lp.depth > 1 or lp.meta.control) lp.meta.core_end else 0) else 0;
+}
+
+pub fn canNextSpecSolo(m: *const Model, p: *const Pass, li: usize) bool {
     const nxt = li + 1;
     if (nxt >= m.cfg.layers) return false;
     if (m.loop) |lp| {
@@ -4355,7 +4359,7 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
     // `asyncEval` to coalesce `hcExpand` into the next layer's Attention CB.
     const on_engine = mlx.engine.isStream(m.s);
     const streamed = moe_mod.streamsExperts(&m.experts) and !tp.on();
-    const core_end: usize = if (m.loop) |lp| lp.meta.core_end else 0;
+    const core_end = activeLoopCoreEnd(m);
     if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else (li & 3) != 3) and on_engine and moe_mod.residentLayer(mctx, li) and new_unres == null) {
         return .{ .unres = null, .committed = false };
     }

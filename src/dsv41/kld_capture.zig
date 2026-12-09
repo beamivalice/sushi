@@ -510,6 +510,8 @@ const Folder = struct {
     work: std.Io.Condition = .init,
     idle: std.Io.Condition = .init,
     queue: [2]?Job = .{ null, null },
+    head: u1 = 0,
+    count: u8 = 0,
     busy: bool = false,
     stopping: bool = false,
     failure: ?anyerror = null,
@@ -531,20 +533,23 @@ const Folder = struct {
             self.a.free(job.entries);
             slot.* = null;
         };
+        self.head = 0;
+        self.count = 0;
     }
 
     /// Takes the job's entries; waits while both slots are taken.
     fn submit(self: *Folder, job: Job) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        while (self.failure == null and self.queue[0] != null and self.queue[1] != null) self.idle.waitUncancelable(self.io, &self.mu);
+        while (self.failure == null and self.count == self.queue.len) self.idle.waitUncancelable(self.io, &self.mu);
         if (self.failure) |e| {
             for (job.entries) |*x| @constCast(x).deinit(self.a);
             self.a.free(job.entries);
             return e;
         }
-        const slot: usize = if (self.queue[0] == null) 0 else 1;
+        const slot: usize = (@as(usize, self.head) + self.count) & 1;
         self.queue[slot] = job;
+        self.count += 1;
         self.work.signal(self.io);
     }
 
@@ -552,19 +557,19 @@ const Folder = struct {
     fn drain(self: *Folder) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        while (self.failure == null and (self.busy or self.queue[0] != null or self.queue[1] != null)) self.idle.waitUncancelable(self.io, &self.mu);
+        while (self.failure == null and (self.busy or self.count != 0)) self.idle.waitUncancelable(self.io, &self.mu);
         if (self.failure) |e| return e;
     }
 
     fn loop(self: *Folder) void {
         while (true) {
             self.mu.lockUncancelable(self.io);
-            while (!self.stopping and self.queue[0] == null and self.queue[1] == null) self.work.waitUncancelable(self.io, &self.mu);
+            while (!self.stopping and self.count == 0) self.work.waitUncancelable(self.io, &self.mu);
             if (self.stopping) {
                 self.mu.unlock(self.io);
                 return;
             }
-            const slot: usize = if (self.queue[0] != null) 0 else 1;
+            const slot: usize = self.head;
             const job = self.queue[slot].?;
             self.busy = true;
             self.mu.unlock(self.io);
@@ -573,6 +578,8 @@ const Folder = struct {
             self.a.free(job.entries);
             self.mu.lockUncancelable(self.io);
             self.queue[slot] = null;
+            self.head ^= 1;
+            self.count -= 1;
             self.busy = false;
             if (result) |_| {} else |err| self.failure = err;
             self.idle.broadcast(self.io);
@@ -2565,4 +2572,42 @@ test "SumsFile and foldJob: a corrupt sums file is refused, never a panic" {
         a.free(entries);
     }
     try testing.expectError(error.Dsv41SumsCorrupt, foldJob(a, root, .{ .layer = 0, .from = 1, .to = 2, .entries = entries }));
+}
+
+test "kld_capture Folder: executes chained same-layer jobs in strict FIFO order without slot-0 starvation" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    var folder: Folder = .{ .a = a, .io = io, .dir = root };
+    try folder.start();
+    defer folder.stop();
+
+    // Submit 8 chained jobs on layer 0 (0->1, 1->2, ..., 7->8) without draining between submits.
+    // Under slot-0-first priority, job 3 can preempt job 2 (queued in slot 1) and fail with FileNotFound.
+    for (0..8) |step| {
+        const entries = try a.alloc(Entry, 1);
+        errdefer a.free(entries);
+        entries[0] = .{
+            .name = try a.dupe(u8, "w"),
+            .shape = try a.alloc(usize, 1),
+            .data = try a.alloc(f32, 1),
+            .rows = 1,
+        };
+        entries[0].shape[0] = 1;
+        entries[0].data[0] = @floatFromInt(step + 1);
+        try folder.submit(.{ .layer = 0, .from = step, .to = step + 1, .entries = entries });
+    }
+    try folder.drain();
+
+    var final_file = try SumsFile.open(a, io, root, "trunk-00.000008.safetensors", .{});
+    defer final_file.deinit(a);
+    const bytes = (try final_file.tensor("w")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 4), bytes.len);
+    const got: f32 = @bitCast(bytes[0..4].*);
+    // 1 + 2 + ... + 8 = 36.
+    try testing.expectApproxEqAbs(@as(f32, 36.0), got, 1e-6);
 }

@@ -1458,6 +1458,43 @@ pub fn Runtime(comptime Traits: type) type {
         /// narrow template snapping), verifies all slots in one joined forward, evaluates all verifying
         /// verdicts in one batched `mlx_eval`, cuts back verifying slots, commits & publishes accepted
         /// blocks, and returns `[1, 1, vocab]` logits for remaining plain slots in compacted `batch.*`.
+        fn observeZeroVerifyPlain(
+            gs: *group_policy.GroupSchedState,
+            n: usize,
+            verify_ms: f64,
+            draft_ms: f64,
+            verify_fill_ms: ?f64,
+            any_forced: bool,
+            all_copy: bool,
+            copy_only_gate: bool,
+            moved: bool,
+        ) void {
+            if (!any_forced or copy_only_gate) {
+                const lookup_plain = all_copy and !copy_only_gate;
+                const round_draft_opt: ?f64 = if (all_copy or copy_only_gate) null else draft_ms;
+                if (comptime Traits.deferred_tick_obs) {
+                    // Every slot is plain: defer through `pending_tick_obs` so the observation lands after
+                    // `decode_tick` samples and emits the rows.
+                    gs.pending_tick_obs = .{ .plain = .{
+                        .n = n,
+                        .round_draft_ms = round_draft_opt,
+                        .fill_ms = verify_fill_ms,
+                        .lookup_plain = lookup_plain,
+                        .epoch_moved = moved,
+                    } };
+                } else if (lookup_plain) {
+                    gs.observePlainLookupWithFill(n, verify_ms, verify_fill_ms, moved);
+                } else {
+                    gs.observePlainWithFill(n, verify_ms, verify_fill_ms, round_draft_opt, moved);
+                }
+            } else {
+                // Forced diagnostic tick (`any_forced and !copy_only_gate`): never pollute `plain_ms[n]`
+                // (whose deferred total would include unsubtracted `draft_ms`), `EpisodeGate`, or gain streaks.
+                gs.plain_gain_probed = false;
+                gs.predraft_probed = false;
+            }
+        }
+
         pub fn groupForward(
             sch: *Scheduler,
             allocator: std.mem.Allocator,
@@ -1774,24 +1811,8 @@ pub fn Runtime(comptime Traits: type) type {
                 const out = try allocator.alloc(mlx.mlx_array, n);
                 if (comptime !builtin.is_test) {
                     const verify_ms: f64 = @as(f64, @floatFromInt(verify_ns)) / 1e6;
-                    const lookup_plain = all_copy and !copy_only_gate;
-                    const round_draft_opt: ?f64 = if (!any_forced and !copy_only_gate) draft_ms else null;
                     const moved = epoch_moved or anyEpochMoved(batch.*);
-                    if (comptime Traits.deferred_tick_obs) {
-                        // Every slot is plain: defer through `pending_tick_obs` so the observation lands after
-                        // `decode_tick` samples and emits the rows.
-                        gs.pending_tick_obs = .{ .plain = .{
-                            .n = n,
-                            .round_draft_ms = round_draft_opt,
-                            .fill_ms = verify_fill_ms,
-                            .lookup_plain = lookup_plain,
-                            .epoch_moved = moved,
-                        } };
-                    } else if (lookup_plain) {
-                        gs.observePlainLookupWithFill(n, verify_ms, verify_fill_ms, moved);
-                    } else {
-                        gs.observePlainWithFill(n, verify_ms, verify_fill_ms, round_draft_opt, moved);
-                    }
+                    observeZeroVerifyPlain(gs, n, verify_ms, draft_ms, verify_fill_ms, any_forced, all_copy, copy_only_gate, moved);
                 }
                 for (batch.*, ctxs, reqs[0..n], 0..) |slot, ctx, req, i| {
                     ctx.cache.step = Traits.requestPos(req).?;
@@ -2675,4 +2696,62 @@ test "group_sched: streamed pre-draft gated slots classify as .gain (not .inelig
     try testing.expectEqual(@as(u64, 2), s_a.legacy_gen.?.drafter_stats.group_plain_gain);
     try testing.expectEqual(@as(u64, 0), s_a.legacy_gen.?.drafter_stats.group_plain_inelig);
     try testing.expectEqual(@as(u64, 1), s_b.legacy_gen.?.drafter_stats.group_plain_inelig);
+}
+
+test "group_sched: forced zero-verify tick skips plain_ms/gate observation and clears probe flags" {
+    const DeferredTraits = struct {
+        pub const deferred_tick_obs = true;
+    };
+    const ImmediateTraits = struct {
+        pub const deferred_tick_obs = false;
+    };
+    const DeferredRt = Runtime(DeferredTraits);
+    const ImmediateRt = Runtime(ImmediateTraits);
+
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(group_policy.CostPolicy.default, false);
+    gs.cost.observePlain(2, 50.0);
+    gs.plain_gain_streak = 3;
+    gs.predraft_skip_streak = 4;
+    gs.plain_gain_probed = true;
+    gs.predraft_probed = true;
+
+    // 1. Forced diagnostic tick (`any_forced=true, copy_only_gate=false`) on deferred runtime must NOT
+    //    arm `pending_tick_obs` (which would feed unsubtracted `draft_ms` into `plain_ms[2]`), must keep
+    //    `plain_gain_streak` / `predraft_skip_streak`, and must clear stale probe flags.
+    DeferredRt.observeZeroVerifyPlain(&gs, 2, 60.0, 12.0, 1.0, true, false, false, false);
+    try testing.expect(gs.pending_tick_obs == null);
+    try testing.expectApproxEqAbs(@as(f64, 50.0), gs.cost.plain_ms[2], 1e-9);
+    try testing.expectEqual(@as(u32, 3), gs.plain_gain_streak);
+    try testing.expectEqual(@as(u32, 4), gs.predraft_skip_streak);
+    try testing.expect(!gs.plain_gain_probed);
+    try testing.expect(!gs.predraft_probed);
+
+    // 2. Same guard on immediate runtime: `plain_ms[2]` and gate remain untouched.
+    gs.plain_gain_probed = true;
+    gs.predraft_probed = true;
+    ImmediateRt.observeZeroVerifyPlain(&gs, 2, 120.0, 12.0, 1.0, true, false, false, false);
+    try testing.expectApproxEqAbs(@as(f64, 50.0), gs.cost.plain_ms[2], 1e-9);
+    try testing.expectEqual(@as(u32, 3), gs.plain_gain_streak);
+    try testing.expect(!gs.plain_gain_probed);
+    try testing.expect(!gs.predraft_probed);
+
+    // 3. Normal non-forced tick still arms deferred observation with `round_draft_ms = draft_ms` (and null for all_copy).
+    DeferredRt.observeZeroVerifyPlain(&gs, 2, 60.0, 7.5, 1.0, false, false, false, false);
+    switch (gs.pending_tick_obs orelse return error.TestUnexpectedResult) {
+        .plain => |p| {
+            try testing.expectEqual(@as(usize, 2), p.n);
+            try testing.expectEqual(@as(?f64, 7.5), p.round_draft_ms);
+            try testing.expect(!p.lookup_plain);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    DeferredRt.observeZeroVerifyPlain(&gs, 2, 60.0, 7.5, 1.0, false, true, false, false);
+    switch (gs.pending_tick_obs orelse return error.TestUnexpectedResult) {
+        .plain => |p| {
+            try testing.expectEqual(@as(?f64, null), p.round_draft_ms);
+            try testing.expect(p.lookup_plain);
+        },
+        else => return error.TestUnexpectedResult,
+    }
 }

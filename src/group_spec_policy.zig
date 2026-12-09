@@ -645,6 +645,8 @@ pub const GroupCost = struct {
     plain_ms: [max_rows + 1]f64 = @splat(0),
     /// Learned steady plain-tick SSD fill latency per concurrency `n` (streamed loads only).
     plain_fill_ms: [max_rows + 1]f64 = @splat(0),
+    /// Bit `n` is set once `plain_fill_ms[n]` has observed a finite fill measurement (including `0.0` on warm cache hits).
+    plain_fill_seen: u64 = 0,
     /// Learned fixed latency step when `n <= cliff_rows < total_rows` (`0` when `cliff_rows == 0`).
     cliff_ms: f64 = 0,
     /// Learned marginal slope in the wide regime `total_rows > cliff_rows`.
@@ -735,6 +737,16 @@ pub const GroupCost = struct {
         return @min(sample, anchor * @max(self.outlier_cap_mult, 1.0));
     }
 
+    fn plainFillSeen(self: *const GroupCost, n: usize) bool {
+        comptime std.debug.assert(max_rows < 64);
+        return n > 0 and n <= max_rows and (self.plain_fill_seen & (@as(u64, 1) << @intCast(n))) != 0;
+    }
+
+    fn markPlainFillSeen(self: *GroupCost, n: usize) void {
+        comptime std.debug.assert(max_rows < 64);
+        if (n > 0 and n <= max_rows) self.plain_fill_seen |= @as(u64, 1) << @intCast(n);
+    }
+
     /// Strips transient or wide-row non-linear SSD `fill_ms` spikes above the learned steady per-row fill rate
     /// (with bounded additive slack instead of a `1.5x` wide-row multiplier blowup, and rolling-median filtering
     /// so `rows=8` SSD thrash never drags `fill_row_ms` upward; preserving 100% of sustained steady fill on
@@ -749,7 +761,7 @@ pub const GroupCost = struct {
             const expected_fill = self.fill_row_ms * rows_f;
             const slack = @max(0.5, @min(expected_fill * 0.15, 1.0));
             break :blk @max(0.0, f_ms - (expected_fill + slack));
-        } else if (n > 0 and n <= max_rows and self.plain_fill_ms[n] > 0.0) blk: {
+        } else if (self.plainFillSeen(n)) blk: {
             const n_f: f64 = @floatFromInt(n);
             const expected_fill = self.plain_fill_ms[n] * (rows_f / n_f);
             const slack = @max(0.5, @min(expected_fill * 0.15, 1.0));
@@ -758,7 +770,7 @@ pub const GroupCost = struct {
         const med_f = pushWindowOrderStat(&self.fill_recent, &self.fill_recent_len, &self.fill_recent_idx, f_per_row, true);
         self.fill_samples +|= 1;
         if (self.fill_samples == 1) {
-            self.fill_row_ms = if (n > 0 and n <= max_rows and self.plain_fill_ms[n] > 0.0)
+            self.fill_row_ms = if (self.plainFillSeen(n))
                 @min(med_f, @max(self.plain_fill_ms[n] / @as(f64, @floatFromInt(n)), 0.25))
             else
                 med_f;
@@ -797,7 +809,8 @@ pub const GroupCost = struct {
         self.plain_ms[n] = if (self.plain_ms[n] > 0) 0.8 * self.plain_ms[n] + 0.2 * ms else ms;
         if (self.robustOutlierOn()) {
             if (fill_ms) |f_ms| if (std.math.isFinite(f_ms) and f_ms >= 0.0) {
-                self.plain_fill_ms[n] = if (self.plain_fill_ms[n] > 0) 0.8 * self.plain_fill_ms[n] + 0.2 * f_ms else f_ms;
+                self.plain_fill_ms[n] = if (self.plainFillSeen(n)) 0.8 * self.plain_fill_ms[n] + 0.2 * f_ms else f_ms;
+                self.markPlainFillSeen(n);
             };
             // Clear stale pre-plain verify windows so the first verify probe after a plain stretch
             // immediately reflects live post-warmup latency (still protected upward by winsorization).
@@ -3933,4 +3946,26 @@ test "group spec policy: Wave-4B streamed pre-draft batch/slot gating, draft_ms 
     try t.expectEqual(@as(f64, 0.0), expectedAllocationRateWithDraft(&gs.cost, 3, &.{ 2, 2 }, &.{ &p65, &p65, &p65 }, 5.4));
     try t.expect(!allocationBeatsPlainWithDraft(&gs.cost, 3, &.{ 2, 2 }, &.{ &p65, &p65, &p65 }, 5.4));
     try t.expect(!allocationBeatsPlainWithDraft(&gs.cost, 3, &.{ 2, 2, 2 }, &.{ &p65, &p65 }, std.math.nan(f64)));
+}
+
+test "group_spec_policy: warm-cache zero plain_fill_ms is tracked for round-1 excess fill stripping and EMA smoothing" {
+    const t = std.testing;
+    const policy: CostPolicy = .{
+        .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .plain_row_drift = 0.08, .outlier_cap_mult = 2.0 },
+    };
+
+    // 1. Warm streamed cache observes plain fill_ms == 0.0: a round-1 verify cold-miss spike (120 ms)
+    //    must be stripped against the 0.0 baseline instead of poisoning fill_row_ms to 20.0.
+    var warm = GroupCost.forLoad(policy, false);
+    warm.observePlainWithFill(3, 60.0, 0.0);
+    try t.expect(warm.plainFillSeen(3));
+    warm.observeVerifyWithFill(3, 6, 60.0 + 3.0 * 10.0 + 120.0, 1.0, 5.0, 120.0);
+    try t.expect(warm.fill_row_ms <= 0.25 + 1e-9);
+    try t.expect(warm.row_ms < 12.0);
+
+    // 2. Subsequent single plain SSD spike after warm 0.0 plain ticks must smooth with 0.2 EMA weight
+    //    rather than overwriting plain_fill_ms[3] at 100%.
+    warm.observePlainWithFill(3, 70.0, 10.0);
+    try t.expectApproxEqAbs(@as(f64, 2.0), warm.plain_fill_ms[3], 1e-9);
 }
