@@ -116,10 +116,10 @@ var changes: std.atomic.Value(u64) = .init(0);
 
 fn readsOnly(comptime name: []const u8) bool {
     const readings = [_][]const u8{
-        "mlx_get_active_memory",       "mlx_get_cache_memory",     "mlx_get_peak_memory",        "mlx_get_external_memory",
-        "mlx_get_transient_peak",      "mlx_metal_is_available",   "mlx_version",                "mlx_string_data",
-        "mlx_get_default_device",      "mlx_device_info_get",      "mlx_device_info_get_size",   "mlx_device_info_get_string",
-        "mlx_device_info_free",        "mlx_device_free",          "mlx_metal_command_buffer_count",
+        "mlx_get_active_memory",  "mlx_get_cache_memory",   "mlx_get_peak_memory",            "mlx_get_external_memory",
+        "mlx_get_transient_peak", "mlx_metal_is_available", "mlx_version",                    "mlx_string_data",
+        "mlx_get_default_device", "mlx_device_info_get",    "mlx_device_info_get_size",       "mlx_device_info_get_string",
+        "mlx_device_info_free",   "mlx_device_free",        "mlx_metal_command_buffer_count",
     };
     for (readings) |r| if (std.mem.eql(u8, r, name)) return true;
     return false;
@@ -1805,11 +1805,23 @@ pub fn sweepSites(gpa: std.mem.Allocator, rec: *FaultSites, ctx: anytype, compti
     std.debug.assert(rec.from == .leaf);
     var counts: [2]std.AutoArrayHashMapUnmanaged(u64, u64) = .{ .empty, .empty };
     defer for (&counts) |*c| c.deinit(gpa);
-    for (&counts) |*count| {
+    const Pass = struct {
+        // One non-inlined call site across both passes so ReleaseFast unrolling/inlining cannot give pass 0 and pass 1
+        // distinct caller return addresses.
+        noinline fn one(r: *FaultSites, list: *std.ArrayList(u64), gpa_: std.mem.Allocator, c: @TypeOf(ctx)) anyerror!void {
+            r.* = .{ .list = list, .gpa = gpa_, .frames = r.frames, .lasts = r.lasts };
+            defer std.mem.doNotOptimizeAway(r.frames);
+            return @call(.never_inline, run, .{c});
+        }
+    };
+    var pass: usize = 0;
+    var passes: usize = counts.len;
+    std.mem.doNotOptimizeAway(&passes);
+    while (pass < passes) : (pass += 1) {
+        const count = &counts[pass];
         var list: std.ArrayList(u64) = .empty;
         defer list.deinit(gpa);
-        rec.* = .{ .list = &list, .gpa = gpa, .frames = rec.frames, .lasts = rec.lasts };
-        const r = run(ctx);
+        const r = Pass.one(rec, &list, gpa, ctx);
         const failed = rec.failed;
         rec.* = .{ .frames = rec.frames, .lasts = rec.lasts };
         try r;
@@ -1882,9 +1894,10 @@ test "a fault armed at a site fails that site's n-th call, whatever calls come b
         var extra: bool = false;
         var vary: bool = false;
         var runs: usize = 0;
-        fn at(r: *FaultSites) void {
+        noinline fn at(r: *FaultSites) void {
             run_calls += 1;
             if (r.take() == .fail) failed_at = run_calls;
+            std.mem.doNotOptimizeAway(run_calls);
         }
         noinline fn viaOne(r: *FaultSites) void {
             at(r);
@@ -1895,7 +1908,7 @@ test "a fault armed at a site fails that site's n-th call, whatever calls come b
             at(r);
             std.mem.doNotOptimizeAway(r.frames *% 3);
         }
-        fn run(r: *FaultSites) anyerror!void {
+        noinline fn run(r: *FaultSites) anyerror!void {
             run_calls = 0;
             // A run may make a call another did not: the site's n-th call is still the one armed.
             if (extra) viaTwo(r);
@@ -1905,6 +1918,7 @@ test "a fault armed at a site fails that site's n-th call, whatever calls come b
             std.mem.doNotOptimizeAway(&n);
             var i: usize = 0;
             while (i < n) : (i += 1) step(r, i);
+            std.mem.doNotOptimizeAway(run_calls);
         }
         noinline fn step(r: *FaultSites, i: usize) void {
             viaOne(r);
@@ -2583,7 +2597,6 @@ test "a DECODE-time MLX failure is attributed to the decoding request, not the n
     try checkErrorDecode();
     try t.expect(!errorPending());
 }
-
 
 test "a failure caught as MlxError settles the latch, so the next request's first checkpoint is clean" {
     const t = std.testing;

@@ -43,6 +43,10 @@ const LoadedModel = model_registry_mod.LoadedModel;
 pub const PrefillStep = enum { more, done };
 pub const Phase = enum { restore, encode, plan, chunks };
 
+/// TEST-ONLY: when true, `phases` records `mlx.engine.fault.sites` only inside `.restore`,
+/// excluding post-restore `sp.plan` (`KVCache.growToReservation`) and `sp.chunk` allocations.
+pub var record_restore_only_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+
 /// Where a hot-cache lookup restores an arch whose state is not the slot's SSM entries.
 pub const RestoreTarget = struct {
     rec: prefix_cache_mod.Recurrent,
@@ -778,6 +782,12 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             // In every earlier phase no chunks have run yet: abort before evicting cache, donating checkouts, or encoding media.
             if (shouldAbortEarlyOnCancel(sp.phase, slot.cancelled.load(.acquire))) return error.Cancelled;
             if (sp.phase == .restore) {
+                if (comptime builtin.is_test) if (record_restore_only_for_test) {
+                    mlx.engine.fault.sites.paused = false;
+                };
+                defer if (comptime builtin.is_test) if (record_restore_only_for_test) {
+                    mlx.engine.fault.sites.paused = true;
+                };
                 if (try sp.restore(host, slot) == .more) return .more;
                 const has_media = if (slot.deferred_media) |d| blk: {
                     if (host.hooks.skipped_media_all(d, sp.vision_consumed)) |skipped_rows| {

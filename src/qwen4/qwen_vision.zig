@@ -1942,8 +1942,17 @@ test "qwen vision: an encode on the engine, image or video, refused at a checked
         t: *QwenVision,
         p: mlx.mlx_array,
         gt: u32,
-        fn run(h: *const @This()) !mlx.mlx_array {
-            return if (h.gt > 1) h.t.forwardVideo(h.p, h.gt, 4, 4) else h.t.forward(h.p, 4, 4);
+        noinline fn run(h: *const @This()) !mlx.mlx_array {
+            const out = if (h.gt > 1) h.t.forwardVideo(h.p, h.gt, 4, 4) else h.t.forward(h.p, 4, 4);
+            std.mem.doNotOptimizeAway(h.gt);
+            return out;
+        }
+        // One non-inlined entry shared by both `sweepSites` recording and `armAt` replay so shallow
+        // pool asks inside `forward` hash the exact same 4-frame leaf stack under ReleaseFast.
+        noinline fn invoke(h: @This()) !mlx.mlx_array {
+            const out = h.run();
+            std.mem.doNotOptimizeAway(h.p.ctx);
+            return out;
         }
         fn inUse() u64 {
             mlx.engine.close();
@@ -1990,7 +1999,7 @@ test "qwen vision: an encode on the engine, image or video, refused at a checked
             const G = struct {
                 // The encode alone, as the sweep arms it.
                 fn go(hh: H) anyerror!void {
-                    _ = mlx.mlx_array_free(try hh.run());
+                    _ = mlx.mlx_array_free(try hh.invoke());
                 }
             };
             var points: std.ArrayList(mlx.FaultSites.SitePoint) = .empty;
@@ -2017,7 +2026,7 @@ test "qwen vision: an encode on the engine, image or video, refused at a checked
                 const base = H.inUse();
                 const doubles = core.double_releases;
                 if (pool) mlx.engine.fault.armAt(pt) else mlx.fault.arm(pt.n);
-                const r = h.run();
+                const r = h.invoke();
                 const fired = if (pool) !mlx.engine.fault.armed() else mlx.fault.didFire();
                 mlx.fault.disarm();
                 mlx.engine.fault.disarm();

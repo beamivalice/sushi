@@ -1439,16 +1439,32 @@ test "core: fault.armEvery refuses every ask until disarmed and stays mutually e
             out.len += 1;
             std.mem.doNotOptimizeAway(tag *% 37 +% 5);
         }
+        noinline fn viaOtherTail(out: *Outcome, tag: usize) void {
+            // Distinct tail site so viaTarget is the sole n == 2 site in Debug as well as ReleaseFast.
+            out.hits[out.len] = core.test_hooks.faultHit();
+            out.len += 1;
+            std.mem.doNotOptimizeAway(tag *% 53 +% 17);
+        }
         noinline fn step(out: *Outcome, idx: usize) void {
             viaTarget(out, idx);
             std.mem.doNotOptimizeAway(idx +% 1);
         }
-        fn run(out: *Outcome) anyerror!void {
+        noinline fn run(out: *Outcome) anyerror!void {
             out.* = .{};
             viaOther(out, 0);
+            // Hide the trip count so ReleaseFast cannot unroll `step` into two distinct call sites.
+            var n: usize = 2;
+            std.mem.doNotOptimizeAway(&n);
             var i: usize = 0;
-            while (i < 2) : (i += 1) step(out, i);
-            viaOther(out, 9);
+            while (i < n) : (i += 1) step(out, i);
+            viaOtherTail(out, 9);
+            std.mem.doNotOptimizeAway(out.len);
+        }
+        // Extra non-inlined frame above `run` so ReleaseFast captures 4 frames strictly inside Probe
+        // (`[viaTarget, step, run, invoke]`) without filling Debug's 4 frames below `viaTarget`.
+        noinline fn invoke(out: *Outcome) anyerror!void {
+            try run(out);
+            std.mem.doNotOptimizeAway(out.len +% 1);
         }
     };
 
@@ -1497,9 +1513,9 @@ test "core: fault.armEvery refuses every ask until disarmed and stays mutually e
     try t.expect(core.fault.armed());
     core.fault.disarm();
 
-    // Record real site points through Probe.run: viaOther(0), viaTarget#1, viaTarget#2, viaOther(9).
+    // Record real site points through Probe.invoke: viaOther(0), viaTarget#1, viaTarget#2, viaOtherTail(9).
     var rec_out: Probe.Outcome = .{};
-    const pts = try mlx.sweepSites(t.allocator, &core.fault.sites, &rec_out, Probe.run);
+    const pts = try mlx.sweepSites(t.allocator, &core.fault.sites, &rec_out, Probe.invoke);
     defer t.allocator.free(pts);
     var pt_target_1: ?mlx.FaultSites.SitePoint = null;
     var pt_target_2: ?mlx.FaultSites.SitePoint = null;
@@ -1515,15 +1531,15 @@ test "core: fault.armEvery refuses every ask until disarmed and stays mutually e
     core.fault.armAt(pt2);
     try t.expect(core.fault.armed());
     var out: Probe.Outcome = .{};
-    try Probe.run(&out);
+    try Probe.invoke(&out);
     try t.expectEqualSlices(bool, &.{ false, false, true, false }, out.hits[0..out.len]);
     try t.expect(!core.fault.armed());
 
-    // armAt(pt1) -> armEvery clears `sites.target`: every call in Probe.run refuses, and stays armed.
+    // armAt(pt1) -> armEvery clears `sites.target`: every call in Probe.invoke refuses, and stays armed.
     core.fault.armAt(pt1);
     core.fault.armEvery();
     try t.expect(core.fault.armed());
-    try Probe.run(&out);
+    try Probe.invoke(&out);
     try t.expectEqualSlices(bool, &.{ true, true, true, true }, out.hits[0..out.len]);
     try t.expect(core.fault.armed());
 
@@ -1531,7 +1547,7 @@ test "core: fault.armEvery refuses every ask until disarmed and stays mutually e
     core.fault.armAt(pt1);
     core.fault.arm(3);
     try t.expect(core.fault.armed());
-    try Probe.run(&out);
+    try Probe.invoke(&out);
     try t.expectEqualSlices(bool, &.{ false, false, true, false }, out.hits[0..out.len]);
     try t.expect(!core.fault.armed());
 
@@ -1540,7 +1556,7 @@ test "core: fault.armEvery refuses every ask until disarmed and stays mutually e
     try t.expect(core.fault.armed());
     core.fault.disarm();
     try t.expect(!core.fault.armed());
-    try Probe.run(&out);
+    try Probe.invoke(&out);
     try t.expectEqualSlices(bool, &.{ false, false, false, false }, out.hits[0..out.len]);
 }
 

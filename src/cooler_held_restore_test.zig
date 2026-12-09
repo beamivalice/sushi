@@ -239,12 +239,14 @@ test "cooler contract: a served SSD restore refused at any pool buffer site its 
             try plain.go();
             defer cold.deinit(a);
             // Each point replays the whole conversation on a fresh tier, so every recorded point is reached again. The
-            // restore's own sites only: the cold requests' are the request sweep's.
+            // restore's own sites only (recording paused outside `.restore` so post-restore `growToReservation` / chunks
+            // are not misclassified as restore sites under ReleaseFast inlining): the cold requests' are the request sweep's.
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
             defer seen.deinit(a);
             a.free(try firstAsks(a, &seen, Q, SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = other, .cold_only = true }, SsdRestore.go));
-            const points = try firstAsks(a, &seen, Q, SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = other }, SsdRestore.go);
+            const points = try firstAsks(a, &seen, Q, SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = other, .record_restore_only = true }, SsdRestore.go);
             defer a.free(points);
+            try testing.expect(points.len > 0);
             for (points, 0..) |pt, at| {
                 var got: std.ArrayList(u32) = .empty;
                 mlx.engine.fault.armAt(pt);
@@ -1159,9 +1161,20 @@ const SsdRestore = struct {
     restored: ?*std.ArrayList(u32) = null,
     /// The two cold requests alone, no restore.
     cold_only: bool = false,
+    /// Record `mlx.engine.fault.sites` only inside `prefill_driver`'s `.restore` phase.
+    record_restore_only: bool = false,
 
     fn go(self: SsdRestore) anyerror!void {
         const a = testing.allocator;
+        const prefill_driver = @import("scheduler/prefill_driver.zig");
+        if (self.record_restore_only) {
+            mlx.engine.fault.sites.paused = true;
+            prefill_driver.record_restore_only_for_test = true;
+        }
+        defer if (self.record_restore_only) {
+            prefill_driver.record_restore_only_for_test = false;
+            mlx.engine.fault.sites.paused = false;
+        };
         var sv: Served = undefined;
         try sv.init(self.ld, self.dir);
         defer sv.deinit();
