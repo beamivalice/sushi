@@ -169,6 +169,19 @@ Landed first on `feat/msgboard` so every 1.10.0 feature drops into clean, indepe
 
 ---
 
+## 3.5 Minimal 2-Tool MCP Interface (`board` + `fleet`)
+
+Collapses Sushi's current **10 separate board/worker MCP tools** (`board_post`, `board_read`, `board_wait`, `agent_spawn`, `agent_steer`, `agent_follow_up`, `agent_status`, `agent_log`, `agent_abort`, `agent_set_max_turns`) down to **exactly 2 tools** (~80% smaller tool-schema token footprint, clean privilege split):
+
+| Tool | Audience | Actions | Parameters |
+|---|---|---|---|
+| **`board`** | **All members** (workers + coordinator) | `post`, `read`, `wait` | `action`, `text` (`post`, auto-routes `@name`/`@all`/`@only-actives`/`@only-idlers`), `since`, `limit`, `seqs` (`read`), `timeout_ms`, `mentions_only` (`wait`) |
+| **`fleet`** | **Admin / coordinator ONLY** *(never exposed to workers)* | `status`, `models`, `spawn`, `steer`, `budget`, `compact`, `pause`, `abort`, `log`, `prune` | `action`, `prompt`/`name`/`model`/`access` (`read_only`\|`full_access`)/`cwd`/`worktree`/`max_turns`/`compact_at` (`spawn`), `target` (`<name\|wid\|all>`), `text`/`interrupt` (`steer`), `delta`/`max_turns`/`resume` (`budget`), `since`/`limit` (`log`) |
+
+*(Legacy 10-tool names can optionally remain behind `--mcp-legacy-tools` for one release cycle, or be replaced directly in 1.10.0.)*
+
+---
+
 ## 4. Phased Implementation Plan on `origin/feat/msgboard` (Post-1.9.3 Freeze)
 
 | Wave | Scope on `origin/feat/msgboard` | Est. Size | Gate |
