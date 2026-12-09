@@ -1463,3 +1463,39 @@ test "template: request text marked with private-use characters keeps the input'
     const control = try t.renderSpans(arena_state.allocator(), .{ .context = json.context(), .add_generation_prompt = false }, &diag);
     try testing.expectEqual(@as(usize, 1), markerViolations(control));
 }
+
+test "slicing strings with invalid or truncated UTF-8 never panics and stays consistent with cpCount/cpSlice" {
+    const a = testing.allocator;
+    const cases = [_]struct { input: []const u8, expr: []const u8, want: []const u8 }{
+        .{ .input = "\xE4a", .expr = "{{ s[:] }}", .want = "\xE4a" },
+        .{ .input = "\xE4a", .expr = "{{ s[0:2] }}", .want = "\xE4a" },
+        .{ .input = "\xE4a", .expr = "{{ s[::-1] }}", .want = "a\xE4" },
+        .{ .input = "\xE4a", .expr = "{{ s[1:] }}", .want = "a" },
+        .{ .input = "\xC3\xC3", .expr = "{{ s[:] }}", .want = "\xC3\xC3" },
+        .{ .input = "\x80\x80abc", .expr = "{{ s[0:2] }}", .want = "ab" },
+        .{ .input = "\x80\x80abc", .expr = "{{ s[::-1] }}", .want = "cba" },
+        .{ .input = "a\xC3\xA9\xF0\x9F\x8E\x89b", .expr = "{{ s[1:3] }}", .want = "\xC3\xA9\xF0\x9F\x8E\x89" },
+        .{ .input = "a\xC3\xA9\xF0\x9F\x8E\x89b", .expr = "{{ s[::-1] }}", .want = "b\xF0\x9F\x8E\x89\xC3\xA9a" },
+    };
+    const RawCtx = struct {
+        input: []const u8,
+        fn build(ptr: *const anyopaque, arena: std.mem.Allocator, _: *Diagnostic) Error!Vars {
+            @setRuntimeSafety(true);
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            const s_val: Value = .{ .string = .{ .bytes = self.input, .origin = .input } };
+            const extra = fromStruct(arena, .{ .s = s_val }, .input) catch return error.OutOfMemory;
+            return .{ .messages = .none, .tools = null, .extra = extra };
+        }
+    };
+    for (cases) |c| {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var diag = Diagnostic{};
+        var t = try Template.compile(a, c.expr, &diag);
+        defer t.deinit();
+        const raw = RawCtx{ .input = c.input };
+        const out = try t.renderSpans(arena, .{ .context = .{ .ptr = &raw, .build = RawCtx.build }, .add_generation_prompt = false }, &diag);
+        try testing.expectEqualStrings(c.want, out.bytes);
+    }
+}

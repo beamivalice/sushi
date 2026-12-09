@@ -242,10 +242,14 @@ fn writeLimits(w: *std.Io.Writer, fit: model_settings.Fit) !void {
         const l = model_settings.limit(k.name, fit);
         var kept: [8][]const u8 = undefined;
         var n_kept: usize = 0;
-        for (k.choices) |c| if (model_settings.choiceAllowed(k.name, c, fit) and n_kept < kept.len) {
-            kept[n_kept] = c;
-            n_kept += 1;
-        };
+        for (k.choices) |c| {
+            const allowed = model_settings.choiceAllowed(k.name, c, fit) and
+                !(std.mem.eql(u8, k.name, "prefill_chunk_min") and l.max > 0 and (std.fmt.parseInt(u32, c, 10) catch 0) > l.max);
+            if (allowed and n_kept < kept.len) {
+                kept[n_kept] = c;
+                n_kept += 1;
+            }
+        }
         const narrowed = k.choices.len > 0 and n_kept < k.choices.len;
         if (l.isEmpty() and !narrowed) continue;
         if (!first) try w.writeAll(",");
@@ -264,7 +268,7 @@ fn writeLimits(w: *std.Io.Writer, fit: model_settings.Fit) !void {
             try w.writeAll(",");
         }
         var buf: [96]u8 = undefined;
-        const why = if (l.why.len > 0) l.why else if (l.max > 0) model_settings.maxWhy(&buf, l.max) else "This model's cache stores only these widths.";
+        const why = if (l.why.len > 0) l.why else if (l.max > 0) model_settings.maxWhyFor(&buf, k.name, l.max) else "This model's cache stores only these widths.";
         try w.writeAll("\"why\":");
         try writeJson(w, why);
         try w.writeAll("}");
@@ -3854,4 +3858,52 @@ test "settings api: loop download metadata and version fields serialize only whe
     try testing.expect(unsup_loop.get("download_repo") == null);
     try testing.expect(unsup_loop.get("download_state") == null);
     try testing.expect(unsup_loop.get("update_available") == null);
+}
+
+test "settings api: writeLimits reports accurate why for max_concurrent and prefill_chunk_min and narrows chunk choices" {
+    const a = testing.allocator;
+    var file = try model_settings.parse(a, "{}");
+    defer file.deinit();
+    const locks: model_settings.LaunchLocks = .{};
+    const fit: model_settings.Fit = .{
+        .arch = "qwen4_exp",
+        .streams_experts = false,
+        .has_vision = false,
+        .context_cap = 131072,
+        .prefill_chunk_ceiling = 4096,
+        .max_concurrent_cap = 8,
+    };
+    const rows = [_]ModelRow{
+        .{ .id = "m1", .path = "/m/a", .state = "ready", .bytes = 10, .fit = fit },
+    };
+    const body = try render(a, "/h/s.json", &file, &rows, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
+    defer a.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    const lims = parsed.value.object.get("models").?.array.items[0].object.get("limits").?.object;
+
+    // ctx_size still explains the context window.
+    try testing.expectEqualStrings("This model's context window is 131072 tokens.", lims.get("ctx_size").?.object.get("why").?.string);
+
+    // max_concurrent must explain decode concurrency, never "context window".
+    const mc = lims.get("max_concurrent").?.object;
+    try testing.expectEqual(@as(i64, 8), mc.get("max").?.integer);
+    try testing.expect(std.mem.indexOf(u8, mc.get("why").?.string, "context window") == null);
+    try testing.expect(std.mem.indexOf(u8, mc.get("why").?.string, "requests at once") != null);
+
+    // prefill_chunk_min must explain prefill width (never "context window") and narrow choices to <= ceiling.
+    const pcm = lims.get("prefill_chunk_min").?.object;
+    try testing.expectEqual(@as(i64, 4096), pcm.get("max").?.integer);
+    try testing.expect(std.mem.indexOf(u8, pcm.get("why").?.string, "context window") == null);
+    try testing.expectEqualStrings("This model's prefill width reaches at most 4096 rows.", pcm.get("why").?.string);
+    const choices = pcm.get("choices").?.array.items;
+    try testing.expectEqual(@as(usize, 4), choices.len);
+    try testing.expectEqualStrings("512", choices[0].string);
+    try testing.expectEqualStrings("4096", choices[3].string);
+
+    // refuseEdits still reports the detailed chunkMinAboveCeiling refusal for string or integer values above ceiling.
+    var buf: [192]u8 = undefined;
+    const ref_str = model_settings.refuseEdits(fit, null, &.{.{ .key = "prefill_chunk_min", .value = .{ .string = "8192" } }}, &buf).?;
+    try testing.expectEqualStrings("prefill_chunk_min", ref_str.key);
+    try testing.expect(std.mem.indexOf(u8, ref_str.why, "4096 rows") != null);
 }
