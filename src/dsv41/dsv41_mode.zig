@@ -258,26 +258,26 @@ pub fn releaseModes(m: *model.Model) void {
     m.adaptive_modes = null;
 }
 
-fn warmTrunk(m: *model.Model, q: weights.Stq, grouped: bool, in_dt: mlx.mlx_dtype) !void {
+fn warmTrunk(m: *model.Model, q: weights.Stq, grouped: bool, warm_rope: bool, in_dt: mlx.mlx_dtype) !void {
     const shape = mlx.getShape(q.p.trellis);
     var sc = @import("dsv41_scope.zig").Scope.plain(m.gpa, m.s);
     defer sc.deinit();
     var ev_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ev_vec);
     var queued_bytes: u64 = 0;
-    try warmTrunkRows(m, q, grouped, in_dt, 1, .step, &sc, &ev_vec, &queued_bytes);
+    try warmTrunkRows(m, q, grouped, warm_rope, in_dt, 1, .step, &sc, &ev_vec, &queued_bytes);
     for (1..m.servedJoinedRows() + 1) |rows|
-        try warmTrunkRows(m, q, grouped, in_dt, @intCast(rows), .rows, &sc, &ev_vec, &queued_bytes);
+        try warmTrunkRows(m, q, grouped, warm_rope, in_dt, @intCast(rows), .rows, &sc, &ev_vec, &queued_bytes);
     for (1..m.exactVerifyRows() + 1) |rows|
-        try warmTrunkRows(m, q, grouped, in_dt, @intCast(rows), .verify, &sc, &ev_vec, &queued_bytes);
-    try warmTrunkRows(m, q, grouped, in_dt, 64, .prefill, &sc, &ev_vec, &queued_bytes);
+        try warmTrunkRows(m, q, grouped, warm_rope, in_dt, @intCast(rows), .verify, &sc, &ev_vec, &queued_bytes);
+    try warmTrunkRows(m, q, grouped, false, in_dt, 64, .prefill, &sc, &ev_vec, &queued_bytes);
     const gemm = exl3.trunk_gemm;
     if (gemm.decodedServesWith(true, gemm.DECODED_MIN_ROWS, shape[1] * 16, @intCast(q.outDim()), @intCast(shape[0]), gemm.DECODED_MIN_ROWS, 1 << 26))
-        try warmTrunkRows(m, q, grouped, in_dt, gemm.DECODED_MIN_ROWS, .prefill, &sc, &ev_vec, &queued_bytes);
+        try warmTrunkRows(m, q, grouped, false, in_dt, gemm.DECODED_MIN_ROWS, .prefill, &sc, &ev_vec, &queued_bytes);
     if (queued_bytes > 0) try mlx.check(mlx.mlx_eval(ev_vec));
 }
 
-fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, in_dt: mlx.mlx_dtype, rows: c_int, kind: model.Model.Forward, sc: *@import("dsv41_scope.zig").Scope, ev_vec: *mlx.mlx_vector_array, queued_bytes: *u64) !void {
+fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, warm_rope: bool, in_dt: mlx.mlx_dtype, rows: c_int, kind: model.Model.Forward, sc: *@import("dsv41_scope.zig").Scope, ev_vec: *mlx.mlx_vector_array, queued_bytes: *u64) !void {
     const shape = mlx.getShape(q.p.trellis);
     const max_batch_bytes: u64 = 32 << 20;
     const est: u64 = @as(u64, @intCast(rows)) * (@as(u64, @intCast(shape[1] * 16)) + q.outDim()) * 4 * (if (grouped) @as(u64, @intCast(shape[0])) * 2 else 1);
@@ -297,6 +297,15 @@ fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, in_dt: mlx.mlx_
     const output = if (grouped) try q.applyGrouped(sc, input) else try q.apply(sc, input);
     try mlx.check(mlx.mlx_vector_array_append_value(ev_vec.*, output));
     queued_bytes.* += est;
+    if (warm_rope and !grouped and m.cfg.rope_dim > 0 and rows <= exl3.project_rows.ROWS_NAX_BF16_MAX) {
+        const freqs = try sc.zeros(&.{@intCast(m.cfg.rope_dim / 2)}, .float32);
+        const pos = try sc.zeros(&.{rows}, .int32);
+        if (try exl3.linear.linearRope(sc.s, input, q.p, q.dec, .{ .rows = sc.rows }, .{ .freqs = freqs, .pos = pos, .hd = @intCast(m.cfg.head_dim), .rd = @intCast(m.cfg.rope_dim) })) |rq| {
+            _ = try sc.keep(rq);
+            try mlx.check(mlx.mlx_vector_array_append_value(ev_vec.*, rq));
+            queued_bytes.* += est;
+        }
+    }
     if (grouped and rows > 1) {
         if (try exl3.linear.linearGroupedRows(sc.s, input, q.p, q.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 26 })) |rm| {
             _ = try sc.keep(rm);
@@ -331,7 +340,7 @@ pub fn prewarmAdaptivePsos(m: *model.Model) !void {
                 .attn_nax = m.attn_nax,
             });
         }
-        var seen: std.AutoHashMapUnmanaged(struct { dec: exl3.format.Decode, dims: [4]c_int, ot: usize, lo: c_int, grouped: bool, in_dt: mlx.mlx_dtype }, void) = .empty;
+        var seen: std.AutoHashMapUnmanaged(struct { dec: exl3.format.Decode, dims: [4]c_int, ot: usize, lo: c_int, grouped: bool, warm_rope: bool, in_dt: mlx.mlx_dtype }, void) = .empty;
         defer seen.deinit(m.gpa);
         for (m.layers[0..m.cfg.layers]) |ly| {
             for ([_]weights.Lin{ ly.wq_b, ly.wo_a, ly.wo_b, ly.shared[0], ly.shared[1], ly.shared[2], m.head }, 0..) |lin, i| {
@@ -339,8 +348,8 @@ pub fn prewarmAdaptivePsos(m: *model.Model) !void {
                 const dims = mlx.getShape(q.p.trellis);
                 if (dims.len != 4) return error.Dsv41WeightLayout;
                 const in_dt: mlx.mlx_dtype = if (i == 6) .float32 else m.act;
-                const entry = try seen.getOrPut(m.gpa, .{ .dec = q.dec, .dims = dims[0..4].*, .ot = q.outDim(), .lo = if (q.p.columns) |col| col.ot_lo else 0, .grouped = i == 1, .in_dt = in_dt });
-                if (!entry.found_existing) try warmTrunk(m, q, i == 1, in_dt);
+                const entry = try seen.getOrPut(m.gpa, .{ .dec = q.dec, .dims = dims[0..4].*, .ot = q.outDim(), .lo = if (q.p.columns) |col| col.ot_lo else 0, .grouped = i == 1, .warm_rope = i == 0, .in_dt = in_dt });
+                if (!entry.found_existing) try warmTrunk(m, q, i == 1, i == 0, in_dt);
             }
         }
     }

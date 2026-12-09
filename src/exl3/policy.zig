@@ -273,6 +273,18 @@ pub const NAX_TUNED = [_]NaxTuned{
     .{ .in_dim = 2560, .out_dim = 248320, .groups = 1, .kph = 2, .nsplit = 1, .skip_ultra = true },
 };
 
+/// K5 (`n == 80`) TP2/TP4 dense trunk overrides on `Class.d` GPUs (measured on 64-core M5 Ultra).
+pub const NAX_ULTRA_K5 = [_]NaxTuned{
+    // DeepSeek-V4.1 TP4 (wq_b, wo_a, wo_b)
+    .{ .in_dim = 1280, .out_dim = 8192, .groups = 1, .kph = 4, .nsplit = 1 },
+    .{ .in_dim = 4096, .out_dim = 1024, .groups = 2, .kph = 4, .nsplit = 4 },
+    .{ .in_dim = 2048, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4 },
+    // DeepSeek-V4.1 TP2 (wq_b, wo_a, wo_b)
+    .{ .in_dim = 1280, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 1 },
+    .{ .in_dim = 4096, .out_dim = 1024, .groups = 4, .kph = 4, .nsplit = 4 },
+    .{ .in_dim = 4096, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4 },
+};
+
 /// K6 (`n == 96`) dense trunk overrides on `Class.d` GPUs.
 pub const NAX_ULTRA_K6 = [_]NaxTuned{
     .{ .in_dim = 16384, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 8 },
@@ -738,6 +750,11 @@ fn rowsLaunch(
             return .{ .tgrp = 4, .kph = g.kph, .nsplit = g.nsplit, .chunk = rowsChunk(in_dim, rows, g.nsplit), .nax = true };
         }
     };
+    if (nax and n == 80 and profile.class == .d) for (NAX_ULTRA_K5) |t| {
+        if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups) {
+            return .{ .tgrp = 4, .kph = t.kph, .nsplit = t.nsplit, .chunk = rowsChunk(in_dim, rows, t.nsplit), .nax = true };
+        }
+    };
     if (nax and n == 96 and profile.class == .d) for (NAX_ULTRA_K6) |t| {
         if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups) {
             return .{ .tgrp = 4, .kph = t.kph, .nsplit = t.nsplit, .chunk = rowsChunk(in_dim, rows, t.nsplit), .nax = true };
@@ -1169,6 +1186,21 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         const uk6 = rowsGeometry(1024, 16384, 1, 1, 96, exact_wide, p, null, null, .{});
         try t.expect(uk6.nax and uk6.kph == 4 and uk6.nsplit == 1 and rowsFolds(uk6));
         try t.expect(rowsGeometry(1024, 16384, 1, 1, 64, exact_wide, p, null, null, .{}).nsplit > 1);
+        // NAX_ULTRA_K5: DS4.1 TP4 & TP2 K5 dense trunk shapes.
+        const tp4_qb = rowsGeometry(1280, 8192, 4, 1, 80, exact_wide, p, null, null, .{});
+        try t.expect(tp4_qb.nax and tp4_qb.kph == 4 and tp4_qb.nsplit == 1 and rowsFolds(tp4_qb));
+        const tp4_oa = rowsGeometry(4096, 1024, 4, 2, 80, exact_wide, p, null, null, .{});
+        try t.expect(tp4_oa.nax and tp4_oa.kph == 4 and tp4_oa.nsplit == 4);
+        const tp4_ob = rowsGeometry(2048, 5120, 4, 1, 80, exact_wide, p, null, null, .{});
+        try t.expect(tp4_ob.nax and tp4_ob.kph == 2 and tp4_ob.nsplit == 4);
+        const tp2_qb = rowsGeometry(1280, 16384, 4, 1, 80, exact_wide, p, null, null, .{});
+        try t.expect(tp2_qb.nax and tp2_qb.kph == 4 and tp2_qb.nsplit == 1 and rowsFolds(tp2_qb));
+        const tp2_oa = rowsGeometry(4096, 1024, 4, 4, 80, exact_wide, p, null, null, .{});
+        try t.expect(tp2_oa.nax and tp2_oa.kph == 4 and tp2_oa.nsplit == 4);
+        const tp2_ob = rowsGeometry(4096, 5120, 4, 1, 80, exact_wide, p, null, null, .{});
+        try t.expect(tp2_ob.nax and tp2_ob.kph == 2 and tp2_ob.nsplit == 4);
+        // K4 (n=64) stays off NAX_ULTRA_K5.
+        try t.expect(rowsGeometry(1280, 8192, 4, 1, 64, exact_wide, p, null, null, .{}).nsplit > 1);
     }
 
     // M1..M4 SIMD: NAX stays off even under nax_force = true, rowsMax lifts to ROWS_SMAT_MAX (16) while

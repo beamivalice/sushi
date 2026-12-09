@@ -1689,6 +1689,13 @@ const TRUNK_SHAPES = [_]TrunkShape{
     .{ .name = "wq_b_k5", .out = 32768, .in = 1280, .n = 80 },
     .{ .name = "wo_a_k5", .out = 1024, .in = 4096, .n = 80, .groups = 8 },
     .{ .name = "wo_b_k5", .out = 5120, .in = 8192, .n = 80 },
+    .{ .name = "wq_a_wkv_k5", .out = 1792, .in = 5120, .n = 80 },
+    .{ .name = "wq_b_tp4_k5", .out = 8192, .in = 1280, .n = 80 },
+    .{ .name = "wo_a_tp4_k5", .out = 1024, .in = 4096, .n = 80, .groups = 2 },
+    .{ .name = "wo_b_tp4_k5", .out = 5120, .in = 2048, .n = 80 },
+    .{ .name = "wq_b_tp2_k5", .out = 16384, .in = 1280, .n = 80 },
+    .{ .name = "wo_a_tp2_k5", .out = 1024, .in = 4096, .n = 80, .groups = 4 },
+    .{ .name = "wo_b_tp2_k5", .out = 5120, .in = 4096, .n = 80 },
     .{ .name = "hy4_head", .out = 120832, .in = 3072, .n = 96 },
 } ++ qwenTrunkShapes();
 

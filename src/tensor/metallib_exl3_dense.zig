@@ -391,22 +391,26 @@ fn foldColumnRowsSpec(comptime original: KernelSpec) KernelSpec {
     return s;
 }
 
-fn foldColumnRowsSpecs(comptime list: []const KernelSpec, comptime base: []const u8) [list.len]KernelSpec {
+fn foldColumnRowsSpecs(comptime list: []const KernelSpec, comptime bases: []const []const u8) [list.len]KernelSpec {
     var result: [list.len]KernelSpec = undefined;
     var n = 0;
     for (list, 0..) |s, idx| {
-        if (std.mem.eql(u8, s.name, base)) {
+        var matched = false;
+        inline for (bases) |base| {
+            if (std.mem.eql(u8, s.name, base)) matched = true;
+        }
+        if (matched) {
             result[idx] = foldColumnRowsSpec(s);
             n += 1;
         } else {
             result[idx] = s;
         }
     }
-    if (n != 1) @compileError("missing EXL3 projection kernel");
+    if (n != bases.len) @compileError("missing EXL3 projection kernel");
     return result;
 }
 
-pub const rows_simd_specs = foldColumnRowsSpecs(&rows_simd_base, "sushi_exl3_rows");
+pub const rows_simd_specs = foldColumnRowsSpecs(&rows_simd_base, &.{"sushi_exl3_rows"});
 const rows_simd_base = [_]KernelSpec{
     .{
         .name = "sushi_exl3_rows",
@@ -871,7 +875,7 @@ fn rowsNaxCountedFilter(vals: []const CtVal) bool {
     return unr == 2;
 }
 
-pub const rows_nax_specs = foldColumnRowsSpecs(&rows_nax_base, "sushi_exl3_rows_nax");
+pub const rows_nax_specs = foldColumnRowsSpecs(&rows_nax_base, &.{ "sushi_exl3_rows_nax", "sushi_exl3_rows_nax_rope" });
 const rows_nax_base = [_]KernelSpec{
     .{
         .name = "sushi_exl3_rows_nax",

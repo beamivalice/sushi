@@ -210,6 +210,7 @@ pub const COLUMN_ADDRESS = "const uint OT = uint(OT_STRIDE);\ntrellis += size_t(
 pub const FOLD_COLUMN_ADDRESS = "const uint OT = (OT_STRIDE != 0) ? uint(OT_STRIDE) : (uint(ODIM) / TILE);\nif (OT_LO != 0) trellis += size_t(OT_LO) * N;";
 
 var column_kernel_slots: [2]kernel_src.KernelSlots = @splat(kernel_src.no_kernels);
+var column_rope_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
 pub fn columnVariant(comptime nax: bool) struct { slots: *kernel_src.KernelSlots, name: [:0]const u8 } {
     const name = "sushi_exl3_rows" ++ (if (nax) "_nax" else "") ++ "_columns";
@@ -222,7 +223,11 @@ fn columnKernel(comptime nax: bool) !mlx.mlx_fast_metal_kernel {
     return kernel_src.codebookKernelWith(variant.slots, variant.name, &ROWS_INS, &.{"y"}, src_f16.metalReplaceFound(body, "constexpr uint OT = uint(ODIM) / TILE;", COLUMN_ADDRESS), if (nax) ROWS_NAX_FRAGS else ROWS_HELPERS);
 }
 
-fn columnRowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, n: c_int, mode: Mode) RowsGeom {
+fn columnRopeKernel() !mlx.mlx_fast_metal_kernel {
+    return kernel_src.codebookKernelWith(&column_rope_kernel, "sushi_exl3_rows_nax_rope_columns", &ROWS_ROPE_INS, &.{"y"}, src_f16.metalReplaceFound(ROWS_NAX_ROPE_SOURCE, "constexpr uint OT = uint(ODIM) / TILE;", COLUMN_ADDRESS), ROWS_NAX_FRAGS);
+}
+
+pub fn columnRowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, n: c_int, mode: Mode) RowsGeom {
     return policy.rowsGeometry(in_dim, out_dim, rows, 1, n, mode, device.current(), nax_force, nax_geom_force, .{ .gemm_nax_failed = kernels.gemm_nax_failed, .smat_force = false });
 }
 
@@ -2560,7 +2565,7 @@ pub fn launchRowsRope(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
     if (!ropeFits(l, g, rp)) return error.BadExl3Shape;
     const bounds: [3]c_int = @splat(l.out_dim);
     if (rowsFolds(g)) {
-        const key = RowsNaxRopeKey{ .base = .{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru }, .hd = rp.hd, .rd = rp.rd };
+        const key = RowsNaxRopeKey{ .base = .{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru, .ot_stride = l.ot_stride, .ot_lo = l.ot_lo }, .hd = rp.hd, .rd = rp.rd };
         const cfg = rows_nax_rope_cfgs.get(key) orelse blk: {
             const c = try buildRowsCfg(l, g, bounds, .{}, null, false);
             errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -2569,7 +2574,10 @@ pub fn launchRowsRope(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
             rows_nax_rope_cfgs.put(key, c);
             break :blk c;
         };
-        const kernel = try kernel_src.codebookKernelWith(&rows_nax_rope_kernel, "sushi_exl3_rows_nax_rope", &ROWS_ROPE_INS, &.{"y"}, ROWS_NAX_ROPE_SOURCE, ROWS_NAX_FRAGS);
+        const kernel = if (l.ot_stride != 0)
+            try columnRopeKernel()
+        else
+            try kernel_src.codebookKernelWith(&rows_nax_rope_kernel, "sushi_exl3_rows_nax_rope", &ROWS_ROPE_INS, &.{"y"}, ROWS_NAX_ROPE_SOURCE, ROWS_NAX_FRAGS);
         const ov = try kernels.applyOuts(s, kernel, &.{ x, trellis, suh, svh, rp.freqs, rp.pos }, cfg, 1);
         defer _ = mlx.mlx_vector_array_free(ov);
         var y = mlx.mlx_array_new();
@@ -2599,19 +2607,25 @@ fn widenedNaxGeometry(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom) RowsGeom {
 /// `launchRows` without its finish, for a launch that has one (`g` does not fold): the k-split partials
 /// `[groups * rows * nsplit, out]` in f32, which `launchRowsFrom` reads.
 pub fn launchRowsParts(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, geom: RowsGeom) !mlx.mlx_array {
-    const g = if (l.in_dim == 1280 and (l.out_dim == 8192 or l.out_dim == 16384) and geom.nsplit == 5)
+    const g = if (l.ot_stride == 0 and l.in_dim == 1280 and (l.out_dim == 8192 or l.out_dim == 16384) and geom.nsplit == 5)
         widenedNaxGeometry(s, l, geom)
     else
         geom;
     if (rowsFolds(g)) return error.BadExl3Shape;
     const bounds: [3]c_int = @splat(l.out_dim);
-    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
+    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru, .ot_stride = l.ot_stride, .ot_lo = l.ot_lo };
     const cfg = rows_cfgs.get(key) orelse blk: {
         const c = try buildRowsCfg(l, g, bounds, .{}, null, false);
         rows_cfgs.put(key, c);
         break :blk c;
     };
-    const ov = try kernels.applyOuts(s, if (l.thru) try rowsThruKernel(g) else try rowsKernel(g), &.{ x, trellis, suh, svh }, cfg, 1);
+    const k = if (l.ot_stride != 0)
+        (if (g.nax) try columnKernel(true) else try columnKernel(false))
+    else if (l.thru)
+        try rowsThruKernel(g)
+    else
+        try rowsKernel(g);
+    const ov = try kernels.applyOuts(s, k, &.{ x, trellis, suh, svh }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var part = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(part);
