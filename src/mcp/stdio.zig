@@ -7,14 +7,14 @@
 //! - Extensible `ToolDef` registry + `Responder` sink so future tools (e.g. `image_to_svg`)
 //!   plug into both stdio and HTTP transports with zero duplication.
 //! - Direct Sushi server tools (`list_models`, `server_status`, `chat` with stateful `session_id`
-//!   transcripts for prefix-cache reuse & workspace-confined `files` reads via `repl_tools.confinePath`).
+//!   transcripts for prefix-cache reuse & workspace-confined `files` reads via `workspace_fs.confinePath`).
 //! - Built-in Sushi coding-agent worker pool tools (`agent_spawn`, `agent_steer`, `agent_follow_up`,
 //!   `agent_status`, `agent_log`, `agent_abort`, `agent_set_max_turns`), with automatic worker shutdown on EOF/exit.
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
 const http = @import("../http.zig");
-const repl_tools = @import("../repl_tools.zig");
+const workspace_fs = @import("../workspace_fs.zig");
 const json_text = @import("../text/json_text.zig");
 const mcp_board = @import("board.zig");
 const mcp_http = @import("http_client.zig");
@@ -834,29 +834,17 @@ fn readConfinedFilesBlock(
             return error.InvalidFiles;
         }
         const user_path = item.string;
-        const real_path = switch (repl_tools.confinePath(allocator, io, root, user_path) catch {
+        const real_path = switch (workspace_fs.confinePath(allocator, io, root, user_path, workspace_fs.repl_policy) catch {
             try err_buf.print(allocator, "Failed to resolve file path '{s}'", .{user_path});
             return error.InvalidFiles;
         }) {
             .ok => |p| p,
-            .refused => |msg| {
-                try err_buf.print(allocator, "File '{s}' refused: {s}", .{ user_path, msg });
+            .refused => |reason| {
+                try err_buf.print(allocator, "File '{s}' refused: {s}", .{ user_path, @tagName(reason) });
                 return error.InvalidFiles;
             },
         };
         defer allocator.free(real_path);
-
-        var f = native_worker.openRegularFile(io, real_path) catch |err| switch (err) {
-            error.NotRegularFile => {
-                try err_buf.print(allocator, "File '{s}' refused: not a regular file", .{user_path});
-                return error.InvalidFiles;
-            },
-            else => {
-                try err_buf.print(allocator, "Cannot open file '{s}': {s}", .{ user_path, @errorName(err) });
-                return error.InvalidFiles;
-            },
-        };
-        defer f.close(io);
 
         const remaining_total = MAX_CHAT_TOTAL_FILE_BYTES -| total_bytes;
         const read_cap = @min(MAX_CHAT_FILE_BYTES, remaining_total);
@@ -865,11 +853,16 @@ fn readConfinedFilesBlock(
             return error.InvalidFiles;
         }
 
-        var rbuf: [8192]u8 = undefined;
-        var r = f.reader(io, &rbuf);
-        const contents = r.interface.allocRemaining(allocator, .limited(read_cap)) catch |err| {
-            try err_buf.print(allocator, "Cannot read file '{s}' (cap {d} bytes): {s}", .{ user_path, read_cap, @errorName(err) });
-            return error.InvalidFiles;
+        const contents = workspace_fs.readRegularFileAlloc(allocator, io, real_path, read_cap) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.IsDir, error.NotRegularFile => {
+                try err_buf.print(allocator, "File '{s}' refused: not a regular file", .{user_path});
+                return error.InvalidFiles;
+            },
+            else => {
+                try err_buf.print(allocator, "Cannot read file '{s}' (cap {d} bytes): {s}", .{ user_path, read_cap, @errorName(err) });
+                return error.InvalidFiles;
+            },
         };
         defer allocator.free(contents);
         total_bytes += contents.len;

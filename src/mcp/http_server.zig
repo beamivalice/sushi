@@ -13,6 +13,7 @@
 const std = @import("std");
 const posix = std.posix;
 const http = @import("../http.zig");
+const http_head = @import("../http_head.zig");
 const mcp_board = @import("board.zig");
 const mcp_http = @import("http_client.zig");
 const mcp_stdio = @import("stdio.zig");
@@ -346,27 +347,44 @@ pub const HttpMcpServer = struct {
         return .{ .status_code = 200, .status_line = "200 OK", .body = json, .owned = true };
     }
 
-    pub fn handleBoardPost(self: *HttpMcpServer, allocator: std.mem.Allocator, body: []const u8) BoardHttpResponse {
+    const ParsedBody = union(enum) {
+        ok: struct {
+            parsed: std.json.Parsed(std.json.Value),
+            obj: std.json.ObjectMap,
+        },
+        err: BoardHttpResponse,
+    };
+
+    fn parseBoardJsonObject(allocator: std.mem.Allocator, body: []const u8, too_large_msg: []const u8) ParsedBody {
         if (body.len > MAX_BOARD_POST_BYTES) {
-            return boardError(allocator, 413, "413 Payload Too Large", "invalid_request_error", "payload exceeds 64 KiB limit");
+            return .{ .err = boardError(allocator, 413, "413 Payload Too Large", "invalid_request_error", too_large_msg) };
         }
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
-            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid JSON body");
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+            return .{ .err = boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid JSON body") };
         };
-        defer parsed.deinit();
         if (parsed.value != .object) {
-            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "body must be a JSON object");
+            parsed.deinit();
+            return .{ .err = boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "body must be a JSON object") };
         }
-        const agent_v = parsed.value.object.get("agent") orelse {
+        return .{ .ok = .{ .parsed = parsed, .obj = parsed.value.object } };
+    }
+
+    pub fn handleBoardPost(self: *HttpMcpServer, allocator: std.mem.Allocator, body: []const u8) BoardHttpResponse {
+        var req = switch (parseBoardJsonObject(allocator, body, "payload exceeds 64 KiB limit")) {
+            .ok => |p| p,
+            .err => |resp| return resp,
+        };
+        defer req.parsed.deinit();
+        const agent_v = req.obj.get("agent") orelse {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing string field 'agent'");
         };
-        const text_v = parsed.value.object.get("text") orelse {
+        const text_v = req.obj.get("text") orelse {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing string field 'text'");
         };
         if (agent_v != .string or text_v != .string) {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'agent' and 'text' must be strings");
         }
-        const mode = mcp_stdio.parseDeliveryOptions(parsed.value.object) catch |err| return switch (err) {
+        const mode = mcp_stdio.parseDeliveryOptions(req.obj) catch |err| return switch (err) {
             error.InvalidDeliveryMode => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'delivery' must be one of: auto, steer, follow_up, none"),
             error.InvalidNotifyFlag => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'notify' must be a boolean"),
         };
@@ -407,24 +425,19 @@ pub const HttpMcpServer = struct {
         if (!self.ctx.allow_files) {
             return boardError(allocator, 403, "403 Forbidden", "permission_error", "worker control requires --mcp-root");
         }
-        if (body.len > MAX_BOARD_POST_BYTES) {
-            return boardError(allocator, 413, "413 Payload Too Large", "invalid_request_error", "payload too large");
-        }
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
-            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid JSON body");
+        var req = switch (parseBoardJsonObject(allocator, body, "payload too large")) {
+            .ok => |p| p,
+            .err => |resp| return resp,
         };
-        defer parsed.deinit();
-        if (parsed.value != .object) {
-            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "body must be a JSON object");
-        }
-        const wid_v = parsed.value.object.get("worker_id") orelse {
+        defer req.parsed.deinit();
+        const wid_v = req.obj.get("worker_id") orelse {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing string field 'worker_id'");
         };
         if (wid_v != .string or wid_v.string.len == 0) {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'worker_id' must be a non-empty string");
         }
         var terminate = false;
-        if (parsed.value.object.get("terminate")) |tv| {
+        if (req.obj.get("terminate")) |tv| {
             switch (tv) {
                 .null => {},
                 .bool => |b| terminate = b,
@@ -448,17 +461,12 @@ pub const HttpMcpServer = struct {
         if (!self.ctx.allow_files) {
             return boardError(allocator, 403, "403 Forbidden", "permission_error", "worker control requires --mcp-root");
         }
-        if (body.len > MAX_BOARD_POST_BYTES) {
-            return boardError(allocator, 413, "413 Payload Too Large", "invalid_request_error", "payload too large");
-        }
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
-            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid JSON body");
+        var req = switch (parseBoardJsonObject(allocator, body, "payload too large")) {
+            .ok => |p| p,
+            .err => |resp| return resp,
         };
-        defer parsed.deinit();
-        if (parsed.value != .object) {
-            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "body must be a JSON object");
-        }
-        const obj = parsed.value.object;
+        defer req.parsed.deinit();
+        const obj = req.obj;
         const worker_v = obj.get("worker") orelse obj.get("worker_id") orelse {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing string field 'worker'");
         };
@@ -697,21 +705,6 @@ const ConnJob = struct {
     }
 };
 
-/// Strict decimal port parser (`1..65535`, no leading zero, no sign or underscores).
-fn parseStrictPort(s: []const u8) ?u16 {
-    if (s.len == 0 or s.len > 5 or s[0] == '0') return null;
-    for (s) |c| if (!std.ascii.isDigit(c)) return null;
-    const p = std.fmt.parseInt(u16, s, 10) catch return null;
-    return if (p == 0) null else p;
-}
-
-/// Strict RFC 9110 §8.6 Content-Length parser (`1*DIGIT`, no sign or underscores).
-fn parseStrictContentLength(s: []const u8) ?usize {
-    if (s.len == 0) return null;
-    for (s) |c| if (!std.ascii.isDigit(c)) return null;
-    return std.fmt.parseInt(usize, s, 10) catch null;
-}
-
 /// Returns true iff `host` (from an HTTP `Host` header) is strictly a loopback authority
 /// (`localhost[:port]` ASCII case-insensitive, `127.0.0.1[:port]`, or `[::1][:port]`).
 pub fn isLoopbackHost(host_raw: []const u8) bool {
@@ -722,13 +715,13 @@ pub fn isLoopbackHost(host_raw: []const u8) bool {
         const tail = rest["[::1]".len..];
         if (tail.len == 0) return true;
         if (tail[0] != ':') return false;
-        return parseStrictPort(tail[1..]) != null;
+        return http_head.parseStrictPort(tail[1..]) != null;
     }
     const colon = std.mem.indexOfScalar(u8, rest, ':');
     const host = if (colon) |c| rest[0..c] else rest;
     if (!std.ascii.eqlIgnoreCase(host, "localhost") and !std.mem.eql(u8, host, "127.0.0.1")) return false;
     if (colon) |c| {
-        if (parseStrictPort(rest[c + 1 ..]) == null) return false;
+        if (http_head.parseStrictPort(rest[c + 1 ..]) == null) return false;
     }
     return true;
 }
@@ -836,71 +829,55 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
     }
 
     const sep = header_end.?;
-    const head = raw.items[0..sep];
-    const first_crlf = std.mem.indexOf(u8, head, "\r\n") orelse head.len;
-    const req_line = head[0..first_crlf];
-    var parts = std.mem.splitScalar(u8, req_line, ' ');
-    const method = parts.next() orelse {
-        sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Bad request line");
+    const head = raw.items[0 .. sep + 4];
+    http_head.check(head) catch {
+        sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Bad request head");
         return;
     };
-    const raw_target = parts.next() orelse {
-        sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Bad request line");
-        return;
-    };
+    const req_line = http_head.requestLine(head);
+    const method = req_line.method;
+    const raw_target = req_line.target;
     const qpos = std.mem.indexOfScalar(u8, raw_target, '?') orelse raw_target.len;
     const path = raw_target[0..qpos];
     const query = if (qpos < raw_target.len) raw_target[qpos + 1 ..] else "";
 
-    var content_length: usize = 0;
-    var has_content_length = false;
-    var bad_framing = false;
-    var origin_forbidden = false;
-    var host_forbidden = false;
-    var auth_hdr: ?[]const u8 = null;
-
-    var lines = std.mem.splitSequence(u8, head[first_crlf..], "\r\n");
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            if (has_content_length) {
-                bad_framing = true;
-            } else {
-                content_length = parseStrictContentLength(val) orelse {
-                    sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Invalid Content-Length");
-                    return;
-                };
-                has_content_length = true;
-            }
-        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-            bad_framing = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "origin")) {
-            // Validate EVERY Origin header immediately so a trailing loopback Origin cannot mask a malicious one.
-            if (!isLoopbackOrigin(val)) origin_forbidden = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "host")) {
-            // Validate EVERY Host header against loopback to block DNS rebinding even without Origin.
-            if (!isLoopbackHost(val)) host_forbidden = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "authorization")) {
-            auth_hdr = val;
+    // 2. Security gates: Origin & Host DNS-rebinding checks + strict framing guard + optional Bearer auth.
+    var origin_it = http_head.fields(head, "origin");
+    while (origin_it.next()) |val| {
+        // Validate EVERY Origin header immediately so a trailing loopback Origin cannot mask a malicious one.
+        if (!isLoopbackOrigin(val)) {
+            sendSimpleResponse(fd, "403 Forbidden", "text/plain", "Forbidden non-loopback Origin");
+            return;
         }
     }
-
-    // 2. Security gates: Origin & Host DNS-rebinding checks + framing guard + optional Bearer API key check.
-    if (origin_forbidden) {
-        sendSimpleResponse(fd, "403 Forbidden", "text/plain", "Forbidden non-loopback Origin");
-        return;
+    var host_it = http_head.fields(head, "host");
+    while (host_it.next()) |val| {
+        // Validate EVERY Host header against loopback to block DNS rebinding even without Origin.
+        if (!isLoopbackHost(val)) {
+            sendSimpleResponse(fd, "403 Forbidden", "text/plain", "Forbidden non-loopback Host");
+            return;
+        }
     }
-    if (host_forbidden) {
-        sendSimpleResponse(fd, "403 Forbidden", "text/plain", "Forbidden non-loopback Host");
-        return;
-    }
-    if (bad_framing) {
+    var te_it = http_head.fields(head, "transfer-encoding");
+    if (te_it.next() != null) {
         sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Unsupported Transfer-Encoding or duplicate Content-Length");
         return;
     }
+    var content_length: usize = 0;
+    var has_content_length = false;
+    var cl_it = http_head.fields(head, "content-length");
+    if (cl_it.next()) |cl_val| {
+        if (cl_it.next() != null) {
+            sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Unsupported Transfer-Encoding or duplicate Content-Length");
+            return;
+        }
+        content_length = http_head.digits(cl_val, 10) orelse {
+            sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Invalid Content-Length");
+            return;
+        };
+        has_content_length = true;
+    }
+    const auth_hdr = http_head.value(head, "authorization");
     if (self.auth_key_owned) |key| {
         if (!bearerMatches(key, auth_hdr)) {
             sendSimpleResponse(fd, "401 Unauthorized", "text/plain", "Unauthorized");
@@ -1115,9 +1092,9 @@ test "mcp_http_server: isLoopbackHost/Origin enforces strict port digits and cas
     try std.testing.expect(!isLoopbackHost("[::1]:65536"));
     try std.testing.expect(!isLoopbackHost("[::1]:+8080"));
     try std.testing.expect(!isLoopbackHost("[::1]:8_0"));
-    try std.testing.expectEqual(@as(?usize, 0), parseStrictContentLength("0"));
-    try std.testing.expectEqual(@as(?usize, 0), parseStrictContentLength("00"));
-    try std.testing.expectEqual(@as(?usize, null), parseStrictContentLength("99999999999999999999999999999"));
+    try std.testing.expectEqual(@as(?usize, 0), http_head.digits("0", 10));
+    try std.testing.expectEqual(@as(?usize, 0), http_head.digits("00", 10));
+    try std.testing.expectEqual(@as(?usize, null), http_head.digits("99999999999999999999999999999", 10));
 
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -1155,6 +1132,17 @@ test "mcp_http_server: isLoopbackHost/Origin enforces strict port digits and cas
         const resp = try sendRawHttp(a, p, req);
         defer a.free(resp);
         try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 403 "));
+    }
+    // Malformed HTTP heads (whitespace before colon, bare LF, duplicate Host, HTTP/2) are refused 400 by `http_head.check`.
+    for ([_][]const u8{
+        "GET /board/messages HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n",
+        "GET /board/messages HTTP/1.1\r\nHost: 127.0.0.1\nX-A: b\r\n\r\n",
+        "GET /board/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: localhost\r\n\r\n",
+        "GET /board/messages HTTP/2\r\nHost: 127.0.0.1\r\n\r\n",
+    }) |bad_head| {
+        const resp = try sendRawHttp(a, p, bad_head);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 "));
     }
 }
 
@@ -1397,12 +1385,7 @@ const TestMockSushiSse = struct {
             if (n <= 0) break;
             total += @intCast(n);
             if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |sep| {
-                var cl: usize = 0;
-                if (std.ascii.findIgnoreCase(req_buf[0..sep], "content-length:")) |ci| {
-                    const rest = req_buf[ci + "content-length:".len .. sep];
-                    const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
-                    cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
-                }
+                const cl = if (http_head.value(req_buf[0..sep], "content-length")) |v| http_head.digits(v, 10) orelse 0 else 0;
                 if (total >= sep + 4 + cl) break;
             }
         }

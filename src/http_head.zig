@@ -282,6 +282,14 @@ pub fn digits(text: []const u8, base: u8) ?usize {
     return n;
 }
 
+/// Strict decimal TCP port parser (`1..65535`, no leading zero, no sign or underscores).
+pub fn parseStrictPort(s: []const u8) ?u16 {
+    if (s.len == 0 or s.len > 5 or s[0] == '0') return null;
+    const p = digits(s, 10) orelse return null;
+    if (p == 0 or p > std.math.maxInt(u16)) return null;
+    return @intCast(p);
+}
+
 /// How a request's body is framed, read once from its head (RFC 9112 §6.3).
 pub const Framing = union(enum) {
     length: usize,
@@ -373,6 +381,10 @@ test "http_head: digits alone, in base 10 or 16" {
     try t.expectEqual(@as(?usize, 0), digits("0", 16));
     inline for (.{ "", "+10", "-0", "+0", "1_0", "0_10", "1 0", "0x10" }) |s| try t.expect(digits(s, 16) == null);
     try t.expect(digits("99999999999999999999999", 10) == null);
+
+    try t.expectEqual(@as(?u16, 80), parseStrictPort("80"));
+    try t.expectEqual(@as(?u16, 65535), parseStrictPort("65535"));
+    inline for (.{ "", "0", "00", "080", "+80", "8_0", "65536", "999999" }) |s| try t.expect(parseStrictPort(s) == null);
 }
 
 test "http_head: the framing a head declares, and the ones refused" {
