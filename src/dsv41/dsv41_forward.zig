@@ -73,6 +73,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     if (total_rows == 0 or total_rows > cap) return error.Dsv41RowsWidth;
     const gpa = m.gpa;
     errdefer m.dropAhead();
+    defer m.dropDraftEngramWarm();
     transient_peak.begin();
     defer transient_peak.end(.decode, total_rows, null);
     const passes = try gpa.alloc(Pass, n);
@@ -1088,6 +1089,7 @@ pub fn lazyStartOk(m: *const Model) bool {
 /// reads the token for the Engram rows and the layers after. Text only (no image rows, no ahead ids).
 pub fn extendLazy(m: *Model, id: A, host: *[1]u32) !A {
     errdefer m.dropAhead();
+    defer m.dropDraftEngramWarm();
     const st = try dsv41_model.ensureState(m);
     transient_peak.begin();
     defer transient_peak.end(.decode, 1, null);
@@ -1236,10 +1238,14 @@ pub fn draftHeads(m: *Model, t1: u32, heads_wanted: Heads) !Draft {
 }
 
 pub fn draftMeasured(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !Draft {
+    return draftMeasuredWith(m, t1, heads_wanted, limit, meter, true);
+}
+
+fn draftMeasuredWith(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter, warm_engram: bool) !Draft {
     const width = @min(m.cfg.dspark.block, limit orelse m.cfg.dspark.block);
     transient_peak.begin();
     defer transient_peak.end(.draft, width, null);
-    return draftPass(m, t1, heads_wanted, width, meter);
+    return draftPass(m, t1, heads_wanted, width, meter, warm_engram);
 }
 
 /// Broadcast the projected embedding into every hyper-connection copy before the first draft stage.
@@ -1251,7 +1257,7 @@ pub fn draftStart(sc: *Scope, m: *const Model, emb: A, rows: usize, active: ?@im
     return sc.keep(start.out(x));
 }
 
-fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("../round_meter.zig").RoundMeter) !Draft {
+fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("../round_meter.zig").RoundMeter, warm_engram: bool) !Draft {
     const gpa = m.gpa;
     const saved_profile = m.profile;
     m.profile = null;
@@ -1270,7 +1276,12 @@ fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("
     const st = try dsv41_model.ensureState(m);
     const n = st.n;
     const ds = &(m.dspark orelse return error.Dsv41NoDspark);
-    dsv41_model.warmDraftEngram(m, st, t1);
+    if (warm_engram and saved_profile == null) {
+        dsv41_model.warmDraftEngram(m, st, t1);
+    } else {
+        m.dropDraftEngramWarm();
+    }
+    errdefer m.dropDraftEngramWarm();
     var sc = m.scope();
     defer sc.deinit();
     const hc = c.hc_mult;
@@ -1376,9 +1387,10 @@ pub fn draftBatch(
     if (n_reqs == 1) {
         const scope = try dsv41_model.enterForward(m, reqs[0]);
         defer scope.endForward();
-        out_drafts[0] = try draftMeasured(m, t1s[0], heads_wanted, widths[0], null);
+        out_drafts[0] = try draftMeasuredWith(m, t1s[0], heads_wanted, widths[0], null, false);
         return;
     }
+    m.dropDraftEngramWarm();
     const c = &m.cfg;
     const ds = &(m.dspark orelse return error.Dsv41NoDspark);
     const cap = m.servedJoinedRows();
@@ -1910,6 +1922,7 @@ pub fn cedFork(m: *const Model, p: *const Pass, want: Want) !?Pass {
 pub fn extendState(m: *Model, ids: []const u32, span: usize, vision: ?VisionRows, ahead: []const u32) !void {
     const split = m.ced_split orelse return error.Dsv41NoCedSplit;
     errdefer m.dropAhead();
+    defer m.dropDraftEngramWarm();
     const st = try dsv41_model.ensureState(m);
     if (st.verify != null or ids.len <= m.cfg.window) return error.Dsv41NoCedSplit;
     transient_peak.begin();

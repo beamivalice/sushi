@@ -323,6 +323,9 @@ pub const Model = struct {
     rows_lm_head_nax: ?bool = null,
     /// The next chunk's Engram rows, read while this one runs; the next pass takes them when its row ids are the same.
     engram_ahead: ?*engram.Prefetch = null,
+    /// Table-0 Engram warmup started during solo `draftPass` to populate `engrams[0].table.cache` before Layer 1.
+    /// Kept separate from `engram_ahead` so `prefetchEngram` never cancels or blocks on it before Layer 0 submits.
+    draft_engram_warm: ?*engram.Prefetch = null,
     /// Persistent worker pool for Engram prefetch and multi-part shard preads.
     engram_pool: ?*engram.ReadPool = null,
     engram_ahead_used: u64 = 0,
@@ -913,9 +916,15 @@ pub const Model = struct {
         return made;
     }
 
+    pub fn dropDraftEngramWarm(self: *Model) void {
+        if (self.draft_engram_warm) |pf| pf.finish();
+        self.draft_engram_warm = null;
+    }
+
     pub fn dropAhead(self: *Model) void {
         if (self.engram_ahead) |pf| pf.finish();
         self.engram_ahead = null;
+        self.dropDraftEngramWarm();
     }
 
     /// Whether this model's forwards (decode, DSpark rounds and prefill chunks of every width) run on the engine of our
@@ -4546,6 +4555,7 @@ pub fn extendVision(m: *Model, ids: []const u32, want: Want, span: usize, vision
 /// this chunk runs, and the next pass starts with them when it is that chunk. Any other pass reads its own.
 pub fn extendAhead(m: *Model, ids: []const u32, want: Want, span: usize, vision: ?VisionRows, ahead: []const u32) !A {
     errdefer m.dropAhead();
+    defer m.dropDraftEngramWarm();
     const st = try ensureState(m);
     transient_peak.begin();
     defer transient_peak.end(if (st.verify != null) .verify else if (ids.len > NARROW_ROWS) .prefill_chunk else .decode, ids.len, null);
@@ -4640,22 +4650,29 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
 
 /// Prefetches `t1`'s Table-0 Engram rows on `m.engram_pool` while the GPU runs `draftPass`,
 /// hiding Layer 1's `t1` SSD reads behind the draft pass without blocking on Table 1.
+/// Stored in `m.draft_engram_warm` (separate from `m.engram_ahead`) so `prefetchEngram` does not
+/// cancel or wait on it before Layer 0 submits; joined/freed after verify or on next draft/reset/deinit.
 pub fn warmDraftEngram(m: *Model, st: *const State, t1: u32) void {
+    m.dropDraftEngramWarm();
     if (plan_api.session.mode == .dry) return;
-    if (m.engrams.len == 0 or m.engram_pool == null or !m.decode_engram_ahead or m.engram_ahead != null) return;
+    const pool = m.engram_pool orelse return;
+    if (m.engrams.len == 0 or !m.decode_engram_ahead or m.tap != null or m.profile != null) return;
     const hs = &(m.hash orelse return);
+    const e0 = &m.engrams[0];
+    const cache = e0.table.cache orelse return;
+    if (e0.wkv.stq == null) return;
     const nc = hs.cols();
-    if (nc == 0 or nc > engram.MAX_COLS) return;
-    const n_total = hs.n_layers * nc;
+    const n_layers = hs.n_layers;
+    if (n_layers == 0 or n_layers != m.engrams.len or nc == 0 or nc > engram.MAX_COLS) return;
+    const n_total = n_layers * nc;
     var all_rows: [cfg_mod.max_engram * engram.MAX_COLS]u32 = undefined;
     if (n_total > all_rows.len) return;
     const comp = [1]u32{m.compressedId(t1)};
     hs.rows(st.hist.items, &comp, all_rows[0..n_total]);
     const mine0 = all_rows[0..nc];
-    const cache = m.engrams[0].table.cache orelse return;
     if (cache.hasAll(mine0)) return;
-    const tables = [_]*const engram.Table{&m.engrams[0].table};
-    m.engram_ahead = engram.Prefetch.startWithPool(m.engram_pool, m.gpa, &tables, &.{.{ .at = st.n, .len = 1, .ids = mine0 }}, nc, 1) catch null;
+    const tables = [_]*const engram.Table{&e0.table};
+    m.draft_engram_warm = engram.Prefetch.startWithPool(pool, m.gpa, &tables, &.{.{ .at = st.n, .len = 1, .ids = mine0 }}, nc, 1) catch null;
 }
 
 /// Starts reading the rows of `p.ahead` (a chunk of the request after this one) once this pass's own are in RAM, so they

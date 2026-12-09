@@ -1274,8 +1274,8 @@ pub fn dsv41DraftMeasured(self: *Trunk, ctx: *ForwardCtx, t1: u32, limit: ?u32, 
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         try syncReqStateIfNeeded(m, req, 0);
         if (req) |r| r.tp_led = true;
-        const rid: u64 = if (req) |r| @intFromPtr(r) else 0;
-        try tp.lead(.draft, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = limit orelse 0, .flags = @intFromBool(limit != null) }, &.{t1});
+        const w = encodeDraftWire(req, t1, limit);
+        try tp.lead(.draft, w.hdr, w.body[0..w.len]);
     }
     m.s = self.s;
     if (m.onEngine()) _ = dsv41_model.ownBegin(m);
@@ -1393,10 +1393,9 @@ fn reqIdOf(req: ?*dsv41_model.Request) u64 {
 }
 
 fn syncReqStateIfNeeded(m: *dsv41_model.Model, req: ?*dsv41_model.Request, goal: usize) !void {
-    const r = req orelse return;
-    const st = &(r.state orelse return);
+    const st = if (req) |r| &(r.state orelse return) else &(m.dec_state orelse return);
     if (!st.tp_sync_needed or st.n == 0) return;
-    try leadRestoreState(m, r, st, @max(goal, st.reach));
+    try leadRestoreState(m, req, st, @max(goal, st.reach));
     st.tp_sync_needed = false;
 }
 
@@ -1407,17 +1406,22 @@ fn leadRestoreState(m: *dsv41_model.Model, req: ?*dsv41_model.Request, st: *cons
     defer m.gpa.free(bytes);
     const total_u64: u64 = bytes.len;
     const hist = st.hist.items;
-    const body = try m.gpa.alloc(u32, 4 + hist.len);
+    const step = ablation.tpStepPayload(if (req) |r| r.ablation else null);
+    const meta_words: usize = if (step.flags == 0) 4 else 5;
+    const body = try m.gpa.alloc(u32, meta_words + hist.len);
     defer m.gpa.free(body);
     body[0] = @truncate(rid);
     body[1] = @truncate(rid >> 32);
     body[2] = @truncate(total_u64);
     body[3] = @truncate(total_u64 >> 32);
-    @memcpy(body[4..], hist);
+    if (step.flags != 0) body[4] = step.profile_idx;
+    @memcpy(body[meta_words..], hist);
     try tp.lead(.restore_state, .{
         .pos = @intCast(st.n),
         .rows = @intCast(hist.len),
         .arg = @intCast(@min(goal, std.math.maxInt(u32))),
+        .flags = step.flags,
+        .strength_bits = step.strength_bits,
     }, body);
     try tp.bcastBytes(bytes);
 }
@@ -1521,19 +1525,87 @@ fn leadForwardRows(gpa: std.mem.Allocator, segs: []const dsv41_forward.Seg, lazy
     try tp.lead(.forward_rows, .{ .rows = @intCast(segs.len) }, body);
 }
 
+const draft_batch_entry_words: usize = 7;
+
+fn encodeDraftWire(req: ?*dsv41_model.Request, t1: u32, limit: ?u32) struct { hdr: tp.Header, body: [2]u32, len: usize } {
+    const rid = reqIdOf(req);
+    const step = ablation.tpStepPayload(if (req) |r| r.ablation else null);
+    return .{
+        .hdr = .{
+            .pos = @truncate(rid),
+            .arg = @truncate(rid >> 32),
+            .rows = limit orelse 0,
+            .flags = @as(u32, @intFromBool(limit != null)) | step.flags,
+            .strength_bits = step.strength_bits,
+        },
+        .body = .{ t1, step.profile_idx },
+        .len = if (step.flags != 0) 2 else 1,
+    };
+}
+
+fn decodeDraftWire(m: *const dsv41_model.Model, hdr: tp.Header, payload: []const u32) !struct { rid: u64, limit: ?u32, t1: u32, active: ?ablation.Active } {
+    const min_words: usize = if (hdr.hasAblate()) 2 else 1;
+    if (payload.len < min_words) return error.Dsv41InvalidTpPayload;
+    const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
+    const active = try activeFromStep(m, hdr.flags, hdr.strength_bits, if (hdr.hasAblate()) payload[1] else 0);
+    if (rid == 0 and active != null) return error.Dsv41InvalidTpPayload;
+    return .{
+        .rid = rid,
+        .limit = if ((hdr.flags & 1) != 0) hdr.rows else null,
+        .t1 = payload[0],
+        .active = active,
+    };
+}
+
+fn encodeDraftBatchEntry(dst: []u32, rid: u64, t1: u32, width: u32, active: ?ablation.Active) void {
+    const step = ablation.tpStepPayload(active);
+    dst[0..draft_batch_entry_words].* = .{
+        @truncate(rid),
+        @truncate(rid >> 32),
+        t1,
+        width,
+        step.flags,
+        step.strength_bits,
+        step.profile_idx,
+    };
+}
+
+fn decodeDraftBatchEntry(m: *const dsv41_model.Model, src: []const u32) !struct { rid: u64, t1: u32, width: u32, active: ?ablation.Active } {
+    if (src.len < draft_batch_entry_words) return error.Dsv41InvalidTpPayload;
+    return .{
+        .rid = @as(u64, src[0]) | (@as(u64, src[1]) << 32),
+        .t1 = src[2],
+        .width = src[3],
+        .active = try activeFromStep(m, src[4], src[5], src[6]),
+    };
+}
+
+fn decodeRestoreStateWire(m: *const dsv41_model.Model, hdr: tp.Header, payload: []const u32) !struct { rid: u64, total_bytes: usize, hist: []const u32, active: ?ablation.Active } {
+    const meta_words: usize = if (hdr.hasAblate()) 5 else 4;
+    if (payload.len < meta_words) return error.Dsv41InvalidTpPayload;
+    const rid: u64 = @as(u64, payload[0]) | (@as(u64, payload[1]) << 32);
+    const total_u64: u64 = @as(u64, payload[2]) | (@as(u64, payload[3]) << 32);
+    const hist_len: usize = hdr.rows;
+    if (payload.len - meta_words < hist_len) return error.Dsv41InvalidTpPayload;
+    const active = try activeFromStep(m, hdr.flags, hdr.strength_bits, if (hdr.hasAblate()) payload[4] else 0);
+    if (rid == 0 and active != null) return error.Dsv41InvalidTpPayload;
+    return .{
+        .rid = rid,
+        .total_bytes = @intCast(total_u64),
+        .hist = payload[meta_words..][0..hist_len],
+        .active = active,
+    };
+}
+
 fn leadDraftBatch(gpa: std.mem.Allocator, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, planned: bool) !void {
-    const body = try gpa.alloc(u32, 1 + reqs.len * 4);
+    const body = try gpa.alloc(u32, 1 + reqs.len * draft_batch_entry_words);
     defer gpa.free(body);
     body[0] = @intCast(reqs.len);
     var at: usize = 1;
     for (reqs, t1s, widths) |r, t1, w| {
         r.tp_led = true;
-        const rid: u64 = @intFromPtr(r);
-        body[at] = @truncate(rid);
-        body[at + 1] = @truncate(rid >> 32);
-        body[at + 2] = t1;
-        body[at + 3] = w;
-        at += 4;
+        encodeDraftBatchEntry(body[at..], @intFromPtr(r), t1, w, r.ablation);
+        at += draft_batch_entry_words;
     }
     try tp.lead(.draft_batch, .{ .rows = @intCast(reqs.len), .flags = @intFromBool(planned) }, body);
 }
@@ -1728,18 +1800,16 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 if (active != null and m.onEngine()) mlx.engine.trim();
             },
             .draft => {
-                if (payload.len < 1) return error.Dsv41InvalidTpPayload;
-                const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
-                const limit: ?u32 = if (hdr.flags != 0) hdr.rows else null;
-                const t1 = payload[0];
-                const req = try resolveFollowerReq(gpa, m, &req_map, rid);
+                const dw = try decodeDraftWire(m, hdr, payload);
+                const req = try resolveFollowerReq(gpa, m, &req_map, dw.rid);
+                if (req) |r| r.ablation = dw.active;
                 var fake_cache = self.cache;
                 var ctx = self.defaultCtx();
                 ctx.cache = &fake_cache;
                 ctx.arch_ctx.dsv41.request = req;
-                var dr = try dsv41DraftMeasured(self, &ctx, t1, limit, null);
+                var dr = try dsv41DraftMeasured(self, &ctx, dw.t1, dw.limit, null);
                 dr.deinit();
-                if (req != null and req.?.ablation != null and m.onEngine()) mlx.engine.trim();
+                if (dw.active != null and m.onEngine()) mlx.engine.trim();
             },
             .verify => {
                 if (payload.len < hdr.rows) return error.Dsv41InvalidTpPayload;
@@ -1846,25 +1916,26 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 if (payload.len < 1) return error.Dsv41InvalidTpPayload;
                 const count: usize = payload[0];
                 if (count > 16) return error.Dsv41RowsWidth;
-                if (payload.len - 1 < count * 4) return error.Dsv41InvalidTpPayload;
+                if (payload.len - 1 != count * draft_batch_entry_words) return error.Dsv41InvalidTpPayload;
                 var reqs_buf: [16]*dsv41_model.Request = undefined;
                 var t1s_buf: [16]u32 = undefined;
                 var widths_buf: [16]u32 = undefined;
                 var drafts_buf: [16]dsv41_forward.Draft = undefined;
+                var has_ablation = false;
                 var at: usize = 1;
                 for (0..count) |i| {
-                    const rid: u64 = @as(u64, payload[at]) | (@as(u64, payload[at + 1]) << 32);
-                    reqs_buf[i] = (try resolveFollowerReq(gpa, m, &req_map, rid)) orelse return error.Dsv41NoRequest;
-                    t1s_buf[i] = payload[at + 2];
-                    widths_buf[i] = payload[at + 3];
-                    at += 4;
+                    const entry = try decodeDraftBatchEntry(m, payload[at..]);
+                    const req = (try resolveFollowerReq(gpa, m, &req_map, entry.rid)) orelse return error.Dsv41NoRequest;
+                    req.ablation = entry.active;
+                    if (entry.active != null) has_ablation = true;
+                    reqs_buf[i] = req;
+                    t1s_buf[i] = entry.t1;
+                    widths_buf[i] = entry.width;
+                    at += draft_batch_entry_words;
                 }
                 try dsv41DraftBatch(self, reqs_buf[0..count], t1s_buf[0..count], widths_buf[0..count], drafts_buf[0..count], hdr.flags != 0);
                 for (drafts_buf[0..count]) |*d| d.deinit();
-                if (m.onEngine()) for (reqs_buf[0..count]) |r| if (r.ablation != null) {
-                    mlx.engine.trim();
-                    break;
-                };
+                if (has_ablation and m.onEngine()) mlx.engine.trim();
             },
             .drop_req => {
                 const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
@@ -1875,20 +1946,15 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
             },
             .reserve_req => {},
             .restore_state => {
-                if (payload.len < 4) return error.Dsv41InvalidTpPayload;
-                const rid: u64 = @as(u64, payload[0]) | (@as(u64, payload[1]) << 32);
-                const total_u64: u64 = @as(u64, payload[2]) | (@as(u64, payload[3]) << 32);
-                const total_bytes: usize = @intCast(total_u64);
-                const hist_len: usize = hdr.rows;
-                if (payload.len - 4 < hist_len) return error.Dsv41InvalidTpPayload;
-                const hist = payload[4..][0..hist_len];
-                const buf = try gpa.alloc(u8, total_bytes);
+                const rw = try decodeRestoreStateWire(m, hdr, payload);
+                const buf = try gpa.alloc(u8, rw.total_bytes);
                 defer gpa.free(buf);
                 try tp.bcastBytes(buf);
-                const req = try resolveFollowerReq(gpa, m, &req_map, rid);
+                const req = try resolveFollowerReq(gpa, m, &req_map, rw.rid);
+                if (req) |r| r.ablation = rw.active;
                 const scope = try dsv41_model.enterForward(m, req);
                 defer scope.endForward();
-                try dsv41_snapshot.unpackRestoredState(m, hdr.pos, hdr.arg, hist, buf);
+                try dsv41_snapshot.unpackRestoredState(m, hdr.pos, hdr.arg, rw.hist, buf);
             },
         }
     }
@@ -3085,4 +3151,333 @@ test "dsv41VerifyImpl: multi-row sharded greedy verify respects suppress_mask, w
         xfm.suppress_mask = tiny_mask;
         try t.expectError(error.Dsv41InvalidTpPayload, dsv41VerifyImpl(&xfm, &ctx, &verify_ids));
     }
+}
+
+test "dsv41 model: warmDraftEngram uses draft_engram_warm, enforces guards, skips draftBatch n_reqs == 1, and cleans up on error" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const head_dim: u32 = 64;
+    const sdim: u32 = head_dim / 32;
+    const geom: dsv41_config.Engram = .{
+        .n = 1,
+        .layers = .{ 1, 0, 0, 0 },
+        .hash_ids = .{ 1, 0, 0, 0 },
+        .rows = .{ 17, 0, 0, 0 },
+        .max_ngram = 2,
+        .vocab_size = 16,
+        .heads = 1,
+        .head_dim = head_dim,
+        .pad_id = 0,
+        .compressed_vocab = 16,
+    };
+    const hash = try dsv41_engram.Hash.init(geom, 0);
+
+    const w_bytes: usize = @intCast(geom.rows[0] * head_dim);
+    const s_bytes: usize = @intCast(geom.rows[0] * sdim);
+    var hdr_buf: [512]u8 = undefined;
+    const hdr = try std.fmt.bufPrint(&hdr_buf, "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"layers.1.engram.embed.scale\":{{\"dtype\":\"F8_E8M0\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{
+        geom.rows[0], head_dim, w_bytes, geom.rows[0], sdim, w_bytes, w_bytes + s_bytes,
+    });
+    const raw_file = try t.allocator.alloc(u8, 8 + hdr.len + w_bytes + s_bytes);
+    defer t.allocator.free(raw_file);
+    std.mem.writeInt(u64, raw_file[0..8], hdr.len, .little);
+    @memcpy(raw_file[8 .. 8 + hdr.len], hdr);
+    @memset(raw_file[8 + hdr.len ..][0..w_bytes], 0x38);
+    @memset(raw_file[8 + hdr.len + w_bytes ..][0..s_bytes], 127);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = raw_file });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var table = try dsv41_engram.openTable(t.allocator, dir, 1, geom.rows[0], head_dim);
+    defer table.close();
+    var row_cache = try dsv41_engram.RowCache.init(t.allocator, 64, head_dim, sdim);
+    defer row_cache.deinit();
+    table.cache = &row_cache;
+
+    var pool = try dsv41_engram.ReadPool.create(t.allocator);
+    defer pool.destroy();
+
+    var token_map: [16]u32 = undefined;
+    for (&token_map, 0..) |*v, i| v.* = @intCast(i);
+    const dummy_stq: dsv41_weights.Stq = undefined;
+    var engram_layers = [_]dsv41_weights.EngramLayer{.{
+        .layer = 1,
+        .wkv = .{ .w = .{ .ctx = null }, .stq = dummy_stq },
+        .qk = .{ .ctx = null },
+        .table = table,
+    }};
+
+    const none: mlx.mlx_array = .{ .ctx = null };
+    const emb_vals: [16 * 64]f32 = @splat(0);
+    const emb_w = try mlx.newData(&emb_vals, &.{ 16, 64 }, .float32);
+    defer _ = mlx.mlx_array_free(emb_w);
+    var m: dsv41_model.Model = .{
+        .gpa = t.allocator,
+        .s = mlx.mlx_default_cpu_stream_new(),
+        .cfg = .{
+            .layers = 2,
+            .dim = 64,
+            .vocab = 16,
+            .hc_mult = 4,
+            .engram = geom,
+            .dspark = .{ .block = 2, .noise_id = 0 },
+        },
+        .on_engine = false,
+        .serves_rows = true,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = emb_w },
+        .head = .{ .w = none },
+        .layers = &.{},
+        .norm = none,
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+        .engrams = &engram_layers,
+        .hash = hash,
+        .token_map = &token_map,
+        .engram_pool = null,
+        .decode_engram_ahead = true,
+        .dspark = .{
+            .main_proj = .{ .w = none },
+            .main_norm = none,
+            .norm = none,
+            .markov_embed = none,
+            .markov_head = none,
+            .conf = none,
+            .banks = &.{},
+            .stq = &.{},
+        },
+    };
+    defer {
+        m.dropAhead();
+        _ = mlx.mlx_stream_free(m.s);
+    }
+
+    var st0: dsv41_store.State = .{ .gpa = t.allocator, .layers = &.{}, .n = 1 };
+    defer st0.deinit();
+    try st0.hist.append(t.allocator, 1);
+
+    // 1. Guards: engram_pool == null, decode_engram_ahead == false, wkv.stq == null, hs.n_layers == 0 / mismatch, tap/profile != null.
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null and m.engram_ahead == null);
+
+    m.engram_pool = pool;
+    m.decode_engram_ahead = false;
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null);
+    m.decode_engram_ahead = true;
+
+    engram_layers[0].wkv.stq = null;
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null);
+    engram_layers[0].wkv.stq = dummy_stq;
+
+    m.hash.?.n_layers = 0;
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null);
+    m.hash.?.n_layers = 2;
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null);
+    m.hash.?.n_layers = 1;
+
+    var dummy_profile: dsv41_weights.Profile = undefined;
+    m.profile = &dummy_profile;
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null);
+    m.profile = null;
+
+    const dummy_tap: dsv41_model.Tap = undefined;
+    m.tap = dummy_tap;
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null);
+    m.tap = null;
+
+    // 2. Cache miss: stores prefetch in `m.draft_engram_warm` (NOT `m.engram_ahead`), and `prefetchEngram`
+    //    for a multi-token verify pass does NOT cancel or clear `m.draft_engram_warm` before Layer 0.
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm != null);
+    try t.expect(m.engram_ahead == null);
+    {
+        var pass_rows: [2]u32 = undefined;
+        hash.rows(st0.hist.items, &.{ 3, 4 }, &pass_rows);
+        var pass: dsv41_model.Pass = .{
+            .st = &st0,
+            .ids = &.{ 3, 4 },
+            .p0 = st0.n,
+            .span = dsv41_weights.SPAN,
+            .rows = &pass_rows,
+            .x = none,
+            .cpre = none,
+            .sh = try dsv41_weights.Shared.init(t.allocator, 1),
+        };
+        defer pass.sh.deinit(t.allocator);
+        try dsv41_model.prefetchEngram(&m, &pass);
+        defer if (pass.engram_pf) |pf| pf.finish();
+        try t.expect(m.draft_engram_warm != null);
+        if (pass.engram_pf) |pf| {
+            const raw = try pf.take(st0.n, 0, 0);
+            raw.deinit(t.allocator);
+        }
+    }
+    m.dropDraftEngramWarm();
+    try t.expect(m.draft_engram_warm == null);
+
+    var tok3_row: [1]u32 = undefined;
+    hash.rows(st0.hist.items, &.{3}, &tok3_row);
+    try t.expect(row_cache.hasAll(&tok3_row));
+
+    // 3. Cache hit: already cached in RowCache -> zero redundant prefetch.
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null);
+
+    // 4. `draftPass` error unwind: bad ablation direction fails in `draftStart` AFTER `warmDraftEngram`,
+    //    and `errdefer m.dropDraftEngramWarm()` cleans up `m.draft_engram_warm`.
+    var req0: dsv41_model.Request = .{ .ablation = .{ .direction = &.{1}, .strength = 0.5, .profile_idx = 0, .hash = 1 } };
+    defer req0.deinit();
+    req0.state = .{ .gpa = t.allocator, .layers = &.{}, .n = 1 };
+    try req0.state.?.hist.append(t.allocator, 1);
+    {
+        const scope = try dsv41_model.enterForward(&m, &req0);
+        defer scope.endForward();
+        try t.expectError(error.Dsv41ProjectionShape, dsv41_forward.draftMeasured(&m, 9, .none, 1, null));
+    }
+    try t.expect(m.draft_engram_warm == null);
+    try t.expect(m.engram_ahead == null);
+
+    // 5. `draftBatch` (`n_reqs == 1`): skips `warmDraftEngram` (leaves uncached token un-warmed and clears any prior warm).
+    var fresh_cache = try dsv41_engram.RowCache.init(t.allocator, 64, head_dim, sdim);
+    defer fresh_cache.deinit();
+    engram_layers[0].table.cache = &fresh_cache;
+    dsv41_model.warmDraftEngram(&m, &req0.state.?, 5);
+    try t.expect(m.draft_engram_warm != null);
+    var drafts: [1]dsv41_forward.Draft = undefined;
+    try t.expectError(error.Dsv41ProjectionShape, dsv41_forward.draftBatch(&m, &.{&req0}, &.{11}, &.{1}, .none, &drafts));
+    try t.expect(m.draft_engram_warm == null);
+    try t.expect(m.engram_ahead == null);
+    var tok11_row: [1]u32 = undefined;
+    hash.rows(req0.state.?.hist.items, &.{11}, &tok11_row);
+    try t.expect(!fresh_cache.hasAll(&tok11_row));
+}
+
+test "dsv41 serving: syncReqStateIfNeeded handles unbound dec_state and draft/draft_batch/restore_state propagate ablation" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const host = mlx.engine.enter(mlx.engine.stream());
+    defer host.end();
+
+    const dir = [_]f32{ 0.6, 0.8, 0, 0 };
+    var profiles = [_]ablation.Profile{.{
+        .name = "p0",
+        .direction = &dir,
+        .hash = 0x1234_5678,
+    }};
+    var reg: ablation.Registry = .{
+        .arena = .init(t.allocator),
+        .profiles = &profiles,
+        .key_digest = @splat(0),
+    };
+    defer reg.deinit();
+
+    const none: mlx.mlx_array = .{ .ctx = null };
+    var m: dsv41_model.Model = .{
+        .gpa = t.allocator,
+        .s = mlx.engine.stream(),
+        .cfg = .{ .layers = 0, .dim = 4, .vocab = 16 },
+        .on_engine = true,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = none },
+        .head = .{ .w = none },
+        .layers = &.{},
+        .norm = none,
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+        .profile_registry = &reg,
+    };
+
+    // 1. Unbound `m.dec_state` (`req == null`): `n == 0` stays untouched; `n > 0` syncs and clears `tp_sync_needed`.
+    m.dec_state = .{ .gpa = t.allocator, .layers = &.{}, .n = 0, .tp_sync_needed = true };
+    defer if (m.dec_state) |*st| st.deinit();
+    try syncReqStateIfNeeded(&m, null, 0);
+    try t.expect(m.dec_state.?.tp_sync_needed);
+
+    m.dec_state.?.n = 3;
+    try m.dec_state.?.hist.appendSlice(t.allocator, &.{ 1, 2, 3 });
+    try syncReqStateIfNeeded(&m, null, 0);
+    try t.expect(!m.dec_state.?.tp_sync_needed);
+
+    // Bound `req` also syncs and marks `tp_led = true`.
+    const active: ablation.Active = .{ .direction = &dir, .strength = 0.75, .profile_idx = 0, .hash = 0x1234_5678 };
+    var req_a: dsv41_model.Request = .{ .ablation = active };
+    defer req_a.deinit();
+    req_a.state = .{ .gpa = t.allocator, .layers = &.{}, .n = 2, .tp_sync_needed = true };
+    try syncReqStateIfNeeded(&m, &req_a, 0);
+    try t.expect(!req_a.state.?.tp_sync_needed);
+    try t.expect(req_a.tp_led);
+
+    // 2. `.draft` wire encode/decode preserves `limit == null` vs `limit != null` alongside `flag_ablate`.
+    var req_plain: dsv41_model.Request = .{};
+    const w_plain = encodeDraftWire(&req_plain, 42, null);
+    try t.expectEqual(@as(usize, 1), w_plain.len);
+    const d_plain = try decodeDraftWire(&m, w_plain.hdr, w_plain.body[0..w_plain.len]);
+    try t.expectEqual(@intFromPtr(&req_plain), d_plain.rid);
+    try t.expectEqual(@as(?u32, null), d_plain.limit);
+    try t.expectEqual(@as(u32, 42), d_plain.t1);
+    try t.expect(d_plain.active == null);
+
+    const w_abl_nolim = encodeDraftWire(&req_a, 77, null);
+    try t.expectEqual(@as(usize, 2), w_abl_nolim.len);
+    try t.expect(w_abl_nolim.hdr.hasAblate());
+    try t.expectEqual(@as(u32, 0), w_abl_nolim.hdr.flags & 1);
+    const d_abl_nolim = try decodeDraftWire(&m, w_abl_nolim.hdr, w_abl_nolim.body[0..w_abl_nolim.len]);
+    try t.expectEqual(@as(?u32, null), d_abl_nolim.limit);
+    try t.expectEqual(@as(u32, 77), d_abl_nolim.t1);
+    try t.expectApproxEqAbs(@as(f32, 0.75), d_abl_nolim.active.?.strength, 1e-6);
+    try t.expectEqual(@as(u32, 0), d_abl_nolim.active.?.profile_idx);
+
+    const w_abl_lim = encodeDraftWire(&req_a, 88, 5);
+    const d_abl_lim = try decodeDraftWire(&m, w_abl_lim.hdr, w_abl_lim.body[0..w_abl_lim.len]);
+    try t.expectEqual(@as(?u32, 5), d_abl_lim.limit);
+    try t.expectEqual(@as(u32, 88), d_abl_lim.t1);
+    try t.expectEqual(@as(u32, 0), d_abl_lim.active.?.profile_idx);
+
+    // Truncated ablated `.draft` and unbound ablated `.draft` are rejected.
+    try t.expectError(error.Dsv41InvalidTpPayload, decodeDraftWire(&m, w_abl_nolim.hdr, w_abl_nolim.body[0..1]));
+    var unbound_abl_hdr = w_abl_nolim.hdr;
+    unbound_abl_hdr.pos = 0;
+    unbound_abl_hdr.arg = 0;
+    try t.expectError(error.Dsv41InvalidTpPayload, decodeDraftWire(&m, unbound_abl_hdr, w_abl_nolim.body[0..2]));
+
+    // 3. `.draft_batch` entries preserve mixed plain/ablated requests and reject unknown profile indices.
+    var batch_buf: [draft_batch_entry_words * 2]u32 = undefined;
+    encodeDraftBatchEntry(batch_buf[0..draft_batch_entry_words], @intFromPtr(&req_plain), 10, 3, null);
+    encodeDraftBatchEntry(batch_buf[draft_batch_entry_words..], @intFromPtr(&req_a), 20, 5, active);
+    const e0 = try decodeDraftBatchEntry(&m, batch_buf[0..draft_batch_entry_words]);
+    const e1 = try decodeDraftBatchEntry(&m, batch_buf[draft_batch_entry_words..]);
+    try t.expectEqual(@as(u32, 10), e0.t1);
+    try t.expectEqual(@as(u32, 3), e0.width);
+    try t.expect(e0.active == null);
+    try t.expectEqual(@as(u32, 20), e1.t1);
+    try t.expectEqual(@as(u32, 5), e1.width);
+    try t.expectApproxEqAbs(@as(f32, 0.75), e1.active.?.strength, 1e-6);
+    var bad_entry = batch_buf[draft_batch_entry_words..].*;
+    bad_entry[6] = 9;
+    try t.expectError(error.AblationProfileUnknown, decodeDraftBatchEntry(&m, &bad_entry));
+
+    // 4. `.restore_state` wire decode handles both plain (`meta=4`) and ablated (`meta=5`) payloads.
+    const step = ablation.tpStepPayload(active);
+    const rid_a: u64 = @intFromPtr(&req_a);
+    const r_body = [_]u32{ @truncate(rid_a), @truncate(rid_a >> 32), 16, 0, step.profile_idx, 7, 8 };
+    const r_hdr: tp.Header = .{ .pos = 2, .rows = 2, .arg = 64, .flags = step.flags, .strength_bits = step.strength_bits };
+    const rw = try decodeRestoreStateWire(&m, r_hdr, &r_body);
+    try t.expectEqual(rid_a, rw.rid);
+    try t.expectEqual(@as(usize, 16), rw.total_bytes);
+    try t.expectEqualSlices(u32, &.{ 7, 8 }, rw.hist);
+    try t.expectApproxEqAbs(@as(f32, 0.75), rw.active.?.strength, 1e-6);
 }

@@ -373,9 +373,9 @@ pub const StqStream = struct {
                 }
             }
         }
-        if (m.adaptive_tp) if (m.dspark) |*ds| if (ds.stq.len > 0 and self.cfg.expert_dec != null and m.cfg.dspark.top_k > 0) {
+        if (@import("dsv41_mode.zig").dsparkSharded(m)) if (m.dspark) |*ds| if (ds.stq.len > 0 and self.cfg.expert_dec != null and m.cfg.dspark.top_k > 0) {
             const dk: usize = m.cfg.dspark.top_k;
-            const dmax: usize = @min(@max(@as(usize, m.cfg.dspark.block), 1), exl3.kernels.DECODE_ROWS_MAX);
+            const dmax: usize = @min(@max(@max(@as(usize, m.cfg.dspark.block), 1), m.servedJoinedRows()), w_mod.JOINED_NARROW_ROWS);
             var ds_seen: [8]WarmKey = undefined;
             var ds_seen_n: usize = 0;
             for (ds.stq, 0..) |*rb, si| {
@@ -404,6 +404,9 @@ pub const StqStream = struct {
                 for (1..dmax + 1) |rows| {
                     var sc = Scope.plain(engine.allocator, mlx.engine.stream());
                     defer sc.deinit();
+                    if (rows > exl3.kernels.DECODE_ROWS_MAX and rows <= w_mod.JOINED_NARROW_ROWS) {
+                        sc.rows = m.rowsOf(.rows);
+                    }
                     const host = mlx.engine.enter(sc.s);
                     defer host.end();
                     const ids = try engine.allocator.alloc(i32, rows * dk);
@@ -414,6 +417,17 @@ pub const StqStream = struct {
                     const wts = try sc.zeros(&.{ @intCast(rows), @intCast(dk) }, .float32);
                     const out = try moe_mod.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = m.sharedLayer(li, null) });
                     try sc_mod.evalAll(&.{out});
+                    if (rb.inter_lo != null and rows <= exl3.kernels.DECODE_ROWS_MAX) {
+                        if (w_mod.sharedBank(&m.layers[li])) |se| {
+                            const flat = try sc.reshape(try sc.astype(slots, .uint32), &.{@intCast(rows * dk)});
+                            const scores = try sc.reshape(wts, &.{@intCast(rows * dk)});
+                            exl3.kernels.setDecodeParams(self.cfg.expert_dec.?);
+                            if (try exl3.rate_groups.moeDecodeClampedSharedFused(sc.s, x, rb, flat, scores, @intCast(dk), m.act, se, @intFromFloat(self.cfg.swiglu_limit))) |fused| {
+                                defer _ = mlx.mlx_array_free(fused);
+                                try sc_mod.evalAll(&.{fused});
+                            }
+                        }
+                    }
                 }
             }
         };
