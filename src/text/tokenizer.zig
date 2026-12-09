@@ -1444,8 +1444,34 @@ fn matchOptionalSpaceAndPunct(text: []const u8, start: usize, rules: WordRules) 
 /// after consuming \s*.
 fn matchWhitespaceWithNewline(text: []const u8, start: usize) ?usize {
     var i: usize = start;
+    const sp: Vec16 = @splat(' ');
+    const tab: Vec16 = @splat('\t');
+    const vt: Vec16 = @splat(0x0B);
+    const ff: Vec16 = @splat(0x0C);
+    while (i + 16 <= text.len) {
+        const v: Vec16 = text[i..][0..16].*;
+        const non_nl_ws = maskOf(v == sp) | maskOf(v == tab) | maskOf(v == vt) | maskOf(v == ff);
+        if (non_nl_ws == 0xFFFF) {
+            i += 16;
+            continue;
+        }
+        i += @ctz(~non_nl_ws);
+        break;
+    }
     while (i < text.len and isWhitespace(text[i]) and text[i] != '\r' and text[i] != '\n') i += 1;
     if (i >= text.len or (text[i] != '\r' and text[i] != '\n')) return null;
+    const cr: Vec16 = @splat('\r');
+    const lf: Vec16 = @splat('\n');
+    while (i + 16 <= text.len) {
+        const v: Vec16 = text[i..][0..16].*;
+        const nl = maskOf(v == cr) | maskOf(v == lf);
+        if (nl == 0xFFFF) {
+            i += 16;
+            continue;
+        }
+        i += @ctz(~nl);
+        break;
+    }
     while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
     return i;
 }
@@ -1458,6 +1484,16 @@ fn matchTrailingWhitespace(text: []const u8, start: usize) ?usize {
     if (start >= text.len) return null;
     if (!isWhitespace(text[start])) return null;
     var end: usize = start;
+    while (end + 16 <= text.len) {
+        const v: Vec16 = text[end..][0..16].*;
+        const ws = asciiWsMask(v);
+        if (ws == 0xFFFF) {
+            end += 16;
+            continue;
+        }
+        end += @ctz(~ws);
+        break;
+    }
     while (end < text.len and isWhitespace(text[end])) end += 1;
     // text[start..end] is the maximal whitespace run starting at start.
     if (end == text.len) return end; // end of input — lookahead trivially OK
@@ -2812,6 +2848,26 @@ fn matchRuleNewline(text: []const u8, start: usize, rules: WordRules) ?usize {
     if (rules == .legacy) return matchWhitespaceWithNewline(text, start);
     var i = start;
     var last_newline: ?usize = null;
+    const cr: Vec16 = @splat('\r');
+    const lf: Vec16 = @splat('\n');
+    while (i + 16 <= text.len) {
+        const v: Vec16 = text[i..][0..16].*;
+        const ws = asciiWsMask(v);
+        const nl = maskOf(v == cr) | maskOf(v == lf);
+        if (ws == 0xFFFF) {
+            if (nl != 0) last_newline = i + (16 - @as(usize, @clz(nl)));
+            i += 16;
+            continue;
+        }
+        const run_len: usize = @ctz(~ws);
+        if (run_len > 0) {
+            const prefix_nl = nl & ((@as(u16, 1) << @intCast(run_len)) - 1);
+            if (prefix_nl != 0) last_newline = i + (16 - @as(usize, @clz(prefix_nl)));
+            i += run_len;
+        }
+        if (text[i] < 0x80) return last_newline;
+        break;
+    }
     while (i < text.len and wsAt(text, i, rules)) {
         const b = text[i];
         i += cpLenAt(text, i);
@@ -2823,6 +2879,25 @@ fn matchRuleTrailingWhitespace(text: []const u8, start: usize, rules: WordRules)
     if (rules == .legacy) return matchTrailingWhitespace(text, start);
     var i = start;
     var previous = start;
+    while (i + 16 <= text.len) {
+        const v: Vec16 = text[i..][0..16].*;
+        const ws = asciiWsMask(v);
+        if (ws == 0xFFFF) {
+            previous = i + 15;
+            i += 16;
+            continue;
+        }
+        const run_len: usize = @ctz(~ws);
+        if (run_len > 0) {
+            previous = i + run_len - 1;
+            i += run_len;
+        }
+        if (text[i] < 0x80) {
+            if (i == start) return null;
+            return if (previous > start) previous else null;
+        }
+        break;
+    }
     while (i < text.len and wsAt(text, i, rules)) {
         previous = i;
         i += cpLenAt(text, i);
@@ -4414,5 +4489,85 @@ test "Tokenizer.decode/decodeAppend: printable-ASCII block copy matches the per-
         try testing.expectEqual(@as(u8, 'a'), got_stream[0]);
         try testing.expectEqual(@as(u8, 'b'), got_stream[n + 1]);
         try testing.expectEqualSlices(u8, want.items, got_stream[1 .. n + 1]);
+    }
+}
+
+test "tokenizer: SIMD whitespace/newline matchers match scalar reference across lanes, tails, and Unicode whitespace" {
+    const Scalar = struct {
+        fn matchWsNl(text: []const u8, start: usize) ?usize {
+            var i: usize = start;
+            while (i < text.len and isWhitespace(text[i]) and text[i] != '\r' and text[i] != '\n') i += 1;
+            if (i >= text.len or (text[i] != '\r' and text[i] != '\n')) return null;
+            while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
+            return i;
+        }
+        fn matchTrailingWs(text: []const u8, start: usize) ?usize {
+            if (start >= text.len or !isWhitespace(text[start])) return null;
+            var end: usize = start;
+            while (end < text.len and isWhitespace(text[end])) end += 1;
+            if (end == text.len) return end;
+            return if (end - start >= 2) end - 1 else null;
+        }
+        fn matchRuleNl(text: []const u8, start: usize, rules: WordRules) ?usize {
+            if (rules == .legacy) return matchWsNl(text, start);
+            var i = start;
+            var last_newline: ?usize = null;
+            while (i < text.len and wsAt(text, i, rules)) {
+                const b = text[i];
+                i += cpLenAt(text, i);
+                if (b == '\r' or b == '\n') last_newline = i;
+            }
+            return last_newline;
+        }
+        fn matchRuleTrailing(text: []const u8, start: usize, rules: WordRules) ?usize {
+            if (rules == .legacy) return matchTrailingWs(text, start);
+            var i = start;
+            var previous = start;
+            while (i < text.len and wsAt(text, i, rules)) {
+                previous = i;
+                i += cpLenAt(text, i);
+            }
+            if (i == start) return null;
+            if (i == text.len) return i;
+            return if (previous > start) previous else null;
+        }
+    };
+
+    const lengths = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64 };
+    const rules_all = [_]WordRules{ .legacy, .letters, .letters_marks };
+    var buf: [80]u8 = undefined;
+
+    for ([_]u8{ ' ', '\t', '\n', '\r', 0x0B, 0x0C, 'x' }) |fill| {
+        @memset(&buf, fill);
+        for (lengths) |len| {
+            for (rules_all) |rules| {
+                try testing.expectEqual(Scalar.matchRuleNl(buf[0..len], 0, rules), matchRuleNewline(buf[0..len], 0, rules));
+                try testing.expectEqual(Scalar.matchRuleTrailing(buf[0..len], 0, rules), matchRuleTrailingWhitespace(buf[0..len], 0, rules));
+            }
+        }
+    }
+
+    // Place newlines, non-whitespace stoppers, and U+3000 Unicode whitespace at every lane 0..32.
+    const probes = [_][]const u8{ "\n", "\r", "\r\n", "x", "\xe3\x80\x80", "\xc2\xa0", "\x80" };
+    for (probes) |p| {
+        for (0..33) |lane| {
+            @memset(&buf, ' ');
+            @memcpy(buf[lane..][0..p.len], p);
+            for ([_]usize{ lane + p.len, 33, 40, 48 }) |len| {
+                for (rules_all) |rules| {
+                    try testing.expectEqual(Scalar.matchRuleNl(buf[0..len], 0, rules), matchRuleNewline(buf[0..len], 0, rules));
+                    try testing.expectEqual(Scalar.matchRuleTrailing(buf[0..len], 0, rules), matchRuleTrailingWhitespace(buf[0..len], 0, rules));
+                }
+            }
+            // Followed by a second newline after Unicode whitespace to exercise scalar fallback after SIMD break.
+            if (lane + p.len + 2 < 48) {
+                buf[lane + p.len] = ' ';
+                buf[lane + p.len + 1] = '\n';
+                for (rules_all) |rules| {
+                    try testing.expectEqual(Scalar.matchRuleNl(buf[0..48], 0, rules), matchRuleNewline(buf[0..48], 0, rules));
+                    try testing.expectEqual(Scalar.matchRuleTrailing(buf[0..48], 0, rules), matchRuleTrailingWhitespace(buf[0..48], 0, rules));
+                }
+            }
+        }
     }
 }

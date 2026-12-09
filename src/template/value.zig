@@ -683,20 +683,89 @@ pub const Finder = struct {
             scanned.* = 0;
             return if (self.last) hay.len else 0;
         }
+        const V16 = @Vector(16, u8);
+        if (!self.last) {
+            const first = self.needle[0];
+            const v_first: V16 = @splat(first);
+            var k: usize = 0;
+            var n: usize = 0;
+            while (n < hay.len) {
+                if (k == 0) {
+                    while (n + 16 <= hay.len) : (n += 16) {
+                        const v: V16 = hay[n..][0..16].*;
+                        const mask = maskOf16(v == v_first);
+                        if (mask != 0) {
+                            n += @ctz(mask);
+                            break;
+                        }
+                    } else {
+                        while (n < hay.len and hay[n] != first) : (n += 1) {}
+                    }
+                    if (n >= hay.len) break;
+                    k = 1;
+                    if (k == m) {
+                        scanned.* = n + 1;
+                        return n + 1 - m;
+                    }
+                    n += 1;
+                    continue;
+                }
+                const c = hay[n];
+                while (k > 0 and c != self.needle[k]) k = self.border[k - 1];
+                if (c == self.needle[k]) k += 1;
+                if (k == m) {
+                    scanned.* = n + 1;
+                    return n + 1 - m;
+                }
+                n += 1;
+            }
+            scanned.* = hay.len;
+            return null;
+        }
+        const first = self.needle[m - 1];
+        const v_first: V16 = @splat(first);
         var k: usize = 0;
-        for (0..hay.len) |n| {
-            const c = hay[if (self.last) hay.len - 1 - n else n];
-            while (k > 0 and c != self.at(k)) k = self.border[k - 1];
-            if (c == self.at(k)) k += 1;
+        var n: usize = 0;
+        while (n < hay.len) {
+            if (k == 0) {
+                while (n + 16 <= hay.len) : (n += 16) {
+                    const v: V16 = hay[hay.len - n - 16 ..][0..16].*;
+                    const mask = maskOf16(v == v_first);
+                    if (mask != 0) {
+                        n += @clz(mask);
+                        break;
+                    }
+                } else {
+                    while (n < hay.len and hay[hay.len - 1 - n] != first) : (n += 1) {}
+                }
+                if (n >= hay.len) break;
+                k = 1;
+                if (k == m) {
+                    scanned.* = n + 1;
+                    return hay.len - 1 - n;
+                }
+                n += 1;
+                continue;
+            }
+            const c = hay[hay.len - 1 - n];
+            while (k > 0 and c != self.needle[m - 1 - k]) k = self.border[k - 1];
+            if (c == self.needle[m - 1 - k]) k += 1;
             if (k == m) {
                 scanned.* = n + 1;
-                return if (self.last) hay.len - 1 - n else n + 1 - m;
+                return hay.len - 1 - n;
             }
+            n += 1;
         }
         scanned.* = hay.len;
         return null;
     }
 };
+
+inline fn maskOf16(v: @Vector(16, bool)) u16 {
+    @setRuntimeSafety(true);
+    const raw: u16 = @bitCast(v);
+    return if (comptime builtin.cpu.arch.endian() == .big) @bitReverse(raw) else raw;
+}
 
 /// Python's `s == t` on text, metered by the bytes it compares.
 pub fn strEql(m: *Meter, s: []const u8, t: []const u8) Failure!bool {
@@ -1050,9 +1119,40 @@ fn writeDictRepr(m: *Meter, w: *std.ArrayList(u8), gpa: Allocator, d: *const Dic
 fn writeStrRepr(w: *std.ArrayList(u8), gpa: Allocator, s: []const u8) Failure!void {
     @setRuntimeSafety(true);
     const quote: u8 = if (std.mem.indexOfScalar(u8, s, '\'') != null and std.mem.indexOfScalar(u8, s, '"') == null) '"' else '\'';
+    try w.ensureUnusedCapacity(gpa, std.math.add(usize, s.len, 2) catch return error.OutOfMemory);
     try w.append(gpa, quote);
-    var it = codepoints(s);
-    while (it.nextCodepointSlice()) |cs| {
+    if (builtin.is_test) work_bytes +|= s.len;
+
+    const V16 = @Vector(16, u8);
+    const v_space: V16 = @splat(0x20);
+    const v_span: V16 = @splat(0x5F); // 0x7F - 0x20: (v -% 0x20) >= 0x5F iff v < 0x20 or v >= 0x7F
+    const v_bslash: V16 = @splat('\\');
+    const v_quote: V16 = @splat(quote);
+
+    var i: usize = 0;
+    while (i < s.len) {
+        const run_start = i;
+        while (i + 16 <= s.len) {
+            const v: V16 = s[i..][0..16].*;
+            const bad = maskOf16((v -% v_space) >= v_span) | maskOf16(v == v_bslash) | maskOf16(v == v_quote);
+            if (bad != 0) {
+                i += @ctz(bad);
+                break;
+            }
+            i += 16;
+        } else {
+            while (i < s.len) : (i += 1) {
+                const c = s[i];
+                if (c < 0x20 or c >= 0x7F or c == '\\' or c == quote) break;
+            }
+        }
+        if (i > run_start) try w.appendSlice(gpa, s[run_start..i]);
+        if (i == s.len) break;
+
+        const want = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        const n = @min(want, s.len - i);
+        const cs = s[i..][0..n];
+        i += n;
         const cp = utf8_seq.decode(cs) orelse 0xFFFD;
         switch (cp) {
             '\\' => try w.appendSlice(gpa, "\\\\"),
@@ -1324,4 +1424,164 @@ test "M-45: Str.originOf binary searches runs and originOfFrom scans monotonical
     try testing.expectEqual(@as(?Origin, null), s.originOf(2, 6));
     try testing.expectEqual(@as(?Origin, .template), s.originOf(0, 4));
     try testing.expectEqual(@as(?Origin, .assistant), s.originOf((n_runs - 1) * 4, n_runs * 4));
+}
+
+fn finderScalarRef(f: Finder, hay: []const u8, scanned: *usize) ?usize {
+    @setRuntimeSafety(true);
+    const m = f.needle.len;
+    if (m == 0) {
+        scanned.* = 0;
+        return if (f.last) hay.len else 0;
+    }
+    var k: usize = 0;
+    for (0..hay.len) |n| {
+        const c = hay[if (f.last) hay.len - 1 - n else n];
+        while (k > 0 and c != f.at(k)) k = f.border[k - 1];
+        if (c == f.at(k)) k += 1;
+        if (k == m) {
+            scanned.* = n + 1;
+            return if (f.last) hay.len - 1 - n else n + 1 - m;
+        }
+    }
+    scanned.* = hay.len;
+    return null;
+}
+
+fn writeStrReprScalarRef(w: *std.ArrayList(u8), gpa: Allocator, s: []const u8) Failure!void {
+    @setRuntimeSafety(true);
+    const quote: u8 = if (std.mem.indexOfScalar(u8, s, '\'') != null and std.mem.indexOfScalar(u8, s, '"') == null) '"' else '\'';
+    try w.append(gpa, quote);
+    var it = codepoints(s);
+    while (it.nextCodepointSlice()) |cs| {
+        const cp = utf8_seq.decode(cs) orelse 0xFFFD;
+        switch (cp) {
+            '\\' => try w.appendSlice(gpa, "\\\\"),
+            '\n' => try w.appendSlice(gpa, "\\n"),
+            '\r' => try w.appendSlice(gpa, "\\r"),
+            '\t' => try w.appendSlice(gpa, "\\t"),
+            else => {
+                if (cp == quote) {
+                    try w.append(gpa, '\\');
+                    try w.append(gpa, quote);
+                } else if (printable(cp)) {
+                    try w.appendSlice(gpa, cs);
+                } else if (cp < 0x100) {
+                    try w.print(gpa, "\\x{x:0>2}", .{cp});
+                } else if (cp < 0x10000) {
+                    try w.print(gpa, "\\u{x:0>4}", .{cp});
+                } else {
+                    try w.print(gpa, "\\U{x:0>8}", .{cp});
+                }
+            },
+        }
+    }
+    try w.append(gpa, quote);
+}
+
+test "template value: SIMD Finder.find matches scalar KMP (index and scanned count) forward and backward" {
+    @setRuntimeSafety(true);
+    const a = testing.allocator;
+    const lengths = [_]usize{ 0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 257 };
+    const needles = [_][]const u8{ "", "X", "ab", "aab", "ababac", "</think>", "0123456789abcdef", "0123456789abcdef!" };
+
+    var hay: [280]u8 = undefined;
+    for ([_]bool{ false, true }) |last| {
+        for (needles) |needle| {
+            const f = try Finder.init(a, needle, last);
+            defer f.deinit(a);
+
+            // No-match sweeps across all boundary lengths.
+            @memset(&hay, 'z');
+            for (lengths) |len| {
+                var want_scan: usize = 0;
+                var got_scan: usize = 0;
+                const want = finderScalarRef(f, hay[0..len], &want_scan);
+                const got = f.find(hay[0..len], &got_scan);
+                try testing.expectEqual(want, got);
+                try testing.expectEqual(want_scan, got_scan);
+            }
+
+            // Place needle at every offset 0..48 inside a 65-byte haystack (hits every lane forward & backward).
+            if (needle.len > 0) {
+                for (0..65 - needle.len + 1) |pos| {
+                    @memset(hay[0..65], 'a');
+                    @memcpy(hay[pos..][0..needle.len], needle);
+                    var want_scan: usize = 0;
+                    var got_scan: usize = 0;
+                    const want = finderScalarRef(f, hay[0..65], &want_scan);
+                    const got = f.find(hay[0..65], &got_scan);
+                    try testing.expectEqual(want, got);
+                    try testing.expectEqual(want_scan, got_scan);
+                }
+                // Partial-prefix false positives before the real match (exercises KMP fallback from SIMD skip).
+                if (needle.len >= 2) {
+                    @memset(hay[0..70], 'z');
+                    hay[15] = needle[0];
+                    @memcpy(hay[16..][0 .. needle.len - 1], needle[0 .. needle.len - 1]);
+                    @memcpy(hay[48..][0..needle.len], needle);
+                    var want_scan: usize = 0;
+                    var got_scan: usize = 0;
+                    const want = finderScalarRef(f, hay[0..70], &want_scan);
+                    const got = f.find(hay[0..70], &got_scan);
+                    try testing.expectEqual(want, got);
+                    try testing.expectEqual(want_scan, got_scan);
+                }
+            }
+        }
+    }
+}
+
+test "template value: SIMD writeStrRepr matches scalar reference across lengths, all 256 bytes, lanes, and UTF-8" {
+    @setRuntimeSafety(true);
+    const a = testing.allocator;
+    const expectRepr = struct {
+        fn run(alloc: Allocator, s: []const u8) !void {
+            @setRuntimeSafety(true);
+            var want: std.ArrayList(u8) = .empty;
+            defer want.deinit(alloc);
+            try writeStrReprScalarRef(&want, alloc, s);
+            var got: std.ArrayList(u8) = .empty;
+            defer got.deinit(alloc);
+            try writeStrRepr(&got, alloc, s);
+            try testing.expectEqualStrings(want.items, got.items);
+        }
+    }.run;
+
+    const lengths = [_]usize{ 0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 257 };
+    var buf: [280]u8 = undefined;
+    for (&buf, 0..) |*b, idx| {
+        const ch: u8 = @intCast(0x20 + (idx % 0x5E));
+        b.* = if (ch == '\\' or ch == '\'' or ch == '"') 'a' else ch;
+    }
+    for (lengths) |len| try expectRepr(a, buf[0..len]);
+
+    // All 256 byte values individually and combined.
+    var all_bytes: [256]u8 = undefined;
+    for (&all_bytes, 0..) |*b, idx| {
+        b.* = @intCast(idx);
+        try expectRepr(a, all_bytes[idx .. idx + 1]);
+    }
+    try expectRepr(a, &all_bytes);
+
+    // Every special / non-ASCII / non-printable / quote sequence at every lane 0..15, chunk 1, and tail.
+    const probes = [_][]const u8{
+        "'", "\"", "\\", "\n", "\r", "\t", "\x00", "\x1f", "\x7f",
+        "\xc2\x80", "\xc2\xad", "\xc3\xa9", "\xe2\x80\xa8", "\xe4\xb8\xad", "\xf0\x9f\x98\x80",
+        "\x80", "\xff", "\xe4\xb8",
+    };
+    for (probes) |p| {
+        for (0..16) |lane| {
+            @memset(buf[0..36], 'q');
+            @memcpy(buf[lane..][0..p.len], p);
+            try expectRepr(a, buf[0 .. lane + p.len]);
+            try expectRepr(a, buf[0..36]);
+
+            @memset(buf[0..36], 'q');
+            @memcpy(buf[16 + lane ..][0..p.len], p);
+            try expectRepr(a, buf[0..36]);
+        }
+    }
+    // Single-quote present (switches outer quote to '"') and both quotes present.
+    try expectRepr(a, "0123456789abcdef'0123456789abcdef");
+    try expectRepr(a, "0123456789abcdef'\"0123456789abcdef");
 }

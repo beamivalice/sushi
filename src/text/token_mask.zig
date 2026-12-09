@@ -328,12 +328,7 @@ pub fn buildMask(
             for (ids) |id| mask[id] = true;
             count += @intCast(ids.len);
         } else if (room > 0) {
-            const chars = token_bytes.string_plain.items(.chars);
-            for (ids, chars) |id, ch| {
-                const ok = ch <= room;
-                mask[id] = ok;
-                count += @intFromBool(ok);
-            }
+            count += applyPlainCharBound(mask, ids, token_bytes.string_plain.items(.chars), room);
         }
         const other_ids = token_bytes.string_other.items(.id);
         const other_offs = token_bytes.string_other.items(.off);
@@ -382,6 +377,35 @@ pub fn buildMask(
 
     try grammar.restoreFrom(snap);
     return .{ .allowed = count, .probed = probed };
+}
+
+/// Marks `mask[ids[k]] = chars[k] <= room` and returns the count of allowed tokens.
+/// Branchless `@Vector(4, u32)` compare with vector-lane accumulation avoids branch
+/// mispredictions across arbitrary `room` distributions while keeping per-token scatter flat.
+fn applyPlainCharBound(mask: []bool, ids: []const u32, chars: []const u32, room: u32) u32 {
+    std.debug.assert(ids.len == chars.len);
+    var i: usize = 0;
+    const V4 = @Vector(4, u32);
+    const room_v: V4 = @splat(room);
+    const ones: V4 = @splat(1);
+    const zeros: V4 = @splat(0);
+    var acc: V4 = zeros;
+    while (i + 4 <= chars.len) : (i += 4) {
+        const ch: V4 = chars[i..][0..4].*;
+        const ok = ch <= room_v;
+        mask[ids[i]] = ok[0];
+        mask[ids[i + 1]] = ok[1];
+        mask[ids[i + 2]] = ok[2];
+        mask[ids[i + 3]] = ok[3];
+        acc += @select(u32, ok, ones, zeros);
+    }
+    var count: u32 = @reduce(.Add, acc);
+    while (i < chars.len) : (i += 1) {
+        const ok = chars[i] <= room;
+        mask[ids[i]] = ok;
+        count += @intFromBool(ok);
+    }
+    return count;
 }
 
 /// The characters a quote-free token adds to a string body, as the grammar counts them: every byte that does not
@@ -1394,4 +1418,74 @@ test "buildMask: empty buckets, single-only buckets, multi-only buckets, and dup
     try bruteMask(&g, &tb, &brute);
     try testing.expectEqualSlices(bool, &brute, &fast);
     try testing.expectEqual(countMaskTrue(&brute), final_res.allowed);
+}
+
+fn applyPlainCharBoundScalarRef(mask: []bool, ids: []const u32, chars: []const u32, room: u32) u32 {
+    var count: u32 = 0;
+    for (ids, chars) |id, ch| {
+        const ok = ch <= room;
+        mask[id] = ok;
+        count += @intFromBool(ok);
+    }
+    return count;
+}
+
+test "applyPlainCharBound: SIMD parity across lengths, all 4-lane masks, tails, and room boundaries" {
+    const a = testing.allocator;
+    const vocab_size: usize = 300;
+    const ref_mask = try a.alloc(bool, vocab_size);
+    defer a.free(ref_mask);
+    const got_mask = try a.alloc(bool, vocab_size);
+    defer a.free(got_mask);
+
+    // Exhaustive 4-lane mask combinations (0..15) at chunk 0, chunk 1, and odd tails.
+    for (0..16) |pat| {
+        var ids: [11]u32 = undefined;
+        var chars: [11]u32 = undefined;
+        for (0..11) |k| {
+            ids[k] = @intCast(299 - k * 17);
+            const bit_set = ((pat >> @intCast(k & 3)) & 1) != 0;
+            chars[k] = if (bit_set) 3 else 4;
+        }
+        for ([_]usize{ 0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11 }) |len| {
+            for ([_]u32{ 0, 2, 3, 4, std.math.maxInt(u32) }) |room| {
+                @memset(ref_mask, false);
+                @memset(got_mask, false);
+                const want_cnt = applyPlainCharBoundScalarRef(ref_mask, ids[0..len], chars[0..len], room);
+                const got_cnt = applyPlainCharBound(got_mask, ids[0..len], chars[0..len], room);
+                try testing.expectEqual(want_cnt, got_cnt);
+                try testing.expectEqualSlices(bool, ref_mask, got_mask);
+            }
+        }
+    }
+
+    // Boundary lengths 0..257 with mixed char lengths and scattered ids.
+    var ids257: [257]u32 = undefined;
+    var chars257: [257]u32 = undefined;
+    for (0..257) |k| {
+        ids257[k] = @intCast((k * 131 + 7) % vocab_size);
+        chars257[k] = @intCast(1 + (k % 12));
+    }
+    // Ensure distinct ids for exact parity with TokenBytes invariant.
+    var seen: [vocab_size]bool = @splat(false);
+    var n_unique: usize = 0;
+    for (0..257) |k| {
+        if (!seen[ids257[k]]) {
+            seen[ids257[k]] = true;
+            ids257[n_unique] = ids257[k];
+            chars257[n_unique] = chars257[k];
+            n_unique += 1;
+        }
+    }
+    for ([_]usize{ 0, 1, 3, 4, 5, 7, 8, 15, 16, 17, 31, 32, 33, 64, n_unique }) |len| {
+        const l = @min(len, n_unique);
+        for ([_]u32{ 0, 1, 3, 6, 12, 100 }) |room| {
+            @memset(ref_mask, false);
+            @memset(got_mask, false);
+            const want_cnt = applyPlainCharBoundScalarRef(ref_mask, ids257[0..l], chars257[0..l], room);
+            const got_cnt = applyPlainCharBound(got_mask, ids257[0..l], chars257[0..l], room);
+            try testing.expectEqual(want_cnt, got_cnt);
+            try testing.expectEqualSlices(bool, ref_mask, got_mask);
+        }
+    }
 }
