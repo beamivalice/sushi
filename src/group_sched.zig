@@ -41,7 +41,7 @@ pub const max_rows: usize = group_policy.max_rows;
 pub fn allSlotsUnseededNonGreedy(batch: []const *Slot) bool {
     if (batch.len == 0) return false;
     for (batch) |slot| {
-        const sp = if (slot.legacy_gen) |*gen| gen.sampling else slot.sampling;
+        const sp = slot.activeSampling();
         if (!std.math.isFinite(sp.temperature) or sampler.isGreedyTemperature(sp.temperature) or sp.seed != null) return false;
         if (sp.top_k == 1 or !(sp.top_p > 0.0) or !(sp.min_p < 1.0)) return false;
     }
@@ -61,7 +61,7 @@ pub fn batchAllowsLmHeadNax(model_eligible: bool, batch: []const *Slot, total_ro
 /// True when any slot in `batch` moved work epoch on the current tick (suppressing cost/gate samples).
 pub fn anyEpochMoved(batch: []const *Slot) bool {
     for (batch) |slot| {
-        if (slot.legacy_gen) |*g| if (g.epoch_moved) return true;
+        if (slot.epochMoved()) return true;
     }
     return false;
 }
@@ -154,7 +154,7 @@ pub fn recordGroupPlainBatch(
     comptime slotEligibleFn: fn (*const Generator) bool,
 ) void {
     for (batch) |slot| {
-        const gen = if (slot.legacy_gen) |*g| g else continue;
+        const gen = slot.decodeState() orelse continue;
         if (!gen.drafter_on) continue;
         const slot_reason: group_policy.PlainReason = if (!slotWantsGroupDraft(gen, slotEligibleFn(gen))) .ineligible else reason;
         recordGroupPlainSlot(gen, plain_ns, slot_reason);
@@ -291,7 +291,7 @@ pub fn recordGroupPlainPostDraftWithSuppression(
     predraft_gated: ?[]const bool,
 ) void {
     for (batch, 0..) |slot, i| {
-        const gen = if (slot.legacy_gen) |*g| g else continue;
+        const gen = slot.decodeState() orelse continue;
         if (!gen.drafter_on) continue;
         gen.drafter_stats.group_refused_drafts += census.refused_drafts[i];
         gen.drafter_stats.group_refused_exp_tok += census.refused_exp_tok[i];
@@ -308,7 +308,7 @@ pub fn recordGroupPlainPostDraftWithSuppression(
 
 /// Shared `tickClass` rule for block-drafter arches whose joined loads run grouped speculation in company.
 pub fn drafterTickClass(slot: *const Slot, comptime modelBatchesFn: fn (*const Trunk) bool) sched.TickClass {
-    const gen = if (slot.legacy_gen) |*g| g else return .none;
+    const gen = slot.decodeStateConst() orelse return .none;
     if (!gen.drafter_on or gen.done) return .none;
     if (slot.sampling.constraint != null or sampler.penaltyActive(slot.sampling)) return .none;
     return if (modelBatchesFn(arch_handle.trunk(slot.model.handle orelse return .none))) .rows_company else .none;
@@ -358,7 +358,7 @@ pub fn allowsHostedNarrow(
     verify_max: usize,
 ) bool {
     if (!has_narrow_arena or !kv_matches) return false;
-    if (slot.legacy_gen) |*g| {
+    if (slot.decodeStateConst()) |g| {
         if (g.drafter_on) {
             if (!drafter_planned) return false;
             if (g.drafter_diag != .off) return false;
@@ -463,7 +463,7 @@ pub fn fillTemplateSlotBounds(
         budget;
     for (batch, 0..) |slot, i| {
         const di = slot_draft_idx[i] orelse continue;
-        const gen = &slot.legacy_gen.?;
+        const gen = slot.decodeState().?;
         const ids = draft_ids[di];
         const conf = draft_confs[di];
         if (comptime builtin.is_test) {
@@ -1076,7 +1076,7 @@ pub const FinalizeWidthsDecision = union(enum) {
 /// requires an active generator, no grammar constraint or logprob request, and (on Cooler planned
 /// narrow arenas) no active history penalties outside `sample_arena.recordGroupedVerdicts`'s envelope.
 pub fn canFusePlainSlot(slot: *const Slot, planned: bool) bool {
-    const gen = if (slot.legacy_gen) |*g| g else return false;
+    const gen = slot.decodeStateConst() orelse return false;
     if (gen.sampling.constraint != null or slot.top_logprobs != null or gen.top_logprobs != null) return false;
     if (planned and sampler.penaltyActive(gen.sampling) and gen.generated_ids.items.len > 0) return false;
     return true;
@@ -1179,13 +1179,13 @@ pub fn Runtime(comptime Traits: type) type {
                 var any_suppress = false;
                 for (verify_slot_idx, 0..) |si, vi| {
                     if (verify_ids[vi].len == 0) return Traits.RowsWidthErr;
-                    const gen = if (batch[si].legacy_gen) |*g| g else return Traits.NoGeneratorErr;
+                    const gen = batch[si].decodeState() orelse return Traits.NoGeneratorErr;
                     total_sample_rows += verify_ids[vi].len;
                     if (!sampler.isGreedyTemperature(gen.sampling.temperature)) any_sampled = true;
                     if (gen.sampling.suppress_mask != null) any_suppress = true;
                 }
                 for (plain_slot_idx) |si| {
-                    const gen = if (batch[si].legacy_gen) |*g| g else return Traits.NoGeneratorErr;
+                    const gen = batch[si].decodeState() orelse return Traits.NoGeneratorErr;
                     total_sample_rows += 1;
                     if (!sampler.isGreedyTemperature(gen.sampling.temperature)) any_sampled = true;
                     if (gen.sampling.suppress_mask != null) any_suppress = true;
@@ -1212,7 +1212,7 @@ pub fn Runtime(comptime Traits: type) type {
                 var n_eval: usize = 0;
                 for (verify_slot_idx, 0..) |si, vi| {
                     if (verify_ids[vi].len == 0) return Traits.RowsWidthErr;
-                    const gen = if (batch[si].legacy_gen) |*g| g else return Traits.NoGeneratorErr;
+                    const gen = batch[si].decodeState() orelse return Traits.NoGeneratorErr;
                     lvs[vi] = try Traits.Rounds.verdictBegin(Traits.Rounds.verdictInFor(gen, verify_logits[vi], verify_ids[vi], null));
                     lv_made = vi + 1;
                     lazy_arrs[n_eval] = lvs[vi].lazy();
@@ -1220,7 +1220,7 @@ pub fn Runtime(comptime Traits: type) type {
                 }
                 const plain_s = if (planned) Traits.verdictStream(xfm, xfm.outStream()) else Traits.verdictStream(xfm, xfm.s);
                 for (plain_slot_idx, 0..) |si, pi| {
-                    const gen = if (batch[si].legacy_gen) |*g| g else return Traits.NoGeneratorErr;
+                    const gen = batch[si].decodeState() orelse return Traits.NoGeneratorErr;
                     const step = gen.stepFor(plain_logits[pi]);
                     plain_lazies[pi] = try sampler.sampleStep(std.heap.page_allocator, step, plain_s);
                     plain_made = pi + 1;
@@ -1296,7 +1296,7 @@ pub fn Runtime(comptime Traits: type) type {
         ) void {
             if (m_opt) |m| if (ctxs_opt) |ctxs| {
                 for (batch, ctxs) |slot, ctx| {
-                    const gen = if (slot.legacy_gen) |*g| g else continue;
+                    const gen = slot.decodeState() orelse continue;
                     if (!gen.drafter_on) continue;
                     const ready = if (Traits.requestOf(ctx)) |req|
                         Traits.slotReadyToDraft(m, gen, ctx, req)
@@ -1312,7 +1312,7 @@ pub fn Runtime(comptime Traits: type) type {
 
         fn anySlotGroupable(m: Traits.Model, batch: []const *Slot, ctxs: []const *ForwardCtx) bool {
             for (batch, ctxs) |slot, ctx| {
-                const gen = if (slot.legacy_gen) |*g| g else continue;
+                const gen = slot.decodeState() orelse continue;
                 const req = Traits.requestOf(ctx) orelse continue;
                 if (Traits.slotReadyToDraft(m, gen, ctx, req)) return true;
             }
@@ -1518,7 +1518,7 @@ pub fn Runtime(comptime Traits: type) type {
             var any_forced = false;
             for (batch.*, ctxs, 0..) |slot, ctx, i| {
                 reqs[i] = Traits.requestOf(ctx) orelse return Traits.NoRequestErr;
-                const gen = if (slot.legacy_gen) |*g| g else continue;
+                const gen = slot.decodeState() orelse continue;
                 if (!Traits.slotReadyToDraft(m, gen, ctx, reqs[i])) continue;
                 wants_draft[i] = true;
                 n_elig += 1;
@@ -1650,7 +1650,7 @@ pub fn Runtime(comptime Traits: type) type {
                         if (gs.cost.stream_mode) {
                             if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
                                 for (batch.*, 0..) |slot, i| {
-                                    if (slot.legacy_gen) |*gen| if (gen.drafter_on) {
+                                    if (slot.decodeState()) |gen| if (gen.drafter_on) {
                                         const slot_is_copy = if (draft_scope.slot_draft_idx[i]) |d|
                                             (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
                                         else
@@ -1805,7 +1805,7 @@ pub fn Runtime(comptime Traits: type) type {
                     if (can_fuse_all) slot.setFusedSample(plain_tokens[i]);
                     out[i] = views[i];
                     views[i] = mlx.mlx_array_new();
-                    if (slot.legacy_gen) |*gen| if (gen.drafter_on) {
+                    if (slot.decodeState()) |gen| if (gen.drafter_on) {
                         if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
                             const slot_is_copy = if (draft_scope.slot_draft_idx[i]) |d|
                                 (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
@@ -1858,7 +1858,7 @@ pub fn Runtime(comptime Traits: type) type {
                     }
                     continue;
                 }
-                const gen = if (slot.legacy_gen) |*g| g else return Traits.NoGeneratorErr;
+                const gen = slot.decodeState() orelse return Traits.NoGeneratorErr;
                 const cut = Traits.Rounds.roundRows(gen, seg_ids[orig], w);
                 if (cut < w) {
                     const vocab = mlx.getShape(views[orig])[2];
@@ -1927,7 +1927,7 @@ pub fn Runtime(comptime Traits: type) type {
             for (0..n_verifying) |vi| {
                 const orig = verify_slot_idx[vi];
                 const slot = batch.*[orig];
-                const gen = if (slot.legacy_gen) |*g| g else return Traits.NoGeneratorErr;
+                const gen = slot.decodeState() orelse return Traits.NoGeneratorErr;
                 const d = draft_scope.slot_draft_idx[orig].?;
                 const ids = verify_ids[vi];
                 const full_conf = draft_scope.confFor(d);
@@ -1951,7 +1951,7 @@ pub fn Runtime(comptime Traits: type) type {
             for (batch.*, ctxs, reqs[0..n], 0..) |slot, ctx, req, orig| {
                 const w = final_rows[orig];
                 ctx.cache.step = Traits.requestPos(req).?;
-                if (slot.legacy_gen) |*gen| {
+                if (slot.decodeState()) |gen| {
                     const is_predraft_gated = if (comptime @hasDecl(Traits.DraftScope, "predraftGated")) draft_scope.predraftGated(orig) else false;
                     const suppression: group_policy.PlainReason = if (copy_only_gate and wants_draft[orig])
                         .gate
@@ -1974,7 +1974,7 @@ pub fn Runtime(comptime Traits: type) type {
                     );
                 }
                 if (slot_verify_idx[orig]) |vi| {
-                    const gen = &slot.legacy_gen.?;
+                    const gen = slot.decodeState().?;
                     if (!sampler.isGreedyTemperature(gen.sampling.temperature)) gen.sampling.draw +%= verdicts[vi].accepted + 1;
                     const result = results[vi];
                     defer allocator.free(result.tokens);
@@ -1990,7 +1990,7 @@ pub fn Runtime(comptime Traits: type) type {
                     views[orig] = mlx.mlx_array_new();
                 } else {
                     if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
-                        if (slot.legacy_gen) |*gen| if (gen.drafter_on) {
+                        if (slot.decodeState()) |gen| if (gen.drafter_on) {
                             const slot_is_copy = if (draft_scope.slot_draft_idx[orig]) |d|
                                 (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
                             else
@@ -2098,37 +2098,37 @@ test "group_sched: allSlotsUnseededNonGreedy rejects NaN top_p, min_p, temperatu
     var g0: Generator = undefined;
     g0.sampling = .{ .temperature = 0.8, .top_p = 0.95, .min_p = 0.05, .top_k = 40, .seed = null };
     const g1 = g0;
-    s0.legacy_gen = g0;
-    s1.legacy_gen = g1;
+    _ = s0.installDecodeState(g0);
+    _ = s1.installDecodeState(g1);
 
     const batch = [_]*Slot{ &s0, &s1 };
     try testing.expect(!allSlotsUnseededNonGreedy(&.{}));
     try testing.expect(allSlotsUnseededNonGreedy(&batch));
 
     // NaN top_p, min_p, and temperature must all be rejected (fixes NaN comparison bypass).
-    s0.legacy_gen.?.sampling = .{ .temperature = 0.8, .top_p = std.math.nan(f32), .seed = null };
+    s0.decodeState().?.sampling = .{ .temperature = 0.8, .top_p = std.math.nan(f32), .seed = null };
     try testing.expect(!allSlotsUnseededNonGreedy(&batch));
-    s0.legacy_gen.?.sampling = .{ .temperature = 0.8, .min_p = std.math.nan(f32), .seed = null };
+    s0.decodeState().?.sampling = .{ .temperature = 0.8, .min_p = std.math.nan(f32), .seed = null };
     try testing.expect(!allSlotsUnseededNonGreedy(&batch));
-    s0.legacy_gen.?.sampling = .{ .temperature = std.math.nan(f32), .top_p = 0.95, .seed = null };
+    s0.decodeState().?.sampling = .{ .temperature = std.math.nan(f32), .top_p = 0.95, .seed = null };
     try testing.expect(!allSlotsUnseededNonGreedy(&batch));
-    s0.legacy_gen.?.sampling = .{ .temperature = std.math.inf(f32), .top_p = 0.95, .seed = null };
+    s0.decodeState().?.sampling = .{ .temperature = std.math.inf(f32), .top_p = 0.95, .seed = null };
     try testing.expect(!allSlotsUnseededNonGreedy(&batch));
 
     // Greedy, seeded, and degenerate top_k/top_p/min_p boundaries.
-    s0.legacy_gen.?.sampling = .{ .temperature = 0.0, .seed = null };
+    s0.decodeState().?.sampling = .{ .temperature = 0.0, .seed = null };
     try testing.expect(!allSlotsUnseededNonGreedy(&batch));
-    s0.legacy_gen.?.sampling = .{ .temperature = 0.8, .seed = 7 };
+    s0.decodeState().?.sampling = .{ .temperature = 0.8, .seed = 7 };
     try testing.expect(!allSlotsUnseededNonGreedy(&batch));
-    s0.legacy_gen.?.sampling = .{ .temperature = 0.8, .top_k = 1, .seed = null };
+    s0.decodeState().?.sampling = .{ .temperature = 0.8, .top_k = 1, .seed = null };
     try testing.expect(!allSlotsUnseededNonGreedy(&batch));
-    s0.legacy_gen.?.sampling = .{ .temperature = 0.8, .top_p = 0.0, .seed = null };
+    s0.decodeState().?.sampling = .{ .temperature = 0.8, .top_p = 0.0, .seed = null };
     try testing.expect(!allSlotsUnseededNonGreedy(&batch));
-    s0.legacy_gen.?.sampling = .{ .temperature = 0.8, .min_p = 1.0, .seed = null };
+    s0.decodeState().?.sampling = .{ .temperature = 0.8, .min_p = 1.0, .seed = null };
     try testing.expect(!allSlotsUnseededNonGreedy(&batch));
 
-    // Falls back to slot.sampling when legacy_gen is null.
-    s0.legacy_gen = null;
+    // Falls back to slot.sampling when decodeState() is null.
+    s0.clearDecodeState();
     s0.sampling = .{ .temperature = 0.7, .top_p = 0.9, .min_p = 0.0, .seed = null };
     try testing.expect(allSlotsUnseededNonGreedy(&batch));
     s0.sampling.top_p = std.math.nan(f32);
@@ -2249,11 +2249,11 @@ test "group_sched: anyEpochMoved detects any slot whose generator moved work epo
     g0.mtp_serial_warm = 0;
     g0.spec_round_prev_width = null;
     g0.spec_round_prev_width2 = null;
-    s0.legacy_gen = g0;
-    s1.legacy_gen = g0;
+    _ = s0.installDecodeState(g0);
+    _ = s1.installDecodeState(g0);
     try testing.expect(!anyEpochMoved(&.{ &s0, &s1 }));
 
-    s1.legacy_gen.?.enterEpoch(2);
+    s1.decodeState().?.enterEpoch(2);
     try testing.expect(anyEpochMoved(&.{ &s0, &s1 }));
 }
 
@@ -2305,19 +2305,19 @@ test "group_sched: slotWantsGroupDraft, recordGroupPlainBatch, and recordGroupSl
     }.f;
     var s_a = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
     var s_b = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    s_a.legacy_gen = gen_a;
-    s_b.legacy_gen = gen_b;
+    _ = s_a.installDecodeState(gen_a);
+    _ = s_b.installDecodeState(gen_b);
     recordGroupPlainBatch(&.{ &s_a, &s_b }, 5_000_000, .gate, alwaysEligible);
-    try testing.expectEqual(@as(u64, 1), s_a.legacy_gen.?.drafter_stats.group_plain_gate);
-    try testing.expectEqual(@as(u64, 1), s_b.legacy_gen.?.drafter_stats.group_plain_inelig);
-    try testing.expectEqual(@as(u32, 0), s_a.legacy_gen.?.drafter_stats.rows_hist[1]);
+    try testing.expectEqual(@as(u64, 1), s_a.decodeState().?.drafter_stats.group_plain_gate);
+    try testing.expectEqual(@as(u64, 1), s_b.decodeState().?.drafter_stats.group_plain_inelig);
+    try testing.expectEqual(@as(u32, 0), s_a.decodeState().?.drafter_stats.rows_hist[1]);
 
     // Narrowed slot credits refused drafts and classifies narrowed plain slot as .cap.
     const probs = [_]f32{ 0.9, 0.8 };
-    recordGroupSlotCensus(&s_a.legacy_gen.?, 0, 3, 3, 1, &probs, 0, 0.0, false, 3_000_000);
-    try testing.expectEqual(@as(u64, 2), s_a.legacy_gen.?.drafter_stats.group_refused_drafts);
-    try testing.expectApproxEqAbs(@as(f64, 0.9 + 0.72), s_a.legacy_gen.?.drafter_stats.group_refused_exp_tok, 1e-6);
-    try testing.expectEqual(@as(u64, 1), s_a.legacy_gen.?.drafter_stats.group_plain_cap);
+    recordGroupSlotCensus(s_a.decodeState().?, 0, 3, 3, 1, &probs, 0, 0.0, false, 3_000_000);
+    try testing.expectEqual(@as(u64, 2), s_a.decodeState().?.drafter_stats.group_refused_drafts);
+    try testing.expectApproxEqAbs(@as(f64, 0.9 + 0.72), s_a.decodeState().?.drafter_stats.group_refused_exp_tok, 1e-6);
+    try testing.expectEqual(@as(u64, 1), s_a.decodeState().?.drafter_stats.group_plain_cap);
 
     // Runtime.recordPlainBatch with non-null m_opt and null ctxs_opt falls back safely to recordGroupPlainBatch.
     const StubTraits = struct {
@@ -2333,20 +2333,20 @@ test "group_sched: slotWantsGroupDraft, recordGroupPlainBatch, and recordGroupSl
         }
     };
     Runtime(StubTraits).recordPlainBatch(@as(u8, 1), &.{ &s_a, &s_b }, null, 2_000_000, .gain);
-    try testing.expectEqual(@as(u64, 1), s_a.legacy_gen.?.drafter_stats.group_plain_gain);
-    try testing.expectEqual(@as(u64, 2), s_b.legacy_gen.?.drafter_stats.group_plain_inelig);
+    try testing.expectEqual(@as(u64, 1), s_a.decodeState().?.drafter_stats.group_plain_gain);
+    try testing.expectEqual(@as(u64, 2), s_b.decodeState().?.drafter_stats.group_plain_inelig);
 
     // Gated sibling during copy_only_gate (`draft_idx == null`, `gate_suppressed == true`) is classified as `.gate`, not `.ineligible`.
-    const gate_before = s_a.legacy_gen.?.drafter_stats.group_plain_gate;
-    const inelig_before = s_a.legacy_gen.?.drafter_stats.group_plain_inelig;
-    recordGroupSlotCensusWithGate(&s_a.legacy_gen.?, null, 1, 1, 1, &.{}, 0, 0.0, false, 2_000_000, true);
-    try testing.expectEqual(gate_before + 1, s_a.legacy_gen.?.drafter_stats.group_plain_gate);
-    try testing.expectEqual(inelig_before, s_a.legacy_gen.?.drafter_stats.group_plain_inelig);
+    const gate_before = s_a.decodeState().?.drafter_stats.group_plain_gate;
+    const inelig_before = s_a.decodeState().?.drafter_stats.group_plain_inelig;
+    recordGroupSlotCensusWithGate(s_a.decodeState().?, null, 1, 1, 1, &.{}, 0, 0.0, false, 2_000_000, true);
+    try testing.expectEqual(gate_before + 1, s_a.decodeState().?.drafter_stats.group_plain_gate);
+    try testing.expectEqual(inelig_before, s_a.decodeState().?.drafter_stats.group_plain_inelig);
     const census_empty: group_policy.AllocCensus = .{};
     recordGroupPlainPostDraftWithGate(&.{ &s_a, &s_b }, &.{ null, null }, &.{ 1, 1 }, &.{ 1, 1 }, &census_empty, 2_000_000, false, &.{ true, false });
-    try testing.expectEqual(gate_before + 2, s_a.legacy_gen.?.drafter_stats.group_plain_gate);
-    try testing.expectEqual(inelig_before, s_a.legacy_gen.?.drafter_stats.group_plain_inelig);
-    try testing.expectEqual(@as(u64, 3), s_b.legacy_gen.?.drafter_stats.group_plain_inelig);
+    try testing.expectEqual(gate_before + 2, s_a.decodeState().?.drafter_stats.group_plain_gate);
+    try testing.expectEqual(inelig_before, s_a.decodeState().?.drafter_stats.group_plain_inelig);
+    try testing.expectEqual(@as(u64, 3), s_b.decodeState().?.drafter_stats.group_plain_inelig);
 }
 
 test "group_sched: allowsHostedNarrow, slotMaxDrafts, and finalizeTemplateWidths enforce arena, diag, and template bounds" {
@@ -2359,18 +2359,18 @@ test "group_sched: allowsHostedNarrow, slotMaxDrafts, and finalizeTemplateWidths
     gen.completion_tokens = 15;
     gen.drafter_policy = .{};
     gen.drafter_policy.range.max_rows = 6;
-    slot.legacy_gen = gen;
+    _ = slot.installDecodeState(gen);
 
     try testing.expect(allowsHostedNarrow(&slot, true, true, true, 6));
     try testing.expect(!allowsHostedNarrow(&slot, false, true, true, 6));
     try testing.expect(!allowsHostedNarrow(&slot, true, false, true, 6));
     try testing.expect(!allowsHostedNarrow(&slot, true, true, false, 6));
-    slot.legacy_gen.?.drafter_copy_rows = 7;
+    slot.decodeState().?.drafter_copy_rows = 7;
     try testing.expect(!allowsHostedNarrow(&slot, true, true, true, 6));
-    slot.legacy_gen.?.drafter_copy_rows = 6;
-    slot.legacy_gen.?.drafter_diag = .log;
+    slot.decodeState().?.drafter_copy_rows = 6;
+    slot.decodeState().?.drafter_diag = .log;
     try testing.expect(!allowsHostedNarrow(&slot, true, true, true, 6));
-    slot.legacy_gen.?.drafter_on = false;
+    slot.decodeState().?.drafter_on = false;
     try testing.expect(allowsHostedNarrow(&slot, true, true, false, 6));
 
     // slotMaxDrafts caps by block_drafts, verify_rows_max - 1, cap - n, rem - 1, and diag/policy.
@@ -2452,16 +2452,16 @@ test "group_sched: canFusePlainSlot and plainFusionAllowed enforce D97 slot-coun
     gen.sampling = .{ .temperature = 0.6, .top_p = 1.0, .seed = null };
     gen.generated_ids = .empty;
     gen.top_logprobs = null;
-    slot.legacy_gen = gen;
-    defer slot.legacy_gen.?.generated_ids.deinit(testing.allocator);
+    _ = slot.installDecodeState(gen);
+    defer slot.decodeState().?.generated_ids.deinit(testing.allocator);
 
     try testing.expect(canFusePlainSlot(&slot, false));
     try testing.expect(canFusePlainSlot(&slot, true));
 
     // Seeded and greedy slots are both fusable.
-    slot.legacy_gen.?.sampling = .{ .temperature = 0.7, .top_p = 0.9, .seed = 123 };
+    slot.decodeState().?.sampling = .{ .temperature = 0.7, .top_p = 0.9, .seed = 123 };
     try testing.expect(canFusePlainSlot(&slot, true));
-    slot.legacy_gen.?.sampling = .{ .temperature = 0.0 };
+    slot.decodeState().?.sampling = .{ .temperature = 0.0 };
     try testing.expect(canFusePlainSlot(&slot, true));
 
     // top_logprobs (on slot or generator) and grammar constraints disqualify fusion.
@@ -2469,20 +2469,20 @@ test "group_sched: canFusePlainSlot and plainFusionAllowed enforce D97 slot-coun
     try testing.expect(!canFusePlainSlot(&slot, false));
     try testing.expect(!canFusePlainSlot(&slot, true));
     slot.top_logprobs = null;
-    slot.legacy_gen.?.top_logprobs = 5;
+    slot.decodeState().?.top_logprobs = 5;
     try testing.expect(!canFusePlainSlot(&slot, false));
     try testing.expect(!canFusePlainSlot(&slot, true));
-    slot.legacy_gen.?.top_logprobs = null;
+    slot.decodeState().?.top_logprobs = null;
     var dummy_constraint: decode_constraints.Constraint = undefined;
-    slot.legacy_gen.?.sampling.constraint = &dummy_constraint;
+    slot.decodeState().?.sampling.constraint = &dummy_constraint;
     try testing.expect(!canFusePlainSlot(&slot, false));
     try testing.expect(!canFusePlainSlot(&slot, true));
-    slot.legacy_gen.?.sampling.constraint = null;
+    slot.decodeState().?.sampling.constraint = null;
 
     // Active penalty with generated history stays fusable when unplanned, disqualified on planned narrow arena.
-    slot.legacy_gen.?.sampling = .{ .temperature = 0.7, .repeat_penalty = 1.1 };
+    slot.decodeState().?.sampling = .{ .temperature = 0.7, .repeat_penalty = 1.1 };
     try testing.expect(canFusePlainSlot(&slot, true)); // empty history still OK
-    try slot.legacy_gen.?.generated_ids.append(testing.allocator, 42);
+    try slot.decodeState().?.generated_ids.append(testing.allocator, 42);
     try testing.expect(canFusePlainSlot(&slot, false));
     try testing.expect(!canFusePlainSlot(&slot, true));
 
@@ -2600,16 +2600,16 @@ test "group_sched: evalGroupVerdictsWithPlain fuses verifying verdicts and greed
             2 => .{ .temperature = 0.0, .draw_root = 30 },
             else => .{ .temperature = 0.7, .top_p = 0.95, .top_k = 8, .seed = 99, .draw_root = 40, .draw = 5 },
         };
-        sl.legacy_gen = g;
+        _ = sl.installDecodeState(g);
     }
     const batch = [_]*Slot{ &slots[0], &slots[1], &slots[2], &slots[3] };
 
     // Reference solo verdicts and solo plain sampleStep draws.
-    const want_v0 = try StubTraits.Rounds.verdictOf(StubTraits.Rounds.verdictInFor(&slots[0].legacy_gen.?, logits[0], &v0_ids, null));
-    const want_v1 = try StubTraits.Rounds.verdictOf(StubTraits.Rounds.verdictInFor(&slots[1].legacy_gen.?, logits[1], &v1_ids, null));
+    const want_v0 = try StubTraits.Rounds.verdictOf(StubTraits.Rounds.verdictInFor(slots[0].decodeState().?, logits[0], &v0_ids, null));
+    const want_v1 = try StubTraits.Rounds.verdictOf(StubTraits.Rounds.verdictInFor(slots[1].decodeState().?, logits[1], &v1_ids, null));
     var want_plain: [2]i32 = undefined;
     for ([_]usize{ 2, 3 }, 0..) |si, pi| {
-        const lazy = try sampler.sampleStep(testing.allocator, slots[si].legacy_gen.?.stepFor(logits[si]), s);
+        const lazy = try sampler.sampleStep(testing.allocator, slots[si].decodeState().?.stepFor(logits[si]), s);
         defer _ = mlx.mlx_array_free(lazy);
         try mlx.check(mlx.mlx_array_eval(lazy));
         try mlx.check(mlx.mlx_array_item_int32(&want_plain[pi], lazy));
@@ -2647,7 +2647,7 @@ test "group_sched: evalGroupVerdictsWithPlain fuses verifying verdicts and greed
 
     // Bounds & missing-generator error paths reject cleanly.
     try testing.expectError(error.TestRowsWidth, Rt.evalGroupVerdictsWithPlain(&xfm, &batch, &.{0}, &.{logits[0]}, &.{&v0_ids}, &.{2}, &.{logits[2]}, false, &got_verdicts, null, &.{}));
-    slots[2].legacy_gen = null;
+    slots[2].clearDecodeState();
     try testing.expectError(error.TestNoGen, Rt.evalGroupVerdictsWithPlain(&xfm, &batch, &.{0}, &.{logits[0]}, &.{&v0_ids}, &.{2}, &.{logits[2]}, false, &got_verdicts, null, &got_plain));
 }
 
@@ -2665,8 +2665,8 @@ test "group_sched: streamed pre-draft gated slots classify as .gain (not .inelig
     // Post-draft plain fallback with mixed copy_only_gate and predraft_gated slices.
     var s_a = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
     var s_b = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    s_a.legacy_gen = gen_a;
-    s_b.legacy_gen = gen_b;
+    _ = s_a.installDecodeState(gen_a);
+    _ = s_b.installDecodeState(gen_b);
     const census_empty: group_policy.AllocCensus = .{};
     recordGroupPlainPostDraftWithSuppression(
         &.{ &s_a, &s_b },
@@ -2679,9 +2679,9 @@ test "group_sched: streamed pre-draft gated slots classify as .gain (not .inelig
         null,
         &.{ true, false },
     );
-    try testing.expectEqual(@as(u64, 2), s_a.legacy_gen.?.drafter_stats.group_plain_gain);
-    try testing.expectEqual(@as(u64, 0), s_a.legacy_gen.?.drafter_stats.group_plain_inelig);
-    try testing.expectEqual(@as(u64, 1), s_b.legacy_gen.?.drafter_stats.group_plain_inelig);
+    try testing.expectEqual(@as(u64, 2), s_a.decodeState().?.drafter_stats.group_plain_gain);
+    try testing.expectEqual(@as(u64, 0), s_a.decodeState().?.drafter_stats.group_plain_inelig);
+    try testing.expectEqual(@as(u64, 1), s_b.decodeState().?.drafter_stats.group_plain_inelig);
 }
 
 test "group_sched: forced zero-verify tick skips plain_ms/gate observation and clears probe flags" {

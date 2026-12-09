@@ -33,7 +33,7 @@ pub const PrefixSlot = prefix_ops.PrefixSlot;
 pub fn releaseRequestState(slot: *const PrefixSlot, why: []const u8, hooks: *const PrefixHooks) void {
     const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
     defer turn.end();
-    if (slot.legacy_gen.*) |*g| g.dropPending();
+    if (slot.decode_state.*) |*g| g.dropPending();
     slot.cache.releaseSharedViews();
     const released_checkout = if (slot.model.prefix_cache) |*hc| hc.releaseCheckoutMoved(@intFromPtr(slot.raw), why) else false;
     slot.restored_entry.* = 0;
@@ -69,7 +69,7 @@ pub fn recordOutcome(
     hooks: *const PrefixHooks,
 ) void {
     if (mode.record_cancelled_spec) {
-        if (slot.legacy_gen.*) |*g| {
+        if (slot.decode_state.*) |*g| {
             hooks.finish_spec(slot.raw, g);
             g.logArchMeters();
         }

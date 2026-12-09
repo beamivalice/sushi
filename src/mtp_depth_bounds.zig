@@ -1,70 +1,21 @@
 //! `--mtp-min-depth` / `--mtp-max-depth`: the range every MTP draft-depth decision stays inside.
-
+//! Re-exports canonical types and pure helpers from `src/spec/types.zig` alongside the process-wide `active` bounds.
 const std = @import("std");
-const flag_value = @import("flag_value.zig");
+const spec_types = @import("spec/types.zig");
 
-/// Hard draft-depth ceiling shared across launch flags, `--help`, and `mtp.MAX_DEPTH` (MLX-free for host tests).
-pub const default_max_depth: u32 = 8;
-
-pub const Bounds = struct {
-    min: u32 = 1,
-    /// 0 = no flag: the planner's own cap (cost profile, per-silicon row) applies.
-    max: u32 = 0,
-
-    /// The one depth every round drafts when both flags name it.
-    pub fn pinned(self: Bounds) ?u32 {
-        return if (self.max != 0 and self.min == self.max) self.min else null;
-    }
-
-    pub fn explicit(self: Bounds) bool {
-        return self.min != 1 or self.max != 0;
-    }
-
-    /// Whether the EV controller still picks the depth: a pinned depth leaves it nothing to choose.
-    pub fn adaptive(self: Bounds, enabled: bool) bool {
-        return enabled and self.pinned() == null;
-    }
-};
+pub const default_max_depth = spec_types.default_max_depth;
+pub const Bounds = spec_types.Bounds;
 
 /// Process-wide, set once from the launch flags before a model loads.
 pub var active: Bounds = .{};
 
-pub fn parseDepth(text: []const u8, max_depth: u32) error{NotADepth}!u32 {
-    const n = flag_value.parseDigits(u32, text) orelse return error.NotADepth;
-    if (n < 1 or n > max_depth) return error.NotADepth;
-    return n;
-}
-
-pub fn validate(b: Bounds) error{MinAboveMax}!void {
-    if (b.max != 0 and b.min > b.max) return error.MinAboveMax;
-}
-
-/// A cap the planner chose on its own, lifted to the explicit floor.
-pub fn liftCap(cap: u32, b: Bounds, max_depth: u32) u32 {
-    return @min(max_depth, @max(cap, b.min));
-}
-
-/// The floor a round can honour: a head count or verify budget below `--mtp-min-depth` wins.
-pub fn floorFor(b: Bounds, cap: u32) u32 {
-    return @min(b.min, @max(cap, 1));
-}
-
-pub fn clampWidth(width: u32, lo: u32, hi: u32) u32 {
-    return @min(@max(width, @min(lo, hi)), hi);
-}
-
-/// The width the grouped planner gives a row of cap `cap`: a pinned depth for every row, else the
-/// planner's own choice held to the range. Width 0 is a plain tick, not a depth, and stays.
-pub fn plannerWidth(width: u32, cap: u32, b: Bounds) u32 {
-    if (b.pinned()) |d| return @min(d, cap);
-    if (width == 0) return 0;
-    return clampWidth(width, floorFor(b, cap), cap);
-}
-
-/// The widest prompt-lookup draft: its own cap, held to an explicit `--mtp-max-depth`.
-pub fn lookupCap(base: u32, b: Bounds) u32 {
-    return if (b.max != 0) @min(base, b.max) else base;
-}
+pub const parseDepth = spec_types.parseDepth;
+pub const validate = spec_types.validateBounds;
+pub const liftCap = spec_types.liftCap;
+pub const floorFor = spec_types.floorFor;
+pub const clampWidth = spec_types.clampWidth;
+pub const plannerWidth = spec_types.plannerWidth;
+pub const lookupCap = spec_types.lookupCap;
 
 test "mtp depth bounds: parseDepth takes 1..max_depth and nothing else" {
     try std.testing.expectEqual(@as(u32, 1), try parseDepth("1", 8));
