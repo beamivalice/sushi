@@ -40,6 +40,57 @@ fn checkMeta(hdr: *const safetensors.ParsedHeader, key: []const u8, want: []cons
     }
 }
 
+/// Un miss de `LayerSlabCache.resolve`: experto `e` leído al slot `v`.
+const Miss = struct { e: u32, v: usize };
+
+/// Carga los `misses` en paralelo: hasta 8 hilos reparten el rango (cada hilo escribe slots
+/// disjuntos de `self.ptrs`, sin data races); si `spawn` falla, el resto corre secuencial aquí.
+const MissLoader = struct {
+    cache: *LayerSlabCache,
+    misses: []const Miss,
+    n: usize,
+    errs: [8]?anyerror = @splat(null),
+
+    fn run(ctx: *@This(), w: usize) void {
+        const lo = ctx.misses.len * w / ctx.n;
+        const hi = ctx.misses.len * (w + 1) / ctx.n;
+        for (ctx.misses[lo..hi]) |m| {
+            for (0..9) |k| {
+                const row = ctx.cache.ptrs[k][m.v * ctx.cache.strides[k] ..][0..ctx.cache.strides[k]];
+                preadAll(ctx.cache.fd, row, ctx.cache.offsets[k] + @as(u64, m.e) * ctx.cache.strides[k]) catch |e| {
+                    if (ctx.errs[w] == null) ctx.errs[w] = e;
+                    return;
+                };
+            }
+        }
+    }
+};
+
+fn loadMisses(cache: *LayerSlabCache, misses: []const Miss) !void {
+    if (misses.len < 2) {
+        for (misses) |m| {
+            for (0..9) |k| {
+                const row = cache.ptrs[k][m.v * cache.strides[k] ..][0..cache.strides[k]];
+                try preadAll(cache.fd, row, cache.offsets[k] + @as(u64, m.e) * cache.strides[k]);
+            }
+        }
+        return;
+    }
+    const n = @min(misses.len, 8);
+    var loader = MissLoader{ .cache = cache, .misses = misses, .n = n };
+    var threads: [7]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer for (threads[0..spawned]) |th| th.join();
+    var w: usize = 1;
+    while (w < n) : (w += 1) {
+        threads[spawned] = std.Thread.spawn(.{}, MissLoader.run, .{ &loader, w }) catch break;
+        spawned += 1;
+    }
+    loader.run(0);
+    if (spawned + 1 < n) for (spawned + 1..n) |wi| loader.run(wi);
+    for (loader.errs) |e| if (e) |err| return err;
+}
+
 /// Loads one layer's `pair_major` STQ expert pack from `pack_dir/layer-{L}.experts.stq.safetensors`.
 pub fn loadLayerExperts(gpa: std.mem.Allocator, s: mlx.mlx_stream, pack_dir: []const u8, layer: u32) !exl3.Ragged {
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -193,6 +244,8 @@ pub const LayerSlabCache = struct {
     slot_of_expert: []i32,
     expert_of_slot: []i32,
     last_used: []u64,
+    /// Scratch para los misses de la llamada actual a `resolve` (tamaño `slots`).
+    miss_scratch: []Miss,
     clock: u64 = 0,
     hits: u64 = 0,
     misses: u64 = 0,
@@ -271,6 +324,12 @@ pub const LayerSlabCache = struct {
             return err;
         };
         @memset(last_used, 0);
+        const miss_scratch = gpa.alloc(Miss, slots) catch |err| {
+            gpa.free(slot_of_expert);
+            gpa.free(expert_of_slot);
+            gpa.free(last_used);
+            return err;
+        };
         var self: LayerSlabCache = .{
             .gpa = gpa,
             .fd = fd,
@@ -287,6 +346,7 @@ pub const LayerSlabCache = struct {
             .slot_of_expert = slot_of_expert,
             .expert_of_slot = expert_of_slot,
             .last_used = last_used,
+            .miss_scratch = miss_scratch,
         };
         errdefer self.deinit();
         regions_tracked = false;
@@ -309,9 +369,10 @@ pub const LayerSlabCache = struct {
     }
 
     /// Resuelve los expertos a los slots del cache: primero los hits (fijados con el `clock` actual,
-    /// que nunca se desalojan), luego los misses con `pread` directo al slot victima (el vacio, o el
-    /// de `last_used` menor). Precondicion: `experts.len <= slots`, `out_slots.len == experts.len` y
-    /// elementos unicos `< n_experts`. Devuelve el `Ragged` de la capa.
+    /// que nunca se desalojan), luego asigna los slots victima de los misses (en orden determinista)
+    /// y carga todos los misses con `pread` paralelo (hasta 8 hilos) directo a sus slots.
+    /// Precondicion: `experts.len <= slots`, `out_slots.len == experts.len` y elementos unicos
+    /// `< n_experts`. Devuelve el `Ragged` de la capa.
     pub fn resolve(self: *LayerSlabCache, experts: []const u32, out_slots: []u32) !*const exl3.Ragged {
         std.debug.assert(experts.len <= self.slots and out_slots.len == experts.len);
         self.clock += 1;
@@ -324,6 +385,7 @@ pub const LayerSlabCache = struct {
                 self.hits += 1;
             }
         }
+        var n_miss: usize = 0;
         for (experts, out_slots) |e, *o| {
             if (self.slot_of_expert[e] >= 0) continue;
             var victim: ?usize = null;
@@ -342,16 +404,15 @@ pub const LayerSlabCache = struct {
             }
             const v = victim.?;
             if (self.expert_of_slot[v] >= 0) self.slot_of_expert[@intCast(self.expert_of_slot[v])] = -1;
-            for (0..9) |k| {
-                const row = self.ptrs[k][v * self.strides[k] ..][0..self.strides[k]];
-                try preadAll(self.fd, row, self.offsets[k] + @as(u64, e) * self.strides[k]);
-            }
+            self.miss_scratch[n_miss] = .{ .e = e, .v = v };
+            n_miss += 1;
             self.slot_of_expert[e] = @intCast(v);
             self.expert_of_slot[v] = @intCast(e);
             self.last_used[v] = self.clock;
             o.* = @intCast(v);
             self.misses += 1;
         }
+        try loadMisses(self, self.miss_scratch[0..n_miss]);
         return &self.rb;
     }
 
@@ -364,11 +425,49 @@ pub const LayerSlabCache = struct {
         var regions: [9]?*model_weights.MappedRegion = @splat(null);
         errdefer for (regions) |r| if (r) |p| model_weights.destroyRegion(p);
         for (0..9) |k| regions[k] = try model_weights.ownedRegion(n * self.strides[k]);
-        for (0..9) |k| {
-            const dst = regions[k].?.ptr;
-            for (experts, 0..) |e, i| {
-                try preadAll(self.fd, dst[i * self.strides[k] ..][0..self.strides[k]], self.offsets[k] + @as(u64, e) * self.strides[k]);
+        if (n < 2) {
+            for (0..9) |k| {
+                const dst = regions[k].?.ptr;
+                for (experts, 0..) |e, i| {
+                    try preadAll(self.fd, dst[i * self.strides[k] ..][0..self.strides[k]], self.offsets[k] + @as(u64, e) * self.strides[k]);
+                }
             }
+        } else {
+            const SubLoader = struct {
+                cache: *const LayerSlabCache,
+                dsts: [9][*]u8,
+                experts: []const u32,
+                n: usize,
+                errs: [8]?anyerror = @splat(null),
+
+                fn run(ctx: *@This(), w: usize) void {
+                    const lo = ctx.experts.len * w / ctx.n;
+                    const hi = ctx.experts.len * (w + 1) / ctx.n;
+                    for (lo..hi) |i| {
+                        for (0..9) |k| {
+                            preadAll(ctx.cache.fd, ctx.dsts[k][i * ctx.cache.strides[k] ..][0..ctx.cache.strides[k]], ctx.cache.offsets[k] + @as(u64, ctx.experts[i]) * ctx.cache.strides[k]) catch |e| {
+                                if (ctx.errs[w] == null) ctx.errs[w] = e;
+                                return;
+                            };
+                        }
+                    }
+                }
+            };
+            var dsts: [9][*]u8 = undefined;
+            for (0..9) |k| dsts[k] = regions[k].?.ptr;
+            const nw = @min(n, 8);
+            var loader = SubLoader{ .cache = self, .dsts = dsts, .experts = experts, .n = nw };
+            var threads: [7]std.Thread = undefined;
+            var spawned: usize = 0;
+            defer for (threads[0..spawned]) |th| th.join();
+            var w: usize = 1;
+            while (w < nw) : (w += 1) {
+                threads[spawned] = std.Thread.spawn(.{}, SubLoader.run, .{ &loader, w }) catch break;
+                spawned += 1;
+            }
+            loader.run(0);
+            if (spawned + 1 < nw) for (spawned + 1..nw) |wi| loader.run(wi);
+            for (loader.errs) |e| if (e) |err| return err;
         }
         var arrays: [9]Arr = @splat(.{ .ctx = null });
         defer for (arrays) |a| if (a.ctx != null) {
@@ -393,6 +492,7 @@ pub const LayerSlabCache = struct {
         self.gpa.free(self.slot_of_expert);
         self.gpa.free(self.expert_of_slot);
         self.gpa.free(self.last_used);
+        self.gpa.free(self.miss_scratch);
         _ = std.c.close(self.fd);
     }
 };

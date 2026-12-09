@@ -17,6 +17,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const mlx_ops = @import("../mlx_ops.zig");
+const metal_def = @import("../metal_def.zig");
 const Ops = mlx_ops.Ops;
 const Arr = mlx.mlx_array;
 const ref_ops = @import("inkling2_ref_ops.zig");
@@ -52,6 +53,28 @@ fn convTail(ops: *Ops, win: Arr, t: c_int, k: c_int, d: c_int) !Arr {
     return ops.reshape(try ops.slice(win, 1, t, t + k - 1), &.{ k - 1, d });
 }
 
+/// Kernel Metal fusionado del caso decode (`t == 1`, `prev != null`): `out [1, D]` y `tail
+/// [K-1, D]` en un solo dispatch, con `x`, `w` y `prev` ya contiguos `.float32` y `D`/`K` como
+/// template args. `out[d] = (sum_{j<K-1} prev[j*D+d]*w[d*K+j] + x[d]*w[d*K+K-1] + x[d]) *
+/// rsqrt(K+1)`; `tail` desplaza `prev` una fila arriba y escribe `x` al final.
+const SHORTCONV_DECODE_SOURCE: [:0]const u8 =
+    \\const int d = thread_position_in_grid.x;
+    \\float acc = x[d] * w[size_t(d) * K + (K - 1)];
+    \\#pragma clang loop unroll(full)
+    \\for (int j = 0; j < K - 1; ++j) acc += prev[size_t(j) * D + d] * w[size_t(d) * K + j];
+    \\out[d] = (acc + x[d]) * rsqrt(float(K + 1));
+    \\#pragma clang loop unroll(full)
+    \\for (int j = 0; j < K - 2; ++j) tail[size_t(j) * D + d] = prev[size_t(j + 1) * D + d];
+    \\tail[size_t(K - 2) * D + d] = x[d];
+;
+
+var shortconv_decode_def = metal_def.Def{
+    .name = "inkling2_shortconv_decode",
+    .ins = &.{ "x", "w", "prev" },
+    .outs = &.{ "out", "tail" },
+    .source = SHORTCONV_DECODE_SOURCE,
+};
+
 /// `ref_ops.shortConv`: `out[t] = (sum_j win[t+j]*w[j] + x[t]) / sqrt(K+1)` over the window
 /// `[prev | x]`, with `w` `[D, K]` (tap K-1 on the current row) — exactly a depthwise
 /// cross-correlation `conv1d` over `[1, K-1+T, D]` with weight `[D, K, 1]`, groups = D.
@@ -65,6 +88,38 @@ pub fn shortConv(ops: *Ops, x: Arr, w: Arr, prev: ?Arr) !ConvOut {
     if (prev) |p| {
         const ps = mlx.getShape(p);
         if (ps.len != 2 or ps[0] != k - 1 or ps[1] != d) return error.ShapeMismatch;
+    }
+    // Caso caliente (decode): un dispatch fusionado para `out` y `tail`.
+    if (t == 1 and k >= 2) {
+        if (prev) |p| {
+            const x32 = try ops.contiguous(try ops.cast(x, .float32));
+            const w32 = try ops.contiguous(try ops.cast(w, .float32));
+            const p32 = try ops.contiguous(try ops.cast(p, .float32));
+            // `metal_def.launch` is an `mlx_fast_metal_kernel` node of the lazy graph: MLX schedules
+            // its inputs first, so no eval (a GPU->CPU barrier per call) is needed here.
+            const shape_out = [_]c_int{ 1, d };
+            const shape_tail = [_]c_int{ k - 1, d };
+            const ints = [_]metal_def.Tmpl{
+                .{ .name = "D", .v = d },
+                .{ .name = "K", .v = k },
+            };
+            var result: [2]Arr = undefined;
+            try metal_def.launch(
+                ops.s,
+                &shortconv_decode_def,
+                &.{ x32, w32, p32 },
+                &.{
+                    .{ .shape = &shape_out, .dt = .float32 },
+                    .{ .shape = &shape_tail, .dt = .float32 },
+                },
+                .{ @intCast(d), 1, 1 },
+                .{ @min(@as(usize, @intCast(d)), 256), 1, 1 },
+                &ints,
+                &.{},
+                &result,
+            );
+            return .{ .out = try ops.own(result[0]), .tail = try ops.own(result[1]) };
+        }
     }
     const x3 = try ops.reshape(x, &.{ 1, t, d });
     const win = try convWindow(ops, x, prev, t, k, d);
@@ -190,6 +245,56 @@ test "inkling2_ops: shortConv matches ref_ops, whole and split in two calls with
     try expectClose(ref_null[0 .. split * d], (mlx.mlx_array_data_float32(r1.out) orelse return error.HostRead)[0 .. split * d]);
     try expectClose(ref_null[split * d ..], (mlx.mlx_array_data_float32(r2.out) orelse return error.HostRead)[0 .. (t - split) * d]);
     try expectClose(ref_null_tail, (mlx.mlx_array_data_float32(r2.tail) orelse return error.HostRead)[0 .. (k - 1) * d]);
+}
+
+test "inkling2_ops: shortConv decode T=1 with prev matches ref_ops, w f32 and bf16" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = testing.allocator;
+    var ops = Ops{ .s = s };
+    defer ops.deinit();
+    const d: usize = 1024;
+    const k: usize = 4;
+    const x = try gpuRand(a, d, 61);
+    defer a.free(x);
+    const w = try gpuRand(a, d * k, 62);
+    defer a.free(w);
+    const prev = try gpuRand(a, (k - 1) * d, 63);
+    defer a.free(prev);
+    const ref_out = try a.alloc(f32, d);
+    defer a.free(ref_out);
+    const ref_tail = try a.alloc(f32, (k - 1) * d);
+    defer a.free(ref_tail);
+    const xh = try f32Data(x, &.{ 1, @intCast(d) });
+    defer _ = mlx.mlx_array_free(xh);
+    const ph = try f32Data(prev, &.{ @intCast(k - 1), @intCast(d) });
+    defer _ = mlx.mlx_array_free(ph);
+    // w f32: kernel y oráculo sobre los mismos pesos.
+    try ref_ops.shortConv(x, 1, d, w, k, prev, ref_out, ref_tail);
+    const wf = try f32Data(w, &.{ @intCast(d), @intCast(k) });
+    defer _ = mlx.mlx_array_free(wf);
+    const r = try shortConv(&ops, xh, wf, ph);
+    try mlx.check(mlx.mlx_array_eval(r.out));
+    try mlx.check(mlx.mlx_array_eval(r.tail));
+    try expectClose(ref_out, (mlx.mlx_array_data_float32(r.out) orelse return error.HostRead)[0..d]);
+    try expectClose(ref_tail, (mlx.mlx_array_data_float32(r.tail) orelse return error.HostRead)[0 .. (k - 1) * d]);
+    // w bf16: lo convierte MLX mismo (`cast`), y el oráculo corre sobre los pesos exactos que
+    // ve el kernel (la lectura bf16 -> f32 en GPU), así la comparación aísla la aritmética.
+    const wf2 = try f32Data(w, &.{ @intCast(d), @intCast(k) });
+    defer _ = mlx.mlx_array_free(wf2);
+    const wb = try ops.cast(wf2, .bfloat16);
+    const w_back = try a.alloc(f32, d * k);
+    defer a.free(w_back);
+    const w32b = try ops.cast(wb, .float32);
+    try mlx.check(mlx.mlx_array_eval(w32b));
+    @memcpy(w_back, (mlx.mlx_array_data_float32(w32b) orelse return error.HostRead)[0 .. d * k]);
+    try ref_ops.shortConv(x, 1, d, w_back, k, prev, ref_out, ref_tail);
+    const r2 = try shortConv(&ops, xh, wb, ph);
+    try mlx.check(mlx.mlx_array_eval(r2.out));
+    try mlx.check(mlx.mlx_array_eval(r2.tail));
+    try expectClose(ref_out, (mlx.mlx_array_data_float32(r2.out) orelse return error.HostRead)[0..d]);
+    try expectClose(ref_tail, (mlx.mlx_array_data_float32(r2.tail) orelse return error.HostRead)[0 .. (k - 1) * d]);
 }
 
 test "inkling2_ops: dynamicConv matches ref_ops, whole and split in two calls with prev" {

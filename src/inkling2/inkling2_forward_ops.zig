@@ -360,16 +360,19 @@ fn moeStq(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr, experts: *
     }
     const slot_of_uniq = try pa.alloc(u32, n_uniq);
     defer pa.free(slot_of_uniq);
-    const rb = try experts.resolve(outer.s, l, uniq[0..n_uniq], slot_of_uniq[0..n_uniq]);
+    const res = try experts.resolve(outer.s, l, uniq[0..n_uniq], slot_of_uniq[0..n_uniq]);
     try real.profile.lap(4, null); // fase 4: resolver el Ragged de la capa (pread de los que faltan)
     const picks_loc = try pa.alloc(u32, picks.len);
     defer pa.free(picks_loc);
     for (picks, picks_loc) |p, *dst| dst.* = slot_of_uniq[local[p]];
     const p_arr = try o.own(mlx.mlx_array_new_data(picks_loc.ptr, &.{ @intCast(t), k }, 2, .uint32));
-    const out = try inkling2_experts.routed(outer.s, rb, x, p_arr, r.weights);
-    // El grafo lazy retiene los bancos de la capa hasta evaluarse; evaluar aquí libera el pack de
-    // la capa anterior cuando `StqExperts` lo suelta (si no, los 137 GB quedan residentes).
-    try mlx.check(mlx.mlx_array_eval(out));
+    const out = try inkling2_experts.routed(outer.s, res.rb, x, p_arr, r.weights);
+    // Sin barrera por capa: cada capa `l` se visita una sola vez por token, así que ningún slot de
+    // la capa se desaloja antes de que el token actual evalúe `logits` (y `moeStq` ya evalúa
+    // `r.picks` al inicio de la capa). Solo hace falta evaluar aquí cuando el `Ragged` viene del
+    // único buffer `box.spill` (el próximo spill lo reutiliza) o cuando el profiler necesita la
+    // frontera GPU para sus tiempos por fase.
+    if (res.used_spill or (real.profile.on and real.profile.active)) try mlx.check(mlx.mlx_array_eval(out));
     try real.profile.lap(5, null); // fase 5: routed (kernels STQ)
     return outer.own(out);
 }

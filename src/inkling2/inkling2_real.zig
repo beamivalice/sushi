@@ -107,22 +107,27 @@ fn cacheSlotsFromEnv() u32 {
         return &self.box.cur.?;
     }
 
+    /// El resultado de `resolve`: el `Ragged` de la capa y si vino del buffer de spill (en cuyo
+    /// caso el llamador DEBE evaluar su salida antes del siguiente `resolve` de la misma capa,
+    /// porque el próximo spill reutiliza `box.spill`).
+    pub const Resolved = struct { rb: *const exl3.Ragged, used_spill: bool };
+
     /// Los expertos únicos de la capa `l` servidos por el `LayerSlabCache` de la capa: cero copias
     /// por token cuando `uniq.len <= cache.slots` (solo los expertos que faltan hacen `pread`,
     /// directo al slab GPU); si hay más únicos que slots, un `loadSubsetDirect` de tamaño exacto
     /// (reutilizando el fd del cache) que queda en `box.spill`. `out_slots` (len `uniq.len`)
     /// recibe el slot de cada experto para remapear los picks a índices locales del `Ragged`.
-    pub fn resolve(self: *const StqExperts, s: mlx.mlx_stream, l: usize, uniq: []const u32, out_slots: []u32) !*const exl3.Ragged {
+    pub fn resolve(self: *const StqExperts, s: mlx.mlx_stream, l: usize, uniq: []const u32, out_slots: []u32) !Resolved {
         if (self.box.caches[l] == null) {
             self.box.caches[l] = try inkling2_experts.LayerSlabCache.init(self.gpa, s, self.pack_dir, @intCast(l), self.box.cache_slots);
         }
         const cache = &self.box.caches[l].?;
-        if (uniq.len <= cache.slots) return try cache.resolve(uniq, out_slots);
+        if (uniq.len <= cache.slots) return .{ .rb = try cache.resolve(uniq, out_slots), .used_spill = false };
         if (self.box.spill) |*old| old.deinit();
         const rb = try cache.loadSubsetDirect(self.gpa, s, uniq);
         for (out_slots, 0..) |*o, i| o.* = @intCast(i);
         self.box.spill = rb;
-        return &self.box.spill.?;
+        return .{ .rb = &self.box.spill.?, .used_spill = true };
     }
 };
 
