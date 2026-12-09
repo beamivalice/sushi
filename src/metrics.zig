@@ -90,49 +90,20 @@ pub const Phases = struct {
 /// All instrumented metrics for one sushi instance.
 /// Zero-allocation after init; every field is a lock-free primitive.
 pub const Metrics = struct {
-    // Inference-thread per-tick live counters and background-sampler gauges each isolated ahead of
-    // the aligned `finished` sentinel so Zig's descending-alignment layout keeps request counters
-    // and histograms strictly off these cache lines.
+    // Hot per-tick inference gauges and packed phase snapshot isolated at `2 * cache_line` ahead
+    // of the `cache_line`-aligned `finished` sentinel so Zig's unstable alignment sort can never
+    // pack request completion counters, histograms, or 4Hz sampler gauges onto these lines.
     // Real-time throughput source: every token generated so far, by ended and in-flight requests alike. The
     // inference thread adds each slot's new tokens once per decode tick (`publishLiveTokens`), so it never counts a
     // token twice and never goes backwards; at rest it equals the two totals.
-    generation_tokens_live: Gauge align(std.atomic.cache_line),
+    generation_tokens_live: Gauge align(2 * std.atomic.cache_line),
     // Slots in the last batched decode group (0 = the last tick batched nothing).
-    batched_group_size: Gauge align(std.atomic.cache_line),
-    // Slot-ticks that decoded serial beside live company, per `BatchVerdict` reason.
-    decode_serial_total: [SERIAL_REASONS.len]Counter align(std.atomic.cache_line),
-
-    // Gauges (sampled by the background sampler thread; single writer), isolated from inference/HTTP counters.
+    batched_group_size: Gauge align(2 * std.atomic.cache_line),
     // Packed (pending, prefilling, decoding) snapshot; `requests_running` is derived as `prefilling + decoding` on read.
-    phases: std.atomic.Value(u64) align(std.atomic.cache_line),
-    gpu_utilization_pct: Gauge align(std.atomic.cache_line), // 0–100
-    gpu_clock_mhz: Gauge align(std.atomic.cache_line), // active-weighted since the last sample; 0 when idle or unreadable
-    gpu_clock_max_mhz: Gauge align(std.atomic.cache_line), // top P-state, 0 when the clock is unreadable
-    memory_mb: Gauge align(std.atomic.cache_line), // megabytes (phys_footprint)
-    // Tokens forwarded so far by the prefill currently running, 0 when none is.
-    // The OTHER half of the live picture: `generation_tokens_live` only moves
-    // during decode, and the prompt-token counter / prefill-time histogram only
-    // move when a request completes — so a long prefill was invisible. Set by
-    // the sampler from `Scheduler.inflight_prefill_tokens` (published once per
-    // prefill CHUNK, never per token).
-    prefill_tokens_live: Gauge align(std.atomic.cache_line),
-    /// Post-cache tail the in-flight prefill will forward, same scale as
-    /// `prefill_tokens_live`; 0 when idle.
-    prefill_tokens_expected: Gauge align(std.atomic.cache_line),
-    // GPU allocator split (`gpu_mem`: MLX's plus the engine's). `memory_mb` above is the whole process footprint;
-    // these two say where it went. `mlx_active_bytes` is memory in USE,
-    // `mlx_cache_bytes` is the reclaimable buffer pool — memory the process
-    // HOLDS but is not using, which MLX only returns to the OS on a
-    // `mlx_clear_cache()` or when its own (enormous) GC limit trips.
-    // `memory_mb - active` staying flat while `cache` climbs is the #110
-    // signature; without these two the gap has no name on any surface.
-    mlx_active_bytes: Gauge align(std.atomic.cache_line),
-    mlx_cache_bytes: Gauge align(std.atomic.cache_line),
-    // qwen4 background page-cache warm of `ngram_table.bin`: bytes read so far; zero when nothing is warming.
-    ngram_warm_bytes: Gauge align(std.atomic.cache_line),
+    phases: std.atomic.Value(u64) align(2 * std.atomic.cache_line),
 
     /// The last `request_log.capacity` finished requests, for `/metrics.json?since=`.
-    /// Trailing aligned sentinel: all histograms and request completion counters pack after this.
+    /// Trailing aligned sentinel: histograms, request counters, and background sampler gauges pack after this.
     finished: request_log.Ring(request_log.capacity) align(std.atomic.cache_line) = .{},
 
     // Latency histograms (observe in nanoseconds; rendered as seconds)
@@ -169,6 +140,35 @@ pub const Metrics = struct {
     requests_rejected_total: Counter,
     prefix_cache_queries_total: Counter,
     prefix_cache_hits_total: Counter,
+
+    // Gauges (sampled by the background sampler thread; single writer)
+    gpu_utilization_pct: Gauge, // 0–100
+    gpu_clock_mhz: Gauge, // active-weighted since the last sample; 0 when idle or unreadable
+    gpu_clock_max_mhz: Gauge, // top P-state, 0 when the clock is unreadable
+    memory_mb: Gauge, // megabytes (phys_footprint)
+    // Tokens forwarded so far by the prefill currently running, 0 when none is.
+    // The OTHER half of the live picture: `generation_tokens_live` only moves
+    // during decode, and the prompt-token counter / prefill-time histogram only
+    // move when a request completes — so a long prefill was invisible. Set by
+    // the sampler from `Scheduler.inflight_prefill_tokens` (published once per
+    // prefill CHUNK, never per token).
+    prefill_tokens_live: Gauge,
+    /// Post-cache tail the in-flight prefill will forward, same scale as
+    /// `prefill_tokens_live`; 0 when idle.
+    prefill_tokens_expected: Gauge,
+    // GPU allocator split (`gpu_mem`: MLX's plus the engine's). `memory_mb` above is the whole process footprint;
+    // these two say where it went. `mlx_active_bytes` is memory in USE,
+    // `mlx_cache_bytes` is the reclaimable buffer pool — memory the process
+    // HOLDS but is not using, which MLX only returns to the OS on a
+    // `mlx_clear_cache()` or when its own (enormous) GC limit trips.
+    // `memory_mb - active` staying flat while `cache` climbs is the #110
+    // signature; without these two the gap has no name on any surface.
+    mlx_active_bytes: Gauge,
+    mlx_cache_bytes: Gauge,
+    // qwen4 background page-cache warm of `ngram_table.bin`: bytes read so far; zero when nothing is warming.
+    ngram_warm_bytes: Gauge,
+    // Slot-ticks that decoded serial beside live company, per `BatchVerdict` reason.
+    decode_serial_total: [SERIAL_REASONS.len]Counter,
 
     pub fn init() Metrics {
         return .{
@@ -1393,15 +1393,12 @@ test "Metrics isolates request counters, inference-tick live gauges, and sampler
     const isolated = [_]usize{
         @offsetOf(Metrics, "generation_tokens_live") / cl,
         @offsetOf(Metrics, "batched_group_size") / cl,
-        @offsetOf(Metrics, "decode_serial_total") / cl,
         @offsetOf(Metrics, "phases") / cl,
-        @offsetOf(Metrics, "gpu_utilization_pct") / cl,
-        @offsetOf(Metrics, "prefill_tokens_live") / cl,
     };
     for (isolated, 0..) |line_a, i| {
         for (isolated[i + 1 ..]) |line_b| try testing.expect(line_a != line_b);
-        inline for (.{ "prompt_tokens_total", "requests_success_total", "prefix_cache_hits_total" }) |counter_field| {
-            try testing.expect(line_a != @offsetOf(Metrics, counter_field) / cl);
+        inline for (.{ "prompt_tokens_total", "requests_success_total", "prefix_cache_hits_total", "gpu_utilization_pct", "memory_mb" }) |tail_field| {
+            try testing.expect(line_a != @offsetOf(Metrics, tail_field) / cl);
         }
     }
 }

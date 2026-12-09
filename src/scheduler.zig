@@ -944,22 +944,15 @@ pub const StartupState = struct {
 /// allocated on the inference thread so mlx's thread-local GPU stream is
 /// bound on the right thread from the start.
 pub const Scheduler = struct {
-    // ── Hot cross-thread locks & per-tick/per-submit atomics (each on its own cache line) ──
-    // Declared ahead of the aligned `allocator` sentinel so Zig's descending-alignment layout
-    // keeps read-mostly launch config and lock-guarded lists strictly off these lines.
-    queue_mu: std.Io.Mutex align(std.atomic.cache_line),
+    // ── Hot cross-thread locks & request-sequence atomic (each on its own cache line) ──
+    // Isolated at `2 * cache_line` ahead of the `cache_line`-aligned `allocator` sentinel so
+    // Zig's unstable alignment sort can never pack unaligned fields onto these lines.
+    queue_mu: std.Io.Mutex align(2 * std.atomic.cache_line),
     /// Guards `cached_sessions`.
-    digest_mu: std.Io.Mutex align(std.atomic.cache_line) = .init,
+    digest_mu: std.Io.Mutex align(2 * std.atomic.cache_line) = .init,
     /// Monotonic request-id sequence stamped on log lines and session rows: taken atomically via
     /// `takeRequestId` outside `queue_mu` (immutable on the slot; a thought continuation inherits its head's id).
-    req_seq: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(first_request_id),
-    /// KV + recurrent state the live slots own beyond what the hot caches bill, and the state the current model keeps
-    /// between requests, once per tick (`/props`).
-    resident_live_kv_bytes: std.atomic.Value(u64) align(std.atomic.cache_line) = std.atomic.Value(u64).init(0),
-    /// Tokens forwarded so far by the prefill currently running on the inference thread; 0 when no prefill is in flight.
-    inflight_prefill_tokens: std.atomic.Value(u64) align(std.atomic.cache_line),
-    /// Post-cache tail the in-flight prefill will forward, same scale as `inflight_prefill_tokens`; 0 when none is running.
-    inflight_prefill_expected: std.atomic.Value(u64) align(std.atomic.cache_line),
+    req_seq: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(first_request_id),
 
     // Trailing aligned sentinel: remaining config and lock-guarded scheduler fields pack after this.
     allocator: std.mem.Allocator align(std.atomic.cache_line),
@@ -997,6 +990,10 @@ pub const Scheduler = struct {
     no_drafter: bool,
     drafter_dir: []const u8,
     primary_model_dir: []const u8,
+
+    /// KV + recurrent state the live slots own beyond what the hot caches bill, and the state the current model keeps
+    /// between requests, once per tick (`/props`).
+    resident_live_kv_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     /// Per-slot context snapshot for `/metrics.json`, published by the inference
     /// thread inside the `queue_mu` holds that already bracket the cull, the
@@ -1068,6 +1065,10 @@ pub const Scheduler = struct {
     /// Metrics sink. Null while metrics are off. Populated from LoadParams, and adopted by the inference thread
     /// (its only writer) once `POST /metrics/enable` publishes one. Read once per REQUEST in `finishSlot`.
     metrics: ?*metrics_mod.Metrics,
+    /// Tokens forwarded so far by the prefill currently running on the inference thread; 0 when no prefill is in flight.
+    inflight_prefill_tokens: std.atomic.Value(u64),
+    /// Post-cache tail the in-flight prefill will forward, same scale as `inflight_prefill_tokens`; 0 when none is running.
+    inflight_prefill_expected: std.atomic.Value(u64),
     /// Counts `pending.len + decoding.len` for back-pressure.
     in_flight: u32,
     /// Capacity for back-pressure. `submit` waits when in_flight >= cap (`max_concurrent + 32`).
