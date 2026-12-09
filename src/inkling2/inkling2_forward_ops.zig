@@ -159,8 +159,15 @@ fn raw2(o: *Ops, comptime f: anytype, a: Arr, b: Arr) !Arr {
     return out.*;
 }
 
-/// `x [T, in] @ w^T` for `w [out, in]`.
+/// `x [T, in] @ w^T` for `w [out, in]`. Con pesos BF16 (el modelo real) el matmul corre en BF16:
+/// `x` se castea al vuelo y la salida vuelve a FP32, evitando promover los pesos a FP32 en cada
+/// token; con pesos FP32 (los tests del oráculo diminuto) queda en FP32 exactamente igual.
 fn linear(o: *Ops, x: Arr, w: Arr) !Arr {
+    if (mlx.mlx_array_dtype(w) == .bfloat16) {
+        const xb = if (mlx.mlx_array_dtype(x) != .bfloat16) try o.cast(x, .bfloat16) else x;
+        const y = try o.binary(.mm, xb, try o.transpose(w, &.{ 1, 0 }));
+        return o.cast(y, .float32);
+    }
     return o.binary(.mm, x, try o.transpose(w, &.{ 1, 0 }));
 }
 
@@ -383,16 +390,19 @@ fn attnLayer(cfg: Config, l: usize) ref_attn.Layer {
 }
 
 /// Logits `[T, vocab]` desde `hidden [T, H]`: lm_head, softcap y máscara de vocabulario (-inf en
-/// `>= unpadded_vocab`). El resultado es un handle propio del `Ops`: lo libera su `deinit`.
-fn logitHead(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, hidden: Arr) !Arr {
+/// `>= unpadded_vocab`) armada en GPU: se recorta el rango válido y se concatena con un pad
+/// `-inf` casteado/broadcasteado, sin alojar ni subir `cfg.vocab` floats desde el host. El
+/// resultado es un handle propio del `Ops`: lo libera su `deinit`.
+fn logitHead(o: *Ops, cfg: Config, gw: GpuWeights, hidden: Arr) !Arr {
     const c = cfg.logit_softcap;
     const raw = try linear(o, hidden, gw.lm_head);
     const capped = try o.binary(.mul, try o.scalar(c, .float32), try raw1(o, mlx.mlx_tanh, try o.binary(.mul, raw, try o.scalar(1.0 / c, .float32))));
-    const mask = try allocator.alloc(f32, cfg.vocab);
-    defer allocator.free(mask);
-    for (mask, 0..) |*m, v| m.* = if (v >= cfg.unpadded_vocab) -std.math.inf(f32) else 0;
-    const mask_arr = try o.own(try mlx.newData(mask.ptr, &.{ 1, ci(cfg.vocab) }, .float32));
-    return o.binary(.add, capped, mask_arr);
+    if (cfg.unpadded_vocab >= cfg.vocab) return capped;
+    const t = mlx.getShape(capped)[0];
+    const valid = try o.slice(capped, 1, 0, ci(cfg.unpadded_vocab));
+    const neg = try o.scalar(-std.math.inf(f32), .float32);
+    const pad = try o.broadcast(neg, &.{ t, ci(cfg.vocab - cfg.unpadded_vocab) });
+    return o.concat(&.{ valid, pad }, 1);
 }
 
 /// Decode incremental, igual que `ref_model.step`: procesa `ids` a continuación de `state.pos`.
@@ -465,17 +475,27 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
         }
         try real.profile.lap(0, null); // fase 0: depth attention + normas
 
-        // kvqr: una fuente -> una proyección; tres -> k de sources.k, v de sources.v, el resto de sources.q.
+        // kvqr: una fuente -> una proyección; tres -> k de sources.k, v de sources.v, el resto de
+        // sources.q. En las globales se recorta `kvqr` en el eje 0 ANTES del matmul (las filas de
+        // K/V se multiplican aparte) en vez de tirar después el 93% de las filas del producto.
         const kvqr = try need(gw.kvqr[l]);
-        const pq = try linear(&lo, streams[0], kvqr);
-        const pk = if (is_local) pq else try linear(&lo, streams[1], kvqr);
-        const pv = if (is_local) pq else try linear(&lo, streams[2], kvqr);
-        const kc = try lo.slice(pk, 1, 0, kvhd);
-        const vc = try lo.slice(pv, 1, kvhd, 2 * kvhd);
-        const q = try lo.slice(pq, 1, 2 * kvhd, 2 * kvhd + qdim);
-        const r = try lo.slice(pq, 1, 2 * kvhd + qdim, 2 * kvhd + qdim + rdim);
-        const gate = try lo.slice(pq, 1, 2 * kvhd + qdim + rdim, 2 * kvhd + 2 * qdim + rdim);
-        const sinks = try lo.slice(pq, 1, 2 * kvhd + 2 * qdim + rdim, split_sum);
+        var kc: Arr = undefined;
+        var vc: Arr = undefined;
+        var pq: Arr = undefined;
+        if (is_local) {
+            pq = try linear(&lo, streams[0], kvqr);
+            kc = try lo.slice(pq, 1, 0, kvhd);
+            vc = try lo.slice(pq, 1, kvhd, 2 * kvhd);
+        } else {
+            kc = try linear(&lo, streams[1], try lo.slice(kvqr, 0, 0, kvhd));
+            vc = try linear(&lo, streams[2], try lo.slice(kvqr, 0, kvhd, 2 * kvhd));
+            pq = try linear(&lo, streams[0], try lo.slice(kvqr, 0, 2 * kvhd, split_sum));
+        }
+        const qb: c_int = if (is_local) 2 * kvhd else 0;
+        const q = try lo.slice(pq, 1, qb, qb + qdim);
+        const r = try lo.slice(pq, 1, qb + qdim, qb + qdim + rdim);
+        const gate = try lo.slice(pq, 1, qb + qdim + rdim, qb + qdim + rdim + qdim);
+        const sinks = try lo.slice(pq, 1, qb + 2 * qdim + rdim, qb + 2 * qdim + rdim + ci(cfg.heads));
 
         // k/v convs con la cola guardada como `prev`; la cola nueva vive en `state`.
         var k_conv: Arr = undefined;
@@ -498,16 +518,24 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
             v_conv = vo.out;
             try putState(&state.v_state[l], vo.tail);
         }
-        try appendHistCap(&lo, &state.k_hist[l], &state.k_len[l], k_conv);
-        try appendHistCap(&lo, &state.v_hist[l], &state.v_len[l], v_conv);
-        // La historia vive en el buffer `[cap, kvhd]`; `attention` ve solo las filas `[0, total)`.
-        const k_view = try lo.slice(try need(state.k_hist[l]), 0, 0, @intCast(total));
-        const v_view = try lo.slice(try need(state.v_hist[l]), 0, 0, @intCast(total));
+        // Los T tokens nuevos entran a la historia ya clippeados/normalizados (`attentionPrepped`
+        // no recalcula l2Clip(k)/rms(v) sobre toda la historia en cada paso de decode).
+        const kvh = ci(cfg.kv_heads);
+        const hd = ci(cfg.head_dim);
+        const k_prep = try lo.reshape(try prim.l2Clip(&lo, try lo.reshape(k_conv, &.{ T, kvh, hd }), null, cfg.qk_l2_threshold, null), &.{ T, kvhd });
+        const v_prep = try lo.reshape(try lo.rms(try lo.reshape(v_conv, &.{ T, kvh, hd }), .{}, eps), &.{ T, kvhd });
+        try appendHistCap(&lo, &state.k_hist[l], &state.k_len[l], k_prep);
+        try appendHistCap(&lo, &state.v_hist[l], &state.v_len[l], v_prep);
+        // La historia vive en el buffer `[cap, kvhd]`; las capas locales solo ven la ventana que
+        // este chunk puede atender (`[win_start, total)`), las globales ven `[0, total)`.
+        const win_start: usize = if (is_local and base >= cfg.sliding_window) base - cfg.sliding_window + 1 else 0;
+        const k_view = try lo.slice(try need(state.k_hist[l]), 0, ci(win_start), @intCast(total));
+        const v_view = try lo.slice(try need(state.v_hist[l]), 0, ci(win_start), @intCast(total));
         try real.profile.lap(1, k_view); // fase 1: proyección kvqr + convs (evalua la historia)
         try real.profile.lap(1, v_view);
 
         const scales: prim.Scales = .{ .q = gw.q_l2_scale[l], .k = null, .r = gw.r_l2_scale[l] };
-        const attn_out = try prim.attention(&lo, attnLayer(cfg, l), q, k_view, v_view, r, gate, sinks, scales, try need(gw.rel_proj[l]), q_pos, kv_pos);
+        const attn_out = try prim.attentionPrepped(&lo, attnLayer(cfg, l), q, k_view, v_view, r, gate, sinks, scales, try need(gw.rel_proj[l]), q_pos, kv_pos[win_start..total]);
         try real.profile.lap(2, attn_out); // fase 2: atención
         const aco = try prim.shortConv(&lo, try linear(&lo, attn_out, try need(gw.wo[l])), try need(gw.attn_sconv[l]), state.attn_state[l]);
         try putState(&state.attn_state[l], aco.tail);
@@ -553,7 +581,7 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
     try srcs.appendSlice(allocator, blocks.items);
     try srcs.append(allocator, partial);
     const hidden = try so.rms(try prim.depthAttend(&so, srcs.items, null, gw.output_query, cfg.normalize_values), gw.final_norm, eps);
-    const logits = try logitHead(&so, allocator, cfg, gw, hidden);
+    const logits = try logitHead(&so, cfg, gw, hidden);
     try real.profile.lap(6, logits); // fase 6: salida (output query, lm_head, softcap)
     return try Ops.share(logits);
 }
@@ -679,4 +707,33 @@ test "inkling2_forward_ops: decode de 1 en 1 sobre 40 tokens (varios crecimiento
     var chunks: [40]usize = undefined;
     @memset(&chunks, 1);
     try checkDecodeAgainstOracle(&ids, &chunks);
+}
+
+test "inkling2_forward_ops: linear con x f32 y w bf16 devuelve f32 y coincide con la multiplicación directa en bf16" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var o = Ops{ .s = s };
+    defer o.deinit();
+    const t: usize = 3;
+    const n: usize = 5;
+    const out: usize = 4;
+    var prng = std.Random.DefaultPrng.init(41);
+    var xb: [t * n]f32 = undefined;
+    var wb: [out * n]f32 = undefined;
+    for (&xb) |*v| v.* = @floatCast(prng.random().floatNorm(f64));
+    for (&wb) |*v| v.* = @floatCast(prng.random().floatNorm(f64));
+    const x = try o.own(try mlx.newData(&xb, &.{ @intCast(t), @intCast(n) }, .float32));
+    const wf = try o.own(try mlx.newData(&wb, &.{ @intCast(out), @intCast(n) }, .float32));
+    const w = try o.cast(wf, .bfloat16);
+    const y = try linear(&o, x, w);
+    try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(y));
+    try mlx.check(mlx.mlx_array_eval(y));
+    // Referencia: el mismo matmul hecho directo en bf16 (x casteado, mm en bf16, salida a f32).
+    const xb16 = try o.cast(x, .bfloat16);
+    const y_ref = try o.cast(try o.binary(.mm, xb16, try o.transpose(w, &.{ 1, 0 })), .float32);
+    try mlx.check(mlx.mlx_array_eval(y_ref));
+    const got = (mlx.mlx_array_data_float32(y) orelse return error.HostRead)[0 .. t * out];
+    const want = (mlx.mlx_array_data_float32(y_ref) orelse return error.HostRead)[0 .. t * out];
+    for (want, got) |wv, gv| try testing.expectApproxEqAbs(wv, gv, 1e-2);
 }
