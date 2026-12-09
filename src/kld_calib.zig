@@ -25,7 +25,7 @@ pub fn writeAll(fd: std.c.fd_t, bytes: []const u8) !void {
     while (done < bytes.len) {
         const got = std.c.write(fd, bytes[done..].ptr, bytes.len - done);
         if (got < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.CalibCaptureWriteFailed;
         }
         if (got == 0) return error.CalibCaptureWriteFailed;
@@ -135,7 +135,7 @@ pub fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
         defer a.free(raw);
         if (raw.len < 8) return error.CalibSumsCorrupt;
         const hlen = std.mem.readInt(u64, raw[0..8], .little);
-        if (8 + hlen > raw.len) return error.CalibSumsCorrupt;
+        if (hlen > raw.len - 8) return error.CalibSumsCorrupt;
         const parsed = try std.json.parseFromSlice(std.json.Value, a, raw[8 .. 8 + hlen], .{});
         defer parsed.deinit();
         const body = raw[8 + hlen ..];
@@ -210,7 +210,9 @@ pub const Folder = struct {
     mu: std.Io.Mutex = .init,
     work: std.Io.Condition = .init,
     idle: std.Io.Condition = .init,
-    queue: [2]?Job = .{ null, null },
+    queue: [2]Job = undefined,
+    head: usize = 0,
+    count: usize = 0,
     busy: bool = false,
     stopping: bool = false,
     failure: ?anyerror = null,
@@ -224,28 +226,39 @@ pub const Folder = struct {
         self.mu.lockUncancelable(self.io);
         self.stopping = true;
         self.work.broadcast(self.io);
+        self.idle.broadcast(self.io);
         self.mu.unlock(self.io);
         if (self.thread) |t| t.join();
         self.thread = null;
-        for (&self.queue) |*slot| if (slot.*) |job| {
+        while (self.count > 0) {
+            const job = self.queue[self.head];
+            self.head = (self.head + 1) % self.queue.len;
+            self.count -= 1;
             for (job.entries) |*e| e.deinit(self.a);
             self.a.free(job.entries);
-            slot.* = null;
-        };
+        }
     }
 
-    /// Takes the job's entries; waits while both slots are taken.
+    /// Takes the job's entries; waits while at most two jobs (in-flight + queued) are held.
     pub fn submit(self: *Folder, job: Job) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        while (self.failure == null and self.queue[0] != null and self.queue[1] != null) self.idle.waitUncancelable(self.io, &self.mu);
+        while (self.failure == null and !self.stopping and self.count + @intFromBool(self.busy) >= self.queue.len) {
+            self.idle.waitUncancelable(self.io, &self.mu);
+        }
         if (self.failure) |e| {
             for (job.entries) |*x| @constCast(x).deinit(self.a);
             self.a.free(job.entries);
             return e;
         }
-        const slot: usize = if (self.queue[0] == null) 0 else 1;
-        self.queue[slot] = job;
+        if (self.stopping) {
+            for (job.entries) |*x| @constCast(x).deinit(self.a);
+            self.a.free(job.entries);
+            return error.FolderStopped;
+        }
+        const tail = (self.head + self.count) % self.queue.len;
+        self.queue[tail] = job;
+        self.count += 1;
         self.work.signal(self.io);
     }
 
@@ -253,29 +266,31 @@ pub const Folder = struct {
     pub fn drain(self: *Folder) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        while (self.failure == null and (self.busy or self.queue[0] != null or self.queue[1] != null)) self.idle.waitUncancelable(self.io, &self.mu);
+        while (self.failure == null and (self.busy or self.count > 0)) self.idle.waitUncancelable(self.io, &self.mu);
         if (self.failure) |e| return e;
     }
 
     fn loop(self: *Folder) void {
         while (true) {
             self.mu.lockUncancelable(self.io);
-            while (!self.stopping and self.queue[0] == null and self.queue[1] == null) self.work.waitUncancelable(self.io, &self.mu);
+            while (!self.stopping and (self.count == 0 or self.failure != null)) self.work.waitUncancelable(self.io, &self.mu);
             if (self.stopping) {
                 self.mu.unlock(self.io);
                 return;
             }
-            const slot: usize = if (self.queue[0] != null) 0 else 1;
-            const job = self.queue[slot].?;
+            const job = self.queue[self.head];
+            self.head = (self.head + 1) % self.queue.len;
+            self.count -= 1;
             self.busy = true;
             self.mu.unlock(self.io);
             const result = foldJob(self.a, self.dir, job);
             for (job.entries) |*e| e.deinit(self.a);
             self.a.free(job.entries);
             self.mu.lockUncancelable(self.io);
-            self.queue[slot] = null;
             self.busy = false;
-            if (result) |_| {} else |err| self.failure = err;
+            if (result) |_| {} else |err| if (self.failure == null) {
+                self.failure = err;
+            }
             self.idle.broadcast(self.io);
             self.mu.unlock(self.io);
         }
@@ -494,4 +509,73 @@ test "addLeF32: the 8-lane LE fold is bit-exact against the scalar readInt add o
     for (&want, 0..) |*w, i| w.* += @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
     addLeF32(&got, &raw);
     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&want), std.mem.sliceAsBytes(&got));
+}
+
+test "Folder: preserves strict FIFO order across dependent same-layer jobs and rejects corrupt hlen overflow" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+
+    // 1. Corrupt safetensors header length near maxInt(u64) must return CalibSumsCorrupt, never overflow 8 + hlen.
+    {
+        const bad_path = try sumsPath(a, dir, 0, 1, false);
+        defer a.free(bad_path);
+        var bad_bytes: [24]u8 = @splat(0);
+        std.mem.writeInt(u64, bad_bytes[0..8], std.math.maxInt(u64) - 4, .little);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bad_path, .data = &bad_bytes });
+
+        var d = [_]f32{1.0};
+        var sh = [_]usize{1};
+        var entries = [_]Entry{.{
+            .name = @constCast("layers.0.in"),
+            .shape = &sh,
+            .data = &d,
+            .rows = 1,
+        }};
+        try t.expectError(error.CalibSumsCorrupt, foldJob(a, dir, .{
+            .layer = 0,
+            .from = 1,
+            .to = 2,
+            .entries = &entries,
+        }));
+        std.Io.Dir.cwd().deleteFile(io, bad_path) catch {};
+    }
+
+    // 2. Dependent same-layer chain (0->1, 1->2, ..., 23->24) saturates both Folder slots repeatedly:
+    // any out-of-order execution tries to read a not-yet-written trunk-00.<from>.safetensors and fails.
+    var folder = Folder{ .a = a, .io = io, .dir = dir };
+    try folder.start();
+    defer folder.stop();
+
+    const steps: usize = 24;
+    for (0..steps) |step| {
+        const entries = try a.alloc(Entry, 1);
+        errdefer a.free(entries);
+        const name = try a.dupe(u8, "layers.0.in");
+        errdefer a.free(name);
+        const shape = try a.dupe(usize, &.{ 1, 1 });
+        errdefer a.free(shape);
+        const data = try a.dupe(f32, &.{1.0});
+        entries[0] = .{ .name = name, .shape = shape, .data = data, .rows = 1 };
+        try folder.submit(.{ .layer = 0, .from = step, .to = step + 1, .entries = entries });
+    }
+    try folder.drain();
+
+    // Verify final accumulated sum == steps and rows == steps.
+    const final_path = try sumsPath(a, dir, 0, steps, false);
+    defer a.free(final_path);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, final_path, a, .limited(1 << 20));
+    defer a.free(raw);
+    const hlen = std.mem.readInt(u64, raw[0..8], .little);
+    const body = raw[8 + hlen ..];
+    const sum_bits = std.mem.readInt(u32, body[0..4], .little);
+    const sum_f32: f32 = @bitCast(sum_bits);
+    const rows = std.mem.readInt(u64, body[4..12], .little);
+    try t.expectEqual(@as(f32, @floatFromInt(steps)), sum_f32);
+    try t.expectEqual(@as(u64, steps), rows);
 }

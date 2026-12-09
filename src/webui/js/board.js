@@ -279,6 +279,12 @@
     }
     const clearBtn = q("boardClear");
     if (clearBtn) clearBtn.disabled = isOff || clearing;
+    const sendBtn = q("boardSend");
+    if (sendBtn) sendBtn.disabled = isOff || sending;
+    const sessionSendBtn = q("boardSessionSend");
+    if (sessionSendBtn) sessionSendBtn.disabled = isOff || sessionSending;
+    const stopBtn = q("boardSessionStop");
+    if (stopBtn) stopBtn.disabled = isOff || stoppingTurn;
     const splitBtn = q("boardSplitToggle");
     if (splitBtn) splitBtn.disabled = isOff;
     const deliveryBtn = q("boardDelivery");
@@ -1929,8 +1935,8 @@
       toast("Send failed: " + (err?.message || err), "err");
     } finally {
       sessionSending = false;
-      if (btn) btn.disabled = false;
-      input.focus();
+      if (btn) btn.disabled = offline;
+      if (!offline) input.focus();
     }
   }
 
@@ -1961,7 +1967,7 @@
       toast("Failed to stop worker turn: " + (err?.message || err), "err");
     } finally {
       stoppingTurn = false;
-      if (stopBtn) stopBtn.disabled = false;
+      if (stopBtn) stopBtn.disabled = offline;
     }
   }
 
@@ -2246,8 +2252,8 @@
       setFeedback("Send failed: " + (err?.message || err), true);
     } finally {
       sending = false;
-      if (btn) btn.disabled = false;
-      input.focus();
+      if (btn) btn.disabled = offline;
+      if (!offline) input.focus();
     }
   }
 

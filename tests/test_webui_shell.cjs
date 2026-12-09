@@ -382,6 +382,7 @@ async function main() {
       // Worker pills: thinking/streaming progress, a crash's exit code and stderr, and the silent post switch.
       const workerCalls = [];
       let postBody = null;
+      let postStatus = 200;
       const srv = makeServer();
       const baseHandle = srv.handle;
       const customSrv = {
@@ -427,6 +428,9 @@ async function main() {
           }
           if (p === '/api/board/post') {
             postBody = request.postDataJSON();
+            if (postStatus !== 200) {
+              return route.fulfill({ status: postStatus, contentType: 'application/json', body: JSON.stringify({ error: { message: 'board off' } }) });
+            }
             return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ seq: 9, head: 9, ts_ms: Date.now(), steered: 0, woken: 1, failed: 0 }) });
           }
           return baseHandle(route);
@@ -571,6 +575,15 @@ async function main() {
       await page.click('#navDashboard');
       await page.waitForTimeout(100);
       assert.equal(await page.getAttribute('#boardDelivery', 'aria-expanded'), 'false', 'switching tabs closes delivery menu');
+
+      // 503 on POST /api/board/post transitions offline and keeps #boardSend disabled (finally must not re-enable).
+      await page.click('#navBoard');
+      await page.waitForSelector('#boardSend:not([disabled])');
+      postStatus = 503;
+      await page.fill('#boardInput', 'offline trigger');
+      await page.click('#boardSend');
+      await page.waitForSelector('#boardOffline:not([hidden])');
+      assert.equal(await page.evaluate(() => document.getElementById('boardSend').disabled), true, '503 on board post keeps #boardSend disabled while offline');
       await context.close();
     }
 

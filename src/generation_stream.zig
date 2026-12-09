@@ -744,10 +744,24 @@ pub fn nonStreamingViaScheduler(
     defer if (early) |*e| e.gate.deinit(allocator);
     var end = try drainSettled(sch, active_slot, conn, allocator, &output_ids, if (early) |*e| e else null);
     if (end == .failed) return slotFailure(active_slot);
-    // Snapshot head-slot scalar metadata before `continueAfterThought` atomically releases the head slot to cleanup.
+    // Snapshot head-slot scalar metadata (and head logprobs if requested) before `continueAfterThought`
+    // atomically releases the head slot to cleanup.
     const head_restore_ns = active_slot.restore_ns;
     const head_spec_mode = active_slot.spec_mode;
     const head_constraint_start = active_slot.constraintPayloadStart();
+    var head_logprobs: ?[]?generate_mod.TokenLogprob = null;
+    defer if (head_logprobs) |hlps| {
+        for (hlps) |opt| if (opt) |lp| lp.deinit(allocator);
+        allocator.free(hlps);
+    };
+    if (stop.top_logprobs != null) {
+        const hlps = try allocator.alloc(?generate_mod.TokenLogprob, output_ids.items.len);
+        @memset(hlps, null);
+        head_logprobs = hlps;
+        for (0..hlps.len) |i| {
+            hlps[i] = try active_slot.takeLogprob(i, allocator);
+        }
+    }
     var head: ?slot_outcome.Head = null;
     var cont_from: usize = 0;
     var bridged: usize = 0;
@@ -828,7 +842,18 @@ pub fn nonStreamingViaScheduler(
             allocator.free(list);
         }
         for (0..emit_ids.len) |i| {
-            list[i] = (try active_slot.takeLogprob(i, allocator)) orelse .{
+            const taken: ?generate_mod.TokenLogprob = if (head_logprobs) |hlps| blk: {
+                if (i < hlps.len) {
+                    const lp = hlps[i];
+                    hlps[i] = null;
+                    break :blk lp;
+                }
+                break :blk if (head != null and i >= cont_from)
+                    try active_slot.takeLogprob(i - cont_from, allocator)
+                else
+                    null;
+            } else null;
+            list[i] = taken orelse .{
                 .token_id = emit_ids[i],
                 .logprob = 0.0,
                 .top = try allocator.alloc(generate_mod.LogprobEntry, 0),
@@ -1163,33 +1188,19 @@ pub const StreamingTokenStream = struct {
             .regular => return gen.next(allocator),
             .mtp => {
                 // Mirror the drafter branch — `nextMtp` returns the same
-                // `{tokens, accepted_tokens}` shape.
+                // `{tokens, accepted_tokens}` shape. Stop at the first EOS so
+                // tokens after an EOS at index 0 never leak.
                 const r = (try spec_dispatch.nextMtp(gen, allocator)) orelse return null;
                 defer allocator.free(r.tokens);
-                if (r.tokens.len == 0) {
-                    self.finished = true;
-                    return null;
-                }
-                var first_idx: usize = 0;
-                while (first_idx < r.tokens.len and spec_types.isEosId(r.tokens[first_idx], self.eos_token_ids)) : (first_idx += 1) {}
-                if (first_idx >= r.tokens.len) {
+                const taken = try takeSpecBatchTokens(allocator, r.tokens, self.eos_token_ids, &self.pending_buf);
+                if (taken.hit_eos) {
                     gen.done = true;
                     gen.finish_reason = "stop";
                     self.finished = true;
-                    return null;
                 }
-                const first_tok = r.tokens[first_idx];
-                var i: usize = first_idx + 1;
-                while (i < r.tokens.len) : (i += 1) {
-                    if (spec_types.isEosId(r.tokens[i], self.eos_token_ids)) {
-                        gen.done = true;
-                        gen.finish_reason = "stop";
-                        self.finished = true;
-                        break;
-                    }
-                    try self.pending_buf.append(allocator, r.tokens[i]);
-                }
-                return first_tok;
+                if (taken.first) |tok| return tok;
+                self.finished = true;
+                return null;
             },
             .drafter => {
                 // Mirror the MTP branch — `nextDflash` returns the same
@@ -1198,34 +1209,47 @@ pub const StreamingTokenStream = struct {
                 // batch, stop at the first EOS, push the rest into pending.
                 const r = (try spec_dispatch.nextDflash(gen, allocator)) orelse return null;
                 defer allocator.free(r.tokens);
-                if (r.tokens.len == 0) {
-                    self.finished = true;
-                    return null;
-                }
-                var first_idx: usize = 0;
-                while (first_idx < r.tokens.len and spec_types.isEosId(r.tokens[first_idx], self.eos_token_ids)) : (first_idx += 1) {}
-                if (first_idx >= r.tokens.len) {
+                const taken = try takeSpecBatchTokens(allocator, r.tokens, self.eos_token_ids, &self.pending_buf);
+                if (taken.hit_eos) {
                     gen.done = true;
                     gen.finish_reason = "stop";
                     self.finished = true;
-                    return null;
                 }
-                const first_tok = r.tokens[first_idx];
-                var i: usize = first_idx + 1;
-                while (i < r.tokens.len) : (i += 1) {
-                    if (spec_types.isEosId(r.tokens[i], self.eos_token_ids)) {
-                        gen.done = true;
-                        gen.finish_reason = "stop";
-                        self.finished = true;
-                        break;
-                    }
-                    try self.pending_buf.append(allocator, r.tokens[i]);
-                }
-                return first_tok;
+                if (taken.first) |tok| return tok;
+                self.finished = true;
+                return null;
             },
         }
     }
 };
+
+const SpecBatchTake = struct {
+    first: ?u32 = null,
+    hit_eos: bool = false,
+};
+
+/// Extracts tokens from one speculative decode batch up to (and excluding) the first EOS token.
+/// If index 0 is EOS, stops immediately with `first == null` and leaves `pending_buf` untouched.
+fn takeSpecBatchTokens(
+    allocator: std.mem.Allocator,
+    tokens: []const u32,
+    eos_token_ids: []const u32,
+    pending_buf: *std.ArrayList(u32),
+) !SpecBatchTake {
+    if (tokens.len == 0) return .{};
+    if (spec_types.isEosId(tokens[0], eos_token_ids)) {
+        return .{ .hit_eos = true };
+    }
+    var hit_eos = false;
+    for (tokens[1..]) |tok| {
+        if (spec_types.isEosId(tok, eos_token_ids)) {
+            hit_eos = true;
+            break;
+        }
+        try pending_buf.append(allocator, tok);
+    }
+    return .{ .first = tokens[0], .hit_eos = hit_eos };
+}
 
 /// One `prompt_progress` chunk: llama.cpp's shape on sushi's chat chunk —
 /// an assistant delta with no content yet plus the top-level `prompt_progress`
@@ -3328,5 +3352,203 @@ test "sendGenerationError writes nothing on WriteFailed, write_state.err, or pee
                 try t.expectEqual(@as(usize, 0), http_conn.readAllFromPair(sv[1], &buf).len);
             }
         }
+    }
+}
+
+test "nonStreamingViaScheduler: preserves head and continuation logprobs across continueAfterThought" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<|im_end|>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+
+    const tpl = "{% for m in messages %}{{ m.role }}:{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endfor %}";
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+
+    var cfg = @import("model.zig").ModelConfig{ .num_hidden_layers = 0 };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 4);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const user: chat_mod.Message = .{ .role = "user", .content = "hi" };
+    const head_prompt = try tok.encode(a, "user:hi");
+    defer a.free(head_prompt);
+    const eos = [_]u32{eos_id};
+    const head_toks = try tok.encode(a, "<think>hmm</think>");
+    defer a.free(head_toks);
+    const cont_toks = try tok.encode(a, "ok");
+    defer a.free(cont_toks);
+
+    const Feeder = struct {
+        sch: *scheduler_mod.Scheduler,
+        eos_id: u32,
+        head_toks: []const u32,
+        cont_toks: []const u32,
+        head_slot_out: *?*scheduler_mod.Slot,
+        fn run(self: @This()) void {
+            var head_slot: ?*scheduler_mod.Slot = null;
+            var waited: usize = 0;
+            while (waited < 500) : (waited += 1) {
+                self.sch.queue_mu.lockUncancelable(std.testing.io);
+                if (self.sch.pending.items.len > 0) head_slot = self.sch.pending.items[0];
+                self.sch.queue_mu.unlock(std.testing.io);
+                if (head_slot != null) break;
+                std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+            const hs = head_slot orelse return;
+            self.head_slot_out.* = hs;
+            var gen: generate_mod.Generator = undefined;
+            gen.stop_token = self.eos_id;
+            hs.legacy_gen = gen;
+            for (self.head_toks, 0..) |tok_id, i| {
+                const lp = -0.1 * @as(f32, @floatFromInt(i + 1));
+                const top = std.testing.allocator.dupe(generate_mod.LogprobEntry, &.{.{ .token_id = tok_id, .logprob = lp }}) catch return;
+                hs.pushTokenWithLogprob(tok_id, .{ .token_id = tok_id, .logprob = lp, .top = top });
+            }
+            hs.prompt_tokens = 7;
+            hs.completion_tokens = @intCast(self.head_toks.len);
+            hs.markFinished("stop");
+
+            waited = 0;
+            while (waited < 500) : (waited += 1) {
+                self.sch.queue_mu.lockUncancelable(std.testing.io);
+                var cont_slot: ?*scheduler_mod.Slot = null;
+                for (self.sch.pending.items) |s| {
+                    if (s != hs) {
+                        cont_slot = s;
+                        break;
+                    }
+                }
+                self.sch.queue_mu.unlock(std.testing.io);
+                if (cont_slot) |cs| {
+                    const t0 = std.testing.allocator.dupe(generate_mod.LogprobEntry, &.{.{ .token_id = self.cont_toks[0], .logprob = -0.25 }}) catch return;
+                    cs.pushTokenWithLogprob(self.cont_toks[0], .{ .token_id = self.cont_toks[0], .logprob = -0.25, .top = t0 });
+                    const t1 = std.testing.allocator.dupe(generate_mod.LogprobEntry, &.{.{ .token_id = self.cont_toks[1], .logprob = -0.75 }}) catch return;
+                    cs.pushTokenWithLogprob(self.cont_toks[1], .{ .token_id = self.cont_toks[1], .logprob = -0.75, .top = t1 });
+                    cs.completion_tokens = 2;
+                    cs.markFinished("stop");
+                    return;
+                }
+                std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+        }
+    };
+
+    var head_slot_ref: ?*scheduler_mod.Slot = null;
+    defer if (head_slot_ref) |hs| {
+        hs.legacy_gen = null;
+    };
+    const feeder = try std.Thread.spawn(.{}, Feeder.run, .{Feeder{
+        .sch = &sch,
+        .eos_id = eos_id,
+        .head_toks = head_toks,
+        .cont_toks = cont_toks,
+        .head_slot_out = &head_slot_ref,
+    }});
+    defer feeder.join();
+
+    const r: ThoughtResume = .{
+        .chat_config = &chat_cfg,
+        .messages = &.{user},
+        .tools_json = null,
+        .tool_choice_instruction = null,
+        .enable_thinking = true,
+        .effort = null,
+        .stops = &.{},
+        .has_tools = false,
+        .allow_parallel = false,
+        .tool_choice = .auto,
+    };
+
+    var res = try nonStreamingViaScheduler(
+        a,
+        &sch,
+        &lm,
+        &tok,
+        head_prompt,
+        head_prompt,
+        64,
+        .{},
+        &eos,
+        0,
+        false,
+        true,
+        false,
+        false,
+        false,
+        5_000_000_000,
+        null,
+        &.{},
+        0,
+        null,
+        null,
+        .{ .top_logprobs = 2 },
+        &r,
+        null,
+    );
+    defer res.deinit(a);
+
+    const lps = res.token_logprobs orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(head_toks.len + cont_toks.len, lps.len);
+    for (head_toks, 0..) |want_t, i| {
+        try std.testing.expectEqual(want_t, lps[i].token_id);
+        try std.testing.expectApproxEqAbs(-0.1 * @as(f32, @floatFromInt(i + 1)), lps[i].logprob, 1e-6);
+    }
+    try std.testing.expectEqual(cont_toks[0], lps[head_toks.len].token_id);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.25), lps[head_toks.len].logprob, 1e-6);
+    try std.testing.expectEqual(cont_toks[1], lps[head_toks.len + 1].token_id);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.75), lps[head_toks.len + 1].logprob, 1e-6);
+}
+
+test "takeSpecBatchTokens: stops at index-0 EOS without leaking post-EOS tokens" {
+    const a = std.testing.allocator;
+    const eos = [_]u32{ 2, 9 };
+
+    // Index-0 EOS followed by non-EOS tokens must stop immediately and leak nothing.
+    {
+        var pending: std.ArrayList(u32) = .empty;
+        defer pending.deinit(a);
+        const taken = try takeSpecBatchTokens(a, &.{ 2, 42, 43 }, &eos, &pending);
+        try std.testing.expect(taken.hit_eos);
+        try std.testing.expectEqual(@as(?u32, null), taken.first);
+        try std.testing.expectEqual(@as(usize, 0), pending.items.len);
+    }
+
+    // Mid-batch EOS keeps only tokens strictly before EOS.
+    {
+        var pending: std.ArrayList(u32) = .empty;
+        defer pending.deinit(a);
+        const taken = try takeSpecBatchTokens(a, &.{ 10, 20, 9, 42 }, &eos, &pending);
+        try std.testing.expect(taken.hit_eos);
+        try std.testing.expectEqual(@as(?u32, 10), taken.first);
+        try std.testing.expectEqualSlices(u32, &.{20}, pending.items);
+    }
+
+    // Batch with no EOS yields first and queues the rest.
+    {
+        var pending: std.ArrayList(u32) = .empty;
+        defer pending.deinit(a);
+        const taken = try takeSpecBatchTokens(a, &.{ 10, 20, 30 }, &eos, &pending);
+        try std.testing.expect(!taken.hit_eos);
+        try std.testing.expectEqual(@as(?u32, 10), taken.first);
+        try std.testing.expectEqualSlices(u32, &.{ 20, 30 }, pending.items);
     }
 }
