@@ -307,7 +307,7 @@ pub const Fs = struct {
     /// Writes a tensor file in place on the calling thread. Returns its size. `maps` is empty or parallel to `tensors`.
     pub fn saveTensorsNow(self: *const Fs, path: []const u8, tensors: []const vt.Tensor, meta: []const vt.MetaPair, maps: []const ?vt.RowMap, kind: write_stats.Kind, s: mlx.mlx_stream) !u64 {
         const r = self.rel(path) orelse return error.BadPathName;
-        const t = try vt.stageTensors(self.vfs, r, .overwrite, tensors, meta, maps, kind, s);
+        const t = try vt.stageTensors(self.vfs, r, .replace, tensors, meta, maps, kind, s);
         const before = self.begin();
         defer self.counted(before, kind);
         return (try self.vfs.publish(t)).size;
@@ -316,7 +316,7 @@ pub const Fs = struct {
     /// Writes an already-serialized safetensors byte image in place on the calling thread as tagged VFS blocks.
     pub fn saveSafetensorsBytesNow(self: *const Fs, path: []const u8, bytes: []const u8, kind: write_stats.Kind) !u64 {
         const r = self.rel(path) orelse return error.BadPathName;
-        const t = try vt.stageSafetensorsBytes(self.vfs, r, .overwrite, bytes, kind);
+        const t = try vt.stageSafetensorsBytes(self.vfs, r, .replace, bytes, kind);
         const before = self.begin();
         defer self.counted(before, kind);
         return (try self.vfs.publish(t)).size;
@@ -933,4 +933,61 @@ test "kv_disk_fs: tryDeleteFile/tryDeleteTree and checked helpers surface real f
         try testing.expect(fs2.deleteTreeChecked(e1_dir));
         try testing.expect(fs2.stat(f2) == null);
     }
+}
+
+test "R2D-02: saveTensorsNow and saveSafetensorsBytesNow replace inode without mutating hard-linked sibling" {
+    try mlx.requireGpu();
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var fs = try Fs.open(testing.allocator, io, root);
+    defer fs.close();
+
+    var d1_buf: [600]u8 = undefined;
+    var d2_buf: [600]u8 = undefined;
+    try fs.mkdirp(try std.fmt.bufPrint(&d1_buf, "{s}/e1", .{root}));
+    try fs.mkdirp(try std.fmt.bufPrint(&d2_buf, "{s}/e2", .{root}));
+    const p1 = try std.fmt.allocPrint(testing.allocator, "{s}/e1/qsa.safetensors", .{root});
+    defer testing.allocator.free(p1);
+    const p2 = try std.fmt.allocPrint(testing.allocator, "{s}/e2/qsa.safetensors", .{root});
+    defer testing.allocator.free(p2);
+
+    var a1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a1);
+    try mlx.check(mlx.mlx_arange(&a1, 0, 8, 1, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(a1));
+
+    var a2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a2);
+    try mlx.check(mlx.mlx_arange(&a2, 100, 116, 1, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(a2));
+
+    const sz1 = try fs.saveTensorsNow(p1, &.{.{ .key = "t", .arr = a1 }}, &.{}, &.{}, .qsa, s);
+    try fs.hardLink(p1, p2);
+    const ino1 = fs.stat(p2).?.inode;
+    const img1 = fs.readSafetensorsAlloc(testing.allocator, p2, 1 << 20).?;
+    defer testing.allocator.free(img1);
+
+    // saveTensorsNow on donor p1 must allocate a fresh inode and leave hard-linked p2 untouched.
+    const sz2 = try fs.saveTensorsNow(p1, &.{.{ .key = "t", .arr = a2 }}, &.{}, &.{}, .qsa, s);
+    try testing.expect(sz2 > sz1);
+    try testing.expectEqual(ino1, fs.stat(p2).?.inode);
+    try testing.expect(fs.stat(p1).?.inode != ino1);
+    try testing.expectEqual(sz1, fs.size(p2).?);
+    const img2_after_tensors = fs.readSafetensorsAlloc(testing.allocator, p2, 1 << 20).?;
+    defer testing.allocator.free(img2_after_tensors);
+    try testing.expectEqualSlices(u8, img1, img2_after_tensors);
+
+    // Same invariant for saveSafetensorsBytesNow.
+    const p3 = try std.fmt.allocPrint(testing.allocator, "{s}/e2/qsa2.safetensors", .{root});
+    defer testing.allocator.free(p3);
+    try fs.hardLink(p1, p3);
+    const ino_p1_v2 = fs.stat(p3).?.inode;
+    _ = try fs.saveSafetensorsBytesNow(p1, img1, .qsa);
+    try testing.expectEqual(ino_p1_v2, fs.stat(p3).?.inode);
+    try testing.expect(fs.stat(p1).?.inode != ino_p1_v2);
+    try testing.expectEqual(sz2, fs.size(p3).?);
 }

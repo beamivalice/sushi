@@ -336,7 +336,7 @@ pub fn truncateCheckpointsCap(allocator: std.mem.Allocator, cps: []SSMCheckpoint
     // Allocate the replacement slice BEFORE slicing QSA history so OOM leaves caller's `cps` completely unmutated.
     const shrunk = allocator.dupe(SSMCheckpoint, cps[0..kept]) catch return error.CheckpointListCopyFailed;
     errdefer allocator.free(shrunk);
-    if (kept > 0 and checkpointHasQsaPooled(&cps[cps.len - 1])) {
+    if (kept > 0 and kept < cps.len and checkpointHasQsaPooled(&cps[cps.len - 1])) {
         sliceQsaHistoryOntoCheckpoint(&shrunk[kept - 1], &cps[cps.len - 1], shrunk[kept - 1].pos, s) catch
             return error.QsaHistorySliceFailed;
     }
@@ -568,7 +568,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             if (keep >= e.tokens.len) return;
             const tokens = self.allocator.dupe(u32, e.tokens[0..keep]) catch return;
             if (e.ssm_checkpoints) |cps| {
+                const had_err = mlx.errorPending();
                 const kept = truncateCheckpointsCap(self.allocator, cps, e.ssm_checkpoints_cap, keep, types.arraysStream(self.arrays_on)) catch {
+                    mlx.dropLatchedErrorUnless(had_err);
                     self.allocator.free(tokens);
                     // The slice may already have moved the QSA bank onto a kept checkpoint.
                     rebillCheckpoints(self, e, checkpointListBytes(cps));
@@ -655,8 +657,23 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             }
             try self.entries.append(self.allocator, incoming);
             self.current_kv_bytes += incoming.kv_bytes;
-            // A trim is priced against the checkpoints that survive the shed, so shed before judging.
+            // A trim is priced against the checkpoints that survive the shed, so shed before judging —
+            // but skip destructive shedding when shedding cannot possibly bring the entry under budget,
+            // so `declineIncoming` lazy-spills the intact checkpoints to SSD.
             if (self.max_kv_bytes > 0 and self.current_kv_bytes > self.max_kv_bytes) {
+                const last_ptr = &self.entries.items[self.entries.items.len - 1];
+                const ring_shed = ringCpsBytes(last_ptr.ring_cps);
+                const ssm_shed: u64 = if (last_ptr.ssm_checkpoints) |cps| blk: {
+                    if (cps.len <= 1) break :blk 0;
+                    var min_cp: u64 = std.math.maxInt(u64);
+                    for (cps) |*cp| min_cp = @min(min_cp, ssmCheckpointBytes(cp));
+                    break :blk last_ptr.ssm_bytes -| min_cp;
+                } else 0;
+                if (self.current_kv_bytes -| (ring_shed +| ssm_shed) > self.max_kv_bytes) {
+                    var last = self.entries.pop().?;
+                    self.current_kv_bytes -|= last.kv_bytes;
+                    return declineIncoming(self, &last, "byte budget");
+                }
                 shedCheckpointsToFit(self);
                 if (self.current_kv_bytes > self.max_kv_bytes) {
                     var last = self.entries.pop().?;
@@ -707,7 +724,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 const drop = trunk_mod.ssmCheckpointDropIndex(cps[0..n], self.cp_thin, null);
                 if (checkpointHasQsaPooled(&cps[drop])) {
                     if (drop > 0) {
+                        const had_err = mlx.errorPending();
                         sliceQsaHistoryOntoCheckpoint(&cps[drop - 1], &cps[drop], cps[drop - 1].pos, types.arraysStream(self.arrays_on)) catch |err| {
+                            mlx.dropLatchedErrorUnless(had_err);
                             log.warn("  [hot-cache] shed dropped the QSA indexer history: {s}\n", .{@errorName(err)});
                         };
                     }
@@ -858,13 +877,16 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 }
             }
             const tokens = self.allocator.dupe(u32, e.tokens[0..tl]) catch return "token copy failed";
+            const had_trim_err = mlx.errorPending();
             var snap = e.snapshot.trimmedCopy(tl, null, stream) catch {
+                mlx.dropLatchedErrorUnless(had_trim_err);
                 self.allocator.free(tokens);
                 return "snapshot copy failed";
             };
             var new_cps: ?[]SSMCheckpoint = null;
             if (e.ssm_checkpoints) |cps| {
                 new_cps = truncateCheckpointsCap(self.allocator, cps, e.ssm_checkpoints_cap, tl, types.arraysStream(self.arrays_on)) catch |err| {
+                    mlx.dropLatchedErrorUnless(had_trim_err);
                     self.allocator.free(tokens);
                     snap.deinit();
                     // The slice may already have moved the QSA bank onto a kept checkpoint.

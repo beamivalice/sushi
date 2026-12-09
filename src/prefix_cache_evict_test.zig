@@ -2986,3 +2986,59 @@ test "HotCacheGauge: publishWithExtra clears stale digests and digest_residency 
     try testing.expectEqual(@as(u64, 0), gauge.digest_residency);
     try testing.expectEqual(@as(u64, 0), gauge.reclaimableFor(testing.io, &.{ 7, 8, 9 }));
 }
+
+test "R2P-05: retainNewEntry does not shed incoming checkpoints before declineIncoming lazy-spills to SSD" {
+    try mlx.requireGpu();
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const base = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    var c_a = try KVCache.init(testing.allocator, 2);
+    defer c_a.deinit();
+    try testFillCache(&c_a, s, 2, 512);
+    var snap_a = try c_a.snapshot();
+    const kv_bytes = HotPrefixCache.snapshotBytes(&snap_a);
+    snap_a.deinit();
+
+    // Budget fits A (plus small slack) and fits B alone, so B passes commitImpl's trim check,
+    // but with A checked out B cannot fit in RAM even after shedding all checkpoints.
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, kv_bytes + kv_bytes / 2);
+    hc.lazy_disk_persist = true;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-r2p-noshed-spill", 0, 128);
+    defer hc.deinit();
+
+    var toks_a: [512]u32 = undefined;
+    var toks_b: [512]u32 = undefined;
+    for (0..512) |i| {
+        toks_a[i] = @intCast(1000 + i);
+        toks_b[i] = @intCast(8000 + i);
+    }
+    _ = try hc.commit(&c_a, &toks_a, false);
+    hc.entries.items[0].checkout = .{ .slot = 1, .kind = .whole };
+    defer if (hc.entries.items.len > 0) {
+        hc.entries.items[0].checkout = null;
+    };
+
+    var ssm = util.pcBuildHybrid(s, 3.0, 4.0);
+    defer util.pcFreeHybrid(&ssm);
+    const cps = try testing.allocator.alloc(trunk_mod.SSMCheckpoint, 3);
+    cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm, 128, s);
+    cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm, 256, s);
+    cps[2] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm, 512, s);
+
+    var c_b = try KVCache.init(testing.allocator, 2);
+    defer c_b.deinit();
+    try testFillCache(&c_b, s, 2, 512);
+    try testing.expectEqual(pc.CommitStatus.declined, try hc.commitWithSsm(&c_b, &toks_b, false, cps, null, null));
+
+    // Declined B was lazy-spilled to SSD and must retain ALL 3 checkpoints (not gutted down to 1).
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    try testing.expectEqualSlices(u32, &.{ 128, 256, 512 }, hc.disk.?.entries.items[0].ssm_positions);
+}
