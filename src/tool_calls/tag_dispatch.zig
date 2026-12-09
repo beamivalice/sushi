@@ -73,6 +73,15 @@ pub fn dropLeads(allocator: std.mem.Allocator, calls: []ParsedToolCall) !void {
     }
 }
 
+/// Appends an owned `ParsedToolCall` to `list`, freeing `tc.name` and `tc.arguments` on OOM.
+fn appendOwnedCall(allocator: std.mem.Allocator, list: *std.ArrayList(ParsedToolCall), tc: ParsedToolCall) !void {
+    list.append(allocator, tc) catch |err| {
+        allocator.free(tc.name);
+        allocator.free(tc.arguments);
+        return err;
+    };
+}
+
 fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allocator, reply_text: []const u8, dialect: ?Dialect, open_bare: *?[]u8, sink: NoteSink) !?[]ParsedToolCall {
     // The parsers know no lead: a token opener is read bare, and one plain pieces spell is hidden from them.
     const bare = if (reply_reading == .call_token) try reply_tags.tokenOpenersAsText(allocator, reply_text) else null;
@@ -91,12 +100,19 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
     if (special_fixed) |r| effective_text = r;
 
     var calls = std.ArrayList(ParsedToolCall).empty;
+    var owned_open_bare = false;
     errdefer {
         for (calls.items) |tc| {
             allocator.free(tc.name);
             allocator.free(tc.arguments);
         }
         calls.deinit(allocator);
+        if (owned_open_bare) {
+            if (open_bare.*) |name| {
+                allocator.free(name);
+                open_bare.* = null;
+            }
+        }
     }
 
     // Look for `<tool…>…</tool…>` patterns. DSV4-Flash hallucinates the
@@ -176,7 +192,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
             if (!matched) {
                 const origin = after_tool - "<tool".len;
                 if (try parseXmlElementTagToolCall(allocator, effective_text[origin..])) |etc| {
-                    try calls.append(allocator, .{ .name = etc.call.name, .arguments = etc.call.arguments });
+                    try appendOwnedCall(allocator, &calls, etc.call);
                     search_pos = origin + etc.consumed;
                     continue;
                 }
@@ -193,6 +209,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
             const name_owned = try allocator.dupe(u8, sc.name);
             errdefer allocator.free(name_owned);
             const args_owned = try allocator.dupe(u8, sc.arguments);
+            errdefer allocator.free(args_owned);
             try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned });
             search_pos = tag_origin + sc.consumed;
             continue;
@@ -338,13 +355,13 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
                 // Attribute shape takes precedence so legitimate `"name"` parameters are not stolen by flat-shape recovery.
                 if (attr_name) |an| {
                     if (parseAttributeToolCall(allocator, an, json_body, sink)) |tc| {
-                        try calls.append(allocator, tc);
+                        try appendOwnedCall(allocator, &calls, tc);
                         search_pos = advance_to;
                         continue;
                     }
                 } else if (tryParseJsonToolCall(allocator, json_body, sink)) |tc| {
                     // Hermes shape (top-level "name" + "arguments"): use as-is.
-                    try calls.append(allocator, tc);
+                    try appendOwnedCall(allocator, &calls, tc);
                     search_pos = advance_to;
                     continue;
                 }
@@ -366,13 +383,13 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
             // to its end here, so advance past it to terminate the scan.
             if (truncated_fn_tag) {
                 if (parseHermesToolCall(allocator, effective_text[content_start..])) |tc| {
-                    try calls.append(allocator, tc);
+                    try appendOwnedCall(allocator, &calls, tc);
                     search_pos = effective_text.len;
                     continue;
                 }
             }
             if (parseXmlElementToolCall(allocator, effective_text[content_start..])) |tc| {
-                try calls.append(allocator, tc);
+                try appendOwnedCall(allocator, &calls, tc);
                 search_pos = effective_text.len;
                 continue;
             }
@@ -383,6 +400,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
                 const name_owned = try allocator.dupe(u8, name);
                 errdefer allocator.free(name_owned);
                 const args_owned = try allocator.dupe(u8, "{}");
+                errdefer allocator.free(args_owned);
                 try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned });
                 search_pos = effective_text.len;
                 continue;
@@ -424,24 +442,24 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
         // argument containing `<function=…>` from hijacking the call.
         if (attr_name == null and std.mem.startsWith(u8, content, "<function=")) {
             if (parseHermesToolCall(allocator, content)) |tc| {
-                try calls.append(allocator, tc);
+                try appendOwnedCall(allocator, &calls, tc);
                 parsed_ok = true;
             }
         }
         if (!parsed_ok) {
             if (attr_name) |an| {
                 if (parseAttributeToolCall(allocator, an, balanced, sink)) |tc| {
-                    try calls.append(allocator, tc);
+                    try appendOwnedCall(allocator, &calls, tc);
                     parsed_ok = true;
                 }
             } else if (tryParseJsonToolCall(allocator, balanced, sink)) |tc| {
-                try calls.append(allocator, tc);
+                try appendOwnedCall(allocator, &calls, tc);
                 parsed_ok = true;
             }
         }
         if (!parsed_ok) {
             if (parseXmlElementToolCall(allocator, content)) |tc| {
-                try calls.append(allocator, tc);
+                try appendOwnedCall(allocator, &calls, tc);
                 parsed_ok = true;
             }
         }
@@ -487,7 +505,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
                 if (parseHermesToolCallSpan(allocator, tail)) |res| {
                     var call = res.call;
                     if (dialect != null and dialect != .function_tag) call.inferred = true;
-                    try calls.append(allocator, call);
+                    try appendOwnedCall(allocator, &calls, call);
                     bare_pos = fn_at + res.consumed;
                 } else {
                     bare_pos = fn_at + "<function=".len;
@@ -503,7 +521,10 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
     // If no <tool_call> tags, try to find raw JSON tool call(s).
     if (calls.items.len == 0) {
         const open = try appendBareJsonCalls(allocator, effective_text, &calls, sink);
-        if (open) |tail| open_bare.* = if (truncatedJsonCallName(tail)) |name| try allocator.dupe(u8, name) else null;
+        if (open) |tail| {
+            open_bare.* = if (truncatedJsonCallName(tail)) |name| try allocator.dupe(u8, name) else null;
+            owned_open_bare = open_bare.* != null;
+        }
         // Everything appended in this block was inferred from BARE JSON — no
         // tag syntax anywhere. Mark provenance so the request chokepoint
         // (server.parseToolCallsForRequest → filterInferredBySchema) can

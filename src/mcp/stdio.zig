@@ -366,32 +366,52 @@ pub const ServerCtx = struct {
         // fit, refuse up front instead of silently dropping the tail at MAX_SESSION_MESSAGES.
         const needed = added_messages.len + 1;
         if (needed > MAX_SESSION_MESSAGES) return error.SessionFull;
-        if (sess == null) {
-            if (self.sessions.items.len >= MAX_SESSIONS) {
-                self.sessions.items[0].deinit(a);
-                _ = self.sessions.orderedRemove(0);
-            }
-            const id_copy = try a.dupe(u8, session_id);
-            errdefer a.free(id_copy);
-            try self.sessions.append(a, .{ .id = id_copy });
-            sess = &self.sessions.items[self.sessions.items.len - 1];
+        if (sess) |s| {
+            if (s.messages.items.len + needed > MAX_SESSION_MESSAGES) return error.SessionFull;
         }
-        const s = sess.?;
-        if (s.messages.items.len + needed > MAX_SESSION_MESSAGES) return error.SessionFull;
+
+        // Stage all message copies and reserve target capacity before mutating `self.sessions`,
+        // so any OOM rolls back cleanly with zero partial turns and zero premature session eviction.
+        var staged: std.ArrayList(ChatMessage) = .empty;
+        errdefer {
+            for (staged.items) |m| m.deinit(a);
+            staged.deinit(a);
+        }
+        try staged.ensureTotalCapacity(a, needed);
         for (added_messages) |m| {
             const rc = try a.dupe(u8, m.role);
             errdefer a.free(rc);
             const cc = try a.dupe(u8, m.content);
-            errdefer a.free(cc);
-            try s.messages.append(a, .{ .role = rc, .content = cc });
+            staged.appendAssumeCapacity(.{ .role = rc, .content = cc });
         }
         {
             const rc = try a.dupe(u8, "assistant");
             errdefer a.free(rc);
             const cc = try a.dupe(u8, assistant_reply);
-            errdefer a.free(cc);
-            try s.messages.append(a, .{ .role = rc, .content = cc });
+            staged.appendAssumeCapacity(.{ .role = rc, .content = cc });
         }
+
+        if (sess == null) {
+            const id_copy = try a.dupe(u8, session_id);
+            errdefer a.free(id_copy);
+            if (self.sessions.items.len < MAX_SESSIONS) {
+                try self.sessions.ensureUnusedCapacity(a, 1);
+            }
+            var new_msgs: std.ArrayList(ChatMessage) = .empty;
+            errdefer new_msgs.deinit(a);
+            try new_msgs.ensureTotalCapacity(a, needed);
+            if (self.sessions.items.len >= MAX_SESSIONS) {
+                self.sessions.items[0].deinit(a);
+                _ = self.sessions.orderedRemove(0);
+            }
+            self.sessions.appendAssumeCapacity(.{ .id = id_copy, .messages = new_msgs });
+            sess = &self.sessions.items[self.sessions.items.len - 1];
+        } else {
+            try sess.?.messages.ensureUnusedCapacity(a, needed);
+        }
+        const s = sess.?;
+        s.messages.appendSliceAssumeCapacity(staged.items);
+        staged.deinit(a);
         return s.messages.items.len;
     }
 };
@@ -3644,6 +3664,59 @@ test "mcp_stdio: commitSessionTurn refuses a partial turn at MAX_SESSION_MESSAGE
     try std.testing.expectError(error.SessionFull, ctx.commitSessionTurn("s1", &msgs, "reply"));
     // No partial mutation: the session still holds exactly the pre-turn messages.
     try std.testing.expectEqual(MAX_SESSION_MESSAGES - 1, ctx.sessions.items[0].messages.items.len);
+}
+
+test "mcp_stdio: commitSessionTurn is atomic and leak-free on OOM for new and existing sessions" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const delta = [_]ChatMessage{
+        .{ .role = @constCast("system"), .content = @constCast("sys") },
+        .{ .role = @constCast("user"), .content = @constCast("hello") },
+    };
+
+    // 1. New session OOM sweep: every failing allocation leaves 0 sessions and 0 leaked bytes.
+    const needed_new = blk: {
+        var fa = std.testing.FailingAllocator.init(a, .{});
+        var ctx = try ServerCtx.init(fa.allocator(), io, "http://127.0.0.1:1", ".", null, &builtin_tools, false, null);
+        defer ctx.deinit();
+        const start_idx = fa.alloc_index;
+        const n = try ctx.commitSessionTurn("s-new", &delta, "reply");
+        try std.testing.expectEqual(@as(usize, 3), n);
+        break :blk fa.alloc_index - start_idx;
+    };
+    try std.testing.expect(needed_new >= 6);
+    for (0..needed_new) |offset| {
+        var fa = std.testing.FailingAllocator.init(a, .{});
+        var ctx = try ServerCtx.init(fa.allocator(), io, "http://127.0.0.1:1", ".", null, &builtin_tools, false, null);
+        defer ctx.deinit();
+        fa.fail_index = fa.alloc_index + offset;
+        try std.testing.expectError(error.OutOfMemory, ctx.commitSessionTurn("s-new", &delta, "reply"));
+        try std.testing.expectEqual(@as(usize, 0), ctx.sessions.items.len);
+    }
+
+    // 2. Existing session OOM sweep: every failing allocation keeps prior message count exact.
+    const needed_existing = blk: {
+        var fa = std.testing.FailingAllocator.init(a, .{});
+        var ctx = try ServerCtx.init(fa.allocator(), io, "http://127.0.0.1:1", ".", null, &builtin_tools, false, null);
+        defer ctx.deinit();
+        _ = try ctx.commitSessionTurn("s-ex", delta[1..], "first");
+        const start_idx = fa.alloc_index;
+        const n = try ctx.commitSessionTurn("s-ex", &delta, "second");
+        try std.testing.expectEqual(@as(usize, 5), n);
+        break :blk fa.alloc_index - start_idx;
+    };
+    try std.testing.expect(needed_existing >= 6);
+    for (0..needed_existing) |offset| {
+        var fa = std.testing.FailingAllocator.init(a, .{});
+        var ctx = try ServerCtx.init(fa.allocator(), io, "http://127.0.0.1:1", ".", null, &builtin_tools, false, null);
+        defer ctx.deinit();
+        _ = try ctx.commitSessionTurn("s-ex", delta[1..], "first");
+        fa.fail_index = fa.alloc_index + offset;
+        try std.testing.expectError(error.OutOfMemory, ctx.commitSessionTurn("s-ex", &delta, "second"));
+        try std.testing.expectEqual(@as(usize, 1), ctx.sessions.items.len);
+        try std.testing.expectEqual(@as(usize, 2), ctx.sessions.items[0].messages.items.len);
+    }
 }
 
 test "mcp_stdio: agent_set_max_turns validates bounds, mutual exclusion, worker_id alias, live update, and exited error" {

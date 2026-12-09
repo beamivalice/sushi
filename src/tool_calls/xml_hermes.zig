@@ -541,7 +541,9 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
         try out.append(allocator, '}');
         const name_owned = try allocator.dupe(u8, name);
         errdefer allocator.free(name_owned);
-        try calls.append(allocator, .{ .name = name_owned, .arguments = try out.toOwnedSlice(allocator) });
+        const args_owned = try out.toOwnedSlice(allocator);
+        errdefer allocator.free(args_owned);
+        try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned });
         pos = p;
     }
 }
@@ -599,6 +601,7 @@ pub fn parseInvokeToolCalls(allocator: std.mem.Allocator, text: []const u8, call
         }
 
         var args_json: ?[]const u8 = null;
+        errdefer if (args_json) |aj| allocator.free(aj);
         if (std.mem.indexOfScalar(u8, seg, '>')) |te| {
             const body_all = seg[te + 1 ..];
             // An inferred opener must own a parameter or close before the next opener,
@@ -622,7 +625,11 @@ pub fn parseInvokeToolCalls(allocator: std.mem.Allocator, text: []const u8, call
 
         const name = try allocator.dupe(u8, name_slice);
         errdefer allocator.free(name);
-        const arguments = args_json orelse try allocator.dupe(u8, "{}");
+        const arguments = if (args_json) |aj| blk: {
+            args_json = null;
+            break :blk aj;
+        } else try allocator.dupe(u8, "{}");
+        errdefer allocator.free(arguments);
         try calls.append(allocator, .{ .name = name, .arguments = arguments, .inferred = d.inferred });
     }
 }

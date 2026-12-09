@@ -2029,27 +2029,37 @@ pub const NativeWorker = struct {
     }
 
     pub fn steer(self: *NativeWorker, message: []const u8) ![]u8 {
-        const msg_copy = try self.allocator.dupe(u8, message);
-        errdefer self.allocator.free(msg_copy);
+        var msg_owned: ?[]u8 = try self.allocator.dupe(u8, message);
+        errdefer if (msg_owned) |m| self.allocator.free(m);
 
-        self.mailbox_mu.lockUncancelable(self.io);
-        if (self.terminating) {
-            self.mailbox_mu.unlock(self.io);
-            return error.WorkerNotRunning;
-        }
-        try self.steer_queue.append(self.allocator, .{ .text = msg_copy });
-        self.cmd_seq += 1;
-        const seq = self.cmd_seq;
+        var cmd_id: []u8 = undefined;
+        var turn_snap: u64 = 0;
+        {
+            self.mailbox_mu.lockUncancelable(self.io);
+            defer self.mailbox_mu.unlock(self.io);
+            if (self.terminating) return error.WorkerNotRunning;
 
-        self.tel.mu.lockUncancelable(self.io);
-        const turn_snap = self.tel.turns;
-        if (self.tel.state == .idle or self.tel.state == .@"error") {
-            self.tel.state = .running;
-            self.tel.run_had_error = false;
-            self.tel.aborted = false;
+            self.tel.mu.lockUncancelable(self.io);
+            defer self.tel.mu.unlock(self.io);
+            if (self.tel.state == .exited) return error.WorkerNotRunning;
+
+            // Pre-allocate command id and queue capacity before mutating any state so an OOM
+            // can never leave `mailbox_mu` locked, mutate queues partially, or free `msg_copy` after queuing.
+            const next_seq = self.cmd_seq + 1;
+            cmd_id = try std.fmt.allocPrint(self.allocator, "steer-{d}", .{next_seq});
+            errdefer self.allocator.free(cmd_id);
+            try self.steer_queue.ensureUnusedCapacity(self.allocator, 1);
+
+            self.steer_queue.appendAssumeCapacity(.{ .text = msg_owned.? });
+            msg_owned = null;
+            self.cmd_seq = next_seq;
+            turn_snap = self.tel.turns;
+            if (self.tel.state == .idle or self.tel.state == .@"error") {
+                self.tel.state = .running;
+                self.tel.run_had_error = false;
+                self.tel.aborted = false;
+            }
         }
-        self.tel.mu.unlock(self.io);
-        self.mailbox_mu.unlock(self.io);
 
         self.mailbox_cv.broadcast(self.io);
         {
@@ -2063,31 +2073,39 @@ pub const NativeWorker = struct {
                 .text = message,
             });
         }
-        return std.fmt.allocPrint(self.allocator, "steer-{d}", .{seq});
+        return cmd_id;
     }
 
     pub fn followUp(self: *NativeWorker, message: []const u8) ![]u8 {
-        const msg_copy = try self.allocator.dupe(u8, message);
-        errdefer self.allocator.free(msg_copy);
+        var msg_owned: ?[]u8 = try self.allocator.dupe(u8, message);
+        errdefer if (msg_owned) |m| self.allocator.free(m);
 
-        self.mailbox_mu.lockUncancelable(self.io);
-        if (self.terminating) {
-            self.mailbox_mu.unlock(self.io);
-            return error.WorkerNotRunning;
-        }
-        try self.follow_up_queue.append(self.allocator, .{ .text = msg_copy });
-        self.cmd_seq += 1;
-        const seq = self.cmd_seq;
+        var cmd_id: []u8 = undefined;
+        var turn_snap: u64 = 0;
+        {
+            self.mailbox_mu.lockUncancelable(self.io);
+            defer self.mailbox_mu.unlock(self.io);
+            if (self.terminating) return error.WorkerNotRunning;
 
-        self.tel.mu.lockUncancelable(self.io);
-        const turn_snap = self.tel.turns;
-        if (self.tel.state == .idle or self.tel.state == .@"error") {
-            self.tel.state = .running;
-            self.tel.run_had_error = false;
-            self.tel.aborted = false;
+            self.tel.mu.lockUncancelable(self.io);
+            defer self.tel.mu.unlock(self.io);
+            if (self.tel.state == .exited) return error.WorkerNotRunning;
+
+            const next_seq = self.cmd_seq + 1;
+            cmd_id = try std.fmt.allocPrint(self.allocator, "prompt-{d}", .{next_seq});
+            errdefer self.allocator.free(cmd_id);
+            try self.follow_up_queue.ensureUnusedCapacity(self.allocator, 1);
+
+            self.follow_up_queue.appendAssumeCapacity(.{ .text = msg_owned.? });
+            msg_owned = null;
+            self.cmd_seq = next_seq;
+            turn_snap = self.tel.turns;
+            if (self.tel.state == .idle or self.tel.state == .@"error") {
+                self.tel.state = .running;
+                self.tel.run_had_error = false;
+                self.tel.aborted = false;
+            }
         }
-        self.tel.mu.unlock(self.io);
-        self.mailbox_mu.unlock(self.io);
 
         self.mailbox_cv.broadcast(self.io);
         {
@@ -2101,7 +2119,7 @@ pub const NativeWorker = struct {
                 .text = message,
             });
         }
-        return std.fmt.allocPrint(self.allocator, "prompt-{d}", .{seq});
+        return cmd_id;
     }
 
     /// Delivers a board mention atomically without races (`auto`/`steer` vs `follow_up`),
@@ -2124,75 +2142,63 @@ pub const NativeWorker = struct {
     /// `mailbox_mu -> tel.mu` (returning `.skipped` without mutating state, queues,
     /// or logs when the worker's live state does not match `filter`).
     pub fn deliverBoardMessageWithSeqFiltered(self: *NativeWorker, seq: u64, clear_gen: u64, message: []const u8, mode: DeliveryMode, filter: StateFilter) !DeliverOutcome {
-        const msg_copy = try self.allocator.dupe(u8, message);
-        // No `errdefer`: every error path below frees `msg_copy` explicitly before returning, so an
-        // append OOM can never leak the queued text.
+        var msg_owned: ?[]u8 = try self.allocator.dupe(u8, message);
+        defer if (msg_owned) |m| self.allocator.free(m);
 
-        self.mailbox_mu.lockUncancelable(self.io);
-        if (self.terminating) {
-            self.mailbox_mu.unlock(self.io);
-            allocatorFreeSlice(self.allocator, msg_copy);
-            return .exited;
-        }
+        var outcome: DeliverOutcome = .exited;
+        var turn_snap: u64 = 0;
+        {
+            self.mailbox_mu.lockUncancelable(self.io);
+            defer self.mailbox_mu.unlock(self.io);
+            if (self.terminating) return .exited;
 
-        // Dedup: never leave a duplicate notification for the same board `(seq, clear_gen)` behind (a retried
-        // `delivery="auto"` post must not queue/wake the worker twice).
-        if (seq != 0) {
-            if (self.queuedBoardSeqLocked(seq, clear_gen)) |existing| {
-                self.mailbox_mu.unlock(self.io);
-                allocatorFreeSlice(self.allocator, msg_copy);
-                return existing;
+            // Dedup: never leave a duplicate notification for the same board `(seq, clear_gen)` behind (a retried
+            // `delivery="auto"` post must not queue/wake the worker twice).
+            if (seq != 0) {
+                if (self.queuedBoardSeqLocked(seq, clear_gen)) |existing| return existing;
             }
-        }
 
-        self.tel.mu.lockUncancelable(self.io);
-        const turn_snap = self.tel.turns;
-        const st = self.tel.state;
-        const outcome: DeliverOutcome = switch (st) {
-            .exited => .exited,
-            .running => if (filter == .only_idle)
-                .skipped
-            else if (mode == .follow_up)
-                .queued
-            else
-                .steered,
-            .idle, .@"error" => if (filter == .only_running)
-                .skipped
-            else blk: {
-                self.tel.state = .running;
-                self.tel.run_had_error = false;
-                self.tel.aborted = false;
-                break :blk .woken;
-            },
-        };
-        self.tel.mu.unlock(self.io);
-
-        if (outcome == .exited or outcome == .skipped) {
-            self.mailbox_mu.unlock(self.io);
-            allocatorFreeSlice(self.allocator, msg_copy);
-            return outcome;
-        }
-
-        if (outcome == .steered) {
-            self.steer_queue.append(self.allocator, .{ .text = msg_copy, .board_seq = if (seq != 0) seq else null, .board_clear_gen = clear_gen }) catch |err| {
-                self.mailbox_mu.unlock(self.io);
-                self.allocator.free(msg_copy);
-                return err;
+            self.tel.mu.lockUncancelable(self.io);
+            defer self.tel.mu.unlock(self.io);
+            turn_snap = self.tel.turns;
+            outcome = switch (self.tel.state) {
+                .exited => .exited,
+                .running => if (filter == .only_idle)
+                    .skipped
+                else if (mode == .follow_up)
+                    .queued
+                else
+                    .steered,
+                .idle, .@"error" => if (filter == .only_running)
+                    .skipped
+                else
+                    .woken,
             };
-        } else {
-            self.follow_up_queue.append(self.allocator, .{ .text = msg_copy, .board_seq = if (seq != 0) seq else null, .board_clear_gen = clear_gen }) catch |err| {
+
+            if (outcome == .exited or outcome == .skipped) return outcome;
+
+            // Pre-allocate queue capacity under `mailbox_mu -> tel.mu` before mutating `tel` so an
+            // OOM can never expose a transient `.running` state or clobber `run_had_error`/`aborted`.
+            const item: QueuedPrompt = .{
+                .text = msg_owned.?,
+                .board_seq = if (seq != 0) seq else null,
+                .board_clear_gen = clear_gen,
+            };
+            if (outcome == .steered) {
+                try self.steer_queue.ensureUnusedCapacity(self.allocator, 1);
+                self.steer_queue.appendAssumeCapacity(item);
+            } else {
+                try self.follow_up_queue.ensureUnusedCapacity(self.allocator, 1);
+                self.follow_up_queue.appendAssumeCapacity(item);
                 if (outcome == .woken) {
-                    self.tel.mu.lockUncancelable(self.io);
-                    if (self.tel.state == .running) self.tel.state = st;
-                    self.tel.mu.unlock(self.io);
-                    self.tel.cv.broadcast(self.io);
+                    self.tel.state = .running;
+                    self.tel.run_had_error = false;
+                    self.tel.aborted = false;
                 }
-                self.mailbox_mu.unlock(self.io);
-                self.allocator.free(msg_copy);
-                return err;
-            };
+            }
+            msg_owned = null;
         }
-        self.mailbox_mu.unlock(self.io);
+
         self.mailbox_cv.broadcast(self.io);
         {
             const sum = worker_log.makeCompactSummary(self.allocator, message, worker_log.MAX_SUMMARY_BYTES) catch null;
@@ -2206,10 +2212,6 @@ pub const NativeWorker = struct {
             });
         }
         return outcome;
-    }
-
-    fn allocatorFreeSlice(allocator: std.mem.Allocator, s: []u8) void {
-        allocator.free(s);
     }
 
     /// Live non-interrupting turn-budget mutation (`delta` top-up or explicit `max_turns`, `1..=512`).
@@ -2266,6 +2268,7 @@ pub const NativeWorker = struct {
             if (should_resume) {
                 self.follow_up_queue.appendAssumeCapacity(.{ .text = wake_msg.? });
                 wake_msg = null;
+                self.tel.burst_turns = 0;
                 self.tel.state = .running;
                 self.tel.run_had_error = false;
                 self.tel.aborted = false;
@@ -3599,9 +3602,16 @@ pub const NativeWorker = struct {
                         });
 
                         const tool_t0 = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
-                        const exec_res = self.dispatchTool(tc.name, tc.arguments) catch |err| ToolExecResult{
-                            .output = std.fmt.allocPrint(a, "error: tool '{s}' failed: {s}", .{ tc.name, @errorName(err) }) catch a.dupe(u8, "error: tool failed") catch unreachable,
-                            .is_error = true,
+                        const exec_res: ToolExecResult = self.dispatchTool(tc.name, tc.arguments) catch |err| blk: {
+                            const err_out = std.fmt.allocPrint(a, "error: tool '{s}' failed: {s}", .{ tc.name, @errorName(err) }) catch
+                                a.dupe(u8, "error: tool failed") catch {
+                                self.tel.mu.lockUncancelable(self.io);
+                                self.tel.setActiveToolLocked(null);
+                                self.tel.mu.unlock(self.io);
+                                history_oom = true;
+                                break;
+                            };
+                            break :blk .{ .output = err_out, .is_error = true };
                         };
                         const tool_dur_ms = @max(@as(i64, 0), std.Io.Timestamp.now(self.io, .awake).toMilliseconds() - tool_t0);
 
@@ -6374,14 +6384,26 @@ test "mcp_native_worker: updateTurnBudget live non-interrupting delta, max_turns
     try std.testing.expect(!r4.resumed);
     try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
 
-    // Idle update WITH `resume_if_idle = true` enqueues wake prompt and sets `.running`.
+    // Idle update WITH `resume_if_idle = true` enqueues wake prompt, resets `burst_turns` to 0 for the fresh burst, and sets `.running`.
     const r5 = try nw.updateTurnBudget(.{ .delta = 64, .resume_if_idle = true });
     try std.testing.expectEqual(WorkerState.running, r5.state);
+    try std.testing.expectEqual(@as(u64, 0), r5.burst_turns);
     try std.testing.expectEqual(@as(u64, 76), r5.turn_budget);
     try std.testing.expectEqual(@as(u64, 76), r5.max_turns);
     try std.testing.expect(r5.resumed);
     try std.testing.expectEqual(@as(usize, 1), nw.follow_up_queue.items.len);
     try std.testing.expect(std.mem.indexOf(u8, nw.follow_up_queue.items[0].text, "Turn budget updated to 76 turns.") != null);
+
+    // Lowering `max_turns` below stale `burst_turns` while resuming from `.idle` never leaves `burst_turns > turn_budget`.
+    tel.state = .idle;
+    tel.burst_turns = 16;
+    tel.turn_budget = 16;
+    const r5_low = try nw.updateTurnBudget(.{ .max_turns = 10, .resume_if_idle = true });
+    try std.testing.expectEqual(WorkerState.running, r5_low.state);
+    try std.testing.expectEqual(@as(u64, 0), r5_low.burst_turns);
+    try std.testing.expectEqual(@as(u64, 10), r5_low.turn_budget);
+    try std.testing.expectEqual(@as(u64, 10), r5_low.max_turns);
+    try std.testing.expect(r5_low.resumed);
 
     // Exited worker returns `error.WorkerNotRunning`.
     tel.state = .exited;
@@ -6391,4 +6413,176 @@ test "mcp_native_worker: updateTurnBudget live non-interrupting delta, max_turns
     const log_json = try tel.log.?.queryJsonWithLive(a, "w1", "topup", .lifecycle, 0, 50, null);
     defer a.free(log_json);
     try std.testing.expect(std.mem.indexOf(u8, log_json, "\"max_turns_updated\"") != null);
+}
+
+test "mcp_native_worker: steer and followUp never deadlock, leak, or double-free on OOM and reject exited workers" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    for ([_]bool{ true, false }) |is_steer| {
+        const needed = blk: {
+            var fa = std.testing.FailingAllocator.init(a, .{});
+            var abort_pipe: [2]posix.fd_t = undefined;
+            try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&abort_pipe));
+            var tel: Telemetry = .{ .allocator = a, .io = io, .state = .idle };
+            defer tel.deinit();
+            var nw: NativeWorker = .{
+                .allocator = fa.allocator(),
+                .io = io,
+                .tel = &tel,
+                .worker_id = @constCast("w1"),
+                .worker_name = @constCast("oom-test"),
+                .cwd = @constCast("/tmp"),
+                .model = @constCast("mock"),
+                .sushi_url = @constCast("http://127.0.0.1:1"),
+                .system_prompt_text = @constCast("sys"),
+                .allow = .{},
+                .api_key = null,
+                .thinking = null,
+                .board_hooks = null,
+                .max_turns = 8,
+                .abort_pipe = abort_pipe,
+            };
+            defer {
+                _ = std.c.close(nw.abort_pipe[0]);
+                _ = std.c.close(nw.abort_pipe[1]);
+                for (nw.steer_queue.items) |m| fa.allocator().free(m.text);
+                nw.steer_queue.deinit(fa.allocator());
+                for (nw.follow_up_queue.items) |m| fa.allocator().free(m.text);
+                nw.follow_up_queue.deinit(fa.allocator());
+            }
+            const id = if (is_steer) try nw.steer("hello") else try nw.followUp("hello");
+            fa.allocator().free(id);
+            break :blk fa.alloc_index;
+        };
+        try std.testing.expect(needed >= 3);
+
+        for (0..needed) |fail_idx| {
+            var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+            var abort_pipe: [2]posix.fd_t = undefined;
+            try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&abort_pipe));
+            var tel: Telemetry = .{ .allocator = a, .io = io, .state = .idle };
+            defer tel.deinit();
+            var nw: NativeWorker = .{
+                .allocator = fa.allocator(),
+                .io = io,
+                .tel = &tel,
+                .worker_id = @constCast("w1"),
+                .worker_name = @constCast("oom-test"),
+                .cwd = @constCast("/tmp"),
+                .model = @constCast("mock"),
+                .sushi_url = @constCast("http://127.0.0.1:1"),
+                .system_prompt_text = @constCast("sys"),
+                .allow = .{},
+                .api_key = null,
+                .thinking = null,
+                .board_hooks = null,
+                .max_turns = 8,
+                .abort_pipe = abort_pipe,
+            };
+            defer {
+                _ = std.c.close(nw.abort_pipe[0]);
+                _ = std.c.close(nw.abort_pipe[1]);
+                for (nw.steer_queue.items) |m| fa.allocator().free(m.text);
+                nw.steer_queue.deinit(fa.allocator());
+                for (nw.follow_up_queue.items) |m| fa.allocator().free(m.text);
+                nw.follow_up_queue.deinit(fa.allocator());
+            }
+            const res = if (is_steer) nw.steer("hello") else nw.followUp("hello");
+            if (res) |id| {
+                // Only `makeCompactSummary` inside appendLog could fail later (non-fatal).
+                fa.allocator().free(id);
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                // Must NOT deadlock: `mailbox_mu` and `tel.mu` must both be unlocked, and state untouched.
+                nw.mailbox_mu.lockUncancelable(io);
+                try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
+                try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+                try std.testing.expectEqual(@as(u64, 0), nw.cmd_seq);
+                nw.mailbox_mu.unlock(io);
+                tel.mu.lockUncancelable(io);
+                try std.testing.expectEqual(WorkerState.idle, tel.state);
+                tel.mu.unlock(io);
+            }
+        }
+
+        // Exited worker must return WorkerNotRunning cleanly (even when `terminating == false`).
+        {
+            var abort_pipe: [2]posix.fd_t = undefined;
+            try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&abort_pipe));
+            var tel: Telemetry = .{ .allocator = a, .io = io, .state = .exited };
+            defer tel.deinit();
+            var nw: NativeWorker = .{
+                .allocator = a,
+                .io = io,
+                .tel = &tel,
+                .worker_id = @constCast("w1"),
+                .worker_name = @constCast("oom-test"),
+                .cwd = @constCast("/tmp"),
+                .model = @constCast("mock"),
+                .sushi_url = @constCast("http://127.0.0.1:1"),
+                .system_prompt_text = @constCast("sys"),
+                .allow = .{},
+                .api_key = null,
+                .thinking = null,
+                .board_hooks = null,
+                .max_turns = 8,
+                .abort_pipe = abort_pipe,
+            };
+            defer {
+                _ = std.c.close(nw.abort_pipe[0]);
+                _ = std.c.close(nw.abort_pipe[1]);
+                nw.steer_queue.deinit(a);
+                nw.follow_up_queue.deinit(a);
+            }
+            try std.testing.expectError(error.WorkerNotRunning, if (is_steer) nw.steer("late") else nw.followUp("late"));
+        }
+    }
+
+    // `deliverBoardMessageWithSeqFiltered` OOM on wake must preserve `state`, `run_had_error`,
+    // and `aborted` atomically and never leak queued text or leave mutexes locked.
+    for (0..2) |fail_idx| {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        var abort_pipe: [2]posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&abort_pipe));
+        var tel: Telemetry = .{ .allocator = a, .io = io, .state = .@"error", .run_had_error = true, .aborted = true };
+        defer tel.deinit();
+        var nw: NativeWorker = .{
+            .allocator = fa.allocator(),
+            .io = io,
+            .tel = &tel,
+            .worker_id = @constCast("w1"),
+            .worker_name = @constCast("oom-test"),
+            .cwd = @constCast("/tmp"),
+            .model = @constCast("mock"),
+            .sushi_url = @constCast("http://127.0.0.1:1"),
+            .system_prompt_text = @constCast("sys"),
+            .allow = .{},
+            .api_key = null,
+            .thinking = null,
+            .board_hooks = null,
+            .max_turns = 8,
+            .abort_pipe = abort_pipe,
+        };
+        defer {
+            _ = std.c.close(nw.abort_pipe[0]);
+            _ = std.c.close(nw.abort_pipe[1]);
+            for (nw.steer_queue.items) |m| fa.allocator().free(m.text);
+            nw.steer_queue.deinit(fa.allocator());
+            for (nw.follow_up_queue.items) |m| fa.allocator().free(m.text);
+            nw.follow_up_queue.deinit(fa.allocator());
+        }
+        try std.testing.expectError(
+            error.OutOfMemory,
+            nw.deliverBoardMessageWithSeqFiltered(11, 0, "wake-oom", .auto, .only_idle),
+        );
+        nw.mailbox_mu.lockUncancelable(io);
+        try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+        nw.mailbox_mu.unlock(io);
+        tel.mu.lockUncancelable(io);
+        try std.testing.expectEqual(WorkerState.@"error", tel.state);
+        try std.testing.expect(tel.run_had_error);
+        try std.testing.expect(tel.aborted);
+        tel.mu.unlock(io);
+    }
 }

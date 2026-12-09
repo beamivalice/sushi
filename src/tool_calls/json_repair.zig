@@ -104,6 +104,15 @@ fn jsonValueOpenAtEnd(text: []const u8) bool {
     return depth > 0;
 }
 
+/// Appends an owned `ParsedToolCall` to `list`, freeing `tc.name` and `tc.arguments` on OOM.
+fn appendOwnedCall(allocator: std.mem.Allocator, list: *std.ArrayList(ParsedToolCall), tc: ParsedToolCall) !void {
+    list.append(allocator, tc) catch |err| {
+        allocator.free(tc.name);
+        allocator.free(tc.arguments);
+        return err;
+    };
+}
+
 /// The calls bare JSON holds: an array of `{name, arguments}` objects, or the first object. A value the model
 /// finished ships (or not) as it reads; one cut at the end of the text never does, its complete array elements aside,
 /// and its text from its first byte on is returned.
@@ -147,13 +156,13 @@ pub fn appendBareJsonCalls(allocator: std.mem.Allocator, effective_text: []const
     // the call inside a ```json fence, leaving "\n```" after the `}`.
     if (balancedJsonObject(json_start)) |json_body| {
         if (tool_reading.isBareJsonCandidate(json_body)) {
-            if (tryParseJsonToolCall(allocator, json_body, sink)) |tc| try calls.append(allocator, tc);
+            if (tryParseJsonToolCall(allocator, json_body, sink)) |tc| try appendOwnedCall(allocator, calls, tc);
         }
         return null;
     }
     if (jsonValueOpenAtEnd(json_start)) return json_start;
     if (tool_reading.isBareJsonCandidate(json_start)) {
-        if (tryParseJsonToolCall(allocator, json_start, sink)) |tc| try calls.append(allocator, tc);
+        if (tryParseJsonToolCall(allocator, json_start, sink)) |tc| try appendOwnedCall(allocator, calls, tc);
     }
     return null;
 }
@@ -327,7 +336,7 @@ fn appendJsonToolCallArray(
             ok = false;
             break;
         };
-        try pending.append(allocator, tc);
+        try appendOwnedCall(allocator, &pending, tc);
     }
     if (!ok) return;
     try calls.appendSlice(allocator, pending.items);
@@ -1026,6 +1035,47 @@ test "looseRepairToolCallJson and looseRepairContainer leak zero memory on OOM (
             else
                 looseRepairToolCallJson(fa.allocator(), inp.raw);
             try testing.expect(repaired == null);
+            try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+        }
+    }
+}
+
+test "appendBareJsonCalls leaks zero memory on OOM across single object and array paths" {
+    const testing = std.testing;
+    const cases = [_][]const u8{
+        "{\"name\":\"read\",\"arguments\":{\"path\":\"a.zig\"}}",
+        "[{\"name\":\"read\",\"arguments\":{\"path\":\"a.zig\"}},{\"name\":\"edit\",\"arguments\":{\"path\":\"b.zig\"}}]",
+    };
+    for (cases) |raw| {
+        const needed = blk: {
+            var fa = testing.FailingAllocator.init(testing.allocator, .{});
+            var calls: std.ArrayList(ParsedToolCall) = .empty;
+            defer {
+                for (calls.items) |tc| {
+                    fa.allocator().free(tc.name);
+                    fa.allocator().free(tc.arguments);
+                }
+                calls.deinit(fa.allocator());
+            }
+            _ = try appendBareJsonCalls(fa.allocator(), raw, &calls, .{});
+            try testing.expect(calls.items.len >= 1);
+            break :blk fa.alloc_index;
+        };
+        for (0..needed) |fail_idx| {
+            var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_idx });
+            {
+                var calls: std.ArrayList(ParsedToolCall) = .empty;
+                defer {
+                    for (calls.items) |tc| {
+                        fa.allocator().free(tc.name);
+                        fa.allocator().free(tc.arguments);
+                    }
+                    calls.deinit(fa.allocator());
+                }
+                _ = appendBareJsonCalls(fa.allocator(), raw, &calls, .{}) catch |err| {
+                    try testing.expectEqual(error.OutOfMemory, err);
+                };
+            }
             try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
         }
     }

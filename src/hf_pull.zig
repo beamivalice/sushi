@@ -263,10 +263,12 @@ pub const Manifest = struct {
     /// (a repo may rename a file in case only, and a case-insensitive volume holds one file for both spellings).
     pub fn find(self: Manifest, io: std.Io, dir_path: []const u8, path: []const u8) ?RepoFile {
         for (self.files) |f| if (std.mem.eql(u8, f.path, path)) return f;
+        if (!safeRelative(path)) return null;
         var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{}) catch return null;
         defer dir.close(io);
         const want = dir.statFile(io, path, .{}) catch return null;
         for (self.files) |f| {
+            if (!safeRelative(f.path)) continue;
             const other = dir.statFile(io, f.path, .{}) catch continue;
             if (other.inode == want.inode) return f;
         }
@@ -369,15 +371,17 @@ pub fn bytesPresent(io: std.Io, dir_path: []const u8, files: []const RepoFile) u
     defer dir.close(io);
     var total: u64 = 0;
     for (files) |f| {
-        const whole = if (dir.statFile(io, f.path, .{})) |st| st.size == f.size else |_| false;
+        if (!safeRelative(f.path)) continue;
+        const whole = if (dir.statFile(io, f.path, .{})) |st| st.kind == .file and st.size == f.size else |_| false;
         if (whole) {
-            total += f.size;
+            total +|= f.size;
             continue;
         }
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const partial = std.fmt.bufPrint(&buf, "{s}.partial", .{f.path}) catch continue;
-        const size = (dir.statFile(io, partial, .{}) catch continue).size;
-        if (partialKeyed(dir, io, partial, f)) total += @min(size, f.size);
+        const st = dir.statFile(io, partial, .{}) catch continue;
+        if (st.kind != .file) continue;
+        if (partialKeyed(dir, io, partial, f)) total +|= @min(st.size, f.size);
     }
     return total;
 }
@@ -502,6 +506,7 @@ const HashJob = struct {
             if (self.stop) |s| if (s.load(.monotonic)) return;
             const i = self.next.fetchAdd(1, .monotonic);
             if (i >= self.files.len) return;
+            if (!safeRelative(self.files[i].path)) continue;
             var path_buf: [std.fs.max_path_bytes]u8 = undefined;
             const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ self.dir_path, self.files[i].path }) catch continue;
             self.match[i] = digestMatches(self.io, path, self.files[i]);
@@ -527,8 +532,10 @@ pub fn hashMatches(io: std.Io, dir_path: []const u8, files: []const RepoFile, ma
 /// Whether a listed path is the same file as `path`: one folder is one device, so the inode is the identity a
 /// case-insensitive volume folds (or a hard link shares) under two spellings.
 fn listedSameFile(dir: std.Io.Dir, io: std.Io, path: []const u8, listing: []const RepoFile) bool {
+    if (!safeRelative(path)) return false;
     const st = dir.statFile(io, path, .{}) catch return false;
     for (listing) |f| {
+        if (!safeRelative(f.path)) continue;
         const other = dir.statFile(io, f.path, .{}) catch continue;
         if (other.inode == st.inode) return true;
     }
@@ -877,4 +884,34 @@ test "M-62: parseNextLink extracts rel=next from the final HTTP response block a
     try testing.expectError(error.UnsafeNextLink, resolveNextLink(a, "https://huggingface.co", "https://evil.example/api/models/o/r/tree/main"));
     try testing.expectError(error.UnsafeNextLink, resolveNextLink(a, "https://huggingface.co", "//evil.example/steal"));
     try testing.expectError(error.UnsafeNextLink, resolveNextLink(a, "https://huggingface.co", "https://huggingface.co.evil.example/x"));
+}
+
+test "hf pull: bytesPresent and hashMatches refuse path traversal outside dir_path and saturate sums" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "hello\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt.partial", .data = "hi" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt.partial.oid", .data = "abc 6\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/inside.txt", .data = "1234" });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    const pack_dir = try std.fmt.allocPrint(testing.allocator, "{s}/pack", .{root});
+    defer testing.allocator.free(pack_dir);
+    const abs_outside = try std.fmt.allocPrint(testing.allocator, "{s}/outside.txt", .{root});
+    defer testing.allocator.free(abs_outside);
+
+    const files = [_]RepoFile{
+        .{ .path = @constCast("../outside.txt"), .size = 6, .oid = @constCast("ce013625030ba8dba906f756967f9e9ca394464a") },
+        .{ .path = abs_outside, .size = 6, .oid = @constCast("ce013625030ba8dba906f756967f9e9ca394464a") },
+        .{ .path = @constCast("inside.txt"), .size = 4, .oid = @constCast("abc") },
+    };
+    // Only the confined `inside.txt` counts; `../outside.txt` and absolute path are ignored.
+    try testing.expectEqual(@as(u64, 4), bytesPresent(io, pack_dir, &files));
+
+    var match = [_]bool{ true, true, true };
+    hashMatches(io, pack_dir, &files, &match, null);
+    try testing.expectEqualSlices(bool, &.{ false, false, false }, &match);
 }

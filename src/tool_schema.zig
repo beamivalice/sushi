@@ -604,21 +604,34 @@ fn filterInferredWithTools(
 
     var kept: usize = 0;
     for (calls) |tc| {
+        if (!tc.inferred or toolNameIsDeclaredInValue(tools, tc.name)) kept += 1;
+    }
+    if (kept == calls.len) return calls;
+    if (kept == 0) {
+        for (calls) |tc| {
+            tool_calls_mod.note(.warn, "  [tool-parse] dropped inferred raw-JSON call '{s}' — name not among the request's tools (data object, not a call)\n", .{tc.name});
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(calls);
+        return null;
+    }
+    // Allocate the shrunk slice BEFORE freeing any dropped call so an OOM leaves `calls`
+    // completely intact for the caller's `errdefer` (zero double-free, zero leak).
+    const shrunk = try allocator.alloc(ParsedToolCall, kept);
+    var out_i: usize = 0;
+    for (calls) |tc| {
         if (!tc.inferred or toolNameIsDeclaredInValue(tools, tc.name)) {
-            calls[kept] = tc;
-            kept += 1;
+            shrunk[out_i] = tc;
+            out_i += 1;
         } else {
             tool_calls_mod.note(.warn, "  [tool-parse] dropped inferred raw-JSON call '{s}' — name not among the request's tools (data object, not a call)\n", .{tc.name});
             allocator.free(tc.name);
             allocator.free(tc.arguments);
         }
     }
-    if (kept == calls.len) return calls;
-    if (kept == 0) {
-        allocator.free(calls);
-        return null;
-    }
-    return try allocator.realloc(calls, kept);
+    allocator.free(calls);
+    return shrunk;
 }
 
 /// Drop HEURISTICALLY-inferred raw-JSON calls (`ParsedToolCall.inferred`)
@@ -653,6 +666,14 @@ pub const RequestOptions = struct {
     dialect: ?tool_syntax.Dialect,
 };
 
+fn freeCallsWith(allocator: std.mem.Allocator, calls: []ParsedToolCall) void {
+    for (calls) |tc| {
+        allocator.free(tc.name);
+        allocator.free(tc.arguments);
+    }
+    allocator.free(calls);
+}
+
 /// The ONE tool-call extraction path: parse in the served dialect, filter inferred calls against
 /// declared tools, clamp to `allow_parallel`, then coerce arguments to the declared schema.
 pub fn parseForRequest(allocator: std.mem.Allocator, text: []const u8, tools_json: ?[]const u8, opts: RequestOptions) !?[]ParsedToolCall {
@@ -660,19 +681,15 @@ pub fn parseForRequest(allocator: std.mem.Allocator, text: []const u8, tools_jso
     defer tools_cache.deinit();
 
     var parsed_calls = try tool_calls_mod.parseToolCallsAs(opts.reading, allocator, text, opts.dialect);
+    errdefer if (parsed_calls) |c| freeCallsWith(allocator, c);
     // An inferred raw-JSON call must name a DECLARED tool: a truncated data object is not a call. Not gated on
     // autocorrect, which only gates repairs of the model's own output.
     if (parsed_calls) |c| {
         if (tools_json != null) parsed_calls = try filterInferredWithTools(allocator, c, &tools_cache);
     }
     var calls = parsed_calls orelse return null;
-    errdefer {
-        for (calls) |tc| {
-            allocator.free(tc.name);
-            allocator.free(tc.arguments);
-        }
-        allocator.free(calls);
-    }
+    parsed_calls = null;
+    errdefer freeCallsWith(allocator, calls);
     try tool_calls_mod.dropLeads(allocator, calls);
     if (!opts.allow_parallel and calls.len > 1) {
         log.info("  parallel_tool_calls=false: clamping {d} parsed calls to the first\n", .{calls.len});
@@ -1940,5 +1957,93 @@ test "coerceValueToType leaks zero memory when docs.append fails on OOM (strict 
             try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
         }
         try testing.expect(hit_docs_append_oom);
+    }
+}
+
+test "filterInferredBySchema and parseForRequest never double-free or leak on OOM across all call dialects" {
+    const tools =
+        \\[{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"n":{"type":"integer"}}}}}]
+    ;
+
+    // 1. Direct `filterInferredBySchema` OOM when shrinking a mixed slice (kept + dropped):
+    //    on OOM, `calls` MUST stay intact so caller cleanup neither double-frees nor leaks.
+    {
+        var hit_oom = false;
+        var fail_idx: usize = 0;
+        while (fail_idx < 32) : (fail_idx += 1) {
+            var fa = testing.FailingAllocator.init(testing.allocator, .{});
+            const a = fa.allocator();
+            const calls = try a.alloc(ParsedToolCall, 2);
+            calls[0] = .{ .name = try a.dupe(u8, "write"), .arguments = try a.dupe(u8, "{\"path\":\"a\"}"), .inferred = true };
+            calls[1] = .{ .name = try a.dupe(u8, "George Washington"), .arguments = try a.dupe(u8, "{\"num\":1}"), .inferred = true };
+            fa.fail_index = fa.alloc_index + fail_idx;
+            if (filterInferredBySchema(a, calls, tools)) |res_opt| {
+                if (res_opt) |kept| freeCallsWith(a, kept);
+                if (fa.allocated_bytes == fa.freed_bytes and fail_idx > 0 and hit_oom) break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                hit_oom = true;
+                freeCallsWith(a, calls);
+            }
+            try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+        }
+        try testing.expect(hit_oom);
+    }
+
+    // 2. End-to-end `parseForRequest` + `parseToolCallsOpen` OOM sweep across DSML, <invoke>,
+    //    self-closing <tool/>, <tool_write>, Hermes <function=>, truncated JSON, and bare JSON arrays.
+    const samples = [_]struct { text: []const u8, dialect: ?tool_syntax.Dialect }{
+        .{ .text = "<｜DSML｜invoke name=\"write\"><｜DSML｜parameter name=\"path\" string=\"true\">a.zig</｜DSML｜parameter></｜DSML｜invoke>", .dialect = .dsml },
+        .{ .text = "<invoke name=\"write\"><parameter name=\"path\">a.zig</parameter></invoke>", .dialect = null },
+        .{ .text = "<tool name=\"write\" arguments='{\"path\":\"a.zig\"}'/>", .dialect = null },
+        .{ .text = "<tool_write><path>a.zig</path></tool_write>", .dialect = null },
+        .{ .text = "<tool_call><function=write><parameter=path>a.zig</parameter></function></tool_call>", .dialect = .function_tag },
+        .{ .text = "<tool_call>{\"name\":\"write\",\"arguments\":{\"path\":\"a.zig", .dialect = null },
+        .{ .text = "[{\"name\":\"write\",\"arguments\":{\"path\":\"a.zig\"}},{\"name\":\"George Washington\",\"arguments\":{\"num\":1}}]", .dialect = null },
+        .{ .text = "[{\"name\":\"write\",\"arguments\":{\"path\":\"a.zig\"}},{\"name\":\"edit\",\"arguments\":{\"path\":\"cut", .dialect = null },
+    };
+
+    for (samples) |s| {
+        const needed = blk: {
+            var fa = testing.FailingAllocator.init(testing.allocator, .{});
+            var open_bare: ?[]u8 = null;
+            if (try tool_calls_mod.parseToolCallsOpen(.text, fa.allocator(), s.text, s.dialect, &open_bare)) |cs| {
+                freeCallsWith(fa.allocator(), cs);
+            }
+            if (open_bare) |ob| fa.allocator().free(ob);
+            if (try parseForRequest(fa.allocator(), s.text, tools, .{
+                .reading = .text,
+                .allow_parallel = true,
+                .autocorrect = true,
+                .dialect = s.dialect,
+            })) |cs| {
+                freeCallsWith(fa.allocator(), cs);
+            }
+            try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+            break :blk fa.alloc_index;
+        };
+        for (0..needed) |fail_idx| {
+            var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_idx });
+            var open_bare: ?[]u8 = null;
+            if (tool_calls_mod.parseToolCallsOpen(.text, fa.allocator(), s.text, s.dialect, &open_bare)) |cs_opt| {
+                if (cs_opt) |cs| freeCallsWith(fa.allocator(), cs);
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                try testing.expect(open_bare == null);
+            }
+            if (open_bare) |ob| fa.allocator().free(ob);
+
+            if (parseForRequest(fa.allocator(), s.text, tools, .{
+                .reading = .text,
+                .allow_parallel = true,
+                .autocorrect = true,
+                .dialect = s.dialect,
+            })) |cs_opt| {
+                if (cs_opt) |cs| freeCallsWith(fa.allocator(), cs);
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+            }
+            try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+        }
     }
 }
