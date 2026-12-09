@@ -27,8 +27,8 @@ const KEYS = [
   { name: 'preserve_thinking', type: 'bool' }, { name: 'vision', type: 'bool' }, { name: 'ds41_cooler', type: 'bool' }, { name: 'qwen_cooler', type: 'bool' },
   { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 }, { name: 'yarn_factor', type: 'choice', choices: ['1', '2', '4'] },
   { name: 'expert_cache_bias', type: 'choice', choices: ['off', 'low', 'medium', 'high', 'max'], min: 0, max: 2 },
-  { name: 'prefill_chunk_max', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192'] },
-  { name: 'prefill_chunk_min', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192'] },
+  { name: 'prefill_chunk_max', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192', '16384'] },
+  { name: 'prefill_chunk_min', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192', '16384'] },
   { name: 'max_concurrent', type: 'int', min: 1, max: 32 }, { name: 'max_kv_tokens', type: 'int', min: 0, max: 4294967295 },
   { name: 'prefix_cache_disk_gb', type: 'int', min: 0, max: 1048576 },
   { name: 'prefix_cache_mem_gb', type: 'number', min: 0, max: 512, max_decimals: 1 },
@@ -1851,19 +1851,19 @@ async function main() {
       assert.match(await page.textContent(row('yarn_factor')), /Set at launch/);
     });
 
-    // The prefill chunk bounds are a choice of five widths on every model, whatever its arch.
+    // The prefill chunk bounds are a choice of six widths on every model, whatever its arch.
     const withChunks = (s) => { s.state.models[0].keys = [...BASE_KEYS, 'prefill_chunk_max', 'prefill_chunk_min']; s.state.models[0].defaults = { ...(s.state.models[0].defaults ?? {}), prefill_chunk_max: 4096, prefill_chunk_min: 512 }; };
-    await scenario('the prefill chunk bounds are a select of the five widths every model takes', { path: '/models#Qwen-A', open: { mode: 'advanced' }, setup: withChunks }, async ({ page, server }) => {
+    await scenario('the prefill chunk bounds are a select of the six widths every model takes', { path: '/models#Qwen-A', open: { mode: 'advanced' }, setup: withChunks }, async ({ page, server }) => {
       await page.waitForSelector(`${row('prefill_chunk_max')} select`);
       for (const [key, def] of [['prefill_chunk_max', '4096'], ['prefill_chunk_min', '512']]) {
         const opts = await page.$$eval(`${row(key)} select option`, (o) => o.map((n) => n.textContent));
-        assert.deepEqual(opts, [`Default (${def})`, '512', '1024', '2048', '4096', '8192'], `${key} offers the five widths (${opts.join('|')})`);
+        assert.deepEqual(opts, [`Default (${def})`, '512', '1024', '2048', '4096', '8192', '16384'], `${key} offers the six widths (${opts.join('|')})`);
       }
-      await page.selectOption(`${row('prefill_chunk_max')} select`, '2048');
+      await page.selectOption(`${row('prefill_chunk_max')} select`, '16384');
       await page.selectOption(`${row('prefill_chunk_min')} select`, '512');
       await page.click('.savebar button:text-is("Save")');
       await page.waitForFunction(() => document.querySelector('.set[data-key="prefill_chunk_max"] .badges')?.textContent.includes('Saved'));
-      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1), { model: 'Qwen-A', set: { prefill_chunk_max: '2048', prefill_chunk_min: '512' } });
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1), { model: 'Qwen-A', set: { prefill_chunk_max: '16384', prefill_chunk_min: '512' } });
     });
 
     // Concurrency and the KV token pool sit grouped with context & KV precision at the top, outside More settings.

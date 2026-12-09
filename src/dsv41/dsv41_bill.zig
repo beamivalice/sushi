@@ -264,7 +264,11 @@ pub fn slotRing(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
 }
 
 pub fn neutralChunkWidth(config: *const model_mod.ModelConfig) ?u32 {
-    return config.prefillStartWidth();
+    const sr = @import("../settings_resolve.zig");
+    return switch (sr.chunkBounds(config)) {
+        .bounds => |b| if (b.max_given) @min(b.max, dsv41_config.widest_chunk) else config.prefillStartWidth(),
+        .refused => config.prefillStartWidth(),
+    };
 }
 
 pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
@@ -433,7 +437,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
 /// (`8192 -> 4096 -> 2048 -> 1024 -> 512`) on tighter hosts.
 pub fn ledgerWideChunkMax(config: *const model_mod.ModelConfig) ?u32 {
     _ = config;
-    return dsv41_config.widest_chunk;
+    return dsv41_config.default_wide_chunk;
 }
 
 /// Interior SSM checkpoint capture stride for DeepSeek-V4.1 CED prefills (`SUSHI_DSV41_CED_CP_STRIDE`,

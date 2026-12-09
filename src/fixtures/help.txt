@@ -258,7 +258,7 @@ Options:
                           body field.
   --prefill-chunk-max <n>
                       The widest prefill chunk any forward of this model runs:
-                        512, 1024, 2048, 4096 or 8192 rows (default: the
+                        512, 1024, 2048, 4096, 8192 or 16384 rows (default: the
                         width the model's own prefill starts at; Hy4-Flash
                         and Step-5 fix 4096 at load). Any other value is
                         refused. It outranks the model's prefill_chunk_max

@@ -731,8 +731,8 @@ fn yarnChoice(v: std.json.Value) ?[]const u8 {
     };
 }
 
-/// The five prefill chunk widths a model's two bounds take, as the settings page offers them.
-pub const chunk_choices = [_][]const u8{ "512", "1024", "2048", "4096", "8192" };
+/// The six prefill chunk widths a model's two bounds take, as the settings page offers them.
+pub const chunk_choices = [_][]const u8{ "512", "1024", "2048", "4096", "8192", "16384" };
 
 fn chunkChoice(v: std.json.Value) ?[]const u8 {
     var text_buf: [16]u8 = undefined;
@@ -2297,7 +2297,7 @@ test "model_settings: Sushi Cooler is on unless the flag, else the model's ds41_
     try t.expectEqualStrings("model-settings.json ds41_cooler", off.sourceName(opt));
 }
 
-test "model_settings: prefill_chunk_max and prefill_chunk_min are one of 512, 1024, 2048, 4096 and 8192 rows on every model, and a save never leaves the min above the max" {
+test "model_settings: prefill_chunk_max and prefill_chunk_min are one of 512, 1024, 2048, 4096, 8192 and 16384 rows on every model, and a save never leaves the min above the max" {
     const t = std.testing;
     var s = try parse(t.allocator,
         \\{"/m/a": {"prefill_chunk_max": 4096, "prefill_chunk_min": 1024}, "/m/b": {"prefill_chunk_max": 0, "prefill_chunk_min": "512"}, "/m/c": {"prefill_chunk_max": "2048"}}
@@ -2312,7 +2312,7 @@ test "model_settings: prefill_chunk_max and prefill_chunk_min are one of 512, 10
 
     const any: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false };
     const spec = findKey(&model_keys, "prefill_chunk_max").?;
-    try t.expectEqual(@as(usize, 5), spec.choices.len);
+    try t.expectEqual(@as(usize, 6), spec.choices.len);
     var buf: [160]u8 = undefined;
     for ([_][]const u8{ "prefill_chunk_max", "prefill_chunk_min" }) |key| {
         try t.expect(applies(key, any));
@@ -2320,11 +2320,11 @@ test "model_settings: prefill_chunk_max and prefill_chunk_min are one of 512, 10
         const edit: Edit = .{ .key = key, .value = .{ .integer = 2048 } };
         try t.expect(refuseEdits(any, null, &.{edit}, &buf) == null);
         try t.expectEqualStrings("2048", canonicalValue(findKey(&model_keys, key).?, edit.value.?).string);
-        for ([_]i64{ 256, 3000, 4095, 8193, 16384 }) |rows| {
+        for ([_]i64{ 256, 3000, 4095, 8193, 16385, 32768 }) |rows| {
             const off = refuseEdits(any, null, &.{.{ .key = key, .value = .{ .integer = rows } }}, &buf).?;
             try t.expectEqualStrings(key, off.key);
         }
-        for ([_]i64{ 512, 1024, 4096, 8192 }) |rows| try t.expect(refuseEdits(any, null, &.{.{ .key = key, .value = .{ .integer = rows } }}, &buf) == null);
+        for ([_]i64{ 512, 1024, 4096, 8192, 16384 }) |rows| try t.expect(refuseEdits(any, null, &.{.{ .key = key, .value = .{ .integer = rows } }}, &buf) == null);
     }
     const min_above = refuseEdits(any, null, &.{ .{ .key = "prefill_chunk_max", .value = .{ .integer = 1024 } }, .{ .key = "prefill_chunk_min", .value = .{ .integer = 2048 } } }, &buf).?;
     try t.expectEqualStrings("prefill_chunk_min", min_above.key);

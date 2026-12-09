@@ -4,13 +4,15 @@ const log = @import("log.zig");
 const testing = std.testing;
 const prefill_plan = @import("prefill_plan.zig");
 
+const settings_resolve = @import("settings_resolve.zig");
+
 var kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 /// One a side: an array belongs to the side that made it (1 the engine's, 0 MLX's).
 var sigmoid_tables: @import("sushi_exl3").side_cache.SideCache(void, 1) = .{};
 var announced = false;
 
-// Include the final remainder that the chunker may merge into an 8192-token chunk.
-pub const max_seq: c_int = 8192 + @as(c_int, @intCast(prefill_plan.TAIL_MERGE_MAX)) - 1;
+// Include the final remainder that the chunker may merge into the widest chunk rung.
+pub const max_seq: c_int = @as(c_int, @intCast(settings_resolve.max_chunk_rung)) + @as(c_int, @intCast(prefill_plan.TAIL_MERGE_MAX)) - 1;
 
 pub fn eligible(batch: c_int, seq: c_int, hc: u32, hidden: u32, inject: mlx.mlx_array, dtype: mlx.mlx_dtype) bool {
     return inject.ctx != null and dtype == .bfloat16 and mlx.mlx_array_dtype(inject) == .bfloat16 and geometry(batch, seq) and hc >= 1 and hc <= 8 and hidden >= 128 and hidden <= 4096 and hidden % 128 == 0;
@@ -150,10 +152,12 @@ test "hc prefill: unsupported configuration and coalesced chunk bounds decline" 
     const hp = @import("hc_prefill.zig");
     const inject = mlx.mlx_array_new_data(&[_]u16{0}, &.{1}, 1, .bfloat16);
     defer _ = mlx.mlx_array_free(inject);
-    try testing.expect(hp.eligible(2, 4351, 4, 128, inject, .bfloat16));
-    try testing.expect(!hp.eligible(2, 4352, 4, 128, inject, .bfloat16));
-    for ([_][4]u32{ .{ 0, 17, 4, 2560 }, .{ 3, 17, 4, 2560 }, .{ 1, 16, 4, 2560 }, .{ 1, 8704, 4, 2560 }, .{ 1, 17, 0, 2560 }, .{ 1, 17, 9, 2560 }, .{ 1, 17, 4, 64 }, .{ 1, 17, 4, 4097 }, .{ 1, 17, 4, 129 } }) |shape| {
+    const half_max: c_int = @divTrunc(hp.max_seq, 2);
+    try testing.expect(hp.eligible(2, half_max, 4, 128, inject, .bfloat16));
+    try testing.expect(!hp.eligible(2, half_max + 1, 4, 128, inject, .bfloat16));
+    try testing.expect(hp.eligible(1, hp.max_seq, 4, 2560, inject, .bfloat16));
+    for ([_][4]u32{ .{ 0, 17, 4, 2560 }, .{ 3, 17, 4, 2560 }, .{ 1, 16, 4, 2560 }, .{ 1, @intCast(hp.max_seq + 1), 4, 2560 }, .{ 1, 17, 0, 2560 }, .{ 1, 17, 9, 2560 }, .{ 1, 17, 4, 64 }, .{ 1, 17, 4, 4097 }, .{ 1, 17, 4, 129 } }) |shape| {
         try testing.expect(!hp.eligible(@intCast(shape[0]), @intCast(shape[1]), shape[2], shape[3], inject, .bfloat16));
     }
-    try testing.expectEqual(@as(usize, @intCast(hp.max_seq)), prefill_plan.nextChunkEnd(0, 8703, 8192, false, 0, 0, true));
+    try testing.expectEqual(@as(usize, @intCast(hp.max_seq)), prefill_plan.nextChunkEnd(0, @intCast(hp.max_seq), settings_resolve.max_chunk_rung, false, 0, 0, true));
 }

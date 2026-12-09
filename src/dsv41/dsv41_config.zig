@@ -437,7 +437,9 @@ pub const interleave_chunk: u32 = 2048;
 /// request's widest rung.
 pub const warm_width: u32 = 2048;
 /// Static-bill chunk bounds for DeepSeek-V4.1 (`arch_config.Facts`).
-pub const widest_chunk: u32 = 8192;
+pub const widest_chunk: u32 = 16384;
+/// Default wide rung for unpinned high-memory static-bill loads (`dsv41_bill.ledgerWideChunkMax`).
+pub const default_wide_chunk: u32 = 8192;
 pub const default_chunk: u32 = 2048;
 
 /// Default interior SSM checkpoint capture stride for DeepSeek-V4.1 CED prefills (`cedSplit() != null`).

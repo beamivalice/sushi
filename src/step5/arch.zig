@@ -84,6 +84,7 @@ pub const config_facts: arch_config.Facts = .{
     .skips_mtp_weights_when_off = true,
     .exclusive_decode_of = joinsNoRows,
     .state_beside_kv = true,
+    .scores_picked_keys = true,
     .fills_slabs_in_place = true,
     .ssd_first_capable = true,
 };
@@ -237,7 +238,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "moe inter", c.moe_intermediate_size },
         .{ "dense inter", c.intermediate_size },
         .{ "expert layout", @backingInt(config.expert_layout) },
-        .{ "tile order", @intFromEnum(config.expert_tile_order) },
+        .{ "tile order", @backingInt(config.expert_tile_order) },
         .{ "streamed", @intFromBool(config.expert_streaming) },
         .{ "expert resident", @intFromBool(config.expert_resident) },
         .{ "drop expert", config.drop_expert },
@@ -247,8 +248,8 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "expert quant rate", config.expert_quant_rate.n },
         .{ "expert quant rates lo", @truncate(exp_rates) },
         .{ "expert quant rates hi", @truncate(exp_rates >> 64) },
-        .{ "expert quant codebook", @intFromEnum(config.expert_quant_codebook) },
-        .{ "expert quant window", @intFromEnum(config.expert_quant_window) },
+        .{ "expert quant codebook", @backingInt(config.expert_quant_codebook) },
+        .{ "expert quant window", @backingInt(config.expert_quant_window) },
         .{ "expert quant table", if (config.expert_quant_table) |t| @as(u64, t) + 1 else 0 },
         .{ "ssd prefetch", @intFromBool(config.ssdPrefetchPct() > 0) },
         .{ "vision layers", if (c.vision_config) |v| v.layers else 0 },
@@ -262,7 +263,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     }) |f| d.addInt(f[0], f[1]);
     const n_total: usize = @min(c.num_hidden_layers + c.num_nextn_predict_layers, config_file.max_layers);
     for (0..n_total) |l| {
-        d.addInt("layer type", @intFromEnum(c.layer_types[l]));
+        d.addInt("layer type", @backingInt(c.layer_types[l]));
         d.addInt("partial rotary", @as(u64, @bitCast(c.partial_rotary_factors[l])));
         d.addInt("swiglu limit", @as(u32, @bitCast(c.swiglu_limits[l])));
         d.addInt("swiglu limit shared", @as(u32, @bitCast(c.swiglu_limits_shared[l])));
@@ -292,7 +293,7 @@ pub fn archWarmMarkerFor(
     var d: manifest.Digest = .{};
     d.add("scope", &scope);
     d.addInt("joined", joined);
-    d.addInt("kv scheme", @intFromEnum(kv.scheme));
+    d.addInt("kv scheme", @backingInt(kv.scheme));
     d.addInt("kv bits", kv.bits);
     d.addInt("kv group", kv.group_size);
     d.addInt("mtp", @intFromBool(drafterOn(config)));
@@ -302,8 +303,8 @@ pub fn archWarmMarkerFor(
     d.addInt("expert quant rate", config.expert_quant_rate.n);
     d.addInt("expert quant rates lo", @truncate(exp_rates));
     d.addInt("expert quant rates hi", @truncate(exp_rates >> 64));
-    d.addInt("expert quant codebook", @intFromEnum(config.expert_quant_codebook));
-    d.addInt("expert quant window", @intFromEnum(config.expert_quant_window));
+    d.addInt("expert quant codebook", @backingInt(config.expert_quant_codebook));
+    d.addInt("expert quant window", @backingInt(config.expert_quant_window));
     d.addInt("expert quant table", if (config.expert_quant_table) |t| @as(u64, t) + 1 else 0);
     d.addInt("expert resident", @intFromBool(if (engine) |e| e.plan.resident else config.expert_resident));
     d.addInt("drop expert", if (engine) |e| e.geometry.drop_n else config.drop_expert);

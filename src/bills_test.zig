@@ -132,7 +132,7 @@ test "oneSessionEntryBytes: a ringed session is billed with its ring and every c
     const ring = cfg.swaRingBytes() + prefix_cache_mod.RING_CHECKPOINT_MAX * cfg.swaRingCheckpointBytes();
     try t.expect(ring > 0);
     const entry = bills_mlx.oneSessionEntryBytes(&cfg, 8, ctx, 2048);
-    try t.expectEqual(bills_policy.sessionBytesPerToken(&cfg, 8) * (ctx + bills_policy.PREFILL_CHUNK_LADDER[0]) + bills_policy.kvBytesPerTokenAtBits(ring, 8), entry);
+    try t.expectEqual(bills_policy.sessionBytesPerToken(&cfg, 8) * (ctx + settings_resolve.chunk_rung_top) + bills_policy.kvBytesPerTokenAtBits(ring, 8), entry);
     // Past the 2 GB default at kv8: the sessions that cold-prefilled every turn.
     try t.expect(entry > launch_state.PREFIX_CACHE_MEM_DEFAULT);
 }
@@ -2374,6 +2374,8 @@ test "bill pin: rungWidth" {
         4096, 4096, 512,
         8192, 4096, 512,
         4096, 4096, 512,
+        8192, 4096, 512,
+        4096, 4096, 512,
         4096, 4096, 512,
         2048, 4096, 512,
         2048, 4096, 512,
@@ -2387,10 +2389,14 @@ test "bill pin: rungWidth" {
         2048, 2048, 512,
         2048, 2048, 512,
         2048, 2048, 512,
+        2048, 2048, 512,
+        2048, 2048, 512,
         1024, 2048, 512,
         1024, 2048, 512,
         512,  2048, 512,
         512,  2048, 512,
+        4096, 2048, 512,
+        8192, 2048, 512,
         4096, 2048, 512,
         8192, 2048, 512,
         4096, 2048, 512,
@@ -2401,6 +2407,8 @@ test "bill pin: rungWidth" {
         1024, 2048, 512,
         512,  2048, 512,
         512,  2048, 512,
+        8192, 8192, 512,
+        8192, 8192, 512,
         8192, 8192, 512,
         8192, 8192, 512,
         4096, 8192, 512,

@@ -27,9 +27,9 @@ pub fn sourceLabel(source: Source, flag_name: []const u8) []const u8 {
 
 /// The widths a load's prefill chunk may take, widest first. Every bound of it (`--prefill-chunk-max`,
 /// `--prefill-chunk-min`, and their model-settings keys) is one of them, else it is refused by name.
-pub const static_chunk_rungs = [_]u32{ 8192, 4096, 2048, 1024, 512 };
+pub const static_chunk_rungs = [_]u32{ 16384, 8192, 4096, 2048, 1024, 512 };
 /// `static_chunk_rungs` as a refusal names them.
-pub const static_chunk_rungs_text = "512, 1024, 2048, 4096 or 8192 rows";
+pub const static_chunk_rungs_text = "512, 1024, 2048, 4096, 8192 or 16384 rows";
 
 pub fn isStaticChunkRung(rows: u64) bool {
     for (static_chunk_rungs) |r| if (rows == r) return true;

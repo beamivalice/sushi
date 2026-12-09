@@ -47,7 +47,7 @@ const sharedQwen4TestModel = @import("qwen4_fixture_test.zig").sharedQwen4TestMo
 
 test "a 40k Qwen prefill checkpoints every 8192 tokens at any chunk width the ladder takes" {
     for ([_]usize{ 8192, 4096, 2048, 512 }) |width| {
-        const stride = effectiveSsmCheckpointStride(256, @max(width, @import("../settings_resolve.zig").static_chunk_rungs[0]));
+        const stride = effectiveSsmCheckpointStride(256, @max(width, @import("../settings_resolve.zig").chunk_rung_top));
         try testing.expectEqual(@as(usize, kv_disk_cache_mod.POINT_GRID), stride);
         var buf: [128]usize = undefined;
         const ends = walkChunkEnds(&buf, 39969, &.{width}, true, stride, 0);

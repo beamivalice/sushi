@@ -9,7 +9,7 @@ pub const max_layers = 128;
 pub const max_mtp_layers: u32 = 3;
 pub const max_eos = 8;
 /// Widest prefill chunk ceiling (`--prefill-chunk-max`).
-pub const widest_chunk: u32 = 8192;
+pub const widest_chunk: u32 = 16384;
 /// Default prefill chunk when no flag or memory ceiling overrides it.
 pub const default_chunk: u32 = 4096;
 
