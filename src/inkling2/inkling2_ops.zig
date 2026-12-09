@@ -563,6 +563,44 @@ pub fn attention(
     q_pos: []const u32,
     kv_pos: []const u32,
 ) !Arr {
+    return attentionImpl(ops, layer, q, k, v, r, gate, sinks, scales, proj, q_pos, kv_pos, false);
+}
+
+/// Igual que `attention`, pero asume que `k` ya pasó por `l2Clip(..., scales.k, layer.qk_threshold,
+/// null)` y `v` ya pasó por `rms(v, .{}, layer.v_norm_eps)` (cuando `layer.v_norm_eps != null`),
+/// por lo que omite esos pasos sobre la historia completa.
+pub fn attentionPrepped(
+    ops: *Ops,
+    layer: ref_attn.Layer,
+    q: Arr,
+    k: Arr,
+    v: Arr,
+    r: Arr,
+    gate: Arr,
+    sinks: Arr,
+    scales: Scales,
+    proj: Arr,
+    q_pos: []const u32,
+    kv_pos: []const u32,
+) !Arr {
+    return attentionImpl(ops, layer, q, k, v, r, gate, sinks, scales, proj, q_pos, kv_pos, true);
+}
+
+fn attentionImpl(
+    ops: *Ops,
+    layer: ref_attn.Layer,
+    q: Arr,
+    k: Arr,
+    v: Arr,
+    r: Arr,
+    gate: Arr,
+    sinks: Arr,
+    scales: Scales,
+    proj: Arr,
+    q_pos: []const u32,
+    kv_pos: []const u32,
+    kv_prepped: bool,
+) !Arr {
     const hd: c_int = @intCast(layer.head_dim);
     const heads: c_int = @intCast(layer.heads);
     const kvh: c_int = @intCast(layer.kv_heads);
@@ -623,9 +661,14 @@ pub fn attention(
 
     // The prologue: v gets the gamma-less RMSNorm; q, k, r get their l2 clips (tau after).
     var v3 = try ops.reshape(v, &.{ nh, kvh, hd });
-    if (layer.v_norm_eps) |eps| v3 = try ops.rms(v3, .{}, eps);
+    if (!kv_prepped) {
+        if (layer.v_norm_eps) |eps| v3 = try ops.rms(v3, .{}, eps);
+    }
     const qc = try l2Clip(ops, try ops.reshape(q, &.{ nq, heads, hd }), scales.q, layer.qk_threshold, tau);
-    const kc = try l2Clip(ops, try ops.reshape(k, &.{ nh, kvh, hd }), scales.k, layer.qk_threshold, null);
+    const kc: Arr = if (kv_prepped)
+        try ops.reshape(k, &.{ nh, kvh, hd })
+    else
+        try l2Clip(ops, try ops.reshape(k, &.{ nh, kvh, hd }), scales.k, layer.qk_threshold, null);
     const rc = try l2Clip(ops, try ops.reshape(r, &.{ nq, heads, dr }), scales.r, layer.rel_threshold, tau);
 
     // The rel bias: rc @ proj, gathered per distance, zeroed outside [0, extent).
