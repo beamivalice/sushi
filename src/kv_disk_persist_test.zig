@@ -3587,12 +3587,25 @@ test "R2D-04: writeSpecSidecar failure after segment mutation or shrink preserve
         try testing.expectEqual(@as(usize, 500), loaded.base);
     }
 
-    // Case B: extend with mutated p0 (different values -> p0 overwritten), fail saving spec.safetensors.
-    // Because p0 was overwritten, stale spec.safetensors must be invalidated instead of joining mismatched p0 + old spec.
+    // Case B: fail while replacing existing p00000.safetensors in sync mode.
+    // Because sync writes replace atomically (no pre-delete), p00000 must survive intact so keepOldSpec remains loadable.
     var mcache_mut = try KVCache.init(testing.allocator, 1);
     defer mcache_mut.deinit();
     try fillCache(&mcache_mut, s, 1, 12, 8, 99.0, .float32);
     const mtp_mut: SpecCommit = .{ .entries = mcache_mut.entries, .step = 12, .config = mcache_mut.config, .base_pos = 756 };
+    tier.fs.vfs.fail_write_substr = "p00000.safetensors";
+    _ = try tier.appendCommitWithSpec(cache.entries, 640, cache.config, tokens[0..640], false, null, null, mtp_mut, s);
+    tier.fs.vfs.fail_write_substr = null;
+    try testing.expect(tier.fs.stat(p0_path) != null);
+    try testing.expectEqual(@as(usize, 1), tier.entries.items[0].spec_segs.len);
+    {
+        var loaded = tier.loadSpecSnap(0, .mtp, 1, mcache1.config) orelse return error.TestUnexpectedResult;
+        defer loaded.snap.deinit();
+        try testing.expectEqual(@as(usize, 500), loaded.base);
+    }
+
+    // Case C: extend with mutated p0 (different values -> p0 overwritten), fail saving spec.safetensors.
+    // Because p0 was overwritten, stale spec.safetensors must be invalidated instead of joining mismatched p0 + old spec.
     tier.fs.vfs.fail_write_substr = "spec.safetensors";
     _ = try tier.appendCommitWithSpec(cache.entries, 768, cache.config, tokens[0..768], false, null, null, mtp_mut, s);
     tier.fs.vfs.fail_write_substr = null;

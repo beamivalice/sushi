@@ -892,20 +892,27 @@ fn writeSegmentsImpl(
             if (leading and j < prev.own_inherited) res.inherited += 1 else leading = false;
             continue;
         }
-        if (leading and prev.donor_id != null and j < prev.donor.len and prev.donor[j].hash == hash and linkSegAt(fs, writer, root, prev.donor_id.?, prev.id, letter, j)) {
-            if (j < prev.own.len) {
-                if (mutated_existing) |m| m.* = true;
-            } else {
-                created_end = @max(created_end, @as(usize, j) + 1);
+        if (leading and prev.donor_id != null and j < prev.donor.len and prev.donor[j].hash == hash) {
+            if (linkSegAt(fs, writer, root, prev.donor_id.?, prev.id, letter, j)) {
+                if (j < prev.own.len) {
+                    if (mutated_existing) |m| m.* = true;
+                } else {
+                    created_end = @max(created_end, @as(usize, j) + 1);
+                }
+                try segs.append(allocator, prev.donor[j]);
+                res.inherited += 1;
+                continue;
             }
-            try segs.append(allocator, prev.donor[j]);
-            res.inherited += 1;
-            continue;
+            // `linkSegAt` unlinks `path` before `hardLink`; if `hardLink` failed on an existing segment,
+            // `prev.own[j]` is already gone even if the fallback write below fails.
+            if (j < prev.own.len and fs.stat(path) == null) {
+                if (mutated_existing) |m| m.* = true;
+            }
         }
         leading = false;
-        // The synchronous arm writes in place: a link must go first, or the donor's file changes.
-        if (writer == null) fs.deleteFile(path);
         path_owned = null;
+        // Both sync (`saveTensorsNow`) and async (`stageTensors`) replace the inode atomically,
+        // protecting hard-linked donors and leaving `prev.own[j]` intact if the write fails.
         const sz = try saveNamedAt(allocator, fs, stats, writer, path, part.items, &.{}, kind, s);
         if (j < prev.own.len) {
             if (mutated_existing) |m| m.* = true;
@@ -983,16 +990,19 @@ pub fn writeSpecSidecarAt(
     };
     // The file is replaced before the manifest commits; equal-shaped windows share a byte
     // size, so the load re-checks base/step from here.
-    var stamp_buf: [2][48]u8 = undefined;
-    var meta: [2]MetaPair = undefined;
-    var n_meta: usize = 0;
-    for ([_]?SpecMeta{ res.dflash, res.mtp }, [_][]const u8{ "d.pos", "m.pos" }) |sm_opt, key| {
-        const sm = sm_opt orelse continue;
-        meta[n_meta] = .{ .key = key, .value = try std.fmt.bufPrint(&stamp_buf[n_meta], "{d}:{d}", .{ sm.base, sm.step }) };
-        n_meta += 1;
-    }
-    const path = try std.fmt.allocPrint(allocator, "{s}/spec.safetensors", .{dir_abs});
-    res.bytes = saveNamedAt(allocator, fs, stats, writer, path, list.items, meta[0..n_meta], .spec, s) catch |err| {
+    const write_res: anyerror!u64 = blk: {
+        var stamp_buf: [2][48]u8 = undefined;
+        var meta: [2]MetaPair = undefined;
+        var n_meta: usize = 0;
+        for ([_]?SpecMeta{ res.dflash, res.mtp }, [_][]const u8{ "d.pos", "m.pos" }) |sm_opt, key| {
+            const sm = sm_opt orelse continue;
+            meta[n_meta] = .{ .key = key, .value = std.fmt.bufPrint(&stamp_buf[n_meta], "{d}:{d}", .{ sm.base, sm.step }) catch |err| break :blk err };
+            n_meta += 1;
+        }
+        const path = std.fmt.allocPrint(allocator, "{s}/spec.safetensors", .{dir_abs}) catch |err| break :blk err;
+        break :blk saveNamedAt(allocator, fs, stats, writer, path, list.items, meta[0..n_meta], .spec, s);
+    };
+    res.bytes = write_res catch |err| {
         if (mutated_existing) {
             invalidateSpecFiles(allocator, fs, writer, dir_abs, @max(prev.own.len, res.segs.len));
             return error.SpecSidecarInvalidated;
