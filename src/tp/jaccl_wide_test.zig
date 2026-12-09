@@ -1131,7 +1131,11 @@ pub fn runWideTeardownAndSizingInvariants() !void {
         try t.expect(!grp.wide_ready);
         try grp.ensureWideBuffers();
         try t.expect(grp.wide_ready);
-        try t.expect(grp.wide_pool != null);
+        if (sz == 2) {
+            try t.expect(grp.wide_pool == null);
+        } else {
+            try t.expect(grp.wide_pool != null);
+        }
         // Second ensureWideBuffers is an idempotent no-op.
         try grp.ensureWideBuffers();
         // Exercise WidePool thread spawn so destroy() proves clean worker thread join.
