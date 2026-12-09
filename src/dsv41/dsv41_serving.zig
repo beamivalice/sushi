@@ -56,7 +56,7 @@ fn initLoopVisitSchedule(allocator: std.mem.Allocator, config: *const ModelConfi
         const loop_dir = (dsv41_loop.resolveDir(allocator, io, model_dir, config.loop.spec.dir) catch return null) orelse return null;
         defer allocator.free(loop_dir);
         const mt = dsv41_loop.readMetaFromDir(allocator, io, loop_dir) catch return null;
-        eff_depth = config.loop.spec.effectiveDepth(mt.passes, mt.control);
+        eff_depth = mt.effectiveDepth(config.loop.spec);
         core_start = mt.core_start;
         core_end = mt.core_end;
     }

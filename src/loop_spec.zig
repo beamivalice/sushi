@@ -626,7 +626,7 @@ pub fn parseSweepArm(allocator: std.mem.Allocator, raw: []const u8) SweepParseEr
         try allocator.dupe(u8, "stock")
     else if (cd_omega == 0)
         try std.fmt.allocPrint(allocator, "loop{d}", .{depth})
-    else if (cd_ref_given or depth >= 3)
+    else if (cd_ref_given)
         try std.fmt.allocPrint(allocator, "loop{d}_w{d:.2}_{s}", .{ depth, cd_omega, @tagName(cd_ref) })
     else
         try std.fmt.allocPrint(allocator, "loop{d}_w{d:.2}", .{ depth, cd_omega });
@@ -2118,4 +2118,19 @@ test "loop_spec: parseSweepArm and loadSweepSpecs parse valid arms and refuse in
     try testing.expectError(error.BadSweepArm, loadSweepSpecs(a, io, &.{"bad:d=2:exit=0.98"}));
     try testing.expectError(error.BadSweepArm, loadSweepSpecs(a, io, &.{"../evil:d=2"}));
     try testing.expectError(error.SweepFileUnreadable, loadSweepSpecs(a, io, &.{"@/nonexistent/sweep.txt"}));
+}
+
+test "loop_spec: an explicit ref gets its own auto-label instead of colliding with the default" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // `d=3:w=0.15` and `d=3:w=0.15:ref=prev` are the same arm; only the explicit ref is labelled.
+    var list = try loadSweepSpecs(a, io, &.{"d=3:w=0.15,d=3:w=0.15:ref=prev"});
+    defer list.deinit();
+    try testing.expectEqual(@as(usize, 2), list.items.len);
+    try testing.expectEqualStrings("loop3_w0.15", list.items[0].label);
+    try testing.expectEqualStrings("loop3_w0.15_prev", list.items[1].label);
+    try testing.expectEqual(CdRef.prev, list.items[0].cd_ref);
+    try testing.expectEqual(CdRef.prev, list.items[1].cd_ref);
+    try testing.expectEqual(@as(u32, 3), list.items[0].depth);
+    try testing.expectEqual(@as(u32, 3), list.items[1].depth);
 }

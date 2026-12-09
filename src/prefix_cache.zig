@@ -719,7 +719,6 @@ pub const HotPrefixCache = struct {
     pub const TextCps = prefix_cache_commit.TextCps;
     pub const textCheckpoints = commit_ops.textCheckpoints;
     pub const cloneCheckpointsUpTo = prefix_cache_commit.cloneCheckpointsUpTo;
-    pub const keepNewestCheckpoints = commit_ops.keepNewestCheckpoints;
     pub const keepNewestCheckpointsCap = commit_ops.keepNewestCheckpointsCap;
 
 };
@@ -952,5 +951,35 @@ test "HotPrefixCache: insert path enforces ssm_checkpoint_max and keepNewestChec
         try testing.expectEqual(@as(usize, 200), kept[0].pos);
         try testing.expectEqual(@as(usize, 300), kept[1].pos);
     }
+}
+
+test "HotPrefixCache: commit insert path tracks ssm_checkpoints_cap on OOM compaction" {
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var tokens = [_]u32{ 10, 20, 30, 40, 50, 60 };
+    var cache = try trunk_mod.KVCache.init(testing.allocator, 0);
+    defer cache.deinit();
+
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const fa = failing.allocator();
+    var hc = HotPrefixCache.initWithMem(fa, 4, 0);
+    hc.arrays_on = cpu;
+    hc.ssm_checkpoint_max = 2;
+    defer hc.deinit();
+    try hc.entries.ensureTotalCapacity(fa, 1);
+
+    const cps = try fa.alloc(trunk_mod.SSMCheckpoint, 4);
+    for (cps, 0..) |*cp, i| cp.* = .{ .pos = 100 * (i + 1), .layers = &.{} };
+
+    // Allow `tokens_owned = dupe(...)` to succeed, then fail `boundCheckpointListCapAlloc`'s
+    // scratch list so `commit()` compacts `eff_cps` in place and preserves `ssm_checkpoints_cap`.
+    failing.fail_index = failing.alloc_index + 1;
+    const status = try hc.commitWithSsm(&cache, &tokens, false, cps, null, null);
+    try testing.expectEqual(CommitStatus{ .ok = tokens.len }, status);
+    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+    const e = &hc.entries.items[0];
+    try testing.expectEqual(@as(usize, 2), e.ssm_checkpoints.?.len);
+    try testing.expectEqual(@as(usize, 4), e.ssm_checkpoints_cap);
 }
 
