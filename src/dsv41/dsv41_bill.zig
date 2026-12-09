@@ -27,15 +27,6 @@ pub fn loopResidentBytes(meta_resident_bytes: u64) u64 {
     return meta_resident_bytes;
 }
 
-/// Minimum RAM headroom above the model bill required to keep DeepSeek Engram `e8m0` scale tables resident in RAM.
-pub const engram_resident_scales_min_headroom: u64 = engram.resident_scales_min_headroom;
-/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` from `1M` to `4M` rows/table.
-pub const engram_expanded_cache_min_headroom: u64 = engram.expanded_cache_min_headroom;
-/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` to `8M` rows/table (36–47 GiB headroom).
-pub const engram_large_cache_min_headroom: u64 = engram.large_cache_min_headroom;
-/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` to `16M` rows/table (256/512 GiB Macs).
-pub const engram_max_cache_min_headroom: u64 = engram.max_cache_min_headroom;
-
 /// Effective RAM headroom above DeepSeek's conservative model bill, honoring `--memory-budget-gb` overrides.
 pub fn engramHeadroomBytes(config: *const model_mod.ModelConfig) u64 {
     const total = @import("../status.zig").getTotalMemBytes();
@@ -47,25 +38,10 @@ pub fn engramHeadroomBytes(config: *const model_mod.ModelConfig) u64 {
     return engram.headroomBytesForBudget(total, budget);
 }
 
-/// Pure headroom-gated host memory plan (RowCaches + optional RAM-resident e8m0 scale tables) for DeepSeek Engram.
-pub fn engramHostPlan(e: dsv41_config.Engram, free_above_bill: u64) engram.HostPlan {
-    return engram.hostPlanForHeadroom(e, free_above_bill);
-}
-
 /// Host memory plan for DeepSeek Engram honoring `--memory-budget-gb` overrides on `config`.
 pub fn engramHostPlanForConfig(config: *const model_mod.ModelConfig) engram.HostPlan {
     const c = config.dsv41 orelse return .{};
     return engram.hostPlanForHeadroom(c.engram, engramHeadroomBytes(config));
-}
-
-/// Total host bytes billed for DeepSeek Engram (RowCaches + optional RAM-resident e8m0 scales) given `free_above_bill`.
-pub fn engramResidentBytes(e: dsv41_config.Engram, free_above_bill: u64) u64 {
-    return engramHostPlan(e, free_above_bill).totalBytes();
-}
-
-/// Total host bytes currently billed by `arch.residentExtra` for `e` on this machine.
-pub fn engramBilledBytes(e: dsv41_config.Engram) u64 {
-    return engram.cacheBytes(e);
 }
 
 /// Extra SWA window-ring bytes held by one active request slot for `(depth - 1) * core_len`

@@ -75,12 +75,6 @@ pub fn rawEarlyExitCosEnv() ?[]const u8 {
     return std.mem.span(raw);
 }
 
-/// Reads and parses `SUSHI_LOOP_EXIT_COS` from the process environment (`.off` when unset).
-pub fn readEarlyExitCosEnv() EarlyExitCosParse {
-    const raw = rawEarlyExitCosEnv() orelse return .off;
-    return parseEarlyExitCos(raw);
-}
-
 pub const EarlyExitSource = enum {
     none,
     cli,

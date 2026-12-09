@@ -2772,18 +2772,6 @@ pub const specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "pick", .ty = fix(.int32) }},
     },
     .{
-        .name = "dsv41_local_argmax",
-        .source = k.LOCAL_ARGMAX_SOURCE,
-        .inputs = &.{
-            .{ .name = "logits", .ty = fix(.float32) },
-            .{ .name = "v_off", .ty = fix(.uint32) },
-        },
-        .outputs = &.{.{ .name = "out", .ty = fix(.uint32) }},
-        .params = &.{
-            .{ .name = "TG", .kind = .ct_int, .ints = &.{512} },
-        },
-    },
-    .{
         .name = "dsv41_local_argmax_fast",
         .source = k.LOCAL_ARGMAX_FAST_SOURCE,
         .inputs = &.{
