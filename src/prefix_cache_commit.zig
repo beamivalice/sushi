@@ -1140,8 +1140,23 @@ fn buildPendingDiskRecord(
     const cap = @min(if (prompt_len == 0) text_len else prompt_len, text_len);
     if (bestCheckpointDonorIn(entries, tokens, has_tools, vision_key, media_start, media_chain, quant)) |donor| inherit: {
         const limit = @min(donor.shared, cap);
-        const inherited = (cloneCheckpointsUpTo(allocator, entries[donor.idx].ssm_checkpoints.?, limit, null) catch break :inherit) orelse break :inherit;
+        const donor_cps = entries[donor.idx].ssm_checkpoints.?;
+        // A donor's QSA pooled bank and loop extra-pass QSA KV live only on its newest checkpoint,
+        // which `cloneCheckpointsUpTo` drops whenever `limit < donor_bank.pos`. Slice the bank onto
+        // the newest inherited checkpoint unless `rec.ssm_cps` already carries a bank at `>= limit`.
+        const max_own_bank: usize = if (rec.ssm_cps) |own| blk: {
+            var best: usize = 0;
+            for (own) |*cp| if (!cp.isReleased() and checkpointHasQsaPooled(cp) and cp.pos > best) {
+                best = cp.pos;
+            };
+            break :blk best;
+        } else 0;
+        const inherited = (if (max_own_bank < limit)
+            cloneCheckpointsWithBank(allocator, donor_cps, limit, null, types.arraysStream(arrays_on))
+        else
+            cloneCheckpointsUpTo(allocator, donor_cps, limit, null)) catch break :inherit orelse break :inherit;
         rec.ssm_cps = mergeDiskCheckpoints(allocator, inherited, rec.ssm_cps) catch null;
+        if (rec.ssm_cps) |cps| keepOnlyLatestQsaHistory(cps);
     }
     if (bestRingDonorIn(entries, tokens, has_tools, vision_key, media_start, media_chain, quant, cap)) |donor| inherit: {
         const inherited = (shareRingCpsUpTo(allocator, entries[donor.idx].ring_cps.?, donor.limit, null) catch break :inherit) orelse break :inherit;

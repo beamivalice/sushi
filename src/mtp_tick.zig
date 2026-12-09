@@ -1112,7 +1112,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
         gen.mtp_batch_head = true;
         const begun = mtp_round.mtpRoundBegin(gen, slot.allocator) catch |e| {
             gen.mtp_batch_head = false;
-            slot.markError(mlx.settledErrorName(e));
+            failRows(&.{slot}, e);
             continue;
         };
         switch (begun) {
@@ -1121,7 +1121,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
                 var state = st_in;
                 defer state.deinit(slot.allocator);
                 mtp_round.mtpRoundVerify(gen, &state) catch |e| {
-                    slot.markError(mlx.settledErrorName(e));
+                    failRows(&.{slot}, e);
                     continue;
                 };
                 mtpFinishPublish(sch, slot, gen, &state);
@@ -1202,7 +1202,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
     for (0..taken) |i| {
         opens[i].chain = chains[i];
         states[vn] = mtp_round.mtpRoundContinue(gens[i], live[i].allocator, opens[i]) catch |e| {
-            live[i].markError(mlx.settledErrorName(e));
+            failRows(&.{live[i]}, e);
             continue;
         };
         vgens[vn] = gens[i];
@@ -1217,7 +1217,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
             continue;
         }
         states[vn] = mtp_round.mtpPlainRiderInit(gen) catch |e| {
-            slot.markError(mlx.settledErrorName(e));
+            failRows(&.{slot}, e);
             continue;
         };
         vgens[vn] = gen;
@@ -1260,10 +1260,10 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
     }
 }
 
-/// A group step that failed fails every row in it, by its settled error's name.
-fn failRows(rows: []const *Slot, err: anyerror) void {
-    const name = mlx.settledErrorName(err);
-    for (rows) |slot| slot.markError(name);
+/// A group step that failed fails every row in it, settles/logs any Cooler detail, and unwinds
+/// open Cooler tick state so the next tick is never poisoned.
+pub fn failRows(rows: []const *Slot, err: anyerror) void {
+    scheduler_mod.failTick(rows, err, "[mtp-group]");
 }
 
 /// Every MTP slot that reaches here is Flash-Next (`slotMtpGroupable` needs its GDN trunk) or MiMo
@@ -1354,7 +1354,7 @@ fn recordRound(table: *group_cost_mod.Table, key: group_cost_mod.GroupShape, ms:
 /// Finish one row's round and publish it; a failed finish errors the slot instead.
 fn mtpFinishPublish(sch: *Scheduler, slot: *Slot, gen: *Generator, st: *mtp_round.MtpRoundState) void {
     const r = mtp_round.mtpRoundFinish(gen, slot.allocator, st) catch |e| {
-        slot.markError(mlx.settledErrorName(e));
+        failRows(&.{slot}, e);
         return;
     };
     publishMtpResult(sch, slot, gen, r);
@@ -1362,7 +1362,7 @@ fn mtpFinishPublish(sch: *Scheduler, slot: *Slot, gen: *Generator, st: *mtp_roun
 
 fn mtpPlainRiderFinishPublish(sch: *Scheduler, slot: *Slot, gen: *Generator, st: *mtp_round.MtpRoundState) void {
     const r = mtp_round.mtpPlainRiderFinish(gen, slot.allocator, st) catch |e| {
-        slot.markError(mlx.settledErrorName(e));
+        failRows(&.{slot}, e);
         return;
     };
     publishMtpResult(sch, slot, gen, r);

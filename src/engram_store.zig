@@ -1301,22 +1301,24 @@ pub const PoolCore = struct {
         self.release();
     }
 
+    pub const SubmitStatus = enum { submitted, stopped, spawn_failed };
+
     /// Submits `node` to this core's async prefetch queue, lazily spawning `pf_thread` on first use.
-    /// Returns `false` if `pf_thread` could not be spawned (caller falls back to standalone).
-    pub fn submitPrefetch(self: *PoolCore, node: *PrefetchNode) bool {
+    /// Returns `.stopped` if this core is stopping (quarantined or shutting down) and `.spawn_failed`
+    /// if `pf_thread` could not be spawned.
+    pub fn submitPrefetch(self: *PoolCore, node: *PrefetchNode) SubmitStatus {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.pf_mu.lockUncancelable(io);
         if (self.pf_stop) {
             self.pf_mu.unlock(io);
-            node.vtable.mark_ended(node);
-            return true;
+            return .stopped;
         }
         if (self.pf_thread == null) {
             self.retain();
             self.pf_thread = std.Thread.spawn(.{}, pfWorkerMain, .{self}) catch {
                 self.pf_mu.unlock(io);
                 self.release();
-                return false;
+                return .spawn_failed;
             };
         }
         node.vtable.retain(node);
@@ -1327,7 +1329,7 @@ pub const PoolCore = struct {
         self.pf_tail = node;
         self.pf_cv.signal(io);
         self.pf_mu.unlock(io);
-        return true;
+        return .submitted;
     }
 
     /// Cancels `node` if still queued or waits up to `timeout_ns` for it to end. Returns `false` on timeout.
@@ -1593,25 +1595,40 @@ pub const ReadPool = struct {
     /// Submits `node` to the active core; returns `false` if no core/worker could be spawned.
     pub fn submitPrefetch(self: *ReadPool, node: *PrefetchNode) bool {
         const io = std.Io.Threaded.global_single_threaded.io();
-        const core: *PoolCore = blk: {
-            self.core_mu.lockUncancelable(io);
-            defer self.core_mu.unlock(io);
-            if (self.destroyed) {
-                node.vtable.mark_ended(node);
-                return true;
+        while (true) {
+            const core: *PoolCore = blk: {
+                self.core_mu.lockUncancelable(io);
+                defer self.core_mu.unlock(io);
+                if (self.destroyed) {
+                    node.vtable.mark_ended(node);
+                    return true;
+                }
+                if (self.core == null) self.core = PoolCore.create(self.gpa) catch null;
+                const c = self.core orelse return false;
+                c.retain();
+                break :blk c;
+            };
+            defer core.release();
+            if (comptime builtin.is_test) if (test_hooks.on_before_submit_prefetch) |cb| cb(self, core);
+            node.pool = self;
+            switch (core.submitPrefetch(node)) {
+                .submitted => return true,
+                .stopped => {
+                    node.pool = null;
+                    // If `core` was quarantined between releasing `core_mu` and locking `core.pf_mu`,
+                    // retry on the replacement core instead of silently dropping the prefetch job.
+                    if (core.quarantined.load(.acquire)) continue;
+                    // Non-quarantined stop (`shutdownAndJoin` or explicitly stopped core): mark ended
+                    // without touching `self` again and without spawning a standalone fallback.
+                    node.vtable.mark_ended(node);
+                    return true;
+                },
+                .spawn_failed => {
+                    node.pool = null;
+                    return false;
+                },
             }
-            if (self.core == null) self.core = PoolCore.create(self.gpa) catch null;
-            const c = self.core orelse return false;
-            c.retain();
-            break :blk c;
-        };
-        defer core.release();
-        node.pool = self;
-        if (!core.submitPrefetch(node)) {
-            node.pool = null;
-            return false;
         }
-        return true;
     }
 
     pub fn runTasksIfActive(
@@ -2137,6 +2154,7 @@ pub const TestHooks = struct {
     on_prefetch_destroyed: ?*const fn () void = null,
     on_core_destroyed: ?*const fn (was_quarantined: bool) void = null,
     on_fcntl_nocache: ?*const fn (fd: c_int, enable: bool) void = null,
+    on_before_submit_prefetch: ?*const fn (pool: *ReadPool, core: *PoolCore) void = null,
 };
 pub var test_hooks: TestHooks = .{};
 
@@ -2914,5 +2932,121 @@ test "PoolCore, PartBatch, and BatchPool isolate contended atomics and independe
         inline for (.{ "read_pool", "gpa", "caller_participates", "condvar_waits", "failed", "runs", "unique_rows", "bufs" }) |tail_field| {
             try testing.expect(line_a != @offsetOf(BatchPool, tail_field) / cl);
         }
+    }
+}
+
+test "ReadPool.submitPrefetch retries on replacement PoolCore when racing with quarantine" {
+    const testing = std.testing;
+
+    const DummyJob = struct {
+        node: PrefetchNode,
+        mu: std.Io.Mutex = .init,
+        cv: std.Io.Condition = .init,
+        refs: std.atomic.Value(u32) = .init(1),
+        ran: std.atomic.Value(u32) = .init(0),
+        ended: bool = false,
+        stopped: std.atomic.Value(bool) = .init(false),
+        ran_core: ?*PoolCore = null,
+
+        const vtable: PrefetchVTable = .{
+            .run_body = runBody,
+            .retain = retain,
+            .release = release,
+            .mark_ended = markEnded,
+            .request_stop = requestStop,
+            .is_ended = isEnded,
+        };
+
+        fn fromNode(n: *PrefetchNode) *@This() {
+            return @fieldParentPtr("node", n);
+        }
+        fn runBody(n: *PrefetchNode, core: *PoolCore) void {
+            const self = fromNode(n);
+            self.ran_core = core;
+            _ = self.ran.fetchAdd(1, .acq_rel);
+        }
+        fn retain(n: *PrefetchNode) void {
+            _ = fromNode(n).refs.fetchAdd(1, .monotonic);
+        }
+        fn release(n: *PrefetchNode) void {
+            const self = fromNode(n);
+            if (self.refs.fetchSub(1, .acq_rel) == 1) {
+                if (self.node.core) |c| {
+                    self.node.core = null;
+                    c.release();
+                }
+            }
+        }
+        fn markEnded(n: *PrefetchNode) void {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const self = fromNode(n);
+            self.mu.lockUncancelable(io);
+            self.ended = true;
+            self.cv.broadcast(io);
+            self.mu.unlock(io);
+        }
+        fn requestStop(n: *PrefetchNode) void {
+            fromNode(n).stopped.store(true, .release);
+        }
+        fn isEnded(n: *const PrefetchNode) bool {
+            const self: *const @This() = @fieldParentPtr("node", n);
+            return self.ended;
+        }
+        fn waitEnded(self: *@This()) void {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            while (!self.ended) self.cv.waitUncancelable(io, &self.mu);
+        }
+    };
+
+    const Hook = struct {
+        var fired: bool = false;
+        var quarantined_core: ?*PoolCore = null;
+        fn onBeforeSubmit(pool: *ReadPool, core: *PoolCore) void {
+            if (!fired) {
+                fired = true;
+                quarantined_core = core;
+                pool.quarantine(core);
+            }
+        }
+    };
+    Hook.fired = false;
+    Hook.quarantined_core = null;
+    const saved = test_hooks.on_before_submit_prefetch;
+    defer test_hooks.on_before_submit_prefetch = saved;
+    test_hooks.on_before_submit_prefetch = Hook.onBeforeSubmit;
+
+    var job: DummyJob = .{ .node = .{ .vtable = &DummyJob.vtable } };
+    defer DummyJob.release(&job.node);
+    const pool = try ReadPool.create(testing.allocator);
+    defer pool.destroy();
+
+    try testing.expect(pool.submitPrefetch(&job.node));
+    job.waitEnded();
+
+    // The quarantine race must retry on the fresh replacement core rather than silently
+    // marking the job ended with zero executions.
+    try testing.expect(Hook.fired);
+    try testing.expectEqual(@as(u32, 1), job.ran.load(.acquire));
+    try testing.expect(job.ran_core != null);
+    try testing.expect(job.ran_core != Hook.quarantined_core);
+    try testing.expect(job.node.core == job.ran_core);
+
+    // A non-quarantined stopped core must still mark the node ended and return `true`
+    // (never `false`, which would trigger a standalone fallback thread on a stopped pool).
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const cur = pool.core.?;
+        cur.pf_mu.lockUncancelable(io);
+        cur.pf_stop = true;
+        cur.pf_mu.unlock(io);
+        var stopped_job: DummyJob = .{ .node = .{ .vtable = &DummyJob.vtable } };
+        defer DummyJob.release(&stopped_job.node);
+        try testing.expect(pool.submitPrefetch(&stopped_job.node));
+        try testing.expect(stopped_job.ended);
+        try testing.expectEqual(@as(u32, 0), stopped_job.ran.load(.acquire));
+        try testing.expect(stopped_job.node.core == null);
+        try testing.expect(stopped_job.node.pool == null);
     }
 }

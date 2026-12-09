@@ -243,7 +243,7 @@ pub fn DecodeTickFor(comptime Deps: type) type {
                         for (mtp_buf[i..j]) |slot| {
                             const gen = &slot.legacy_gen.?;
                             Deps.detachForPlainBatch(gen, slot.allocator, true) catch |e| {
-                                slot.markError(mlx.settledErrorName(e));
+                                failTick(&.{slot}, e, "[mtp]");
                                 continue;
                             };
                             gen.mtp_group_cap = 0;
@@ -403,6 +403,7 @@ pub fn DecodeTickFor(comptime Deps: type) type {
             mlx.checkErrorDecode() catch |mlx_err| {
                 log.err("[scheduler] decode aborted: MLX failure mid-generation ({s}) — failing this request, the server keeps serving req={d}\n", .{ @errorName(mlx_err), slot.request_id });
                 slot.markError(@errorName(mlx_err));
+                if (mlx.engine.recoverTickState()) |recovered| log.warn("[engine] recovered {s} after MLX decode failure\n", .{recovered});
                 return;
             };
             if (inner_err) |e| return e;
@@ -472,6 +473,7 @@ pub fn DecodeTickFor(comptime Deps: type) type {
             mlx.checkErrorDecode() catch |mlx_err| {
                 log.err("[scheduler] batched decode aborted: MLX failure ({s}) — failing all {d} slots in the group\n", .{ @errorName(mlx_err), active.len });
                 for (active) |s| s.markError(@errorName(mlx_err));
+                if (mlx.engine.recoverTickState()) |recovered| log.warn("[engine] recovered {s} after MLX batched decode failure\n", .{recovered});
                 return null;
             };
             if (inner_err) |e| return e;
@@ -498,7 +500,7 @@ pub fn DecodeTickFor(comptime Deps: type) type {
                 if (try loopGuardTick(sch, slot, gen)) continue;
                 if (gen.pending != null) {
                     const emitted = gen.drainPipelineForBatch(slot.allocator) catch |err| {
-                        slot.markError(mlx.settledErrorName(err));
+                        failTick(&.{slot}, err, "[batched]");
                         continue;
                     };
                     var target = slot.sinkTarget();
