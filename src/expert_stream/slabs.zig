@@ -55,10 +55,6 @@ pub const SlabOperand = struct {
         return createFlatWithSlab(allocator, elems, dtype, elem_bytes, s, null);
     }
 
-    pub fn createFlatAliased(allocator: std.mem.Allocator, elems: usize, dtype: mlx.mlx_dtype, elem_bytes: u8, s: mlx.mlx_stream, backing: []align(io_mod.align_bytes) u8) !SlabOperand {
-        return createFlatWithSlab(allocator, elems, dtype, elem_bytes, s, backing);
-    }
-
     pub fn createFlatWithSlab(allocator: std.mem.Allocator, elems: usize, dtype: mlx.mlx_dtype, elem_bytes: u8, s: mlx.mlx_stream, backing: ?[]align(io_mod.align_bytes) u8) !SlabOperand {
         if (elems == 0 or elems > std.math.maxInt(c_int) or elem_bytes == 0) return error.InvalidExpertGeometry;
         const stride = elems * elem_bytes;
@@ -80,10 +76,6 @@ pub const SlabOperand = struct {
 
     pub fn createShaped(allocator: std.mem.Allocator, count: u32, inner: []const c_int, dtype: mlx.mlx_dtype, elem_bytes: u8, s: mlx.mlx_stream) !SlabOperand {
         return createShapedWithSlab(allocator, count, inner, dtype, elem_bytes, s, null);
-    }
-
-    pub fn createShapedAliased(allocator: std.mem.Allocator, count: u32, inner: []const c_int, dtype: mlx.mlx_dtype, elem_bytes: u8, s: mlx.mlx_stream, backing: []align(io_mod.align_bytes) u8) !SlabOperand {
-        return createShapedWithSlab(allocator, count, inner, dtype, elem_bytes, s, backing);
     }
 
     pub fn createShapedWithSlab(allocator: std.mem.Allocator, count: u32, inner: []const c_int, dtype: mlx.mlx_dtype, elem_bytes: u8, s: mlx.mlx_stream, backing: ?[]align(io_mod.align_bytes) u8) !SlabOperand {

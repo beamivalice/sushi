@@ -1,4 +1,4 @@
-//! Shard/safetensors store (`ExpertStore`, `SlabSpec`, `Component`) and profile-weighted per-layer allotment (`profiledAllot`).
+//! Shard/safetensors store (`ExpertStore`, `SlabSpec`, `Component`) and profile-weighted per-layer allotment (`profiledAllotForVisits`).
 //!
 //! Kept strictly acyclic under `src/expert_stream/`: never imports `expert_stream.zig`,
 //! higher `expert_stream/` leaves (`slabs`, `txn`, `prefetch`), `tensor/core.zig`, or arch modules.
@@ -270,15 +270,9 @@ pub const ExpertStore = struct {
 pub const visitWeightsFromSchedule = cache_mod.visitWeightsFromSchedule;
 pub const visitWeightedAllot = cache_mod.visitWeightedAllot;
 
-/// Each layer's cache bytes under the pack's profile, indexed by layer, or null for the uniform split: no valid profile,
-/// or a routed layer that is not rate-grouped. The layers share the uniform total, so the ledger's bill holds.
-pub fn profiledAllot(allocator: std.mem.Allocator, model_dir: []const u8, store: *const ExpertStore, geometry: Geometry, plan: plan_mod.CachePlan) !?[]u64 {
-    return profiledAllotForVisits(allocator, model_dir, store, geometry, plan, null);
-}
-
 /// Each layer's cache bytes under the pack's profile and optional `--loop` visit schedule (`visit_layers`), indexed by
 /// layer, or null for the uniform split. When `visit_layers` is null or every routed layer is visited equally (`depth <= 1`),
-/// behavior is identical to `profiledAllot`. When `--loop` visits core layers multiple times (`depth >= 2`), weights
+/// behavior is the plain per-layer allotment. When `--loop` visits core layers multiple times (`depth >= 2`), weights
 /// per-layer demand by visit count (both with and without `expert_cache_profile.json`) so core layers promote toward
 /// 100% residency within the same total cache byte budget.
 pub fn profiledAllotForVisits(

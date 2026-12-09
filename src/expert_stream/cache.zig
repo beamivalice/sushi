@@ -912,7 +912,7 @@ pub fn visitWeightsFromSchedule(out: []u32, visit_layers: ?[]const u16) bool {
 /// Splits `total` cache bytes across routed layers using per-layer visit weights (`visits[i]` = times layer `i` runs
 /// per forward; e.g. `depth` for `--loop` core layers, `1` for prelude/coda).
 ///
-/// - When all `visits` are equal (`depth <= 1`): matches `expert_plan.profileAllot` when `counts != null`,
+/// - When all `visits` are equal (`depth <= 1`): the plain hits-per-byte greedy split when `counts != null`,
 ///   or returns `false` (uniform split) when `counts == null`.
 /// - When `visits` differ (`depth >= 2`):
 ///   1. Weights marginal hits/byte by `visits[i]` when `counts != null`, or water-fills proportionally to `visits[i]`
@@ -1119,7 +1119,7 @@ test "expert_stream profile visitWeightedAllot: depth <= 1 preserves exact non-l
     // Unprofiled depth <= 1 returns false (falls back to uniform).
     try t.expect(!visitWeightedAllot(&out, null, &visits, &mean, &full, &floor, 40, 120));
 
-    // Profiled depth <= 1 matches standard profileAllot identically:
+    // Profiled depth <= 1 is the plain hits-per-byte greedy split:
     // floor = {10,10,10} starts every layer at slot 1 (10/10), so r1's next slot has hits=1 while r0 takes slots 1..4
     // (40,30,20,10) and r2 takes slots 1..7 (25 each) -> {50, 10, 80}.
     const r0 = [_]u64{ 50, 40, 30, 20, 10, 5, 1, 1, 0 };
@@ -1128,6 +1128,33 @@ test "expert_stream profile visitWeightedAllot: depth <= 1 preserves exact non-l
     const counts = [_][]const u64{ &r0, &r1, &r2 };
     try t.expect(visitWeightedAllot(&out, &counts, &visits, &mean, &full, &floor, 46, 140));
     try t.expectEqualSlices(u64, &.{ 50, 10, 80 }, &out);
+}
+
+test "expert_stream profile visitWeightedAllot: short rows are skipped and a near-maxInt budget cannot overflow" {
+    const t = std.testing;
+    const visits = [_]u32{ 1, 1, 1 };
+
+    // 0- and 1-element rows must be skipped cleanly instead of underflowing `row.len - 2`.
+    const empty_row = [_]u64{};
+    const one_row = [_]u64{100};
+    const good_row = [_]u64{ 50, 10, 1 };
+    const counts = [_][]const u64{ &empty_row, &one_row, &good_row };
+    var out = [_]u64{ 0, 0, 0 };
+    const mean = [_]u64{ 1024, 1024, 1024 };
+    const full = [_]u64{ 4096, 4096, 4096 };
+    const floor = [_]u64{ 0, 0, 0 };
+    try t.expect(visitWeightedAllot(&out, &counts, &visits, &mean, &full, &floor, 1024, 4096));
+    try t.expectEqualSlices(u64, &.{ 0, 0, 4096 }, &out);
+
+    // Near-maxInt(u64) budget must not overflow `spent + step`.
+    const visits_hi = [_]u32{1};
+    var out_hi = [_]u64{0};
+    const counts_hi = [_][]const u64{&good_row};
+    const mean_hi = [_]u64{100};
+    const full_hi = [_]u64{std.math.maxInt(u64)};
+    const floor_hi = [_]u64{std.math.maxInt(u64) - 50};
+    try t.expect(visitWeightedAllot(&out_hi, &counts_hi, &visits_hi, &mean_hi, &full_hi, &floor_hi, 100, std.math.maxInt(u64)));
+    try t.expectEqual(std.math.maxInt(u64), out_hi[0]);
 }
 
 test "expert_stream profile visitWeightedAllot: DSv4.1 Loop-3 [24..36) promotes core to full 384/384 within budget and floor" {
