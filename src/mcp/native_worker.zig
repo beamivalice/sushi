@@ -1,1482 +1,117 @@
-//! Built-in minimal 6-tool native coding agent loop (`flavor = .sushi`, Pure Zig, MLX-free).
+//! Built-in minimal 6-tool native coding agent actor loop (`flavor = .sushi`, Pure Zig, MLX-free).
 //!
 //! Runs a single dedicated worker thread per active worker talking directly to Sushi's
 //! OpenAI-compatible `/v1/chat/completions` (`"stream": true`, `"stream_options": {"include_usage": true}`,
 //! `"prompt_cache_key": worker_id`) with strictly append-only message history for maximum KV prefix-cache reuse.
 //!
-//! Tools (compact OpenAI function schemas, filterable via `SpawnRequest.tools`):
-//! - `read_file`: workspace-confined line-numbered reads (<=300 lines, <=24 KiB, allows non-secret dotfiles like `.github/`).
-//! - `edit_file`: atomic workspace-confined file creation & unique/replace-all string edits (blocks symlinks & secrets).
-//! - `bash`: `/bin/sh -c` in dedicated process group (`pgid = 0`), deadlock-free `poll()` stdout+stderr capture
-//!   with 24 KiB head+tail UTF-8-safe bounding, and full process-group kill on timeout/abort/terminate.
-//! - `grep`: confined read-only literal substring search (pure `std.Io.Dir` walk, zero subprocesses).
-//! - `board_post` / `board_read`: direct in-process `BoardHooks` calls (zero HTTP hops, zero shell quoting bugs).
+//! Modular layout:
+//! - `worker_types.zig`: shared enums, telemetry, turn-budget policy, history & spawn config.
+//! - `worker_tools.zig`: project-agnostic confined file/bash tools, RO/RW policy gate, schemas & uniform clipping.
+//! - `sse_client.zig`: SSE turn streaming, incremental tool-call accumulator, and runaway-thinking watchdog.
+//! - `native_worker.zig` (this file): thin worker lifecycle, mailbox/steer/follow-up, board cursor, and actor loop.
 const std = @import("std");
-const builtin = @import("builtin");
 pub const posix = std.posix;
 const json_text = @import("../text/json_text.zig");
-const workspace_fs = @import("../workspace_fs.zig");
 const mcp_http = @import("http_client.zig");
+const sse_client = @import("sse_client.zig");
 const worker_log = @import("worker_log.zig");
-
-pub const MAX_RECENT_EVENTS: usize = 64;
-pub const MAX_EVENT_FIELD_BYTES: usize = 160;
-pub const MAX_ASSISTANT_TEXT_BYTES: usize = 128 * 1024;
-
-/// Default per-burst turn budget (`agent_spawn` `max_turns` default).
-pub const MAX_TURNS_PER_BURST: u64 = 96;
-/// Hard upper bound accepted for `agent_spawn` `max_turns`.
-pub const MAX_TURNS_LIMIT: u64 = 256;
-/// Hard upper bound accepted for live non-interrupting turn-budget top-ups / `setMaxTurns`.
-pub const MAX_TURNS_TOPUP_LIMIT: u64 = 512;
-/// Smallest accepted `max_turns` (a burst always gets at least one turn).
-pub const MIN_TURNS_PER_BURST: u64 = 1;
-/// Fraction of the burst budget after which a one-shot soft wrap-up nudge is injected.
-pub const TURNS_NUDGE_NUM: u64 = 4;
-pub const TURNS_NUDGE_DEN: u64 = 5;
-/// Extra turns granted to a steered worker (bounded, so steers cannot loop forever).
-pub const STEER_TURN_EXTENSION: u64 = 8;
-/// Runaway-thinking watchdog: single-turn thinking budget (chars).
-pub const MAX_THINKING_CHARS_PER_TURN: usize = 24 * 1024;
-/// Runaway-thinking watchdog: tail window (bytes) & consecutive repeat threshold.
-pub const THINKING_LOOP_MIN_WINDOW: usize = 24;
-pub const THINKING_LOOP_MAX_WINDOW: usize = 64;
-pub const THINKING_LOOP_REPEATS: usize = 6;
-/// Max automatic watchdog recoveries per burst before settling cleanly.
-pub const MAX_WATCHDOG_RECOVERIES: u8 = 2;
-/// One-shot recovery prompt injected after a thinking-loop cancellation.
-pub const WATCHDOG_RECOVERY_MSG: []const u8 = "[watchdog] Thinking loop/limit reached; stop enumerating and emit your concrete tool call or concise summary now.";
-
-/// Turn number (1-based, within the burst) at which the one-shot soft wrap-up nudge fires,
-/// or `null` when `max_turns` is too small to be useful (`< 5`).
-pub fn nudgeTurnFor(max_turns: u64) ?u64 {
-    if (max_turns < 5) return null;
-    const at = (max_turns * TURNS_NUDGE_NUM) / TURNS_NUDGE_DEN;
-    return @max(@as(u64, 1), @min(at, max_turns));
-}
-
-/// Returns true when an already-nudged burst has newly extended runway before the ~80%
-/// threshold of `turn_budget`, so `nudged` should reset for a fresh wrap-up notice.
-pub fn shouldResetNudge(burst_turns: u64, turn_budget: u64) bool {
-    const at = nudgeTurnFor(turn_budget) orelse return false;
-    return burst_turns < at;
-}
-
-pub const TurnBudgetUpdate = struct {
-    delta: ?u64 = null,
-    max_turns: ?u64 = null,
-    resume_if_idle: bool = false,
-};
-
-pub const TurnBudgetResult = struct {
-    state: WorkerState,
-    burst_turns: u64,
-    turn_budget: u64,
-    max_turns: u64,
-    turns: u64,
-    resumed: bool,
-};
-
-/// Validates `TurnBudgetUpdate`: requires exactly one of `delta` or `max_turns`, each in
-/// `MIN_TURNS_PER_BURST..=MAX_TURNS_TOPUP_LIMIT` (`1..=512`).
-pub fn validateTurnBudgetUpdate(opts: TurnBudgetUpdate) error{InvalidTurnBudget}!void {
-    const has_delta = opts.delta != null;
-    const has_max = opts.max_turns != null;
-    if (has_delta == has_max) return error.InvalidTurnBudget;
-    if (opts.delta) |d| {
-        if (d < MIN_TURNS_PER_BURST or d > MAX_TURNS_TOPUP_LIMIT) return error.InvalidTurnBudget;
-    }
-    if (opts.max_turns) |mt| {
-        if (mt < MIN_TURNS_PER_BURST or mt > MAX_TURNS_TOPUP_LIMIT) return error.InvalidTurnBudget;
-    }
-}
-
-/// Bounded turn-budget extension granted to a steered worker: steers can never reset the
-/// burst budget, so a steered worker cannot loop past `max_turns + STEER_TURN_EXTENSION`.
-pub fn extendTurnBudget(budget: u64, max_turns: u64) u64 {
-    return @min(budget + STEER_TURN_EXTENSION, max_turns + STEER_TURN_EXTENSION);
-}
-
-/// Detects a repetitive tail loop in a rolling thinking buffer: a `THINKING_LOOP_MIN_WINDOW..THINKING_LOOP_MAX_WINDOW`
-/// byte window that repeats `THINKING_LOOP_REPEATS` times consecutively at the tail.
-/// Returns the window length that looped, or `null` for normal prose.
-pub fn detectThinkingLoop(tail: []const u8) ?usize {
-    var win: usize = THINKING_LOOP_MIN_WINDOW;
-    while (win <= THINKING_LOOP_MAX_WINDOW) : (win += 1) {
-        const need = win * THINKING_LOOP_REPEATS;
-        if (tail.len < need) break;
-        const start = tail.len - need;
-        const pat = tail[start .. start + win];
-        var all_same = true;
-        var i: usize = 1;
-        while (i < THINKING_LOOP_REPEATS) : (i += 1) {
-            const seg = tail[start + i * win .. start + (i + 1) * win];
-            if (!std.mem.eql(u8, seg, pat)) {
-                all_same = false;
-                break;
-            }
-        }
-        if (all_same) return win;
-    }
-    return null;
-}
-
-/// Detects an incrementing-counter enumeration loop (`m=856, m=857, m=858, ...`) in the thinking tail:
-/// `THINKING_LOOP_REPEATS` consecutive standalone `m=<int>` tokens whose values increase by exactly 1.
-pub fn detectCountingLoop(tail: []const u8) bool {
-    var vals: [THINKING_LOOP_REPEATS]u64 = @splat(0);
-    var n: usize = 0;
-    var pos: usize = tail.len;
-    while (pos > 0 and n < vals.len) {
-        const idx = std.mem.lastIndexOf(u8, tail[0..pos], "m=") orelse break;
-        const boundary_ok = (idx == 0) or (!std.ascii.isAlphanumeric(tail[idx - 1]) and tail[idx - 1] != '_');
-        if (boundary_ok) {
-            const digits_start = idx + "m=".len;
-            var end = digits_start;
-            while (end < tail.len and std.ascii.isDigit(tail[end])) : (end += 1) {}
-            if (end > digits_start) {
-                const parsed = std.fmt.parseInt(u64, tail[digits_start..end], 10) catch break;
-                vals[n] = parsed;
-                n += 1;
-            }
-        }
-        pos = idx;
-    }
-    if (n < THINKING_LOOP_REPEATS) return false;
-    // `vals` is newest-first: each newer value must be exactly one greater than the older one.
-    var i: usize = 0;
-    while (i + 1 < THINKING_LOOP_REPEATS) : (i += 1) {
-        if (vals[i + 1] == std.math.maxInt(u64) or vals[i] != vals[i + 1] + 1) return false;
-    }
-    return true;
-}
-
-/// Builds the one-shot soft wrap-up notice injected at `nudgeTurnFor(max_turns)`.
-pub fn buildWrapUpNudge(allocator: std.mem.Allocator, max_turns: u64, turns_left: u64) ![]u8 {
-    return std.fmt.allocPrint(
-        allocator,
-        "[wrap-up] You have used ~80% of this burst's turn budget ({d} of {d} turns; ~{d} left). " ++
-            "Stop exploring: finish verifying what you have, then post your findings/summary on the board " ++
-            "and emit your final answer.",
-        .{ max_turns -| turns_left, max_turns, turns_left },
-    );
-}
-pub const MAX_READ_LINES: usize = 300;
-pub const MAX_READ_OUTPUT_BYTES: usize = 24 * 1024;
-pub const MAX_FILE_LOAD_BYTES: usize = 16 * 1024 * 1024;
-pub const BASH_DEFAULT_TIMEOUT_MS: u64 = 60_000;
-pub const BASH_MIN_TIMEOUT_MS: u64 = 1_000;
-pub const BASH_MAX_TIMEOUT_MS: u64 = 300_000;
-pub const BASH_HEAD_BYTES: usize = 12 * 1024;
-pub const BASH_TAIL_BYTES: usize = 12 * 1024;
-pub const MAX_TOOL_CALLS_PER_TURN: usize = 64;
-
-pub const WorkerState = enum {
-    running,
-    idle,
-    exited,
-    @"error",
-
-    pub fn name(self: WorkerState) []const u8 {
-        return switch (self) {
-            .running => "running",
-            .idle => "idle",
-            .exited => "exited",
-            .@"error" => "error",
-        };
-    }
-};
-
-pub const DeliveryMode = enum {
-    auto,
-    steer,
-    follow_up,
-    none,
-
-    pub fn parse(s: []const u8) ?DeliveryMode {
-        if (std.mem.eql(u8, s, "auto")) return .auto;
-        if (std.mem.eql(u8, s, "steer")) return .steer;
-        if (std.mem.eql(u8, s, "follow_up")) return .follow_up;
-        if (std.mem.eql(u8, s, "none")) return .none;
-        return null;
-    }
-};
-
-pub const BoardPostFn = *const fn (
-    ctx: *anyopaque,
-    allocator: std.mem.Allocator,
-    agent: []const u8,
-    text: []const u8,
-    mode: DeliveryMode,
-) anyerror![]u8;
-
-pub const BoardReadFn = *const fn (
-    ctx: *anyopaque,
-    allocator: std.mem.Allocator,
-    since: u64,
-    limit: usize,
-) anyerror![]u8;
-
-pub const UnreadInfo = struct {
-    head: u64 = 0,
-    unread_from_others: usize = 0,
-    clear_gen: u64 = 0,
-};
-
-pub const BoardUnreadFn = *const fn (
-    ctx: *anyopaque,
-    since_seq: u64,
-    self_agent: []const u8,
-) UnreadInfo;
-
-pub const BoardHooks = struct {
-    ctx: *anyopaque,
-    postFn: BoardPostFn,
-    readFn: BoardReadFn,
-    unreadInfoFn: ?BoardUnreadFn = null,
-};
-
-/// Truncates `s` to at most `max_bytes` without splitting a multi-byte UTF-8 codepoint.
-pub const truncateUtf8 = workspace_fs.truncateUtf8;
-const trimLeadingUtf8Continuation = workspace_fs.trimLeadingUtf8Continuation;
-const trimTrailingIncompleteUtf8 = workspace_fs.trimTrailingIncompleteUtf8;
-
-/// Shared worker telemetry & status state embedded by `worker_pool.Worker` (and usable standalone in tests).
-/// Lock order: `Telemetry.mu` is always a leaf lock (`WorkerPool.mu` -> `mailbox_mu` -> `Telemetry.mu`).
-pub const Telemetry = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    mu: std.Io.Mutex = .init,
-    cv: std.Io.Condition = .init,
-    state: WorkerState = .running,
-    saw_agent_end: bool = false,
-    run_had_error: bool = false,
-    aborted: bool = false,
-    exit_code: ?i32 = null,
-    turns: u64 = 0,
-    burst_turns: u64 = 0,
-    turn_budget: u64 = MAX_TURNS_PER_BURST,
-    max_turns: u64 = MAX_TURNS_PER_BURST,
-    tool_calls: u64 = 0,
-    thinking_chars: usize = 0,
-    prompt_tokens: u64 = 0,
-    completion_tokens: u64 = 0,
-    cached_tokens: u64 = 0,
-    last_event_ms: i64 = 0,
-    active_tool: ?[]u8 = null,
-    active_tool_args: ?[]u8 = null,
-    last_error: ?[]u8 = null,
-    latest_assistant_text: std.ArrayList(u8) = .empty,
-    stream_text_buf: std.ArrayList(u8) = .empty,
-    live_thinking_buf: std.ArrayList(u8) = .empty,
-    recent_events: std.ArrayList([]u8) = .empty,
-    stderr_tail: std.ArrayList(u8) = .empty,
-    log: std.atomic.Value(?*worker_log.WorkerLog) = .init(null),
-
-    pub fn getLog(self: *const Telemetry) ?*worker_log.WorkerLog {
-        return self.log.load(.acquire);
-    }
-
-    pub fn initLog(self: *Telemetry, worker_id: []const u8, worker_name: []const u8) !void {
-        if (self.log.load(.acquire) != null) return;
-        const wl = try self.allocator.create(worker_log.WorkerLog);
-        wl.* = worker_log.WorkerLog.init(self.allocator, self.io, worker_id, worker_name);
-        if (self.log.cmpxchgStrong(null, wl, .acq_rel, .acquire) != null) {
-            if (wl.logPath()) |lp| {
-                if (std.fs.path.isAbsolute(lp)) {
-                    std.Io.Dir.deleteFileAbsolute(self.io, lp) catch {};
-                } else {
-                    std.Io.Dir.cwd().deleteFile(self.io, lp) catch {};
-                }
-            }
-            wl.deinit();
-            self.allocator.destroy(wl);
-        }
-    }
-
-    pub fn appendLog(self: *Telemetry, input: worker_log.AppendInput) void {
-        if (self.log.load(.acquire)) |wl| wl.append(input);
-    }
-
-    pub fn logPath(self: *const Telemetry) ?[]const u8 {
-        return if (self.log.load(.acquire)) |wl| wl.logPath() else null;
-    }
-
-    pub fn pushEventLocked(self: *Telemetry, valid_event_json: []const u8) void {
-        const copy = self.allocator.dupe(u8, valid_event_json) catch return;
-        if (self.recent_events.items.len >= MAX_RECENT_EVENTS) {
-            self.allocator.free(self.recent_events.items[0]);
-            _ = self.recent_events.orderedRemove(0);
-        }
-        self.recent_events.append(self.allocator, copy) catch {
-            self.allocator.free(copy);
-        };
-    }
-
-    pub fn setLastErrorLocked(self: *Telemetry, msg: []const u8) void {
-        if (self.last_error) |old| self.allocator.free(old);
-        const capped = truncateUtf8(msg, 1024);
-        self.last_error = self.allocator.dupe(u8, capped) catch null;
-    }
-
-    pub fn setActiveToolWithArgsLocked(self: *Telemetry, tool_name: ?[]const u8, args_summary: ?[]const u8) void {
-        if (self.active_tool) |old| self.allocator.free(old);
-        if (self.active_tool_args) |old| self.allocator.free(old);
-        self.active_tool = if (tool_name) |tn| self.allocator.dupe(u8, truncateUtf8(tn, MAX_EVENT_FIELD_BYTES)) catch null else null;
-        self.active_tool_args = if (tool_name != null and args_summary != null and args_summary.?.len > 0)
-            self.allocator.dupe(u8, worker_log.truncateUtf8(args_summary.?, worker_log.MAX_SUMMARY_BYTES)) catch null
-        else
-            null;
-    }
-
-    pub fn setActiveToolLocked(self: *Telemetry, tool_name: ?[]const u8) void {
-        self.setActiveToolWithArgsLocked(tool_name, null);
-    }
-
-    /// Maintains a UTF-8-safe rolling tail (up to `MAX_LIVE_STREAM_BYTES = 16 KiB`) of in-progress thinking text.
-    pub fn appendLiveThinkingLocked(self: *Telemetry, chunk: []const u8) void {
-        const cap = worker_log.MAX_LIVE_STREAM_BYTES;
-        if (chunk.len == 0) return;
-        if (chunk.len >= cap) {
-            self.live_thinking_buf.clearRetainingCapacity();
-            const tail = worker_log.tailUtf8(chunk, cap);
-            self.live_thinking_buf.appendSlice(self.allocator, tail) catch {};
-            return;
-        }
-        if (self.live_thinking_buf.items.len + chunk.len > cap) {
-            const excess = self.live_thinking_buf.items.len + chunk.len - cap;
-            var keep_from = excess;
-            while (keep_from < self.live_thinking_buf.items.len and
-                (self.live_thinking_buf.items[keep_from] & 0xC0) == 0x80) : (keep_from += 1)
-            {}
-            const remaining = self.live_thinking_buf.items.len - keep_from;
-            if (remaining > 0) {
-                std.mem.copyForwards(u8, self.live_thinking_buf.items[0..remaining], self.live_thinking_buf.items[keep_from..]);
-            }
-            self.live_thinking_buf.shrinkRetainingCapacity(remaining);
-        }
-        self.live_thinking_buf.appendSlice(self.allocator, chunk) catch {};
-    }
-
-    pub fn clearLiveThinkingLocked(self: *Telemetry) void {
-        self.live_thinking_buf.clearRetainingCapacity();
-    }
-
-    pub fn thinkingPreviewLocked(self: *const Telemetry) []const u8 {
-        return worker_log.tailUtf8(self.live_thinking_buf.items, worker_log.MAX_THINKING_PREVIEW_BYTES);
-    }
-
-    pub fn liveThinkingTextLocked(self: *const Telemetry) []const u8 {
-        return worker_log.tailUtf8(self.live_thinking_buf.items, worker_log.MAX_LIVE_STREAM_BYTES);
-    }
-
-    pub fn liveAssistantTextLocked(self: *const Telemetry) []const u8 {
-        return worker_log.tailUtf8(self.stream_text_buf.items, worker_log.MAX_LIVE_STREAM_BYTES);
-    }
-
-    pub fn appendBounded(allocator: std.mem.Allocator, list: *std.ArrayList(u8), chunk: []const u8, cap: usize) void {
-        if (list.items.len >= cap) return;
-        const take = truncateUtf8(chunk, cap - list.items.len);
-        list.appendSlice(allocator, take) catch {};
-    }
-
-    pub fn deinit(self: *Telemetry) void {
-        const a = self.allocator;
-        if (self.active_tool) |t| a.free(t);
-        if (self.active_tool_args) |ta| a.free(ta);
-        if (self.last_error) |e| a.free(e);
-        self.latest_assistant_text.deinit(a);
-        self.stream_text_buf.deinit(a);
-        self.live_thinking_buf.deinit(a);
-        for (self.recent_events.items) |ev| a.free(ev);
-        self.recent_events.deinit(a);
-        self.stderr_tail.deinit(a);
-        if (self.log.swap(null, .acq_rel)) |wl| {
-            wl.deinit();
-            a.destroy(wl);
-        }
-    }
-};
-
-// ── Workspace Confinement (Coding-Aware: Allows `.github/`, Blocks Secrets & Escapes) ──
-
-pub const Confined = union(enum) {
-    ok: []u8,
-    refused: []const u8,
-};
-
-const refuse_outside = "refused: path is outside workspace cwd";
-const refuse_secret = "refused: path references a secret/credential file or directory";
-const refuse_missing = "no such file or directory";
-const refuse_symlink_write = "refused: cannot write through a symlink";
-const refuse_not_a_file = "refused: path is a directory or invalid file name";
-
-fn mapCodingConfined(c: workspace_fs.Confined) Confined {
-    return switch (c) {
-        .ok => |p| .{ .ok = p },
-        .refused => |r| .{ .refused = switch (r) {
-            .outside, .hidden => refuse_outside,
-            .secret => refuse_secret,
-            .missing, .missing_parent => refuse_missing,
-            .symlink_write => refuse_symlink_write,
-            .not_a_file => refuse_not_a_file,
-        } },
-    };
-}
-
-/// Resolves an existing file/directory path confined strictly inside `root` (a realpath).
-/// Blocks `..`, outside escapes, symlinks resolving outside `root`, and `workspace_fs.isSecretName`
-/// components while allowing non-secret repo dotfiles such as `.github/` and `.gitignore`.
-pub fn confineCodingPath(allocator: std.mem.Allocator, io: std.Io, root: []const u8, user_path: []const u8) !Confined {
-    return mapCodingConfined(try workspace_fs.confinePath(allocator, io, root, user_path, workspace_fs.coding_policy));
-}
-
-/// Resolves a write target confined strictly inside `root` (a realpath).
-/// Rejects outside paths, `..`, secret names, directories, and BOTH existing and dangling symlinks.
-/// Permits brand-new files (including inside new non-secret subdirectories under `root`).
-pub fn confineCodingWriteTarget(allocator: std.mem.Allocator, io: std.Io, root: []const u8, user_path: []const u8) !Confined {
-    return mapCodingConfined(try workspace_fs.confineWriteTarget(allocator, io, root, user_path, workspace_fs.coding_policy));
-}
-
-// ── Tool Allowlist & Compact OpenAI Schemas ─────────────────────────────
-
-pub const ToolAllowlist = struct {
-    read_file: bool = true,
-    edit_file: bool = true,
-    bash: bool = true,
-    grep: bool = true,
-    board_post: bool = true,
-    board_read: bool = true,
-
-    pub fn parse(tools_opt: ?[]const u8, has_board: bool) ToolAllowlist {
-        const raw = if (tools_opt) |s| std.mem.trim(u8, s, " \t\r\n") else "";
-        if (raw.len == 0) {
-            return .{
-                .read_file = true,
-                .edit_file = true,
-                .bash = true,
-                .grep = true,
-                .board_post = has_board,
-                .board_read = has_board,
-            };
-        }
-        var out: ToolAllowlist = .{
-            .read_file = false,
-            .edit_file = false,
-            .bash = false,
-            .grep = false,
-            .board_post = false,
-            .board_read = false,
-        };
-        var it = std.mem.splitScalar(u8, raw, ',');
-        while (it.next()) |tok| {
-            const name = std.mem.trim(u8, tok, " \t\r\n");
-            if (std.mem.eql(u8, name, "read_file") or std.mem.eql(u8, name, "read")) {
-                out.read_file = true;
-            } else if (std.mem.eql(u8, name, "edit_file") or std.mem.eql(u8, name, "edit")) {
-                out.edit_file = true;
-            } else if (std.mem.eql(u8, name, "bash")) {
-                out.bash = true;
-            } else if (std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "search")) {
-                out.grep = true;
-            } else if (std.mem.eql(u8, name, "board_post")) {
-                out.board_post = has_board;
-            } else if (std.mem.eql(u8, name, "board_read")) {
-                out.board_read = has_board;
-            }
-        }
-        return out;
-    }
-
-    pub fn isAllowed(self: ToolAllowlist, name: []const u8) bool {
-        if (std.mem.eql(u8, name, "read_file")) return self.read_file;
-        if (std.mem.eql(u8, name, "edit_file")) return self.edit_file;
-        if (std.mem.eql(u8, name, "bash")) return self.bash;
-        if (std.mem.eql(u8, name, "grep")) return self.grep;
-        if (std.mem.eql(u8, name, "board_post")) return self.board_post;
-        if (std.mem.eql(u8, name, "board_read")) return self.board_read;
-        return false;
-    }
-
-    pub fn anyEnabled(self: ToolAllowlist) bool {
-        return self.read_file or self.edit_file or self.bash or self.grep or self.board_post or self.board_read;
-    }
-};
-
-const schema_read_file =
-    \\{"type":"function","function":{"name":"read_file","description":"Read a workspace file with 1-based line numbers (<=300 lines, <=24KB per call).","parameters":{"type":"object","required":["path"],"properties":{"path":{"type":"string","description":"Path relative to cwd."},"start_line":{"type":"integer","minimum":1,"description":"First 1-based line to show."},"end_line":{"type":"integer","minimum":1,"description":"Last 1-based line to show."}}}}}
-;
-const schema_edit_file =
-    \\{"type":"function","function":{"name":"edit_file","description":"Edit an existing file by exact string replacement, or create a new file when old_string is empty.","parameters":{"type":"object","required":["path","old_string","new_string"],"properties":{"path":{"type":"string","description":"Path relative to cwd."},"old_string":{"type":"string","description":"Exact text to replace (empty to create a new file)."},"new_string":{"type":"string","description":"Replacement text (or full content for a new file)."},"replace_all":{"type":"boolean","description":"Replace every occurrence when true (default false requires unique match)."}}}}}
-;
-const schema_bash =
-    \\{"type":"function","function":{"name":"bash","description":"Run a shell command via /bin/sh -c in cwd and return exit code and bounded output.","parameters":{"type":"object","required":["command"],"properties":{"command":{"type":"string","description":"Shell command to execute."},"timeout_ms":{"type":"integer","minimum":1000,"maximum":300000,"description":"Timeout in ms (default 60000)."}}}}}
-;
-const schema_grep =
-    \\{"type":"function","function":{"name":"grep","description":"Read-only literal substring search confined to the workspace (no subprocess, no bash). Returns `<rel_path>:<line_no>: <trimmed_line>` for each match.","parameters":{"type":"object","required":["pattern"],"properties":{"pattern":{"type":"string","description":"Literal substring to search for (non-empty, <= 256 bytes)."},"path":{"type":"string","description":"Workspace-relative file or directory to search (default '.')."},"case_insensitive":{"type":"boolean","description":"Case-insensitive match (default false)."},"extension":{"type":"string","description":"Only search files with this extension, e.g. '.zig' or 'zig'."},"max_matches":{"type":"integer","minimum":1,"maximum":200,"description":"Maximum matches to return (default 50)."}}}}}
-;
-const schema_board_post =
-    \\{"type":"function","function":{"name":"board_post","description":"Post a message to the shared swarm board (use @name, @all, @only-actives (running workers only), or @only-idlers (idle workers only) to notify peers; set notify=false for silent summaries).","parameters":{"type":"object","required":["text"],"properties":{"text":{"type":"string","description":"Message text."},"delivery":{"type":"string","enum":["auto","steer","follow_up","none"],"description":"Notification mode for @mentions."},"notify":{"type":"boolean","description":"Set false to post silently without waking/steering peers."}}}}}
-;
-const schema_board_read =
-    \\{"type":"function","function":{"name":"board_read","description":"Read recent messages from the shared swarm board with seq > since.","parameters":{"type":"object","properties":{"since":{"type":"integer","minimum":0,"description":"Return messages with seq > since (default 0)."},"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum messages to return (default 20)."}}}}}
-;
-
-pub fn appendToolsJson(allocator: std.mem.Allocator, out: *std.ArrayList(u8), allow: ToolAllowlist) !void {
-    if (!allow.anyEnabled()) return;
-    try out.appendSlice(allocator, ",\"tools\":[");
-    var first = true;
-    const entries = [_]struct { enabled: bool, schema: []const u8 }{
-        .{ .enabled = allow.read_file, .schema = schema_read_file },
-        .{ .enabled = allow.edit_file, .schema = schema_edit_file },
-        .{ .enabled = allow.bash, .schema = schema_bash },
-        .{ .enabled = allow.grep, .schema = schema_grep },
-        .{ .enabled = allow.board_post, .schema = schema_board_post },
-        .{ .enabled = allow.board_read, .schema = schema_board_read },
-    };
-    for (entries) |e| {
-        if (!e.enabled) continue;
-        if (!first) try out.append(allocator, ',');
-        try out.appendSlice(allocator, e.schema);
-        first = false;
-    }
-    try out.append(allocator, ']');
-}
-
-/// Builds the compact (~200-token) default system prompt, or applies caller overrides.
-pub fn buildSystemPrompt(
-    allocator: std.mem.Allocator,
-    worker_name: []const u8,
-    cwd: []const u8,
-    allow: ToolAllowlist,
-    system_prompt_override: ?[]const u8,
-    append_system_prompt: ?[]const u8,
-) ![]u8 {
-    const has_override = system_prompt_override != null and system_prompt_override.?.len > 0;
-    const has_append = append_system_prompt != null and append_system_prompt.?.len > 0;
-    if (has_override) {
-        if (has_append) {
-            return std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ system_prompt_override.?, append_system_prompt.? });
-        }
-        return allocator.dupe(u8, system_prompt_override.?);
-    }
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    try out.print(
-        allocator,
-        "You are @{s}, a focused coding agent operating in workspace `{s}`.\n" ++
-            "Be concise, inspect code before editing, keep changes minimal, and verify your work.\n",
-        .{ worker_name, cwd },
-    );
-    if (allow.read_file and allow.bash) {
-        try out.appendSlice(
-            allocator,
-            "Reading files: prefer the `read_file` tool over bash readers (`cat`, `sed`, `head`, `tail`, `less`, `awk`) —\n" ++
-                "it returns line-numbered, size-bounded output that will not truncate in the stream.\n",
-        );
-    }
-    if (allow.grep) {
-        try out.appendSlice(
-            allocator,
-            "Searching code: prefer the `grep` tool over bash `grep`/`rg` — it is read-only, workspace-confined, and spawns no subprocess.\n",
-        );
-    }
-    if (allow.bash) {
-        try out.print(
-            allocator,
-            "Bash already runs in the workspace (`{s}`): never prefix commands with `cd {s} &&`; use paths relative to cwd.\n",
-            .{ cwd, cwd },
-        );
-    }
-    if (allow.board_post) {
-        try out.appendSlice(
-            allocator,
-            "Stay focused: pursue one concrete lead at a time, move to edits/answers early instead of long solo reading loops,\n" ++
-                "and post concrete progress on the board promptly — avoid 20+ minute rabbit holes; escalate blockers to @coordinator.\n",
-        );
-    }
-    try out.appendSlice(allocator, "Available tools:\n");
-    if (allow.read_file) try out.appendSlice(allocator, "- `read_file`: read workspace files with line numbers <=300 lines, <=24 KiB; pass a path relative to cwd.\n");
-    if (allow.edit_file) try out.appendSlice(allocator, "- `edit_file`: exact string replacement in existing files, or create new files with empty old_string.\n");
-    if (allow.bash) try out.appendSlice(allocator, "- `bash`: run shell commands in cwd (searches, git, tests, builds).\n");
-    if (allow.grep) try out.appendSlice(allocator, "- `grep`: read-only literal substring search over workspace files (`pattern` required; optional `path`, `case_insensitive`, `extension`, `max_matches`).\n");
-    if (allow.board_post) try out.appendSlice(allocator, "- `board_post`: post updates to the shared board (`delivery`: auto/steer/follow_up/none; `notify: false` records silently; `@only-actives`/`@only-idlers` reach running/idle peers only).\n");
-    if (allow.board_read) try out.appendSlice(allocator, "- `board_read`: read messages from the shared board since a sequence number.\n");
-    if (allow.board_post or allow.board_read) {
-        try out.appendSlice(
-            allocator,
-            "Team coordination (peer-first):\n" ++
-                "- Call `board_read` at startup and post a crisp 1-line plan/claim within your first 3-5 turns so peers see your scope and interfaces.\n" ++
-                "- Coordinate peer-to-peer directly: whenever your work touches a shared struct, API schema, or cross-module seam, `@mention` the owning `@peer` via `board_post` early to align contracts — do not wait for `@coordinator` to relay.\n" ++
-                "- When notified of unread board traffic (`[board] N unread...`), call `board_read` on your next turn and answer any `@peer` question touching your area.\n" ++
-                "- Share verified leads or cross-cutting risks as soon as you find them, escalate sequencing/conflict decisions to `@coordinator`, and set `notify: false` on final summaries that cite peers so you do not re-wake finished peers.\n",
-        );
-    }
-
-    if (has_append) {
-        try out.print(allocator, "\n{s}", .{append_system_prompt.?});
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-// ── Append-Only Chat History ────────────────────────────────────────────
-
-pub const ToolCall = struct {
-    id: []u8,
-    name: []u8,
-    arguments: []u8,
-
-    pub fn deinit(self: ToolCall, allocator: std.mem.Allocator) void {
-        allocator.free(self.id);
-        allocator.free(self.name);
-        allocator.free(self.arguments);
-    }
-};
-
-/// Unwinds `history` back to `target_len`, freeing every popped message (e.g., an assistant
-/// `tool_calls` turn and any partial `.tool` results after a mid-batch OOM).
-pub fn rollbackHistoryTo(allocator: std.mem.Allocator, history: *std.ArrayList(HistoryMsg), target_len: usize) void {
-    while (history.items.len > target_len) {
-        history.pop().?.deinit(allocator);
-    }
-}
-
-pub const HistoryMsg = union(enum) {
-    system: []u8,
-    user: []u8,
-    assistant: struct {
-        content: ?[]u8,
-        tool_calls: []ToolCall,
-    },
-    tool: struct {
-        tool_call_id: []u8,
-        content: []u8,
-    },
-
-    pub fn deinit(self: HistoryMsg, allocator: std.mem.Allocator) void {
-        switch (self) {
-            .system => |s| allocator.free(s),
-            .user => |s| allocator.free(s),
-            .assistant => |asst| {
-                if (asst.content) |c| allocator.free(c);
-                for (asst.tool_calls) |tc| tc.deinit(allocator);
-                allocator.free(asst.tool_calls);
-            },
-            .tool => |t| {
-                allocator.free(t.tool_call_id);
-                allocator.free(t.content);
-            },
-        }
-    }
-};
-
-/// Optional per-worker sampling overrides. Every field is `null` by default so the
-/// server/model defaults apply and no key is emitted into the chat request body.
-pub const SamplingParams = struct {
-    temperature: ?f32 = null,
-    top_p: ?f32 = null,
-    top_k: ?u32 = null,
-    min_p: ?f32 = null,
-    max_tokens: ?u32 = null,
-
-    /// True when no override is set (request body stays byte-identical to the pre-sampling shape).
-    pub fn isEmpty(self: SamplingParams) bool {
-        return self.temperature == null and self.top_p == null and self.top_k == null and
-            self.min_p == null and self.max_tokens == null;
-    }
-};
-
-/// Appends only the non-null sampling keys, so omitted fields fall back to server defaults.
-/// Rejects non-finite floats so direct Zig callers can never emit invalid JSON.
-fn appendSamplingJson(allocator: std.mem.Allocator, out: *std.ArrayList(u8), sampling: SamplingParams) !void {
-    if (sampling.temperature) |t| {
-        if (!std.math.isFinite(t)) return error.InvalidSamplingParam;
-        try out.print(allocator, ",\"temperature\":{d}", .{t});
-    }
-    if (sampling.top_p) |p| {
-        if (!std.math.isFinite(p)) return error.InvalidSamplingParam;
-        try out.print(allocator, ",\"top_p\":{d}", .{p});
-    }
-    if (sampling.top_k) |k| try out.print(allocator, ",\"top_k\":{d}", .{k});
-    if (sampling.min_p) |m| {
-        if (!std.math.isFinite(m)) return error.InvalidSamplingParam;
-        try out.print(allocator, ",\"min_p\":{d}", .{m});
-    }
-    if (sampling.max_tokens) |mt| try out.print(allocator, ",\"max_tokens\":{d}", .{mt});
-}
-
-pub fn buildChatRequestJson(
-    allocator: std.mem.Allocator,
-    model: []const u8,
-    worker_id: []const u8,
-    thinking: ?[]const u8,
-    allow: ToolAllowlist,
-    history: []const HistoryMsg,
-    sampling: SamplingParams,
-) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    try out.print(
-        allocator,
-        "{{\"model\":{f},\"stream\":true,\"stream_options\":{{\"include_usage\":true}},\"prompt_cache_key\":{f}",
-        .{ json_text.Str{ .s = model }, json_text.Str{ .s = worker_id } },
-    );
-    if (thinking) |th| if (th.len > 0) {
-        try out.print(allocator, ",\"reasoning_effort\":{f}", .{json_text.Str{ .s = th }});
-    };
-    try appendSamplingJson(allocator, &out, sampling);
-    try appendToolsJson(allocator, &out, allow);
-    try out.appendSlice(allocator, ",\"messages\":[");
-    for (history, 0..) |msg, idx| {
-        if (idx > 0) try out.append(allocator, ',');
-        switch (msg) {
-            .system => |s| try out.print(allocator, "{{\"role\":\"system\",\"content\":{f}}}", .{json_text.Str{ .s = s }}),
-            .user => |s| try out.print(allocator, "{{\"role\":\"user\",\"content\":{f}}}", .{json_text.Str{ .s = s }}),
-            .assistant => |asst| {
-                if (asst.tool_calls.len == 0) {
-                    try out.print(allocator, "{{\"role\":\"assistant\",\"content\":{f}}}", .{
-                        json_text.Str{ .s = asst.content orelse "" },
-                    });
-                } else {
-                    try out.appendSlice(allocator, "{\"role\":\"assistant\",\"content\":");
-                    if (asst.content) |c| {
-                        try out.print(allocator, "{f}", .{json_text.Str{ .s = c }});
-                    } else {
-                        try out.appendSlice(allocator, "null");
-                    }
-                    try out.appendSlice(allocator, ",\"tool_calls\":[");
-                    for (asst.tool_calls, 0..) |tc, ti| {
-                        if (ti > 0) try out.append(allocator, ',');
-                        try out.print(
-                            allocator,
-                            "{{\"id\":{f},\"type\":\"function\",\"function\":{{\"name\":{f},\"arguments\":{f}}}}}",
-                            .{
-                                json_text.Str{ .s = tc.id },
-                                json_text.Str{ .s = tc.name },
-                                json_text.Str{ .s = tc.arguments },
-                            },
-                        );
-                    }
-                    try out.appendSlice(allocator, "]}");
-                }
-            },
-            .tool => |t| {
-                try out.print(allocator, "{{\"role\":\"tool\",\"tool_call_id\":{f},\"content\":{f}}}", .{
-                    json_text.Str{ .s = t.tool_call_id },
-                    json_text.Str{ .s = t.content },
-                });
-            },
-        }
-    }
-    try out.appendSlice(allocator, "]}");
-    return out.toOwnedSlice(allocator);
-}
-
-// ── Tool Implementations ────────────────────────────────────────────────
-
-fn getOptString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const v = obj.get(key) orelse return null;
-    return if (v == .string) v.string else null;
-}
-
-const ToolExecResult = struct {
-    output: []u8,
-    is_error: bool,
-};
-
-pub const openRegularFile = workspace_fs.openRegularFile;
-pub const openRegularFileAt = workspace_fs.openRegularFileAt;
-
-pub fn execReadFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std.json.ObjectMap) !ToolExecResult {
-    const path = getOptString(args, "path") orelse {
-        return .{ .output = try allocator.dupe(u8, "error: 'path' must be a string"), .is_error = true };
-    };
-    var start_line: usize = 1;
-    if (args.get("start_line")) |sv| {
-        switch (sv) {
-            .null => {},
-            .integer => |iv| {
-                if (iv < 1) return .{ .output = try allocator.dupe(u8, "error: 'start_line' must be >= 1"), .is_error = true };
-                start_line = std.math.cast(usize, iv) orelse return .{ .output = try allocator.dupe(u8, "error: 'start_line' out of range"), .is_error = true };
-            },
-            else => return .{ .output = try allocator.dupe(u8, "error: 'start_line' must be an integer"), .is_error = true },
-        }
-    }
-    var end_line_opt: ?usize = null;
-    if (args.get("end_line")) |ev| {
-        switch (ev) {
-            .null => {},
-            .integer => |iv| {
-                if (iv < 1) return .{ .output = try allocator.dupe(u8, "error: 'end_line' must be >= 1"), .is_error = true };
-                end_line_opt = std.math.cast(usize, iv) orelse return .{ .output = try allocator.dupe(u8, "error: 'end_line' out of range"), .is_error = true };
-            },
-            else => return .{ .output = try allocator.dupe(u8, "error: 'end_line' must be an integer"), .is_error = true },
-        }
-    }
-    if (end_line_opt) |el| if (el < start_line) {
-        return .{ .output = try allocator.dupe(u8, "error: 'end_line' must be >= 'start_line'"), .is_error = true };
-    };
-
-    const abs_path = switch (try confineCodingPath(allocator, io, cwd, path)) {
-        .ok => |p| p,
-        .refused => |msg| return .{ .output = try std.fmt.allocPrint(allocator, "error: {s}", .{msg}), .is_error = true },
-    };
-    defer allocator.free(abs_path);
-
-    // Reject directories, FIFOs, and other non-regular files without ever blocking on open(2).
-    const data = workspace_fs.readRegularFileAlloc(allocator, io, abs_path, MAX_FILE_LOAD_BYTES) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.IsDir, error.NotRegularFile => return .{ .output = try allocator.dupe(u8, "error: path is not a regular file"), .is_error = true },
-        else => return .{ .output = try std.fmt.allocPrint(allocator, "error: cannot read file: {s}", .{@errorName(err)}), .is_error = true },
-    };
-    defer allocator.free(data);
-
-    const formatted = try workspace_fs.formatLineWindow(
-        allocator,
-        data,
-        start_line,
-        end_line_opt,
-        MAX_READ_LINES,
-        MAX_READ_OUTPUT_BYTES,
-    );
-    return .{ .output = formatted, .is_error = false };
-}
-
-// ── Confined Read-Only `grep` ───────────────────────────────────────────
-
-pub const GREP_MAX_PATTERN_BYTES: usize = 256;
-pub const GREP_DEFAULT_MATCHES: usize = 50;
-pub const GREP_MAX_MATCHES: usize = 200;
-pub const GREP_MAX_FILE_BYTES: usize = 1024 * 1024;
-pub const GREP_MAX_FILES: usize = 4000;
-pub const GREP_MAX_DEPTH: usize = 16;
-pub const GREP_MAX_OUTPUT_BYTES: usize = 24 * 1024;
-pub const GREP_MAX_LINE_BYTES: usize = 240;
-
-const grep_skip_dirs = [_][]const u8{ ".git", ".zig-cache", "zig-out", "node_modules", ".mlx-build" };
-
-pub fn execGrep(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std.json.ObjectMap) !ToolExecResult {
-    const pattern = getOptString(args, "pattern") orelse {
-        return .{ .output = try allocator.dupe(u8, "error: 'pattern' must be a string"), .is_error = true };
-    };
-    if (pattern.len == 0) {
-        return .{ .output = try allocator.dupe(u8, "error: 'pattern' must be non-empty"), .is_error = true };
-    }
-    if (pattern.len > GREP_MAX_PATTERN_BYTES) {
-        return .{
-            .output = try std.fmt.allocPrint(allocator, "error: 'pattern' must be <= {d} bytes", .{GREP_MAX_PATTERN_BYTES}),
-            .is_error = true,
-        };
-    }
-
-    const path = if (args.get("path")) |pv| switch (pv) {
-        .null => ".",
-        .string => |s| s,
-        else => return .{ .output = try allocator.dupe(u8, "error: 'path' must be a string"), .is_error = true },
-    } else ".";
-    var case_insensitive = false;
-    if (args.get("case_insensitive")) |cv| {
-        switch (cv) {
-            .null => {},
-            .bool => |b| case_insensitive = b,
-            else => return .{ .output = try allocator.dupe(u8, "error: 'case_insensitive' must be a boolean"), .is_error = true },
-        }
-    }
-    const extension = if (args.get("extension")) |ev| switch (ev) {
-        .null => "",
-        .string => |s| s,
-        else => return .{ .output = try allocator.dupe(u8, "error: 'extension' must be a string"), .is_error = true },
-    } else "";
-    var max_matches: usize = GREP_DEFAULT_MATCHES;
-    if (args.get("max_matches")) |mv| {
-        switch (mv) {
-            .null => {},
-            .integer => |iv| {
-                const clamped = std.math.clamp(iv, 1, @as(i64, GREP_MAX_MATCHES));
-                max_matches = std.math.cast(usize, clamped) orelse GREP_DEFAULT_MATCHES;
-            },
-            else => return .{ .output = try allocator.dupe(u8, "error: 'max_matches' must be an integer"), .is_error = true },
-        }
-    }
-
-    const real = switch (try confineCodingPath(allocator, io, cwd, path)) {
-        .ok => |p| p,
-        .refused => |msg| return .{ .output = try std.fmt.allocPrint(allocator, "error: {s}", .{msg}), .is_error = true },
-    };
-    defer allocator.free(real);
-
-    const rel_prefix = workspace_fs.withinRoot(cwd, real) orelse "";
-    const search_opts: workspace_fs.SearchOptions = .{
-        .policy = workspace_fs.coding_policy,
-        .skip_dirs = &grep_skip_dirs,
-        .extension = extension,
-        .max_matches = max_matches,
-        .max_files = GREP_MAX_FILES,
-        .max_file_bytes = GREP_MAX_FILE_BYTES,
-        .max_depth = GREP_MAX_DEPTH,
-        .max_output_bytes = GREP_MAX_OUTPUT_BYTES,
-        .max_line_bytes = GREP_MAX_LINE_BYTES,
-        .binary_sniff_bytes = 1024,
-        .trim_matched_line = true,
-    };
-    const LiteralMatcher = struct {
-        pat: []const u8,
-        icase: bool,
-
-        pub fn matches(self: @This(), line: []const u8) !bool {
-            return if (self.icase)
-                std.ascii.findIgnoreCase(line, self.pat) != null
-            else
-                std.mem.indexOf(u8, line, self.pat) != null;
-        }
-    };
-    const matcher: LiteralMatcher = .{ .pat = pattern, .icase = case_insensitive };
-
-    // Single-file search: regular files scan directly, FIFOs/devices fail immediately, dirs walk.
-    const as_file: ?std.Io.File = workspace_fs.openRegularFile(io, real) catch |err| switch (err) {
-        error.IsDir => null,
-        error.NotRegularFile => return .{ .output = try allocator.dupe(u8, "error: path is not a regular file"), .is_error = true },
-        else => return .{
-            .output = try std.fmt.allocPrint(allocator, "error: cannot open {s}: {s}", .{ path, @errorName(err) }),
-            .is_error = true,
-        },
-    };
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var matches: usize = 0;
-    var truncated = false;
-
-    if (as_file) |f| {
-        defer f.close(io);
-        if (workspace_fs.extensionMatches(extension, real)) {
-            var rbuf: [8192]u8 = undefined;
-            var fr = f.reader(io, &rbuf);
-            const data = fr.interface.allocRemaining(allocator, .limited(GREP_MAX_FILE_BYTES)) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.StreamTooLong => {
-                    out.deinit(allocator);
-                    const shown_path = if (rel_prefix.len > 0) rel_prefix else path;
-                    return .{
-                        .output = try std.fmt.allocPrint(allocator, "skipped {s}: file exceeds {d} byte grep limit", .{ shown_path, GREP_MAX_FILE_BYTES }),
-                        .is_error = false,
-                    };
-                },
-                else => return .{
-                    .output = try std.fmt.allocPrint(allocator, "error: cannot read {s}: {s}", .{ path, @errorName(err) }),
-                    .is_error = true,
-                },
-            };
-            defer allocator.free(data);
-            if (!workspace_fs.looksBinary(data, 1024)) {
-                const shown_path = if (rel_prefix.len > 0) rel_prefix else path;
-                truncated = try workspace_fs.scanLines(allocator, &out, shown_path, data, search_opts, matcher, &matches);
-            }
-        }
-    } else {
-        const res = workspace_fs.searchDir(allocator, io, real, rel_prefix, search_opts, matcher) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.NotDir => return .{ .output = try allocator.dupe(u8, "error: path is not a regular file"), .is_error = true },
-            else => return .{
-                .output = try std.fmt.allocPrint(allocator, "error: cannot open folder {s}: {s}", .{ path, @errorName(err) }),
-                .is_error = true,
-            },
-        };
-        defer allocator.free(res.output);
-        try out.appendSlice(allocator, res.output);
-        matches = res.matches;
-        truncated = res.truncated;
-    }
-
-    if (matches == 0) {
-        out.deinit(allocator);
-        return .{
-            .output = try std.fmt.allocPrint(allocator, "no matches for \"{s}\" in {s}", .{ pattern, path }),
-            .is_error = false,
-        };
-    }
-    if (truncated) {
-        try out.appendSlice(allocator, "(truncated)\n");
-    }
-    return .{ .output = try out.toOwnedSlice(allocator), .is_error = false };
-}
-
-pub fn execEditFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std.json.ObjectMap) !ToolExecResult {
-    const path = getOptString(args, "path") orelse {
-        return .{ .output = try allocator.dupe(u8, "error: 'path' must be a string"), .is_error = true };
-    };
-    const old_string = getOptString(args, "old_string") orelse {
-        return .{ .output = try allocator.dupe(u8, "error: 'old_string' must be a string"), .is_error = true };
-    };
-    const new_string = getOptString(args, "new_string") orelse {
-        return .{ .output = try allocator.dupe(u8, "error: 'new_string' must be a string"), .is_error = true };
-    };
-    var replace_all = false;
-    if (args.get("replace_all")) |rv| {
-        switch (rv) {
-            .null => {},
-            .bool => |b| replace_all = b,
-            else => return .{ .output = try allocator.dupe(u8, "error: 'replace_all' must be a boolean"), .is_error = true },
-        }
-    }
-
-    const abs_path = switch (try confineCodingWriteTarget(allocator, io, cwd, path)) {
-        .ok => |p| p,
-        .refused => |msg| return .{ .output = try std.fmt.allocPrint(allocator, "error: {s}", .{msg}), .is_error = true },
-    };
-    defer allocator.free(abs_path);
-
-    const open_res = workspace_fs.openRegularFile(io, abs_path);
-    if (old_string.len == 0) {
-        if (open_res) |f| {
-            f.close(io);
-            return .{
-                .output = try allocator.dupe(u8, "error: file already exists; pass a non-empty old_string to edit an existing file"),
-                .is_error = true,
-            };
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            error.IsDir, error.NotRegularFile => return .{
-                .output = try allocator.dupe(u8, "error: target exists but is not a regular file"),
-                .is_error = true,
-            },
-            else => return .{
-                .output = try std.fmt.allocPrint(allocator, "error: cannot inspect target file: {s}", .{@errorName(err)}),
-                .is_error = true,
-            },
-        }
-        workspace_fs.writeFileAtomic(io, abs_path, new_string, .{ .create_parents = true, .preserve_permissions = true }) catch |err| {
-            return .{
-                .output = try std.fmt.allocPrint(allocator, "error: failed to create file: {s}", .{@errorName(err)}),
-                .is_error = true,
-            };
-        };
-        return .{
-            .output = try std.fmt.allocPrint(allocator, "Created {s} ({d} bytes)", .{ path, new_string.len }),
-            .is_error = false,
-        };
-    }
-
-    var f = open_res catch |err| switch (err) {
-        error.FileNotFound => return .{
-            .output = try allocator.dupe(u8, "error: file does not exist (pass empty old_string to create a new file)"),
-            .is_error = true,
-        },
-        error.IsDir, error.NotRegularFile => return .{
-            .output = try allocator.dupe(u8, "error: path is not a regular file"),
-            .is_error = true,
-        },
-        else => return .{
-            .output = try std.fmt.allocPrint(allocator, "error: cannot open file: {s}", .{@errorName(err)}),
-            .is_error = true,
-        },
-    };
-    defer f.close(io);
-
-    var rbuf: [8192]u8 = undefined;
-    var r = f.reader(io, &rbuf);
-    const existing = r.interface.allocRemaining(allocator, .limited(MAX_FILE_LOAD_BYTES)) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return .{
-            .output = try std.fmt.allocPrint(allocator, "error: cannot read file: {s}", .{@errorName(err)}),
-            .is_error = true,
-        };
-    };
-    defer allocator.free(existing);
-
-    const edit = switch (try workspace_fs.applyTextEdit(allocator, existing, old_string, new_string, replace_all)) {
-        .not_found => return .{
-            .output = try std.fmt.allocPrint(allocator, "error: old_string not found in {s}", .{path}),
-            .is_error = true,
-        },
-        .ambiguous => |count| return .{
-            .output = try std.fmt.allocPrint(
-                allocator,
-                "error: old_string matched {d} times in {s}; add more surrounding context or set replace_all=true",
-                .{ count, path },
-            ),
-            .is_error = true,
-        },
-        .ok => |ok| ok,
-    };
-    defer allocator.free(edit.bytes);
-
-    workspace_fs.writeFileAtomic(io, abs_path, edit.bytes, .{ .create_parents = true, .preserve_permissions = true }) catch |err| {
-        return .{
-            .output = try std.fmt.allocPrint(allocator, "error: failed to write file: {s}", .{@errorName(err)}),
-            .is_error = true,
-        };
-    };
-    return .{
-        .output = try std.fmt.allocPrint(
-            allocator,
-            "Edited {s}: replaced {d} occurrence(s) ({d} -> {d} bytes)",
-            .{ path, edit.replaced, existing.len, edit.bytes.len },
-        ),
-        .is_error = false,
-    };
-}
-
-/// Bounded O(24 KiB) head+tail capture buffer for `bash` stdout+stderr.
-pub const HeadTailCapture = struct {
-    allocator: std.mem.Allocator,
-    head: std.ArrayList(u8) = .empty,
-    tail: [BASH_TAIL_BYTES]u8 = undefined,
-    total_bytes: usize = 0,
-
-    pub fn deinit(self: *HeadTailCapture) void {
-        self.head.deinit(self.allocator);
-    }
-
-    pub fn append(self: *HeadTailCapture, chunk: []const u8) void {
-        for (chunk) |b| {
-            if (self.total_bytes < BASH_HEAD_BYTES) {
-                self.head.append(self.allocator, b) catch {};
-            } else {
-                const off = self.total_bytes - BASH_HEAD_BYTES;
-                self.tail[off % BASH_TAIL_BYTES] = b;
-            }
-            self.total_bytes += 1;
-        }
-    }
-
-    pub fn formatInto(self: *const HeadTailCapture, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-        if (self.total_bytes <= BASH_HEAD_BYTES) {
-            try out.appendSlice(allocator, self.head.items);
-            return;
-        }
-        const tail_total = self.total_bytes - BASH_HEAD_BYTES;
-        if (tail_total <= BASH_TAIL_BYTES) {
-            try out.appendSlice(allocator, self.head.items);
-            try out.appendSlice(allocator, self.tail[0..tail_total]);
-            return;
-        }
-        const head_clean = trimTrailingIncompleteUtf8(truncateUtf8(self.head.items, BASH_HEAD_BYTES));
-        var tail_linear: [BASH_TAIL_BYTES]u8 = undefined;
-        const start_idx = tail_total % BASH_TAIL_BYTES;
-        const first_len = BASH_TAIL_BYTES - start_idx;
-        @memcpy(tail_linear[0..first_len], self.tail[start_idx..]);
-        @memcpy(tail_linear[first_len..], self.tail[0..start_idx]);
-        const tail_clean = trimLeadingUtf8Continuation(&tail_linear);
-        const omitted = self.total_bytes -| (head_clean.len + tail_clean.len);
-        try out.appendSlice(allocator, head_clean);
-        try out.print(allocator, "\n...[truncated {d} bytes]...\n", .{omitted});
-        try out.appendSlice(allocator, tail_clean);
-    }
-};
-
-fn decodeWaitStatus(status: c_int) i32 {
-    const ustatus: u32 = @bitCast(status);
-    if (std.c.W.IFEXITED(ustatus)) {
-        return @intCast(std.c.W.EXITSTATUS(ustatus));
-    }
-    if (std.c.W.IFSIGNALED(ustatus)) {
-        return -@as(i32, @intCast(@backingInt(std.c.W.TERMSIG(ustatus))));
-    }
-    return -1;
-}
-
-fn buildBashEnvironMap(
-    allocator: std.mem.Allocator,
-    worker_name: []const u8,
-    sushi_url: []const u8,
-    api_key_opt: ?[]const u8,
-) !std.process.Environ.Map {
-    var env_map = std.process.Environ.Map.init(allocator);
-    errdefer env_map.deinit();
-
-    var ep = std.c.environ;
-    while (ep[0]) |entry_ptr| : (ep += 1) {
-        const entry = std.mem.span(entry_ptr);
-        if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
-            if (eq > 0) try env_map.put(entry[0..eq], entry[eq + 1 ..]);
-        }
-    }
-    try env_map.put("SUSHI_AGENT_NAME", worker_name);
-    try env_map.put("SUSHI_URL", sushi_url);
-    if (api_key_opt) |k| {
-        if (k.len > 0) {
-            try env_map.put("SUSHI_API_KEY", k);
-        } else {
-            _ = env_map.swapRemove("SUSHI_API_KEY");
-        }
-    } else {
-        _ = env_map.swapRemove("SUSHI_API_KEY");
-    }
-    return env_map;
-}
-
-fn parseBoardDeliveryOptions(args: std.json.ObjectMap) error{ InvalidDeliveryMode, InvalidNotifyFlag }!DeliveryMode {
-    var mode: DeliveryMode = .auto;
-    if (args.get("delivery")) |dv| {
-        switch (dv) {
-            .null => {},
-            .string => |s| {
-                mode = DeliveryMode.parse(s) orelse return error.InvalidDeliveryMode;
-            },
-            else => return error.InvalidDeliveryMode,
-        }
-    }
-    if (args.get("notify")) |nv| {
-        switch (nv) {
-            .null => {},
-            .bool => |b| {
-                if (!b) mode = .none;
-            },
-            else => return error.InvalidNotifyFlag,
-        }
-    }
-    return mode;
-}
-
-// ── SSE Turn Accumulator ────────────────────────────────────────────────
-
-/// Materializes accumulated SSE tool-call deltas into owned `ToolCall` structs (dropping empty slots).
-/// Propagates `error.OutOfMemory` with zero leaks if ANY allocation fails so `workerMain` settles the
-/// turn with an explicit error instead of silently truncating the batch or completing as empty `.idle`.
-pub fn materializeToolCalls(
-    allocator: std.mem.Allocator,
-    pending: []const PendingToolCall,
-    turn_no: u64,
-) error{OutOfMemory}![]ToolCall {
-    var calls_list: std.ArrayList(ToolCall) = .empty;
-    errdefer {
-        for (calls_list.items) |tc| tc.deinit(allocator);
-        calls_list.deinit(allocator);
-    }
-    for (pending, 0..) |*ptc, idx| {
-        if (ptc.name.items.len == 0) continue;
-        const tc_id = if (ptc.id.items.len > 0)
-            try allocator.dupe(u8, ptc.id.items)
-        else
-            try std.fmt.allocPrint(allocator, "call_{d}_{d}", .{ turn_no, idx });
-        errdefer allocator.free(tc_id);
-        const tc_name = try allocator.dupe(u8, ptc.name.items);
-        errdefer allocator.free(tc_name);
-        const tc_args = try allocator.dupe(u8, if (ptc.arguments.items.len > 0) ptc.arguments.items else "{}");
-        errdefer allocator.free(tc_args);
-        try calls_list.append(allocator, .{ .id = tc_id, .name = tc_name, .arguments = tc_args });
-    }
-    return calls_list.toOwnedSlice(allocator);
-}
-
-pub const PendingToolCall = struct {
-    id: std.ArrayList(u8) = .empty,
-    name: std.ArrayList(u8) = .empty,
-    arguments: std.ArrayList(u8) = .empty,
-
-    pub fn deinit(self: *PendingToolCall, allocator: std.mem.Allocator) void {
-        self.id.deinit(allocator);
-        self.name.deinit(allocator);
-        self.arguments.deinit(allocator);
-    }
-};
-
-pub const SseTurnAcc = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    tel: *Telemetry,
-    turn_no: u64 = 0,
-    thinking: std.ArrayList(u8) = .empty,
-    content: std.ArrayList(u8) = .empty,
-    tool_calls: std.ArrayList(PendingToolCall) = .empty,
-    finish_reason: std.ArrayList(u8) = .empty,
-    prompt_tokens: u64 = 0,
-    completion_tokens: u64 = 0,
-    cached_tokens: u64 = 0,
-    /// Set when the runaway-thinking watchdog tripped during this turn.
-    watchdog_tripped: bool = false,
-    watchdog_reason: []const u8 = "",
-    /// Cancels the in-flight SSE turn when the watchdog trips.
-    cancel_slot: ?*mcp_http.CancelSlot = null,
-
-    pub fn deinit(self: *SseTurnAcc) void {
-        self.thinking.deinit(self.allocator);
-        self.content.deinit(self.allocator);
-        for (self.tool_calls.items) |*tc| tc.deinit(self.allocator);
-        self.tool_calls.deinit(self.allocator);
-        self.finish_reason.deinit(self.allocator);
-    }
-
-    fn flushThinking(self: *SseTurnAcc) void {
-        if (self.thinking.items.len == 0) return;
-        self.tel.mu.lockUncancelable(self.io);
-        self.tel.clearLiveThinkingLocked();
-        self.tel.mu.unlock(self.io);
-
-        const sum_owned = worker_log.makeCompactSummary(self.allocator, self.thinking.items, worker_log.MAX_SUMMARY_BYTES) catch null;
-        defer if (sum_owned) |s| self.allocator.free(s);
-        self.tel.appendLog(.{
-            .turn = self.turn_no,
-            .category = .thinking,
-            .kind = "thinking",
-            .summary = sum_owned orelse worker_log.truncateUtf8(self.thinking.items, worker_log.MAX_SUMMARY_BYTES),
-            .text = self.thinking.items,
-        });
-        self.thinking.clearRetainingCapacity();
-    }
-
-    /// Runaway-thinking watchdog: trips on an oversized single-turn thinking budget or a
-    /// repetitive tail loop, cancelling the stuck SSE turn so the worker loop can recover.
-    fn checkThinkingWatchdog(self: *SseTurnAcc) void {
-        if (self.watchdog_tripped) return;
-        const reason: ?[]const u8 = blk: {
-            if (self.thinking.items.len >= MAX_THINKING_CHARS_PER_TURN) break :blk "thinking_chars_limit";
-            const tail_len = @min(self.thinking.items.len, THINKING_LOOP_MAX_WINDOW * THINKING_LOOP_REPEATS);
-            if (tail_len == 0) break :blk null;
-            const tail = self.thinking.items[self.thinking.items.len - tail_len ..];
-            if (detectThinkingLoop(tail) != null) break :blk "thinking_tail_loop";
-            if (detectCountingLoop(tail)) break :blk "thinking_count_loop";
-            break :blk null;
-        };
-        const why = reason orelse return;
-        self.watchdog_tripped = true;
-        self.watchdog_reason = why;
-        if (self.cancel_slot) |cs| cs.cancel(self.io);
-    }
-
-    pub fn onLine(raw_ctx: *anyopaque, line: []const u8) anyerror!bool {
-        const self: *@This() = @ptrCast(@alignCast(raw_ctx));
-        if (line.len == 0 or line[0] == ':') return true;
-        if (!std.mem.startsWith(u8, line, "data:")) return true;
-        const payload = std.mem.trim(u8, line["data:".len..], " \t");
-        if (payload.len == 0) return true;
-        if (std.mem.eql(u8, payload, "[DONE]")) return false;
-
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch return true;
-        defer parsed.deinit();
-        if (parsed.value != .object) return true;
-        const root = parsed.value.object;
-
-        if (root.get("usage")) |uv| if (uv == .object) {
-            const uobj = uv.object;
-            if (uobj.get("prompt_tokens")) |pv| if (pv == .integer) {
-                if (std.math.cast(u64, pv.integer)) |n| self.prompt_tokens = n;
-            };
-            if (uobj.get("completion_tokens")) |cv| if (cv == .integer) {
-                if (std.math.cast(u64, cv.integer)) |n| self.completion_tokens = n;
-            };
-            if (uobj.get("prompt_tokens_details")) |pdv| if (pdv == .object) {
-                if (pdv.object.get("cached_tokens")) |ctv| if (ctv == .integer) {
-                    if (std.math.cast(u64, ctv.integer)) |n| self.cached_tokens = n;
-                };
-            };
-            if (self.cached_tokens == 0) {
-                if (uobj.get("cached_tokens")) |ctv| if (ctv == .integer) {
-                    if (std.math.cast(u64, ctv.integer)) |n| self.cached_tokens = n;
-                };
-            }
-        };
-
-        const choices_v = root.get("choices") orelse return true;
-        if (choices_v != .array or choices_v.array.items.len == 0) return true;
-        if (choices_v.array.items[0] != .object) return true;
-        const ch0 = choices_v.array.items[0].object;
-        if (ch0.get("finish_reason")) |frv| if (frv == .string and frv.string.len > 0) {
-            self.finish_reason.clearRetainingCapacity();
-            try self.finish_reason.appendSlice(self.allocator, frv.string);
-        };
-        const delta_v = ch0.get("delta") orelse return true;
-        if (delta_v != .object) return true;
-        const delta = delta_v.object;
-
-        const reasoning_delta: ?[]const u8 = blk: {
-            if (delta.get("reasoning_content")) |rv| if (rv == .string and rv.string.len > 0) break :blk rv.string;
-            if (delta.get("reasoning")) |rv| if (rv == .string and rv.string.len > 0) break :blk rv.string;
-            break :blk null;
-        };
-        if (reasoning_delta) |rd| {
-            Telemetry.appendBounded(self.allocator, &self.thinking, rd, worker_log.MAX_DISK_TEXT_BYTES);
-            self.tel.mu.lockUncancelable(self.io);
-            self.tel.thinking_chars += rd.len;
-            self.tel.appendLiveThinkingLocked(rd);
-            self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-            self.tel.mu.unlock(self.io);
-            self.checkThinkingWatchdog();
-            if (self.watchdog_tripped) return false;
-        }
-
-        if (delta.get("content")) |cv| if (cv == .string and cv.string.len > 0) {
-            self.flushThinking();
-            try self.content.appendSlice(self.allocator, cv.string);
-            self.tel.mu.lockUncancelable(self.io);
-            Telemetry.appendBounded(self.tel.allocator, &self.tel.stream_text_buf, cv.string, MAX_ASSISTANT_TEXT_BYTES);
-            self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-            self.tel.mu.unlock(self.io);
-        };
-
-        if (delta.get("tool_calls")) |tcv| if (tcv == .array) {
-            if (tcv.array.items.len > 0) self.flushThinking();
-            for (tcv.array.items) |item| {
-                if (item != .object) continue;
-                const iobj = item.object;
-                var idx: usize = 0;
-                if (iobj.get("index")) |iv| if (iv == .integer) {
-                    idx = std.math.cast(usize, iv.integer) orelse continue;
-                };
-                if (idx >= MAX_TOOL_CALLS_PER_TURN) continue;
-                while (self.tool_calls.items.len <= idx) {
-                    try self.tool_calls.append(self.allocator, .{});
-                }
-                const slot = &self.tool_calls.items[idx];
-                if (iobj.get("id")) |idv| if (idv == .string and idv.string.len > 0) {
-                    slot.id.clearRetainingCapacity();
-                    try slot.id.appendSlice(self.allocator, idv.string);
-                };
-                if (iobj.get("function")) |fv| if (fv == .object) {
-                    if (fv.object.get("name")) |nv| if (nv == .string and nv.string.len > 0) {
-                        // Match `id` semantics: a repeated `name` chunk replaces, never appends.
-                        slot.name.clearRetainingCapacity();
-                        try slot.name.appendSlice(self.allocator, nv.string);
-                    };
-                    if (fv.object.get("arguments")) |av| if (av == .string and av.string.len > 0) {
-                        try slot.arguments.appendSlice(self.allocator, av.string);
-                    };
-                };
-            }
-            self.tel.mu.lockUncancelable(self.io);
-            self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-            self.tel.mu.unlock(self.io);
-        };
-
-        return true;
-    }
-};
-
-// ── NativeWorker ────────────────────────────────────────────────────────
-
-pub const SpawnConfig = struct {
-    worker_id: []const u8,
-    worker_name: []const u8,
-    cwd: []const u8,
-    model: []const u8,
-    sushi_url: []const u8,
-    api_key: ?[]const u8 = null,
-    tools: ?[]const u8 = null,
-    thinking: ?[]const u8 = null,
-    system_prompt: ?[]const u8 = null,
-    append_system_prompt: ?[]const u8 = null,
-    initial_prompt: []const u8,
-    board_hooks: ?BoardHooks = null,
-    /// Optional per-worker sampling overrides (all-null = server/model defaults).
-    sampling: SamplingParams = .{},
-    max_turns: u64 = MAX_TURNS_PER_BURST,
-};
-
-const QueuedPrompt = struct {
-    text: []u8,
-    /// `null` for direct user `prompt`/`steer`/`follow_up` commands (NEVER pruned).
-    /// `?u64` when delivered verbatim from a board `@mention` at this sequence number, so
-    /// (a) `maybeInjectUnreadBoardNotice` never double-notifies for the exact same message and
-    /// (b) `pruneStaleBoardMailboxLocked` can drop it once the worker has read past `seq`.
-    board_seq: ?u64 = null,
-    /// Board `clear_gen` at the time `board_seq` was posted, so stale pre-clear mentions
-    /// never advance the post-clear cursor.
-    board_clear_gen: u64 = 0,
-};
+const worker_tools = @import("worker_tools.zig");
+const worker_types = @import("worker_types.zig");
+
+// ── Public Re-Exports (Stable Facade for worker_pool, stdio, & tests) ───
+
+pub const MAX_RECENT_EVENTS = worker_types.MAX_RECENT_EVENTS;
+pub const MAX_EVENT_FIELD_BYTES = worker_types.MAX_EVENT_FIELD_BYTES;
+pub const MAX_ASSISTANT_TEXT_BYTES = worker_types.MAX_ASSISTANT_TEXT_BYTES;
+pub const MAX_TURNS_PER_BURST = worker_types.MAX_TURNS_PER_BURST;
+pub const MAX_TURNS_LIMIT = worker_types.MAX_TURNS_LIMIT;
+pub const MAX_TURNS_TOPUP_LIMIT = worker_types.MAX_TURNS_TOPUP_LIMIT;
+pub const MIN_TURNS_PER_BURST = worker_types.MIN_TURNS_PER_BURST;
+pub const TURNS_NUDGE_NUM = worker_types.TURNS_NUDGE_NUM;
+pub const TURNS_NUDGE_DEN = worker_types.TURNS_NUDGE_DEN;
+pub const STEER_TURN_EXTENSION = worker_types.STEER_TURN_EXTENSION;
+pub const MAX_TOOL_CALLS_PER_TURN = worker_types.MAX_TOOL_CALLS_PER_TURN;
+
+pub const nudgeTurnFor = worker_types.nudgeTurnFor;
+pub const shouldResetNudge = worker_types.shouldResetNudge;
+pub const TurnBudgetUpdate = worker_types.TurnBudgetUpdate;
+pub const TurnBudgetResult = worker_types.TurnBudgetResult;
+pub const validateTurnBudgetUpdate = worker_types.validateTurnBudgetUpdate;
+pub const extendTurnBudget = worker_types.extendTurnBudget;
+pub const buildWrapUpNudge = worker_types.buildWrapUpNudge;
+
+pub const AccessMode = worker_types.AccessMode;
+pub const WorkerState = worker_types.WorkerState;
+pub const DeliveryMode = worker_types.DeliveryMode;
+pub const BoardPostFn = worker_types.BoardPostFn;
+pub const BoardReadFn = worker_types.BoardReadFn;
+pub const UnreadInfo = worker_types.UnreadInfo;
+pub const BoardUnreadFn = worker_types.BoardUnreadFn;
+pub const BoardHooks = worker_types.BoardHooks;
+pub const truncateUtf8 = worker_types.truncateUtf8;
+pub const Telemetry = worker_types.Telemetry;
+pub const ToolCall = worker_types.ToolCall;
+pub const HistoryMsg = worker_types.HistoryMsg;
+pub const rollbackHistoryTo = worker_types.rollbackHistoryTo;
+pub const SamplingParams = worker_types.SamplingParams;
+pub const ToolExecResult = worker_types.ToolExecResult;
+pub const SpawnConfig = worker_types.SpawnConfig;
+const QueuedPrompt = worker_types.QueuedPrompt;
+
+pub const MAX_THINKING_CHARS_PER_TURN = sse_client.MAX_THINKING_CHARS_PER_TURN;
+pub const THINKING_LOOP_MIN_WINDOW = sse_client.THINKING_LOOP_MIN_WINDOW;
+pub const THINKING_LOOP_MAX_WINDOW = sse_client.THINKING_LOOP_MAX_WINDOW;
+pub const THINKING_LOOP_REPEATS = sse_client.THINKING_LOOP_REPEATS;
+pub const MAX_WATCHDOG_RECOVERIES = sse_client.MAX_WATCHDOG_RECOVERIES;
+pub const WATCHDOG_RECOVERY_MSG = sse_client.WATCHDOG_RECOVERY_MSG;
+pub const detectThinkingLoop = sse_client.detectThinkingLoop;
+pub const detectCountingLoop = sse_client.detectCountingLoop;
+pub const PendingToolCall = sse_client.PendingToolCall;
+pub const materializeToolCalls = sse_client.materializeToolCalls;
+pub const SseTurnAcc = sse_client.SseTurnAcc;
+
+pub const CLIP_HEAD_BYTES = worker_tools.CLIP_HEAD_BYTES;
+pub const CLIP_TAIL_BYTES = worker_tools.CLIP_TAIL_BYTES;
+pub const MAX_TOOL_OUTPUT_BYTES = worker_tools.MAX_TOOL_OUTPUT_BYTES;
+pub const MAX_READ_LINES = worker_tools.MAX_READ_LINES;
+pub const MAX_READ_OUTPUT_BYTES = worker_tools.MAX_READ_OUTPUT_BYTES;
+pub const MAX_FILE_LOAD_BYTES = worker_tools.MAX_FILE_LOAD_BYTES;
+pub const BASH_DEFAULT_TIMEOUT_MS = worker_tools.BASH_DEFAULT_TIMEOUT_MS;
+pub const BASH_MIN_TIMEOUT_MS = worker_tools.BASH_MIN_TIMEOUT_MS;
+pub const BASH_MAX_TIMEOUT_MS = worker_tools.BASH_MAX_TIMEOUT_MS;
+pub const BASH_HEAD_BYTES = worker_tools.BASH_HEAD_BYTES;
+pub const BASH_TAIL_BYTES = worker_tools.BASH_TAIL_BYTES;
+pub const GREP_MAX_PATTERN_BYTES = worker_tools.GREP_MAX_PATTERN_BYTES;
+pub const GREP_DEFAULT_MATCHES = worker_tools.GREP_DEFAULT_MATCHES;
+pub const GREP_MAX_MATCHES = worker_tools.GREP_MAX_MATCHES;
+pub const GREP_MAX_FILE_BYTES = worker_tools.GREP_MAX_FILE_BYTES;
+pub const GREP_MAX_FILES = worker_tools.GREP_MAX_FILES;
+pub const GREP_MAX_DEPTH = worker_tools.GREP_MAX_DEPTH;
+pub const GREP_MAX_OUTPUT_BYTES = worker_tools.GREP_MAX_OUTPUT_BYTES;
+pub const GREP_MAX_LINE_BYTES = worker_tools.GREP_MAX_LINE_BYTES;
+
+pub const Confined = worker_tools.Confined;
+pub const confineCodingPath = worker_tools.confineCodingPath;
+pub const confineCodingWriteTarget = worker_tools.confineCodingWriteTarget;
+pub const openRegularFile = worker_tools.openRegularFile;
+pub const openRegularFileAt = worker_tools.openRegularFileAt;
+pub const ToolAllowlist = worker_tools.ToolAllowlist;
+pub const appendToolsJson = worker_tools.appendToolsJson;
+pub const buildSystemPrompt = worker_tools.buildSystemPrompt;
+pub const buildChatRequestJson = worker_tools.buildChatRequestJson;
+pub const HeadTailCapture = worker_tools.HeadTailCapture;
+pub const clipHeadTail = worker_tools.clipHeadTail;
+pub const clipOutputOwned = worker_tools.clipOutputOwned;
+pub const execReadFile = worker_tools.execReadFile;
+pub const execGrep = worker_tools.execGrep;
+pub const execEditFile = worker_tools.execEditFile;
+
+// ── NativeWorker Actor Loop ─────────────────────────────────────────────
 
 pub const NativeWorker = struct {
+    pub const DeliverOutcome = worker_types.DeliverOutcome;
+    pub const StateFilter = worker_types.StateFilter;
+
     allocator: std.mem.Allocator,
     io: std.Io,
     tel: *Telemetry,
@@ -1489,6 +124,7 @@ pub const NativeWorker = struct {
     api_key: ?[]u8,
     thinking: ?[]u8,
     system_prompt_text: []u8,
+    access_mode: AccessMode = .full_access,
     allow: ToolAllowlist,
     board_hooks: ?BoardHooks,
     sampling: SamplingParams = .{},
@@ -1543,7 +179,7 @@ pub const NativeWorker = struct {
             }
         }
 
-        const allow = ToolAllowlist.parse(cfg.tools, cfg.board_hooks != null);
+        const allow = ToolAllowlist.parseForAccess(cfg.tools, cfg.board_hooks != null, cfg.access_mode);
         const sys_prompt = try buildSystemPrompt(
             allocator,
             cfg.worker_name,
@@ -1588,6 +224,7 @@ pub const NativeWorker = struct {
             .api_key = api_key,
             .thinking = thinking,
             .system_prompt_text = sys_prompt,
+            .access_mode = cfg.access_mode,
             .allow = allow,
             .board_hooks = cfg.board_hooks,
             .sampling = cfg.sampling,
@@ -1612,12 +249,7 @@ pub const NativeWorker = struct {
     }
 
     /// Spawns `workerMain` and initializes the disk `.jsonl` log. Serialized with
-    /// `terminateAndJoin()` via `terminate_mu` -> `mailbox_mu` so:
-    /// - a concurrent pool shutdown or abort can never race with thread startup,
-    /// - a failed `Thread.spawn` leaves zero stray `.jsonl` files and keeps `tel.log == null`
-    ///   (no UAF risk with concurrent `status()`/`workerLog()` readers), and
-    /// - holding `mailbox_mu` across `initLog` + `"spawn"` guarantees `"spawn"` is strictly
-    ///   `seq=1` ahead of `workerMain`'s first `"turn_start"` (which locks `mailbox_mu` first).
+    /// `terminateAndJoin()` via `terminate_mu` -> `mailbox_mu`.
     pub fn launch(self: *NativeWorker, initial_prompt: []const u8) !void {
         self.terminate_mu.lockUncancelable(self.io);
         defer self.terminate_mu.unlock(self.io);
@@ -1669,45 +301,6 @@ pub const NativeWorker = struct {
             _ = std.c.kill(-pgid, sig);
             _ = std.c.kill(pgid, sig);
         }
-    }
-
-    fn waitPidGraceNoReap(self: *NativeWorker, pid: posix.pid_t, grace_ms: i64) void {
-        if (comptime builtin.os.tag.isDarwin()) {
-            const kq = std.c.kqueue();
-            if (kq >= 0) {
-                defer _ = std.c.close(kq);
-                _ = std.c.fcntl(kq, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
-                var change = [_]std.c.Kevent{.{
-                    .ident = @intCast(pid),
-                    .filter = std.c.EVFILT.PROC,
-                    .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
-                    .fflags = std.c.NOTE.EXIT,
-                    .data = 0,
-                    .udata = 0,
-                }};
-                const ts: std.c.timespec = .{
-                    .sec = @divTrunc(grace_ms, 1000),
-                    .nsec = @rem(grace_ms, 1000) * std.time.ns_per_ms,
-                };
-                var out_ev: [1]std.c.Kevent = undefined;
-                _ = std.c.kevent(kq, &change, 1, &out_ev, 1, &ts);
-                return;
-            }
-        }
-        std.Io.sleep(self.io, .fromMilliseconds(grace_ms), .awake) catch {};
-    }
-
-    /// Attempts a non-blocking reap under `proc_mu`, clearing `active_bash_pgid = 0` atomically
-    /// BEFORE unlocking so concurrent `signalActiveBash` can never signal a recycled PID.
-    fn tryReapBashChild(self: *NativeWorker, pid: posix.pid_t, wait_status: *c_int) bool {
-        self.proc_mu.lockUncancelable(self.io);
-        defer self.proc_mu.unlock(self.io);
-        const wr = std.c.waitpid(pid, wait_status, std.c.W.NOHANG);
-        if (wr == pid or (wr < 0 and posix.errno(wr) != .INTR)) {
-            if (self.active_bash_pgid == pid) self.active_bash_pgid = 0;
-            return true;
-        }
-        return false;
     }
 
     pub fn queuedSteers(self: *NativeWorker) usize {
@@ -1780,21 +373,12 @@ pub const NativeWorker = struct {
         return self.enqueueDirectCommand(message, false);
     }
 
-    /// Delivers a board mention atomically without races (`auto`/`steer` vs `follow_up`),
-    /// returning `.steered`, `.woken`, `.queued`, `.exited`, or `.skipped`.
-    pub const DeliverOutcome = enum { steered, woken, queued, exited, skipped };
-
     /// Delivers a board mention atomically and tags the queued message with its board `seq`
     /// and `clear_gen` so `maybeInjectUnreadBoardNotice` never double-notifies for a message
     /// already delivered verbatim and ignores stale pre-clear mentions after `board_clear`.
     pub fn deliverBoardMessageWithSeq(self: *NativeWorker, seq: u64, clear_gen: u64, message: []const u8, mode: DeliveryMode) !DeliverOutcome {
         return self.deliverBoardMessageWithSeqFiltered(seq, clear_gen, message, mode, .any);
     }
-
-    /// State predicate enforced atomically under `mailbox_mu -> tel.mu` during board
-    /// delivery so concurrent state transitions between pool scan and delivery never
-    /// wake an idle worker on `@only-actives` or steer a running worker on `@only-idlers`.
-    pub const StateFilter = enum { any, only_running, only_idle };
 
     /// Like `deliverBoardMessageWithSeq`, enforcing `filter` atomically under
     /// `mailbox_mu -> tel.mu` (returning `.skipped` without mutating state, queues,
@@ -1810,8 +394,6 @@ pub const NativeWorker = struct {
             defer self.mailbox_mu.unlock(self.io);
             if (self.terminating) return .exited;
 
-            // Dedup: never leave a duplicate notification for the same board `(seq, clear_gen)` behind (a retried
-            // `delivery="auto"` post must not queue/wake the worker twice).
             if (seq != 0) {
                 if (self.queuedBoardSeqLocked(seq, clear_gen)) |existing| return existing;
             }
@@ -1835,8 +417,6 @@ pub const NativeWorker = struct {
 
             if (outcome == .exited or outcome == .skipped) return outcome;
 
-            // Pre-allocate queue capacity under `mailbox_mu -> tel.mu` before mutating `tel` so an
-            // OOM can never expose a transient `.running` state or clobber `run_had_error`/`aborted`.
             const item: QueuedPrompt = .{
                 .text = msg_owned.?,
                 .board_seq = if (seq != 0) seq else null,
@@ -1979,7 +559,6 @@ pub const NativeWorker = struct {
             return error.WorkerNotRunning;
         }
         self.abort_requested = true;
-        // Drop any queued follow-ups/steers from before abort so the worker deterministically settles to `idle`.
         for (self.steer_queue.items) |m| self.allocator.free(m.text);
         self.steer_queue.clearRetainingCapacity();
         for (self.follow_up_queue.items) |m| self.allocator.free(m.text);
@@ -2068,6 +647,11 @@ pub const NativeWorker = struct {
         return self.terminating or self.abort_requested;
     }
 
+    fn isAbortedErased(raw: *anyopaque) bool {
+        const self: *NativeWorker = @ptrCast(@alignCast(raw));
+        return self.isAbortedOrTerminating();
+    }
+
     fn isTerminating(self: *NativeWorker) bool {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
@@ -2088,8 +672,6 @@ pub const NativeWorker = struct {
         return self.follow_up_queue.orderedRemove(0);
     }
 
-    /// Caller must hold `mailbox_mu`. Returns where a board-tagged item for `(seq, clear_gen)` is
-    /// already queued (`null` when absent), so a retried delivery never duplicates the notification.
     fn queuedBoardSeqLocked(self: *NativeWorker, seq: u64, clear_gen: u64) ?DeliverOutcome {
         for (self.steer_queue.items) |m| {
             if (m.board_seq) |s| if (s == seq and m.board_clear_gen == clear_gen) return .steered;
@@ -2100,11 +682,6 @@ pub const NativeWorker = struct {
         return null;
     }
 
-    /// Prunes mailbox items whose board `seq` the worker has already read (either from an older
-    /// `board_clear_gen` or `board_clear_gen == last_board_clear_gen` with `board_seq <= last_seen_board_seq`),
-    /// freeing their owned text. Caller must hold `mailbox_mu`.
-    /// Direct user commands (`board_seq == null`) and post-clear items from newer generations are NEVER pruned.
-    /// Returns the number of pruned items.
     fn pruneStaleBoardMailboxLocked(self: *NativeWorker) usize {
         const seen = self.last_seen_board_seq;
         const cur_gen = self.last_board_clear_gen;
@@ -2143,302 +720,32 @@ pub const NativeWorker = struct {
         return pruned;
     }
 
-    /// Prunes stale already-read board mailbox items under `mailbox_mu`.
     pub fn pruneStaleBoardMailbox(self: *NativeWorker) usize {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
         return self.pruneStaleBoardMailboxLocked();
     }
 
+    // ── Tool Dispatch & Board Tool Wrappers ─────────────────────────────
+
     pub fn execBash(self: *NativeWorker, args: std.json.ObjectMap) !ToolExecResult {
-        const a = self.allocator;
-        const command = getOptString(args, "command") orelse {
-            return .{ .output = try a.dupe(u8, "error: 'command' must be a string"), .is_error = true };
+        if (!self.access_mode.allowsWriteTools()) {
+            return .{ .output = try self.allocator.dupe(u8, "error: tool 'bash' is not allowed"), .is_error = true };
+        }
+        const ctx: worker_tools.BashExecCtx = .{
+            .allocator = self.allocator,
+            .io = self.io,
+            .cwd = self.cwd,
+            .worker_name = self.worker_name,
+            .sushi_url = self.sushi_url,
+            .api_key = self.api_key,
+            .abort_pipe = self.abort_pipe,
+            .proc_mu = &self.proc_mu,
+            .active_bash_pgid = &self.active_bash_pgid,
+            .abort_ctx = self,
+            .isAbortedFn = isAbortedErased,
         };
-        if (command.len == 0) {
-            return .{ .output = try a.dupe(u8, "error: 'command' must be non-empty"), .is_error = true };
-        }
-        var timeout_ms: u64 = BASH_DEFAULT_TIMEOUT_MS;
-        if (args.get("timeout_ms")) |tv| {
-            switch (tv) {
-                .null => {},
-                .integer => |iv| {
-                    if (iv <= 0) {
-                        timeout_ms = BASH_MIN_TIMEOUT_MS;
-                    } else {
-                        const raw = std.math.cast(u64, iv) orelse BASH_MAX_TIMEOUT_MS;
-                        timeout_ms = @max(BASH_MIN_TIMEOUT_MS, @min(raw, BASH_MAX_TIMEOUT_MS));
-                    }
-                },
-                else => return .{ .output = try a.dupe(u8, "error: 'timeout_ms' must be an integer"), .is_error = true },
-            }
-        }
-
-        if (self.isAbortedOrTerminating()) {
-            return .{ .output = try a.dupe(u8, "error: aborted"), .is_error = true };
-        }
-
-        var env_map = try buildBashEnvironMap(a, self.worker_name, self.sushi_url, self.api_key);
-        defer env_map.deinit();
-
-        const argv = [_][]const u8{ "/bin/sh", "-c", command };
-        var child = std.process.spawn(self.io, .{
-            .argv = &argv,
-            .cwd = .{ .path = self.cwd },
-            .environ_map = &env_map,
-            .stdin = .ignore,
-            .stdout = .pipe,
-            .stderr = .pipe,
-            .pgid = 0,
-        }) catch |err| {
-            return .{
-                .output = try std.fmt.allocPrint(a, "error: failed to spawn /bin/sh: {s}", .{@errorName(err)}),
-                .is_error = true,
-            };
-        };
-
-        const pid = child.id orelse {
-            child.kill(self.io);
-            return .{ .output = try a.dupe(u8, "error: missing child pid"), .is_error = true };
-        };
-        const out_f = child.stdout orelse {
-            child.kill(self.io);
-            return .{ .output = try a.dupe(u8, "error: missing child stdout"), .is_error = true };
-        };
-        const err_f = child.stderr orelse {
-            out_f.close(self.io);
-            child.kill(self.io);
-            return .{ .output = try a.dupe(u8, "error: missing child stderr"), .is_error = true };
-        };
-        child.stdout = null;
-        child.stderr = null;
-
-        // Register child process group so `softAbort` / `terminateAndJoin` can kill `-pgid` immediately.
-        self.proc_mu.lockUncancelable(self.io);
-        self.active_bash_pgid = pid;
-        self.proc_mu.unlock(self.io);
-
-        var reaped = false;
-        defer {
-            var st: c_int = 0;
-            while (!reaped) {
-                self.proc_mu.lockUncancelable(self.io);
-                if (self.active_bash_pgid == pid) {
-                    _ = std.c.kill(-pid, .KILL);
-                    _ = std.c.kill(pid, .KILL);
-                }
-                const wr = std.c.waitpid(pid, &st, std.c.W.NOHANG);
-                if (wr == pid or (wr < 0 and posix.errno(wr) != .INTR)) {
-                    if (self.active_bash_pgid == pid) self.active_bash_pgid = 0;
-                    reaped = true;
-                    self.proc_mu.unlock(self.io);
-                    break;
-                }
-                self.proc_mu.unlock(self.io);
-                std.Io.sleep(self.io, .fromMilliseconds(5), .awake) catch {};
-            }
-        }
-
-        // Make stdout/stderr pipes non-blocking so `poll()` never deadlocks on partial writes.
-        for ([_]posix.fd_t{ out_f.handle, err_f.handle }) |fd| {
-            const cur_fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
-            if (cur_fl >= 0) {
-                const nonblock: c_int = @bitCast(posix.O{ .NONBLOCK = true });
-                _ = std.c.fcntl(fd, std.c.F.SETFL, cur_fl | nonblock);
-            }
-        }
-
-        var out_open = true;
-        var err_open = true;
-        defer {
-            if (out_open) out_f.close(self.io);
-            if (err_open) err_f.close(self.io);
-        }
-
-        var capture: HeadTailCapture = .{ .allocator = a };
-        defer capture.deinit();
-
-        const deadline_ns = std.Io.Timestamp.now(self.io, .awake).toNanoseconds() +
-            @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms;
-        var timed_out = false;
-        var aborted_run = false;
-        var rbuf: [4096]u8 = undefined;
-
-        while (out_open or err_open) {
-            if (self.isAbortedOrTerminating()) {
-                aborted_run = true;
-                break;
-            }
-            const now_ns = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
-            if (now_ns >= deadline_ns) {
-                timed_out = true;
-                break;
-            }
-            const rem_ns = deadline_ns - now_ns;
-            const rem_ms_i64: i64 = @intCast(@max(@as(i96, 1), @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
-            const poll_ms: c_int = @intCast(@min(rem_ms_i64, std.math.maxInt(c_int)));
-
-            var fds: [3]posix.pollfd = undefined;
-            var nfds: usize = 0;
-            var out_slot: ?usize = null;
-            var err_slot: ?usize = null;
-            if (out_open) {
-                out_slot = nfds;
-                fds[nfds] = .{ .fd = out_f.handle, .events = posix.POLL.IN, .revents = 0 };
-                nfds += 1;
-            }
-            if (err_open) {
-                err_slot = nfds;
-                fds[nfds] = .{ .fd = err_f.handle, .events = posix.POLL.IN, .revents = 0 };
-                nfds += 1;
-            }
-            const wake_slot = nfds;
-            fds[nfds] = .{ .fd = self.abort_pipe[0], .events = posix.POLL.IN, .revents = 0 };
-            nfds += 1;
-
-            const rc = std.c.poll(&fds, @intCast(nfds), poll_ms);
-            if (rc < 0) {
-                if (posix.errno(rc) == .INTR) continue;
-                break;
-            }
-            if ((fds[wake_slot].revents & posix.POLL.IN) != 0) {
-                self.drainAbortPipe();
-                if (self.isAbortedOrTerminating()) {
-                    aborted_run = true;
-                    break;
-                }
-            }
-            if (out_slot) |si| {
-                if (fds[si].revents != 0) {
-                    while (true) {
-                        const n = std.c.read(out_f.handle, &rbuf, rbuf.len);
-                        if (n > 0) {
-                            capture.append(rbuf[0..@intCast(n)]);
-                        } else if (n == 0) {
-                            out_f.close(self.io);
-                            out_open = false;
-                            break;
-                        } else {
-                            const e = posix.errno(n);
-                            if (e == .INTR) continue;
-                            if (e == .AGAIN) break;
-                            out_f.close(self.io);
-                            out_open = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (err_slot) |si| {
-                if (fds[si].revents != 0) {
-                    while (true) {
-                        const n = std.c.read(err_f.handle, &rbuf, rbuf.len);
-                        if (n > 0) {
-                            capture.append(rbuf[0..@intCast(n)]);
-                        } else if (n == 0) {
-                            err_f.close(self.io);
-                            err_open = false;
-                            break;
-                        } else {
-                            const e = posix.errno(n);
-                            if (e == .INTR) continue;
-                            if (e == .AGAIN) break;
-                            err_f.close(self.io);
-                            err_open = false;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        // If child closed stdout/stderr early (e.g. `exec >/dev/null 2>&1; sleep 30`), wait with
-        // bounded deadline & abort_pipe wakeup instead of blocking unboundedly in `waitpid(..., 0)`.
-        var wait_status: c_int = 0;
-        while (!reaped and !timed_out and !aborted_run) {
-            if (self.isAbortedOrTerminating()) {
-                aborted_run = true;
-                break;
-            }
-            if (self.tryReapBashChild(pid, &wait_status)) {
-                reaped = true;
-                break;
-            }
-            const now_ns = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
-            if (now_ns >= deadline_ns) {
-                timed_out = true;
-                break;
-            }
-            const rem_ns = deadline_ns - now_ns;
-            const rem_ms_i64: i64 = @intCast(@max(@as(i96, 1), @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
-            const step_ms: c_int = @intCast(@min(rem_ms_i64, @as(i64, 25)));
-            var pfd = [_]posix.pollfd{.{ .fd = self.abort_pipe[0], .events = posix.POLL.IN, .revents = 0 }};
-            const prc = std.c.poll(&pfd, 1, step_ms);
-            if (prc > 0 and (pfd[0].revents & posix.POLL.IN) != 0) {
-                self.drainAbortPipe();
-                if (self.isAbortedOrTerminating()) {
-                    aborted_run = true;
-                    break;
-                }
-            }
-        }
-
-        // On timeout or abort, terminate the entire process group while `pid` is STILL un-reaped
-        // (SIGTERM -> no-reap grace -> SIGKILL(-pid) -> reap under `proc_mu`), eliminating any PID-reuse race.
-        if ((timed_out or aborted_run) and !reaped) {
-            self.proc_mu.lockUncancelable(self.io);
-            if (self.active_bash_pgid == pid) {
-                _ = std.c.kill(-pid, .TERM);
-                _ = std.c.kill(pid, .TERM);
-            }
-            self.proc_mu.unlock(self.io);
-
-            self.waitPidGraceNoReap(pid, 150);
-
-            self.proc_mu.lockUncancelable(self.io);
-            if (self.active_bash_pgid == pid) {
-                _ = std.c.kill(-pid, .KILL);
-                _ = std.c.kill(pid, .KILL);
-            }
-            self.proc_mu.unlock(self.io);
-        }
-
-        while (!reaped) {
-            if (self.tryReapBashChild(pid, &wait_status)) {
-                reaped = true;
-                break;
-            }
-            std.Io.sleep(self.io, .fromMilliseconds(5), .awake) catch {};
-        }
-
-        // Drain any final buffered bytes from pipes before closing.
-        if (out_open) {
-            while (true) {
-                const n = std.c.read(out_f.handle, &rbuf, rbuf.len);
-                if (n > 0) capture.append(rbuf[0..@intCast(n)]) else break;
-            }
-        }
-        if (err_open) {
-            while (true) {
-                const n = std.c.read(err_f.handle, &rbuf, rbuf.len);
-                if (n > 0) capture.append(rbuf[0..@intCast(n)]) else break;
-            }
-        }
-
-        const exit_code = decodeWaitStatus(wait_status);
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(a);
-        try out.print(a, "exit_code: {d}\n", .{exit_code});
-        try capture.formatInto(a, &out);
-        if (timed_out) {
-            try out.print(a, "\n[command timed out after {d}ms]", .{timeout_ms});
-        } else if (aborted_run) {
-            try out.appendSlice(a, "\n[command aborted]");
-        }
-        return .{
-            .output = try out.toOwnedSlice(a),
-            .is_error = (exit_code != 0) or timed_out or aborted_run,
-        };
+        return worker_tools.execBash(&ctx, args);
     }
 
     pub fn execBoardPost(self: *NativeWorker, args: std.json.ObjectMap) !ToolExecResult {
@@ -2446,13 +753,13 @@ pub const NativeWorker = struct {
         const hooks = self.board_hooks orelse {
             return .{ .output = try a.dupe(u8, "error: board is not attached"), .is_error = true };
         };
-        const text = getOptString(args, "text") orelse {
+        const text = worker_tools.getOptString(args, "text") orelse {
             return .{ .output = try a.dupe(u8, "error: 'text' must be a non-empty string"), .is_error = true };
         };
         if (text.len == 0) {
             return .{ .output = try a.dupe(u8, "error: 'text' must be a non-empty string"), .is_error = true };
         }
-        const mode = parseBoardDeliveryOptions(args) catch |err| {
+        const mode = worker_tools.parseBoardDeliveryOptions(args) catch |err| {
             const msg = switch (err) {
                 error.InvalidDeliveryMode => "error: 'delivery' must be one of: auto, steer, follow_up, none",
                 error.InvalidNotifyFlag => "error: 'notify' must be a boolean",
@@ -2471,9 +778,6 @@ pub const NativeWorker = struct {
             });
             return .{ .output = out_err, .is_error = true };
         };
-        // Bug 1 fix: do NOT advance `last_seen_board_seq` to `head` on `board_post`!
-        // `Board.unreadInfo` already excludes own messages (`m.agent == self_agent`), so
-        // unread peer messages posted before our post stay unread until we actually read them.
         {
             const preview = worker_log.makeCompactSummary(a, text, 180) catch null;
             defer if (preview) |p| a.free(p);
@@ -2552,9 +856,6 @@ pub const NativeWorker = struct {
         return .{ .output = res, .is_error = false };
     }
 
-    /// Bug 2 fix: advances `last_seen_board_seq` ONLY to the last returned message's `seq`
-    /// (never jumping past unread messages on `limit=N` or empty `messages`), while rebasing
-    /// cleanly if `clear_gen` changed.
     fn observeBoardReadFromJson(self: *NativeWorker, json_body: []const u8) void {
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, json_body, .{}) catch return;
         defer parsed.deinit();
@@ -2589,8 +890,6 @@ pub const NativeWorker = struct {
             self.last_seen_board_seq = max_seq;
             self.last_notified_board_seq = @max(self.last_notified_board_seq, max_seq);
             self.compactDeliveredMentionSeqs();
-            // The worker just read past these seqs: drop any queued board mention for them so a
-            // stale `follow_up` never re-wakes the worker after it finishes.
             _ = self.pruneStaleBoardMailbox();
         }
     }
@@ -2636,9 +935,6 @@ pub const NativeWorker = struct {
         }
     }
 
-    /// Bug 3 fix: records a board `seq` delivered verbatim via `@mention` so `maybeInjectUnreadBoardNotice`
-    /// never injects a duplicate `[board] N unread peer message(s)` notice for that exact message.
-    /// Skips stale mentions from an earlier `clear_gen` after a `board_clear`.
     pub fn recordDeliveredBoardSeq(self: *NativeWorker, seq: u64, clear_gen: u64) void {
         if (seq == 0) return;
         self.syncBoardClearGen();
@@ -2662,22 +958,16 @@ pub const NativeWorker = struct {
                 self.delivered_mention_seqs[self.delivered_mention_len] = seq;
                 self.delivered_mention_len += 1;
             } else {
-                // Bounded set full: evict oldest slot to make room for the newest seq.
                 std.mem.copyForwards(u64, self.delivered_mention_seqs[0 .. self.delivered_mention_seqs.len - 1], self.delivered_mention_seqs[1..]);
                 self.delivered_mention_seqs[self.delivered_mention_seqs.len - 1] = seq;
             }
         }
-        // If this delivered mention directly extends `last_notified_board_seq`, advance it so
-        // older already-notified unread messages are not re-announced just because `head` moved.
         if (seq == self.last_notified_board_seq + 1) {
             self.last_notified_board_seq = seq;
         }
         self.compactDeliveredMentionSeqs();
     }
 
-    /// Injects a compact 1-line unread board notice into the trailing unsent message when peers
-    /// have posted since `last_seen_board_seq`, skipping messages already delivered verbatim via
-    /// `@mention`, and handles `board_clear` (`clear_gen` change or `head < last_seen_board_seq`).
     pub fn maybeInjectUnreadBoardNotice(self: *NativeWorker, history: *std.ArrayList(HistoryMsg)) void {
         if (!self.allow.board_read) return;
         const hooks = self.board_hooks orelse return;
@@ -2685,7 +975,6 @@ pub const NativeWorker = struct {
 
         var info = unreadFn(hooks.ctx, self.last_seen_board_seq, self.worker_name);
         if (info.clear_gen != self.last_board_clear_gen or info.head < self.last_seen_board_seq) {
-            // Board was cleared (`clear_gen` incremented or `head` shrank); rebase cursors cleanly.
             self.last_board_clear_gen = info.clear_gen;
             self.last_seen_board_seq = 0;
             self.last_notified_board_seq = 0;
@@ -2748,9 +1037,9 @@ pub const NativeWorker = struct {
         });
     }
 
-    fn dispatchTool(self: *NativeWorker, name: []const u8, arguments_json: []const u8) !ToolExecResult {
+    pub fn dispatchTool(self: *NativeWorker, name: []const u8, arguments_json: []const u8) !ToolExecResult {
         const a = self.allocator;
-        if (!self.allow.isAllowed(name)) {
+        if (!self.allow.isPermitted(self.access_mode, name)) {
             return .{
                 .output = try std.fmt.allocPrint(a, "error: tool '{s}' is not allowed", .{name}),
                 .is_error = true,
@@ -2786,6 +1075,8 @@ pub const NativeWorker = struct {
         };
     }
 
+    // ── Main Actor Loop ─────────────────────────────────────────────────
+
     fn workerMain(self: *NativeWorker) void {
         const a = self.allocator;
         var history: std.ArrayList(HistoryMsg) = .empty;
@@ -2810,7 +1101,6 @@ pub const NativeWorker = struct {
         }
 
         outer: while (true) {
-            // Wait at 0% CPU on `mailbox_cv` until work arrives or `terminating` is set.
             var next_prompt: ?QueuedPrompt = null;
             self.mailbox_mu.lockUncancelable(self.io);
             while (true) {
@@ -2818,8 +1108,6 @@ pub const NativeWorker = struct {
                     self.mailbox_mu.unlock(self.io);
                     break :outer;
                 }
-                // Drop any board mention the worker has already read past before popping, so a
-                // stale `follow_up` never re-wakes the worker after it finished.
                 _ = self.pruneStaleBoardMailboxLocked();
                 if (self.steer_queue.items.len > 0) {
                     next_prompt = self.steer_queue.orderedRemove(0);
@@ -2907,8 +1195,6 @@ pub const NativeWorker = struct {
                 const has_budget = burst_turns < self.tel.turn_budget;
                 self.tel.mu.unlock(self.io);
                 if (!has_budget) {
-                    // Reached `turn_budget` safety guard: re-check atomically under `mailbox_mu` -> `tel.mu`
-                    // in case a live top-up arrived, and settle cleanly to `idle` only if mailbox is empty.
                     self.mailbox_mu.lockUncancelable(self.io);
                     _ = self.pruneStaleBoardMailboxLocked();
                     const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
@@ -2982,11 +1268,9 @@ pub const NativeWorker = struct {
 
                 self.maybeInjectUnreadBoardNotice(&history);
 
-                // Recalculate nudge state against live `cur_budget` so a top-up gives a fresh 80% notice.
                 if (nudged and shouldResetNudge(burst_turns, cur_budget)) {
                     nudged = false;
                 }
-                // One-shot soft wrap-up nudge at ~80% of the active burst budget.
                 if (!nudged) if (nudgeTurnFor(cur_budget)) |at| {
                     if (burst_turns >= at) {
                         nudged = true;
@@ -3011,7 +1295,7 @@ pub const NativeWorker = struct {
                     self.model,
                     self.worker_id,
                     self.thinking,
-                    self.allow,
+                    self.allow.enforceAccessMode(self.access_mode),
                     history.items,
                     self.sampling,
                 ) catch |err| {
@@ -3029,17 +1313,14 @@ pub const NativeWorker = struct {
                 };
                 defer acc.deinit();
 
-                const sse_res = mcp_http.postSseStream(
+                const sse_res = sse_client.streamChatTurn(
                     a,
                     self.io,
                     self.sushi_url,
-                    "/v1/chat/completions",
                     self.api_key,
                     req_body,
                     &self.turn_cancel,
                     &acc,
-                    SseTurnAcc.onLine,
-                    .{},
                 ) catch |err| {
                     const thinking_len = acc.thinking.items.len;
                     acc.flushThinking();
@@ -3047,15 +1328,12 @@ pub const NativeWorker = struct {
                         if (self.isTerminating()) break :outer;
                         if (acc.watchdog_tripped and !self.isAbortedOrTerminating()) {
                             self.turn_cancel.reset(self.io);
-                            // Re-check terminate/abort in case an external signal raced with `turn_cancel.reset`.
                             if (self.isTerminating()) break :outer;
                             if (self.isAbortedOrTerminating()) {
                                 self.settleAborted();
                                 break;
                             }
                             const will_recover = watchdog_recoveries < MAX_WATCHDOG_RECOVERIES;
-                            // Runaway-thinking watchdog tripped: log telemetry, then inject a one-shot
-                            // recovery prompt (or settle cleanly if recovery budget is exhausted).
                             self.noteWatchdogTrip(turn_no, acc.watchdog_reason, thinking_len, will_recover);
                             if (will_recover) {
                                 watchdog_recoveries += 1;
@@ -3077,7 +1355,6 @@ pub const NativeWorker = struct {
                 };
                 defer sse_res.deinit(a);
 
-                // Flush any remaining thinking text before usage/assistant/error handling.
                 acc.flushThinking();
 
                 if (sse_res.status < 200 or sse_res.status >= 300) {
@@ -3138,14 +1415,11 @@ pub const NativeWorker = struct {
                     });
                 }
 
-                // If generation hit max_tokens (`finish_reason == "length"`) mid-tool-call, do NOT execute truncated tool calls.
                 if (std.mem.eql(u8, acc.finish_reason.items, "length") and acc.tool_calls.items.len > 0) {
                     self.settleErrorMessage("generation truncated (finish_reason=length) before tool call completed");
                     break;
                 }
 
-                // Materialize tool calls (dropping empty slots if any); fail the turn on any OOM
-                // rather than silently truncating the batch or settling to empty `.idle`.
                 const owned_calls = materializeToolCalls(a, acc.tool_calls.items, turn_no) catch {
                     self.settleErrorMessage("out of memory recording tool calls");
                     break;
@@ -3170,18 +1444,13 @@ pub const NativeWorker = struct {
                 };
 
                 if (owned_calls.len > 0) {
-                    // Execute each tool call in order (without holding `tel.mu` or `mailbox_mu`!).
                     const asst_idx = history.items.len - 1;
                     const saved_calls = history.items[asst_idx].assistant.tool_calls;
                     var aborted_mid_batch = false;
-                    // Set when a `tool_call_id`/body dupe or history append hits OOM: the assistant message
-                    // already carries this `tool_call_id`, so we must settle the turn instead of silently
-                    // leaving an unmatched tool call in history.
                     var history_oom = false;
                     for (saved_calls) |tc| {
                         if (self.isAbortedOrTerminating()) {
                             aborted_mid_batch = true;
-                            // Maintain valid OpenAI tool_call_id pairing in history.
                             const id_c = a.dupe(u8, tc.id) catch {
                                 history_oom = true;
                                 break;
@@ -3203,7 +1472,6 @@ pub const NativeWorker = struct {
                         const args_summary = worker_log.formatToolArgsSummary(a, tc.name, tc.arguments) catch null;
                         defer if (args_summary) |s| a.free(s);
 
-                        // Reset `thinking_chars` on `tool_execution_start` (per #109 UI pill fix).
                         self.tel.mu.lockUncancelable(self.io);
                         self.tel.tool_calls += 1;
                         self.tel.thinking_chars = 0;
@@ -3313,9 +1581,6 @@ pub const NativeWorker = struct {
                         break;
                     }
 
-                    // Check for live steering messages right after each tool batch, checking
-                    // `abort_requested` atomically under `mailbox_mu` so an abort breaks to `outer:`
-                    // and resets `turn_cancel` / `abort_pipe` before popping any newly queued message.
                     var steered_any = false;
                     while (true) {
                         self.mailbox_mu.lockUncancelable(self.io);
@@ -3329,9 +1594,6 @@ pub const NativeWorker = struct {
                             break :burst;
                         }
                         _ = self.pruneStaleBoardMailboxLocked();
-                        // If we are already on the final extended turn (`burst_turns >= max_turns + STEER_TURN_EXTENSION`),
-                        // leave pending steers queued so the outer loop runs a fresh burst on them instead of
-                        // consuming & marking them delivered right before `burst:` exits to `max_turns_reached`.
                         self.tel.mu.lockUncancelable(self.io);
                         const max_steer_budget = @max(self.tel.turn_budget, extendTurnBudget(self.tel.turn_budget, self.tel.max_turns));
                         self.tel.mu.unlock(self.io);
@@ -3354,7 +1616,7 @@ pub const NativeWorker = struct {
                     continue;
                 }
 
-                // Assistant completed without tool calls: finalize assistant text & reset thinking_chars (per #109).
+                // Assistant completed without tool calls: finalize assistant text & reset thinking_chars.
                 const final_turn_dur_ms = @max(@as(i64, 0), std.Io.Timestamp.now(self.io, .awake).toMilliseconds() - turn_start_ms);
                 self.tel.mu.lockUncancelable(self.io);
                 self.tel.thinking_chars = 0;
@@ -3384,7 +1646,6 @@ pub const NativeWorker = struct {
                     break;
                 }
 
-                // Check for pending steers or follow-ups atomically with transitioning to `.idle`.
                 self.mailbox_mu.lockUncancelable(self.io);
                 if (self.terminating) {
                     self.mailbox_mu.unlock(self.io);
@@ -3395,8 +1656,6 @@ pub const NativeWorker = struct {
                     self.settleAborted();
                     break :burst;
                 }
-                // Prune board mentions already read past BEFORE deciding to wake again, so a stale
-                // `follow_up` cannot re-wake the worker after it posts `[DONE]`.
                 _ = self.pruneStaleBoardMailboxLocked();
                 if (self.steer_queue.items.len > 0) {
                     self.tel.mu.lockUncancelable(self.io);
@@ -3409,13 +1668,9 @@ pub const NativeWorker = struct {
                         self.mailbox_mu.unlock(self.io);
                         if (sm.board_seq) |bs| self.recordDeliveredBoardSeq(bs, sm.board_clear_gen);
                         history.append(a, .{ .user = sm.text }) catch a.free(sm.text);
-                        // A steer extends the budget by a small bounded amount instead of resetting it,
-                        // so routine board steers can never loop a worker past `max_turns` indefinitely.
                         self.tel.cv.broadcast(self.io);
                         continue;
                     }
-                    // Already on the final extended turn: leave the steer queued so `max_turns_reached`
-                    // sees `has_queued == true` and the outer loop runs a fresh burst on it.
                     self.mailbox_mu.unlock(self.io);
                     continue;
                 }
@@ -3472,7 +1727,8 @@ pub const NativeWorker = struct {
         self.tel.cv.broadcast(self.io);
     }
 
-    /// Records watchdog telemetry (log entry + recent event) for a tripped thinking watchdog.
+    // ── Settlement Helpers ──────────────────────────────────────────────
+
     fn noteWatchdogTrip(self: *NativeWorker, turn_no: u64, reason: []const u8, thinking_len: usize, will_recover: bool) void {
         const a = self.allocator;
         const sum = std.fmt.allocPrint(a, "thinking watchdog tripped ({s}, {d} thinking chars)", .{ reason, thinking_len }) catch null;
@@ -3494,7 +1750,6 @@ pub const NativeWorker = struct {
         self.tel.cv.broadcast(self.io);
     }
 
-    /// Settles cleanly after `MAX_WATCHDOG_RECOVERIES` watchdog trips in a single burst.
     fn settleWatchdogExhausted(self: *NativeWorker, turn_no: u64) void {
         self.mailbox_mu.lockUncancelable(self.io);
         _ = self.pruneStaleBoardMailboxLocked();
@@ -3588,5 +1843,3 @@ pub const NativeWorker = struct {
         self.tel.cv.broadcast(self.io);
     }
 };
-
-// ── Host Unit Tests ─────────────────────────────────────────────────────

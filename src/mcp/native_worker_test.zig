@@ -2715,3 +2715,105 @@ test "native_worker: ST-3 materializeToolCalls propagates OutOfMemory at idx==0 
     // At least 3 allocations for slot 0 (id/name/args) + list grow + 3 allocations for slot 2 (id/name/args).
     try std.testing.expect(oom_count >= 7);
 }
+
+test "native_worker: read_only access_mode strips edit_file and bash from prompt, request JSON, and runtime dispatch" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const sample_path = try std.fs.path.join(a, &.{ root_real, "readme.txt" });
+    defer a.free(sample_path);
+    try mcp_http.writeFileAtomic(a, io, sample_path, "hello ro world\n");
+
+    // 1. Default `tools = null` and alias `"edit,bash"` under `.read_only` both strip write/exec tools.
+    for ([_]?[]const u8{ null, "edit,bash", "read_file,edit_file,bash,grep" }) |tools_opt| {
+        var tel: Telemetry = .{ .allocator = a, .io = io };
+        defer tel.deinit();
+
+        const nw = try NativeWorker.create(a, io, &tel, .{
+            .worker_id = "ro-case",
+            .worker_name = "reviewer",
+            .cwd = root_real,
+            .model = "test-model",
+            .sushi_url = "http://127.0.0.1:1",
+            .tools = tools_opt,
+            .access_mode = .read_only,
+            .initial_prompt = "review only",
+        });
+        defer nw.deinit();
+
+        try std.testing.expect(!nw.allow.edit_file);
+        try std.testing.expect(!nw.allow.bash);
+        try std.testing.expect(std.mem.indexOf(u8, nw.system_prompt_text, "`edit_file`") == null);
+        try std.testing.expect(std.mem.indexOf(u8, nw.system_prompt_text, "`bash`") == null);
+
+        const req_json = try buildChatRequestJson(a, nw.model, nw.worker_id, null, nw.allow.enforceAccessMode(nw.access_mode), &.{}, .{});
+        defer a.free(req_json);
+        try std.testing.expect(std.mem.indexOf(u8, req_json, "\"name\":\"edit_file\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, req_json, "\"name\":\"bash\"") == null);
+    }
+
+    // 2. Positive read_file & grep dispatch succeed, while edit_file, bash, and direct execBash are refused
+    //    even if `nw.allow` is forcefully mutated (defense-in-depth).
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+    const nw = try NativeWorker.create(a, io, &tel, .{
+        .worker_id = "ro-1",
+        .worker_name = "reviewer",
+        .cwd = root_real,
+        .model = "test-model",
+        .sushi_url = "http://127.0.0.1:1",
+        .tools = "read_file,edit_file,bash,grep",
+        .access_mode = .read_only,
+        .initial_prompt = "review only",
+    });
+    defer nw.deinit();
+
+    try std.testing.expect(nw.allow.read_file);
+    try std.testing.expect(nw.allow.grep);
+    try std.testing.expect(!nw.allow.edit_file);
+    try std.testing.expect(!nw.allow.bash);
+
+    const read_res = try nw.dispatchTool("read_file", "{\"path\":\"readme.txt\"}");
+    defer a.free(read_res.output);
+    try std.testing.expect(!read_res.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, read_res.output, "hello ro world") != null);
+
+    const grep_res = try nw.dispatchTool("grep", "{\"pattern\":\"hello ro\"}");
+    defer a.free(grep_res.output);
+    try std.testing.expect(!grep_res.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, grep_res.output, "readme.txt:1:") != null);
+
+    // Force-enable write flags to prove `access_mode = .read_only` still blocks dispatch & direct `execBash`.
+    nw.allow.edit_file = true;
+    nw.allow.bash = true;
+
+    const edit_res = try nw.dispatchTool("edit_file", "{\"path\":\"x.txt\",\"old_string\":\"\",\"new_string\":\"nope\"}");
+    defer a.free(edit_res.output);
+    try std.testing.expect(edit_res.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, edit_res.output, "is not allowed") != null);
+
+    const bash_res = try nw.dispatchTool("bash", "{\"command\":\"echo hi\"}");
+    defer a.free(bash_res.output);
+    try std.testing.expect(bash_res.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, bash_res.output, "is not allowed") != null);
+
+    var bash_args = try std.json.parseFromSlice(std.json.Value, a, "{\"command\":\"echo direct\"}", .{});
+    defer bash_args.deinit();
+    const direct_bash = try nw.execBash(bash_args.value.object);
+    defer a.free(direct_bash.output);
+    try std.testing.expect(direct_bash.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, direct_bash.output, "is not allowed") != null);
+
+    // Even with mutated allowlist, `buildChatRequestJson` with `enforceAccessMode` omits write tools.
+    const gated_req = try buildChatRequestJson(a, nw.model, nw.worker_id, null, nw.allow.enforceAccessMode(nw.access_mode), &.{}, .{});
+    defer a.free(gated_req);
+    try std.testing.expect(std.mem.indexOf(u8, gated_req, "\"name\":\"edit_file\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, gated_req, "\"name\":\"bash\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, gated_req, "\"name\":\"read_file\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gated_req, "\"name\":\"grep\"") != null);
+}

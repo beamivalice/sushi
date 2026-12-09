@@ -28,6 +28,9 @@ test {
     _ = @import("mcp/board_test.zig");
     _ = @import("mcp/http_client.zig");
     _ = @import("mcp/http_server_test.zig");
+    _ = @import("mcp/worker_types.zig");
+    _ = @import("mcp/sse_client.zig");
+    _ = @import("mcp/worker_tools.zig");
     _ = @import("mcp/native_worker_test.zig");
     _ = @import("mcp/worker_pool_test.zig");
     _ = @import("mcp/stdio_test.zig");
