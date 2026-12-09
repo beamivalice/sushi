@@ -1299,6 +1299,17 @@ fn endCutToolUse(stream: *Conn, progress: *const tool_progress.Progress, tool_bl
     block_index.* += 1;
 }
 
+inline fn writeParts(w: *std.Io.Writer, parts: anytype) std.Io.Writer.Error!void {
+    var total: usize = 0;
+    inline for (parts) |part| total += part.len;
+    const dst = try w.writableSlice(total);
+    var pos: usize = 0;
+    inline for (parts) |part| {
+        @memcpy(dst[pos..][0..part.len], part);
+        pos += part.len;
+    }
+}
+
 fn sendToolUseStart(allocator: std.mem.Allocator, stream: *Conn, index: u32, id: []const u8, name: []const u8) !void {
     var stack_buf: [4096]u8 = undefined;
     var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
@@ -1306,9 +1317,15 @@ fn sendToolUseStart(allocator: std.mem.Allocator, stream: *Conn, index: u32, id:
     defer out.deinit();
     (struct {
         fn write(w: *std.Io.Writer, scratch: std.mem.Allocator, idx: u32, call_id: []const u8, call_name: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
-            try w.print(
-                \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"tool_use","id":"{s}","name":
-            , .{ idx, call_id });
+            var idx_buf: [16]u8 = undefined;
+            const idx_str = std.fmt.bufPrint(&idx_buf, "{d}", .{idx}) catch unreachable;
+            try writeParts(w, .{
+                "{\"type\":\"content_block_start\",\"index\":",
+                idx_str,
+                ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"",
+                call_id,
+                "\",\"name\":",
+            });
             try json_text.writeGenerated(w, scratch, call_name);
             try w.writeAll(",\"input\":{}}}");
         }
@@ -1327,11 +1344,15 @@ fn writeAnthropicBlockDelta(
     comptime field_name: []const u8,
     value: []const u8,
 ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
-    try w.print(
-        \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"{s}","{s}":
-    , .{ index, delta_type, field_name });
+    var idx_buf: [16]u8 = undefined;
+    const idx_str = std.fmt.bufPrint(&idx_buf, "{d}", .{index}) catch unreachable;
+    try writeParts(w, .{
+        "{\"type\":\"content_block_delta\",\"index\":",
+        idx_str,
+        ",\"delta\":{\"type\":\"" ++ delta_type ++ "\",\"" ++ field_name ++ "\":",
+    });
     try json_text.writeGenerated(w, scratch, value);
-    try w.writeAll("}}");
+    (try w.writableArray(2)).* = "}}".*;
 }
 
 fn sendAnthropicBlockDelta(

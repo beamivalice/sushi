@@ -927,6 +927,19 @@ const Finish = struct {
     declined_field: ?[]const u8 = null,
 };
 
+/// Reserve once via `std.Io.Writer.writableSlice` and copy every slice in a single pass.
+/// Safe on `std.Io.Writer.Allocating` (which grows on `rebase`).
+inline fn writeParts(w: *std.Io.Writer, parts: anytype) std.Io.Writer.Error!void {
+    var total: usize = 0;
+    inline for (parts) |part| total += part.len;
+    const dst = try w.writableSlice(total);
+    var pos: usize = 0;
+    inline for (parts) |part| {
+        @memcpy(dst[pos..][0..part.len], part);
+        pos += part.len;
+    }
+}
+
 fn writeSSEChunk(
     w: *std.Io.Writer,
     scratch: std.mem.Allocator,
@@ -938,61 +951,68 @@ fn writeSSEChunk(
     usage_json: ?[]const u8,
     timings_json: ?[]const u8,
 ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
-    try w.print(
-        \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[{{"index":0,"delta":{{
-    , .{ chat_id, created, model_name });
+    var id_buf: [24]u8 = undefined;
+    var created_buf: [24]u8 = undefined;
+    const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{chat_id}) catch unreachable;
+    const created_str = std.fmt.bufPrint(&created_buf, "{d}", .{created}) catch unreachable;
+    try writeParts(w, .{
+        "{\"id\":\"chatcmpl-",
+        id_str,
+        "\",\"object\":\"chat.completion.chunk\",\"created\":",
+        created_str,
+        ",\"model\":\"",
+        model_name,
+        "\",\"system_fingerprint\":\"sushi\",\"choices\":[{\"index\":0,\"delta\":{",
+    });
 
     var need_comma = false;
     if (delta.role) |role| {
-        try w.writeAll("\"role\":\"");
-        try w.writeAll(role);
-        try w.writeByte('"');
+        try writeParts(w, .{ "\"role\":\"", role, "\"" });
         need_comma = true;
     }
 
     if (delta.content) |content| {
-        if (need_comma) try w.writeByte(',');
-        try w.writeAll("\"content\":");
+        try w.writeAll(if (need_comma) ",\"content\":" else "\"content\":");
         try json_text.writeGenerated(w, scratch, content);
         need_comma = true;
     }
 
     if (delta.reasoning_content) |reasoning| {
-        if (need_comma) try w.writeByte(',');
-        try w.writeAll("\"reasoning_content\":");
+        try w.writeAll(if (need_comma) ",\"reasoning_content\":" else "\"reasoning_content\":");
         try json_text.writeGenerated(w, scratch, reasoning);
         need_comma = true;
     }
 
     if (delta.tool_calls_json) |tc_json| {
-        if (need_comma) try w.writeByte(',');
-        try w.writeAll("\"tool_calls\":");
-        try w.writeAll(tc_json);
+        try writeParts(w, .{ if (need_comma) ",\"tool_calls\":" else "\"tool_calls\":", tc_json });
+    }
+
+    // Fast path for the hot per-token streaming chunk (no finish, no usage, no timings).
+    if (finish == null and usage_json == null and timings_json == null) {
+        @branchHint(.likely);
+        try w.writeAll("},\"finish_reason\":null}],\"usage\":null}");
+        return;
     }
 
     // finish_reason always carries finish_details beside it.
     try w.writeAll("},\"finish_reason\":");
     if (finish) |f| {
-        if (f.reason.len + 2 <= 64) {
-            try w.writeByte('"');
-            try w.writeAll(f.reason);
-            try w.writeByte('"');
-        } else {
-            try w.writeAll("null");
-        }
         const fd_str = f.declined_field orelse request_arm.finishDetailsField(f.reason, f.details);
-        try w.writeAll(fd_str);
+        if (f.reason.len + 2 <= 64) {
+            try writeParts(w, .{ "\"", f.reason, "\"", fd_str });
+        } else {
+            try writeParts(w, .{ "null", fd_str });
+        }
     } else {
         try w.writeAll("null");
     }
 
-    try w.writeAll("}],\"usage\":");
-    try w.writeAll(usage_json orelse "null");
+    const usage = usage_json orelse "null";
     if (timings_json) |t| {
-        try w.writeAll(",\"timings\":");
-        try w.writeAll(t);
+        try writeParts(w, .{ "}],\"usage\":", usage, ",\"timings\":", t, "}" });
+    } else {
+        try writeParts(w, .{ "}],\"usage\":", usage, "}" });
     }
-    try w.writeByte('}');
 }
 
 fn sendSSEChunk(
@@ -1073,14 +1093,25 @@ fn sendSSEUsageChunk(
 
     (struct {
         fn write(w: *std.Io.Writer, id: i64, created: i64, model: []const u8, usage: []const u8, timings: ?[]const u8) std.Io.Writer.Error!void {
-            try w.print(
-                \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[],"usage":{s}
-            , .{ id, created, model, usage });
+            var id_buf: [24]u8 = undefined;
+            var created_buf: [24]u8 = undefined;
+            const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{id}) catch unreachable;
+            const created_str = std.fmt.bufPrint(&created_buf, "{d}", .{created}) catch unreachable;
+            try writeParts(w, .{
+                "{\"id\":\"chatcmpl-",
+                id_str,
+                "\",\"object\":\"chat.completion.chunk\",\"created\":",
+                created_str,
+                ",\"model\":\"",
+                model,
+                "\",\"system_fingerprint\":\"sushi\",\"choices\":[],\"usage\":",
+                usage,
+            });
             if (timings) |t| {
-                try w.writeAll(",\"timings\":");
-                try w.writeAll(t);
+                try writeParts(w, .{ ",\"timings\":", t, "}" });
+            } else {
+                (try w.writableArray(1)).* = "}".*;
             }
-            try w.writeByte('}');
         }
     }).write(&out.writer, chat_id, nowSecs(stream.io), model_name, usage_json, timings_json) catch return error.OutOfMemory;
 
