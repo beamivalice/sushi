@@ -305,21 +305,28 @@ pub const Telemetry = struct {
     live_thinking_buf: std.ArrayList(u8) = .empty,
     recent_events: std.ArrayList([]u8) = .empty,
     stderr_tail: std.ArrayList(u8) = .empty,
-    log: ?*worker_log.WorkerLog = null,
+    log: std.atomic.Value(?*worker_log.WorkerLog) = .init(null),
+
+    pub fn getLog(self: *const Telemetry) ?*worker_log.WorkerLog {
+        return self.log.load(.acquire);
+    }
 
     pub fn initLog(self: *Telemetry, worker_id: []const u8, worker_name: []const u8) !void {
-        if (self.log != null) return;
+        if (self.log.load(.acquire) != null) return;
         const wl = try self.allocator.create(worker_log.WorkerLog);
         wl.* = worker_log.WorkerLog.init(self.allocator, self.io, worker_id, worker_name);
-        self.log = wl;
+        if (self.log.cmpxchgStrong(null, wl, .acq_rel, .acquire) != null) {
+            wl.deinit();
+            self.allocator.destroy(wl);
+        }
     }
 
     pub fn appendLog(self: *Telemetry, input: worker_log.AppendInput) void {
-        if (self.log) |wl| wl.append(input);
+        if (self.log.load(.acquire)) |wl| wl.append(input);
     }
 
     pub fn logPath(self: *const Telemetry) ?[]const u8 {
-        return if (self.log) |wl| wl.logPath() else null;
+        return if (self.log.load(.acquire)) |wl| wl.logPath() else null;
     }
 
     pub fn pushEventLocked(self: *Telemetry, valid_event_json: []const u8) void {
@@ -411,10 +418,9 @@ pub const Telemetry = struct {
         for (self.recent_events.items) |ev| a.free(ev);
         self.recent_events.deinit(a);
         self.stderr_tail.deinit(a);
-        if (self.log) |wl| {
+        if (self.log.swap(null, .acq_rel)) |wl| {
             wl.deinit();
             a.destroy(wl);
-            self.log = null;
         }
     }
 };
@@ -1591,6 +1597,35 @@ fn parseBoardDeliveryOptions(args: std.json.ObjectMap) error{ InvalidDeliveryMod
 
 // ── SSE Turn Accumulator ────────────────────────────────────────────────
 
+/// Materializes accumulated SSE tool-call deltas into owned `ToolCall` structs (dropping empty slots).
+/// Propagates `error.OutOfMemory` with zero leaks if ANY allocation fails so `workerMain` settles the
+/// turn with an explicit error instead of silently truncating the batch or completing as empty `.idle`.
+fn materializeToolCalls(
+    allocator: std.mem.Allocator,
+    pending: []const PendingToolCall,
+    turn_no: u64,
+) error{OutOfMemory}![]ToolCall {
+    var calls_list: std.ArrayList(ToolCall) = .empty;
+    errdefer {
+        for (calls_list.items) |tc| tc.deinit(allocator);
+        calls_list.deinit(allocator);
+    }
+    for (pending, 0..) |*ptc, idx| {
+        if (ptc.name.items.len == 0) continue;
+        const tc_id = if (ptc.id.items.len > 0)
+            try allocator.dupe(u8, ptc.id.items)
+        else
+            try std.fmt.allocPrint(allocator, "call_{d}_{d}", .{ turn_no, idx });
+        errdefer allocator.free(tc_id);
+        const tc_name = try allocator.dupe(u8, ptc.name.items);
+        errdefer allocator.free(tc_name);
+        const tc_args = try allocator.dupe(u8, if (ptc.arguments.items.len > 0) ptc.arguments.items else "{}");
+        errdefer allocator.free(tc_args);
+        try calls_list.append(allocator, .{ .id = tc_id, .name = tc_name, .arguments = tc_args });
+    }
+    return calls_list.toOwnedSlice(allocator);
+}
+
 const PendingToolCall = struct {
     id: std.ArrayList(u8) = .empty,
     name: std.ArrayList(u8) = .empty,
@@ -1853,7 +1888,11 @@ pub const NativeWorker = struct {
     terminating: bool = false,
     cmd_seq: u64 = 0,
 
-    pub fn start(allocator: std.mem.Allocator, io: std.Io, tel: *Telemetry, cfg: SpawnConfig) !*NativeWorker {
+    /// Constructs a `NativeWorker` and initializes its mailbox and telemetry state without
+    /// creating a disk `.jsonl` log or spawning its OS thread yet. Callers (e.g. `WorkerPool.spawn`)
+    /// can register the worker atomically first, then call `launch()` to create the log and start
+    /// the thread (or `deinit()` on rejection with zero filesystem or thread side effects).
+    pub fn create(allocator: std.mem.Allocator, io: std.Io, tel: *Telemetry, cfg: SpawnConfig) !*NativeWorker {
         var abort_pipe: [2]posix.fd_t = undefined;
         if (std.c.pipe(&abort_pipe) != 0) return error.PipeFailed;
         errdefer {
@@ -1925,21 +1964,7 @@ pub const NativeWorker = struct {
             return err;
         };
 
-        // Ensure worker log is initialized (shared with `worker_pool.Worker` if already initialized there).
-        tel.initLog(cfg.worker_id, cfg.worker_name) catch {};
-        {
-            const spawn_sum = std.fmt.allocPrint(allocator, "spawned sushi worker (model={s} cwd={s})", .{ cfg.model, cfg.cwd }) catch null;
-            defer if (spawn_sum) |s| allocator.free(s);
-            tel.appendLog(.{
-                .turn = 0,
-                .category = .lifecycle,
-                .kind = "spawn",
-                .summary = spawn_sum orelse "spawned sushi worker",
-                .text = cfg.initial_prompt,
-            });
-        }
-
-        // Mark running before thread spawns so an immediate `status(wait_ms=...)` blocks cleanly.
+        // Mark running before registration/thread launch so an immediate `status(wait_ms=...)` blocks cleanly.
         tel.mu.lockUncancelable(io);
         tel.state = .running;
         tel.burst_turns = 0;
@@ -1948,12 +1973,44 @@ pub const NativeWorker = struct {
         tel.last_event_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
         tel.mu.unlock(io);
 
-        self.thread = std.Thread.spawn(.{}, workerMain, .{self}) catch |err| {
-            // `init_prompt` is inside `self.follow_up_queue`; pop it so outer `errdefer` owns it once.
-            _ = self.follow_up_queue.pop();
-            self.follow_up_queue.deinit(allocator);
-            return err;
+        return self;
+    }
+
+    /// Initializes the disk `.jsonl` log and spawns `workerMain`. Serialized with
+    /// `terminateAndJoin()` via `terminate_mu` so a concurrent pool shutdown or abort
+    /// can never race with thread startup or leave an unjoined thread or stray `.jsonl` log.
+    pub fn launch(self: *NativeWorker, initial_prompt: []const u8) !void {
+        self.terminate_mu.lockUncancelable(self.io);
+        defer self.terminate_mu.unlock(self.io);
+
+        const already_terminating = blk: {
+            self.mailbox_mu.lockUncancelable(self.io);
+            defer self.mailbox_mu.unlock(self.io);
+            break :blk self.terminating;
         };
+        if (already_terminating) return error.ShuttingDown;
+        if (self.thread != null) return;
+
+        try self.tel.initLog(self.worker_id, self.worker_name);
+        {
+            const spawn_sum = std.fmt.allocPrint(self.allocator, "spawned sushi worker (model={s} cwd={s})", .{ self.model, self.cwd }) catch null;
+            defer if (spawn_sum) |s| self.allocator.free(s);
+            self.tel.appendLog(.{
+                .turn = 0,
+                .category = .lifecycle,
+                .kind = "spawn",
+                .summary = spawn_sum orelse "spawned sushi worker",
+                .text = initial_prompt,
+            });
+        }
+
+        self.thread = try std.Thread.spawn(.{}, workerMain, .{self});
+    }
+
+    pub fn start(allocator: std.mem.Allocator, io: std.Io, tel: *Telemetry, cfg: SpawnConfig) !*NativeWorker {
+        const self = try create(allocator, io, tel, cfg);
+        errdefer self.deinit();
+        try self.launch(cfg.initial_prompt);
         return self;
     }
 
@@ -3486,38 +3543,9 @@ pub const NativeWorker = struct {
                     break;
                 }
 
-                // Materialize tool calls (dropping empty slots if any).
-                var calls_list: std.ArrayList(ToolCall) = .empty;
-                errdefer {
-                    for (calls_list.items) |tc| tc.deinit(a);
-                    calls_list.deinit(a);
-                }
-                for (acc.tool_calls.items, 0..) |*ptc, idx| {
-                    if (ptc.name.items.len == 0) continue;
-                    const tc_id = if (ptc.id.items.len > 0)
-                        a.dupe(u8, ptc.id.items) catch break
-                    else
-                        std.fmt.allocPrint(a, "call_{d}_{d}", .{ turn_no, idx }) catch break;
-                    errdefer a.free(tc_id);
-                    const tc_name = a.dupe(u8, ptc.name.items) catch {
-                        a.free(tc_id);
-                        break;
-                    };
-                    const tc_args = a.dupe(u8, if (ptc.arguments.items.len > 0) ptc.arguments.items else "{}") catch {
-                        a.free(tc_id);
-                        a.free(tc_name);
-                        break;
-                    };
-                    calls_list.append(a, .{ .id = tc_id, .name = tc_name, .arguments = tc_args }) catch {
-                        a.free(tc_id);
-                        a.free(tc_name);
-                        a.free(tc_args);
-                        break;
-                    };
-                }
-                const owned_calls = calls_list.toOwnedSlice(a) catch {
-                    for (calls_list.items) |tc| tc.deinit(a);
-                    calls_list.deinit(a);
+                // Materialize tool calls (dropping empty slots if any); fail the turn on any OOM
+                // rather than silently truncating the batch or settling to empty `.idle`.
+                const owned_calls = materializeToolCalls(a, acc.tool_calls.items, turn_no) catch {
                     self.settleErrorMessage("out of memory recording tool calls");
                     break;
                 };
@@ -5206,7 +5234,7 @@ test "mcp_native_worker: emits all 6 worker_log categories, thinking_preview, an
     try std.testing.expect(std.mem.indexOf(u8, disk_data, "\"category\":\"usage\"") != null);
 
     // Query `WorkerLog` and assert ALL 6 categories are populated!
-    const qjson = try tel.log.?.queryJsonWithLive(a, "logw1", "log-native", null, 0, 200, null);
+    const qjson = try tel.getLog().?.queryJsonWithLive(a, "logw1", "log-native", null, 0, 200, null);
     defer a.free(qjson);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, qjson, .{});
     defer parsed.deinit();
@@ -6176,7 +6204,7 @@ test "mcp_native_worker: deliverBoardMessageWithSeqFiltered enforces StateFilter
 
     // None of the skipped/exited attempts above should have written a board log entry.
     {
-        const log_json = try tel.log.?.queryJsonWithLive(a, "w1", "alice", .board, 0, 50, null);
+        const log_json = try tel.getLog().?.queryJsonWithLive(a, "w1", "alice", .board, 0, 50, null);
         defer a.free(log_json);
         var p = try std.json.parseFromSlice(std.json.Value, a, log_json, .{});
         defer p.deinit();
@@ -6410,7 +6438,7 @@ test "mcp_native_worker: updateTurnBudget live non-interrupting delta, max_turns
     try std.testing.expectError(error.WorkerNotRunning, nw.updateTurnBudget(.{ .delta = 32 }));
 
     // Lifecycle log recorded `max_turns_updated`.
-    const log_json = try tel.log.?.queryJsonWithLive(a, "w1", "topup", .lifecycle, 0, 50, null);
+    const log_json = try tel.getLog().?.queryJsonWithLive(a, "w1", "topup", .lifecycle, 0, 50, null);
     defer a.free(log_json);
     try std.testing.expect(std.mem.indexOf(u8, log_json, "\"max_turns_updated\"") != null);
 }
@@ -6585,4 +6613,46 @@ test "mcp_native_worker: steer and followUp never deadlock, leak, or double-free
         try std.testing.expect(tel.aborted);
         tel.mu.unlock(io);
     }
+}
+
+test "native_worker: ST-3 materializeToolCalls propagates OutOfMemory at idx==0 and idx>0 with zero leaks or truncation" {
+    const a = std.testing.allocator;
+
+    var pending: [3]PendingToolCall = .{ .{}, .{}, .{} };
+    defer for (&pending) |*p| p.deinit(a);
+
+    // Slot 0: explicit id, name, and arguments.
+    try pending[0].id.appendSlice(a, "tc-0");
+    try pending[0].name.appendSlice(a, "read_file");
+    try pending[0].arguments.appendSlice(a, "{\"path\":\"a.txt\"}");
+    // Slot 1: empty slot (must be skipped cleanly).
+    // Slot 2: omitted id (synthesizes `call_7_2`) and empty arguments (defaults to `{}`).
+    try pending[2].name.appendSlice(a, "bash");
+
+    var oom_count: usize = 0;
+    var succeeded = false;
+    for (0..32) |fail_idx| {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        if (materializeToolCalls(fa.allocator(), &pending, 7)) |calls| {
+            defer {
+                for (calls) |tc| tc.deinit(fa.allocator());
+                fa.allocator().free(calls);
+            }
+            try std.testing.expectEqual(@as(usize, 2), calls.len);
+            try std.testing.expectEqualStrings("tc-0", calls[0].id);
+            try std.testing.expectEqualStrings("read_file", calls[0].name);
+            try std.testing.expectEqualStrings("{\"path\":\"a.txt\"}", calls[0].arguments);
+            try std.testing.expectEqualStrings("call_7_2", calls[1].id);
+            try std.testing.expectEqualStrings("bash", calls[1].name);
+            try std.testing.expectEqualStrings("{}", calls[1].arguments);
+            succeeded = true;
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            oom_count += 1;
+        }
+    }
+    try std.testing.expect(succeeded);
+    // At least 3 allocations for slot 0 (id/name/args) + list grow + 3 allocations for slot 2 (id/name/args).
+    try std.testing.expect(oom_count >= 7);
 }
