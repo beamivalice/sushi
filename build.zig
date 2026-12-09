@@ -124,11 +124,12 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // stb_image for JPEG/PNG decoding in the vision pipeline
+    // stb_image + macOS ImageIO (JPEG / large PNG) for image decoding in the vision pipeline
     mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
     mod.addCSourceFile(.{ .file = b.path("lib/dflash_cache_space.c"), .flags = &.{"-O2"} });
     mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
     addVideoFrames(b, mod);
+    linkImageIO(mod, target);
     mod.addIncludePath(b.path("lib"));
 
     // The staged MLX library path must precede Homebrew's.
@@ -251,6 +252,7 @@ pub fn build(b: *std.Build) void {
             host_mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
             host_mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
             addVideoFrames(b, host_mod);
+            linkImageIO(host_mod, target);
             host_mod.addIncludePath(b.path("lib"));
             host_mod.addImport("webp", webp_mod);
             addTpShim(b, host_mod, target, optimize, strip, macos_sdk);
@@ -726,6 +728,12 @@ fn addVideoFrames(b: *std.Build, module: *std.Build.Module) void {
     module.addCSourceFile(.{ .file = b.path("lib/video_frames.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
     module.linkFramework("AVFoundation", .{});
     module.linkFramework("CoreMedia", .{});
+    module.linkFramework("CoreGraphics", .{});
+}
+
+fn linkImageIO(module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    if (target.result.os.tag != .macos) return;
+    module.linkFramework("ImageIO", .{});
     module.linkFramework("CoreGraphics", .{});
 }
 
@@ -1399,6 +1407,7 @@ fn makeMlxTestModule(
     m.addCSourceFile(.{ .file = b.path("lib/dflash_cache_space.c"), .flags = &.{"-O2"} });
     m.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
     addVideoFrames(b, m);
+    linkImageIO(m, env.target);
     m.addIncludePath(b.path("lib"));
     m.linkSystemLibrary("c++", .{});
     addMlxLib(b, m);
