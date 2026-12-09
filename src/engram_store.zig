@@ -2799,6 +2799,20 @@ test "engram_store BatchPool: narrow and wide sorted dedup gathers integrate wit
             return true;
         }
 
+        fn readSingleAwaitCondvar(raw_ctx: *const anyopaque, row_id: i64, region: usize, buf: []u8) bool {
+            const p: *const BatchPool = @ptrCast(@alignCast(raw_ctx));
+            if (row_id == 0) {
+                const io = std.Io.Threaded.global_single_threaded.io();
+                // Ensure the caller thread enters `part_done_cv.wait` before the fast in-memory
+                // workers finish all 40 rows (prevents ReleaseFast races on high-core hosts).
+                var spins: usize = 0;
+                while (p.condvar_waits.load(.acquire) == 0 and spins < 500) : (spins += 1) {
+                    std.Io.sleep(io, .fromMicroseconds(100), .awake) catch {};
+                }
+            }
+            return readSingle(raw_ctx, row_id, region, buf);
+        }
+
         const EmitCtx = struct {
             out: []u8,
             fn emit(raw_ctx: *anyopaque, raw: []const u8, refs: []const BatchPool.RowRead) void {
@@ -2845,7 +2859,7 @@ test "engram_store BatchPool: narrow and wide sorted dedup gathers integrate wit
     var emit2: FakeStore.EmitCtx = .{ .out = out2 };
 
     pool.caller_participates = false;
-    try testing.expect(try pool.runWide(a, &dummy, FakeStore.readSingle, &cache2, FakeStore.ROW_LEN, &wide_ids, &emit1, FakeStore.EmitCtx.emit));
+    try testing.expect(try pool.runWide(a, pool, FakeStore.readSingleAwaitCondvar, &cache2, FakeStore.ROW_LEN, &wide_ids, &emit1, FakeStore.EmitCtx.emit));
     try testing.expectEqual(@as(u64, 40), pool.wide_preads.load(.monotonic));
     try testing.expect(pool.condvar_waits.load(.monotonic) > 0);
     for (wide_ids, 0..) |rid, idx| {
