@@ -1867,7 +1867,7 @@ test "DeepSeek ablation reserves eager storage beside a mounted plain arena" {
     l.served_context.store(262144, .release);
     const peer_end = 262144 + dsv41_config.verify_rows;
     const seqs = [_]u64{ 1 + 64 + dsv41_config.verify_rows, peer_end, peer_end, peer_end };
-    const hold = bills_policy.archHook("ablationWorkspace", u64, &config, .{ @as(usize, 1), @as(u32, 64) }).?;
+    const hold = bills_policy.billingOf(&config).ablation_workspace.?(&config, 1, 64).?;
     try std.testing.expect(hold >= dsv41_bill.joinedCapOnWith(c, true, &seqs, true));
     try std.testing.expect(hold >= dsv41_bill.joinedGroupsCapOnWith(c, true, &.{ 1, 1, 2, 4 }, &seqs, true));
     l.context.store(c.max_pos, .release);

@@ -22,7 +22,7 @@ const hidden_capture = @import("../hidden_capture.zig");
 const imatrix = @import("../imatrix.zig");
 const kld = @import("../kld.zig");
 const registry = @import("registry.zig");
-const spec = @import("spec.zig");
+const spec = @import("config.zig");
 
 fn hasOp(comptime tag: registry.Tag, comptime name: []const u8) bool {
     const Mod = registry.Mod(tag);

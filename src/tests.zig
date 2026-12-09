@@ -46,21 +46,14 @@ test {
     _ = @import("repack_stamp_test.zig");
     _ = @import("transient_peak.zig");
     _ = @import("vision_common.zig");
-    _ = @import("arch/admission.zig");
-    _ = @import("arch/arch_state.zig");
-    _ = @import("arch/config.zig");
-    _ = @import("arch/cooler.zig");
     _ = @import("arch/cooler_pipelines.zig");
     _ = @import("arch/drafter.zig");
     _ = @import("arch/handle.zig");
-    _ = @import("arch/life.zig");
-    _ = @import("arch/load.zig");
     _ = @import("arch/media.zig");
     _ = @import("arch/offline.zig");
     _ = @import("arch/prefix.zig");
     _ = @import("arch/registry_test.zig");
     _ = @import("arch/sched.zig");
-    _ = @import("arch/spec.zig");
     _ = @import("arch/spec_dispatch.zig");
     _ = @import("tp.zig");
 }

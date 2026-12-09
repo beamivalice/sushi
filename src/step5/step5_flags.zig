@@ -6,7 +6,7 @@ const model = @import("../model.zig");
 const flags = @import("../arch/flags.zig");
 const drafter_rows = @import("../drafter_rows.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
-const arch_serve = @import("../arch/serve.zig");
+const arch_serve = @import("../arch/handle.zig");
 const log = @import("../log.zig");
 
 pub const think_rank = 1;

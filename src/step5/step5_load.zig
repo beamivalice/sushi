@@ -253,7 +253,7 @@ test "step5 load: release resident bytes across all 2,449 tensors match census (
 
 test "step5 load: streamed load keeps vision on by default and supports streamed MTP-3 on bf16_split and exl3_k4" {
     const model_load_settings = @import("../model_load/settings.zig");
-    const admission = @import("../arch/admission.zig");
+    const admission = @import("../arch/config.zig");
     const config = ModelConfig{ .model_type = "step5_vl", .has_vision = true };
     try std.testing.expect(model_load_settings.visionDefaultOn(&config, true));
     try std.testing.expect(model_load_settings.coldLoadVision(&config, true));

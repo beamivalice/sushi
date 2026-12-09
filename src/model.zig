@@ -1023,7 +1023,7 @@ pub const ModelConfig = struct {
     pub fn qsaScoreBankBytesPerToken(self: *const ModelConfig) u64 {
         if (self.fact("latent_kv")) return 0;
         if (self.indexer_budget == 0 or self.indexer_head_dim == 0) return 0;
-        if (@import("arch/kernels.zig").scoreFusedFor(self, 1, @intCast(self.indexer_n_heads), @intCast(self.indexer_head_dim))) return 0;
+        if (@import("arch/config.zig").scoreFusedFor(self, 1, @intCast(self.indexer_n_heads), @intCast(self.indexer_head_dim))) return 0;
         const n = @as(u64, self.attnCacheLayerCount());
         const hd = @as(u64, self.indexer_head_dim);
         const ratio = @max(@as(u64, self.indexer_compress_ratio), 1);
@@ -1133,13 +1133,13 @@ pub const ModelConfig = struct {
     /// The cache-favoring pick's native router penalty (`--expert-cache-bias`): presets resolve per architecture,
     /// raw floats pass through in router units, `off` / `0` is exact.
     pub fn expertCacheBias(self: *const ModelConfig) f32 {
-        return self.expertCacheBiasSetting().resolve(@import("arch/admission.zig").cacheBiasScale(self));
+        return self.expertCacheBiasSetting().resolve(@import("arch/config.zig").cacheBiasScale(self));
     }
 
     /// The cache-favoring pick's effective native router penalty for this model's arch + layout: 0 when the layout's
     /// router does not bias picks (`ExpertStreamTraits.cache_bias == false`).
     pub fn effectiveExpertCacheBias(self: *const ModelConfig) f32 {
-        const admission = @import("arch/admission.zig");
+        const admission = @import("arch/config.zig");
         if (!admission.expertStream(self).cache_bias) return 0;
         return self.expertCacheBias();
     }

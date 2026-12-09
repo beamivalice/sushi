@@ -704,7 +704,7 @@ test "step5 mtp: missing MTP weights returns null cleanly and billing helpers ma
     // Verify Step-5 `Ctx.verifyRowsMax` caps `[mtp] depth range` at 3 (not fallback 8) when exposed.
     if (comptime @hasDecl(step5_state.Ctx, "verifyRowsMax")) {
         var mc: model_mod.ModelConfig = .{ .model_type = "step5_vl", .step5 = release };
-        try testing.expectEqual(@as(?usize, 4), @import("../arch/arch_state.zig").verifyRowsMax(&mc));
+        try testing.expectEqual(@as(?usize, 4), @import("../arch/handle.zig").verifyRowsMax(&mc));
         try testing.expectEqual(@as(u32, 3), @import("../mtp_policy.zig").mtpVerifyDraftsMax(&mc));
     }
 }

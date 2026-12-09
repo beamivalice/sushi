@@ -189,7 +189,7 @@ pub fn workspaceBytes(experts: u16, expert_bytes: u64, shape: quant.StoreShape) 
     return std.math.add(u64, try std.math.mul(u64, one, shape.union_sets), shape.union_meta_bytes);
 }
 
-pub const MTP_UNSUPPORTED: []const u8 = @import("arch/admission.zig").mtp_unsupported;
+pub const MTP_UNSUPPORTED: []const u8 = @import("arch/config.zig").mtp_unsupported;
 
 /// A streamed load of a supported pack keeps the MTP head, with its own experts, resident and
 /// verifies on the streamed decode path.

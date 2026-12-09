@@ -31,10 +31,10 @@ const layer_weights = @import("layer_weights.zig");
 const linear_mod = @import("linear.zig");
 const Linear = linear_mod.Linear;
 const forward_diag = @import("forward_diag.zig");
-const arch_life = @import("arch/life.zig");
-const arch_admission = @import("arch/admission.zig");
+const arch_life = @import("arch/handle.zig");
+const arch_admission = @import("arch/config.zig");
 const arch_registry = @import("arch/registry.zig");
-const arch_state_mod = @import("arch/arch_state.zig");
+const arch_state_mod = @import("arch/handle.zig");
 pub const DenseKVView = kv_cache.DenseKVView;
 pub const KVCache = kv_cache.KVCache;
 pub const Hold = kv_cache.Hold;
@@ -333,7 +333,6 @@ pub const TrunkCells = struct {
         }
     }
 };
-
 
 pub var mtp_verify_shared_rows_calls: u64 = 0;
 pub var mtp_verify_shared_gate_rows_calls: u64 = 0;
@@ -887,153 +886,153 @@ pub const Trunk = struct {
         };
     }
 
-fn dimHint(v: u32) ?u32 {
-    return if (v > 0) v else null;
-}
-
-fn recordAffineLinear(config: *ModelConfig, lin: *const Linear, in_hint: ?u32) !void {
-    const info = lin.affinePrefillInfo(config, in_hint);
-    if (info.shared_int8_eligible) {
-        config.affine_prefill.has_int8_dense = true;
-        config.affine_prefill.recordDenseSpec(info.is_f16, info.bits, info.group_size, info.out_dim % 64 == 0);
-        config.affine_prefill.recordDenseGs(info.group_size);
-        config.affine_prefill.max_int8_dense_in = @max(config.affine_prefill.max_int8_dense_in, info.in_dim);
+    fn dimHint(v: u32) ?u32 {
+        return if (v > 0) v else null;
     }
-    switch (info.kind) {
-        .none, .int8_nax => {},
-        .dq_fallback => {
+
+    fn recordAffineLinear(config: *ModelConfig, lin: *const Linear, in_hint: ?u32) !void {
+        const info = lin.affinePrefillInfo(config, in_hint);
+        if (info.shared_int8_eligible) {
+            config.affine_prefill.has_int8_dense = true;
+            config.affine_prefill.recordDenseSpec(info.is_f16, info.bits, info.group_size, info.out_dim % 64 == 0);
+            config.affine_prefill.recordDenseGs(info.group_size);
+            config.affine_prefill.max_int8_dense_in = @max(config.affine_prefill.max_int8_dense_in, info.in_dim);
+        }
+        switch (info.kind) {
+            .none, .int8_nax => {},
+            .dq_fallback => {
+                config.affine_prefill.has_dq_fallback = true;
+                config.affine_prefill.max_dq_weight_bytes = @max(
+                    config.affine_prefill.max_dq_weight_bytes,
+                    info.out_dim *| info.in_dim *| 2,
+                );
+            },
+        }
+    }
+
+    fn recordAffineSwitch(
+        config: *ModelConfig,
+        w: mlx.mlx_array,
+        s: mlx.mlx_array,
+        b: mlx.mlx_array,
+        qp: layer_weights.QuantParams,
+        in_hint: ?u32,
+    ) void {
+        if (w.ctx == null or s.ctx == null or b.ctx == null or qp.mode != .affine or qp.bits == 0) return;
+        if (trunk_stq.isStq(w)) return;
+        const wsh = mlx.getShape(w);
+        const in_dim: u64 = if (wsh.len >= 2) blk: {
+            const w_cols = std.math.cast(u64, wsh[wsh.len - 1]) orelse break :blk @as(u64, in_hint orelse 0);
+            break :blk (w_cols *| 32) / qp.bits;
+        } else @as(u64, in_hint orelse 0);
+        const s_dt = mlx.mlx_array_dtype(s);
+        const dt_ok = s_dt == .bfloat16 or s_dt == .float16;
+        if (dt_ok and @import("affine_int8_nax.zig").covers(qp.bits, qp.group_size) and in_dim > 0 and in_dim % qp.group_size == 0) {
+            config.affine_prefill.has_int8_moe = true;
+            config.affine_prefill.max_int8_moe_in = @max(config.affine_prefill.max_int8_moe_in, in_dim);
+            config.affine_prefill.recordMoeGs(qp.group_size);
+            const aligned_n = if (wsh.len == 3 and wsh[1] > 0) @mod(wsh[1], 64) == 0 else true;
+            config.affine_prefill.recordGatherSpec(s_dt == .float16, qp.bits, qp.group_size, aligned_n);
+        } else {
             config.affine_prefill.has_dq_fallback = true;
-            config.affine_prefill.max_dq_weight_bytes = @max(
-                config.affine_prefill.max_dq_weight_bytes,
-                info.out_dim *| info.in_dim *| 2,
-            );
-        },
+        }
     }
-}
 
-fn recordAffineSwitch(
-    config: *ModelConfig,
-    w: mlx.mlx_array,
-    s: mlx.mlx_array,
-    b: mlx.mlx_array,
-    qp: layer_weights.QuantParams,
-    in_hint: ?u32,
-) void {
-    if (w.ctx == null or s.ctx == null or b.ctx == null or qp.mode != .affine or qp.bits == 0) return;
-    if (trunk_stq.isStq(w)) return;
-    const wsh = mlx.getShape(w);
-    const in_dim: u64 = if (wsh.len >= 2) blk: {
-        const w_cols = std.math.cast(u64, wsh[wsh.len - 1]) orelse break :blk @as(u64, in_hint orelse 0);
-        break :blk (w_cols *| 32) / qp.bits;
-    } else @as(u64, in_hint orelse 0);
-    const s_dt = mlx.mlx_array_dtype(s);
-    const dt_ok = s_dt == .bfloat16 or s_dt == .float16;
-    if (dt_ok and @import("affine_int8_nax.zig").covers(qp.bits, qp.group_size) and in_dim > 0 and in_dim % qp.group_size == 0) {
-        config.affine_prefill.has_int8_moe = true;
-        config.affine_prefill.max_int8_moe_in = @max(config.affine_prefill.max_int8_moe_in, in_dim);
-        config.affine_prefill.recordMoeGs(qp.group_size);
-        const aligned_n = if (wsh.len == 3 and wsh[1] > 0) @mod(wsh[1], 64) == 0 else true;
-        config.affine_prefill.recordGatherSpec(s_dt == .float16, qp.bits, qp.group_size, aligned_n);
-    } else {
-        config.affine_prefill.has_dq_fallback = true;
+    fn scanHcLinears(config: *ModelConfig, hc: *const layer_weights.HcWeights) !void {
+        const hc_in: ?u32 = if (config.hc_count > 0 and config.hidden_size > 0) config.hc_count *| config.hidden_size else null;
+        const down_sh = mlx.getShape(hc.down_w);
+        const up_in: ?u32 = if (down_sh.len >= 2 and down_sh[0] > 0) std.math.cast(u32, down_sh[0]) else null;
+        try recordAffineLinear(config, &hc.down, hc_in);
+        try recordAffineLinear(config, &hc.up, up_in);
+        try recordAffineLinear(config, &hc.inject, hc_in);
     }
-}
 
-fn scanHcLinears(config: *ModelConfig, hc: *const layer_weights.HcWeights) !void {
-    const hc_in: ?u32 = if (config.hc_count > 0 and config.hidden_size > 0) config.hc_count *| config.hidden_size else null;
-    const down_sh = mlx.getShape(hc.down_w);
-    const up_in: ?u32 = if (down_sh.len >= 2 and down_sh[0] > 0) std.math.cast(u32, down_sh[0]) else null;
-    try recordAffineLinear(config, &hc.down, hc_in);
-    try recordAffineLinear(config, &hc.up, up_in);
-    try recordAffineLinear(config, &hc.inject, hc_in);
-}
-
-fn scanLayerLinears(config: *ModelConfig, lw: *const layer_weights.MoeLayerWeights, layer_idx: u32) !void {
-    const hidden = dimHint(config.hidden_size);
-    if (lw.hc_attn) |*hc| try scanHcLinears(config, hc);
-    if (lw.hc_mlp) |*hc| try scanHcLinears(config, hc);
-    if (lw.ple) |*ple| {
-        try recordAffineLinear(config, &ple.key, hidden);
-        try recordAffineLinear(config, &ple.value, hidden);
-    }
-    switch (lw.attn) {
-        .full => |*fa| {
-            const o_width: u32 = if (config.isMla() and config.mla_v_head_dim > 0)
-                config.num_attention_heads *| config.mla_v_head_dim
-            else
-                config.layerNumHeads(layer_idx) *| config.layerVHeadDim(layer_idx);
-            try recordAffineLinear(config, &fa.q, hidden);
-            try recordAffineLinear(config, &fa.k, hidden);
-            try recordAffineLinear(config, &fa.v, hidden);
-            try recordAffineLinear(config, &fa.o, dimHint(o_width));
-            try recordAffineLinear(config, &fa.idx_qk, hidden);
-        },
-        .linear => |*la| {
-            const out_in = dimHint(config.linear_num_value_heads *| config.linear_value_head_dim);
-            try recordAffineLinear(config, &la.qkv, hidden);
-            try recordAffineLinear(config, &la.z, hidden);
-            try recordAffineLinear(config, &la.a, hidden);
-            try recordAffineLinear(config, &la.b, hidden);
-            try recordAffineLinear(config, &la.ab, hidden);
-            try recordAffineLinear(config, &la.out, out_in);
-        },
-    }
-    switch (lw.mlp) {
-        .dense => |*dw| {
-            try recordAffineLinear(config, &dw.gate, hidden);
-            try recordAffineLinear(config, &dw.up, hidden);
-            try recordAffineLinear(config, &dw.down, dimHint(config.intermediate_size));
-        },
-        .moe => |*mw| {
-            try recordAffineLinear(config, &mw.router, hidden);
-            try recordAffineLinear(config, &mw.shared_expert_gate, hidden);
-            try recordAffineLinear(config, &mw.shared_gate, hidden);
-            try recordAffineLinear(config, &mw.shared_up, hidden);
-            try recordAffineLinear(config, &mw.shared_down, dimHint(config.shared_expert_intermediate_size));
-            if (config.expert_layout != .exl3_k4) {
-                if (mw.switch_qp) |qps| {
-                    const expert_in = dimHint(if (config.expert_hidden != 0) config.expert_hidden else config.hidden_size);
-                    const inter_in = dimHint(config.moe_intermediate_size);
-                    recordAffineSwitch(config, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, qps[0], expert_in);
-                    recordAffineSwitch(config, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, qps[1], expert_in);
-                    recordAffineSwitch(config, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, qps[2], inter_in);
+    fn scanLayerLinears(config: *ModelConfig, lw: *const layer_weights.MoeLayerWeights, layer_idx: u32) !void {
+        const hidden = dimHint(config.hidden_size);
+        if (lw.hc_attn) |*hc| try scanHcLinears(config, hc);
+        if (lw.hc_mlp) |*hc| try scanHcLinears(config, hc);
+        if (lw.ple) |*ple| {
+            try recordAffineLinear(config, &ple.key, hidden);
+            try recordAffineLinear(config, &ple.value, hidden);
+        }
+        switch (lw.attn) {
+            .full => |*fa| {
+                const o_width: u32 = if (config.isMla() and config.mla_v_head_dim > 0)
+                    config.num_attention_heads *| config.mla_v_head_dim
+                else
+                    config.layerNumHeads(layer_idx) *| config.layerVHeadDim(layer_idx);
+                try recordAffineLinear(config, &fa.q, hidden);
+                try recordAffineLinear(config, &fa.k, hidden);
+                try recordAffineLinear(config, &fa.v, hidden);
+                try recordAffineLinear(config, &fa.o, dimHint(o_width));
+                try recordAffineLinear(config, &fa.idx_qk, hidden);
+            },
+            .linear => |*la| {
+                const out_in = dimHint(config.linear_num_value_heads *| config.linear_value_head_dim);
+                try recordAffineLinear(config, &la.qkv, hidden);
+                try recordAffineLinear(config, &la.z, hidden);
+                try recordAffineLinear(config, &la.a, hidden);
+                try recordAffineLinear(config, &la.b, hidden);
+                try recordAffineLinear(config, &la.ab, hidden);
+                try recordAffineLinear(config, &la.out, out_in);
+            },
+        }
+        switch (lw.mlp) {
+            .dense => |*dw| {
+                try recordAffineLinear(config, &dw.gate, hidden);
+                try recordAffineLinear(config, &dw.up, hidden);
+                try recordAffineLinear(config, &dw.down, dimHint(config.intermediate_size));
+            },
+            .moe => |*mw| {
+                try recordAffineLinear(config, &mw.router, hidden);
+                try recordAffineLinear(config, &mw.shared_expert_gate, hidden);
+                try recordAffineLinear(config, &mw.shared_gate, hidden);
+                try recordAffineLinear(config, &mw.shared_up, hidden);
+                try recordAffineLinear(config, &mw.shared_down, dimHint(config.shared_expert_intermediate_size));
+                if (config.expert_layout != .exl3_k4) {
+                    if (mw.switch_qp) |qps| {
+                        const expert_in = dimHint(if (config.expert_hidden != 0) config.expert_hidden else config.hidden_size);
+                        const inter_in = dimHint(config.moe_intermediate_size);
+                        recordAffineSwitch(config, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, qps[0], expert_in);
+                        recordAffineSwitch(config, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, qps[1], expert_in);
+                        recordAffineSwitch(config, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, qps[2], inter_in);
+                    }
                 }
-            }
-        },
+            },
+        }
     }
-}
 
-/// Scans every bound linear bank and non-trellis MoE switch bank on a constructed trunk to
-/// stamp exact INT8 NAX coverage, maximum projection widths, and fallback DQ weight size.
-fn scanAffinePrefillProfile(
-    config: *ModelConfig,
-    lm_head: *const Linear,
-    moe_layers: []const layer_weights.MoeLayerWeights,
-    state: *const arch_state_mod.State,
-) !void {
-    config.affine_prefill = .{ .scanned = true };
-    const hidden = dimHint(config.hidden_size);
-    try recordAffineLinear(config, lm_head, hidden);
-    for (moe_layers, 0..) |*lw, i| {
-        try scanLayerLinears(config, lw, @intCast(i));
-    }
-    if (comptime @hasField(arch_state_mod.State, "qwen4")) {
-        const q4 = &state.qwen4;
-        if (comptime @TypeOf(q4.*) != void) {
-            if (@hasField(@TypeOf(q4.*), "mixer")) {
-                if (q4.mixer) |*mx| try scanHcLinears(config, mx);
-            }
-            if (@hasField(@TypeOf(q4.*), "mtp")) {
-                if (q4.mtp) |*mtp| {
-                    try recordAffineLinear(config, &mtp.fc_emb, hidden);
-                    try recordAffineLinear(config, &mtp.fc_hid, hidden);
-                    try scanHcLinears(config, &mtp.mixer);
-                    try scanLayerLinears(config, &mtp.layer, config.num_hidden_layers);
+    /// Scans every bound linear bank and non-trellis MoE switch bank on a constructed trunk to
+    /// stamp exact INT8 NAX coverage, maximum projection widths, and fallback DQ weight size.
+    fn scanAffinePrefillProfile(
+        config: *ModelConfig,
+        lm_head: *const Linear,
+        moe_layers: []const layer_weights.MoeLayerWeights,
+        state: *const arch_state_mod.State,
+    ) !void {
+        config.affine_prefill = .{ .scanned = true };
+        const hidden = dimHint(config.hidden_size);
+        try recordAffineLinear(config, lm_head, hidden);
+        for (moe_layers, 0..) |*lw, i| {
+            try scanLayerLinears(config, lw, @intCast(i));
+        }
+        if (comptime @hasField(arch_state_mod.State, "qwen4")) {
+            const q4 = &state.qwen4;
+            if (comptime @TypeOf(q4.*) != void) {
+                if (@hasField(@TypeOf(q4.*), "mixer")) {
+                    if (q4.mixer) |*mx| try scanHcLinears(config, mx);
+                }
+                if (@hasField(@TypeOf(q4.*), "mtp")) {
+                    if (q4.mtp) |*mtp| {
+                        try recordAffineLinear(config, &mtp.fc_emb, hidden);
+                        try recordAffineLinear(config, &mtp.fc_hid, hidden);
+                        try scanHcLinears(config, &mtp.mixer);
+                        try scanLayerLinears(config, &mtp.layer, config.num_hidden_layers);
+                    }
                 }
             }
         }
     }
-}
 
     /// The arch-neutral part of `resetCache`: KV cache and SSM entries back to empty.
     pub fn resetTrunk(self: *Trunk) !void {

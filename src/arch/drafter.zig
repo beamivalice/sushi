@@ -19,36 +19,53 @@ const trunk = @import("../trunk.zig");
 const Trunk = trunk.Trunk;
 const KVCache = trunk.KVCache;
 
-fn drafterOf(comptime name: []const u8) type {
-    return registry.Mod(@field(registry.Tag, name)).drafter;
+fn SpecType(comptime name: []const u8) type {
+    return registry.Mod(@field(registry.Tag, name)).SpecTypes;
 }
 
-fn namesWith(comptime decl: []const u8) []const []const u8 {
+fn specOf(comptime name: []const u8) SpecType(name) {
+    return registry.Mod(@field(registry.Tag, name)).spec_traits;
+}
+
+fn specOfTag(comptime t: registry.Tag) registry.Mod(t).SpecTypes {
+    return registry.Mod(t).spec_traits;
+}
+
+const UnionKind = enum { head, cache };
+
+fn namesWithType(comptime which: UnionKind) []const []const u8 {
     comptime {
         var out: []const []const u8 = &.{};
         for (std.meta.fieldNames(registry.Tag)) |n| {
-            if (@hasDecl(drafterOf(n), decl)) out = out ++ &[_][]const u8{n};
+            const T = switch (which) {
+                .head => SpecType(n).Head,
+                .cache => SpecType(n).Cache,
+            };
+            if (T != void) out = out ++ &[_][]const u8{n};
         }
         return out;
     }
 }
 
-/// One prong per registered arch whose drafter declares `decl`, typed by it.
-fn UnionOf(comptime decl: []const u8) type {
-    const names = comptime namesWith(decl);
+/// One prong per registered arch whose `spec_traits` declares a non-void `Head` or `Cache`, typed by it.
+fn UnionOf(comptime which: UnionKind) type {
+    const names = comptime namesWithType(which);
     if (names.len == 0) return union(enum) {};
     var values: [names.len]u8 = undefined;
     var types: [names.len]type = undefined;
     for (names, 0..) |n, i| {
         values[i] = i;
-        types[i] = @field(drafterOf(n), decl);
+        types[i] = switch (which) {
+            .head => SpecType(n).Head,
+            .cache => SpecType(n).Cache,
+        };
     }
     const Tag = @Enum(u8, .exhaustive, names, &values);
     return @Union(.auto, Tag, names, &types, &@splat(.{}));
 }
 
-const HeadUnion = UnionOf("Head");
-const CacheUnion = UnionOf("Cache");
+const HeadUnion = UnionOf(.head);
+const CacheUnion = UnionOf(.cache);
 /// With no built head / head cache the union is empty: no such value exists, so a dispatch over it is unreachable.
 /// Store `void` (zero-sized, inhabited) in the wrapper struct so `?Drafter` / `?DraftCache` never wraps an
 /// uninhabited `union(enum) {}` (which triggers a Zig 0.17.1 LLVM 22.1.8 bitcode writer `Invalid record` error).
@@ -61,8 +78,8 @@ pub const Drafter = struct {
     pub const Cache = DraftCache;
     pub const Tag = std.meta.Tag(HeadUnion);
 
-    fn D(comptime t: Tag) type {
-        return drafterOf(@tagName(t));
+    fn S(comptime t: Tag) SpecType(@tagName(t)) {
+        return specOf(@tagName(t));
     }
 
     /// Is the arch registered as `name` built, with a head to draft from?
@@ -74,9 +91,8 @@ pub const Drafter = struct {
     /// request for MTP stands, `aux` is a head loaded beside the trunk (MiMo's), if any.
     pub fn fromModel(model: *Trunk, mtp_enabled: bool, aux: ?*anyopaque) ?Drafter {
         inline for (comptime std.meta.fieldNames(Tag)) |name| {
-            const M = drafterOf(name);
-            if (comptime @hasDecl(M, "headOf")) {
-                if (M.headOf(model, mtp_enabled, aux)) |h| return of(name, h);
+            if (comptime specOf(name).head_of) |f| {
+                if (f(model, mtp_enabled, aux)) |h| return of(name, h);
             }
         }
         return null;
@@ -90,19 +106,20 @@ pub const Drafter = struct {
     /// How this head drafts: shared code asks this and never the arch.
     pub fn kind(self: Drafter) spec_types.Kind {
         return if (no_heads) unreachable else switch (self.u) {
-            inline else => |_, t| D(t).head_kind,
+            inline else => |_, t| S(t).head_kind.?,
         };
     }
 
-    fn modUsesDrafterRounds(comptime Dmod: type) bool {
-        if (!@hasDecl(Dmod, "head_kind")) return false;
-        return Dmod.head_kind.blockDrafter() or (@hasDecl(Dmod, "uses_drafter_rounds") and Dmod.uses_drafter_rounds);
+    fn tagUsesDrafterRounds(comptime t: registry.Tag) bool {
+        const st = specOfTag(t);
+        const hk = st.head_kind orelse return false;
+        return hk.blockDrafter() or st.uses_drafter_rounds;
     }
 
-    /// True when this head runs through the shared `drafter_round.Rounds` loop (`spec_rounds`).
+    /// True when this head runs through the shared `drafter_round.Rounds` loop (`spec_round_traits`).
     pub fn usesDrafterRounds(self: Drafter) bool {
         return if (no_heads) unreachable else switch (self.u) {
-            inline else => |_, t| comptime modUsesDrafterRounds(D(t)),
+            inline else => |_, t| comptime tagUsesDrafterRounds(@field(registry.Tag, @tagName(t))),
         };
     }
 
@@ -110,8 +127,7 @@ pub const Drafter = struct {
     pub fn blockKindOf(model: *trunk.Trunk) ?spec_types.Kind {
         return switch (registry.handleOf(model)) {
             inline else => |_, t| comptime blk: {
-                if (!@hasDecl(registry.Mod(t), "drafter") or !@hasDecl(registry.Mod(t).drafter, "kinds")) break :blk null;
-                for (registry.Mod(t).drafter.kinds) |k| if (k.blockDrafter()) break :blk k;
+                for (specOfTag(t).kinds) |k| if (k.blockDrafter()) break :blk k;
                 break :blk null;
             },
         };
@@ -120,10 +136,7 @@ pub const Drafter = struct {
     /// The drafter kind of any arch that runs `drafter_round.Rounds` (`.dspark`, `.dfly2`, or `.mtp`), or null.
     pub fn roundKindOf(model: *trunk.Trunk) ?spec_types.Kind {
         return switch (registry.handleOf(model)) {
-            inline else => |_, t| comptime blk: {
-                if (!@hasDecl(registry.Mod(t), "drafter") or !modUsesDrafterRounds(registry.Mod(t).drafter)) break :blk null;
-                break :blk registry.Mod(t).drafter.head_kind;
-            },
+            inline else => |_, t| comptime if (tagUsesDrafterRounds(t)) specOfTag(t).head_kind else null,
         };
     }
 
@@ -131,14 +144,14 @@ pub const Drafter = struct {
     /// sticky-serial arm ask this.
     pub fn moduleOwned(self: Drafter) bool {
         return if (no_heads) unreachable else switch (self.u) {
-            inline else => |h, t| if (comptime @hasDecl(D(t), "moduleOwned")) D(t).moduleOwned(h) else false,
+            inline else => |h, t| if (comptime S(t).module_owned) |f| f(h) else false,
         };
     }
 
     /// Do several requests' chains build in one head forward?
     pub fn batchesHeadRows(self: Drafter) bool {
         return if (no_heads) unreachable else switch (self.u) {
-            inline else => |_, t| @hasDecl(D(t), "batches_head_rows") and D(t).batches_head_rows,
+            inline else => |_, t| S(t).batches_head_rows,
         };
     }
 
@@ -154,11 +167,11 @@ pub const Drafter = struct {
         outs: []mtp_mod.StepOut,
     ) !void {
         return if (no_heads) unreachable else switch (self.u) {
-            inline else => |h, t| if (comptime @hasDecl(D(t), "forwardBatchedStep")) blk: {
-                var arch_caches: [32]*const D(t).Cache = undefined;
+            inline else => |h, t| if (comptime S(t).forward_batched_step) |f| blk: {
+                var arch_caches: [32]*const SpecType(@tagName(t)).Cache = undefined;
                 if (caches.len > arch_caches.len) return error.MtpBatchTooWide;
                 for (caches, arch_caches[0..caches.len]) |c, *dst| dst.* = &@field(c.u, @tagName(t));
-                break :blk D(t).forwardBatchedStep(h, target, arch_caches[0..caches.len], rows, step, to, want, outs);
+                break :blk f(h, target, arch_caches[0..caches.len], rows, step, to, want, outs);
             } else error.DrafterHasNoBatchedRows,
         };
     }
@@ -171,8 +184,8 @@ pub const Drafter = struct {
         suppress_mask: ?mlx.mlx_array,
     ) !mlx.mlx_array {
         return if (no_heads) unreachable else switch (self.u) {
-            inline else => |h, t| if (comptime @hasDecl(D(t), "draftSelectBatched"))
-                D(t).draftSelectBatched(h, target, stacked_x, suppress_mask)
+            inline else => |h, t| if (comptime S(t).draft_select_batched) |f|
+                f(h, target, stacked_x, suppress_mask)
             else
                 error.DrafterHasNoBatchedRows,
         };
@@ -181,14 +194,14 @@ pub const Drafter = struct {
     /// Frees a head the engine allocated on its own (a head the trunk owns is freed with it).
     pub fn destroyHead(self: Drafter, allocator: std.mem.Allocator) void {
         if (no_heads) unreachable else switch (self.u) {
-            inline else => |h, t| if (comptime @hasDecl(D(t), "destroyHead")) D(t).destroyHead(h, allocator),
+            inline else => |h, t| if (comptime S(t).destroy_head) |f| f(h, allocator),
         }
     }
 
     pub fn makeCache(self: Drafter, allocator: std.mem.Allocator) !Cache {
         return if (no_heads) unreachable else switch (self.u) {
-            inline else => |h, t| if (comptime @hasDecl(D(t), "makeCache"))
-                Cache.of(@tagName(t), try D(t).makeCache(h, allocator))
+            inline else => |h, t| if (comptime S(t).make_cache) |f|
+                Cache.of(@tagName(t), try f(h, allocator))
             else
                 error.DrafterHasNoHeadCache,
         };
@@ -209,8 +222,8 @@ pub const Drafter = struct {
         host_ids: ?[]const u32,
     ) !mtp_mod.StepOut {
         return if (no_heads) unreachable else switch (self.u) {
-            inline else => |h, t| if (comptime @hasDecl(D(t), "forward"))
-                D(t).forward(h, target, &@field(cache.u, @tagName(t)), id_arr, hidden, rope_offset, want, mrope_ctx, host_ids)
+            inline else => |h, t| if (comptime S(t).forward) |f|
+                f(h, target, &@field(cache.u, @tagName(t)), id_arr, hidden, rope_offset, want, mrope_ctx, host_ids)
             else
                 error.DrafterHasNoHeadStep,
         };
@@ -228,8 +241,8 @@ pub const Drafter = struct {
         allocator: std.mem.Allocator,
     ) !void {
         return if (no_heads) unreachable else switch (self.u) {
-            inline else => |h, t| if (comptime @hasDecl(D(t), "appendHistory"))
-                D(t).appendHistory(h, target, &@field(cache.u, @tagName(t)), token_ids, hidden, rope_offset, mrope_ctx, allocator)
+            inline else => |h, t| if (comptime S(t).append_history) |f|
+                f(h, target, &@field(cache.u, @tagName(t)), token_ids, hidden, rope_offset, mrope_ctx, allocator)
             else
                 error.DrafterHasNoHeadStep,
         };
@@ -239,15 +252,15 @@ pub const Drafter = struct {
     /// re-score instead of a full draft-head projection and argmax.
     pub fn canRerankDrafts(self: Drafter) bool {
         return if (no_heads) unreachable else switch (self.u) {
-            inline else => |h, t| if (comptime @hasDecl(D(t), "canRerankDrafts")) D(t).canRerankDrafts(h) else false,
+            inline else => |h, t| if (comptime S(t).can_rerank_drafts) |f| f(h) else false,
         };
     }
 
     /// `x` is whatever the TARGET's lm_head consumes for this arm.
     pub fn draftSelect(self: Drafter, target: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !mlx.mlx_array {
         return if (no_heads) unreachable else switch (self.u) {
-            inline else => |h, t| if (comptime @hasDecl(D(t), "draftSelect"))
-                D(t).draftSelect(h, target, x, suppress_mask)
+            inline else => |h, t| if (comptime S(t).draft_select) |f|
+                f(h, target, x, suppress_mask)
             else
                 error.DrafterHasNoHeadStep,
         };
@@ -257,7 +270,7 @@ pub const Drafter = struct {
     /// unavailable. `x` is the same vector `draftSelect` takes.
     pub fn draftShortlist(self: Drafter, target: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !?mtp_mod.Shortlist {
         return if (no_heads) unreachable else switch (self.u) {
-            inline else => |h, t| if (comptime @hasDecl(D(t), "draftShortlist")) D(t).draftShortlist(h, target, x, suppress_mask) else null,
+            inline else => |h, t| if (comptime S(t).draft_shortlist) |f| f(h, target, x, suppress_mask) else null,
         };
     }
 
@@ -266,7 +279,7 @@ pub const Drafter = struct {
     /// would plan depths the measurement never covered.
     pub fn costSurface(self: Drafter, target: *const Trunk, kv: trunk.KVQuantConfig) spec_kind.MtpCostSurface {
         return if (no_heads) unreachable else switch (self.u) {
-            inline else => |h, t| if (comptime @hasDecl(D(t), "costSurface")) D(t).costSurface(h, target, kv) else .generic,
+            inline else => |h, t| if (comptime S(t).cost_surface) |f| f(h, target, kv) else .generic,
         };
     }
 
@@ -274,13 +287,13 @@ pub const Drafter = struct {
     /// head object itself, so it dies with the head and can never cross models.
     pub fn evSeed(self: Drafter) ?spec_types.EvSeed {
         return if (no_heads) unreachable else switch (self.u) {
-            inline else => |h, t| if (comptime @hasDecl(D(t), "evSeed")) D(t).evSeed(h) else null,
+            inline else => |h, t| if (comptime S(t).ev_seed) |f| f(h) else null,
         };
     }
 
     pub fn setEvSeed(self: Drafter, accept: [mtp_mod.MAX_DEPTH]f32, m_lo: u32) void {
         if (no_heads) unreachable else switch (self.u) {
-            inline else => |h, t| if (comptime @hasDecl(D(t), "setEvSeed")) D(t).setEvSeed(h, accept, m_lo),
+            inline else => |h, t| if (comptime S(t).set_ev_seed) |f| f(h, accept, m_lo),
         }
     }
 };
@@ -384,8 +397,8 @@ pub const DraftCache = struct {
 /// Does the arch running `model` list DFlash2 among its drafters?
 pub fn supportsDflash(model: *Trunk) bool {
     return switch (registry.handleOf(model)) {
-        inline else => |_, t| blk: {
-            inline for (registry.Mod(t).drafter.kinds) |k| if (k == .dflash2) break :blk true;
+        inline else => |_, t| comptime blk: {
+            for (specOfTag(t).kinds) |k| if (k == .dflash2) break :blk true;
             break :blk false;
         },
     };
@@ -397,53 +410,44 @@ pub const default_block: u32 = drafter_rows.default_block;
 /// The diagnostic switch the loaded model's block drafter reads, or `.off` when the arch has none.
 pub fn drafterDiag(xfm: *const Trunk) drafter_rows.Diag {
     return switch (xfm.arch) {
-        inline else => |t| if (comptime @hasDecl(registry.Mod(t).drafter, "drafterDiag"))
-            registry.Mod(t).drafter.drafterDiag()
-        else
-            .off,
+        inline else => |t| if (comptime specOfTag(t).drafter_diag) |f| f() else .off,
     };
 }
 
 /// Drafts one stage block holds on the loaded model, or `default_block` for an arch without block rounds.
 pub fn stageBlock(xfm: *const Trunk) u32 {
     return switch (xfm.arch) {
-        inline else => |t| if (comptime @hasDecl(registry.Mod(t).drafter, "stageBlock"))
-            registry.Mod(t).drafter.stageBlock(xfm)
-        else
-            default_block,
+        inline else => |t| if (comptime specOfTag(t).stage_block) |f| f(xfm) else default_block,
     };
 }
 
 /// Optional solo drafter cost priors for the loaded model, or null for `drafter_rows.Cost`'s defaults.
 pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
     return switch (xfm.arch) {
-        inline else => |t| if (comptime @hasDecl(registry.Mod(t).drafter, "soloCostPriors"))
-            registry.Mod(t).drafter.soloCostPriors(xfm)
-        else
-            null,
+        inline else => |t| if (comptime specOfTag(t).solo_cost_priors) |f| f(xfm) else null,
     };
 }
 
 /// Whether the loaded arch runs DFlash2 rounds on its own model for this request's sampling; false for an arch with none.
 pub fn nativeDflashEligible(xfm: *const Trunk, sampling: sampler.SamplingParams) bool {
     switch (xfm.arch) {
-        inline else => |t| return if (comptime @hasDecl(registry.Mod(t).drafter, "nativeEligible")) registry.Mod(t).drafter.nativeEligible(xfm, sampling) else false,
+        inline else => |t| return if (comptime specOfTag(t).native_eligible) |f| f(xfm, sampling) else false,
     }
 }
 
 /// Takes the native verifier's capacity right after prefill, inside the request's admission bill.
 pub fn reserveNativeDflash(config: *const model_mod.ModelConfig, ctx: trunk.ForwardCtx, assistant_cache: *const KVCache, max_tokens: u32, s: mlx.mlx_stream) !void {
     inline for (comptime std.meta.fieldNames(registry.Tag)) |name| {
-        if (comptime @hasDecl(drafterOf(name), "reserveNative")) return drafterOf(name).reserveNative(config, ctx, assistant_cache, max_tokens, s);
+        if (comptime specOf(name).reserve_native) |f| return f(config, ctx, assistant_cache, max_tokens, s);
     }
     return error.NoNativeDflash;
 }
 
-/// The folders the built archs' packs ship a drafter in beside the model files (`shipped_subdir` of a drafter module).
+/// The folders the built archs' packs ship a drafter in beside the model files (`shipped_subdir` of `spec_traits`).
 pub const shipped_subdirs = blk: {
     var out: []const []const u8 = &.{};
     for (std.meta.fieldNames(registry.Tag)) |name| {
-        if (@hasDecl(drafterOf(name), "shipped_subdir")) out = out ++ &[_][]const u8{drafterOf(name).shipped_subdir};
+        if (specOf(name).shipped_subdir) |dir| out = out ++ &[_][]const u8{dir};
     }
     const final = out[0..out.len].*;
     break :blk final;
@@ -452,19 +456,16 @@ pub const shipped_subdirs = blk: {
 /// The sparse-target verify-cost ladder an arch's DFlash2 rounds use, or `dflash_policy.CostLadder.neutral`.
 pub fn dflashCostLadder(model: *const Trunk) dflash_policy.CostLadder {
     return switch (model.arch) {
-        inline else => |t| if (comptime @hasDecl(registry.Mod(t).drafter, "dflash_cost_ladder"))
-            registry.Mod(t).drafter.dflash_cost_ladder
-        else
-            dflash_policy.CostLadder.neutral,
+        inline else => |t| specOfTag(t).dflash_cost_ladder,
     };
 }
 
 /// Whether `path`, a drafter folder the engine derived from `model_dir`, is intact. Only an arch that builds such a
-/// folder at load declares `inDirCacheValid`; with none built, none is.
+/// folder at load declares `in_dir_cache_valid`; with none built, none is.
 pub fn inDirCacheValid(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, path: []const u8) bool {
     inline for (comptime std.meta.fieldNames(registry.Tag)) |name| {
-        if (comptime @hasDecl(drafterOf(name), "inDirCacheValid")) {
-            if (drafterOf(name).inDirCacheValid(io, allocator, model_dir, path)) return true;
+        if (comptime specOf(name).in_dir_cache_valid) |f| {
+            if (f(io, allocator, model_dir, path)) return true;
         }
     }
     return false;
@@ -473,7 +474,7 @@ pub fn inDirCacheValid(io: std.Io, allocator: std.mem.Allocator, model_dir: []co
 /// Do the arch's DFlash2 rounds choose their verify rows per round (a verify row costs bytes there)?
 pub fn dflashAdaptiveRows(model: *Trunk) bool {
     return switch (registry.handleOf(model)) {
-        inline else => |_, t| @hasDecl(registry.Mod(t).drafter, "dflash_adaptive_rows") and registry.Mod(t).drafter.dflash_adaptive_rows,
+        inline else => |_, t| specOfTag(t).dflash_adaptive_rows,
     };
 }
 
@@ -481,17 +482,17 @@ test "an arch has a head prong exactly when its drafter runs from a head" {
     const head_names = comptime std.meta.fieldNames(Drafter.Tag);
     comptime var heads = 0;
     inline for (comptime std.meta.fieldNames(registry.Tag)) |name| {
-        const M = drafterOf(name);
+        const st = comptime specOf(name);
         const from_head = comptime blk: {
-            for (M.kinds) |k| if (k == .mtp or k.blockDrafter()) break :blk true;
+            for (st.kinds) |k| if (k == .mtp or k.blockDrafter()) break :blk true;
             break :blk false;
         };
-        try std.testing.expectEqual(from_head, @hasDecl(M, "Head"));
+        try std.testing.expectEqual(from_head, SpecType(name).Head != void);
         try std.testing.expectEqual(from_head, @hasField(Drafter.Tag, name));
         if (from_head) {
             heads += 1;
             comptime var declares = false;
-            inline for (M.kinds) |k| declares = declares or k == M.head_kind;
+            inline for (st.kinds) |k| declares = declares or k == st.head_kind.?;
             try std.testing.expect(declares);
         }
     }
@@ -538,7 +539,7 @@ test "each arch's drafter kind is its own and names its own drafter, and only th
     };
     inline for (want) |w| {
         if (comptime !@hasField(registry.Tag, w.arch)) continue;
-        const kinds = drafterOf(w.arch).kinds;
+        const kinds = specOf(w.arch).kinds;
         try std.testing.expectEqual(@as(usize, 1), kinds.len);
         try std.testing.expectEqualStrings(w.kind, @tagName(kinds[0]));
         try std.testing.expectEqualStrings(w.label, kinds[0].label());

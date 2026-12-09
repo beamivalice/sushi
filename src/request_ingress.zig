@@ -60,9 +60,9 @@ pub const unsupported_ablation = "ablation is served on /v1/chat/completions and
 
 pub fn resolveAblation(a: std.mem.Allocator, conn: *Conn, field: ?std.json.Value, config: *const @import("model.zig").ModelConfig) !bool {
     if (field == null) return true;
-    const ablation = @import("arch/adaptive.zig").ablation;
+    const ablation = @import("arch/handle.zig").ablation;
     var buf: [384]u8 = undefined;
-    const served = @import("arch/adaptive.zig").served(config);
+    const served = @import("arch/handle.zig").served(config);
     switch (ablation.resolve(conn.ablation_profiles, field, conn.ablation_key, served, &buf)) {
         .plain => {},
         .selected => |sel| {

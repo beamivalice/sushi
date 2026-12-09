@@ -91,7 +91,7 @@ fn newDsv41ExpertEngine(allocator: std.mem.Allocator, config: *const ModelConfig
     const dir = config.expert_source_dir orelse return error.MissingExpertSourceDir;
     const catalog_mod = @import("../checkpoint_catalog.zig");
     const cat = catalog_mod.CheckpointCatalog.currentFor(dir);
-    const traits = @import("../arch/admission.zig").expertStream(config);
+    const traits = @import("../arch/config.zig").expertStream(config);
     const expert_usage = @import("../expert_usage.zig");
     const drop: ?*expert_usage.Drop = if (config.drop_expert == 0) null else blk: {
         if (!traits.drop_expert) return error.LaunchFlagUnsupported;

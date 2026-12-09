@@ -1,11 +1,16 @@
 //! The config side of the arch seam: the arch a parsed config carries, each arch's parse, and what a config states
 //! about its arch without loading it. An arch declares its part in the `slot:config` lines of its `arch.zig`.
 const std = @import("std");
+const expert_quant = @import("../expert_quant.zig");
 const model = @import("../model.zig");
+const model_settings = @import("../model_settings.zig");
 const model_weights = @import("../model_weights.zig");
 const registry = @import("registry.zig");
+const traits = @import("traits.zig");
 
 pub const Tag = registry.Tag;
+pub const Spec = registry.Spec;
+pub const MoeStandin = traits.MoeStandin;
 
 /// The arch of a config, resolved once by the parse. A config built by hand names its arch by `model_type` alone.
 /// `model_type` must not be reassigned after the parse: the tag and the string would then disagree.
@@ -177,15 +182,15 @@ pub fn fact(config: *const model.ModelConfig, comptime name: []const u8) bool {
 /// Whether a request of this model owns decode state the whole model shares, so it serves one request at a time.
 pub fn exclusiveDecode(config: *const model.ModelConfig) bool {
     const f = facts(config) orelse return false;
-    if (f.exclusive_decode_of) |of| return of(config);
+    if (f.exclusive_decode_of) |fn_of| return fn_of(config);
     return f.exclusive_decode;
 }
 
-/// Whether `config`'s arch declares `bill.ledgerTerms` (static-bill ledger arch).
+/// Whether `config`'s arch declares `billing_traits.ledger_terms` (static-bill ledger arch).
 pub fn hasLedgerTerms(config: *const model.ModelConfig) bool {
     const tag = tagOf(config) orelse return false;
     return switch (tag) {
-        inline else => |t| @hasDecl(registry.Mod(t).bill, "ledgerTerms"),
+        inline else => |t| registry.Mod(t).billing_traits.ledger_terms != null,
     };
 }
 
@@ -611,4 +616,402 @@ test "a config takes its arch's pack layout; an unclaimed one the default" {
         try std.testing.expectEqualDeep(if (@hasDecl(M, "pack_layout")) M.pack_layout else PackLayout{}, packLayout(&c));
     }
     try std.testing.expectEqualDeep(PackLayout{}, packLayout(&.{ .model_type = "mistral" }));
+}
+
+// ============================================================================
+// Spec resolution (folded from src/arch/spec.zig)
+// ============================================================================
+
+/// The arch that claims the config's `model_type`; null when no enabled arch does.
+pub fn of(config: *const model.ModelConfig) ?Spec {
+    const tag = tagOf(config) orelse return null;
+    return switch (tag) {
+        inline else => |t| @unionInit(Spec, @tagName(t), config),
+    };
+}
+
+test "the registry serves the model types model.zig gates on" {
+    const served = registry.served_model_types;
+    for (model.served_model_types) |t| {
+        if (registry.ofModelType(t) == null) continue;
+        try std.testing.expect(for (served) |s| {
+            if (std.mem.eql(u8, s, t)) break true;
+        } else false);
+    }
+    for (served) |t| try std.testing.expect(model.isServedArch(t));
+}
+
+test "a config resolves to the spec prong of its model type and an unknown one to none" {
+    var config = model.ModelConfig{ .model_type = "mistral" };
+    try std.testing.expect(of(&config) == null);
+    inline for (registry.Mod(@as(registry.Tag, @fromBackingInt(@intCast(0)))).model_types) |t| {
+        config.model_type = t;
+        try std.testing.expectEqual(@as(registry.Tag, @fromBackingInt(@intCast(0))), std.meta.activeTag(of(&config).?));
+    }
+}
+
+// ============================================================================
+// Published packs & gate order (folded from src/arch/packs.zig)
+// ============================================================================
+
+pub const Alias = struct {
+    /// Short name before the ':', e.g. "qwen3.8-flash-next".
+    name: []const u8,
+    /// Tag after the ':'; empty = selectable only by full name:tag.
+    tag: []const u8,
+    repo: []const u8,
+    /// Picked when the user gives the bare name with no tag.
+    is_default: bool = false,
+    /// Installed RAM, in GB, the README and docs/usage.md document for running the pack in memory.
+    tier_gb: u32,
+    /// Installed RAM, in GB, from which `sushi list` recommends the pack (the largest such pack of a
+    /// family at or under the machine's RAM); 0 = never recommended.
+    recommend_gb: u32 = 0,
+    /// Its experts always stream from the SSD (DeepSeek): `tier_gb` is the memory it streams from, not "in memory".
+    streams_experts: bool = false,
+    /// The flags of the pack's recommended `sushi serve --model <pack>` in docs/usage.md.
+    serve_flags: []const u8 = "",
+};
+
+/// The enabled archs in the order the arch gate lists them (`gate_rank`), which is the order `sushi list` shows packs in.
+pub const gate_order = blk: {
+    const tags = std.meta.tags(registry.Tag);
+    var order: [tags.len]registry.Tag = undefined;
+    for (tags, 0..) |t, i| order[i] = t;
+    for (1..order.len) |i| {
+        var j = i;
+        while (j > 0 and registry.gateRank(order[j]) < registry.gateRank(order[j - 1])) : (j -= 1) {
+            const a = order[j];
+            order[j] = order[j - 1];
+            order[j - 1] = a;
+        }
+    }
+    break :blk order;
+};
+
+/// Every enabled arch's packs, in gate order.
+pub const aliases = blk: {
+    var out: []const Alias = &.{};
+    for (gate_order) |t| out = out ++ @as([]const Alias, &registry.Mod(t).packs.aliases);
+    const final = out[0..out.len].*;
+    break :blk final;
+};
+
+/// Unique short-name families of every enabled arch's published packs, in gate order,
+/// e.g. "qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag], ...".
+pub const pull_short_names = blk: {
+    var out: []const u8 = "";
+    var seen: [aliases.len][]const u8 = undefined;
+    var n: usize = 0;
+    for (aliases) |a| {
+        const dup = for (seen[0..n]) |s| {
+            if (std.mem.eql(u8, s, a.name)) break true;
+        } else false;
+        if (dup) continue;
+        seen[n] = a.name;
+        n += 1;
+        if (out.len > 0) out = out ++ ", ";
+        out = out ++ a.name ++ "[:tag]";
+    }
+    break :blk out;
+};
+
+/// Whether a published pack of the model in `dir` is smaller than it; null when `dir`, by its folder name, is no
+/// published pack (a pack of one's own may have smaller siblings this build does not list).
+pub fn smallerPack(dir: []const u8) ?bool {
+    const base = std.fs.path.basename(std.mem.trimEnd(u8, dir, "/"));
+    const own = for (aliases) |a| {
+        if (std.ascii.eqlIgnoreCase(std.fs.path.basename(a.repo), base)) break a;
+    } else return null;
+    for (aliases) |a| if (std.mem.eql(u8, a.name, own.name) and bitsPerWeight(a) < bitsPerWeight(own)) return true;
+    return false;
+}
+
+/// The bits per weight a pack's tag names ("2.7bpw"): its size, which its RAM tier is not once its experts stream.
+fn bitsPerWeight(a: Alias) f64 {
+    return std.fmt.parseFloat(f64, a.tag[0 .. std.mem.indexOf(u8, a.tag, "bpw") orelse a.tag.len]) catch std.math.inf(f64);
+}
+
+/// "qwen4_exp (Qwen3.8-Flash-Next), mimo_v2 (MiMo-V2.6-Flash), and ...": what a build loads, for the load refusal.
+pub const served_list = blk: {
+    var text: []const u8 = "";
+    for (gate_order, 0..) |t, i| {
+        const sep = if (i == 0) "" else if (gate_order.len == 2) " and " else if (i + 1 == gate_order.len) ", and " else ", ";
+        text = text ++ sep ++ registry.Mod(t).model_types[0] ++ " (" ++ registry.Mod(t).packs.product ++ ")";
+    }
+    break :blk text;
+};
+
+/// "qwen4_exp, mimo_v2, glm5_next or deepseek_v41": the types a refusal names where it asks for a supported checkpoint.
+pub const served_types_or = blk: {
+    var text: []const u8 = "";
+    for (gate_order, 0..) |t, i| {
+        const sep = if (i == 0) "" else if (i + 1 == gate_order.len) " or " else ", ";
+        text = text ++ sep ++ registry.Mod(t).model_types[0];
+    }
+    break :blk text;
+};
+
+fn dflashTargets(comptime word: []const u8) []const u8 {
+    comptime {
+        var n = 0;
+        for (gate_order) |t| {
+            if (@hasDecl(registry.Mod(t).packs, "dflash_target")) n += 1;
+        }
+        var text: []const u8 = "";
+        var i = 0;
+        for (gate_order) |t| {
+            if (!@hasDecl(registry.Mod(t).packs, "dflash_target")) continue;
+            text = text ++ (if (i == 0) "" else if (n == 2) " " ++ word ++ " " else if (i + 1 == n) ", " ++ word ++ " " else ", ") ++ registry.Mod(t).packs.product;
+            i += 1;
+        }
+        return text;
+    }
+}
+
+/// "Qwen3.8-Flash-Next and GLM-5.3-Flash": the products of the built archs that bind a DFlash2 drafter (`dflash_target`).
+pub const dflash_targets_and = dflashTargets("and");
+pub const dflash_targets_or = dflashTargets("or");
+
+/// Whether `t` declares published packs (default `true` unless its `packs` slot sets `pub const published: bool = false;`).
+pub fn isPublished(comptime t: registry.Tag) bool {
+    const p = registry.Mod(t).packs;
+    return if (@hasDecl(p, "published")) p.published else true;
+}
+
+test "every published pack's tag names its bits per weight" {
+    for (aliases) |a| try std.testing.expect(std.math.isFinite(bitsPerWeight(a)));
+}
+
+test "the alias table lists every arch's packs, in the arch gate's order, with their tiers and serve flags" {
+    if (std.meta.tags(registry.Tag).len != 6) return error.SkipZigTest;
+    const Row = struct { name: []const u8, tag: []const u8, repo: []const u8, is_default: bool, tier_gb: u32, recommend_gb: u32, streams: bool, flags: []const u8 };
+    const qwen_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size ";
+    const rows = [_]Row{
+        .{ .name = "qwen3.8-flash-next", .tag = "2bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw", .is_default = false, .tier_gb = 48, .recommend_gb = 32, .streams = false, .flags = qwen_flags ++ "131072 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "qwen3.8-flash-next", .tag = "2.75bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .streams = false, .flags = qwen_flags ++ "250000 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "qwen3.8-flash-next", .tag = "4bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", .is_default = false, .tier_gb = 96, .recommend_gb = 96, .streams = false, .flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 500000 --prefill-chunk-max 2048 --max-tokens 64000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "qwen4-35b-a3b", .tag = "2.25bpw", .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", .is_default = false, .tier_gb = 24, .recommend_gb = 16, .streams = false, .flags = "--memory-budget-gb 10 " ++ qwen_flags ++ "32768 --max-tokens 16000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "qwen4-35b-a3b", .tag = "3bpw", .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", .is_default = false, .tier_gb = 24, .recommend_gb = 24, .streams = false, .flags = qwen_flags ++ "32768 --max-tokens 16000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "qwen4-35b-a3b", .tag = "4bpw", .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", .is_default = true, .tier_gb = 32, .recommend_gb = 32, .streams = false, .flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 131072 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "glm-5.3-flash", .tag = "2bpw", .repo = "beamster/GLM-5.3-Flash-Sushi-2bpw", .is_default = false, .tier_gb = 96, .recommend_gb = 96, .streams = false, .flags = "" },
+        .{ .name = "glm-5.3-flash", .tag = "2.4bpw", .repo = "beamster/GLM-5.3-Flash-Sushi-2.4bpw", .is_default = true, .tier_gb = 128, .recommend_gb = 128, .streams = false, .flags = "" },
+        .{ .name = "deepseek-v4.1-flash", .tag = "1.75bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", .is_default = true, .tier_gb = 96, .recommend_gb = 96, .streams = true, .flags = "" },
+        .{ .name = "deepseek-v4.1-flash", .tag = "2.7bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", .is_default = false, .tier_gb = 64, .recommend_gb = 256, .streams = true, .flags = "" },
+        .{ .name = "hy4-flash", .tag = "4bpw", .repo = "beamster/Hy4-Flash-Sushi-STQ-4bpw", .is_default = true, .tier_gb = 96, .recommend_gb = 96, .streams = false, .flags = "" },
+        .{ .name = "hy4-flash", .tag = "2.25bpw", .repo = "beamster/Hy4-Flash-Sushi-STQ-2.25bpw", .is_default = false, .tier_gb = 64, .recommend_gb = 48, .streams = false, .flags = "" },
+    };
+    try std.testing.expectEqual(rows.len, aliases.len);
+    for (rows, aliases) |want, got| {
+        try std.testing.expectEqualStrings(want.name, got.name);
+        try std.testing.expectEqualStrings(want.tag, got.tag);
+        try std.testing.expectEqualStrings(want.repo, got.repo);
+        try std.testing.expectEqual(want.is_default, got.is_default);
+        try std.testing.expectEqual(want.tier_gb, got.tier_gb);
+        try std.testing.expectEqual(want.recommend_gb, got.recommend_gb);
+        try std.testing.expectEqual(want.streams, got.streams_experts);
+        try std.testing.expectEqualStrings(want.flags, got.serve_flags);
+    }
+}
+
+test "every arch declares a product name and published archs declare at least one pack" {
+    inline for (comptime std.meta.tags(registry.Tag)) |t| {
+        const p = registry.Mod(t).packs;
+        try std.testing.expect(p.product.len > 0);
+        if (isPublished(t)) {
+            try std.testing.expect(p.aliases.len > 0);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), p.aliases.len);
+        }
+    }
+}
+
+test "a published pack knows whether a smaller pack of its model exists, and a pack it does not list is unknown" {
+    if (comptime @hasField(registry.Tag, "qwen4")) {
+        try std.testing.expectEqual(@as(?bool, false), smallerPack("/models/Qwen3.8-Flash-Next-Sushi-STQ-2bpw"));
+        try std.testing.expectEqual(@as(?bool, true), smallerPack("/models/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw"));
+        try std.testing.expectEqual(@as(?bool, false), smallerPack("/models/Qwen4-35B-A3B-Sushi-STQ-2.25bpw"));
+        try std.testing.expectEqual(@as(?bool, true), smallerPack("/models/Qwen4-35B-A3B-Sushi-STQ-3bpw"));
+        try std.testing.expectEqual(@as(?bool, true), smallerPack("/models/Qwen4-35B-A3B-Sushi-STQ-4bpw"));
+    }
+    if (comptime @hasField(registry.Tag, "dsv41")) {
+        try std.testing.expectEqual(@as(?bool, false), smallerPack("/models/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw/"));
+        try std.testing.expectEqual(@as(?bool, true), smallerPack("DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"));
+    }
+    if (comptime @hasField(registry.Tag, "hy4flash")) {
+        try std.testing.expectEqual(@as(?bool, false), smallerPack("/models/Hy4-Flash-Sushi-STQ-2.25bpw"));
+        try std.testing.expectEqual(@as(?bool, true), smallerPack("/models/Hy4-Flash-Sushi-STQ-4bpw"));
+    }
+    try std.testing.expectEqual(@as(?bool, null), smallerPack("/models/My-Own-Quant"));
+}
+
+// ============================================================================
+// Admission & expert-stream traits (folded from src/arch/admission.zig)
+// ============================================================================
+
+pub const ExpertStreamTraits = struct {
+    /// `--drop-expert` is accepted.
+    drop_expert: bool = false,
+    /// `--ssd-prefetch` is accepted: the arch has an expert prefetcher.
+    prefetch: bool = false,
+    /// The expert slabs are read tile-major.
+    tile_major: bool = false,
+    /// The routed experts are STQ rate groups.
+    stq_experts: bool = false,
+    /// The router takes `--expert-cache-bias` on the experts it streams.
+    cache_bias: bool = false,
+};
+
+/// Bytes a load keeps resident beside the trunk that only the arch knows of, streamed or resident; 0 where it has none.
+pub fn residentExtra(config: *const model.ModelConfig) u64 {
+    const s = of(config) orelse return 0;
+    return switch (s) {
+        inline else => |c, t| if (@hasDecl(registry.Mod(t), "residentExtra")) registry.Mod(t).residentExtra(c) else 0,
+    };
+}
+
+/// Whether a streamed pack of `config`'s arch at `layout` keeps its MTP head resident and verifies on the streamed
+/// decode path (an arch's `streamed_mtp_head.supported`).
+pub fn streamedMtpHead(config: *const model.ModelConfig, layout: expert_quant.Layout) bool {
+    const tag = tagOf(config) orelse return false;
+    return switch (tag) {
+        inline else => |t| if (@hasDecl(registry.Mod(t), "streamed_mtp_head")) registry.Mod(t).streamed_mtp_head.supported(layout) else false,
+    };
+}
+
+/// What the load refusal says a streamed MTP head needs: the `streamed_mtp_head.phrase` of every built arch that has one.
+pub const mtp_unsupported = blk: {
+    var text: []const u8 = "MTP under expert streaming needs --mtp on ";
+    var first = true;
+    for (gate_order) |t| {
+        if (@hasDecl(registry.Mod(t), "streamed_mtp_head")) {
+            text = text ++ (if (first) "" else " or ") ++ registry.Mod(t).streamed_mtp_head.phrase;
+            first = false;
+        }
+    }
+    break :blk text;
+};
+
+/// A config no enabled arch claims streams plain, with no drop.
+pub fn expertStream(config: *const model.ModelConfig) ExpertStreamTraits {
+    const s = of(config) orelse return .{};
+    return switch (s) {
+        inline else => |c, t| registry.Mod(t).expertStream(c),
+    };
+}
+
+/// Native router-unit penalties for `low | medium | high | max` on `config`'s architecture; null where unsupported.
+pub fn cacheBiasScale(config: *const model.ModelConfig) ?model_settings.CacheBiasScale {
+    const tag = tagOf(config) orelse return null;
+    return switch (tag) {
+        inline else => |t| if (@hasDecl(registry.Mod(t), "cache_bias_scale")) registry.Mod(t).cache_bias_scale else null,
+    };
+}
+
+test "a streamed MTP head is an arch's own declaration, and the refusal names the archs that have one" {
+    if (registry.ofModelType("qwen4_exp") != null) {
+        const q = model.ModelConfig{ .model_type = "qwen4_exp" };
+        try std.testing.expect(streamedMtpHead(&q, .exl3_k4));
+        try std.testing.expect(!streamedMtpHead(&q, .bf16_fused));
+    }
+    if (registry.ofModelType("deepseek_v41") != null) {
+        const d = model.ModelConfig{ .model_type = "deepseek_v41" };
+        try std.testing.expect(streamedMtpHead(&d, .mxfp4_w123));
+        try std.testing.expect(streamedMtpHead(&d, .exl3_k4));
+        try std.testing.expect(!streamedMtpHead(&d, .mxfp4_individual));
+    }
+    if (registry.ofModelType("step5_vl") != null) {
+        const s5 = model.ModelConfig{ .model_type = "step5_vl" };
+        try std.testing.expect(streamedMtpHead(&s5, .bf16_split));
+        try std.testing.expect(streamedMtpHead(&s5, .exl3_k4));
+        try std.testing.expect(!streamedMtpHead(&s5, .mxfp4_w123));
+    }
+    const m = model.ModelConfig{ .model_type = "mimo_v2" };
+    try std.testing.expect(!streamedMtpHead(&m, .exl3_k4));
+    if (registry.ofModelType("qwen4_exp") != null and registry.ofModelType("deepseek_v41") != null and registry.ofModelType("hy_v4_flash") != null and registry.ofModelType("step5_vl") != null)
+        try std.testing.expectEqualStrings("MTP under expert streaming needs --mtp on a Sushi EXL3 Qwen3.8-Flash-Next pack or DeepSeek-V4.1-Flash or a Hy4-Flash pack that ships DFly2 or a Step-5 pack that ships MTP", mtp_unsupported);
+}
+
+test "expert-stream traits per model type and layout" {
+    const T = ExpertStreamTraits;
+    const rows = [_]struct { model_type: []const u8, layout: @TypeOf(@as(model.ModelConfig, .{}).expert_layout), want: T }{
+        .{ .model_type = "deepseek_v41", .layout = .exl3_k4, .want = .{ .drop_expert = true, .prefetch = true, .tile_major = true, .cache_bias = true } },
+        .{ .model_type = "deepseek_v41", .layout = .mxfp4_w123, .want = .{ .drop_expert = true, .prefetch = true, .tile_major = false, .cache_bias = false } },
+        .{ .model_type = "hy_v4_flash", .layout = .exl3_k4, .want = .{ .prefetch = true, .stq_experts = true, .tile_major = true, .cache_bias = true } },
+        .{ .model_type = "hy_v4_flash", .layout = .bf16_fused, .want = .{ .prefetch = true, .cache_bias = false } },
+        .{ .model_type = "step5_vl", .layout = .exl3_k4, .want = .{ .prefetch = true, .stq_experts = true, .tile_major = true, .cache_bias = true } },
+        .{ .model_type = "step5_vl", .layout = .bf16_split, .want = .{ .prefetch = true, .cache_bias = true } },
+        .{ .model_type = "glm5_next", .layout = .exl3_k4, .want = .{} },
+        .{ .model_type = "qwen4_exp", .layout = .exl3_k4, .want = .{ .drop_expert = true, .stq_experts = true, .cache_bias = true } },
+        .{ .model_type = "qwen4_exp", .layout = .bf16_fused, .want = .{ .cache_bias = true } },
+        .{ .model_type = "qwen4_moe", .layout = .exl3_k4, .want = .{ .drop_expert = true, .stq_experts = true, .cache_bias = true } },
+        .{ .model_type = "qwen4_moe", .layout = .quantized_split, .want = .{ .drop_expert = true, .stq_experts = true, .cache_bias = true } },
+        .{ .model_type = "qwen4_moe", .layout = .bf16_fused, .want = .{ .cache_bias = true } },
+        .{ .model_type = "mimo_v2", .layout = .exl3_k4, .want = .{} },
+        .{ .model_type = "mistral", .layout = .exl3_k4, .want = .{} },
+    };
+    for (rows) |r| {
+        const claimed = registry.ofModelType(r.model_type) != null or !model.isServedArch(r.model_type);
+        if (!claimed) continue;
+        var config = model.ModelConfig{ .model_type = r.model_type, .expert_layout = r.layout };
+        try std.testing.expectEqual(r.want, expertStream(&config));
+        if (r.want.cache_bias) {
+            const scale = cacheBiasScale(&config) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(scale.low > 0 and scale.low < scale.medium and scale.medium < scale.high and scale.high < scale.max and scale.max <= model_settings.expert_cache_bias_max);
+        }
+    }
+    for ([_][]const u8{ "glm5_next", "mimo_v2", "mistral" }) |mt| {
+        if (registry.ofModelType(mt) == null and model.isServedArch(mt)) continue;
+        var config = model.ModelConfig{ .model_type = mt };
+        try std.testing.expect(cacheBiasScale(&config) == null);
+    }
+}
+
+// ============================================================================
+// Kernel-sizing & diagnostic hooks (folded from src/arch/kernels.zig, typed via KernelTraits)
+// ============================================================================
+
+/// Whether a batched step of `seq_len` rows gathers only the selected KV blocks.
+pub fn batchedGatherOn(config: *const model.ModelConfig, seq_len: c_int) bool {
+    return if (traits.kernelsFor(config).batched_gather_on) |f| f(seq_len) else false;
+}
+
+/// The KV length a batched step of `seq_len` rows needs before it gathers.
+pub fn batchedGatherFloor(config: *const model.ModelConfig, seq_len: c_int, quantized: bool) c_int {
+    return if (traits.kernelsFor(config).batched_gather_floor) |f| f(seq_len, quantized) else 0;
+}
+
+/// Whether the indexer's block scores fuse into the selection, so a slot holds no score bank.
+pub fn scoreFusedFor(config: *const model.ModelConfig, batch: c_int, n_idx: c_int, idx_hd: c_int) bool {
+    return if (traits.kernelsFor(config).score_fused_for) |f| f(batch, n_idx, idx_hd) else false;
+}
+
+/// The stand-ins of the built arch that reads them; none where no built arch does.
+pub inline fn moeStandin() MoeStandin {
+    inline for (comptime std.enums.values(registry.Tag)) |t| {
+        if (comptime registry.Mod(t).kernel_traits.moe_standin) |f| return f();
+    }
+    return .{};
+}
+
+/// The shared-expert fold ran for the first time: the arch that folds says so in the log.
+pub fn sharedFoldEngaged() void {
+    inline for (comptime std.enums.values(registry.Tag)) |t| {
+        if (comptime registry.Mod(t).kernel_traits.shared_fold_engaged) |f| f();
+    }
+}
+
+/// A diagnostic env switch of a built arch is armed: the round-cost table is not persisted from such a run.
+pub fn diagArmed() bool {
+    inline for (comptime std.enums.values(registry.Tag)) |t| {
+        if (comptime registry.Mod(t).kernel_traits.diag_armed) |f| if (f()) return true;
+    }
+    return false;
+}
+
+/// Every built arch's lazily cached env reads, resolved on the main thread before other threads exist.
+pub fn warmEnvCaches() void {
+    inline for (comptime std.enums.values(registry.Tag)) |t| {
+        if (comptime registry.Mod(t).kernel_traits.warm_env_caches) |f| f();
+    }
 }

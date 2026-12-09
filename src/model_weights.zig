@@ -13,7 +13,7 @@ const catalog_mod = @import("checkpoint_catalog.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const arch_config = @import("arch/config.zig");
 const registry = @import("arch/registry.zig");
-const arch_load = @import("arch/load.zig");
+const arch_load = @import("arch/handle.zig");
 const model = @import("model.zig");
 const ModelConfig = model.ModelConfig;
 
@@ -480,7 +480,7 @@ pub fn loadWeightsForConfigWithCatalog(
     }
     if (config.expert_layout == .exl3_k4) try @import("pack_index.zig").validateTileOrderCatalog(catalog, config.expert_tile_order, config.expertGeometry().hidden, config.moe_intermediate_size);
     if (config.expert_layout == .exl3_k4 and !(arch_config.facts(config) orelse arch_config.Facts{}).reads_own_source) try @import("pack_index.zig").validateExl3Catalog(catalog, allocator, config);
-    const scope = try @import("arch/cooler.zig").LoadScope.weights(config);
+    const scope = try @import("arch/handle.zig").LoadScope.weights(config);
     defer scope.end();
     if (try arch_load.weights(io, allocator, catalog.dir_path, config, load_vision)) |weights| return weights;
     return loadWeightsGenericFromCatalog(io, allocator, catalog, config, load_vision);

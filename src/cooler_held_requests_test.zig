@@ -89,7 +89,7 @@ test "cooler contract: a decode after a long Cooler prefill grows the engine's p
                     while (try gen.next(testing.allocator)) |_| steps += 1;
                     mlx.engine.close();
                     const grew = mlx.engine.poolHeldPeak(.process) -| in0;
-                    const cap = @import("arch/cooler.zig").restCap(&ld.config);
+                    const cap = @import("arch/handle.zig").restCap(&ld.config);
                     if (grew > cap) std.debug.print("cooler contract: {d} decode steps after a {d}-token prefill grew the pool {d} KB over its {d} KB resting cap\n", .{ steps, len, grew >> 10, cap >> 10 });
                     try testing.expect(grew <= cap);
                 }
@@ -1140,7 +1140,7 @@ test "cooler contract: the decode meter's prefill, whose chunks nobody reads, ru
             try testing.expectEqual(tokens, try @import("model_load/warmup.zig").meterPrefill(testing.allocator, ld.xfm, &ctx, tokens));
             mlx.engine.close();
             // A served chunk reads out no logits and runs inside the planned arena: the pool holds only resting buffers.
-            const cap = @import("arch/cooler.zig").restCap(&ld.config);
+            const cap = @import("arch/handle.zig").restCap(&ld.config);
             const committed = Sheet.now().in_use -| in0;
             const scratch = mlx.engine.poolHeldPeak(.process) -| in0 -| committed;
             if (scratch > cap) std.debug.print("cooler contract: the decode meter's {d}-token prefill held {d} KB of scratch over its {d} KB resting cap\n", .{ tokens, scratch >> 10, cap >> 10 });
@@ -1762,7 +1762,7 @@ test "cooler contract: a prefill its caller steps forwards one chunk a step, and
                 defer tok.deinit();
                 try ld.xfm.resetCache();
                 var ctx = ld.xfm.defaultCtx();
-                ctx.arch_ctx = @import("arch/arch_state.zig").ctxForSlot(if (req) |*r| r else null);
+                ctx.arch_ctx = @import("arch/handle.zig").ctxForSlot(if (req) |*r| r else null);
                 var abort_opts = options;
                 abort_opts.ctx = ctx;
                 abort_opts.ssm_checkpoint_stride = @intCast(width);
@@ -1957,7 +1957,7 @@ test "cooler contract: PrefillJob cancel_flag salvages checkpoints into cancelle
                 defer tok.deinit();
                 try ld.xfm.resetCache();
                 var ctx = ld.xfm.defaultCtx();
-                ctx.arch_ctx = @import("arch/arch_state.zig").ctxForSlot(if (req) |*r| r else null);
+                ctx.arch_ctx = @import("arch/handle.zig").ctxForSlot(if (req) |*r| r else null);
                 var cancelled = std.atomic.Value(bool).init(false);
                 var sink: Generator.CancelledCheckpointSink = .{};
                 defer sink.deinit();

@@ -21,7 +21,7 @@ const load_weights = @import("model_load/weights.zig");
 const prefix_attach = @import("model_load/prefix_attach.zig");
 const cooler_lifecycle = @import("model_load/cooler_lifecycle.zig");
 const load_warmup = @import("model_load/warmup.zig");
-const arch_serve = @import("arch/serve.zig");
+const arch_serve = @import("arch/handle.zig");
 const arch_sched = @import("arch/sched.zig");
 const JobTurn = cooler_lifecycle.JobTurn;
 const Generator = @import("generate.zig").Generator;
@@ -161,7 +161,7 @@ pub const Load = struct {
             .compile_closures = false,
         });
         const mtp_on = self.mtpOn();
-        if (mtp_on) _ = try @import("arch/arch_state.zig").buildDraftRerank(self.xfm);
+        if (mtp_on) _ = try @import("arch/handle.zig").buildDraftRerank(self.xfm);
         const policy = @import("mtp_policy.zig");
         const verify_cap: ?u32 = if (verify_cap_override) |v| @intCast(v) else if (mtp_on) @min(policy.resolveMtpDepthCapForProfile(0, .generic), policy.mtpVerifyDraftsMax(&self.config)) else null;
         // An arch on the ledger opens it, fixes its chunk and arena, warms and seals, as a served load does.

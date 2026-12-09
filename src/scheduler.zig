@@ -37,7 +37,7 @@ const arch_handle = @import("arch/handle.zig");
 const sched_policy = @import("sched_policy.zig");
 const mlx = @import("mlx.zig");
 const arch_media = @import("arch/media.zig");
-const arch_state = @import("arch/arch_state.zig");
+const arch_state = @import("arch/handle.zig");
 const model_handle = @import("model_handle.zig");
 const trunk = @import("trunk.zig");
 const generate_mod = @import("generate.zig");
@@ -365,7 +365,7 @@ fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
         .enable_thinking = slot.enable_thinking,
         .enable_drafter = slot.enable_drafter,
         .dflash = slot.dflash,
-        .ablated = @import("arch/adaptive.zig").requestAblated(&slot.request),
+        .ablated = @import("arch/handle.zig").requestAblated(&slot.request),
         .enable_mtp = slot.enable_mtp,
         .return_progress = slot.return_progress,
         .mtp = slot.mtp,
@@ -810,7 +810,7 @@ const QueueDeps = struct {
     pub const cleanupSlot = self_mod.cleanupSlot;
     pub const releaseNativeStateWith = self_mod.releaseNativeStateWith;
     pub fn coolerRest(c: *const ModelConfig) void {
-        @import("arch/cooler.zig").rest(c);
+        @import("arch/handle.zig").rest(c);
     }
 };
 const queue_ops = queue_ops_mod.QueueOpsFor(QueueDeps);
@@ -835,7 +835,7 @@ const InferenceLoopDeps = struct {
     pub fn runTpFollowerIfNeeded(handle: ?arch_handle.Handle) bool {
         const tp = @import("tp.zig");
         if (!tp.isFollower()) return false;
-        @import("arch/serve.zig").followLoop(handle) catch |err| {
+        @import("arch/handle.zig").followLoop(handle) catch |err| {
             log.err("[tp] follower loop exited with error: {s}\n", .{mlx.settledErrorName(err)});
         };
         @import("server_state.zig").wakeShutdown();

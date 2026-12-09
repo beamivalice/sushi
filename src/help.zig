@@ -3,7 +3,7 @@
 const std = @import("std");
 const registry = @import("arch/registry.zig");
 const flags = @import("arch/flags.zig");
-const packs = @import("arch/packs.zig");
+const packs = @import("arch/config.zig");
 const model_settings = @import("model_settings.zig");
 
 /// Where `--think`'s words go; the marker line's indent is the paragraph's.

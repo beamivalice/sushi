@@ -441,7 +441,7 @@ pub fn SubmitParamsFor(comptime Deps: type) type {
         media_chain: []const prefix_policy.MediaSpan = &.{},
         /// Workload key for hot-cache eviction (0 = anonymous).
         session_tag: [32]u8 = @splat(0),
-        ablation: ?@import("../arch/adaptive.zig").ablation.Active = null,
+        ablation: ?@import("../arch/handle.zig").ablation.Active = null,
         cache_key: u64 = 0,
         /// Client supplied token ids directly: never respelled by `respellPrompt`.
         keep_ids: bool = false,
@@ -638,7 +638,7 @@ pub fn SlotFor(comptime Deps: type) type {
             errdefer if (ssm_entries) |entries| Deps.freeSsmEntries(allocator, params.model, entries, false);
 
             var slot_request = try Deps.initRequest(allocator, config);
-            if (slot_request) |*req| @import("../arch/adaptive.zig").stamp(req, params.ablation, params.session_tag);
+            if (slot_request) |*req| @import("../arch/handle.zig").stamp(req, params.ablation, params.session_tag);
             errdefer if (slot_request) |*req| req.deinit();
 
             const full_prompt_src = params.full_prompt orelse params.prompt_ids;

@@ -15,10 +15,10 @@ const settings_resolve = @import("settings_resolve.zig");
 const server_state = @import("server_state.zig");
 const arch_config = @import("arch/config.zig");
 const arch_handle = @import("arch/handle.zig");
-const arch_load = @import("arch/load.zig");
+const arch_load = @import("arch/handle.zig");
 const arch_sched = @import("arch/sched.zig");
-const arch_serve = @import("arch/serve.zig");
-const arch_cooler = @import("arch/cooler.zig");
+const arch_serve = @import("arch/handle.zig");
+const arch_cooler = @import("arch/handle.zig");
 const mlx = @import("mlx.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
@@ -41,7 +41,7 @@ const gpu_mem = @import("gpu_mem.zig");
 const io_util = @import("io_util.zig");
 const status = @import("status.zig");
 const dflash_mod = @import("dflash.zig");
-const arch_state = @import("arch/arch_state.zig");
+const arch_state = @import("arch/handle.zig");
 const tp = @import("tp.zig");
 const bills = @import("bills.zig");
 const bills_ledger = @import("bills_ledger.zig");
@@ -749,7 +749,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
 
     const entry = params.entry;
-    @import("arch/adaptive.zig").stampIdentity(params.config, xfm_ptr, kv_quant_config);
+    @import("arch/handle.zig").stampIdentity(params.config, xfm_ptr, kv_quant_config);
     txn.commit(.{
         .entry = entry,
         .tok = params.tok,

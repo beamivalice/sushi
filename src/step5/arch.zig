@@ -4,9 +4,10 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
-const admission = @import("../arch/admission.zig");
+const admission = @import("../arch/config.zig");
 const arch_config = @import("../arch/config.zig");
 const registry = @import("../arch/registry.zig");
+const traits = @import("../arch/traits.zig");
 const config_file = @import("step5_config.zig");
 const step5_fixtures = @import("step5_fixtures.zig");
 const step5_model = @import("step5_model.zig");
@@ -36,7 +37,7 @@ pub const Ctx = step5_state.Ctx;
 pub const packs = struct { // slot:packs
     pub const product = "Step-5";
     pub const published: bool = false;
-    pub const aliases = [_]@import("../arch/packs.zig").Alias{};
+    pub const aliases = [_]@import("../arch/config.zig").Alias{};
 };
 
 pub const flags = @import("step5_flags.zig");
@@ -637,6 +638,86 @@ pub const memory_bill = struct {
         return .{ .trunk = trunk_bytes, .mtp = mtp, .vision = vision_bytes };
     }
 };
+
+pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTraits, .{
+    .checkpoints_required = prefix.checkpointsRequired,
+    .chunk_transient_floor = bill.chunkTransientFloor,
+    .cooler_pipeline_scope = coolerPipelineScope,
+    .disk_token_bytes = bill.diskTokenBytes,
+    .ledger_terms = bill.ledgerTerms,
+    .load_ships_head = load.shipsHead,
+});
+
+pub const kernel_traits: traits.KernelTraits = .{};
+
+pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTraits, .{
+    .init = init,
+    .deinit = deinit,
+    .reset_cache = resetCache,
+    .warmup = warmup,
+    .forward = forward,
+    .lm_head_for_draft = lmHeadForDraft,
+    .owns_module_decode_state = ownsModuleDecodeState,
+    .warm_dry_pipelines = warmDryPipelines,
+    .warm_logits_dtypes = warm_logits_dtypes,
+    .plan_record = planRecord,
+    .plan_arena = planArena,
+    .plan_build = planBuild,
+    .sample_begin = sampleBegin,
+    .sample_token = sampleToken,
+    .sample_forced = sampleForced,
+    .sample_end = sampleEnd,
+    .sample_fail = sampleFail,
+    .forward_ids = forwardIds,
+    .serve_load_lines = flags.serve.loadLines,
+    .load_weights = load.weights,
+    .load_resident_bytes = load.residentLoadBytes,
+    .load_ubench_mark = load.ubenchMark,
+    .load_ubench_rollback = load.ubenchRollback,
+    .load_ubench_drop_mark = load.ubenchDropMark,
+});
+
+pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, prefix.CacheState);
+pub const prefix_traits: PrefixTypes = traits.make(
+    PrefixTypes,
+    .{
+        .restore_point_model = prefix.restorePointModel,
+        .ram_backing = prefix.ramBacking,
+        .parked_seat_bytes = prefix.parkedSeatBytes,
+        .capture_checkpoint = prefix.captureCheckpoint,
+        .checkpoint_max = prefix.checkpointMax,
+        .disk_checkpoint_cap = prefix.disk_checkpoint_cap,
+        .set_disk_grown_spec = prefix.setDiskGrownSpec,
+        .disk_layout_key = prefix.diskLayoutKey,
+        .reset = prefix.reset,
+        .state_digest = prefix.stateDigest,
+        .check_lent = prefix.checkLent,
+        .handover = prefix.handover,
+        .rollback_live = prefix.rollbackLive,
+        .plan_disk_restore = prefix.planDiskRestore,
+        .restore_disk = prefix.restoreDisk,
+        .restore_entry = prefix.restoreEntry,
+        .live_record = prefix.liveRecord,
+    },
+);
+
+pub const SpecTypes = traits.SpecTraits(drafter.Head, void);
+pub const spec_traits: SpecTypes = traits.make(
+    SpecTypes,
+    .{
+        .kinds = &drafter.kinds,
+        .head_kind = drafter.head_kind,
+        .uses_drafter_rounds = drafter.uses_drafter_rounds,
+        .head_of = drafter.headOf,
+        .drafter_diag = drafter.drafterDiag,
+        .stage_block = drafter.stageBlock,
+    },
+);
+
+pub const spec_round_traits: traits.SpecRoundTraits = traits.make(traits.SpecRoundTraits, .{
+    .next_drafter_round = spec_rounds.nextDrafterRound,
+    .drafter_resume_after_forced = spec_rounds.drafterResumeAfterForced,
+});
 
 test "step5 arch: planRecord refuses keeps_tower without vision weights and avoids Step5TowerUnbilled once degraded" {
     const own = try releaseOwn();

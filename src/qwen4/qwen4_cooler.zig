@@ -841,7 +841,7 @@ test "issue #483: qwen4_cooler ownBuiltWeights moves loop adapter weights into m
     const core = @import("../tensor/core.zig");
     const qwen4_loop = @import("qwen4_loop.zig");
     const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
-    const arch_admission = @import("../arch/admission.zig");
+    const arch_admission = @import("../arch/config.zig");
     const load_settings = @import("../model_load/settings.zig");
     try mlx.requireGpu();
 

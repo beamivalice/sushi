@@ -445,7 +445,7 @@ pub const Dsv41Vision = struct {
             own = true;
         }
         // The requantization's kernel is this load's to make, as the warm's are.
-        const making = @import("../arch/cooler.zig").making(own);
+        const making = @import("../arch/handle.zig").making(own);
         defer if (making) |seal| seal.end();
         var self = try load(allocator, config, weights, quantize_at_load, own, consume);
         errdefer self.deinit();
@@ -626,7 +626,7 @@ pub const Dsv41Vision = struct {
             return;
         }
         warms += 1;
-        const making = @import("../arch/cooler.zig").making(true).?;
+        const making = @import("../arch/handle.zig").making(true).?;
         defer making.end();
         var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
         const made_before = mlx.engine.pipelinesMade().count;

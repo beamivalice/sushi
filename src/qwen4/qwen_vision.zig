@@ -233,7 +233,7 @@ pub const QwenVision = struct {
         const own = @import("../cooler_side.zig").onEngine(&config);
         if (own and !mlx.engine.enabled) return error.EngineNotEnabled;
         // The requantization's kernels are this load's to make, as the warm's are.
-        const making = @import("../arch/cooler.zig").making(own);
+        const making = @import("../arch/handle.zig").making(own);
         defer if (making) |seal| seal.end();
         const s = if (own) mlx.engine.stream() else mlx.mlx_default_gpu_stream_new();
         errdefer if (!own) {
@@ -894,7 +894,7 @@ pub const QwenVision = struct {
             return;
         }
         warms += 1;
-        const making = @import("../arch/cooler.zig").making(true).?;
+        const making = @import("../arch/handle.zig").making(true).?;
         defer making.end();
         var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
         const made_before = mlx.engine.pipelinesMade().count;

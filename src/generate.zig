@@ -21,7 +21,7 @@ const group_planner = @import("mtp_group_planner.zig");
 const seen_penalty = @import("seen_penalty.zig");
 
 const Trunk = trunk.Trunk;
-const arch_state = @import("arch/arch_state.zig");
+const arch_state = @import("arch/handle.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ForwardCtx = model_handle.ForwardCtx;
 const SSMCheckpoint = trunk.SSMCheckpoint;
@@ -40,7 +40,7 @@ const drafter = @import("arch/drafter.zig");
 const spec_commit = @import("spec_commit.zig");
 const spec_kind = @import("spec_kind.zig");
 const spec_types = @import("spec_types.zig");
-const arch_cooler = @import("arch/cooler.zig");
+const arch_cooler = @import("arch/handle.zig");
 const Constraint = decode_constraints.Constraint;
 const forcedBoundaryCanContinue = decode_constraints.forcedBoundaryCanContinue;
 const Pending = spec_types.Pending;

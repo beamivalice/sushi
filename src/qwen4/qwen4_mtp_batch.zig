@@ -2,7 +2,7 @@
 //! (`Drafter.forwardBatchedStep`). Strictly below `generate.zig` (zero `Generator`, `mtp_policy`,
 //! or `mtp_round` imports); chain orchestration and sampling stay in `mtp_round.zig`.
 const mlx = @import("../mlx.zig");
-const arch_cooler = @import("../arch/cooler.zig");
+const arch_cooler = @import("../arch/handle.zig");
 const mtp_mod = @import("../mtp.zig");
 const spec_types = @import("../spec_types.zig");
 const trunk = @import("../trunk.zig");

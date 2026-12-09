@@ -1708,7 +1708,7 @@ test "hy4 seats: unpublished, errored, or empty seated requests park zero bytes,
     }
     try testing.expectEqual(@as(usize, 0), m.seats[1].req.pos);
     try testing.expectEqual(@as(u64, 0), hy4_prefix.requestHeldBytes(&m.seats[1].req));
-    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[1].turn);
+    try testing.expectEqual(@import("../arch/prefix_controller.zig").Turn{}, m.seats[1].turn);
     try testing.expectEqual(@as(usize, 0), recs[1].tokens.items.len);
     try testing.expectEqual(@as(usize, 0), recs[1].points.items.len);
     try testing.expectEqual(a_bytes, l.of(.parked));
@@ -1725,7 +1725,7 @@ test "hy4 seats: unpublished, errored, or empty seated requests park zero bytes,
     }
     try testing.expectEqual(@as(usize, 0), m.seats[1].req.pos);
     try testing.expectEqual(@as(u64, 0), hy4_prefix.requestHeldBytes(&m.seats[1].req));
-    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[1].turn);
+    try testing.expectEqual(@import("../arch/prefix_controller.zig").Turn{}, m.seats[1].turn);
     try testing.expectEqual(@as(usize, 0), recs[1].tokens.items.len);
     try testing.expectEqual(a_bytes, l.of(.parked));
 
@@ -1744,7 +1744,7 @@ test "hy4 seats: unpublished, errored, or empty seated requests park zero bytes,
     try testing.expectEqual(@as(usize, 0), m.seats[1].req.pos);
     try testing.expectEqual(@as(u64, 0), hy4_prefix.requestHeldBytes(&m.seats[1].req));
     try testing.expectEqual(@as(usize, 0), recs[1].tokens.items.len);
-    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[1].turn);
+    try testing.expectEqual(@import("../arch/prefix_controller.zig").Turn{}, m.seats[1].turn);
 
     // Conversation C must take empty seat 1 rather than evicting healthy seat 0.
     {

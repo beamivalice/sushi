@@ -24,32 +24,32 @@ pub const FinishSummary = struct {
     rows: []const u32,
 };
 
-fn hasSpecRounds(comptime t: registry.Tag, comptime decl: []const u8) bool {
-    const M = registry.Mod(t);
-    return @hasDecl(M, "spec_rounds") and @hasDecl(M.spec_rounds, decl);
+fn roundsOf(comptime t: registry.Tag) @TypeOf(registry.Mod(t).spec_round_traits) {
+    return registry.Mod(t).spec_round_traits;
 }
 
-fn modUsesDrafterRounds(comptime Dmod: type) bool {
-    if (!@hasDecl(Dmod, "head_kind")) return false;
-    return Dmod.head_kind.blockDrafter() or (@hasDecl(Dmod, "uses_drafter_rounds") and Dmod.uses_drafter_rounds);
+fn modUsesDrafterRounds(comptime t: registry.Tag) bool {
+    const st = registry.Mod(t).spec_traits;
+    const hk = st.head_kind orelse return false;
+    return hk.blockDrafter() or st.uses_drafter_rounds;
 }
 
 fn verifyDrafterRoundsKind(comptime t: registry.Tag) void {
-    const M = registry.Mod(t);
-    if (!@hasDecl(M, "drafter") or !modUsesDrafterRounds(M.drafter)) {
-        @compileError(@tagName(t) ++ "'s spec_rounds declares drafter rounds but drafter does not opt in via blockDrafter() or uses_drafter_rounds");
+    const st = registry.Mod(t).spec_traits;
+    if (!modUsesDrafterRounds(t)) {
+        @compileError(@tagName(t) ++ "'s spec_round_traits declares drafter rounds but spec_traits does not opt in via blockDrafter() or uses_drafter_rounds");
     }
-    comptime for (M.drafter.kinds) |k| {
+    comptime for (st.kinds) |k| {
         if (k.blockDrafter() or k == .mtp) break;
-    } else @compileError(@tagName(t) ++ "'s spec_rounds declares drafter rounds with neither block-drafter nor mtp kind");
+    } else @compileError(@tagName(t) ++ "'s spec_round_traits declares drafter rounds with neither block-drafter nor mtp kind");
 }
 
 /// One `drafter_round.Rounds` step (DSpark / DFly2 / Step-5 MTP-3), dispatched at comptime over the loaded arch.
 pub fn nextDrafterRound(gen: *Generator, allocator: std.mem.Allocator) !?Generator.DrafterStepResult {
     return switch (gen.xfm.arch) {
-        inline else => |t| if (comptime hasSpecRounds(t, "nextDrafterRound")) blk: {
+        inline else => |t| if (comptime roundsOf(t).next_drafter_round) |f| blk: {
             comptime verifyDrafterRoundsKind(t);
-            break :blk registry.Mod(t).spec_rounds.nextDrafterRound(gen, allocator);
+            break :blk f(gen, allocator);
         } else error.SpecDecodeUnsupported,
     };
 }
@@ -57,9 +57,9 @@ pub fn nextDrafterRound(gen: *Generator, allocator: std.mem.Allocator) !?Generat
 /// Resumes a `drafter_round.Rounds` slot after a forced commit (e.g. think-bound closer).
 pub fn drafterResumeAfterForced(gen: *Generator, allocator: std.mem.Allocator) !drafter_rows.Resume {
     return switch (gen.xfm.arch) {
-        inline else => |t| if (comptime hasSpecRounds(t, "drafterResumeAfterForced")) blk: {
+        inline else => |t| if (comptime roundsOf(t).drafter_resume_after_forced) |f| blk: {
             comptime verifyDrafterRoundsKind(t);
-            break :blk registry.Mod(t).spec_rounds.drafterResumeAfterForced(gen, allocator);
+            break :blk f(gen, allocator);
         } else .refused,
     };
 }
@@ -67,8 +67,8 @@ pub fn drafterResumeAfterForced(gen: *Generator, allocator: std.mem.Allocator) !
 /// One legacy 1.x DFlash2 round (generic or native), dispatched at comptime over the loaded arch.
 pub fn nextDflash(gen: *Generator, allocator: std.mem.Allocator) !?Generator.DrafterStepResult {
     return switch (gen.xfm.arch) {
-        inline else => |t| if (comptime hasSpecRounds(t, "nextDflash"))
-            registry.Mod(t).spec_rounds.nextDflash(gen, allocator)
+        inline else => |t| if (comptime roundsOf(t).next_dflash) |f|
+            f(gen, allocator)
         else
             error.DrafterUnsupported,
     };
@@ -82,8 +82,8 @@ pub fn nextMtp(gen: *Generator, allocator: std.mem.Allocator) !?Generator.Drafte
 /// Emits the `[spec-stats]` breakdown line for native DFlash2 rounds when the arch provides one.
 pub fn logNativeRoundStats(gen: *const Generator, req: u64) void {
     switch (gen.xfm.arch) {
-        inline else => |t| if (comptime hasSpecRounds(t, "logNativeRoundStats"))
-            registry.Mod(t).spec_rounds.logNativeRoundStats(gen, req),
+        inline else => |t| if (comptime roundsOf(t).log_native_round_stats) |f|
+            f(gen, req),
     }
 }
 
@@ -206,17 +206,18 @@ pub fn finishSlotMetersOnly(gen: *Generator) void {
 
 const testing = std.testing;
 
-test "spec_dispatch: every registered arch's spec_rounds matches its drafter kinds" {
+test "spec_dispatch: every registered arch's spec_round_traits matches its spec_traits kinds" {
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
-        const M = registry.Mod(t);
+        const st = registry.Mod(t).spec_traits;
+        const rt = roundsOf(t);
         const has_dflash = comptime blk: {
-            for (M.drafter.kinds) |k| if (k == .dflash2) break :blk true;
+            for (st.kinds) |k| if (k == .dflash2) break :blk true;
             break :blk false;
         };
-        const has_rounds = comptime @hasDecl(M, "drafter") and modUsesDrafterRounds(M.drafter);
-        try testing.expectEqual(has_dflash, hasSpecRounds(t, "nextDflash"));
-        try testing.expectEqual(has_rounds, hasSpecRounds(t, "nextDrafterRound"));
-        try testing.expectEqual(has_rounds, hasSpecRounds(t, "drafterResumeAfterForced"));
+        const has_rounds = comptime modUsesDrafterRounds(t);
+        try testing.expectEqual(has_dflash, rt.next_dflash != null);
+        try testing.expectEqual(has_rounds, rt.next_drafter_round != null);
+        try testing.expectEqual(has_rounds, rt.drafter_resume_after_forced != null);
     }
 }
 

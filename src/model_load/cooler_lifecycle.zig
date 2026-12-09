@@ -28,10 +28,10 @@ const load_clock = @import("../load_clock.zig");
 const log = @import("../log.zig");
 const arch_config = @import("../arch/config.zig");
 const arch_handle = @import("../arch/handle.zig");
-const arch_load = @import("../arch/load.zig");
-const arch_serve = @import("../arch/serve.zig");
+const arch_load = @import("../arch/handle.zig");
+const arch_serve = @import("../arch/handle.zig");
 const arch_media = @import("../arch/media.zig");
-const arch_cooler = @import("../arch/cooler.zig");
+const arch_cooler = @import("../arch/handle.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 
 const ModelConfig = model_mod.ModelConfig;

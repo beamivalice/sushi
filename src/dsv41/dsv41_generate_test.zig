@@ -2473,7 +2473,7 @@ test "dsv41 engine: a Cooler load that fails beside a resident Cooler model leav
     try fx.open(dir);
     defer fx.deinit();
     // A served load's warm ends sealed (`arch_cooler.warmEnded`); the fixture runs only DeepSeek's own warm.
-    @import("../arch/cooler.zig").warmEnded(&fx.xfm);
+    @import("../arch/handle.zig").warmEnded(&fx.xfm);
     dsv41_borrow.warm_budget_override = 0;
     var failed: EngineFixture = undefined;
     const got = failed.openWarmed(dir);
@@ -6799,7 +6799,7 @@ test "dsv41 engine: a slot request holds the one decode state while it runs and 
     for ([_]bool{ false, true }) |slots| {
         var hc = pc.HotPrefixCache.init(a, 4);
         defer hc.deinit();
-        slot.request = if (slots) @import("../arch/arch_state.zig").SlotRequest.of(.dsv41, .{}) else null;
+        slot.request = if (slots) @import("../arch/handle.zig").SlotRequest.of(.dsv41, .{}) else null;
         defer if (slot.request) |*r| r.deinit();
         var unused: dsv41_model.Request = .{};
         const first = if (slot.request) |*r| r.as(.dsv41).? else &unused;

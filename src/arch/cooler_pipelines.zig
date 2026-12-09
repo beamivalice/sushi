@@ -282,8 +282,8 @@ pub const LoadPipelines = struct {
     pub fn beginFor(self: *LoadPipelines, a: std.mem.Allocator, io: std.Io, config: *const @import("../model.zig").ModelConfig) ?Plan {
         const tag = @import("config.zig").tagOf(config) orelse return null;
         return switch (tag) {
-            inline else => |t| if (comptime @hasDecl(@import("registry.zig").Mod(t), "coolerPipelineScope"))
-                self.beginScope(a, io, @import("registry.zig").Mod(t).coolerPipelineScope(config))
+            inline else => |t| if (comptime @import("registry.zig").Mod(t).billing_traits.cooler_pipeline_scope) |f|
+                self.beginScope(a, io, f(config))
             else
                 null,
         };
@@ -717,8 +717,8 @@ pub fn restoreWideEntries(a: std.mem.Allocator, map: *WideCache, entries: []cons
 /// Encodes an optional STQ `Decode` descriptor into a stable `u32` for plan-envelope digest keys.
 pub fn stqDecodeCode(dec: ?@import("sushi_exl3").format.Decode) u32 {
     const v = dec orelse return 0;
-    const cb: u32 = @intFromEnum(v.codebook);
-    const win: u32 = @intFromEnum(v.window);
+    const cb: u32 = @backingInt(v.codebook);
+    const win: u32 = @backingInt(v.window);
     const tbl: u32 = if (v.table) |t| @as(u32, t) + 1 else 0;
     return 1 | (cb << 1) | (win << 9) | (tbl << 17);
 }
@@ -743,7 +743,7 @@ pub fn beginEnvelopeDigest(
 
 /// Hashes a `KVQuantConfig`'s `(scheme, bits, group)` fields under `prefix` into a plan-envelope digest.
 pub fn addEnvelopeKv(d: *manifest.Digest, comptime prefix: []const u8, kv: @import("../kv_quant_config.zig").KVQuantConfig) void {
-    d.addInt(prefix ++ "scheme", @intFromEnum(kv.scheme));
+    d.addInt(prefix ++ "scheme", @backingInt(kv.scheme));
     d.addInt(prefix ++ "bits", kv.bits);
     d.addInt(prefix ++ "group", kv.group_size);
 }

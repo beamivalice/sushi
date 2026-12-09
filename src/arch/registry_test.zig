@@ -3,10 +3,27 @@
 const std = @import("std");
 const opts = @import("build_options");
 const registry = @import("registry.zig");
+const traits = @import("traits.zig");
 
 const Tag = registry.Tag;
 const Mod = registry.Mod;
 const tags = std.meta.tags(Tag);
+
+test "every enabled arch exposes typed BillingTraits, KernelTraits, RuntimeTraits, PrefixTraits, SpecTraits, and SpecRoundTraits" {
+    @import("prefix.zig").assertContracts();
+    inline for (tags) |t| {
+        const M = Mod(t);
+        const bt: traits.BillingTraits = M.billing_traits;
+        const kt: traits.KernelTraits = M.kernel_traits;
+        const rt: traits.RuntimeTraits = M.runtime_traits;
+        const sr: traits.SpecRoundTraits = M.spec_round_traits;
+        _ = .{ bt, kt, rt, sr };
+        const PT = @TypeOf(M.prefix_traits);
+        try std.testing.expect(PT == traits.PrefixTraits(PT.State, PT.Rows, PT.CacheState));
+        const ST = @TypeOf(M.spec_traits);
+        try std.testing.expect(ST == traits.SpecTraits(ST.Head, ST.Cache));
+    }
+}
 
 test "every enabled arch's own tests are part of the build" {
     inline for (tags) |t| _ = Mod(t);

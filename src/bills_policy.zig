@@ -5,8 +5,8 @@
 const std = @import("std");
 const test_note = @import("test_note.zig");
 const arch_config = @import("arch/config.zig");
-const arch_spec = @import("arch/spec.zig");
 const arch_registry = @import("arch/registry.zig");
+const arch_traits = @import("arch/traits.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const cooler_side = @import("cooler_side.zig");
 const sushi_exl3 = @import("sushi_exl3");
@@ -27,26 +27,22 @@ const launch_state = @import("server_state.zig");
 const bills_machine = @import("bills_machine.zig");
 const testing = std.testing;
 
-/// An arch's own bill terms live in its `bill` module (`src/<arch>/<arch>_bill.zig`, declared in its `arch.zig`). Each hook
-/// takes the config first and may return null; one the arch omits leaves the generic term.
-pub fn archHook(comptime name: []const u8, comptime T: type, config: *const model_mod.ModelConfig, args: anytype) ?T {
-    const claimed = arch_spec.of(config) orelse return null;
-    switch (claimed) {
-        inline else => |_, tag| {
-            const Bill = arch_registry.Mod(tag).bill;
-            if (!@hasDecl(Bill, name)) return null;
-            const out = @call(.auto, @field(Bill, name), .{config} ++ args);
-            return if (@typeInfo(@TypeOf(out)) == .optional) out else @as(?T, out);
-        },
-    }
+/// Typed compile-time billing hook table for `config`'s architecture (`arch/traits.zig`).
+pub fn billingOf(config: *const model_mod.ModelConfig) arch_traits.BillingTraits {
+    return arch_traits.billingFor(config);
+}
+
+/// Per-token KV bit width for `config`'s MTP head, falling back to `defaultKvBits(config)`.
+pub fn headKvBitsOrDefault(config: *const model_mod.ModelConfig) u64 {
+    if (billingOf(config).head_kv_bits) |f| if (f(config)) |bits| return bits;
+    return defaultKvBits(config);
 }
 
 /// GPU memory the built archs' own mapped tables hold outside any bill, whichever model asks.
 pub fn pageCacheClaims() u64 {
     var total: u64 = 0;
     inline for (comptime std.enums.values(arch_registry.Tag)) |tag| {
-        const Bill = arch_registry.Mod(tag).bill;
-        if (@hasDecl(Bill, "pageCacheClaim")) total +|= Bill.pageCacheClaim();
+        if (comptime arch_registry.Mod(tag).billing_traits.page_cache_claim) |f| total +|= f();
     }
     return total;
 }
@@ -174,7 +170,7 @@ pub fn heldPointBytes(config: *const model_mod.ModelConfig) u64 {
 /// serves at once, so one conversation's points never push another's out to the SSD. 0 where the arch writes its
 /// points through, or the launch keeps no SSD-first tier.
 pub fn heldPointsBudget(config: *const model_mod.ModelConfig) u64 {
-    if (!@import("arch/prefix.zig").holdsOffGridPoints(config) or launchCheckpointStride(config) == 0) return 0;
+    if (!billingOf(config).holds_off_grid_points or launchCheckpointStride(config) == 0) return 0;
     if (!prefix_cache_mod.ssdFirstActive(config, diskTierOn(config), ramTierOn(config))) return 0;
     return @as(u64, @max(1, config.max_concurrent)) *| kv_disk_cache.HELD_POINTS_PER_REQUEST *| heldPointBytes(config);
 }
@@ -466,7 +462,7 @@ pub fn defaultPrefixCacheAsk(requested: u64, explicit: bool, session: u64) u64 {
 
 /// `defaultPrefixCacheAsk`, unless the arch pins its own unnamed ask (`unnamedCacheAsk`).
 pub fn defaultPrefixCacheAskFor(config: *const model_mod.ModelConfig, requested: u64, explicit: bool, session: u64) u64 {
-    if (archHook("unnamedCacheAsk", u64, config, .{ requested, explicit })) |ask| return ask;
+    if (billingOf(config).unnamed_cache_ask) |f| if (f(config, requested, explicit)) |ask| return ask;
     return defaultPrefixCacheAsk(requested, explicit, session);
 }
 
@@ -501,7 +497,7 @@ pub fn logOneSessionAsk(ask: u64, ctx_tokens: u64, one: OneSession) void {
 /// RAM-only and never enters it. A recurrent state is kept on every `POINT_GRID` tokens, so its share per token
 /// is billed; DFlash2's window and MiMo's rings are fixed per entry.
 pub fn diskBytesPerToken(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
-    if (archHook("diskTokenBytes", u64, config, .{kv_bits})) |bytes| return bytes;
+    if (billingOf(config).disk_token_bytes) |f| if (f(config, kv_bits)) |bytes| return bytes;
     const points = (config.ssmCheckpointBytes() +| kv_disk_cache.POINT_GRID - 1) / kv_disk_cache.POINT_GRID;
     const rows = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| config.qsaHistoryBytesPerToken() +| points;
     if (arch_config.fact(config, "kda_state") or !config.longCtxGated() or !mtpHeadDefaultOn(config)) return rows;
@@ -526,7 +522,7 @@ pub fn ctxCacheShare(ceiling: u64, active_mem: u64, reserve: u64) u64 {
 /// The cache reserve the context sizer bills. Gated: the ask-independent constant. Ungated:
 /// the raw `--prefix-cache-mem`. Both load-time wrappers must pass the same value.
 pub fn ctxSizingCacheReserve(config: *const model_mod.ModelConfig) u64 {
-    if (archHook("cacheReserve", u64, config, .{})) |reserve| return reserve;
+    if (billingOf(config).cache_reserve) |f| if (f(config)) |reserve| return reserve;
     if (!ramTierOn(config)) return 0;
     return if (config.longCtxGated()) CTX_SIZING_CACHE_RESERVE else legacyPrefixCacheAsk(config);
 }
@@ -588,7 +584,7 @@ pub fn kvBytesPerTokenAtBits(dense: u64, kv_bits: u64) u64 {
 /// Every sizer that used to add `qsaRingBytes` adds this instead — a second
 /// per-slot constant billed at only some of them is the under-bill class.
 pub fn slotRingBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
-    if (archHook("slotRing", u64, config, .{kv_bits})) |bytes| return bytes;
+    if (billingOf(config).slot_ring) |f| if (f(config, kv_bits)) |bytes| return bytes;
     const swa = config.swaRingBytes() +| prefix_cache_mod.SLOT_RING_CHECKPOINTS *| config.swaRingCheckpointBytes();
     return config.qsaRingBytes() +| kvBytesPerTokenAtBits(swa, kv_bits) +| batchedDecodeRowsBytes(config) +|
         ringAppendCopyBytes(config, kv_bits);
@@ -622,7 +618,7 @@ pub fn ringLayerCopyBytes(rows: u64, k: u64, v: u64, kv_bits: u64) u64 {
 
 /// What the other rows of a batched decode hold beside this slot's tick; zero where decode does not batch.
 pub fn batchedDecodeRowsBytes(config: *const model_mod.ModelConfig) u64 {
-    return archHook("decodeRows", u64, config, .{}) orelse 0;
+    return if (billingOf(config).decode_rows) |f| (f(config) orelse 0) else 0;
 }
 
 /// Prompt length up to which Flash-Next's summed terms stand without a net: measured at least a tenth over
@@ -640,7 +636,7 @@ pub const MEASURED_NET_MAX_TOKENS: u64 = 86_016;
 /// at the one copy a live slot holds, plus the f32 block-score bank. One helper because the
 /// auto-context sizer and the admission guard must agree.
 pub fn statePerTokenBilled(config: *const model_mod.ModelConfig) u64 {
-    if (archHook("stateBilled", u64, config, .{})) |bytes| return bytes;
+    if (billingOf(config).state_billed) |f| if (f(config)) |bytes| return bytes;
     const one = config.qsaHistoryBytesPerToken();
     if (one == 0) return 0;
     return one + config.qsaScoreBankBytesPerToken();
@@ -648,24 +644,24 @@ pub fn statePerTokenBilled(config: *const model_mod.ModelConfig) u64 {
 
 /// Per-token bytes of the MTP head's own KV, billed once per request when MTP is on (the arch that has a head says).
 pub fn mtpHeadKvBytesPerToken(config: *const model_mod.ModelConfig) u64 {
-    return archHook("headKvPerToken", u64, config, .{}) orelse 0;
+    return if (billingOf(config).head_kv_per_token) |f| (f(config) orelse 0) else 0;
 }
 
 pub fn mtpHeadQsaRingBytes(config: *const model_mod.ModelConfig) u64 {
-    return archHook("headQsaRing", u64, config, .{}) orelse 0;
+    return if (billingOf(config).head_qsa_ring) |f| (f(config) orelse 0) else 0;
 }
 
 /// The fixed rings and catch-up rows of the arch's MTP head, billed once per request.
 pub fn mtpHeadRingBytes(config: *const model_mod.ModelConfig) u64 {
-    return archHook("headRings", u64, config, .{}) orelse 0;
+    return if (billingOf(config).head_rings) |f| (f(config) orelse 0) else 0;
 }
 
 pub fn mtpHeadStateBytesPerToken(config: *const model_mod.ModelConfig) u64 {
-    return archHook("headStatePerToken", u64, config, .{}) orelse 0;
+    return if (billingOf(config).head_state_per_token) |f| (f(config) orelse 0) else 0;
 }
 
 pub fn sessionBytesPerToken(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
-    if (archHook("sessionBytes", u64, config, .{kv_bits})) |bytes| return bytes;
+    if (billingOf(config).session_bytes) |f| if (f(config, kv_bits)) |bytes| return bytes;
     const head: u64 = if (mtpHeadDefaultOn(config)) mtpHeadKvBytesPerToken(config) +| mtpHeadStateBytesPerToken(config) else 0;
     return kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| statePerTokenBilled(config) +| head;
 }
@@ -708,7 +704,7 @@ pub fn loadStagingBytes(config: *const model_mod.ModelConfig, billed_fill_peak_b
 /// The 2-bit lm_head copy a MiMo source trunk keeps, resident or streamed: the heads draft on it
 /// and a greedy readout shortlists on it.
 pub fn coarseHeadBytes(config: *const model_mod.ModelConfig) u64 {
-    return archHook("coarseHead", u64, config, .{}) orelse 0;
+    return if (billingOf(config).coarse_head) |f| (f(config) orelse 0) else 0;
 }
 
 /// The post-load residency bill the eviction gate reserves, in bytes: the
@@ -757,7 +753,7 @@ pub fn streamedRerankCoarseBill(split: model_weights.ResidentSplit, config: *con
 /// each architecture's worst setting, rounded up (engine-memory-admission.md#load-warmup).
 pub fn loadWarmupBytes(config: *const model_mod.ModelConfig, mtp_on: bool) u64 {
     const gib: u64 = 1 << 30;
-    if (archHook("loadWarmup", u64, config, .{mtp_on})) |bytes| return bytes;
+    if (billingOf(config).load_warmup) |f| if (f(config, mtp_on)) |bytes| return bytes;
     // Flash-Next: reading the MTP head peaks about a GiB above its resident bytes, and quantizing the
     // drafter holds its dense linears beside the quantized ones until the load ends.
     return gib / 8 +| (if (mtp_on) gib * 9 / 8 else 0) +| config.dflash.load_transient_bytes;
@@ -800,7 +796,7 @@ pub fn fittedNet16ths(config: *const model_mod.ModelConfig, seq: u64) u64 {
 
 /// The bf16 copy a source FP8 linear dequantizes into when a forward is wider than its GEMV.
 pub fn fp8DequantScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
-    return archHook("fp8Scratch", u64, config, .{fwd}) orelse 0;
+    return if (billingOf(config).fp8_scratch) |f| (f(config, fwd) orelse 0) else 0;
 }
 
 /// Bytes per (query, key) the QSA prefill holds for ONE live layer past the
@@ -817,7 +813,7 @@ pub fn qsaMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) u64
     if (config.indexer_budget == 0) return 0;
     // Prefill widths gather by block index (row-chunked score sheet, no
     // [S, kv] mask); decode/verify widths still build the dense mask.
-    if (archHook("gatheredMaskBytes", u64, config, .{ fwd, kv })) |bytes| return bytes;
+    if (billingOf(config).gathered_mask_bytes) |f| if (f(config, fwd, kv)) |bytes| return bytes;
     const mask = QSA_MASK_BYTES_PER_KEY * fwd * kv;
     return if (cooler_side.onEngine(config)) mask else mask * 5 / 4;
 }
@@ -1007,12 +1003,12 @@ pub fn speculativeRowsPastEnd(config: *const model_mod.ModelConfig, warm: WarmPr
 
 /// The checkpoint state a thinking request holds past its prefill's, for the arch that takes one.
 pub fn thoughtPointBytes(config: *const model_mod.ModelConfig, warm: WarmPrefix) u64 {
-    return archHook("thoughtPoint", u64, config, .{warm}) orelse 0;
+    return if (billingOf(config).thought_point) |f| (f(config, warm) orelse 0) else 0;
 }
 
 /// The most checkpoint states a request holds at once when its arch runs an SSD tier; null = every one stays in RAM.
 pub fn ssmResidentCap(config: *const model_mod.ModelConfig) ?u64 {
-    return archHook("residentCheckpointCap", u64, config, .{});
+    return if (billingOf(config).resident_checkpoint_cap) |f| f(config) else null;
 }
 
 /// On a Cooler load each cache buffer is held at its pool size class: at least a 16 KiB page for small buffers
@@ -1122,7 +1118,7 @@ pub fn decodeRegrowBytesAt(config: *const model_mod.ModelConfig, seq: u64, max_t
     if (!config.reservesKvCapacity()) return 0;
     const hold = requestHold(config, seq, max_tokens, chunk, ctx, speculativeRowsPastEnd(config, warm));
     const head = headBilled(config, warm);
-    const head_bits = if (head) archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config) else 0;
+    const head_bits = if (head) headKvBitsOrDefault(config) else 0;
     return decodeRegrowBytesForHold(config, seq, kv_bits, warm, hold, head, head_bits);
 }
 
@@ -1175,7 +1171,7 @@ pub fn commitTrimBytesAt(config: *const model_mod.ModelConfig, seq: u64, max_tok
     if (!config.reservesKvCapacity() or !cooler_side.onEngine(config)) return 0;
     const hold = requestHold(config, seq, max_tokens, chunk, ctx, speculativeRowsPastEnd(config, warm));
     const head = headBilled(config, warm);
-    const head_bits = if (head) archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config) else 0;
+    const head_bits = if (head) headKvBitsOrDefault(config) else 0;
     return commitTrimBytesForHold(config, kv_bits, hold, head, head_bits);
 }
 
@@ -1213,7 +1209,7 @@ pub fn cacheStorageAt(config: *const model_mod.ModelConfig, seq: u64, max_tokens
     const past = speculativeRowsPastEnd(config, warm);
     const hold = requestHold(config, seq, max_tokens, chunk, ctx, past);
     const head = headBilled(config, warm);
-    const head_bits = if (head) archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config) else 0;
+    const head_bits = if (head) headKvBitsOrDefault(config) else 0;
     const kv_per_tok = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
     return cacheStorageForHold(config, seq, kv_bits, warm, hold, head, head_bits, kv_per_tok);
 }
@@ -1276,7 +1272,7 @@ fn chunkGrowth(config: *const model_mod.ModelConfig, width: u64, kv_len: u64, ro
 /// what the chunk takes. A cache with the rows to spare grows nothing.
 pub fn chunkGrowthBytes(config: *const model_mod.ModelConfig, kv_bits: u64, width: u64, kv_len: u64, room: trunk.Room) u64 {
     // An arch whose rows are not the KV cache's grows them by its own rule, from the capacity it holds.
-    if (archHook("chunkGrowthBytes", u64, config, .{ kv_bits, width, kv_len, room })) |bytes| return bytes;
+    if (billingOf(config).chunk_growth_bytes) |f| if (f(config, kv_bits, width, kv_len, room)) |bytes| return bytes;
     const kv_tok = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
     const state_tok = statePerTokenBilled(config);
     if (!cooler_side.onEngine(config)) return width *| (kv_tok +| state_tok);
@@ -1287,7 +1283,7 @@ pub fn chunkGrowthBytes(config: *const model_mod.ModelConfig, kv_bits: u64, widt
 /// The room a cache gives the chunk after the one `chunkGrowth` priced, which grew it to those rows: a cold cache's, which the
 /// policy alone grows (a reservation's rows are its commit's, which this does not walk).
 pub fn roomAfter(config: *const model_mod.ModelConfig, width: u64, kv_len: u64, room: trunk.Room) trunk.Room {
-    if (archHook("roomAfter", trunk.Room, config, .{ width, kv_len, room })) |after| return after;
+    if (billingOf(config).room_after) |f| if (f(config, width, kv_len, room)) |after| return after;
     const ratio: u64 = @max(config.indexer_compress_ratio, 1);
     const grown = chunkGrowth(config, width, kv_len, room);
     const end = kv_len +| width;
@@ -1312,7 +1308,7 @@ pub fn lendableBytes(config: *const model_mod.ModelConfig) u64 {
 /// What an arch keeps parked beside its active bytes that no forward of it may take (DeepSeek's decode pool and the
 /// engine's free buffers); 0 elsewhere.
 fn parkedBytes(config: *const model_mod.ModelConfig, engine_free: u64) u64 {
-    return archHook("parkedBytes", u64, config, .{engine_free}) orelse 0;
+    return if (billingOf(config).parked_bytes) |f| (f(config, engine_free) orelse 0) else 0;
 }
 
 /// One reading of the memory a forward, an encode or a pool's read-back may take now. `live` is the ceiling less the
@@ -1347,7 +1343,7 @@ pub fn liveHeadroomFrom(config: *const model_mod.ModelConfig, ceiling: u64, acti
 pub fn headroomFrom(config: *const model_mod.ModelConfig, ceiling: u64, active: u64, staged_host: u64, engine_free: u64) Headroom {
     return .{
         .live = liveHeadroomFrom(config, ceiling, active, staged_host, engine_free),
-        .reusable = archHook("reusableUnderCap", u64, config, .{engine_free}) orelse 0,
+        .reusable = if (billingOf(config).reusable_under_cap) |f| (f(config, engine_free) orelse 0) else 0,
     };
 }
 
@@ -1372,8 +1368,8 @@ pub fn leaseHolderHeadroomNow(config: *const model_mod.ModelConfig) Headroom {
 /// (an arch's `billedParkedBytes`: DeepSeek's decode pool on MLX, none on Cooler) and the engine's free buffers its
 /// forwards reuse under their caps (`Headroom.bound`), so admission and every live check read one number.
 pub fn admissionAvailableFor(config: *const model_mod.ModelConfig, ceiling: u64, active: u64, engine_free: u64) u64 {
-    const billed = archHook("billedParkedBytes", u64, config, .{}) orelse 0;
-    const reusable = archHook("reusableUnderCap", u64, config, .{engine_free}) orelse 0;
+    const billed = if (billingOf(config).billed_parked_bytes) |f| (f(config) orelse 0) else 0;
+    const reusable = if (billingOf(config).reusable_under_cap) |f| (f(config, engine_free) orelse 0) else 0;
     return admissionAvailable(ceiling, active) -| transfer_bytes.load(.acquire) -| (parkedBytes(config, engine_free) -| billed -| reusable);
 }
 

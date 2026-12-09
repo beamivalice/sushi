@@ -12,12 +12,12 @@ const log = @import("log.zig");
 const io_util = @import("io_util.zig");
 const mtp_mod = @import("mtp.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
-const arch_state = @import("arch/arch_state.zig");
+const arch_state = @import("arch/handle.zig");
 const dflash_mod = @import("dflash.zig");
 const drafter_rows = @import("drafter_rows.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const arch_config = @import("arch/config.zig");
-const arch_cooler = @import("arch/cooler.zig");
+const arch_cooler = @import("arch/handle.zig");
 const sampler = @import("sampler.zig");
 const prefill_plan = @import("prefill_plan.zig");
 const mtp_plan = @import("mtp_plan.zig");
@@ -301,7 +301,7 @@ pub const PrefillJob = struct {
         else
             prefill_plan.effectiveSsmCheckpointStride(@intCast(options.ssm_checkpoint_stride), cp_stride_base);
         const arch_capture_min: usize = if (want_ssm_cp and arch_request == null and (xfm.config.static_prefill_chunk != 0 or cp_stride_base >= 2048))
-            @import("bills_policy.zig").archHook("cedCaptureStride", usize, &xfm.config, .{}) orelse 0
+            (if (@import("bills_policy.zig").billingOf(&xfm.config).ced_capture_stride) |f| f(&xfm.config) else null) orelse 0
         else
             0;
         const ssm_cp_stride: usize = if (arch_capture_min > 0)

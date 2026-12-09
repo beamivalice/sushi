@@ -83,7 +83,7 @@ pub fn effectiveLedgerChunkMax(config: *const model_mod.ModelConfig, b: ChunkBou
     if ((b.max_given and !b.raised_by_min) or !ledgerArch(config)) return b.max;
     const arch_cap = arch_config.staticChunkMax(config);
     if (arch_cap == 0) return b.max;
-    const wide = bills_policy.archHook("ledgerWideChunkMax", u32, config, .{}) orelse return b.max;
+    const wide = (if (bills_policy.billingOf(config).ledger_wide_chunk_max) |f| f(config) else null) orelse return b.max;
     return @max(b.max, @min(wide, arch_cap));
 }
 
@@ -177,7 +177,7 @@ pub fn ledgerArch(config: *const model_mod.ModelConfig) bool {
 /// A load on the ledger: what its requests hold at `chunk` (the arch's `ledgerTerms`); null for any other.
 pub fn ledgerTermsAt(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?ledger_mod.RequestTerms {
     if (!ledgerArch(config)) return null;
-    return bills_policy.archHook("ledgerTerms", ledger_mod.RequestTerms, config, .{ kv_bits, chunk });
+    return if (bills_policy.billingOf(config).ledger_terms) |f| f(config, kv_bits, chunk) else null;
 }
 
 /// What a request reaching `reach` tokens bills before its load, for an arch on the ledger (D105): its closed-form terms
@@ -485,7 +485,7 @@ pub fn retainedSsmCheckpointBytes(config: *const model_mod.ModelConfig, seq: u64
     const per_cp = config.ssmCheckpointBytes();
     const launch_stride = bills_policy.launchCheckpointStride(config);
     if (per_cp == 0 or launch_stride == 0) return 0;
-    if (bills_policy.archHook("retainedCheckpoints", u64, config, .{ seq, matched })) |bytes| return bytes;
+    if (bills_policy.billingOf(config).retained_checkpoints) |f| if (f(config, seq, matched)) |bytes| return bytes;
     const stride: u64 = walkStride(config, launch_stride, chunk);
     if (stride == 0) return 0;
     // Stride-aligned capture positions in `(matched, seq]` plus the always-on end-of-prompt

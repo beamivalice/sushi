@@ -208,7 +208,7 @@ test "cooler contract: speculative rows failed at any checked MLX call site thei
             {
                 const turn = arch_handle.turnFor(ld.h, &ld.config);
                 defer turn.end();
-                try @import("arch/load.zig").warmVerify(&ld.config, ld.xfm, 3, ld.xfm.cache.config);
+                try @import("arch/handle.zig").warmVerify(&ld.config, ld.xfm, 3, ld.xfm.cache.config);
             }
             var sv: Served = undefined;
             try sv.initRamOnly(&ld, dir, 0);

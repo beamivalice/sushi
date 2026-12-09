@@ -8,7 +8,7 @@ const model_mod = @import("model.zig");
 const arch_handle = @import("arch/handle.zig");
 const test_support = @import("test_support.zig");
 const arch_sched = @import("arch/sched.zig");
-const arch_cooler = @import("arch/cooler.zig");
+const arch_cooler = @import("arch/handle.zig");
 const prefill_plan = @import("prefill_plan.zig");
 const Generator = @import("generate.zig").Generator;
 const mtp_round = @import("mtp_round.zig");
@@ -2355,7 +2355,7 @@ test "cooler contract: a speculative commit peak across trunk KV, MTP head KV, h
                 try ld.openLight(Q, dir, true);
                 defer _ = ld.close();
                 const kv = bills_policy.kvCacheForLaunch(&ld.config, null).config;
-                try @import("arch/arch_state.zig").applyHeadKvQuant(ld.xfm, kv);
+                try @import("arch/handle.zig").applyHeadKvQuant(ld.xfm, kv);
 
                 var sv: Served = undefined;
                 try sv.initTiers(&ld, dir, 1 << 30);

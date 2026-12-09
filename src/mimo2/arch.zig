@@ -5,8 +5,9 @@ const mimo_config = @import("mimo_config.zig");
 const mimo_forward = @import("mimo_forward.zig");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
-const admission = @import("../arch/admission.zig");
+const admission = @import("../arch/config.zig");
 const registry = @import("../arch/registry.zig");
+const traits = @import("../arch/traits.zig");
 const Trunk = trunk.Trunk;
 
 pub const model_types = chat.model_types;
@@ -21,7 +22,7 @@ pub const default_arch = true;
 pub const packs = struct { // slot:packs (S2h)
     pub const product = "MiMo-V2.6-Flash";
     pub const published: bool = false;
-    pub const aliases = [_]@import("../arch/packs.zig").Alias{};
+    pub const aliases = [_]@import("../arch/config.zig").Alias{};
 };
 pub const flags = @import("mimo2_flags.zig"); // slot:flags (S2h)
 
@@ -156,6 +157,74 @@ pub const memory_bill = struct {
     }
 };
 
+pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTraits, .{
+    .coarse_head = bill.coarseHead,
+    .decode_rows = bill.decodeRows,
+    .fp8_scratch = bill.fp8Scratch,
+    .head_rings = bill.headRings,
+    .load_ships_head = load.shipsHead,
+    .load_warmup = bill.loadWarmup,
+});
+
+pub const kernel_traits: traits.KernelTraits = .{};
+
+pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTraits, .{
+    .init = init,
+    .deinit = deinit,
+    .reset_cache = resetCache,
+    .warmup = warmup,
+    .forward = forward,
+    .lm_head_for_draft = lmHeadForDraft,
+    .owns_module_decode_state = ownsModuleDecodeState,
+    .load_weights = load.weights,
+    .load_individual_expert_weights = load.individualExpertWeights,
+    .load_resident_bytes = load.residentLoadBytes,
+    .load_head = load.loadHead,
+    .load_free_head = load.freeHead,
+    .load_head_depth_cap = load.headDepthCap,
+    .load_prepare = load.prepare,
+    .load_warm_spec = load.warmSpec,
+    .load_refusals = .{
+        .expert_streaming_unsupported_layout = load.refusals.ExpertStreamingUnsupportedLayout,
+    },
+    .moe_router_logits = moe.routerLogits,
+    .moe_bias_routing = moe.biasRouting,
+    .moe_widens_router = moe.widensRouter,
+});
+
+pub const PrefixTypes = traits.PrefixTraits(void, void, void);
+pub const prefix_traits: PrefixTypes = traits.make(
+    PrefixTypes,
+    .{
+        .disk_layout_key = prefix.diskLayoutKey,
+    },
+);
+
+pub const SpecTypes = traits.SpecTraits(drafter.Head, drafter.Cache);
+pub const spec_traits: SpecTypes = traits.make(
+    SpecTypes,
+    .{
+        .kinds = &drafter.kinds,
+        .head_kind = drafter.head_kind,
+        .head_of = drafter.headOf,
+        .module_owned = drafter.moduleOwned,
+        .destroy_head = drafter.destroyHead,
+        .make_cache = drafter.makeCache,
+        .forward = drafter.forward,
+        .append_history = drafter.appendHistory,
+        .can_rerank_drafts = drafter.canRerankDrafts,
+        .draft_select = drafter.draftSelect,
+        .draft_shortlist = drafter.draftShortlist,
+        .cost_surface = drafter.costSurface,
+        .ev_seed = drafter.evSeed,
+        .set_ev_seed = drafter.setEvSeed,
+    },
+);
+
+pub const spec_round_traits: traits.SpecRoundTraits = traits.make(traits.SpecRoundTraits, .{
+    .next_dflash = spec_rounds.nextDflash,
+});
+
 test "a model stamped as mimo2 is dispatched to mimo2" {
     const tag = registry.ofModelType(model_types[0]) orelse return;
     var xfm: Trunk = undefined;
@@ -170,7 +239,7 @@ test "a MiMo config leaves the QSA budget zero, so the QSA arming is qwen4's alo
 }
 
 test "a MiMo source trunk widens its dense router at load; a converted MiMo pack and another arch's config do not" {
-    const arch_moe = @import("../arch/moe.zig");
+    const arch_moe = @import("../arch/handle.zig");
     try std.testing.expect(arch_moe.widensRouter(&.{ .model_type = "mimo_v2", .expert_layout = .mxfp4_individual }));
     try std.testing.expect(arch_moe.widensRouter(&.{ .model_type = "mimo_v2", .expert_layout = .exl3_k4 }));
     try std.testing.expect(!arch_moe.widensRouter(&.{ .model_type = "mimo_v2" }));

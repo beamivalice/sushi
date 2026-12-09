@@ -21,7 +21,7 @@ const bills = @import("bills.zig");
 const bills_policy = @import("bills_policy.zig");
 const bills_ledger = @import("bills_ledger.zig");
 const bills_machine = @import("bills_machine.zig");
-const arch_state = @import("arch/arch_state.zig");
+const arch_state = @import("arch/handle.zig");
 const manifest = @import("pipeline_manifest.zig");
 const expert_stream = @import("expert_stream.zig");
 
@@ -588,14 +588,14 @@ fn narrowAfterOn(xfm: *Trunk, ids: []const u32) !void {
 fn archWarmDryPipelines(xfm: *Trunk, chunk: u32, beside: u32) !bool {
     const registry = @import("arch/registry.zig");
     switch (registry.handleOf(xfm)) {
-        inline else => |m, t| if (comptime @hasDecl(registry.Mod(t), "warmDryPipelines")) return registry.Mod(t).warmDryPipelines(m, chunk, beside),
+        inline else => |m, t| if (comptime registry.Mod(t).runtime_traits.warm_dry_pipelines) |f| return f(m, chunk, beside),
     }
     return false;
 }
 
 /// Output logit dtypes emitted by `xfm`'s architecture forward path, preserving sample-arena sizing contracts.
 fn warmLogitsDtypes(xfm: *const Trunk) []const mlx.mlx_dtype {
-    return @import("arch/cooler.zig").warmLogitsDtypes(xfm.arch);
+    return @import("arch/handle.zig").warmLogitsDtypes(xfm.arch);
 }
 
 fn warmSlice3d(src: mlx.mlx_array, start_row: c_int, stop_row: c_int, vocab: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -609,7 +609,7 @@ fn warmSlice3d(src: mlx.mlx_array, start_row: c_int, stop_row: c_int, vocab: c_i
 }
 
 fn warmSampleStepOnce(a: std.mem.Allocator, xfm: *Trunk, s: mlx.mlx_stream, logits: mlx.mlx_array, sp: sampler.SamplingParams, seen: []const u32, grammar: ?[]const bool) !void {
-    const arch_cooler = @import("arch/cooler.zig");
+    const arch_cooler = @import("arch/handle.zig");
     const st: sampler.Step = .{ .logits = logits, .sampling = sp, .generated = seen, .grammar = grammar };
     const run = try arch_cooler.beginSample(xfm, st.mix());
     const lazy = sampler.sampleStep(a, st, s) catch |e| {
@@ -622,7 +622,7 @@ fn warmSampleStepOnce(a: std.mem.Allocator, xfm: *Trunk, s: mlx.mlx_stream, logi
 }
 
 fn warmSampleSyncOnce(xfm: *Trunk, s: mlx.mlx_stream, logits: mlx.mlx_array, sp: sampler.SamplingParams, seen: []const u32) !void {
-    const arch_cooler = @import("arch/cooler.zig");
+    const arch_cooler = @import("arch/handle.zig");
     const run = try arch_cooler.beginSample(xfm, sampler.syncMix(sp, seen));
     _ = sampler.sampleToken(logits, sp, seen, s) catch |e| {
         run.fail();
@@ -644,7 +644,7 @@ fn warmSampleSeq2(a: std.mem.Allocator, s: mlx.mlx_stream, logits2: mlx.mlx_arra
 
 fn warmVerdictOnce(s: mlx.mlx_stream, xfm: *Trunk, logits_r: mlx.mlx_array, row_ids: mlx.mlx_array, committed: ?mlx.mlx_array, row_masks: ?[]const bool, sp: sampler.SamplingParams, rows: usize, vocab: usize) !void {
     const seen_penalty = @import("seen_penalty.zig");
-    const arch_cooler = @import("arch/cooler.zig");
+    const arch_cooler = @import("arch/handle.zig");
     var mix: sampler.Mix = .{
         .entry = .verdict,
         .rows = @intCast(rows),
@@ -695,7 +695,7 @@ fn warmVerdictOnce(s: mlx.mlx_stream, xfm: *Trunk, logits_r: mlx.mlx_array, row_
 
 fn warmGlueShiftOnce(xfm: *Trunk, s: mlx.mlx_stream, logits_r: mlx.mlx_array, row_ids: mlx.mlx_array, committed: mlx.mlx_array, rows: usize, sp: sampler.SamplingParams) !void {
     const seen_penalty = @import("seen_penalty.zig");
-    const arch_cooler = @import("arch/cooler.zig");
+    const arch_cooler = @import("arch/handle.zig");
     const glue = try arch_cooler.beginGlue(xfm);
     errdefer glue.abort();
     var shifted = mlx.mlx_array_new();
@@ -731,7 +731,7 @@ fn warmGlueShiftOnce(xfm: *Trunk, s: mlx.mlx_stream, logits_r: mlx.mlx_array, ro
 }
 
 fn warmGlueVerdict(xfm: *Trunk, s: mlx.mlx_stream, logits_r: mlx.mlx_array, row_ids: mlx.mlx_array, row_ids_i64: ?mlx.mlx_array, committed: mlx.mlx_array, rows: usize, filter_list: []const sampler.SamplingParams, pen_list: []const sampler.SamplingParams) !void {
-    const arch_cooler = @import("arch/cooler.zig");
+    const arch_cooler = @import("arch/handle.zig");
     {
         const glue = try arch_cooler.beginGlue(xfm);
         errdefer glue.abort();
@@ -895,7 +895,7 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
         // Exercise `probsAtLastPos` (`seq_len == 1`) and `logitsStepProposal` across `mtpDraftSamplingFor`
         // (including penalized targets) and `min_p`/`temp=1.0`.
         {
-            const arch_cooler = @import("arch/cooler.zig");
+            const arch_cooler = @import("arch/handle.zig");
             const draft_temp = mtp_policy.mtpDraftTempFor(&xfm.config);
             const draft_pen = mtp_policy.mtpDraftSamplingFor(sp_list[10], false, draft_temp);
             const draft_minp = mtp_policy.mtpDraftSamplingFor(sp_list[6], false, draft_temp);
@@ -995,7 +995,7 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
 fn archWarmPackedGather(xfm: *Trunk) !void {
     const registry = @import("arch/registry.zig");
     switch (registry.handleOf(xfm)) {
-        inline else => |_, t| if (comptime @hasDecl(registry.Mod(t), "warmPackedGather")) try registry.Mod(t).warmPackedGather(xfm),
+        inline else => |_, t| if (comptime registry.Mod(t).runtime_traits.warm_packed_gather) |f| try f(xfm),
     }
 }
 
@@ -1067,7 +1067,7 @@ test "cooler warm: stage tracker computes per-stage deltas and formats concise s
 test "cooler warm: arch_cooler.warmLogitsDtypes returns exact model logit dtypes per architecture" {
     const t = std.testing;
     const registry = @import("arch/registry.zig");
-    const arch_cooler = @import("arch/cooler.zig");
+    const arch_cooler = @import("arch/handle.zig");
     const cases = [_]struct { model_type: []const u8, dtypes: []const mlx.mlx_dtype }{
         .{ .model_type = "hy_v4_flash", .dtypes = &.{.float32} },
         .{ .model_type = "deepseek_v41", .dtypes = &.{.float32} },

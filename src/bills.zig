@@ -20,8 +20,6 @@ const model_registry_mod = @import("model_registry.zig");
 const mtp_plan = @import("mtp_plan.zig");
 const prefill_plan = @import("prefill_plan.zig");
 const gpu_mem = @import("gpu_mem.zig");
-const arch_spec = @import("arch/spec.zig");
-const arch_registry = @import("arch/registry.zig");
 const launch_state = @import("server_state.zig");
 const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
@@ -100,10 +98,7 @@ fn refusalNamesFigures(config: *const model_mod.ModelConfig) bool {
 
 /// Whether the arch prices its own request (`requestBill`): its bill is not the generic one's two phases (`requestPhasesFor`).
 pub fn archBillsRequest(config: *const model_mod.ModelConfig) bool {
-    const claimed = arch_spec.of(config) orelse return false;
-    return switch (claimed) {
-        inline else => |_, tag| @hasDecl(arch_registry.Mod(tag).bill, "requestBill"),
-    };
+    return bills_policy.billingOf(config).request_bill != null;
 }
 
 pub fn requestContextRefusal(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv: trunk.KVQuantConfig, bill: AdmissionBill, warm: bills_policy.WarmPrefix) ?model_registry_mod.MemoryContextRefusal {
@@ -417,7 +412,7 @@ pub fn prefixCacheDiskForLoad(config: *model_mod.ModelConfig, dir: []const u8, h
 
 /// The restore points a request's prefill holds in RAM, for the arch that keeps them.
 pub fn checkpointReserve(config: *const model_mod.ModelConfig, seq: u64, chunk: u64) u64 {
-    return bills_policy.archHook("checkpointReserve", u64, config, .{ seq, chunk }) orelse 0;
+    return if (bills_policy.billingOf(config).checkpoint_reserve) |f| (f(config, seq, chunk) orelse 0) else 0;
 }
 
 /// The per-request terms of the admission bill, in one place.

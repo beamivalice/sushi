@@ -226,7 +226,7 @@ test "cooler contract: a Cooler warm's image splice refused at any of its pool b
             try ld.loadLight(dir);
             defer _ = ld.close();
             // The splice is a step of the warm, which asks the pool by design (D64); the sealed load's gate opens as a warm's does.
-            @import("arch/cooler.zig").warmBegins(ld.xfm);
+            @import("arch/handle.zig").warmBegins(ld.xfm);
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
             defer seen.deinit(a);
             const points = try firstAsks(a, &seen, C, &ld, go);
