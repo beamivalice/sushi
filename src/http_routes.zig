@@ -42,6 +42,7 @@ pub const RouteId = enum {
     board_clear,
     board_workers,
     board_workers_abort,
+    board_workers_max_turns,
     board_worker_log,
     tools,
     update,
@@ -147,6 +148,7 @@ pub const table = [_]Spec{
     .{ .id = .board_clear, .pattern = "/api/board/clear", .allow = "POST", .admin = true, .cross_origin = .always },
     .{ .id = .board_workers, .pattern = "/api/board/workers", .allow = "GET, HEAD", .admin = true, .cross_origin = .always },
     .{ .id = .board_workers_abort, .pattern = "/api/board/workers/abort", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .board_workers_max_turns, .pattern = "/api/board/workers/max-turns", .allow = "POST", .admin = true, .cross_origin = .always },
     .{ .id = .tools, .pattern = "/v1/tools", .allow = "POST", .admin = true },
     .{ .id = .update, .pattern = "/v1/update", .allow = "POST", .admin = true },
 
@@ -288,12 +290,14 @@ test "http_routes: exact sub-routes win over prefix routes and unknown paths ret
     try testing.expectEqual(RouteId.board_clear, find("/api/board/clear").?.id);
     try testing.expectEqual(RouteId.board_workers, find("/api/board/workers").?.id);
     try testing.expectEqual(RouteId.board_workers_abort, find("/api/board/workers/abort").?.id);
+    try testing.expectEqual(RouteId.board_workers_max_turns, find("/api/board/workers/max-turns").?.id);
     try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/messages"));
     try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/wait"));
     try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/post"));
     try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/clear"));
     try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/workers"));
     try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/workers/abort"));
+    try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/workers/max-turns"));
     try testing.expect(restrictsCorsPath("/api/board/post"));
     try testing.expect(restrictsCorsPath("/api/board/clear"));
     try testing.expect(!boardRemoteRefused(true, false));
@@ -378,8 +382,16 @@ test "http_routes: /v1/internal/* and /v1/cache/* restrict wildcard CORS" {
     try testing.expect(!restrictsCorsPath("/v1/chat/completions"));
 }
 
-test "http_routes: /api/board/workers/<id>/log prefix route matches worker log and preserves exact /abort" {
+test "http_routes: /api/board/workers/<id>/log prefix route matches worker log and preserves exact /abort and /max-turns" {
     try testing.expectEqual(RouteId.board_workers_abort, find("/api/board/workers/abort").?.id);
+    const mt = find("/api/board/workers/max-turns").?;
+    try testing.expectEqual(RouteId.board_workers_max_turns, mt.id);
+    try testing.expectEqualStrings("POST", mt.allow);
+    try testing.expect(methodAllowed(mt.allow, "POST"));
+    try testing.expect(!methodAllowed(mt.allow, "GET"));
+    try testing.expect(mt.admin);
+    try testing.expectEqual(CrossOriginGuard.always, mt.cross_origin);
+    try testing.expect(restrictsCorsPath("/api/board/workers/max-turns"));
     try testing.expectEqual(RouteId.board_worker_log, find("/api/board/workers/w1/log").?.id);
     try testing.expectEqual(RouteId.board_worker_log, find("/api/board/workers/rev-sushi-641/log").?.id);
     try testing.expectEqualStrings("w1", boardWorkerLogId("/api/board/workers/w1/log").?);
@@ -431,6 +443,7 @@ test "http_routes: isAdminRoute separates admin/mutating/download/board routes f
         "/api/board/clear",
         "/api/board/workers",
         "/api/board/workers/abort",
+        "/api/board/workers/max-turns",
         "/api/board/workers/w1/log",
         "/v1/tools",
         "/v1/update",
