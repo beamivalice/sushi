@@ -1760,6 +1760,10 @@ pub fn PointPrefix(comptime Spec: type) type {
                 return Spec.CheckpointPlaceholder;
             };
             const n = Spec.modelLayers(m);
+            if (points.len != n) {
+                freePoints(points);
+                return Spec.CheckpointMismatch;
+            }
             const layers = allocator.alloc(ssm_cache.SSMCacheEntrySnapshot, per_layer * n) catch |err| {
                 freePoints(points);
                 return err;

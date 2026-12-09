@@ -158,7 +158,7 @@ pub const planDiskRestore = P.planDiskRestore;
 pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const model.ModelConfig, disk: *kv_disk_cache.DiskTier) !void {
     disk.points_hold_state = true;
     const c = config.step5 orelse return;
-    try setRowSpan(allocator, &c, disk, row_span, @import("../bills_policy.zig").defaultKvBits(config));
+    try setRowSpan(allocator, &c, disk, row_span, @import("../billing/policy.zig").defaultKvBits(config));
 }
 
 pub fn setRowSpan(allocator: std.mem.Allocator, c: *const step5_config.Config, disk: *kv_disk_cache.DiskTier, span: u32, kv_bits: u64) !void {

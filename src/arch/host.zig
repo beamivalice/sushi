@@ -326,8 +326,16 @@ test "ModelHost: init and intoTrunk leave all legacy trunk fields empty and rese
     try std.testing.expectEqual(@as(usize, 0), shell.moe_seq_offset);
 }
 
-test "ModelHost: rejects unsupported model_type cleanly" {
+test "ModelHost: rejects unsupported model_type cleanly and deinit frees standalone host" {
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     try std.testing.expectError(error.ArchitectureUnsupported, ModelHost.init(std.testing.allocator, .{ .model_type = "nonexistent_arch_xyz" }, s));
+
+    const first_tag: arch_registry.Tag = @fromBackingInt(@intCast(0));
+    const model_type: []const u8 = switch (first_tag) {
+        inline else => |t| arch_registry.Chat(t).model_types[0],
+    };
+    const s2 = mlx.mlx_default_cpu_stream_new();
+    var host = try ModelHost.init(std.testing.allocator, .{ .model_type = model_type }, s2);
+    host.deinit();
 }

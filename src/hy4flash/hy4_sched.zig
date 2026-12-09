@@ -586,8 +586,8 @@ test "epoch-move suppression: hy4 grouped cost and gate skip samples when any ba
 
 test "hy4 single-row active donor: cedeFromDonor never wipes live state or double-counts .parked while ceding idle headroom" {
     const testing = std.testing;
-    const ledger_mod = @import("../ledger.zig");
-    const static_bill = @import("../static_bill.zig");
+    const ledger_mod = @import("../billing/ledger.zig");
+    const static_bill = @import("../billing/static_bill.zig");
     const testTrunk = @import("../test_support.zig").testTrunk;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);

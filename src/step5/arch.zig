@@ -150,7 +150,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         .quant = quant,
         .served = true,
     });
-    st.model.?.own.kv = try kvWidth(@import("../bills_policy.zig").configuredKvQuantFor(&config), own.head_dim);
+    st.model.?.own.kv = try kvWidth(@import("../billing/policy.zig").configuredKvQuantFor(&config), own.head_dim);
     st.model.?.own.reset();
     try st.model.?.setSeats(config.max_concurrent);
 
@@ -365,7 +365,7 @@ fn trunkRates(m: *const step5_model.Model, out: []u64) []const u64 {
 
 pub fn warmup(xfm: Model) !void {
     const joined = step5_plan.joinedRows(&xfm.config);
-    const kv = @import("../bills_policy.zig").configuredKvQuantFor(&xfm.config);
+    const kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
     var rates_buf: [7 * config_file.max_layers + 1]u64 = undefined;
     const rates = if (xfm.arch_state.step5.model) |m| trunkRates(m, &rates_buf) else &.{};
     const marker: ?[16]u8 = if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope|
@@ -391,8 +391,8 @@ pub fn warmup(xfm: Model) !void {
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
     const m = xfm.arch_state.step5.model orelse return error.Step5ModelMissing;
     if (m.plans != null or m.recorded != null) return;
-    const bills_policy = @import("../bills_policy.zig");
-    const bills_ledger = @import("../bills_ledger.zig");
+    const bills_policy = @import("../billing/policy.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
     const drafter_ptr: ?*const step5_mtp.Drafter = if (xfm.arch_state.step5.drafter) |*d| d else null;
     const v = m.config.vision_config;
     const tower_ptr: ?*const @import("step5_vision.zig").Tower = if (loaded_tower) |lt|

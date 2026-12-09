@@ -22,7 +22,7 @@ const cooler_kit = @import("../arch/cooler_kit.zig");
 var groups_on_for_test: bool = true;
 
 pub fn initRequest(allocator: std.mem.Allocator, config: *const model.ModelConfig) !?step5_model.Request {
-    if (config.step5) |c| return step5_model.Request.initServed(allocator, c, @import("../bills_policy.zig").configuredKvQuantFor(config));
+    if (config.step5) |c| return step5_model.Request.initServed(allocator, c, @import("../billing/policy.zig").configuredKvQuantFor(config));
     return try step5_model.Request.init(allocator, 0);
 }
 

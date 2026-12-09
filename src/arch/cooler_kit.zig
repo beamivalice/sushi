@@ -784,6 +784,7 @@ pub fn PlanExec(comptime Spec: type) type {
                     groups[i] = .{ .request = &reqs[i], .ids = ids[i][0..w] };
                 }
                 const joined = try Spec.extendGroups(m, groups[0..n]);
+                defer _ = mlx.mlx_array_free(joined);
                 var start: usize = 0;
                 for (groups[0..n], 0..) |g, i| {
                     const w_i: usize = probe.groups[i];
@@ -791,7 +792,6 @@ pub fn PlanExec(comptime Spec: type) type {
                     _ = mlx.mlx_array_free(v);
                     start += w_i;
                 }
-                _ = mlx.mlx_array_free(joined);
             }
             return rec.end() catch |e| {
                 if (e == error.PlanEscape) {
