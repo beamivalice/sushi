@@ -1235,7 +1235,7 @@ var rows_finish_rms_ring_ip_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 const RowsNaxRopeKey = struct { base: RowsKey, hd: c_int, rd: c_int };
 
-var rows_nax_rope_cfgs: kernel_src.CfgCache(RowsNaxRopeKey, 32) = .{};
+var rows_nax_rope_cfgs: kernel_src.CfgCache(RowsNaxRopeKey, 128) = .{};
 
 var rows_nax_rope_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
@@ -2517,6 +2517,7 @@ pub fn launchRowsNormedRing(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
 /// Pure geometry, dtype, and codebook contract for `launchRowsRope` (`sushi_exl3_rows_nax_rope_{scalar,pair1}` when folded).
 pub fn ropeKernelFits(l: RowsLaunch, g: RowsGeom, cb: exl3.Codebook) bool {
     if (l.groups != 1 or l.thru or l.rows < 1 or l.rows > geomRowsMax(g)) return false;
+    if (l.ot_stride != 0 and g.smat) return false;
     if (rowsFolds(g)) return g.nax and g.tgrp == 4 and (g.kph == 1 or g.kph == 2 or g.kph == 4) and
         (g.unr == 2 or (g.unr == 1 and g.kph == 1 and cb != .pair1)) and
         l.xDt() == l.out_dt;
@@ -2612,6 +2613,7 @@ pub fn launchRowsParts(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arr
     else
         geom;
     if (rowsFolds(g)) return error.BadExl3Shape;
+    if (l.ot_stride != 0 and (g.smat or l.thru or l.groups != 1)) return error.BadExl3Shape;
     const bounds: [3]c_int = @splat(l.out_dim);
     const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru, .ot_stride = l.ot_stride, .ot_lo = l.ot_lo };
     const cfg = rows_cfgs.get(key) orelse blk: {

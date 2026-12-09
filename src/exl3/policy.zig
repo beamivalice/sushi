@@ -1186,7 +1186,7 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         const uk6 = rowsGeometry(1024, 16384, 1, 1, 96, exact_wide, p, null, null, .{});
         try t.expect(uk6.nax and uk6.kph == 4 and uk6.nsplit == 1 and rowsFolds(uk6));
         try t.expect(rowsGeometry(1024, 16384, 1, 1, 64, exact_wide, p, null, null, .{}).nsplit > 1);
-        // NAX_ULTRA_K5: DS4.1 TP4 & TP2 K5 dense trunk shapes.
+        // NAX_ULTRA_K5: DS4.1 TP4 & TP2 K5 dense trunk shapes (unr == 2 across rows 1..16).
         const tp4_qb = rowsGeometry(1280, 8192, 4, 1, 80, exact_wide, p, null, null, .{});
         try t.expect(tp4_qb.nax and tp4_qb.kph == 4 and tp4_qb.nsplit == 1 and rowsFolds(tp4_qb));
         const tp4_oa = rowsGeometry(4096, 1024, 4, 2, 80, exact_wide, p, null, null, .{});
@@ -1199,8 +1199,26 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         try t.expect(tp2_oa.nax and tp2_oa.kph == 4 and tp2_oa.nsplit == 4);
         const tp2_ob = rowsGeometry(4096, 5120, 4, 1, 80, exact_wide, p, null, null, .{});
         try t.expect(tp2_ob.nax and tp2_ob.kph == 2 and tp2_ob.nsplit == 4);
-        // K4 (n=64) stays off NAX_ULTRA_K5.
-        try t.expect(rowsGeometry(1280, 8192, 4, 1, 64, exact_wide, p, null, null, .{}).nsplit > 1);
+        for (NAX_ULTRA_K5) |entry| {
+            for (1..17) |r| {
+                const g = rowsGeometry(entry.in_dim, entry.out_dim, @intCast(r), entry.groups, 80, exact_wide, p, null, null, .{});
+                try t.expect(g.nax and g.kph == entry.kph and g.nsplit == entry.nsplit and g.unr == 2);
+            }
+        }
+        // K3/K4/K6 (n=48, 64, 96) stay off NAX_ULTRA_K5.
+        for ([_]c_int{ 48, 64, 96 }) |other_n| {
+            try t.expect(rowsGeometry(1280, 8192, 4, 1, other_n, exact_wide, p, null, null, .{}).nsplit > 1);
+            try t.expect(rowsGeometry(1280, 16384, 4, 1, other_n, exact_wide, p, null, null, .{}).nsplit > 1);
+            try t.expectEqual(@as(c_int, 1), rowsGeometry(4096, 1024, 4, 2, other_n, exact_wide, p, null, null, .{}).kph);
+        }
+        // Non-Ultra NAX (M5 Max g17s) and non-NAX Class.d (M2 Ultra g15d) stay off NAX_ULTRA_K5.
+        const max_qb = rowsGeometry(1280, 8192, 4, 1, 80, exact_wide, prof_m5_max, null, null, .{});
+        try t.expect(max_qb.nax and max_qb.kph == 1 and max_qb.nsplit > 1);
+        const max_oa = rowsGeometry(4096, 1024, 4, 2, 80, exact_wide, prof_m5_max, null, null, .{});
+        try t.expect(max_oa.nax and max_oa.kph == 1);
+        const prof_m2_ultra = device.Profile.from("applegpu_g15d", ok_os, false);
+        try t.expect(!rowsGeometry(1280, 8192, 4, 1, 80, exact_wide, prof_m2_ultra, null, null, .{}).nax);
+        try t.expect(!rowsGeometry(4096, 1024, 4, 2, 80, exact_wide, prof_m2_ultra, null, null, .{}).nax);
     }
 
     // M1..M4 SIMD: NAX stays off even under nax_force = true, rowsMax lifts to ROWS_SMAT_MAX (16) while

@@ -1344,6 +1344,10 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
         shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 80 };
         n_shapes += 1;
     }
+    for (pol.NAX_ULTRA_K5) |t| {
+        shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 80 };
+        n_shapes += 1;
+    }
     for (pol.NAX_ULTRA_K6) |t| {
         shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 96 };
         n_shapes += 1;
@@ -1630,14 +1634,36 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
                                 k += 1;
                                 args_buf[k] = .{ .name = "RD", .value = .{ .int = 64 } };
                                 k += 1;
-                                try testing.expect(resolve(kname, &ins, &.{dt}, args_buf[0..k], &res));
+                                var base_res: Resolved = .{};
+                                try testing.expect(resolve(kname, &ins, &.{dt}, args_buf[0..k], &base_res));
                                 var col_name_buf: [96]u8 = undefined;
                                 const col_kname = try std.fmt.bufPrint(&col_name_buf, "sushi_exl3_rows_nax_rope_columns_{s}", .{cd.suffix});
-                                args_buf[k] = .{ .name = "OT_STRIDE", .value = .{ .int = @divExact(sh.out_dim, 16) * 4 } };
+                                // Column variant requires both OT_STRIDE and OT_LO.
+                                try testing.expect(!resolve(col_kname, &ins, &.{dt}, args_buf[0..k], &res));
+                                const ot = @divExact(sh.out_dim, 16);
+                                args_buf[k] = .{ .name = "OT_STRIDE", .value = .{ .int = ot * 4 } };
                                 k += 1;
-                                args_buf[k] = .{ .name = "OT_LO", .value = .{ .int = @divExact(sh.out_dim, 16) } };
+                                try testing.expect(!resolve(col_kname, &ins, &.{dt}, args_buf[0..k], &res));
+                                args_buf[k] = .{ .name = "OT_LO", .value = .{ .int = 0 } };
                                 k += 1;
+                                var col0_res: Resolved = .{};
+                                try testing.expect(resolve(col_kname, &ins, &.{dt}, args_buf[0..k], &col0_res));
+                                try testing.expectEqualStrings(base_res.fnName(), col0_res.fnName());
+                                try testing.expect(!std.mem.eql(u8, base_res.hashKey(), col0_res.hashKey()));
+                                args_buf[k - 1] = .{ .name = "OT_LO", .value = .{ .int = ot } };
                                 try testing.expect(resolve(col_kname, &ins, &.{dt}, args_buf[0..k], &res));
+                                try testing.expectEqualStrings(base_res.fnName(), res.fnName());
+                                try testing.expect(!std.mem.eql(u8, base_res.hashKey(), res.hashKey()));
+                                try testing.expect(!std.mem.eql(u8, col0_res.hashKey(), res.hashKey()));
+                                // Out-of-bounds OT_LO (> OT_STRIDE - ODIM/16) must be rejected by fc_filter.
+                                args_buf[k - 1] = .{ .name = "OT_LO", .value = .{ .int = ot * 3 + 1 } };
+                                try testing.expect(!resolve(col_kname, &ins, &.{dt}, args_buf[0..k], &res));
+                                // Defensive guard: column-sliced rope rejects non-folded SMAT geometry.
+                                var l_col = l_rp;
+                                l_col.ot_stride = ot * 4;
+                                l_col.ot_lo = ot;
+                                const g_smat_rope: pol.RowsGeom = .{ .tgrp = 4, .kph = 1, .nsplit = 2, .chunk = 256, .smat = true };
+                                try testing.expect(!pr.ropeKernelFits(l_col, g_smat_rope, cd.cb));
                             }
                         }
                     }
@@ -1803,6 +1829,7 @@ test "adaptive runtime names resolve to their emitted metallib signatures" {
             try check(spec_base, rt_base ++ codec);
         };
         inline for (.{
+            .{ "sushi_exl3_rows_nax_rope", "sushi_exl3_rows_nax_rope_columns" },
             .{ "sushi_exl3_dense_row32_i8", "sushi_exl3_dense_row32_i8_columns" },
             .{ "sushi_exl3_dense_nax_i8", "sushi_exl3_dense_nax_i8_columns" },
             .{ "sushi_exl3_trunk_dense_nax", "sushi_exl3_trunk_columns_nax" },

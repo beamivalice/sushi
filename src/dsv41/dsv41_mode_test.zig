@@ -296,7 +296,7 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
     var m: M = .{
         .gpa = alloc,
         .s = s,
-        .cfg = .{ .dim = 128, .hc_mult = 4, .top_k = 1, .heads = 4, .o_groups = 4, .moe_inter = 512, .vocab = 512, .head_dim = 128, .o_lora = 128, .layers = 4 },
+        .cfg = .{ .dim = 128, .hc_mult = 4, .top_k = 1, .heads = 4, .o_groups = 4, .moe_inter = 512, .vocab = 512, .head_dim = 128, .rope_dim = 64, .o_lora = 128, .layers = 4 },
         .on_engine = true,
         .adaptive_tp = true,
         .act = .float16,
