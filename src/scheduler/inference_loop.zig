@@ -473,6 +473,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
             const step = prefillUnitWithHosted(sch, slot, model_share, hosted_ns_out) catch |err| {
                 if (err == error.Cancelled) {
                     _ = mlx.settledErrorName(err);
+                    if (mlx.engine.recoverTickState()) |recovered| log.warn("[engine] recovered {s} after cancelled prefill\n", .{recovered});
                     log.info("[scheduler] prefill aborted: client disconnected req={d}\n", .{slot.request_id});
                     const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
                     defer turn.end();
@@ -485,6 +486,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 };
                 if (err == error.QsaHistoryGap and !sp.qsa_gap_retried) {
                     _ = mlx.settledErrorName(err);
+                    if (mlx.engine.recoverTickState()) |recovered| log.warn("[engine] recovered {s} after QSA history gap\n", .{recovered});
                     const sv = Deps.slotPrefillView(slot);
                     sp.retryQsaHistoryGap(&sv, Deps.prefill_hooks);
                     return .more;

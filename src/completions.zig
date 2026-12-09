@@ -414,7 +414,9 @@ fn filterLogprobsForCompletion(
     final_text_len: usize,
     raw_text_len: usize,
 ) ![]generate_mod.TokenLogprob {
-    if (final_text_len == 0 or tlps.len == 0) return allocator.alloc(generate_mod.TokenLogprob, 0);
+    if (tlps.len == 0 or (final_text_len == 0 and final_text_len < raw_text_len)) {
+        return allocator.alloc(generate_mod.TokenLogprob, 0);
+    }
 
     var kept = std.ArrayList(generate_mod.TokenLogprob).empty;
     defer kept.deinit(allocator);
@@ -433,7 +435,7 @@ fn filterLogprobsForCompletion(
         var cut_idx: usize = 1;
         try tok.decodeAppend(allocator, shown_ids.items[0], &raw);
         while (cut_idx < kept.items.len) : (cut_idx += 1) {
-            if (completeUtf8PrefixLen(raw.items) >= final_text_len) break;
+            if (raw.items.len >= final_text_len) break;
             try tok.decodeAppend(allocator, shown_ids.items[cut_idx], &raw);
         }
         kept.shrinkRetainingCapacity(cut_idx);
@@ -479,7 +481,7 @@ const CompletionStreamBuffer = struct {
         token_id: u32,
         lp_opt: *?generate_mod.TokenLogprob,
     ) ![]u8 {
-        const start = self.pending_bytes;
+        const start = self.pending_bytes + self.utf8_carry.items.len;
         try tok.decodeAppend(allocator, token_id, &self.utf8_carry);
         const complete_len = completeUtf8PrefixLen(self.utf8_carry.items);
         if (lp_opt.*) |lp| {
@@ -1254,6 +1256,27 @@ test "filterLogprobsForCompletion drops hidden special tokens and tokens past st
     const empty_kept = try filterLogprobsForCompletion(a, &tok, &tlps, true, 0, raw.len);
     defer a.free(empty_kept);
     try testing.expectEqual(@as(usize, 0), empty_kept.len);
+
+    // Non-stopped zero-byte visible token at EOS keeps its logprob (parity with streaming).
+    var empty_tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{""});
+    defer tokenizer_mod.deinitTestTokenizer(&empty_tok);
+    const zero_tlps = [_]generate_mod.TokenLogprob{
+        .{ .token_id = 256, .logprob = -0.25, .top = &.{} },
+    };
+    const zero_kept = try filterLogprobsForCompletion(a, &empty_tok, &zero_tlps, true, 0, 0);
+    defer a.free(zero_kept);
+    try testing.expectEqual(@as(usize, 1), zero_kept.len);
+    try testing.expectEqual(@as(u32, 256), zero_kept[0].token_id);
+
+    // Incomplete UTF-8 lead byte followed immediately by a stop sequence must not leak the stop token.
+    const utf8_stop_tlps = [_]generate_mod.TokenLogprob{
+        .{ .token_id = 0xC3, .logprob = -0.1, .top = &.{} },
+        .{ .token_id = 'S', .logprob = -0.2, .top = &.{} },
+    };
+    const utf8_stop_kept = try filterLogprobsForCompletion(a, &tok, &utf8_stop_tlps, true, 1, 2);
+    defer a.free(utf8_stop_kept);
+    try testing.expectEqual(@as(usize, 1), utf8_stop_kept.len);
+    try testing.expectEqual(@as(u32, 0xC3), utf8_stop_kept[0].token_id);
 }
 
 test "CompletionStreamBuffer preserves logprobs across stop_gate buffering, EOS tail flush, and split UTF-8" {
@@ -1411,6 +1434,40 @@ test "completion stream buffer: final drain excludes stripped stop tokens and dr
         const again = try sb.drainLogprobsJson(a, &tok, 5);
         defer a.free(again);
         try testing.expectEqualStrings("null", again);
+    }
+
+    // 4. Incomplete UTF-8 bytes held in `utf8_carry` followed immediately by a stop sequence
+    // must record the stop token's start offset past the carried bytes so it is NOT leaked.
+    {
+        var sb = CompletionStreamBuffer.init(&.{"STOP"});
+        defer sb.deinit(a);
+        var lp_lead: ?generate_mod.TokenLogprob = .{ .token_id = 0xC3, .logprob = -0.1, .top = &.{} };
+        const p0 = try sb.pushToken(a, &tok, 0xC3, &lp_lead);
+        defer a.free(p0);
+        try testing.expectEqual(@as(usize, 0), p0.len);
+
+        var text_offset: usize = 0;
+        var emitted_tokens: usize = 0;
+        for ("STOP", 0..) |ch, i| {
+            var lp: ?generate_mod.TokenLogprob = .{ .token_id = ch, .logprob = -0.2 - 0.1 * @as(f32, @floatFromInt(i)), .top = &.{} };
+            const piece = try sb.pushToken(a, &tok, ch, &lp);
+            defer a.free(piece);
+            if (piece.len > 0) {
+                const chunk_lp = try sb.takeLogprobsJson(a, &tok, piece.len, text_offset);
+                defer a.free(chunk_lp);
+                const parsed = try std.json.parseFromSlice(std.json.Value, a, chunk_lp, .{});
+                defer parsed.deinit();
+                const toks = parsed.value.object.get("tokens").?.array.items;
+                emitted_tokens += toks.len;
+                text_offset += piece.len;
+            }
+        }
+        try testing.expect(sb.matched());
+        try testing.expectEqual(@as(usize, 1), text_offset);
+        try testing.expectEqual(@as(usize, 1), emitted_tokens);
+        const tail_lp = try sb.drainLogprobsJson(a, &tok, text_offset);
+        defer a.free(tail_lp);
+        try testing.expectEqualStrings("null", tail_lp);
     }
 }
 

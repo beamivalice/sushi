@@ -31,6 +31,7 @@ const slot_outcome = @import("slot_outcome.zig");
 const streaming_budget = @import("streaming_budget.zig");
 const vision_queue = @import("vision_queue.zig");
 const scheduler = @import("scheduler.zig");
+const mtp_tick = @import("mtp_tick.zig");
 const engine_core = @import("tensor/core.zig");
 const plan_api = @import("tensor/plan/plan_api.zig");
 const arena_host = @import("tensor/plan/arena_host.zig");
@@ -6222,14 +6223,49 @@ test "prefillUnitWithHosted preserves refused_why for failPrefill and prefillUni
     try t.expect(std.mem.indexOf(u8, text, refusal_msg) != null);
     try t.expect(std.mem.indexOf(u8, text, "req=712") != null);
 
-    // 2. prefillUnitSettledWith drains any stale refusal on the `.Cancelled` branch before returning.
+    // 2. prefillUnitSettledWith drains any stale refusal and unwinds leaked armed into on `.Cancelled`.
     var slot2 = Slot.initForTest(t.io, allocator, entry);
     slot2.request_id = 713;
     slot2.cancelled.store(true, .release);
+    var cancel_dst: engine_core.Tensor = undefined;
+    _ = try engine_core.into(&cancel_dst);
+    defer _ = engine_core.recoverTickState();
     mlx.engine.setRefusal("stale cancel refusal");
     const outcome = sched_hooks.prefillUnitSettledWith(&sch, &slot2, null, null);
     try t.expect(outcome == .cancelled);
     try t.expect(mlx.engine.takeRefusal() == null);
+    try t.expect(engine_core.recoverTickState() == null);
+}
+
+test "mtp_tick.failRows unwinds leaked Cooler tick state, drains refusal, and marks all rows errored" {
+    const t = testing;
+    const allocator = t.allocator;
+    var reg = try ModelRegistry.init(allocator, t.io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "m", 10);
+
+    var s0 = Slot.initForTest(t.io, allocator, entry);
+    defer if (s0.error_code) |e| if (e.ptr != slot_mod.static_error_name.ptr) allocator.free(e);
+    s0.request_id = 901;
+    var s1 = Slot.initForTest(t.io, allocator, entry);
+    defer if (s1.error_code) |e| if (e.ptr != slot_mod.static_error_name.ptr) allocator.free(e);
+    s1.request_id = 902;
+
+    const prev_session = plan_api.session;
+    defer plan_api.session = prev_session;
+    plan_api.session = .{};
+    defer _ = engine_core.recoverTickState();
+    defer _ = mlx.engine.takeRefusal();
+
+    var dst: engine_core.Tensor = undefined;
+    _ = try engine_core.into(&dst);
+    mlx.engine.setRefusal("mtp_group_verify: test cooler refusal");
+
+    mtp_tick.failRows(&.{ &s0, &s1 }, error.TensorUnsupported);
+    try t.expectEqualStrings("TensorUnsupported", s0.error_code.?);
+    try t.expectEqualStrings("TensorUnsupported", s1.error_code.?);
+    try t.expect(mlx.engine.takeRefusal() == null);
+    try t.expect(engine_core.recoverTickState() == null);
 }
 
 test "sessionModeName names each session mode for a log line" {

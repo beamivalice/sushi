@@ -2137,6 +2137,10 @@ test "sliceQsaHistoryOntoCheckpoint fails when any of its MLX calls fails" {
     while (k < 400) : (k += 1) {
         var dst = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 17, s);
         defer dst.deinit(testing.allocator);
+        const orig_aux0 = dst.layers[0].aux_state.ctx;
+        const orig_aux2 = dst.layers[2].aux_state.ctx;
+        const orig_rows0 = dst.layers[0].qsa_rows;
+        const orig_rows2 = dst.layers[2].qsa_rows;
         mlx.fault.arm(k);
         const r = sliceQsaHistoryOntoCheckpoint(&dst, &src[0], 17, s);
         const fired = mlx.fault.didFire();
@@ -2150,9 +2154,15 @@ test "sliceQsaHistoryOntoCheckpoint fails when any of its MLX calls fails" {
         try testing.expectError(error.MlxError, r);
         try testing.expect(!checkpointHasQsaPooled(&dst));
         try testing.expect(dst.layers[1].conv_state.ctx != null);
+        // Strong exception safety at every fault site (including `mlx_eval` at `k == eval_call`):
+        // `dst` must retain its pre-existing `aux_state` leftovers and metadata untouched.
+        try testing.expectEqual(orig_aux0, dst.layers[0].aux_state.ctx);
+        try testing.expectEqual(orig_aux2, dst.layers[2].aux_state.ctx);
+        try testing.expectEqual(orig_rows0, dst.layers[0].qsa_rows);
+        try testing.expectEqual(orig_rows2, dst.layers[2].qsa_rows);
         if (k == eval_call) {
-            try testing.expect(!qwen4_qsa_state.checkpointHasQsaHistory(&dst));
-            try testing.expectEqual(@as(c_int, 0), dst.layers[0].qsa_rows);
+            try testing.expect(dst.layers[0].qsa_pooled.ctx == null);
+            try testing.expect(dst.layers[2].qsa_pooled.ctx == null);
         }
     }
 }
@@ -2288,4 +2298,66 @@ test "qwen4_prefix.layoutKey isolates loop v2 namespace from pre-PR-657 caches w
     const k = (try qwen4_prefix.layoutKey(testing.allocator, "qwen4", 0, 0, .{ .depth = 2, .digest = 0x1234abcd })) orelse return error.TestUnexpectedResult;
     defer testing.allocator.free(k);
     try testing.expectEqualStrings("qwen4-loop-v2-t2-000000001234abcd", k);
+}
+
+test "HotPrefixCache: SSD pending flush inherits donor QSA bank when limit < donor newest checkpoint" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const base = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    // Donor RAM entry has checkpoints at [256, 512] with the QSA pooled bank ONLY on 512.
+    var donor_toks: [512]u32 = undefined;
+    for (&donor_toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    var live = pcBuildQsaHybrid(s, 512, 100.0);
+    defer pcFreeQsaHybrid(&live);
+    var donor_cache = try KVCache.init(testing.allocator, 3);
+    defer donor_cache.deinit();
+    try testFillCache(&donor_cache, s, 3, donor_toks.len);
+    const donor_cps = try testing.allocator.alloc(SSMCheckpoint, 2);
+    donor_cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 256, s);
+    donor_cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 512, s);
+    try qwen4_qsa_state.attachQsaHistoryToLatest(donor_cps, &live, s);
+    try testing.expect(!checkpointHasQsaPooled(&donor_cps[0]));
+    try testing.expect(checkpointHasQsaPooled(&donor_cps[1]));
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    hc.qsa_history_required = true;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-qsa-donor-disk", 0, 128);
+    hc.disk.?.enableBackgroundWriter();
+    hc.disk.?.ssm_max_per_entry = kv_disk_cache.SSM_DISK_MAX_PER_ENTRY;
+    hc.disk.?.armTestSpace(256 << 30, 1 << 40);
+
+    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps, null, null);
+    hc.flushPendingDisk(s);
+    hc.disk.?.drainWriter();
+
+    // Forked commit shares 300 tokens with donor (so donor checkpoint 256 qualifies, < donor bank at 512)
+    // and carries no checkpoints of its own (`ssm_cps = null`). `buildPendingDiskRecord` must slice the
+    // donor's QSA bank onto inherited checkpoint 256 rather than dropping it via `cloneCheckpointsUpTo`.
+    var fork_toks: [320]u32 = undefined;
+    @memcpy(fork_toks[0..300], donor_toks[0..300]);
+    for (fork_toks[300..], 0..) |*t, i| t.* = @intCast(800_000 + i);
+    var fork_cache = try KVCache.init(testing.allocator, 3);
+    defer fork_cache.deinit();
+    try testFillCache(&fork_cache, s, 3, fork_toks.len);
+
+    _ = try hc.commitWithState(&fork_cache, &fork_toks, false, 0, null, null, null);
+    const pending = &(hc.pending_disk orelse return error.TestUnexpectedResult);
+    const pending_cps = pending.ssm_cps orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), pending_cps.len);
+    try testing.expectEqual(@as(usize, 256), pending_cps[0].pos);
+    try testing.expect(checkpointHasQsaPooled(&pending_cps[0]));
+    for (pending_cps[0].layers) |l| {
+        if (l.qsa_pooled.ctx == null) continue;
+        try testing.expectEqual(@as(c_int, 256 / 4), mlx.getShape(l.qsa_pooled)[1]);
+    }
+
+    hc.flushPendingDisk(s);
+    hc.disk.?.drainWriter();
+    try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
 }
