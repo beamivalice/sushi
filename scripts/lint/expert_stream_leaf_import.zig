@@ -32,13 +32,11 @@ const forbidden_files = [_][]const u8{
     "src/arch_host.zig",
     "src/arch_host_stub.zig",
     "src/arch/sched.zig",
-    "src/arch/arch_state.zig",
+    "src/arch/handle.zig",
+    "src/arch/config.zig",
+    "src/arch/traits.zig",
     "src/arch/registry.zig",
     "src/arch/prefix.zig",
-    "src/arch/serve.zig",
-    "src/arch/load.zig",
-    "src/arch/cooler.zig",
-    "src/arch/admission.zig",
 };
 
 const sibling_streaming_leaves = [_][]const u8{

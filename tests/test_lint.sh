@@ -1442,6 +1442,16 @@ expect_red "expert_stream leaf import of concrete arch folder" 'src/expert_strea
 
 tree
 mkdir -p "$TMP/t/src/expert_stream"
+printf '%s\n' 'const h = @import("../arch/handle.zig");' 'pub fn f() void { _ = h; }' > "$TMP/t/src/expert_stream/arch_handle.zig"
+expect_red "expert_stream leaf import of ../arch/handle.zig" 'src/expert_stream/arch_handle.zig:1:11 \[expert-stream-leaf-import\] -: forbidden leaf @import("../arch/handle.zig")'
+
+tree
+mkdir -p "$TMP/t/src/expert_stream"
+printf '%s\n' 'const c = @import("../arch/config.zig");' 'pub fn f() void { _ = c; }' > "$TMP/t/src/expert_stream/arch_config.zig"
+expect_red "expert_stream leaf import of ../arch/config.zig" 'src/expert_stream/arch_config.zig:1:11 \[expert-stream-leaf-import\] -: forbidden leaf @import("../arch/config.zig")'
+
+tree
+mkdir -p "$TMP/t/src/expert_stream"
 printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/expert_stream/cache.zig"
 expect_red "host-tier expert_stream/cache.zig import of ../mlx.zig" 'src/expert_stream/cache.zig:1:13 \[expert-stream-leaf-import\] -: forbidden leaf @import("../mlx.zig")'
 

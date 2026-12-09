@@ -10,6 +10,7 @@ const Mod = registry.Mod;
 const tags = std.meta.tags(Tag);
 
 test "every enabled arch exposes typed BillingTraits, KernelTraits, RuntimeTraits, PrefixTraits, SpecTraits, and SpecRoundTraits" {
+    const testing = std.testing;
     @import("prefix.zig").assertContracts();
     inline for (tags) |t| {
         const M = Mod(t);
@@ -17,11 +18,62 @@ test "every enabled arch exposes typed BillingTraits, KernelTraits, RuntimeTrait
         const kt: traits.KernelTraits = M.kernel_traits;
         const rt: traits.RuntimeTraits = M.runtime_traits;
         const sr: traits.SpecRoundTraits = M.spec_round_traits;
-        _ = .{ bt, kt, rt, sr };
+        _ = .{ kt, sr };
         const PT = @TypeOf(M.prefix_traits);
-        try std.testing.expect(PT == traits.PrefixTraits(PT.State, PT.Rows, PT.CacheState));
+        try testing.expect(PT == traits.PrefixTraits(PT.State, PT.Rows, PT.CacheState));
         const ST = @TypeOf(M.spec_traits);
-        try std.testing.expect(ST == traits.SpecTraits(ST.Head, ST.Cache));
+        try testing.expect(ST == traits.SpecTraits(ST.Head, ST.Cache));
+
+        // Cross-trait coupling invariants: prevent partial hook wiring from degrading into silent no-ops or leaks.
+        try testing.expectEqual(bt.supports_adaptive, rt.adaptive_enabled != null);
+        try testing.expectEqual(bt.supports_adaptive, rt.adaptive_attach_profiles != null);
+        try testing.expectEqual(bt.supports_adaptive, rt.adaptive_rebind != null);
+        try testing.expectEqual(bt.supports_adaptive, rt.adaptive_follow != null);
+        try testing.expectEqual(bt.supports_adaptive, rt.adaptive_stamp_identity != null);
+        try testing.expectEqual(bt.supports_adaptive, rt.adaptive_capture != null);
+        try testing.expectEqual(bt.supports_adaptive, rt.adaptive_attach != null);
+
+        const has_plan = rt.plan_build != null;
+        try testing.expectEqual(has_plan, rt.plan_record != null);
+        try testing.expectEqual(has_plan, rt.plan_arena != null);
+
+        const has_sample = rt.sample_begin != null;
+        try testing.expectEqual(has_sample, rt.sample_token != null);
+        try testing.expectEqual(has_sample, rt.sample_forced != null);
+        try testing.expectEqual(has_sample, rt.sample_end != null);
+        try testing.expectEqual(has_sample, rt.sample_fail != null);
+
+        const has_glue = rt.glue_begin != null;
+        try testing.expectEqual(has_glue, rt.glue_keep != null);
+        try testing.expectEqual(has_glue, rt.glue_end != null);
+        try testing.expectEqual(has_glue, rt.glue_abort != null);
+
+        const has_aux_head = rt.load_head != null;
+        try testing.expectEqual(has_aux_head, rt.load_free_head != null);
+        try testing.expectEqual(has_aux_head, rt.load_head_depth_cap != null);
+
+        const has_ubench_mark = rt.load_ubench_mark != null;
+        try testing.expectEqual(has_ubench_mark, rt.load_ubench_rollback != null);
+        try testing.expectEqual(has_ubench_mark, rt.load_ubench_drop_mark != null);
+
+        try testing.expectEqual(rt.serve_install != null, rt.serve_uninstall != null);
+        try testing.expectEqual(rt.serve_enter_vision != null, rt.serve_leave_vision != null);
+        try testing.expectEqual(rt.moe_router_logits != null, rt.moe_bias_routing != null);
+
+        try testing.expectEqual(PT.CacheState != void, M.prefix_traits.live_record != null);
+
+        const has_spec_head = ST.Head != void;
+        try testing.expectEqual(has_spec_head, M.spec_traits.head_kind != null);
+        try testing.expectEqual(has_spec_head, M.spec_traits.head_of != null);
+
+        const has_spec_cache = ST.Cache != void;
+        try testing.expectEqual(has_spec_cache, M.spec_traits.make_cache != null);
+        try testing.expectEqual(has_spec_cache, M.spec_traits.forward != null);
+        try testing.expectEqual(has_spec_cache, M.spec_traits.append_history != null);
+        try testing.expectEqual(has_spec_cache, M.spec_traits.draft_select != null);
+
+        try testing.expectEqual(M.spec_traits.batches_head_rows, M.spec_traits.forward_batched_step != null);
+        try testing.expectEqual(M.spec_traits.batches_head_rows, M.spec_traits.draft_select_batched != null);
     }
 }
 

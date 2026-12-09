@@ -508,25 +508,45 @@ test "traits: every enabled architecture exposes MLX-free BillingTraits and Kern
     }
 }
 
-test "traits: make validates defaults, widens non-optional returns and narrower error sets" {
+test "traits: make validates defaults, exact pass-through, widens non-optional returns and narrower error sets" {
     const testing = std.testing;
     const S = struct {
         fn plain(_: *const ModelConfig) u64 {
             return 42;
         }
+        fn exact(_: *const ModelConfig) ?u64 {
+            return 99;
+        }
         fn fallible(_: *Trunk) error{Boom}!void {
             return error.Boom;
         }
+        fn fallibleVal(_: *const ModelConfig) error{Boom}!u64 {
+            return 7;
+        }
     };
-    const bt = make(BillingTraits, .{ .billed_parked_bytes = S.plain });
+    const bt = make(BillingTraits, .{
+        .billed_parked_bytes = S.plain,
+        .head_kv_bits = S.exact,
+    });
     const cfg: ModelConfig = .{ .model_type = "unclaimed" };
     try testing.expectEqual(@as(?u64, 42), bt.billed_parked_bytes.?(&cfg));
-    try testing.expectEqual(@as(?*const fn (*const ModelConfig) ?u64, null), bt.head_kv_bits);
+    try testing.expectEqual(@as(?*const fn (*const ModelConfig) ?u64, &S.exact), bt.head_kv_bits);
+    try testing.expectEqual(@as(?u64, 99), bt.head_kv_bits.?(&cfg));
+    try testing.expectEqual(@as(?*const fn (*const ModelConfig) ?u64, null), bt.cache_reserve);
 
     const Dummy = struct {
         f: ?*const fn (*Trunk) anyerror!void = null,
+        g: ?*const fn (*const ModelConfig) anyerror!?u64 = null,
+        refs: LoadRefusals = .{},
     };
-    const d = make(Dummy, .{ .f = S.fallible });
+    const d = make(Dummy, .{
+        .f = S.fallible,
+        .g = S.fallibleVal,
+        .refs = .{ .ssd_budget_below_vision = "low budget" },
+    });
     var t: Trunk = undefined;
     try testing.expectError(error.Boom, d.f.?(&t));
+    try testing.expectEqual(@as(?u64, 7), try d.g.?(&cfg));
+    try testing.expectEqualStrings("low budget", d.refs.ssd_budget_below_vision.?);
+    try testing.expectEqual(@as(?[]const u8, null), d.refs.exl3_rate_groups_unsupported);
 }
