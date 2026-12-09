@@ -6364,7 +6364,7 @@ fn hcMixCollapseNaxSource(comptime expand: bool) [:0]const u8 {
         \\    #define HC_SPLIT_PRE(i, val) pre[size_t(l) * HC + (i)] = (val)
         \\    #define HC_SPLIT_POST(i, val) post[size_t(l) * HC + (i)] = (val)
         \\    #define HC_SPLIT_COMB(i, val) comb[size_t(l) * HC * HC + (i)] = (val)
-        ++ "\n" ++ hck.HC_SPLIT_BODY ++ "\n" ++
+    ++ "\n" ++ hck.HC_SPLIT_BODY ++ "\n" ++
         \\    #undef HC_SPLIT_PRE
         \\    #undef HC_SPLIT_POST
         \\    #undef HC_SPLIT_COMB

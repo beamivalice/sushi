@@ -150,10 +150,7 @@ fn srcI8PrepVec4Fc(comptime raw: []const u8) ?custom.SourceFn {
 fn srcFinishH128Fc(a: std.mem.Allocator, _: usize) ![]const u8 {
     var s = try a.dupe(u8, src_f16.FINISH_SOURCE);
     s = try common.replaceOnceAlloc(a, s, "using Out4 = vec<OutT, 4>;\n", "");
-    s = try common.replaceOnceAlloc(
-        a,
-        s,
-        "  *(device Out4 *)(y + xb) = Out4((v * sc) * sh);",
+    s = try common.replaceOnceAlloc(a, s, "  *(device Out4 *)(y + xb) = Out4((v * sc) * sh);",
         \\  const float4 out4 = (v * sc) * sh;
         \\  if (OutT_DT == SUSHI_DT_BF16) {
         \\    *(device bfloat4 *)((device bfloat *)y + xb) = bfloat4(out4);
@@ -167,10 +164,7 @@ fn srcFinishH128Fc(a: std.mem.Allocator, _: usize) ![]const u8 {
 }
 
 fn srcTokenScatterFc(a: std.mem.Allocator, _: usize) ![]const u8 {
-    return common.replaceOnceAlloc(
-        a,
-        src_f16.TOKEN_SCATTER_SOURCE,
-        "y[(size_t)orig * (size_t)(DIM) + col] = x[(size_t)slot * (size_t)(DIM) + col];",
+    return common.replaceOnceAlloc(a, src_f16.TOKEN_SCATTER_SOURCE, "y[(size_t)orig * (size_t)(DIM) + col] = x[(size_t)slot * (size_t)(DIM) + col];",
         \\if (X_DT == SUSHI_DT_F32) ((device uint *)y)[(size_t)orig * (size_t)(DIM) + col] = ((const device uint *)x)[(size_t)slot * (size_t)(DIM) + col];
         \\else ((device ushort *)y)[(size_t)orig * (size_t)(DIM) + col] = ((const device ushort *)x)[(size_t)slot * (size_t)(DIM) + col];
     );
@@ -209,9 +203,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                 .plain => {
                     s = try common.replaceAllAlloc(a, s, "float(sc[row * uint(TOPK) + k])", "sushi_fc_ld(sc, row * uint(TOPK) + k, SC_DT)");
                     s = try common.replaceOnceAlloc(a, s, "y[yb + c] = T(a);", "sushi_fc_st(y, yb + c, a, T_DT);");
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\  y[yb + lane] = T(a0);
                         \\  y[yb + lane + 32u] = T(a1);
                         \\  y[yb + lane + 64u] = T(a2);
@@ -231,9 +223,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                         "y[yb + c] = T(float(T(a)) + float(shared[yb + c]));",
                         "sushi_fc_st(y, yb + c, sushi_fc_round(a, T_DT) + sushi_fc_ld(shared, yb + c, SH_DT), T_DT);",
                     );
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\  y[yb + lane] = T(float(T(a0)) + float(shared[yb + lane]));
                         \\  y[yb + lane + 32u] = T(float(T(a1)) + float(shared[yb + lane + 32u]));
                         \\  y[yb + lane + 64u] = T(float(T(a2)) + float(shared[yb + lane + 64u]));
@@ -256,9 +246,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                         "sushi_fc_st(y, xo + k * uint(ODIM) + c, pv[k] * yv + ((p[0] + p[1]) + (p[2] + p[3])), XT_DT);",
                     );
                     s = try common.replaceOnceAlloc(a, s, "float(x1[xo + j * uint(ODIM) + lane + 32u * u])", "sushi_fc_ld(x1, xo + j * uint(ODIM) + lane + 32u * u, XT_DT)");
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\      float(XT(T(float(T(a0)) + float(shared[yb + lane])))),
                         \\      float(XT(T(float(T(a1)) + float(shared[yb + lane + 32u])))),
                         \\      float(XT(T(float(T(a2)) + float(shared[yb + lane + 64u])))),
@@ -311,9 +299,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                             "y[yb + c] = T(float(T(a)) + float(T(sig * float(shared[yb + c]))));",
                             "if (T_DT == SUSHI_DT_F32) ((device float *)y)[yb + c] = a + sig * ((const device float *)shared)[yb + c]; else sushi_fc_st(y, yb + c, sushi_fc_round(a, T_DT) + sushi_fc_round(sig * sushi_fc_ld(shared, yb + c, T_DT), T_DT), T_DT);",
                         );
-                        s = try common.replaceOnceAlloc(
-                            a,
-                            s,
+                        s = try common.replaceOnceAlloc(a, s,
                             \\  y[yb + lane] = T(float(T(a0)) + float(T(sig * float(shared[yb + lane]))));
                             \\  y[yb + lane + 32u] = T(float(T(a1)) + float(T(sig * float(shared[yb + lane + 32u]))));
                             \\  y[yb + lane + 64u] = T(float(T(a2)) + float(T(sig * float(shared[yb + lane + 64u]))));
@@ -333,9 +319,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                         );
                     } else {
                         s = try common.replaceOnceAlloc(a, s, "threadgroup T shv[128];", "threadgroup float shv[128];");
-                        s = try common.replaceOnceAlloc(
-                            a,
-                            s,
+                        s = try common.replaceOnceAlloc(a, s,
                             \\  shv[lane] = T(sv.x * psc * float(ssvh[base + lane]));
                             \\  shv[lane + 32u] = T(sv.y * psc * float(ssvh[base + lane + 32u]));
                             \\  shv[lane + 64u] = T(sv.z * psc * float(ssvh[base + lane + 64u]));
@@ -352,9 +336,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                             "y[yb + c] = T(float(T(a)) + float(T(sig * float(shv[c]))));",
                             "if (T_DT == SUSHI_DT_F32) ((device float *)y)[yb + c] = a + sig * shv[c]; else sushi_fc_st(y, yb + c, sushi_fc_round(a, T_DT) + sushi_fc_round(sig * shv[c], T_DT), T_DT);",
                         );
-                        s = try common.replaceOnceAlloc(
-                            a,
-                            s,
+                        s = try common.replaceOnceAlloc(a, s,
                             \\  y[yb + lane] = T(float(T(a0)) + float(T(sig * float(shv[lane]))));
                             \\  y[yb + lane + 32u] = T(float(T(a1)) + float(T(sig * float(shv[lane + 32u]))));
                             \\  y[yb + lane + 64u] = T(float(T(a2)) + float(T(sig * float(shv[lane + 64u]))));
@@ -389,9 +371,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                             "sushi_fc_st(y, (size_t)row * uint(ODIM) + base + col, sushi_fc_round(routed, T_DT) + float(ST(shared)), OutT_DT);",
                         );
                     }
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\  y[yb + lane] = OutT(float(T(a0)) + float(ST(b0)));
                         \\  y[yb + lane + 32u] = OutT(float(T(a1)) + float(ST(b1)));
                         \\  y[yb + lane + 64u] = OutT(float(T(a2)) + float(ST(b2)));
@@ -431,9 +411,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                         "y[(size_t)row * uint(ODIM) + base + col] = OutT(float(T(routed)) + float(ST(shared)));",
                         "sushi_fc_st(y, (size_t)row * uint(ODIM) + base + col, float(T(routed)) + float(ST(shared)), OutT_DT);",
                     );
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\  y[yb + lane] = OutT(float(T(a0)) + float(ST(b0)));
                         \\  y[yb + lane + 32u] = OutT(float(T(a1)) + float(ST(b1)));
                         \\  y[yb + lane + 64u] = OutT(float(T(a2)) + float(ST(b2)));

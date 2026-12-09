@@ -150,7 +150,7 @@ fn passHeld(t: *Tally, c: *const Config, li: usize, rows: u64, p0: u64) void {
     t.t(1, rows * hc * f32b);
     var engram_read: u64 = 0;
     for (c.engram.layers[0..c.engram.n]) |l| engram_read += @intFromBool(l <= li);
-    t.t(engram_read, rows * c.engram.cols() * c.engram.head_dim * act);
+    if (engram_read > 0) t.t(engram_read, rows * c.engram.cols() * c.engram.head_dim * act);
     // `Shared.index` keeps the first eight distinct position and length arrays: the chunk's, the groups', then two a span.
     var arrays: u64 = 1;
     t.t(1, rows * i32b);
