@@ -17,9 +17,6 @@ pub const mlx_arm = false;
 /// A forward reads out its last row alone (`step5_model.Model.Readout.last`).
 pub const reads_out_last_row_only = true;
 
-/// Prompt lengths spanning 1 row, region boundaries (`region_block_size = 8`), sliding window (`16`), and full oracle prompt.
-pub const prompt_lengths = [_]usize{ 1, 2, 7, 8, 9, 16, 17, 32 };
-
 /// A test load streams routed experts through the `bf16_split` expert stream engine and keeps MTP-3 where shipped.
 pub fn prepare(a: std.mem.Allocator, config: *model_mod.ModelConfig, dir: []const u8) !void {
     config.expert_streaming = true;

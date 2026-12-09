@@ -48,10 +48,6 @@ pub fn envOf(profile: Profile) [:0]const u8 {
     };
 }
 
-pub fn currentProfile() ?Profile {
-    return if (held_state) |*h| h.profile else null;
-}
-
 pub fn acquire(profile: Profile) !*Held {
     const dir = std.mem.span(std.c.getenv(envOf(profile)) orelse return error.SkipZigTest);
     if (held_state) |*h| {

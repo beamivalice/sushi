@@ -26,16 +26,6 @@ pub const Arch = enum {
             .glm5_next, .deepseek_v41, .hy_v4_flash, .step5_vl => 128,
         };
     }
-
-    pub fn expertPrefix(self: Arch, mtp: bool) []const u8 {
-        return switch (self) {
-            .qwen4_exp => if (mtp) "language_model.mtp" else "language_model.model",
-            .mimo_v2 => "model",
-            .glm5_next => "model.language_model",
-            .deepseek_v41 => "layers",
-            .hy_v4_flash, .step5_vl => "model.layers",
-        };
-    }
 };
 
 pub const ProjRole = enum(u8) {
@@ -152,25 +142,6 @@ pub fn decodeFp8E4m3Byte(b: u8) !f32 {
     return format.f16BitsToF32(h_bits) * 256.0;
 }
 
-pub fn decodeFp8Block(codes: []const u8, scales: []const f32, rows: usize, cols: usize, block: usize, out: []f32) !void {
-    if (rows == 0 or cols == 0 or block == 0) return error.EmptyTensor;
-    const total = std.math.mul(usize, rows, cols) catch return error.ShapeMismatch;
-    if (codes.len != total or out.len != total) return error.ShapeMismatch;
-    const s_rows = (rows + block - 1) / block;
-    const s_cols = (cols + block - 1) / block;
-    if (scales.len != s_rows * s_cols) return error.ShapeMismatch;
-    for (scales) |s| if (!std.math.isFinite(s)) return error.NonFiniteSourceWeight;
-
-    for (0..rows) |r| {
-        const sr = (r / block) * s_cols;
-        for (0..cols) |c| {
-            const v = (try decodeFp8E4m3Byte(codes[r * cols + c])) * scales[sr + c / block];
-            if (!std.math.isFinite(v)) return error.NonFiniteSourceWeight;
-            out[r * cols + c] = v;
-        }
-    }
-}
-
 const e2m1_mag = [8]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
 
 pub fn e2m1Value(nibble: u4) f32 {
@@ -182,32 +153,6 @@ pub fn e8m0Value(code: u8) !f32 {
     if (code == 0) return 0.0;
     if (code == 255) return error.NonFiniteSourceWeight;
     return @bitCast(@as(u32, code) << 23);
-}
-
-pub fn decodeMxfp4(weight: []const u8, scale: []const u8, out_rows: usize, in_cols: usize, out: []f32) !void {
-    if (out_rows == 0 or in_cols == 0) return error.EmptyTensor;
-    if (in_cols % 32 != 0) return error.GeometryUnsupported;
-    const half_cols = in_cols / 2;
-    const scale_cols = in_cols / 32;
-    if (weight.len != out_rows * half_cols or scale.len != out_rows * scale_cols or out.len != out_rows * in_cols) {
-        return error.ShapeMismatch;
-    }
-    for (0..out_rows) |r| {
-        const w_row = weight[r * half_cols ..][0..half_cols];
-        const s_row = scale[r * scale_cols ..][0..scale_cols];
-        const dst_row = out[r * in_cols ..][0..in_cols];
-        for (0..scale_cols) |sb| {
-            const sc = try e8m0Value(s_row[sb]);
-            for (0..16) |b_idx| {
-                const byte = w_row[sb * 16 + b_idx];
-                const lo = e2m1Value(@truncate(byte & 0x0F)) * sc;
-                const hi = e2m1Value(@truncate(byte >> 4)) * sc;
-                if (!std.math.isFinite(lo) or !std.math.isFinite(hi)) return error.NonFiniteSourceWeight;
-                dst_row[sb * 32 + b_idx * 2] = lo;
-                dst_row[sb * 32 + b_idx * 2 + 1] = hi;
-            }
-        }
-    }
 }
 
 pub fn publicFromMxfp4(weight: []const u8, scale: []const u8, out_rows: usize, in_cols: usize, out_public: []f32) !void {
@@ -721,7 +666,7 @@ test "source: a safetensors header whose data_offsets run backwards is refused" 
     try t.expectError(error.BadSafetensorsHeader, SafetensorsSource.open(t.allocator, io, tmp.dir));
 }
 
-test "source: BF16, FP8-block and MXFP4 readers match the reference dequant fixtures" {
+test "source: BF16 and MXFP4 readers match the reference dequant fixtures" {
     const t = std.testing;
     var file = try st.parse(t.allocator, st.sources);
     defer file.deinit(t.allocator);
@@ -739,22 +684,9 @@ test "source: BF16, FP8-block and MXFP4 readers match the reference dequant fixt
     try publicFromBf16(bf16_raw, 32, 128, bf16_pub_got);
     try t.expectEqualSlices(f32, bf16_pub_want, bf16_pub_got);
 
-    const fp8_codes = file.tensors.get("fp8.weight").?.bytes;
-    const fp8_scales = st.slice(f32, file.tensors.get("fp8.scale").?);
-    const fp8_want = st.slice(f32, file.tensors.get("fp8.f32").?);
-    const fp8_got = try t.allocator.alloc(f32, fp8_want.len);
-    defer t.allocator.free(fp8_got);
-    try decodeFp8Block(fp8_codes, fp8_scales, 160, 256, 128, fp8_got);
-    try t.expectEqualSlices(f32, fp8_want, fp8_got);
-
     const mxfp4_w = file.tensors.get("mxfp4.weight").?.bytes;
     const mxfp4_s = file.tensors.get("mxfp4.scale").?.bytes;
-    const mxfp4_want = st.slice(f32, file.tensors.get("mxfp4.f32").?);
     const mxfp4_pub_want = st.slice(f32, file.tensors.get("mxfp4.public").?);
-    const mxfp4_got = try t.allocator.alloc(f32, mxfp4_want.len);
-    defer t.allocator.free(mxfp4_got);
-    try decodeMxfp4(mxfp4_w, mxfp4_s, 64, 128, mxfp4_got);
-    try t.expectEqualSlices(f32, mxfp4_want, mxfp4_got);
 
     const mxfp4_pub_got = try t.allocator.alloc(f32, mxfp4_pub_want.len);
     defer t.allocator.free(mxfp4_pub_got);
@@ -984,7 +916,6 @@ test "source: Step-5 bf16_split 3D routed experts identify and read as public [i
     try t.expectEqual(Arch.qwen4_exp, try identifyConfigJson(t.allocator, "{\"text_config\":{\"model_type\":\"qwen4_moe_text\"}}"));
     try t.expectEqual(@as(u32, 6), Arch.step5_vl.defaultTrunkBits());
     try t.expectEqual(@as(u32, 128), Arch.step5_vl.defaultTrunkGroup());
-    try t.expectEqualStrings("model.layers", Arch.step5_vl.expertPrefix(false));
     try t.expect(trunkSpecForTensor(.step5_vl, "model.layers.0.self_attn.q_proj.weight", "BF16", &.{ 128, 128 }, 6, 128) == .retain_source);
 
     const E = 2;

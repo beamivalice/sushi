@@ -933,21 +933,6 @@ test "GLM plain rows of several requests advance each exactly as its serial deco
     }
 }
 
-/// The fixture with distinct embedding and head rows: the stock rows are all alike, so every
-/// token embeds the same and every logit ties.
-fn distinctRowsFixture(weights: *@import("../model_weights.zig").Weights, s: mlx.mlx_stream) !@import("../model.zig").ModelConfig {
-    const cfg = try randomizedFixture(weights, s);
-    for ([_][]const u8{ "model.language_model.embed_tokens.weight", "lm_head.weight" }, 0..) |key, k| {
-        var codes: [4 * 32]u32 = undefined;
-        var rng = std.Random.DefaultPrng.init(k + 7);
-        for (&codes) |*c| c.* = rng.random().int(u32) & 0x07070707;
-        const value = weights.map.getPtr(key) orelse return error.TestUnexpectedResult;
-        _ = mlx.mlx_array_free(value.*);
-        value.* = mlx.mlx_array_new_data(&codes, &[_]c_int{ 4, 32 }, 2, .uint32);
-    }
-    return cfg;
-}
-
 test "GLM default verification schedule selects only three NAX rows" {
     for ([_]bool{ false, true }) |nax| {
         const forced = @import("sushi_exl3").device.forceMatrix(nax);

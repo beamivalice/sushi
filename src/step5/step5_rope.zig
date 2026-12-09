@@ -148,13 +148,6 @@ fn buildQk(k: QkKey) !Kcfg.Config {
 
 pub const QkvOut = struct { q: Arr, k: Arr, v: Arr };
 
-pub fn qknormRopeApplies(s: mlx.mlx_stream, qkv: Arr, hq: c_int, hkv: c_int, d: c_int, half: c_int) bool {
-    const sh = mlx.getShape(qkv);
-    return mlx.streamIsGpu(s) and sh.len == 2 and sh[0] > 0 and d > 0 and d <= max_head_dim and
-        half > 0 and 2 * half <= d and hq > 0 and hkv > 0 and
-        sh[1] == (hq + 2 * hkv) * d and mlx.mlx_array_dtype(qkv) == .bfloat16;
-}
-
 /// Fused packed QKV split + per-head `Step5RMSNorm` (`1 + w`) + BF16 barrier + partial NeoX RoPE + V copy.
 pub fn qknormRope(
     s: mlx.mlx_stream,

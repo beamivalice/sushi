@@ -133,19 +133,12 @@ const SELECT: [:0]const u8 =
 pub const Result = struct { indices: Arr, scores: Arr };
 var logits_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var select_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var calls: usize = 0;
 var batch_calls: usize = 0;
 pub fn batchCallCount() usize {
     return batch_calls;
 }
 pub fn resetBatchCallCount() void {
     batch_calls = 0;
-}
-pub fn callCount() usize {
-    return calls;
-}
-pub fn resetCallCount() void {
-    calls = 0;
 }
 fn kernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8) !mlx.mlx_fast_metal_kernel {
     if (slot.*) |k| return k;
@@ -232,7 +225,6 @@ fn routeImpl(s: mlx.mlx_stream, x: Arr, weight: Arr, bias: Arr, top: c_int, scal
     defer _ = mlx.mlx_array_free(scaling);
     const sk = try kernel(&select_kernel, "sushi_glm_router_select", &.{ "sig", "biased", "scaling" }, &.{ "indices", "scores" }, SELECT);
     const chosen = try apply(sk, &.{ values[0], values[1], scaling }, cfg.select, s);
-    calls += 1;
     if (xs[1] > 1) batch_calls += 1;
     return .{ .indices = chosen[0], .scores = chosen[1] };
 }

@@ -432,15 +432,6 @@ fn buildIdxScore(k: IdxScoreKey) !Kcfg.Config {
     return cfg;
 }
 
-pub fn scoreApplies(s: mlx.mlx_stream, q: Arr, summary: Arr, g: c_int, hpg: c_int, d: c_int) bool {
-    const qs = mlx.getShape(q);
-    const ss = mlx.getShape(summary);
-    return mlx.streamIsGpu(s) and qs.len == 2 and ss.len == 2 and qs[0] > 0 and ss[0] > 0 and
-        qs[1] == g * hpg * d and ss[1] == d and d > 0 and d <= max_proxy_dim and @rem(d, 4) == 0 and
-        hpg > 0 and hpg <= max_hpg and @rem(32, hpg) == 0 and
-        mlx.mlx_array_dtype(q) == .bfloat16 and mlx.mlx_array_dtype(summary) == .uint8;
-}
-
 pub fn scoreRegions(
     s: mlx.mlx_stream,
     q: Arr,
