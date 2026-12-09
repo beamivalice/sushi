@@ -166,9 +166,9 @@ Landed first on `feat/msgboard` so every 1.10.0 feature drops into clean, indepe
    - **Worker Name:** Pre-filled with auto-generated `adj-noun-N` + dice/reroll button + editable override.
    - **Task Prompt:** Textarea for the initial brief (auto-posted to board as `@<name>`).
    - **Collapsible Advanced:** Relative `cwd` inside workspace root, optional isolated git worktree checkbox (RW only), `max_turns` (default `96`), `compact_at` (default `90%`), `thinking` effort.
-3. **Workers Table View (Full-Width) & Compact Pills:**
-   - **Table columns:** `Worker` (`@name` + `RO`/`RW` pill + stall badge if >120s on bash) · `Model` (shortened display name + full ID tooltip) · `State` · `Context` (`42k / 128k · 33%` bar, amber ≥75%, red ≥90%, compaction count `C:1`, inline `Compact` button) · `Turns` (existing live budget editor + `+32` / `+64 & Resume`) · `Actions` (`Pause` / `Abort` while active → switches to **`Delete`** once `aborted` or `done` so you can remove the agent directly from the pane).
-   - **Compact pills:** Show `@name`, `RO`/`RW` dot, short model tag, mini `ctx%` badge, and an inline `✕` **Delete** button once `aborted` or `done`.
+3. **Workers Table View (Table-Only — Compact Toggle Removed, 64×64 Pixel Worker Icons):**
+   - **Table columns:** `Worker` (`64×64` pixel-art avatar + `@name` + `RO`/`RW` pill + `cwd` + stall badge if >120s on bash) · `Model` (shortened display name + full ID tooltip) · `State` · `Context` (`42k / 128k · 33%` bar, amber ≥75%, red ≥90%, compaction count `C:1`, inline `Compact` button) · `Turns` (existing live budget editor + `+32` / `+64 & Resume`) · `Actions` (`Pause` / `Abort` while active → switches to **`Delete`** once `aborted` or `done` so you can remove the agent directly from the pane).
+   - **64×64 Pixel Avatars:** Bundled static 64×64 pixel-art sprite set (can be generated via Nano Banana 3) keyed by noun/name hash, with a deterministic 16×16 (`4×` crispEdges) pixel-creature SVG fallback so all 16,900 `adj-noun-N` combinations get an instant unique avatar with zero network calls and live preview inside the Create pane.
 
 ---
 
