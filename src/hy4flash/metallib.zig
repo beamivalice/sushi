@@ -13,7 +13,6 @@ const hy4_rope = @import("hy4_rope.zig");
 const hy4_absorb = @import("hy4_absorb.zig");
 const hy4_engram_gate = @import("hy4_engram_gate.zig");
 const hy4_chain = @import("hy4_chain.zig");
-const hy4_embed = @import("hy4_embed.zig");
 const hy4_expert_mv = @import("hy4_expert_mv.zig");
 const hy4_front = @import("hy4_front.zig");
 const hy4_index = @import("hy4_index.zig");
@@ -1095,43 +1094,6 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "H", .kind = .fc_int },
             .{ .name = "PK", .kind = .fc_int },
         },
-    },
-
-    // ── hy4_embed ───────────────────────────────────────────────────────────────
-    .{
-        .name = "hy4_embed_cols",
-        .source = hy4_embed.COLS_SOURCE,
-        .inputs = &.{
-            .{ .name = "d", .ty = .{ .fixed = .float16 } },
-            .{ .name = "had", .ty = .{ .fixed = .float32 } },
-        },
-        .outputs = &.{.{ .name = "x", .ty = .{ .fixed = .float32 } }},
-        .params = &.{.{ .name = "DIM", .kind = .fc_int }},
-    },
-    .{
-        .name = "hy4_embed_rows",
-        .source = hy4_embed.ROWS_SOURCE,
-        .inputs = &.{
-            .{ .name = "x", .ty = .{ .fixed = .float32 } },
-            .{ .name = "had", .ty = .{ .fixed = .float32 } },
-            .{ .name = "suh", .ty = .{ .fixed = .float16 } },
-            .{ .name = "svh", .ty = .{ .fixed = .float16 } },
-            .{ .name = "sel", .ty = .{ .fixed = .int32 } },
-        },
-        .outputs = &.{.{ .name = "e", .ty = .{ .fixed = .float32 } }},
-        .params = &.{.{ .name = "DIM", .kind = .fc_int }},
-    },
-    .{
-        .name = "hy4_embed_row_from_id",
-        .source = hy4_embed.ROW_FROM_ID_SOURCE,
-        .inputs = &.{
-            .{ .name = "d", .ty = .{ .fixed = .float16 } },
-            .{ .name = "suh", .ty = .{ .fixed = .float16 } },
-            .{ .name = "svh", .ty = .{ .fixed = .float16 } },
-            .{ .name = "id_arr", .ty = .{ .fixed = .int32 } },
-        },
-        .outputs = &.{.{ .name = "e", .ty = .{ .fixed = .float32 } }},
-        .params = &.{.{ .name = "DIM", .kind = .fc_int }},
     },
 
     // ── hy4_expert_mv ───────────────────────────────────────────────────────────

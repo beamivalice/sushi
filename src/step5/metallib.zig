@@ -15,7 +15,6 @@ const step5_kv = @import("step5_kv.zig");
 const step5_attn = @import("step5_attn.zig");
 const step5_expert_mv = @import("step5_expert_mv.zig");
 const step5_vision = @import("step5_vision.zig");
-const step5_embed = @import("step5_embed.zig");
 
 const KernelSpec = custom.KernelSpec;
 const Dtype = custom.Dtype;
@@ -595,30 +594,5 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "T", .kind = .fc_dtype, .dtypes = f32_bf16 },
             .{ .name = "C", .kind = .fc_int },
         },
-    },
-
-    // ── step5_embed.zig ──────────────────────────────────────────────────────────────────────────
-    .{
-        .name = "step5_embed_cols",
-        .source = step5_embed.COLS_SOURCE,
-        .inputs = &.{
-            .{ .name = "d", .ty = .{ .fixed = .float16 } },
-            .{ .name = "had", .ty = .{ .fixed = .float32 } },
-        },
-        .outputs = &.{.{ .name = "x", .ty = .{ .fixed = .float32 } }},
-        .params = &.{.{ .name = "DIM", .kind = .fc_int }},
-    },
-    .{
-        .name = "step5_embed_rows",
-        .source = step5_embed.ROWS_SOURCE,
-        .inputs = &.{
-            .{ .name = "x", .ty = .{ .fixed = .float32 } },
-            .{ .name = "had", .ty = .{ .fixed = .float32 } },
-            .{ .name = "suh", .ty = .{ .fixed = .float16 } },
-            .{ .name = "svh", .ty = .{ .fixed = .float16 } },
-            .{ .name = "sel", .ty = .{ .fixed = .int32 } },
-        },
-        .outputs = &.{.{ .name = "e", .ty = .{ .fixed = .float32 } }},
-        .params = &.{.{ .name = "DIM", .kind = .fc_int }},
     },
 };

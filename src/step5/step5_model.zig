@@ -2636,6 +2636,12 @@ pub const Model = struct {
             const e = try g.rows(self.gpa, self.s, &many);
             defer _ = mlx.mlx_array_free(e);
             try mlx.check(mlx.mlx_array_eval(e));
+            // Single-token fused Hadamard gather (`sushi_exl3_stq_embed_row_from_id` + index math).
+            const id0 = try mlx.newData(&[_]u32{0}, &.{1}, .uint32);
+            defer _ = mlx.mlx_array_free(id0);
+            const r0 = try g.rowFromId(self.s, id0);
+            defer _ = mlx.mlx_array_free(r0);
+            try mlx.check(mlx.mlx_array_eval(r0));
         }
         // Image prompt splice gather pipeline (matches `step5_encode_plan.makeMedia`: BF16 `[1, N, H]` at non-zero offset).
         if (self.config.vision_config != null) {

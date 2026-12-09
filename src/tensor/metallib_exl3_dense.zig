@@ -12,6 +12,7 @@ const rg_kernels = exl3_mod.rate_groups_kernels;
 const project_rows = exl3_mod.project_rows;
 const trunk_gemm = exl3_mod.trunk_gemm;
 const prefill_grid = exl3_mod.prefill_grid;
+const stq_embed = exl3_mod.stq_embed;
 const KernelSpec = custom.KernelSpec;
 const InputSlot = custom.InputSlot;
 const CtVal = custom.CtVal;
@@ -85,9 +86,7 @@ fn srcRowsFinishFc(comptime raw: []const u8, comptime kind: RowsFinishFcKind) ?c
                     );
                 },
                 .rms => {
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\const OutT o0 = OutT(v.x * psc * float(svh[b]));
                         \\const OutT o1 = OutT(v.y * psc * float(svh[b + 32u]));
                         \\const OutT o2 = OutT(v.z * psc * float(svh[b + 64u]));
@@ -98,9 +97,7 @@ fn srcRowsFinishFc(comptime raw: []const u8, comptime kind: RowsFinishFcKind) ?c
                         \\const float o2 = sushi_fc_round(v.z * psc * float(svh[b + 64u]), OutT_DT);
                         \\const float o3 = sushi_fc_round(v.w * psc * float(svh[b + 96u]), OutT_DT);
                     );
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\  device OutT *yr = y + exl3_seg_at(r, b, uint(ROWS), uint(ODIM), uint(SB1), uint(SB2), uint(SB3));
                         \\  yr[0] = o0;
                         \\  yr[32] = o1;
@@ -113,9 +110,7 @@ fn srcRowsFinishFc(comptime raw: []const u8, comptime kind: RowsFinishFcKind) ?c
                         \\  sushi_fc_st(y, yoff + 64u, o2, OutT_DT);
                         \\  sushi_fc_st(y, yoff + 96u, o3, OutT_DT);
                     );
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\  device OutT *yr = y + exl3_seg_at(r, c0, uint(ROWS), uint(ODIM), uint(SB1), uint(SB2), uint(SB3));
                         \\  for (int i = 0; i < 4; i++) yr[i] = w[c0 + uint(i)] * OutT(tx[i] * inv_mean[0]);
                     ,
@@ -139,9 +134,7 @@ fn srcRowsFinishFc(comptime raw: []const u8, comptime kind: RowsFinishFcKind) ?c
                         "tx[i] = float(OutT(v[i] * psc * float(svh[b + i])));",
                         "tx[i] = sushi_fc_round(v[i] * psc * float(svh[b + i]), OutT_DT);",
                     );
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\  device OutT *qr = qout + (size_t)r * uint(NORM) + c0;
                         \\  for (int i = 0; i < 4; i++) qr[i] = w[c0 + uint(i)] * OutT(tx[i] * inv_mean[0]);
                     ,
@@ -154,18 +147,14 @@ fn srcRowsFinishFc(comptime raw: []const u8, comptime kind: RowsFinishFcKind) ?c
                         "for (int i = 0; i < 4; i++) kv[i] = float(kw[kt * 4u + uint(i)] * OutT(tx[i] * inv));",
                         "for (int i = 0; i < 4; i++) kv[i] = exl3_fc_mul_round(sushi_fc_ld(kw, kt * 4u + uint(i), OutT_DT), tx[i] * inv, OutT_DT);",
                     );
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\      kv[i] = float(OutT(x1 * cs - x2 * sn));
                         \\      kv[i + 1] = float(OutT(x1 * sn + x2 * cs));
                     ,
                         \\      kv[i] = sushi_fc_round(x1 * cs - x2 * sn, OutT_DT);
                         \\      kv[i + 1] = sushi_fc_round(x1 * sn + x2 * cs, OutT_DT);
                     );
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\  device OutT *dst = rout + (size_t)(int(pos[r]) % cap) * uint(KV_D) + kt * 4u;
                         \\  for (int i = 0; i < 4; i++) dst[i] = OutT(kv[i]);
                     ,
@@ -287,6 +276,45 @@ pub const rows_finish_specs = [_]KernelSpec{
         .outputs = &.{common.outSlot("y", common.par("OutT"))},
         .params = &.{ .{ .name = "OutT", .kind = .fc_dtype, .dtypes = &common.floats }, common.fcInt("ODIM"), common.fcInt("NSPLIT"), common.fcInt("HC") },
         .fc_filter = common.capExpandHc,
+    },
+};
+
+/// Shared STQ embedding gather kernels (`src/exl3/stq_embed.zig`): one set of PSOs across all STQ archs.
+pub const stq_embed_specs = [_]KernelSpec{
+    .{
+        .name = stq_embed.COLS_KERNEL_NAME,
+        .source = stq_embed.COLS_SOURCE,
+        .inputs = &.{
+            common.inSlot("d", common.fix(.float16)),
+            common.inSlot("had", common.fix(.float32)),
+        },
+        .outputs = &.{common.outSlot("x", common.fix(.float32))},
+        .params = &.{common.fcInt("DIM")},
+    },
+    .{
+        .name = stq_embed.ROWS_KERNEL_NAME,
+        .source = stq_embed.ROWS_SOURCE,
+        .inputs = &.{
+            common.inSlot("x", common.fix(.float32)),
+            common.inSlot("had", common.fix(.float32)),
+            common.inSlot("suh", common.fix(.float16)),
+            common.inSlot("svh", common.fix(.float16)),
+            common.inSlot("sel", common.fix(.int32)),
+        },
+        .outputs = &.{common.outSlot("e", common.fix(.float32))},
+        .params = &.{common.fcInt("DIM")},
+    },
+    .{
+        .name = stq_embed.ROW_FROM_ID_KERNEL_NAME,
+        .source = stq_embed.ROW_FROM_ID_SOURCE,
+        .inputs = &.{
+            common.inSlot("d", common.fix(.float16)),
+            common.inSlot("suh", common.fix(.float16)),
+            common.inSlot("svh", common.fix(.float16)),
+            common.inSlot("id_arr", common.fix(.int32)),
+        },
+        .outputs = &.{common.outSlot("e", common.fix(.float32))},
+        .params = &.{common.fcInt("DIM")},
     },
 };
 
