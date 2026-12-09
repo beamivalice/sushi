@@ -337,7 +337,6 @@ pub fn gdnPrefillRoute(model_type: []const u8, seq_len: c_int, dk: c_int, dv: c_
 }
 
 pub var gdn_batched_logged: bool = false;
-pub var gdn_batched_verify_logged: bool = false;
 
 /// MoE routing chain (negate→argpartition→slice→softmax→take→sum→expand→divide).
 /// Free-function variant of `Trunk.moeRoutingUncompiled` so unit tests can

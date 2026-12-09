@@ -1949,7 +1949,7 @@ fn forwardMoeBatchedBound(
     defer _ = mlx.mlx_array_free(rope_offset_arr);
 
     // Scratch ctx. `cache` is never read on this path — the batched branch
-    // in `gatedFullAttnProjected` goes to the slot caches — but the field is
+    // in `gatedFullAttnImpl` goes to the slot caches — but the field is
     // non-optional, so slot 0's stands in. `moe_seq_offset` likewise only
     // feeds the scalar-RoPE path the batched branch replaces.
     var scratch_offset: usize = rope_offsets[0];

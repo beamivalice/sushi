@@ -28,7 +28,6 @@ const Dtype = custom.Dtype;
 
 const f32_bf16: []const Dtype = &.{ .float32, .bfloat16 };
 const bool_f32: []const Dtype = &.{ .bool_, .float32 };
-const u32_i32: []const Dtype = &.{ .uint32, .int32 };
 const map_dts: []const Dtype = &.{ .int32, .uint32, .float32, .bfloat16 };
 
 fn idxSlot(n: []const u8) InputSlot {

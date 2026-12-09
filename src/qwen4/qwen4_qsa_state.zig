@@ -413,29 +413,6 @@ pub fn linkLoopRollbackPeers(entries: []SSMCacheEntry, gpa: std.mem.Allocator, f
     carrier_le.rollback_gdn_peers = peers;
 }
 
-/// Explicitly rolls back all extra-pass GDN and QSA slots attached to `entries` after an MTP verify
-/// of `verify_len` tokens with `accepted` accepted drafts.
-pub fn rollbackLoopExtra(entries: []SSMCacheEntry, accepted: u32, verify_len: u32, keep_kv_pos: usize, s: mlx.mlx_stream) !void {
-    for (entries) |*e| {
-        const le = loopExtraOf(e) orelse continue;
-        if (le.extra_kv) |*kv| {
-            var max_off: usize = kv.step;
-            for (kv.entries) |ke| max_off = @max(max_off, ke.offset);
-            if (max_off > keep_kv_pos) {
-                kv.step = max_off;
-                try kv.truncate(keep_kv_pos, s);
-            }
-            for (le.extra_ssm) |*xs| {
-                if (ssmAuxIsQsaHistory(xs)) try rollbackQsaAux(xs, accepted, verify_len, s);
-            }
-        } else {
-            for (le.extra_ssm) |*xs| {
-                try ssmRollbackFromCapture(xs, accepted, verify_len, s);
-            }
-        }
-    }
-}
-
 /// Frees stale transient spec-capture arrays on all extra-pass GDN slots (safe/idempotent).
 pub fn freeLoopExtraSpecCaptures(entries: []SSMCacheEntry) void {
     for (entries) |*e| {
@@ -3351,25 +3328,6 @@ pub fn dropQsaHistory(cp: *SSMCheckpoint) void {
         if (!snapshotHasQsaHistory(l)) continue;
         if (l.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(l.qsa_pooled);
         l.qsa_pooled = .{ .ctx = null };
-    }
-}
-
-/// Free the packed loop extra-pass QSA K/V (`conv_state`/`ssm_state` of a `!initialized` layer with
-/// `qsa_rows > 0`) while leaving the fixed extra-pass GDN state (`initialized` layers) untouched.
-///
-/// `attachLoopExtraToCheckpoint` packs the full `[0..cp.pos)` loop extra-pass QSA K/V onto EVERY
-/// checkpoint, so a RAM cache holding N loop checkpoints duplicates that KV N times (735 MB of a
-/// 2,174 MB 79.2k entry). Only the newest checkpoint keeps it: `applyQsaHistoryAt` slices the latest
-/// one back to any older restore point, and `sliceQsaHistoryOntoCheckpoint` re-slices it onto the
-/// last kept checkpoint when the newest one is trimmed.
-pub fn dropLoopExtraKv(cp: *SSMCheckpoint) void {
-    for (cp.layers) |*l| {
-        if (!snapshotHasLoopExtraKv(l)) continue;
-        if (l.conv_state.ctx != null) _ = mlx.mlx_array_free(l.conv_state);
-        l.conv_state = .{ .ctx = null };
-        if (l.ssm_state.ctx != null) _ = mlx.mlx_array_free(l.ssm_state);
-        l.ssm_state = .{ .ctx = null };
-        // `qsa_rows` stays: a layer may also carry a QSA bank whose rows it records.
     }
 }
 
@@ -6463,7 +6421,7 @@ test "keepOnlyLatestQsaHistory preserves loop extra-pass KV when no pooled bank 
     }
 }
 
-test "keepOnlyLatestQsaHistory and dropLoopExtraKv leave non-loop checkpoints 100% untouched" {
+test "keepOnlyLatestQsaHistory leaves non-loop checkpoints 100% untouched" {
     try mlx.requireGpu();
     const t = std.testing;
     const a = t.allocator;
@@ -6493,7 +6451,6 @@ test "keepOnlyLatestQsaHistory and dropLoopExtraKv leave non-loop checkpoints 10
     const s0 = cps[0].layers[0].ssm_state.ctx;
     const a0 = cps[0].layers[0].aux_state.ctx;
     const before = ssmCheckpointBytes(&cps[0]);
-    dropLoopExtraKv(&cps[0]);
     keepOnlyLatestQsaHistory(&cps);
     try t.expectEqual(before, ssmCheckpointBytes(&cps[0]));
     try t.expectEqual(c0, cps[0].layers[0].conv_state.ctx);
