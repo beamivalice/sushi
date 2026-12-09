@@ -363,8 +363,24 @@ pub fn affineSplitKPartialsBytes(rows: u64, out_w: u64, in_w: u64, group: u64, x
             split_nax = @max(s, 1);
         }
     }
-    const split = @max(split_simd, split_nax);
-    return if (split > 1) split *| rows *| out_w *| x_bytes else 0;
+    const simd_bytes: u64 = if (split_simd > 1) split_simd *| rows *| out_w *| x_bytes else 0;
+    const nax_bytes: u64 = if (split_nax > 1) split_nax *| rows *| out_w *| 4 else 0;
+    return @max(simd_bytes, nax_bytes);
+}
+
+/// Host-tier mirror of `tensor/matmul.splitKNaxPartialsBytesMost`: worst-case FP32 split-K NAX
+/// partials for dense `[rows, in_w] @ [in_w, out_w]` on Class.d in the `M = 4..64` regime (`M <= 3` uses `gemvWide`).
+pub fn denseSplitKNaxPartialsBytes(rows: u64, out_w: u64, in_w: u64) u64 {
+    if (rows < 4 or rows > 64 or out_w == 0 or in_w < 1024) return 0;
+    const tiles_n = (out_w +| 63) / 64;
+    if (tiles_n >= 256) return 0;
+    var want: u64 = if (tiles_n <= 16) 16 else if (tiles_n <= 48) 8 else 4;
+    if (tiles_n *| want == 160) want *|= 2;
+    const parts = @min(want, @max(@as(u64, 2), in_w / 256));
+    const raw_part = (in_w +| parts - 1) / parts;
+    const part_size = @max(@as(u64, 256), (raw_part +| 31) / 32 *| 32);
+    const parts_n = (in_w +| part_size - 1) / part_size;
+    return @max(parts_n, @max(@as(u64, 3), want)) *| rows *| out_w *| 4;
 }
 
 fn affineLinearBytes(v: step5_config.VisionConfig, rows: u64, in_w: u64, out_w: u64) u64 {
@@ -373,9 +389,9 @@ fn affineLinearBytes(v: step5_config.VisionConfig, rows: u64, in_w: u64, out_w: 
         if (q.group > 0 and in_w % q.group == 0)
             affineSplitKPartialsBytes(rows, out_w, in_w, q.group, bf16b)
         else
-            0
+            denseSplitKNaxPartialsBytes(rows, out_w, in_w)
     else
-        0;
+        denseSplitKNaxPartialsBytes(rows, out_w, in_w);
     return 4 *| rows *| out_w +| partials;
 }
 

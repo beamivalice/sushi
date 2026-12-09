@@ -96,9 +96,9 @@ pub const WideCliffOpts = struct {
 };
 
 /// Deduplicated wide prefill probe widths covering `{rows, span_lm, rows-1, extra}`, active INT8 NAX
-/// pre-thresholds (when `nax_avail`), and on non-NAX GPUs both sides of the `8 -> 9` EXL3 cliff
-/// plus the `ROWS_SMAT` 16-row ceiling (`bf16_nax_max`).
-pub fn wideCliffWidths(opts: WideCliffOpts, out: *[8]usize) []usize {
+/// pre-thresholds plus the `rows = 64` Split-K NAX partials cliff (when `nax_avail`), and on non-NAX GPUs
+/// both sides of the `8 -> 9` EXL3 cliff plus the `ROWS_SMAT` 16-row ceiling (`bf16_nax_max`).
+pub fn wideCliffWidths(opts: WideCliffOpts, out: *[9]usize) []usize {
     if (opts.rows == 0) return out[0..0];
     var len: usize = 0;
     appendUnique(out, &len, opts.rows, 1);
@@ -106,6 +106,7 @@ pub fn wideCliffWidths(opts: WideCliffOpts, out: *[8]usize) []usize {
     appendUnique(out, &len, opts.rows -| 1, 1);
     appendUnique(out, &len, @min(opts.extra, opts.rows), 1);
     if (opts.nax_avail) {
+        if (opts.rows > 64) appendUnique(out, &len, 64, 1);
         for (opts.pre_thresholds) |t| {
             if (t > 0 and t < opts.rows) appendUnique(out, &len, t, 1);
         }
@@ -173,11 +174,16 @@ test "plan cliffs: narrowCliffWidths and verifyCliffWidths cover non-NAX 8->9 an
 
 test "plan cliffs: wideCliffWidths, lmSpanCliffWidths, and draftBatchClampedWidths cover NAX INT8 and non-NAX cliffs" {
     const t = std.testing;
-    var wbuf: [8]usize = undefined;
+    var wbuf: [9]usize = undefined;
     try t.expectEqualSlices(
         usize,
-        &.{ 512, 17, 511, 31, 255, 128, 63 },
+        &.{ 512, 17, 511, 31, 64, 255, 128, 63 },
         wideCliffWidths(.{ .rows = 512, .span_lm = 17, .extra = 31, .nax_avail = true, .pre_thresholds = .{ 255, 128, 63 } }, &wbuf),
+    );
+    try t.expectEqualSlices(
+        usize,
+        &.{ 64, 17, 63, 31 },
+        wideCliffWidths(.{ .rows = 64, .span_lm = 17, .extra = 31, .nax_avail = true }, &wbuf),
     );
     try t.expectEqualSlices(
         usize,

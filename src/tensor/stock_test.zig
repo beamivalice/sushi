@@ -4367,7 +4367,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     }
 }
 
-test "stock metallib: affine FC PSO occupancy across all 1152 specializations and archive.bin round-trip" {
+test "stock metallib: affine FC PSO occupancy across all 1296 specializations and archive.bin round-trip" {
     try @import("../mlx.zig").requireGpu();
     const cache = @import("pipeline_cache.zig");
     const quantized = @import("quantized.zig");
@@ -4406,7 +4406,7 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
 
         var probes: std.ArrayList(Probe) = .empty;
         defer probes.deinit(testing.allocator);
-        try probes.ensureTotalCapacity(testing.allocator, 1152);
+        try probes.ensureTotalCapacity(testing.allocator, 1296);
 
         const groups = [_]i32{ 32, 64, 128 };
         const all_bits = [_]i32{ 2, 3, 4, 5, 6, 8 };
@@ -4555,8 +4555,8 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
             "affine_qmv_fast_bfloat16_t_gs_128_b_8_batch_0",
             "affine_qmv_quad_bfloat16_t_gs_64_b_4_d_64_batch_0",
             "affine_qmv_quad_bfloat16_t_gs_64_b_4_d_128_batch_0",
-            "affine_qmm_t_splitk_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_true",
-            "affine_qmm_t_splitk_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_false",
+            "affine_qmm_t_splitk_bfloat16_t_gs_64_b_4_alN_true",
+            "affine_qmm_t_splitk_bfloat16_t_gs_64_b_4_alN_false",
             "affine_qmm_t_bfloat16_t_gs_64_b_4_alN_true_batch_0",
             "affine_qmm_t_bfloat16_t_gs_128_b_8_alN_false_batch_0",
             "affine_gather_qmm_rhs_nt_bfloat16_t_gs_32_b_4_bm_16_bn_32_bk_32_wm_1_wn_2_align_N_t_align_K_t",

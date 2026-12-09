@@ -1049,6 +1049,20 @@ fn blockDims(dims: [3]usize) metal.Size {
     return .{ .x = @as(usize, 1) << pows[0], .y = @as(usize, 1) << pows[1], .z = @as(usize, 1) << pows[2] };
 }
 
+/// Sum FP32 split-K partials `[count, m, n]` into `out` (`[m, n]` in `out.dtype`) with a single final cast.
+pub fn accumulateSplitK(parts: *Tensor, out: *Tensor, m: usize, n: usize, count: usize) Error!void {
+    var buf: [96]u8 = undefined;
+    const kern = try stock.kernel(try stock.named(&buf, "steel_gemm_splitk_accum_{s}_float32", .{try stock.typeName(out.dtype)}));
+    const p = try core.pass();
+    p.pipeline(kern);
+    core.bind(p, parts, 0);
+    core.bindOut(p, out, 1);
+    p.constant(Call.int(count), 2);
+    p.constant(Call.int(m * n), 3);
+    p.constant(Call.int(n), 4);
+    core.dispatch(p, .{ .x = n, .y = m, .z = 1 }, blockDims(.{ n, m, 1 }));
+}
+
 /// The f32 parts of a split product summed into `out`.
 fn accumulate(c: Call, parts: *Tensor, count: usize) Error!void {
     const kern = try accumulateKernel(c);
@@ -1175,6 +1189,18 @@ fn splitKNaxKernel(c: Call, t: Tile, align_m: bool, align_n: bool, align_k: bool
     return stock.kernelFlags(name, hash, &.{ .{ .index = 200, .value = align_m }, .{ .index = 201, .value = align_n } });
 }
 
+/// Worst-case FP32 split-K NAX partial buffer bytes allocated for a dense `[m, k] @ [k, n]` matmul on Class.d
+/// in the `M = 4..64` small-M Split-K NAX regime (`M <= 3` uses `gemvWide` with zero partials).
+/// Used by static-ledger vision arena estimators (`hy4_ledger`, mirrored in pure host math in `step5_bill`).
+pub fn splitKNaxPartialsBytesMost(m: usize, n: usize, k: usize) usize {
+    if (m < 4 or m > 64 or n == 0 or k < 1024) return 0;
+    const tiles_n = (n + 63) / 64;
+    if (tiles_n >= 256) return 0;
+    const tp = splitKNaxTileFor(.d, m, n, k);
+    const parts_n = (k + tp.part_size - 1) / tp.part_size;
+    return @max(parts_n, tp.plan_parts_least) * m * n * 4;
+}
+
 pub const split_k_nax_parts_least = 3;
 
 /// `steel_gemm_splitk_axpby_nax`.
@@ -1193,7 +1219,8 @@ fn splitKNax(c: Call) Error!void {
     const tiles_n = (c.n + t.bn - 1) / t.bn;
     const tiles_m = (c.m + t.bm - 1) / t.bm;
     var swizzle: u5 = if (tiles_m <= 3) 0 else 1;
-    if (ultra) swizzle = if (c.m > c.n) 0 else 1;
+    // Swizzle doubles the M grid when `tiles_m == 1`, launching 50% empty TGs; only swizzle multi-M-tile grids.
+    if (ultra and tiles_m > 1) swizzle = if (c.m > c.n) 0 else 1;
     const tile = @as(usize, 1) << swizzle;
     const params: SplitKParams = .{
         .m = Call.int(c.m),

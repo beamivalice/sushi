@@ -73,7 +73,9 @@ METAL_FUNC void qmm_t_nax_tgp_impl_fc(
   constexpr bool transpose_b = true;
 
   const short sgp_sm = min(int(SM), M - (y_row + tm));
-  const bool is_unaligned_sm = (sgp_sm != SM);
+  // Threadgroup-uniform M-tail predicate so `threadgroup_barrier` inside the K loop
+  // never sits in warp-divergent control flow (MSL §6.9).
+  const bool is_unaligned_bm = (y_row + BM > M);
 
   const short sgp_sn = FC_ALIGNED ? SN : min(int(SN), N - (y_col + tn));
 
@@ -87,7 +89,7 @@ METAL_FUNC void qmm_t_nax_tgp_impl_fc(
 
   x += int64_t(tm) * K;
 
-  dispatch_bool(!is_unaligned_sm, [&](auto kAlignedM) {
+  dispatch_bool(!is_unaligned_bm, [&](auto kAlignedM) {
     dispatch_bool(FC_ALIGNED || !is_unaligned_bn, [&](auto kAlignedN) {
       for (int k = 0; k < K; k += BK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -108,6 +110,8 @@ METAL_FUNC void qmm_t_nax_tgp_impl_fc(
             volatile int compiler_barrier;
 
             if constexpr (kAlignedM.value) {
+              Atile.load(x + kk1, K);
+            } else if (sgp_sm == SM) {
               Atile.load(x + kk1, K);
             } else {
               Atile.load_safe(x + kk1, K, short2(SK, sgp_sm));
@@ -134,7 +138,7 @@ METAL_FUNC void qmm_t_nax_tgp_impl_fc(
 
       if constexpr (kAlignedM.value && kAlignedN.value) {
         Dtile.store(y + int64_t(tm) * N + tn, N);
-      } else if (kAlignedM.value && sgp_sn == SN) {
+      } else if (sgp_sm == SM && (kAlignedN.value || sgp_sn == SN)) {
         Dtile.store(y + int64_t(tm) * N + tn, N);
       } else {
         Dtile.store_safe(y + int64_t(tm) * N + tn, N, short2(sgp_sn, sgp_sm));
@@ -155,7 +159,7 @@ METAL_FUNC void qmm_t_splitk_nax_tgp_impl_fc(
     const device T* scales,
     const device T* biases,
     const device T* x,
-    device T* y,
+    device float* y,
     threadgroup T* Ws,
     const constant int& K,
     const constant int& N,
@@ -209,7 +213,9 @@ METAL_FUNC void qmm_t_splitk_nax_tgp_impl_fc(
   constexpr bool transpose_b = true;
 
   const short sgp_sm = min(int(SM), M - (y_row + tm));
-  const bool is_unaligned_sm = (sgp_sm != SM);
+  // Threadgroup-uniform M-tail predicate so `threadgroup_barrier` inside the K loop
+  // never sits in warp-divergent control flow (MSL §6.9).
+  const bool is_unaligned_bm = (y_row + BM > M);
 
   const short sgp_sn = FC_ALIGNED ? SN : min(int(SN), N - (y_col + tn));
 
@@ -223,7 +229,7 @@ METAL_FUNC void qmm_t_splitk_nax_tgp_impl_fc(
 
   x += int64_t(tm) * K;
 
-  dispatch_bool(!is_unaligned_sm, [&](auto kAlignedM) {
+  dispatch_bool(!is_unaligned_bm, [&](auto kAlignedM) {
     dispatch_bool(FC_ALIGNED || !is_unaligned_bn, [&](auto kAlignedN) {
       for (int k = 0; k < K_partition; k += BK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -244,6 +250,8 @@ METAL_FUNC void qmm_t_splitk_nax_tgp_impl_fc(
             volatile int compiler_barrier;
 
             if constexpr (kAlignedM.value) {
+              Atile.load(x + kk1, K);
+            } else if (sgp_sm == SM) {
               Atile.load(x + kk1, K);
             } else {
               Atile.load_safe(x + kk1, K, short2(SK, sgp_sm));
@@ -270,7 +278,7 @@ METAL_FUNC void qmm_t_splitk_nax_tgp_impl_fc(
 
       if constexpr (kAlignedM.value && kAlignedN.value) {
         Dtile.store(y + int64_t(tm) * N + tn, N);
-      } else if (kAlignedM.value && sgp_sn == SN) {
+      } else if (sgp_sm == SM && (kAlignedN.value || sgp_sn == SN)) {
         Dtile.store(y + int64_t(tm) * N + tn, N);
       } else {
         Dtile.store_safe(y + int64_t(tm) * N + tn, N, short2(sgp_sn, sgp_sm));
@@ -291,7 +299,7 @@ template <
     const device T* scales [[buffer(1)]],
     const device T* biases [[buffer(2)]],
     const device T* x [[buffer(3)]],
-    device T* y [[buffer(4)]],
+    device float* y [[buffer(4)]],
     const constant int& K [[buffer(5)]],
     const constant int& N [[buffer(6)]],
     const constant int& M [[buffer(7)]],

@@ -653,12 +653,16 @@ fn splitOfNax(m: usize, n: usize, k: usize, group: usize, ultra: bool) usize {
     return @max(split, 1);
 }
 
-/// What one product of a single `n` x `k` weight over `m` rows may make and free beside its output on any GPU: split-K's
-/// partials `[split, m, n]` of x's dtype (`x_bytes` a value), or 0 where it takes no split. A bill of the product reads
-/// it; the vector kernels' limit only the device knows, so a bill made without the device never falls short.
+/// What one product of a single `n` x `k` weight over `m` rows may make and free beside its output on any GPU:
+/// SIMD split-K partials `[split, m, n]` in x's dtype (`x_bytes`) or NAX split-K FP32 partials `[split, m, n]`
+/// (`4` bytes/elem), or 0 where it takes no split. A bill of the product reads it; the vector kernels' limit only
+/// the device knows, so a bill made without the device never falls short.
 pub fn partialsBytesMost(m: usize, n: usize, k: usize, group: usize, x_bytes: usize) usize {
-    const split = @max(splitOf(m, n, k, group), splitOfNax(m, n, k, group, true));
-    return if (split > 1) split * m * n * x_bytes else 0;
+    const split_simd = splitOf(m, n, k, group);
+    const split_nax = splitOfNax(m, n, k, group, true);
+    const simd_bytes: usize = if (split_simd > 1) split_simd * m * n * x_bytes else 0;
+    const nax_bytes: usize = if (split_nax > 1) split_nax * m * n * 4 else 0;
+    return @max(simd_bytes, nax_bytes);
 }
 
 fn qmmSplitKNax(pr: *const Product, split: usize) Error!void {
@@ -668,7 +672,9 @@ fn qmmSplitKNax(pr: *const Product, split: usize) Error!void {
     const n_tiles = (pr.n + bn - 1) / bn;
     const m_tiles = (pr.m + bm - 1) / bm;
 
-    const parts = try core.fresh(pr.x.dtype, &.{ @intCast(split), @intCast(pr.m), @intCast(pr.n) });
+    // Accumulate partials in FP32 and reduce with one final cast to `pr.out.dtype` (no BF16 truncation drift
+    // or FP16 intermediate overflow across K partitions).
+    const parts = try core.fresh(.float32, &.{ @intCast(split), @intCast(pr.m), @intCast(pr.n) });
     defer core.release(parts);
 
     const aligned = pr.n % bn == 0;
@@ -700,7 +706,7 @@ fn qmmSplitKNax(pr: *const Product, split: usize) Error!void {
     p.constant(@as(c_int, @intCast(pr.k / split)), c + 5);
     p.constant(@as(c_int, @intCast(pr.m * pr.n)), c + 6);
     core.dispatchGroups(p, .{ .x = n_tiles, .y = m_tiles, .z = split }, .{ .x = 32, .y = 2, .z = 2 });
-    try reduce.strided(.sum, parts, pr.out, 0);
+    try matmul.accumulateSplitK(parts, pr.out, pr.m, pr.n, split);
 }
 
 fn qmmSplitK(pr: *const Product, g: matmul.Gpu) Error!void {

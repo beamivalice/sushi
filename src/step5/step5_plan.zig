@@ -809,7 +809,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     if (p.wide_cache.get(rows)) |cached| return cached;
     const t0 = @import("../load_clock.zig").now();
     const span = @min(@as(usize, @import("../prefill_plan.zig").final_span_rows), rows);
-    var widths_buf: [8]usize = undefined;
+    var widths_buf: [9]usize = undefined;
     const widths = plan.cliffs.wideCliffWidths(.{
         .rows = rows,
         .span_lm = span,

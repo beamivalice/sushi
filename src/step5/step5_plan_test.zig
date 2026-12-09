@@ -599,18 +599,24 @@ test "step5 plan: joinedRowsCap matches step5_sched.coolerRows and step5_plan.jo
     try testing.expectEqual(step5_bill.joinedRowsCap(&cfg), @as(u64, step5_plan.joinedRows(&cfg)));
     try testing.expect(step5_bill.joinedRowsCap(&cfg) > 1);
 
-    // 4. Host-tier `step5_bill.affineSplitKPartialsBytes` matches `tensor/quantized.partialsBytesMost` across vision shapes.
+    // 4. Host-tier `step5_bill.{affineSplitKPartialsBytes,denseSplitKNaxPartialsBytes}` match `tensor/{quantized,matmul}`.
     const quantized = @import("../tensor/quantized.zig");
+    const matmul = @import("../tensor/matmul.zig");
     for ([_][4]usize{
         .{ 2704, 1536, 1536, 64 },
         .{ 2704, 4608, 1536, 64 },
         .{ 2704, 6144, 1536, 128 },
         .{ 169, 4096, 1536, 64 },
+        .{ 64, 4096, 1536, 64 },
         .{ 16, 256, 256, 64 },
     }) |s| {
         try testing.expectEqual(
             @as(u64, quantized.partialsBytesMost(s[0], s[1], s[2], s[3], 2)),
             step5_bill.affineSplitKPartialsBytes(s[0], s[1], s[2], s[3], 2),
+        );
+        try testing.expectEqual(
+            @as(u64, matmul.splitKNaxPartialsBytesMost(s[0], s[1], s[2])),
+            step5_bill.denseSplitKNaxPartialsBytes(s[0], s[1], s[2]),
         );
     }
 }

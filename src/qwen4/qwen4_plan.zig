@@ -1258,7 +1258,7 @@ pub fn wideProbeWidths(
     affine_on: bool,
     fp8_block_on: bool,
     mxfp8_on: bool,
-    buf: *[8]usize,
+    buf: *[9]usize,
 ) []const usize {
     var pre_buf: [3]usize = .{ 0, 0, 0 };
     const pre = preThresholdWidths(r_use, nax_avail, affine_on, fp8_block_on, mxfp8_on, &pre_buf);
@@ -1342,7 +1342,7 @@ fn wideProbeContext(xfm: *const Trunk, rows: usize, reach: usize) WideProbeConte
     };
 }
 
-fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: *[8]usize) []const usize {
+fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: *[9]usize) []const usize {
     const ctx = wideProbeContext(xfm, rows, reach);
     return wideProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, buf);
 }
@@ -1350,7 +1350,7 @@ fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: *[8]usi
 fn warmWideMlpRows(xfm: *Trunk, rows: usize, reach: usize) !void {
     if (rows == 0 or reach == 0) return;
     const cfg = &xfm.config;
-    var widths_buf: [8]usize = undefined;
+    var widths_buf: [9]usize = undefined;
     const widths = wideProbeWidthsFor(xfm, rows, reach, &widths_buf);
     const wide = core.widePhase();
     defer wide.end();
@@ -1371,7 +1371,7 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
     const ctx = wideProbeContext(xfm, rows, p.reach);
     const r_use = ctx.r_use;
     const span_lm = ctx.span_lm;
-    var widths_buf: [8]usize = undefined;
+    var widths_buf: [9]usize = undefined;
     const widths = wideProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, &widths_buf);
     try warmWideMlpRows(xfm, rows, p.reach);
     var most: plan.region.Need = .{};
@@ -1973,10 +1973,10 @@ test "qwen4 plan: wideProbeWidths covers pre-threshold INT8 NAX cliffs and int8N
     const fp8_int8 = @import("../fp8_int8_nax.zig");
     const fp8_block = @import("../fp8_block.zig");
 
-    var buf: [8]usize = undefined;
-    // NAX + affine active at r_use=300: must include pre-threshold width MIN_M-1 (255) where
-    // producer->int8 fusion drops out and BF16 intermediates remain live.
+    var buf: [9]usize = undefined;
+    // NAX + affine active at r_use=300: must include pre-threshold width MIN_M-1 (255) and rows=64 Split-K cliff.
     const w_aff = wideProbeWidths(300, 17, 31, true, true, false, false, &buf);
+    try t.expect(std.mem.indexOfScalar(usize, w_aff, 64) != null);
     try t.expect(std.mem.indexOfScalar(usize, w_aff, affine_int8.MIN_M - 1) != null);
     try t.expect(std.mem.indexOfScalar(usize, w_aff, 300) != null);
     try t.expect(std.mem.indexOfScalar(usize, w_aff, 299) != null);
@@ -2115,7 +2115,7 @@ test "qwen4 plan: verifyProbeWidths and lmSpanProbeWidths cover the non-NAX PROJ
     try t.expectEqualSlices(usize, &.{8}, lmSpanProbeWidths(8, 8, 8, false, &lm_buf));
     try t.expectEqualSlices(usize, &.{5}, lmSpanProbeWidths(5, 5, 5, false, &lm_buf));
 
-    var w_buf: [8]usize = undefined;
+    var w_buf: [9]usize = undefined;
     try t.expectEqualSlices(usize, &.{ 12, 11, 8, 9 }, wideProbeWidths(12, 12, 12, false, false, false, false, &w_buf));
     try t.expectEqualSlices(usize, &.{ 9, 8 }, wideProbeWidths(9, 9, 9, false, false, false, false, &w_buf));
     try t.expectEqualSlices(usize, &.{ 8, 7 }, wideProbeWidths(8, 8, 8, false, false, false, false, &w_buf));

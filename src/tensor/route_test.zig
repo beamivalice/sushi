@@ -476,16 +476,18 @@ fn expectArraysEqualOrCloseNax(want_arr: A, got_arr: A) !void {
         const w = decodeFloatElem(dt, wb, i);
         if (std.math.isFinite(w)) max_mag = @max(max_mag, @abs(w));
     }
+    // Tight ULP bounds (Cooler Split-K NAX reduces in FP32 while MLX's SIMD split-K baseline reduces in T,
+    // which introduces up to ~2 BF16 ULP of truncation drift on MLX's reference output).
     const rtol: f32 = switch (dt) {
-        .bfloat16 => 0.03,
-        .float16 => 0.01,
-        .float32 => 0.005,
+        .bfloat16 => 0.012,
+        .float16 => 0.002,
+        .float32 => 1e-4,
         else => unreachable,
     };
     const atol: f32 = switch (dt) {
-        .bfloat16 => 0.05,
-        .float16 => 0.01,
-        .float32 => 1e-3,
+        .bfloat16 => 0.02,
+        .float16 => 0.002,
+        .float32 => 1e-4,
         else => unreachable,
     };
     const limit = atol + rtol * max_mag;
@@ -7153,7 +7155,8 @@ test "engine affine products give MLX's bytes in bits 2, 4 and 8, groups 32 and 
                 defer wt.free();
                 try batch.add(a, std.fmt.bufPrint(&name, "b{d} g{d} {s} batch {d} {d}x{d}x{d}", .{ bits, group, @tagName(dt), b, m, k, n }) catch "case", affineProduct(group, bits).product, &.{ x, wt.w, wt.scales, wt.biases });
             }
-            // Gathered: a decode row over six picks and the sorted rows of a wide chunk.
+            try batch.flushCloseNax(true);
+            // Gathered: a decode row over six picks and the sorted rows of a wide chunk (unchanged byte-exact).
             const wt = try AffineWeight.make(8, 256, 384, bits, group, dt);
             defer wt.free();
             const one = try floatArray(384, &.{ 1, 1, 1, 384 }, 4, -2, dt);
@@ -7162,7 +7165,7 @@ test "engine affine products give MLX's bytes in bits 2, 4 and 8, groups 32 and 
             const rows = try floatArray(64 * 384, &.{ 64, 1, 384 }, 4, -2, dt);
             defer _ = mlx.mlx_array_free(rows);
             try batch.add(a, std.fmt.bufPrint(&name, "gather b{d} g{d} {s} sorted", .{ bits, group, @tagName(dt) }) catch "case", affineGather(group, bits, true).product, &.{ rows, wt.w, wt.scales, wt.biases, sorted });
-            try batch.flushCloseNax(true);
+            try batch.flush(true);
         }
     };
     try t_std.expectEqual(@as(usize, 0), named_failures);
