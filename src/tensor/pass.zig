@@ -659,6 +659,13 @@ inline fn sliceContains(stores: []const *Store, store: *Store) bool {
 }
 
 pub const Scheduler = struct {
+    const RetiringFence = struct {
+        fence: metal.Fence,
+        ready_after: u64,
+    };
+    const max_pooled_fences = 256;
+    const max_retiring_fences = 512;
+
     pass: ?metal.Pass = null,
     /// True while `commitPassWithSignal` holds an uncommitted `open` pass off `self.pass`,
     /// so its nested `waitFor` defers `take_back_fn` until `open` is committed or discarded.
@@ -707,6 +714,87 @@ pub const Scheduler = struct {
     pass_waited_fences: bool = false,
     pass_waited: [16]metal.Fence = undefined,
     pass_waited_n: usize = 0,
+    /// Reusable Metal 3 fences ready for immediate checkout (avoids per-CB `[dev newFence]` + release).
+    free_fences: [max_pooled_fences]metal.Fence = undefined,
+    free_fences_n: usize = 0,
+    /// Completed passes' fences that may still be waited on by newer in-flight passes (`ready_after > done`).
+    /// Kept alive until `done >= ready_after` so unretained Metal 3 CBs never dangle and fences are never reused early.
+    retiring_fences: [max_retiring_fences]RetiringFence = undefined,
+    retiring_head: usize = 0,
+    retiring_len: usize = 0,
+
+    fn acquireFence(self: *Scheduler, dev: *const metal.Device) Error!metal.Fence {
+        // Metal 4 uses queue-stage barriers (`barrierAfterQueueStages:`) for inter-CB ordering; no MTLFence needed.
+        if (dev.metal4Active()) return .{ .raw = null };
+        if (self.free_fences_n > 0) {
+            self.free_fences_n -= 1;
+            return self.free_fences[self.free_fences_n];
+        }
+        return dev.fence();
+    }
+
+    fn returnFreeFence(self: *Scheduler, fence: metal.Fence) void {
+        if (fence.raw == null) return;
+        if (self.free_fences_n < max_pooled_fences) {
+            self.free_fences[self.free_fences_n] = fence;
+            self.free_fences_n += 1;
+        } else {
+            fence.release();
+        }
+    }
+
+    fn reclaimRetiringFences(self: *Scheduler) void {
+        while (self.retiring_len > 0) {
+            const entry = self.retiring_fences[self.retiring_head];
+            if (entry.ready_after > self.done) break;
+            self.retiring_head = (self.retiring_head + 1) % max_retiring_fences;
+            self.retiring_len -= 1;
+            self.returnFreeFence(entry.fence);
+        }
+    }
+
+    fn retireFence(self: *Scheduler, fence: metal.Fence, still_flying: bool) void {
+        if (fence.raw == null) return;
+        if (!still_flying and !self.pass_waited_fences) {
+            self.returnFreeFence(fence);
+            return;
+        }
+        const ready_after = if (self.pass_waited_fences) self.seq else self.seq - 1;
+        if (self.done >= ready_after) {
+            self.returnFreeFence(fence);
+            return;
+        }
+        if (self.retiring_len < max_retiring_fences) {
+            const idx = (self.retiring_head + self.retiring_len) % max_retiring_fences;
+            self.retiring_fences[idx] = .{ .fence = fence, .ready_after = ready_after };
+            self.retiring_len += 1;
+        } else {
+            fence.release();
+        }
+    }
+
+    fn clampRetiringOnDiscard(self: *Scheduler) void {
+        const prev_seq = self.seq -| 1;
+        var i: usize = 0;
+        while (i < self.retiring_len) : (i += 1) {
+            const idx = (self.retiring_head + i) % max_retiring_fences;
+            if (self.retiring_fences[idx].ready_after >= self.seq) {
+                self.retiring_fences[idx].ready_after = prev_seq;
+            }
+        }
+        self.reclaimRetiringFences();
+    }
+
+    pub fn releaseFencePool(self: *Scheduler) void {
+        for (self.free_fences[0..self.free_fences_n]) |f| f.release();
+        self.free_fences_n = 0;
+        while (self.retiring_len > 0) {
+            const entry = self.retiring_fences[self.retiring_head];
+            self.retiring_head = (self.retiring_head + 1) % max_retiring_fences;
+            self.retiring_len -= 1;
+            entry.fence.release();
+        }
+    }
 
     /// The engine's mark: the open pass and the highest level of its dispatches so far; with no pass open, the next pass
     /// at level 0, which orders nothing.
@@ -1066,6 +1154,7 @@ pub const Scheduler = struct {
         self.rdma.gpu_waited_rdma = self.rdma.pass_start_gpu_waited_rdma;
         self.pass_waited_fences = false;
         self.pass_waited_n = 0;
+        self.clampRetiringOnDiscard();
     }
 
     /// A pass that binds bytes a host fill is still writing is dropped unrun: the GPU would read them half written.
@@ -1160,8 +1249,8 @@ pub const Scheduler = struct {
         } else if (env.narrow_mode and self.flying.items.len >= pass_cap) {
             try self.waitFor(self.flying.items[self.flying.items.len - pass_cap].seq, env);
         }
-        const fence = try env.dev.fence();
-        errdefer fence.release();
+        const fence = try self.acquireFence(env.dev);
+        errdefer self.returnFreeFence(fence);
         self.writers.ensureUnusedCapacity(gpa, self.pass_writes.count()) catch return error.OutOfMemory;
         self.flying.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
         var open_pass = open;
@@ -1185,7 +1274,8 @@ pub const Scheduler = struct {
         open_pass.updateFence(fence);
         noteTestEvent(.update_fence);
         self.clearPassBinds();
-        self.flying.appendAssumeCapacity(.{ .cmd = open_pass.commit(), .fence = fence, .seq = self.seq, .phase = env.phase, .kernels = kernels });
+        const want_timing = kernels.n > 0 or metal.metal4TimingEnabled();
+        self.flying.appendAssumeCapacity(.{ .cmd = open_pass.commitWithTiming(want_timing), .fence = fence, .seq = self.seq, .phase = env.phase, .kernels = kernels });
         env.stats.commit_ns += nowNs() - t0;
         env.stats.longest_pass = @max(env.stats.longest_pass, self.pass_dispatches);
         self.seq += 1;
@@ -1272,7 +1362,7 @@ pub const Scheduler = struct {
         const nap: std.c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_us };
         var tries: u32 = 0;
         while (true) {
-            self.readGpuSpans(stats, profiler, 0);
+            self.readGpuSpans(stats, profiler, if (tries < 2000) std.math.maxInt(usize) else 0);
             if (self.untimed.items.len == 0 or tries >= 2000) return;
             tries += 1;
             _ = std.c.nanosleep(&nap, null);
@@ -1405,6 +1495,7 @@ pub const Scheduler = struct {
             if (!f.cmd.ended()) break;
             self.done = f.seq;
         };
+        const still_flying = self.flying.items.len > 0 and self.flying.items[self.flying.items.len - 1].seq > self.done;
         var kept: usize = 0;
         for (self.flying.items) |f| {
             if (f.seq > self.done) {
@@ -1413,14 +1504,19 @@ pub const Scheduler = struct {
                 continue;
             }
             if (failed == null and f.cmd.failed()) failed = error.MetalCommand;
-            self.untimed.append(gpa, .{ .cmd = f.cmd, .phase = f.phase, .kernels = f.kernels }) catch {
-                env.stats.gpu_untimed += 1;
-                self.gpu_last_end = 0;
+            if (f.cmd.hasTiming()) {
+                self.untimed.append(gpa, .{ .cmd = f.cmd, .phase = f.phase, .kernels = f.kernels }) catch {
+                    env.stats.gpu_untimed += 1;
+                    self.gpu_last_end = 0;
+                    f.cmd.release();
+                };
+            } else {
                 f.cmd.release();
-            };
-            f.fence.release();
+            }
+            self.retireFence(f.fence, still_flying);
         }
         self.flying.shrinkRetainingCapacity(kept);
+        self.reclaimRetiringFences();
         self.readGpuSpans(env.stats, env.profiler, 64);
         if (kept == 0) self.writers.clearRetainingCapacity();
         self.drainRetired(env);
@@ -2037,6 +2133,7 @@ test "pass Scheduler commitPassWithSignal defers take_back_fn until open pass co
     defer {
         Ctx.active = false;
         sched.syncState(env) catch {};
+        sched.releaseFencePool();
         for (sched.untimed.items) |u| u.cmd.release();
         sched.untimed.deinit(gpa);
         sched.flying.deinit(gpa);
@@ -2149,4 +2246,92 @@ test "pass Scheduler commitPassWithSignal defers take_back_fn until open pass co
     try t.expectEqual(seq_before_err_pass - 1, Ctx.seq_at_drop);
     try t.expect(Ctx.done_at_drop >= Ctx.seq_at_drop);
     try t.expect(!sched.writers.contains(err_store));
+}
+
+test "pass Scheduler pools Metal 3 fences safely across overlapping passes and elides MTLFence on Metal 4" {
+    const t = std.testing;
+    const dev = metal.device() catch return error.SkipZigTest;
+
+    var sched: Scheduler = .{};
+    var stats: Stats = .{};
+    var profiler: KernelProfiler = .{};
+    var refused_fill: RefusedFill = .{};
+    var retired: std.ArrayList(*Store) = .empty;
+    var mapped_counters: storage.MappedCounters = .{};
+    const Ctx = struct {
+        fn takeBack() void {}
+    };
+    const env: ExecEnv = .{
+        .dev = dev,
+        .stats = &stats,
+        .narrow_mode = false,
+        .pass_bounds = .{},
+        .phase = 0,
+        .rdma_cfg = null,
+        .use_input_coherent = false,
+        .rdma_cb_stride = 0,
+        .refused_fill = &refused_fill,
+        .counters = null,
+        .profiler = &profiler,
+        .retired = &retired,
+        .mapped_counters = &mapped_counters,
+        .take_back_fn = Ctx.takeBack,
+    };
+    defer {
+        sched.syncState(env) catch {};
+        sched.releaseFencePool();
+        for (sched.untimed.items) |u| u.cmd.release();
+        sched.untimed.deinit(gpa);
+        sched.flying.deinit(gpa);
+        sched.next_in.deinit(gpa);
+        sched.next_out.deinit(gpa);
+        sched.pass_binds.deinit(gpa);
+        sched.pass_writes.deinit(gpa);
+        sched.pass_mapped.deinit(gpa);
+        sched.writers.deinit(gpa);
+        sched.rec.cmds.deinit(std.heap.c_allocator);
+        sched.rec.binds.deinit(std.heap.c_allocator);
+        sched.rec.byte_recs.deinit(std.heap.c_allocator);
+        sched.rec.arena.deinit(std.heap.c_allocator);
+        sched.rec.order.deinit(std.heap.c_allocator);
+        sched.rec.counts.deinit(std.heap.c_allocator);
+        retired.deinit(gpa);
+    }
+
+    // Submit 4 consecutive passes without waiting.
+    for (0..4) |_| {
+        _ = try sched.openPass(env, false);
+        try sched.submit(env);
+    }
+    try t.expectEqual(@as(usize, 4), sched.flying.items.len);
+
+    if (dev.metal4Active()) {
+        // Metal 4 uses queue-stage barriers: zero MTLFence handles allocated or pooled.
+        for (sched.flying.items) |f| try t.expectEqual(@as(metal.id, null), f.fence.raw);
+        try sched.syncState(env);
+        try t.expectEqual(@as(usize, 0), sched.free_fences_n);
+        try t.expectEqual(@as(usize, 0), sched.retiring_len);
+        // Untimed Metal 4 passes are recycled immediately instead of queuing in `untimed`.
+        try t.expectEqual(@as(usize, 0), sched.untimed.items.len);
+        return;
+    }
+
+    // Metal 3: waiting on pass 1 while passes 2..4 still fly must hold pass 1's fence in retiring_fences
+    // (or move it to free_fences once all 4 complete) — never prematurely releasing while newer CBs may wait on it.
+    try sched.waitFor(1, env);
+    try t.expect(sched.free_fences_n + sched.retiring_len >= 1);
+    try sched.syncState(env);
+    try t.expectEqual(@as(usize, 0), sched.retiring_len);
+    const pooled_after_drain = sched.free_fences_n;
+    try t.expectEqual(@as(usize, 4), pooled_after_drain);
+
+    // Subsequent 4 passes must reuse the 4 pooled fences (no pool growth).
+    for (0..4) |_| {
+        _ = try sched.openPass(env, false);
+        try sched.submit(env);
+    }
+    try t.expectEqual(@as(usize, 0), sched.free_fences_n);
+    try sched.syncState(env);
+    try t.expectEqual(@as(usize, 0), sched.retiring_len);
+    try t.expectEqual(pooled_after_drain, sched.free_fences_n);
 }

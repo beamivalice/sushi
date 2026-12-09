@@ -20,21 +20,38 @@ extern fn objc_msgSend() void;
 extern fn objc_autoreleasePoolPush() ?*anyopaque;
 extern fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
 extern fn MTLCreateSystemDefaultDevice() id;
+extern const _NSConcreteStackBlock: [32]?*anyopaque;
 
-/// Strips ObjC frame/argument byte offsets (`0`..`9`) and parameter qualifiers (`rnNoORV`) from a runtime
-/// `method_getTypeEncoding` string and matches it against `expected` (for example `@32@0:8@16^@24` -> `@@:@^@`).
+const mtl_gpu_family_metal4: isize = 5002;
+const mtl_stage_dispatch: usize = 1 << 27;
+const mtl4_visibility_device: usize = 1 << 0;
+const m4_param_align: usize = 16;
+const m4_param_init_cap: usize = 64 * 1024;
+const m4_wait_timeout_ms: u64 = 60_000;
+const block_has_copy_dispose: c_int = 1 << 25;
+const block_has_signature: c_int = 1 << 30;
+
+/// Strips ObjC frame/argument byte offsets (`0`..`9`) and parameter qualifiers (`rnNoORV`) outside struct
+/// names (`{...}`) from a runtime `method_getTypeEncoding` string and matches it against `expected`
+/// (for example `@32@0:8@16^@24` -> `@@:@^@`).
 fn canonicalEncodingMatches(raw: [*:0]const u8, expected: []const u8) bool {
     var out_i: usize = 0;
     var i: usize = 0;
+    var brace_depth: usize = 0;
     while (raw[i] != 0) : (i += 1) {
         const c = raw[i];
-        switch (c) {
-            '0'...'9', 'r', 'n', 'N', 'o', 'O', 'R', 'V' => continue,
-            else => {
-                if (out_i >= expected.len or expected[out_i] != c) return false;
-                out_i += 1;
-            },
+        if (c == '{') {
+            brace_depth += 1;
+        } else if (c == '}') {
+            brace_depth -|= 1;
+        } else if (brace_depth == 0) {
+            switch (c) {
+                '0'...'9', 'r', 'n', 'N', 'o', 'O', 'R', 'V' => continue,
+                else => {},
+            }
         }
+        if (out_i >= expected.len or expected[out_i] != c) return false;
+        out_i += 1;
     }
     return out_i == expected.len;
 }
@@ -288,7 +305,11 @@ fn addSet(dev: *const Device, kind: Kind) ?u8 {
         return null;
     };
     send(void, raw, "requestResidency", .{});
-    send(void, dev.queue, "addResidencySet:", .{raw});
+    if (dev.m4) |m4| {
+        send(void, m4.queue, "addResidencySet:", .{raw});
+    } else {
+        send(void, dev.queue, "addResidencySet:", .{raw});
+    }
     sets[n_sets] = .{ .raw = raw, .kind = kind };
     n_sets += 1;
     return n_sets - 1;
@@ -375,9 +396,545 @@ fn functionOf(lib: Library, function: [:0]const u8, flags: []const Flag, ints: [
     };
 }
 
+/// Env override parsed from `SUSHI_METAL4`: `0`/`off`/`false`/`no` forces Metal 3, `1`/`on`/`true`/`yes`
+/// requests Metal 4 (falling back to Metal 3 if the GPU/OS lacks Metal 4), and unset/`auto` auto-enables
+/// Metal 4 when `[device supportsFamily:MTLGPUFamilyMetal4]` and runtime ABI checks pass.
+pub const Metal4Env = enum { auto, force_on, force_off };
+
+pub fn parseMetal4Env(raw: ?[*:0]const u8) Metal4Env {
+    const v = std.mem.span(raw orelse return .auto);
+    if (v.len == 0 or std.ascii.eqlIgnoreCase(v, "auto")) return .auto;
+    if (std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "off") or std.ascii.eqlIgnoreCase(v, "false") or std.ascii.eqlIgnoreCase(v, "no")) return .force_off;
+    if (std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "on") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "yes")) return .force_on;
+    return .auto;
+}
+
+var metal4_timing_env_cached: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
+
+/// Whether `SUSHI_METAL4_TIMING=1` forces per-commit `MTL4CommitOptions` feedback timing even when
+/// `SUSHI_ENGINE_KERNEL_PROF` is off. Default is `false` so the hot non-profiling path omits `MTL4CommitOptions`.
+pub fn metal4TimingEnabled() bool {
+    const cur = metal4_timing_env_cached.load(.acquire);
+    if (cur != 0) return cur == 2;
+    const on = parseMetal4Env(std.c.getenv("SUSHI_METAL4_TIMING")) == .force_on;
+    metal4_timing_env_cached.store(if (on) 2 else 1, .release);
+    return on;
+}
+
+/// True when Cooler's initialized `device()` is running on the Metal 4 (`MTL4*`) backend.
+pub fn isMetal4Active() bool {
+    return shared_ready.load(.acquire) and shared.m4 != null;
+}
+
+inline fn alignParamLen(len: usize) usize {
+    return (@max(len, 1) + (m4_param_align - 1)) & ~@as(usize, m4_param_align - 1);
+}
+
+inline fn alignUp(val: usize, alignment: usize) usize {
+    return (val + (alignment - 1)) & ~@as(usize, alignment - 1);
+}
+
+const FeedbackBox = struct {
+    refs: std.atomic.Value(u32) = .init(1),
+    ready: std.atomic.Value(bool) = .init(false),
+    start_s: f64 = 0,
+    end_s: f64 = 0,
+    had_error: bool = false,
+    err_len: usize = 0,
+    err_buf: [512]u8 = undefined,
+
+    fn retain(self: *FeedbackBox) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *FeedbackBox) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            std.heap.c_allocator.destroy(self);
+        }
+    }
+
+    fn errSlice(self: *const FeedbackBox) []const u8 {
+        if (self.err_len == 0) return "the Metal 4 command buffer failed";
+        return self.err_buf[0..self.err_len];
+    }
+};
+
+const BlockDescriptor = extern struct {
+    reserved: usize = 0,
+    size: usize,
+    copy: *const fn (*anyopaque, *const anyopaque) callconv(.c) void,
+    dispose: *const fn (*const anyopaque) callconv(.c) void,
+    signature: [*:0]const u8,
+};
+
+const FeedbackBlock = extern struct {
+    isa: *const anyopaque,
+    flags: c_int,
+    reserved: c_int = 0,
+    invoke: *const fn (*const FeedbackBlock, id) callconv(.c) void,
+    descriptor: *const BlockDescriptor,
+    box: *FeedbackBox,
+};
+
+fn feedbackBlockCopy(dst_raw: *anyopaque, src_raw: *const anyopaque) callconv(.c) void {
+    const dst: *FeedbackBlock = @ptrCast(@alignCast(dst_raw));
+    const src: *const FeedbackBlock = @ptrCast(@alignCast(src_raw));
+    dst.box = src.box;
+    src.box.retain();
+}
+
+fn feedbackBlockDispose(src_raw: *const anyopaque) callconv(.c) void {
+    const src: *const FeedbackBlock = @ptrCast(@alignCast(src_raw));
+    src.box.release();
+}
+
+fn feedbackBlockInvoke(blk: *const FeedbackBlock, fb: id) callconv(.c) void {
+    const box = blk.box;
+    if (fb) |f| {
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        box.start_s = send(f64, f, "GPUStartTime", .{});
+        box.end_s = send(f64, f, "GPUEndTime", .{});
+        if (send(id, f, "error", .{})) |err_obj| {
+            box.had_error = true;
+            if (verifyObjcMethod(err_obj, sel("localizedDescription"), "@@:", false)) {
+                const desc = nsStringText(send(id, err_obj, "localizedDescription", .{}));
+                const n = @min(desc.len, box.err_buf.len);
+                @memcpy(box.err_buf[0..n], desc[0..n]);
+                box.err_len = n;
+            }
+        }
+    }
+    box.ready.store(true, .release);
+}
+
+const feedback_block_descriptor: BlockDescriptor = .{
+    .size = @sizeOf(FeedbackBlock),
+    .copy = &feedbackBlockCopy,
+    .dispose = &feedbackBlockDispose,
+    .signature = "v16@?0@8",
+};
+
+const M4Slot = struct {
+    allocator: id,
+    cmd: id,
+    arg_table: id,
+    param_buf: id,
+    param_ptr: [*]u8,
+    param_addr: u64,
+    param_cap: usize,
+    param_used: usize = 0,
+    stale_bufs: std.ArrayList(id) = .empty,
+    ext_res_set: id = null,
+    has_ext_res: bool = false,
+    ext_bufs: std.ArrayList(id) = .empty,
+    wait_events: [8]EventPoint = undefined,
+    wait_event_n: u8 = 0,
+    cur_pipe: id = null,
+    cur_addr: [max_buffer_slots]u64 = @splat(std.math.maxInt(u64)),
+    queue_barrier_done: bool = false,
+    serial: bool = false,
+    serial_dispatched: bool = false,
+    ev_val: u64 = 0,
+    timed_out: bool = false,
+    fb: ?*FeedbackBox = null,
+    state: *M4State,
+    next_free: ?*M4Slot = null,
+
+    fn trackExternal(self: *M4Slot, raw: id) void {
+        const buf = raw orelse return;
+        for (self.ext_bufs.items) |existing| {
+            if (existing == buf) return;
+        }
+        self.ext_bufs.append(std.heap.c_allocator, buf) catch @panic("metal: out of memory tracking external buffer");
+    }
+
+    fn ensureParamRoom(self: *M4Slot, needed: usize) void {
+        if (self.param_used + needed <= self.param_cap) return;
+        const new_cap = @max(self.param_cap * 2, alignUp(needed, m4_param_init_cap));
+        const new_buf = send(id, self.state.dev_raw, "newBufferWithLength:options:", .{ new_cap, alias_options }) orelse
+            @panic("metal: out of memory growing Metal 4 parameter staging buffer");
+        self.state.addInternalBuffer(new_buf);
+        if (self.param_used > 0) {
+            self.stale_bufs.append(std.heap.c_allocator, self.param_buf) catch
+                @panic("metal: out of memory tracking stale Metal 4 staging buffer");
+        } else {
+            self.state.removeInternalBuffer(self.param_buf);
+            send(void, self.param_buf, "release", .{});
+        }
+        self.param_buf = new_buf;
+        self.param_ptr = send([*]u8, new_buf, "contents", .{});
+        self.param_addr = send(u64, new_buf, "gpuAddress", .{});
+        self.param_cap = new_cap;
+        self.param_used = 0;
+    }
+
+    inline fn stageBytesAssumeCapacity(self: *M4Slot, data: []const u8) u64 {
+        const off = self.param_used;
+        if (data.len > 0) @memcpy(self.param_ptr[off..][0..data.len], data);
+        self.param_used = off + alignParamLen(data.len);
+        return self.param_addr + off;
+    }
+
+    fn stageBytes(self: *M4Slot, data: []const u8) u64 {
+        self.ensureParamRoom(alignParamLen(data.len));
+        return self.stageBytesAssumeCapacity(data);
+    }
+
+    fn attachExternalResidency(self: *M4Slot) void {
+        if (self.ext_bufs.items.len == 0) return;
+        if (self.ext_res_set == null) {
+            var ns_error: id = null;
+            const desc = send(id, send(id, objc_getClass("MTLResidencySetDescriptor"), "alloc", .{}), "init", .{});
+            defer send(void, desc, "release", .{});
+            self.ext_res_set = send(id, self.state.dev_raw, "newResidencySetWithDescriptor:error:", .{ desc, &ns_error }) orelse
+                @panic("metal: failed to create external residency set for Metal 4 pass");
+        } else {
+            send(void, self.ext_res_set, "removeAllAllocations", .{});
+        }
+        for (self.ext_bufs.items) |buf| {
+            send(void, self.ext_res_set, "addAllocation:", .{buf});
+        }
+        send(void, self.ext_res_set, "commit", .{});
+        send(void, self.cmd, "useResidencySet:", .{self.ext_res_set});
+        self.has_ext_res = true;
+    }
+
+    fn clearExternalResidency(self: *M4Slot) void {
+        self.ext_bufs.clearRetainingCapacity();
+        if (self.has_ext_res) {
+            send(void, self.ext_res_set, "removeAllAllocations", .{});
+            send(void, self.ext_res_set, "commit", .{});
+            self.has_ext_res = false;
+        }
+    }
+
+    fn freeStaleBuffers(self: *M4Slot) void {
+        if (self.stale_bufs.items.len == 0) return;
+        for (self.stale_bufs.items) |buf| {
+            self.state.removeInternalBuffer(buf);
+            send(void, buf, "release", .{});
+        }
+        self.stale_bufs.clearRetainingCapacity();
+    }
+
+    fn destroy(self: *M4Slot) void {
+        if (self.fb) |box| {
+            box.release();
+            self.fb = null;
+        }
+        self.clearExternalResidency();
+        self.ext_bufs.deinit(std.heap.c_allocator);
+        if (self.ext_res_set) |rs| send(void, rs, "release", .{});
+        self.freeStaleBuffers();
+        self.stale_bufs.deinit(std.heap.c_allocator);
+        self.state.removeInternalBuffer(self.param_buf);
+        send(void, self.param_buf, "release", .{});
+        send(void, self.arg_table, "release", .{});
+        send(void, self.cmd, "release", .{});
+        send(void, self.allocator, "release", .{});
+        std.heap.c_allocator.destroy(self);
+    }
+};
+
+const M4State = struct {
+    dev_raw: id,
+    queue: id,
+    done_event: SharedEvent,
+    res_mu: std.c.pthread_mutex_t = .{},
+    slot_mu: std.c.pthread_mutex_t = .{},
+    commit_mu: std.c.pthread_mutex_t = .{},
+    touch_mu: std.c.pthread_mutex_t = .{},
+    ev_val: u64 = 0,
+    touch_alloc: id,
+    touch_cb: id,
+    touch_ev_val: u64 = 0,
+    free_slots: ?*M4Slot = null,
+    all_slots: std.ArrayList(*M4Slot) = .empty,
+
+    /// Adds an internal Metal 4 parameter staging buffer to `sets[0]` (the permanent pool residency set,
+    /// without altering `sets[0].bytes`) so `q4` never exceeds Apple's 32-residency-set queue limit.
+    fn addInternalBuffer(self: *M4State, buf: id) void {
+        _ = std.c.pthread_mutex_lock(&self.res_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.res_mu);
+        if (n_sets > 0) {
+            send(void, sets[0].raw, "addAllocation:", .{buf});
+            sets[0].dirty = true;
+            any_dirty = true;
+        }
+    }
+
+    fn removeInternalBuffer(self: *M4State, buf: id) void {
+        _ = std.c.pthread_mutex_lock(&self.res_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.res_mu);
+        if (n_sets > 0) {
+            send(void, sets[0].raw, "removeAllocation:", .{buf});
+            sets[0].dirty = true;
+            any_dirty = true;
+        }
+    }
+
+    fn createSlot(self: *M4State) ?*M4Slot {
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+
+        const allocator = send(id, self.dev_raw, "newCommandAllocator", .{}) orelse return null;
+        errdefer send(void, allocator, "release", .{});
+
+        const cmd = send(id, self.dev_raw, "newCommandBuffer", .{}) orelse return null;
+        errdefer send(void, cmd, "release", .{});
+
+        const at_desc = send(id, send(id, objc_getClass("MTL4ArgumentTableDescriptor"), "alloc", .{}), "init", .{});
+        defer send(void, at_desc, "release", .{});
+        send(void, at_desc, "setMaxBufferBindCount:", .{@as(usize, max_buffer_slots)});
+        send(void, at_desc, "setMaxTextureBindCount:", .{@as(usize, 0)});
+        send(void, at_desc, "setMaxSamplerStateBindCount:", .{@as(usize, 0)});
+        send(void, at_desc, "setInitializeBindings:", .{@as(u8, 0)});
+        var ns_error: id = null;
+        const arg_table = send(id, self.dev_raw, "newArgumentTableWithDescriptor:error:", .{ at_desc, &ns_error }) orelse return null;
+        errdefer send(void, arg_table, "release", .{});
+
+        const param_buf = send(id, self.dev_raw, "newBufferWithLength:options:", .{ m4_param_init_cap, alias_options }) orelse return null;
+        errdefer send(void, param_buf, "release", .{});
+
+        const slot = std.heap.c_allocator.create(M4Slot) catch return null;
+        self.addInternalBuffer(param_buf);
+        slot.* = .{
+            .allocator = allocator,
+            .cmd = cmd,
+            .arg_table = arg_table,
+            .param_buf = param_buf,
+            .param_ptr = send([*]u8, param_buf, "contents", .{}),
+            .param_addr = send(u64, param_buf, "gpuAddress", .{}),
+            .param_cap = m4_param_init_cap,
+            .state = self,
+        };
+        return slot;
+    }
+
+    fn acquireSlot(self: *M4State) *M4Slot {
+        const slot: *M4Slot = blk: {
+            _ = std.c.pthread_mutex_lock(&self.slot_mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
+            if (self.free_slots) |s| {
+                self.free_slots = s.next_free;
+                s.next_free = null;
+                break :blk s;
+            }
+            const fresh = self.createSlot() orelse @panic("metal: failed to allocate Metal 4 command slot");
+            self.all_slots.append(std.heap.c_allocator, fresh) catch @panic("metal: out of memory tracking Metal 4 slots");
+            break :blk fresh;
+        };
+        send(void, slot.allocator, "reset", .{});
+        send(void, slot.cmd, "beginCommandBufferWithAllocator:", .{slot.allocator});
+        slot.param_used = 0;
+        slot.wait_event_n = 0;
+        slot.cur_pipe = null;
+        slot.cur_addr = @splat(std.math.maxInt(u64));
+        slot.queue_barrier_done = false;
+        slot.serial = false;
+        slot.serial_dispatched = false;
+        slot.ev_val = 0;
+        slot.timed_out = false;
+        slot.fb = null;
+        slot.ext_bufs.clearRetainingCapacity();
+        return slot;
+    }
+
+    fn recycleSlot(self: *M4State, slot: *M4Slot) void {
+        if (slot.fb) |box| {
+            box.release();
+            slot.fb = null;
+        }
+        slot.clearExternalResidency();
+        slot.freeStaleBuffers();
+        if (slot.timed_out) return;
+        _ = std.c.pthread_mutex_lock(&self.slot_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
+        slot.next_free = self.free_slots;
+        self.free_slots = slot;
+    }
+
+    fn deinit(self: *M4State) void {
+        // Wait for all submitted work on this queue before tearing down allocators/buffers.
+        _ = std.c.pthread_mutex_lock(&self.commit_mu);
+        const pending = self.ev_val;
+        _ = std.c.pthread_mutex_unlock(&self.commit_mu);
+        if (pending > 0 and self.done_event.signaledValue() < pending) {
+            _ = self.done_event.waitUntilSignaledValue(pending, m4_wait_timeout_ms);
+        }
+        for (self.all_slots.items) |slot| slot.destroy();
+        self.all_slots.deinit(std.heap.c_allocator);
+        commitSets();
+        send(void, self.touch_cb, "release", .{});
+        send(void, self.touch_alloc, "release", .{});
+        self.done_event.release();
+        send(void, self.queue, "release", .{});
+        std.heap.c_allocator.destroy(self);
+    }
+};
+
+/// Probes Metal 4 (`MTL4*`) availability strictly at runtime via `supportsFamily:MTLGPUFamilyMetal4` and
+/// verified ObjC classes/method type encodings. Returns `null` on M1–M4, older macOS, or any ABI mismatch
+/// so Sushi falls back cleanly to Metal 3 with zero compile-time Metal 4 dependency.
+fn probeMetal4(raw: id) ?*M4State {
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+
+    if (!verifyObjcMethod(raw, sel("supportsFamily:"), "B@:q", false)) return null;
+    if (send(u8, raw, "supportsFamily:", .{mtl_gpu_family_metal4}) == 0) return null;
+
+    const req_classes = .{
+        "MTL4CommandQueueDescriptor",
+        "MTL4ArgumentTableDescriptor",
+        "MTL4CommitOptions",
+    };
+    inline for (req_classes) |cls_name| {
+        if (!verifyObjcMethod(objc_getClass(cls_name), sel("alloc"), "@@:", true)) return null;
+    }
+
+    const dev_methods = .{
+        .{ "newMTL4CommandQueueWithDescriptor:error:", "@@:@^@" },
+        .{ "newCommandAllocator", "@@:" },
+        .{ "newCommandBuffer", "@@:" },
+        .{ "newArgumentTableWithDescriptor:error:", "@@:@^@" },
+    };
+    inline for (dev_methods) |m| {
+        if (!verifyObjcMethod(raw, sel(m[0]), m[1], false)) return null;
+    }
+
+    // Leave `feedbackQueue` nil so Metal allocates and owns its internal serial feedback queue
+    // (on macOS 27.2, `MTL4CommandQueueDescriptor.setFeedbackQueue:` does not retain the queue yet
+    // `-[MTL4CommandQueueDescriptor dealloc]` releases it, causing an over-release trap on caller-owned queues).
+    const qdesc = send(id, send(id, objc_getClass("MTL4CommandQueueDescriptor"), "alloc", .{}), "init", .{}) orelse return null;
+    defer send(void, qdesc, "release", .{});
+
+    var ns_error: id = null;
+    const q4 = send(id, raw, "newMTL4CommandQueueWithDescriptor:error:", .{ qdesc, &ns_error }) orelse return null;
+    errdefer send(void, q4, "release", .{});
+
+    const q4_methods = .{
+        .{ "commit:count:", "v@:^@Q" },
+        .{ "commit:count:options:", "v@:^@Q@" },
+        .{ "signalEvent:value:", "v@:@Q" },
+        .{ "waitForEvent:value:", "v@:@Q" },
+        .{ "addResidencySet:", "v@:@" },
+        .{ "removeResidencySet:", "v@:@" },
+    };
+    inline for (q4_methods) |m| {
+        if (!verifyObjcMethod(q4, sel(m[0]), m[1], false)) return null;
+    }
+
+    const done_ev_raw = send(id, raw, "newSharedEvent", .{}) orelse return null;
+    errdefer send(void, done_ev_raw, "release", .{});
+    const ev_methods = .{
+        .{ "signaledValue", "Q@:" },
+        .{ "setSignaledValue:", "v@:Q" },
+        .{ "waitUntilSignaledValue:timeoutMS:", "B@:QQ" },
+    };
+    inline for (ev_methods) |m| {
+        if (!verifyObjcMethod(done_ev_raw, sel(m[0]), m[1], false)) return null;
+    }
+
+    const rdesc = send(id, send(id, objc_getClass("MTLResidencySetDescriptor"), "alloc", .{}), "init", .{}) orelse return null;
+    defer send(void, rdesc, "release", .{});
+    const probe_res = send(id, raw, "newResidencySetWithDescriptor:error:", .{ rdesc, &ns_error }) orelse return null;
+    defer send(void, probe_res, "release", .{});
+    if (!verifyObjcMethod(probe_res, sel("removeAllAllocations"), "v@:", false)) return null;
+
+    const touch_alloc = send(id, raw, "newCommandAllocator", .{}) orelse return null;
+    errdefer send(void, touch_alloc, "release", .{});
+    if (!verifyObjcMethod(touch_alloc, sel("reset"), "v@:", false)) return null;
+
+    const touch_cb = send(id, raw, "newCommandBuffer", .{}) orelse return null;
+    errdefer send(void, touch_cb, "release", .{});
+    const cb_methods = .{
+        .{ "beginCommandBufferWithAllocator:", "v@:@" },
+        .{ "endCommandBuffer", "v@:" },
+        .{ "computeCommandEncoder", "@@:" },
+        .{ "useResidencySet:", "v@:@" },
+    };
+    inline for (cb_methods) |m| {
+        if (!verifyObjcMethod(touch_cb, sel(m[0]), m[1], false)) return null;
+    }
+
+    const at_desc = send(id, send(id, objc_getClass("MTL4ArgumentTableDescriptor"), "alloc", .{}), "init", .{}) orelse return null;
+    defer send(void, at_desc, "release", .{});
+    const atd_methods = .{
+        .{ "setMaxBufferBindCount:", "v@:Q" },
+        .{ "setMaxTextureBindCount:", "v@:Q" },
+        .{ "setMaxSamplerStateBindCount:", "v@:Q" },
+        .{ "setInitializeBindings:", "v@:B" },
+    };
+    inline for (atd_methods) |m| {
+        if (!verifyObjcMethod(at_desc, sel(m[0]), m[1], false)) return null;
+    }
+    send(void, at_desc, "setMaxBufferBindCount:", .{@as(usize, max_buffer_slots)});
+    send(void, at_desc, "setMaxTextureBindCount:", .{@as(usize, 0)});
+    send(void, at_desc, "setMaxSamplerStateBindCount:", .{@as(usize, 0)});
+    send(void, at_desc, "setInitializeBindings:", .{@as(u8, 0)});
+    const probe_at = send(id, raw, "newArgumentTableWithDescriptor:error:", .{ at_desc, &ns_error }) orelse return null;
+    defer send(void, probe_at, "release", .{});
+    if (!verifyObjcMethod(probe_at, sel("setAddress:atIndex:"), "v@:QQ", false)) return null;
+
+    const probe_co = send(id, send(id, objc_getClass("MTL4CommitOptions"), "alloc", .{}), "init", .{}) orelse return null;
+    defer send(void, probe_co, "release", .{});
+    if (!verifyObjcMethod(probe_co, sel("addFeedbackHandler:"), "v@:@?", false)) return null;
+
+    const probe_buf = send(id, raw, "newBufferWithLength:options:", .{ @as(usize, 64), alias_options }) orelse return null;
+    defer send(void, probe_buf, "release", .{});
+    if (!verifyObjcMethod(probe_buf, sel("gpuAddress"), "Q@:", false)) return null;
+
+    // Verify MTL4ComputeCommandEncoder selector encodings before committing to Metal 4.
+    send(void, touch_cb, "beginCommandBufferWithAllocator:", .{touch_alloc});
+    const probe_enc = send(id, touch_cb, "computeCommandEncoder", .{}) orelse {
+        send(void, touch_cb, "endCommandBuffer", .{});
+        return null;
+    };
+    const enc_ok = blk: {
+        const enc_methods = .{
+            .{ "setComputePipelineState:", "v@:@" },
+            .{ "setArgumentTable:", "v@:@" },
+            .{ "dispatchThreads:threadsPerThreadgroup:", "v@:{?=QQQ}{?=QQQ}" },
+            .{ "dispatchThreadgroups:threadsPerThreadgroup:", "v@:{?=QQQ}{?=QQQ}" },
+            .{ "barrierAfterQueueStages:beforeStages:visibilityOptions:", "v@:QQQ" },
+            .{ "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:", "v@:QQQ" },
+            .{ "waitForFence:beforeEncoderStages:", "v@:@Q" },
+            .{ "updateFence:afterEncoderStages:", "v@:@Q" },
+            .{ "endEncoding", "v@:" },
+        };
+        inline for (enc_methods) |m| {
+            if (!verifyObjcMethod(probe_enc, sel(m[0]), m[1], false)) break :blk false;
+        }
+        const fill_ok = verifyObjcMethod(probe_enc, sel("fillBuffer:range:value:"), "v@:@{_NSRange=QQ}C", false) or
+            verifyObjcMethod(probe_enc, sel("fillBuffer:range:value:"), "v@:@{?=QQ}C", false);
+        break :blk fill_ok;
+    };
+    send(void, probe_enc, "endEncoding", .{});
+    send(void, touch_cb, "endCommandBuffer", .{});
+    send(void, touch_alloc, "reset", .{});
+    if (!enc_ok) return null;
+
+    const m4 = std.heap.c_allocator.create(M4State) catch return null;
+    m4.* = .{
+        .dev_raw = raw,
+        .queue = q4,
+        .done_event = .{ .raw = done_ev_raw },
+        .touch_alloc = touch_alloc,
+        .touch_cb = touch_cb,
+    };
+    return m4;
+}
+
 pub const Device = struct {
     raw: id,
     queue: id,
+    has_unretained: bool = false,
+    m4: ?*M4State = null,
+
+    pub fn metal4Active(dev: *const Device) bool {
+        return dev.m4 != null;
+    }
 
     fn checkAbi(raw: id) Error!void {
         const dev_methods = .{
@@ -413,11 +970,26 @@ pub const Device = struct {
         }
     }
 
+    fn newM3CommandBuffer(dev: *const Device) id {
+        if (dev.has_unretained) return send(id, dev.queue, "commandBufferWithUnretainedReferences", .{});
+        return send(id, dev.queue, "commandBuffer", .{});
+    }
+
     fn open() Error!Device {
         const raw = rawDevice() orelse return error.MetalUnavailable;
         try checkAbi(raw);
-        const queue = send(id, raw, "newCommandQueueWithMaxCommandBufferCount:", .{@as(usize, 256)}) orelse return error.MetalUnavailable;
-        const dev: Device = .{ .raw = raw, .queue = queue };
+        const m4_env = parseMetal4Env(std.c.getenv("SUSHI_METAL4"));
+        const m4: ?*M4State = if (m4_env != .force_off) probeMetal4(raw) else null;
+        errdefer if (m4) |s| s.deinit();
+        const queue: id = if (m4 == null)
+            (send(id, raw, "newCommandQueueWithMaxCommandBufferCount:", .{@as(usize, 256)}) orelse return error.MetalUnavailable)
+        else
+            null;
+        const has_unretained = if (queue != null)
+            verifyObjcMethod(queue, sel("commandBufferWithUnretainedReferences"), "@@:", false)
+        else
+            false;
+        const dev: Device = .{ .raw = raw, .queue = queue, .has_unretained = has_unretained, .m4 = m4 };
         // Every buffer of ours is in a set: a command buffer then finds its buffers resident instead of making each
         // one so at commit. The first set is made now, so a refusal is the open's.
         set_cap = @max(send(usize, raw, "recommendedMaxWorkingSetSize", .{}) / 100 * set_percent, set_floor);
@@ -538,7 +1110,8 @@ pub const Device = struct {
             noteError(null, "Metal refused a buffer");
             return error.MetalBuffer;
         };
-        return .{ .raw = raw, .set = dev.keepResident(raw, .pool) };
+        const gpu_addr: u64 = if (dev.m4 != null) send(u64, raw, "gpuAddress", .{}) else 0;
+        return .{ .raw = raw, .gpu_addr = gpu_addr, .set = dev.keepResident(raw, .pool) };
     }
 
     /// A zeroed buffer of `len` bytes for the plan's arena, in residency sets of its own.
@@ -547,7 +1120,8 @@ pub const Device = struct {
             noteError(null, "Metal refused the arena's buffer");
             return error.MetalBuffer;
         };
-        return .{ .raw = raw, .set = dev.keepResident(raw, .arena) };
+        const gpu_addr: u64 = if (dev.m4 != null) send(u64, raw, "gpuAddress", .{}) else 0;
+        return .{ .raw = raw, .gpu_addr = gpu_addr, .set = dev.keepResident(raw, .arena) };
     }
 
     /// A buffer over `len` bytes at the page-aligned `ptr`, which the caller keeps mapped until the buffer is released
@@ -557,7 +1131,8 @@ pub const Device = struct {
             noteError(null, "Metal refused a buffer over mapped memory");
             return error.MetalBuffer;
         };
-        return .{ .raw = raw, .set = dev.keepResident(raw, .mapped) };
+        const gpu_addr: u64 = if (dev.m4 != null) send(u64, raw, "gpuAddress", .{}) else 0;
+        return .{ .raw = raw, .gpu_addr = gpu_addr, .set = dev.keepResident(raw, .mapped) };
     }
 
     /// A pass that writes four bytes of scratch, so the driver sees our queue in use: a queue left idle loses the
@@ -577,7 +1152,32 @@ pub const Device = struct {
         defer objc_autoreleasePoolPop(pool);
         if (touch_scratch == null) touch_scratch = dev.alloc(4) catch return;
         const Range = extern struct { location: usize, length: usize };
-        const cmd = send(id, dev.queue, "commandBuffer", .{});
+        if (dev.m4) |m4| {
+            _ = std.c.pthread_mutex_lock(&m4.touch_mu);
+            defer _ = std.c.pthread_mutex_unlock(&m4.touch_mu);
+            if (m4.touch_ev_val > 0 and m4.done_event.signaledValue() < m4.touch_ev_val) {
+                _ = m4.done_event.waitUntilSignaledValue(m4.touch_ev_val, m4_wait_timeout_ms);
+            }
+            send(void, m4.touch_alloc, "reset", .{});
+            send(void, m4.touch_cb, "beginCommandBufferWithAllocator:", .{m4.touch_alloc});
+            const enc = send(id, m4.touch_cb, "computeCommandEncoder", .{});
+            send(void, enc, "fillBuffer:range:value:", .{ touch_scratch.?.raw, Range{ .location = 0, .length = 4 }, @as(u8, 0) });
+            send(void, enc, "endEncoding", .{});
+            send(void, m4.touch_cb, "endCommandBuffer", .{});
+            commitSets();
+            _ = std.c.pthread_mutex_lock(&m4.commit_mu);
+            var raw_cb: id = m4.touch_cb;
+            send(void, m4.queue, "commit:count:", .{ @as(*const id, &raw_cb), @as(usize, 1) });
+            m4.ev_val += 1;
+            const ev = m4.ev_val;
+            send(void, m4.queue, "signalEvent:value:", .{ m4.done_event.raw, ev });
+            m4.touch_ev_val = ev;
+            _ = std.c.pthread_mutex_unlock(&m4.commit_mu);
+            if (wait) _ = m4.done_event.waitUntilSignaledValue(ev, m4_wait_timeout_ms);
+            _ = @atomicRmw(u64, &touches, .Add, 1, .release);
+            return;
+        }
+        const cmd = dev.newM3CommandBuffer();
         const blit = send(id, cmd, "blitCommandEncoder", .{});
         send(void, blit, "fillBuffer:range:value:", .{ touch_scratch.?.raw, Range{ .location = 0, .length = 4 }, @as(u8, 0) });
         send(void, blit, "endEncoding", .{});
@@ -608,7 +1208,14 @@ pub const Device = struct {
     /// A command buffer with one compute encoder whose dispatches run in the order they are encoded.
     pub fn begin(dev: *const Device) Pass {
         const pool = objc_autoreleasePoolPush();
-        const cmd = send(id, dev.queue, "commandBuffer", .{});
+        if (dev.m4) |m4| {
+            const slot = m4.acquireSlot();
+            slot.serial = true;
+            const enc = send(id, slot.cmd, "computeCommandEncoder", .{});
+            send(void, enc, "setArgumentTable:", .{slot.arg_table});
+            return .{ .pool = pool, .cmd = slot.cmd, .encoder = enc, .m4 = slot };
+        }
+        const cmd = dev.newM3CommandBuffer();
         return .{ .pool = pool, .cmd = cmd, .encoder = send(id, cmd, "computeCommandEncoder", .{}) };
     }
 
@@ -616,8 +1223,12 @@ pub const Device = struct {
     /// encodes them by level. The encoder is opened lazily in `replay` so `waitSharedEvent` can be encoded beforehand.
     pub fn beginConcurrent(dev: *const Device, rec: *Recorder) Pass {
         const pool = objc_autoreleasePoolPush();
-        const cmd = send(id, dev.queue, "commandBuffer", .{});
         rec.clear();
+        if (dev.m4) |m4| {
+            const slot = m4.acquireSlot();
+            return .{ .pool = pool, .cmd = slot.cmd, .encoder = null, .rec = rec, .m4 = slot };
+        }
+        const cmd = dev.newM3CommandBuffer();
         return .{ .pool = pool, .cmd = cmd, .encoder = null, .rec = rec };
     }
 };
@@ -695,8 +1306,23 @@ pub const Pipeline = struct {
 
 pub const Buffer = struct {
     raw: id,
+    /// Cached `MTLBuffer.gpuAddress` (0 when Metal 4 is inactive or buffer is null).
+    gpu_addr: u64 = 0,
     /// The residency set it is in; none for a buffer someone else made (an MLX array's).
     set: u8 = no_set,
+
+    /// Wraps an externally-owned `MTLBuffer` (e.g. an MLX array's buffer) with `set = no_set`, caching
+    /// its `gpuAddress` when Metal 4 is active so `Recorder.replay` makes zero `gpuAddress` ObjC calls.
+    pub fn fromExternal(raw: id) Buffer {
+        const addr: u64 = if (raw != null and isMetal4Active()) send(u64, raw, "gpuAddress", .{}) else 0;
+        return .{ .raw = raw, .gpu_addr = addr, .set = no_set };
+    }
+
+    pub inline fn gpuAddress(b: Buffer) u64 {
+        if (b.gpu_addr != 0) return b.gpu_addr;
+        if (b.raw) |raw| return send(u64, raw, "gpuAddress", .{});
+        return 0;
+    }
 
     pub fn bytes(b: Buffer) []u8 {
         return send([*]u8, b.raw, "contents", .{})[0..send(usize, b.raw, "length", .{})];
@@ -740,7 +1366,7 @@ pub const max_buffer_slots: usize = 31;
 /// encodes them level by level with one barrier between levels.
 pub const Recorder = struct {
     pub const slots = max_buffer_slots;
-    const Bind = struct { index: u8, raw: id, offset: usize };
+    const Bind = struct { index: u8, set: u8 = no_set, raw: id, gpu_addr: u64 = 0, offset: usize };
     const Bytes = struct { index: u8, at: u32, len: u32 };
     const Cmd = struct { pipe: id, binds: [2]u32, bytes: [2]u32, grid: Size, group: Size, groups: bool, level: u32 };
 
@@ -759,9 +1385,13 @@ pub const Recorder = struct {
     counts: std.ArrayList(u32) = .empty,
 
     pub fn trySetBuffer(r: *Recorder, raw: id, offset: usize, index: usize) error{SlotOutOfRange}!void {
+        return r.trySetBoundBuffer(.{ .raw = raw }, offset, index);
+    }
+
+    pub fn trySetBoundBuffer(r: *Recorder, b: Buffer, offset: usize, index: usize) error{SlotOutOfRange}!void {
         if (index >= slots) return error.SlotOutOfRange;
         const bit: u5 = @intCast(index);
-        r.buf[index] = .{ .index = @intCast(index), .raw = raw, .offset = offset };
+        r.buf[index] = .{ .index = @intCast(index), .set = b.set, .raw = b.raw, .gpu_addr = b.gpu_addr, .offset = offset };
         r.buf_set |= @as(u32, 1) << bit;
         r.bytes_set &= ~(@as(u32, 1) << bit);
     }
@@ -776,8 +1406,8 @@ pub const Recorder = struct {
         r.buf_set &= ~(@as(u32, 1) << bit);
     }
 
-    fn setBuffer(r: *Recorder, raw: id, offset: usize, index: usize) void {
-        r.trySetBuffer(raw, offset, index) catch @panic("metal: buffer slot index out of range");
+    fn setBoundBuffer(r: *Recorder, b: Buffer, offset: usize, index: usize) void {
+        r.trySetBoundBuffer(b, offset, index) catch @panic("metal: buffer slot index out of range");
     }
 
     fn setBytes(r: *Recorder, data: []const u8, index: usize) void {
@@ -829,6 +1459,7 @@ pub const Recorder = struct {
             r.order.items[r.counts.items[c.level]] = @intCast(i);
             r.counts.items[c.level] += 1;
         }
+        if (p.m4) |slot| return r.replayMetal4(p.encoder, slot);
         var barriers: u64 = 0;
         var pipe: id = null;
         var level: ?u32 = null;
@@ -873,6 +1504,62 @@ pub const Recorder = struct {
         r.clear();
         return barriers;
     }
+
+    fn replayMetal4(r: *Recorder, enc: id, slot: *M4Slot) u64 {
+        var total_bytes: usize = 0;
+        for (r.byte_recs.items) |y| total_bytes += alignParamLen(y.len);
+        if (total_bytes > 0) slot.ensureParamRoom(total_bytes);
+
+        const arg_table = slot.arg_table;
+        var barriers: u64 = 0;
+        var level: ?u32 = null;
+        for (r.order.items) |i| {
+            const c = &r.cmds.items[i];
+            if (level) |l| if (l != c.level) {
+                send(void, enc, "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:", .{
+                    mtl_stage_dispatch,
+                    mtl_stage_dispatch,
+                    mtl4_visibility_device,
+                });
+                barriers += 1;
+            };
+            level = c.level;
+            if (c.pipe != slot.cur_pipe) {
+                send(void, enc, "setComputePipelineState:", .{c.pipe});
+                slot.cur_pipe = c.pipe;
+            }
+            for (r.binds.items[c.binds[0]..c.binds[1]]) |b| {
+                const idx: usize = b.index;
+                if (b.set == no_set and b.raw != null) {
+                    @branchHint(.unlikely);
+                    slot.trackExternal(b.raw);
+                }
+                const base_addr: u64 = if (b.gpu_addr != 0)
+                    b.gpu_addr
+                else if (b.raw) |raw|
+                    send(u64, raw, "gpuAddress", .{})
+                else
+                    0;
+                const addr = base_addr + b.offset;
+                if (slot.cur_addr[idx] != addr) {
+                    send(void, arg_table, "setAddress:atIndex:", .{ addr, idx });
+                    slot.cur_addr[idx] = addr;
+                }
+            }
+            for (r.byte_recs.items[c.bytes[0]..c.bytes[1]]) |y| {
+                const idx: usize = y.index;
+                const addr = slot.stageBytesAssumeCapacity(r.arena.items[y.at..][0..y.len]);
+                send(void, arg_table, "setAddress:atIndex:", .{ addr, idx });
+                slot.cur_addr[idx] = addr;
+            }
+            if (c.groups)
+                send(void, enc, "dispatchThreadgroups:threadsPerThreadgroup:", .{ c.grid, c.group })
+            else
+                send(void, enc, "dispatchThreads:threadsPerThreadgroup:", .{ c.grid, c.group });
+        }
+        r.clear();
+        return barriers;
+    }
 };
 
 pub const Pass = struct {
@@ -881,6 +1568,8 @@ pub const Pass = struct {
     encoder: id,
     /// Set on a concurrent pass: its dispatches are held until `replay`.
     rec: ?*Recorder = null,
+    /// Set on a Metal 4 pass; null on Metal 3 or dry recording passes.
+    m4: ?*M4Slot = null,
 
     pub fn pipeline(p: Pass, state: Pipeline) void {
         bound_pipeline = state.raw;
@@ -888,12 +1577,28 @@ pub const Pass = struct {
             r.pipe = state.raw;
             return;
         }
+        if (p.m4) |slot| {
+            if (slot.cur_pipe != state.raw) {
+                send(void, p.encoder, "setComputePipelineState:", .{state.raw});
+                slot.cur_pipe = state.raw;
+            }
+            return;
+        }
         send(void, p.encoder, "setComputePipelineState:", .{state.raw});
     }
 
     pub fn buffer(p: Pass, b: Buffer, offset: usize, index: usize) void {
         if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
-        if (p.rec) |r| return r.setBuffer(b.raw, offset, index);
+        if (p.rec) |r| return r.setBoundBuffer(b, offset, index);
+        if (p.m4) |slot| {
+            if (b.set == no_set and b.raw != null) slot.trackExternal(b.raw);
+            const addr = b.gpuAddress() + offset;
+            if (slot.cur_addr[index] != addr) {
+                send(void, slot.arg_table, "setAddress:atIndex:", .{ addr, index });
+                slot.cur_addr[index] = addr;
+            }
+            return;
+        }
         send(void, p.encoder, "setBuffer:offset:atIndex:", .{ b.raw, offset, index });
     }
 
@@ -902,6 +1607,12 @@ pub const Pass = struct {
         if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
         const v = value;
         if (p.rec) |r| return r.setBytes(std.mem.asBytes(&v), index);
+        if (p.m4) |slot| {
+            const addr = slot.stageBytes(std.mem.asBytes(&v));
+            send(void, slot.arg_table, "setAddress:atIndex:", .{ addr, index });
+            slot.cur_addr[index] = addr;
+            return;
+        }
         send(void, p.encoder, "setBytes:length:atIndex:", .{ @as(*const anyopaque, &v), @as(usize, @sizeOf(@TypeOf(v))), index });
     }
 
@@ -909,17 +1620,40 @@ pub const Pass = struct {
     pub fn bytes(p: Pass, data: []const u8, index: usize) void {
         if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
         if (p.rec) |r| return r.setBytes(data, index);
+        if (p.m4) |slot| {
+            const addr = slot.stageBytes(data);
+            send(void, slot.arg_table, "setAddress:atIndex:", .{ addr, index });
+            slot.cur_addr[index] = addr;
+            return;
+        }
         send(void, p.encoder, "setBytes:length:atIndex:", .{ @as(*const anyopaque, data.ptr), data.len, index });
     }
 
     pub fn dispatch(p: Pass, grid: Size, group: Size) void {
         if (p.rec) |r| return r.record(grid, group, false);
+        if (p.m4) |slot| {
+            if (slot.serial) {
+                if (slot.serial_dispatched) {
+                    send(void, p.encoder, "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:", .{
+                        mtl_stage_dispatch,
+                        mtl_stage_dispatch,
+                        mtl4_visibility_device,
+                    });
+                }
+                slot.serial_dispatched = true;
+            }
+        }
         send(void, p.encoder, "dispatchThreads:threadsPerThreadgroup:", .{ grid, group });
     }
 
     /// Opens the compute encoder if it was deferred (e.g. `beginConcurrent`).
     pub fn ensureEncoder(p: *Pass) void {
         if (p.encoder == null) {
+            if (p.m4) |slot| {
+                p.encoder = send(id, p.cmd, "computeCommandEncoder", .{});
+                send(void, p.encoder, "setArgumentTable:", .{slot.arg_table});
+                return;
+            }
             p.encoder = if (p.rec != null)
                 send(id, p.cmd, "computeCommandEncoderWithDispatchType:", .{@as(usize, 1)})
             else
@@ -930,21 +1664,54 @@ pub const Pass = struct {
     /// Encodes a command-buffer wait for `ev >= val`; must be called before an encoder is opened (`p.encoder == null`).
     pub fn waitSharedEvent(p: *const Pass, ev: SharedEvent, val: u64) void {
         std.debug.assert(p.encoder == null);
+        if (p.m4) |slot| {
+            if (slot.wait_event_n >= slot.wait_events.len) @panic("metal: too many shared event waits on one Metal 4 pass");
+            slot.wait_events[slot.wait_event_n] = .{ .ev = ev, .val = val };
+            slot.wait_event_n += 1;
+            return;
+        }
         send(void, p.cmd, "encodeWaitForEvent:value:", .{ ev.raw, val });
     }
 
     /// The pass does not start before the pass that updates `fence` has run.
     pub fn waitFence(p: Pass, fence: Fence) void {
+        if (p.m4) |slot| {
+            if (fence.raw) |raw| {
+                send(void, p.encoder, "waitForFence:beforeEncoderStages:", .{ raw, mtl_stage_dispatch });
+            } else if (!slot.queue_barrier_done) {
+                slot.queue_barrier_done = true;
+                send(void, p.encoder, "barrierAfterQueueStages:beforeStages:visibilityOptions:", .{
+                    mtl_stage_dispatch,
+                    mtl_stage_dispatch,
+                    mtl4_visibility_device,
+                });
+            }
+            return;
+        }
         send(void, p.encoder, "waitForFence:", .{fence.raw});
     }
 
     /// Inserts a device-buffer memory barrier inside the open compute encoder.
     pub fn memoryBarrier(p: Pass) void {
+        if (p.m4 != null) {
+            send(void, p.encoder, "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:", .{
+                mtl_stage_dispatch,
+                mtl_stage_dispatch,
+                mtl4_visibility_device,
+            });
+            return;
+        }
         send(void, p.encoder, "memoryBarrierWithScope:", .{@as(usize, 1)});
     }
 
     /// `fence` is reached when this pass has run.
     pub fn updateFence(p: Pass, fence: Fence) void {
+        if (p.m4 != null) {
+            if (fence.raw) |raw| {
+                send(void, p.encoder, "updateFence:afterEncoderStages:", .{ raw, mtl_stage_dispatch });
+            }
+            return;
+        }
         send(void, p.encoder, "updateFence:", .{fence.raw});
     }
 
@@ -958,6 +1725,18 @@ pub const Pass = struct {
     /// `grid` counts threadgroups, not threads.
     pub fn dispatchGroups(p: Pass, grid: Size, group: Size) void {
         if (p.rec) |r| return r.record(grid, group, true);
+        if (p.m4) |slot| {
+            if (slot.serial) {
+                if (slot.serial_dispatched) {
+                    send(void, p.encoder, "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:", .{
+                        mtl_stage_dispatch,
+                        mtl_stage_dispatch,
+                        mtl4_visibility_device,
+                    });
+                }
+                slot.serial_dispatched = true;
+            }
+        }
         send(void, p.encoder, "dispatchThreadgroups:threadsPerThreadgroup:", .{ grid, group });
     }
 
@@ -965,17 +1744,73 @@ pub const Pass = struct {
     pub fn discard(p: Pass) void {
         if (p.rec) |r| r.clear();
         if (p.encoder) |enc| send(void, enc, "endEncoding", .{});
+        if (p.m4) |slot| {
+            send(void, slot.cmd, "endCommandBuffer", .{});
+            slot.state.recycleSlot(slot);
+        }
         objc_autoreleasePoolPop(p.pool);
     }
 
     /// Hands the command buffer to the GPU. Every buffer it binds lives until the pass has run (`Committed.wait`,
     /// `waitDone`).
     pub fn commit(p: Pass) Committed {
-        return p.commitSignal(null);
+        return p.commitSignalWithTiming(null, false);
+    }
+
+    /// Hands the command buffer to the GPU; on Metal 4, attaches a fresh per-commit `MTL4CommitOptions`
+    /// feedback handler only when `want_timing` is true (never on the hot non-profiling path).
+    pub fn commitWithTiming(p: Pass, want_timing: bool) Committed {
+        return p.commitSignalWithTiming(null, want_timing);
     }
 
     /// Hands the command buffer to the GPU, optionally signaling `sig` after encoding ends.
     pub fn commitSignal(p: Pass, sig: ?EventPoint) Committed {
+        return p.commitSignalWithTiming(sig, false);
+    }
+
+    /// Hands the command buffer to the GPU, optionally signaling `sig` and/or requesting GPU timing feedback.
+    pub fn commitSignalWithTiming(p: Pass, sig: ?EventPoint, want_timing: bool) Committed {
+        if (p.m4) |slot| {
+            if (p.encoder) |enc| send(void, enc, "endEncoding", .{});
+            slot.attachExternalResidency();
+            send(void, slot.cmd, "endCommandBuffer", .{});
+            commitSets();
+
+            const m4 = slot.state;
+            _ = std.c.pthread_mutex_lock(&m4.commit_mu);
+            for (slot.wait_events[0..slot.wait_event_n]) |we| {
+                send(void, m4.queue, "waitForEvent:value:", .{ we.ev.raw, we.val });
+            }
+            var raw_cb: id = slot.cmd;
+            // CRITICAL: Always commit each CB individually (count=1) to preserve host-GPU overlap,
+            // and never reuse an MTL4CommitOptions across commits (macOS 27.2 drops feedback on commit #2+).
+            if (want_timing) {
+                const box = std.heap.c_allocator.create(FeedbackBox) catch @panic("metal: out of memory allocating Metal 4 feedback box");
+                box.* = .{};
+                const co = send(id, send(id, objc_getClass("MTL4CommitOptions"), "alloc", .{}), "init", .{});
+                var blk: FeedbackBlock = .{
+                    .isa = @ptrCast(&_NSConcreteStackBlock),
+                    .flags = block_has_copy_dispose | block_has_signature,
+                    .invoke = &feedbackBlockInvoke,
+                    .descriptor = &feedback_block_descriptor,
+                    .box = box,
+                };
+                send(void, co, "addFeedbackHandler:", .{@as(id, @ptrCast(&blk))});
+                slot.fb = box;
+                send(void, m4.queue, "commit:count:options:", .{ @as(*const id, &raw_cb), @as(usize, 1), co });
+                send(void, co, "release", .{});
+            } else {
+                send(void, m4.queue, "commit:count:", .{ @as(*const id, &raw_cb), @as(usize, 1) });
+            }
+            if (sig) |s| send(void, m4.queue, "signalEvent:value:", .{ s.ev.raw, s.val });
+            m4.ev_val += 1;
+            slot.ev_val = m4.ev_val;
+            send(void, m4.queue, "signalEvent:value:", .{ m4.done_event.raw, slot.ev_val });
+            _ = std.c.pthread_mutex_unlock(&m4.commit_mu);
+
+            objc_autoreleasePoolPop(p.pool);
+            return .{ .cmd = slot.cmd, .m4 = slot };
+        }
         if (p.encoder) |enc| send(void, enc, "endEncoding", .{});
         if (sig) |s| send(void, p.cmd, "encodeSignalEvent:value:", .{ s.ev.raw, s.val });
         commitSets();
@@ -988,9 +1823,30 @@ pub const Pass = struct {
 
 pub const Committed = struct {
     cmd: id,
+    m4: ?*M4Slot = null,
+
+    /// Whether this committed pass can report hardware GPU start/end timestamps (`gpuSpan`).
+    /// Always true on Metal 3; true on Metal 4 only when committed with `want_timing = true`.
+    pub fn hasTiming(c: Committed) bool {
+        if (c.m4) |slot| return slot.fb != null;
+        return true;
+    }
 
     /// Whether the command buffer failed; Metal's text is then in `lastError`.
     pub fn failed(c: Committed) bool {
+        if (c.m4) |slot| {
+            if (slot.timed_out) {
+                noteError(null, "the Metal 4 command buffer timed out");
+                return true;
+            }
+            if (slot.fb) |box| {
+                if (box.ready.load(.acquire) and box.had_error) {
+                    noteError(null, box.errSlice());
+                    return true;
+                }
+            }
+            return false;
+        }
         const errored = 5;
         if (send(usize, c.cmd, "status", .{}) != errored) return false;
         noteError(send(id, c.cmd, "error", .{}), "the command buffer failed");
@@ -999,27 +1855,57 @@ pub const Committed = struct {
 
     /// Whether the command buffer has run, or failed.
     pub fn ended(c: Committed) bool {
+        if (c.m4) |slot| {
+            return slot.state.done_event.signaledValue() >= slot.ev_val;
+        }
         const completed = 4;
         return send(usize, c.cmd, "status", .{}) >= completed;
     }
 
     /// Blocks until the command buffer has run, or failed; the caller still holds it.
     pub fn waitDone(c: Committed) void {
+        if (c.m4) |slot| {
+            if (slot.state.done_event.signaledValue() < slot.ev_val) {
+                if (!slot.state.done_event.waitUntilSignaledValue(slot.ev_val, m4_wait_timeout_ms)) {
+                    slot.timed_out = true;
+                }
+            }
+            return;
+        }
         send(void, c.cmd, "waitUntilCompleted", .{});
     }
 
     pub fn release(c: Committed) void {
+        if (c.m4) |slot| {
+            if (!slot.timed_out and slot.state.done_event.signaledValue() < slot.ev_val) {
+                c.waitDone();
+            }
+            slot.state.recycleSlot(slot);
+            return;
+        }
         send(void, c.cmd, "release", .{});
     }
 
     /// When the GPU began and ended the command buffer, seconds on Metal's clock; zeros until it has completed.
     pub fn gpuSpan(c: Committed) [2]f64 {
+        if (c.m4) |slot| {
+            if (slot.fb) |box| {
+                if (box.ready.load(.acquire)) return .{ box.start_s, box.end_s };
+            }
+            return .{ 0, 0 };
+        }
         return .{ send(f64, c.cmd, "GPUStartTime", .{}), send(f64, c.cmd, "GPUEndTime", .{}) };
     }
 
     /// Blocks until the GPU has run the command buffer; its failure is this call's error, with Metal's text in
     /// `lastError`.
     pub fn wait(c: Committed) Error!void {
+        if (c.m4 != null) {
+            defer c.release();
+            c.waitDone();
+            if (c.failed()) return error.MetalCommand;
+            return;
+        }
         defer send(void, c.cmd, "release", .{});
         send(void, c.cmd, "waitUntilCompleted", .{});
         const completed = 4;
@@ -1044,7 +1930,7 @@ fn loadTestScale(dev: *const Device) !Pipeline {
         lib,
         test_scale_fn,
         &.{ .{ .index = spec.fc_bool_base, .value = false }, .{ .index = spec.fc_bool_base + 1, .value = true } },
-        &.{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinSameOp.multiply) }},
+        &.{.{ .index = spec.fc_op, .value = @backingInt(spec.BinSameOp.multiply) }},
     );
 }
 
@@ -1428,4 +2314,125 @@ test "noteError unwraps NSUnderlyingError chains with [domain:code] and non-dupl
 
     noteError(null, "plain fallback");
     try t.expectEqualStrings("plain fallback", lastError());
+}
+
+test "Metal 4 env parser and struct-preserving canonicalEncodingMatches" {
+    const t = std.testing;
+    try t.expectEqual(Metal4Env.auto, parseMetal4Env(null));
+    try t.expectEqual(Metal4Env.auto, parseMetal4Env(""));
+    try t.expectEqual(Metal4Env.auto, parseMetal4Env("auto"));
+    try t.expectEqual(Metal4Env.auto, parseMetal4Env("AUTO"));
+    try t.expectEqual(Metal4Env.force_off, parseMetal4Env("0"));
+    try t.expectEqual(Metal4Env.force_off, parseMetal4Env("off"));
+    try t.expectEqual(Metal4Env.force_off, parseMetal4Env("FALSE"));
+    try t.expectEqual(Metal4Env.force_off, parseMetal4Env("no"));
+    try t.expectEqual(Metal4Env.force_on, parseMetal4Env("1"));
+    try t.expectEqual(Metal4Env.force_on, parseMetal4Env("on"));
+    try t.expectEqual(Metal4Env.force_on, parseMetal4Env("TRUE"));
+    try t.expectEqual(Metal4Env.force_on, parseMetal4Env("yes"));
+    try t.expectEqual(Metal4Env.auto, parseMetal4Env("invalid"));
+
+    // Qualifiers/digits outside structs are stripped; struct tag letters inside {...} (like _NSRange) are preserved.
+    try t.expect(canonicalEncodingMatches("v44@0:8@16{_NSRange=QQ}24C40", "v@:@{_NSRange=QQ}C"));
+    try t.expect(canonicalEncodingMatches("v64@0:8{?=QQQ}16{?=QQQ}40", "v@:{?=QQQ}{?=QQQ}"));
+    try t.expect(canonicalEncodingMatches("v32@0:8r^@16Q24", "v@:^@Q"));
+    try t.expect(canonicalEncodingMatches("v40@0:8r^@16Q24@32", "v@:^@Q@"));
+}
+
+test "Metal backend honors SUSHI_METAL4, runs multi-commit timing feedback without commit #2 hang, and grows staging buffers" {
+    const t = std.testing;
+    const dev = device() catch return error.SkipZigTest;
+    const env_mode = parseMetal4Env(std.c.getenv("SUSHI_METAL4"));
+    const hw_metal4 = verifyObjcMethod(dev.raw, sel("supportsFamily:"), "B@:q", false) and
+        send(u8, dev.raw, "supportsFamily:", .{mtl_gpu_family_metal4}) != 0;
+
+    if (env_mode == .force_off) {
+        try t.expect(!dev.metal4Active());
+        try t.expect(dev.has_unretained);
+    } else if (hw_metal4) {
+        try t.expect(dev.metal4Active());
+    }
+
+    // Isolated probe + teardown test (even when singleton runs under SUSHI_METAL4=0).
+    if (hw_metal4) {
+        const isolated = probeMetal4(dev.raw) orelse return error.MetalUnavailable;
+        isolated.deinit();
+    }
+
+    // Exercise touchSync on the active backend (Metal 3 unretained blit or Metal 4 compute fillBuffer).
+    const before_touches = touchesCount();
+    dev.touchSync();
+    try t.expectEqual(before_touches + 1, touchesCount());
+
+    const state = try loadTestScale(dev);
+    defer state.release();
+
+    const n = 256;
+    const a = try dev.alloc(n * 4);
+    defer a.release();
+    const b = try dev.alloc(n * 4);
+    defer b.release();
+    const as: []f32 = @alignCast(std.mem.bytesAsSlice(f32, a.bytes()[0 .. n * 4]));
+    for (as, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+
+    var rec: Recorder = .{};
+    defer {
+        rec.cmds.deinit(std.heap.c_allocator);
+        rec.binds.deinit(std.heap.c_allocator);
+        rec.byte_recs.deinit(std.heap.c_allocator);
+        rec.arena.deinit(std.heap.c_allocator);
+        rec.order.deinit(std.heap.c_allocator);
+        rec.counts.deinit(std.heap.c_allocator);
+    }
+
+    // Verify 4 consecutive profiled commits all deliver hardware GPU timestamps (proving fresh MTL4CommitOptions
+    // per commit avoids the macOS 27.2 commit #2 feedback drop).
+    for (0..4) |rep| {
+        var p = dev.beginConcurrent(&rec);
+        p.pipeline(state);
+        p.buffer(a, 0, 0);
+        p.constant(@as(f32, @floatFromInt(rep + 2)), 1);
+        p.buffer(b, 0, 2);
+        p.constant(@as(u32, n), 3);
+        rec.next_level = 0;
+        p.dispatch(.{ .x = n / 4 }, .{ .x = 64 });
+        _ = p.replay();
+        const c = p.commitWithTiming(true);
+        try t.expect(c.hasTiming());
+        c.waitDone();
+        try t.expect(!c.failed());
+        var span = c.gpuSpan();
+        const nap: std.c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_us };
+        var tries: usize = 0;
+        while ((span[0] <= 0 or span[1] < span[0]) and tries < 2000) : (tries += 1) {
+            _ = std.c.nanosleep(&nap, null);
+            span = c.gpuSpan();
+        }
+        c.release();
+        try t.expect(span[0] > 0 and span[1] >= span[0]);
+        const bs: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, b.bytes()[0 .. n * 4]));
+        for (bs, 0..) |v, i| try t.expectEqual(@as(f32, @floatFromInt((i + 1) * (rep + 2))), v);
+    }
+
+    // Exercise Metal 4 parameter staging buffer growth past m4_param_init_cap (64 KiB) in a single recorded pass:
+    // 2500 dispatches x 2 constants x 16B aligned = 80 KiB > 64 KiB.
+    {
+        for (as, 0..) |*v, i| v.* = @floatFromInt((i % 13) + 1);
+        var p = dev.beginConcurrent(&rec);
+        p.pipeline(state);
+        const iters: usize = 2500;
+        for (0..iters) |k| {
+            rec.next_level = @intCast(k);
+            p.buffer(a, 0, 0);
+            p.constant(@as(f32, 1.0), 1);
+            p.buffer(b, 0, 2);
+            p.constant(@as(u32, n), 3);
+            p.dispatch(.{ .x = n / 4 }, .{ .x = 64 });
+        }
+        const barriers = p.replay();
+        try t.expectEqual(@as(u64, iters - 1), barriers);
+        try p.commit().wait();
+        const bs: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, b.bytes()[0 .. n * 4]));
+        for (bs, 0..) |v, i| try t.expectEqual(@as(f32, @floatFromInt((i % 13) + 1)), v);
+    }
 }
