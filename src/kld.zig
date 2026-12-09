@@ -28,6 +28,7 @@ const cooler_side = @import("cooler_side.zig");
 const fixture_mod = @import("kld_fixture.zig");
 const cli_error = @import("cli_error.zig");
 const loop_spec = @import("loop_spec.zig");
+const wired_pin = @import("wired_pin.zig");
 const testing = std.testing;
 
 pub const Command = enum { capture, compare };
@@ -64,6 +65,7 @@ pub const Options = struct {
     ssd_prefetch: ?u8 = null,
     pick_tolerance: f32 = 0,
     cache_bias: ?model_settings_mod.ExpertCacheBias = null,
+    wired_mode: ?wired_pin.Mode = null,
     wired_margin_bytes: ?u64 = null,
     /// `--mtp` / `--no-mtp`; null = not given (the head stays off).
     mtp: ?bool = null,
@@ -137,6 +139,7 @@ const ValueFlag = enum {
     ssd_prefetch,
     expert_pick_tolerance,
     expert_cache_bias,
+    wired,
     wired_margin_gib,
     batch_windows,
     imatrix_windows,
@@ -163,6 +166,7 @@ const value_flags = [_]struct { []const u8, ValueFlag }{
     .{ "--ssd-prefetch", .ssd_prefetch },
     .{ "--expert-pick-tolerance", .expert_pick_tolerance },
     .{ "--expert-cache-bias", .expert_cache_bias },
+    .{ "--wired", .wired },
     .{ "--wired-margin-gib", .wired_margin_gib },
     .{ "--batch-windows", .batch_windows },
     .{ "--imatrix-windows", .imatrix_windows },
@@ -247,6 +251,7 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
                 .ssd_prefetch => o.ssd_prefetch = model_mod.parseSsdPrefetch(v) orelse return error.BadFlagValue,
                 .expert_pick_tolerance => o.pick_tolerance = expert_plan.parsePickTolerance(v) catch return error.BadFlagValue,
                 .expert_cache_bias => o.cache_bias = expert_plan.parseCacheBias(v) catch return error.BadFlagValue,
+                .wired => o.wired_mode = wired_pin.parseMode(v) orelse return error.BadFlagValue,
                 .wired_margin_gib => o.wired_margin_bytes = bills_machine.parseWiredMarginGib(v) catch return error.BadFlagValue,
                 .batch_windows => o.batch_windows = std.fmt.parseInt(u32, v, 10) catch return error.BadFlagValue,
                 .imatrix_windows => o.imatrix_windows = std.fmt.parseInt(u32, v, 10) catch return error.BadFlagValue,
@@ -323,6 +328,7 @@ pub const USAGE =
     \\  --no-mtp              do not keep it (the default; the teacher runs without a head)
     \\  --expert-pick-tolerance <n>  compare only, LOSSY: swap a missed streamed expert for a cached one within n (0..0.6)
     \\  --expert-cache-bias <level|n>  compare only, LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B), Hy4-Flash and Step-5: preset (off|low|medium|high|max) or raw penalty (0..2) at decode widths
+    \\  --wired <auto|on|off>   keep loaded model weights, expert slabs, and arenas pinned in wired RAM via mlock on macOS (default: auto)
     \\  --wired-margin-gib <n>  extra headroom under iogpu.wired_limit_mb (default: 0 = auto,
     \\                          integers
 ++ std.fmt.comptimePrint(" {d}..{d})\n", .{ model_settings_mod.wired_margin_gib_min, model_settings_mod.wired_margin_gib_max }) ++
@@ -1493,6 +1499,7 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         log.err("sushi kld: {s}\n", .{why});
         std.process.exit(1);
     }
+    if (opts.wired_mode) |m| wired_pin.setMode(m);
     if (try offline.tryRun(allocator, io, opts, &out)) return;
     if (opts.layer_major) return error.LayerMajorNeedsNativeGlmTeacher;
     expert_plan.pick_tolerance = opts.pick_tolerance;
@@ -1688,6 +1695,12 @@ test "kld: the argument parser reads every flag and refuses an unknown one" {
     try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-pick-tolerance", "0.7" }));
     try testing.expectEqual(@as(?u64, 0), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired-margin-gib", "0" })).wired_margin_bytes);
     try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired-margin-gib", "33" }));
+    try testing.expectEqual(@as(?wired_pin.Mode, null), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f" })).wired_mode);
+    try testing.expectEqual(@as(?wired_pin.Mode, .auto), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired", "auto" })).wired_mode);
+    try testing.expectEqual(@as(?wired_pin.Mode, .on), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired", "on" })).wired_mode);
+    try testing.expectEqual(@as(?wired_pin.Mode, .off), (try parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--wired", "off" })).wired_mode);
+    try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired", "max" }));
+    try testing.expectError(error.MissingFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired" }));
 
     try testing.expectError(error.TeacherMustBeLossless, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-pick-tolerance", "0.3" }));
     const exact_capture = try parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-pick-tolerance", "0" });

@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const log = @import("log.zig");
+const wired_pin = @import("wired_pin.zig");
 const io_util = @import("io_util.zig");
 const metal_minify = @import("metal_minify.zig");
 pub const kernel_keys = @import("mlx_kernel_keys.zig");
@@ -2147,9 +2148,13 @@ pub fn applyWiredPolicy() ?usize {
     }
     const max_rec = maxRecommendedWorkingSet();
     if (max_rec == 0) return null;
-    // A mapping the engine wraps is wired by the engine's sets: MLX's limit gives those bytes up, so the two together
-    // stay under the working set.
-    const limit = max_rec -| @as(usize, @intCast(engine.mappedTotal()));
+    // `--wired off` disables both MLX's wired residency set and POSIX mlock pinning.
+    const limit: usize = if (wired_pin.getMode() == .off)
+        0
+    else
+        // A mapping the engine wraps is wired by the engine's sets: MLX's limit gives those bytes up, so the two together
+        // stay under the working set.
+        max_rec -| @as(usize, @intCast(engine.mappedTotal()));
     var prev: usize = 0;
     _ = mlx_set_wired_limit(&prev, limit);
     return limit;

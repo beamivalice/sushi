@@ -4,6 +4,7 @@ const std = @import("std");
 const mlx = @import("mlx.zig");
 const core = @import("tensor/core.zig");
 const log = @import("log.zig");
+const wired_pin = @import("wired_pin.zig");
 const load_clock = @import("load_clock.zig");
 const expert_quant = @import("expert_quant.zig");
 const expert_io = @import("expert_io.zig");
@@ -905,16 +906,26 @@ pub fn readTensorArray(pool: *expert_io.IoPool, fd: std.c.fd_t, offset: u64, len
     return wrapFilledRegion(region, len, shape, dtype);
 }
 
-pub const MappedRegion = struct { ptr: [*]align(std.heap.page_size_min) u8, len: usize };
+pub const MappedRegion = struct {
+    ptr: [*]align(std.heap.page_size_min) u8,
+    len: usize,
+    pin_state: wired_pin.PinState = .none,
+};
 
 /// Sorted non-overlapping address spans of live owned mappings (`mmap` slabs and dedicated regions).
 /// Kept sorted by `lo` so `ownsPointer` and `unmapRegion` are O(log S) over ~4–64 slabs.
-const Span = struct { lo: usize, hi: usize };
-var span_lock: std.atomic.Value(bool) = .init(false);
+const Span = struct { lo: usize, hi: usize, region: *MappedRegion };
+/// `pthread_mutex_t` (not a busy-wait spinlock) so concurrent `unmapRegion` / `/props` callers sleep
+/// cleanly if `retryUnpinned` is mid-`mlock(2)`, and `retryUnpinned` releases the mutex between regions.
+var span_mu: std.c.pthread_mutex_t = .{};
 var spans: std.ArrayList(Span) = .empty;
 
 fn lockSpans() void {
-    while (span_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+    _ = std.c.pthread_mutex_lock(&span_mu);
+}
+
+fn unlockSpans() void {
+    _ = std.c.pthread_mutex_unlock(&span_mu);
 }
 
 fn spanLowerBound(items: []const Span, addr: usize) usize {
@@ -931,16 +942,44 @@ fn spanLowerBound(items: []const Span, addr: usize) usize {
     return lo;
 }
 
-fn trackRegion(region: *const MappedRegion) !void {
+fn trackRegion(region: *MappedRegion) !void {
     const lo = @intFromPtr(region.ptr);
     const hi = lo + region.len;
     {
         lockSpans();
-        defer span_lock.store(false, .release);
+        defer unlockSpans();
         const idx = spanLowerBound(spans.items, lo);
-        try spans.insert(std.heap.c_allocator, idx, .{ .lo = lo, .hi = hi });
+        try spans.insert(std.heap.c_allocator, idx, .{ .lo = lo, .hi = hi, .region = region });
     }
     _ = model.owned_bytes.fetchAdd(region.len, .monotonic);
+}
+
+/// Retries `mlock` on any live tracked weight region that failed to pin during transient load-time peak.
+/// Unlocks between regions using a monotonic `next_lo` cursor so concurrent `unmapRegion` callbacks
+/// (which free dropped load-time weights and release wire quota) can interleave without starving or UAF.
+pub fn retryUnpinned() void {
+    if (wired_pin.unpinnedBytes() == 0) return;
+    var next_lo: usize = 0;
+    while (true) {
+        lockSpans();
+        const start = spanLowerBound(spans.items, next_lo);
+        var found: ?Span = null;
+        for (spans.items[start..]) |sp| {
+            if (sp.region.pin_state == .failed) {
+                found = sp;
+                break;
+            }
+        }
+        const sp = found orelse {
+            unlockSpans();
+            return;
+        };
+        const advance_hi = sp.hi;
+        _ = wired_pin.retryPin(sp.region.ptr, sp.region.len, &sp.region.pin_state);
+        unlockSpans();
+        if (advance_hi <= next_lo or wired_pin.unpinnedBytes() == 0) return;
+        next_lo = advance_hi;
+    }
 }
 
 /// Does `ptr` lie inside a live owned region? A test helper and the load log's audit.
@@ -952,7 +991,7 @@ pub fn ownedBytesTotal() u64 {
 pub fn ownsPointer(ptr: ?*const anyopaque) bool {
     const at = @intFromPtr(ptr orelse return false);
     lockSpans();
-    defer span_lock.store(false, .release);
+    defer unlockSpans();
     // Upper bound: first span with `lo > at`; candidate containing `at` is immediately before it.
     var lo: usize = 0;
     var hi: usize = spans.items.len;
@@ -971,7 +1010,7 @@ pub fn ownsPointer(ptr: ?*const anyopaque) bool {
 
 pub fn ownedRegionCount() usize {
     lockSpans();
-    defer span_lock.store(false, .release);
+    defer unlockSpans();
     return spans.items.len;
 }
 
@@ -1138,11 +1177,14 @@ pub fn ownedRegion(len: usize) !*MappedRegion {
     const size: usize = @intCast(expert_io.pageRoundUp(clamped));
     const mapped = std.c.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
     if (mapped == std.c.MAP_FAILED) return error.OutOfMemory;
+    const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(mapped));
+    var pin_state = wired_pin.pin(ptr, size);
     const region = std.heap.c_allocator.create(MappedRegion) catch {
+        wired_pin.unpin(ptr, size, &pin_state);
         _ = std.c.munmap(@alignCast(mapped), size);
         return error.OutOfMemory;
     };
-    region.* = .{ .ptr = @ptrCast(@alignCast(mapped)), .len = size };
+    region.* = .{ .ptr = ptr, .len = size, .pin_state = pin_state };
     return region;
 }
 
@@ -1227,8 +1269,9 @@ pub fn ownInPlaceBatch(allocator: std.mem.Allocator, arrays: []const mlx.mlx_arr
     }
 }
 
-/// Releases a region that was never wrapped.
+/// Releases a region that was never wrapped (also called by `unmapRegion` after span removal).
 pub fn destroyRegion(region: *MappedRegion) void {
+    wired_pin.unpin(region.ptr, region.len, &region.pin_state);
     _ = std.c.munmap(region.ptr, region.len);
     std.heap.c_allocator.destroy(region);
 }
@@ -1279,7 +1322,7 @@ pub fn unmapRegion(payload: ?*anyopaque) callconv(.c) void {
     const lo = @intFromPtr(region.ptr);
     {
         lockSpans();
-        defer span_lock.store(false, .release);
+        defer unlockSpans();
         const idx = spanLowerBound(spans.items, lo);
         if (idx < spans.items.len and spans.items[idx].lo == lo) {
             _ = spans.orderedRemove(idx);

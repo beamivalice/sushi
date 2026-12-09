@@ -8,6 +8,7 @@ const arch_config = @import("../arch/config.zig");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const status = @import("../status.zig");
+const expert_io = @import("../expert_io.zig");
 const stream = @import("../expert_stream.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
@@ -590,7 +591,10 @@ fn restore(engine: *stream.Engine, config: *const ModelConfig, headroom: *const 
         count += 1;
     }
     const ms: u64 = @intCast(@divTrunc(t0.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
-    if (count > 0) log.info("[dsv41-borrow] restored {d} layers ({d:.2} GB) in {d} ms before decode\n", .{ count, gb(bytes), ms });
+    if (count > 0) {
+        expert_io.retryUnpinned();
+        log.info("[dsv41-borrow] restored {d} layers ({d:.2} GB) in {d} ms before decode\n", .{ count, gb(bytes), ms });
+    }
     if (left > 0) log.info("[dsv41-borrow] {d} layers stay released until a later forward\n", .{left});
 }
 

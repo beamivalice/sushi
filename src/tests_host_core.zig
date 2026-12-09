@@ -19,6 +19,7 @@ test {
     _ = @import("test_env.zig");
     _ = @import("help.zig");
     _ = @import("flag_value.zig");
+    _ = @import("wired_pin.zig");
     _ = @import("loop_spec.zig");
     _ = @import("loop_bundle.zig");
     _ = @import("cli_error.zig");

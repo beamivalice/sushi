@@ -743,6 +743,12 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     weights_mod.settleLoadLatch(had_error_at_start);
     try bills.refuseLoadChunkBelowMin(params.config);
     try cooler_lifecycle.sealLedger(params.config, xfm_ptr, txn.engine_before);
+    {
+        const wired_t0 = load_clock.now();
+        try weights_mod.settleWiredPin();
+        weights_mod.logWiredPolicy(mlx.applyWiredPolicy());
+        load_clock.wiredDone(wired_t0);
+    }
 
     if (txn.drafter_path_owned.len == 0 and drafter_dir.len > 0 and txn.dflash_ptr != null) {
         txn.drafter_path_owned = try sch.allocator.dupe(u8, drafter_dir);
@@ -879,7 +885,7 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
         req.entry.id,
         @as(f64, @floatFromInt(req.entry.bytes_resident)) / 1_073_741_824.0,
     });
-    weights_mod.logWiredPolicy(mlx.applyWiredPolicy());
+    _ = mlx.applyWiredPolicy();
     finishLoadRequest(sch, req, .ok);
     return true;
 }
@@ -918,6 +924,7 @@ pub fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
     sch.registry.mutex.unlock(sch.io);
     scheduler_mod.publishDiskStats(sch);
 
+    if (left > 0) weights_mod.retryWiredPin();
     if (!(job.own and left == 0)) weights_mod.logWiredPolicy(mlx.applyWiredPolicy());
 
     req.done_mu.lockUncancelable(sch.io);

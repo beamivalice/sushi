@@ -16,6 +16,11 @@ const sampler = @import("../sampler.zig");
 const segment_cache_mod = @import("../text/segment_cache.zig");
 const prompt_tok_cache_mod = @import("../text/prompt_tok_cache.zig");
 const expert_plan = @import("../expert_plan.zig");
+const expert_io = @import("../expert_io.zig");
+const tensor_core = @import("../tensor/core.zig");
+const bills_machine = @import("../billing/machine.zig");
+const status = @import("../status.zig");
+const wired_pin = @import("../wired_pin.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const load_clock = @import("../load_clock.zig");
 const log = @import("../log.zig");
@@ -89,12 +94,105 @@ pub fn settleLoadLatch(had_error: bool) void {
     log.warn("[load] MLX raised an error nothing handled during the load; cleared so the first request does not fail on it: {s}\n", .{msg});
 }
 
+fn formatWireRaiseCmd(buf: []u8, total_needed: u64) []const u8 {
+    const mb = bills_machine.wiredLimitMbThatFits(
+        total_needed +| bills_machine.USER_WIRE_MARGIN_BYTES,
+        0,
+        status.getTotalMemBytes(),
+    ) orelse return "";
+    return bills_machine.wireLimitsCommand(buf, mb);
+}
+
+/// Rounds non-zero byte counts up to at least 1 MiB so sub-1 MiB shortfalls never log `"0 MB"`.
+pub fn bytesToMbCeil(bytes: u64) u64 {
+    return if (bytes == 0) 0 else (bytes +| ((1 << 20) - 1)) >> 20;
+}
+
+/// Retries `mlock` on any live weight regions, expert slabs, or static arenas whose initial pin failed
+/// (called at load settlement and when another co-resident model unloads and frees wire quota).
+pub fn retryWiredPin() void {
+    model_weights.retryUnpinned();
+    expert_io.retryUnpinned();
+    tensor_core.retryUnpinnedArenas();
+}
+
+/// Emits the `--wired auto` degradation warning when any live resident memory remains unpinned.
+fn warnUnpinnedIfAuto(snap: wired_pin.Snapshot) void {
+    if (snap.unpinned_bytes == 0 or snap.mode != .auto) return;
+    var cmd_buf: [192]u8 = undefined;
+    const cmd = formatWireRaiseCmd(&cmd_buf, snap.pinned_bytes +| snap.unpinned_bytes);
+    if (cmd.len > 0) {
+        log.warn("[wired] {d} MB left unwired (errno={d}, {s}; check vm.user_wire_limit/vm.global_user_wire_limit); idle pages may be compressed by macOS. Raise with: {s}\n", .{
+            bytesToMbCeil(snap.unpinned_bytes),
+            snap.last_errno,
+            wired_pin.errnoLabel(snap.last_errno),
+            cmd,
+        });
+    } else {
+        log.warn("[wired] {d} MB left unwired (errno={d}, {s}; check vm.user_wire_limit/vm.global_user_wire_limit); idle pages may be compressed by macOS\n", .{
+            bytesToMbCeil(snap.unpinned_bytes),
+            snap.last_errno,
+            wired_pin.errnoLabel(snap.last_errno),
+        });
+    }
+}
+
+/// Retries pinning any live weight regions, expert slabs, or static arenas whose initial `mlock`
+/// failed during transient load-time peak, then enforces strict `--wired on` if any model memory
+/// stays unpinned.
+pub fn settleWiredPin() error{WiredPinFailed}!void {
+    retryWiredPin();
+    const snap = wired_pin.snapshot();
+    if (snap.mode != .on) return;
+    if (!snap.supported) {
+        log.err("[wired] --wired on failed: mlock pinning is only supported on macOS\n", .{});
+        return error.WiredPinFailed;
+    }
+    if (snap.unpinned_bytes > 0) {
+        var cmd_buf: [192]u8 = undefined;
+        const cmd = formatWireRaiseCmd(&cmd_buf, snap.pinned_bytes +| snap.unpinned_bytes);
+        if (cmd.len > 0) {
+            log.err("[wired] --wired on failed: locked {d} MB, {d} MB could not be pinned (errno={d}, {s}); raise limits with: {s}\n", .{
+                bytesToMbCeil(snap.pinned_bytes),
+                bytesToMbCeil(snap.unpinned_bytes),
+                snap.last_errno,
+                wired_pin.errnoLabel(snap.last_errno),
+                cmd,
+            });
+        } else {
+            log.err("[wired] --wired on failed: locked {d} MB, {d} MB could not be pinned (errno={d}, {s})\n", .{
+                bytesToMbCeil(snap.pinned_bytes),
+                bytesToMbCeil(snap.unpinned_bytes),
+                snap.last_errno,
+                wired_pin.errnoLabel(snap.last_errno),
+            });
+        }
+        return error.WiredPinFailed;
+    }
+}
+
 pub fn logWiredPolicy(limit: ?usize) void {
+    const snap = wired_pin.snapshot();
     if (limit) |bytes| {
-        log.info("[wired] limit={d} MB\n", .{bytes / (1024 * 1024)});
+        if (snap.mode == .off) {
+            log.info("[wired] limit={d} MB, pin=off\n", .{bytes >> 20});
+        } else if (snap.pinned_bytes > 0 or snap.unpinned_bytes > 0) {
+            log.info("[wired] limit={d} MB, pin={s} locked={d} MB\n", .{ bytes >> 20, snap.mode.label(), bytesToMbCeil(snap.pinned_bytes) });
+        } else {
+            log.info("[wired] limit={d} MB\n", .{bytes >> 20});
+        }
+    } else if (snap.mode == .off) {
+        if (snap.supported and !mlx.noGpuBackend()) {
+            log.info("[wired] pin=off (engine; macOS may compress idle pages)\n", .{});
+        } else {
+            log.info("[wired] pin=off\n", .{});
+        }
+    } else if (snap.pinned_bytes > 0 or snap.unpinned_bytes > 0) {
+        log.info("[wired] pin={s} locked={d} MB (engine)\n", .{ snap.mode.label(), bytesToMbCeil(snap.pinned_bytes) });
     } else {
         log.debug("[wired] MLX's limit left as it is (no GPU, or the load is the engine's)\n", .{});
     }
+    warnUnpinnedIfAuto(snap);
 }
 
 pub const TrunkCoreArgs = struct {
@@ -178,15 +276,20 @@ pub fn applyRuntimeSetup(args: RuntimeSetupArgs) !void {
     if (args.profile.appliesWiredPolicy()) {
         switch (args.profile) {
             .serve => {
+                // Set MLX's wired limit before vision/DFlash/warmups; `doLoadOnInferenceThread` runs
+                // `settleWiredPin()` + `logWiredPolicy()` after `sealLedger` once every slab and arena is live.
                 const wired_t0 = load_clock.now();
-                logWiredPolicy(mlx.applyWiredPolicy());
+                _ = mlx.applyWiredPolicy();
                 load_clock.wiredDone(wired_t0);
             },
             .offline => {
-                if (mlx.applyWiredPolicy()) |limit| log.debug("[wired] limit={d} MB\n", .{limit / (1024 * 1024)});
+                try settleWiredPin();
+                logWiredPolicy(mlx.applyWiredPolicy());
             },
             .kld => {
+                try settleWiredPin();
                 _ = mlx.applyWiredPolicy();
+                warnUnpinnedIfAuto(wired_pin.snapshot());
             },
             .contract_test => {},
         }
@@ -372,4 +475,92 @@ test "L-86: loadAndBindDflash resets stale drafter_block_size to zero when no dr
     const d = try loadAndBindDflash(testing.io, testing.allocator, &cfg, undefined, "", .dense, undefined, &stale);
     try testing.expect(d == null);
     try testing.expectEqual(@as(u32, 0), stale);
+}
+
+test "issue #790: settleWiredPin retries failed regions/slabs and enforces --wired on while allowing auto degradation" {
+    const saved_mode = wired_pin.getMode();
+    defer wired_pin.setMode(saved_mode);
+    const Hook = struct {
+        var fail: bool = true;
+        fn lock(_: [*]const u8, _: usize) i32 {
+            return if (fail) @intCast(@intFromEnum(std.c.E.AGAIN)) else 0;
+        }
+        fn unlock(_: [*]const u8, _: usize) void {}
+    };
+    Hook.fail = true;
+    wired_pin.setHooksForTest(Hook.lock, Hook.unlock);
+    defer wired_pin.setHooksForTest(null, null);
+
+    const pin0 = wired_pin.pinnedBytes();
+    const unp0 = wired_pin.unpinnedBytes();
+
+    wired_pin.setMode(.on);
+    const slab = try expert_io.PageSlab.create(testing.allocator, 4096);
+    defer slab.destroy();
+    var reg_opt: ?*model_weights.MappedRegion = try model_weights.ownedRegion(4096);
+    errdefer if (reg_opt) |r| model_weights.destroyRegion(r);
+    const reg_len = reg_opt.?.len;
+    try testing.expectEqual(wired_pin.PinState.failed, reg_opt.?.pin_state);
+    const shape = [_]c_int{@intCast(reg_len)};
+    const arr = try model_weights.wrapOwned(&reg_opt, &shape, .uint8);
+    defer _ = mlx.mlx_array_free(arr);
+
+    try testing.expectEqual(wired_pin.PinState.failed, slab.pin_state);
+    try testing.expectEqual(unp0 + slab.bytes.len + reg_len, wired_pin.unpinnedBytes());
+
+    // Still failing under --wired on => error.WiredPinFailed.
+    try testing.expectError(error.WiredPinFailed, settleWiredPin());
+
+    // Under --wired auto, degradation succeeds without failing the load.
+    wired_pin.setMode(.auto);
+    try settleWiredPin();
+
+    // Once room opens up, settleWiredPin retries and pins both the slab and the wrapped MappedRegion under --wired on.
+    Hook.fail = false;
+    wired_pin.setMode(.on);
+    try settleWiredPin();
+    try testing.expectEqual(wired_pin.PinState.pinned, slab.pin_state);
+    try testing.expectEqual(unp0, wired_pin.unpinnedBytes());
+    try testing.expectEqual(pin0 + slab.bytes.len + reg_len, wired_pin.pinnedBytes());
+
+    // `--wired off` sets MLX's wired limit to 0 when GPU is available and not at rest.
+    if (!mlx.noGpuBackend() and mlx.maxRecommendedWorkingSet() > 0) {
+        var orig: usize = 0;
+        _ = mlx.mlx_set_wired_limit(&orig, 0);
+        defer {
+            var unused: usize = 0;
+            _ = mlx.mlx_set_wired_limit(&unused, orig);
+        }
+        wired_pin.setMode(.off);
+        if (mlx.applyWiredPolicy()) |lim| try testing.expectEqual(@as(usize, 0), lim);
+    }
+
+    // Freed failed MappedRegions (both unwrapped destroyRegion and wrapped unmapRegion) clear unpinned_bytes
+    // and are cleanly skipped by a subsequent retryUnpinned().
+    Hook.fail = true;
+    wired_pin.setMode(.auto);
+    const reg_unwrapped = try model_weights.ownedRegion(4096);
+    try testing.expectEqual(wired_pin.PinState.failed, reg_unwrapped.pin_state);
+    try testing.expectEqual(unp0 + reg_unwrapped.len, wired_pin.unpinnedBytes());
+    model_weights.destroyRegion(reg_unwrapped);
+    try testing.expectEqual(unp0, wired_pin.unpinnedBytes());
+
+    var reg_wrapped: ?*model_weights.MappedRegion = try model_weights.ownedRegion(4096);
+    errdefer if (reg_wrapped) |r| model_weights.destroyRegion(r);
+    const wrapped_len = reg_wrapped.?.len;
+    const wrapped_shape = [_]c_int{@intCast(wrapped_len)};
+    const wrapped_arr = try model_weights.wrapOwned(&reg_wrapped, &wrapped_shape, .uint8);
+    try testing.expectEqual(unp0 + wrapped_len, wired_pin.unpinnedBytes());
+    _ = mlx.mlx_array_free(wrapped_arr);
+    try testing.expectEqual(unp0, wired_pin.unpinnedBytes());
+    Hook.fail = false;
+    retryWiredPin();
+    try testing.expectEqual(unp0, wired_pin.unpinnedBytes());
+
+    // Sub-1 MiB byte counts round up to 1 MB so logs never report "0 MB left unwired".
+    try testing.expectEqual(@as(u64, 0), bytesToMbCeil(0));
+    try testing.expectEqual(@as(u64, 1), bytesToMbCeil(1));
+    try testing.expectEqual(@as(u64, 1), bytesToMbCeil(16_384));
+    try testing.expectEqual(@as(u64, 1), bytesToMbCeil(1 << 20));
+    try testing.expectEqual(@as(u64, 2), bytesToMbCeil((1 << 20) + 1));
 }

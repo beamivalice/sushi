@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const metal = @import("../metal.zig");
+const wired_pin = @import("../wired_pin.zig");
 const fill_marks = @import("../fill_marks.zig");
 const plan_region = @import("plan/plan_region.zig");
 const storage = @import("storage.zig");
@@ -67,6 +68,9 @@ pub const Arena = struct {
     holders: u32 = 0,
     /// Non-null when `layout.keep != null`: `base` is an `mmap` mapping of `mapped.len` bytes wrapped via `dev.wrap`.
     mapped: ?[]align(std.heap.page_size_max) u8 = null,
+    /// `mlock` pin state and byte length of `base[0..pin_len]` (unlocked before buffer release/munmap).
+    pin_state: wired_pin.PinState = .none,
+    pin_len: usize = 0,
     /// True while a borrower (e.g. `expert_stream.Engine`) has aliased slabs over the tail past `layout.keep`.
     tail_bound: bool = false,
     /// True while the tail past `layout.keep` is leased from its borrower for GPU use.
@@ -290,6 +294,8 @@ pub const Manager = struct {
     /// The suspended execution's arena (used to reject re-entering it while suspended).
     suspended_arena: ?*Arena = null,
     suspended_depth: u32 = 0,
+    /// Live per-model narrow arenas whose initial `mlock` failed (empty on the happy path), retried by `retryUnpinned`.
+    failed_narrow: std.ArrayList(*NarrowArena) = .empty,
 
     fn publishTotals(self: *Manager) void {
         self.wide_arena_total.store(self.wide_arena_bytes, .monotonic);
@@ -321,6 +327,23 @@ pub const Manager = struct {
         return self.suspended_depth > 0;
     }
 
+    /// Retries `mlock` on the shared wide arena and any live narrow arenas whose initial pin failed.
+    pub fn retryUnpinned(self: *Manager) void {
+        if (self.arena) |*ar| {
+            if (ar.pin_state == .failed) {
+                _ = wired_pin.retryPin(ar.base, ar.pin_len, &ar.pin_state);
+            }
+        }
+        var i: usize = self.failed_narrow.items.len;
+        while (i > 0) {
+            i -= 1;
+            const na = self.failed_narrow.items[i];
+            if (wired_pin.retryPin(na.base, na.pin_len, &na.pin_state)) {
+                _ = self.failed_narrow.swapRemove(i);
+            }
+        }
+    }
+
     /// Allocates a dedicated per-model narrow arena (`[narrow_host_ring x ring_replicas | narrow_scratch]`).
     pub fn narrowArenaCreate(
         self: *Manager,
@@ -336,8 +359,13 @@ pub const Manager = struct {
         const na = gpa.create(NarrowArena) catch return error.OutOfMemory;
         errdefer gpa.destroy(na);
         const buffer = try dev.allocArena(layout.arenaBytes());
-        na.* = .{ .buffer = buffer, .base = buffer.bytes().ptr, .layout = layout, .holders = 1 };
-        self.narrow_arena_bytes += buffer.allocatedSize();
+        const buf_bytes = buffer.bytes();
+        const alloc_sz = buffer.allocatedSize();
+        const pin_len: usize = if (alloc_sz > 0) alloc_sz else buf_bytes.len;
+        const pin_state = wired_pin.pin(buf_bytes.ptr, pin_len);
+        na.* = .{ .buffer = buffer, .base = buf_bytes.ptr, .pin_state = pin_state, .pin_len = pin_len, .layout = layout, .holders = 1 };
+        if (pin_state == .failed) self.failed_narrow.append(gpa, na) catch {};
+        self.narrow_arena_bytes += alloc_sz;
         self.publishTotals();
         return na;
     }
@@ -357,6 +385,13 @@ pub const Manager = struct {
         sched.syncState(env) catch {};
         if (comptime builtin.is_test) guards.purge(na);
         const bytes = na.buffer.allocatedSize();
+        for (self.failed_narrow.items, 0..) |item, idx| {
+            if (item == na) {
+                _ = self.failed_narrow.swapRemove(idx);
+                break;
+            }
+        }
+        wired_pin.unpin(na.base, na.pin_len, &na.pin_state);
         na.buffer.release();
         metal.commitResident();
         for (na.spare.items) |store| gpa.destroy(store);
@@ -411,8 +446,12 @@ pub const Manager = struct {
             if (mapped_slice) |m| std.posix.munmap(m);
         }
         if (self.arena != null) self.arenaDrop(sched, env, guards);
-        self.arena = .{ .buffer = buffer, .base = buffer.bytes().ptr, .mapped = mapped_slice, .layout = want, .holders = holders };
-        self.wide_arena_bytes = buffer.allocatedSize();
+        const buf_bytes = buffer.bytes();
+        const alloc_sz = buffer.allocatedSize();
+        const pin_len: usize = if (mapped_slice) |m| m.len else if (alloc_sz > 0) alloc_sz else buf_bytes.len;
+        const pin_state = wired_pin.pin(buf_bytes.ptr, pin_len);
+        self.arena = .{ .buffer = buffer, .base = buf_bytes.ptr, .pin_state = pin_state, .pin_len = pin_len, .mapped = mapped_slice, .layout = want, .holders = holders };
+        self.wide_arena_bytes = alloc_sz;
         self.publishTotals();
     }
 
@@ -462,6 +501,7 @@ pub const Manager = struct {
         // The passes that bind it run before it goes; a pass that failed still ran.
         sched.syncState(env) catch {};
         if (comptime builtin.is_test) guards.purge(ar);
+        wired_pin.unpin(ar.base, ar.pin_len, &ar.pin_state);
         ar.buffer.release();
         metal.commitResident();
         if (ar.mapped) |m| std.posix.munmap(m);
@@ -1372,4 +1412,164 @@ test "arena: GuardCheck.handOut waits on ar.rdma_freed after flushWait clears rd
     try t.expectEqual(@as(usize, 1), tracker.calls);
     try t.expectEqual(@as(u64, 1), tracker.waited_seq);
     try t.expectEqual(@as(u8, 0xCC), backing[0]);
+}
+
+test "issue #790: Manager.retryUnpinned re-pins wide and narrow arenas after transient mlock failure" {
+    const t = std.testing;
+    const saved = wired_pin.getMode();
+    defer wired_pin.setMode(saved);
+    const Hook = struct {
+        var fail: bool = true;
+        var unlocks: usize = 0;
+        fn lock(_: [*]const u8, _: usize) i32 {
+            return if (fail) @intCast(@intFromEnum(std.c.E.AGAIN)) else 0;
+        }
+        fn unlock(_: [*]const u8, _: usize) void {
+            unlocks += 1;
+        }
+    };
+    Hook.fail = true;
+    Hook.unlocks = 0;
+    wired_pin.setHooksForTest(Hook.lock, Hook.unlock);
+    defer wired_pin.setHooksForTest(null, null);
+    wired_pin.setMode(.auto);
+
+    const pin0 = wired_pin.pinnedBytes();
+    const unp0 = wired_pin.unpinnedBytes();
+
+    var wide_buf: [4096]u8 align(256) = @splat(0);
+    var narrow_buf: [2048]u8 align(256) = @splat(0);
+    var mgr: Manager = .{};
+    defer mgr.failed_narrow.deinit(gpa);
+
+    const wide_st = wired_pin.pin(&wide_buf, wide_buf.len);
+    const narrow_st = wired_pin.pin(&narrow_buf, narrow_buf.len);
+    try t.expectEqual(wired_pin.PinState.failed, wide_st);
+    try t.expectEqual(wired_pin.PinState.failed, narrow_st);
+
+    mgr.arena = .{
+        .buffer = undefined,
+        .base = &wide_buf,
+        .pin_state = wide_st,
+        .pin_len = wide_buf.len,
+        .layout = .{ .g = 4096, .h = 0, .replicas = ring_replicas, .alignment = 256, .guard = 0 },
+        .holders = 1,
+    };
+    var na: NarrowArena = .{
+        .buffer = undefined,
+        .base = &narrow_buf,
+        .pin_state = narrow_st,
+        .pin_len = narrow_buf.len,
+        .layout = .{ .g = 2048, .h = 0, .replicas = ring_replicas, .alignment = 256, .guard = 0 },
+        .holders = 1,
+    };
+    try mgr.failed_narrow.append(gpa, &na);
+    defer {
+        wired_pin.unpin(na.base, na.pin_len, &na.pin_state);
+        if (mgr.arena) |*ar| {
+            wired_pin.unpin(ar.base, ar.pin_len, &ar.pin_state);
+            mgr.arena = null;
+        }
+    }
+
+    try t.expectEqual(unp0 + wide_buf.len + narrow_buf.len, wired_pin.unpinnedBytes());
+    Hook.fail = false;
+    mgr.retryUnpinned();
+
+    try t.expectEqual(wired_pin.PinState.pinned, mgr.arena.?.pin_state);
+    try t.expectEqual(wired_pin.PinState.pinned, na.pin_state);
+    try t.expectEqual(@as(usize, 0), mgr.failed_narrow.items.len);
+    try t.expectEqual(unp0, wired_pin.unpinnedBytes());
+    try t.expectEqual(pin0 + wide_buf.len + narrow_buf.len, wired_pin.pinnedBytes());
+}
+
+test "issue #790: narrowArenaCreate/Destroy unlinks failed narrow arena and pins real Metal buffers cleanly" {
+    const t = std.testing;
+    const dev = metal.device() catch return error.SkipZigTest;
+
+    const saved = wired_pin.getMode();
+    defer wired_pin.setMode(saved);
+    const Hook = struct {
+        var fail: bool = true;
+        var locks: usize = 0;
+        var unlocks: usize = 0;
+        fn lock(_: [*]const u8, _: usize) i32 {
+            locks += 1;
+            return if (fail) @intCast(@intFromEnum(std.c.E.AGAIN)) else 0;
+        }
+        fn unlock(_: [*]const u8, _: usize) void {
+            unlocks += 1;
+        }
+    };
+    Hook.fail = true;
+    Hook.locks = 0;
+    Hook.unlocks = 0;
+    wired_pin.setHooksForTest(Hook.lock, Hook.unlock);
+    defer wired_pin.setHooksForTest(null, null);
+    wired_pin.setMode(.auto);
+
+    var stats: Stats = .{};
+    var refused_fill: pass_mod.RefusedFill = .{};
+    var profiler: pass_mod.KernelProfiler = .{};
+    var retired: std.ArrayList(*Store) = .empty;
+    defer retired.deinit(gpa);
+    var mapped_counters: storage.MappedCounters = .{};
+    const noopTakeBack = struct {
+        fn f() void {}
+    }.f;
+    const env: ExecEnv = .{
+        .dev = dev,
+        .stats = &stats,
+        .narrow_mode = false,
+        .pass_bounds = .{},
+        .phase = 0,
+        .rdma_cfg = null,
+        .use_input_coherent = false,
+        .rdma_cb_stride = 2,
+        .refused_fill = &refused_fill,
+        .counters = null,
+        .profiler = &profiler,
+        .retired = &retired,
+        .mapped_counters = &mapped_counters,
+        .take_back_fn = noopTakeBack,
+    };
+    var sched: Scheduler = .{};
+    var guards: GuardCheck = .{};
+    defer guards.guards.deinit(gpa);
+    var why: ?[]const u8 = null;
+    const ref: Refusal = .{ .why = &why };
+    var mgr: Manager = .{};
+    defer mgr.failed_narrow.deinit(gpa);
+
+    const layout: plan_region.Layout = .{ .g = 16384, .h = 0, .replicas = ring_replicas, .alignment = 256, .guard = 0 };
+    const pin0 = wired_pin.pinnedBytes();
+    const unp0 = wired_pin.unpinnedBytes();
+
+    // 1. Failed narrow arena is tracked in failed_narrow, then destroyed BEFORE retryUnpinned() (no UAF!).
+    const na_failed = try mgr.narrowArenaCreate(layout, false, dev, ref);
+    try t.expectEqual(wired_pin.PinState.failed, na_failed.pin_state);
+    try t.expectEqual(@as(usize, 1), mgr.failed_narrow.items.len);
+    try t.expectEqual(unp0 + na_failed.pin_len, wired_pin.unpinnedBytes());
+    try mgr.narrowArenaDestroy(na_failed, &sched, env, &guards, ref);
+    try t.expectEqual(@as(usize, 0), mgr.failed_narrow.items.len);
+    try t.expectEqual(unp0, wired_pin.unpinnedBytes());
+    try t.expectEqual(@as(usize, 0), Hook.unlocks);
+
+    // retryUnpinned() after destroying the failed narrow arena is a clean no-op.
+    Hook.fail = false;
+    mgr.retryUnpinned();
+    try t.expectEqual(pin0, wired_pin.pinnedBytes());
+    try t.expectEqual(unp0, wired_pin.unpinnedBytes());
+
+    // 2. Real Metal buffer mlock/munlock round-trip with live hooks cleared.
+    wired_pin.setHooksForTest(null, null);
+    const na_live = try mgr.narrowArenaCreate(layout, false, dev, ref);
+    const expected_pin_len = na_live.pin_len;
+    if (wired_pin.supported()) {
+        try t.expectEqual(wired_pin.PinState.pinned, na_live.pin_state);
+        try t.expectEqual(pin0 + expected_pin_len, wired_pin.pinnedBytes());
+    }
+    try mgr.narrowArenaDestroy(na_live, &sched, env, &guards, ref);
+    try t.expectEqual(pin0, wired_pin.pinnedBytes());
+    try t.expectEqual(unp0, wired_pin.unpinnedBytes());
 }

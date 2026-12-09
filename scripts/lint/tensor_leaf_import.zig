@@ -52,6 +52,7 @@ const allowed_host_src = [_][]const u8{
     "src/io_util.zig",
     "src/fill_marks.zig",
     "src/log.zig",
+    "src/wired_pin.zig",
 };
 
 const allowed_host_src_with_mlx = allowed_host_src ++ [_][]const u8{

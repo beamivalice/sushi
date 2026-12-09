@@ -20,7 +20,8 @@ pub const launch_value_flags = [_][]const u8{
     "--drafter-max-depth", "--mtp-min-depth",        "--mtp-max-depth",      "--max-mtp-ctx",       "--log-level",
     "--log-file",          "--parent-pid",
     "--rank",              "--world-size",           "--tp-coord",           "--ibv-devices",       "--prefix-cache-mem",
-    "--prefix-cache-disk", "--preserve-thinking",    "--ssm-checkpoint-max", "--wired-margin-gib",  "--expert-pick-tolerance",
+    "--prefix-cache-disk", "--preserve-thinking",    "--ssm-checkpoint-max", "--wired",             "--wired-margin-gib",
+    "--expert-pick-tolerance",
     "--expert-cache-bias", "--prefill-decode-share", "--max-concurrent",     "--model-dir",         "--max-resident-models",
     "--max-resident-mem",  "--gpu-warm-secs",        "--idle-evict-secs",    "--kv-quant",          "--memory-budget-gb",
     "--ssd-budget-gb",     "--ssd-prefetch",         "--loop-depth",         "--loopcd-omega",      "--loopcd-ref",
@@ -127,6 +128,7 @@ test "flag value: temperature is in [0, 2], top-p is in (0, 1], and top-k is in 
 test "flag value: --think is listed in launch_value_flags" {
     const t = std.testing;
     try t.expect(isLaunchValueFlag("--think"));
+    try t.expect(isLaunchValueFlag("--wired"));
     try t.expect(isLaunchValueFlag("--loop-depth"));
     try t.expect(isLaunchValueFlag("--loop-exit-cos"));
     try t.expect(isLaunchValueFlag("--admin-key"));

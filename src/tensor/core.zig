@@ -866,6 +866,11 @@ pub fn arenaRelease() Error!void {
     return arena_mgr.arenaRelease(plan.arenaActive(), &s.sched, execEnv(s), &arena_check.inner, refusal());
 }
 
+/// Retries `mlock` on any live static wide or narrow arenas whose initial pin failed under load-time pressure.
+pub fn retryUnpinnedArenas() void {
+    arena_mgr.retryUnpinned();
+}
+
 /// The page-aligned tail past `Layout.keep` in a mapped arena, ready to alias as `PageSlab`s; null without a kept tail.
 pub fn arenaTail() ?[]align(std.heap.page_size_max) u8 {
     return arena_mgr.arenaTail();

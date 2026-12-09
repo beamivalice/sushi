@@ -28,6 +28,7 @@ const cli_mod = @import("cli.zig");
 const help = @import("help.zig");
 const flag_value = @import("flag_value.zig");
 const loop_spec = @import("loop_spec.zig");
+const wired_pin = @import("wired_pin.zig");
 const log = @import("log.zig");
 const sleep_inhibit_mod = @import("sleep_inhibit.zig");
 const parent_watch = @import("parent_watch.zig");
@@ -414,6 +415,13 @@ pub fn parseLaunchArgs(
         } else if (std.mem.eql(u8, args[i], "--ssm-checkpoint-max") and flag_value.follows(args, i)) {
             i += 1;
             server_state.ssm_checkpoint_max = flagInt(u32, "--ssm-checkpoint-max", args[i], 0);
+        } else if (std.mem.eql(u8, args[i], "--wired") and flag_value.follows(args, i)) {
+            i += 1;
+            const mode = wired_pin.parseMode(args[i]) orelse {
+                log.err("--wired: expected auto, on, or off; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            wired_pin.setMode(mode);
         } else if (std.mem.eql(u8, args[i], "--wired-margin-gib") and flag_value.follows(args, i)) {
             i += 1;
             server_state.wired_margin_flag_bytes = settings_schema.parseWiredMarginCli(args[i]) orelse {
@@ -1202,4 +1210,24 @@ test "R3A-10: CLI --temp and --top-k bounds match request_fields" {
     defer doc.deinit();
     var fault_buf: [256]u8 = undefined;
     try std.testing.expect(request_fields.check(.chat, &fault_buf, doc.value.object) == .ok);
+}
+
+test "issue #790: launch flags --wired sets wired_pin mode for auto, on, and off" {
+    const a = std.testing.allocator;
+    const saved = wired_pin.getMode();
+    defer wired_pin.setMode(saved);
+
+    inline for (.{
+        .{ "on", wired_pin.Mode.on },
+        .{ "off", wired_pin.Mode.off },
+        .{ "auto", wired_pin.Mode.auto },
+    }) |case| {
+        const args = [_][]const u8{ "sushi", "--model", "/tmp/m", "--prompt", "hi", "--wired", case[0] };
+        _ = switch (parseLaunchArgs(a, std.testing.io, &args, 1)) {
+            .ok => |p| p,
+            else => return error.UnexpectedNonOk,
+        };
+        try std.testing.expectEqual(case[1], wired_pin.getMode());
+    }
+    try std.testing.expect(takesValue("--wired"));
 }

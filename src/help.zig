@@ -291,6 +291,12 @@ const shared =
     \\                        thins the restore points on SSD, which keep
     \\                        every 8192 tokens and each prompt's end
     \\                        (--prefix-cache-disk sizes them).
+    \\  --wired <mode>      Keep loaded model weights, expert slabs, and arenas
+    \\                        pinned in wired RAM via mlock on macOS so macOS's
+    \\                        GPU wired collector cannot drop idle weights to
+    \\                        the VM compressor: auto (default: pin what fits,
+    \\                        warn if vm.user_wire_limit caps it), on (require
+    \\                        pinning; refuse load if mlock fails), or off.
     \\  --wired-margin-gib <n>
     \\                      Extra headroom kept unplanned under iogpu.wired_limit_mb
     \\                        (default:

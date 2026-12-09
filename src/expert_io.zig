@@ -2,6 +2,7 @@ const std = @import("std");
 const io_util = @import("io_util.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
+const wired_pin = @import("wired_pin.zig");
 const fill_marks = @import("fill_marks.zig");
 const safetensors = @import("safetensors.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
@@ -672,10 +673,57 @@ pub const Lease = struct {
 /// Bytes mapped by live PageSlabs: sushi-owned memory MLX sees through no-copy imports (`/props` owned_bytes).
 pub var slab_bytes: std.atomic.Value(u64) = .init(0);
 
+/// Tracks only live owned `PageSlab`s whose initial `mlock` failed (empty on the happy path),
+/// so `retryUnpinned` can re-pin them after transient load-time memory drops.
+/// Uses `pthread_mutex_t` (not a busy-wait spinlock) so concurrent `PageSlab.destroy` sleeps
+/// cleanly if `retryUnpinned` is mid-`mlock(2)`, and `retryUnpinned` releases the mutex between
+/// slabs so concurrent create/destroy can interleave without starving.
+var failed_pin_mu: std.c.pthread_mutex_t = .{};
+var failed_pin_count: std.atomic.Value(usize) = .init(0);
+var failed_pin_gen: std.atomic.Value(u64) = .init(0);
+var failed_pin_slabs: std.ArrayList(*PageSlab) = .empty;
+
+fn lockFailedPins() void {
+    _ = std.c.pthread_mutex_lock(&failed_pin_mu);
+}
+
+fn unlockFailedPins() void {
+    _ = std.c.pthread_mutex_unlock(&failed_pin_mu);
+}
+
+/// Retries `mlock` on any live owned `PageSlab` that failed to pin during load.
+pub fn retryUnpinned() void {
+    if (failed_pin_count.load(.acquire) == 0) return;
+    const gen = failed_pin_gen.fetchAdd(1, .monotonic) + 1;
+    while (true) {
+        lockFailedPins();
+        var pick: ?usize = null;
+        for (failed_pin_slabs.items, 0..) |slab, idx| {
+            if (slab.last_retry_gen < gen) {
+                pick = idx;
+                break;
+            }
+        }
+        const idx = pick orelse {
+            unlockFailedPins();
+            return;
+        };
+        const slab = failed_pin_slabs.items[idx];
+        slab.last_retry_gen = gen;
+        if (wired_pin.retryPin(slab.bytes.ptr, slab.bytes.len, &slab.pin_state)) {
+            _ = failed_pin_slabs.swapRemove(idx);
+            _ = failed_pin_count.fetchSub(1, .acq_rel);
+        }
+        unlockFailedPins();
+    }
+}
+
 pub const PageSlab = struct {
     allocator: std.mem.Allocator,
     bytes: []align(align_bytes) u8,
     owns_mapping: bool = true,
+    pin_state: wired_pin.PinState = .none,
+    last_retry_gen: u64 = 0,
     state: SlabState = .free,
     epoch: u64 = 0,
     next_id: u64 = 1,
@@ -695,7 +743,15 @@ pub const PageSlab = struct {
             -1,
             0,
         );
-        slab.* = .{ .allocator = allocator, .bytes = @alignCast(mapped) };
+        const pin_state = wired_pin.pin(mapped.ptr, mapped.len);
+        slab.* = .{ .allocator = allocator, .bytes = @alignCast(mapped), .pin_state = pin_state };
+        if (pin_state == .failed) {
+            lockFailedPins();
+            defer unlockFailedPins();
+            if (failed_pin_slabs.append(std.heap.c_allocator, slab)) |_| {
+                _ = failed_pin_count.fetchAdd(1, .acq_rel);
+            } else |_| {}
+        }
         _ = slab_bytes.fetchAdd(slab.bytes.len, .monotonic);
         return slab;
     }
@@ -713,6 +769,18 @@ pub const PageSlab = struct {
         fill_marks.remove(@intFromPtr(self.bytes.ptr));
         self.live.deinit(allocator);
         if (self.owns_mapping) {
+            if (failed_pin_count.load(.acquire) > 0) {
+                lockFailedPins();
+                defer unlockFailedPins();
+                for (failed_pin_slabs.items, 0..) |s, idx| {
+                    if (s == self) {
+                        _ = failed_pin_slabs.swapRemove(idx);
+                        _ = failed_pin_count.fetchSub(1, .acq_rel);
+                        break;
+                    }
+                }
+            }
+            wired_pin.unpin(self.bytes.ptr, self.bytes.len, &self.pin_state);
             _ = slab_bytes.fetchSub(self.bytes.len, .monotonic);
             std.posix.munmap(self.bytes);
         }
@@ -2144,4 +2212,70 @@ test "IoPool isolates contended next cursor on its own cache line" {
     }) |field_name| {
         try t.expect(next_line != @offsetOf(IoPool, field_name) / cl);
     }
+}
+
+test "issue #790: PageSlab pins owned slabs, skips aliased slabs, and retries or destroys failed pins cleanly" {
+    const t = std.testing;
+    const saved = wired_pin.getMode();
+    defer wired_pin.setMode(saved);
+    const Hook = struct {
+        var fail: bool = false;
+        var locks: usize = 0;
+        var unlocks: usize = 0;
+        fn lock(_: [*]const u8, _: usize) i32 {
+            locks += 1;
+            return if (fail) @intCast(@intFromEnum(std.c.E.AGAIN)) else 0;
+        }
+        fn unlock(_: [*]const u8, _: usize) void {
+            unlocks += 1;
+        }
+    };
+    Hook.fail = false;
+    Hook.locks = 0;
+    Hook.unlocks = 0;
+    wired_pin.setHooksForTest(Hook.lock, Hook.unlock);
+    defer wired_pin.setHooksForTest(null, null);
+    wired_pin.setMode(.auto);
+
+    const pin0 = wired_pin.pinnedBytes();
+    const unp0 = wired_pin.unpinnedBytes();
+
+    // 1. Owned slab pins on create and unpins on destroy.
+    const owned = try PageSlab.create(t.allocator, 4096);
+    try t.expectEqual(wired_pin.PinState.pinned, owned.pin_state);
+    try t.expectEqual(pin0 + owned.bytes.len, wired_pin.pinnedBytes());
+
+    // 2. Aliased slab over owned backing NEVER calls mlock or munlock.
+    const locks_before_alias = Hook.locks;
+    const aliased = try PageSlab.createAliased(t.allocator, owned.bytes);
+    try t.expectEqual(wired_pin.PinState.none, aliased.pin_state);
+    try t.expectEqual(locks_before_alias, Hook.locks);
+    aliased.destroy();
+    try t.expectEqual(@as(usize, 0), Hook.unlocks);
+
+    owned.destroy();
+    try t.expectEqual(@as(usize, 1), Hook.unlocks);
+    try t.expectEqual(pin0, wired_pin.pinnedBytes());
+
+    // 3. Failed slab destroyed while still failed removes itself from failed_pin_slabs without calling munlock.
+    Hook.fail = true;
+    const dropped_failed = try PageSlab.create(t.allocator, 4096);
+    try t.expectEqual(wired_pin.PinState.failed, dropped_failed.pin_state);
+    try t.expectEqual(unp0 + dropped_failed.bytes.len, wired_pin.unpinnedBytes());
+    dropped_failed.destroy();
+    try t.expectEqual(@as(usize, 1), Hook.unlocks);
+    try t.expectEqual(unp0, wired_pin.unpinnedBytes());
+
+    // 4. Failed slab is tracked and retried once memory opens up.
+    const failed_slab = try PageSlab.create(t.allocator, 4096);
+    try t.expectEqual(wired_pin.PinState.failed, failed_slab.pin_state);
+    try t.expectEqual(unp0 + failed_slab.bytes.len, wired_pin.unpinnedBytes());
+    Hook.fail = false;
+    retryUnpinned();
+    try t.expectEqual(wired_pin.PinState.pinned, failed_slab.pin_state);
+    try t.expectEqual(unp0, wired_pin.unpinnedBytes());
+    try t.expectEqual(pin0 + failed_slab.bytes.len, wired_pin.pinnedBytes());
+    failed_slab.destroy();
+    try t.expectEqual(pin0, wired_pin.pinnedBytes());
+    try t.expectEqual(unp0, wired_pin.unpinnedBytes());
 }

@@ -612,6 +612,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   pack's wired pages fell away while the server sat idle (~197 GB on 2.7bpw on the M5 Ultra), and the first 4k code
   prompt read 1,086 tok/s against 2,779 with it (1.75bpw 1,419 against 2,764; zero physical reads in both). Under a Sushi Cooler load the tick
   passes the engine's queue alone ([engine-own-forward](engine-own-forward.md)).
+- **Idle wired pinning (`--wired auto|on|off`, default `auto`, #790)**: macOS's IOGPU wired collector drops idle Metal residency sets within seconds after `--gpu-warm-secs` ends, exposing large resident models (~190 GB) to the VM compressor under background memory demand. `wired_pin.zig` pins owned weight regions (`MappedRegion`), owned expert slabs (`PageSlab`), and Cooler static arenas via POSIX `mlock(2)` on macOS (zero idle CPU/GPU wakeups; unlocked immediately on borrow, unload, or exit via `munlock(2)`). In `auto` mode an `EAGAIN`/`ENOMEM` from `vm.user_wire_limit`/`vm.global_user_wire_limit` retries after load-time temp weights drop and degrades with a warning naming the `sysctl` command; `--wired on` fails the load instead; `--wired off` disables pinning and MLX's wired limit.
 - `Slot.deinit` runs on conn threads: it stores marks, the inference thread frees.
 - **A `submit` that fails after its slot is built hands the slot to the inference thread** (`Scheduler.abandoned`, an
   intrusive list, so the handoff cannot fail for memory): its vision array is freed there, never on the conn thread.
