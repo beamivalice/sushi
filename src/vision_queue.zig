@@ -373,8 +373,10 @@ pub const ImageDecodeWindow = struct {
     }
 
     const Pool = struct {
-        window: *ImageDecodeWindow,
-        next: std.atomic.Value(usize) = .init(0),
+        // Contended work-stealing cursor (`fetchAdd` across decode workers), isolated ahead of
+        // the aligned `window` sentinel so Zig's descending-alignment layout keeps them disjoint.
+        next: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(0),
+        window: *ImageDecodeWindow align(std.atomic.cache_line),
 
         fn work(self: *Pool) void {
             const w = self.window;
@@ -1605,4 +1607,11 @@ test "H-01: ImageDecodeWindow bounds concurrent decoded patch buffers for large 
     }
     // Each 96x96 Qwen patch grid holds ~56.6 MiB f32 patches: window must NOT hold all 8 (~453 MiB) at once.
     try testing.expect(Probe.peak.load(.monotonic) <= 2);
+}
+
+test "ImageDecodeWindow.Pool isolates work-stealing next cursor on its own cache line" {
+    const cl = std.atomic.cache_line;
+
+    try testing.expect(@alignOf(ImageDecodeWindow.Pool) >= cl);
+    try testing.expect(@offsetOf(ImageDecodeWindow.Pool, "window") / cl != @offsetOf(ImageDecodeWindow.Pool, "next") / cl);
 }
