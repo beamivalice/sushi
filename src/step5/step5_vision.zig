@@ -836,32 +836,7 @@ pub const Tower = struct {
         const w11 = try self.gpa.alloc(f32, n_dst);
         defer self.gpa.free(w11);
 
-        const scale_h = @as(f64, @floatFromInt(base)) / @as(f64, @floatFromInt(gh));
-        const scale_w = @as(f64, @floatFromInt(base)) / @as(f64, @floatFromInt(gw));
-        const max_src = @as(f64, @floatFromInt(base - 1));
-        for (0..gh) |r| {
-            const src_h = std.math.clamp(scale_h * (@as(f64, @floatFromInt(r)) + 0.5) - 0.5, 0.0, max_src);
-            const h0: u32 = @intFromFloat(@floor(src_h));
-            const h1: u32 = @min(h0 + 1, base - 1);
-            const wy: f32 = @floatCast(src_h - @as(f64, @floatFromInt(h0)));
-            const wy0 = 1.0 - wy;
-            for (0..gw) |c| {
-                const src_w = std.math.clamp(scale_w * (@as(f64, @floatFromInt(c)) + 0.5) - 0.5, 0.0, max_src);
-                const w0_idx: u32 = @intFromFloat(@floor(src_w));
-                const w1_idx: u32 = @min(w0_idx + 1, base - 1);
-                const wx: f32 = @floatCast(src_w - @as(f64, @floatFromInt(w0_idx)));
-                const wx0 = 1.0 - wx;
-                const k = r * gw + c;
-                idx00[k] = h0 * base + w0_idx;
-                idx01[k] = h0 * base + w1_idx;
-                idx10[k] = h1 * base + w0_idx;
-                idx11[k] = h1 * base + w1_idx;
-                w00[k] = wy0 * wx0;
-                w01[k] = wy0 * wx;
-                w10[k] = wy * wx0;
-                w11[k] = wy * wx;
-            }
-        }
+        try fillAbsPosembGrid(self.gpa, base, gh, gw, idx00, idx01, idx10, idx11, w00, w01, w10, w11);
         const n_c: c_int = @intCast(n_dst);
         const t00 = try o.binary(.mul, try o.take(pos_f32, try o.own(try mlx.newData(idx00.ptr, &[_]c_int{n_c}, .uint32)), 0), try o.own(try mlx.newData(w00.ptr, &[_]c_int{ n_c, 1 }, .float32)));
         const t01 = try o.binary(.mul, try o.take(pos_f32, try o.own(try mlx.newData(idx01.ptr, &[_]c_int{n_c}, .uint32)), 0), try o.own(try mlx.newData(w01.ptr, &[_]c_int{ n_c, 1 }, .float32)));
@@ -873,6 +848,87 @@ pub const Tower = struct {
             resampled = try o.concat(&.{ cls_pos, resampled }, 0);
         }
         return o.reshape(resampled, &.{ 1, n_c + cls_off, d });
+    }
+
+    fn fillAbsPosembGrid(
+        gpa: std.mem.Allocator,
+        base: u32,
+        gh: u32,
+        gw: u32,
+        idx00: []u32,
+        idx01: []u32,
+        idx10: []u32,
+        idx11: []u32,
+        w00: []f32,
+        w01: []f32,
+        w10: []f32,
+        w11: []f32,
+    ) !void {
+        if (gh == 0 or gw == 0) return;
+        const cw0 = try gpa.alloc(u32, gw);
+        defer gpa.free(cw0);
+        const cw1 = try gpa.alloc(u32, gw);
+        defer gpa.free(cw1);
+        const cwx = try gpa.alloc(f32, gw);
+        defer gpa.free(cwx);
+        const cwx0 = try gpa.alloc(f32, gw);
+        defer gpa.free(cwx0);
+
+        const scale_h = @as(f64, @floatFromInt(base)) / @as(f64, @floatFromInt(gh));
+        const scale_w = @as(f64, @floatFromInt(base)) / @as(f64, @floatFromInt(gw));
+        const max_src = @as(f64, @floatFromInt(base - 1));
+        for (0..gw) |c| {
+            const src_w = std.math.clamp(scale_w * (@as(f64, @floatFromInt(c)) + 0.5) - 0.5, 0.0, max_src);
+            const w0_idx: u32 = @intFromFloat(@floor(src_w));
+            cw0[c] = w0_idx;
+            cw1[c] = @min(w0_idx + 1, base - 1);
+            const wx: f32 = @floatCast(src_w - @as(f64, @floatFromInt(w0_idx)));
+            cwx[c] = wx;
+            cwx0[c] = 1.0 - wx;
+        }
+
+        const V8u = @Vector(8, u32);
+        const V8f = @Vector(8, f32);
+        for (0..gh) |r| {
+            const src_h = std.math.clamp(scale_h * (@as(f64, @floatFromInt(r)) + 0.5) - 0.5, 0.0, max_src);
+            const h0: u32 = @intFromFloat(@floor(src_h));
+            const h1: u32 = @min(h0 + 1, base - 1);
+            const wy: f32 = @floatCast(src_h - @as(f64, @floatFromInt(h0)));
+            const wy0 = 1.0 - wy;
+            const h0b = h0 * base;
+            const h1b = h1 * base;
+            const h0bv: V8u = @splat(h0b);
+            const h1bv: V8u = @splat(h1b);
+            const wyv: V8f = @splat(wy);
+            const wy0v: V8f = @splat(wy0);
+            const row = r * gw;
+            var c: usize = 0;
+            while (c + 8 <= gw) : (c += 8) {
+                const w0v: V8u = cw0[c..][0..8].*;
+                const w1v: V8u = cw1[c..][0..8].*;
+                const wxv: V8f = cwx[c..][0..8].*;
+                const wx0v: V8f = cwx0[c..][0..8].*;
+                idx00[row + c ..][0..8].* = h0bv + w0v;
+                idx01[row + c ..][0..8].* = h0bv + w1v;
+                idx10[row + c ..][0..8].* = h1bv + w0v;
+                idx11[row + c ..][0..8].* = h1bv + w1v;
+                w00[row + c ..][0..8].* = wy0v * wx0v;
+                w01[row + c ..][0..8].* = wy0v * wxv;
+                w10[row + c ..][0..8].* = wyv * wx0v;
+                w11[row + c ..][0..8].* = wyv * wxv;
+            }
+            while (c < gw) : (c += 1) {
+                const k = row + c;
+                idx00[k] = h0b + cw0[c];
+                idx01[k] = h0b + cw1[c];
+                idx10[k] = h1b + cw0[c];
+                idx11[k] = h1b + cw1[c];
+                w00[k] = wy0 * cwx0[c];
+                w01[k] = wy0 * cwx[c];
+                w10[k] = wy * cwx0[c];
+                w11[k] = wy * cwx[c];
+            }
+        }
     }
 
     fn conv3x3S2P1(
@@ -1240,5 +1296,76 @@ test "step5 vision: Tower.init refuses missing affine scales/biases and required
         defer t.deinit();
         try testing.expect(t.blocks[0].c_proj.affine == null);
         try testing.expect(t.blocks[0].c_fc.affine != null);
+    }
+}
+
+test "step5 vision: fillAbsPosembGrid SIMD matches scalar bit-for-bit across empty, sub-vector, exact, and odd widths" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const scalar = struct {
+        fn run(base: u32, gh: u32, gw: u32, idx00: []u32, idx01: []u32, idx10: []u32, idx11: []u32, w00: []f32, w01: []f32, w10: []f32, w11: []f32) void {
+            if (gh == 0 or gw == 0) return;
+            const scale_h = @as(f64, @floatFromInt(base)) / @as(f64, @floatFromInt(gh));
+            const scale_w = @as(f64, @floatFromInt(base)) / @as(f64, @floatFromInt(gw));
+            const max_src = @as(f64, @floatFromInt(base - 1));
+            for (0..gh) |r| {
+                const src_h = std.math.clamp(scale_h * (@as(f64, @floatFromInt(r)) + 0.5) - 0.5, 0.0, max_src);
+                const h0: u32 = @intFromFloat(@floor(src_h));
+                const h1: u32 = @min(h0 + 1, base - 1);
+                const wy: f32 = @floatCast(src_h - @as(f64, @floatFromInt(h0)));
+                const wy0 = 1.0 - wy;
+                for (0..gw) |c| {
+                    const src_w = std.math.clamp(scale_w * (@as(f64, @floatFromInt(c)) + 0.5) - 0.5, 0.0, max_src);
+                    const w0_idx: u32 = @intFromFloat(@floor(src_w));
+                    const w1_idx: u32 = @min(w0_idx + 1, base - 1);
+                    const wx: f32 = @floatCast(src_w - @as(f64, @floatFromInt(w0_idx)));
+                    const wx0 = 1.0 - wx;
+                    const k = r * gw + c;
+                    idx00[k] = h0 * base + w0_idx;
+                    idx01[k] = h0 * base + w1_idx;
+                    idx10[k] = h1 * base + w0_idx;
+                    idx11[k] = h1 * base + w1_idx;
+                    w00[k] = wy0 * wx0;
+                    w01[k] = wy0 * wx;
+                    w10[k] = wy * wx0;
+                    w11[k] = wy * wx;
+                }
+            }
+        }
+    }.run;
+
+    const Case = struct { base: u32, gh: u32, gw: u32 };
+    const cases = [_]Case{
+        .{ .base = 16, .gh = 0, .gw = 8 },
+        .{ .base = 16, .gh = 1, .gw = 1 },
+        .{ .base = 16, .gh = 3, .gw = 7 }, // sub-vector gw
+        .{ .base = 16, .gh = 8, .gw = 8 }, // exact 8
+        .{ .base = 36, .gh = 11, .gw = 17 }, // 2x8 + 1 tail
+        .{ .base = 36, .gh = 24, .gw = 31 }, // 3x8 + 7 tail
+    };
+    for (cases) |c| {
+        const n = @as(usize, c.gh) * c.gw;
+        var wi: [4][]u32 = undefined;
+        var ww: [4][]f32 = undefined;
+        var gi: [4][]u32 = undefined;
+        var gw_arr: [4][]f32 = undefined;
+        inline for (0..4) |k| {
+            wi[k] = try a.alloc(u32, n);
+            ww[k] = try a.alloc(f32, n);
+            gi[k] = try a.alloc(u32, n);
+            gw_arr[k] = try a.alloc(f32, n);
+        }
+        defer inline for (0..4) |k| {
+            a.free(wi[k]);
+            a.free(ww[k]);
+            a.free(gi[k]);
+            a.free(gw_arr[k]);
+        };
+        scalar(c.base, c.gh, c.gw, wi[0], wi[1], wi[2], wi[3], ww[0], ww[1], ww[2], ww[3]);
+        try Tower.fillAbsPosembGrid(a, c.base, c.gh, c.gw, gi[0], gi[1], gi[2], gi[3], gw_arr[0], gw_arr[1], gw_arr[2], gw_arr[3]);
+        inline for (0..4) |k| {
+            try testing.expectEqualSlices(u32, wi[k], gi[k]);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ww[k]), std.mem.sliceAsBytes(gw_arr[k]));
+        }
     }
 }

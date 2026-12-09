@@ -175,21 +175,65 @@ const Stripe = struct {
         return .{ .order = order, .unique = unique, .wire = wire, .marks = marks };
     }
 
+    fn fillIotaU32(out: []u32) void {
+        const V8 = @Vector(8, u32);
+        const iota8: V8 = std.simd.iota(u32, 8);
+        var i: usize = 0;
+        while (i + 8 <= out.len) : (i += 8) {
+            out[i..][0..8].* = @as(V8, @splat(@as(u32, @intCast(i)))) + iota8;
+        }
+        while (i < out.len) : (i += 1) out[i] = @intCast(i);
+    }
+
+    fn packRadixKeys(ids: []const u32, dst: []u64) u32 {
+        std.debug.assert(dst.len == ids.len);
+        const V4u32 = @Vector(4, u32);
+        const V4u64 = @Vector(4, u64);
+        const iota4: V4u64 = .{ 0, 1, 2, 3 };
+        const sh32: @Vector(4, u6) = @splat(32);
+        var max_v: V4u32 = @splat(0);
+        var i: usize = 0;
+        while (i + 4 <= ids.len) : (i += 4) {
+            const id_v: V4u32 = ids[i..][0..4].*;
+            max_v = @max(max_v, id_v);
+            const hi: V4u64 = @as(V4u64, id_v) << sh32;
+            const lo: V4u64 = @as(V4u64, @splat(@as(u64, i))) + iota4;
+            dst[i..][0..4].* = hi | lo;
+        }
+        var max: u32 = @reduce(.Max, max_v);
+        while (i < ids.len) : (i += 1) {
+            const id = ids[i];
+            dst[i] = @as(u64, id) << 32 | i;
+            max = @max(max, id);
+        }
+        return max;
+    }
+
+    fn unpackRadixOrder(src: []const u64, order: []u32) void {
+        std.debug.assert(order.len == src.len);
+        const V4u64 = @Vector(4, u64);
+        const V4u32 = @Vector(4, u32);
+        var i: usize = 0;
+        while (i + 4 <= order.len) : (i += 4) {
+            const kv: V4u64 = src[i..][0..4].*;
+            order[i..][0..4].* = @as(V4u32, @truncate(kv));
+        }
+        while (i < order.len) : (i += 1) order[i] = @truncate(src[i]);
+    }
+
     /// Positions of `ids` ordered by id, ties by position (`less`'s stable order): an LSD radix sort over the bits the
     /// ids use, 11 a pass.
     fn sortById(gpa: std.mem.Allocator, ids: []const u32, order: []u32) void {
-        for (order, 0..) |*pos, i| pos.* = @intCast(i);
         const keys = if (ids.len < WIDE_READ_ROWS) null else gpa.alloc(u64, 2 * ids.len) catch null;
-        const both = keys orelse return std.mem.sort(u32, order, ids, less);
+        const both = keys orelse {
+            fillIotaU32(order);
+            return std.mem.sort(u32, order, ids, less);
+        };
         defer gpa.free(both);
         const bits = 11;
         var src = both[0..ids.len];
         var dst = both[ids.len..];
-        var max: u32 = 0;
-        for (src, ids, 0..) |*key, id, i| {
-            key.* = @as(u64, id) << 32 | i;
-            max = @max(max, id);
-        }
+        const max = packRadixKeys(ids, src);
         var shift: u7 = 32;
         while (shift < 64 and max >> @intCast(shift - 32) != 0) : (shift += bits) {
             var count: [1 << bits]u32 = @splat(0);
@@ -207,7 +251,7 @@ const Stripe = struct {
             }
             std.mem.swap([]u64, &src, &dst);
         }
-        for (order, src) |*pos, key| pos.* = @truncate(key);
+        unpackRadixOrder(src, order);
     }
 
     fn readDeferred(table: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Table.Raw {
@@ -878,7 +922,7 @@ pub const Table = struct {
                 const heap_only = if (n > stack_only.len) try gpa.alloc(u32, n) else null;
                 defer if (heap_only) |h| gpa.free(h);
                 const only = heap_only orelse stack_only[0..n];
-                for (only, 0..) |*dst, i| dst.* = @intCast(i);
+                Stripe.fillIotaU32(only);
                 sortPositionsByRowId(ids, only);
                 try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, ctx, ids, only, w, sc);
                 return .{ .w = w, .s = sc };
@@ -3936,4 +3980,66 @@ test "engram Prefetch.isReady reports false only for pending items of an active 
     pf.ended.store(false, .release);
     pf.abandoned.store(true, .release);
     try testing.expect(pf.isReady(7, 0, 0));
+}
+
+test "engram Stripe radix SIMD helpers match scalar across lengths, lanes, and u32 boundaries" {
+    const lengths = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, WIDE_READ_ROWS + 7 };
+    var prng = std.Random.DefaultPrng.init(0xE46A_5017);
+    const rnd = prng.random();
+    for (lengths) |n| {
+        const ids = try testing.allocator.alloc(u32, n);
+        defer testing.allocator.free(ids);
+        for (ids, 0..) |*id, i| {
+            id.* = switch (i % 9) {
+                0 => 0,
+                1 => std.math.maxInt(u32),
+                2 => std.math.maxInt(u32) - 1,
+                3 => 0x8000_0000,
+                else => rnd.int(u32),
+            };
+        }
+        // fillIotaU32 parity
+        const iota = try testing.allocator.alloc(u32, n);
+        defer testing.allocator.free(iota);
+        Stripe.fillIotaU32(iota);
+        for (iota, 0..) |v, i| try testing.expectEqual(@as(u32, @intCast(i)), v);
+
+        // packRadixKeys + unpackRadixOrder parity
+        const want_keys = try testing.allocator.alloc(u64, n);
+        defer testing.allocator.free(want_keys);
+        const got_keys = try testing.allocator.alloc(u64, n);
+        defer testing.allocator.free(got_keys);
+        var want_max: u32 = 0;
+        for (want_keys, ids, 0..) |*k, id, i| {
+            k.* = @as(u64, id) << 32 | i;
+            want_max = @max(want_max, id);
+        }
+        const got_max = Stripe.packRadixKeys(ids, got_keys);
+        try testing.expectEqual(want_max, got_max);
+        try testing.expectEqualSlices(u64, want_keys, got_keys);
+
+        const want_order = try testing.allocator.alloc(u32, n);
+        defer testing.allocator.free(want_order);
+        const got_order = try testing.allocator.alloc(u32, n);
+        defer testing.allocator.free(got_order);
+        for (want_order, got_keys) |*o, k| o.* = @truncate(k);
+        Stripe.unpackRadixOrder(got_keys, got_order);
+        try testing.expectEqualSlices(u32, want_order, got_order);
+
+        // Full Stripe.sortById stability & parity against std.mem.sort(less)
+        if (n <= 17 or n == WIDE_READ_ROWS + 7) {
+            for (want_order, 0..) |*o, i| o.* = @intCast(i);
+            std.mem.sort(u32, want_order, ids, Stripe.less);
+            Stripe.sortById(testing.allocator, ids, got_order);
+            try testing.expectEqualSlices(u32, want_order, got_order);
+        }
+    }
+
+    // Max id at each lane position 0..3.
+    for (0..4) |lane| {
+        var ids = [_]u32{ 5, 5, 5, 5, 5, 5, 5, 5 };
+        ids[lane] = std.math.maxInt(u32);
+        var keys: [8]u64 = undefined;
+        try testing.expectEqual(std.math.maxInt(u32), Stripe.packRadixKeys(&ids, &keys));
+    }
 }

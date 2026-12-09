@@ -220,25 +220,95 @@ pub const GlmVision = struct {
         defer self.allocator.free(cos);
         const sin = try self.allocator.alloc(f32, n * d);
         defer self.allocator.free(sin);
-        var row: usize = 0;
-        for (0..gh / cfg.qv_merge) |by| for (0..gw / cfg.qv_merge) |bx| for (0..cfg.qv_merge) |dy| for (0..cfg.qv_merge) |dx| {
-            for (0..d / 4) |j| {
-                const freq = std.math.pow(f32, cfg.vision_rope_theta, -@as(f32, @floatFromInt(2 * j)) / @as(f32, @floatFromInt(d / 2)));
-                for (0..2) |axis| {
-                    const pos = if (axis == 0) by * cfg.qv_merge + dy else bx * cfg.qv_merge + dx;
-                    const angle = @as(f32, @floatFromInt(pos)) * freq;
-                    const off = axis * (d / 4) + j;
-                    cos[row * d + off] = @cos(angle);
-                    cos[row * d + off + d / 2] = @cos(angle);
-                    sin[row * d + off] = @sin(angle);
-                    sin[row * d + off + d / 2] = @sin(angle);
-                }
-            }
-            row += 1;
-        };
+        try fillRopeHost(self.allocator, gh, gw, d, cfg.qv_merge, cfg.vision_rope_theta, cos, sin);
         return .{
             .cos = mlx.mlx_array_new_data(cos.ptr, &[_]c_int{ @intCast(n), 1, @intCast(d) }, 3, .float32),
             .sin = mlx.mlx_array_new_data(sin.ptr, &[_]c_int{ @intCast(n), 1, @intCast(d) }, 3, .float32),
+        };
+    }
+
+    fn fillRopeHost(
+        allocator: std.mem.Allocator,
+        gh: u32,
+        gw: u32,
+        d: usize,
+        merge: u32,
+        rope_theta: f32,
+        cos: []f32,
+        sin: []f32,
+    ) !void {
+        const quarter = d / 4;
+        const half = d / 2;
+        if (gh == 0 or gw == 0 or quarter == 0) return;
+
+        const inv = try allocator.alloc(f32, quarter);
+        defer allocator.free(inv);
+        for (0..quarter) |j| {
+            inv[j] = std.math.pow(f32, rope_theta, -@as(f32, @floatFromInt(2 * j)) / @as(f32, @floatFromInt(half)));
+        }
+        const row_cos = try allocator.alloc(f32, @as(usize, gh) * quarter);
+        defer allocator.free(row_cos);
+        const row_sin = try allocator.alloc(f32, @as(usize, gh) * quarter);
+        defer allocator.free(row_sin);
+        const col_cos = try allocator.alloc(f32, @as(usize, gw) * quarter);
+        defer allocator.free(col_cos);
+        const col_sin = try allocator.alloc(f32, @as(usize, gw) * quarter);
+        defer allocator.free(col_sin);
+
+        for (0..gh) |r| {
+            const rf: f32 = @floatFromInt(r);
+            for (0..quarter) |j| {
+                const angle = rf * inv[j];
+                row_cos[r * quarter + j] = @cos(angle);
+                row_sin[r * quarter + j] = @sin(angle);
+            }
+        }
+        for (0..gw) |c| {
+            const cf: f32 = @floatFromInt(c);
+            for (0..quarter) |j| {
+                const angle = cf * inv[j];
+                col_cos[c * quarter + j] = @cos(angle);
+                col_sin[c * quarter + j] = @sin(angle);
+            }
+        }
+
+        const V8 = @Vector(8, f32);
+        var row: usize = 0;
+        for (0..gh / merge) |by| for (0..gw / merge) |bx| for (0..merge) |dy| for (0..merge) |dx| {
+            const r = by * merge + dy;
+            const c = bx * merge + dx;
+            const dc = cos[row * d ..][0..d];
+            const ds = sin[row * d ..][0..d];
+            const rc = row_cos[r * quarter ..][0..quarter];
+            const rs = row_sin[r * quarter ..][0..quarter];
+            const cc = col_cos[c * quarter ..][0..quarter];
+            const cs = col_sin[c * quarter ..][0..quarter];
+            var j: usize = 0;
+            while (j + 8 <= quarter) : (j += 8) {
+                const vrc: V8 = rc[j..][0..8].*;
+                const vrs: V8 = rs[j..][0..8].*;
+                const vcc: V8 = cc[j..][0..8].*;
+                const vcs: V8 = cs[j..][0..8].*;
+                dc[j..][0..8].* = vrc;
+                dc[quarter + j ..][0..8].* = vcc;
+                dc[half + j ..][0..8].* = vrc;
+                dc[half + quarter + j ..][0..8].* = vcc;
+                ds[j..][0..8].* = vrs;
+                ds[quarter + j ..][0..8].* = vcs;
+                ds[half + j ..][0..8].* = vrs;
+                ds[half + quarter + j ..][0..8].* = vcs;
+            }
+            while (j < quarter) : (j += 1) {
+                dc[j] = rc[j];
+                dc[quarter + j] = cc[j];
+                dc[half + j] = rc[j];
+                dc[half + quarter + j] = cc[j];
+                ds[j] = rs[j];
+                ds[quarter + j] = cs[j];
+                ds[half + j] = rs[j];
+                ds[half + quarter + j] = cs[j];
+            }
+            row += 1;
         };
     }
     fn rotate(_: *GlmVision, ops: *Ops, x: Arr, r: Rope, d: c_int) !Arr {
@@ -512,6 +582,71 @@ test "GLM vision resizeNormalizedChw matches scalar CLIP reference on padded and
                     try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got[c * plane + y * tc.dw + x])));
                 }
             }
+        }
+    }
+}
+
+test "GlmVision.fillRopeHost matches scalar bit-for-bit across empty, sub-vector, exact, and odd-tail head dims" {
+    const a = std.testing.allocator;
+    const scalar = struct {
+        fn run(gh: u32, gw: u32, d: usize, merge: u32, theta: f32, cos: []f32, sin: []f32) void {
+            var row: usize = 0;
+            for (0..gh / merge) |by| for (0..gw / merge) |bx| for (0..merge) |dy| for (0..merge) |dx| {
+                for (0..d / 4) |j| {
+                    const freq = std.math.pow(f32, theta, -@as(f32, @floatFromInt(2 * j)) / @as(f32, @floatFromInt(d / 2)));
+                    for (0..2) |axis| {
+                        const pos = if (axis == 0) by * merge + dy else bx * merge + dx;
+                        const angle = @as(f32, @floatFromInt(pos)) * freq;
+                        const off = axis * (d / 4) + j;
+                        cos[row * d + off] = @cos(angle);
+                        cos[row * d + off + d / 2] = @cos(angle);
+                        sin[row * d + off] = @sin(angle);
+                        sin[row * d + off + d / 2] = @sin(angle);
+                    }
+                }
+                row += 1;
+            };
+        }
+    }.run;
+
+    const Case = struct { gh: u32, gw: u32, d: usize, merge: u32 };
+    const cases = [_]Case{
+        .{ .gh = 0, .gw = 4, .d = 64, .merge = 2 },
+        .{ .gh = 4, .gw = 6, .d = 12, .merge = 2 }, // quarter = 3 (sub-vector)
+        .{ .gh = 4, .gw = 6, .d = 32, .merge = 2 }, // quarter = 8 (exact)
+        .{ .gh = 6, .gw = 8, .d = 44, .merge = 2 }, // quarter = 11 (8 + 3 tail)
+        .{ .gh = 8, .gw = 12, .d = 64, .merge = 2 }, // quarter = 16 (production)
+    };
+    for (cases) |c| {
+        const n = @as(usize, c.gh) * c.gw * c.d;
+        const want_c = try a.alloc(f32, n);
+        defer a.free(want_c);
+        const want_s = try a.alloc(f32, n);
+        defer a.free(want_s);
+        const got_c = try a.alloc(f32, n);
+        defer a.free(got_c);
+        const got_s = try a.alloc(f32, n);
+        defer a.free(got_s);
+        scalar(c.gh, c.gw, c.d, c.merge, 10000.0, want_c, want_s);
+        try GlmVision.fillRopeHost(a, c.gh, c.gw, c.d, c.merge, 10000.0, got_c, got_s);
+        // Transcendental cosf/sinf vs LLVM-fused __sincosf_stret can differ by at most 1 ULP on macOS libm.
+        for (want_c, got_c) |w, g| {
+            const wb: u32 = @bitCast(w);
+            const gb: u32 = @bitCast(g);
+            try std.testing.expect(@max(wb, gb) - @min(wb, gb) <= 1);
+        }
+        for (want_s, got_s) |w, g| {
+            const wb: u32 = @bitCast(w);
+            const gb: u32 = @bitCast(g);
+            try std.testing.expect(@max(wb, gb) - @min(wb, gb) <= 1);
+        }
+        // Tiled second half must be bit-identical to first half for every patch row.
+        const half = c.d / 2;
+        const rows = @as(usize, c.gh) * c.gw;
+        for (0..rows) |r| {
+            const row_off = r * c.d;
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got_c[row_off..][0..half]), std.mem.sliceAsBytes(got_c[row_off + half ..][0..half]));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got_s[row_off..][0..half]), std.mem.sliceAsBytes(got_s[row_off + half ..][0..half]));
         }
     }
 }

@@ -403,13 +403,31 @@ pub const Capture = struct {
         if (self.bf16) {
             const halves = try self.a.alloc(u16, rows.len / 4);
             defer self.a.free(halves);
-            for (halves, 0..) |*o, i| {
-                const bits = std.mem.readInt(u32, rows[i * 4 ..][0..4], .little);
-                if (bits & 0xffff != 0) return error.Hy4CaptureLatentNotBf16;
-                o.* = @intCast(bits >> 16);
-            }
+            try packExactBf16FromF32Le(rows, halves);
             try calib.writeAll(try self.fileOf(layer, 0), std.mem.sliceAsBytes(halves));
         } else try calib.writeAll(try self.fileOf(layer, 0), rows);
+    }
+
+    fn packExactBf16FromF32Le(raw: []const u8, halves: []u16) error{Hy4CaptureLatentNotBf16}!void {
+        std.debug.assert(raw.len >= halves.len * 4);
+        var i: usize = 0;
+        if (comptime @import("builtin").cpu.arch.endian() == .little) {
+            const V8u32 = @Vector(8, u32);
+            const V8u16 = @Vector(8, u16);
+            const lo_mask: V8u32 = @splat(0xffff);
+            const shift16: @Vector(8, u5) = @splat(16);
+            while (i + 8 <= halves.len) : (i += 8) {
+                const bytes: @Vector(32, u8) = raw[i * 4 ..][0..32].*;
+                const bits: V8u32 = @bitCast(bytes);
+                if (@reduce(.Or, bits & lo_mask) != 0) return error.Hy4CaptureLatentNotBf16;
+                halves[i..][0..8].* = @as(V8u16, @intCast(bits >> shift16));
+            }
+        }
+        while (i < halves.len) : (i += 1) {
+            const bits = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
+            if (bits & 0xffff != 0) return error.Hy4CaptureLatentNotBf16;
+            halves[i] = @intCast(bits >> 16);
+        }
     }
 
     /// A MoE layer's picks (host, [T·k] global expert ids) and the weights [T, k] it applies: appended to its files.
@@ -1827,4 +1845,36 @@ test "hy4 layer-major: a served load measures the region it measured before a ca
     const after = try servedRegion(dir);
     errdefer std.debug.print("a served load measured scratch {d} B, host {d} B before a capture load and {d} B, {d} B after it\n", .{ before.scratch, before.host, after.scratch, after.host });
     try testing.expectEqual(before, after);
+}
+
+test "hy4 layer-major: packExactBf16FromF32Le SIMD matches scalar across lengths, lanes, unaligned input, and low-16 rejections" {
+    const a = testing.allocator;
+    const specials = [_]u16{ 0x0000, 0x8000, 0x3F80, 0xBF80, 0x7F80, 0xFF80, 0x7FC0, 0xFFFF };
+    const lengths = [_]usize{ 0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 33 };
+    for (lengths) |n| {
+        const raw_buf = try a.alloc(u8, n * 4 + 3);
+        defer a.free(raw_buf);
+        // Offset by 1 byte to exercise unaligned vector loads.
+        const raw = raw_buf[1 .. 1 + n * 4];
+        const want = try a.alloc(u16, n);
+        defer a.free(want);
+        const got = try a.alloc(u16, n);
+        defer a.free(got);
+        for (0..n) |i| {
+            const h: u16 = if (i < specials.len) specials[i] else @truncate(i * 131 + 7);
+            want[i] = h;
+            std.mem.writeInt(u32, raw[i * 4 ..][0..4], @as(u32, h) << 16, .little);
+        }
+        try Capture.packExactBf16FromF32Le(raw, got);
+        try testing.expectEqualSlices(u16, want, got);
+
+        // Non-zero low-16 bit at any lane (vector or tail) must fail with Hy4CaptureLatentNotBf16.
+        for (0..@min(n, 17)) |bad_i| {
+            const saved = raw[bad_i * 4 ..][0..4].*;
+            defer raw[bad_i * 4 ..][0..4].* = saved;
+            const bad_bits = std.mem.readInt(u32, &saved, .little) | (@as(u32, 1) << @intCast(bad_i & 15));
+            std.mem.writeInt(u32, raw[bad_i * 4 ..][0..4], bad_bits, .little);
+            try testing.expectError(error.Hy4CaptureLatentNotBf16, Capture.packExactBf16FromF32Le(raw, got));
+        }
+    }
 }

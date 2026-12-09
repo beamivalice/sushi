@@ -193,10 +193,64 @@ pub const GroupCache = struct {
     }
 
     fn victim(self: *const GroupCache) u16 {
+        return victimSlot(self.slot_to_expert, self.ages);
+    }
+
+    fn victimSlot(slot_to_expert: []const u16, ages: []const u64) u16 {
+        const n = slot_to_expert.len;
+        std.debug.assert(ages.len == n);
+        if (n == 0) return 0;
+
+        // First scan for the lowest-index empty slot (`maxInt(u16)`), 8 lanes at a time.
+        const V8u16 = @Vector(8, u16);
+        const empty_v: V8u16 = @splat(std.math.maxInt(u16));
+        var i: usize = 0;
+        while (i + 8 <= n) : (i += 8) {
+            const v: V8u16 = slot_to_expert[i..][0..8].*;
+            const eq = v == empty_v;
+            if (@reduce(.Or, eq)) return @intCast(i + std.simd.firstTrue(eq).?);
+        }
+        while (i < n) : (i += 1) {
+            if (slot_to_expert[i] == std.math.maxInt(u16)) return @intCast(i);
+        }
+
+        // All slots occupied: find lowest-index minimum age, 4 u64 lanes at a time.
+        if (n >= 4) {
+            const V4u64 = @Vector(4, u64);
+            const V4u32 = @Vector(4, u32);
+            const iota4: V4u32 = .{ 0, 1, 2, 3 };
+            var best_age_v: V4u64 = ages[0..4].*;
+            var best_idx_v: V4u32 = iota4;
+            var j: usize = 4;
+            while (j + 4 <= n) : (j += 4) {
+                const av: V4u64 = ages[j..][0..4].*;
+                const iv: V4u32 = @as(V4u32, @splat(@as(u32, @intCast(j)))) + iota4;
+                const lt = av < best_age_v;
+                best_age_v = @select(u64, lt, av, best_age_v);
+                best_idx_v = @select(u32, lt, iv, best_idx_v);
+            }
+            var best_age: u64 = best_age_v[0];
+            var best_idx: u32 = best_idx_v[0];
+            inline for (1..4) |lane| {
+                const a = best_age_v[lane];
+                const idx = best_idx_v[lane];
+                if (a < best_age or (a == best_age and idx < best_idx)) {
+                    best_age = a;
+                    best_idx = idx;
+                }
+            }
+            while (j < n) : (j += 1) {
+                if (ages[j] < best_age) {
+                    best_age = ages[j];
+                    best_idx = @intCast(j);
+                }
+            }
+            return @intCast(best_idx);
+        }
+
         var best: u16 = 0;
-        for (self.slot_to_expert, 0..) |expert, i| {
-            if (expert == std.math.maxInt(u16)) return @intCast(i);
-            if (self.ages[i] < self.ages[best]) best = @intCast(i);
+        for (1..n) |k| {
+            if (ages[k] < ages[best]) best = @intCast(k);
         }
         return best;
     }
@@ -1306,4 +1360,63 @@ test "expert_stream profile visitWeightedAllot: unpromotable middle tier does no
     try t.expectEqual(@as(u64, 95), out[2]);
     try t.expectEqual(@as(u64, 25), out[1]);
     try t.expectEqual(@as(u64, 20), out[0]);
+}
+
+test "expert_stream GroupCache.victimSlot: SIMD matches scalar across empty, sub-vector, tails, lanes, and tie-breaks" {
+    const t = std.testing;
+    const scalar = struct {
+        fn run(slot_to_expert: []const u16, ages: []const u64) u16 {
+            var best: u16 = 0;
+            for (slot_to_expert, 0..) |expert, i| {
+                if (expert == std.math.maxInt(u16)) return @intCast(i);
+                if (ages[i] < ages[best]) best = @intCast(i);
+            }
+            return best;
+        }
+    }.run;
+
+    // Empty slice
+    try t.expectEqual(@as(u16, 0), GroupCache.victimSlot(&.{}, &.{}));
+
+    const lengths = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 35, 64, 129 };
+    var prng = std.Random.DefaultPrng.init(0xCAC4_E001);
+    const rnd = prng.random();
+    for (lengths) |n| {
+        const s2e = try t.allocator.alloc(u16, n);
+        defer t.allocator.free(s2e);
+        const ages = try t.allocator.alloc(u64, n);
+        defer t.allocator.free(ages);
+
+        // 1. All occupied, random ages with ties + boundary values (0 and maxInt(u64)).
+        for (0..n) |i| {
+            s2e[i] = @intCast(i % 1000);
+            ages[i] = switch (i % 7) {
+                0 => std.math.maxInt(u64),
+                1 => 10,
+                2 => 10,
+                else => rnd.uintLessThan(u64, 50) + 1,
+            };
+        }
+        try t.expectEqual(scalar(s2e, ages), GroupCache.victimSlot(s2e, ages));
+
+        // 2. Place unique minimum at every lane position in first chunk and tail.
+        for (0..@min(n, 17)) |pos| {
+            @memset(ages, std.math.maxInt(u64));
+            ages[pos] = 0;
+            try t.expectEqual(scalar(s2e, ages), GroupCache.victimSlot(s2e, ages));
+            // Also test equal minimum tie-break with a later duplicate.
+            if (pos + 1 < n) {
+                ages[n - 1] = 0;
+                try t.expectEqual(scalar(s2e, ages), GroupCache.victimSlot(s2e, ages));
+            }
+        }
+
+        // 3. Place empty slot (`maxInt(u16)`) at every lane position (including tail & multiple empties).
+        for (0..@min(n, 17)) |pos| {
+            for (0..n) |i| s2e[i] = @intCast(i % 1000);
+            s2e[pos] = std.math.maxInt(u16);
+            if (pos + 3 < n) s2e[pos + 3] = std.math.maxInt(u16);
+            try t.expectEqual(scalar(s2e, ages), GroupCache.victimSlot(s2e, ages));
+        }
+    }
 }

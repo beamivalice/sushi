@@ -2848,11 +2848,82 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
     }
     if (diagEnvOnCached(&qwen4_common.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms\n", .{ seq_len, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
     if (need_host) {
-        std.debug.assert(pk.len == host.len);
-        for (host, 0..) |v, i| {
+        f32SliceToBf16Rne(host, pk);
+    }
+}
+
+/// Converts `src` float32 values to round-to-nearest-even BF16 words in `dst` using 8-lane SIMD.
+fn f32SliceToBf16Rne(src: []const f32, dst: []u16) void {
+    std.debug.assert(dst.len == src.len);
+    const V8u32 = @Vector(8, u32);
+    const V8u16 = @Vector(8, u16);
+    const shift16: @Vector(8, u5) = @splat(16);
+    const bias: V8u32 = @splat(0x7FFF);
+    const ones: V8u32 = @splat(1);
+    var i: usize = 0;
+    while (i + 8 <= src.len) : (i += 8) {
+        const u: V8u32 = @bitCast(src[i..][0..8].*);
+        const rounded = u +% bias +% ((u >> shift16) & ones);
+        dst[i..][0..8].* = @as(V8u16, @intCast(rounded >> shift16));
+    }
+    while (i < src.len) : (i += 1) {
+        const u: u32 = @bitCast(src[i]);
+        const rounded = u +% 0x7FFF +% ((u >> 16) & 1);
+        dst[i] = @intCast(rounded >> 16);
+    }
+}
+
+test "f32SliceToBf16Rne: SIMD matches scalar across lengths, lanes, and IEEE-754 edge cases" {
+    const t = std.testing;
+    const scalar = struct {
+        fn run(v: f32) u16 {
             const u: u32 = @bitCast(v);
             const rounded = u +% 0x7FFF +% ((u >> 16) & 1);
-            pk[i] = @intCast(rounded >> 16);
+            return @intCast(rounded >> 16);
+        }
+    }.run;
+
+    const edges = [_]u32{
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x3F80_0000, // +1.0
+        0xBF80_0000, // -1.0
+        0x3F80_8000, // exact midpoint -> even (0x3F80)
+        0x3F81_8000, // exact midpoint -> even (0x3F82)
+        0x3F80_8001, // just above midpoint -> round up (0x3F81)
+        0x7F80_0000, // +Inf
+        0xFF80_0000, // -Inf
+        0x7FC0_0000, // qNaN
+        0x7FFF_FFFF, // max NaN payload (wrapping u32 add)
+        0xFFFF_FFFF, // max negative NaN payload (wrapping u32 add)
+        0x0000_0001, // min positive subnormal
+        0x7F7F_FFFF, // max finite f32 -> rounds to +Inf
+    };
+    const lengths = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 37 };
+    var prng = std.Random.DefaultPrng.init(0xBF16_1234);
+    const rnd = prng.random();
+
+    for (lengths) |len| {
+        const src = try t.allocator.alloc(f32, len);
+        defer t.allocator.free(src);
+        const got = try t.allocator.alloc(u16, len);
+        defer t.allocator.free(got);
+        for (src, 0..) |*x, i| {
+            x.* = if (i < edges.len) @bitCast(edges[i]) else (rnd.float(f32) - 0.5) * 1000.0;
+        }
+        f32SliceToBf16Rne(src, got);
+        for (src, got) |v, g| try t.expectEqual(scalar(v), g);
+    }
+
+    // Exercise every edge pattern at every SIMD lane offset 0..7.
+    for (edges) |bits| {
+        for (0..8) |lane| {
+            var src: [16]f32 = @splat(1.25);
+            src[lane] = @bitCast(bits);
+            src[8 + lane] = @bitCast(bits);
+            var got: [16]u16 = undefined;
+            f32SliceToBf16Rne(&src, &got);
+            for (src, got) |v, g| try t.expectEqual(scalar(v), g);
         }
     }
 }
