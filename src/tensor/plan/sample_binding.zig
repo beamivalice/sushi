@@ -215,6 +215,7 @@ pub fn Bind(comptime Spec: type) type {
                 m,
                 draw,
             );
+            errdefer p.sample.deinit();
             if (comptime has_grouped) {
                 if (Spec.groupedVerdictSpec(m, p)) |g| {
                     const caps = sample_arena.groupedVerdictCaps(g.draft, g.verify_cap, p.joined, g.logits_rows, max_group_verdict_rows);

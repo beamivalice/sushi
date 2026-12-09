@@ -32,7 +32,7 @@ pub fn prompt(a: std.mem.Allocator, dir: []const u8) ![]u32 {
 /// Counts model weights held outside an owned region: must be zero on a Cooler load.
 pub fn weightsOutsideRegions(xfm: *Trunk) !usize {
     const w = xfm.arch_state.step5.weights orelse return error.Step5ModelMissing;
-    return contract_util.weightsMapOutsideRegions(&w);
+    return contract_util.weightsMapOutsideRegions(w);
 }
 
 /// Whether the load holds an MTP-3 drafter head.

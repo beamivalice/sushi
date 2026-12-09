@@ -31,7 +31,7 @@ pub fn prompt(a: std.mem.Allocator, dir: []const u8) ![]u32 {
 /// The weights of a Cooler load held outside an owned region: every tensor the model reads is one the load placed.
 pub fn weightsOutsideRegions(xfm: *Trunk) !usize {
     const w = xfm.arch_state.hy4flash.weights orelse return error.Hy4ModelMissing;
-    return contract_util.weightsMapOutsideRegions(&w);
+    return contract_util.weightsMapOutsideRegions(w);
 }
 
 /// Whether the load holds DFly2, which a fixture that ships it drafts with.
