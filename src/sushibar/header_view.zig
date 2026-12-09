@@ -431,10 +431,12 @@ pub fn fitMenuText(buf: []u8, s: []const u8) []const u8 {
     return buf[0 .. best + ellipsis.len];
 }
 
-fn utf8Cut(s: []const u8, max: usize) usize {
-    var cut = @min(s.len, max);
-    while (cut > 0 and (s[cut] & 0xC0) == 0x80) cut -= 1;
-    return cut;
+pub fn utf8Cut(s: []const u8, max: usize) usize {
+    const cut = @min(s.len, max);
+    if (cut >= s.len) return s.len;
+    var i = cut;
+    while (i > 0 and (s[i] & 0xC0) == 0x80) i -= 1;
+    return i;
 }
 
 /// The menu bar readout's caption and value fonts (diskglance's stacked readout: 7.6 pt medium over 11.5 pt semibold),

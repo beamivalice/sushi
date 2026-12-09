@@ -304,13 +304,16 @@ pub fn writeList(w: *std.Io.Writer, registry: []const Bench, scope: ?[]const u8)
 
 pub const Stats = struct { median: f64, min: f64, max: f64 };
 
-/// Median of an even count is the mean of the middle two. `vals` is never empty and holds at most `max_rounds`.
+/// Median of an even count is the mean of the middle two. A cell read from a file holds 1..max_rounds
+/// values (`fromJson` refuses anything else); an empty or oversized slice is bounded here rather than
+/// read past the end of `buf`.
 pub fn stats(vals: []const f64) Stats {
+    if (vals.len == 0) return .{ .median = 0, .min = 0, .max = 0 };
     var buf: [max_rounds]f64 = undefined;
-    const sorted = buf[0..vals.len];
-    @memcpy(sorted, vals);
+    const n = @min(vals.len, max_rounds);
+    const sorted = buf[0..n];
+    @memcpy(sorted, vals[0..n]);
     std.mem.sort(f64, sorted, {}, std.sort.asc(f64));
-    const n = sorted.len;
     const med = if (n % 2 == 1) sorted[n / 2] else (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
     return .{ .median = med, .min = sorted[0], .max = sorted[n - 1] };
 }
@@ -375,7 +378,13 @@ pub fn toJson(a: std.mem.Allocator, r: Result) ![]u8 {
 
 pub fn fromJson(a: std.mem.Allocator, bytes: []const u8) !Result {
     const parsed = try std.json.parseFromSlice(Result, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-    return parsed.value;
+    errdefer parsed.deinit();
+    const r = parsed.value;
+    if (r.rounds > max_rounds) return error.InvalidResult;
+    for (r.rows) |row| for (row.cells) |cell| {
+        if (cell.ns.len == 0 or cell.ns.len > max_rounds) return error.InvalidResult;
+    };
+    return r;
 }
 
 // ── The Run a bench body drives ─────────────────────────────────────────
@@ -759,6 +768,50 @@ test "ubench stats: median, min and max, and the arm order of each round" {
         armOrder(round, &got);
         try testing.expectEqualSlices(usize, &w, &got);
     }
+}
+
+test "ubench stats: an empty or oversized slice is bounded, never read past the buffer" {
+    const empty = stats(&.{});
+    try testing.expectEqual(@as(f64, 0), empty.median);
+    try testing.expectEqual(@as(f64, 0), empty.min);
+    try testing.expectEqual(@as(f64, 0), empty.max);
+    var big: [max_rounds + 1]f64 = undefined;
+    for (&big, 0..) |*v, i| v.* = @floatFromInt(i);
+    const s = stats(&big);
+    try testing.expectEqual(@as(f64, 499.5), s.median);
+    try testing.expectEqual(@as(f64, 0), s.min);
+    try testing.expectEqual(@as(f64, max_rounds - 1), s.max);
+}
+
+/// A result whose only cell holds `ns`, for the bounds tests below.
+fn boundsJson(a: std.mem.Allocator, rounds: usize, ns: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "{{\"bench\":\"b\",\"kind\":\"kernel\",\"what\":\"w\",\"unit\":\"ns\"," ++
+        "\"stamps\":{{\"commit\":\"c\",\"dirty\":false,\"sha256\":\"s\",\"mtime\":\"m\",\"chip\":\"chip\"," ++
+        "\"power\":\"AC\",\"lock\":\"l\",\"contended\":false,\"time\":\"t\"}}," ++
+        "\"rounds\":{d},\"steps\":1,\"ref\":\"a\",\"arms\":[\"a\"],\"axes\":[],\"opts\":[]," ++
+        "\"rows\":[{{\"label\":\"r\",\"cells\":[{{\"arm\":\"a\",\"ns\":[{s}]}}]}}],\"metrics\":[],\"validity\":\"valid\"}}", .{ rounds, ns });
+}
+
+test "ubench json: a cell with no values or more than max_rounds is refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const empty_ns = try boundsJson(a, 1, "");
+    const too_many_rounds = try boundsJson(a, max_rounds + 1, "1");
+    // Exercise error paths directly with `testing.allocator` so any parsed-JSON leak fails the test.
+    try testing.expectError(error.InvalidResult, fromJson(testing.allocator, empty_ns));
+    try testing.expectError(error.InvalidResult, fromJson(testing.allocator, too_many_rounds));
+
+    var ns: std.ArrayList(u8) = .empty;
+    for (0..max_rounds) |i| {
+        if (i > 0) try ns.append(a, ',');
+        try ns.appendSlice(a, "1");
+    }
+    const ok = try fromJson(a, try boundsJson(a, max_rounds, ns.items));
+    try testing.expectEqual(@as(usize, max_rounds), ok.rows[0].cells[0].ns.len);
+    try testing.expectEqual(@as(f64, 1), stats(ok.rows[0].cells[0].ns).median);
+    try ns.appendSlice(a, ",1");
+    try testing.expectError(error.InvalidResult, fromJson(testing.allocator, try boundsJson(a, 1, ns.items)));
 }
 
 test "ubench armOrder: 2-arm microbenches alternate across rounds" {

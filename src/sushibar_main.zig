@@ -1806,3 +1806,26 @@ test "bar_button: status button attaches no NSTextField/NSControl subviews and d
         objc_autoreleasePoolPop(pool);
     }
 }
+
+test "header_view utf8Cut: a cut at or past the end is the end, never one byte past it" {
+    const testing = std.testing;
+    // `max >= s.len` used to read `s[s.len]`: the whole string is the cut.
+    try testing.expectEqual(@as(usize, 3), header_view.utf8Cut("aé", 3));
+    try testing.expectEqual(@as(usize, 3), header_view.utf8Cut("aé", 10));
+    try testing.expectEqual(@as(usize, 0), header_view.utf8Cut("", 0));
+    try testing.expectEqual(@as(usize, 0), header_view.utf8Cut("", 5));
+    // `max == 0` and ASCII cuts land where asked.
+    try testing.expectEqual(@as(usize, 0), header_view.utf8Cut("hello", 0));
+    try testing.expectEqual(@as(usize, 3), header_view.utf8Cut("hello", 3));
+    try testing.expectEqual(@as(usize, 5), header_view.utf8Cut("hello", 5));
+    // A cut inside a multi-byte codepoint backs up to its lead byte; a boundary cut keeps it.
+    try testing.expectEqual(@as(usize, 1), header_view.utf8Cut("aé", 2));
+    try testing.expectEqual(@as(usize, 0), header_view.utf8Cut("€", 1));
+    try testing.expectEqual(@as(usize, 0), header_view.utf8Cut("€", 2));
+    try testing.expectEqual(@as(usize, 3), header_view.utf8Cut("€", 3));
+    try testing.expectEqual(@as(usize, 1), header_view.utf8Cut("a€b", 1));
+    try testing.expectEqual(@as(usize, 1), header_view.utf8Cut("a€b", 2));
+    try testing.expectEqual(@as(usize, 1), header_view.utf8Cut("a€b", 3));
+    try testing.expectEqual(@as(usize, 4), header_view.utf8Cut("a€b", 4));
+    try testing.expectEqual(@as(usize, 5), header_view.utf8Cut("a€b", 5));
+}
