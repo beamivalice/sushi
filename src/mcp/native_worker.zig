@@ -316,6 +316,13 @@ pub const Telemetry = struct {
         const wl = try self.allocator.create(worker_log.WorkerLog);
         wl.* = worker_log.WorkerLog.init(self.allocator, self.io, worker_id, worker_name);
         if (self.log.cmpxchgStrong(null, wl, .acq_rel, .acquire) != null) {
+            if (wl.logPath()) |lp| {
+                if (std.fs.path.isAbsolute(lp)) {
+                    std.Io.Dir.deleteFileAbsolute(self.io, lp) catch {};
+                } else {
+                    std.Io.Dir.cwd().deleteFile(self.io, lp) catch {};
+                }
+            }
             wl.deinit();
             self.allocator.destroy(wl);
         }
@@ -1976,22 +1983,26 @@ pub const NativeWorker = struct {
         return self;
     }
 
-    /// Initializes the disk `.jsonl` log and spawns `workerMain`. Serialized with
-    /// `terminateAndJoin()` via `terminate_mu` so a concurrent pool shutdown or abort
-    /// can never race with thread startup or leave an unjoined thread or stray `.jsonl` log.
+    /// Spawns `workerMain` and initializes the disk `.jsonl` log. Serialized with
+    /// `terminateAndJoin()` via `terminate_mu` -> `mailbox_mu` so:
+    /// - a concurrent pool shutdown or abort can never race with thread startup,
+    /// - a failed `Thread.spawn` leaves zero stray `.jsonl` files and keeps `tel.log == null`
+    ///   (no UAF risk with concurrent `status()`/`workerLog()` readers), and
+    /// - holding `mailbox_mu` across `initLog` + `"spawn"` guarantees `"spawn"` is strictly
+    ///   `seq=1` ahead of `workerMain`'s first `"turn_start"` (which locks `mailbox_mu` first).
     pub fn launch(self: *NativeWorker, initial_prompt: []const u8) !void {
         self.terminate_mu.lockUncancelable(self.io);
         defer self.terminate_mu.unlock(self.io);
 
-        const already_terminating = blk: {
-            self.mailbox_mu.lockUncancelable(self.io);
-            defer self.mailbox_mu.unlock(self.io);
-            break :blk self.terminating;
-        };
-        if (already_terminating) return error.ShuttingDown;
+        self.mailbox_mu.lockUncancelable(self.io);
+        defer self.mailbox_mu.unlock(self.io);
+
+        if (self.terminating) return error.ShuttingDown;
         if (self.thread != null) return;
 
-        try self.tel.initLog(self.worker_id, self.worker_name);
+        self.thread = try std.Thread.spawn(.{}, workerMain, .{self});
+
+        self.tel.initLog(self.worker_id, self.worker_name) catch {};
         {
             const spawn_sum = std.fmt.allocPrint(self.allocator, "spawned sushi worker (model={s} cwd={s})", .{ self.model, self.cwd }) catch null;
             defer if (spawn_sum) |s| self.allocator.free(s);
@@ -2003,8 +2014,6 @@ pub const NativeWorker = struct {
                 .text = initial_prompt,
             });
         }
-
-        self.thread = try std.Thread.spawn(.{}, workerMain, .{self});
     }
 
     pub fn start(allocator: std.mem.Allocator, io: std.Io, tel: *Telemetry, cfg: SpawnConfig) !*NativeWorker {

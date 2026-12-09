@@ -397,8 +397,8 @@ pub const WorkerPool = struct {
 
         const w = retained.?;
 
-        // 6. Initialize `.jsonl` log and launch the OS thread ONLY AFTER atomic registration succeeded.
-        //    On failure (OOM, `Thread.spawn` failure, or concurrent shutdown/abort), unlink from `self.workers`
+        // 6. Launch the OS thread and initialize the `.jsonl` log ONLY AFTER atomic registration succeeded.
+        //    On failure (`Thread.spawn` failure or concurrent shutdown/abort), unlink from `self.workers`
         //    and wake any concurrent `status()` waiter so no ghost worker remains in the pool.
         w.native.?.launch(req.prompt) catch |err| {
             var unlinked: ?*Worker = null;
