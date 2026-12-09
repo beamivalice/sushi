@@ -142,6 +142,7 @@ fn isSelected(name: []const u8) bool {
 
 fn matchesUserFilter(name: []const u8) bool {
     const raw = user_filter orelse return true;
+    if (raw.len == 0) return true;
     if (isAnonymousTest(name)) return false;
     var it = std.mem.splitScalar(u8, raw, '\n');
     while (it.next()) |line| {
@@ -161,6 +162,25 @@ const AloneOutcome = struct {
     leak_count: usize = 0,
     log_err_count: usize = 0,
 };
+
+fn reapAloneOnEof(child: *std.process.Child, waited: *bool, io: Io, test_name: []const u8, err: anyerror) void {
+    if (err == error.EndOfStream) {
+        if (child.stdin) |f| {
+            f.close(io);
+            child.stdin = null;
+        }
+        if (child.wait(io)) |term| {
+            waited.* = true;
+            switch (term) {
+                .exited => |code| std.debug.print("[alone] subprocess for '{s}' exited with code {d} before reporting results\n", .{ test_name, code }),
+                .signal => |sig| std.debug.print("[alone] subprocess for '{s}' terminated by signal {t}\n", .{ test_name, sig }),
+                else => std.debug.print("[alone] subprocess for '{s}' terminated unexpectedly\n", .{test_name}),
+            }
+            return;
+        } else |_| {}
+    }
+    std.debug.print("[alone] protocol error for '{s}': {t}\n", .{ test_name, err });
+}
 
 fn runAloneSubprocess(test_name: []const u8) AloneOutcome {
     const gpa = std.heap.page_allocator;
@@ -197,15 +217,27 @@ fn runAloneSubprocess(test_name: []const u8) AloneOutcome {
     var writer = child.stdin.?.writerStreaming(io, &write_buf);
     const client: std.zig.Client = .{ .in = &reader.interface, .out = &writer.interface };
 
-    client.serveBodylessMessage(.query_test_metadata) catch return .{ .status = .fail };
+    client.serveBodylessMessage(.query_test_metadata) catch |err| {
+        reapAloneOnEof(&child, &waited, io, test_name, err);
+        return .{ .status = .fail };
+    };
     var tests_len: u32 = 0;
     while (true) {
-        const hdr = client.receiveMessage() catch return .{ .status = .fail };
-        const body = client.in.readAlloc(gpa, hdr.bytes_len) catch return .{ .status = .fail };
+        const hdr = client.receiveMessage() catch |err| {
+            reapAloneOnEof(&child, &waited, io, test_name, err);
+            return .{ .status = .fail };
+        };
+        const body = client.in.readAlloc(gpa, hdr.bytes_len) catch |err| {
+            reapAloneOnEof(&child, &waited, io, test_name, err);
+            return .{ .status = .fail };
+        };
         defer gpa.free(body);
         if (hdr.tag != .test_metadata) continue;
         var fixed: Io.Reader = .fixed(body);
-        const meta = fixed.takeStruct(std.zig.Server.Message.TestMetadata, .little) catch return .{ .status = .fail };
+        const meta = fixed.takeStruct(std.zig.Server.Message.TestMetadata, .little) catch |err| {
+            std.debug.print("[alone] malformed metadata for '{s}': {t}\n", .{ test_name, err });
+            return .{ .status = .fail };
+        };
         tests_len = meta.tests_len;
         break;
     }
@@ -214,15 +246,27 @@ fn runAloneSubprocess(test_name: []const u8) AloneOutcome {
         return .{ .status = .fail };
     }
 
-    client.serveRunTest(0) catch return .{ .status = .fail };
+    client.serveRunTest(0) catch |err| {
+        reapAloneOnEof(&child, &waited, io, test_name, err);
+        return .{ .status = .fail };
+    };
     var outcome: AloneOutcome = .{ .status = .fail };
     while (true) {
-        const hdr = client.receiveMessage() catch return .{ .status = .fail };
-        const body = client.in.readAlloc(gpa, hdr.bytes_len) catch return .{ .status = .fail };
+        const hdr = client.receiveMessage() catch |err| {
+            reapAloneOnEof(&child, &waited, io, test_name, err);
+            return .{ .status = .fail };
+        };
+        const body = client.in.readAlloc(gpa, hdr.bytes_len) catch |err| {
+            reapAloneOnEof(&child, &waited, io, test_name, err);
+            return .{ .status = .fail };
+        };
         defer gpa.free(body);
         if (hdr.tag != .test_results) continue;
         var fixed: Io.Reader = .fixed(body);
-        const res = fixed.takeStruct(std.zig.Server.Message.TestResults, .little) catch return .{ .status = .fail };
+        const res = fixed.takeStruct(std.zig.Server.Message.TestResults, .little) catch |err| {
+            std.debug.print("[alone] malformed results for '{s}': {t}\n", .{ test_name, err });
+            return .{ .status = .fail };
+        };
         outcome = .{
             .status = res.flags.status,
             .fuzz = res.flags.fuzz,
@@ -232,10 +276,20 @@ fn runAloneSubprocess(test_name: []const u8) AloneOutcome {
         break;
     }
     client.serveBodylessMessage(.exit) catch {};
-    const term = child.wait(io) catch return .{ .status = .fail };
+    const term = child.wait(io) catch |err| {
+        std.debug.print("[alone] failed waiting for subprocess '{s}': {t}\n", .{ test_name, err });
+        return .{ .status = .fail };
+    };
     waited = true;
     switch (term) {
-        .exited => |code| if (code != 0 and outcome.status == .pass) {
+        .exited => |code| if (code != 0) {
+            if (outcome.status != .fail) {
+                std.debug.print("[alone] subprocess for '{s}' exited with code {d}\n", .{ test_name, code });
+            }
+            outcome.status = .fail;
+        },
+        .signal => |sig| {
+            std.debug.print("[alone] subprocess for '{s}' terminated by signal {t}\n", .{ test_name, sig });
             outcome.status = .fail;
         },
         else => outcome.status = .fail,
@@ -549,15 +603,15 @@ pub fn main(start: std.process.Init.Minimal) void {
 
     closeInheritedFds();
     const args = start.args.toSlice(std.heap.page_allocator) catch |err| panic("unable to parse command line args: {t}", .{err});
-    self_exe_path = Io.Dir.cwd().realPathFileAlloc(runner_threaded_io, args[0], std.heap.page_allocator) catch args[0];
-    applyStepEnv(args[1..]);
+    self_exe_path = if (args.len > 0) (Io.Dir.cwd().realPathFileAlloc(runner_threaded_io, args[0], std.heap.page_allocator) catch args[0]) else "";
+    if (args.len > 1) applyStepEnv(args[1..]);
     runner_environ = ownedEnviron(start.environ);
     const init: std.process.Init.Minimal = .{ .environ = runner_environ, .args = start.args };
 
     var listen = false;
     var opt_cache_dir: ?[]const u8 = null;
 
-    for (args[1..]) |arg| {
+    for (if (args.len > 1) args[1..] else &.{}) |arg| {
         if (std.mem.eql(u8, arg, "--listen=-")) {
             listen = true;
         } else if (std.mem.eql(u8, arg, "--alone-child")) {
@@ -567,7 +621,7 @@ pub fn main(start: std.process.Init.Minimal) void {
         } else if (std.mem.startsWith(u8, arg, "--seed=")) {
             testing.random_seed = std.fmt.parseUnsigned(u32, arg["--seed=".len..], 0) catch
                 @panic("unable to parse --seed command line argument");
-        } else if (std.mem.startsWith(u8, arg, "--cache-dir")) {
+        } else if (std.mem.startsWith(u8, arg, "--cache-dir=")) {
             opt_cache_dir = arg["--cache-dir=".len..];
         } else if (std.mem.startsWith(u8, arg, "--env=")) {
             // Taken by `applyStepEnv` above.

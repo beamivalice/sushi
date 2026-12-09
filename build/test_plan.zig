@@ -364,10 +364,17 @@ pub fn domainScopedArch(global_archs: []const []const u8, scoped_arch: ?[]const 
     return scoped_arch;
 }
 
+/// An architecture folder under `src/` is canonically marked by `src/<folder>/arch.zig`
+/// (matching `zig build arch-slice`), whereas shared folders (`kernels/`, `billing/`, `tp/`, etc.) have none.
+pub fn isArchFolder(b: *std.Build, folder: []const u8) bool {
+    if (folder.len == 0 or std.mem.indexOfScalar(u8, folder, '/') != null) return false;
+    deps.buildRootHandle(b).access(b.graph.io, b.fmt("src/{s}/arch.zig", .{folder}), .{}) catch return false;
+    return true;
+}
+
 pub fn archLeftOut(b: *std.Build, built_archs: []const []const u8, folder: []const u8) bool {
-    if (built_archs.len == 0 or folder.len == 0) return false;
+    if (built_archs.len == 0 or !isArchFolder(b, folder)) return false;
     for (built_archs) |a| if (std.mem.eql(u8, a, folder)) return false;
-    deps.buildRootHandle(b).access(b.graph.io, b.fmt("src/{s}/build_roots.zon", .{folder}), .{}) catch return false;
     return true;
 }
 
@@ -380,10 +387,20 @@ pub fn dotPrefix(b: *std.Build, path: []const u8) []const u8 {
     return b.fmt("{s}.", .{dotted});
 }
 
+/// Exact top-level test prefix (`<dotPrefix>test.`), preventing `model_load.` / `tp.` from matching
+/// sibling subdirectory files (`model_load/settings.zig`, `tp/rpc.zig`, `tp/slice_plan.zig`).
+pub fn testPrefix(b: *std.Build, path: []const u8) []const u8 {
+    return b.fmt("{s}test.", .{dotPrefix(b, path)});
+}
+
 pub fn joinUserFilters(b: *std.Build, user: ?[]const []const u8) ?[]const u8 {
     const filters = user orelse return null;
+    if (filters.len == 0) return null;
     var out: std.ArrayList(u8) = .empty;
-    for (filters) |f| out.print(b.allocator, "{s}\n", .{f}) catch @panic("OOM");
+    for (filters) |f| {
+        if (f.len == 0) return null;
+        out.print(b.allocator, "{s}\n", .{f}) catch @panic("OOM");
+    }
     return out.items;
 }
 
@@ -460,6 +477,7 @@ pub fn parseTestRootImports(b: *std.Build, root_path: []const u8) []const []cons
             continue;
         }
         if (std.mem.eql(u8, trimmed, "}")) break;
+        if (std.mem.startsWith(u8, trimmed, "//")) continue;
         const needle = "_ = @import(\"";
         const start = std.mem.indexOf(u8, line, needle) orelse continue;
         const after = line[start + needle.len ..];
@@ -520,9 +538,9 @@ pub fn buildHostSelection(b: *std.Build, bucket: HostBucket, paths: []const []co
     var filters: std.ArrayList([]const u8) = .empty;
     var select_buf: std.ArrayList(u8) = .empty;
     for (paths) |p| {
-        const pfx = dotPrefix(b, p);
-        filters.append(b.allocator, b.fmt("{s}test.", .{pfx})) catch @panic("OOM");
-        select_buf.print(b.allocator, "{s}\n", .{pfx}) catch @panic("OOM");
+        const tpfx = testPrefix(b, p);
+        filters.append(b.allocator, tpfx) catch @panic("OOM");
+        select_buf.print(b.allocator, "{s}\n", .{tpfx}) catch @panic("OOM");
     }
     if (bucket.has_arch_bills) {
         filters.append(b.allocator, arch_bill_suffix ++ ".test.") catch @panic("OOM");
@@ -531,24 +549,11 @@ pub fn buildHostSelection(b: *std.Build, bucket: HostBucket, paths: []const []co
     return .{ .filters = filters.items, .select = select_buf.items };
 }
 
-fn isSharedFolder(folder: []const u8) bool {
-    return folder.len == 0 or
-        std.mem.eql(u8, folder, "billing") or
-        std.mem.eql(u8, folder, "scheduler") or
-        std.mem.eql(u8, folder, "spec") or
-        std.mem.eql(u8, folder, "prefix") or
-        std.mem.eql(u8, folder, "expert_stream") or
-        std.mem.eql(u8, folder, "model_load") or
-        std.mem.eql(u8, folder, "arch") or
-        std.mem.eql(u8, folder, "tensor") or
-        std.mem.eql(u8, folder, "tensor/plan");
-}
-
 fn fileInModelScope(b: *std.Build, built_archs: []const []const u8, model: ?TestModel, path: []const u8) bool {
     const folder = testFolder(path);
     if (archLeftOut(b, built_archs, folder)) return false;
     const m = model orelse return true;
-    return isSharedFolder(folder) or std.mem.eql(u8, folder, @tagName(m));
+    return !isArchFolder(b, folder) or std.mem.eql(u8, folder, @tagName(m));
 }
 
 /// Collects every file explicitly listed in non-arch domain roots (`cooler`, `prefix-cache`, etc.)
@@ -611,17 +616,38 @@ pub fn domainFiles(
     return out.items;
 }
 
+/// Extracts the unescaped test name from a `test "<name>" {` (or single-line `test "<name>" {}`) source line.
+pub fn parseTestHeaderName(allocator: std.mem.Allocator, line: []const u8) ?[]const u8 {
+    const head = "test \"";
+    const trimmed = std.mem.trim(u8, line, " \t\r");
+    if (!std.mem.startsWith(u8, trimmed, head)) return null;
+    var i: usize = head.len;
+    while (i < trimmed.len) : (i += 1) {
+        if (trimmed[i] == '\\') {
+            i += 1;
+            continue;
+        }
+        if (trimmed[i] == '"') break;
+    }
+    if (i >= trimmed.len) return null;
+    const after = std.mem.trimStart(u8, trimmed[i + 1 ..], " \t");
+    if (!std.mem.startsWith(u8, after, "{")) return null;
+    const raw = trimmed[head.len..i];
+    if (std.mem.indexOfScalar(u8, raw, '\\') == null) return raw;
+    return std.zig.string_literal.parseAlloc(allocator, trimmed["test ".len .. i + 1]) catch raw;
+}
+
 /// Fast on-demand check used ONLY when `-Dtest-filter=` is explicitly passed by the user,
 /// so `zig build test-plan -Dtest-filter=...` and `zig build test -Dtest-filter=...` prune
 /// unrelated domains/steps without ever reading implementation files on unfiltered configures.
+/// Registers `dependOnFileContents` on read files so adding/renaming a test invalidates the
+/// filtered configure cache while keeping unfiltered configures completely dependency-free.
 pub fn fileHasMatchingTest(b: *std.Build, rel_path: []const u8, prefix: []const u8, select: []const u8, user: []const []const u8) bool {
     const source = deps.buildRootHandle(b).readFileAlloc(b.graph.io, rel_path, b.allocator, .limited(16 << 20)) catch return false;
+    b.dependOnFileContents(b.path(rel_path));
     var lines = std.mem.splitScalar(u8, source, '\n');
     while (lines.next()) |line| {
-        const trimmed = std.mem.trimStart(u8, line, " ");
-        if (!std.mem.startsWith(u8, trimmed, "test \"")) continue;
-        if (!std.mem.endsWith(u8, trimmed, "\" {")) continue;
-        const name = trimmed["test \"".len .. trimmed.len - "\" {".len];
+        const name = parseTestHeaderName(b.allocator, line) orelse continue;
         const full = b.fmt("{s}test.{s}", .{ prefix, name });
         if (selects(select, full) and selectedByUser(user, full)) return true;
     }
@@ -668,9 +694,14 @@ pub fn encoderMatchesUserFilter(b: *std.Build, user: []const []const u8) bool {
     const io = b.graph.io;
     var dir = deps.buildRootHandle(b).openDir(io, "src/encoder", .{ .iterate = true }) catch return false;
     defer dir.close(io);
+    b.dependOnDirectoryContents(b.path("src/encoder"));
     var walker = dir.walk(b.allocator) catch @panic("OOM");
     defer walker.deinit();
     while (walker.next(io) catch null) |entry| {
+        if (entry.kind == .directory) {
+            b.dependOnDirectoryContents(b.path(b.fmt("src/encoder/{s}", .{entry.path})));
+            continue;
+        }
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
         const no_ext = entry.path[0 .. entry.path.len - ".zig".len];
         const pfx = dotPrefix(b, no_ext);
@@ -712,7 +743,7 @@ pub fn planDomainSteps(
             for (files) |f| {
                 if (!stepHolds(raw_steps, s, f)) continue;
                 const pfx = dotPrefix(b, f);
-                select_buf.print(b.allocator, "{s}\n", .{pfx}) catch @panic("OOM");
+                select_buf.print(b.allocator, "{s}test.\n", .{pfx}) catch @panic("OOM");
                 step_files.append(b.allocator, f) catch @panic("OOM");
                 for (alone_tests) |t| if (std.mem.eql(u8, t.domain, d.name) and std.mem.eql(u8, t.file, f))
                     select_buf.print(b.allocator, "!{s}test.{s}\n", .{ pfx, t.name }) catch @panic("OOM");
@@ -793,7 +824,7 @@ pub fn planExl3Steps(b: *std.Build, area: Exl3Bin, user: ?[]const []const u8) []
         } else {
             for (area.files) |stem| {
                 if (!stepHolds(area.steps, s, stem)) continue;
-                select_buf.print(b.allocator, "{s}.\n", .{stem}) catch @panic("OOM");
+                select_buf.print(b.allocator, "{s}.test.\n", .{stem}) catch @panic("OOM");
                 step_files.append(b.allocator, stem) catch @panic("OOM");
                 for (s.exclude_tests) |t| if (std.mem.eql(u8, t.file, stem))
                     select_buf.print(b.allocator, "!{s}.test.{s}\n", .{ stem, t.name }) catch @panic("OOM");
@@ -993,12 +1024,28 @@ test "domainScopedArch scopes arch-owned domains only when global -Darchs is uns
 }
 
 test "selects handles prefixes, wildcards, and exclusions" {
-    const sel = "alpha.\n*_bill.test.\n!alpha.test.skip me\n";
+    const sel = "alpha.test.\n*_bill.test.\n!alpha.test.skip me\n";
     try std.testing.expect(selects(sel, "alpha.test.keep"));
     try std.testing.expect(!selects(sel, "alpha.test.skip me"));
+    try std.testing.expect(!selects(sel, "alpha.sub.test.keep"));
     try std.testing.expect(!selects(sel, "beta.alpha.test.keep"));
     try std.testing.expect(selects(sel, "qwen4.qwen4_bill.test.check"));
     try std.testing.expect(!selects(sel, "qwen4.qwen4_bill_test.test.check"));
+}
+
+test "parseTestHeaderName handles escaped quotes, single-line blocks, comments, tabs, CRLF, and malformed lines safely" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    try std.testing.expectEqualStrings("simple", parseTestHeaderName(gpa, "test \"simple\" {").?);
+    try std.testing.expectEqualStrings("one line", parseTestHeaderName(gpa, "test \"one line\" {}").?);
+    try std.testing.expectEqualStrings("with note", parseTestHeaderName(gpa, "test \"with note\" { // comment").?);
+    try std.testing.expectEqualStrings("indented", parseTestHeaderName(gpa, "\t  test \"indented\" {\r").?);
+    try std.testing.expectEqualStrings("has \"quotes\" inside", parseTestHeaderName(gpa, "test \"has \\\"quotes\\\" inside\" {").?);
+    try std.testing.expect(parseTestHeaderName(gpa, "test \" {") == null);
+    try std.testing.expect(parseTestHeaderName(gpa, "test \"unterminated \\") == null);
+    try std.testing.expect(parseTestHeaderName(gpa, "// test \"commented\" {") == null);
+    try std.testing.expectEqualStrings("", parseTestHeaderName(gpa, "test \"\" {").?);
 }
 
 test "wave-1 long-pole steps balance pso/gpu lanes and fit within the 72 GiB M5 Max budget with -Dfixture-cut=true" {
