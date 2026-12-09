@@ -1726,12 +1726,23 @@ pub const HcMix = struct {
 pub const HcPre = struct { mix: HcMix, h: A, x1: A };
 
 /// The stream `hcExpand(x, y, prev.post, prev.comb)`, collapsed by `prev.pre`.
-pub const HcPrev = struct { y: A, prev: HcMix };
+/// `tf32_comb`: set only by deferred wide MoE->attention transitions replacing standalone TF32 `hcExpandFused`,
+/// keeping existing fused Attention->FFN and microbatch callers on full FP32 `scomb`.
+pub const HcPrev = struct { y: A, prev: HcMix, tf32_comb: bool = false };
 
 /// The coefficients of the stream `x` (of `hcExpand(x, ex.y, previous post, previous comb)` with `ex`, returned as
 /// `x1`) and its collapse by the previous pre (`cpre` without `ex`), rms-normed by `norm_w`: one stage kernel at a few
 /// rows, the mix and norm kernels on a wide block, else the op chains.
 pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, ex: ?HcPrev, cpre: A, hc: *const Hc, norm_w: A) !HcPre {
+    return hcPreWithFnp(sc, c, fused, hc_mix_nax, x, ex, cpre, hc, norm_w, null);
+}
+
+/// Microbatch `hcPreWithFnp` calls that reused an already-packed `fnp_slot`; a test asserts reuse occurred.
+pub var hc_fnp_reused: u64 = 0;
+
+/// `hcPre`, optionally reusing a pre-packed `fnp` handle across microbatches (`fnp_slot` is populated on first use
+/// and owned by the caller).
+pub fn hcPreWithFnp(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, ex: ?HcPrev, cpre: A, hc: *const Hc, norm_w: A, fnp_slot: ?*A) !HcPre {
     if (fused and mlx.streamIsGpu(sc.s) and dim(hc.fn_w, 0) == (2 + c.hc_mult) * c.hc_mult and dim(x, 2) % 32 == 0) {
         const eps = try kernels.hcEps(sc, c.eps, c.hc_eps);
         const hw = kernels.HcWeights{ .fn_w = hc.fn_w, .scale = hc.scale, .base = hc.base };
@@ -1758,11 +1769,23 @@ pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, 
             return .{ .mix = .{ .z = st.z }, .h = st.h, .x1 = st.x1 };
         }
         const sp = if (ex) |e| try e.prev.split(sc, c) else null;
-        if (hc_mix_nax and kernels.hcFastOn() and kernels.hcPreNaxFits(x, norm_w, hw) and (!mlx.engine.isStream(sc.s) or kernels.hcPreNaxReady(ex != null, c.hc_iters))) {
+        const tf32_comb = if (ex) |e| e.tf32_comb else false;
+        if (hc_mix_nax and kernels.hcFastOn() and kernels.hcPreNaxFits(x, norm_w, hw) and (!mlx.engine.isStream(sc.s) or kernels.hcPreNaxReady(ex != null, tf32_comb, c.hc_iters))) {
+            const fnp_opt: ?A = if (fnp_slot) |slot| blk: {
+                if (slot.ctx == null) {
+                    var fsc = sc.child();
+                    defer fsc.deinit();
+                    const packed_fn = try kernels.hcFnSplit(&fsc, hw.fn_w);
+                    slot.* = handle(packed_fn);
+                    break :blk slot.*;
+                }
+                hc_fnp_reused += 1;
+                break :blk slot.*;
+            } else null;
             const out = if (ex) |e|
-                try kernels.hcPreExNax(sc, x, e.y, sp.?.post, sp.?.comb, sp.?.pre, norm_w, hw, c.hc_iters, eps)
+                try kernels.hcPreExNaxWithFnp(sc, x, e.y, sp.?.post, sp.?.comb, sp.?.pre, norm_w, hw, fnp_opt, e.tf32_comb, c.hc_iters, eps)
             else
-                try kernels.hcPreNax(sc, x, cpre, norm_w, hw, c.hc_iters, eps);
+                try kernels.hcPreNaxWithFnp(sc, x, cpre, norm_w, hw, fnp_opt, c.hc_iters, eps);
             return .{ .mix = .{ .sp = .{ .pre = out.sp.pre, .post = out.sp.post, .comb = out.sp.comb } }, .h = out.h, .x1 = out.x1 };
         }
         const x1 = if (ex) |e| try hcExpand(sc, fused, x, e.y, sp.?.post, sp.?.comb) else x;

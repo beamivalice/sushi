@@ -596,16 +596,19 @@ fn fusedChain(c: *const Config, L: u64, p: u64) u64 {
     base.t(1, L * 4);
     windows(&base, c, n, p);
 
-    // 1. `prep` + `sharedGemm`: `sprep_g` freed right after `sg`, `sprep_u` right after `su`.
+    const split_i8 = routed_i8 and !c.spill_pools;
+    // 1. `prep` + `sharedGemm`: split `.filled` i8 prepares gate alone (1 prep), runs `sg` + gate planes, frees it,
+    // then prepares up alone (1 prep) while gate planes stay live; paired paths hold both `prep`s through `gate`.
     var prep_sg: Tally = .{};
-    prep_sg.prepIf(routed_i8, 2, n, D);
-    prep_sg.prepIf(shared_i8, 2, L, D);
+    prep_sg.prepIf(routed_i8, if (split_i8) 1 else 2, n, D);
+    prep_sg.prepIf(shared_i8, if (split_i8) 1 else 2, L, D);
     prep_sg.t(1, L * I * act);
     prep_sg.bytes += shared_dec;
     var prep_su: Tally = .{};
-    prep_su.prepIf(routed_i8, 2, n, D);
+    prep_su.prepIf(routed_i8, if (split_i8) 1 else 2, n, D);
     prep_su.prepIf(shared_i8, 1, L, D);
     prep_su.t(2, L * I * act);
+    if (split_i8) prep_su.t(p, n * I * act);
     prep_su.bytes += shared_dec;
 
     // 2. `gateUp`: staged keeps both `prep`s alongside all `2 * p` planes; filled frees `prep_g` before `up`.
@@ -617,8 +620,8 @@ fn fusedChain(c: *const Config, L: u64, p: u64) u64 {
         break :blk t.bytes;
     } else blk: {
         var gate: Tally = .{};
-        gate.prepIf(routed_i8, 2, n, D);
-        gate.t(2, L * I * act);
+        gate.prepIf(routed_i8, if (split_i8) 1 else 2, n, D);
+        gate.t(if (split_i8) 1 else 2, L * I * act);
         gate.t(p, n * I * act);
         var up: Tally = .{};
         up.prepIf(routed_i8, 1, n, D);

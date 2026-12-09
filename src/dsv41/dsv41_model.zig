@@ -1156,86 +1156,113 @@ pub const PendEx = struct {
 
 pub const BlockOut = struct { x: A, pre: A, pend_ex: ?PendEx = null };
 
+/// Caller-owned input handles that `blockWith` releases right after `attn`'s `hcPre` consumes a deferred `in_ex`,
+/// so the previous layer's stream/pend buffers never stay live through attention, router, or routed MoE.
+pub const InHold = struct { x: *A, cpre: *A, pend_ex: *?PendEx };
+
+/// Wide prefill layer transitions that deferred `hcExpand` into the next layer's `hcPreExNax`; a test counts a pass's.
+pub var wide_expands_deferred: u64 = 0;
+
 /// `segs`, when any, are the requests whose rows the layer joins: the attention runs per request, the rest over all rows.
 pub fn block(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg) !Pair {
-    const out = try blockWith(sc, m, st, li, x, null, cpre, p0, sh, span, ds, segs, false);
+    const out = try blockWith(sc, m, st, li, x, null, null, cpre, p0, sh, span, ds, segs, false);
     return .{ .x = out.x, .pre = out.pre };
 }
 
 const projection = @import("dsv41_projection.zig");
 
-pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex: ?HcPrev, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg, defer_expand: bool) !BlockOut {
+pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex: ?HcPrev, in_hold: ?InHold, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg, defer_expand: bool) !BlockOut {
     const c = &m.cfg;
     const active = st.ablation;
     const project = active != null or projection.any();
     const ly = &m.layers[li];
-    var pa = try w_mod.hcPre(sc, c, m.fused, m.hc_mix_nax, x, in_ex, cpre, &ly.hc_attn, ly.attn_norm);
-    const x_attn = pa.x1;
-    const h = pa.h;
-    if (prof(m, dim(x_attn, 0))) |p| {
-        const s = pa.mix.sp orelse qat_mod.Split{ .pre = pa.mix.z, .post = pa.mix.z, .comb = pa.mix.z };
-        try p.mark(.hc_attn, &.{ h, s.pre, s.post, s.comb });
-    }
-    try tapInput(m, li, .attn_in, h);
-    if (w_mod.width_probe) |t| try t.put("attn_in_{d}", .{li}, h);
-    if (m.trace) |t| {
-        const sa = try pa.mix.split(sc, c);
-        try t.put("hc_pre_{d}", .{li}, sa.pre);
-        try t.put("hc_post_{d}", .{li}, sa.post);
-        try t.put("hc_comb_{d}", .{li}, sa.comb);
-        try t.put("attn_in_{d}", .{li}, h);
-    }
-    // The attention's and the FFN's intermediates live in scopes of their own, so evaluating the layer can free them.
-    // `expanded`: the attention's last finish wrote the stream the FFN stage reads, and `a` is that stream.
-    var expanded = false;
-    const a = blk: {
-        var asc = sc.child();
-        defer asc.deinit();
-        const actx = m.attnCtx();
-        // The attention's rotation splits this stage's mixes beside itself, so the FFN stage reads the split.
-        var rode: ?qat_mod.Split = null;
-        const ride: ?RideSplit = if (!project and pa.mix.sp == null) .{ .z = pa.mix.z, .out = &rode, .x = x_attn, .expanded = &expanded } else null;
-        const o = if (ds) |d|
-            try mla.dsparkAttention(&asc, actx, li, h, d, p0, ride)
-        else if (segs.len > 0)
-            try mla.attentionRows(&asc, actx, li, h, segs, ride)
-        else
-            try mla.attention(&asc, actx, st, li, h, p0, sh, span, ride);
-        const o_sum = try tp.sum(&asc, o);
-        if (rode) |r| pa.mix.sp = .{ .pre = try sc.keep(asc.out(r.pre)), .post = try sc.keep(asc.out(r.post)), .comb = try sc.keep(asc.out(r.comb)) };
-        break :blk try sc.keep(asc.out(if (project) try projection.write(&asc, o_sum, active) else o_sum));
-    };
-    if (m.trace) |t| try t.put("attn_{d}", .{li}, a);
-    if (w_mod.width_probe) |t| try t.put("attn_{d}", .{li}, a);
-    const rows = dim(x_attn, 0);
-    const K = ly.top_k;
     const mctx = m.moeCtx();
-    const seg_max_rows: usize = if (expanded) 4 else 6;
-    const seg_ok = tp.on() and fusedOn(sc, m) and sh.img.ctx == null and rows <= seg_max_rows and
-        m.trace == null and m.tap == null and w_mod.width_probe == null and prof(m, rows) == null and
-        pa.mix.sp != null and (li >= c.layers or moe_mod.residentLayer(mctx, li)) and
-        kernels.segFfnInServes(sc.s, rows, c.dim, c.experts, K, c.hc_mult, dim(ly.hc_ffn.fn_w, 0), x_attn, ly.ffn_norm, ly.gate_w);
-    const ffn_in: moe_mod.SegFfnIn = if (seg_ok)
-        try moe_mod.segFfnIn(sc, mctx, li, x_attn, a, expanded, pa.mix.sp.?, sh.spec_on)
-    else blk: {
+    const PreFfn = union(enum) { seg: moe_mod.SegFfnIn, pre: struct { pf: w_mod.HcPre, rows: usize } };
+    const pre_ffn: PreFfn = pre_blk: {
+        // When `in_ex != null`, `pa.x1` is a fresh stream owned by this block; keep `pa` (and `a` when not expanded)
+        // in `pa_sc` so they free as soon as FFN's `hcPre` consumes them, before `router` and `routed` allocate.
+        var pa_sc = sc.child();
+        defer pa_sc.deinit();
+        const pa_owner: *Scope = if (in_ex != null) &pa_sc else sc;
+        var pa = try w_mod.hcPre(pa_owner, c, m.fused, m.hc_mix_nax, x, in_ex, cpre, &ly.hc_attn, ly.attn_norm);
+        if (in_ex != null) if (in_hold) |h_in| {
+            if (h_in.pend_ex.*) |ex| {
+                ex.deinit();
+                h_in.pend_ex.* = null;
+            }
+            w_mod.freeHandle(h_in.x);
+            w_mod.freeHandle(h_in.cpre);
+        };
+        const x_attn = pa.x1;
+        const h = pa.h;
+        if (prof(m, dim(x_attn, 0))) |p| {
+            const s = pa.mix.sp orelse qat_mod.Split{ .pre = pa.mix.z, .post = pa.mix.z, .comb = pa.mix.z };
+            try p.mark(.hc_attn, &.{ h, s.pre, s.post, s.comb });
+        }
+        try tapInput(m, li, .attn_in, h);
+        if (w_mod.width_probe) |t| try t.put("attn_in_{d}", .{li}, h);
+        if (m.trace) |t| {
+            const sa = try pa.mix.split(sc, c);
+            try t.put("hc_pre_{d}", .{li}, sa.pre);
+            try t.put("hc_post_{d}", .{li}, sa.post);
+            try t.put("hc_comb_{d}", .{li}, sa.comb);
+            try t.put("attn_in_{d}", .{li}, h);
+        }
+        // The attention's and the FFN's intermediates live in scopes of their own, so evaluating the layer can free them.
+        // `expanded`: the attention's last finish wrote the stream the FFN stage reads, and `a` is that stream.
+        var expanded = false;
+        const a = blk: {
+            var asc = sc.child();
+            defer asc.deinit();
+            const actx = m.attnCtx();
+            // The attention's rotation splits this stage's mixes beside itself, so the FFN stage reads the split.
+            var rode: ?qat_mod.Split = null;
+            const ride: ?RideSplit = if (!project and pa.mix.sp == null) .{ .z = pa.mix.z, .out = &rode, .x = x_attn, .expanded = &expanded } else null;
+            const o = if (ds) |d|
+                try mla.dsparkAttention(&asc, actx, li, h, d, p0, ride)
+            else if (segs.len > 0)
+                try mla.attentionRows(&asc, actx, li, h, segs, ride)
+            else
+                try mla.attention(&asc, actx, st, li, h, p0, sh, span, ride);
+            const o_sum = try tp.sum(&asc, o);
+            if (rode) |r| pa.mix.sp = .{ .pre = try pa_owner.keep(asc.out(r.pre)), .post = try pa_owner.keep(asc.out(r.post)), .comb = try pa_owner.keep(asc.out(r.comb)) };
+            const a_owner: *Scope = if (in_ex != null and !expanded) &pa_sc else sc;
+            break :blk try a_owner.keep(asc.out(if (project) try projection.write(&asc, o_sum, active) else o_sum));
+        };
+        if (m.trace) |t| try t.put("attn_{d}", .{li}, a);
+        if (w_mod.width_probe) |t| try t.put("attn_{d}", .{li}, a);
+        const rows = dim(x_attn, 0);
+        const K = ly.top_k;
+        const seg_max_rows: usize = if (expanded) 4 else 6;
+        const seg_ok = tp.on() and fusedOn(sc, m) and sh.img.ctx == null and rows <= seg_max_rows and
+            m.trace == null and m.tap == null and w_mod.width_probe == null and prof(m, rows) == null and
+            pa.mix.sp != null and (li >= c.layers or moe_mod.residentLayer(mctx, li)) and
+            kernels.segFfnInServes(sc.s, rows, c.dim, c.experts, K, c.hc_mult, dim(ly.hc_ffn.fn_w, 0), x_attn, ly.ffn_norm, ly.gate_w);
+        if (seg_ok) break :pre_blk .{ .seg = try moe_mod.segFfnIn(sc, mctx, li, x_attn, a, expanded, pa.mix.sp.?, sh.spec_on) };
         const pf = if (expanded)
             try w_mod.hcPre(sc, c, m.fused, m.hc_mix_nax, a, null, pa.mix.sp.?.pre, &ly.hc_ffn, ly.ffn_norm)
         else
             try w_mod.hcPre(sc, c, m.fused, m.hc_mix_nax, x_attn, .{ .y = a, .prev = pa.mix }, none, &ly.hc_ffn, ly.ffn_norm);
-        var mix = pf.mix;
-        const x1_p = pf.x1;
-        const h2_p = pf.h;
-        if (prof(m, rows)) |p| {
-            const s = try mix.splitOnce(sc, c);
-            try p.mark(.hc_ffn, &.{ h2_p, x1_p, s.pre, s.post, s.comb });
-        }
-        try tapInput(m, li, .ffn_in, h2_p);
-        if (m.trace) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
-        if (w_mod.width_probe) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
-        if (!project and sh.img.ctx == null) if (try moe_mod.ffnDecode(sc, mctx, li, h2_p, x1_p, &mix)) |x2| return .{ .x = sc.out(x2), .pre = sc.out(mix.sp.?.pre) };
-        const r_p = try moe_mod.router(sc, mctx, li, h2_p, sh.img, &mix, sh.spec_on);
-        const sf_p = try mix.splitOnce(sc, c);
-        break :blk .{ .x1 = x1_p, .h2 = h2_p, .r = r_p, .sf = sf_p };
+        break :pre_blk .{ .pre = .{ .pf = pf, .rows = rows } };
+    };
+    const ffn_in: moe_mod.SegFfnIn = switch (pre_ffn) {
+        .seg => |s| s,
+        .pre => |pr| blk: {
+            var mix = pr.pf.mix;
+            const x1_p = pr.pf.x1;
+            const h2_p = pr.pf.h;
+            if (prof(m, pr.rows)) |p| {
+                const s = try mix.splitOnce(sc, c);
+                try p.mark(.hc_ffn, &.{ h2_p, x1_p, s.pre, s.post, s.comb });
+            }
+            try tapInput(m, li, .ffn_in, h2_p);
+            if (m.trace) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
+            if (w_mod.width_probe) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
+            if (!project and sh.img.ctx == null) if (try moe_mod.ffnDecode(sc, mctx, li, h2_p, x1_p, &mix)) |x2| return .{ .x = sc.out(x2), .pre = sc.out(mix.sp.?.pre) };
+            const r_p = try moe_mod.router(sc, mctx, li, h2_p, sh.img, &mix, sh.spec_on);
+            const sf_p = try mix.splitOnce(sc, c);
+            break :blk .{ .x1 = x1_p, .h2 = h2_p, .r = r_p, .sf = sf_p };
+        },
     };
     const x1 = ffn_in.x1;
     const h2 = ffn_in.h2;
@@ -3570,7 +3597,7 @@ const Micro = struct {
 const MicroEngram = struct { ei: usize, table: A, nc: usize };
 
 /// Layer `li`'s attention for `mb`, returning its in-flight all-sum collective.
-fn microAttn(m: *Model, p: *Pass, mb: *Micro, li: usize, eng: ?MicroEngram, tgt: ?*A, actx: mla.AttnCtx, ectx: moe_mod.MoeCtx) !Flight {
+fn microAttn(m: *Model, p: *Pass, mb: *Micro, li: usize, eng: ?MicroEngram, tgt: ?*A, actx: mla.AttnCtx, ectx: moe_mod.MoeCtx, fnp_slot: *A) !Flight {
     const c = &m.cfg;
     const ly = &m.layers[li];
     var asc = m.scope();
@@ -3580,7 +3607,7 @@ fn microAttn(m: *Model, p: *Pass, mb: *Micro, li: usize, eng: ?MicroEngram, tgt:
         x = try moe_mod.engramWrite(&asc, ectx, &m.engrams[e.ei], x, try asc.slice(e.table, 0, mb.off * e.nc, (mb.off + mb.len) * e.nc), none);
     }
     if (tgt) |t| replaceHandle(t, asc.out(try asc.astype(try asc.mean(try asc.astype(x, .float32), 1, false), m.act)));
-    var pa = try w_mod.hcPre(&asc, c, m.fused, m.hc_mix_nax, x, null, mb.cpre, &ly.hc_attn, ly.attn_norm);
+    var pa = try w_mod.hcPreWithFnp(&asc, c, m.fused, m.hc_mix_nax, x, null, mb.cpre, &ly.hc_attn, ly.attn_norm, fnp_slot);
     const sa = try pa.mix.splitOnce(&asc, c);
     if (eng != null) replaceHandle(&mb.x, asc.out(x));
     replaceHandle(&mb.x1, asc.out(pa.x1));
@@ -3594,7 +3621,7 @@ fn microAttn(m: *Model, p: *Pass, mb: *Micro, li: usize, eng: ?MicroEngram, tgt:
 /// Lands the previous layer's deferred MoE collective `pend`, fuses `hcExpand + hcPre` for layer `li`'s attention
 /// in one `w_mod.hcPre` pass (zero intermediate `[L, 4, 5120]` DRAM round-trip), and runs attention, returning its
 /// in-flight collective. Only called on layers with no Engram and no DSpark target.
-fn microAttnWithPend(m: *Model, p: *Pass, mb: *Micro, li: usize, pend: *?Flight, active: ?@import("../ablation.zig").Active, actx: mla.AttnCtx) !Flight {
+fn microAttnWithPend(m: *Model, p: *Pass, mb: *Micro, li: usize, pend: *?Flight, active: ?@import("../ablation.zig").Active, actx: mla.AttnCtx, fnp_slot: *A) !Flight {
     const c = &m.cfg;
     const ly = &m.layers[li];
     var asc = m.scope();
@@ -3605,7 +3632,7 @@ fn microAttnWithPend(m: *Model, p: *Pass, mb: *Micro, li: usize, pend: *?Flight,
     const y_raw = try f.land(&asc);
     const y = if (active) |act| try projection.project(&asc, y_raw, act) else y_raw;
     const prev: HcPrev = .{ .y = y, .prev = .{ .sp = .{ .pre = mb.pre, .post = mb.post, .comb = mb.comb } } };
-    var pa = try w_mod.hcPre(&asc, c, m.fused, m.hc_mix_nax, mb.x1, prev, none, &ly.hc_attn, ly.attn_norm);
+    var pa = try w_mod.hcPreWithFnp(&asc, c, m.fused, m.hc_mix_nax, mb.x1, prev, none, &ly.hc_attn, ly.attn_norm, fnp_slot);
     const sa = try pa.mix.splitOnce(&asc, c);
     replaceHandle(&mb.x1, asc.out(pa.x1));
     replaceHandle(&mb.pre, asc.out(sa.pre));
@@ -3618,7 +3645,7 @@ fn microAttnWithPend(m: *Model, p: *Pass, mb: *Micro, li: usize, pend: *?Flight,
 }
 
 /// Lands `mb`'s attention collective, runs the FFN stage's hcPre, router, and routed experts, and starts the MoE collective.
-fn microFfn(m: *const Model, mb: *Micro, li: usize, f: *Flight, active: ?@import("../ablation.zig").Active, mctx: moe_mod.MoeCtx) !Flight {
+fn microFfn(m: *const Model, mb: *Micro, li: usize, f: *Flight, active: ?@import("../ablation.zig").Active, mctx: moe_mod.MoeCtx, fnp_slot: *A) !Flight {
     const c = &m.cfg;
     const ly = &m.layers[li];
     var fsc = m.scope();
@@ -3626,7 +3653,7 @@ fn microFfn(m: *const Model, mb: *Micro, li: usize, f: *Flight, active: ?@import
     const a_raw = try f.land(&fsc);
     const a = if (active) |act| try projection.project(&fsc, a_raw, act) else a_raw;
     const prev: HcPrev = .{ .y = a, .prev = .{ .sp = .{ .pre = mb.pre, .post = mb.post, .comb = mb.comb } } };
-    var pf = try w_mod.hcPre(&fsc, c, m.fused, m.hc_mix_nax, mb.x1, prev, none, &ly.hc_ffn, ly.ffn_norm);
+    var pf = try w_mod.hcPreWithFnp(&fsc, c, m.fused, m.hc_mix_nax, mb.x1, prev, none, &ly.hc_ffn, ly.ffn_norm, fnp_slot);
     const routes = try moe_mod.router(&fsc, mctx, li, pf.h, none, &pf.mix, false);
     const sf = try pf.mix.splitOnce(&fsc, c);
     replaceHandle(&mb.x1, fsc.out(pf.x1));
@@ -3742,10 +3769,12 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
         defer if (eng_b) |*f| f.deinit();
         if (eng_a) |*f| try f.land(ectx, &mb_a.x);
 
+        var fnp_attn = none;
+        defer w_mod.freeHandle(&fnp_attn);
         var fa = if (fuse_a)
-            try microAttnWithPend(m, p, &mb_a, li, &pend_a, active, actx)
+            try microAttnWithPend(m, p, &mb_a, li, &pend_a, active, actx, &fnp_attn)
         else
-            try microAttn(m, p, &mb_a, li, if (eng_a == null) eng else null, if (dspark_slot != null) &tgt_a else null, actx, ectx);
+            try microAttn(m, p, &mb_a, li, if (eng_a == null) eng else null, if (dspark_slot != null) &tgt_a else null, actx, ectx, &fnp_attn);
         defer fa.deinit();
 
         if (!fuse_b) {
@@ -3753,10 +3782,11 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
             if (eng_b) |*f| try f.land(ectx, &mb_b.x);
         }
         var fb = if (fuse_b)
-            try microAttnWithPend(m, p, &mb_b, li, &pend_b, active, actx)
+            try microAttnWithPend(m, p, &mb_b, li, &pend_b, active, actx, &fnp_attn)
         else
-            try microAttn(m, p, &mb_b, li, if (eng_b == null) eng else null, if (dspark_slot != null) &tgt_b else null, actx, ectx);
+            try microAttn(m, p, &mb_b, li, if (eng_b == null) eng else null, if (dspark_slot != null) &tgt_b else null, actx, ectx, &fnp_attn);
         defer fb.deinit();
+        w_mod.freeHandle(&fnp_attn);
 
         if (dspark_slot) |t| {
             var jsc = m.scope();
@@ -3766,8 +3796,11 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
 
         // MoE(A) overlaps Attention(B)'s collective; MoE(B) overlaps MoE(A)'s.
         // With `defer_expand`, both carry into `li + 1` so `microAttnWithPend` fuses `hcExpand + hcPre`.
-        pend_a = try microFfn(m, &mb_a, li, &fa, active, mctx);
-        pend_b = try microFfn(m, &mb_b, li, &fb, active, mctx);
+        var fnp_ffn = none;
+        defer w_mod.freeHandle(&fnp_ffn);
+        pend_a = try microFfn(m, &mb_a, li, &fa, active, mctx, &fnp_ffn);
+        pend_b = try microFfn(m, &mb_b, li, &fb, active, mctx, &fnp_ffn);
+        w_mod.freeHandle(&fnp_ffn);
 
         // On lazy MLX or sync-layers diagnostics, materialize both microbatches per layer so the lazy graph stays bounded.
         if (!defer_expand) {
@@ -4292,14 +4325,36 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
         try layerInput(m, p, li, &sc, &ev, wait);
         p.sh.img = p.img;
         if (w_mod.width_probe) |t| try t.put("x_in_{d}", .{li}, p.x);
-        const in_ex: ?HcPrev = if (p.pend_ex) |ex| .{ .y = ex.y, .prev = .{ .sp = .{ .pre = p.cpre, .post = ex.post, .comb = ex.comb } } } else null;
-        const can_defer = tp.on() and m.loop == null and li + 1 < m.cfg.layers and !p.sh.spec_on and L >= 2 and L <= NARROW_ROWS and m.activePassFixed() == null and
-            mlx.engine.isStream(m.s) and !piped and !wait and m.trace == null and m.tap == null and w_mod.width_probe == null and
-            prof(m, L) == null and p.img.ctx == null and m.cfg.engram.layerAt(li + 1) == null and
-            !(p.st.ds.len > 0 and m.cfg.isDsparkTarget(li + 1)) and !(m.ced_split != null and p.tail != null and li + 1 == m.ced_split.?) and
-            m.fused and dim(m.layers[li + 1].hc_attn.fn_w, 0) == (2 + m.cfg.hc_mult) * m.cfg.hc_mult and dim(p.x, 2) % 32 == 0 and
-            kernels.hcStageFastFits(p.x, .{ .fn_w = m.layers[li + 1].hc_attn.fn_w, .scale = m.layers[li + 1].hc_attn.scale, .base = m.layers[li + 1].hc_attn.base });
-        const out = try blockWith(&sc, m, p.st, li, p.x, in_ex, p.cpre, p.p0, &p.sh, p.span, null, &.{}, can_defer);
+        const in_ex: ?HcPrev = if (p.pend_ex) |ex| .{
+            .y = ex.y,
+            .prev = .{ .sp = .{ .pre = p.cpre, .post = ex.post, .comb = ex.comb } },
+            .tf32_comb = L > NARROW_ROWS and kernels.hcExpandTf32(),
+        } else null;
+        const can_defer = blk: {
+            if (li + 1 >= m.cfg.layers or p.sh.spec_on or !mlx.engine.isStream(m.s) or
+                m.trace != null or m.tap != null or w_mod.width_probe != null or prof(m, L) != null or p.img.ctx != null or
+                m.cfg.engram.layerAt(li + 1) != null or (p.st.ds.len > 0 and m.cfg.isDsparkTarget(li + 1)) or
+                !m.fused or dim(p.x, 2) % 32 != 0) break :blk false;
+            const next_hc = &m.layers[li + 1].hc_attn;
+            if (dim(next_hc.fn_w, 0) != (2 + m.cfg.hc_mult) * m.cfg.hc_mult) break :blk false;
+            const next_hw: kernels.HcWeights = .{ .fn_w = next_hc.fn_w, .scale = next_hc.scale, .base = next_hc.base };
+            if (L <= NARROW_ROWS) {
+                break :blk tp.on() and m.loop == null and L >= 2 and m.activePassFixed() == null and !piped and !wait and
+                    !(m.ced_split != null and p.tail != null and li + 1 == m.ced_split.?) and
+                    kernels.hcStageFastFits(p.x, next_hw);
+            }
+            const loop_boundary = if (m.loop) |lp| (li + 1 == lp.meta.core_start or li + 1 == lp.meta.core_end) else false;
+            break :blk !m.rows.i8_row32 and !m.sync_layers and !(m.ced_split != null and li + 1 == m.ced_split.?) and !loop_boundary and
+                m.hc_mix_nax and kernels.hcFastOn() and kernels.hcExpandServes(p.x) and
+                kernels.hcPreNaxFits(p.x, m.layers[li + 1].attn_norm, next_hw) and
+                kernels.hcPreNaxReady(true, kernels.hcExpandTf32(), m.cfg.hc_iters);
+        };
+        if (L > NARROW_ROWS and can_defer) wide_expands_deferred += 1;
+        const in_hold: ?InHold = if (p.pend_ex != null and !(m.activePassFixed() != null and L <= NARROW_ROWS))
+            .{ .x = &p.x, .cpre = &p.cpre, .pend_ex = &p.pend_ex }
+        else
+            null;
+        const out = try blockWith(&sc, m, p.st, li, p.x, in_ex, in_hold, p.cpre, p.p0, &p.sh, p.span, null, &.{}, can_defer);
         if (p.pend_ex) |ex| {
             ex.deinit();
             p.pend_ex = null;
@@ -4310,8 +4365,8 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
             try w_mod.adoptFixedStream(m.pass_fixed.?, &p.x_turn, &p.cpre_turn, &p.x, &p.cpre, out.x, out.pre, sc.s);
             if (new_unres) |*u| try w_mod.adoptFixedUnresolved(m.pass_fixed, &p.unres_turn, u, sc.s);
         } else {
-            _ = mlx.mlx_array_free(p.x);
-            _ = mlx.mlx_array_free(p.cpre);
+            w_mod.freeHandle(&p.x);
+            w_mod.freeHandle(&p.cpre);
             p.x = out.x;
             p.cpre = out.pre;
             p.pend_ex = out.pend_ex;
@@ -4333,7 +4388,7 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
         return .{ .unres = new_unres, .committed = true };
     }
     if (piped) {
-        try moe_mod.pipeSubmit(m.pipeCtx(), ev.items, p.x);
+        try moe_mod.pipeSubmit(m.pipeCtx(), ev.items, if (p.pend_ex) |ex| ex.y else p.x);
         return .{ .unres = new_unres, .committed = true };
     }
     if (wait) {

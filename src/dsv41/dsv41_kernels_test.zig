@@ -4099,6 +4099,130 @@ test "dsv41 hcPre NAX: matches hcExpand + hcMix + hcNorm and is bit-exact width-
     }
 }
 
+test "dsv41 hcPre NAX Cooler fused rms+split: matches reference with poison and shared fnp across aligned/unaligned L" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const was_eng = mlx.engine.enabled;
+    const was_poison = mlx.engine.poison.byte;
+    mlx.engine.enabled = true;
+    mlx.engine.poison.byte = 0xFF;
+    defer {
+        mlx.engine.poison.byte = was_poison;
+        @import("../test_support.zig").restoreEngine(was_eng);
+    }
+    const es = mlx.engine.stream();
+    const host = mlx.engine.enter(es);
+    defer host.end();
+
+    try testing.expect(kernels.hcPreNaxReady(false, false, 20));
+    try testing.expect(kernels.hcPreNaxReady(true, false, 20));
+    try testing.expect(kernels.hcPreNaxReady(true, true, 20));
+
+    var sc = Scope.plain(testing.allocator, es);
+    defer sc.deinit();
+    const D: usize = 5120;
+    const L_max: usize = 37;
+    const x_full = try trialValues(&sc, &.{ ci(L_max), 4, ci(D) }, .bfloat16, 0xe101, 1.5);
+    const y_full = try trialValues(&sc, &.{ ci(L_max), ci(D) }, .bfloat16, 0xe102, 1.0);
+    const cpre_full = try trialValues(&sc, &.{ ci(L_max), 4 }, .float32, 0xe103, 0.5);
+    const spost_full = try trialValues(&sc, &.{ ci(L_max), 4 }, .float32, 0xe104, 0.7);
+    const scomb_full = try trialValues(&sc, &.{ ci(L_max), 4, 4 }, .float32, 0xe105, 0.4);
+    const w = try trialValues(&sc, &.{ci(D)}, .bfloat16, 0xe106, 1.0);
+    const hw = kernels.HcWeights{
+        .fn_w = try trialValues(&sc, &.{ 24, ci(4 * D) }, .float32, 0xe107, 0.02),
+        .scale = try f32Const(&sc, &.{ 0.3, 0.5, 0.7 }),
+        .base = try trialValues(&sc, &.{24}, .float32, 0xe108, 0.5),
+    };
+    const eps = try hcEps(&sc, 1e-6, 1e-6);
+    const fnp = try kernels.hcFnSplit(&sc, hw.fn_w);
+
+    for ([_]usize{ 1, 15, 16, 17, 32, 37 }) |L| {
+        const xs = try sc.contiguous(try sc.slice(x_full, 0, 0, L));
+        const ys = try sc.contiguous(try sc.slice(y_full, 0, 0, L));
+        const cpres = try sc.contiguous(try sc.slice(cpre_full, 0, 0, L));
+        const ppost = try sc.contiguous(try sc.slice(spost_full, 0, 0, L));
+        const pcomb = try sc.contiguous(try sc.slice(scomb_full, 0, 0, L));
+
+        // Plain fused single-kernel vs unfused hcMix + hcNorm, and shared fnp bit-exactness.
+        const ref_z = try hcMix(&sc, xs, hw, eps);
+        const ref_n = try hcNorm(&sc, ref_z, xs, cpres, w, 20, eps);
+        const got_p = try kernels.hcPreNax(&sc, xs, cpres, w, hw, 20, eps);
+        const got_p_fnp = try kernels.hcPreNaxWithFnp(&sc, xs, cpres, w, hw, fnp, 20, eps);
+        try expectLe("Cooler hcPreNax pre", maxRelDiff(try sc_mod.hostF32(got_p.sp.pre), try sc_mod.hostF32(ref_n.sp.pre)), 1e-5);
+        try expectLe("Cooler hcPreNax post", maxRelDiff(try sc_mod.hostF32(got_p.sp.post), try sc_mod.hostF32(ref_n.sp.post)), 1e-5);
+        try expectLe("Cooler hcPreNax comb", maxRelDiff(try sc_mod.hostF32(got_p.sp.comb), try sc_mod.hostF32(ref_n.sp.comb)), 1e-5);
+        try expectLe("Cooler hcPreNax h", maxRelDiff(try hostOf(&sc, got_p.h), try hostOf(&sc, ref_n.h)), 1e-3);
+        try expectBitEqual("Cooler hcPreNaxWithFnp h", try hostOf(&sc, got_p_fnp.h), try hostOf(&sc, got_p.h));
+        try expectBitEqual("Cooler hcPreNaxWithFnp comb", try sc_mod.hostF32(got_p_fnp.sp.comb), try sc_mod.hostF32(got_p.sp.comb));
+
+        // Expand fused single-kernel vs standalone hcExpandFusedDef in BOTH FP32 and TF32 modes + shared fnp bit-exactness.
+        for ([_]bool{ false, true }) |tf32_comb| {
+            const x1_ref = try hcExpandFusedDef(&sc, xs, ys, ppost, pcomb, !tf32_comb);
+            const ref_ex_z = try hcMix(&sc, x1_ref, hw, eps);
+            const ref_ex_n = try hcNorm(&sc, ref_ex_z, x1_ref, cpres, w, 20, eps);
+            const got_ex = try kernels.hcPreExNaxWithFnp(&sc, xs, ys, ppost, pcomb, cpres, w, hw, null, tf32_comb, 20, eps);
+            const got_ex_fnp = try kernels.hcPreExNaxWithFnp(&sc, xs, ys, ppost, pcomb, cpres, w, hw, fnp, tf32_comb, 20, eps);
+            try expectBitEqual("Cooler hcPreExNax x1", try hostOf(&sc, got_ex.x1), try hostOf(&sc, x1_ref));
+            try expectLe("Cooler hcPreExNax pre", maxRelDiff(try sc_mod.hostF32(got_ex.sp.pre), try sc_mod.hostF32(ref_ex_n.sp.pre)), 1e-5);
+            try expectLe("Cooler hcPreExNax post", maxRelDiff(try sc_mod.hostF32(got_ex.sp.post), try sc_mod.hostF32(ref_ex_n.sp.post)), 1e-5);
+            try expectLe("Cooler hcPreExNax comb", maxRelDiff(try sc_mod.hostF32(got_ex.sp.comb), try sc_mod.hostF32(ref_ex_n.sp.comb)), 1e-5);
+            try expectLe("Cooler hcPreExNax h", maxRelDiff(try hostOf(&sc, got_ex.h), try hostOf(&sc, ref_ex_n.h)), 1e-3);
+            try expectBitEqual("Cooler hcPreExNaxWithFnp x1", try hostOf(&sc, got_ex_fnp.x1), try hostOf(&sc, got_ex.x1));
+            try expectBitEqual("Cooler hcPreExNaxWithFnp h", try hostOf(&sc, got_ex_fnp.h), try hostOf(&sc, got_ex.h));
+            try expectBitEqual("Cooler hcPreExNaxWithFnp comb", try sc_mod.hostF32(got_ex_fnp.sp.comb), try sc_mod.hostF32(got_ex.sp.comb));
+        }
+    }
+
+    // Targeted TF32 vs FP32 cancellation check (x0=1, x1..3=0, post=1, y=-0.25, comb[0,0]=0.2502):
+    // Even with global `hc_expand_tf32 = true`, the existing Attention->FFN `w_mod.hcPre` path (`tf32_comb = false`)
+    // MUST preserve FP32 bytes (BF16 0x3952), while deferred MoE->attn (`tf32_comb = true`) matches standalone TF32 (0x0000).
+    {
+        const was_tf32 = hooks.hcExpandTf32();
+        const was_fp32 = hooks.hcExpandFp32();
+        defer hooks.setHcExpandMode(was_tf32, was_fp32);
+        const L_c: usize = 32;
+        const x_h = try testing.allocator.alloc(f32, L_c * 4 * D);
+        defer testing.allocator.free(x_h);
+        @memset(x_h, 0);
+        for (0..L_c) |l| {
+            for (0..D) |j| x_h[(l * 4 + 0) * D + j] = 1.0;
+        }
+        const y_h = try testing.allocator.alloc(f32, L_c * D);
+        defer testing.allocator.free(y_h);
+        @memset(y_h, -0.25);
+        const post_h: [L_c * 4]f32 = @splat(1.0);
+        var comb_h: [L_c * 16]f32 = @splat(0.0);
+        for (0..L_c) |l| comb_h[l * 16] = 0.2502;
+        const xc = try sc.astype(try sc.floats(x_h, &.{ ci(L_c), 4, ci(D) }), .bfloat16);
+        const yc = try sc.astype(try sc.floats(y_h, &.{ ci(L_c), ci(D) }), .bfloat16);
+        const pc = try sc.floats(&post_h, &.{ ci(L_c), 4 });
+        const cc = try sc.floats(&comb_h, &.{ ci(L_c), 4, 4 });
+        const cpc = try sc.contiguous(try sc.slice(cpre_full, 0, 0, L_c));
+
+        var cfg_c = Config{};
+        cfg_c.hc_mult = 4;
+        cfg_c.hc_iters = 20;
+        cfg_c.eps = 1e-6;
+        cfg_c.hc_eps = 1e-6;
+        const hc_c: w_mod.Hc = .{ .fn_w = hw.fn_w, .scale = hw.scale, .base = hw.base };
+        const ref_fp32 = try hcExpandFusedDef(&sc, xc, yc, pc, cc, true);
+        const ref_tf32 = try hcExpandFusedDef(&sc, xc, yc, pc, cc, false);
+
+        hooks.setHcExpandMode(true, false);
+        // Existing Attention->FFN caller (`tf32_comb = false` default) stays bit-exact FP32 (0x3952), not TF32 (0x0000).
+        const ffn_pre = try w_mod.hcPre(&sc, &cfg_c, true, true, xc, .{ .y = yc, .prev = .{ .sp = .{ .pre = cpc, .post = pc, .comb = cc } } }, sc_mod.none, &hc_c, w);
+        try expectBitEqual("Cooler FFN hcPre stays FP32 under global TF32", try hostOf(&sc, ffn_pre.x1), try hostOf(&sc, ref_fp32));
+        // Deferred MoE->attn caller (`tf32_comb = true`) matches standalone TF32 expand (0x0000).
+        const def_pre = try w_mod.hcPre(&sc, &cfg_c, true, true, xc, .{ .y = yc, .prev = .{ .sp = .{ .pre = cpc, .post = pc, .comb = cc } }, .tf32_comb = true }, sc_mod.none, &hc_c, w);
+        try expectBitEqual("Cooler deferred hcPre matches standalone TF32", try hostOf(&sc, def_pre.x1), try hostOf(&sc, ref_tf32));
+        // Confirm the two outputs genuinely differ at BF16 0x3952 vs 0x0000 so the check cannot pass vacuously.
+        const ffn_f = try hostOf(&sc, ffn_pre.x1);
+        const def_f = try hostOf(&sc, def_pre.x1);
+        try testing.expectEqual(@as(u16, 0x3952), @as(u16, @truncate(@as(u32, @bitCast(ffn_f[0])) >> 16)));
+        try testing.expectEqual(@as(u16, 0x0000), @as(u16, @truncate(@as(u32, @bitCast(def_f[0])) >> 16)));
+    }
+}
+
 test "dsv41 engram abl: fused ablated kernel matches gate(..., active) within 1e-5 across shapes and dtypes" {
     try mlx.requireGpu();
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());

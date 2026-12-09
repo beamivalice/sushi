@@ -4940,3 +4940,94 @@ test "exl3 rate groups: prefill fast path parity across odd topk, odd rows, sent
         }
     }
 }
+
+test "exl3 rate_groups: split PREFILL_SINGLE_PREP_I8 and BF16 prefillReduceTo match paired INT8 bit-exact across TP shapes and aligned/unaligned L" {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream()) or !kernels.gemmNaxOn()) return error.SkipZigTest;
+    const was_eng = mlx.engine.enabled;
+    const was_poison = mlx.engine.poison.byte;
+    const was_i8_prefill = kernels.int8_prefill_force;
+    const was_i8_moe = kernels.int8_moe_force;
+    const was_split = rg.prefill_split_prep_i8_force;
+    const was_fast = kernels.prefill_fast_override;
+    const dec_prev = kernels.activeDecode();
+    defer {
+        kernels.setDecodeParams(dec_prev);
+        kernels.int8_prefill_force = was_i8_prefill;
+        kernels.int8_moe_force = was_i8_moe;
+        rg.prefill_split_prep_i8_force = was_split;
+        kernels.prefill_fast_override = was_fast;
+        mlx.engine.poison.byte = was_poison;
+        mlx.engine.enabled = was_eng;
+        side_cache.dropAll(1);
+    }
+    mlx.engine.enabled = true;
+    mlx.engine.poison.byte = 0xFF;
+    kernels.int8_prefill_force = true;
+    kernels.int8_moe_force = true;
+    kernels.prefill_fast_override = true;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    kernels.setDecodeParams(dec);
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 } };
+    const experts = [_]u32{ 4, 4 };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Cover full (TP1-style) and narrow (TP2/TP4-style) inter dims across unaligned (<32 base arm & >32 fast arm) and aligned L.
+    const Shape = struct { hidden: usize, inter: usize, topk: usize };
+    for ([_]Shape{
+        .{ .hidden = 256, .inter = 512, .topk = 4 },
+        .{ .hidden = 512, .inter = 256, .topk = 4 },
+        .{ .hidden = 256, .inter = 128, .topk = 3 },
+    }) |sh| {
+        var f = try sharedLayer(alloc, s, sh.hidden, sh.inter, &rates, &experts, sh.topk, 0xd400 + sh.inter);
+        defer f.deinit();
+        var tm = try rg.tileMajorCopy(s, &f.rb);
+        defer tm.deinit();
+        var se = try sharedOf(&f);
+        defer freeBank(&se.bank);
+
+        for ([_]usize{ 17, 31, 32, 37, 64 }) |rows| {
+            const n = rows * sh.topk;
+            const sl = try alloc.alloc(u32, n);
+            for (0..rows) |r| {
+                for (0..sh.topk) |k| {
+                    sl[r * sh.topk + k] = if ((r + k) % 11 == 0) 8 else @intCast((r * 5 + k * 3) % 8);
+                }
+            }
+            try f.redraw(alloc, rows, 400, sl, 0xd500 + rows + sh.inter);
+            const xb = try mixedMagnitudeRows(s, alloc, rows, sh.hidden, 0xd600 + rows);
+            defer _ = mlx.mlx_array_free(xb);
+
+            // 1. Paired INT8 prep (old) vs split single-projection INT8 prep (new): must be 0-ULP bit-exact.
+            rg.prefill_split_prep_i8_force = false;
+            const ref_bf = (try rg.moePrefillSharedFusedEarlyTo(s, xb, &tm, f.slots, f.scores, @intCast(sh.topk), 7, se, null, .bfloat16)).?;
+            defer _ = mlx.mlx_array_free(ref_bf);
+            try mlx.check(mlx.mlx_array_eval(ref_bf));
+
+            rg.prefill_split_prep_i8_force = true;
+            const got_bf = (try rg.moePrefillSharedFusedEarlyTo(s, xb, &tm, f.slots, f.scores, @intCast(sh.topk), 7, se, null, .bfloat16)).?;
+            defer _ = mlx.mlx_array_free(got_bf);
+            try mlx.check(mlx.mlx_array_eval(got_bf));
+
+            // 2. Direct BF16 prefillReduceTo vs FP32 prefillReduceTo + astype(.bfloat16): must be 0-ULP bit-exact.
+            const got_f32 = (try rg.moePrefillSharedFusedEarlyTo(s, xb, &tm, f.slots, f.scores, @intCast(sh.topk), 7, se, null, .float32)).?;
+            defer _ = mlx.mlx_array_free(got_f32);
+            const cast_bf = try rg.cast(s, got_f32, .bfloat16);
+            defer _ = mlx.mlx_array_free(cast_bf);
+            try mlx.check(mlx.mlx_array_eval(cast_bf));
+
+            const nel = rows * sh.hidden;
+            const ref_u16 = (mlx.mlx_array_data_uint16(ref_bf) orelse return error.Unreadable)[0..nel];
+            const got_u16 = (mlx.mlx_array_data_uint16(got_bf) orelse return error.Unreadable)[0..nel];
+            const cast_u16 = (mlx.mlx_array_data_uint16(cast_bf) orelse return error.Unreadable)[0..nel];
+            try t.expectEqualSlices(u16, ref_u16, got_u16);
+            try t.expectEqualSlices(u16, cast_u16, got_u16);
+        }
+    }
+}

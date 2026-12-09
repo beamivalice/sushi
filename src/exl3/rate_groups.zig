@@ -2478,6 +2478,9 @@ const PrepAct = union(enum) {
 /// Test seam: force the BN=64 routed INT8 GEMM on or off (`null` = enabled when `moe_i8_bn64.serves` holds).
 pub var int8_bn64_force: ?bool = null;
 
+/// Test seam: force split single-projection INT8 prep (`prep_g -> gate -> prep_u -> up`) on `.filled` prefill (`null` = ON).
+pub var prefill_split_prep_i8_force: ?bool = null;
+
 pub fn rateGroupsInt8Serves(rb: *const Ragged, dec: exl3.Decode) bool {
     if (!kernels.int8MoeActive()) return false;
     if (@rem(rb.hidden, 128) != 0 or @rem(rb.inter, 128) != 0) return false;
@@ -2759,16 +2762,16 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     return sorted_windows.finishSortedInverse(s, d, sw.w.inverse, rb.svh[2], slots, scores, rb.hidden, rows, topk, finish_dt);
 }
 
-const PrefillStage = enum { prep, mid, prep_i8, mid_i8, prep_shared_i8, mid_shared_i8 };
+const PrefillStage = enum { prep, mid, prep_i8, mid_i8, prep_shared_i8, mid_shared_i8, prep_one_i8 };
 
 /// What shapes a prefill stage's launch: `n` routed slots (`rows * topk`) beside the shared expert's `rows`.
 const PrefillGeo = struct { inter_stride: c_int = 0, inter_lo: c_int = 0, hidden: c_int, inter: c_int, n: c_int, rows: c_int, topk: c_int, limit: c_int, tok_prep: bool = false };
 
 const PrefillFused = struct { kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, grid: [7]u32 };
 
-var resident_mid_kernels: [6]?mlx.mlx_fast_metal_kernel = @splat(null);
+var resident_mid_kernels: [7]?mlx.mlx_fast_metal_kernel = @splat(null);
 
-var prefill_fused_kernels: [6]?mlx.mlx_fast_metal_kernel = @splat(null);
+var prefill_fused_kernels: [7]?mlx.mlx_fast_metal_kernel = @splat(null);
 
 var prefill_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -2887,6 +2890,25 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
                     .body = rg_kernels.SHARED_MID_MULTI_I8_SOURCE,
                     .ins = &.{ "ig", "iu", "svhg", "svhu", "suhd" },
                     .outs = &.{ "yd", "yd_s" },
+                },
+            };
+        },
+        .prep_one_i8 => {
+            const tgs = @divExact(g.hidden, 128);
+            const a_tgs: [3]c_int = if (g.tok_prep) .{ @divFloor(g.rows + 3, 4), tgs, 1 } else .{ tgs, @divFloor(g.n + 31, 32), 1 };
+            const a_topk: c_int = if (g.tok_prep) g.topk + 65536 else g.topk;
+            return .{
+                .a = .{
+                    .launch = .{ .tgs = a_tgs, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", a_topk } }), .outs = try i8MidOuts(alloc, g.n, g.hidden) },
+                    .body = rg_kernels.PREFILL_SINGLE_PREP_I8_SOURCE,
+                    .ins = &.{ "x", "suh", "slots", "order" },
+                    .outs = &.{ "y", "y_s" },
+                },
+                .b = .{
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.rows + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", 1 } }), .outs = try i8MidOuts(alloc, g.rows, g.hidden) },
+                    .body = rg_kernels.SHARED_PREFILL_SINGLE_PREP_I8_SOURCE,
+                    .ins = &.{ "x", "suh", "slots" },
+                    .outs = &.{ "y", "y_s" },
                 },
             };
         },
@@ -3025,6 +3047,45 @@ pub fn moePrefillSharedFusedStagedTo(s: mlx.mlx_stream, x: mlx.mlx_array, slots:
     return moePrefillSharedFusedFromWith(s, x, .{ .staged = stages }, slots, scores, topk, limit, se, false, dt);
 }
 
+/// Prepares, runs, and immediately frees one projection (`pi = 0` gate, `pi = 1` up) on the split INT8 path
+/// so `prep_g` is released before `prep_u` allocates.
+fn runSplitPrepI8Proj(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    rb: *const Ragged,
+    pi: usize,
+    se: SharedExpert,
+    routed_dec: exl3.Decode,
+    geo: PrefillGeo,
+    prep_slots: mlx.mlx_array,
+    prep_order: mlx.mlx_array,
+    zeros: mlx.mlx_array,
+    w: *const GroupWindows,
+    win: c_int,
+    keep: ?*[max_groups]mlx.mlx_array,
+) !struct { shared: mlx.mlx_array, planes: GroupPlanes } {
+    const sproj = if (pi == 0) se.bank.gate else se.bank.up;
+    var ov: ?mlx.mlx_vector_array = try applyPrefillFused(s, try prefillFused(.prep_one_i8, geo), &.{ x, rb.suh[pi], prep_slots, prep_order }, &.{ x, sproj.suh, zeros }, 4);
+    defer if (ov) |v| {
+        _ = mlx.mlx_vector_array_free(v);
+    };
+    var prep: ?PrepAct = try prepPairFromOv(ov.?, 0, true);
+    defer if (prep) |*a| a.deinit();
+    var sprep: ?PrepAct = try prepPairFromOv(ov.?, 2, true);
+    defer if (sprep) |*a| a.deinit();
+    _ = mlx.mlx_vector_array_free(ov.?);
+    ov = null;
+
+    const s_out = try sharedGemm(s, sprep.?, sproj, se.dec, routed_dec, zeros, geo.rows);
+    errdefer _ = mlx.mlx_array_free(s_out);
+    sprep.?.deinit();
+    sprep = null;
+    const p_out = try gemmPlanes(s, prep.?, rb, pi, w, win, keep);
+    prep.?.deinit();
+    prep = null;
+    return .{ .shared = s_out, .planes = p_out };
+}
+
 fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, force_bf16: bool, out_dtype: mlx.mlx_dtype) !?mlx.mlx_array {
     if (mlx.mlx_array_dtype(x) != .bfloat16 or topk + 1 > kernels.REDUCE_MAX_TOPK or limit < -128 or limit > 128) return null;
     const rb = try src.bank();
@@ -3044,8 +3105,6 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     const tok_prep = kernels.prefillFastOn() and rows >= 32 and mlx.mlx_array_dtype(slots) == .uint32;
     const geo: PrefillGeo = .{ .inter_stride = rb.inter_stride, .inter_lo = rb.inter_lo orelse 0, .hidden = rb.hidden, .inter = rb.inter, .n = n, .rows = rows, .topk = topk, .limit = limit, .tok_prep = tok_prep };
 
-    const prep_stage: PrefillStage = if (routed_i8) .prep_i8 else if (shared_i8) .prep_shared_i8 else .prep;
-    const prep_outs: usize = if (routed_i8) 8 else if (shared_i8) 6 else 4;
     var inv_i32: ?mlx.mlx_array = null;
     defer if (inv_i32) |a| {
         _ = mlx.mlx_array_free(a);
@@ -3058,50 +3117,70 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     }
     const prep_slots = if (tok_prep) slots else sw.sorted;
     const prep_order = if (tok_prep) inv_i32.? else sw.order_i;
-    var prep_ov: ?mlx.mlx_vector_array = try applyPrefillFused(s, try prefillFused(prep_stage, geo), &.{ x, rb.suh[0], rb.suh[1], prep_slots, prep_order }, &.{ x, se.bank.gate.suh, se.bank.up.suh, zeros }, prep_outs);
-    defer if (prep_ov) |v| {
-        _ = mlx.mlx_vector_array_free(v);
-    };
-    var prep_g: ?PrepAct = if (routed_i8) try prepPairFromOv(prep_ov.?, 0, true) else try prepPairFromOv(prep_ov.?, 0, false);
-    defer if (prep_g) |*a| a.deinit();
-    var prep_u: ?PrepAct = if (routed_i8) try prepPairFromOv(prep_ov.?, 2, true) else try prepPairFromOv(prep_ov.?, 1, false);
-    defer if (prep_u) |*a| a.deinit();
-    var sprep_g: ?PrepAct = if (routed_i8)
-        try prepPairFromOv(prep_ov.?, 4, true)
-    else if (shared_i8)
-        try prepPairFromOv(prep_ov.?, 2, true)
-    else
-        try prepPairFromOv(prep_ov.?, 2, false);
-    defer if (sprep_g) |*a| a.deinit();
-    var sprep_u: ?PrepAct = if (routed_i8)
-        try prepPairFromOv(prep_ov.?, 6, true)
-    else if (shared_i8)
-        try prepPairFromOv(prep_ov.?, 4, true)
-    else
-        try prepPairFromOv(prep_ov.?, 3, false);
-    defer if (sprep_u) |*a| a.deinit();
-    _ = mlx.mlx_vector_array_free(prep_ov.?);
-    prep_ov = null;
+    const split_prep_i8 = routed_i8 and src == .filled and (prefill_split_prep_i8_force orelse true);
 
-    var sg: ?mlx.mlx_array = try sharedGemm(s, sprep_g.?, se.bank.gate, se.dec, routed_dec, zeros, rows);
-    sprep_g.?.deinit();
-    sprep_g = null;
+    var sg: ?mlx.mlx_array = null;
     defer if (sg) |a| {
         _ = mlx.mlx_array_free(a);
     };
-    var su: ?mlx.mlx_array = try sharedGemm(s, sprep_u.?, se.bank.up, se.dec, routed_dec, zeros, rows);
-    sprep_u.?.deinit();
-    sprep_u = null;
+    var su: ?mlx.mlx_array = null;
     defer if (su) |a| {
         _ = mlx.mlx_array_free(a);
     };
-
-    var planes = try src.gateUp(s, rb, &prep_g, &prep_u, &sw.w, win);
-    var planes_live = true;
+    var planes: GateUp = .{ .gate = .{}, .up = .{} };
+    var planes_live = false;
     defer if (planes_live) {
         planes.gate.deinit();
         planes.up.deinit();
     };
+
+    if (split_prep_i8) {
+        const early = src.filled.early;
+        var g = try runSplitPrepI8Proj(s, x, rb, 0, se, routed_dec, geo, prep_slots, prep_order, zeros, &sw.w, win, if (early) |e| &e.gate else null);
+        sg = g.shared;
+        errdefer g.planes.deinit();
+        const u = try runSplitPrepI8Proj(s, x, rb, 1, se, routed_dec, geo, prep_slots, prep_order, zeros, &sw.w, win, if (early) |e| &e.up else null);
+        su = u.shared;
+        planes = .{ .gate = g.planes, .up = u.planes };
+        planes_live = true;
+    } else {
+        const prep_stage: PrefillStage = if (routed_i8) .prep_i8 else if (shared_i8) .prep_shared_i8 else .prep;
+        const prep_outs: usize = if (routed_i8) 8 else if (shared_i8) 6 else 4;
+        var prep_ov: ?mlx.mlx_vector_array = try applyPrefillFused(s, try prefillFused(prep_stage, geo), &.{ x, rb.suh[0], rb.suh[1], prep_slots, prep_order }, &.{ x, se.bank.gate.suh, se.bank.up.suh, zeros }, prep_outs);
+        defer if (prep_ov) |v| {
+            _ = mlx.mlx_vector_array_free(v);
+        };
+        var prep_g: ?PrepAct = if (routed_i8) try prepPairFromOv(prep_ov.?, 0, true) else try prepPairFromOv(prep_ov.?, 0, false);
+        defer if (prep_g) |*a| a.deinit();
+        var prep_u: ?PrepAct = if (routed_i8) try prepPairFromOv(prep_ov.?, 2, true) else try prepPairFromOv(prep_ov.?, 1, false);
+        defer if (prep_u) |*a| a.deinit();
+        var sprep_g: ?PrepAct = if (routed_i8)
+            try prepPairFromOv(prep_ov.?, 4, true)
+        else if (shared_i8)
+            try prepPairFromOv(prep_ov.?, 2, true)
+        else
+            try prepPairFromOv(prep_ov.?, 2, false);
+        defer if (sprep_g) |*a| a.deinit();
+        var sprep_u: ?PrepAct = if (routed_i8)
+            try prepPairFromOv(prep_ov.?, 6, true)
+        else if (shared_i8)
+            try prepPairFromOv(prep_ov.?, 4, true)
+        else
+            try prepPairFromOv(prep_ov.?, 3, false);
+        defer if (sprep_u) |*a| a.deinit();
+        _ = mlx.mlx_vector_array_free(prep_ov.?);
+        prep_ov = null;
+
+        sg = try sharedGemm(s, sprep_g.?, se.bank.gate, se.dec, routed_dec, zeros, rows);
+        sprep_g.?.deinit();
+        sprep_g = null;
+        su = try sharedGemm(s, sprep_u.?, se.bank.up, se.dec, routed_dec, zeros, rows);
+        sprep_u.?.deinit();
+        sprep_u = null;
+
+        planes = try src.gateUp(s, rb, &prep_g, &prep_u, &sw.w, win);
+        planes_live = true;
+    }
 
     const gb = planes.gate.bound();
     const ub = planes.up.bound();

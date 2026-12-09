@@ -1248,76 +1248,136 @@ fn bf16PreScaled(comptime u: []const u8, comptime a: []const u8) []const u8 {
     return "((" ++ a ++ " == 0u) ? 0.0f : ((" ++ a ++ " < 0x0080u) ? (((" ++ u ++ " & 0x8000u) ? -1.0f : 1.0f) * float(" ++ a ++ ") * 0x1.0p-69f) : as_type<float>(((" ++ u ++ " & 0x8000u) << 16u) | ((" ++ a ++ " + 0x2000u) << 16u))))";
 }
 
-/// `PREFILL_PAIR_PREP_I8_BASE` with a PSO-specialized token-order arm (`TOPK >= 65536`, as `PREFILL_PAIR_PREP_SOURCE`):
-/// one coalesced 64-bit load of a token row's lane slice, `H_4` then `H_32`, and a 32-bit `char4` store per pick.
-/// Bit-exact with `PREFILL_PAIR_PREP_I8_BASE`.
-pub const PREFILL_PAIR_PREP_I8_SOURCE: [:0]const u8 =
-    "if (TOPK >= 65536) {\n" ++
-    "  const uint topk_u = uint(TOPK & 65535);\n" ++
-    "  const uint sg = uint(simdgroup_index_in_threadgroup);\n" ++
-    "  const ushort lane = thread_index_in_simdgroup;\n" ++
-    "  const uint row = uint(threadgroup_position_in_grid.x) * 4u + sg;\n" ++
-    "  if (row >= uint(x_shape[0])) return;\n" ++
-    "  const uint block = uint(threadgroup_position_in_grid.y);\n" ++
-    "  const uint base = block * 128u + uint(lane) * 4u;\n" ++
-    "  const float sc = 0.08838834764831845f;\n" ++
-    "  using us4 = vec<ushort, 4>;\n" ++
-    "  const uint4 u = uint4(*(const device us4 *)((const device ushort *)x + (size_t)row * (size_t)(IDIM) + base));\n" ++
-    "  const uint4 a = u & 0x7FFFu;\n" ++
-    "  const uint max_ab = simd_max(max(max(a.x, a.y), max(a.z, a.w)));\n" ++
-    "  const bool x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);\n" ++
-    "  float4 xv = as_type<float4>(u << 16u);\n" ++
-    "  if (x_pre) xv = float4(" ++ bf16PreScaled("u.x", "a.x") ++ ", " ++ bf16PreScaled("u.y", "a.y") ++ ", " ++ bf16PreScaled("u.z", "a.z") ++ ", " ++ bf16PreScaled("u.w", "a.w") ++ ");\n" ++
-    "  const uint nexp = uint(suhg_shape[0]);\n" ++
-    "  for (uint k = 0u; k < topk_u; k++) {\n" ++
-    "    const uint orig = row * topk_u + k;\n" ++
-    "    const uint eid = uint(slots[orig]);\n" ++
-    "    if (eid >= nexp) continue;\n" ++
-    "    const uint slot = uint(order[orig]);\n" ++
-    "    const size_t sb = (size_t)eid * (size_t)(IDIM) + base;\n" ++
-    "    const size_t yb = (size_t)slot * (size_t)(IDIM) + base;\n" ++
-    "    {\n" ++
-    "      float4 g = xv * float4(*(const device half4 *)(suhg + sb));\n" ++
-    had4Net("g") ++
-    i8QuantStore4("yg", "yg_s", "IDIM", "yb", "x_pre") ++
-    "    }\n" ++
-    "    {\n" ++
-    "      float4 g = xv * float4(*(const device half4 *)(suhu + sb));\n" ++
-    had4Net("g") ++
-    i8QuantStore4("yu", "yu_s", "IDIM", "yb", "x_pre") ++
-    "    }\n" ++
-    "  }\n" ++
-    "} else {\n" ++
-    PREFILL_PAIR_PREP_I8_BASE ++
-    "}\n";
+/// Multi-row (4 SGs x 8 rows = 32 rows/TG) INT8 Hadamard prepare base (`pair == true`: `suhg`/`suhu` ->
+/// `yg`/`yu`; `pair == false`: single `suh` -> `y`), caching scales across consecutive sorted slots of an expert.
+fn prefillPrepI8Base(comptime pair: bool) [:0]const u8 {
+    const suh0 = if (pair) "suhg" else "suh";
+    const y0 = if (pair) "yg" else "y";
+    const ys0 = if (pair) "yg_s" else "y_s";
+    const sh0 = if (pair) "shg" else "sh";
+    return "const uint block = uint(threadgroup_position_in_grid.x);\n" ++
+        "const uint sg = uint(simdgroup_index_in_threadgroup);\n" ++
+        "const ushort lane = thread_index_in_simdgroup;\n" ++
+        "const uint nslots = uint(slots_shape[0]);\n" ++
+        "const uint base = block * 128u;\n" ++
+        "const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;\n" ++
+        "const float sc = 0.08838834764831845f;\n" ++
+        "uint prev_eid = 0xffffffffu;\n" ++
+        "float4 " ++ sh0 ++ " = 0.0f;\n" ++
+        (if (pair) "float4 shu = 0.0f;\n" else "") ++
+        "for (uint r = 0u; r < 8u; r++) {\n" ++
+        "  const uint slot = slot0 + r * 4u;\n" ++
+        "  if (slot >= nslots) break;\n" ++
+        "  const uint eid = uint(slots[slot]);\n" ++
+        "  if (eid >= uint(" ++ suh0 ++ "_shape[0])) continue;\n" ++
+        "  if (eid != prev_eid) {\n" ++
+        "    prev_eid = eid;\n" ++
+        "    const size_t sb = (size_t)eid * (size_t)(IDIM) + base;\n" ++
+        "    " ++ sh0 ++ " = float4(float(" ++ suh0 ++ "[sb + lane]), float(" ++ suh0 ++ "[sb + lane + 32u]), float(" ++ suh0 ++ "[sb + lane + 64u]), float(" ++ suh0 ++ "[sb + lane + 96u]));\n" ++
+        (if (pair) "    shu = float4(float(suhu[sb + lane]), float(suhu[sb + lane + 32u]), float(suhu[sb + lane + 64u]), float(suhu[sb + lane + 96u]));\n" else "") ++
+        "  }\n" ++
+        "  const uint orig = uint(order[slot]);\n" ++
+        "  const uint row = orig / uint(TOPK);\n" ++
+        "  const size_t xb = (size_t)row * (size_t)(IDIM) + base;\n" ++
+        "  const size_t yb = (size_t)slot * (size_t)(IDIM) + base;\n" ++
+        src_i8.i8Load4Block("x_pre") ++
+        "  float4 v = float4(x0 * " ++ sh0 ++ ".x, x1 * " ++ sh0 ++ ".y, x2 * " ++ sh0 ++ ".z, x3 * " ++ sh0 ++ ".w);\n" ++
+        "  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {\n" ++
+        "    const float p0 = simd_shuffle_xor(v.x, bit);\n" ++
+        "    const float p1 = simd_shuffle_xor(v.y, bit);\n" ++
+        "    const float p2 = simd_shuffle_xor(v.z, bit);\n" ++
+        "    const float p3 = simd_shuffle_xor(v.w, bit);\n" ++
+        "    const bool lower = (lane & bit) == 0u;\n" ++
+        "    v.x = lower ? v.x + p0 : p0 - v.x;\n" ++
+        "    v.y = lower ? v.y + p1 : p1 - v.y;\n" ++
+        "    v.z = lower ? v.z + p2 : p2 - v.z;\n" ++
+        "    v.w = lower ? v.w + p3 : p3 - v.w;\n" ++
+        "  }\n" ++
+        "  float s0 = v.x + v.y;\n" ++
+        "  float s1 = v.x - v.y;\n" ++
+        "  float s2 = v.z + v.w;\n" ++
+        "  float s3 = v.z - v.w;\n" ++
+        src_i8.i8QuantBlock(y0, ys0, "g", "IDIM", "yb", "x_pre") ++
+        (if (pair)
+            "  v = float4(x0 * shu.x, x1 * shu.y, x2 * shu.z, x3 * shu.w);\n" ++
+                "  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {\n" ++
+                "    const float p0 = simd_shuffle_xor(v.x, bit);\n" ++
+                "    const float p1 = simd_shuffle_xor(v.y, bit);\n" ++
+                "    const float p2 = simd_shuffle_xor(v.z, bit);\n" ++
+                "    const float p3 = simd_shuffle_xor(v.w, bit);\n" ++
+                "    const bool lower = (lane & bit) == 0u;\n" ++
+                "    v.x = lower ? v.x + p0 : p0 - v.x;\n" ++
+                "    v.y = lower ? v.y + p1 : p1 - v.y;\n" ++
+                "    v.z = lower ? v.z + p2 : p2 - v.z;\n" ++
+                "    v.w = lower ? v.w + p3 : p3 - v.w;\n" ++
+                "  }\n" ++
+                "  s0 = v.x + v.y;\n" ++
+                "  s1 = v.x - v.y;\n" ++
+                "  s2 = v.z + v.w;\n" ++
+                "  s3 = v.z - v.w;\n" ++
+                src_i8.i8QuantBlock("yu", "yu_s", "u", "IDIM", "yb", "x_pre")
+        else
+            "") ++
+        "}\n";
+}
 
-const PREFILL_PAIR_PREP_I8_BASE: [:0]const u8 = src_f16.metalReplaceFound(
-    src_f16.metalReplaceFound(
-        src_f16.metalReplaceFound(
-            PREFILL_PAIR_PREP_BASE,
-            \\  const float x0 = float(x[xb + lane]);
-            \\  const float x1 = float(x[xb + lane + 32u]);
-            \\  const float x2 = float(x[xb + lane + 64u]);
-            \\  const float x3 = float(x[xb + lane + 96u]);
-        ,
-            src_i8.i8Load4Block("x_pre"),
-        ),
-        \\  yg[yb + lane] = half((s0 + s2) * sc);
-        \\  yg[yb + lane + 32u] = half((s1 + s3) * sc);
-        \\  yg[yb + lane + 64u] = half((s0 - s2) * sc);
-        \\  yg[yb + lane + 96u] = half((s1 - s3) * sc);
-    ,
-        src_i8.i8QuantBlock("yg", "yg_s", "g", "IDIM", "yb", "x_pre"),
-    ),
-    \\  yu[yb + lane] = half((s0 + s2) * sc);
-    \\  yu[yb + lane + 32u] = half((s1 + s3) * sc);
-    \\  yu[yb + lane + 64u] = half((s0 - s2) * sc);
-    \\  yu[yb + lane + 96u] = half((s1 - s3) * sc);
-,
-    src_i8.i8QuantBlock("yu", "yu_s", "u", "IDIM", "yb", "x_pre"),
-);
+/// Token-order (`TOPK >= 65536`) + sorted-order (`prefillPrepI8Base`) INT8 Hadamard prepare template,
+/// shared by paired (`pair == true`) and single-projection (`pair == false`) prefill kernels.
+fn prefillPrepI8Source(comptime pair: bool) [:0]const u8 {
+    const suh0 = if (pair) "suhg" else "suh";
+    const y0 = if (pair) "yg" else "y";
+    const ys0 = if (pair) "yg_s" else "y_s";
+    return "if (TOPK >= 65536) {\n" ++
+        "  const uint topk_u = uint(TOPK & 65535);\n" ++
+        "  const uint sg = uint(simdgroup_index_in_threadgroup);\n" ++
+        "  const ushort lane = thread_index_in_simdgroup;\n" ++
+        "  const uint row = uint(threadgroup_position_in_grid.x) * 4u + sg;\n" ++
+        "  if (row >= uint(x_shape[0])) return;\n" ++
+        "  const uint block = uint(threadgroup_position_in_grid.y);\n" ++
+        "  const uint base = block * 128u + uint(lane) * 4u;\n" ++
+        "  const float sc = 0.08838834764831845f;\n" ++
+        "  using us4 = vec<ushort, 4>;\n" ++
+        "  const uint4 u = uint4(*(const device us4 *)((const device ushort *)x + (size_t)row * (size_t)(IDIM) + base));\n" ++
+        "  const uint4 a = u & 0x7FFFu;\n" ++
+        "  const uint max_ab = simd_max(max(max(a.x, a.y), max(a.z, a.w)));\n" ++
+        "  const bool x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);\n" ++
+        "  float4 xv = as_type<float4>(u << 16u);\n" ++
+        "  if (x_pre) xv = float4(" ++ bf16PreScaled("u.x", "a.x") ++ ", " ++ bf16PreScaled("u.y", "a.y") ++ ", " ++ bf16PreScaled("u.z", "a.z") ++ ", " ++ bf16PreScaled("u.w", "a.w") ++ ");\n" ++
+        "  const uint nexp = uint(" ++ suh0 ++ "_shape[0]);\n" ++
+        "  for (uint k = 0u; k < topk_u; k++) {\n" ++
+        "    const uint orig = row * topk_u + k;\n" ++
+        "    const uint eid = uint(slots[orig]);\n" ++
+        "    if (eid >= nexp) continue;\n" ++
+        "    const uint slot = uint(order[orig]);\n" ++
+        "    const size_t sb = (size_t)eid * (size_t)(IDIM) + base;\n" ++
+        "    const size_t yb = (size_t)slot * (size_t)(IDIM) + base;\n" ++
+        "    {\n" ++
+        "      float4 g = xv * float4(*(const device half4 *)(" ++ suh0 ++ " + sb));\n" ++
+        had4Net("g") ++
+        i8QuantStore4(y0, ys0, "IDIM", "yb", "x_pre") ++
+        "    }\n" ++
+        (if (pair)
+            "    {\n" ++
+                "      float4 g = xv * float4(*(const device half4 *)(suhu + sb));\n" ++
+                had4Net("g") ++
+                i8QuantStore4("yu", "yu_s", "IDIM", "yb", "x_pre") ++
+                "    }\n"
+        else
+            "") ++
+        "  }\n" ++
+        "} else {\n" ++
+        prefillPrepI8Base(pair) ++
+        "}\n";
+}
 
+const PREFILL_PAIR_PREP_I8_BASE: [:0]const u8 = prefillPrepI8Base(true);
+const PREFILL_SINGLE_PREP_I8_BASE: [:0]const u8 = prefillPrepI8Base(false);
+
+pub const PREFILL_PAIR_PREP_I8_SOURCE: [:0]const u8 = prefillPrepI8Source(true);
 pub const SHARED_PREFILL_PREP_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(PREFILL_PAIR_PREP_I8_BASE, "const uint orig = uint(order[slot]);", "const uint orig = slot;");
+
+pub const PREFILL_SINGLE_PREP_I8_SOURCE: [:0]const u8 = prefillPrepI8Source(false);
+pub const SHARED_PREFILL_SINGLE_PREP_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(PREFILL_SINGLE_PREP_I8_BASE, "const uint orig = uint(order[slot]);", "const uint orig = slot;");
 
 /// Multi-row (4 SGs x 8 rows = 32 rows/TG) mid caching `svhg`/`svhu`/`suhd` and plane pointers across
 /// consecutive sorted slots of the same expert.

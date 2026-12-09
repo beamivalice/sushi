@@ -470,32 +470,39 @@ fn srcCombine(a: std.mem.Allocator, chained: usize) ![]const u8 {
     return rg_kernels.combineSource(a, rg_kernels.COMBINE_PLANES, chained != 0);
 }
 
-fn srcFzPrefillPrepWith(a: std.mem.Allocator, body_a: []const u8, body_b: []const u8, outs_a: []const [*:0]const u8, outs_b: []const [*:0]const u8) ![]const u8 {
+fn srcFzPrefillPrepWith(a: std.mem.Allocator, body_a: []const u8, body_b: []const u8, ins_a: []const [*:0]const u8, ins_b: []const [*:0]const u8, outs_a: []const [*:0]const u8, outs_b: []const [*:0]const u8) ![]const u8 {
     const a_part: fuse.Part = .{
         .launch = .{ .tgs = .{ 1, 1, 1 }, .threads = 128, .ints = &.{ .{ .name = "IDIM", .value = 0 }, .{ .name = "TOPK", .value = 0 } }, .outs = &.{} },
         .body = body_a,
-        .ins = &.{ "x", "suhg", "suhu", "slots", "order" },
+        .ins = ins_a,
         .outs = outs_a,
     };
     const b_part: fuse.Part = .{
         .launch = .{ .tgs = .{ 1, 1, 1 }, .threads = 128, .ints = &.{ .{ .name = "IDIM", .value = 0 }, .{ .name = "TOPK", .value = 0 } }, .outs = &.{} },
         .body = body_b,
-        .ins = &.{ "x", "suhg", "suhu", "slots" },
+        .ins = ins_b,
         .outs = outs_b,
     };
     return fuse.sourceRuntime(a, a_part, b_part);
 }
 
+const fz_prep_pair_ins_a = [_][*:0]const u8{ "x", "suhg", "suhu", "slots", "order" };
+const fz_prep_pair_ins_b = [_][*:0]const u8{ "x", "suhg", "suhu", "slots" };
+
 fn srcFzPrefillPrep(a: std.mem.Allocator, _: usize) ![]const u8 {
-    return srcFzPrefillPrepWith(a, rg_kernels.PREFILL_PAIR_PREP_SOURCE, rg_kernels.SHARED_PREFILL_PREP_SOURCE, &.{ "yg", "yu" }, &.{ "yg", "yu" });
+    return srcFzPrefillPrepWith(a, rg_kernels.PREFILL_PAIR_PREP_SOURCE, rg_kernels.SHARED_PREFILL_PREP_SOURCE, &fz_prep_pair_ins_a, &fz_prep_pair_ins_b, &.{ "yg", "yu" }, &.{ "yg", "yu" });
 }
 
 fn srcFzPrefillPrepI8(a: std.mem.Allocator, _: usize) ![]const u8 {
-    return srcFzPrefillPrepWith(a, rg_kernels.PREFILL_PAIR_PREP_I8_SOURCE, rg_kernels.SHARED_PREFILL_PREP_I8_SOURCE, &.{ "yg", "yg_s", "yu", "yu_s" }, &.{ "yg", "yg_s", "yu", "yu_s" });
+    return srcFzPrefillPrepWith(a, rg_kernels.PREFILL_PAIR_PREP_I8_SOURCE, rg_kernels.SHARED_PREFILL_PREP_I8_SOURCE, &fz_prep_pair_ins_a, &fz_prep_pair_ins_b, &.{ "yg", "yg_s", "yu", "yu_s" }, &.{ "yg", "yg_s", "yu", "yu_s" });
 }
 
 fn srcFzPrefillPrepSharedI8(a: std.mem.Allocator, _: usize) ![]const u8 {
-    return srcFzPrefillPrepWith(a, rg_kernels.PREFILL_PAIR_PREP_SOURCE, rg_kernels.SHARED_PREFILL_PREP_I8_SOURCE, &.{ "yg", "yu" }, &.{ "yg", "yg_s", "yu", "yu_s" });
+    return srcFzPrefillPrepWith(a, rg_kernels.PREFILL_PAIR_PREP_SOURCE, rg_kernels.SHARED_PREFILL_PREP_I8_SOURCE, &fz_prep_pair_ins_a, &fz_prep_pair_ins_b, &.{ "yg", "yu" }, &.{ "yg", "yg_s", "yu", "yu_s" });
+}
+
+fn srcFzPrefillPrepOneI8(a: std.mem.Allocator, _: usize) ![]const u8 {
+    return srcFzPrefillPrepWith(a, rg_kernels.PREFILL_SINGLE_PREP_I8_SOURCE, rg_kernels.SHARED_PREFILL_SINGLE_PREP_I8_SOURCE, &.{ "x", "suh", "slots", "order" }, &.{ "x", "suh", "slots" }, &.{ "y", "y_s" }, &.{ "y", "y_s" });
 }
 
 fn srcFzPrefillMidWith(a: std.mem.Allocator, raw_a: []const u8, raw_b: []const u8, outs_a: []const [*:0]const u8, outs_b: []const [*:0]const u8) ![]const u8 {
@@ -948,6 +955,16 @@ const static_simd_specs_base = [_]KernelSpec{
             common.inSlot("s_x", common.fix(.bfloat16)), common.inSlot("s_suhg", common.fix(.float16)), common.inSlot("s_suhu", common.fix(.float16)), common.inSlot("s_slots", common.fix(.uint32)), common.inSlot("fz_grid", common.fix(.uint32)),
         },
         .outputs = &.{ common.outSlot("yg", common.fix(.float16)), common.outSlot("yu", common.fix(.float16)), common.outSlot("s_yg", common.fix(.int8)), common.outSlot("s_yg_s", common.fix(.float32)), common.outSlot("s_yu", common.fix(.int8)), common.outSlot("s_yu_s", common.fix(.float32)) },
+        .params = &.{ common.fcInt("IDIM"), common.fcInt("TOPK"), common.fcInt("S_IDIM"), common.fcInt("S_TOPK") },
+    },
+    .{
+        .name = "sushi_exl3_fz_prefill_prep_one_i8",
+        .source_fn = custom.codegenFn(srcFzPrefillPrepOneI8),
+        .inputs = &.{
+            common.inSlot("x", common.fix(.bfloat16)),   common.inSlot("suh", common.fix(.float16)),   common.inSlot("slots", common.fix(.uint32)),   common.inSlot("order", common.fix(.int32)),
+            common.inSlot("s_x", common.fix(.bfloat16)), common.inSlot("s_suh", common.fix(.float16)), common.inSlot("s_slots", common.fix(.uint32)), common.inSlot("fz_grid", common.fix(.uint32)),
+        },
+        .outputs = &.{ common.outSlot("y", common.fix(.int8)), common.outSlot("y_s", common.fix(.float32)), common.outSlot("s_y", common.fix(.int8)), common.outSlot("s_y_s", common.fix(.float32)) },
         .params = &.{ common.fcInt("IDIM"), common.fcInt("TOPK"), common.fcInt("S_IDIM"), common.fcInt("S_TOPK") },
     },
     .{

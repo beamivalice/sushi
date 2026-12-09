@@ -6177,13 +6177,14 @@ pub const HC_FN_SPLIT_SOURCE: [:0]const u8 =
     \\dst[96] = uint4(as_type<uint2>(half4(bh[8], bh[9], bh[10], bh[11])), as_type<uint2>(half4(bh[12], bh[13], bh[14], bh[15])));
 ;
 
-/// Fused single-pass wide `hcMixNax + hcCollapse` (and `hcExpand` when `expand == true`):
-/// `BM = 16, NSG = 8` (`13.3 KB` TG memory -> 2-3 TGs/core), reading `x` (`[L, 4, D]`) ONCE instead of twice/thrice.
-/// Writes `z` (`[L, 24]`), unnormalized collapsed `h_tmp` (`[L, D]`), `inv_h` (`[L]`), and (`expand`) `x1_out`.
+/// Fused single-pass wide `hcMixNax + hcCollapse + rmsSplit` (and `hcExpand` when `expand == true`):
+/// `BM = 16, NSG = 8` (`13.3 KB` TG memory -> 2-3 TGs/core), reading `x` (`[L, 4, D]`) ONCE and keeping
+/// the collapsed `h_out` slice (`20 KB`/SG) hot in L1/L2 for the in-place RMS scale + in-TG Sinkhorn split,
+/// eliminating `h_tmp`/`z`/`inv_h` DRAM round-trips and the separate `dsv41_hc_rms_split` dispatch.
 fn hcMixCollapseNaxSource(comptime expand: bool) [:0]const u8 {
     return
     \\#pragma clang fp contract(off)
-    \\constexpr int NSG = 8, MIX = 24;
+    \\constexpr int NSG = 8, MIX = 24, HC = 4;
     \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
     \\const ushort lane = thread_index_in_simdgroup;
     \\const int L = x_shape[0], D = x_shape[2], d_steps = D / 16, NK = 4 * D;
@@ -6191,8 +6192,10 @@ fn hcMixCollapseNaxSource(comptime expand: bool) [:0]const u8 {
     \\const int s0 = (d_steps * int(sg)) / NSG;
     \\const int s1 = (d_steps * (int(sg) + 1)) / NSG;
     \\const int col0 = int(sushi_nax_c(lane, 0));
-    \\const int rl_a = l0 + int(sushi_nax_r(lane, 0));
-    \\const int rl_b = l0 + int(sushi_nax_r(lane, 4));
+    \\const int r0_in_tg = int(sushi_nax_r(lane, 0));
+    \\const int r1_in_tg = int(sushi_nax_r(lane, 4));
+    \\const int rl_a = l0 + r0_in_tg;
+    \\const int rl_b = l0 + r1_in_tg;
     \\const bool va = rl_a < L, vb = rl_b < L;
     \\const int ra = metal::min(rl_a, L - 1);
     \\const int rb = metal::min(rl_b, L - 1);
@@ -6201,14 +6204,22 @@ fn hcMixCollapseNaxSource(comptime expand: bool) [:0]const u8 {
     ++ "\n" ++ (if (expand)
         \\const float4 poa = dsv41_ld4(spost + size_t(ra) * 4);
         \\const float4 pob = dsv41_ld4(spost + size_t(rb) * 4);
-        \\const float4 c0a = dsv41_ld4(scomb + size_t(ra) * 16 + 0);
-        \\const float4 c1a = dsv41_ld4(scomb + size_t(ra) * 16 + 4);
-        \\const float4 c2a = dsv41_ld4(scomb + size_t(ra) * 16 + 8);
-        \\const float4 c3a = dsv41_ld4(scomb + size_t(ra) * 16 + 12);
-        \\const float4 c0b = dsv41_ld4(scomb + size_t(rb) * 16 + 0);
-        \\const float4 c1b = dsv41_ld4(scomb + size_t(rb) * 16 + 4);
-        \\const float4 c2b = dsv41_ld4(scomb + size_t(rb) * 16 + 8);
-        \\const float4 c3b = dsv41_ld4(scomb + size_t(rb) * 16 + 12);
+        \\const float4 c0a_r = dsv41_ld4(scomb + size_t(ra) * 16 + 0);
+        \\const float4 c1a_r = dsv41_ld4(scomb + size_t(ra) * 16 + 4);
+        \\const float4 c2a_r = dsv41_ld4(scomb + size_t(ra) * 16 + 8);
+        \\const float4 c3a_r = dsv41_ld4(scomb + size_t(ra) * 16 + 12);
+        \\const float4 c0b_r = dsv41_ld4(scomb + size_t(rb) * 16 + 0);
+        \\const float4 c1b_r = dsv41_ld4(scomb + size_t(rb) * 16 + 4);
+        \\const float4 c2b_r = dsv41_ld4(scomb + size_t(rb) * 16 + 8);
+        \\const float4 c3b_r = dsv41_ld4(scomb + size_t(rb) * 16 + 12);
+        \\const float4 c0a = TF32 ? as_type<float4>(as_type<uint4>(c0a_r) & uint4(0xFFFFE000u)) : c0a_r;
+        \\const float4 c1a = TF32 ? as_type<float4>(as_type<uint4>(c1a_r) & uint4(0xFFFFE000u)) : c1a_r;
+        \\const float4 c2a = TF32 ? as_type<float4>(as_type<uint4>(c2a_r) & uint4(0xFFFFE000u)) : c2a_r;
+        \\const float4 c3a = TF32 ? as_type<float4>(as_type<uint4>(c3a_r) & uint4(0xFFFFE000u)) : c3a_r;
+        \\const float4 c0b = TF32 ? as_type<float4>(as_type<uint4>(c0b_r) & uint4(0xFFFFE000u)) : c0b_r;
+        \\const float4 c1b = TF32 ? as_type<float4>(as_type<uint4>(c1b_r) & uint4(0xFFFFE000u)) : c1b_r;
+        \\const float4 c2b = TF32 ? as_type<float4>(as_type<uint4>(c2b_r) & uint4(0xFFFFE000u)) : c2b_r;
+        \\const float4 c3b = TF32 ? as_type<float4>(as_type<uint4>(c3b_r) & uint4(0xFFFFE000u)) : c3b_r;
     else
         "") ++ "\n" ++
         \\float d[16];
@@ -6259,8 +6270,8 @@ fn hcMixCollapseNaxSource(comptime expand: bool) [:0]const u8 {
         \\                        prb.w * float4(float(x1b[3][0]), float(x1b[3][1]), float(x1b[3][2]), float(x1b[3][3])));
         \\    const metal::vec<bfloat, 4> ha_b = metal::vec<bfloat, 4>(bfloat(fha.x), bfloat(fha.y), bfloat(fha.z), bfloat(fha.w));
         \\    const metal::vec<bfloat, 4> hb_b = metal::vec<bfloat, 4>(bfloat(fhb.x), bfloat(fhb.y), bfloat(fhb.z), bfloat(fhb.w));
-        \\    if (va) *(device metal::vec<bfloat, 4>*)(h_tmp + size_t(ra) * D + d_off + col0) = ha_b;
-        \\    if (vb) *(device metal::vec<bfloat, 4>*)(h_tmp + size_t(rb) * D + d_off + col0) = hb_b;
+        \\    if (va) *(device metal::vec<bfloat, 4>*)(h_out + size_t(ra) * D + d_off + col0) = ha_b;
+        \\    if (vb) *(device metal::vec<bfloat, 4>*)(h_out + size_t(rb) * D + d_off + col0) = hb_b;
         \\    #pragma clang loop unroll(full)
         \\    for (int j = 0; j < 4; ++j) {
         \\      const float fa = float(ha_b[j]), fb = float(hb_b[j]);
@@ -6300,60 +6311,67 @@ fn hcMixCollapseNaxSource(comptime expand: bool) [:0]const u8 {
         \\  if (col < MIX) t_d[sg][sushi_nax_r(lane, i % 8)][col] = d[i];
         \\}
         \\if ((lane & 9) == 0) {
-        \\  const int r0 = int(sushi_nax_r(lane, 0)), r1 = int(sushi_nax_r(lane, 4));
-        \\  t_s[sg][r0] = ssa; t_s[sg][r1] = ssb;
-        \\  t_h[sg][r0] = sha; t_h[sg][r1] = shb;
+        \\  t_s[sg][r0_in_tg] = ssa; t_s[sg][r1_in_tg] = ssb;
+        \\  t_h[sg][r0_in_tg] = sha; t_h[sg][r1_in_tg] = shb;
         \\}
         \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\for (int idx = int(tid); idx < 16 * MIX; idx += NSG * 32) {
         \\  const int r = idx / MIX, j = idx % MIX;
-        \\  const int l = l0 + r;
-        \\  if (l < L) {
+        \\  if (l0 + r < L) {
         \\    float a = 0.0f, b = 0.0f;
         \\    #pragma clang loop unroll(full)
         \\    for (int g = 0; g < NSG; ++g) { a += t_d[g][r][j]; b += t_s[g][r]; }
-        \\    z[size_t(l) * MIX + j] = (a * (1.0f / 1024.0f)) * metal::precise::rsqrt(b / float(NK) + eps[0]) * scale[sushi_scale_at(j, 4)] + base[j];
+        \\    t_d[0][r][j] = (a * (1.0f / 1024.0f)) * metal::precise::rsqrt(b / float(NK) + eps[0]) * scale[sushi_scale_at(j, 4)] + base[j];
         \\  }
         \\}
         \\if (tid < 16 && l0 + int(tid) < L) {
         \\  float th = 0.0f;
         \\  #pragma clang loop unroll(full)
         \\  for (int g = 0; g < NSG; ++g) th += t_h[g][tid];
-        \\  inv_h[l0 + int(tid)] = metal::precise::rsqrt(th / float(D) + eps[0]);
+        \\  t_h[0][tid] = metal::precise::rsqrt(th / float(D) + eps[0]);
+        \\}
+        \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\{
+        \\  const float inv_a = t_h[0][r0_in_tg];
+        \\  const float inv_b = t_h[0][r1_in_tg];
+        \\  for (int ds = s0; ds < s1; ++ds) {
+        \\    const int d_off = ds * 16 + col0;
+        \\    const metal::vec<bfloat, 4> wv = dsv41_ld4(w + d_off);
+        \\    if (va) {
+        \\      const size_t oa = size_t(ra) * D + d_off;
+        \\      const metal::vec<bfloat, 4> ha = *(const device metal::vec<bfloat, 4>*)(h_out + oa);
+        \\      metal::vec<bfloat, 4> res;
+        \\      #pragma clang loop unroll(full)
+        \\      for (int j = 0; j < 4; ++j) res[j] = wv[j] * bfloat(float(ha[j]) * inv_a);
+        \\      *(device metal::vec<bfloat, 4>*)(h_out + oa) = res;
+        \\    }
+        \\    if (vb) {
+        \\      const size_t ob = size_t(rb) * D + d_off;
+        \\      const metal::vec<bfloat, 4> hb = *(const device metal::vec<bfloat, 4>*)(h_out + ob);
+        \\      metal::vec<bfloat, 4> res;
+        \\      #pragma clang loop unroll(full)
+        \\      for (int j = 0; j < 4; ++j) res[j] = wv[j] * bfloat(float(hb[j]) * inv_b);
+        \\      *(device metal::vec<bfloat, 4>*)(h_out + ob) = res;
+        \\    }
+        \\  }
+        \\}
+        \\#pragma clang loop unroll(full)
+        \\for (int pass = 0; pass < 2; ++pass) {
+        \\  const int r = int(sg) + pass * 8;
+        \\  const int l = l0 + r;
+        \\  if (l < L) {
+        \\    const threadgroup float* zr = t_d[0][r];
+        \\    #define HC_SPLIT_PRE(i, val) pre[size_t(l) * HC + (i)] = (val)
+        \\    #define HC_SPLIT_POST(i, val) post[size_t(l) * HC + (i)] = (val)
+        \\    #define HC_SPLIT_COMB(i, val) comb[size_t(l) * HC * HC + (i)] = (val)
+        ++ "\n" ++ hck.HC_SPLIT_BODY ++ "\n" ++
+        \\    #undef HC_SPLIT_PRE
+        \\    #undef HC_SPLIT_POST
+        \\    #undef HC_SPLIT_COMB
+        \\  }
         \\}
     ;
 }
-
-/// Zero-barrier 128-bit RMS scale + `HC_SPLIT_BODY`: applies `h_tmp * inv_h * w -> h_out` while `sg == 0` splits `z`.
-pub const HC_RMS_SPLIT_SOURCE: [:0]const u8 =
-    \\#pragma clang fp contract(off)
-    \\constexpr int TG = 128, HC = 4;
-    \\const int l = int(threadgroup_position_in_grid.y);
-    \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
-    \\const int D = h_tmp_shape[1];
-    \\const float inv = inv_h[l];
-    \\const size_t h_off = size_t(l) * D;
-    \\device bfloat* ho = h_out + h_off;
-    \\for (int d = int(tid) * 8; d < D; d += TG * 8) {
-    \\  const uint4 hq = dsv41_ld_u4(h_tmp + h_off + d);
-    \\  const uint4 wq = dsv41_ld_u4(w + d);
-    \\  const uint hw[4] = { hq.x, hq.y, hq.z, hq.w };
-    \\  const uint ww[4] = { wq.x, wq.y, wq.z, wq.w };
-    \\  uint ow[4];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int p = 0; p < 4; ++p) {
-    \\    const float a = as_type<float>(hw[p] << 16), bv = as_type<float>(hw[p] & 0xffff0000u);
-    \\    const float wa = as_type<float>(ww[p] << 16), wb = as_type<float>(ww[p] & 0xffff0000u);
-    \\    const bfloat oa = bfloat(wa) * bfloat(a * inv);
-    \\    const bfloat ob = bfloat(wb) * bfloat(bv * inv);
-    \\    ow[p] = uint(as_type<ushort>(oa)) | (uint(as_type<ushort>(ob)) << 16);
-    \\  }
-    \\  *(device uint4*)(ho + d) = uint4(ow[0], ow[1], ow[2], ow[3]);
-    \\}
-    \\if (sg == 0u) {
-++ "\n" ++ hck.HC_SPLIT_GLOBAL ++ hck.HC_SPLIT_BODY ++ "\n" ++
-    \\}
-;
 
 pub const HC_MIX_COLLAPSE_NAX_SOURCE: [:0]const u8 = hcMixCollapseNaxSource(false);
 pub const HC_EXPAND_MIX_COLLAPSE_NAX_SOURCE: [:0]const u8 = hcMixCollapseNaxSource(true);
@@ -6377,47 +6395,25 @@ pub const HcPreWideOut = struct { sp: HcSplit, h: A, x1: A };
 
 var hc_mix_collapse_nax_def = Def{
     .name = "dsv41_hc_mix_collapse_nax",
-    .ins = &.{ "x", "fnp", "scale", "base", "eps", "cpre" },
-    .outs = &.{ "z", "h_tmp", "inv_h" },
+    .ins = &.{ "x", "fnp", "scale", "base", "eps", "cpre", "w" },
+    .outs = &.{ "pre", "post", "comb", "h_out" },
     .source = HC_MIX_COLLAPSE_NAX_SOURCE,
     .header = HC_PRE_NAX_HEADER,
 };
 
 var hc_expand_mix_collapse_nax_def = Def{
     .name = "dsv41_hc_expand_mix_collapse_nax",
-    .ins = &.{ "x", "y", "spost", "scomb", "fnp", "scale", "base", "eps", "cpre" },
-    .outs = &.{ "z", "h_tmp", "inv_h", "x1_out" },
+    .ins = &.{ "x", "y", "spost", "scomb", "fnp", "scale", "base", "eps", "cpre", "w" },
+    .outs = &.{ "pre", "post", "comb", "h_out", "x1_out" },
     .source = HC_EXPAND_MIX_COLLAPSE_NAX_SOURCE,
     .header = HC_PRE_NAX_HEADER,
 };
 
-var hc_rms_split_def = Def{
-    .name = "dsv41_hc_rms_split",
-    .ins = &.{ "z", "h_tmp", "inv_h", "w", "eps" },
-    .outs = &.{ "pre", "post", "comb", "h_out" },
-    .source = HC_RMS_SPLIT_SOURCE,
-    .header = VEC_LOAD_HEADER,
-};
-
 /// Whether the active metallib provides the fused wide NAX hyper-connection kernels.
-pub fn hcPreNaxReady(expand: bool, iters: usize) bool {
+pub fn hcPreNaxReady(expand: bool, tf32_comb: bool, iters: usize) bool {
     const catalog = @import("../metallib_catalog.zig");
     var r: catalog.Resolved = undefined;
     if (!catalog.resolve("dsv41_hc_fn_split", &.{.{ .name = "fn", .dtype = .float32 }}, &.{.float16}, &.{}, &r)) return false;
-    const rms_ok = catalog.resolve(
-        "dsv41_hc_rms_split",
-        &.{
-            .{ .name = "z", .dtype = .float32 },
-            .{ .name = "h_tmp", .dtype = .bfloat16 },
-            .{ .name = "inv_h", .dtype = .float32 },
-            .{ .name = "w", .dtype = .bfloat16 },
-            .{ .name = "eps", .dtype = .float32 },
-        },
-        &.{ .float32, .float32, .float32, .bfloat16 },
-        &.{.{ .name = "ITERS", .value = .{ .int = @intCast(iters) } }},
-        &r,
-    );
-    if (!rms_ok) return false;
     if (expand) {
         return catalog.resolve(
             "dsv41_hc_expand_mix_collapse_nax",
@@ -6431,9 +6427,13 @@ pub fn hcPreNaxReady(expand: bool, iters: usize) bool {
                 .{ .name = "base", .dtype = .float32 },
                 .{ .name = "eps", .dtype = .float32 },
                 .{ .name = "cpre", .dtype = .float32 },
+                .{ .name = "w", .dtype = .bfloat16 },
             },
-            &.{ .float32, .bfloat16, .float32, .bfloat16 },
-            &.{},
+            &.{ .float32, .float32, .float32, .bfloat16, .bfloat16 },
+            &.{
+                .{ .name = "ITERS", .value = .{ .int = @intCast(iters) } },
+                .{ .name = "TF32", .value = .{ .int = @intFromBool(tf32_comb) } },
+            },
             &r,
         );
     }
@@ -6446,14 +6446,15 @@ pub fn hcPreNaxReady(expand: bool, iters: usize) bool {
             .{ .name = "base", .dtype = .float32 },
             .{ .name = "eps", .dtype = .float32 },
             .{ .name = "cpre", .dtype = .float32 },
+            .{ .name = "w", .dtype = .bfloat16 },
         },
-        &.{ .float32, .bfloat16, .float32 },
-        &.{},
+        &.{ .float32, .float32, .float32, .bfloat16 },
+        &.{.{ .name = "ITERS", .value = .{ .int = @intCast(iters) } }},
         &r,
     );
 }
 
-fn hcFnSplit(sc: *Scope, fn_w: A) !A {
+pub fn hcFnSplit(sc: *Scope, fn_w: A) !A {
     const steps = dim(fn_w, 1) / 16;
     var fns: [1]A = undefined;
     try launch(sc, &hc_fn_split_def, &.{fn_w}, &.{
@@ -6462,47 +6463,49 @@ fn hcFnSplit(sc: *Scope, fn_w: A) !A {
     return fns[0];
 }
 
-fn hcRmsSplit(sc: *Scope, mix: A, col: A, rss: A, norm_w: A, eps: A, L: usize, D: usize, iters: usize) ![4]A {
-    var rso: [4]A = undefined;
-    try launch(sc, &hc_rms_split_def, &.{ mix, col, rss, norm_w, eps }, &.{
+/// Fused wide NAX `hcMix + hcCollapse + rmsSplit` (no expand, `ex == null`).
+pub fn hcPreNax(sc: *Scope, x: A, cpre: A, norm_w: A, hw: HcWeights, iters: usize, eps: A) !HcPreWideOut {
+    return hcPreNaxWithFnp(sc, x, cpre, norm_w, hw, null, iters, eps);
+}
+
+pub fn hcPreNaxWithFnp(sc: *Scope, x: A, cpre: A, norm_w: A, hw: HcWeights, fnp_opt: ?A, iters: usize, eps: A) !HcPreWideOut {
+    const L = dim(x, 0);
+    const D = dim(x, 2);
+    var fsc = sc.child();
+    defer fsc.deinit();
+    const fns = fnp_opt orelse try hcFnSplit(&fsc, hw.fn_w);
+    var out: [4]A = undefined;
+    try launch(sc, &hc_mix_collapse_nax_def, &.{ x, fns, hw.scale, hw.base, eps, cpre, norm_w }, &.{
         .{ .shape = &.{ ci(L), 4 }, .dt = .float32 },
         .{ .shape = &.{ ci(L), 4 }, .dt = .float32 },
         .{ .shape = &.{ ci(L), 4, 4 }, .dt = .float32 },
         .{ .shape = &.{ ci(L), ci(D) }, .dt = .bfloat16 },
-    }, .{ 128, L, 1 }, .{ 128, 1, 1 }, &.{.{ .name = "ITERS", .v = ci(iters) }}, &.{}, &rso);
-    return rso;
+    }, .{ ((L + 15) / 16) * 256, 1, 1 }, .{ 256, 1, 1 }, &.{.{ .name = "ITERS", .v = ci(iters) }}, &.{}, &out);
+    return .{ .h = out[3], .sp = .{ .pre = out[0], .post = out[1], .comb = out[2] }, .x1 = x };
 }
 
-/// Fused wide NAX `hcMix + hcCollapse + rmsSplit` (no expand, `ex == null`).
-pub fn hcPreNax(sc: *Scope, x: A, cpre: A, norm_w: A, hw: HcWeights, iters: usize, eps: A) !HcPreWideOut {
-    const L = dim(x, 0);
-    const D = dim(x, 2);
-    const fns = try hcFnSplit(sc, hw.fn_w);
-    var mco: [3]A = undefined;
-    try launch(sc, &hc_mix_collapse_nax_def, &.{ x, fns, hw.scale, hw.base, eps, cpre }, &.{
-        .{ .shape = &.{ ci(L), 24 }, .dt = .float32 },
-        .{ .shape = &.{ ci(L), ci(D) }, .dt = .bfloat16 },
-        .{ .shape = &.{ci(L)}, .dt = .float32 },
-    }, .{ ((L + 15) / 16) * 256, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &mco);
-    const rso = try hcRmsSplit(sc, mco[0], mco[1], mco[2], norm_w, eps, L, D, iters);
-    return .{ .h = rso[3], .sp = .{ .pre = rso[0], .post = rso[1], .comb = rso[2] }, .x1 = x };
-}
-
-/// Fused wide NAX `hcExpand + hcMix + hcCollapse + rmsSplit` (`ex != null`).
+/// Fused wide NAX `hcExpand + hcMix + hcCollapse + rmsSplit` (`ex != null`, FP32 `scomb`).
 pub fn hcPreExNax(sc: *Scope, x: A, y_in: A, spost: A, scomb: A, cpre: A, norm_w: A, hw: HcWeights, iters: usize, eps: A) !HcPreWideOut {
+    return hcPreExNaxWithFnp(sc, x, y_in, spost, scomb, cpre, norm_w, hw, null, false, iters, eps);
+}
+
+pub fn hcPreExNaxWithFnp(sc: *Scope, x: A, y_in: A, spost: A, scomb: A, cpre: A, norm_w: A, hw: HcWeights, fnp_opt: ?A, tf32_comb: bool, iters: usize, eps: A) !HcPreWideOut {
     const L = dim(x, 0);
     const D = dim(x, 2);
-    const y = if (mlx.mlx_array_dtype(y_in) == .bfloat16) y_in else try sc.astype(y_in, .bfloat16);
-    const fns = try hcFnSplit(sc, hw.fn_w);
-    var mco: [4]A = undefined;
-    try launch(sc, &hc_expand_mix_collapse_nax_def, &.{ x, y, spost, scomb, fns, hw.scale, hw.base, eps, cpre }, &.{
-        .{ .shape = &.{ ci(L), 24 }, .dt = .float32 },
+    var fsc = sc.child();
+    defer fsc.deinit();
+    const y = if (mlx.mlx_array_dtype(y_in) == .bfloat16) y_in else try fsc.astype(y_in, .bfloat16);
+    const fns = fnp_opt orelse try hcFnSplit(&fsc, hw.fn_w);
+    var out: [5]A = undefined;
+    const tf32: c_int = @intFromBool(tf32_comb);
+    try launch(sc, &hc_expand_mix_collapse_nax_def, &.{ x, y, spost, scomb, fns, hw.scale, hw.base, eps, cpre, norm_w }, &.{
+        .{ .shape = &.{ ci(L), 4 }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), 4 }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), 4, 4 }, .dt = .float32 },
         .{ .shape = &.{ ci(L), ci(D) }, .dt = .bfloat16 },
-        .{ .shape = &.{ci(L)}, .dt = .float32 },
         .{ .shape = &.{ ci(L), 4, ci(D) }, .dt = .bfloat16 },
-    }, .{ ((L + 15) / 16) * 256, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &mco);
-    const rso = try hcRmsSplit(sc, mco[0], mco[1], mco[2], norm_w, eps, L, D, iters);
-    return .{ .h = rso[3], .x1 = mco[3], .sp = .{ .pre = rso[0], .post = rso[1], .comb = rso[2] } };
+    }, .{ ((L + 15) / 16) * 256, 1, 1 }, .{ 256, 1, 1 }, &.{ .{ .name = "ITERS", .v = ci(iters) }, .{ .name = "TF32", .v = tf32 } }, &.{}, &out);
+    return .{ .h = out[3], .x1 = out[4], .sp = .{ .pre = out[0], .post = out[1], .comb = out[2] } };
 }
 
 /// Whether `hcExpandFused` reproduces this GPU's `hcExpandOps` byte for byte; set by `probeHc`.
@@ -6511,6 +6514,10 @@ var hc_expand_fp32 = false;
 
 /// Tests only: the probe's verdict, so a test that counts work pins both expand arms on any GPU.
 pub var hc_expand_probe_override: ?bool = null;
+
+pub fn hcExpandTf32() bool {
+    return hc_expand_tf32;
+}
 
 pub fn hcExpandProbed() bool {
     return hc_expand_tf32 or (@import("../tp.zig").on() and hc_expand_fp32);
@@ -7070,5 +7077,9 @@ pub const test_hooks = if (builtin.is_test) struct {
     }
     pub fn hcExpandFp32() bool {
         return self_mod.hc_expand_fp32;
+    }
+    pub fn setHcExpandMode(tf32: bool, fp32: bool) void {
+        self_mod.hc_expand_tf32 = tf32;
+        self_mod.hc_expand_fp32 = fp32;
     }
 } else struct {};

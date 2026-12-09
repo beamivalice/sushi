@@ -2718,6 +2718,128 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
         defer got_eng.deinit(gpa);
         try expectSame(ref_eng, got_eng, 5e-3);
 
+        // HC=4 serving fixture exercising:
+        // (1) wide `buildLayer` deferred `hcExpand` (`can_defer_wide` -> `hcPreExNax`) across `pipe_depth = 2` and `cedSplit = 4`
+        //     in both TF32 and FP32 expand modes (exact parity vs standalone `hcExpand`),
+        // (2) Cooler live pool peak staying within `dsv41_wide_bytes` (no unbilled deferred-stream overbill),
+        // (3) `runEncoderMicrobatch` `fnp_slot` reuse on `HC=4` (`hc_fnp_reused == 16`), and
+        // (4) fault-injection unwind mid-layer after `InHold` releases `p.x`/`p.cpre`/`p.pend_ex`.
+        if (@import("../nax_gate.zig").verifyQmmNaxAvailable()) {
+            var cfg4 = cfg;
+            cfg4.hc_mult = 4;
+            cfg4.layers = 6;
+            cfg4.ratios = @splat(0);
+            cfg4.ratios[0] = 2;
+            cfg4.ratios[1] = 2;
+            cfg4.ratios[2] = 2;
+            cfg4.ratios[3] = 2;
+            cfg4.ratios[4] = 1;
+            cfg4.ratios[5] = 1;
+            cfg4.kv_sources = (@as(u64, 1) << 0) | (@as(u64, 1) << 2) | (@as(u64, 1) << 4);
+            cfg4.index_sources = (@as(u64, 1) << 0) | (@as(u64, 1) << 2) | (@as(u64, 1) << 4);
+            try t.expectEqual(@as(?usize, 4), cfg4.cedSplit());
+
+            var w4 = try Fill.buildWeights(gpa, &cfg4);
+            defer w4.deinit();
+            const m4 = try dsv41_model.init(gpa, cfg4, &w4, "", es, .{ .act = .bfloat16, .qat = false, .experts = true, .dspark = false, .on_engine = true });
+            defer m4.deinit();
+            try t.expectEqual(@as(usize, 2), m4.pipe_depth);
+            const was_tf32 = kernels.test_hooks.hcExpandTf32();
+            const was_fp32 = kernels.test_hooks.hcExpandFp32();
+            defer kernels.test_hooks.setHcExpandMode(was_tf32, was_fp32);
+
+            var ids_al: [32]u32 = undefined;
+            for (&ids_al, 0..) |*v, i| v.* = @intCast((i * 5 + 2) % cfg4.vocab);
+            var ids_un: [35]u32 = undefined;
+            for (&ids_un, 0..) |*v, i| v.* = @intCast((i * 9 + 4) % cfg4.vocab);
+
+            for ([_]bool{ false, true }) |tf32_mode| {
+                kernels.test_hooks.setHcExpandMode(tf32_mode, !tf32_mode);
+                dsv41_model.wide_expands_deferred = 0;
+                m4.sync_layers = true;
+                const ref_sync = try runTwoChunks(m4, gpa, &ids_al, &ids_un, .{ .mb = false, .span = 16 });
+                defer ref_sync.deinit(gpa);
+                try t.expectEqual(@as(u64, 0), dsv41_model.wide_expands_deferred);
+
+                m4.sync_layers = false;
+                const got_defer = try runTwoChunks(m4, gpa, &ids_al, &ids_un, .{ .mb = false, .span = 16 });
+                defer got_defer.deinit(gpa);
+                // 3 deferred encoder transitions (0->1, 1->2, 2->3) per chunk across 2 chunks; stops at cedSplit=4.
+                try t.expectEqual(@as(u64, 6), dsv41_model.wide_expands_deferred);
+                try expectSame(ref_sync, got_defer, 1e-4);
+            }
+            kernels.test_hooks.setHcExpandMode(was_tf32, was_fp32);
+
+            // Pool peak bound on wide deferred pass (`pipe_depth = 2`): must stay within `dsv41_wide_bytes`.
+            {
+                const wide_bytes = @import("dsv41_wide_bytes.zig");
+                const pool_class = @import("../tensor/pool_class.zig");
+                var ids_pk: [256]u32 = undefined;
+                for (&ids_pk, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % cfg4.vocab);
+                dsv41_model.force_tp_microbatch_for_test = false;
+                dsv41_model.tp_microbatch_min_rows_for_test = null;
+                dsv41_model.tp_sp_sim_for_test = null;
+                dsv41_model.resetState(m4);
+                m4.sync_layers = false;
+                // Seed state with 1 token so the measured forward starts from an allocated state.
+                _ = mlx.mlx_array_free(try dsv41_model.extendSpan(m4, ids_pk[0..1], .last, 16));
+                mlx.engine.close();
+                const s0 = mlx.engine.stats();
+                const in0 = s0.pool_bytes - s0.pool_free;
+                mlx.engine.resetPoolPeak(.process);
+                dsv41_model.wide_expands_deferred = 0;
+                try dsv41_forward.extendState(m4, ids_pk[1..], 16, null, &.{});
+                const peak = mlx.engine.poolPeak(.process) - in0 - pool_class.poolBytes(4 * (ids_pk.len - 1));
+                const billed = wide_bytes.bytes(&m4.cfg, ids_pk.len - 1, ids_pk.len);
+                try t.expectEqual(@as(u64, 3), dsv41_model.wide_expands_deferred);
+                try t.expect(peak <= billed);
+            }
+
+            // Microbatch `fnp_slot` reuse on `HC=4` (4 encoder layers x 2 HC stages x 2 chunks = 16 reuses).
+            // Pin FP32 expand so unsplit `buildLayer` and existing FP32 `microAttnWithPend` match on both TF32=0 and TF32=1 hosts.
+            {
+                const w_mod = @import("dsv41_weights.zig");
+                kernels.test_hooks.setHcExpandMode(false, true);
+                defer kernels.test_hooks.setHcExpandMode(was_tf32, was_fp32);
+                m4.sync_layers = false;
+                const ref_mb4 = try runTwoChunks(m4, gpa, &ids_odd1, &ids_odd2, .{ .mb = false, .span = 16 });
+                defer ref_mb4.deinit(gpa);
+                w_mod.hc_fnp_reused = 0;
+                const got_mb4 = try runTwoChunks(m4, gpa, &ids_odd1, &ids_odd2, .{ .mb = true, .span = 16 });
+                defer got_mb4.deinit(gpa);
+                try t.expectEqual(@as(u64, 16), w_mod.hc_fnp_reused);
+                try expectSame(ref_mb4, got_mb4, 5e-3);
+            }
+
+            // Fault-injection unwind mid-layer on `HC=4` `buildLayer` with `can_defer_wide = true` and `InHold` early free.
+            {
+                dsv41_model.force_tp_microbatch_for_test = false;
+                dsv41_model.tp_microbatch_min_rows_for_test = null;
+                dsv41_model.tp_sp_sim_for_test = null;
+                m4.sync_layers = false;
+                var defer_faults: usize = 0;
+                for ([_]u64{ 40, 80, 120, 180, 260 }) |k| {
+                    dsv41_model.resetState(m4);
+                    const live_before = mlx.engine.stats().pool_asked;
+                    mlx.fault.arm(k);
+                    const res = dsv41_forward.extendState(m4, &ids_al, 16, null, &.{});
+                    const fired = mlx.fault.didFire();
+                    mlx.fault.disarm();
+                    var ebuf: [256]u8 = undefined;
+                    _ = mlx.takeError(&ebuf);
+                    if (res) |_| {
+                        try t.expect(!fired);
+                    } else |_| {
+                        try t.expect(fired);
+                        defer_faults += 1;
+                    }
+                    dsv41_model.resetState(m4);
+                    try t.expectEqual(live_before, mlx.engine.stats().pool_asked);
+                }
+                try t.expect(defer_faults > 0);
+            }
+        }
+
         // Fault injection mid-encoder during `runEncoderMicrobatch` with `defer_expand = true` (unwinding live pend_a/pend_b/fa/fb).
         dsv41_model.force_tp_microbatch_for_test = true;
         dsv41_model.tp_microbatch_min_rows_for_test = 48;

@@ -3218,13 +3218,17 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "base", .ty = fix(.float32) },
             .{ .name = "eps", .ty = fix(.float32) },
             .{ .name = "cpre", .ty = fix(.float32) },
+            .{ .name = "w", .ty = fix(.bfloat16) },
         },
         .outputs = &.{
-            .{ .name = "z", .ty = fix(.float32) },
-            .{ .name = "h_tmp", .ty = fix(.bfloat16) },
-            .{ .name = "inv_h", .ty = fix(.float32) },
+            .{ .name = "pre", .ty = fix(.float32) },
+            .{ .name = "post", .ty = fix(.float32) },
+            .{ .name = "comb", .ty = fix(.float32) },
+            .{ .name = "h_out", .ty = fix(.bfloat16) },
         },
-        .params = &.{},
+        .params = &.{
+            .{ .name = "ITERS", .kind = .fc_int },
+        },
     },
     .{
         .name = "dsv41_hc_expand_mix_collapse_nax",
@@ -3241,34 +3245,18 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "base", .ty = fix(.float32) },
             .{ .name = "eps", .ty = fix(.float32) },
             .{ .name = "cpre", .ty = fix(.float32) },
-        },
-        .outputs = &.{
-            .{ .name = "z", .ty = fix(.float32) },
-            .{ .name = "h_tmp", .ty = fix(.bfloat16) },
-            .{ .name = "inv_h", .ty = fix(.float32) },
-            .{ .name = "x1_out", .ty = fix(.bfloat16) },
-        },
-        .params = &.{},
-    },
-    .{
-        .name = "dsv41_hc_rms_split",
-        .header = if (custom.is_codegen) k.VEC_LOAD_HEADER else "",
-        .source = if (custom.is_codegen) k.HC_RMS_SPLIT_SOURCE else "",
-        .inputs = &.{
-            .{ .name = "z", .ty = fix(.float32) },
-            .{ .name = "h_tmp", .ty = fix(.bfloat16) },
-            .{ .name = "inv_h", .ty = fix(.float32) },
             .{ .name = "w", .ty = fix(.bfloat16) },
-            .{ .name = "eps", .ty = fix(.float32) },
         },
         .outputs = &.{
             .{ .name = "pre", .ty = fix(.float32) },
             .{ .name = "post", .ty = fix(.float32) },
             .{ .name = "comb", .ty = fix(.float32) },
             .{ .name = "h_out", .ty = fix(.bfloat16) },
+            .{ .name = "x1_out", .ty = fix(.bfloat16) },
         },
         .params = &.{
             .{ .name = "ITERS", .kind = .fc_int },
+            .{ .name = "TF32", .kind = .fc_int },
         },
     },
 
