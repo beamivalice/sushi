@@ -636,6 +636,25 @@ test "settingsFit: a latent-cache arch stores only the latent widths and serves 
     try testing.expect(settingsSsdPrefetchIgnoredLine(&dsv41) == null);
 }
 
+test "settingsFit: arch borrows the config's model_type, so a row keeps its own copy" {
+    if (!built("qwen4_exp")) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // A loaded entry's config owns its model_type and frees it when the entry retires or reloads.
+    const model_type = try testing.allocator.dupe(u8, "qwen4_exp");
+    var cfg = model.ModelConfig{ .model_type = model_type };
+    var fit = settingsFit(&cfg);
+    try testing.expectEqualStrings(model_type, fit.arch);
+    // It borrows the config's slice: nothing of its own.
+    try testing.expectEqual(model_type.ptr, fit.arch.ptr);
+    // The settings row outlives the registry lock: it keeps its own copy of the arch.
+    fit.arch = try arena.allocator().dupe(u8, fit.arch);
+    try testing.expect(fit.arch.ptr != model_type.ptr);
+    testing.allocator.free(model_type);
+    try testing.expectEqualStrings("qwen4_exp", fit.arch);
+    try testing.expect(fit.serves_mtp and fit.kv_choices.len == 0);
+}
+
 test "--ssd-prefetch is refused where there is no expert prefetcher, before the weights load, and its model setting is ignored there" {
     if (!built("deepseek_v41")) return error.SkipZigTest;
     const use = LaunchFlagUse{ .ssd_prefetch = true };

@@ -164,6 +164,13 @@ pub const RepoFile = struct {
     oid: []u8 = &.{},
     lfs: bool = false,
     seal: ?Seal = null,
+
+    /// A copy of this row whose `path` and `oid` are owned by `allocator` (free them as `freeRepoFiles` does).
+    pub fn dupe(self: RepoFile, allocator: std.mem.Allocator) !RepoFile {
+        const path = try allocator.dupe(u8, self.path);
+        errdefer allocator.free(path);
+        return .{ .path = path, .size = self.size, .oid = try allocator.dupe(u8, self.oid), .lfs = self.lfs, .seal = self.seal };
+    }
 };
 
 pub fn freeRepoFiles(allocator: std.mem.Allocator, files: []RepoFile) void {
@@ -172,6 +179,25 @@ pub fn freeRepoFiles(allocator: std.mem.Allocator, files: []RepoFile) void {
         allocator.free(f.oid);
     }
     allocator.free(files);
+}
+
+/// A deep copy of `files` — every row's `path` and `oid` too — owned by `allocator`, so a caller may read it after the
+/// arena the listing came from is freed (a catalog refresh frees it).
+pub fn dupeListing(allocator: std.mem.Allocator, files: []const RepoFile) ![]RepoFile {
+    const out = try allocator.alloc(RepoFile, files.len);
+    var done: usize = 0;
+    errdefer {
+        for (out[0..done]) |f| {
+            allocator.free(f.path);
+            allocator.free(f.oid);
+        }
+        allocator.free(out);
+    }
+    for (files, out) |f, *copy| {
+        copy.* = try f.dupe(allocator);
+        done += 1;
+    }
+    return out;
 }
 
 /// Parse the HF `/api/models/<repo>/tree/main?recursive=true` JSON array.
@@ -679,6 +705,33 @@ test "hf pull: the bytes present are whole files at their listed size and the pa
         .{ .path = @constCast("missing"), .size = 7 },
     };
     try testing.expectEqual(@as(u64, 7), bytesPresent(testing.io, p[0..n], &files));
+}
+
+test "hf pull: a duped listing owns its paths and content ids after the source arena is freed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "m.partial", .data = "12" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "m.partial.oid", .data = "abc 9\n" });
+    var p: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(testing.io, &p);
+
+    // The catalog's arena goes with its next refresh; the pre-check reads its own copy of every row.
+    var src_buf: [64 * 1024]u8 = undefined;
+    var src = std.heap.FixedBufferAllocator.init(&src_buf);
+    const files = try parseTreeJson(src.allocator(),
+        \\[{"type":"file","path":"m","size":9,"oid":"abc"},
+        \\ {"type":"file","path":"bare","size":5}]
+    );
+    const listing = try dupeListing(testing.allocator, files);
+    defer freeRepoFiles(testing.allocator, listing);
+    // Scribble over the source the listing came from: a row that still borrows it reads the scribble, not its path or oid.
+    @memset(&src_buf, 0xAA);
+    try testing.expectEqualStrings("m", listing[0].path);
+    try testing.expectEqualStrings("abc", listing[0].oid);
+    try testing.expectEqualStrings("bare", listing[1].path);
+    try testing.expectEqualStrings("", listing[1].oid);
+    // The partial is keyed to the row's own content id: it counts only while that copy is alive.
+    try testing.expectEqual(@as(u64, 2), bytesPresent(testing.io, p[0..n], listing));
 }
 
 test "hf pull: a partial resumes only under the key of its own remote file" {
