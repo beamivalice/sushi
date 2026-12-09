@@ -22,6 +22,8 @@ pub const StqExperts = struct {
     gpa: std.mem.Allocator,
     pack_dir: []const u8,
     box: *Box,
+    /// The pack's codec (pair1/w16/k2 for Small, spec1/w16/k6 for Mini), read once from layer 0.
+    dec: exl3.format.Decode = .{ .codebook = .pair1, .window = .w16 },
 
     /// El estado mutable de la carga: una capa en RAM cada vez.
     pub const Box = struct {
@@ -55,7 +57,7 @@ fn cacheSlotsFromEnv() u32 {
         errdefer gpa.destroy(box);
         box.* = .{};
     box.cache_slots = cacheSlotsFromEnv();
-        self.* = .{ .gpa = gpa, .pack_dir = pack, .box = box };
+        self.* = .{ .gpa = gpa, .pack_dir = pack, .box = box, .dec = try inkling2_experts.packDecode(pack, 0) };
         return self;
     }
 
@@ -166,12 +168,37 @@ pub fn refConfig(c: inkling2_config.Config, a: std.mem.Allocator) !ref_model.Con
         .log_scaling_n_floor = c.log_scaling_n_floor,
         .log_scaling_alpha = c.log_scaling_alpha,
         .normalize_values = true, // el switch `attn_res_normalize_values` lo fija el parse
+        .pre_norm_pre_affine = c.pre_norm_pre_affine,
+        .final_norm_pre_affine = c.final_norm_pre_affine,
+        .loop_config = c.loop_config,
     };
 }
 
 fn optList(a: std.mem.Allocator, src: []const Arr) ![]?Arr {
     const out = try a.alloc(?Arr, src.len);
     for (src, out) |x, *dst| dst.* = if (x.ctx != null) x else null;
+    return out;
+}
+
+/// The loader stacks a core layer's four controllers along rows (`down` [4*rank, 2*hidden], `gain`/`forget`
+/// [4*hidden, rank]); the forward reads them as [4, rank, 2*hidden] / [4, hidden, rank]. Each reshaped view gets its
+/// own handle (`Ops.share`), so it outlives the scratch `Ops`.
+fn ctrlList(a: std.mem.Allocator, so: *Ops, src: []const Arr, cfg: inkling2_config.Config, comptime kind: enum { down, gain, forget }) ![]?Arr {
+    // The loader indexes the core relative to `core_start`; the forward reads by absolute layer.
+    const out = try a.alloc(?Arr, cfg.num_hidden_layers);
+    @memset(out, null);
+    const lc = cfg.loop_config orelse return out;
+    const rank: c_int = @intCast(lc.gate_rank);
+    const h: c_int = @intCast(cfg.hidden_size);
+    for (src, 0..) |x, i| {
+        if (x.ctx == null) continue;
+        const dst = &out[lc.core_start + i];
+        const shape: []const c_int = switch (kind) {
+            .down => &.{ 4, rank, 2 * h },
+            .gain, .forget => &.{ 4, h, rank },
+        };
+        dst.* = try Ops.share(try so.reshape(x, shape));
+    }
     return out;
 }
 
@@ -226,6 +253,17 @@ pub fn gpuWeightsFromTrunk(allocator: std.mem.Allocator, t: *const inkling2_load
         .attn_queries = attn_queries,
         .mlp_queries = t.mlp_queries,
         .output_query = t.output_query,
+        .loop_queries = if (t.loop_queries.ctx != null) t.loop_queries else null,
+        .loop_kv_queries = if (t.loop_kv_queries.ctx != null) t.loop_kv_queries else null,
+        .ctrl_down = try ctrlList(allocator, &so, t.ctrl_down, cfg, .down),
+        .ctrl_gain = try ctrlList(allocator, &so, t.ctrl_gain, cfg, .gain),
+        .ctrl_forget = try ctrlList(allocator, &so, t.ctrl_forget, cfg, .forget),
+        .final_norm_pre = if (t.final_norm_pre.ctx != null) t.final_norm_pre else null,
+        .attn_norm_pre = try optList(allocator, t.attn_norm_pre),
+        .q_input_norm_pre = try optList(allocator, t.q_input_norm_pre),
+        .k_input_norm_pre = try optList(allocator, t.k_input_norm_pre),
+        .v_input_norm_pre = try optList(allocator, t.v_input_norm_pre),
+        .mlp_norm_pre = try optList(allocator, t.mlp_norm_pre),
     };
 }
 
