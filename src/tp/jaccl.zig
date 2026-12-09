@@ -42,7 +42,7 @@ pub const MAX_SEND_WR: u32 = 32;
 pub const MAX_RECV_WR: u32 = 32;
 pub const SEND_WR: u64 = 1;
 pub const RECV_WR: u64 = 2;
-pub const MESH_RS_MIN_BYTES: usize = 32 * 1024;
+pub const MESH_RS_MIN_BYTES: usize = 256 * 1024;
 pub const MESH_MULTI_WIRE_MIN_BYTES: usize = 512 * 1024;
 pub const STALL_CHECK_POLLS: u64 = 1024;
 pub const STALL_QUERY_NS: i64 = 100 * std.time.ns_per_ms;
@@ -53,7 +53,7 @@ pub const DEFAULT_CONNECT_MAX_WAIT_MS: i64 = 1000;
 /// Budget of a live mode switch's formation; a launch-time formation keeps `DEFAULT_COORD_DEADLINE_MS`.
 pub const DEFAULT_FORMATION_DEADLINE_MS: i64 = 1900;
 /// An idle wait polls this long before it sleeps, then doubles its sleep from the minimum to the cap.
-pub const IDLE_SPIN_NS: i64 = std.time.ns_per_ms;
+pub const IDLE_SPIN_NS: i64 = 15 * std.time.ns_per_ms;
 pub const IDLE_SLEEP_MIN_NS: u32 = 50 * std.time.ns_per_us;
 pub const IDLE_SLEEP_MAX_NS: u32 = 2 * std.time.ns_per_ms;
 
@@ -1774,7 +1774,7 @@ pub const Connection = struct {
                     var req: std.c.timespec = .{ .sec = 0, .nsec = self.idle_sleep_ns };
                     _ = std.c.nanosleep(&req, null);
                 }
-            } else if (!has_cq or self.empty_polls >= STALL_CHECK_POLLS * 16) {
+            } else if (!has_cq or self.empty_polls >= STALL_CHECK_POLLS * 256) {
                 var req: std.c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_us };
                 _ = std.c.nanosleep(&req, null);
             }
@@ -1920,6 +1920,7 @@ pub const FixedPeer = struct {
     post_send_bytes_fn: *const fn (*anyopaque, *const SharedBuffer, usize, u64) anyerror!void,
     poll_events_fn: *const fn (*anyopaque, ?*[PIPELINE]usize) anyerror!usize,
     pop_arrived_fn: *const fn (*anyopaque) ?ArrivedRecv,
+    reset_stall_fn: *const fn (*anyopaque) void,
 
     pub fn from(comptime T: type, ptr: *T) FixedPeer {
         const Adapter = struct {
@@ -1951,6 +1952,12 @@ pub const FixedPeer = struct {
                 const self: *T = @ptrCast(@alignCast(ctx));
                 return self.popArrived();
             }
+            fn resetStall(ctx: *anyopaque) void {
+                if (comptime @hasDecl(T, "resetStall")) {
+                    const self: *T = @ptrCast(@alignCast(ctx));
+                    self.resetStall();
+                }
+            }
         };
         return .{
             .ctx = @ptrCast(ptr),
@@ -1962,6 +1969,7 @@ pub const FixedPeer = struct {
             .post_send_bytes_fn = Adapter.postSendBytes,
             .poll_events_fn = Adapter.pollEvents,
             .pop_arrived_fn = Adapter.popArrived,
+            .reset_stall_fn = Adapter.resetStall,
         };
     }
 
@@ -1976,6 +1984,9 @@ pub const FixedPeer = struct {
     }
     fn popArrived(self: FixedPeer) ?ArrivedRecv {
         return self.pop_arrived_fn(self.ctx);
+    }
+    fn resetStall(self: FixedPeer) void {
+        self.reset_stall_fn(self.ctx);
     }
 };
 
@@ -3053,19 +3064,45 @@ pub fn exchangeFour(comptime op: enum { bf16_sum, gather }, host: FourExchangeHo
     }
 }
 
-/// One BF16 hidden row (5,120 elements): the size every decode layer sum carries.
-pub const fixed_sum_bytes = 10240;
+/// Fixed payload buckets for zero-credit BF16 sums (TP2 and TP4).
+/// Apple macOS TB5 `librdma` caps QPs at 3 per PD (1 base mesh QP + 2 fixed QPs), so two buckets
+/// cover 100% of standard decode/verify widths (`rows = 1` exact at 10 KiB; `rows = 2..6` in 60 KiB)
+/// in a single zero-credit RTT with exact `recv_len == send_len`.
+pub const fixed_sum_bucket_bytes = [_]usize{
+    10240, // r = 1 (exact 1 row)
+    61440, // r = 2..6 (exact 6 rows, covers all standard DSpark verify widths)
+};
 
-pub fn allFixedQueuesReady(channel: rpc.Channel, local_error: ?anyerror) !bool {
-    const ready = [1]u8{@intFromBool(local_error == null)};
-    var peers: [4]u8 = undefined;
-    try channel.allGather(&ready, &peers);
-    if (local_error) |err| log.warn("[jaccl] fixed BF16 queue unavailable: {s}\n", .{@errorName(err)});
-    return std.mem.indexOfScalar(u8, &peers, 0) == null;
+comptime {
+    std.debug.assert(fixed_sum_bucket_bytes.len > 0);
+    for (fixed_sum_bucket_bytes, 0..) |cap, idx| {
+        std.debug.assert(cap > 0 and (cap & 1) == 0 and cap <= MAX_BUFFER_SIZE);
+        if (idx > 0) std.debug.assert(cap > fixed_sum_bucket_bytes[idx - 1]);
+    }
 }
 
-pub fn primeFixedReceives(conn: FixedPeer) !void {
-    for (0..2) |slot| try conn.postRecvBytes(slot, fixed_sum_bytes);
+/// One BF16 hidden row (5,120 elements): smallest fixed-sum bucket.
+pub const fixed_sum_bytes = fixed_sum_bucket_bytes[0];
+
+pub fn fixedBucketIndex(total_bytes: usize) ?usize {
+    if (total_bytes == 0 or (total_bytes & 1) != 0) return null;
+    for (fixed_sum_bucket_bytes, 0..) |cap, idx| {
+        if (total_bytes <= cap) return idx;
+    }
+    return null;
+}
+
+pub fn allFixedQueuesReady(channel: rpc.Channel, local_error: ?anyerror, size: usize) !bool {
+    std.debug.assert(size > 0 and size <= MAX_PEERS);
+    const ready = [1]u8{@intFromBool(local_error == null)};
+    var peers: [MAX_PEERS]u8 = undefined;
+    try channel.allGather(&ready, peers[0..size]);
+    if (local_error) |err| log.warn("[jaccl] fixed BF16 queue unavailable: {s}\n", .{@errorName(err)});
+    return std.mem.indexOfScalar(u8, peers[0..size], 0) == null;
+}
+
+pub fn primeFixedReceives(conn: FixedPeer, wire_bytes: usize) !void {
+    for (0..2) |slot| try conn.postRecvBytes(slot, wire_bytes);
 }
 
 fn fixedFailureLatched(peers: []const FixedPeer, rank: usize) bool {
@@ -3092,35 +3129,256 @@ fn drainFixedSends(peers: []const FixedPeer, rank: usize) void {
     }
 }
 
-/// Sends with no readiness credit: each peer keeps two receives posted, and a slot is re-posted after its
-/// reduction and before this rank's next send, which is what lets a peer advance one more sum.
-pub fn sumFourFixed(peers: []const FixedPeer, rank: usize, tx: *SharedBuffer, input: []const u8, out: [*]u8) !void {
-    std.debug.assert(input.len == fixed_sum_bytes);
+pub const FixedSendTracker = struct {
+    slot: usize = 0,
+    pending: [PIPELINE]usize = @splat(0),
+    bucket: [PIPELINE]?usize = @splat(null),
+
+    pub fn reap(self: *FixedSendTracker, bucket_idx: usize, done: [PIPELINE]usize) void {
+        for (0..PIPELINE) |s| {
+            if (done[s] > 0 and self.bucket[s] == bucket_idx) {
+                self.pending[s] -|= done[s];
+                if (self.pending[s] == 0) self.bucket[s] = null;
+            }
+        }
+    }
+
+    pub fn hasPendingBucket(self: *const FixedSendTracker, bucket_idx: usize) bool {
+        for (0..PIPELINE) |s| {
+            if (self.bucket[s] == bucket_idx and self.pending[s] > 0) return true;
+        }
+        return false;
+    }
+
+    pub fn clearBucket(self: *FixedSendTracker, bucket_idx: usize) void {
+        for (0..PIPELINE) |s| {
+            if (self.bucket[s] == bucket_idx) {
+                self.pending[s] = 0;
+                self.bucket[s] = null;
+            }
+        }
+    }
+};
+
+pub fn drainFixedSlotWith(
+    tracker: *FixedSendTracker,
+    buckets: []const ?[]const FixedPeer,
+    rank: usize,
+    slot: usize,
+) !void {
+    std.debug.assert(slot < PIPELINE);
+    if (tracker.pending[slot] == 0) return;
+    const b_idx = tracker.bucket[slot] orelse {
+        tracker.pending[slot] = 0;
+        return;
+    };
+    const peers = (if (b_idx < buckets.len) buckets[b_idx] else null) orelse {
+        tracker.pending[slot] = 0;
+        tracker.bucket[slot] = null;
+        return;
+    };
+    for (peers, 0..) |conn, p| {
+        if (p != rank) conn.resetStall();
+    }
+    while (tracker.pending[slot] > 0) {
+        var any_pending = false;
+        var done: [PIPELINE]usize = @splat(0);
+        for (peers, 0..) |conn, p| {
+            if (p == rank or conn.pending_sends_fn(conn.ctx) == 0) continue;
+            any_pending = true;
+            _ = try conn.pollEvents(&done);
+        }
+        if (!any_pending) {
+            tracker.pending[slot] = 0;
+            tracker.bucket[slot] = null;
+            break;
+        }
+        tracker.reap(b_idx, done);
+    }
+}
+
+pub fn drainAllFixedSendsWith(
+    tracker: *FixedSendTracker,
+    buckets: []const ?[]const FixedPeer,
+    rank: usize,
+) !void {
+    for (0..PIPELINE) |s| {
+        if (tracker.pending[s] != 0) try drainFixedSlotWith(tracker, buckets, rank, s);
+    }
+}
+
+/// Optional early completion signal fired as soon as the output buffer is written, before RX slots are re-posted.
+pub const ReadySignal = struct {
+    ptr: *std.atomic.Value(u32),
+    value: u32,
+    signalled: bool = false,
+
+    pub inline fn fire(self: *ReadySignal) void {
+        if (!self.signalled) {
+            self.ptr.store(self.value, .release);
+            self.signalled = true;
+        }
+    }
+};
+
+/// Zero-credit fixed-bucket BF16 sum across 2 or 4 ranks.
+/// Each peer keeps two receives pre-posted at `wire_bytes` and re-posts after reduction.
+/// When `tracker` is provided, sends rotate across `tx_slot` (0/1) and return as soon as peer
+/// receives arrive, overlapping local TX completion with the next GPU layer.
+/// When `ready` is provided, it fires immediately after `out` is written and before re-posting receives
+/// so a spinning GPU consumer resumes in parallel with `ibv_post_recv`.
+pub fn sumFixed(
+    peers: []const FixedPeer,
+    rank: usize,
+    wire_bytes: usize,
+    tx: *SharedBuffer,
+    tx_slot: usize,
+    bucket_idx: usize,
+    tracker: ?*FixedSendTracker,
+    ready: ?*ReadySignal,
+    input: []const u8,
+    out: [*]u8,
+) !void {
+    std.debug.assert(peers.len == 2 or peers.len == 4);
+    std.debug.assert(tx_slot < PIPELINE);
+    std.debug.assert(wire_bytes <= tx.num_bytes);
+    std.debug.assert(input.len > 0 and (input.len & 1) == 0 and input.len <= wire_bytes);
     if (fixedFailureLatched(peers, rank)) return error.JacclPeerFailed;
-    @memcpy(tx.data[0..fixed_sum_bytes], input);
+    @memcpy(tx.data[0..input.len], input);
+
     var parts: [4][*]const u16 = undefined;
     var slots: [4]u8 = undefined;
     parts[rank] = @ptrCast(@alignCast(tx.data));
-    for (peers, 0..) |conn, peer| {
-        if (peer != rank) try conn.postSendBytes(tx, fixed_sum_bytes, SEND_WR << 16);
+
+    const wr_base: u64 = (SEND_WR << 16) | (@as(u64, tx_slot) << 8);
+    if (tracker) |tr| {
+        std.debug.assert(tr.pending[tx_slot] == 0);
+        tr.bucket[tx_slot] = bucket_idx;
+        tr.pending[tx_slot] = 0;
+    }
+    var posted_count: usize = 0;
+    errdefer {
+        const needs_drain = posted_count > 0 or (if (tracker) |tr| tr.hasPendingBucket(bucket_idx) else false);
+        if (needs_drain) drainFixedSends(peers, rank);
+        if (tracker) |tr| tr.clearBucket(bucket_idx);
+        latchFixedFailure(peers, rank);
     }
     for (peers, 0..) |conn, peer| {
         if (peer == rank) continue;
-        while (conn.arrived_len_fn(conn.ctx) == 0 or conn.pending_sends_fn(conn.ctx) != 0) _ = try conn.pollEvents(null);
+        try conn.postSendBytes(tx, wire_bytes, wr_base | peer);
+        posted_count += 1;
+        if (tracker) |tr| tr.pending[tx_slot] += 1;
+    }
+
+    for (peers, 0..) |conn, peer| {
+        if (peer == rank) continue;
+        while (conn.arrived_len_fn(conn.ctx) == 0 or (tracker == null and conn.pending_sends_fn(conn.ctx) != 0)) {
+            if (tracker) |tr| {
+                var done: [PIPELINE]usize = @splat(0);
+                _ = try conn.pollEvents(&done);
+                tr.reap(bucket_idx, done);
+            } else {
+                _ = try conn.pollEvents(null);
+            }
+        }
         const msg = conn.popArrived().?;
-        if (msg.byte_len != fixed_sum_bytes or msg.slot >= 2) {
-            // Drain subsequent peers' in-flight sends referencing `tx` before latching failure.
-            drainFixedSends(peers, rank);
-            latchFixedFailure(peers, rank);
+        if (msg.byte_len != wire_bytes or msg.slot >= 2) {
             return error.JacclUnexpectedFixedSum;
         }
         parts[peer] = @ptrCast(@alignCast(conn.recv_data_fn(conn.ctx, msg.slot)));
         slots[peer] = msg.slot;
     }
-    c.ibv_shim_bf16_sum4(parts[0], parts[1], parts[2], parts[3], @ptrCast(@alignCast(out)), fixed_sum_bytes / 2);
-    for (peers, 0..) |conn, peer| {
-        if (peer != rank) try conn.postRecvBytes(slots[peer], fixed_sum_bytes);
+
+    if (peers.len == 4) {
+        c.ibv_shim_bf16_sum4(parts[0], parts[1], parts[2], parts[3], @ptrCast(@alignCast(out)), input.len / 2);
+    } else {
+        const p0: [*]const u8 = @ptrCast(parts[0]);
+        const p1: [*]const u8 = @ptrCast(parts[1]);
+        reduceAddTwoSlice(.bf16, p0[0..input.len], p1[0..input.len], out[0..input.len]);
     }
+    if (ready) |r| r.fire();
+    for (peers, 0..) |conn, peer| {
+        if (peer != rank) try conn.postRecvBytes(slots[peer], wire_bytes);
+    }
+}
+
+/// Zero-credit fixed-bucket byte allGather across 2 or 4 ranks on `fixed_sum_buckets[0]`.
+pub fn gatherFixed(
+    peers: []const FixedPeer,
+    rank: usize,
+    wire_bytes: usize,
+    tx: *SharedBuffer,
+    tx_slot: usize,
+    bucket_idx: usize,
+    tracker: ?*FixedSendTracker,
+    ready: ?*ReadySignal,
+    input: []const u8,
+    out: [*]u8,
+) !void {
+    std.debug.assert(peers.len == 2 or peers.len == 4);
+    std.debug.assert(tx_slot < PIPELINE);
+    std.debug.assert(wire_bytes <= tx.num_bytes);
+    std.debug.assert(input.len > 0 and input.len <= wire_bytes);
+    if (fixedFailureLatched(peers, rank)) return error.JacclPeerFailed;
+    @memcpy(tx.data[0..input.len], input);
+
+    var parts: [4][*]const u8 = undefined;
+    var slots: [4]u8 = undefined;
+    parts[rank] = tx.data;
+
+    const wr_base: u64 = (SEND_WR << 16) | (@as(u64, tx_slot) << 8);
+    if (tracker) |tr| {
+        std.debug.assert(tr.pending[tx_slot] == 0);
+        tr.bucket[tx_slot] = bucket_idx;
+        tr.pending[tx_slot] = 0;
+    }
+    var posted_count: usize = 0;
+    errdefer {
+        const needs_drain = posted_count > 0 or (if (tracker) |tr| tr.hasPendingBucket(bucket_idx) else false);
+        if (needs_drain) drainFixedSends(peers, rank);
+        if (tracker) |tr| tr.clearBucket(bucket_idx);
+        latchFixedFailure(peers, rank);
+    }
+    for (peers, 0..) |conn, peer| {
+        if (peer == rank) continue;
+        try conn.postSendBytes(tx, wire_bytes, wr_base | peer);
+        posted_count += 1;
+        if (tracker) |tr| tr.pending[tx_slot] += 1;
+    }
+
+    for (peers, 0..) |conn, peer| {
+        if (peer == rank) continue;
+        while (conn.arrived_len_fn(conn.ctx) == 0 or (tracker == null and conn.pending_sends_fn(conn.ctx) != 0)) {
+            if (tracker) |tr| {
+                var done: [PIPELINE]usize = @splat(0);
+                _ = try conn.pollEvents(&done);
+                tr.reap(bucket_idx, done);
+            } else {
+                _ = try conn.pollEvents(null);
+            }
+        }
+        const msg = conn.popArrived().?;
+        if (msg.byte_len != wire_bytes or msg.slot >= 2) {
+            return error.JacclUnexpectedFixedSum;
+        }
+        parts[peer] = conn.recv_data_fn(conn.ctx, msg.slot);
+        slots[peer] = msg.slot;
+    }
+
+    for (0..peers.len) |p| {
+        @memcpy(out[p * input.len ..][0..input.len], parts[p][0..input.len]);
+    }
+    if (ready) |r| r.fire();
+    for (peers, 0..) |conn, peer| {
+        if (peer != rank) try conn.postRecvBytes(slots[peer], wire_bytes);
+    }
+}
+
+/// Sends with no readiness credit: each peer keeps two receives posted, and a slot is re-posted after its
+/// reduction and before this rank's next send, which is what lets a peer advance one more sum.
+pub fn sumFourFixed(peers: []const FixedPeer, rank: usize, tx: *SharedBuffer, input: []const u8, out: [*]u8) !void {
+    std.debug.assert(input.len == fixed_sum_bytes);
+    return sumFixed(peers, rank, fixed_sum_bytes, tx, 0, 0, null, null, input, out);
 }
 
 pub const MeshGroup = struct {
@@ -3134,8 +3392,9 @@ pub const MeshGroup = struct {
     owns_failure: bool = true,
     /// `[wire][peer]` (peer == rank has ctx == null).
     conns: [][]Connection,
-    /// Four ranks only: a second queue per peer for fixed-size BF16 sums (`sumFourFixed`).
-    fixed_sum_peers: ?[]Connection = null,
+    /// Two or four ranks: dedicated queues per peer for zero-credit fixed-bucket BF16 sums (`sumFixed`).
+    fixed_sum_buckets: [fixed_sum_bucket_bytes.len]?[]Connection = @splat(null),
+    fixed_send_tracker: FixedSendTracker = .{},
     /// `[wire][PIPELINE]` each `MAX_BUFFER_SIZE`, registered to all peer PDs on `wire`.
     send_buffers: [][]SharedBuffer,
     /// `[wire][PIPELINE * size]` (empty when size == 2), `[b * size + peer]` registered to `conns[wire][peer].pd`.
@@ -3309,8 +3568,8 @@ pub const MeshGroup = struct {
                 cn.timeout_ns = timeout_ns;
             }
         }
-        if (size == 4) try self.openFixedSum();
-        errdefer if (self.fixed_sum_peers) |peers| self.closeFixedPeers(peers);
+        errdefer self.closeAllFixedBuckets();
+        if (size == 2 or size == 4) try self.openFixedSum();
         if (!opts.commit_later) try self.side_channel.endFormation();
         self.side_channel.io_timeout_ms = @max(@divTrunc(timeout_ns, std.time.ns_per_ms), 1);
         return self;
@@ -3321,8 +3580,17 @@ pub const MeshGroup = struct {
         self.allocator.free(peers);
     }
 
-    fn makeFixedPeers(self: *MeshGroup, local: *[4]c.ibv_shim_dest) ![]Connection {
-        const peers = try self.allocator.alloc(Connection, 4);
+    fn closeAllFixedBuckets(self: *MeshGroup) void {
+        for (&self.fixed_sum_buckets) |*slot| {
+            if (slot.*) |peers| {
+                self.closeFixedPeers(peers);
+                slot.* = null;
+            }
+        }
+    }
+
+    fn makeFixedPeers(self: *MeshGroup, wire_bytes: usize, local: []c.ibv_shim_dest) ![]Connection {
+        const peers = try self.allocator.alloc(Connection, self.size);
         @memset(peers, .{});
         errdefer self.closeFixedPeers(peers);
         for (peers, self.conns[0], 0..) |*conn, *base, peer| {
@@ -3331,7 +3599,7 @@ pub const MeshGroup = struct {
             conn.* = .{ .ctx = base.ctx, .pd = base.pd };
             try conn.allocCqQp();
             for (0..2) |slot| {
-                conn.recv_pool[slot] = try SharedBuffer.init(fixed_sum_bytes);
+                conn.recv_pool[slot] = try SharedBuffer.init(wire_bytes);
                 conn.recv_pool_len += 1;
                 try conn.recv_pool[slot].registerPd(conn.pd.?);
             }
@@ -3341,44 +3609,59 @@ pub const MeshGroup = struct {
         return peers;
     }
 
-    fn connectFixedPeers(self: *MeshGroup, peers: []Connection, all: *const [4][4]c.ibv_shim_dest) !void {
+    fn connectFixedPeers(self: *MeshGroup, peers: []Connection, wire_bytes: usize, all: []const c.ibv_shim_dest) !void {
         for (peers, 0..) |*conn, peer| {
             if (peer == self.rank) continue;
-            try conn.qpRtrRts(&all[peer][self.rank]);
-            try primeFixedReceives(FixedPeer.from(Connection, conn));
+            try conn.qpRtrRts(&all[peer * self.size + self.rank]);
+            try primeFixedReceives(FixedPeer.from(Connection, conn), wire_bytes);
         }
     }
 
-    /// Opens a dedicated queue per peer for `sumFourFixed`; any rank's failure keeps all four on the credit mesh.
+    /// Opens dedicated per-bucket queues per peer for `sumFixed` (TP2 and TP4).
+    /// Any rank's failure on a bucket leaves that bucket closed without affecting earlier buckets or the credit mesh.
     fn openFixedSum(self: *MeshGroup) !void {
-        var local = std.mem.zeroes([4]c.ibv_shim_dest);
-        var local_error: ?anyerror = null;
-        const peers: ?[]Connection = self.makeFixedPeers(&local) catch |err| blk: {
-            local_error = err;
-            break :blk null;
-        };
-        defer if (self.fixed_sum_peers == null) {
-            if (peers) |p| self.closeFixedPeers(p);
-        };
         const side_ch = rpc.Channel.from(TcpSideChannel, &self.side_channel);
-        if (try allFixedQueuesReady(side_ch, local_error)) {
-            var all: [4][4]c.ibv_shim_dest = undefined;
-            try self.side_channel.allGather(std.mem.asBytes(&local), std.mem.asBytes(&all));
-            self.connectFixedPeers(peers.?, &all) catch |err| {
+        const timeout_ns = self.conns[0][if (self.rank == 0) 1 else 0].timeout_ns;
+        var ready_count: usize = 0;
+        var min_ready_bytes: usize = 0;
+        var max_ready_bytes: usize = 0;
+        for (fixed_sum_bucket_bytes, 0..) |wire_bytes, b_idx| {
+            var local_buf = std.mem.zeroes([MAX_PEERS]c.ibv_shim_dest);
+            const local = local_buf[0..self.size];
+            var local_error: ?anyerror = null;
+            const peers: ?[]Connection = self.makeFixedPeers(wire_bytes, local) catch |err| blk: {
                 local_error = err;
+                break :blk null;
             };
-            if (try allFixedQueuesReady(side_ch, local_error)) {
-                const timeout_ns = self.conns[0][if (self.rank == 0) 1 else 0].timeout_ns;
-                for (peers.?) |*conn| {
-                    conn.failure = self.failure;
-                    conn.timeout_ns = timeout_ns;
+            defer if (self.fixed_sum_buckets[b_idx] == null) {
+                if (peers) |p| self.closeFixedPeers(p);
+            };
+            if (try allFixedQueuesReady(side_ch, local_error, self.size)) {
+                var all_buf: [MAX_PEERS * MAX_PEERS]c.ibv_shim_dest = undefined;
+                const all = all_buf[0 .. self.size * self.size];
+                try self.side_channel.allGather(std.mem.sliceAsBytes(local), std.mem.sliceAsBytes(all));
+                self.connectFixedPeers(peers.?, wire_bytes, all) catch |err| {
+                    local_error = err;
+                };
+                if (try allFixedQueuesReady(side_ch, local_error, self.size)) {
+                    for (peers.?) |*conn| {
+                        conn.failure = self.failure;
+                        conn.timeout_ns = timeout_ns;
+                    }
+                    self.fixed_sum_buckets[b_idx] = peers;
+                    ready_count += 1;
+                    if (min_ready_bytes == 0) min_ready_bytes = wire_bytes;
+                    max_ready_bytes = wire_bytes;
                 }
-                self.fixed_sum_peers = peers;
-                log.info("[jaccl] rank {d}: TP4 fixed BF16 sum ready, bytes={d} receive_depth=2\n", .{ self.rank, fixed_sum_bytes });
-                return;
             }
         }
-        log.warn("[jaccl] rank {d}: TP4 fixed BF16 sum unavailable, using mesh readiness credits\n", .{self.rank});
+        if (ready_count > 0) {
+            log.info("[jaccl] rank {d}: TP{d} fixed BF16 sum ready, buckets={d}/{d} ({d}..{d} B) receive_depth=2 send_slots={d}\n", .{
+                self.rank, self.size, ready_count, fixed_sum_bucket_bytes.len, min_ready_bytes, max_ready_bytes, PIPELINE,
+            });
+        } else {
+            log.warn("[jaccl] rank {d}: TP{d} fixed BF16 sum unavailable, using mesh readiness credits\n", .{ self.rank, self.size });
+        }
     }
 
     pub fn releaseWideBuffers(self: *MeshGroup) void {
@@ -3519,14 +3802,10 @@ pub const MeshGroup = struct {
 
     pub fn deinit(self: *MeshGroup) void {
         const skip_drain = self.failure.isFailed() or self.failure.isCancelled();
-        if (self.fixed_sum_peers) |peers| {
-            if (!skip_drain) {
-                var fixed_peers: [4]FixedPeer = undefined;
-                for (peers, 0..) |*cn, i| fixed_peers[i] = FixedPeer.from(Connection, cn);
-                drainFixedSends(&fixed_peers, self.rank);
-            }
-            self.closeFixedPeers(peers);
+        if (!skip_drain) {
+            self.drainAllFixedSends() catch {};
         }
+        self.closeAllFixedBuckets();
         if (!skip_drain) {
             for (0..self.n_wires) |w| self.drainWireSends(w) catch {};
         }
@@ -3598,7 +3877,8 @@ pub const MeshGroup = struct {
         return false;
     }
 
-    fn drainWireSends(self: *MeshGroup, w: usize) !void {
+    fn drainBaseWireSends(self: *MeshGroup, w: usize) !void {
+        if (!self.anyPendingSends(w)) return;
         for (0..self.size) |p| {
             if (p == self.rank) continue;
             self.conns[w][p].resetStall();
@@ -3616,16 +3896,69 @@ pub const MeshGroup = struct {
         }
     }
 
+    fn drainFixedSlot(self: *MeshGroup, slot: usize) !void {
+        if (self.fixed_send_tracker.pending[slot] == 0) return;
+        const b_idx = self.fixed_send_tracker.bucket[slot] orelse {
+            self.fixed_send_tracker.pending[slot] = 0;
+            return;
+        };
+        var fixed_peers: [MAX_PEERS]FixedPeer = undefined;
+        var buckets: [fixed_sum_bucket_bytes.len]?[]const FixedPeer = @splat(null);
+        if (b_idx < self.fixed_sum_buckets.len) {
+            if (self.fixed_sum_buckets[b_idx]) |peers| {
+                for (peers, 0..) |*cn, i| fixed_peers[i] = FixedPeer.from(Connection, cn);
+                buckets[b_idx] = fixed_peers[0..peers.len];
+            }
+        }
+        return drainFixedSlotWith(&self.fixed_send_tracker, &buckets, self.rank, slot);
+    }
+
+    fn drainAllFixedSends(self: *MeshGroup) !void {
+        for (0..PIPELINE) |s| {
+            if (self.fixed_send_tracker.pending[s] != 0) try self.drainFixedSlot(s);
+        }
+    }
+
+    fn drainWireSends(self: *MeshGroup, w: usize) !void {
+        try self.drainBaseWireSends(w);
+        if (w == 0) try self.drainAllFixedSends();
+    }
+
     pub fn allSum(self: *MeshGroup, comptime dt: DType, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
-        if (count == 0) return;
+        return self.allSumWithSignal(dt, in_ptr, out_ptr, count, null);
+    }
+
+    /// Performs an element-wise sum across ranks, firing `ready` (when non-null) as soon as `out_ptr` is
+    /// written (ahead of RX WR re-posting on fixed paths) and always before normal return.
+    pub fn allSumWithSignal(self: *MeshGroup, comptime dt: DType, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize, ready: ?*ReadySignal) !void {
+        if (count == 0) {
+            if (ready) |r| r.fire();
+            return;
+        }
         const elem_b = dt.elemBytes();
         const total_bytes = count * elem_b;
-        if (dt == .bf16 and total_bytes == fixed_sum_bytes) {
-            if (self.fixed_sum_peers) |peers| {
-                try self.drainWireSends(0);
-                var fixed_peers: [4]FixedPeer = undefined;
-                for (peers, 0..) |*cn, i| fixed_peers[i] = FixedPeer.from(Connection, cn);
-                return sumFourFixed(&fixed_peers, self.rank, self.sendBuf(0, 0), in_ptr[0..total_bytes], out_ptr);
+        if (dt == .bf16 and (self.size == 2 or self.size == 4)) {
+            if (fixedBucketIndex(total_bytes)) |b_idx| {
+                if (self.fixed_sum_buckets[b_idx]) |peers| {
+                    try self.drainBaseWireSends(0);
+                    const slot = self.fixed_send_tracker.slot;
+                    try self.drainFixedSlot(slot);
+                    self.fixed_send_tracker.slot = (slot + 1) % PIPELINE;
+                    var fixed_peers: [4]FixedPeer = undefined;
+                    for (peers, 0..) |*cn, i| fixed_peers[i] = FixedPeer.from(Connection, cn);
+                    return sumFixed(
+                        fixed_peers[0..self.size],
+                        self.rank,
+                        fixed_sum_bucket_bytes[b_idx],
+                        self.sendBuf(0, slot),
+                        slot,
+                        b_idx,
+                        &self.fixed_send_tracker,
+                        ready,
+                        in_ptr[0..total_bytes],
+                        out_ptr,
+                    );
+                }
             }
         }
         if (self.wide_rdma_enabled and total_bytes >= WIDE_MIN_BYTES) {
@@ -3633,9 +3966,11 @@ pub const MeshGroup = struct {
         }
         if (self.n_wires > 1 and total_bytes >= MESH_MULTI_WIRE_MIN_BYTES) {
             try self.allSumMultiWire(dt, in_ptr, out_ptr, count);
+            if (ready) |r| r.fire();
             return;
         }
         try self.allSumWire(dt, 0, in_ptr, out_ptr, count);
+        if (ready) |r| r.fire();
     }
 
     fn allSumMultiWire(self: *MeshGroup, comptime dt: DType, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
@@ -3713,6 +4048,7 @@ pub const MeshGroup = struct {
 
     fn allReduceTwoRankSingleChunk(self: *MeshGroup, comptime dt: DType, w: usize, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
         if (count == 0) return;
+        if (w == 0) try self.drainAllFixedSends();
         const elem_b = dt.elemBytes();
         const byte_len = count * elem_b;
         const xfer_bytes = twoRankWireBytes(byte_len);
@@ -4044,11 +4380,44 @@ pub const MeshGroup = struct {
     }
 
     pub fn allGather(self: *MeshGroup, in_ptr: [*]const u8, out_ptr: [*]u8, n_bytes: usize) !void {
-        if (n_bytes == 0) return;
+        return self.allGatherWithSignal(in_ptr, out_ptr, n_bytes, null);
+    }
+
+    /// Gathers `n_bytes` from every rank into `out_ptr`, firing `ready` (when non-null) as soon as
+    /// `out_ptr` is written (ahead of RX WR re-posting on fixed paths) and always before normal return.
+    pub fn allGatherWithSignal(self: *MeshGroup, in_ptr: [*]const u8, out_ptr: [*]u8, n_bytes: usize, ready: ?*ReadySignal) !void {
+        if (n_bytes == 0) {
+            if (ready) |r| r.fire();
+            return;
+        }
+        if ((self.size == 2 or self.size == 4) and n_bytes <= fixed_sum_bucket_bytes[0]) {
+            if (self.fixed_sum_buckets[0]) |peers| {
+                try self.drainBaseWireSends(0);
+                const slot = self.fixed_send_tracker.slot;
+                try self.drainFixedSlot(slot);
+                self.fixed_send_tracker.slot = (slot + 1) % PIPELINE;
+                var fixed_peers: [4]FixedPeer = undefined;
+                for (peers, 0..) |*cn, i| fixed_peers[i] = FixedPeer.from(Connection, cn);
+                return gatherFixed(
+                    fixed_peers[0..self.size],
+                    self.rank,
+                    fixed_sum_bucket_bytes[0],
+                    self.sendBuf(0, slot),
+                    slot,
+                    0,
+                    &self.fixed_send_tracker,
+                    ready,
+                    in_ptr[0..n_bytes],
+                    out_ptr,
+                );
+            }
+        }
         if (self.size == 4 and fitsFourExchange(n_bytes, MAX_BUFFER_SIZE)) {
             var mesh_peers: [4]MeshPeer = undefined;
             for (self.conns[0], 0..) |*cn, i| mesh_peers[i] = MeshPeer.from(Connection, cn);
-            return exchangeFour(.gather, FourExchangeHost.from(MeshGroup, self, &mesh_peers), 0, in_ptr[0..n_bytes], out_ptr);
+            try exchangeFour(.gather, FourExchangeHost.from(MeshGroup, self, &mesh_peers), 0, in_ptr[0..n_bytes], out_ptr);
+            if (ready) |r| r.fire();
+            return;
         }
         if (self.wide_rdma_enabled and n_bytes >= WIDE_MIN_BYTES) {
             try self.ensureWideBuffers();
@@ -4063,13 +4432,16 @@ pub const MeshGroup = struct {
                 .send_buf_fn = MeshWideCtx.sendBuf,
                 .post_send_peer_fn = MeshWideCtx.postSendPeer,
             };
-            return wideAllGatherWith(host, in_ptr, out_ptr, n_bytes, n_bytes, self.wide_chunk_bytes, self.wide_depth, null);
+            try wideAllGatherWith(host, in_ptr, out_ptr, n_bytes, n_bytes, self.wide_chunk_bytes, self.wide_depth, null);
+            if (ready) |r| r.fire();
+            return;
         }
         const window = PIPELINE * MAX_BUFFER_SIZE;
         var off: usize = 0;
         while (off < n_bytes) : (off += window) {
             try self.allGatherWire(0, in_ptr + off, out_ptr + off, @min(window, n_bytes - off), n_bytes);
         }
+        if (ready) |r| r.fire();
     }
 
     pub fn allGatherVar(self: *MeshGroup, local: []const u8, out_data: []u8, offsets: []const usize, lens: []const usize) !void {
@@ -4541,7 +4913,7 @@ pub const JacclGroup = struct {
                 for (m.conns) |wire| for (wire) |*cn| {
                     cn.timeout_ns = timeout_ns;
                 };
-                if (m.fixed_sum_peers) |peers| for (peers) |*cn| {
+                for (m.fixed_sum_buckets) |maybe_peers| if (maybe_peers) |peers| for (peers) |*cn| {
                     cn.timeout_ns = timeout_ns;
                 };
             },
@@ -4612,10 +4984,19 @@ pub const JacclGroup = struct {
     }
 
     pub fn allSum(self: *JacclGroup, dt: DType, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
+        return self.allSumWithSignal(dt, in_ptr, out_ptr, count, null);
+    }
+
+    /// Performs an element-wise sum across ranks, firing `ready` (when non-null) as soon as `out_ptr` is
+    /// written (ahead of RX WR re-posting on fixed mesh paths) and always before normal return.
+    pub fn allSumWithSignal(self: *JacclGroup, dt: DType, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize, ready: ?*ReadySignal) !void {
         switch (dt) {
             inline else => |c_dt| switch (self.backend) {
-                .mesh => |*m| try m.allSum(c_dt, in_ptr, out_ptr, count),
-                .ring => |*r| try r.allSum(c_dt, in_ptr, out_ptr, count),
+                .mesh => |*m| try m.allSumWithSignal(c_dt, in_ptr, out_ptr, count, ready),
+                .ring => |*r| {
+                    try r.allSum(c_dt, in_ptr, out_ptr, count);
+                    if (ready) |sig| sig.fire();
+                },
             },
         }
     }
@@ -4639,9 +5020,18 @@ pub const JacclGroup = struct {
     }
 
     pub fn allGather(self: *JacclGroup, in_ptr: [*]const u8, out_ptr: [*]u8, elem_bytes: usize) !void {
+        return self.allGatherWithSignal(in_ptr, out_ptr, elem_bytes, null);
+    }
+
+    /// Gathers `elem_bytes` from every rank into `out_ptr`, firing `ready` (when non-null) as soon as
+    /// `out_ptr` is written (ahead of RX WR re-posting on fixed mesh paths) and always before normal return.
+    pub fn allGatherWithSignal(self: *JacclGroup, in_ptr: [*]const u8, out_ptr: [*]u8, elem_bytes: usize, ready: ?*ReadySignal) !void {
         switch (self.backend) {
-            .mesh => |*m| try m.allGather(in_ptr, out_ptr, elem_bytes),
-            .ring => |*r| try r.allGather(in_ptr, out_ptr, elem_bytes),
+            .mesh => |*m| try m.allGatherWithSignal(in_ptr, out_ptr, elem_bytes, ready),
+            .ring => |*r| {
+                try r.allGather(in_ptr, out_ptr, elem_bytes);
+                if (ready) |sig| sig.fire();
+            },
         }
     }
 
