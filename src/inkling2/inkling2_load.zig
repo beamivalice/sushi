@@ -34,6 +34,13 @@
 //!   model.llm.attn_res.attn_queries.{0..N-2}    -> attn_queries    F32  [N-1, 3, hidden] (sliding [hidden] zero-padded to [3, hidden])
 //!   model.llm.attn_res.mlp_queries.{0..N-1}     -> mlp_queries     F32  [N, hidden]
 //!   model.llm.attn_res.output_query             -> output_query    F32  [hidden]
+//! Looped core (Mini, `loop_config` set):
+//!   model.llm.middle_cycle_cross_pass_queries    -> loop_queries     F32  [2*core_len, hidden]
+//!   model.llm.middle_cycle_cross_pass_kv_queries -> loop_kv_queries  F32  [2*core_len, hidden]
+//!   model.llm.layers.{core_start..core_end-1}.controllers.{attn,k,v,mlp}.down_weight   -> ctrl_down[L]  BF16 [rank, 2*hidden]
+//!   model.llm.layers.{core_start..core_end-1}.controllers.{attn,k,v,mlp}.gain_weight   -> ctrl_gain[L]  BF16 [hidden, rank]
+//!   model.llm.layers.{core_start..core_end-1}.controllers.{attn,k,v,mlp}.forget_weight -> ctrl_forget[L] BF16 [hidden, rank]
+//! stacked over kinds (attn, k, v, mlp): ctrl_down[L] [4, rank, 2*hidden], ctrl_gain/forget[L] [4, hidden, rank].
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
@@ -70,6 +77,20 @@ pub const TrunkArrays = struct {
     attn_queries: Arr = .{},
     mlp_queries: Arr = .{},
     output_query: Arr = .{},
+    /// Looped core (Mini): `middle_cycle_cross_pass_queries` / `..._kv_queries`, F32 [2*core_len, hidden].
+    loop_queries: Arr = .{},
+    loop_kv_queries: Arr = .{},
+    /// Stacked loop controllers per core layer: [4, gate_rank, 2*hidden] / [4, hidden, gate_rank].
+    ctrl_down: []Arr = &.{},
+    ctrl_gain: []Arr = &.{},
+    ctrl_forget: []Arr = &.{},
+    /// Pre-affine norms, only when the config asks for them; empty otherwise.
+    final_norm_pre: Arr = .{},
+    attn_norm_pre: []Arr = &.{},
+    q_input_norm_pre: []Arr = &.{},
+    k_input_norm_pre: []Arr = &.{},
+    v_input_norm_pre: []Arr = &.{},
+    mlp_norm_pre: []Arr = &.{},
 
     pub fn deinit(self: *TrunkArrays, allocator: std.mem.Allocator) void {
         const lists = [_][]Arr{
@@ -78,6 +99,9 @@ pub const TrunkArrays = struct {
             self.rel_proj,       self.k_sconv_static, self.k_sconv_proj, self.v_sconv_static,
             self.v_sconv_proj,   self.wo,             self.attn_sconv,   self.mlp_sconv,
             self.gate_w,         self.gate_bias,
+            self.ctrl_down,      self.ctrl_gain,      self.ctrl_forget,
+            self.attn_norm_pre,  self.q_input_norm_pre, self.k_input_norm_pre,
+            self.v_input_norm_pre, self.mlp_norm_pre,
         };
         for (lists) |list| {
             for (list) |a| if (a.ctx != null) {
@@ -85,7 +109,11 @@ pub const TrunkArrays = struct {
             };
             if (list.len > 0) allocator.free(list);
         }
-        for ([_]Arr{ self.embed, self.embed_norm, self.final_norm, self.lm_head, self.attn_queries, self.mlp_queries, self.output_query }) |a| {
+        for ([_]Arr{
+            self.embed,          self.embed_norm,     self.final_norm,       self.lm_head,
+            self.attn_queries,   self.mlp_queries,    self.output_query,
+            self.loop_queries,   self.loop_kv_queries, self.final_norm_pre,
+        }) |a| {
             if (a.ctx != null) _ = mlx.mlx_array_free(a);
         }
         self.* = .{};
@@ -194,6 +222,9 @@ const Target = enum {
     q_l2_scale, r_l2_scale, rel_proj,
     k_sconv_static, v_sconv_static, k_sconv_proj, v_sconv_proj,
     wo, attn_sconv, mlp_sconv, gate_w, gate_bias,
+    loop_q, loop_kvq,
+    ctrl_down, ctrl_gain, ctrl_forget,
+    final_norm_pre, attn_norm_pre, q_input_norm_pre, k_input_norm_pre, v_input_norm_pre, mlp_norm_pre,
 };
 
 const Req = struct {
@@ -201,12 +232,28 @@ const Req = struct {
     shard: []const u8,
     target: Target,
     layer: u32,
+    /// Controller kind inside a stack (0=attn, 1=k, 2=v, 3=mlp); 0 elsewhere.
+    sub: u8 = 0,
     want_dtype: mlx.mlx_dtype,
     want_shape: [3]c_int,
     want_ndim: u8,
     out_shape: [3]c_int,
     out_ndim: u8,
 };
+
+/// Los 4 controladores (attn, k, v, mlp) de una capa del núcleo, antes de apilarlos.
+const CtrlParts = struct {
+    down: [4]Arr = @splat(.{}),
+    gain: [4]Arr = @splat(.{}),
+    forget: [4]Arr = @splat(.{}),
+};
+
+fn isLoopTarget(target: Target) bool {
+    return switch (target) {
+        .loop_q, .loop_kvq, .ctrl_down, .ctrl_gain, .ctrl_forget => true,
+        else => false,
+    };
+}
 
 fn addReq(
     aa: std.mem.Allocator,
@@ -320,12 +367,37 @@ fn buildRequests(aa: std.mem.Allocator, wm: *const std.StringHashMapUnmanaged([]
             for (sl) |sl_item| try addReq(aa, &reqs, wm, try std.fmt.allocPrint(aa, "{s}.{s}", .{ p, sl_item[0] }), sl_item[1], l, .bfloat16, sl_item[2], sl_item[3]);
         }
     }
+    if (cfg.loop_config) |lc| {
+        const core_len: c_int = @intCast(lc.core_end - lc.core_start);
+        const rank: c_int = @intCast(lc.gate_rank);
+        const two_h: c_int = 2 * h;
+        try addReq(aa, &reqs, wm, "model.llm.middle_cycle_cross_pass_queries", .loop_q, 0, .float32, &.{ 2 * core_len, h }, &.{ 2 * core_len, h });
+        try addReq(aa, &reqs, wm, "model.llm.middle_cycle_cross_pass_kv_queries", .loop_kvq, 0, .float32, &.{ 2 * core_len, h }, &.{ 2 * core_len, h });
+        const kinds = [_][]const u8{ "attn", "k", "v", "mlp" };
+        for (lc.core_start..lc.core_end) |li0| {
+            const l: u32 = @intCast(li0);
+            if (!wantLayer(layers, l)) continue;
+            for (kinds, 0..) |kind, ki| {
+                const sub: u8 = @intCast(ki);
+                const base = try std.fmt.allocPrint(aa, "model.llm.layers.{d}.controllers.{s}", .{ l, kind });
+                for ([_]struct { []const u8, Target, []const c_int }{
+                    .{ "down_weight", .ctrl_down, &.{ rank, two_h } },
+                    .{ "gain_weight", .ctrl_gain, &.{ h, rank } },
+                    .{ "forget_weight", .ctrl_forget, &.{ h, rank } },
+                }) |c| {
+                    try addReq(aa, &reqs, wm, try std.fmt.allocPrint(aa, "{s}.{s}", .{ base, c[0] }), c[1], l, .bfloat16, c[2], c[2]);
+                    reqs.items[reqs.items.len - 1].sub = sub;
+                }
+            }
+        }
+    }
     return reqs.items;
 }
 
 fn storeArr(
     t: *TrunkArrays,
     kv_parts: [][6]Arr,
+    ctrl_parts: []CtrlParts,
     attn_q_buf: []u8,
     mlp_q_buf: []u8,
     hidden: usize,
@@ -380,7 +452,14 @@ fn storeArr(
         .mlp_sconv => t.mlp_sconv[l] = arr,
         .gate_w => t.gate_w[l] = arr,
         .gate_bias => t.gate_bias[l] = arr,
-        .attn_query, .mlp_query => unreachable,
+        .loop_q => t.loop_queries = arr,
+        .loop_kvq => t.loop_kv_queries = arr,
+        .ctrl_down => ctrl_parts[l].down[req.sub] = arr,
+        .ctrl_gain => ctrl_parts[l].gain[req.sub] = arr,
+        .ctrl_forget => ctrl_parts[l].forget[req.sub] = arr,
+        .attn_query, .mlp_query,
+        .final_norm_pre, .attn_norm_pre, .q_input_norm_pre, .k_input_norm_pre, .v_input_norm_pre, .mlp_norm_pre,
+            => unreachable, // los `*_pre` no se piden: la config Mini no los activa
     }
 }
 
@@ -397,7 +476,10 @@ pub fn loadTrunk(
 
     const wm = try parseIndex(aa, model_dir);
     const reqs = try buildRequests(aa, &wm, cfg, layers);
-    for (reqs) |r| _ = try census.roleOf(cfg, r.name);
+    for (reqs) |r| {
+        if (isLoopTarget(r.target)) continue; // el census aún no conoce los pesos del bucle
+        _ = try census.roleOf(cfg, r.name);
+    }
 
     var by_shard: std.StringArrayHashMapUnmanaged(std.ArrayList(Req)) = .empty;
     for (reqs) |r| {
@@ -422,6 +504,17 @@ pub fn loadTrunk(
     const mlp_q_buf = try aa.alloc(u8, n_l * h * 4);
     @memset(mlp_q_buf, 0);
 
+    const ctrl_parts = try aa.alloc(CtrlParts, n_l);
+    @memset(ctrl_parts, .{});
+    defer for (ctrl_parts) |*cp| {
+        const lists = [_][4]Arr{ cp.down, cp.gain, cp.forget };
+        for (lists) |list| {
+            for (list) |a| if (a.ctx != null) {
+                _ = mlx.mlx_array_free(a);
+            };
+        }
+    };
+
     var it = by_shard.iterator();
     while (it.next()) |e| {
         const shard_z = try std.fmt.allocPrintSentinel(aa, "{s}/{s}", .{ model_dir, e.key_ptr.* }, 0);
@@ -435,7 +528,7 @@ pub fn loadTrunk(
                 return error.Inkling2TrunkMissing;
             };
             try checkShapeDtype(req.name, entry, req.want_dtype, req.want_shape[0..req.want_ndim]);
-            try storeArr(&out, kv_parts, attn_q_buf, mlp_q_buf, h, fd, hdr.data_start, entry, req, allocator, s);
+            try storeArr(&out, kv_parts, ctrl_parts, attn_q_buf, mlp_q_buf, h, fd, hdr.data_start, entry, req, allocator, s);
         }
     }
 
@@ -457,6 +550,33 @@ pub fn loadTrunk(
         try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
         try mlx.check(mlx.mlx_array_eval(cat));
         out.kvqr[li] = cat;
+    }
+    if (cfg.loop_config) |lc| {
+        const n_core: usize = lc.core_end - lc.core_start;
+        out.ctrl_down = try allocator.alloc(Arr, n_core);
+        out.ctrl_gain = try allocator.alloc(Arr, n_core);
+        out.ctrl_forget = try allocator.alloc(Arr, n_core);
+        @memset(out.ctrl_down, .{});
+        @memset(out.ctrl_gain, .{});
+        @memset(out.ctrl_forget, .{});
+        for (lc.core_start..lc.core_end) |li0| {
+            if (!wantLayer(layers, @intCast(li0))) continue;
+            const li: usize = li0 - lc.core_start;
+            const cp = &ctrl_parts[li0];
+            for ([_]struct { *const [4]Arr, *Arr }{
+                .{ &cp.down, &out.ctrl_down[li] },
+                .{ &cp.gain, &out.ctrl_gain[li] },
+                .{ &cp.forget, &out.ctrl_forget[li] },
+            }) |pair| {
+                const vec = mlx.mlx_vector_array_new_data(pair[0], 4);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                var cat = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(cat);
+                try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
+                try mlx.check(mlx.mlx_array_eval(cat));
+                pair[1].* = cat;
+            }
+        }
     }
     return out;
 }
@@ -547,4 +667,67 @@ test "inkling2_load: real checkpoint layers {0, 5} shapes and byte-exact slices"
 
     const raw_bias = try readRawFromShard(aa, model_dir, "model.llm.layers.5.mlp.gate.bias");
     try testing.expectEqualSlices(u8, raw_bias, safetensors.bytesOf(trunk.gate_bias[5]).?);
+}
+
+test "inkling2_load: real Mini checkpoint layers {0, 6} shapes and loop weights" {
+    const testing = std.testing;
+    const model_dir = "/Users/chainmakers/models/Inkling-2-Mini";
+    const probe_fd = std.c.open(model_dir ++ "/model.safetensors.index.json", .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (probe_fd < 0) return error.SkipZigTest;
+    _ = std.c.close(probe_fd);
+
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const cfg = try inkling2_config.parseText(@import("inkling2_fixtures.zig").config_mini);
+    const lc = cfg.loop_config.?;
+    try testing.expectEqual(@as(u32, 6), lc.core_start);
+    try testing.expectEqual(@as(u32, 18), lc.core_end);
+
+    var trunk = try loadTrunk(testing.allocator, s, model_dir, &cfg, &.{ 0, 6 });
+    defer trunk.deinit(testing.allocator);
+
+    const h: c_int = @intCast(cfg.hidden_size);
+    const v: c_int = @intCast(cfg.vocab_size);
+    const core_len: c_int = @intCast(lc.core_end - lc.core_start);
+    const rank: c_int = @intCast(lc.gate_rank);
+
+    try testing.expectEqualSlices(c_int, &.{ v, h }, mlx.getShape(trunk.embed));
+    try testing.expectEqualSlices(c_int, &.{h}, mlx.getShape(trunk.embed_norm));
+    try testing.expectEqualSlices(c_int, &.{ v, h }, mlx.getShape(trunk.lm_head));
+    try testing.expectEqualSlices(c_int, &.{ @intCast(cfg.num_hidden_layers - 1), 3, h }, mlx.getShape(trunk.attn_queries));
+    try testing.expectEqualSlices(c_int, &.{ @intCast(cfg.num_hidden_layers), h }, mlx.getShape(trunk.mlp_queries));
+
+    // Pesos del bucle: [2*core_len, hidden] F32.
+    try testing.expectEqualSlices(c_int, &.{ 2 * core_len, h }, mlx.getShape(trunk.loop_queries));
+    try testing.expectEqualSlices(c_int, &.{ 2 * core_len, h }, mlx.getShape(trunk.loop_kv_queries));
+    try testing.expectEqual(mlx.mlx_array_dtype(trunk.loop_queries), .float32);
+
+    // Controllers de la capa 6 (primera capa del núcleo => índice 0): apilados [4*rank, 2*h] / [4*h, rank].
+    try testing.expectEqual(trunk.ctrl_down.len, @as(usize, @intCast(core_len)));
+    try testing.expectEqualSlices(c_int, &.{ 4 * rank, 2 * h }, mlx.getShape(trunk.ctrl_down[0]));
+    try testing.expectEqualSlices(c_int, &.{ 4 * h, rank }, mlx.getShape(trunk.ctrl_gain[0]));
+    try testing.expectEqualSlices(c_int, &.{ 4 * h, rank }, mlx.getShape(trunk.ctrl_forget[0]));
+    try testing.expect(trunk.ctrl_down[1].ctx == null); // capa 1 del núcleo no pedida
+
+    // Capa 6 (sliding): kvqr y sconv como en el Small.
+    const kv: c_int = @intCast(cfg.num_key_value_heads);
+    const hd: c_int = @intCast(cfg.head_dim);
+    const k_sc: c_int = @intCast(cfg.sconv_kernel_size);
+    try testing.expect(trunk.kvqr[6].ctx != null);
+    try testing.expectEqualSlices(c_int, &.{ kv * hd, k_sc }, mlx.getShape(trunk.k_sconv_static[6]));
+    try testing.expect(trunk.kvqr[0].ctx != null);
+
+    // Byte-exacto: el primer bloque de ctrl_down[0] es `controllers.attn.down_weight` tal cual.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const rank_u: usize = @intCast(rank);
+    const row_bytes: usize = @intCast(2 * h * 2);
+    const down0 = safetensors.bytesOf(trunk.ctrl_down[0]).?;
+    const raw_attn_down = try readRawFromShard(aa, model_dir, "model.llm.layers.6.controllers.attn.down_weight");
+    try testing.expectEqualSlices(u8, raw_attn_down, down0[0 .. rank_u * row_bytes]);
+    const raw_mlp_forget = try readRawFromShard(aa, model_dir, "model.llm.layers.6.controllers.mlp.forget_weight");
+    const forget0 = safetensors.bytesOf(trunk.ctrl_forget[0]).?;
+    const frow_bytes: usize = @intCast(h * 2);
+    try testing.expectEqualSlices(u8, raw_mlp_forget, forget0[3 * rank_u * frow_bytes ..][0 .. rank_u * frow_bytes]);
 }

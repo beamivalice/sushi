@@ -17,6 +17,7 @@ pub const Error = error{
     Inkling2ExpertRate,
     Inkling2ExpertTileOrder,
     Inkling2ExpertMissing,
+    Inkling2ExpertFormat,
 };
 
 fn preadAll(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
@@ -29,15 +30,88 @@ fn preadAll(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
     }
 }
 
-fn checkMeta(hdr: *const safetensors.ParsedHeader, key: []const u8, want: []const u8, err: Error) Error!void {
-    const got = hdr.metaValue(key) orelse {
-        log.err("inkling2_experts: missing metadata '{s}' (want '{s}')\n", .{ key, want });
-        return err;
-    };
-    if (!std.mem.eql(u8, got, want)) {
-        log.err("inkling2_experts: metadata '{s}' = '{s}', want '{s}'\n", .{ key, got, want });
-        return err;
+/// Los formatos de pack STQ que este loader acepta: el de Inkling-2-Small (pair1/w16/k2) y el de
+/// Inkling-2-Mini 6bpw (spec1/w16/k6). Ambos son `pair_major`.
+const AllowedFormat = struct {
+    codebook_text: []const u8,
+    codebook: exl3.format.Codebook,
+    window_bits: i64,
+    k: u32,
+};
+
+const allowed_formats = [_]AllowedFormat{
+    .{ .codebook_text = "pair1", .codebook = .pair1, .window_bits = 16, .k = 2 },
+    .{ .codebook_text = "spec1", .codebook = .spec1, .window_bits = 16, .k = 6 },
+};
+
+pub const PackFormat = struct {
+    codebook: exl3.format.Codebook,
+    window: exl3.format.Window,
+    k: u32,
+
+    pub fn decode(self: PackFormat) !exl3.format.Decode {
+        return switch (self.codebook) {
+            .pair1 => .{ .codebook = .pair1, .window = self.window },
+            .spec1 => .{ .codebook = .spec1, .window = self.window, .table = exl3.codebook_tables.indexOf("spec1-w16") },
+            else => error.Inkling2ExpertCodebook,
+        };
     }
+};
+
+/// Valida los metadatos `codebook`/`window`/`k`/`tile_order` del header contra `allowed_formats`
+/// y devuelve el formato; un pack fuera de la lista falla con `error.Inkling2ExpertFormat` por nombre.
+fn checkPackFormat(hdr: *const safetensors.ParsedHeader) !PackFormat {
+    const cb = hdr.metaValue("codebook") orelse {
+        log.err("inkling2_experts: missing metadata 'codebook'\n", .{});
+        return error.Inkling2ExpertCodebook;
+    };
+    const w = hdr.metaValue("window") orelse {
+        log.err("inkling2_experts: missing metadata 'window'\n", .{});
+        return error.Inkling2ExpertWindow;
+    };
+    const k = hdr.metaValue("k") orelse {
+        log.err("inkling2_experts: missing metadata 'k'\n", .{});
+        return error.Inkling2ExpertRate;
+    };
+    const to = hdr.metaValue("tile_order") orelse {
+        log.err("inkling2_experts: missing metadata 'tile_order'\n", .{});
+        return error.Inkling2ExpertTileOrder;
+    };
+    if (!std.mem.eql(u8, to, "pair_major")) {
+        log.err("inkling2_experts: metadata 'tile_order' = '{s}', want 'pair_major'\n", .{to});
+        return error.Inkling2ExpertTileOrder;
+    }
+    const k_num = std.fmt.parseInt(u32, k, 10) catch {
+        log.err("inkling2_experts: metadata 'k' = '{s}', no es un número\n", .{k});
+        return error.Inkling2ExpertRate;
+    };
+    for (allowed_formats) |af| {
+        if (!std.mem.eql(u8, cb, af.codebook_text) or k_num != af.k) continue;
+        const bits = std.fmt.parseInt(i64, w, 10) catch {
+            log.err("inkling2_experts: metadata 'window' = '{s}', no es un ancho válido\n", .{w});
+            return error.Inkling2ExpertWindow;
+        };
+        if (bits != af.window_bits) continue;
+        const window = exl3.format.Window.fromBits(bits) orelse return error.Inkling2ExpertWindow;
+        return .{ .codebook = af.codebook, .window = window, .k = af.k };
+    }
+    log.err("inkling2_experts: pack format codebook={s} window={s} k={s} tile_order={s} is not allowed\n", .{ cb, w, k, to });
+    return error.Inkling2ExpertFormat;
+}
+
+/// El `Decode` que nombra el pack `pack_dir/layer-{L}.experts.stq.safetensors`, validado contra
+/// los formatos permitidos.
+pub fn packDecode(pack_dir: []const u8, layer: u32) !exl3.format.Decode {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const path_z = try std.fmt.allocPrintSentinel(aa, "{s}/layer-{d}.experts.stq.safetensors", .{ pack_dir, layer }, 0);
+    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.FileNotFound;
+    defer _ = std.c.close(fd);
+    const hdr = try safetensors.readHeaderFd(aa, fd);
+    const fmt = try checkPackFormat(&hdr);
+    return try fmt.decode();
 }
 
 /// Un miss de `LayerSlabCache.resolve`: experto `e` leído al slot `v`.
@@ -101,10 +175,7 @@ pub fn loadLayerExperts(gpa: std.mem.Allocator, s: mlx.mlx_stream, pack_dir: []c
     if (fd < 0) return error.FileNotFound;
     defer _ = std.c.close(fd);
     const hdr = try safetensors.readHeaderFd(aa, fd);
-    try checkMeta(&hdr, "codebook", "pair1", error.Inkling2ExpertCodebook);
-    try checkMeta(&hdr, "window", "16", error.Inkling2ExpertWindow);
-    try checkMeta(&hdr, "k", "2", error.Inkling2ExpertRate);
-    try checkMeta(&hdr, "tile_order", "pair_major", error.Inkling2ExpertTileOrder);
+    _ = try checkPackFormat(&hdr);
 
     const Ctx = struct {
         fd: std.c.fd_t,
@@ -157,10 +228,7 @@ pub fn loadLayerExpertsSubset(
     if (fd < 0) return error.FileNotFound;
     defer _ = std.c.close(fd);
     const hdr = try safetensors.readHeaderFd(aa, fd);
-    try checkMeta(&hdr, "codebook", "pair1", error.Inkling2ExpertCodebook);
-    try checkMeta(&hdr, "window", "16", error.Inkling2ExpertWindow);
-    try checkMeta(&hdr, "k", "2", error.Inkling2ExpertRate);
-    try checkMeta(&hdr, "tile_order", "pair_major", error.Inkling2ExpertTileOrder);
+    _ = try checkPackFormat(&hdr);
 
     const Gather = struct {
         fd: std.c.fd_t,
@@ -262,10 +330,7 @@ pub const LayerSlabCache = struct {
             _ = std.c.close(fd);
         };
         const hdr = try safetensors.readHeaderFd(aa, fd);
-        try checkMeta(&hdr, "codebook", "pair1", error.Inkling2ExpertCodebook);
-        try checkMeta(&hdr, "window", "16", error.Inkling2ExpertWindow);
-        try checkMeta(&hdr, "k", "2", error.Inkling2ExpertRate);
-        try checkMeta(&hdr, "tile_order", "pair_major", error.Inkling2ExpertTileOrder);
+        _ = try checkPackFormat(&hdr);
 
         var offsets: [9]u64 = undefined;
         var strides: [9]usize = undefined;
@@ -499,6 +564,11 @@ pub const LayerSlabCache = struct {
 
 /// Runs Inkling-2's softcapped SwiGLU MoE (`gate_cap = 4`, `up_cap = 25`) over `x` `[T, hidden]`, returning `[T, hidden]` FP32.
 pub fn routed(s: mlx.mlx_stream, rb: *const exl3.Ragged, x: Arr, picks: Arr, weights: Arr) !Arr {
+    return routedDec(s, rb, x, picks, weights, .{ .codebook = .pair1, .window = .w16 });
+}
+
+/// Como `routed` pero con el `Decode` del pack (pair1/w16 para Small, spec1/w16 con su tabla para Mini).
+pub fn routedDec(s: mlx.mlx_stream, rb: *const exl3.Ragged, x: Arr, picks: Arr, weights: Arr, dec: exl3.format.Decode) !Arr {
     var o: Ops = .{ .s = s };
     defer o.deinit();
     const sh = mlx.getShape(picks);
@@ -507,7 +577,6 @@ pub fn routed(s: mlx.mlx_stream, rb: *const exl3.Ragged, x: Arr, picks: Arr, wei
     const flat = try o.reshape(try o.cast(picks, .uint32), &.{t * k});
     const scores = try o.reshape(try o.cast(weights, .float32), &.{t * k});
     const xb = try o.cast(x, .bfloat16);
-    const dec: exl3.format.Decode = .{ .codebook = .pair1, .window = .w16 };
     try dec.requireTable();
     exl3.kernels.setDecodeParams(dec);
     defer exl3.kernels.setDecodeParams(.mul1);
@@ -590,6 +659,7 @@ fn hostTruthPairMajor(
     weights: []const f32,
     rows: usize,
     topk: usize,
+    dec: exl3.format.Decode,
 ) ![]f32 {
     const hf: usize = @intCast(rb.hidden);
     const idf: usize = @intCast(rb.inter);
@@ -644,6 +714,7 @@ fn hostTruthPairMajor(
         idf: usize,
         topk: usize,
         n: u32,
+        dec: exl3.format.Decode,
         next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         err: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
@@ -677,7 +748,6 @@ fn hostTruthPairMajor(
                 return;
             };
             defer pa.free(dy_buf);
-            const dec: exl3.format.Decode = .{ .codebook = .pair1, .window = .w16 };
             while (true) {
                 const idx = self.next.fetchAdd(1, .monotonic);
                 if (idx >= self.active.len) break;
@@ -685,13 +755,13 @@ fn hostTruthPairMajor(
                 const slots = self.grouped[self.offsets[e]..self.offsets[e + 1]];
                 const m = slots.len;
                 for (slots, 0..) |si, k| @memcpy(x_buf[k * self.hf ..][0..self.hf], self.xf[(si / self.topk) * self.hf ..][0..self.hf]);
-                projBatchPairMajor(x_buf, self.tr[0][e * tiles * self.n ..][0 .. tiles * self.n], self.suh[0][e * self.hf ..][0..self.hf], self.svh[0][e * self.idf ..][0..self.idf], m, self.hf, self.idf, self.n, dec, sc_buf, gy_buf);
-                projBatchPairMajor(x_buf, self.tr[1][e * tiles * self.n ..][0 .. tiles * self.n], self.suh[1][e * self.hf ..][0..self.hf], self.svh[1][e * self.idf ..][0..self.idf], m, self.hf, self.idf, self.n, dec, sc_buf, uy_buf);
+                projBatchPairMajor(x_buf, self.tr[0][e * tiles * self.n ..][0 .. tiles * self.n], self.suh[0][e * self.hf ..][0..self.hf], self.svh[0][e * self.idf ..][0..self.idf], m, self.hf, self.idf, self.n, self.dec, sc_buf, gy_buf);
+                projBatchPairMajor(x_buf, self.tr[1][e * tiles * self.n ..][0 .. tiles * self.n], self.suh[1][e * self.hf ..][0..self.hf], self.svh[1][e * self.idf ..][0..self.idf], m, self.hf, self.idf, self.n, self.dec, sc_buf, uy_buf);
                 for (gy_buf[0 .. m * self.idf], uy_buf[0 .. m * self.idf]) |*gv, uv| {
                     const g = gv.*;
                     gv.* = (4.0 * std.math.tanh(g / 4.0)) * (1.0 / (1.0 + @exp(-g))) * (25.0 * std.math.tanh(uv / 25.0));
                 }
-                projBatchPairMajor(gy_buf, self.tr[2][e * tiles * self.n ..][0 .. tiles * self.n], self.suh[2][e * self.idf ..][0..self.idf], self.svh[2][e * self.hf ..][0..self.hf], m, self.idf, self.hf, self.n, dec, sc_buf, dy_buf);
+                projBatchPairMajor(gy_buf, self.tr[2][e * tiles * self.n ..][0 .. tiles * self.n], self.suh[2][e * self.idf ..][0..self.idf], self.svh[2][e * self.hf ..][0..self.hf], m, self.idf, self.hf, self.n, self.dec, sc_buf, dy_buf);
                 for (slots, 0..) |si, k| @memcpy(self.slot_dy[si * self.hf ..][0..self.hf], dy_buf[k * self.hf ..][0..self.hf]);
             }
         }
@@ -709,6 +779,7 @@ fn hostTruthPairMajor(
         .idf = idf,
         .topk = topk,
         .n = rb.rates[0][0],
+        .dec = dec,
     };
     const n_threads = @min(@as(usize, 16), @max(@as(usize, 1), std.Thread.getCpuCount() catch 4));
     var threads: [16]std.Thread = undefined;
@@ -743,12 +814,17 @@ fn checkPackExists() !void {
     _ = std.c.close(fd);
 }
 
-fn runPackParity(rows: usize, tol: f64, label: []const u8) !void {
-    try checkPackExists();
+fn runPackParityIn(dir: []const u8, rows: usize, tol: f64, label: []const u8) !void {
+    var buf: [512:0]u8 = undefined;
+    const p = std.fmt.bufPrintSentinel(&buf, "{s}/layer-0.experts.stq.safetensors", .{dir}, 0) catch return error.SkipZigTest;
+    const fd0 = std.c.open(p.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd0 < 0) return error.SkipZigTest;
+    _ = std.c.close(fd0);
     const gpa = std.testing.allocator;
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
-    var rb = try loadLayerExperts(gpa, s, test_pack_dir, 0);
+    const dec = try packDecode(dir, 0);
+    var rb = try loadLayerExperts(gpa, s, dir, 0);
     defer rb.deinit();
     for (rb.storage()) |a| try mlx.check(mlx.mlx_array_eval(a));
 
@@ -787,16 +863,21 @@ fn runPackParity(rows: usize, tol: f64, label: []const u8) !void {
     const w_arr = mlx.mlx_array_new_data(weights.ptr, &.{ @intCast(rows), @intCast(topk) }, 2, .float32);
     defer _ = mlx.mlx_array_free(w_arr);
 
-    const y_arr = try routed(s, &rb, x_arr, p_arr, w_arr);
+    const y_arr = try routedDec(s, &rb, x_arr, p_arr, w_arr, dec);
     defer _ = mlx.mlx_array_free(y_arr);
     try mlx.check(mlx.mlx_array_eval(y_arr));
     const y_gpu = (mlx.mlx_array_data_float32(y_arr) orelse return error.Unreadable)[0 .. rows * hf];
 
-    const truth = try hostTruthPairMajor(gpa, &rb, xf, picks, weights, rows, topk);
+    const truth = try hostTruthPairMajor(gpa, &rb, xf, picks, weights, rows, topk, dec);
     defer gpa.free(truth);
     const rel = relRms(y_gpu, truth);
     if (rel >= tol) std.debug.print("inkling2_experts {s} (T={d}, k={d}): relRms={d:.6}\n", .{ label, rows, topk, rel });
     try std.testing.expect(rel < tol);
+}
+
+fn runPackParity(rows: usize, tol: f64, label: []const u8) !void {
+    try checkPackExists();
+    try runPackParityIn(test_pack_dir, rows, tol, label);
 }
 
 test "inkling2_experts: layer 0 decode (T=2) vs host truth" {
@@ -805,6 +886,18 @@ test "inkling2_experts: layer 0 decode (T=2) vs host truth" {
 
 test "inkling2_experts: layer 0 prefill (T=40) vs host truth" {
     try runPackParity(40, 0.05, "prefill");
+}
+
+/// Pack real de expertos de Inkling-2-Mini (spec1/w16/k6), capa 0: `routedDec` contra la verdad
+/// decodificada en el host, como los tests de 2bpw del Small.
+const mini_pack_dir = "/Users/chainmakers/models/Inkling-2-Mini-Sushi-STQ-6bpw-expertos";
+
+test "inkling2_experts: Mini layer 0 decode (T=2) vs host truth" {
+    try runPackParityIn(mini_pack_dir, 2, 0.01, "mini decode");
+}
+
+test "inkling2_experts: Mini layer 0 prefill (T=40) vs host truth" {
+    try runPackParityIn(mini_pack_dir, 40, 0.05, "mini prefill");
 }
 
 /// El pack de referencia para los tests de subconjunto: el v2 (filas interleaved) si existe su
