@@ -1546,7 +1546,7 @@ test "kld: --loop-sweep and --no-logits parsing, refusals, and single-load optio
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const cap = try parseArgs(&.{
-        "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--no-logits", "--think",
+        "capture",      "--model",             "/m",           "--prompts",                              "standard4", "--out", "/o", "--no-logits", "--think",
         "--loop-sweep", "stock,loop2:d=2:w=0", "--loop-sweep", "loop3_cd015_first:d=3:w=0.15:ref=first",
     });
     try testing.expect(cap.no_logits);
@@ -2108,10 +2108,7 @@ test "kld loadModel: --loop on an arch without looped decoding is refused before
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const src = @embedFile("fixtures/model-configs/qwen4_exp.json");
-    const body = try std.mem.replaceOwned(u8, t.allocator, src, "qwen4_exp", "glm5_next");
-    defer t.allocator.free(body);
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = body });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/glm5_config.json") });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     // A loop flag an arch cannot act on fails cleanly, before `parseConfig`'s folder is opened for weights.

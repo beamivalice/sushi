@@ -267,8 +267,9 @@ pub fn restoredPeak(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, at: usi
 pub const server_long_replies = false;
 
 /// The SSD budget a server test's load names (`ssd_budget_gb` in its model-settings.json): a Mac under 96 GB has no
-/// RAM-tier default and refuses the load by name (`expert_streaming_required`), and the tiny's experts fit 1 GB whole.
-pub const server_ssd_budget_gb: u32 = 1;
+/// RAM-tier default and refuses the load by name (`expert_streaming_required`), and with PR #763's 12-worker fill bounce
+/// (768 MiB) the tiny's resident weights + workspace + bounce (~1.2 GB) need 2 GiB.
+pub const server_ssd_budget_gb: u32 = 2;
 
 /// What a server test serves (`src/server_test.zig`), in `dir`: the DSpark tiny's weights, and a byte-level tokenizer
 /// of the release's specials and the tiny's 96 ids, which the fixture lacks.
