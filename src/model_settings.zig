@@ -992,13 +992,23 @@ pub fn limit(key: []const u8, fit: Fit) Limit {
         if (fit.exclusive_decode) {
             l.max = 1;
             l.why = "This model serves one request at a time.";
-        } else l.max = fit.max_concurrent_cap;
+        } else if (fit.max_concurrent_cap > 0) {
+            l.max = fit.max_concurrent_cap;
+            l.why = "This model's decode joins at most this many requests at once.";
+        }
     }
     return l;
 }
 
 pub fn maxWhy(buf: []u8, max: u32) []const u8 {
     return std.fmt.bufPrint(buf, "This model's context window is {d} tokens.", .{max}) catch "Above this model's context window.";
+}
+
+pub fn maxWhyFor(buf: []u8, key: []const u8, max: u32) []const u8 {
+    if (std.mem.eql(u8, key, "prefill_chunk_min")) {
+        return std.fmt.bufPrint(buf, "This model's prefill width reaches at most {d} rows.", .{max}) catch "Above this model's prefill width.";
+    }
+    return maxWhy(buf, max);
 }
 
 pub const Refusal = struct { key: []const u8, why: []const u8 };

@@ -923,15 +923,15 @@ pub const Renderer = struct {
                     const lo = @min(picks[0], picks[picks.len - 1]);
                     const hi = @max(picks[0], picks[picks.len - 1]) + 1;
                     const bounds = try self.arena.alloc(usize, hi - lo + 1);
-                    var it = value.codepoints(str.bytes);
-                    var at: usize = 0;
-                    var i: usize = 0;
-                    while (i < hi) : (i += 1) {
-                        const c = it.nextCodepointSlice().?;
-                        if (i >= lo) bounds[i - lo] = at;
-                        at += c.len;
+                    var at = cpByteOffset(str.bytes, lo);
+                    bounds[0] = at;
+                    for (1..hi - lo + 1) |k| {
+                        if (at < str.bytes.len) {
+                            at += 1;
+                            while (at < str.bytes.len and str.bytes[at] & 0xC0 == 0x80) at += 1;
+                        }
+                        bounds[k] = at;
                     }
-                    bounds[hi - lo] = at;
                     for (picks) |p| try buf.appendPart(self.arena, str, bounds[p - lo], bounds[p - lo + 1]);
                 }
                 return if (obj == .markup) .{ .markup = buf.str() } else .{ .string = buf.str() };

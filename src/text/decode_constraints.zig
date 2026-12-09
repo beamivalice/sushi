@@ -162,7 +162,7 @@ pub const CallForce = struct {
             .name => return self.nextNameToken(published),
             .thinking, .done => return .sample,
         };
-        if (self.queue.len == 0) return .sample;
+        if (self.queue.len == 0) return if (self.phase == .name) self.nextNameToken(published) else .sample;
         const id = self.queue[0];
         self.queue = self.queue[1..];
         return .{ .force = id };
@@ -366,6 +366,68 @@ test "CallForce: the call follows the closed thought, every other position sampl
         const got = try drainCallForce(&cf, &.{ OPEN, 1, 2, CLOSE });
         defer t.allocator.free(got);
         try t.expectEqualSlices(u32, &forced, got);
+    }
+}
+
+test "CallForce: transitioning from answer to name with an empty forced prefix enforces the name immediately" {
+    const t = testing;
+    const CLOSE: u32 = 901;
+    const name_a = [_]u32{ 100, 101 };
+    const name_b = [_]u32{ 200, 201 };
+    const names = [_][]const u32{ &name_a, &name_b };
+    var choice_buf: [2]u32 = undefined;
+
+    // Empty forced slice with multiple declared tool names must return .choose immediately, never .sample.
+    {
+        var cf = CallForce{
+            .forced = &.{},
+            .call_at = 0,
+            .closer_id = CLOSE,
+            .phase = .answer,
+            .last = CLOSE,
+            .names = &names,
+            .choice_buf = &choice_buf,
+        };
+        const d = cf.decide(&.{});
+        switch (d) {
+            .choose => |ids| try t.expectEqualSlices(u32, &.{ 100, 200 }, ids),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    // Non-empty forced slice where call_at == forced.len and prompt already wrote the separator (not after_closer):
+    // single tool name must immediately force its first token without leaking a sampled token.
+    {
+        const single = [_][]const u32{&name_a};
+        const sep = [_]u32{271};
+        var cf = CallForce{
+            .forced = &sep,
+            .call_at = 1,
+            .closer_id = CLOSE,
+            .phase = .answer,
+            .last = 271,
+            .names = &single,
+            .choice_buf = &choice_buf,
+        };
+        const d = cf.decide(&.{});
+        try t.expectEqual(CallForce.Decision{ .force = 100 }, d);
+    }
+    // Transitioning .thinking -> .answer -> .name in one decide call with empty forced prefix and full drain to .done.
+    {
+        const single = [_][]const u32{&name_a};
+        var cf = CallForce{
+            .forced = &.{},
+            .call_at = 0,
+            .closer_id = CLOSE,
+            .phase = .thinking,
+            .last = 5,
+            .names = &single,
+            .choice_buf = &choice_buf,
+        };
+        try t.expectEqual(CallForce.Decision.sample, cf.decide(&.{ 1, 2 }));
+        try t.expectEqual(CallForce.Decision{ .force = 100 }, cf.decide(&.{ 1, 2, CLOSE }));
+        try t.expectEqual(CallForce.Decision{ .force = 101 }, cf.decide(&.{ 1, 2, CLOSE, 100 }));
+        try t.expectEqual(CallForce.Decision.sample, cf.decide(&.{ 1, 2, CLOSE, 100, 101 }));
+        try t.expect(!cf.pending());
     }
 }
 

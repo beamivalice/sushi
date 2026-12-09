@@ -321,8 +321,10 @@ fn parseRef(ctx: *Ctx, ref: []const u8, depth: usize) ParseError!*const Node {
 /// A local JSON pointer into the root's objects; anything else is unresolved.
 fn resolvePointer(root: std.json.Value, ref: []const u8) ?std.json.Value {
     if (ref.len == 0 or ref[0] != '#') return null;
+    if (ref.len == 1) return root;
+    if (ref[1] != '/') return null;
     var node = root;
-    var it = std.mem.tokenizeScalar(u8, ref[1..], '/');
+    var it = std.mem.splitScalar(u8, ref[2..], '/');
     while (it.next()) |escaped| {
         var buf: [256]u8 = undefined;
         var len: usize = 0;
@@ -944,6 +946,32 @@ test "a JSON pointer keeps an unknown ~ escape and decodes ~0 and ~1" {
     try testing.expectEqual(Kind.integer, s.root.obj_properties[1].schema.kind);
     try testing.expectEqual(Kind.boolean, s.root.obj_properties[2].schema.kind);
     try testing.expectEqual(@as(?[]const u8, null), s.relaxed);
+}
+
+test "a JSON pointer enforces RFC 6901 leading slash and preserves empty-string keys" {
+    // "#/" addresses the empty-string key at root, "#//a" addresses root[""]["a"], "#/a/" addresses root["a"][""],
+    // and "~01" decodes in RFC 6901 order to "~1" rather than "/".
+    var ok = try parseStr(testing.allocator,
+        \\{"type":"object","properties":{"empty_root":{"$ref":"#/"},"nested_empty":{"$ref":"#//a"},"trailing_empty":{"$ref":"#/a/"},"tilde_order":{"$ref":"#/$defs/~01"}},
+        \\ "":{"type":"string","a":{"type":"integer"}},
+        \\ "a":{"":{"type":"boolean"}},
+        \\ "$defs":{"~1":{"type":"number"},"/":{"type":"string"}}}
+    );
+    defer ok.deinit();
+    try testing.expectEqual(Kind.string, ok.root.obj_properties[0].schema.kind);
+    try testing.expectEqual(Kind.integer, ok.root.obj_properties[1].schema.kind);
+    try testing.expectEqual(Kind.number, ok.root.obj_properties[2].schema.kind);
+    try testing.expectEqual(Kind.boolean, ok.root.obj_properties[3].schema.kind);
+    try testing.expectEqual(@as(?[]const u8, null), ok.relaxed);
+
+    // "#foo" lacks the leading '/' required by RFC 6901 and must not resolve root["foo"].
+    var bad = try parseStr(testing.allocator,
+        \\{"type":"object","properties":{"x":{"$ref":"#foo"}},"foo":{"type":"string"}}
+    );
+    defer bad.deinit();
+    try testing.expectEqual(Kind.any, bad.root.obj_properties[0].schema.kind);
+    try testing.expect(bad.relaxed != null);
+    try testing.expect(std.mem.indexOf(u8, bad.relaxed.?, "#foo") != null);
 }
 
 // A schema no value can meet, or a bound past what the IR holds, is refused by name: the grammar would otherwise
