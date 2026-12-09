@@ -6,6 +6,45 @@
 //! codebase reads naturally.
 
 const std = @import("std");
+const builtin = @import("builtin");
+
+extern "c" fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: c_int) c_int;
+const QOS_CLASS_BACKGROUND: u32 = 0x09;
+
+/// Places the calling thread in macOS `QOS_CLASS_BACKGROUND` so periodic telemetry and
+/// housekeeping timers stay on efficiency/medium cores instead of waking the high-voltage Super cluster.
+pub fn setBackgroundThreadQos() void {
+    if (comptime builtin.os.tag == .macos) {
+        _ = pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+    }
+}
+
+/// 64-byte/iteration SIMD copy (`4 x @Vector(16, u8)`) for non-overlapping bulk copies.
+/// Avoids Zig's 16-byte/iteration `compiler_rt._memcpy` loop on hot bounce/cache copies.
+pub inline fn fastCopy(noalias dst: []u8, noalias src: []const u8) void {
+    std.debug.assert(dst.len == src.len);
+    const n = dst.len;
+    const V16 = @Vector(16, u8);
+    var i: usize = 0;
+    const d = dst.ptr;
+    const s = src.ptr;
+    while (i + 64 <= n) : (i += 64) {
+        const v0: V16 = @as(*align(1) const V16, @ptrCast(s + i)).*;
+        const v1: V16 = @as(*align(1) const V16, @ptrCast(s + i + 16)).*;
+        const v2: V16 = @as(*align(1) const V16, @ptrCast(s + i + 32)).*;
+        const v3: V16 = @as(*align(1) const V16, @ptrCast(s + i + 48)).*;
+        @as(*align(1) V16, @ptrCast(d + i)).* = v0;
+        @as(*align(1) V16, @ptrCast(d + i + 16)).* = v1;
+        @as(*align(1) V16, @ptrCast(d + i + 32)).* = v2;
+        @as(*align(1) V16, @ptrCast(d + i + 48)).* = v3;
+    }
+    while (i + 16 <= n) : (i += 16) {
+        @as(*align(1) V16, @ptrCast(d + i)).* = @as(*align(1) const V16, @ptrCast(s + i)).*;
+    }
+    while (i < n) : (i += 1) {
+        d[i] = s[i];
+    }
+}
 
 /// Seconds since the Unix epoch (wall-clock).
 pub fn nowSecs(io: std.Io) i64 {
@@ -227,4 +266,17 @@ test "M-09: homeDirFrom returns null on unset or empty HOME instead of /tmp" {
     try std.testing.expectEqual(@as(?[]const u8, null), homeDirFrom(null));
     try std.testing.expectEqual(@as(?[]const u8, null), homeDirFrom(""));
     try std.testing.expectEqualStrings("/var/empty", homeDirFrom("/var/empty").?);
+}
+
+test "fastCopy matches @memcpy across unaligned sizes 0..515" {
+    var src_buf: [520]u8 = undefined;
+    var dst_buf: [520]u8 = undefined;
+    for (&src_buf, 0..) |*b, i| b.* = @truncate(i *% 37 +% 13);
+    for ([_]usize{ 0, 1, 7, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 513 }) |n| {
+        @memset(&dst_buf, 0xAA);
+        fastCopy(dst_buf[1 .. 1 + n], src_buf[3 .. 3 + n]);
+        try std.testing.expectEqualSlices(u8, src_buf[3 .. 3 + n], dst_buf[1 .. 1 + n]);
+        try std.testing.expectEqual(@as(u8, 0xAA), dst_buf[0]);
+        try std.testing.expectEqual(@as(u8, 0xAA), dst_buf[1 + n]);
+    }
 }

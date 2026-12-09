@@ -351,31 +351,47 @@ pub const Fit = struct {
         var mark = mark_in;
         var hot_start = lo_in;
         var left_pure_cold = false;
+        const items = gaps.items;
         var i: usize = 0;
-        while (i < gaps.items.len and gaps.items[i].hi <= lo) i += 1;
-        if (i > 0 and gaps.items[i - 1].hi == lo) {
-            i -= 1;
-            const left = gaps.items[i];
-            lo = left.lo;
-            if (left.mark == 0 and mark > 0) {
+        if (items.len > 16) {
+            var left: usize = 0;
+            var right: usize = items.len;
+            while (left < right) {
+                const mid = left + (right - left) / 2;
+                if (items[mid].hi <= lo) left = mid + 1 else right = mid;
+            }
+            i = left;
+        } else {
+            while (i < items.len and items[i].hi <= lo) i += 1;
+        }
+        const merge_left = i > 0 and items[i - 1].hi == lo;
+        const merge_right = i < items.len and items[i].lo == hi;
+        if (merge_left) {
+            const left_gap = items[i - 1];
+            lo = left_gap.lo;
+            if (left_gap.mark == 0 and mark > 0) {
                 left_pure_cold = true;
             } else {
-                mark = @max(mark, left.mark);
+                mark = @max(mark, left_gap.mark);
                 hot_start = lo;
             }
-            _ = gaps.orderedRemove(i);
         }
-        if (i < gaps.items.len and gaps.items[i].lo == hi) {
-            const right = gaps.items[i];
-            hi = right.hi;
-            if (left_pure_cold and right.mark == 0) {
+        if (merge_right) {
+            const right_gap = items[i];
+            hi = right_gap.hi;
+            if (left_pure_cold and right_gap.mark == 0) {
                 // Keep mark > 0 on [hot_start, right.lo) only; conservatively include right if it carried a mark.
-            } else if (right.mark > 0) {
-                mark = @max(mark, right.mark);
+            } else if (right_gap.mark > 0) {
+                mark = @max(mark, right_gap.mark);
             }
-            _ = gaps.orderedRemove(i);
         }
         if (hi == top.*) {
+            if (merge_left and merge_right) {
+                // Both were at the tail (since right_gap.hi == top.*), pop both in O(1).
+                gaps.items.len -= 2;
+            } else if (merge_left or merge_right) {
+                gaps.items.len -= 1;
+            }
             top.* = lo;
             if (mark > 0) {
                 const hot_lo = if (left_pure_cold) hot_start else lo;
@@ -385,7 +401,16 @@ pub const Fit = struct {
             }
             return;
         }
-        gaps.insertAssumeCapacity(i, .{ .lo = lo, .hi = hi, .mark = mark });
+        if (merge_left and merge_right) {
+            items[i - 1] = .{ .lo = lo, .hi = hi, .mark = mark };
+            _ = gaps.orderedRemove(i);
+        } else if (merge_left) {
+            items[i - 1] = .{ .lo = lo, .hi = hi, .mark = mark };
+        } else if (merge_right) {
+            items[i] = .{ .lo = lo, .hi = hi, .mark = mark };
+        } else {
+            gaps.insertAssumeCapacity(i, .{ .lo = lo, .hi = hi, .mark = mark });
+        }
     }
 
     /// Releases `[lo, hi)` back to `Fit`, recording `mark` as the highest dispatch mark over these bytes.

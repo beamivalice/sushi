@@ -793,9 +793,15 @@ pub const Recorder = struct {
         const b0: u32 = @intCast(r.binds.items.len);
         const y0: u32 = @intCast(r.byte_recs.items.len);
         var m = r.buf_set;
-        while (m != 0) : (m &= m - 1) r.binds.append(a, r.buf[@ctz(m)]) catch @panic("engine: out of memory recording a pass");
+        if (m != 0) {
+            r.binds.ensureUnusedCapacity(a, @popCount(m)) catch @panic("engine: out of memory recording a pass");
+            while (m != 0) : (m &= m - 1) r.binds.appendAssumeCapacity(r.buf[@ctz(m)]);
+        }
         m = r.bytes_set;
-        while (m != 0) : (m &= m - 1) r.byte_recs.append(a, r.bytes_at[@ctz(m)]) catch @panic("engine: out of memory recording a pass");
+        if (m != 0) {
+            r.byte_recs.ensureUnusedCapacity(a, @popCount(m)) catch @panic("engine: out of memory recording a pass");
+            while (m != 0) : (m &= m - 1) r.byte_recs.appendAssumeCapacity(r.bytes_at[@ctz(m)]);
+        }
         r.cmds.append(a, .{ .pipe = r.pipe, .binds = .{ b0, @intCast(r.binds.items.len) }, .bytes = .{ y0, @intCast(r.byte_recs.items.len) }, .grid = grid, .group = group, .groups = groups, .level = r.next_level }) catch
             @panic("engine: out of memory recording a pass");
     }
@@ -817,21 +823,27 @@ pub const Recorder = struct {
         const a = std.heap.c_allocator;
         // A counting sort by level: stable, so a level keeps the order its dispatches were made in.
         var top: u32 = 0;
-        for (r.cmds.items) |c| top = @max(top, c.level);
+        for (r.cmds.items) |*c| top = @max(top, c.level);
         r.counts.clearRetainingCapacity();
         r.counts.appendNTimes(a, 0, top + 2) catch @panic("engine: out of memory recording a pass");
-        for (r.cmds.items) |c| r.counts.items[c.level + 1] += 1;
+        for (r.cmds.items) |*c| r.counts.items[c.level + 1] += 1;
         for (1..r.counts.items.len) |i| r.counts.items[i] += r.counts.items[i - 1];
         r.order.resize(a, r.cmds.items.len) catch @panic("engine: out of memory recording a pass");
-        for (r.cmds.items, 0..) |c, i| {
+        for (r.cmds.items, 0..) |*c, i| {
             r.order.items[r.counts.items[c.level]] = @intCast(i);
             r.counts.items[c.level] += 1;
         }
         var barriers: u64 = 0;
         var pipe: id = null;
         var level: ?u32 = null;
+        // Cache bound buffer + offset per encoder slot across dispatches in this compute encoder:
+        // Metal's argument table persists across pipeline switches, barriers, and dispatches.
+        // Same (buffer, offset) -> skip completely; same buffer with new offset -> setBufferOffset:atIndex:
+        // (avoids redundant MTLResourceListAddResource / IOGPUResourceListAddResource work in AGX).
+        var cur_raw: [slots]id = @splat(null);
+        var cur_off: [slots]usize = @splat(0);
         for (r.order.items) |i| {
-            const c = r.cmds.items[i];
+            const c = &r.cmds.items[i];
             if (level) |l| if (l != c.level) {
                 send(void, p.encoder, "memoryBarrierWithScope:", .{@as(usize, 1)});
                 barriers += 1;
@@ -839,8 +851,24 @@ pub const Recorder = struct {
             level = c.level;
             if (c.pipe != pipe) send(void, p.encoder, "setComputePipelineState:", .{c.pipe});
             pipe = c.pipe;
-            for (r.binds.items[c.binds[0]..c.binds[1]]) |b| send(void, p.encoder, "setBuffer:offset:atIndex:", .{ b.raw, b.offset, @as(usize, b.index) });
-            for (r.byte_recs.items[c.bytes[0]..c.bytes[1]]) |y| send(void, p.encoder, "setBytes:length:atIndex:", .{ @as(*const anyopaque, r.arena.items[y.at..].ptr), @as(usize, y.len), @as(usize, y.index) });
+            for (r.binds.items[c.binds[0]..c.binds[1]]) |b| {
+                const idx: usize = b.index;
+                if (cur_raw[idx] == b.raw and b.raw != null) {
+                    if (cur_off[idx] != b.offset) {
+                        send(void, p.encoder, "setBufferOffset:atIndex:", .{ b.offset, idx });
+                        cur_off[idx] = b.offset;
+                    }
+                } else {
+                    send(void, p.encoder, "setBuffer:offset:atIndex:", .{ b.raw, b.offset, idx });
+                    cur_raw[idx] = b.raw;
+                    cur_off[idx] = b.offset;
+                }
+            }
+            for (r.byte_recs.items[c.bytes[0]..c.bytes[1]]) |y| {
+                const idx: usize = y.index;
+                cur_raw[idx] = null;
+                send(void, p.encoder, "setBytes:length:atIndex:", .{ @as(*const anyopaque, r.arena.items[y.at..].ptr), @as(usize, y.len), idx });
+            }
             if (c.groups)
                 send(void, p.encoder, "dispatchThreadgroups:threadsPerThreadgroup:", .{ c.grid, c.group })
             else

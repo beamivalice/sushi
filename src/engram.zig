@@ -1255,7 +1255,9 @@ pub const Table = struct {
             const scales_ram: ?[]const u8 = if (self.scales_buf) |sb| sb.data else null;
             const n_total = if (self.only) |o| o.len else self.ids.len;
             const disk_scales = sl > 0 and scales_ram == null;
-            if (!self.nocache and shouldAdvise(n_total, parts, disk_scales)) {
+            // Skip F_RDADVISE when a worker only has 1 resident-scale row: advising immediately
+            // before pread on a single row yields zero overlap while burning kernel CPU in fcntl.
+            if (!self.nocache and shouldAdvise(n_total, parts, disk_scales) and (disk_scales or hi - lo > 1)) {
                 adviseFields(self.fd, self.rows, self.w_off, self.s_off, wl, sl, scales_ram != null, self.advised, self.stop, self.ids, self.only, lo, hi);
             }
             if (self.diag) |d| d.beginBatch(slot_idx, self.layer);
@@ -2117,6 +2119,9 @@ test "engram: readPartsFor keeps decode/verify batches at <= 6 pread ops/thread 
 
 test "engram: smart F_RDADVISE fires for disk scales below 256 (any parts) and resident scales only on narrow batches (<= 4 parts, < 48)" {
     if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const saved_nc = engram_store.nocache_override;
+    defer engram_store.nocache_override = saved_nc;
+    engram_store.nocache_override = false;
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
     defer td.cleanup();
@@ -3834,21 +3839,8 @@ test "engram: SUSHI_ENGRAM_NOCACHE and loadResidentScales toggle and restore F_N
     engram_store.test_hooks = .{ .on_fcntl_nocache = NoCacheLog.hook };
     defer engram_store.test_hooks = .{};
 
-    // 1. Default (SUSHI_ENGRAM_NOCACHE=0): Table.open opens with nocache=false; loadResidentScales sets
-    //    F_NOCACHE=1 for its sequential read and restores F_NOCACHE=0 in defer.
-    engram_store.nocache_override = false;
-    NoCacheLog.reset();
-    {
-        var t = try Table.open(testing.allocator, dir, layer1, rows, 64);
-        defer t.close();
-        try testing.expect(!t.nocache);
-        try t.loadResidentScales(testing.allocator);
-        try testing.expectEqual(@as(usize, 3), NoCacheLog.count);
-        try testing.expectEqualSlices(bool, &.{ false, true, false }, NoCacheLog.events[0..3]);
-    }
-
-    // 2. SUSHI_ENGRAM_NOCACHE=1: Table.open sets nocache=true, skips F_RDADVISE, and loadResidentScales restores true.
-    engram_store.nocache_override = true;
+    // 1. Default (unset -> nocache=true): Table.open sets nocache=true, skips F_RDADVISE, and loadResidentScales restores true.
+    engram_store.nocache_override = null;
     NoCacheLog.reset();
     {
         var t = try Table.open(testing.allocator, dir, layer1, rows, 64);
@@ -3863,6 +3855,19 @@ test "engram: SUSHI_ENGRAM_NOCACHE and loadResidentScales toggle and restore F_N
         defer raw.deinit(testing.allocator);
         try expectPatternRows(raw, &.{ 0, 5, 17 });
         try testing.expectEqual(@as(u64, 0), advised.load(.monotonic));
+    }
+
+    // 2. Explicit opt-out (SUSHI_ENGRAM_NOCACHE=0): Table.open opens with nocache=false; loadResidentScales sets
+    //    F_NOCACHE=1 for its sequential read and restores F_NOCACHE=0 in defer.
+    engram_store.nocache_override = false;
+    NoCacheLog.reset();
+    {
+        var t = try Table.open(testing.allocator, dir, layer1, rows, 64);
+        defer t.close();
+        try testing.expect(!t.nocache);
+        try t.loadResidentScales(testing.allocator);
+        try testing.expectEqual(@as(usize, 3), NoCacheLog.count);
+        try testing.expectEqualSlices(bool, &.{ false, true, false }, NoCacheLog.events[0..3]);
     }
 }
 

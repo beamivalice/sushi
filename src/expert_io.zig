@@ -678,11 +678,11 @@ pub const FillPool = struct {
                         const p: usize = @intCast(st.piece);
                         const stride: usize = @intCast(st.stride);
                         for (0..st.outer) |o| {
-                            @memcpy(s1.dst[o * p ..][0..p], src_base[o * stride ..][0..p]);
+                            io_util.fastCopy(s1.dst[o * p ..][0..p], src_base[o * stride ..][0..p]);
                         }
                         if (s1.tile) |tile| {
                             const bytes = 2 * @as(usize, tile.n);
-                            @memcpy(target[head + written ..][0..sl], s1.dst[0..sl]);
+                            io_util.fastCopy(target[head + written ..][0..sl], s1.dst[0..sl]);
                             layout.tileMajor(u8, s1.dst[0..sl], target[head + written ..][0..sl], tile.it, tile.ot, bytes);
                             reshuffled += sl;
                         }
@@ -698,7 +698,7 @@ pub const FillPool = struct {
                     written += sl;
                     continue;
                 };
-                @memcpy(s1.dst[0..take], target[head + written .. head + written + take]);
+                io_util.fastCopy(s1.dst[0..take], target[head + written .. head + written + take]);
                 written += sl;
             }
         }
