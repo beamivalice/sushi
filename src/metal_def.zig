@@ -43,7 +43,10 @@ pub fn applyKernel(s: mlx.mlx_stream, k: mlx.mlx_fast_metal_kernel, inputs: []co
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
     if (into) |dst| {
-        try mlx.check(mlx.kernelApplyInto(&ov, k, iv, cfg, s, dst) orelse return error.TensorUnsupported);
+        try mlx.check(mlx.kernelApplyInto(&ov, k, iv, cfg, s, dst) orelse {
+            mlx.engine.setRefusal("metal_def.applyKernel: an `into` destination the kernel refused");
+            return error.TensorUnsupported;
+        });
     } else if (mlx.streamIsGpu(s)) {
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, s));
     } else {
@@ -98,7 +101,10 @@ pub fn launchInPlace(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []co
 
 /// Launches `def` on `s` whose last output is the engine's counter page (`mlx.kernelApplyCounted`, engine stream only).
 pub fn launchCounted(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []const OutSpec, grid: Grid, tg: Grid, ints: []const Tmpl, dts: []const TDtype, result: []A) !void {
-    if (!mlx.engine.isStream(s)) return error.TensorUnsupported;
+    if (!mlx.engine.isStream(s)) {
+        mlx.engine.setRefusal("metal_def.launchCounted: a counted launch on a stream that is not the engine's");
+        return error.TensorUnsupported;
+    }
     const k = try kernelNew(&def.built, def.name, def.ins, def.outs, def.source, def.header);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -111,7 +117,10 @@ pub fn launchCounted(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []co
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.kernelApplyCounted(&ov, k, iv, cfg, s) orelse return error.TensorUnsupported);
+    try mlx.check(mlx.kernelApplyCounted(&ov, k, iv, cfg, s) orelse {
+        mlx.engine.setRefusal("metal_def.launchCounted: the counted kernel refused its counter page");
+        return error.TensorUnsupported;
+    });
     for (result, 0..) |*o, i| {
         var made = mlx.mlx_array_new();
         mlx.check(mlx.mlx_vector_array_get(&made, ov, i)) catch |e| {

@@ -358,7 +358,10 @@ pub fn appendAffineInPlace(
 ) !void {
     const scope = mlx.engine.enter(s);
     defer scope.end();
-    if (!appendAffineApplies(s, new_k, new_v, group_size, bits)) return error.TensorUnsupported;
+    if (!appendAffineApplies(s, new_k, new_v, group_size, bits)) {
+        mlx.engine.setRefusal("kv_quant.appendAffineInPlace: an append whose keys and values do not fit the affine kernel");
+        return error.TensorUnsupported;
+    }
     const dt = mlx.mlx_array_dtype(new_k);
     const ks = mlx.getShape(new_k);
     const vs = mlx.getShape(new_v);
@@ -371,7 +374,10 @@ pub fn appendAffineInPlace(
     const exp_last = [6]c_int{ packedWords(ks[3], bits), k_groups, k_groups, packedWords(vs[3], bits), v_groups, v_groups };
     const exp_dt = [6]mlx.mlx_dtype{ .uint32, dt, dt, .uint32, dt, dt };
     for (dsts, 0..) |d, i| {
-        if (!mlx.engine.isOurs(d)) return error.TensorUnsupported;
+        if (!mlx.engine.isOurs(d)) {
+            mlx.engine.setRefusal("kv_quant.appendAffineInPlace: an affine destination that is not an engine tensor");
+            return error.TensorUnsupported;
+        }
         if (mlx.mlx_array_ndim(d) != 4) return error.TensorShape;
         if (mlx.mlx_array_dtype(d) != exp_dt[i]) return error.TensorDtype;
         const sh = mlx.getShape(d);
@@ -411,7 +417,10 @@ pub fn appendAffineInPlace(
     const ins = [_]mlx.mlx_array{ new_k, new_v, meta };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
-    try mlx.check(mlx.kernelApplyInPlace(try getAppendAffineKernel(), iv, cfg, s, dsts) orelse return error.TensorUnsupported);
+    try mlx.check(mlx.kernelApplyInPlace(try getAppendAffineKernel(), iv, cfg, s, dsts) orelse {
+        mlx.engine.setRefusal("kv_quant.appendAffineInPlace: the affine append kernel refused its destinations");
+        return error.TensorUnsupported;
+    });
 }
 
 // ── Tests ──

@@ -464,7 +464,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
             return all[at];
         }
 
-        fn prefillUnitSettledWith(
+        pub fn prefillUnitSettledWith(
             sch: *Scheduler,
             slot: *Slot,
             model_share: ?*sched_policy.ModelDecodeShare,
@@ -472,6 +472,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
         ) PrefillOutcome {
             const step = prefillUnitWithHosted(sch, slot, model_share, hosted_ns_out) catch |err| {
                 if (err == error.Cancelled) {
+                    _ = mlx.settledErrorName(err);
                     log.info("[scheduler] prefill aborted: client disconnected req={d}\n", .{slot.request_id});
                     const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
                     defer turn.end();
@@ -483,6 +484,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                     return .done;
                 };
                 if (err == error.QsaHistoryGap and !sp.qsa_gap_retried) {
+                    _ = mlx.settledErrorName(err);
                     const sv = Deps.slotPrefillView(slot);
                     sp.retryQsaHistoryGap(&sv, Deps.prefill_hooks);
                     return .more;
@@ -742,7 +744,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 if (s.legacy_gen) |*g| g.enterEpoch(sch.work_epoch);
                 if (s.legacy_gen) |*g| g.spec_cost_solo = false;
             }
-            Deps.runSideTick(sch, active, own) catch |e| return mlx.settledError(e);
+            try Deps.runSideTick(sch, active, own);
         }
 
         pub fn runHostedNarrowTickWith(
@@ -799,10 +801,10 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
         /// error, and a latch a step it handled left fails the prefill here, not another request's tick. A unit that fails
         /// leaves the prefill as it was before its first unit.
         pub fn prefillUnit(sch: *Scheduler, slot: *Slot) !PrefillStep {
-            return prefillUnitWithHosted(sch, slot, null, null);
+            return prefillUnitWithHosted(sch, slot, null, null) catch |e| return mlx.settledError(e);
         }
 
-        fn prefillUnitWithHosted(
+        pub fn prefillUnitWithHosted(
             sch: *Scheduler,
             slot: *Slot,
             model_share_opt: ?*sched_policy.ModelDecodeShare,
@@ -841,7 +843,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 // No `errdefer`: the error leaves this block as a value, which runs none.
                 if (result) |_| {} else |_| sp.reset(&sv, Deps.prefill_hooks);
                 break :blk result;
-            } catch |e| return mlx.settledError(e);
+            } catch |e| return e;
             mlx.checkLatch() catch |e| {
                 const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
                 defer turn.end();
@@ -881,7 +883,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                         Deps.ranOther(sch);
                         Deps.cullDecoding(sch);
                     }
-                    break :blk try prefillUnitWithHosted(sch, slot, &model_share, &hosted_ns);
+                    break :blk prefillUnitWithHosted(sch, slot, &model_share, &hosted_ns) catch |e| return mlx.settledError(e);
                 };
                 if (step == .done) return;
                 share.prefillRan(sw.read() -| hosted_ns);

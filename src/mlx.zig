@@ -2389,17 +2389,29 @@ fn consumeLatch() !void {
     return error.MlxFailure;
 }
 
+/// A caught failure settled for its report: the error it is reported as, and the restriction behind it when one was
+/// recorded (the latched MLX message, else the engine's refusal reason).
+pub const SettledDetail = struct { err: anyerror, detail: ?[]const u8 = null };
+
+/// `settledError` with the restriction behind the failure: consumes the latch and drains the engine's refusal reason,
+/// so `core.refused_why` never goes stale across ticks. `detail` is the latched message when there is one, else the
+/// drained refusal reason.
+pub fn settledErrorDetail(err: anyerror, buf: []u8) SettledDetail {
+    const msg = takeError(buf);
+    const refusal = engine.takeRefusal();
+    // The engine's pool refused the buffer: the same refusal its latched message names.
+    if (err == error.PoolOverBudget) return .{ .err = error.TransientCapExceeded, .detail = msg orelse refusal };
+    const m = msg orelse return .{ .err = err, .detail = refusal };
+    if (mlxErrorIsTransientCap(m)) return .{ .err = error.TransientCapExceeded, .detail = m };
+    return .{ .err = if (mlxErrorIsMemory(m)) error.OutOfMemory else err, .detail = m };
+}
+
 /// The error a caught failure is reported as, its latch settled whatever the error: on the inference thread a latch
 /// pending at a failure is that failure's cause (`check`'s `MlxError`, an engine maker's `HostArrayRefused`), and left
 /// set it fails the next request's first checkpoint. A refusal or a Metal out-of-memory behind it is that failure.
 pub fn settledError(err: anyerror) anyerror {
     var buf: [512]u8 = undefined;
-    const msg = takeError(&buf);
-    // The engine's pool refused the buffer: the same refusal its latched message names.
-    if (err == error.PoolOverBudget) return error.TransientCapExceeded;
-    const m = msg orelse return err;
-    if (mlxErrorIsTransientCap(m)) return error.TransientCapExceeded;
-    return if (mlxErrorIsMemory(m)) error.OutOfMemory else err;
+    return settledErrorDetail(err, &buf).err;
 }
 
 pub fn settledErrorName(err: anyerror) []const u8 {
@@ -2624,6 +2636,44 @@ test "settledErrorName takes the latch whatever the error, and names a refusal b
     try t.expect(!errorPending());
     try t.expectEqualStrings("TransientCapExceeded", settledErrorName(error.PoolOverBudget));
     try checkError();
+}
+
+test "settledErrorDetail surfaces a refusal reason, drains it, and keeps the latch's mapping" {
+    const t = std.testing;
+    resetFaultChunkForTest();
+    defer resetFaultChunkForTest();
+    // A failing expectation must not leave a refusal behind for the next test.
+    defer _ = engine.takeRefusal();
+    var buf: [512]u8 = undefined;
+
+    // A bare TensorUnsupported with an engine refusal behind it names the site and its reason.
+    engine.setRefusal("kv_quant.appendAffineInPlace: an append whose keys and values do not fit the affine kernel");
+    const d = settledErrorDetail(error.TensorUnsupported, &buf);
+    try t.expectEqual(error.TensorUnsupported, d.err);
+    try t.expectEqualStrings("kv_quant.appendAffineInPlace: an append whose keys and values do not fit the affine kernel", d.detail.?);
+    // Consumed: a second failure sees no stale reason.
+    const again = settledErrorDetail(error.TensorUnsupported, &buf);
+    try t.expectEqual(error.TensorUnsupported, again.err);
+    try t.expect(again.detail == null);
+
+    // The latch's mapping is preserved, and its message is the detail.
+    latchErrorForTest(transient_cap_tag ++ " Allocating 4096 bytes needs 8192 bytes of transient memory; the limit is 4096.");
+    const cap = settledErrorDetail(error.MlxError, &buf);
+    try t.expectEqual(error.TransientCapExceeded, cap.err);
+    try t.expect(cap.detail != null);
+    try t.expect(!errorPending());
+
+    latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory). at transforms.cpp:73");
+    const oom = settledErrorDetail(error.MlxError, &buf);
+    try t.expectEqual(error.OutOfMemory, oom.err);
+    try t.expect(!errorPending());
+
+    // A pool over-budget is the transient cap, and the drained reason is its detail.
+    engine.setRefusal("pool: a buffer past the budget");
+    const pool = settledErrorDetail(error.PoolOverBudget, &buf);
+    try t.expectEqual(error.TransientCapExceeded, pool.err);
+    try t.expectEqualStrings("pool: a buffer past the budget", pool.detail.?);
+    try t.expect(!errorPending());
 }
 
 test "a transient-cap refusal is its own failure, at every checkpoint, and is consumed once" {

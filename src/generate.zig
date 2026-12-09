@@ -1620,7 +1620,10 @@ pub const Generator = struct {
     /// leave the generator in the shim-seeded state a regular `next()` reads.
     /// The caller routes every later tick through the regular path.
     pub fn commitForcedTokens(self: *Generator, allocator: std.mem.Allocator, forced: []const u32) !ForcedCommit {
-        if (mlx.engine.isSuspended()) return error.TensorUnsupported;
+        if (mlx.engine.isSuspended()) {
+            mlx.engine.setRefusal("generate.commitForcedTokens: forced tokens committed while an execution is suspended");
+            return error.TensorUnsupported;
+        }
         std.debug.assert(forced.len > 0);
         var emitted = std.ArrayList(u32).empty;
         errdefer emitted.deinit(allocator);

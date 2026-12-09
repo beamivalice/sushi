@@ -94,9 +94,22 @@ pub fn DecodeTickFor(comptime Deps: type) type {
         }
 
         pub fn failTick(active: []const *Slot, err: anyerror, tag: []const u8) void {
-            const name = mlx.settledErrorName(err);
-            log.err("{s} decode tick failed: {s}\n", .{ tag, name });
+            var detail_buf: [512]u8 = undefined;
+            const settled = mlx.settledErrorDetail(err, &detail_buf);
+            const name = @errorName(settled.err);
+            const req_id: u64 = if (active.len == 0) 0 else active[0].request_id;
+            if (settled.detail) |detail| {
+                if (active.len == 1) {
+                    log.err("{s} decode tick failed: {s} ({s}) [req={d}, arena={s}, suspended={}]\n", .{ tag, name, detail, req_id, mlx.engine.sessionModeName(), mlx.engine.isSuspended() });
+                } else {
+                    log.err("{s} decode tick failed: {s} ({s}) [reqs={d}, first={d}, arena={s}, suspended={}]\n", .{ tag, name, detail, active.len, req_id, mlx.engine.sessionModeName(), mlx.engine.isSuspended() });
+                }
+            } else {
+                log.err("{s} decode tick failed: {s}\n", .{ tag, name });
+            }
             for (active) |s| s.markError(name);
+            // An execution a failed tick left open would refuse the next tick: unwind it before the next request runs.
+            if (mlx.engine.recoverTickState()) |recovered| log.warn("[engine] recovered {s} after failed decode tick\n", .{recovered});
         }
 
         pub fn slotOnEngine(s: *Slot) bool {
@@ -132,7 +145,7 @@ pub fn DecodeTickFor(comptime Deps: type) type {
 
             // A planner's round, a head detached and a group's forward are their model's work: each side's slots are a tick
             // of their own, in that side's turn. No latch outlives the tick, whatever its exit.
-            arch_handle.perSide(*Slot, active, slotOnEngine, sch, runSideTick) catch |e| return mlx.settledError(e);
+            try arch_handle.perSide(*Slot, active, slotOnEngine, sch, runSideTick);
             try mlx.checkLatch();
         }
 

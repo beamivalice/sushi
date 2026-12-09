@@ -65,6 +65,8 @@ pub fn freeTokens(tokens: *[token_slots]?Arr) void {
 /// or opens a pool `widePhase` when `mix.rows` exceeds the planned verify width.
 pub fn begin(st: *State, host: *const ArenaHost, s: mlx.mlx_stream, mix: Mix) !bool {
     if (!st.planned) return false;
+    // An arena execution is already open: a sample cannot remake its token ring in arena scratch.
+    if (plan.session.mode != .off) return false;
     try remakeTokens(st, s);
     if (mix.rows > @max(st.rows_max, 1)) {
         st.wide = core.widePhase();
@@ -109,6 +111,8 @@ pub fn token(st: *State, s: mlx.mlx_stream, lazy: Arr) !Arr {
 /// Writes a forced token `id` in place into a sole token ring slot without touching the closed pool.
 pub fn forced(st: *State, s: mlx.mlx_stream, id: u32) !?Arr {
     if (!st.planned) return null;
+    // A fixed token ring slot cannot be remade inside an open arena execution: the caller's `tokenArray(id)` serves.
+    if (plan.session.mode != .off and needsRemake(st)) return null;
     try remakeTokens(st, s);
     const turn = try freeToken(st);
     const host = std.mem.bytesAsSlice(u32, try mlx.engine.hostWritable(st.tokens[turn].?));
@@ -169,12 +173,16 @@ fn fillTokens(st: *State, s: mlx.mlx_stream) !void {
 }
 
 fn remakeTokens(st: *State, s: mlx.mlx_stream) !void {
-    for (st.tokens) |b| if (b == null) {
-        const wide = core.widePhase();
-        defer wide.end();
-        try fillTokens(st, s);
-        return;
-    };
+    if (!needsRemake(st)) return;
+    const wide = core.widePhase();
+    defer wide.end();
+    try fillTokens(st, s);
+}
+
+/// Whether any token ring slot is missing, so `remakeTokens` would allocate fixed ring blocks.
+fn needsRemake(st: *const State) bool {
+    for (st.tokens) |b| if (b == null) return true;
+    return false;
 }
 
 // ── Probes & Dry Envelope Recording ──

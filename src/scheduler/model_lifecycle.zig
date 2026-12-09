@@ -552,7 +552,42 @@ pub fn ModelLifecycleFor(comptime Deps: type) type {
                     const held = entry.refcount.load(.acquire);
                     self.registry.unmarkEvictingLocked(entry);
                     self.registry.mutex.unlock(self.io);
-                    log.warn("[registry] unload of {s} refused: {d} request(s) still hold it after {d} ms\n", .{ entry.id, held, Scheduler.unload_drain_ms });
+                    // Never nest `queue_mu` inside `registry.mutex`: count the slots that name this model after unlocking,
+                    // so a leaked refcount is told apart from live work.
+                    var pending: u32 = 0;
+                    var prefilling: u32 = 0;
+                    var decoding: u32 = 0;
+                    var ids: [4]u64 = @splat(0);
+                    var ids_n: usize = 0;
+                    {
+                        self.queue_mu.lockUncancelable(self.io);
+                        defer self.queue_mu.unlock(self.io);
+                        for (self.pending.items) |slot| {
+                            if (slot.model != entry) continue;
+                            pending += 1;
+                            if (ids_n < ids.len) {
+                                ids[ids_n] = slot.request_id;
+                                ids_n += 1;
+                            }
+                        }
+                        for (self.prefilling.items) |slot| {
+                            if (slot.model != entry) continue;
+                            prefilling += 1;
+                            if (ids_n < ids.len) {
+                                ids[ids_n] = slot.request_id;
+                                ids_n += 1;
+                            }
+                        }
+                        for (self.decoding.items) |slot| {
+                            if (slot.model != entry) continue;
+                            decoding += 1;
+                            if (ids_n < ids.len) {
+                                ids[ids_n] = slot.request_id;
+                                ids_n += 1;
+                            }
+                        }
+                    }
+                    log.warn("[registry] unload of {s} refused: {d} request(s) still hold it after {d} ms (pending={d}, prefilling={d}, decoding={d}, reqs={any})\n", .{ entry.id, held, Scheduler.unload_drain_ms, pending, prefilling, decoding, ids[0..ids_n] });
                     return error.ModelBusy;
                 }
                 self.registry.mutex.unlock(self.io);
