@@ -60,6 +60,59 @@ pub fn refusing(why: []const u8, e: Error) Error {
     return e;
 }
 
+/// The restriction behind the last refusal, read and cleared: a failure that reports it names it once, so a stale
+/// reason can never be read as the next, unrelated failure's.
+pub fn takeRefusal() ?[]const u8 {
+    const why = refused_why;
+    refused_why = null;
+    return why;
+}
+
+/// Records the restriction behind a refusal a caller outside `src/tensor/` is about to return, so the failure that
+/// reports it names the site and its reason.
+pub fn setRefusal(why: []const u8) void {
+    refused_why = why;
+}
+
+/// The session's mode for a log line: `"off"`, `"record"`, `"narrow"` or `"wide"`.
+pub fn sessionModeName() []const u8 {
+    return switch (plan.session.mode) {
+        .off => "off",
+        .real, .dry => "record",
+        .narrow => "narrow",
+        .wide => "wide",
+    };
+}
+
+/// A failed decode tick may have left an execution open (a narrow or wide region, a recording, or an armed `into`)
+/// when its error unwound past the end: abort it here, so the refusal cannot cascade onto the next tick. A suspended
+/// outer execution is never touched. Returns a short label for the log line, or null when nothing leaked.
+pub fn recoverTickState() ?[]const u8 {
+    if (arena_mgr.isSuspended()) return null;
+    var label: ?[]const u8 = null;
+    switch (plan.session.mode) {
+        .off => {},
+        .narrow, .wide => {
+            const wide = plan.session.mode == .wide;
+            label = if (wide) "leaked wide execution" else "leaked narrow execution";
+            if (state) |*s| _ = arena_mgr.abortRegion(wide, &s.sched, execEnv(s), &arena_check.inner, arena_check.byte, &arena_check.hits);
+            plan.session = .{};
+            into_next = null;
+            into_taken = null;
+        },
+        .real, .dry => {
+            label = "leaked recording";
+            endRecording() catch {};
+        },
+    }
+    if (into_next != null or into_taken != null) {
+        if (label == null) label = "leaked armed into";
+        into_next = null;
+        into_taken = null;
+    }
+    return label;
+}
+
 fn refusal() storage.Refusal {
     return .{ .why = &refused_why };
 }
@@ -750,7 +803,7 @@ pub fn beginRecording(how: How, recorder: *plan.Recorder) Error!void {
 /// The recording's end.
 pub fn endRecording() Error!void {
     if (dryOn()) {
-        state.?.sched.clearHazards();
+        if (state) |*s| s.sched.clearHazards();
         dry_rec.clear();
     }
     plan.session = .{};
@@ -1509,5 +1562,9 @@ pub const test_hooks = if (builtin.is_test) struct {
 
     pub fn arenaCheckInnerPtr() *arena_mod.GuardCheck {
         return &arena_check.inner;
+    }
+
+    pub fn intoTakenPtr() *?*const Store {
+        return &into_taken;
     }
 } else struct {};

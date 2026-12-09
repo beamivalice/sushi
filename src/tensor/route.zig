@@ -42,6 +42,15 @@ pub fn enable() void {
 pub const counter_page_words = core.counter_page_words;
 pub const counter_words = core.counter_words;
 
+/// The restriction behind the last refusal, read and cleared; the failure that reports it names it once.
+pub const takeRefusal = core.takeRefusal;
+/// Records the restriction behind a refusal a caller outside `src/tensor/` is about to return.
+pub const setRefusal = core.setRefusal;
+/// Aborts an execution a failed tick left open; a short label when one leaked, null when clean or suspended.
+pub const recoverTickState = core.recoverTickState;
+/// The session's mode for a log line: `"off"`, `"record"`, `"narrow"` or `"wide"`.
+pub const sessionModeName = core.sessionModeName;
+
 /// On while a forward of ours runs: the makers that take no stream and no array (a host array, a vector, a kernel
 /// config) make engine objects.
 pub var active: bool = false;

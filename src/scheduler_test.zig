@@ -31,6 +31,10 @@ const slot_outcome = @import("slot_outcome.zig");
 const streaming_budget = @import("streaming_budget.zig");
 const vision_queue = @import("vision_queue.zig");
 const scheduler = @import("scheduler.zig");
+const engine_core = @import("tensor/core.zig");
+const plan_api = @import("tensor/plan/plan_api.zig");
+const arena_host = @import("tensor/plan/arena_host.zig");
+const sample_arena = @import("tensor/plan/sample_arena.zig");
 
 const KVCache = trunk.KVCache;
 const SSMCacheEntry = trunk.SSMCacheEntry;
@@ -6163,4 +6167,211 @@ test "ensureLoaded Stage-1 gate stamps --memory-budget-gb before billing Engram 
         th2.join();
         try testing.expectError(error.NotEnoughMemory, res2);
     }
+}
+
+test "recoverTickState unwinds a leaked armed into, into_taken, and recording, leaving clean or suspended state alone" {
+    const t = testing;
+    const prev_session = plan_api.session;
+    defer plan_api.session = prev_session;
+    plan_api.session = .{};
+    const mgr = engine_core.test_hooks.arenaMgrPtr();
+    mgr.resetSuspendedForTest();
+    // LIFO: unsuspends first, then clears any leaked into_next / into_taken / session even on assertion failure.
+    defer _ = engine_core.recoverTickState();
+    defer mgr.resetSuspendedForTest();
+
+    try t.expect(engine_core.recoverTickState() == null);
+
+    var dst: engine_core.Tensor = undefined;
+    _ = try engine_core.into(&dst);
+    try t.expectEqualStrings("leaked armed into", engine_core.recoverTickState().?);
+    try t.expect(engine_core.recoverTickState() == null);
+
+    // Leaked `into_taken` (freshOut consumed `into_next`, then failed before `Into.end()`).
+    var fake_store: engine_core.Store = undefined;
+    engine_core.test_hooks.intoTakenPtr().* = &fake_store;
+    try t.expectEqualStrings("leaked armed into", engine_core.recoverTickState().?);
+    try t.expect(engine_core.test_hooks.intoTakenPtr().* == null);
+    try t.expect(engine_core.recoverTickState() == null);
+
+    // Leaked `.real` / `.dry` recording calls `endRecording` with `"leaked recording"` and clears `into_taken`.
+    plan_api.session = .{ .mode = .real };
+    engine_core.test_hooks.intoTakenPtr().* = &fake_store;
+    try t.expectEqualStrings("leaked recording", engine_core.recoverTickState().?);
+    try t.expectEqual(plan_api.Mode.off, plan_api.session.mode);
+    try t.expect(engine_core.test_hooks.intoTakenPtr().* == null);
+
+    plan_api.session = .{ .mode = .dry };
+    try t.expectEqualStrings("leaked recording", engine_core.recoverTickState().?);
+    try t.expectEqual(plan_api.Mode.off, plan_api.session.mode);
+
+    // A suspended outer execution is never touched.
+    _ = try engine_core.into(&dst);
+    mgr.suspended_depth = 1;
+    try t.expect(engine_core.recoverTickState() == null);
+    mgr.resetSuspendedForTest();
+    try t.expectEqualStrings("leaked armed into", engine_core.recoverTickState().?);
+}
+
+test "prefillUnitWithHosted preserves refused_why for failPrefill and prefillUnitSettledWith drains on cancel" {
+    const t = testing;
+    const allocator = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/prefill_refusal.log", .{dir});
+
+    const saved_level = log.getLevel();
+    log.setLevel(.info);
+    defer log.setLevel(saved_level);
+    try log.openFile(path, 0);
+    defer log.closeFile();
+
+    var reg = try ModelRegistry.init(allocator, t.io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "m", 10);
+    var sch = coldLoadTestScheduler(reg);
+    defer sch.decoding.deinit(allocator);
+    defer sch.pending.deinit(allocator);
+    defer sch.prefilling.deinit(allocator);
+    defer sch.admin.deinit(allocator);
+
+    const refusal_msg = "kv_quant.appendAffineInPlace: test prefill refusal detail";
+    defer _ = mlx.engine.takeRefusal();
+
+    // 1. prefillUnitWithHosted returns the raw error without double-settling, so failPrefill logs `refused_why`.
+    var slot = Slot.initForTest(t.io, allocator, entry);
+    defer if (slot.error_code) |ec| if (ec.ptr != slot_mod.static_error_name.ptr) allocator.free(ec);
+    slot.request_id = 712;
+    slot.cancelled.store(true, .release);
+
+    mlx.engine.setRefusal(refusal_msg);
+    const err = if (sched_hooks.prefillUnitWithHosted(&sch, &slot, null, null)) |_|
+        return error.TestUnexpectedResult
+    else |e| e;
+    try t.expectEqual(error.Cancelled, err);
+    failPrefill(&slot, err);
+    try t.expect(mlx.engine.takeRefusal() == null);
+    log.closeFile();
+
+    const text = try tmp.dir.readFileAlloc(t.io, "prefill_refusal.log", allocator, .limited(4096));
+    defer allocator.free(text);
+    errdefer std.debug.print("prefill_refusal log: {s}\n", .{text});
+    try t.expect(std.mem.indexOf(u8, text, refusal_msg) != null);
+    try t.expect(std.mem.indexOf(u8, text, "req=712") != null);
+
+    // 2. prefillUnitSettledWith drains any stale refusal on the `.Cancelled` branch before returning.
+    var slot2 = Slot.initForTest(t.io, allocator, entry);
+    slot2.request_id = 713;
+    slot2.cancelled.store(true, .release);
+    mlx.engine.setRefusal("stale cancel refusal");
+    const outcome = sched_hooks.prefillUnitSettledWith(&sch, &slot2, null, null);
+    try t.expect(outcome == .cancelled);
+    try t.expect(mlx.engine.takeRefusal() == null);
+}
+
+test "sessionModeName names each session mode for a log line" {
+    const t = testing;
+    const prev_session = plan_api.session;
+    defer plan_api.session = prev_session;
+    plan_api.session = .{ .mode = .off };
+    try t.expectEqualStrings("off", engine_core.sessionModeName());
+    plan_api.session = .{ .mode = .real };
+    try t.expectEqualStrings("record", engine_core.sessionModeName());
+    plan_api.session = .{ .mode = .dry };
+    try t.expectEqualStrings("record", engine_core.sessionModeName());
+    plan_api.session = .{ .mode = .narrow };
+    try t.expectEqualStrings("narrow", engine_core.sessionModeName());
+    plan_api.session = .{ .mode = .wide };
+    try t.expectEqualStrings("wide", engine_core.sessionModeName());
+}
+
+test "sample_arena.begin refuses to open inside an open arena execution" {
+    const t = testing;
+    var st: sample_arena.State = .{ .planned = true };
+    defer st.deinit();
+    var host: arena_host.ArenaHost = undefined;
+    const prev_session = plan_api.session;
+    defer plan_api.session = prev_session;
+
+    plan_api.session = .{ .mode = .narrow };
+    try t.expect(!(try sample_arena.begin(&st, &host, undefined, .{ .entry = .step })));
+    plan_api.session = .{ .mode = .wide };
+    try t.expect(!(try sample_arena.begin(&st, &host, undefined, .{ .entry = .step })));
+    // Not planned: no execution either way.
+    st.planned = false;
+    plan_api.session = .{};
+    try t.expect(!(try sample_arena.begin(&st, &host, undefined, .{ .entry = .step })));
+}
+
+/// The inference thread's answer to the next posted unload: it completes the request as the real handler does.
+const FinishNextUnload = struct {
+    sch: *Scheduler,
+    stop: std.atomic.Value(bool) = .init(false),
+    fn run(self: *@This()) void {
+        const s = self.sch;
+        s.queue_mu.lockUncancelable(s.io);
+        while (s.admin.items.items.len == 0 and !self.stop.load(.acquire)) s.queue_cond.waitUncancelable(s.io, &s.queue_mu);
+        if (s.admin.items.items.len == 0) return s.queue_mu.unlock(s.io);
+        const req = s.admin.items.orderedRemove(0).unload_model;
+        s.queue_mu.unlock(s.io);
+        req.done_mu.lockUncancelable(s.io);
+        req.done = true;
+        req.done_cond.broadcast(s.io);
+        req.done_mu.unlock(s.io);
+    }
+    fn end(self: *@This()) void {
+        self.stop.store(true, .release);
+        self.sch.queue_mu.lockUncancelable(self.sch.io);
+        self.sch.queue_cond.broadcast(self.sch.io);
+        self.sch.queue_mu.unlock(self.sch.io);
+    }
+};
+
+test "a failed decode tick drains its refusal and leaves the model unloadable once the slot releases it" {
+    const allocator = testing.allocator;
+    var reg = try ModelRegistry.init(allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "m", 10);
+    reg.mutex.lockUncancelable(testing.io);
+    reg.markReadyLocked(entry, 10);
+    reg.mutex.unlock(testing.io);
+    var sch = coldLoadTestScheduler(reg);
+    defer sch.decoding.deinit(allocator);
+    defer sch.pending.deinit(allocator);
+    defer sch.prefilling.deinit(allocator);
+    defer sch.admin.deinit(allocator);
+
+    var slot = Slot.initForTest(testing.io, allocator, entry);
+    defer if (slot.error_code) |e| allocator.free(e);
+    slot.request_id = 1631;
+    slot.state = .decoding;
+
+    mlx.engine.setRefusal("kv_quant.appendAffineInPlace: an append whose keys and values do not fit the affine kernel");
+    failTick(&.{&slot}, error.TensorUnsupported, "[test]");
+    try testing.expectEqualStrings("TensorUnsupported", slot.error_code.?);
+    // The failure drained the refusal: no stale reason reaches the next request.
+    try testing.expect(mlx.engine.takeRefusal() == null);
+
+    // The connection completes the slot and releases the model: the refcount drains at once, no 30 s wait.
+    entry.refcount.store(1, .release);
+    sch.release(entry);
+    try testing.expectEqual(@as(u32, 0), entry.refcount.load(.acquire));
+
+    const drain_was = Scheduler.unload_drain_ms;
+    Scheduler.unload_drain_ms = 0;
+    defer Scheduler.unload_drain_ms = drain_was;
+    var finish = FinishNextUnload{ .sch = &sch };
+    const th = try std.Thread.spawn(.{}, FinishNextUnload.run, .{&finish});
+    sch.unloadModel("m") catch |e| {
+        finish.end();
+        th.join();
+        return e;
+    };
+    th.join();
+    reg.mutex.lockUncancelable(testing.io);
+    if (entry.state == .evicting) reg.unmarkEvictingLocked(entry);
+    reg.mutex.unlock(testing.io);
 }

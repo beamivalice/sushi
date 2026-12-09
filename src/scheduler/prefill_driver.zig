@@ -493,11 +493,19 @@ pub fn publishRestoredPrefill(
 /// Fails a slot whose prefill erred: latches settled error name, closes `SlotPrefill`, releases
 /// native/ledger state once, and transitions `exec_phase` to `.terminated`.
 pub fn failPrefill(slot: *const PrefillSlot, err: anyerror, hooks: *const prefix_ops.PrefixHooks) void {
-    const name = mlx.settledErrorName(err);
-    log.err("[scheduler] prefill failed for slot: {s} req={d}\n", .{ name, slot.request_id });
+    var detail_buf: [512]u8 = undefined;
+    const settled = mlx.settledErrorDetail(err, &detail_buf);
+    const name = @errorName(settled.err);
+    if (settled.detail) |detail| {
+        log.err("[scheduler] prefill failed for slot: {s} ({s}) req={d} arena={s}\n", .{ name, detail, slot.request_id, mlx.engine.sessionModeName() });
+    } else {
+        log.err("[scheduler] prefill failed for slot: {s} req={d}\n", .{ name, slot.request_id });
+    }
     slot.markError(name);
     const pv = slot.prefixSlot();
     slot_exit.finalizeSlotWithoutCommitOnce(&pv, "slot release", hooks);
+    // An execution a failed prefill left open would refuse the next unit: unwind it before it runs.
+    if (mlx.engine.recoverTickState()) |recovered| log.warn("[engine] recovered {s} after failed prefill\n", .{recovered});
 }
 
 /// Chunk width cap while another stream is decoding (0 = keep prefill's own width).

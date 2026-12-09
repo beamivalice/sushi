@@ -2223,7 +2223,10 @@ fn applyOutsAs(s: mlx.mlx_stream, kernel: mlx.mlx_fast_metal_kernel, inputs: []c
     const io = std.Io.Threaded.global_single_threaded.io();
     var sw = if (host_on) io_util.Stopwatch.init(io) else undefined;
     if (into) |dst| {
-        try mlx.check(mlx.kernelApplyInto(&outputs_vec, kernel, inputs_vec, cfg, s, dst) orelse return error.TensorUnsupported);
+        try mlx.check(mlx.kernelApplyInto(&outputs_vec, kernel, inputs_vec, cfg, s, dst) orelse {
+            mlx.engine.setRefusal("expert_exl3_kernels.applyOutsAs: an `into` destination the fused kernel refused");
+            return error.TensorUnsupported;
+        });
     } else {
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg, s));
     }
