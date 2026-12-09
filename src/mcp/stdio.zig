@@ -367,6 +367,10 @@ pub const ServerCtx = struct {
         defer self.sessions_mu.unlock(self.io);
 
         var sess = self.findSessionLocked(session_id);
+        // Never partially commit a turn: if the whole turn (delta messages + assistant reply) does not
+        // fit, refuse up front instead of silently dropping the tail at MAX_SESSION_MESSAGES.
+        const needed = added_messages.len + 1;
+        if (needed > MAX_SESSION_MESSAGES) return error.SessionFull;
         if (sess == null) {
             if (self.sessions.items.len >= MAX_SESSIONS) {
                 self.sessions.items[0].deinit(a);
@@ -378,15 +382,15 @@ pub const ServerCtx = struct {
             sess = &self.sessions.items[self.sessions.items.len - 1];
         }
         const s = sess.?;
+        if (s.messages.items.len + needed > MAX_SESSION_MESSAGES) return error.SessionFull;
         for (added_messages) |m| {
-            if (s.messages.items.len >= MAX_SESSION_MESSAGES) break;
             const rc = try a.dupe(u8, m.role);
             errdefer a.free(rc);
             const cc = try a.dupe(u8, m.content);
             errdefer a.free(cc);
             try s.messages.append(a, .{ .role = rc, .content = cc });
         }
-        if (s.messages.items.len < MAX_SESSION_MESSAGES) {
+        {
             const rc = try a.dupe(u8, "assistant");
             errdefer a.free(rc);
             const cc = try a.dupe(u8, assistant_reply);
@@ -791,9 +795,15 @@ fn readConfinedFilesBlock(
         };
         defer allocator.free(real_path);
 
-        var f = std.Io.Dir.openFileAbsolute(io, real_path, .{}) catch |err| {
-            try err_buf.print(allocator, "Cannot open file '{s}': {s}", .{ user_path, @errorName(err) });
-            return error.InvalidFiles;
+        var f = native_worker.openRegularFile(io, real_path) catch |err| switch (err) {
+            error.NotRegularFile => {
+                try err_buf.print(allocator, "File '{s}' refused: not a regular file", .{user_path});
+                return error.InvalidFiles;
+            },
+            else => {
+                try err_buf.print(allocator, "Cannot open file '{s}': {s}", .{ user_path, @errorName(err) });
+                return error.InvalidFiles;
+            },
         };
         defer f.close(io);
 
@@ -1082,8 +1092,15 @@ fn handleChat(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMa
     const resp_model: []const u8 = if (root_obj.get("model")) |mv| (if (mv == .string) mv.string else "") else "";
 
     var total_session_msgs: ?usize = null;
+    var session_full = false;
     if (session_id_opt) |sid| {
-        total_session_msgs = ctx.commitSessionTurn(sid, turn_msgs.items, content_str) catch null;
+        total_session_msgs = ctx.commitSessionTurn(sid, turn_msgs.items, content_str) catch |err| switch (err) {
+            error.SessionFull => blk: {
+                session_full = true;
+                break :blk null;
+            },
+            else => null,
+        };
     }
 
     var out: std.ArrayList(u8) = .empty;
@@ -1108,6 +1125,7 @@ fn handleChat(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMa
         if (total_session_msgs) |n| {
             out.print(a, ",\"message_count\":{d}", .{n}) catch return;
         }
+        if (session_full) out.appendSlice(a, ",\"session_full\":true") catch return;
     }
     out.append(a, '}') catch return;
     resp_out.sendToolText(out.items, false);
@@ -3403,4 +3421,55 @@ test "mcp_stdio: agent_spawn sampling params (valid accepted, invalid bounds rej
     try expectContains(body, "\"top_k\":32", "body:top_k");
     try expectContains(body, "\"min_p\":0.02", "body:min_p");
     try expectContains(body, "\"max_tokens\":512", "body:max_tokens");
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "mcp_stdio: readConfinedFilesBlock refuses a FIFO without blocking" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const fifo_path = try std.fs.path.join(a, &.{ root_real, "pipe" });
+    defer a.free(fifo_path);
+    const fifo_z = try a.dupeSentinel(u8, fifo_path, 0);
+    defer a.free(fifo_z);
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(fifo_z.ptr, 0o644));
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"files\":[\"pipe\"]}", .{});
+    defer parsed.deinit();
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(a);
+    try std.testing.expectError(
+        error.InvalidFiles,
+        readConfinedFilesBlock(a, io, root_real, parsed.value.object.get("files").?, &err_buf),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, err_buf.items, "not a regular file") != null);
+}
+
+test "mcp_stdio: commitSessionTurn refuses a partial turn at MAX_SESSION_MESSAGES" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var ctx = try ServerCtx.init(a, io, "http://127.0.0.1:1", "/tmp", null, &builtin_tools, false, null);
+    defer ctx.deinit();
+
+    ctx.sessions_mu.lockUncancelable(io);
+    const id_copy = try a.dupe(u8, "s1");
+    try ctx.sessions.append(a, .{ .id = id_copy });
+    const s = &ctx.sessions.items[0];
+    for (0..MAX_SESSION_MESSAGES - 1) |_| {
+        const rc = try a.dupe(u8, "user");
+        const cc = try a.dupe(u8, "x");
+        try s.messages.append(a, .{ .role = rc, .content = cc });
+    }
+    ctx.sessions_mu.unlock(io);
+
+    const msgs = [_]ChatMessage{.{ .role = @constCast("user"), .content = @constCast("hi") }};
+    try std.testing.expectError(error.SessionFull, ctx.commitSessionTurn("s1", &msgs, "reply"));
+    // No partial mutation: the session still holds exactly the pre-turn messages.
+    try std.testing.expectEqual(MAX_SESSION_MESSAGES - 1, ctx.sessions.items[0].messages.items.len);
 }

@@ -598,7 +598,8 @@ pub const WorkerLog = struct {
             }
         }
         if (self.log_path) |p| {
-            try out.print(allocator, ",\"log_path\":{f}", .{json_text.Str{ .s = p }});
+            // Expose only the basename: never leak the absolute `$HOME/.sushi/logs/...` path to clients.
+            try out.print(allocator, ",\"log_path\":{f}", .{json_text.Str{ .s = std.fs.path.basename(p) }});
         }
         try out.print(
             allocator,
@@ -822,7 +823,7 @@ test "worker_log: ring eviction, category filtering, lifetime counts, and JSONL 
     try std.testing.expectEqualStrings("rev-sushi-641", obj.get("name").?.string);
     try std.testing.expectEqualStrings("running", obj.get("state").?.string);
     try std.testing.expectEqual(@as(i64, 522), obj.get("head").?.integer);
-    try std.testing.expectEqualStrings(path, obj.get("log_path").?.string);
+    try std.testing.expectEqualStrings(std.fs.path.basename(path), obj.get("log_path").?.string);
 
     const counts = obj.get("counts").?.object;
     try std.testing.expectEqual(@as(i64, 1), counts.get("thinking").?.integer);

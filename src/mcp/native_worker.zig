@@ -461,93 +461,73 @@ pub fn confineCodingWriteTarget(allocator: std.mem.Allocator, io: std.Io, root: 
     }
     if (comps.items.len == 0) return .{ .refused = refuse_not_a_file };
 
-    var cur_path = try allocator.dupe(u8, root);
-    errdefer allocator.free(cur_path);
+    // Nullable ownership: `cur` is the current path prefix, `next` the candidate extension.
+    // Every manual `free` clears the slot first so `errdefer` can never double-free on OOM.
+    var cur: ?[]u8 = try allocator.dupe(u8, root);
+    defer if (cur) |p| allocator.free(p);
 
     for (comps.items, 0..) |comp, idx| {
         const is_last = (idx + 1 == comps.items.len);
-        var dir = std.Io.Dir.openDirAbsolute(io, cur_path, .{}) catch {
-            allocator.free(cur_path);
+        const dir = std.Io.Dir.openDirAbsolute(io, cur.?, .{}) catch {
             return .{ .refused = refuse_outside };
         };
         defer dir.close(io);
 
-        const next_joined = try std.fs.path.join(allocator, &.{ cur_path, comp });
-        errdefer allocator.free(next_joined);
+        var next: ?[]u8 = try std.fs.path.join(allocator, &.{ cur.?, comp });
+        defer if (next) |p| allocator.free(p);
 
         if (dir.statFile(io, comp, .{ .follow_symlinks = false })) |st| {
             if (st.kind == .sym_link) {
-                if (is_last) {
-                    allocator.free(next_joined);
-                    allocator.free(cur_path);
-                    return .{ .refused = refuse_symlink_write };
-                }
+                if (is_last) return .{ .refused = refuse_symlink_write };
                 // Intermediate symlink: must resolve to an existing non-secret directory inside `root`.
-                const resolved = std.Io.Dir.realPathFileAbsoluteAlloc(io, next_joined, allocator) catch |err| switch (err) {
+                const resolved = std.Io.Dir.realPathFileAbsoluteAlloc(io, next.?, allocator) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        allocator.free(next_joined);
-                        allocator.free(cur_path);
-                        return .{ .refused = refuse_symlink_write };
-                    },
+                    else => return .{ .refused = refuse_symlink_write },
                 };
                 defer allocator.free(resolved);
-                const res_rel = withinRoot(root, resolved) orelse {
-                    allocator.free(next_joined);
-                    allocator.free(cur_path);
-                    return .{ .refused = refuse_outside };
-                };
-                if (codingComponentRefusal(res_rel)) |msg| {
-                    allocator.free(next_joined);
-                    allocator.free(cur_path);
-                    return .{ .refused = msg };
-                }
+                const res_rel = withinRoot(root, resolved) orelse return .{ .refused = refuse_outside };
+                if (codingComponentRefusal(res_rel)) |msg| return .{ .refused = msg };
                 var sub_d = std.Io.Dir.openDirAbsolute(io, resolved, .{}) catch {
-                    allocator.free(next_joined);
-                    allocator.free(cur_path);
                     return .{ .refused = refuse_not_a_file };
                 };
                 sub_d.close(io);
-                allocator.free(next_joined);
-                allocator.free(cur_path);
-                cur_path = try allocator.dupe(u8, resolved);
+                const dup = try allocator.dupe(u8, resolved);
+                allocator.free(cur.?);
+                cur = dup;
             } else if (st.kind == .directory) {
-                if (is_last) {
-                    allocator.free(next_joined);
-                    allocator.free(cur_path);
-                    return .{ .refused = refuse_not_a_file };
-                }
-                allocator.free(cur_path);
-                cur_path = next_joined;
+                if (is_last) return .{ .refused = refuse_not_a_file };
+                allocator.free(cur.?);
+                cur = next;
+                next = null;
             } else {
-                if (!is_last) {
-                    allocator.free(next_joined);
-                    allocator.free(cur_path);
-                    return .{ .refused = refuse_not_a_file };
-                }
-                allocator.free(cur_path);
-                return .{ .ok = next_joined };
+                if (!is_last) return .{ .refused = refuse_not_a_file };
+                allocator.free(cur.?);
+                cur = null;
+                const out = next.?;
+                next = null;
+                return .{ .ok = out };
             }
         } else |err| switch (err) {
             error.FileNotFound => {
                 // Remaining components do not exist yet and have already passed `codingComponentRefusal`.
-                allocator.free(cur_path);
-                cur_path = next_joined;
+                allocator.free(cur.?);
+                cur = next;
+                next = null;
                 for (comps.items[idx + 1 ..]) |rem_comp| {
-                    const extended = try std.fs.path.join(allocator, &.{ cur_path, rem_comp });
-                    allocator.free(cur_path);
-                    cur_path = extended;
+                    const extended = try std.fs.path.join(allocator, &.{ cur.?, rem_comp });
+                    allocator.free(cur.?);
+                    cur = extended;
                 }
-                return .{ .ok = cur_path };
+                const out = cur.?;
+                cur = null;
+                return .{ .ok = out };
             },
-            else => {
-                allocator.free(next_joined);
-                allocator.free(cur_path);
-                return .{ .refused = refuse_outside };
-            },
+            else => return .{ .refused = refuse_outside },
         }
     }
-    return .{ .ok = cur_path };
+    const out = cur.?;
+    cur = null;
+    return .{ .ok = out };
 }
 
 // ── Tool Allowlist & Compact OpenAI Schemas ─────────────────────────────
@@ -746,6 +726,14 @@ const ToolCall = struct {
     }
 };
 
+/// Unwinds `history` back to `target_len`, freeing every popped message (e.g., an assistant
+/// `tool_calls` turn and any partial `.tool` results after a mid-batch OOM).
+fn rollbackHistoryTo(allocator: std.mem.Allocator, history: *std.ArrayList(HistoryMsg), target_len: usize) void {
+    while (history.items.len > target_len) {
+        history.pop().?.deinit(allocator);
+    }
+}
+
 const HistoryMsg = union(enum) {
     system: []u8,
     user: []u8,
@@ -890,6 +878,44 @@ const ToolExecResult = struct {
     is_error: bool,
 };
 
+/// `openat(2)` flags for `openRegularFile*`: `O_NONBLOCK` makes a writer-less FIFO open return
+/// immediately instead of parking the thread; `O_NOFOLLOW` keeps the final component from being
+/// swapped for a symlink; `O_NOCTTY` stops a device open from acquiring a controlling terminal;
+/// `O_CLOEXEC` keeps the fd out of `bash` children.
+const regular_open_flags: posix.O = .{
+    .ACCMODE = .RDONLY,
+    .NONBLOCK = true,
+    .NOFOLLOW = true,
+    .NOCTTY = true,
+    .CLOEXEC = true,
+};
+
+/// Shared tail of `openRegularFile*`: `fstat` the freshly opened fd, refuse (and close) anything that
+/// is not `S_ISREG`, then clear `O_NONBLOCK` so subsequent reads use normal blocking semantics.
+fn finishRegularFile(io: std.Io, fd: posix.fd_t) !std.Io.File {
+    errdefer _ = std.c.close(fd);
+    const f: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    const st = try f.stat(io);
+    if (st.kind != .file) return error.NotRegularFile;
+    const cur_fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+    if (cur_fl >= 0) {
+        const nonblock: c_int = @bitCast(posix.O{ .NONBLOCK = true });
+        _ = std.c.fcntl(fd, std.c.F.SETFL, cur_fl & ~nonblock);
+    }
+    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+}
+
+pub fn openRegularFile(io: std.Io, abs_path: []const u8) !std.Io.File {
+    const fd = try std.posix.openat(std.posix.AT.FDCWD, abs_path, regular_open_flags, 0);
+    return finishRegularFile(io, fd);
+}
+
+/// Like `openRegularFile`, but relative to an already-open directory handle (used by directory walks).
+pub fn openRegularFileAt(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !std.Io.File {
+    const fd = try std.posix.openat(dir.handle, sub_path, regular_open_flags, 0);
+    return finishRegularFile(io, fd);
+}
+
 fn execReadFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std.json.ObjectMap) !ToolExecResult {
     const path = getOptString(args, "path") orelse {
         return .{ .output = try allocator.dupe(u8, "error: 'path' must be a string"), .is_error = true };
@@ -926,18 +952,10 @@ fn execReadFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args:
     };
     defer allocator.free(abs_path);
 
-    // Reject directories explicitly before reading.
-    {
-        const abs_z = try allocator.dupeSentinel(u8, abs_path, 0);
-        defer allocator.free(abs_z);
-        var st: std.c.Stat = undefined;
-        if (std.c.stat(abs_z.ptr, &st) == 0 and (st.mode & std.c.S.IFMT) == std.c.S.IFDIR) {
-            return .{ .output = try allocator.dupe(u8, "error: path is a directory, not a file"), .is_error = true };
-        }
-    }
-
-    var f = std.Io.Dir.openFileAbsolute(io, abs_path, .{}) catch |err| {
-        return .{ .output = try std.fmt.allocPrint(allocator, "error: cannot open file: {s}", .{@errorName(err)}), .is_error = true };
+    // Reject directories, FIFOs, and other non-regular files without ever blocking on open(2).
+    var f = openRegularFile(io, abs_path) catch |err| switch (err) {
+        error.NotRegularFile => return .{ .output = try allocator.dupe(u8, "error: path is not a regular file"), .is_error = true },
+        else => return .{ .output = try std.fmt.allocPrint(allocator, "error: cannot open file: {s}", .{@errorName(err)}), .is_error = true },
     };
     defer f.close(io);
 
@@ -1151,9 +1169,10 @@ fn execGrep(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std
     var truncated = false;
     var files_scanned: usize = 0;
 
-    // Single-file search: `path` names a regular file.
-    const as_file: ?std.Io.File = std.Io.Dir.openFileAbsolute(io, real, .{ .allow_directory = false }) catch |err| switch (err) {
-        error.IsDir => null,
+    // Single-file search: `path` names a regular file. Non-regular targets (FIFOs, devices) are refused
+    // without blocking, and directories fall through to the walk below.
+    const as_file: ?std.Io.File = openRegularFile(io, real) catch |err| switch (err) {
+        error.NotRegularFile => null,
         else => return .{
             .output = try std.fmt.allocPrint(allocator, "error: cannot open {s}: {s}", .{ path, @errorName(err) }),
             .is_error = true,
@@ -1185,11 +1204,12 @@ fn execGrep(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std
             }
         }
     } else {
-        var dir = std.Io.Dir.openDirAbsolute(io, real, .{ .iterate = true }) catch |err| {
-            return .{
+        var dir = std.Io.Dir.openDirAbsolute(io, real, .{ .iterate = true }) catch |err| switch (err) {
+            error.NotDir => return .{ .output = try allocator.dupe(u8, "error: path is not a regular file"), .is_error = true },
+            else => return .{
                 .output = try std.fmt.allocPrint(allocator, "error: cannot open folder {s}: {s}", .{ path, @errorName(err) }),
                 .is_error = true,
-            };
+            },
         };
         defer dir.close(io);
 
@@ -1225,7 +1245,13 @@ fn execGrep(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std
                 truncated = true;
                 break :walk;
             }
-            const data = entry.dir.readFileAlloc(io, entry.basename, allocator, .limited(GREP_MAX_FILE_BYTES)) catch continue;
+            // Never `readFileAlloc` a walk entry directly: a FIFO/device reported as a file (or DT_UNKNOWN)
+            // would block. `openRegularFileAt` fstats and refuses anything that is not `S_ISREG`.
+            var wf = openRegularFileAt(io, entry.dir, entry.basename) catch continue;
+            defer wf.close(io);
+            var rbuf: [8192]u8 = undefined;
+            var fr = wf.reader(io, &rbuf);
+            const data = fr.interface.allocRemaining(allocator, .limited(GREP_MAX_FILE_BYTES)) catch continue;
             if (grepLooksBinary(data)) {
                 allocator.free(data);
                 continue;
@@ -1297,7 +1323,7 @@ fn execEditFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args:
     };
     defer allocator.free(abs_path);
 
-    const open_res = std.Io.Dir.openFileAbsolute(io, abs_path, .{});
+    const open_res = openRegularFile(io, abs_path);
     if (old_string.len == 0) {
         if (open_res) |f| {
             f.close(io);
@@ -1307,6 +1333,10 @@ fn execEditFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args:
             };
         } else |err| switch (err) {
             error.FileNotFound => {},
+            error.NotRegularFile => return .{
+                .output = try allocator.dupe(u8, "error: target exists but is not a regular file"),
+                .is_error = true,
+            },
             else => return .{
                 .output = try std.fmt.allocPrint(allocator, "error: cannot inspect target file: {s}", .{@errorName(err)}),
                 .is_error = true,
@@ -1328,6 +1358,12 @@ fn execEditFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args:
         if (err == error.FileNotFound) {
             return .{
                 .output = try allocator.dupe(u8, "error: file does not exist (pass empty old_string to create a new file)"),
+                .is_error = true,
+            };
+        }
+        if (err == error.NotRegularFile) {
+            return .{
+                .output = try allocator.dupe(u8, "error: path is not a regular file"),
                 .is_error = true,
             };
         }
@@ -1680,6 +1716,8 @@ const SseTurnAcc = struct {
                 };
                 if (iobj.get("function")) |fv| if (fv == .object) {
                     if (fv.object.get("name")) |nv| if (nv == .string and nv.string.len > 0) {
+                        // Match `id` semantics: a repeated `name` chunk replaces, never appends.
+                        slot.name.clearRetainingCapacity();
                         try slot.name.appendSlice(self.allocator, nv.string);
                     };
                     if (fv.object.get("arguments")) |av| if (av == .string and av.string.len > 0) {
@@ -2034,7 +2072,8 @@ pub const NativeWorker = struct {
     /// already delivered verbatim and ignores stale pre-clear mentions after `board_clear`.
     pub fn deliverBoardMessageWithSeq(self: *NativeWorker, seq: u64, clear_gen: u64, message: []const u8, mode: DeliveryMode) !DeliverOutcome {
         const msg_copy = try self.allocator.dupe(u8, message);
-        errdefer self.allocator.free(msg_copy);
+        // No `errdefer`: every error path below frees `msg_copy` explicitly before returning, so an
+        // append OOM can never leak the queued text.
 
         self.mailbox_mu.lockUncancelable(self.io);
         if (self.terminating) {
@@ -2077,6 +2116,7 @@ pub const NativeWorker = struct {
         if (outcome == .steered) {
             self.steer_queue.append(self.allocator, .{ .text = msg_copy, .board_seq = if (seq != 0) seq else null, .board_clear_gen = clear_gen }) catch |err| {
                 self.mailbox_mu.unlock(self.io);
+                self.allocator.free(msg_copy);
                 return err;
             };
         } else {
@@ -2088,6 +2128,7 @@ pub const NativeWorker = struct {
                     self.tel.cv.broadcast(self.io);
                 }
                 self.mailbox_mu.unlock(self.io);
+                self.allocator.free(msg_copy);
                 return err;
             };
         }
@@ -3290,20 +3331,31 @@ pub const NativeWorker = struct {
 
                 if (owned_calls.len > 0) {
                     // Execute each tool call in order (without holding `tel.mu` or `mailbox_mu`!).
-                    const saved_calls = history.items[history.items.len - 1].assistant.tool_calls;
+                    const asst_idx = history.items.len - 1;
+                    const saved_calls = history.items[asst_idx].assistant.tool_calls;
                     var aborted_mid_batch = false;
+                    // Set when a `tool_call_id`/body dupe or history append hits OOM: the assistant message
+                    // already carries this `tool_call_id`, so we must settle the turn instead of silently
+                    // leaving an unmatched tool call in history.
+                    var history_oom = false;
                     for (saved_calls) |tc| {
                         if (self.isAbortedOrTerminating()) {
                             aborted_mid_batch = true;
                             // Maintain valid OpenAI tool_call_id pairing in history.
-                            const id_c = a.dupe(u8, tc.id) catch continue;
+                            const id_c = a.dupe(u8, tc.id) catch {
+                                history_oom = true;
+                                break;
+                            };
                             const body_c = a.dupe(u8, "error: aborted") catch {
                                 a.free(id_c);
-                                continue;
+                                history_oom = true;
+                                break;
                             };
                             history.append(a, .{ .tool = .{ .tool_call_id = id_c, .content = body_c } }) catch {
                                 a.free(id_c);
                                 a.free(body_c);
+                                history_oom = true;
+                                break;
                             };
                             continue;
                         }
@@ -3372,12 +3424,21 @@ pub const NativeWorker = struct {
 
                         const id_c = a.dupe(u8, tc.id) catch {
                             a.free(exec_res.output);
-                            continue;
+                            history_oom = true;
+                            break;
                         };
                         history.append(a, .{ .tool = .{ .tool_call_id = id_c, .content = exec_res.output } }) catch {
                             a.free(id_c);
                             a.free(exec_res.output);
+                            history_oom = true;
+                            break;
                         };
+                    }
+
+                    if (history_oom) {
+                        rollbackHistoryTo(a, &history, asst_idx);
+                        self.settleErrorMessage("out of memory recording tool result");
+                        break;
                     }
 
                     const tool_turn_dur_ms = @max(@as(i64, 0), std.Io.Timestamp.now(self.io, .awake).toMilliseconds() - turn_start_ms);
@@ -5663,5 +5724,229 @@ test "mcp_native_worker: grep allowlist parsing, literal/case-insensitive/extens
         _ = std.c.close(probe_after[1]);
         // Without `while (walker.stack.items.len > 1) walker.leave(io)`, 320 * 4 = 1280 FDs leak here.
         try std.testing.expect(fd_after <= fd_before + 4);
+    }
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "mcp_native_worker: FIFO paths are refused without blocking by read_file, edit_file, grep, and write targets" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const fifo_path = try std.fs.path.join(a, &.{ root_real, "pipe" });
+    defer a.free(fifo_path);
+    const fifo_z = try a.dupeSentinel(u8, fifo_path, 0);
+    defer a.free(fifo_z);
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(fifo_z.ptr, 0o644));
+
+    // read_file refuses the FIFO immediately instead of parking on open(2).
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"path\":\"pipe\"}", .{});
+        defer parsed.deinit();
+        const res = try execReadFile(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "not a regular file") != null);
+    }
+
+    // edit_file refuses both the create and the edit paths.
+    for ([_][]const u8{
+        "{\"path\":\"pipe\",\"old_string\":\"\",\"new_string\":\"x\"}",
+        "{\"path\":\"pipe\",\"old_string\":\"a\",\"new_string\":\"b\"}",
+    }) |args_json| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, args_json, .{});
+        defer parsed.deinit();
+        const res = try execEditFile(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "not a regular file") != null);
+    }
+
+    // grep refuses the FIFO as a single-file target and skips it during a directory walk.
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"pattern\":\"needle\",\"path\":\"pipe\"}", .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "not a regular file") != null);
+    }
+    {
+        const ok_path = try std.fs.path.join(a, &.{ root_real, "ok.txt" });
+        defer a.free(ok_path);
+        try mcp_http.writeFileAtomic(a, io, ok_path, "needle\n");
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"pattern\":\"needle\"}", .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(!res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "ok.txt:1: needle") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "pipe") == null);
+    }
+}
+
+test "mcp_native_worker: confineCodingWriteTarget never double-frees or leaks under OOM" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    var fail_index: usize = 0;
+    while (fail_index < 24) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        const fa = failing.allocator();
+        const res = confineCodingWriteTarget(fa, io, root_real, "newdir/newfile") catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            continue;
+        };
+        switch (res) {
+            .ok => |p| fa.free(p),
+            .refused => return error.TestUnexpectedResult,
+        }
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+}
+
+test "mcp_native_worker: repeated SSE function.name chunks replace instead of appending" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+    var acc: SseTurnAcc = .{ .allocator = a, .io = io, .tel = &tel };
+    defer acc.deinit();
+
+    const chunk = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\"}}]}}]}";
+    try std.testing.expect(try SseTurnAcc.onLine(@ptrCast(&acc), chunk));
+    try std.testing.expect(try SseTurnAcc.onLine(@ptrCast(&acc), chunk));
+    try std.testing.expectEqual(@as(usize, 1), acc.tool_calls.items.len);
+    try std.testing.expectEqualStrings("read_file", acc.tool_calls.items[0].name.items);
+    try std.testing.expectEqualStrings("call_1", acc.tool_calls.items[0].id.items);
+}
+
+test "mcp_native_worker: deliverBoardMessageWithSeq frees msg_copy when a queue append hits OOM" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var abort_pipe: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&abort_pipe));
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+    var nw: NativeWorker = .{
+        .allocator = a,
+        .io = io,
+        .tel = &tel,
+        .worker_id = try a.dupe(u8, "w1"),
+        .worker_name = try a.dupe(u8, "alice"),
+        .cwd = try a.dupe(u8, "/tmp"),
+        .model = try a.dupe(u8, "mock"),
+        .sushi_url = try a.dupe(u8, "http://127.0.0.1:1"),
+        .system_prompt_text = try a.dupe(u8, "sys"),
+        .allow = .{},
+        .api_key = null,
+        .thinking = null,
+        .board_hooks = null,
+        .max_turns = 8,
+        .abort_pipe = abort_pipe,
+    };
+    defer {
+        _ = std.c.close(nw.abort_pipe[0]);
+        _ = std.c.close(nw.abort_pipe[1]);
+        for (nw.steer_queue.items) |m| a.free(m.text);
+        nw.steer_queue.deinit(a);
+        for (nw.follow_up_queue.items) |m| a.free(m.text);
+        nw.follow_up_queue.deinit(a);
+        a.free(nw.worker_id);
+        a.free(nw.worker_name);
+        a.free(nw.cwd);
+        a.free(nw.model);
+        a.free(nw.sushi_url);
+        a.free(nw.system_prompt_text);
+    }
+
+    // fail_index = 1: the `msg_copy` dupe succeeds, the queue append allocation fails.
+    for ([_]DeliveryMode{ .steer, .follow_up }) |mode| {
+        tel.state = .running;
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+        nw.allocator = failing.allocator();
+        try std.testing.expectError(error.OutOfMemory, nw.deliverBoardMessageWithSeq(0, 0, "hello", mode));
+        nw.allocator = a;
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
+        try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+    }
+}
+
+test "mcp_native_worker: rollbackHistoryTo unwinds assistant tool_calls and partial tool results without leaking" {
+    const a = std.testing.allocator;
+
+    var history: std.ArrayList(HistoryMsg) = .empty;
+    defer {
+        for (history.items) |m| m.deinit(a);
+        history.deinit(a);
+    }
+    try history.append(a, .{ .system = try a.dupe(u8, "sys") });
+    try history.append(a, .{ .user = try a.dupe(u8, "prompt") });
+
+    // Case 1: OOM mid-batch after 1 partial `.tool` result was appended.
+    {
+        const calls = try a.alloc(ToolCall, 2);
+        calls[0] = .{
+            .id = try a.dupe(u8, "call_1"),
+            .name = try a.dupe(u8, "read_file"),
+            .arguments = try a.dupe(u8, "{\"path\":\"a\"}"),
+        };
+        calls[1] = .{
+            .id = try a.dupe(u8, "call_2"),
+            .name = try a.dupe(u8, "read_file"),
+            .arguments = try a.dupe(u8, "{\"path\":\"b\"}"),
+        };
+        try history.append(a, .{ .assistant = .{
+            .content = try a.dupe(u8, "checking files"),
+            .tool_calls = calls,
+        } });
+        const asst_idx = history.items.len - 1;
+        try history.append(a, .{ .tool = .{
+            .tool_call_id = try a.dupe(u8, "call_1"),
+            .content = try a.dupe(u8, "partial ok"),
+        } });
+
+        rollbackHistoryTo(a, &history, asst_idx);
+        try std.testing.expectEqual(@as(usize, 2), history.items.len);
+        try std.testing.expectEqualStrings("sys", history.items[0].system);
+        try std.testing.expectEqualStrings("prompt", history.items[1].user);
+
+        const body = try buildChatRequestJson(a, "m", "w1", null, .{}, history.items, .{});
+        defer a.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "call_1") == null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "call_2") == null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "tool_calls") == null);
+    }
+
+    // Case 2: OOM on the very first tool call (0 partial `.tool` results appended).
+    {
+        const calls = try a.alloc(ToolCall, 1);
+        calls[0] = .{
+            .id = try a.dupe(u8, "call_solo"),
+            .name = try a.dupe(u8, "grep"),
+            .arguments = try a.dupe(u8, "{\"pattern\":\"x\"}"),
+        };
+        try history.append(a, .{ .assistant = .{
+            .content = null,
+            .tool_calls = calls,
+        } });
+        const asst_idx = history.items.len - 1;
+
+        rollbackHistoryTo(a, &history, asst_idx);
+        try std.testing.expectEqual(@as(usize, 2), history.items.len);
     }
 }
