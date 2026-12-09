@@ -240,6 +240,87 @@ test('a full browser store says so once and keeps the newest conversations', asy
   await context.close(); await stub.close();
 });
 
+// A tiny quota stands in for a full store, so no multi-megabyte string is ever built: the open conversation is never
+// the one a full store drops, and a conversation this tab could not save is not another tab's to drop.
+test('a full store drops the oldest chats, never the open one, and another tab cannot drop a chat held only in memory', async ({ browser }) => {
+  const stub = await startStub();
+  const filler = 'x'.repeat(20);
+  const many = Array.from({ length: 51 }, (_, i) => ({ ...chatOf(`c${i + 1}`, `Chat ${i + 1}`, [{ role: 'user', content: filler }]), updated: i + 1 }));
+  const { page, context } = await open(browser, stub, { storage: seedChats(...many) });
+  await page.evaluate(() => {
+    const original = Storage.prototype.setItem;
+    window.__setItem = original;
+    window.__quota = 600;
+    Storage.prototype.setItem = function (key, value) {
+      if (key === 'sushi-chats' && value.length > window.__quota) { const e = new Error('quota'); e.name = 'QuotaExceededError'; throw e; }
+      return original.call(this, key, value);
+    };
+  });
+  // c1 is the oldest conversation and the one on screen: the store drops the others, never it.
+  await page.evaluate(() => { openChat('c1'); saveChats(); });
+  const kept = (await stored(page)).map((chat) => chat.id);
+  assert.ok(kept.includes('c1'), `the open conversation is kept (${kept})`);
+  assert.ok(!kept.includes('c2') && !kept.includes('c3'), `the oldest others are dropped first (${kept})`);
+  assert.match(await page.textContent('#toastHost'), /storage is full/i, 'and the warning names the oldest as the ones dropped');
+  // Tightened to room for a single conversation: the open one is kept even when every other one has to go.
+  await page.evaluate(() => { window.__quota = 150; saveChats(); });
+  assert.deepEqual((await stored(page)).map((chat) => chat.id), ['c1'], 'the open conversation alone is kept when nothing else fits');
+  // A conversation this tab could not save lives only in memory: another tab's write must not drop it.
+  await page.evaluate(() => {
+    window.__quota = 0;
+    const held = { id: 'memory-only', title: 'Held in memory', updated: Date.now(), messages: [{ role: 'user', content: 'only here' }] };
+    chats = [held, ...chats];
+    currentChat = held;
+    saveChats();
+    window.__setItem.call(localStorage, 'sushi-chats', JSON.stringify([{ id: 'other', title: 'From the other tab', updated: Date.now(), messages: [{ role: 'user', content: 'hi' }] }]));
+    window.dispatchEvent(new StorageEvent('storage', { key: 'sushi-chats', storageArea: localStorage }));
+  });
+  const shown = await titles(page);
+  assert.ok(shown.includes('Held in memory'), `the memory-only conversation survives (${shown})`);
+  assert.ok(shown.includes('From the other tab'), 'and the other tab\'s conversation arrives');
+  assert.deepEqual(await page.$$eval('.conv-item.selected .c-title', (nodes) => nodes.map((n) => n.textContent)), ['Held in memory'], 'the open conversation stays open');
+  await context.close(); await stub.close();
+});
+
+// The dashboard's poll rules, driven through the page's own functions under node:vm: a poll asked for while one is in
+// flight is not dropped, and a model-list change mid-poll retries at once instead of waiting out the minimum gap.
+test('the dashboard keeps a poll asked for during a poll, and retries a model-list change at once', async () => {
+  const vm = require('node:vm');
+  const dash = PAGE_HTML.toString('utf8').match(/<script id="dashboardScript">([\s\S]*?)<\/script>/)[1];
+  const pollStart = dash.indexOf('function restart(');
+  const pollSlice = dash.slice(pollStart, dash.indexOf('const interval = () =>', pollStart));
+  const poll = vm.createContext({
+    MIN_GAP: 2000, paused: false, timer: null, inflight: false, repoll: false, propsAt: 0, lastPollAt: 0, tickCalls: 0,
+    clearTimeout: () => {}, setTimeout: () => 1, tick: () => { poll.tickCalls += 1; },
+  });
+  vm.runInContext(`${pollSlice}\nthis.pollSoon = pollSoon;`, poll);
+  // A poll in flight keeps its place: the request is polled for the moment it lands, not dropped.
+  poll.inflight = true; poll.repoll = false; poll.lastPollAt = 0;
+  poll.pollSoon();
+  assert.equal(poll.tickCalls, 0, 'no second poll starts while one is in flight');
+  assert.equal(poll.repoll, true, 'the poll asked for is remembered');
+  poll.inflight = false; poll.repoll = false;
+  poll.pollSoon();
+  assert.equal(poll.tickCalls, 1, 'with nothing in flight the poll runs at once');
+
+  const serverStart = dash.indexOf('async function pollServer(');
+  const serverSlice = dash.slice(serverStart, dash.indexOf('// The strip reads the shared model list', serverStart));
+  const calls = [];
+  const server = vm.createContext({
+    SERVER_EVERY: 15000, MIN_GAP: 2000, paused: false, polling: false, dashActive: true, document: { hidden: false },
+    propsAt: 0, lastServerAt: 0, propsGen: 0, modelList: [{ id: 'm', state: 'ready' }], modelProps: new Map(),
+    lastData: null, feedOffline: false, renderCompact: () => {}, renderCards: () => {}, renderServer: () => {},
+    api: async (path) => { calls.push(path); return { ok: true, json: async () => ({ settings: {}, memory: {} }) }; },
+  });
+  vm.runInContext(`${serverSlice}\nthis.pollServer = pollServer;`, server);
+  const first = server.pollServer();
+  // A model-list change mid-poll (syncModels) bumps the generation and clears propsAt, then asks for a fresh read.
+  server.propsGen += 1; server.propsAt = 0;
+  await first;
+  await Promise.resolve();
+  assert.deepEqual(calls, ['/props?model=m', '/props?model=m'], 'the retry is not held back by the poll that just ran');
+});
+
 test('Send with no chat model listed keeps the typed prompt', async ({ browser }) => {
   const stub = await startStub({ models: [] });
   const { page, context } = await open(browser, stub, { ready: false });
