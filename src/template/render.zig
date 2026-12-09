@@ -1017,16 +1017,79 @@ pub fn cpCount(s: []const u8) usize {
     @setRuntimeSafety(true);
     value.spend(s.len / 64 + 1);
     var n: usize = 0;
-    for (s) |c| {
-        if (c & 0xC0 != 0x80) n += 1;
+    var i: usize = 0;
+    if (s.len >= 16) {
+        const I16 = @Vector(16, i8);
+        const V16 = @Vector(16, u8);
+        const min_lead: I16 = @splat(-64); // signed i8 >= -64 iff (b & 0xC0) != 0x80
+        const ones: V16 = @splat(1);
+        const zeros: V16 = @splat(0);
+        // Accumulate up to 255 chunks in u8 lanes before widening to one horizontal sum.
+        while (i + 16 <= s.len) {
+            var acc: V16 = zeros;
+            const batch_end = @min(s.len - (s.len - i) % 16, i + 255 * 16);
+            while (i < batch_end) : (i += 16) {
+                const v: I16 = @bitCast(s[i..][0..16].*);
+                acc += @select(u8, v >= min_lead, ones, zeros);
+            }
+            n += @reduce(.Add, @as(@Vector(16, u16), acc));
+        }
+    }
+    while (i < s.len) : (i += 1) {
+        if (s[i] & 0xC0 != 0x80) n += 1;
     }
     return n;
+}
+
+/// Byte offset where code point `target` begins in `s`, or `s.len` when `s` holds fewer than `target + 1` code points.
+fn cpByteOffset(s: []const u8, target: usize) usize {
+    @setRuntimeSafety(true);
+    var i: usize = 0;
+    var n: usize = 0;
+    if (s.len >= 16 and target >= 16) {
+        const I16 = @Vector(16, i8);
+        const min_lead: I16 = @splat(-64);
+        while (i + 16 <= s.len and target - n >= 16) {
+            const v: I16 = @bitCast(s[i..][0..16].*);
+            n += std.simd.countTrues(v >= min_lead);
+            i += 16;
+        }
+    }
+    while (i < s.len) : (i += 1) {
+        if (s[i] & 0xC0 == 0x80) continue;
+        if (n == target) return i;
+        n += 1;
+    }
+    return s.len;
 }
 
 /// Code points `from..to` of `s`.
 pub fn cpSlice(s: []const u8, from: usize, to: usize) []const u8 {
     @setRuntimeSafety(true);
     value.spend(s.len / 64 + 1);
+    if (from >= to) {
+        const end = cpByteOffset(s, to);
+        return s[end..end];
+    }
+    const start = cpByteOffset(s, from);
+    if (start >= s.len) return s[s.len..s.len];
+    const end = start + cpByteOffset(s[start..], to - from);
+    return s[start..end];
+}
+
+const testing = std.testing;
+
+fn cpCountScalarRef(s: []const u8) usize {
+    @setRuntimeSafety(true);
+    var n: usize = 0;
+    for (s) |c| {
+        if (c & 0xC0 != 0x80) n += 1;
+    }
+    return n;
+}
+
+fn cpSliceScalarRef(s: []const u8, from: usize, to: usize) []const u8 {
+    @setRuntimeSafety(true);
     var start: usize = s.len;
     var end: usize = s.len;
     var n: usize = 0;
@@ -1040,4 +1103,80 @@ pub fn cpSlice(s: []const u8, from: usize, to: usize) []const u8 {
         n += 1;
     }
     return s[@min(start, end)..end];
+}
+
+test "template render: SIMD cpCount and cpSlice match scalar reference across lengths, lanes, UTF-8, and u8 batch boundary" {
+    @setRuntimeSafety(true);
+    const lengths = [_]usize{ 0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 257 };
+    var buf: [4200]u8 = undefined;
+
+    // Pure ASCII across boundary lengths and past the 255*16 = 4080 accumulator flush boundary.
+    for (&buf, 0..) |*b, idx| b.* = @intCast('a' + (idx % 26));
+    for (lengths ++ [_]usize{ 4079, 4080, 4081, 4096, 4199 }) |len| {
+        try testing.expectEqual(cpCountScalarRef(buf[0..len]), cpCount(buf[0..len]));
+        try testing.expectEqual(len, cpCount(buf[0..len]));
+    }
+
+    // All 256 byte values individually and combined.
+    var all_bytes: [256]u8 = undefined;
+    for (&all_bytes, 0..) |*b, idx| {
+        b.* = @intCast(idx);
+        try testing.expectEqual(cpCountScalarRef(all_bytes[idx .. idx + 1]), cpCount(all_bytes[idx .. idx + 1]));
+    }
+    try testing.expectEqual(cpCountScalarRef(&all_bytes), cpCount(&all_bytes));
+
+    // All continuation bytes (0x80..0xBF) across boundary lengths.
+    @memset(buf[0..300], 0x80);
+    for (lengths) |len| {
+        try testing.expectEqual(@as(usize, 0), cpCount(buf[0..len]));
+        try testing.expectEqual(cpCountScalarRef(buf[0..len]), cpCount(buf[0..len]));
+    }
+
+    // Multi-byte UTF-8 (2, 3, 4 bytes) at every lane 0..15 and repeated across boundary lengths.
+    const seqs = [_][]const u8{ "\xc3\xa9", "\xe4\xb8\xad", "\xf0\x9f\x98\x80" };
+    for (seqs) |seq| {
+        for (0..16) |lane| {
+            @memset(buf[0..40], 'x');
+            @memcpy(buf[lane..][0..seq.len], seq);
+            try testing.expectEqual(cpCountScalarRef(buf[0..40]), cpCount(buf[0..40]));
+            try testing.expectEqual(cpCountScalarRef(buf[0 .. lane + seq.len]), cpCount(buf[0 .. lane + seq.len]));
+            for ([_]usize{ 0, 1, lane, lane + 1, 15, 16, 17, 31, 32, 35, 50 }) |from| {
+                for ([_]usize{ 0, 1, lane, lane + 1, 15, 16, 17, 31, 32, 35, 50 }) |to| {
+                    const want = cpSliceScalarRef(buf[0..40], from, to);
+                    const got = cpSlice(buf[0..40], from, to);
+                    try testing.expectEqualStrings(want, got);
+                    try testing.expectEqual(@intFromPtr(want.ptr), @intFromPtr(got.ptr));
+                }
+            }
+        }
+        var pos: usize = 0;
+        while (pos < 300) {
+            const take = @min(seq.len, 300 - pos);
+            @memcpy(buf[pos..][0..take], seq[0..take]);
+            pos += take;
+        }
+        for (lengths) |len| {
+            try testing.expectEqual(cpCountScalarRef(buf[0..len]), cpCount(buf[0..len]));
+            const total = cpCount(buf[0..len]);
+            for ([_]usize{ 0, 1, 15, 16, 17, total / 2, total, total + 5 }) |a| {
+                for ([_]usize{ 0, 1, 15, 16, 17, total / 2, total, total + 5 }) |b| {
+                    const want = cpSliceScalarRef(buf[0..len], a, b);
+                    const got = cpSlice(buf[0..len], a, b);
+                    try testing.expectEqualStrings(want, got);
+                    try testing.expectEqual(@intFromPtr(want.ptr), @intFromPtr(got.ptr));
+                }
+            }
+        }
+    }
+
+    // Leading continuation byte edge case for cpSlice(s, 0, 0) and cpSlice(s, 0, 1).
+    const lead_cont = "\x80\x80abc";
+    for ([_]usize{ 0, 1, 2, 5 }) |from| {
+        for ([_]usize{ 0, 1, 2, 5 }) |to| {
+            const want = cpSliceScalarRef(lead_cont, from, to);
+            const got = cpSlice(lead_cont, from, to);
+            try testing.expectEqualStrings(want, got);
+            try testing.expectEqual(@intFromPtr(want.ptr), @intFromPtr(got.ptr));
+        }
+    }
 }

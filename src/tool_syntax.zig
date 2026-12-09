@@ -3,9 +3,17 @@
 //! and `chat`, importing only `std` and `reply_tags.zig` so the entire chat/parse
 //! subsystem stays strictly acyclic.
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const reply_tags = @import("reply_tags.zig");
 const tagLenAt = reply_tags.callTagLenAt;
+
+const V16 = @Vector(16, u8);
+
+inline fn maskOf16(v: @Vector(16, bool)) u16 {
+    const raw: u16 = @bitCast(v);
+    return if (comptime builtin.cpu.arch.endian() == .big) @bitReverse(raw) else raw;
+}
 
 /// A tool-call family a chat template teaches (`chat.callDialect`).
 pub const Dialect = enum {
@@ -65,33 +73,59 @@ pub fn parseArgs(allocator: std.mem.Allocator, text: []const u8) !std.json.Parse
 pub fn balancedJsonObject(content: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, content, " \t\n\r");
     const start = std.mem.indexOfScalar(u8, trimmed, '{') orelse return null;
+    const v_quote: V16 = @splat('"');
+    const v_bslash: V16 = @splat('\\');
+    const v_lbrace: V16 = @splat('{');
+    const v_rbrace: V16 = @splat('}');
     var depth: i32 = 0;
     var in_string: bool = false;
     var escape: bool = false;
     var i: usize = start;
-    while (i < trimmed.len) : (i += 1) {
-        const c = trimmed[i];
+    while (i < trimmed.len) {
         if (escape) {
             escape = false;
+            i += 1;
             continue;
         }
         if (in_string) {
+            while (i + 16 <= trimmed.len) {
+                const v: V16 = trimmed[i..][0..16].*;
+                const hit = maskOf16(v == v_quote) | maskOf16(v == v_bslash);
+                if (hit != 0) {
+                    i += @ctz(hit);
+                    break;
+                }
+                i += 16;
+            }
+            if (i >= trimmed.len) break;
+            const c = trimmed[i];
+            i += 1;
             if (c == '\\') {
                 escape = true;
-                continue;
+            } else if (c == '"') {
+                in_string = false;
             }
-            if (c == '"') in_string = false;
             continue;
         }
+        while (i + 16 <= trimmed.len) {
+            const v: V16 = trimmed[i..][0..16].*;
+            const hit = maskOf16(v == v_quote) | maskOf16(v == v_lbrace) | maskOf16(v == v_rbrace);
+            if (hit != 0) {
+                i += @ctz(hit);
+                break;
+            }
+            i += 16;
+        }
+        if (i >= trimmed.len) break;
+        const c = trimmed[i];
+        i += 1;
         if (c == '"') {
             in_string = true;
-            continue;
-        }
-        if (c == '{') {
+        } else if (c == '{') {
             depth += 1;
         } else if (c == '}') {
             depth -= 1;
-            if (depth == 0) return trimmed[start .. i + 1];
+            if (depth == 0) return trimmed[start..i];
             if (depth < 0) return null; // mismatched — give up
         }
     }
@@ -478,40 +512,99 @@ pub fn jsonBodyStringEnd(body: []const u8, at: usize) ?usize {
 
 /// Whether `text` counts braces, whatever the quotes say, down to the first object's own `}` at its very end.
 fn bracesCloseObject(text: []const u8) bool {
+    const v_lbrace: V16 = @splat('{');
+    const v_rbrace: V16 = @splat('}');
     var depth: usize = 0;
-    for (text, 0..) |c, i| switch (c) {
-        '{' => depth += 1,
-        '}' => {
-            if (depth == 0) return false;
-            depth -= 1;
-            if (depth == 0) return i + 1 == text.len;
-        },
-        else => {},
-    };
+    var i: usize = 0;
+    while (i < text.len) {
+        while (i + 16 <= text.len) {
+            const v: V16 = text[i..][0..16].*;
+            const hit = maskOf16(v == v_lbrace) | maskOf16(v == v_rbrace);
+            if (hit != 0) {
+                i += @ctz(hit);
+                break;
+            }
+            i += 16;
+        }
+        if (i >= text.len) break;
+        switch (text[i]) {
+            '{' => depth += 1,
+            '}' => {
+                if (depth == 0) return false;
+                depth -= 1;
+                if (depth == 0) return i + 1 == text.len;
+            },
+            else => {},
+        }
+        i += 1;
+    }
     return false;
 }
 
 /// Where the JSON string the text from `start` leaves open at `at` ends, or null when none is open there.
 fn jsonStringEnd(text: []const u8, start: usize, at: usize) ?usize {
+    const v_quote: V16 = @splat('"');
+    const v_bslash: V16 = @splat('\\');
     var in_string = false;
     var escape = false;
-    for (text[start..at]) |c| {
+    var i = start;
+    while (i < at) {
         if (escape) {
             escape = false;
+            i += 1;
         } else if (in_string) {
+            while (i + 16 <= at) {
+                const v: V16 = text[i..][0..16].*;
+                const hit = maskOf16(v == v_quote) | maskOf16(v == v_bslash);
+                if (hit != 0) {
+                    i += @ctz(hit);
+                    break;
+                }
+                i += 16;
+            }
+            if (i >= at) break;
+            const c = text[i];
+            i += 1;
             if (c == '\\') escape = true else if (c == '"') in_string = false;
-        } else if (c == '"') {
-            in_string = true;
+        } else {
+            while (i + 16 <= at) {
+                const v: V16 = text[i..][0..16].*;
+                const hit = maskOf16(v == v_quote);
+                if (hit != 0) {
+                    i += @ctz(hit);
+                    break;
+                }
+                i += 16;
+            }
+            if (i >= at) break;
+            if (text[i] == '"') in_string = true;
+            i += 1;
         }
     }
     if (!in_string) return null;
-    for (text[at..], at..) |c, i| {
+    i = at;
+    while (i < text.len) {
         if (escape) {
             escape = false;
-        } else if (c == '\\') {
+            i += 1;
+            continue;
+        }
+        while (i + 16 <= text.len) {
+            const v: V16 = text[i..][0..16].*;
+            const hit = maskOf16(v == v_quote) | maskOf16(v == v_bslash);
+            if (hit != 0) {
+                i += @ctz(hit);
+                break;
+            }
+            i += 16;
+        }
+        if (i >= text.len) break;
+        const c = text[i];
+        i += 1;
+        if (c == '\\') {
             escape = true;
         } else if (c == '"') {
-            return i + 1;
+            return i;
         }
     }
     return never;
@@ -625,4 +718,148 @@ test "dsmlAttr and quotedAttrValue skip keys spelled inside another attribute's 
     const p = nextInvokeParam(body, 0, BARE_INVOKE).?;
     try testing.expectEqualStrings("city", p.name);
     try testing.expectEqualStrings("Oslo", body[p.vstart..p.vend.?]);
+}
+
+fn balancedJsonObjectScalarRef(content: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, content, " \t\n\r");
+    const start = std.mem.indexOfScalar(u8, trimmed, '{') orelse return null;
+    var depth: i32 = 0;
+    var in_string: bool = false;
+    var escape: bool = false;
+    var i: usize = start;
+    while (i < trimmed.len) : (i += 1) {
+        const c = trimmed[i];
+        if (escape) {
+            escape = false;
+            continue;
+        }
+        if (in_string) {
+            if (c == '\\') {
+                escape = true;
+                continue;
+            }
+            if (c == '"') in_string = false;
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            continue;
+        }
+        if (c == '{') {
+            depth += 1;
+        } else if (c == '}') {
+            depth -= 1;
+            if (depth == 0) return trimmed[start .. i + 1];
+            if (depth < 0) return null;
+        }
+    }
+    return null;
+}
+
+fn bracesCloseObjectScalarRef(text: []const u8) bool {
+    var depth: usize = 0;
+    for (text, 0..) |c, i| switch (c) {
+        '{' => depth += 1,
+        '}' => {
+            if (depth == 0) return false;
+            depth -= 1;
+            if (depth == 0) return i + 1 == text.len;
+        },
+        else => {},
+    };
+    return false;
+}
+
+fn jsonStringEndScalarRef(text: []const u8, start: usize, at: usize) ?usize {
+    var in_string = false;
+    var escape = false;
+    for (text[start..at]) |c| {
+        if (escape) {
+            escape = false;
+        } else if (in_string) {
+            if (c == '\\') escape = true else if (c == '"') in_string = false;
+        } else if (c == '"') {
+            in_string = true;
+        }
+    }
+    if (!in_string) return null;
+    for (text[at..], at..) |c, i| {
+        if (escape) {
+            escape = false;
+        } else if (c == '\\') {
+            escape = true;
+        } else if (c == '"') {
+            return i + 1;
+        }
+    }
+    return never;
+}
+
+test "tool_syntax: SIMD balancedJsonObject, bracesCloseObject, and jsonStringEnd match scalar reference across lanes and lengths" {
+    const lengths = [_]usize{ 0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 257 };
+    var buf: [300]u8 = undefined;
+
+    // 1. Plain filler + balanced object at every length and closing brace at every lane 0..15 + tail.
+    for (lengths) |len| {
+        @memset(buf[0..len], 'a');
+        try testing.expectEqual(balancedJsonObjectScalarRef(buf[0..len]), balancedJsonObject(buf[0..len]));
+        try testing.expectEqual(bracesCloseObjectScalarRef(buf[0..len]), bracesCloseObject(buf[0..len]));
+        if (len >= 2) {
+            buf[0] = '{';
+            buf[len - 1] = '}';
+            const want = balancedJsonObjectScalarRef(buf[0..len]);
+            const got = balancedJsonObject(buf[0..len]);
+            try testing.expectEqual(want != null, got != null);
+            if (want) |w| try testing.expectEqualStrings(w, got.?);
+            try testing.expectEqual(bracesCloseObjectScalarRef(buf[0..len]), bracesCloseObject(buf[0..len]));
+        }
+    }
+
+    // 2. Quoted strings with `\"`, `\\`, `{`, `}` at every lane 0..16, straddling 15->16, and in tail.
+    const specials = [_][]const u8{ "\"", "\\\"", "\\\\\"", "\\", "{", "}", "}\"", "{\"" };
+    for (specials) |sp| {
+        for (0..18) |lane| {
+            @memset(buf[0..64], 'x');
+            buf[0] = '{';
+            buf[1] = '"';
+            buf[2] = 'k';
+            buf[3] = '"';
+            buf[4] = ':';
+            buf[5] = '"';
+            @memcpy(buf[6 + lane ..][0..sp.len], sp);
+            buf[50] = '"';
+            buf[51] = '}';
+            const s = buf[0..64];
+            const want = balancedJsonObjectScalarRef(s);
+            const got = balancedJsonObject(s);
+            try testing.expectEqual(want != null, got != null);
+            if (want) |w| try testing.expectEqualStrings(w, got.?);
+            try testing.expectEqual(bracesCloseObjectScalarRef(s), bracesCloseObject(s));
+            for ([_]usize{ 0, 1, 6, 6 + lane, 20, 22, 32, 50, 52, 64 }) |at| {
+                try testing.expectEqual(jsonStringEndScalarRef(s, 0, at), jsonStringEnd(s, 0, at));
+            }
+        }
+    }
+
+    // 3. Unterminated string and deeply nested braces across 16-byte boundaries.
+    const tricky = [_][]const u8{
+        "",
+        "{}",
+        "{   \"0123456789abcdef\": \"0123456789abcdef\\\"0123456789abcdef}\"   } extra",
+        "{\"a\":\"unterminated 0123456789abcdef0123456789abcdef",
+        "{\"a\":\"0123456789abcde\\\"",
+        "{\"a\":{\"b\":{\"c\":\"0123456789abcdef\"}}}",
+        "}{}",
+        "{\"a\":1}{\"b\":2}",
+    };
+    for (tricky) |s| {
+        const want = balancedJsonObjectScalarRef(s);
+        const got = balancedJsonObject(s);
+        try testing.expectEqual(want != null, got != null);
+        if (want) |w| try testing.expectEqualStrings(w, got.?);
+        try testing.expectEqual(bracesCloseObjectScalarRef(s), bracesCloseObject(s));
+        for (0..s.len + 1) |at| {
+            try testing.expectEqual(jsonStringEndScalarRef(s, 0, at), jsonStringEnd(s, 0, at));
+        }
+    }
 }
