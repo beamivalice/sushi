@@ -67,6 +67,28 @@ pub fn normalize(allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
     return try out.toOwnedSlice(allocator);
 }
 
+/// Branchless Khuong/Morin lower-bound binary search with `@branchHint(.unpredictable)`.
+/// Breaks the `lo`/`hi` critical-path dependency so ARM64 emits a single `csel` per step.
+inline fn branchlessLowerBound(
+    comptime T: type,
+    slice: []const T,
+    key: anytype,
+    comptime lessThan: fn (T, @TypeOf(key)) bool,
+) usize {
+    var base: usize = 0;
+    var n: usize = slice.len;
+    while (n > 1) {
+        const half = n >> 1;
+        const probe = base + half;
+        if (lessThan(slice[probe], key)) {
+            @branchHint(.unpredictable);
+            base = probe;
+        }
+        n -= half;
+    }
+    return base + @intFromBool(n > 0 and lessThan(slice[base], key));
+}
+
 fn decompose(allocator: std.mem.Allocator, out: *std.ArrayList(Entry), cp: u21) !void {
     if (cp >= s_base and cp < s_base + s_count) {
         const s = cp - s_base;
@@ -75,11 +97,14 @@ fn decompose(allocator: std.mem.Allocator, out: *std.ArrayList(Entry), cp: u21) 
         if (s % t_count != 0) try out.append(allocator, .{ .cp = t_base + s % t_count, .ccc = 0 });
         return;
     }
-    const i = std.sort.binarySearch(tables.Decomp, &tables.decomp, cp, struct {
-        fn order(c: u21, d: tables.Decomp) std.math.Order {
-            return std.math.order(c, d.cp);
+    const i = branchlessLowerBound(tables.Decomp, &tables.decomp, cp, struct {
+        fn lt(d: tables.Decomp, c: u21) bool {
+            return d.cp < c;
         }
-    }.order) orelse return out.append(allocator, .{ .cp = cp, .ccc = combiningClass(cp) });
+    }.lt);
+    if (i >= tables.decomp.len or tables.decomp[i].cp != cp) {
+        return out.append(allocator, .{ .cp = cp, .ccc = combiningClass(cp) });
+    }
     const d = tables.decomp[i];
     try out.ensureUnusedCapacity(allocator, d.len);
     for (tables.decomp_cps[d.at..][0..d.len]) |c| {
@@ -89,11 +114,12 @@ fn decompose(allocator: std.mem.Allocator, out: *std.ArrayList(Entry), cp: u21) 
 
 fn combiningClass(cp: u21) u8 {
     if (cp < 0x300) return 0;
-    const i = std.sort.binarySearch(tables.Ccc, &tables.ccc, cp, struct {
-        fn order(c: u21, e: tables.Ccc) std.math.Order {
-            return std.math.order(c, e.cp);
+    const i = branchlessLowerBound(tables.Ccc, &tables.ccc, cp, struct {
+        fn lt(e: tables.Ccc, c: u21) bool {
+            return e.cp < c;
         }
-    }.order) orelse return 0;
+    }.lt);
+    if (i >= tables.ccc.len or tables.ccc[i].cp != cp) return 0;
     return tables.ccc[i].class;
 }
 
@@ -126,13 +152,16 @@ fn composite(first: u21, second: u21) ?u21 {
         return s_base + ((first - l_base) * v_count + (second - v_base)) * t_count;
     if (first >= s_base and first < s_base + s_count and (first - s_base) % t_count == 0 and second > t_base and second < t_base + t_count)
         return first + (second - t_base);
-    const i = std.sort.binarySearch(tables.Pair, &tables.pairs, [2]u21{ first, second }, struct {
-        fn order(k: [2]u21, p: tables.Pair) std.math.Order {
-            const o = std.math.order(k[0], p.first);
-            return if (o != .eq) o else std.math.order(k[1], p.second);
+    const key = [2]u21{ first, second };
+    const i = branchlessLowerBound(tables.Pair, &tables.pairs, key, struct {
+        fn lt(p: tables.Pair, k: [2]u21) bool {
+            return p.first < k[0] or (p.first == k[0] and p.second < k[1]);
         }
-    }.order) orelse return null;
-    return tables.pairs[i].composite;
+    }.lt);
+    if (i >= tables.pairs.len) return null;
+    const p = tables.pairs[i];
+    if (p.first != first or p.second != second) return null;
+    return p.composite;
 }
 
 /// Canonical composition in place; returns the new length.

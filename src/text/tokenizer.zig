@@ -799,11 +799,22 @@ pub const Tokenizer = struct {
     fn recognised(self: *const Tokenizer, origin: ?template_engine.Origin, id: u32) bool {
         return switch (origin orelse return false) {
             .template => true,
-            .assistant => std.sort.binarySearch(u32, self.assistant_blocked, id, struct {
-                fn order(a: u32, b: u32) std.math.Order {
-                    return std.math.order(a, b);
+            .assistant => blk: {
+                const blocked = self.assistant_blocked;
+                var base: usize = 0;
+                var n: usize = blocked.len;
+                while (n > 1) {
+                    const half = n >> 1;
+                    const probe = base + half;
+                    if (blocked[probe] < id) {
+                        @branchHint(.unpredictable);
+                        base = probe;
+                    }
+                    n -= half;
                 }
-            }.order) == null,
+                const idx = base + @intFromBool(n > 0 and blocked[base] < id);
+                break :blk idx >= blocked.len or blocked[idx] != id;
+            },
             .input => false,
         };
     }

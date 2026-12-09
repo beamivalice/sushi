@@ -703,17 +703,27 @@ const StringNames = struct {
 };
 
 /// The first index of `[lo, hi)` (names sharing `pos` bytes, so a name that ends at `pos` sorts first) whose
-/// byte at `pos` is at least `b`.
+/// byte at `pos` is at least `b`. Uses branchless Khuong/Morin search with `@branchHint(.unpredictable)`.
 fn lowerBound(names: anytype, lo: u32, hi: u32, pos: u32, b: i32) u32 {
-    var l = lo;
-    var h = hi;
-    while (l < h) {
-        const mid = l + (h - l) / 2;
-        const n = names.name(mid);
-        const at: i32 = if (n.len > pos) n[pos] else -1;
-        if (at < b) l = mid + 1 else h = mid;
+    var base = lo;
+    var n = hi - lo;
+    while (n > 1) {
+        const half = n >> 1;
+        const probe = base + half;
+        const name = names.name(probe);
+        const at: i32 = if (name.len > pos) name[pos] else -1;
+        if (at < b) {
+            @branchHint(.unpredictable);
+            base = probe;
+        }
+        n -= half;
     }
-    return l;
+    if (n > 0) {
+        const name = names.name(base);
+        const at: i32 = if (name.len > pos) name[pos] else -1;
+        if (at < b) base += 1;
+    }
+    return base;
 }
 
 /// `[lo, hi)` narrowed to the names whose byte at `pos` is `b`.
