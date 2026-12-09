@@ -172,7 +172,7 @@ pub const SocketWriter = struct {
         const limit: std.posix.timeval = .{ .sec = @intCast(@divTrunc(sock_ms, 1000)), .usec = @intCast(@rem(sock_ms, 1000) * 1000) };
         const rc = std.posix.system.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, @ptrCast(&limit), @sizeOf(std.posix.timeval));
         const err = std.posix.errno(rc);
-        if (err != .SUCCESS and err != .INVAL and err != .CONNRESET) {
+        if (err != .SUCCESS and err != .INVAL and err != .CONNRESET and err != .NOTCONN and err != .PIPE) {
             log.warn("[http] a connection's writes stay unbounded: SO_SNDTIMEO refused ({t})\n", .{err});
         }
         return .{ .fd = fd, .io = io, .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };

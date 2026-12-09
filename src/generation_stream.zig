@@ -3465,6 +3465,10 @@ test "nonStreamingViaScheduler: preserves head and continuation logprobs across 
     }});
     defer feeder.join();
 
+    const saved_cont = server_state.continueAfterThought();
+    server_state.setContinueAfterThought(true);
+    defer server_state.setContinueAfterThought(saved_cont);
+
     const r: ThoughtResume = .{
         .chat_config = &chat_cfg,
         .messages = &.{user},
