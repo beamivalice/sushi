@@ -771,6 +771,26 @@ const ProjectionBudget = struct {
 
 /// A forward over one request's state, which `cache.step` mirrors. Logits are the last row. A slot's forward runs its
 /// request's state; a context without one (a load's warm, the CLI) runs the state lent around it, else the model's own.
+/// Resolves sharded greedy-head and suppress-mask state in lockstep across TP ranks:
+/// - On a leader / single rank, if suppression was requested (`ctx.allow_suppress` and `self.suppress_mask != null`)
+///   yet `prepareSuppressSlice` fails, falls back to `greedy_head = false` before broadcasting flags so all ranks
+///   stay on `allGatherVocab` instead of silently bypassing suppression.
+/// - On a TP follower, if the leader requested masked greedy head (`argmax_only` + `allow_suppress`) and the
+///   follower cannot prepare its local suppress slice, fails loudly with `Dsv41InvalidTpPayload`.
+pub fn resolveGreedyHead(self: *Trunk, m: *dsv41_model.Model, ctx: *const ForwardCtx) !struct { greedy_head: bool, use_suppress: bool } {
+    var greedy_head = ctx.argmax_only and !ctx.want_logprobs and m.vocabSharded() and m.tap == null and m.trace == null and !m.skip_head;
+    const use_suppress = if (greedy_head and ctx.allow_suppress) blk_sup: {
+        if (self.suppress_mask) |sm| break :blk_sup try m.prepareSuppressSlice(sm);
+        break :blk_sup false;
+    } else false;
+    if ((tp.on() and !tp.isLead()) or (tp.isFollower() and m.vocabSharded())) {
+        if (ctx.argmax_only and ctx.allow_suppress and !use_suppress) return error.Dsv41InvalidTpPayload;
+    } else if (greedy_head and ctx.allow_suppress and self.suppress_mask != null and !use_suppress) {
+        greedy_head = false;
+    }
+    return .{ .greedy_head = greedy_head, .use_suppress = use_suppress };
+}
+
 pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *dsv41_model.Model) !mlx.mlx_array {
     const req_opt = dsv41_state.requestOf(ctx);
     const scope = try dsv41_model.enterForward(m, req_opt);
@@ -815,12 +835,10 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
     const prev_want_lp = m.want_logprobs;
     const prev_greedy = m.greedy_head;
     const prev_use_sup = m.use_suppress;
+    const gh = try resolveGreedyHead(self, m, ctx);
     m.want_logprobs = ctx.want_logprobs;
-    m.greedy_head = ctx.argmax_only and !ctx.want_logprobs and m.vocabSharded() and m.tap == null and m.trace == null and !m.skip_head;
-    m.use_suppress = if (m.greedy_head and ctx.allow_suppress) blk_sup: {
-        if (self.suppress_mask) |sm| break :blk_sup try m.prepareSuppressSlice(sm);
-        break :blk_sup false;
-    } else false;
+    m.greedy_head = gh.greedy_head;
+    m.use_suppress = gh.use_suppress;
     defer {
         m.want_logprobs = prev_want_lp;
         m.greedy_head = prev_greedy;
@@ -911,12 +929,10 @@ fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host:
     const prev_want_lp = m.want_logprobs;
     const prev_greedy = m.greedy_head;
     const prev_use_sup = m.use_suppress;
+    const gh = try resolveGreedyHead(self, m, ctx);
     m.want_logprobs = ctx.want_logprobs;
-    m.greedy_head = ctx.argmax_only and !ctx.want_logprobs and m.vocabSharded() and m.tap == null and m.trace == null and !m.skip_head;
-    m.use_suppress = if (m.greedy_head and ctx.allow_suppress) blk_sup: {
-        if (self.suppress_mask) |sm| break :blk_sup try m.prepareSuppressSlice(sm);
-        break :blk_sup false;
-    } else false;
+    m.greedy_head = gh.greedy_head;
+    m.use_suppress = gh.use_suppress;
     defer {
         m.want_logprobs = prev_want_lp;
         m.greedy_head = prev_greedy;
@@ -1270,8 +1286,8 @@ pub fn dsv41DraftMeasured(self: *Trunk, ctx: *ForwardCtx, t1: u32, limit: ?u32, 
     return dsv41_forward.draftMeasured(m, t1, .conf, limit, meter);
 }
 
-/// Advances the request by `ids` (`[t1, drafts...]`) as a chunk `dsv41Finish` trims; the logits of every row,
-/// f32 `[1, L, vocab]`.
+/// Advances the request by `ids` (`[t1, drafts...]`) as a chunk `dsv41Finish` trims; returns f32 `[1, L, vocab]`
+/// logits, or `[L]` uint32 global argmax token ids when sharded greedy verify applies (`ctx.argmax_only`).
 pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.mlx_array {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     ProjectionBudget.trimIfPending(m);
@@ -1286,12 +1302,10 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
     const prev_want_lp = m.want_logprobs;
     const prev_greedy = m.greedy_head;
     const prev_use_sup = m.use_suppress;
+    const gh = try resolveGreedyHead(self, m, ctx);
     m.want_logprobs = ctx.want_logprobs;
-    m.greedy_head = ctx.argmax_only and !ctx.want_logprobs and m.vocabSharded() and m.tap == null and m.trace == null and !m.skip_head;
-    m.use_suppress = if (m.greedy_head and ctx.allow_suppress) blk_sup: {
-        if (self.suppress_mask) |sm| break :blk_sup try m.prepareSuppressSlice(sm);
-        break :blk_sup false;
-    } else false;
+    m.greedy_head = gh.greedy_head;
+    m.use_suppress = gh.use_suppress;
     defer {
         m.want_logprobs = prev_want_lp;
         m.greedy_head = prev_greedy;
@@ -2883,4 +2897,192 @@ test "dsv41 serving: warmJoinedEngramEarly gates on pool/cache and warms RowCach
 
     // 3. All rows already cached -> returns null immediately (zero redundant I/O).
     try t.expect(warmJoinedEngramEarly(&m, &reqs, &slices) == null);
+}
+
+test "dsv41VerifyImpl: multi-row sharded greedy verify respects suppress_mask, warms 0 late PSOs, and enforces leader/follower lockstep" {
+    const t = std.testing;
+    const core = @import("../tensor/core.zig");
+    try mlx.requireGpu();
+    const was_eng = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_eng);
+
+    const saved_size = tp.size;
+    const saved_rank = tp.rank;
+    const saved_sup = tp.suppress_lead;
+    defer {
+        tp.size = saved_size;
+        tp.rank = saved_rank;
+        tp.suppress_lead = saved_sup;
+    }
+    tp.size = 2;
+    tp.rank = 0;
+    tp.suppress_lead = true;
+
+    const es = mlx.engine.stream();
+    const V: usize = 256;
+    const loc_v: usize = 128;
+    const D: usize = 16;
+
+    var emb_arr: mlx.mlx_array = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(emb_arr);
+    var head_arr: mlx.mlx_array = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(head_arr);
+    var norm_arr: mlx.mlx_array = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(norm_arr);
+    {
+        const h = mlx.engine.enter(es);
+        defer h.end();
+        // Distinct row embeddings for tokens 0, 1, 2 so each verify row picks a distinct, deterministic argmax.
+        var emb_data = try t.allocator.alloc(f32, V * D);
+        defer t.allocator.free(emb_data);
+        @memset(emb_data, 0);
+        emb_data[0 * D + 0] = 1.0; // token 0 -> dim 0
+        emb_data[1 * D + 1] = 1.0; // token 1 -> dim 1
+        emb_data[2 * D + 2] = 1.0; // token 2 -> dim 2
+        emb_arr = try mlx.newData(emb_data.ptr, &[_]c_int{ @intCast(V), @intCast(D) }, .float32);
+
+        // Local head shard [loc_v=128, D=16]:
+        // - dim 0: token 17 highest (5.0), token 23 second (3.0)
+        // - dim 1: token 41 highest (6.0), token 42 second (4.0)
+        // - dim 2: token 99 highest (7.0), token 100 second (4.5)
+        var head_data = try t.allocator.alloc(f32, loc_v * D);
+        defer t.allocator.free(head_data);
+        @memset(head_data, 0);
+        head_data[17 * D + 0] = 5.0;
+        head_data[23 * D + 0] = 3.0;
+        head_data[41 * D + 1] = 6.0;
+        head_data[42 * D + 1] = 4.0;
+        head_data[99 * D + 2] = 7.0;
+        head_data[100 * D + 2] = 4.5;
+        head_arr = try mlx.newData(head_data.ptr, &[_]c_int{ @intCast(loc_v), @intCast(D) }, .float32);
+
+        const norm_data: [D]f32 = @splat(1.0);
+        norm_arr = try mlx.newData(&norm_data, &[_]c_int{@intCast(D)}, .float32);
+    }
+
+    const model = try t.allocator.create(dsv41_model.Model);
+    model.* = .{
+        .gpa = t.allocator,
+        .s = es,
+        .cfg = .{
+            .layers = 0,
+            .window = 8,
+            .n_mtp = 0,
+            .dim = D,
+            .hc_mult = 4,
+            .vocab = V,
+            .max_pos = 64,
+            .eps = 1e-6,
+        },
+        .on_engine = true,
+        .serves_rows = false,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = emb_arr },
+        .head = .{ .w = head_arr },
+        .norm = norm_arr,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = mlx.mlx_array_new() },
+        .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
+        .head_plan = try tp.SlicePlan.initWithVocab(0, 2, 2, 256, V),
+        .vocab_lo = 0,
+        .vocab_hi = loc_v,
+        .logits_rows = 8,
+    };
+    defer model.deinit();
+
+    // 1. warmOwnGreedyHead (also invoked by warmKernelsFor) precompiles all three greedy-head PSOs
+    //    (dsv41_local_argmax_fast, dsv41_local_argmax_masked, dsv41_global_pick_u32) before seal.
+    //    First warm the 0-layer trunk/head PSOs with a non-greedy verify, then verify warmOwnGreedyHead
+    //    eliminates all late PSO compiles on both unmasked and masked sharded greedy verify.
+    try dsv41_warm.warmOwnGreedyHead(model);
+
+    var xfm = @import("../test_support.zig").testTrunk("");
+    xfm.s = es;
+    xfm.expert_stream = null;
+    xfm.suppress_mask = null;
+    xfm.arch_state.dsv41.model = model;
+
+    var kv_cache = try trunk_mod.KVCache.init(t.allocator, 0);
+    defer kv_cache.deinit();
+    var moe_off: usize = 0;
+    var ctx: ForwardCtx = .{
+        .cache = &kv_cache,
+        .moe_seq_offset = &moe_off,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+        .argmax_only = true,
+        .allow_suppress = true,
+    };
+
+    const verify_ids = [_]u32{ 0, 1, 2 };
+
+    // 2. Unmasked multi-row sharded greedy verify returns [3] uint32 = {17, 41, 99}.
+    {
+        xfm.suppress_mask = null;
+        const picks = try dsv41VerifyImpl(&xfm, &ctx, &verify_ids);
+        defer _ = mlx.mlx_array_free(picks);
+        try mlx.check(mlx.mlx_array_eval(picks));
+        try t.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(picks));
+        try t.expectEqual(@as(usize, 1), mlx.mlx_array_ndim(picks));
+        try t.expectEqual(@as(usize, 3), mlx.mlx_array_size(picks));
+        const got = mlx.mlx_array_data_uint32(picks) orelse return error.TestUnexpectedResult;
+        try t.expectEqualSlices(u32, &.{ 17, 41, 99 }, got[0..3]);
+        try dsv41FinishImpl(&xfm, &ctx, 0);
+        kv_cache.step = model.dec_state.?.n;
+    }
+
+    // Seal after trunk/embed/head warmed: masked greedy verify (which has NOT run yet) must compile 0
+    // new PSOs because warmOwnGreedyHead already warmed dsv41_local_argmax_masked!
+    const pso_before_masked = core.pipelines;
+    mlx.engine.seal(true);
+    defer mlx.engine.seal(false);
+
+    // 3. Masked multi-row sharded greedy verify suppressing {17, 99} returns {23, 41, 100} with 0 late PSOs.
+    {
+        var mask_buf: [V]bool = @splat(false);
+        mask_buf[17] = true;
+        mask_buf[99] = true;
+        const mask_sh = [_]c_int{@intCast(V)};
+        const full_mask = mlx.mlx_array_new_data(&mask_buf, &mask_sh, 1, .bool_);
+        defer _ = mlx.mlx_array_free(full_mask);
+        xfm.suppress_mask = full_mask;
+
+        const picks = try dsv41VerifyImpl(&xfm, &ctx, &verify_ids);
+        defer _ = mlx.mlx_array_free(picks);
+        try mlx.check(mlx.mlx_array_eval(picks));
+        try t.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(picks));
+        try t.expectEqual(@as(usize, 3), mlx.mlx_array_size(picks));
+        try t.expectEqual(pso_before_masked, core.pipelines);
+        const got = mlx.mlx_array_data_uint32(picks) orelse return error.TestUnexpectedResult;
+        try t.expectEqualSlices(u32, &.{ 23, 41, 100 }, got[0..3]);
+        try dsv41FinishImpl(&xfm, &ctx, 0);
+        kv_cache.step = model.dec_state.?.n;
+    }
+
+    // 4. Undersized suppress_mask on leader: resolveGreedyHead falls back to greedy_head=false
+    //    (preventing silent unmasked bypass and keeping leader/follower lockstep on allGatherVocab).
+    const tiny_data = [_]bool{true};
+    const tiny_sh = [_]c_int{1};
+    const tiny_mask = mlx.mlx_array_new_data(&tiny_data, &tiny_sh, 1, .bool_);
+    defer _ = mlx.mlx_array_free(tiny_mask);
+    {
+        xfm.suppress_mask = tiny_mask;
+        const gh = try resolveGreedyHead(&xfm, model, &ctx);
+        try t.expect(!gh.greedy_head);
+        try t.expect(!gh.use_suppress);
+    }
+
+    // 5. TP follower (rank=1, size=2) with argmax_only=true & allow_suppress=true fails loudly with
+    //    Dsv41InvalidTpPayload when suppress_mask is missing or undersized instead of running unmasked.
+    {
+        tp.rank = 1;
+        defer tp.rank = 0;
+        xfm.suppress_mask = null;
+        try t.expectError(error.Dsv41InvalidTpPayload, dsv41VerifyImpl(&xfm, &ctx, &verify_ids));
+        xfm.suppress_mask = tiny_mask;
+        try t.expectError(error.Dsv41InvalidTpPayload, dsv41VerifyImpl(&xfm, &ctx, &verify_ids));
+    }
 }

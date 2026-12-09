@@ -63,6 +63,7 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
             }
         }
     };
+    if (scope == .all or !m.onEngine()) try warmOwnGreedyHead(m);
     var ids: [exl3.kernels.DECODE_ROWS_MAX]u32 = undefined;
     for (&ids, 0..) |*t, i| t.* = @intCast(i % m.cfg.vocab);
     // With decode on the engine, MLX runs no forward, so only the engine's decode widths are warmed.
@@ -527,6 +528,24 @@ fn warmOwnLoopWindow(m: *Model, t1: u32) !void {
         try warmBudget(m, 2);
         try warmRun(try dsv41_model.extend(m, &two, .last));
     }
+}
+
+/// Warms the sharded greedy-head PSOs (`dsv41_local_argmax_fast`, `dsv41_local_argmax_masked`,
+/// and `dsv41_global_pick_u32`) before `core.seal()`: Static TP4 skips the greedy head during `.dry`,
+/// and Adaptive TP4 dry-probes with `use_suppress == false`.
+pub fn warmOwnGreedyHead(m: *Model) !void {
+    if (!(m.vocabSharded() or m.adaptive_tp)) return;
+    const was = if (m.onEngine()) dsv41_model.ownBegin(m) else m.s;
+    defer if (m.onEngine()) dsv41_model.ownEnd(m, was);
+    if (!mlx.streamIsGpu(m.s)) return;
+    var sc = m.scope();
+    defer sc.deinit();
+    const logits = try sc.zeros(&.{ 1, 128 }, .float32);
+    const mask = try sc.zeros(&.{128}, .uint8);
+    const fast = try kernels.localMaxIdxMasked(&sc, logits, 0, null);
+    const masked = try kernels.localMaxIdxMasked(&sc, logits, 0, mask);
+    const pick = try kernels.globalPickU32Rows(&sc, fast, 1);
+    try evalAll(&.{ fast, masked, pick });
 }
 
 /// The forwards a request runs on the engine of our own, whose pipelines are its own to compile: a one-row step and,

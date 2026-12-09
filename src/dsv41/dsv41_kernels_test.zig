@@ -3045,6 +3045,72 @@ test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expa
                     try expectBitEqual("hcExpandFusedInto L=1", got_ip, want);
                 }
             }
+            // Expanded hcExpandFusedInto coverage on Cooler: L=2..6 (tg=32) + L=NARROW_ROWS+1 (tg=256),
+            // .bfloat16 and .float32, plus non-sole / undersized / wrong-dtype rejection leaving dst unmutated.
+            if (on_engine) {
+                const D: c_int = 64;
+                const dsv41_store = @import("dsv41_store.zig");
+                const mlx_pages = @import("../mlx_pages.zig");
+                for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
+                    for ([_]c_int{ 2, 3, 4, 5, 6, @as(c_int, @intCast(w_mod.NARROW_ROWS + 1)) }) |L| {
+                        const x = try trialValues(&sc, &.{ L, 4, D }, dt, @intCast(300 + L), 1.25);
+                        const y = try trialValues(&sc, &.{ L, D }, dt, @intCast(340 + L), 0.9);
+                        const post = try trialValues(&sc, &.{ L, 4 }, .float32, @intCast(380 + L), 0.7);
+                        const comb = try trialValues(&sc, &.{ L, 4, 4 }, .float32, @intCast(420 + L), 0.5);
+                        const want = try hostOf(&sc, try hcExpandFused(&sc, x, y, post, comb));
+                        const dst = (try mlx_pages.ringBuffer(&.{ L * 4 * D, 1 }, dt, s)).array;
+                        defer _ = mlx.mlx_array_free(dst);
+                        try testing.expect(try kernels.hcExpandFusedInto(&sc, dst, x, y, post, comb));
+                        const view = try dsv41_store.viewFixed(dst, mlx.getShape(x), s);
+                        defer _ = mlx.mlx_array_free(view);
+                        const got_ip = try hostOf(&sc, view);
+                        try expectBitEqual("hcExpandFusedInto L/dt", got_ip, want);
+                    }
+                }
+                // Rejection checks: non-sole dst, undersized dst, wrong-dtype dst, wrong-dtype y must return false
+                // without mutating dst bytes.
+                const x_r = try trialValues(&sc, &.{ 3, 4, D }, .bfloat16, 450, 1.0);
+                const y_r = try trialValues(&sc, &.{ 3, D }, .bfloat16, 451, 1.0);
+                const y_f32 = try trialValues(&sc, &.{ 3, D }, .float32, 452, 1.0);
+                const post_r = try trialValues(&sc, &.{ 3, 4 }, .float32, 453, 0.5);
+                const comb_r = try trialValues(&sc, &.{ 3, 4, 4 }, .float32, 454, 0.5);
+                // a) Non-sole dst: an active view aliases dst, so hcExpandFusedInto returns false and dst stays zero.
+                {
+                    const dst = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D, 1 }, .bfloat16, s)).array;
+                    defer _ = mlx.mlx_array_free(dst);
+                    const sentinel = try hostOf(&sc, dst);
+                    const alias = try dsv41_store.viewFixed(dst, &.{ 3, 4, D }, s);
+                    defer _ = mlx.mlx_array_free(alias);
+                    try testing.expect(!try kernels.hcExpandFusedInto(&sc, dst, x_r, y_r, post_r, comb_r));
+                    const after = try hostOf(&sc, dst);
+                    try expectBitEqual("hcExpandFusedInto non-sole unmutated", after, sentinel);
+                }
+                // b) Undersized dst.
+                {
+                    const small = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D - 1, 1 }, .bfloat16, s)).array;
+                    defer _ = mlx.mlx_array_free(small);
+                    const sentinel = try hostOf(&sc, small);
+                    try testing.expect(!try kernels.hcExpandFusedInto(&sc, small, x_r, y_r, post_r, comb_r));
+                    const after = try hostOf(&sc, small);
+                    try expectBitEqual("hcExpandFusedInto undersized unmutated", after, sentinel);
+                }
+                // c) Wrong-dtype dst and wrong-dtype y.
+                {
+                    const wrong_dst = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D, 1 }, .float32, s)).array;
+                    defer _ = mlx.mlx_array_free(wrong_dst);
+                    const sentinel = try hostOf(&sc, wrong_dst);
+                    try testing.expect(!try kernels.hcExpandFusedInto(&sc, wrong_dst, x_r, y_r, post_r, comb_r));
+                    const after = try hostOf(&sc, wrong_dst);
+                    try expectBitEqual("hcExpandFusedInto wrong-dtype dst unmutated", after, sentinel);
+
+                    const ok_dst = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D, 1 }, .bfloat16, s)).array;
+                    defer _ = mlx.mlx_array_free(ok_dst);
+                    const sentinel2 = try hostOf(&sc, ok_dst);
+                    try testing.expect(!try kernels.hcExpandFusedInto(&sc, ok_dst, x_r, y_f32, post_r, comb_r));
+                    const after2 = try hostOf(&sc, ok_dst);
+                    try expectBitEqual("hcExpandFusedInto wrong-dtype y unmutated", after2, sentinel2);
+                }
+            }
         }
     }
 
@@ -3471,6 +3537,17 @@ test "dsv41 globalPickU32Rows: multi-row sharded argmax matches full-vocab argma
     for (0..L) |row| {
         try testing.expectEqual(want[row], @as(u32, @bitCast(got[row])));
     }
+
+    // Shape & divisibility validation in globalPickU32Rows.
+    try testing.expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, gathered, 0));
+    const flat1d = try sc.zeros(&.{64}, .uint32);
+    try testing.expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, flat1d, 1));
+    const bad_cols = try sc.zeros(&.{ 64, 3 }, .uint32);
+    try testing.expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, bad_cols, 1));
+    const empty_2d = try sc.zeros(&.{ 0, 2 }, .uint32);
+    try testing.expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, empty_2d, 2));
+    const bad_div = try sc.zeros(&.{ 3 * 32 + 1, 2 }, .uint32);
+    try testing.expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, bad_div, 3));
 }
 
 test "dsv41 markovStepBatch: matches markovStepWith bit-for-bit on Cooler and MLX across aligned/odd R, write_row, ties, and bounds" {
@@ -3638,6 +3715,27 @@ test "dsv41 gateLogits: L=17, 24, 32 parity against gateLogitsWide and bit-exact
         try expectLe("gateLogits L=17..32 vs gateLogitsWide", relErrF(got, wide), 1e-4);
         // Row 0 at L=17, 24, 32 must be bit-identical to L=1.
         try expectBitEqual("gateLogits row 0 width invariance", got[0..E], ref_1);
+    }
+
+    // Multi-row 8-row loop coverage: L=2..8 (single tg.y=0) and L=9 (tg.y=1 partial tail) + E % 4 != 0 (SGS=4 tail).
+    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 9 }) |L| {
+        const x = try sc.slice(x32, 0, 0, L);
+        const got = try sc_mod.hostF32(try gateLogits(&sc, x, w));
+        const wide = try sc_mod.hostF32(try moe_mod.gateLogitsWide(&sc, x, w));
+        try expectLe("gateLogits L=2..9 vs gateLogitsWide", relErrF(got, wide), 1e-4);
+        try expectBitEqual("gateLogits L=2..9 row 0 invariance", got[0..E], ref_1);
+    }
+    for ([_]usize{ 1, 3, 5, 13, 37 }) |odd_e| {
+        const w_odd = try sc.astype(try randn(&sc, &.{ ci(odd_e), 512 }, .float32, @intCast(320 + odd_e), 0.1), .bfloat16);
+        const x_odd = try sc.astype(try randn(&sc, &.{ 9, 512 }, .float32, @intCast(360 + odd_e), 1.5), .bfloat16);
+        const ref_odd1 = try sc_mod.hostF32(try gateLogits(&sc, try sc.slice(x_odd, 0, 0, 1), w_odd));
+        for ([_]usize{ 1, 2, 7, 8, 9 }) |L| {
+            const x_sub = try sc.slice(x_odd, 0, 0, L);
+            const got = try sc_mod.hostF32(try gateLogits(&sc, x_sub, w_odd));
+            const wide = try sc_mod.hostF32(try moe_mod.gateLogitsWide(&sc, x_sub, w_odd));
+            try expectLe("gateLogits odd E vs gateLogitsWide", relErrF(got, wide), 1e-4);
+            try expectBitEqual("gateLogits odd E row 0 invariance", got[0..odd_e], ref_odd1);
+        }
     }
 }
 

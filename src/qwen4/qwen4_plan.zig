@@ -1056,7 +1056,7 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         const deep = reach -| 1;
         const v_max: usize = @min(mtp_mod.MAX_DEPTH + 1, reach);
         if (v_max >= 2) {
-            var vr_buf: [4]usize = undefined;
+            var vr_buf: [5]usize = undefined;
             for (verifyProbeWidths(v_max, &vr_buf)) |vr| {
                 try measureProbe(xfm, p, &p.narrow, .{
                     .kind = .verify,
@@ -1242,9 +1242,9 @@ fn preThresholdWidths(
     return buf[0..len];
 }
 
-/// Deduplicated serial verify probe widths covering `2`, both sides of the non-NAX EXL3
-/// `projectRows` (`<= PROJECT_ROWS_MAX = 8`) -> `gemm_simdmat` (`>= 9`) cliff, and `v_max`.
-pub fn verifyProbeWidths(v_max: usize, buf: *[4]usize) []const usize {
+/// Deduplicated serial verify probe widths covering `2`, `6` (TP4 `wo_pair` ceiling), both sides of
+/// the non-NAX EXL3 `projectRows` (`<= PROJECT_ROWS_MAX = 8`) -> `gemm_simdmat` (`>= 9`) cliff, and `v_max`.
+pub fn verifyProbeWidths(v_max: usize, buf: *[5]usize) []const usize {
     return plan.cliffs.verifyCliffWidths(v_max, buf);
 }
 
@@ -2039,13 +2039,14 @@ test "qwen4 plan: narrowMaxRows gates multi-row narrow execution on loaded MTP h
 
 test "qwen4 plan: verifyProbeWidths and lmSpanProbeWidths cover the non-NAX PROJECT_ROWS_MAX (8 -> 9) cliff" {
     const t = std.testing;
-    var vr_buf: [4]usize = undefined;
+    var vr_buf: [5]usize = undefined;
     try t.expectEqualSlices(usize, &.{}, verifyProbeWidths(0, &vr_buf));
     try t.expectEqualSlices(usize, &.{}, verifyProbeWidths(1, &vr_buf));
     try t.expectEqualSlices(usize, &.{2}, verifyProbeWidths(2, &vr_buf));
-    try t.expectEqualSlices(usize, &.{ 2, 8 }, verifyProbeWidths(8, &vr_buf));
-    try t.expectEqualSlices(usize, &.{ 2, 8, 9 }, verifyProbeWidths(9, &vr_buf));
-    try t.expectEqualSlices(usize, &.{ 2, 8, 9, 12 }, verifyProbeWidths(12, &vr_buf));
+    try t.expectEqualSlices(usize, &.{ 2, 6 }, verifyProbeWidths(6, &vr_buf));
+    try t.expectEqualSlices(usize, &.{ 2, 6, 8 }, verifyProbeWidths(8, &vr_buf));
+    try t.expectEqualSlices(usize, &.{ 2, 6, 8, 9 }, verifyProbeWidths(9, &vr_buf));
+    try t.expectEqualSlices(usize, &.{ 2, 6, 8, 9, 12 }, verifyProbeWidths(12, &vr_buf));
 
     var lm_buf: [5]usize = undefined;
     try t.expectEqualSlices(usize, &.{ 17, 31 }, lmSpanProbeWidths(512, 17, 31, true, &lm_buf));

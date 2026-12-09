@@ -274,7 +274,7 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
     const verify_max: usize = @min(@as(usize, @intCast(fwd.verify_rows_max)), reach);
     if (drafts) {
         if (verify_max >= 2) {
-            var vrows_buf: [4]usize = undefined;
+            var vrows_buf: [5]usize = undefined;
             for (plan.cliffs.verifyCliffWidths(verify_max, &vrows_buf)) |vr| {
                 const n_deep = reach -| vr;
                 try measureProbe(m, p, .{ .rows = vr, .readout = .all, .keep_hidden = true, .kv = kv, .n = n_deep });

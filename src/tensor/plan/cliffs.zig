@@ -74,12 +74,13 @@ pub fn narrowCliffWidths(max_narrow: usize, out: *[5]usize) []usize {
     return out[0..len];
 }
 
-/// Deduplicated serial verify probe widths covering `{2, 8, 9, v_max}` (both sides of the non-NAX
-/// `PROJECT_ROWS_MAX` 8->9 EXL3 cliff).
-pub fn verifyCliffWidths(v_max: usize, out: *[4]usize) []usize {
+/// Deduplicated serial verify probe widths covering `{2, 6, 8, 9, v_max}` (the TP4 `wo_pair`
+/// `L=6` ceiling and both sides of the non-NAX `PROJECT_ROWS_MAX` 8->9 EXL3 cliff).
+pub fn verifyCliffWidths(v_max: usize, out: *[5]usize) []usize {
     if (v_max < 2) return out[0..0];
     var len: usize = 0;
     appendUnique(out, &len, 2, 2);
+    if (v_max >= 6) appendUnique(out, &len, 6, 2);
     appendUnique(out, &len, @min(project_rows_max, v_max), 2);
     appendUnique(out, &len, @min(project_rows_max + 1, v_max), 2);
     appendUnique(out, &len, v_max, 2);
@@ -164,12 +165,14 @@ test "plan cliffs: narrowCliffWidths and verifyCliffWidths cover non-NAX 8->9 an
     try t.expectEqualSlices(usize, &.{ 1, 2, 8, 9 }, narrowCliffWidths(9, &nbuf));
     try t.expectEqualSlices(usize, &.{ 1, 2, 8, 9, 16 }, narrowCliffWidths(16, &nbuf));
 
-    var vbuf: [4]usize = undefined;
+    var vbuf: [5]usize = undefined;
     try t.expectEqualSlices(usize, &.{}, verifyCliffWidths(1, &vbuf));
     try t.expectEqualSlices(usize, &.{2}, verifyCliffWidths(2, &vbuf));
-    try t.expectEqualSlices(usize, &.{ 2, 8 }, verifyCliffWidths(8, &vbuf));
-    try t.expectEqualSlices(usize, &.{ 2, 8, 9 }, verifyCliffWidths(9, &vbuf));
-    try t.expectEqualSlices(usize, &.{ 2, 8, 9, 12 }, verifyCliffWidths(12, &vbuf));
+    try t.expectEqualSlices(usize, &.{ 2, 5 }, verifyCliffWidths(5, &vbuf));
+    try t.expectEqualSlices(usize, &.{ 2, 6 }, verifyCliffWidths(6, &vbuf));
+    try t.expectEqualSlices(usize, &.{ 2, 6, 8 }, verifyCliffWidths(8, &vbuf));
+    try t.expectEqualSlices(usize, &.{ 2, 6, 8, 9 }, verifyCliffWidths(9, &vbuf));
+    try t.expectEqualSlices(usize, &.{ 2, 6, 8, 9, 12 }, verifyCliffWidths(12, &vbuf));
 }
 
 test "plan cliffs: wideCliffWidths, lmSpanCliffWidths, and draftBatchClampedWidths cover NAX INT8 and non-NAX cliffs" {

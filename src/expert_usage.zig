@@ -6,8 +6,8 @@ const flag_value = @import("flag_value.zig");
 pub const file_name = "expert_usage.json";
 
 /// A drop is a multiple of this. The router kernel pads to 32 lanes with a bounds check and the ragged pools take any
-/// slot count; the one expert-count tile left is `gateLogits`' 8 experts per threadgroup, so a multiple of 8 keeps
-/// the kept width on whole threadgroups. 16 is a multiple of it.
+/// slot count; the one expert-count tile left is `gateLogits`' 4 experts per threadgroup (`SGS = 4`), so a multiple of
+/// 8 (two threadgroups) keeps the kept width on whole threadgroups. 16 is a multiple of it.
 pub const granularity: u16 = 8;
 
 /// The widest router a drop covers (the window kernels hold one thread per expert).
