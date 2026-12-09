@@ -15,12 +15,12 @@
 const std = @import("std");
 const xxh3 = @import("xxh3.zig");
 const mlx = @import("mlx.zig");
-const prefix_vfs = @import("prefix_vfs.zig");
+const prefix_vfs = @import("prefix/store.zig");
 const st = @import("safetensors.zig");
 const log = @import("log.zig");
 
 const Allocator = std.mem.Allocator;
-const Vfs = prefix_vfs.Vfs;
+const Vfs = prefix_vfs.Store;
 const Segment = prefix_vfs.Segment;
 
 pub const MetaPair = st.MetaPair;

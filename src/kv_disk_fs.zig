@@ -1,19 +1,19 @@
-//! The SSD tier's file operations on the content-addressed layer (`prefix_vfs.zig`) at `<root>/v`.
-//! Every call takes an absolute path under the tier root and routes it through the VFS.
+//! The SSD tier's blob operations on the flat CAS store (`src/prefix/store.zig`) at `<root>/v`.
+//! Every call takes an absolute path under the tier root and routes it through `Store`.
 
 const std = @import("std");
 const io_util = @import("io_util.zig");
 const builtin = @import("builtin");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
-const prefix_vfs = @import("prefix_vfs.zig");
+const prefix_vfs = @import("prefix/store.zig");
 const vt = @import("prefix_vfs_tensors.zig");
 const safetensors = @import("safetensors.zig");
 const disk_writer = @import("kv_disk_writer.zig");
 const write_stats = @import("disk_write_stats.zig");
 
 const Allocator = std.mem.Allocator;
-const Vfs = prefix_vfs.Vfs;
+const Vfs = prefix_vfs.Store;
 
 var delete_failures: std.atomic.Value(u64) = .init(0);
 
@@ -209,10 +209,7 @@ pub const Fs = struct {
         const sub = self.rel(dir) orelse return error.BadPathName;
         const before = self.begin();
         defer self.counted(before, .meta);
-        self.vfs.deleteTree(sub) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        };
+        try self.vfs.deleteTree(sub);
     }
 
     /// Removes `dir` and everything below it from the VFS. Returns `true` when removed or already absent
@@ -252,21 +249,12 @@ pub const Fs = struct {
         const r = self.rel(path) orelse return error.BadPathName;
         const before = self.begin();
         defer self.counted(before, .meta);
-        if (truncate or self.vfs.stat(r) == null) {
-            try self.vfs.writeBytes(r, .meta, &.{});
-        }
-        try self.vfs.appendBytes(r, off, bytes);
-        try self.vfs.setLength(r, len);
+        try self.vfs.writeAt(r, truncate, off, bytes, len);
     }
 
-    /// Writes `bytes` to `tmp`, then renames it to `final`.
-    pub fn writeRenamed(self: *const Fs, tmp: []const u8, final: []const u8, bytes: []const u8) !void {
-        const t = self.rel(tmp) orelse return error.BadPathName;
-        const f = self.rel(final) orelse return error.BadPathName;
-        const before = self.begin();
-        defer self.counted(before, .meta);
-        try self.vfs.writeBytes(t, .meta, bytes);
-        try self.vfs.rename(t, f);
+    /// Atomically publishes `bytes` to `final` (no POSIX tmp+rename needed on the flat CAS store).
+    pub fn writeRenamed(self: *const Fs, _: []const u8, final: []const u8, bytes: []const u8) !void {
+        return self.writeInPlace(final, bytes, .meta);
     }
 
     /// Writes `bytes` over `path` in place, keeping its inode if it exists.
@@ -380,7 +368,7 @@ pub const Fs = struct {
         defer if (path_owned) |p| a.free(p);
         const payload = blk: {
             defer a.free(bytes);
-            break :blk try ownedBytes(a, bytes, kind);
+            break :blk try prefix_vfs.ownedBytes(a, bytes, kind);
         };
         const t = try self.vfs.hold(self.rel(path) orelse {
             payload.deinit(a);
@@ -417,22 +405,6 @@ pub const Fs = struct {
         self.vfs.compact() catch |err| log.warn("  [prefix-vfs] compacting the journal failed: {s}\n", .{@errorName(err)});
     }
 };
-
-fn ownedBytes(a: Allocator, bytes: []const u8, kind: write_stats.Kind) !prefix_vfs.OwnedPayload {
-    const views = try prefix_vfs.byteSegments(a, bytes);
-    defer a.free(views);
-    const segs = try a.alloc(prefix_vfs.Segment, views.len);
-    var made: usize = 0;
-    errdefer {
-        for (segs[0..made]) |sg| a.free(sg.bytes);
-        a.free(segs);
-    }
-    for (views, segs) |src, *dst| {
-        dst.* = .{ .bytes = try a.dupe(u8, src.bytes) };
-        made += 1;
-    }
-    return .{ .kind = kind, .segments = segs };
-}
 
 pub fn statFile(io: std.Io, abs_path: []const u8) ?std.Io.File.Stat {
     if (abs_path.len == 0 or !std.fs.path.isAbsolute(abs_path)) return null;

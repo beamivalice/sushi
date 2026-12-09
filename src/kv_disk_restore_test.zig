@@ -49,8 +49,8 @@ test "DiskTier: failed checkpoint manifest keeps index ownership" {
     const base = try tmpRoot(&tmp, io, &buf);
     var tier = try DiskTier.init(testing.allocator, io, base, "fp-owned", 0, 128);
     defer tier.deinit();
-    var staging: [64]u8 = undefined;
-    try kv_disk_fs.testMkdirAt(io, base, try std.fmt.bufPrint(&staging, "fp-owned/e1/meta.json.{d}.tmp", .{std.c.getpid()}));
+    tier.fs.vfs.fail_write_substr = "meta.json";
+    defer tier.fs.vfs.fail_write_substr = null;
     const tokens = try testing.allocator.alloc(u32, 600);
     @memset(tokens, 7);
     const positions = try testing.allocator.dupe(u32, &.{512});

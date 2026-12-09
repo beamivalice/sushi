@@ -54,6 +54,7 @@ const forbidden_prefixes = [_][]const u8{
 
 const shared_subdirs = [_][]const u8{
     "billing",
+    "prefix",
     "arch",
     "assets",
     "encoder",

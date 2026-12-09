@@ -182,6 +182,7 @@ const no_anytype_files = [_][]const u8{
 
 const shared_subdirs = [_][]const u8{
     "billing",
+    "prefix",
     "scheduler",
     "arch",
     "tensor",

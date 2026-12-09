@@ -2077,11 +2077,9 @@ pub fn Ops(comptime DiskTier: type) type {
             defer buf.deinit(self.allocator);
             try renderMeta(self, &buf, e);
             var ep = try EntryPath.init(self.root, e.id);
-            var ep_tmp = ep;
             const final_path = try ep.file("meta.json");
-            const tmp_path = try ep_tmp.format("meta.json.{d}.tmp", .{std.c.getpid()});
             errdefer self.stats.recordFailed(buf.items.len);
-            try self.fs.writeRenamed(tmp_path, final_path, buf.items);
+            try self.fs.writeInPlace(final_path, buf.items, .meta);
             self.stats.recordWritten(.meta, buf.items.len);
         }
 
