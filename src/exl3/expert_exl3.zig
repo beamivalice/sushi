@@ -370,24 +370,141 @@ pub fn unpackTile(words: []const u16, rate: Rate, out: *[TILE_VALUES]u16) void {
     }
 }
 
+const DecU16x8 = @Vector(8, u16);
+const DecU32x8 = @Vector(8, u32);
+const DecF16x8 = @Vector(8, f16);
+const DecF32x8 = @Vector(8, f32);
+const DecShift8 = @Vector(8, u5);
+
+inline fn halfSumScaled8(halves: DecU32x8, scale: DecF32x8) DecU16x8 {
+    const lo_bits: DecU16x8 = @truncate(halves);
+    const hi_bits: DecU16x8 = @truncate(halves >> @as(DecShift8, @splat(16)));
+    const lo_f32: DecF32x8 = @floatCast(@as(DecF16x8, @bitCast(lo_bits)));
+    const hi_f32: DecF32x8 = @floatCast(@as(DecF16x8, @bitCast(hi_bits)));
+    const sum_f16: DecF16x8 = @floatCast(lo_f32 + hi_f32);
+    const res_f16: DecF16x8 = @floatCast(@as(DecF32x8, @floatCast(sum_f16)) * scale);
+    return @bitCast(res_f16);
+}
+
+inline fn decodeHashMask8(cws: DecU16x8, hm: HashMask) DecU16x8 {
+    const prod = @as(DecU32x8, cws) *% @as(DecU32x8, @splat(hm.mult));
+    return halfSumScaled8(prod & @as(DecU32x8, @splat(hm.mask)), @splat(@as(f32, @floatFromInt(hm.scale))));
+}
+
+inline fn decodeMcg8(cws: DecU16x8) DecU16x8 {
+    const mixed = @as(DecU32x8, cws) *% @as(DecU32x8, @splat(MCG_MULT));
+    const pair = @as(DecU32x8, @splat(0x3B603B60)) ^ (mixed & @as(DecU32x8, @splat(0x8FFF8FFF)));
+    const lo_bits: DecU16x8 = @truncate(pair);
+    const hi_bits: DecU16x8 = @truncate(pair >> @as(DecShift8, @splat(16)));
+    const lo_f32: DecF32x8 = @floatCast(@as(DecF16x8, @bitCast(lo_bits)));
+    const hi_f32: DecF32x8 = @floatCast(@as(DecF16x8, @bitCast(hi_bits)));
+    return @bitCast(@as(DecF16x8, @floatCast(lo_f32 + hi_f32)));
+}
+
+inline fn decodeMul1_8(cws: DecU16x8) DecU16x8 {
+    const mixed = @as(DecU32x8, cws) *% @as(DecU32x8, @splat(MUL1_MULT));
+    const m255: DecU32x8 = @splat(0xFF);
+    const byte_sum = (mixed & m255) +
+        ((mixed >> @as(DecShift8, @splat(8))) & m255) +
+        ((mixed >> @as(DecShift8, @splat(16))) & m255) +
+        (mixed >> @as(DecShift8, @splat(24)));
+    const h_bits: DecU16x8 = @truncate(@as(DecU32x8, @splat(0x6400)) + byte_sum);
+    const h: DecF32x8 = @floatCast(@as(DecF16x8, @bitCast(h_bits)));
+    const inv: DecF32x8 = @splat(f16BitsToF32(0x1EEE));
+    const bias: DecF32x8 = @splat(f16BitsToF32(0xC931));
+    return @bitCast(@as(DecF16x8, @floatCast(@mulAdd(DecF32x8, h, inv, bias))));
+}
+
+inline fn decodePair8(cws: DecU16x8, p: Pair) [2]DecU16x8 {
+    const prod = @as(DecU32x8, cws) *% @as(DecU32x8, @splat(p.mult));
+    const rotated: DecU32x8 = if (p.rot == 0) prod else blk: {
+        const rs: DecShift8 = @splat(p.rot);
+        const ls: DecShift8 = @splat(@intCast(@as(u6, 32) - p.rot));
+        break :blk (prod << rs) | (prod >> ls);
+    };
+    const sc: DecF32x8 = @splat(@as(f32, @floatFromInt(p.scale)));
+    return .{
+        halfSumScaled8(prod & @as(DecU32x8, @splat(p.mask0)), sc),
+        halfSumScaled8(rotated & @as(DecU32x8, @splat(p.mask1)), sc),
+    };
+}
+
+/// Converts a slice of raw F16 bit patterns to F32, 8 lanes per vector (bit-exact with `f16BitsToF32`).
+pub fn f16BitsSliceToF32(src: []const u16, dst: []f32) void {
+    std.debug.assert(src.len == dst.len);
+    var i: usize = 0;
+    while (i + 8 <= src.len) : (i += 8) {
+        const h: DecF16x8 = @bitCast(@as(DecU16x8, src[i..][0..8].*));
+        dst[i..][0..8].* = @as(DecF32x8, @floatCast(h));
+    }
+    while (i < src.len) : (i += 1) dst[i] = f16BitsToF32(src[i]);
+}
+
+/// Converts a slice of F32 values to raw F16 bit patterns, 8 lanes per vector (bit-exact with `f32ToF16Bits`).
+pub fn f32SliceToF16Bits(src: []const f32, dst: []u16) void {
+    std.debug.assert(src.len == dst.len);
+    var i: usize = 0;
+    while (i + 8 <= src.len) : (i += 8) {
+        const h: DecF16x8 = @floatCast(@as(DecF32x8, src[i..][0..8].*));
+        dst[i..][0..8].* = @as(DecU16x8, @bitCast(h));
+    }
+    while (i < src.len) : (i += 1) dst[i] = f32ToF16Bits(src[i]);
+}
+
+const TENSOR_CORE_PERM: [TILE_VALUES]usize = blk: {
+    var p: [TILE_VALUES]usize = undefined;
+    tensorCorePerm(&p);
+    break :blk p;
+};
+
 pub fn decodeTile(words: []const u16, rate: Rate, dec: Decode, out: *[TILE_VALUES]u16) void {
     var codewords: [TILE_VALUES]u16 = undefined;
     unpackTile(words, rate, &codewords);
-    var perm: [TILE_VALUES]usize = undefined;
-    tensorCorePerm(&perm);
-    const mask = dec.window.mask();
+    const mask_v: DecU16x8 = @splat(dec.window.mask());
     if (dec.codebook.pair(rate)) |p| {
-        for (0..TILE_VALUES / 2) |j| {
-            const w = decodePair(codewords[2 * j + 1] & mask, p);
-            out[perm[2 * j]] = w[0];
-            out[perm[2 * j + 1]] = w[1];
+        var j: usize = 0;
+        while (j < TILE_VALUES / 2) : (j += 8) {
+            const cws: DecU16x8 = .{
+                codewords[2 * (j + 0) + 1], codewords[2 * (j + 1) + 1],
+                codewords[2 * (j + 2) + 1], codewords[2 * (j + 3) + 1],
+                codewords[2 * (j + 4) + 1], codewords[2 * (j + 5) + 1],
+                codewords[2 * (j + 6) + 1], codewords[2 * (j + 7) + 1],
+            };
+            const w = decodePair8(cws & mask_v, p);
+            inline for (0..8) |lane| {
+                out[TENSOR_CORE_PERM[2 * (j + lane)]] = w[0][lane];
+                out[TENSOR_CORE_PERM[2 * (j + lane) + 1]] = w[1][lane];
+            }
         }
         return;
     }
     const hm = dec.hashMask(rate);
     if (dec.codebook.tabledHashMask() and hm == null) @panic("STD1 or SPEC1 decode without a codebook table row for this rate");
-    for (codewords, 0..) |cw, i| {
-        out[perm[i]] = if (hm) |h| decodeHashMask(cw & mask, h) else decodeCodeword(cw & mask, dec.codebook);
+    if (hm) |h| {
+        var i: usize = 0;
+        while (i < TILE_VALUES) : (i += 8) {
+            const cws = @as(DecU16x8, codewords[i..][0..8].*) & mask_v;
+            const decoded = decodeHashMask8(cws, h);
+            inline for (0..8) |lane| out[TENSOR_CORE_PERM[i + lane]] = decoded[lane];
+        }
+    } else switch (dec.codebook) {
+        .mcg => {
+            var i: usize = 0;
+            while (i < TILE_VALUES) : (i += 8) {
+                const cws = @as(DecU16x8, codewords[i..][0..8].*) & mask_v;
+                const decoded = decodeMcg8(cws);
+                inline for (0..8) |lane| out[TENSOR_CORE_PERM[i + lane]] = decoded[lane];
+            }
+        },
+        .mul1 => {
+            var i: usize = 0;
+            while (i < TILE_VALUES) : (i += 8) {
+                const cws = @as(DecU16x8, codewords[i..][0..8].*) & mask_v;
+                const decoded = decodeMul1_8(cws);
+                inline for (0..8) |lane| out[TENSOR_CORE_PERM[i + lane]] = decoded[lane];
+            }
+        },
+        else => unreachable,
     }
 }
 
@@ -428,23 +545,40 @@ pub fn maxAbsWeight(dec: Decode, rate: Rate) ?f32 {
     const cached = slot.load(.acquire);
     if (cached != 0) return @bitCast(cached);
     const limit: u32 = @as(u32, dec.window.mask()) + 1;
-    var mx: f32 = 0;
+    var mx_v: DecF32x8 = @splat(0);
+    const iota8: DecU16x8 = std.simd.iota(u16, 8);
     if (dec.codebook.pair(rate)) |p| {
-        for (0..limit) |cw| {
-            const w = decodePair(@intCast(cw), p);
-            mx = @max(mx, @abs(f16BitsToF32(w[0])));
-            mx = @max(mx, @abs(f16BitsToF32(w[1])));
+        var cw: u32 = 0;
+        while (cw < limit) : (cw += 8) {
+            const cws = @as(DecU16x8, @splat(@intCast(cw))) + iota8;
+            const w = decodePair8(cws, p);
+            const f0: DecF32x8 = @floatCast(@as(DecF16x8, @bitCast(w[0])));
+            const f1: DecF32x8 = @floatCast(@as(DecF16x8, @bitCast(w[1])));
+            mx_v = @max(mx_v, @max(@abs(f0), @abs(f1)));
         }
     } else if (dec.codebook.tabledHashMask()) {
         const hm = dec.hashMask(rate) orelse return null;
-        for (0..limit) |cw| {
-            mx = @max(mx, @abs(f16BitsToF32(decodeHashMask(@intCast(cw), hm))));
+        var cw: u32 = 0;
+        while (cw < limit) : (cw += 8) {
+            const cws = @as(DecU16x8, @splat(@intCast(cw))) + iota8;
+            const f: DecF32x8 = @floatCast(@as(DecF16x8, @bitCast(decodeHashMask8(cws, hm))));
+            mx_v = @max(mx_v, @abs(f));
         }
     } else {
-        for (0..limit) |cw| {
-            mx = @max(mx, @abs(f16BitsToF32(decodeCodeword(@intCast(cw), dec.codebook))));
+        var cw: u32 = 0;
+        while (cw < limit) : (cw += 8) {
+            const cws = @as(DecU16x8, @splat(@intCast(cw))) + iota8;
+            const decoded: DecU16x8 = switch (dec.codebook) {
+                .mcg => decodeMcg8(cws),
+                .mul1 => decodeMul1_8(cws),
+                .alpha => decodeHashMask8(cws, ALPHA),
+                else => unreachable,
+            };
+            const f: DecF32x8 = @floatCast(@as(DecF16x8, @bitCast(decoded)));
+            mx_v = @max(mx_v, @abs(f));
         }
     }
+    const mx: f32 = @reduce(.Max, mx_v);
     const safe_mx = @max(mx, 1e-6);
     slot.store(@bitCast(safe_mx), .release);
     return safe_mx;
@@ -602,28 +736,35 @@ pub fn reconstructPublic(
     reconstructInner(trellis, in_features, out_features, rate, dec, inner);
     const w = try allocator.alloc(f32, in_features * out_features);
     defer allocator.free(w);
-    for (inner, 0..) |bits, i| w[i] = f16BitsToF32(bits);
+    f16BitsSliceToF32(inner, w);
     const tmp = try allocator.alloc(f32, HAD_DIM * out_features);
     defer allocator.free(tmp);
     var row_block: usize = 0;
     while (row_block < in_features) : (row_block += HAD_DIM) hadamardColumns(w, row_block, out_features, tmp);
     for (0..in_features) |r| {
         const s = f16BitsToF32(suh[r]);
+        const sv: DecF32x8 = @splat(s);
         const row = w[r * out_features ..][0..out_features];
-        for (row) |*v| v.* *= s;
+        var c: usize = 0;
+        while (c + 8 <= out_features) : (c += 8) row[c..][0..8].* = @as(DecF32x8, row[c..][0..8].*) * sv;
+        while (c < out_features) : (c += 1) row[c] *= s;
     }
     var col_block: usize = 0;
     while (col_block < out_features) : (col_block += HAD_DIM) {
         for (0..in_features) |r| hadamard128(w[r * out_features + col_block ..][0..HAD_DIM]);
     }
-    for (0..out_features) |c| {
-        const s = f16BitsToF32(svh[c]);
-        var r: usize = 0;
-        while (r < in_features) : (r += 1) {
-            w[r * out_features + c] *= s;
+    const sv_f32 = try allocator.alloc(f32, out_features);
+    defer allocator.free(sv_f32);
+    f16BitsSliceToF32(svh, sv_f32);
+    for (0..in_features) |r| {
+        const row = w[r * out_features ..][0..out_features];
+        var c: usize = 0;
+        while (c + 8 <= out_features) : (c += 8) {
+            row[c..][0..8].* = @as(DecF32x8, row[c..][0..8].*) * @as(DecF32x8, sv_f32[c..][0..8].*);
         }
+        while (c < out_features) : (c += 1) row[c] *= sv_f32[c];
     }
-    for (w, 0..) |v, i| out[i] = f32ToF16Bits(v);
+    f32SliceToF16Bits(w, out);
 }
 
 pub fn prepareInput(x: []const f32, suh: []const u16, out: []f32) void {
@@ -660,10 +801,11 @@ pub fn innerGemv(
             const xbase = tk * TILE;
             const ybase = tn * TILE;
             for (0..TILE) |r| {
-                const xv = transformed[xbase + r];
-                for (0..TILE) |c| {
-                    out[ybase + c] += xv * f16BitsToF32(tile_w[r * TILE + c]);
-                }
+                const xv: DecF32x8 = @splat(transformed[xbase + r]);
+                const w_lo: DecF32x8 = @floatCast(@as(DecF16x8, @bitCast(@as(DecU16x8, tile_w[r * TILE ..][0..8].*))));
+                const w_hi: DecF32x8 = @floatCast(@as(DecF16x8, @bitCast(@as(DecU16x8, tile_w[r * TILE + 8 ..][0..8].*))));
+                out[ybase..][0..8].* = @as(DecF32x8, out[ybase..][0..8].*) + xv * w_lo;
+                out[ybase + 8 ..][0..8].* = @as(DecF32x8, out[ybase + 8 ..][0..8].*) + xv * w_hi;
             }
         }
     }
@@ -1399,5 +1541,164 @@ test "exl3 the eight-lane column Hadamard keeps NaN, Inf, subnormals and signed 
     for (want, got) |x, y| {
         if (std.math.isNan(x) and std.math.isNan(y)) continue;
         try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "exl3: vectorized codeword decoders, f16 slice casts, decodeTile, and innerGemv match scalar bit for bit" {
+    const t = std.testing;
+
+    // 1. Exhaustive 65,536-codeword parity for all 8-lane decoders.
+    const hm_std1 = Decode.tabled(.std1, .w15).hashMask(.{ .n = 48 }).?;
+    const hm_spec1 = Decode.tabled(.spec1, .w16).hashMask(.{ .n = 40 }).?;
+    const pair_rot3 = pair1Pair(.{ .n = 32 }).?;
+    const pair_rot19 = pair1Pair(.{ .n = 48 }).?;
+    const pair_rot0: Pair = .{ .mult = pair_rot3.mult, .rot = 0, .mask0 = pair_rot3.mask0, .mask1 = pair_rot3.mask1, .scale = pair_rot3.scale };
+    const iota8: DecU16x8 = std.simd.iota(u16, 8);
+    var cw: u32 = 0;
+    while (cw < 65536) : (cw += 8) {
+        const cws = @as(DecU16x8, @splat(@intCast(cw))) + iota8;
+        const g_mcg = decodeMcg8(cws);
+        const g_mul1 = decodeMul1_8(cws);
+        const g_alpha = decodeHashMask8(cws, ALPHA);
+        const g_std1 = decodeHashMask8(cws, hm_std1);
+        const g_spec1 = decodeHashMask8(cws, hm_spec1);
+        const g_p3 = decodePair8(cws, pair_rot3);
+        const g_p19 = decodePair8(cws, pair_rot19);
+        const g_p0 = decodePair8(cws, pair_rot0);
+        inline for (0..8) |lane| {
+            const c: u16 = @intCast(cw + lane);
+            try t.expectEqual(decodeMcg(c), g_mcg[lane]);
+            try t.expectEqual(decodeMul1(c), g_mul1[lane]);
+            try t.expectEqual(decodeHashMask(c, ALPHA), g_alpha[lane]);
+            try t.expectEqual(decodeHashMask(c, hm_std1), g_std1[lane]);
+            try t.expectEqual(decodeHashMask(c, hm_spec1), g_spec1[lane]);
+            const p3 = decodePair(c, pair_rot3);
+            try t.expectEqual(p3[0], g_p3[0][lane]);
+            try t.expectEqual(p3[1], g_p3[1][lane]);
+            const p19 = decodePair(c, pair_rot19);
+            try t.expectEqual(p19[0], g_p19[0][lane]);
+            try t.expectEqual(p19[1], g_p19[1][lane]);
+            const p0 = decodePair(c, pair_rot0);
+            try t.expectEqual(p0[0], g_p0[0][lane]);
+            try t.expectEqual(p0[1], g_p0[1][lane]);
+        }
+    }
+
+    // 2. f16BitsSliceToF32 and f32SliceToF16Bits across empty, sub-vector, exact, odd tails, and specials.
+    const f16_specials = [_]u16{
+        0x0000, 0x8000, // +0, -0
+        0x0001, 0x8001, // min subnormal
+        0x03FF, 0x83FF, // max subnormal
+        0x0400, 0x8400, // min normal
+        0x3C00, 0xBC00, // +1, -1
+        0x7BFF, 0xFBFF, // max finite
+        0x7C00, 0xFC00, // +inf, -inf
+        0x7E00, 0xFE01, // NaN
+    };
+    const f32_specials = [_]f32{
+        0.0,               -0.0,             1e-8,             -1e-8,
+        6.0e-5,            -6.0e-5,          1.0,              -1.0,
+        65504.0,           -65504.0,         1e10,             -1e10,
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32), 0.33333334,
+    };
+    var prng = std.Random.DefaultPrng.init(0xE13_51AD);
+    const rnd = prng.random();
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 33 }) |len| {
+        const h_in = try t.allocator.alloc(u16, len);
+        defer t.allocator.free(h_in);
+        const f_got = try t.allocator.alloc(f32, len);
+        defer t.allocator.free(f_got);
+        const f_in = try t.allocator.alloc(f32, len);
+        defer t.allocator.free(f_in);
+        const h_got = try t.allocator.alloc(u16, len);
+        defer t.allocator.free(h_got);
+        for (0..len) |i| {
+            h_in[i] = if (i < f16_specials.len) f16_specials[i] else rnd.int(u16);
+            f_in[i] = if (i < f32_specials.len) f32_specials[i] else rnd.floatNorm(f32) * 100.0;
+        }
+        f16BitsSliceToF32(h_in, f_got);
+        for (h_in, f_got) |bits, got| {
+            const want = f16BitsToF32(bits);
+            if (std.math.isNan(want)) {
+                try t.expect(std.math.isNan(got));
+            } else {
+                try t.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+            }
+        }
+        f32SliceToF16Bits(f_in, h_got);
+        for (f_in, h_got) |val, got| {
+            const want = f32ToF16Bits(val);
+            if (std.math.isNan(val)) {
+                try t.expect(std.math.isNan(f16BitsToF32(got)));
+            } else {
+                try t.expectEqual(want, got);
+            }
+        }
+    }
+
+    // 3. decodeTile and innerGemv vs scalar reference across codebooks and windows.
+    var perm: [TILE_VALUES]usize = undefined;
+    tensorCorePerm(&perm);
+    const dec_cases = [_]struct { rate: Rate, dec: Decode }{
+        .{ .rate = .{ .n = 48 }, .dec = .mcg },
+        .{ .rate = .{ .n = 48 }, .dec = .mul1 },
+        .{ .rate = .{ .n = 40 }, .dec = .{ .codebook = .alpha, .window = .w12 } },
+        .{ .rate = .{ .n = 48 }, .dec = Decode.tabled(.std1, .w15) },
+        .{ .rate = .{ .n = 40 }, .dec = Decode.tabled(.spec1, .w16) },
+        .{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .pair1 } },
+        .{ .rate = .{ .n = 48 }, .dec = .{ .codebook = .pair1 } },
+    };
+    for (dec_cases) |c| {
+        const in_f: usize = 32;
+        const out_f: usize = 32;
+        const n_tiles = (in_f / TILE) * (out_f / TILE);
+        const trellis = try t.allocator.alloc(u16, n_tiles * c.rate.halfwords());
+        defer t.allocator.free(trellis);
+        for (trellis) |*w| w.* = rnd.int(u16);
+
+        // Tile-level parity against scalar unpackTile + decode.
+        for (0..n_tiles) |ti| {
+            const slice = trellis[ti * c.rate.halfwords() ..][0..c.rate.halfwords()];
+            var got_tile: [TILE_VALUES]u16 = undefined;
+            decodeTile(slice, c.rate, c.dec, &got_tile);
+            var codewords: [TILE_VALUES]u16 = undefined;
+            unpackTile(slice, c.rate, &codewords);
+            var want_tile: [TILE_VALUES]u16 = undefined;
+            const mask = c.dec.window.mask();
+            if (c.dec.codebook.pair(c.rate)) |p| {
+                for (0..TILE_VALUES / 2) |j| {
+                    const w = decodePair(codewords[2 * j + 1] & mask, p);
+                    want_tile[perm[2 * j]] = w[0];
+                    want_tile[perm[2 * j + 1]] = w[1];
+                }
+            } else if (c.dec.hashMask(c.rate)) |hm| {
+                for (codewords, 0..) |cw_v, i| want_tile[perm[i]] = decodeHashMask(cw_v & mask, hm);
+            } else {
+                for (codewords, 0..) |cw_v, i| want_tile[perm[i]] = decodeCodeword(cw_v & mask, c.dec.codebook);
+            }
+            try t.expectEqualSlices(u16, &want_tile, &got_tile);
+        }
+
+        // innerGemv parity against scalar accumulation.
+        var x: [in_f]f32 = undefined;
+        for (&x) |*v| v.* = rnd.floatNorm(f32);
+        var got_y: [out_f]f32 = undefined;
+        innerGemv(trellis, &x, in_f, out_f, c.rate, c.dec, &got_y);
+        var want_y: [out_f]f32 = @splat(0);
+        for (0..in_f / TILE) |tk| {
+            for (0..out_f / TILE) |tn| {
+                const off = (tk * (out_f / TILE) + tn) * c.rate.halfwords();
+                var tile_w: [TILE_VALUES]u16 = undefined;
+                decodeTile(trellis[off..][0..c.rate.halfwords()], c.rate, c.dec, &tile_w);
+                for (0..TILE) |r| {
+                    const xv = x[tk * TILE + r];
+                    for (0..TILE) |col| {
+                        want_y[tn * TILE + col] += xv * f16BitsToF32(tile_w[r * TILE + col]);
+                    }
+                }
+            }
+        }
+        for (&want_y) |*v| v.* = f16BitsToF32(f32ToF16Bits(v.*));
+        for (want_y, got_y) |w_v, g_v| try t.expectEqual(@as(u32, @bitCast(w_v)), @as(u32, @bitCast(g_v)));
     }
 }

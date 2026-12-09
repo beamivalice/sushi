@@ -106,34 +106,120 @@ pub fn identifySourceDir(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.D
     return identifyConfigJson(allocator, cfg_bytes);
 }
 
+const Bf16U16x8 = @Vector(8, u16);
+const Bf16U32x8 = @Vector(8, u32);
+const Bf16F32x8 = @Vector(8, f32);
+const Bf16U16x16 = @Vector(16, u16);
+const F32x4 = @Vector(4, f32);
+const U32x4 = @Vector(4, u32);
+const U16x4 = @Vector(4, u16);
+
+/// Returns true iff every BF16 bit pattern in `raw` is finite (exponent != 0xFF).
+pub fn isBf16SliceFinite(raw: []const u16) bool {
+    const exp_mask: Bf16U16x16 = @splat(0x7F80);
+    var bad: @Vector(16, u1) = @splat(0);
+    var i: usize = 0;
+    while (i + 16 <= raw.len) : (i += 16) {
+        const v: Bf16U16x16 = raw[i..][0..16].*;
+        bad |= @as(@Vector(16, u1), @bitCast((v & exp_mask) == exp_mask));
+    }
+    if (@reduce(.Or, bad) != 0) return false;
+    while (i < raw.len) : (i += 1) {
+        if ((raw[i] & 0x7F80) == 0x7F80) return false;
+    }
+    return true;
+}
+
 pub fn decodeBf16ToF32(raw_u16: []const u16, out: []f32) !void {
     if (raw_u16.len == 0) return error.EmptyTensor;
     if (out.len != raw_u16.len) return error.ShapeMismatch;
-    for (raw_u16, out) |w, *dst| {
-        if ((w & 0x7F80) == 0x7F80) return error.NonFiniteSourceWeight;
-        dst.* = @bitCast(@as(u32, w) << 16);
+    const exp_mask: Bf16U16x8 = @splat(0x7F80);
+    const shift16: @Vector(8, u5) = @splat(16);
+    var bad: @Vector(8, u1) = @splat(0);
+    var i: usize = 0;
+    while (i + 8 <= raw_u16.len) : (i += 8) {
+        const w: Bf16U16x8 = raw_u16[i..][0..8].*;
+        bad |= @as(@Vector(8, u1), @bitCast((w & exp_mask) == exp_mask));
+        const wide: Bf16U32x8 = @as(Bf16U32x8, w) << shift16;
+        out[i..][0..8].* = @as(Bf16F32x8, @bitCast(wide));
     }
+    if (@reduce(.Or, bad) != 0) return error.NonFiniteSourceWeight;
+    while (i < raw_u16.len) : (i += 1) {
+        const w = raw_u16[i];
+        if ((w & 0x7F80) == 0x7F80) return error.NonFiniteSourceWeight;
+        out[i] = @bitCast(@as(u32, w) << 16);
+    }
+}
+
+/// 4x4 in-register NEON transpose of four 4-lane f32 rows into four 4-lane columns.
+pub inline fn transpose4x4F32(r0: F32x4, r1: F32x4, r2: F32x4, r3: F32x4) [4]F32x4 {
+    const a0 = @shuffle(f32, r0, r1, [4]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1) });
+    const a1 = @shuffle(f32, r0, r1, [4]i32{ 2, ~@as(i32, 2), 3, ~@as(i32, 3) });
+    const b0 = @shuffle(f32, r2, r3, [4]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1) });
+    const b1 = @shuffle(f32, r2, r3, [4]i32{ 2, ~@as(i32, 2), 3, ~@as(i32, 3) });
+    return .{
+        @shuffle(f32, a0, b0, [4]i32{ 0, 1, ~@as(i32, 0), ~@as(i32, 1) }),
+        @shuffle(f32, a0, b0, [4]i32{ 2, 3, ~@as(i32, 2), ~@as(i32, 3) }),
+        @shuffle(f32, a1, b1, [4]i32{ 0, 1, ~@as(i32, 0), ~@as(i32, 1) }),
+        @shuffle(f32, a1, b1, [4]i32{ 2, 3, ~@as(i32, 2), ~@as(i32, 3) }),
+    };
 }
 
 pub fn publicFromBf16(raw_u16: []const u16, out_rows: usize, in_cols: usize, out_public: []f32) !void {
     if (out_rows == 0 or in_cols == 0) return error.EmptyTensor;
     const total = std.math.mul(usize, out_rows, in_cols) catch return error.ShapeMismatch;
     if (raw_u16.len != total or out_public.len != total) return error.ShapeMismatch;
-    // Square tiles keep both the row reads and the transposed writes in cache.
+    // Square 32x32 tiles with 4x4 NEON transpose kernels keep both row loads and transposed stores contiguous.
     const tile = 32;
+    const exp_mask: U16x4 = @splat(0x7F80);
+    const shift16: @Vector(4, u5) = @splat(16);
+    var bad: @Vector(4, u1) = @splat(0);
     var r0: usize = 0;
     while (r0 < out_rows) : (r0 += tile) {
         const r1 = @min(r0 + tile, out_rows);
         var c0: usize = 0;
         while (c0 < in_cols) : (c0 += tile) {
             const c1 = @min(c0 + tile, in_cols);
-            for (r0..r1) |r| for (c0..c1) |c| {
-                const w = raw_u16[r * in_cols + c];
-                if ((w & 0x7F80) == 0x7F80) return error.NonFiniteSourceWeight;
-                out_public[c * out_rows + r] = @bitCast(@as(u32, w) << 16);
-            };
+            var r = r0;
+            while (r + 4 <= r1) : (r += 4) {
+                var c = c0;
+                while (c + 4 <= c1) : (c += 4) {
+                    const w0: U16x4 = raw_u16[(r + 0) * in_cols + c ..][0..4].*;
+                    const w1: U16x4 = raw_u16[(r + 1) * in_cols + c ..][0..4].*;
+                    const w2: U16x4 = raw_u16[(r + 2) * in_cols + c ..][0..4].*;
+                    const w3: U16x4 = raw_u16[(r + 3) * in_cols + c ..][0..4].*;
+                    bad |= @as(@Vector(4, u1), @bitCast((w0 & exp_mask) == exp_mask)) |
+                        @as(@Vector(4, u1), @bitCast((w1 & exp_mask) == exp_mask)) |
+                        @as(@Vector(4, u1), @bitCast((w2 & exp_mask) == exp_mask)) |
+                        @as(@Vector(4, u1), @bitCast((w3 & exp_mask) == exp_mask));
+                    const f0: F32x4 = @bitCast(@as(U32x4, w0) << shift16);
+                    const f1: F32x4 = @bitCast(@as(U32x4, w1) << shift16);
+                    const f2: F32x4 = @bitCast(@as(U32x4, w2) << shift16);
+                    const f3: F32x4 = @bitCast(@as(U32x4, w3) << shift16);
+                    const cols = transpose4x4F32(f0, f1, f2, f3);
+                    out_public[(c + 0) * out_rows + r ..][0..4].* = cols[0];
+                    out_public[(c + 1) * out_rows + r ..][0..4].* = cols[1];
+                    out_public[(c + 2) * out_rows + r ..][0..4].* = cols[2];
+                    out_public[(c + 3) * out_rows + r ..][0..4].* = cols[3];
+                }
+                while (c < c1) : (c += 1) {
+                    for (0..4) |dr| {
+                        const w = raw_u16[(r + dr) * in_cols + c];
+                        if ((w & 0x7F80) == 0x7F80) return error.NonFiniteSourceWeight;
+                        out_public[c * out_rows + r + dr] = @bitCast(@as(u32, w) << 16);
+                    }
+                }
+            }
+            while (r < r1) : (r += 1) {
+                for (c0..c1) |c| {
+                    const w = raw_u16[r * in_cols + c];
+                    if ((w & 0x7F80) == 0x7F80) return error.NonFiniteSourceWeight;
+                    out_public[c * out_rows + r] = @bitCast(@as(u32, w) << 16);
+                }
+            }
         }
     }
+    if (@reduce(.Or, bad) != 0) return error.NonFiniteSourceWeight;
 }
 
 pub fn decodeFp8E4m3Byte(b: u8) !f32 {
@@ -143,6 +229,10 @@ pub fn decodeFp8E4m3Byte(b: u8) !f32 {
 }
 
 const e2m1_mag = [8]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
+const e2m1_lut = [16]f32{
+    0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+};
 
 pub fn e2m1Value(nibble: u4) f32 {
     const mag = e2m1_mag[nibble & 7];
@@ -155,6 +245,26 @@ pub fn e8m0Value(code: u8) !f32 {
     return @bitCast(@as(u32, code) << 23);
 }
 
+inline fn decodeMxfp4Block32(bytes16: *const [16]u8, sc: f32, out32: *[32]f32, bad: *@Vector(8, u1)) void {
+    const exp_mask: Bf16U32x8 = @splat(0x7F80_0000);
+    const sc_v: Bf16F32x8 = @splat(sc);
+    inline for (0..4) |g| {
+        const b0 = bytes16[g * 4 + 0];
+        const b1 = bytes16[g * 4 + 1];
+        const b2 = bytes16[g * 4 + 2];
+        const b3 = bytes16[g * 4 + 3];
+        const raw: Bf16F32x8 = .{
+            e2m1_lut[b0 & 0x0F], e2m1_lut[b0 >> 4],
+            e2m1_lut[b1 & 0x0F], e2m1_lut[b1 >> 4],
+            e2m1_lut[b2 & 0x0F], e2m1_lut[b2 >> 4],
+            e2m1_lut[b3 & 0x0F], e2m1_lut[b3 >> 4],
+        };
+        const scaled = raw * sc_v;
+        bad.* |= @as(@Vector(8, u1), @bitCast((@as(Bf16U32x8, @bitCast(scaled)) & exp_mask) == exp_mask));
+        out32[g * 8 ..][0..8].* = scaled;
+    }
+}
+
 pub fn publicFromMxfp4(weight: []const u8, scale: []const u8, out_rows: usize, in_cols: usize, out_public: []f32) !void {
     if (out_rows == 0 or in_cols == 0) return error.EmptyTensor;
     if (in_cols % 32 != 0) return error.GeometryUnsupported;
@@ -163,22 +273,43 @@ pub fn publicFromMxfp4(weight: []const u8, scale: []const u8, out_rows: usize, i
     if (weight.len != out_rows * half_cols or scale.len != out_rows * scale_cols or out_public.len != in_cols * out_rows) {
         return error.ShapeMismatch;
     }
-    for (0..out_rows) |r| {
+    var bad: @Vector(8, u1) = @splat(0);
+    var r: usize = 0;
+    while (r + 4 <= out_rows) : (r += 4) {
+        for (0..scale_cols) |sb| {
+            var blk: [4][32]f32 = undefined;
+            inline for (0..4) |dr| {
+                const sc = try e8m0Value(scale[(r + dr) * scale_cols + sb]);
+                decodeMxfp4Block32(weight[(r + dr) * half_cols + sb * 16 ..][0..16], sc, &blk[dr], &bad);
+            }
+            const c_base = sb * 32;
+            var k: usize = 0;
+            while (k < 32) : (k += 4) {
+                const cols = transpose4x4F32(
+                    blk[0][k..][0..4].*,
+                    blk[1][k..][0..4].*,
+                    blk[2][k..][0..4].*,
+                    blk[3][k..][0..4].*,
+                );
+                out_public[(c_base + k + 0) * out_rows + r ..][0..4].* = cols[0];
+                out_public[(c_base + k + 1) * out_rows + r ..][0..4].* = cols[1];
+                out_public[(c_base + k + 2) * out_rows + r ..][0..4].* = cols[2];
+                out_public[(c_base + k + 3) * out_rows + r ..][0..4].* = cols[3];
+            }
+        }
+    }
+    while (r < out_rows) : (r += 1) {
         const w_row = weight[r * half_cols ..][0..half_cols];
         const s_row = scale[r * scale_cols ..][0..scale_cols];
         for (0..scale_cols) |sb| {
             const sc = try e8m0Value(s_row[sb]);
-            for (0..16) |b_idx| {
-                const byte = w_row[sb * 16 + b_idx];
-                const lo = e2m1Value(@truncate(byte & 0x0F)) * sc;
-                const hi = e2m1Value(@truncate(byte >> 4)) * sc;
-                if (!std.math.isFinite(lo) or !std.math.isFinite(hi)) return error.NonFiniteSourceWeight;
-                const c0 = sb * 32 + b_idx * 2;
-                out_public[c0 * out_rows + r] = lo;
-                out_public[(c0 + 1) * out_rows + r] = hi;
-            }
+            var tmp: [32]f32 = undefined;
+            decodeMxfp4Block32(w_row[sb * 16 ..][0..16], sc, &tmp, &bad);
+            const c_base = sb * 32;
+            for (0..32) |k| out_public[(c_base + k) * out_rows + r] = tmp[k];
         }
     }
+    if (@reduce(.Or, bad) != 0) return error.NonFiniteSourceWeight;
 }
 
 pub fn quantizeAffineBf16(
@@ -194,7 +325,7 @@ pub fn quantizeAffineBf16(
     if (bits != 2 and bits != 3 and bits != 4 and bits != 5 and bits != 6 and bits != 8) return error.GeometryUnsupported;
     if (group_size != 32 and group_size != 64 and group_size != 128) return error.GeometryUnsupported;
     if (cols % group_size != 0 or (cols * bits) % 32 != 0) return error.GeometryUnsupported;
-    for (raw_bf16) |w| if ((w & 0x7F80) == 0x7F80) return error.NonFiniteSourceWeight;
+    if (!isBf16SliceFinite(raw_bf16)) return error.NonFiniteSourceWeight;
 
     const w_cols = cols * bits / 32;
     const s_cols = cols / group_size;
@@ -250,8 +381,8 @@ pub fn quantizeAffineBf16(
         @memcpy(weight[r0 * w_cols ..][0..w_count], q_ptr[0..w_count]);
         @memcpy(scales[r0 * s_cols ..][0..s_count], s_ptr[0..s_count]);
         @memcpy(biases[r0 * s_cols ..][0..s_count], b_ptr[0..s_count]);
-        for (scales[r0 * s_cols ..][0..s_count]) |sv| if ((sv & 0x7F80) == 0x7F80) return error.NonFiniteAffineGrid;
-        for (biases[r0 * s_cols ..][0..s_count]) |bv| if ((bv & 0x7F80) == 0x7F80) return error.NonFiniteAffineGrid;
+        if (!isBf16SliceFinite(scales[r0 * s_cols ..][0..s_count])) return error.NonFiniteAffineGrid;
+        if (!isBf16SliceFinite(biases[r0 * s_cols ..][0..s_count])) return error.NonFiniteAffineGrid;
         r0 = r1;
     }
     return .{
@@ -1001,4 +1132,110 @@ test "source: preadAllChunked stitches multi-chunk reads, handles >2 GiB sparse 
     var high_got: [sentinel.len]u8 = undefined;
     try preadAllChunked(sf.handle, &high_got, high_off, 5);
     try t.expectEqualSlices(u8, sentinel, &high_got);
+}
+
+test "source: vectorized BF16 decode, transpose, finite scan, and MXFP4 decode match scalar across edge shapes and non-finite lanes" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var prng = std.Random.DefaultPrng.init(0xbf16_4f40);
+    const rnd = prng.random();
+
+    // 1. isBf16SliceFinite & decodeBf16ToF32 over empty, sub-vector, exact multiples, and odd tails.
+    try t.expect(isBf16SliceFinite(&.{}));
+    const lens = [_]usize{ 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65 };
+    for (lens) |n| {
+        const raw = try alloc.alloc(u16, n);
+        defer alloc.free(raw);
+        const want = try alloc.alloc(f32, n);
+        defer alloc.free(want);
+        const got = try alloc.alloc(f32, n);
+        defer alloc.free(got);
+        for (raw, 0..) |*w, i| {
+            var bits = rnd.int(u16);
+            if ((bits & 0x7F80) == 0x7F80) bits &= ~@as(u16, 0x0080);
+            if (i == 0) bits = 0x8000; // -0.0
+            if (i == 1 and n > 1) bits = 0x0000; // +0.0
+            w.* = bits;
+            want[i] = @bitCast(@as(u32, bits) << 16);
+        }
+        try t.expect(isBf16SliceFinite(raw));
+        try decodeBf16ToF32(raw, got);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+
+        // Poison last lane (tail or vector boundary) with +Inf, -Inf, and NaN.
+        for ([_]u16{ 0x7F80, 0xFF80, 0x7FC1 }) |bad_w| {
+            const saved = raw[n - 1];
+            raw[n - 1] = bad_w;
+            try t.expect(!isBf16SliceFinite(raw));
+            try t.expectError(error.NonFiniteSourceWeight, decodeBf16ToF32(raw, got));
+            raw[n - 1] = saved;
+        }
+    }
+
+    // 2. publicFromBf16 over sub-vector, exact 4x4, odd tails, and multi-tile dimensions.
+    const shapes = [_][2]usize{ .{ 1, 1 }, .{ 3, 5 }, .{ 4, 4 }, .{ 5, 7 }, .{ 31, 33 }, .{ 32, 32 }, .{ 37, 69 } };
+    for (shapes) |sh| {
+        const rows = sh[0];
+        const cols = sh[1];
+        const raw = try alloc.alloc(u16, rows * cols);
+        defer alloc.free(raw);
+        const want = try alloc.alloc(f32, rows * cols);
+        defer alloc.free(want);
+        const got = try alloc.alloc(f32, rows * cols);
+        defer alloc.free(got);
+        for (raw) |*w| {
+            var bits = rnd.int(u16);
+            if ((bits & 0x7F80) == 0x7F80) bits &= ~@as(u16, 0x0080);
+            w.* = bits;
+        }
+        raw[0] = 0x8000; // -0.0 preservation
+        for (0..rows) |r| for (0..cols) |c| {
+            want[c * rows + r] = @bitCast(@as(u32, raw[r * cols + c]) << 16);
+        };
+        try publicFromBf16(raw, rows, cols, got);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+
+        // Non-finite in vector interior and in tail.
+        raw[rows * cols - 1] = 0x7F80;
+        try t.expectError(error.NonFiniteSourceWeight, publicFromBf16(raw, rows, cols, got));
+        raw[rows * cols - 1] = 0x3F80;
+        raw[0] = 0x7FC0;
+        try t.expectError(error.NonFiniteSourceWeight, publicFromBf16(raw, rows, cols, got));
+    }
+
+    // 3. publicFromMxfp4 over 1, 3, 4, 5, 7, 13 rows x 32/64 cols (including -0.0, scale=0, and overflow).
+    for ([_]usize{ 1, 3, 4, 5, 7, 13 }) |rows| {
+        for ([_]usize{ 32, 64 }) |cols| {
+            const half_cols = cols / 2;
+            const scale_cols = cols / 32;
+            const w = try alloc.alloc(u8, rows * half_cols);
+            defer alloc.free(w);
+            const s = try alloc.alloc(u8, rows * scale_cols);
+            defer alloc.free(s);
+            const want = try alloc.alloc(f32, rows * cols);
+            defer alloc.free(want);
+            const got = try alloc.alloc(f32, rows * cols);
+            defer alloc.free(got);
+            for (w) |*b| b.* = rnd.int(u8);
+            w[0] = 0x80; // low nibble +0.0, high nibble -0.0
+            for (s, 0..) |*sv, idx| sv.* = if (idx == 0) 0 else @intCast(120 + (idx % 15));
+            for (0..rows) |r| {
+                for (0..scale_cols) |sb| {
+                    const sc = try e8m0Value(s[r * scale_cols + sb]);
+                    for (0..16) |bi| {
+                        const byte = w[r * half_cols + sb * 16 + bi];
+                        want[(sb * 32 + bi * 2) * rows + r] = e2m1Value(@truncate(byte & 0x0F)) * sc;
+                        want[(sb * 32 + bi * 2 + 1) * rows + r] = e2m1Value(@truncate(byte >> 4)) * sc;
+                    }
+                }
+            }
+            try publicFromMxfp4(w, s, rows, cols, got);
+            try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+
+            // Overflow: e8m0 code 254 (= 2^127) * e2m1 6.0 overflows f32 -> Inf -> NonFiniteSourceWeight.
+            s[rows * scale_cols - 1] = 254;
+            w[(rows - 1) * half_cols + (scale_cols - 1) * 16] = 0x07;
+            try t.expectError(error.NonFiniteSourceWeight, publicFromMxfp4(w, s, rows, cols, got));
+        }
+    }
 }

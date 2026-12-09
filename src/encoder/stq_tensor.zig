@@ -6,6 +6,7 @@
 //! `<name>.suh` (`F16`), `<name>.svh` (`F16`), and `__metadata__.stq_tensors` carrying original
 //! shapes, padding, orientation, codebook, table, window, and rate for lossless round-trip decoding.
 const std = @import("std");
+const builtin = @import("builtin");
 const api = @import("sushi_exl3");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
@@ -712,12 +713,17 @@ fn decodeFloatToF32(dtype: []const u8, raw: []align(8) const u8, dst: []f32) !vo
         if (raw.len % @sizeOf(u16) != 0) return error.ShapeMismatch;
         const src: []const u16 = std.mem.bytesAsSlice(u16, raw);
         if (src.len != dst.len) return error.ShapeMismatch;
-        for (dst, src) |*o, bits| o.* = format.f16BitsToF32(bits);
+        format.f16BitsSliceToF32(src, dst);
     } else if (std.mem.eql(u8, dtype, "F64")) {
         if (raw.len % @sizeOf(f64) != 0) return error.ShapeMismatch;
         const src: []const f64 = std.mem.bytesAsSlice(f64, raw);
         if (src.len != dst.len) return error.ShapeMismatch;
-        for (dst, src) |*o, v| o.* = @floatCast(v);
+        var i: usize = 0;
+        while (i + 8 <= src.len) : (i += 8) {
+            const v: @Vector(8, f64) = src[i..][0..8].*;
+            dst[i..][0..8].* = @as(@Vector(8, f32), @floatCast(v));
+        }
+        while (i < src.len) : (i += 1) dst[i] = @floatCast(src[i]);
     } else {
         return error.UnsupportedDtype;
     }
@@ -736,16 +742,31 @@ fn encodeF32ToDtype(allocator: std.mem.Allocator, dtype: OutDtype, src: []const 
             var chunk: [1024]u16 = undefined;
             var i: usize = 0;
             while (i < src.len) {
-                const n = @min(chunk.len, src.len - i);
+                const n: usize = @min(chunk.len, src.len - i);
                 pack.bf16FromF32Slice(src[i..][0..n], chunk[0..n]);
-                for (chunk[0..n], 0..) |h, k| std.mem.writeInt(u16, out[(i + k) * 2 ..][0..2], h, .little);
+                if (comptime builtin.cpu.arch.endian() == .little) {
+                    @memcpy(out[i * 2 ..][0 .. n * 2], std.mem.sliceAsBytes(chunk[0..n]));
+                } else {
+                    for (chunk[0..n], 0..) |h, k| std.mem.writeInt(u16, out[(i + k) * 2 ..][0..2], h, .little);
+                }
                 i += n;
             }
             return out;
         },
         .f16 => {
             const out = try allocator.alloc(u8, src.len * 2);
-            for (src, 0..) |v, i| std.mem.writeInt(u16, out[i * 2 ..][0..2], format.f32ToF16Bits(v), .little);
+            var chunk: [1024]u16 = undefined;
+            var i: usize = 0;
+            while (i < src.len) {
+                const n: usize = @min(chunk.len, src.len - i);
+                format.f32SliceToF16Bits(src[i..][0..n], chunk[0..n]);
+                if (comptime builtin.cpu.arch.endian() == .little) {
+                    @memcpy(out[i * 2 ..][0 .. n * 2], std.mem.sliceAsBytes(chunk[0..n]));
+                } else {
+                    for (chunk[0..n], 0..) |h, k| std.mem.writeInt(u16, out[(i + k) * 2 ..][0..2], h, .little);
+                }
+                i += n;
+            }
             return out;
         },
     }
@@ -759,16 +780,56 @@ fn outDtypeTag(dt: OutDtype) []const u8 {
     };
 }
 
+/// Cache-blocked 4x4 SIMD transpose: `dst[c * dst_stride + r] = src[r * src_stride + c]`
+/// for `r in 0..rows`, `c in 0..cols`.
+fn transposeF32Blocked(
+    dst: []f32,
+    dst_stride: usize,
+    src: []const f32,
+    src_stride: usize,
+    rows: usize,
+    cols: usize,
+) void {
+    const tile: usize = 32;
+    var r0: usize = 0;
+    while (r0 < rows) : (r0 += tile) {
+        const r_end = @min(r0 + tile, rows);
+        var c0: usize = 0;
+        while (c0 < cols) : (c0 += tile) {
+            const c_end = @min(c0 + tile, cols);
+            var r = r0;
+            while (r + 4 <= r_end) : (r += 4) {
+                var c = c0;
+                while (c + 4 <= c_end) : (c += 4) {
+                    const tr = source.transpose4x4F32(
+                        src[(r + 0) * src_stride + c ..][0..4].*,
+                        src[(r + 1) * src_stride + c ..][0..4].*,
+                        src[(r + 2) * src_stride + c ..][0..4].*,
+                        src[(r + 3) * src_stride + c ..][0..4].*,
+                    );
+                    dst[(c + 0) * dst_stride + r ..][0..4].* = tr[0];
+                    dst[(c + 1) * dst_stride + r ..][0..4].* = tr[1];
+                    dst[(c + 2) * dst_stride + r ..][0..4].* = tr[2];
+                    dst[(c + 3) * dst_stride + r ..][0..4].* = tr[3];
+                }
+                while (c < c_end) : (c += 1) {
+                    inline for (0..4) |dr| dst[c * dst_stride + (r + dr)] = src[(r + dr) * src_stride + c];
+                }
+            }
+            while (r < r_end) : (r += 1) {
+                for (c0..c_end) |c| dst[c * dst_stride + r] = src[r * src_stride + c];
+            }
+        }
+    }
+}
+
 /// Loads one 2D slice of `src` (`d0 x d1`) into zero-padded `[pad_in, pad_out]` f32 buffer.
 /// When `transpose` is true, `src` is `[orig_out, orig_in]`; otherwise `[orig_in, orig_out]`.
 fn loadPaddedMatrix(dst: []f32, src: []const f32, orig_in: usize, orig_out: usize, pad_in: usize, pad_out: usize, transpose: bool) void {
     _ = pad_in;
     @memset(dst, 0);
     if (transpose) {
-        for (0..orig_out) |o| {
-            const row = src[o * orig_in ..][0..orig_in];
-            for (0..orig_in) |i| dst[i * pad_out + o] = row[i];
-        }
+        transposeF32Blocked(dst, pad_out, src, orig_in, orig_out, orig_in);
     } else {
         for (0..orig_in) |i| {
             @memcpy(dst[i * pad_out ..][0..orig_out], src[i * orig_out ..][0..orig_out]);
@@ -780,10 +841,7 @@ fn loadPaddedMatrix(dst: []f32, src: []const f32, orig_in: usize, orig_out: usiz
 fn unpadMatrix(dst: []f32, src: []const f32, orig_in: usize, orig_out: usize, pad_in: usize, pad_out: usize, transpose: bool) void {
     _ = pad_in;
     if (transpose) {
-        for (0..orig_out) |o| {
-            const row = dst[o * orig_in ..][0..orig_in];
-            for (0..orig_in) |i| row[i] = src[i * pad_out + o];
-        }
+        transposeF32Blocked(dst, orig_in, src, pad_out, orig_in, orig_out);
     } else {
         for (0..orig_in) |i| {
             @memcpy(dst[i * orig_out ..][0..orig_out], src[i * pad_out ..][0..orig_out]);
@@ -814,7 +872,14 @@ pub fn quantizeMatrixIdentity(
     const inners = [_][]const f32{reg.inner};
     try metal_search.globalScaleBatch(allocator, s, null, rate, dec, pin_pass, &inners, pad_in, pad_out, &gs);
     const g = gs[0];
-    for (reg.inner) |*v| v.* *= g;
+    {
+        const gv: @Vector(8, f32) = @splat(g);
+        var idx: usize = 0;
+        while (idx + 8 <= reg.inner.len) : (idx += 8) {
+            reg.inner[idx..][0..8].* = @as(@Vector(8, f32), reg.inner[idx..][0..8].*) * gv;
+        }
+        while (idx < reg.inner.len) : (idx += 1) reg.inner[idx] *= g;
+    }
 
     const it = pad_in / 16;
     const ot = pad_out / 16;
@@ -838,7 +903,7 @@ pub fn quantizeMatrixIdentity(
 
     const svh = try allocator.alloc(u16, pad_out);
     errdefer allocator.free(svh);
-    for (svh, reg.svh) |*o, v| o.* = format.f32ToF16Bits(v);
+    format.f32SliceToF16Bits(reg.svh, svh);
 
     return .{ .packed_out = packed_out, .suh = suh, .svh = svh, .g = g };
 }
@@ -2411,4 +2476,134 @@ test "stq_tensor: collectSafetensorsInDir accepts symlinked shards and skips dan
     try t.expectEqual(@as(usize, 2), files.len);
     try t.expectEqualStrings("model-1.safetensors", files[0]);
     try t.expectEqualStrings("model-2.safetensors", files[1]);
+}
+
+test "stq_tensor: vectorized dtype conversions and blocked transpose match scalar across edge shapes and specials" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(0x570_731);
+    const rnd = prng.random();
+
+    const specials = [_]f32{
+        0.0,               -0.0,               1e-7,              -1e-7,
+        1.0,               -1.0,               65504.0,           -65504.0,
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32), 0.12345679,
+    };
+
+    // 1. decodeFloatToF32 (F16, F64) and encodeF32ToDtype (bf16, f16) over empty, sub-vector, exact, and odd lengths.
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 1023, 1024, 1025, 2055 }) |len| {
+        const f32_src = try t.allocator.alloc(f32, len);
+        defer t.allocator.free(f32_src);
+        for (f32_src, 0..) |*v, i| v.* = if (i < specials.len) specials[i] else rnd.floatNorm(f32) * 50.0;
+
+        // encodeF32ToDtype (.bf16 and .f16)
+        const bf_bytes = try encodeF32ToDtype(t.allocator, .bf16, f32_src);
+        defer t.allocator.free(bf_bytes);
+        try t.expectEqual(len * 2, bf_bytes.len);
+        for (f32_src, 0..) |v, i| {
+            const want_bits = pack.bf16FromF32(v);
+            const got_bits = std.mem.readInt(u16, bf_bytes[i * 2 ..][0..2], .little);
+            if (std.math.isNan(v)) {
+                try t.expect((got_bits & 0x7F80) == 0x7F80 and (got_bits & 0x007F) != 0);
+            } else {
+                try t.expectEqual(want_bits, got_bits);
+            }
+        }
+
+        const f16_bytes = try encodeF32ToDtype(t.allocator, .f16, f32_src);
+        defer t.allocator.free(f16_bytes);
+        try t.expectEqual(len * 2, f16_bytes.len);
+        for (f32_src, 0..) |v, i| {
+            const want_bits = format.f32ToF16Bits(v);
+            const got_bits = std.mem.readInt(u16, f16_bytes[i * 2 ..][0..2], .little);
+            if (std.math.isNan(v)) {
+                try t.expect(std.math.isNan(format.f16BitsToF32(got_bits)));
+            } else {
+                try t.expectEqual(want_bits, got_bits);
+            }
+        }
+
+        // decodeFloatToF32 ("F16")
+        const raw_f16 = try t.allocator.alignedAlloc(u8, .of(u64), len * 2);
+        defer t.allocator.free(raw_f16);
+        @memcpy(raw_f16, f16_bytes);
+        const f16_dec = try t.allocator.alloc(f32, len);
+        defer t.allocator.free(f16_dec);
+        try decodeFloatToF32("F16", raw_f16, f16_dec);
+        for (0..len) |i| {
+            const bits = std.mem.readInt(u16, f16_bytes[i * 2 ..][0..2], .little);
+            const want = format.f16BitsToF32(bits);
+            if (std.math.isNan(want)) {
+                try t.expect(std.math.isNan(f16_dec[i]));
+            } else {
+                try t.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(f16_dec[i])));
+            }
+        }
+
+        // decodeFloatToF32 ("F64")
+        const raw_f64 = try t.allocator.alignedAlloc(u8, .of(u64), len * 8);
+        defer t.allocator.free(raw_f64);
+        const f64_slice = std.mem.bytesAsSlice(f64, raw_f64);
+        for (f64_slice, 0..) |*v, i| v.* = if (i < specials.len) @as(f64, specials[i]) else rnd.floatNorm(f64) * 1e4;
+        const f64_dec = try t.allocator.alloc(f32, len);
+        defer t.allocator.free(f64_dec);
+        try decodeFloatToF32("F64", raw_f64, f64_dec);
+        for (f64_slice, f64_dec) |v, got| {
+            const want: f32 = @floatCast(v);
+            if (std.math.isNan(want)) {
+                try t.expect(std.math.isNan(got));
+            } else {
+                try t.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+            }
+        }
+    }
+
+    // 2. loadPaddedMatrix & unpadMatrix (transpose = true) over empty, sub-4, exact, odd, and >32 shapes.
+    const shapes = [_][4]usize{
+        .{ 0, 0, 0, 0 },
+        .{ 1, 1, 4, 4 },
+        .{ 3, 5, 8, 8 },
+        .{ 4, 4, 4, 4 },
+        .{ 7, 11, 16, 16 },
+        .{ 31, 33, 64, 64 },
+        .{ 32, 32, 32, 32 },
+        .{ 37, 69, 128, 128 },
+    };
+    for (shapes) |sh| {
+        const orig_in = sh[0];
+        const orig_out = sh[1];
+        const pad_in = sh[2];
+        const pad_out = sh[3];
+        const src = try t.allocator.alloc(f32, orig_out * orig_in);
+        defer t.allocator.free(src);
+        for (src, 0..) |*v, i| v.* = if (i < specials.len) specials[i] else rnd.floatNorm(f32);
+
+        const got_pad = try t.allocator.alloc(f32, pad_in * pad_out);
+        defer t.allocator.free(got_pad);
+        loadPaddedMatrix(got_pad, src, orig_in, orig_out, pad_in, pad_out, true);
+
+        const want_pad = try t.allocator.alloc(f32, pad_in * pad_out);
+        defer t.allocator.free(want_pad);
+        @memset(want_pad, 0);
+        for (0..orig_out) |o| for (0..orig_in) |i| {
+            want_pad[i * pad_out + o] = src[o * orig_in + i];
+        };
+        for (want_pad, got_pad) |w_v, g_v| {
+            if (std.math.isNan(w_v)) {
+                try t.expect(std.math.isNan(g_v));
+            } else {
+                try t.expectEqual(@as(u32, @bitCast(w_v)), @as(u32, @bitCast(g_v)));
+            }
+        }
+
+        const got_unpad = try t.allocator.alloc(f32, orig_out * orig_in);
+        defer t.allocator.free(got_unpad);
+        unpadMatrix(got_unpad, got_pad, orig_in, orig_out, pad_in, pad_out, true);
+        for (src, got_unpad) |w_v, g_v| {
+            if (std.math.isNan(w_v)) {
+                try t.expect(std.math.isNan(g_v));
+            } else {
+                try t.expectEqual(@as(u32, @bitCast(w_v)), @as(u32, @bitCast(g_v)));
+            }
+        }
+    }
 }

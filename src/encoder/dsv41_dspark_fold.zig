@@ -80,21 +80,136 @@ fn say(sink: ?Sink, comptime fmt: []const u8, args: anytype) void {
     s.write(s.ctx, std.fmt.bufPrint(&buf, fmt, args) catch return);
 }
 
+const native_le = @import("builtin").cpu.arch.endian() == .little;
+
 fn copyU16Slice(a: std.mem.Allocator, bytes: []const u8) ![]u16 {
     if (bytes.len % 2 != 0) return error.BaseDsparkShapeMismatch;
     const out = try a.alloc(u16, bytes.len / 2);
-    for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little);
+    if (comptime native_le) {
+        @memcpy(std.mem.sliceAsBytes(out), bytes);
+    } else {
+        for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little);
+    }
     return out;
+}
+
+fn isLeF32Finite(bytes: []const u8) bool {
+    std.debug.assert(bytes.len % 4 == 0);
+    const n = bytes.len / 4;
+    var i: usize = 0;
+    if (comptime native_le) {
+        const U32x8 = @Vector(8, u32);
+        const exp_mask: U32x8 = @splat(0x7F80_0000);
+        var bad: @Vector(8, u1) = @splat(0);
+        while (i + 8 <= n) : (i += 8) {
+            const w: U32x8 = @bitCast(bytes[i * 4 ..][0..32].*);
+            bad |= @as(@Vector(8, u1), @bitCast((w & exp_mask) == exp_mask));
+        }
+        if (@reduce(.Or, bad) != 0) return false;
+    }
+    while (i < n) : (i += 1) {
+        const w = std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little);
+        if ((w & 0x7F80_0000) == 0x7F80_0000) return false;
+    }
+    return true;
+}
+
+fn isLeF64Finite(bytes: []const u8) bool {
+    std.debug.assert(bytes.len % 8 == 0);
+    const n = bytes.len / 8;
+    var i: usize = 0;
+    if (comptime native_le) {
+        const U64x4 = @Vector(4, u64);
+        const exp_mask: U64x4 = @splat(0x7FF0_0000_0000_0000);
+        var bad: @Vector(4, u1) = @splat(0);
+        while (i + 4 <= n) : (i += 4) {
+            const w: U64x4 = @bitCast(bytes[i * 8 ..][0..32].*);
+            bad |= @as(@Vector(4, u1), @bitCast((w & exp_mask) == exp_mask));
+        }
+        if (@reduce(.Or, bad) != 0) return false;
+    }
+    while (i < n) : (i += 1) {
+        const w = std.mem.readInt(u64, bytes[i * 8 ..][0..8], .little);
+        if ((w & 0x7FF0_0000_0000_0000) == 0x7FF0_0000_0000_0000) return false;
+    }
+    return true;
+}
+
+fn scaleLeF64ToF32Finite(bytes: []const u8, inv_mean: f64, out: []f32) !void {
+    std.debug.assert(bytes.len == out.len * 8);
+    var i: usize = 0;
+    if (comptime native_le) {
+        const F64x4 = @Vector(4, f64);
+        const F32x4 = @Vector(4, f32);
+        const U32x4 = @Vector(4, u32);
+        const inv_v: F64x4 = @splat(inv_mean);
+        const exp_mask: U32x4 = @splat(0x7F80_0000);
+        var bad: @Vector(4, u1) = @splat(0);
+        while (i + 4 <= out.len) : (i += 4) {
+            const v: F64x4 = @bitCast(bytes[i * 8 ..][0..32].*);
+            const nf: F32x4 = @floatCast(v * inv_v);
+            bad |= @as(@Vector(4, u1), @bitCast((@as(U32x4, @bitCast(nf)) & exp_mask) == exp_mask));
+            out[i..][0..4].* = nf;
+        }
+        if (@reduce(.Or, bad) != 0) return error.FoldGramNonFinite;
+    }
+    while (i < out.len) : (i += 1) {
+        const v: f64 = @bitCast(std.mem.readInt(u64, bytes[i * 8 ..][0..8], .little));
+        const nf: f32 = @floatCast(v * inv_mean);
+        if (!std.math.isFinite(nf)) return error.FoldGramNonFinite;
+        out[i] = nf;
+    }
+}
+
+fn scaleLeF32ToF32Finite(bytes: []const u8, inv_mean: f64, out: []f32) !void {
+    std.debug.assert(bytes.len == out.len * 4);
+    var i: usize = 0;
+    if (comptime native_le) {
+        const F64x4 = @Vector(4, f64);
+        const F32x4 = @Vector(4, f32);
+        const U32x4 = @Vector(4, u32);
+        const inv_v: F64x4 = @splat(inv_mean);
+        const exp_mask: U32x4 = @splat(0x7F80_0000);
+        var bad: @Vector(4, u1) = @splat(0);
+        while (i + 4 <= out.len) : (i += 4) {
+            const v32: F32x4 = @bitCast(bytes[i * 4 ..][0..16].*);
+            const v64: F64x4 = @floatCast(v32);
+            const nf: F32x4 = @floatCast(v64 * inv_v);
+            bad |= @as(@Vector(4, u1), @bitCast((@as(U32x4, @bitCast(nf)) & exp_mask) == exp_mask));
+            out[i..][0..4].* = nf;
+        }
+        if (@reduce(.Or, bad) != 0) return error.FoldGramNonFinite;
+    }
+    while (i < out.len) : (i += 1) {
+        const v: f64 = @as(f64, @as(f32, @bitCast(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little))));
+        const nf: f32 = @floatCast(v * inv_mean);
+        if (!std.math.isFinite(nf)) return error.FoldGramNonFinite;
+        out[i] = nf;
+    }
 }
 
 fn copyF32FiniteSlice(a: std.mem.Allocator, bytes: []const u8) ![]f32 {
     if (bytes.len % 4 != 0) return error.DsparkAdapterMalformed;
-    const out = try a.alloc(f32, bytes.len / 4);
+    const n = bytes.len / 4;
+    const out = try a.alloc(f32, n);
     errdefer a.free(out);
-    for (out, 0..) |*v, i| {
+    var i: usize = 0;
+    if (comptime native_le) {
+        const U32x8 = @Vector(8, u32);
+        const F32x8 = @Vector(8, f32);
+        const exp_mask: U32x8 = @splat(0x7F80_0000);
+        var bad: @Vector(8, u1) = @splat(0);
+        while (i + 8 <= n) : (i += 8) {
+            const w: U32x8 = @bitCast(bytes[i * 4 ..][0..32].*);
+            bad |= @as(@Vector(8, u1), @bitCast((w & exp_mask) == exp_mask));
+            out[i..][0..8].* = @as(F32x8, @bitCast(w));
+        }
+        if (@reduce(.Or, bad) != 0) return error.DsparkAdapterNonFinite;
+    }
+    while (i < n) : (i += 1) {
         const x: f32 = @bitCast(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little));
         if (!std.math.isFinite(x)) return error.DsparkAdapterNonFinite;
-        v.* = x;
+        out[i] = x;
     }
     return out;
 }
@@ -228,25 +343,32 @@ pub const GramReader = struct {
         const chunk = try self.a.alloc(u8, chunk_elems * elem_sz);
         defer self.a.free(chunk);
 
-        // Pass 1: validate finiteness across all elements and accumulate trace in f64.
+        // Pass 1: validate finiteness across all elements (vectorized) and accumulate trace in f64 (strided, zero modulo).
         var diag_sum: f64 = 0;
         var idx: usize = 0;
+        var next_diag: usize = 0;
+        const diag_stride = dim + 1;
         var file_off: u64 = entry.offset;
         while (idx < total) {
             const take = @min(chunk_elems, total - idx);
             const byte_len = take * elem_sz;
             if ((try self.file.readPositionalAll(self.io, chunk[0..byte_len], file_off)) != byte_len)
                 return error.FoldGramMalformed;
-            for (0..take) |k| {
+            const ok = switch (entry.dtype) {
+                .f64 => isLeF64Finite(chunk[0..byte_len]),
+                .f32 => isLeF32Finite(chunk[0..byte_len]),
+            };
+            if (!ok) return error.FoldGramNonFinite;
+            const end_idx = idx + take;
+            while (next_diag < end_idx) : (next_diag += diag_stride) {
+                const k = next_diag - idx;
                 const v: f64 = switch (entry.dtype) {
                     .f64 => @bitCast(std.mem.readInt(u64, chunk[k * 8 ..][0..8], .little)),
                     .f32 => @as(f64, @as(f32, @bitCast(std.mem.readInt(u32, chunk[k * 4 ..][0..4], .little)))),
                 };
-                if (!std.math.isFinite(v)) return error.FoldGramNonFinite;
-                const flat = idx + k;
-                if (flat % (dim + 1) == 0) diag_sum += v;
+                diag_sum += v;
             }
-            idx += take;
+            idx = end_idx;
             file_off += byte_len;
         }
         const diag_mean = diag_sum / @as(f64, @floatFromInt(dim));
@@ -263,14 +385,9 @@ pub const GramReader = struct {
             const byte_len = take * elem_sz;
             if ((try self.file.readPositionalAll(self.io, chunk[0..byte_len], file_off)) != byte_len)
                 return error.FoldGramMalformed;
-            for (0..take) |k| {
-                const v: f64 = switch (entry.dtype) {
-                    .f64 => @bitCast(std.mem.readInt(u64, chunk[k * 8 ..][0..8], .little)),
-                    .f32 => @as(f64, @as(f32, @bitCast(std.mem.readInt(u32, chunk[k * 4 ..][0..4], .little)))),
-                };
-                const nf: f32 = @floatCast(v * inv_mean);
-                if (!std.math.isFinite(nf)) return error.FoldGramNonFinite;
-                out[idx + k] = nf;
+            switch (entry.dtype) {
+                .f64 => try scaleLeF64ToF32Finite(chunk[0..byte_len], inv_mean, out[idx..][0..take]),
+                .f32 => try scaleLeF32ToF32Finite(chunk[0..byte_len], inv_mean, out[idx..][0..take]),
             }
             idx += take;
             file_off += byte_len;
@@ -448,13 +565,64 @@ const PackDsparkReader = struct {
     }
 };
 
+fn isLeBf16Finite(bytes: []const u8) bool {
+    std.debug.assert(bytes.len % 2 == 0);
+    const n = bytes.len / 2;
+    var i: usize = 0;
+    if (comptime native_le) {
+        const U16x16 = @Vector(16, u16);
+        const exp_mask: U16x16 = @splat(0x7F80);
+        var bad: @Vector(16, u1) = @splat(0);
+        while (i + 16 <= n) : (i += 16) {
+            const w: U16x16 = @bitCast(bytes[i * 2 ..][0..32].*);
+            bad |= @as(@Vector(16, u1), @bitCast((w & exp_mask) == exp_mask));
+        }
+        if (@reduce(.Or, bad) != 0) return false;
+    }
+    while (i < n) : (i += 1) {
+        const bits = std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little);
+        if ((bits & 0x7F80) == 0x7F80) return false;
+    }
+    return true;
+}
+
 /// Validates that every little-endian BF16 element in `bytes` is finite (exponent bits != 0xFF).
 pub fn checkBf16Finite(bytes: []const u8) !void {
     if (bytes.len % 2 != 0) return error.DsparkMarkovShape;
+    if (!isLeBf16Finite(bytes)) return error.DsparkMarkovNonFinite;
+}
+
+fn convertLeF32ToBf16Finite(src_bytes: []const u8, dst_u16: ?[]u16) !void {
+    std.debug.assert(src_bytes.len % 4 == 0);
+    const n = src_bytes.len / 4;
+    if (dst_u16) |dst| std.debug.assert(dst.len == n);
     var i: usize = 0;
-    while (i < bytes.len) : (i += 2) {
-        const bits = std.mem.readInt(u16, bytes[i..][0..2], .little);
-        if ((bits & 0x7F80) == 0x7F80) return error.DsparkMarkovNonFinite;
+    if (comptime native_le) {
+        const U32x8 = @Vector(8, u32);
+        const U16x8 = @Vector(8, u16);
+        const Shift8 = @Vector(8, u5);
+        const exp_f32: U32x8 = @splat(0x7F80_0000);
+        const exp_bf16: U16x8 = @splat(0x7F80);
+        const bias: U32x8 = @splat(0x7FFF);
+        const one: U32x8 = @splat(1);
+        const shift16: Shift8 = @splat(16);
+        var bad: @Vector(8, u1) = @splat(0);
+        while (i + 8 <= n) : (i += 8) {
+            const bits: U32x8 = @bitCast(src_bytes[i * 4 ..][0..32].*);
+            bad |= @as(@Vector(8, u1), @bitCast((bits & exp_f32) == exp_f32));
+            const rounded = (bits +% bias +% ((bits >> shift16) & one)) >> shift16;
+            const bf: U16x8 = @truncate(rounded);
+            bad |= @as(@Vector(8, u1), @bitCast((bf & exp_bf16) == exp_bf16));
+            if (dst_u16) |dst| dst[i..][0..8].* = bf;
+        }
+        if (@reduce(.Or, bad) != 0) return error.DsparkExtrasNonFinite;
+    }
+    while (i < n) : (i += 1) {
+        const x: f32 = @bitCast(std.mem.readInt(u32, src_bytes[i * 4 ..][0..4], .little));
+        if (!std.math.isFinite(x)) return error.DsparkExtrasNonFinite;
+        const bf = f32ToBf16(x);
+        if ((bf & 0x7F80) == 0x7F80) return error.DsparkExtrasNonFinite;
+        if (dst_u16) |dst| dst[i] = std.mem.nativeToLittle(u16, bf);
     }
 }
 
@@ -520,40 +688,20 @@ fn addExtraTensor(
 
     if (src_is_f32 and !dst_is_bf16) {
         // Validate every F32 element is finite; copy raw little-endian F32 bytes directly.
-        var i: usize = 0;
-        while (i < tv.bytes.len) : (i += 4) {
-            const x: f32 = @bitCast(std.mem.readInt(u32, tv.bytes[i..][0..4], .little));
-            if (!std.math.isFinite(x)) return error.DsparkExtrasNonFinite;
-        }
+        if (!isLeF32Finite(tv.bytes)) return error.DsparkExtrasNonFinite;
         if (builder) |b| try b.add(dst_key, "F32", out_shape, tv.bytes);
     } else if (src_is_bf16 and dst_is_bf16) {
-        var i: usize = 0;
-        while (i < tv.bytes.len) : (i += 2) {
-            const bits = std.mem.readInt(u16, tv.bytes[i..][0..2], .little);
-            if ((bits & 0x7F80) == 0x7F80) return error.DsparkExtrasNonFinite;
-        }
+        if (!isLeBf16Finite(tv.bytes)) return error.DsparkExtrasNonFinite;
         if (builder) |b| try b.add(dst_key, "BF16", out_shape, tv.bytes);
     } else {
         // F32 -> BF16 conversion with finiteness guard.
         if (builder) |b| {
             const out_u16 = try a.alloc(u16, elems);
             defer a.free(out_u16);
-            for (out_u16, 0..) |*dst, k| {
-                const x: f32 = @bitCast(std.mem.readInt(u32, tv.bytes[k * 4 ..][0..4], .little));
-                if (!std.math.isFinite(x)) return error.DsparkExtrasNonFinite;
-                const bf = f32ToBf16(x);
-                if ((bf & 0x7F80) == 0x7F80) return error.DsparkExtrasNonFinite;
-                dst.* = std.mem.nativeToLittle(u16, bf);
-            }
+            try convertLeF32ToBf16Finite(tv.bytes, out_u16);
             try b.add(dst_key, "BF16", out_shape, std.mem.sliceAsBytes(out_u16));
         } else {
-            var i: usize = 0;
-            while (i < tv.bytes.len) : (i += 4) {
-                const x: f32 = @bitCast(std.mem.readInt(u32, tv.bytes[i..][0..4], .little));
-                if (!std.math.isFinite(x)) return error.DsparkExtrasNonFinite;
-                const bf = f32ToBf16(x);
-                if ((bf & 0x7F80) == 0x7F80) return error.DsparkExtrasNonFinite;
-            }
+            try convertLeF32ToBf16Finite(tv.bytes, null);
         }
     }
 }
@@ -1348,5 +1496,89 @@ test "dspark fold: f32ToBf16 RNE and processExtras convert all v2 extras to cano
         var sf = try st.parse(a, raw);
         defer sf.deinit(a);
         try testing.expectError(error.DsparkExtrasNonFinite, processExtras(a, &sf, geom, null));
+    }
+}
+
+test "dspark fold: vectorized finite scans, Gram scalers, and F32->BF16 match scalar across edge lengths and specials" {
+    const t = std.testing;
+    const a = t.allocator;
+    var prng = std.Random.DefaultPrng.init(0xd5a4_f01d);
+    const rnd = prng.random();
+    const lens = [_]usize{ 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65 };
+    for (lens) |n| {
+        // 1. F32 finite check, copyF32FiniteSlice, scaleLeF32ToF32Finite, convertLeF32ToBf16Finite
+        const f32_bytes = try a.alloc(u8, n * 4);
+        defer a.free(f32_bytes);
+        const want_f32 = try a.alloc(f32, n);
+        defer a.free(want_f32);
+        const want_scaled = try a.alloc(f32, n);
+        defer a.free(want_scaled);
+        const got_scaled = try a.alloc(f32, n);
+        defer a.free(got_scaled);
+        const want_bf16 = try a.alloc(u16, n);
+        defer a.free(want_bf16);
+        const got_bf16 = try a.alloc(u16, n);
+        defer a.free(got_bf16);
+        const inv_mean: f64 = 0.375;
+        for (0..n) |i| {
+            const v: f32 = if (i == 0) -0.0 else if (i == 1) 0.0 else rnd.floatNorm(f32) * 10.0;
+            std.mem.writeInt(u32, f32_bytes[i * 4 ..][0..4], @bitCast(v), .little);
+            want_f32[i] = v;
+            want_scaled[i] = @floatCast(@as(f64, v) * inv_mean);
+            want_bf16[i] = std.mem.nativeToLittle(u16, f32ToBf16(v));
+        }
+        try t.expect(isLeF32Finite(f32_bytes));
+        const copied = try copyF32FiniteSlice(a, f32_bytes);
+        defer a.free(copied);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want_f32), std.mem.sliceAsBytes(copied));
+        try scaleLeF32ToF32Finite(f32_bytes, inv_mean, got_scaled);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want_scaled), std.mem.sliceAsBytes(got_scaled));
+        try convertLeF32ToBf16Finite(f32_bytes, got_bf16);
+        try t.expectEqualSlices(u16, want_bf16, got_bf16);
+        try convertLeF32ToBf16Finite(f32_bytes, null);
+
+        // 2. F64 finite check and scaleLeF64ToF32Finite
+        const f64_bytes = try a.alloc(u8, n * 8);
+        defer a.free(f64_bytes);
+        for (0..n) |i| {
+            const v: f64 = if (i == 0) -0.0 else rnd.floatNorm(f64) * 10.0;
+            std.mem.writeInt(u64, f64_bytes[i * 8 ..][0..8], @bitCast(v), .little);
+            want_scaled[i] = @floatCast(v * inv_mean);
+        }
+        try t.expect(isLeF64Finite(f64_bytes));
+        try scaleLeF64ToF32Finite(f64_bytes, inv_mean, got_scaled);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want_scaled), std.mem.sliceAsBytes(got_scaled));
+
+        // 3. BF16 finite check
+        const bf16_bytes = try a.alloc(u8, n * 2);
+        defer a.free(bf16_bytes);
+        for (0..n) |i| {
+            var bits = rnd.int(u16);
+            if ((bits & 0x7F80) == 0x7F80) bits &= ~@as(u16, 0x0080);
+            std.mem.writeInt(u16, bf16_bytes[i * 2 ..][0..2], bits, .little);
+        }
+        try t.expect(isLeBf16Finite(bf16_bytes));
+
+        if (n > 0) {
+            // Non-finite detection in last lane (covers both vector and tail paths).
+            std.mem.writeInt(u32, f32_bytes[(n - 1) * 4 ..][0..4], @bitCast(std.math.nan(f32)), .little);
+            try t.expect(!isLeF32Finite(f32_bytes));
+            try t.expectError(error.DsparkAdapterNonFinite, copyF32FiniteSlice(a, f32_bytes));
+            try t.expectError(error.DsparkExtrasNonFinite, convertLeF32ToBf16Finite(f32_bytes, got_bf16));
+
+            // BF16 rounding overflow from finite f32 max (`3.4028235e38` -> BF16 +Inf).
+            std.mem.writeInt(u32, f32_bytes[(n - 1) * 4 ..][0..4], @bitCast(std.math.floatMax(f32)), .little);
+            try t.expectError(error.DsparkExtrasNonFinite, convertLeF32ToBf16Finite(f32_bytes, got_bf16));
+
+            // F64 -> F32 scaling overflow (`1e300 * 1.0` -> F32 Inf).
+            std.mem.writeInt(u64, f64_bytes[(n - 1) * 8 ..][0..8], @bitCast(@as(f64, 1e300)), .little);
+            try t.expectError(error.FoldGramNonFinite, scaleLeF64ToF32Finite(f64_bytes, 1.0, got_scaled));
+
+            std.mem.writeInt(u64, f64_bytes[(n - 1) * 8 ..][0..8], @bitCast(std.math.inf(f64)), .little);
+            try t.expect(!isLeF64Finite(f64_bytes));
+
+            std.mem.writeInt(u16, bf16_bytes[(n - 1) * 2 ..][0..2], 0xFF80, .little);
+            try t.expect(!isLeBf16Finite(bf16_bytes));
+        }
     }
 }

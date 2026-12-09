@@ -787,9 +787,9 @@ fn runStrip(words: []const u16, suh: []const u16, sv_f32: []const f32, out: usiz
     while (tk < tk_end) : (tk += 1) {
         for (0..ot) |tn| {
             exl3.decodeTile(words[(tk * ot + tn) * n ..][0..n], .{ .n = n }, dec, &tile);
-            for (0..16) |r| for (0..16) |c| {
-                dst[(tk * 16 + r) * out + tn * 16 + c] = exl3.f16BitsToF32(tile[r * 16 + c]);
-            };
+            for (0..16) |r| {
+                exl3.f16BitsSliceToF32(tile[r * 16 ..][0..16], dst[(tk * 16 + r) * out + tn * 16 ..][0..16]);
+            }
         }
     }
     var b: usize = b_start;
@@ -811,7 +811,13 @@ fn runStrip(words: []const u16, suh: []const u16, sv_f32: []const f32, out: usiz
         var o: usize = 0;
         while (o < out) : (o += exl3.HAD_DIM) exl3.hadamard128(row[o..][0..exl3.HAD_DIM]);
         const su = exl3.f16BitsToF32(suh[i]);
-        for (row, sv_f32) |*v, sv| v.* *= su * sv;
+        const suv: @Vector(8, f32) = @splat(su);
+        var c: usize = 0;
+        while (c + 8 <= out) : (c += 8) {
+            const sv_v: @Vector(8, f32) = sv_f32[c..][0..8].*;
+            row[c..][0..8].* = @as(@Vector(8, f32), row[c..][0..8].*) * (suv * sv_v);
+        }
+        while (c < out) : (c += 1) row[c] *= su * sv_f32[c];
     }
 }
 
@@ -823,7 +829,7 @@ pub fn decodeDense(alloc: std.mem.Allocator, words: []const u16, suh: []const u1
     if (dst.len != in * out or words.len != (in / 16) * (out / 16) * n) return error.BadExl3Shape;
     const sv_f32 = try alloc.alloc(f32, out);
     defer alloc.free(sv_f32);
-    for (sv_f32, svh) |*v, sv| v.* = exl3.f16BitsToF32(sv);
+    exl3.f16BitsSliceToF32(svh, sv_f32);
     if (in >= exl3.HAD_DIM and in % exl3.HAD_DIM == 0 and in * out >= 262_144) {
         const n_blocks = in / exl3.HAD_DIM;
         const n_threads = @min(@as(usize, 8), n_blocks);
@@ -3019,5 +3025,59 @@ test "exl3 linear: decodeDenseI8 respects decoded_billed, weight cap, and row fl
         const rm_g = (mlx.mlx_array_data_bfloat16(rm_got) orelse return error.Unreadable)[0..ng];
         const rm_r = (mlx.mlx_array_data_bfloat16(rm_ref) orelse return error.Unreadable)[0..ng];
         try t.expectEqualSlices(u16, rm_r, rm_g);
+    }
+}
+
+test "exl3 linear: decodeDense vectorized tile cast and scale match scalar reference bit for bit" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(0xD3C0DE);
+    const rnd = prng.random();
+    const cases = [_]struct { in: usize, out: usize, n: u32, dec: exl3.Decode }{
+        .{ .in = 128, .out = 128, .n = 48, .dec = .mcg },
+        .{ .in = 128, .out = 256, .n = 40, .dec = exl3.Decode.tabled(.spec1, .w16) },
+        .{ .in = 512, .out = 512, .n = 32, .dec = .{ .codebook = .pair1 } }, // exercises multi-thread path (>= 262,144)
+    };
+    for (cases) |c| {
+        const words = try t.allocator.alloc(u16, (c.in / 16) * (c.out / 16) * c.n);
+        defer t.allocator.free(words);
+        for (words) |*w| w.* = rnd.int(u16);
+        const suh = try t.allocator.alloc(u16, c.in);
+        defer t.allocator.free(suh);
+        const svh = try t.allocator.alloc(u16, c.out);
+        defer t.allocator.free(svh);
+        for (suh, 0..) |*s, i| s.* = if (i == 0) 0x8000 else exl3.f32ToF16Bits((if (rnd.boolean()) @as(f32, 1) else -1) * (0.01 + rnd.float(f32)));
+        for (svh, 0..) |*s, i| s.* = if (i == 0) 0x8000 else exl3.f32ToF16Bits((if (rnd.boolean()) @as(f32, 1) else -1) * (0.1 + rnd.float(f32)));
+
+        const got = try t.allocator.alloc(f32, c.in * c.out);
+        defer t.allocator.free(got);
+        try decodeDense(t.allocator, words, suh, svh, c.in, c.out, c.n, c.dec, got);
+
+        const want = try t.allocator.alloc(f32, c.in * c.out);
+        defer t.allocator.free(want);
+        const ot = c.out / 16;
+        var tile: [exl3.TILE_VALUES]u16 = undefined;
+        for (0..c.in / 16) |tk| for (0..ot) |tn| {
+            exl3.decodeTile(words[(tk * ot + tn) * c.n ..][0..c.n], .{ .n = c.n }, c.dec, &tile);
+            for (0..16) |r| for (0..16) |col_i| {
+                want[(tk * 16 + r) * c.out + tn * 16 + col_i] = exl3.f16BitsToF32(tile[r * 16 + col_i]);
+            };
+        };
+        var col: [exl3.HAD_DIM]f32 = undefined;
+        var b: usize = 0;
+        while (b < c.in) : (b += exl3.HAD_DIM) {
+            for (0..c.out) |j| {
+                for (&col, 0..) |*v, i| v.* = want[(b + i) * c.out + j];
+                exl3.hadamard128(&col);
+                for (col, 0..) |v, i| want[(b + i) * c.out + j] = v;
+            }
+        }
+        for (0..c.in) |i| {
+            const row = want[i * c.out ..][0..c.out];
+            var o: usize = 0;
+            while (o < c.out) : (o += exl3.HAD_DIM) exl3.hadamard128(row[o..][0..exl3.HAD_DIM]);
+            const su = exl3.f16BitsToF32(suh[i]);
+            for (row, svh) |*v, sv| v.* *= su * exl3.f16BitsToF32(sv);
+        }
+        for (want, got) |w_v, g_v| try t.expectEqual(@as(u32, @bitCast(w_v)), @as(u32, @bitCast(g_v)));
     }
 }

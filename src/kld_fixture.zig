@@ -36,12 +36,30 @@ pub fn scoreRow(teacher: []const f32, model: []const f32, token: u32) !RowScore 
     //     = (sum_i exp(dt_i) * (dt_i - dc_i)) / Z_t + (log(Z_c) - log(Z_t))
     // where dt_i = t_i - max(t) <= 0 and dc_i = c_i - max(c) <= 0. Both differences are shift-invariant,
     // exp(dt_i) is already computed for Z_t, and the third pass + third exp() per vocab entry vanish.
-    var teacher_sum: f64 = 0;
-    var candidate_sum: f64 = 0;
-    var weighted_diff: f64 = 0;
-    for (teacher, model) |tv, cv| {
-        const dt = @as(f64, tv) - teacher_max;
-        const dc = @as(f64, cv) - candidate_max;
+    const F64x4 = @Vector(4, f64);
+    const t_max_v: F64x4 = @splat(teacher_max);
+    const c_max_v: F64x4 = @splat(candidate_max);
+    var t_sum_v: F64x4 = @splat(0);
+    var c_sum_v: F64x4 = @splat(0);
+    var w_diff_v: F64x4 = @splat(0);
+    var i: usize = 0;
+    while (i + 4 <= teacher.len) : (i += 4) {
+        const tv: F64x4 = @floatCast(@as(@Vector(4, f32), teacher[i..][0..4].*));
+        const cv: F64x4 = @floatCast(@as(@Vector(4, f32), model[i..][0..4].*));
+        const dt = tv - t_max_v;
+        const dc = cv - c_max_v;
+        const et = expNegF64x4(dt);
+        const ec = expNegF64x4(dc);
+        t_sum_v += et;
+        c_sum_v += ec;
+        w_diff_v = @mulAdd(F64x4, et, dt - dc, w_diff_v);
+    }
+    var teacher_sum: f64 = (t_sum_v[0] + t_sum_v[1]) + (t_sum_v[2] + t_sum_v[3]);
+    var candidate_sum: f64 = (c_sum_v[0] + c_sum_v[1]) + (c_sum_v[2] + c_sum_v[3]);
+    var weighted_diff: f64 = (w_diff_v[0] + w_diff_v[1]) + (w_diff_v[2] + w_diff_v[3]);
+    while (i < teacher.len) : (i += 1) {
+        const dt = @as(f64, teacher[i]) - teacher_max;
+        const dc = @as(f64, model[i]) - candidate_max;
         const et = @exp(dt);
         teacher_sum += et;
         candidate_sum += @exp(dc);
@@ -58,6 +76,44 @@ pub fn scoreRow(teacher: []const f32, model: []const f32, token: u32) !RowScore 
         .cosine_similarity = cosine_similarity,
         .cosine_loss = 1.0 - cosine_similarity,
     };
+}
+
+/// 4-lane f64 `exp(x)` for finite `x <= 0`: Cody-Waite range reduction (`ln2_hi` exact for `|k| <= 1024`)
+/// plus degree-13 Estrin polynomial (< 1 ULP on `[-708, 0]`, exact `1.0` at `0.0`). Values `<= -708.0`
+/// flush cleanly to `0.0` (their true magnitude `< 3.3e-308` adds zero bits to any softmax sum `>= 1.0`).
+inline fn expNegF64x4(x: @Vector(4, f64)) @Vector(4, f64) {
+    const F = @Vector(4, f64);
+    const I = @Vector(4, i64);
+    const U = @Vector(4, u64);
+    const S = @Vector(4, u6);
+    const min_x: F = @splat(-708.0);
+    const inv_ln2: F = @splat(1.44269504088896340736);
+    // Exact 32-bit-mantissa high part + 53-bit low part of ln(2): k * ln2_hi is exact for |k| <= 1024.
+    const ln2_hi: F = @splat(0.69314718036912381649017333984375);
+    const ln2_lo: F = @splat(1.90821492927058770002e-10);
+    const xc = @max(x, min_x);
+    const k = @round(xc * inv_ln2);
+    const r = @mulAdd(F, -k, ln2_lo, @mulAdd(F, -k, ln2_hi, xc));
+    const r2 = r * r;
+    const r4 = r2 * r2;
+    const r8 = r4 * r4;
+    const p01 = @mulAdd(F, r, @as(F, @splat(1.0)), @as(F, @splat(1.0)));
+    const p23 = @mulAdd(F, r, @as(F, @splat(1.0 / 6.0)), @as(F, @splat(1.0 / 2.0)));
+    const p45 = @mulAdd(F, r, @as(F, @splat(1.0 / 120.0)), @as(F, @splat(1.0 / 24.0)));
+    const p67 = @mulAdd(F, r, @as(F, @splat(1.0 / 5040.0)), @as(F, @splat(1.0 / 720.0)));
+    const p89 = @mulAdd(F, r, @as(F, @splat(1.0 / 362880.0)), @as(F, @splat(1.0 / 40320.0)));
+    const p1011 = @mulAdd(F, r, @as(F, @splat(1.0 / 39916800.0)), @as(F, @splat(1.0 / 3628800.0)));
+    const p1213 = @mulAdd(F, r, @as(F, @splat(1.0 / 6227020800.0)), @as(F, @splat(1.0 / 479001600.0)));
+    const q0 = @mulAdd(F, r2, p23, p01);
+    const q1 = @mulAdd(F, r2, p67, p45);
+    const q2 = @mulAdd(F, r2, p1011, p89);
+    const s0 = @mulAdd(F, r4, q1, q0);
+    const s1 = @mulAdd(F, r4, p1213, q2);
+    const poly = @mulAdd(F, r8, s1, s0);
+    const ki: I = @intFromFloat(k);
+    const scale_bits: U = @bitCast((ki + @as(I, @splat(1023))) << @as(S, @splat(52)));
+    const res = poly * @as(F, @bitCast(scale_bits));
+    return @select(f64, x <= min_x, @as(F, @splat(0.0)), res);
 }
 
 /// Fused first pass for `scoreRow`: checks finiteness, computes both row maxima and candidate's lowest-index
@@ -175,14 +231,38 @@ pub const RowStats = struct {
 /// `H = log(Z) - sum_i exp(u_i) * u_i / Z` where `u_i = v_i - max <= 0`, so every term is bounded and
 /// both contributions to `H` are non-negative with zero catastrophic cancellation.
 pub fn rowNllAndEntropy(row: []const f32, chosen: u32) RowStats {
-    const max = rowMax(row);
+    const rm = rowMaxFinite(row);
+    const max = rm.max;
     var sum: f64 = 0;
     var weighted: f64 = 0;
-    for (row) |v| {
-        const u = @as(f64, v) - max;
-        const e = @exp(u);
-        sum += e;
-        weighted += e * u;
+    if (rm.finite) {
+        const F64x4 = @Vector(4, f64);
+        const max_v: F64x4 = @splat(max);
+        var sum_v: F64x4 = @splat(0);
+        var weighted_v: F64x4 = @splat(0);
+        var i: usize = 0;
+        while (i + 4 <= row.len) : (i += 4) {
+            const v: F64x4 = @floatCast(@as(@Vector(4, f32), row[i..][0..4].*));
+            const u = v - max_v;
+            const e = expNegF64x4(u);
+            sum_v += e;
+            weighted_v = @mulAdd(F64x4, e, u, weighted_v);
+        }
+        sum = (sum_v[0] + sum_v[1]) + (sum_v[2] + sum_v[3]);
+        weighted = (weighted_v[0] + weighted_v[1]) + (weighted_v[2] + weighted_v[3]);
+        while (i < row.len) : (i += 1) {
+            const u = @as(f64, row[i]) - max;
+            const e = @exp(u);
+            sum += e;
+            weighted += e * u;
+        }
+    } else {
+        for (row) |v| {
+            const u = @as(f64, v) - max;
+            const e = @exp(u);
+            sum += e;
+            weighted += e * u;
+        }
     }
     const log_z = @log(sum);
     const ent = log_z - weighted / sum;
@@ -196,22 +276,37 @@ pub fn rowNll(row: []const f32, chosen: u32) f64 {
     return rowNllAndEntropy(row, chosen).nll;
 }
 
-/// The largest value of a logits row, 8 lanes at a time. `@max` is order-independent and f32->f64 is
-/// exact, so the f64 result is the scalar's; a NaN lane never wins, exactly as `v > max` never does.
-fn rowMax(row: []const f32) f64 {
+const RowMax = struct { max: f64, finite: bool };
+
+/// The largest value of a logits row and whether every lane is finite, 8 lanes at a time. `@max` is
+/// order-independent and f32->f64 is exact, so the f64 result is the scalar's; a NaN lane never wins,
+/// exactly as `v > max` never does.
+fn rowMaxFinite(row: []const f32) RowMax {
     const F = @Vector(8, f32);
+    const U32 = @Vector(8, u32);
+    const U1 = @Vector(8, u1);
+    const exp_mask: U32 = @splat(0x7F80_0000);
+    var bad: U1 = @splat(0);
     var acc: F = @splat(-std.math.inf(f32));
     var i: usize = 0;
     while (i + 8 <= row.len) : (i += 8) {
         const v: F = row[i..][0..8].*;
+        bad |= @as(U1, @bitCast((@as(U32, @bitCast(v)) & exp_mask) == exp_mask));
         acc = @select(f32, v > acc, v, acc);
     }
+    var finite = !@reduce(.Or, @as(@Vector(8, bool), @bitCast(bad)));
     var m: f32 = -std.math.inf(f32);
     inline for (0..8) |l| m = @max(m, acc[l]);
     while (i < row.len) : (i += 1) {
-        if (row[i] > m) m = row[i];
+        const v = row[i];
+        if (!std.math.isFinite(v)) finite = false;
+        if (v > m) m = v;
     }
-    return @floatCast(m);
+    return .{ .max = @floatCast(m), .finite = finite };
+}
+
+fn rowMax(row: []const f32) f64 {
+    return rowMaxFinite(row).max;
 }
 
 /// The token row `step` is scored against: the forced continuation's, else the greedy one.
@@ -1828,4 +1923,173 @@ test "kld_fixture: rowNllAndEntropy matches exact Shannon entropy and beginWithL
     const logits_path = try std.fmt.allocPrint(a, "{s}/logits.f32", .{rec.dir});
     defer a.free(logits_path);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, logits_path, .{}));
+}
+
+fn scoreRowScalarRef(teacher: []const f32, model: []const f32, token: u32) !RowScore {
+    if (model.len != teacher.len or token >= teacher.len) return error.KldShapeMismatch;
+    var teacher_max: f64 = -std.math.inf(f64);
+    var candidate_max: f64 = -std.math.inf(f64);
+    var candidate_top: usize = 0;
+    var dot: f64 = 0;
+    var teacher_norm_sq: f64 = 0;
+    var candidate_norm_sq: f64 = 0;
+    for (teacher, model, 0..) |tv, cv, i| {
+        if (!std.math.isFinite(tv) or !std.math.isFinite(cv)) return error.NonFinite;
+        const t64: f64 = tv;
+        const c64: f64 = cv;
+        if (t64 > teacher_max) teacher_max = t64;
+        if (c64 > candidate_max) {
+            candidate_max = c64;
+            candidate_top = i;
+        }
+        dot += t64 * c64;
+        teacher_norm_sq += t64 * t64;
+        candidate_norm_sq += c64 * c64;
+    }
+    if (!std.math.isFinite(dot) or !std.math.isFinite(teacher_norm_sq) or !std.math.isFinite(candidate_norm_sq)) return error.NonFinite;
+    if (teacher_norm_sq == 0 or candidate_norm_sq == 0) return error.ZeroNorm;
+    const cosine_similarity = dot / (@sqrt(teacher_norm_sq) * @sqrt(candidate_norm_sq));
+    var teacher_sum: f64 = 0;
+    var candidate_sum: f64 = 0;
+    var weighted_diff: f64 = 0;
+    for (teacher, model) |tv, cv| {
+        const dt = @as(f64, tv) - teacher_max;
+        const dc = @as(f64, cv) - candidate_max;
+        const et = @exp(dt);
+        teacher_sum += et;
+        candidate_sum += @exp(dc);
+        weighted_diff = @mulAdd(f64, et, dt - dc, weighted_diff);
+    }
+    const teacher_log_sum = @log(teacher_sum);
+    const candidate_log_sum = @log(candidate_sum);
+    const candidate_log_z = candidate_max + candidate_log_sum;
+    return .{
+        .kld = weighted_diff / teacher_sum + (candidate_log_sum - teacher_log_sum),
+        .nll = candidate_log_z - model[token],
+        .top1 = candidate_top == token,
+        .cosine_similarity = cosine_similarity,
+        .cosine_loss = 1.0 - cosine_similarity,
+    };
+}
+
+fn rowNllAndEntropyScalarRef(row: []const f32, chosen: u32) RowStats {
+    var max: f64 = -std.math.inf(f64);
+    for (row) |v| if (@as(f64, v) > max) {
+        max = v;
+    };
+    var sum: f64 = 0;
+    var weighted: f64 = 0;
+    for (row) |v| {
+        const u = @as(f64, v) - max;
+        const e = @exp(u);
+        sum += e;
+        weighted += e * u;
+    }
+    const log_z = @log(sum);
+    const ent = log_z - weighted / sum;
+    return .{
+        .nll = max + log_z - @as(f64, row[chosen]),
+        .entropy = if (ent < 0 and ent > -1e-12) 0 else ent,
+    };
+}
+
+test "kld_fixture: expNegF64x4, scoreRow, and rowNllAndEntropy match scalar across edge lengths and numeric boundaries" {
+    const t = testing;
+    const a = t.allocator;
+    // 1. Direct ULP / relative-error sweep of expNegF64x4 across [-707.5, 0] and underflow <= -708.
+    {
+        const probes = [_]f64{
+            0.0,         -0.0,       -1e-16,     -1e-8,
+            -0.34657359, -0.5,       -1.0,       -2.718281828,
+            -10.0,       -37.0,      -100.0,     -350.25,
+            -700.0,      -707.5,     -708.0,     -1000.0,
+        };
+        var k: usize = 0;
+        while (k < probes.len) : (k += 4) {
+            const x: @Vector(4, f64) = probes[k..][0..4].*;
+            const got = expNegF64x4(x);
+            inline for (0..4) |lane| {
+                const xv = probes[k + lane];
+                if (xv <= -708.0) {
+                    try t.expectEqual(@as(f64, 0.0), got[lane]);
+                } else {
+                    const want = @exp(xv);
+                    const rel = @abs(got[lane] - want) / want;
+                    try t.expect(rel <= 5e-16);
+                }
+            }
+        }
+        // Exact 1.0 at 0.0 and -0.0.
+        const z = expNegF64x4(.{ 0.0, -0.0, -0.0, 0.0 });
+        inline for (0..4) |lane| try t.expectEqual(@as(f64, 1.0), z[lane]);
+    }
+    // 2. Full length sweep (1..sub-vector, exact multiples, odd tails, realistic vocab width).
+    const lens = [_]usize{ 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 127, 128, 129, 2051 };
+    var prng = std.Random.DefaultPrng.init(0x9a4c_e217);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const teacher = try a.alloc(f32, n);
+        defer a.free(teacher);
+        const model = try a.alloc(f32, n);
+        defer a.free(model);
+        for (0..4) |kind| {
+            for (teacher, model, 0..) |*tv, *mv, idx| {
+                switch (kind) {
+                    0 => {
+                        tv.* = rnd.floatNorm(f32) * 5.0;
+                        mv.* = tv.* + rnd.floatNorm(f32) * 0.25;
+                    },
+                    1 => {
+                        // Huge dynamic range: forces underflow below -708 alongside near-max entries.
+                        tv.* = if (idx == n - 1) 500.0 else -500.0 - @as(f32, @floatFromInt(idx % 7));
+                        mv.* = if (idx == 0) 400.0 else -400.0;
+                    },
+                    2 => {
+                        // All equal + signed zeros.
+                        tv.* = if (idx % 2 == 0) 0.0 else -0.0;
+                        mv.* = if (idx % 2 == 0) -0.0 else 0.0;
+                    },
+                    else => {
+                        // Near -708 boundary relative to max.
+                        tv.* = if (idx == 0) 1.0 else -706.5 - @as(f32, @floatFromInt(idx % 3)) * 0.5;
+                        mv.* = if (idx == n - 1) 1.0 else -706.5 - @as(f32, @floatFromInt(idx % 3)) * 0.5;
+                    },
+                }
+            }
+            const tok: u32 = @intCast(n - 1);
+            const want_stat = rowNllAndEntropyScalarRef(teacher, tok);
+            const got_stat = rowNllAndEntropy(teacher, tok);
+            try t.expectApproxEqAbs(want_stat.nll, got_stat.nll, 1e-12);
+            try t.expectApproxEqAbs(want_stat.entropy, got_stat.entropy, 1e-12);
+
+            if (kind != 2) {
+                const want_score = try scoreRowScalarRef(teacher, model, tok);
+                const got_score = try scoreRow(teacher, model, tok);
+                try t.expectEqual(want_score.top1, got_score.top1);
+                try t.expectApproxEqAbs(want_score.kld, got_score.kld, 1e-12);
+                try t.expectApproxEqAbs(want_score.nll, got_score.nll, 1e-12);
+                try t.expectApproxEqAbs(want_score.cosine_similarity, got_score.cosine_similarity, 1e-12);
+                try t.expectApproxEqAbs(want_score.cosine_loss, got_score.cosine_loss, 1e-12);
+            } else {
+                try t.expectError(error.ZeroNorm, scoreRow(teacher, model, tok));
+            }
+        }
+    }
+    // 3. Adversarial non-finite rows in rowNllAndEntropy fall back cleanly without UB.
+    const nan_row = [_]f32{ 1.0, 2.0, std.math.nan(f32), 0.5, -1.0, 0.0, 3.0, 1.5, 0.2 };
+    const nan_got = rowNllAndEntropy(&nan_row, 0);
+    try t.expect(std.math.isNan(nan_got.nll));
+    try t.expect(std.math.isNan(nan_got.entropy));
+    const inf_row = [_]f32{ 1.0, std.math.inf(f32), 2.0, 0.5, -1.0, 0.0, 3.0, 1.5 };
+    const inf_got = rowNllAndEntropy(&inf_row, 1);
+    try t.expect(std.math.isNan(inf_got.nll));
+    const ninf_row = [_]f32{ -std.math.inf(f32), 1.0, 2.0, -std.math.inf(f32), 0.0, -1.0, 0.5, 1.5 };
+    const ninf_want = rowNllAndEntropyScalarRef(&ninf_row, 2);
+    const ninf_got = rowNllAndEntropy(&ninf_row, 2);
+    try t.expectApproxEqAbs(ninf_want.nll, ninf_got.nll, 1e-12);
+    try t.expect(std.math.isNan(ninf_want.entropy) and std.math.isNan(ninf_got.entropy));
+    // scoreRow still rejects non-finite in any lane.
+    try t.expectError(error.NonFinite, scoreRow(&nan_row, &nan_row, 0));
+    try t.expectError(error.NonFinite, scoreRow(&inf_row, &inf_row, 0));
+    try t.expectError(error.NonFinite, scoreRow(&ninf_row, &ninf_row, 0));
 }
