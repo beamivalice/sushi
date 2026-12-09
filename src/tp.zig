@@ -254,11 +254,6 @@ fn envStr(name: [*:0]const u8) ?[]const u8 {
     return if (s.len > 0) s else null;
 }
 
-fn envU32(name: [*:0]const u8) ?u32 {
-    const s = envStr(name) orelse return null;
-    return std.fmt.parseInt(u32, std.mem.trim(u8, s, " \t\r\n"), 10) catch null;
-}
-
 fn resolvedCoordWith(ov: ?[]const u8) ?[]const u8 {
     if (ov) |c| return c;
     return envStr("MLX_JACCL_COORDINATOR") orelse envStr("JACCL_COORDINATOR");

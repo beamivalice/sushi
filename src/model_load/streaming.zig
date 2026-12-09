@@ -174,11 +174,6 @@ pub fn ramDefaultFor(io: std.Io, allocator: std.mem.Allocator, config: *const Mo
     return ramDefaultFromGeometry(io, config, if (geom_opt) |*g| g else null, tier, load_vision, assistant_bytes, settle);
 }
 
-/// Zero-syscall variant of `withRamDefault` operating on a precomputed `streaming_budget_mod.StreamingGeometry`.
-pub fn withRamDefaultFromGeometry(io: std.Io, config: *const ModelConfig, geom: ?*const streaming_budget_mod.StreamingGeometry, choice: streaming_budget_mod.SsdBudgetChoice, tier: ?streaming_budget_mod.RamTier, load_vision: bool, assistant_bytes: u64, settle: *bills_machine.SettleBudget) error{ExpertStreamingRequired}!streaming_budget_mod.SsdBudgetChoice {
-    return withRamDefaultFromGeometryWithCedable(io, config, geom, choice, tier, load_vision, assistant_bytes, settle, 0);
-}
-
 pub fn withRamDefaultFromGeometryWithCedable(io: std.Io, config: *const ModelConfig, geom: ?*const streaming_budget_mod.StreamingGeometry, choice: streaming_budget_mod.SsdBudgetChoice, tier: ?streaming_budget_mod.RamTier, load_vision: bool, assistant_bytes: u64, settle: *bills_machine.SettleBudget, cedable_bytes: u64) error{ExpertStreamingRequired}!streaming_budget_mod.SsdBudgetChoice {
     try streaming_budget_mod.requireBudgetSource(choice, tier);
     if (choice.bytes > 0) return choice;

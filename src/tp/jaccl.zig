@@ -668,10 +668,6 @@ fn twoRankWireBytes(byte_len: usize) usize {
     return std.mem.alignForward(usize, byte_len, 64);
 }
 
-fn messageWindowSlots(remaining_bytes: usize, chunk_bytes: usize) usize {
-    return @min(PIPELINE, std.math.divCeil(usize, remaining_bytes, chunk_bytes) catch unreachable);
-}
-
 fn ringWireBytes(payload_bytes: usize) usize {
     return if (payload_bytes > 0) @max(FRAME_SIZE, std.mem.alignForward(usize, payload_bytes, FRAME_SIZE)) else 0;
 }
@@ -1630,45 +1626,6 @@ pub const Connection = struct {
         if (self.ready_received == 0) self.resetStall();
         while (self.ready_received == 0) _ = try self.pollEvents(done);
         self.ready_received -= 1;
-    }
-
-    fn exchangeReady(self: *Connection) !void {
-        try self.announceReady();
-        try self.awaitReady(null);
-    }
-
-    fn sendMessage(self: *Connection, buf: *SharedBuffer, input: []const u8) !void {
-        const bytes = bufferSizeFromMessage(input.len).bytes;
-        var off: usize = 0;
-        while (off < input.len) {
-            const slots = messageWindowSlots(input.len - off, bytes);
-            try self.exchangeReady();
-            for (0..slots) |_| {
-                const len = @min(bytes, input.len - off);
-                @memcpy(buf.data[0..len], input[off..][0..len]);
-                try self.postSendBytes(buf, bytes, SEND_WR << 16);
-                while (self.pending_sends > 0) _ = try self.pollEvents(null);
-                off += len;
-            }
-        }
-    }
-
-    fn recvMessage(self: *Connection, output: []u8) !void {
-        const bytes = bufferSizeFromMessage(output.len).bytes;
-        var off: usize = 0;
-        while (off < output.len) {
-            const slots = messageWindowSlots(output.len - off, bytes);
-            for (0..slots) |slot| try self.postRecvBytes(slot, bytes);
-            try self.exchangeReady();
-            for (0..slots) |_| {
-                self.resetStall();
-                while (self.arrived_len == 0) _ = try self.pollEvents(null);
-                const arr = self.popArrived().?;
-                const len = @min(bytes, output.len - off);
-                @memcpy(output[off..][0..len], self.recv_pool[arr.slot].data[0..len]);
-                off += len;
-            }
-        }
     }
 
     pub fn queryDest(self: *Connection) !c.ibv_shim_dest {
@@ -4164,18 +4121,6 @@ pub const MeshGroup = struct {
             }
         }
     }
-
-    pub fn sendTo(self: *MeshGroup, in_ptr: [*]const u8, n_bytes: usize, dst: usize) !void {
-        if (n_bytes == 0 or dst == self.rank) return;
-        try self.drainWireSends(0);
-        try self.conns[0][dst].sendMessage(self.sendBuf(0, 0), in_ptr[0..n_bytes]);
-    }
-
-    pub fn recvFrom(self: *MeshGroup, out_ptr: [*]u8, n_bytes: usize, src: usize) !void {
-        if (n_bytes == 0 or src == self.rank) return;
-        try self.drainWireSends(0);
-        try self.conns[0][src].recvMessage(out_ptr[0..n_bytes]);
-    }
 };
 
 // ── RingGroup ──────────────────────────────────────────────────────────────
@@ -4453,16 +4398,6 @@ pub const RingGroup = struct {
             recv_rank = (recv_rank + self.size - 1) % self.size;
         }
     }
-
-    pub fn sendBytes(self: *RingGroup, in_ptr: [*]const u8, n_bytes: usize, dst: usize) !void {
-        _ = dst;
-        try self.right[0].sendMessage(self.sBuf(0, 0, 0), in_ptr[0..n_bytes]);
-    }
-
-    pub fn recvBytes(self: *RingGroup, out_ptr: [*]u8, n_bytes: usize, src: usize) !void {
-        _ = src;
-        try self.left[0].recvMessage(out_ptr[0..n_bytes]);
-    }
 };
 
 // ── Unified JacclGroup Public API ──────────────────────────────────────────
@@ -4644,30 +4579,12 @@ pub const JacclGroup = struct {
         }
     }
 
-    pub fn allSumF32(self: *JacclGroup, in_ptr: [*]const f32, out_ptr: [*]f32, count: usize) !void {
-        const ip: [*]const u8 = @ptrCast(in_ptr);
-        const op: [*]u8 = @ptrCast(out_ptr);
-        switch (self.backend) {
-            .mesh => |*m| try m.allSum(.f32, ip, op, count),
-            .ring => |*r| try r.allSum(.f32, ip, op, count),
-        }
-    }
-
     pub fn allSumBF16(self: *JacclGroup, in_ptr: [*]const u16, out_ptr: [*]u16, count: usize) !void {
         const ip: [*]const u8 = @ptrCast(in_ptr);
         const op: [*]u8 = @ptrCast(out_ptr);
         switch (self.backend) {
             .mesh => |*m| try m.allSum(.bf16, ip, op, count),
             .ring => |*r| try r.allSum(.bf16, ip, op, count),
-        }
-    }
-
-    pub fn allSumF16(self: *JacclGroup, in_ptr: [*]const f16, out_ptr: [*]f16, count: usize) !void {
-        const ip: [*]const u8 = @ptrCast(in_ptr);
-        const op: [*]u8 = @ptrCast(out_ptr);
-        switch (self.backend) {
-            .mesh => |*m| try m.allSum(.f16, ip, op, count),
-            .ring => |*r| try r.allSum(.f16, ip, op, count),
         }
     }
 
@@ -5345,34 +5262,6 @@ test "jaccl: window sizing keeps total_chunks <= PIPELINE and send/recv wire len
                 try t.expectEqual(count, covered_elems);
             }
         }
-    }
-
-    // Verify sendMessage/recvMessage window count, slot count, and wire length parity across single- and multi-window sizes.
-    const message_sizes = boundary_bytes ++ [_]usize{ 1048577, 2 * PIPELINE * MAX_BUFFER_SIZE + 17 };
-    for (message_sizes) |msg_len| {
-        const wire_bytes = bufferSizeFromMessage(msg_len).bytes;
-        try t.expect(wire_bytes >= FRAME_SIZE and wire_bytes <= MAX_BUFFER_SIZE);
-        var send_off: usize = 0;
-        var recv_off: usize = 0;
-        var windows: usize = 0;
-        while (send_off < msg_len or recv_off < msg_len) {
-            const send_slots = messageWindowSlots(msg_len - send_off, wire_bytes);
-            const recv_slots = messageWindowSlots(msg_len - recv_off, wire_bytes);
-            try t.expectEqual(recv_slots, send_slots);
-            try t.expect(send_slots >= 1 and send_slots <= PIPELINE);
-            for (0..send_slots) |_| {
-                const s_len = @min(wire_bytes, msg_len - send_off);
-                const r_len = @min(wire_bytes, msg_len - recv_off);
-                try t.expectEqual(r_len, s_len);
-                try t.expect(s_len > 0 and s_len <= wire_bytes);
-                send_off += s_len;
-                recv_off += r_len;
-            }
-            windows += 1;
-        }
-        try t.expectEqual(msg_len, send_off);
-        try t.expectEqual(msg_len, recv_off);
-        if (msg_len <= PIPELINE * MAX_BUFFER_SIZE) try t.expectEqual(@as(usize, 1), windows);
     }
 }
 

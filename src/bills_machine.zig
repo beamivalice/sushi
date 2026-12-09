@@ -343,10 +343,6 @@ pub fn billMarginFor(profile: device.Profile, total_ram: u64) BillMargin {
     return .{ .bytes = DEFAULT_BILL_MARGIN_BYTES, .source = .conservative_unmeasured };
 }
 
-pub fn billMarginBytesFor(profile: device.Profile, total_ram: u64) u64 {
-    return billMarginFor(profile, total_ram).bytes;
-}
-
 /// Test seam: override `billMarginNow()` / `billMarginBytes()`; `null` uses the host GPU profile and RAM.
 pub var bill_margin_override: ?u64 = null;
 

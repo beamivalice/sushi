@@ -418,11 +418,6 @@ pub fn holdBillProtecting(
     return .{ .needed = r.total(), .available = l.snapshot().roomAfter(.parked) -| protected, .held = r.total() };
 }
 
-/// Convenience wrapper over `holdBillProtecting` with no live-protected parked entries.
-pub fn holdBill(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) ?slot_admission.MemoryBill {
-    return holdBillProtecting(config, null, prompt_len, max_tokens, media, &.{});
-}
-
 const too_big = "This request does not fit in this model's memory budget; nothing ran.\nTo serve it:\n- Lower max_tokens, shorten the prompt or send fewer or smaller images.";
 const must_wait = "This request fits this model's memory budget only once the running request ends; nothing ran.\nTo serve it:\n- Retry once the running request ends.";
 

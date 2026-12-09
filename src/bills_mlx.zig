@@ -226,28 +226,6 @@ pub fn kvRebuildDenseBytes(config: *const model_mod.ModelConfig, seq: u64, fwd: 
     return widest;
 }
 
-/// The most one layer holds while it rebuilds its dense KV on Sushi Cooler: the engine's dequantize copies the packed
-/// codes, scales and biases (bf16, one per group) of the half it reads contiguous from the cache's strided slice, so K's
-/// copy sits beside K and V's beside both. A slice that fills its buffer is shared, not copied: then this is over.
-pub fn kvRebuildPeakBytes(config: *const model_mod.ModelConfig, kv_bits: u64, seq: u64, fwd: u64) u64 {
-    const seq_rows = kvRebuildRowsCap(config, fwd) orelse std.math.maxInt(u64);
-    // A bill asked at packed bits for a load configured dense prices the affine cache those bits store.
-    const kv = bills_policy.configuredKvQuantFor(config);
-    const group: u64 = if (kv.isQuant()) kv.group_size else trunk.KVQuantConfig.engine_default.group_size;
-    var widest: u64 = 0;
-    var li: u32 = 0;
-    while (li < config.num_hidden_layers) : (li += 1) {
-        const rows = kvRebuildRows(config, seq, seq_rows, li);
-        const heads: u64 = config.layerKVHeads(li);
-        const k: u64 = config.layerHeadDim(li);
-        const v: u64 = config.layerVHeadDim(li);
-        const packed_k = heads * (k * kv_bits / 8 + k / group * 2 * 2);
-        const packed_v = heads * (v * kv_bits / 8 + v / group * 2 * 2);
-        widest = @max(widest, rows *| @max(heads * k * 2 + packed_k, heads * (k + v) * 2 + packed_v));
-    }
-    return widest;
-}
-
 /// The rows a layer of the sequence's rebuilds dense at a forward of `fwd` rows, at most; null where the arch names no
 /// cap, and every caching layer rebuilds the whole sequence.
 fn kvRebuildRowsCap(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {

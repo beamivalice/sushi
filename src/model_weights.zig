@@ -292,10 +292,6 @@ fn splitFusedGateUp(value: mlx.mlx_array, s: mlx.mlx_stream) ![2]mlx.mlx_array {
     return result;
 }
 
-pub fn streamingDropsWeightKey(key: []const u8) bool {
-    return std.mem.startsWith(u8, key, "language_model.mtp.");
-}
-
 pub const StreamingLoad = struct { layout: expert_quant.Layout, keep_mtp: bool = false };
 
 /// The resident key a streamed load keeps, or null. A kept MTP head loads its own routed
@@ -351,14 +347,6 @@ fn catalogIsNativeFusedBf16(catalog: *const CheckpointCatalog) bool {
 
 /// Single declarative classifier driving both byte accounting (`indexedResidentSplitFromCatalog`)
 /// and weight loading (`loadWeightsFromCatalogMode`, `loadSafetensorsFile`).
-pub fn classifyWeightKey(
-    key_raw: []const u8,
-    key_buf: []u8,
-    streaming: ?StreamingLoad,
-) ClassifiedKey {
-    return classifyWeightKeyMode(key_raw, key_buf, streaming, false);
-}
-
 fn classifyWeightKeyMode(
     key_raw: []const u8,
     key_buf: []u8,
@@ -537,15 +525,6 @@ pub fn loadWeightsGenericFromCatalog(io: std.Io, allocator: std.mem.Allocator, c
     const mtp_off = config.fact("skips_mtp_weights_when_off") and config.overrides.mtp == false;
     const native_fused = config.quant_bits == 0 and config.fact("resident_bf16") and catalogIsNativeFusedBf16(catalog);
     return loadWeightsFromCatalogImpl(allocator, catalog, load_vision, null, mtp_off, native_fused);
-}
-
-pub fn loadWeightsGeneric(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !Weights {
-    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-        return loadWeightsGenericFromCatalog(io, allocator, cat, config, load_vision);
-    }
-    var cat = try CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .tolerate_bad_index = true });
-    defer cat.deinit();
-    return loadWeightsGenericFromCatalog(io, allocator, &cat, config, load_vision);
 }
 
 pub fn loadWeightsStreamingFromCatalog(io: std.Io, allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, layout: expert_quant.Layout, vision: bool, keep_mtp: bool) !Weights {
@@ -999,14 +978,13 @@ pub fn ownedRegionCount() usize {
 /// Packs many resident Cooler weight tensors into refcounted, page-aligned `core.MappedSlab`s
 /// (each = ONE `mmap` + ONE `MTLBuffer` + ONE entry in `spans`), with 256-byte aligned sub-allocations.
 /// Supports exact planned sizing (so a tiny test maps only 16 KiB while a multi-GB trunk packs into ~8–48 slabs
-/// with zero tail waste) as well as dynamic slab growth (1 MiB doubling up to `max_slab_bytes`).
+/// with zero tail waste).
 pub const WeightArena = struct {
     pub const suballoc_align: usize = 256;
     /// Tensors at or above this size get their own dedicated region so dropping huge load-time
     /// weights (e.g. widened `head.weight` or decoded `kv_b_proj`) frees 100% of their pages immediately.
     pub const large_threshold: usize = 16 << 20;
     pub const max_slab_bytes: usize = 128 << 20;
-    pub const min_dynamic_slab: usize = 1 << 20;
 
     pub const Slot = struct {
         slab_idx: u32,
@@ -1022,7 +1000,6 @@ pub const WeightArena = struct {
 
     allocator: std.mem.Allocator,
     slabs: std.ArrayList(SlabEntry) = .empty,
-    next_dynamic_cap: usize = min_dynamic_slab,
 
     pub fn init(allocator: std.mem.Allocator) WeightArena {
         return .{ .allocator = allocator };
@@ -1104,37 +1081,6 @@ pub const WeightArena = struct {
             s.core_slab = cs;
             s.region = null;
         }
-    }
-
-    /// Dynamic mode (unknown upfront total): allocates from a live committed slab, growing slabs from 1 MiB up to `max_slab_bytes`.
-    pub fn allocDynamic(self: *WeightArena, nbytes: usize) !Slot {
-        const aligned = try alignSizeChecked(nbytes);
-        if (self.slabs.items.len > 0) {
-            const last_idx: u32 = @intCast(self.slabs.items.len - 1);
-            const last = &self.slabs.items[last_idx];
-            if (last.core_slab) |cs| {
-                if (last.used <= cs.len and aligned <= cs.len - last.used) {
-                    const off = last.used;
-                    last.used += aligned;
-                    return .{ .slab_idx = last_idx, .offset = off };
-                }
-            }
-        }
-        const cap = @max(aligned, self.next_dynamic_cap);
-        const region = try ownedRegion(cap);
-        trackRegion(region) catch |err| {
-            destroyRegion(region);
-            return err;
-        };
-        const cs = core.createMappedSlab(region.ptr, region.len, region, unmapRegion) catch {
-            unmapRegion(region);
-            return error.EngineWeightWrap;
-        };
-        errdefer core.releaseMappedSlab(cs);
-        const idx = std.math.cast(u32, self.slabs.items.len) orelse return error.OutOfMemory;
-        try self.slabs.append(self.allocator, .{ .planned_len = cs.len, .used = aligned, .core_slab = cs });
-        self.next_dynamic_cap = @min(self.next_dynamic_cap *| 2, max_slab_bytes);
-        return .{ .slab_idx = idx, .offset = 0 };
     }
 
     pub fn slabOf(self: *const WeightArena, slot: Slot) *core.MappedSlab {
@@ -1361,7 +1307,7 @@ pub fn wrapSmallHostBytes(host: []const u8, len: usize, shape: []const c_int, dt
 }
 
 /// The resident key a shard tensor loads under, or null when it is skipped.
-/// Driven by `classifyWeightKey` so resident byte bills and weight loads cannot drift.
+/// Driven by `classifyWeightKeyMode` so resident byte bills and weight loads cannot drift.
 pub fn loadedKey(
     key_raw: []const u8,
     key_buf: []u8,

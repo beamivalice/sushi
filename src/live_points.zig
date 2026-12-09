@@ -38,11 +38,6 @@ pub fn anyUnflushedFrom(points: anytype, base: usize, disk: ?*const DiskTier) bo
     return false;
 }
 
-/// Whether a point of `points` is only in RAM, not on `disk` (with `base = 0`).
-pub fn anyUnflushed(points: anytype, disk: ?*const DiskTier) bool {
-    return anyUnflushedFrom(points, 0, disk);
-}
-
 /// Where in its request a write-through stands: after a prefill chunk, at the prompt's end, or inside the reply (a
 /// thought's point, the reply's end).
 pub const Stage = enum {

@@ -2329,8 +2329,8 @@ test "dflash: per-silicon cap table — M3 Ultra rides oMLX's block-8 evidence" 
     try testing.expectEqual(@as(u32, 8), resolveBlockSize(8, false, ultra.cap));
 }
 
-// ── Hermetic fixtures: tiny llama trunk + tiny DFlash assistant ──
-// pub: generate.zig's nextDflash equivalence test builds the same pair.
+// ── Hermetic fixtures: tiny DFlash assistant ──
+// pub: generate.zig's nextDflash equivalence test builds its own trunk.
 
 pub const TinyFix = struct {
     // Dims are small but affine-quantizable: every contraction dim is a
@@ -2342,7 +2342,6 @@ pub const TinyFix = struct {
     pub const N_HEADS: usize = 4;
     pub const N_KV: usize = 2;
     pub const INTER: usize = 128;
-    pub const TRUNK_LAYERS: usize = 4;
     pub const ASSISTANT_LAYERS: usize = 2;
     pub const N_TARGETS: usize = 2;
     pub const BLOCK: usize = 4;
@@ -2400,60 +2399,6 @@ pub const TinyFix = struct {
         const arr = try normArr(n, s);
         defer _ = mlx.mlx_array_free(arr);
         try put(map, key, arr);
-    }
-
-    // Tiny llama trunk: vocab 128, hidden 64, 4 layers, 4 q / 2 kv heads,
-    // hd 16, inter 128, tied embeddings.
-    // The trunk SLIDES at 8 on purpose: the greedy-equivalence test runs a
-    // 12-token prompt out to 16 tokens, so every decode step and every verify
-    // block sits past the window. That makes serial (width 1, view trimmed to
-    // the window) vs dflash (width 4, trimmed to window + 3) the pairing guard
-    // for `slidingTailSpan` and the relative mask offsets — a wrong trim or a
-    // mask built against the untrimmed length diverges the two streams.
-    pub const TRUNK_CONFIG =
-        \\{
-        \\  "model_type": "llama",
-        \\  "hidden_size": 64,
-        \\  "intermediate_size": 128,
-        \\  "num_hidden_layers": 4,
-        \\  "num_attention_heads": 4,
-        \\  "num_key_value_heads": 2,
-        \\  "head_dim": 16,
-        \\  "vocab_size": 128,
-        \\  "rms_norm_eps": 1e-5,
-        \\  "rope_theta": 10000.0,
-        \\  "tie_word_embeddings": true,
-        \\  "sliding_window": 8,
-        \\  "max_position_embeddings": 2048,
-        \\  "torch_dtype": "bfloat16"
-        \\}
-    ;
-
-    pub fn writeTrunk(io: std.Io, dir: std.Io.Dir, dir_path: []const u8, s: mlx.mlx_stream) !void {
-        try dir.writeFile(io, .{ .sub_path = "config.json", .data = TRUNK_CONFIG });
-        const st_path = try std.fmt.allocPrint(testing.allocator, "{s}/model.safetensors", .{dir_path});
-        defer testing.allocator.free(st_path);
-        var map = safetensors.Loaded.init(testing.allocator);
-        defer map.deinit();
-
-        const q_out = N_HEADS * HEAD_DIM;
-        const kv_out = N_KV * HEAD_DIM;
-        try putW(&map, "model.embed_tokens.weight", VOCAB, HIDDEN, 1, s);
-        try putNorm(&map, "model.norm.weight", HIDDEN, s);
-        var key_buf: [128]u8 = undefined;
-        var li: usize = 0;
-        while (li < TRUNK_LAYERS) : (li += 1) {
-            try putNorm(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.input_layernorm.weight", .{li}), HIDDEN, s);
-            try putNorm(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.post_attention_layernorm.weight", .{li}), HIDDEN, s);
-            try putW(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.self_attn.q_proj.weight", .{li}), q_out, HIDDEN, 10 + li, s);
-            try putW(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.self_attn.k_proj.weight", .{li}), kv_out, HIDDEN, 20 + li, s);
-            try putW(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.self_attn.v_proj.weight", .{li}), kv_out, HIDDEN, 30 + li, s);
-            try putW(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.self_attn.o_proj.weight", .{li}), HIDDEN, q_out, 40 + li, s);
-            try putW(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.gate_proj.weight", .{li}), INTER, HIDDEN, 50 + li, s);
-            try putW(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.up_proj.weight", .{li}), INTER, HIDDEN, 60 + li, s);
-            try putW(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.down_proj.weight", .{li}), HIDDEN, INTER, 70 + li, s);
-        }
-        _ = try map.writeFile(io, st_path, s);
     }
 
     // Tiny assistant: hidden 64 (== trunk), 2 layers (sliding + full),

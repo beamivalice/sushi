@@ -13,7 +13,6 @@ const registry = @import("registry.zig");
 const sched_policy = @import("../sched_policy.zig");
 const spec_kind = @import("../spec_kind.zig");
 const spec_stats = @import("../spec_stats.zig");
-const spec_types = @import("../spec_types.zig");
 
 const Generator = generate.Generator;
 
@@ -78,11 +77,6 @@ pub fn nextDflash(gen: *Generator, allocator: std.mem.Allocator) !?Generator.Dra
 /// One autoregressive MTP round.
 pub fn nextMtp(gen: *Generator, allocator: std.mem.Allocator) !?Generator.DrafterStepResult {
     return mtp_round.nextMtp(gen, allocator);
-}
-
-/// Builds batched autoregressive MTP draft chains across multiple requests.
-pub fn buildBatchedChains(gens: []const *Generator, chains: []spec_types.MtpPreDraft, from: u32, to: u32) !void {
-    return mtp_round.mtpChainBuildBatched(gens, chains, from, to);
 }
 
 /// Emits the `[spec-stats]` breakdown line for native DFlash2 rounds when the arch provides one.
