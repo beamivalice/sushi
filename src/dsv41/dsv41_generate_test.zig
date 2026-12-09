@@ -7501,8 +7501,7 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
             try testing.expectEqual(p.narrow, p.narrow.max(single_n));
             try testing.expectEqual(wide, wide.max(single_w));
             try testing.expect(dsv.dry_greedy_heads_for_test > greedy_heads);
-            for ([_]plans.Phase{ .draft, .draft_batch }) |phase| try testing.expectEqual(previous.get(phase), plans.sharded_probes_for_test.get(phase));
-            for ([_]plans.Phase{ .joined, .finish_verify, .finish_verify_joined }) |phase| try testing.expect(plans.sharded_probes_for_test.get(phase) > previous.get(phase));
+            for ([_]plans.Phase{ .draft, .draft_batch, .joined, .finish_verify, .finish_verify_joined }) |phase| try testing.expect(plans.sharded_probes_for_test.get(phase) > previous.get(phase));
         }
         m.recorded = null;
         m.plans = p;
@@ -7535,7 +7534,6 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
     const step = ctx.cache.step;
     {
         const full_inter = m.cfg.moe_inter;
-        const full_cap = bill.forwardCapOnWith(&m.cfg, true, dsv41_config.verify_rows, step + 1, true);
         if (adaptive) {
             try mode.rebindTpMode(m, 0, 2);
             defer mode.rebindTpMode(m, 0, 1) catch unreachable;
@@ -7639,11 +7637,12 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
                 try testing.expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
             }
             const draft_base = Peak.begin();
+            const sharded_cap = bill.forwardCapOnWith(&m.cfg, true, dsv41_config.verify_rows, step + 1, true);
             var local = try dsv41_serving.dsv41DraftMeasured(&fx.xfm, &ctx, ids[0], 1, null);
             defer local.deinit();
-            try testing.expectEqual(full_inter, dsv41_serving.projection_for_test.inter);
-            try testing.expectEqual(full_cap, dsv41_serving.projection_for_test.cap);
-            try Peak.check(draft_base, full_cap);
+            try testing.expectEqual(full_inter / 2, dsv41_serving.projection_for_test.inter);
+            try testing.expectEqual(sharded_cap, dsv41_serving.projection_for_test.cap);
+            try Peak.check(draft_base, sharded_cap);
         }
         const base = Peak.begin();
         var draft = try dsv41_serving.dsv41DraftMeasured(&fx.xfm, &ctx, ids[0], 1, null);

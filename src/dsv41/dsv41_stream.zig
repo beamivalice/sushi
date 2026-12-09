@@ -373,6 +373,50 @@ pub const StqStream = struct {
                 }
             }
         }
+        if (m.adaptive_tp) if (m.dspark) |*ds| if (ds.stq.len > 0 and self.cfg.expert_dec != null and m.cfg.dspark.top_k > 0) {
+            const dk: usize = m.cfg.dspark.top_k;
+            const dmax: usize = @min(@max(@as(usize, m.cfg.dspark.block), 1), exl3.kernels.DECODE_ROWS_MAX);
+            var ds_seen: [8]WarmKey = undefined;
+            var ds_seen_n: usize = 0;
+            for (ds.stq, 0..) |*rb, si| {
+                const li = m.cfg.layers + si;
+                if (rb.experts == 0 or li >= m.layers.len) continue;
+                const key: WarmKey = if (w_mod.sharedBank(&m.layers[li])) |se| .{
+                    .dec = se.dec,
+                    .sn = .{
+                        mlx.getShape(se.bank.gate.trellis)[3],
+                        mlx.getShape(se.bank.up.trellis)[3],
+                        mlx.getShape(se.bank.down.trellis)[3],
+                    },
+                    .rates = rb.rates,
+                    .tile_major = rb.tile_major,
+                } else .{ .dec = null, .sn = .{ 0, 0, 0 }, .rates = rb.rates, .tile_major = rb.tile_major };
+                var dup = false;
+                for (ds_seen[0..ds_seen_n]) |prev| if (std.meta.eql(prev, key)) {
+                    dup = true;
+                    break;
+                };
+                if (dup) continue;
+                if (ds_seen_n < ds_seen.len) {
+                    ds_seen[ds_seen_n] = key;
+                    ds_seen_n += 1;
+                }
+                for (1..dmax + 1) |rows| {
+                    var sc = Scope.plain(engine.allocator, mlx.engine.stream());
+                    defer sc.deinit();
+                    const host = mlx.engine.enter(sc.s);
+                    defer host.end();
+                    const ids = try engine.allocator.alloc(i32, rows * dk);
+                    defer engine.allocator.free(ids);
+                    for (ids, 0..) |*id, i| id.* = @intCast(i % rb.experts);
+                    const x = try sc.zeros(&.{ @intCast(rows), @intCast(self.cfg.dim) }, .bfloat16);
+                    const slots = try sc.ints(ids, &.{ @intCast(rows), @intCast(dk) });
+                    const wts = try sc.zeros(&.{ @intCast(rows), @intCast(dk) }, .float32);
+                    const out = try moe_mod.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = m.sharedLayer(li, null) });
+                    try sc_mod.evalAll(&.{out});
+                }
+            }
+        };
         // Pre-warm shared-folded LoRA pipelines (`fz_mid_lora[_snax]` + `reduce_fused_{shared,expand}_lora`)
         // when `--loop` is active so Cooler sees 0 late PSOs on adapted decode after `core.seal()`.
         if (m.loop) |lp| {

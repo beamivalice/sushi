@@ -1270,6 +1270,7 @@ fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("
     const st = try dsv41_model.ensureState(m);
     const n = st.n;
     const ds = &(m.dspark orelse return error.Dsv41NoDspark);
+    dsv41_model.warmDraftEngram(m, st, t1);
     var sc = m.scope();
     defer sc.deinit();
     const hc = c.hc_mult;

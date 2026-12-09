@@ -1218,7 +1218,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const seg_ok = tp.on() and fusedOn(sc, m) and sh.img.ctx == null and rows <= seg_max_rows and
         m.trace == null and m.tap == null and w_mod.width_probe == null and prof(m, rows) == null and
         pa.mix.sp != null and (li >= c.layers or moe_mod.residentLayer(mctx, li)) and
-        kernels.segFfnInServes(sc.s, rows, c.dim, c.experts, K, c.hc_mult, dim(ly.hc_ffn.fn_w, 0), x_attn, ly.ffn_norm, ly.gate_w);
+        kernels.segFfnInServes(sc.s, rows, c.dim, dim(ly.gate_w, 0), K, c.hc_mult, dim(ly.hc_ffn.fn_w, 0), x_attn, ly.ffn_norm, ly.gate_w);
     const ffn_in: moe_mod.SegFfnIn = if (seg_ok)
         try moe_mod.segFfnIn(sc, mctx, li, x_attn, a, expanded, pa.mix.sp.?, sh.spec_on)
     else blk: {
@@ -4636,6 +4636,26 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
         }
         if (pf.finished()) aheadEngram(m, p) catch {};
     }
+}
+
+/// Prefetches `t1`'s Table-0 Engram rows on `m.engram_pool` while the GPU runs `draftPass`,
+/// hiding Layer 1's `t1` SSD reads behind the draft pass without blocking on Table 1.
+pub fn warmDraftEngram(m: *Model, st: *const State, t1: u32) void {
+    if (plan_api.session.mode == .dry) return;
+    if (m.engrams.len == 0 or m.engram_pool == null or !m.decode_engram_ahead or m.engram_ahead != null) return;
+    const hs = &(m.hash orelse return);
+    const nc = hs.cols();
+    if (nc == 0 or nc > engram.MAX_COLS) return;
+    const n_total = hs.n_layers * nc;
+    var all_rows: [cfg_mod.max_engram * engram.MAX_COLS]u32 = undefined;
+    if (n_total > all_rows.len) return;
+    const comp = [1]u32{m.compressedId(t1)};
+    hs.rows(st.hist.items, &comp, all_rows[0..n_total]);
+    const mine0 = all_rows[0..nc];
+    const cache = m.engrams[0].table.cache orelse return;
+    if (cache.hasAll(mine0)) return;
+    const tables = [_]*const engram.Table{&m.engrams[0].table};
+    m.engram_ahead = engram.Prefetch.startWithPool(m.engram_pool, m.gpa, &tables, &.{.{ .at = st.n, .len = 1, .ids = mine0 }}, nc, 1) catch null;
 }
 
 /// Starts reading the rows of `p.ahead` (a chunk of the request after this one) once this pass's own are in RAM, so they

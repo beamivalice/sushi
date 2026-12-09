@@ -52,11 +52,18 @@ const View = struct {
     head: weights.Lin,
     geo: Geometry,
     banks: ?[]Ragged = null,
+    ds_stq: ?[]Ragged = null,
+    markov_head: A = .{ .ctx = null },
     suppress: ?A = null,
     suppress_src: ?*anyopaque = null,
     // Speculative routing queues the full expert bank. Sharded views use the resident synchronous route.
     route_spec: bool = false,
 };
+
+pub fn dsparkSharded(m: *const model.Model) bool {
+    const ds = &(m.dspark orelse return false);
+    return m.adaptive_tp and m.cfg.n_mtp > 0 and m.layers.len >= m.cfg.layers + m.cfg.n_mtp and ds.stq.len == m.cfg.n_mtp;
+}
 
 pub const Modes = struct {
     views: [7]?View = @splat(null),
@@ -111,6 +118,34 @@ fn hook(m: *model.Model) !weights.Experts.Hook {
     };
 }
 
+fn shardLayer(lc: *weights.LoadCtx, c: *const @import("dsv41_config.zig").Config, ly: *weights.Layer, heads: Range, geo: Geometry) !void {
+    ly.sink = try cut(lc, ly.sink, 1, heads);
+    try projection(lc, &ly.wq_b, .output, times(heads, c.head_dim));
+    try projection(lc, &ly.wo_a, .group, geo.groups);
+    try projection(lc, &ly.wo_b, .input, times(geo.groups, c.o_lora));
+    for (ly.shared[0..2]) |*lin| try projection(lc, lin, .output, geo.inter);
+    try projection(lc, &ly.shared[2], .input, geo.inter);
+    ly.shared_lane = null;
+    if (weights.sharedBank(ly)) |se| ly.shared_lane = exl3.rate_groups.SharedLane.of(se.bank);
+}
+
+fn shardBank(lc: *weights.LoadCtx, s: mlx.mlx_stream, full: *const Ragged, expected_inter: u32, geo: Geometry, prior_views: []const ?View, comptime field: []const u8, idx: usize) !Ragged {
+    var rb = full.*;
+    if (rb.inter != expected_inter) return error.Dsv41WeightLayout;
+    rb.inter_stride = rb.inter;
+    rb.inter_lo = @intCast(geo.inter.lo);
+    rb.inter = @intCast(geo.inter.hi - geo.inter.lo);
+    if (geo.inter.lo != 0) {
+        for (prior_views) |prior| {
+            if (prior.?.geo.inter.lo == geo.inter.lo) {
+                rb.meta = @field(prior.?, field).?[idx].meta;
+                break;
+            }
+        } else rb.meta = try lc.own(try full.shardMeta(s, geo.inter.lo));
+    }
+    return rb;
+}
+
 fn stage(m: *model.Model) !*Modes {
     if (!m.adaptive_tp or !m.on_engine) return error.Dsv41AdaptiveRequiresResidentStq;
     if (m.adaptive_modes) |modes| return @ptrCast(@alignCast(modes.ctx));
@@ -120,8 +155,16 @@ fn stage(m: *model.Model) !*Modes {
     modes.* = .{};
     errdefer m.gpa.destroy(modes);
     const c = &m.cfg;
+    const shard_ds = dsparkSharded(m);
     const full = try geometry(.{ .rank = 0, .size = 1 }, c.heads, c.o_groups, c.moe_inter, c.vocab);
-    modes.views[0] = .{ .layers = m.layers, .head = m.head, .geo = full, .route_spec = m.route_spec };
+    modes.views[0] = .{
+        .layers = m.layers,
+        .head = m.head,
+        .geo = full,
+        .ds_stq = if (shard_ds) m.dspark.?.stq else null,
+        .markov_head = if (shard_ds) m.dspark.?.markov_head else .{ .ctx = null },
+        .route_spec = m.route_spec,
+    };
     const owned_count = m.owned.items.len;
     errdefer {
         for (m.owned.items[owned_count..]) |a| _ = mlx.mlx_array_free(a);
@@ -129,6 +172,7 @@ fn stage(m: *model.Model) !*Modes {
         for (modes.views[1..]) |maybe| if (maybe) |v| {
             m.gpa.free(v.layers);
             m.gpa.free(v.banks.?);
+            if (v.ds_stq) |s| m.gpa.free(s);
         };
     }
     const was = model.ownBegin(m);
@@ -142,30 +186,32 @@ fn stage(m: *model.Model) !*Modes {
             m.gpa.free(layers);
             return e;
         };
-        modes.views[slot] = .{ .layers = layers, .head = m.head, .geo = geo, .banks = banks };
+        const ds_stq: ?[]Ragged = if (shard_ds) m.gpa.alloc(Ragged, c.n_mtp) catch |e| {
+            m.gpa.free(banks);
+            m.gpa.free(layers);
+            return e;
+        } else null;
+        modes.views[slot] = .{
+            .layers = layers,
+            .head = m.head,
+            .geo = geo,
+            .banks = banks,
+            .ds_stq = ds_stq,
+            .markov_head = if (shard_ds) m.dspark.?.markov_head else .{ .ctx = null },
+        };
         const heads = times(geo.groups, c.heads / c.o_groups);
         for (layers[0..c.layers], banks, 0..) |*ly, *rb, li| {
-            rb.* = (try h.resident_views.?.full_bank(h.ctx, li)).*;
-            if (rb.inter != c.moe_inter) return error.Dsv41WeightLayout;
-            rb.inter_stride = rb.inter;
-            rb.inter_lo = @intCast(geo.inter.lo);
-            rb.inter = @intCast(geo.inter.hi - geo.inter.lo);
-            if (geo.inter.lo != 0) {
-                for (modes.views[1..slot]) |prior| {
-                    if (prior.?.geo.inter.lo == geo.inter.lo) {
-                        rb.meta = prior.?.banks.?[li].meta;
-                        break;
-                    }
-                } else rb.meta = try lc.own(try (try h.resident_views.?.full_bank(h.ctx, li)).shardMeta(m.s, geo.inter.lo));
+            rb.* = try shardBank(&lc, m.s, try h.resident_views.?.full_bank(h.ctx, li), c.moe_inter, geo, modes.views[1..slot], "banks", li);
+            try shardLayer(&lc, c, ly, heads, geo);
+        }
+        if (shard_ds) {
+            const ds = &m.dspark.?;
+            for (layers[c.layers .. c.layers + c.n_mtp], ds_stq.?, 0..) |*ly, *rb, si| {
+                rb.* = try shardBank(&lc, m.s, &ds.stq[si], c.moe_inter, geo, modes.views[1..slot], "ds_stq", si);
+                try shardLayer(&lc, c, ly, heads, geo);
             }
-            ly.sink = try cut(&lc, ly.sink, 1, heads);
-            try projection(&lc, &ly.wq_b, .output, times(heads, c.head_dim));
-            try projection(&lc, &ly.wo_a, .group, geo.groups);
-            try projection(&lc, &ly.wo_b, .input, times(geo.groups, c.o_lora));
-            for (ly.shared[0..2]) |*lin| try projection(&lc, lin, .output, geo.inter);
-            try projection(&lc, &ly.shared[2], .input, geo.inter);
-            ly.shared_lane = null;
-            if (weights.sharedBank(ly)) |se| ly.shared_lane = exl3.rate_groups.SharedLane.of(se.bank);
+            if (geo.vocab.hi - geo.vocab.lo != c.vocab)
+                modes.views[slot].?.markov_head = try cut(&lc, ds.markov_head, 0, geo.vocab);
         }
         if (geo.vocab.hi - geo.vocab.lo != c.vocab)
             try projection(&lc, &modes.views[slot].?.head, .output, geo.vocab);
@@ -183,6 +229,10 @@ fn install(m: *model.Model, modes: *Modes, slot: usize) void {
     const v = &modes.views[slot].?;
     m.layers = v.layers;
     m.head = v.head;
+    if (m.dspark) |*ds| if (v.ds_stq) |stq| {
+        ds.stq = stq;
+        ds.markov_head = v.markov_head;
+    };
     m.cfg.heads = v.geo.heads;
     m.cfg.o_groups = v.geo.groups.hi - v.geo.groups.lo;
     m.cfg.moe_inter = v.geo.inter.hi - v.geo.inter.lo;
@@ -253,6 +303,7 @@ pub fn releaseModes(m: *model.Model) void {
         if (v.suppress) |a| _ = mlx.mlx_array_free(a);
         m.gpa.free(v.layers);
         m.gpa.free(v.banks.?);
+        if (v.ds_stq) |s| m.gpa.free(s);
     };
     m.gpa.destroy(modes);
     m.adaptive_modes = null;
@@ -317,6 +368,35 @@ fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, warm_rope: bool
     }
 }
 
+fn warmDsparkSegFfnIn(m: *model.Model) !void {
+    if (!m.fused or !mlx.engine.isStream(m.s) or m.dspark == null) return;
+    const c = &m.cfg;
+    if (c.dspark.top_k == 0 or c.dspark.block == 0 or m.layers.len <= c.layers) return;
+    const ly = &m.layers[c.layers];
+    const kernels = @import("dsv41_kernels.zig");
+    const E = mlx.getShape(ly.gate_w)[0];
+    const dmax: usize = @min(@as(usize, c.dspark.block), 8);
+    for (1..dmax + 1) |rows| {
+        var sc = @import("dsv41_scope.zig").Scope.plain(m.gpa, m.s);
+        defer sc.deinit();
+        const x = try sc.zeros(&.{ @intCast(rows), @intCast(c.hc_mult), @intCast(c.dim) }, m.act);
+        if (!kernels.segFfnInServes(sc.s, rows, c.dim, @intCast(E), c.dspark.top_k, c.hc_mult, @intCast(mlx.getShape(ly.hc_ffn.fn_w)[0]), x, ly.ffn_norm, ly.gate_w)) continue;
+        const y = try sc.zeros(&.{ @intCast(rows), @intCast(c.dim) }, m.act);
+        const sa = kernels.HcSplit{
+            .pre = try sc.zeros(&.{ @intCast(rows), @intCast(c.hc_mult) }, .float32),
+            .post = try sc.zeros(&.{ @intCast(rows), @intCast(c.hc_mult) }, .float32),
+            .comb = try sc.zeros(&.{ @intCast(rows), @intCast(c.hc_mult), @intCast(c.hc_mult) }, .float32),
+        };
+        const eps = try kernels.hcEps(&sc, c.eps, c.hc_eps);
+        const sfi = try kernels.segFfnIn(&sc, x, y, sa, .{ .fn_w = ly.hc_ffn.fn_w, .scale = ly.hc_ffn.scale, .base = ly.hc_ffn.base }, ly.ffn_norm, ly.gate_w, ly.gate_bias, c.dspark.top_k, c.norm_topk and c.dspark.top_k > 1, c.route_scale, c.hc_iters, eps, mlx.mlx_array_new());
+        const ev_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ev_vec);
+        try mlx.check(mlx.mlx_vector_array_append_value(ev_vec, sfi.x1));
+        try mlx.check(mlx.mlx_vector_array_append_value(ev_vec, sfi.h2));
+        try mlx.check(mlx.mlx_eval(ev_vec));
+    }
+}
+
 pub fn prewarmAdaptivePsos(m: *model.Model) !void {
     const modes = try stage(m);
     if (modes.warmed) return;
@@ -345,7 +425,8 @@ pub fn prewarmAdaptivePsos(m: *model.Model) !void {
         }
         var seen: std.AutoHashMapUnmanaged(struct { dec: exl3.format.Decode, dims: [4]c_int, ot: usize, lo: c_int, grouped: bool, warm_rope: bool, in_dt: mlx.mlx_dtype }, void) = .empty;
         defer seen.deinit(m.gpa);
-        for (m.layers[0..m.cfg.layers]) |ly| {
+        const warm_layers = if (dsparkSharded(m)) m.layers else m.layers[0..m.cfg.layers];
+        for (warm_layers) |ly| {
             for ([_]weights.Lin{ ly.wq_b, ly.wo_a, ly.wo_b, ly.shared[0], ly.shared[1], ly.shared[2], m.head }, 0..) |lin, i| {
                 const q = lin.stq orelse return error.Dsv41AdaptiveRequiresResidentStq;
                 const dims = mlx.getShape(q.p.trellis);
@@ -356,5 +437,6 @@ pub fn prewarmAdaptivePsos(m: *model.Model) !void {
             }
         }
     }
+    try warmDsparkSegFfnIn(m);
     modes.warmed = true;
 }

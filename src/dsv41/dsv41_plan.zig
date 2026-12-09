@@ -483,8 +483,8 @@ fn pendPos(max_p0: usize, max_ratio: usize) usize {
 pub var sharded_probes_for_test = std.EnumArray(Phase, usize).initFill(0);
 
 fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
-    // Adaptive drafts execute locally at full width, including drafts from a joined tick.
-    if (m.adaptive_tp and tp.planned_size > 1 and (probe.phase == .draft or probe.phase == .draft_batch)) return;
+    // Unsharded adaptive drafts execute locally at full width; sharded STQ drafts probe across TP modes too.
+    if (m.adaptive_tp and tp.planned_size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m) and (probe.phase == .draft or probe.phase == .draft_batch)) return;
     if (@import("builtin").is_test and m.adaptive_tp and tp.planned_size > 1) sharded_probes_for_test.getPtr(probe.phase).* += 1;
     var passes = try recordChecked(m, p.gpa, probe, p.reach);
     defer passes.deinit();

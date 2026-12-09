@@ -569,3 +569,163 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     proj.spans = &too_many;
     try std.testing.expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
 }
+
+test "adaptive TP shards DSpark stages, STQ experts, and markov_head matching full-width bit-for-bit" {
+    try mlx_api.requireGpu();
+    const was = mlx_api.engine.enabled;
+    mlx_api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    if (!mlx_api.engine.matrixUnits()) return error.SkipZigTest;
+    const s = mlx_api.engine.stream();
+    const host = mlx_api.engine.enter(s);
+    defer host.end();
+    const t = std.testing;
+    const alloc = t.allocator;
+    const kernels = @import("dsv41_kernels.zig");
+    var prng = std.Random.DefaultPrng.init(0xd5a41);
+    const rand = prng.random();
+
+    var src: [4]codec.Bank = undefined;
+    var fixture: FixtureBanks = .{ .full = undefined };
+    var made: usize = 0;
+    defer for (0..made) |i| {
+        fixture.full[i].deinit();
+        codec.synth.freeBank(&src[i]);
+    };
+    for (&src, 0..) |*b, li| {
+        b.* = try codec.synth.makeBank(rand, 128, 512, .{ 64, 48, 80 }, 2, 0.5, 0.125);
+        errdefer codec.synth.freeBank(b);
+        fixture.full[li] = try physicalBank(b.*, 0, 512, li % 2 == 1);
+        made += 1;
+    }
+    var ds_src = try codec.synth.makeBank(rand, 128, 512, .{ 64, 48, 80 }, 2, 0.5, 0.125);
+    defer codec.synth.freeBank(&ds_src);
+    var ds_full = try physicalBank(ds_src, 0, 512, true);
+    defer ds_full.deinit();
+    var ds_stq_buf = [_]codec.Ragged{ds_full};
+
+    var trunk = try codec.synth.makeBank(rand, 128, 512, .{ 64, 64, 64 }, 1, 0.5, 0.125);
+    defer codec.synth.freeBank(&trunk);
+    var grouped = try codec.synth.makeBank(rand, 128, 128, .{ 64, 64, 64 }, 4, 0.5, 0.125);
+    defer codec.synth.freeBank(&grouped);
+    const sink = try mlx_api.newData(&[_]f32{ 0, 1, 2, 3 }, &.{ 1, 4, 1 }, .float32);
+    defer _ = mlx_api.mlx_array_free(sink);
+
+    var layers: [5]W.Layer = @splat(std.mem.zeroes(W.Layer));
+    for (&layers) |*ly| {
+        ly.sink = sink;
+        ly.wq_b = fixtureLin(trunk.gate);
+        ly.wo_a = fixtureLin(grouped.gate);
+        ly.wo_b = fixtureLin(trunk.down);
+        ly.shared = .{ fixtureLin(trunk.gate), fixtureLin(trunk.up), fixtureLin(trunk.down) };
+    }
+
+    const vocab: usize = 512;
+    const rank_dim: usize = 16;
+    var mh_vals: [vocab * rank_dim]f16 = undefined;
+    var me_vals: [vocab * rank_dim]f16 = undefined;
+    for (&mh_vals) |*v| v.* = @floatCast((rand.float(f32) - 0.5) * 0.5);
+    for (&me_vals) |*v| v.* = @floatCast((rand.float(f32) - 0.5) * 0.5);
+    var lg_vals: [vocab]f32 = undefined;
+    for (&lg_vals, 0..) |*v, i| v.* = (rand.float(f32) - 0.5) * 2.0 + @as(f32, @floatFromInt(i % 7)) * 0.01;
+    var hout_vals: [128]f16 = undefined;
+    for (&hout_vals) |*v| v.* = @floatCast(rand.float(f32) - 0.5);
+    var cw_vals: [128 + rank_dim]f32 = undefined;
+    for (&cw_vals) |*v| v.* = rand.float(f32) - 0.5;
+
+    var base_sc = @import("dsv41_scope.zig").Scope.plain(alloc, s);
+    defer base_sc.deinit();
+    const mh_full = try base_sc.astype(try base_sc.keep(try mlx_api.newData(&mh_vals, &.{ vocab, rank_dim }, .float16)), .bfloat16);
+    const me_full = try base_sc.astype(try base_sc.keep(try mlx_api.newData(&me_vals, &.{ vocab, rank_dim }, .float16)), .bfloat16);
+    const lg_full = try base_sc.keep(try mlx_api.newData(&lg_vals, &.{ 1, vocab }, .float32));
+    const hout = try base_sc.astype(try base_sc.keep(try mlx_api.newData(&hout_vals, &.{ 1, 128 }, .float16)), .bfloat16);
+    const cw = try base_sc.keep(try mlx_api.newData(&cw_vals, &.{ 1, 128 + rank_dim }, .float32));
+    const prev_tok = try base_sc.ints(&.{17}, &.{1});
+
+    const full_step = try kernels.markovStepWith(&base_sc, lg_full, mh_full, me_full, prev_tok, hout, cw, 0, false);
+    try mlx_api.check(mlx_api.mlx_array_eval(full_step.pick));
+    const want_pick = (mlx_api.mlx_array_data_int32(full_step.pick) orelse return error.Unreadable)[0];
+
+    const none: Arr = .{ .ctx = null };
+    var m: M = .{
+        .gpa = alloc,
+        .s = s,
+        .cfg = .{
+            .dim = 128,
+            .hc_mult = 4,
+            .top_k = 1,
+            .heads = 4,
+            .o_groups = 4,
+            .moe_inter = 512,
+            .vocab = vocab,
+            .head_dim = 128,
+            .o_lora = 128,
+            .layers = 4,
+            .n_mtp = 1,
+            .dspark = .{ .block = 5, .experts = 2, .top_k = 1, .rank = rank_dim },
+        },
+        .on_engine = true,
+        .adaptive_tp = true,
+        .act = .float16,
+        .qat_on = false,
+        .embed = .{ .w = none },
+        .head = fixtureLin(trunk.gate),
+        .layers = &layers,
+        .norm = none,
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+        .dspark = .{
+            .main_proj = .{ .w = none },
+            .main_norm = none,
+            .norm = none,
+            .markov_embed = me_full,
+            .markov_head = mh_full,
+            .conf = cw,
+            .banks = &.{},
+            .stq = &ds_stq_buf,
+        },
+        .experts = .{ .hook = .{ .ctx = &fixture, .resident_views = .{ .bind = FixtureBanks.bind, .full_bank = FixtureBanks.bank, .warm = FixtureBanks.warm }, .apply = undefined, .lease = undefined, .release = undefined } },
+    };
+    defer {
+        mode.releaseModes(&m);
+        for (m.owned.items) |a| _ = mlx_api.mlx_array_free(a);
+        m.owned.deinit(alloc);
+    }
+
+    try t.expect(mode.dsparkSharded(&m));
+    var xvals: [6 * 128]f16 = undefined;
+    for (&xvals) |*v| v.* = @floatCast(rand.float(f32) - 0.5);
+    const ids = [_]u32{ 0, 1, 0, 1, 0, 1 };
+    const scores: [6]f32 = @splat(1);
+    const x6 = try base_sc.keep(try mlx_api.newData(&xvals, &.{ 6, 128 }, .float16));
+    const pick6 = try base_sc.keep(try mlx_api.newData(&ids, &.{6}, .uint32));
+    const wts6 = try base_sc.keep(try mlx_api.newData(&scores, &.{6}, .float32));
+
+    for ([_]u32{ 2, 4 }) |size| {
+        var packs: [4]Arr = undefined;
+        var gsc = @import("dsv41_scope.zig").Scope.plain(alloc, s);
+        defer gsc.deinit();
+        for (0..size) |rank| {
+            try mode.rebindTpMode(&m, @intCast(rank), size);
+            const width: c_int = @intCast(512 / size);
+            const lo: c_int = @as(c_int, @intCast(rank)) * width;
+            var ds_phys = try physicalBank(ds_src, lo, lo + width, true);
+            defer ds_phys.deinit();
+            const ref = try gsc.keep(try routedOutput(&ds_phys, x6, pick6, wts6, 6));
+            const got = try gsc.keep(try routedOutput(&m.dspark.?.stq[0], x6, pick6, wts6, 6));
+            try sameOutput(ref, got);
+
+            try t.expectEqual(@as(usize, m.vocab_hi - m.vocab_lo), @as(usize, @intCast(mlx_api.getShape(m.dspark.?.markov_head)[0])));
+            const lg_shard = try gsc.slice(lg_full, 1, m.vocab_lo, m.vocab_hi);
+            const step = try kernels.markovStepPack(&gsc, lg_shard, m.dspark.?.markov_head, me_full, prev_tok, hout, cw, 0, m.vocab_lo);
+            packs[rank] = step.packed_pair;
+        }
+        const gathered = try gsc.concat(packs[0..size], 0);
+        const global_pick = try kernels.markovPickGlobal(&gsc, gathered);
+        try mlx_api.check(mlx_api.mlx_array_eval(global_pick));
+        try t.expectEqual(want_pick, (mlx_api.mlx_array_data_int32(global_pick) orelse return error.Unreadable)[0]);
+    }
+    try mode.rebindTpMode(&m, 0, 1);
+    try t.expect(m.dspark.?.stq.ptr == &ds_stq_buf);
+    try t.expect(m.dspark.?.markov_head.ctx == mh_full.ctx);
+}
