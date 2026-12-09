@@ -69,7 +69,7 @@ pub const Confined = union(enum) {
 /// Returns `path` relative to `root` (empty slice when equal), or `null` when `path` is outside `root`.
 pub fn withinRoot(root: []const u8, path: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, path, root)) return "";
-    if (root.len == 1 and path.len > 0 and path[0] == '/') return path[1..];
+    if (root.len == 1 and root[0] == '/' and path.len > 0 and path[0] == '/') return path[1..];
     if (path.len > root.len and std.mem.startsWith(u8, path, root) and path[root.len] == '/') {
         return path[root.len + 1 ..];
     }
@@ -150,18 +150,9 @@ pub fn confineWriteTarget(
     user_path: []const u8,
     policy: Policy,
 ) error{OutOfMemory}!Confined {
-    if (policy.follow_in_root_write_symlink and !policy.allow_missing_parents) {
-        switch (try confinePath(allocator, io, root, user_path, policy)) {
-            .ok => |real| return .{ .ok = real },
-            .refused => |reason| if (reason != .missing) return .{ .refused = reason },
-        }
-        return confineNewPath(allocator, io, root, user_path, policy);
-    }
-
     const trimmed = std.mem.trim(u8, user_path, " \t\r\n");
-    if (trimmed.len == 0 or trimmed[trimmed.len - 1] == '/' or std.mem.indexOfScalar(u8, trimmed, 0) != null) {
-        return .{ .refused = .not_a_file };
-    }
+    if (std.mem.indexOfScalar(u8, trimmed, 0) != null) return .{ .refused = .outside };
+    if (trimmed.len == 0) return .{ .refused = .not_a_file };
     const rel = if (std.fs.path.isAbsolute(trimmed))
         withinRoot(root, trimmed) orelse return .{ .refused = .outside }
     else
@@ -171,12 +162,21 @@ pub fn confineWriteTarget(
 
     var comps: std.ArrayList([]const u8) = .empty;
     defer comps.deinit(allocator);
+    var last_raw_comp: ?[]const u8 = null;
     var it = std.mem.tokenizeScalar(u8, rel, '/');
     while (it.next()) |c| {
+        last_raw_comp = c;
         if (std.mem.eql(u8, c, ".")) continue;
         try comps.append(allocator, c);
     }
-    if (comps.items.len == 0) return .{ .refused = .not_a_file };
+    if (comps.items.len == 0 or std.mem.eql(u8, last_raw_comp.?, ".")) return .{ .refused = .not_a_file };
+
+    if (policy.follow_in_root_write_symlink) {
+        switch (try confinePath(allocator, io, root, user_path, policy)) {
+            .ok => |real| return .{ .ok = real },
+            .refused => |reason| if (reason != .missing) return .{ .refused = reason },
+        }
+    }
 
     // Nullable ownership: every manual `free` clears the slot first so `defer` never double-frees on OOM.
     var cur: ?[]u8 = try allocator.dupe(u8, root);
@@ -330,19 +330,27 @@ pub const WriteOptions = struct {
 pub fn writeFileAtomic(io: std.Io, real_target: []const u8, bytes: []const u8, opts: WriteOptions) !void {
     const parent = std.fs.path.dirname(real_target) orelse return error.InvalidTarget;
     const base = std.fs.path.basename(real_target);
-    if (base.len == 0 or std.mem.eql(u8, base, ".")) return error.InvalidTarget;
+    if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return error.InvalidTarget;
     if (opts.create_parents) ensureParentDirsAbsolute(io, parent);
     var dir = try std.Io.Dir.openDirAbsolute(io, parent, .{});
     defer dir.close(io);
-    const old = if (opts.preserve_permissions) dir.statFile(io, base, .{}) catch null else null;
+    const old: ?std.Io.File.Stat = dir.statFile(io, base, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (old) |st| {
+        if (st.kind == .directory) return error.IsDir;
+        if (st.kind != .file) return error.NotRegularFile;
+    }
     var staged = try dir.createFileAtomic(io, base, .{ .replace = true });
     defer staged.deinit(io);
-    if (old) |st| staged.file.setPermissions(io, .fromMode(st.permissions.toMode() & 0o7777)) catch {};
+    if (opts.preserve_permissions) {
+        if (old) |st| staged.file.setPermissions(io, .fromMode(st.permissions.toMode() & 0o7777)) catch {};
+    }
     var wbuf: [8192]u8 = undefined;
     var fw = staged.file.writer(io, &wbuf);
-    fw.interface.writeAll(bytes) catch {};
-    fw.interface.flush() catch {};
-    if (fw.err) |err| return err;
+    fw.interface.writeAll(bytes) catch |err| return fw.err orelse err;
+    fw.interface.flush() catch |err| return fw.err orelse err;
     try staged.replace(io);
 }
 
@@ -403,6 +411,7 @@ pub fn countMatches(hay: []const u8, needle: []const u8) usize {
 
 /// Replaces either the first occurrence or every non-overlapping occurrence of `needle` in `hay`.
 pub fn replaceMatches(allocator: std.mem.Allocator, hay: []const u8, needle: []const u8, with: []const u8, all: bool) ![]u8 {
+    if (needle.len == 0) return allocator.dupe(u8, hay);
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     const want: usize = if (all) std.math.maxInt(usize) else 1;
@@ -473,19 +482,20 @@ pub fn formatLineWindow(
     }
 
     const total_lines = lines.items.len;
-    if (start_line > total_lines) {
-        return std.fmt.allocPrint(allocator, "[start_line {d} exceeds file length ({d} lines)]", .{ start_line, total_lines });
+    const start = @max(start_line, 1);
+    if (start > total_lines) {
+        return std.fmt.allocPrint(allocator, "[start_line {d} exceeds file length ({d} lines)]", .{ start, total_lines });
     }
 
-    const cap_end = @min(total_lines, start_line + max_lines - 1);
+    const cap_end = if (max_lines == 0) start - 1 else @min(total_lines, start +| (max_lines - 1));
     const target_end = if (end_line_opt) |el| @min(cap_end, el) else cap_end;
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
-    var shown_end: usize = start_line - 1;
+    var shown_end: usize = start - 1;
     var byte_truncated = false;
-    var line_no: usize = start_line;
+    var line_no: usize = start;
     while (line_no <= target_end) : (line_no += 1) {
         const line_text = lines.items[line_no - 1];
         var prefix_buf: [32]u8 = undefined;
@@ -508,11 +518,11 @@ pub fn formatLineWindow(
         shown_end = line_no;
     }
 
-    if (start_line > 1 or shown_end < total_lines or byte_truncated) {
+    if (start > 1 or shown_end < total_lines or byte_truncated) {
         try out.print(
             allocator,
             "[showing lines {d}-{d} of {d}; pass start_line/end_line for more]",
-            .{ start_line, shown_end, total_lines },
+            .{ start, shown_end, total_lines },
         );
     }
     return out.toOwnedSlice(allocator);
@@ -560,7 +570,8 @@ pub fn listDir(
             .sym_link => "@",
             else => "",
         };
-        try names.append(allocator, try std.mem.concat(allocator, u8, &.{ entry.name, suffix }));
+        try names.ensureUnusedCapacity(allocator, 1);
+        names.appendAssumeCapacity(try std.mem.concat(allocator, u8, &.{ entry.name, suffix }));
     }
     std.mem.sort([]u8, names.items, {}, struct {
         fn lt(_: void, x: []u8, y: []u8) bool {
@@ -614,6 +625,7 @@ pub fn scanLines(
     matcher: anytype,
     matches: *usize,
 ) !bool {
+    if (opts.max_matches == 0) return true;
     var pos: usize = 0;
     var line_no: usize = 0;
     while (pos < data.len) {
@@ -997,4 +1009,201 @@ test "workspace_fs: atomic writes preserve permissions, create parents when aske
     try testing.expectEqual(@as(usize, 2), coding_list.entries.len);
     try testing.expectEqualStrings(".gitignore", coding_list.entries[0]);
     try testing.expectEqualStrings("a/", coding_list.entries[1]);
+}
+
+test "workspace_fs: adversarial confinement, atomic symlink/non-regular guards, text edges, and OOM unwind" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    // 1. withinRoot prefix boundaries and single-byte root guard.
+    try testing.expectEqualStrings("", withinRoot("/tmp/root", "/tmp/root").?);
+    try testing.expectEqualStrings("a/b", withinRoot("/tmp/root", "/tmp/root/a/b").?);
+    try testing.expect(withinRoot("/tmp/root", "/tmp/root2") == null);
+    try testing.expect(withinRoot("/tmp/root", "/tmp/root2/a") == null);
+    try testing.expectEqualStrings("etc/passwd", withinRoot("/", "/etc/passwd").?);
+    try testing.expect(withinRoot("a", "/etc/passwd") == null);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/sub");
+    try tmp.dir.createDirPath(io, "proj/.github");
+    try tmp.dir.createDirPath(io, "proj/.ssh");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/notes.txt", .data = "orig\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/victim.txt", .data = "untouched\n" });
+    try tmp.dir.symLink(io, "../outside/victim.txt", "proj/sym_victim", .{});
+    try tmp.dir.symLink(io, "../outside", "proj/mid_esc", .{});
+    try tmp.dir.symLink(io, ".ssh", "proj/mid_sec", .{});
+    try tmp.dir.symLink(io, ".github", "proj/mid_dot", .{});
+    try tmp.dir.symLink(io, "sub", "proj/mid_in", .{});
+    try tmp.dir.symLink(io, "notes.txt", "proj/in_link.txt", .{});
+    try tmp.dir.symLink(io, ".", "proj/loop_dir", .{});
+
+    const root = try tmp.dir.realPathFileAlloc(io, "proj", a);
+    defer a.free(root);
+
+    // 2. Trailing `/.` is refused even for missing parents or existing regular files, and NUL is `.outside`.
+    for ([_]Policy{ repl_policy, coding_policy }) |pol| {
+        for ([_][]const u8{ "newdir/.", "notes.txt/.", "sub/./." }) |bad| {
+            switch (try confineWriteTarget(a, io, root, bad, pol)) {
+                .refused => |r| try testing.expectEqual(Refusal.not_a_file, r),
+                .ok => |p| {
+                    a.free(p);
+                    return error.TestUnexpectedResult;
+                },
+            }
+        }
+        switch (try confineWriteTarget(a, io, root, "bad\x00name", pol)) {
+            .refused => |r| try testing.expectEqual(Refusal.outside, r),
+            .ok => |p| {
+                a.free(p);
+                return error.TestUnexpectedResult;
+            },
+        }
+        // Intermediate escaping and secret symlinks are refused for writes.
+        switch (try confineWriteTarget(a, io, root, "mid_esc/new.txt", pol)) {
+            .refused => |r| try testing.expectEqual(Refusal.outside, r),
+            .ok => |p| {
+                a.free(p);
+                return error.TestUnexpectedResult;
+            },
+        }
+        switch (try confineWriteTarget(a, io, root, "mid_sec/new.txt", pol)) {
+            .refused => |r| try testing.expectEqual(Refusal.secret, r),
+            .ok => |p| {
+                a.free(p);
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+    // Intermediate dotdir symlink respects allow_dotfiles.
+    switch (try confineWriteTarget(a, io, root, "mid_dot/ci.yml", repl_policy)) {
+        .refused => |r| try testing.expectEqual(Refusal.hidden, r),
+        .ok => |p| {
+            a.free(p);
+            return error.TestUnexpectedResult;
+        },
+    }
+    switch (try confineWriteTarget(a, io, root, "mid_dot/ci.yml", coding_policy)) {
+        .ok => |p| {
+            defer a.free(p);
+            try testing.expect(std.mem.endsWith(u8, p, "/.github/ci.yml"));
+        },
+        .refused => return error.TestUnexpectedResult,
+    }
+    // Combined policy (follow_in_root_write_symlink + allow_missing_parents) honors both flags.
+    const hybrid: Policy = .{
+        .allow_dotfiles = true,
+        .allow_empty_path = false,
+        .allow_missing_parents = true,
+        .follow_in_root_write_symlink = true,
+    };
+    switch (try confineWriteTarget(a, io, root, "in_link.txt", hybrid)) {
+        .ok => |p| {
+            defer a.free(p);
+            try testing.expect(std.mem.endsWith(u8, p, "/notes.txt"));
+        },
+        .refused => return error.TestUnexpectedResult,
+    }
+    switch (try confineWriteTarget(a, io, root, "brand/new/file.txt", hybrid)) {
+        .ok => |p| {
+            defer a.free(p);
+            try testing.expect(std.mem.endsWith(u8, p, "/brand/new/file.txt"));
+        },
+        .refused => return error.TestUnexpectedResult,
+    }
+
+    // 3. writeFileAtomic refuses symlink, directory, FIFO, and `..` without touching targets or leaking temps.
+    const fifo_path = try std.fs.path.join(a, &.{ root, "pipe" });
+    defer a.free(fifo_path);
+    const fifo_z = try a.dupeSentinel(u8, fifo_path, 0);
+    defer a.free(fifo_z);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(fifo_z.ptr, 0o600));
+
+    const before_list = try listDir(a, io, root, coding_policy, 100);
+    defer before_list.deinit(a);
+
+    const sym_victim = try std.fs.path.join(a, &.{ root, "sym_victim" });
+    defer a.free(sym_victim);
+    const sub_dir = try std.fs.path.join(a, &.{ root, "sub" });
+    defer a.free(sub_dir);
+    const dotdot_target = try std.fs.path.join(a, &.{ root, ".." });
+    defer a.free(dotdot_target);
+
+    try testing.expectError(error.NotRegularFile, writeFileAtomic(io, sym_victim, "pwned", .{}));
+    try testing.expectError(error.NotRegularFile, writeFileAtomic(io, sym_victim, "pwned", .{ .preserve_permissions = false }));
+    try testing.expectError(error.IsDir, writeFileAtomic(io, sub_dir, "pwned", .{}));
+    try testing.expectError(error.NotRegularFile, writeFileAtomic(io, fifo_path, "pwned", .{}));
+    try testing.expectError(error.InvalidTarget, writeFileAtomic(io, dotdot_target, "pwned", .{}));
+
+    const victim_abs = try tmp.dir.realPathFileAlloc(io, "outside/victim.txt", a);
+    defer a.free(victim_abs);
+    const victim_data = try readRegularFileAlloc(a, io, victim_abs, 1024);
+    defer a.free(victim_data);
+    try testing.expectEqualStrings("untouched\n", victim_data);
+    const after_list = try listDir(a, io, root, coding_policy, 100);
+    defer after_list.deinit(a);
+    try testing.expectEqual(before_list.entries.len, after_list.entries.len);
+
+    // 4. Text/edit/window edge cases: empty needle, start_line=0, max_lines=0/maxInt, UTF-8 truncation.
+    const empty_rep = try replaceMatches(a, "abc", "", "X", true);
+    defer a.free(empty_rep);
+    try testing.expectEqualStrings("abc", empty_rep);
+    try testing.expectEqual(TextEditOutcome.not_found, try applyTextEdit(a, "abc", "", "X", true));
+
+    const win_zero = try formatLineWindow(a, "l1\nl2\n", 0, null, 0, 1024);
+    defer a.free(win_zero);
+    try testing.expect(std.mem.indexOf(u8, win_zero, "showing lines 1-0 of 2") != null);
+    const win_max = try formatLineWindow(a, "l1\nl2\n", 0, null, std.math.maxInt(usize), 1024);
+    defer a.free(win_max);
+    try testing.expectEqualStrings("1: l1\n2: l2\n", win_max);
+    try testing.expectEqualStrings("é", truncateUtf8("éé", 3));
+    try testing.expectEqualStrings("abc", trimTrailingIncompleteUtf8("abc\xE2\x82"));
+
+    // 5. searchDir skips symlink loops and enforces max_matches=0 cleanly.
+    const Literal = struct {
+        pat: []const u8,
+        pub fn matches(self: @This(), line: []const u8) !bool {
+            return std.mem.indexOf(u8, line, self.pat) != null;
+        }
+    };
+    const loop_res = try searchDir(a, io, root, "", .{ .policy = coding_policy }, Literal{ .pat = "orig" });
+    defer a.free(loop_res.output);
+    try testing.expectEqual(@as(usize, 1), loop_res.matches);
+    const zero_cap = try searchDir(a, io, root, "", .{ .policy = coding_policy, .max_matches = 0 }, Literal{ .pat = "orig" });
+    defer a.free(zero_cap.output);
+    try testing.expectEqual(@as(usize, 0), zero_cap.matches);
+    try testing.expect(zero_cap.truncated);
+
+    // 6. OOM unwind safety in listDir, searchDir, and applyTextEdit (zero leaks).
+    var fi: usize = 0;
+    while (fi < 24) : (fi += 1) {
+        var failing = testing.FailingAllocator.init(a, .{ .fail_index = fi });
+        const fa = failing.allocator();
+        if (listDir(fa, io, root, coding_policy, 100)) |res| {
+            res.deinit(fa);
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+    fi = 0;
+    while (fi < 24) : (fi += 1) {
+        var failing = testing.FailingAllocator.init(a, .{ .fail_index = fi });
+        const fa = failing.allocator();
+        if (searchDir(fa, io, root, "proj", .{ .policy = coding_policy }, Literal{ .pat = "orig" })) |res| {
+            fa.free(res.output);
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+    fi = 0;
+    while (fi < 16) : (fi += 1) {
+        var failing = testing.FailingAllocator.init(a, .{ .fail_index = fi });
+        const fa = failing.allocator();
+        if (applyTextEdit(fa, "a b a c a", "a", "longer_replacement", true)) |out| {
+            switch (out) {
+                .ok => |ok| fa.free(ok.bytes),
+                else => return error.TestUnexpectedResult,
+            }
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
 }

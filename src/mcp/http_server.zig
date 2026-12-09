@@ -877,9 +877,10 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
         };
         has_content_length = true;
     }
-    const auth_hdr = http_head.value(head, "authorization");
     if (self.auth_key_owned) |key| {
-        if (!bearerMatches(key, auth_hdr)) {
+        var auth_it = http_head.fields(head, "authorization");
+        const auth_hdr = auth_it.next();
+        if (auth_it.next() != null or !bearerMatches(key, auth_hdr)) {
             sendSimpleResponse(fd, "401 Unauthorized", "text/plain", "Unauthorized");
             return;
         }
@@ -2408,10 +2409,12 @@ test "mcp_http_server: ST-1 separates inbound admin/auth key from upstream api k
         }
 
         const Probe = struct { hdr: []const u8, expect: []const u8 };
+        const dup_auth_expect: []const u8 = if (keys.auth_key != null) "HTTP/1.1 401 " else "HTTP/1.1 200 ";
         const probes = [_]Probe{
             .{ .hdr = "", .expect = c.expect_no_auth },
             .{ .hdr = "Authorization: Bearer INFER_KEY\r\n", .expect = c.expect_infer_auth },
             .{ .hdr = "Authorization: Bearer ADMIN_KEY\r\n", .expect = c.expect_admin_auth },
+            .{ .hdr = "Authorization: Bearer ADMIN_KEY\r\nAuthorization: Bearer ADMIN_KEY\r\n", .expect = dup_auth_expect },
         };
         for (probes) |pr| {
             // Check POST /mcp
