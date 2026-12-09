@@ -21,7 +21,7 @@ const archs = struct {
     pub const hy4flash = struct { const name = "hy4flash"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"hy_v4_flash"}; const gate_rank = 4; const mod = @import("../hy4flash/arch.zig"); const chat = @import("../hy4flash/hy4_chat.zig"); pub const metallib = @import("../hy4flash/metallib.zig"); }; // arch:hy4flash
     pub const mimo2 = struct { const name = "mimo2"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"mimo_v2"}; const gate_rank = 1; const mod = @import("../mimo2/arch.zig"); const chat = @import("../mimo2/mimo_chat.zig"); }; // arch:mimo2
     pub const step5 = struct { const name = "step5"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"step5_vl"}; const gate_rank = 5; const mod = @import("../step5/arch.zig"); const chat = @import("../step5/step5_chat.zig"); pub const metallib = @import("../step5/metallib.zig"); }; // arch:step5
-    pub const inkling2 = struct { const name = "inkling2"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"inkling2"}; const gate_rank = 6; const mod = @import("../inkling2/arch.zig"); const chat = @import("../inkling2/inkling2_chat.zig"); }; // arch:inkling2
+    pub const inkling2 = struct { const name = "inkling2"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{ "inkling2", "inkling2_loop" }; const gate_rank = 6; const mod = @import("../inkling2/arch.zig"); const chat = @import("../inkling2/inkling2_chat.zig"); }; // arch:inkling2
 };
 
 const all_names = blk: {

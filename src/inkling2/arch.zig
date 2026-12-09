@@ -126,8 +126,9 @@ pub const config_facts: arch_config.Facts = .{
 pub const OwnConfig = config_file.Config;
 
 pub fn parseConfig(config: *Config, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
-    config.model_type = model_types[0];
-    config.inkling2 = try config_file.parse(cfg_obj, root);
+    const own = try config_file.parse(cfg_obj, root);
+    config.model_type = if (own.loop_config != null) "inkling2_loop" else "inkling2";
+    config.inkling2 = own;
 }
 
 pub fn releaseOwn() !OwnConfig {
@@ -217,6 +218,17 @@ test "the release config parses as inkling2 and the registry dispatches it to in
     const own = config.inkling2 orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual((try releaseOwn()).hidden_size, own.hidden_size);
     try std.testing.expect(own.hidden_size > 0);
+}
+
+test "the Mini loop config parses as inkling2_loop and the registry dispatches it to inkling2" {
+    const tag = registry.ofModelType("inkling2_loop") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("inkling2", @tagName(tag));
+    var config = try @import("../model_parse.zig").parseConfigFromJson(std.testing.allocator, chat.fixtures.config_mini);
+    defer config.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("inkling2_loop", config.model_type);
+    const own = config.inkling2 orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 2304), own.hidden_size);
+    try std.testing.expect(own.loop_config != null);
 }
 
 test "the forward without a load refuses with its named error" {

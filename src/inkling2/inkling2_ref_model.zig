@@ -48,9 +48,11 @@
 //! Decode incremental: `State`/`initState`/`step` guardan por capa k/v YA convolucionadas y los cortes
 //! de cada conv corta; `forward` es `initState` + un `step` con toda la secuencia (una sola ruta).
 const std = @import("std");
+const cfg_file = @import("inkling2_config.zig");
 const ref_ops = @import("inkling2_ref_ops.zig");
 const ref_attn = @import("inkling2_ref_attn.zig");
 
+pub const LoopConfig = cfg_file.LoopConfig;
 pub const Error = error{ ShapeMismatch, OutOfMemory };
 
 /// Geometría del modelo. `local[i]` dice si la capa i es local (sliding); una geometría de atención única
@@ -85,6 +87,24 @@ pub const Config = struct {
     log_scaling_n_floor: u32,
     log_scaling_alpha: f32,
     normalize_values: bool = true,
+    pre_norm_pre_affine: bool = false,
+    final_norm_pre_affine: bool = false,
+    loop_config: ?LoopConfig = null,
+
+    /// Total de visitas a capas en un forward (`configs/inkling2.py`:188-192 `num_layer_visits`).
+    pub fn numVisits(self: Config) usize {
+        const lc = self.loop_config orelse return self.n_layers;
+        return self.n_layers + @as(usize, lc.num_passes - 1) * @as(usize, lc.core_end - lc.core_start);
+    }
+
+    /// Índice de estado conv / caché KV de una visita (`configs/inkling2.py`:200-208 `conv_layer_id`).
+    pub fn convLayerId(self: Config, layer: usize, pass_idx: usize) usize {
+        if (pass_idx == 0) return layer;
+        const lc = self.loop_config.?;
+        const core_start: usize = lc.core_start;
+        const core_len: usize = lc.core_end - lc.core_start;
+        return self.n_layers + (pass_idx - 1) * core_len + (layer - core_start);
+    }
 };
 
 /// Todos los pesos densos f32. Los `[][..]` son por capa (índice L); las capas locales dejan vacías las
@@ -103,6 +123,13 @@ pub const Config = struct {
 ///   attn_queries [(n_layers-1) * 3 * hidden]: cada query al stride 3*hidden; las locales usan solo las
 ///     primeras `hidden` (el checkpoint las guarda [hidden] o [3, hidden] según la capa).
 ///   mlp_queries [n_layers, hidden]; output_query [hidden].
+///   Pre-affine (`inkling2_norm.py`:24, `inkling2.py`:104,468): `*_pre` con forma `[hidden]` si el flag
+///     `pre_norm_pre_affine`/`final_norm_pre_affine` está activo; vacíos si no.
+///   Bucle (`inkling2.py`:124-135,456-463, `inkling2_loop.py`:9-43), vacíos si `loop_config == null`:
+///     loop_queries [2 * core_len, hidden] (`middle_cycle_cross_pass_queries`: pares attn, impares mlp);
+///     loop_kv_queries [2 * core_len, hidden] (`middle_cycle_cross_pass_kv_queries`: pares k, impares v);
+///     ctrl_down[L] [4, gate_rank, 2 * hidden] en capas del núcleo (orden attn, k, v, mlp), vacío fuera;
+///     ctrl_gain[L] [4, hidden, gate_rank] y ctrl_forget[L] [4, hidden, gate_rank] en el núcleo.
 pub const Weights = struct {
     embed: []f32,
     embed_norm: []f32,
@@ -131,14 +158,27 @@ pub const Weights = struct {
     attn_queries: []f32,
     mlp_queries: []f32,
     output_query: []f32,
+    final_norm_pre: []f32 = &.{},
+    attn_norm_pre: [][]f32 = &.{},
+    q_input_norm_pre: [][]f32 = &.{},
+    k_input_norm_pre: [][]f32 = &.{},
+    v_input_norm_pre: [][]f32 = &.{},
+    mlp_norm_pre: [][]f32 = &.{},
+    loop_queries: []f32 = &.{},
+    loop_kv_queries: []f32 = &.{},
+    ctrl_down: [][]f32 = &.{},
+    ctrl_gain: [][]f32 = &.{},
+    ctrl_forget: [][]f32 = &.{},
 
     pub fn deinit(self: Weights, allocator: std.mem.Allocator) void {
         const lists = [_][][]f32{
-            self.attn_norm,    self.q_input_norm,   self.k_input_norm, self.v_input_norm,
-            self.mlp_norm,     self.kvqr,           self.q_l2_scale,   self.r_l2_scale,
-            self.rel_proj,     self.k_sconv_static, self.k_sconv_proj, self.v_sconv_static,
-            self.v_sconv_proj, self.wo,             self.attn_sconv,   self.mlp_sconv,
-            self.gate_w,       self.gate_bias,      self.w13,          self.w2,
+            self.attn_norm,        self.q_input_norm,     self.k_input_norm,     self.v_input_norm,
+            self.mlp_norm,         self.kvqr,             self.q_l2_scale,       self.r_l2_scale,
+            self.rel_proj,         self.k_sconv_static,   self.k_sconv_proj,     self.v_sconv_static,
+            self.v_sconv_proj,     self.wo,               self.attn_sconv,       self.mlp_sconv,
+            self.gate_w,           self.gate_bias,        self.w13,              self.w2,
+            self.attn_norm_pre,    self.q_input_norm_pre, self.k_input_norm_pre, self.v_input_norm_pre,
+            self.mlp_norm_pre,     self.ctrl_down,        self.ctrl_gain,        self.ctrl_forget,
         };
         for (lists) |list| {
             for (list) |slice| allocator.free(slice);
@@ -151,6 +191,9 @@ pub const Weights = struct {
         allocator.free(self.attn_queries);
         allocator.free(self.mlp_queries);
         allocator.free(self.output_query);
+        allocator.free(self.final_norm_pre);
+        allocator.free(self.loop_queries);
+        allocator.free(self.loop_kv_queries);
     }
 };
 
@@ -246,20 +289,132 @@ pub fn randomWeights(allocator: std.mem.Allocator, cfg: Config, seed: u64) !Weig
         w.rel_proj[l] = try allocator.alloc(f32, cfg.d_rel * extentOf(cfg, l));
         fillRandom(w.rel_proj[l], rnd);
     }
+    if (cfg.final_norm_pre_affine) {
+        w.final_norm_pre = try allocator.alloc(f32, cfg.hidden);
+        fillRandom(w.final_norm_pre, rnd);
+    }
+    if (cfg.pre_norm_pre_affine) {
+        w.attn_norm_pre = try mkEmpty(allocator, n);
+        w.q_input_norm_pre = try mkEmpty(allocator, n);
+        w.k_input_norm_pre = try mkEmpty(allocator, n);
+        w.v_input_norm_pre = try mkEmpty(allocator, n);
+        w.mlp_norm_pre = try mkList(allocator, n, cfg.hidden, rnd);
+        for (0..n) |l| {
+            if (cfg.local[l]) {
+                w.attn_norm_pre[l] = try allocator.alloc(f32, cfg.hidden);
+                fillRandom(w.attn_norm_pre[l], rnd);
+            } else {
+                w.q_input_norm_pre[l] = try allocator.alloc(f32, cfg.hidden);
+                fillRandom(w.q_input_norm_pre[l], rnd);
+                w.k_input_norm_pre[l] = try allocator.alloc(f32, cfg.hidden);
+                fillRandom(w.k_input_norm_pre[l], rnd);
+                w.v_input_norm_pre[l] = try allocator.alloc(f32, cfg.hidden);
+                fillRandom(w.v_input_norm_pre[l], rnd);
+            }
+        }
+    }
+    if (cfg.loop_config) |lc| {
+        const core_len: usize = lc.core_end - lc.core_start;
+        const rank: usize = lc.gate_rank;
+        w.loop_queries = try allocator.alloc(f32, 2 * core_len * cfg.hidden);
+        fillRandom(w.loop_queries, rnd);
+        w.loop_kv_queries = try allocator.alloc(f32, 2 * core_len * cfg.hidden);
+        fillRandom(w.loop_kv_queries, rnd);
+        w.ctrl_down = try mkEmpty(allocator, n);
+        w.ctrl_gain = try mkEmpty(allocator, n);
+        w.ctrl_forget = try mkEmpty(allocator, n);
+        for (lc.core_start..lc.core_end) |l| {
+            w.ctrl_down[l] = try allocator.alloc(f32, 4 * rank * 2 * cfg.hidden);
+            fillRandom(w.ctrl_down[l], rnd);
+            w.ctrl_gain[l] = try allocator.alloc(f32, 4 * cfg.hidden * rank);
+            fillRandom(w.ctrl_gain[l], rnd);
+            w.ctrl_forget[l] = try allocator.alloc(f32, 4 * cfg.hidden * rank);
+            fillRandom(w.ctrl_forget[l], rnd);
+        }
+    }
     return w;
 }
 
-/// RMSNorm con gamma sobre una fila: x * rsqrt(mean(x^2) + eps) * gamma.
-fn rmsNormGamma(row: []f32, gamma: []const f32, eps: f32) void {
+/// RMSNorm con pre_weight opcional y gamma sobre una fila (`inkling_common/inkling2_norm.py`:24-39):
+/// y = x * pre (si pre != null), luego y * rsqrt(mean(y^2) + eps) * gamma.
+fn rmsNormGammaPre(row: []f32, gamma: []const f32, pre: ?[]const f32, eps: f32) void {
+    if (pre) |pw| for (row, pw) |*x, p| {
+        x.* *= p;
+    };
     var ss: f32 = 0;
     for (row) |x| ss += x * x;
     const r = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(row.len)) + eps);
     for (row, gamma) |*x, g| x.* = x.* * r * g;
 }
 
-/// RMSNorm con gamma fila por fila sobre `[tokens, hidden]`.
-fn rmsNormRows(buf: []f32, tokens: usize, hidden: usize, gamma: []const f32, eps: f32) void {
-    for (0..tokens) |t| rmsNormGamma(buf[t * hidden ..][0..hidden], gamma, eps);
+/// RMSNorm con pre_weight opcional y gamma fila por fila sobre `[tokens, hidden]`.
+fn rmsNormRowsPre(buf: []f32, tokens: usize, hidden: usize, gamma: []const f32, pre: ?[]const f32, eps: f32) void {
+    for (0..tokens) |t| rmsNormGammaPre(buf[t * hidden ..][0..hidden], gamma, pre, eps);
+}
+
+fn optSlice(s: []const f32) ?[]const f32 {
+    return if (s.len > 0) s else null;
+}
+
+fn optLayerSlice(list: []const []f32, l: usize) ?[]const f32 {
+    return if (list.len > l and list[l].len > 0) list[l] else null;
+}
+
+/// RMSNorm sin gamma (`eps = 1e-6`), usado para las entradas de `message_controllers` (`layers.zig`:272,293).
+fn plainNormRow(src: []const f32, dst: []f32) void {
+    var ss: f32 = 0;
+    for (src) |x| ss += x * x;
+    const r = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(src.len)) + 1e-6);
+    for (src, dst) |x, *y| y.* = x * r;
+}
+
+/// Mezcla un mensaje del `LoopMessageBank` en un flujo destino (`inkling_common/inkling2_loop.py`:52-72,
+/// `layers.zig`:290-298):
+///   1. `msg = attn_res(bank, None, query * H^-0.5, normalize_values=True)` (`inkling2_loop.py`:65-67).
+///   2. `both = [plainNorm(dest), plainNorm(msg)]`, `st = down_w · both`,
+///      `forget = tanh(forget_w · st)`, `gain = tanh(gain_w · st)`,
+///      `out = (1 - forget) * dest + gain * msg` (`inkling2_loop.py`:68-72).
+fn mixMessage(
+    a: std.mem.Allocator,
+    bank: []const []const f32,
+    query: []const f32,
+    dest: []const f32,
+    down_w: []const f32,
+    gain_w: []const f32,
+    forget_w: []const f32,
+    tokens: usize,
+    hidden: usize,
+    rank: usize,
+    out: []f32,
+) Error!void {
+    const msg = try a.alloc(f32, tokens * hidden);
+    try ref_ops.depthAttend(bank, null, query, tokens, hidden, true, msg);
+    const both = try a.alloc(f32, 2 * hidden);
+    const st = try a.alloc(f32, rank);
+    for (0..tokens) |t| {
+        const h = dest[t * hidden ..][0..hidden];
+        const m = msg[t * hidden ..][0..hidden];
+        plainNormRow(h, both[0..hidden]);
+        plainNormRow(m, both[hidden .. 2 * hidden]);
+        for (0..rank) |r| {
+            var acc: f32 = 0;
+            const drow = down_w[r * 2 * hidden ..][0 .. 2 * hidden];
+            for (0..2 * hidden) |i| acc += drow[i] * both[i];
+            st[r] = acc;
+        }
+        const o = out[t * hidden ..][0..hidden];
+        for (0..hidden) |i| {
+            var f_acc: f32 = 0;
+            var g_acc: f32 = 0;
+            const frow = forget_w[i * rank ..][0..rank];
+            const grow = gain_w[i * rank ..][0..rank];
+            for (0..rank) |r| {
+                f_acc += frow[r] * st[r];
+                g_acc += grow[r] * st[r];
+            }
+            o[i] = (1.0 - std.math.tanh(f_acc)) * h[i] + std.math.tanh(g_acc) * m[i];
+        }
+    }
 }
 
 /// `out[t, o] = sum_i wt[o, i] * x[t, i]` — `wt [out_cols, in_dim]`, `x [tokens, in_dim]`.
@@ -325,23 +480,35 @@ fn mkZeros(allocator: std.mem.Allocator, count: usize, len: usize) ![][]f32 {
     return list;
 }
 
+fn validateLoop(cfg: Config) Error!void {
+    const lc = cfg.loop_config orelse return;
+    if (!(lc.core_start < lc.core_end and lc.core_end <= cfg.n_layers)) return error.ShapeMismatch;
+    if (lc.core_start % cfg.n_layers_per_block != 0 or lc.core_end % cfg.n_layers_per_block != 0) return error.ShapeMismatch;
+    if (lc.gate_rank == 0) return error.ShapeMismatch;
+    const min_passes: u32 = if (lc.is_varloop) 1 else 2;
+    if (lc.num_passes < min_passes) return error.ShapeMismatch;
+}
+
 /// Estado vacío listo para el primer trozo: `pos = 0`, historias de capacidad 0 y cortes de conv en
 /// ceros (equivalen a `prev = null` en las convs: el inicio de la secuencia se rellena con ceros).
+/// Con bucle (`loop_config != null`) reserva `numVisits()` ranuras (`configs/inkling2.py`:188-208).
 pub fn initState(allocator: std.mem.Allocator, cfg: Config) Error!State {
     const n = cfg.n_layers;
     if (n == 0 or cfg.local.len < n or cfg.n_layers_per_block == 0 or cfg.sconv_kernel == 0) return error.ShapeMismatch;
+    try validateLoop(cfg);
+    const nv = cfg.numVisits();
     const kvhd = cfg.kv_heads * cfg.head_dim;
     const tail = cfg.sconv_kernel - 1;
     var s = State{
         .pos = 0,
         .cap = 0,
         .kvhd = kvhd,
-        .k_hist = try mkZeros(allocator, n, 0),
-        .v_hist = try mkZeros(allocator, n, 0),
-        .k_state = try mkZeros(allocator, n, tail * kvhd),
-        .v_state = try mkZeros(allocator, n, tail * kvhd),
-        .attn_state = try mkZeros(allocator, n, tail * cfg.hidden),
-        .mlp_state = try mkZeros(allocator, n, tail * cfg.hidden),
+        .k_hist = try mkZeros(allocator, nv, 0),
+        .v_hist = try mkZeros(allocator, nv, 0),
+        .k_state = try mkZeros(allocator, nv, tail * kvhd),
+        .v_state = try mkZeros(allocator, nv, tail * kvhd),
+        .attn_state = try mkZeros(allocator, nv, tail * cfg.hidden),
+        .mlp_state = try mkZeros(allocator, nv, tail * cfg.hidden),
     };
     errdefer s.deinit(allocator);
     return s;
@@ -380,6 +547,254 @@ fn ensureCap(allocator: std.mem.Allocator, state: *State, need: usize) Error!voi
     state.cap = newcap;
 }
 
+const StepCtx = struct {
+    a: std.mem.Allocator,
+    cfg: Config,
+    w: Weights,
+    state: *State,
+    positions: []const u32,
+    kv_positions: []const u32,
+    base: usize,
+    total: usize,
+    tokens: usize,
+};
+
+/// Ejecuta una visita a la capa física `l` (`inkling2.py` `forward`:287-293, `_forward`:295-361).
+/// `pass_idx` selecciona el slot de conv/KV (`configs/inkling2.py`:200-208 `conv_layer_id`);
+/// `bank` (no nulo solo en pasadas > 0 del núcleo) son los bloques cerrados de la pasada previa.
+fn runLayer(
+    ctx: StepCtx,
+    l: usize,
+    pass_idx: usize,
+    bank: ?[]const []const f32,
+    partial: *[]f32,
+    blocks: *std.ArrayList([]f32),
+    srcs: *std.ArrayList([]const f32),
+) Error!void {
+    const a = ctx.a;
+    const cfg = ctx.cfg;
+    const w = ctx.w;
+    const state = ctx.state;
+    const tokens = ctx.tokens;
+    const H = cfg.hidden;
+    const K = cfg.sconv_kernel;
+    const kvhd = cfg.kv_heads * cfg.head_dim;
+    const qdim = cfg.heads * cfg.head_dim;
+    const split_sum = 2 * kvhd + qdim + cfg.heads * cfg.d_rel + qdim + cfg.heads;
+    const is_local = cfg.local[l];
+    // conv_layer_id (inkling2.py:288) y cache_layer_id sin share_cache (configs/inkling2.py:194-208).
+    const visit = cfg.convLayerId(l, pass_idx);
+
+    // 1. attn_input (`inkling2.py`:150-179): (partial,) x (1|3) sin bloques, o depthAttend.
+    var streams: [3][]f32 = undefined;
+    const raw_n: usize = if (is_local) 1 else 3;
+    if (blocks.items.len == 0) {
+        for (0..raw_n) |i| {
+            streams[i] = try a.alloc(f32, tokens * H);
+            @memcpy(streams[i], partial.*);
+        }
+    } else {
+        const qbase = w.attn_queries[(l - 1) * 3 * H ..];
+        for (0..raw_n) |i| {
+            srcs.clearRetainingCapacity();
+            for (blocks.items) |b| try srcs.append(a, b);
+            try srcs.append(a, partial.*);
+            streams[i] = try a.alloc(f32, tokens * H);
+            try ref_ops.depthAttend(srcs.items, null, qbase[i * H ..][0..H], tokens, H, cfg.normalize_values, streams[i]);
+        }
+    }
+    var n_streams: usize = raw_n;
+    if (bank) |msg_bank| {
+        // Pasadas > 0: mezcla un mensaje distinto en Q, K y V (`inkling2.py`:151-162, `inkling2_loop.py`:38-43).
+        // Una capa local parte su flujo único en 3 (`streams * 3 if self.is_local else streams`).
+        const lc = cfg.loop_config.?;
+        const c = l - @as(usize, lc.core_start);
+        const rank: usize = lc.gate_rank;
+        const queries = [3][]const f32{
+            w.loop_queries[(2 * c) * H ..][0..H],
+            w.loop_kv_queries[(2 * c) * H ..][0..H],
+            w.loop_kv_queries[(2 * c + 1) * H ..][0..H],
+        };
+        var mixed: [3][]f32 = undefined;
+        for (0..3) |m| {
+            mixed[m] = try a.alloc(f32, tokens * H);
+            const dest = if (is_local) streams[0] else streams[m];
+            const dw = w.ctrl_down[l][m * rank * 2 * H ..][0 .. rank * 2 * H];
+            const gw = w.ctrl_gain[l][m * H * rank ..][0 .. H * rank];
+            const fw = w.ctrl_forget[l][m * H * rank ..][0 .. H * rank];
+            try mixMessage(a, msg_bank, queries[m], dest, dw, gw, fw, tokens, H, rank, mixed[m]);
+        }
+        streams = mixed;
+        n_streams = 3;
+    }
+    if (is_local) {
+        const pre = optLayerSlice(w.attn_norm_pre, l);
+        for (0..n_streams) |i| rmsNormRowsPre(streams[i], tokens, H, w.attn_norm[l], pre, cfg.rms_norm_eps);
+    } else {
+        rmsNormRowsPre(streams[0], tokens, H, w.q_input_norm[l], optLayerSlice(w.q_input_norm_pre, l), cfg.rms_norm_eps);
+        rmsNormRowsPre(streams[1], tokens, H, w.k_input_norm[l], optLayerSlice(w.k_input_norm_pre, l), cfg.rms_norm_eps);
+        rmsNormRowsPre(streams[2], tokens, H, w.v_input_norm[l], optLayerSlice(w.v_input_norm_pre, l), cfg.rms_norm_eps);
+    }
+
+    // 2. Proyección kvqr: una fuente -> UNA proyección; tres -> k de sources.k, v de sources.v,
+    //    q/r/gate/sinks de sources.q (`inkling2_attn.py`:665-680).
+    const projected = try a.alloc(f32, tokens * split_sum);
+    if (n_streams == 1) {
+        try linear(streams[0], w.kvqr[l], tokens, split_sum, H, projected);
+    } else {
+        var pq = try a.alloc(f32, tokens * split_sum);
+        var pk = try a.alloc(f32, tokens * split_sum);
+        var pv = try a.alloc(f32, tokens * split_sum);
+        try linear(streams[0], w.kvqr[l], tokens, split_sum, H, pq);
+        try linear(streams[1], w.kvqr[l], tokens, split_sum, H, pk);
+        try linear(streams[2], w.kvqr[l], tokens, split_sum, H, pv);
+        for (0..tokens) |t| {
+            const src = t * split_sum;
+            const dst = t * split_sum;
+            @memcpy(projected[dst..][0..kvhd], pk[src..][0..kvhd]);
+            @memcpy(projected[dst + kvhd ..][0..kvhd], pv[src + kvhd ..][0..kvhd]);
+            @memcpy(projected[dst + 2 * kvhd ..][0 .. split_sum - 2 * kvhd], pq[src + 2 * kvhd ..][0 .. split_sum - 2 * kvhd]);
+        }
+    }
+    const q_buf = try a.alloc(f32, tokens * qdim);
+    const r_buf = try a.alloc(f32, tokens * cfg.heads * cfg.d_rel);
+    const gate_buf = try a.alloc(f32, tokens * qdim);
+    const sinks_buf = try a.alloc(f32, tokens * cfg.heads);
+    const kc = try a.alloc(f32, tokens * kvhd);
+    const vc = try a.alloc(f32, tokens * kvhd);
+    gatherCols(projected, tokens, split_sum, 2 * kvhd, qdim, q_buf);
+    gatherCols(projected, tokens, split_sum, 2 * kvhd + qdim, cfg.heads * cfg.d_rel, r_buf);
+    gatherCols(projected, tokens, split_sum, 2 * kvhd + qdim + cfg.heads * cfg.d_rel, qdim, gate_buf);
+    gatherCols(projected, tokens, split_sum, split_sum - cfg.heads, cfg.heads, sinks_buf);
+    gatherCols(projected, tokens, split_sum, 0, kvhd, kc);
+    gatherCols(projected, tokens, split_sum, kvhd, kvhd, vc);
+
+    // Conv de k y v con estado de esta visita (`visit = conv_layer_id`, `inkling2.py`:288-292).
+    const k_conv = try a.alloc(f32, tokens * kvhd);
+    const v_conv = try a.alloc(f32, tokens * kvhd);
+    const k_tail = try a.alloc(f32, (K - 1) * kvhd);
+    const v_tail = try a.alloc(f32, (K - 1) * kvhd);
+    if (is_local) {
+        try ref_ops.shortConv(kc, tokens, kvhd, w.k_sconv_static[l], K, state.k_state[visit], k_conv, k_tail);
+        try ref_ops.shortConv(vc, tokens, kvhd, w.v_sconv_static[l], K, state.v_state[visit], v_conv, v_tail);
+    } else {
+        const taps_k = try a.alloc(f32, tokens * cfg.kv_heads * K);
+        const taps_v = try a.alloc(f32, tokens * cfg.kv_heads * K);
+        try linear(streams[1], w.k_sconv_proj[l], tokens, cfg.kv_heads * K, H, taps_k);
+        try linear(streams[2], w.v_sconv_proj[l], tokens, cfg.kv_heads * K, H, taps_v);
+        try ref_ops.dynamicConv(kc, tokens, kvhd, cfg.kv_heads, taps_k, w.k_sconv_static[l], K, state.k_state[visit], k_conv, k_tail);
+        try ref_ops.dynamicConv(vc, tokens, kvhd, cfg.kv_heads, taps_v, w.v_sconv_static[l], K, state.v_state[visit], v_conv, v_tail);
+    }
+    @memcpy(state.k_state[visit], k_tail);
+    @memcpy(state.v_state[visit], v_tail);
+    @memcpy(state.k_hist[visit][ctx.base * kvhd ..][0 .. tokens * kvhd], k_conv);
+    @memcpy(state.v_hist[visit][ctx.base * kvhd ..][0 .. tokens * kvhd], v_conv);
+
+    // attend: prologue (tau, clips, v_norm) + softmax con sink + gate, dentro de ref_attn.
+    const layer = ref_attn.Layer{
+        .heads = @intCast(cfg.heads),
+        .kv_heads = @intCast(cfg.kv_heads),
+        .head_dim = @intCast(cfg.head_dim),
+        .d_rel = @intCast(cfg.d_rel),
+        .extent = @intCast(extentOf(cfg, l)),
+        .qk_threshold = cfg.qk_l2_threshold,
+        .rel_threshold = cfg.rel_l2_threshold,
+        .window = if (is_local) @intCast(cfg.sliding_window) else null,
+        .n_floor = if (!is_local and cfg.log_scaling_n_floor > 0) cfg.log_scaling_n_floor else null,
+        .alpha = cfg.log_scaling_alpha,
+        .v_norm_eps = cfg.rms_norm_eps,
+    };
+    const attn_out = try a.alloc(f32, tokens * qdim);
+    try ref_attn.attendRows(a, layer, q_buf, state.k_hist[visit][0 .. ctx.total * kvhd], state.v_hist[visit][0 .. ctx.total * kvhd], r_buf, gate_buf, sinks_buf, w.q_l2_scale[l], null, w.r_l2_scale[l], w.rel_proj[l], ctx.positions, ctx.kv_positions, attn_out);
+
+    // 3. wo_ud + attn_sconv (`inkling2.py`:306, estado de `visit`).
+    const attn_o = try a.alloc(f32, tokens * H);
+    try linear(attn_out, w.wo[l], tokens, H, qdim, attn_o);
+    const attention = try a.alloc(f32, tokens * H);
+    const attn_tail = try a.alloc(f32, (K - 1) * H);
+    try ref_ops.shortConv(attn_o, tokens, H, w.attn_sconv[l], K, state.attn_state[visit], attention, attn_tail);
+    @memcpy(state.attn_state[visit], attn_tail);
+
+    // 4. mlp_input + mensaje de bucle (si pasada > 0) + mlp_norm (`inkling2.py`:328-336).
+    const boundary = l % cfg.n_layers_per_block == 0;
+    srcs.clearRetainingCapacity();
+    for (blocks.items) |b| try srcs.append(a, b);
+    try srcs.append(a, partial.*);
+    const mlp_addend: ?[]const f32 = if (boundary) null else attention;
+    if (boundary) try srcs.append(a, attention);
+    var mlp_in = try a.alloc(f32, tokens * H);
+    try ref_ops.depthAttend(srcs.items, mlp_addend, w.mlp_queries[l * H ..][0..H], tokens, H, cfg.normalize_values, mlp_in);
+    if (bank) |msg_bank| {
+        const lc = cfg.loop_config.?;
+        const c = l - @as(usize, lc.core_start);
+        const rank: usize = lc.gate_rank;
+        const q_mlp = w.loop_queries[(2 * c + 1) * H ..][0..H];
+        const dw = w.ctrl_down[l][3 * rank * 2 * H ..][0 .. rank * 2 * H];
+        const gw = w.ctrl_gain[l][3 * H * rank ..][0 .. H * rank];
+        const fw = w.ctrl_forget[l][3 * H * rank ..][0 .. H * rank];
+        const mlp_mixed = try a.alloc(f32, tokens * H);
+        try mixMessage(a, msg_bank, q_mlp, mlp_in, dw, gw, fw, tokens, H, rank, mlp_mixed);
+        mlp_in = mlp_mixed;
+    }
+    rmsNormRowsPre(mlp_in, tokens, H, w.mlp_norm[l], optLayerSlice(w.mlp_norm_pre, l), cfg.rms_norm_eps);
+
+    // 5. MoE denso: route por token, expertos escogidos, suma ponderada.
+    const inter = cfg.intermediate;
+    var mlp_out = try a.alloc(f32, tokens * H);
+    @memset(mlp_out, 0);
+    const idx_buf = try a.alloc(u32, cfg.top_k);
+    const wts_buf = try a.alloc(f32, cfg.top_k);
+    const g_up = try a.alloc(f32, 2 * inter);
+    const gg = try a.alloc(f32, inter);
+    const uu = try a.alloc(f32, inter);
+    const act = try a.alloc(f32, inter);
+    for (0..tokens) |t| {
+        const x = mlp_in[t * H ..][0..H];
+        try ref_ops.route(x, w.gate_w[l], w.gate_bias[l], cfg.top_k, cfg.route_scale, idx_buf, wts_buf);
+        for (0..cfg.top_k) |ki| {
+            const e = idx_buf[ki];
+            const wt = wts_buf[ki];
+            const w13e = w.w13[l][e * 2 * inter * H ..][0 .. 2 * inter * H];
+            for (0..inter) |i| {
+                var g: f32 = 0;
+                var u: f32 = 0;
+                for (0..H) |j| {
+                    g += w13e[(2 * i) * H + j] * x[j];
+                    u += w13e[(2 * i + 1) * H + j] * x[j];
+                }
+                g_up[2 * i] = g;
+                g_up[2 * i + 1] = u;
+            }
+            for (0..inter) |i| {
+                gg[i] = g_up[2 * i];
+                uu[i] = g_up[2 * i + 1];
+            }
+            try ref_ops.softcapSwiGLU(gg, uu, cfg.gate_softcap, cfg.up_softcap, act);
+            const w2e = w.w2[l][e * H * inter ..][0 .. H * inter];
+            for (0..H) |h| {
+                var acc: f32 = 0;
+                for (0..inter) |i| acc += w2e[h * inter + i] * act[i];
+                mlp_out[t * H + h] += wt * acc;
+            }
+        }
+    }
+
+    // 6. mlp_sconv (`inkling2.py`:360, estado de `visit`).
+    const mlp_o = try a.alloc(f32, tokens * H);
+    const mlp_tail = try a.alloc(f32, (K - 1) * H);
+    try ref_ops.shortConv(mlp_out, tokens, H, w.mlp_sconv[l], K, state.mlp_state[visit], mlp_o, mlp_tail);
+    @memcpy(state.mlp_state[visit], mlp_tail);
+
+    // 7. finalize_layer (`inkling2.py`:361).
+    if (boundary) {
+        try blocks.append(a, partial.*);
+        partial.* = try a.alloc(f32, tokens * H);
+        for (0..tokens * H) |i| partial.*[i] = attention[i] + mlp_o[i];
+    } else {
+        for (0..tokens * H) |i| partial.*[i] += attention[i] + mlp_o[i];
+    }
+}
+
 /// Decode incremental: procesa `ids` (1 o más tokens) a continuación de lo que ya hay en `state`,
 /// escribe los logits `[ids.len, cfg.vocab]` en `logits_out` (ids >= unpadded a -inf, softcap antes)
 /// y deja `state` listo para el siguiente trozo. La posición absoluta del primer id es `state.pos`.
@@ -391,12 +806,9 @@ pub fn step(allocator: std.mem.Allocator, cfg: Config, w: Weights, state: *State
     const base: usize = state.pos;
     const H = cfg.hidden;
     const n = cfg.n_layers;
-    const K = cfg.sconv_kernel;
-    const kvhd = cfg.kv_heads * cfg.head_dim;
-    const qdim = cfg.heads * cfg.head_dim;
-    const split_sum = 2 * kvhd + qdim + cfg.heads * cfg.d_rel + qdim + cfg.heads;
     if (logits_out.len < tokens * cfg.vocab) return error.ShapeMismatch;
     if (n == 0 or cfg.local.len < n or cfg.n_layers_per_block == 0) return error.ShapeMismatch;
+    try validateLoop(cfg);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -412,198 +824,56 @@ pub fn step(allocator: std.mem.Allocator, cfg: Config, w: Weights, state: *State
     // embed_norm(embed[ids]) — inkling2.py:485.
     var partial = try a.alloc(f32, tokens * H);
     for (0..tokens) |t| @memcpy(partial[t * H ..][0..H], w.embed[ids[t] * H ..][0..H]);
-    for (0..tokens) |t| rmsNormGamma(partial[t * H ..][0..H], w.embed_norm, cfg.rms_norm_eps);
+    for (0..tokens) |t| rmsNormGammaPre(partial[t * H ..][0..H], w.embed_norm, null, cfg.rms_norm_eps);
 
     var blocks = std.ArrayList([]f32).empty;
     var srcs = std.ArrayList([]const f32).empty;
+    const ctx = StepCtx{
+        .a = a,
+        .cfg = cfg,
+        .w = w,
+        .state = state,
+        .positions = positions,
+        .kv_positions = kv_positions,
+        .base = base,
+        .total = total,
+        .tokens = tokens,
+    };
 
-    for (0..n) |l| {
-        const is_local = cfg.local[l];
-        // 1. attn_input: (partial,) x (1|3) sin bloques, o depthAttend con attn_query(L).
-        var streams: [3][]f32 = undefined;
-        const n_streams: usize = if (is_local) 1 else 3;
-        if (blocks.items.len == 0) {
-            for (0..n_streams) |i| {
-                streams[i] = try a.alloc(f32, tokens * H);
-                @memcpy(streams[i], partial);
+    if (cfg.loop_config) |lc| {
+        // `_run_loop` (`inkling2.py`:577-611): preludio una vez, núcleo `num_passes` veces, coda una vez.
+        for (0..lc.core_start) |l| try runLayer(ctx, l, 0, null, &partial, &blocks, &srcs);
+        const prelude_partial = partial;
+        const prelude_blocks = try a.dupe([]f32, blocks.items);
+        var bank: ?[]const []const f32 = null;
+        for (0..lc.num_passes) |pass_idx| {
+            if (pass_idx > 0) {
+                // `bank = (*state.blocks[len(prelude_blocks) + 1 :], state.partial)` (`inkling2.py`:592).
+                const closed = blocks.items[prelude_blocks.len + 1 ..];
+                const bank_buf = try a.alloc([]const f32, closed.len + 1);
+                for (closed, 0..) |b, i| bank_buf[i] = b;
+                bank_buf[closed.len] = partial;
+                bank = bank_buf;
+                // Cada pasada arranca desde el flujo residual del preludio (`inkling2.py`:594-596).
+                blocks.clearRetainingCapacity();
+                for (prelude_blocks) |b| try blocks.append(a, b);
+                partial = prelude_partial;
             }
-        } else {
-            const qbase = w.attn_queries[(l - 1) * 3 * H ..];
-            for (0..n_streams) |i| {
-                srcs.clearRetainingCapacity();
-                for (blocks.items) |b| try srcs.append(a, b);
-                try srcs.append(a, partial);
-                streams[i] = try a.alloc(f32, tokens * H);
-                try ref_ops.depthAttend(srcs.items, null, qbase[i * H ..][0..H], tokens, H, cfg.normalize_values, streams[i]);
-            }
+            for (lc.core_start..lc.core_end) |l| try runLayer(ctx, l, pass_idx, bank, &partial, &blocks, &srcs);
         }
-        if (is_local) {
-            rmsNormRows(streams[0], tokens, H, w.attn_norm[l], cfg.rms_norm_eps);
-        } else {
-            rmsNormRows(streams[0], tokens, H, w.q_input_norm[l], cfg.rms_norm_eps);
-            rmsNormRows(streams[1], tokens, H, w.k_input_norm[l], cfg.rms_norm_eps);
-            rmsNormRows(streams[2], tokens, H, w.v_input_norm[l], cfg.rms_norm_eps);
-        }
-
-        // 2. Proyección kvqr: una fuente -> UNA proyección; tres -> k de sources.k, v de sources.v,
-        //    q/r/gate/sinks de sources.q (inkling2_attn.py:665-680).
-        const projected = try a.alloc(f32, tokens * split_sum);
-        if (n_streams == 1) {
-            try linear(streams[0], w.kvqr[l], tokens, split_sum, H, projected);
-        } else {
-            var pq = try a.alloc(f32, tokens * split_sum);
-            var pk = try a.alloc(f32, tokens * split_sum);
-            var pv = try a.alloc(f32, tokens * split_sum);
-            try linear(streams[0], w.kvqr[l], tokens, split_sum, H, pq);
-            try linear(streams[1], w.kvqr[l], tokens, split_sum, H, pk);
-            try linear(streams[2], w.kvqr[l], tokens, split_sum, H, pv);
-            for (0..tokens) |t| {
-                const src = t * split_sum;
-                const dst = t * split_sum;
-                @memcpy(projected[dst..][0..kvhd], pk[src..][0..kvhd]);
-                @memcpy(projected[dst + kvhd ..][0..kvhd], pv[src + kvhd ..][0..kvhd]);
-                @memcpy(projected[dst + 2 * kvhd ..][0 .. split_sum - 2 * kvhd], pq[src + 2 * kvhd ..][0 .. split_sum - 2 * kvhd]);
-            }
-        }
-        const q_buf = try a.alloc(f32, tokens * qdim);
-        const r_buf = try a.alloc(f32, tokens * cfg.heads * cfg.d_rel);
-        const gate_buf = try a.alloc(f32, tokens * qdim);
-        const sinks_buf = try a.alloc(f32, tokens * cfg.heads);
-        const kc = try a.alloc(f32, tokens * kvhd);
-        const vc = try a.alloc(f32, tokens * kvhd);
-        gatherCols(projected, tokens, split_sum, 2 * kvhd, qdim, q_buf);
-        gatherCols(projected, tokens, split_sum, 2 * kvhd + qdim, cfg.heads * cfg.d_rel, r_buf);
-        gatherCols(projected, tokens, split_sum, 2 * kvhd + qdim + cfg.heads * cfg.d_rel, qdim, gate_buf);
-        gatherCols(projected, tokens, split_sum, split_sum - cfg.heads, cfg.heads, sinks_buf);
-        gatherCols(projected, tokens, split_sum, 0, kvhd, kc);
-        gatherCols(projected, tokens, split_sum, kvhd, kvhd, vc);
-
-        // Conv de k y v: local estática; global dinámica con taps = weight_proj · stream de entrada.
-        // `prev` son las últimas K-1 entradas de la conv del trozo anterior (estado de `State`);
-        // el `state_out` nuevo se copia de vuelta a `State` con un scratch aparte.
-        const k_conv = try a.alloc(f32, tokens * kvhd);
-        const v_conv = try a.alloc(f32, tokens * kvhd);
-        const k_tail = try a.alloc(f32, (K - 1) * kvhd);
-        const v_tail = try a.alloc(f32, (K - 1) * kvhd);
-        if (is_local) {
-            try ref_ops.shortConv(kc, tokens, kvhd, w.k_sconv_static[l], K, state.k_state[l], k_conv, k_tail);
-            try ref_ops.shortConv(vc, tokens, kvhd, w.v_sconv_static[l], K, state.v_state[l], v_conv, v_tail);
-        } else {
-            const taps_k = try a.alloc(f32, tokens * cfg.kv_heads * K);
-            const taps_v = try a.alloc(f32, tokens * cfg.kv_heads * K);
-            try linear(streams[1], w.k_sconv_proj[l], tokens, cfg.kv_heads * K, H, taps_k);
-            try linear(streams[2], w.v_sconv_proj[l], tokens, cfg.kv_heads * K, H, taps_v);
-            try ref_ops.dynamicConv(kc, tokens, kvhd, cfg.kv_heads, taps_k, w.k_sconv_static[l], K, state.k_state[l], k_conv, k_tail);
-            try ref_ops.dynamicConv(vc, tokens, kvhd, cfg.kv_heads, taps_v, w.v_sconv_static[l], K, state.v_state[l], v_conv, v_tail);
-        }
-        @memcpy(state.k_state[l], k_tail);
-        @memcpy(state.v_state[l], v_tail);
-        @memcpy(state.k_hist[l][base * kvhd ..][0 .. tokens * kvhd], k_conv);
-        @memcpy(state.v_hist[l][base * kvhd ..][0 .. tokens * kvhd], v_conv);
-
-        // attend: prologue (tau, clips, v_norm) + softmax con sink + gate, dentro de ref_attn.
-        const layer = ref_attn.Layer{
-            .heads = @intCast(cfg.heads),
-            .kv_heads = @intCast(cfg.kv_heads),
-            .head_dim = @intCast(cfg.head_dim),
-            .d_rel = @intCast(cfg.d_rel),
-            .extent = @intCast(extentOf(cfg, l)),
-            .qk_threshold = cfg.qk_l2_threshold,
-            .rel_threshold = cfg.rel_l2_threshold,
-            .window = if (is_local) @intCast(cfg.sliding_window) else null,
-            .n_floor = if (!is_local and cfg.log_scaling_n_floor > 0) cfg.log_scaling_n_floor else null,
-            .alpha = cfg.log_scaling_alpha,
-            .v_norm_eps = cfg.rms_norm_eps,
-        };
-        const attn_out = try a.alloc(f32, tokens * qdim);
-        // q/r/gate/sinks del trozo nuevo; k/v de TODA la historia (posiciones absolutas 0..total-1).
-        // El prologue (tau, clips, v_norm) lo aplica `attendRows` fila por fila, igual que en prefill.
-        try ref_attn.attendRows(a, layer, q_buf, state.k_hist[l][0 .. total * kvhd], state.v_hist[l][0 .. total * kvhd], r_buf, gate_buf, sinks_buf, w.q_l2_scale[l], null, w.r_l2_scale[l], w.rel_proj[l], positions, kv_positions, attn_out);
-
-        // wo_ud + attn_sconv.
-        const attn_o = try a.alloc(f32, tokens * H);
-        try linear(attn_out, w.wo[l], tokens, H, qdim, attn_o);
-        const attention = try a.alloc(f32, tokens * H);
-        const attn_tail = try a.alloc(f32, (K - 1) * H);
-        try ref_ops.shortConv(attn_o, tokens, H, w.attn_sconv[l], K, state.attn_state[l], attention, attn_tail);
-        @memcpy(state.attn_state[l], attn_tail);
-
-        // 4. mlp_input + mlp_norm.
-        const boundary = l % cfg.n_layers_per_block == 0;
-        srcs.clearRetainingCapacity();
-        for (blocks.items) |b| try srcs.append(a, b);
-        try srcs.append(a, partial);
-        const mlp_addend: ?[]const f32 = if (boundary) null else attention;
-        if (boundary) try srcs.append(a, attention);
-        var mlp_in = try a.alloc(f32, tokens * H);
-        try ref_ops.depthAttend(srcs.items, mlp_addend, w.mlp_queries[l * H ..][0..H], tokens, H, cfg.normalize_values, mlp_in);
-        rmsNormRows(mlp_in, tokens, H, w.mlp_norm[l], cfg.rms_norm_eps);
-
-        // 5. MoE denso: route por token, expertos escogidos, suma ponderada.
-        const inter = cfg.intermediate;
-        var mlp_out = try a.alloc(f32, tokens * H);
-        @memset(mlp_out, 0);
-        const idx_buf = try a.alloc(u32, cfg.top_k);
-        const wts_buf = try a.alloc(f32, cfg.top_k);
-        const g_up = try a.alloc(f32, 2 * inter);
-        const gg = try a.alloc(f32, inter);
-        const uu = try a.alloc(f32, inter);
-        const act = try a.alloc(f32, inter);
-        for (0..tokens) |t| {
-            const x = mlp_in[t * H ..][0..H];
-            try ref_ops.route(x, w.gate_w[l], w.gate_bias[l], cfg.top_k, cfg.route_scale, idx_buf, wts_buf);
-            for (0..cfg.top_k) |ki| {
-                const e = idx_buf[ki];
-                const wt = wts_buf[ki];
-                const w13e = w.w13[l][e * 2 * inter * H ..][0 .. 2 * inter * H];
-                // w13 con filas interleaved (gate, up): la fila 2i es gate_i, la 2i+1 es up_i.
-                for (0..inter) |i| {
-                    var g: f32 = 0;
-                    var u: f32 = 0;
-                    for (0..H) |j| {
-                        g += w13e[(2 * i) * H + j] * x[j];
-                        u += w13e[(2 * i + 1) * H + j] * x[j];
-                    }
-                    g_up[2 * i] = g;
-                    g_up[2 * i + 1] = u;
-                }
-                for (0..inter) |i| {
-                    gg[i] = g_up[2 * i];
-                    uu[i] = g_up[2 * i + 1];
-                }
-                try ref_ops.softcapSwiGLU(gg, uu, cfg.gate_softcap, cfg.up_softcap, act);
-                const w2e = w.w2[l][e * H * inter ..][0 .. H * inter];
-                for (0..H) |h| {
-                    var acc: f32 = 0;
-                    for (0..inter) |i| acc += w2e[h * inter + i] * act[i];
-                    mlp_out[t * H + h] += wt * acc;
-                }
-            }
-        }
-
-        // 6. mlp_sconv.
-        const mlp_o = try a.alloc(f32, tokens * H);
-        const mlp_tail = try a.alloc(f32, (K - 1) * H);
-        try ref_ops.shortConv(mlp_out, tokens, H, w.mlp_sconv[l], K, state.mlp_state[l], mlp_o, mlp_tail);
-        @memcpy(state.mlp_state[l], mlp_tail);
-
-        // 7. finalize_layer.
-        if (boundary) {
-            try blocks.append(a, partial);
-            partial = try a.alloc(f32, tokens * H);
-            for (0..tokens * H) |i| partial[i] = attention[i] + mlp_o[i];
-        } else {
-            for (0..tokens * H) |i| partial[i] += attention[i] + mlp_o[i];
-        }
+        for (lc.core_end..n) |l| try runLayer(ctx, l, 0, null, &partial, &blocks, &srcs);
+    } else {
+        for (0..n) |l| try runLayer(ctx, l, 0, null, &partial, &blocks, &srcs);
     }
 
-    // Salida: compute_output + norm final + lm_head + softcap + máscara (inkling2.py:538, :424).
+    // Salida: compute_output + norm final + lm_head + softcap + máscara (`inkling2.py`:538, :468, :424).
     srcs.clearRetainingCapacity();
     for (blocks.items) |b| try srcs.append(a, b);
     try srcs.append(a, partial);
     var hidden = try a.alloc(f32, tokens * H);
     try ref_ops.depthAttend(srcs.items, null, w.output_query, tokens, H, cfg.normalize_values, hidden);
-    for (0..tokens) |t| rmsNormGamma(hidden[t * H ..][0..H], w.final_norm, cfg.rms_norm_eps);
+    const fpre = optSlice(w.final_norm_pre);
+    for (0..tokens) |t| rmsNormGammaPre(hidden[t * H ..][0..H], w.final_norm, fpre, cfg.rms_norm_eps);
 
     const raw = try a.alloc(f32, tokens * cfg.vocab);
     try linear(hidden, w.lm_head, tokens, cfg.vocab, H, raw);
@@ -814,4 +1084,107 @@ test "deinit sin fugas: initState + steps + deinit con el allocator de testing" 
     }
     try testing.expectEqual(@as(u32, 6), state.pos);
     state.deinit(testing.allocator);
+}
+
+/// Config diminuta con núcleo en bucle: preludio [0, 2), núcleo [2, 4) (1 local + 1 global) × 3 pasadas, coda [4, 6).
+pub const tiny_loop = Config{
+    .hidden = 16,
+    .n_layers = 6,
+    .local = &[_]bool{ true, false, true, false, true, false },
+    .n_layers_per_block = 2,
+    .heads = 2,
+    .kv_heads = 1,
+    .head_dim = 8,
+    .d_rel = 2,
+    .rel_extent = 8,
+    .sliding_window = 4,
+    .sconv_kernel = 3,
+    .experts = 4,
+    .top_k = 2,
+    .intermediate = 8,
+    .vocab = 32,
+    .unpadded_vocab = 30,
+    .rms_norm_eps = 1e-6,
+    .qk_l2_threshold = 2.0,
+    .rel_l2_threshold = 1.0,
+    .logit_softcap = 30.0,
+    .gate_softcap = 4.0,
+    .up_softcap = 25.0,
+    .route_scale = 8.0,
+    .log_scaling_n_floor = 2,
+    .log_scaling_alpha = 0.1,
+    .loop_config = .{ .core_start = 2, .core_end = 4, .num_passes = 3, .gate_rank = 4, .is_varloop = false },
+};
+
+fn prefillCfg(cfg: Config, seed: u64, ids: []const u32) ![]f32 {
+    const out = try testing.allocator.alloc(f32, ids.len * cfg.vocab);
+    errdefer testing.allocator.free(out);
+    const w = try randomWeights(testing.allocator, cfg, seed);
+    defer w.deinit(testing.allocator);
+    try forward(testing.allocator, cfg, w, ids, out);
+    return out;
+}
+
+fn decodeCfg(cfg: Config, seed: u64, ids: []const u32, chunks: []const usize) ![]f32 {
+    const out = try testing.allocator.alloc(f32, ids.len * cfg.vocab);
+    errdefer testing.allocator.free(out);
+    const w = try randomWeights(testing.allocator, cfg, seed);
+    defer w.deinit(testing.allocator);
+    var state = try initState(testing.allocator, cfg);
+    defer state.deinit(testing.allocator);
+    var off: usize = 0;
+    for (chunks) |c| {
+        try step(testing.allocator, cfg, w, &state, ids[off .. off + c], out[off * cfg.vocab ..][0 .. c * cfg.vocab]);
+        off += c;
+    }
+    return out;
+}
+
+test "inkling2 loop: finitud, máscara unpadded, softcap y determinismo" {
+    const ids = [_]u32{ 0, 5, 17, 29, 3, 28 };
+    const a = try prefillCfg(tiny_loop, 11, &ids);
+    defer testing.allocator.free(a);
+    const b = try prefillCfg(tiny_loop, 11, &ids);
+    defer testing.allocator.free(b);
+    try testing.expectEqualSlices(f32, a, b);
+    for (0..ids.len) |t| {
+        for (0..tiny_loop.vocab) |v| {
+            const z = a[t * tiny_loop.vocab + v];
+            if (v >= tiny_loop.unpadded_vocab) {
+                try testing.expect(z == -std.math.inf(f32));
+            } else {
+                try testing.expect(std.math.isFinite(z));
+                try testing.expect(@abs(z) <= tiny_loop.logit_softcap + 1e-6);
+            }
+        }
+    }
+}
+
+test "inkling2 loop: decode == prefill de 1 en 1 y en trozos mixtos" {
+    const ids = [_]u32{ 0, 5, 17, 29, 3, 28 };
+    const ref = try prefillCfg(tiny_loop, 13, &ids);
+    defer testing.allocator.free(ref);
+    const one_by_one = try decodeCfg(tiny_loop, 13, &ids, &[_]usize{ 1, 1, 1, 1, 1, 1 });
+    defer testing.allocator.free(one_by_one);
+    try testing.expectEqual(@as(f32, 0), try maxLogitErr(ref, one_by_one));
+    const chunked = try decodeCfg(tiny_loop, 13, &ids, &[_]usize{ 2, 1, 3 });
+    defer testing.allocator.free(chunked);
+    try testing.expectEqual(@as(f32, 0), try maxLogitErr(ref, chunked));
+}
+
+test "inkling2 loop: causalidad y pre_affine (pre_norm + final_norm) decode == prefill" {
+    var cfg = tiny_loop;
+    cfg.pre_norm_pre_affine = true;
+    cfg.final_norm_pre_affine = true;
+    const base = [_]u32{ 2, 7, 11, 4, 19, 1 };
+    var other = base;
+    other[5] = 25;
+    const a = try prefillCfg(cfg, 17, &base);
+    defer testing.allocator.free(a);
+    const b = try prefillCfg(cfg, 17, &other);
+    defer testing.allocator.free(b);
+    try testing.expectEqualSlices(f32, a[0 .. 5 * cfg.vocab], b[0 .. 5 * cfg.vocab]);
+    const dec = try decodeCfg(cfg, 17, &base, &[_]usize{ 2, 2, 2 });
+    defer testing.allocator.free(dec);
+    try testing.expectEqual(@as(f32, 0), try maxLogitErr(a, dec));
 }

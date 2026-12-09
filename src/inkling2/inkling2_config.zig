@@ -7,6 +7,15 @@ pub const max_layers = 128;
 pub const LayerKind = enum(u1) { sliding, global };
 pub const Error = error{UnsupportedInkling2Config};
 
+/// Looped core geometry (`configs/inkling2.py` `Inkling2LoopConfig`:14-20).
+pub const LoopConfig = struct {
+    core_start: u32,
+    core_end: u32,
+    num_passes: u32,
+    gate_rank: u32,
+    is_varloop: bool,
+};
+
 pub const Config = struct {
     vocab_size: u32 = 0,
     unpadded_vocab_size: u32 = 0,
@@ -39,6 +48,9 @@ pub const Config = struct {
     /// ViT blocks of the vision tower, and layers of the MTP head; zero without one.
     vision_layers: u32 = 0,
     mtp_layers: u32 = 0,
+    pre_norm_pre_affine: bool = false,
+    final_norm_pre_affine: bool = false,
+    loop_config: ?LoopConfig = null,
     layer_kinds: [max_layers]LayerKind = @splat(.global),
 
     pub fn kind(c: *const Config, layer: u32) LayerKind {
@@ -53,15 +65,34 @@ pub const Config = struct {
     pub fn depthBlocks(c: *const Config) u32 {
         return (c.num_hidden_layers + c.n_layers_per_attn_res_block - 1) / c.n_layers_per_attn_res_block;
     }
+    /// Number of physical layers inside the looped core (`configs/inkling2.py`:183-185 `loop_core_layers`).
+    pub fn loopCoreLen(c: *const Config) u32 {
+        const lc = c.loop_config orelse return 0;
+        return lc.core_end - lc.core_start;
+    }
+    /// Total layer visits in one forward (`configs/inkling2.py`:188-192 `num_layer_visits`).
+    pub fn numLayerVisits(c: *const Config) u32 {
+        const lc = c.loop_config orelse return c.num_hidden_layers;
+        return c.num_hidden_layers + (lc.num_passes - 1) * (lc.core_end - lc.core_start);
+    }
+    /// Conv-state (and unshared KV-cache) layer index of a layer visit (`configs/inkling2.py`:200-208 `conv_layer_id`).
+    pub fn convLayerId(c: *const Config, layer: u32, pass_idx: u32) u32 {
+        if (pass_idx == 0) return layer;
+        const lc = c.loop_config.?;
+        return c.num_hidden_layers + (pass_idx - 1) * (lc.core_end - lc.core_start) + (layer - lc.core_start);
+    }
 };
 
 /// Parses `text_config` (`text`) under the document `root`.
 pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
     var c: Config = .{};
     const model_type = try str(root, "model_type");
-    if (!std.mem.eql(u8, model_type, "inkling2")) return refuse("unsupported model_type {s}", .{model_type});
-    // The looped Inkling 2 (`inkling2_loop`) is another forward: every layer here is visited once.
-    if (field(root, "loop_config") != null or field(text, "loop_config") != null) return refuse("loop_config: a looped core is not modelled", .{});
+    const is_loop = std.mem.eql(u8, model_type, "inkling2_loop");
+    if (!is_loop and !std.mem.eql(u8, model_type, "inkling2")) return refuse("unsupported model_type {s}", .{model_type});
+    if (field(root, "loop_config") != null) return refuse("loop_config belongs in text_config", .{});
+    const loop_val = field(text, "loop_config");
+    // `configs/inkling2.py`:237-243: looped checkpoints use model_type inkling2_loop iff loop_config is set.
+    if (is_loop != (loop_val != null)) return refuse("model_type {s} disagrees with loop_config presence", .{model_type});
 
     c.vocab_size = try uint(u32, text, "vocab_size");
     c.unpadded_vocab_size = try uint(u32, text, "unpadded_vocab_size");
@@ -103,13 +134,14 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
     const switches = [_]struct { key: []const u8, want: bool }{
         .{ .key = "q_bias", .want = false },
         .{ .key = "o_bias", .want = false },
-        .{ .key = "pre_norm_pre_affine", .want = false },
-        .{ .key = "final_norm_pre_affine", .want = false },
         .{ .key = "use_value_norm_no_gamma", .want = true },
         .{ .key = "attn_res_normalize_values", .want = true },
         .{ .key = "use_gate_bias", .want = true },
     };
     for (switches) |sw| if ((try optBool(text, sw.key, sw.want)) != sw.want) return refuse("{s} is not {}", .{ sw.key, sw.want });
+    c.pre_norm_pre_affine = try optBool(text, "pre_norm_pre_affine", false);
+    c.final_norm_pre_affine = try optBool(text, "final_norm_pre_affine", false);
+    if (loop_val) |lv| c.loop_config = try parseLoopConfig(lv, c.num_hidden_layers, c.n_layers_per_attn_res_block);
 
     // MoE: sigmoid router, top-k of the routed experts, no shared expert.
     c.n_routed_experts = try uint(u32, text, "n_routed_experts");
@@ -167,6 +199,31 @@ pub fn parseSlice(allocator: std.mem.Allocator, json: []const u8) (Error || std.
 
 pub fn parseText(json: []const u8) !Config {
     return parseSlice(std.testing.allocator, json);
+}
+
+/// Validates `loop_config` (`configs/inkling2.py` `_validate_loop_config`:145-180).
+fn parseLoopConfig(v: std.json.Value, n_layers: u32, block: u32) Error!LoopConfig {
+    if (v != .object) return refuse("loop_config is not an object", .{});
+    const o = v.object;
+    const lc = LoopConfig{
+        .core_start = try uint(u32, o, "core_start"),
+        .core_end = try uint(u32, o, "core_end"),
+        .num_passes = try uint(u32, o, "num_passes"),
+        .gate_rank = try uint(u32, o, "gate_rank"),
+        .is_varloop = blk: {
+            const iv = field(o, "is_varloop") orelse return refuse("missing is_varloop", .{});
+            if (iv != .bool) return refuse("is_varloop is not a bool", .{});
+            break :blk iv.bool;
+        },
+    };
+    if (!(lc.core_start < lc.core_end and lc.core_end <= n_layers))
+        return refuse("loop core [{d}, {d}) outside {d} layers", .{ lc.core_start, lc.core_end, n_layers });
+    if (lc.core_start % block != 0 or lc.core_end % block != 0)
+        return refuse("loop core [{d}, {d}) not aligned to block {d}", .{ lc.core_start, lc.core_end, block });
+    if (lc.gate_rank == 0) return refuse("loop gate_rank is 0", .{});
+    const min_passes: u32 = if (lc.is_varloop) 1 else 2;
+    if (lc.num_passes < min_passes) return refuse("loop num_passes {d} < {d}", .{ lc.num_passes, min_passes });
+    return lc;
 }
 
 fn refuse(comptime fmt: []const u8, args: anytype) Error {
@@ -254,19 +311,67 @@ test "inkling2 config: the 48-layer Small release parses to its exact geometry" 
     try testing.expectEqual(@as(u32, 8), c.depthBlocks());
 }
 
+test "inkling2 config: the 24-layer Mini loop release parses to its exact geometry" {
+    const c = try parseText(fixtures.config_mini);
+    try testing.expectEqual(@as(u32, 201024), c.vocab_size);
+    try testing.expectEqual(@as(u32, 200058), c.unpadded_vocab_size);
+    try testing.expectEqual(@as(u32, 2304), c.hidden_size);
+    try testing.expectEqual(@as(u32, 24), c.num_hidden_layers);
+    try testing.expectEqual(@as(u32, 24), c.num_attention_heads);
+    try testing.expectEqual(@as(u32, 8), c.num_key_value_heads);
+    try testing.expectEqual(@as(u32, 128), c.head_dim);
+    try testing.expectEqual(@as(u32, 128), c.n_routed_experts);
+    try testing.expectEqual(@as(u32, 8), c.num_experts_per_tok);
+    try testing.expectEqual(@as(u32, 1152), c.intermediate_size);
+    try testing.expectEqual(@as(u32, 4), c.globalLayers());
+    try testing.expect(!c.pre_norm_pre_affine and !c.final_norm_pre_affine);
+    const lc = c.loop_config orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(LoopConfig{ .core_start = 6, .core_end = 18, .num_passes = 3, .gate_rank = 64, .is_varloop = false }, lc);
+    try testing.expectEqual(@as(u32, 12), c.loopCoreLen());
+    try testing.expectEqual(@as(u32, 48), c.numLayerVisits());
+    try testing.expectEqual(@as(u32, 6), c.convLayerId(6, 0));
+    try testing.expectEqual(@as(u32, 24), c.convLayerId(6, 1));
+    try testing.expectEqual(@as(u32, 36), c.convLayerId(6, 2));
+    try testing.expectEqual(@as(u32, 47), c.convLayerId(17, 2));
+}
+
+test "inkling2 config: pre_norm_pre_affine and final_norm_pre_affine parse when true" {
+    const d1 = try edited("\"pre_norm_pre_affine\": false", "\"pre_norm_pre_affine\": true");
+    defer testing.allocator.free(d1);
+    const c1 = try parseText(d1);
+    try testing.expect(c1.pre_norm_pre_affine and !c1.final_norm_pre_affine);
+    const d2 = try edited("\"final_norm_pre_affine\": false", "\"final_norm_pre_affine\": true");
+    defer testing.allocator.free(d2);
+    const c2 = try parseText(d2);
+    try testing.expect(!c2.pre_norm_pre_affine and c2.final_norm_pre_affine);
+}
+
+test "inkling2 config: invalid loop_config fields are refused" {
+    const bad = [_][2][]const u8{
+        .{ "\"core_start\": 6,", "\"core_start\": 5," },
+        .{ "\"core_end\": 18,", "\"core_end\": 19," },
+        .{ "\"core_end\": 18,", "\"core_end\": 6," },
+        .{ "\"num_passes\": 3,", "\"num_passes\": 1," },
+        .{ "\"gate_rank\": 64,", "\"gate_rank\": 0," },
+    };
+    for (bad) |e| {
+        const doc = try std.mem.replaceOwned(u8, testing.allocator, fixtures.config_mini, e[0], e[1]);
+        defer testing.allocator.free(doc);
+        try testing.expectError(error.UnsupportedInkling2Config, parseText(doc));
+    }
+}
+
 /// `fixtures.config` with `from` replaced by `to` once; the caller frees.
 fn edited(from: []const u8, to: []const u8) ![]u8 {
     try testing.expect(std.mem.indexOf(u8, fixtures.config, from) != null);
     return std.mem.replaceOwned(u8, testing.allocator, fixtures.config, from, to);
 }
 
-test "inkling2 config: a loop, shared experts, an unmodelled switch and another quant method are refused by name" {
+test "inkling2 config: a mismatched loop, shared experts, an unmodelled switch and another quant method are refused by name" {
     const edits = [_][2][]const u8{
         .{ "\"model_type\": \"inkling2\"", "\"model_type\": \"inkling2_loop\"" },
         .{ "\"n_shared_experts\": 0", "\"n_shared_experts\": 1" },
         .{ "\"q_bias\": false,\n    \"o_bias\": false,\n    \"log_scaling_n_floor\"", "\"q_bias\": true,\n    \"o_bias\": false,\n    \"log_scaling_n_floor\"" },
-        .{ "\"pre_norm_pre_affine\": false", "\"pre_norm_pre_affine\": true" },
-        .{ "\"final_norm_pre_affine\": false", "\"final_norm_pre_affine\": true" },
         .{ "\"use_value_norm_no_gamma\": true", "\"use_value_norm_no_gamma\": false" },
         .{ "\"attn_res_normalize_values\": true", "\"attn_res_normalize_values\": false" },
         .{ "\"use_gate_bias\": true", "\"use_gate_bias\": false" },

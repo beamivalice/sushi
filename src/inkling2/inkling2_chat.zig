@@ -3,8 +3,8 @@
 const std = @import("std");
 const eff = @import("../effort.zig");
 
-pub const model_types = [_][]const u8{"inkling2"};
-pub const config_types = [_][]const u8{"inkling2"};
+pub const model_types = [_][]const u8{ "inkling2", "inkling2_loop" };
+pub const config_types = [_][]const u8{ "inkling2", "inkling2_loop" };
 
 pub const fixtures = @import("inkling2_fixtures.zig");
 
