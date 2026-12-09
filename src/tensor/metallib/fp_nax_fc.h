@@ -363,7 +363,9 @@ METAL_FUNC void fp_gather_qmm_rhs_nax_body(
   const short sgp_sm = short(clamp(int(tgp_bm) - tm, 0, int(SM)));
   const short sgp_sn = align_N ? SN : min(int(SN), max(0, (N - (y_col + tn))));
 
-  const bool rows_in_bounds = y_row + tm + SM <= M;
+  // Threadgroup-uniform M-tail predicate so `threadgroup_barrier` protecting
+  // `Ws` never sits in warp-divergent control flow (MSL §6.9).
+  const bool rows_in_bounds = (y_row + BM <= M) && (tgp_bm == BM);
   const bool is_unaligned_bn = align_N ? false : (tgp_bn != BN);
 
   constexpr short BR = transpose ? TN : TK;
@@ -409,6 +411,8 @@ METAL_FUNC void fp_gather_qmm_rhs_nax_body(
             volatile int compiler_barrier;
 
             if constexpr (kAlignedM.value) {
+              Atile.load(xn + kk1, K);
+            } else if (sgp_sm == SM) {
               Atile.load(xn + kk1, K);
             } else {
               Atile.load_safe(xn + kk1, K, short2(SK, sgp_sm));

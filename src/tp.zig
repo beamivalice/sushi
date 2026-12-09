@@ -669,17 +669,35 @@ fn takeDown() void {
     }
     stopWorker();
     if (rdma_sync_installed) {
+        // Ensure any RDMA wait hook cannot stall after worker join and unblock any
+        // flying or open GPU `fence_wait` spin-loop before draining Cooler's GPU passes,
+        // so `gpu_done_buf` / `rdma_done_buf` are never released while bound on GPU
+        // (Metal 3 unretained CBs and Metal 4 raw gpuAddress residency).
+        rdma_queue.stop.store(true, .seq_cst);
+        if (rdma_done_buf) |rb| {
+            const base = rdma_queue.fence_epoch_base.load(.acquire);
+            if (rdma_seq > base) {
+                const cur_token: u32 = @truncate(rdma_seq - base);
+                const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rb.bytes().ptr));
+                rdma_ptr.store(cur_token, .release);
+            }
+        }
+        core.sync() catch {};
         core.setRdmaSync(null);
         rdma_sync_installed = false;
     }
+    var released_buf = false;
     if (gpu_done_buf) |b| {
         b.release();
         gpu_done_buf = null;
+        released_buf = true;
     }
     if (rdma_done_buf) |b| {
         b.release();
         rdma_done_buf = null;
+        released_buf = true;
     }
+    if (released_buf) metal.commitResident();
     rdma_seq = 0;
     rdma_queue = .{};
     if (grp) |*g| {
@@ -2717,6 +2735,98 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
         // Graceful teardown must flush the open pass so job 1 executes instead of timing out and cancelling.
         takeDown();
         try t.expectEqual(@as(usize, 1), dctx.exec_calls.load(.acquire));
+    }
+
+    // 5. Dead-peer / lost-link takeDown() while a GPU pass is actively flying on `fence_wait(rdma_done_buf)`
+    //    must unblock `rdma_done_buf` and drain all flying GPU passes (`core.sync()`) BEFORE releasing
+    //    `gpu_done_buf` / `rdma_done_buf` (preventing Metal 3 unretained CB & Metal 4 raw-gpuAddress UAF).
+    {
+        deinit();
+        try mlx.requireGpu();
+        const was_enabled = route.enabled;
+        route.enabled = true;
+        defer route.enabled = was_enabled;
+
+        const dev = try metal.device();
+        const gbuf = try dev.alloc(64);
+        @memset(gbuf.bytes(), 0);
+        gpu_done_buf = gbuf;
+        const rbuf = try dev.alloc(64);
+        @memset(rbuf.bytes(), 0);
+        rdma_done_buf = rbuf;
+        const fence_wait_pipe = try stock.kernel("fence_wait");
+        const input_coherent_pipe = try stock.kernel("input_coherent");
+        const fence_update_pipe = try stock.kernel("fence_update");
+
+        const StallCtx = struct {
+            entered: std.atomic.Value(bool) = .init(false),
+            fn exec(raw: ?*anyopaque, _: RdmaJob, stop: *const std.atomic.Value(bool)) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                self.entered.store(true, .release);
+                // Block until cancelled by takeDown/stopWorker (simulating a hung/dead peer).
+                while (!stop.load(.acquire)) {
+                    var req: std.c.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_us };
+                    _ = std.c.nanosleep(&req, null);
+                }
+                return error.JacclCollectiveTimeout;
+            }
+        };
+        var sctx: StallCtx = .{};
+        size = 2;
+        rank = 0;
+        rdma_seq = 0;
+        rdma_queue = .{
+            .wait_timeout_ns = .init(2 * std.time.ns_per_s),
+            .deinit_drain_ns = 10 * std.time.ns_per_ms,
+            .exec_fn = StallCtx.exec,
+            .exec_ctx = &sctx,
+        };
+        worker_thread = try std.Thread.spawn(.{}, workerMain, .{});
+        core.setRdmaSync(.{
+            .gpu_done_buf = gbuf,
+            .rdma_done_buf = rbuf,
+            .gpu_done_ptr = @ptrCast(@alignCast(gbuf.bytes().ptr)),
+            .rdma_done_ptr = @ptrCast(@alignCast(rbuf.bytes().ptr)),
+            .rdma_done_seq = &rdma_queue.tail,
+            .fence_epoch_base = &rdma_queue.fence_epoch_base,
+            .fence_wait = fence_wait_pipe,
+            .input_coherent = input_coherent_pipe,
+            .fence_update = fence_update_pipe,
+            .wait_fn = waitRdmaSeq,
+            .discard_fn = discardRdmaPass,
+            .ctx = &rdma_queue,
+        });
+        rdma_sync_installed = true;
+
+        const s = mlx.engine.stream();
+        const Scope = @import("dsv41/dsv41_scope.zig").Scope;
+        var sc = Scope.plain(t.allocator, s);
+        defer sc.deinit();
+        const x = try sc.zeros(&.{ 2, 16 }, .bfloat16);
+        const y = try sc.zeros(&.{ 2, 16 }, .bfloat16);
+        const t_src = try core.ready(x);
+        const t_dst = try core.ready(y);
+        // Enqueue job 1 (commits fence_update -> worker enters hung StallCtx.exec and marks t_dst with seq1),
+        // then encode a dependent GPU pass polling `fence_wait(rdma_done_buf, 1)` and submit it while peer is hung.
+        _ = try enqueueWorkerJob(.sum, .bf16, t_src, t_dst, 32, true);
+        const z = try @import("tensor/ops.zig").binary(.add, t_dst, t_dst);
+        defer core.release(z);
+        try core.submit();
+        // Wait briefly for worker to enter hung collective, then mark link lost and tear down.
+        var tries: usize = 0;
+        while (!sctx.entered.load(.acquire) and tries < 2000) : (tries += 1) {
+            var req: std.c.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_us };
+            _ = std.c.nanosleep(&req, null);
+        }
+        markLost();
+        takeDown();
+        try t.expect(core.idle());
+        try t.expectEqual(@as(?metal.Buffer, null), gpu_done_buf);
+        try t.expectEqual(@as(?metal.Buffer, null), rdma_done_buf);
+        // Subsequent GPU work must run cleanly without fault after teardown.
+        const check_z = try @import("tensor/ops.zig").binary(.add, t_src, t_src);
+        defer core.release(check_z);
+        try core.sync();
     }
 }
 

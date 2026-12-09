@@ -1472,6 +1472,19 @@ pub const Scheduler = struct {
                 break;
             }
         }
+        // Passes end in the order of their numbers: check any piggybacked ended passes behind `upto`
+        // BEFORE running the recovery block so a failed piggybacked pass triggers full recovery
+        // (RDMA cancel, flying drain, counter zeroing, cold kick reset) without re-polling `failed()`.
+        var done_to = upto;
+        if (failed == null) for (self.flying.items) |f| {
+            if (f.seq <= upto) continue;
+            if (!f.cmd.ended()) break;
+            done_to = f.seq;
+            if (f.cmd.failed()) {
+                failed = error.MetalCommand;
+                break;
+            }
+        };
         // A failed pass ends the rest for the caller, not for the GPU: the passes behind it run on, and each still binds
         // its buffers until it ends.
         if (failed != null) {
@@ -1497,13 +1510,7 @@ pub const Scheduler = struct {
             if (env.counters) |c| @memset(c.store.ptr[0 .. storage.counter_words * 4], 0);
         }
         env.stats.wait_ns += nowNs() - t0;
-        self.done = if (failed == null) upto else self.seq - 1;
-        // Passes end in the order of their numbers: the ones behind that have ended too are done.
-        if (failed == null) for (self.flying.items) |f| {
-            if (f.seq <= self.done) continue;
-            if (!f.cmd.ended()) break;
-            self.done = f.seq;
-        };
+        self.done = if (failed == null) done_to else self.seq - 1;
         // Reclaim previously retired fences before retiring this batch so peak retiring_len stays <= 254.
         self.reclaimRetiringFences();
         const still_flying = self.flying.items.len > 0 and self.flying.items[self.flying.items.len - 1].seq > self.done;
@@ -1514,8 +1521,7 @@ pub const Scheduler = struct {
                 kept += 1;
                 continue;
             }
-            if (failed == null and f.cmd.failed()) failed = error.MetalCommand;
-            if (f.cmd.hasTiming()) {
+            if (failed == null and f.cmd.hasTiming()) {
                 self.untimed.append(gpa, .{ .cmd = f.cmd, .phase = f.phase, .kernels = f.kernels }) catch {
                     env.stats.gpu_untimed += 1;
                     self.gpu_last_end = 0;
@@ -2403,4 +2409,130 @@ test "pass Scheduler readGpuSpans immediately releases errored zero-span Metal 4
     try t.expectEqual(@as(usize, 0), sched.untimed.items.len);
     try t.expectEqual(@as(u64, 0), stats.gpu_untimed);
     try t.expectEqual(@as(u64, 0), stats.gpu_gap_ns);
+}
+
+test "pass Scheduler.waitUpto runs full recovery when a piggybacked ended pass fails and keeps untimed clean" {
+    const t = std.testing;
+    const dev = metal.device() catch return error.SkipZigTest;
+    if (!dev.metal4Active()) return error.SkipZigTest;
+
+    var sched: Scheduler = .{};
+    var stats: Stats = .{};
+    var profiler: KernelProfiler = .{};
+    var refused_fill: RefusedFill = .{};
+    var retired: std.ArrayList(*Store) = .empty;
+    var mapped_counters: storage.MappedCounters = .{};
+    var gpu_done_word: std.atomic.Value(u32) = .init(0);
+    var rdma_done_word: std.atomic.Value(u32) = .init(0);
+    var rdma_tail_seq: std.atomic.Value(u64) = .init(0);
+    var epoch_base: std.atomic.Value(u64) = .init(0);
+    var counter_bytes: [storage.counter_words * 4]u8 = @splat(0xA5);
+    var counter_store: Store = .{
+        .buffer = .{ .raw = null },
+        .at = 0,
+        .ptr = &counter_bytes,
+        .len = counter_bytes.len,
+        .origin = .held,
+    };
+    var counter_ten: Tensor = .{
+        .store = &counter_store,
+        .offset = 0,
+        .dtype = .uint32,
+        .ndim = 1,
+        .shape = .{ storage.counter_words, 0, 0, 0, 0, 0, 0, 0 },
+        .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    const Ctx = struct {
+        discard_calls: usize = 0,
+        wait_calls: usize = 0,
+        fn takeBack() void {}
+        fn discard(raw: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.discard_calls += 1;
+        }
+        fn wait(raw: *anyopaque, _: u64) Error!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.wait_calls += 1;
+        }
+    };
+    var ctx: Ctx = .{};
+    const rdma_cfg: RdmaSync = .{
+        .gpu_done_buf = .{ .raw = null },
+        .rdma_done_buf = .{ .raw = null },
+        .gpu_done_ptr = &gpu_done_word,
+        .rdma_done_ptr = &rdma_done_word,
+        .rdma_done_seq = &rdma_tail_seq,
+        .fence_epoch_base = &epoch_base,
+        .fence_wait = .{ .raw = null, .max_threads = 1 },
+        .input_coherent = .{ .raw = null, .max_threads = 1 },
+        .fence_update = .{ .raw = null, .max_threads = 1 },
+        .wait_fn = Ctx.wait,
+        .discard_fn = Ctx.discard,
+        .ctx = &ctx,
+    };
+    const env: ExecEnv = .{
+        .dev = dev,
+        .stats = &stats,
+        .narrow_mode = false,
+        .pass_bounds = .{},
+        .phase = 0,
+        .rdma_cfg = rdma_cfg,
+        .use_input_coherent = false,
+        .rdma_cb_stride = 0,
+        .refused_fill = &refused_fill,
+        .counters = &counter_ten,
+        .profiler = &profiler,
+        .retired = &retired,
+        .mapped_counters = &mapped_counters,
+        .take_back_fn = Ctx.takeBack,
+    };
+    defer {
+        sched.syncState(env) catch {};
+        sched.releaseFencePool();
+        for (sched.untimed.items) |u| u.cmd.release();
+        sched.untimed.deinit(gpa);
+        sched.flying.deinit(gpa);
+        sched.next_in.deinit(gpa);
+        sched.next_out.deinit(gpa);
+        sched.pass_binds.deinit(gpa);
+        sched.pass_writes.deinit(gpa);
+        sched.pass_mapped.deinit(gpa);
+        sched.writers.deinit(gpa);
+        sched.rec.cmds.deinit(std.heap.c_allocator);
+        sched.rec.binds.deinit(std.heap.c_allocator);
+        sched.rec.byte_recs.deinit(std.heap.c_allocator);
+        sched.rec.arena.deinit(std.heap.c_allocator);
+        sched.rec.order.deinit(std.heap.c_allocator);
+        sched.rec.counts.deinit(std.heap.c_allocator);
+        retired.deinit(gpa);
+    }
+
+    // Commit 3 profiled passes (seq 1, 2, 3), wait for GPU completion, then mark piggybacked pass 2
+    // as timed_out (simulating a failure on f.seq > upto) before calling waitForKeepWarm(1).
+    for (0..3) |_| {
+        _ = try sched.openPass(env, false);
+        sched.pass_kernels.n = 1; // forces want_timing = true so slot.fb != null
+        try sched.submit(env);
+    }
+    try t.expectEqual(@as(usize, 3), sched.flying.items.len);
+    for (sched.flying.items) |f| f.cmd.waitDone();
+    // Simulate a failed/timed-out piggybacked pass (seq 2 > upto=1) while pass 3 is also flying.
+    sched.flying.items[1].cmd.m4.?.timed_out = true;
+    sched.kick_after = 64;
+    sched.burst = true;
+    sched.rdma.rdma_seq_submitted = 5;
+
+    try t.expectError(error.MetalCommand, sched.waitForKeepWarm(1, env));
+    // Full recovery MUST have run: RDMA cancel + wait, all 3 flying drained, counters zeroed, cold kick reset,
+    // and zero timed-out/failed passes appended to `untimed`.
+    try t.expectEqual(@as(usize, 1), ctx.discard_calls);
+    try t.expectEqual(@as(usize, 1), ctx.wait_calls);
+    try t.expectEqual(@as(u32, 5), gpu_done_word.load(.acquire));
+    try t.expectEqual(@as(u32, 5), rdma_done_word.load(.acquire));
+    try t.expectEqual(@as(usize, 0), sched.flying.items.len);
+    try t.expectEqual(@as(u64, 3), sched.done);
+    try t.expectEqual(kick_first, sched.kick_after);
+    try t.expect(!sched.burst);
+    try t.expectEqual(@as(usize, 0), sched.untimed.items.len);
+    for (counter_bytes) |b| try t.expectEqual(@as(u8, 0), b);
 }

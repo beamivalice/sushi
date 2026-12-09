@@ -650,22 +650,21 @@ fn splitOf(m: usize, n: usize, k: usize, group: usize) usize {
 }
 
 /// The K split `qmm_t_splitk_nax` takes for one `n` x `k` weight at `group` over `m` rows on NAX GPUs; 1 for none.
+/// Capped at `m <= 64` (single M-tile) so wider prefill chunks (`m > 64`) use single-pass NAX `qmm` without
+/// creating unprobed narrow-`N` Split-K partial cliffs above the `rows = 64` plan probe.
 fn splitOfNax(m: usize, n: usize, k: usize, group: usize, ultra: bool) usize {
-    if (m == 0 or n == 0 or k < 64 or k % 64 != 0) return 1;
-    const bm: usize = if (m <= 32) 32 else 64;
+    if (m == 0 or m > 64 or n == 0 or k < 64 or k % 64 != 0) return 1;
     const n_tiles = (n + 63) / 64;
-    const m_tiles = (m + bm - 1) / bm;
-    const tiles = n_tiles * m_tiles;
-    if (tiles == 0) return 1;
-    if (k < 512 and tiles >= 64) return 1;
-    const occupancy_cap: usize = if (m <= 64) (if (ultra) 256 else 160) else 64;
-    if (tiles >= occupancy_cap) return 1;
+    if (n_tiles == 0) return 1;
+    if (k < 512 and n_tiles >= 64) return 1;
+    const occupancy_cap: usize = if (ultra) 256 else 160;
+    if (n_tiles >= occupancy_cap) return 1;
     const target: usize = if (ultra) 320 else 256;
-    var split = @min(@as(usize, 16), @max(@as(usize, 1), (target + tiles - 1) / tiles));
+    var split = @min(@as(usize, 16), @max(@as(usize, 1), (target + n_tiles - 1) / n_tiles));
     // Prefer 4 splits over 3 on ~96..127-tile shapes (e.g. N=7168 -> 112x4 = 448 = 7x64 TGs) and
     // avoid the 160-TG (2.5x64) fractional-wave cliff on 64-core Class.d.
-    if (ultra and split == 3 and tiles < 128) split = 4;
-    if (ultra and tiles * split == 160) split = @min(@as(usize, 16), split * 2);
+    if (ultra and split == 3 and n_tiles < 128) split = 4;
+    if (ultra and n_tiles * split == 160) split = @min(@as(usize, 16), split * 2);
     const k_align = @max(group, @as(usize, 64));
     split = @min(split, k / k_align);
     while (split > 1 and k % (split * k_align) != 0) split -= 1;

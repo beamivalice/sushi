@@ -1206,14 +1206,18 @@ fn splitKNaxKernel(c: Call, t: Tile, align_m: bool, align_n: bool, align_k: bool
     return stock.kernelFlags(name, hash, &.{ .{ .index = 200, .value = align_m }, .{ .index = 201, .value = align_n } });
 }
 
-/// Worst-case FP32 split-K NAX partial buffer bytes allocated for a dense `[m, k] @ [k, n]` matmul on Class.d
-/// in the `M = 4..64` small-M Split-K NAX regime (`M <= 3` uses `gemvWide` with zero partials).
-/// Used by static-ledger vision arena estimators (`hy4_ledger`, mirrored in pure host math in `step5_bill`).
+/// Worst-case FP32 split-K NAX partial buffer bytes allocated for a dense `[m, k] @ [k, n]` matmul on Class.d,
+/// covering both the `M = 4..64` small-M Split-K NAX regime and the general high-`K` Split-K NAX branch of
+/// `steelPath` for any `M >= 4` (`M <= 3` uses `gemvWide` / `gemv` with zero partials on aligned transposed weights).
+/// Used by static-ledger vision arena estimators (`hy4_ledger`, `hy4_vision`, mirrored in host math in `step5_bill`).
 pub fn splitKNaxPartialsBytesMost(m: usize, n: usize, k: usize) usize {
-    if (m < 4 or m > 64 or n == 0 or k < 1024) return 0;
-    const tiles_n = (n + 63) / 64;
-    if (tiles_n >= 256) return 0;
+    if (m < 4 or n == 0 or k == 0) return 0;
+    const big = @max(m, n);
+    const high_k = k >= 3 *| big or (big <= 1024 and k > 2 *| big);
+    const small_m = m <= 64 and k >= 1024 and (n + 63) / 64 < 256;
+    if (!high_k and !small_m) return 0;
     const tp = splitKNaxTileFor(.d, m, n, k);
+    if (tp.part_size == 0) return 0;
     const parts_n = (k + tp.part_size - 1) / tp.part_size;
     return @max(parts_n, tp.plan_parts_least) * m * n * 4;
 }
