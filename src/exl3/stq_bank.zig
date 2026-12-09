@@ -175,7 +175,7 @@ pub fn applyPreparedInner(s: mlx.mlx_stream, prepared: Arr, b: Bank) !Arr {
     const inputs = try linear.gemmInputs(1, @intCast(rows), kernels.gemmWindowRows());
     if (use_decoded) {
         trunk_gemm.decoded_calls += 1;
-        const w = try trunk_gemm.decodeDense(s, b.w);
+        const w = try trunk_gemm.decodeDenseFor(s, b.w, b.dec);
         defer _ = mlx.mlx_array_free(w);
         var wt = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(wt);
@@ -216,20 +216,18 @@ pub fn applyPreparedStored(s: mlx.mlx_stream, prepared: Arr, b: Bank) !Arr {
 
 pub fn applyPreparedInnerI8(s: mlx.mlx_stream, prepared: kernels.PreparedI8, b: Bank) !Arr {
     try b.dec.requireTable();
-    kernels.setDecodeParams(b.dec);
-    return kernels.innerDenseNaxI8(s, prepared, b.w);
+    return kernels.innerDenseNaxI8For(s, prepared, b.w, b.dec);
 }
 
 pub fn applyInnerI8(s: mlx.mlx_stream, x: Arr, b: Bank) !Arr {
     try b.dec.requireTable();
-    kernels.setDecodeParams(b.dec);
     const xb = try asDtype(s, x, .bfloat16);
     defer xb.deinit();
     const rows = mlx.getShape(xb.arr)[0];
     const inputs = try linear.gemmInputs(1, @intCast(rows), kernels.gemmWindowRows());
     var prepared = try kernels.prepareIndexedI8(s, xb.arr, b.suh, inputs.slots);
     defer prepared.deinit();
-    return kernels.innerDenseNaxI8(s, prepared, b.w);
+    return kernels.innerDenseNaxI8For(s, prepared, b.w, b.dec);
 }
 
 pub fn applyPreparedStoredI8(s: mlx.mlx_stream, prepared: kernels.PreparedI8, b: Bank) !Arr {

@@ -58,12 +58,20 @@ var dense_cfgs: kernel_src.CfgCache(DenseKey, 32) = .{};
 
 /// The bank's weight as f16 `[out, in]` (or `[G, out, in]` for G > 1) under the active decode parameters.
 pub fn decodeDense(s: mlx.mlx_stream, trellis: mlx.mlx_array) !mlx.mlx_array {
+    return decodeDenseFor(s, trellis, kernels.activeDecode());
+}
+
+pub fn decodeDenseFor(s: mlx.mlx_stream, trellis: mlx.mlx_array, dec: fmt.Decode) !mlx.mlx_array {
     const tsh = mlx.getShape(trellis);
     if (tsh.len != 4) return error.BadExl3Shape;
-    return decodeDenseColumns(s, trellis, 0, tsh[2]);
+    return decodeDenseColumnsFor(s, trellis, 0, tsh[2], dec);
 }
 
 pub fn decodeDenseColumns(s: mlx.mlx_stream, trellis: mlx.mlx_array, ot_lo: c_int, ot: c_int) !mlx.mlx_array {
+    return decodeDenseColumnsFor(s, trellis, ot_lo, ot, kernels.activeDecode());
+}
+
+pub fn decodeDenseColumnsFor(s: mlx.mlx_stream, trellis: mlx.mlx_array, ot_lo: c_int, ot: c_int, dec: fmt.Decode) !mlx.mlx_array {
     const tsh = mlx.getShape(trellis);
     if (tsh.len != 4 or tsh[0] < 1 or ot < 2 or @rem(ot, 2) != 0 or ot_lo < 0 or ot > tsh[2] or ot_lo > tsh[2] - ot)
         return error.BadExl3Shape;
@@ -95,9 +103,9 @@ pub fn decodeDenseColumns(s: mlx.mlx_stream, trellis: mlx.mlx_array, ot_lo: c_in
     };
     const header = src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS;
     const k = if (strided)
-        try kernel_src.codebookKernelWith(&dense_columns_slots, "sushi_exl3_trunk_columns_nax", &.{"trellis"}, &.{"y"}, DENSE_COLUMNS_SOURCE, header)
+        try kernel_src.codebookKernelWith(&dense_columns_slots, dec, "sushi_exl3_trunk_columns_nax", &.{"trellis"}, &.{"y"}, DENSE_COLUMNS_SOURCE, header)
     else
-        try kernel_src.codebookKernelWith(&dense_slots, "sushi_exl3_trunk_dense_nax", &.{"trellis"}, &.{"y"}, DENSE_SOURCE, header);
+        try kernel_src.codebookKernelWith(&dense_slots, dec, "sushi_exl3_trunk_dense_nax", &.{"trellis"}, &.{"y"}, DENSE_SOURCE, header);
     const ov = try kernels.applyOuts(s, k, &.{trellis}, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var out = mlx.mlx_array_new();

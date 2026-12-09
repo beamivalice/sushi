@@ -81,7 +81,7 @@ pub fn tryMoe(s: mlx.mlx_stream, x: Arr, bank: api.Bank, indices: Arr, scores: A
     if (!dec.codebook.servesLaneFastPaths() or limit != 10 or !eligible(s, x, bank, indices, scores)) return null;
     if (base.gemmWindowRows() != 32 or !base.gemmWindowAligned()) return null;
     base.setDecodeParams(dec);
-    if (!support.available()) return null;
+    if (!support.available(dec)) return null;
     const result = try moe(s, x, bank, indices, scores, dec);
     if (result != null) calls += 1;
     return result;
@@ -89,7 +89,7 @@ pub fn tryMoe(s: mlx.mlx_stream, x: Arr, bank: api.Bank, indices: Arr, scores: A
 pub fn moe(s: mlx.mlx_stream, x: Arr, bank: api.Bank, indices: Arr, scores: Arr, dec: api.format.Decode) !?Arr {
     if (!dec.codebook.servesLaneFastPaths() or !eligible(s, x, bank, indices, scores)) return null;
     base.setDecodeParams(dec);
-    const c = kernel_src.slotRow(dec.codebook, false);
+    const c = kernel_src.slotRow(dec, false);
     const w = dec.window.index();
     // A probe eval drains the GPU, so a failed kernel is declined for good.
     if (failed[c][w]) return null;
@@ -200,7 +200,7 @@ fn testProj(o: *Owned, s: mlx.mlx_stream, input: c_int, output: c_int, rate: c_i
 /// The grid chain must return the sorted chain's bytes; `skewed` piles half the tokens on eight experts.
 fn gridMatchesSortedChain(rates: [3]c_int, skewed: bool, dec: api.format.Decode) !void {
     const s = mlx.gpuStream();
-    if (!support.available()) return error.SkipZigTest;
+    if (!support.available(dec)) return error.SkipZigTest;
     defer base.setDecodeParams(.mul1);
     // Each rate allocates several GB of trellis; return it before the next case.
     defer _ = mlx.mlx_clear_cache();
