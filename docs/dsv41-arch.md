@@ -87,18 +87,17 @@ mixes, sinks and the gate bias f32. Each backbone layer sits in its own shard (~
   into slabs (layout `mxfp4_w123`, `layers.L.ffn.experts.E.w1|w3|w2.{weight,scale}`; w1 gate, w3 up, w2 down) and the
   layer gathers them as `mxfp4`. The slab path gives the resident path's logits bit for bit on a tiny pack, with a cache
   that holds every expert and one that does not.
-- **Engram tables** (the shared `src/engram.zig`: hash, table reader, row cache, read-ahead; DeepSeek's table names and
+- **Engram tables** (the shared `src/engram_store.zig` + `src/engram.zig`: hash, table reader, row cache, read-ahead; DeepSeek's table names and
   token map in `src/dsv41/dsv41_engram.zig`): never resident. Each lookup `pread`s its rows from the shard that holds the
-  table (page cache on, read-ahead off, `F_RDADVISE` first so a batch costs about one SSD latency) and dequantizes them
+  table via `engram_store.openUncachedFd` (`F_NOCACHE=1`, `F_RDAHEAD=0`) and dequantizes them
   as `mxfp8`. A row cache per table (`RowCache`, 8-way set-associative, least recent out; `EMPTY = maxInt(u32)` is never matched or inserted) keeps 1M rows; on 1M
   tokens of documents in turn it serves 31% of reads at 64k rows, 42% at 1M and 47% at 4M
   (`SUSHI_DSV41_ENGRAM_REUSE=<tokens>` replays a u32 token file). Every pass, decode included, reads its rows on a persistent `ReadPool` worker (`Prefetch.startWithPool`, which validates non-empty tables/span/id length and wakes waiters under `item_mu` on stop or pool shutdown so `Prefetch.take` never hangs or crosses layer boundaries) from
   `beginPass` (`prefetchEngram`): a decode token's layer-1 rows hide behind layer 0, its layer-14 rows behind layers 0-13. `Prefetch.take` waits in 5 s slow-read diagnostic heartbeat slices (`[engram] slow read: layer=… offset=… len=…`) up to a 30 s deadline (`error.EngramReadTimeout`); on timeout (in `take` or `finish`), `ReadPool` quarantines and detaches its ref-counted `PoolCore`, swaps in a fresh core for subsequent passes, and stops the detached worker from touching `Table`, `RowCache`, or `fd` if the kernel-blocked `pread` later returns. A batch reads each
   distinct row id once and copies it to every place it sits (`Table.read`). A prefill chunk's pass is told the prompt tokens after it
   (`ForwardCtx.ahead_ids`) and reads the next chunk's rows while it runs (`aheadEngram`, one chunk of host rows, ~13 KB a token, unbilled);
-  the next pass takes them when its row ids are the same, else reads its own. A batch of 256 rows or more (`ADVISE_BELOW`) is
-  `pread` without `F_RDADVISE`; a narrower one (a decode token's 24 rows, a verify) is advised first. A read takes one thread per 16 rows, up to 64
-  (`readParts`): on the release table a cold batch of random rows reads 29% sooner at 64 threads than at 16 and no sooner past that
+  the next pass takes them when its row ids are the same, else reads its own. A read takes up to `maxParThreads()` (default 64) threads
+  (`readPartsFor`): on the release table a cold batch of random rows reads 29% sooner at 64 threads than at 16 and no sooner past that
   (3,072 rows 17.2 to 12.3 ms, 49,152 rows 254 to 180 ms; `2877a95e`, the read pattern replayed on the layer-1 table, arms interleaved).
   A batch of 4,096 rows or more (`WIDE_READ_ROWS`, a prefill chunk's) reads on 4 threads while the pages are cached and
   widens to `readParts` at the first physical read (`readWide`): 172,203 cached prose rows took 167 ms and 0.67 CPU s on

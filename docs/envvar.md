@@ -14,7 +14,7 @@ Two arms that trade speed, memory or exactness, or a policy a user may want to m
 |---|---|---|---|---|
 | `MLX_MAX_OPS_PER_BUFFER`, `MLX_MAX_MB_PER_BUFFER` | read by MLX (`device.cpp`), not sushi; mirrored by `gpu_mem.resolveMlxCadence` (`gpu_mem.zig:181, 185-186`) | MLX's arch default (50 / 50 on Max and Ultra, 40 / 40 on base and Pro). A larger MB per buffer keeps more prefill inputs alive and the bill adds (MB - 50) MiB x 9/8 for it; ops per buffer is not billed (measured no effect) | once, at startup | yes: engine-memory-admission |
 | `MLX_ENABLE_TF32` | `qwen4_qsa_select.zig:169, qwen4_kld.zig:20, dsv41/kld_capture.zig:105, glm5_kld_capture.zig:237, hy4_kld_capture.zig:34, step5_kld_capture.zig:48` | default on: the QSA score GEMM may use TF32 on NAX; `0` keeps f32. Qwen, DeepSeek, GLM, Hy4, and Step-5 teacher captures enforce `0` and stamp `tf32` in `baseline.json` | once | yes: glm5-kernels, glm5-kld, quality-kld, step5-arch, ... |
-| `QWEN4_PLE_PREFETCH_PREFILL` | `qwen4_exp.zig:1026` | wide n-gram gather arm: unset = kv gate (pool from 256k keys; below it the serial walk only while the warmed table is resident), `0` serial, `1` pool; both arms measured, the best flips with table residency | once | yes: qwen4-arch, qwen4-perf |
+| `QWEN4_PLE_PREFETCH_PREFILL` | `qwen4_exp.zig:884` | wide n-gram gather arm: unset or `1` = pooled parallel `pread` via `engram_store.BatchPool` + `RowCache` (default under unconditional `F_NOCACHE=1`), `0` = serial `pread` walk | once | yes: qwen4-arch, qwen4-perf |
 | `SUSHI_DECODE_ASYNC_LADDER` | `trunk.zig:849, qwen4_state.zig:380` | unset: batched Qwen4 decode ladders every 4th layer, other paths serial; `0\|off` off, `auto` every 8th, `<n>` every n-th | load | yes: engine-kernels, qwen4-perf |
 | `SUSHI_DFLASH_QUANT_BITS` | `dflash.zig:411` | affine width of the DFlash sidecar requant (default 8; `0\|off` or an unsupported width keeps dense bf16) | load | no |
 | `SUSHI_DSV41_ATTN_FULL_SPAN` | `dsv41_mla.zig:1143` (`attnFullSpanOn`) | A/B kill switch, default on: a wide chunk's attention heads run as one `attnFused` launch over every span (`0`/`off`/`false` launches per span) | per chunk | no |
@@ -27,7 +27,6 @@ Two arms that trade speed, memory or exactness, or a policy a user may want to m
 | `SUSHI_LOOP_TRIM` | `scheduler/token_sink.zig:57` | default on: trims displayed loop-stop replies; `0` keeps the whole degenerate tail for strict bytes | once | yes: server-http-apis |
 | `SUSHI_MTP_ADAPTIVE_SERIAL` | `mtp_policy.zig:814` | default on; `0` disables the adaptive speculate-vs-serial vote at long KV | once | yes: mimo2-perf |
 | `SUSHI_MTP_DRAFT_HEAD_BITS` | `mtp.zig:122, mimo_mtp.zig:46` | coarse rerank readout width (default 3, MiMo 2; `0\|off` disables); verification is untouched | load | yes: mimo2-mtp |
-| `SUSHI_NGRAM_WARM` | `qwen4_exp.zig:148` | default on: pread the Flash-Next n-gram table at load; `0` skips it | once | yes: qwen4-arch, qwen4-perf |
 | `SUSHI_QSA_SCORE_SHEET_MB` | `qwen4_qsa_attn.zig:1242` | QSA block-score sheet budget in MB (default 256); the memory bill reads it too, and a moved value is logged | once | no |
 | `SUSHI_ROUND_COST_PERSIST` | `round_cost.zig:759` | `1` persists the measured MTP round-cost table across boots (default off) | once | yes: engine-mtp, mimo2-perf, qwen4-perf, ... |
 
@@ -53,7 +52,7 @@ Log, trace or dump output, off by default, and the knobs a correctness test need
 | `QWEN4_GDN_CHECK` | `qwen4_gdn.zig:2834, 3121` | runs the composed GDN prework beside the fused kernel and compares | once | no |
 | `QWEN4_NO_POOLED` | `qwen4_qsa.zig:1324` | forces `QsaPooledRequired` to exercise the pooled-key fallback | once | no |
 | `QWEN4_OPCOUNT` | `qwen4_common.zig:324` | FFI op counts per block of the Qwen4 forward | once | no |
-| `QWEN4_PROFILE_FWD` | `qwen4_profile_env.zig` (arms the persist guard); `qwen4_common.zig:320; qwen4_forward.zig:87; qwen4_exp.zig:996; qwen4_hc.zig:1610, 1619; qwen4_fixture_test.zig:1484` | `1` times S 2..16 forwards per block with a sync each, `all` every S; also logs PLE reads and keeps verify off the grouped-rows path | once (secondary uncached `std.c.getenv` per `Qwen4FwdProf.init` when armed) | no |
+| `QWEN4_PROFILE_FWD` | `qwen4_profile_env.zig` (arms the persist guard); `qwen4_common.zig:320; qwen4_forward.zig:87; qwen4_exp.zig:609; qwen4_hc.zig:1610, 1619; qwen4_fixture_test.zig:1484` | `1` times S 2..16 forwards per block with a sync each, `all` every S; also logs PLE reads and keeps verify off the grouped-rows path | once (secondary uncached `std.c.getenv` per `Qwen4FwdProf.init` when armed) | no |
 | `QWEN4_PROFILE_QSA` | `qwen4_qsa.zig:1529, qwen4_attn.zig:573` | logs synced QSA indexer/gather laps | once | no |
 | `QWEN4_STANDIN` | `qwen4_common.zig:274` | comma list (`gdn,attn,mlp,hc,moe_*,...`) replaces blocks with free stand-ins for ablation under the decode meter | once | yes: engine-kernels, qwen4-perf |
 | `QWEN4_STREAM_F32` | `qwen4_forward.zig:166, 475, 683; qwen4_plan.zig:2042` | runs the Qwen4 residual streams in f32 (math oracle) | once | yes: qwen4-arch |

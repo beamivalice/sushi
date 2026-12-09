@@ -141,8 +141,7 @@ pub const Bf16NgramStore = struct {
             if (file_index == null) {
                 const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ catalog.dir_path, shard_name }, 0);
                 defer allocator.free(path);
-                const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-                if (fd < 0) return error.MissingNgramShard;
+                const fd = engram_store.openUncachedFd(path) catch return error.MissingNgramShard;
                 errdefer _ = std.c.close(fd);
                 const name = try allocator.dupe(u8, shard_name);
                 errdefer allocator.free(name);
@@ -159,10 +158,6 @@ pub const Bf16NgramStore = struct {
         }
         const total_rows = std.math.mul(u64, rows_per_shard, shard_count) catch return error.InvalidNgramTensor;
         _ = std.math.mul(u64, total_rows, @as(u64, dim) * 2) catch return error.InvalidNgramTensor;
-        for (files_list.items) |file| {
-            engram_store.setFdNoCache(file.fd, true);
-            engram_store.setFdReadahead(file.fd, false);
-        }
         return .{ .allocator = allocator, .files = try files_list.toOwnedSlice(allocator), .shards = shards, .rows_per_shard = rows_per_shard, .rows = total_rows, .dim = dim };
     }
 

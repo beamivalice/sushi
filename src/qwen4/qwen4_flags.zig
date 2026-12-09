@@ -6,7 +6,6 @@ const flags = @import("../arch/flags.zig");
 const cooler_side = @import("../cooler_side.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const trunk = @import("../trunk.zig");
-const qwen4_exp = @import("qwen4_exp.zig");
 const qwen4_loop = @import("qwen4_loop.zig");
 
 /// Flash-Next (`qwen4_exp`) accepts `--loop*` launch flags via the arch-flags capability seam.
@@ -57,15 +56,6 @@ pub const serve = struct {};
 pub fn mtpDepthCap(_: *const model.ModelConfig) ?flags.MtpDepthCap {
     return .{ .max_depth = depth_bounds.default_max_depth, .label = "qwen4_exp's MTP head" };
 }
-
-pub const warm = struct {
-    pub fn bytes(comptime order: @import("std").builtin.AtomicOrder) u64 {
-        return qwen4_exp.live_warm_bytes.load(order);
-    }
-    pub fn total(comptime order: @import("std").builtin.AtomicOrder) u64 {
-        return qwen4_exp.live_warm_total.load(order);
-    }
-};
 
 fn setMtpHeadKvQuant(_: []const u8) bool {
     trunk.Trunk.mtp_head_kv_quant_flag = true;

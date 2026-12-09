@@ -24,7 +24,7 @@ hidden 2560, expert intermediate 640. Served STQ packs and the BF16 checkpoint d
 | `src/qwen4/qwen4_forward.zig` / `qwen4_common.zig` / `qwen4_attn_kernels.zig` / `qwen4_attn.zig` / `qwen4_moe.zig` / `qwen4_mtp.zig` / `qwen4_plan_exec.zig` / `qwen4_plan.zig` / `qwen4_hc.zig` / `qwen4_qsa*.zig` | Flash-Next trunk coordinator (`forwardQwen4With`, decode/verify/batched rows) over strict acyclic leaves (enforced by `qwen4-forward-leaf-import` lint): diagnostics/standins/trace/closures/YaRN (`qwen4_common.zig`), QK-norm+RoPE Metal kernels & SDPA splits (`qwen4_attn_kernels.zig`), gated full attention & joined projections (`qwen4_attn.zig`), MTP/dense MoE & deferred streamed rollback (`qwen4_moe.zig`), plan execution handle (`qwen4_plan_exec.zig`, decoupling `qwen4_forward`/`qwen4_mtp` from `qwen4_plan.zig`), native MTP head & draft rerank (`qwen4_mtp.zig`), hyper-connections + PLE (`qwen4_hc.zig`), and the 4-tier acyclic QSA DAG (`qwen4_qsa_state` -> `qwen4_qsa_select` / `qwen4_qsa_gather` -> `qwen4_qsa_attn` -> `qwen4_qsa`, with cross-tier tests in `qwen4_qsa_test.zig`) |
 | `src/trunk.zig` / `src/trunk_ops.zig` / `src/trunk_moe.zig` / `src/trunk_kernels.zig` / `src/model_handle.zig` | shared `Trunk`, `ForwardCtx`, arch dispatch; EXL3 MoE = `moeExl3`; `KVCache` is in `src/kv_cache.zig`, the SSM cache in `src/ssm_cache.zig` |
 | `src/qwen4/qwen4_state.zig` | What Flash-Next keeps beside the trunk: `State` in `Trunk.arch_state.qwen4` (n-gram model, mixer, MTP head, QSA consts and pooled rope, GDN constants, compiled closures, persistent SSM group; loaded by `State.init`) and `Ctx` in `ForwardCtx.arch_ctx.qwen4` (M-RoPE table, QSA mask/blocks/arms, head entry, pending PLE rows, stream capture); the trunk ops shared code calls are `State` functions (`arch/arch_state.zig`) |
-| `src/qwen4/qwen4_exp.zig` | Host side: n-gram hash (splitmix multipliers, per-head primes, eos-segment shifts) + the mmapped `ngram_table.bin` row gather (2/3/4/5/6/8-bit or raw bf16) + `PrefetchPool`/`startWarm` |
+| `src/qwen4/qwen4_exp.zig` | Host side: n-gram hash (splitmix multipliers, per-head primes, eos-segment shifts) + direct `F_NOCACHE=1` `ngram_table.bin` / sharded BF16 row gather (2/3/4/5/6/8-bit or raw bf16) over shared `engram_store.BatchPool` and `RowCache` |
 | `src/hc_prefill.zig` | Fused hyper-connection norm/mix prefill kernels (chunk width as a scalar INPUT, never a template) |
 | `src/trunk_stq.zig`, `src/exl3/trunk.zig` | Trunk projections stored as trellis banks: the loader (`load`, `trunk_stq`), the one-launch stacking (`fuse`, `sharedProject`) and the matmul (`exl3/trunk.zig`, re-exported by `trunk_stq`) |
 | `src/mtp.zig` | Shared MTP machinery (depth caps, cost profiles, draft rerank); the head itself is `Qwen4Mtp` in `qwen4_mtp.zig`, its G17 cost profiles and pack fingerprint in `qwen4_cost_profile.zig`, see [engine-mtp](engine-mtp.md) |
@@ -156,14 +156,15 @@ hidden 2560, expert intermediate 640. Served STQ packs and the BF16 checkpoint d
 
 - `mx.quantize` packs DENSELY (element i at bit offset `i*bits`, straddling words at 3/5/6 bits; `dequantRow` tested
   at every width) or raw bf16 (bits-16 arm).
-- Opened tables (`NgramTable.open`, `NgramTable.openBf16`, `Bf16NgramStore.open`) unconditionally set `F_NOCACHE=1`
-  and `F_RDAHEAD=0` on their descriptors and serve gathers through `PrefetchPool` backed by a scan-resistant
-  8-way `NgramRowCache` (headroom-tiered: 0 rows under 32 GiB, 256K / 512K / 1M rows at 32 / 64 / 128+ GiB,
-  overridable via `SUSHI_ENGRAM_CACHE_ROWS` and billed in `residentExtra`).
-- Because direct `F_NOCACHE=1` I/O bypasses the OS page cache, `startWarm` skips background page-cache warming and
-  claims zero OS page-cache bytes (`page_cache_claim = 0`), avoiding page-cache thrashing and kernel CPU overhead.
-- `QWEN4_PLE_PREFETCH_PREFILL=0|1` remains available to force the serial mmap walk or pooled path; the one-shot
-  `PLE prefill gather:` line names the active arm.
+- Opened tables (`NgramTable.open`, `NgramTable.openBf16`, `Bf16NgramStore.open`) open descriptors through
+  `engram_store.openUncachedFd` (`O_RDONLY` + Darwin `F_NOCACHE=1` + `F_RDAHEAD=0`, zero `mmap` VMA) and serve
+  gathers through the shared `engram_store.BatchPool` backed by a scan-resistant 8-way `engram_store.RowCache`
+  (headroom-tiered via `engram_store.default_single_table_tiers`: 0 rows under 32 GiB, 256K / 512K / 1M rows at
+  32 / 64 / 128+ GiB, overridable via `SUSHI_ENGRAM_CACHE_ROWS` and billed in `residentExtra`).
+- Because direct `F_NOCACHE=1` I/O bypasses the OS page cache with no `mmap`, there is no background page-cache
+  warming and zero OS page-cache claim, avoiding page-cache thrashing and kernel CPU overhead.
+- `QWEN4_PLE_PREFETCH_PREFILL=0` remains available as a serial `pread` opt-out (unset or `1` runs pooled
+  `BatchPool`); the one-shot `PLE prefill gather:` line names the active arm.
 - The n-gram hash's eos is the TEXT config's (`ngram_eos`).
 - `SUSHI_NGRAM_BF16_DIR=<hf checkpoint>` serves any pack with the ORIGINAL bf16 n-gram table, so `kld compare`
   isolates the PLE table's cost.

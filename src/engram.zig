@@ -329,10 +329,9 @@ pub const parseParThreads = engram_store.parseParThreads;
 pub const maxParThreads = engram_store.maxParThreads;
 pub const setFdNoCache = engram_store.setFdNoCache;
 pub const setFdReadahead = engram_store.setFdReadahead;
-pub const rdadvise = engram_store.rdadvise;
+pub const openUncachedFd = engram_store.openUncachedFd;
 pub const readParts = engram_store.readParts;
 pub const readPartsFor = engram_store.readPartsFor;
-pub const shouldAdvise = engram_store.shouldAdvise;
 
 /// numpy's `default_rng(seed)`: SeedSequence entropy mixing feeding PCG64 (XSL-RR), and `integers()`'s
 /// Lemire draw. The hash multipliers come from it; any other generator rehashes the whole table.
@@ -637,11 +636,11 @@ pub const Table = struct {
     pub const Names = struct { weight: []const u8, scale: []const u8 };
 
     fn openShardFd(path: [:0]const u8) !c_int {
-        const fd = try expert_io.openHinted(path, .{ .nocache = true, .readahead_off = true });
-        if (comptime builtin.is_test) {
-            if (engram_store.test_hooks.on_fcntl_nocache) |cb| cb(fd, true);
-        }
-        return fd;
+        return engram_store.openUncachedFd(path) catch {
+            var buf: [2 * std.fs.max_path_bytes + 128]u8 = undefined;
+            log.err("{s}\n", .{expert_io.openFailureLine(&buf, path, std.posix.errno(@as(c_int, -1)))});
+            return error.FillOpenFailed;
+        };
     }
 
     /// The table `names` resolved from an already-opened `CheckpointCatalog`.
@@ -1764,8 +1763,6 @@ pub const Prefetch = struct {
 const WIDE_READ_ROWS = engram_store.WIDE_READ_ROWS;
 const PAR_THREADS_MAX = engram_store.PAR_THREADS_MAX;
 const DEFAULT_PAR_THREADS = engram_store.DEFAULT_PAR_THREADS;
-const ADVISE_BELOW = engram_store.ADVISE_BELOW;
-const ADVISE_BELOW_DISK = engram_store.ADVISE_BELOW_DISK;
 const partBounds = engram_store.partBounds;
 const elapsedSince = engram_store.elapsedSince;
 const HOST_PARTS_MAX = engram_store.HOST_PARTS_MAX;
@@ -2040,7 +2037,7 @@ test "engram: readPartsFor keeps decode/verify batches at <= 6 pread ops/thread 
     try testing.expectEqual(@as(?usize, null), parseParThreads("abc"));
 }
 
-test "engram: shouldAdvise predicates and direct F_NOCACHE reads preserve bit-exact rows across disk and resident scales" {
+test "engram: direct F_NOCACHE reads preserve bit-exact rows across disk and resident scales" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
     defer td.cleanup();
@@ -2049,24 +2046,15 @@ test "engram: shouldAdvise predicates and direct F_NOCACHE reads preserve bit-ex
     var buf: [512]u8 = undefined;
     var t = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, rows, 64);
     defer t.close();
-    var ids: [ADVISE_BELOW_DISK + 40]u32 = undefined;
+    var ids: [296]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast((i * 389) % rows);
-
-    // Pure predicate checks across disk vs resident scales and narrow vs wide part counts.
-    try testing.expect(shouldAdvise(16, 6, true));
-    try testing.expect(shouldAdvise(64, 22, true));
-    try testing.expect(shouldAdvise(ADVISE_BELOW_DISK - 1, 64, true));
-    try testing.expect(!shouldAdvise(ADVISE_BELOW_DISK, 4, true));
-    try testing.expect(shouldAdvise(24, 4, false));
-    try testing.expect(!shouldAdvise(32, 6, false));
-    try testing.expect(!shouldAdvise(48, 4, false));
 
     const saved_par = engram_store.par_threads_override;
     defer engram_store.par_threads_override = saved_par;
     engram_store.par_threads_override = DEFAULT_PAR_THREADS;
 
     // Disk-backed scales under unconditional F_NOCACHE=1 across narrow and wide batch sizes.
-    for ([_]usize{ 16, 64, ADVISE_BELOW_DISK - 1, ADVISE_BELOW_DISK, ids.len }) |n| {
+    for ([_]usize{ 16, 64, 255, 256, ids.len }) |n| {
         const raw = try t.read(testing.allocator, ids[0..n]);
         defer raw.deinit(testing.allocator);
         try expectPatternRows(raw, ids[0..n]);
@@ -2075,7 +2063,7 @@ test "engram: shouldAdvise predicates and direct F_NOCACHE reads preserve bit-ex
     // RAM-resident scales under unconditional F_NOCACHE=1 across narrow and wide batch sizes.
     try t.loadResidentScales(testing.allocator);
     try testing.expect(t.hasResidentScales());
-    for ([_]usize{ 24, 32, ADVISE_BELOW, ids.len }) |n| {
+    for ([_]usize{ 24, 32, 48, ids.len }) |n| {
         const raw = try t.read(testing.allocator, ids[0..n]);
         defer raw.deinit(testing.allocator);
         try expectPatternRows(raw, ids[0..n]);
