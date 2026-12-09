@@ -729,7 +729,8 @@ pub const WorkerPool = struct {
             try out.print(a, ",\"thinking_preview\":{f}", .{json_text.Str{ .s = think_prev }});
         }
         if (w.tel.logPath()) |lp| {
-            try out.print(a, ",\"log_path\":{f}", .{json_text.Str{ .s = lp }});
+            // Expose only the basename: never leak the absolute `$HOME/.sushi/logs/...` path to clients.
+            try out.print(a, ",\"log_path\":{f}", .{json_text.Str{ .s = std.fs.path.basename(lp) }});
         }
         if (w.tel.state == .exited or include_details) {
             if (w.tel.exit_code) |ec| {
@@ -1171,8 +1172,8 @@ test "worker_pool: spawn, streaming_text separation, queued counters, interrupt 
     try testing.expectEqual(@as(i64, 1), w0.get("queued_steers").?.integer);
     try testing.expectEqual(@as(i64, 1), w0.get("queued_follow_ups").?.integer);
     try testing.expect(w0.get("pid") == null);
-    try testing.expect(std.mem.startsWith(u8, w0.get("log_path").?.string, log_dir));
-    try testing.expect(std.mem.startsWith(u8, st2_p.value.object.get("log_path").?.string, log_dir));
+    try testing.expect(std.mem.indexOfScalar(u8, w0.get("log_path").?.string, '/') == null);
+    try testing.expect(std.mem.indexOfScalar(u8, st2_p.value.object.get("log_path").?.string, '/') == null);
 
     // Verify `workerLog` returns live streaming snapshot (`live.assistant_text`, `counts`, `entries`, `log_path`).
     try testing.expectError(error.InvalidCategory, pool.workerLog(a, "bee", "bogus", 0, 50));
@@ -1184,7 +1185,7 @@ test "worker_pool: spawn, streaming_text separation, queued counters, interrupt 
     try testing.expectEqualStrings("running", log_p.value.object.get("state").?.string);
     const live_obj = log_p.value.object.get("live").?.object;
     try testing.expectEqualStrings("turn-2-live", live_obj.get("assistant_text").?.string);
-    try testing.expect(std.mem.startsWith(u8, log_p.value.object.get("log_path").?.string, log_dir));
+    try testing.expect(std.mem.indexOfScalar(u8, log_p.value.object.get("log_path").?.string, '/') == null);
     try testing.expect(log_p.value.object.get("counts").?.object.get("lifecycle").?.integer >= 1);
 
     // 3. CancelSlot.bindWake wakes a 30s `status(wait_ms)` promptly at 0% CPU.
