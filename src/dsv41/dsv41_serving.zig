@@ -1283,6 +1283,20 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
     const st = try dsv41_model.ensureState(m);
     if (st.n != ctx.cache.step) return error.Dsv41CachePositionMismatch;
     if (st.reach < st.n + ids.len) try dsv41_model.reserveNew(m, st.n + ids.len);
+    const prev_want_lp = m.want_logprobs;
+    const prev_greedy = m.greedy_head;
+    const prev_use_sup = m.use_suppress;
+    m.want_logprobs = ctx.want_logprobs;
+    m.greedy_head = ctx.argmax_only and !ctx.want_logprobs and m.vocabSharded() and m.tap == null and m.trace == null and !m.skip_head;
+    m.use_suppress = if (m.greedy_head and ctx.allow_suppress) blk_sup: {
+        if (self.suppress_mask) |sm| break :blk_sup try m.prepareSuppressSlice(sm);
+        break :blk_sup false;
+    } else false;
+    defer {
+        m.want_logprobs = prev_want_lp;
+        m.greedy_head = prev_greedy;
+        m.use_suppress = prev_use_sup;
+    }
     const budget: ProjectionBudget = if (self.config.static_ledger == null and self.expert_stream != null and m.plans == null) .{} else try ProjectionBudget.one(m, req, ids.len);
     defer budget.end();
     if (tp.isLost()) return error.TpLost;
@@ -1290,7 +1304,8 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
         try syncReqStateIfNeeded(m, req, st.n + ids.len + 64);
         if (req) |r| r.tp_led = true;
         const rid: u64 = if (req) |r| @intFromPtr(r) else 0;
-        try tp.lead(.verify, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = @intCast(ids.len) }, ids);
+        const vflags: u32 = (@as(u32, @intFromBool(m.greedy_head)) << 0) | (@as(u32, @intFromBool(m.use_suppress)) << 1);
+        try tp.lead(.verify, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = @intCast(ids.len), .flags = vflags }, ids);
     }
     const prev_borrowable = m.borrowable_pools;
     defer m.borrowable_pools = prev_borrowable;
@@ -1311,6 +1326,11 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
     if (budget.wasUncapped()) try mlx.check(mlx.mlx_array_eval(all));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
+    // Sharded greedy verify already reduced `[L]` global argmax token ids across ranks (`uint32`); pass through.
+    if (m.vocabSharded() and mlx.mlx_array_dtype(all) == .uint32 and mlx.mlx_array_ndim(all) == 1) {
+        try mlx.check(mlx.mlx_reshape(&out, all, &[_]c_int{@intCast(ids.len)}, 1, verdictStream(self, self.s)));
+        return out;
+    }
     // On the stream that made the logits: MLX's would wait for the head here, ahead of the verdict built on them.
     try mlx.check(mlx.mlx_reshape(&out, all, &[_]c_int{ 1, @intCast(ids.len), @intCast(m.cfg.vocab) }, 3, verdictStream(self, self.s)));
     return out;
@@ -1719,6 +1739,8 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 var ctx = self.defaultCtx();
                 ctx.cache = &fake_cache;
                 ctx.arch_ctx.dsv41.request = req;
+                ctx.argmax_only = (hdr.flags & 1) != 0;
+                ctx.allow_suppress = (hdr.flags & 2) != 0;
                 {
                     const out = try dsv41VerifyImpl(self, &ctx, payload[0..hdr.rows]);
                     defer _ = mlx.mlx_array_free(out);

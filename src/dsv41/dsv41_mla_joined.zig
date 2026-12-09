@@ -103,10 +103,72 @@ pub const TOPK_DEDUP_SOURCE: [:0]const u8 =
     \\  if (tid == 0) u_count[0] = 0;
     \\  return;
     \\}
-    \\int P = 1;
-    \\while (P < N) P <<= 1;
     \\threadgroup uint tg_kv[4096];
     \\threadgroup uint tg_sg_tot[8];
+    \\if (nc <= 65536) {
+    \\  const int words = (nc > 0) ? ((nc + 31) >> 5) : 0;
+    \\  threadgroup metal::atomic_uint* bits = (threadgroup metal::atomic_uint*)tg_kv;
+    \\  threadgroup uint* wbase = tg_kv + 2048;
+    \\  for (int w = int(tid); w < words; w += 256) {
+    \\    metal::atomic_store_explicit(&bits[w], 0u, metal::memory_order_relaxed);
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  for (int i = int(tid); i < N; i += 256) {
+    \\    const int c = topk[i];
+    \\    if (c >= 0 && c < nc) {
+    \\      metal::atomic_fetch_or_explicit(&bits[c >> 5], 1u << uint(c & 31), metal::memory_order_relaxed);
+    \\    } else {
+    \\      remap[i] = -1;
+    \\    }
+    \\    u_ids[i] = -1;
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  uint running = 0u;
+    \\  for (int base = 0; base < words; base += 256) {
+    \\    const int w = base + int(tid);
+    \\    const uint mask = (w < words) ? metal::atomic_load_explicit(&bits[w], metal::memory_order_relaxed) : 0u;
+    \\    const uint pc = metal::popcount(mask);
+    \\    const uint s_incl = metal::simd_prefix_inclusive_sum(pc);
+    \\    if (lane == 31) tg_sg_tot[sg] = s_incl;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    uint sg_off = 0u;
+    \\    uint chunk_tot = 0u;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint g = 0; g < 8u; ++g) {
+    \\      const uint t = tg_sg_tot[g];
+    \\      if (g < sg) sg_off += t;
+    \\      chunk_tot += t;
+    \\    }
+    \\    if (w < words) {
+    \\      const uint w_off = running + sg_off + s_incl - pc;
+    \\      wbase[w] = w_off;
+    \\      uint m = mask;
+    \\      uint out_u = w_off;
+    \\      while (m != 0u) {
+    \\        const uint b = metal::ctz(m);
+    \\        u_ids[out_u] = (w << 5) | int(b);
+    \\        out_u++;
+    \\        m &= m - 1u;
+    \\      }
+    \\    }
+    \\    running += chunk_tot;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  }
+    \\  for (int i = int(tid); i < N; i += 256) {
+    \\    const int c = topk[i];
+    \\    if (c >= 0 && c < nc) {
+    \\      const uint w = uint(c) >> 5;
+    \\      const uint b = uint(c) & 31u;
+    \\      const uint mask = metal::atomic_load_explicit(&bits[w], metal::memory_order_relaxed);
+    \\      const uint below = (b == 0u) ? 0u : (mask & ((1u << b) - 1u));
+    \\      remap[i] = int(wbase[w] + metal::popcount(below));
+    \\    }
+    \\  }
+    \\  if (tid == 0) u_count[0] = int(running);
+    \\  return;
+    \\}
+    \\int P = 1;
+    \\while (P < N) P <<= 1;
     \\for (int i = int(tid); i < P; i += 256) {
     \\  uint v = 0xFFFFFFFFu;
     \\  if (i < N) {

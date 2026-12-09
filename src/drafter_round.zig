@@ -389,6 +389,11 @@ pub fn Rounds(comptime A: type) type {
                     return drafterPlainPipelineRun(self, allocator, &timer, ctx_before, false, keep_after_next);
                 }
             }
+            const prev_argmax = self.ctx.argmax_only;
+            self.ctx.argmax_only = prev_argmax and !rows_masked and !sampler.penaltyActive(self.sampling) and
+                sampler.isGreedyTemperature(self.sampling.temperature) and
+                generate_mod.sameMaskHandle(self.sampling.suppress_mask, self.xfm.suppress_mask);
+            defer self.ctx.argmax_only = prev_argmax;
             const logits = if (comptime @hasDecl(A, "verifyPlain"))
                 if (next_plain) try A.verifyPlain(xfm, &self.ctx, ids_buf[0]) else try A.verify(xfm, &self.ctx, ids_buf[0..rows])
             else
@@ -674,6 +679,9 @@ pub fn Rounds(comptime A: type) type {
             const xfm = self.xfm;
             const streams: Streams = .{ .ops = xfm.outStream(), .greedy = A.verdictStream(xfm, xfm.outStream()), .draws = A.verdictStream(xfm, xfm.s) };
             const in: VerdictIn = .{ .logits = logits, .ids = ids, .sampling = self.sampling, .committed = if (sampler.penaltyActive(self.sampling)) self.generated_ids.items else null, .masks = masks, .streams = streams };
+            if (mlx.mlx_array_dtype(logits) == .uint32 and mlx.mlx_array_ndim(logits) == 1) {
+                return verdictOf(in);
+            }
             const run = try arch_cooler.beginSample(self.xfm, in.mix());
             const v = verdictOf(in) catch |e| {
                 run.fail();
@@ -692,10 +700,12 @@ pub fn Rounds(comptime A: type) type {
             greedy: bool = true,
             held: [3]mlx.mlx_array = @splat(mlx.mlx_array_new()),
             n_held: usize = 0,
+            pre_picked: mlx.mlx_array = mlx.mlx_array_new(),
             verified: ?@import("spec_types.zig").CommittedArgmax = null,
             draws: mlx.mlx_array = mlx.mlx_array_new(),
 
             pub fn lazy(self: *const LazyVerdict) mlx.mlx_array {
+                if (self.pre_picked.ctx != null) return self.pre_picked;
                 return if (self.greedy) self.verified.?.lazy() else self.draws;
             }
 
@@ -708,6 +718,12 @@ pub fn Rounds(comptime A: type) type {
 
             pub fn read(self: *const LazyVerdict, drafts: []const u32) !Verdict {
                 var accepted: u32 = 0;
+                if (self.pre_picked.ctx != null) {
+                    const best = try mlx.hostResult(u32, self.pre_picked, null);
+                    if (best.len < self.rows) return error.SpecDecodeUnsupported;
+                    while (accepted + 1 < self.rows and best[accepted] == drafts[accepted]) accepted += 1;
+                    return .{ .accepted = accepted, .pending = best[accepted] };
+                }
                 if (self.greedy) {
                     const best = try self.verified.?.result(self.rows, self.vocab);
                     while (accepted + 1 < self.rows and @as(u32, @intCast(best[accepted])) == drafts[accepted]) accepted += 1;
@@ -724,6 +740,14 @@ pub fn Rounds(comptime A: type) type {
         pub fn verdictBegin(in: VerdictIn) !LazyVerdict {
             const s = in.streams.ops;
             const rows = in.ids.len;
+            if (mlx.mlx_array_dtype(in.logits) == .uint32 and mlx.mlx_array_ndim(in.logits) == 1) {
+                return .{
+                    .rows = rows,
+                    .vocab = 0,
+                    .greedy = true,
+                    .pre_picked = in.logits,
+                };
+            }
             var lv: LazyVerdict = .{
                 .rows = rows,
                 .vocab = @intCast(mlx.getShape(in.logits)[2]),

@@ -2160,9 +2160,10 @@ fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A,
         };
         return w_mod.linLora(sc, &ly.wo_b, mid, ll.o);
     };
-    // Two trellis projections in a row: at one row the second sums the first's partials where it reads its input, a
-    // dispatch fewer. From two rows that finish, repeated in every threadgroup, costs more than the dispatch it saves.
-    if (L == 1 and ctx.tap == null) if (ly.wo_a.stq) |qa| if (ly.wo_b.stq) |qb| {
+    // Two trellis projections in a row: at one row (or 2..6 rows on TP4 where `o_groups <= 2`, 4x fewer K-blocks),
+    // the second sums the first's partials where it reads its input, eliminating the intermediate finish dispatch.
+    const pair_rows_ok = L == 1 or (L <= 6 and ctx.cfg.o_groups <= 2);
+    if (pair_rows_ok and ctx.tap == null) if (ly.wo_a.stq) |qa| if (ly.wo_b.stq) |qb| {
         if (expand) |q| if (try exl3.linear.linearPair(sc.s, obg, qa.p, qb.p, qa.dec, qb.dec, .{ .rows = sc.rows }, q.e)) |x1| {
             q.done = true;
             return sc.keep(x1);

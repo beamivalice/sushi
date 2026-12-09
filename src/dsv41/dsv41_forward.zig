@@ -1032,7 +1032,8 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
     } else {
         try captureJoinedTargets(&sc, m, ps, segs, li, x, &ev);
     }
-    const out = try dsv41_model.block(&sc, m, ps[0].st, li, x, pre, 0, joined, SPAN, null, segs);
+    const dst_x: ?A = if (dim(x, 0) <= JOINED_NARROW_ROWS) if (m.activePassFixed()) |pf| pf.x[rows.x_turn ^ 1] else null else null;
+    const out = try dsv41_model.blockInto(&sc, m, ps[0].st, li, x, pre, 0, joined, SPAN, null, segs, dst_x);
     var new_unres = joined.spec;
     joined.spec = null;
     errdefer if (new_unres) |*u| u.deinit();

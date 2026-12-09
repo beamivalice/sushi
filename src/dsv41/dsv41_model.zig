@@ -776,7 +776,7 @@ pub const Model = struct {
         const owned = mlx.engine.widePhase();
         defer owned.end();
         try fixed_ring.ensureShapeSlice(&self.logits_fixed, &.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self));
-        try fixed_ring.ensureShapeSlice(&self.pick_fixed, &.{1}, .uint32, stateStream(self));
+        try fixed_ring.ensureShapeSlice(&self.pick_fixed, &.{self.logits_rows}, .uint32, stateStream(self));
         self.logits_turn = 0;
         self.pick_turn = 0;
     }
@@ -790,7 +790,7 @@ pub const Model = struct {
         const owned = mlx.engine.widePhase();
         defer owned.end();
         try fixed_ring.ensureShapeSlice(&r.logits_fixed, &.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self));
-        try fixed_ring.ensureShapeSlice(&r.pick_fixed, &.{1}, .uint32, stateStream(self));
+        try fixed_ring.ensureShapeSlice(&r.pick_fixed, &.{self.logits_rows}, .uint32, stateStream(self));
     }
 
     pub fn prepareSuppressSlice(self: *Model, suppress_mask: A) !bool {
@@ -1158,13 +1158,17 @@ pub const BlockOut = struct { x: A, pre: A, pend_ex: ?PendEx = null };
 
 /// `segs`, when any, are the requests whose rows the layer joins: the attention runs per request, the rest over all rows.
 pub fn block(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg) !Pair {
-    const out = try blockWith(sc, m, st, li, x, null, cpre, p0, sh, span, ds, segs, false);
+    return blockInto(sc, m, st, li, x, cpre, p0, sh, span, ds, segs, null);
+}
+
+pub fn blockInto(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg, dst_x: ?A) !Pair {
+    const out = try blockWith(sc, m, st, li, x, null, cpre, p0, sh, span, ds, segs, false, dst_x);
     return .{ .x = out.x, .pre = out.pre };
 }
 
 const projection = @import("dsv41_projection.zig");
 
-pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex: ?HcPrev, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg, defer_expand: bool) !BlockOut {
+pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex: ?HcPrev, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg, defer_expand: bool, dst_x: ?A) !BlockOut {
     const c = &m.cfg;
     const active = st.ablation;
     const project = active != null or projection.any();
@@ -1263,6 +1267,9 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
         var sub = sc.child();
         defer sub.deinit();
         const yp = try projection.write(&sub, y, active);
+        if (try w_mod.hcExpandIntoFixed(&sub, m.fused, dst_x, x1, yp, sf.post, sf.comb)) |fx| {
+            return .{ .x = fx, .pre = sc.out(sf.pre) };
+        }
         return .{ .x = sub.out(try w_mod.hcExpand(&sub, m.fused, x1, yp, sf.post, sf.comb)), .pre = sc.out(sf.pre) };
     }
     if (defer_expand and !folded) {
@@ -1271,6 +1278,11 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
             .pre = sc.out(sf.pre),
             .pend_ex = .{ .y = sc.out(y), .post = sc.out(sf.post), .comb = sc.out(sf.comb) },
         };
+    }
+    if (!folded) {
+        if (try w_mod.hcExpandIntoFixed(sc, m.fused, dst_x, x1, y, sf.post, sf.comb)) |fx| {
+            return .{ .x = fx, .pre = sc.out(sf.pre) };
+        }
     }
     return .{ .x = sc.out(if (folded) y else try w_mod.hcExpand(sc, m.fused, x1, y, sf.post, sf.comb)), .pre = sc.out(sf.pre) };
 }
@@ -4299,7 +4311,8 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
             !(p.st.ds.len > 0 and m.cfg.isDsparkTarget(li + 1)) and !(m.ced_split != null and p.tail != null and li + 1 == m.ced_split.?) and
             m.fused and dim(m.layers[li + 1].hc_attn.fn_w, 0) == (2 + m.cfg.hc_mult) * m.cfg.hc_mult and dim(p.x, 2) % 32 == 0 and
             kernels.hcStageFastFits(p.x, .{ .fn_w = m.layers[li + 1].hc_attn.fn_w, .scale = m.layers[li + 1].hc_attn.scale, .base = m.layers[li + 1].hc_attn.base });
-        const out = try blockWith(&sc, m, p.st, li, p.x, in_ex, p.cpre, p.p0, &p.sh, p.span, null, &.{}, can_defer);
+        const dst_x: ?A = if (m.activePassFixed()) |pf| if (L <= NARROW_ROWS) pf.x[p.x_turn ^ 1] else null else null;
+        const out = try blockWith(&sc, m, p.st, li, p.x, in_ex, p.cpre, p.p0, &p.sh, p.span, null, &.{}, can_defer, dst_x);
         if (p.pend_ex) |ex| {
             ex.deinit();
             p.pend_ex = null;
@@ -4465,31 +4478,31 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     const xs = if (want == .last) try sc.slice(p.x, 0, L - 1, L) else p.x;
     const ps = if (want == .last) try sc.slice(p.cpre, 0, L - 1, L) else p.cpre;
     const local = try projectHead(&sc, m, xs, ps);
+    const rows: usize = if (want == .last) 1 else L;
     const greedy = m.greedy_head and !m.want_logprobs;
-    if (m.vocabSharded() and (want == .last or L == 1) and
+    if (m.vocabSharded() and (want == .last or L == 1 or rows <= @as(usize, @intCast(m.logits_rows))) and
         (if (m.adaptive_tp) plan_api.choose(@src(), bool, greedy) else greedy and plan_api.session.mode != .dry))
     {
         if (@import("builtin").is_test and plan_api.session.mode == .dry) dry_greedy_heads_for_test += 1;
         const mask_opt: ?A = if (m.use_suppress) m.suppress_slice else null;
         const packed_local = try kernels.localMaxIdxMasked(&sc, local, m.vocab_lo, mask_opt);
         const gathered = try tp.allGather(&sc, packed_local);
-        const pick = sc.out(try kernels.globalPickU32(&sc, gathered));
-        if (m.pick_fixed[0] != null) {
+        const pick = sc.out(try kernels.globalPickU32Rows(&sc, gathered, rows));
+        if (m.pick_fixed[0] != null and rows <= @as(usize, @intCast(m.logits_rows))) {
             defer _ = mlx.mlx_array_free(pick);
             const blocks: *[2]?A = if (m.bound) |r| &r.pick_fixed else &m.pick_fixed;
             const turn_ptr: *u1 = if (m.bound) |r| &r.pick_turn else &m.pick_turn;
             const turn = try store_mod.pickSolePair(blocks, turn_ptr, sc.s);
             const out_blk = &blocks[turn];
-            try store_mod.writeFixed(out_blk, pick, &.{1}, sc.s);
+            try store_mod.writeFixed(out_blk, pick, &.{m.logits_rows}, sc.s);
             var view = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(view);
-            try mlx.check(mlx.mlx_slice(&view, out_blk.*.?, &[_]c_int{0}, 1, &[_]c_int{1}, 1, &[_]c_int{1}, 1, sc.s));
+            try mlx.check(mlx.mlx_slice(&view, out_blk.*.?, &[_]c_int{0}, 1, &[_]c_int{ci(rows)}, 1, &[_]c_int{1}, 1, sc.s));
             return view;
         }
         return pick;
     }
     const raw = sc.out(if (m.vocabSharded()) try mla.allGatherVocab(&sc, local, m.head_plan.?) else local);
-    const rows: usize = if (want == .last) 1 else L;
     if (m.logits_fixed[0] != null and rows <= @as(usize, @intCast(m.logits_rows))) {
         defer _ = mlx.mlx_array_free(raw);
         const blocks: *[2]?A = if (m.bound) |r| &r.logits_fixed else &m.logits_fixed;

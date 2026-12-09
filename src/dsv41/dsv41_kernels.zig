@@ -232,34 +232,62 @@ pub fn moeCombine(sc: *Scope, dn: A, inv: A, sh: A, k: usize) !A {
 
 // ── router, top-k, dense f32 ─────────────────────────────────────────────
 
-/// Router logits `[L, E]` in f32 from rows `x`: one simdgroup an expert, 8 inputs a lane per step.
+/// Router logits `[L, E]` in f32 from rows `x`: one simdgroup an expert, up to 8 rows per weight walk.
 pub const GATE_SOURCE =
     \\const uint lane = thread_index_in_simdgroup;
     \\const int e = threadgroup_position_in_grid.x * SGS + simdgroup_index_in_threadgroup;
-    \\const int l = threadgroup_position_in_grid.y;
-    \\const int E = w_shape[0], D = w_shape[1];
-    \\if (e >= E) return;
+    \\const int l0 = int(threadgroup_position_in_grid.y) * 8;
+    \\const int L = x_shape[0], E = w_shape[0], D = w_shape[1];
+    \\if (e >= E || l0 >= L) return;
+    \\const int nr = metal::min(8, L - l0);
     \\using XElem = metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(x[0])>>>;
     \\using WElem = metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(w[0])>>>;
     \\const device WElem* wr = w + size_t(e) * D;
-    \\const device XElem* xr = x + size_t(l) * D;
-    \\float acc = 0.0f;
+    \\if (nr == 1) {
+    \\  const device XElem* xr = x + size_t(l0) * D;
+    \\  float acc = 0.0f;
+    \\  for (int k = int(lane) * 8; k < D; k += 256) {
+    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(xr + k);
+    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(xr + k + 4);
+    \\    const metal::vec<WElem, 4> w0 = *(const device metal::vec<WElem, 4>*)(wr + k);
+    \\    const metal::vec<WElem, 4> w1 = *(const device metal::vec<WElem, 4>*)(wr + k + 4);
+    \\    acc += float(x0.x) * float(w0.x);
+    \\    acc += float(x0.y) * float(w0.y);
+    \\    acc += float(x0.z) * float(w0.z);
+    \\    acc += float(x0.w) * float(w0.w);
+    \\    acc += float(x1.x) * float(w1.x);
+    \\    acc += float(x1.y) * float(w1.y);
+    \\    acc += float(x1.z) * float(w1.z);
+    \\    acc += float(x1.w) * float(w1.w);
+    \\  }
+    \\  acc = metal::simd_sum(acc);
+    \\  if (lane == 0u) logits[size_t(l0) * E + e] = acc;
+    \\  return;
+    \\}
+    \\float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     \\for (int k = int(lane) * 8; k < D; k += 256) {
-    \\  const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(xr + k);
-    \\  const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(xr + k + 4);
     \\  const metal::vec<WElem, 4> w0 = *(const device metal::vec<WElem, 4>*)(wr + k);
     \\  const metal::vec<WElem, 4> w1 = *(const device metal::vec<WElem, 4>*)(wr + k + 4);
-    \\  acc += float(x0.x) * float(w0.x);
-    \\  acc += float(x0.y) * float(w0.y);
-    \\  acc += float(x0.z) * float(w0.z);
-    \\  acc += float(x0.w) * float(w0.w);
-    \\  acc += float(x1.x) * float(w1.x);
-    \\  acc += float(x1.y) * float(w1.y);
-    \\  acc += float(x1.z) * float(w1.z);
-    \\  acc += float(x1.w) * float(w1.w);
+    \\  const float fw0x = float(w0.x), fw0y = float(w0.y), fw0z = float(w0.z), fw0w = float(w0.w);
+    \\  const float fw1x = float(w1.x), fw1y = float(w1.y), fw1z = float(w1.z), fw1w = float(w1.w);
+    \\  for (int r = 0; r < nr; ++r) {
+    \\    const device XElem* xr = x + size_t(l0 + r) * D;
+    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(xr + k);
+    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(xr + k + 4);
+    \\    acc[r] += float(x0.x) * fw0x;
+    \\    acc[r] += float(x0.y) * fw0y;
+    \\    acc[r] += float(x0.z) * fw0z;
+    \\    acc[r] += float(x0.w) * fw0w;
+    \\    acc[r] += float(x1.x) * fw1x;
+    \\    acc[r] += float(x1.y) * fw1y;
+    \\    acc[r] += float(x1.z) * fw1z;
+    \\    acc[r] += float(x1.w) * fw1w;
+    \\  }
     \\}
-    \\acc = metal::simd_sum(acc);
-    \\if (lane == 0u) logits[size_t(l) * E + e] = acc;
+    \\for (int r = 0; r < nr; ++r) {
+    \\  const float v = metal::simd_sum(acc[r]);
+    \\  if (lane == 0u) logits[size_t(l0 + r) * E + e] = v;
+    \\}
 ;
 
 /// One row a threadgroup, one expert a thread: sqrt-softplus scores, the bias-picked top K (lowest index on ties),
@@ -550,7 +578,7 @@ var route_split_def = Def{ .name = "dsv41_route_split", .ins = &.{ "logits", "bi
 var route_split_slots_def = Def{ .name = "dsv41_route_split_slots", .ins = &.{ "logits", "bias", "scal", "z", "eps", "map" }, .outs = &.{ "idx", "wts", "pre", "post", "comb", "local" }, .source = ROUTE_SPLIT_SLOTS_SOURCE };
 var dense_f32x_def = Def{ .name = "dsv41_dense_f32x", .ins = &.{ "x", "w" }, .outs = &.{"out"}, .source = DENSE_F32X_SOURCE, .header = VEC_LOAD_HEADER };
 
-const gate_sgs = 8;
+const gate_sgs = 4;
 const dense_f32x_rps = 4;
 
 /// `x` `[L, D]` times the router rows `w` `[E, D]` in f32 (`D` a multiple of 8).
@@ -558,7 +586,7 @@ pub fn gateLogits(sc: *Scope, x: A, w: A) !A {
     const L = dim(x, 0);
     const E = dim(w, 0);
     var o: [1]A = undefined;
-    try launch(sc, &gate_def, &.{ x, w }, &.{.{ .shape = &.{ ci(L), ci(E) }, .dt = .float32 }}, .{ (E + gate_sgs - 1) / gate_sgs * 32, gate_sgs * L, 1 }, .{ 32, gate_sgs, 1 }, &.{.{ .name = "SGS", .v = gate_sgs }}, &.{}, &o);
+    try launch(sc, &gate_def, &.{ x, w }, &.{.{ .shape = &.{ ci(L), ci(E) }, .dt = .float32 }}, .{ (E + gate_sgs - 1) / gate_sgs * 32, gate_sgs * ((L + 7) / 8), 1 }, .{ 32, gate_sgs, 1 }, &.{.{ .name = "SGS", .v = gate_sgs }}, &.{}, &o);
     return o[0];
 }
 
@@ -4762,12 +4790,29 @@ pub const MARKOV_GLOBAL_PICK_SOURCE =
 
 pub const GLOBAL_PICK_U32_SOURCE =
     \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    \\const int l = int(threadgroup_position_in_grid.y);
+    \\const int L = int(threadgroups_per_grid.y);
     \\const int n = gathered_shape[0];
     \\float fv = -INFINITY; uint fi = 0xffffffffu;
-    \\for (int r = int(tid); r < n; r += 256) {
-    \\  const float v = as_type<float>(gathered[r * 2 + 0]);
-    \\  const uint idx = gathered[r * 2 + 1];
-    \\  if (v > fv || (v == fv && idx < fi)) { fv = v; fi = idx; }
+    \\if (L <= 1) {
+    \\  for (int r = int(tid); r < n; r += 256) {
+    \\    const float v = as_type<float>(gathered[r * 2 + 0]);
+    \\    const uint idx = gathered[r * 2 + 1];
+    \\    if (v > fv || (v == fv && idx < fi)) { fv = v; fi = idx; }
+    \\  }
+    \\} else {
+    \\  const int bk = 32;
+    \\  const int stride = L * bk;
+    \\  const int sz = n / stride;
+    \\  const int total = sz * bk;
+    \\  for (int k = int(tid); k < total; k += 256) {
+    \\    const int rk = k / bk;
+    \\    const int b = k - rk * bk;
+    \\    const int r = (rk * L + l) * bk + b;
+    \\    const float v = as_type<float>(gathered[r * 2 + 0]);
+    \\    const uint idx = gathered[r * 2 + 1];
+    \\    if (v > fv || (v == fv && idx < fi)) { fv = v; fi = idx; }
+    \\  }
     \\}
     \\for (ushort off = 16; off > 0; off >>= 1) {
     \\  const float ov = metal::simd_shuffle_down(fv, off);
@@ -4781,7 +4826,7 @@ pub const GLOBAL_PICK_U32_SOURCE =
     \\if (sg == 0u && lane == 0u) {
     \\  float bv = tv[0]; uint bi = ti[0];
     \\  for (int g = 1; g < 8; ++g) if (tv[g] > bv || (tv[g] == bv && ti[g] < bi)) { bv = tv[g]; bi = ti[g]; }
-    \\  pick[0] = (bi == 0xffffffffu) ? 0u : bi;
+    \\  pick[l] = (bi == 0xffffffffu) ? 0u : bi;
     \\}
 ;
 
@@ -4899,8 +4944,12 @@ pub fn markovPickGlobal(sc: *Scope, gathered: A) !A {
 
 /// Reduces `[size, 2]` uint32 `(f32_bits, global_idx)` gathered across ranks to the winning `[1]` uint32 token id.
 pub fn globalPickU32(sc: *Scope, gathered: A) !A {
+    return globalPickU32Rows(sc, gathered, 1);
+}
+
+pub fn globalPickU32Rows(sc: *Scope, gathered: A, rows: usize) !A {
     var pick: [1]A = undefined;
-    try launch(sc, &global_pick_u32_def, &.{gathered}, &.{.{ .shape = &.{1}, .dt = .uint32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &pick);
+    try launch(sc, &global_pick_u32_def, &.{gathered}, &.{.{ .shape = &.{ci(rows)}, .dt = .uint32 }}, .{ 256, rows, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &pick);
     return pick[0];
 }
 
@@ -4951,7 +5000,7 @@ pub const HC_STAGE_FAST_SOURCE: [:0]const u8 =
     \\auto stage = [&](int L, int D, int chunks) {
 ++ "\n" ++ HC_STAGE_FAST_BODY ++ "\n" ++
     \\};
-    \\if (RBLK == 1 && x_shape[0] == 1 && x_shape[2] == 5120) stage(1, 5120, 5);
+    \\if (x_shape[2] == 5120) stage(x_shape[0], 5120, 5);
     \\else stage(x_shape[0], x_shape[2], 8);
 ;
 
@@ -5026,84 +5075,76 @@ const HC_STAGE_FAST_BODY: [:0]const u8 =
     \\  return;
     \\}
     \\const int idx = int(role) - RBLK;
-    \\const int m0 = (idx >> 2) * 2, i = idx & 3;
-    \\const device float* fr0 = fn + (size_t(m0) * 4 + i) * D;
-    \\const device float* fr1 = fn + (size_t(m0 + 1) * 4 + i) * D;
+    \\const int m = idx >> 2, i = idx & 3;
+    \\const device float* fr = fn + (size_t(m) * 4 + i) * D;
     \\if (RBLK == 1) {
     \\  const device T* xr = x + (size_t(l0) * 4 + i) * D;
-    \\  float dd0 = 0.0f, dd1 = 0.0f, sq = 0.0f;
+    \\  float dd = 0.0f, sq = 0.0f;
     \\  for (int d = int(tid) * 4; d < D; d += 1024) {
-    \\    const float4 fv0 = *(const device float4*)(fr0 + d);
-    \\    const float4 fv1 = *(const device float4*)(fr1 + d);
+    \\    const float4 fv = *(const device float4*)(fr + d);
     \\    const metal::vec<T, 4> xv = *(const device metal::vec<T, 4>*)(xr + d);
     \\    const float x0 = float(xv[0]), x1 = float(xv[1]), x2 = float(xv[2]), x3 = float(xv[3]);
-    \\    if (m0 == 0) {
+    \\    if (m == 0) {
     \\      sq = metal::fma(x0, x0, sq); sq = metal::fma(x1, x1, sq);
     \\      sq = metal::fma(x2, x2, sq); sq = metal::fma(x3, x3, sq);
     \\    }
-    \\    dd0 = metal::fma(x0, fv0[0], dd0); dd1 = metal::fma(x0, fv1[0], dd1);
-    \\    dd0 = metal::fma(x1, fv0[1], dd0); dd1 = metal::fma(x1, fv1[1], dd1);
-    \\    dd0 = metal::fma(x2, fv0[2], dd0); dd1 = metal::fma(x2, fv1[2], dd1);
-    \\    dd0 = metal::fma(x3, fv0[3], dd0); dd1 = metal::fma(x3, fv1[3], dd1);
+    \\    dd = metal::fma(x0, fv[0], dd);
+    \\    dd = metal::fma(x1, fv[1], dd);
+    \\    dd = metal::fma(x2, fv[2], dd);
+    \\    dd = metal::fma(x3, fv[3], dd);
     \\  }
-    \\  if (m0 == 0) {
+    \\  if (m == 0) {
     \\    sq = metal::simd_sum(sq);
-    \\    if (lane == 0u) t_m[2][sg] = sq;
+    \\    if (lane == 0u) t_m[1][sg] = sq;
     \\  }
-    \\  dd0 = metal::simd_sum(dd0);
-    \\  dd1 = metal::simd_sum(dd1);
-    \\  if (lane == 0u) { t_m[0][sg] = dd0; t_m[1][sg] = dd1; }
+    \\  dd = metal::simd_sum(dd);
+    \\  if (lane == 0u) t_m[0][sg] = dd;
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (m0 == 0 && tid == 0) {
+    \\  if (m == 0 && tid == 0) {
     \\    float a = 0.0f;
-    \\    for (int g = 0; g < 8; ++g) a += t_m[2][g];
+    \\    for (int g = 0; g < 8; ++g) a += t_m[1][g];
     \\    z_part[size_t(l0) * 125 + 24 * 5 + i] = a;
     \\  }
-    \\  if (tid < 2u) {
-    \\    const int m = m0 + int(tid);
+    \\  if (tid == 0u) {
     \\    float a = 0.0f;
     \\    #pragma clang loop unroll(full)
-    \\    for (int g = 0; g < 8; ++g) a += t_m[tid][g];
+    \\    for (int g = 0; g < 8; ++g) a += t_m[0][g];
     \\    const float sc = scale[m < 4 ? 0 : (m < 8 ? 1 : 2)];
     \\    z_part[size_t(l0) * 125 + m * 5 + i] = a * sc;
     \\    if (i == 0) z_part[size_t(l0) * 125 + m * 5 + 4] = base[m];
     \\  }
     \\  return;
     \\}
-    \\float dd0[8], dd1[8];
+    \\float dd[8];
     \\#pragma clang loop unroll(full)
-    \\for (int r = 0; r < 8; ++r) { dd0[r] = 0.0f; dd1[r] = 0.0f; }
+    \\for (int r = 0; r < 8; ++r) dd[r] = 0.0f;
     \\for (int d = int(tid) * 4; d < D; d += 1024) {
-    \\  const float4 fv0 = *(const device float4*)(fr0 + d);
-    \\  const float4 fv1 = *(const device float4*)(fr1 + d);
+    \\  const float4 fv = *(const device float4*)(fr + d);
     \\  #pragma clang loop unroll(full)
     \\  for (int r = 0; r < 8; ++r) {
     \\    if (r < RBLK && l0 + r < L) {
     \\      const metal::vec<T, 4> xv = *(const device metal::vec<T, 4>*)(x + (size_t(l0 + r) * 4 + i) * D + d);
     \\      const float x0 = float(xv[0]), x1 = float(xv[1]), x2 = float(xv[2]), x3 = float(xv[3]);
-    \\      dd0[r] = metal::fma(x0, fv0[0], dd0[r]); dd1[r] = metal::fma(x0, fv1[0], dd1[r]);
-    \\      dd0[r] = metal::fma(x1, fv0[1], dd0[r]); dd1[r] = metal::fma(x1, fv1[1], dd1[r]);
-    \\      dd0[r] = metal::fma(x2, fv0[2], dd0[r]); dd1[r] = metal::fma(x2, fv1[2], dd1[r]);
-    \\      dd0[r] = metal::fma(x3, fv0[3], dd0[r]); dd1[r] = metal::fma(x3, fv1[3], dd1[r]);
+    \\      dd[r] = metal::fma(x0, fv[0], dd[r]);
+    \\      dd[r] = metal::fma(x1, fv[1], dd[r]);
+    \\      dd[r] = metal::fma(x2, fv[2], dd[r]);
+    \\      dd[r] = metal::fma(x3, fv[3], dd[r]);
     \\    }
     \\  }
     \\}
     \\#pragma clang loop unroll(full)
     \\for (int r = 0; r < 8; ++r) {
     \\  if (r < RBLK && l0 + r < L) {
-    \\    const float v0 = metal::simd_sum(dd0[r]);
-    \\    const float v1 = metal::simd_sum(dd1[r]);
-    \\    if (lane == 0u) { t_m[r][sg] = v0; t_m[8 + r][sg] = v1; }
+    \\    const float v = metal::simd_sum(dd[r]);
+    \\    if (lane == 0u) t_m[r][sg] = v;
     \\  }
     \\}
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\if (int(tid) < nr * 2) {
-    \\  const int r = int(tid) % nr;
-    \\  const int k = int(tid) / nr;
-    \\  const int m = m0 + k;
+    \\if (int(tid) < nr) {
+    \\  const int r = int(tid);
     \\  float a = 0.0f;
     \\  #pragma clang loop unroll(full)
-    \\  for (int g = 0; g < 8; ++g) a += t_m[k * 8 + r][g];
+    \\  for (int g = 0; g < 8; ++g) a += t_m[r][g];
     \\  const float sc = scale[m < 4 ? 0 : (m < 8 ? 1 : 2)];
     \\  z_part[size_t(l0 + r) * 125 + m * 5 + i] = a * sc;
     \\  if (i == 0) z_part[size_t(l0 + r) * 125 + m * 5 + 4] = base[m];
@@ -5311,7 +5352,7 @@ pub fn hcStageFast(sc: *Scope, x: A, cpre: A, norm_w: A, hw: HcWeights, eps: A) 
     const dt = mlx.mlx_array_dtype(x);
     const rblk: usize = @min(L, 8);
     const l_tgs = (L + rblk - 1) / rblk;
-    const tgs_x = rblk + 48;
+    const tgs_x = rblk + 96;
     var o: [2]A = undefined;
     try launch(sc, &hc_stage_fast_def, &.{ x, hw.fn_w, norm_w, cpre, hw.scale, hw.base, eps }, &.{
         .{ .shape = &.{ ci(L), ci(D) }, .dt = dt },
@@ -6647,6 +6688,31 @@ var hc_expand_v4_fp32_def = Def{ .name = "dsv41_hc_expand_v4_fp32", .ins = &.{ "
 /// `hcExpand` of four copies in one kernel, in `x`'s dtype; valid only where `hcExpandServes`.
 pub fn hcExpandFused(sc: *Scope, x: A, y: A, post: A, comb: A) !A {
     return hcExpandFusedDef(sc, x, y, post, comb, !hc_expand_tf32 and hc_expand_fp32);
+}
+
+/// Writes `hcExpandFused` directly into pre-allocated sole Cooler buffer `dst` (`[>= L*4*D, 1]` of `x`'s dtype)
+/// via `metal_def.launchInPlace` (zero intermediate allocation, zero `storeFixed` copy, bit-exact to `hcExpandFused`).
+/// Returns `false` without mutating `dst` when `sc.s` is not Cooler, `dst` is not sole/eligible, or `x` falls back.
+pub fn hcExpandFusedInto(sc: *Scope, dst: A, x: A, y: A, post: A, comb: A) !bool {
+    return hcExpandFusedDefInto(sc, dst, x, y, post, comb, !hc_expand_tf32 and hc_expand_fp32);
+}
+
+fn hcExpandFusedDefInto(sc: *Scope, dst: A, x: A, y: A, post: A, comb: A, fp32: bool) !bool {
+    if (!mlx.engine.isStream(sc.s) or dst.ctx == null or !mlx.engine.isOurs(dst)) return false;
+    const sh = mlx.getShape(x);
+    if (sh.len != 3 or sh[1] != 4 or sh[0] <= 0 or sh[2] <= 0 or @rem(sh[2], 4) != 0) return false;
+    const dt = mlx.mlx_array_dtype(x);
+    if (dt != .bfloat16 and dt != .float32) return false;
+    if (mlx.mlx_array_dtype(dst) != dt) return false;
+    const L: usize = @intCast(sh[0]);
+    const D: usize = @intCast(sh[2]);
+    const dsh = mlx.getShape(dst);
+    if (dsh.len != 2 or dsh[1] != 1 or dsh[0] < 0 or L * 4 * D > @as(usize, @intCast(dsh[0]))) return false;
+    if (!(mlx.engine.sole(dst) catch false)) return false;
+    const def = if (fp32) &hc_expand_v4_fp32_def else &hc_expand_v4_def;
+    const chunks: usize = if (fp32) (D + 7) / 8 else D / 4;
+    const tg: usize = if (fp32 and L <= w_mod.NARROW_ROWS) 32 else 256;
+    return metal_def.launchInPlace(sc.s, def, &.{ x, y, post, comb }, &.{.{ .shape = sh, .dt = dt }}, .{ (chunks + tg - 1) / tg * tg, L, 1 }, .{ tg, 1, 1 }, &.{}, &.{.{ .name = "T", .dt = dt }}, &.{dst});
 }
 
 fn hcExpandFusedDef(sc: *Scope, x: A, y: A, post: A, comb: A, fp32: bool) !A {
