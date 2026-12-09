@@ -1236,63 +1236,109 @@ const ChunkDecoder = struct {
     /// zeros) and every byte of the last chunk and its trailers.
     fn feed(d: *ChunkDecoder, a: std.mem.Allocator, out: *std.ArrayList(u8), input: []const u8, budget: *ByteBudget) (ByteBudget.Error || error{ BadChunk, OutOfMemory })!usize {
         var i: usize = 0;
-        while (i < input.len and d.state != .done) {
-            if (d.state == .data) {
+        // Labeled-switch state machine (Zig 0.14): threaded direct transitions avoid
+        // re-dispatching `d.state` on every byte across framing and payload boundaries.
+        sw: switch (d.state) {
+            .done => return i,
+            .data => {
+                if (i >= input.len) {
+                    d.state = .data;
+                    return i;
+                }
                 const n = @min(d.remaining, input.len - i);
                 try budget.take(n, 0);
                 try out.appendSlice(a, input[i..][0..n]);
                 i += n;
                 d.remaining -= n;
-                if (d.remaining == 0) d.state = .data_end;
-                continue;
-            }
-            const b = input[i];
-            i += 1;
-            if (d.state != .data_end) d.line_raw += 1;
-            // CRLF only (RFC 9112 §7.1): CR must be followed by LF, and LF must follow CR.
-            const had_cr = d.cr;
-            d.cr = b == '\r';
-            if (had_cr and b != '\n') return error.BadChunk;
-            // Charge trailer bytes as they arrive so an unterminated trailer line cannot bypass the framing budget.
-            if (d.state == .trailer) try budget.take(0, 1);
-            if (d.cr) continue;
-            if (b != '\n') {
-                switch (d.state) {
-                    .size => {
-                        if (d.line_len == d.line.len) return error.BadChunk;
-                        d.line[d.line_len] = b;
-                        d.line_len += 1;
-                    },
-                    .trailer => d.line_len += 1,
-                    else => return error.BadChunk,
+                if (d.remaining == 0) continue :sw .data_end;
+                d.state = .data;
+                return i;
+            },
+            .data_end => {
+                // CRLF only (RFC 9112 §7.1): CR must be followed by LF, and LF must follow CR.
+                if (!d.cr) {
+                    if (i >= input.len) {
+                        d.state = .data_end;
+                        return i;
+                    }
+                    const b = input[i];
+                    i += 1;
+                    if (b != '\r') return error.BadChunk;
+                    d.cr = true;
                 }
-                continue;
-            }
-            if (!had_cr) return error.BadChunk;
-            switch (d.state) {
-                .size => {
-                    const text = d.line[0..d.line_len];
-                    // chunk-size = 1*HEXDIG, then optional whitespace only before an extension's ';' (RFC 9112 §7.1).
-                    const hex = if (std.mem.indexOfScalar(u8, text, ';')) |semi| std.mem.trimEnd(u8, text[0..semi], " \t") else text;
-                    const size = http_head.digits(hex, 16) orelse return error.BadChunk;
-                    // A chunk that carries data has its minimal size line and CRLFs free; the rest is idle framing.
-                    const free: usize = if (size == 0) 0 else std.fmt.count("{x}", .{size}) + 2;
-                    try budget.take(0, d.line_raw -| free);
-                    d.line_len = 0;
-                    d.line_raw = 0;
-                    d.remaining = size;
-                    d.state = if (size == 0) .trailer else .data;
-                },
-                .data_end => d.state = .size,
-                .trailer => {
-                    if (d.line_len == 0) d.state = .done;
-                    d.line_len = 0;
-                    d.line_raw = 0;
-                },
-                else => unreachable,
-            }
+                if (i >= input.len) {
+                    d.state = .data_end;
+                    return i;
+                }
+                const b = input[i];
+                i += 1;
+                if (b != '\n') return error.BadChunk;
+                d.cr = false;
+                continue :sw .size;
+            },
+            .size => {
+                while (i < input.len) {
+                    const b = input[i];
+                    i += 1;
+                    d.line_raw += 1;
+                    if (d.cr) {
+                        if (b != '\n') return error.BadChunk;
+                        d.cr = false;
+                        const text = d.line[0..d.line_len];
+                        // chunk-size = 1*HEXDIG, then optional whitespace only before an extension's ';' (RFC 9112 §7.1).
+                        const hex = if (std.mem.indexOfScalar(u8, text, ';')) |semi| std.mem.trimEnd(u8, text[0..semi], " \t") else text;
+                        const size = http_head.digits(hex, 16) orelse return error.BadChunk;
+                        // A chunk that carries data has its minimal size line and CRLFs free; the rest is idle framing.
+                        const free: usize = if (size == 0) 0 else std.fmt.count("{x}", .{size}) + 2;
+                        try budget.take(0, d.line_raw -| free);
+                        d.line_len = 0;
+                        d.line_raw = 0;
+                        d.remaining = size;
+                        if (size == 0) continue :sw .trailer else continue :sw .data;
+                    }
+                    if (b == '\r') {
+                        d.cr = true;
+                        continue;
+                    }
+                    if (b == '\n') return error.BadChunk;
+                    if (d.line_len == d.line.len) return error.BadChunk;
+                    d.line[d.line_len] = b;
+                    d.line_len += 1;
+                }
+                d.state = .size;
+                return i;
+            },
+            .trailer => {
+                while (i < input.len) {
+                    const b = input[i];
+                    i += 1;
+                    d.line_raw += 1;
+                    if (d.cr) {
+                        if (b != '\n') return error.BadChunk;
+                        d.cr = false;
+                        // Charge trailer bytes as they arrive so an unterminated trailer line cannot bypass the framing budget.
+                        try budget.take(0, 1);
+                        if (d.line_len == 0) {
+                            d.line_raw = 0;
+                            d.state = .done;
+                            return i;
+                        }
+                        d.line_len = 0;
+                        d.line_raw = 0;
+                        continue;
+                    }
+                    try budget.take(0, 1);
+                    if (b == '\r') {
+                        d.cr = true;
+                        continue;
+                    }
+                    if (b == '\n') return error.BadChunk;
+                    d.line_len += 1;
+                }
+                d.state = .trailer;
+                return i;
+            },
         }
-        return i;
     }
 };
 
