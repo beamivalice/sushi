@@ -753,9 +753,9 @@ pub fn handleStart(allocator: Allocator, stream: *http_conn.Conn, body: []const 
         const r = catalogRepoLocked(asked) orelse break :blk null;
         for (cat_entries) |e| if (std.mem.eql(u8, e.repo, r)) {
             size = e.size;
-            // The catalog's arena goes with its next refresh: the pre-check reads its own copy.
-            listing = try arena.dupe(hf_pull.RepoFile, e.files);
-            for (listing) |*f| f.path = try arena.dupe(u8, f.path);
+            // The catalog's arena goes with its next refresh: the pre-check reads its own copy of every row, its
+            // content id included (`bytesPresent` keys the partials by it).
+            listing = try hf_pull.dupeListing(arena, e.files);
         };
         break :blk try arena.dupe(u8, r);
     } orelse return http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Not a published Sushi pack; Check again refreshes the list", 404);

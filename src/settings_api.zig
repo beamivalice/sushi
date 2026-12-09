@@ -787,8 +787,9 @@ fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, overr
     row.fit.template_preserves_thinking = chat.templateTakesPreserveThinking(&chat_config);
 }
 
-/// An entry's row from what the registry holds; the caller holds its lock.
-fn heldRow(e: *model_registry_mod.LoadedModel) ModelRow {
+/// An entry's row from what the registry holds; the caller holds its lock. `fit.arch` is copied into `allocator`: the
+/// row outlives the lock, and the config the slice points into is freed when the entry is retired or reloaded.
+fn heldRow(allocator: std.mem.Allocator, e: *model_registry_mod.LoadedModel) !ModelRow {
     var row: ModelRow = .{ .id = e.id, .path = e.path, .state = stateName(e.state), .bytes = e.bytes_on_disk, .index_complete = e.streaming_index_complete, .from_hf_cache = e.from_hf_cache };
     row.fit.arch = e.archHint();
     if (e.state == .ready and e.config != null) {
@@ -805,17 +806,30 @@ fn heldRow(e: *model_registry_mod.LoadedModel) ModelRow {
         const snap = e.disk_stats.snapshot();
         if (snap.namespace != 0) row.tier = .{ .cap_bytes = snap.budget, .used_bytes = snap.used };
     }
+    row.fit.arch = try allocator.dupe(u8, row.fit.arch);
     return row;
+}
+
+/// Frees the arch copies of rows from `collectRows` (the slice itself is the caller's to free).
+fn freeRowArches(allocator: std.mem.Allocator, rows: []ModelRow) void {
+    for (rows) |row| allocator.free(row.fit.arch);
 }
 
 fn collectRows(allocator: std.mem.Allocator, registry: *model_registry_mod.ModelRegistry, file: *const model_settings.Settings) ![]ModelRow {
     var rows = std.ArrayList(ModelRow).empty;
-    errdefer rows.deinit(allocator);
+    errdefer {
+        freeRowArches(allocator, rows.items);
+        rows.deinit(allocator);
+    }
     {
         registry.mutex.lockUncancelable(registry.io);
         defer registry.mutex.unlock(registry.io);
         var it = registry.entries.valueIterator();
-        while (it.next()) |p| try rows.append(allocator, heldRow(p.*));
+        while (it.next()) |p| {
+            const row = try heldRow(allocator, p.*);
+            errdefer allocator.free(row.fit.arch);
+            try rows.append(allocator, row);
+        }
     }
     for (rows.items) |*row| readPackFacts(registry.io, allocator, row, file.lookup(row.path));
     std.mem.sort(ModelRow, rows.items, {}, struct {
@@ -836,7 +850,10 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
     var file = model_settings.load(allocator, stream.io, path);
     defer file.deinit();
     const rows = try collectRows(allocator, registry, &file);
-    defer allocator.free(rows);
+    defer {
+        freeRowArches(allocator, rows);
+        allocator.free(rows);
+    }
     const default_dir = if (io_util.homeDir()) |home|
         try std.fmt.allocPrint(allocator, "{s}/.sushi/models", .{home})
     else
@@ -957,14 +974,19 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
         const current = current_file.lookup(entry.path);
         const post_edit = withCoolerEdits(current, plan.model_edits);
         const cooler_edited = editsCooler(plan.model_edits);
-        sch.registry.mutex.lockUncancelable(sch.io);
-        model_loaded = entry.state == .ready;
-        var row = heldRow(entry);
-        // A loaded model's Fit is the Cooler state it loaded with; the file (and the save) may since have turned it on.
-        if (plan.model_edits.len > 0) if (entry.config) |c| if (model_loaded) {
-            promoteLoadedLoopFit(&row.fit, c, current, plan.model_edits);
+        // `heldRow` copies the arch out of the entry's config, which a retire or reload frees: it runs under the lock,
+        // and the lock is scoped here so an allocation failure cannot leave it held.
+        var row = blk: {
+            sch.registry.mutex.lockUncancelable(sch.io);
+            defer sch.registry.mutex.unlock(sch.io);
+            model_loaded = entry.state == .ready;
+            var row = try heldRow(arena, entry);
+            // A loaded model's Fit is the Cooler state it loaded with; the file (and the save) may since have turned it on.
+            if (plan.model_edits.len > 0) if (entry.config) |c| if (model_loaded) {
+                promoteLoadedLoopFit(&row.fit, c, current, plan.model_edits);
+            };
+            break :blk row;
         };
-        sch.registry.mutex.unlock(sch.io);
         if (plan.model_edits.len > 0) {
             const held = row;
             readPackFacts(stream.io, allocator, &row, post_edit);

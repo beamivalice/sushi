@@ -901,7 +901,7 @@ pub fn handleConnection(
         .length => |n| n == 0,
         .chunked => false,
     };
-    const is_admin = if (route) |r| r.admin else false;
+    const is_admin = if (route) |r| r.isAdmin(method) else false;
     if (!http_conn.requestAuthorized(
         server_state.g_api_key,
         server_state.g_admin_key,

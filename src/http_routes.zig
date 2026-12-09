@@ -58,6 +58,8 @@ pub const Spec = struct {
     allow: []const u8,
     auth_exempt_get: bool = false,
     admin: bool = false,
+    /// The route is admin-gated for `DELETE` only: its reads stay open to inference clients.
+    admin_delete: bool = false,
     cross_origin: CrossOriginGuard = .none,
     text_gen_post: bool = false,
     text_gen_get: bool = false,
@@ -80,6 +82,11 @@ pub const Spec = struct {
 
     pub fn isTokenizePost(self: Spec, method: []const u8) bool {
         return self.tokenize_post and std.mem.eql(u8, method, "POST");
+    }
+
+    /// True when `method` on this route needs admin credentials: the whole route, or its `DELETE` alone.
+    pub fn isAdmin(self: Spec, method: []const u8) bool {
+        return self.admin or (self.admin_delete and std.mem.eql(u8, method, "DELETE"));
     }
 
     /// True for routes that must not advertise wildcard CORS (`Access-Control-Allow-Origin: *`):
@@ -144,7 +151,7 @@ pub const table = [_]Spec{
     .{ .id = .update, .pattern = "/v1/update", .allow = "POST", .admin = true },
 
     // Prefix routes (`/v1/responses/{id}`, `/v1/models/{id}`, `/v1beta/models/{model}:{action}`, `/api/board/workers/{id}/log`).
-    .{ .id = .responses_item, .pattern = "/v1/responses/", .match = .prefix, .allow = "GET, HEAD, DELETE", .cross_origin = .always },
+    .{ .id = .responses_item, .pattern = "/v1/responses/", .match = .prefix, .allow = "GET, HEAD, DELETE", .admin_delete = true, .cross_origin = .always },
     .{ .id = .models_item, .pattern = "/v1/models/", .match = .prefix, .allow = "GET, HEAD" },
     .{ .id = .gemini_models, .pattern = "/v1beta/models/", .match = .prefix, .allow = "POST", .text_gen_post = true },
     .{ .id = .board_worker_log, .pattern = "/api/board/workers/", .match = .prefix, .allow = "GET, HEAD", .admin = true, .cross_origin = .always },
@@ -228,6 +235,11 @@ pub fn boardRemoteRefused(peer_is_loopback: bool, has_key: bool) bool {
 /// True for administrative, state-mutating, or network-reaching routes gated by `--admin-key`.
 pub fn isAdminRoute(path: []const u8) bool {
     return if (find(path)) |r| r.admin else false;
+}
+
+/// True when `method` on `path` is admin-gated: an admin route, or a `DELETE`-only route's `DELETE`.
+pub fn isAdminRequest(method: []const u8, path: []const u8) bool {
+    return if (find(path)) |r| r.isAdmin(method) else false;
 }
 
 // ── Tests (MLX-free, host tier) ──
@@ -380,6 +392,23 @@ test "http_routes: /api/board/workers/<id>/log prefix route matches worker log a
     try testing.expect(find("/api/board/workers//log") == null);
     try testing.expect(find("/api/board/workers/w1/extra/log") == null);
     try testing.expect(find("/api/board/workers/w1/other") == null);
+}
+
+test "http_routes: DELETE of a stored Responses item is admin-gated while its reads stay open" {
+    try testing.expect(isAdminRequest("DELETE", "/v1/responses/resp_1"));
+    try testing.expect(!isAdminRequest("GET", "/v1/responses/resp_1"));
+    try testing.expect(!isAdminRequest("HEAD", "/v1/responses/resp_1"));
+    try testing.expect(!isAdminRequest("POST", "/v1/responses/compact"));
+    try testing.expect(!isAdminRequest("GET", "/v1/responses"));
+    try testing.expect(!isAdminRequest("POST", "/v1/responses"));
+    try testing.expect(find("/v1/responses/resp_1").?.isAdmin("DELETE"));
+    try testing.expect(!find("/v1/responses/resp_1").?.isAdmin("GET"));
+    // An admin route is gated whatever the method; an unknown path is gated for none.
+    try testing.expect(isAdminRequest("GET", "/v1/settings"));
+    try testing.expect(isAdminRequest("POST", "/v1/downloads"));
+    try testing.expect(!isAdminRequest("DELETE", "/nope"));
+    // `isAdminRoute` stays the path-only answer: the item's reads are open to inference clients.
+    try testing.expect(!isAdminRoute("/v1/responses/resp_1"));
 }
 
 test "http_routes: isAdminRoute separates admin/mutating/download/board routes from inference and read-only routes" {
