@@ -347,13 +347,9 @@ pub fn affineSplitKPartialsBytes(rows: u64, out_w: u64, in_w: u64, group: u64, x
     split_simd = @max(split_simd, 1);
 
     var split_nax: u64 = 1;
-    if (in_w >= 64 and in_w % 64 == 0) {
-        const bm: u64 = if (rows <= 32) 32 else 64;
-        const n_tiles_nax = (out_w +| 63) / 64;
-        const m_tiles_nax = (rows +| bm - 1) / bm;
-        const tiles_nax = n_tiles_nax *| m_tiles_nax;
-        const occ_cap: u64 = if (rows <= 64) 256 else 64;
-        if (tiles_nax > 0 and tiles_nax < occ_cap and !(in_w < 512 and tiles_nax >= 64)) {
+    if (rows <= 64 and in_w >= 64 and in_w % 64 == 0) {
+        const tiles_nax = (out_w +| 63) / 64;
+        if (tiles_nax > 0 and tiles_nax < 256 and !(in_w < 512 and tiles_nax >= 64)) {
             var s = @min(@as(u64, 16), @max(@as(u64, 1), (320 +| tiles_nax - 1) / tiles_nax));
             if (s == 3 and tiles_nax < 128) s = 4;
             if (tiles_nax *| s == 160) s = @min(@as(u64, 16), s *| 2);
@@ -369,18 +365,35 @@ pub fn affineSplitKPartialsBytes(rows: u64, out_w: u64, in_w: u64, group: u64, x
 }
 
 /// Host-tier mirror of `tensor/matmul.splitKNaxPartialsBytesMost`: worst-case FP32 split-K NAX
-/// partials for dense `[rows, in_w] @ [in_w, out_w]` on Class.d in the `M = 4..64` regime (`M <= 3` uses `gemvWide`).
+/// partials for dense `[rows, in_w] @ [in_w, out_w]` on Class.d, covering both the `M = 4..64`
+/// small-M regime and the general high-`K` `steelPath` branch for any `M >= 4`.
 pub fn denseSplitKNaxPartialsBytes(rows: u64, out_w: u64, in_w: u64) u64 {
-    if (rows < 4 or rows > 64 or out_w == 0 or in_w < 1024) return 0;
-    const tiles_n = (out_w +| 63) / 64;
-    if (tiles_n >= 256) return 0;
-    var want: u64 = if (tiles_n <= 16) 16 else if (tiles_n <= 48) 8 else 4;
-    if (tiles_n *| want == 160) want *|= 2;
-    const parts = @min(want, @max(@as(u64, 2), in_w / 256));
-    const raw_part = (in_w +| parts - 1) / parts;
-    const part_size = @max(@as(u64, 256), (raw_part +| 31) / 32 *| 32);
+    if (rows < 4 or out_w == 0 or in_w == 0) return 0;
+    const big = @max(rows, out_w);
+    const high_k = in_w >= 3 *| big or (big <= 1024 and in_w > 2 *| big);
+    const small_m = rows <= 64 and in_w >= 1024 and (out_w +| 63) / 64 < 256;
+    if (!high_k and !small_m) return 0;
+    if (rows <= 64 and in_w >= 1024) {
+        const tiles_n = (out_w +| 63) / 64;
+        var want: u64 = if (tiles_n <= 16) 16 else if (tiles_n <= 48) 8 else if (tiles_n < 256) 4 else 2;
+        if (tiles_n *| want == 160) want *|= 2;
+        const parts = @min(want, @max(@as(u64, 2), in_w / 256));
+        const raw_part = (in_w +| parts - 1) / parts;
+        const part_size = @max(@as(u64, 256), (raw_part +| 31) / 32 *| 32);
+        const parts_n = (in_w +| part_size - 1) / part_size;
+        return @max(parts_n, @max(@as(u64, 3), want)) *| rows *| out_w *| 4;
+    }
+    var part_size: u64 = if (rows <= 2048 and out_w <= 2048) 2048 else 4096;
+    if (in_w <= 1024) {
+        part_size = in_w / 2;
+    } else if (in_w <= 2048) {
+        part_size = 1024;
+    } else if (in_w <= 4096) {
+        part_size = 2048;
+    }
+    if (part_size == 0) return 0;
     const parts_n = (in_w +| part_size - 1) / part_size;
-    return @max(parts_n, @max(@as(u64, 3), want)) *| rows *| out_w *| 4;
+    return @max(parts_n, @as(u64, 3)) *| rows *| out_w *| 4;
 }
 
 fn affineLinearBytes(v: step5_config.VisionConfig, rows: u64, in_w: u64, out_w: u64) u64 {
@@ -628,11 +641,13 @@ test "step5 bill: visionEncodeArenaFloor and chunkTransientFloor price the D97 e
     try testing.expect(floor_bf16 < 3_500 * MiB);
     try testing.expectEqual(@as(?u64, floor_bf16), chunkTransientFloor(&config));
 
-    // Affine q8 vision quant adds split-K partials without divide-by-zero; zero patches / zero group stay safe.
+    // At 52x52 (`n_seq = 2704`), BF16 `c_proj` (`8960 -> 1536`) triggers high-K Split-K NAX (`8960 >= 3 * 2704`)
+    // whereas affine q8 runs single-pass `qmm` (`floor_q8 <= floor_bf16`); at small grids (`n = 16`), q8 splits too.
     var q8_cfg = config;
     q8_cfg.step5.?.vision_config.?.quant = .{ .bits = 8, .group = 64 };
     const floor_q8 = visionEncodeArenaFloor(&q8_cfg);
-    try testing.expect(floor_q8 >= floor_bf16);
+    try testing.expect(floor_q8 >= 2_400 * MiB and floor_q8 <= floor_bf16);
+    try testing.expect(encodeArenaBytes(&c, q8_cfg.step5.?.vision_config.?, 16) > 0);
     try testing.expectEqual(@as(u64, 0), encodeArenaBytes(&c, c.vision_config.?, 0));
     var v_zero_g = c.vision_config.?;
     v_zero_g.quant = .{ .bits = 8, .group = 0 };

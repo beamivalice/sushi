@@ -581,8 +581,9 @@ const feedback_block_descriptor: BlockDescriptor = .{
 };
 
 /// Zero-heap error-only commit feedback block used on untimed Metal 4 commits.
-/// Happy path does a single `fb.error` check and returns without locking or allocating;
-/// any GPU fault latches into `M4State.err_flag` so `Committed.failed()` / `Committed.wait()` catches it.
+/// Happy path checks `fb.error` and records `(ev_val << 1) | had_error` in `M4State.fb_ring` without locking
+/// or allocating, so `Committed.failed()` / `Committed.wait()` catches GPU faults without racing `done_event`,
+/// misattributing out-of-order completions, or poisoning unrelated passes.
 const ErrorFeedbackBlock = extern struct {
     isa: *const anyopaque,
     flags: c_int,
@@ -590,12 +591,14 @@ const ErrorFeedbackBlock = extern struct {
     invoke: *const fn (*const ErrorFeedbackBlock, id) callconv(.c) void,
     descriptor: *const BlockDescriptor,
     state: *M4State,
+    ev_val: u64,
 };
 
 fn errorBlockCopy(dst_raw: *anyopaque, src_raw: *const anyopaque) callconv(.c) void {
     const dst: *ErrorFeedbackBlock = @ptrCast(@alignCast(dst_raw));
     const src: *const ErrorFeedbackBlock = @ptrCast(@alignCast(src_raw));
     dst.state = src.state;
+    dst.ev_val = src.ev_val;
     _ = src.state.in_flight_fb.fetchAdd(1, .monotonic);
 }
 
@@ -605,17 +608,23 @@ fn errorBlockDispose(src_raw: *const anyopaque) callconv(.c) void {
 }
 
 fn errorBlockInvoke(blk: *const ErrorFeedbackBlock, fb: id) callconv(.c) void {
-    const f = fb orelse return;
-    if (!verifyCommitFeedbackAbi(f)) return;
-    const err_obj = send(id, f, "error", .{}) orelse return;
-    const pool = objc_autoreleasePoolPush();
-    defer objc_autoreleasePoolPop(pool);
-    if (verifyObjcMethod(err_obj, sel("localizedDescription"), "@@:", false)) {
-        const desc = nsStringText(send(id, err_obj, "localizedDescription", .{}));
-        blk.state.recordErrorSlice(if (desc.len > 0) desc else "the Metal 4 command buffer failed");
-    } else {
-        blk.state.recordErrorSlice("the Metal 4 command buffer failed");
+    var had_error = false;
+    if (fb) |f| {
+        if (verifyCommitFeedbackAbi(f)) {
+            if (send(id, f, "error", .{})) |err_obj| {
+                had_error = true;
+                const pool = objc_autoreleasePoolPush();
+                defer objc_autoreleasePoolPop(pool);
+                if (verifyObjcMethod(err_obj, sel("localizedDescription"), "@@:", false)) {
+                    const desc = nsStringText(send(id, err_obj, "localizedDescription", .{}));
+                    blk.state.recordErrorSlice(if (desc.len > 0) desc else "the Metal 4 command buffer failed");
+                } else {
+                    blk.state.recordErrorSlice("the Metal 4 command buffer failed");
+                }
+            }
+        }
     }
+    blk.state.noteFeedbackDone(blk.ev_val, had_error);
 }
 
 const error_block_descriptor: BlockDescriptor = .{
@@ -647,6 +656,8 @@ const M4Slot = struct {
     serial_dispatched: bool = false,
     ev_val: u64 = 0,
     timed_out: bool = false,
+    has_err_fb: bool = false,
+    failed_latched: bool = false,
     fb: ?*FeedbackBox = null,
     state: *M4State,
     next_free: ?*M4Slot = null,
@@ -758,14 +769,19 @@ const M4State = struct {
     commit_mu: std.c.pthread_mutex_t = .{},
     touch_mu: std.c.pthread_mutex_t = .{},
     err_mu: std.c.pthread_mutex_t = .{},
+    fb_mu: std.c.pthread_mutex_t = .{},
+    fb_cond: std.c.pthread_cond_t = .{},
     ev_val: u64 = 0,
+    /// Per-commit completion + error ring indexed by `ev_val & fb_ring_mask`, storing
+    /// `(ev_val << 1) | @intFromBool(had_error)` (0 = unseen). Zero heap alloc, out-of-order safe,
+    /// and immune to overflow or out-of-order `Committed.release()` clobbering.
+    fb_ring: [fb_ring_len]std.atomic.Value(u64) = @splat(.init(0)),
+    fb_waiters: std.atomic.Value(u32) = .init(0),
     /// Earliest timed-out `ev_val` on this FIFO queue (0 when healthy) so commits behind a wedged CB
     /// fail fast instead of stacking `(N + 1) * m4_wait_timeout_ms`.
     stalled_val: std.atomic.Value(u64) = .init(0),
-    /// In-flight error-only feedback blocks holding a pointer to this `M4State` (drained in `deinit`).
+    /// In-flight feedback blocks holding a pointer to this `M4State` (drained in `deinit`).
     in_flight_fb: std.atomic.Value(u32) = .init(0),
-    /// Latched asynchronous GPU error reported by `MTL4CommitFeedback` on this queue.
-    err_flag: std.atomic.Value(bool) = .init(false),
     err_len: usize = 0,
     err_buf: [512]u8 = undefined,
     touch_alloc: id,
@@ -773,6 +789,9 @@ const M4State = struct {
     touch_ev_val: u64 = 0,
     free_slots: ?*M4Slot = null,
     all_slots: std.ArrayList(*M4Slot) = .empty,
+
+    const fb_ring_len: usize = 1024;
+    const fb_ring_mask: usize = fb_ring_len - 1;
 
     fn noteStalled(self: *M4State, ev_val: u64) void {
         if (ev_val == 0) return;
@@ -792,23 +811,78 @@ const M4State = struct {
         return true;
     }
 
+    fn noteFeedbackDone(self: *M4State, ev_val: u64, had_error: bool) void {
+        if (ev_val == 0) return;
+        const entry: u64 = (ev_val << 1) | @as(u64, @intFromBool(had_error));
+        const slot_atom = &self.fb_ring[@intCast(ev_val & fb_ring_mask)];
+        var cur = slot_atom.load(.monotonic);
+        while ((cur >> 1) < ev_val) {
+            cur = slot_atom.cmpxchgWeak(cur, entry, .seq_cst, .monotonic) orelse break;
+        }
+        if (self.fb_waiters.load(.seq_cst) != 0) {
+            _ = std.c.pthread_mutex_lock(&self.fb_mu);
+            _ = std.c.pthread_cond_broadcast(&self.fb_cond);
+            _ = std.c.pthread_mutex_unlock(&self.fb_mu);
+        }
+    }
+
+    fn waitFeedback(self: *M4State, target_ev: u64, timeout_ns: u64) u64 {
+        if (target_ev == 0) return 0;
+        const slot_atom = &self.fb_ring[@intCast(target_ev & fb_ring_mask)];
+        var cur = slot_atom.load(.acquire);
+        if ((cur >> 1) >= target_ev) return cur;
+        var spins: usize = 0;
+        while (spins < 128) : (spins += 1) {
+            cur = slot_atom.load(.acquire);
+            if ((cur >> 1) >= target_ev) return cur;
+            std.atomic.spinLoopHint();
+        }
+        _ = self.fb_waiters.fetchAdd(1, .seq_cst);
+        defer _ = self.fb_waiters.fetchSub(1, .seq_cst);
+        // Dekker SC check: `.seq_cst` load strictly after `fb_waiters.fetchAdd(1, .seq_cst)` pairs
+        // with `noteFeedbackDone`'s `.seq_cst` CAS + `fb_waiters.load(.seq_cst)`.
+        cur = slot_atom.load(.seq_cst);
+        if ((cur >> 1) >= target_ev) return cur;
+        _ = std.c.pthread_mutex_lock(&self.fb_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.fb_mu);
+        cur = slot_atom.load(.seq_cst);
+        if ((cur >> 1) >= target_ev) return cur;
+        var ts: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(.REALTIME, &ts);
+        const add_sec: isize = @intCast(timeout_ns / std.time.ns_per_s);
+        const add_ns: isize = @intCast(timeout_ns % std.time.ns_per_s);
+        ts.sec += add_sec;
+        ts.nsec += add_ns;
+        if (ts.nsec >= std.time.ns_per_s) {
+            ts.sec += 1;
+            ts.nsec -= std.time.ns_per_s;
+        }
+        while ((cur >> 1) < target_ev) {
+            if (std.c.pthread_cond_timedwait(&self.fb_cond, &self.fb_mu, &ts) != .SUCCESS) break;
+            cur = slot_atom.load(.seq_cst);
+        }
+        return slot_atom.load(.seq_cst);
+    }
+
     fn recordErrorSlice(self: *M4State, msg: []const u8) void {
         _ = std.c.pthread_mutex_lock(&self.err_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.err_mu);
         const n = @min(msg.len, self.err_buf.len);
         @memcpy(self.err_buf[0..n], msg[0..n]);
         self.err_len = n;
-        self.err_flag.store(true, .release);
-        _ = std.c.pthread_mutex_unlock(&self.err_mu);
     }
 
-    fn takeAsyncError(self: *M4State) bool {
-        if (!self.err_flag.load(.acquire)) return false;
+    fn noteLastError(self: *M4State) void {
         _ = std.c.pthread_mutex_lock(&self.err_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.err_mu);
-        if (!self.err_flag.swap(false, .acq_rel)) return false;
         const msg = if (self.err_len > 0) self.err_buf[0..self.err_len] else "the Metal 4 command buffer failed";
         noteError(null, msg);
-        return true;
+    }
+
+    fn feedbackHadError(self: *M4State, ev_val: u64) bool {
+        if (ev_val == 0) return false;
+        const entry = self.fb_ring[@intCast(ev_val & fb_ring_mask)].load(.acquire);
+        return (entry >> 1) == ev_val and (entry & 1) != 0;
     }
 
     /// Adds an internal Metal 4 parameter staging buffer to `sets[0]` (the permanent pool residency set,
@@ -895,6 +969,8 @@ const M4State = struct {
         slot.serial_dispatched = false;
         slot.ev_val = 0;
         slot.timed_out = false;
+        slot.has_err_fb = false;
+        slot.failed_latched = false;
         slot.fb = null;
         slot.ext_bufs.clearRetainingCapacity();
         return slot;
@@ -936,6 +1012,8 @@ const M4State = struct {
         send(void, self.touch_alloc, "release", .{});
         self.done_event.release();
         send(void, self.queue, "release", .{});
+        _ = std.c.pthread_cond_destroy(&self.fb_cond);
+        _ = std.c.pthread_mutex_destroy(&self.fb_mu);
         std.heap.c_allocator.destroy(self);
     }
 };
@@ -1958,6 +2036,9 @@ pub const Pass = struct {
             for (slot.wait_events[0..slot.wait_event_n]) |we| {
                 send(void, m4.queue, "waitForEvent:value:", .{ we.ev.raw, we.val });
             }
+            m4.ev_val += 1;
+            const ev_val = m4.ev_val;
+            slot.ev_val = ev_val;
             var raw_cb: id = slot.cmd;
             // CRITICAL: Always commit each CB individually (count=1) to preserve host-GPU overlap,
             // and never reuse an MTL4CommitOptions across commits (macOS 27.2 drops feedback on commit #2+).
@@ -1984,17 +2065,17 @@ pub const Pass = struct {
                     .invoke = &errorBlockInvoke,
                     .descriptor = &error_block_descriptor,
                     .state = m4,
+                    .ev_val = ev_val,
                 };
                 send(void, co, "addFeedbackHandler:", .{@as(id, @ptrCast(&blk))});
+                slot.has_err_fb = true;
                 send(void, m4.queue, "commit:count:options:", .{ @as(*const id, &raw_cb), @as(usize, 1), co });
                 send(void, co, "release", .{});
             } else {
                 send(void, m4.queue, "commit:count:", .{ @as(*const id, &raw_cb), @as(usize, 1) });
             }
             if (sig) |s| send(void, m4.queue, "signalEvent:value:", .{ s.ev.raw, s.val });
-            m4.ev_val += 1;
-            slot.ev_val = m4.ev_val;
-            send(void, m4.queue, "signalEvent:value:", .{ m4.done_event.raw, slot.ev_val });
+            send(void, m4.queue, "signalEvent:value:", .{ m4.done_event.raw, ev_val });
             _ = std.c.pthread_mutex_unlock(&m4.commit_mu);
 
             objc_autoreleasePoolPop(p.pool);
@@ -2015,9 +2096,10 @@ pub const Committed = struct {
     m4: ?*M4Slot = null,
 
     /// Whether this committed pass can report hardware GPU start/end timestamps (`gpuSpan`).
-    /// Always true on Metal 3; true on Metal 4 only when committed with `want_timing = true`.
+    /// Always true on Metal 3; true on Metal 4 only when committed with `want_timing = true`
+    /// and the command buffer did not time out.
     pub fn hasTiming(c: Committed) bool {
-        if (c.m4) |slot| return slot.fb != null;
+        if (c.m4) |slot| return slot.fb != null and !slot.timed_out;
         return true;
     }
 
@@ -2032,20 +2114,44 @@ pub const Committed = struct {
     }
 
     /// Whether the command buffer failed; Metal's text is then in `lastError`.
+    /// Idempotent and non-destructive across repeated calls on the same `Committed`.
     pub fn failed(c: Committed) bool {
         if (c.m4) |slot| {
+            if (slot.failed_latched) {
+                if (slot.timed_out) {
+                    noteError(null, "the Metal 4 command buffer timed out");
+                } else if (slot.fb) |box| {
+                    noteError(null, box.errSlice());
+                } else {
+                    slot.state.noteLastError();
+                }
+                return true;
+            }
             if (slot.timed_out) {
+                slot.failed_latched = true;
                 noteError(null, "the Metal 4 command buffer timed out");
                 return true;
             }
             if (slot.fb) |box| {
                 _ = box.waitReady(100 * std.time.ns_per_ms);
                 if (box.ready.load(.acquire) and box.had_error) {
+                    slot.failed_latched = true;
                     noteError(null, box.errSlice());
                     return true;
                 }
+                return false;
             }
-            if (slot.state.takeAsyncError()) return true;
+            if (slot.has_err_fb) {
+                const entry = if (slot.state.done_event.signaledValue() >= slot.ev_val)
+                    slot.state.waitFeedback(slot.ev_val, 100 * std.time.ns_per_ms)
+                else
+                    slot.state.fb_ring[@intCast(slot.ev_val & M4State.fb_ring_mask)].load(.acquire);
+                if ((entry >> 1) == slot.ev_val and (entry & 1) != 0) {
+                    slot.failed_latched = true;
+                    slot.state.noteLastError();
+                    return true;
+                }
+            }
             return false;
         }
         const errored = 5;
@@ -2592,11 +2698,95 @@ test "Metal backend honors SUSHI_METAL4, runs multi-commit timing feedback witho
         try t.expect(!isolated.isStalled(99));
         try t.expectEqual(@as(u64, 0), isolated.stalled_val.load(.acquire));
 
-        try t.expect(!isolated.takeAsyncError());
+        // Per-commit `fb_ring` isolation, ring wraparound, and >32 concurrent fault records.
+        try t.expect(!isolated.feedbackHadError(1));
         isolated.recordErrorSlice("simulated MTL4 page fault");
-        try t.expect(isolated.takeAsyncError());
-        try t.expectEqualStrings("simulated MTL4 page fault", lastError());
-        try t.expect(!isolated.takeAsyncError());
+        isolated.noteFeedbackDone(2, true);
+        isolated.noteFeedbackDone(4, true);
+        // Recording an error on ev_val=2 must NOT poison ev_val=1 or ev_val=3.
+        try t.expect(!isolated.feedbackHadError(1));
+        try t.expect(isolated.feedbackHadError(2));
+        try t.expect(!isolated.feedbackHadError(3));
+        try t.expect(isolated.feedbackHadError(4));
+        try t.expect(!isolated.feedbackHadError(5));
+        // Ring wraparound: a later healthy commit at `ev_val = 2 + fb_ring_len` overwrites slot 2 cleanly.
+        const wrapped_ev = 2 + M4State.fb_ring_len;
+        isolated.noteFeedbackDone(wrapped_ev, false);
+        try t.expect(!isolated.feedbackHadError(wrapped_ev));
+
+        // >32 concurrent fault records (64 interleaved faulty/healthy commits): zero overflow, exact attribution.
+        for (100..164) |ev| {
+            const is_err = (ev % 2) == 0;
+            isolated.noteFeedbackDone(ev, is_err);
+        }
+        for (100..164) |ev| {
+            try t.expectEqual((ev % 2) == 0, isolated.feedbackHadError(ev));
+        }
+
+        // Verify idempotent failed_latched, F5 hasTiming() == false on timed-out profiled slots,
+        // and out-of-order `c2.release()` never clobbering `c1.failed()`.
+        var fake_box: FeedbackBox = .{ .state = isolated };
+        var fake_slot: M4Slot = .{
+            .allocator = null,
+            .cmd = null,
+            .arg_table = null,
+            .param_buf = null,
+            .param_ptr = undefined,
+            .param_addr = 0,
+            .param_cap = 0,
+            .ev_val = 7,
+            .timed_out = false,
+            .has_err_fb = false,
+            .fb = &fake_box,
+            .state = isolated,
+        };
+        const fake_cmd: Committed = .{ .cmd = null, .m4 = &fake_slot };
+        try t.expect(fake_cmd.hasTiming());
+        fake_slot.timed_out = true;
+        try t.expect(!fake_cmd.hasTiming());
+        try t.expect(fake_cmd.failed());
+        try t.expect(fake_cmd.failed()); // non-destructive / idempotent
+        fake_slot.fb = null;
+        fake_slot.timed_out = false;
+        fake_slot.failed_latched = false;
+        fake_slot.has_err_fb = true;
+        fake_slot.ev_val = 9;
+        isolated.done_event.setSignaledValue(10);
+        isolated.recordErrorSlice("discardOpenPass error survives to waitUpto");
+        isolated.noteFeedbackDone(9, true);
+        isolated.noteFeedbackDone(10, false);
+        // Simulate releasing a newer commit `c2` (ev=10) before checking `c1` (ev=9): `c1`'s error stays intact.
+        const c2_slot = isolated.acquireSlot();
+        send(void, c2_slot.cmd, "endCommandBuffer", .{});
+        c2_slot.ev_val = 10;
+        c2_slot.has_err_fb = true;
+        const c2_cmd: Committed = .{ .cmd = c2_slot.cmd, .m4 = c2_slot };
+        c2_cmd.release();
+        try t.expect(fake_cmd.failed()); // simulates discardOpenPass check
+        try t.expect(fake_cmd.failed()); // simulates subsequent waitUpto check
+        try t.expectEqualStrings("discardOpenPass error survives to waitUpto", lastError());
+
+        // Out-of-order feedback completion: ev=13 completes healthy BEFORE ev=12 completes with fault.
+        // `waitFeedback(12)` MUST still wait for ev=12 (never bypassed by ev=13) and observe ev=12's fault.
+        isolated.noteFeedbackDone(13, false);
+        const Waker = struct {
+            st: *M4State,
+            fn run(self: @This()) void {
+                var req: std.c.timespec = .{ .sec = 0, .nsec = 200 * std.time.ns_per_us };
+                _ = std.c.nanosleep(&req, null);
+                self.st.recordErrorSlice("out-of-order async feedback fault");
+                self.st.noteFeedbackDone(12, true);
+            }
+        };
+        const w_thr = try std.Thread.spawn(.{}, Waker.run, .{Waker{ .st = isolated }});
+        const entry12 = isolated.waitFeedback(12, 2 * std.time.ns_per_s);
+        w_thr.join();
+        try t.expectEqual(@as(u64, (12 << 1) | 1), entry12);
+        fake_slot.failed_latched = false;
+        fake_slot.ev_val = 12;
+        isolated.done_event.setSignaledValue(13);
+        try t.expect(fake_cmd.failed());
+        try t.expectEqualStrings("out-of-order async feedback fault", lastError());
     }
 
     // Exercise touchSync on the active backend (Metal 3 unretained blit or Metal 4 compute fillBuffer).

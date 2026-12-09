@@ -133,11 +133,13 @@ const Replay = struct {
         r.count += 1;
     }
 
-    /// A bf16 linear with its bias over `rows` rows (`affine`): the input as bf16, the product, it in f32, the bias in
-    /// f32, the sum.
+    /// A bf16 linear with its bias over `rows` rows (`affine`): the input as bf16, the product, any split-K NAX
+    /// partials held until handover, the product in f32, the bias in f32, the sum.
     fn affine(r: *Replay, rows: u64, in: u64, out: u64) void {
         r.make(2 * rows * in, 1);
         r.make(2 * rows * out, 1);
+        const parts = @import("../tensor/matmul.zig").splitKNaxPartialsBytesMost(@intCast(rows), @intCast(out), @intCast(in));
+        if (parts > 0) r.make(parts, 1);
         r.make(4 * rows * out, 1);
         r.make(4 * out, 1);
         r.make(4 * rows * out, 1);
@@ -744,6 +746,8 @@ fn naiveEncodeHeldBytesForTest(v: hy4_config.Vision, attn_rows: u64, grid_h: u64
         fn affine(r: *@This(), rows: u64, in: u64, out_w: u64) void {
             r.make(2 * rows * in, 1);
             r.make(2 * rows * out_w, 1);
+            const parts = @import("../tensor/matmul.zig").splitKNaxPartialsBytesMost(@intCast(rows), @intCast(out_w), @intCast(in));
+            if (parts > 0) r.make(parts, 1);
             r.make(4 * rows * out_w, 1);
             r.make(4 * out_w, 1);
             r.make(4 * rows * out_w, 1);
@@ -940,6 +944,32 @@ test "hy4 vision: encodeHeldBytes uses dm (not hardcoded 4*d) for merge=4" {
     var r_stale: Replay = .{ .quant = v_affine.quant };
     try r_stale.linear(256, 4 * 64, 64 * 4 * 4);
     try t.expect(r_dm.held() > r_stale.held());
+
+    // F4: BF16 `Replay.affine` / `Ref.affine` bill Class.d Split-K NAX partials on small-M merger shapes
+    // (`cells = 64, dm = 4608, out = 4096` allocates `4 * 64 * 4096 * 4 = 4 MiB` of FP32 partials).
+    const matmul = @import("../tensor/matmul.zig");
+    const expected_parts = matmul.splitKNaxPartialsBytesMost(64, 4096, 4608);
+    try t.expectEqual(@as(usize, 4 * 64 * 4096 * 4), expected_parts);
+    var r_bf16: Replay = .{ .quant = null };
+    r_bf16.affine(64, 4608, 4096);
+    var r_no_parts: Replay = .{ .quant = null };
+    r_no_parts.make(2 * 64 * 4608, 1);
+    r_no_parts.make(2 * 64 * 4096, 1);
+    r_no_parts.make(4 * 64 * 4096, 1);
+    r_no_parts.make(4 * 4096, 1);
+    r_no_parts.make(4 * 64 * 4096, 1);
+    try t.expect(r_bf16.held() >= r_no_parts.held() + expected_parts);
+    const v_bf16_large: hy4_config.Vision = .{
+        .hidden = 1152,
+        .inter = 4304,
+        .heads = 16,
+        .layers = 2,
+        .patch = 16,
+        .merge = 2,
+        .out_hidden = 4096,
+        .quant = null,
+    };
+    try t.expectEqual(try naiveEncodeHeldBytesForTest(v_bf16_large, 64, 16, 16), try encodeHeldBytes(v_bf16_large, 64, 16, 16));
 }
 
 test "hy4 vision: fillPositionsGrid SIMD matches scalar bit-for-bit across empty, sub-vector, exact, and odd widths" {

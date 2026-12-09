@@ -599,13 +599,20 @@ test "step5 plan: joinedRowsCap matches step5_sched.coolerRows and step5_plan.jo
     try testing.expectEqual(step5_bill.joinedRowsCap(&cfg), @as(u64, step5_plan.joinedRows(&cfg)));
     try testing.expect(step5_bill.joinedRowsCap(&cfg) > 1);
 
-    // 4. Host-tier `step5_bill.{affineSplitKPartialsBytes,denseSplitKNaxPartialsBytes}` match `tensor/{quantized,matmul}`.
+    // 4. Host-tier `step5_bill.{affineSplitKPartialsBytes,denseSplitKNaxPartialsBytes}` match `tensor/{quantized,matmul}`
+    //    across small-M (`M <= 64`), high-K `M > 64` Step-5 vision downsamplers, and narrow-N quantized shapes.
     const quantized = @import("../tensor/quantized.zig");
     const matmul = @import("../tensor/matmul.zig");
     for ([_][4]usize{
         .{ 2704, 1536, 1536, 64 },
         .{ 2704, 4608, 1536, 64 },
         .{ 2704, 6144, 1536, 128 },
+        .{ 676, 3072, 13824, 64 }, // Step-5 9d -> 2d high-K downsampler (m > 64)
+        .{ 169, 6144, 27648, 64 }, // Step-5 18d -> 4d high-K downsampler (m > 64)
+        .{ 256, 1024, 8192, 64 }, // m > 64, m/n <= 2048 high-K (Class.d part_size=2048)
+        .{ 256, 576, 7168, 64 }, // narrow-N DS4.1 wkv_a above m=64 (NAX split-K capped at m <= 64)
+        .{ 448, 576, 7168, 64 }, // narrow-N DS4.1 wkv_a at m=448
+        .{ 256, 512, 5120, 64 }, // narrow-N Qwen4 k/v_proj above m=64
         .{ 169, 4096, 1536, 64 },
         .{ 64, 4096, 1536, 64 },
         .{ 16, 256, 256, 64 },
@@ -619,6 +626,17 @@ test "step5 plan: joinedRowsCap matches step5_sched.coolerRows and step5_plan.jo
             step5_bill.denseSplitKNaxPartialsBytes(s[0], s[1], s[2]),
         );
     }
+    // Verify high-K `m > 64` Step-5 BF16 downsamplers are billed (not zeroed by the `m <= 64` small-M cap).
+    try testing.expectEqual(@as(u64, 4 * 676 * 3072 * 4), step5_bill.denseSplitKNaxPartialsBytes(676, 3072, 13824));
+    try testing.expectEqual(@as(u64, 7 * 169 * 6144 * 4), step5_bill.denseSplitKNaxPartialsBytes(169, 6144, 27648));
+    // Verify narrow-N quantized `splitOfNax` is capped at `m <= 64` (only SIMD split=2 remains at m=256/448,
+    // staying strictly below the probed `m=64` NAX peak rather than spiking 2x-2.5x above it).
+    const m64_wkv = quantized.partialsBytesMost(64, 576, 7168, 64, 2);
+    try testing.expectEqual(@as(usize, 16 * 64 * 576 * 4), m64_wkv);
+    try testing.expectEqual(@as(usize, 2 * 256 * 576 * 2), quantized.partialsBytesMost(256, 576, 7168, 64, 2));
+    try testing.expectEqual(@as(usize, 2 * 448 * 576 * 2), quantized.partialsBytesMost(448, 576, 7168, 64, 2));
+    try testing.expect(quantized.partialsBytesMost(256, 576, 7168, 64, 2) < m64_wkv);
+    try testing.expect(quantized.partialsBytesMost(448, 576, 7168, 64, 2) < m64_wkv);
 }
 
 test "step5 bill: prefillChunkCost honors chunkTransientFloor on release config when keeps_tower is set" {

@@ -411,7 +411,9 @@ template <typename T, int BM, int BN, int BK, int WM, int WN>
   const short sgp_sn =
       align_N ? SN : min(SN, short(max(0, (N - (y_col + tn)))));
 
-  const bool rows_in_bounds = y_row + tm + SM <= M;
+  // Threadgroup-uniform M-tail predicate so `threadgroup_barrier` protecting
+  // `Ws` never sits in warp-divergent control flow (MSL §6.9).
+  const bool rows_in_bounds = (y_row + BM <= M) && (tgp_bm == BM);
   const bool is_unaligned_bn = align_N ? false : (tgp_bn != BN);
 
   using AccumType = float;
@@ -453,6 +455,8 @@ template <typename T, int BM, int BN, int BK, int WM, int WN>
             volatile int compiler_barrier;
 
             if constexpr (kAlignedM.value) {
+              Atile.load(xn + kk1, K);
+            } else if (sgp_sm == SM) {
               Atile.load(xn + kk1, K);
             } else {
               Atile.load_safe(xn + kk1, K, short2(SK, sgp_sm));

@@ -1,12 +1,12 @@
-// Sushi Cooler NAX split-K GEMM kernels — instantiates MLX's MIT-licensed
-// steel_gemm_splitk_nax.h (Copyright (c) 2026 Apple Inc., see NOTICE) for
-// src/tensor/matmul.zig `splitKNaxTileFor`.
+// Sushi Cooler NAX split-K GEMM kernels — instantiates Sushi's uniform-barrier
+// adaptation of MLX's MIT-licensed steel_gemm_splitk_nax.h (Copyright (c) 2026
+// Apple Inc., see NOTICE) for src/tensor/matmul.zig `splitKNaxTileFor`.
 
 #include <metal_stdlib>
 
 #include "mlx/backend/metal/kernels/utils.h"
 #include "mlx/backend/metal/kernels/steel/gemm/gemm_nax.h"
-#include "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_splitk_nax.h"
+#include "steel_gemm_splitk_nax.h"
 
 // clang-format off
 #define instantiate_gemm_splitk(tname, trans_a, trans_b, iname, itype, oname, otype, bm, bn, bk, wm, wn) \
