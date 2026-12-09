@@ -2067,12 +2067,14 @@ pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0
         const mixes: ?kernels.StageMixes = if (ride) |rs| .{ .z = rs.z, .hc = c.hc_mult, .iters = c.hc_iters, .eps = try kernels.hcEps(sc, c.eps, c.hc_eps) } else null;
         var sp: ?kernels.HcSplit = null;
         const heads_g = try kernels.attnDsparkNax(sc, q, ds.keys, kv_blk, ly.sink, p0, scale, rope, c.rope_dim, ctx.qat_on, c.o_groups, mixes, &sp);
-        if (!tp.on()) if (ride) |rs| if (sp) |s| {
+        if (ride) |rs| if (sp) |s| {
             rs.out.* = .{ .pre = s.pre, .post = s.post, .comb = s.comb };
-            var exp: ExpandReq = .{ .e = .{ .x = rs.x, .post = s.post, .comb = s.comb } };
-            const y = try attnOutGrouped(sc, ctx, li, ly, heads_g, &exp);
-            rs.expanded.* = exp.done;
-            return y;
+            if (!tp.on()) {
+                var exp: ExpandReq = .{ .e = .{ .x = rs.x, .post = s.post, .comb = s.comb } };
+                const y = try attnOutGrouped(sc, ctx, li, ly, heads_g, &exp);
+                rs.expanded.* = exp.done;
+                return y;
+            }
         };
         return attnOutGrouped(sc, ctx, li, ly, heads_g, null);
     }
