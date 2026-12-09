@@ -237,10 +237,6 @@ pub const Config = struct {
         return default_ced_cp_stride;
     }
 
-    pub fn qkvOutRows(self: *const Config) u32 {
-        return self.heads * self.head_dim;
-    }
-
     /// Bytes ONE token adds to a request's state: the compressed KV rows of each KV source (FP4 with an E4M3 scale per
     /// 16) and the index keys of each owner (MXFP4), at their `ratio`-to-1 compression, stored as the round trips
     /// left them. A request's stores are made at its last row (`stateReservedBytes`), so they never grow.

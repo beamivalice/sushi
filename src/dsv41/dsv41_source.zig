@@ -77,11 +77,6 @@ pub fn keeps(key: []const u8, parts: Parts) bool {
     };
 }
 
-/// A vision-tower tensor (not a routing bias): what a tower test loads without the trunk.
-pub fn isTowerKey(key: []const u8) bool {
-    return roleOf(key) == .vision_tower;
-}
-
 /// Collects NUL-terminated layer prefixes that ship `.attn.compressor.wgate.weight` (pooling compressor).
 fn collectPooledPrefixes(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, pooled: *std.ArrayList(u8)) !usize {
     var matched_shards: usize = 0;
@@ -192,19 +187,6 @@ fn sliceForPlan(key: []const u8, shape: []const u64, p: slice_plan.SlicePlan) !?
     return .{ .axis = s.axis, .lo = s.lo, .hi = s.hi, .grains = s.grains };
 }
 
-/// Only the vision tower, aligner and span delimiters of the checkpoint at `dir_path`.
-pub fn loadTower(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !model_weights.Weights {
-    return weights_where.loadWhereWithTransient("dsv41", io, allocator, dir_path, {}, struct {
-        fn f(key: []const u8, _: void) bool {
-            return isTowerKey(key);
-        }
-    }.f, struct {
-        fn tr(entry: *const catalog_mod.TensorEntry, _: void) bool {
-            return requantizedShapeEntry(entry) != null;
-        }
-    }.tr);
-}
-
 /// The pack's routed trellis tensors against the `order` its config names, before any weight loads: each is stored
 /// under that order's name, has that order's grid for a `hidden` x `inter` expert, and lies in a shard that stamps it.
 pub const validateTileOrder = @import("../pack_index.zig").validateTileOrder;
@@ -279,7 +261,7 @@ pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *
             };
             if (mine == .stages and !want_stages) continue;
             if (mine == .vision and !want_vision) continue;
-            const si_idx: usize = @intFromEnum(mine);
+            const si_idx: usize = @backingInt(mine);
             var stored: u64 = entry.nbytes;
             if (tp_plan) |pl| if (try pl.sliceFor(key)) |sl| {
                 try slice_plan.validateGrain(key, entry.shapeSlice(), sl.axis, sl.grains);
@@ -336,16 +318,16 @@ pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *
         var sizes = try allocator.alloc(u64, trunk_slab_entries.items.len);
         defer allocator.free(sizes);
         for (trunk_slab_entries.items, 0..) |e, i| sizes[i] = e.nbytes;
-        totals[@intFromEnum(Section.trunk)] +|= model_weights.WeightArena.plannedMappedBytes(sizes);
+        totals[@backingInt(Section.trunk)] +|= model_weights.WeightArena.plannedMappedBytes(sizes);
     }
     for (0..3) |si_idx| {
         for (ragged[si_idx]) |b| totals[si_idx] +|= if (b > 0) expert_io.pageRoundUp(b) else 0;
         for (banks[si_idx]) |b| totals[si_idx] +|= if (b < floor) b else expert_io.pageRoundUp(b);
     }
     return .{
-        .trunk = totals[@intFromEnum(Section.trunk)],
-        .mtp = totals[@intFromEnum(Section.stages)],
-        .vision = totals[@intFromEnum(Section.vision)],
+        .trunk = totals[@backingInt(Section.trunk)],
+        .mtp = totals[@backingInt(Section.stages)],
+        .vision = totals[@backingInt(Section.vision)],
     };
 }
 
@@ -462,10 +444,10 @@ const testing = std.testing;
 
 test "dsv41 source: the resident filter keeps the trunk and drops experts, Engram rows, stages and the tower" {
     const keep = [_][]const u8{
-        "embed.weight",                     "head.weight",                  "norm.weight",
-        "layers.3.attn.wq_a.weight",        "layers.3.attn.wq_a.scale",     "layers.3.ffn.gate.weight",
-        "layers.3.ffn.gate.bias",           "layers.3.ffn.shared_experts.w1.weight", "layers.1.hc_attn_fn",
-        "layers.1.engram.wkv.weight",       "layers.1.engram.q_weight",     "layers.2.attn.compressor.wkv.weight",
+        "embed.weight",               "head.weight",                           "norm.weight",
+        "layers.3.attn.wq_a.weight",  "layers.3.attn.wq_a.scale",              "layers.3.ffn.gate.weight",
+        "layers.3.ffn.gate.bias",     "layers.3.ffn.shared_experts.w1.weight", "layers.1.hc_attn_fn",
+        "layers.1.engram.wkv.weight", "layers.1.engram.q_weight",              "layers.2.attn.compressor.wkv.weight",
     };
     for (keep) |k| try testing.expect(keeps(k, .{}));
     for ([_][]const u8{ "layers.3.attn.wq_a.trellis", "head.svh", "embed.scales", "mtp.0.mlp.switch_mlp.up_proj.g1.suh" }) |k|
@@ -473,8 +455,8 @@ test "dsv41 source: the resident filter keeps the trunk and drops experts, Engra
     try testing.expect(!keeps("model.layers.3.mlp.switch_mlp.gate_proj.g2.trellis", .{ .dspark = true }));
     const drop_keys = [_][]const u8{
         "layers.3.ffn.experts.0.w1.weight", "layers.3.ffn.experts.383.w2.scale", "layers.1.engram.embed.weight",
-        "layers.1.engram.embed.scale",      "mtp.0.attn.wq_a.weight",       "vision.blocks.0.attn.wo.weight",
-        "aligner.w1.weight",                "image_start",                  "layers.3.ffn.gate.bias_vl",
+        "layers.1.engram.embed.scale",      "mtp.0.attn.wq_a.weight",            "vision.blocks.0.attn.wo.weight",
+        "aligner.w1.weight",                "image_start",                       "layers.3.ffn.gate.bias_vl",
     };
     for (drop_keys) |k| try testing.expect(!keeps(k, .{}));
     for ([_][]const u8{ "vision.blocks.0.attn.wo.weight", "aligner.w1.weight", "image_start", "image_newline", "layers.3.ffn.gate.bias_vl" }) |k| {
@@ -488,8 +470,8 @@ test "dsv41 source: the resident filter keeps the trunk and drops experts, Engra
 
 test "dsv41 source: DSpark loads its stages and their experts when asked and never the vision bias" {
     const stage = [_][]const u8{
-        "mtp.0.attn.wq_a.weight",         "mtp.0.ffn.experts.127.w2.scale", "mtp.0.main_proj.weight",
-        "mtp.2.markov_head.head.weight",  "mtp.2.confidence_head.proj.weight", "mtp.1.hc_attn_fn",
+        "mtp.0.attn.wq_a.weight",        "mtp.0.ffn.experts.127.w2.scale",    "mtp.0.main_proj.weight",
+        "mtp.2.markov_head.head.weight", "mtp.2.confidence_head.proj.weight", "mtp.1.hc_attn_fn",
     };
     for (stage) |k| {
         try testing.expect(!keeps(k, .{}));
@@ -538,19 +520,17 @@ test "dsv41 source: the tower bytes are the vision section, the trunk bytes excl
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeShard(tmp.dir, "model-globals.safetensors", &.{
-        .{ "embed.weight", 1000 },        .{ "layers.3.ffn.gate.bias", 40 },    .{ "layers.3.ffn.gate.bias_vl", 40 },
-        .{ "vision.blocks.0.attn.wo.weight", 300 }, .{ "aligner.w1.weight", 500 }, .{ "image_start", 20 },
-        .{ "mtp.0.attn.wq_a.weight", 7000 }, .{ "mtp.0.ffn.gate.bias_vl", 40 },
+        .{ "embed.weight", 1000 },                  .{ "layers.3.ffn.gate.bias", 40 }, .{ "layers.3.ffn.gate.bias_vl", 40 },
+        .{ "vision.blocks.0.attn.wo.weight", 300 }, .{ "aligner.w1.weight", 500 },     .{ "image_start", 20 },
+        .{ "mtp.0.attn.wq_a.weight", 7000 },        .{ "mtp.0.ffn.gate.bias_vl", 40 },
     });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
     try testing.expectEqual(@as(u64, 40 + 300 + 500 + 20), try visionBytes(testing.io, testing.allocator, root, false, false));
     try testing.expectEqual(@as(u64, 1040), try residentBytes(testing.io, testing.allocator, root, false));
     try testing.expectEqual(@as(u64, 7000), try dsparkBytes(testing.io, testing.allocator, root, false));
-    var tower = try loadTower(testing.io, testing.allocator, root);
-    defer tower.deinit();
-    try testing.expectEqual(@as(usize, 3), tower.count());
-    try testing.expect(tower.get("image_start") != null and tower.get("layers.3.ffn.gate.bias_vl") == null);
+    try testing.expectEqual(Role.vision_tower, roleOf("image_start"));
+    try testing.expectEqual(Role.vision_bias, roleOf("layers.3.ffn.gate.bias_vl"));
     var all = try loadResident(testing.io, testing.allocator, root, .{ .vision = true });
     defer all.deinit();
     try testing.expect(all.get("layers.3.ffn.gate.bias_vl") != null and all.get("mtp.0.ffn.gate.bias_vl") == null and all.get("mtp.0.attn.wq_a.weight") == null);

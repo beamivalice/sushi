@@ -888,13 +888,6 @@ pub const SpRows = struct {
     }
 };
 
-/// `name` unless it is `0`, `off` or `false`.
-pub fn envKillOn(comptime name: [:0]const u8) bool {
-    const raw = std.c.getenv(name) orelse return true;
-    const v = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    return !(std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "off") or std.ascii.eqlIgnoreCase(v, "false"));
-}
-
 /// The chunk start from which a TP encoder row-shards its index picks when `SUSHI_DSV41_TP_SP_INDEXER` is unset:
 /// past it one wide scan costs more than the gather that joins the shards.
 pub const sp_index_auto_p0: usize = 8192;

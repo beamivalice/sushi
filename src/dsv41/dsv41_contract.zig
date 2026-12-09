@@ -23,9 +23,6 @@ pub const drafting_rides_rows = true;
 /// A forward reads out its last row alone (`dsv41_model.Want.last`), however wide, under its own caps.
 pub const reads_out_last_row_only = true;
 
-/// Prompt lengths a request of the contract takes: one row, the decode widths' edge, a chunk past it.
-pub const prompt_lengths = [_]usize{ 1, 2, 7, 16, 17, 40 };
-
 /// What a test load sets on the parsed config: the experts stream, the DSpark stages stay resident. A tiny STQ fixture's
 /// experts fit the cache, so its plan is resident and the load joins rows (the load refuses the claim over a streamed
 /// plan); an MXFP4 store is never resident.
