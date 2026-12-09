@@ -2,7 +2,8 @@
 //! which asks after every test whether the engine is at rest (`sushi_after_each`, exported where the engine is built)
 //! and fails the test that left it otherwise, by name, before the next one starts, for the per-test log that
 //! `main` reads from `SUSHI_TEST_LOG` and `SUSHI_TEST_STEP` (`zig build test -Dtest-log=<path>`), for the run step's
-//! selection (`SUSHI_TEST_SELECT`), and for the deadlock-free POSIX `flock` resource-lane throttle
+//! selection (`SUSHI_TEST_SELECT`) and runtime substring filter (`SUSHI_TEST_FILTER`), for `[alone]` subprocess
+//! isolation, and for the deadlock-free POSIX `flock` resource-lane throttle
 //! (`--lane=cpu|gpu|pso`, `--gpu-slots=<N>`, `--pso-slots=<N>`, disabled by `SUSHI_TEST_SLOTS=0`).
 const builtin = @import("builtin");
 
@@ -95,14 +96,36 @@ fn writeUtc(w: *std.Io.Writer, t: Io.Timestamp) !void {
 
 var test_log: ?TestLog = null;
 
-/// `SUSHI_TEST_SELECT`: one test-name prefix a line, and `!<prefix>` lines that drop what they match; the process runs
-/// only the tests it selects, so several run steps of one binary each run their own. Unset, every test runs.
+/// `SUSHI_TEST_SELECT`: one test-name prefix a line, `*<substr>` lines matching anywhere, and `!<prefix>` lines
+/// that drop what they match; the process runs only the tests it selects, so several run steps of one binary each
+/// run their own. Unset, every test runs.
 var select: ?[]const u8 = null;
+/// `SUSHI_TEST_FILTER`: newline-separated user substring filters (OR semantics), applied after `SUSHI_TEST_SELECT`
+/// so `-Dtest-filter=` reuses compiled test binaries and handles quotes/apostrophes without response-file escaping.
+var user_filter: ?[]const u8 = null;
 var shard: ?[]const u8 = null;
+/// Subprocess isolation state for tests carrying `[alone]` in their name: parent spawns this binary with
+/// `--alone-child --alone-select=<exact name>` so the test runs in a fresh process with clean Metal/pipeline state.
+var alone_child: bool = false;
+var alone_select: ?[]const u8 = null;
+var self_exe_path: []const u8 = "";
+var runner_environ: std.process.Environ = .empty;
 /// The selected tests' indexes in `builtin.test_functions`, in the order the build runner was told them.
 var selected_tests: []u32 = &.{};
 
+fn isAnonymousTest(name: []const u8) bool {
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return false;
+    const tail = name[dot + 1 ..];
+    if (!std.mem.startsWith(u8, tail, "test_")) return false;
+    _ = std.fmt.parseInt(u32, tail["test_".len..], 10) catch return false;
+    return true;
+}
+
 fn isSelected(name: []const u8) bool {
+    if (alone_child) {
+        const exact = alone_select orelse return false;
+        return std.mem.eql(u8, name, exact);
+    }
     const lines = select orelse return true;
     var kept = false;
     var it = std.mem.splitScalar(u8, lines, '\n');
@@ -110,9 +133,114 @@ fn isSelected(name: []const u8) bool {
         if (line.len == 0) continue;
         if (line[0] == '!') {
             if (std.mem.startsWith(u8, name, line[1..])) return false;
+        } else if (line[0] == '*') {
+            if (std.mem.indexOf(u8, name, line[1..]) != null) kept = true;
         } else if (std.mem.startsWith(u8, name, line)) kept = true;
     }
     return kept;
+}
+
+fn matchesUserFilter(name: []const u8) bool {
+    const raw = user_filter orelse return true;
+    if (isAnonymousTest(name)) return false;
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.indexOf(u8, name, line) != null) return true;
+    }
+    return false;
+}
+
+fn isAloneTest(name: []const u8) bool {
+    return std.mem.indexOf(u8, name, "[alone]") != null;
+}
+
+const AloneOutcome = struct {
+    status: std.zig.Server.Message.TestResults.Status,
+    fuzz: bool = false,
+    leak_count: usize = 0,
+    log_err_count: usize = 0,
+};
+
+fn runAloneSubprocess(test_name: []const u8) AloneOutcome {
+    const gpa = std.heap.page_allocator;
+    const start: Io.Timestamp = .now(runner_threaded_io, .awake);
+    if (test_log) |*l| if (l.first == null) {
+        l.first = start;
+    };
+    defer last_test_ms = start.untilNow(runner_threaded_io, .awake).toMilliseconds();
+
+    const select_arg = std.fmt.allocPrint(gpa, "--alone-select={s}", .{test_name}) catch @panic("OOM");
+    defer gpa.free(select_arg);
+    const seed_arg = std.fmt.allocPrint(gpa, "--seed=0x{x}", .{testing.random_seed}) catch @panic("OOM");
+    defer gpa.free(seed_arg);
+
+    var spawn_io_instance: Io.Threaded = .init(gpa, .{ .environ = runner_environ });
+    defer spawn_io_instance.deinit();
+    const io = spawn_io_instance.io();
+
+    var child = std.process.spawn(io, .{
+        .argv = &.{ self_exe_path, "--listen=-", "--alone-child", select_arg, seed_arg },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .inherit,
+    }) catch |err| {
+        std.debug.print("[alone] failed to spawn subprocess for '{s}': {t}\n", .{ test_name, err });
+        return .{ .status = .fail };
+    };
+    var waited = false;
+    defer if (!waited) child.kill(io);
+
+    var read_buf: [4096]u8 = undefined;
+    var write_buf: [256]u8 = undefined;
+    var reader = child.stdout.?.readerStreaming(io, &read_buf);
+    var writer = child.stdin.?.writerStreaming(io, &write_buf);
+    const client: std.zig.Client = .{ .in = &reader.interface, .out = &writer.interface };
+
+    client.serveBodylessMessage(.query_test_metadata) catch return .{ .status = .fail };
+    var tests_len: u32 = 0;
+    while (true) {
+        const hdr = client.receiveMessage() catch return .{ .status = .fail };
+        const body = client.in.readAlloc(gpa, hdr.bytes_len) catch return .{ .status = .fail };
+        defer gpa.free(body);
+        if (hdr.tag != .test_metadata) continue;
+        var fixed: Io.Reader = .fixed(body);
+        const meta = fixed.takeStruct(std.zig.Server.Message.TestMetadata, .little) catch return .{ .status = .fail };
+        tests_len = meta.tests_len;
+        break;
+    }
+    if (tests_len != 1) {
+        std.debug.print("[alone] child selected {d} tests for '{s}', expected 1\n", .{ tests_len, test_name });
+        return .{ .status = .fail };
+    }
+
+    client.serveRunTest(0) catch return .{ .status = .fail };
+    var outcome: AloneOutcome = .{ .status = .fail };
+    while (true) {
+        const hdr = client.receiveMessage() catch return .{ .status = .fail };
+        const body = client.in.readAlloc(gpa, hdr.bytes_len) catch return .{ .status = .fail };
+        defer gpa.free(body);
+        if (hdr.tag != .test_results) continue;
+        var fixed: Io.Reader = .fixed(body);
+        const res = fixed.takeStruct(std.zig.Server.Message.TestResults, .little) catch return .{ .status = .fail };
+        outcome = .{
+            .status = res.flags.status,
+            .fuzz = res.flags.fuzz,
+            .leak_count = res.flags.leak_count,
+            .log_err_count = res.flags.log_err_count,
+        };
+        break;
+    }
+    client.serveBodylessMessage(.exit) catch {};
+    const term = child.wait(io) catch return .{ .status = .fail };
+    waited = true;
+    switch (term) {
+        .exited => |code| if (code != 0 and outcome.status == .pass) {
+            outcome.status = .fail;
+        },
+        else => outcome.status = .fail,
+    }
+    return outcome;
 }
 
 /// The runner's own copy of the process environment, array and strings. A test's setenv or unsetenv rebuilds
@@ -323,11 +451,19 @@ fn selectTests(gpa: std.mem.Allocator, step: ?[]const u8) void {
     var kept: std.ArrayList(u32) = .empty;
     for (builtin.test_functions, 0..) |test_fn, i| if (isSelected(test_fn.name))
         kept.append(gpa, @intCast(i)) catch @panic("OOM");
-    if (select != null and kept.items.len == 0) {
+    if (!alone_child and select != null and kept.items.len == 0) {
         std.debug.print("step '{s}': SUSHI_TEST_SELECT selects no test of this binary\n", .{step orelse "(no SUSHI_TEST_STEP)"});
         std.process.exit(1);
     }
-    if (shard) |raw| {
+    if (!alone_child and user_filter != null) {
+        var write: usize = 0;
+        for (kept.items) |fn_idx| if (matchesUserFilter(builtin.test_functions[fn_idx].name)) {
+            kept.items[write] = fn_idx;
+            write += 1;
+        };
+        kept.items.len = write;
+    }
+    if (!alone_child) if (shard) |raw| {
         const slash = std.mem.indexOfScalar(u8, raw, '/') orelse panic("SUSHI_TEST_SHARD={s}: expected idx/total", .{raw});
         const idx = std.fmt.parseUnsigned(usize, raw[0..slash], 10) catch panic("SUSHI_TEST_SHARD={s}: bad index", .{raw});
         const total = std.fmt.parseUnsigned(usize, raw[slash + 1 ..], 10) catch panic("SUSHI_TEST_SHARD={s}: bad total", .{raw});
@@ -338,7 +474,7 @@ fn selectTests(gpa: std.mem.Allocator, step: ?[]const u8) void {
             write += 1;
         };
         kept.items.len = write;
-    }
+    };
     selected_tests = kept.items;
 }
 /// The milliseconds of the last `runTest`, its at-rest check included.
@@ -413,8 +549,10 @@ pub fn main(start: std.process.Init.Minimal) void {
 
     closeInheritedFds();
     const args = start.args.toSlice(std.heap.page_allocator) catch |err| panic("unable to parse command line args: {t}", .{err});
+    self_exe_path = Io.Dir.cwd().realPathFileAlloc(runner_threaded_io, args[0], std.heap.page_allocator) catch args[0];
     applyStepEnv(args[1..]);
-    const init: std.process.Init.Minimal = .{ .environ = ownedEnviron(start.environ), .args = start.args };
+    runner_environ = ownedEnviron(start.environ);
+    const init: std.process.Init.Minimal = .{ .environ = runner_environ, .args = start.args };
 
     var listen = false;
     var opt_cache_dir: ?[]const u8 = null;
@@ -422,6 +560,10 @@ pub fn main(start: std.process.Init.Minimal) void {
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, arg, "--listen=-")) {
             listen = true;
+        } else if (std.mem.eql(u8, arg, "--alone-child")) {
+            alone_child = true;
+        } else if (std.mem.startsWith(u8, arg, "--alone-select=")) {
+            alone_select = arg["--alone-select=".len..];
         } else if (std.mem.startsWith(u8, arg, "--seed=")) {
             testing.random_seed = std.fmt.parseUnsigned(u32, arg["--seed=".len..], 0) catch
                 @panic("unable to parse --seed command line argument");
@@ -444,18 +586,23 @@ pub fn main(start: std.process.Init.Minimal) void {
         }
     }
 
-    if (init.environ.getPosix("SUSHI_TEST_SLOTS")) |raw| {
-        if (std.mem.eql(u8, raw, "0")) slot_cfg.enabled = false;
-    }
+    if (alone_child) {
+        slot_cfg.enabled = false;
+    } else {
+        if (init.environ.getPosix("SUSHI_TEST_SLOTS")) |raw| {
+            if (std.mem.eql(u8, raw, "0")) slot_cfg.enabled = false;
+        }
 
-    if (init.environ.getPosix("SUSHI_TEST_LOG")) |path| {
-        if (!std.fs.path.isAbsolute(path)) panic("SUSHI_TEST_LOG must be an absolute path, not {s}", .{path});
-        const step = init.environ.getPosix("SUSHI_TEST_STEP") orelse
-            panic("SUSHI_TEST_LOG names no step: zig build test -Dtest-log=<path> sets SUSHI_TEST_STEP beside it", .{});
-        test_log = .{ .path = path, .step = step };
+        if (init.environ.getPosix("SUSHI_TEST_LOG")) |path| {
+            if (!std.fs.path.isAbsolute(path)) panic("SUSHI_TEST_LOG must be an absolute path, not {s}", .{path});
+            const step = init.environ.getPosix("SUSHI_TEST_STEP") orelse
+                panic("SUSHI_TEST_LOG names no step: zig build test -Dtest-log=<path> sets SUSHI_TEST_STEP beside it", .{});
+            test_log = .{ .path = path, .step = step };
+        }
+        select = init.environ.getPosix("SUSHI_TEST_SELECT");
+        user_filter = init.environ.getPosix("SUSHI_TEST_FILTER");
+        shard = init.environ.getPosix("SUSHI_TEST_SHARD");
     }
-    select = init.environ.getPosix("SUSHI_TEST_SELECT");
-    shard = init.environ.getPosix("SUSHI_TEST_SHARD");
     selectTests(std.heap.page_allocator, init.environ.getPosix("SUSHI_TEST_STEP"));
 
     if (builtin.fuzz) {
@@ -544,20 +691,32 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 slots.acquireOnce();
 
                 const TestResults = std.zig.Server.Message.TestResults;
-                var status: TestResults.Status = if (runTest(test_fn.func)) |v| s: {
-                    v;
-                    break :s .pass;
-                } else |err| switch (err) {
-                    error.SkipZigTest => .skip,
-                    else => s: {
-                        if (@errorReturnTrace()) |trace| {
-                            std.debug.dumpErrorReturnTrace(trace);
-                        }
-                        break :s .fail;
-                    },
-                };
-                testing.io_instance.deinit();
-                const leak_count = testing.allocator_instance.deinit();
+                var status: TestResults.Status = undefined;
+                var leak_count: usize = 0;
+                if (!alone_child and selected_tests.len > 1 and isAloneTest(test_fn.name)) {
+                    testing.io_instance.deinit();
+                    _ = testing.allocator_instance.deinit();
+                    const outcome = runAloneSubprocess(test_fn.name);
+                    status = outcome.status;
+                    is_fuzz_test = outcome.fuzz;
+                    leak_count = outcome.leak_count;
+                    log_err_count = outcome.log_err_count;
+                } else {
+                    status = if (runTest(test_fn.func)) |v| s: {
+                        v;
+                        break :s .pass;
+                    } else |err| switch (err) {
+                        error.SkipZigTest => .skip,
+                        else => s: {
+                            if (@errorReturnTrace()) |trace| {
+                                std.debug.dumpErrorReturnTrace(trace);
+                            }
+                            break :s .fail;
+                        },
+                    };
+                    testing.io_instance.deinit();
+                    leak_count = testing.allocator_instance.deinit();
+                }
                 if (!logTest(test_fn.name, TestLog.status(status == .pass, status == .skip, leak_count != 0, log_err_count != 0)))
                     status = .fail;
                 try server.serveTestResults(.{
@@ -690,10 +849,11 @@ fn mainTerminal(init: std.process.Init.Minimal) void {
             .environ = init.environ,
         });
         var ran: TestLog.Status = .FAIL;
+        var child_leaked = false;
         const errors_before = log_err_count;
         defer {
             testing.io_instance.deinit();
-            const leaked = testing.allocator_instance.deinit() != 0;
+            const leaked = testing.allocator_instance.deinit() != 0 or child_leaked;
             if (leaked) leaks += 1;
             if (!logTest(test_fn.name, TestLog.status(ran == .PASS, ran == .SKIP, leaked, log_err_count != errors_before)))
                 fail_count += 1;
@@ -706,7 +866,39 @@ fn mainTerminal(init: std.process.Init.Minimal) void {
             std.debug.print("{d}/{d} {s}...", .{ i + 1, selected_tests.len, test_fn.name });
         }
         is_fuzz_test = false;
-        if (runTest(test_fn.func)) |_| {
+        if (!alone_child and selected_tests.len > 1 and isAloneTest(test_fn.name)) {
+            const outcome = runAloneSubprocess(test_fn.name);
+            is_fuzz_test = outcome.fuzz;
+            log_err_count +|= outcome.log_err_count;
+            if (outcome.leak_count != 0) child_leaked = true;
+            switch (outcome.status) {
+                .pass => {
+                    ran = .PASS;
+                    ok_count += 1;
+                    test_node.end();
+                    if (!have_tty) std.debug.print("OK\n", .{});
+                },
+                .skip => {
+                    ran = .SKIP;
+                    skip_count += 1;
+                    if (have_tty) {
+                        std.debug.print("{d}/{d} {s}...SKIP\n", .{ i + 1, selected_tests.len, test_fn.name });
+                    } else {
+                        std.debug.print("SKIP\n", .{});
+                    }
+                    test_node.end();
+                },
+                .fail => {
+                    fail_count += 1;
+                    if (have_tty) {
+                        std.debug.print("{d}/{d} {s}...FAIL (alone subprocess)\n", .{ i + 1, selected_tests.len, test_fn.name });
+                    } else {
+                        std.debug.print("FAIL (alone subprocess)\n", .{});
+                    }
+                    test_node.end();
+                },
+            }
+        } else if (runTest(test_fn.func)) |_| {
             ran = .PASS;
             ok_count += 1;
             test_node.end();
