@@ -566,7 +566,6 @@ fn feedbackBlockInvoke(blk: *const FeedbackBlock, fb: id) callconv(.c) void {
                     @memcpy(box.err_buf[0..n], desc[0..n]);
                     box.err_len = n;
                 }
-                if (box.state) |st| st.recordErrorSlice(box.errSlice());
             }
         }
     }
@@ -782,9 +781,14 @@ const M4State = struct {
         }
     }
 
-    fn isStalled(self: *const M4State, ev_val: u64) bool {
+    fn isStalled(self: *M4State, ev_val: u64) bool {
         const s = self.stalled_val.load(.acquire);
-        return s != 0 and ev_val >= s;
+        if (s == 0 or ev_val < s) return false;
+        if (self.done_event.signaledValue() >= s) {
+            _ = self.stalled_val.cmpxchgStrong(s, 0, .acq_rel, .monotonic);
+            return false;
+        }
+        return true;
     }
 
     fn recordErrorSlice(self: *M4State, msg: []const u8) void {
@@ -2565,6 +2569,10 @@ test "Metal backend honors SUSHI_METAL4, runs multi-commit timing feedback witho
         try t.expect(isolated.isStalled(99));
         isolated.noteStalled(3);
         try t.expect(isolated.isStalled(3));
+        // Once done_event advances past the stalled watermark, the queue recovers instead of staying bricked.
+        isolated.done_event.setSignaledValue(5);
+        try t.expect(!isolated.isStalled(99));
+        try t.expectEqual(@as(u64, 0), isolated.stalled_val.load(.acquire));
 
         try t.expect(!isolated.takeAsyncError());
         isolated.recordErrorSlice("simulated MTL4 page fault");
