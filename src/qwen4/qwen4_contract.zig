@@ -19,9 +19,6 @@ pub fn specIsGreedy(config: *const model_mod.ModelConfig) bool {
     return fmt.isTrellis();
 }
 
-/// Prompt lengths a request of the contract takes: one row, the verify widths' edge, a chunk past it.
-pub const prompt_lengths = [_]usize{ 1, 2, 7, 8, 9, 40 };
-
 /// Every contract load (STQ/EXL3 and native BF16 alike) loads resident with the PLE table left on SSD.
 pub fn prepare(_: std.mem.Allocator, _: *model_mod.ModelConfig, _: []const u8) !void {}
 

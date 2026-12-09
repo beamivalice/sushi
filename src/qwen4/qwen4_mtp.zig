@@ -591,11 +591,6 @@ fn prepareTruncatedPooled(pooled: mlx.mlx_array, keep: c_int, ratio: c_int, s: m
     return next;
 }
 
-pub fn qwen4MtpTruncateToMarkLive(self: *Trunk, live: *Qwen4MtpLive, keep: c_int) !void {
-    const prep = try prepareTruncateToMarkLive(live, keep, self.s);
-    prep.commit(live.entry);
-}
-
 /// Adopt a committed head history from the prefix cache: the head's KV plus the QSA aux
 /// entry it is only valid with, trimmed to `want` rows. Any failure resets the head to blank.
 pub fn qwen4MtpAdopt(

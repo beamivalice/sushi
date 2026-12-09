@@ -1,6 +1,6 @@
 //! The `kv_a` rows' tail in one launch, a threadgroup a row: the latent `c` rms-normed (`hy4_norm.rows`' arithmetic, MLX's
 //! `rms_single_row` over the row's latent part), then `k_pe` rotated (`hy4_rope.tail`'s arithmetic, MLX's rope), in
-//! place of `fwd.projectAs`' norm and rope launches. Both read `kv_a` alone, so the launch keeps their dependency
+//! place of `fwd.projectAsQ`' norm and rope launches. Both read `kv_a` alone, so the launch keeps their dependency
 //! level; the query's rotation, which waits for `q_b`, stays a launch of its own.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
@@ -523,7 +523,7 @@ test "hy4 front: the latent's norm and the key's rotation in one launch give the
         const ckv = try o.contiguous(try randomArr(&o, &.{ t, c.lat + c.rope }, .float32, seed, 1.5));
         const w = try o.contiguous(try randomArr(&o, &.{c.lat}, .bfloat16, seed + 1, 0.3));
         const pos0: c_int = 4093 + @as(c_int, @intCast(ci));
-        // The chain projectAs runs.
+        // The chain projectAsQ runs.
         const wc = try o.own(try hy4_norm.rows(es, try o.slice(ckv, 1, 0, c.lat), null, w, 1e-5, c_dt));
         const k_pe = try o.reshape(try o.slice(ckv, 1, c.lat, c.lat + c.rope), &.{ 1, t, c.rope });
         const wk = try o.own(try hy4_rope.tail(es, k_pe, c.rope, c.theta, pos0, 1, .bfloat16));

@@ -1059,7 +1059,6 @@ var qsa_score_tf32_env: ?bool = null;
 var qsa_score_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var qsa_score_kernel_builds: usize = 0;
 var qsa_score_simd_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
-var qsa_score_simd_kernel_builds: usize = 0;
 
 pub fn qsaScoreKernelBuilt() bool {
     return qsa_score_kernel_cached != null;
@@ -1071,10 +1070,6 @@ pub fn qsaScoreKernelBuilds() usize {
 
 pub fn qsaScoreSimdKernelBuilt() bool {
     return qsa_score_simd_kernel_cached != null;
-}
-
-pub fn qsaScoreSimdKernelBuilds() usize {
-    return qsa_score_simd_kernel_builds;
 }
 
 pub fn qsaScoreFusedEnabled() bool {
@@ -1877,7 +1872,6 @@ fn getQsaScoreSimdKernel() !mlx.mlx_fast_metal_kernel {
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     qsa_score_simd_kernel_cached = kernel;
-    qsa_score_simd_kernel_builds += 1;
     return kernel;
 }
 

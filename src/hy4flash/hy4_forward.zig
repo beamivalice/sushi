@@ -1167,12 +1167,7 @@ pub fn project(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int) !Projecte
     return projectWith(o, x, w, g, pos0, .float32, .float32, .float32, null);
 }
 
-/// `project` with the latent `c` at `c_dt` (the cache's BF16 for a caller that only stores it).
-pub fn projectAs(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: mlx.mlx_dtype) !Projected {
-    return projectWith(o, x, w, g, pos0, c_dt, .bfloat16, .float32, null);
-}
-
-/// `projectAs` with the q residual written in `q_dt`: BF16 where `W_qb` reads its input at BF16 anyway.
+/// `project` with the q residual written in `q_dt`: BF16 where `W_qb` reads its input at BF16 anyway.
 pub fn projectAsQ(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: mlx.mlx_dtype, q_dt: mlx.mlx_dtype) !Projected {
     return projectWith(o, x, w, g, pos0, c_dt, .bfloat16, q_dt, null);
 }
@@ -1723,19 +1718,6 @@ fn mmGrouped(o: *Ops, a: Arr, b: Arr, transposed_b: bool) !Arr {
 }
 
 // The stacks keep their per-row reshapes on a scratch `Ops`, so `o` is asked one array per stack, not three per row.
-fn stackRows4(gpa: std.mem.Allocator, o: *Ops, rows: []const Arr) !Arr {
-    var scratch: Ops = .{ .s = o.s };
-    defer scratch.deinit();
-    const parts = try gpa.alloc(Arr, rows.len);
-    defer gpa.free(parts);
-    for (rows, 0..) |r, i| {
-        const sh = mlx.getShape(r);
-        const shape: [4]c_int = .{ 1, sh[0], sh[1], sh[2] };
-        parts[i] = try scratch.reshape(try scratch.contiguous(r), &shape);
-    }
-    return o.own(try Ops.share(try scratch.concat(parts, 0)));
-}
-
 fn stackRows(gpa: std.mem.Allocator, o: *Ops, rows: []const Arr) !Arr {
     var scratch: Ops = .{ .s = o.s };
     defer scratch.deinit();

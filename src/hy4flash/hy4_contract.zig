@@ -18,9 +18,6 @@ pub const mlx_arm = false;
 /// A forward reads out its last row alone (`hy4_model.Readout.last`), however wide; a kld run asks for every row.
 pub const reads_out_last_row_only = true;
 
-/// One row, a group of 4, the window of 8, the 16-key selection threshold and past it, the oracle's whole prompt.
-pub const prompt_lengths = [_]usize{ 1, 2, 7, 16, 17, 40 };
-
 /// A test load streams the experts, as the release's on a 32 GB Mac, and keeps DFly2 where the fixture ships it.
 pub fn prepare(a: std.mem.Allocator, config: *model_mod.ModelConfig, dir: []const u8) !void {
     config.expert_streaming = true;

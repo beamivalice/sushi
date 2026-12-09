@@ -188,7 +188,7 @@ pub fn qwen4AttnPreQuant(
 }
 
 /// Full-attention layer with the QSA mask threaded through
-/// `gatedFullAttnProjected` (q-gate, QK norm, partial RoPE, KV cache all shared).
+/// `qwen4AttnProjected` (q-gate, QK norm, partial RoPE, KV cache all shared).
 pub fn qwen4AttnWith(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, is_prefill: bool) !mlx.mlx_array {
     return qwen4AttnProjected(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, null, false);
 }
@@ -215,25 +215,6 @@ pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: 
     const out = try gatedFullAttnImpl(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, projected, false, null, skip_output, prof);
     if (prof) Qwen4AttnProf.lap(out, .tail);
     return out;
-}
-
-pub fn gatedFullAttnProjected(
-    self: *Trunk,
-    ctx: *ForwardCtx,
-    x: mlx.mlx_array,
-    fa: *const FullAttnWeights,
-    entry: *SSMCacheEntry,
-    layer: u32,
-    cache_len: c_int,
-    pos_base: c_int,
-    batch: c_int,
-    seq_len: c_int,
-    is_prefill: bool,
-    projected: ?*const AttnVerifyInputs,
-    skip_output: bool,
-    attn_prof: bool,
-) !mlx.mlx_array {
-    return gatedFullAttnImpl(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, projected, false, null, skip_output, attn_prof);
 }
 
 fn gatedFullAttnImpl(
@@ -798,7 +779,7 @@ fn gatedFullAttnImpl(
     return gatedAttnTailWithGatePack(self, &attn_out, &gate, &q_gate_r, fa, flat_shape, skip_output, true);
 }
 
-/// Shared tail of `gatedFullAttnProjected`: transpose the attention output back
+/// Shared tail of `gatedFullAttnImpl`: transpose the attention output back
 /// to [B,S,H,D], apply the optional sigmoid output gate, flatten, project.
 /// One copy so the batched-decode branch cannot drift from the serial one.
 pub fn gatedAttnTail(
