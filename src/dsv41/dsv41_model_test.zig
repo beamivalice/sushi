@@ -4413,3 +4413,98 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
         try testing.expectError(error.Dsv41WeightLayout, initDspark(&lc, &w));
     }
 }
+
+test "dsv41 loop: inactive loop (depth=1, control=false) does not block canNextSpecRows or split resident core_end CBs" {
+    const forward = @import("dsv41_forward.zig");
+    const Hooks = struct {
+        fn canQueue(_: *anyopaque, _: usize) bool {
+            return true;
+        }
+        fn queue(_: *anyopaque, _: *Scope, _: usize, _: A, _: A, _: A, _: A, _: w_mod.SharedOp, _: ?[]const A) anyerror!w_mod.Experts.Queued {
+            unreachable;
+        }
+        fn settle(_: *anyopaque, _: *Scope, _: usize, _: A, _: A, _: A, _: w_mod.SharedOp, _: []const i32, _: @import("sushi_exl3").rate_groups.Kept) anyerror!?A {
+            unreachable;
+        }
+        fn apply(_: *anyopaque, _: *Scope, _: usize, _: A, _: A, _: A, _: A, _: A, _: ?w_mod.SharedOp) anyerror!A {
+            unreachable;
+        }
+        fn lease(_: *anyopaque, _: *Scope, _: usize, _: A) anyerror!w_mod.Experts.Lease {
+            unreachable;
+        }
+        fn release(_: *anyopaque) void {}
+        fn layerResident(_: *anyopaque, _: usize) bool {
+            return false;
+        }
+    };
+
+    var dummy_ctx: u8 = 0;
+    var m: Model = undefined;
+    m.gpa = testing.allocator;
+    m.cfg = .{ .layers = 10, .window = 8, .index_sources = 0 };
+    m.s = .{ .ctx = null };
+    m.act = .bfloat16;
+    m.layers = &.{};
+    m.fused = false;
+    m.qat_on = false;
+    m.experts = .{ .hook = .{
+        .ctx = &dummy_ctx,
+        .apply = Hooks.apply,
+        .lease = Hooks.lease,
+        .release = Hooks.release,
+        .layer_resident = Hooks.layerResident,
+        .spec = .{ .can = Hooks.canQueue, .queue = Hooks.queue, .settle = Hooks.settle },
+    } };
+    m.route_spec = true;
+    m.route_spec_rebuilds = 0;
+    m.sync_layers = false;
+    m.trace = null;
+    m.tap = null;
+    m.profile = null;
+    m.ced_split = null;
+
+    var lp: dsv41_model.Loop = undefined;
+    lp.meta = .{
+        .core_start = 4,
+        .core_end = 7,
+        .passes = 1,
+        .entry_rank = 1,
+        .dim = 32,
+        .hc = 1,
+        .lora_scale = 1.0,
+        .round = .trainer,
+        .control = false,
+        .entry_sha256 = @splat(0),
+        .has_core = true,
+        .has_coda = true,
+    };
+    lp.depth = 1;
+    m.loop = &lp;
+
+    var st: State = undefined;
+    st.ablation = null;
+    var pass: dsv41_model.Pass = undefined;
+    pass.st = &st;
+    pass.ids = &.{1};
+    pass.tail = null;
+    pass.img = .{ .ctx = null };
+
+    // Inactive loop (`depth == 1, !control`): both solo and joined allow CB riding into layer 4 and 7,
+    // and `activeLoopCoreEnd` returns 0 so resident runs are not split at core_end.
+    try testing.expectEqual(@as(usize, 0), dsv41_model.activeLoopCoreEnd(&m));
+    try testing.expect(dsv41_model.canNextSpecSolo(&m, &pass, 3));
+    try testing.expect(forward.canNextSpecRows(&m, 2, 3));
+    try testing.expect(dsv41_model.canNextSpecSolo(&m, &pass, 6));
+    try testing.expect(forward.canNextSpecRows(&m, 2, 6));
+
+    // Active loop (`depth == 3`): both solo and joined suppress CB riding across core_start (4) and core_end (7),
+    // and `activeLoopCoreEnd` returns 7.
+    lp.depth = 3;
+    try testing.expectEqual(@as(usize, 7), dsv41_model.activeLoopCoreEnd(&m));
+    try testing.expect(!dsv41_model.canNextSpecSolo(&m, &pass, 3));
+    try testing.expect(!forward.canNextSpecRows(&m, 2, 3));
+    try testing.expect(!dsv41_model.canNextSpecSolo(&m, &pass, 6));
+    try testing.expect(!forward.canNextSpecRows(&m, 2, 6));
+    try testing.expect(dsv41_model.canNextSpecSolo(&m, &pass, 4));
+    try testing.expect(forward.canNextSpecRows(&m, 2, 4));
+}

@@ -1028,6 +1028,7 @@ pub fn visitWeightedAllot(
     // 2. Atomic resident promotion: top off hot loop layers (`visits[i] > min_v`) to exact `full[i]` when
     //    unspent slack + cooler layers' bytes above a safe reserve (`max(floor[j], uniform / 2)`) cover the gap.
     while (true) {
+        const slack = total - spent;
         var cand: ?usize = null;
         var cand_gap: u64 = std.math.maxInt(u64);
         var cand_v: u32 = 0;
@@ -1035,23 +1036,21 @@ pub fn visitWeightedAllot(
             const w = @max(v, 1);
             if (w <= min_v or o >= cap) continue;
             const gap = cap - o;
-            if (cand == null or gap < cand_gap or (gap == cand_gap and w > cand_v)) {
-                cand = i;
-                cand_gap = gap;
-                cand_v = w;
+            if (cand != null and (gap > cand_gap or (gap == cand_gap and w <= cand_v))) continue;
+            var avail: u64 = 0;
+            for (out, visits, floor, full) |do, dv, df, dcap| {
+                if (@max(dv, 1) >= w) continue;
+                const reserve = @min(@max(df, uniform / 2), dcap);
+                avail +|= do -| reserve;
             }
+            if (slack +| avail < gap) continue;
+            cand = i;
+            cand_gap = gap;
+            cand_v = w;
         }
         const ci = cand orelse break;
         const target_v = @max(visits[ci], 1);
         var need = full[ci] - out[ci];
-        const slack = total - spent;
-        var avail: u64 = 0;
-        for (out, visits, floor, full) |o, v, f, cap| {
-            if (@max(v, 1) >= target_v) continue;
-            const reserve = @min(@max(f, uniform / 2), cap);
-            avail +|= o -| reserve;
-        }
-        if (slack +| avail < need) break;
 
         const from_slack = @min(need, slack);
         spent += from_slack;
@@ -1290,4 +1289,21 @@ test "expert_stream: full-capacity GroupCache verifies non-identity slot mapping
         try t.expect(!seen_slots[@intCast(slot)]);
         seen_slots[@intCast(slot)] = true;
     }
+}
+
+test "expert_stream profile visitWeightedAllot: unpromotable middle tier does not block hotter tier promotion" {
+    const t = std.testing;
+    const visits = [_]u32{ 1, 2, 3 };
+    const mean = [_]u64{ 10, 10, 10 };
+    const full = [_]u64{ 80, 70, 95 };
+    const floor = [_]u64{ 10, 10, 10 };
+    var out: [3]u64 = undefined;
+
+    // After Phase 1 (`total = 140`, `uniform = 40` -> reserve = 20): out = {20, 50, 70}.
+    // Tier-2 layer 1 has smaller gap (20) than tier-3 layer 2 (25), but tier-1 layer 0 has 0 spare above
+    // reserve so layer 1 cannot promote; tier-3 layer 2 CAN borrow 25 from layer 1 (spare 30) and reach full 95.
+    try t.expect(visitWeightedAllot(&out, null, &visits, &mean, &full, &floor, 40, 140));
+    try t.expectEqual(@as(u64, 95), out[2]);
+    try t.expectEqual(@as(u64, 25), out[1]);
+    try t.expectEqual(@as(u64, 20), out[0]);
 }

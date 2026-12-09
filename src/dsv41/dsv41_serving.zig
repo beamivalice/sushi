@@ -276,13 +276,6 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         if (dsv41_flags.loopBootLine(&shell.config, .{ .loop = config.loop.spec }, ex.meta, &loop_line_buf)) |ln| {
             log.info("{s}\n", .{ln});
         }
-        if (eff_depth > 1) {
-            const n_visits = dsv41_loop.visits(ex.meta, mdl.cfg.layers, eff_depth);
-            const sched = try allocator.alloc(u16, n_visits);
-            defer allocator.free(sched);
-            for (sched, 0..) |*dst, v| dst.* = @intCast(dsv41_loop.visitLayer(ex.meta, eff_depth, v));
-            try engine.setVisitSchedule(sched);
-        }
     } else {
         shell.config.loop.active = false;
         shell.config.loop.depth = 1;
@@ -313,9 +306,16 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     // The trunk's bills price the arms this load serves; `arch_config.adoptLoaded` hands them to the caller's config.
     shell.config.dsv41.?.wide_arms = mdl.cfg.wide_arms;
     shell.config.dsv41.?.spill_pools = mdl.cfg.spill_pools;
-    // Join any background expert SSD read strictly before setting `borrow_from`, probing/starting prefetch, or routing.
+    // Join any background expert SSD read strictly before setting visit schedule, `borrow_from`, probing/starting prefetch, or routing.
     try engine.awaitAsyncResidentLoad();
     try engine.awaitAsyncWarmCache();
+    if (mdl.loop) |lp| if (lp.depth > 1) {
+        const n_visits = dsv41_loop.visits(lp.meta, mdl.cfg.layers, lp.depth);
+        const sched = try allocator.alloc(u16, n_visits);
+        defer allocator.free(sched);
+        for (sched, 0..) |*dst, v| dst.* = @intCast(dsv41_loop.visitLayer(lp.meta, lp.depth, v));
+        try engine.setVisitSchedule(sched);
+    };
     if (stq) {
         // CED runs the decoder over a chunk's last rows, so a prefill can take the decoder's pools for its working set.
         if (mdl.ced_split) |split| engine.borrow_from = @intCast(split);

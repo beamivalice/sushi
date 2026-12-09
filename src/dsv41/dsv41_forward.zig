@@ -799,11 +799,13 @@ const JoinedAnchorPin = struct {
     }
 };
 
-fn canNextSpecRows(m: *const Model, total_rows: usize, li: usize) bool {
+pub fn canNextSpecRows(m: *const Model, total_rows: usize, li: usize) bool {
     const nxt = li + 1;
     if (nxt >= m.cfg.layers) return false;
     if (m.loop) |lp| {
-        if (nxt == lp.meta.core_start or nxt == lp.meta.core_end) return false;
+        if (lp.depth > 1 or lp.meta.control) {
+            if (nxt == lp.meta.core_start or nxt == lp.meta.core_end) return false;
+        }
     }
     if (dsv41_model.writesSelection(m, nxt)) return false;
     if (moe_mod.residentLayer(m.moeCtx(), nxt)) return false;
@@ -1049,7 +1051,7 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
     // collective commits each layer.
     const on_engine = mlx.engine.isStream(m.s);
     const streamed = moe_mod.streamsExperts(&m.experts) and !tp.on();
-    const core_end: usize = if (m.loop) |lp| lp.meta.core_end else 0;
+    const core_end = dsv41_model.activeLoopCoreEnd(m);
     if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else (li & 3) != 3) and on_engine and moe_mod.residentLayer(m.moeCtx(), li) and new_unres == null) {
         return .{ .unres = null, .committed = false };
     }
