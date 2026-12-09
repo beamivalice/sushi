@@ -4,10 +4,32 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
-## Unreleased
+## v1.9.3 — Metal 4 Backend, M5 Split-K NAX, 16k Prefill, Faster Streaming & Hardening (2026-12-09)
 
-- **More SSD readers for streamed experts:** the serving fill pool reads with 8 threads instead of 4, so a slower SSD under a small expert cache (a 16 GB Mac) fills its misses faster; its bounce buffers are billed.
-- **State-filtered MCP board broadcasts:** `@only-actives` notifies only running native workers and `@only-idlers` only idle ones, alongside the existing `@all`.
+Includes everything from `v1.9.3-dev1` below plus the full M5/Metal 4 performance wave, LAN admin & MCP Board, SIMD/Zig 0.14 serving speedups, and multi-round pre-release hardening.
+
+### Metal 4, M5 NAX & Apple Silicon GPU Performance
+- **Runtime-gated Metal 4 (`MTL4*`) backend + Metal 3 unretained CBs & pooled fences (#764, #770, #772):** Automatically uses `MTL4CommandQueue`, reusable `MTL4CommandAllocator`/`MTL4CommandBuffer`, `MTL4ArgumentTable`, and persistent residency sets on macOS 26.2+ / Metal 4 GPUs (`-35%` to `-55%` kernel sys CPU, `-13%` to `-17%` wall time) with 0 compile-time `MTL4` symbols, 100% M1–M4 compatibility (`SUSHI_METAL4=0/1`), per-commit `fb_ring` fault tracking, and unretained Metal 3 CBs with pooled `MTLFence` recycling.
+- **Split-K M5 NAX (`M=4..64`), STQ `Class.d` tuning & 256-TG QSA (#765, #770, #772, #775):** Extends M5 NAX Split-K across dense BF16 (`1.17×–2.95×`) and FP32-partial quantized (`aff4`/`aff8`/`mxfp8`, `1.12×–3.20×`), adds `Class.d` STQ `ultra_all` (`320` TGs avoiding the 160-TG wave cliff), lifts `QSA_ATTN_ULTRA_TARGET_TGS_CAP` to `256`, eliminates MSL §6.9 warp-divergent barriers across dense/quantized/gather NAX kernels, and pre-warms sealed sibling pipelines.
+- **Opt-in `prefill_chunk_max` up to `16384` (16k) (#766, #771):** Raises the opt-in prefill chunk ceiling across CLI, settings API, and Web UI up to 16k (preserving all unflagged defaults `<= 8192` and GLM-5's 2048 ceiling) with `hc_prefill_mix` 16k `long`-offset support (`+7%` warm / `+1.5–1.9%` cold 16k–24k prefill on Qwen4-35B-A3B-4bpw).
+- **DeepSeek-V4.1 & Qwen4 GPU/loop speedups (#654–#656, #686, #690, #714–#721, #777):** 2-microbatch GPU‖RDMA encoder, NAX MLA/indexer/HC/router kernels, deep adaptive `SpecGate`/`SpecHistory` with zero-lock spec-hit fast path and multi-layer CB coalescing, thinner loop extra-pass QSA checkpoints, default DSv4.1 loop (`3 / 0.15 / prev`) and Qwen4 loop (`2 / 0.25`), and zero-reload `kld --loop-sweep`.
+- **TB5 RDMA / JACCL collective speedups (#652, #676, #776, #779):** Wide sliding-window TB5 RDMA, NEON collective reductions, hardened JACCL teardown, and restricting `WidePool` to multi-rank fused RS+AG above 4 MiB/shard (`25.7–26.3 GB/s` on 4× M5 Ultra).
+
+### Streaming, Vision, Serving & Web UI
+- **8 serving fill workers for streamed experts (#763):** Doubles the SSD expert streaming fill pool from 4 to 8 threads with billed bounce buffers so streamed models (especially 16 GB–32 GB Macs) fill misses faster.
+- **Unconditional Engram/PLE `F_NOCACHE=1` + centralized `RowCache` (#723, #733, #736):** Eliminates macOS page-cache thrashing and steady SSD read storms on Engram/PLE workloads while centralizing `engram_store` uncached I/O, `BatchPool`, and tiered `RowCache` sizing.
+- **macOS `ImageIO` vision decode (#762, #771):** Routes JPEG (`2.3×–2.8×` faster) and `>2 MiB` PNG (`1.56×`, bit-exact) decoding through macOS `ImageIO` with structural EOI/chunk/CRC/scanline validation and `stb_image` fallback on truncated inputs.
+- **LAN & SSH-forwarded WebUI admin + `--admin-key` (#702, #768, fixes #653):** Separates admin control-plane auth (`--admin-key`) from inference auth (`--api-key`), supports SSH loopback port-forwarding and `.local` mDNS origins, and enforces admin auth separation on `--mcp-port`.
+- **Native MCP Message Board & Web UI enhancements (#643, #644, #696, #713, #739, #749):** Centralized MCP message board and native worker pool with live non-interrupting `max_turns` control, `@only-actives`/`@only-idlers` state-filtered broadcasts, conversation fork button, offered-tools sidebar, and pinning the last-loaded model to the top of the Models list when none is loaded.
+- **CPU / SIMD / Zig 0.14 serving & text engine speedups (#663–#687, #691–#706, #723, #737, #738, #753–#761):** Broad `@Vector` SIMD vectorization across text, templates, JSON/SSE, UTF-8, tokenizer, regex CSR (`4B` packed edges + `u64` `StackBitSet`), prefix cache, vision, Engram/PLE, EXL3, and KLD; zero-alloc hot SSE emitters (`writableSlice`/`writableArray`), `StaticStringMap` route/builtin dispatch, `std.Deque` FIFOs, branchless binary search, labeled-switch `ChunkDecoder`/JSON scanners, and `std.atomic.cache_line` isolation on contended control-plane/pool atomics.
+
+### Reliability, Codebase Cleanup & Multi-Round Hardening
+- **Media-aware prefix cache reuse (#650, fixes #640):** Respells multimodal prompts against text-only live prefix records with lazy post-respell M-RoPE so tool-result image turns reuse the cached prefix.
+- **Qwen4 MTP concurrency & Cooler unload reliability (#688, #731, #750, fixes #661, #712):** Spills MTP fixed-ring slots across all pre-allocated rows, releases round tensors before pre-drafting, surfaces `TensorUnsupported` refusal details, unwinds Cooler state cleanly on failed ticks, and logs unload slot breakdowns.
+- **Codebase dead-code removal (#741–#748):** Verified and removed dead wrappers, legacy kernels, unused paths, and stale helpers across serving, runtime, tensor/EXL3, and all model architectures.
+- **Multi-round 1.9.3 DeepHunt & gate hardening (#724–#732, #740, #750–#752, #767–#780):** Fixed `tp.takeDown()` GPU UAF under Metal 3/4, `DecodeOverlap` unleased slab races, `hcPreNax` ~160 MiB layer-scope leak, `splitOfNax` `u5` overflow, QSA/PLE loop state & rollback atomicity, disk KV/prefix-cache rollback safety, MCP `WorkerPool.spawn` TOCTOU & worker OOM truncation, HTTP/SSE/WebSocket/KLD/settings/template/grammar edge cases, and full 9,830-test release gate greenness.
+
+---
 
 ## v1.9.3-dev1 — Faster Looped Reasoning, Adaptive Early Exit, 16 GB Qwen4 & Stability Hardening (2026-12-06)
 
