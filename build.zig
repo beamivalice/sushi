@@ -1887,7 +1887,7 @@ const exl3_test_bins = [_]Exl3Bin{
     },
     .{ .area = "trunk", .compile_gib = 2, .run_gib = 4, .cut = true, .weight = 26, .files = &.{ "linear", "trunk", "trunk_gemm" } },
     // Compiles 57 Metal kernels via `mlx_fast_metal_kernel` (cold shard up to ~24s).
-    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = false, .lane = .pso, .weight = 20, .files = &.{ "root", "policy", "kernel_source", "codebook_tables", "side_cache", "layout", "pack" } },
+    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = false, .lane = .pso, .weight = 20, .files = &.{ "root", "policy", "kernel_source", "codebook_tables", "side_cache", "layout", "pack", "stq_bank" } },
 };
 
 const Exl3Bin = struct {

@@ -932,6 +932,7 @@ pub fn resolve(
     } else {
         if (custom.resolveSpecs(&moe.static_simd_specs, name, inputs, out_dtypes, targs, out)) return true;
         if (custom.resolveSpecs(&dense.rows_finish_specs, name, inputs, out_dtypes, targs, out)) return true;
+        if (custom.resolveSpecs(&dense.stq_embed_specs, name, inputs, out_dtypes, targs, out)) return true;
         if (custom.resolveSpecs(&dense.dense_i8_nax_static_specs, name, inputs, out_dtypes, targs, out)) return true;
     }
 
@@ -987,6 +988,7 @@ pub fn visitFunctions(ctx: anytype, comptime onName: fn (@TypeOf(ctx), []const u
     try custom.visitSpecs(&moe.static_simd_specs, ctx, onName);
     try custom.visitSpecs(&moe.single_simd_specs, ctx, onName);
     try custom.visitSpecs(&dense.rows_finish_specs, ctx, onName);
+    try custom.visitSpecs(&dense.stq_embed_specs, ctx, onName);
     try custom.visitSpecs(&dense.rows_simd_specs, ctx, onName);
     try custom.visitSpecs(&rg.rg_simd_specs, ctx, onName);
     try custom.visitSpecs(&rg.fz_simd_specs, ctx, onName);
@@ -1006,7 +1008,7 @@ pub fn emitUnit(out: *std.ArrayList(u8), a: std.mem.Allocator, unit_name: []cons
         return true;
     }
     if (std.mem.eql(u8, sh.base, "exl3_rows_simd")) {
-        try custom.emitSpecListsSharded(out, a, false, &.{ &dense.rows_finish_specs, &dense.rows_simd_specs }, .by_inst, sh.idx, sh.count);
+        try custom.emitSpecListsSharded(out, a, false, &.{ &dense.rows_finish_specs, &dense.stq_embed_specs, &dense.rows_simd_specs }, .by_inst, sh.idx, sh.count);
         return true;
     }
     if (std.mem.eql(u8, sh.base, "exl3_rg_simd")) {
@@ -1892,4 +1894,62 @@ test "sorted inverse shared and shared-expand reduce kernels resolve cleanly in 
         var res: Resolved = .{};
         try t.expect(resolve("sushi_exl3_sorted_inverse_reduce_shared_expand", &ins, &.{cs.x_dt}, &targs, &res));
     }
+}
+
+test "exl3 metallib contract: shared STQ embed PSOs resolve uniquely with no arch duplicates" {
+    const t = std.testing;
+    const stq_embed = exl3_mod.stq_embed;
+    const dim_args = [_]RuntimeTarg{.{ .name = "DIM", .value = .{ .int = 3072 } }};
+    var res_cols: Resolved = .{};
+    var res_rows: Resolved = .{};
+    var res_row_from_id: Resolved = .{};
+
+    try t.expect(resolve(stq_embed.COLS_KERNEL_NAME, &.{
+        .{ .name = "d", .dtype = .float16 },
+        .{ .name = "had", .dtype = .float32 },
+    }, &.{.float32}, &dim_args, &res_cols));
+
+    try t.expect(resolve(stq_embed.ROWS_KERNEL_NAME, &.{
+        .{ .name = "x", .dtype = .float32 },
+        .{ .name = "had", .dtype = .float32 },
+        .{ .name = "suh", .dtype = .float16 },
+        .{ .name = "svh", .dtype = .float16 },
+        .{ .name = "sel", .dtype = .int32 },
+    }, &.{.float32}, &dim_args, &res_rows));
+
+    try t.expect(resolve(stq_embed.ROW_FROM_ID_KERNEL_NAME, &.{
+        .{ .name = "d", .dtype = .float16 },
+        .{ .name = "suh", .dtype = .float16 },
+        .{ .name = "svh", .dtype = .float16 },
+        .{ .name = "id_arr", .dtype = .int32 },
+    }, &.{.float32}, &dim_args, &res_row_from_id));
+
+    // Legacy arch-prefixed duplicate embed names must not resolve.
+    var legacy_res: Resolved = .{};
+    for ([_][]const u8{ "hy4_embed_cols", "hy4_embed_rows", "hy4_embed_row_from_id", "step5_embed_cols", "step5_embed_rows" }) |legacy| {
+        try t.expect(!resolve(legacy, &.{}, &.{.float32}, &dim_args, &legacy_res));
+    }
+
+    const Counter = struct {
+        cols_fn: []const u8,
+        rows_fn: []const u8,
+        rfi_fn: []const u8,
+        cols: usize = 0,
+        rows: usize = 0,
+        row_from_id: usize = 0,
+        fn onName(self: *@This(), fn_name: []const u8) !void {
+            if (std.mem.eql(u8, fn_name, self.cols_fn)) self.cols += 1;
+            if (std.mem.eql(u8, fn_name, self.rows_fn)) self.rows += 1;
+            if (std.mem.eql(u8, fn_name, self.rfi_fn)) self.row_from_id += 1;
+        }
+    };
+    var ctr: Counter = .{
+        .cols_fn = res_cols.fnName(),
+        .rows_fn = res_rows.fnName(),
+        .rfi_fn = res_row_from_id.fnName(),
+    };
+    try visitFunctions(&ctr, Counter.onName);
+    try t.expectEqual(@as(usize, 1), ctr.cols);
+    try t.expectEqual(@as(usize, 1), ctr.rows);
+    try t.expectEqual(@as(usize, 1), ctr.row_from_id);
 }

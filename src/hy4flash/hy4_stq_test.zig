@@ -4109,3 +4109,95 @@ test "hy4 rows: linearF32 chunks 17..32 rows across 2x16 hy4_row dispatches bit-
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(solo_buf[0..want_len]), got_bytes);
     }
 }
+
+test "hy4 stq: EmbedGather validates malformed shapes, accounts for Blocks in cacheBytes, and eliminates duplicate embed PSOs" {
+    const hy4_embed = @import("hy4_embed.zig");
+    const hy4_metallib = @import("metallib.zig");
+    const exl3 = @import("sushi_exl3");
+
+    // Live Drift #1: Hy4 shares `exl3.stq_embed.Gather` and has zero duplicate `hy4_embed_*` PSOs.
+    try testing.expect(hy4_embed.Gather == exl3.stq_embed.Gather);
+    for (hy4_metallib.specs) |sp| {
+        try testing.expect(!std.mem.startsWith(u8, sp.name, "hy4_embed_"));
+    }
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const dec = exl3.format.Decode.tabled(.spec1, .w15);
+
+    // Live Drift #4: Hy4 now enforces full shape validation (128-alignment, packed rate, scale sizes).
+    var bad_vocab_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bad_vocab_w);
+    try mlx.check(mlx.mlx_zeros(&bad_vocab_w, &[_]c_int{ 1, 8, 4, 64 }, 4, .uint16, s));
+    var ok_suh = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ok_suh);
+    try mlx.check(mlx.mlx_zeros(&ok_suh, &[_]c_int{ 1, 128 }, 2, .float16, s));
+    var short_svh = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(short_svh);
+    try mlx.check(mlx.mlx_zeros(&short_svh, &[_]c_int{ 1, 64 }, 2, .float16, s));
+    try testing.expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+        .w = bad_vocab_w,
+        .suh = ok_suh,
+        .svh = short_svh,
+        .dec = dec,
+    }, 0));
+
+    var bad_dim_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bad_dim_w);
+    try mlx.check(mlx.mlx_zeros(&bad_dim_w, &[_]c_int{ 1, 2, 8, 64 }, 4, .uint16, s));
+    var short_suh = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(short_suh);
+    try mlx.check(mlx.mlx_zeros(&short_suh, &[_]c_int{ 1, 32 }, 2, .float16, s));
+    var ok_svh = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ok_svh);
+    try mlx.check(mlx.mlx_zeros(&ok_svh, &[_]c_int{ 1, 128 }, 2, .float16, s));
+    try testing.expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+        .w = bad_dim_w,
+        .suh = short_suh,
+        .svh = ok_svh,
+        .dec = dec,
+    }, 0));
+
+    var bad_n_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bad_n_w);
+    try mlx.check(mlx.mlx_zeros(&bad_n_w, &[_]c_int{ 1, 8, 8, 7 }, 4, .uint16, s));
+    try testing.expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+        .w = bad_n_w,
+        .suh = ok_suh,
+        .svh = ok_svh,
+        .dec = dec,
+    }, 0));
+
+    var ok_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ok_w);
+    try mlx.check(mlx.mlx_zeros(&ok_w, &[_]c_int{ 1, 8, 8, 64 }, 4, .uint16, s));
+    try testing.expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+        .w = ok_w,
+        .suh = short_suh,
+        .svh = ok_svh,
+        .dec = dec,
+    }, 0));
+
+    var plain = try hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+        .w = ok_w,
+        .suh = ok_suh,
+        .svh = ok_svh,
+        .dec = dec,
+    }, 0);
+    defer plain.deinit(testing.allocator);
+    var out: [2 * 128]f32 = @splat(0);
+    try testing.expectError(error.TokenOutOfRange, plain.rows(testing.allocator, &.{ 0, 128 }, &out));
+
+    // Cache bytes include `@sizeOf(Blocks)` and match `bytes()` delta.
+    const block_bytes: u64 = 128 * 128 * @sizeOf(f32);
+    var cached = try hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+        .w = ok_w,
+        .suh = ok_suh,
+        .svh = ok_svh,
+        .dec = dec,
+    }, 2 * block_bytes);
+    defer cached.deinit(testing.allocator);
+    const expected_cache = 2 * (block_bytes + @sizeOf(u32) + @sizeOf(u64)) + @sizeOf(hy4_stq.EmbedGather.Blocks);
+    try testing.expectEqual(expected_cache, hy4_stq.EmbedGather.cacheBytes(128, 2 * block_bytes));
+    try testing.expectEqual(plain.bytes() + expected_cache, cached.bytes());
+}

@@ -49,6 +49,8 @@ pub const Ragged = rate_groups.Ragged;
 pub const linear = @import("linear.zig");
 pub const trunk_gemm = @import("trunk_gemm.zig");
 pub const trunk = @import("trunk.zig");
+pub const stq_bank = @import("stq_bank.zig");
+pub const stq_embed = @import("stq_embed.zig");
 pub const side_cache = @import("side_cache.zig");
 pub const Bank = struct { gate: Proj, up: Proj, down: Proj };
 
@@ -638,6 +640,8 @@ test {
     _ = @import("sorted_windows.zig");
     _ = codebook_tables;
     _ = trunk;
+    _ = stq_bank;
+    _ = stq_embed;
     _ = group_layout;
 }
 
