@@ -603,6 +603,19 @@ fn byteOffset(t: *const Tensor) usize {
     return t.store.at + t.offset;
 }
 
+fn gemvWideKernel(c: Call, lanes: usize, vecs: usize, has_batch: bool) Error!metal.Pipeline {
+    var name_buf: [96]u8 = undefined;
+    const name = try stock.named(&name_buf, "gemv_wide_fc_{s}_kl{d}", .{ try stock.typeName(c.out.dtype), lanes });
+    var hash_buf: [128]u8 = undefined;
+    const hash = try stock.named(&hash_buf, "{s}_nv{d}_nc{d}_axpby0", .{ name, vecs, @intFromBool(has_batch) });
+    return stock.kernelConstants(
+        name,
+        hash,
+        &.{ .{ .index = 0, .value = has_batch }, .{ .index = 1, .value = false } },
+        &.{.{ .index = 2, .value = @intCast(vecs) }},
+    );
+}
+
 /// MLX's `gemv_wide`: up to fifteen rows against a transposed half-precision weight, the weight streamed once per
 /// five rows. False when the plan does not apply.
 fn gemvWide(c: Call) Error!bool {
@@ -624,16 +637,20 @@ fn gemvWide(c: Call) Error!bool {
     const lanes: usize = if (full_simd) 32 else 16;
     const has_batch = c.batches.n != 1;
 
-    var name_buf: [96]u8 = undefined;
-    const name = try stock.named(&name_buf, "gemv_wide_fc_{s}_kl{d}", .{ try stock.typeName(c.out.dtype), lanes });
-    var hash_buf: [128]u8 = undefined;
-    const hash = try stock.named(&hash_buf, "{s}_nv{d}_nc{d}_axpby0", .{ name, vecs, @intFromBool(has_batch) });
-    const kern = try stock.kernelConstants(
-        name,
-        hash,
-        &.{ .{ .index = 0, .value = has_batch }, .{ .index = 1, .value = false } },
-        &.{.{ .index = 2, .value = @intCast(vecs) }},
-    );
+    const kern = try gemvWideKernel(c, lanes, vecs, has_batch);
+    // Warm sibling (lanes, vecs) specializations before seal so unprobed small-M widths
+    // (e.g. M=3 on M5 NAX, M=3..6 on M3/M4) never compile late pipelines after `core.seal()`.
+    if (!core.sealed and !core.dryNoPipeline()) {
+        const max_v: usize = if (c.g.nax) 3 else 5;
+        for (2..max_v + 1) |v| {
+            if (lanes != 32 or v != vecs) _ = gemvWideKernel(c, 32, v, has_batch) catch {};
+        }
+        if (!c.g.nax and c.n > 64) {
+            for (3..6) |v| {
+                if (lanes != 16 or v != vecs) _ = gemvWideKernel(c, 16, v, has_batch) catch {};
+            }
+        }
+    }
     const p = try core.pass();
     p.pipeline(kern);
     core.bind(p, mat.t, 0);
