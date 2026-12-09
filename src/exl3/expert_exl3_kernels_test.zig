@@ -3387,7 +3387,7 @@ fn weightReaderBatch(
     const alloc = arena.allocator();
     var slot: ?mlx.mlx_fast_metal_kernel = null;
     const base_name = comptime "exl3_ktest_batch_" ++ tag ++ kernel_src.cbSuffix(cb) ++ kernel_src.winSuffix(win) ++ (if (raw) "_raw" else "_weights");
-    const k = try kernels.getNamedKernel(&slot, (try kernel_src.tableKernelName(alloc, cb, base_name)).ptr, &.{"trellis"}, &.{"result"}, source, try kernel_src.withTableRows(alloc, cb, header));
+    const k = try kernels.getNamedKernel(&slot, (try kernel_src.tableKernelName(alloc, dec, base_name)).ptr, &.{"trellis"}, &.{"result"}, source, try kernel_src.withTableRows(alloc, dec, header));
     defer _ = mlx.mlx_fast_metal_kernel_free(k);
 
     const max_n = comptime blk: {
@@ -5687,7 +5687,7 @@ test "exl3 int8 nax parity matches f16 nax across codebooks, rates, shapes, and 
     const ms = mlx.gpuStream();
     const was_eng = mlx.engine.enabled;
     defer mlx.engine.enabled = was_eng;
-    const was_dec = kernels.active_decode;
+    const was_dec = kernels.activeDecode();
     defer kernels.setDecodeParams(was_dec);
     const was_simdmat = kernels.gemm_simdmat_force;
     defer kernels.gemm_simdmat_force = was_simdmat;
@@ -5962,7 +5962,7 @@ test "exl3 i8 quantize & nax: bf16 tiny normal, subnormal, huge finite, and NaN/
     const t = std.testing;
     const alloc = t.allocator;
     const s = mlx.gpuStream();
-    const prev_dec = kernels.active_decode;
+    const prev_dec = kernels.activeDecode();
     defer kernels.setDecodeParams(prev_dec);
     kernels.setDecodeParams(kernels.SPEC1_W15);
     try kernels.SPEC1_W15.requireTable();
@@ -6066,7 +6066,7 @@ test "exl3 dense i8 nax: batched groups > 1 matches fp16 sorted reference across
     const t = std.testing;
     const alloc = t.allocator;
     const s = mlx.gpuStream();
-    const prev_dec = kernels.active_decode;
+    const prev_dec = kernels.activeDecode();
     defer kernels.setDecodeParams(prev_dec);
     kernels.setDecodeParams(kernels.SPEC1_W15);
     try kernels.SPEC1_W15.requireTable();
@@ -6384,7 +6384,7 @@ test "exl3 row32 i8 & bf16: parity across tail M=1..32, nsplit, codebooks, rates
     const s = mlx.gpuStream();
     const was_eng = mlx.engine.enabled;
     defer mlx.engine.enabled = was_eng;
-    const prev_dec = kernels.active_decode;
+    const prev_dec = kernels.activeDecode();
     defer kernels.setDecodeParams(prev_dec);
 
     var prng = std.Random.DefaultPrng.init(0x32a8_9911);
@@ -6706,7 +6706,7 @@ test "exl3 row32 i8 & bf16: groups > 1 (4 and 8) batched dense parity across tai
     if (!kernels.gemmNaxAvailable()) return error.SkipZigTest;
     const t = std.testing;
     const alloc = t.allocator;
-    const prev_dec = kernels.active_decode;
+    const prev_dec = kernels.activeDecode();
     defer kernels.setDecodeParams(prev_dec);
     try kernels.SPEC1_W15.requireTable();
     kernels.setDecodeParams(kernels.SPEC1_W15);
@@ -6887,7 +6887,7 @@ test "exl3 row32 i8: zero, bf16 tiny/subnormal, huge finite, NaN/Inf, and zero c
     const alloc = t.allocator;
     const prev_eng = mlx.engine.enabled;
     defer mlx.engine.enabled = prev_eng;
-    const prev_dec = kernels.active_decode;
+    const prev_dec = kernels.activeDecode();
     defer kernels.setDecodeParams(prev_dec);
     try kernels.SPEC1_W15.requireTable();
     kernels.setDecodeParams(kernels.SPEC1_W15);
@@ -7107,7 +7107,7 @@ test "exl3 row32: host shape/dtype guards and Cooler unentered side-scope slots 
     const t = std.testing;
     const alloc = t.allocator;
     const s = mlx.gpuStream();
-    const prev_dec = kernels.active_decode;
+    const prev_dec = kernels.activeDecode();
     defer kernels.setDecodeParams(prev_dec);
     try kernels.SPEC1_W15.requireTable();
     kernels.setDecodeParams(kernels.SPEC1_W15);
@@ -7336,7 +7336,7 @@ test "exl3 dense i8 fast: decode-once BM=32 BN=128 bit-exact inner and fused epi
     const t = std.testing;
     const alloc = t.allocator;
     const s = mlx.gpuStream();
-    const prev_dec = kernels.active_decode;
+    const prev_dec = kernels.activeDecode();
     const prev_fast = kernels.dense_i8_fast_force;
     defer {
         kernels.setDecodeParams(prev_dec);
@@ -7486,7 +7486,7 @@ test "exl3 dense i8 fast: column slices OT_STRIDE/OT_LO, bf16/f16/f32 outputs, R
     const alloc = t.allocator;
     const prev_eng = mlx.engine.enabled;
     const prev_poison = mlx.engine.poison.byte;
-    const prev_dec = kernels.active_decode;
+    const prev_dec = kernels.activeDecode();
     const prev_fast = kernels.dense_i8_fast_force;
     defer {
         kernels.setDecodeParams(prev_dec);
@@ -7682,7 +7682,7 @@ test "exl3 moe_i8_bn64: multi-expert window runs with inactive SGs, KB=1..3, til
     const moe_i8_bn64 = @import("moe_i8_bn64.zig");
     const prev_eng = mlx.engine.enabled;
     const prev_poison = mlx.engine.poison.byte;
-    const prev_dec = kernels.active_decode;
+    const prev_dec = kernels.activeDecode();
     defer {
         kernels.setDecodeParams(prev_dec);
         mlx.engine.poison.byte = prev_poison;

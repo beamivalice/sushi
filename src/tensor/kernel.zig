@@ -112,7 +112,6 @@ const Recent = struct {
     }
 };
 
-
 var next_def: u64 = 1;
 
 /// A kernel as its maker gave it.
@@ -145,23 +144,27 @@ pub const Def = struct {
         errdefer gpa.free(dup_inputs);
         const dup_outputs = try gpa.alloc([]u8, outputs.len);
         errdefer gpa.free(dup_outputs);
-        const dup_source = try gpa.dupe(u8, source);
-        errdefer gpa.free(dup_source);
-        const dup_header = try gpa.dupe(u8, header);
-        errdefer gpa.free(dup_header);
+        const dup_source: []u8 = if (source.len > 0) try gpa.dupe(u8, source) else &.{};
+        errdefer if (dup_source.len > 0) gpa.free(dup_source);
+        const dup_header: []u8 = if (header.len > 0) try gpa.dupe(u8, header) else &.{};
+        errdefer if (dup_header.len > 0) gpa.free(dup_header);
         const shape_infos = try gpa.alloc([3]bool, inputs.len);
         errdefer gpa.free(shape_infos);
-        const stripped = try custom.stripComments(gpa, source);
-        defer gpa.free(stripped);
+        const stripped: ?[]u8 = if (source.len > 0) try custom.stripComments(gpa, source) else null;
+        defer if (stripped) |s| gpa.free(s);
         var in_done: usize = 0;
         errdefer for (dup_inputs[0..in_done]) |s| gpa.free(s);
         for (inputs, 0..) |n, i| {
             dup_inputs[i] = try gpa.dupe(u8, n);
             in_done += 1;
-            inline for (.{ "_shape", "_strides", "_ndim" }, 0..) |suffix, k| {
-                const needle = try std.mem.concat(gpa, u8, &.{ n, suffix });
-                defer gpa.free(needle);
-                shape_infos[i][k] = std.mem.indexOf(u8, stripped, needle) != null;
+            if (stripped) |st| {
+                inline for (.{ "_shape", "_strides", "_ndim" }, 0..) |suffix, k| {
+                    const needle = try std.mem.concat(gpa, u8, &.{ n, suffix });
+                    defer gpa.free(needle);
+                    shape_infos[i][k] = std.mem.indexOf(u8, st, needle) != null;
+                }
+            } else {
+                shape_infos[i] = .{ false, false, false };
             }
         }
         var out_done: usize = 0;
@@ -185,6 +188,15 @@ pub const Def = struct {
         return d;
     }
 
+    /// Lightweight `Def` for a precompiled `sushi.metallib` kernel: skips duplicating unused MSL
+    /// `source`/`header` strings and skips comment-stripping scans by taking `shape_infos` directly.
+    pub fn createPrecompiled(name: []const u8, inputs: []const []const u8, outputs: []const []const u8, shape_infos: []const [3]bool, ensure_row_contiguous: bool) !*Def {
+        if (shape_infos.len != 0 and shape_infos.len != inputs.len) return error.TensorShape;
+        const d = try create(name, inputs, outputs, "", "", ensure_row_contiguous, false);
+        if (shape_infos.len == inputs.len) @memcpy(d.shape_infos, shape_infos);
+        return d;
+    }
+
     /// Frees a `Def` and its owned metadata (pipelines in `instances` are borrowed from `stock`).
     pub fn destroy(d: *Def) void {
         var it = d.instances.keyIterator();
@@ -195,8 +207,8 @@ pub const Def = struct {
         for (d.outputs) |s| gpa.free(s);
         gpa.free(d.outputs);
         gpa.free(d.name);
-        gpa.free(d.source);
-        gpa.free(d.header);
+        if (d.source.len > 0) gpa.free(d.source);
+        if (d.header.len > 0) gpa.free(d.header);
         gpa.free(d.shape_infos);
         gpa.destroy(d);
     }
@@ -238,14 +250,14 @@ fn pipelineOf(def: *Def, inputs: []const *Tensor, cfg: *Config) !metal.Pipeline 
 
 fn sigMatches(sig: *const [2 * max_inputs]u8, inputs: []const *Tensor) bool {
     for (inputs, 0..) |in, i| {
-        if (sig[2 * i] != @as(u8, @intCast(@intFromEnum(in.dtype))) or sig[2 * i + 1] != passing(in)) return false;
+        if (sig[2 * i] != @as(u8, @intCast(@backingInt(in.dtype))) or sig[2 * i + 1] != passing(in)) return false;
     }
     return true;
 }
 
 fn fillSig(sig: *[2 * max_inputs]u8, inputs: []const *Tensor) void {
     for (inputs, 0..) |in, i| {
-        sig[2 * i] = @intCast(@intFromEnum(in.dtype));
+        sig[2 * i] = @intCast(@backingInt(in.dtype));
         sig[2 * i + 1] = passing(in);
     }
 }
@@ -272,16 +284,16 @@ fn instanceOf(def: *Def, inputs: []const *Tensor, cfg: *const Config) !metal.Pip
         switch (arg.value) {
             .int => |v| try key_buf.print(gpa, "i{d}", .{v}),
             .boolean => |v| try key_buf.print(gpa, "b{d}", .{@intFromBool(v)}),
-            .dtype => |d| try key_buf.print(gpa, "t{d}", .{@intFromEnum(d)}),
+            .dtype => |d| try key_buf.print(gpa, "t{d}", .{@backingInt(d)}),
         }
         try key_buf.append(gpa, 0);
     }
     try key_buf.append(gpa, 1);
     for (inputs) |in| {
-        try key_buf.append(gpa, @intCast(@intFromEnum(in.dtype)));
+        try key_buf.append(gpa, @intCast(@backingInt(in.dtype)));
         try key_buf.append(gpa, passing(in));
     }
-    for (cfg.out_dtypes[0..cfg.n_out]) |d| try key_buf.append(gpa, @intCast(@intFromEnum(d)));
+    for (cfg.out_dtypes[0..cfg.n_out]) |d| try key_buf.append(gpa, @intCast(@backingInt(d)));
     if (stock.noting == null) {
         if (def.instances.get(key_buf.items)) |p| return p;
     }
@@ -297,13 +309,13 @@ fn instanceOf(def: *Def, inputs: []const *Tensor, cfg: *const Config) !metal.Pip
     for (inputs, 0..) |in, i| {
         rt_in[i] = .{
             .name = def.inputs[i],
-            .dtype = catalog.Dtype.fromInt(@intFromEnum(in.dtype)) orelse return core.refusing("a custom kernel input dtype not supported on Cooler", error.TensorDtype),
+            .dtype = catalog.Dtype.fromInt(@backingInt(in.dtype)) orelse return core.refusing("a custom kernel input dtype not supported on Cooler", error.TensorDtype),
             .scalar = in.ndim == 0,
         };
     }
     var rt_out: [max_outputs]catalog.Dtype = undefined;
     for (cfg.out_dtypes[0..cfg.n_out], 0..) |d, i| {
-        rt_out[i] = catalog.Dtype.fromInt(@intFromEnum(d)) orelse return core.refusing("a custom kernel output dtype not supported on Cooler", error.TensorDtype);
+        rt_out[i] = catalog.Dtype.fromInt(@backingInt(d)) orelse return core.refusing("a custom kernel output dtype not supported on Cooler", error.TensorDtype);
     }
     var rt_targs: [max_template_args]catalog.RuntimeTarg = undefined;
     for (cfg.targs[0..cfg.n_targs], 0..) |*arg, i| {
@@ -312,7 +324,7 @@ fn instanceOf(def: *Def, inputs: []const *Tensor, cfg: *const Config) !metal.Pip
             .value = switch (arg.value) {
                 .int => |v| .{ .int = v },
                 .boolean => |v| .{ .boolean = v },
-                .dtype => |d| .{ .dtype = catalog.Dtype.fromInt(@intFromEnum(d)) orelse return core.refusing("a custom kernel template dtype not supported on Cooler", error.TensorDtype) },
+                .dtype => |d| .{ .dtype = catalog.Dtype.fromInt(@backingInt(d)) orelse return core.refusing("a custom kernel template dtype not supported on Cooler", error.TensorDtype) },
             },
         };
     }
@@ -386,15 +398,251 @@ pub fn launchDisjoint(def: *Def, inputs: []const *Tensor, cfg: *Config, outputs:
 
 /// Total Metal buffer slots a launch binds across `inputs` (plus shape/strides/ndim descriptors) and `n_out` outputs.
 pub fn bindingSlots(def: *const Def, inputs: []const *Tensor, n_out: usize) usize {
+    return bindingSlotsFor(def.shape_infos, inputs, n_out);
+}
+
+fn bindingSlotsFor(shape_infos: []const [3]bool, inputs: []const *Tensor, n_out: usize) usize {
     var total: usize = n_out;
     for (inputs, 0..) |in, i| {
         total += 1;
-        if (in.ndim == 0) continue;
-        for (def.shape_infos[i]) |want| {
+        if (in.ndim == 0 or i >= shape_infos.len) continue;
+        for (shape_infos[i]) |want| {
             if (want) total += 1;
         }
     }
     return total;
+}
+
+/// Output tensor descriptor for `launchPrecompiled`.
+pub const OutSpec = struct {
+    shape: []const c_int,
+    dtype: Dtype,
+};
+
+/// Direct precompiled `sushi.metallib` kernel launch descriptor: resolves straight to `stock` with typed
+/// function constants, bypassing `Def` allocation, MSL string duplication, and string-name reverse parsing.
+pub const Precompiled = struct {
+    fn_name: []const u8,
+    /// Optional pre-formatted hash key for `stock.kernelConstantsMade`; formatted on the stack if empty.
+    hash_key: []const u8 = "",
+    flags: []const metal.Flag = &.{},
+    ints: []const metal.IntConstant = &.{},
+    /// Optional per-input `{ _shape, _strides, _ndim }` flags (empty means none).
+    shape_infos: []const [3]bool = &.{},
+    ensure_row_contiguous: bool = true,
+
+    /// Builds a `Precompiled` descriptor directly from a `catalog.Resolved` value using caller-owned FC buffers.
+    pub fn fromResolved(
+        resolved: *const catalog.Resolved,
+        flags_buf: *[catalog.max_fc_bools]metal.Flag,
+        ints_buf: *[catalog.max_fc_ints]metal.IntConstant,
+        ensure_row_contiguous: bool,
+    ) Precompiled {
+        for (resolved.flagSlice(), 0..) |f, i| flags_buf[i] = .{ .index = f.index, .value = f.value };
+        for (resolved.intSlice(), 0..) |c, i| ints_buf[i] = .{ .index = c.index, .value = c.value };
+        return .{
+            .fn_name = resolved.fnName(),
+            .hash_key = resolved.hashKey(),
+            .flags = flags_buf[0..resolved.n_flags],
+            .ints = ints_buf[0..resolved.n_ints],
+            .ensure_row_contiguous = ensure_row_contiguous,
+        };
+    }
+};
+
+/// Launch geometry and output descriptors for `launchPrecompiled*`.
+pub const LaunchOpts = struct {
+    grid: [3]c_int,
+    group: [3]c_int,
+    outs: []const OutSpec = &.{},
+};
+
+/// Fetches the precompiled Metal pipeline for `spec`, honoring dry recording (`core.dryNoPipeline` / `core.dryOn`).
+pub fn precompiledPipeline(spec: Precompiled) LaunchError!metal.Pipeline {
+    if (core.dryNoPipeline()) return core.dry_pipeline;
+    const made = blk: {
+        if (spec.flags.len == 0 and spec.ints.len == 0) {
+            break :blk stock.kernelMade(spec.fn_name) catch |e| return mapStockError(e);
+        }
+        var key_storage: [1024]u8 = undefined;
+        const hash_key = if (spec.hash_key.len > 0)
+            spec.hash_key
+        else
+            formatPrecompiledHashKey(&key_storage, spec.fn_name, spec.flags, spec.ints) catch return error.OutOfMemory;
+        break :blk stock.kernelConstantsMade(spec.fn_name, hash_key, spec.flags, spec.ints) catch |e| return mapStockError(e);
+    };
+    return if (core.dryOn()) core.dry_pipeline else made;
+}
+
+fn mapStockError(e: anyerror) LaunchError {
+    return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => |other| @as(LaunchError, @errorCast(other)),
+    };
+}
+
+fn formatPrecompiledHashKey(buf: []u8, fn_name: []const u8, flags: []const metal.Flag, ints_fc: []const metal.IntConstant) error{OutOfMemory}![]const u8 {
+    var w: std.ArrayList(u8) = .initBuffer(buf);
+    try w.appendSliceBounded(fn_name);
+    if (flags.len > 0 or ints_fc.len > 0) {
+        try w.appendBounded('|');
+        var first = true;
+        for (flags) |f| {
+            if (!first) try w.appendBounded(',');
+            first = false;
+            var tmp: [32]u8 = undefined;
+            const s = std.fmt.bufPrint(&tmp, "b{d}={d}", .{ f.index, @intFromBool(f.value) }) catch return error.OutOfMemory;
+            try w.appendSliceBounded(s);
+        }
+        for (ints_fc) |c| {
+            if (!first) try w.appendBounded(',');
+            first = false;
+            var tmp: [32]u8 = undefined;
+            const s = std.fmt.bufPrint(&tmp, "i{d}={d}", .{ c.index, c.value }) catch return error.OutOfMemory;
+            try w.appendSliceBounded(s);
+        }
+    }
+    return w.items;
+}
+
+/// Direct typed launch of a precompiled `sushi.metallib` function into fresh outputs (zero `Def`, zero `key_builds`).
+pub fn launchPrecompiled(spec: Precompiled, inputs: []const *Tensor, opts: LaunchOpts, outputs: []*Tensor) LaunchError!void {
+    return launchPrecompiledWith(spec, inputs, opts, outputs, .fresh);
+}
+
+/// `launchPrecompiled` writing output 0 over `into` (disjoint when `into == null`).
+pub fn launchPrecompiledInto(spec: Precompiled, inputs: []const *Tensor, opts: LaunchOpts, outputs: []*Tensor, into: ?*Tensor) LaunchError!void {
+    return launchPrecompiledWith(spec, inputs, opts, outputs, if (into) |t| .{ .into = t } else .fresh);
+}
+
+/// `launchPrecompiled` binding fresh outputs as disjoint for subsequent `launchPrecompiledInto` calls.
+pub fn launchPrecompiledDisjoint(spec: Precompiled, inputs: []const *Tensor, opts: LaunchOpts, outputs: []*Tensor) LaunchError!void {
+    return launchPrecompiledWith(spec, inputs, opts, outputs, .disjoint);
+}
+
+/// `launchPrecompiled` whose last output is the engine's counter page.
+pub fn launchPrecompiledCounted(spec: Precompiled, inputs: []const *Tensor, opts: LaunchOpts, outputs: []*Tensor) LaunchError!void {
+    return launchPrecompiledWith(spec, inputs, opts, outputs, .counted);
+}
+
+/// Direct typed in-place launch of a precompiled `sushi.metallib` function into caller-owned `dsts`.
+pub fn launchPrecompiledInPlace(spec: Precompiled, inputs: []const *Tensor, grid: [3]c_int, group: [3]c_int, dsts: []*Tensor) LaunchError!void {
+    if (inputs.len > max_inputs or dsts.len > max_outputs) return error.TensorShape;
+    if (spec.shape_infos.len != 0 and spec.shape_infos.len != inputs.len) return error.TensorShape;
+    if (bindingSlotsFor(spec.shape_infos, inputs, dsts.len) > metal.max_buffer_slots)
+        return core.refusing("a kernel launch binds more buffer slots than Metal allows", error.TensorUnsupported);
+
+    var bound: [max_inputs]*Tensor = undefined;
+    var copied: [max_inputs]bool = @splat(false);
+    var n_bound: usize = 0;
+    defer for (bound[0..n_bound], copied[0..n_bound]) |t, c| {
+        if (c) core.release(t);
+    };
+    try bindInputs(inputs, spec.ensure_row_contiguous, &bound, &copied, &n_bound);
+
+    const pipeline = try precompiledPipeline(spec);
+    try checkThreadGroup(spec.fn_name, pipeline, group);
+
+    for (dsts) |dst| {
+        if (dst.pending != null) try ops.settle(dst);
+        const in_place = !dst.repeats() and dst.rowContiguous() and try core.sole(dst.store);
+        if (!in_place) core.adopt(dst, try ops.contiguousCopy(dst));
+        core.countUpdate(in_place);
+    }
+
+    try bindAndDispatch(pipeline, bound[0..n_bound], spec.shape_infos, dsts, .fresh, grid, group);
+}
+
+fn launchPrecompiledWith(spec: Precompiled, inputs: []const *Tensor, opts: LaunchOpts, outputs: []*Tensor, how: Outputs) LaunchError!void {
+    if (core.intoArmed()) |dst| for (inputs) |in| if (in.store == dst) return core.refusing("a launch whose output `into` names reads it too", error.TensorUnsupported);
+    if (inputs.len > max_inputs or opts.outs.len > max_outputs or outputs.len != opts.outs.len) return error.TensorShape;
+    if (spec.shape_infos.len != 0 and spec.shape_infos.len != inputs.len) return error.TensorShape;
+    if (bindingSlotsFor(spec.shape_infos, inputs, opts.outs.len) > metal.max_buffer_slots)
+        return core.refusing("a kernel launch binds more buffer slots than Metal allows", error.TensorUnsupported);
+
+    var bound: [max_inputs]*Tensor = undefined;
+    var copied: [max_inputs]bool = @splat(false);
+    var n_bound: usize = 0;
+    defer for (bound[0..n_bound], copied[0..n_bound]) |t, c| {
+        if (c) core.release(t);
+    };
+    try bindInputs(inputs, spec.ensure_row_contiguous, &bound, &copied, &n_bound);
+
+    const pipeline = try precompiledPipeline(spec);
+    try checkThreadGroup(spec.fn_name, pipeline, opts.group);
+
+    var made: usize = 0;
+    errdefer for (outputs[0..made]) |t| core.release(t);
+    for (opts.outs, 0..) |os, i| {
+        if (os.shape.len > core.max_dims) return error.TensorShape;
+        outputs[i] = if (how == .into and i == 0) blk: {
+            const t = how.into;
+            if (t.dtype != os.dtype or t.ndim != os.shape.len or !t.rowContiguous()) return error.TensorShape;
+            for (t.shape[0..t.ndim], os.shape) |a, b| if (a != b) return error.TensorShape;
+            break :blk try core.share(t);
+        } else if (how == .counted and i + 1 == opts.outs.len) blk: {
+            if (os.dtype != .uint32 or os.shape.len != 1 or os.shape[0] != core.counter_page_words) return error.TensorShape;
+            break :blk try core.counterPage();
+        } else try core.freshOut(os.dtype, os.shape);
+        made += 1;
+    }
+
+    try bindAndDispatch(pipeline, bound[0..n_bound], spec.shape_infos, outputs, how, opts.grid, opts.group);
+}
+
+fn bindInputs(inputs: []const *Tensor, ensure_row_contiguous: bool, bound: *[max_inputs]*Tensor, copied: *[max_inputs]bool, n_bound: *usize) LaunchError!void {
+    for (inputs) |in| {
+        if (ensure_row_contiguous and !in.rowContiguous()) {
+            bound[n_bound.*] = try ops.contiguousCopy(in);
+            copied[n_bound.*] = true;
+        } else bound[n_bound.*] = in;
+        n_bound.* += 1;
+    }
+}
+
+fn checkThreadGroup(name: []const u8, pipeline: metal.Pipeline, group: [3]c_int) LaunchError!void {
+    const threads = @as(usize, @intCast(group[0])) * @as(usize, @intCast(group[1])) * @as(usize, @intCast(group[2]));
+    const granted = if (std.mem.startsWith(u8, name, grant_cap_name)) @min(pipeline.max_threads, grant_cap) else pipeline.max_threads;
+    if (threads > granted) {
+        refused_limit = granted;
+        refused_threads = threads;
+        return error.ThreadGroupTooLarge;
+    }
+}
+
+fn bindAndDispatch(pipeline: metal.Pipeline, bound: []const *Tensor, shape_infos: []const [3]bool, outputs: []const *Tensor, how: Outputs, grid_i: [3]c_int, group_i: [3]c_int) LaunchError!void {
+    const p = try core.pass();
+    p.pipeline(pipeline);
+    var index: usize = 0;
+    for (bound, 0..) |in, i| {
+        core.bind(p, in, index);
+        index += 1;
+        if (in.ndim == 0 or i >= shape_infos.len) continue;
+        if (shape_infos[i][0]) {
+            p.bytes(std.mem.sliceAsBytes(in.shape[0..in.ndim]), index);
+            index += 1;
+        }
+        if (shape_infos[i][1]) {
+            var strides: [core.max_dims]i64 = undefined;
+            for (in.strides[0..in.ndim], 0..) |s, k| strides[k] = @intCast(s);
+            p.bytes(std.mem.sliceAsBytes(strides[0..in.ndim]), index);
+            index += 1;
+        }
+        if (shape_infos[i][2]) {
+            p.constant(@as(c_int, in.ndim), index);
+            index += 1;
+        }
+    }
+    for (outputs, 0..) |out, i| {
+        if ((how == .into and i == 0) or how == .disjoint) core.bindOutDisjoint(p, out, index) else core.bindOut(p, out, index);
+        index += 1;
+    }
+    const grid: metal.Size = .{ .x = @intCast(grid_i[0]), .y = @intCast(grid_i[1]), .z = @intCast(grid_i[2]) };
+    core.dispatch(p, grid, .{
+        .x = @min(@as(usize, @intCast(group_i[0])), grid.x),
+        .y = @min(@as(usize, @intCast(group_i[1])), grid.y),
+        .z = @min(@as(usize, @intCast(group_i[2])), grid.z),
+    });
 }
 
 /// `launch` writing its outputs into `dsts`, the caller's tensors, instead of new ones: a pending update is settled
@@ -414,22 +662,10 @@ pub fn launchInPlace(def: *Def, inputs: []const *Tensor, cfg: *Config, dsts: []*
     defer for (bound[0..n_bound], copied[0..n_bound]) |t, c| {
         if (c) core.release(t);
     };
-    for (inputs) |in| {
-        if (def.ensure_row_contiguous and !in.rowContiguous()) {
-            bound[n_bound] = try ops.contiguousCopy(in);
-            copied[n_bound] = true;
-        } else bound[n_bound] = in;
-        n_bound += 1;
-    }
+    try bindInputs(inputs, def.ensure_row_contiguous, &bound, &copied, &n_bound);
 
     const pipeline = try launchPipeline(def, bound[0..n_bound], cfg);
-    const threads = @as(usize, @intCast(cfg.group[0])) * @as(usize, @intCast(cfg.group[1])) * @as(usize, @intCast(cfg.group[2]));
-    const granted = if (std.mem.startsWith(u8, def.name, grant_cap_name)) @min(pipeline.max_threads, grant_cap) else pipeline.max_threads;
-    if (threads > granted) {
-        refused_limit = granted;
-        refused_threads = threads;
-        return error.ThreadGroupTooLarge;
-    }
+    try checkThreadGroup(def.name, pipeline, cfg.group);
 
     for (dsts) |dst| {
         if (dst.pending != null) try ops.settle(dst);
@@ -438,38 +674,7 @@ pub fn launchInPlace(def: *Def, inputs: []const *Tensor, cfg: *Config, dsts: []*
         core.countUpdate(in_place);
     }
 
-    const p = try core.pass();
-    p.pipeline(pipeline);
-    var index: usize = 0;
-    for (bound[0..n_bound], 0..) |in, i| {
-        core.bind(p, in, index);
-        index += 1;
-        if (in.ndim == 0) continue;
-        if (def.shape_infos[i][0]) {
-            p.bytes(std.mem.sliceAsBytes(in.shape[0..in.ndim]), index);
-            index += 1;
-        }
-        if (def.shape_infos[i][1]) {
-            var strides: [core.max_dims]i64 = undefined;
-            for (in.strides[0..in.ndim], 0..) |s, k| strides[k] = @intCast(s);
-            p.bytes(std.mem.sliceAsBytes(strides[0..in.ndim]), index);
-            index += 1;
-        }
-        if (def.shape_infos[i][2]) {
-            p.constant(@as(c_int, in.ndim), index);
-            index += 1;
-        }
-    }
-    for (dsts) |dst| {
-        core.bindOut(p, dst, index);
-        index += 1;
-    }
-    const grid: metal.Size = .{ .x = @intCast(cfg.grid[0]), .y = @intCast(cfg.grid[1]), .z = @intCast(cfg.grid[2]) };
-    core.dispatch(p, grid, .{
-        .x = @min(@as(usize, @intCast(cfg.group[0])), grid.x),
-        .y = @min(@as(usize, @intCast(cfg.group[1])), grid.y),
-        .z = @min(@as(usize, @intCast(cfg.group[2])), grid.z),
-    });
+    try bindAndDispatch(pipeline, bound[0..n_bound], def.shape_infos, dsts, .fresh, cfg.grid, cfg.group);
 }
 
 /// `launch` whose last output (u32 [core.counter_page_words]) is the engine's counter page, read and written: counted
@@ -497,22 +702,10 @@ fn launchWith(def: *Def, inputs: []const *Tensor, cfg: *Config, outputs: []*Tens
     defer for (bound[0..n_bound], copied[0..n_bound]) |t, c| {
         if (c) core.release(t);
     };
-    for (inputs) |in| {
-        if (def.ensure_row_contiguous and !in.rowContiguous()) {
-            bound[n_bound] = try ops.contiguousCopy(in);
-            copied[n_bound] = true;
-        } else bound[n_bound] = in;
-        n_bound += 1;
-    }
+    try bindInputs(inputs, def.ensure_row_contiguous, &bound, &copied, &n_bound);
 
     const pipeline = try launchPipeline(def, bound[0..n_bound], cfg);
-    const threads = @as(usize, @intCast(cfg.group[0])) * @as(usize, @intCast(cfg.group[1])) * @as(usize, @intCast(cfg.group[2]));
-    const granted = if (std.mem.startsWith(u8, def.name, grant_cap_name)) @min(pipeline.max_threads, grant_cap) else pipeline.max_threads;
-    if (threads > granted) {
-        refused_limit = granted;
-        refused_threads = threads;
-        return error.ThreadGroupTooLarge;
-    }
+    try checkThreadGroup(def.name, pipeline, cfg.group);
 
     var made: usize = 0;
     errdefer for (outputs[0..made]) |t| core.release(t);
@@ -531,38 +724,7 @@ fn launchWith(def: *Def, inputs: []const *Tensor, cfg: *Config, outputs: []*Tens
         made += 1;
     }
 
-    const p = try core.pass();
-    p.pipeline(pipeline);
-    var index: usize = 0;
-    for (bound[0..n_bound], 0..) |in, i| {
-        core.bind(p, in, index);
-        index += 1;
-        if (in.ndim == 0) continue;
-        if (def.shape_infos[i][0]) {
-            p.bytes(std.mem.sliceAsBytes(in.shape[0..in.ndim]), index);
-            index += 1;
-        }
-        if (def.shape_infos[i][1]) {
-            var strides: [core.max_dims]i64 = undefined;
-            for (in.strides[0..in.ndim], 0..) |s, k| strides[k] = @intCast(s);
-            p.bytes(std.mem.sliceAsBytes(strides[0..in.ndim]), index);
-            index += 1;
-        }
-        if (def.shape_infos[i][2]) {
-            p.constant(@as(c_int, in.ndim), index);
-            index += 1;
-        }
-    }
-    for (outputs, 0..) |out, i| {
-        if ((how == .into and i == 0) or how == .disjoint) core.bindOutDisjoint(p, out, index) else core.bindOut(p, out, index);
-        index += 1;
-    }
-    const grid: metal.Size = .{ .x = @intCast(cfg.grid[0]), .y = @intCast(cfg.grid[1]), .z = @intCast(cfg.grid[2]) };
-    core.dispatch(p, grid, .{
-        .x = @min(@as(usize, @intCast(cfg.group[0])), grid.x),
-        .y = @min(@as(usize, @intCast(cfg.group[1])), grid.y),
-        .z = @min(@as(usize, @intCast(cfg.group[2])), grid.z),
-    });
+    try bindAndDispatch(pipeline, bound[0..n_bound], def.shape_infos, outputs, how, cfg.grid, cfg.group);
 }
 
 // ── Tests ──
@@ -983,4 +1145,64 @@ test "kernel: launch and launchInPlace refuse binding counts past Metal buffer s
     defer core.release(dst);
     var dsts = [_]*Tensor{dst};
     try testing.expectError(error.TensorUnsupported, launchInPlace(def, &ins, &cfg, &dsts));
+}
+
+test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero source duplication and zero key builds" {
+    try mlx.requireGpu();
+    // 1. Def.createPrecompiled skips source/header duplication and preserves explicit shape_infos.
+    const pre_def = try Def.createPrecompiled("sushi_test_add", &.{"x"}, &.{"out"}, &.{.{ true, false, false }}, true);
+    defer pre_def.destroy();
+    try testing.expectEqual(@as(usize, 0), pre_def.source.len);
+    try testing.expectEqual(@as(usize, 0), pre_def.header.len);
+    try testing.expectEqual([3]bool{ true, false, false }, pre_def.shape_infos[0]);
+
+    // 2. Direct launchPrecompiled via catalog.Resolved (fresh + in-place) builds zero instance keys.
+    var resolved: catalog.Resolved = .{};
+    const rt_in = [_]catalog.RuntimeInput{.{ .name = "x", .dtype = .float32 }};
+    const rt_targs = [_]catalog.RuntimeTarg{.{ .name = "K", .value = .{ .int = 77 } }};
+    try testing.expect(catalog.resolve("sushi_test_add", &rt_in, &.{.float32}, &rt_targs, &resolved));
+
+    var flags_buf: [catalog.max_fc_bools]metal.Flag = undefined;
+    var ints_buf: [catalog.max_fc_ints]metal.IntConstant = undefined;
+    const spec = Precompiled.fromResolved(&resolved, &flags_buf, &ints_buf, true);
+
+    const x = try floats(&.{ 1, 2, 3, 4 });
+    defer core.release(x);
+    const keys_before = key_builds;
+    var out: [1]*Tensor = undefined;
+    try launchPrecompiled(spec, &.{x}, .{
+        .grid = .{ 4, 1, 1 },
+        .group = .{ 4, 1, 1 },
+        .outs = &.{.{ .shape = &.{4}, .dtype = .float32 }},
+    }, &out);
+    defer core.release(out[0]);
+    try testing.expectEqual(keys_before, key_builds);
+    try testing.expectEqual([4]f32{ 78, 79, 80, 81 }, std.mem.bytesAsSlice(f32, try core.hostBytes(out[0]))[0..4].*);
+
+    // 3. Direct launchPrecompiled without pre-built hash_key (stack-formatted FC hash key) + in-place launch.
+    const direct_spec: Precompiled = .{
+        .fn_name = resolved.fnName(),
+        .flags = flags_buf[0..resolved.n_flags],
+        .ints = ints_buf[0..resolved.n_ints],
+    };
+    const dst = try floats(&.{ 0, 0, 0, 0 });
+    defer core.release(dst);
+    var dsts = [_]*Tensor{dst};
+    try launchPrecompiledInPlace(direct_spec, &.{x}, .{ 4, 1, 1 }, .{ 4, 1, 1 }, &dsts);
+    try testing.expectEqual(keys_before, key_builds);
+    try testing.expectEqual([4]f32{ 78, 79, 80, 81 }, std.mem.bytesAsSlice(f32, try core.hostBytes(dst))[0..4].*);
+
+    // 4. Slot-cap guard on launchPrecompiled.
+    const many_shapes: [8][3]bool = @splat(.{ true, true, true });
+    const over_spec: Precompiled = .{
+        .fn_name = resolved.fnName(),
+        .shape_infos = &many_shapes,
+    };
+    const ins8 = [_]*Tensor{ x, x, x, x, x, x, x, x };
+    var over_out: [1]*Tensor = undefined;
+    try testing.expectError(error.TensorUnsupported, launchPrecompiled(over_spec, &ins8, .{
+        .grid = .{ 1, 1, 1 },
+        .group = .{ 1, 1, 1 },
+        .outs = &.{.{ .shape = &.{1}, .dtype = .float32 }},
+    }, &over_out));
 }

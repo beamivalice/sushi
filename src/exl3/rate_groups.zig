@@ -499,7 +499,7 @@ const KernelEntry = struct {
 var kernel_cache: std.ArrayList(KernelEntry) = .empty;
 
 fn header(alloc: std.mem.Allocator, dec: exl3.Decode) ![:0]const u8 {
-    return kernel_src.codebookHeader(alloc, dec.codebook, dec.window, false, "", "");
+    return kernel_src.codebookHeader(alloc, dec, false, "", "");
 }
 
 /// A kernel per (codebook, window, table, rate classes): the name spells all four, since MLX keys its
@@ -1033,9 +1033,6 @@ pub fn sharedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8)
 }
 
 pub fn headerOf(alloc: std.mem.Allocator, dec: exl3.Decode) ![:0]const u8 {
-    const prev = kernels.activeDecode();
-    kernels.setDecodeParams(dec);
-    defer kernels.setDecodeParams(prev);
     return header(alloc, dec);
 }
 

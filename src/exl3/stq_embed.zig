@@ -9,7 +9,6 @@ const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
 const format = @import("expert_exl3.zig");
-const kernels = @import("expert_exl3_kernels.zig");
 const trunk_gemm = @import("trunk_gemm.zig");
 const stq_bank = @import("stq_bank.zig");
 const Arr = mlx.mlx_array;
@@ -414,12 +413,7 @@ pub const Gather = struct {
             };
             const idx = try o.own(try host_side.made(mlx.mlx_array_new_data(tiles.ptr, &[_]c_int{ci(nb * 8)}, 1, .int32)));
             const sub = try o.contiguous(try o.take(b.w, idx, 2));
-            const dense = blk: {
-                const previous = kernels.active_decode;
-                defer kernels.active_decode = previous;
-                kernels.active_decode = b.dec;
-                break :blk try o.own(try trunk_gemm.decodeDense(s, sub));
-            };
+            const dense = try o.own(try trunk_gemm.decodeDenseFor(s, sub, b.dec));
             const x = try o.own(try launchOne(
                 s,
                 &cols_def,
@@ -487,12 +481,7 @@ pub const Gather = struct {
         const base = try o.mul(try o.floorDiv(id_i32, c128), c8);
         const idx = try o.add(base, off);
         const sub = try o.contiguous(try o.take(b.w, idx, 2));
-        const dense = blk: {
-            const previous = kernels.active_decode;
-            defer kernels.active_decode = previous;
-            kernels.active_decode = b.dec;
-            break :blk try o.own(try trunk_gemm.decodeDense(s, sub));
-        };
+        const dense = try o.own(try trunk_gemm.decodeDenseFor(s, sub, b.dec));
         const part = try o.own(try launchOne(
             s,
             &row_from_id_def,

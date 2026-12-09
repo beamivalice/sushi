@@ -61,8 +61,9 @@ pub fn gemmSorted(
         @rem(tiles.it, 8) != 0 or mlx.mlx_array_dtype(trellis) != .uint16 or mlx.mlx_array_dtype(x) != .int8 or mlx.mlx_array_dtype(xs) != .float32 or
         ss[0] != sh[0] or ss[1] != @divExact(tiles.it, 8) or !kernels.gemmNaxOn() or tab.nwin <= 0 or win <= 0 or
         win > kernels.GEMM_I8_WINDOW_MAX_ROWS or !serves(tiles, .tile_major)) return error.BadExl3Shape;
+    const dec = kernels.activeDecode();
     const rate = try kernels.packedRate(ts[3]);
-    const ws = exl3.int8WeightScale(kernels.activeDecode(), rate) orelse return error.BadExl3Shape;
+    const ws = exl3.int8WeightScale(dec, rate) orelse return error.BadExl3Shape;
     const out_dim = tiles.ot * 16;
     const yx = kernels.gemmGridYx(sh[1], out_dim, tab.nwin, win);
     const eff_win: c_int = if (yx) win + 65536 else win;
@@ -81,7 +82,7 @@ pub fn gemmSorted(
     const gx = std.math.mul(c_int, if (yx) tab.nwin else col_tgs, 128) catch return error.BadExl3Shape;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, if (yx) col_tgs else tab.nwin, 1));
     const ins = [_][*:0]const u8{ "x", "xs", "trellis", "eids", "wstarts", "wnlive" };
-    const k = try kernel_src.codebookKernelWith(&kernel_slots, kernel_name, &ins, &.{"y"}, RESIDENT_SOURCE, src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
+    const k = try kernel_src.codebookKernelWith(&kernel_slots, dec, kernel_name, &ins, &.{"y"}, RESIDENT_SOURCE, src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
     const inputs = [_]mlx.mlx_array{ x, xs, trellis, eids, tab.starts, tab.nlives };
     const ov = if (into) |t|
         try kernels.applyOutsInto(s, k, &inputs, cfg, 1, t)
