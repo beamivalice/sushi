@@ -764,13 +764,16 @@ pub const Scheduler = struct {
             self.returnFreeFence(fence);
             return;
         }
+        if (self.retiring_len == max_retiring_fences) {
+            self.reclaimRetiringFences();
+        }
         if (self.retiring_len < max_retiring_fences) {
             const idx = (self.retiring_head + self.retiring_len) % max_retiring_fences;
             self.retiring_fences[idx] = .{ .fence = fence, .ready_after = ready_after };
             self.retiring_len += 1;
-        } else {
-            fence.release();
         }
+        // Unreachable while max_flying_cb (254) < max_retiring_fences (512), but never call
+        // `fence.release()` here while an unretained in-flight CB may still wait on `fence`.
     }
 
     fn clampRetiringOnDiscard(self: *Scheduler) void {
@@ -1327,11 +1330,13 @@ pub const Scheduler = struct {
         for (self.untimed.items) |done| {
             const span = done.cmd.gpuSpan();
             if ((span[0] <= 0 or span[1] < span[0]) and self.untimed.items.len - n <= backlog) break;
-            // An op's time starts where the buffer before it ended: a buffer begun early waits there for its fence.
-            const from = @max(span[0], self.gpu_last_end);
-            self.noteGpuSpan(stats, span, done.phase);
-            if (done.kernels.n > 0 and span[0] > 0 and span[1] >= span[0])
-                profiler.noteKernels(done.kernels, if (span[1] > from) @intFromFloat((span[1] - from) * 1e9) else 0);
+            if (!done.cmd.hadFeedbackError()) {
+                // An op's time starts where the buffer before it ended: a buffer begun early waits there for its fence.
+                const from = @max(span[0], self.gpu_last_end);
+                self.noteGpuSpan(stats, span, done.phase);
+                if (done.kernels.n > 0 and span[0] > 0 and span[1] >= span[0])
+                    profiler.noteKernels(done.kernels, if (span[1] > from) @intFromFloat((span[1] - from) * 1e9) else 0);
+            }
             done.cmd.release();
             n += 1;
         }
@@ -1495,6 +1500,8 @@ pub const Scheduler = struct {
             if (!f.cmd.ended()) break;
             self.done = f.seq;
         };
+        // Reclaim previously retired fences before retiring this batch so peak retiring_len stays <= 254.
+        self.reclaimRetiringFences();
         const still_flying = self.flying.items.len > 0 and self.flying.items[self.flying.items.len - 1].seq > self.done;
         var kept: usize = 0;
         for (self.flying.items) |f| {
