@@ -2092,6 +2092,7 @@ test "observeGroupRound skips mtp_group_cost on the first tick after an epoch mo
     gen.sampling = .{ .temperature = 0 };
     gen.mtp_planner_probe = true;
     gen.mtp_planner_recovering = false;
+    gen.mtp_planner_recovery = .{};
     gen.mtp_planner_probes = 0;
     slot.legacy_gen = gen;
 

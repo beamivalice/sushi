@@ -215,7 +215,8 @@ pub fn groupDraftWidthFrom(templates: []const [max_rows]u16, uniform_rows: usize
 /// All valid multi-slot concurrency counts (`2..=min(joined / 2, max_batch_slots)`) for joined-group dry probes.
 pub fn joinedGroupProbeSlots(joined: usize, max_batch_slots: usize, out: *[max_rows]usize) []usize {
     if (joined < 4) return out[0..0];
-    const max_sl = @min(joined / 2, max_batch_slots);
+    const max_sl = @min(@min(joined / 2, max_batch_slots), max_rows + 1);
+    if (max_sl < 2) return out[0..0];
     var n: usize = 0;
     for (2..max_sl + 1) |sl| {
         out[n] = sl;
@@ -4077,4 +4078,15 @@ test "group_spec_policy: sparse downward recovery breaks inflated deadlock witho
         try t.expectEqual(@as(u32, 0), cost.row_samples);
         try t.expect(!cost.verifyReady());
     }
+}
+
+test "joinedGroupProbeSlots clamps max_batch_slots == 0 and oversized bounds cleanly" {
+    const t = std.testing;
+    var out: [max_rows]usize = @splat(0);
+    try t.expectEqual(@as(usize, 0), joinedGroupProbeSlots(16, 0, &out).len);
+    try t.expectEqual(@as(usize, 0), joinedGroupProbeSlots(16, 1, &out).len);
+    const wide = joinedGroupProbeSlots(256, 128, &out);
+    try t.expectEqual(max_rows, wide.len);
+    try t.expectEqual(@as(usize, 2), wide[0]);
+    try t.expectEqual(@as(usize, max_rows + 1), wide[wide.len - 1]);
 }

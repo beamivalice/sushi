@@ -878,7 +878,7 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
                     entry.aux_state = try fixed_ring.storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), self.s);
                 } else {
                     const owned = try materializedOwnedCopy(self.s, view);
-                    ssmFreeQsaState(entry); // PLE layer: no QSA state to lose
+                    if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
                     entry.aux_state = owned;
                 }
             }
@@ -5026,4 +5026,121 @@ test "fused hyper-connection fast8 matches the unfused op chain per element (bf1
         try checkClose(allocator, gpu, ref_pend.inj, eng, got_pend.inj, @intCast(HC));
     }
     try testing.expectEqual(late0, mlx.engine.latePipelines());
+}
+
+test "pleForward preserves LoopLayerExtra on a looped PLE layer without ple_fixed" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const qwen4_exp = @import("qwen4_exp.zig");
+
+    const hc: c_int = 2;
+    const hidden: c_int = 8;
+    const flat_dim: c_int = hc * hidden;
+    const ple_dim: c_int = 4;
+    const k_dim: c_int = 2;
+
+    // Minimal valid inline BF16 NgramTable (rows >= hash.total_rows, dim = ple_dim).
+    const hash = try qwen4_exp.NgramHash.init(32, 2, 1, 8, 8, 7, 0, 1);
+    const rows_u: usize = @intCast(hash.total_rows);
+    const raw_bytes = try a.alloc(u8, rows_u * @as(usize, @intCast(ple_dim)) * 2);
+    defer a.free(raw_bytes);
+    @memset(raw_bytes, 0);
+    var qstate = qwen4_exp.Qwen4State{
+        .hash = hash,
+        .table = .{
+            .inline_bytes = raw_bytes,
+            .rows = hash.total_rows,
+            .dim = @intCast(ple_dim),
+            .bits = 16,
+            .group_size = 0,
+            .w_off = 0,
+            .s_off = 0,
+            .b_off = 0,
+            .wcols = 0,
+            .scols = 0,
+        },
+    };
+    defer qstate.deinit();
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = a;
+    xfm.s = s;
+    xfm.config.hc_count = @intCast(hc);
+    xfm.config.hidden_size = @intCast(hidden);
+    xfm.config.vocab_size = 32;
+    xfm.config.ngram_size = 2;
+    xfm.config.ple_conv_kernel = @intCast(k_dim);
+    xfm.config.rms_norm_eps = 1e-6;
+    xfm.arch_state.qwen4.model = &qstate;
+    var ones_h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ones_h);
+    try mlx.check(mlx.mlx_ones(&ones_h, &[_]c_int{hidden}, 1, .bfloat16, s));
+    xfm.arch_state.qwen4.ones_hidden = ones_h;
+
+    var key_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key_w);
+    try mlx.check(mlx.mlx_zeros(&key_w, &[_]c_int{ ple_dim, flat_dim }, 2, .bfloat16, s));
+    var val_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(val_w);
+    try mlx.check(mlx.mlx_zeros(&val_w, &[_]c_int{ ple_dim, hidden }, 2, .bfloat16, s));
+    var norm_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(norm_w);
+    try mlx.check(mlx.mlx_ones(&norm_w, &[_]c_int{ hc, hidden }, 2, .bfloat16, s));
+    var conv_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(conv_w);
+    try mlx.check(mlx.mlx_zeros(&conv_w, &[_]c_int{ flat_dim, k_dim, 1 }, 3, .bfloat16, s));
+
+    const pw: PleWeights = .{
+        .key_w = key_w,
+        .key_s = .{ .ctx = null },
+        .key_b = .{ .ctx = null },
+        .value_w = val_w,
+        .value_s = .{ .ctx = null },
+        .value_b = .{ .ctx = null },
+        .norm_key = norm_w,
+        .norm_query = norm_w,
+        .norm_conv = norm_w,
+        .conv_w = conv_w,
+        .key = .{ .dense = key_w },
+        .value = .{ .dense = val_w },
+    };
+
+    var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    defer ssmFreeQsaState(&entry);
+    const le = try qwen4_qsa_state.ensureLoopLayerExtra(&entry, a, 1, null);
+    var extra_conv = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&extra_conv, &[_]c_int{ 1, 3, 4 }, 3, .bfloat16, s));
+    le.extra_ssm[0].conv_state = extra_conv;
+    le.extra_ssm[0].initialized = true;
+
+    var kv = try KVCache.init(a, 1);
+    defer kv.deinit();
+    var off: usize = 0;
+    var ctx: ForwardCtx = .{
+        .cache = &kv,
+        .moe_seq_offset = &off,
+        .ssm_entries = (&entry)[0..1],
+        .vision_embeddings = null,
+        .capture_hidden = null,
+        .arch_ctx = .{},
+    };
+
+    var stream_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(stream_in);
+    try mlx.check(mlx.mlx_ones(&stream_in, &[_]c_int{ 1, 1, flat_dim }, 3, .bfloat16, s));
+    const tok_id: i32 = 3;
+    const tok_arr = try mlx.newData(&tok_id, &[_]c_int{ 1, 1 }, .int32);
+    defer _ = mlx.mlx_array_free(tok_arr);
+
+    const out = try pleForward(&xfm, &ctx, stream_in, tok_arr, &pw, &entry, 0, 1, 1);
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+
+    // LoopLayerExtra and its extra-pass GDN state must survive pleForward when ple_fixed[0] == null.
+    const le_after = qwen4_qsa_state.loopExtraOf(&entry) orelse return error.TestUnexpectedNull;
+    try testing.expectEqual(le, le_after);
+    try testing.expect(le_after.extra_ssm[0].initialized);
+    try testing.expect(le_after.extra_ssm[0].conv_state.ctx != null);
+    try testing.expect(entry.aux_state.ctx != null);
 }

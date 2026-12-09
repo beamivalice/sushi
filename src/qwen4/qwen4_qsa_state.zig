@@ -187,6 +187,14 @@ pub const QsaEntryAccel = struct {
         self.score_buf = .none;
         self.score_blocks = 0;
     }
+
+    pub fn clearScoreBank(self: *QsaEntryAccel) void {
+        if (self.score_bank.ctx != null) _ = mlx.mlx_array_free(self.score_bank);
+        self.score_bank = .{ .ctx = null };
+        self.score_buf.deinit();
+        self.score_buf = .none;
+        self.score_blocks = 0;
+    }
 };
 
 /// Per-core-layer heap-allocated state for extra loop passes `p = 1..depth-1`.
@@ -1327,6 +1335,7 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
                 acc.pooled_buf.deinit();
                 acc.pooled_buf = .none;
                 acc.pooled_blocks = 0;
+                acc.clearScoreBank();
 
                 var p0 = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(p0);
@@ -1339,6 +1348,8 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
                     const xacc = qsaAccel(xs);
                     xacc.pooled_buf.deinit();
                     xacc.pooled_buf = .none;
+                    xacc.pooled_blocks = 0;
+                    xacc.clearScoreBank();
                     if (xs.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(xs.qsa_pooled);
                     xs.qsa_pooled = .{ .ctx = null };
                     var pv = mlx.mlx_array_new();
@@ -1543,23 +1554,33 @@ fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.
         const keep: c_int = hist - @as(c_int, @intCast(verify_len)) + @as(c_int, @intCast(1 + accepted));
         qsa_keep = keep;
         if (!try qsaResliceToKeep(entry, keep, s)) {
+            const ratio = @max(entry.qsa_ratio, 1);
             if (entry.aux_state.ctx == null) {
+                if (keep < 0 or @mod(keep, ratio) != 0) return error.QsaRollbackBeyondRing;
                 entry.qsa_hist_rows = keep;
                 try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
+                const acc = qsaAccel(entry);
+                acc.pooled_buf.deinit();
+                acc.pooled_buf = .none;
+                acc.pooled_blocks = if (entry.qsa_pooled.ctx != null) mlx.getShape(entry.qsa_pooled)[1] else 0;
+                acc.clearScoreBank();
             } else {
                 const ks = mlx.getShape(entry.aux_state);
                 const drop_tail = hist - keep;
-                // A slice past the ring's own start clamps to empty instead of failing, so
-                // the unservable rollback is named here.
-                if (drop_tail > ks[1]) return error.QsaRollbackBeyondRing;
+                // A slice past the ring's own start clamps to empty instead of failing, and a ring
+                // that drops below `keep % ratio` loses the leftover needed to re-pool the tail block.
+                if (keep < 0 or drop_tail < 0 or drop_tail > ks[1]) return error.QsaRollbackBeyondRing;
                 const new_held = ks[1] - drop_tail;
-                const start = [_]c_int{ 0, 0, 0 };
-                const stop = [_]c_int{ ks[0], new_held, ks[2] };
-                const strides = [_]c_int{ 1, 1, 1 };
-                var view = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(view);
-                try mlx.check(mlx.mlx_slice(&view, entry.aux_state, &start, 3, &stop, 3, &strides, 3, s));
-                const owned = try materializedOwnedCopy(s, view);
+                if (new_held < @mod(keep, ratio)) return error.QsaRollbackBeyondRing;
+                const owned: mlx.mlx_array = if (new_held > 0) blk: {
+                    const start = [_]c_int{ 0, 0, 0 };
+                    const stop = [_]c_int{ ks[0], new_held, ks[2] };
+                    const strides = [_]c_int{ 1, 1, 1 };
+                    var view = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(view);
+                    try mlx.check(mlx.mlx_slice(&view, entry.aux_state, &start, 3, &stop, 3, &strides, 3, s));
+                    break :blk try materializedOwnedCopy(s, view);
+                } else .{ .ctx = null };
                 const pooled = entry.qsa_pooled;
                 entry.qsa_pooled = .{ .ctx = null };
                 // Preserve `loop_extra` across ring reslice (only free pass-0 QSA buffers).
@@ -1575,6 +1596,7 @@ fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.
                 qsaAccel(entry).key_rows = new_held;
                 entry.qsa_hist_rows = keep;
                 try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
+                qsaAccel(entry).pooled_blocks = if (entry.qsa_pooled.ctx != null) mlx.getShape(entry.qsa_pooled)[1] else 0;
             }
         }
     }
@@ -3381,6 +3403,7 @@ pub fn applyQsaHistoryAt(entries: []SSMCacheEntry, src_cp: *const SSMCheckpoint,
             if (dst.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(dst.qsa_pooled);
             dst.qsa_pooled = .{ .ctx = null };
             acc.pooled_blocks = 0;
+            acc.clearScoreBank();
             const ratio = @max(src.qsa_ratio, 1);
             const stacked_passes: c_int = blk: {
                 if (src.qsa_pooled.ctx != null) {
@@ -3485,6 +3508,8 @@ pub fn applyQsaHistoryAt(entries: []SSMCacheEntry, src_cp: *const SSMCheckpoint,
                     xacc.key_rows = 0;
                     xacc.pooled_buf.deinit();
                     xacc.pooled_buf = .none;
+                    xacc.pooled_blocks = 0;
+                    xacc.clearScoreBank();
                     if (xs.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(xs.qsa_pooled);
                     xs.qsa_pooled = .{ .ctx = null };
                     if (xs.aux_state.ctx != null) _ = mlx.mlx_array_free(xs.aux_state);
@@ -6619,4 +6644,136 @@ test "sliceQsaHistoryOntoCheckpoint preserves dst pre-existing aux_state leftove
     try t.expect(dst.layers[0].qsa_pooled.ctx == null);
     try t.expectEqual(@as(c_int, 25), dst.layers[0].qsa_rows);
     try t.expectEqual(@as(c_int, 4), dst.layers[0].qsa_ratio);
+}
+
+test "rollbackQsaAux fallback clears stale score_bank/pooled_buf, updates pooled_blocks, and rejects ring-leftover underflow" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const s = mlx.gpuStream();
+
+    // Case 1: aux_state == null (block-aligned entry) rolling back to an earlier block boundary.
+    // Must clear stale score_bank / score_blocks / pooled_buf and update pooled_blocks to match truncated qsa_pooled.
+    {
+        var e: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4, .qsa_hist_rows = 12 };
+        defer ssmFreeQsaState(&e);
+        var pbuf = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&pbuf, &[_]c_int{ 1, 4, 8 }, 3, .bfloat16, s));
+        qsaAccel(&e).pooled_buf = mlx_pages.InPlace.adopt(pbuf, .paged);
+        e.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&e.qsa_pooled, qsaAccel(&e).pooled_buf.array, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 3, 8 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        qsaAccel(&e).pooled_blocks = 3;
+        var sbuf = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&sbuf, &[_]c_int{ 1, 1, 8, 3 }, 4, .float32, s));
+        qsaAccel(&e).score_bank = sbuf;
+        qsaAccel(&e).score_blocks = 3;
+
+        // verify_len = 5, accepted = 0 -> keep = 12 - 5 + 1 = 8 (block-aligned: 2 blocks).
+        try rollbackQsaAux(&e, 0, 5, s);
+        try t.expectEqual(@as(c_int, 8), e.qsa_hist_rows);
+        try t.expect(e.qsa_pooled.ctx != null);
+        try t.expectEqual(@as(c_int, 2), mlx.getShape(e.qsa_pooled)[1]);
+        try t.expect(qsaAccelConst(&e).score_bank.ctx == null);
+        try t.expectEqual(@as(c_int, 0), qsaAccelConst(&e).score_blocks);
+        try t.expect(qsaAccelConst(&e).pooled_buf.array.ctx == null);
+        try t.expectEqual(@as(c_int, 2), qsaAccelConst(&e).pooled_blocks);
+    }
+
+    // Case 2: aux_state == null rolling back to non-block-aligned keep=6 must fail with QsaRollbackBeyondRing.
+    {
+        var e: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4, .qsa_hist_rows = 8 };
+        defer ssmFreeQsaState(&e);
+        e.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&e.qsa_pooled, &[_]c_int{ 1, 2, 8 }, 3, .bfloat16, s));
+        try t.expectError(error.QsaRollbackBeyondRing, rollbackQsaAux(&e, 0, 3, s));
+    }
+
+    // Case 3: aux_state != null without key_buf (restored entry) whose ring holds 3 rows at hist=9 (rows 6..9).
+    // Rolling back verify_len=4, accepted=0 -> keep=6 (6%4=2 leftover needed), but new_held = 3 - 3 = 0 < 2!
+    // Must fail with QsaRollbackBeyondRing instead of silently producing a 0-row ring.
+    {
+        var e: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4, .qsa_hist_rows = 9 };
+        defer ssmFreeQsaState(&e);
+        e.aux_state = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&e.aux_state, &[_]c_int{ 1, 3, 8 }, 3, .bfloat16, s));
+        qsaAccel(&e).key_rows = 3;
+        e.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&e.qsa_pooled, &[_]c_int{ 1, 2, 8 }, 3, .bfloat16, s));
+        qsaAccel(&e).pooled_blocks = 2;
+        try t.expectError(error.QsaRollbackBeyondRing, rollbackQsaAux(&e, 0, 4, s));
+    }
+
+    // Case 4: valid restored fallback rollback updates acc.pooled_blocks and nulls aux_state when new_held == 0.
+    {
+        var e: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4, .qsa_hist_rows = 10 };
+        defer ssmFreeQsaState(&e);
+        e.aux_state = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&e.aux_state, &[_]c_int{ 1, 2, 8 }, 3, .bfloat16, s));
+        qsaAccel(&e).key_rows = 2;
+        e.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&e.qsa_pooled, &[_]c_int{ 1, 2, 8 }, 3, .bfloat16, s));
+        qsaAccel(&e).pooled_blocks = 2;
+        // verify_len=3, accepted=0 -> keep=8 (8%4=0), drop_tail=2, new_held=0 -> valid block-aligned rollback.
+        try rollbackQsaAux(&e, 0, 3, s);
+        try t.expect(e.aux_state.ctx == null);
+        try t.expectEqual(@as(c_int, 0), qsaAccelConst(&e).key_rows);
+        try t.expectEqual(@as(c_int, 2), qsaAccelConst(&e).pooled_blocks);
+    }
+}
+
+test "applyQsaHistoryAt and unpackPendingLoopExtra clear stale score_bank and extra-pass pooled_blocks" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const a = t.allocator;
+    const s = mlx.gpuStream();
+
+    // Stacked 2-pass checkpoint at pos=8 (2 blocks, ratio=4).
+    var src_layers = try a.alloc(SSMCacheEntrySnapshot, 1);
+    src_layers[0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4, .qsa_rows = 8 };
+    src_layers[0].qsa_pooled = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&src_layers[0].qsa_pooled, &[_]c_int{ 2, 2, 8 }, 3, .bfloat16, s));
+    var src_cp: SSMCheckpoint = .{ .pos = 8, .layers = src_layers };
+    defer src_cp.deinit(a);
+
+    // Pre-populate dst (and extra pass 0) with stale score_bank / score_blocks and pooled_blocks.
+    var dst = [_]SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4 }};
+    defer ssmFreeQsaState(&dst[0]);
+    const le = try ensureLoopLayerExtra(&dst[0], std.heap.c_allocator, 1, null);
+    var stale0 = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&stale0, &[_]c_int{ 1, 1, 8, 2 }, 4, .float32, s));
+    qsaAccel(&dst[0]).score_bank = stale0;
+    qsaAccel(&dst[0]).score_blocks = 2;
+    var stale1 = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&stale1, &[_]c_int{ 1, 1, 8, 2 }, 4, .float32, s));
+    qsaAccel(&le.extra_ssm[0]).score_bank = stale1;
+    qsaAccel(&le.extra_ssm[0]).score_blocks = 2;
+    qsaAccel(&le.extra_ssm[0]).pooled_blocks = 5;
+
+    // Slice to pos=2 (< ratio=4 -> 0 pooled blocks): stale score_bank AND extra-pass pooled_blocks must clear.
+    try applyQsaHistoryAt(&dst, &src_cp, 2, s, true);
+    try t.expect(qsaAccelConst(&dst[0]).score_bank.ctx == null);
+    try t.expectEqual(@as(c_int, 0), qsaAccelConst(&dst[0]).score_blocks);
+    try t.expect(qsaAccelConst(&le.extra_ssm[0]).score_bank.ctx == null);
+    try t.expectEqual(@as(c_int, 0), qsaAccelConst(&le.extra_ssm[0]).score_blocks);
+    try t.expectEqual(@as(c_int, 0), qsaAccelConst(&le.extra_ssm[0]).pooled_blocks);
+
+    // Now test unpackPendingLoopExtra on a stacked qsa_pooled with stale score_bank on both pass 0 and extra pass 0.
+    var e2: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4, .qsa_hist_rows = 8 };
+    defer ssmFreeQsaState(&e2);
+    const le2 = try ensureLoopLayerExtra(&e2, std.heap.c_allocator, 1, .{ .scheme = .off, .bits = 0, .group_size = 0 });
+    e2.qsa_pooled = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&e2.qsa_pooled, &[_]c_int{ 2, 2, 8 }, 3, .bfloat16, s));
+    var s2a = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&s2a, &[_]c_int{ 1, 1, 8, 2 }, 4, .float32, s));
+    qsaAccel(&e2).score_bank = s2a;
+    qsaAccel(&e2).score_blocks = 2;
+    var s2b = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&s2b, &[_]c_int{ 1, 1, 8, 2 }, 4, .float32, s));
+    qsaAccel(&le2.extra_ssm[0]).score_bank = s2b;
+    qsaAccel(&le2.extra_ssm[0]).score_blocks = 2;
+
+    try unpackPendingLoopExtra(&e2, s);
+    try t.expect(qsaAccelConst(&e2).score_bank.ctx == null);
+    try t.expectEqual(@as(c_int, 0), qsaAccelConst(&e2).score_blocks);
+    try t.expect(qsaAccelConst(&le2.extra_ssm[0]).score_bank.ctx == null);
+    try t.expectEqual(@as(c_int, 0), qsaAccelConst(&le2.extra_ssm[0]).score_blocks);
 }
