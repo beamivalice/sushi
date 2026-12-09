@@ -340,12 +340,47 @@ pub fn affineSplitKPartialsBytes(rows: u64, out_w: u64, in_w: u64, group: u64, x
     const m_tiles = (rows +| 31) / 32;
     const tiles_prod = n_tiles *| m_tiles;
     if (tiles_prod == 0) return 0;
-    var split: u64 = @max(@as(u64, 1), 512 / tiles_prod);
+    var split_simd: u64 = @max(@as(u64, 1), 512 / tiles_prod);
     const k_align: u64 = if (group > 32) group else 32;
-    split = @min(split, in_w / k_align);
-    while (split > 1 and in_w % (split *| k_align) != 0) split -= 1;
-    split = @max(split, 1);
-    return if (split > 1) split *| rows *| out_w *| x_bytes else 0;
+    split_simd = @min(split_simd, in_w / k_align);
+    while (split_simd > 1 and in_w % (split_simd *| k_align) != 0) split_simd -= 1;
+    split_simd = @max(split_simd, 1);
+
+    var split_nax: u64 = 1;
+    if (in_w >= 64 and in_w % 64 == 0) {
+        const bm: u64 = if (rows <= 32) 32 else 64;
+        const n_tiles_nax = (out_w +| 63) / 64;
+        const m_tiles_nax = (rows +| bm - 1) / bm;
+        const tiles_nax = n_tiles_nax *| m_tiles_nax;
+        const occ_cap: u64 = if (rows <= 64) 256 else 64;
+        if (tiles_nax > 0 and tiles_nax < occ_cap and !(in_w < 512 and tiles_nax >= 64)) {
+            var s = @min(@as(u64, 16), @max(@as(u64, 1), (320 +| tiles_nax - 1) / tiles_nax));
+            if (s == 3 and tiles_nax < 128) s = 4;
+            if (tiles_nax *| s == 160) s = @min(@as(u64, 16), s *| 2);
+            const k_align_nax: u64 = @max(group, @as(u64, 64));
+            s = @min(s, in_w / k_align_nax);
+            while (s > 1 and in_w % (s *| k_align_nax) != 0) s -= 1;
+            split_nax = @max(s, 1);
+        }
+    }
+    const simd_bytes: u64 = if (split_simd > 1) split_simd *| rows *| out_w *| x_bytes else 0;
+    const nax_bytes: u64 = if (split_nax > 1) split_nax *| rows *| out_w *| 4 else 0;
+    return @max(simd_bytes, nax_bytes);
+}
+
+/// Host-tier mirror of `tensor/matmul.splitKNaxPartialsBytesMost`: worst-case FP32 split-K NAX
+/// partials for dense `[rows, in_w] @ [in_w, out_w]` on Class.d in the `M = 4..64` regime (`M <= 3` uses `gemvWide`).
+pub fn denseSplitKNaxPartialsBytes(rows: u64, out_w: u64, in_w: u64) u64 {
+    if (rows < 4 or rows > 64 or out_w == 0 or in_w < 1024) return 0;
+    const tiles_n = (out_w +| 63) / 64;
+    if (tiles_n >= 256) return 0;
+    var want: u64 = if (tiles_n <= 16) 16 else if (tiles_n <= 48) 8 else 4;
+    if (tiles_n *| want == 160) want *|= 2;
+    const parts = @min(want, @max(@as(u64, 2), in_w / 256));
+    const raw_part = (in_w +| parts - 1) / parts;
+    const part_size = @max(@as(u64, 256), (raw_part +| 31) / 32 *| 32);
+    const parts_n = (in_w +| part_size - 1) / part_size;
+    return @max(parts_n, @max(@as(u64, 3), want)) *| rows *| out_w *| 4;
 }
 
 fn affineLinearBytes(v: step5_config.VisionConfig, rows: u64, in_w: u64, out_w: u64) u64 {
@@ -354,9 +389,9 @@ fn affineLinearBytes(v: step5_config.VisionConfig, rows: u64, in_w: u64, out_w: 
         if (q.group > 0 and in_w % q.group == 0)
             affineSplitKPartialsBytes(rows, out_w, in_w, q.group, bf16b)
         else
-            0
+            denseSplitKNaxPartialsBytes(rows, out_w, in_w)
     else
-        0;
+        denseSplitKNaxPartialsBytes(rows, out_w, in_w);
     return 4 *| rows *| out_w +| partials;
 }
 

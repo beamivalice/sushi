@@ -849,9 +849,9 @@ fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         defer passes.deinit();
         try foldWide(p, &most, &passes);
     }
-    // Near-chunk tails (final span, chunk - 1, and BM=64 MXFP8 INT8 width when rows >= 128).
+    // Near-chunk tails (final span, chunk - 1, and rows = 64 for BM=64 MXFP8 INT8 & Class.d Split-K NAX partials).
     const span = @min(@as(usize, @import("../prefill_plan.zig").final_span_rows), rows);
-    const bm64_tail: usize = if (m.cfg.trunk_dec == null and rows >= 128) 64 else 0;
+    const bm64_tail: usize = if (rows > 64) 64 else 0;
     const tails = [_]usize{ rows -| 1, span, bm64_tail };
     for (tails, 0..) |extra_rows, ti| {
         if (extra_rows <= 16 or extra_rows >= rows) continue;

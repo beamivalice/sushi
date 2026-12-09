@@ -610,6 +610,9 @@ fn gemvWide(c: Call) Error!bool {
     const vec = c.a;
     // Generations before M3 keep the other kernels.
     if (c.g.gen < 15) return false;
+    // M5 NAX (`matrix_g17`) beats multi-row SIMD from M = 4 upward: cap `gemvWide` at M <= 3 so
+    // M = 4..15 stop streaming weights 2x-3x on SIMD and route to NAX (Split-K NAX on Class.d).
+    if (c.g.nax and c.m > 3) return false;
     var aligned = byteOffset(mat.t) % 8 == 0 and byteOffset(vec.t) % 8 == 0 and @rem(mat.ld, 4) == 0 and @rem(vec.ld, 4) == 0;
     for (c.batches.b[0..c.batches.n], c.batches.a[0..c.batches.n]) |sm, sv| aligned = aligned and @rem(sm, 4) == 0 and @rem(sv, 4) == 0;
     if (c.m <= 1 or c.n <= 1 or c.k % 4 != 0 or (c.out.dtype != .float16 and c.out.dtype != .bfloat16) or !aligned) return false;
@@ -746,15 +749,21 @@ fn steelPath(c: Call) SteelPath {
     const threshold: usize = if (c.g.class == .s or c.g.class == .d) 2048 else 1024;
     const big = @max(c.arm_m, c.n);
     if (!use_nax and c.batch_out == 1 and ((c.arm_m + 15) / 16) * ((c.n + 15) / 16) <= threshold and c.k / 16 >= 8 and c.k >= big) return .split_k;
-    if (use_nax and c.batch_out == 1 and (c.k >= 3 * big or (big <= 1024 and c.k > 2 * big))) return .split_k_nax;
+    if (use_nax and c.batch_out == 1) {
+        if (c.k >= 3 * big or (big <= 1024 and c.k > 2 * big)) return .split_k_nax;
+        // On 64-core Class.d (M5 Ultra), small-M (`M <= 64`) shapes with `< 256` output tiles
+        // (`< 4 TGs/core`) are severely under-occupied or hit fractional-wave cliffs at `sk = 1`;
+        // split K across `K >= 1024` to saturate all 64 cores.
+        if (c.g.class == .d and c.k >= 1024 and c.arm_m <= 64 and (c.n + 63) / 64 < 256) return .split_k_nax;
+    }
     return if (use_nax) .fused_nax else .fused;
 }
 
 /// PURE: for a product of `k` x `n`, the row counts at which `steelPath` may turn, on any GPU class: a path holds every
 /// row count up to one of them. A plan probes each, so each path's variant holds its largest instance.
-pub fn steelRowEdges(k: usize, n: usize) [6]usize {
+pub fn steelRowEdges(k: usize, n: usize) [7]usize {
     const tiles_n = (n + 15) / 16;
-    return .{ 16 * (1024 / tiles_n), 16 * (2048 / tiles_n), k, k / 3, (k -| 1) / 2, 1024 };
+    return .{ 16 * (1024 / tiles_n), 16 * (2048 / tiles_n), k, k / 3, (k -| 1) / 2, 1024, 64 };
 }
 
 /// MLX's `steel_matmul`: two matrices, by the tiled kernels.
@@ -787,7 +796,7 @@ pub fn forgetFamiliesForTest() void {
 
 /// Sizes on both sides of every turn the path and tile choosers take, on any GPU class: products at every triple of
 /// them take every tile a product of one layout and dtype can.
-const family_sizes = [_]usize{ 16, 39, 40, 512, 1024, 2048, 2049, 4096, 4097, 8192, 8193, 16384, 1 << 20 };
+const family_sizes = [_]usize{ 16, 32, 39, 40, 64, 512, 1024, 2048, 2049, 4096, 4097, 8192, 8193, 16384, 1 << 20 };
 
 /// Until the load seals the pipelines, the first tiled product of a dtype makes every kernel any layout, batching, M, N
 /// and K of it take: the sizes pick the path, its tile and its K step, a request's sizes (a context's keys, a narrower
@@ -1040,6 +1049,20 @@ fn blockDims(dims: [3]usize) metal.Size {
     return .{ .x = @as(usize, 1) << pows[0], .y = @as(usize, 1) << pows[1], .z = @as(usize, 1) << pows[2] };
 }
 
+/// Sum FP32 split-K partials `[count, m, n]` into `out` (`[m, n]` in `out.dtype`) with a single final cast.
+pub fn accumulateSplitK(parts: *Tensor, out: *Tensor, m: usize, n: usize, count: usize) Error!void {
+    var buf: [96]u8 = undefined;
+    const kern = try stock.kernel(try stock.named(&buf, "steel_gemm_splitk_accum_{s}_float32", .{try stock.typeName(out.dtype)}));
+    const p = try core.pass();
+    p.pipeline(kern);
+    core.bind(p, parts, 0);
+    core.bindOut(p, out, 1);
+    p.constant(Call.int(count), 2);
+    p.constant(Call.int(m * n), 3);
+    p.constant(Call.int(n), 4);
+    core.dispatch(p, .{ .x = n, .y = m, .z = 1 }, blockDims(.{ n, m, 1 }));
+}
+
 /// The f32 parts of a split product summed into `out`.
 fn accumulate(c: Call, parts: *Tensor, count: usize) Error!void {
     const kern = try accumulateKernel(c);
@@ -1117,7 +1140,7 @@ fn splitK(c: Call) Error!void {
     try accumulate(c, parts, parts_n);
 }
 
-const SplitKNaxTile = struct { t: Tile, part_size: usize };
+const SplitKNaxTile = struct { t: Tile, part_size: usize, plan_parts_least: usize = split_k_nax_parts_least };
 
 fn splitKNaxTile(c: Call) SplitKNaxTile {
     return splitKNaxTileFor(c.g.class, c.arm_m, c.n, c.k);
@@ -1125,6 +1148,22 @@ fn splitKNaxTile(c: Call) SplitKNaxTile {
 
 /// PURE: the NAX split-K tile and inner-axis part a product takes on a GPU class (the Ultra cuts smaller parts).
 pub fn splitKNaxTileFor(class: device.Class, arm_m: usize, n: usize, k: usize) SplitKNaxTile {
+    if (class == .d and arm_m <= 64 and k >= 1024) {
+        const t: Tile = if (arm_m <= 16)
+            .{ .bm = 16, .bn = 64, .bk = 256, .wm = 1, .wn = 2 }
+        else if (arm_m <= 32)
+            .{ .bm = 32, .bn = 64, .bk = 256, .wm = 2, .wn = 2 }
+        else
+            .{ .bm = 64, .bn = 64, .bk = 256, .wm = 2, .wn = 2 };
+        const tiles_n = (n + 63) / 64;
+        // Target >= 256 TGs (4 TGs/core on 64-core Class.d), avoiding the 160-TG (2.5x64) cliff.
+        var want: usize = if (tiles_n <= 16) 16 else if (tiles_n <= 48) 8 else if (tiles_n < 256) 4 else 2;
+        if (tiles_n * want == 160) want *= 2;
+        const parts = @min(want, @max(@as(usize, 2), k / 256));
+        const raw_part = (k + parts - 1) / parts;
+        const part_size = @max(@as(usize, 256), (raw_part + 31) / 32 * 32);
+        return .{ .t = t, .part_size = part_size, .plan_parts_least = @max(split_k_nax_parts_least, want) };
+    }
     var t: Tile = .{ .bm = 128, .bn = 128, .bk = 512, .wm = 4, .wn = 4 };
     var part_size: usize = 4096;
     if (class == .d) {
@@ -1150,6 +1189,18 @@ fn splitKNaxKernel(c: Call, t: Tile, align_m: bool, align_n: bool, align_k: bool
     return stock.kernelFlags(name, hash, &.{ .{ .index = 200, .value = align_m }, .{ .index = 201, .value = align_n } });
 }
 
+/// Worst-case FP32 split-K NAX partial buffer bytes allocated for a dense `[m, k] @ [k, n]` matmul on Class.d
+/// in the `M = 4..64` small-M Split-K NAX regime (`M <= 3` uses `gemvWide` with zero partials).
+/// Used by static-ledger vision arena estimators (`hy4_ledger`, mirrored in pure host math in `step5_bill`).
+pub fn splitKNaxPartialsBytesMost(m: usize, n: usize, k: usize) usize {
+    if (m < 4 or m > 64 or n == 0 or k < 1024) return 0;
+    const tiles_n = (n + 63) / 64;
+    if (tiles_n >= 256) return 0;
+    const tp = splitKNaxTileFor(.d, m, n, k);
+    const parts_n = (k + tp.part_size - 1) / tp.part_size;
+    return @max(parts_n, tp.plan_parts_least) * m * n * 4;
+}
+
 pub const split_k_nax_parts_least = 3;
 
 /// `steel_gemm_splitk_axpby_nax`.
@@ -1160,15 +1211,16 @@ fn splitKNax(c: Call) Error!void {
     const ultra = c.g.class == .d;
     const parts_n = (c.k + part_size - 1) / part_size;
     // An odd inner axis to 1,024 halves into 3 parts, a longer one to 8,192 into 2: under a plan the partials take at
-    // least 3, so their bytes never fall as the inner axis grows.
-    const held = if (plan_api.planned()) @max(parts_n, split_k_nax_parts_least) else parts_n;
+    // least `tp.plan_parts_least`, so their bytes never fall as the inner axis grows.
+    const held = if (plan_api.planned()) @max(parts_n, tp.plan_parts_least) else parts_n;
     const parts = try core.fresh(.float32, &.{ Call.int(held), Call.int(c.m), Call.int(c.n) });
     defer core.release(parts);
     const kern = try splitKNaxKernel(c, t, c.m % t.bm == 0, c.n % t.bn == 0, c.k % t.bk == 0);
     const tiles_n = (c.n + t.bn - 1) / t.bn;
     const tiles_m = (c.m + t.bm - 1) / t.bm;
     var swizzle: u5 = if (tiles_m <= 3) 0 else 1;
-    if (ultra) swizzle = if (c.m > c.n) 0 else 1;
+    // Swizzle doubles the M grid when `tiles_m == 1`, launching 50% empty TGs; only swizzle multi-M-tile grids.
+    if (ultra and tiles_m > 1) swizzle = if (c.m > c.n) 0 else 1;
     const tile = @as(usize, 1) << swizzle;
     const params: SplitKParams = .{
         .m = Call.int(c.m),

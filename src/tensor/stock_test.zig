@@ -208,7 +208,6 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         check.fmt("looped_softmax_precise_{s}", .{t});
     }
 
-
     // matmul.zig: dot, gemv, gemv_wide, steel_gemm_fused{,_nax}, steel_gemm_splitk{,_nax}
     for (floats) |t| {
         check.fmt("dot_product_{s}_it32_tg512_sg16", .{t});
@@ -240,7 +239,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         }
     }
     const classes = [_]device.Class{ .g, .p, .s, .c, .d };
-    const edge_sizes = [_]usize{ 16, 512, 1024, 2048, 2049, 4096, 8192, 12288, 1 << 20 };
+    const edge_sizes = [_]usize{ 16, 32, 64, 512, 1024, 2048, 2049, 4096, 8192, 12288, 1 << 20 };
     const dtypes = [_]Dtype{ .float16, .bfloat16, .float32 };
     for (classes) |class| {
         const g: matmul.Gpu = .{ .class = class, .gen = 17, .nax = true, .tf32 = true };
@@ -288,6 +287,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         check.fmt("affine_qmm_t_fc_{s}", .{ct});
         for ([_]usize{ 32, 64 }) |bm| {
             check.fmt("affine_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm });
+            check.fmt("affine_qmm_t_splitk_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm });
         }
         check.fmt("fp_gather_qmv_fc_{s}", .{ct});
         check.fmt("fp_gather_qmv_fast_fc_{s}", .{ct});
@@ -303,6 +303,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         check.fmt("fp_qmm_t_fc_{s}", .{ct});
         for ([_]usize{ 32, 64 }) |bm| {
             check.fmt("fp_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm });
+            check.fmt("fp_qmm_t_splitk_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm });
         }
     }
 
@@ -4366,7 +4367,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     }
 }
 
-test "stock metallib: affine FC PSO occupancy across all 1152 specializations and archive.bin round-trip" {
+test "stock metallib: affine FC PSO occupancy across all 1296 specializations and archive.bin round-trip" {
     try @import("../mlx.zig").requireGpu();
     const cache = @import("pipeline_cache.zig");
     const quantized = @import("quantized.zig");
@@ -4405,7 +4406,7 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
 
         var probes: std.ArrayList(Probe) = .empty;
         defer probes.deinit(testing.allocator);
-        try probes.ensureTotalCapacity(testing.allocator, 1152);
+        try probes.ensureTotalCapacity(testing.allocator, 1296);
 
         const groups = [_]i32{ 32, 64, 128 };
         const all_bits = [_]i32{ 2, 3, 4, 5, 6, 8 };
@@ -4444,9 +4445,12 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
                     const fl = [_]metal.Flag{.{ .index = stock.affine_fc_aligned, .value = al }};
                     try probes.append(testing.allocator, try Probe.make(try stock.named(&nb, "affine_qmm_t_fc_{s}", .{ct}), &fl, &gb));
                     try probes.append(testing.allocator, try Probe.make(try stock.named(&nb, "affine_qmm_t_splitk_fc_{s}", .{ct}), &fl, &gb));
-                    if (has_nax) for ([_]usize{ 32, 64 }) |bm| {
-                        try probes.append(testing.allocator, try Probe.make(try stock.named(&nb, "affine_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm }), &fl, &gb));
-                    };
+                    if (has_nax) {
+                        for ([_]usize{ 32, 64 }) |bm| {
+                            try probes.append(testing.allocator, try Probe.make(try stock.named(&nb, "affine_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm }), &fl, &gb));
+                            try probes.append(testing.allocator, try Probe.make(try stock.named(&nb, "affine_qmm_t_splitk_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm }), &fl, &gb));
+                        }
+                    }
                 }
                 for ([_]bool{ false, true }) |al_n| for ([_]bool{ false, true }) |al_k| {
                     const fl = [_]metal.Flag{
@@ -4469,7 +4473,7 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
             };
         };
 
-        const expected_total: usize = if (has_nax) 1152 else 720;
+        const expected_total: usize = if (has_nax) 1296 else 720;
         try testing.expectEqual(expected_total, probes.items.len);
 
         const Ctx = struct {
@@ -4534,8 +4538,8 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
             "affine_qmv_fast_bfloat16_t_gs_128_b_8_batch_0",
             "affine_qmv_quad_bfloat16_t_gs_64_b_4_d_64_batch_0",
             "affine_qmv_quad_bfloat16_t_gs_64_b_4_d_128_batch_0",
-            "affine_qmm_t_splitk_bfloat16_t_gs_64_b_4_alN_true",
-            "affine_qmm_t_splitk_bfloat16_t_gs_64_b_4_alN_false",
+            "affine_qmm_t_splitk_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_true",
+            "affine_qmm_t_splitk_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_false",
             "affine_qmm_t_nax_bfloat16_t_gs_64_b_4_bm32_bn64_bk64_wm2_wn2_alN_true_batch_0",
             "affine_qmm_t_nax_bfloat16_t_gs_128_b_8_bm32_bn64_bk64_wm2_wn2_alN_false_batch_0",
             "affine_gather_qmm_rhs_nax_nt_bfloat16_t_gs_32_b_4_bm_32_bn_64_bk_64_wm_2_wn_2_align_N_t_align_K_t",

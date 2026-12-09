@@ -188,9 +188,9 @@ fn affineLinearBytes(v: hy4_config.Vision, rows: u64, in_w: u64, out_w: u64) u64
         if (q.group > 0 and in_w % q.group == 0)
             @import("../tensor/quantized.zig").partialsBytesMost(@intCast(rows), @intCast(out_w), @intCast(in_w), q.group, bf16b)
         else
-            0
+            @import("../tensor/matmul.zig").splitKNaxPartialsBytesMost(@intCast(rows), @intCast(out_w), @intCast(in_w))
     else
-        0;
+        @import("../tensor/matmul.zig").splitKNaxPartialsBytesMost(@intCast(rows), @intCast(out_w), @intCast(in_w));
     return 2 *| rows *| in_w +| 10 *| rows *| out_w +| 4 *| out_w +| partials;
 }
 

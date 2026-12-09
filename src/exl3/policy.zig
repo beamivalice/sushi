@@ -250,6 +250,7 @@ pub const NaxTuned = struct {
     groups: c_int,
     kph: c_int,
     nsplit: c_int,
+    ultra_all: ?NaxSplit = null,
     ultra_k5: ?NaxSplit = null,
     ultra_k6: ?NaxSplit = null,
     skip_ultra: bool = false,
@@ -262,7 +263,7 @@ pub const NAX_TUNED = [_]NaxTuned{
     .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 4, .nsplit = 5, .ultra_k5 = .{ .kph = 1, .nsplit = 20 } },
     .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 4, .nsplit = 1, .ultra_k5 = .{ .kph = 2, .nsplit = 1 } },
     .{ .in_dim = 4096, .out_dim = 1024, .groups = 8, .kph = 4, .nsplit = 8, .ultra_k5 = .{ .kph = 4, .nsplit = 2 } },
-    .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 1, .nsplit = 8 } },
+    .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4, .ultra_all = .{ .kph = 1, .nsplit = 8 } },
     .{ .in_dim = 6144, .out_dim = 25600, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 2, .nsplit = 1 } },
     .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 2, .nsplit = 1 } },
     .{ .in_dim = 3072, .out_dim = 120832, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 1, .nsplit = 1 } },
@@ -461,6 +462,10 @@ pub fn routedNaxPrefillOn(
     };
     if (rows < ROUTED_NAX_MIN_ROWS or rows > max_rows) return false;
     if (nslots < ROUTED_NAX_MIN_SLOTS) return false;
+    // Empirical M5 Ultra (Class.d) crossover: on large sparse expert pools (E >= 384, e.g. DS4.1 top_k=6),
+    // decode-width `rows <= 16` with `nslots < 128` has low per-expert reuse (`mean_mult <= 1.8`) so
+    // single-dispatch `group = 2` SIMD decode beats multi-group sorted BF16 NAX by 1.21x-1.60x.
+    if (profile.class == .d and rows <= @as(c_int, @intCast(DECODE_ROWS_MAX)) and geo.experts >= 384 and nslots < 128) return false;
     if (geo.hidden <= 0 or geo.inter <= 0 or @rem(geo.hidden, 128) != 0 or @rem(geo.inter, 128) != 0) return false;
     if (geo.experts <= 0 or geo.experts > GPU_WINDOW_MAX_EXPERTS) return false;
     if (geo.topk < 1 or geo.topk > maxTopkFor(mode)) return false;
@@ -727,7 +732,7 @@ fn rowsLaunch(
             if (t.skip_ultra and profile.class == .d) break;
             const base: NaxSplit = .{ .kph = t.kph, .nsplit = t.nsplit };
             const g = if (profile.class == .d)
-                (if (n == 80) t.ultra_k5 else if (n == 96) t.ultra_k6 else null) orelse base
+                (if (n == 80) t.ultra_k5 else if (n == 96) t.ultra_k6 else null) orelse t.ultra_all orelse base
             else
                 base;
             return .{ .tgrp = 4, .kph = g.kph, .nsplit = g.nsplit, .chunk = rowsChunk(in_dim, rows, g.nsplit), .nax = true };
@@ -1152,6 +1157,11 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         const p = device.current();
         const k5 = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, null, null, .{});
         try t.expect(k5.nax and k5.kph == 1 and k5.nsplit == 20);
+        // 8192 -> 5120 (`wo_b`) avoids the 160-TG (40x4) cliff across all rates (K4/K5/K6 -> 40x8 = 320 TGs) on Class.d.
+        for ([_]c_int{ 64, 80, 96 }) |rate_n| {
+            const wob = rowsGeometry(8192, 5120, 4, 1, rate_n, exact_wide, p, null, null, .{});
+            try t.expect(wob.nax and wob.kph == 1 and wob.nsplit == 8);
+        }
         const lm_u = rowsGeometry(5120, 129280, 9, 1, 96, .{ .exact = true, .wide = true, .lm_head_nax = true }, p, null, null, .{});
         try t.expect(lm_u.nax and lm_u.kph == 2 and lm_u.nsplit == 1 and rowsFolds(lm_u));
         const skip_u = rowsGeometry(6144, 2560, 4, 1, 64, exact_wide, p, null, null, .{});
@@ -1223,7 +1233,9 @@ test "exl3 policy: routed NAX prefill gate enforces rows>=9, slots>=96, hardware
         try t.expectEqual(rows >= 9 and rows <= 32, decodePolicy(.none, g_lat, rows, rows * 16, prof_m5_ultra, false, .{}).routed_nax_prefill);
         try t.expectEqual(rows >= 12 and rows <= 32, decodePolicy(.none, g_mid, rows, rows * 8, prof_m5_max, false, .{}).routed_nax_prefill);
         try t.expectEqual(rows >= 12 and rows <= 16, decodePolicy(.ungated_fused, g_wide8, rows, rows * 8, prof_m5_ultra, true, .{}).routed_nax_prefill);
-        try t.expectEqual(rows == 16, decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_ultra, true, .{}).routed_nax_prefill);
+        try t.expectEqual(rows == 16, decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_max, true, .{}).routed_nax_prefill);
+        // On Class.d (64-core Ultra), sparse E=384 topk=6 stays on SIMD decode at rows=16 (96 < 128 slots).
+        try t.expect(!decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_ultra, true, .{}).routed_nax_prefill);
         // .gated_rider never redirects to routed NAX prefill.
         try t.expect(!routedNaxPrefillOn(.gated_rider, g_lat, rows, rows * 16, prof_m5_ultra, .{}));
     }
@@ -1312,7 +1324,9 @@ test "exl3 policy: 17..32 joined rows unlock sorted NAX (with shared+expand) on 
         try t.expectEqual(@as(c_int, 2), dp_lo.pair_layout.tiles);
         try t.expectEqual(RaggedDecodeArm.simd_decode, raggedDecodeArm(dp_lo, rows, nslots, 6, 7, true, false, true, true, true, true));
         try t.expectEqual(RaggedDecodeArm.simd_decode, raggedDecodeArm(dp_lo, rows, nslots, 6, 7, true, false, false, true, true, true));
-        try t.expectEqual(if (rows == 16) RaggedDecodeArm.sorted_nax else RaggedDecodeArm.simd_decode, raggedDecodeArm(dp_lo, rows, nslots, 6, 7, false, false, false, true, true, true));
+        try t.expectEqual(RaggedDecodeArm.simd_decode, raggedDecodeArm(dp_lo, rows, nslots, 6, 7, false, false, false, true, true, true));
+        const dp_max = decodePolicy(.none, g_wide6, rows, nslots, prof_m5_max, false, .{});
+        try t.expectEqual(if (rows == 16) RaggedDecodeArm.sorted_nax else RaggedDecodeArm.simd_decode, raggedDecodeArm(dp_max, rows, nslots, 6, 7, false, false, false, true, true, true));
     }
 
     // 9..16 rows on .ungated_fused unlock shared_nax when shared_nax_off is false (stochastic joined serving),
@@ -1322,7 +1336,9 @@ test "exl3 policy: 17..32 joined rows unlock sorted NAX (with shared+expand) on 
         try t.expect(dp_nax.eligible);
         try t.expect(dp_nax.shared_nax);
         try t.expectEqual(@as(c_int, 2), dp_nax.group);
-        try t.expectEqual(rows == 16, dp_nax.routed_nax_prefill);
+        try t.expect(!dp_nax.routed_nax_prefill);
+        const dp_max = decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_max, true, .{ .shared_nax_off = false });
+        try t.expectEqual(rows == 16, dp_max.routed_nax_prefill);
         const dp_exact = decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_ultra, true, .{ .shared_nax_off = true });
         try t.expect(dp_exact.eligible);
         try t.expect(!dp_exact.shared_nax);
