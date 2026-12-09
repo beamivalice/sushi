@@ -524,7 +524,7 @@ pub const Ledger = struct {
 };
 
 /// What every load on the ledger holds of its budget past the engine's active count (`Ledger.publish`).
-pub var unseen_total: std.atomic.Value(u64) = .init(0);
+var unseen_total: std.atomic.Value(u64) = .init(0);
 
 /// What a memory reading adds to the active bytes for the loads on the ledger, each at its whole budget (D90): all of
 /// them but `reader`'s own, whose bills read its lines.

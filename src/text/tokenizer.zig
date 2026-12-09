@@ -1515,7 +1515,7 @@ pub fn matchTrailingWhitespace(text: []const u8, start: usize) ?usize {
     return null;
 }
 
-pub fn isWhitespaceCp(cp: u21) bool {
+fn isWhitespaceCp(cp: u21) bool {
     if (cp > 0xFF) return false;
     return isWhitespace(@intCast(cp));
 }
@@ -1524,7 +1524,7 @@ pub fn isWhitespaceCp(cp: u21) bool {
 /// Cyrillic combining marks (U+0300–U+036F), plus Hebrew/Arabic/Devanagari
 /// combining ranges. Not exhaustive, but handles every codepoint our test
 /// corpus encounters; expand if a non-ASCII model surfaces a false negative.
-pub fn isMark(cp: u21) bool {
+fn isMark(cp: u21) bool {
     if (cp >= 0x0300 and cp <= 0x036F) return true; // Combining diacritical marks
     if (cp >= 0x0483 and cp <= 0x0489) return true; // Cyrillic combining
     if (cp >= 0x0591 and cp <= 0x05BD) return true; // Hebrew points
@@ -1549,7 +1549,7 @@ pub fn decodeCodepoint(text: []const u8, pos: usize) ?CpInfo {
     return CpInfo{ .cp = cp, .len = end - pos };
 }
 
-pub fn isLetter(cp: u21) bool {
+fn isLetter(cp: u21) bool {
     // ASCII letters
     if (cp >= 'A' and cp <= 'Z') return true;
     if (cp >= 'a' and cp <= 'z') return true;
@@ -1565,7 +1565,7 @@ pub fn isLetter(cp: u21) bool {
     return false;
 }
 
-pub fn isDigit(cp: u21) bool {
+fn isDigit(cp: u21) bool {
     return cp >= '0' and cp <= '9';
 }
 
@@ -1573,7 +1573,7 @@ pub fn isWhitespace(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0B or c == 0x0C;
 }
 
-pub const Vec16 = @Vector(16, u8);
+const Vec16 = @Vector(16, u8);
 /// A 16-lane comparison result as a bitmask: lane `k` is bit `k`. Zig 0.17 has no bitwise
 /// operators on `@Vector(16, bool)`, so every mask is folded into a `u16` first.
 const Mask16 = u16;

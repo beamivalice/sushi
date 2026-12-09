@@ -679,10 +679,17 @@ printf '%s\n' 'fn warn() void {' '    log(launch_state.wiredMarginBytes());' '}'
 expect_red "a text off the raw margin" "src/p.zig:2:22 \[ceiling-raw-read\] warn: wiredMarginBytes read raw"
 
 tree
+mkdir -p "$TMP/t/src/billing"
 printf '%s\n' 'fn parse(v: u64) void {' '    server_state.wired_margin_flag_bytes = v;' '}' 'test "t" {' '    _ = gpu_mem.getGpuWorkingSetLimit();' '}' > "$TMP/t/src/p.zig"
 printf '%s\n' 'fn declaredWiredLimit() ?u64 {' '    return wiredLimitBytes();' '}' 'fn ceilingNow() C {' '    return .{ .declared = declaredWiredLimit(), .margin = launch_state.wiredMarginBytes() };' '}' > "$TMP/t/src/bills_machine.zig"
+printf '%s\n' 'fn declaredWiredLimit() ?u64 {' '    return wiredLimitBytes();' '}' 'fn ceilingNow() C {' '    return .{ .declared = declaredWiredLimit(), .margin = launch_state.wiredMarginBytes() };' '}' > "$TMP/t/src/billing/machine.zig"
 printf '%s\n' 'pub fn getGpuWorkingSetLimit() u64 {' '    return mlx.maxRecommendedWorkingSet();' '}' > "$TMP/t/src/gpu_mem.zig"
 expect_green "a margin write, a test, the Ceiling's own readers and gpu_mem's"
+
+tree
+mkdir -p "$TMP/t/src/billing"
+printf '%s\n' 'fn helper() u64 {' '    return gpu_mem.getGpuWorkingSetLimit();' '}' > "$TMP/t/src/billing/machine.zig"
+expect_red "non-owner helper in src/billing/machine.zig reading raw working set" "src/billing/machine.zig:2:20 \[ceiling-raw-read\] helper: getGpuWorkingSetLimit read raw"
 
 # rule response-store-field
 tree
@@ -1801,6 +1808,28 @@ printf '%s\n' \
   'pub fn multi(x: u32) u32 { const y = bp.a(x); return bm.b(y); }' \
   'pub fn local(x: u32) u32 { return helper(x); }' > "$TMP/t/src/billing/root.zig"
 expect_green "genuine coordinator declarations in billing/root.zig stay green"
+
+tree
+mkdir -p "$TMP/t/src/billing"
+printf '%s\n' 'const gm = @import("../gpu_mem.zig");' 'pub fn f() void { _ = gm; }' > "$TMP/t/src/billing/ledger.zig"
+printf '%s\n' 'const gm = @import("../gpu_mem.zig");' 'pub fn f() void { _ = gm; }' > "$TMP/t/src/billing/residency.zig"
+expect_red "billing/ledger rank-0 must stay std-only" 'src/billing/ledger.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("../gpu_mem.zig")'
+expect_red "billing/residency rank-0 must stay std-only" 'src/billing/residency.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("../gpu_mem.zig")'
+
+tree
+mkdir -p "$TMP/t/src/billing"
+printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/billing/ledger_plan.zig"
+printf '%s\n' 'const bp = @import("../bills_policy.zig");' 'pub fn f() void { _ = bp; }' > "$TMP/t/src/billing/machine.zig"
+printf '%s\n' 'const bp = @import("../bills_policy.zig");' 'pub const WarmPrefix = bp.WarmPrefix;' > "$TMP/t/src/billing/root.zig"
+expect_red "billing/ledger_plan cannot bypass MLX isolation via ../bills_mlx.zig" 'src/billing/ledger_plan.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("../bills_mlx.zig")'
+expect_red "billing/machine cannot bypass DAG via ../bills_policy.zig" 'src/billing/machine.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("../bills_policy.zig")'
+expect_red "billing/root cannot re-export via legacy ../bills_policy.zig bridge" 'src/billing/root.zig:2:11 \[bills-leaf-import\] WarmPrefix: forbidden re-export shim'
+
+tree
+mkdir -p "$TMP/t/src/billing"
+printf '%s\n' 'const legacy_state = @import("../bills_machine.zig");' 'pub fn ok() void { _ = legacy_state; }' > "$TMP/t/src/billing/machine.zig"
+printf '%s\n' 'const legacy_policy = @import("../bills_policy.zig");' 'pub fn ok() void { _ = legacy_policy; }' > "$TMP/t/src/billing/policy.zig"
+expect_green "intentional Wave B same-rank state bridges stay green"
 
 # rule model-load-leaf-import
 tree

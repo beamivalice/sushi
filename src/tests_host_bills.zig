@@ -16,27 +16,19 @@ comptime {
     _ = @import("test_note.zig");
 }
 
+fn refHostTests(comptime files: anytype) void {
+    inline for (files) |file| _ = file;
+}
+
 test {
     // Each arch's `host_tests` read nothing of MLX; kept here instead of `src/arch/registry.zig`
     // so non-test binaries and other test domains do not AstGen-scan every arch's `arch_tests.zig`.
-    if (comptime @hasField(registry.Tag, "dsv41")) {
-        inline for (@import("dsv41/arch_tests.zig").host_tests) |file| _ = file;
-    } // arch:dsv41
-    if (comptime @hasField(registry.Tag, "glm5")) {
-        inline for (@import("glm5/arch_tests.zig").host_tests) |file| _ = file;
-    } // arch:glm5
-    if (comptime @hasField(registry.Tag, "hy4flash")) {
-        inline for (@import("hy4flash/arch_tests.zig").host_tests) |file| _ = file;
-    } // arch:hy4flash
-    if (comptime @hasField(registry.Tag, "mimo2")) {
-        inline for (@import("mimo2/arch_tests.zig").host_tests) |file| _ = file;
-    } // arch:mimo2
-    if (comptime @hasField(registry.Tag, "qwen4")) {
-        inline for (@import("qwen4/arch_tests.zig").host_tests) |file| _ = file;
-    } // arch:qwen4
-    if (comptime @hasField(registry.Tag, "step5")) {
-        inline for (@import("step5/arch_tests.zig").host_tests) |file| _ = file;
-    } // arch:step5
+    if (comptime @hasField(registry.Tag, "dsv41")) refHostTests(@import("dsv41/arch_tests.zig").host_tests); // arch:dsv41
+    if (comptime @hasField(registry.Tag, "glm5")) refHostTests(@import("glm5/arch_tests.zig").host_tests); // arch:glm5
+    if (comptime @hasField(registry.Tag, "hy4flash")) refHostTests(@import("hy4flash/arch_tests.zig").host_tests); // arch:hy4flash
+    if (comptime @hasField(registry.Tag, "mimo2")) refHostTests(@import("mimo2/arch_tests.zig").host_tests); // arch:mimo2
+    if (comptime @hasField(registry.Tag, "qwen4")) refHostTests(@import("qwen4/arch_tests.zig").host_tests); // arch:qwen4
+    if (comptime @hasField(registry.Tag, "step5")) refHostTests(@import("step5/arch_tests.zig").host_tests); // arch:step5
     _ = @import("metallib_path.zig");
     _ = @import("round_cost.zig");
     _ = @import("billing/bills_test.zig");

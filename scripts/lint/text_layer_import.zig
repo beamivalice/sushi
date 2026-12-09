@@ -15,10 +15,10 @@
 //!     - `prompt_tok_cache.zig` (host tier)
 //!   Rank 2:
 //!     - `json_grammar.zig` (pure `src/text/`-only leaf)
-//!     - `tokenizer.zig` (host tier; sole `src/text/` file allowed to import `src/arch/chat.zig`)
+//!     - `tokenizer.zig` (host tier; allowed to import `src/arch/chat.zig`)
 //!   Rank 3:
 //!     - `token_mask.zig` (pure `src/text/`-only leaf)
-//!     - `json_text.zig`, `tokenize_cache.zig`, `prompt_tok_cache_test.zig` (host tier)
+//!     - `json_text.zig`, `tokenize_cache.zig`, `prompt_tok_cache_test.zig`, `tokenizer_test.zig` (host tier)
 //!   Rank 4:
 //!     - `decode_constraints.zig`, `row_grammar.zig` (host tier)
 //!
