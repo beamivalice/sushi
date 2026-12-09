@@ -17,8 +17,8 @@ const request_arm = @import("request_arm.zig");
 const request_policy = @import("request_policy.zig");
 const request_admission = @import("request_admission.zig");
 const request_ingress = @import("request_ingress.zig");
-const bills_mlx = @import("bills_mlx.zig");
-const bills_policy = @import("bills_policy.zig");
+const bills_mlx = @import("billing/legacy_mlx.zig");
+const bills_policy = @import("billing/policy.zig");
 const io_util = @import("io_util.zig");
 const sampler = @import("sampler.zig");
 const server_state = @import("server_state.zig");
@@ -356,27 +356,51 @@ fn handleNonStreamingCompletion(
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    var jw = JsonWriter.init(&out.writer);
-    try jw.beginObject();
-    try jw.fieldPrintStr("id", "cmpl-{d}", .{io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(stream.io))});
-    try jw.fieldStr("object", "text_completion");
-    try jw.fieldInt("created", io_util.nowSecs(stream.io));
-    try jw.fieldInnerEscaped("model", job.model_name);
-    try jw.fieldStr("system_fingerprint", "sushi");
-    try jw.beginArrayField("choices");
-    try jw.beginObject();
-    try jw.fieldInt("index", @as(u32, 0));
-    try jw.fieldGenerated("text", allocator, final_text);
-    try jw.fieldRaw("logprobs", logprobs_json);
-    try jw.fieldStr("finish_reason", finish_reason);
-    try jw.rawTail(request_arm.finishDetailsField(finish_reason, result.finish_details));
-    try jw.endObject();
-    try jw.endArray();
-    try jw.fieldRaw("usage", usage_obj);
-    if (timings_obj.len > 0) try jw.fieldRaw("timings", timings_obj);
-    try jw.endObject();
+    const response = try json_text.writeAllocating(&out, .{
+        stream.io,
+        allocator,
+        job.model_name,
+        final_text,
+        logprobs_json,
+        finish_reason,
+        result.finish_details,
+        usage_obj,
+        timings_obj,
+    }, struct {
+        fn build(
+            jw: *JsonWriter,
+            io: std.Io,
+            alloc: std.mem.Allocator,
+            model_name: []const u8,
+            text: []const u8,
+            lp: []const u8,
+            fin_reason: []const u8,
+            fin_details: ?[]const u8,
+            usage: []const u8,
+            timings: []const u8,
+        ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldPrintStr("id", "cmpl-{d}", .{io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(io))});
+            try jw.fieldStr("object", "text_completion");
+            try jw.fieldInt("created", io_util.nowSecs(io));
+            try jw.fieldInnerEscaped("model", model_name);
+            try jw.fieldStr("system_fingerprint", "sushi");
+            try jw.beginArrayField("choices");
+            try jw.beginObject();
+            try jw.fieldInt("index", @as(u32, 0));
+            try jw.fieldGenerated("text", alloc, text);
+            try jw.fieldRaw("logprobs", lp);
+            try jw.fieldStr("finish_reason", fin_reason);
+            try jw.rawTail(request_arm.finishDetailsField(fin_reason, fin_details));
+            try jw.endObject();
+            try jw.endArray();
+            try jw.fieldRaw("usage", usage);
+            if (timings.len > 0) try jw.fieldRaw("timings", timings);
+            try jw.endObject();
+        }
+    }.build);
 
-    try http_conn.sendResponse(stream, "200 OK", "application/json", out.written());
+    try http_conn.sendResponse(stream, "200 OK", "application/json", response);
 }
 
 fn completeUtf8PrefixLen(bytes: []const u8) usize {
@@ -788,30 +812,35 @@ fn handleStreamingCompletion(
 
         var out: std.Io.Writer.Allocating = .init(allocator);
         defer out.deinit();
-        var jw = JsonWriter.init(&out.writer);
-        try writeCompletionChunkHead(&jw, cmpl_id, created_ts, job.model_name);
-        try jw.beginArrayField("choices");
-        try jw.beginObject();
-        try jw.fieldInt("index", @as(u32, 0));
-        try jw.fieldStr("text", "");
-        try jw.fieldRaw("logprobs", final_logprobs_json);
-        try jw.fieldStr("finish_reason", pr.finish_reason);
-        try jw.rawTail(request_arm.finishDetailsField(pr.finish_reason, pr.finish_details));
-        try jw.endObject();
-        try jw.endArray();
-        try jw.endObject();
-        try sendCompletionSseData(stream, out.written(), false);
+        const final_chunk = try json_text.writeAllocating(&out, .{ cmpl_id, created_ts, job.model_name, final_logprobs_json, pr.finish_reason, pr.finish_details }, struct {
+            fn build(jw: *JsonWriter, id: i64, ts: i64, model_name: []const u8, lp: []const u8, fin_reason: []const u8, fin_details: ?[]const u8) std.Io.Writer.Error!void {
+                try writeCompletionChunkHead(jw, id, ts, model_name);
+                try jw.beginArrayField("choices");
+                try jw.beginObject();
+                try jw.fieldInt("index", @as(u32, 0));
+                try jw.fieldStr("text", "");
+                try jw.fieldRaw("logprobs", lp);
+                try jw.fieldStr("finish_reason", fin_reason);
+                try jw.rawTail(request_arm.finishDetailsField(fin_reason, fin_details));
+                try jw.endObject();
+                try jw.endArray();
+                try jw.endObject();
+            }
+        }.build);
+        try sendCompletionSseData(stream, final_chunk, false);
 
         if (include_usage) {
             const usage_obj = try generation_stream.formatChatUsage(allocator, pr.prompt_tokens, pr.completion_tokens, pr.cached_tokens, "");
             defer allocator.free(usage_obj);
-            out.clearRetainingCapacity();
-            jw = JsonWriter.init(&out.writer);
-            try writeCompletionChunkHead(&jw, cmpl_id, created_ts, job.model_name);
-            try jw.fieldRaw("choices", "[]");
-            try jw.fieldRaw("usage", usage_obj);
-            try jw.endObject();
-            try sendCompletionSseData(stream, out.written(), false);
+            const usage_chunk = try json_text.writeAllocating(&out, .{ cmpl_id, created_ts, job.model_name, usage_obj }, struct {
+                fn build(jw: *JsonWriter, id: i64, ts: i64, model_name: []const u8, usage: []const u8) std.Io.Writer.Error!void {
+                    try writeCompletionChunkHead(jw, id, ts, model_name);
+                    try jw.fieldRaw("choices", "[]");
+                    try jw.fieldRaw("usage", usage);
+                    try jw.endObject();
+                }
+            }.build);
+            try sendCompletionSseData(stream, usage_chunk, false);
         }
 
         http.logHttpSseData("[DONE]");

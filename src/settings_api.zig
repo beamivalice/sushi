@@ -15,7 +15,7 @@ const default_port = @import("default_port.zig");
 const model_registry_mod = @import("model_registry.zig");
 const disk_placement = @import("disk_placement.zig");
 const http_conn = @import("http_conn.zig");
-const bills_policy = @import("bills_policy.zig");
+const bills_policy = @import("billing/policy.zig");
 const server_state = @import("server_state.zig");
 const arch_flags = @import("arch/flags.zig");
 const model_discovery = @import("model_discovery.zig");
@@ -30,7 +30,7 @@ const kv_quant_mod = @import("kv_quant.zig");
 const update_mod = @import("update.zig");
 const pack_update = @import("pack_update.zig");
 const effort_mod = @import("effort.zig");
-const bills_machine = @import("bills_machine.zig");
+const bills_machine = @import("billing/machine.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const loop_spec = @import("loop_spec.zig");
@@ -398,179 +398,188 @@ pub fn render(
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    var jw = JsonWriter.init(&out.writer);
+    _ = try json_text.writeAllocating(&out, .{ file_path, file, rows, locks, view }, struct {
+        fn build(
+            jw: *JsonWriter,
+            path_arg: []const u8,
+            file_arg: *const model_settings.Settings,
+            rows_arg: []const ModelRow,
+            locks_arg: *const model_settings.LaunchLocks,
+            view_arg: ServerView,
+        ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldStr("file", path_arg);
+            try jw.beginArrayField("model_keys");
+            for (model_settings.model_keys) |k| try writeSpec(jw, k);
+            try jw.endArray();
+            try jw.fieldStr("applies", "next load of the model");
 
-    try jw.beginObject();
-    try jw.fieldStr("file", file_path);
-    try jw.beginArrayField("model_keys");
-    for (model_settings.model_keys) |k| try writeSpec(&jw, k);
-    try jw.endArray();
-    try jw.fieldStr("applies", "next load of the model");
+            const srv = model_settings.server(file_arg);
+            try jw.beginObjectField("server");
 
-    const srv = model_settings.server(file);
-    try jw.beginObjectField("server");
+            try jw.beginObjectField("models_dir");
+            try jw.fieldStr("default", view_arg.default_models_dir);
+            try jw.fieldValue("boot_roots", view_arg.boot_roots);
+            try jw.fieldOptStr("file", srv.models_dir);
+            try writeLockMeta(jw, &locks_arg.models_dir, srv.models_dir != null);
+            try jw.fieldStr("applies", "models are rescanned at once; the next start discovers from it");
+            try jw.endObject();
 
-    try jw.beginObjectField("models_dir");
-    try jw.fieldStr("default", view.default_models_dir);
-    try jw.fieldValue("boot_roots", view.boot_roots);
-    try jw.fieldOptStr("file", srv.models_dir);
-    try writeLockMeta(&jw, &locks.models_dir, srv.models_dir != null);
-    try jw.fieldStr("applies", "models are rescanned at once; the next start discovers from it");
-    try jw.endObject();
+            try jw.beginObjectField("prefix_cache_disk_gb");
+            try jw.fieldOptInt("file", srv.prefix_cache_disk_gb);
+            try writeLockMeta(jw, &locks_arg.prefix_cache_disk_gb, srv.prefix_cache_disk_gb != null);
+            var effective = view_arg.ask_bytes;
+            var running = false;
+            for (rows_arg) |row| if (row.tier) |t| {
+                effective = if (running) @max(effective, t.cap_bytes) else t.cap_bytes;
+                running = true;
+            };
+            try jw.fieldInt("effective_bytes", effective);
+            try jw.fieldInt("ask_bytes", view_arg.ask_bytes);
+            try jw.fieldInt("default_bytes", disk_placement.DEFAULT_DISK_CAP);
+            try jw.beginArrayField("running_tiers");
+            for (rows_arg) |row| if (row.tier) |t| {
+                try jw.beginObject();
+                try jw.fieldStr("model", row.id);
+                try jw.fieldInt("cap_bytes", t.cap_bytes);
+                try jw.fieldInt("used_bytes", t.used_bytes);
+                try jw.endObject();
+            };
+            try jw.endArray();
+            try jw.fieldStr("applies", "a running tier takes a new size at once and evicts down to it; 0 (off) and removing the key apply at the next load");
+            try jw.endObject();
 
-    try jw.beginObjectField("prefix_cache_disk_gb");
-    try jw.fieldOptInt("file", srv.prefix_cache_disk_gb);
-    try writeLockMeta(&jw, &locks.prefix_cache_disk_gb, srv.prefix_cache_disk_gb != null);
-    var effective = view.ask_bytes;
-    var running = false;
-    for (rows) |row| if (row.tier) |t| {
-        effective = if (running) @max(effective, t.cap_bytes) else t.cap_bytes;
-        running = true;
-    };
-    try jw.fieldInt("effective_bytes", effective);
-    try jw.fieldInt("ask_bytes", view.ask_bytes);
-    try jw.fieldInt("default_bytes", disk_placement.DEFAULT_DISK_CAP);
-    try jw.beginArrayField("running_tiers");
-    for (rows) |row| if (row.tier) |t| {
-        try jw.beginObject();
-        try jw.fieldStr("model", row.id);
-        try jw.fieldInt("cap_bytes", t.cap_bytes);
-        try jw.fieldInt("used_bytes", t.used_bytes);
-        try jw.endObject();
-    };
-    try jw.endArray();
-    try jw.fieldStr("applies", "a running tier takes a new size at once and evicts down to it; 0 (off) and removing the key apply at the next load");
-    try jw.endObject();
+            try jw.beginObjectField("prefix_cache_mem_gb");
+            try jw.fieldValue("file", if (srv.prefix_cache_mem_tenths) |t| model_settings.tenthsJsonValue(t) else @as(?std.json.Value, null));
+            try writeLockMeta(jw, &locks_arg.prefix_cache_mem_gb, srv.prefix_cache_mem_tenths != null);
+            try jw.fieldInt("ask_bytes", view_arg.ram_ask_bytes);
+            try jw.fieldInt("default_bytes", @as(u32, 0));
+            try jw.fieldInt("min", @as(u32, 0));
+            try jw.fieldInt("max", @as(u32, 512));
+            try jw.fieldInt("max_decimals", @as(u32, 1));
+            try jw.fieldStr("applies", "applies at each model's next load; a model's own value outranks it");
+            try jw.endObject();
 
-    try jw.beginObjectField("prefix_cache_mem_gb");
-    try jw.fieldValue("file", if (srv.prefix_cache_mem_tenths) |t| model_settings.tenthsJsonValue(t) else @as(?std.json.Value, null));
-    try writeLockMeta(&jw, &locks.prefix_cache_mem_gb, srv.prefix_cache_mem_tenths != null);
-    try jw.fieldInt("ask_bytes", view.ram_ask_bytes);
-    try jw.fieldInt("default_bytes", @as(u32, 0));
-    try jw.fieldInt("min", @as(u32, 0));
-    try jw.fieldInt("max", @as(u32, 512));
-    try jw.fieldInt("max_decimals", @as(u32, 1));
-    try jw.fieldStr("applies", "applies at each model's next load; a model's own value outranks it");
-    try jw.endObject();
+            try writeToggle(jw, "update_check", srv.update_check, &locks_arg.update_check, true);
+            try writeToggle(jw, "pack_update_check", srv.pack_update_check, &locks_arg.pack_update_check, true);
+            try writeToggle(jw, "skip_mem_preflight", srv.skip_mem_preflight, &locks_arg.skip_mem_preflight, false);
+            try writeToggle(jw, "continue_after_thought", srv.continue_after_thought, &locks_arg.continue_after_thought, true);
 
-    try writeToggle(&jw, "update_check", srv.update_check, &locks.update_check, true);
-    try writeToggle(&jw, "pack_update_check", srv.pack_update_check, &locks.pack_update_check, true);
-    try writeToggle(&jw, "skip_mem_preflight", srv.skip_mem_preflight, &locks.skip_mem_preflight, false);
-    try writeToggle(&jw, "continue_after_thought", srv.continue_after_thought, &locks.continue_after_thought, true);
+            try jw.beginObjectField("hf_cache");
+            try jw.fieldValue("file", srv.hf_cache);
+            if (locks_arg.hf_cache.set) try jw.fieldStr("flag", locks_arg.hf_cache.text()) else try jw.fieldNull("flag");
+            try jw.fieldOptStr("path", view_arg.hf_cache_dir);
+            try jw.fieldBool("default", false);
+            try jw.fieldStr("source", if (locks_arg.hf_cache.set) "flag" else if (srv.hf_cache != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.hf_cache.set);
+            try jw.fieldStr("applies", "models are rescanned at once");
+            try jw.endObject();
 
-    try jw.beginObjectField("hf_cache");
-    try jw.fieldValue("file", srv.hf_cache);
-    if (locks.hf_cache.set) try jw.fieldStr("flag", locks.hf_cache.text()) else try jw.fieldNull("flag");
-    try jw.fieldOptStr("path", view.hf_cache_dir);
-    try jw.fieldBool("default", false);
-    try jw.fieldStr("source", if (locks.hf_cache.set) "flag" else if (srv.hf_cache != null) "file" else "default");
-    try jw.fieldBool("locked", locks.hf_cache.set);
-    try jw.fieldStr("applies", "models are rescanned at once");
-    try jw.endObject();
+            try jw.beginObjectField("max_request_mb");
+            try jw.fieldOptInt("file", srv.max_request_mb);
+            try jw.fieldInt("default", model_settings.default_max_request_mb);
+            try jw.fieldInt("min", @as(u32, 1));
+            try jw.fieldInt("max", model_settings.max_request_mb_limit);
+            try jw.fieldStr("source", if (srv.max_request_mb != null) "file" else "default");
+            try jw.fieldBool("locked", false);
+            try jw.fieldStr("applies", "applies at once to new requests; uploads already in progress keep their limit");
+            try jw.endObject();
 
-    try jw.beginObjectField("max_request_mb");
-    try jw.fieldOptInt("file", srv.max_request_mb);
-    try jw.fieldInt("default", model_settings.default_max_request_mb);
-    try jw.fieldInt("min", @as(u32, 1));
-    try jw.fieldInt("max", model_settings.max_request_mb_limit);
-    try jw.fieldStr("source", if (srv.max_request_mb != null) "file" else "default");
-    try jw.fieldBool("locked", false);
-    try jw.fieldStr("applies", "applies at once to new requests; uploads already in progress keep their limit");
-    try jw.endObject();
+            try jw.beginObjectField("wired_margin_gib");
+            try jw.fieldOptInt("file", srv.wired_margin_gib);
+            if (locks_arg.wired_margin_gib.set) try jw.fieldStr("flag", locks_arg.wired_margin_gib.text()) else try jw.fieldNull("flag");
+            try jw.fieldInt("default", model_settings.default_wired_margin_gib);
+            try jw.fieldInt("min", model_settings.wired_margin_gib_min);
+            try jw.fieldInt("max", model_settings.wired_margin_gib_max);
+            try jw.fieldStr("source", if (locks_arg.wired_margin_gib.set) "flag" else if (srv.wired_margin_gib != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.wired_margin_gib.set);
+            try jw.fieldStr("applies", if (locks_arg.wired_margin_gib.set) wired_margin_flag_applies else wired_margin_applies);
+            try jw.endObject();
 
-    try jw.beginObjectField("wired_margin_gib");
-    try jw.fieldOptInt("file", srv.wired_margin_gib);
-    if (locks.wired_margin_gib.set) try jw.fieldStr("flag", locks.wired_margin_gib.text()) else try jw.fieldNull("flag");
-    try jw.fieldInt("default", model_settings.default_wired_margin_gib);
-    try jw.fieldInt("min", model_settings.wired_margin_gib_min);
-    try jw.fieldInt("max", model_settings.wired_margin_gib_max);
-    try jw.fieldStr("source", if (locks.wired_margin_gib.set) "flag" else if (srv.wired_margin_gib != null) "file" else "default");
-    try jw.fieldBool("locked", locks.wired_margin_gib.set);
-    try jw.fieldStr("applies", if (locks.wired_margin_gib.set) wired_margin_flag_applies else wired_margin_applies);
-    try jw.endObject();
+            try jw.beginObjectField("max_concurrent");
+            try jw.fieldOptInt("file", srv.max_concurrent);
+            if (locks_arg.max_concurrent.set) try jw.fieldStr("flag", locks_arg.max_concurrent.text()) else try jw.fieldNull("flag");
+            try jw.fieldInt("default", default_max_concurrent);
+            try jw.fieldInt("min", @as(u32, 1));
+            try jw.fieldInt("max", sched_policy.MAX_BATCH_GROUP);
+            try jw.fieldStr("source", if (locks_arg.max_concurrent.set) "flag" else if (srv.max_concurrent != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.max_concurrent.set);
+            try jw.fieldStr("applies", if (locks_arg.max_concurrent.set) max_concurrent_flag_applies else max_concurrent_applies);
+            try jw.endObject();
 
-    try jw.beginObjectField("max_concurrent");
-    try jw.fieldOptInt("file", srv.max_concurrent);
-    if (locks.max_concurrent.set) try jw.fieldStr("flag", locks.max_concurrent.text()) else try jw.fieldNull("flag");
-    try jw.fieldInt("default", default_max_concurrent);
-    try jw.fieldInt("min", @as(u32, 1));
-    try jw.fieldInt("max", sched_policy.MAX_BATCH_GROUP);
-    try jw.fieldStr("source", if (locks.max_concurrent.set) "flag" else if (srv.max_concurrent != null) "file" else "default");
-    try jw.fieldBool("locked", locks.max_concurrent.set);
-    try jw.fieldStr("applies", if (locks.max_concurrent.set) max_concurrent_flag_applies else max_concurrent_applies);
-    try jw.endObject();
+            try jw.beginObjectField("port");
+            try jw.fieldOptInt("file", srv.port);
+            if (locks_arg.port.set) try jw.fieldStr("flag", locks_arg.port.text()) else try jw.fieldNull("flag");
+            try jw.fieldInt("default", default_port.port);
+            try jw.fieldStr("source", if (locks_arg.port.set) "flag" else if (srv.port != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.port.set);
+            try jw.fieldStr("applies", port_applies);
+            try jw.endObject();
 
-    try jw.beginObjectField("port");
-    try jw.fieldOptInt("file", srv.port);
-    if (locks.port.set) try jw.fieldStr("flag", locks.port.text()) else try jw.fieldNull("flag");
-    try jw.fieldInt("default", default_port.port);
-    try jw.fieldStr("source", if (locks.port.set) "flag" else if (srv.port != null) "file" else "default");
-    try jw.fieldBool("locked", locks.port.set);
-    try jw.fieldStr("applies", port_applies);
-    try jw.endObject();
+            try jw.beginObjectField("mcp_port");
+            try jw.fieldOptInt("file", srv.mcp_port);
+            if (locks_arg.mcp_port.set) try jw.fieldStr("flag", locks_arg.mcp_port.text()) else try jw.fieldNull("flag");
+            try jw.fieldInt("default", @as(u32, 0));
+            try jw.fieldInt("suggested", @as(u32, 12346));
+            try jw.fieldInt("min", @as(u32, 0));
+            try jw.fieldInt("max", @as(u32, 65535));
+            try jw.fieldStr("source", if (locks_arg.mcp_port.set) "flag" else if (srv.mcp_port != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.mcp_port.set);
+            try jw.fieldStr("applies", port_applies);
+            try jw.endObject();
 
-    try jw.beginObjectField("mcp_port");
-    try jw.fieldOptInt("file", srv.mcp_port);
-    if (locks.mcp_port.set) try jw.fieldStr("flag", locks.mcp_port.text()) else try jw.fieldNull("flag");
-    try jw.fieldInt("default", @as(u32, 0));
-    try jw.fieldInt("suggested", @as(u32, 12346));
-    try jw.fieldInt("min", @as(u32, 0));
-    try jw.fieldInt("max", @as(u32, 65535));
-    try jw.fieldStr("source", if (locks.mcp_port.set) "flag" else if (srv.mcp_port != null) "file" else "default");
-    try jw.fieldBool("locked", locks.mcp_port.set);
-    try jw.fieldStr("applies", port_applies);
-    try jw.endObject();
+            try jw.endObject();
+            try writeEffort(jw, view_arg);
+            try writeGpuLimit(jw, view_arg);
 
-    try jw.endObject();
-    try writeEffort(&jw, view);
-    try writeGpuLimit(&jw, view);
-
-    try jw.beginArrayField("models");
-    for (rows) |row| {
-        try jw.beginObject();
-        try jw.fieldStr("id", row.id);
-        try jw.fieldStr("path", row.path);
-        try jw.fieldStr("state", row.state);
-        try jw.fieldOptInt("bytes_on_disk", row.bytes);
-        try jw.beginArrayField("keys");
-        for (model_settings.model_keys) |k| if (model_settings.applies(k.name, row.fit)) try jw.elemStr(k.name);
-        try jw.endArray();
-        try jw.key("limits");
-        try writeLimits(&jw, row.fit);
-        if (row.rope.native == 0) {
-            try jw.fieldNull("rope");
-        } else {
-            try jw.beginObjectField("rope");
-            try jw.fieldStr("method", if (row.rope.yarn) "yarn" else "native");
-            try jw.fieldInt("factor", row.rope.factor);
-            try jw.fieldInt("native", row.rope.native);
-            try jw.fieldInt("window", row.rope.window);
+            try jw.beginArrayField("models");
+            for (rows_arg) |row| {
+                try jw.beginObject();
+                try jw.fieldStr("id", row.id);
+                try jw.fieldStr("path", row.path);
+                try jw.fieldStr("state", row.state);
+                try jw.fieldOptInt("bytes_on_disk", row.bytes);
+                try jw.beginArrayField("keys");
+                for (model_settings.model_keys) |k| if (model_settings.applies(k.name, row.fit)) try jw.elemStr(k.name);
+                try jw.endArray();
+                try jw.key("limits");
+                try writeLimits(jw, row.fit);
+                if (row.rope.native == 0) {
+                    try jw.fieldNull("rope");
+                } else {
+                    try jw.beginObjectField("rope");
+                    try jw.fieldStr("method", if (row.rope.yarn) "yarn" else "native");
+                    try jw.fieldInt("factor", row.rope.factor);
+                    try jw.fieldInt("native", row.rope.native);
+                    try jw.fieldInt("window", row.rope.window);
+                    try jw.endObject();
+                }
+                try jw.key("loop");
+                try models_api.writeLoopPropsJson(jw.w, row.loop);
+                jw.markValueWritten();
+                if (row.loaded) |o| {
+                    try jw.beginObjectField("loaded_with");
+                    for (model_settings.model_keys) |k| try jw.fieldValue(k.name, overrideValue(o, k.name));
+                    try jw.endObject();
+                } else try jw.fieldNull("loaded_with");
+                if (row.defaults) |o| {
+                    try jw.beginObjectField("defaults");
+                    for (model_settings.model_keys) |k| if (overrideValue(o, k.name)) |v| try jw.fieldValue(k.name, v);
+                    try jw.endObject();
+                } else try jw.fieldNull("defaults");
+                try jw.beginObjectField("settings");
+                const obj = model_settings.modelObject(file_arg, row.path);
+                for (model_settings.model_keys, 0..) |k, ki| {
+                    try jw.key(k.name);
+                    try writeKey(jw, k, if (obj) |o| o.get(k.name) else null, &locks_arg.models[ki]);
+                }
+                try jw.endObject();
+                try jw.endObject();
+            }
+            try jw.endArray();
             try jw.endObject();
         }
-        try jw.key("loop");
-        try models_api.writeLoopPropsJson(&out.writer, row.loop);
-        jw.expect_value = false;
-        if (row.loaded) |o| {
-            try jw.beginObjectField("loaded_with");
-            for (model_settings.model_keys) |k| try jw.fieldValue(k.name, overrideValue(o, k.name));
-            try jw.endObject();
-        } else try jw.fieldNull("loaded_with");
-        if (row.defaults) |o| {
-            try jw.beginObjectField("defaults");
-            for (model_settings.model_keys) |k| if (overrideValue(o, k.name)) |v| try jw.fieldValue(k.name, v);
-            try jw.endObject();
-        } else try jw.fieldNull("defaults");
-        try jw.beginObjectField("settings");
-        const obj = model_settings.modelObject(file, row.path);
-        for (model_settings.model_keys, 0..) |k, ki| {
-            try jw.key(k.name);
-            try writeKey(&jw, k, if (obj) |o| o.get(k.name) else null, &locks.models[ki]);
-        }
-        try jw.endObject();
-        try jw.endObject();
-    }
-    try jw.endArray();
-    try jw.endObject();
+    }.build);
     return out.toOwnedSlice();
 }
 
@@ -1036,25 +1045,28 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    var jw = JsonWriter.init(&out.writer);
-    try jw.beginObject();
-    try jw.fieldBool("ok", true);
-    try jw.beginObjectField("applied");
-    for (plan.server_edits, messages) |e, message| try jw.fieldStr(e.key, message);
-    if (plan.namesEffort()) try jw.fieldStr("effort", effortMessage(effort_mod.think_effort_flag, plan.effort));
-    if (plan.model_edits.len > 0) {
-        const model_msg = if (live.model_disk_resized)
-            (if (plan.model_edits.len == 1) "applied to the running tier" else "saved; the SSD cache resized now, other settings apply after a reload")
-        else if (model_loaded)
-            "saved; the loaded model uses it after a reload"
-        else
-            "saved; applies at the model's next load";
-        try jw.fieldStr("model", model_msg);
-    }
-    try jw.endObject();
-    try jw.fieldBool("model_loaded", model_loaded);
-    try jw.endObject();
-    try http_conn.sendResponse(stream, "200 OK", "application/json", out.written());
+    const response = try json_text.writeAllocating(&out, .{ plan, messages, live.model_disk_resized, model_loaded }, struct {
+        fn build(jw: *JsonWriter, p: Plan, msgs: []const []const u8, disk_resized: bool, loaded: bool) std.Io.Writer.Error!void {
+            try jw.beginObject();
+            try jw.fieldBool("ok", true);
+            try jw.beginObjectField("applied");
+            for (p.server_edits, msgs) |e, message| try jw.fieldStr(e.key, message);
+            if (p.namesEffort()) try jw.fieldStr("effort", effortMessage(effort_mod.think_effort_flag, p.effort));
+            if (p.model_edits.len > 0) {
+                const model_msg = if (disk_resized)
+                    (if (p.model_edits.len == 1) "applied to the running tier" else "saved; the SSD cache resized now, other settings apply after a reload")
+                else if (loaded)
+                    "saved; the loaded model uses it after a reload"
+                else
+                    "saved; applies at the model's next load";
+                try jw.fieldStr("model", model_msg);
+            }
+            try jw.endObject();
+            try jw.fieldBool("model_loaded", loaded);
+            try jw.endObject();
+        }
+    }.build);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", response);
 }
 
 /// What a save reaches beyond its own file: the scheduler's SSD tiers and model rescan, and the registry's stored load
@@ -2939,16 +2951,16 @@ test "settings api: a save forgets the stored load failures only for a key whose
 test "settings api: a save that moves the margin logs one new ceiling line, and one that moves nothing logs none" {
     const globals = SavedGlobals.take();
     defer globals.restore();
-    const limit_was = bills_machine.wired_limit_mb_override;
+    const limit_was = bills_machine.wired_limit_mb_override.*;
     const floor_was = bills_machine.gpu_floor_bytes.load(.monotonic);
     const logged_was = bills_machine.wired_floor_logged.load(.monotonic);
     defer {
-        bills_machine.wired_limit_mb_override = limit_was;
+        bills_machine.wired_limit_mb_override.* = limit_was;
         bills_machine.gpu_floor_bytes.store(floor_was, .monotonic);
         bills_machine.wired_floor_logged.store(logged_was, .monotonic);
         log.closeFile();
     }
-    bills_machine.wired_limit_mb_override = 120_000;
+    bills_machine.wired_limit_mb_override.* = 120_000;
     bills_machine.gpu_floor_bytes.store(0, .monotonic);
     server_state.wired_margin_flag_bytes = null;
     model_settings.launch_locks = .{};
@@ -2964,13 +2976,13 @@ test "settings api: a save that moves the margin logs one new ceiling line, and 
     const a = arena_state.allocator();
     const status = @import("status.zig");
     const total_was = status.total_mem_override;
-    const static_was = bills_machine.static_ceiling_override;
+    const static_was = bills_machine.static_ceiling_override.*;
     defer {
         status.total_mem_override = total_was;
-        bills_machine.static_ceiling_override = static_was;
+        bills_machine.static_ceiling_override.* = static_was;
     }
     status.total_mem_override = 128 << 30;
-    bills_machine.static_ceiling_override = 100 << 30;
+    bills_machine.static_ceiling_override.* = 100 << 30;
     var host: TestHost = .{ .io = testing.io, .path = path };
     const bodies = [_][]const u8{
         "{\"server\":{\"wired_margin_gib\":2}}", // unchanged

@@ -9,14 +9,14 @@ const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const model_weights = @import("model_weights.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
-const bills_policy = @import("bills_policy.zig");
-const bills_ledger = @import("bills_ledger.zig");
-const bills_mlx = @import("bills_mlx.zig");
-const bills_machine = @import("bills_machine.zig");
-const bills_refusal = @import("bills_refusal.zig");
+const bills_policy = @import("billing/policy.zig");
+const bills_ledger = @import("billing/ledger_plan.zig");
+const bills_mlx = @import("billing/legacy_mlx.zig");
+const bills_machine = @import("billing/machine.zig");
+const bills_refusal = @import("billing/refusal.zig");
 const gpu_mem = @import("gpu_mem.zig");
-const streaming_budget = @import("streaming_budget.zig");
-const ledger = @import("ledger.zig");
+const streaming_budget = @import("billing/budget.zig");
+const ledger = @import("billing/ledger.zig");
 const expert_store = @import("expert_store.zig");
 const expert_plan = @import("expert_plan.zig");
 const expert_quant = @import("expert_quant.zig");
@@ -612,9 +612,9 @@ const ScopedGlobals = struct {
             .chunk_min = settings_resolve.launch.prefill_chunk_min,
             .mtp_kv = trunk_mod.Trunk.mtp_head_kv_quant_flag,
             .vision_bf16 = vision_common.vision_bf16,
-            .margin = bills_machine.bill_margin_override,
-            .static_ceil = bills_machine.static_ceiling_override,
-            .wired_mb = bills_machine.wired_limit_mb_override,
+            .margin = bills_machine.bill_margin_override.*,
+            .static_ceil = bills_machine.static_ceiling_override.*,
+            .wired_mb = bills_machine.wired_limit_mb_override.*,
             .wired_logged = bills_machine.wired_floor_logged.load(.monotonic),
             .total_mem = status.total_mem_override,
             .gpu_active = gpu_mem.active_bytes_override,
@@ -622,8 +622,8 @@ const ScopedGlobals = struct {
             .log_level = log.getLevel(),
         };
         log.setLevel(.err);
-        bills_machine.static_ceiling_override = machine.working_set_bytes;
-        bills_machine.wired_limit_mb_override = if (machine.wired_limit_declared_bytes) |w| w >> 20 else 0;
+        bills_machine.static_ceiling_override.* = machine.working_set_bytes;
+        bills_machine.wired_limit_mb_override.* = if (machine.wired_limit_declared_bytes) |w| w >> 20 else 0;
         bills_machine.wired_floor_logged.store(true, .monotonic);
         if (machine.total_ram_bytes > 0) status.total_mem_override = machine.total_ram_bytes;
         gpu_mem.active_bytes_override = 0;
@@ -640,9 +640,9 @@ const ScopedGlobals = struct {
         settings_resolve.launch.prefill_chunk_min = self.chunk_min;
         trunk_mod.Trunk.mtp_head_kv_quant_flag = self.mtp_kv;
         vision_common.vision_bf16 = self.vision_bf16;
-        bills_machine.bill_margin_override = self.margin;
-        bills_machine.static_ceiling_override = self.static_ceil;
-        bills_machine.wired_limit_mb_override = self.wired_mb;
+        bills_machine.bill_margin_override.* = self.margin;
+        bills_machine.static_ceiling_override.* = self.static_ceil;
+        bills_machine.wired_limit_mb_override.* = self.wired_mb;
         bills_machine.wired_floor_logged.store(self.wired_logged, .monotonic);
         status.total_mem_override = self.total_mem;
         gpu_mem.active_bytes_override = self.gpu_active;
@@ -685,7 +685,7 @@ fn applyBillOptions(
     settings_resolve.launch.prefill_chunk_max = opts.prefill_chunk_max;
     settings_resolve.launch.prefill_chunk_min = opts.prefill_chunk_min;
     trunk_mod.Trunk.mtp_head_kv_quant_flag = opts.mtp_head_kv_quant;
-    bills_machine.bill_margin_override = machine.margin.bytes;
+    bills_machine.bill_margin_override.* = machine.margin.bytes;
     settings_resolve.resolvePrefixCacheWith(config, resolve_env);
 }
 
@@ -1699,9 +1699,7 @@ pub fn writeJson(r: *const Report, w: *std.Io.Writer) !void {
     try jw.fieldInt("remaining_bytes", r.remaining_bytes);
     try jw.fieldInt("shortfall_bytes", r.shortfall_bytes);
     if (r.min_budget_tenths) |t| {
-        try jw.key("min_budget_gb");
-        try w.print("{d}.{d}", .{ t / 10, t % 10 });
-        jw.expect_value = false;
+        try jw.fieldPrintRaw("min_budget_gb", "{d}.{d}", .{ t / 10, t % 10 });
     } else {
         try jw.fieldNull("min_budget_gb");
     }
