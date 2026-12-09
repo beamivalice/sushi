@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const test_note = @import("test_note.zig");
 const fx = @import("request_media_fixtures_test.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
@@ -1399,7 +1400,9 @@ fn parseAudioContent(allocator: std.mem.Allocator, data: []const u8) ?chat_mod.A
 }
 
 /// Decode an image content URL into the processor's pixel buffer. Supports:
-///   data:image/jpeg|png|webp|...;base64,... (decoded + resized via stb_image / libwebp)
+///   data:image/jpeg|png|webp|...;base64,... (decoded via macOS ImageIO for
+///   JPEG / > 2 MiB PNG, stb_image for small PNG / GIF / BMP / fallback, and
+///   libwebp for WebP, then resized via Sushi's Pillow-exact resampler).
 /// Returns null on any decode failure (caller treats as missing image).
 /// Derive per-request image preprocessing params from the loaded model config.
 pub fn visionPreprocFromConfig(config: *const model_mod.ModelConfig) chat_mod.VisionPreproc {
@@ -2212,7 +2215,7 @@ fn compositeRgbaOntoWhite(rgb: []u8, rgba: []const u8, total_px: usize) void {
     const c255: V16u16 = @splat(255);
     var i: usize = 0;
     while (i + media_lanes <= total_px) : (i += media_lanes) {
-        const block: @Vector(4 * media_lanes, u8) = rgba[i * 4 ..][0..4 * media_lanes].*;
+        const block: @Vector(4 * media_lanes, u8) = rgba[i * 4 ..][0 .. 4 * media_lanes].*;
         const r: V16u16 = @shuffle(u8, block, undefined, rgba_r);
         const g: V16u16 = @shuffle(u8, block, undefined, rgba_g);
         const b: V16u16 = @shuffle(u8, block, undefined, rgba_b);
@@ -2223,7 +2226,7 @@ fn compositeRgbaOntoWhite(rgb: []u8, rgba: []const u8, total_px: usize) void {
         const bo: V16u8 = @intCast(div255v(a * b + white));
         const rg: V32u8 = @shuffle(u8, ro, go, rgba_rg);
         const out: V48u8 = @shuffle(u8, rg, bo, rgba_out);
-        rgb[i * 3 ..][0..3 * media_lanes].* = out;
+        rgb[i * 3 ..][0 .. 3 * media_lanes].* = out;
     }
     while (i < total_px) : (i += 1) {
         const a = @as(u16, rgba[i * 4 + 3]);
@@ -2232,6 +2235,369 @@ fn compositeRgbaOntoWhite(rgb: []u8, rgba: []const u8, total_px: usize) void {
         rgb[i * 3 + 1] = @intCast(div255(a * @as(u16, rgba[i * 4 + 1]) + inv_a * 255));
         rgb[i * 3 + 2] = @intCast(div255(a * @as(u16, rgba[i * 4 + 2]) + inv_a * 255));
     }
+}
+
+/// Pack RGBA8 / RGBX8 -> RGB8 (ignoring the 4th byte), 16 pixels per step.
+/// `rgb` holds `total_px * 3` bytes and `rgba` `total_px * 4`.
+fn packRgbaToRgb(rgb: []u8, rgba: []const u8, total_px: usize) void {
+    const V16u8 = @Vector(media_lanes, u8);
+    const V32u8 = @Vector(2 * media_lanes, u8);
+    const V48u8 = @Vector(3 * media_lanes, u8);
+    var i: usize = 0;
+    while (i + media_lanes <= total_px) : (i += media_lanes) {
+        const block: @Vector(4 * media_lanes, u8) = rgba[i * 4 ..][0 .. 4 * media_lanes].*;
+        const r: V16u8 = @shuffle(u8, block, undefined, rgba_r);
+        const g: V16u8 = @shuffle(u8, block, undefined, rgba_g);
+        const b: V16u8 = @shuffle(u8, block, undefined, rgba_b);
+        const rg: V32u8 = @shuffle(u8, r, g, rgba_rg);
+        const out: V48u8 = @shuffle(u8, rg, b, rgba_out);
+        rgb[i * 3 ..][0 .. 3 * media_lanes].* = out;
+    }
+    while (i < total_px) : (i += 1) {
+        rgb[i * 3 + 0] = rgba[i * 4 + 0];
+        rgb[i * 3 + 1] = rgba[i * 4 + 1];
+        rgb[i * 3 + 2] = rgba[i * 4 + 2];
+    }
+}
+
+/// Minimum encoded PNG payload size (2 MiB) to route PNG decoding through macOS
+/// ImageIO instead of stb_image. Typical UI/document PNGs (<= 2 MiB) decode
+/// 2.0-2.2x faster in stb_image, whereas large photographic PNGs (> 2 MiB)
+/// decode ~1.6x faster in ImageIO.
+const LARGE_PNG_IMAGEIO_THRESHOLD: usize = 2 * 1024 * 1024;
+
+const ImageIoKind = enum { jpeg, large_png };
+
+const ImageIoDecodeResult = union(enum) {
+    ok: DecodedRgb,
+    too_large,
+    fallback,
+};
+
+fn isJpegMagic(encoded: []const u8) bool {
+    return encoded.len >= 3 and encoded[0] == 0xff and encoded[1] == 0xd8 and encoded[2] == 0xff;
+}
+
+fn isPngMagic(encoded: []const u8) bool {
+    return encoded.len >= 8 and std.mem.eql(u8, encoded[0..8], &.{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a });
+}
+
+fn selectImageIoKind(encoded: []const u8) ?ImageIoKind {
+    if (comptime builtin.os.tag != .macos) return null;
+    if (isJpegMagic(encoded)) return .jpeg;
+    if (isPngMagic(encoded) and encoded.len > LARGE_PNG_IMAGEIO_THRESHOLD) return .large_png;
+    return null;
+}
+
+/// macOS-only ImageIO (`CGImageSource` + `CGBitmapContext`) decode path.
+/// Only referenced inside `comptime builtin.os.tag == .macos` so non-macOS
+/// targets never analyze or link Apple frameworks.
+const macos_imageio = struct {
+    const CFTypeRef = *const anyopaque;
+    const CFAllocatorRef = ?*const anyopaque;
+    const CFDataRef = *const anyopaque;
+    const CFDictionaryRef = *const anyopaque;
+    const CGImageSourceRef = *const anyopaque;
+    const CGImageRef = *const anyopaque;
+    const CGColorSpaceRef = *const anyopaque;
+    const CGContextRef = *const anyopaque;
+    const CGDataProviderRef = *const anyopaque;
+
+    const CGPoint = extern struct { x: f64, y: f64 };
+    const CGSize = extern struct { width: f64, height: f64 };
+    const CGRect = extern struct { origin: CGPoint, size: CGSize };
+
+    const kCFNumberSInt64Type: isize = 4;
+    const kCGImageStatusComplete: i32 = 0;
+
+    const kCGBitmapAlphaInfoMask: u32 = 0x1F;
+    const kCGBitmapComponentInfoMask: u32 = 0xF00;
+    const kCGBitmapByteOrderInfoMask: u32 = 0x7000;
+    const kCGBitmapPixelFormatInfoMask: u32 = 0xF0000;
+
+    const kCGImageAlphaNone: u32 = 0;
+    const kCGImageAlphaLast: u32 = 3;
+    const kCGImageAlphaNoneSkipLast: u32 = 5;
+    const kCGImageComponentInteger: u32 = 0 << 8;
+    const kCGImageByteOrderDefault: u32 = 0 << 12;
+    const kCGImageByteOrder32Big: u32 = 4 << 12;
+    const kCGImagePixelFormatPacked: u32 = 0 << 16;
+
+    extern "c" const kCFAllocatorDefault: CFAllocatorRef;
+    extern "c" const kCFAllocatorNull: CFAllocatorRef;
+    extern "c" const kCFBooleanFalse: CFTypeRef;
+    extern "c" const kCFTypeDictionaryKeyCallBacks: anyopaque;
+    extern "c" const kCFTypeDictionaryValueCallBacks: anyopaque;
+    extern "c" const kCGColorSpaceSRGB: CFTypeRef;
+    extern "c" const kCGImageSourceShouldCache: CFTypeRef;
+    extern "c" const kCGImagePropertyPixelWidth: CFTypeRef;
+    extern "c" const kCGImagePropertyPixelHeight: CFTypeRef;
+
+    extern "c" fn CFRelease(cf: CFTypeRef) void;
+    extern "c" fn CFGetTypeID(cf: CFTypeRef) usize;
+    extern "c" fn CFDataCreateWithBytesNoCopy(allocator: CFAllocatorRef, bytes: [*]const u8, length: isize, bytes_deallocator: CFAllocatorRef) ?CFDataRef;
+    extern "c" fn CFDataGetLength(the_data: CFDataRef) isize;
+    extern "c" fn CFDataGetBytePtr(the_data: CFDataRef) ?[*]const u8;
+    extern "c" fn CFDictionaryCreate(
+        allocator: CFAllocatorRef,
+        keys: [*]const ?*const anyopaque,
+        values: [*]const ?*const anyopaque,
+        num_values: isize,
+        key_callbacks: *const anyopaque,
+        value_callbacks: *const anyopaque,
+    ) ?CFDictionaryRef;
+    extern "c" fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: ?*const anyopaque) ?*const anyopaque;
+    extern "c" fn CFNumberGetTypeID() usize;
+    extern "c" fn CFNumberGetValue(number: CFTypeRef, the_type: isize, value_ptr: *anyopaque) u8;
+
+    extern "c" fn CGImageSourceCreateWithData(data: CFDataRef, options: ?CFDictionaryRef) ?CGImageSourceRef;
+    extern "c" fn CGImageSourceGetCount(isrc: CGImageSourceRef) usize;
+    extern "c" fn CGImageSourceGetStatus(isrc: CGImageSourceRef) i32;
+    extern "c" fn CGImageSourceGetStatusAtIndex(isrc: CGImageSourceRef, index: usize) i32;
+    extern "c" fn CGImageSourceCopyPropertiesAtIndex(isrc: CGImageSourceRef, index: usize, options: ?CFDictionaryRef) ?CFDictionaryRef;
+    extern "c" fn CGImageSourceCreateImageAtIndex(isrc: CGImageSourceRef, index: usize, options: ?CFDictionaryRef) ?CGImageRef;
+
+    extern "c" fn CGImageRelease(image: CGImageRef) void;
+    extern "c" fn CGImageGetWidth(image: CGImageRef) usize;
+    extern "c" fn CGImageGetHeight(image: CGImageRef) usize;
+    extern "c" fn CGImageGetBitsPerComponent(image: CGImageRef) usize;
+    extern "c" fn CGImageGetBitsPerPixel(image: CGImageRef) usize;
+    extern "c" fn CGImageGetBytesPerRow(image: CGImageRef) usize;
+    extern "c" fn CGImageGetBitmapInfo(image: CGImageRef) u32;
+    extern "c" fn CGImageGetDataProvider(image: CGImageRef) ?CGDataProviderRef;
+    extern "c" fn CGDataProviderCopyData(provider: CGDataProviderRef) ?CFDataRef;
+
+    extern "c" fn CGColorSpaceCreateWithName(name: CFTypeRef) ?CGColorSpaceRef;
+    extern "c" fn CGColorSpaceCreateDeviceRGB() ?CGColorSpaceRef;
+    extern "c" fn CGColorSpaceRelease(space: CGColorSpaceRef) void;
+
+    extern "c" fn CGBitmapContextCreate(
+        data: ?*anyopaque,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: CGColorSpaceRef,
+        bitmap_info: u32,
+    ) ?CGContextRef;
+    extern "c" fn CGContextDrawImage(ctx: CGContextRef, rect: CGRect, image: CGImageRef) void;
+    extern "c" fn CGContextRelease(ctx: CGContextRef) void;
+
+    fn cfDictPositiveInt(dict: CFDictionaryRef, key: CFTypeRef) ?u64 {
+        const val = CFDictionaryGetValue(dict, key) orelse return null;
+        if (CFGetTypeID(val) != CFNumberGetTypeID()) return null;
+        var n: i64 = 0;
+        if (CFNumberGetValue(val, kCFNumberSInt64Type, &n) == 0 or n <= 0) return null;
+        return @intCast(n);
+    }
+
+    fn decode(
+        allocator: std.mem.Allocator,
+        encoded: []const u8,
+        kind: ImageIoKind,
+        expected_w: ?u32,
+        expected_h: ?u32,
+    ) ImageIoDecodeResult {
+        if (encoded.len == 0 or encoded.len > std.math.maxInt(c_int)) return .fallback;
+
+        const cf_data = CFDataCreateWithBytesNoCopy(
+            kCFAllocatorDefault,
+            encoded.ptr,
+            @intCast(encoded.len),
+            kCFAllocatorNull,
+        ) orelse return .fallback;
+        defer CFRelease(cf_data);
+
+        const src = CGImageSourceCreateWithData(cf_data, null) orelse return .fallback;
+        defer CFRelease(src);
+
+        if (CGImageSourceGetCount(src) == 0) return .fallback;
+        if (CGImageSourceGetStatus(src) != kCGImageStatusComplete) return .fallback;
+
+        // Disable ImageIO's global decoded-bitmap cache to keep server RSS bounded.
+        const keys = [_]?*const anyopaque{kCGImageSourceShouldCache};
+        const vals = [_]?*const anyopaque{kCFBooleanFalse};
+        const opts = CFDictionaryCreate(
+            kCFAllocatorDefault,
+            &keys,
+            &vals,
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        ) orelse return .fallback;
+        defer CFRelease(opts);
+
+        // Enforce edge + megapixel DoS caps via metadata BEFORE creating the CGImage
+        // or allocating any bitmap buffer.
+        {
+            const props = CGImageSourceCopyPropertiesAtIndex(src, 0, opts) orelse return .fallback;
+            defer CFRelease(props);
+            const pw = cfDictPositiveInt(props, kCGImagePropertyPixelWidth) orelse return .fallback;
+            const ph = cfDictPositiveInt(props, kCGImagePropertyPixelHeight) orelse return .fallback;
+            if (pw > MAX_IMAGE_EDGE or ph > MAX_IMAGE_EDGE) return .too_large;
+            if (!imageDimsWithinCap(@intCast(pw), @intCast(ph))) return .too_large;
+        }
+
+        // Use CGImageSourceCreateImageAtIndex (not CreateThumbnailAtIndex with transform)
+        // so EXIF orientation matches stb_image (raw unrotated pixel orientation).
+        const cg_img = CGImageSourceCreateImageAtIndex(src, 0, opts) orelse return .fallback;
+        defer CGImageRelease(cg_img);
+
+        const cw = CGImageGetWidth(cg_img);
+        const ch = CGImageGetHeight(cg_img);
+        if (cw == 0 or ch == 0) return .fallback;
+        if (cw > MAX_IMAGE_EDGE or ch > MAX_IMAGE_EDGE) return .too_large;
+        const uw: u32 = @intCast(cw);
+        const uh: u32 = @intCast(ch);
+        if (!imageDimsWithinCap(uw, uh)) return .too_large;
+        if (expected_w) |ew| if (uw != ew) return .fallback;
+        if (expected_h) |eh| if (uh != eh) return .fallback;
+
+        const total_px: usize = @intCast(@as(u64, uw) * @as(u64, uh));
+
+        switch (kind) {
+            .large_png => {
+                // Direct raw provider read for large PNGs: avoids extra RGBA scratch,
+                // avoids ICC drift, and preserves straight-alpha bit-exact parity (0 diff)
+                // with stb_image via Sushi's compositeRgbaOntoWhite. Exotic formats
+                // (16-bit, indexed, grayscale+alpha, premultiplied) fall back to stb_image.
+                const bpc = CGImageGetBitsPerComponent(cg_img);
+                const bpp = CGImageGetBitsPerPixel(cg_img);
+                const bitmap_info = CGImageGetBitmapInfo(cg_img);
+                const alpha_info = bitmap_info & kCGBitmapAlphaInfoMask;
+                const comp_info = bitmap_info & kCGBitmapComponentInfoMask;
+                const byte_order = bitmap_info & kCGBitmapByteOrderInfoMask;
+                const pixel_fmt = bitmap_info & kCGBitmapPixelFormatInfoMask;
+                const row_bytes = CGImageGetBytesPerRow(cg_img);
+
+                if (bpc != 8 or comp_info != kCGImageComponentInteger or pixel_fmt != kCGImagePixelFormatPacked) return .fallback;
+                if (byte_order != kCGImageByteOrderDefault and byte_order != kCGImageByteOrder32Big) return .fallback;
+
+                const channels: usize = if (bpp == 24 and alpha_info == kCGImageAlphaNone)
+                    3
+                else if (bpp == 32 and (alpha_info == kCGImageAlphaLast or alpha_info == kCGImageAlphaNoneSkipLast))
+                    4
+                else
+                    return .fallback;
+
+                const min_row: usize = @as(usize, uw) * channels;
+                if (row_bytes < min_row) return .fallback;
+
+                const provider = CGImageGetDataProvider(cg_img) orelse return .fallback;
+                const raw_data = CGDataProviderCopyData(provider) orelse return .fallback;
+                defer CFRelease(raw_data);
+
+                if (CGImageSourceGetStatusAtIndex(src, 0) != kCGImageStatusComplete) return .fallback;
+
+                const raw_ptr = CFDataGetBytePtr(raw_data) orelse return .fallback;
+                const raw_len_cf = CFDataGetLength(raw_data);
+                if (raw_len_cf <= 0) return .fallback;
+                const raw_len: usize = @intCast(raw_len_cf);
+                const last_row_off = std.math.mul(usize, @as(usize, uh) - 1, row_bytes) catch return .fallback;
+                const needed_len = std.math.add(usize, last_row_off, min_row) catch return .fallback;
+                if (needed_len > raw_len) return .fallback;
+
+                const rgb = allocator.alloc(u8, total_px * 3) catch return .fallback;
+                const dst_row: usize = @as(usize, uw) * 3;
+                if (channels == 3) {
+                    if (row_bytes == min_row) {
+                        @memcpy(rgb, raw_ptr[0 .. total_px * 3]);
+                    } else {
+                        for (0..uh) |y| {
+                            @memcpy(rgb[y * dst_row ..][0..dst_row], raw_ptr[y * row_bytes ..][0..dst_row]);
+                        }
+                    }
+                } else if (alpha_info == kCGImageAlphaLast) {
+                    if (row_bytes == min_row) {
+                        compositeRgbaOntoWhite(rgb, raw_ptr[0 .. total_px * 4], total_px);
+                    } else {
+                        for (0..uh) |y| {
+                            compositeRgbaOntoWhite(rgb[y * dst_row ..][0..dst_row], raw_ptr[y * row_bytes ..][0..min_row], uw);
+                        }
+                    }
+                } else {
+                    if (row_bytes == min_row) {
+                        packRgbaToRgb(rgb, raw_ptr[0 .. total_px * 4], total_px);
+                    } else {
+                        for (0..uh) |y| {
+                            packRgbaToRgb(rgb[y * dst_row ..][0..dst_row], raw_ptr[y * row_bytes ..][0..min_row], uw);
+                        }
+                    }
+                }
+                return .{ .ok = .{ .rgb = rgb, .w = uw, .h = uh } };
+            },
+            .jpeg => {
+                // AppleJPEG decodes directly into the CGBitmapContext buffer during
+                // CGContextDrawImage (~2.8-3.0x faster than stb_image on 1080p/4K JPEG).
+                // JPEG has no alpha channel, so kCGImageAlphaNoneSkipLast + kCGBlendModeCopy
+                // overwrites every pixel cleanly without white-fill or alpha blending.
+                const rgba = allocator.alignedAlloc(u8, .@"16", total_px * 4) catch return .fallback;
+                defer allocator.free(rgba);
+                // Zero-fill so a truncated JPEG scan that stops early cannot expose
+                // uninitialized heap bytes in unread bottom rows.
+                @memset(rgba, 0);
+
+                const cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB) orelse
+                    CGColorSpaceCreateDeviceRGB() orelse return .fallback;
+                defer CGColorSpaceRelease(cs);
+
+                // Use kCGImageByteOrderDefault | kCGImageAlphaNoneSkipLast (8bpc/32bpp
+                // [R, G, B, X] in memory on macOS) with default Normal blend mode so
+                // CoreGraphics hits AppleJPEG's direct-decode fast path (~2.8-3.0x faster
+                // than stb_image; setting kCGImageByteOrder32Big disables the fast path
+                // and adds ~37-52% latency on 1080p/4K JPEG).
+                const ctx = CGBitmapContextCreate(
+                    rgba.ptr,
+                    cw,
+                    ch,
+                    8,
+                    cw * 4,
+                    cs,
+                    kCGImageByteOrderDefault | kCGImageAlphaNoneSkipLast,
+                ) orelse return .fallback;
+                defer CGContextRelease(ctx);
+
+                CGContextDrawImage(ctx, .{
+                    .origin = .{ .x = 0.0, .y = 0.0 },
+                    .size = .{ .width = @floatFromInt(cw), .height = @floatFromInt(ch) },
+                }, cg_img);
+
+                if (CGImageSourceGetStatusAtIndex(src, 0) != kCGImageStatusComplete) return .fallback;
+
+                const rgb = allocator.alloc(u8, total_px * 3) catch return .fallback;
+                packRgbaToRgb(rgb, rgba, total_px);
+                return .{ .ok = .{ .rgb = rgb, .w = uw, .h = uh } };
+            },
+        }
+    }
+};
+
+fn decodeRgbImageIO(
+    allocator: std.mem.Allocator,
+    encoded: []const u8,
+    kind: ImageIoKind,
+    expected_w: ?u32,
+    expected_h: ?u32,
+) ImageIoDecodeResult {
+    if (comptime builtin.os.tag != .macos) return .fallback;
+    return macos_imageio.decode(allocator, encoded, kind, expected_w, expected_h);
+}
+
+fn decodeRgbStb(allocator: std.mem.Allocator, encoded: []const u8) ?DecodedRgb {
+    var w: c_int = 0;
+    var h: c_int = 0;
+    var channels: c_int = 0;
+    // 4 channels so transparency composites onto white.
+    const rgba = stb.stbi_load_from_memory(encoded.ptr, @intCast(encoded.len), &w, &h, &channels, 4) orelse return null;
+    defer stb.stbi_image_free(rgba);
+    if (w <= 0 or h <= 0) return null;
+    const uw: u32 = @intCast(w);
+    const uh: u32 = @intCast(h);
+    if (!imageDimsWithinCap(uw, uh)) return null;
+    const total_px: usize = @intCast(@as(u64, uw) * @as(u64, uh));
+    const rgb = allocator.alloc(u8, total_px * 3) catch return null;
+    compositeRgbaOntoWhite(rgb, rgba[0 .. total_px * 4], total_px);
+    return .{ .rgb = rgb, .w = uw, .h = uh };
 }
 
 fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8) ?DecodedRgb {
@@ -2247,20 +2613,14 @@ fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8) ?DecodedRgb
 
     switch (hdr.codec) {
         .stb => {
-            var w: c_int = 0;
-            var h: c_int = 0;
-            var channels: c_int = 0;
-            // 4 channels so transparency composites onto white.
-            const rgba = stb.stbi_load_from_memory(encoded.ptr, @intCast(encoded.len), &w, &h, &channels, 4) orelse return null;
-            defer stb.stbi_image_free(rgba);
-            if (w <= 0 or h <= 0) return null;
-            const uw: u32 = @intCast(w);
-            const uh: u32 = @intCast(h);
-            if (!imageDimsWithinCap(uw, uh)) return null;
-            const total_px: usize = @intCast(@as(u64, uw) * @as(u64, uh));
-            const rgb = allocator.alloc(u8, total_px * 3) catch return null;
-            compositeRgbaOntoWhite(rgb, rgba[0 .. total_px * 4], total_px);
-            return .{ .rgb = rgb, .w = uw, .h = uh };
+            if (selectImageIoKind(encoded)) |kind| {
+                switch (decodeRgbImageIO(allocator, encoded, kind, hdr.w, hdr.h)) {
+                    .ok => |decoded| return decoded,
+                    .too_large => return null,
+                    .fallback => {},
+                }
+            }
+            return decodeRgbStb(allocator, encoded);
         },
         .webp => {
             var webp_w: c_int = 0;
@@ -4477,7 +4837,7 @@ test "placeMedia keeps a placeholder on the last id and back-to-back placeholder
     const cases = [_][]const u32{
         &.{ 1, 2, 9 },
         &.{ 9, 9 },
-        &.{ 9 },
+        &.{9},
         &.{ 1, 9, 9, 2 },
         // 16 ids: the scan consumes exactly one full lane, placeholder at lane 0.
         &.{ 9, 1, 2, 3, 4, 5, 6, 7, 10, 1, 2, 3, 4, 5, 6, 7 },
@@ -4504,4 +4864,375 @@ test "placeMedia keeps a placeholder on the last id and back-to-back placeholder
         }
         try std.testing.expectEqualSlices(u32, want.items, placed.ids);
     }
+}
+
+/// Deterministic 32x16 sRGB baseline JPEG (902 bytes) for ImageIO unit tests.
+const test_jpeg_32x16 =
+    "\xff\xd8\xff\xe0\x00\x10\x4a\x46\x49\x46\x00\x01\x01\x00\x00\x48\x00\x48\x00\x00" ++
+    "\xff\xe1\x00\x4c\x45\x78\x69\x66\x00\x00\x4d\x4d\x00\x2a\x00\x00\x00\x08\x00\x01" ++
+    "\x87\x69\x00\x04\x00\x00\x00\x01\x00\x00\x00\x1a\x00\x00\x00\x00\x00\x03\xa0\x01" ++
+    "\x00\x03\x00\x00\x00\x01\x00\x01\x00\x00\xa0\x02\x00\x04\x00\x00\x00\x01\x00\x00" ++
+    "\x00\x20\xa0\x03\x00\x04\x00\x00\x00\x01\x00\x00\x00\x10\x00\x00\x00\x00\xff\xed" ++
+    "\x00\x38\x50\x68\x6f\x74\x6f\x73\x68\x6f\x70\x20\x33\x2e\x30\x00\x38\x42\x49\x4d" ++
+    "\x04\x04\x00\x00\x00\x00\x00\x00\x38\x42\x49\x4d\x04\x25\x00\x00\x00\x00\x00\x10" ++
+    "\xd4\x1d\x8c\xd9\x8f\x00\xb2\x04\xe9\x80\x09\x98\xec\xf8\x42\x7e\xff\xc0\x00\x11" ++
+    "\x08\x00\x10\x00\x20\x03\x01\x22\x00\x02\x11\x01\x03\x11\x01\xff\xc4\x00\x1f\x00" ++
+    "\x00\x01\x05\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03" ++
+    "\x04\x05\x06\x07\x08\x09\x0a\x0b\xff\xc4\x00\xb5\x10\x00\x02\x01\x03\x03\x02\x04" ++
+    "\x03\x05\x05\x04\x04\x00\x00\x01\x7d\x01\x02\x03\x00\x04\x11\x05\x12\x21\x31\x41" ++
+    "\x06\x13\x51\x61\x07\x22\x71\x14\x32\x81\x91\xa1\x08\x23\x42\xb1\xc1\x15\x52\xd1" ++
+    "\xf0\x24\x33\x62\x72\x82\x09\x0a\x16\x17\x18\x19\x1a\x25\x26\x27\x28\x29\x2a\x34" ++
+    "\x35\x36\x37\x38\x39\x3a\x43\x44\x45\x46\x47\x48\x49\x4a\x53\x54\x55\x56\x57\x58" ++
+    "\x59\x5a\x63\x64\x65\x66\x67\x68\x69\x6a\x73\x74\x75\x76\x77\x78\x79\x7a\x83\x84" ++
+    "\x85\x86\x87\x88\x89\x8a\x92\x93\x94\x95\x96\x97\x98\x99\x9a\xa2\xa3\xa4\xa5\xa6" ++
+    "\xa7\xa8\xa9\xaa\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xc2\xc3\xc4\xc5\xc6\xc7\xc8" ++
+    "\xc9\xca\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9" ++
+    "\xea\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xff\xc4\x00\x1f\x01\x00\x03\x01\x01" ++
+    "\x01\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07" ++
+    "\x08\x09\x0a\x0b\xff\xc4\x00\xb5\x11\x00\x02\x01\x02\x04\x04\x03\x04\x07\x05\x04" ++
+    "\x04\x00\x01\x02\x77\x00\x01\x02\x03\x11\x04\x05\x21\x31\x06\x12\x41\x51\x07\x61" ++
+    "\x71\x13\x22\x32\x81\x08\x14\x42\x91\xa1\xb1\xc1\x09\x23\x33\x52\xf0\x15\x62\x72" ++
+    "\xd1\x0a\x16\x24\x34\xe1\x25\xf1\x17\x18\x19\x1a\x26\x27\x28\x29\x2a\x35\x36\x37" ++
+    "\x38\x39\x3a\x43\x44\x45\x46\x47\x48\x49\x4a\x53\x54\x55\x56\x57\x58\x59\x5a\x63" ++
+    "\x64\x65\x66\x67\x68\x69\x6a\x73\x74\x75\x76\x77\x78\x79\x7a\x82\x83\x84\x85\x86" ++
+    "\x87\x88\x89\x8a\x92\x93\x94\x95\x96\x97\x98\x99\x9a\xa2\xa3\xa4\xa5\xa6\xa7\xa8" ++
+    "\xa9\xaa\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca" ++
+    "\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xf2\xf3" ++
+    "\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xff\xdb\x00\x43\x00\x01\x01\x01\x01\x01\x01\x02\x01" ++
+    "\x01\x02\x03\x02\x02\x02\x03\x04\x03\x03\x03\x03\x04\x06\x04\x04\x04\x04\x04\x06" ++
+    "\x07\x06\x06\x06\x06\x06\x06\x07\x07\x07\x07\x07\x07\x07\x07\x08\x08\x08\x08\x08" ++
+    "\x08\x09\x09\x09\x09\x09\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\xff\xdb\x00\x43" ++
+    "\x01\x02\x02\x02\x03\x03\x03\x05\x03\x03\x05\x0b\x08\x06\x08\x0b\x0b\x0b\x0b\x0b" ++
+    "\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b" ++
+    "\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b" ++
+    "\x0b\x0b\x0b\x0b\x0b\xff\xdd\x00\x04\x00\x02\xff\xda\x00\x0c\x03\x01\x00\x02\x11" ++
+    "\x03\x11\x00\x3f\x00\xfe\x5a\xfc\x11\xfb\x24\xfd\xcf\xf4\x6f\xd3\xff\x00\xad\x5f" ++
+    "\x5d\xf8\x2b\xf6\x4b\xce\xc0\x2d\xbf\x4a\xfd\xc0\xf0\x57\xec\x97\x9d\x80\x5b\x7e" ++
+    "\x95\xf5\xef\x82\x3f\x64\x9f\xb9\xfe\x8d\xfa\x7f\xf5\xab\xe3\x72\xae\x33\xdb\xde" ++
+    "\x3f\x17\xf0\xf7\xe9\x03\xf0\x7e\xf7\xf1\x3f\x0f\xfc\x11\xfb\x24\xfd\xcf\xf4\x6f" ++
+    "\xd3\xff\x00\xad\x5f\x60\x78\x23\xf6\x49\xfb\x9f\xe8\xdf\xa7\xff\x00\x5a\xbf\x70" ++
+    "\x3c\x11\xfb\x24\xfd\xcf\xf4\x6f\xd3\xff\x00\xad\x5f\x5e\xf8\x2f\xf6\x4b\xc6\xc0" ++
+    "\x2d\xbf\x4a\xfd\x2b\x2a\xe3\x3d\xbd\xe3\xfb\x9b\xc3\xef\xa4\x17\xc1\xfb\xdf\xc4" ++
+    "\xff\xd9";
+
+/// Same 32x16 JPEG with EXIF Orientation=6 (90 deg CW tag) to verify ImageIO keeps
+/// raw unrotated sensor dimensions matching stb_image.
+const test_jpeg_32x16_exif6 =
+    "\xff\xd8\xff\xe0\x00\x10\x4a\x46\x49\x46\x00\x01\x01\x00\x00\x48\x00\x48\x00\x00" ++
+    "\xff\xe1\x00\x58\x45\x78\x69\x66\x00\x00\x4d\x4d\x00\x2a\x00\x00\x00\x08\x00\x02" ++
+    "\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x87\x69\x00\x04\x00\x00\x00\x01" ++
+    "\x00\x00\x00\x26\x00\x00\x00\x00\x00\x03\xa0\x01\x00\x03\x00\x00\x00\x01\x00\x01" ++
+    "\x00\x00\xa0\x02\x00\x04\x00\x00\x00\x01\x00\x00\x00\x20\xa0\x03\x00\x04\x00\x00" ++
+    "\x00\x01\x00\x00\x00\x10\x00\x00\x00\x00\xff\xed\x00\x38\x50\x68\x6f\x74\x6f\x73" ++
+    "\x68\x6f\x70\x20\x33\x2e\x30\x00\x38\x42\x49\x4d\x04\x04\x00\x00\x00\x00\x00\x00" ++
+    "\x38\x42\x49\x4d\x04\x25\x00\x00\x00\x00\x00\x10\xd4\x1d\x8c\xd9\x8f\x00\xb2\x04" ++
+    "\xe9\x80\x09\x98\xec\xf8\x42\x7e\xff\xc0\x00\x11\x08\x00\x10\x00\x20\x03\x01\x22" ++
+    "\x00\x02\x11\x01\x03\x11\x01\xff\xc4\x00\x1f\x00\x00\x01\x05\x01\x01\x01\x01\x01" ++
+    "\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b" ++
+    "\xff\xc4\x00\xb5\x10\x00\x02\x01\x03\x03\x02\x04\x03\x05\x05\x04\x04\x00\x00\x01" ++
+    "\x7d\x01\x02\x03\x00\x04\x11\x05\x12\x21\x31\x41\x06\x13\x51\x61\x07\x22\x71\x14" ++
+    "\x32\x81\x91\xa1\x08\x23\x42\xb1\xc1\x15\x52\xd1\xf0\x24\x33\x62\x72\x82\x09\x0a" ++
+    "\x16\x17\x18\x19\x1a\x25\x26\x27\x28\x29\x2a\x34\x35\x36\x37\x38\x39\x3a\x43\x44" ++
+    "\x45\x46\x47\x48\x49\x4a\x53\x54\x55\x56\x57\x58\x59\x5a\x63\x64\x65\x66\x67\x68" ++
+    "\x69\x6a\x73\x74\x75\x76\x77\x78\x79\x7a\x83\x84\x85\x86\x87\x88\x89\x8a\x92\x93" ++
+    "\x94\x95\x96\x97\x98\x99\x9a\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xb2\xb3\xb4\xb5" ++
+    "\xb6\xb7\xb8\xb9\xba\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xd2\xd3\xd4\xd5\xd6\xd7" ++
+    "\xd8\xd9\xda\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xf1\xf2\xf3\xf4\xf5\xf6\xf7" ++
+    "\xf8\xf9\xfa\xff\xc4\x00\x1f\x01\x00\x03\x01\x01\x01\x01\x01\x01\x01\x01\x01\x00" ++
+    "\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\xff\xc4\x00\xb5" ++
+    "\x11\x00\x02\x01\x02\x04\x04\x03\x04\x07\x05\x04\x04\x00\x01\x02\x77\x00\x01\x02" ++
+    "\x03\x11\x04\x05\x21\x31\x06\x12\x41\x51\x07\x61\x71\x13\x22\x32\x81\x08\x14\x42" ++
+    "\x91\xa1\xb1\xc1\x09\x23\x33\x52\xf0\x15\x62\x72\xd1\x0a\x16\x24\x34\xe1\x25\xf1" ++
+    "\x17\x18\x19\x1a\x26\x27\x28\x29\x2a\x35\x36\x37\x38\x39\x3a\x43\x44\x45\x46\x47" ++
+    "\x48\x49\x4a\x53\x54\x55\x56\x57\x58\x59\x5a\x63\x64\x65\x66\x67\x68\x69\x6a\x73" ++
+    "\x74\x75\x76\x77\x78\x79\x7a\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x92\x93\x94\x95" ++
+    "\x96\x97\x98\x99\x9a\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xb2\xb3\xb4\xb5\xb6\xb7" ++
+    "\xb8\xb9\xba\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9" ++
+    "\xda\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xff" ++
+    "\xdb\x00\x43\x00\x01\x01\x01\x01\x01\x01\x02\x01\x01\x02\x03\x02\x02\x02\x03\x04" ++
+    "\x03\x03\x03\x03\x04\x06\x04\x04\x04\x04\x04\x06\x07\x06\x06\x06\x06\x06\x06\x07" ++
+    "\x07\x07\x07\x07\x07\x07\x07\x08\x08\x08\x08\x08\x08\x09\x09\x09\x09\x09\x0b\x0b" ++
+    "\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\xff\xdb\x00\x43\x01\x02\x02\x02\x03\x03\x03\x05" ++
+    "\x03\x03\x05\x0b\x08\x06\x08\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b" ++
+    "\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b" ++
+    "\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\xff\xdd\x00" ++
+    "\x04\x00\x02\xff\xda\x00\x0c\x03\x01\x00\x02\x11\x03\x11\x00\x3f\x00\xfe\x5a\xfc" ++
+    "\x11\xfb\x24\xfd\xcf\xf4\x6f\xd3\xff\x00\xad\x5f\x5d\xf8\x2b\xf6\x4b\xce\xc0\x2d" ++
+    "\xbf\x4a\xfd\xc0\xf0\x57\xec\x97\x9d\x80\x5b\x7e\x95\xf5\xef\x82\x3f\x64\x9f\xb9" ++
+    "\xfe\x8d\xfa\x7f\xf5\xab\xe3\x72\xae\x33\xdb\xde\x3f\x17\xf0\xf7\xe9\x03\xf0\x7e" ++
+    "\xf7\xf1\x3f\x0f\xfc\x11\xfb\x24\xfd\xcf\xf4\x6f\xd3\xff\x00\xad\x5f\x60\x78\x23" ++
+    "\xf6\x49\xfb\x9f\xe8\xdf\xa7\xff\x00\x5a\xbf\x70\x3c\x11\xfb\x24\xfd\xcf\xf4\x6f" ++
+    "\xd3\xff\x00\xad\x5f\x5e\xf8\x2f\xf6\x4b\xc6\xc0\x2d\xbf\x4a\xfd\x2b\x2a\xe3\x3d" ++
+    "\xbd\xe3\xfb\x9b\xc3\xef\xa4\x17\xc1\xfb\xdf\xc4\xff\xd9";
+
+/// Build a valid stored-deflate RGB8 (color_type=2) or RGBA8 (color_type=6) PNG in memory.
+fn buildTestColorPng(a: std.mem.Allocator, w: u32, h: u32, with_alpha: bool) ![]u8 {
+    const channels: usize = if (with_alpha) 4 else 3;
+    const row_bytes: usize = 1 + @as(usize, w) * channels;
+    const raw = try a.alloc(u8, @as(usize, h) * row_bytes);
+    defer a.free(raw);
+    const alpha_corners = [_]u8{ 0, 1, 127, 128, 254, 255 };
+    for (0..h) |y| {
+        const row = raw[y * row_bytes ..][0..row_bytes];
+        row[0] = 0; // filter = None
+        for (0..w) |x| {
+            const dst = row[1 + x * channels ..];
+            dst[0] = @truncate(x *% 11 +% y *% 5);
+            dst[1] = @truncate(x *% 3 +% y *% 17 +% 41);
+            dst[2] = @truncate(x *% 19 +% y *% 7 +% 97);
+            if (with_alpha) {
+                dst[3] = if (y < alpha_corners.len)
+                    alpha_corners[y]
+                else
+                    @truncate((x +% y *% 13) & 0xff);
+            }
+        }
+    }
+
+    const n_blocks = (raw.len + 65534) / 65535;
+    var z = try std.ArrayList(u8).initCapacity(a, 2 + raw.len + n_blocks * 5 + 4);
+    defer z.deinit(a);
+    try z.appendSlice(a, &.{ 0x78, 0x01 });
+    var off: usize = 0;
+    while (true) {
+        const n = @min(raw.len - off, 65535);
+        const last = off + n == raw.len;
+        try z.append(a, @intFromBool(last));
+        var len_hdr: [4]u8 = undefined;
+        std.mem.writeInt(u16, len_hdr[0..2], @intCast(n), .little);
+        std.mem.writeInt(u16, len_hdr[2..4], @intCast(~@as(u16, @intCast(n))), .little);
+        try z.appendSlice(a, &len_hdr);
+        try z.appendSlice(a, raw[off..][0..n]);
+        off += n;
+        if (last) break;
+    }
+    var adler: [4]u8 = undefined;
+    std.mem.writeInt(u32, &adler, std.hash.Adler32.hash(raw), .big);
+    try z.appendSlice(a, &adler);
+
+    var png = try std.ArrayList(u8).initCapacity(a, 64 + z.items.len);
+    errdefer png.deinit(a);
+    try png.appendSlice(a, &.{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a });
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], w, .big);
+    std.mem.writeInt(u32, ihdr[4..8], h, .big);
+    @memcpy(ihdr[8..13], &[_]u8{ 8, if (with_alpha) 6 else 2, 0, 0, 0 });
+    for ([_]struct { []const u8, []const u8 }{ .{ "IHDR", &ihdr }, .{ "IDAT", z.items }, .{ "IEND", "" } }) |chunk| {
+        var word: [4]u8 = undefined;
+        std.mem.writeInt(u32, &word, @intCast(chunk[1].len), .big);
+        try png.appendSlice(a, &word);
+        const body_at = png.items.len;
+        try png.appendSlice(a, chunk[0]);
+        try png.appendSlice(a, chunk[1]);
+        std.mem.writeInt(u32, &word, std.hash.Crc32.hash(png.items[body_at..]), .big);
+        try png.appendSlice(a, &word);
+    }
+    return try png.toOwnedSlice(a);
+}
+
+test "packRgbaToRgb matches scalar extraction across edge lengths and ignores alpha byte" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 0, 1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 64, 127 }) |n| {
+        const rgba = try a.alloc(u8, n * 4);
+        defer a.free(rgba);
+        const want = try a.alloc(u8, n * 3);
+        defer a.free(want);
+        const got = try a.alloc(u8, n * 3);
+        defer a.free(got);
+        for (0..n) |i| {
+            rgba[i * 4 + 0] = @truncate(i *% 7 +% 1);
+            rgba[i * 4 + 1] = @truncate(i *% 13 +% 3);
+            rgba[i * 4 + 2] = @truncate(i *% 29 +% 5);
+            rgba[i * 4 + 3] = @truncate(i *% 53); // arbitrary X/alpha byte must be ignored
+            want[i * 3 + 0] = rgba[i * 4 + 0];
+            want[i * 3 + 1] = rgba[i * 4 + 1];
+            want[i * 3 + 2] = rgba[i * 4 + 2];
+        }
+        packRgbaToRgb(got, rgba, n);
+        try std.testing.expectEqualSlices(u8, want, got);
+    }
+}
+
+test "selective ImageIO codec gate routes JPEG and >2 MiB PNG while keeping small PNG/GIF/BMP on stb_image" {
+    const a = std.testing.allocator;
+    const is_macos = builtin.os.tag == .macos;
+
+    // JPEG always routes to ImageIO on macOS.
+    try std.testing.expectEqual(if (is_macos) ImageIoKind.jpeg else null, selectImageIoKind(test_jpeg_32x16));
+
+    // Small PNG (<= 2 MiB, including exact threshold) stays on stb_image.
+    const small_png = try buildTestColorPng(a, 16, 16, true);
+    defer a.free(small_png);
+    try std.testing.expect(small_png.len < LARGE_PNG_IMAGEIO_THRESHOLD);
+    try std.testing.expectEqual(@as(?ImageIoKind, null), selectImageIoKind(small_png));
+
+    const png_sig = [_]u8{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+    const boundary_png = try a.alloc(u8, LARGE_PNG_IMAGEIO_THRESHOLD);
+    defer a.free(boundary_png);
+    @memset(boundary_png, 0);
+    @memcpy(boundary_png[0..8], &png_sig);
+    try std.testing.expectEqual(@as(?ImageIoKind, null), selectImageIoKind(boundary_png));
+
+    const over_png = try a.alloc(u8, LARGE_PNG_IMAGEIO_THRESHOLD + 1);
+    defer a.free(over_png);
+    @memset(over_png, 0);
+    @memcpy(over_png[0..8], &png_sig);
+    try std.testing.expectEqual(if (is_macos) ImageIoKind.large_png else null, selectImageIoKind(over_png));
+
+    // GIF, BMP, WebP, empty, and truncated magic stay off ImageIO.
+    try std.testing.expectEqual(@as(?ImageIoKind, null), selectImageIoKind("GIF89a\x01\x00\x01\x00"));
+    try std.testing.expectEqual(@as(?ImageIoKind, null), selectImageIoKind("BM\x00\x00\x00\x00"));
+    try std.testing.expectEqual(@as(?ImageIoKind, null), selectImageIoKind("RIFF\x00\x00\x00\x00WEBP"));
+    try std.testing.expectEqual(@as(?ImageIoKind, null), selectImageIoKind(""));
+    try std.testing.expectEqual(@as(?ImageIoKind, null), selectImageIoKind("\xff\xd8"));
+}
+
+test "ImageIO decodes valid JPEG and preserves unrotated EXIF orientation matching stb_image" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ test_jpeg_32x16, test_jpeg_32x16_exif6 }) |jpg| {
+        const stb_img = decodeRgbStb(a, jpg) orelse return error.StbDecodeFailed;
+        defer stb_img.deinit(a);
+        try std.testing.expectEqual(@as(u32, 32), stb_img.w);
+        try std.testing.expectEqual(@as(u32, 16), stb_img.h);
+
+        if (builtin.os.tag == .macos) {
+            const iio = switch (decodeRgbImageIO(a, jpg, .jpeg, 32, 16)) {
+                .ok => |d| d,
+                else => return error.ImageIoDecodeFailed,
+            };
+            defer iio.deinit(a);
+            try std.testing.expectEqual(@as(u32, 32), iio.w);
+            try std.testing.expectEqual(@as(u32, 16), iio.h);
+            try std.testing.expectEqual(stb_img.rgb.len, iio.rgb.len);
+
+            var sum_abs: u64 = 0;
+            for (stb_img.rgb, iio.rgb) |s, g| {
+                sum_abs += if (s >= g) s - g else g - s;
+            }
+            const mae = @as(f64, @floatFromInt(sum_abs)) / @as(f64, @floatFromInt(stb_img.rgb.len));
+            try std.testing.expect(mae < 5.0);
+        }
+
+        const owned = decodeRgbOwned(a, jpg) orelse return error.DecodeRgbOwnedFailed;
+        defer owned.deinit(a);
+        try std.testing.expectEqual(@as(u32, 32), owned.w);
+        try std.testing.expectEqual(@as(u32, 16), owned.h);
+    }
+
+    // End-to-end base64 JPEG data URL through parseImageUrlContent.
+    if (testVp("deepseek_v41")) |vp| {
+        const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(test_jpeg_32x16.len));
+        defer a.free(b64);
+        _ = std.base64.standard.Encoder.encode(b64, test_jpeg_32x16);
+        const url = try std.fmt.allocPrint(a, "data:image/jpeg;base64,{s}", .{b64});
+        defer a.free(url);
+        const img = parseImageUrlContent(a, url, vp) orelse return error.JpegDataUrlDecodeFailed;
+        defer a.free(img.pixels);
+        try std.testing.expect(img.width > 0 and img.height > 0 and img.pixels.len > 0);
+    }
+}
+
+test "ImageIO enforces edge and megapixel DoS caps before decoding pixels or allocating buffers" {
+    if (builtin.os.tag != .macos) return;
+    const a = std.testing.allocator;
+
+    // Locate SOF0 (FF C0 00 11 08 <H:u16be> <W:u16be>) in the valid JPEG fixture.
+    const sof_sig = "\xff\xc0\x00\x11\x08";
+    const sof_at = std.mem.indexOf(u8, test_jpeg_32x16, sof_sig) orelse return error.MissingSof0;
+
+    const cases = [_]struct { w: u16, h: u16 }{
+        .{ .w = MAX_IMAGE_EDGE + 1, .h = 16 }, // exceeds MAX_IMAGE_EDGE (16384)
+        .{ .w = 16, .h = MAX_IMAGE_EDGE + 1 }, // exceeds MAX_IMAGE_EDGE vertically
+        .{ .w = 9000, .h = 9000 }, // both edges <= 16384, but 81 MP > 64 MP
+    };
+    for (cases) |c| {
+        const crafted = try a.dupe(u8, test_jpeg_32x16);
+        defer a.free(crafted);
+        std.mem.writeInt(u16, crafted[sof_at + 5 ..][0..2], c.h, .big);
+        std.mem.writeInt(u16, crafted[sof_at + 7 ..][0..2], c.w, .big);
+
+        // Failing allocator guarantees zero Zig buffer allocations happen before rejection.
+        const res = decodeRgbImageIO(std.testing.failing_allocator, crafted, .jpeg, null, null);
+        try std.testing.expectEqual(ImageIoDecodeResult.too_large, res);
+        try std.testing.expectEqual(ImageHeaderResult.too_large, probeImageHeader(crafted));
+        try std.testing.expect(decodeRgbOwned(std.testing.failing_allocator, crafted) == null);
+    }
+}
+
+test "large >2 MiB transparent RGBA and opaque RGB PNGs decode bit-exact (0 diff) via ImageIO vs stb_image" {
+    const a = std.testing.allocator;
+
+    // 768x768 RGBA8 stored-deflate PNG (~2.25 MiB > 2 MiB threshold) with all alpha corners.
+    const big_rgba_png = try buildTestColorPng(a, 768, 768, true);
+    defer a.free(big_rgba_png);
+    try std.testing.expect(big_rgba_png.len > LARGE_PNG_IMAGEIO_THRESHOLD);
+
+    const stb_rgba = decodeRgbStb(a, big_rgba_png) orelse return error.StbRgbaFailed;
+    defer stb_rgba.deinit(a);
+    const owned_rgba = decodeRgbOwned(a, big_rgba_png) orelse return error.OwnedRgbaFailed;
+    defer owned_rgba.deinit(a);
+    try std.testing.expectEqual(stb_rgba.w, owned_rgba.w);
+    try std.testing.expectEqual(stb_rgba.h, owned_rgba.h);
+    try std.testing.expectEqualSlices(u8, stb_rgba.rgb, owned_rgba.rgb);
+
+    if (builtin.os.tag == .macos) {
+        try std.testing.expectEqual(@as(?ImageIoKind, .large_png), selectImageIoKind(big_rgba_png));
+        const iio_rgba = switch (decodeRgbImageIO(a, big_rgba_png, .large_png, 768, 768)) {
+            .ok => |d| d,
+            else => return error.ImageIoLargeRgbaFailed,
+        };
+        defer iio_rgba.deinit(a);
+        try std.testing.expectEqualSlices(u8, stb_rgba.rgb, iio_rgba.rgb);
+    }
+
+    // 860x860 opaque RGB8 stored-deflate PNG (~2.12 MiB > 2 MiB threshold).
+    const big_rgb_png = try buildTestColorPng(a, 860, 860, false);
+    defer a.free(big_rgb_png);
+    try std.testing.expect(big_rgb_png.len > LARGE_PNG_IMAGEIO_THRESHOLD);
+
+    const stb_rgb = decodeRgbStb(a, big_rgb_png) orelse return error.StbRgbFailed;
+    defer stb_rgb.deinit(a);
+    const owned_rgb = decodeRgbOwned(a, big_rgb_png) orelse return error.OwnedRgbFailed;
+    defer owned_rgb.deinit(a);
+    try std.testing.expectEqualSlices(u8, stb_rgb.rgb, owned_rgb.rgb);
+
+    if (builtin.os.tag == .macos) {
+        const iio_rgb = switch (decodeRgbImageIO(a, big_rgb_png, .large_png, 860, 860)) {
+            .ok => |d| d,
+            else => return error.ImageIoLargeRgbFailed,
+        };
+        defer iio_rgb.deinit(a);
+        try std.testing.expectEqualSlices(u8, stb_rgb.rgb, iio_rgb.rgb);
+    }
+}
+
+test "malformed and truncated JPEGs safely fall back or return null with zero leaks" {
+    const a = std.testing.allocator;
+    const unparseable_cases = [_][]const u8{
+        "\xff\xd8\xff",
+        "\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01",
+        "\xff\xd8\xff\xc0\x00\x05\x08\x00\x10",
+        test_jpeg_32x16[0..64],
+    };
+    for (unparseable_cases) |bad| {
+        try std.testing.expectEqual(ImageIoDecodeResult.fallback, decodeRgbImageIO(a, bad, .jpeg, null, null));
+        try std.testing.expect(decodeRgbOwned(a, bad) == null);
+    }
+
+    // Truncated after SOF0 / mid-tables: ImageIO cleanly falls back (no crash, no leak);
+    // stb_image fallback either rejects or produces a valid bounded buffer (which we free).
+    for ([_][]const u8{
+        test_jpeg_32x16[0 .. test_jpeg_32x16.len / 2],
+        test_jpeg_32x16[0 .. (test_jpeg_32x16.len * 3) / 4],
+    }) |trunc| {
+        try std.testing.expectEqual(ImageIoDecodeResult.fallback, decodeRgbImageIO(a, trunc, .jpeg, null, null));
+        if (decodeRgbOwned(a, trunc)) |d| {
+            defer d.deinit(a);
+            try std.testing.expectEqual(@as(u32, 32), d.w);
+            try std.testing.expectEqual(@as(u32, 16), d.h);
+        }
+    }
+
+    // Mismatched expected dimensions trigger clean fallback without leaking.
+    try std.testing.expectEqual(ImageIoDecodeResult.fallback, decodeRgbImageIO(a, test_jpeg_32x16, .jpeg, 16, 32));
 }
