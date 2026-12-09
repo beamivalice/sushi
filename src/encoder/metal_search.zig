@@ -827,9 +827,6 @@ fn decodeTable(allocator: std.mem.Allocator, s: mlx.mlx_stream, code: encode.Cod
     return table;
 }
 
-/// Test seam: the plan every PAIR1 launch runs (the ubench times the alternatives; the codewords do not change).
-pub var pair_plan_override: ?pair_kernel.Plan = null;
-
 const PairKey = struct { n: u32, threads: u32, pin: u32, tiles: u32, table_rows: u32 };
 var pair_keys: [16]PairKey = undefined;
 var pair_kernels: [16]?mlx.mlx_fast_metal_kernel = @splat(null);
@@ -1063,7 +1060,7 @@ pub const Search = struct {
         if (!encode.validPinPass(pin_pass)) return error.PinPassUnsupported;
         if (tiles.len == 0) return error.EmptyTensor;
         if (tiles.len % tile_len != 0) return error.ShapeMismatch;
-        var plan = pair_plan_override orelse pair_kernel.planFor(rate.n);
+        var plan = pair_kernel.planFor(rate.n);
         // Fewer threads each carry more states; the codewords do not change.
         while (plan.threads > cap and plan.threads / 2 >= 32 * plan.tiles) plan.threads /= 2;
         if (plan.threads > cap) return error.GeometryUnsupported;

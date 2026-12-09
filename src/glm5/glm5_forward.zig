@@ -529,10 +529,6 @@ pub const Request = struct {
 
 var schedule_test_syncs: usize = 0;
 var serial_hc_logged = false;
-var serial_hc_layers: usize = 0;
-pub fn serialHcLayerCount() usize {
-    return serial_hc_layers;
-}
 var schedule_test_asyncs: usize = 0;
 
 fn appendLayerState(evals: mlx.mlx_vector_array, state: *const LayerState) !void {
@@ -859,7 +855,6 @@ pub const Model = struct {
         };
         if (!carry) return .{ .next = try ops.own(try primitive.hcExpand(joined.expanded, y, ff.post, ff.comb, self.s)), .norm = null };
         const out = (try expand_norm.apply(self.s, joined.expanded, y, ff.post, ff.comb, cfg.rms_norm_eps)) orelse return error.InvalidGlmHc;
-        serial_hc_layers += 1;
         if (!serial_hc_logged and !@import("builtin").is_test) {
             serial_hc_logged = true;
             @import("../log.zig").info("[glm] serial decode HC collapse from the expansion engaged\n", .{});

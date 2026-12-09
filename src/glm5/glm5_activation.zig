@@ -3,13 +3,6 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const Arr = mlx.mlx_array;
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
-var calls: usize = 0;
-pub fn callCount() usize {
-    return calls;
-}
-pub fn resetCallCount() void {
-    calls = 0;
-}
 
 pub fn apply(s: mlx.mlx_stream, gate: Arr, up: Arr, limit: f32) !?Arr {
     if (!mlx.streamIsGpu(s) or gate.ctx == null or up.ctx == null or limit != 10 or
@@ -53,7 +46,6 @@ pub fn apply(s: mlx.mlx_stream, gate: Arr, up: Arr, limit: f32) !?Arr {
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
-    calls += 1;
     return out;
 }
 

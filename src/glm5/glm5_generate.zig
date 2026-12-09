@@ -41,7 +41,6 @@ const dflash_mod = @import("../dflash.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
 const DrafterStepResult = Generator.DrafterStepResult;
-const ForwardCtx = trunk_mod.ForwardCtx;
 const isEosId = spec_types.isEosId;
 const tokenStops = generate.tokenStops;
 
@@ -102,7 +101,6 @@ pub fn restorableCheckpoint(glm: ?*glm5_forward.Request, pos: usize) bool {
 }
 
 pub const DFLASH_GATE_WARMUP = dflash_policy.DFLASH_GATE_WARMUP;
-pub const DFLASH_GATE_MARGIN = dflash_policy.DFLASH_GATE_MARGIN;
 pub const dflashBreakEvenAccepted = dflash_policy.dflashBreakEvenAccepted;
 pub const dflashGateShouldDisable = dflash_policy.dflashGateShouldDisable;
 pub const DflashGateWindow = dflash_policy.DflashGateWindow;
@@ -124,14 +122,6 @@ pub fn glmLookupProposal(got: ?mtp_lookup.Match, pending: u32, budget: u32) ?@im
         chain.parents[row] = @intCast(row - 1);
     }
     return chain;
-}
-
-/// Takes the verifier's MLA capacity right after prefill, inside the request's admission bill: no
-/// round grows a buffer, and a later admission already sees the capacity as live memory.
-pub const GlmSpecWindow = generate.SpecWindow;
-
-pub fn reserveGlmDflash(config: *const model_mod.ModelConfig, ctx: ForwardCtx, assistant: *const dflash_mod.DflashCtx, max_tokens: u32, s: mlx.mlx_stream) !void {
-    return @import("glm5_drafter.zig").reserveNative(config, ctx, &assistant.cache, max_tokens, s);
 }
 
 /// The cumulative round phases of a native GLM DFlash2 run, one `[spec-stats]` line.

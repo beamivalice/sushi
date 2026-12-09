@@ -398,6 +398,5 @@ pub const Hooks = struct {
 };
 
 pub const rounds = drafter_round.Rounds(Hooks);
-pub const drafter_rounds = rounds;
 pub const nextDrafterRound = rounds.nextDrafterRound;
 pub const drafterResumeAfterForced = rounds.drafterResumeAfterForced;

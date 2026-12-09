@@ -39,7 +39,6 @@ pub const max_batch_slots: usize = fwd.max_joined_slots;
 pub const prime_tail_max: usize = 512;
 
 const none: Arr = .{ .ctx = null };
-const kv_group_size: u64 = 64;
 const f32b: u64 = 4;
 const bf16b: u64 = 2;
 

@@ -75,15 +75,6 @@ pub fn isStqTrunk(role: Role) bool {
     };
 }
 
-/// Whether `role` is kept GPU-resident during inference (routed experts stream via the expert cache; MTP layers
-/// 92..94 and `ssmax_s` are excluded in Phase 1).
-pub fn isKeptResident(role: Role) bool {
-    return switch (role) {
-        .routed_expert, .mtp, .ssmax_unused => false,
-        else => true,
-    };
-}
-
 /// Classifies checkpoint or STQ pack tensor `name` under geometry `c`.
 pub fn roleOf(c: *const step5_config.Config, name: []const u8) Error!Entry {
     // STQ pair-major routed expert banks: `model.layers.{L}.mlp.switch_mlp.{gate,up,down}_proj.g{G}.{trellis_pm,suh,svh}`.
@@ -448,13 +439,6 @@ test "step5 census: STQ trunk, vision affine, and resident classification helper
     for ([_]Role{ .embed, .lm_head, .trunk_linear, .dense_mlp, .shared_expert }) |r| try testing.expect(isStqTrunk(r));
     for ([_]Role{ .final_norm, .trunk_norm, .kv_proj, .g_proj, .indexer_linear, .indexer_norm, .indexer_w, .ssmax_unused, .router, .router_bias, .routed_expert, .mtp, .vision, .projector }) |r|
         try testing.expect(!isStqTrunk(r));
-
-    // Kept resident vs streamed / excluded.
-    try testing.expect(!isKeptResident(.routed_expert));
-    try testing.expect(!isKeptResident(.mtp));
-    try testing.expect(!isKeptResident(.ssmax_unused));
-    for ([_]Role{ .embed, .lm_head, .final_norm, .trunk_norm, .trunk_linear, .kv_proj, .g_proj, .indexer_linear, .indexer_norm, .indexer_w, .router, .router_bias, .shared_expert, .dense_mlp, .vision, .projector }) |r|
-        try testing.expect(isKeptResident(r));
 
     // STQ pack names accepted & refused.
     const stq_ok = [_]struct { []const u8, Role }{

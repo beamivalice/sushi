@@ -788,8 +788,6 @@ pub fn forwardAttn(
     return linearBf16(o, o_in, attn.o);
 }
 
-const max_joined_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
-
 /// Joined single-token decode attention for `N` concurrent requests (`1 <= N <= joinedRowsMax()`).
 pub fn forwardAttnJoined(
     o: *Ops,
