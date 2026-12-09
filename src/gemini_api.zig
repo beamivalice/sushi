@@ -18,7 +18,6 @@ const log = @import("log.zig");
 const model_mod = @import("model.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
-const prefix_cache_mod = @import("prefix_cache.zig");
 const reply_mod = @import("reply.zig");
 const reply_stream = @import("reply_stream.zig");
 const request_admission = @import("request_admission.zig");
@@ -35,8 +34,6 @@ const think_tags = @import("think_tags.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const tool_syntax = @import("tool_syntax.zig");
-const trunk = @import("trunk.zig");
-const vision_queue = @import("vision_queue.zig");
 
 const Conn = http_conn.Conn;
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -383,64 +380,36 @@ pub fn handleGemini(
         req_id,
     });
 
+    const job: stream_pump.StreamJobParams = .{
+        .lm = lm,
+        .tok = tok,
+        .prompt_ids = prompt_ids,
+        .max_tokens = armed.effective_max_tokens,
+        .sampling = sampling,
+        .eos_token_ids = armed.eosIds(),
+        .stop_sequences = prompt.req.gen.stop_sequences.items,
+        .model_name = model_name,
+        .has_tools = prompt.has_tools,
+        .tools_json = effective_tools_json,
+        .enable_thinking = prompt.enable_thinking,
+        .reasoning_budget = armed.surface_budget,
+        .enable_drafter = spec_flags.enable_drafter,
+        .enable_mtp = armed.enable_mtp,
+        .allow_batch_mtp = spec_flags.allow_batch_mtp,
+        .deferred_media = deferred_media,
+        .media_chain = armed.media.chain,
+        .cache_key = cache_key,
+        .kv_quant_override = kv_quant_override,
+        .thought = armed.thoughtPtr(),
+        .request_id = req_id,
+    };
     const gen_err: ?anyerror = switch (action) {
         .stream => blk: {
-            handleGeminiStreaming(
-                allocator,
-                stream,
-                lm,
-                tok,
-                prompt_ids,
-                armed.effective_max_tokens,
-                sampling,
-                armed.eosIds(),
-                prompt.req.gen.stop_sequences.items,
-                model_name,
-                prompt.has_tools,
-                effective_tools_json,
-                prompt.enable_thinking,
-                armed.surface_budget,
-                prompt.include_thoughts,
-                alt_mode,
-                spec_flags.enable_drafter,
-                armed.enable_mtp,
-                spec_flags.allow_batch_mtp,
-                deferred_media,
-                armed.media.chain,
-                cache_key,
-                kv_quant_override,
-                armed.thoughtPtr(),
-                req_id,
-            ) catch |err| break :blk err;
+            handleGeminiStreaming(allocator, stream, job, prompt.include_thoughts, alt_mode) catch |err| break :blk err;
             break :blk null;
         },
         .generate => blk: {
-            handleGeminiNonStreaming(
-                allocator,
-                stream,
-                lm,
-                tok,
-                prompt_ids,
-                armed.effective_max_tokens,
-                sampling,
-                armed.eosIds(),
-                prompt.req.gen.stop_sequences.items,
-                model_name,
-                prompt.has_tools,
-                effective_tools_json,
-                prompt.enable_thinking,
-                armed.surface_budget,
-                prompt.include_thoughts,
-                spec_flags.enable_drafter,
-                armed.enable_mtp,
-                spec_flags.allow_batch_mtp,
-                deferred_media,
-                armed.media.chain,
-                cache_key,
-                kv_quant_override,
-                armed.thoughtPtr(),
-                req_id,
-            ) catch |err| break :blk err;
+            handleGeminiNonStreaming(allocator, stream, job, prompt.include_thoughts) catch |err| break :blk err;
             break :blk null;
         },
         .count_tokens => unreachable,
@@ -503,80 +472,28 @@ fn handleGeminiCountTokens(
 fn handleGeminiNonStreaming(
     allocator: std.mem.Allocator,
     stream: *Conn,
-    lm: *LoadedModel,
-    tok: *const Tokenizer,
-    prompt_ids: []const u32,
-    max_tokens: u32,
-    sampling: sampler.SamplingParams,
-    eos_token_ids: []const u32,
-    stop_sequences: []const []const u8,
-    model_name: []const u8,
-    has_tools: bool,
-    tools_json: ?[]const u8,
-    enable_thinking: bool,
-    reasoning_budget: i32,
+    job: stream_pump.StreamJobParams,
     include_thoughts: bool,
-    enable_drafter: bool,
-    enable_mtp: bool,
-    allow_batch_mtp: bool,
-    deferred_media: ?*vision_queue.DeferredMedia,
-    media_chain: []const prefix_cache_mod.MediaSpan,
-    cache_key: u64,
-    kv_quant_override: ?trunk.KVQuantConfig,
-    thought: ?*const generation_stream.ThoughtResume,
-    req_id: u64,
 ) !void {
-    var ve_local = deferred_media;
-    defer if (ve_local) |d| d.deinit();
-
     var timer = Stopwatch.init(stream.io);
-    const spec = request_admission.requestSpecModes(enable_drafter, enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), sampling);
-    const slot_ve = ve_local;
-    ve_local = null;
-
-    const result = try generation_stream.nonStreamingViaScheduler(
-        allocator,
-        server_state.global_scheduler.?,
-        lm,
-        tok,
-        prompt_ids,
-        prompt_ids,
-        max_tokens,
-        sampling,
-        eos_token_ids,
-        0,
-        has_tools,
-        enable_thinking,
-        spec.use_drafter,
-        spec.use_mtp,
-        allow_batch_mtp,
-        request_admission.getTimeoutNs(),
-        slot_ve,
-        media_chain,
-        cache_key,
-        kv_quant_override,
-        stream,
-        .{ .stops = stop_sequences },
-        thought,
-        req_id,
-    );
+    const result = try stream_pump.runNonStreaming(allocator, stream, job, .{ .stops = job.stop_sequences });
     defer result.deinit(allocator);
 
     if (std.mem.eql(u8, result.finish_reason, "client_disconnect")) {
-        log.info("  <- {d}+{d} tokens [client_disconnect] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, req_id });
+        log.info("  <- {d}+{d} tokens [client_disconnect] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, job.request_id });
         return;
     }
 
-    const opens_think = request_arm.promptOpensThink(allocator, tok, prompt_ids);
-    const reading = generation_stream.replyReading(tok, sampling);
+    const opens_think = request_arm.promptOpensThink(allocator, job.tok, job.prompt_ids);
+    const reading = generation_stream.replyReading(job.tok, job.sampling);
     const settled = try reply_mod.settle(allocator, generation_stream.generatedOf(&result), .{
         .reading = reading,
-        .stops = stop_sequences,
-        .normalize = !decode_constraints.payloadRouted(sampling.constraint),
-        .has_tools = has_tools,
-        .tools_json = tools_json,
+        .stops = job.stop_sequences,
+        .normalize = !decode_constraints.payloadRouted(job.sampling.constraint),
+        .has_tools = job.has_tools,
+        .tools_json = job.tools_json,
         .allow_parallel = true,
-        .dialect = if (has_tools) try chat_mod.callDialect(allocator, lm.chat_config.?) else null,
+        .dialect = if (job.has_tools) try chat_mod.callDialect(allocator, job.lm.chat_config.?) else null,
         .opens_think = opens_think,
     });
     defer settled.deinit(allocator);
@@ -589,7 +506,7 @@ fn handleGeminiNonStreaming(
         reading,
         allocator,
         &routed,
-        sampling.constraint,
+        job.sampling.constraint,
         settled.text,
         result.constraint_payload_byte,
         true,
@@ -599,13 +516,13 @@ fn handleGeminiNonStreaming(
     var capped_reasoning_owned: ?[]const u8 = null;
     defer if (capped_reasoning_owned) |r| allocator.free(r);
     const reasoning_text: ?[]const u8 = if (split_reasoning) |r| blk: {
-        const capped = try think_tags.reasoningWithinBudget(allocator, tok, r, reasoning_budget);
+        const capped = try think_tags.reasoningWithinBudget(allocator, job.tok, r, job.reasoning_budget);
         if (capped.owned) capped_reasoning_owned = capped.text;
         break :blk if (capped.text.len > 0) capped.text else null;
     } else null;
 
     const thoughts_tokens: u32 = @intCast(
-        generation_stream.reasoningTokens(allocator, tok, reading, opens_think, result.token_ids, reasoning_text orelse "") catch 0,
+        generation_stream.reasoningTokens(allocator, job.tok, reading, opens_think, result.token_ids, reasoning_text orelse "") catch 0,
     );
 
     var call_parts: std.ArrayList(gemini.FunctionCallPart) = .empty;
@@ -617,7 +534,7 @@ fn handleGeminiNonStreaming(
     }
 
     var visible_text: []const u8 = "";
-    if (has_tools and reply_mod.shouldParseToolCalls(result.finish_details)) {
+    if (job.has_tools and reply_mod.shouldParseToolCalls(result.finish_details)) {
         if (settled.reply) |tool_reply| {
             visible_text = tool_reply.preamble;
             for (tool_reply.calls) |tc| {
@@ -649,7 +566,7 @@ fn handleGeminiNonStreaming(
         call_parts.items,
         finish_reason,
         usage,
-        model_name,
+        job.model_name,
     );
     defer allocator.free(response);
 
@@ -662,7 +579,7 @@ fn handleGeminiNonStreaming(
         elapsed_ms,
         perf,
         gemini.finishReason(finish_reason),
-        req_id,
+        job.request_id,
     });
     try http_conn.sendResponse(stream, "200 OK", "application/json", response);
 }
@@ -670,121 +587,36 @@ fn handleGeminiNonStreaming(
 fn handleGeminiStreaming(
     allocator: std.mem.Allocator,
     stream: *Conn,
-    lm: *LoadedModel,
-    tok: *const Tokenizer,
-    prompt_ids: []const u32,
-    max_tokens: u32,
-    sampling: sampler.SamplingParams,
-    eos_token_ids: []const u32,
-    stop_sequences: []const []const u8,
-    model_name: []const u8,
-    has_tools: bool,
-    tools_json: ?[]const u8,
-    enable_thinking: bool,
-    reasoning_budget: i32,
+    job: stream_pump.StreamJobParams,
     include_thoughts: bool,
     alt_mode: gemini.AltMode,
-    enable_drafter: bool,
-    enable_mtp: bool,
-    allow_batch_mtp: bool,
-    deferred_media: ?*vision_queue.DeferredMedia,
-    media_chain: []const prefix_cache_mod.MediaSpan,
-    cache_key: u64,
-    kv_quant_override: ?trunk.KVQuantConfig,
-    thought: ?*const generation_stream.ThoughtResume,
-    req_id: u64,
 ) !void {
-    var ve_local = deferred_media;
-    defer if (ve_local) |d| d.deinit();
-
-    const stream_mode = request_admission.pickStreamMode(enable_drafter, enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), sampling);
-    request_admission.noteMtpRefused(enable_mtp, request_admission.mtpCapable(lm), sampling);
-
-    const slot_ve = ve_local;
-    ve_local = null;
-    const sch = server_state.global_scheduler.?;
-    var submitted = try stream_pump.submitStreamSlot(sch, tok, .{
-        .request_id = req_id,
-        .model = lm,
-        .prompt_ids = prompt_ids,
-        .full_prompt = prompt_ids,
-        .cached_tokens = 0,
-        .has_tools = has_tools,
-        .enable_thinking = enable_thinking,
-        .sampling = sampling,
-        .eos_token_ids = eos_token_ids,
-        .max_tokens = max_tokens,
-        .timeout_ns = request_admission.getTimeoutNs(),
-        .enable_drafter = stream_mode == .drafter,
-        .dflash = if (stream_mode == .drafter) lm.dflash else null,
-        .drafter_block_size = lm.drafter_block_size,
-        .allow_batch_mtp = allow_batch_mtp,
-        .enable_mtp = stream_mode == .mtp,
-        .mtp = if (stream_mode == .mtp) lm.mtp else null,
-        .mtp_depth = lm.mtp_depth,
-        .deferred_media = slot_ve,
-        .vision_key = prefix_cache_mod.chainKey(media_chain),
-        .media_chain = media_chain,
-        .cache_key = cache_key,
-        .kv_quant_config = kv_quant_override,
-    }, stream_mode, eos_token_ids, thought);
-    defer submitted.deinit(allocator, sch);
-
-    if (alt_mode == .sse) {
-        // Google's `google.golang.org/genai` SDK (`iterateResponseStream`) does not
-        // ignore SSE `:` comment lines and aborts with `invalid stream chunk`.
-        stream.sse_comments_ok = false;
-        try http_conn.sendSseHeaders(stream, "gemini.streamGenerateContent", http.CORS_ALLOW_HEADERS);
-    } else {
-        // Default `:streamGenerateContent` (`alt=json` or omitted) streams an RFC 8259
-        // JSON array incrementally over HTTP/1.1 Transfer-Encoding: chunked: headers + `[`
-        // go out immediately before prefill so proxies/clients see liveness and no chunks
-        // are buffered in RAM.
-        try http_conn.sendChunkedJsonHeaders(stream, "gemini.streamGenerateContent", http.CORS_ALLOW_HEADERS);
-        try http_conn.writeHttpChunk(stream, "[");
-    }
-
-    const prompt_opened_think = request_arm.promptOpensThink(allocator, tok, prompt_ids);
-    const reading = generation_stream.replyReading(tok, sampling);
-    const constrained_proto = decode_constraints.payloadRouted(sampling.constraint);
-    const dialect: ?tool_syntax.Dialect = if (has_tools) (if (lm.chat_config) |cc| try chat_mod.callDialect(allocator, cc) else null) else null;
-
-    var rs = reply_stream.ReplyStream.init(.{
-        .reading = reading,
-        .prompt_opened_think = prompt_opened_think,
-        .enable_thinking = enable_thinking,
-        .surface_budget = reasoning_budget,
-        .constrained_proto = if (constrained_proto) sampling.constraint.?.proto.? else null,
-        .has_tools = has_tools,
-        .tools_json = tools_json,
-        .allow_parallel_tools = true,
-        .dialect = dialect,
-        .stop_sequences = stop_sequences,
-        .capture_delivered_reasoning = true,
-    });
-    defer rs.deinit(allocator);
+    const rctx = try stream_pump.SurfaceReplyContext.fromJob(allocator, job);
+    var rs_opt: ?reply_stream.ReplyStream = null;
+    defer if (rs_opt) |*rs| rs.deinit(allocator);
 
     var sink: GeminiSink = .{
         .allocator = allocator,
         .stream = stream,
         .include_thoughts = include_thoughts,
         .alt_mode = alt_mode,
-        .model_version = model_name,
+        .model_version = job.model_name,
     };
     defer sink.deinit();
 
-    var pr = try stream_pump.run(allocator, stream, &submitted.ts, &rs, .{
-        .request_id = req_id,
-        .tok = tok,
-        .sch = sch,
+    var pr = try stream_pump.runSurfaceStream(allocator, stream, job, .{
         .keepalive_style = .none,
         .capture_token_ids = true,
-    }, &sink);
+        .capture_delivered_reasoning = true,
+        .log_spec_label = null,
+        .reply_ctx = rctx,
+    }, &rs_opt, &sink);
     defer pr.deinit(allocator);
+    const rs = &rs_opt.?;
 
     var finish_reason = pr.finish_reason;
-    if (has_tools and !pr.client_gone) {
-        var gs = try rs.settleGated(allocator, tok, pr.stop_matched, finish_reason, pr.finish_details);
+    if (job.has_tools and !pr.client_gone) {
+        var gs = try rs.settleGated(allocator, job.tok, pr.stop_matched, finish_reason, pr.finish_details);
         defer gs.deinit(allocator);
         finish_reason = gs.finish_reason;
         try sink.emitEvents(gs.events);
@@ -795,7 +627,7 @@ fn handleGeminiStreaming(
 
     if (!pr.client_gone) {
         const thoughts_tokens: u32 = @intCast(
-            generation_stream.reasoningTokens(allocator, tok, reading, prompt_opened_think, pr.generated_ids.items, rs.delivered_reasoning.items) catch 0,
+            generation_stream.reasoningTokens(allocator, job.tok, rctx.reading, rctx.opens_think, pr.generated_ids.items, rs.delivered_reasoning.items) catch 0,
         );
         try sink.emitFormattedChunk(.{
             .finish_reason = gemini.finishReason(finish_reason),
@@ -805,7 +637,7 @@ fn handleGeminiStreaming(
                 .completion_tokens = pr.completion_tokens,
                 .thoughts_tokens = thoughts_tokens,
             },
-            .model_version = model_name,
+            .model_version = job.model_name,
         });
 
         if (alt_mode == .json_array) {
@@ -820,7 +652,7 @@ fn handleGeminiStreaming(
         pr.completion_tokens,
         perf,
         gemini.finishReason(finish_reason),
-        req_id,
+        job.request_id,
     });
 }
 
@@ -831,6 +663,22 @@ const GeminiSink = struct {
     alt_mode: gemini.AltMode,
     model_version: []const u8,
     emitted_chunks: usize = 0,
+
+    pub fn onOpen(self: *GeminiSink) !void {
+        if (self.alt_mode == .sse) {
+            // Google's `google.golang.org/genai` SDK (`iterateResponseStream`) does not
+            // ignore SSE `:` comment lines and aborts with `invalid stream chunk`.
+            self.stream.sse_comments_ok = false;
+            try http_conn.sendSseHeaders(self.stream, "gemini.streamGenerateContent", http.CORS_ALLOW_HEADERS);
+        } else {
+            // Default `:streamGenerateContent` (`alt=json` or omitted) streams an RFC 8259
+            // JSON array incrementally over HTTP/1.1 Transfer-Encoding: chunked: headers + `[`
+            // go out immediately before prefill so proxies/clients see liveness and no chunks
+            // are buffered in RAM.
+            try http_conn.sendChunkedJsonHeaders(self.stream, "gemini.streamGenerateContent", http.CORS_ALLOW_HEADERS);
+            try http_conn.writeHttpChunk(self.stream, "[");
+        }
+    }
 
     fn deinit(self: *GeminiSink) void {
         _ = self;

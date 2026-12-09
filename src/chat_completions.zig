@@ -21,31 +21,23 @@ const decode_constraints = @import("text/decode_constraints.zig");
 const rp_mod = @import("reasoning_protocol.zig");
 const think_tags = @import("think_tags.zig");
 const tool_calls_mod = @import("tool_calls.zig");
-const tool_syntax = @import("tool_syntax.zig");
 const chat_mod = @import("chat.zig");
 const model_mod = @import("model.zig");
 const model_settings = @import("model_settings.zig");
 const model_registry_mod = @import("model_registry.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
-const trunk = @import("trunk.zig");
-const sampler = @import("sampler.zig");
 const scheduler_mod = @import("scheduler.zig");
-const prefix_cache_mod = @import("prefix_cache.zig");
-const vision_queue = @import("vision_queue.zig");
 const json_text = @import("text/json_text.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 
 const Conn = http_conn.Conn;
-const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
-const PrefillNumbers = generation_stream.PrefillNumbers;
-const ThoughtResume = generation_stream.ThoughtResume;
 const Stopwatch = io_util.Stopwatch;
 const nowSecs = io_util.nowSecs;
 const nowMs = io_util.nowMs;
-const nowMsMonotonic = io_util.nowMsMonotonic;
 const nextCompletionId = io_util.nextCompletionId;
+const JsonWriter = json_text.JsonWriter;
 
 /// Whether `/v1/chat/completions` extends the trailing assistant message.
 ///
@@ -396,16 +388,40 @@ pub fn handleChatCompletions(
         },
     }, &armed)) return;
 
-    const prompt_ids = rendered.ids;
-    const deferred_media = armed.takeMediaForSlot();
+    const job: stream_pump.StreamJobParams = .{
+        .lm = lm,
+        .tok = tok,
+        .prompt_ids = rendered.ids,
+        .max_tokens = armed.effective_max_tokens,
+        .sampling = armed.sampling,
+        .eos_token_ids = armed.eosIds(),
+        .stop_sequences = stop_sequences.items,
+        .model_name = model_name,
+        .has_tools = has_tools,
+        .tools_json = tools_json,
+        .allow_parallel_tools = allow_parallel_tools,
+        .enable_thinking = enable_thinking,
+        .reasoning_budget = armed.surface_budget,
+        .enable_drafter = spec_flags.enable_drafter,
+        .enable_mtp = armed.enable_mtp,
+        .allow_batch_mtp = spec_flags.allow_batch_mtp,
+        .deferred_media = armed.takeMediaForSlot(),
+        .media_chain = armed.media.chain,
+        .cache_key = cache_key,
+        .kv_quant_override = kv_quant_override,
+        .tokenize_ns = tokenize_ns,
+        .thought = armed.thoughtPtr(),
+        .request_id = req_id,
+        .return_progress = return_progress,
+    };
     if (is_stream) {
-        handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, include_usage, return_progress, has_tools, tools_json, allow_parallel_tools, enable_thinking, armed.surface_budget, spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, deferred_media, armed.media.chain, cache_key, kv_quant_override, tokenize_ns, armed.thoughtPtr(), req_id) catch |err| {
+        handleStreamingGeneration(allocator, stream, job, include_usage) catch |err| {
             log.err("  -> streaming error: {}\n", .{err});
             // One mapping with the non-streaming arm: an HTTP status before the SSE head, an SSE `error` event after.
             generation_stream.sendGenerationError(allocator, stream, err, .openai) catch {};
         };
     } else {
-        handleNonStreamingGeneration(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, armed.surface_budget, spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, deferred_media, armed.media.chain, cache_key, kv_quant_override, tokenize_ns, armed.thoughtPtr(), req_id) catch |err| {
+        handleNonStreamingGeneration(allocator, stream, job) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             generation_stream.sendGenerationError(allocator, stream, err, .openai) catch {};
         };
@@ -415,97 +431,45 @@ pub fn handleChatCompletions(
 pub fn handleNonStreamingGeneration(
     allocator: std.mem.Allocator,
     stream: *Conn,
-    lm: *LoadedModel,
-    tok: *const Tokenizer,
-    prompt_ids: []const u32,
-    max_tokens: u32,
-    sampling: sampler.SamplingParams,
-    eos_token_ids: []const u32,
-    stop_sequences: []const []const u8,
-    model_name: []const u8,
-    has_tools: bool,
-    /// OpenAI-shape tools JSON (for schema filtering and argument coercion); null when
-    /// the request defined no tools.
-    tools_json: ?[]const u8,
-    /// false = client set parallel_tool_calls:false (Anthropic:
-    /// tool_choice.disable_parallel_tool_use) — at most one call per response.
-    allow_parallel_tools: bool,
-    enable_thinking: bool,
-    reasoning_budget: i32,
-    enable_drafter: bool,
-    enable_mtp: bool,
-    allow_batch_mtp: bool,
-    deferred_media: ?*vision_queue.DeferredMedia,
-    media_chain: []const prefix_cache_mod.MediaSpan,
-    cache_key: u64,
-    /// Wave 1.A: per-request KV-quant override; null = inherit scheduler default.
-    kv_quant_override: ?trunk.KVQuantConfig,
-    /// Iteration 1: tokenize_ns from the parent handleChatCompletions, so
-    /// the non-streaming chat response carries `timings.tokenize_ms`.
-    tokenize_ns: u64,
-    thought: ?*const ThoughtResume,
-    request_id: u64,
+    job: stream_pump.StreamJobParams,
 ) !void {
-    // Phase A8: this handler owns the vision array on entry; ownership
-    // transfers to the slot on submit (the scheduler's `Slot.deinit` frees
-    // it). Nulled before transfer so the early-return defer is a no-op.
-    var ve_local = deferred_media;
-    defer if (ve_local) |d| d.deinit();
-
     var timer = Stopwatch.init(stream.io);
-
-    // Speculative-decoding dispatch (priority: DFlash > MTP > regular).
-    const spec = request_admission.requestSpecModes(enable_drafter, enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), sampling);
-    const use_mtp = spec.use_mtp;
-    const use_drafter = spec.use_drafter;
-
-    // Transfer vision ownership into the slot via the scheduler.
-    const slot_ve: ?*vision_queue.DeferredMedia = blk: {
-        const v = ve_local;
-        ve_local = null;
-        break :blk v;
-    };
     // Propagates to `handleChatCompletions`' one error arm, shared with the streaming twin.
-    const result = try generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, request_admission.getTimeoutNs(), slot_ve, media_chain, cache_key, kv_quant_override, stream, .{ .stops = stop_sequences }, thought, request_id);
+    const result = try stream_pump.runNonStreaming(allocator, stream, job, .{ .stops = job.stop_sequences });
     defer result.deinit(allocator);
 
     if (std.mem.eql(u8, result.finish_reason, "client_disconnect")) {
-        log.info("  <- {d}+{d} tokens [client_disconnect] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, request_id });
+        log.info("  <- {d}+{d} tokens [client_disconnect] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, job.request_id });
         return;
     }
 
-    // Template-opened think block (Qwen 3.5/3.6): unclosed output is reasoning.
-    const opens_think = request_arm.promptOpensThink(allocator, tok, prompt_ids);
-    const reading = generation_stream.replyReading(tok, sampling);
-
-    // The stop that ended the generation, the text it leaves and the calls in it (`reply.settle`).
+    const opens_think = request_arm.promptOpensThink(allocator, job.tok, job.prompt_ids);
+    const reading = generation_stream.replyReading(job.tok, job.sampling);
     const settled = try reply_mod.settle(allocator, generation_stream.generatedOf(&result), .{
         .reading = reading,
-        .stops = stop_sequences,
-        .normalize = !decode_constraints.payloadRouted(sampling.constraint),
-        .has_tools = has_tools,
-        .tools_json = tools_json,
-        .allow_parallel = allow_parallel_tools,
-        .dialect = if (has_tools) try chat_mod.callDialect(allocator, lm.chat_config.?) else null,
+        .stops = job.stop_sequences,
+        .normalize = !decode_constraints.payloadRouted(job.sampling.constraint),
+        .has_tools = job.has_tools,
+        .tools_json = job.tools_json,
+        .allow_parallel = job.allow_parallel_tools,
+        .dialect = if (job.has_tools) try chat_mod.callDialect(allocator, job.lm.chat_config.?) else null,
         .opens_think = opens_think,
     });
     defer settled.deinit(allocator);
     const final_text = settled.text;
-    const finish_reason = settled.finish_reason;
 
-    // Apply reasoning budget: truncate reasoning by token count
     var budget_truncated_reasoning: ?[]const u8 = null;
     var budget_reasoning_allocated = false;
     defer if (budget_reasoning_allocated) allocator.free(budget_truncated_reasoning.?);
 
-    if (!decode_constraints.payloadRouted(sampling.constraint) and reasoning_budget >= 0) {
+    if (!decode_constraints.payloadRouted(job.sampling.constraint) and job.reasoning_budget >= 0) {
         const think_split = think_tags.splitThinkBlock(reading, final_text, true, opens_think);
         if (think_split.reasoning_content) |reasoning| {
-            const capped = try think_tags.reasoningWithinBudget(allocator, tok, reasoning, reasoning_budget);
+            const capped = try think_tags.reasoningWithinBudget(allocator, job.tok, reasoning, job.reasoning_budget);
             if (capped.truncated) {
                 budget_truncated_reasoning = capped.text;
                 budget_reasoning_allocated = capped.owned;
-                log.info("  reasoning budget truncated ({d}/{d} tokens)\n", .{ @as(usize, @intCast(reasoning_budget)), capped.total_tokens });
+                log.info("  reasoning budget truncated ({d}/{d} tokens)\n", .{ @as(usize, @intCast(job.reasoning_budget)), capped.total_tokens });
             } else if (capped.owned) {
                 allocator.free(capped.text);
             }
@@ -513,332 +477,141 @@ pub fn handleNonStreamingGeneration(
     }
 
     const elapsed_ms = timer.read() / std.time.ns_per_ms;
-
-    // Check for tool calls in the output
-    if (has_tools and reply_mod.shouldParseToolCalls(result.finish_details)) {
-        log.debug("  checked {d} bytes of generated text for tool calls\n", .{final_text.len});
-        if (settled.reply) |tool_reply| {
-            const tool_calls = tool_reply.calls;
-
-            var tc_perf_buf: [160]u8 = undefined;
-            const tc_perf = generation_stream.formatPerfBracket(&tc_perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
-            log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [tool_calls: {d}] req={d}\n", .{
-                result.prompt_tokens, result.completion_tokens, elapsed_ms, tc_perf, tool_calls.len,
-                request_id,
-            });
-
-            // Build tool_calls JSON array
-            var tc_buf = std.ArrayList(u8).empty;
-            defer tc_buf.deinit(allocator);
-            try tc_buf.appendSlice(allocator, "[");
-            for (tool_calls, 0..) |tc, i| {
-                if (i > 0) try tc_buf.appendSlice(allocator, ",");
-                const tc_id = try io_util.callId(stream.io, allocator, "call");
-                defer allocator.free(tc_id);
-                const escaped_name = try json_text.jsonEscape(allocator, tc.name);
-                defer allocator.free(escaped_name);
-                const escaped_args = try json_text.jsonEscape(allocator, tc.arguments);
-                defer allocator.free(escaped_args);
-                const tc_json = try std.fmt.allocPrint(allocator,
-                    \\{{"id":"{s}","type":"function","function":{{"name":{s},"arguments":{s}}}}}
-                , .{ tc_id, escaped_name, escaped_args });
-                defer allocator.free(tc_json);
-                try tc_buf.appendSlice(allocator, tc_json);
-            }
-            try tc_buf.appendSlice(allocator, "]");
-
-            const tc_think_split = think_tags.splitThinkBlock(reading, final_text, true, opens_think);
-            var tc_reasoning_json: []const u8 = "";
-            var tc_reasoning_allocated = false;
-            {
-                if (generation_stream.deliveredReasoning(budget_truncated_reasoning, tc_think_split.reasoning_content)) |reasoning| {
-                    const escaped_reasoning = try json_text.jsonEscape(allocator, reasoning);
-                    defer allocator.free(escaped_reasoning);
-                    tc_reasoning_json = try std.fmt.allocPrint(allocator, ",\"reasoning_content\":{s}", .{escaped_reasoning});
-                    tc_reasoning_allocated = true;
-                }
-            }
-            defer if (tc_reasoning_allocated) allocator.free(tc_reasoning_json);
-
-            // The same pre-markup text the stream flushes as a text delta.
-            const tc_preamble = tool_reply.preamble;
-            const tc_content_esc = json_text.jsonEscapeOrEmpty(allocator, tc_preamble);
-            defer if (tc_content_esc.owned) allocator.free(tc_content_esc.slice);
-            const tc_content_json: []const u8 = if (tc_preamble.len > 0) tc_content_esc.slice else "null";
-
-            const tc_timings = try generation_stream.formatTimingsObject(allocator, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns, tokenize_ns);
-            defer allocator.free(tc_timings);
-            const tc_timings_field = if (tc_timings.len > 0)
-                try std.fmt.allocPrint(allocator, ",\"timings\":{s}", .{tc_timings})
-            else
-                try allocator.alloc(u8, 0);
-            defer allocator.free(tc_timings_field);
-
-            const tc_details = try generation_stream.formatReasoningDetails(allocator, tok, reading, opens_think, result.token_ids, generation_stream.deliveredReasoning(budget_truncated_reasoning, tc_think_split.reasoning_content) orelse "");
-            defer allocator.free(tc_details);
-            const tc_usage_obj = try generation_stream.formatChatUsage(allocator, result.prompt_tokens, result.completion_tokens, result.cached_tokens, tc_details);
-            defer allocator.free(tc_usage_obj);
-
-            const tc_finish_details = try reply_mod.detailsField(allocator, "finish_details", settled.declined, request_arm.finishDetailsField(reply_mod.toolCallFinishReason(finish_reason), result.finish_details));
-            defer allocator.free(tc_finish_details);
-            // finish_reason always carries finish_details beside it.
-            const response = try std.fmt.allocPrint(allocator,
-                \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[{{"index":0,"message":{{"role":"assistant","content":{s}{s},"tool_calls":{s}}},"logprobs":null,"finish_reason":"{s}"{s}}}],"usage":{s}{s}}}
-            , .{
-                nextCompletionId(&server_state.completion_id_counter, nowMs(stream.io)),
-                nowSecs(stream.io),
-                model_name,
-                tc_content_json,
-                tc_reasoning_json,
-                tc_buf.items,
-                reply_mod.toolCallFinishReason(finish_reason),
-                tc_finish_details,
-                tc_usage_obj,
-                tc_timings_field,
-            });
-            defer allocator.free(response);
-            try http_conn.sendResponse(stream, "200 OK", "application/json", response);
-            return;
-        }
-    }
-
     var perf_buf: [160]u8 = undefined;
     const perf = generation_stream.formatPerfBracket(&perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
-    log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [{s}] req={d}\n", .{
-        result.prompt_tokens, result.completion_tokens, elapsed_ms, perf, finish_reason,
-        request_id,
-    });
+
+    const tool_reply_opt: ?reply_mod.ToolReply = if (job.has_tools and reply_mod.shouldParseToolCalls(result.finish_details)) blk: {
+        log.debug("  checked {d} bytes of generated text for tool calls\n", .{final_text.len});
+        break :blk settled.reply;
+    } else null;
 
     var routed: ?rp_mod.Delivery = null;
     defer if (routed) |*d| d.deinit(allocator);
-    const think_split = try request_arm.splitConstrainedResponse(reading, allocator, &routed, sampling.constraint, final_text, result.constraint_payload_byte, false, opens_think);
-    const content_text = think_split.content;
-
-    const escaped = json_text.jsonEscapeOrEmpty(allocator, content_text);
-    const escaped_text = escaped.slice;
-    defer if (escaped.owned) allocator.free(escaped.slice);
-
-    var reasoning_json: []const u8 = "";
-    var reasoning_allocated = false;
-    const reasoning_text = generation_stream.deliveredReasoning(budget_truncated_reasoning, think_split.reasoning_content);
-    const usage_details_json = try generation_stream.formatReasoningDetails(allocator, tok, reading, opens_think, result.token_ids, reasoning_text orelse "");
-    defer allocator.free(usage_details_json);
-    if (reasoning_text) |reasoning| {
-        const escaped_reasoning = try json_text.jsonEscape(allocator, reasoning);
-        defer allocator.free(escaped_reasoning);
-        reasoning_json = try std.fmt.allocPrint(allocator, ",\"reasoning_content\":{s}", .{escaped_reasoning});
-        reasoning_allocated = true;
-    }
-    defer if (reasoning_allocated) allocator.free(reasoning_json);
-
-    const timings_obj = try generation_stream.formatTimingsObject(allocator, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns, tokenize_ns);
-    defer allocator.free(timings_obj);
-    const timings_field = if (timings_obj.len > 0)
-        try std.fmt.allocPrint(allocator, ",\"timings\":{s}", .{timings_obj})
+    const think_split = if (tool_reply_opt != null)
+        think_tags.splitThinkBlock(reading, final_text, true, opens_think)
     else
-        try allocator.alloc(u8, 0);
-    defer allocator.free(timings_field);
+        try request_arm.splitConstrainedResponse(reading, allocator, &routed, job.sampling.constraint, final_text, result.constraint_payload_byte, false, opens_think);
 
+    const finish_reason = if (tool_reply_opt != null) reply_mod.toolCallFinishReason(settled.finish_reason) else settled.finish_reason;
+    if (tool_reply_opt) |tr| {
+        log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [tool_calls: {d}] req={d}\n", .{
+            result.prompt_tokens, result.completion_tokens, elapsed_ms, perf, tr.calls.len, job.request_id,
+        });
+    } else {
+        log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [{s}] req={d}\n", .{
+            result.prompt_tokens, result.completion_tokens, elapsed_ms, perf, finish_reason, job.request_id,
+        });
+    }
+
+    const reasoning_text = generation_stream.deliveredReasoning(budget_truncated_reasoning, think_split.reasoning_content);
+    const usage_details_json = try generation_stream.formatReasoningDetails(allocator, job.tok, reading, opens_think, result.token_ids, reasoning_text orelse "");
+    defer allocator.free(usage_details_json);
     const usage_obj = try generation_stream.formatChatUsage(allocator, result.prompt_tokens, result.completion_tokens, result.cached_tokens, usage_details_json);
     defer allocator.free(usage_obj);
-
+    const timings_obj = try generation_stream.formatTimingsObject(allocator, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns, job.tokenize_ns);
+    defer allocator.free(timings_obj);
     const finish_details = try reply_mod.detailsField(allocator, "finish_details", settled.declined, request_arm.finishDetailsField(finish_reason, result.finish_details));
     defer allocator.free(finish_details);
-    // finish_reason always carries finish_details beside it.
-    const response = try std.fmt.allocPrint(allocator,
-        \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[{{"index":0,"message":{{"role":"assistant","content":{s}{s}}},"logprobs":null,"finish_reason":"{s}"{s}}}],"usage":{s}{s}}}
-    , .{
-        nextCompletionId(&server_state.completion_id_counter, nowMs(stream.io)),
-        nowSecs(stream.io),
-        model_name,
-        escaped_text,
-        reasoning_json,
-        finish_reason,
-        finish_details,
-        usage_obj,
-        timings_field,
-    });
-    defer allocator.free(response);
 
-    try http_conn.sendResponse(stream, "200 OK", "application/json", response);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var jw = JsonWriter.init(&out.writer);
+    try jw.beginObject();
+    try jw.fieldPrintStr("id", "chatcmpl-{d}", .{nextCompletionId(&server_state.completion_id_counter, nowMs(stream.io))});
+    try jw.fieldStr("object", "chat.completion");
+    try jw.fieldInt("created", nowSecs(stream.io));
+    try jw.fieldInnerEscaped("model", job.model_name);
+    try jw.fieldStr("system_fingerprint", "sushi");
+    try jw.beginArrayField("choices");
+    try jw.beginObject();
+    try jw.fieldInt("index", @as(u32, 0));
+    try jw.beginObjectField("message");
+    try jw.fieldStr("role", "assistant");
+    if (tool_reply_opt) |tr| {
+        if (tr.preamble.len > 0) try jw.fieldGenerated("content", allocator, tr.preamble) else try jw.fieldNull("content");
+        if (reasoning_text) |r| try jw.fieldGenerated("reasoning_content", allocator, r);
+        try jw.beginArrayField("tool_calls");
+        for (tr.calls) |tc| {
+            const tc_id = try io_util.callId(stream.io, allocator, "call");
+            defer allocator.free(tc_id);
+            try jw.beginObject();
+            try jw.fieldStr("id", tc_id);
+            try jw.fieldStr("type", "function");
+            try jw.beginObjectField("function");
+            try jw.fieldGenerated("name", allocator, tc.name);
+            try jw.fieldGenerated("arguments", allocator, tc.arguments);
+            try jw.endObject();
+            try jw.endObject();
+        }
+        try jw.endArray();
+    } else {
+        try jw.fieldGenerated("content", allocator, think_split.content);
+        if (reasoning_text) |r| try jw.fieldGenerated("reasoning_content", allocator, r);
+    }
+    try jw.endObject(); // message
+    try jw.fieldNull("logprobs");
+    try jw.fieldStr("finish_reason", finish_reason);
+    try jw.rawTail(finish_details);
+    try jw.endObject(); // choice 0
+    try jw.endArray(); // choices
+    try jw.fieldRaw("usage", usage_obj);
+    if (timings_obj.len > 0) try jw.fieldRaw("timings", timings_obj);
+    try jw.endObject();
+
+    try http_conn.sendResponse(stream, "200 OK", "application/json", out.written());
 }
 
 pub fn handleStreamingGeneration(
     allocator: std.mem.Allocator,
     stream: *Conn,
-    lm: *LoadedModel,
-    tok: *const Tokenizer,
-    prompt_ids: []const u32,
-    max_tokens: u32,
-    sampling: sampler.SamplingParams,
-    eos_token_ids: []const u32,
-    stop_sequences: []const []const u8,
-    model_name: []const u8,
+    job: stream_pump.StreamJobParams,
     include_usage: bool,
-    /// `return_progress`: ship llama.cpp-shaped `prompt_progress` chunks
-    /// while the prefill runs. A non-streaming request ignores it, as
-    /// llama.cpp's server does.
-    return_progress: bool,
-    has_tools: bool,
-    /// OpenAI-shape tools JSON (for schema filtering and argument coercion); null when
-    /// the request defined no tools.
-    tools_json: ?[]const u8,
-    /// false = client set parallel_tool_calls:false (Anthropic:
-    /// tool_choice.disable_parallel_tool_use) — at most one call per response.
-    allow_parallel_tools: bool,
-    enable_thinking: bool,
-    reasoning_budget: i32,
-    enable_drafter: bool,
-    enable_mtp: bool,
-    allow_batch_mtp: bool,
-    deferred_media: ?*vision_queue.DeferredMedia,
-    media_chain: []const prefix_cache_mod.MediaSpan,
-    cache_key: u64,
-    /// Wave 1.A: per-request KV-quant override; null = inherit scheduler default.
-    kv_quant_override: ?trunk.KVQuantConfig,
-    /// Iteration 1: tokenize_ns measured by the request handler before
-    /// dispatching here. Surfaced via `timings.tokenize_ms` on the final
-    /// usage SSE chunk so streaming clients see the same metric as
-    /// non-streaming.
-    tokenize_ns: u64,
-    thought: ?*const ThoughtResume,
-    request_id: u64,
 ) !void {
-    // Vision array ownership: held by this handler on entry, transfers to
-    // the slot on submit (slot.deinit frees). Nulled before transfer so
-    // the early-return defer is a no-op.
-    var ve_local = deferred_media;
-    defer if (ve_local) |d| d.deinit();
-
     const chat_id = nextCompletionId(&server_state.completion_id_counter, nowMs(stream.io));
-
-    const prompt_opened_think = request_arm.promptOpensThink(allocator, tok, prompt_ids);
-    const opens_think = prompt_opened_think;
-    const reading = generation_stream.replyReading(tok, sampling);
-
-    const stream_mode = request_admission.pickStreamMode(enable_drafter, enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), sampling);
-    if (stream_mode == .drafter) log.info("  drafter=enabled (streaming, block_size={d}) req={d}\n", .{ lm.drafter_block_size, request_id });
-    if (stream_mode == .mtp) log.info("  {s}=enabled (streaming, depth={d}) req={d}\n", .{ request_admission.headDrafterName(lm), lm.mtp_depth, request_id });
-    request_admission.noteMtpRefused(enable_mtp, request_admission.mtpCapable(lm), sampling);
-
-    const slot_ve_s = ve_local;
-    ve_local = null;
-    const sch = server_state.global_scheduler.?;
-    var submitted = try stream_pump.submitStreamSlot(sch, tok, .{
-        .request_id = request_id,
-        .model = lm,
-        .prompt_ids = prompt_ids,
-        .full_prompt = prompt_ids,
-        .cached_tokens = 0,
-        .has_tools = has_tools,
-        .enable_thinking = enable_thinking,
-        .sampling = sampling,
-        .eos_token_ids = eos_token_ids,
-        .max_tokens = max_tokens,
-        .timeout_ns = request_admission.getTimeoutNs(),
-        .enable_drafter = stream_mode == .drafter,
-        .dflash = if (stream_mode == .drafter) lm.dflash else null,
-        .drafter_block_size = lm.drafter_block_size,
-        .allow_batch_mtp = allow_batch_mtp,
-        .enable_mtp = stream_mode == .mtp,
-        .mtp = if (stream_mode == .mtp) lm.mtp else null,
-        .mtp_depth = lm.mtp_depth,
-        .return_progress = return_progress,
-        .deferred_media = slot_ve_s,
-        .vision_key = prefix_cache_mod.chainKey(media_chain),
-        .media_chain = media_chain,
-        .session_tag = stream.session_tag,
-        .ablation = stream.ablation,
-        .cache_key = cache_key,
-        .kv_quant_config = kv_quant_override,
-    }, stream_mode, eos_token_ids, thought);
-    defer submitted.deinit(allocator, sch);
-
-    try http_conn.sendSseHeaders(stream, "chat.completions", http.SSE_ALLOW_HEADERS_DEFAULT);
-    try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = "assistant", .content = "" }, null, null, null);
-
-    const progress_fallback: usize = prompt_ids.len;
-    var progress_sent: ?PrefillNumbers = null;
-    var progress_sent_at: i64 = 0;
-    var progress_window = false;
-    if (return_progress) {
-        try sendSSEProgressChunk(allocator, stream, chat_id, model_name, progress_fallback, 0, 0, 0);
-        progress_sent = .{ .total = progress_fallback, .cache = 0, .processed = 0, .time_ms = 0 };
-        progress_sent_at = nowMsMonotonic(stream.io);
-    }
-
-    const constrained_proto = decode_constraints.payloadRouted(sampling.constraint);
-    const dialect: ?tool_syntax.Dialect = if (has_tools) (if (lm.chat_config) |cc| try chat_mod.callDialect(allocator, cc) else null) else null;
-    var rs = reply_stream.ReplyStream.init(.{
-        .reading = reading,
-        .prompt_opened_think = prompt_opened_think,
-        .enable_thinking = enable_thinking,
-        .surface_budget = reasoning_budget,
-        .constrained_proto = if (constrained_proto) sampling.constraint.?.proto.? else null,
-        .has_tools = has_tools,
-        .tools_json = tools_json,
-        .allow_parallel_tools = allow_parallel_tools,
-        .dialect = dialect,
-        .stop_sequences = stop_sequences,
-        .capture_delivered_reasoning = include_usage,
-    });
-    defer rs.deinit(allocator);
+    const rctx = try stream_pump.SurfaceReplyContext.fromJob(allocator, job);
+    var rs_opt: ?reply_stream.ReplyStream = null;
+    defer if (rs_opt) |*rs| rs.deinit(allocator);
 
     const ChatSink = struct {
         allocator: std.mem.Allocator,
         stream: *Conn,
         chat_id: i64,
         model_name: []const u8,
-        rs: *const reply_stream.ReplyStream,
-        progress_fallback: usize,
-        progress_sent: *?PrefillNumbers,
-        progress_sent_at: *i64,
-        progress_window: *bool,
+        return_progress: bool,
+        rs_opt: *?reply_stream.ReplyStream,
+        progress: stream_pump.ProgressTracker,
+
+        pub fn emitProgress(self: *@This(), total: u64, cache: u64, processed: u64, time_ms: u64) !void {
+            try sendSSEProgressChunk(self.allocator, self.stream, self.chat_id, self.model_name, total, cache, processed, time_ms);
+        }
+
+        pub fn onOpen(self: *@This()) !void {
+            try http_conn.sendSseHeaders(self.stream, "chat.completions", http.SSE_ALLOW_HEADERS_DEFAULT);
+            try sendSSEChunk(self.allocator, self.stream, self.chat_id, self.model_name, .{ .role = "assistant", .content = "" }, null, null, null);
+            if (self.return_progress) try self.progress.emitInitial(self.stream.io, self);
+        }
 
         pub fn emitEvents(self: *@This(), evs: []const reply_stream.Event) !void {
+            const rs = &self.rs_opt.*.?;
             for (evs) |ev| switch (ev) {
-                .reasoning_delta => |d| {
-                    try sendSSEChunk(self.allocator, self.stream, self.chat_id, self.model_name, .{ .role = null, .content = null, .reasoning_content = d }, null, null, null);
-                },
-                .content_delta => |d| {
-                    try sendSSEChunk(self.allocator, self.stream, self.chat_id, self.model_name, .{ .role = null, .content = d }, null, null, null);
-                },
+                .reasoning_delta => |d| try sendSSEChunk(self.allocator, self.stream, self.chat_id, self.model_name, .{ .role = null, .content = null, .reasoning_content = d }, null, null, null),
+                .content_delta => |d| try sendSSEChunk(self.allocator, self.stream, self.chat_id, self.model_name, .{ .role = null, .content = d }, null, null, null),
                 .tool_beat => |tb| {
-                    const delta = try tool_progress.chatBeat(self.allocator, &self.rs.tool_stream, tb.beat);
+                    const delta = try tool_progress.chatBeat(self.allocator, &rs.tool_stream, tb.beat);
                     defer self.allocator.free(delta);
                     try sendSSEChunk(self.allocator, self.stream, self.chat_id, self.model_name, .{ .role = null, .content = null, .tool_calls_json = delta }, null, null, null);
                 },
                 .reasoning_close => {},
-                .budget_exhausted => log.info("  reasoning budget exhausted ({d})\n", .{self.rs.cfg.surface_budget}),
+                .budget_exhausted => log.info("  reasoning budget exhausted ({d})\n", .{rs.cfg.surface_budget}),
             };
         }
 
         pub fn onIdleProgress(self: *@This(), slot: *const scheduler_mod.Slot) !bool {
-            if (self.progress_sent.*) |sent| {
-                const n = PrefillNumbers.of(slot, self.progress_fallback);
-                if (n.movedFrom(sent)) {
-                    const now = nowMsMonotonic(self.stream.io);
-                    if (!self.progress_window.* or now - self.progress_sent_at.* >= generation_stream.PROGRESS_INTERVAL_MS) {
-                        try sendSSEProgressChunk(self.allocator, self.stream, self.chat_id, self.model_name, n.total, n.cache, n.processed, n.time_ms);
-                        self.progress_sent.* = n;
-                        self.progress_sent_at.* = now;
-                        self.progress_window.* = true;
-                    }
-                    return true;
-                }
-            }
-            return false;
+            return self.progress.onIdle(self.stream.io, slot, self);
         }
 
         pub fn onTokenProgress(self: *@This(), slot: *const scheduler_mod.Slot) !void {
-            if (self.progress_sent.*) |sent| {
-                const fin = PrefillNumbers.finalOf(slot, self.progress_fallback);
-                if (sent.processed != fin.processed or sent.total != fin.total) {
-                    try sendSSEProgressChunk(self.allocator, self.stream, self.chat_id, self.model_name, fin.total, fin.cache, fin.processed, fin.time_ms);
-                    self.progress_sent.* = fin;
-                    self.progress_sent_at.* = nowMsMonotonic(self.stream.io);
-                }
-            }
+            return self.progress.onFirstToken(self.stream.io, slot, self);
         }
     };
 
@@ -846,29 +619,27 @@ pub fn handleStreamingGeneration(
         .allocator = allocator,
         .stream = stream,
         .chat_id = chat_id,
-        .model_name = model_name,
-        .rs = &rs,
-        .progress_fallback = progress_fallback,
-        .progress_sent = &progress_sent,
-        .progress_sent_at = &progress_sent_at,
-        .progress_window = &progress_window,
+        .model_name = job.model_name,
+        .return_progress = job.return_progress,
+        .rs_opt = &rs_opt,
+        .progress = stream_pump.ProgressTracker.init(job.prompt_ids.len),
     };
 
-    var pr = try stream_pump.run(allocator, stream, &submitted.ts, &rs, .{
-        .request_id = request_id,
-        .tok = tok,
-        .sch = sch,
+    var pr = try stream_pump.runSurfaceStream(allocator, stream, job, .{
         .keepalive_style = .sse_comment,
         .capture_token_ids = include_usage,
-    }, &sink);
+        .capture_delivered_reasoning = include_usage,
+        .reply_ctx = rctx,
+    }, &rs_opt, &sink);
     defer pr.deinit(allocator);
+    const rs = &rs_opt.?;
 
     var finish_reason = pr.finish_reason;
     var declined_field: []const u8 = "";
     defer allocator.free(declined_field);
 
-    if (has_tools and !pr.client_gone) {
-        var gs = try rs.settleGated(allocator, tok, pr.stop_matched, finish_reason, pr.finish_details);
+    if (job.has_tools and !pr.client_gone) {
+        var gs = try rs.settleGated(allocator, job.tok, pr.stop_matched, finish_reason, pr.finish_details);
         defer gs.deinit(allocator);
         try sink.emitEvents(gs.events);
         finish_reason = gs.finish_reason;
@@ -878,25 +649,25 @@ pub fn handleStreamingGeneration(
             for (tool_reply.calls, 0..) |tc, i| {
                 const first_delta = try tool_progress.chatEnd(allocator, stream.io, &rs.tool_stream, i, tc);
                 defer allocator.free(first_delta);
-                try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .tool_calls_json = first_delta }, null, null, null);
+                try sendSSEChunk(allocator, stream, chat_id, job.model_name, .{ .role = null, .content = null, .tool_calls_json = first_delta }, null, null, null);
             }
         };
-        try endCutCall(allocator, stream, chat_id, model_name, &rs.tool_stream);
+        try endCutCall(allocator, stream, chat_id, job.model_name, &rs.tool_stream);
     }
 
     const total_prompt = pr.prompt_tokens;
     if (!pr.client_gone) {
-        try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null }, .{ .reason = finish_reason, .details = pr.finish_details, .declined_field = if (declined_field.len > 0) declined_field else null }, null, null);
+        try sendSSEChunk(allocator, stream, chat_id, job.model_name, .{ .role = null, .content = null }, .{ .reason = finish_reason, .details = pr.finish_details, .declined_field = if (declined_field.len > 0) declined_field else null }, null, null);
 
         if (include_usage) {
-            const details = try generation_stream.formatReasoningDetails(allocator, tok, reading, opens_think, pr.generated_ids.items, rs.delivered_reasoning.items);
+            const details = try generation_stream.formatReasoningDetails(allocator, job.tok, rctx.reading, rctx.opens_think, pr.generated_ids.items, rs.delivered_reasoning.items);
             defer allocator.free(details);
             const usage_json = try generation_stream.formatChatUsage(allocator, total_prompt, pr.completion_tokens, pr.cached_tokens, details);
             defer allocator.free(usage_json);
-            const timings_obj = try generation_stream.formatTimingsObject(allocator, total_prompt, pr.cached_tokens, pr.completion_tokens, pr.prefill_ns, pr.decode_ns, tokenize_ns);
+            const timings_obj = try generation_stream.formatTimingsObject(allocator, total_prompt, pr.cached_tokens, pr.completion_tokens, pr.prefill_ns, pr.decode_ns, job.tokenize_ns);
             defer allocator.free(timings_obj);
             const timings_opt: ?[]const u8 = if (timings_obj.len > 0) timings_obj else null;
-            try sendSSEUsageChunk(allocator, stream, chat_id, model_name, usage_json, timings_opt);
+            try sendSSEUsageChunk(allocator, stream, chat_id, job.model_name, usage_json, timings_opt);
         }
 
         http.logHttpSseData("[DONE]");
@@ -906,8 +677,7 @@ pub fn handleStreamingGeneration(
     var perf_buf: [160]u8 = undefined;
     const perf = generation_stream.formatPerfBracket(&perf_buf, pr.prompt_tokens, pr.cached_tokens, pr.completion_tokens, pr.prefill_ns, pr.decode_ns);
     log.info("  <- {d}+{d} tokens streamed [{s}] [{s}] req={d}\n", .{
-        total_prompt, pr.completion_tokens, perf, finish_reason,
-        request_id,
+        total_prompt, pr.completion_tokens, perf, finish_reason, job.request_id,
     });
 }
 
@@ -927,17 +697,21 @@ const Finish = struct {
     declined_field: ?[]const u8 = null,
 };
 
-/// Reserve once via `std.Io.Writer.writableSlice` and copy every slice in a single pass.
-/// Safe on `std.Io.Writer.Allocating` (which grows on `rebase`).
-inline fn writeParts(w: *std.Io.Writer, parts: anytype) std.Io.Writer.Error!void {
-    var total: usize = 0;
-    inline for (parts) |part| total += part.len;
-    const dst = try w.writableSlice(total);
-    var pos: usize = 0;
-    inline for (parts) |part| {
-        @memcpy(dst[pos..][0..part.len], part);
-        pos += part.len;
-    }
+fn writeSseData(stream: *Conn, payload: []const u8) !void {
+    http.logHttpSseData(payload);
+    try stream.writeAllNoFlush("data: ");
+    try stream.writeAllNoFlush(payload);
+    try stream.writeAllNoFlush("\n\n");
+    try stream.flush();
+}
+
+fn beginChatChunkHead(jw: *JsonWriter, chat_id: i64, created: i64, model_name: []const u8) std.Io.Writer.Error!void {
+    try jw.beginObject();
+    try jw.fieldPrintStr("id", "chatcmpl-{d}", .{chat_id});
+    try jw.fieldStr("object", "chat.completion.chunk");
+    try jw.fieldInt("created", created);
+    try jw.fieldInnerEscaped("model", model_name);
+    try jw.fieldStr("system_fingerprint", "sushi");
 }
 
 fn writeSSEChunk(
@@ -951,68 +725,34 @@ fn writeSSEChunk(
     usage_json: ?[]const u8,
     timings_json: ?[]const u8,
 ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
-    var id_buf: [24]u8 = undefined;
-    var created_buf: [24]u8 = undefined;
-    const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{chat_id}) catch unreachable;
-    const created_str = std.fmt.bufPrint(&created_buf, "{d}", .{created}) catch unreachable;
-    try writeParts(w, .{
-        "{\"id\":\"chatcmpl-",
-        id_str,
-        "\",\"object\":\"chat.completion.chunk\",\"created\":",
-        created_str,
-        ",\"model\":\"",
-        model_name,
-        "\",\"system_fingerprint\":\"sushi\",\"choices\":[{\"index\":0,\"delta\":{",
-    });
+    var jw = JsonWriter.init(w);
+    try beginChatChunkHead(&jw, chat_id, created, model_name);
+    try jw.beginArrayField("choices");
+    try jw.beginObject();
+    try jw.fieldInt("index", @as(u32, 0));
+    try jw.beginObjectField("delta");
+    if (delta.role) |role| try jw.fieldStr("role", role);
+    if (delta.content) |content| try jw.fieldGenerated("content", scratch, content);
+    if (delta.reasoning_content) |reasoning| try jw.fieldGenerated("reasoning_content", scratch, reasoning);
+    if (delta.tool_calls_json) |tc_json| try jw.fieldRaw("tool_calls", tc_json);
+    try jw.endObject(); // delta
 
-    var need_comma = false;
-    if (delta.role) |role| {
-        try writeParts(w, .{ "\"role\":\"", role, "\"" });
-        need_comma = true;
-    }
-
-    if (delta.content) |content| {
-        try w.writeAll(if (need_comma) ",\"content\":" else "\"content\":");
-        try json_text.writeGenerated(w, scratch, content);
-        need_comma = true;
-    }
-
-    if (delta.reasoning_content) |reasoning| {
-        try w.writeAll(if (need_comma) ",\"reasoning_content\":" else "\"reasoning_content\":");
-        try json_text.writeGenerated(w, scratch, reasoning);
-        need_comma = true;
-    }
-
-    if (delta.tool_calls_json) |tc_json| {
-        try writeParts(w, .{ if (need_comma) ",\"tool_calls\":" else "\"tool_calls\":", tc_json });
-    }
-
-    // Fast path for the hot per-token streaming chunk (no finish, no usage, no timings).
-    if (finish == null and usage_json == null and timings_json == null) {
-        @branchHint(.likely);
-        try w.writeAll("},\"finish_reason\":null}],\"usage\":null}");
-        return;
-    }
-
-    // finish_reason always carries finish_details beside it.
-    try w.writeAll("},\"finish_reason\":");
     if (finish) |f| {
         const fd_str = f.declined_field orelse request_arm.finishDetailsField(f.reason, f.details);
         if (f.reason.len + 2 <= 64) {
-            try writeParts(w, .{ "\"", f.reason, "\"", fd_str });
+            try jw.fieldStr("finish_reason", f.reason);
         } else {
-            try writeParts(w, .{ "null", fd_str });
+            try jw.fieldNull("finish_reason");
         }
+        try jw.rawTail(fd_str);
     } else {
-        try w.writeAll("null");
+        try jw.fieldNull("finish_reason");
     }
-
-    const usage = usage_json orelse "null";
-    if (timings_json) |t| {
-        try writeParts(w, .{ "}],\"usage\":", usage, ",\"timings\":", t, "}" });
-    } else {
-        try writeParts(w, .{ "}],\"usage\":", usage, "}" });
-    }
+    try jw.endObject(); // choice 0
+    try jw.endArray(); // choices
+    try jw.fieldRaw("usage", usage_json orelse "null");
+    if (timings_json) |t| try jw.fieldRaw("timings", t);
+    try jw.endObject();
 }
 
 fn sendSSEChunk(
@@ -1041,13 +781,7 @@ fn sendSSEChunk(
     else
         null;
     defer if (shipped_opt) |s| allocator.free(s);
-    const shipped = shipped_opt orelse chunk;
-
-    http.logHttpSseData(shipped);
-    try stream.writeAllNoFlush("data: ");
-    try stream.writeAllNoFlush(shipped);
-    try stream.writeAllNoFlush("\n\n");
-    try stream.flush();
+    try writeSseData(stream, shipped_opt orelse chunk);
 }
 
 fn sendSSEProgressChunk(
@@ -1065,15 +799,22 @@ fn sendSSEProgressChunk(
     var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
     defer out.deinit();
 
-    out.writer.print(
-        \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[{{"index":0,"delta":{{"role":"assistant","content":null}},"finish_reason":null}}],"usage":null,"prompt_progress":{{"total":{d},"cache":{d},"processed":{d},"time_ms":{d}}}}}
-    , .{ chat_id, nowSecs(stream.io), model_name, total, cache, processed, time_ms }) catch return error.OutOfMemory;
-    const chunk = out.written();
-    http.logHttpSseData(chunk);
-    try stream.writeAllNoFlush("data: ");
-    try stream.writeAllNoFlush(chunk);
-    try stream.writeAllNoFlush("\n\n");
-    try stream.flush();
+    (struct {
+        fn write(w: *std.Io.Writer, id: i64, created: i64, model: []const u8, tot: u64, ca: u64, proc: u64, ms: u64) std.Io.Writer.Error!void {
+            var jw = JsonWriter.init(w);
+            try beginChatChunkHead(&jw, id, created, model);
+            try jw.fieldRaw("choices", "[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":null}]");
+            try jw.fieldNull("usage");
+            try jw.beginObjectField("prompt_progress");
+            try jw.fieldInt("total", tot);
+            try jw.fieldInt("cache", ca);
+            try jw.fieldInt("processed", proc);
+            try jw.fieldInt("time_ms", ms);
+            try jw.endObject();
+            try jw.endObject();
+        }
+    }).write(&out.writer, chat_id, nowSecs(stream.io), model_name, total, cache, processed, time_ms) catch return error.OutOfMemory;
+    try writeSseData(stream, out.written());
 }
 
 /// The `stream_options.include_usage` chunk: OpenAI's shape is an EMPTY
@@ -1093,25 +834,12 @@ fn sendSSEUsageChunk(
 
     (struct {
         fn write(w: *std.Io.Writer, id: i64, created: i64, model: []const u8, usage: []const u8, timings: ?[]const u8) std.Io.Writer.Error!void {
-            var id_buf: [24]u8 = undefined;
-            var created_buf: [24]u8 = undefined;
-            const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{id}) catch unreachable;
-            const created_str = std.fmt.bufPrint(&created_buf, "{d}", .{created}) catch unreachable;
-            try writeParts(w, .{
-                "{\"id\":\"chatcmpl-",
-                id_str,
-                "\",\"object\":\"chat.completion.chunk\",\"created\":",
-                created_str,
-                ",\"model\":\"",
-                model,
-                "\",\"system_fingerprint\":\"sushi\",\"choices\":[],\"usage\":",
-                usage,
-            });
-            if (timings) |t| {
-                try writeParts(w, .{ ",\"timings\":", t, "}" });
-            } else {
-                (try w.writableArray(1)).* = "}".*;
-            }
+            var jw = JsonWriter.init(w);
+            try beginChatChunkHead(&jw, id, created, model);
+            try jw.fieldRaw("choices", "[]");
+            try jw.fieldRaw("usage", usage);
+            if (timings) |t| try jw.fieldRaw("timings", t);
+            try jw.endObject();
         }
     }).write(&out.writer, chat_id, nowSecs(stream.io), model_name, usage_json, timings_json) catch return error.OutOfMemory;
 
@@ -1121,13 +849,7 @@ fn sendSSEUsageChunk(
     else
         null;
     defer if (shipped_opt) |s| allocator.free(s);
-    const shipped = shipped_opt orelse chunk;
-
-    http.logHttpSseData(shipped);
-    try stream.writeAllNoFlush("data: ");
-    try stream.writeAllNoFlush(shipped);
-    try stream.writeAllNoFlush("\n\n");
-    try stream.flush();
+    try writeSseData(stream, shipped_opt orelse chunk);
 }
 
 /// The keepalive of a stream that is buffering tool markup: while a call is being written, a data chunk that adds no
@@ -1244,35 +966,18 @@ test "return_progress keeps cache <= processed <= total and stays monotonic when
     const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
     const prompt: [10]u32 = @splat('a');
     const eos = [_]u32{eos_id};
-    handleStreamingGeneration(
-        a,
-        &conn,
-        &lm,
-        &tok,
-        &prompt,
-        8,
-        .{},
-        &eos,
-        &.{},
-        "m",
-        false,
-        true,
-        false,
-        null,
-        false,
-        false,
-        -1,
-        false,
-        false,
-        false,
-        null,
-        &.{},
-        0,
-        null,
-        0,
-        null,
-        7,
-    ) catch |e| {
+    handleStreamingGeneration(a, &conn, .{
+        .lm = &lm,
+        .tok = &tok,
+        .prompt_ids = &prompt,
+        .max_tokens = 8,
+        .sampling = .{},
+        .eos_token_ids = &eos,
+        .model_name = "m",
+        .allow_parallel_tools = false,
+        .return_progress = true,
+        .request_id = 7,
+    }, false) catch |e| {
         t.join();
         _ = std.c.close(sv[0]);
         return e;
@@ -1477,7 +1182,7 @@ test "chat SSE characterization: reasoning, content, usage, and tool_calls wire 
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
         var driver = Driver{ .sch = &sch, .tokens = &seq };
         const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-        handleStreamingGeneration(a, &conn, &lm, &tok, &prompt, 32, .{}, &eos, &.{}, "m", true, false, false, null, true, true, -1, false, false, false, null, &.{}, 0, null, 0, null, 101) catch |err| {
+        handleStreamingGeneration(a, &conn, .{ .lm = &lm, .tok = &tok, .prompt_ids = &prompt, .max_tokens = 32, .sampling = .{}, .eos_token_ids = &eos, .model_name = "m", .enable_thinking = true, .request_id = 101 }, true) catch |err| {
             driver.shutdown();
             _ = std.c.close(sv[0]);
             th.join();
@@ -1555,7 +1260,7 @@ test "chat SSE characterization: reasoning, content, usage, and tool_calls wire 
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
         var driver = Driver{ .sch = &sch, .tokens = seq.items };
         const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-        handleStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, false, true, tools, true, true, -1, false, false, false, null, &.{}, 0, null, 0, null, 102) catch |err| {
+        handleStreamingGeneration(a, &conn, .{ .lm = &lm, .tok = &tok, .prompt_ids = &prompt, .max_tokens = 64, .sampling = .{}, .eos_token_ids = &eos, .model_name = "m", .has_tools = true, .tools_json = tools, .enable_thinking = true, .request_id = 102 }, false) catch |err| {
             driver.shutdown();
             _ = std.c.close(sv[0]);
             th.join();
@@ -1655,7 +1360,7 @@ test "chat stream flushes unstreamed preamble before tool_calls (Bug #1)" {
     const eos = [_]u32{eos_id};
     var driver = Driver{ .sch = &sch, .tokens = seq.items };
     const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-    handleStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, false, true, tools, true, false, -1, false, false, false, null, &.{}, 0, null, 0, null, 103) catch |err| {
+    handleStreamingGeneration(a, &conn, .{ .lm = &lm, .tok = &tok, .prompt_ids = &prompt, .max_tokens = 64, .sampling = .{}, .eos_token_ids = &eos, .model_name = "m", .has_tools = true, .tools_json = tools, .request_id = 103 }, false) catch |err| {
         driver.shutdown();
         _ = std.c.close(sv[0]);
         th.join();
@@ -1781,7 +1486,7 @@ test "chat stream surface_budget never overshoots into split_think or post-loop 
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
         var driver = Driver{ .sch = &sch, .tokens = &seq };
         const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-        handleStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, false, true, null, true, true, 3, false, false, false, null, &.{}, 0, null, 0, null, 104) catch |err| {
+        handleStreamingGeneration(a, &conn, .{ .lm = &lm, .tok = &tok, .prompt_ids = &prompt, .max_tokens = 64, .sampling = .{}, .eos_token_ids = &eos, .model_name = "m", .has_tools = true, .enable_thinking = true, .reasoning_budget = 3, .request_id = 104 }, false) catch |err| {
             driver.shutdown();
             _ = std.c.close(sv[0]);
             th.join();
@@ -1822,7 +1527,7 @@ test "chat stream surface_budget never overshoots into split_think or post-loop 
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
         var driver = Driver{ .sch = &sch, .tokens = &seq };
         const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-        handleStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, false, true, null, true, true, 3, false, false, false, null, &.{}, 0, null, 0, null, 105) catch |err| {
+        handleStreamingGeneration(a, &conn, .{ .lm = &lm, .tok = &tok, .prompt_ids = &prompt, .max_tokens = 64, .sampling = .{}, .eos_token_ids = &eos, .model_name = "m", .has_tools = true, .enable_thinking = true, .reasoning_budget = 3, .request_id = 105 }, false) catch |err| {
             driver.shutdown();
             _ = std.c.close(sv[0]);
             th.join();
@@ -1928,7 +1633,7 @@ test "chat non-stream omits reasoning_content on budget=0" {
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
         var driver = Driver{ .sch = &sch, .tokens = &seq };
         const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-        handleNonStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, null, true, thinking_flag, 0, false, false, false, null, &.{}, 0, null, 0, null, @intCast(106 + idx)) catch |err| {
+        handleNonStreamingGeneration(a, &conn, .{ .lm = &lm, .tok = &tok, .prompt_ids = &prompt, .max_tokens = 64, .sampling = .{}, .eos_token_ids = &eos, .model_name = "m", .enable_thinking = thinking_flag, .reasoning_budget = 0, .request_id = @intCast(106 + idx) }) catch |err| {
             driver.shutdown();
             _ = std.c.close(sv[0]);
             th.join();

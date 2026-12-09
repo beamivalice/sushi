@@ -6,6 +6,9 @@ const io_util = @import("io_util.zig");
 const http = @import("http.zig");
 const log = @import("log.zig");
 const model_settings = @import("model_settings.zig");
+const settings_schema = @import("settings_schema.zig");
+const json_text = @import("text/json_text.zig");
+const JsonWriter = json_text.JsonWriter;
 const sched_policy = @import("sched_policy.zig");
 const scheduler = @import("scheduler.zig");
 const default_port = @import("default_port.zig");
@@ -83,35 +86,37 @@ pub const ServerView = struct {
 
 /// The file value of one key as a JSON value, or null when the file had none.
 fn overrideValue(o: model_settings.Override, name: []const u8) ?std.json.Value {
-    const eql = std.mem.eql;
-    if (eql(u8, name, "ctx_size")) return if (o.ctx_size) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "kv_quant")) return if (o.kv_quant) |v| .{ .string = v.wireName() } else null;
-    if (eql(u8, name, "mtp")) return if (o.mtp) |v| .{ .bool = v } else null;
-    if (eql(u8, name, "memory_budget_gb")) return if (o.memory_budget_gb) |v| model_settings.tenthsJsonValue(v) else null;
-    if (eql(u8, name, "ssd_budget_gb")) return if (o.ssd_budget_gb) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "ssd_prefetch")) return if (o.ssd_prefetch) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "preserve_thinking")) return if (o.preserve_thinking) |v| .{ .bool = v } else null;
-    if (eql(u8, name, "vision")) return if (o.vision) |v| .{ .bool = v } else null;
-    if (eql(u8, name, "ds41_cooler")) return if (o.ds41_cooler) |v| .{ .bool = v } else null;
-    if (eql(u8, name, "qwen_cooler")) return if (o.qwen_cooler) |v| .{ .bool = v } else null;
-    if (eql(u8, name, "max_tokens")) return if (o.max_tokens) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "yarn_factor")) return if (o.yarn_factor) |v| .{ .string = switch (v) {
-        1 => "1",
-        2 => "2",
-        else => "4",
-    } } else null;
-    if (eql(u8, name, "expert_cache_bias")) return if (o.expert_cache_bias) |v| v.toJsonValue() else null;
-    if (eql(u8, name, "prefill_chunk_max")) return if (o.prefill_chunk_max) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "prefill_chunk_min")) return if (o.prefill_chunk_min) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "max_concurrent")) return if (o.max_concurrent) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "max_kv_tokens")) return if (o.max_kv_tokens) |v| .{ .integer = @intCast(v) } else null;
-    if (eql(u8, name, "prefix_cache_disk_gb")) return if (o.prefix_cache_disk_gb) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "prefix_cache_mem_gb")) return if (o.prefix_cache_mem_tenths) |v| model_settings.tenthsJsonValue(v) else null;
-    if (eql(u8, name, "loop")) return if (o.loop) |v| .{ .bool = v } else null;
-    if (eql(u8, name, "loop_depth")) return if (o.loop_depth) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "loop_cd_omega")) return if (o.loop_cd_omega) |v| (if (@floor(v) == v and v >= 0 and v <= loop_spec.max_cd_omega) .{ .integer = @intFromFloat(v) } else .{ .float = v }) else null;
-    if (eql(u8, name, "loop_cd_ref")) return if (o.loop_cd_ref) |v| .{ .string = @tagName(v) } else null;
-    if (eql(u8, name, "loop_exit_cos")) return if (o.loop_exit_cos) |v| (if (@floor(v) == v and v >= loop_spec.min_exit_cos and v <= loop_spec.max_exit_cos) .{ .integer = @intFromFloat(v) } else .{ .float = v }) else null;
+    inline for (@typeInfo(model_settings.Override).@"struct".field_names) |fname| {
+        if (comptime settings_schema.findByStructField(&model_settings.model_keys, fname)) |spec| {
+            if (std.mem.eql(u8, name, spec.name)) {
+                const val = @field(o, fname) orelse return null;
+                const V = @TypeOf(val);
+                if (comptime std.mem.eql(u8, spec.name, "memory_budget_gb") or std.mem.eql(u8, spec.name, "prefix_cache_mem_gb")) {
+                    return model_settings.tenthsJsonValue(val);
+                } else if (comptime std.mem.eql(u8, spec.name, "yarn_factor")) {
+                    return .{ .string = switch (val) {
+                        1 => "1",
+                        2 => "2",
+                        else => "4",
+                    } };
+                } else if (comptime std.mem.eql(u8, spec.name, "loop_cd_omega")) {
+                    return if (@floor(val) == val and val >= 0 and val <= loop_spec.max_cd_omega) .{ .integer = @intFromFloat(val) } else .{ .float = val };
+                } else if (comptime std.mem.eql(u8, spec.name, "loop_exit_cos")) {
+                    return if (@floor(val) == val and val >= loop_spec.min_exit_cos and val <= loop_spec.max_exit_cos) .{ .integer = @intFromFloat(val) } else .{ .float = val };
+                } else if (comptime V == bool) {
+                    return .{ .bool = val };
+                } else if (comptime V == model_settings.ExpertCacheBias) {
+                    return val.toJsonValue();
+                } else if (comptime V == kv_quant_mod.KVQuantConfig) {
+                    return .{ .string = val.wireName() };
+                } else if (comptime V == loop_spec.CdRef) {
+                    return .{ .string = @tagName(val) };
+                } else {
+                    return .{ .integer = @intCast(val) };
+                }
+            }
+        }
+    }
     return null;
 }
 
@@ -191,53 +196,53 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
     return o;
 }
 
-fn writeJson(w: *std.Io.Writer, v: anytype) !void {
-    try std.json.Stringify.value(v, .{}, w);
-}
-
-fn writeSpec(w: *std.Io.Writer, spec: model_settings.KeySpec) !void {
-    try w.print("{{\"name\":\"{s}\",\"type\":\"{s}\"", .{ spec.name, @tagName(spec.kind) });
+fn writeSpec(jw: *JsonWriter, spec: model_settings.KeySpec) !void {
+    try jw.beginObject();
+    try jw.fieldStr("name", spec.name);
+    try jw.fieldStr("type", @tagName(spec.kind));
     switch (spec.kind) {
         .int, .number => {
-            try w.print(",\"min\":{d},\"max\":{d}", .{ spec.min, spec.max });
-            if (spec.max_decimals) |d| try w.print(",\"max_decimals\":{d}", .{d});
+            try jw.fieldFloat("min", spec.min);
+            try jw.fieldFloat("max", spec.max);
+            if (spec.max_decimals) |d| try jw.fieldInt("max_decimals", d);
         },
         .choice => if (spec.choices.len > 0) {
-            try w.writeAll(",\"choices\":");
-            try writeJson(w, spec.choices);
-            if (spec.allow_number) try w.print(",\"min\":{d},\"max\":{d}", .{ spec.min, spec.max });
-        } else try w.writeAll(",\"path\":true"),
+            try jw.fieldValue("choices", spec.choices);
+            if (spec.allow_number) {
+                try jw.fieldFloat("min", spec.min);
+                try jw.fieldFloat("max", spec.max);
+            }
+        } else try jw.fieldBool("path", true),
         .bool => {},
     }
-    try w.writeAll("}");
+    try jw.endObject();
 }
 
 /// One key's state: the file's value (if the loader would read it), the flag pinning it, and which wins.
-fn writeKey(w: *std.Io.Writer, spec: model_settings.KeySpec, file_value: ?std.json.Value, lock: ?*const model_settings.Lock) !void {
+fn writeKey(jw: *JsonWriter, spec: model_settings.KeySpec, file_value: ?std.json.Value, lock: ?*const model_settings.Lock) !void {
     const valid = if (file_value) |v| (if (model_settings.validate(spec, v)) true else |_| false) else false;
-    try w.writeAll("{\"file\":");
-    if (valid) try writeJson(w, model_settings.canonicalValue(spec, file_value.?)) else try w.writeAll("null");
     const pinned = if (lock) |l| l.set else false;
-    try w.writeAll(",\"flag\":");
-    if (pinned) try writeJson(w, lock.?.text()) else try w.writeAll("null");
-    try w.print(",\"source\":\"{s}\",\"locked\":{}", .{ if (pinned) "flag" else if (valid) "file" else "default", pinned });
+    try jw.beginObject();
+    if (valid) try jw.fieldValue("file", model_settings.canonicalValue(spec, file_value.?)) else try jw.fieldNull("file");
+    if (pinned) try jw.fieldStr("flag", lock.?.text()) else try jw.fieldNull("flag");
+    try jw.fieldStr("source", if (pinned) "flag" else if (valid) "file" else "default");
+    try jw.fieldBool("locked", pinned);
     // A saved value the loader ignores is named where the person sets it: the key, the value and what the key takes.
     if (file_value) |v| if (!valid and v != .null) {
         var expected_buf: [160]u8 = undefined;
-        try w.print(",\"invalid\":{{\"key\":\"{s}\",\"value\":", .{spec.name});
-        try writeJson(w, v);
-        try w.writeAll(",\"expected\":");
-        try writeJson(w, model_settings.expectedText(&expected_buf, spec));
-        try w.writeAll("}");
+        try jw.beginObjectField("invalid");
+        try jw.fieldStr("key", spec.name);
+        try jw.fieldValue("value", v);
+        try jw.fieldStr("expected", model_settings.expectedText(&expected_buf, spec));
+        try jw.endObject();
     };
-    try w.writeAll("}");
+    try jw.endObject();
 }
 
 /// What a model's keys may be set to, for every key with a constraint: `disabled` (the key does nothing), `choices` (the
 /// subset it stores), `max` and `unset` (keys that must stay unset), each with a `why`.
-fn writeLimits(w: *std.Io.Writer, fit: model_settings.Fit) !void {
-    try w.writeAll("{");
-    var first = true;
+fn writeLimits(jw: *JsonWriter, fit: model_settings.Fit) !void {
+    try jw.beginObject();
     for (model_settings.model_keys) |k| {
         const l = model_settings.limit(k.name, fit);
         var kept: [8][]const u8 = undefined;
@@ -252,120 +257,135 @@ fn writeLimits(w: *std.Io.Writer, fit: model_settings.Fit) !void {
         }
         const narrowed = k.choices.len > 0 and n_kept < k.choices.len;
         if (l.isEmpty() and !narrowed) continue;
-        if (!first) try w.writeAll(",");
-        first = false;
-        try w.print("\"{s}\":{{", .{k.name});
-        if (l.disabled) try w.writeAll("\"disabled\":true,");
-        if (narrowed) {
-            try w.writeAll("\"choices\":");
-            try writeJson(w, kept[0..n_kept]);
-            try w.writeAll(",");
-        }
-        if (l.max > 0) try w.print("\"max\":{d},", .{l.max});
-        if (l.unset.len > 0) {
-            try w.writeAll("\"unset\":");
-            try writeJson(w, l.unset);
-            try w.writeAll(",");
-        }
+        try jw.beginObjectField(k.name);
+        if (l.disabled) try jw.fieldBool("disabled", true);
+        if (narrowed) try jw.fieldValue("choices", kept[0..n_kept]);
+        if (l.max > 0) try jw.fieldInt("max", l.max);
+        if (l.unset.len > 0) try jw.fieldValue("unset", l.unset);
         var buf: [96]u8 = undefined;
         const why = if (l.why.len > 0) l.why else if (l.max > 0) model_settings.maxWhyFor(&buf, k.name, l.max) else "This model's cache stores only these widths.";
-        try w.writeAll("\"why\":");
-        try writeJson(w, why);
-        try w.writeAll("}");
+        try jw.fieldStr("why", why);
+        try jw.endObject();
     }
-    try w.writeAll("}");
+    try jw.endObject();
 }
 
 const port_applies = "the next start; a running server keeps its port";
 
+fn writeLockMeta(jw: *JsonWriter, lock: *const model_settings.Lock, has_file: bool) !void {
+    if (lock.set) try jw.fieldStr("flag", lock.text()) else try jw.fieldNull("flag");
+    try jw.fieldStr("source", if (lock.set) "flag" else if (has_file) "file" else "default");
+    try jw.fieldBool("locked", lock.set);
+}
+
 /// A server-wide on/off key: the file's value, the pinning flag, and the default it falls back to.
-fn writeToggle(w: *std.Io.Writer, name: []const u8, file: ?bool, lock: *const model_settings.Lock, default: bool) !void {
-    try w.print(",\"{s}\":{{\"file\":", .{name});
-    try writeJson(w, file);
-    try w.writeAll(",\"flag\":");
-    if (lock.set) try writeJson(w, lock.text()) else try w.writeAll("null");
-    try w.print(",\"default\":{},\"source\":\"{s}\",\"locked\":{},\"applies\":\"applies at once\"}}", .{
-        default, if (lock.set) "flag" else if (file != null) "file" else "default", lock.set,
-    });
+fn writeToggle(jw: *JsonWriter, name: []const u8, file: ?bool, lock: *const model_settings.Lock, default: bool) !void {
+    try jw.beginObjectField(name);
+    try jw.fieldValue("file", file);
+    if (lock.set) try jw.fieldStr("flag", lock.text()) else try jw.fieldNull("flag");
+    try jw.fieldBool("default", default);
+    try jw.fieldStr("source", if (lock.set) "flag" else if (file != null) "file" else "default");
+    try jw.fieldBool("locked", lock.set);
+    try jw.fieldStr("applies", "applies at once");
+    try jw.endObject();
 }
 
-fn writeSends(w: *std.Io.Writer, s: effort_mod.Sends) !void {
-    switch (s) {
-        .none => try w.writeAll("null"),
-        .word => |x| try w.print("\"{s}\"", .{@tagName(x)}),
-        .scale => |n| try w.print("{d}", .{n}),
+fn writeRow(jw: *JsonWriter, r: effort_mod.Row) !void {
+    try jw.beginObject();
+    try jw.fieldBool("offered", r.offered);
+    switch (r.sends) {
+        .none => try jw.fieldNull("sends"),
+        .word => |x| try jw.fieldStr("sends", @tagName(x)),
+        .scale => |n| try jw.fieldInt("sends", n),
     }
-}
-
-fn writeRow(w: *std.Io.Writer, r: effort_mod.Row) !void {
-    try w.print("{{\"offered\":{},\"sends\":", .{r.offered});
-    try writeSends(w, r.sends);
-    try w.writeAll(",\"cap\":");
-    try writeJson(w, r.cap);
-    try w.writeAll(",\"fold_to\":");
-    try writeJson(w, if (r.fold_to) |f| @tagName(f) else null);
-    try w.writeAll("}");
+    try jw.fieldValue("cap", r.cap);
+    try jw.fieldOptStr("fold_to", if (r.fold_to) |f| @tagName(f) else null);
+    try jw.endObject();
 }
 
 /// The three wire limits now, the GPU limit this process uses, and the one command that sets the standard one
 /// (all three limits, `bills_machine.wireLimitsCommand`).
-fn writeGpuLimit(w: *std.Io.Writer, view: ServerView) !void {
+fn writeGpuLimit(jw: *JsonWriter, view: ServerView) !void {
     const standard = bills_machine.standardWiredLimitMb(view.total_ram);
-    if (standard == 0) return w.writeAll(",\"gpu_limit\":null");
+    if (standard == 0) return jw.fieldNull("gpu_limit");
     var cmd: [192]u8 = undefined;
     const now = view.wire_now;
-    try w.print(",\"gpu_limit\":{{\"total_ram_bytes\":{d},\"iogpu_mb\":{d},\"global_user_wire_bytes\":{d},\"user_wire_bytes\":{d},\"in_use_mb\":{d},\"standard_mb\":{d},\"command\":", .{
-        view.total_ram, now.iogpu_mb, now.global_user_bytes, now.user_bytes, view.wired_in_use >> 20, standard,
-    });
-    try writeJson(w, bills_machine.wireLimitsCommand(&cmd, standard));
-    try w.writeAll(",\"applies\":\"run it in Terminal, then restart sushi: the limit is read at start, and macOS resets it at reboot\"}");
+    try jw.beginObjectField("gpu_limit");
+    try jw.fieldInt("total_ram_bytes", view.total_ram);
+    try jw.fieldInt("iogpu_mb", now.iogpu_mb);
+    try jw.fieldInt("global_user_wire_bytes", now.global_user_bytes);
+    try jw.fieldInt("user_wire_bytes", now.user_bytes);
+    try jw.fieldInt("in_use_mb", view.wired_in_use >> 20);
+    try jw.fieldInt("standard_mb", standard);
+    try jw.fieldStr("command", bills_machine.wireLimitsCommand(&cmd, standard));
+    try jw.fieldStr("applies", "run it in Terminal, then restart sushi: the limit is read at start, and macOS resets it at reboot");
+    try jw.endObject();
 }
 
 /// The effort tables as the page edits them: per family the built-in row, the stored fields and the served row, the
 /// default word and the `--think` that pins it. Read from the served tables, so a save shows at once.
-fn writeEffort(w: *std.Io.Writer, view: ServerView) !void {
-    try w.writeAll(",\"effort\":{\"applies\":\"applies at once\",\"families\":[");
+fn writeEffort(jw: *JsonWriter, view: ServerView) !void {
+    try jw.beginObjectField("effort");
+    try jw.fieldStr("applies", "applies at once");
+    try jw.beginArrayField("families");
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
-    for (effort_mod.families, 0..) |f, fi| {
-        if (fi > 0) try w.writeAll(",");
+    for (effort_mod.families) |f| {
         const edits = effort_mod.publishedEdits(f);
         const b = effort_mod.builtin(f);
         const t = effort_mod.merge(f, edits);
-        try w.print("{{\"family\":\"{s}\",\"sends\":", .{@tagName(f)});
+        try jw.beginObject();
+        try jw.fieldStr("family", @tagName(f));
+        try jw.beginObjectField("sends");
         if (f.takesScale()) {
-            try w.writeAll("{\"kind\":\"scale\",\"min\":1,\"max\":100,\"presets\":{");
-            for (f.spec().presets, 0..) |p, i| try w.print("{s}\"{s}\":{d}", .{ if (i > 0) "," else "", @tagName(p.word), p.value });
-            try w.writeAll("}}");
+            try jw.fieldStr("kind", "scale");
+            try jw.fieldInt("min", @as(u32, 1));
+            try jw.fieldInt("max", @as(u32, 100));
+            try jw.beginObjectField("presets");
+            for (f.spec().presets) |p| try jw.fieldInt(@tagName(p.word), p.value);
+            try jw.endObject();
         } else {
-            try w.writeAll("{\"kind\":\"word\",\"choices\":[");
-            for (f.sendsWords(), 0..) |x, i| try w.print("{s}\"{s}\"", .{ if (i > 0) "," else "", @tagName(x) });
-            try w.writeAll("]}");
+            try jw.fieldStr("kind", "word");
+            try jw.beginArrayField("choices");
+            for (f.sendsWords()) |x| try jw.elemStr(@tagName(x));
+            try jw.endArray();
         }
+        try jw.endObject();
         const flag_arm: ?effort_mod.EffortArm = if (view.think) |e| blk: {
             const arms = t.offeredArms();
             break :blk effort_mod.armForWord(arms.slice(), @tagName(e));
         } else null;
-        try w.print(",\"off_offerable\":{},\"default\":{{\"builtin\":\"{s}\",\"file\":", .{ f.offOfferable(), @tagName(b.default) });
-        try writeJson(w, if (edits.default) |d| @tagName(d) else null);
-        try w.print(",\"value\":\"{s}\",\"flag\":", .{@tagName(if (flag_arm) |a| a.effort else t.default)});
+        try jw.fieldBool("off_offerable", f.offOfferable());
+        try jw.beginObjectField("default");
+        try jw.fieldStr("builtin", @tagName(b.default));
+        try jw.fieldOptStr("file", if (edits.default) |d| @tagName(d) else null);
+        try jw.fieldStr("value", @tagName(if (flag_arm) |a| a.effort else t.default));
         if (flag_arm != null) {
-            try w.print("\"--think {s}\"", .{@tagName(view.think.?)});
-        } else try w.writeAll("null");
-        try w.print(",\"locked\":{},\"source\":\"{s}\"}},\"rows\":[", .{ flag_arm != null, if (flag_arm != null) "flag" else if (edits.default != null) "file" else "default" });
+            try jw.fieldPrintStr("flag", "--think {s}", .{@tagName(view.think.?)});
+        } else try jw.fieldNull("flag");
+        try jw.fieldBool("locked", flag_arm != null);
+        try jw.fieldStr("source", if (flag_arm != null) "flag" else if (edits.default != null) "file" else "default");
+        try jw.endObject();
+        try jw.beginArrayField("rows");
         for (effort_mod.table_words, 0..) |word, i| {
-            if (i > 0) try w.writeAll(",");
-            try w.print("{{\"word\":\"{s}\",\"builtin\":", .{@tagName(word)});
-            try writeRow(w, b.rows[i]);
-            try w.writeAll(",\"file\":");
-            if (edits.rows[i].isEmpty()) try w.writeAll("null") else try writeJson(w, try effort_mod.rowJson(arena_state.allocator(), f, edits.rows[i]));
-            try w.writeAll(",\"value\":");
-            try writeRow(w, t.rows[i]);
-            try w.writeAll("}");
+            try jw.beginObject();
+            try jw.fieldStr("word", @tagName(word));
+            try jw.key("builtin");
+            try writeRow(jw, b.rows[i]);
+            if (edits.rows[i].isEmpty()) {
+                try jw.fieldNull("file");
+            } else {
+                try jw.fieldValue("file", try effort_mod.rowJson(arena_state.allocator(), f, edits.rows[i]));
+            }
+            try jw.key("value");
+            try writeRow(jw, t.rows[i]);
+            try jw.endObject();
         }
-        try w.writeAll("]}");
+        try jw.endArray();
+        try jw.endObject();
     }
-    try w.writeAll("]}");
+    try jw.endArray();
+    try jw.endObject();
 }
 
 pub fn render(
@@ -378,177 +398,179 @@ pub fn render(
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    const w = &out.writer;
-    try w.writeAll("{\"file\":");
-    try writeJson(w, file_path);
-    try w.writeAll(",\"model_keys\":[");
-    for (model_settings.model_keys, 0..) |k, i| {
-        if (i > 0) try w.writeAll(",");
-        try writeSpec(w, k);
-    }
-    try w.writeAll("],\"applies\":\"next load of the model\",\"server\":{");
+    var jw = JsonWriter.init(&out.writer);
+
+    try jw.beginObject();
+    try jw.fieldStr("file", file_path);
+    try jw.beginArrayField("model_keys");
+    for (model_settings.model_keys) |k| try writeSpec(&jw, k);
+    try jw.endArray();
+    try jw.fieldStr("applies", "next load of the model");
 
     const srv = model_settings.server(file);
-    try w.writeAll("\"models_dir\":{\"default\":");
-    try writeJson(w, view.default_models_dir);
-    try w.writeAll(",\"boot_roots\":");
-    try writeJson(w, view.boot_roots);
-    try w.writeAll(",");
-    const dir_pinned = locks.models_dir.set;
-    try w.writeAll("\"file\":");
-    try writeJson(w, srv.models_dir);
-    try w.writeAll(",\"flag\":");
-    if (dir_pinned) try writeJson(w, locks.models_dir.text()) else try w.writeAll("null");
-    try w.print(",\"source\":\"{s}\",\"locked\":{},\"applies\":\"models are rescanned at once; the next start discovers from it\"}}", .{
-        if (dir_pinned) "flag" else if (srv.models_dir != null) "file" else "default", dir_pinned,
-    });
+    try jw.beginObjectField("server");
 
-    const cache_pinned = locks.prefix_cache_disk_gb.set;
-    try w.writeAll(",\"prefix_cache_disk_gb\":{\"file\":");
-    try writeJson(w, srv.prefix_cache_disk_gb);
-    try w.writeAll(",\"flag\":");
-    if (cache_pinned) try writeJson(w, locks.prefix_cache_disk_gb.text()) else try w.writeAll("null");
+    try jw.beginObjectField("models_dir");
+    try jw.fieldStr("default", view.default_models_dir);
+    try jw.fieldValue("boot_roots", view.boot_roots);
+    try jw.fieldOptStr("file", srv.models_dir);
+    try writeLockMeta(&jw, &locks.models_dir, srv.models_dir != null);
+    try jw.fieldStr("applies", "models are rescanned at once; the next start discovers from it");
+    try jw.endObject();
+
+    try jw.beginObjectField("prefix_cache_disk_gb");
+    try jw.fieldOptInt("file", srv.prefix_cache_disk_gb);
+    try writeLockMeta(&jw, &locks.prefix_cache_disk_gb, srv.prefix_cache_disk_gb != null);
     var effective = view.ask_bytes;
     var running = false;
     for (rows) |row| if (row.tier) |t| {
         effective = if (running) @max(effective, t.cap_bytes) else t.cap_bytes;
         running = true;
     };
-    try w.print(",\"source\":\"{s}\",\"locked\":{},\"effective_bytes\":{d},\"ask_bytes\":{d},\"default_bytes\":{d},\"running_tiers\":[", .{
-        if (cache_pinned) "flag" else if (srv.prefix_cache_disk_gb != null) "file" else "default", cache_pinned, effective, view.ask_bytes, disk_placement.DEFAULT_DISK_CAP,
-    });
-    var first_tier = true;
+    try jw.fieldInt("effective_bytes", effective);
+    try jw.fieldInt("ask_bytes", view.ask_bytes);
+    try jw.fieldInt("default_bytes", disk_placement.DEFAULT_DISK_CAP);
+    try jw.beginArrayField("running_tiers");
     for (rows) |row| if (row.tier) |t| {
-        if (!first_tier) try w.writeAll(",");
-        first_tier = false;
-        try w.writeAll("{\"model\":");
-        try writeJson(w, row.id);
-        try w.print(",\"cap_bytes\":{d},\"used_bytes\":{d}}}", .{ t.cap_bytes, t.used_bytes });
+        try jw.beginObject();
+        try jw.fieldStr("model", row.id);
+        try jw.fieldInt("cap_bytes", t.cap_bytes);
+        try jw.fieldInt("used_bytes", t.used_bytes);
+        try jw.endObject();
     };
-    try w.writeAll("],\"applies\":\"a running tier takes a new size at once and evicts down to it; 0 (off) and removing the key apply at the next load\"}");
-    const mem_pinned = locks.prefix_cache_mem_gb.set;
-    try w.writeAll(",\"prefix_cache_mem_gb\":{\"file\":");
-    try writeJson(w, if (srv.prefix_cache_mem_tenths) |t| model_settings.tenthsJsonValue(t) else @as(?std.json.Value, null));
-    try w.writeAll(",\"flag\":");
-    if (mem_pinned) try writeJson(w, locks.prefix_cache_mem_gb.text()) else try w.writeAll("null");
-    try w.print(",\"source\":\"{s}\",\"locked\":{},\"ask_bytes\":{d},\"default_bytes\":0,\"min\":0,\"max\":512,\"max_decimals\":1,\"applies\":\"applies at each model's next load; a model's own value outranks it\"}}", .{
-        if (mem_pinned) "flag" else if (srv.prefix_cache_mem_tenths != null) "file" else "default", mem_pinned, view.ram_ask_bytes,
-    });
-    try writeToggle(w, "update_check", srv.update_check, &locks.update_check, true);
-    try writeToggle(w, "pack_update_check", srv.pack_update_check, &locks.pack_update_check, true);
-    try writeToggle(w, "skip_mem_preflight", srv.skip_mem_preflight, &locks.skip_mem_preflight, false);
-    try writeToggle(w, "continue_after_thought", srv.continue_after_thought, &locks.continue_after_thought, true);
-    try w.writeAll(",\"hf_cache\":{\"file\":");
-    try writeJson(w, srv.hf_cache);
-    try w.writeAll(",\"flag\":");
-    if (locks.hf_cache.set) try writeJson(w, locks.hf_cache.text()) else try w.writeAll("null");
-    try w.writeAll(",\"path\":");
-    try writeJson(w, view.hf_cache_dir);
-    try w.print(",\"default\":false,\"source\":\"{s}\",\"locked\":{},\"applies\":\"models are rescanned at once\"}}", .{
-        if (locks.hf_cache.set) "flag" else if (srv.hf_cache != null) "file" else "default", locks.hf_cache.set,
-    });
-    try w.writeAll(",\"max_request_mb\":{\"file\":");
-    try writeJson(w, srv.max_request_mb);
-    try w.print(",\"default\":{d},\"min\":1,\"max\":{d},\"source\":\"{s}\",\"locked\":false,\"applies\":\"applies at once to new requests; uploads already in progress keep their limit\"}}", .{
-        model_settings.default_max_request_mb, model_settings.max_request_mb_limit, if (srv.max_request_mb != null) "file" else "default",
-    });
-    const margin_pinned = locks.wired_margin_gib.set;
-    try w.writeAll(",\"wired_margin_gib\":{\"file\":");
-    try writeJson(w, srv.wired_margin_gib);
-    try w.writeAll(",\"flag\":");
-    if (margin_pinned) try writeJson(w, locks.wired_margin_gib.text()) else try w.writeAll("null");
-    try w.print(",\"default\":{d},\"min\":{d},\"max\":{d},\"source\":\"{s}\",\"locked\":{},\"applies\":\"{s}\"}}", .{
-        model_settings.default_wired_margin_gib,                                                model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max,
-        if (margin_pinned) "flag" else if (srv.wired_margin_gib != null) "file" else "default", margin_pinned,                       if (margin_pinned) wired_margin_flag_applies else wired_margin_applies,
-    });
-    const concurrent_pinned = locks.max_concurrent.set;
-    try w.writeAll(",\"max_concurrent\":{\"file\":");
-    try writeJson(w, srv.max_concurrent);
-    try w.writeAll(",\"flag\":");
-    if (concurrent_pinned) try writeJson(w, locks.max_concurrent.text()) else try w.writeAll("null");
-    try w.print(",\"default\":{d},\"min\":1,\"max\":{d},\"source\":\"{s}\",\"locked\":{},\"applies\":\"{s}\"}}", .{
-        default_max_concurrent,                                                                   sched_policy.MAX_BATCH_GROUP,
-        if (concurrent_pinned) "flag" else if (srv.max_concurrent != null) "file" else "default", concurrent_pinned,
-        if (concurrent_pinned) max_concurrent_flag_applies else max_concurrent_applies,
-    });
-    const port_pinned = locks.port.set;
-    try w.writeAll(",\"port\":{\"file\":");
-    try writeJson(w, srv.port);
-    try w.writeAll(",\"flag\":");
-    if (port_pinned) try writeJson(w, locks.port.text()) else try w.writeAll("null");
-    try w.print(",\"default\":{d},\"source\":\"{s}\",\"locked\":{},\"applies\":\"{s}\"}}", .{
-        default_port.port, if (port_pinned) "flag" else if (srv.port != null) "file" else "default", port_pinned, port_applies,
-    });
-    const mcp_port_pinned = locks.mcp_port.set;
-    try w.writeAll(",\"mcp_port\":{\"file\":");
-    try writeJson(w, srv.mcp_port);
-    try w.writeAll(",\"flag\":");
-    if (mcp_port_pinned) try writeJson(w, locks.mcp_port.text()) else try w.writeAll("null");
-    try w.print(",\"default\":0,\"suggested\":12346,\"min\":0,\"max\":65535,\"source\":\"{s}\",\"locked\":{},\"applies\":\"{s}\"}}", .{
-        if (mcp_port_pinned) "flag" else if (srv.mcp_port != null) "file" else "default", mcp_port_pinned, port_applies,
-    });
-    try w.writeAll("}");
-    try writeEffort(w, view);
-    try writeGpuLimit(w, view);
+    try jw.endArray();
+    try jw.fieldStr("applies", "a running tier takes a new size at once and evicts down to it; 0 (off) and removing the key apply at the next load");
+    try jw.endObject();
 
-    try w.writeAll(",\"models\":[");
-    for (rows, 0..) |row, i| {
-        if (i > 0) try w.writeAll(",");
-        try w.writeAll("{\"id\":");
-        try writeJson(w, row.id);
-        try w.writeAll(",\"path\":");
-        try writeJson(w, row.path);
-        try w.print(",\"state\":\"{s}\",\"bytes_on_disk\":", .{row.state});
-        try writeJson(w, row.bytes);
-        try w.writeAll(",\"keys\":[");
-        var first_key = true;
-        for (model_settings.model_keys) |k| if (model_settings.applies(k.name, row.fit)) {
-            if (!first_key) try w.writeAll(",");
-            first_key = false;
-            try writeJson(w, k.name);
-        };
-        try w.writeAll("],\"limits\":");
-        try writeLimits(w, row.fit);
-        try w.writeAll(",\"rope\":");
+    try jw.beginObjectField("prefix_cache_mem_gb");
+    try jw.fieldValue("file", if (srv.prefix_cache_mem_tenths) |t| model_settings.tenthsJsonValue(t) else @as(?std.json.Value, null));
+    try writeLockMeta(&jw, &locks.prefix_cache_mem_gb, srv.prefix_cache_mem_tenths != null);
+    try jw.fieldInt("ask_bytes", view.ram_ask_bytes);
+    try jw.fieldInt("default_bytes", @as(u32, 0));
+    try jw.fieldInt("min", @as(u32, 0));
+    try jw.fieldInt("max", @as(u32, 512));
+    try jw.fieldInt("max_decimals", @as(u32, 1));
+    try jw.fieldStr("applies", "applies at each model's next load; a model's own value outranks it");
+    try jw.endObject();
+
+    try writeToggle(&jw, "update_check", srv.update_check, &locks.update_check, true);
+    try writeToggle(&jw, "pack_update_check", srv.pack_update_check, &locks.pack_update_check, true);
+    try writeToggle(&jw, "skip_mem_preflight", srv.skip_mem_preflight, &locks.skip_mem_preflight, false);
+    try writeToggle(&jw, "continue_after_thought", srv.continue_after_thought, &locks.continue_after_thought, true);
+
+    try jw.beginObjectField("hf_cache");
+    try jw.fieldValue("file", srv.hf_cache);
+    if (locks.hf_cache.set) try jw.fieldStr("flag", locks.hf_cache.text()) else try jw.fieldNull("flag");
+    try jw.fieldOptStr("path", view.hf_cache_dir);
+    try jw.fieldBool("default", false);
+    try jw.fieldStr("source", if (locks.hf_cache.set) "flag" else if (srv.hf_cache != null) "file" else "default");
+    try jw.fieldBool("locked", locks.hf_cache.set);
+    try jw.fieldStr("applies", "models are rescanned at once");
+    try jw.endObject();
+
+    try jw.beginObjectField("max_request_mb");
+    try jw.fieldOptInt("file", srv.max_request_mb);
+    try jw.fieldInt("default", model_settings.default_max_request_mb);
+    try jw.fieldInt("min", @as(u32, 1));
+    try jw.fieldInt("max", model_settings.max_request_mb_limit);
+    try jw.fieldStr("source", if (srv.max_request_mb != null) "file" else "default");
+    try jw.fieldBool("locked", false);
+    try jw.fieldStr("applies", "applies at once to new requests; uploads already in progress keep their limit");
+    try jw.endObject();
+
+    try jw.beginObjectField("wired_margin_gib");
+    try jw.fieldOptInt("file", srv.wired_margin_gib);
+    if (locks.wired_margin_gib.set) try jw.fieldStr("flag", locks.wired_margin_gib.text()) else try jw.fieldNull("flag");
+    try jw.fieldInt("default", model_settings.default_wired_margin_gib);
+    try jw.fieldInt("min", model_settings.wired_margin_gib_min);
+    try jw.fieldInt("max", model_settings.wired_margin_gib_max);
+    try jw.fieldStr("source", if (locks.wired_margin_gib.set) "flag" else if (srv.wired_margin_gib != null) "file" else "default");
+    try jw.fieldBool("locked", locks.wired_margin_gib.set);
+    try jw.fieldStr("applies", if (locks.wired_margin_gib.set) wired_margin_flag_applies else wired_margin_applies);
+    try jw.endObject();
+
+    try jw.beginObjectField("max_concurrent");
+    try jw.fieldOptInt("file", srv.max_concurrent);
+    if (locks.max_concurrent.set) try jw.fieldStr("flag", locks.max_concurrent.text()) else try jw.fieldNull("flag");
+    try jw.fieldInt("default", default_max_concurrent);
+    try jw.fieldInt("min", @as(u32, 1));
+    try jw.fieldInt("max", sched_policy.MAX_BATCH_GROUP);
+    try jw.fieldStr("source", if (locks.max_concurrent.set) "flag" else if (srv.max_concurrent != null) "file" else "default");
+    try jw.fieldBool("locked", locks.max_concurrent.set);
+    try jw.fieldStr("applies", if (locks.max_concurrent.set) max_concurrent_flag_applies else max_concurrent_applies);
+    try jw.endObject();
+
+    try jw.beginObjectField("port");
+    try jw.fieldOptInt("file", srv.port);
+    if (locks.port.set) try jw.fieldStr("flag", locks.port.text()) else try jw.fieldNull("flag");
+    try jw.fieldInt("default", default_port.port);
+    try jw.fieldStr("source", if (locks.port.set) "flag" else if (srv.port != null) "file" else "default");
+    try jw.fieldBool("locked", locks.port.set);
+    try jw.fieldStr("applies", port_applies);
+    try jw.endObject();
+
+    try jw.beginObjectField("mcp_port");
+    try jw.fieldOptInt("file", srv.mcp_port);
+    if (locks.mcp_port.set) try jw.fieldStr("flag", locks.mcp_port.text()) else try jw.fieldNull("flag");
+    try jw.fieldInt("default", @as(u32, 0));
+    try jw.fieldInt("suggested", @as(u32, 12346));
+    try jw.fieldInt("min", @as(u32, 0));
+    try jw.fieldInt("max", @as(u32, 65535));
+    try jw.fieldStr("source", if (locks.mcp_port.set) "flag" else if (srv.mcp_port != null) "file" else "default");
+    try jw.fieldBool("locked", locks.mcp_port.set);
+    try jw.fieldStr("applies", port_applies);
+    try jw.endObject();
+
+    try jw.endObject();
+    try writeEffort(&jw, view);
+    try writeGpuLimit(&jw, view);
+
+    try jw.beginArrayField("models");
+    for (rows) |row| {
+        try jw.beginObject();
+        try jw.fieldStr("id", row.id);
+        try jw.fieldStr("path", row.path);
+        try jw.fieldStr("state", row.state);
+        try jw.fieldOptInt("bytes_on_disk", row.bytes);
+        try jw.beginArrayField("keys");
+        for (model_settings.model_keys) |k| if (model_settings.applies(k.name, row.fit)) try jw.elemStr(k.name);
+        try jw.endArray();
+        try jw.key("limits");
+        try writeLimits(&jw, row.fit);
         if (row.rope.native == 0) {
-            try w.writeAll("null");
-        } else try w.print("{{\"method\":\"{s}\",\"factor\":{d},\"native\":{d},\"window\":{d}}}", .{
-            if (row.rope.yarn) "yarn" else "native", row.rope.factor, row.rope.native, row.rope.window,
-        });
-        try w.writeAll(",\"loop\":");
-        try models_api.writeLoopPropsJson(w, row.loop);
-        try w.writeAll(",\"loaded_with\":");
+            try jw.fieldNull("rope");
+        } else {
+            try jw.beginObjectField("rope");
+            try jw.fieldStr("method", if (row.rope.yarn) "yarn" else "native");
+            try jw.fieldInt("factor", row.rope.factor);
+            try jw.fieldInt("native", row.rope.native);
+            try jw.fieldInt("window", row.rope.window);
+            try jw.endObject();
+        }
+        try jw.key("loop");
+        try models_api.writeLoopPropsJson(&out.writer, row.loop);
+        jw.expect_value = false;
         if (row.loaded) |o| {
-            try w.writeAll("{");
-            for (model_settings.model_keys, 0..) |k, ki| {
-                if (ki > 0) try w.writeAll(",");
-                try w.print("\"{s}\":", .{k.name});
-                try writeJson(w, overrideValue(o, k.name));
-            }
-            try w.writeAll("}");
-        } else try w.writeAll("null");
-        try w.writeAll(",\"defaults\":");
+            try jw.beginObjectField("loaded_with");
+            for (model_settings.model_keys) |k| try jw.fieldValue(k.name, overrideValue(o, k.name));
+            try jw.endObject();
+        } else try jw.fieldNull("loaded_with");
         if (row.defaults) |o| {
-            try w.writeAll("{");
-            var first_default = true;
-            for (model_settings.model_keys) |k| if (overrideValue(o, k.name)) |v| {
-                if (!first_default) try w.writeAll(",");
-                first_default = false;
-                try w.print("\"{s}\":", .{k.name});
-                try writeJson(w, v);
-            };
-            try w.writeAll("}");
-        } else try w.writeAll("null");
-        try w.writeAll(",\"settings\":{");
+            try jw.beginObjectField("defaults");
+            for (model_settings.model_keys) |k| if (overrideValue(o, k.name)) |v| try jw.fieldValue(k.name, v);
+            try jw.endObject();
+        } else try jw.fieldNull("defaults");
+        try jw.beginObjectField("settings");
         const obj = model_settings.modelObject(file, row.path);
         for (model_settings.model_keys, 0..) |k, ki| {
-            if (ki > 0) try w.writeAll(",");
-            try w.print("\"{s}\":", .{k.name});
-            try writeKey(w, k, if (obj) |o| o.get(k.name) else null, &locks.models[ki]);
+            try jw.key(k.name);
+            try writeKey(&jw, k, if (obj) |o| o.get(k.name) else null, &locks.models[ki]);
         }
-        try w.writeAll("}}");
+        try jw.endObject();
+        try jw.endObject();
     }
-    try w.writeAll("]}");
+    try jw.endArray();
+    try jw.endObject();
     return out.toOwnedSlice();
 }
 
@@ -1014,33 +1036,24 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    const w = &out.writer;
-    try w.writeAll("{\"ok\":true,\"applied\":{");
-    var first = true;
-    for (plan.server_edits, messages) |e, message| {
-        if (!first) try w.writeAll(",");
-        first = false;
-        try w.print("\"{s}\":", .{e.key});
-        try writeJson(w, message);
-    }
-    if (plan.namesEffort()) {
-        if (!first) try w.writeAll(",");
-        first = false;
-        try w.writeAll("\"effort\":");
-        try writeJson(w, effortMessage(effort_mod.think_effort_flag, plan.effort));
-    }
+    var jw = JsonWriter.init(&out.writer);
+    try jw.beginObject();
+    try jw.fieldBool("ok", true);
+    try jw.beginObjectField("applied");
+    for (plan.server_edits, messages) |e, message| try jw.fieldStr(e.key, message);
+    if (plan.namesEffort()) try jw.fieldStr("effort", effortMessage(effort_mod.think_effort_flag, plan.effort));
     if (plan.model_edits.len > 0) {
-        if (!first) try w.writeAll(",");
-        try w.writeAll("\"model\":");
         const model_msg = if (live.model_disk_resized)
             (if (plan.model_edits.len == 1) "applied to the running tier" else "saved; the SSD cache resized now, other settings apply after a reload")
         else if (model_loaded)
             "saved; the loaded model uses it after a reload"
         else
             "saved; applies at the model's next load";
-        try writeJson(w, model_msg);
+        try jw.fieldStr("model", model_msg);
     }
-    try w.print("}},\"model_loaded\":{}}}", .{model_loaded});
+    try jw.endObject();
+    try jw.fieldBool("model_loaded", model_loaded);
+    try jw.endObject();
     try http_conn.sendResponse(stream, "200 OK", "application/json", out.written());
 }
 
@@ -1215,9 +1228,7 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
 }
 
 /// A saved key that sizes an SSD tier: the SSD prefix cache's size, or the expert-streaming memory/SSD budget.
-pub fn reachesSsdTier(key: []const u8) bool {
-    return std.mem.eql(u8, key, "prefix_cache_disk_gb") or std.mem.eql(u8, key, "memory_budget_gb") or std.mem.eql(u8, key, "ssd_budget_gb");
-}
+pub const reachesSsdTier = settings_schema.reachesSsdTier;
 
 /// Runs after the save is applied, so the re-arm reads the new ask.
 fn savesSsdTier(plan: Plan) bool {
@@ -1227,11 +1238,7 @@ fn savesSsdTier(plan: Plan) bool {
 }
 
 /// Whether saving `key` changes what a load or its preflight reads, so a model that failed to load deserves another try.
-pub fn reachesLoad(key: []const u8) bool {
-    const reads = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
-    for (reads) |n| if (std.mem.eql(u8, n, key)) return true;
-    return false;
-}
+pub const reachesLoad = settings_schema.reachesLoad;
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
     for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {

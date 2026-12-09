@@ -2,6 +2,7 @@
 //! outranks the default. A flag the operator did not pass is null, never a value beside a "given" bit.
 const std = @import("std");
 const setting_source = @import("setting_source.zig");
+const settings_schema = @import("settings_schema.zig");
 const model_settings = @import("model_settings.zig");
 const model_mod = @import("model.zig");
 const arch_config = @import("arch/config.zig");
@@ -122,14 +123,44 @@ pub const BoundsPick = union(enum) {
     refused: ChunkBoundRefusal,
 };
 
-pub fn chunkBounds(config: *const model_mod.ModelConfig) BoundsPick {
+/// Explicit launch/server environment for pure setting resolution (used by `memory-bill`
+/// and tests without mutating `server_state.*` or `settings_resolve.launch`).
+pub const ResolveEnv = struct {
+    max_concurrent_flag: ?u32 = null,
+    server_max_concurrent: ?u32 = null,
+    prefix_cache_disk_flag: ?prefix_policy.DiskCacheAsk = null,
+    server_disk_cache_gb: ?u32 = null,
+    prefix_cache_mem_flag: ?prefix_policy.RamCacheAsk = null,
+    server_ram_cache_tenths: ?u32 = null,
+    prefill_chunk_max: ?u32 = null,
+    prefill_chunk_min: ?u32 = null,
+    loop_flag: loop_spec.LoopSpec = .{},
+    total_mem_bytes: ?u64 = null,
+
+    pub fn fromProcess() ResolveEnv {
+        return .{
+            .max_concurrent_flag = server_state.max_concurrent_flag,
+            .server_max_concurrent = server_state.maxConcurrentFile(),
+            .prefix_cache_disk_flag = server_state.prefix_cache_disk_flag,
+            .server_disk_cache_gb = server_state.serverDiskCacheGb(),
+            .prefix_cache_mem_flag = server_state.prefix_cache_mem_flag,
+            .server_ram_cache_tenths = server_state.serverRamCacheTenths(),
+            .prefill_chunk_max = launch.prefill_chunk_max,
+            .prefill_chunk_min = launch.prefill_chunk_min,
+            .loop_flag = server_state.loop_flag,
+            .total_mem_bytes = status.getTotalMemBytes(),
+        };
+    }
+};
+
+pub fn chunkBoundsWith(config: *const model_mod.ModelConfig, env: ResolveEnv) BoundsPick {
     const Bound = struct { rows: u32, name: []const u8 };
-    const max: ?Bound = if (launch.prefill_chunk_max) |v| .{ .rows = v, .name = "--prefill-chunk-max" } else if (config.overrides.prefill_chunk_max) |v| .{ .rows = v, .name = file_max_name } else null;
-    const min: ?Bound = if (launch.prefill_chunk_min) |v| .{ .rows = v, .name = "--prefill-chunk-min" } else if (config.overrides.prefill_chunk_min) |v| .{ .rows = v, .name = file_min_name } else null;
+    const max: ?Bound = if (env.prefill_chunk_max) |v| .{ .rows = v, .name = "--prefill-chunk-max" } else if (config.overrides.prefill_chunk_max) |v| .{ .rows = v, .name = file_max_name } else null;
+    const min: ?Bound = if (env.prefill_chunk_min) |v| .{ .rows = v, .name = "--prefill-chunk-min" } else if (config.overrides.prefill_chunk_min) |v| .{ .rows = v, .name = file_min_name } else null;
     for ([_]?Bound{ max, min }) |given| if (given) |g| if (!isStaticChunkRung(g.rows)) {
         return .{ .refused = .{ .not_a_rung = .{ .rows = g.rows, .name = g.name } } };
     };
-    const default_max = defaultChunkMax(config);
+    const default_max = if (env.total_mem_bytes) |mem| defaultChunkMaxForMem(config, mem) else defaultChunkMax(config);
     const raised = max == null and min != null and min.?.rows > default_max;
     const hi: u32 = if (max) |g| g.rows else if (raised) min.?.rows else default_max;
     const lo: u32 = if (min) |g| g.rows else defaultChunkMin(hi);
@@ -140,6 +171,10 @@ pub fn chunkBounds(config: *const model_mod.ModelConfig) BoundsPick {
         if (ceiling < lo) return .{ .refused = .{ .min_above_arch_ceiling = .{ .min = lo, .min_name = named.name, .ceiling = ceiling } } };
     }
     return .{ .bounds = .{ .min = lo, .max = hi, .max_given = max != null or raised, .min_given = min != null, .raised_by_min = raised, .min_from_file = if (min) |g| std.mem.eql(u8, g.name, file_min_name) else false } };
+}
+
+pub fn chunkBounds(config: *const model_mod.ModelConfig) BoundsPick {
+    return chunkBoundsWith(config, ResolveEnv.fromProcess());
 }
 
 /// The widest chunk a no-flag load ran with: the model's max where a bound named it, else 8192 (the
@@ -157,11 +192,26 @@ pub fn maxConcurrentCapFor(config: *const model_mod.ModelConfig) u32 {
 
 pub const ConcurrencyPick = struct { value: u32, source: model_mod.ConcurrencySource };
 
-pub fn concurrencyPick(config: *const model_mod.ModelConfig) ConcurrencyPick {
-    if (server_state.max_concurrent_flag) |v| return .{ .value = v, .source = .flag };
+pub fn concurrencyPickWith(config: *const model_mod.ModelConfig, env: ResolveEnv) ConcurrencyPick {
+    if (env.max_concurrent_flag) |v| return .{ .value = v, .source = .flag };
     if (config.overrides.max_concurrent) |v| return .{ .value = v, .source = .model_key };
-    if (server_state.maxConcurrentFile()) |v| return .{ .value = v, .source = .server_key };
+    if (env.server_max_concurrent) |v| return .{ .value = v, .source = .server_key };
     return .{ .value = 1, .source = .default };
+}
+
+pub fn concurrencyPick(config: *const model_mod.ModelConfig) ConcurrencyPick {
+    return concurrencyPickWith(config, ResolveEnv.fromProcess());
+}
+
+/// Pure `resolveConcurrency` taking an explicit `ResolveEnv` instead of reading process globals.
+pub fn resolveConcurrencyWith(config: *model_mod.ModelConfig, env: ResolveEnv) void {
+    const pick = concurrencyPickWith(config, env);
+    config.max_kv_tokens = config.overrides.max_kv_tokens orelse 0;
+    // A context frozen by an earlier load never outlives a lower cap.
+    const cap = config.contextCap();
+    if (cap > 0 and config.pinned_context > cap) config.pinned_context = cap;
+    config.max_concurrent_source = pick.source;
+    config.max_concurrent = if (arch_config.exclusiveDecode(config)) 1 else @min(pick.value, maxConcurrentCapFor(config));
 }
 
 /// Resolves `max_concurrent` onto the config: `--max-concurrent`, else the model's key, else the saved
@@ -171,19 +221,13 @@ pub fn concurrencyPick(config: *const model_mod.ModelConfig) ConcurrencyPick {
 /// again once the streaming plan sets residency (`streaming_budget.applyStreamingPlan`), which a resident load's rows read, and
 /// `model_load.logConcurrency` names a held value once the load has its own.
 pub fn resolveConcurrency(config: *model_mod.ModelConfig) void {
-    const pick = concurrencyPick(config);
-    config.max_kv_tokens = config.overrides.max_kv_tokens orelse 0;
-    // A context frozen by an earlier load never outlives a lower cap.
-    const cap = config.contextCap();
-    if (cap > 0 and config.pinned_context > cap) config.pinned_context = cap;
-    config.max_concurrent_source = pick.source;
-    config.max_concurrent = if (arch_config.exclusiveDecode(config)) 1 else @min(pick.value, maxConcurrentCapFor(config));
+    resolveConcurrencyWith(config, ResolveEnv.fromProcess());
 }
 
-/// Server-scope SSD ask (flag > `server.prefix_cache_disk_gb` > default auto 20 GiB cap).
-pub fn serverDiskAsk() prefix_policy.DiskCacheAsk {
-    if (server_state.prefix_cache_disk_flag) |f| return f;
-    if (server_state.serverDiskCacheGb()) |gb| {
+/// Server-scope SSD ask from explicit `ResolveEnv` (flag > `server.prefix_cache_disk_gb` > default auto 20 GiB cap).
+pub fn serverDiskAskWith(env: ResolveEnv) prefix_policy.DiskCacheAsk {
+    if (env.prefix_cache_disk_flag) |f| return f;
+    if (env.server_disk_cache_gb) |gb| {
         return .{
             .mode = if (gb == 0) .off else .cap,
             .bytes = @as(u64, gb) << 30,
@@ -197,10 +241,15 @@ pub fn serverDiskAsk() prefix_policy.DiskCacheAsk {
     };
 }
 
-/// Server-scope RAM ask (flag > `server.prefix_cache_mem_gb` > default off).
-pub fn serverRamAsk() prefix_policy.RamCacheAsk {
-    if (server_state.prefix_cache_mem_flag) |f| return f;
-    if (server_state.serverRamCacheTenths()) |t| {
+/// Server-scope SSD ask (flag > `server.prefix_cache_disk_gb` > default auto 20 GiB cap).
+pub fn serverDiskAsk() prefix_policy.DiskCacheAsk {
+    return serverDiskAskWith(ResolveEnv.fromProcess());
+}
+
+/// Server-scope RAM ask from explicit `ResolveEnv` (flag > `server.prefix_cache_mem_gb` > default off).
+pub fn serverRamAskWith(env: ResolveEnv) prefix_policy.RamCacheAsk {
+    if (env.prefix_cache_mem_flag) |f| return f;
+    if (env.server_ram_cache_tenths) |t| {
         return .{
             .enabled = t > 0,
             .bytes = prefix_policy.tenthsGbToBytes(t),
@@ -214,10 +263,14 @@ pub fn serverRamAsk() prefix_policy.RamCacheAsk {
     };
 }
 
-/// 4-tier SSD prefix-cache resolution (`--prefix-cache-disk` > `<model>.prefix_cache_disk_gb` >
-/// `server.prefix_cache_disk_gb` > default auto 20 GiB cap).
-pub fn diskCacheAsk(config: *const model_mod.ModelConfig) prefix_policy.DiskCacheAsk {
-    if (server_state.prefix_cache_disk_flag) |f| return f;
+/// Server-scope RAM ask (flag > `server.prefix_cache_mem_gb` > default off).
+pub fn serverRamAsk() prefix_policy.RamCacheAsk {
+    return serverRamAskWith(ResolveEnv.fromProcess());
+}
+
+/// 4-tier SSD prefix-cache resolution from explicit `ResolveEnv`.
+pub fn diskCacheAskWith(config: *const model_mod.ModelConfig, env: ResolveEnv) prefix_policy.DiskCacheAsk {
+    if (env.prefix_cache_disk_flag) |f| return f;
     if (config.prefix_cache.modelDiskGbOr(config.overrides.prefix_cache_disk_gb)) |gb| {
         return .{
             .mode = if (gb == 0) .off else .cap,
@@ -225,13 +278,18 @@ pub fn diskCacheAsk(config: *const model_mod.ModelConfig) prefix_policy.DiskCach
             .source = .model_key,
         };
     }
-    return serverDiskAsk();
+    return serverDiskAskWith(env);
 }
 
-/// 4-tier RAM prefix-cache resolution (`--prefix-cache-mem` > `<model>.prefix_cache_mem_gb` >
-/// `server.prefix_cache_mem_gb` > default off).
-pub fn ramCacheAsk(config: *const model_mod.ModelConfig) prefix_policy.RamCacheAsk {
-    if (server_state.prefix_cache_mem_flag) |f| return f;
+/// 4-tier SSD prefix-cache resolution (`--prefix-cache-disk` > `<model>.prefix_cache_disk_gb` >
+/// `server.prefix_cache_disk_gb` > default auto 20 GiB cap).
+pub fn diskCacheAsk(config: *const model_mod.ModelConfig) prefix_policy.DiskCacheAsk {
+    return diskCacheAskWith(config, ResolveEnv.fromProcess());
+}
+
+/// 4-tier RAM prefix-cache resolution from explicit `ResolveEnv`.
+pub fn ramCacheAskWith(config: *const model_mod.ModelConfig, env: ResolveEnv) prefix_policy.RamCacheAsk {
+    if (env.prefix_cache_mem_flag) |f| return f;
     if (config.overrides.prefix_cache_mem_tenths) |t| {
         return .{
             .enabled = t > 0,
@@ -239,23 +297,38 @@ pub fn ramCacheAsk(config: *const model_mod.ModelConfig) prefix_policy.RamCacheA
             .source = .model_key,
         };
     }
-    return serverRamAsk();
+    return serverRamAskWith(env);
+}
+
+/// 4-tier RAM prefix-cache resolution (`--prefix-cache-mem` > `<model>.prefix_cache_mem_gb` >
+/// `server.prefix_cache_mem_gb` > default off).
+pub fn ramCacheAsk(config: *const model_mod.ModelConfig) prefix_policy.RamCacheAsk {
+    return ramCacheAskWith(config, ResolveEnv.fromProcess());
+}
+
+pub fn prefixCachePlanWith(config: *const model_mod.ModelConfig, env: ResolveEnv) prefix_policy.PrefixCachePlan {
+    return .{
+        .disk = diskCacheAskWith(config, env),
+        .ram = ramCacheAskWith(config, env),
+    };
 }
 
 pub fn prefixCachePlan(config: *const model_mod.ModelConfig) prefix_policy.PrefixCachePlan {
-    return .{
-        .disk = diskCacheAsk(config),
-        .ram = ramCacheAsk(config),
-    };
+    return prefixCachePlanWith(config, ResolveEnv.fromProcess());
+}
+
+/// Pure `resolvePrefixCache` taking an explicit `ResolveEnv`.
+pub fn resolvePrefixCacheWith(config: *model_mod.ModelConfig, env: ResolveEnv) void {
+    config.prefix_cache.setModelDiskGb(config.overrides.prefix_cache_disk_gb);
+    const plan = prefixCachePlanWith(config, env);
+    config.prefix_cache.plan = plan;
+    config.prefix_cache.setDiskAsk(plan.disk);
+    config.prefix_cache.stamped = true;
 }
 
 /// Stamps the resolved per-model prefix-cache plan onto `config.prefix_cache`.
 pub fn resolvePrefixCache(config: *model_mod.ModelConfig) void {
-    config.prefix_cache.setModelDiskGb(config.overrides.prefix_cache_disk_gb);
-    const plan = prefixCachePlan(config);
-    config.prefix_cache.plan = plan;
-    config.prefix_cache.setDiskAsk(plan.disk);
-    config.prefix_cache.stamped = true;
+    resolvePrefixCacheWith(config, ResolveEnv.fromProcess());
 }
 
 /// Resolved loop launch spec and provenance (`flag > model-settings.json > default OFF`).
@@ -329,10 +402,9 @@ pub fn resolveLoopSpec(flag: loop_spec.LoopSpec, overrides: model_mod.LoadOverri
     return .{};
 }
 
-/// Stamps the resolved `LoopSpec` and provenance onto `config.loop`, preserving `baked_available` and
-/// active runtime state if already populated.
-pub fn resolveLoop(config: *model_mod.ModelConfig, supported: bool) void {
-    const r = resolveLoopSpec(server_state.loop_flag, config.overrides, supported);
+/// Pure `resolveLoop` taking an explicit `ResolveEnv` instead of reading `server_state.loop_flag`.
+pub fn resolveLoopWith(config: *model_mod.ModelConfig, supported: bool, env: ResolveEnv) void {
+    const r = resolveLoopSpec(env.loop_flag, config.overrides, supported);
     config.loop.spec = r.spec;
     config.loop.source = r.source;
     if (!config.loop.active) {
@@ -350,6 +422,12 @@ pub fn resolveLoop(config: *model_mod.ModelConfig, supported: bool) void {
         config.loop.cd_ref = .prev;
         config.loop.exit_cos = loop_spec.default_exit_cos;
     }
+}
+
+/// Stamps the resolved `LoopSpec` and provenance onto `config.loop`, preserving `baked_available` and
+/// active runtime state if already populated.
+pub fn resolveLoop(config: *model_mod.ModelConfig, supported: bool) void {
+    resolveLoopWith(config, supported, ResolveEnv.fromProcess());
 }
 
 const testing = std.testing;
@@ -760,4 +838,97 @@ test "settings precedence: loop obeys launch flag > model-settings.json > strict
     resolveLoop(&cfg, true);
     try testing.expect(!cfg.loop.spec.isRequested());
     try testing.expectEqual(model_mod.LoopConfig.Source.flag, cfg.loop.source);
+}
+
+test "settings_resolve: ResolveEnv resolves concurrency, prefix cache, chunk bounds, and loop purely" {
+    const env: ResolveEnv = .{
+        .max_concurrent_flag = 4,
+        .prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 12 << 30, .source = .flag },
+        .prefix_cache_mem_flag = .{ .enabled = true, .bytes = 2 << 30, .source = .flag },
+        .prefill_chunk_max = 4096,
+        .prefill_chunk_min = 1024,
+        .loop_flag = .{ .enabled = true, .depth = 3, .loop_flag_given = true },
+    };
+    var cfg: model_mod.ModelConfig = .{};
+    resolveConcurrencyWith(&cfg, env);
+    resolvePrefixCacheWith(&cfg, env);
+    resolveLoopWith(&cfg, true, env);
+    try testing.expectEqual(@as(u32, 4), cfg.max_concurrent);
+    try testing.expectEqual(@as(u64, 12 << 30), cfg.prefix_cache.plan.disk.bytes);
+    try testing.expectEqual(@as(u64, 2 << 30), cfg.prefix_cache.plan.ram.bytes);
+    try testing.expect(cfg.loop.spec.isRequested());
+    try testing.expectEqual(@as(?u32, 3), cfg.loop.spec.depth);
+}
+
+test "settings_schema: every model and server key has unique names and coherent SSD/load reach" {
+    for (settings_schema.model_keys, 0..) |a, i| {
+        for (settings_schema.model_keys[i + 1 ..]) |b| try testing.expect(!std.mem.eql(u8, a.name, b.name));
+        if (a.reaches_ssd_tier) try testing.expect(a.reaches_load);
+    }
+    for (settings_schema.server_keys, 0..) |a, i| {
+        for (settings_schema.server_keys[i + 1 ..]) |b| try testing.expect(!std.mem.eql(u8, a.name, b.name));
+        if (a.reaches_ssd_tier) try testing.expect(a.reaches_load);
+    }
+    try testing.expect(settings_schema.reachesSsdTier("prefix_cache_disk_gb"));
+    try testing.expect(settings_schema.reachesSsdTier("memory_budget_gb"));
+    try testing.expect(settings_schema.reachesSsdTier("ssd_budget_gb"));
+    try testing.expect(!settings_schema.reachesSsdTier("ctx_size"));
+    try testing.expect(settings_schema.reachesLoad("ctx_size"));
+    try testing.expect(!settings_schema.reachesLoad("port"));
+}
+
+test "settings_schema: pure CLI value parsers and memory-bill flag table enforce exact bounds" {
+    try testing.expectEqual(@as(?u32, 1), settings_schema.parseMemoryBudgetCli("0.1"));
+    try testing.expectEqual(@as(?u32, 455), settings_schema.parseMemoryBudgetCli("45.5"));
+    try testing.expectEqual(@as(?u32, 5120), settings_schema.parseMemoryBudgetCli("512"));
+    try testing.expectEqual(@as(?u32, null), settings_schema.parseMemoryBudgetCli("0"));
+    try testing.expectEqual(@as(?u32, null), settings_schema.parseMemoryBudgetCli("512.1"));
+    try testing.expectEqual(@as(?u32, null), settings_schema.parseMemoryBudgetCli("45.55"));
+    try testing.expectEqual(@as(?u64, 64 << 30), settings_schema.parseSsdBudgetCli("64"));
+    try testing.expectEqual(@as(?u64, null), settings_schema.parseSsdBudgetCli("0"));
+    try testing.expectEqual(@as(?u64, 32 << 30), settings_schema.parseWiredMarginCli("32"));
+    try testing.expectEqual(@as(?u64, null), settings_schema.parseWiredMarginCli("33"));
+    try testing.expectEqual(@as(?u32, 4096), settings_schema.parseChunkRungCli("4096"));
+    try testing.expectEqual(@as(?u32, null), settings_schema.parseChunkRungCli("3000"));
+    try testing.expectEqual(@as(?u16, 16), settings_schema.parseDropExpertCli("16"));
+    try testing.expectEqual(@as(?u16, null), settings_schema.parseDropExpertCli("12"));
+    try testing.expectEqual(@as(u32, 1), try settings_schema.parseMaxConcurrentCli("1"));
+    try testing.expectError(error.BelowMin, settings_schema.parseMaxConcurrentCli("0"));
+    try testing.expectError(error.AboveMax, settings_schema.parseMaxConcurrentCli("65"));
+    try testing.expect(settings_schema.removedFlagRefusal("--prefill-chunk=4096") != null);
+    try testing.expect(settings_schema.removedFlagRefusal("--prefix-cache-entries") != null);
+    try testing.expect(settings_schema.removedFlagRefusal("--ctx-size") == null);
+
+    var st: settings_schema.BillFlagState = .{};
+    const argv = [_][]const u8{
+        "--ctx-size",          "8192",
+        "--memory-budget-gb",  "45.5",
+        "--kv-quant",          "8",
+        "--prefill-chunk-max", "4096",
+        "--prefill-chunk-min", "1024",
+        "--max-concurrent",    "4",
+        "--prefix-cache-disk", "10GB",
+        "--prefix-cache-mem",  "2GB",
+        "--wired-margin-gib",  "4",
+        "--drop-expert",       "16",
+        "--loop-depth",        "3",
+        "--plan-envelope",     "/tmp/a.plan.bin",
+        "--vision",            "--no-mtp",
+        "--vision-bf16",       "--mtp-head-kv-quant",
+        "--json",
+    };
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        try testing.expect(settings_schema.parseMemoryBillFlag(&st, &argv, &i).? == .consumed);
+    }
+    try testing.expectEqual(@as(u32, 8192), st.ctx_size);
+    try testing.expectEqual(@as(u32, 455), st.memory_budget_tenths);
+    try testing.expectEqual(@as(?u32, 4096), st.prefill_chunk_max);
+    try testing.expectEqual(@as(?u32, 1024), st.prefill_chunk_min);
+    try testing.expectEqual(@as(u32, 4), st.max_concurrent);
+    try testing.expectEqual(@as(?u64, 4 << 30), st.wired_margin_bytes);
+    try testing.expectEqual(@as(u16, 16), st.drop_expert);
+    try testing.expectEqual(@as(?u32, 3), st.loop.depth);
+    try testing.expectEqualStrings("/tmp/a.plan.bin", st.plan_envelope_path.?);
+    try testing.expect(st.vision_on and st.mtp_off and st.vision_bf16 and st.mtp_head_kv_quant and st.json);
 }

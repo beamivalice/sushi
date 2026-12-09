@@ -5,6 +5,7 @@
 //! settings-API lock pinning.
 const std = @import("std");
 const settings_resolve = @import("settings_resolve.zig");
+const settings_schema = @import("settings_schema.zig");
 const http = @import("http.zig");
 const request_arm = @import("request_arm.zig");
 const model_mod = @import("model.zig");
@@ -285,12 +286,7 @@ pub fn parseLaunchArgs(
             out.metrics_enabled = false;
         } else if (std.mem.eql(u8, args[i], "--api-key") and flag_value.follows(args, i)) {
             i += 1;
-            if (args[i].len == 0) {
-                log.err("--api-key: the key is empty, so the server would start without authentication; leave the flag out to run open\n", .{});
-                std.process.exit(1);
-            }
-            // Borrowed from argv (lives for the process).
-            server_state.g_api_key = args[i];
+            server_state.g_api_key = requireNonEmptyKey("--api-key", "the server", args[i]);
         } else if (std.mem.eql(u8, args[i], "--internal-key-file") and flag_value.follows(args, i)) {
             i += 1;
             @import("adaptive_config.zig").paths.internal_key_file = args[i];
@@ -309,33 +305,13 @@ pub fn parseLaunchArgs(
             server_state.g_api_key_strict = true;
         } else if (std.mem.eql(u8, args[i], "--api-key-env") and flag_value.follows(args, i)) {
             i += 1;
-            // The key comes from a named environment variable so argv does not carry it. getenv needs a
-            // null-terminated name; the copy lives for the process, like the argv borrow --api-key uses.
-            const name = std.fmt.allocPrintSentinel(allocator, "{s}", .{args[i]}, 0) catch null;
-            const key: []const u8 = if (name) |name_z| (if (std.c.getenv(name_z.ptr)) |value| std.mem.span(value) else "") else "";
-            if (key.len == 0) {
-                log.err("--api-key-env: environment variable '{s}' is unset or empty, so the server would start without authentication\n", .{args[i]});
-                std.process.exit(1);
-            }
-            server_state.g_api_key = key;
+            server_state.g_api_key = requireEnvKey(allocator, "--api-key-env", "the server", args[i]);
         } else if (std.mem.eql(u8, args[i], "--admin-key") and flag_value.follows(args, i)) {
             i += 1;
-            if (args[i].len == 0) {
-                log.err("--admin-key: the key is empty, so admin routes would start without authentication; leave the flag out to run open\n", .{});
-                std.process.exit(1);
-            }
-            // Borrowed from argv (lives for the process).
-            server_state.g_admin_key = args[i];
+            server_state.g_admin_key = requireNonEmptyKey("--admin-key", "admin routes", args[i]);
         } else if (std.mem.eql(u8, args[i], "--admin-key-env") and flag_value.follows(args, i)) {
             i += 1;
-            const name = std.fmt.allocPrintSentinel(allocator, "{s}", .{args[i]}, 0) catch null;
-            defer if (name) |n| allocator.free(n);
-            const key: []const u8 = if (name) |name_z| (if (std.c.getenv(name_z.ptr)) |value| std.mem.span(value) else "") else "";
-            if (key.len == 0) {
-                log.err("--admin-key-env: environment variable '{s}' is unset or empty, so admin routes would start without authentication\n", .{args[i]});
-                std.process.exit(1);
-            }
-            server_state.g_admin_key = key;
+            server_state.g_admin_key = requireEnvKey(allocator, "--admin-key-env", "admin routes", args[i]);
         } else if (std.mem.eql(u8, args[i], "--drafter-min-depth") or std.mem.eql(u8, args[i], "--drafter-max-depth")) {
             const is_min = std.mem.eql(u8, args[i], "--drafter-min-depth");
             i += 1;
@@ -440,7 +416,7 @@ pub fn parseLaunchArgs(
             server_state.ssm_checkpoint_max = flagInt(u32, "--ssm-checkpoint-max", args[i], 0);
         } else if (std.mem.eql(u8, args[i], "--wired-margin-gib") and flag_value.follows(args, i)) {
             i += 1;
-            server_state.wired_margin_flag_bytes = bills_machine.parseWiredMarginGib(args[i]) catch {
+            server_state.wired_margin_flag_bytes = settings_schema.parseWiredMarginCli(args[i]) orelse {
                 log.err("--wired-margin-gib: expected an integer {d}..{d}, got '{s}'\n", .{ model_settings_mod.wired_margin_gib_min, model_settings_mod.wired_margin_gib_max, args[i] });
                 std.process.exit(1);
             };
@@ -529,13 +505,13 @@ pub fn parseLaunchArgs(
             };
         } else if (std.mem.eql(u8, args[i], "--memory-budget-gb") and flag_value.follows(args, i)) {
             i += 1;
-            out.memory_budget_tenths = streaming_budget.parseMemoryBudgetGbTenths(args[i]) catch {
+            out.memory_budget_tenths = settings_schema.parseMemoryBudgetCli(args[i]) orelse {
                 log.err("--memory-budget-gb: expected a number in 0.1..512.0 with at most 1 decimal digit; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
         } else if (std.mem.eql(u8, args[i], "--ssd-budget-gb") and flag_value.follows(args, i)) {
             i += 1;
-            out.ssd_budget_bytes = streaming_budget.parseSsdBudgetGb(args[i]) catch {
+            out.ssd_budget_bytes = settings_schema.parseSsdBudgetCli(args[i]) orelse {
                 log.err("--ssd-budget-gb: expected an integer in 1..512; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
@@ -711,13 +687,27 @@ fn configOverridesJsonValid(raw: []const u8) bool {
     return v == .object;
 }
 
-/// The line a removed launch flag refuses with, naming both replacements and their values; null for any other argument.
-pub fn removedFlagRefusal(arg: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, arg, "--prefix-cache-entries") or std.mem.startsWith(u8, arg, "--prefix-cache-entries="))
-        return "--prefix-cache-entries is removed: a model's RAM prefix cache keeps as many finished conversations as its max_concurrent; set max_concurrent (--max-concurrent), and --prefix-cache-mem or the model's max_kv_tokens to bound its memory";
-    if (!std.mem.eql(u8, arg, "--prefill-chunk") and !std.mem.startsWith(u8, arg, "--prefill-chunk=")) return null;
-    return "--prefill-chunk is removed: use --prefill-chunk-max <n> and --prefill-chunk-min <n> (" ++ settings_resolve.static_chunk_rungs_text ++ ")";
+fn requireNonEmptyKey(flag: []const u8, target: []const u8, value: []const u8) []const u8 {
+    if (value.len == 0) {
+        log.err("{s}: the key is empty, so {s} would start without authentication; leave the flag out to run open\n", .{ flag, target });
+        std.process.exit(1);
+    }
+    return value;
 }
+
+fn requireEnvKey(allocator: std.mem.Allocator, flag: []const u8, target: []const u8, env_name: []const u8) []const u8 {
+    const name = std.fmt.allocPrintSentinel(allocator, "{s}", .{env_name}, 0) catch null;
+    defer if (name) |n| allocator.free(n);
+    const key: []const u8 = if (name) |name_z| (if (std.c.getenv(name_z.ptr)) |value| std.mem.span(value) else "") else "";
+    if (key.len == 0) {
+        log.err("{s}: environment variable '{s}' is unset or empty, so {s} would start without authentication\n", .{ flag, env_name, target });
+        std.process.exit(1);
+    }
+    return key;
+}
+
+/// The line a removed launch flag refuses with, naming both replacements and their values; null for any other argument.
+pub const removedFlagRefusal = settings_schema.removedFlagRefusal;
 
 /// Records which launch flags were given, so the settings API shows their keys locked: a flag outranks the file.
 pub fn pinLaunchFlags(given: struct {
