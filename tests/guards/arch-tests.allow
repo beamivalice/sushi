@@ -64,6 +64,7 @@ a streamed Flash-Next load bills no expert fill peak; MiMo and GLM keep theirs
 a streamed GLM bills its fill peak per request and its latent at the KV width plus the pooled index per planned token
 an SSD tier bounds the checkpoints a Qwen prefill holds, at both GDN widths
 an unloaded qwen4 stub is text-only only when the checkpoint must stream
+applyFamilySamplingDefaults: dsv41 gets top_p 0.95 when null and preserves explicit generation_config values
 applyFamilySamplingDefaults: qwen family gets top_k 20 / top_p 0.95 when the checkpoint ships no generation_config
 arch flags: uniform MTP depth cap validation across deepseek_v41, hy_v4_flash, and qwen4_exp
 bf16 slab kernels hold parity at the Qwen3.8-Flash-Next expert geometry
@@ -210,7 +211,7 @@ mimo_v2 warm bill credits only the restored global rows, never the ring
 mimo_v2 with an SSD tier bills a restored global layer beside its first grow
 mimo_v2: a 64k prompt keeps 2048 rows at every chunk where its box has room
 mtpAdaptiveHeadEligible: the qwen4 head and MiMo's heads switch to serial, DSpark does not
-mtpLookupAllowed: the qwen4 and MiMo heads, also at a pinned depth, never a batched head or a planner-owned round
+mtpLookupAllowed: allows solo qwen4 and MiMo heads even after planner ownership, skips active batched head or disabled lookup
 ngramWarmPropsJson: /props names how far the qwen4 ngram warm has got
 oneSessionFor: a full MiMo cache leaves a cold full-context prompt its bill at the pinned width
 opencode config for GLM: tool calls on, reasoning_content round-trips, variants are only the words GLM accepts
@@ -226,6 +227,7 @@ parseToolCalls flat Qwen MoE shape (no arguments wrapper)
 parseToolCalls qwen: a parameter value carrying </parameter> is not emptied
 parseToolCalls qwen: a parameter value carrying </tool_call> is not dropped
 parseVisionProcessorDefaultsFromJson supports current and legacy Qwen layouts
+plannerRows keeps mixed-length Qwen4 QSA slots together and enforces MAX_PAD_WASTE on dense attention
 prefillChunkCap: the chunk sizer's two long-context changes are qwen4_exp-only
 prefillRequestTerms: a loaded DFlash2 assistant bills its window and chunk rows on qwen4 only
 qwen bicubic RGB preprocessing preserves colors and interpolates

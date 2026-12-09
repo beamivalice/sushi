@@ -435,18 +435,31 @@ async function main() {
       const { page, context } = await open(browser, customSrv, '/board', { clock: true });
       await page.waitForSelector('#boardWorkers .board-worker');
       const pills = await page.evaluate(() => [...document.querySelectorAll('#boardWorkers .board-worker-pick')].map((b) => ({ text: b.textContent, title: b.title })));
-      assert.ok(pills[0].text.includes('420 ch'), `an answer streaming after thinking shows the stream count (${pills[0].text})`);
-      assert.ok(!pills[0].text.includes('1.2k think'), `streaming takes precedence while thinking_chars stays set (${pills[0].text})`);
-      assert.ok(pills[1].text.includes('420 ch'), `streaming progress shows compactly (${pills[1].text})`);
-      assert.ok(pills[2].text.includes('exit 137'), `the crash exit code shows in the state label (${pills[2].text})`);
+      assert.ok(pills[2].text.includes('exit 137'), `the crash exit code shows on the compact pill (${pills[2].text})`);
       assert.match(pills[2].title, /exit 137/);
       assert.match(pills[2].title, /killed by SIGKILL/, `stderr preview is in the tooltip (${pills[2].title})`);
-      assert.ok(pills[3].text.includes('exited · signal 9'), `signal death renders signal N in state label (${pills[3].text})`);
-      assert.ok(!pills[3].text.includes('exit -9'), `signal death must not render exit -9 in state label (${pills[3].text})`);
+      assert.ok(pills[3].text.includes('signal 9'), `signal death renders signal N on the compact pill (${pills[3].text})`);
+      assert.ok(!pills[3].text.includes('exit -9'), `signal death must not render exit -9 on the compact pill (${pills[3].text})`);
       assert.match(pills[3].title, /signal 9/);
       assert.doesNotMatch(pills[3].title, /exit -9/);
       assert.match(pills[3].title, /terminated by SIGKILL/);
-      assert.equal(await page.locator('#boardWorkers .board-worker-abort').count(), 2, 'only live workers offer abort');
+
+      // Switch to Table view to verify full activity snippets, state labels, and Stop actions.
+      await page.click('#boardWorkersViewToggle button[data-view="table"]');
+      await page.waitForSelector('#boardWorkers .bw-row');
+      const rows = await page.evaluate(() => [...document.querySelectorAll('#boardWorkers .bw-row')].map((tr) => ({
+        activity: tr.querySelector('td[data-col="activity"]')?.textContent || '',
+        stops: tr.querySelectorAll('td[data-col="actions"] .bw-act-btn.stop').length,
+      })));
+      assert.ok(rows[0].activity.includes('streaming 420 ch'), `an answer streaming after thinking shows the stream count (${rows[0].activity})`);
+      assert.ok(!rows[0].activity.includes('thinking 1.2k ch'), `streaming takes precedence while thinking_chars stays set (${rows[0].activity})`);
+      assert.ok(rows[1].activity.includes('streaming 420 ch'), `streaming progress shows in table activity (${rows[1].activity})`);
+      assert.ok(rows[2].activity.includes('exited · exit 137'), `the crash exit code shows in the table state pill (${rows[2].activity})`);
+      assert.ok(rows[3].activity.includes('exited · signal 9'), `signal death renders signal N in table state pill (${rows[3].activity})`);
+      assert.ok(!rows[3].activity.includes('exit -9'), `signal death must not render exit -9 in table state pill (${rows[3].activity})`);
+      assert.equal(rows.reduce((n, r) => n + r.stops, 0), 2, 'only running workers offer Stop in table view');
+      await page.click('#boardWorkersViewToggle button[data-view="compact"]');
+      await page.waitForSelector('#boardWorkers .board-worker');
 
       const before = workerCalls.length;
       await page.clock.runFor(4500);
@@ -946,38 +959,46 @@ async function main() {
       const { page, context, errors } = await open(browser, customSrv, '/board', { clock: true });
       await page.waitForSelector('#boardWorkers .board-worker');
 
-      // 1. Running worker pill shows active_tool, KV%, last_error, thinking_preview tooltip, and zero "pid 0" noise;
-      //    both live & exited workers offer quick @ mention buttons.
+      // 1. Running worker pill shows active_tool, last_error, thinking_preview & token telemetry tooltip, and zero "pid 0" noise;
+      //    Table view renders KV cache % and quick @ mention buttons for both live & exited workers.
       const pillInfo = await page.evaluate(() => ({
         pickTexts: [...document.querySelectorAll('#boardWorkers .board-worker-pick')].map((b) => b.textContent),
         pickTitles: [...document.querySelectorAll('#boardWorkers .board-worker-pick')].map((b) => b.title),
-        mentionTitles: [...document.querySelectorAll('#boardWorkers .board-worker-mention')].map((b) => b.title),
         hasErrClass: document.querySelector('#boardWorkers .board-worker:first-child').classList.contains('has-error'),
         errBadge: document.querySelector('#boardWorkers .board-worker:first-child .board-worker-err')?.textContent || null,
         toolBadge: document.querySelector('#boardWorkers .board-worker:first-child .board-worker-tool')?.textContent || null,
-        kvBadge: document.querySelector('#boardWorkers .board-worker:first-child .board-worker-kv')?.textContent || null,
       }));
       assert.doesNotMatch(pillInfo.pickTitles[0], /pid 0|pid \?/, `native worker tooltip omits pid 0 (${pillInfo.pickTitles[0]})`);
       assert.doesNotMatch(pillInfo.pickTitles[1], /pid 0|pid \?/, `exited native worker tooltip omits pid ? (${pillInfo.pickTitles[1]})`);
       assert.match(pillInfo.pickTitles[0], /Thinking: …checking lock order in queue\.zig/, `thinking_preview in tooltip (${pillInfo.pickTitles[0]})`);
       assert.match(pillInfo.pickTitles[0], /Error: SSE read timeout/, `last_error in tooltip (${pillInfo.pickTitles[0]})`);
-      assert.match(pillInfo.pickTitles[0], /Tokens: 338k ptok \(92% cached\) · 4\.5k ctok/, `token telemetry in tooltip (${pillInfo.pickTitles[0]})`);
+      assert.match(pillInfo.pickTitles[0], /Tokens: 338k in \(92% cache\) · 4\.5k out/, `token telemetry in tooltip (${pillInfo.pickTitles[0]})`);
       assert.equal(pillInfo.hasErrClass, true, 'last_error marks worker card with .has-error');
       assert.equal(pillInfo.errBadge, 'err', 'last_error renders compact err badge');
-      assert.equal(pillInfo.toolBadge, ' · bash', 'running worker shows active_tool badge');
-      assert.equal(pillInfo.kvBadge, ' · 92% kv', 'worker with prompt_tokens shows KV cache-hit % badge');
-      assert.deepEqual(
-        pillInfo.mentionTitles,
-        ['Insert @rev-sushi-641 into board composer', 'Insert @old-worker into board composer'],
-        'both live and exited workers offer quick @ mention buttons',
-      );
+      assert.equal(pillInfo.toolBadge, 'bash', 'running worker shows active_tool badge');
       assert.equal(await page.isHidden('#boardLogDrawer'), true, 'session drawer starts hidden');
 
+      // Switch to Table view to verify KV cache % and quick @ mention buttons for live and exited workers.
+      await page.click('#boardWorkersViewToggle button[data-view="table"]');
+      await page.waitForSelector('#boardWorkers .bw-row');
+      const tableInfo = await page.evaluate(() => ({
+        mentionTitles: [...document.querySelectorAll('#boardWorkers .bw-act-btn[data-focus-role="mention"]')].map((b) => b.title),
+        firstTokens: document.querySelector('#boardWorkers .bw-row:first-child td[data-col="tokens"]')?.textContent || '',
+      }));
+      assert.ok(tableInfo.firstTokens.includes('92%'), `table tokens cell shows KV cache-hit % (${tableInfo.firstTokens})`);
+      assert.deepEqual(
+        tableInfo.mentionTitles,
+        ['Insert @rev-sushi-641 into board composer', 'Insert @old-worker into board composer'],
+        'both live and exited workers offer quick @ mention buttons in table view',
+      );
+
       // Clicking @ button inserts @mention into #boardInput without opening the session drawer.
-      await page.click('#boardWorkers .board-worker:first-child .board-worker-mention');
+      await page.click('#boardWorkers .bw-row:first-child .bw-act-btn[data-focus-role="mention"]');
       assert.equal(await page.inputValue('#boardInput'), '@rev-sushi-641 ', '@ button inserts mention into board composer');
       assert.equal(await page.isHidden('#boardLogDrawer'), true, 'clicking @ does not open session drawer');
       await page.fill('#boardInput', '');
+      await page.click('#boardWorkersViewToggle button[data-view="compact"]');
+      await page.waitForSelector('#boardWorkers .board-worker');
 
       // 2. Clicking the worker's @name pill (.board-worker-pick) opens its live Session panel (#boardLogDrawer),
       //    marks .log-active, renders header counters + log_path, history cards, and live stream (zero XSS).
@@ -1431,37 +1452,31 @@ async function main() {
           },
         };
         const { page, context } = await open(browser, coordSrv, '/board');
-        await page.waitForSelector('#boardWorkers .board-coordinator');
+        await page.waitForSelector('#boardCoordBadge:not([hidden])');
         const info = await page.evaluate(() => {
-          const coord = document.querySelector('#boardWorkers .board-coordinator');
-          const workers = [...document.querySelectorAll('#boardWorkers .board-worker')];
+          const badge = document.getElementById('boardCoordBadge');
           return {
-            firstChild: document.getElementById('boardWorkers').firstElementChild === coord,
-            allCoord: workers.filter((c) => c.classList.contains('board-coordinator')).length,
-            name: coord.querySelector('.board-worker-name').textContent,
-            state: coord.querySelector('.board-worker-state').textContent,
-            dot: coord.querySelector('.dot').className,
-            aborts: coord.querySelectorAll('.board-worker-abort').length,
-            terminates: coord.querySelectorAll('button[title="Terminate"], [aria-label*="erminate"], .danger').length,
+            hidden: badge.hidden,
+            text: badge.textContent,
+            state: document.getElementById('boardCoordState').textContent,
+            dot: document.getElementById('boardCoordDot').className,
+            aborts: badge.querySelectorAll('.board-worker-abort, .bw-act-btn.stop').length,
+            terminates: badge.querySelectorAll('button[title="Terminate"], [aria-label*="erminate"], .danger').length,
             count: document.getElementById('boardWorkerCount').textContent,
           };
         });
-        assert.equal(info.firstChild, true, 'the coordinator pill leads the workers strip');
-        assert.deepEqual(info.allCoord, 1, 'the coordinator is rendered once');
-        assert.equal(info.name, '@coordinator', 'the coordinator pill names the coordinator');
-        assert.equal(info.state, online ? 'online' : 'standby', `a coordinator_online=${online} pill says ${online ? 'online' : 'standby'} (${info.state})`);
+        assert.equal(info.hidden, false, 'the coordinator badge is visible when coordinator_online is present');
+        assert.ok(info.text.includes('@coordinator'), `the coordinator badge names @coordinator (${info.text})`);
+        assert.equal(info.state, online ? 'online' : 'standby', `a coordinator_online=${online} badge says ${online ? 'online' : 'standby'} (${info.state})`);
         assert.ok(info.dot.includes(online ? 'ok' : 'off'), `the online dot is green, the standby dot muted (${info.dot})`);
-        assert.equal(info.aborts, 0, 'the coordinator pill never offers abort');
-        assert.equal(info.terminates, 0, 'the coordinator pill offers no terminate/stop button');
-        assert.equal(info.count, '1 active · 1 total', 'the coordinator is not counted as a worker');
+        assert.equal(info.aborts, 0, 'the coordinator badge never offers abort');
+        assert.equal(info.terminates, 0, 'the coordinator badge offers no terminate/stop button');
+        assert.equal(info.count, '1 worker · 1 idle', 'the coordinator is not counted as a worker');
 
-        await page.click('#boardWorkers .board-coordinator .board-worker-pick');
-        assert.equal(await page.inputValue('#boardInput'), '@coordinator ', 'the coordinator pill mentions it in the composer');
+        await page.click('#boardCoordBadge');
+        assert.equal(await page.inputValue('#boardInput'), '@coordinator ', 'the coordinator badge mentions it in the composer');
         assert.equal(await page.evaluate(() => document.activeElement.id), 'boardInput', 'and focuses the composer');
         await page.fill('#boardInput', '');
-        await page.click('#boardWorkers .board-coordinator .board-worker-mention');
-        assert.equal(await page.inputValue('#boardInput'), '@coordinator ', 'the coordinator @ button mentions it too');
-        assert.equal(await page.evaluate(() => document.activeElement.id), 'boardInput', 'and focuses the composer');
 
         // Keyboard focus on a regular native worker pill survives a worker-strip re-render
         // (dispatching click without stealing focus simulates the periodic 4s worker poll).
@@ -1479,7 +1494,7 @@ async function main() {
         await context.close();
       }
 
-      // No boolean on the wire and no mention means no pill at all; a @coordinator post brings it back as standby.
+      // No boolean on the wire and no mention means no badge at all; a @coordinator post brings it back as standby.
       const srv = makeServer();
       const baseHandle = srv.handle;
       const sparseSrv = {
@@ -1497,7 +1512,7 @@ async function main() {
       await page.click('#boardRefresh');
       await sparseResp;
       await page.waitForFunction(() => document.getElementById('boardStatusLabel').textContent === 'Live');
-      assert.equal(await page.locator('#boardWorkers .board-coordinator').count(), 0, 'no coordinator_online and no mention leaves no coordinator pill');
+      assert.equal(await page.isHidden('#boardCoordBadge'), true, 'no coordinator_online and no mention keeps coordinator badge hidden');
       await context.close();
 
       const feedSrv = {
@@ -1513,8 +1528,8 @@ async function main() {
         },
       };
       const posted = await open(browser, feedSrv, '/board');
-      await posted.page.waitForSelector('#boardWorkers .board-coordinator');
-      assert.equal(await posted.page.textContent('#boardWorkers .board-coordinator .board-worker-state'), 'standby', 'a mention-only coordinator reads standby until it replies');
+      await posted.page.waitForSelector('#boardCoordBadge:not([hidden])');
+      assert.equal(await posted.page.textContent('#boardCoordState'), 'standby', 'a mention-only coordinator reads standby until it replies');
       assert.ok((await posted.page.textContent('#boardWorkers')).includes('No active native workers'), 'the empty worker list still explains itself beside the coordinator');
       await posted.context.close();
     }
