@@ -841,11 +841,6 @@ pub fn narrowArenaBytes(na: *const NarrowArena) u64 {
     return arena_mod.Manager.narrowArenaBytes(na);
 }
 
-/// Layout of `na`.
-pub fn narrowArenaLayout(na: *const NarrowArena) plan.region.Layout {
-    return arena_mod.Manager.narrowArenaLayout(na);
-}
-
 /// Allocates a dedicated per-model narrow arena (`[narrow_host_ring x ring_replicas | narrow_scratch]`).
 pub fn narrowArenaCreate(layout: plan.region.Layout) Error!*NarrowArena {
     const s = try st();

@@ -270,7 +270,7 @@ fn rateBit(slice: []const i32, n: u32) ?u32 {
 }
 
 /// Verifies every `_<g>x<u>` class token in `s` uses rates covered by both the unified mixed-rate switch
-/// (`served_scalar_rates`, which is a superset of `pair1_rates`) and `meta`'s codebook table, returning
+/// (`served_scalar_rates`) and `meta`'s codebook table, returning
 /// bitmasks of active gate/down (`g`) and up (`u`) rate indices for PSO DCE.
 fn parseClassRateMasks(s: []const u8, meta: CodecMeta) ?ClassRateMasks {
     const rates: []const i32 = &common.served_scalar_rates;

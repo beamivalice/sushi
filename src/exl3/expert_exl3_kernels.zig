@@ -662,18 +662,6 @@ pub fn prepareGemmNax(dec: exl3.Decode, order: TileOrder, s: mlx.mlx_stream) !vo
     }
 }
 
-pub fn prepareDenseNaxI8(dec: exl3.Decode, s: mlx.mlx_stream) !void {
-    if (!int8PrefillActive()) return;
-    const had_error = mlx.errorPending();
-    const previous = active_decode;
-    defer active_decode = previous;
-    active_decode = dec;
-    _ = getDenseNaxI8KernelFor(s) catch |e| {
-        if (host_side.of(s) == 1) return e;
-        mlx.dropLatchedErrorUnless(had_error);
-    };
-}
-
 pub fn prepareGemmNaxI8(dec: exl3.Decode, order: TileOrder, s: mlx.mlx_stream) !void {
     if (!int8MoeActive()) return;
     const had_error = mlx.errorPending();
@@ -2332,10 +2320,6 @@ pub fn midWithScaleView(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array,
     return a;
 }
 
-pub fn midSwigluPrepWithLimitI8(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, dim: c_int, nslots: c_int, limit: c_int) !PreparedI8 {
-    return midWithScaleViewI8(s, ig, iu, svhg, svhu, suhd, slots, dim, nslots, limit, 0, 0);
-}
-
 pub fn midWithScaleViewI8(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, dim: c_int, nslots: c_int, limit: c_int, stride: c_int, lo: c_int) !PreparedI8 {
     if (dim <= 0 or @rem(dim, 128) != 0) return error.BadExl3Shape;
     const grid_y = try gridSlotsY(nslots);
@@ -2876,27 +2860,6 @@ pub fn clampedWindowTable(s: mlx.mlx_stream, ids: mlx.mlx_array, order: mlx.mlx_
     return .{ .table = try gemmWindowTable(s, ids, n, win, aligned), .inverse = .{ .ctx = null } };
 }
 
-pub fn moeSwigluClamped(
-    s: mlx.mlx_stream,
-    x: mlx.mlx_array,
-    gate_t: mlx.mlx_array,
-    gate_suh: mlx.mlx_array,
-    gate_svh: mlx.mlx_array,
-    up_t: mlx.mlx_array,
-    up_suh: mlx.mlx_array,
-    up_svh: mlx.mlx_array,
-    down_t: mlx.mlx_array,
-    down_suh: mlx.mlx_array,
-    down_svh: mlx.mlx_array,
-    slots: mlx.mlx_array,
-    scores: mlx.mlx_array,
-    topk: c_int,
-    limit: c_int,
-    out_dtype: mlx.mlx_dtype,
-) !mlx.mlx_array {
-    return moeSwigluClampedWithShared(s, x, gate_t, gate_suh, gate_svh, up_t, up_suh, up_svh, down_t, down_suh, down_svh, slots, scores, topk, limit, out_dtype, null);
-}
-
 /// Decode rows add `shared` in the finish reduce after the routed sum's own rounding; wider rows refuse it.
 pub fn moeSwigluClampedWithShared(
     s: mlx.mlx_stream,
@@ -3288,104 +3251,6 @@ pub const SimdOnly = struct {
         self.scope = null;
     }
 };
-
-pub fn weightReaderExact(n: u32, comptime cb: exl3.Codebook, comptime win: exl3.Window, comptime raw: bool, comptime reader: ReaderArm) !void {
-    return weightReaderExactAt(n, cb, win, raw, reader, if (cb.tabledHashMask()) exl3.Decode.tabled(cb, .w15).table else null);
-}
-
-const ReaderArm = enum { lane, nax, simdmat };
-
-pub fn weightReaderExactAt(n: u32, comptime cb: exl3.Codebook, comptime win: exl3.Window, comptime raw: bool, comptime reader: ReaderArm, table: ?u8) !void {
-    const t = std.testing;
-    const dec: exl3.Decode = .{ .codebook = cb, .window = win, .table = table };
-    setDecodeParams(dec);
-    defer setDecodeParams(.mul1);
-    const s = mlx.gpuStream();
-    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
-    const source = if (reader == .simdmat)
-        \\const uint lane = thread_position_in_grid.x % 32u;
-        \\const uint tile = thread_position_in_grid.x / 32u;
-        \\half2 p[4];
-        \\smat_group<uint(NHW), true>((const device uint *)trellis + tile * (uint(NHW) / 2u), lane, p);
-        \\for (uint j = 0u; j < 4u; j++) {
-        \\  result[tile * 256u + lane * 8u + 2u * j] = as_type<ushort>(p[j].x);
-        \\  result[tile * 256u + lane * 8u + 2u * j + 1u] = as_type<ushort>(p[j].y);
-        \\}
-    else if (reader == .lane)
-        \\constexpr uint N = uint(NHW);
-        \\const uint lane = thread_position_in_grid.x % 32u;
-        \\const uint tile = thread_position_in_grid.x / 32u;
-        \\const device uint *words = (const device uint *)trellis + tile * (uint(NHW) / 2u);
-        \\const auto bits = exl3_lane<uint(NHW)>(words, lane);
-        \\for (uint j = 0u; j < 8u; j += 2u) {
-        \\  const uint2 cw = uint2(exl3_lane_word(bits, exl3_lane_sh(uint(NHW), j)), exl3_lane_word(bits, exl3_lane_sh(uint(NHW), j + 1u))) & uint2(0xffffu);
-        \\  const half2 h = exl3_pairh(cw);
-        \\  result[tile * 256u + lane * 8u + j] = as_type<ushort>(h.x);
-        \\  result[tile * 256u + lane * 8u + j + 1u] = as_type<ushort>(h.y);
-        \\}
-    else
-        \\const uint lane = thread_position_in_grid.x % 32u;
-        \\const uint tile = thread_position_in_grid.x / 32u;
-        \\const nfrag f = nax_wfrag_k<uint(NHW), true>((const device uint *)trellis + tile * (uint(NHW) / 2u), lane);
-        \\for (uint j = 0u; j < 8u; j++) result[tile * 256u + lane * 8u + j] = as_type<ushort>(f[j]);
-    ;
-    const identity =
-        \\static inline half2 exl3_raw_pair(uint2 cw) { return as_type<half2>(ushort2(cw)); }
-        \\#undef exl3_pairh
-        \\#undef exl3_mma_pairh
-        \\#define exl3_pairh exl3_raw_pair
-        \\#define exl3_mma_pairh exl3_raw_pair
-        \\
-    ;
-    const header = comptime (if (reader == .simdmat) "" else src_f16.GEMM_NAX_INCLUDES) ++ kernel_src.codebookHelpers(cb, win) ++ (if (raw) identity else "") ++ (if (reader == .simdmat) src_f16.GEMM_SIMDMAT_FRAGS else src_f16.GEMM_NAX_FRAGS);
-    var kernel: ?mlx.mlx_fast_metal_kernel = null;
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    const name = try std.fmt.allocPrintSentinel(alloc, "exl3_n{d}_reader_exact" ++ kernel_src.cbSuffix(cb) ++ kernel_src.winSuffix(win) ++ (if (raw) "_raw" else "_weights") ++ "_" ++ @tagName(reader), .{n}, 0);
-    const k = try getNamedKernel(&kernel, (try kernel_src.tableKernelName(alloc, cb, name)).ptr, &.{"trellis"}, &.{"result"}, source, try kernel_src.withTableRows(alloc, cb, header));
-    defer _ = mlx.mlx_fast_metal_kernel_free(k);
-    var trellis_buf: [128 * exl3.Rate.max_n]u16 = undefined;
-    const trellis_data = trellis_buf[0 .. 128 * n];
-    var prng = std.Random.DefaultPrng.init(430);
-    for (trellis_data) |*v| v.* = prng.random().int(u16);
-    const tr = try host_side.made(mlx.mlx_array_new_data(trellis_data.ptr, &.{ 128, @intCast(n) }, 2, .uint16));
-    defer _ = mlx.mlx_array_free(tr);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 128, 256 }, 2, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128 * 32, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NHW", @intCast(n)));
-    const inputs = mlx.mlx_vector_array_new_data(&.{tr}, 1);
-    defer _ = mlx.mlx_vector_array_free(inputs);
-    var outputs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, s));
-    var result = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(result);
-    try mlx.check(mlx.mlx_vector_array_get(&result, outputs, 0));
-    try mlx.check(mlx.mlx_array_eval(result));
-    const got = mlx.mlx_array_data_uint32(result) orelse return error.U16Unreadable;
-    for (0..128) |tile| {
-        var codes: [256]u16 = undefined;
-        exl3.unpackTile(trellis_data[tile * n ..][0..n], .{ .n = n }, &codes);
-        for (0..32) |lane| {
-            const tau = 64 * (lane >> 4) + ((lane & 7) << 3) + ((lane >> 3) & 1);
-            for ([_]usize{ 0, 1, 8, 9, 4, 5, 12, 13 }, 0..) |offset, j| {
-                const weight = if (reader == .nax) 2 * tau + offset else lane * 8 + j;
-                const code = codes[weight];
-                const want = if (raw) code else if (cb == .pair1)
-                    exl3.decodePair(codes[weight | 1] & win.mask(), exl3.pair1Pair(.{ .n = n }).?)[weight & 1]
-                else if (dec.hashMask(.{ .n = n })) |hm|
-                    exl3.decodeHashMask(code & win.mask(), hm)
-                else
-                    exl3.decodeCodeword(code & win.mask(), cb);
-                try t.expectEqual(want, got[tile * 256 + lane * 8 + j]);
-            }
-        }
-    }
-}
 
 pub var prepared_mid_force: ?bool = null;
 

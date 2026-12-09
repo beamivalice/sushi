@@ -49,22 +49,6 @@ pub fn gemmRows(rows: u64, wide: bool) bool {
     return rows > @as(u64, @intCast(project_rows.rowsMax(launchOpts(wide).rows)));
 }
 
-/// The bytes of the k-split partials `[rows * nsplit, out]` (f32) that `matmul` of `rows` rows through an `in` -> `out` bank
-/// of trellis width `n` leaves between its launch and its finish, on the arm the machine picks: none where the GEMM runs, where the launch folds
-/// its finish, or off the 128 grid (no bank).
-pub fn rowsPartialBytes(rows: u64, in: u64, out: u64, n: u64) u64 {
-    if (rows == 0 or gemmRows(rows, false) or @rem(in, 128) != 0 or @rem(out, 128) != 0) return 0;
-    const g = project_rows.rowsGeometry(@intCast(in), @intCast(out), @intCast(rows), 1, @intCast(n), launchOpts(false).rows);
-    return if (project_rows.hasFinish(g)) rows * @as(u64, @intCast(g.nsplit)) * out * @sizeOf(f32) else 0;
-}
-
-/// The bytes of the k-split partials a gate and up pair of `rows` rows through two `in` -> `out` banks leaves in its one
-/// launch on a stream with a counter page (`matmulThruBf16Swiglu`): both banks' in one buffer, none where it does not serve.
-pub fn pairPartialBytes(rows: u64, in: u64, out: u64, n: u64) u64 {
-    if (rows > project_rows.COUNTED_ROWS_MAX or out / 128 > host_side.counter_words) return 0;
-    return 2 * rowsPartialBytes(rows, in, out, n);
-}
-
 /// `x` `[..., in]` through the bank, in x's dtype, each row rounding as it does alone; `wide` marks a spec verify.
 pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, wide: bool) !mlx.mlx_array {
     return matmulWith(s, x, w, suh, svh, dec, launchOpts(wide));

@@ -143,13 +143,6 @@ pub const fc_b_fold_out: u32 = spec.fc_bool_base + 14; // FC_B14 (index 62)
 
 pub const fc_b_is_pair1: u32 = spec.fc_bool_base + 15; // FC_B15 (index 63): Part B PAIR1 vs scalar selector
 
-/// Every PAIR1 rate (24..64 even = 21 values).
-pub const pair1_rates: [21]i32 = blk: {
-    var r: [21]i32 = undefined;
-    for (&r, 0..) |*v, i| v.* = @intCast(24 + 2 * i);
-    break :blk r;
-};
-
 /// Served & tested scalar rates for mixed-rate switches (`rg_simd`, Part A of `fz_*` / `rg_fold_*`) (30 values).
 pub const served_scalar_rates = [_]i32{
     16,  18,  20, 22,

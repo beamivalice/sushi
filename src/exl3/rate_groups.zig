@@ -412,10 +412,6 @@ pub fn tileMajorCopy(s: mlx.mlx_stream, src: *const Ragged) !Ragged {
     return out;
 }
 
-fn bit(n: u32) u128 {
-    return @as(u128, 1) << @intCast(n / 2);
-}
-
 fn freeHandle(a: *mlx.mlx_array) void {
     if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
     a.* = .{ .ctx = null };
@@ -2697,7 +2693,7 @@ pub fn moePrefillEarlyTo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged,
     return moePrefillFrom(s, x, .{ .filled = .{ .rb = rb, .early = early } }, slots, scores, topk, limit, out_dtype);
 }
 
-/// `moePrefillEarly` with the fill read group by group (`FillStages`), as `moePrefillSharedFusedStaged`.
+/// `moePrefillEarly` with the fill read group by group (`FillStages`).
 pub fn moePrefillStaged(s: mlx.mlx_stream, x: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, stages: FillStages) !mlx.mlx_array {
     return moePrefillFrom(s, x, .{ .staged = stages }, slots, scores, topk, limit, null);
 }
@@ -3022,13 +3018,8 @@ pub fn moePrefillSharedFusedEarlyTo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *co
     return moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = early } }, slots, scores, topk, limit, se, false, dt);
 }
 
-/// `moePrefillSharedFusedEarly` with the fill read group by group (`FillStages`) and each group's gate and up GEMMs
-/// handed over as it lands. The same kernels and the same bytes; null where the layer does not apply, with only the scales read.
-pub fn moePrefillSharedFusedStaged(s: mlx.mlx_stream, x: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, stages: FillStages) !?mlx.mlx_array {
-    return moePrefillSharedFusedFromWith(s, x, .{ .staged = stages }, slots, scores, topk, limit, se, false, .float32);
-}
-
-/// `moePrefillSharedFusedStaged` storing the final routed+shared sum directly as `out_dtype` (`.float32` or `.bfloat16`).
+/// `moePrefillSharedFusedEarlyTo` with the fill read group by group (`FillStages`), storing the final routed+shared
+/// sum directly as `out_dtype` (`.float32` or `.bfloat16`).
 pub fn moePrefillSharedFusedStagedTo(s: mlx.mlx_stream, x: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, stages: FillStages, out_dtype: mlx.mlx_dtype) !?mlx.mlx_array {
     const dt: mlx.mlx_dtype = if (out_dtype == .bfloat16) .bfloat16 else .float32;
     return moePrefillSharedFusedFromWith(s, x, .{ .staged = stages }, slots, scores, topk, limit, se, false, dt);
@@ -3148,15 +3139,7 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     mid = null;
     defer dp.deinit();
     const out = try prefillReduceTo(s, dp.bound(), sw.w.inverse, rb, slots, scores, sd, se, rows, topk, out_dtype);
-    prefill_folded += 1;
     return out;
-}
-
-var prefill_folded: usize = 0;
-
-/// Chunks the shared expert rode the routed prefill launches; a test seam.
-pub fn prefillFoldedCount() usize {
-    return prefill_folded;
 }
 
 pub fn prefillReduce(s: mlx.mlx_stream, down: [DIRECT_PLANES]mlx.mlx_array, inverse: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, sdown: mlx.mlx_array, se: SharedExpert, rows: c_int, topk: c_int) !mlx.mlx_array {

@@ -133,8 +133,8 @@ not refuse a pass that reads another. A refused pass never runs, so the buffers 
 (`refuseFillingReads` sets their last pass back by one): left waiting, a freed buffer could not leave the pool until a
 later pass ran, and a request whose first buffer needed that room was refused for good.
 
-The engine's wide chunk reads its experts group by group (`rate_groups.moePrefillSharedFusedStaged` and
-`moePrefillStaged`, beside the MLX arm's `...Early` functions, which are untouched; `StqStream.applyScored`):
+The engine's wide chunk reads its experts group by group (`rate_groups.moePrefillStaged`, beside the MLX arm's
+`...Early` functions, which are untouched; `StqStream.applyScored`):
 `Engine.stageScales` first, then `stageGroup(g)` just before the chain encodes group g's gate and up planes, which it
 hands to the GPU at once, so the GPU runs group g while the host reads group g+1; `stageEnd` publishes and leases. The
 route marks the ranges each stage writes (`Staged.marks`, one covering range per stage and slab, in `fill_marks`)

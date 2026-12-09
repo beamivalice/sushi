@@ -617,17 +617,10 @@ fn splitOf(m: usize, n: usize, k: usize, group: usize) usize {
     return @max(split, 1);
 }
 
-/// What one product of a single `n` x `k` weight over `m` rows makes and frees beside its output: split-K's partials
-/// `[split, m, n]` of x's dtype (`x_bytes` a value), or 0 where it takes no split. A bill of the product reads it.
-/// The split-K partials a product of `m` rows may ask on any GPU: as `partialsBytesHere` but for the vector kernels'
-/// limit, which only this device knows, so a bill made without the device never falls short.
+/// What one product of a single `n` x `k` weight over `m` rows may make and free beside its output on any GPU: split-K's
+/// partials `[split, m, n]` of x's dtype (`x_bytes` a value), or 0 where it takes no split. A bill of the product reads
+/// it; the vector kernels' limit only the device knows, so a bill made without the device never falls short.
 pub fn partialsBytesMost(m: usize, n: usize, k: usize, group: usize, x_bytes: usize) usize {
-    const split = splitOf(m, n, k, group);
-    return if (split > 1) split * m * n * x_bytes else 0;
-}
-
-pub fn partialsBytesHere(m: usize, n: usize, k: usize, group: usize, x_bytes: usize) Error!usize {
-    if (m < try vectorLimitHere(k, n)) return 0;
     const split = splitOf(m, n, k, group);
     return if (split > 1) split * m * n * x_bytes else 0;
 }

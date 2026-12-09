@@ -1738,8 +1738,6 @@ pub const trunk_rows: report.Bench = .{
     .run = runTrunkRows,
 };
 
-const TRUNK_ARM_FLOOR = 5;
-
 const Trunk = struct {
     sh: TrunkShape,
     copies: usize,
