@@ -146,7 +146,7 @@ pub const planDiskRestore = P.planDiskRestore;
 pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const model.ModelConfig, disk: *kv_disk_cache.DiskTier) !void {
     disk.points_hold_state = true;
     const c = config.hy4flash orelse return;
-    try setRowSpan(allocator, &c, disk, row_span, @import("../bills_policy.zig").defaultKvBits(config));
+    try setRowSpan(allocator, &c, disk, row_span, @import("../billing/policy.zig").defaultKvBits(config));
 }
 
 /// The tier's split of Hy4's points (`kv_disk_cache.GrownSpec`) on a grid of `span` tokens; its row bytes are the
@@ -346,5 +346,13 @@ test "R3S-09: hy4_prefix.pack frees layers and point arrays when m.placeholder i
     points[0][0] = try mlx.newData(&z, &.{1}, .uint8);
 
     try std.testing.expectError(error.Hy4CheckpointPlaceholder, pack(a, &dummy_model, points, 4));
+    try std.testing.expect(points[0][0] == null);
+
+    var ph_data = [_]u8{0};
+    const ph = try mlx.newData(&ph_data, &.{1}, .uint8);
+    defer _ = mlx.mlx_array_free(ph);
+    dummy_model.placeholder = ph;
+    points[0][0] = try mlx.newData(&z, &.{1}, .uint8);
+    try std.testing.expectError(error.Hy4CheckpointMismatch, pack(a, &dummy_model, points[0..1], 4));
     try std.testing.expect(points[0][0] == null);
 }

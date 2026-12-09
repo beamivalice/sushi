@@ -237,7 +237,7 @@ fn trunkRates(m: *const @import("hy4_model.zig").Model, out: *[2 * config_file.m
 
 pub fn warmup(xfm: Model) !void {
     const joined = @import("hy4_plan.zig").joinedRows(&xfm.config);
-    const kv = @import("../bills_policy.zig").configuredKvQuantFor(&xfm.config);
+    const kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
     var rates_buf: [2 * config_file.max_layers]u64 = undefined;
     const rates = if (xfm.arch_state.hy4flash.model) |m| trunkRates(m, &rates_buf) else &.{};
     const marker: ?[16]u8 = if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope| archWarmMarker(scope, &xfm.config, joined, kv, rates) else null;
@@ -263,8 +263,8 @@ pub fn warmup(xfm: Model) !void {
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
     const m = xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
     if (m.plans != null or m.recorded != null) return;
-    const bills_policy = @import("../bills_policy.zig");
-    const bills_ledger = @import("../bills_ledger.zig");
+    const bills_policy = @import("../billing/policy.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
     const hy4_plan = @import("hy4_plan.zig");
     const dfly: ?*const @import("hy4_dfly.zig").Drafter = if (xfm.arch_state.hy4flash.drafter) |*d| d else null;
     const v = m.config.vision;

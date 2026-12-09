@@ -72,6 +72,23 @@ pub fn checkCommonRefusal(spec: LoopSpec, check_exit_cos: bool) SpecDecision {
 
 // ── Directory Resolution & File I/O ──────────────────────────────────────
 
+/// Validates that `sub_path` is a clean relative sub-path inside a directory:
+/// non-empty, no absolute prefix, no backslash or NUL byte, and no `.`, `..`,
+/// or empty (`//` / trailing `/`) segments. Prevents path traversal when
+/// opening filenames parsed from untrusted index or manifest files.
+pub fn isSafeSubPath(sub_path: []const u8) bool {
+    if (sub_path.len == 0) return false;
+    if (sub_path[0] == '/' or sub_path[0] == '\\') return false;
+    for (sub_path) |ch| {
+        if (ch == '\\' or ch == 0) return false;
+    }
+    var it = std.mem.splitScalar(u8, sub_path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
 /// Reads `filename` inside `dir_path` up to `max_bytes`.
 pub fn readDirFile(
     gpa: std.mem.Allocator,
@@ -80,8 +97,11 @@ pub fn readDirFile(
     filename: []const u8,
     max_bytes: usize,
 ) error{ Missing, OutOfMemory }![]u8 {
+    if (!isSafeSubPath(filename)) return error.Missing;
     var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.Missing;
     defer d.close(io);
+    const st = d.statFile(io, filename, .{}) catch return error.Missing;
+    if (st.kind != .file) return error.Missing;
     return d.readFileAlloc(io, filename, gpa, .limited(max_bytes)) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.Missing,
@@ -293,6 +313,7 @@ pub fn readSafetensorsHeaderFile(
     sub_path: []const u8,
     max_hdr_bytes: u64,
 ) error{ Missing, Malformed, OutOfMemory }!SafetensorsHeader {
+    if (!isSafeSubPath(sub_path)) return error.Missing;
     const f = dir.openFile(io, sub_path, .{}) catch return error.Missing;
     defer f.close(io);
     const st = f.stat(io) catch return error.Missing;
@@ -383,9 +404,11 @@ pub fn readF32Tensor2D(
 ) error{ Shape, NonFinite, OutOfMemory }![]f32 {
     if (!std.mem.eql(u8, hdr.dtype, "F32")) return error.Shape;
     if (hdr.ndim != 2 or hdr.shape[0] != exp0 or hdr.shape[1] != exp1) return error.Shape;
+    if (hdr.start > hdr.end or hdr.end > data.len) return error.Shape;
     const n = std.math.mul(usize, exp0, exp1) catch return error.Shape;
+    const want_bytes = std.math.mul(usize, n, @sizeOf(f32)) catch return error.Shape;
     const bytes = data[hdr.start..hdr.end];
-    if (bytes.len != n * @sizeOf(f32)) return error.Shape;
+    if (bytes.len != want_bytes) return error.Shape;
     const out = try gpa.alloc(f32, n);
     errdefer gpa.free(out);
     for (out, 0..) |*dst, i| {
@@ -408,9 +431,11 @@ pub fn readWordTensor2D(
 ) error{ Shape, NonFinite, OutOfMemory }![]u16 {
     if (!std.mem.eql(u8, hdr.dtype, dtype_tag)) return error.Shape;
     if (hdr.ndim != 2 or hdr.shape[0] != exp0 or hdr.shape[1] != exp1) return error.Shape;
+    if (hdr.start > hdr.end or hdr.end > data.len) return error.Shape;
     const n = std.math.mul(usize, exp0, exp1) catch return error.Shape;
+    const want_bytes = std.math.mul(usize, n, @sizeOf(u16)) catch return error.Shape;
     const bytes = data[hdr.start..hdr.end];
-    if (bytes.len != n * @sizeOf(u16)) return error.Shape;
+    if (bytes.len != want_bytes) return error.Shape;
     const out = try gpa.alloc(u16, n);
     errdefer gpa.free(out);
     for (out, 0..) |*dst, i| {
@@ -496,10 +521,11 @@ pub fn hashSafetensorsShardHeaders(
     }.lt);
     var len_buf: [8]u8 = undefined;
     for (shards) |fname| {
+        if (!isSafeSubPath(fname)) return error.Missing;
         const f = dir.openFile(io, fname, .{}) catch return error.Missing;
         defer f.close(io);
         const st = f.stat(io) catch return error.Missing;
-        if (st.size < 8) return error.Missing;
+        if (st.kind != .file or st.size < 8) return error.Missing;
         var hlen_b: [8]u8 = undefined;
         if ((f.readPositionalAll(io, &hlen_b, 0) catch return error.Missing) != 8) return error.Missing;
         const hlen = std.mem.readInt(u64, &hlen_b, .little);
@@ -606,4 +632,52 @@ test "loop_bundle: resolveDirForSpec skips disk when unrequested and resolves ba
     const got = (try resolveDirForSpec(error{ LoopMissing, OutOfMemory }, a, io, dir_path, .{ .enabled = true }, "loop.json", noopValidate)).?;
     defer a.free(got);
     try testing.expect(std.mem.endsWith(u8, got, "/loop"));
+}
+
+test "loop_bundle: rejects path traversal, non-regular files, and out-of-bounds tensor headers" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    try testing.expect(isSafeSubPath("loop.json"));
+    try testing.expect(isSafeSubPath("core/adapter.safetensors"));
+    for ([_][]const u8{ "", "/", "/etc/passwd", "../secret", "a/../b", "./a", "a//b", "a/", "a\\b", "a\x00b" }) |bad| {
+        try testing.expect(!isSafeSubPath(bad));
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.json", .data = "{}" });
+    var sub_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var sub_dir = try tmp.dir.openDir(io, "sub", .{});
+    defer sub_dir.close(io);
+    const sub_path = sub_buf[0..try sub_dir.realPath(io, &sub_buf)];
+
+    try testing.expectError(error.Missing, readDirFile(a, io, sub_path, "../outside.json", 4096));
+    try testing.expectError(error.Missing, readSafetensorsHeaderFile(a, io, sub_dir, "../outside.json", 4096));
+
+    // Directory entry named like a shard is rejected as non-regular file in hashSafetensorsShardHeaders.
+    try tmp.dir.createDirPath(io, "sub/dir_shard");
+    const bad_shard = try a.dupe(u8, "../outside.json");
+    defer a.free(bad_shard);
+    const dir_shard = try a.dupe(u8, "dir_shard");
+    defer a.free(dir_shard);
+    var bad_shards = [_][]u8{bad_shard};
+    var dir_shards = [_][]u8{dir_shard};
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    try testing.expectError(error.Missing, hashSafetensorsShardHeaders(a, io, sub_dir, &bad_shards, 4096, &h));
+    try testing.expectError(error.Missing, hashSafetensorsShardHeaders(a, io, sub_dir, &dir_shards, 4096, &h));
+
+    // Out-of-bounds TensorHeader slices fail cleanly with error.Shape instead of panicking.
+    const oob_f32: TensorHeader = .{ .dtype = "F32", .shape = .{ 2, 2, 0, 0 }, .ndim = 2, .start = 0, .end = 16 };
+    try testing.expectError(error.Shape, readF32Tensor2D(a, oob_f32, &.{ 0, 1, 2, 3 }, 2, 2));
+    const rev_f32: TensorHeader = .{ .dtype = "F32", .shape = .{ 1, 1, 0, 0 }, .ndim = 2, .start = 8, .end = 4 };
+    try testing.expectError(error.Shape, readF32Tensor2D(a, rev_f32, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, 1, 1));
+    const oob_u16: TensorHeader = .{ .dtype = "BF16", .shape = .{ 2, 2, 0, 0 }, .ndim = 2, .start = 0, .end = 8 };
+    const alwaysFinite = struct {
+        fn f(_: u16) bool {
+            return true;
+        }
+    }.f;
+    try testing.expectError(error.Shape, readWordTensor2D(a, oob_u16, &.{ 0, 1 }, "BF16", alwaysFinite, 2, 2));
 }
