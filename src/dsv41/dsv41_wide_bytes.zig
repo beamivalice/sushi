@@ -270,7 +270,7 @@ pub fn joinedProjectionBytes(c: *const Config, rows: u64) u64 {
 /// Whether `hcPreNax` / `hcPreExNax` serve wide forwards on this GPU (freeing `z`, `fns`, `col`, `rss` in a child
 /// scope before attention/MoE run).
 fn hcPreNaxActive(c: *const Config) bool {
-    return armsOf(c).grouped_heads and c.hc_mult == 4 and c.dim > 0 and c.dim <= 8192 and c.dim % 8 == 0 and (4 * c.dim) % 64 == 0 and sushi_exl3.device.current().has(.matrix_g17);
+    return armsOf(c).grouped_heads and c.hc_mult == 4 and c.dim > 0 and c.dim <= 8192 and c.dim % 32 == 0 and (4 * c.dim) % 64 == 0 and sushi_exl3.device.current().has(.matrix_g17);
 }
 
 /// Whether `gateLogitsNax` serves wide router logits directly from BF16 without casting `[L, D]` / `[E, D]` to f32.

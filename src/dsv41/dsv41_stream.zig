@@ -2339,7 +2339,7 @@ test "dsv41 prefetch: fractional per-layer share still schedules jobs across tar
     // and use lead=2 so `settleRecordAt`'s in-flight slab guard (`pred_visit > latest_visit`) allows dispatch.
     frac.m.route_spec_rebuilds = std.math.maxInt(u32);
     const pf = frac.engine.prefetcher.?;
-    const target_layers = frac.engine.prefetchTargets(1);
+    const target_layers = frac.engine.prefetchTargets(2);
     try testing.expect(target_layers >= 2);
     // Grant just enough for one expert across all target layers, so each layer's share is < min_bytes.
     const grant: f64 = @floatFromInt(pf.min_bytes);

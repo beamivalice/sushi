@@ -666,6 +666,9 @@ pub const GroupCost = struct {
     fill_recent: [outlier_window]f64 = @splat(0),
     fill_recent_len: u8 = 0,
     fill_recent_idx: u8 = 0,
+    sparse_recent: [outlier_window]f64 = @splat(0),
+    sparse_recent_len: u8 = 0,
+    sparse_recent_idx: u8 = 0,
     fill_row_ms: f64 = 0,
     fill_samples: u32 = 0,
 
@@ -807,6 +810,8 @@ pub const GroupCost = struct {
     pub fn observePlainWithFillOptDrift(self: *GroupCost, n: usize, ms: f64, fill_ms: ?f64, apply_drift: bool) void {
         if (!std.math.isFinite(ms) or ms <= 0 or n == 0 or n > max_rows) return;
         self.plain_ms[n] = if (self.plain_ms[n] > 0) 0.8 * self.plain_ms[n] + 0.2 * ms else ms;
+        self.sparse_recent_len = 0;
+        self.sparse_recent_idx = 0;
         if (self.robustOutlierOn()) {
             if (fill_ms) |f_ms| if (std.math.isFinite(f_ms) and f_ms >= 0.0) {
                 self.plain_fill_ms[n] = if (self.plainFillSeen(n)) 0.8 * self.plain_fill_ms[n] + 0.2 * f_ms else f_ms;
@@ -869,20 +874,25 @@ pub const GroupCost = struct {
         const extra: f64 = @floatFromInt(extra_rows);
         if (sparse) {
             // Sparse verify rounds (`extra_rows < minDenseExtraRows(n)`) must never inflate `row_ms`
-            // via `1 / extra` jitter amplification, but when `row_ms` is inflated above the measured
-            // narrow slope on at least 2 extra rows, allow downward-only recovery so the allocator
-            // does not deadlock in a sparse width (e.g. `[2, 2, 1, 1]` at c=4) while plain drift is off.
-            if (extra_rows < 2 or (self.cliff_rows > 0 and n <= self.cliff_rows and total_rows > self.cliff_rows)) return;
+            // via `1 / extra` jitter amplification. When `row_ms` is inflated above `prior_row_ms`,
+            // feed all non-cliff `extra_rows >= 2` sparse samples (both above and below `row_ms`) into
+            // a rolling median window and recover downward toward `max(med, prior_row_ms)` only once
+            // `>= 3` samples establish a median clearly below `row_ms` (`med < 0.75 * row_ms`), with
+            // a capped step (`<= 0.2`) and without incrementing `row_samples`.
+            if (extra_rows < 2 or self.row_ms <= self.prior_row_ms or (self.cliff_rows > 0 and n <= self.cliff_rows and total_rows > self.cliff_rows)) return;
             const raw_sample = std.math.clamp((verify_only_ms - base_n) / extra, 0.05, 80.0);
-            if (raw_sample >= self.row_ms) return;
-            self.row_samples +|= 1;
-            const alpha = self.stepAlpha(self.row_samples);
-            self.row_ms = (1.0 - alpha) * self.row_ms + alpha * raw_sample;
+            const med = pushWindowMedian(&self.sparse_recent, &self.sparse_recent_len, &self.sparse_recent_idx, raw_sample);
+            if (self.sparse_recent_len < 3 or med >= self.row_ms * 0.75) return;
+            const target = @max(med, self.prior_row_ms);
+            const alpha = @min(self.stepAlpha(self.row_samples +| 1), 0.2);
+            self.row_ms = (1.0 - alpha) * self.row_ms + alpha * target;
             if (self.cliff_rows > 0 and self.wide_slope_samples == 0) {
                 self.wide_row_ms = self.row_ms;
             }
             return;
         }
+        self.sparse_recent_len = 0;
+        self.sparse_recent_idx = 0;
         const adj_verify_ms = self.stripExcessFill(n, verify_only_ms, total_rows, fill_ms);
 
         if (self.cliff_rows > 0 and n <= self.cliff_rows and total_rows > self.cliff_rows) {
@@ -890,6 +900,8 @@ pub const GroupCost = struct {
             const raw_avg_slope = std.math.clamp(raw_excess / extra, 0.05, 80.0);
             var excess = raw_excess;
             var avg_slope = raw_avg_slope;
+            self.sparse_recent_len = 0;
+            self.sparse_recent_idx = 0;
             if (self.robustOutlierOn()) {
                 // Track cliff-adjusted marginal slope so varying wide batch widths (`extra`) on a real
                 // hardware kernel cliff do not get falsely clipped as outliers or truncate `cliff_ms`.
@@ -3980,4 +3992,89 @@ test "group_spec_policy: warm-cache zero plain_fill_ms is tracked for round-1 ex
     //    rather than overwriting plain_fill_ms[3] at 100%.
     warm.observePlainWithFill(3, 70.0, 10.0);
     try t.expectApproxEqAbs(@as(f64, 2.0), warm.plain_fill_ms[3], 1e-9);
+}
+
+test "group_spec_policy: sparse downward recovery breaks inflated deadlock without jitter ratchet or fast-policy collapse" {
+    const t = std.testing;
+    const bounded_policy: CostPolicy = .{
+        .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+        .streamed = .{
+            .base_ms = 35.0,
+            .row_ms = 5.0,
+            .draft_ms = 5.0,
+            .cliff_rows = 16,
+            .plain_row_drift = 0.08,
+            .outlier_cap_mult = 2.0,
+        },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+
+    // (a) Inflated `row_ms` deadlock recovery at c=4 `[2,2,1,1]` (`extra_rows = 2 < minDenseExtraRows(4) = 3`):
+    //     sustained fast sparse verify rounds pull `row_ms` down toward `prior_row_ms = 5.0` without touching `row_samples`.
+    {
+        var cost = GroupCost.forLoad(bounded_policy, false);
+        cost.observePlain(4, 55.0);
+        cost.row_ms = 14.0;
+        cost.wide_row_ms = 14.0;
+        // First two sparse ticks only populate the rolling window (no premature drop).
+        for (0..2) |_| cost.observeVerify(4, 6, 55.0 + 2.0 * 4.0, 0.5, 5.0);
+        try t.expectApproxEqAbs(@as(f64, 14.0), cost.row_ms, 1e-9);
+        try t.expectEqual(@as(u32, 0), cost.row_samples);
+        // Sustained fast sparse ticks recover smoothly down toward `prior_row_ms = 5.0` (never below it).
+        for (0..20) |_| cost.observeVerify(4, 6, 55.0 + 2.0 * 4.0, 0.5, 5.0);
+        try t.expect(cost.row_ms < 7.0);
+        try t.expect(cost.row_ms >= cost.prior_row_ms - 1e-9);
+        try t.expectEqual(@as(u32, 0), cost.row_samples);
+        try t.expect(!cost.verifyReady());
+    }
+
+    // (b) Zero-mean jitter on steady sparse c=4 (`extra=2`) and c=8 (`extra=4 < minDenseExtraRows(8)=6`)
+    //     must NOT ratchet `row_ms` down when true slope equals current `row_ms`.
+    for ([_]struct { n: usize, total: usize }{
+        .{ .n = 4, .total = 6 },
+        .{ .n = 8, .total = 12 },
+    }) |case| {
+        var cost = GroupCost.forLoad(bounded_policy, false);
+        cost.observePlain(case.n, 60.0);
+        cost.row_ms = 8.0; // above prior_row_ms=5.0 so recovery window is active
+        cost.wide_row_ms = 8.0;
+        const extra: f64 = @floatFromInt(case.total - case.n);
+        const jitter = [_]f64{ -3.0, 3.0, -2.5, 2.5, -1.5, 1.5 };
+        for (0..60) |step| {
+            const v_ms = 60.0 + extra * 8.0 + jitter[step % jitter.len];
+            cost.observeVerify(case.n, case.total, v_ms, 0.5, 5.0);
+        }
+        try t.expectApproxEqAbs(@as(f64, 8.0), cost.row_ms, 1e-9);
+        try t.expectEqual(@as(u32, 0), cost.row_samples);
+    }
+
+    // (c) Single fast sparse tick at `row_samples == 0` on default `.fast` policy (`stepAlpha(1) == 1.0`)
+    //     must NOT collapse `row_ms` to 0.05 or flip `verifyReady()`.
+    {
+        const fast_policy: CostPolicy = .{
+            .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+            .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = 16, .outlier_cap_mult = 2.0 },
+            .require_measured_plain = true,
+            .guard_sparse_verify = true,
+            .row_alpha = CostPolicy.default.row_alpha, // .fast
+        };
+        var cost = GroupCost.forLoad(fast_policy, false);
+        cost.observePlain(4, 55.0);
+        cost.row_ms = 12.0;
+        cost.wide_row_ms = 12.0;
+        // Single fast sparse tick (`verify_only_ms <= base_n` -> raw_sample clamps to 0.05).
+        cost.observeVerify(4, 6, 54.0, 0.5, 5.0);
+        try t.expectApproxEqAbs(@as(f64, 12.0), cost.row_ms, 1e-9);
+        try t.expectEqual(@as(u32, 0), cost.row_samples);
+        try t.expect(!cost.verifyReady());
+        // Even 3 consecutive fast sparse ticks step by at most 0.2 toward `prior_row_ms = 5.0` (never 0.05) and keep `verifyReady() == false`.
+        cost.observeVerify(4, 6, 54.0, 0.5, 5.0);
+        cost.observeVerify(4, 6, 54.0, 0.5, 5.0);
+        try t.expectApproxEqAbs(@as(f64, 12.0 * 0.8 + 5.0 * 0.2), cost.row_ms, 1e-9);
+        try t.expectEqual(@as(u32, 0), cost.row_samples);
+        try t.expect(!cost.verifyReady());
+    }
 }

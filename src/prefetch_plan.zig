@@ -73,7 +73,7 @@ pub const PrefetchCredit = struct {
     pub fn take(self: *PrefetchCredit, bytes: u64) bool {
         const b: f64 = @floatFromInt(bytes);
         const need = b * (1.0 - 1e-9);
-        if (self.credit - self.reserved < need or self.slice - self.reserved < need) return false;
+        if (!(self.credit - self.reserved >= need) or !(self.slice - self.reserved >= need)) return false;
         self.credit = @max(0, self.credit - b);
         self.slice = @max(0, self.slice - b);
         return true;

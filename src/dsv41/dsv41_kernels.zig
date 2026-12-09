@@ -6509,7 +6509,7 @@ pub fn hcPreExNax(sc: *Scope, x: A, y_in: A, spost: A, scomb: A, cpre: A, norm_w
         .{ .shape = &.{ci(L)}, .dt = .float32 },
         .{ .shape = &.{ ci(L), 4, ci(D) }, .dt = .bfloat16 },
     }, .{ ((L + 15) / 16) * 256, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &mco);
-    const x1 = try sc.keep(sub.out(mco[3]));
+    const x1 = try sc.share(mco[3]);
     const rso = try hcRmsSplit(sc, mco[0], mco[1], mco[2], norm_w, eps, L, D, iters);
     return .{ .h = rso[3], .x1 = x1, .sp = .{ .pre = rso[0], .post = rso[1], .comb = rso[2] } };
 }
