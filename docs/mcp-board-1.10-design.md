@@ -48,7 +48,7 @@ Landed first on `feat/msgboard` so every 1.10.0 feature drops into clean, indepe
 
 - **Configuration Surface:**
   - CLI flag: `--fast-model <model-id>` (optional; unset = default to active/primary loaded model).
-  - **Settings UI placement:** Normal Settings tab keeps ONLY a single **Enable / Disable MCP Board** switch. All agentic/board settings (**Fast Model**, **Default Auto-Compact %**, **Default Max Turns**, **Default Access Mode**, workspace root readout) live inside a **`⚙ Board Settings`** drawer inside the Board tab!
+  - **Settings UI placement:** Normal Settings tab keeps ONLY a single **Enable / Disable MCP Board** switch. All agentic/board settings (**Fast Model**, **Default Auto-Compact %**, **Default Max Turns**, **Default Access Mode**, workspace root readout) live inside an **inline collapsible `⚙ Board Settings` pane** inside the Board tab (no modal pop-ups)!
   - Persisted in `model-settings.json` (`server.board.{enabled, fast_model, default_compact_pct, default_max_turns, default_access}`) + exposed in `GET /props` and `GET /api/board/workers` as:
     ```json
     "fast_model": {
@@ -153,13 +153,13 @@ Landed first on `feat/msgboard` so every 1.10.0 feature drops into clean, indepe
 | `GET /api/board/workers` *(extended)* | Add `model`, `access_mode`, `cwd_rel`, `max_context_tokens`, `ctx_pct`, `compactions`, `compacting`, `last_compact_model`, `stall_sec` per worker + top-level `fast_model` object | Backwards-compatible additive JSON fields |
 
 #### Board UI (`src/webui/js/board*.js`) Additions
-1. **Board Header Bar:**
-   - **`+ Create`** button (opens Create Worker modal; disabled with tooltip if 0 models loaded).
-   - **Fast Model** status chip (clicks open **`⚙ Board Settings`**; shows active compaction model + headroom fallback badge).
-   - **`⚙ Board Settings`** button (drawer housing Fast Model selector, default Auto-Compact %, default Max Turns, default Access Mode, and `--mcp-root` readout — keeping the normal Settings tab strictly to a single Enable/Disable switch).
-   - **`Abort All`** red button (with confirm dialog when active workers > 0).
+1. **Board Header Bar (Zero Modal Pop-ups — Mutually Exclusive Inline Collapsible Panes):**
+   - **`+ Create`** toggle button (expands inline **Create Worker** pane right below the header; disabled with tooltip if 0 models loaded).
+   - **Fast Model** status chip (clicks toggle inline **`⚙ Board Settings`** pane; shows active compaction model + headroom fallback badge).
+   - **`⚙ Board Settings`** toggle button (expands inline settings pane housing Fast Model selector, default Auto-Compact %, default Max Turns, default Access Mode, and `--mcp-root` readout — keeping the normal Settings tab strictly to a single Enable/Disable switch).
+   - **`Abort All`** red button (when active workers > 0).
    - Workers subheader shows a subtle **`Clear Ended (N)`** button (only when finished/aborted agents > 0) to bulk-remove ended rows from the pane.
-2. **`Create Worker` Modal:**
+2. **Inline Collapsible `Create Worker` Pane (No Pop-up):**
    - **Model `<select>`:** Populated from `GET /v1/models` filtered to `loaded === true` (shows model ID + context window, e.g., `DeepSeek-V4.1-Flash-STQ-2.7bpw (128k)`).
    - **Access Toggle:** Segmented **Read-only** (`read_file, grep, board`) vs **Full-access** (`+ edit_file, bash`).
    - **Role Presets (3 chips):** *Coder (RW)*, *Reviewer (RO)*, *Researcher (RO)* — sets Access + concise system prompt addendum.
@@ -192,7 +192,7 @@ Collapses Sushi's current **10 separate board/worker MCP tools** (`board_post`, 
 | **M0** | **Refactor Foundation:** `src/workspace_fs.zig` + split `native_worker.zig` (`worker_types`, `sse_client`, `worker_tools`, `native_worker_test`) + `http_head` reuse in `mcp/http_server.zig` + modularize `board.js` | Net `-1,500` LOC | `lint`, `test-host`, `mcp` tests, WebUI Node tests, Neon-XHigh DeepReview |
 | **M1** | **Fast Model + 90% Auto-Compaction:** `--fast-model` / `server.fast_model` + `model_registry.resolveFastModel()` (non-evicting headroom check) + `src/mcp/compactor.zig` + `POST /api/board/workers/compact` + MCP `agent_compact` | ~900 LOC | Host mock-server compaction + anti-thrash + fallback + headroom tests, Neon-XHigh DeepReview |
 | **M2** | **260-Word Namer + Spawn/Pause/Abort-All/Prune APIs:** `src/mcp/namer.zig` + `POST /api/board/workers/{spawn,pause,abort-all,prune}` + server-side `read_only` enforcement + enriched `/api/board/workers` JSON | ~850 LOC | Host security (RO cannot invoke `edit_file`/`bash`, path traversal, CSRF/admin), namer uniqueness tests, Neon-XHigh DeepReview |
-| **M3** | **WebUI Board `Create` Modal + Enriched Table View:** `board_create.js` + `board_workers.js` (Model/Mode/Ctx%/Compact/Pause/Abort-All/Prune + Fast Model header chip) | ~750 LOC JS/CSS | WebUI Node tests + Playwright dark/light/compact/table visual verification, Neon-XHigh DeepReview |
+| **M3** | **WebUI Board Inline Collapsible `Create` & `Settings` Panes + Enriched Table View:** `board_create.js` + `board_workers.js` (Model/Mode/Ctx%/Compact/Pause/Abort/Delete/Clear-Ended + inline Board Settings pane) | ~750 LOC JS/CSS | WebUI Node tests + Playwright dark/light/compact/table visual verification, Neon-XHigh DeepReview |
 
 ---
 
