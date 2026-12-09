@@ -3,7 +3,9 @@ const testing = std.testing;
 
 pub const MAX_WIDTH: u32 = 16;
 pub const MAX_GROUP_ROWS: u32 = 16;
-const N_BUCKETS = 9;
+/// KV buckets on `round_cost`'s grid (`round_cost.N_BUCKETS`): the full-attention layout
+/// goes on to 512k and 768k, so buckets 9 and 10 are legal shapes, not out-of-range ones.
+const N_BUCKETS = 11;
 pub const MIN_SAMPLES: u32 = 3;
 pub const BETA: f32 = 0.10;
 pub const RESEED_GAP: u32 = 64;
@@ -316,4 +318,20 @@ test "plain baseline cells are protected from LRU eviction by speculative shapes
         _ = table.observeShape(extra_plain, 20, &.{1}, .round);
     }
     try testing.expect(table.shapeCell(newest) != null);
+}
+
+test "full-attention KV buckets 9 and 10 are valid shapes and fold without OOB" {
+    var table: Table = .{};
+    var shape = GroupShape{ .n = 2, .kv_format = 8, .head_format = 8 };
+    shape.rows[0] = GroupShape.row(2, 2, 2, 9, 10, 10, 1);
+    shape.rows[1] = GroupShape.row(0, 0, 0, 10, 0, 0, 0);
+    try testing.expect(shape.valid());
+    try testing.expectEqual(Verdict.reseeded, table.observeShape(shape, 42, &.{ 2, 1 }, .round));
+    try testing.expectEqual(@as(f32, 42), table.shapeCell(shape).?.cell.ms);
+
+    // One past the grid's last bucket is still rejected.
+    var past = shape;
+    past.rows[0] = GroupShape.row(2, 2, 2, 11, 10, 10, 1);
+    try testing.expect(!past.valid());
+    try testing.expectEqual(Verdict.out_of_range, table.observeShape(past, 42, &.{ 2, 1 }, .round));
 }

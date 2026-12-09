@@ -1121,6 +1121,12 @@ pub fn SlotFor(comptime Deps: type) type {
             self.pushTokenWithLogprob(t, null);
         }
 
+        /// The placeholder that occupies an `out_logprobs` slot for a token pushed without
+        /// logprobs, keeping `out_logprobs` index-aligned with `out_buf`.
+        fn emptyLogprob() Deps.TokenLogprob {
+            return .{ .token_id = std.math.maxInt(u32), .logprob = 0.0, .top = &.{} };
+        }
+
         pub fn pushTokenWithLogprob(self: *Self, t: u32, lp_opt: ?Deps.TokenLogprob) void {
             if (self.takeHandoverEcho(t)) {
                 if (lp_opt) |lp| lp.deinit(self.allocator);
@@ -1135,9 +1141,12 @@ pub fn SlotFor(comptime Deps: type) type {
                 self.out_event.set(self.io);
                 return;
             };
-            if (lp_opt) |lp| {
-                self.out_logprobs.append(self.allocator, lp) catch {
-                    lp.deinit(self.allocator);
+            // `takeLogprob` indexes `out_logprobs` by the delivered-token index, so every
+            // pushed token must occupy a slot here whenever the slot collects logprobs —
+            // including unlogged tokens (forced, MTP handover, constrained decode).
+            if (lp_opt != null or self.top_logprobs != null) {
+                self.out_logprobs.append(self.allocator, lp_opt orelse emptyLogprob()) catch {
+                    if (lp_opt) |lp| lp.deinit(self.allocator);
                     self.latchErrorLocked("OutOfMemory");
                     self.out_cond.broadcast(self.io);
                     self.out_event.set(self.io);
@@ -1203,7 +1212,7 @@ pub fn SlotFor(comptime Deps: type) type {
             if (src.top.len == 0 and src.token_id == std.math.maxInt(u32)) return null;
             const dup = try dst_alloc.dupe(Deps.LogprobEntry, src.top);
             src.deinit(self.allocator);
-            self.out_logprobs.items[idx] = .{ .token_id = std.math.maxInt(u32), .logprob = 0.0, .top = &.{} };
+            self.out_logprobs.items[idx] = emptyLogprob();
             return .{ .token_id = src.token_id, .logprob = src.logprob, .top = dup };
         }
 
@@ -1775,6 +1784,34 @@ test "slot: firstMediaPlaceholder's 8-lane scan matches the scalar over edge len
     const boundary = [_]u32{ 0, 0, 0, 0, 0, 0, 0, 22, 0, 0, 0, 0, 0, 0, 0, 0, 44 };
     try t.expectEqual(@as(?usize, 7), firstMediaPlaceholder(true, &boundary, 22, 44));
     try t.expectEqual(@as(?usize, 16), firstMediaPlaceholder(true, &boundary, 0, 44));
+}
+
+test "slot: out_logprobs stays index-aligned with out_buf across unlogged tokens" {
+    var model = HostModel{};
+    var s = HostSlot.initForTest(testing.io, testing.allocator, &model);
+    defer s.out_buf.deinit(testing.allocator);
+    defer s.out_logprobs.deinit(testing.allocator);
+    s.top_logprobs = 5;
+
+    // An unlogged token (forced token, MTP handover, constrained decode) must still occupy
+    // an `out_logprobs` slot, or every later `takeLogprob` shifts by one.
+    s.pushToken(100);
+    s.pushTokenWithLogprob(200, .{ .token_id = 200, .logprob = -0.5, .top = &.{} });
+    try testing.expectEqual(@as(usize, 2), s.out_logprobs.items.len);
+    try testing.expectEqual(@as(usize, 2), s.out_buf.items.len);
+    try testing.expect((try s.takeLogprob(0, testing.allocator)) == null);
+    const lp = (try s.takeLogprob(1, testing.allocator)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 200), lp.token_id);
+    try testing.expectApproxEqAbs(@as(f32, -0.5), lp.logprob, 1e-6);
+    lp.deinit(testing.allocator);
+    // A second take of the same index is empty, and a slot without logprobs never grows.
+    try testing.expect((try s.takeLogprob(1, testing.allocator)) == null);
+
+    var plain = HostSlot.initForTest(testing.io, testing.allocator, &model);
+    defer plain.out_buf.deinit(testing.allocator);
+    defer plain.out_logprobs.deinit(testing.allocator);
+    plain.pushToken(7);
+    try testing.expectEqual(@as(usize, 0), plain.out_logprobs.items.len);
 }
 
 test "slot: CancelReason precedence, output channel draining, and finish/error latches" {
