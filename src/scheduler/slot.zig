@@ -474,8 +474,21 @@ pub fn SlotFor(comptime Deps: type) type {
         const Self = @This();
         pub const ExecPhase = ExecPhaseType;
 
-        // ── Core handles & identity ──
-        allocator: std.mem.Allocator,
+        // ── Hot cross-thread synchronization & progress fields (each on its own cache line) ──
+        // Declared ahead of the aligned `allocator` sentinel so Zig's descending-alignment layout
+        // keeps unaligned slot fields off these lines.
+        out_mu: std.Io.Mutex align(std.atomic.cache_line),
+        cancelled: std.atomic.Value(bool) align(std.atomic.cache_line),
+        /// Inference passes holding this slot (taken under `queue_mu`); `complete()` waits until 0.
+        in_pass: std.atomic.Value(u32) align(std.atomic.cache_line) = std.atomic.Value(u32).init(0),
+        /// Written via `@atomicStore` on inference thread so `queueWaitLocked` may `@atomicLoad`.
+        completion_tokens: u32 align(std.atomic.cache_line),
+        /// Wall-clock ns spent in decode ticks; written via `@atomicStore` on inference thread.
+        decode_ns: u64 align(std.atomic.cache_line),
+        prefill_progress: PrefillProgress align(std.atomic.cache_line) = .{},
+
+        // ── Core handles & identity (trailing aligned sentinel for remaining slot state) ──
+        allocator: std.mem.Allocator align(std.atomic.cache_line),
         io: std.Io,
         model: *Deps.LoadedModel,
         /// Monotonic submit sequence stamped under `queue_mu`; immutable after assignment.
@@ -542,7 +555,6 @@ pub fn SlotFor(comptime Deps: type) type {
 
         // ── State + output channel ──
         state: sched_policy.SlotState,
-        out_mu: std.Io.Mutex,
         out_cond: std.Io.Condition,
         /// Wake signal for timed waits (`waitNextTimeout`), set alongside every `out_cond` broadcast.
         out_event: std.Io.Event,
@@ -563,7 +575,6 @@ pub fn SlotFor(comptime Deps: type) type {
         constraint_payload: ConstraintPayload = .{},
 
         // ── Teardown, cancellation, continuation & pass synchronization ──
-        cancelled: std.atomic.Value(bool),
         /// Server shutdown ended this slot: readers observe `.err`, never `.done`.
         shutdown_cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         cancel_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(CancelReason.none)),
@@ -571,8 +582,6 @@ pub fn SlotFor(comptime Deps: type) type {
         detached: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         /// Set by conn thread when a request stop sequence matched before calling cancel.
         stop_hit: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        /// Inference passes holding this slot (taken under `queue_mu`); `complete()` waits until 0.
-        in_pass: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
         /// Inference thread: prefix commit has run (or been skipped terminally).
         prefix_committed: bool = false,
         /// Inference thread: request/checkout/ledger state has been released.
@@ -593,8 +602,6 @@ pub fn SlotFor(comptime Deps: type) type {
         // ── Stats & timings ──
         cached_tokens: u32,
         prompt_tokens: u32,
-        /// Written via `@atomicStore` on inference thread so `queueWaitLocked` may `@atomicLoad`.
-        completion_tokens: u32,
         /// Completion tokens already added to `generation_tokens_live` (inference thread).
         live_published: u32 = 0,
         /// Prompt tail tokens forwarded by prefill (excluding restored prefix).
@@ -607,12 +614,9 @@ pub fn SlotFor(comptime Deps: type) type {
         prefill_ns: u64,
         /// Lookup + restore ns timed apart from `prefill_ns`; null until a lookup ran.
         restore_ns: ?u64 = null,
-        /// Wall-clock ns spent in decode ticks; written via `@atomicStore` on inference thread.
-        decode_ns: u64,
         spec_mode: Deps.SpecMode = .none,
         spec_totals: spec_stats.Totals = .{},
         spec_recorded: bool = false,
-        prefill_progress: PrefillProgress = .{},
 
         // ── Lifecycle construction / destruction ──
 
@@ -2228,4 +2232,24 @@ test "slot: installRespelledPrompt replaces prompt and media coordinates without
     try testing.expectEqual(@as(?usize, 6), slot.media_start);
     try testing.expectEqual(@as(u32, 8), slot.max_tokens);
     try testing.expectEqual(@as(u64, 14), slot.prefill_progress.total.load(.acquire));
+}
+
+test "Slot isolates output channel, cancellation atomics, and inference stats on distinct cache lines" {
+    const cl = std.atomic.cache_line;
+
+    try testing.expect(@alignOf(HostSlot) >= cl);
+    const isolated = [_]usize{
+        @offsetOf(HostSlot, "out_mu") / cl,
+        @offsetOf(HostSlot, "cancelled") / cl,
+        @offsetOf(HostSlot, "in_pass") / cl,
+        @offsetOf(HostSlot, "completion_tokens") / cl,
+        @offsetOf(HostSlot, "decode_ns") / cl,
+        @offsetOf(HostSlot, "prefill_progress") / cl,
+    };
+    for (isolated, 0..) |line_a, i| {
+        for (isolated[i + 1 ..]) |line_b| try testing.expect(line_a != line_b);
+        inline for (.{ "allocator", "out_buf", "stop_hit", "cached_tokens", "state" }) |tail_field| {
+            try testing.expect(line_a != @offsetOf(HostSlot, tail_field) / cl);
+        }
+    }
 }

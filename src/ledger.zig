@@ -62,9 +62,28 @@ pub const Snapshot = struct {
 };
 
 pub const Ledger = struct {
+    // Read-mostly sealed admission fields isolated ahead of the aligned `seq` sentinel so
+    // Zig's descending-alignment layout keeps all mutable seqlock counters strictly off these lines.
+    /// What the load's requests hold at its fixed chunk and KV width: set once, when the chunk is fixed, and the only
+    /// terms any reader of a request's bill on this load takes.
+    terms: ?RequestTerms align(std.atomic.cache_line) = null,
+    /// The context its lines hold (`contextFor` over the room the model bill leaves), fixed once at the seal and
+    /// recomputed on `cede` / `restoreCeded` (always >= `served_context`); 0 before the seal.
+    context: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    /// Model bill committed at the seal (`bill.sum()`, including `bill.host = heldPointsBill`).
+    model_bill_bytes: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
+    /// Sealed served context (`ctx.tokens`), guaranteed to stay <= `context` across any `cede`.
+    served_context: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    /// Context ceiling (`bills.ledgerWindow(config)`) used by `contextFor` when recomputing `context`.
+    window: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    /// Non-cedable budget floor fixed at the seal (`@min(budget, model_bill + max(1, max_concurrent) * terms.at(ctx))`).
+    /// Defaults to `maxInt(u64)` before `sealFloor`, so an unsealed ledger never cedes.
+    floor: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(std.math.maxInt(u64)),
+
+    // Mutable seqlock + accounting block packed together starting on a fresh cache line.
     /// Even when quiescent, odd while a writer updates `limit`/`total`/`by_line` so `snapshot()` never observes a torn
     /// line total or a mid-`replace` dip.
-    seq: std.atomic.Value(u64) = .init(0),
+    seq: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
     /// No budget until a load sets one.
     limit: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
     total: std.atomic.Value(u64) = .init(0),
@@ -80,21 +99,6 @@ pub const Ledger = struct {
     unseen: std.atomic.Value(u64) = .init(0),
     /// True once `holdWhole` has published this ledger into `unseen_total`; cleared on `letGo`.
     held_whole: std.atomic.Value(bool) = .init(false),
-    /// What the load's requests hold at its fixed chunk and KV width: set once, when the chunk is fixed, and the only
-    /// terms any reader of a request's bill on this load takes.
-    terms: ?RequestTerms = null,
-    /// The context its lines hold (`contextFor` over the room the model bill leaves), fixed once at the seal and
-    /// recomputed on `cede` / `restoreCeded` (always >= `served_context`); 0 before the seal.
-    context: std.atomic.Value(u32) = .init(0),
-    /// Model bill committed at the seal (`bill.sum()`, including `bill.host = heldPointsBill`).
-    model_bill_bytes: std.atomic.Value(u64) = .init(0),
-    /// Sealed served context (`ctx.tokens`), guaranteed to stay <= `context` across any `cede`.
-    served_context: std.atomic.Value(u32) = .init(0),
-    /// Context ceiling (`bills.ledgerWindow(config)`) used by `contextFor` when recomputing `context`.
-    window: std.atomic.Value(u32) = .init(0),
-    /// Non-cedable budget floor fixed at the seal (`@min(budget, model_bill + max(1, max_concurrent) * terms.at(ctx))`).
-    /// Defaults to `maxInt(u64)` before `sealFloor`, so an unsealed ledger never cedes.
-    floor: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
 
     fn writeLock(l: *Ledger) u64 {
         while (true) {
@@ -1306,5 +1310,18 @@ test "ledger randomized state machine preserves sum == committed, budget >= floo
         }
         l.letGo();
         try t.expectEqual(base_unseen, unseenBeside(null));
+    }
+}
+
+test "Ledger isolates read-mostly sealed admission terms from mutable seqlock counters" {
+    const t = std.testing;
+    const cl = std.atomic.cache_line;
+
+    try t.expect(@alignOf(Ledger) >= cl);
+    inline for (.{ "terms", "context", "model_bill_bytes", "served_context", "window", "floor" }) |sealed_field| {
+        const sealed_line = @offsetOf(Ledger, sealed_field) / cl;
+        inline for (.{ "seq", "limit", "total", "high", "by_line", "seen", "live_seen", "unseen", "held_whole" }) |mut_field| {
+            try t.expect(sealed_line != @offsetOf(Ledger, mut_field) / cl);
+        }
     }
 }

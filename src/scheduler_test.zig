@@ -6375,3 +6375,25 @@ test "a failed decode tick drains its refusal and leaves the model unloadable on
     if (entry.state == .evicting) reg.unmarkEvictingLocked(entry);
     reg.mutex.unlock(testing.io);
 }
+
+test "Scheduler isolates hot locks, request sequence, and per-tick atomics on distinct cache lines" {
+    const cl = std.atomic.cache_line;
+
+    try testing.expect(@alignOf(Scheduler) >= cl);
+    const isolated = [_]usize{
+        @offsetOf(Scheduler, "queue_mu") / cl,
+        @offsetOf(Scheduler, "digest_mu") / cl,
+        @offsetOf(Scheduler, "req_seq") / cl,
+        @offsetOf(Scheduler, "resident_live_kv_bytes") / cl,
+        @offsetOf(Scheduler, "inflight_prefill_tokens") / cl,
+        @offsetOf(Scheduler, "inflight_prefill_expected") / cl,
+    };
+    for (isolated, 0..) |line_a, i| {
+        for (isolated[i + 1 ..]) |line_b| {
+            try testing.expect(line_a != line_b);
+        }
+        inline for (.{ "allocator", "pending", "decoding", "in_flight", "shutdown", "submitted_for_test" }) |tail_field| {
+            try testing.expect(line_a != @offsetOf(Scheduler, tail_field) / cl);
+        }
+    }
+}
