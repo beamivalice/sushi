@@ -944,7 +944,18 @@ pub const StartupState = struct {
 /// allocated on the inference thread so mlx's thread-local GPU stream is
 /// bound on the right thread from the start.
 pub const Scheduler = struct {
-    allocator: std.mem.Allocator,
+    // ── Hot cross-thread locks & request-sequence atomic (each on its own cache line) ──
+    // Isolated at `2 * cache_line` ahead of the `cache_line`-aligned `allocator` sentinel so
+    // Zig's unstable alignment sort can never pack unaligned fields onto these lines.
+    queue_mu: std.Io.Mutex align(2 * std.atomic.cache_line),
+    /// Guards `cached_sessions`.
+    digest_mu: std.Io.Mutex align(2 * std.atomic.cache_line) = .init,
+    /// Monotonic request-id sequence stamped on log lines and session rows: taken atomically via
+    /// `takeRequestId` outside `queue_mu` (immutable on the slot; a thought continuation inherits its head's id).
+    req_seq: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(first_request_id),
+
+    // Trailing aligned sentinel: remaining config and lock-guarded scheduler fields pack after this.
+    allocator: std.mem.Allocator align(std.atomic.cache_line),
     io: std.Io,
 
     // ── Plan 05 — multi-model state. Source of truth for model fields is
@@ -992,9 +1003,6 @@ pub const Scheduler = struct {
     live_session_count: usize = 0,
     /// A DeepSeek live record holds restore points not yet on SSD: the idle park flushes them (`flushLiveStates`).
     live_unflushed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// Monotonic request-id sequence stamped on log lines and session rows: taken atomically via
-    /// `takeRequestId` outside `queue_mu` (immutable on the slot; a thought continuation inherits its head's id).
-    req_seq: std.atomic.Value(u64) = .init(first_request_id),
     /// Requests that reached the queue (queue_mu): a test tells one still on its way there from one queued.
     submitted_for_test: u64 = 0,
     /// Server-side service callbacks and flags injected at `init` (defaults to null no-ops in tests; isolated per-instance overrides allowed in tests).
@@ -1017,9 +1025,6 @@ pub const Scheduler = struct {
     hosted_ticks_total: u64 = 0,
     hosted_ns_total: u64 = 0,
 
-    /// Guards `cached_sessions`.
-    digest_mu: std.Io.Mutex = .init,
-
     max_concurrent: u32,
     /// Phase A7 test hook: when true, `runDecodeTick` forces the batched
     /// kernel even at `active.len == 1`. Set via the `SUSHI_FORCE_BATCHED`
@@ -1027,7 +1032,6 @@ pub const Scheduler = struct {
     force_batched: bool,
 
     adaptive_exit: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
-    queue_mu: std.Io.Mutex,
     queue_cond: std.Io.Condition,
     pending: std.ArrayList(*Slot),
     decoding: std.ArrayList(*Slot),

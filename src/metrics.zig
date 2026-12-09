@@ -90,8 +90,21 @@ pub const Phases = struct {
 /// All instrumented metrics for one sushi instance.
 /// Zero-allocation after init; every field is a lock-free primitive.
 pub const Metrics = struct {
+    // Hot per-tick inference gauges and packed phase snapshot isolated at `2 * cache_line` ahead
+    // of the `cache_line`-aligned `finished` sentinel so Zig's unstable alignment sort can never
+    // pack request completion counters, histograms, or 4Hz sampler gauges onto these lines.
+    // Real-time throughput source: every token generated so far, by ended and in-flight requests alike. The
+    // inference thread adds each slot's new tokens once per decode tick (`publishLiveTokens`), so it never counts a
+    // token twice and never goes backwards; at rest it equals the two totals.
+    generation_tokens_live: Gauge align(2 * std.atomic.cache_line),
+    // Slots in the last batched decode group (0 = the last tick batched nothing).
+    batched_group_size: Gauge align(2 * std.atomic.cache_line),
+    // Packed (pending, prefilling, decoding) snapshot; `requests_running` is derived as `prefilling + decoding` on read.
+    phases: std.atomic.Value(u64) align(2 * std.atomic.cache_line),
+
     /// The last `request_log.capacity` finished requests, for `/metrics.json?since=`.
-    finished: request_log.Ring(request_log.capacity) = .{},
+    /// Trailing aligned sentinel: histograms, request counters, and background sampler gauges pack after this.
+    finished: request_log.Ring(request_log.capacity) align(std.atomic.cache_line) = .{},
 
     // Latency histograms (observe in nanoseconds; rendered as seconds)
     ttft_ns: Histogram(LATENCY_BOUNDS_NS.len), // time to first token
@@ -129,16 +142,10 @@ pub const Metrics = struct {
     prefix_cache_hits_total: Counter,
 
     // Gauges (sampled by the background sampler thread; single writer)
-    // Packed (pending, prefilling, decoding) snapshot; `requests_running` is derived as `prefilling + decoding` on read.
-    phases: std.atomic.Value(u64),
     gpu_utilization_pct: Gauge, // 0–100
     gpu_clock_mhz: Gauge, // active-weighted since the last sample; 0 when idle or unreadable
     gpu_clock_max_mhz: Gauge, // top P-state, 0 when the clock is unreadable
     memory_mb: Gauge, // megabytes (phys_footprint)
-    // Real-time throughput source: every token generated so far, by ended and in-flight requests alike. The
-    // inference thread adds each slot's new tokens once per decode tick (`publishLiveTokens`), so it never counts a
-    // token twice and never goes backwards; at rest it equals the two totals.
-    generation_tokens_live: Gauge,
     // Tokens forwarded so far by the prefill currently running, 0 when none is.
     // The OTHER half of the live picture: `generation_tokens_live` only moves
     // during decode, and the prompt-token counter / prefill-time histogram only
@@ -160,8 +167,6 @@ pub const Metrics = struct {
     mlx_cache_bytes: Gauge,
     // qwen4 background page-cache warm of `ngram_table.bin`: bytes read so far; zero when nothing is warming.
     ngram_warm_bytes: Gauge,
-    // Slots in the last batched decode group (0 = the last tick batched nothing).
-    batched_group_size: Gauge,
     // Slot-ticks that decoded serial beside live company, per `BatchVerdict` reason.
     decode_serial_total: [SERIAL_REASONS.len]Counter,
 
@@ -1378,4 +1383,22 @@ test "both feeds carry the SSD prefix cache write counters, for every kind" {
         try testing.expect(written.get(name) != null);
     }
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "sushi:prefix_cache_write_failed_bytes_total ") != null);
+}
+
+test "Metrics isolates request counters, inference-tick live gauges, and sampler gauges on distinct cache lines" {
+    const testing = std.testing;
+    const cl = std.atomic.cache_line;
+
+    try testing.expect(@alignOf(Metrics) >= cl);
+    const isolated = [_]usize{
+        @offsetOf(Metrics, "generation_tokens_live") / cl,
+        @offsetOf(Metrics, "batched_group_size") / cl,
+        @offsetOf(Metrics, "phases") / cl,
+    };
+    for (isolated, 0..) |line_a, i| {
+        for (isolated[i + 1 ..]) |line_b| try testing.expect(line_a != line_b);
+        inline for (.{ "prompt_tokens_total", "requests_success_total", "prefix_cache_hits_total", "gpu_utilization_pct", "memory_mb" }) |tail_field| {
+            try testing.expect(line_a != @offsetOf(Metrics, tail_field) / cl);
+        }
+    }
 }

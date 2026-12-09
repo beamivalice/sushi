@@ -16,7 +16,7 @@ const mcp_http_server = @import("mcp/http_server.zig");
 const ModelRegistry = model_registry_mod.ModelRegistry;
 
 /// Global flag set by signal handler for graceful shutdown.
-pub var shutdown_requested = std.atomic.Value(bool).init(false);
+pub var shutdown_requested: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false);
 
 var shutdown_wake_state = std.atomic.Value(u8).init(0);
 var shutdown_wake_read = std.atomic.Value(std.posix.fd_t).init(-1);
@@ -74,10 +74,11 @@ pub fn drainShutdownWakeIfNotRequested() void {
     if (shutdown_requested.load(.acquire)) wakeShutdown();
 }
 
-pub var completion_id_counter = std.atomic.Value(i64).init(0);
+/// Contended cross-connection completion ID counter isolated from read-mostly server globals.
+pub var completion_id_counter: std.atomic.Value(i64) align(std.atomic.cache_line) = .init(0);
 
 /// The cap in bytes on an HTTP request and a WebSocket message. The settings API changes it while serving; each reads it once.
-pub var max_request_bytes = std.atomic.Value(usize).init(@as(usize, model_settings.default_max_request_mb) << 20);
+pub var max_request_bytes: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(@as(usize, model_settings.default_max_request_mb) << 20);
 
 pub fn setMaxRequestMb(value: ?u32) void {
     max_request_bytes.store(@as(usize, value orelse model_settings.default_max_request_mb) << 20, .monotonic);
@@ -788,4 +789,19 @@ test "normalizeOwnLocalHost normalizes mDNS .local hostnames and rejects invalid
 
     var tiny: [8]u8 = undefined;
     try t.expect(normalizeOwnLocalHost("msmax", &tiny) == null);
+}
+
+test "server_state isolates completion_id_counter from read-mostly server globals" {
+    const t = std.testing;
+    const cl = std.atomic.cache_line;
+
+    const cid_addr = @intFromPtr(&completion_id_counter);
+    const shut_addr = @intFromPtr(&shutdown_requested);
+    const max_req_addr = @intFromPtr(&max_request_bytes);
+
+    try t.expectEqual(@as(usize, 0), cid_addr % cl);
+    try t.expectEqual(@as(usize, 0), shut_addr % cl);
+    try t.expectEqual(@as(usize, 0), max_req_addr % cl);
+    try t.expect(cid_addr / cl != shut_addr / cl);
+    try t.expect(cid_addr / cl != max_req_addr / cl);
 }

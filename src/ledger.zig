@@ -62,27 +62,35 @@ pub const Snapshot = struct {
 };
 
 pub const Ledger = struct {
-    /// Even when quiescent, odd while a writer updates `limit`/`total`/`by_line` so `snapshot()` never observes a torn
-    /// line total or a mid-`replace` dip.
-    seq: std.atomic.Value(u64) = .init(0),
-    /// No budget until a load sets one.
-    limit: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
-    total: std.atomic.Value(u64) = .init(0),
-    /// The most `total` has been since the ledger opened.
-    high: std.atomic.Value(u64) = .init(0),
-    by_line: [lines]std.atomic.Value(u64) = @splat(.init(0)),
-    seen: std.atomic.Value(u64) = .init(0),
-    /// Physically-allocated live request GPU bytes currently resident in `gpu_mem.activeBytes()` for this ledger's
-    /// running slots (published by the scheduler). Clamped to `of(.state)` in `computeUnseenLocked` so live request
-    /// allocations already counted in `gpu_mem.activeBytes()` are never double-counted in `promisedActive`, while
-    /// unallocated `.state` reservations stay protected in `unseen`.
-    live_seen: std.atomic.Value(u64) = .init(0),
-    unseen: std.atomic.Value(u64) = .init(0),
-    /// True once `holdWhole` has published this ledger into `unseen_total`; cleared on `letGo`.
-    held_whole: std.atomic.Value(bool) = .init(false),
+    /// Mutable seqlock + accounting fields grouped into one aligned block so writers stay packed
+    /// together while read-mostly sealed admission fields below occupy a single separate cache line.
+    const Mutable = struct {
+        /// Even when quiescent, odd while a writer updates `limit`/`total`/`by_line` so `snapshot()` never observes a torn
+        /// line total or a mid-`replace` dip.
+        seq: std.atomic.Value(u64) = .init(0),
+        /// No budget until a load sets one.
+        limit: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+        total: std.atomic.Value(u64) = .init(0),
+        /// The most `total` has been since the ledger opened.
+        high: std.atomic.Value(u64) = .init(0),
+        by_line: [lines]std.atomic.Value(u64) = @splat(.init(0)),
+        seen: std.atomic.Value(u64) = .init(0),
+        /// Physically-allocated live request GPU bytes currently resident in `gpu_mem.activeBytes()` for this ledger's
+        /// running slots (published by the scheduler). Clamped to `of(.state)` in `computeUnseenLocked` so live request
+        /// allocations already counted in `gpu_mem.activeBytes()` are never double-counted in `promisedActive`, while
+        /// unallocated `.state` reservations stay protected in `unseen`.
+        live_seen: std.atomic.Value(u64) = .init(0),
+        unseen: std.atomic.Value(u64) = .init(0),
+        /// True once `holdWhole` has published this ledger into `unseen_total`; cleared on `letGo`.
+        held_whole: std.atomic.Value(bool) = .init(false),
+    };
+
+    mut: Mutable align(2 * std.atomic.cache_line) = .{},
+
+    // Read-mostly sealed admission fields packed together on a single separate cache line.
     /// What the load's requests hold at its fixed chunk and KV width: set once, when the chunk is fixed, and the only
     /// terms any reader of a request's bill on this load takes.
-    terms: ?RequestTerms = null,
+    terms: ?RequestTerms align(std.atomic.cache_line) = null,
     /// The context its lines hold (`contextFor` over the room the model bill leaves), fixed once at the seal and
     /// recomputed on `cede` / `restoreCeded` (always >= `served_context`); 0 before the seal.
     context: std.atomic.Value(u32) = .init(0),
@@ -98,44 +106,44 @@ pub const Ledger = struct {
 
     fn writeLock(l: *Ledger) u64 {
         while (true) {
-            const s = l.seq.load(.seq_cst);
+            const s = l.mut.seq.load(.seq_cst);
             if (s & 1 != 0) {
                 std.atomic.spinLoopHint();
                 continue;
             }
-            if (l.seq.cmpxchgWeak(s, s + 1, .seq_cst, .seq_cst) == null) return s + 1;
+            if (l.mut.seq.cmpxchgWeak(s, s + 1, .seq_cst, .seq_cst) == null) return s + 1;
             std.atomic.spinLoopHint();
         }
     }
 
     fn writeUnlock(l: *Ledger, odd: u64) void {
-        l.seq.store(odd + 1, .seq_cst);
+        l.mut.seq.store(odd + 1, .seq_cst);
     }
 
     /// The budget a load fixes when it ends.
     pub fn setBudget(l: *Ledger, bytes: u64) void {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
-        l.limit.store(bytes, .seq_cst);
+        l.mut.limit.store(bytes, .seq_cst);
     }
 
     pub fn budget(l: *const Ledger) u64 {
-        return l.limit.load(.acquire);
+        return l.mut.limit.load(.acquire);
     }
 
     pub fn committed(l: *const Ledger) u64 {
-        return l.total.load(.acquire);
+        return l.mut.total.load(.acquire);
     }
 
     /// The most the ledger has held committed at once: the peak of the quantity `committed` reads now.
     pub fn peak(l: *const Ledger) u64 {
-        return l.high.load(.acquire);
+        return l.mut.high.load(.acquire);
     }
 
     /// Caller holds `writeLock`.
     fn storeTotal(l: *Ledger, bytes: u64) void {
-        l.total.store(bytes, .seq_cst);
-        if (bytes > l.high.load(.monotonic)) l.high.store(bytes, .release);
+        l.mut.total.store(bytes, .seq_cst);
+        if (bytes > l.mut.high.load(.monotonic)) l.mut.high.store(bytes, .release);
     }
 
     /// What may still be reserved.
@@ -145,7 +153,7 @@ pub const Ledger = struct {
     }
 
     pub fn of(l: *const Ledger, line: Line) u64 {
-        return l.by_line[@backingInt(line)].load(.acquire);
+        return l.mut.by_line[@backingInt(line)].load(.acquire);
     }
 
     /// Commits `bytes` to `line`, or refuses with nothing changed when the bill would pass the budget. An owner
@@ -159,9 +167,9 @@ pub const Ledger = struct {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
         var vals: [lines]u64 = undefined;
-        for (&vals, &l.by_line) |*v, *line| v.* = line.load(.monotonic);
-        const limit = l.limit.load(.monotonic);
-        var have = l.total.load(.monotonic);
+        for (&vals, &l.mut.by_line) |*v, *line| v.* = line.load(.monotonic);
+        const limit = l.mut.limit.load(.monotonic);
+        var have = l.mut.total.load(.monotonic);
         for (items) |it| {
             if (it[1] > limit -| have) {
                 if (refused) |out| out.* = .{ .line = it[0], .asked = it[1], .committed = have, .budget = limit };
@@ -170,7 +178,7 @@ pub const Ledger = struct {
             have += it[1];
             vals[@backingInt(it[0])] += it[1];
         }
-        for (vals, &l.by_line) |v, *line| {
+        for (vals, &l.mut.by_line) |v, *line| {
             if (line.load(.monotonic) != v) line.store(v, .seq_cst);
         }
         l.storeTotal(have);
@@ -181,13 +189,13 @@ pub const Ledger = struct {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
         const idx = @backingInt(line);
-        const prev_line = l.by_line[idx].load(.monotonic);
+        const prev_line = l.mut.by_line[idx].load(.monotonic);
         std.debug.assert(prev_line >= bytes);
-        const prev_total = l.total.load(.monotonic);
+        const prev_total = l.mut.total.load(.monotonic);
         std.debug.assert(prev_total >= bytes);
         const next_line = prev_line - bytes;
-        l.by_line[idx].store(next_line, .seq_cst);
-        l.total.store(prev_total - bytes, .seq_cst);
+        l.mut.by_line[idx].store(next_line, .seq_cst);
+        l.mut.total.store(prev_total - bytes, .seq_cst);
         if (line == .state) l.dropLiveSeenLocked(bytes, next_line);
     }
 
@@ -197,8 +205,8 @@ pub const Ledger = struct {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
         var vals: [lines]u64 = undefined;
-        for (&vals, &l.by_line) |*v, *line| v.* = line.load(.monotonic);
-        var tot = l.total.load(.monotonic);
+        for (&vals, &l.mut.by_line) |*v, *line| v.* = line.load(.monotonic);
+        var tot = l.mut.total.load(.monotonic);
         var dropped_state: u64 = 0;
         for (from) |f| {
             const idx = @backingInt(f[0]);
@@ -210,7 +218,7 @@ pub const Ledger = struct {
         }
         vals[@backingInt(to)] += bytes;
         tot += bytes;
-        for (vals, &l.by_line) |v, *line| {
+        for (vals, &l.mut.by_line) |v, *line| {
             if (line.load(.monotonic) != v) line.store(v, .seq_cst);
         }
         l.storeTotal(tot);
@@ -223,11 +231,11 @@ pub const Ledger = struct {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
         const idx = @backingInt(line);
-        const prev = l.by_line[idx].load(.monotonic);
+        const prev = l.mut.by_line[idx].load(.monotonic);
         if (prev == bytes) return false;
-        const prev_total = l.total.load(.monotonic);
+        const prev_total = l.mut.total.load(.monotonic);
         std.debug.assert(prev_total >= prev);
-        l.by_line[idx].store(bytes, .seq_cst);
+        l.mut.by_line[idx].store(bytes, .seq_cst);
         l.storeTotal(prev_total - prev + bytes);
         if (line == .state and bytes < prev) l.dropLiveSeenLocked(prev - bytes, bytes);
         return true;
@@ -239,8 +247,8 @@ pub const Ledger = struct {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
         var vals: [lines]u64 = undefined;
-        for (&vals, &l.by_line) |*v, *line| v.* = line.load(.monotonic);
-        var tot = l.total.load(.monotonic);
+        for (&vals, &l.mut.by_line) |*v, *line| v.* = line.load(.monotonic);
+        var tot = l.mut.total.load(.monotonic);
         var dropped_state: u64 = 0;
         for (from) |f| {
             const idx = @backingInt(f[0]);
@@ -254,7 +262,7 @@ pub const Ledger = struct {
         std.debug.assert(tot >= vals[to_idx]);
         tot = tot - vals[to_idx] + bytes;
         vals[to_idx] = bytes;
-        for (vals, &l.by_line) |v, *line| {
+        for (vals, &l.mut.by_line) |v, *line| {
             if (line.load(.monotonic) != v) line.store(v, .seq_cst);
         }
         l.storeTotal(tot);
@@ -269,7 +277,7 @@ pub const Ledger = struct {
         l.model_bill_bytes.store(model_bill_bytes, .seq_cst);
         l.served_context.store(served_context, .seq_cst);
         l.window.store(window, .seq_cst);
-        l.floor.store(@min(l.limit.load(.monotonic), floor), .seq_cst);
+        l.floor.store(@min(l.mut.limit.load(.monotonic), floor), .seq_cst);
     }
 
     const CedeState = struct {
@@ -283,20 +291,20 @@ pub const Ledger = struct {
 
     fn readCedeState(l: *const Ledger) CedeState {
         while (true) {
-            const before = l.seq.load(.seq_cst);
+            const before = l.mut.seq.load(.seq_cst);
             if (before & 1 != 0) {
                 std.atomic.spinLoopHint();
                 continue;
             }
             const st: CedeState = .{
-                .limit = l.limit.load(.seq_cst),
-                .total = l.total.load(.seq_cst),
-                .parked = l.by_line[@backingInt(Line.parked)].load(.seq_cst),
+                .limit = l.mut.limit.load(.seq_cst),
+                .total = l.mut.total.load(.seq_cst),
+                .parked = l.mut.by_line[@backingInt(Line.parked)].load(.seq_cst),
                 .floor = l.floor.load(.seq_cst),
-                .seen = l.seen.load(.seq_cst),
-                .held_whole = l.held_whole.load(.seq_cst),
+                .seen = l.mut.seen.load(.seq_cst),
+                .held_whole = l.mut.held_whole.load(.seq_cst),
             };
-            if (l.seq.load(.seq_cst) == before) return st;
+            if (l.mut.seq.load(.seq_cst) == before) return st;
             std.atomic.spinLoopHint();
         }
     }
@@ -382,15 +390,15 @@ pub const Ledger = struct {
         if (want == 0) return 0;
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
-        const limit = l.limit.load(.monotonic);
-        const total = l.total.load(.monotonic);
+        const limit = l.mut.limit.load(.monotonic);
+        const total = l.mut.total.load(.monotonic);
         const avail = limit -| @max(l.floor.load(.monotonic), total);
         const given = @min(want, avail);
         if (given == 0) return 0;
         const next_limit = limit - given;
-        l.limit.store(next_limit, .seq_cst);
+        l.mut.limit.store(next_limit, .seq_cst);
         l.updateContextLocked(next_limit);
-        if (l.held_whole.load(.monotonic)) {
+        if (l.mut.held_whole.load(.monotonic)) {
             l.setUnseenLocked(l.computeUnseenLocked());
         }
         return given;
@@ -402,10 +410,10 @@ pub const Ledger = struct {
         if (bytes == 0) return;
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
-        const next_limit = l.limit.load(.monotonic) +| bytes;
-        l.limit.store(next_limit, .seq_cst);
+        const next_limit = l.mut.limit.load(.monotonic) +| bytes;
+        l.mut.limit.store(next_limit, .seq_cst);
         l.updateContextLocked(next_limit);
-        if (l.held_whole.load(.monotonic)) {
+        if (l.mut.held_whole.load(.monotonic)) {
             l.setUnseenLocked(l.computeUnseenLocked());
         }
     }
@@ -415,9 +423,9 @@ pub const Ledger = struct {
     pub fn holdWhole(l: *Ledger, seen: u64) void {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
-        l.held_whole.store(true, .seq_cst);
-        l.seen.store(seen, .seq_cst);
-        l.live_seen.store(0, .seq_cst);
+        l.mut.held_whole.store(true, .seq_cst);
+        l.mut.seen.store(seen, .seq_cst);
+        l.mut.live_seen.store(0, .seq_cst);
         l.setUnseenLocked(l.computeUnseenLocked());
     }
 
@@ -428,13 +436,13 @@ pub const Ledger = struct {
     pub fn setLiveSeen(l: *Ledger, bytes: u64) void {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
-        l.live_seen.store(bytes, .seq_cst);
-        if (!l.held_whole.load(.monotonic)) return;
+        l.mut.live_seen.store(bytes, .seq_cst);
+        if (!l.mut.held_whole.load(.monotonic)) return;
         l.setUnseenLocked(l.computeUnseenLocked());
     }
 
     pub fn liveSeen(l: *const Ledger) u64 {
-        return l.live_seen.load(.acquire);
+        return l.mut.live_seen.load(.acquire);
     }
 
     /// What of the budget the engine's active count does not show now: the budget less the model bill it counts,
@@ -443,73 +451,73 @@ pub const Ledger = struct {
     pub fn publish(l: *Ledger) void {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
-        if (!l.held_whole.load(.monotonic)) return;
+        if (!l.mut.held_whole.load(.monotonic)) return;
         l.setUnseenLocked(l.computeUnseenLocked());
     }
 
     /// What this load adds to a reading outside it (`unseenBeside`).
     pub fn unseenNow(l: *const Ledger) u64 {
-        return l.unseen.load(.acquire);
+        return l.mut.unseen.load(.acquire);
     }
 
     /// The load ends: readings count it no more.
     pub fn letGo(l: *Ledger) void {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
-        l.held_whole.store(false, .seq_cst);
-        l.live_seen.store(0, .seq_cst);
+        l.mut.held_whole.store(false, .seq_cst);
+        l.mut.live_seen.store(0, .seq_cst);
         l.floor.store(std.math.maxInt(u64), .seq_cst);
         l.setUnseenLocked(0);
     }
 
     /// Caller holds `writeLock`.
     fn computeUnseenLocked(l: *const Ledger) u64 {
-        const limit = l.limit.load(.monotonic);
-        const seen = l.seen.load(.monotonic);
-        const parked = l.by_line[@backingInt(Line.parked)].load(.monotonic);
-        const state = l.by_line[@backingInt(Line.state)].load(.monotonic);
-        const live = @min(l.live_seen.load(.monotonic), state);
+        const limit = l.mut.limit.load(.monotonic);
+        const seen = l.mut.seen.load(.monotonic);
+        const parked = l.mut.by_line[@backingInt(Line.parked)].load(.monotonic);
+        const state = l.mut.by_line[@backingInt(Line.state)].load(.monotonic);
+        const live = @min(l.mut.live_seen.load(.monotonic), state);
         return limit -| seen -| parked -| live;
     }
 
     /// Caller holds `writeLock`. Adjusts `live_seen` when `.state` drops so stale live allocations never leak
     /// into subsequent reservations or under-count `unseen`.
     fn dropLiveSeenLocked(l: *Ledger, dropped_state: u64, next_state: u64) void {
-        const prev_live = l.live_seen.load(.monotonic);
+        const prev_live = l.mut.live_seen.load(.monotonic);
         const next_live = @min(prev_live -| dropped_state, next_state);
         if (next_live == prev_live) return;
-        l.live_seen.store(next_live, .seq_cst);
-        if (l.held_whole.load(.monotonic)) l.setUnseenLocked(l.computeUnseenLocked());
+        l.mut.live_seen.store(next_live, .seq_cst);
+        if (l.mut.held_whole.load(.monotonic)) l.setUnseenLocked(l.computeUnseenLocked());
     }
 
-    // Caller holds `writeLock`, serializing `l.unseen` against concurrent `publish`/`letGo` so `unseen_total`
+    // Caller holds `writeLock`, serializing `l.mut.unseen` against concurrent `publish`/`letGo` so `unseen_total`
     // can never double-add or double-subtract. The sum moves first on a rise and last on a fall, so `unseenBeside`
     // errs high between the two.
     fn setUnseenLocked(l: *Ledger, bytes: u64) void {
-        const was = l.unseen.load(.monotonic);
+        const was = l.mut.unseen.load(.monotonic);
         if (bytes > was) {
             _ = unseen_total.fetchAdd(bytes - was, .acq_rel);
-            l.unseen.store(bytes, .release);
+            l.mut.unseen.store(bytes, .release);
         } else if (bytes < was) {
-            l.unseen.store(bytes, .release);
+            l.mut.unseen.store(bytes, .release);
             _ = unseen_total.fetchSub(was - bytes, .acq_rel);
         }
     }
 
     pub fn snapshot(l: *const Ledger) Snapshot {
         while (true) {
-            const before = l.seq.load(.seq_cst);
+            const before = l.mut.seq.load(.seq_cst);
             if (before & 1 != 0) {
                 std.atomic.spinLoopHint();
                 continue;
             }
             var s: Snapshot = .{
-                .budget = l.limit.load(.seq_cst),
-                .committed = l.total.load(.seq_cst),
+                .budget = l.mut.limit.load(.seq_cst),
+                .committed = l.mut.total.load(.seq_cst),
                 .by_line = undefined,
             };
-            for (&s.by_line, &l.by_line) |*out, *line| out.* = line.load(.seq_cst);
-            if (l.seq.load(.seq_cst) == before) return s;
+            for (&s.by_line, &l.mut.by_line) |*out, *line| out.* = line.load(.seq_cst);
+            if (l.mut.seq.load(.seq_cst) == before) return s;
             std.atomic.spinLoopHint();
         }
     }
@@ -521,7 +529,7 @@ var unseen_total: std.atomic.Value(u64) = .init(0);
 /// What a memory reading adds to the active bytes for the loads on the ledger, each at its whole budget (D90): all of
 /// them but `reader`'s own, whose bills read its lines.
 pub fn unseenBeside(reader: ?*const Ledger) u64 {
-    const own = if (reader) |r| r.unseen.load(.acquire) else 0;
+    const own = if (reader) |r| r.mut.unseen.load(.acquire) else 0;
     return unseen_total.load(.acquire) -| own;
 }
 
@@ -1306,5 +1314,22 @@ test "ledger randomized state machine preserves sum == committed, budget >= floo
         }
         l.letGo();
         try t.expectEqual(base_unseen, unseenBeside(null));
+    }
+}
+
+test "Ledger isolates read-mostly sealed admission terms from mutable seqlock counters" {
+    const t = std.testing;
+    const cl = std.atomic.cache_line;
+
+    try t.expect(@alignOf(Ledger) >= cl);
+    const mut_base = @offsetOf(Ledger, "mut");
+    const sealed_line = @offsetOf(Ledger, "terms") / cl;
+    // All read-mostly sealed fields stay compactly packed on a single cache line.
+    inline for (.{ "terms", "context", "model_bill_bytes", "served_context", "window", "floor" }) |sealed_field| {
+        try t.expectEqual(sealed_line, @offsetOf(Ledger, sealed_field) / cl);
+    }
+    // No mutable seqlock field shares that cache line.
+    inline for (.{ "seq", "limit", "total", "high", "by_line", "seen", "live_seen", "unseen", "held_whole" }) |mut_field| {
+        try t.expect(sealed_line != (mut_base + @offsetOf(Ledger.Mutable, mut_field)) / cl);
     }
 }
