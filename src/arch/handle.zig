@@ -509,7 +509,7 @@ pub fn warmEnded(xfm: *Trunk) void {
     mlx.engine.seal(true);
     mlx.engine.close();
     mlx.engine.trim();
-    xfm.cooler_budget.gate = if (@import("../bills_ledger.zig").ledgerArch(&xfm.config)) .refuse else .open;
+    xfm.cooler_budget.gate = if (@import("../billing/ledger_plan.zig").ledgerArch(&xfm.config)) .refuse else .open;
 }
 
 /// What a load on the engine of our own owes the engine while it reads its weights and builds its model.

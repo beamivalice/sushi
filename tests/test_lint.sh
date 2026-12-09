@@ -1829,7 +1829,8 @@ tree
 mkdir -p "$TMP/t/src/billing"
 printf '%s\n' 'const legacy_state = @import("../bills_machine.zig");' 'pub fn ok() void { _ = legacy_state; }' > "$TMP/t/src/billing/machine.zig"
 printf '%s\n' 'const legacy_policy = @import("../bills_policy.zig");' 'pub fn ok() void { _ = legacy_policy; }' > "$TMP/t/src/billing/policy.zig"
-expect_green "intentional Wave B same-rank state bridges stay green"
+expect_red "billing/machine cannot import removed ../bills_machine.zig bridge" 'src/billing/machine.zig:1:22 \[bills-leaf-import\] -: forbidden leaf @import("../bills_machine.zig")'
+expect_red "billing/policy cannot import removed ../bills_policy.zig bridge" 'src/billing/policy.zig:1:23 \[bills-leaf-import\] -: forbidden leaf @import("../bills_policy.zig")'
 
 # rule model-load-leaf-import
 tree

@@ -1,11 +1,7 @@
 //! Hot-cache, SSD-first, auto-context, launch-setting, per-token geometry, and load-sizing
-//! policy (MLX-free, host tier). Rank 2 leaf in the bills DAG: imports only `bills_machine.zig`
-//! and `bills_refusal.zig` (never `bills_ledger.zig`, `bills_mlx.zig`, `streaming_budget.zig`,
-//! or `bills.zig`).
+//! policy (MLX-free, host tier). Rank 3 leaf in the bills DAG: imports only `machine.zig`
+//! and `refusal.zig` (never `ledger_plan.zig`, `legacy_mlx.zig`, `budget.zig`, or `root.zig`).
 const std = @import("std");
-// Temporary Wave B compat state bridge so Track 2B (`dsv41_sched.zig`) shares the exact same `pricing_ablation` threadlocal.
-// Delete this import and inline `threadlocal var pricing_ablation_state` once Track 2B merges and `src/bills_policy.zig` is removed.
-const legacy_policy = @import("../bills_policy.zig");
 const arch_config = @import("../arch/config.zig");
 const arch_registry = @import("../arch/registry.zig");
 const arch_traits = @import("../arch/traits.zig");
@@ -928,19 +924,21 @@ pub fn affineInt8ScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u6
     return bytes;
 }
 
+threadlocal var pricing_ablation_state: bool = false;
+
 pub fn isPricingAblation() bool {
-    return legacy_policy.pricing_ablation;
+    return pricing_ablation_state;
 }
 
 pub fn setPricingAblation(active: bool) void {
-    legacy_policy.pricing_ablation = active;
+    pricing_ablation_state = active;
 }
 
 /// Admission hooks run synchronously for one slot. Restore the previous selection
 /// after sibling pricing or a nested inference tick.
 pub fn priceAblation(active: bool) bool {
-    const previous = legacy_policy.pricing_ablation;
-    legacy_policy.pricing_ablation = active;
+    const previous = pricing_ablation_state;
+    pricing_ablation_state = active;
     return previous;
 }
 
