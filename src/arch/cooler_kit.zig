@@ -1,0 +1,1628 @@
+//! Shared mechanical plumbing mixins (`CoolerArchKit`) for modern Sushi Cooler architectures:
+//! - `CatalogLoader` (re-exported from MLX-free `arch/catalog_loader.zig`) + `CatalogWeights` + `UbenchMarks`
+//! - `PlanHost`: shared `arch.zig` runtime/plan/sample/forward mechanical face
+//! - `PlanExec`: shared `*_plan.zig` arena dispatch, joined-tick guards, warm-spec dedup, and expert-rate hashing
+//! - `CoolerDrafter`: shared `*_drafter.zig` `drafter_round.Rounds(Hooks)` & group-verify wiring
+//! - `CoolerSched`: shared `*_sched.zig` `SeatedPrefix`, `JoinedForward`, and `group_sched.Runtime(GroupTraits)` glue
+//!
+//! Model-specific forward math, attention/MoE kernels, vision towers, chat templates, and memory bill math
+//! remain 100% per-architecture.
+const std = @import("std");
+const builtin = @import("builtin");
+const mlx = @import("../mlx.zig");
+const log = @import("../log.zig");
+const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
+const weights_where = @import("../weights_where.zig");
+const catalog_mod = @import("../checkpoint_catalog.zig");
+const trunk_mod = @import("../trunk.zig");
+const model_handle = @import("../model_handle.zig");
+const sampler = @import("../sampler.zig");
+const spec_types = @import("../spec_types.zig");
+const drafter_round = @import("../drafter_round.zig");
+const round_meter = @import("../round_meter.zig");
+const generate = @import("../generate.zig");
+const scheduler_mod = @import("../scheduler.zig");
+const pc = @import("../prefix_cache.zig");
+const cooler_side = @import("../cooler_side.zig");
+const prefill_plan = @import("../prefill_plan.zig");
+const group_policy = @import("../group_spec_policy.zig");
+const group_sched = @import("../group_sched.zig");
+const io_util = @import("../io_util.zig");
+const manifest = @import("../pipeline_manifest.zig");
+const plan = @import("../tensor/plan/plan_api.zig");
+const plan_trace = @import("../tensor/plan/plan_trace.zig");
+const core = @import("../tensor/core.zig");
+const arch_host = @import("host.zig");
+const arch_handle = @import("handle.zig");
+const arch_prefix = @import("prefix.zig");
+const arch_sched = @import("sched.zig");
+const exl3 = @import("sushi_exl3");
+
+pub const catalog_loader = @import("catalog_loader.zig");
+pub const Bucket = catalog_loader.Bucket;
+pub const CatalogLoader = catalog_loader.CatalogLoader;
+pub const withCatalog = catalog_loader.withCatalog;
+pub const shipsHead = catalog_loader.shipsHead;
+
+const Trunk = trunk_mod.Trunk;
+const ForwardCtx = model_handle.ForwardCtx;
+const ModelConfig = model_mod.ModelConfig;
+const CheckpointCatalog = catalog_mod.CheckpointCatalog;
+const TensorEntry = catalog_mod.TensorEntry;
+const Generator = generate.Generator;
+const Slot = scheduler_mod.Slot;
+const Scheduler = scheduler_mod.Scheduler;
+const GemmScope = exl3.linear.GemmScope;
+const ArenaHost = plan.arena_host.ArenaHost;
+
+/// Shared `weightsFromCatalog` + `weights` loader using `CatalogLoader(Spec)`.
+pub fn CatalogWeights(comptime Spec: type) type {
+    const Loader = CatalogLoader(Spec);
+    return struct {
+        const Keep = struct {
+            config: *const ModelConfig,
+            vision: bool,
+            mtp: bool,
+            unknown: usize = 0,
+        };
+
+        fn keeps(key: []const u8, k: *Keep) bool {
+            const own = Spec.ownConfig(k.config) orelse {
+                k.unknown += 1;
+                return false;
+            };
+            return Loader.keptWith(own, k.config.expert_streaming, k.vision, k.mtp, key) catch {
+                log.err(Spec.log_name ++ ": the pack holds {s}, a tensor the release does not ship\n", .{key});
+                k.unknown += 1;
+                return false;
+            };
+        }
+
+        fn isTransient(entry: *const TensorEntry, k: *Keep) bool {
+            return Spec.isTransientEntry(entry, k.config);
+        }
+
+        pub fn weightsFromCatalog(
+            allocator: std.mem.Allocator,
+            catalog: *const CheckpointCatalog,
+            config: *const ModelConfig,
+            load_vision: bool,
+        ) !model_weights.Weights {
+            var k: Keep = .{
+                .config = config,
+                .vision = load_vision and config.has_vision,
+                .mtp = Spec.drafterOn(config),
+            };
+            var w = try weights_where.loadWhereFromCatalogWithTransient(Spec.load_tag, allocator, catalog, &k, keeps, isTransient);
+            errdefer w.deinit();
+            if (k.unknown > 0) return Spec.UnknownErr;
+            return w;
+        }
+
+        pub fn weights(
+            io: std.Io,
+            allocator: std.mem.Allocator,
+            model_dir: []const u8,
+            config: *const ModelConfig,
+            load_vision: bool,
+        ) !?model_weights.Weights {
+            const Ctx = struct { allocator: std.mem.Allocator, config: *const ModelConfig, load_vision: bool };
+            return try withCatalog(io, allocator, model_dir, Ctx{
+                .allocator = allocator,
+                .config = config,
+                .load_vision = load_vision,
+            }, struct {
+                fn run(cat: *const CheckpointCatalog, ctx: Ctx) !model_weights.Weights {
+                    return weightsFromCatalog(ctx.allocator, cat, ctx.config, ctx.load_vision);
+                }
+            }.run);
+        }
+    };
+}
+
+/// Shared `ubenchMark` / `ubenchRollback` / `ubenchDropMark` hooks for Cooler architectures
+/// whose model owns `lendOwn()`, `mark()`, `rollbackTo()`, and `dropMark()`.
+pub fn UbenchMarks(comptime Spec: type) type {
+    return struct {
+        pub fn ubenchMark(xfm: *Trunk) !bool {
+            const st = &@field(xfm.arch_state, Spec.arch_field);
+            const m = st.model orelse return false;
+            const own: ?Spec.Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
+            defer if (own) |l| l.end();
+            st.ubench_mark = try m.mark();
+            return true;
+        }
+
+        pub fn ubenchRollback(xfm: *Trunk, ctx: *ForwardCtx) !void {
+            const st = &@field(xfm.arch_state, Spec.arch_field);
+            const m = st.model orelse return Spec.ModelMissingErr;
+            const own: ?Spec.Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
+            defer if (own) |l| l.end();
+            const mk = &(st.ubench_mark orelse return Spec.PointMismatchErr);
+            try m.rollbackTo(mk, &.{});
+            ctx.cache.step = m.reqConst().pos;
+        }
+
+        pub fn ubenchDropMark(xfm: *Trunk) void {
+            const st = &@field(xfm.arch_state, Spec.arch_field);
+            if (st.ubench_mark) |*mk| {
+                if (st.model) |m| {
+                    const own: ?Spec.Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
+                    defer if (own) |l| l.end();
+                    m.dropMark(mk);
+                }
+                st.ubench_mark = null;
+            }
+        }
+    };
+}
+
+/// Shared `arch.zig` mechanical sample-plan, `forwardIds`, `lmHeadForDraft`, and `ownsModuleDecodeState` face.
+/// Usable by any Cooler arch whose model lives at `@field(xfm.arch_state, Spec.arch_field).model`.
+pub fn SampleAndForwardHost(comptime Spec: type) type {
+    const arch_field = Spec.arch_field;
+    const sample_plan = Spec.sample_plan;
+    const serves_field = if (@hasDecl(Spec, "serves_field")) Spec.serves_field else "serves_requests";
+
+    return struct {
+        pub fn sampleBegin(xfm: *Trunk, mix: sampler.Mix) !bool {
+            const m = @field(xfm.arch_state, arch_field).model orelse return false;
+            return sample_plan.begin(m, mix);
+        }
+
+        pub fn sampleToken(xfm: *Trunk, lazy: mlx.mlx_array) !mlx.mlx_array {
+            return sample_plan.token(@field(xfm.arch_state, arch_field).model.?, lazy);
+        }
+
+        pub fn sampleForced(xfm: *Trunk, id: u32) !?mlx.mlx_array {
+            const m = @field(xfm.arch_state, arch_field).model orelse return null;
+            return sample_plan.forced(m, id);
+        }
+
+        pub fn sampleEnd(xfm: *Trunk) !void {
+            return sample_plan.end(@field(xfm.arch_state, arch_field).model.?);
+        }
+
+        pub fn sampleFail(xfm: *Trunk) void {
+            sample_plan.fail(@field(xfm.arch_state, arch_field).model.?);
+        }
+
+        pub fn forwardIds(xfm: *Trunk, ids: []const i32) !?mlx.mlx_array {
+            const m = @field(xfm.arch_state, arch_field).model orelse return null;
+            if (m.plans == null) return null;
+            return try m.idsInput(ids);
+        }
+
+        pub fn lmHeadForDraft(xfm: *Trunk, x: mlx.mlx_array) !mlx.mlx_array {
+            _ = .{ xfm, x };
+            return error.DraftHeadUnsupported;
+        }
+
+        pub fn ownsModuleDecodeState(xfm: *Trunk) bool {
+            const m = @field(xfm.arch_state, arch_field).model orelse return true;
+            return !@field(m, serves_field);
+        }
+    };
+}
+
+/// Shared `arch.zig` mechanical lifecycle, plan-arena/build/warm, sample-plan, and forward framing
+/// for Cooler-only architectures (`PlanHost`).
+pub fn PlanHost(comptime Spec: type) type {
+    const arch_field = Spec.arch_field;
+    const plan_mod = Spec.plan_mod;
+    const state_mod = Spec.state_mod;
+    const ModelT = Spec.Model;
+    const SampleHost = SampleAndForwardHost(Spec);
+
+    return struct {
+        pub const sampleBegin = SampleHost.sampleBegin;
+        pub const sampleToken = SampleHost.sampleToken;
+        pub const sampleForced = SampleHost.sampleForced;
+        pub const sampleEnd = SampleHost.sampleEnd;
+        pub const sampleFail = SampleHost.sampleFail;
+        pub const forwardIds = SampleHost.forwardIds;
+        pub const lmHeadForDraft = SampleHost.lmHeadForDraft;
+        pub const ownsModuleDecodeState = SampleHost.ownsModuleDecodeState;
+
+        pub fn deinit(xfm: *Trunk) void {
+            @field(xfm.arch_state, arch_field).deinit(xfm.allocator);
+            arch_host.deinitHost(xfm);
+        }
+
+        pub fn resetCache(xfm: *Trunk) !void {
+            const st = &@field(xfm.arch_state, arch_field);
+            state_mod.dropVerify(st, false);
+            if (st.model) |m| {
+                const own: ?ModelT.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
+                defer if (own) |l| l.end();
+                m.reset();
+            }
+            return arch_host.resetHost(xfm);
+        }
+
+        pub fn planArena(xfm: *Trunk, chunk: u32) !?u64 {
+            const m = @field(xfm.arch_state, arch_field).model orelse return null;
+            const p = m.recorded orelse m.plans orelse return null;
+            return p.billedArenaBytesWith(try plan_mod.regionAt(m, p, @min(chunk, p.reach)));
+        }
+
+        pub fn planBuild(xfm: *Trunk, comptime planRecordFn: anytype) !void {
+            const m = @field(xfm.arch_state, arch_field).model orelse return Spec.ModelMissingErr;
+            if (m.plans != null) return;
+            try planRecordFn(xfm, null);
+            const p = m.recorded.?;
+            try plan_mod.makeArena(m, p, @min(prefill_plan.widestPrefillWidth(&xfm.config), p.reach));
+            if (p.envelope_dirty) Spec.saveEnvelope(m, p);
+            m.recorded = null;
+            m.plans = p;
+        }
+
+        pub fn warmDryPipelines(xfm: *Trunk, chunk: u32, beside: u32) !bool {
+            const m = @field(xfm.arch_state, arch_field).model orelse return false;
+            return plan_mod.makeWarmPipelines(m, xfm.allocator, chunk, beside);
+        }
+
+        /// Shared forward framing: enters per-request scope, resets on step 0, checks pos/shape,
+        /// reserves request capacity, transfers token ids to host, drives `plan_mod.run` inside
+        /// `expert_stream` begin/finish, updates vision splice offset, runs optional post-forward
+        /// drafter priming, and reshapes `.last` logits to `[1, 1, vocab]`.
+        pub fn forward(xfm: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
+            const m = @field(xfm.arch_state, arch_field).model orelse return Spec.ModelMissingErr;
+            const scope = m.enterForward(state_mod.requestOf(ctx));
+            defer scope.endForward();
+            const r = m.req();
+            if (ctx.cache.step == 0) {
+                state_mod.dropVerifyReq(m, r, false);
+                try Spec.resetColdRequest(m, r, ctx.cache.config);
+            }
+            if (r.pos != ctx.cache.step) return Spec.CachePositionMismatchErr;
+            const shape = mlx.getShape(ids);
+            if (shape.len != 2 or shape[0] != 1) return Spec.InvalidInputErr;
+            const n: usize = @intCast(shape[1]);
+            if (ctx.cache.end_tokens > 0) {
+                try m.reserveFor(@max(ctx.cache.end_tokens, r.pos + n));
+            } else if (comptime @hasDecl(Spec, "reserveWhenPlanned")) {
+                if (m.plans != null and r.needsReserve(r.pos + n)) {
+                    try m.reserveFor(@max(r.reach, r.pos + n));
+                }
+            }
+            var flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(flat);
+            try mlx.check(mlx.mlx_astype(&flat, ids, .uint32, xfm.s));
+            try mlx.check(mlx.mlx_array_eval(flat));
+            const host = (mlx.mlx_array_data_uint32(flat) orelse return Spec.InvalidInputErr)[0..n];
+            if (xfm.expert_stream) |engine| engine.beginForward();
+            const vision: ?ModelT.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
+            const spliced = if (vision) |v| m.splicesImage(host, v) else false;
+
+            const want_prime: usize = if (comptime @hasDecl(Spec, "beforeRunPrime"))
+                Spec.beforeRunPrime(xfm, m, n, ctx.prefill_rest, spliced)
+            else
+                0;
+            defer if (comptime @hasDecl(Spec, "clearPrime")) Spec.clearPrime(m);
+
+            const logits = blk: {
+                defer if (xfm.expert_stream) |engine| engine.finishForward(n);
+                break :blk try plan_mod.run(m, host, vision, if (ctx.skip_lm_head) .hidden_last else .last);
+            };
+            ctx.cache.step = r.pos;
+            if (spliced) ctx.vision_splice_offset += std.mem.count(u32, host, &.{Spec.imageTokenId(m)});
+            if (comptime @hasDecl(Spec, "afterRunPrime")) {
+                if (want_prime > 0) {
+                    errdefer _ = mlx.mlx_array_free(logits);
+                    try Spec.afterRunPrime(xfm, m, r, host, want_prime);
+                }
+            }
+            if (ctx.skip_lm_head) return logits;
+            defer _ = mlx.mlx_array_free(logits);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_reshape(&out, logits, &[_]c_int{ 1, 1, mlx.getShape(logits)[1] }, 3, xfm.s));
+            return out;
+        }
+    };
+}
+
+/// Shared `*_plan.zig` mechanical arena dispatch, joined-tick guards, arena mounting,
+/// warm-spec deduplication, and expert-rate hashing.
+pub fn PlanExec(comptime Spec: type) type {
+    const ModelT = Spec.Model;
+    const RequestT = Spec.Request;
+    const PlansT = Spec.Plans;
+    const ReadoutT = Spec.Readout;
+    const SegT = Spec.Seg;
+    const GroupT = Spec.Group;
+    const DrafterT = Spec.Drafter;
+    const DraftT = Spec.Draft;
+    const log_tag = Spec.log_tag;
+
+    return struct {
+        pub fn isNarrowForward(m: *const ModelT, p: *const PlansT, ids: []const u32, vision: ?ModelT.VisionRows, req_: *const RequestT) bool {
+            const verify_max: usize = if (p.drafter != null) @intCast(Spec.verify_rows_max) else 1;
+            return plan.dispatch.narrowForwardFits(.{
+                .rows = ids.len,
+                .max_narrow = verify_max,
+                .kv_matches = std.meta.eql(req_.kv, p.kv),
+                .has_vision = m.splicesImage(ids, vision),
+            });
+        }
+
+        pub fn run(m: *ModelT, ids: []const u32, vision: ?ModelT.VisionRows, readout: ReadoutT) !mlx.mlx_array {
+            const p = m.plans orelse return m.forwardServed(ids, vision, readout);
+            const req_ = m.reqConst();
+            if (m.bound) |r| if (!m.isParkedSeat(r) and m.logits_fixed[0] != null) try m.makeRequestLogits(r);
+            const kind: plan.dispatch.ExecKind = if (isNarrowForward(m, p, ids, vision, req_)) .narrow else .wide;
+            const at = req_.pos;
+            var guard = try plan.dispatch.enterArena(&p.host, kind, 0);
+            defer guard.deinit();
+            const logits = blk: {
+                const scope: ?GemmScope = if (kind == .wide) try GemmScope.begin() else null;
+                defer if (scope) |sc| sc.end();
+                break :blk m.forwardServed(ids, vision, readout);
+            } catch |e| {
+                guard.deinit();
+                if (plan.dispatch.logArenaRefusal(log_tag, ids.len, at, p.region_rows)) return error.WideFull;
+                return e;
+            };
+            errdefer _ = mlx.mlx_array_free(logits);
+            try guard.finish();
+            return logits;
+        }
+
+        pub fn runDraftBatchSerial(
+            m: *ModelT,
+            d: *const DrafterT,
+            reqs: []const *RequestT,
+            t1s: []const u32,
+            n_use: usize,
+            comptime runDraftLimitFn: fn (*ModelT, *const DrafterT, u32, ?usize) anyerror!DraftT,
+            out_drafts: []DraftT,
+        ) !void {
+            var made: usize = 0;
+            errdefer for (out_drafts[0..made]) |*b| b.deinit();
+            for (reqs, t1s, out_drafts) |r, t1, *dst| {
+                const lent = m.lend(r);
+                defer lent.end();
+                dst.* = try runDraftLimitFn(m, d, t1, n_use);
+                made += 1;
+            }
+        }
+
+        pub fn beginJoined(m: *ModelT, segs: []const SegT) !ArenaHost.NarrowGuard {
+            const p = m.plans orelse return Spec.ModelMissingErr;
+            for (segs) |sg| if (!std.meta.eql(sg.request.kv, p.kv)) {
+                log.err(log_tag ++ " a joined tick's request holds a kv the load's plans do not: refused, never served in the wide region\n", .{});
+                return Spec.JoinedKvUnplannedErr;
+            };
+            const cap_by_slots = if (@hasDecl(Spec, "cap_joined_by_slots")) Spec.cap_joined_by_slots else true;
+            const max_plain = if (cap_by_slots) @min(p.joined, Spec.max_joined_slots) else p.joined;
+            if (segs.len > max_plain) {
+                log.err(log_tag ++ " a joined tick of {d} rows: the load plans plain joined ticks up to {d}\n", .{ segs.len, max_plain });
+                return Spec.RowsWidthErr;
+            }
+            if (comptime @hasDecl(Spec, "reserve_joined_requests") and Spec.reserve_joined_requests) {
+                for (segs) |sg| if (sg.request.needsReserve(sg.request.pos + 1)) {
+                    const lent = m.lend(sg.request);
+                    defer lent.end();
+                    try m.reserveFor(@max(sg.request.reach, sg.request.pos + 1));
+                };
+            }
+            if (m.logits_fixed[0] != null) for (segs) |sg| try m.makeRequestLogits(sg.request);
+            return p.host.beginNarrow();
+        }
+
+        pub fn endJoined(guard: *ArenaHost.NarrowGuard, segs: []const SegT) !void {
+            guard.finish() catch |e| {
+                for (segs) |sg| sg.request.reset();
+                return e;
+            };
+        }
+
+        pub fn beginJoinedGroups(m: *ModelT, groups: []const GroupT) !ArenaHost.NarrowGuard {
+            const p = m.plans orelse return Spec.ModelMissingErr;
+            var total_rows: usize = 0;
+            for (groups) |g| {
+                if (!std.meta.eql(g.request.kv, p.kv)) {
+                    log.err(log_tag ++ " a joined group tick's request holds a kv the load's plans do not: refused, never served in the wide region\n", .{});
+                    return Spec.JoinedKvUnplannedErr;
+                }
+                total_rows += g.ids.len;
+            }
+            const cap_by_slots = if (@hasDecl(Spec, "cap_joined_by_slots")) Spec.cap_joined_by_slots else true;
+            if ((cap_by_slots and groups.len > Spec.max_joined_slots) or total_rows > p.joined) {
+                log.err(log_tag ++ " a joined group tick of {d} slots / {d} rows: the load plans up to {d} slots / {d} rows\n", .{ groups.len, total_rows, Spec.max_joined_slots, p.joined });
+                return Spec.RowsWidthErr;
+            }
+            if (comptime @hasDecl(Spec, "reserve_joined_requests") and Spec.reserve_joined_requests) {
+                for (groups) |g| if (g.request.needsReserve(g.request.pos + g.ids.len)) {
+                    const lent = m.lend(g.request);
+                    defer lent.end();
+                    try m.reserveFor(@max(g.request.reach, g.request.pos + g.ids.len));
+                };
+            }
+            if (m.logits_fixed[0] != null) for (groups) |g| try m.makeRequestLogits(g.request);
+            return p.host.beginNarrow();
+        }
+
+        pub fn endJoinedGroups(guard: *ArenaHost.NarrowGuard, groups: []const GroupT) !void {
+            guard.finish() catch |e| {
+                for (groups) |g| g.request.reset();
+                return e;
+            };
+        }
+
+        pub fn makeArena(
+            m: *ModelT,
+            p: *PlansT,
+            wide_rows: usize,
+            comptime regionAtFn: fn (*ModelT, *PlansT, usize) anyerror!plan.region.Need,
+        ) !void {
+            const wide_need: plan.region.Need = if (wide_rows > 0) try regionAtFn(m, p, wide_rows) else .{};
+            p.region = wide_need;
+            p.region_rows = wide_rows;
+            try p.host.mount(p.narrow, wide_need.max(p.encode), p.alignment, p.guard, null, .within_wide);
+            const layout = p.layoutWith(wide_need);
+            plan.arena_host.logArenaReady(log_tag, layout, p.host.narrowBytes(), wide_rows);
+        }
+
+        pub fn appendUniqueWarmSpec(
+            comptime WarmSpecT: type,
+            list: *std.ArrayList(WarmSpecT),
+            gpa: std.mem.Allocator,
+            reach: usize,
+            spec: WarmSpecT,
+        ) !void {
+            if (spec.rows == 0 or spec.rows > reach or spec.n + spec.rows > reach) return;
+            if (spec.readout == .all and spec.rows > @as(usize, @intCast(Spec.verify_rows_max))) return;
+            for (list.items) |existing| if (std.meta.eql(existing, spec)) return;
+            try list.append(gpa, spec);
+        }
+
+        pub fn expertRatesHash(m: *const ModelT) [16]u8 {
+            var d: manifest.Digest = .{};
+            const n_layers = Spec.layerCount(m);
+            if (m.experts) |eng| {
+                d.addInt("exl3 n", eng.geometry.exl3_n);
+                const mask = eng.geometry.exl3_rates orelse 0;
+                d.addInt("exl3 rates lo", @truncate(mask));
+                d.addInt("exl3 rates hi", @truncate(mask >> 64));
+                for (0..n_layers) |l| {
+                    if (!Spec.isMoeLayer(m, l)) continue;
+                    const pools = eng.layerPools(@intCast(l));
+                    d.addInt("groups", pools.groupCount());
+                    for (0..pools.groupCount()) |g| {
+                        d.addInt("slots", pools.slotsOf(g));
+                        d.addInt("kept", pools.keptOf(g));
+                    }
+                }
+            } else {
+                for (0..n_layers) |l| {
+                    if (Spec.residentRateBank(m, l)) |rb| {
+                        d.addInt("rb groups", rb.count);
+                        for (0..rb.count) |g| {
+                            d.addInt("rg0", rb.rates[g][0]);
+                            d.addInt("rg1", rb.rates[g][1]);
+                            d.addInt("rg2", rb.rates[g][2]);
+                        }
+                    }
+                }
+            }
+            return d.hex();
+        }
+
+        pub fn recordPasses(
+            comptime ProbeT: type,
+            m: *ModelT,
+            gpa: std.mem.Allocator,
+            probe: ProbeT,
+            reach: usize,
+            fill: core.Fill,
+            ids: plan.probe.Ids,
+            comptime recordPassFn: fn (*ModelT, std.mem.Allocator, ProbeT, usize, core.Fill, plan.probe.Ids, *plan.Driver) anyerror!plan_trace.Trace,
+        ) !plan.probe.Passes {
+            const Ctx = struct { m: *ModelT, probe: ProbeT, reach: usize, fill: core.Fill, ids: plan.probe.Ids };
+            const runOne = struct {
+                fn f(c: Ctx, alloc: std.mem.Allocator, driver: *plan.Driver) !plan_trace.Trace {
+                    return recordPassFn(c.m, alloc, c.probe, c.reach, c.fill, c.ids, driver);
+                }
+            }.f;
+            return plan.probe.recordPasses(gpa, Ctx{ .m = m, .probe = probe, .reach = reach, .fill = fill, .ids = ids }, runOne);
+        }
+
+        pub fn recordChecked(
+            comptime ProbeT: type,
+            m: *ModelT,
+            gpa: std.mem.Allocator,
+            probe: ProbeT,
+            reach: usize,
+            comptime recordPassFn: fn (*ModelT, std.mem.Allocator, ProbeT, usize, core.Fill, plan.probe.Ids, *plan.Driver) anyerror!plan_trace.Trace,
+        ) !plan.probe.Passes {
+            const Seed = struct { fill: core.Fill, ids: plan.probe.Ids };
+            const Ctx = struct { m: *ModelT, probe: ProbeT, reach: usize };
+            const runOne = struct {
+                fn f(c: Ctx, alloc: std.mem.Allocator, seed: Seed, driver: *plan.Driver) !plan_trace.Trace {
+                    return recordPassFn(c.m, alloc, c.probe, c.reach, seed.fill, seed.ids, driver);
+                }
+            }.f;
+            var mm: plan.probe.Mismatch = undefined;
+            return plan.probe.recordChecked(
+                gpa,
+                Seed{ .fill = .zeros, .ids = .zeros },
+                Seed{ .fill = .ramp, .ids = .spread },
+                &mm,
+                Ctx{ .m = m, .probe = probe, .reach = reach },
+                runOne,
+            ) catch |e| switch (e) {
+                error.ProbeDataSteers => {
+                    plan.probe.logDataSteers(log_tag, probe.rows, probe.n, mm);
+                    return Spec.PlanDataSteersErr;
+                },
+                else => return e,
+            };
+        }
+
+        pub fn recordForwardPass(
+            comptime ProbeT: type,
+            m: *ModelT,
+            gpa: std.mem.Allocator,
+            probe: ProbeT,
+            reach: usize,
+            fill: core.Fill,
+            ids_kind: plan.probe.Ids,
+            driver: *plan.Driver,
+        ) !plan_trace.Trace {
+            const own = m.lendOwn();
+            defer own.end();
+            const keep_was = m.keep_hidden;
+            defer m.keep_hidden = keep_was;
+            m.keep_hidden = probe.keep_hidden;
+            const kv_was = m.own.kv;
+            defer m.own.kv = kv_was;
+            m.own.kv = probe.kv;
+            const held = m.logits_fixed;
+            const turn = m.logits_turn;
+            m.logits_fixed = .{ null, null };
+            defer {
+                m.freeLogitsBlocks();
+                m.logits_fixed = held;
+                m.logits_turn = turn;
+            }
+            m.reset();
+            defer m.reset();
+            var img_rows_arr: ?mlx.mlx_array = null;
+            defer if (img_rows_arr) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+            const splice_count: usize = if (Spec.canSpliceVision(m) and probe.image_rows > 0) @min(@as(usize, probe.image_rows), probe.rows) else 0;
+            {
+                var rec = plan.Recorder.begin(gpa);
+                defer rec.deinit();
+                var state_driver: plan.Driver = .{ .gpa = gpa };
+                defer state_driver.deinit();
+                try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
+                defer core.endRecording() catch {};
+                try m.dryState(probe.n, reach);
+                if (held[0] != null) try m.makeLogitsBlocks();
+                if (splice_count > 0) {
+                    var z = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(z);
+                    const sh = [_]c_int{ 1, @intCast(splice_count + 1), @intCast(Spec.hiddenDim(m)) };
+                    try mlx.check(mlx.mlx_zeros(&z, &sh, 3, Spec.vision_image_dtype, m.s));
+                    img_rows_arr = z;
+                }
+            }
+            const ids = try gpa.alloc(u32, probe.rows);
+            defer gpa.free(ids);
+            Spec.spreadIds(&m.config, ids, ids_kind);
+            if (splice_count > 0) {
+                @memset(ids[0..splice_count], Spec.imageTokenId(m));
+            }
+            const vision: ?ModelT.VisionRows = if (img_rows_arr) |a| .{ .rows = a, .offset = 1 } else null;
+            const wide_ok = probe.phase == .wide or probe.rows > @as(usize, @intCast(Spec.verify_rows_max)) or splice_count > 0;
+            var rec = plan.Recorder.begin(gpa);
+            defer rec.deinit();
+            {
+                try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
+                defer core.endRecording() catch {};
+                const scope = if (wide_ok) try GemmScope.begin() else null;
+                defer if (scope) |sc| sc.end();
+                const lg = try m.forwardServed(ids, vision, probe.readout);
+                if (probe.readout != .none) _ = mlx.mlx_array_free(lg);
+            }
+            return rec.end() catch |e| {
+                if (e == error.PlanEscape) {
+                    const at = rec.escape.?;
+                    log.err(log_tag ++ " an ask of {d} B outlives a forward of {d} rows at {d} (ordinal {d})\n", .{ rec.asks.items[at].bytes, probe.rows, probe.n, at });
+                }
+                return e;
+            };
+        }
+
+        pub fn recordJoinedPass(
+            comptime ProbeT: type,
+            m: *ModelT,
+            gpa: std.mem.Allocator,
+            probe: ProbeT,
+            n: usize,
+            reach: usize,
+            fill: core.Fill,
+            ids_kind: plan.probe.Ids,
+            driver: *plan.Driver,
+        ) !plan_trace.Trace {
+            const max_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+            if (n == 0 or n > max_rows) return Spec.RowsWidthErr;
+            const own = m.lendOwn();
+            defer own.end();
+            const keep_was = m.keep_hidden;
+            defer m.keep_hidden = keep_was;
+            m.keep_hidden = probe.keep_hidden;
+            const reqs = try gpa.alloc(RequestT, n);
+            defer gpa.free(reqs);
+            var made: usize = 0;
+            defer for (reqs[0..made]) |*r| r.deinit();
+            var segs: [max_rows]SegT = undefined;
+            var ids: [max_rows]u32 = undefined;
+            m.reset();
+            defer m.reset();
+            {
+                var rec = plan.Recorder.begin(gpa);
+                defer rec.deinit();
+                var state_driver: plan.Driver = .{ .gpa = gpa };
+                defer state_driver.deinit();
+                try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
+                defer core.endRecording() catch {};
+                for (0..n) |i| {
+                    reqs[i] = try Spec.initDryRequest(gpa, m, probe.kv);
+                    made = i + 1;
+                    const lent = m.lend(&reqs[i]);
+                    defer lent.end();
+                    const ni = if (probe.ns.len > 0) probe.ns[i] else probe.n;
+                    try m.dryState(ni, reach);
+                }
+            }
+            var rec = plan.Recorder.begin(gpa);
+            defer rec.deinit();
+            {
+                try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
+                defer core.endRecording() catch {};
+                const push = m.pushRowsLmHeadNax(if (probe.lm_head_nax) true else null);
+                defer push.end();
+                const scope = try GemmScope.begin();
+                defer scope.end();
+                Spec.spreadIds(&m.config, ids[0..n], ids_kind);
+                for (0..n) |i| segs[i] = .{ .request = &reqs[i], .id = ids[i] };
+                const joined = try Spec.extendRows(m, segs[0..n]);
+                _ = mlx.mlx_array_free(joined);
+            }
+            return rec.end() catch |e| {
+                if (e == error.PlanEscape) {
+                    const at = rec.escape.?;
+                    log.err(log_tag ++ " an ask of {d} B outlives a joined tick of {d} rows at {d} (ordinal {d})\n", .{ rec.asks.items[at].bytes, n, probe.n, at });
+                }
+                return e;
+            };
+        }
+
+        pub fn recordJoinedGroupsPass(
+            comptime ProbeT: type,
+            m: *ModelT,
+            gpa: std.mem.Allocator,
+            probe: ProbeT,
+            reach: usize,
+            fill: core.Fill,
+            ids_kind: plan.probe.Ids,
+            driver: *plan.Driver,
+        ) !plan_trace.Trace {
+            const max_slots: usize = Spec.max_joined_slots;
+            const max_w_slot: usize = @intCast(Spec.verify_rows_max);
+            const max_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+            const n = probe.groups.len;
+            if (n == 0 or n > max_slots) return Spec.RowsWidthErr;
+            var total_w: usize = 0;
+            var any_multi = false;
+            for (probe.groups) |w| {
+                if (w == 0 or w > max_w_slot) return Spec.RowsWidthErr;
+                if (w > 1) any_multi = true;
+                total_w += w;
+            }
+            if (total_w > max_rows) return Spec.RowsWidthErr;
+            const own = m.lendOwn();
+            defer own.end();
+            const keep_was = m.keep_hidden;
+            defer m.keep_hidden = keep_was;
+            m.keep_hidden = if (comptime @hasDecl(Spec, "force_keep_hidden_on_multi_group") and Spec.force_keep_hidden_on_multi_group)
+                (probe.keep_hidden or any_multi)
+            else
+                probe.keep_hidden;
+            const held = m.logits_fixed;
+            const turn = m.logits_turn;
+            m.logits_fixed = .{ null, null };
+            defer {
+                m.freeLogitsBlocks();
+                m.logits_fixed = held;
+                m.logits_turn = turn;
+            }
+            const reqs = try gpa.alloc(RequestT, n);
+            defer gpa.free(reqs);
+            var made: usize = 0;
+            defer for (reqs[0..made]) |*r| r.deinit();
+            var ids: [max_slots][max_w_slot]u32 = undefined;
+            var groups: [max_slots]GroupT = undefined;
+            m.reset();
+            defer m.reset();
+            {
+                var rec = plan.Recorder.begin(gpa);
+                defer rec.deinit();
+                var state_driver: plan.Driver = .{ .gpa = gpa };
+                defer state_driver.deinit();
+                try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
+                defer core.endRecording() catch {};
+                for (0..n) |i| {
+                    reqs[i] = try Spec.initDryRequest(gpa, m, probe.kv);
+                    made = i + 1;
+                    const lent = m.lend(&reqs[i]);
+                    defer lent.end();
+                    const ni = if (probe.ns.len > 0) probe.ns[i] else probe.n;
+                    try m.dryState(ni, reach);
+                    try m.makeRequestLogits(&reqs[i]);
+                }
+                if (held[0] != null) try m.makeLogitsBlocks();
+            }
+            var rec = plan.Recorder.begin(gpa);
+            defer rec.deinit();
+            {
+                try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
+                defer core.endRecording() catch {};
+                const push = m.pushRowsLmHeadNax(if (probe.lm_head_nax) true else null);
+                defer push.end();
+                const scope = try GemmScope.begin();
+                defer scope.end();
+                for (0..n) |i| {
+                    const w: usize = probe.groups[i];
+                    Spec.spreadIds(&m.config, ids[i][0..w], ids_kind);
+                    groups[i] = .{ .request = &reqs[i], .ids = ids[i][0..w] };
+                }
+                const joined = try Spec.extendGroups(m, groups[0..n]);
+                var start: usize = 0;
+                for (groups[0..n], 0..) |g, i| {
+                    const w_i: usize = probe.groups[i];
+                    const v = try Spec.writeGroupBlock(m, g.request, joined, @intCast(start), @intCast(start + w_i), w_i, m.s);
+                    _ = mlx.mlx_array_free(v);
+                    start += w_i;
+                }
+                _ = mlx.mlx_array_free(joined);
+            }
+            return rec.end() catch |e| {
+                if (e == error.PlanEscape) {
+                    const at = rec.escape.?;
+                    log.err(log_tag ++ " an ask of {d} B outlives a joined groups tick of {d} rows at {d} (ordinal {d})\n", .{ rec.asks.items[at].bytes, probe.rows, probe.n, at });
+                }
+                return e;
+            };
+        }
+    };
+}
+
+/// Shared `*_drafter.zig` mechanical glue for Cooler architectures using `drafter_round.Rounds(Hooks)`.
+pub fn CoolerDrafter(comptime Spec: type) type {
+    const arch_field = Spec.arch_field;
+    const state_mod = Spec.state_mod;
+    const plan_mod = Spec.plan_mod;
+    const head_mod = Spec.head_mod;
+    const RequestT = Spec.Request;
+    const DraftT = Spec.Draft;
+    const VerifyT = Spec.Verify;
+    const max_rows: usize = Spec.max_rows;
+
+    return struct {
+        pub const kinds = head_mod.kinds;
+        pub const head_kind = head_mod.head_kind;
+        pub const Head = head_mod.Head;
+        pub const headOf = head_mod.headOf;
+
+        pub fn groupEligible(gen: *const Generator) bool {
+            if (!gen.drafter_on or gen.done or gen.spec_disabled_runtime) return false;
+            if (gen.sampling.constraint != null or sampler.penaltyActive(gen.sampling)) return false;
+            if (gen.sampling.think_bound != null or gen.sampling.call_force != null) return false;
+            return !gen.samplesSync();
+        }
+
+        pub fn draftBlock(xfm: *Trunk, ctx: *ForwardCtx, t1: u32) !Hooks.Draft {
+            return Hooks.draft(xfm, ctx, t1);
+        }
+
+        pub fn draftBatch(
+            xfm: *Trunk,
+            ctxs: []const *ForwardCtx,
+            t1s: []const u32,
+            max_drafts: usize,
+            out: []Hooks.Draft,
+        ) !void {
+            const st = &@field(xfm.arch_state, arch_field);
+            const m = st.model orelse return Spec.ModelMissingErr;
+            const d = &(st.drafter orelse return Spec.DrafterMissingErr);
+            const n = ctxs.len;
+            if (n == 0 or n > Spec.max_batch_slots or t1s.len != n or out.len != n) return Spec.RowsWidthErr;
+            const cap = if (comptime @hasDecl(Spec, "clampBatchDrafts")) Spec.clampBatchDrafts(d, max_drafts) else max_drafts;
+            var reqs: [Spec.max_batch_slots]*RequestT = undefined;
+            for (ctxs, 0..) |ctx, i| {
+                const req = state_mod.requestOf(ctx) orelse return Spec.NoRequestErr;
+                if (req.pos != ctx.cache.step) return Spec.CachePositionMismatchErr;
+                reqs[i] = req;
+            }
+            return plan_mod.runDraftBatch(m, d, reqs[0..n], t1s, cap, out);
+        }
+
+        pub fn beginGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, ids: []const u32) !void {
+            const st = &@field(xfm.arch_state, arch_field);
+            const m = st.model orelse return Spec.ModelMissingErr;
+            const scope = m.enterForward(state_mod.requestOf(ctx));
+            defer scope.endForward();
+            const r = m.req();
+            if (r.pos != ctx.cache.step) return Spec.CachePositionMismatchErr;
+            if (ids.len == 0 or ids.len > max_rows) return error.SpecDecodeUnsupported;
+            if (r.verify != null) return Spec.VerifyOpenErr;
+            if (comptime @hasDecl(Spec, "ensureVerifyReserve")) {
+                try Spec.ensureVerifyReserve(m, r, ctx, ids.len);
+            }
+            var v: VerifyT = .{
+                .mark = if (ids.len > 1) try m.markSpan(ids.len) else null,
+                .ids = @splat(0),
+                .n = ids.len,
+            };
+            @memcpy(v.ids[0..ids.len], ids);
+            r.verify = v;
+        }
+
+        pub fn finishGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
+            return Hooks.finish(xfm, ctx, accepted);
+        }
+
+        pub const Hooks = struct {
+            pub const Draft = DraftT;
+            pub const row_grammar = @import("../text/row_grammar.zig");
+            pub const max_verify_rows: u8 = max_rows;
+            pub const diag_env = Spec.diag_env;
+            pub const copy_narrow: usize = Spec.copy_narrow;
+            pub const gate_non_exact: bool = if (@hasDecl(Spec, "gate_non_exact")) Spec.gate_non_exact else false;
+
+            pub fn draft(xfm: *Trunk, ctx: *ForwardCtx, t1: u32) !Draft {
+                return draftMeasured(xfm, ctx, t1, null, null);
+            }
+
+            pub fn draftMeasured(
+                xfm: *Trunk,
+                ctx: *ForwardCtx,
+                t1: u32,
+                limit: ?u32,
+                meter: ?*round_meter.RoundMeter,
+            ) !Draft {
+                _ = meter;
+                const st = &@field(xfm.arch_state, arch_field);
+                const m = st.model orelse return Spec.ModelMissingErr;
+                const d = &(st.drafter orelse return Spec.DrafterMissingErr);
+                const scope = m.enterForward(state_mod.requestOf(ctx));
+                defer scope.endForward();
+                if (m.reqConst().pos != ctx.cache.step) return Spec.CachePositionMismatchErr;
+                const lim: ?usize = if (comptime @hasDecl(Spec, "resolveDraftLimit"))
+                    Spec.resolveDraftLimit(d, limit)
+                else if (limit) |l|
+                    @as(usize, l)
+                else
+                    null;
+                return plan_mod.runDraftLimit(m, d, t1, lim);
+            }
+
+            pub fn verify(xfm: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.mlx_array {
+                const st = &@field(xfm.arch_state, arch_field);
+                const m = st.model orelse return Spec.ModelMissingErr;
+                const scope = m.enterForward(state_mod.requestOf(ctx));
+                defer scope.endForward();
+                const r = m.req();
+                if (r.pos != ctx.cache.step) return Spec.CachePositionMismatchErr;
+                if (ids.len == 0 or ids.len > max_rows) return error.SpecDecodeUnsupported;
+                if (r.verify != null) return Spec.VerifyOpenErr;
+                if (comptime @hasDecl(Spec, "ensureVerifyReserve")) {
+                    try Spec.ensureVerifyReserve(m, r, ctx, ids.len);
+                }
+                var v: VerifyT = .{
+                    .mark = if (ids.len > 1) try m.markSpan(ids.len) else null,
+                    .ids = @splat(0),
+                    .n = ids.len,
+                };
+                @memcpy(v.ids[0..ids.len], ids);
+                // Install `r.verify` before running forward so model hooks observe the open verify;
+                // on any failure, `dropVerifyReq` drops the mark and clears `r.verify`.
+                r.verify = v;
+                errdefer state_mod.dropVerifyReq(m, r, false);
+                if (xfm.expert_stream) |engine| engine.beginForward();
+                defer if (xfm.expert_stream) |engine| engine.finishForward(ids.len);
+                const logits = try plan_mod.run(m, ids, null, .all);
+                defer _ = mlx.mlx_array_free(logits);
+                var out = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_reshape(&out, logits, &[_]c_int{ 1, @intCast(ids.len), mlx.getShape(logits)[1] }, 3, xfm.s));
+                ctx.cache.step = r.pos;
+                return out;
+            }
+
+            pub fn verifyPlain(xfm: *Trunk, ctx: *ForwardCtx, id: u32) !mlx.mlx_array {
+                const st = &@field(xfm.arch_state, arch_field);
+                const m = st.model orelse return Spec.ModelMissingErr;
+                const scope = m.enterForward(state_mod.requestOf(ctx));
+                defer scope.endForward();
+                const r = m.req();
+                if (r.pos != ctx.cache.step) return Spec.CachePositionMismatchErr;
+                if (r.verify != null) return Spec.VerifyOpenErr;
+                if (comptime @hasDecl(Spec, "ensureVerifyReserve")) {
+                    try Spec.ensureVerifyReserve(m, r, ctx, 1);
+                }
+                var v: VerifyT = .{ .mark = null, .ids = @splat(0), .n = 1 };
+                v.ids[0] = id;
+                const was_keep = m.keep_hidden;
+                m.keep_hidden = false;
+                defer m.keep_hidden = was_keep;
+                m.dropHidden();
+                if (comptime @hasDecl(Spec, "onPlainDropHidden")) Spec.onPlainDropHidden(r);
+                if (xfm.expert_stream) |engine| engine.beginForward();
+                defer if (xfm.expert_stream) |engine| engine.finishForward(1);
+                const logits = try plan_mod.run(m, &.{id}, null, .last);
+                defer _ = mlx.mlx_array_free(logits);
+                var out = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_reshape(&out, logits, &[_]c_int{ 1, 1, mlx.getShape(logits)[1] }, 3, xfm.s));
+                r.verify = v;
+                ctx.cache.step = r.pos;
+                return out;
+            }
+
+            pub fn setPlainKeepHidden(xfm: *Trunk, keep: bool) bool {
+                const m = @field(xfm.arch_state, arch_field).model orelse return false;
+                const was = m.keep_hidden;
+                m.keep_hidden = keep;
+                if (!keep and (!m.serves_requests or m.bound != null)) {
+                    m.dropHidden();
+                    if (comptime @hasDecl(Spec, "onPlainDropHidden")) Spec.onPlainDropHidden(m.req());
+                }
+                return was;
+            }
+
+            pub fn hasHandover(xfm: *Trunk, ctx: *ForwardCtx) bool {
+                const m = @field(xfm.arch_state, arch_field).model orelse return false;
+                const r = state_mod.requestOf(ctx) orelse &m.own;
+                return m.hasHandover(r);
+            }
+
+            pub fn abort(xfm: *Trunk, ctx: *ForwardCtx) void {
+                const m = @field(xfm.arch_state, arch_field).model orelse return;
+                const scope = m.enterForward(state_mod.requestOf(ctx));
+                defer scope.endForward();
+                state_mod.dropVerifyReq(m, m.req(), true);
+                ctx.cache.step = 0;
+            }
+
+            pub fn finish(xfm: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
+                const st = &@field(xfm.arch_state, arch_field);
+                const m = st.model orelse return Spec.ModelMissingErr;
+                const scope = m.enterForward(state_mod.requestOf(ctx));
+                defer scope.endForward();
+                const r = m.req();
+                const v = if (r.verify) |*vp| vp else return Spec.VerifyNotOpenErr;
+                const keep = 1 + accepted;
+                if (keep > v.n) return error.SpecDecodeUnsupported;
+                if (keep < v.n) {
+                    if (comptime @hasDecl(Spec, "tryFastKeepRows")) {
+                        if (Hooks.widthExact(xfm) and Spec.tryFastKeepRows(m, &v.mark.?, keep)) {
+                            try m.keepRows(&v.mark.?, keep);
+                        } else {
+                            if (xfm.expert_stream) |engine| engine.beginForward();
+                            defer if (xfm.expert_stream) |engine| engine.finishForward(keep);
+                            try m.rollbackTo(&v.mark.?, v.ids[0..keep]);
+                        }
+                    } else {
+                        if (xfm.expert_stream) |engine| engine.beginForward();
+                        defer if (xfm.expert_stream) |engine| engine.finishForward(keep);
+                        try m.rollbackTo(&v.mark.?, v.ids[0..keep]);
+                    }
+                }
+                var done = r.verify.?;
+                r.verify = null;
+                if (done.mark) |*mk| m.dropMark(mk);
+                if (comptime @hasDecl(Spec, "afterFinishVerify")) {
+                    try Spec.afterFinishVerify(st, m, r, done.ids[0..keep]);
+                }
+                ctx.cache.step = r.pos;
+            }
+
+            pub fn widthExact(xfm: *Trunk) bool {
+                return Spec.widthExact(xfm);
+            }
+
+            pub fn verdictStream(_: *Trunk, s: mlx.mlx_stream) mlx.mlx_stream {
+                return s;
+            }
+
+            pub fn sampledDraws(sampling: sampler.SamplingParams, logits: mlx.mlx_array, rows: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+                const host = mlx.engine.enter(s);
+                defer host.end();
+                if (rows == 0 or rows > Spec.max_verdict_rows or !host.own) return error.SpecDecodeUnsupported;
+                var masked = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(masked);
+                if (sampling.suppress_mask) |mk| try sampler.applySuppressMask(&masked, logits, mk, s);
+                const rows2d = try spec_types.verifyRows2d(if (sampling.suppress_mask != null) masked else logits, @intCast(rows - 1), s);
+                defer _ = mlx.mlx_array_free(rows2d);
+                return sampler.engineDraws(rows2d, sampling, s);
+            }
+
+            pub fn vocab(xfm: *Trunk) usize {
+                return Spec.vocab(xfm);
+            }
+
+            pub fn stageBlock(xfm: *const Trunk) u32 {
+                return head_mod.stageBlock(xfm);
+            }
+
+            pub fn copyArm(xfm: *Trunk) ?drafter_round.CopyArm {
+                return Spec.copyArm(xfm, Hooks.widthExact(xfm));
+            }
+
+            pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
+                return Spec.narrowVerifyMax(xfm);
+            }
+        };
+
+        pub const rounds = drafter_round.Rounds(Hooks);
+        pub const nextDrafterRound = rounds.nextDrafterRound;
+        pub const drafterResumeAfterForced = rounds.drafterResumeAfterForced;
+    };
+}
+
+/// Shared `*_sched.zig` mechanical glue for Cooler architectures with seated prefix records,
+/// joined plain decode, and grouped speculative verify via `group_sched.Runtime`.
+pub fn CoolerSched(comptime Spec: type) type {
+    const arch_field = Spec.arch_field;
+    const arch_tag = Spec.arch_tag;
+    const ModelT = Spec.Model;
+    const RequestT = Spec.Request;
+    const prefix_mod = Spec.prefix_mod;
+    const plan_mod = Spec.plan_mod;
+    const state_mod = Spec.state_mod;
+    const drafter_mod = Spec.drafter_mod;
+    const max_rows: usize = group_policy.max_rows;
+
+    return struct {
+        pub const SeatedHooks = struct {
+            pub const Model = *ModelT;
+            pub const log_tag = Spec.prefix_log_tag;
+            pub const prefix = prefix_mod;
+            pub fn modelOf(xfm: *const Trunk) ?Model {
+                return @field(xfm.arch_state, arch_field).model;
+            }
+            pub fn slotRequest(slot: *Slot) ?*RequestT {
+                return if (slot.request) |*r| r.as(arch_tag) else null;
+            }
+            pub fn liveRec(hc: *pc.HotPrefixCache, seat_idx: usize) *prefix_mod.Live {
+                return &@field(hc.arch, arch_field).recs[seat_idx];
+            }
+        };
+        pub const seated = group_sched.SeatedPrefix(SeatedHooks);
+        pub const slotRequest = SeatedHooks.slotRequest;
+
+        pub fn facts(config: *const ModelConfig) arch_sched.Facts {
+            _ = config;
+            return .{ .always_write_through = true };
+        }
+
+        pub const writeThrough = seated.writeThrough;
+        pub const flushResident = seated.flushResident;
+
+        pub fn coolerRows(config: *const ModelConfig) arch_sched.CoolerRows {
+            const counts = Spec.expertCounts(config);
+            const exclusive_why = "its routed experts stream from SSD without multi-row working-set headroom, or its decode runs off Sushi Cooler";
+            return arch_sched.joinedCoolerRows(.{
+                .expert_resident = config.expert_resident,
+                .experts = counts.experts,
+                .top_k = counts.top_k,
+                .cache_slots = config.expert_cache_slots,
+                .on_engine = cooler_side.onEngine(config),
+                .resident_note = Spec.resident_note,
+                .streamed_note = "streamed expert cache holds working-set headroom for >= 2 rows; joined rows amortize dense trunk and coalesce SSD fills",
+                .streamed_why = exclusive_why,
+                .mlx_why = exclusive_why,
+            });
+        }
+
+        pub fn batches(config: *const ModelConfig) bool {
+            return coolerRows(config).rows > 1;
+        }
+
+        pub fn allowsHostedNarrow(slot: *const Slot) bool {
+            const h = slot.model.handle orelse return false;
+            if (!arch_handle.onEngine(h, slot.model.config)) return true;
+            const xfm = arch_handle.trunk(h);
+            const m = @field(xfm.arch_state, arch_field).model orelse return false;
+            const p = m.plans orelse return false;
+            return group_sched.allowsHostedNarrow(
+                slot,
+                p.host.narrow_arena != null,
+                std.meta.eql(slot.cache.config, p.kv),
+                p.drafter != null,
+                @intCast(Spec.verify_rows_max),
+            );
+        }
+
+        pub fn sampleJoinedRows(
+            xfm: *Trunk,
+            gens: []const *Generator,
+            rows: []const mlx.mlx_array,
+            params: []sampler.SamplingParams,
+            out: []i32,
+        ) !bool {
+            const m = @field(xfm.arch_state, arch_field).model orelse return false;
+            const p = m.plans orelse return false;
+            return group_sched.sampleJoinedRowsWithCap(xfm, &p.sample, p.joined, m.logits_rows, Spec.sample_joined_cap, gens, rows, params, out);
+        }
+
+        pub const max_concurrent_slots: usize = Spec.max_concurrent_slots;
+
+        pub fn rowCap(config: *const ModelConfig) ?usize {
+            return group_sched.rowCapFrom(@min(coolerRows(config).rows, max_concurrent_slots));
+        }
+
+        pub fn padsBatch(config: *const ModelConfig) bool {
+            _ = config;
+            return false;
+        }
+
+        pub const joined_rows_min: usize = 2;
+
+        pub fn tickClass(slot: *const Slot) arch_sched.TickClass {
+            return group_sched.drafterTickClass(slot, modelBatches);
+        }
+
+        pub fn modelBatches(xfm: *const Trunk) bool {
+            const m = @field(xfm.arch_state, arch_field).model orelse return false;
+            return m.serves_requests;
+        }
+
+        pub fn readyToBatch(xfm: *const Trunk, ctx: *ForwardCtx) bool {
+            const m = @field(xfm.arch_state, arch_field).model orelse return true;
+            if (!m.serves_requests) return true;
+            const r = state_mod.requestOf(ctx) orelse return false;
+            return r.pos > 0;
+        }
+
+        pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?arch_sched.BatchArm {
+            for (ctxs) |ctx| if (!readyToBatch(xfm, ctx)) return null;
+            return .{ .moe_positions = false, .advances_offset = true };
+        }
+
+        pub fn joinedCap(xfm: *const Trunk, m: *const ModelT) usize {
+            if (m.plans) |p| return p.joined;
+            const cfg_cap = coolerRows(&xfm.config).rows;
+            if (cfg_cap > 1) return cfg_cap;
+            return Spec.defaultJoinedCap();
+        }
+
+        pub fn slotMaxDrafts(gen: *const Generator, block_drafts: usize, cap: usize, n: usize) usize {
+            return group_sched.slotMaxDrafts(gen, block_drafts, @intCast(Spec.verify_rows_max), cap, n);
+        }
+
+        pub fn groupDraftPlanWidth(block_drafts: usize, cap: usize, nd: usize, max_needed_d: usize) usize {
+            const plan_w: usize = if (nd >= 2) plan_mod.groupDraftWidth(block_drafts, cap, nd) else block_drafts;
+            return @min(plan_w, max_needed_d);
+        }
+
+        pub fn dropVerify(xfm: *Trunk, ctx: *ForwardCtx, reset: bool) void {
+            const m = @field(xfm.arch_state, arch_field).model orelse return;
+            const r = state_mod.requestOf(ctx) orelse return;
+            const lent = m.lend(r);
+            defer lent.end();
+            state_mod.dropVerifyReq(m, r, reset);
+            if (reset) ctx.cache.step = 0;
+        }
+
+        pub const JoinedForwardHooks = struct {
+            pub const Model = *ModelT;
+            pub const Request = *RequestT;
+            pub const Seg = Spec.Seg;
+            pub const Group = Spec.Group;
+            pub const DraftScope = group_sched.BlockDraftScope(Spec.Draft);
+            pub const beginJoined = plan_mod.beginJoined;
+            pub const endJoined = plan_mod.endJoined;
+            pub const beginJoinedGroups = plan_mod.beginJoinedGroups;
+            pub const endJoinedGroups = plan_mod.endJoinedGroups;
+            pub const extendRows = Spec.extendRows;
+            pub const extendGroups = Spec.extendGroups;
+            pub const writeGroupBlock = Spec.writeGroupBlock;
+        };
+        pub const joined_fwd = group_sched.JoinedForward(JoinedForwardHooks);
+
+        pub const GroupTraits = struct {
+            pub const Model = *ModelT;
+            pub const Request = *RequestT;
+            pub const Rounds = drafter_mod.rounds;
+            pub const cost_policy = Spec.cost_policy;
+            pub const joined_rows_min: usize = 2;
+            pub const deferred_tick_obs: bool = true;
+            pub const uniform_widths_in_test: bool = true;
+            pub const NoModelErr = Spec.ModelMissingErr;
+            pub const NoRequestErr = Spec.NoRequestErr;
+            pub const NoGeneratorErr = Spec.NoGeneratorErr;
+            pub const RowsWidthErr = Spec.RowsWidthErr;
+            pub const DraftScope = group_sched.BlockDraftScope(Spec.Draft);
+
+            pub fn modelOf(xfm: *const Trunk) ?Model {
+                return @field(xfm.arch_state, arch_field).model;
+            }
+
+            pub fn groupSched(xfm: *Trunk) *group_policy.GroupSchedState {
+                return &@field(xfm.arch_state, arch_field).group_sched;
+            }
+
+            pub fn requestOf(ctx: *const ForwardCtx) ?Request {
+                return state_mod.requestOf(ctx);
+            }
+
+            pub fn hasDrafter(xfm: *const Trunk) bool {
+                return @field(xfm.arch_state, arch_field).drafter != null;
+            }
+
+            pub fn groupsAllowed(xfm: *const Trunk) bool {
+                return hasDrafter(xfm) and (!builtin.is_test or Spec.groupsOnForTest());
+            }
+
+            pub fn joinedCap(xfm: *const Trunk, m: Model) usize {
+                return @This().joinedCapImpl(xfm, m);
+            }
+
+            fn joinedCapImpl(xfm: *const Trunk, m: Model) usize {
+                if (m.plans) |p| return p.joined;
+                const cfg_cap = coolerRows(&xfm.config).rows;
+                if (cfg_cap > 1) return cfg_cap;
+                return Spec.defaultJoinedCap();
+            }
+
+            pub fn plainRowsCap(m: Model) usize {
+                return Spec.plainRowsCap(m);
+            }
+
+            pub fn draftBlockLen(m: Model) usize {
+                return Spec.draftBlockLen(m);
+            }
+
+            pub fn groupFitsCap(m: Model, cap: usize, n: usize) bool {
+                return n <= max_concurrent_slots and Spec.groupBudget(Spec.draftBlockLen(m), cap, n) >= 2;
+            }
+
+            pub fn groupEligible(gen: *const Generator) bool {
+                return drafter_mod.groupEligible(gen);
+            }
+
+            pub fn slotReadyToDraft(m: Model, gen: *const Generator, _: *const ForwardCtx, req: Request) bool {
+                return m.keep_hidden and group_sched.slotWantsGroupDraft(gen, groupEligible(gen)) and m.hasHandover(req);
+            }
+
+            pub fn lmHeadNaxEligible(m: Model) bool {
+                return Spec.lmHeadNaxEligible(m);
+            }
+
+            pub fn hasOpenVerify(req: Request) bool {
+                return req.verify != null;
+            }
+
+            pub fn requestPos(req: Request) ?usize {
+                return req.pos;
+            }
+
+            pub fn samplePlanned(m: Model, _: *const DraftScope) bool {
+                return if (m.plans) |p| p.sample.planned else false;
+            }
+
+            pub fn verdictStream(_: *Trunk, s: mlx.mlx_stream) mlx.mlx_stream {
+                return s;
+            }
+
+            pub fn resetRequest(m: Model, req: Request) void {
+                const lent = m.lend(req);
+                defer lent.end();
+                m.reset();
+            }
+
+            pub fn dropGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, rollback_reset: bool) void {
+                dropVerify(xfm, ctx, rollback_reset);
+            }
+
+            pub fn onPlainForwardEnter(_: *group_policy.GroupSchedState, _: usize) void {
+                if (builtin.is_test) state_mod.joined_ticks_for_test += 1;
+            }
+
+            pub const forwardPlain = joined_fwd.forwardPlain;
+
+            pub fn draftGroup(
+                sch: *Scheduler,
+                xfm: *Trunk,
+                m: Model,
+                _: *group_policy.GroupSchedState,
+                batch: []const *Slot,
+                ctxs: []const *ForwardCtx,
+                reqs: []const Request,
+                wants_draft: []const bool,
+                cap: usize,
+                scope: *DraftScope,
+            ) !?group_policy.PlainReason {
+                const block_drafts = Spec.draftBlockLen(m);
+                if (block_drafts == 0) return .ineligible;
+                const n = batch.len;
+                var draft_ctxs: [max_rows]*ForwardCtx = undefined;
+                var draft_t1s: [max_rows]u32 = undefined;
+                var draft_slot_idx: [max_rows]usize = undefined;
+                var max_needed_d: usize = 0;
+                var nd: usize = 0;
+                for (batch, ctxs, 0..) |slot, ctx, i| {
+                    if (!wants_draft[i]) continue;
+                    const gen = &slot.legacy_gen.?;
+                    const max_d = slotMaxDrafts(gen, block_drafts, cap, n);
+                    if (max_d == 0) continue;
+                    scope.slot_draft_idx[i] = nd;
+                    scope.slot_max_d[i] = max_d;
+                    draft_ctxs[nd] = ctx;
+                    draft_t1s[nd] = gen.next_token_id;
+                    draft_slot_idx[nd] = i;
+                    max_needed_d = @max(max_needed_d, max_d);
+                    nd += 1;
+                }
+                if (nd == 0 or max_needed_d == 0) return .ineligible;
+
+                const draft_w: usize = groupDraftPlanWidth(block_drafts, cap, nd, max_needed_d);
+                if (draft_w == 0) return .cap;
+
+                var draft_timer = io_util.Stopwatch.init(sch.io);
+                if (comptime builtin.is_test and @hasDecl(Spec, "onTestDraftBatch")) {
+                    Spec.onTestDraftBatch(draft_w);
+                }
+                try drafter_mod.draftBatch(xfm, draft_ctxs[0..nd], draft_t1s[0..nd], draft_w, scope.blocks[0..nd]);
+                scope.n_drafting = nd;
+                scope.draft_ns = draft_timer.read();
+
+                if (comptime builtin.is_test and @hasDecl(Spec, "afterTestDraftBatch")) {
+                    Spec.afterTestDraftBatch(batch, reqs, draft_slot_idx[0..nd], scope.blocks[0..nd]);
+                }
+                return null;
+            }
+
+            pub fn fillSlotBounds(
+                m: Model,
+                gs: *const group_policy.GroupSchedState,
+                batch: []const *Slot,
+                scope: *const DraftScope,
+                cap: usize,
+                n: usize,
+                min_rows_slot: []usize,
+                max_rows_slot: []usize,
+                prob_buf: *[max_rows][max_rows]f32,
+                prob_slices: [][]const f32,
+                desired_rows: []usize,
+            ) void {
+                const block_drafts = Spec.draftBlockLen(m);
+                const budget = Spec.groupBudget(block_drafts, cap, n);
+                const use_narrow = m.plans != null;
+                var narrow_templates: [plan_mod.max_group_templates][max_rows]u16 = undefined;
+                const n_narrow_tpl: usize = if (use_narrow) plan_mod.groupWidthTemplates(block_drafts, cap, n, &narrow_templates) else 0;
+                var draft_ids: [max_rows][]const u32 = undefined;
+                var draft_confs: [max_rows][]const f32 = undefined;
+                for (0..scope.n_drafting) |d| {
+                    draft_ids[d] = scope.idsFor(d);
+                    draft_confs[d] = scope.confFor(d);
+                }
+                group_sched.fillTemplateSlotBounds(
+                    gs,
+                    batch,
+                    scope.slot_draft_idx[0..n],
+                    scope.slot_max_d[0..n],
+                    draft_ids[0..scope.n_drafting],
+                    draft_confs[0..scope.n_drafting],
+                    budget,
+                    cap,
+                    use_narrow,
+                    narrow_templates[0..n_narrow_tpl],
+                    min_rows_slot,
+                    max_rows_slot,
+                    prob_buf,
+                    prob_slices,
+                    desired_rows,
+                );
+            }
+
+            pub fn finalizeWidths(
+                m: Model,
+                gs: *group_policy.GroupSchedState,
+                n: usize,
+                cap: usize,
+                any_forced: bool,
+                min_rows_slot: []const usize,
+                max_rows_slot: []const usize,
+                prob_slices: []const []const f32,
+                desired_rows: []const usize,
+                perm: []usize,
+                final_rows: []usize,
+            ) group_sched.FinalizeWidthsDecision {
+                const use_narrow = m.plans != null;
+                var narrow_templates: [plan_mod.max_group_templates][max_rows]u16 = undefined;
+                const n_narrow_tpl: usize = if (use_narrow) plan_mod.groupWidthTemplates(Spec.draftBlockLen(m), cap, n, &narrow_templates) else 0;
+                const refused_cb = if (@hasDecl(Spec, "noteGroupsRefused")) Spec.noteGroupsRefused else null;
+                return group_sched.finalizeTemplateWidths(
+                    gs,
+                    n,
+                    cap,
+                    any_forced,
+                    use_narrow,
+                    narrow_templates[0..n_narrow_tpl],
+                    min_rows_slot,
+                    max_rows_slot,
+                    prob_slices,
+                    desired_rows,
+                    perm,
+                    final_rows,
+                    refused_cb,
+                );
+            }
+
+            pub fn beginGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, ids: []const u32) !void {
+                return drafter_mod.beginGroupVerify(xfm, ctx, ids);
+            }
+
+            pub fn onVerifyForwardEnter(
+                gs: *group_policy.GroupSchedState,
+                n: usize,
+                _: usize,
+                _: usize,
+                perm: []const usize,
+                final_rows: []const usize,
+            ) void {
+                if (builtin.is_test) {
+                    state_mod.joined_ticks_for_test += 1;
+                    Spec.incGroupTicksForTest();
+                }
+                if (!builtin.is_test and !gs.group_logged) {
+                    gs.group_logged = true;
+                    var widths: [max_rows]u16 = undefined;
+                    for (0..n) |k| widths[k] = @intCast(final_rows[perm[k]]);
+                    log.info(Spec.group_engaged_log ++ ": {d} slots (widths {any})\n", .{ n, widths[0..n] });
+                }
+            }
+
+            pub const forwardVerify = joined_fwd.forwardVerify;
+
+            pub fn finishGroupVerify(
+                xfm: *Trunk,
+                verify_ctxs: []const *ForwardCtx,
+                _: []const Request,
+                verify_slot_idx: []const usize,
+                accepteds: []const usize,
+                _: *const DraftScope,
+                opened_ctxs: []?*ForwardCtx,
+            ) !void {
+                for (0..verify_ctxs.len) |vi| {
+                    try drafter_mod.finishGroupVerify(xfm, verify_ctxs[vi], accepteds[vi]);
+                    opened_ctxs[verify_slot_idx[vi]] = null;
+                }
+            }
+
+            pub fn afterPublishVerifySlot(
+                gs: *group_policy.GroupSchedState,
+                _: *Slot,
+                _: *Generator,
+                _: []const u32,
+                conf_slice: []const f32,
+                _: []const u32,
+                verdict: Rounds.Verdict,
+            ) void {
+                if (comptime !builtin.is_test) if (conf_slice.len > 0) {
+                    gs.calib.observeRound(conf_slice, @intCast(conf_slice.len), @intCast(verdict.accepted));
+                };
+            }
+        };
+
+        pub const group_rt = group_sched.Runtime(GroupTraits);
+
+        pub fn evalGroupVerdicts(
+            xfm: *Trunk,
+            batch: []const *Slot,
+            verify_slot_idx: []const usize,
+            verify_logits: []const mlx.mlx_array,
+            verify_ids: []const []const u32,
+            planned: bool,
+            verdicts_out: []drafter_mod.rounds.Verdict,
+        ) !void {
+            return group_rt.evalGroupVerdicts(xfm, batch, verify_slot_idx, verify_logits, verify_ids, planned, verdicts_out, null);
+        }
+
+        pub fn observeBatchedTick(xfm: *Trunk, tick_ns: u64) void {
+            group_rt.observeBatchedTick(xfm, tick_ns);
+        }
+
+        pub fn batchedForward(
+            sch: *Scheduler,
+            allocator: std.mem.Allocator,
+            xfm: *Trunk,
+            batch: *[]*Slot,
+            next_tokens: []const u32,
+            ctxs: []const *ForwardCtx,
+            rope_offsets: []const u32,
+            arm: arch_sched.BatchArm,
+            hidden_rows: ?*?[]mlx.mlx_array,
+        ) ![]mlx.mlx_array {
+            return group_rt.batchedForward(sch, allocator, xfm, batch, next_tokens, ctxs, rope_offsets, arm, hidden_rows);
+        }
+
+        pub fn cancelledNeedsCheckpoints() bool {
+            return true;
+        }
+
+        pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?arch_sched.RestoreTarget {
+            const m = @field(xfm.arch_state, arch_field).model orelse return null;
+            if (m.serves_requests) {
+                std.debug.assert(m.bound == null);
+                if (slotRequest(slot)) |r| if (slot.model.prefix_cache) |*hc| {
+                    const rule: pc.MediaRule = .{ .vision_key = slot.vision_key, .media_start = slot.media_start, .chain = slot.media_chain };
+                    prefix_mod.seatRequest(hc, m, r, slot.cache.config, slot.full_prompt, slot.has_tools, rule.limits(), slot.request_id);
+                };
+                _ = m.lendFor(slotRequest(slot));
+            }
+            {
+                if (comptime @hasDecl(Spec, "prepareRestoreRequest")) {
+                    Spec.prepareRestoreRequest(m, slot);
+                }
+                const had = mlx.errorPending();
+                defer mlx.dropLatchedErrorUnless(had);
+                prefix_mod.reserveRequest(m, slot.full_prompt.len, slot.max_tokens, group_sched.slotPastEnd(slot, xfm)) catch |e|
+                    log.warn(Spec.prefix_log_tag ++ " the request's state was not reserved before its lookup ({t}): its restore reserves it req={d}\n", .{ e, slot.request_id });
+            }
+            return .{ .rec = arch_prefix.recurrent(arch_field, m), .log_tag = Spec.prefix_log_tag };
+        }
+
+        pub const restorePause = seated.restorePause;
+        pub const restoreResume = seated.restoreResume;
+        pub const restoreEnd = seated.restoreEnd;
+        pub const parkedBesideLive = seated.parkedBesideLive;
+        pub const parkState = seated.parkState;
+        pub const publishLive = seated.publishLive;
+        pub const modelStateBytes = seated.modelStateBytes;
+        pub const releaseParked = seated.releaseParked;
+        pub const parkedStateBytes = seated.parkedStateBytes;
+    };
+}
+
+test "CoolerArchKit: appendUniqueWarmSpec deduplicates and filters invalid bounds" {
+    const Spec = struct {
+        pub const Model = void;
+        pub const Request = void;
+        pub const Plans = void;
+        pub const Readout = enum { last, all, none };
+        pub const Seg = void;
+        pub const Group = void;
+        pub const Drafter = void;
+        pub const Draft = void;
+        pub const log_tag = "[test-plan]";
+        pub const verify_rows_max: c_int = 4;
+        pub const max_joined_slots: usize = 16;
+        pub const ModelMissingErr = error.ModelMissing;
+        pub const JoinedKvUnplannedErr = error.KvUnplanned;
+        pub const RowsWidthErr = error.RowsWidth;
+    };
+    const Exec = PlanExec(Spec);
+    const Warm = struct { rows: usize, n: usize, readout: Spec.Readout };
+    var list: std.ArrayList(Warm) = .empty;
+    defer list.deinit(std.testing.allocator);
+
+    try Exec.appendUniqueWarmSpec(Warm, &list, std.testing.allocator, 16, .{ .rows = 0, .n = 0, .readout = .last });
+    try Exec.appendUniqueWarmSpec(Warm, &list, std.testing.allocator, 16, .{ .rows = 5, .n = 0, .readout = .all });
+    try Exec.appendUniqueWarmSpec(Warm, &list, std.testing.allocator, 16, .{ .rows = 4, .n = 13, .readout = .all });
+    try Exec.appendUniqueWarmSpec(Warm, &list, std.testing.allocator, 16, .{ .rows = 4, .n = 12, .readout = .all });
+    try Exec.appendUniqueWarmSpec(Warm, &list, std.testing.allocator, 16, .{ .rows = 4, .n = 12, .readout = .all });
+    try std.testing.expectEqual(@as(usize, 1), list.items.len);
+    try std.testing.expectEqual(@as(usize, 4), list.items[0].rows);
+    try std.testing.expectEqual(@as(usize, 12), list.items[0].n);
+}

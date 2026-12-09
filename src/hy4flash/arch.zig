@@ -4,6 +4,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
+const arch_host = @import("../arch/host.zig");
 const admission = @import("../arch/config.zig");
 const arch_config = @import("../arch/config.zig");
 const registry = @import("../arch/registry.zig");
@@ -93,45 +94,21 @@ pub fn releaseOwn() !OwnConfig {
 pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: mlx.mlx_stream) !Trunk {
     const own = config.hy4flash orelse return error.Hy4ConfigMissing;
     const model_stream = @import("../cooler_side.zig").stream(&config) orelse s;
-    var shell = try trunk.Trunk.initHost(allocator, config, model_stream);
-    errdefer shell.deinitTrunk();
+    var shell = try arch_host.initHost(allocator, config, model_stream);
+    errdefer arch_host.deinitHost(&shell);
     const st = &shell.arch_state.hy4flash;
     errdefer st.deinit(allocator);
-    // Join/stop any background expert engine thread (async resident load or prefetch) BEFORE tearing down
-    // `st` (`Model`/`weights`) or the rest of `shell`.
-    errdefer if (shell.expert_stream) |eng| {
+    // Join/stop any background expert engine thread BEFORE tearing down `st` (`Model`/`weights`) or `shell`.
+    errdefer {
         if (st.model) |m| m.experts = null;
-        eng.deinit();
-        allocator.destroy(eng);
-        shell.expert_stream = null;
-    };
-    // A streamed load's banks stay on SSD; the shell owns the engine from here and frees it with itself.
-    // Overlap bulk expert SSD reads with `takeWeights`, `prepareGemmNax`, `Model.initWith`, and `Drafter.init`.
-    // When rate-grouped expert prefetch is enabled (`ssdPrefetchPct() > 0`), defer cache warming until after
-    // `probeReadRate()` so the read-rate probe runs on an empty layer-0 cache.
-    const skip_warm = if (comptime @import("builtin").is_test) config.test_skip_warm else false;
-    if (config.expert_streaming) {
-        shell.expert_stream = try Trunk.newExpertEngineWithOptions(allocator, &config, model_stream, .{ .defer_resident_load = true });
-        const eng = shell.expert_stream.?;
-        const has_prefetch_targets = eng.prefetchTargets(prefetch_lead_rows) > 0;
-        if (eng.plan.resident) {
-            try eng.startAsyncResidentLoad();
-        } else if (!skip_warm and (!has_prefetch_targets or config.ssdPrefetchPct() == 0)) {
-            try eng.startAsyncWarmCache();
-        }
+        arch_host.destroyExpertEngine(allocator, &shell.expert_stream);
     }
+    shell.expert_stream = try arch_host.startStreamedExperts(allocator, &config, model_stream, prefetch_lead_rows);
     st.weights = try @import("hy4_state.zig").takeWeights(allocator, weights, &own);
     st.loader_weights = weights;
-    // Engram's tables are read by row from the checkpoint's shards on every load (`hy4_load.kept`).
     const dir = config.expert_source_dir orelse return error.MissingExpertSourceDir;
-    // An STQ pack's stamps (`trunk_quant`, `expert_quant`, `synthetic`); none for the BF16 release.
     const quant = try @import("hy4_stq.zig").readQuant(io, allocator, dir);
-    // Each NAX GEMM proven where it runs before any recording asks for one: a dry recording cannot prove it.
-    if (@import("../cooler_side.zig").onEngine(&config)) {
-        const kernels = @import("sushi_exl3").kernels;
-        if (quant.expert) |dec| try kernels.prepareGemmNax(dec, if (config.expert_tile_order == .pair_major) .tile_major else .pack, model_stream);
-        if (quant.trunk) |dec| try kernels.prepareGemmNax(dec, .pack, model_stream);
-    }
+    try arch_host.prepareStqNax(&config, quant.expert, if (config.expert_tile_order == .pair_major) .tile_major else .pack, quant.trunk, model_stream);
     st.model = try @import("hy4_model.zig").Model.initWith(allocator, own, st.weights.?, model_stream, .{
         .experts = shell.expert_stream,
         .dir = dir,
@@ -139,28 +116,17 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         .served = true,
         .engram_cache_rows = config_file.engramCacheRowsCap(bill.engramCacheRamBytes(&config)),
     });
-    // A conversation's state stays live between its turns, one seat for each request the load runs at once.
     try st.model.?.setSeats(config.max_concurrent);
-    // DFly2, when the load keeps it: the shared drafter rounds over the model's own state (`hy4_drafter`).
     if (drafterOn(&config)) st.drafter = try @import("hy4_dfly.zig").Drafter.init(allocator, st.model.?, st.weights.?);
     if (shell.expert_stream) |eng| {
-        try eng.awaitAsyncResidentLoad();
-        try eng.awaitAsyncWarmCache();
-        try startExpertPrefetch(eng, st.model.?, config.ssdPrefetchPct());
+        try arch_host.awaitStreamedExperts(eng);
+        try arch_host.startExpertPrefetch("[hy4]", eng, st.model.?, config.ssdPrefetchPct(), prefetch_lead_rows);
     }
-    if (@import("../cooler_side.zig").onEngine(&config)) mlx.engine.touchSync();
+    arch_host.finishCoolerBoot(&config);
     return shell;
 }
 
 const prefetch_lead_rows: u8 = 1;
-
-fn startExpertPrefetch(engine: *@import("../expert_stream.zig").Engine, mdl: *@import("hy4_model.zig").Model, pct: u8) !void {
-    if (engine.startPrefetchWithProbe("[hy4]", pct, prefetch_lead_rows, true)) |probe| {
-        try mdl.initPrefetchBias();
-        mdl.prefetch_lead_rows = prefetch_lead_rows;
-        @import("../expert_stream.zig").Engine.logPrefetchOn("[hy4]", pct, probe, prefetch_lead_rows);
-    }
-}
 
 /// DFly2 stays resident beside streamed experts in either of Hy4's expert layouts: the release's fused BF16 banks and an
 /// STQ pack's trellis groups.
@@ -178,19 +144,41 @@ pub fn drafterOn(config: *const Config) bool {
     return config.stream_mtp_head and c.dfly.layers > 0;
 }
 
+const HostSpec = struct {
+    pub const arch_field = "hy4flash";
+    pub const Model = @import("hy4_model.zig").Model;
+    pub const plan_mod = @import("hy4_plan.zig");
+    pub const sample_plan = @import("hy4_sample_plan.zig");
+    pub const state_mod = @import("hy4_state.zig");
+    pub const ModelMissingErr = error.Hy4ModelMissing;
+    pub const CachePositionMismatchErr = error.Hy4CachePositionMismatch;
+    pub const InvalidInputErr = error.InvalidHy4Input;
+
+    pub fn saveEnvelope(m: *@This().Model, p: *plan_mod.Plans) void {
+        plan_mod.saveEnvelope(m, p);
+    }
+
+    pub fn resetColdRequest(m: *@This().Model, r: *@import("hy4_model.zig").Request, kv: @import("../kv_quant.zig").KVQuantConfig) !void {
+        m.reset();
+        m.dropLive();
+        r.kv = try kvWidth(kv);
+    }
+
+    pub fn imageTokenId(m: *const @This().Model) u32 {
+        return m.config.image_id;
+    }
+};
+
+fn planHost() type {
+    return @import("../arch/cooler_kit.zig").PlanHost(HostSpec);
+}
+
 pub fn deinit(xfm: Model) void {
-    xfm.arch_state.hy4flash.deinit(xfm.allocator);
-    xfm.deinitTrunk();
+    planHost().deinit(xfm);
 }
 
 pub fn resetCache(xfm: Model) !void {
-    @import("hy4_state.zig").dropVerify(&xfm.arch_state.hy4flash, false);
-    if (xfm.arch_state.hy4flash.model) |m| {
-        const own: ?@import("hy4_model.zig").Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
-        defer if (own) |l| l.end();
-        m.reset();
-    }
-    return xfm.resetTrunk();
+    return planHost().resetCache(xfm);
 }
 
 /// What a load's pipeline manifest is keyed by: the facts that decide which kernels its forwards compile (the shapes,
@@ -266,7 +254,7 @@ pub fn warmup(xfm: Model) !void {
             try hy4_warm.warmJoinedGroups(m, d, joined, kv);
         }
     }
-    try xfm.warmupTrunk();
+    try arch_host.warmupHost(xfm);
     if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("hy4 arch warm", &mk);
 }
 
@@ -326,26 +314,12 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     m.recorded = p;
 }
 
-/// The arena a load whose plans are recorded or built holds with prefill chunks of `chunk` rows: its plans' and the
-/// region the chunk asks (`hy4_plan.regionAt`, dry), each part the larger of the two. null for a load that planned none.
 pub fn planArena(xfm: Model, chunk: u32) !?u64 {
-    const m = xfm.arch_state.hy4flash.model orelse return null;
-    const p = m.recorded orelse m.plans orelse return null;
-    return p.billedArenaBytesWith(try @import("hy4_plan.zig").regionAt(m, p, @min(chunk, p.reach)));
+    return planHost().planArena(xfm, chunk);
 }
 
-/// The load's plans, at its warm's end (`arch/cooler.zig` `planLoad`): those recorded before the warm (`planRecord`),
-/// else recorded now, and the arena made for them and the region of the load's widest prefill chunk (D97). Every load
-/// plans, a streamed one with `--expert-cache-bias` too (D102).
 pub fn planBuild(xfm: Model) !void {
-    const m = xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
-    if (m.plans != null) return;
-    try planRecord(xfm, null);
-    const p = m.recorded.?;
-    try @import("hy4_plan.zig").makeArena(m, p, @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach));
-    if (p.envelope_dirty) @import("hy4_plan.zig").saveEnvelope(m, p);
-    m.recorded = null;
-    m.plans = p;
+    return planHost().planBuild(xfm, planRecord);
 }
 
 /// Output logit dtypes emitted by forward passes, preserving sample-arena sizing contracts during warm.
@@ -353,83 +327,37 @@ pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.float32};
 
 /// Dry-discovers all Hy4 served Metal pipelines across covering widths, depths, and prefill chunks.
 pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
-    const m = xfm.arch_state.hy4flash.model orelse return false;
-    return @import("hy4_plan.zig").makeWarmPipelines(m, xfm.allocator, chunk, beside);
+    return planHost().warmDryPipelines(xfm, chunk, beside);
 }
 
-/// A draw of a served request begins (`arch/cooler.zig` `Sample`): a narrow execution where the load planned it.
 pub fn sampleBegin(xfm: Model, mix: @import("../sampler.zig").Mix) !bool {
-    const m = xfm.arch_state.hy4flash.model orelse return false;
-    return @import("hy4_sample_plan.zig").begin(m, mix);
+    return planHost().sampleBegin(xfm, mix);
 }
 
 pub fn sampleToken(xfm: Model, lazy: mlx.mlx_array) !mlx.mlx_array {
-    return @import("hy4_sample_plan.zig").token(xfm.arch_state.hy4flash.model.?, lazy);
+    return planHost().sampleToken(xfm, lazy);
 }
 
-/// A forced call's token in the form the load's draws read a token in flight, null where it plans no samples.
 pub fn sampleForced(xfm: Model, id: u32) !?mlx.mlx_array {
-    const m = xfm.arch_state.hy4flash.model orelse return null;
-    return @import("hy4_sample_plan.zig").forced(m, id);
+    return planHost().sampleForced(xfm, id);
 }
 
 pub fn sampleEnd(xfm: Model) !void {
-    return @import("hy4_sample_plan.zig").end(xfm.arch_state.hy4flash.model.?);
+    return planHost().sampleEnd(xfm);
 }
 
 pub fn sampleFail(xfm: Model) void {
-    @import("hy4_sample_plan.zig").fail(xfm.arch_state.hy4flash.model.?);
+    planHost().sampleFail(xfm);
 }
 
-/// A planned load's forward input: `ids` written into the model's input block (`Model.idsInput`); null where the load
-/// plans nothing, whose input is the generator's own array.
 pub fn forwardIds(xfm: Model, ids: []const i32) !?mlx.mlx_array {
-    const m = xfm.arch_state.hy4flash.model orelse return null;
-    if (m.plans == null) return null;
-    return try m.idsInput(ids);
+    return planHost().forwardIds(xfm, ids);
 }
 
 /// The rows `ids` [1, n] at the request's position `ctx.cache.step`, extending the model's state; the last row's logits
 /// [1, 1, vocab] in f32. A position 0 starts the request over.
 pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
-    const m = xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
-    const scope = m.enterForward(@import("hy4_state.zig").requestOf(ctx));
-    defer scope.endForward();
-    const r = m.req();
-    if (ctx.cache.step == 0) {
-        // A cold request: the last one's live record no longer stands behind this state, nor an open verify's mark.
-        @import("hy4_state.zig").dropVerifyReq(m, r, false);
-        m.reset();
-        m.dropLive();
-        r.kv = try kvWidth(ctx.cache.config);
-    }
-    if (r.pos != ctx.cache.step) return error.Hy4CachePositionMismatch;
-    const shape = mlx.getShape(ids);
-    if (shape.len != 2 or shape[0] != 1) return error.InvalidHy4Input;
-    // The request's state made at its end before the forward runs, so the forward asks for none of its own; never
-    // short of the rows this forward writes.
-    if (ctx.cache.end_tokens > 0) try m.reserveFor(@max(ctx.cache.end_tokens, r.pos + @as(usize, @intCast(shape[1]))));
-    var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
-    try mlx.check(mlx.mlx_astype(&flat, ids, .uint32, xfm.s));
-    try mlx.check(mlx.mlx_array_eval(flat));
-    const n: usize = @intCast(shape[1]);
-    const host = (mlx.mlx_array_data_uint32(flat) orelse return error.InvalidHy4Input)[0..n];
-    if (xfm.expert_stream) |engine| engine.beginForward();
-    const vision: ?@import("hy4_model.zig").Model.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
-    const spliced = if (vision) |v| m.splicesImage(host, v) else false;
-    const logits = try @import("hy4_plan.zig").run(m, host, vision, if (ctx.skip_lm_head) .hidden_last else .last);
-    if (xfm.expert_stream) |engine| engine.finishForward(n);
-    ctx.cache.step = r.pos;
-    // The image rows a forward splices are consumed, one an image token: a later forward splices past them, and a
-    // decode past the image is the text forward.
-    if (spliced) ctx.vision_splice_offset += std.mem.count(u32, host, &.{m.config.image_id});
-    if (ctx.skip_lm_head) return logits;
-    defer _ = mlx.mlx_array_free(logits);
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_reshape(&out, logits, &[_]c_int{ 1, 1, mlx.getShape(logits)[1] }, 3, xfm.s));
-    return out;
+    return planHost().forward(xfm, ctx, ids);
 }
 
 /// The latent rows' width a request's cache names: the engine's affine kv8 (the default) or BF16; any other is refused.
@@ -440,13 +368,11 @@ fn kvWidth(kv: @import("../kv_quant.zig").KVQuantConfig) !@import("../kv_quant.z
 }
 
 pub fn lmHeadForDraft(xfm: Model, x: mlx.mlx_array) !mlx.mlx_array {
-    _ = .{ xfm, x };
-    return error.DraftHeadUnsupported;
+    return planHost().lmHeadForDraft(xfm, x);
 }
 
 pub fn ownsModuleDecodeState(xfm: Model) bool {
-    const m = xfm.arch_state.hy4flash.model orelse return true;
-    return !m.serves_requests;
+    return planHost().ownsModuleDecodeState(xfm);
 }
 
 /// Calibrated sigmoid-score (0..1) router penalties for `--expert-cache-bias low|medium|high|max`.
@@ -466,72 +392,14 @@ pub const memory_bill = struct {
     pub const envelope_arch: []const u8 = @import("hy4_plan.zig").envelope_arch;
 
     pub fn hasMtpTensors(catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) bool {
-        return catalog.hasPrefix("model.dfly_layers.0.");
+        return load.shipsHeadFromCatalog(catalog);
     }
 
     pub fn disableDrafter(config: *Config) void {
         if (config.hy4flash) |*c| c.dfly.layers = 0;
     }
 
-    fn decodedAtLoad(key: []const u8) ?enum { trellis, scale } {
-        const base = for ([_][]const u8{ ".trellis", ".suh", ".svh" }) |suffix| {
-            if (std.mem.endsWith(u8, key, suffix)) break key[0 .. key.len - suffix.len];
-        } else return null;
-        if (!std.mem.endsWith(u8, base, ".self_attn.kv_b_proj")) return null;
-        return if (std.mem.endsWith(u8, key, ".trellis")) .trellis else .scale;
-    }
-
-    fn entryHeldBytes(entry: *const @import("../checkpoint_catalog.zig").TensorEntry) !u64 {
-        if (decodedAtLoad(entry.name)) |part| {
-            if (part == .trellis) {
-                if (entry.ndim != 3) return error.InvalidSafetensorsHeader;
-                const in_dim = 16 * entry.shape[0];
-                const out_dim = 16 * entry.shape[1];
-                return in_dim * out_dim * 2;
-            }
-            return 0;
-        }
-        return entry.nbytes;
-    }
-
-    pub fn catalogResidentSplit(
-        _: std.mem.Allocator,
-        catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog,
-        config: *const Config,
-        streamed: bool,
-        want_vision: bool,
-        mtp_on: bool,
-        _: bool,
-    ) !?@import("../model_weights.zig").ResidentSplit {
-        const hy4_census = @import("hy4_census.zig");
-        const pad_prefix = @import("sushi_exl3").group_layout.pad_prefix;
-        const c = &(config.hy4flash orelse return error.InvalidModelConfig);
-        const want_dfly = mtp_on and c.dfly.layers > 0;
-        var trunk_bytes: u64 = 0;
-        var mtp: u64 = 0;
-        var vision_bytes: u64 = 0;
-        var matched_shards: usize = 0;
-        for (catalog.shards, 0..) |shard, si| {
-            if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
-                continue;
-            matched_shards += 1;
-            for (catalog.shardTensors(@intCast(si))) |*entry| {
-                const key = entry.name;
-                if (std.mem.startsWith(u8, key, pad_prefix)) continue;
-                const role = (try hy4_census.roleOf(c, key)).role;
-                const dst: ?*u64 = switch (role) {
-                    .engram_table => null,
-                    .routed_experts => if (!streamed) &trunk_bytes else null,
-                    .vision => if (want_vision) &vision_bytes else null,
-                    .dfly2 => if (want_dfly) &mtp else null,
-                    else => &trunk_bytes,
-                };
-                if (dst) |d| d.* +|= try entryHeldBytes(entry);
-            }
-        }
-        if (matched_shards == 0) return error.NoWeightFiles;
-        return .{ .trunk = trunk_bytes, .mtp = mtp, .vision = vision_bytes };
-    }
+    pub const catalogResidentSplit = load.catalogResidentSplit;
 };
 
 pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTraits, .{

@@ -9,6 +9,7 @@
 //! that the payload does not prove. Pure MLX-free leaf module with zero global mutable state.
 const std = @import("std");
 const loop_spec = @import("../loop_spec.zig");
+const bundle = @import("../loop_bundle.zig");
 const lora = @import("dsv41_lora.zig");
 
 pub const format = "sushi-dsv41-loop-v1";
@@ -212,8 +213,7 @@ pub const Meta = struct {
 
 /// Extra window rings held past the backbone's `layers` rings: one per core layer for every pass past the first.
 pub fn extraLayers(mt: Meta, depth_t: usize) usize {
-    if (depth_t <= 1) return 0;
-    return (depth_t - 1) * mt.coreLen();
+    return bundle.extraLayers(mt.core_start, mt.core_end, depth_t);
 }
 
 /// The logical ring index of core layer `j`'s window ring in pass `q`: the layer's own in pass 0; past the
@@ -225,25 +225,17 @@ pub fn passRing(mt: Meta, layers: usize, q: usize, j: usize) usize {
 /// The layer visits of one forward at `depth_t` passes over a backbone of `layers`: the prelude, the core `depth_t`
 /// times, the coda. A visit, not a layer, is what routes: pass q of a core layer picks experts of its own.
 pub fn visits(mt: Meta, layers: usize, depth_t: usize) usize {
-    return layers + extraLayers(mt, depth_t);
+    return bundle.visits(mt.core_start, mt.core_end, layers, depth_t);
 }
 
 /// The physical layer visit `v` runs.
 pub fn visitLayer(mt: Meta, depth_t: usize, v: usize) usize {
-    if (depth_t <= 1) return v;
-    const cs: usize = mt.core_start;
-    const n: usize = mt.coreLen();
-    if (v < cs) return v;
-    if (v < cs + depth_t * n) return cs + (v - cs) % n;
-    return v - (depth_t - 1) * n;
+    return bundle.visitLayer(mt.core_start, mt.core_end, depth_t, v);
 }
 
 /// The visit index of physical layer `li` in pass `q` (`q` counts only inside the core).
 pub fn visitOf(mt: Meta, depth_t: usize, q: usize, li: usize) usize {
-    if (depth_t <= 1) return li;
-    if (li < mt.core_start) return li;
-    if (li < mt.core_end) return li + q * mt.coreLen();
-    return li + (depth_t - 1) * mt.coreLen();
+    return bundle.visitOf(mt.core_start, mt.core_end, depth_t, q, li);
 }
 
 /// The layer whose picks visit `v`'s router input predicts for the expert prefetch, `lead` visits on; null past the
@@ -262,6 +254,10 @@ pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
     return loop_spec.hasBakedManifest(io, model_dir, "loop.json");
 }
 
+fn validateDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) Error!void {
+    _ = try readMetaFromDir(allocator, io, dir_path);
+}
+
 /// Resolves and validates the DeepSeek-V4.1 loop export directory:
 /// - If `explicit_dir` is set: reads & validates `<explicit_dir>/loop.json`, returning an owned copy of `explicit_dir`.
 /// - Else: checks `<model_dir>/loop/loop.json`; if absent returns `null`; if present validates `loop.json` and
@@ -272,15 +268,7 @@ pub fn resolveDir(
     model_dir: []const u8,
     explicit_dir: ?[]const u8,
 ) Error!?[]u8 {
-    if (explicit_dir) |d| {
-        _ = try readMetaFromDir(allocator, io, d);
-        return try allocator.dupe(u8, d);
-    }
-    if (!loop_spec.hasBakedManifestFile(io, model_dir, "loop.json")) return null;
-    const baked = try std.fs.path.join(allocator, &.{ model_dir, baked_subdir });
-    errdefer allocator.free(baked);
-    _ = try readMetaFromDir(allocator, io, baked);
-    return baked;
+    return bundle.resolveDir(Error, allocator, io, model_dir, explicit_dir, "loop.json", validateDir);
 }
 
 /// Resolves the loop directory for `spec`, honoring the default-off invariant: when `!spec.isRequested()`,
@@ -291,17 +279,14 @@ pub fn resolveDirForSpec(
     model_dir: []const u8,
     spec: LoopSpec,
 ) Error!?[]u8 {
-    if (!spec.isRequested()) return null;
-    return resolveDir(allocator, io, model_dir, spec.dir);
+    return bundle.resolveDirForSpec(Error, allocator, io, model_dir, spec, "loop.json", validateDir);
 }
 
 /// Reads and validates `loop.json` from `dir_path`.
 pub fn readMetaFromDir(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) Error!Meta {
-    var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.LoopMissing;
-    defer d.close(io);
-    const raw = d.readFileAlloc(io, "loop.json", gpa, .limited(max_json_bytes)) catch |e| return switch (e) {
+    const raw = bundle.readDirFile(gpa, io, dir_path, "loop.json", max_json_bytes) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        else => error.LoopMissing,
+        error.Missing => error.LoopMissing,
     };
     defer gpa.free(raw);
     return parseMeta(gpa, raw);
@@ -310,20 +295,10 @@ pub fn readMetaFromDir(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8)
 /// Validates a `LoopSpec` against an optional loaded `Meta` and backbone `layers`. Returns null when valid,
 /// or a launch refusal message naming the offending flag combination.
 pub fn refusal(spec: LoopSpec, meta_opt: ?Meta, layers: usize) ?[]const u8 {
-    if (spec.no_loop) {
-        if (spec.depth) |d| if (d >= 2) return "--loop-depth >= 2 cannot be combined with --no-loop or --loop off";
-        if (spec.cd_omega != 0 or spec.cd_omega_given or spec.cd_ref_given) return "--loopcd-omega and --loopcd-ref cannot be combined with --no-loop";
-        if (spec.exit_cos != loop_spec.default_exit_cos or spec.exit_cos_given) return "--loop-exit-cos cannot be combined with --no-loop";
-        return null;
+    switch (bundle.checkCommonRefusal(spec, true)) {
+        .stop => |msg| return msg,
+        .active => {},
     }
-    if (!spec.isRequested()) {
-        if (spec.cd_omega != 0 or spec.cd_omega_given or spec.cd_ref_given) return "--loopcd-omega and --loopcd-ref need --loop";
-        if (spec.exit_cos != loop_spec.default_exit_cos or spec.exit_cos_given) return "--loop-exit-cos needs --loop";
-        return null;
-    }
-    if (spec.cd_omega != 0) if (spec.depth) |d| if (d < 2) {
-        return "--loopcd-omega acts between passes: it needs --loop-depth 2 or more";
-    };
     const mt = meta_opt orelse return null;
     if (layers > 0 and mt.core_end > layers) return "--loop: the export's core runs past this model's layers";
     const eff_depth = spec.effectiveDepth(mt.passes, mt.control);
@@ -371,13 +346,7 @@ pub fn describe(err: anyerror) []const u8 {
     };
 }
 
-fn uint(v: ?std.json.Value) ?u32 {
-    const x = v orelse return null;
-    return switch (x) {
-        .integer => |i| std.math.cast(u32, i),
-        else => null,
-    };
-}
+const uint = bundle.jsonU32;
 
 pub fn parseMeta(gpa: std.mem.Allocator, raw: []const u8) Error!Meta {
     const p = std.json.parseFromSlice(std.json.Value, gpa, raw, .{ .duplicate_field_behavior = .@"error" }) catch |e| return switch (e) {
@@ -399,21 +368,13 @@ pub fn parseMeta(gpa: std.mem.Allocator, raw: []const u8) Error!Meta {
     const rv = o.get("lora_round") orelse return error.LoopRound;
     if (rv != .string) return error.LoopRound;
     const round = std.meta.stringToEnum(Round, rv.string) orelse return error.LoopRound;
-    const sv = o.get("lora_scale") orelse return error.LoopScale;
-    const scale: f64 = switch (sv) {
-        .integer => |i| @floatFromInt(i),
-        .float => |x| x,
-        else => return error.LoopScale,
-    };
+    const scale = bundle.jsonF64(o.get("lora_scale")) orelse return error.LoopScale;
     if (!std.math.isFinite(scale) or scale <= 0) return error.LoopScale;
     const scale_f32: f32 = @floatCast(scale);
     if (!std.math.isFinite(scale_f32) or scale_f32 <= 0) return error.LoopScale;
-    const control = if (o.get("control")) |v| (if (v == .bool) v.bool else return error.LoopMalformed) else false;
-    const delta_rms_match = if (o.get("delta_rms_match")) |v| (if (v == .bool) v.bool else return error.LoopMalformed) else false;
-    const sha_v = o.get("entry_sha256") orelse return error.LoopMalformed;
-    if (sha_v != .string or sha_v.string.len != 64) return error.LoopMalformed;
-    var sha: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&sha, sha_v.string) catch return error.LoopMalformed;
+    const control = bundle.jsonBoolOpt(o, "control") catch return error.LoopMalformed;
+    const delta_rms_match = bundle.jsonBoolOpt(o, "delta_rms_match") catch return error.LoopMalformed;
+    const sha = bundle.jsonHex32(o, "entry_sha256") orelse return error.LoopMalformed;
     const ad = o.get("adapters") orelse return error.LoopMalformed;
     if (ad != .object) return error.LoopMalformed;
     const entry_rank = uint(o.get("entry_rank")) orelse return error.LoopMalformed;
@@ -484,21 +445,12 @@ pub const Loaded = struct {
         h.update(@tagName(self.meta.round));
         h.update(&[_]u8{@intFromBool(self.meta.control)});
         if (self.meta.delta_rms_match) h.update("delta_rms_match\x00");
-        var out: [32]u8 = undefined;
-        h.final(&out);
-        return std.mem.readInt(u64, out[0..8], .little) | 1;
+        return bundle.finishDigestU64(&h);
     }
 
     /// Content digest combined with an explicit pass count `depth_t`. Never 0.
     pub fn digestAt(self: *const Loaded, depth_t: usize) u64 {
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
-        const base = self.digest();
-        h.update(std.mem.asBytes(&base));
-        const d: u32 = @intCast(depth_t);
-        h.update(std.mem.asBytes(&d));
-        var out: [32]u8 = undefined;
-        h.final(&out);
-        return std.mem.readInt(u64, out[0..8], .little) | 1;
+        return bundle.digestAt(self.digest(), depth_t);
     }
 
     /// Content digest combined with `depth_t` and an optional verified folded-trunk digest.
@@ -511,9 +463,7 @@ pub const Loaded = struct {
         h.update(folded_format ++ "\x00");
         h.update(std.mem.asBytes(&base));
         h.update(std.mem.asBytes(&fd));
-        var out: [32]u8 = undefined;
-        h.final(&out);
-        return std.mem.readInt(u64, out[0..8], .little) | 1;
+        return bundle.finishDigestU64(&h);
     }
 
     /// Content digest combined with `depth_t`, optional verified folded-trunk digest, and optional verified
@@ -527,9 +477,7 @@ pub const Loaded = struct {
         h.update(folded_dspark_format ++ "\x00");
         h.update(std.mem.asBytes(&base));
         h.update(std.mem.asBytes(&dd));
-        var out: [32]u8 = undefined;
-        h.final(&out);
-        return std.mem.readInt(u64, out[0..8], .little) | 1;
+        return bundle.finishDigestU64(&h);
     }
 
     /// Total F32 resident device weight bytes across all entry tensors plus `core/` and `coda/` adapters.
@@ -543,39 +491,11 @@ pub const Loaded = struct {
 };
 
 fn safetensorsF32ResidentBytes(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8) Error!u64 {
-    const f = dir.openFile(io, sub_path, .{}) catch return error.LoopEntryMissing;
-    defer f.close(io);
-    const st = f.stat(io) catch return error.LoopEntryMissing;
-    if (st.size < 8) return error.LoopMalformed;
-    var hdr_len_buf: [8]u8 = undefined;
-    if ((f.readPositionalAll(io, &hdr_len_buf, 0) catch return error.LoopMalformed) != 8) return error.LoopMalformed;
-    const hn = std.mem.readInt(u64, &hdr_len_buf, .little);
-    if (hn == 0 or hn > max_json_bytes or hn > st.size - 8) return error.LoopMalformed;
-    const hdr_bytes = try gpa.alloc(u8, @intCast(hn));
-    defer gpa.free(hdr_bytes);
-    if ((f.readPositionalAll(io, hdr_bytes, 8) catch return error.LoopMalformed) != hdr_bytes.len) return error.LoopMalformed;
-    const parsed = std.json.parseFromSlice(std.json.Value, gpa, hdr_bytes, .{ .duplicate_field_behavior = .@"error" }) catch |e| return switch (e) {
+    return bundle.sumSafetensorsF32ResidentBytes(gpa, io, dir, sub_path, max_json_bytes) catch |e| switch (e) {
+        error.Missing => error.LoopEntryMissing,
+        error.Malformed => error.LoopMalformed,
         error.OutOfMemory => error.OutOfMemory,
-        else => error.LoopMalformed,
     };
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.LoopMalformed;
-    var total: u64 = 0;
-    var it = parsed.value.object.iterator();
-    while (it.next()) |kv| {
-        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) continue;
-        if (kv.value_ptr.* != .object) return error.LoopMalformed;
-        const shape_val = kv.value_ptr.object.get("shape") orelse return error.LoopMalformed;
-        if (shape_val != .array) return error.LoopMalformed;
-        var elems: u64 = 1;
-        for (shape_val.array.items) |dim| {
-            if (dim != .integer or dim.integer < 0) return error.LoopMalformed;
-            elems *|= @intCast(dim.integer);
-        }
-        // `dsv41_loop` entries and `dsv41_lora` adapters store all resident tensors in F32 (`@sizeOf(f32)`).
-        total +|= elems *| @sizeOf(f32);
-    }
-    return total;
 }
 
 /// Fast header-only estimate of F32 resident GPU weight bytes across `entry.safetensors`, `core/`, and `coda/`
@@ -606,15 +526,7 @@ pub fn estimateSharedGuBytes(dim: u32, moe_inter: u32, layers: u32, has_stq_trun
 // ── calibrated LDLQ folded trunk (`folded_trunk.safetensors`) ────────────
 
 const max_folded_hdr_bytes: u64 = 16 << 20;
-
-fn envFlagOn(name: [*:0]const u8) bool {
-    const raw = std.c.getenv(name) orelse return false;
-    const v = std.mem.span(raw);
-    return std.mem.eql(u8, v, "1") or
-        std.ascii.eqlIgnoreCase(v, "true") or
-        std.ascii.eqlIgnoreCase(v, "yes") or
-        std.ascii.eqlIgnoreCase(v, "on");
-}
+const envFlagOn = bundle.envFlagOn;
 
 /// True when `SUSHI_LOOP_LIVE` requests live LoRA (bypassing any `folded_trunk.safetensors`).
 pub fn liveOverrideOn() bool {
@@ -686,15 +598,7 @@ pub fn computeBaseTrunkSha256(
         for (sorted_layers) |li| {
             var nb: [48]u8 = undefined;
             const name = std.fmt.bufPrint(&nb, "model-trunk-{d:0>2}.safetensors", .{li}) catch return error.BaseTrunkMissing;
-            if (!seen.contains(name)) {
-                try seen.ensureUnusedCapacity(1);
-                const owned = try gpa.dupe(u8, name);
-                shards.append(gpa, owned) catch |e| {
-                    gpa.free(owned);
-                    return e;
-                };
-                seen.putAssumeCapacity(owned, {});
-            }
+            try bundle.addUniqueShard(gpa, &shards, &seen, name);
         }
     } else if (dir.readFileAlloc(io, "model.safetensors.index.json", gpa, .limited(64 << 20))) |idx_raw| {
         defer gpa.free(idx_raw);
@@ -723,37 +627,13 @@ pub fn computeBaseTrunkSha256(
                     }
                 }
                 const fname = found_file orelse return error.BaseTrunkMissing;
-                if (!seen.contains(fname)) {
-                    try seen.ensureUnusedCapacity(1);
-                    const owned = try gpa.dupe(u8, fname);
-                    shards.append(gpa, owned) catch |e| {
-                        gpa.free(owned);
-                        return e;
-                    };
-                    seen.putAssumeCapacity(owned, {});
-                }
+                try bundle.addUniqueShard(gpa, &shards, &seen, fname);
             }
         }
     } else |_| {
-        var it = dir.iterate();
-        while (try it.next(io)) |e| {
-            if (e.kind != .file) continue;
-            if (!std.mem.startsWith(u8, e.name, "model") or !std.mem.endsWith(u8, e.name, ".safetensors")) continue;
-            if (!seen.contains(e.name)) {
-                try seen.ensureUnusedCapacity(1);
-                const owned = try gpa.dupe(u8, e.name);
-                errdefer gpa.free(owned);
-                try shards.append(gpa, owned);
-                seen.putAssumeCapacity(owned, {});
-            }
-        }
+        try bundle.collectModelShards(gpa, io, dir, &shards, &seen);
     }
     if (shards.items.len == 0) return error.BaseTrunkMissing;
-    std.mem.sort([]u8, shards.items, {}, struct {
-        fn lt(_: void, a: []u8, b: []u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lt);
 
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update("sushi-dsv41-base-trunk-v1\n");
@@ -765,28 +645,10 @@ pub fn computeBaseTrunkSha256(
         std.mem.writeInt(u32, &lb, li, .little);
         h.update(&lb);
     }
-    for (shards.items) |fname| {
-        const f = dir.openFile(io, fname, .{}) catch return error.BaseTrunkMissing;
-        defer f.close(io);
-        const st = f.stat(io) catch return error.BaseTrunkMissing;
-        if (st.size < 8) return error.BaseTrunkMissing;
-        var hlen_b: [8]u8 = undefined;
-        if ((f.readPositionalAll(io, &hlen_b, 0) catch return error.BaseTrunkMissing) != 8) return error.BaseTrunkMissing;
-        const hlen = std.mem.readInt(u64, &hlen_b, .little);
-        if (hlen == 0 or hlen > max_folded_hdr_bytes or hlen > st.size - 8) return error.BaseTrunkMissing;
-        const hdr = try gpa.alloc(u8, @intCast(hlen));
-        defer gpa.free(hdr);
-        if ((f.readPositionalAll(io, hdr, 8) catch return error.BaseTrunkMissing) != hdr.len) return error.BaseTrunkMissing;
-
-        std.mem.writeInt(u64, &len_buf, fname.len, .little);
-        h.update(&len_buf);
-        h.update(fname);
-        std.mem.writeInt(u64, &len_buf, st.size, .little);
-        h.update(&len_buf);
-        std.mem.writeInt(u64, &len_buf, hlen, .little);
-        h.update(&len_buf);
-        h.update(hdr);
-    }
+    bundle.hashSafetensorsShardHeaders(gpa, io, dir, shards.items, max_folded_hdr_bytes, &h) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Missing => error.BaseTrunkMissing,
+    };
     var out: [32]u8 = undefined;
     h.final(&out);
     return out;
@@ -827,35 +689,12 @@ pub const FoldedCheck = union(enum) {
     mismatch: []const u8,
 };
 
-fn parseMetaHex32(obj: std.json.ObjectMap, key: []const u8) ?[32]u8 {
-    const v = obj.get(key) orelse return null;
-    if (v != .string or v.string.len != 64) return null;
-    var out: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, v.string) catch return null;
-    return out;
-}
-
-fn parseMetaStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const v = obj.get(key) orelse return null;
-    return if (v == .string) v.string else null;
-}
-
-fn parseMetaU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
-    const s = parseMetaStr(obj, key) orelse return null;
-    return std.fmt.parseInt(u32, s, 10) catch null;
-}
-
-fn parseMetaU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
-    const s = parseMetaStr(obj, key) orelse return null;
-    return std.fmt.parseInt(u64, s, 10) catch null;
-}
-
-fn parseMetaF32(obj: std.json.ObjectMap, key: []const u8) ?f32 {
-    const s = parseMetaStr(obj, key) orelse return null;
-    const x = std.fmt.parseFloat(f64, s) catch return null;
-    if (!std.math.isFinite(x)) return null;
-    return @floatCast(x);
-}
+const parseMetaHex32 = bundle.jsonHex32;
+const parseMetaStr = bundle.metaStr;
+const parseMetaU32 = bundle.metaU32;
+const parseMetaU64 = bundle.metaU64;
+const parseMetaF32 = bundle.metaF32;
+const parseMetaBool = bundle.metaBool;
 
 fn validStqRateN(n: u32) bool {
     // Valid EXL3/STQ packed column widths: 1.5..8.0 bpw in 0.125 steps (`n = k * 16`, even in 24..128).
@@ -1121,23 +960,10 @@ pub fn probeFoldedTrunk(
     if (pack_dir.len == 0) return null;
     var d = std.Io.Dir.cwd().openDir(io, loop_dir, .{}) catch return null;
     defer d.close(io);
-    const f = d.openFile(io, folded_filename, .{}) catch return null;
-    defer f.close(io);
-    const st = f.stat(io) catch return null;
-    if (st.kind != .file or st.size < 8) return null;
-    var hlen_b: [8]u8 = undefined;
-    if ((f.readPositionalAll(io, &hlen_b, 0) catch return null) != 8) return null;
-    const hlen = std.mem.readInt(u64, &hlen_b, .little);
-    if (hlen == 0 or hlen > max_folded_hdr_bytes or hlen > st.size - 8) return null;
-    const hdr = gpa.alloc(u8, @intCast(hlen)) catch return null;
-    defer gpa.free(hdr);
-    if ((f.readPositionalAll(io, hdr, 8) catch return null) != hdr.len) return null;
-    const data_len: u64 = st.size - 8 - hlen;
-
-    const parsed = std.json.parseFromSlice(std.json.Value, gpa, hdr, .{ .duplicate_field_behavior = .@"error" }) catch return null;
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const root = parsed.value.object;
+    var st_hdr = bundle.readSafetensorsHeaderFile(gpa, io, d, folded_filename, max_folded_hdr_bytes) catch return null;
+    defer st_hdr.deinit();
+    const data_len: u64 = st_hdr.data_len;
+    const root = st_hdr.object();
     const md_v = root.get("__metadata__") orelse return null;
     if (md_v != .object) return null;
     const md = md_v.object;
@@ -1300,13 +1126,6 @@ pub const FoldedDsparkCheck = union(enum) {
     mismatch: []const u8,
 };
 
-fn parseMetaBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
-    const s = parseMetaStr(obj, key) orelse return null;
-    if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "1")) return true;
-    if (std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "0")) return false;
-    return null;
-}
-
 /// Fast (`< 1 ms`) deterministic SHA-256 over the pack's base DSpark safetensors JSON headers and file sizes
 /// (`model-mtp-trunk-{si}.safetensors` for `si = 0..n_mtp-1`, or indexed shards via `model.safetensors.index.json`).
 pub fn computeBaseDsparkSha256(
@@ -1341,13 +1160,7 @@ pub fn computeBaseDsparkSha256(
         for (0..n_mtp) |si| {
             var nb: [48]u8 = undefined;
             const name = std.fmt.bufPrint(&nb, "model-mtp-trunk-{d}.safetensors", .{si}) catch return error.BaseDsparkMissing;
-            if (!seen.contains(name)) {
-                try seen.ensureUnusedCapacity(1);
-                const owned = try gpa.dupe(u8, name);
-                errdefer gpa.free(owned);
-                try shards.append(gpa, owned);
-                seen.putAssumeCapacity(owned, {});
-            }
+            try bundle.addUniqueShard(gpa, &shards, &seen, name);
         }
     } else if (dir.readFileAlloc(io, "model.safetensors.index.json", gpa, .limited(64 << 20))) |idx_raw| {
         defer gpa.free(idx_raw);
@@ -1367,13 +1180,7 @@ pub fn computeBaseDsparkSha256(
                 };
             }
             const fname = found_file orelse return error.BaseDsparkMissing;
-            if (!seen.contains(fname)) {
-                try seen.ensureUnusedCapacity(1);
-                const owned = try gpa.dupe(u8, fname);
-                errdefer gpa.free(owned);
-                try shards.append(gpa, owned);
-                seen.putAssumeCapacity(owned, {});
-            }
+            try bundle.addUniqueShard(gpa, &shards, &seen, fname);
         }
         // Per-stage 8 trunk linears
         for (0..n_mtp) |si| {
@@ -1389,64 +1196,23 @@ pub fn computeBaseDsparkSha256(
                     }
                 }
                 const fname = found_file orelse return error.BaseDsparkMissing;
-                if (!seen.contains(fname)) {
-                    try seen.ensureUnusedCapacity(1);
-                    const owned = try gpa.dupe(u8, fname);
-                    errdefer gpa.free(owned);
-                    try shards.append(gpa, owned);
-                    seen.putAssumeCapacity(owned, {});
-                }
+                try bundle.addUniqueShard(gpa, &shards, &seen, fname);
             }
         }
     } else |_| {
-        var it = dir.iterate();
-        while (try it.next(io)) |e| {
-            if (e.kind != .file) continue;
-            if (!std.mem.startsWith(u8, e.name, "model") or !std.mem.endsWith(u8, e.name, ".safetensors")) continue;
-            if (!seen.contains(e.name)) {
-                try seen.ensureUnusedCapacity(1);
-                const owned = try gpa.dupe(u8, e.name);
-                errdefer gpa.free(owned);
-                try shards.append(gpa, owned);
-                seen.putAssumeCapacity(owned, {});
-            }
-        }
+        try bundle.collectModelShards(gpa, io, dir, &shards, &seen);
     }
     if (shards.items.len == 0) return error.BaseDsparkMissing;
-    std.mem.sort([]u8, shards.items, {}, struct {
-        fn lt(_: void, a: []u8, b: []u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lt);
 
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update("sushi-dsv41-base-dspark-v1\n");
     var n_buf: [4]u8 = undefined;
     std.mem.writeInt(u32, &n_buf, n_mtp, .little);
     h.update(&n_buf);
-    var len_buf: [8]u8 = undefined;
-    for (shards.items) |fname| {
-        const f = dir.openFile(io, fname, .{}) catch return error.BaseDsparkMissing;
-        defer f.close(io);
-        const st = f.stat(io) catch return error.BaseDsparkMissing;
-        if (st.size < 8) return error.BaseDsparkMissing;
-        var hlen_b: [8]u8 = undefined;
-        if ((f.readPositionalAll(io, &hlen_b, 0) catch return error.BaseDsparkMissing) != 8) return error.BaseDsparkMissing;
-        const hlen = std.mem.readInt(u64, &hlen_b, .little);
-        if (hlen == 0 or hlen > max_folded_hdr_bytes or hlen > st.size - 8) return error.BaseDsparkMissing;
-        const hdr = try gpa.alloc(u8, @intCast(hlen));
-        defer gpa.free(hdr);
-        if ((f.readPositionalAll(io, hdr, 8) catch return error.BaseDsparkMissing) != hdr.len) return error.BaseDsparkMissing;
-
-        std.mem.writeInt(u64, &len_buf, fname.len, .little);
-        h.update(&len_buf);
-        h.update(fname);
-        std.mem.writeInt(u64, &len_buf, st.size, .little);
-        h.update(&len_buf);
-        std.mem.writeInt(u64, &len_buf, hlen, .little);
-        h.update(&len_buf);
-        h.update(hdr);
-    }
+    bundle.hashSafetensorsShardHeaders(gpa, io, dir, shards.items, max_folded_hdr_bytes, &h) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Missing => error.BaseDsparkMissing,
+    };
     var out: [32]u8 = undefined;
     h.final(&out);
     return out;
@@ -1740,24 +1506,16 @@ pub fn checkAdapters(ex: *const Loaded) Error!void {
 
 /// The entries of `entry.safetensors`, checked whole against `mt` (sha256, the exact key set, shapes, F32, finite).
 pub fn parseEntries(gpa: std.mem.Allocator, mt: Meta, payload: []const u8) Error![]Entry {
-    var sha: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(payload, &sha, .{});
-    if (!std.mem.eql(u8, &sha, &mt.entry_sha256)) return error.LoopEntryChecksum;
-    if (payload.len < 8) return error.LoopEntryKeys;
-    const hn = std.mem.readInt(u64, payload[0..8], .little);
-    if (hn > max_json_bytes or hn > payload.len - 8) return error.LoopEntryKeys;
-    const start: usize = 8 + @as(usize, @intCast(hn));
-    const hp = std.json.parseFromSlice(std.json.Value, gpa, payload[8..start], .{ .duplicate_field_behavior = .@"error" }) catch |e| return switch (e) {
+    if (!bundle.verifySha256(payload, &mt.entry_sha256)) return error.LoopEntryChecksum;
+    var st_hdr = bundle.parseSafetensorsHeaderMemory(gpa, payload, max_json_bytes) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        else => error.LoopEntryKeys,
+        error.Malformed => error.LoopEntryKeys,
     };
-    defer hp.deinit();
-    if (hp.value != .object) return error.LoopEntryKeys;
-    const h = hp.value.object;
+    defer st_hdr.deinit();
+    const h = st_hdr.object();
     const n = mt.passes - 1;
-    const count = h.count() - @as(usize, if (h.contains("__metadata__")) 1 else 0);
-    if (count != 4 * n) return error.LoopEntryKeys;
-    const data = payload[start..];
+    if (st_hdr.tensorCount() != 4 * n) return error.LoopEntryKeys;
+    const data = payload[st_hdr.data_start..];
     const out = try gpa.alloc(Entry, n);
     var made: usize = 0;
     errdefer {
@@ -1791,28 +1549,12 @@ pub fn parseEntries(gpa: std.mem.Allocator, mt: Meta, payload: []const u8) Error
 fn readF32(gpa: std.mem.Allocator, h: std.json.ObjectMap, data: []const u8, key: []const u8, shape: [2]usize) Error![]f32 {
     const t = h.get(key) orelse return error.LoopEntryKeys;
     if (t != .object) return error.LoopEntryKeys;
-    const dt = t.object.get("dtype") orelse return error.LoopEntryShape;
-    if (dt != .string or !std.mem.eql(u8, dt.string, "F32")) return error.LoopEntryShape;
-    const sh = t.object.get("shape") orelse return error.LoopEntryShape;
-    if (sh != .array or sh.array.items.len != 2) return error.LoopEntryShape;
-    const r0 = uint(sh.array.items[0]) orelse return error.LoopEntryShape;
-    const c0 = uint(sh.array.items[1]) orelse return error.LoopEntryShape;
-    if (r0 != shape[0] or c0 != shape[1]) return error.LoopEntryShape;
-    const off = t.object.get("data_offsets") orelse return error.LoopEntryShape;
-    if (off != .array or off.array.items.len != 2) return error.LoopEntryShape;
-    const lo = uint(off.array.items[0]) orelse return error.LoopEntryShape;
-    const hi = uint(off.array.items[1]) orelse return error.LoopEntryShape;
-    const elems = std.math.mul(usize, shape[0], shape[1]) catch return error.LoopEntryShape;
-    const bytes = std.math.mul(usize, elems, @sizeOf(f32)) catch return error.LoopEntryShape;
-    if (lo > hi or hi > data.len or hi - lo != bytes) return error.LoopEntryShape;
-    const dst = try gpa.alloc(f32, elems);
-    errdefer gpa.free(dst);
-    for (dst, 0..) |*v, j| {
-        const x: f32 = @bitCast(std.mem.readInt(u32, data[lo + 4 * j ..][0..4], .little));
-        if (!std.math.isFinite(x)) return error.LoopEntryNonFinite;
-        v.* = x;
-    }
-    return dst;
+    const th = bundle.parseTensorHeader(t, data.len) catch return error.LoopEntryShape;
+    return bundle.readF32Tensor2D(gpa, th, data, shape[0], shape[1]) catch |e| switch (e) {
+        error.Shape => error.LoopEntryShape,
+        error.NonFinite => error.LoopEntryNonFinite,
+        error.OutOfMemory => error.OutOfMemory,
+    };
 }
 
 // ── tests ────────────────────────────────────────────────────────────────

@@ -42,6 +42,7 @@ test {
     _ = @import("memory_bill_test.zig");
     _ = @import("arch/chat.zig");
     _ = @import("arch/config.zig");
+    _ = @import("arch/catalog_loader.zig");
     _ = @import("arch/prefix_controller.zig");
     _ = @import("arch/flags.zig");
     _ = @import("arch/memory_bill.zig");

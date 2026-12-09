@@ -17,6 +17,7 @@ const hy4_hc = @import("hy4_hc.zig");
 const fwd = @import("hy4_forward.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+const cooler_kit = @import("../arch/cooler_kit.zig");
 const group_policy = @import("../group_spec_policy.zig");
 const Model = hy4_model.Model;
 const Readout = Model.Readout;
@@ -102,210 +103,18 @@ pub fn draftProbe(d: *const Drafter, c: *const hy4_config.Config, kv: KVQuantCon
 }
 
 fn recordPasses(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids: Ids) !Passes {
-    const Ctx = struct { m: *Model, probe: Probe, reach: usize, fill: core.Fill, ids: Ids };
-    const runOne = struct {
-        fn f(c: Ctx, alloc: std.mem.Allocator, driver: *plan.Driver) !plan_trace.Trace {
-            return recordPass(c.m, alloc, c.probe, c.reach, c.fill, c.ids, driver);
-        }
-    }.f;
-    return plan.probe.recordPasses(gpa, Ctx{ .m = m, .probe = probe, .reach = reach, .fill = fill, .ids = ids }, runOne);
+    return Exec.recordPasses(Probe, m, gpa, probe, reach, fill, ids, recordPass);
 }
 
 fn recordPass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
     if (probe.phase == .draft) return if (probe.groups.len > 0) recordDraftBatch(m, gpa, probe, reach, fill, ids_kind, driver) else recordDraft(m, gpa, probe, reach, fill, driver);
-    if (probe.phase == .joined) return if (probe.groups.len > 0) recordJoinedGroups(m, gpa, probe, reach, fill, ids_kind, driver) else recordJoined(m, gpa, probe, reach, fill, ids_kind, driver);
-    const own = m.lendOwn();
-    defer own.end();
-    const keep_was = m.keep_hidden;
-    defer m.keep_hidden = keep_was;
-    m.keep_hidden = probe.keep_hidden;
-    const kv_was = m.own.kv;
-    defer m.own.kv = kv_was;
-    m.own.kv = probe.kv;
-    const held = m.logits_fixed;
-    const turn = m.logits_turn;
-    m.logits_fixed = .{ null, null };
-    defer {
-        m.freeLogitsBlocks();
-        m.logits_fixed = held;
-        m.logits_turn = turn;
+    if (probe.phase == .joined) {
+        return if (probe.groups.len > 0)
+            Exec.recordJoinedGroupsPass(Probe, m, gpa, probe, reach, fill, ids_kind, driver)
+        else
+            Exec.recordJoinedPass(Probe, m, gpa, probe, probe.rows, reach, fill, ids_kind, driver);
     }
-    m.reset();
-    defer m.reset();
-    var img_rows_arr: ?mlx.mlx_array = null;
-    defer if (img_rows_arr) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    const splice_count: usize = if (m.config.vision != null and m.config.image_id < m.config.vocab and probe.image_rows > 0) @min(@as(usize, probe.image_rows), probe.rows) else 0;
-    {
-        var rec = plan.Recorder.begin(gpa);
-        defer rec.deinit();
-        var state_driver: plan.Driver = .{ .gpa = gpa };
-        defer state_driver.deinit();
-        try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
-        defer core.endRecording() catch {};
-        try m.dryState(probe.n, reach);
-        if (held[0] != null) try m.makeLogitsBlocks();
-        if (splice_count > 0) {
-            var z = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(z);
-            const sh = [_]c_int{ 1, @intCast(splice_count + 1), @intCast(m.config.dim) };
-            try mlx.check(mlx.mlx_zeros(&z, &sh, 3, .float32, m.s));
-            img_rows_arr = z;
-        }
-    }
-    const ids = try gpa.alloc(u32, probe.rows);
-    defer gpa.free(ids);
-    spreadIds(&m.config, ids, ids_kind);
-    if (splice_count > 0) {
-        @memset(ids[0..splice_count], m.config.image_id);
-    }
-    const vision: ?Model.VisionRows = if (img_rows_arr) |a| .{ .rows = a, .offset = 1 } else null;
-    const wide_ok = probe.phase == .wide or probe.rows > @as(usize, @intCast(fwd.verify_rows_max)) or splice_count > 0;
-    var rec = plan.Recorder.begin(gpa);
-    defer rec.deinit();
-    {
-        try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
-        defer core.endRecording() catch {};
-        const scope = if (wide_ok) try GemmScope.begin() else null;
-        defer if (scope) |sc| sc.end();
-        const lg = try m.forwardServed(ids, vision, probe.readout);
-        if (probe.readout != .none) _ = mlx.mlx_array_free(lg);
-    }
-    return rec.end() catch |e| {
-        if (e == error.PlanEscape) {
-            const at = rec.escape.?;
-            log.err("[plan] an ask of {d} B outlives a forward of {d} rows at {d} (ordinal {d})\n", .{ rec.asks.items[at].bytes, probe.rows, probe.n, at });
-        }
-        return e;
-    };
-}
-
-fn recordJoined(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
-    const max_rows = joined_rows_max;
-    const n = probe.rows;
-    if (n == 0 or n > max_rows) return error.Hy4RowsWidth;
-    const own = m.lendOwn();
-    defer own.end();
-    const keep_was = m.keep_hidden;
-    defer m.keep_hidden = keep_was;
-    m.keep_hidden = probe.keep_hidden;
-    const reqs = try gpa.alloc(hy4_model.Request, n);
-    defer gpa.free(reqs);
-    var made: usize = 0;
-    defer for (reqs[0..made]) |*r| r.deinit();
-    var segs: [max_rows]hy4_joined.Seg = undefined;
-    var ids: [max_rows]u32 = undefined;
-    m.reset();
-    defer m.reset();
-    {
-        var rec = plan.Recorder.begin(gpa);
-        defer rec.deinit();
-        var state_driver: plan.Driver = .{ .gpa = gpa };
-        defer state_driver.deinit();
-        try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
-        defer core.endRecording() catch {};
-        for (0..n) |i| {
-            reqs[i] = try hy4_model.Request.init(gpa, 0);
-            made = i + 1;
-            reqs[i].kv = probe.kv;
-            const lent = m.lend(&reqs[i]);
-            defer lent.end();
-            const ni = if (probe.ns.len > 0) probe.ns[i] else probe.n;
-            try m.dryState(ni, reach);
-        }
-    }
-    var rec = plan.Recorder.begin(gpa);
-    defer rec.deinit();
-    {
-        try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
-        defer core.endRecording() catch {};
-        const push = m.pushRowsLmHeadNax(if (probe.lm_head_nax) true else null);
-        defer push.end();
-        const scope = try GemmScope.begin();
-        defer scope.end();
-        spreadIds(&m.config, ids[0..n], ids_kind);
-        for (0..n) |i| segs[i] = .{ .request = &reqs[i], .id = ids[i] };
-        const joined = try hy4_joined.extendRows(m, segs[0..n]);
-        _ = mlx.mlx_array_free(joined);
-    }
-    return rec.end() catch |e| {
-        if (e == error.PlanEscape) {
-            const at = rec.escape.?;
-            log.err("[plan] an ask of {d} B outlives a joined tick of {d} rows at {d} (ordinal {d})\n", .{ rec.asks.items[at].bytes, probe.rows, probe.n, at });
-        }
-        return e;
-    };
-}
-
-fn recordJoinedGroups(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
-    const max_slots = hy4_config.max_concurrent_slots;
-    const n = probe.groups.len;
-    if (n == 0 or n > max_slots) return error.Hy4RowsWidth;
-    const own = m.lendOwn();
-    defer own.end();
-    const keep_was = m.keep_hidden;
-    defer m.keep_hidden = keep_was;
-    m.keep_hidden = probe.keep_hidden;
-    const held = m.logits_fixed;
-    const turn = m.logits_turn;
-    m.logits_fixed = .{ null, null };
-    defer {
-        m.freeLogitsBlocks();
-        m.logits_fixed = held;
-        m.logits_turn = turn;
-    }
-    const reqs = try gpa.alloc(hy4_model.Request, n);
-    defer gpa.free(reqs);
-    var made: usize = 0;
-    defer for (reqs[0..made]) |*r| r.deinit();
-    var ids: [max_slots][fwd.verify_rows_max]u32 = undefined;
-    var groups: [max_slots]hy4_joined.Group = undefined;
-    m.reset();
-    defer m.reset();
-    {
-        var rec = plan.Recorder.begin(gpa);
-        defer rec.deinit();
-        var state_driver: plan.Driver = .{ .gpa = gpa };
-        defer state_driver.deinit();
-        try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
-        defer core.endRecording() catch {};
-        for (0..n) |i| {
-            reqs[i] = try hy4_model.Request.init(gpa, 0);
-            made = i + 1;
-            reqs[i].kv = probe.kv;
-            const lent = m.lend(&reqs[i]);
-            defer lent.end();
-            const ni = if (probe.ns.len > 0) probe.ns[i] else probe.n;
-            try m.dryState(ni, reach);
-            try m.makeRequestLogits(&reqs[i]);
-        }
-        if (held[0] != null) try m.makeLogitsBlocks();
-    }
-    var rec = plan.Recorder.begin(gpa);
-    defer rec.deinit();
-    {
-        try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
-        defer core.endRecording() catch {};
-        const push = m.pushRowsLmHeadNax(if (probe.lm_head_nax) true else null);
-        defer push.end();
-        const scope = try GemmScope.begin();
-        defer scope.end();
-        for (0..n) |i| {
-            const w: usize = probe.groups[i];
-            spreadIds(&m.config, ids[i][0..w], ids_kind);
-            groups[i] = .{ .request = &reqs[i], .ids = ids[i][0..w] };
-        }
-        const joined = try hy4_joined.extendGroups(m, groups[0..n]);
-        var start: usize = 0;
-        for (groups[0..n], 0..) |g, i| {
-            const v = try hy4_joined.writeGroupBlock(g.request, joined, @intCast(start), @intCast(start + probe.groups[i]), m.logits_rows, m.s);
-            _ = mlx.mlx_array_free(v);
-            start += probe.groups[i];
-        }
-        _ = mlx.mlx_array_free(joined);
-    }
-    return rec.end();
+    return Exec.recordForwardPass(Probe, m, gpa, probe, reach, fill, ids_kind, driver);
 }
 
 fn recordDraft(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, driver: *plan.Driver) !plan_trace.Trace {
@@ -396,28 +205,7 @@ fn recordDraftBatch(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usiz
 
 /// Records `probe` under both fills and zero vs spread ids to prove data never steers unannotated allocations.
 pub fn recordChecked(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize) !Passes {
-    const Seed = struct { fill: core.Fill, ids: Ids };
-    const Ctx = struct { m: *Model, probe: Probe, reach: usize };
-    const runOne = struct {
-        fn f(c: Ctx, alloc: std.mem.Allocator, seed: Seed, driver: *plan.Driver) !plan_trace.Trace {
-            return recordPass(c.m, alloc, c.probe, c.reach, seed.fill, seed.ids, driver);
-        }
-    }.f;
-    var mm: plan.probe.Mismatch = undefined;
-    return plan.probe.recordChecked(
-        gpa,
-        Seed{ .fill = .zeros, .ids = .zeros },
-        Seed{ .fill = .ramp, .ids = .spread },
-        &mm,
-        Ctx{ .m = m, .probe = probe, .reach = reach },
-        runOne,
-    ) catch |e| switch (e) {
-        error.ProbeDataSteers => {
-            plan.probe.logDataSteers("[plan]", probe.rows, probe.n, mm);
-            return error.Hy4PlanDataSteers;
-        },
-        else => return e,
-    };
+    return Exec.recordChecked(Probe, m, gpa, probe, reach, recordPass);
 }
 
 fn spreadIds(c: *const hy4_config.Config, ids: []u32, kind: Ids) void {
@@ -633,13 +421,66 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     return most;
 }
 
+const ExecSpec = struct {
+    pub const Model = hy4_model.Model;
+    pub const Request = hy4_model.Request;
+    pub const Plans = @import("hy4_plan.zig").Plans;
+    pub const Readout = hy4_model.Model.Readout;
+    pub const Seg = hy4_joined.Seg;
+    pub const Group = hy4_joined.Group;
+    pub const Drafter = @import("hy4_dfly.zig").Drafter;
+    pub const Draft = @import("hy4_dfly.zig").Drafter.Draft;
+    pub const log_tag = "[plan]";
+    pub const verify_rows_max = fwd.verify_rows_max;
+    pub const max_joined_slots: usize = hy4_config.max_concurrent_slots;
+    pub const ModelMissingErr = error.Hy4ModelMissing;
+    pub const JoinedKvUnplannedErr = error.Hy4JoinedKvUnplanned;
+    pub const RowsWidthErr = error.Hy4RowsWidth;
+    pub const PlanDataSteersErr = error.Hy4PlanDataSteers;
+    pub const vision_image_dtype: mlx.mlx_dtype = .float32;
+    pub const spreadIds = @import("hy4_plan.zig").spreadIds;
+    pub const extendRows = hy4_joined.extendRows;
+    pub const extendGroups = hy4_joined.extendGroups;
+
+    pub fn canSpliceVision(m: *const hy4_model.Model) bool {
+        return m.config.vision != null and m.config.image_id < m.config.vocab;
+    }
+
+    pub fn hiddenDim(m: *const hy4_model.Model) u32 {
+        return m.config.dim;
+    }
+
+    pub fn imageTokenId(m: *const hy4_model.Model) u32 {
+        return m.config.image_id;
+    }
+
+    pub fn initDryRequest(gpa: std.mem.Allocator, _: *const hy4_model.Model, kv: KVQuantConfig) !hy4_model.Request {
+        var r = try hy4_model.Request.init(gpa, 0);
+        r.kv = kv;
+        return r;
+    }
+
+    pub fn writeGroupBlock(m: *hy4_model.Model, req: *hy4_model.Request, joined: mlx.mlx_array, start: c_int, end: c_int, _: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+        return hy4_joined.writeGroupBlock(req, joined, start, end, m.logits_rows, s);
+    }
+
+    pub fn layerCount(m: *const hy4_model.Model) usize {
+        return m.config.layers;
+    }
+
+    pub fn isMoeLayer(m: *const hy4_model.Model, l: usize) bool {
+        return l >= m.config.dense_layers;
+    }
+
+    pub fn residentRateBank(m: *const hy4_model.Model, l: usize) @TypeOf(m.stq_experts[l]) {
+        return m.stq_experts[l];
+    }
+};
+
+const Exec = cooler_kit.PlanExec(ExecSpec);
+
 pub fn makeArena(m: *Model, p: *Plans, wide_rows: usize) !void {
-    const wide_need: plan.region.Need = if (wide_rows > 0) try regionAt(m, p, wide_rows) else .{};
-    p.region = wide_need;
-    p.region_rows = wide_rows;
-    try p.host.mount(p.narrow, wide_need.max(p.encode), p.alignment, p.guard, null, .within_wide);
-    const layout = p.layoutWith(wide_need);
-    plan.arena_host.logArenaReady("[plan]", layout, p.host.narrowBytes(), wide_rows);
+    return Exec.makeArena(m, p, wide_rows, regionAt);
 }
 
 /// Deterministic shape specification for dry pipeline discovery across all served boundaries.
@@ -653,10 +494,7 @@ pub const WarmSpec = struct {
 };
 
 fn appendUniqueWarmSpec(list: *std.ArrayList(WarmSpec), gpa: std.mem.Allocator, reach: usize, spec: WarmSpec) !void {
-    if (spec.rows == 0 or spec.rows > reach or spec.n + spec.rows > reach) return;
-    if (spec.readout == .all and spec.rows > @as(usize, @intCast(fwd.verify_rows_max))) return;
-    for (list.items) |existing| if (std.meta.eql(existing, spec)) return;
-    try list.append(gpa, spec);
+    return Exec.appendUniqueWarmSpec(WarmSpec, list, gpa, reach, spec);
 }
 
 /// Builds the minimal deduplicated set of dry probes covering every narrow template width (`1..narrow_cap`),
@@ -861,39 +699,9 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
     return true;
 }
 
-fn isNarrowForward(m: *const Model, p: *const Plans, ids: []const u32, vision: ?Model.VisionRows, req_: *const hy4_model.Request) bool {
-    const verify_max: usize = if (p.drafter != null) @intCast(fwd.verify_rows_max) else 1;
-    return plan.dispatch.narrowForwardFits(.{
-        .rows = ids.len,
-        .max_narrow = verify_max,
-        .kv_matches = std.meta.eql(req_.kv, p.kv),
-        .has_vision = m.splicesImage(ids, vision),
-    });
-}
-
 /// Runs a forward on the shared arena: narrow decode/verify/replay uses `.narrow`; wider prefill chunks, image
 /// splices, or alternate KV widths use `.wide`.
-pub fn run(m: *Model, ids: []const u32, vision: ?Model.VisionRows, readout: Readout) !mlx.mlx_array {
-    const p = m.plans orelse return m.forwardServed(ids, vision, readout);
-    const req_ = m.reqConst();
-    if (m.bound) |r| if (!m.isParkedSeat(r) and m.logits_fixed[0] != null) try m.makeRequestLogits(r);
-    const kind: plan.dispatch.ExecKind = if (isNarrowForward(m, p, ids, vision, req_)) .narrow else .wide;
-    const at = req_.pos;
-    var guard = try plan.dispatch.enterArena(&p.host, kind, 0);
-    defer guard.deinit();
-    const logits = blk: {
-        const scope: ?GemmScope = if (kind == .wide) try GemmScope.begin() else null;
-        defer if (scope) |sc| sc.end();
-        break :blk m.forwardServed(ids, vision, readout);
-    } catch |e| {
-        guard.deinit();
-        if (plan.dispatch.logArenaRefusal("[plan]", ids.len, at, p.region_rows)) return error.WideFull;
-        return e;
-    };
-    errdefer _ = mlx.mlx_array_free(logits);
-    try guard.finish();
-    return logits;
-}
+pub const run = Exec.run;
 
 pub fn runDraft(m: *Model, d: *const Drafter, t1: u32) !Drafter.Draft {
     return runDraftLimit(m, d, t1, null);
@@ -935,14 +743,7 @@ fn runDraftBatchSerial(
     n_use: usize,
     out_drafts: []Drafter.Draft,
 ) !void {
-    var made: usize = 0;
-    errdefer for (out_drafts[0..made]) |*b| b.deinit();
-    for (reqs, t1s, out_drafts) |r, t1, *dst| {
-        const lent = m.lend(r);
-        defer lent.end();
-        dst.* = try runDraftLimit(m, d, t1, n_use);
-        made += 1;
-    }
+    return Exec.runDraftBatchSerial(m, d, reqs, t1s, n_use, runDraftLimit, out_drafts);
 }
 
 pub fn runDraftBatch(
@@ -992,27 +793,8 @@ pub fn runDraftBatch(
     };
 }
 
-pub fn beginJoined(m: *Model, segs: []const hy4_joined.Seg) !ArenaHost.NarrowGuard {
-    const p = m.plans orelse return error.Hy4ModelMissing;
-    for (segs) |sg| if (!std.meta.eql(sg.request.kv, p.kv)) {
-        log.err("[plan] a joined tick's request holds a kv the load's plans do not: refused, never served in the wide region\n", .{});
-        return error.Hy4JoinedKvUnplanned;
-    };
-    const max_plain = @min(p.joined, hy4_config.max_concurrent_slots);
-    if (segs.len > max_plain) {
-        log.err("[plan] a joined tick of {d} rows: the load plans plain joined ticks up to {d}\n", .{ segs.len, max_plain });
-        return error.Hy4RowsWidth;
-    }
-    if (m.logits_fixed[0] != null) for (segs) |sg| try m.makeRequestLogits(sg.request);
-    return p.host.beginNarrow();
-}
-
-pub fn endJoined(guard: *ArenaHost.NarrowGuard, segs: []const hy4_joined.Seg) !void {
-    guard.finish() catch |e| {
-        for (segs) |sg| sg.request.reset();
-        return e;
-    };
-}
+pub const beginJoined = Exec.beginJoined;
+pub const endJoined = Exec.endJoined;
 
 pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[max_group_templates][joined_rows_max]u16) usize {
     if (drafts == 0 or slots < 2 or slots > joined_rows_max or slots >= joined) return 0;
@@ -1075,23 +857,7 @@ pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
     return group_policy.groupDraftWidthFrom(templates[0..n_tpl], fwd.groupRows(drafts, joined, slots), slots);
 }
 
-pub fn beginJoinedGroups(m: *Model, groups: []const hy4_joined.Group) !ArenaHost.NarrowGuard {
-    const p = m.plans orelse return error.Hy4ModelMissing;
-    var total_rows: usize = 0;
-    for (groups) |g| {
-        if (!std.meta.eql(g.request.kv, p.kv)) {
-            log.err("[plan] a joined group tick's request holds a kv the load's plans do not: refused, never served in the wide region\n", .{});
-            return error.Hy4JoinedKvUnplanned;
-        }
-        total_rows += g.ids.len;
-    }
-    if (groups.len > hy4_config.max_concurrent_slots or total_rows > p.joined) {
-        log.err("[plan] a joined group tick of {d} slots / {d} rows: the load plans up to {d} slots / {d} rows\n", .{ groups.len, total_rows, hy4_config.max_concurrent_slots, p.joined });
-        return error.Hy4RowsWidth;
-    }
-    if (m.logits_fixed[0] != null) for (groups) |g| try m.makeRequestLogits(g.request);
-    return p.host.beginNarrow();
-}
+pub const beginJoinedGroups = Exec.beginJoinedGroups;
 
 /// All valid slot counts (`2 <= slots <= joined / 2` and `slots <= Drafter.max_batch_slots`, where
 /// `groupRows >= 2`) so every legal multi-slot concurrency width is covered by dry probes.
@@ -1099,12 +865,7 @@ pub fn joinedGroupProbeSlots(joined: usize, out: *[joined_rows_max]usize) []usiz
     return group_policy.joinedGroupProbeSlots(joined, Drafter.max_batch_slots, out);
 }
 
-pub fn endJoinedGroups(guard: *ArenaHost.NarrowGuard, groups: []const hy4_joined.Group) !void {
-    guard.finish() catch |e| {
-        for (groups) |g| g.request.reset();
-        return e;
-    };
-}
+pub const endJoinedGroups = Exec.endJoinedGroups;
 
 pub const envelope_arch = "hy4flash-v2";
 
@@ -1195,36 +956,7 @@ fn trunkRatesHash(m: *const Model) [16]u8 {
     return d.hex();
 }
 
-pub fn expertRatesHash(m: *const Model) [16]u8 {
-    var d: manifest.Digest = .{};
-    if (m.experts) |eng| {
-        d.addInt("exl3 n", eng.geometry.exl3_n);
-        const mask = eng.geometry.exl3_rates orelse 0;
-        d.addInt("exl3 rates lo", @truncate(mask));
-        d.addInt("exl3 rates hi", @truncate(mask >> 64));
-        for (0..m.config.layers) |l| {
-            if (l < m.config.dense_layers) continue;
-            const pools = eng.layerPools(@intCast(l));
-            d.addInt("groups", pools.groupCount());
-            for (0..pools.groupCount()) |g| {
-                d.addInt("slots", pools.slotsOf(g));
-                d.addInt("kept", pools.keptOf(g));
-            }
-        }
-    } else {
-        for (0..m.config.layers) |l| {
-            if (m.stq_experts[l]) |rb| {
-                d.addInt("rb groups", rb.count);
-                for (0..rb.count) |g| {
-                    d.addInt("rg0", rb.rates[g][0]);
-                    d.addInt("rg1", rb.rates[g][1]);
-                    d.addInt("rg2", rb.rates[g][2]);
-                }
-            }
-        }
-    }
-    return d.hex();
-}
+pub const expertRatesHash = Exec.expertRatesHash;
 
 fn kindsHash(c: *const hy4_config.Config) [16]u8 {
     var d: manifest.Digest = .{};

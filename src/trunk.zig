@@ -1,6 +1,5 @@
 const std = @import("std");
 const expert_stream_mod = @import("expert_stream.zig");
-const expert_usage = @import("expert_usage.zig");
 const imatrix_capture = @import("imatrix.zig");
 const fp8_block = @import("fp8_block.zig");
 const trunk_stq = @import("trunk_stq.zig");
@@ -32,7 +31,7 @@ const linear_mod = @import("linear.zig");
 const Linear = linear_mod.Linear;
 const forward_diag = @import("forward_diag.zig");
 const arch_life = @import("arch/handle.zig");
-const arch_admission = @import("arch/config.zig");
+const arch_host = @import("arch/host.zig");
 const arch_registry = @import("arch/registry.zig");
 const arch_state_mod = @import("arch/handle.zig");
 pub const DenseKVView = kv_cache.DenseKVView;
@@ -551,23 +550,9 @@ pub const Trunk = struct {
         return arch_life.init(io, allocator, config, weights, s);
     }
 
-    /// Minimal host handle for module-owned archs (`dsv41`, `hy4flash`, `glm5`) that hold their own weights and run
-    /// their own kernels: zero GPU scalar allocations and no `TrunkCells`.
-    pub fn initHost(allocator: std.mem.Allocator, config: ModelConfig, s: mlx.mlx_stream) !Trunk {
-        const cache = try KVCache.init(allocator, 0);
-        return .{
-            // A warm inside the arch's own init dispatches on the handle: it names its arch from birth.
-            .arch = arch_registry.ofModelType(config.model_type) orelse {
-                var c = cache;
-                c.deinit();
-                return error.ArchitectureUnsupported;
-            },
-            .config = config,
-            .cache = cache,
-            .s = s,
-            .allocator = allocator,
-        };
-    }
+    /// Minimal host handle for module-owned archs that hold their own weights and run
+    /// their own kernels: zero GPU scalar allocations and no `TrunkCells`. Delegates to `arch/host.zig`.
+    pub const initHost = arch_host.initHost;
 
     /// The generic MoE trunk's construction, which qwen4 and mimo2 share.
     pub fn initTrunk(io: std.Io, allocator: std.mem.Allocator, config_in: ModelConfig, weights: *Weights, s: mlx.mlx_stream) !Trunk {
@@ -1123,68 +1108,12 @@ pub const Trunk = struct {
         // with the Zig copy of the mlx_stream struct that init handed us.
     }
 
-    pub const ExpertStreamParts = struct { engine: *expert_stream_mod.Engine, imatrix: ?*imatrix_capture.Collector };
-    pub const ExpertEngineOpts = struct {
-        defer_resident_load: bool = false,
-        catalog: ?*const @import("checkpoint_catalog.zig").CheckpointCatalog = null,
-    };
-
-    /// The ONE streamed expert engine of a load, keyed by the config's layout.
-    pub fn newExpertEngine(allocator: std.mem.Allocator, config: *const ModelConfig, s: mlx.mlx_stream) !*expert_stream_mod.Engine {
-        return newExpertEngineWithOptions(allocator, config, s, .{});
-    }
-
-    pub fn newExpertEngineWithOptions(allocator: std.mem.Allocator, config: *const ModelConfig, s: mlx.mlx_stream, engine_opts: ExpertEngineOpts) !*expert_stream_mod.Engine {
-        const engine = try allocator.create(expert_stream_mod.Engine);
-        errdefer allocator.destroy(engine);
-        const dir = config.expert_source_dir orelse return error.MissingExpertSourceDir;
-        const catalog_mod = @import("checkpoint_catalog.zig");
-        const cat = engine_opts.catalog orelse catalog_mod.CheckpointCatalog.currentFor(dir);
-        // The engine owns the drop for its life; nothing else lets go of it.
-        const traits = arch_admission.expertStream(config);
-        const drop: ?*expert_usage.Drop = if (config.drop_expert == 0) null else blk: {
-            if (!traits.drop_expert) return error.LaunchFlagUnsupported;
-            const d = try allocator.create(expert_usage.Drop);
-            errdefer allocator.destroy(d);
-            d.* = if (cat) |c|
-                try @import("expert_store.zig").loadDropFromCatalog(allocator, c, config.expertGeometry(), config.expert_layout, config.expertDropRequest())
-            else
-                try expert_stream_mod.quant.loadDrop(allocator, dir, config.expertGeometry(), config.expert_layout, config.expertDropRequest());
-            break :blk d;
-        };
-        errdefer if (drop) |d| {
-            d.deinit();
-            allocator.destroy(d);
-        };
-        var geometry = config.expertGeometry();
-        geometry.drop = drop;
-        engine.* = try expert_stream_mod.Engine.initWithOptions(allocator, dir, geometry, config.expert_cache_bytes, s, .{
-            .layout = config.expert_layout,
-            .drop_owned = drop,
-            .tile_major = traits.tile_major,
-            .cache_bias = config.effectiveExpertCacheBias(),
-            .cache_bias_label = if (traits.cache_bias) config.expertCacheBiasSetting().presetName() else null,
-            .defer_resident_load = engine_opts.defer_resident_load,
-            .catalog = cat,
-        });
-        return engine;
-    }
-
-    /// The streamed expert engine and the imatrix collector that rides it. Once built, the engine
-    /// is deinit'd on failure: its I/O workers run until `deinit` joins them.
-    pub fn initExpertStream(allocator: std.mem.Allocator, config: *const ModelConfig, s: mlx.mlx_stream) !ExpertStreamParts {
-        return initExpertStreamWithOptions(allocator, config, s, .{});
-    }
-
-    pub fn initExpertStreamWithOptions(allocator: std.mem.Allocator, config: *const ModelConfig, s: mlx.mlx_stream, engine_opts: ExpertEngineOpts) !ExpertStreamParts {
-        const engine = try newExpertEngineWithOptions(allocator, config, s, engine_opts);
-        errdefer {
-            engine.deinit();
-            allocator.destroy(engine);
-        }
-        const im = try imatrix_capture.Collector.forModel(allocator, s, config.model_type, config.num_hidden_layers, @intCast(config.num_experts));
-        return .{ .engine = engine, .imatrix = im };
-    }
+    pub const ExpertStreamParts = arch_host.ExpertStreamParts;
+    pub const ExpertEngineOpts = arch_host.ExpertEngineOpts;
+    pub const newExpertEngine = arch_host.newExpertEngine;
+    pub const newExpertEngineWithOptions = arch_host.newExpertEngineWithOptions;
+    pub const initExpertStream = arch_host.initExpertStream;
+    pub const initExpertStreamWithOptions = arch_host.initExpertStreamWithOptions;
 
     /// `--mtp-head-kv-quant` opts the qwen4 MTP head's KV into `--kv-quant`; the default
     /// stays dense bf16 (the head is a lossy draft and short prompts dequantize under the
