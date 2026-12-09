@@ -113,12 +113,35 @@ const jinja2_tests = [_][]const u8{
     "lessthan", "<=",       "le",
 };
 
+fn staticSet(comptime names: []const []const u8) std.StaticStringMap(void) {
+    @setRuntimeSafety(true);
+    comptime {
+        @setEvalBranchQuota(20_000);
+        var kvs: [names.len]struct { []const u8 } = undefined;
+        for (names, 0..) |n, i| kvs[i] = .{n};
+        return std.StaticStringMap(void).initComptime(kvs);
+    }
+}
+
+const jinja2_filters_set = staticSet(&jinja2_filters);
+const jinja2_tests_set = staticSet(&jinja2_tests);
+
+const test_name_map = blk: {
+    @setEvalBranchQuota(20_000);
+    const aliases = [_]struct { []const u8, Test }{
+        .{ "==", .eq }, .{ "!=", .ne }, .{ ">", .gt }, .{ ">=", .ge }, .{ "<", .lt }, .{ "<=", .le },
+    };
+    const field_names = @typeInfo(Test).@"enum".field_names;
+    var entries: [aliases.len + field_names.len]struct { []const u8, Test } = undefined;
+    for (aliases, 0..) |a, i| entries[i] = a;
+    for (field_names, 0..) |name, i| entries[aliases.len + i] = .{ name, @field(Test, name) };
+    break :blk std.StaticStringMap(Test).initComptime(entries);
+};
+
 /// A test as `select` and friends name it, operator spellings included.
 fn testByName(name: []const u8) ?Test {
     @setRuntimeSafety(true);
-    const aliases = [_]struct { []const u8, Test }{ .{ "==", .eq }, .{ "!=", .ne }, .{ ">", .gt }, .{ ">=", .ge }, .{ "<", .lt }, .{ "<=", .le } };
-    for (aliases) |a| if (std.mem.eql(u8, a[0], name)) return a[1];
-    return std.meta.stringToEnum(Test, name);
+    return test_name_map.get(name);
 }
 
 // ── Arguments ──
@@ -1073,6 +1096,12 @@ const dict_dunders = [_][]const u8{
 };
 const list_mutators = [_][]const u8{ "append", "clear", "extend", "insert", "pop", "remove", "reverse", "sort" };
 
+const str_methods_unsupported_set = staticSet(&str_methods_unsupported);
+const dict_mutators_set = staticSet(&dict_mutators);
+const number_methods_set = staticSet(&number_methods);
+const dict_dunders_set = staticSet(&dict_dunders);
+const list_mutators_set = staticSet(&list_mutators);
+
 fn among(name: []const u8, set: []const []const u8) bool {
     @setRuntimeSafety(true);
     for (set) |n| if (std.mem.eql(u8, n, name)) return true;
@@ -1084,10 +1113,10 @@ fn among(name: []const u8, set: []const []const u8) bool {
 pub fn attribute(r: *Renderer, obj: Value, name: []const u8) Failure!?Value {
     @setRuntimeSafety(true);
     if (std.mem.startsWith(u8, name, "__") and std.mem.endsWith(u8, name, "__"))
-        return if (obj == .dict and !among(name, &dict_dunders)) null else .{ .undefined = name };
+        return if (obj == .dict and !dict_dunders_set.has(name)) null else .{ .undefined = name };
     switch (obj) {
         .int, .boolean, .float, .bigint => {
-            if (among(name, &number_methods)) return r.fail("unsupported method '{s}.{s}'", .{ value.typeName(obj), name });
+            if (number_methods_set.has(name)) return r.fail("unsupported method '{s}.{s}'", .{ value.typeName(obj), name });
             const whole: Value = switch (obj) {
                 .boolean => |b| .{ .int = @intFromBool(b) },
                 else => obj,
@@ -1130,13 +1159,13 @@ pub fn attribute(r: *Renderer, obj: Value, name: []const u8) Failure!?Value {
         if (fits) return try r.function(.{ .method = .{ .receiver = obj, .method = m } });
     }
     switch (kind) {
-        .str => if (among(name, &str_methods_unsupported)) return r.fail("unsupported method 'str.{s}'", .{name}),
+        .str => if (str_methods_unsupported_set.has(name)) return r.fail("unsupported method 'str.{s}'", .{name}),
         .dict => {
-            if (among(name, &dict_mutators)) return .{ .undefined = name };
+            if (dict_mutators_set.has(name)) return .{ .undefined = name };
             if (among(name, &.{ "copy", "fromkeys" })) return r.fail("unsupported method 'dict.{s}'", .{name});
         },
         .list => {
-            if (obj.list.kind == .list and among(name, &list_mutators)) return .{ .undefined = name };
+            if (obj.list.kind == .list and list_mutators_set.has(name)) return .{ .undefined = name };
             if (among(name, &.{ "copy", "count", "index" })) return r.fail("unsupported method '{s}.{s}'", .{ @tagName(obj.list.kind), name });
         },
     }
@@ -1885,7 +1914,7 @@ pub fn applyTest(r: *Renderer, t: Test, v: Value, args: []const Value, kws: []co
                 .dict, .namespace => return r.fail("unhashable type: '{s}'", .{value.typeName(v)}),
                 else => break :blk false,
             };
-            break :blk among(name, if (t == .filter) &jinja2_filters else &jinja2_tests);
+            break :blk if (t == .filter) jinja2_filters_set.has(name) else jinja2_tests_set.has(name);
         },
         .float => v == .float,
         .integer => v == .int or v == .bigint,
