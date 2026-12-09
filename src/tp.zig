@@ -103,18 +103,17 @@ const RdmaJob = struct {
 const WorkerExecFn = *const fn (ctx: ?*anyopaque, job: RdmaJob, stop: *const std.atomic.Value(bool)) anyerror!void;
 
 const RdmaQueue = struct {
-    // Producer/consumer ring indices, fence, park, error, and stop atomics each on their own
-    // cache line (`std.atomic.cache_line` == 128 on Apple Silicon; hardcoded 64B previously paired head+tail).
-    // Declared before the trailing aligned `ring` sentinel so Zig's descending-alignment layout keeps
-    // unaligned config fields off these lines.
-    head: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
-    tail: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
-    fence_epoch_base: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
-    parked: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
-    err_seq: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
-    err_code: std.atomic.Value(QueueErrorInt) align(std.atomic.cache_line) = .init(0),
-    stop: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
-    park_mu: std.Io.Mutex align(std.atomic.cache_line) = .init,
+    // Producer/consumer ring indices, fence, park, error, and stop atomics each isolated at
+    // `2 * cache_line` ahead of the `cache_line`-aligned `ring` sentinel so Zig's unstable
+    // alignment sort can never pack unaligned config fields onto these lines.
+    head: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(0),
+    tail: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(0),
+    fence_epoch_base: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(0),
+    parked: std.atomic.Value(u32) align(2 * std.atomic.cache_line) = .init(0),
+    err_seq: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(0),
+    err_code: std.atomic.Value(QueueErrorInt) align(2 * std.atomic.cache_line) = .init(0),
+    stop: std.atomic.Value(bool) align(2 * std.atomic.cache_line) = .init(false),
+    park_mu: std.Io.Mutex align(2 * std.atomic.cache_line) = .init,
     // Ring storage and read-mostly queue config placed after all isolated atomics.
     ring: [queue_cap]RdmaJob align(std.atomic.cache_line) = @splat(.{}),
     wait_timeout_ns: std.atomic.Value(u64) = .init(@intCast(jaccl.DEFAULT_COLLECTIVE_TIMEOUT_NS)),

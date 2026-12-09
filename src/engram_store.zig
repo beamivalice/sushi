@@ -602,7 +602,7 @@ pub const RowCache = struct {
             return true;
         }
         const Probe = struct {
-            missed: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
+            missed: std.atomic.Value(bool) align(2 * std.atomic.cache_line) = .init(false),
             cache: *const RowCache align(std.atomic.cache_line),
             ids: []const u32,
             fn run(p: *@This(), part: usize, nparts: usize) void {
@@ -683,7 +683,7 @@ pub const RowCache = struct {
             return self.tryLookupAllSerialLocked(false, ids, w, s, scales_ram, sdim);
         }
         const Probe = struct {
-            missed: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
+            missed: std.atomic.Value(bool) align(2 * std.atomic.cache_line) = .init(false),
             cache: *const RowCache align(std.atomic.cache_line),
             ids: []const u32,
             scales_ram: ?[]const u8,
@@ -902,7 +902,7 @@ pub const RowCache = struct {
         const nsets = self.keys.len / WAYS;
         const base_tick = self.tick;
         const Par = struct {
-            any_full: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
+            any_full: std.atomic.Value(bool) align(2 * std.atomic.cache_line) = .init(false),
             cache: *RowCache align(std.atomic.cache_line),
             ids: []const u32,
             missed: []const u32,
@@ -1156,11 +1156,12 @@ pub const StopFn = *const fn (ctx: *anyopaque) bool;
 /// `pread` can be quarantined without wedging callers, `Prefetch.finish`, or `ReadPool.destroy`.
 /// Both the async prefetch thread and parallel part workers spawn lazily on first demand.
 pub const PoolCore = struct {
-    // Contended ref-count and independent lock heads each on their own cache line,
-    // preceding the aligned `gpa` sentinel so unaligned state never packs onto these lines.
-    refs: std.atomic.Value(u32) align(std.atomic.cache_line),
-    pf_mu: std.Io.Mutex align(std.atomic.cache_line) = .init,
-    part_mu: std.Io.Mutex align(std.atomic.cache_line) = .init,
+    // Contended ref-count and independent lock heads isolated at `2 * cache_line` ahead of the
+    // `cache_line`-aligned `gpa` sentinel so Zig's unstable alignment sort can never pack
+    // unaligned state onto these lines.
+    refs: std.atomic.Value(u32) align(2 * std.atomic.cache_line),
+    pf_mu: std.Io.Mutex align(2 * std.atomic.cache_line) = .init,
+    part_mu: std.Io.Mutex align(2 * std.atomic.cache_line) = .init,
 
     // Remaining allocator, lifecycle, and lock-guarded queue/worker fields.
     gpa: std.mem.Allocator align(std.atomic.cache_line),
@@ -1186,9 +1187,9 @@ pub const PoolCore = struct {
 
     const PartBatch = struct {
         // Contended work-stealing cursor (`fetchAdd` across all workers) and failure latch,
-        // each isolated ahead of the aligned `ctx` sentinel for read-mostly/mutex-guarded fields.
-        next_part: std.atomic.Value(usize) align(std.atomic.cache_line),
-        failed: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
+        // isolated at `2 * cache_line` ahead of the `cache_line`-aligned `ctx` sentinel.
+        next_part: std.atomic.Value(usize) align(2 * std.atomic.cache_line),
+        failed: std.atomic.Value(bool) align(2 * std.atomic.cache_line) = .init(false),
         ctx: *anyopaque align(std.atomic.cache_line),
         run_part: TaskFn,
         is_stopped: ?StopFn = null,
@@ -1686,19 +1687,20 @@ pub const BatchPool = struct {
     /// Emits one raw row payload into every destination index in `refs` (all sharing the same `row`).
     pub const EmitRowFn = *const fn (ctx: *anyopaque, raw: []const u8, refs: []const RowRead) void;
 
-    // Hot cross-thread atomic counters each on their own cache line, declared ahead of the
-    // aligned `read_pool` sentinel so read-mostly config and scratch arrays stay off these lines.
-    wide_preads: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
-    narrow_preads: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
-    condvar_waits: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
-    failed: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
-    /// Fan-out rounds issued.
-    runs: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
-    // Read-mostly dispatch configuration and caller-owned scratch buffers.
+    // Worker-updated atomic pread counters isolated at `2 * cache_line` ahead of the
+    // `cache_line`-aligned `read_pool` sentinel so parallel `fetchAdd` updates never share
+    // cache lines with read-mostly config or scratch arrays.
+    wide_preads: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(0),
+    narrow_preads: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(0),
+    // Read-mostly dispatch configuration, caller-only counters, and scratch buffers.
     read_pool: *ReadPool align(std.atomic.cache_line),
     gpa: std.mem.Allocator,
     /// When `false` (tests), forces non-participating condvar wait on `ReadPool.part_done_cv`.
     caller_participates: bool = true,
+    condvar_waits: std.atomic.Value(u64) = .init(0),
+    failed: std.atomic.Value(u32) = .init(0),
+    /// Fan-out rounds issued.
+    runs: std.atomic.Value(u64) = .init(0),
     unique_rows: [MAX_ROWS]i64 = undefined,
     miss_rows: [MAX_ROWS]i64 = undefined,
     miss_slots: [MAX_ROWS]u8 = undefined,
@@ -2913,13 +2915,10 @@ test "PoolCore, PartBatch, and BatchPool isolate contended atomics and independe
     const bp_isolated = [_]usize{
         @offsetOf(BatchPool, "wide_preads") / cl,
         @offsetOf(BatchPool, "narrow_preads") / cl,
-        @offsetOf(BatchPool, "condvar_waits") / cl,
-        @offsetOf(BatchPool, "failed") / cl,
-        @offsetOf(BatchPool, "runs") / cl,
     };
     for (bp_isolated, 0..) |line_a, i| {
         for (bp_isolated[i + 1 ..]) |line_b| try testing.expect(line_a != line_b);
-        inline for (.{ "read_pool", "gpa", "caller_participates", "unique_rows", "bufs" }) |tail_field| {
+        inline for (.{ "read_pool", "gpa", "caller_participates", "condvar_waits", "failed", "runs", "unique_rows", "bufs" }) |tail_field| {
             try testing.expect(line_a != @offsetOf(BatchPool, tail_field) / cl);
         }
     }
