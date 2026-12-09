@@ -834,10 +834,7 @@ fn readConfinedFilesBlock(
             return error.InvalidFiles;
         }
         const user_path = item.string;
-        const real_path = switch (workspace_fs.confinePath(allocator, io, root, user_path, workspace_fs.repl_policy) catch {
-            try err_buf.print(allocator, "Failed to resolve file path '{s}'", .{user_path});
-            return error.InvalidFiles;
-        }) {
+        const real_path = switch (try workspace_fs.confinePath(allocator, io, root, user_path, workspace_fs.repl_policy)) {
             .ok => |p| p,
             .refused => |reason| {
                 try err_buf.print(allocator, "File '{s}' refused: {s}", .{ user_path, @tagName(reason) });
