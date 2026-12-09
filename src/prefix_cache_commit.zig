@@ -1219,7 +1219,12 @@ fn entryPersistedDiskId(d: *const kv_disk_cache.DiskTier, e: *const Entry) ?u64 
     else
         kv_disk_cache.persistTargetLen(e.snapshot.entries, e.snapshot.step, tokens.len);
     if (kv_target == 0) return null;
-    const is_ringed = e.rows == null and !state_only and e.snapshot.swa_ring_window > 0;
+    const is_ringed = e.rows == null and !state_only and e.snapshot.swa_ring_window > 0 and blk: {
+        for (e.snapshot.entries) |*en| {
+            if (en.initialized and en.ringed) break :blk true;
+        }
+        break :blk false;
+    };
     for (d.entries.items) |*de| {
         if (de.poisoned or de.has_tools != e.has_tools) continue;
         if (!std.meta.eql(de.quant, e.quant_config)) continue;
