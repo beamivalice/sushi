@@ -21,7 +21,7 @@ test {
     _ = @import("generate.zig");
     _ = @import("group_sched.zig");
     _ = @import("hc_prefill.zig");
-    _ = @import("kv_cache.zig");
+    _ = @import("kv_cache_test.zig");
     _ = @import("kv_quant.zig");
     _ = @import("mtp.zig");
     _ = @import("mtp_plan.zig");
@@ -32,7 +32,7 @@ test {
     _ = @import("prefill_plan.zig");
     _ = @import("restore_dump.zig");
     _ = @import("row_store.zig");
-    _ = @import("sampler.zig");
+    _ = @import("sampler_test.zig");
     _ = @import("scheduler_test.zig");
     _ = @import("scheduler/control_plane.zig");
     _ = @import("scheduler/prefill_driver.zig");

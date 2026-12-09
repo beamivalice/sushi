@@ -221,7 +221,7 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
         if (req.disk_ask) |ask| if (entry.config) |c| {
             c.prefix_cache.setDiskAsk(ask);
         };
-        @import("static_bill.zig").syncParked(entry);
+        @import("billing/static_bill.zig").syncParked(entry);
         req.entries_removed = @intCast(entries -| d.entryCount());
         req.outcome = .cleared;
         return;
@@ -235,7 +235,7 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
     const before = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
     req.entries_removed = @intCast(d.entryCount());
     hc.clearDisk();
-    @import("static_bill.zig").syncParked(entry);
+    @import("billing/static_bill.zig").syncParked(entry);
     const after = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
     req.freed_bytes = before.bytes -| after.bytes;
     req.outcome = .cleared;
@@ -887,8 +887,8 @@ test "prefix_cache_admin: a clear drops the tier's held restore points, which ar
     const io = testing.io;
     const a = testing.allocator;
     const kv_disk_cache = @import("kv_disk_cache.zig");
-    const ledger = @import("ledger.zig");
-    const static_bill = @import("static_bill.zig");
+    const ledger = @import("billing/ledger.zig");
+    const static_bill = @import("billing/static_bill.zig");
 
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

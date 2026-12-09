@@ -2,10 +2,10 @@
 //! pool-classed fixed SWA-512 rings and pending buffers, growable row-store bounds (`row_store.capBound`), and
 //! closed-form `ledger.RequestTerms` (`docs/step5-arch.md` §3.4).
 const std = @import("std");
-const ledger = @import("../ledger.zig");
+const ledger = @import("../billing/ledger.zig");
 const model_mod = @import("../model.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_ledger = @import("../bills_ledger.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_ledger = @import("../billing/ledger_plan.zig");
 const server_state = @import("../server_state.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const plan_region = @import("../tensor/plan/plan_region.zig");

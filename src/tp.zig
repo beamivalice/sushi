@@ -1531,7 +1531,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         try t.expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1_res.encode())));
         // Mixing ledger-backed Cooler (static_ledger != null) with off-ledger (--ds41-mlx-engine /
         // --no-warmup) fails cluster handshake too.
-        var dummy_ledger: @import("ledger.zig").Ledger = undefined;
+        var dummy_ledger: @import("billing/ledger.zig").Ledger = undefined;
         cfg2.static_ledger = &dummy_ledger;
         const d_ledger = cfg2.tpConfigDigest();
         try t.expect(!std.mem.eql(u8, &d_res, &d_ledger));

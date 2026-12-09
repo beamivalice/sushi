@@ -20,13 +20,13 @@ const model_settings = @import("model_settings.zig");
 const request_parse = @import("request_parse.zig");
 const request_fields = @import("request_fields.zig");
 const json_text = @import("text/json_text.zig");
-const bills_refusal = @import("bills_refusal.zig");
+const bills_refusal = @import("billing/refusal.zig");
 const stb = @import("stb");
 const webp = @import("webp");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
 const testing = std.testing;
-const prefillHeadroomNow = @import("bills.zig").prefillHeadroomNow;
+const prefillHeadroomNow = @import("billing/root.zig").prefillHeadroomNow;
 
 /// Where a request body keeps the message a media fault belongs to
 /// (`messages[3]`, `input[1]`).

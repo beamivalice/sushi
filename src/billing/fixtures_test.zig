@@ -1,15 +1,15 @@
 //! Fixtures and helpers the bill tests share: the served shapes as configs, tier/pin guards, and the pin fixture over all four archs.
 const std = @import("std");
-const arch_config = @import("arch/config.zig");
-const arch_registry = @import("arch/registry.zig");
-const model_mod = @import("model.zig");
-const model_parse = @import("model_parse.zig");
+const arch_config = @import("../arch/config.zig");
+const arch_registry = @import("../arch/registry.zig");
+const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 pub const PinCfg = model_mod.ModelConfig;
-const bills_policy = @import("bills_policy.zig");
-const bills_mlx = @import("bills_mlx.zig");
-const bills_ledger = @import("bills_ledger.zig");
-const launch_state = @import("server_state.zig");
-const prefix_cache_mod = @import("prefix_cache.zig");
+const bills_policy = @import("policy.zig");
+const bills_mlx = @import("legacy_mlx.zig");
+const bills_ledger = @import("ledger_plan.zig");
+const launch_state = @import("../server_state.zig");
+const prefix_cache_mod = @import("../prefix_cache.zig");
 const testing = std.testing;
 
 /// A stand-in for the deployed long-context pack: a GDN+MoE trunk with a QSA
@@ -161,7 +161,7 @@ pub fn mimoV2FlashBillConfig() model_mod.ModelConfig {
 }
 
 pub fn glmAssistantFixture() !model_mod.ModelConfig {
-    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
     cfg.dflash.capture_bytes_per_token = (5 * 4096 + 2 * 4096) * 2 + 5 * 8 * 128 * 4;
@@ -180,11 +180,11 @@ pub const PinFx = struct {
         const no_nax = @import("sushi_device").forceMatrix(false);
         errdefer no_nax.end();
         const a = std.testing.allocator;
-        var qwen = try model_parse.parseConfigFromJson(a, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+        var qwen = try model_parse.parseConfigFromJson(a, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
         errdefer qwen.deinit(a);
         var mimo = try model_parse.parseConfigFromJson(a, arch_config.fixtureConfig("mimo2") orelse arch_config.unbuilt_config);
         errdefer mimo.deinit(a);
-        var glm = try model_parse.parseConfigFromJson(a, @embedFile("fixtures/glm5_config.json"));
+        var glm = try model_parse.parseConfigFromJson(a, @embedFile("../fixtures/glm5_config.json"));
         errdefer glm.deinit(a);
         var dsv = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
         dsv.dsv41 = try arch_config.releaseOwn("dsv41");
@@ -218,11 +218,11 @@ pub const LoadBillFixtures = struct {
 
     pub fn init() !LoadBillFixtures {
         const a = std.testing.allocator;
-        var qwen = try model_parse.parseConfigFromJson(a, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+        var qwen = try model_parse.parseConfigFromJson(a, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
         errdefer qwen.deinit(a);
         var mimo = try model_parse.parseConfigFromJson(a, arch_config.fixtureConfig("mimo2") orelse arch_config.unbuilt_config);
         errdefer mimo.deinit(a);
-        return .{ .qwen = qwen, .mimo = mimo, .glm = try model_parse.parseConfigFromJson(a, @embedFile("fixtures/glm5_config.json")) };
+        return .{ .qwen = qwen, .mimo = mimo, .glm = try model_parse.parseConfigFromJson(a, @embedFile("../fixtures/glm5_config.json")) };
     }
 
     pub fn deinit(self: *LoadBillFixtures) void {
@@ -235,8 +235,8 @@ pub const LoadBillFixtures = struct {
 /// Pins the cache tiers a bill test is about. The defaults (no RAM tier, an SSD tier) bill differently:
 /// SSD-first stages the writer's flush and a ringed arch bills its restore's coexistence.
 pub const TierGuard = struct {
-    disk_flag: ?@import("prefix_policy.zig").DiskCacheAsk,
-    mem_flag: ?@import("prefix_policy.zig").RamCacheAsk,
+    disk_flag: ?@import("../prefix_policy.zig").DiskCacheAsk,
+    mem_flag: ?@import("../prefix_policy.zig").RamCacheAsk,
 
     pub fn pin(ram: bool, disk: u64) TierGuard {
         const saved: TierGuard = .{

@@ -1787,7 +1787,7 @@ test "narrow arena: exact arenaTotal, gpu_mem.activeBytes, and static_bill.Befor
     const t = std.testing;
     try mlx.requireGpu();
     const gpu_mem = @import("../gpu_mem.zig");
-    const static_bill = @import("../static_bill.zig");
+    const static_bill = @import("../billing/static_bill.zig");
     try core.sync();
     core.trim();
 

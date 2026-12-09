@@ -1241,7 +1241,7 @@ test "hy4 stq served: the pack's expert banks are checked at the experts' own wi
 test "hy4 stq served: a streamed load's budget and fill peak price no union workspace at the release's geometry, as the engine allocates none (Hy4 routes within its cache)" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const streaming_budget = @import("../streaming_budget.zig");
+    const streaming_budget = @import("../billing/budget.zig");
     const ep = @import("../expert_plan.zig");
     var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
@@ -1269,7 +1269,7 @@ test "hy4 stq served: a request that omits max_tokens gets the release's served 
 test "hy4 stq served: with no flag and no setting the release takes the RAM-tier default of its Mac" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const streaming_budget = @import("../streaming_budget.zig");
+    const streaming_budget = @import("../billing/budget.zig");
     var config = try model_parse.parseConfigText(io, a, "", hy4_config.release_config);
     defer config.deinit(a);
     try testing.expect(config.serve_defaults.ram_budget);
@@ -1280,8 +1280,8 @@ test "hy4 stq served: the RAM-tier default holds every routed expert resident, i
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const model_load_settings = @import("../model_load/settings.zig");
-    const streaming_budget = @import("../streaming_budget.zig");
-    const bills_machine = @import("../bills_machine.zig");
+    const streaming_budget = @import("../billing/budget.zig");
+    const bills_machine = @import("../billing/machine.zig");
     var config = try model_parse.parseConfigText(io, a, "", hy4_config.release_config);
     defer config.deinit(a);
     // The 4bpw pack: a 6.28 GB trunk and 512 slots a layer of 3.557 MB experts (74.68 GB), none of Engram's tables

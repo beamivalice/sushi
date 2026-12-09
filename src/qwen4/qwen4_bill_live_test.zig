@@ -1,17 +1,17 @@
 //! Flash-Next bills against live memory: the request chunk chooser, SSD-first and the reservation clamp.
-const bills = @import("../bills.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_mlx = @import("../bills_mlx.zig");
-const bills_ledger = @import("../bills_ledger.zig");
-const bills_machine = @import("../bills_machine.zig");
-const bills_refusal = @import("../bills_refusal.zig");
-const fixtures = @import("../bills_fixtures_test.zig");
+const bills = @import("../billing/root.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_mlx = @import("../billing/legacy_mlx.zig");
+const bills_ledger = @import("../billing/ledger_plan.zig");
+const bills_machine = @import("../billing/machine.zig");
+const bills_refusal = @import("../billing/refusal.zig");
+const fixtures = @import("../billing/fixtures_test.zig");
 const launch_state = @import("../server_state.zig");
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_load_settings = @import("../model_load/settings.zig");
 const model_load_streaming = @import("../model_load/streaming.zig");
-const streaming_budget = @import("../streaming_budget.zig");
+const streaming_budget = @import("../billing/budget.zig");
 const http_conn = @import("../http_conn.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
@@ -289,9 +289,9 @@ test "SSD-first is gated on a DISK TIER: with --prefix-cache-disk off, qwen4_exp
     defer prefix_cache_mod.ssd_first_override = orig_over;
     prefix_cache_mod.ssd_first_override = true; // the env switch is not what is on trial
     // The budget is a property of the machine; the test's machine is a 128 GB one, not the runner.
-    const orig_ceiling = bills_machine.static_ceiling_override;
-    defer bills_machine.static_ceiling_override = orig_ceiling;
-    bills_machine.static_ceiling_override = 109_395 * (1 << 20);
+    const orig_ceiling = bills_machine.static_ceiling_override.*;
+    defer bills_machine.static_ceiling_override.* = orig_ceiling;
+    bills_machine.static_ceiling_override.* = 109_395 * (1 << 20);
 
     try t.expect(!prefix_cache_mod.ssdFirstActive(&cfg, false, true));
     try t.expect(prefix_cache_mod.ssdFirstActive(&cfg, true, true));
@@ -336,9 +336,9 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     const mb: u64 = 1024 * 1024;
     const total_ram: u64 = 131_072 * mb;
     const working_set: u64 = 120_000 * mb;
-    const saved = bills_machine.wired_limit_mb_override;
-    defer bills_machine.wired_limit_mb_override = saved;
-    bills_machine.wired_limit_mb_override = 120_000;
+    const saved = bills_machine.wired_limit_mb_override.*;
+    defer bills_machine.wired_limit_mb_override.* = saved;
+    bills_machine.wired_limit_mb_override.* = 120_000;
 
     const one_gib: u64 = 1 << 30;
     try t.expectEqual(@as(u64, 0), launch_state.WIRED_LIMIT_MARGIN_BYTES);
@@ -471,8 +471,8 @@ test "Flash-Next streamed: a request refused at admission for its max_tokens nam
     const ram = @import("../status.zig").getTotalMemBytes();
     const saved_margin = launch_state.wired_margin_flag_bytes;
     defer launch_state.wired_margin_flag_bytes = saved_margin;
-    bills_machine.wired_limit_mb_override = ram >> 20;
-    defer bills_machine.wired_limit_mb_override = null;
+    bills_machine.wired_limit_mb_override.* = ram >> 20;
+    defer bills_machine.wired_limit_mb_override.* = null;
     var prompt: [15]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast(i + 10);
     const asked: u32 = @intCast(config.contextCap() - prompt.len);
@@ -821,22 +821,22 @@ test "under a declared wired limit the RAM hot-cache budget leaves the unplanned
     cfg.pinned_context = 0;
     // #110's box: 64 GB, iogpu.wired_limit_mb=59392, --wired-margin-gib 4; the working set tracks the sysctl.
     const saved_total = status.total_mem_override;
-    const saved_wired = bills_machine.wired_limit_mb_override;
+    const saved_wired = bills_machine.wired_limit_mb_override.*;
     const saved_margin = launch_state.wired_margin_flag_bytes;
     const saved_avail = status.available_mem_override;
-    const saved_static = bills_machine.static_ceiling_override;
+    const saved_static = bills_machine.static_ceiling_override.*;
     defer {
         status.total_mem_override = saved_total;
-        bills_machine.wired_limit_mb_override = saved_wired;
+        bills_machine.wired_limit_mb_override.* = saved_wired;
         launch_state.wired_margin_flag_bytes = saved_margin;
         status.available_mem_override = saved_avail;
-        bills_machine.static_ceiling_override = saved_static;
+        bills_machine.static_ceiling_override.* = saved_static;
     }
     status.total_mem_override = 64 * GiB;
-    bills_machine.wired_limit_mb_override = 59_392;
+    bills_machine.wired_limit_mb_override.* = 59_392;
     launch_state.wired_margin_flag_bytes = 4 * GiB;
     status.available_mem_override = 3_501 * MiB;
-    bills_machine.static_ceiling_override = 59_392 * MiB;
+    bills_machine.static_ceiling_override.* = 59_392 * MiB;
 
     var idle: u64 = 0;
     const budget = bills.prefixCacheMemForLoad(&cfg, 64 * GiB, .{}, &idle);

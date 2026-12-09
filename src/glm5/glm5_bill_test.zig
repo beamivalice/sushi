@@ -1,11 +1,11 @@
 //! GLM-5.3's bill tests that read the live GPU: they run in the MLX tier, beside glm5_bill.zig's tests.
 const std = @import("std");
 const model_parse = @import("../model_parse.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_mlx = @import("../bills_mlx.zig");
-const bills_ledger = @import("../bills_ledger.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_mlx = @import("../billing/legacy_mlx.zig");
+const bills_ledger = @import("../billing/ledger_plan.zig");
 const bills_server_state = @import("../server_state.zig");
-const fixtures = @import("../bills_fixtures_test.zig");
+const fixtures = @import("../billing/fixtures_test.zig");
 const glm5_generate = @import("glm5_generate.zig");
 const glm5_prefix = @import("glm5_prefix.zig");
 const glm_bill = @import("glm5_bill.zig");

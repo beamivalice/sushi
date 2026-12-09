@@ -609,7 +609,7 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
             // already has a complete copy to spill into.
             hc.spillIdleEntries(s);
             if (hc.hasDirtyEntries()) sch.live_unflushed.store(true, .release);
-            @import("static_bill.zig").syncParked(slot.model);
+            @import("billing/static_bill.zig").syncParked(slot.model);
             publishHotCacheResidency(sch);
             logDiskUsage(slot.model);
         }
@@ -1406,7 +1406,7 @@ test "a finished slot's stop token is its generator's: a stop a round recorded o
 }
 
 test "finishSlot with slot.ledger == null releases checkout and updates ledger.parked solely through releaseRequestState" {
-    const ledger_mod = @import("ledger.zig");
+    const ledger_mod = @import("billing/ledger.zig");
     const trunk = @import("trunk.zig");
     const model_mod = @import("model.zig");
 

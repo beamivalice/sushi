@@ -81,6 +81,7 @@ const tier3_allowed = [_][]const u8{
 /// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` path is a
 /// concrete architecture folder and cannot be imported by a model_load leaf module.
 const shared_subdirs = [_][]const u8{
+    "billing",
     "model_load",
     "expert_stream",
     "scheduler",

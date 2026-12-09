@@ -3,9 +3,9 @@
 //! extracted from `server.zig` and `generation_stream.zig`.
 const std = @import("std");
 const arch_handle = @import("arch/handle.zig");
-const bills = @import("bills.zig");
-const bills_policy = @import("bills_policy.zig");
-const bills_refusal = @import("bills_refusal.zig");
+const bills = @import("billing/root.zig");
+const bills_policy = @import("billing/policy.zig");
+const bills_refusal = @import("billing/refusal.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
 const generate_mod = @import("generate.zig");
 const http = @import("http.zig");
@@ -22,7 +22,7 @@ const sched_policy = @import("sched_policy.zig");
 const scheduler_mod = @import("scheduler.zig");
 const server_state = @import("server_state.zig");
 const slot_admission = @import("slot_admission.zig");
-const static_bill = @import("static_bill.zig");
+const static_bill = @import("billing/static_bill.zig");
 const trunk = @import("trunk.zig");
 const vision_queue = @import("vision_queue.zig");
 
@@ -197,7 +197,7 @@ pub fn checkAttentionMemory(
     media: ?*const vision_queue.DeferredMedia,
 ) !bool {
     const pricing = bills_policy.priceAblation(stream.ablation != null);
-    defer bills_policy.pricing_ablation = pricing;
+    defer bills_policy.setPricingAblation(pricing);
     const kv = kv_override orelse bills_policy.configuredKvQuantFor(config);
     var kv_buf: [384]u8 = undefined;
     if (try static_bill.kvRefusal(&kv_buf, config, kv)) |msg| {
@@ -334,7 +334,7 @@ pub fn checkAttentionMemory(
 // ── Tests ──
 
 const test_note = @import("test_note.zig");
-const fixtures = @import("bills_fixtures_test.zig");
+const fixtures = @import("billing/fixtures_test.zig");
 const ModelRegistry = model_registry_mod.ModelRegistry;
 
 test "requestSpecModes: a loaded DFlash sidecar outranks the checkpoint's MTP head" {
@@ -600,7 +600,7 @@ test "a request naming another kv_quant than a load on the ledger serves is refu
         .{ .own = trunk.KVQuantConfig.dense, .asked = trunk.KVQuantConfig.affine(4), .serves = "serves only kv_quant off", .cache_says = true },
     };
     for (cases) |c| {
-        var l: @import("ledger.zig").Ledger = .{};
+        var l: @import("billing/ledger.zig").Ledger = .{};
         var cfg = model_mod.ModelConfig{ .model_type = "hy_v4_flash", .overrides = .{ .kv_quant = c.own } };
         cfg.static_ledger = &l;
         var sv: [2]std.posix.fd_t = undefined;
@@ -645,20 +645,20 @@ test "off-ledger checkAttentionMemory refuses oversized deferred_media with HTTP
     const a = t.allocator;
     const GiB: u64 = 1 << 30;
     const gpu_mem = @import("gpu_mem.zig");
-    const bills_machine = @import("bills_machine.zig");
+    const bills_machine = @import("billing/machine.zig");
     const status = @import("status.zig");
     const chat_mod = @import("chat.zig");
 
     const saved_active = gpu_mem.active_bytes_override;
     const saved_cache = gpu_mem.cache_bytes_override;
-    const saved_ceil = bills_machine.static_ceiling_override;
-    const saved_wired = bills_machine.wired_limit_mb_override;
+    const saved_ceil = bills_machine.static_ceiling_override.*;
+    const saved_wired = bills_machine.wired_limit_mb_override.*;
     const saved_avail = status.available_mem_override;
     defer {
         gpu_mem.active_bytes_override = saved_active;
         gpu_mem.cache_bytes_override = saved_cache;
-        bills_machine.static_ceiling_override = saved_ceil;
-        bills_machine.wired_limit_mb_override = saved_wired;
+        bills_machine.static_ceiling_override.* = saved_ceil;
+        bills_machine.wired_limit_mb_override.* = saved_wired;
         status.available_mem_override = saved_avail;
     }
 
@@ -687,8 +687,8 @@ test "off-ledger checkAttentionMemory refuses oversized deferred_media with HTTP
 
     gpu_mem.active_bytes_override = 10 * GiB;
     gpu_mem.cache_bytes_override = 0;
-    bills_machine.static_ceiling_override = 12 * GiB;
-    bills_machine.wired_limit_mb_override = 0;
+    bills_machine.static_ceiling_override.* = 12 * GiB;
+    bills_machine.wired_limit_mb_override.* = 0;
     status.available_mem_override = 2 * GiB;
 
     const img = [_]chat_mod.ImageData{.{ .pixels = &.{}, .width = 1536, .height = 1536, .grid_h = 96, .grid_w = 96, .undecoded = true }};
@@ -714,7 +714,7 @@ test "off-ledger checkAttentionMemory refuses oversized deferred_media with HTTP
     }
 
     // Raising headroom past visionEncodeBill lets the request admit cleanly.
-    bills_machine.static_ceiling_override = 32 * GiB;
+    bills_machine.static_ceiling_override.* = 32 * GiB;
     status.available_mem_override = 22 * GiB;
     var wire_ok: http_conn.TestWire = undefined;
     try wire_ok.init();
@@ -727,19 +727,19 @@ test "currentGpuMemoryCeiling and off-ledger checkAttentionMemory treat unread a
     const a = t.allocator;
     const GiB: u64 = 1 << 30;
     const gpu_mem = @import("gpu_mem.zig");
-    const bills_machine = @import("bills_machine.zig");
+    const bills_machine = @import("billing/machine.zig");
     const status = @import("status.zig");
 
     const saved_active = gpu_mem.active_bytes_override;
     const saved_cache = gpu_mem.cache_bytes_override;
-    const saved_ceil = bills_machine.static_ceiling_override;
-    const saved_wired = bills_machine.wired_limit_mb_override;
+    const saved_ceil = bills_machine.static_ceiling_override.*;
+    const saved_wired = bills_machine.wired_limit_mb_override.*;
     const saved_avail = status.available_mem_override;
     defer {
         gpu_mem.active_bytes_override = saved_active;
         gpu_mem.cache_bytes_override = saved_cache;
-        bills_machine.static_ceiling_override = saved_ceil;
-        bills_machine.wired_limit_mb_override = saved_wired;
+        bills_machine.static_ceiling_override.* = saved_ceil;
+        bills_machine.wired_limit_mb_override.* = saved_wired;
         status.available_mem_override = saved_avail;
     }
 
@@ -757,8 +757,8 @@ test "currentGpuMemoryCeiling and off-ledger checkAttentionMemory treat unread a
 
     gpu_mem.active_bytes_override = 16 * GiB;
     gpu_mem.cache_bytes_override = 0;
-    bills_machine.static_ceiling_override = 96 * GiB;
-    bills_machine.wired_limit_mb_override = 0;
+    bills_machine.static_ceiling_override.* = 96 * GiB;
+    bills_machine.wired_limit_mb_override.* = 0;
     status.available_mem_override = 0;
 
     try t.expectEqual(@as(u64, 96 * GiB), bills_machine.currentGpuMemoryCeiling(16 * GiB));

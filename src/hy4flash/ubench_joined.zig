@@ -10,7 +10,7 @@ const model_weights = @import("../model_weights.zig");
 const load_cooler = @import("../model_load/cooler_lifecycle.zig");
 const load_streaming = @import("../model_load/streaming.zig");
 const load_weights = @import("../model_load/weights.zig");
-const streaming_budget = @import("../streaming_budget.zig");
+const streaming_budget = @import("../billing/budget.zig");
 const report = @import("../ubench_report.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const GemmScope = @import("sushi_exl3").linear.GemmScope;
@@ -119,7 +119,7 @@ const PackCtx = struct {
         self.job = load_cooler.JobTurn.begin(null, &self.cfg);
         errdefer self.job.end();
         const tier = streaming_budget.ramDefaultTierFor(&self.cfg) orelse return error.Hy4RowsStreamed;
-        var settle: @import("../bills_machine.zig").SettleBudget = .{};
+        var settle: @import("../billing/machine.zig").SettleBudget = .{};
         const budget = load_streaming.ramDefaultFor(io, a, &self.cfg, dir, tier, false, 0, &settle);
         if (!budget.resident) return error.Hy4RowsStreamed;
         const plan = try load_streaming.planExpertStreaming(io, a, &self.cfg, dir, budget.bytes, false);

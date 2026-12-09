@@ -8,8 +8,8 @@
 //! below L7 (`http`, `http_conn`, `request_{model,parse,fields,arm,policy,media,admission}`,
 //! `generation_stream`) and is imported by the L8 API surfaces.
 const std = @import("std");
-const bills_mlx = @import("bills_mlx.zig");
-const bills_policy = @import("bills_policy.zig");
+const bills_mlx = @import("billing/legacy_mlx.zig");
+const bills_policy = @import("billing/policy.zig");
 const chat_mod = @import("chat.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
 const expert_plan = @import("expert_plan.zig");

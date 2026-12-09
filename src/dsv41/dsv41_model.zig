@@ -825,7 +825,7 @@ pub const Model = struct {
         return self.suppress_slice != null;
     }
 
-    pub const ids_rows: c_int = @import("../bills_policy.zig").PREFILL_CHUNK_LADDER[0];
+    pub const ids_rows: c_int = @import("../billing/policy.zig").PREFILL_CHUNK_LADDER[0];
 
     pub fn makeIdsBlock(self: *Model) !void {
         if (self.ids_fixed == null) {

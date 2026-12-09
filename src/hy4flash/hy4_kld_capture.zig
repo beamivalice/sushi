@@ -11,8 +11,8 @@ const layer_major = @import("hy4_layer_major.zig");
 const model_load_settings = @import("../model_load/settings.zig");
 const model_load_streaming = @import("../model_load/streaming.zig");
 const model_settings = @import("../model_settings.zig");
-const streaming_budget = @import("../streaming_budget.zig");
-const bills_machine = @import("../bills_machine.zig");
+const streaming_budget = @import("../billing/budget.zig");
+const bills_machine = @import("../billing/machine.zig");
 
 /// The launch options Hy4 cannot honor, refused by name before the load: a flag that would silently do nothing, or
 /// a latent width the model does not serve.

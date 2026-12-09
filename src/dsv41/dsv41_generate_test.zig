@@ -2659,7 +2659,7 @@ test "dsv41 DSpark: on the real pack each row of a wide verify is the bits of it
     config.has_vision = false;
     const budget: u64 = 40 << 30;
     const model_load_streaming = @import("../model_load/streaming.zig");
-    const streaming_budget = @import("../streaming_budget.zig");
+    const streaming_budget = @import("../billing/budget.zig");
     const plan = try model_load_streaming.planExpertStreamingWith(io, a, &config, dir, budget, false, 0);
     streaming_budget.applyStreamingPlan(&config, plan, budget);
     config.expert_source_dir = try a.dupe(u8, dir);
@@ -2906,7 +2906,7 @@ test "dsv41 engine: a fully resident load the user put on MLX keeps one request 
     try testing.expectEqual(@as(usize, 1), rows.rows);
     try testing.expect(std.mem.indexOf(u8, rows.why.?, "MLX") != null);
     try testing.expect(!sched.batches(&fx.config));
-    try testing.expectEqual(@as(u64, 0), @import("../bills_mlx.zig").admissionCommitBytes(&fx.config, 64, 8, 16, 2048, .{}));
+    try testing.expectEqual(@as(u64, 0), @import("../billing/legacy_mlx.zig").admissionCommitBytes(&fx.config, 64, 8, 16, 2048, .{}));
     try fx.load(dir);
     defer fx.deinit();
     try testing.expect(!fx.model().serves_rows);
@@ -6788,7 +6788,7 @@ test "dsv41 engine: a slot request holds the one decode state while it runs and 
     defer slot.cache.deinit();
     const scheduler = @import("../scheduler.zig");
     // DeepSeek commits no growth at admission, so a slot's outstanding growth is none either way: the bill is the total.
-    try testing.expectEqual(@as(u64, 0), @import("../bills_mlx.zig").admissionCommitBytes(&fx.config, 40, 6, 16, 2048, .{}));
+    try testing.expectEqual(@as(u64, 0), @import("../billing/legacy_mlx.zig").admissionCommitBytes(&fx.config, 40, 6, 16, 2048, .{}));
     var main_running: u64 = 0;
     var main_parked: u64 = 0;
     // Main's path (no slot request) first, then the slots' over the same turns: the same bytes.
@@ -7236,7 +7236,7 @@ test "dsv41 engine: a wide forward's in-use peak is its cap's shape sum, a resid
                     try testing.expect(!fx.config.dsv41.?.spill_pools);
                 }
                 // The context term: a grow's slack and its copy, which a chunk at the start of a request does not make.
-                const bill_margin = @import("../bills_policy.zig").BILL_MARGIN_BYTES;
+                const bill_margin = @import("../billing/policy.zig").BILL_MARGIN_BYTES;
                 const growth = cap - wide_bytes.bytes(c, w, seq) - bill_margin;
                 errdefer std.debug.print("{s} {d} rows: peak {d}, cap {d} (shape sum {d}, growth {d})\n", .{ env, w, peak, cap, wide_bytes.bytes(c, w, seq), growth });
                 try testing.expect(peak <= cap - bill_margin);

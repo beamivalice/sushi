@@ -612,7 +612,7 @@ pub const ModelConfig = struct {
     interleave_prefill_chunk: u32 = 0,
     /// The ledger of a load on the static bill that plans (`static_bill`, docs/bill_redesign.md part 9): its budget,
     /// its model bill and its requests' lines. Null for every other load: its bills are read from the allocators.
-    static_ledger: ?*@import("ledger.zig").Ledger = null,
+    static_ledger: ?*@import("billing/ledger.zig").Ledger = null,
 
     // Stop tokens (populated from config.json)
     eos_token_ids: [8]u32 = @splat(0),

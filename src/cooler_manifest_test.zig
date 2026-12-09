@@ -19,7 +19,7 @@ const eachArch = contract.eachArch;
 fn isLedgerArch(comptime C: type, dir: []const u8) !bool {
     var cfg = try contract.prepareConfig(C, dir, true);
     defer cfg.deinit(testing.allocator);
-    return @import("bills_ledger.zig").ledgerArch(&cfg);
+    return @import("billing/ledger_plan.zig").ledgerArch(&cfg);
 }
 
 const WarmOpts = struct {
@@ -177,7 +177,7 @@ fn warmEnteredOpts(comptime C: type, dir: []const u8, opts: WarmOpts) !WarmEnter
 
     const job = cooler_lifecycle.JobTurn.begin(cooler.h, &cooler.config);
     defer job.end();
-    const kv = @import("bills_policy.zig").kvCacheForLaunch(&cooler.config, null).config;
+    const kv = @import("billing/policy.zig").kvCacheForLaunch(&cooler.config, null).config;
     try cooler.xfm.cache.reinit(cooler.config.num_hidden_layers, kv);
     const mtp_on = cooler.mtpOn();
     if (mtp_on) _ = try @import("arch/handle.zig").buildDraftRerank(cooler.xfm);

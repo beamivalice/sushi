@@ -76,6 +76,7 @@ const forbidden_surfaces = [_][]const u8{
 };
 
 const shared_subdirs = [_][]const u8{
+    "billing",
     "scheduler",
     "arch",
     "tensor",

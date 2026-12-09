@@ -6,7 +6,7 @@ const testing = std.testing;
 const mlx = @import("mlx.zig");
 const arch_handle = @import("arch/handle.zig");
 const load_streaming = @import("model_load/streaming.zig");
-const streaming_budget = @import("streaming_budget.zig");
+const streaming_budget = @import("billing/budget.zig");
 const arch_sched = @import("arch/sched.zig");
 const io = std.Io.Threaded.global_single_threaded.io();
 const contract = @import("cooler_contract_test.zig");
@@ -152,7 +152,7 @@ test "cooler contract: a one-row request cancelled in its decode and cleaned up 
     try dsv41OneRowServed(struct {
         fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
             const scheduler = Served.scheduler;
-            const static_bill = @import("static_bill.zig");
+            const static_bill = @import("billing/static_bill.zig");
             var ld: Load = undefined;
             try ld.openLight(D, dir, true);
             defer _ = ld.close();

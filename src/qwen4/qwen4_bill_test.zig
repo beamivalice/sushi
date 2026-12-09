@@ -1,11 +1,11 @@
 //! Flash-Next bills: the QSA mask, sheet and history, the MTP head and the long-context admission.
-const bills = @import("../bills.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_ledger = @import("../bills_ledger.zig");
-const bills_mlx = @import("../bills_mlx.zig");
-const bills_machine = @import("../bills_machine.zig");
-const bills_refusal = @import("../bills_refusal.zig");
-const streaming_budget = @import("../streaming_budget.zig");
+const bills = @import("../billing/root.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_ledger = @import("../billing/ledger_plan.zig");
+const bills_mlx = @import("../billing/legacy_mlx.zig");
+const bills_machine = @import("../billing/machine.zig");
+const bills_refusal = @import("../billing/refusal.zig");
+const streaming_budget = @import("../billing/budget.zig");
 const CTX_SIZING_CACHE_RESERVE = bills_policy.CTX_SIZING_CACHE_RESERVE;
 const PREFILL_CHUNK_LADDER = bills_policy.PREFILL_CHUNK_LADDER;
 const PREFILL_RUNTIME_FLOOR_BYTES = bills_mlx.PREFILL_RUNTIME_FLOOR_BYTES;
@@ -27,7 +27,7 @@ const expertStreamingPlannedKvBytes = bills_mlx.expertStreamingPlannedKvBytes;
 const expertStreamingPlannedSeq = bills_ledger.expertStreamingPlannedSeq;
 const expertStreamingServingBytes = bills_mlx.expertStreamingServingBytes;
 const chunkBoundsOf = bills_ledger.chunkBoundsOf;
-const fixtures = @import("../bills_fixtures_test.zig");
+const fixtures = @import("../billing/fixtures_test.zig");
 const CheckoutCase = fixtures.CheckoutCase;
 const TierGuard = fixtures.TierGuard;
 const adaptCapFor = fixtures.adaptCapFor;
@@ -3038,7 +3038,7 @@ test "on Sushi Cooler a request's bill never falls as its prompt grows a row at 
 test "Flash-Next static ledgerTerms: tight spec capture, capped checkpoints, and persist_from gate keep short requests and 64 GB budgets lean" {
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
-    const ledger = @import("../ledger.zig");
+    const ledger = @import("../billing/ledger.zig");
     const qwen4_bill = @import("qwen4_bill.zig");
     const qwen4_gdn = @import("qwen4_gdn.zig");
     const MiB: u64 = 1 << 20;

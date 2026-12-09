@@ -24,7 +24,6 @@ const eachLayout = contract.eachLayout;
 const greedy = contract.greedy;
 const withUiSettings = contract.withUiSettings;
 
-
 test "cooler contract: a Cooler load that drops experts by usage serves, routing only the kept ones on the GPU" {
     // A route to a dropped expert fails the request (`ExpertDropped`): the router must never pick one.
     try eachArch(struct {
@@ -126,7 +125,7 @@ fn besideSealed(comptime ta: registry.Tag) !bool {
     try first.prepare(A, da, true);
     // A load on the ledger holds its whole budget and refuses any second load by name; `loadLight` still opens,
     // plans, and seals both ledger and engine without running a full served warm for a load that serves no requests.
-    if (@import("bills_ledger.zig").ledgerArch(&first.config)) {
+    if (@import("billing/ledger_plan.zig").ledgerArch(&first.config)) {
         try first.loadLight(da);
     } else {
         try first.loadServed(da);
@@ -277,7 +276,7 @@ const LateUnwireHeadroom = struct {
     var req: usize = 0;
     var reads: u32 = 0;
     var borrowed = false;
-    fn headroom(_: *const model_mod.ModelConfig) @import("bills_policy.zig").Headroom {
+    fn headroom(_: *const model_mod.ModelConfig) @import("billing/policy.zig").Headroom {
         const need = @import("dsv41/dsv41_borrow.zig").forward_need;
         if (req == 0 and !borrowed and need > 0) {
             reads += 1;
@@ -330,7 +329,7 @@ test "cooler contract: the first served DeepSeek request after a Cooler load's w
             // decoder holds expert-cache pools a prefill can borrow: a resident one never takes the borrow path.
             const state = &arch_handle.trunk(sv.entry.handle.?).arch_state;
             // A build without DeepSeek (`-Darchs`) has no streamed decoder that lends.
-            const is_ledger = @import("bills_ledger.zig").ledgerArch(&ld.config);
+            const is_ledger = @import("billing/ledger_plan.zig").ledgerArch(&ld.config);
             const lends = if (comptime @hasField(@TypeOf(state.*), "dsv41")) (!is_ledger and if (state.dsv41.stq_experts) |x| x.engine.borrow_from < x.engine.layers.len else false) else false;
             try testing.expectEqual(lends, LateUnwireHeadroom.borrowed);
             // A headroom read counts MLX's cache and the pool's free buffers as free: the first request starts as the second.
@@ -352,7 +351,7 @@ test "cooler contract: a resident load beside buffers already past a declared wi
     const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const bills_server_state = @import("server_state.zig");
-    const bills_machine = @import("bills_machine.zig");
+    const bills_machine = @import("billing/machine.zig");
     const status = @import("status.zig");
     const registry_mod = @import("model_registry.zig");
     const scheduler_mod = @import("scheduler.zig");
@@ -363,9 +362,9 @@ test "cooler contract: a resident load beside buffers already past a declared wi
 
     // A declared iogpu.wired_limit_mb (above 75% of RAM) whose floor, less the unplanned margin, is 1 GiB.
     const total = status.getTotalMemBytes();
-    const mb_was = bills_machine.wired_limit_mb_override;
-    defer bills_machine.wired_limit_mb_override = mb_was;
-    bills_machine.wired_limit_mb_override = (total - (1 << 30)) >> 20;
+    const mb_was = bills_machine.wired_limit_mb_override.*;
+    defer bills_machine.wired_limit_mb_override.* = mb_was;
+    bills_machine.wired_limit_mb_override.* = (total - (1 << 30)) >> 20;
     const margin_was = bills_server_state.wired_margin_flag_bytes;
     defer bills_server_state.wired_margin_flag_bytes = margin_was;
     bills_server_state.wired_margin_flag_bytes = total - (2 << 30);
@@ -510,7 +509,7 @@ test "cooler contract: a Cooler load beside a sealed one that the load cannot fi
         fn run(comptime C: type, dir: []const u8, _: []const u32) !void {
             const a = testing.allocator;
             var cfg = try contract.prepareConfig(C, dir, true);
-            const ledger = @import("bills_ledger.zig").ledgerArch(&cfg);
+            const ledger = @import("billing/ledger_plan.zig").ledgerArch(&cfg);
             cfg.deinit(a);
             if (!ledger) return error.SkipZigTest;
             const registry_mod = @import("model_registry.zig");
@@ -572,7 +571,7 @@ test "cooler contract: a model on the ledger that another load evicts gives its 
     try mlx.requireGpu();
     const a = testing.allocator;
     const gib: u64 = 1 << 30;
-    const ledger_mod = @import("ledger.zig");
+    const ledger_mod = @import("billing/ledger.zig");
     const registry_mod = @import("model_registry.zig");
     const scheduler_mod = @import("scheduler.zig");
     const base = ledger_mod.unseenBeside(null);
@@ -589,7 +588,7 @@ test "cooler contract: a model on the ledger that another load evicts gives its 
     const l = try std.heap.c_allocator.create(ledger_mod.Ledger);
     l.* = .{};
     config.static_ledger = l;
-    errdefer @import("static_bill.zig").close(config);
+    errdefer @import("billing/static_bill.zig").close(config);
     l.setBudget(240 * gib);
     try l.reserve(.weights, 77 * gib, null);
     l.holdWhole(60 * gib);

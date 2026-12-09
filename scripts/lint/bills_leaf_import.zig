@@ -1,29 +1,32 @@
 //! Rule `bills-leaf-import`: enforces three invariants on the billing architecture:
 //!
-//! 1. Strict acyclic DAG across the bills & streaming-budget leaf modules (forbidding upward,
+//! 1. Strict acyclic DAG across the `src/billing/` leaf modules (forbidding upward,
 //!    peer, runtime-surface, or concrete-architecture `@import`s, including inside functions,
 //!    tests, and via relative paths):
-//!      Rank 0: `src/bills_machine.zig`
-//!      Rank 1: `src/bills_refusal.zig`
-//!      Rank 2: `src/bills_policy.zig`
-//!      Rank 3: `src/bills_ledger.zig`  (strictly MLX-estimator-free: never imports `bills_mlx.zig`)
-//!      Rank 4: `src/bills_mlx.zig`     (isolated legacy dynamic / off-ledger MLX estimator)
-//!      Rank 5: `src/bills_fixtures_test.zig`
-//!      Rank 6: `src/streaming_budget.zig`
+//!      Rank 0: `src/billing/ledger.zig`, `src/billing/residency.zig` (pure std-only leaves)
+//!      Rank 1: `src/billing/machine.zig`
+//!      Rank 2: `src/billing/refusal.zig`
+//!      Rank 3: `src/billing/policy.zig`
+//!      Rank 4: `src/billing/ledger_plan.zig` (strictly MLX-estimator-free: never imports `legacy_mlx.zig`)
+//!      Rank 5: `src/billing/legacy_mlx.zig`  (isolated legacy dynamic / off-ledger MLX estimator)
+//!      Rank 6: `src/billing/fixtures_test.zig`
+//!      Rank 7: `src/billing/budget.zig`
 //!
-//!    No leaf (Ranks 0..6) may `@import` `src/bills.zig`, `src/model_load.zig`, `src/model_load/*`,
-//!    `src/scheduler.zig`, `src/server.zig`, `src/static_bill.zig`, `src/memory_bill.zig`,
+//!    No leaf (Ranks 0..7) may `@import` `src/billing/root.zig`, `src/billing/static_bill.zig`,
+//!    `src/bills.zig`, `src/static_bill.zig`, `src/model_load.zig`, `src/model_load/*`,
+//!    `src/scheduler.zig`, `src/server.zig`, `src/memory_bill.zig`,
 //!    `src/mlx.zig`, `src/expert_stream.zig`, `src/expert_stream/*`, or any concrete architecture
 //!    folder (`src/<arch>/...`).
 //!
-//! 2. Live Cooler isolation: live Cooler bill/warm/config/media/sched modules (`src/static_bill.zig`,
-//!    `src/cooler_warm.zig`, `src/group_sched.zig`, `src/prefill_job.zig`, all non-test files under
-//!    `src/hy4flash/`, `src/qwen4/`, and `src/step5/`, `src/dsv41/dsv41_{bill,borrow,config}.zig`, and
-//!    non-test scopes of other `src/dsv41/` production files) must never `@import` `src/bills_mlx.zig`.
+//! 2. Live Cooler isolation: live Cooler bill/warm/config/media/sched modules (`src/billing/static_bill.zig`,
+//!    `src/static_bill.zig`, `src/cooler_warm.zig`, `src/group_sched.zig`, `src/prefill_job.zig`, all non-test
+//!    files under `src/hy4flash/`, `src/qwen4/`, and `src/step5/`, `src/dsv41/dsv41_{bill,borrow,config}.zig`,
+//!    and non-test scopes of other `src/dsv41/` production files) must never `@import` `src/billing/legacy_mlx.zig`
+//!    (or legacy bridge `src/bills_mlx.zig`).
 //!
-//! 3. Zero forwarder shims in `src/bills.zig`: top-level `pub const` re-exports and single-call
-//!    `pub fn` forwarder wrappers delegating directly to a bills leaf (`bills_{machine,refusal,
-//!    policy,ledger,mlx}.zig`, `streaming_budget.zig`) or `server_state.zig` are forbidden;
+//! 3. Zero forwarder shims in `src/billing/root.zig`: top-level `pub const` re-exports and single-call
+//!    `pub fn` forwarder wrappers delegating directly to a billing leaf (`billing/{ledger,residency,
+//!    machine,refusal,policy,ledger_plan,legacy_mlx,budget}.zig`) or `server_state.zig` are forbidden;
 //!    callers must import the owning leaf module directly.
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -31,7 +34,7 @@ const Node = Ast.Node;
 const rule = @import("rule.zig");
 
 pub const name = "bills-leaf-import";
-pub const reason = "bills/streaming-budget leaves form a strict acyclic DAG, live Cooler modules never @import bills_mlx.zig, and src/bills.zig carries zero forwarder shims";
+pub const reason = "src/billing/ leaves form a strict acyclic DAG, live Cooler modules never @import legacy_mlx.zig, and src/billing/root.zig carries zero forwarder shims";
 
 const Layer = struct {
     path: []const u8,
@@ -39,20 +42,26 @@ const Layer = struct {
 };
 
 const layers = [_]Layer{
-    .{ .path = "src/bills_machine.zig", .rank = 0 },
-    .{ .path = "src/bills_refusal.zig", .rank = 1 },
-    .{ .path = "src/bills_policy.zig", .rank = 2 },
-    .{ .path = "src/bills_ledger.zig", .rank = 3 },
-    .{ .path = "src/bills_mlx.zig", .rank = 4 },
-    .{ .path = "src/bills_fixtures_test.zig", .rank = 5 },
-    .{ .path = "src/streaming_budget.zig", .rank = 6 },
+    .{ .path = "src/billing/ledger.zig", .rank = 0 },
+    .{ .path = "src/billing/residency.zig", .rank = 0 },
+    .{ .path = "src/billing/machine.zig", .rank = 1 },
+    .{ .path = "src/billing/refusal.zig", .rank = 2 },
+    .{ .path = "src/billing/policy.zig", .rank = 3 },
+    .{ .path = "src/billing/ledger_plan.zig", .rank = 4 },
+    .{ .path = "src/billing/legacy_mlx.zig", .rank = 5 },
+    .{ .path = "src/billing/fixtures_test.zig", .rank = 6 },
+    .{ .path = "src/billing/budget.zig", .rank = 7 },
 };
 
-const bills_mlx_path = "src/bills_mlx.zig";
-const bills_top_path = "src/bills.zig";
+const bills_mlx_paths = [_][]const u8{
+    "src/billing/legacy_mlx.zig",
+    "src/bills_mlx.zig",
+};
+const bills_top_path = "src/billing/root.zig";
 const server_state_path = "src/server_state.zig";
 
 const cooler_no_mlx_strict = [_][]const u8{
+    "src/billing/static_bill.zig",
     "src/static_bill.zig",
     "src/cooler_warm.zig",
     "src/group_sched.zig",
@@ -63,6 +72,8 @@ const cooler_no_mlx_strict = [_][]const u8{
 };
 
 const forbidden_upward = [_][]const u8{
+    "src/billing/root.zig",
+    "src/billing/static_bill.zig",
     "src/bills.zig",
     "src/model_load.zig",
     "src/scheduler.zig",
@@ -82,6 +93,7 @@ const forbidden_prefixes = [_][]const u8{
 /// concrete architecture folder and cannot be imported by a bills leaf module.
 const shared_subdirs = [_][]const u8{
     "arch",
+    "billing",
     "encoder",
     "exl3",
     "exl3_ubench",
@@ -199,13 +211,13 @@ fn checkBillsNoShims(arena: std.mem.Allocator, tree: *const Ast, report: rule.Re
             const decl_name = bareName(tree.tokenSlice(decl_tok));
 
             if (try isLeafModuleExpr(arena, tree, dir, &leaf_aliases, init_node)) |target_mod| {
-                try report.add(tree, decl_tok, decl_name, "forbidden re-export shim '{s}': import {s} directly instead of re-exporting from src/bills.zig", .{ decl_name, target_mod });
+                try report.add(tree, decl_tok, decl_name, "forbidden re-export shim '{s}': import {s} directly instead of re-exporting from src/billing/root.zig", .{ decl_name, target_mod });
                 continue;
             }
             if (tree.nodeTag(init_node) == .field_access) {
                 const lhs = tree.nodeData(init_node).node_and_token[0];
                 if (try isLeafModuleExpr(arena, tree, dir, &leaf_aliases, lhs)) |target_mod| {
-                    try report.add(tree, decl_tok, decl_name, "forbidden re-export shim '{s}': import symbol directly from {s} instead of re-exporting from src/bills.zig", .{ decl_name, target_mod });
+                    try report.add(tree, decl_tok, decl_name, "forbidden re-export shim '{s}': import symbol directly from {s} instead of re-exporting from src/billing/root.zig", .{ decl_name, target_mod });
                     continue;
                 }
             }
@@ -236,7 +248,7 @@ fn checkBillsNoShims(arena: std.mem.Allocator, tree: *const Ast, report: rule.Re
         if (tree.nodeTag(callee) != .field_access) continue;
         const lhs = tree.nodeData(callee).node_and_token[0];
         if (try isLeafModuleExpr(arena, tree, dir, &leaf_aliases, lhs)) |target_mod| {
-            try report.add(tree, fn_tok, fn_name, "forbidden forwarder shim '{s}': callers must call {s} directly instead of forwarding through src/bills.zig", .{ fn_name, target_mod });
+            try report.add(tree, fn_tok, fn_name, "forbidden forwarder shim '{s}': callers must call {s} directly instead of forwarding through src/billing/root.zig", .{ fn_name, target_mod });
         }
     }
 }
@@ -267,8 +279,8 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
         const resolved = try std.fs.path.resolvePosix(arena, &.{ dir, target });
         if (std.mem.eql(u8, resolved, report.file)) continue;
 
-        if (cooler_guard != .none and std.mem.eql(u8, resolved, bills_mlx_path)) {
-            try report.add(tree, imp.token, key, "forbidden Cooler @import(\"{s}\"): live Cooler modules must not import legacy {s}", .{ target, bills_mlx_path });
+        if (cooler_guard != .none and inList(&bills_mlx_paths, resolved)) {
+            try report.add(tree, imp.token, key, "forbidden Cooler @import(\"{s}\"): live Cooler modules must not import legacy {s}", .{ target, resolved });
             continue;
         }
 

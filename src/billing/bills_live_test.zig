@@ -1,28 +1,28 @@
 //! The bill tests that read the live GPU or need MLX. They run in the MLX tier; the rest of bills.zig and bills_machine.zig run in test-host.
-const fixtures = @import("bills_fixtures_test.zig");
-const arch_prefix = @import("arch/prefix.zig");
-const arch_media = @import("arch/media.zig");
-const bills = @import("bills.zig");
-const bills_policy = @import("bills_policy.zig");
-const bills_ledger = @import("bills_ledger.zig");
-const bills_mlx = @import("bills_mlx.zig");
-const bills_machine = @import("bills_machine.zig");
-const chat_mod = @import("chat.zig");
-const launch_state = @import("server_state.zig");
-const model_mod = @import("model.zig");
-const model_parse = @import("model_parse.zig");
-const model_weights = @import("model_weights.zig");
-const request_media = @import("request_media.zig");
-const mtp_plan = @import("mtp_plan.zig");
-const slot_admission = @import("slot_admission.zig");
+const fixtures = @import("fixtures_test.zig");
+const arch_prefix = @import("../arch/prefix.zig");
+const arch_media = @import("../arch/media.zig");
+const bills = @import("root.zig");
+const bills_policy = @import("policy.zig");
+const bills_ledger = @import("ledger_plan.zig");
+const bills_mlx = @import("legacy_mlx.zig");
+const bills_machine = @import("machine.zig");
+const chat_mod = @import("../chat.zig");
+const launch_state = @import("../server_state.zig");
+const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
+const request_media = @import("../request_media.zig");
+const mtp_plan = @import("../mtp_plan.zig");
+const slot_admission = @import("../slot_admission.zig");
 const std = @import("std");
-const test_note = @import("test_note.zig");
+const test_note = @import("../test_note.zig");
 const testing = std.testing;
-const trunk = @import("trunk.zig");
+const trunk = @import("../trunk.zig");
 
 test "GLM serving memory bills one latent at the request's KV width and pooled index per token" {
     try test_note.needArchs(&.{"glm5"});
-    const cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    const cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     const saved = launch_state.configured_kv_quant;
     defer launch_state.configured_kv_quant = saved;
     launch_state.configured_kv_quant = null;
@@ -46,7 +46,7 @@ test "GLM serving memory bills one latent at the request's KV width and pooled i
 
 test "a streamed GLM bills its fill peak per request and its latent at the KV width plus the pooled index per planned token" {
     try test_note.needArchs(&.{"glm5"});
-    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     const saved = launch_state.configured_kv_quant;
     defer launch_state.configured_kv_quant = saved;
     var planned: [2]u64 = undefined;
@@ -100,7 +100,7 @@ test "GLM requests prefill at 2048 and step down a rung only where a chunk stops
 
 test "GLM near the top of its context keeps fewer checkpoints at the start width instead of being refused" {
     try test_note.needArchs(&.{"glm5"});
-    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
     const saved = .{ launch_state.ssm_checkpoint_stride, launch_state.ssm_checkpoint_max };
@@ -233,7 +233,7 @@ test "getEffectiveContextLength computes safe default from GPU memory" {
 
 test "a second GLM admission leaves free the cache growth the first was admitted to allocate" {
     try test_note.needArchs(&.{"glm5"});
-    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.pinned_context = 1_048_576;
     const gib: u64 = 1 << 30;
     const prompt: usize = 16;
@@ -258,10 +258,10 @@ test "a second GLM admission leaves free the cache growth the first was admitted
 }
 
 test "GPU memory readings are MLX's plus the engine's pool: tensors in use as active, free buffers as cache" {
-    const core = @import("tensor/core.zig");
-    const mlx = @import("mlx.zig");
-    const gpu_mem = @import("gpu_mem.zig");
-    _ = @import("metal.zig").device() catch return error.SkipZigTest;
+    const core = @import("../tensor/core.zig");
+    const mlx = @import("../mlx.zig");
+    const gpu_mem = @import("../gpu_mem.zig");
+    _ = @import("../metal.zig").device() catch return error.SkipZigTest;
     try core.sync();
     const mb = 1 << 20;
     const held = try core.fresh(.uint8, &.{24 * mb});
@@ -281,10 +281,10 @@ test "GPU memory readings are MLX's plus the engine's pool: tensors in use as ac
 }
 
 test "GPU memory readings count a mapping the engine wraps as active, and a pass keeps its queue in use only while one is wrapped" {
-    const core = @import("tensor/core.zig");
-    const metal = @import("metal.zig");
-    const gpu_mem = @import("gpu_mem.zig");
-    const mlx = @import("mlx.zig");
+    const core = @import("../tensor/core.zig");
+    const metal = @import("../metal.zig");
+    const gpu_mem = @import("../gpu_mem.zig");
+    const mlx = @import("../mlx.zig");
     _ = metal.device() catch return error.SkipZigTest;
     const Region = struct {
         // The engine may call `release` once the test has returned: the span it is handed outlives the test.
@@ -318,9 +318,9 @@ test "GPU memory readings count a mapping the engine wraps as active, and a pass
 }
 
 test "a wrapped mapping MLX takes for an op is MLX's only for that op: MLX's active memory gives its bytes back with the result" {
-    const core = @import("tensor/core.zig");
-    const metal = @import("metal.zig");
-    const mlx = @import("mlx.zig");
+    const core = @import("../tensor/core.zig");
+    const metal = @import("../metal.zig");
+    const mlx = @import("../mlx.zig");
     _ = metal.device() catch return error.SkipZigTest;
     try mlx.requireGpu();
     const was = mlx.engine.enabled;
@@ -368,8 +368,8 @@ test "a wrapped mapping MLX takes for an op is MLX's only for that op: MLX's act
 }
 
 test "GPU memory readings are MLX's alone while the engine has made no pool buffer" {
-    const mlx = @import("mlx.zig");
-    const gpu_mem = @import("gpu_mem.zig");
+    const mlx = @import("../mlx.zig");
+    const gpu_mem = @import("../gpu_mem.zig");
     if (mlx.engine.stats().pool_bytes != 0) return error.SkipZigTest;
     var active: usize = 0;
     var cache: usize = 0;
@@ -382,8 +382,8 @@ test "GPU memory readings are MLX's alone while the engine has made no pool buff
 }
 
 test "the peak reading never sits under the active reading, right after a reset too" {
-    const mlx = @import("mlx.zig");
-    const gpu_mem = @import("gpu_mem.zig");
+    const mlx = @import("../mlx.zig");
+    const gpu_mem = @import("../gpu_mem.zig");
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     var held = mlx.mlx_array_new();
@@ -395,12 +395,12 @@ test "the peak reading never sits under the active reading, right after a reset 
 }
 
 test "the width the scheduler runs a request at is the one its admission bill was taken at, the engine holding free buffers" {
-    const core = @import("tensor/core.zig");
-    _ = @import("metal.zig").device() catch return error.SkipZigTest;
+    const core = @import("../tensor/core.zig");
+    _ = @import("../metal.zig").device() catch return error.SkipZigTest;
     var cfg = fixtures.qwen4DeployedTestConfig();
-    @import("cooler_side.zig").forTest(&cfg, true);
+    @import("../cooler_side.zig").forTest(&cfg, true);
     // One free-RAM reading for the bill and the width: the machine's moves between them.
-    const status = @import("status.zig");
+    const status = @import("../status.zig");
     status.available_mem_override = status.getAvailableMemBytes();
     defer status.available_mem_override = null;
     // Free buffers the engine keeps: the live headroom leaves them out, and so must the width the request runs at.
@@ -417,8 +417,8 @@ test "the width the scheduler runs a request at is the one its admission bill wa
 }
 
 test "a model loaded while decoder pools are lent pins its auto-context and prefill chunk with them in use, as admission reads them" {
-    try @import("mlx.zig").requireGpu();
-    const status = @import("status.zig");
+    try @import("../mlx.zig").requireGpu();
+    const status = @import("../status.zig");
     const avail_was = status.available_mem_override;
     status.available_mem_override = 1 << 40;
     defer status.available_mem_override = avail_was;
@@ -435,7 +435,7 @@ test "a model loaded while decoder pools are lent pins its auto-context and pref
     const rest = pin(&qwen);
     // A lease that publishes all but 512 MiB of what admission holds free (`Engine.publishLent`).
     const lent = rest.admission -| (512 << 20);
-    const lent_total = &@import("expert_stream.zig").lent_total;
+    const lent_total = &@import("../expert_stream.zig").lent_total;
     _ = lent_total.fetchAdd(lent, .monotonic);
     defer _ = lent_total.fetchSub(lent, .monotonic);
     const now = pin(&qwen);
@@ -453,7 +453,7 @@ fn everyArchConfig(fx: *const fixtures.PinFx, glm_dflash: *const model_mod.Model
     var n: usize = 0;
     if (fixtures.archBuilt("qwen4")) {
         out[n] = .{ .name = "qwen-mlx", .cfg = fixtures.qwen4MeasuredTestConfig() };
-        out[n + 1] = .{ .name = "qwen-cooler", .cfg = @import("qwen4/qwen4_bill_test.zig").coolerFlashNext() };
+        out[n + 1] = .{ .name = "qwen-cooler", .cfg = @import("../qwen4/qwen4_bill_test.zig").coolerFlashNext() };
         out[n + 2] = .{ .name = "qwen-pack", .cfg = fx.qwen };
         n += 3;
     }
@@ -617,7 +617,7 @@ test "the width the max-context search prices never narrows as the context grows
     try testing.expectEqual(@as(u32, 0), narrows);
 }
 
-const live_gpu = @import("gpu_mem.zig");
+const live_gpu = @import("../gpu_mem.zig");
 
 /// One machine's readings for a live test: its RAM, declared wired limit and margin, the pages macOS can reclaim, and
 /// the pool MLX and the engine hold beside the active bytes (none unless a test names one).
@@ -630,10 +630,10 @@ const Machine = struct {
     cache: ?usize = 0,
 
     fn pin(m: Machine) Machine {
-        const status = @import("status.zig");
-        const was: Machine = .{ .total = status.total_mem_override, .wired_mb = bills_machine.wired_limit_mb_override, .margin = launch_state.wired_margin_flag_bytes, .avail = status.available_mem_override, .gpu_floor = bills_machine.gpu_floor_bytes.load(.monotonic), .cache = live_gpu.cache_bytes_override };
+        const status = @import("../status.zig");
+        const was: Machine = .{ .total = status.total_mem_override, .wired_mb = bills_machine.wired_limit_mb_override.*, .margin = launch_state.wired_margin_flag_bytes, .avail = status.available_mem_override, .gpu_floor = bills_machine.gpu_floor_bytes.load(.monotonic), .cache = live_gpu.cache_bytes_override };
         status.total_mem_override = m.total;
-        bills_machine.wired_limit_mb_override = m.wired_mb;
+        bills_machine.wired_limit_mb_override.* = m.wired_mb;
         launch_state.wired_margin_flag_bytes = m.margin;
         status.available_mem_override = m.avail;
         bills_machine.gpu_floor_bytes.store(m.gpu_floor, .monotonic);
@@ -643,9 +643,9 @@ const Machine = struct {
 };
 
 test "a pinned machine's room is the one it names, whatever pool MLX holds beside its active bytes" {
-    const mlx = @import("mlx.zig");
+    const mlx = @import("../mlx.zig");
     try mlx.requireGpu();
-    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(testing.allocator);
     // A freed buffer goes to MLX's pool when its command buffer completes, on a thread no test orders.
     var z: mlx.mlx_array = .{};
@@ -656,9 +656,9 @@ test "a pinned machine's room is the one it names, whatever pool MLX holds besid
     var spins: usize = 0;
     while (live_gpu.cacheBytes() < 2 << 30 and spins < 10_000_000) : (spins += 1) std.Thread.yield() catch {};
     try testing.expect(live_gpu.cacheBytes() >= 2 << 30);
-    const saved_static = bills_machine.static_ceiling_override;
-    defer bills_machine.static_ceiling_override = saved_static;
-    bills_machine.static_ceiling_override = 48 << 30;
+    const saved_static = bills_machine.static_ceiling_override.*;
+    defer bills_machine.static_ceiling_override.* = saved_static;
+    bills_machine.static_ceiling_override.* = 48 << 30;
     const was = (Machine{ .total = 64 << 30, .wired_mb = 0, .margin = 1 << 30, .avail = 4 << 30, .gpu_floor = 0 }).pin();
     defer _ = was.pin();
     try testing.expectEqual(@as(u64, 4 << 30), bills.admissionAvailableNow(&cfg));
@@ -679,13 +679,13 @@ test "a declared wired limit is the ceiling a request is admitted under on MiMo 
     mimo.expert_streaming = false;
     try testing.expectEqual(floor -| active, bills.admissionAvailableNow(&mimo));
     // Any declared limit is the ceiling, whatever its size against the RAM.
-    bills_machine.wired_limit_mb_override = 98_304;
+    bills_machine.wired_limit_mb_override.* = 98_304;
     glm.expert_streaming = false;
     try testing.expectEqual(bills_machine.wiredLimitFloor(98_304 * MiB, 128 << 30, 1 << 30).? -| active, bills.admissionAvailableNow(&glm));
 }
 
 test "#110: under a declared wired limit a Flash-Next request on MLX is admitted up to the limit, however little free RAM other apps leave" {
-    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(testing.allocator);
     cfg.pinned_context = 262_144;
     const MiB: u64 = 1 << 20;
@@ -703,7 +703,7 @@ test "#110: under a declared wired limit a Flash-Next request on MLX is admitted
 }
 
 test "#110: with no declared wired limit a request is bounded by the working set and the RAM macOS can reclaim, as on 1.6.0" {
-    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(testing.allocator);
     cfg.pinned_context = 262_144;
     const free: u64 = 2 << 30;
@@ -715,7 +715,7 @@ test "#110: with no declared wired limit a request is bounded by the working set
 }
 
 test "#109: admission under a declared wired limit reads the same room whatever free RAM moves to between requests" {
-    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(testing.allocator);
     cfg.pinned_context = 208_896;
     const MiB: u64 = 1 << 20;
@@ -739,7 +739,7 @@ test "#109: admission under a declared wired limit reads the same room whatever 
 
 test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144 with a 124K prompt, and an image at 131,072 and 262,144, whatever free RAM other apps leave" {
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
-    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(testing.allocator);
     cfg.expert_layout = .exl3_k4;
     cfg.gdn_state_f32 = false; // --qwen-gdn 16
@@ -786,7 +786,7 @@ test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144
         cooler.quant_bits = 0;
         const chunk: u32 = @intCast(bill.chunk);
         const hold: trunk.Hold = .{
-            .reserve = @import("prefill_plan.zig").reservedPrefillTokens(&cooler, 124_000, 32_000, chunk, 0),
+            .reserve = @import("../prefill_plan.zig").reservedPrefillTokens(&cooler, 124_000, 32_000, chunk, 0),
             .end = trunk.KVCache.requestEnd(124_000, 32_000, advertised, 0),
         };
         var st_ungrown: mtp_plan.AdaptiveWidthState = .{};
@@ -816,7 +816,7 @@ test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144
 
 test "DeepSeek streamed under a declared wired limit reads the limit's floor as its headroom, however little free RAM other apps leave (#110)" {
     try test_note.needArchs(&.{"dsv41"});
-    const dsv41_config = @import("dsv41/dsv41_config.zig");
+    const dsv41_config = @import("../dsv41/dsv41_config.zig");
     var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
     // A build without DeepSeek (`-Darchs`) has no field of its config to set.
     if (comptime fixtures.archBuilt("dsv41")) cfg.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
@@ -836,7 +836,7 @@ test "DeepSeek streamed under a declared wired limit reads the limit's floor as 
 test "a Qwen request commits the cache its admitted width reserves, not the default chunk's" {
     try test_note.needArchs(&.{"qwen4"});
     const cfg = fixtures.qwen4ExpOomConfig();
-    const status = @import("status.zig");
+    const status = @import("../status.zig");
     const avail_was = status.available_mem_override;
     status.available_mem_override = 1 << 40;
     defer status.available_mem_override = avail_was;
@@ -844,13 +844,13 @@ test "a Qwen request commits the cache its admitted width reserves, not the defa
     // A long prompt reserves its prompt, its reply and one chunk of the width it is admitted at.
     const seq: usize = 40_000;
     const bill = bills.prefillAdmissionBill(&cfg, null, seq, 4096, kv8, false, null, .{});
-    try testing.expect(bill.chunk < @import("settings_resolve.zig").chunk_rung_top);
+    try testing.expect(bill.chunk < @import("../settings_resolve.zig").chunk_rung_top);
     const nums = bills.prefillBillNumbersNow(&cfg, seq, 4096, kv8, false, false);
     try testing.expectEqual(bills_mlx.cacheCommitBytes(&cfg, seq, 4096, 8, bill.chunk, false), nums.commit);
 }
 
 test "owner ruling: #109 at a declared limit equal to the macOS default and under it: admission reads the same room whatever free RAM moves to" {
-    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(testing.allocator);
     cfg.pinned_context = 208_896;
     const MiB: u64 = 1 << 20;
@@ -883,10 +883,10 @@ fn readsDeclaredFloor(cfg: *const model_mod.ModelConfig, machine: Machine, floor
 test "owner ruling: a declared iogpu.wired_limit_mb is the ceiling of every load, GLM and MiMo resident on MLX and DeepSeek resident included, at any size" {
     try test_note.needArchs(&.{"dsv41"});
     const MiB: u64 = 1 << 20;
-    var glm = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    var glm = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     defer glm.deinit(testing.allocator);
     const mimo = fixtures.mimoV2FlashBillConfig();
-    const dsv41_config = @import("dsv41/dsv41_config.zig");
+    const dsv41_config = @import("../dsv41/dsv41_config.zig");
     var dsv = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true };
     if (comptime fixtures.archBuilt("dsv41")) dsv.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     dsv.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
@@ -920,7 +920,7 @@ test "under a declared wired limit every load's preflight reads at most the Ceil
 test "a default ssd budget's limits plan against the Ceiling's floor: the GPU floor's margin and a limit past RAM" {
     const MiB: u64 = 1 << 20;
     const GiB: u64 = 1 << 30;
-    const streaming_budget = @import("streaming_budget.zig");
+    const streaming_budget = @import("budget.zig");
     const no_preflight = streaming_budget.NeedPlanner.fromStateless(struct {
         fn needAt(_: u64) ?u64 {
             return null;
@@ -1033,9 +1033,9 @@ test "a Qwen request's growth commit covers the cache it reserves at the width t
     try test_note.needArchs(&.{"qwen4"});
     const cfg = fixtures.qwen4ExpOomConfig();
     const MiB: u64 = 1 << 20;
-    const saved_static = bills_machine.static_ceiling_override;
-    defer bills_machine.static_ceiling_override = saved_static;
-    bills_machine.static_ceiling_override = 48 << 30;
+    const saved_static = bills_machine.static_ceiling_override.*;
+    defer bills_machine.static_ceiling_override.* = saved_static;
+    bills_machine.static_ceiling_override.* = 48 << 30;
     const kv8 = trunk.KVQuantConfig.affine(8);
     const seq: usize = 40_000;
     var widened: usize = 0;
@@ -1098,8 +1098,8 @@ test "static and default ceilings both default wired margin to 0 GiB (auto: 512 
 
 test "a served load whose memory sizes its prefill width below a given min refuses by name, before it serves" {
     const t = std.testing;
-    const settings_resolve = @import("settings_resolve.zig");
-    const gpu_mem = @import("gpu_mem.zig");
+    const settings_resolve = @import("../settings_resolve.zig");
+    const gpu_mem = @import("../gpu_mem.zig");
     const saved_launch = settings_resolve.launch;
     defer settings_resolve.launch = saved_launch;
     var cfg = fixtures.qwen4RequestTestConfig();
@@ -1109,22 +1109,22 @@ test "a served load whose memory sizes its prefill width below a given min refus
     try t.expectEqual(@as(u32, 8192), b.min);
     // A small box: a declared 2048 MB ceiling less the 1 GiB margin, with 900 MB already held. Every live reading is
     // a seam, so the host tier never reads the GPU.
-    const wired_was = bills_machine.wired_limit_mb_override;
+    const wired_was = bills_machine.wired_limit_mb_override.*;
     const active_was = gpu_mem.active_bytes_override;
     const cache_was = gpu_mem.cache_bytes_override;
-    const static_was = bills_machine.static_ceiling_override;
+    const static_was = bills_machine.static_ceiling_override.*;
     const margin_was = launch_state.wired_margin_flag_bytes;
     defer {
-        bills_machine.wired_limit_mb_override = wired_was;
+        bills_machine.wired_limit_mb_override.* = wired_was;
         gpu_mem.active_bytes_override = active_was;
         gpu_mem.cache_bytes_override = cache_was;
-        bills_machine.static_ceiling_override = static_was;
+        bills_machine.static_ceiling_override.* = static_was;
         launch_state.wired_margin_flag_bytes = margin_was;
     }
-    bills_machine.wired_limit_mb_override = 2048;
+    bills_machine.wired_limit_mb_override.* = 2048;
     gpu_mem.active_bytes_override = 900 << 20;
     gpu_mem.cache_bytes_override = 0;
-    bills_machine.static_ceiling_override = 4 << 30;
+    bills_machine.static_ceiling_override.* = 4 << 30;
     launch_state.wired_margin_flag_bytes = 1 << 30;
     const sized = bills_mlx.sizerPrefillChunkNow(&cfg);
     try t.expect(sized < b.min);
@@ -1144,8 +1144,8 @@ test "a served load whose memory sizes its prefill width below a given min refus
 test "static bill: LoadedModel.deinit closes static_ledger and clears unseen_total without leaking" {
     const a = testing.allocator;
     const ledger = @import("ledger.zig");
-    const model_registry = @import("model_registry.zig");
-    const ModelConfig = @import("model.zig").ModelConfig;
+    const model_registry = @import("../model_registry.zig");
+    const ModelConfig = @import("../model.zig").ModelConfig;
     const before_unseen = ledger.unseenBeside(null);
     var lm = try a.create(model_registry.LoadedModel);
     lm.* = .{
@@ -1185,10 +1185,10 @@ test "static bill: HotPrefixCache RAM entries are billed as parked and evicted o
     const a = testing.allocator;
     const ledger = @import("ledger.zig");
     const static_bill = @import("static_bill.zig");
-    const model_registry = @import("model_registry.zig");
-    const scheduler_mod = @import("scheduler.zig");
-    const pc = @import("prefix_cache.zig");
-    const ModelConfig = @import("model.zig").ModelConfig;
+    const model_registry = @import("../model_registry.zig");
+    const scheduler_mod = @import("../scheduler.zig");
+    const pc = @import("../prefix_cache.zig");
+    const ModelConfig = @import("../model.zig").ModelConfig;
 
     var cfg: ModelConfig = .{};
     var l: ledger.Ledger = .{};
@@ -1273,12 +1273,12 @@ test "static bill: the SSD tier's held points are the load's host line, never `.
     const a = testing.allocator;
     const ledger = @import("ledger.zig");
     const static_bill = @import("static_bill.zig");
-    const model_registry = @import("model_registry.zig");
-    const scheduler_mod = @import("scheduler.zig");
-    const forward_refusal = @import("forward_refusal.zig");
-    const kv_disk_cache = @import("kv_disk_cache.zig");
-    const pc = @import("prefix_cache.zig");
-    const ModelConfig = @import("model.zig").ModelConfig;
+    const model_registry = @import("../model_registry.zig");
+    const scheduler_mod = @import("../scheduler.zig");
+    const forward_refusal = @import("../forward_refusal.zig");
+    const kv_disk_cache = @import("../kv_disk_cache.zig");
+    const pc = @import("../prefix_cache.zig");
+    const ModelConfig = @import("../model.zig").ModelConfig;
 
     var cfg: ModelConfig = .{};
     var l: ledger.Ledger = .{};
@@ -1354,11 +1354,11 @@ test "static bill: admitProtecting spares live-protected HotPrefixCache entry an
     const a = testing.allocator;
     const ledger = @import("ledger.zig");
     const static_bill = @import("static_bill.zig");
-    const model_registry = @import("model_registry.zig");
-    const scheduler_mod = @import("scheduler.zig");
-    const forward_refusal = @import("forward_refusal.zig");
-    const pc = @import("prefix_cache.zig");
-    const ModelConfig = @import("model.zig").ModelConfig;
+    const model_registry = @import("../model_registry.zig");
+    const scheduler_mod = @import("../scheduler.zig");
+    const forward_refusal = @import("../forward_refusal.zig");
+    const pc = @import("../prefix_cache.zig");
+    const ModelConfig = @import("../model.zig").ModelConfig;
 
     var cfg: ModelConfig = .{};
     var l: ledger.Ledger = .{};
@@ -1440,12 +1440,12 @@ test "static bill: #109 admits in-budget requests when free RAM is below the res
     const a = testing.allocator;
     const ledger = @import("ledger.zig");
     const static_bill = @import("static_bill.zig");
-    const model_registry = @import("model_registry.zig");
-    const scheduler_mod = @import("scheduler.zig");
-    const forward_refusal = @import("forward_refusal.zig");
-    const pc = @import("prefix_cache.zig");
-    const status = @import("status.zig");
-    const ModelConfig = @import("model.zig").ModelConfig;
+    const model_registry = @import("../model_registry.zig");
+    const scheduler_mod = @import("../scheduler.zig");
+    const forward_refusal = @import("../forward_refusal.zig");
+    const pc = @import("../prefix_cache.zig");
+    const status = @import("../status.zig");
+    const ModelConfig = @import("../model.zig").ModelConfig;
 
     const MiB: u64 = 1 << 20;
     const avail_was = status.available_mem_override;
@@ -1562,14 +1562,14 @@ test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 
     const a = testing.allocator;
     const ledger = @import("ledger.zig");
     const static_bill = @import("static_bill.zig");
-    const model_registry = @import("model_registry.zig");
-    const scheduler_mod = @import("scheduler.zig");
-    const forward_refusal = @import("forward_refusal.zig");
-    const pc = @import("prefix_cache.zig");
-    const dsv41_bill = @import("dsv41/dsv41_bill.zig");
-    const dsv41_config = @import("dsv41/dsv41_config.zig");
-    const control_plane = @import("scheduler/control_plane.zig");
-    const server_state = @import("server_state.zig");
+    const model_registry = @import("../model_registry.zig");
+    const scheduler_mod = @import("../scheduler.zig");
+    const forward_refusal = @import("../forward_refusal.zig");
+    const pc = @import("../prefix_cache.zig");
+    const dsv41_bill = @import("../dsv41/dsv41_bill.zig");
+    const dsv41_config = @import("../dsv41/dsv41_config.zig");
+    const control_plane = @import("../scheduler/control_plane.zig");
+    const server_state = @import("../server_state.zig");
     const ModelConfig = model_mod.ModelConfig;
     const MiB: u64 = 1 << 20;
 
@@ -1611,8 +1611,8 @@ test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 
         cfg.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
         cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
         cfg.max_position_embeddings = 1_048_576;
-        @import("cooler_side.zig").forTest(&cfg, true);
-        defer @import("cooler_side.zig").forTest(&cfg, false);
+        @import("../cooler_side.zig").forTest(&cfg, true);
+        defer @import("../cooler_side.zig").forTest(&cfg, false);
         cfg.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 16 << 30, .source = .flag };
         cfg.prefix_cache.plan.disk = if (sc.disk_on)
             .{ .mode = .cap, .bytes = 20 << 30, .source = .flag }
@@ -1722,8 +1722,8 @@ test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 
     drift_cfg.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     drift_cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     drift_cfg.max_position_embeddings = 1_048_576;
-    @import("cooler_side.zig").forTest(&drift_cfg, true);
-    defer @import("cooler_side.zig").forTest(&drift_cfg, false);
+    @import("../cooler_side.zig").forTest(&drift_cfg, true);
+    defer @import("../cooler_side.zig").forTest(&drift_cfg, false);
     drift_cfg.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 16 << 30, .source = .flag };
     drift_cfg.prefix_cache.stamped = true;
 
@@ -1782,11 +1782,11 @@ test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 
 }
 
 test "static bill: aliased PageSlabs over a static arena tail are excluded from pipelinesSince and activeBytes, and roll back cleanly on teardown" {
-    const core = @import("tensor/core.zig");
-    const expert_io = @import("expert_io.zig");
-    const gpu_mem = @import("gpu_mem.zig");
-    const metal = @import("metal.zig");
-    const mlx = @import("mlx.zig");
+    const core = @import("../tensor/core.zig");
+    const expert_io = @import("../expert_io.zig");
+    const gpu_mem = @import("../gpu_mem.zig");
+    const metal = @import("../metal.zig");
+    const mlx = @import("../mlx.zig");
     const static_bill = @import("static_bill.zig");
     try mlx.requireGpu();
     _ = metal.device() catch return error.SkipZigTest;
@@ -1881,8 +1881,8 @@ test "static bill: aliased PageSlabs over a static arena tail are excluded from 
 }
 
 test "bills: affine INT8 NAX zeros prefillDequantWeightBytes and bills quantized activation scratch on M5" {
-    const affine_int8 = @import("affine_int8_nax.zig");
-    const nax_gate = @import("nax_gate.zig");
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const nax_gate = @import("../nax_gate.zig");
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
     var cfg = fixtures.qwen4DeployedTestConfig();
@@ -1911,8 +1911,8 @@ test "bills: affine INT8 NAX zeros prefillDequantWeightBytes and bills quantized
 }
 
 test "bills: Trunk-billed affine INT8 NAX covers gs={64,128} {4,5,6,8}-bit and excludes 3-bit/gs=32 in prefillNeededAtChunk" {
-    const affine_int8 = @import("affine_int8_nax.zig");
-    const nax_gate = @import("nax_gate.zig");
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const nax_gate = @import("../nax_gate.zig");
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
     const saved = affine_int8.override;
@@ -1994,8 +1994,8 @@ test "bills: Trunk-billed affine INT8 NAX covers gs={64,128} {4,5,6,8}-bit and e
 }
 
 test "bills: prefillTransientReserve and prefillTransientReserveAtKv match forwardWidthBytes with exact NAX delta" {
-    const affine_int8 = @import("affine_int8_nax.zig");
-    const nax_gate = @import("nax_gate.zig");
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const nax_gate = @import("../nax_gate.zig");
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
     var cfg = fixtures.qwen4DeployedTestConfig();
@@ -2028,8 +2028,8 @@ test "bills: prefillTransientReserve and prefillTransientReserveAtKv match forwa
 }
 
 test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps DQ reserve, and affine override in mxfp4 bills INT8 scratch" {
-    const affine_int8 = @import("affine_int8_nax.zig");
-    const nax_gate = @import("nax_gate.zig");
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const nax_gate = @import("../nax_gate.zig");
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
     const saved = affine_int8.override;
@@ -2175,9 +2175,9 @@ test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps 
 }
 
 test "bills: Qwen HC (K=10240) and grouped MoE +16 pad boundary billing on M5" {
-    const affine_int8 = @import("affine_int8_nax.zig");
-    const nax_gate = @import("nax_gate.zig");
-    const pool = @import("tensor/pool_class.zig").poolBytes;
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const nax_gate = @import("../nax_gate.zig");
+    const pool = @import("../tensor/pool_class.zig").poolBytes;
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
     const saved = affine_int8.override;
@@ -2229,10 +2229,10 @@ test "bills: Qwen HC (K=10240) and grouped MoE +16 pad boundary billing on M5" {
 }
 
 test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk propagates profile" {
-    const affine_int8 = @import("affine_int8_nax.zig");
-    const mlx = @import("mlx.zig");
-    const load_weights = @import("model_load/weights.zig");
-    const nax_gate = @import("nax_gate.zig");
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const mlx = @import("../mlx.zig");
+    const load_weights = @import("../model_load/weights.zig");
+    const nax_gate = @import("../nax_gate.zig");
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
     const saved = affine_int8.override;
@@ -2366,14 +2366,14 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
 test "issue #469: static_bill.open trims Cooler free pool before measuring heldSince" {
     try test_note.needArchs(&.{"qwen4"});
     const t = testing;
-    const mlx = @import("mlx.zig");
+    const mlx = @import("../mlx.zig");
     try mlx.requireGpu();
     const MiB: u64 = 1 << 20;
     const static_bill = @import("static_bill.zig");
 
     const was_en = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was_en);
+    defer @import("../test_support.zig").restoreEngine(was_en);
 
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
@@ -2381,9 +2381,9 @@ test "issue #469: static_bill.open trims Cooler free pool before measuring heldS
     mlx.engine.close();
     mlx.engine.trim();
 
-    var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(t.allocator);
-    const cooler_side = @import("cooler_side.zig");
+    const cooler_side = @import("../cooler_side.zig");
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
     cooler_side.forTest(&cfg, true);
@@ -2422,14 +2422,14 @@ test "issue #469: static_bill.open trims Cooler free pool before measuring heldS
 test "issue #483: static_bill.budgetFor/budgetShortfall/open ignore trimmed pre-load free pool and never double-charge reused buffers" {
     try test_note.needArchs(&.{"qwen4"});
     const t = testing;
-    const mlx = @import("mlx.zig");
+    const mlx = @import("../mlx.zig");
     try mlx.requireGpu();
     const MiB: u64 = 1 << 20;
     const static_bill = @import("static_bill.zig");
 
     const was_en = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was_en);
+    defer @import("../test_support.zig").restoreEngine(was_en);
 
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
@@ -2437,9 +2437,9 @@ test "issue #483: static_bill.budgetFor/budgetShortfall/open ignore trimmed pre-
     mlx.engine.close();
     mlx.engine.trim();
 
-    var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(t.allocator);
-    const cooler_side = @import("cooler_side.zig");
+    const cooler_side = @import("../cooler_side.zig");
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
     cooler_side.forTest(&cfg, true);

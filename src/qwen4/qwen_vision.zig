@@ -45,7 +45,7 @@ const Widths = struct {
 };
 
 fn scratchOf(w: Widths, on_engine: bool, attn_rows: u64, n_patches: u64) u64 {
-    if (on_engine) return if (n_patches == 0) 0 else EngineHeld.of(w, attn_rows, n_patches).kept() + @import("../bills_policy.zig").BILL_MARGIN_BYTES;
+    if (on_engine) return if (n_patches == 0) 0 else EngineHeld.of(w, attn_rows, n_patches).kept() + @import("../billing/policy.zig").BILL_MARGIN_BYTES;
     const scores = 4 * @max(w.heads, 1) * n_patches * n_patches;
     const per_patch: u64 = 4 * (12 * w.hidden + 3 * w.intermediate);
     return (32 << 20) + scores * 13 / 10 + n_patches * per_patch;
@@ -1573,7 +1573,7 @@ test "qwen vision: on Sushi Cooler a 1536^2 image's encode bills a chunk of quer
     // residual, norm, qkv, roped q and k and chunk outputs; f32 q, k and v), within 32 at the pool's classes; and the
     // MLP's fc1 with its GELU's eight bf16 temporaries, 18 bytes an intermediate channel a patch.
     const sheet = 4 * @as(u64, cfg.qv_heads) * ATTN_QUERY_ROWS * n;
-    const bound = 2 * sheet + 32 * @as(u64, cfg.qv_hidden) * n + 18 * @as(u64, cfg.qv_intermediate) * n + @import("../bills_policy.zig").BILL_MARGIN_BYTES;
+    const bound = 2 * sheet + 32 * @as(u64, cfg.qv_hidden) * n + 18 * @as(u64, cfg.qv_intermediate) * n + @import("../billing/policy.zig").BILL_MARGIN_BYTES;
     try std.testing.expect(encodeScratchBytes(&cfg, n) <= bound);
     try std.testing.expect(bound < 2 << 30);
 }
@@ -2156,7 +2156,7 @@ test "qwen vision: on the engine an encode's bill is what the pool keeps for it 
         try mlx.check(mlx.mlx_array_eval(out));
         const held = EngineHeld.of(Widths.of(&cfg), ATTN_QUERY_ROWS, n);
         try std.testing.expectEqual(@max(held.attention, held.mlp), mlx.engine.poolPeak(.process) - in_use);
-        try std.testing.expectEqual(held.kept() + @import("../bills_policy.zig").BILL_MARGIN_BYTES, encodeScratchBytes(&cfg, n));
+        try std.testing.expectEqual(held.kept() + @import("../billing/policy.zig").BILL_MARGIN_BYTES, encodeScratchBytes(&cfg, n));
         // The next encode under the bill finds every buffer it takes in the pool.
         const evictions = mlx.engine.stats().pool_evictions;
         const again = try tower.forward(patches, grid[0], grid[1]);

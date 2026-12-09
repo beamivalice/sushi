@@ -875,7 +875,7 @@ test "cooler contract: held Qwen restore points are the load's own budget: a com
             defer sv.deinit();
             const disk = &sv.entry.prefix_cache.?.disk.?;
             // The load fixed room for two points of the pack a request it serves at once.
-            const bills_policy = @import("bills_policy.zig");
+            const bills_policy = @import("billing/policy.zig");
             const config = sv.entry.config.?;
             try testing.expectEqual(bills_policy.heldPointsBudget(config), disk.held_cap);
             try testing.expect(disk.held_cap > 0);
@@ -1080,7 +1080,7 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
     // Run QWEN4_TEST_MODEL first so it reuses the cut load still held by the #109 test above instead of ping-ponging.
     try servedOn("qwen4", &.{ "QWEN4_TEST_MODEL", "QWEN4_STQ_TINY" }, struct {
         /// The warm inputs of the last admission probe that took the entry over.
-        var taken: ?@import("bills_policy.zig").WarmPrefix = null;
+        var taken: ?@import("billing/policy.zig").WarmPrefix = null;
         var seq: usize = 0;
 
         fn fitsTaken(_: *const @import("model.zig").ModelConfig, prompt_len: usize, _: u32, _: @import("trunk.zig").KVQuantConfig, _: bool, matched: u64, capacity: u64, will_donate: bool, mtp: bool, cps: @import("scheduler.zig").CheckpointPlan) bool {
@@ -1101,8 +1101,8 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
 
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
-            const bills_policy = @import("bills_policy.zig");
-            const bills_mlx = @import("bills_mlx.zig");
+            const bills_policy = @import("billing/policy.zig");
+            const bills_mlx = @import("billing/legacy_mlx.zig");
             const ld = try heldLoad(Q, dir);
             const c = &ld.config;
             const kv = bills_policy.configuredKvQuantFor(c);

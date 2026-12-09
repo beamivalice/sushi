@@ -23,12 +23,12 @@ test {
     _ = @import("cli_error.zig");
     _ = @import("http.zig");
     _ = @import("http_routes.zig");
-    _ = @import("mcp/board.zig");
+    _ = @import("mcp/board_test.zig");
     _ = @import("mcp/http_client.zig");
-    _ = @import("mcp/http_server.zig");
-    _ = @import("mcp/native_worker.zig");
-    _ = @import("mcp/worker_pool.zig");
-    _ = @import("mcp/stdio.zig");
+    _ = @import("mcp/http_server_test.zig");
+    _ = @import("mcp/native_worker_test.zig");
+    _ = @import("mcp/worker_pool_test.zig");
+    _ = @import("mcp/stdio_test.zig");
     _ = @import("mcp/worker_log.zig");
     _ = @import("gemini.zig");
     _ = @import("request_arm.zig");
@@ -49,7 +49,7 @@ test {
     _ = @import("kv_disk_types.zig");
     _ = @import("kv_disk_writer.zig");
     _ = @import("disk_write_stats.zig");
-    _ = @import("prefix_vfs.zig");
+    _ = @import("prefix_vfs_test.zig");
     _ = @import("fd_limits.zig");
     _ = @import("xxh3.zig");
     _ = @import("restore_tape.zig");
@@ -87,7 +87,7 @@ test {
     _ = @import("adaptive_config.zig");
     _ = @import("internal_mode_test.zig");
     _ = @import("cache_transfer_test.zig");
-    _ = @import("tp/jaccl.zig");
+    _ = @import("tp/jaccl_test.zig");
     _ = @import("tp/slice_plan.zig");
     _ = @import("tp/rpc.zig");
 }

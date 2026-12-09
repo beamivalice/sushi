@@ -918,19 +918,19 @@ const test_domains = [_]TestDomain{
         },
     },
     .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 10, .run_gib = 2, .weight = 14, .folders = &.{"scheduler"}, .files = &.{
-        "arm_trial", "degenerate",     "dflash",         "dflash_round", "drafter_round", "forward_diag", "generate",    "group_sched",        "hc_prefill",   "kv_cache",
-        "kv_quant",  "mtp",            "mtp_plan",       "mtp_policy",   "mtp_round",     "mtp_tick",     "prefill_job", "prefill_plan",       "restore_dump", "row_store",
-        "sampler",   "scheduler_test", "slot_admission", "slot_outcome", "spec_commit",   "spec_types",   "ssm_cache",   "trunk_helpers_test", "trunk_stq",    "trunk_test",
+        "arm_trial",    "degenerate",     "dflash",         "dflash_round", "drafter_round", "forward_diag", "generate",    "group_sched",        "hc_prefill",   "kv_cache_test",
+        "kv_quant",     "mtp",            "mtp_plan",       "mtp_policy",   "mtp_round",     "mtp_tick",     "prefill_job", "prefill_plan",       "restore_dump", "row_store",
+        "sampler_test", "scheduler_test", "slot_admission", "slot_outcome", "spec_commit",   "spec_types",   "ssm_cache",   "trunk_helpers_test", "trunk_stq",    "trunk_test",
     } },
     // `tests` is the `load` domain's root: its own test only names the files `test-load` reaches.
     .{ .name = "load", .root = "src/tests.zig", .folders = &.{ "arch", "expert_stream", "model_load" }, .compile_gib = 8, .run_gib = 7, .weight = 24, .files = &.{
-        "arch_host_stub", "bills_live_test", "cooler_side", "cooler_warm", "engram",        "exl3_flat_layout_test", "expert_io",       "expert_store",      "expert_stream",
-        "hidden_capture", "imatrix",         "kld",         "kld_calib",   "layer_weights", "model_test",            "model_discovery", "model_load",        "model_registry",
-        "ngram_store",    "owned_weights",   "pack_index",  "tests",       "tp",            "transient_peak",        "vision_common",   "repack_stamp_test",
+        "arch_host_stub", "billing/bills_live_test", "cooler_side", "cooler_warm", "engram",        "exl3_flat_layout_test", "expert_io",       "expert_store",      "expert_stream_test",
+        "hidden_capture", "imatrix",                 "kld",         "kld_calib",   "layer_weights", "model_test",            "model_discovery", "model_load",        "model_registry_test",
+        "ngram_store",    "owned_weights",           "pack_index",  "tests",       "tp",            "transient_peak",        "vision_common",   "repack_stamp_test",
     } },
     .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 3, .weight = 32, .needs_version = true, .needs_encoder = true, .files = &.{
         "adaptive_serving", "anthropic",     "bench",             "byte_budget",     "chat_completions", "cli_dispatch",   "cli_flags",     "cli_serve",     "cli_test", "completions",
-        "downloads",        "gemini_api",    "generation_stream", "http_conn",       "http_head",        "launch",         "loop_download", "main",          "metrics",  "model_settings",
+        "downloads",        "gemini_api",    "generation_stream", "http_conn_test",  "http_head",        "launch",         "loop_download", "main",          "metrics",  "model_settings",
         "models_api",       "repack",        "request_admission", "request_ingress", "request_media",    "request_policy", "responses",     "responses_api", "server",   "server_test",
         "settings_api",     "sleep_inhibit", "status",            "stream_pump",     "version",          "vision_queue",
     } },
@@ -1096,7 +1096,7 @@ const host_run_gib: u64 = 1;
 const gib: u64 = 1 << 30;
 
 /// The model folders hold their own test files beside the root's; src/exl3 and src/encoder are modules of their own.
-const test_dirs = [_][]const u8{ "src", "src/scheduler", "src/expert_stream", "src/model_load", "src/arch", "src/tensor", "src/tensor/plan", "src/tp", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash", "src/step5" };
+const test_dirs = [_][]const u8{ "src", "src/billing", "src/scheduler", "src/expert_stream", "src/model_load", "src/arch", "src/tensor", "src/tensor/plan", "src/tp", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash", "src/step5" };
 
 /// A test's model is its file's folder; the src root is shared.
 const TestModel = enum { qwen4, mimo2, glm5, dsv41, hy4flash, step5, exl3, enc };
@@ -1198,7 +1198,7 @@ fn scanTestFiles(b: *std.Build, model: ?TestModel) []TestFile {
     var files: std.ArrayList(TestFile) = .empty;
     for (test_dirs) |dir_path| {
         const folder = if (std.mem.eql(u8, dir_path, "src")) "" else dir_path["src/".len..];
-        const in_scope = !archLeftOut(b, folder) and if (model) |m| folder.len == 0 or std.mem.eql(u8, folder, "scheduler") or std.mem.eql(u8, folder, "expert_stream") or std.mem.eql(u8, folder, "model_load") or std.mem.eql(u8, folder, "arch") or std.mem.eql(u8, folder, "tensor") or std.mem.eql(u8, folder, "tensor/plan") or std.mem.eql(u8, folder, @tagName(m)) else true;
+        const in_scope = !archLeftOut(b, folder) and if (model) |m| folder.len == 0 or std.mem.eql(u8, folder, "billing") or std.mem.eql(u8, folder, "scheduler") or std.mem.eql(u8, folder, "expert_stream") or std.mem.eql(u8, folder, "model_load") or std.mem.eql(u8, folder, "arch") or std.mem.eql(u8, folder, "tensor") or std.mem.eql(u8, folder, "tensor/plan") or std.mem.eql(u8, folder, @tagName(m)) else true;
         // A dropped architecture has no folder.
         var src = buildRootHandle(b).openDir(io, dir_path, .{ .iterate = true }) catch |e| switch (e) {
             error.FileNotFound => continue,

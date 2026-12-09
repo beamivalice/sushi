@@ -293,7 +293,7 @@ pub const PrefillJob = struct {
         // 255K ctx otherwise). nextChunkEnd already shortens a chunk to land
         // on stride boundaries, so a capped chunk stays compatible.
         // The stride covers the chunk and the load's hold grid (`bills.walkStrideBase`), the bills' own reading.
-        const cp_stride_base: usize = @import("bills_ledger.zig").walkStrideBase(&xfm.config, PREFILL_CHUNK, options.adaptive_chunk_width);
+        const cp_stride_base: usize = @import("billing/ledger_plan.zig").walkStrideBase(&xfm.config, PREFILL_CHUNK, options.adaptive_chunk_width);
         const raw_ssm_cp_stride: usize = if (!want_ssm_cp)
             0
         else if (arch_request != null)
@@ -301,7 +301,7 @@ pub const PrefillJob = struct {
         else
             prefill_plan.effectiveSsmCheckpointStride(@intCast(options.ssm_checkpoint_stride), cp_stride_base);
         const arch_capture_min: usize = if (want_ssm_cp and arch_request == null and (xfm.config.static_prefill_chunk != 0 or cp_stride_base >= 2048))
-            (if (@import("bills_policy.zig").billingOf(&xfm.config).ced_capture_stride) |f| f(&xfm.config) else null) orelse 0
+            (if (@import("billing/policy.zig").billingOf(&xfm.config).ced_capture_stride) |f| f(&xfm.config) else null) orelse 0
         else
             0;
         const ssm_cp_stride: usize = if (arch_capture_min > 0)
@@ -406,7 +406,7 @@ pub const PrefillJob = struct {
         // so the whole request's capacity is reserved before the first chunk writes: a long prefill's peak carried a
         // second copy of everything so far (~7.75 GB at 458k on qwen4_exp, #353). Same number the admission guard
         // billed (`KVCache.reservedTokens`), in ABSOLUTE positions: `prompt_ids` is the tail after a prefix-cache hit.
-        const past_end = @import("bills_policy.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = mtp_active });
+        const past_end = @import("billing/policy.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = mtp_active });
         const reserved_tokens = try generate_mod.reserveRequestCapacity(ctx.cache, &xfm.config, total_ctx_for_chunk, max_tokens, default_chunk, past_end, s);
         try prefix_arch.bindRows(xfm, &ctx, ctx.cache.end_tokens);
         // The arch's own per-request buffers reserve at the same length; the head reserves its own KV and QSA
@@ -424,7 +424,7 @@ pub const PrefillJob = struct {
         const adapt_chunked = vc.adapt_chunked;
         // The scaled tail-merge bound reads the arch predicate, never `width_priced` (priced process-wide).
         const width_is_adaptive = adapt_chunked and options.adaptive_chunk_width;
-        const bounds = @import("bills_ledger.zig").chunkBoundsOf(&xfm.config);
+        const bounds = @import("billing/ledger_plan.zig").chunkBoundsOf(&xfm.config);
         const cap_adapt: u32 = if (!adapt_chunked) 0 else @intCast(@min(prefill_plan.effectivePrefillChunk(
             xfm.config.prefillScoreHeadDim(),
             xfm.config.num_attention_heads,

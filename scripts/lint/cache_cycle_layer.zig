@@ -82,6 +82,7 @@ const prefix_layers = [_]Layer{
 };
 
 const shared_subdirs = [_][]const u8{
+    "billing",
     "scheduler",
     "arch",
     "tensor",
@@ -202,7 +203,8 @@ fn isServerFile(resolved: []const u8) bool {
 
 fn isBillsFile(resolved: []const u8) bool {
     return std.mem.eql(u8, resolved, "src/bills.zig") or
-        std.mem.startsWith(u8, resolved, "src/bills_");
+        std.mem.startsWith(u8, resolved, "src/bills_") or
+        std.mem.startsWith(u8, resolved, "src/billing/");
 }
 
 fn isPrefixCacheFile(resolved: []const u8) bool {

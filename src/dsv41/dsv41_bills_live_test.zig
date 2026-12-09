@@ -1,8 +1,8 @@
 //! DeepSeek-V4.1's bill on the tiny fixture, which needs MLX (`DSV41_TINY`).
 const std = @import("std");
-const bills = @import("../bills.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_mlx = @import("../bills_mlx.zig");
+const bills = @import("../billing/root.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_mlx = @import("../billing/legacy_mlx.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
 const launch_state = @import("../server_state.zig");
 const mlx = @import("../mlx.zig");

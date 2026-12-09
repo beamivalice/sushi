@@ -80,8 +80,8 @@ const model_load = @import("model_load.zig");
 const load_settings = @import("model_load/settings.zig");
 const load_streaming = @import("model_load/streaming.zig");
 const prefix_attach = @import("model_load/prefix_attach.zig");
-const bills_policy = @import("bills_policy.zig");
-const streaming_budget = @import("streaming_budget.zig");
+const bills_policy = @import("billing/policy.zig");
+const streaming_budget = @import("billing/budget.zig");
 const sched = @import("arch/sched.zig");
 const arch_prefix = @import("arch/prefix.zig");
 const sampler = @import("sampler.zig");
@@ -121,7 +121,7 @@ const SlotDeps = struct {
     pub const MlxArray = mlx.mlx_array;
     pub const NativeRequest = sched.NativeRequest;
     pub const DeferredMedia = vision_queue.DeferredMedia;
-    pub const LedgerReservation = @import("static_bill.zig").Reservation;
+    pub const LedgerReservation = @import("billing/static_bill.zig").Reservation;
     pub const Head = slot_outcome.Head;
     pub const PrefillDriver = SlotPrefill;
     pub const RingCps = prefix_cache_mod.SlotRingCps;
@@ -461,10 +461,10 @@ const PrefixBridge = struct {
         sched.releaseState(@ptrCast(@alignCast(slot_raw)));
     }
     fn requestEnded(slot_raw: *anyopaque) void {
-        @import("static_bill.zig").requestEnded(@ptrCast(@alignCast(slot_raw)));
+        @import("billing/static_bill.zig").requestEnded(@ptrCast(@alignCast(slot_raw)));
     }
     fn syncParked(model: *LoadedModel) void {
-        @import("static_bill.zig").syncParked(model);
+        @import("billing/static_bill.zig").syncParked(model);
     }
     fn publishHotCacheResidency(sch_raw: *anyopaque) void {
         Scheduler_publishHotCacheResidency(@ptrCast(@alignCast(sch_raw)));
@@ -576,7 +576,7 @@ const PrefillBridge = struct {
             defer sch.queue_mu.unlock(sch.io);
             try protect.addLiveExcluding(sch.allocator, sch, @intFromPtr(slot.model), slot);
         }
-        try @import("static_bill.zig").admitProtecting(slot, protect.items());
+        try @import("billing/static_bill.zig").admitProtecting(slot, protect.items());
     }
     fn bindMrope(slot_raw: *anyopaque) anyerror!void {
         const slot: *Slot = @ptrCast(@alignCast(slot_raw));
@@ -770,7 +770,7 @@ const ModelLifecycleDeps = struct {
 
     pub const coldLoadBill = sched.coldLoadBill;
     pub fn onLedger(cfg: *const ModelConfig, on_engine: bool) bool {
-        return @import("static_bill.zig").onLedger(cfg, on_engine);
+        return @import("billing/static_bill.zig").onLedger(cfg, on_engine);
     }
     pub fn postAdmin(self: *self_mod.Scheduler, cmd: AdminCmd) (error{Shutdown} || std.mem.Allocator.Error)!void {
         return self.postAdmin(cmd);
@@ -1443,7 +1443,7 @@ pub const Scheduler = struct {
             .current_model = self.current_model,
             .prefix_cache_mem_resolver = self.prefix_cache_mem_resolver,
             .budget_revise_gen = &self.budget_revise_gen,
-            .sync_parked = @import("static_bill.zig").syncParked,
+            .sync_parked = @import("billing/static_bill.zig").syncParked,
         };
     }
 
@@ -1746,11 +1746,11 @@ const publishLiveKvResidency = queue_ops.publishLiveKvResidency;
 pub const slotStateBytes = queue_ops.slotStateBytes;
 
 pub fn flushLiveState(entry: *model_registry_mod.LoadedModel, why: []const u8) void {
-    control_plane.flushLiveState(entry, why, sched.flushResident, @import("static_bill.zig").syncParked);
+    control_plane.flushLiveState(entry, why, sched.flushResident, @import("billing/static_bill.zig").syncParked);
 }
 
 fn flushLiveStates(sch: *Scheduler, why: []const u8) void {
-    control_plane.flushLiveStates(sch.io, sch.registry, &sch.live_unflushed, why, sched.flushResident, @import("static_bill.zig").syncParked);
+    control_plane.flushLiveStates(sch.io, sch.registry, &sch.live_unflushed, why, sched.flushResident, @import("billing/static_bill.zig").syncParked);
 }
 
 fn flushImatrixCaptures(sch: *Scheduler) void {

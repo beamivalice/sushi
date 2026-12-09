@@ -640,8 +640,8 @@ test "step5 plan: joinedRowsCap matches step5_sched.coolerRows and step5_plan.jo
 }
 
 test "step5 bill: prefillChunkCost honors chunkTransientFloor on release config when keeps_tower is set" {
-    const bills_mlx = @import("../bills_mlx.zig");
-    const bills_policy = @import("../bills_policy.zig");
+    const bills_mlx = @import("../billing/legacy_mlx.zig");
+    const bills_policy = @import("../billing/policy.zig");
     const step5_bill = @import("step5_bill.zig");
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try @import("../model_parse.zig").parseConfigText(io, testing.allocator, "", step5_fixtures.config);
@@ -668,7 +668,7 @@ test "step5 bill: prefillChunkCost honors chunkTransientFloor on release config 
 
 test "step5 bill: visionEncodeArenaFloor and warmFloorChunkBytes bound the live measured D97 encode arena (STEP5_BF16_TINY)" {
     try mlx.requireGpu();
-    const bills_mlx = @import("../bills_mlx.zig");
+    const bills_mlx = @import("../billing/legacy_mlx.zig");
     const step5_bill = @import("step5_bill.zig");
     const s = try step5_held.acquire(.bf16_vision);
     const m = s.ld.xfm.arch_state.step5.model.?;

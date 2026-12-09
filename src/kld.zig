@@ -14,8 +14,8 @@ const expert_plan = @import("expert_plan.zig");
 const load_settings = @import("model_load/settings.zig");
 const load_streaming = @import("model_load/streaming.zig");
 const load_weights = @import("model_load/weights.zig");
-const streaming_budget = @import("streaming_budget.zig");
-const bills_machine = @import("bills_machine.zig");
+const streaming_budget = @import("billing/budget.zig");
+const bills_machine = @import("billing/machine.zig");
 const model_settings_mod = @import("model_settings.zig");
 const arch_flags = @import("arch/flags.zig");
 const prefix_arch = @import("arch/prefix.zig");
@@ -1498,8 +1498,8 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     expert_plan.pick_tolerance = opts.pick_tolerance;
     if (opts.cache_bias) |b| @import("model_settings.zig").expert_cache_bias_flag = b;
     if (opts.wired_margin_bytes) |b| server_state.wired_margin_flag_bytes = b;
-    var margin_buf: [@import("bills_machine.zig").WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
-    if (@import("bills_machine.zig").wiredMarginRefusal(&margin_buf, @import("bills_machine.zig").ceilingNow())) |why| {
+    var margin_buf: [@import("billing/machine.zig").WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
+    if (@import("billing/machine.zig").wiredMarginRefusal(&margin_buf, @import("billing/machine.zig").ceilingNow())) |why| {
         log.err("sushi kld: {s}\n", .{why});
         std.process.exit(1);
     }

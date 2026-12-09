@@ -11,7 +11,7 @@ const dsv41_state = @import("dsv41_state.zig");
 const dsv41_sched = @import("dsv41_sched.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_snapshot = @import("dsv41_snapshot.zig");
-const static_bill = @import("../static_bill.zig");
+const static_bill = @import("../billing/static_bill.zig");
 const sampler = @import("../sampler.zig");
 const Generator = @import("../generate.zig").Generator;
 const prefill_job = @import("../prefill_job.zig");
@@ -883,7 +883,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
     defer sv.deinit();
     const hc = &sv.entry.prefix_cache.?;
     const store = @import("dsv41_store.zig");
-    const bills_policy = @import("../bills_policy.zig");
+    const bills_policy = @import("../billing/policy.zig");
     const trunk = @import("../trunk.zig");
 
     const prompt_a = try a.alloc(u32, 620);

@@ -44,7 +44,7 @@ test {
     _ = @import("text/json_grammar.zig");
     _ = @import("text/token_mask.zig");
     _ = @import("text/regex.zig");
-    _ = @import("text/tokenizer.zig");
+    _ = @import("text/tokenizer_test.zig");
     _ = @import("text/tokenizer_nfc.zig");
     _ = @import("text/tokenizer_deepseek.zig");
     _ = @import("text/pretok_json.zig");

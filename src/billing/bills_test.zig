@@ -2,30 +2,30 @@
 
 const std = @import("std");
 const testing = std.testing;
-const test_note = @import("test_note.zig");
-const arch_config = @import("arch/config.zig");
-const settings_resolve = @import("settings_resolve.zig");
-const cooler_side = @import("cooler_side.zig");
+const test_note = @import("../test_note.zig");
+const arch_config = @import("../arch/config.zig");
+const settings_resolve = @import("../settings_resolve.zig");
+const cooler_side = @import("../cooler_side.zig");
 const sushi_exl3 = @import("sushi_exl3");
-const trunk = @import("trunk.zig");
-const model_mod = @import("model.zig");
-const model_parse = @import("model_parse.zig");
-const model_weights = @import("model_weights.zig");
-const log = @import("log.zig");
-const prefix_cache_mod = @import("prefix_cache.zig");
-const model_settings = @import("model_settings.zig");
-const mtp_plan = @import("mtp_plan.zig");
-const prefill_plan = @import("prefill_plan.zig");
-const expert_plan = @import("expert_plan.zig");
-const mtp_mod = @import("mtp.zig");
-const fixtures = @import("bills_fixtures_test.zig");
-const arch_registry = @import("arch/registry.zig");
-const launch_state = @import("server_state.zig");
-const bills = @import("bills.zig");
-const bills_machine = @import("bills_machine.zig");
-const bills_policy = @import("bills_policy.zig");
-const bills_ledger = @import("bills_ledger.zig");
-const bills_mlx = @import("bills_mlx.zig");
+const trunk = @import("../trunk.zig");
+const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
+const log = @import("../log.zig");
+const prefix_cache_mod = @import("../prefix_cache.zig");
+const model_settings = @import("../model_settings.zig");
+const mtp_plan = @import("../mtp_plan.zig");
+const prefill_plan = @import("../prefill_plan.zig");
+const expert_plan = @import("../expert_plan.zig");
+const mtp_mod = @import("../mtp.zig");
+const fixtures = @import("fixtures_test.zig");
+const arch_registry = @import("../arch/registry.zig");
+const launch_state = @import("../server_state.zig");
+const bills = @import("root.zig");
+const bills_machine = @import("machine.zig");
+const bills_policy = @import("policy.zig");
+const bills_ledger = @import("ledger_plan.zig");
+const bills_mlx = @import("legacy_mlx.zig");
 
 fn refusedPick(pick: bills_ledger.ChunkBoundsPick) ![]const u8 {
     return switch (pick) {
@@ -39,7 +39,7 @@ test "every enabled arch's bill is part of the build" {
 }
 
 test "a load that fixed a chunk narrower than the SSD tier's hold grid walks and checkpoints at the grid, as an adaptive one does" {
-    const model_load = @import("model_load.zig");
+    const model_load = @import("../model_load.zig");
     for ([_]u32{ 512, 2048, 4096, 8192 }) |chunk| {
         var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .static_prefill_chunk = chunk };
         // No point is taken off the grid the tier holds its points on, and a chunk splits only on that grid.
@@ -117,10 +117,10 @@ test "Sushi quant memory rejects an oversized context with an exact maximum at K
     try std.testing.expectEqual(@as(u32, 8192), bills.loadServingBill(&cfg, budget).?.requested_context);
     try std.testing.expectEqual(@as(u64, 8), bills.loadServingBill(&cfg, budget).?.kv_bits);
     cfg.expert_layout = .mxfp4_individual;
-    try std.testing.expectEqual(@as(?@import("scheduler/services.zig").LoadServingBill, null), bills.loadServingBill(&cfg, budget));
+    try std.testing.expectEqual(@as(?@import("../scheduler/services.zig").LoadServingBill, null), bills.loadServingBill(&cfg, budget));
     cfg.expert_layout = .exl3_k4;
     cfg.expert_streaming = true;
-    try std.testing.expectEqual(@as(?@import("scheduler/services.zig").LoadServingBill, null), bills.loadServingBill(&cfg, budget));
+    try std.testing.expectEqual(@as(?@import("../scheduler/services.zig").LoadServingBill, null), bills.loadServingBill(&cfg, budget));
 }
 
 test "oneSessionEntryBytes: a ringed session is billed with its ring and every checkpoint an entry keeps" {
@@ -138,7 +138,7 @@ test "oneSessionEntryBytes: a ringed session is billed with its ring and every c
 }
 
 test "oneSessionFor: a full MiMo cache leaves a cold full-context prompt its bill at the pinned width" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     attn_kernels.fused256_override = true;
@@ -327,7 +327,7 @@ test "prefillMemoryNeeded: the wider chunk bills every chunk-scaled term at the 
 }
 
 test "a given --prefill-chunk-max is the widest width a request may run, not a pin (MiMo)" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     attn_kernels.fused256_override = true;
@@ -471,11 +471,11 @@ test "a refusal names the credit it COMPARED, never the residency it cannot take
 test "every served model advertises 93% of the memory ceiling, capped at its own maximum" {
     if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("mimo2") or !fixtures.archBuilt("glm5")) return error.SkipZigTest;
     const t = testing;
-    var qwen = try model_parse.parseConfigFromJson(t.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var qwen = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer qwen.deinit(t.allocator);
     var mimo = try model_parse.parseConfigFromJson(t.allocator, arch_config.fixtureConfig("mimo2") orelse return error.SkipZigTest);
     defer mimo.deinit(t.allocator);
-    var glm = try model_parse.parseConfigFromJson(t.allocator, @embedFile("fixtures/glm5_config.json"));
+    var glm = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
     defer glm.deinit(t.allocator);
     for ([_]*const model_mod.ModelConfig{ &qwen, &mimo, &glm }) |cfg| {
         try t.expectEqual(@as(u32, 1_048_576), cfg.contextCap());
@@ -549,7 +549,7 @@ test "kvBytesPerToken bills only the CACHING layers, at the arch's own K and V w
 }
 
 test "prefillMemoryNeeded: quantized KV is billed at its real width, not fp16" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     const t = std.testing;
     attn_kernels.fused256_override = false;
     defer attn_kernels.fused256_override = null;
@@ -572,7 +572,7 @@ test "prefillMemoryNeeded: quantized KV is billed at its real width, not fp16" {
 }
 
 test "prefillMemoryNeeded: working set is chunk-bounded — the 255K MoE prompt is admittable" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     const t = std.testing;
     attn_kernels.fused256_override = false;
     defer attn_kernels.fused256_override = null;
@@ -590,7 +590,7 @@ test "prefillMemoryNeeded: working set is chunk-bounded — the 255K MoE prompt 
 }
 
 test "prefillMemoryNeeded: unfused head dims bill the materialized score scratch" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     const t = std.testing;
     attn_kernels.fused256_override = false;
     defer attn_kernels.fused256_override = null;
@@ -610,7 +610,7 @@ test "prefillMemoryNeeded: unfused head dims bill the materialized score scratch
 }
 
 test "prefillMemoryNeeded: the SCORE width decides the score term, not the stored width" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     // MLA contracts scores over qk_head_dim 192 while storing
     // values at v_head_dim 128 and declaring head_dim 128. mlx has a fused
     // vector kernel for that pair at DECODE and falls back to the composed
@@ -649,7 +649,7 @@ test "prefillMemoryNeeded: the SCORE width decides the score term, not the store
 }
 
 test "prefillMemoryNeeded: fused hd-256 kernel drops the score bill, keeps KV + dequant" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     const t = std.testing;
     // Default (sushi_attn_p256 active): the composed score scratch never exists,
     // so hd 256 bills exactly the hd-256 KV + mlp — the unfused bill minus the
@@ -670,7 +670,7 @@ test "prefillMemoryNeeded: fused hd-256 kernel drops the score bill, keeps KV + 
 }
 
 test "prefillMemoryNeeded: a GDN trunk's prefill peaks stay covered" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     // Peak GPU bytes above steady state for ONE request on a clean boot
     // (prefix cache off, `--no-mtp --no-drafter`, /props
     // peak_bytes minus active_bytes, M4 Max) — byte-identical across repeat
@@ -700,7 +700,7 @@ test "prefillMemoryNeeded: a GDN trunk's prefill peaks stay covered" {
 }
 
 test "prefillMemoryNeeded: the new terms fire only where the measurement put them" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     const t = std.testing;
     attn_kernels.fused256_override = true;
     defer attn_kernels.fused256_override = null;
@@ -745,7 +745,7 @@ test "prefillMemoryNeeded: the new terms fire only where the measurement put the
 }
 
 test "prefillDequantWeightBytes: affine-quantized weights only, and it reads the route's kill switch" {
-    const verify_moe = @import("verify_moe.zig");
+    const verify_moe = @import("../verify_moe.zig");
     const t = std.testing;
     var cfg = model_mod.ModelConfig{ .model_type = "not_a_served_arch" };
     cfg.hidden_size = 6656;
@@ -774,7 +774,7 @@ test "prefillDequantWeightBytes: affine-quantized weights only, and it reads the
 }
 
 test "prefillMemoryNeeded: a sparse-attention arch bills its KEY BOUND, not the whole prompt" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     const t = std.testing;
     // DeepSeek-V4-Flash shape (live 2026-07-31): 64 heads, ONE latent kv head,
     // 43 layers, head_dim 512 — outside every fused kernel, so the score term
@@ -965,7 +965,7 @@ test "the 64 GB Sushi-STQ-2.75bpw recipe's bills at both GDN widths: 250000 cont
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     const mb: u64 = 1024 * 1024;
-    var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(t.allocator);
     cfg.expert_layout = .exl3_k4;
     const saved_head = trunk.Trunk.mtp_head_kv_quant_flag;
@@ -995,7 +995,7 @@ test "the 64 GB Sushi-STQ-2.75bpw recipe's bills at both GDN widths: 250000 cont
 test "an SSD tier bounds the checkpoints a Qwen prefill holds, at both GDN widths" {
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
-    var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(t.allocator);
     const saved = .{ launch_state.ssm_checkpoint_stride, launch_state.ssm_checkpoint_max };
     defer {
@@ -1097,7 +1097,7 @@ test "prefillAdmissionBill: the evict-to-admit arms are driven by the two credit
 }
 
 test "a MiMo slot bills the decode rebuilds the other rows of its batched decode hold" {
-    const slot_admission = @import("slot_admission.zig");
+    const slot_admission = @import("../slot_admission.zig");
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     var cfg = fixtures.mimoV2BillConfig();
@@ -1155,7 +1155,7 @@ test "the sliding ring is billed once per slot and staged per chunk token" {
 }
 
 test "a ringed arch's kv-quant dequant scratch is one layer's rebuild, not the model's" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     const cfg = fixtures.mimoV2BillConfig();
@@ -1269,7 +1269,7 @@ test "a prompt of several chunks under the long-prompt threshold reserves its ow
 }
 
 test "mimo_v2 prefill bill: fusing qk 192 drops the global and the band score sheets" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     const tiers = fixtures.TierGuard.pin(true, 0);
@@ -1353,7 +1353,7 @@ test "a trellis trunk's prefill bill carries one decoded bank pair from the deco
 }
 
 test "mimo_v2 prefill bill carries the FP8 trunk's dequant scratch past the GEMV width" {
-    const fp8_block = @import("fp8_block.zig");
+    const fp8_block = @import("../fp8_block.zig");
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     var cfg = fixtures.mimoV2BillConfig();
@@ -1394,7 +1394,7 @@ test "mimo_v2 with an SSD tier bills a restored global layer beside its first gr
 }
 
 test "mimo_v2 prefills at the widest width its request bill admits, not at the load-time pin" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     attn_kernels.fused256_override = true;
@@ -1433,7 +1433,7 @@ test "mimo_v2 prefills at the widest width its request bill admits, not at the l
 }
 
 test "mimo_v2: a 64k prompt keeps 2048 rows at every chunk where its box has room" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     // The per-chunk estimator once stepped a 64k MiMo prompt down to 512 on a box that had room.
     const t = std.testing;
@@ -1457,7 +1457,7 @@ test "mimo_v2: a 64k prompt keeps 2048 rows at every chunk where its box has roo
 }
 
 test "the load line calls a per-request arch's pin the fallback, not the width it prefills at" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     attn_kernels.fused256_override = true;
@@ -1479,7 +1479,7 @@ test "the load line calls a per-request arch's pin the fallback, not the width i
 }
 
 test "mimo_v2 admission credits the hot cache: a gap the cache covers is an evict, not a refusal" {
-    const slot_admission = @import("slot_admission.zig");
+    const slot_admission = @import("../slot_admission.zig");
     if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     const MB: u64 = 1024 * 1024;
@@ -1528,7 +1528,7 @@ test "mimo_v2 warm bill credits only the restored global rows, never the ring" {
 }
 
 test "mimo_v2 at 500k, kv8, chunk 2048: the fused sliding arm drops the band sheet but the widest composed width's" {
-    const attn_kernels = @import("attn_kernels.zig");
+    const attn_kernels = @import("../attn_kernels.zig");
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     const cfg = fixtures.mimoV2FlashBillConfig();
@@ -1685,7 +1685,7 @@ test "GLM release defaults advertise the full context at the widest prefill chun
 
 test "GLM prefill chunk never widens past the width its numerics are built for" {
     if (!fixtures.archBuilt("glm5")) return error.SkipZigTest;
-    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     const roomy: u64 = 1 << 40;
     for ([_]bool{ false, true }) |assistant| {
         cfg.dflash.loaded = assistant;
@@ -1695,7 +1695,7 @@ test "GLM prefill chunk never widens past the width its numerics are built for" 
 
 test "GLM admission credits the hot cache, so an eviction lets a long prefill in" {
     if (!fixtures.archBuilt("glm5")) return error.SkipZigTest;
-    const cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    const cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     const gb: u64 = 1 << 30;
     const bill = bills.creditedAdmissionBill(&cfg, 20 * gb, 19 * gb, 3 * gb / 2, 3 * gb / 2, 2048);
     try std.testing.expectEqual(bills.AdmissionVerdict.evict, bills.admissionVerdict(bill));
@@ -2696,8 +2696,8 @@ test "on a Cooler load the coarse rerank head is billed as the pool holds it, ea
     const packed3 = rows * 2560 * 3 / 8;
     const packed2 = rows * 2560 * 2 / 8;
     const side = rows * (2560 / 64) * 2;
-    @import("cooler_side.zig").forTest(&config, true);
-    const pool_class = @import("tensor/pool_class.zig");
+    @import("../cooler_side.zig").forTest(&config, true);
+    const pool_class = @import("../tensor/pool_class.zig");
     const held3 = pool_class.poolBytes(packed3) + 2 * pool_class.poolBytes(side);
     const held2 = pool_class.poolBytes(packed2) + 2 * pool_class.poolBytes(side);
     try testing.expect(held3 > mtp_mod.rerankCoarseBytes(248320, 2560, 3));
@@ -2709,12 +2709,12 @@ test "on a Cooler load the coarse rerank head is billed as the pool holds it, ea
     var bf16_cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
     bf16_cfg.vocab_size = 248320;
     bf16_cfg.hidden_size = 2560;
-    @import("cooler_side.zig").forTest(&bf16_cfg, true);
+    @import("../cooler_side.zig").forTest(&bf16_cfg, true);
     try testing.expectEqual(held3, bills_policy.rerankCoarseBill(affine, &bf16_cfg, true, 3));
     try testing.expectEqual(held2, bills_policy.rerankCoarseBill(affine, &bf16_cfg, true, 2));
     // On MLX it is the bytes MLX allocates.
-    @import("cooler_side.zig").forTest(&config, false);
-    @import("cooler_side.zig").forTest(&bf16_cfg, false);
+    @import("../cooler_side.zig").forTest(&config, false);
+    @import("../cooler_side.zig").forTest(&bf16_cfg, false);
     try testing.expectEqual(mtp_mod.rerankCoarseBytes(248320, 2560, 3), bills_policy.rerankCoarseBill(affine, &config, true, 3));
     try testing.expectEqual(mtp_mod.rerankCoarseBytes(248320, 2560, 3), bills_policy.rerankCoarseBill(trellis, &config, true, 3));
     try testing.expectEqual(mtp_mod.rerankCoarseBytes(248320, 2560, 3), bills_policy.rerankCoarseBill(affine, &bf16_cfg, true, 3));
@@ -2852,9 +2852,9 @@ test "a long cold prompt admitted at the edge runs its first chunk at a width wh
     const bits: u64 = 8;
     inline for (.{ "qwen4", "mimo2", "glm5" }) |arch| if (fixtures.archBuilt(arch)) {
         const json: []const u8 = if (comptime std.mem.eql(u8, arch, "qwen4"))
-            @embedFile("fixtures/model-configs/qwen4_exp.json")
+            @embedFile("../fixtures/model-configs/qwen4_exp.json")
         else if (comptime std.mem.eql(u8, arch, "glm5"))
-            @embedFile("fixtures/glm5_config.json")
+            @embedFile("../fixtures/glm5_config.json")
         else
             arch_config.fixtureConfig("mimo2") orelse return error.SkipZigTest;
         var config = try model_parse.parseConfigFromJson(t.allocator, json);
@@ -3070,7 +3070,7 @@ test "prefill chunk bounds: a named min above the arch's widest width is refused
 test "prefill chunk bounds: a settings save that leaves a min above the arch's widest width is refused by name, as the load would" {
     const t = std.testing;
     var cfg = fixtures.mimoV2BillConfig();
-    const fit = @import("arch/flags.zig").settingsFit(&cfg);
+    const fit = @import("../arch/flags.zig").settingsFit(&cfg);
     var buf: [256]u8 = undefined;
     const min = struct {
         fn edit(v: ?std.json.Value) [1]model_settings.Edit {
@@ -3092,7 +3092,7 @@ test "prefill chunk bounds: a settings save that leaves a min above the arch's w
 }
 
 test "a reload that lowers max_kv_tokens holds the frozen auto context under the cap" {
-    const model_load = @import("model_load.zig");
+    const model_load = @import("../model_load.zig");
     var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
     cfg.pinned_context = 200_000;
     model_load.applyModelSettings(&cfg, .{ .max_kv_tokens = 4096 });
@@ -3352,7 +3352,7 @@ test "R5B-04c: hy4flash ledgerTerms keeps copy_cap when RAM and SSD prefix tiers
     try test_note.needArchs(&.{"hy4flash"});
     const a = testing.allocator;
     const io = testing.io;
-    const hy4_config = @import("hy4flash/hy4_config.zig");
+    const hy4_config = @import("../hy4flash/hy4_config.zig");
 
     var cfg = try model_parse.parseConfigText(io, a, "", hy4_config.release_config);
     defer cfg.deinit(a);

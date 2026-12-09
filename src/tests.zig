@@ -15,14 +15,14 @@ comptime {
 
 test {
     _ = @import("arch_host_stub.zig");
-    _ = @import("bills_live_test.zig");
+    _ = @import("billing/bills_live_test.zig");
     _ = @import("cooler_side.zig");
     _ = @import("cooler_warm.zig");
     _ = @import("engram.zig");
     _ = @import("exl3_flat_layout_test.zig");
     _ = @import("expert_io.zig");
     _ = @import("expert_store.zig");
-    _ = @import("expert_stream.zig");
+    _ = @import("expert_stream_test.zig");
     _ = @import("expert_stream/store.zig");
     _ = @import("expert_stream/slabs.zig");
     _ = @import("expert_stream/txn.zig");
@@ -38,7 +38,7 @@ test {
     _ = @import("model_load/weights.zig");
     _ = @import("model_load/prefix_attach.zig");
     _ = @import("model_load/cooler_lifecycle.zig");
-    _ = @import("model_registry.zig");
+    _ = @import("model_registry_test.zig");
     _ = @import("model_test.zig");
     _ = @import("ngram_store.zig");
     _ = @import("owned_weights.zig");

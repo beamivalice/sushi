@@ -1,6 +1,6 @@
 //! MiMo's bill tests that need MLX: they run in the MLX tier; the rest of mimo_bill.zig runs in test-host.
 const std = @import("std");
-const bills_policy = @import("../bills_policy.zig");
+const bills_policy = @import("../billing/policy.zig");
 const mlx = @import("../mlx.zig");
 
 /// MLX memory above where it started that one sliding layer's kv8 ring holds across one-row appends after its first
@@ -43,7 +43,7 @@ fn ringAppendHeld(seed: bool) !u64 {
 
 test "a kv8 sliding ring's appends on MLX stay inside the slot bill when MLX's pool holds buffers two pages past its scale rows" {
     try mlx.requireGpu();
-    const cfg = @import("../bills_fixtures_test.zig").mimoV2FlashBillConfig();
+    const cfg = @import("../billing/fixtures_test.zig").mimoV2FlashBillConfig();
     // Each append copies the ring's scale and bias rows off the page grid (640 rows of 48 B and 32 B); the slot bill
     // holds every sliding layer's copy.
     const copied = try ringAppendHeld(true) -| try ringAppendHeld(false);
@@ -66,7 +66,7 @@ test "mimo fp8Scratch guards tail-merge cap cliffs, o_proj width, and non-NAX fa
         fp8_block.reference_route = saved_ref;
     }
 
-    var cfg = @import("../bills_fixtures_test.zig").mimoV2FlashBillConfig();
+    var cfg = @import("../billing/fixtures_test.zig").mimoV2FlashBillConfig();
     cfg.expert_layout = .mxfp4_individual;
     cfg.intermediate_size = 12288;
     fp8_block.reference_route = false;
@@ -128,7 +128,7 @@ test "mimo Wave-3 producer fusion tightens wired fp8Scratch to unfused o_proj wi
     fp8_int8_nax.block_max_m = std.math.maxInt(usize);
     fp8_block.reference_route = false;
 
-    var fp8_cfg = @import("../bills_fixtures_test.zig").mimoV2FlashBillConfig();
+    var fp8_cfg = @import("../billing/fixtures_test.zig").mimoV2FlashBillConfig();
     fp8_cfg.expert_layout = .mxfp4_individual;
     fp8_cfg.intermediate_size = 12288;
 

@@ -995,7 +995,7 @@ test "prefill plan: the chunk loop returns MLX's pool after each chunk and the e
 
 test "a given min above the model's default max raises the width the forward runs, past MiMo's qk-192 default cap" {
     const t = testing;
-    var cfg = @import("bills_fixtures_test.zig").mimoV2BillConfig();
+    var cfg = @import("billing/fixtures_test.zig").mimoV2BillConfig();
     cfg.pinned_prefill_chunk = 0;
     const saved = settings_resolve.launch;
     defer settings_resolve.launch = saved;

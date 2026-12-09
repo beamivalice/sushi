@@ -59,13 +59,13 @@ const loop_download = @import("loop_download.zig");
 const metrics_history = @import("metrics_history.zig");
 const gpu_clock_live = @import("gpu_clock_live.zig");
 const settings_api = @import("settings_api.zig");
-const bills = @import("bills.zig");
-const bills_policy = @import("bills_policy.zig");
-const bills_ledger = @import("bills_ledger.zig");
-const bills_mlx = @import("bills_mlx.zig");
-const bills_machine = @import("bills_machine.zig");
-const bills_refusal = @import("bills_refusal.zig");
-const streaming_budget = @import("streaming_budget.zig");
+const bills = @import("billing/root.zig");
+const bills_policy = @import("billing/policy.zig");
+const bills_ledger = @import("billing/ledger_plan.zig");
+const bills_mlx = @import("billing/legacy_mlx.zig");
+const bills_machine = @import("billing/machine.zig");
+const bills_refusal = @import("billing/refusal.zig");
+const streaming_budget = @import("billing/budget.zig");
 const gpu_mem = @import("gpu_mem.zig");
 
 /// Number of live per-connection threads. Incremented before each spawn,

@@ -5,7 +5,7 @@ const model_weights = @import("../model_weights.zig");
 const load_cooler = @import("../model_load/cooler_lifecycle.zig");
 const load_streaming = @import("../model_load/streaming.zig");
 const load_weights = @import("../model_load/weights.zig");
-const streaming_budget = @import("../streaming_budget.zig");
+const streaming_budget = @import("../billing/budget.zig");
 const report = @import("../ubench_report.zig");
 const core = @import("../tensor/core.zig");
 const log = @import("../log.zig");
@@ -488,7 +488,7 @@ fn withLoadedModel(run: *report.Run, comptime body: fn (*report.Run, *Trunk, *ds
     const job = load_cooler.JobTurn.begin(null, &cfg);
     defer job.end();
     const tier = streaming_budget.ramDefaultTierFor(&cfg) orelse return error.Dsv41RowsStreamed;
-    var settle: @import("../bills_machine.zig").SettleBudget = .{};
+    var settle: @import("../billing/machine.zig").SettleBudget = .{};
     const budget = load_streaming.ramDefaultFor(io, a, &cfg, dir, tier, false, 0, &settle);
     if (!budget.resident) return error.Dsv41RowsStreamed;
     const plan = try load_streaming.planExpertStreaming(io, a, &cfg, dir, budget.bytes, false);

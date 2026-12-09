@@ -1,14 +1,14 @@
 //! DeepSeek-V4.1's bill at its release geometry: the request bill, the prefill ladder, the advertised context and the
 //! decoder pools a prefill may lend. MLX-free, so the host tier runs it.
 const std = @import("std");
-const bills = @import("../bills.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_ledger = @import("../bills_ledger.zig");
-const bills_mlx = @import("../bills_mlx.zig");
+const bills = @import("../billing/root.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_ledger = @import("../billing/ledger_plan.zig");
+const bills_mlx = @import("../billing/legacy_mlx.zig");
 const bills_server_state = @import("../server_state.zig");
-const bills_machine = @import("../bills_machine.zig");
-const bills_refusal = @import("../bills_refusal.zig");
-const streaming_budget = @import("../streaming_budget.zig");
+const bills_machine = @import("../billing/machine.zig");
+const bills_refusal = @import("../billing/refusal.zig");
+const streaming_budget = @import("../billing/budget.zig");
 const dsv41_bill = @import("dsv41_bill.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_wide_bytes = @import("dsv41_wide_bytes.zig");
@@ -1313,7 +1313,7 @@ test "DeepSeek loop bill: extra_layers == 0 and resident == 0 are zero and leave
 test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --max-concurrent > 1, preserves room in chooseLedgerPrefillChunk, and matches cold-load gate" {
     const t = std.testing;
     const settings_resolve = @import("../settings_resolve.zig");
-    const static_bill = @import("../static_bill.zig");
+    const static_bill = @import("../billing/static_bill.zig");
     const GiB: u64 = 1 << 30;
 
     var cfg = model_mod.ModelConfig{
@@ -1358,18 +1358,18 @@ test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --ma
     const saved_conc = bills_server_state.max_concurrent_flag;
     const saved_min_chunk = settings_resolve.launch.prefill_chunk_min;
     const saved_max_chunk = settings_resolve.launch.prefill_chunk_max;
-    const saved_margin = bills_machine.bill_margin_override;
+    const saved_margin = bills_machine.bill_margin_override.*;
     defer {
         bills_server_state.server_config.max_context_size = saved_ctx;
         bills_server_state.max_concurrent_flag = saved_conc;
         settings_resolve.launch.prefill_chunk_min = saved_min_chunk;
         settings_resolve.launch.prefill_chunk_max = saved_max_chunk;
-        bills_machine.bill_margin_override = saved_margin;
+        bills_machine.bill_margin_override.* = saved_margin;
     }
     bills_server_state.server_config.max_context_size = 1_000_000;
     settings_resolve.launch.prefill_chunk_min = null;
     settings_resolve.launch.prefill_chunk_max = null;
-    bills_machine.bill_margin_override = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
+    bills_machine.bill_margin_override.* = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
 
     // 1. At every tested budget (99, 102, 105 GiB), --max-concurrent 3 trades expert slots down so all 3 1M-token
     //    requests + analytical arena floor + margin fit inside B (zero shortfall, matching sealFloorBytes).
@@ -1546,14 +1546,14 @@ test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and
 
     const saved_ctx = bills_server_state.server_config.max_context_size;
     const saved_conc = bills_server_state.max_concurrent_flag;
-    const saved_ceil = bills_machine.static_ceiling_override;
-    const saved_wired = bills_machine.wired_limit_mb_override;
+    const saved_ceil = bills_machine.static_ceiling_override.*;
+    const saved_wired = bills_machine.wired_limit_mb_override.*;
     const saved_total = status.total_mem_override;
     defer {
         bills_server_state.server_config.max_context_size = saved_ctx;
         bills_server_state.max_concurrent_flag = saved_conc;
-        bills_machine.static_ceiling_override = saved_ceil;
-        bills_machine.wired_limit_mb_override = saved_wired;
+        bills_machine.static_ceiling_override.* = saved_ceil;
+        bills_machine.wired_limit_mb_override.* = saved_wired;
         status.total_mem_override = saved_total;
     }
 
@@ -1696,8 +1696,8 @@ test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and
     // 3. Direct model_load_streaming.ramDefaultFromGeometry wiring matches ramDefaultBudgetForPlan on host limits.
     bills_server_state.server_config.max_context_size = 0;
     bills_server_state.max_concurrent_flag = 16;
-    bills_machine.static_ceiling_override = 36 * GiB;
-    bills_machine.wired_limit_mb_override = 0;
+    bills_machine.static_ceiling_override.* = 36 * GiB;
+    bills_machine.wired_limit_mb_override.* = 0;
     status.total_mem_override = 48 * GiB;
     const d48_wire = model_load_streaming.ramDefaultFromGeometry(std.testing.io, &cfg, &geom, .gb48, true, 0, null);
     const expected48 = streaming_budget.ramDefaultBudgetForPlan(.gb48, resident_need, resBeside(&cfg, res_plan), bills_machine.defaultBudgetLimitsFor(true), plan_src, preflight);
@@ -1705,8 +1705,8 @@ test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and
     try t.expectEqual(expected48.resident, d48_wire.resident);
 
     bills_server_state.server_config.max_context_size = 32_768;
-    bills_machine.static_ceiling_override = 125_000 << 20;
-    bills_machine.wired_limit_mb_override = 125_000;
+    bills_machine.static_ceiling_override.* = 125_000 << 20;
+    bills_machine.wired_limit_mb_override.* = 125_000;
     status.total_mem_override = 128 * GiB;
     const d128_wire = model_load_streaming.ramDefaultFromGeometry(std.testing.io, &cfg, &geom, .gb128, true, 0, null);
     const expected128 = streaming_budget.ramDefaultBudgetForPlan(.gb128, resident_need, resBeside(&cfg, res_plan), bills_machine.defaultBudgetLimitsFor(true), plan_src, preflight);
@@ -1717,7 +1717,7 @@ test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and
 test "DeepSeek static bill: explicit --ctx-size 1048576 harmonizes with --memory-budget-gb, --max-concurrent 3, planReach, and envelope keys" {
     const t = std.testing;
     const settings_resolve = @import("../settings_resolve.zig");
-    const static_bill = @import("../static_bill.zig");
+    const static_bill = @import("../billing/static_bill.zig");
     const GiB: u64 = 1 << 30;
 
     var cfg = model_mod.ModelConfig{
@@ -1761,17 +1761,17 @@ test "DeepSeek static bill: explicit --ctx-size 1048576 harmonizes with --memory
     const saved_conc = bills_server_state.max_concurrent_flag;
     const saved_min_chunk = settings_resolve.launch.prefill_chunk_min;
     const saved_max_chunk = settings_resolve.launch.prefill_chunk_max;
-    const saved_margin = bills_machine.bill_margin_override;
+    const saved_margin = bills_machine.bill_margin_override.*;
     defer {
         bills_server_state.server_config.max_context_size = saved_ctx;
         bills_server_state.max_concurrent_flag = saved_conc;
         settings_resolve.launch.prefill_chunk_min = saved_min_chunk;
         settings_resolve.launch.prefill_chunk_max = saved_max_chunk;
-        bills_machine.bill_margin_override = saved_margin;
+        bills_machine.bill_margin_override.* = saved_margin;
     }
     settings_resolve.launch.prefill_chunk_min = null;
     settings_resolve.launch.prefill_chunk_max = null;
-    bills_machine.bill_margin_override = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
+    bills_machine.bill_margin_override.* = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
 
     // 1. Omitted --ctx-size plans to serve_defaults.context (1,000,000); explicit --ctx-size 1,048,576 plans to 1,048,576.
     bills_server_state.server_config.max_context_size = 0;
@@ -1862,7 +1862,7 @@ test "DeepSeek ablation reserves eager storage beside a mounted plain arena" {
     try std.testing.expect(workspace(&config, 4096, 64) >= dsv41_bill.forwardCapOnWith(c, true, 2048, 4096, true));
     try std.testing.expect(workspace(&config, 1, 16384) >= dsv41_bill.forwardCapOnWith(c, true, dsv41_config.verify_rows, 16385 + dsv41_config.verify_rows, true));
     config.max_concurrent = 4;
-    var l: @import("../ledger.zig").Ledger = .{};
+    var l: @import("../billing/ledger.zig").Ledger = .{};
     config.static_ledger = &l;
     l.served_context.store(262144, .release);
     const peer_end = 262144 + dsv41_config.verify_rows;

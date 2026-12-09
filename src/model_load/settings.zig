@@ -16,12 +16,12 @@ const expert_plan = @import("../expert_plan.zig");
 const spec_types = @import("../spec_types.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const prefill_plan = @import("../prefill_plan.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_ledger = @import("../bills_ledger.zig");
-const bills_mlx = @import("../bills_mlx.zig");
-const bills_machine = @import("../bills_machine.zig");
-const bills_refusal = @import("../bills_refusal.zig");
-const streaming_budget_mod = @import("../streaming_budget.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_ledger = @import("../billing/ledger_plan.zig");
+const bills_mlx = @import("../billing/legacy_mlx.zig");
+const bills_machine = @import("../billing/machine.zig");
+const bills_refusal = @import("../billing/refusal.zig");
+const streaming_budget_mod = @import("../billing/budget.zig");
 const services_mod = @import("../scheduler/services.zig");
 const load_clock = @import("../load_clock.zig");
 const loop_spec = @import("../loop_spec.zig");
@@ -670,7 +670,7 @@ test "an explicit --ctx-size above the window is refused by name, under the yarn
 test "a prefill chunk min the arch cannot run is a refusal the next load retries when the file names it, fixed when the flag does" {
     const saved = settings_resolve.launch;
     defer settings_resolve.launch = saved;
-    var cfg = @import("../bills_fixtures_test.zig").mimoV2BillConfig();
+    var cfg = @import("../billing/fixtures_test.zig").mimoV2BillConfig();
     var buf: [512]u8 = undefined;
     settings_resolve.launch = .{};
     cfg.overrides.prefill_chunk_min = 8192;

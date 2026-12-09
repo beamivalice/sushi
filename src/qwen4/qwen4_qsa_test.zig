@@ -93,9 +93,9 @@ const test_request_end: usize = 1 << 20;
 test "a short Flash-Next request's QSA pooled bank holds no more tokens' blocks than its bill's history rows" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    const bills_policy = @import("../bills_policy.zig");
-    const bills_mlx = @import("../bills_mlx.zig");
-    const cfg = @import("../bills_fixtures_test.zig").qwen4ExpOomConfig();
+    const bills_policy = @import("../billing/policy.zig");
+    const bills_mlx = @import("../billing/legacy_mlx.zig");
+    const cfg = @import("../billing/fixtures_test.zig").qwen4ExpOomConfig();
     const ctx = bills_mlx.getEffectiveContextLength(&cfg);
     // A cold 300-token prompt in one chunk (no reservation), one reply token: 75 blocks of 128-wide BF16 keys, grown as
     // the engine bounds the request (`reserveQsaHistoryWithHead`).

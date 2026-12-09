@@ -7,8 +7,8 @@
 //! are supplied by `src/scheduler.zig` via `Deps`.
 const std = @import("std");
 const builtin = @import("builtin");
-const bills_policy = @import("../bills_policy.zig");
-const bills_refusal = @import("../bills_refusal.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_refusal = @import("../billing/refusal.zig");
 const control_plane = @import("control_plane.zig");
 const cooler_side = @import("../cooler_side.zig");
 const dflash_mod = @import("../dflash.zig");
@@ -21,7 +21,7 @@ const model_settings = @import("../model_settings.zig");
 const model_weights = @import("../model_weights.zig");
 const prefix_cache_admin = @import("../prefix_cache_admin.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
-const streaming_budget = @import("../streaming_budget.zig");
+const streaming_budget = @import("../billing/budget.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const trunk = @import("../trunk.zig");
 
