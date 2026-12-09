@@ -302,6 +302,7 @@ const WindowRecord = struct {
     token_offset: u64,
     chosen: u32,
     nll_bits: u64,
+    entropy_bits: ?u64 = null,
     logits_dtype: []const u8,
     ids_sha256: []const u8,
     logits_sha256: []const u8,
@@ -518,6 +519,19 @@ const Ledger = struct {
         out: *kld.Out,
     };
 
+    /// Restores a committed window's exact Shannon entropy: directly from `entropy_bits` when
+    /// recorded, or from its verified `logits.f32` when resuming a pre-`entropy_bits` staging log.
+    fn restoredEntropy(a: std.mem.Allocator, io: std.Io, staging: []const u8, r: WindowRecord, row: []f32) !f64 {
+        if (r.entropy_bits) |bits| return @bitCast(bits);
+        const path = try std.fmt.allocPrint(a, "{s}/{s}/logits.f32", .{ staging, r.dir });
+        defer a.free(path);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch return error.GlmLayerMajorWindowChanged;
+        defer a.free(bytes);
+        if (bytes.len != row.len * @sizeOf(f32) or r.chosen >= row.len) return error.GlmLayerMajorWindowChanged;
+        @memcpy(std.mem.sliceAsBytes(row), bytes);
+        return fixture_mod.rowNllAndEntropy(row, r.chosen).entropy;
+    }
+
     /// Runs every uncommitted window, a batch at a time, and leaves `records` with every window's fixture record.
     fn capture(self: *Ledger, b: Batch, records: *std.ArrayList(fixture_mod.PromptRecord), logits_dtype: *?mlx.mlx_dtype) !void {
         const a = self.a;
@@ -526,10 +540,13 @@ const Ledger = struct {
             if (logits_dtype.*) |prior| if (prior != dtype) return error.NativeGlmTeacherLogitsDtypeChanged;
             logits_dtype.* = dtype;
             const nll: f64 = @bitCast(r.nll_bits);
+            const ent = try restoredEntropy(a, b.io, self.staging, r, b.row);
             const id = try a.dupe(u8, r.id);
             errdefer a.free(id);
+            const dir = try a.dupe(u8, r.dir);
+            errdefer a.free(dir);
             try records.ensureUnusedCapacity(a, 1);
-            records.appendAssumeCapacity(.{ .id = id, .dir = try a.dupe(u8, r.dir), .prompt_tokens = r.tokens, .generated_tokens = 1, .strict_nll_mean = nll, .strict_perplexity = @exp(nll) });
+            records.appendAssumeCapacity(.{ .id = id, .dir = dir, .prompt_tokens = r.tokens, .generated_tokens = 1, .strict_nll_mean = nll, .strict_perplexity = @exp(nll), .entropy_mean = ent });
         }
         if (b.hidden) |w| try w.truncateTo(self.committed_tokens);
         if (b.imatrix) |c| try self.restoreImatrix(b.io, c, covered(b, self.records.len));
@@ -577,6 +594,7 @@ const Ledger = struct {
                     .token_offset = offset,
                     .chosen = res.chosen,
                     .nll_bits = @bitCast(record.strict_nll_mean),
+                    .entropy_bits = @bitCast(record.entropy_mean),
                     .logits_dtype = @tagName(res.dtype),
                     .ids_sha256 = &ids_sha,
                     .logits_sha256 = &res.logits_sha256,
@@ -1519,4 +1537,53 @@ test "kld: GLM full-stream hidden capture retains chunked boundaries and native 
     const tokens = try tmp.dir.readFileAlloc(io, "hidden/tokens.bin", arena, .limited(1 << 20));
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&ids), tokens);
     try testing.expect(glm5_state.ownRequestOf(&loaded.xfm).?.boundaries == null);
+}
+
+test "GLM layer-major CPU resume restores exact entropy_mean from entropy_bits and legacy logits.f32" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const logits = [_]f32{ -1.25, 0.5, 2.75, 0.125, -0.75, 1.5, 0.0, 2.0 };
+    const chosen: u32 = 2;
+    var writer = try fixture_mod.PromptWriter.begin(a, io, root, 0, "w00000");
+    defer writer.deinit();
+    try writer.appendRow(&logits, chosen);
+    const written = try writer.finish("t", "t", &.{ 1, 2, 3 }, &.{chosen});
+    defer written.deinit(a);
+    try testing.expect(written.entropy_mean > 0);
+
+    var scratch: [logits.len]f32 = undefined;
+    const with_bits = WindowRecord{
+        .window = 0,
+        .id = written.id,
+        .dir = written.dir,
+        .tokens = 3,
+        .token_offset = 0,
+        .chosen = chosen,
+        .nll_bits = @bitCast(written.strict_nll_mean),
+        .entropy_bits = @bitCast(written.entropy_mean),
+        .logits_dtype = "float32",
+        .ids_sha256 = "",
+        .logits_sha256 = "",
+        .hidden_sha256 = "",
+    };
+    const legacy = WindowRecord{
+        .window = 0,
+        .id = written.id,
+        .dir = written.dir,
+        .tokens = 3,
+        .token_offset = 0,
+        .chosen = chosen,
+        .nll_bits = @bitCast(written.strict_nll_mean),
+        .logits_dtype = "float32",
+        .ids_sha256 = "",
+        .logits_sha256 = "",
+        .hidden_sha256 = "",
+    };
+    try testing.expectEqual(@as(u64, @bitCast(written.entropy_mean)), @as(u64, @bitCast(try Ledger.restoredEntropy(a, io, root, with_bits, &scratch))));
+    try testing.expectEqual(@as(u64, @bitCast(written.entropy_mean)), @as(u64, @bitCast(try Ledger.restoredEntropy(a, io, root, legacy, &scratch))));
 }

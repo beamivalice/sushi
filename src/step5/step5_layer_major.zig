@@ -1021,22 +1021,41 @@ const Run = struct {
         }
     }
 
+    /// Recomputes a committed window's exact Shannon entropy from its verified `logits.f32` on resume.
+    fn committedWindowEntropy(a: std.mem.Allocator, io: std.Io, staging: []const u8, dir: []const u8, row: []f32, chosen: u32) !f64 {
+        const path = try std.fmt.allocPrint(a, "{s}/{s}/logits.f32", .{ staging, dir });
+        defer a.free(path);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch return error.CalibWindowChanged;
+        defer a.free(bytes);
+        if (bytes.len != row.len * @sizeOf(f32) or chosen >= row.len) return error.CalibWindowChanged;
+        @memcpy(std.mem.sliceAsBytes(row), bytes);
+        return fixture_mod.rowNllAndEntropy(row, chosen).entropy;
+    }
+
+    fn restoredPromptRecord(a: std.mem.Allocator, io: std.Io, staging: []const u8, r: calib.WindowRecord, row: []f32) !fixture_mod.PromptRecord {
+        const nll: f64 = @bitCast(r.nll_bits);
+        const ent = try committedWindowEntropy(a, io, staging, r.dir, row, r.chosen);
+        const id = try a.dupe(u8, r.id);
+        errdefer a.free(id);
+        const dir = try a.dupe(u8, r.dir);
+        errdefer a.free(dir);
+        return .{
+            .id = id,
+            .dir = dir,
+            .prompt_tokens = r.tokens,
+            .generated_tokens = 1,
+            .strict_nll_mean = nll,
+            .strict_perplexity = @exp(nll),
+            .entropy_mean = ent,
+        };
+    }
+
     fn capturePrompts(self: *Run, batch: u32, records: *std.ArrayList(fixture_mod.PromptRecord)) !void {
         const a = self.a;
         const c = &self.m.config;
         for (self.ledger.records) |r| {
-            const nll: f64 = @bitCast(r.nll_bits);
-            const id = try a.dupe(u8, r.id);
-            errdefer a.free(id);
             try records.ensureUnusedCapacity(a, 1);
-            records.appendAssumeCapacity(.{
-                .id = id,
-                .dir = try a.dupe(u8, r.dir),
-                .prompt_tokens = r.tokens,
-                .generated_tokens = 1,
-                .strict_nll_mean = nll,
-                .strict_perplexity = @exp(nll),
-            });
+            records.appendAssumeCapacity(try restoredPromptRecord(a, self.io, self.ledger.staging, r, self.row));
         }
         try self.capture.truncate(self.ledger.committed_tokens);
         try self.ledger.truncateTokens();
@@ -1748,6 +1767,17 @@ test "step5 layer-major capture parity: exact logits, bf16_split union pin, resu
             const y = try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/lm-4-3/{s}", .{ root, leaf }), arena, .limited(1 << 26));
             try testing.expectEqualSlices(u8, y, x);
         }
+        var whole_base = try fixture_mod.readBaseline(a, io, try std.fmt.allocPrint(arena, "{s}/lm-4-3", .{root}));
+        defer whole_base.deinit();
+        var resumed_base = try fixture_mod.readBaseline(a, io, resumed);
+        defer resumed_base.deinit();
+        try testing.expectEqual(whole_base.prompts.len, resumed_base.prompts.len);
+        for (whole_base.prompts, resumed_base.prompts) |wp, rp| {
+            try testing.expectEqualStrings(wp.id, rp.id);
+            try testing.expectEqual(wp.strict_nll_mean, rp.strict_nll_mean);
+            try testing.expectEqual(wp.strict_perplexity, rp.strict_perplexity);
+            try testing.expectEqual(wp.entropy_mean, rp.entropy_mean);
+        }
     }
 
     // Head-rows & lean modes: exact match to window-major HeadSink, lean keeps only 3 files in calib/, cross-mode resume refused.
@@ -2101,4 +2131,42 @@ test "step5 layer-major: packExactBf16FromF32Le SIMD matches scalar across lengt
             try testing.expectError(error.Step5CaptureInputNotBf16, Capture.packExactBf16FromF32Le(raw, got));
         }
     }
+}
+
+test "step5 layer-major: restoredPromptRecord recovers exact entropy_mean from committed logits.f32" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const logits = [_]f32{ -0.25, 2.5, 1.25, -1.0, 0.75, 0.0, 1.75, -0.5 };
+    const chosen: u32 = 1;
+    var writer = try fixture_mod.PromptWriter.begin(a, io, root, 0, "w0");
+    defer writer.deinit();
+    try writer.appendRow(&logits, chosen);
+    const written = try writer.finish("t", "t", &.{ 1, 2, 3, 4 }, &.{chosen});
+    defer written.deinit(a);
+    try testing.expect(written.entropy_mean > 0);
+
+    var scratch: [logits.len]f32 = undefined;
+    const restored = try Run.restoredPromptRecord(a, io, root, .{
+        .window = 0,
+        .id = written.id,
+        .dir = written.dir,
+        .tokens = 4,
+        .token_offset = 0,
+        .chosen = chosen,
+        .nll_bits = @bitCast(written.strict_nll_mean),
+        .logits_dtype = "float32",
+        .ids_sha256 = "",
+        .logits_sha256 = "",
+    }, &scratch);
+    defer restored.deinit(a);
+    try testing.expectEqualStrings(written.id, restored.id);
+    try testing.expectEqualStrings(written.dir, restored.dir);
+    try testing.expectEqual(@as(u64, @bitCast(written.strict_nll_mean)), @as(u64, @bitCast(restored.strict_nll_mean)));
+    try testing.expectEqual(@as(u64, @bitCast(written.strict_perplexity)), @as(u64, @bitCast(restored.strict_perplexity)));
+    try testing.expectEqual(@as(u64, @bitCast(written.entropy_mean)), @as(u64, @bitCast(restored.entropy_mean)));
 }
