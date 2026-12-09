@@ -195,7 +195,7 @@ pub fn mtpLookupCostsFor(src: MtpCostSource, width: u32) mtp_lookup.Costs {
     for (&c.lookup, 0..) |*x, ki| {
         const k: u32 = @intCast(ki);
         const measured: ?f32 = if (src.fromTable()) src.table.?.lookupMs(k, src.bucket) else null;
-        x.* = if (measured) |ms| ms * src.scale else src.roundCost(k, false) - @as(f32, @floatFromInt(k)) * src.costs.draft;
+        x.* = if (measured) |ms| ms * src.scale else @max(@as(f32, 1.0), src.roundCost(k, false) - @as(f32, @floatFromInt(k)) * src.costs.draft);
     }
     return c;
 }
@@ -423,14 +423,11 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
             errdefer glue_step.abort();
             if (chain.q_probs) |slots| {
                 const prop = try sampler.logitsStepProposal(step_out.logits, mtpSamplingDraw(self, draft_sampling), s);
-                slots[i] = prop.q;
-                chain.n_qp = i + 1;
-                chain.draft_arrs[i] = prop.id;
-                try glue_step.keep(&slots[i]);
+                try recordChainProposal(chain, slots, i, prop.id, prop.q, glue_step);
             } else {
                 chain.draft_arrs[i] = try sampler.sampleTokenLazy(step_out.logits, mtpDraftDraw(self, draft_sampling, i), s);
+                chain.n_drafted = i + 1;
             }
-            chain.n_drafted = i + 1;
             if (chain.conf_arrs != null and i < chain.plan.m_lo) {
                 chain.conf_arrs.?[i] = try draftConfidenceGraph(step_out.logits, chain.draft_arrs[i], s);
                 chain.n_conf = i + 1;
@@ -770,14 +767,11 @@ pub fn mtpChainBuildBatchedActive(gens: []const *Generator, chains: []MtpPreDraf
                 const draft_sampling = mtp_policy.mtpDraftSampling(g);
                 if (c.q_probs) |slots| {
                     const prop = try sampler.logitsStepProposal(outs[k].logits, mtpSamplingDraw(g, draft_sampling), xfm.s);
-                    slots[i] = prop.q;
-                    c.n_qp = i + 1;
-                    c.draft_arrs[i] = prop.id;
-                    try glue.keep(&slots[i]);
+                    try recordChainProposal(c, slots, i, prop.id, prop.q, glue);
                 } else {
                     c.draft_arrs[i] = try sampler.sampleTokenLazy(outs[k].logits, mtpDraftDraw(g, draft_sampling, i), xfm.s);
+                    c.n_drafted = i + 1;
                 }
-                c.n_drafted = i + 1;
                 if (c.conf_arrs != null and i < c.plan.m_lo) {
                     c.conf_arrs.?[i] = try draftConfidenceGraph(outs[k].logits, c.draft_arrs[i], xfm.s);
                     c.n_conf = i + 1;
@@ -1090,6 +1084,7 @@ pub fn mtpSerialCaptureTick(self: *Generator, allocator: std.mem.Allocator) !?Dr
         break :blk v;
     };
     self.next_token_id = @intCast(val);
+    self.trunk_stands_at = self.ctx.moe_seq_offset.*;
 
     self.mtp_serial_exit = .none;
     self.mtp_serial_clock.stop();
@@ -3524,4 +3519,189 @@ test "MtpRoundState.releaseFinishedArrays frees all GPU handles idempotently bef
 
     // Calling releaseFinishedArrays a second time before deinit must be a safe no-op.
     st.releaseFinishedArrays();
+}
+
+test "mtpLookupCostsFor floors unmeasured lookup cost at 1.0 under clock drift" {
+    const costs = spec_types.MtpEvCosts{ .draft = 0.15, .per_pos_lo = 0.05, .per_pos_hi = 0.05, .flat_max = 1, .sync = 0.02 };
+    var tbl = round_cost.Table{};
+    // Slow baseline at width 1 (e.g. thermally throttled), then faster measurement at width 8 (clock recovery).
+    for (0..round_cost.MIN_SAMPLES + 1) |_| {
+        _ = tbl.observe(1, 1000, 100.0, 1.5, true, false);
+        _ = tbl.observe(8, 1000, 50.0, 4.0, true, false);
+    }
+    const src = mtp_policy.MtpCostSource.init(costs, 1000, &tbl);
+    try testing.expect(src.fromTable());
+    const c = mtpLookupCostsFor(src, 1);
+    for (c.lookup) |v| {
+        try testing.expect(std.math.isFinite(v));
+        try testing.expect(v >= 1.0);
+    }
+}
+
+test "mtpSerialCaptureTick updates trunk_stands_at so endPointStands holds on EOS" {
+    try @import("test_note.zig").needArchs(&.{"qwen4"});
+    const a = testing.allocator;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const model_weights = @import("model_weights.zig");
+    const model_mod = @import("model.zig");
+
+    var weights = model_weights.Weights.init(a);
+    defer weights.deinit();
+    const put = struct {
+        fn arr(w: *model_weights.Weights, name: []const u8, data: []const f32, shape: []const c_int, st: mlx.mlx_stream) !void {
+            const raw = mlx.mlx_array_new_data(data.ptr, shape.ptr, @intCast(shape.len), .float32);
+            defer _ = mlx.mlx_array_free(raw);
+            var bf = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(bf);
+            try mlx.check(mlx.mlx_astype(&bf, raw, .bfloat16, st));
+            try mlx.check(mlx.mlx_array_eval(bf));
+            const key = try w.allocator.dupe(u8, name);
+            errdefer w.allocator.free(key);
+            try w.map.put(key, bf);
+        }
+    }.arr;
+    // Vocab 4, hidden 4, hc 1: row 2 (EOS) has largest dot product with all-ones hidden -> argmax == 2.
+    const emb_vals: [16]f32 = @splat(1.0);
+    const norm_vals: [4]f32 = @splat(1.0);
+    const mix_vals: [16]f32 = @splat(1.0);
+    const head_vals = [_]f32{
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+        5.0, 5.0, 5.0, 5.0,
+        0.0, 0.0, 0.0, 0.0,
+    };
+    try put(&weights, "model.embed_tokens.weight", &emb_vals, &.{ 4, 4 }, cpu);
+    try put(&weights, "model.norm.weight", &norm_vals, &.{4}, cpu);
+    try put(&weights, "model.lm_head.weight", &head_vals, &.{ 4, 4 }, cpu);
+    try put(&weights, "model.hyper_connection_mixer.hc_norm.weight", &norm_vals, &.{4}, cpu);
+    try put(&weights, "model.hyper_connection_mixer.input_mix_weight_down.weight", &mix_vals, &.{ 4, 4 }, cpu);
+    try put(&weights, "model.hyper_connection_mixer.input_mix_weight_up.weight", &mix_vals, &.{ 4, 4 }, cpu);
+
+    const cfg: model_mod.ModelConfig = .{
+        .model_type = "qwen4_moe",
+        .weight_prefix = "model",
+        .num_hidden_layers = 0,
+        .hidden_size = 4,
+        .vocab_size = 4,
+        .quant_bits = 0,
+        .has_final_norm = true,
+        .hc_count = 1,
+        .ple_layer_idx = -1,
+        .indexer_budget = 0,
+        .indexer_compress_ratio = 1,
+    };
+    var xfm = try Trunk.init(testing.io, a, cfg, &weights);
+    defer xfm.deinit();
+
+    var kv = try trunk.KVCache.init(a, 0);
+    defer kv.deinit();
+    var off: usize = 5;
+    const eos = [_]u32{2};
+
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = .{
+        .cache = &kv,
+        .moe_seq_offset = &off,
+        .ssm_entries = &.{},
+        .vision_embeddings = null,
+        .capture_hidden = null,
+        .arch_ctx = .{},
+    };
+    gen.sampling = .{ .temperature = 0 };
+    gen.eos_token_ids = &eos;
+    gen.prompt_ids_owned = &.{};
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(a);
+    gen.next_token_id = 1;
+    gen.pending = null;
+    gen.done = false;
+    gen.finish_reason = "length";
+    gen.stop_token = null;
+    gen.step = 0;
+    gen.last_cache_clear_step = 0;
+    gen.consecutive_pad = 0;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.completion_tokens = 0;
+    gen.max_tokens = 16;
+    gen.has_last_hidden = false;
+    gen.last_hidden = .{ .ctx = null };
+    defer if (gen.has_last_hidden) {
+        _ = mlx.mlx_array_free(gen.last_hidden);
+    };
+    gen.end_point_armed = true;
+    gen.trunk_stands_at = 4; // stale prior position before serial capture tick
+    gen.mtp_serial_exit = .capture;
+    gen.mtp_serial_clock = .{};
+    gen.mtp_serial_warm = 0;
+    gen.mtp_regime_clock = .{};
+    gen.thought_point = null;
+
+    const res = (try mtpSerialCaptureTick(&gen, a)) orelse return error.TestUnexpectedNull;
+    defer a.free(res.tokens);
+    try testing.expectEqual(@as(u32, 1), res.tokens[0]);
+    try testing.expectEqual(@as(u32, 2), gen.next_token_id);
+    // Trunk advanced off from 5 -> 6 and sampled EOS (2) without forwarding it, so trunk_stands_at must be 6.
+    try testing.expectEqual(off, gen.trunk_stands_at.?);
+    try testing.expect(mtp_plan.endPointStands(gen.trunk_stands_at, off, off));
+}
+
+fn recordChainProposal(
+    chain: *MtpPreDraft,
+    slots: []mlx.mlx_array,
+    i: u32,
+    prop_id: mlx.mlx_array,
+    prop_q: mlx.mlx_array,
+    glue: anytype,
+) !void {
+    chain.draft_arrs[i] = prop_id;
+    chain.n_drafted = i + 1;
+    slots[i] = prop_q;
+    chain.n_qp = i + 1;
+    try glue.keep(&slots[i]);
+}
+
+test "recordChainProposal tracks draft_arrs[i] before glue.keep error so deinit frees both prop.id and prop.q" {
+    const a = testing.allocator;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    const FailingGlue = struct {
+        fn keep(_: @This(), _: *mlx.mlx_array) !void {
+            return error.OutOfMemory;
+        }
+    };
+
+    const drafts = try a.alloc(u32, 2);
+    const q_probs = try a.alloc(mlx.mlx_array, 2);
+    var chain: MtpPreDraft = .{
+        .plan = .{ .m_lo = 2, .m_hi = 2, .tau_ln = 0 },
+        .off0 = 0,
+        .t1 = 1,
+        .t1_arr = mlx.mlx_array_new(),
+        .drafts = drafts,
+        .draft_arrs = undefined,
+        .n_drafted = 0,
+        .conf_arrs = null,
+        .n_conf = 0,
+        .q_probs = q_probs,
+        .n_qp = 0,
+        .h_chain = null,
+        .m = 2,
+    };
+    defer chain.deinit(a);
+
+    var id_arr = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&id_arr, &[_]c_int{1}, 1, .int32, cpu));
+    var q_arr = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&q_arr, &[_]c_int{4}, 1, .float32, cpu));
+
+    try testing.expectError(error.OutOfMemory, recordChainProposal(&chain, q_probs, 0, id_arr, q_arr, FailingGlue{}));
+    try testing.expectEqual(@as(u32, 1), chain.n_drafted);
+    try testing.expectEqual(@as(u32, 1), chain.n_qp);
+    try testing.expect(chain.draft_arrs[0].ctx == id_arr.ctx);
+    try testing.expect(q_probs[0].ctx == q_arr.ctx);
 }
