@@ -882,14 +882,6 @@ fn layoutFromWeightMapWithFirstMoe(map: WeightMap, layers: u16, first_moe_layer:
     return .quantized_split;
 }
 
-pub fn layoutFromWeightMapForFirstMoe(map: std.json.ObjectMap, layers: u16, first_moe_layer: u16) ?Layout {
-    return layoutFromWeightMapWithFirstMoe(WeightMap.fromJson(&map), layers, first_moe_layer, false);
-}
-
-pub fn layoutFromWeightMap(map: std.json.ObjectMap, layers: u16) ?Layout {
-    return layoutFromWeightMapWithFirstMoe(WeightMap.fromJson(&map), layers, 1, false);
-}
-
 pub fn layoutFromIndexJsonWithFirstMoe(
     allocator: std.mem.Allocator,
     model_type: []const u8,
@@ -915,10 +907,6 @@ pub fn layoutFromIndexJsonRange(
     const map = parsed.value.object.get("weight_map") orelse return null;
     if (map != .object) return null;
     return layoutOfWeightMapRange(model_type, WeightMap.fromJson(&map.object), layers, first_moe_layer, last_moe_layer_excl);
-}
-
-fn layoutOfWeightMap(model_type: []const u8, map: WeightMap, layers: u16, first_moe_layer: u16) ?Layout {
-    return layoutOfWeightMapRange(model_type, map, layers, first_moe_layer, null);
 }
 
 fn layoutOfWeightMapRange(model_type: []const u8, map: WeightMap, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) ?Layout {
@@ -992,15 +980,6 @@ pub fn layoutOfWeightMapForSource(source: arch_config.ExpertSource, map: WeightM
 
 pub fn layoutFromIndexJson(allocator: std.mem.Allocator, model_type: []const u8, raw: []const u8, layers: u16) ?Layout {
     return layoutFromIndexJsonWithFirstMoe(allocator, model_type, raw, layers, 1);
-}
-
-pub fn layoutOfCatalogWithFirstMoe(
-    catalog: *const CheckpointCatalog,
-    model_type: []const u8,
-    layers: u16,
-    first_moe_layer: u16,
-) ?Layout {
-    return layoutOfCatalogRange(catalog, model_type, layers, first_moe_layer, null);
 }
 
 pub fn layoutOfCatalogRange(
@@ -2344,13 +2323,23 @@ test "a cached shard header types f16 and u16 tensors as the uncached read does"
     }
     var cat = try CheckpointCatalog.open(t.allocator, t.io, path);
     defer cat.deinit();
-    const file = try openSource(t.allocator, &files, &cat, "s.safetensors", true);
-    for ([_][]const u8{ "a", "b" }) |key| {
-        const entry = cat.get(key).?;
-        const cached = try io_mod.tensorRegionFromEntry(cat.shardOf(entry), entry);
-        const direct = try io_mod.tensorRegion(t.allocator, files.items[file].fd, key);
-        try t.expectEqualDeep(direct, cached);
-    }
+    _ = try openSource(t.allocator, &files, &cat, "s.safetensors", true);
+    const a = try io_mod.tensorRegionFromEntry(cat.shardOf(cat.get("a").?), cat.get("a").?);
+    try t.expectEqual(io_mod.Dtype.u16, a.dtype);
+    try t.expectEqual(@as(u8, 2), a.rank);
+    try t.expectEqual(@as(u64, 2), a.shape[0]);
+    try t.expectEqual(@as(u64, 4), a.shape[1]);
+    try t.expectEqual(@as(u64, 0), a.tensor_offset);
+    try t.expectEqual(@as(u64, 16), a.tensor_bytes);
+    try t.expectEqual(@as(u64, 8 + header.len), a.data_offset);
+    const b = try io_mod.tensorRegionFromEntry(cat.shardOf(cat.get("b").?), cat.get("b").?);
+    try t.expectEqual(io_mod.Dtype.f16, b.dtype);
+    try t.expectEqual(@as(u8, 2), b.rank);
+    try t.expectEqual(@as(u64, 2), b.shape[0]);
+    try t.expectEqual(@as(u64, 4), b.shape[1]);
+    try t.expectEqual(@as(u64, 16), b.tensor_offset);
+    try t.expectEqual(@as(u64, 16), b.tensor_bytes);
+    try t.expectEqual(@as(u64, 8 + header.len), b.data_offset);
 }
 
 test "streamingLayoutOfDir names the layout of a supported arch and refuses any other" {

@@ -502,7 +502,7 @@ like cold).
 | 118 | 112.1 GB | 93.8% | 1,011,346 | 505 |
 
 Pools held are the profile split after each pool's floor rounding (0.65-0.75 GB under the billed cache), mirrored from
-`profileAllot` and `sizePools` on the pack's headers; they match the boots' slot counts and active bytes.
+`visitWeightedAllot` and `sizePools` on the pack's headers; they match the boots' slot counts and active bytes.
 
 - With the restore points on SSD alone, budget 113 already serves 1M; the borrow takes the working set from there.
 - At 113 a 2048-row chunk borrows nothing until ~1M (one layer there). At 117 the headroom is ~4.6 GB, so every chunk

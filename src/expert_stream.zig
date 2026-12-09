@@ -953,12 +953,6 @@ pub const Engine = struct {
         return .{ .slots = layer.spec_slots, .raw = layer.spec_raw, .starved = layer.cache.swap_starved, .host = layer.spec_host, .operands = operands };
     }
 
-    /// `specRoute` resolved through the optional visit schedule (`visitLayer(visit)`).
-    pub fn specRouteVisit(self: *Engine, visit: usize) !?SpecRoute {
-        const layer = self.visitLayer(visit) orelse return null;
-        return self.specRoute(layer);
-    }
-
     pub const GroupedSpec = struct {
         /// int32 [experts]: the global slot per expert, 0 where the host map says -1.
         slots: mlx.mlx_array,
@@ -974,12 +968,6 @@ pub const Engine = struct {
         const layer = self.groupedLayer(layer_index) orelse return null;
         try layer.refreshSpec(self.allocator, self.s, self.cache_bias);
         return .{ .slots = layer.spec_slots, .host = layer.spec_host, .bank = &layer.grouped.?.cache_ragged };
-    }
-
-    /// `specGrouped` resolved through the optional visit schedule (`visitLayer(visit)`).
-    pub fn specGroupedVisit(self: *Engine, visit: usize) !?GroupedSpec {
-        const layer = self.visitLayer(visit) orelse return null;
-        return self.specGrouped(layer);
     }
 
     fn touchCacheSlot(cache: *GroupCache, slot: u16) void {
@@ -1951,22 +1939,6 @@ pub const Engine = struct {
         self.visit_spec.deinit(self.allocator);
     }
 
-    /// Lookahead visit and physical layer targeted `lead` visits ahead of `visit`.
-    pub fn prefetchLookaheadTarget(self: *const Engine, visit: usize, lead: usize) ?VisitTarget {
-        return self.visitSchedule().lookaheadTarget(visit, lead);
-    }
-
-    /// Records speculative ranked candidates for `visit` in the per-visit cache (no-op when no visit schedule is set).
-    pub fn recordVisitPicks(self: *Engine, visit: usize, cand: []const u16, score: []const f32, rows: usize, n: usize) void {
-        const layer = self.visitLayer(visit) orelse return;
-        self.visit_spec.record(visit, layer, cand, score, rows, n);
-    }
-
-    /// Returns the last recorded speculative candidates for `visit`, or null if none exist.
-    pub fn visitSpecPicks(self: *const Engine, visit: usize) ?*const VisitSpecCache.Entry {
-        return self.visit_spec.get(visit);
-    }
-
     /// Ranks speculative router predictions `pred_logits` on the host using `mode` + `bias` + optional
     /// cache-bias penalty and submits the resulting prefetch job for `pred_layer`. Best-effort: drops
     /// any newly latched MLX error on host readback.
@@ -1981,24 +1953,7 @@ pub const Engine = struct {
         prefetch_n: u8,
         prefetch_m: u8,
     ) void {
-        self.issueRankedPrefetchImpl(mode, s, pred_layer, null, pred_logits, bias, top_k, prefetch_n, prefetch_m);
-    }
-
-    /// `issueRankedPrefetch` addressed by logical `pred_visit` through the active visit schedule: resolves
-    /// `pred_visit -> physical_layer`, records the ranked picks under `pred_visit`, and queues the prefetch.
-    pub fn issueRankedPrefetchVisit(
-        self: *Engine,
-        comptime mode: PickScore,
-        s: mlx.mlx_stream,
-        pred_visit: usize,
-        pred_logits: mlx.mlx_array,
-        bias: []const f32,
-        top_k: usize,
-        prefetch_n: u8,
-        prefetch_m: u8,
-    ) void {
-        const pred_layer = self.visitLayer(pred_visit) orelse return;
-        self.issueRankedPrefetchImpl(mode, s, pred_layer, pred_visit, pred_logits, bias, top_k, prefetch_n, prefetch_m);
+        self.issueRankedPrefetchImpl(mode, s, pred_layer, pred_logits, bias, top_k, prefetch_n, prefetch_m);
     }
 
     fn issueRankedPrefetchImpl(
@@ -2006,7 +1961,6 @@ pub const Engine = struct {
         comptime mode: PickScore,
         s: mlx.mlx_stream,
         pred_layer: usize,
-        pred_visit: ?usize,
         pred_logits: mlx.mlx_array,
         bias: []const f32,
         top_k: usize,
@@ -2030,11 +1984,7 @@ pub const Engine = struct {
         var cand: [max_rows * cand_max]u16 = undefined;
         var score: [max_rows * cand_max]f32 = undefined;
         for (0..rows) |r| rankPicks(mode, logits[r * e_num ..][0..e_num], bias, pen, cand[r * n ..][0..n], score[r * n ..][0..n]);
-        if (pred_visit) |visit| {
-            self.prefetchVisit(visit, cand[0 .. rows * n], score[0 .. rows * n], rows, n, prefetch_m);
-        } else {
-            self.prefetch(@intCast(pred_layer), cand[0 .. rows * n], score[0 .. rows * n], rows, n, prefetch_m);
-        }
+        self.prefetch(@intCast(pred_layer), cand[0 .. rows * n], score[0 .. rows * n], rows, n, prefetch_m);
     }
 
     fn stopPrefetch(self: *Engine) void {
@@ -2051,12 +2001,6 @@ pub const Engine = struct {
         const pf = self.prefetcher orelse return false;
         if (!self.prefetchable(layer)) return false;
         return pf.nextAffords();
-    }
-
-    /// `canPrefetch` resolved through the active visit schedule (`visitLayer(visit)`).
-    pub fn canPrefetchVisit(self: *const Engine, visit: usize) bool {
-        const layer = self.visitLayer(visit) orelse return false;
-        return self.canPrefetch(layer);
     }
 
     fn smallestExpertBytes(self: *const Engine) u64 {
@@ -2125,30 +2069,6 @@ pub const Engine = struct {
         pf.tryEnqueueForVisit(@intCast(visit), layer, cand, score, rows, n, m);
     }
 
-    /// Resolves `lookaheadTarget(visit, lead)` and submits `cand`/`score` for the target visit's physical layer,
-    /// returning that physical layer or `null` when no safe lookahead target exists.
-    pub fn prefetchLookahead(self: *Engine, visit: usize, lead: usize, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) ?u16 {
-        const target = self.prefetchLookaheadTarget(visit, lead) orelse return null;
-        self.prefetchVisit(target.visit, cand, score, rows, n, m);
-        return target.layer;
-    }
-
-    /// Submits a prefetch for the lookahead visit `visit + lead` using previously recorded per-visit speculative picks,
-    /// returning the target physical layer or `null` when no target or cached entry exists.
-    pub fn prefetchFromVisitCache(self: *Engine, visit: usize, lead: usize, m: usize) ?u16 {
-        const target = self.prefetchLookaheadTarget(visit, lead) orelse return null;
-        const entry = self.visit_spec.get(target.visit) orelse return null;
-        if (entry.layer != target.layer) return null;
-        if (!self.warm_cache_only) {
-            if (self.prefetcher) |pf| {
-                if (self.prefetchable(target.layer)) {
-                    pf.tryEnqueueForVisit(@intCast(target.visit), target.layer, entry.candidates(), entry.scores(), entry.rows, entry.n, m);
-                }
-            }
-        }
-        return target.layer;
-    }
-
     /// Blocks until no prefetch job reads or writes `layer`'s cache.
     pub fn prefetchPending(self: *const Engine, layer: u16) bool {
         const pf = self.prefetcher orelse return false;
@@ -2158,12 +2078,6 @@ pub const Engine = struct {
     pub fn prefetchWait(self: *Engine, layer: u16) void {
         const pf = self.prefetcher orelse return;
         pf.waitLayer(layer);
-    }
-
-    /// `prefetchWait` resolved through the active visit schedule (`visitLayer(visit)`).
-    pub fn prefetchWaitVisit(self: *Engine, visit: usize) void {
-        const layer = self.visitLayer(visit) orelse return;
-        self.prefetchWait(layer);
     }
 
     /// Blocks until every prefetch job is done.
@@ -6750,24 +6664,15 @@ test "expert stream: visit schedule isolates per-visit speculative picks and pre
     // With lead = 2 only visit 0 -> visit 2 (L2) avoids active-layer collision.
     try t.expectEqual(@as(usize, 1), eng.prefetchTargets(2));
 
-    // Record distinct speculative picks for L1 pass 0 (visit 1) vs L1 pass 1 (visit 3).
-    eng.recordVisitPicks(1, &.{0}, &.{0.9}, 1, 1);
-    eng.recordVisitPicks(3, &.{2}, &.{0.8}, 1, 1);
-    try t.expectEqualSlices(u16, &.{0}, eng.visitSpecPicks(1).?.candidates());
-    try t.expectEqualSlices(u16, &.{2}, eng.visitSpecPicks(3).?.candidates());
-
-    // Lookahead prefetch from visit 0 loads pass 0's pick (expert 0) into L1;
-    // lookahead from visit 2 loads pass 1's distinct pick (expert 2) into L1.
+    // Prefetch L1 pass 0 (visit 1) with expert 0, then L1 pass 1 (visit 3) with the distinct expert 2.
     try eng.startPrefetch(PrefetchCredit.unmetered);
-    const l_pass0 = eng.prefetchFromVisitCache(0, 1, 1);
-    try t.expectEqual(@as(?u16, 1), l_pass0);
-    eng.prefetchWaitVisit(1);
+    eng.prefetchVisit(1, &.{0}, &.{0.9}, 1, 1, 1);
+    eng.prefetchWait(1);
     const gl1 = eng.layers[1].grouped.?;
     try t.expect(gl1.caches[gl1.groups.groupOf(0)].expert_to_slot[0 - gl1.groups.base[gl1.groups.groupOf(0)]] >= 0);
 
-    const l_pass1 = eng.prefetchFromVisitCache(2, 1, 1);
-    try t.expectEqual(@as(?u16, 1), l_pass1);
-    eng.prefetchWaitVisit(3);
+    eng.prefetchVisit(3, &.{2}, &.{0.8}, 1, 1, 1);
+    eng.prefetchWait(1);
     try t.expect(gl1.caches[gl1.groups.groupOf(2)].expert_to_slot[2 - gl1.groups.base[gl1.groups.groupOf(2)]] >= 0);
 
     // Clearing the schedule frees visit_layers & visit_spec cleanly and restores 1:1 behavior.

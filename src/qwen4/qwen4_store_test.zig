@@ -1,5 +1,6 @@
 const std = @import("std");
 const io_mod = @import("../expert_io.zig");
+const safetensors = @import("../safetensors.zig");
 const store_mod = @import("../expert_store.zig");
 
 const QuantGeom = store_mod.QuantGeom;
@@ -8,6 +9,30 @@ const Component = store_mod.Component;
 const component_count = store_mod.component_count;
 const tensorKey = store_mod.tensorKey;
 const affineGeomFromShapes = store_mod.affineGeomFromShapes;
+
+/// The region of `key` in `fd`, re-derived from the shard header alone (the uncached read path).
+fn regionOfFd(allocator: std.mem.Allocator, fd: std.c.fd_t, key: []const u8) !io_mod.TensorRegion {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const header = try safetensors.readHeaderFd(arena.allocator(), fd);
+    const entry = header.find(key) orelse return error.MissingSafetensorsTensor;
+    var shape: [5]u64 = @splat(0);
+    var rank: u8 = 0;
+    if (entry.shape.len < 2 or entry.shape.len > shape.len) return error.InvalidSafetensorsTensor;
+    for (entry.shape) |dim| {
+        if (dim <= 0) return error.InvalidSafetensorsTensor;
+        shape[rank] = @intCast(dim);
+        rank += 1;
+    }
+    return .{
+        .data_offset = @intCast(header.data_start),
+        .tensor_offset = entry.offset,
+        .tensor_bytes = entry.nbytes,
+        .shape = shape,
+        .rank = rank,
+        .dtype = io_mod.dtypeFromWire(entry.wire_dtype),
+    };
+}
 
 test "real quantized pack resolves nine regions per layer and the per expert bill" {
     const t = std.testing;
@@ -55,7 +80,7 @@ test "real quantized pack resolves nine regions per layer and the per expert bil
         defer t.allocator.free(shard);
         const fd = try io_mod.openHinted(shard, .{});
         defer _ = std.c.close(fd);
-        const region = try io_mod.tensorRegion(t.allocator, fd, key);
+        const region = try regionOfFd(t.allocator, fd, key);
         const per = region.tensor_bytes / region.shape[0];
         const offset = region.data_offset + region.tensor_offset + @as(u64, expert) * per;
         try t.expectEqual(per, store.slotBytes(c));
@@ -87,8 +112,8 @@ test "an eight bit tensor beside four bit ones solves to its own width" {
     defer t.allocator.free(shard);
     const fd = try io_mod.openHinted(shard, .{});
     defer _ = std.c.close(fd);
-    const w = try io_mod.tensorRegion(t.allocator, fd, "language_model.model.layers.3.mlp.shared_expert.gate_proj.weight");
-    const sc = try io_mod.tensorRegion(t.allocator, fd, "language_model.model.layers.3.mlp.shared_expert.gate_proj.scales");
+    const w = try regionOfFd(t.allocator, fd, "language_model.model.layers.3.mlp.shared_expert.gate_proj.weight");
+    const sc = try regionOfFd(t.allocator, fd, "language_model.model.layers.3.mlp.shared_expert.gate_proj.scales");
     try t.expectEqual(io_mod.Dtype.u32, w.dtype);
     try t.expectEqual(io_mod.Dtype.bf16, sc.dtype);
     try t.expectEqual(QuantGeom{ .bits = 8, .group_size = 64 }, affineGeomFromShapes(w.shape[1], sc.shape[1], 2560).?);

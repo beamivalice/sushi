@@ -1611,7 +1611,7 @@ The f16 attention arm's KLD run (the kernel is in, `Model.attn_f16` off); the li
 
 - A resident-weight scan by `*.safetensors` swept the fixture files in the same directory: a duplicate tensor name
   leaked its key and replaced its value. The scan is `model*.safetensors` and a duplicate is refused.
-- `I8` and `F8_E8M0` are byte payloads to the expert reader (`expert_io.isByteDtype`); before, they parsed as `other` and
+- `I8` and `F8_E8M0` are byte payloads to the expert reader (`WireDtype.isRawByte`); before, they parsed as `other` and
   every DeepSeek expert tensor was refused.
 - The "slow state" (half-speed decode that came and went, blocked waits at layers 2 and 20) was Metal compiles on
   the inference thread: the index top-k width, the packed-KV and QAT row counts, the rope tail's element count and

@@ -41,129 +41,6 @@ pub fn applyReadHints(fd: std.c.fd_t, hints: ReadHints) void {
     }
 }
 
-pub const FileCache = struct {
-    pub const CAPACITY: usize = 64;
-
-    const Entry = struct {
-        path: []u8,
-        fd: std.c.fd_t,
-        dev: i64,
-        ino: u64,
-        size: u64,
-        mtime_sec: i64,
-        mtime_nsec: i64,
-        clock: u64,
-    };
-
-    allocator: std.mem.Allocator,
-    hints: ReadHints,
-    capacity: usize = CAPACITY,
-    entries: std.ArrayList(Entry) = .empty,
-    tick: u64 = 0,
-    opens: u64 = 0,
-    hits: u64 = 0,
-    revalidations: u64 = 0,
-    evictions: u64 = 0,
-
-    pub fn init(allocator: std.mem.Allocator, hints: ReadHints) FileCache {
-        return .{ .allocator = allocator, .hints = hints };
-    }
-
-    pub fn initCapacity(allocator: std.mem.Allocator, hints: ReadHints, capacity: usize) FileCache {
-        return .{ .allocator = allocator, .hints = hints, .capacity = @max(capacity, 1) };
-    }
-
-    pub fn deinit(self: *FileCache) void {
-        for (self.entries.items) |e| {
-            _ = std.c.close(e.fd);
-            self.allocator.free(e.path);
-        }
-        self.entries.deinit(self.allocator);
-        self.* = undefined;
-    }
-
-    fn identityOf(path: [:0]const u8) !Entry {
-        var st: std.c.Stat = undefined;
-        if (std.c.stat(path.ptr, &st) != 0) return error.FillStatFailed;
-        const mt = st.mtime();
-        return .{
-            .path = &.{},
-            .fd = -1,
-            .dev = @intCast(st.dev),
-            .ino = @intCast(st.ino),
-            .size = @intCast(st.size),
-            .mtime_sec = @intCast(mt.sec),
-            .mtime_nsec = @intCast(mt.nsec),
-            .clock = 0,
-        };
-    }
-
-    fn sameIdentity(a: Entry, b: Entry) bool {
-        return a.dev == b.dev and a.ino == b.ino and a.size == b.size and
-            a.mtime_sec == b.mtime_sec and a.mtime_nsec == b.mtime_nsec;
-    }
-
-    pub fn get(self: *FileCache, path: []const u8) !std.c.fd_t {
-        if (path.len == 0 or path.len >= std.fs.max_path_bytes) return error.FillOpenFailed;
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        @memcpy(buf[0..path.len], path);
-        buf[path.len] = 0;
-        const zpath = buf[0..path.len :0];
-        const fresh = try identityOf(zpath);
-        self.tick += 1;
-        for (self.entries.items, 0..) |*e, idx| {
-            if (!std.mem.eql(u8, e.path, path)) continue;
-            if (sameIdentity(e.*, fresh)) {
-                e.clock = self.tick;
-                self.hits += 1;
-                return e.fd;
-            }
-            const fd = openHinted(zpath, self.hints) catch |err| {
-                _ = std.c.close(e.fd);
-                self.allocator.free(e.path);
-                _ = self.entries.swapRemove(idx);
-                return err;
-            };
-            _ = std.c.close(e.fd);
-            e.fd = fd;
-            e.dev = fresh.dev;
-            e.ino = fresh.ino;
-            e.size = fresh.size;
-            e.mtime_sec = fresh.mtime_sec;
-            e.mtime_nsec = fresh.mtime_nsec;
-            e.clock = self.tick;
-            self.revalidations += 1;
-            return fd;
-        }
-        if (self.entries.items.len >= self.capacity) {
-            var victim: usize = 0;
-            for (self.entries.items, 0..) |e, i| {
-                if (e.clock < self.entries.items[victim].clock) victim = i;
-            }
-            _ = std.c.close(self.entries.items[victim].fd);
-            self.allocator.free(self.entries.items[victim].path);
-            _ = self.entries.swapRemove(victim);
-            self.evictions += 1;
-        }
-        const fd = try openHinted(zpath, self.hints);
-        errdefer _ = std.c.close(fd);
-        const owned = try self.allocator.dupe(u8, path);
-        errdefer self.allocator.free(owned);
-        try self.entries.append(self.allocator, .{
-            .path = owned,
-            .fd = fd,
-            .dev = fresh.dev,
-            .ino = fresh.ino,
-            .size = fresh.size,
-            .mtime_sec = fresh.mtime_sec,
-            .mtime_nsec = fresh.mtime_nsec,
-            .clock = self.tick,
-        });
-        self.opens += 1;
-        return fd;
-    }
-};
-
 pub fn openHinted(path: [:0]const u8, hints: ReadHints) !std.c.fd_t {
     const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
     if (fd < 0) {
@@ -376,12 +253,6 @@ pub const FillStats = struct {
     pread_ns: u64 = 0,
     max_worker_bytes: u64 = 0,
     min_worker_bytes: u64 = 0,
-
-    pub fn imbalance(self: FillStats, workers: usize) f64 {
-        if (workers == 0 or self.bytes_read == 0) return 1.0;
-        const mean = @as(f64, @floatFromInt(self.bytes_read)) / @as(f64, @floatFromInt(workers));
-        return @as(f64, @floatFromInt(self.max_worker_bytes)) / mean;
-    }
 };
 
 pub const FillOptions = struct {
@@ -1182,18 +1053,6 @@ test "a shard that cannot be opened is named, with the missing target of a dangl
     try std.testing.expect(std.mem.indexOf(u8, missing, "a link") == null);
 }
 
-test "a shard index whose weight_map is not an object fails at open, by name" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(root);
-    for ([_][]const u8{ "{\"weight_map\": 5}", "{\"weight_map\": []}", "{\"weight_map\": \"m\"}" }) |body| {
-        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = body });
-        try std.testing.expectError(error.InvalidSafetensorsIndex, ShardIndex.open(std.testing.allocator, root));
-    }
-}
-
 test "expert io fill reads identical bytes for aligned and unaligned spans" {
     const t = std.testing;
     const page = pageSize();
@@ -1486,31 +1345,6 @@ test "expert io fill keeps a worker fed while it is reading" {
     try t.expectEqual(@as(usize, 2), pool.maxQueueDepth());
 }
 
-test "expert io file cache reopens a replaced shard and reuses a stable one" {
-    const t = std.testing;
-    const io = t.io;
-    var file = try TestFile.make(t.allocator, "shard.bin", 64, 0x9);
-    defer file.deinit(t.allocator);
-    var cache = FileCache.init(t.allocator, .{});
-    defer cache.deinit();
-    const first = try cache.get(file.path);
-    const again = try cache.get(file.path);
-    try t.expectEqual(first, again);
-    try t.expectEqual(@as(u64, 1), cache.opens);
-    try t.expectEqual(@as(u64, 1), cache.hits);
-
-    const replacement = try t.allocator.alloc(u8, 128);
-    defer t.allocator.free(replacement);
-    @memset(replacement, 7);
-    try file.dir.dir.writeFile(io, .{ .sub_path = "shard.bin", .data = replacement });
-    const third = try cache.get(file.path);
-    try t.expectEqual(@as(u64, 1), cache.revalidations);
-    var got: [128]u8 = undefined;
-    const r = FillPool.preadInto(third, &got, 0, 128);
-    try t.expectEqual(@as(usize, 128), r.done);
-    try t.expectEqualSlices(u8, replacement, &got);
-}
-
 pub const Dtype = enum { bf16, f16, u8, u16, u32, f32, f8e4m3, other };
 
 pub fn dtypeFromWire(w: safetensors.WireDtype) Dtype {
@@ -1524,12 +1358,6 @@ pub fn dtypeFromWire(w: safetensors.WireDtype) Dtype {
         .f8_e4m3 => .f8e4m3,
         else => .other,
     };
-}
-
-/// One byte per element, moved as opaque bytes: unsigned, signed (packed e2m1 pairs) or e8m0 scales.
-pub fn isByteDtype(name: []const u8) bool {
-    const w = safetensors.WireDtype.fromName(name) orelse return false;
-    return w.isRawByte();
 }
 
 pub const TensorRegion = struct {
@@ -1794,111 +1622,6 @@ pub fn preadBatch(allocator: std.mem.Allocator, reads: []const BatchRead, worker
     return pool.readBatch(reads);
 }
 
-pub fn tensorRegion(allocator: std.mem.Allocator, fd: std.c.fd_t, key: []const u8) !TensorRegion {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const header = safetensors.readHeaderFd(arena.allocator(), fd) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.FillReadFailed => error.FillReadFailed,
-        error.SafetensorsUnexpectedEof => error.FillShortRead,
-        error.SafetensorsTensorOutOfBounds => error.SafetensorsTensorOutOfBounds,
-        else => error.InvalidSafetensorsHeader,
-    };
-    const entry = header.find(key) orelse return error.MissingSafetensorsTensor;
-    if (entry.shape.len < 2 or entry.shape.len > 5) return error.InvalidSafetensorsTensor;
-    var dimensions: [5]u64 = .{ 0, 0, 0, 0, 0 };
-    for (entry.shape, 0..) |dim, i| {
-        if (dim <= 0) return error.InvalidSafetensorsTensor;
-        dimensions[i] = @intCast(dim);
-    }
-    return .{
-        .data_offset = header.data_start,
-        .tensor_offset = entry.offset,
-        .tensor_bytes = entry.nbytes,
-        .shape = dimensions,
-        .rank = @intCast(entry.shape.len),
-        .dtype = dtypeFromWire(entry.wire_dtype),
-    };
-}
-
-pub fn expertSpanOf(region: TensorRegion, expert: u64) !struct { offset: u64, len: u64 } {
-    const experts = region.shape[0];
-    if (experts == 0 or expert >= experts or region.tensor_bytes % experts != 0) return error.InvalidExpertTensor;
-    const per = region.tensor_bytes / experts;
-    return .{ .offset = region.data_offset + region.tensor_offset + expert * per, .len = per };
-}
-
-pub const LayerTensors = struct {
-    gate_up_file: u16,
-    down_file: u16,
-    gate_up: TensorRegion,
-    down: TensorRegion,
-};
-
-pub const ShardIndex = struct {
-    allocator: std.mem.Allocator,
-    model_dir: []const u8,
-    parsed: std.json.Parsed(std.json.Value),
-
-    pub fn open(allocator: std.mem.Allocator, model_dir: []const u8) !ShardIndex {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{});
-        defer dir.close(io);
-        const raw = try dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024));
-        defer allocator.free(raw);
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return error.InvalidSafetensorsIndex;
-        errdefer parsed.deinit();
-        if (parsed.value != .object) return error.InvalidSafetensorsIndex;
-        const map = parsed.value.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
-        if (map != .object) return error.InvalidSafetensorsIndex;
-        return .{ .allocator = allocator, .model_dir = model_dir, .parsed = parsed };
-    }
-
-    pub fn deinit(self: *ShardIndex) void {
-        self.parsed.deinit();
-        self.* = undefined;
-    }
-
-    pub fn shardOf(self: *const ShardIndex, key: []const u8) ![]const u8 {
-        const map = self.parsed.value.object.get("weight_map").?.object;
-        const v = map.get(key) orelse return error.MissingExpertTensor;
-        if (v != .string) return error.InvalidSafetensorsIndex;
-        return v.string;
-    }
-
-    pub fn layerTensors(
-        self: *const ShardIndex,
-        layer: u16,
-        cache: *FileCache,
-        files: *std.ArrayList(std.c.fd_t),
-    ) !LayerTensors {
-        var key_buf: [192]u8 = undefined;
-        const gate_key = try std.fmt.bufPrint(&key_buf, "model.language_model.layers.{d}.mlp.experts.gate_up_proj", .{layer});
-        const gate_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.model_dir, try self.shardOf(gate_key) });
-        defer self.allocator.free(gate_path);
-        const gate_fd = try cache.get(gate_path);
-        const gate_index = try fileIndex(self.allocator, files, gate_fd);
-        const gate = try tensorRegion(self.allocator, gate_fd, gate_key);
-
-        var down_buf: [192]u8 = undefined;
-        const down_key = try std.fmt.bufPrint(&down_buf, "model.language_model.layers.{d}.mlp.experts.down_proj", .{layer});
-        const down_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.model_dir, try self.shardOf(down_key) });
-        defer self.allocator.free(down_path);
-        const down_fd = try cache.get(down_path);
-        const down_index = try fileIndex(self.allocator, files, down_fd);
-        const down = try tensorRegion(self.allocator, down_fd, down_key);
-        return .{ .gate_up_file = gate_index, .down_file = down_index, .gate_up = gate, .down = down };
-    }
-};
-
-fn fileIndex(allocator: std.mem.Allocator, files: *std.ArrayList(std.c.fd_t), fd: std.c.fd_t) !u16 {
-    for (files.items, 0..) |f, i| {
-        if (f == fd) return @intCast(i);
-    }
-    try files.append(allocator, fd);
-    return @intCast(files.items.len - 1);
-}
-
 extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *anyopaque) c_int;
 
 pub fn processDiskBytesRead() u64 {
@@ -2007,11 +1730,10 @@ test "expert io safetensors header preserves U8 element width and byte span" {
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = try tmp.dir.realPath(t.io, &path_buf);
-    const path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/u8.safetensors", .{path_buf[0..path_len]}, 0);
-    defer t.allocator.free(path);
-    const fd = try openHinted(path, .{});
-    defer _ = std.c.close(fd);
-    const region = try tensorRegion(t.allocator, fd, "mxfp4.scales");
+    var cat = try catalog_mod.CheckpointCatalog.open(t.allocator, t.io, path_buf[0..path_len]);
+    defer cat.deinit();
+    const entry = cat.get("mxfp4.scales") orelse return error.MissingSafetensorsTensor;
+    const region = try tensorRegionFromEntry(cat.shardOf(entry), entry);
     try t.expectEqual(Dtype.u8, region.dtype);
     try t.expectEqual(@as(u8, 3), region.rank);
     try t.expectEqual(@as(u64, 24), region.tensor_bytes);
@@ -2402,46 +2124,6 @@ test "expert io preadInto, FillPool, and IoPool reject off_t overflows" {
         };
         try t.expectError(error.InvalidFillSpan, coalesceSpans(t.allocator, &overflow_len, 4096));
     }
-}
-
-test "R4M-01: FileCache.get does not leave closed fd in cache after revalidation open failure" {
-    const t = std.testing;
-    const io = t.io;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "shard.bin", .data = "aaaa" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "innocent.bin", .data = "bbbb" });
-
-    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
-    const shard_path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/shard.bin", .{root}, 0);
-    defer t.allocator.free(shard_path);
-    const innocent_path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/innocent.bin", .{root}, 0);
-    defer t.allocator.free(innocent_path);
-
-    var cache = FileCache.init(t.allocator, .{ .nocache = false, .readahead_off = false });
-    const fd1 = try cache.get(shard_path);
-    try t.expect(fd1 >= 0);
-
-    // Mutate file size so sameIdentity() returns false on revalidation, then strip read permission
-    // so stat() succeeds while open(O_RDONLY) fails with EACCES.
-    try tmp.dir.writeFile(io, .{ .sub_path = "shard.bin", .data = "aaaaaaaa" });
-    try t.expectEqual(@as(c_int, 0), std.c.chmod(shard_path.ptr, 0));
-    defer _ = std.c.chmod(shard_path.ptr, 0o644);
-
-    try t.expectError(error.FillOpenFailed, cache.get(shard_path));
-
-    // Reopen an unrelated file: POSIX assigns the lowest available fd (reusing fd1 that FileCache evicted).
-    const unrelated_fd = std.c.open(innocent_path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    try t.expect(unrelated_fd >= 0);
-    defer _ = std.c.close(unrelated_fd);
-
-    // Destroying FileCache must NOT close unrelated_fd.
-    cache.deinit();
-
-    var st: std.c.Stat = undefined;
-    try t.expectEqual(@as(c_int, 0), std.c.fstat(unrelated_fd, &st));
 }
 
 test "IoPool isolates contended next cursor on its own cache line" {

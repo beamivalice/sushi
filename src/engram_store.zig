@@ -980,13 +980,6 @@ pub const RowCache = struct {
         self.insertRawLocked(@intCast(row), raw);
     }
 
-    /// Acquires `mu` and inserts a single signed `i64` raw-payload row.
-    pub fn insertOneI64(self: *RowCache, row: i64, raw: []const u8) void {
-        self.lock();
-        defer self.unlock();
-        self.insertI64Locked(row, raw);
-    }
-
     /// Acquires `mu` once and inserts `rows.len` packed raw-payload rows (`raw` laid out with stride `stride >= self.wl`).
     /// Preserves exact 2-hit doorkeeper / 8-way LRU semantics while amortizing lock contention across concurrent workers.
     pub fn insertBatchI64(self: *RowCache, rows: []const i64, raw: []const u8, stride: usize) void {

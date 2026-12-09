@@ -12,12 +12,12 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 
 | File | Role |
 |---|---|
-| `src/expert_plan.zig` | Host-tier MLX-free cache plan (`Span`, `TensorLayout`, `CachePlan`), byte/bill math (`expertBytes`, `mxfp4ExpertBytes`, `exl3ExpertBytes`, `expertBillFor`/`expertBillFromCatalog`, `servedShape`, `makesGroupedUnion`), `BudgetLedger` (`--memory-budget-gb` / legacy `--ssd-budget-gb`), MTP-under-streaming policy/refusal, `CacheProfile` / `profileAllot`, warm ranking (`rankedWarm`/`unrankedGroupedWarm`), and pick-tolerance / cache-bias helpers (`substituteMisses`, `biasPenalty`) |
+| `src/expert_plan.zig` | Host-tier MLX-free cache plan (`Span`, `TensorLayout`, `CachePlan`), byte/bill math (`expertBytes`, `mxfp4ExpertBytes`, `exl3ExpertBytes`, `expertBillFor`/`expertBillFromCatalog`, `servedShape`, `makesGroupedUnion`), `BudgetLedger` (`--memory-budget-gb` / legacy `--ssd-budget-gb`), MTP-under-streaming policy/refusal, `CacheProfile`, warm ranking (`rankedWarm`/`unrankedGroupedWarm`), and pick-tolerance / cache-bias helpers (`substituteMisses`, `biasPenalty`) |
 | `src/streaming_budget.zig` | Host-tier MLX-free budget parsers (`parseMemoryBudgetGbTenths`, `parseSsdBudgetGb`), conflict/deprecation checks, budget/fit admission (`expertCacheRefusal`, `expertCacheFitForLoad`, `streamedBudgetThatFits`), mode-switching precedence (`resolveBudget`, `resolveBudgetChecked`), RAM-tier defaults (`RamTier`, `ramDefaultBudget`, `ramDefaultAtLoad`, `limitsDefault`), pure pack/total-memory solver (`StreamingGeometry`, `packFromGeometry`, `planFromPack`, `evaluateWeightsBudget`, `solveMemoryBudgetForPack`, `resolveStreamedColdLoadGate`, `resolveStreamedVision`, `resolveExpertCache`, `applyStreamingPlan`) |
 | `src/expert_stream.zig` | Top-level streaming orchestrator (`Engine`, `Prepared`, `FillWaitHook`/`FillWaitGuard`, `lent_total`/`lentReading`, `prepareHost*`, `prepareDrySplit`, `startPrefillSplit`/`finishPrefillSplit`, `borrowLayer`/`restoreLayer`, `warmCache`) |
 | `src/expert_stream/cache.zig` | Host-tier MLX/IO-free per-layer LRU & spec-map core (`GroupCache`, `RouteScratch`, `CacheSnapshot`, `CacheUndo`, `refreshSpecMap`, `specMatches`, `specPickHeld`, `clampCacheToReady`) |
 | `src/expert_stream/metrics.zig` | Host-tier MLX/IO-free timing & route telemetry (`Clock`, `RouteDetail`, `RouteClass`, `Breakdown`, `LayerStats`, `BREAKDOWN_EVERY`) |
-| `src/expert_stream/store.zig` | Shard/safetensors byte-span store (`ExpertStore`, `SlabSpec`, `Component`, `profiledAllot`) |
+| `src/expert_stream/store.zig` | Shard/safetensors byte-span store (`ExpertStore`, `SlabSpec`, `Component`, `profiledAllotForVisits`) |
 | `src/expert_stream/slabs.zig` | Metal zero-copy slab lifecycle, rate-grouped pools, kept scales, and per-layer state (`SlabOperand`, `GroupedLayer`, `KeptScales`, `LayerState`, `FusedViews`, `slab_release_timeouts`) |
 | `src/expert_stream/txn.zig` | RAII fill/staged/alias transactions & fill scratch (`FillScratch`, `Staged`, `FillTxn`, `AliasTransaction`) |
 | `src/expert_stream/prefetch.zig` | Background SSD prefetch worker, read-rate probe, and async split prefill tasks (`Prefetcher`, `PrefillTask`, `AsyncTask`, `ProbeReading`, `FILL_WORKERS`) |
@@ -157,7 +157,7 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
   cache is cut from the budget that remains (`planExpertStreamingWith`; Sushi-2.6bpw at 32 GiB: 342 -> 326 slots/layer). Its 2..8-row
   verify rides the same streamed decode path as an MTP verify (greedy bank byte-equal to serial, stream == non-stream).
 - **Per-layer split from a profile**: a pack's [`expert_cache_profile.json`](pack-format.md#expert-cache-profile) lets
-  `profiledAllot` move the uniform cache bytes between rate-grouped layers by decode hits per byte (same total, same
+  `profiledAllotForVisits` move the uniform cache bytes between rate-grouped layers by decode hits per byte (same total, same
   bill). Without one, every layer gets the same bytes ([dsv41-memory](dsv41-memory.md)).
 - **Dropped experts** (`--drop-expert n`, [dsv41-arch](dsv41-arch.md#drop-expert)): the plan, the ledger, the profile split, the per-group
   pools and the union bank count the kept experts only; a route that names a dropped id is `ExpertDropped`, and the warm skips them.

@@ -389,38 +389,6 @@ pub fn readWarmUsage(allocator: std.mem.Allocator, model_dir: []const u8, layers
     return expert_usage.parse(allocator, raw, layers, experts) catch null;
 }
 
-/// Splits `total` bytes between layers by decode hits per byte: layer i starts at `floor[i]`, then the layer whose next
-/// expert (`mean[i]` bytes, capped at `full[i]`) gains the most hits per byte takes it, until nothing fits. False when
-/// the floors alone exceed `total`.
-pub fn profileAllot(out: []u64, counts: []const []const u64, mean: []const u64, full: []const u64, floor: []const u64, total: u64) bool {
-    var spent: u64 = 0;
-    for (out, floor, full) |*o, f, cap| {
-        o.* = @min(f, cap);
-        spent = std.math.add(u64, spent, o.*) catch return false;
-    }
-    if (spent > total) return false;
-    while (true) {
-        var best: ?usize = null;
-        var best_gain: f64 = -1;
-        for (out, counts, mean, full, 0..) |o, row, m, cap, i| {
-            if (o >= cap or m == 0 or row.len < 2) continue;
-            const step = @min(m, cap - o);
-            if (spent +| step > total or step > total - spent) continue;
-            const slot: usize = @intCast(o / m);
-            const hits = row[@min(slot, row.len - 2)];
-            const gain = @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(step));
-            if (gain > best_gain) {
-                best = i;
-                best_gain = gain;
-            }
-        }
-        const i = best orelse return true;
-        const step = @min(mean[i], full[i] - out[i]);
-        out[i] += step;
-        spent +|= step;
-    }
-}
-
 pub fn cacheSplitLine(buf: []u8, profiled: bool, min_slots: u32, max_slots: u32) []const u8 {
     return (if (profiled)
         std.fmt.bufPrint(buf, "[expert-stream] slots per layer: profile ({d}..{d})\n", .{ min_slots, max_slots })
@@ -1147,26 +1115,6 @@ test "unrankedGroupedWarm caps each rate group at its pool slots and skips dropp
     try t.expectEqualSlices(u16, &.{ 1, 2, 5 }, out.items);
 }
 
-test "expert cache profile: the split spends the uniform bytes, gives the most reused layer more, and caps a layer at its experts" {
-    const t = std.testing;
-    // Layer 0 keeps reusing deep in its stack, layer 1 only its two hottest, layer 2 in between.
-    const deep = [_]u64{ 50, 40, 30, 30, 30, 30, 30, 30, 5 };
-    const flat = [_]u64{ 50, 40, 1, 1, 1, 1, 1, 1, 5 };
-    const mid = [_]u64{ 50, 40, 20, 10, 5, 2, 1, 1, 5 };
-    const counts = [_][]const u64{ &deep, &flat, &mid };
-    const mean = [_]u64{ 10, 10, 10 };
-    const floor = [_]u64{ 10, 10, 10 };
-    var out: [3]u64 = undefined;
-    try t.expect(profileAllot(&out, &counts, &mean, &.{ 80, 80, 80 }, &floor, 140));
-    try t.expectEqualSlices(u64, &.{ 80, 20, 40 }, &out);
-
-    // Bytes past every layer's experts stay unspent.
-    try t.expect(profileAllot(&out, &counts, &mean, &.{ 80, 30, 80 }, &floor, 200));
-    try t.expectEqualSlices(u64, &.{ 80, 30, 80 }, &out);
-
-    try t.expect(!profileAllot(&out, &counts, &mean, &.{ 80, 80, 80 }, &floor, 25));
-}
-
 test "expert cache profile: a missing file, a wrong layer or expert count, or bad JSON reads as no profile" {
     const t = std.testing;
     const good = "{\"version\":1,\"experts\":2,\"tokens\":9,\"source\":\"x\",\"layers\":[[3,2,1],[4,0,2]]}";
@@ -1243,29 +1191,8 @@ test "bf16_split byte billing and trailing dense layer planning" {
     try t.expectEqual(@as(u16, 3), moeLayerCount(tiny_geo));
 }
 
-test "R4M-09: parseCacheProfile rejects zero experts and profileAllot skips short rows without underflow or overflow" {
+test "R4M-09: parseCacheProfile rejects zero experts and a profile for the wrong layer count" {
     const t = std.testing;
     try t.expect(parseCacheProfile(t.allocator, "{\"version\":1,\"layers\":[[100]]}", 1, 0) == null);
     try t.expect(parseCacheProfile(t.allocator, "{\"version\":1,\"layers\":[]}", 0, 2) == null);
-
-    // Direct call to profileAllot with 0- and 1-element rows must skip them cleanly instead of underflowing row.len - 2.
-    const empty_row = [_]u64{};
-    const one_row = [_]u64{100};
-    const good_row = [_]u64{ 50, 10, 1 };
-    const counts = [_][]const u64{ &empty_row, &one_row, &good_row };
-    var out = [_]u64{ 0, 0, 0 };
-    const mean = [_]u64{ 1024, 1024, 1024 };
-    const full = [_]u64{ 4096, 4096, 4096 };
-    const floor = [_]u64{ 0, 0, 0 };
-    try t.expect(profileAllot(&out, &counts, &mean, &full, &floor, 4096));
-    try t.expectEqualSlices(u64, &.{ 0, 0, 4096 }, &out);
-
-    // Near-maxInt(u64) budget must not overflow spent + step.
-    var out_hi = [_]u64{0};
-    const counts_hi = [_][]const u64{&good_row};
-    const mean_hi = [_]u64{100};
-    const full_hi = [_]u64{std.math.maxInt(u64)};
-    const floor_hi = [_]u64{std.math.maxInt(u64) - 50};
-    try t.expect(profileAllot(&out_hi, &counts_hi, &mean_hi, &full_hi, &floor_hi, std.math.maxInt(u64)));
-    try t.expectEqual(std.math.maxInt(u64), out_hi[0]);
 }
