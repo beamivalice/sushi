@@ -521,6 +521,34 @@ const CompletionStreamBuffer = struct {
         var n_emit: usize = 0;
         while (n_emit < self.pending_lps.items.len and self.pending_lps.items[n_emit].start < emitted_len) : (n_emit += 1) {}
         for (self.pending_lps.items[n_emit..]) |*item| item.start -|= emitted_len;
+        return self.emitLogprobsJson(allocator, tok, n_emit, text_offset);
+    }
+
+    /// Drain any trailing pending logprobs when the stream finishes without a stop match
+    /// (e.g. visible tokens that decoded to zero bytes at EOS). When a stop sequence matched,
+    /// remaining `pending_lps` belong to stripped stop-sequence tokens and are discarded.
+    fn drainLogprobsJson(
+        self: *CompletionStreamBuffer,
+        allocator: std.mem.Allocator,
+        tok: *const Tokenizer,
+        text_offset: usize,
+    ) ![]u8 {
+        self.pending_bytes = 0;
+        if (self.matched()) {
+            for (self.pending_lps.items) |item| item.lp.deinit(allocator);
+            self.pending_lps.clearRetainingCapacity();
+            return allocator.dupe(u8, "null");
+        }
+        return self.emitLogprobsJson(allocator, tok, self.pending_lps.items.len, text_offset);
+    }
+
+    fn emitLogprobsJson(
+        self: *CompletionStreamBuffer,
+        allocator: std.mem.Allocator,
+        tok: *const Tokenizer,
+        n_emit: usize,
+        text_offset: usize,
+    ) ![]u8 {
         if (n_emit == 0) return allocator.dupe(u8, "null");
 
         const slice = try allocator.alloc(generate_mod.TokenLogprob, n_emit);
@@ -836,10 +864,14 @@ fn handleStreamingCompletion(
     const total_prompt = ts.prompt_tokens;
 
     if (!client_gone) {
-        // finish_reason always carries finish_details beside it.
+        // finish_reason always carries finish_details beside it. When not stopped by a stop
+        // sequence, drain any trailing pending logprobs (e.g. zero-byte visible tokens at EOS);
+        // when stopped, remaining pending logprobs belong to stripped stop-sequence tokens.
+        const final_logprobs_json = if (!stopped) try stream_buf.drainLogprobsJson(allocator, tok, text_offset) else try allocator.dupe(u8, "null");
+        defer allocator.free(final_logprobs_json);
         const final_chunk = try std.fmt.allocPrint(allocator,
-            \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[{{"index":0,"text":"","logprobs":null,"finish_reason":"{s}"{s}}}]}}
-        , .{ cmpl_id, created_ts, model_name, finish_reason, request_arm.finishDetailsField(finish_reason, ts.finish_details) });
+            \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[{{"index":0,"text":"","logprobs":{s},"finish_reason":"{s}"{s}}}]}}
+        , .{ cmpl_id, created_ts, model_name, final_logprobs_json, finish_reason, request_arm.finishDetailsField(finish_reason, ts.finish_details) });
         defer allocator.free(final_chunk);
 
         http.logHttpSseData(final_chunk);
@@ -1305,6 +1337,80 @@ test "CompletionStreamBuffer preserves logprobs across stop_gate buffering, EOS 
         const parsed = try std.json.parseFromSlice(std.json.Value, a, json_s, .{});
         defer parsed.deinit();
         try testing.expectEqual(@as(usize, 2), parsed.value.object.get("tokens").?.array.items.len);
+    }
+}
+
+test "completion stream buffer: final drain excludes stripped stop tokens and drains non-stopped pending logprobs" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{""});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+
+    // 1. Nothing pending: the final chunk keeps `"logprobs":null`.
+    {
+        var sb = CompletionStreamBuffer.init(&.{});
+        defer sb.deinit(a);
+        const json_s = try sb.drainLogprobsJson(a, &tok, 0);
+        defer a.free(json_s);
+        try testing.expectEqualStrings("null", json_s);
+    }
+
+    // 2. When a stop sequence matches (`stopped == true`), stripped stop-sequence tokens are NOT
+    // leaked into `logprobs` (returns `"null"`), even after pre-stop text was emitted.
+    {
+        var sb = CompletionStreamBuffer.init(&.{"STOP"});
+        defer sb.deinit(a);
+        var text_offset: usize = 0;
+        for ("hiSTOP", 0..) |ch, i| {
+            var lp: ?generate_mod.TokenLogprob = .{ .token_id = ch, .logprob = -0.1 * @as(f32, @floatFromInt(i + 1)), .top = &.{} };
+            const piece = try sb.pushToken(a, &tok, ch, &lp);
+            defer a.free(piece);
+            try testing.expect(lp == null);
+            if (piece.len > 0) {
+                const chunk_lp = try sb.takeLogprobsJson(a, &tok, piece.len, text_offset);
+                defer a.free(chunk_lp);
+                text_offset += piece.len;
+            }
+        }
+        try testing.expect(sb.matched());
+        try testing.expectEqual(@as(usize, 2), text_offset);
+        try testing.expectEqual(@as(usize, 4), sb.pending_lps.items.len);
+        const json_s = try sb.drainLogprobsJson(a, &tok, text_offset);
+        defer a.free(json_s);
+        try testing.expectEqualStrings("null", json_s);
+        try testing.expectEqual(@as(usize, 0), sb.pending_lps.items.len);
+    }
+
+    // 3. When finishing without a stop match (`!stopped`), trailing pending logprobs (e.g. a
+    // zero-byte visible token at EOS) drain cleanly and empty `pending_lps`.
+    {
+        var sb = CompletionStreamBuffer.init(&.{"STOP"});
+        defer sb.deinit(a);
+        var lp: ?generate_mod.TokenLogprob = .{ .token_id = 256, .logprob = -0.25, .top = &.{} };
+        const piece = try sb.pushToken(a, &tok, 256, &lp);
+        defer a.free(piece);
+        try testing.expectEqual(@as(usize, 0), piece.len);
+        try testing.expect(lp == null);
+        try testing.expect(!sb.matched());
+        try testing.expect(!sb.hasHeld());
+        try testing.expectEqual(@as(usize, 1), sb.pending_lps.items.len);
+
+        const json_s = try sb.drainLogprobsJson(a, &tok, 5);
+        defer a.free(json_s);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json_s, .{});
+        defer parsed.deinit();
+        const toks = parsed.value.object.get("tokens").?.array.items;
+        const offs = parsed.value.object.get("text_offset").?.array.items;
+        try testing.expectEqual(@as(usize, 1), toks.len);
+        try testing.expectEqualStrings("", toks[0].string);
+        try testing.expectEqual(@as(i64, 5), offs[0].integer);
+        try testing.expectEqual(@as(usize, 0), sb.pending_lps.items.len);
+
+        // A second drain has nothing left and reports `null`.
+        const again = try sb.drainLogprobsJson(a, &tok, 5);
+        defer a.free(again);
+        try testing.expectEqualStrings("null", again);
     }
 }
 
