@@ -6,38 +6,24 @@ const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const log = @import("../log.zig");
 const census = @import("hy4_census.zig");
-const weights_where = @import("../weights_where.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
+const catalog_loader = @import("../arch/catalog_loader.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const ModelConfig = model.ModelConfig;
 
-/// What a load keeps beside the trunk: the tower, and DFly2 when it drafts with it.
-const Keep = struct { config: *const ModelConfig, vision: bool, dfly: bool, unknown: usize = 0 };
+const BankPart = enum { trellis, scale };
 
-fn isTransientEntry(entry: *const catalog_mod.TensorEntry, k: *Keep) bool {
-    if (decodedAtLoad(entry.name) != null) return true;
-    if (!k.config.expert_streaming and std.mem.indexOf(u8, entry.name, ".mlp.switch_mlp.") != null) return true;
-    return false;
+/// An STQ bank the model decodes once at load and drops (`Model.denseOf`): absorbed MLA's `kv_b`, which the forward
+/// slices by head (the embedding stays a bank, read by 128-id block). Null for every other tensor.
+pub fn decodedAtLoad(key: []const u8) ?BankPart {
+    const base = for ([_][]const u8{ ".trellis", ".suh", ".svh" }) |suffix| {
+        if (std.mem.endsWith(u8, key, suffix)) break key[0 .. key.len - suffix.len];
+    } else return null;
+    if (!std.mem.endsWith(u8, base, ".self_attn.kv_b_proj")) return null;
+    return if (std.mem.endsWith(u8, key, ".trellis")) .trellis else .scale;
 }
 
-pub fn weightsFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool) !model_weights.Weights {
-    var k: Keep = .{ .config = config, .vision = load_vision and config.has_vision, .dfly = @import("arch.zig").drafterOn(config) };
-    var w = try weights_where.loadWhereFromCatalogWithTransient("hy4", allocator, catalog, &k, keeps, isTransientEntry);
-    errdefer w.deinit();
-    if (k.unknown > 0) return error.Hy4TensorUnknown;
-    return w;
-}
-
-pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model_weights.Weights {
-    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-        return try weightsFromCatalog(allocator, cat, config, load_vision);
-    }
-    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
-    defer cat.deinit();
-    return try weightsFromCatalog(allocator, &cat, config, load_vision);
-}
-
-fn entryHeldBytes(entry: *const catalog_mod.TensorEntry) !u64 {
+pub fn entryHeldBytes(entry: *const catalog_mod.TensorEntry) !u64 {
     // A bank the model decodes at load (`decodedAtLoad`) is held as its BF16 [out, in] rows, not as stored.
     if (decodedAtLoad(entry.name)) |part| {
         if (part == .trellis) {
@@ -51,157 +37,72 @@ fn entryHeldBytes(entry: *const catalog_mod.TensorEntry) !u64 {
     return entry.nbytes;
 }
 
-/// The stored bytes `weights` holds, computed purely in memory from `catalog` (zero syscalls).
-pub fn residentLoadBytesFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
-    var k: Keep = .{ .config = config, .vision = load_vision and config.has_vision, .dfly = mtp_on and config.hy4flash.?.dfly.layers > 0 };
-    var total: u64 = 0;
-    var embed_bank = false;
-    var matched_shards: usize = 0;
-    for (catalog.shards, 0..) |shard, si| {
-        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
-            continue;
-        matched_shards += 1;
-        for (catalog.shardTensors(@intCast(si))) |*entry| {
-            if (!keeps(entry.name, &k)) continue;
-            if (std.mem.eql(u8, entry.name, "model.embed_tokens.trellis")) embed_bank = true;
-            total += try entryHeldBytes(entry);
-        }
+const CatalogSpec = struct {
+    pub const OwnConfig = @import("hy4_config.zig").Config;
+    pub const log_name = "hy_v4_flash";
+    pub const load_tag = "hy4";
+    pub const UnknownErr = error.Hy4TensorUnknown;
+    pub const index_head_markers: []const []const u8 = &.{"\"model.dfly_layers.0."};
+
+    pub fn ownConfig(config: *const ModelConfig) ?*const OwnConfig {
+        return if (config.hy4flash) |*c| c else null;
     }
-    if (matched_shards == 0) return error.NoWeightFiles;
-    if (k.unknown > 0) return error.Hy4TensorUnknown;
-    return total + embedCacheBytes(config, embed_bank);
-}
 
-/// The stored bytes `weights` holds: every tensor it keeps, as its shard headers size it, DFly2's when `mtp_on`.
-pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !?u64 {
-    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-        return try residentLoadBytesFromCatalog(cat, config, load_vision, mtp_on);
+    pub fn hasMtpConfig(c: *const OwnConfig) bool {
+        return c.dfly.layers > 0;
     }
-    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
-    defer cat.deinit();
-    return try residentLoadBytesFromCatalog(&cat, config, load_vision, mtp_on);
-}
 
-/// The decoded blocks a load keeps beside its embedding bank where it gathers that bank on the host
-/// (`hy4_stq.EmbedGather`): no GPU, as `Model` chooses.
-fn embedCacheBytes(config: *const ModelConfig, embed_bank: bool) u64 {
-    if (!embed_bank or !@import("../mlx.zig").noGpuBackend()) return 0;
-    const stq = @import("hy4_stq.zig");
-    return stq.EmbedGather.cacheBytes(config.hy4flash.?.dim, stq.EmbedGather.block_cache_bytes);
-}
+    pub fn drafterOn(config: *const ModelConfig) bool {
+        return @import("arch.zig").drafterOn(config);
+    }
 
-const BankPart = enum { trellis, scale };
+    pub fn bucketOf(c: *const OwnConfig, key: []const u8) !catalog_loader.Bucket {
+        return switch ((try census.roleOf(c, key)).role) {
+            .engram_table => .skip,
+            .routed_experts => .routed_expert,
+            .vision => .vision,
+            .dfly2 => .mtp,
+            else => .trunk,
+        };
+    }
 
-const pad_prefix = @import("sushi_exl3").group_layout.pad_prefix;
-
-/// An STQ bank the model decodes once at load and drops (`Model.denseOf`): absorbed MLA's `kv_b`, which the forward
-/// slices by head (the embedding stays a bank, read by 128-id block). Null for every other tensor.
-pub fn decodedAtLoad(key: []const u8) ?BankPart {
-    const base = for ([_][]const u8{ ".trellis", ".suh", ".svh" }) |suffix| {
-        if (std.mem.endsWith(u8, key, suffix)) break key[0 .. key.len - suffix.len];
-    } else return null;
-    if (!std.mem.endsWith(u8, base, ".self_attn.kv_b_proj")) return null;
-    return if (std.mem.endsWith(u8, key, ".trellis")) .trellis else .scale;
-}
-
-fn keeps(key: []const u8, k: *Keep) bool {
-    return keptWith(&k.config.hy4flash.?, k.config.expert_streaming, k.vision, k.dfly, key) catch {
-        log.err("hy_v4_flash: the pack holds {s}, a tensor the release does not ship\n", .{key});
-        k.unknown += 1;
+    pub fn isTransientEntry(entry: *const catalog_mod.TensorEntry, config: *const ModelConfig) bool {
+        if (decodedAtLoad(entry.name) != null) return true;
+        if (!config.expert_streaming and std.mem.indexOf(u8, entry.name, ".mlp.switch_mlp.") != null) return true;
         return false;
-    };
-}
-
-/// Whether the catalog ships DFly2's layers (zero syscalls).
-pub fn shipsHeadFromCatalog(catalog: *const CheckpointCatalog) bool {
-    return catalog.hasPrefix("model.dfly_layers.0.");
-}
-
-/// Whether the pack ships DFly2's layers, which a load drafting with them reads.
-/// Handles both indexed multi-shard packs and unindexed single-file packs via `CheckpointCatalog` fallback.
-pub fn shipsHead(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
-    if (CheckpointCatalog.currentFor(model_dir)) |cat| return shipsHeadFromCatalog(cat);
-    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return false;
-    defer dir.close(io);
-    if (dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 << 20))) |raw| {
-        defer allocator.free(raw);
-        return std.mem.indexOf(u8, raw, "\"model.dfly_layers.0.") != null;
-    } else |_| {}
-    var cat = CheckpointCatalog.open(allocator, io, model_dir) catch return false;
-    defer cat.deinit();
-    return shipsHeadFromCatalog(&cat);
-}
-
-/// Pure in-memory streamed resident split over `catalog` (zero syscalls).
-pub fn streamedSplitFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig) !model_weights.ResidentSplit {
-    const c = &config.hy4flash.?;
-    const want_vision = config.has_vision;
-    const want_dfly = c.dfly.layers > 0;
-    var trunk: u64 = 0;
-    var mtp: u64 = 0;
-    var vision_bytes: u64 = 0;
-    var embed_bank = false;
-    var unknown: usize = 0;
-    var matched_shards: usize = 0;
-    for (catalog.shards, 0..) |shard, si| {
-        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
-            continue;
-        matched_shards += 1;
-        for (catalog.shardTensors(@intCast(si))) |*entry| {
-            const key = entry.name;
-            if (std.mem.startsWith(u8, key, pad_prefix)) continue;
-            const role = (census.roleOf(c, key) catch {
-                log.err("hy_v4_flash: the pack holds {s}, a tensor the release does not ship\n", .{key});
-                unknown += 1;
-                continue;
-            }).role;
-            const bucket: ?*u64 = switch (role) {
-                .routed_experts, .engram_table => null,
-                .vision => if (want_vision) &vision_bytes else null,
-                .dfly2 => if (want_dfly) &mtp else null,
-                else => &trunk,
-            };
-            const dst = bucket orelse continue;
-            if (std.mem.eql(u8, key, "model.embed_tokens.trellis")) embed_bank = true;
-            dst.* += try entryHeldBytes(entry);
-        }
     }
-    if (matched_shards == 0) return error.NoWeightFiles;
-    if (unknown > 0) return error.Hy4TensorUnknown;
-    return .{ .trunk = trunk + embedCacheBytes(config, embed_bank), .mtp = mtp, .vision = vision_bytes };
-}
 
-/// What a streamed load of `config` keeps resident, for the preflight: the trunk as `weights` keeps it (the routed
-/// banks and Engram's tables stay on SSD), DFly2 as the head (the planner drops it when the load does not draft), and the
-/// tower as stored where the release ships one.
-pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) !model_weights.ResidentSplit {
-    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-        return streamedSplitFromCatalog(cat, config);
+    pub const entryHeldBytes = @import("hy4_load.zig").entryHeldBytes;
+
+    pub fn shipsHeadFromCatalog(catalog: *const CheckpointCatalog) bool {
+        return catalog.hasPrefix("model.dfly_layers.0.");
     }
-    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
-    defer cat.deinit();
-    return streamedSplitFromCatalog(&cat, config);
+
+    pub fn embedCacheBytes(config: *const ModelConfig, embed_bank: bool) u64 {
+        if (!embed_bank or !@import("../mlx.zig").noGpuBackend()) return 0;
+        const stq = @import("hy4_stq.zig");
+        return stq.EmbedGather.cacheBytes(config.hy4flash.?.dim, stq.EmbedGather.block_cache_bytes);
+    }
+};
+
+const Loader = catalog_loader.CatalogLoader(CatalogSpec);
+
+pub const kept = Loader.kept;
+pub const keptWith = Loader.keptWith;
+pub const catalogResidentSplit = Loader.catalogResidentSplit;
+pub const streamedSplitFromCatalog = Loader.streamedSplitFromCatalog;
+pub const streamedSplit = Loader.streamedSplit;
+pub const residentLoadBytesFromCatalog = Loader.residentLoadBytesFromCatalog;
+pub const residentLoadBytes = Loader.residentLoadBytes;
+pub const shipsHeadFromCatalog = Loader.shipsHeadFromCatalog;
+pub const shipsHead = Loader.shipsHead;
+
+pub fn weightsFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool) !model_weights.Weights {
+    return @import("../arch/cooler_kit.zig").CatalogWeights(CatalogSpec).weightsFromCatalog(allocator, catalog, config, load_vision);
 }
 
-/// Whether a load keeps `key` resident. A streamed load reads the routed banks through the expert stream and Engram's
-/// tables by row; the tower loads when asked; the DFly stages wait for their drafter.
-pub fn kept(c: *const @import("hy4_config.zig").Config, streamed: bool, vision: bool, key: []const u8) !bool {
-    return keptWith(c, streamed, vision, false, key);
-}
-
-/// `kept`, with DFly2's tensors kept when the load drafts with it (`drafterOn`).
-pub fn keptWith(c: *const @import("hy4_config.zig").Config, streamed: bool, vision: bool, dfly: bool, key: []const u8) !bool {
-    // The zero tensors a repack lays between pair-major trellises (docs/pack-format.md#tile-order): never loaded or billed.
-    if (std.mem.startsWith(u8, key, pad_prefix)) return false;
-    return switch ((try census.roleOf(c, key)).role) {
-        // A streamed load reads the routed banks through the expert stream; Engram's tables are read by row from the
-        // shards on every load, never held in memory.
-        .routed_experts => !streamed,
-        .engram_table => false,
-        .vision => vision,
-        .dfly2 => dfly,
-        else => true,
-    };
+pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model_weights.Weights {
+    return @import("../arch/cooler_kit.zig").CatalogWeights(CatalogSpec).weights(io, allocator, model_dir, config, load_vision);
 }
 
 /// DIAGNOSTIC (`SUSHI_HY4_DFLY_PROBE=<tokens>[,<every>]`, `SUSHI_HY4_DFLY_PROBE_TEXT=<abs path>`, read once at load):
@@ -211,38 +112,23 @@ pub fn warmUbench(allocator: std.mem.Allocator, xfm: *@import("../trunk.zig").Tr
     dflyProbe(allocator, xfm, kv, std.mem.sliceTo(raw, 0), tok) catch |err| log.warn("[dfly-probe] failed: {s}\n", .{@errorName(err)});
 }
 
-/// The prefill meter's mark (`arch/load.zig` `ubenchMark`): the model's state after its `_KV` tokens.
+const UbenchSpec = struct {
+    pub const arch_field = "hy4flash";
+    pub const Model = @import("hy4_model.zig").Model;
+    pub const ModelMissingErr = error.Hy4ModelMissing;
+    pub const PointMismatchErr = error.Hy4PointMismatch;
+};
+
 pub fn ubenchMark(xfm: *@import("../trunk.zig").Trunk) !bool {
-    const st = &xfm.arch_state.hy4flash;
-    const m = st.model orelse return false;
-    const own: ?@import("hy4_model.zig").Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
-    defer if (own) |l| l.end();
-    st.ubench_mark = try m.mark();
-    return true;
+    return @import("../arch/cooler_kit.zig").UbenchMarks(UbenchSpec).ubenchMark(xfm);
 }
 
-/// Back to the meter's mark, the forward's step with it.
 pub fn ubenchRollback(xfm: *@import("../trunk.zig").Trunk, ctx: *@import("../trunk.zig").ForwardCtx) !void {
-    const st = &xfm.arch_state.hy4flash;
-    const m = st.model orelse return error.Hy4ModelMissing;
-    const own: ?@import("hy4_model.zig").Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
-    defer if (own) |l| l.end();
-    const mk = &(st.ubench_mark orelse return error.Hy4PointMismatch);
-    try m.rollbackTo(mk, &.{});
-    ctx.cache.step = m.reqConst().pos;
+    return @import("../arch/cooler_kit.zig").UbenchMarks(UbenchSpec).ubenchRollback(xfm, ctx);
 }
 
-/// Frees the meter's mark.
 pub fn ubenchDropMark(xfm: *@import("../trunk.zig").Trunk) void {
-    const st = &xfm.arch_state.hy4flash;
-    if (st.ubench_mark) |*mk| {
-        if (st.model) |m| {
-            const own: ?@import("hy4_model.zig").Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
-            defer if (own) |l| l.end();
-            m.dropMark(mk);
-        }
-        st.ubench_mark = null;
-    }
+    @import("../arch/cooler_kit.zig").UbenchMarks(UbenchSpec).ubenchDropMark(xfm);
 }
 
 fn dflyProbe(gpa: std.mem.Allocator, xfm: *@import("../trunk.zig").Trunk, kv: @import("../kv_quant.zig").KVQuantConfig, spec: []const u8, tok: *@import("../text/tokenizer.zig").Tokenizer) !void {

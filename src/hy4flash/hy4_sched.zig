@@ -6,139 +6,23 @@ const mlx = @import("../mlx.zig");
 const hy4_model = @import("hy4_model.zig");
 const hy4_joined = @import("hy4_joined.zig");
 const hy4_prefix = @import("hy4_prefix.zig");
+const hy4_state = @import("hy4_state.zig");
+const hy4_forward = @import("hy4_forward.zig");
+const hy4_config = @import("hy4_config.zig");
 const Slot = @import("../scheduler.zig").Slot;
 const Scheduler = @import("../scheduler.zig").Scheduler;
-const Trunk = @import("../trunk.zig").Trunk;
 const ForwardCtx = @import("../model_handle.zig").ForwardCtx;
-const sched = @import("../arch/sched.zig");
+const Generator = @import("../generate.zig").Generator;
 const arch_handle = @import("../arch/handle.zig");
+const sched = @import("../arch/sched.zig");
 const group_policy = @import("../group_spec_policy.zig");
 const group_sched = @import("../group_sched.zig");
-const hy4_state = @import("hy4_state.zig");
-const Generator = @import("../generate.zig").Generator;
+const cooler_kit = @import("../arch/cooler_kit.zig");
+const knobs = @import("hy4_sched_knobs.zig");
 
 pub fn initRequest(allocator: std.mem.Allocator, config: *const model.ModelConfig) !?hy4_model.Request {
     _ = config;
     return try hy4_model.Request.init(allocator, 0);
-}
-
-const SeatedHooks = struct {
-    pub const Model = *hy4_model.Model;
-    pub const log_tag = "[hy4-prefix]";
-    pub const prefix = hy4_prefix;
-    pub fn modelOf(xfm: *const Trunk) ?Model {
-        return xfm.arch_state.hy4flash.model;
-    }
-    pub fn slotRequest(slot: *Slot) ?*hy4_model.Request {
-        return if (slot.request) |*r| r.as(.hy4flash) else null;
-    }
-    pub fn liveRec(hc: *@import("../prefix_cache.zig").HotPrefixCache, seat_idx: usize) *hy4_prefix.Live {
-        return &hc.arch.hy4flash.recs[seat_idx];
-    }
-};
-const seated = group_sched.SeatedPrefix(SeatedHooks);
-const slotRequest = SeatedHooks.slotRequest;
-
-/// A stored point's rows are views of the state's, so every one goes to SSD before the next forward, however short the
-/// new span (`hy4_prefix.writeThrough`).
-pub fn facts(config: *const model.ModelConfig) @import("../arch/sched.zig").Facts {
-    _ = config;
-    return .{ .always_write_through = true };
-}
-
-pub const writeThrough = seated.writeThrough;
-
-/// The live restore points of a resident model reach SSD (unload, idle, shutdown).
-pub const flushResident = seated.flushResident;
-
-pub fn batches(config: *const model.ModelConfig) bool {
-    return coolerRows(config).rows > 1;
-}
-
-pub fn allowsHostedNarrow(slot: *const Slot) bool {
-    const h = slot.model.handle orelse return false;
-    if (!arch_handle.onEngine(h, slot.model.config)) return true;
-    const xfm = arch_handle.trunk(h);
-    const m = xfm.arch_state.hy4flash.model orelse return false;
-    const p = m.plans orelse return false;
-    return group_sched.allowsHostedNarrow(
-        slot,
-        p.host.narrow_arena != null,
-        std.meta.eql(slot.cache.config, p.kv),
-        p.drafter != null,
-        @intCast(@import("hy4_forward.zig").verify_rows_max),
-    );
-}
-
-/// A joined tick's draws on the planned narrow sample arena: delegates to `arch/cooler.sampleJoinedRows`
-/// with Hy4's batched `sampleRowsLazy` fast path cap. False where the load plans no samples.
-pub fn sampleJoinedRows(
-    xfm: *Trunk,
-    gens: []const *@import("../generate.zig").Generator,
-    rows: []const mlx.mlx_array,
-    params: []@import("../sampler.zig").SamplingParams,
-    out: []i32,
-) !bool {
-    const m = xfm.arch_state.hy4flash.model orelse return false;
-    const p = m.plans orelse return false;
-    return group_sched.sampleJoinedRowsWithCap(xfm, &p.sample, p.joined, m.logits_rows, @import("hy4_sample_plan.zig").max_verdict_rows, gens, rows, params, out);
-}
-
-/// Maximum concurrent request slots (decoupled from the 32-row grouped DFly2 verify ceiling).
-pub const max_concurrent_slots: usize = @import("hy4_config.zig").max_concurrent_slots;
-
-/// A resident Hy4-Flash Cooler load joins requests up to `hwJoinedRowsMax` (32 on M5 NAX, 16 on SIMD); a streamed
-/// Cooler load joins up to `arch/sched.streamedRowsCap` rows when the expert cache holds working-set headroom for
-/// >= 2 rows per layer, else stays exclusive (1 row).
-pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
-    const c = config.hy4flash;
-    const exclusive_why = "its routed experts stream from SSD without multi-row working-set headroom, or its decode runs off Sushi Cooler";
-    return sched.joinedCoolerRows(.{
-        .expert_resident = config.expert_resident,
-        .experts = if (c) |h| h.experts else 0,
-        .top_k = if (c) |h| h.top_k else 0,
-        .cache_slots = config.expert_cache_slots,
-        .on_engine = @import("../cooler_side.zig").onEngine(config),
-        .resident_note = "each row its own request's exact step up to 16 rows and INT8 row-32 NAX for 17..32 grouped verify rows; a next turn restores from the SSD tier",
-        .streamed_note = "streamed expert cache holds working-set headroom for >= 2 rows; joined rows amortize dense trunk and coalesce SSD fills",
-        .streamed_why = exclusive_why,
-        .mlx_why = exclusive_why,
-    });
-}
-
-pub fn rowCap(config: *const model.ModelConfig) ?usize {
-    return group_sched.rowCapFrom(@min(coolerRows(config).rows, max_concurrent_slots));
-}
-
-pub fn padsBatch(config: *const model.ModelConfig) bool {
-    _ = config;
-    return false;
-}
-
-pub const rows_company_min: usize = 2;
-
-/// The plans record the joined tick from two rows (`hy4_plan.beginJoined`); one row is the serial forward's.
-pub const joined_rows_min: usize = 2;
-
-pub fn tickClass(slot: *const @import("../scheduler.zig").Slot) @import("../arch/sched.zig").TickClass {
-    return group_sched.drafterTickClass(slot, modelBatches);
-}
-
-pub fn modelBatches(xfm: *const Trunk) bool {
-    const m = xfm.arch_state.hy4flash.model orelse return false;
-    return m.serves_requests;
-}
-
-pub fn readyToBatch(xfm: *const Trunk, ctx: *ForwardCtx) bool {
-    const m = xfm.arch_state.hy4flash.model orelse return true;
-    if (!m.serves_requests) return true;
-    const r = hy4_state.requestOf(ctx) orelse return false;
-    return r.pos > 0;
-}
-
-pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?sched.BatchArm {
-    for (ctxs) |ctx| if (!readyToBatch(xfm, ctx)) return null;
-    return .{ .moe_positions = false, .advances_offset = true };
 }
 
 const max_rows: usize = group_policy.max_rows;
@@ -146,471 +30,146 @@ comptime {
     std.debug.assert(max_rows == @as(usize, @intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX)));
 }
 
-const cost_policy: group_policy.CostPolicy = .{
-    // Streamed starts at `row_ms = 5.0` (matching partial-resident streaming ~3-5 ms/row) so cold-start
-    // `require_measured_plain` does not lock out high-hit streamed loads at `q_min > 1.0`; slower SSD-bound
-    // loads converge upward within 2 dense verify rounds.
-    .resident = .{ .base_ms = 12.4, .row_ms = 2.5, .draft_ms = 4.5 },
-    .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
-    .plain_row_drift = 0.02,
-    .require_measured_plain = true,
-    .guard_sparse_verify = true,
-    .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
-};
-
-const knobs = @import("hy4_sched_knobs.zig");
-
-fn noteGroupsRefused(widths: []const u16) void {
-    knobs.groups_refused_for_test += 1;
-    if (@import("builtin").is_test) return;
-    var buf: [256]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, "[hy4-groups] a group tick of widths {any} has no planned root; it decodes as plain rows\n", .{widths}) catch return;
-    @import("../log.zig").info("{s}", .{text});
-}
-
-fn groupBudget(drafts: usize, cap: usize, slots: usize) usize {
-    return @import("hy4_forward.zig").groupRows(drafts, cap, slots);
-}
-
+pub const rows_company_min: usize = 2;
 const pickPlannedTemplate = group_policy.pickPlannedTemplate;
 
-fn joinedCap(xfm: *const Trunk, m: *const hy4_model.Model) usize {
-    if (m.plans) |p| return p.joined;
-    const cfg_cap = coolerRows(&xfm.config).rows;
-    if (cfg_cap > 1) return cfg_cap;
-    return sched.hwJoinedRowsMax();
-}
-
-fn slotMaxDrafts(gen: *const Generator, block_drafts: u32, cap: usize, n: usize) usize {
-    return group_sched.slotMaxDrafts(gen, block_drafts, @intCast(@import("hy4_forward.zig").verify_rows_max), cap, n);
-}
-
-fn groupDraftPlanWidth(block_drafts: u32, cap: usize, nd: usize, max_needed_d: usize) usize {
-    const hy4_plan = @import("hy4_plan.zig");
-    const block: usize = @intCast(block_drafts);
-    const plan_w: usize = if (nd >= 2) hy4_plan.groupDraftWidth(block, cap, nd) else block;
-    return @min(plan_w, max_needed_d);
-}
-
-fn dropVerify(xfm: *Trunk, ctx: *ForwardCtx, reset: bool) void {
-    const m = xfm.arch_state.hy4flash.model orelse return;
-    const r = hy4_state.requestOf(ctx) orelse return;
-    const lent = m.lend(r);
-    defer lent.end();
-    hy4_state.dropVerifyReq(m, r, reset);
-    if (reset) ctx.cache.step = 0;
-}
-
-const hy4_cost_policy = cost_policy;
-const hy4_joined_rows_min = joined_rows_min;
-
-const JoinedForwardHooks = struct {
-    pub const Model = *hy4_model.Model;
-    pub const Request = *hy4_model.Request;
+const SchedSpec = struct {
+    pub const arch_field = "hy4flash";
+    pub const arch_tag = .hy4flash;
+    pub const prefix_log_tag = "[hy4-prefix]";
+    pub const group_engaged_log = "[hy4-groups] grouped DFly2 engaged";
+    pub const resident_note = "each row its own request's exact step up to 16 rows and INT8 row-32 NAX for 17..32 grouped verify rows; a next turn restores from the SSD tier";
+    pub const Model = hy4_model.Model;
+    pub const Request = hy4_model.Request;
     pub const Seg = hy4_joined.Seg;
     pub const Group = hy4_joined.Group;
-    pub const DraftScope = group_sched.BlockDraftScope(@import("hy4_dfly.zig").Drafter.Draft);
-    const hy4_plan = @import("hy4_plan.zig");
-    pub const beginJoined = hy4_plan.beginJoined;
-    pub const endJoined = hy4_plan.endJoined;
-    pub const beginJoinedGroups = hy4_plan.beginJoinedGroups;
-    pub const endJoinedGroups = hy4_plan.endJoinedGroups;
-    pub const extendRows = hy4_joined.extendRows;
-    pub const extendGroups = hy4_joined.extendGroups;
-    pub fn writeGroupBlock(m: Model, req: Request, joined: mlx.mlx_array, start: c_int, end: c_int, _: usize, s: mlx.mlx_stream) !mlx.mlx_array {
-        return hy4_joined.writeGroupBlock(req, joined, start, end, m.logits_rows, s);
-    }
-};
-const joined_fwd = group_sched.JoinedForward(JoinedForwardHooks);
-
-const GroupTraits = struct {
-    pub const Model = *hy4_model.Model;
-    pub const Request = *hy4_model.Request;
-    pub const Rounds = @import("hy4_drafter.zig").rounds;
-    pub const cost_policy = hy4_cost_policy;
-    pub const joined_rows_min: usize = hy4_joined_rows_min;
-    pub const deferred_tick_obs: bool = true;
-    pub const uniform_widths_in_test: bool = true;
-    pub const NoModelErr = error.Hy4ModelMissing;
+    pub const Draft = @import("hy4_dfly.zig").Drafter.Draft;
+    pub const prefix_mod = hy4_prefix;
+    pub const plan_mod = @import("hy4_plan.zig");
+    pub const state_mod = hy4_state;
+    pub const drafter_mod = @import("hy4_drafter.zig");
+    pub const max_concurrent_slots: usize = hy4_config.max_concurrent_slots;
+    pub const verify_rows_max = hy4_forward.verify_rows_max;
+    pub const sample_joined_cap: usize = @import("hy4_sample_plan.zig").max_verdict_rows;
+    pub const ModelMissingErr = error.Hy4ModelMissing;
     pub const NoRequestErr = error.Hy4NoRequest;
     pub const NoGeneratorErr = error.Hy4NoGenerator;
     pub const RowsWidthErr = error.Hy4RowsWidth;
 
-    pub const DraftScope = group_sched.BlockDraftScope(@import("hy4_dfly.zig").Drafter.Draft);
+    pub const cost_policy: group_policy.CostPolicy = .{
+        .resident = .{ .base_ms = 12.4, .row_ms = 2.5, .draft_ms = 4.5 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
 
-    pub fn modelOf(xfm: *const Trunk) ?Model {
-        return xfm.arch_state.hy4flash.model;
+    pub fn expertCounts(config: *const model.ModelConfig) struct { experts: usize, top_k: usize } {
+        return if (config.hy4flash) |h| .{ .experts = h.experts, .top_k = h.top_k } else .{ .experts = 0, .top_k = 0 };
     }
 
-    pub fn groupSched(xfm: *Trunk) *group_policy.GroupSchedState {
-        return &xfm.arch_state.hy4flash.group_sched;
+    pub fn defaultJoinedCap() usize {
+        return sched.hwJoinedRowsMax();
     }
 
-    pub fn requestOf(ctx: *const ForwardCtx) ?Request {
-        return hy4_state.requestOf(ctx);
+    pub fn plainRowsCap(_: *hy4_model.Model) usize {
+        return @min(@as(usize, @intCast(hy4_forward.joinedRowsMax())), hy4_config.max_concurrent_slots);
     }
 
-    pub fn hasDrafter(xfm: *const Trunk) bool {
-        return xfm.arch_state.hy4flash.drafter != null;
-    }
-
-    pub fn groupsAllowed(xfm: *const Trunk) bool {
-        return hasDrafter(xfm) and (!@import("builtin").is_test or knobs.groups_on_for_test);
-    }
-
-    pub fn joinedCap(xfm: *const Trunk, m: Model) usize {
-        return @import("hy4_sched.zig").joinedCap(xfm, m);
-    }
-
-    pub fn plainRowsCap(_: Model) usize {
-        return @min(@as(usize, @intCast(@import("hy4_forward.zig").joinedRowsMax())), max_concurrent_slots);
-    }
-
-    pub fn draftBlockLen(m: Model) usize {
+    pub fn draftBlockLen(m: *const hy4_model.Model) usize {
         return @intCast(m.config.dfly.draft);
     }
 
-    pub fn groupFitsCap(m: Model, cap: usize, n: usize) bool {
-        return n <= max_concurrent_slots and groupBudget(@intCast(m.config.dfly.draft), cap, n) >= 2;
+    pub fn groupBudget(drafts: usize, cap: usize, slots: usize) usize {
+        return hy4_forward.groupRows(drafts, cap, slots);
     }
 
-    pub fn groupEligible(gen: *const Generator) bool {
-        return @import("hy4_drafter.zig").groupEligible(gen);
-    }
-
-    pub fn slotReadyToDraft(m: Model, gen: *const Generator, _: *const ForwardCtx, req: Request) bool {
-        return m.keep_hidden and group_sched.slotWantsGroupDraft(gen, groupEligible(gen)) and m.hasHandover(req);
-    }
-
-    pub fn lmHeadNaxEligible(m: Model) bool {
+    pub fn lmHeadNaxEligible(m: *const hy4_model.Model) bool {
         return m.lm_head_stq != null;
     }
 
-    pub fn hasOpenVerify(req: Request) bool {
-        return req.verify != null;
+    pub fn groupsOnForTest() bool {
+        return knobs.groups_on_for_test;
     }
 
-    pub fn requestPos(req: Request) ?usize {
-        return req.pos;
+    pub fn incGroupTicksForTest() void {
+        knobs.group_ticks_for_test += 1;
     }
 
-    pub fn samplePlanned(m: Model, _: *const DraftScope) bool {
-        return if (m.plans) |p| p.sample.planned else false;
+    pub fn noteGroupsRefused(widths: []const u16) void {
+        knobs.groups_refused_for_test += 1;
+        if (@import("builtin").is_test) return;
+        var buf: [256]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "[hy4-groups] a group tick of widths {any} has no planned root; it decodes as plain rows\n", .{widths}) catch return;
+        @import("../log.zig").info("{s}", .{text});
     }
 
-    pub fn verdictStream(_: *Trunk, s: mlx.mlx_stream) mlx.mlx_stream {
-        return s;
+    pub fn onTestDraftBatch(draft_w: usize) void {
+        knobs.last_draft_w_for_test = draft_w;
+        knobs.draft_batch_calls_for_test += 1;
     }
 
-    pub fn resetRequest(m: Model, req: Request) void {
-        const lent = m.lend(req);
-        defer lent.end();
-        m.reset();
-    }
-
-    pub fn dropGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, rollback_reset: bool) void {
-        dropVerify(xfm, ctx, rollback_reset);
-    }
-
-    pub fn onPlainForwardEnter(_: *group_policy.GroupSchedState, _: usize) void {
-        if (@import("builtin").is_test) hy4_state.joined_ticks_for_test += 1;
-    }
-
-    pub const forwardPlain = joined_fwd.forwardPlain;
-
-    pub fn draftGroup(
-        sch: *Scheduler,
-        xfm: *Trunk,
-        m: Model,
-        _: *group_policy.GroupSchedState,
-        batch: []const *Slot,
-        ctxs: []const *ForwardCtx,
-        reqs: []const Request,
-        wants_draft: []const bool,
-        cap: usize,
-        scope: *DraftScope,
-    ) !?group_policy.PlainReason {
-        const hy4_drafter = @import("hy4_drafter.zig");
-        const n = batch.len;
-        var draft_ctxs: [max_rows]*ForwardCtx = undefined;
-        var draft_t1s: [max_rows]u32 = undefined;
-        var draft_slot_idx: [max_rows]usize = undefined;
-        var max_needed_d: usize = 0;
-        var nd: usize = 0;
-        for (batch, ctxs, 0..) |slot, ctx, i| {
-            if (!wants_draft[i]) continue;
-            const gen = &slot.legacy_gen.?;
-            const max_d = slotMaxDrafts(gen, m.config.dfly.draft, cap, n);
-            if (max_d == 0) continue;
-            scope.slot_draft_idx[i] = nd;
-            scope.slot_max_d[i] = max_d;
-            draft_ctxs[nd] = ctx;
-            draft_t1s[nd] = gen.next_token_id;
-            draft_slot_idx[nd] = i;
-            max_needed_d = @max(max_needed_d, max_d);
-            nd += 1;
-        }
-        if (nd == 0 or max_needed_d == 0) return .ineligible;
-
-        // Match the exact `n_use` recorded in `hy4_plan.record` for `nd` drafting slots (`groupDraftWidth`),
-        // clamped before `draftBatch` so `--mtp-max-depth`, `drafter_diag`, `draftLimit()`, and `max_tokens` never run unverified DFly2 steps.
-        const draft_w: usize = groupDraftPlanWidth(m.config.dfly.draft, cap, nd, max_needed_d);
-        if (draft_w == 0) return if (m.config.dfly.draft == 0) .ineligible else .cap;
-
-        var draft_timer = @import("../io_util.zig").Stopwatch.init(sch.io);
-        if (comptime @import("builtin").is_test) {
-            knobs.last_draft_w_for_test = draft_w;
-            knobs.draft_batch_calls_for_test += 1;
-        }
-        try hy4_drafter.draftBatch(xfm, draft_ctxs[0..nd], draft_t1s[0..nd], draft_w, scope.blocks[0..nd]);
-        scope.n_drafting = nd;
-        scope.draft_ns = draft_timer.read();
-
-        if (comptime @import("builtin").is_test) if (knobs.copy_streams_for_test) |streams| {
-            for (0..nd) |di| {
-                const i = draft_slot_idx[di];
+    pub fn afterTestDraftBatch(batch: []const *Slot, reqs: []const *hy4_model.Request, draft_slot_idx: []const usize, blocks: []@import("hy4_dfly.zig").Drafter.Draft) void {
+        if (knobs.copy_streams_for_test) |streams| {
+            for (draft_slot_idx, 0..) |i, di| {
                 const gen = &batch[i].legacy_gen.?;
                 const req = reqs[i];
                 for (streams) |cs| if (cs.request == req) {
                     const at = gen.generated_ids.items.len;
-                    for (1..scope.blocks[di].ids.len) |j| {
-                        if (at + j < cs.tokens.len) scope.blocks[di].ids[j] = cs.tokens[at + j];
+                    for (1..blocks[di].ids.len) |j| {
+                        if (at + j < cs.tokens.len) blocks[di].ids[j] = cs.tokens[at + j];
                     }
                     break;
                 };
             }
-        };
-        return null;
-    }
-
-    pub fn fillSlotBounds(
-        m: Model,
-        gs: *const group_policy.GroupSchedState,
-        batch: []const *Slot,
-        scope: *const DraftScope,
-        cap: usize,
-        n: usize,
-        min_rows_slot: []usize,
-        max_rows_slot: []usize,
-        prob_buf: *[max_rows][max_rows]f32,
-        prob_slices: [][]const f32,
-        desired_rows: []usize,
-    ) void {
-        const hy4_plan = @import("hy4_plan.zig");
-        const budget = groupBudget(@intCast(m.config.dfly.draft), cap, n);
-        const use_narrow = m.plans != null;
-        var narrow_templates: [hy4_plan.max_group_templates][max_rows]u16 = undefined;
-        const n_narrow_tpl: usize = if (use_narrow) hy4_plan.groupWidthTemplates(@as(usize, m.config.dfly.draft), cap, n, &narrow_templates) else 0;
-        var draft_ids: [max_rows][]const u32 = undefined;
-        var draft_confs: [max_rows][]const f32 = undefined;
-        for (0..scope.n_drafting) |d| {
-            draft_ids[d] = scope.idsFor(d);
-            draft_confs[d] = scope.confFor(d);
-        }
-        group_sched.fillTemplateSlotBounds(
-            gs,
-            batch,
-            scope.slot_draft_idx[0..n],
-            scope.slot_max_d[0..n],
-            draft_ids[0..scope.n_drafting],
-            draft_confs[0..scope.n_drafting],
-            budget,
-            cap,
-            use_narrow,
-            narrow_templates[0..n_narrow_tpl],
-            min_rows_slot,
-            max_rows_slot,
-            prob_buf,
-            prob_slices,
-            desired_rows,
-        );
-    }
-
-    pub fn finalizeWidths(
-        m: Model,
-        gs: *group_policy.GroupSchedState,
-        n: usize,
-        cap: usize,
-        any_forced: bool,
-        min_rows_slot: []const usize,
-        max_rows_slot: []const usize,
-        prob_slices: []const []const f32,
-        desired_rows: []const usize,
-        perm: []usize,
-        final_rows: []usize,
-    ) group_sched.FinalizeWidthsDecision {
-        const hy4_plan = @import("hy4_plan.zig");
-        const use_narrow = m.plans != null;
-        var narrow_templates: [hy4_plan.max_group_templates][max_rows]u16 = undefined;
-        const n_narrow_tpl: usize = if (use_narrow) hy4_plan.groupWidthTemplates(@as(usize, m.config.dfly.draft), cap, n, &narrow_templates) else 0;
-        return group_sched.finalizeTemplateWidths(
-            gs,
-            n,
-            cap,
-            any_forced,
-            use_narrow,
-            narrow_templates[0..n_narrow_tpl],
-            min_rows_slot,
-            max_rows_slot,
-            prob_slices,
-            desired_rows,
-            perm,
-            final_rows,
-            noteGroupsRefused,
-        );
-    }
-
-    pub fn beginGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, ids: []const u32) !void {
-        return @import("hy4_drafter.zig").beginGroupVerify(xfm, ctx, ids);
-    }
-
-    pub fn onVerifyForwardEnter(
-        gs: *group_policy.GroupSchedState,
-        n: usize,
-        _: usize,
-        _: usize,
-        perm: []const usize,
-        final_rows: []const usize,
-    ) void {
-        if (@import("builtin").is_test) {
-            hy4_state.joined_ticks_for_test += 1;
-            knobs.group_ticks_for_test += 1;
-        }
-        if (!@import("builtin").is_test and !gs.group_logged) {
-            gs.group_logged = true;
-            var widths: [max_rows]u16 = undefined;
-            for (0..n) |k| widths[k] = @intCast(final_rows[perm[k]]);
-            @import("../log.zig").info("[hy4-groups] grouped DFly2 engaged: {d} slots (widths {any})\n", .{ n, widths[0..n] });
         }
     }
 
-    pub const forwardVerify = joined_fwd.forwardVerify;
-
-    pub fn finishGroupVerify(
-        xfm: *Trunk,
-        verify_ctxs: []const *ForwardCtx,
-        _: []const Request,
-        verify_slot_idx: []const usize,
-        accepteds: []const usize,
-        _: *const DraftScope,
-        opened_ctxs: []?*ForwardCtx,
-    ) !void {
-        const hy4_drafter = @import("hy4_drafter.zig");
-        // Cut back every verifying slot's state back-to-back so GPU pipelines all `keepRows` rollbacks together.
-        for (0..verify_ctxs.len) |vi| {
-            try hy4_drafter.finishGroupVerify(xfm, verify_ctxs[vi], accepteds[vi]);
-            opened_ctxs[verify_slot_idx[vi]] = null;
-        }
-    }
-
-    pub fn afterPublishVerifySlot(
-        gs: *group_policy.GroupSchedState,
-        _: *Slot,
-        _: *Generator,
-        _: []const u32,
-        conf_slice: []const f32,
-        _: []const u32,
-        verdict: Rounds.Verdict,
-    ) void {
-        if (comptime !@import("builtin").is_test) if (conf_slice.len > 0) {
-            gs.calib.observeRound(conf_slice, @intCast(conf_slice.len), @intCast(verdict.accepted));
-        };
+    pub const extendRows = hy4_joined.extendRows;
+    pub const extendGroups = hy4_joined.extendGroups;
+    pub fn writeGroupBlock(m: *hy4_model.Model, req: *hy4_model.Request, joined: mlx.mlx_array, start: c_int, end: c_int, _: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+        return hy4_joined.writeGroupBlock(req, joined, start, end, m.logits_rows, s);
     }
 };
 
-const group_rt = group_sched.Runtime(GroupTraits);
+const Kit = cooler_kit.CoolerSched(SchedSpec);
+const GroupTraits = Kit.GroupTraits;
+const group_rt = Kit.group_rt;
+const cost_policy = SchedSpec.cost_policy;
+const groupBudget = SchedSpec.groupBudget;
+const groupDraftPlanWidth = Kit.groupDraftPlanWidth;
+const slotMaxDrafts = Kit.slotMaxDrafts;
 
-/// Encodes all verifying slots' verdicts lazily inside at most ONE `cooler.beginSample` scope, waits ONCE via
-/// `mlx_eval`, reads all verdicts, frees every `LazyVerdict` (releasing narrow-arena allocations) before `run.end()`,
-/// and aborts `run` cleanly after `LazyVerdict` teardown on any error.
-pub fn evalGroupVerdicts(
-    xfm: *Trunk,
-    batch: []const *Slot,
-    verify_slot_idx: []const usize,
-    verify_logits: []const mlx.mlx_array,
-    verify_ids: []const []const u32,
-    planned: bool,
-    verdicts_out: []@import("hy4_drafter.zig").rounds.Verdict,
-) !void {
-    return group_rt.evalGroupVerdicts(xfm, batch, verify_slot_idx, verify_logits, verify_ids, planned, verdicts_out, null);
-}
-
-pub fn observeBatchedTick(xfm: *Trunk, tick_ns: u64) void {
-    group_rt.observeBatchedTick(xfm, tick_ns);
-}
-
-pub fn batchedForward(
-    sch: *Scheduler,
-    allocator: std.mem.Allocator,
-    xfm: *Trunk,
-    batch: *[]*Slot,
-    next_tokens: []const u32,
-    ctxs: []const *ForwardCtx,
-    rope_offsets: []const u32,
-    arm: sched.BatchArm,
-    hidden_rows: ?*?[]mlx.mlx_array,
-) ![]mlx.mlx_array {
-    return group_rt.batchedForward(sch, allocator, xfm, batch, next_tokens, ctxs, rope_offsets, arm, hidden_rows);
-}
-
-pub fn cancelledNeedsCheckpoints() bool {
-    return true;
-}
-
-/// A lookup restores into the model's own request state (`hy4_prefix`), reserved first at the request's end
-/// (`hy4_prefix.reserveRequest`), so a restore into it asks for no buffer. A served request first takes the seat its
-/// prompt continues (`hy4_prefix.seatRequest`), whose parked state the lookup then rolls back in place.
-pub fn restoreTarget(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../trunk.zig").Trunk) ?@import("../arch/sched.zig").RestoreTarget {
-    const m = xfm.arch_state.hy4flash.model orelse return null;
-    if (m.serves_requests) {
-        std.debug.assert(m.bound == null);
-        if (slotRequest(slot)) |r| if (slot.model.prefix_cache) |*hc| {
-            const rule: @import("../prefix_cache.zig").MediaRule = .{ .vision_key = slot.vision_key, .media_start = slot.media_start, .chain = slot.media_chain };
-            hy4_prefix.seatRequest(hc, m, r, slot.cache.config, slot.full_prompt, slot.has_tools, rule.limits(), slot.request_id);
-        };
-        _ = m.lendFor(slotRequest(slot));
-    }
-    {
-        const had = mlx.errorPending();
-        defer mlx.dropLatchedErrorUnless(had);
-        reserveSlot(m, slot, xfm) catch |e|
-            @import("../log.zig").warn("[hy4-prefix] the request's state was not reserved before its lookup ({t}): its restore reserves it req={d}\n", .{ e, slot.request_id });
-    }
-    return .{ .rec = @import("../arch/prefix.zig").recurrent("hy4flash", m), .log_tag = "[hy4-prefix]" };
-}
-
-/// The state the model runs reserved to `slot`'s request (`hy4_prefix.reserveRequest`).
-fn reserveSlot(m: *hy4_model.Model, slot: *Slot, xfm: *Trunk) !void {
-    try hy4_prefix.reserveRequest(m, slot.full_prompt.len, slot.max_tokens, group_sched.slotPastEnd(slot, xfm));
-}
-
-/// The restore has reads left that call nothing of the model (`sched.restorePause`): the lend goes, the seat stays.
-pub const restorePause = seated.restorePause;
-pub const restoreResume = seated.restoreResume;
-pub const restoreEnd = seated.restoreEnd;
-
-/// What a served load parks beside its running requests: the other conversations' seats.
-pub const parkedBesideLive = seated.parkedBesideLive;
-
-/// A served request's end parks what it holds on its seat, before the slot's request is reset (`sched.releaseState`).
-/// Unpublished, empty, errored, or open-verify states park nothing and clear any orphan live record.
-pub const parkState = seated.parkState;
-
-/// The request over the model's state finished with `tokens`: the live record's tokens and the tools and media they
-/// were computed under, which the next prompt is matched against (`hy4_prefix.rollbackLive`).
-pub const publishLive = seated.publishLive;
-
-/// The state the model holds outside its hot cache's entries, which a running request's slot bills (the request's own
-/// is the model's): the state, its running points and the live record's (`hy4_prefix.heldBytes`).
-pub const modelStateBytes = seated.modelStateBytes;
-
-/// Admission needs the room of the state the model parks: the live record's points reach SSD and go, and the state
-/// is released; the next request starts over or restores from SSD. A served load releases its seats least recently
-/// used first until `ask.bytes` went (`hy4_prefix.releaseSeats`).
-pub const releaseParked = seated.releaseParked;
-
-/// The same with no request on it: what the model keeps for the next one.
-pub const parkedStateBytes = seated.parkedStateBytes;
+pub const facts = Kit.facts;
+pub const writeThrough = Kit.writeThrough;
+pub const flushResident = Kit.flushResident;
+pub const batches = Kit.batches;
+pub const allowsHostedNarrow = Kit.allowsHostedNarrow;
+pub const sampleJoinedRows = Kit.sampleJoinedRows;
+pub const max_concurrent_slots = Kit.max_concurrent_slots;
+pub const coolerRows = Kit.coolerRows;
+pub const rowCap = Kit.rowCap;
+pub const padsBatch = Kit.padsBatch;
+pub const joined_rows_min = Kit.joined_rows_min;
+pub const tickClass = Kit.tickClass;
+pub const modelBatches = Kit.modelBatches;
+pub const readyToBatch = Kit.readyToBatch;
+pub const batchArm = Kit.batchArm;
+pub const evalGroupVerdicts = Kit.evalGroupVerdicts;
+pub const observeBatchedTick = Kit.observeBatchedTick;
+pub const batchedForward = Kit.batchedForward;
+pub const cancelledNeedsCheckpoints = Kit.cancelledNeedsCheckpoints;
+pub const restoreTarget = Kit.restoreTarget;
+pub const restorePause = Kit.restorePause;
+pub const restoreResume = Kit.restoreResume;
+pub const restoreEnd = Kit.restoreEnd;
+pub const parkedBesideLive = Kit.parkedBesideLive;
+pub const parkState = Kit.parkState;
+pub const publishLive = Kit.publishLive;
+pub const modelStateBytes = Kit.modelStateBytes;
+pub const releaseParked = Kit.releaseParked;
+pub const parkedStateBytes = Kit.parkedStateBytes;
 
 test "hy4 rows: a group's rows are its drafts plus one, capped by the joined rows the tick shares" {
     try std.testing.expectEqual(@as(usize, 6), groupBudget(5, 16, 2));

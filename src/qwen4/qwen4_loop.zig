@@ -14,6 +14,7 @@
 //! Pure MLX-free leaf module with zero global mutable state so `zig build test-host` validates it directly.
 const std = @import("std");
 const loop_spec = @import("../loop_spec.zig");
+const bundle = @import("../loop_bundle.zig");
 
 pub const format = "mlx_serve_looped_qwen4_exp_v1";
 pub const manifest_filename = "loop_adapter_mlx.json";
@@ -327,21 +328,12 @@ pub const Meta = struct {
         const sc: u8 = @intFromBool(self.delta_rms_match and self.sushi_compat);
         h.update(&.{ drm, sc });
         for (self.mixerLayers()) |lid| h.update(std.mem.asBytes(&lid));
-        var out: [32]u8 = undefined;
-        h.final(&out);
-        return std.mem.readInt(u64, out[0..8], .little) | 1;
+        return bundle.finishDigestU64(&h);
     }
 
     /// Content digest combined with an explicit pass count `depth_t`. Never 0.
     pub fn digestAt(self: *const Meta, depth_t: usize) u64 {
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
-        const base = self.digest();
-        h.update(std.mem.asBytes(&base));
-        const d: u32 = @intCast(depth_t);
-        h.update(std.mem.asBytes(&d));
-        var out: [32]u8 = undefined;
-        h.final(&out);
-        return std.mem.readInt(u64, out[0..8], .little) | 1;
+        return bundle.digestAt(self.digest(), depth_t);
     }
 
     /// Runtime digest combining `digestAt(eff_depth)` with effective LoopCD settings (`eff_omega`, `eff_ref`, `loop_cd_rms_mode`).
@@ -363,31 +355,22 @@ pub const Meta = struct {
 /// Extra core layer slots held past the backbone's `layers` slots at pass count `depth_t`:
 /// `0` when `depth_t <= 1`, else `(depth_t - 1) * coreLen()`.
 pub fn extraLayers(mt: Meta, depth_t: usize) usize {
-    if (depth_t <= 1) return 0;
-    return (depth_t - 1) * @as(usize, mt.coreLen());
+    return bundle.extraLayers(mt.core_start, mt.core_end, depth_t);
 }
 
 /// Total layer visits of one forward at `depth_t` passes over a backbone of `layers`.
 pub fn visits(mt: Meta, layers: usize, depth_t: usize) usize {
-    return layers + extraLayers(mt, depth_t);
+    return bundle.visits(mt.core_start, mt.core_end, layers, depth_t);
 }
 
 /// Physical layer index run at visit `v`.
 pub fn visitLayer(mt: Meta, depth_t: usize, v: usize) usize {
-    if (depth_t <= 1) return v;
-    const cs: usize = mt.core_start;
-    const n: usize = mt.coreLen();
-    if (v < cs) return v;
-    if (v < cs + depth_t * n) return cs + (v - cs) % n;
-    return v - (depth_t - 1) * n;
+    return bundle.visitLayer(mt.core_start, mt.core_end, depth_t, v);
 }
 
 /// Visit index of physical layer `li` in pass `q` (`q` counts only inside the core).
 pub fn visitOf(mt: Meta, depth_t: usize, q: usize, li: usize) usize {
-    if (depth_t <= 1) return li;
-    if (li < mt.core_start) return li;
-    if (li < mt.core_end) return li + q * @as(usize, mt.coreLen());
-    return li + (depth_t - 1) * @as(usize, mt.coreLen());
+    return bundle.visitOf(mt.core_start, mt.core_end, depth_t, q, li);
 }
 
 /// True iff `<model_dir>/loop/loop_adapter_mlx.json` exists as a non-empty regular file holding a valid JSON object.
@@ -397,14 +380,16 @@ pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
 
 /// Reads and validates `loop_adapter_mlx.json` from `dir_path`.
 pub fn readMetaFromDir(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) Error!Meta {
-    var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.LoopMissing;
-    defer d.close(io);
-    const raw = d.readFileAlloc(io, manifest_filename, gpa, .limited(max_json_bytes)) catch |e| return switch (e) {
+    const raw = bundle.readDirFile(gpa, io, dir_path, manifest_filename, max_json_bytes) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        else => error.LoopMissing,
+        error.Missing => error.LoopMissing,
     };
     defer gpa.free(raw);
     return parseMeta(gpa, raw);
+}
+
+fn validateDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) Error!void {
+    _ = try readMetaFromDir(allocator, io, dir_path);
 }
 
 /// Resolves and validates the Qwen4 loop adapter directory:
@@ -416,15 +401,7 @@ pub fn resolveDir(
     model_dir: []const u8,
     explicit_dir: ?[]const u8,
 ) Error!?[]u8 {
-    if (explicit_dir) |d| {
-        _ = try readMetaFromDir(allocator, io, d);
-        return try allocator.dupe(u8, d);
-    }
-    if (!loop_spec.hasBakedManifestFile(io, model_dir, manifest_filename)) return null;
-    const baked = try std.fs.path.join(allocator, &.{ model_dir, baked_subdir });
-    errdefer allocator.free(baked);
-    _ = try readMetaFromDir(allocator, io, baked);
-    return baked;
+    return bundle.resolveDir(Error, allocator, io, model_dir, explicit_dir, manifest_filename, validateDir);
 }
 
 /// Resolves the loop directory for `spec`, honoring the default-off invariant: returns `null` immediately
@@ -435,25 +412,16 @@ pub fn resolveDirForSpec(
     model_dir: []const u8,
     spec: LoopSpec,
 ) Error!?[]u8 {
-    if (!spec.isRequested()) return null;
-    return resolveDir(allocator, io, model_dir, spec.dir);
+    return bundle.resolveDirForSpec(Error, allocator, io, model_dir, spec, manifest_filename, validateDir);
 }
 
 /// Validates a `LoopSpec` against an optional loaded `Meta` and backbone `layers`. Returns null when valid,
 /// or a launch refusal message naming the offending flag combination.
 pub fn refusal(spec: LoopSpec, meta_opt: ?Meta, layers: usize) ?[]const u8 {
-    if (spec.no_loop) {
-        if (spec.depth) |d| if (d >= 2) return "--loop-depth >= 2 cannot be combined with --no-loop or --loop off";
-        if (spec.cd_omega != 0 or spec.cd_omega_given or spec.cd_ref_given) return "--loopcd-omega and --loopcd-ref cannot be combined with --no-loop";
-        return null;
+    switch (bundle.checkCommonRefusal(spec, false)) {
+        .stop => |msg| return msg,
+        .active => {},
     }
-    if (!spec.isRequested()) {
-        if (spec.cd_omega != 0 or spec.cd_omega_given or spec.cd_ref_given) return "--loopcd-omega and --loopcd-ref need --loop";
-        return null;
-    }
-    if (spec.cd_omega != 0) if (spec.depth) |d| if (d < 2) {
-        return "--loopcd-omega acts between passes: it needs --loop-depth 2 or more";
-    };
     const mt = meta_opt orelse return null;
     if (layers > 0 and (mt.core_end > layers or mt.codaEnd() > layers)) {
         return "--loop: the export's core or coda runs past this model's layers";
@@ -513,21 +481,8 @@ pub fn describe(err: anyerror) []const u8 {
     };
 }
 
-fn jsonU32(v: ?std.json.Value) ?u32 {
-    const x = v orelse return null;
-    return switch (x) {
-        .integer => |i| std.math.cast(u32, i),
-        else => null,
-    };
-}
-
-fn jsonF64(v: std.json.Value) ?f64 {
-    return switch (v) {
-        .integer => |i| @floatFromInt(i),
-        .float => |f| f,
-        else => null,
-    };
-}
+const jsonU32 = bundle.jsonU32;
+const jsonF64 = bundle.jsonF64;
 
 pub fn parseMeta(gpa: std.mem.Allocator, raw: []const u8) Error!Meta {
     const p = std.json.parseFromSlice(std.json.Value, gpa, raw, .{ .duplicate_field_behavior = .@"error" }) catch |e| return switch (e) {
@@ -541,10 +496,7 @@ pub fn parseMeta(gpa: std.mem.Allocator, raw: []const u8) Error!Meta {
     const fmt_v = o.get("format") orelse return error.LoopFormat;
     if (fmt_v != .string or !std.mem.eql(u8, fmt_v.string, format)) return error.LoopFormat;
 
-    const sha_v = o.get("sha256") orelse return error.LoopMalformed;
-    if (sha_v != .string or sha_v.string.len != 64) return error.LoopMalformed;
-    var sha: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&sha, sha_v.string) catch return error.LoopMalformed;
+    const sha = bundle.jsonHex32(o, "sha256") orelse return error.LoopMalformed;
 
     const num_passes = jsonU32(o.get("num_passes")) orelse return error.LoopPasses;
     if (num_passes < 2 or num_passes > max_depth) return error.LoopPasses;
@@ -599,20 +551,9 @@ pub fn parseMeta(gpa: std.mem.Allocator, raw: []const u8) Error!Meta {
         cd_rms_mode = std.meta.stringToEnum(CdRmsMode, mv.string) orelse return error.LoopCdConfig;
     }
 
-    const has_dflash_bridges = if (o.get("has_dflash_bridges")) |bv|
-        (if (bv == .bool) bv.bool else return error.LoopMalformed)
-    else
-        false;
-
-    const delta_rms_match = if (o.get("delta_rms_match")) |bv|
-        (if (bv == .bool) bv.bool else return error.LoopMalformed)
-    else
-        false;
-
-    const sushi_compat = if (o.get("sushi_compat")) |bv|
-        (if (bv == .bool) bv.bool else return error.LoopMalformed)
-    else
-        false;
+    const has_dflash_bridges = bundle.jsonBoolOpt(o, "has_dflash_bridges") catch return error.LoopMalformed;
+    const delta_rms_match = bundle.jsonBoolOpt(o, "delta_rms_match") catch return error.LoopMalformed;
+    const sushi_compat = bundle.jsonBoolOpt(o, "sushi_compat") catch return error.LoopMalformed;
 
     inline for (.{ "strip_zero_loras", "loop_cd_rms_match" }) |opt_bool_key| {
         if (o.get(opt_bool_key)) |bv| {
@@ -821,36 +762,23 @@ pub const Loaded = struct {
 pub fn estimateResidentBytesFromDir(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) Error!u64 {
     var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.LoopMissing;
     defer d.close(io);
-    const f = d.openFile(io, weights_filename, .{}) catch return error.LoopWeightsMissing;
-    defer f.close(io);
-    const st = f.stat(io) catch return error.LoopWeightsMissing;
-    if (st.size < 8) return error.LoopHeaderMalformed;
-    var hdr_len_buf: [8]u8 = undefined;
-    const r0 = f.readPositionalAll(io, &hdr_len_buf, 0) catch return error.LoopHeaderMalformed;
-    if (r0 != 8) return error.LoopHeaderMalformed;
-    const hn = std.mem.readInt(u64, &hdr_len_buf, .little);
-    if (hn == 0 or hn > max_json_bytes or hn > st.size - 8) return error.LoopHeaderMalformed;
-    const hdr_bytes = try gpa.alloc(u8, @intCast(hn));
-    defer gpa.free(hdr_bytes);
-    const r1 = f.readPositionalAll(io, hdr_bytes, 8) catch return error.LoopHeaderMalformed;
-    if (r1 != hdr_bytes.len) return error.LoopHeaderMalformed;
-    const hp = std.json.parseFromSlice(std.json.Value, gpa, hdr_bytes, .{ .duplicate_field_behavior = .@"error" }) catch |e| return switch (e) {
+    var hdr = bundle.readSafetensorsHeaderFile(gpa, io, d, weights_filename, max_json_bytes) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        else => error.LoopHeaderMalformed,
+        error.Missing => error.LoopWeightsMissing,
+        error.Malformed => error.LoopHeaderMalformed,
     };
-    defer hp.deinit();
-    if (hp.value != .object) return error.LoopHeaderMalformed;
-    const data_len: u64 = st.size - 8 - hn;
+    defer hdr.deinit();
+    const obj = hdr.object();
     var total: u64 = 0;
-    var it = hp.value.object.iterator();
+    var it = obj.iterator();
     while (it.next()) |kv| {
         const key = kv.key_ptr.*;
         if (std.mem.eql(u8, key, "__metadata__")) continue;
         if (std.mem.startsWith(u8, key, "dflash_bridges.")) continue;
         // When an `mlx/` v4 bundle ships both raw (`gm`, `gamma`, `one_plus_dkappa`) and
         // `*_tanh` bounded gates, only the `*_tanh` tensor stays resident on device.
-        if (hasTanhSibling(hp.value.object, key)) continue;
-        const entry = parseTensorHeader(kv.value_ptr.*, data_len) catch return error.LoopHeaderMalformed;
+        if (hasTanhSibling(obj, key)) continue;
+        const entry = parseTensorHeader(kv.value_ptr.*, hdr.data_len) catch return error.LoopHeaderMalformed;
         total +|= entry.end - entry.start;
     }
     return total;
@@ -868,91 +796,41 @@ fn hasTanhSibling(hdr_obj: std.json.ObjectMap, key: []const u8) bool {
     return hdr_obj.contains(tanh_key);
 }
 
-const TensorHeader = struct {
-    dtype: []const u8,
-    shape: [4]usize = @splat(0),
-    ndim: usize = 0,
-    start: usize,
-    end: usize,
-};
+const TensorHeader = bundle.TensorHeader;
 
 fn parseTensorHeader(val: std.json.Value, data_len: u64) Error!TensorHeader {
-    if (val != .object) return error.LoopHeaderMalformed;
-    const o = val.object;
-    const dt_v = o.get("dtype") orelse return error.LoopHeaderMalformed;
-    if (dt_v != .string) return error.LoopHeaderMalformed;
-    const sh_v = o.get("shape") orelse return error.LoopHeaderMalformed;
-    if (sh_v != .array or sh_v.array.items.len == 0 or sh_v.array.items.len > 4) return error.LoopShape;
-    var shape: [4]usize = @splat(0);
-    var elems: usize = 1;
-    for (sh_v.array.items, 0..) |dim_v, i| {
-        if (dim_v != .integer or dim_v.integer <= 0) return error.LoopShape;
-        const dim = std.math.cast(usize, dim_v.integer) orelse return error.LoopShape;
-        shape[i] = dim;
-        elems = std.math.mul(usize, elems, dim) catch return error.LoopShape;
-    }
-    const off_v = o.get("data_offsets") orelse return error.LoopHeaderMalformed;
-    if (off_v != .array or off_v.array.items.len != 2) return error.LoopHeaderMalformed;
-    if (off_v.array.items[0] != .integer or off_v.array.items[1] != .integer) return error.LoopHeaderMalformed;
-    if (off_v.array.items[0].integer < 0 or off_v.array.items[1].integer < 0) return error.LoopHeaderMalformed;
-    const start_u64 = std.math.cast(u64, off_v.array.items[0].integer) orelse return error.LoopHeaderMalformed;
-    const end_u64 = std.math.cast(u64, off_v.array.items[1].integer) orelse return error.LoopHeaderMalformed;
-    if (start_u64 > end_u64 or end_u64 > data_len) return error.LoopHeaderMalformed;
-    const elem_bytes: usize = if (std.mem.eql(u8, dt_v.string, "F32"))
-        4
-    else if (std.mem.eql(u8, dt_v.string, "BF16") or std.mem.eql(u8, dt_v.string, "F16"))
-        2
-    else if (std.mem.eql(u8, dt_v.string, "U8") or std.mem.eql(u8, dt_v.string, "I8"))
-        1
-    else if (std.mem.eql(u8, dt_v.string, "I32") or std.mem.eql(u8, dt_v.string, "U32"))
-        4
-    else if (std.mem.eql(u8, dt_v.string, "I64") or std.mem.eql(u8, dt_v.string, "U64") or std.mem.eql(u8, dt_v.string, "F64"))
-        8
-    else
-        return error.LoopShape;
-    const expected_bytes = std.math.mul(usize, elems, elem_bytes) catch return error.LoopShape;
-    const span = std.math.cast(usize, end_u64 - start_u64) orelse return error.LoopHeaderMalformed;
-    if (span != expected_bytes) return error.LoopShape;
-    return .{
-        .dtype = dt_v.string,
-        .shape = shape,
-        .ndim = sh_v.array.items.len,
-        .start = std.math.cast(usize, start_u64) orelse return error.LoopHeaderMalformed,
-        .end = std.math.cast(usize, end_u64) orelse return error.LoopHeaderMalformed,
+    return bundle.parseTensorHeader(val, data_len) catch |e| switch (e) {
+        error.HeaderMalformed => error.LoopHeaderMalformed,
+        error.Shape => error.LoopShape,
     };
 }
 
 fn readF32Tensor(gpa: std.mem.Allocator, hdr: TensorHeader, data: []const u8, exp0: usize, exp1: usize) Error![]f32 {
-    if (!std.mem.eql(u8, hdr.dtype, "F32")) return error.LoopShape;
-    if (hdr.ndim != 2 or hdr.shape[0] != exp0 or hdr.shape[1] != exp1) return error.LoopShape;
-    const n = std.math.mul(usize, exp0, exp1) catch return error.LoopShape;
-    const bytes = data[hdr.start..hdr.end];
-    if (bytes.len != n * 4) return error.LoopShape;
-    const out = try gpa.alloc(f32, n);
-    errdefer gpa.free(out);
-    for (out, 0..) |*dst, i| {
-        const bits = std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little);
-        const f: f32 = @bitCast(bits);
-        if (!std.math.isFinite(f)) return error.LoopNonFinite;
-        dst.* = f;
-    }
-    return out;
+    return bundle.readF32Tensor2D(gpa, hdr, data, exp0, exp1) catch |e| switch (e) {
+        error.Shape => error.LoopShape,
+        error.NonFinite => error.LoopNonFinite,
+        error.OutOfMemory => error.OutOfMemory,
+    };
 }
 
 fn readWordTensor(gpa: std.mem.Allocator, hdr: TensorHeader, data: []const u8, wdt: WeightDtype, exp0: usize, exp1: usize) Error![]u16 {
-    if (!std.mem.eql(u8, hdr.dtype, wdt.safetensorsTag())) return error.LoopShape;
-    if (hdr.ndim != 2 or hdr.shape[0] != exp0 or hdr.shape[1] != exp1) return error.LoopShape;
-    const n = std.math.mul(usize, exp0, exp1) catch return error.LoopShape;
-    const bytes = data[hdr.start..hdr.end];
-    if (bytes.len != n * 2) return error.LoopShape;
-    const out = try gpa.alloc(u16, n);
-    errdefer gpa.free(out);
-    for (out, 0..) |*dst, i| {
-        const bits = std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little);
-        if (!wdt.isFiniteWord(bits)) return error.LoopNonFinite;
-        dst.* = bits;
-    }
-    return out;
+    const res = switch (wdt) {
+        .bfloat16 => bundle.readWordTensor2D(gpa, hdr, data, "BF16", isFiniteBf16, exp0, exp1),
+        .float16 => bundle.readWordTensor2D(gpa, hdr, data, "F16", isFiniteF16, exp0, exp1),
+    };
+    return res catch |e| switch (e) {
+        error.Shape => error.LoopShape,
+        error.NonFinite => error.LoopNonFinite,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+fn isFiniteBf16(bits: u16) bool {
+    return WeightDtype.bfloat16.isFiniteWord(bits);
+}
+
+fn isFiniteF16(bits: u16) bool {
+    return WeightDtype.float16.isFiniteWord(bits);
 }
 
 fn readRank2WordTensor(gpa: std.mem.Allocator, hdr: TensorHeader, data: []const u8, wdt: WeightDtype) Error!struct { d0: usize, d1: usize, words: []u16 } {
@@ -962,10 +840,7 @@ fn readRank2WordTensor(gpa: std.mem.Allocator, hdr: TensorHeader, data: []const 
     return .{ .d0 = hdr.shape[0], .d1 = hdr.shape[1], .words = words };
 }
 
-fn parseUintDec(s: []const u8) ?u32 {
-    if (s.len == 0) return null;
-    return std.fmt.parseInt(u32, s, 10) catch null;
-}
+const parseUintDec = bundle.parseUintDec;
 
 const LoraMatrixKind = enum { a_t, b_eff_t };
 
@@ -1038,26 +913,18 @@ pub fn parseLoaded(gpa: std.mem.Allocator, mt: Meta, payload: []const u8, geom: 
     if (mt.hc_count != geom.hc_count or mt.hidden_size != geom.hidden_size) return error.LoopShape;
 
     // 1. SHA-256 over the full safetensors payload.
-    var sha: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(payload, &sha, .{});
-    if (!std.mem.eql(u8, &sha, &mt.sha256)) return error.LoopChecksum;
+    if (!bundle.verifySha256(payload, &mt.sha256)) return error.LoopChecksum;
 
     // 2. Parse safetensors header & verify tensor_count.
-    if (payload.len < 8) return error.LoopHeaderMalformed;
-    const hn = std.mem.readInt(u64, payload[0..8], .little);
-    if (hn == 0 or hn > max_json_bytes or hn > payload.len - 8) return error.LoopHeaderMalformed;
-    const data_start: usize = 8 + @as(usize, @intCast(hn));
-    const hp = std.json.parseFromSlice(std.json.Value, gpa, payload[8..data_start], .{ .duplicate_field_behavior = .@"error" }) catch |e| return switch (e) {
+    var st_hdr = bundle.parseSafetensorsHeaderMemory(gpa, payload, max_json_bytes) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        else => error.LoopHeaderMalformed,
+        error.Malformed => error.LoopHeaderMalformed,
     };
-    defer hp.deinit();
-    if (hp.value != .object) return error.LoopHeaderMalformed;
-    const hdr_obj = hp.value.object;
-    const actual_count = hdr_obj.count() - @as(usize, if (hdr_obj.contains("__metadata__")) 1 else 0);
-    if (actual_count != mt.tensor_count) return error.LoopTensorCount;
+    defer st_hdr.deinit();
+    const hdr_obj = st_hdr.object();
+    if (st_hdr.tensorCount() != mt.tensor_count) return error.LoopTensorCount;
 
-    const data = payload[data_start..];
+    const data = payload[st_hdr.data_start..];
     const pass_slots: usize = mt.num_passes - 1;
     const hc: usize = mt.hc_count;
     const dim: usize = mt.hidden_size;

@@ -47,8 +47,10 @@ test {
     _ = @import("transient_peak.zig");
     _ = @import("vision_common.zig");
     _ = @import("arch/cooler_pipelines.zig");
+    _ = @import("arch/cooler_kit.zig");
     _ = @import("arch/drafter.zig");
     _ = @import("arch/handle.zig");
+    _ = @import("arch/host.zig");
     _ = @import("arch/media.zig");
     _ = @import("arch/offline.zig");
     _ = @import("arch/prefix.zig");

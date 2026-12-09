@@ -3,6 +3,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const trunk = @import("../trunk.zig");
+const arch_host = @import("../arch/host.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
@@ -211,7 +212,7 @@ pub fn deinit(xfm: Model) void {
     }
     tp.cancelForShutdown();
     xfm.arch_state.dsv41.deinit(xfm.allocator);
-    xfm.deinitTrunk();
+    arch_host.deinitHost(xfm);
     tp.deinit();
     if (!held) return;
     const breaks = mlx.rest_breaks.load(.monotonic);
@@ -225,7 +226,7 @@ pub fn resetCache(xfm: Model) !void {
         try tp.lead(.reset_cache, .{}, &.{});
     }
     xfm.arch_state.dsv41.reset();
-    return xfm.resetTrunk();
+    return arch_host.resetHost(xfm);
 }
 
 /// What a DeepSeek load's pipeline manifest is keyed by (`dsv41_pipelines.scopeKey`): pure over `config` so
@@ -345,7 +346,7 @@ pub fn warmup(xfm: Model) !void {
     const warm_t0 = load_clock.now();
     const made_before = mlx.engine.pipelinesMade();
     try serving.warmAllAt(xfm, m, ds.stq_experts, .all, w);
-    try xfm.warmupTrunk();
+    try arch_host.warmupHost(xfm);
     if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("dsv41 arch warm", &mk);
     const made = mlx.engine.pipelinesMade();
     load_clock.warmDone(warm_t0, made.ns -| made_before.ns, made.count -| made_before.count);
@@ -435,33 +436,18 @@ pub fn planBuild(xfm: Model) !void {
     m.plans = p;
 }
 
-pub fn sampleBegin(xfm: Model, mix: @import("../sampler.zig").Mix) !bool {
-    const m = xfm.arch_state.dsv41.model orelse return false;
-    return dsv41_sample_plan.begin(m, mix);
-}
+const SampleHost = @import("../arch/cooler_kit.zig").SampleAndForwardHost(struct {
+    pub const arch_field = "dsv41";
+    pub const sample_plan = dsv41_sample_plan;
+    pub const serves_field = "serves_rows";
+});
 
-pub fn sampleToken(xfm: Model, lazy: mlx.mlx_array) !mlx.mlx_array {
-    return dsv41_sample_plan.token(xfm.arch_state.dsv41.model.?, lazy);
-}
-
-pub fn sampleForced(xfm: Model, id: u32) !?mlx.mlx_array {
-    const m = xfm.arch_state.dsv41.model orelse return null;
-    return dsv41_sample_plan.forced(m, id);
-}
-
-pub fn sampleEnd(xfm: Model) !void {
-    return dsv41_sample_plan.end(xfm.arch_state.dsv41.model.?);
-}
-
-pub fn sampleFail(xfm: Model) void {
-    dsv41_sample_plan.fail(xfm.arch_state.dsv41.model.?);
-}
-
-pub fn forwardIds(xfm: Model, ids: []const i32) !?mlx.mlx_array {
-    const m = xfm.arch_state.dsv41.model orelse return null;
-    if (m.plans == null) return null;
-    return try m.idsInput(ids);
-}
+pub const sampleBegin = SampleHost.sampleBegin;
+pub const sampleToken = SampleHost.sampleToken;
+pub const sampleForced = SampleHost.sampleForced;
+pub const sampleEnd = SampleHost.sampleEnd;
+pub const sampleFail = SampleHost.sampleFail;
+pub const forwardIds = SampleHost.forwardIds;
 
 /// Output logit dtypes emitted by forward passes, preserving sample-arena sizing contracts during warm.
 pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.float32};
@@ -477,16 +463,10 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_
 
 // DeepSeek drafts with DSpark from its own stages and loads no DFlash drafter, so nothing projects through the shell's
 // empty head.
-pub fn lmHeadForDraft(xfm: Model, x: mlx.mlx_array) !mlx.mlx_array {
-    _ = .{ xfm, x };
-    return error.DraftHeadUnsupported;
-}
+pub const lmHeadForDraft = SampleHost.lmHeadForDraft;
 
 /// One request at a time, unless the load joins rows: each request then runs a decode state of its own.
-pub fn ownsModuleDecodeState(xfm: Model) bool {
-    const m = dsv41_state.modelOf(xfm) orelse return true;
-    return !m.serves_rows;
-}
+pub const ownsModuleDecodeState = SampleHost.ownsModuleDecodeState;
 
 /// Calibrated sqrt-softplus router penalties for `--expert-cache-bias low|medium|high|max`.
 pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{

@@ -1307,6 +1307,751 @@ pub fn Controller(comptime B: type, comptime A: type) type {
     };
 }
 
+/// Shared SSD namespace key suffix for cache-biased loads (`--expert-cache-bias`): returns null for exact loads.
+pub fn cacheBiasDiskLayoutKey(allocator: std.mem.Allocator, config: anytype) !?[]u8 {
+    const bias = config.effectiveExpertCacheBias();
+    if (!(bias > 0)) return null;
+    const ns = config.cacheLayoutNamespace() orelse "";
+    return try std.fmt.allocPrint(allocator, "{s}{s}cbias{x:0>8}", .{ ns, if (ns.len > 0) "-" else "", @as(u32, @bitCast(bias)) });
+}
+
+/// Full point-based prefix-cache controller mixin for whole-state row-store architectures whose
+/// live points live in pre-allocated per-request slots (`Model.point_fixed`) and whose SSD tier
+/// stores checkpoints as `per_layer` snapshot entries per layer with placeholder sentinel arrays.
+///
+/// Parameterized purely over `Spec` (passing MLX/trunk/cache modules through `Spec.deps`) so this
+/// file remains strictly MLX-free in the host tier.
+pub fn PointPrefix(comptime Spec: type) type {
+    const mlx = Spec.deps.mlx;
+    const trunk = Spec.deps.trunk;
+    const pc = Spec.deps.pc;
+    const kv_disk_cache = Spec.deps.kv_disk_cache;
+    const ssm_cache = Spec.deps.ssm_cache;
+    const live_points = Spec.deps.live_points;
+    const prefix_arch = Spec.deps.prefix_arch;
+    const pool_class = Spec.deps.pool_class;
+    const restore_dump = Spec.deps.restore_dump;
+    const prefix_vfs_tensors = Spec.deps.prefix_vfs_tensors;
+    const model = Spec.deps.model;
+    const kv_quant_mod = Spec.deps.kv_quant;
+
+    const ModelT = Spec.Model;
+    const RequestT = Spec.Request;
+    const LivePoint = Spec.LivePoint;
+    const point_arrays = Spec.point_arrays;
+    const max_state_arrays = Spec.max_state_arrays;
+    const max_layers = Spec.max_layers;
+    const per_layer = Spec.per_layer;
+    const snap_slots: [per_layer][2]?usize = Spec.snap_slots;
+    const arch_field = Spec.arch_field;
+    const prefix_log_tag = Spec.log_tag;
+
+    return struct {
+        const Self = @This();
+
+        pub const Bridge = EngineBridge(.{
+            .pc = pc,
+            .kv_disk_cache = kv_disk_cache,
+            .live_points = live_points,
+            .mlx = mlx,
+            .trunk = trunk,
+        });
+        pub const Ctrl = Controller(Bridge, Adapter);
+
+        pub const State = *ModelT;
+        pub const Point = [point_arrays]?mlx.mlx_array;
+        pub const row_span: u32 = default_row_span;
+        pub const disk_checkpoint_cap: u32 = default_disk_checkpoint_cap;
+        pub const checkpoint_cap: u32 = default_checkpoint_cap;
+        pub const checkpointMax = arch_seats.checkpointMax;
+        pub const record_point_cap: u32 = Spec.record_point_cap;
+        pub const ram_tier_max_bytes: u64 = Spec.ram_tier_max_bytes;
+        pub const Lives = arch_seats.Lives(Live);
+        pub const CacheState = Self.Lives;
+
+        pub fn liveRecord(cs: *const CacheState, i: usize) ?prefix_arch.LiveRecord {
+            return Ctrl.liveRecord(prefix_arch.LiveRecord, cs, i);
+        }
+
+        pub const Live = struct {
+            points: std.ArrayList(LivePoint) = .empty,
+            tokens: std.ArrayList(u32) = .empty,
+            has_tools: bool = false,
+            kv: kv_quant_mod.KVQuantConfig = .dense,
+            vision_key: u64 = 0,
+            media_start: ?u32 = null,
+            media_chain: std.ArrayList(pc.MediaSpan) = .empty,
+            restored_disk: ?kv_disk_cache.RestoredRows = null,
+            version: ?u64 = null,
+            epoch: ?u64 = null,
+            base: usize = 0,
+            gpa: ?std.mem.Allocator = null,
+
+            pub fn deinit(self: *Live, allocator: std.mem.Allocator) void {
+                _ = allocator;
+                const gpa = self.gpa orelse return;
+                self.points.deinit(gpa);
+                self.tokens.deinit(gpa);
+                self.media_chain.deinit(gpa);
+            }
+
+            pub fn clear(self: *Live, m: State) void {
+                for (self.points.items) |*p| m.releasePoint(p);
+                self.points.clearRetainingCapacity();
+                self.tokens.clearRetainingCapacity();
+                self.media_chain.clearRetainingCapacity();
+                self.kv = .dense;
+                self.vision_key = 0;
+                self.media_start = null;
+                self.restored_disk = null;
+                self.version = null;
+                self.epoch = null;
+                self.base = 0;
+            }
+
+            pub fn unflushed(self: *const Live, disk: ?*const kv_disk_cache.DiskTier) bool {
+                return live_points.anyUnflushedFrom(self.points.items, self.base, disk);
+            }
+
+            fn releasePoint(m: State, p: *LivePoint) void {
+                m.releasePoint(p);
+            }
+
+            fn dropPointsPast(self: *Live, pos: usize, m: State) void {
+                arch_seats.dropPointsPast(LivePoint, &self.points, pos, m, releasePoint);
+            }
+
+            pub fn publish(self: *Live, m: State, tokens: []const u32, has_tools: bool, media: pc.MediaStamp) void {
+                self.publishWithChain(m, tokens, has_tools, media, &.{});
+            }
+
+            pub fn publishWithChain(self: *Live, m: State, tokens: []const u32, has_tools: bool, media: pc.MediaStamp, chain: []const pc.MediaSpan) void {
+                if (self.gpa == null) self.gpa = m.gpa;
+                const gpa = self.gpa.?;
+                const r = m.req();
+                if (self.epoch != r.epoch) self.dropPointsPast(0, m);
+                if (r.live_points.items.len > 0) self.dropPointsPast(r.live_points.items[0].pos -| 1, m);
+                self.points.appendSlice(gpa, r.live_points.items) catch {
+                    self.clear(m);
+                    return m.dropLive();
+                };
+                r.live_points.clearRetainingCapacity();
+                arch_seats.trimOldestToCap(LivePoint, &self.points, record_point_cap, m, releasePoint);
+                self.tokens.clearRetainingCapacity();
+                self.tokens.appendSlice(gpa, tokens) catch return self.clear(m);
+                self.media_chain.clearRetainingCapacity();
+                self.media_chain.appendSlice(gpa, chain) catch return self.clear(m);
+                const stamped = pc.truncatedMediaKey(self.media_chain.items, media.key, if (media.start) |v| @as(usize, v) else null, tokens.len);
+                self.has_tools = has_tools;
+                self.kv = r.kv;
+                self.vision_key = stamped.key;
+                self.media_start = stamped.start;
+                self.version = r.version;
+                self.epoch = r.epoch;
+            }
+
+            pub fn pointBelow(self: *const Live, end: usize) ?usize {
+                return arch_seats.pointBelow(self.points.items, self.base, end);
+            }
+
+            pub const Serve = struct { pos: usize, point: ?*const LivePoint };
+
+            pub fn servesIdx(self: *const Live, r: *const RequestT, want: kv_quant_mod.KVQuantConfig, prompt: []const u32, has_tools: bool, media_cap: usize) ?LiveMatch {
+                const tokens = self.tokens.items;
+                if (self.epoch != r.epoch or tokens.len == 0 or prompt.len < 2 or self.has_tools != has_tools) return null;
+                if (r.kv.scheme != want.scheme or r.kv.bits != want.bits or r.kv.group_size != want.group_size) return null;
+                const limit = restoreLimit(sharedPrefixLen(tokens, prompt), null, prompt.len, media_cap);
+                if (self.version == r.version and r.pos > 0 and r.pos <= limit) return .{ .pos = r.pos, .point_idx = null };
+                const idx = bestPointAtOrBelow(self.points.items, limit) orelse return null;
+                return .{ .pos = self.points.items[idx].pos, .point_idx = idx };
+            }
+
+            pub fn serves(self: *const Live, r: *const RequestT, want: kv_quant_mod.KVQuantConfig, prompt: []const u32, has_tools: bool, media_cap: usize) ?Serve {
+                const match = self.servesIdx(r, want, prompt, has_tools, media_cap) orelse return null;
+                return .{ .pos = match.pos, .point = if (match.point_idx) |idx| &self.points.items[idx] else null };
+            }
+
+            pub fn truncateAfterRollback(self: *Live, m: State, pos: usize) void {
+                self.dropPointsPast(pos, m);
+                if (self.tokens.items.len > pos) self.tokens.shrinkRetainingCapacity(pos);
+                const stamped = pc.truncatedMediaKey(self.media_chain.items, self.vision_key, if (self.media_start) |v| @as(usize, v) else null, pos);
+                self.vision_key = stamped.key;
+                self.media_start = stamped.start;
+                self.base = pos;
+            }
+        };
+
+        pub fn publishLive(hc: *pc.HotPrefixCache, m: State, tokens: []const u32, has_tools: bool, media: pc.MediaStamp) void {
+            const chain = hc.takeCommitMeta().media_chain;
+            const r = m.req();
+            const newest: usize = if (r.live_points.items.len > 0) r.live_points.items[r.live_points.items.len - 1].pos else 0;
+            if (r.pos <= tokens.len and r.pos > newest) m.keepLivePoint() catch |err| {
+                log.warn("  " ++ prefix_log_tag ++ " restore point behind the reply at {d} not kept: {s}\n", .{ r.pos, @errorName(err) });
+            };
+            const live = liveFor(hc, m) orelse return;
+            live.publishWithChain(m, tokens, has_tools, media, chain);
+            if (live.tokens.items.len > 0 and m.serves_requests) if (r.seat) |seat| {
+                commitPendingTurn(&m.seats[seat].turn, &r.pending_turn);
+            };
+        }
+
+        pub fn liveOf(hc: *pc.HotPrefixCache) *Live {
+            return Ctrl.liveOf(hc);
+        }
+
+        pub fn liveFor(hc: *pc.HotPrefixCache, m: *const ModelT) ?*Live {
+            return Ctrl.liveFor(hc, m);
+        }
+
+        pub const Held = struct {
+            gpa: std.mem.Allocator,
+            seen: std.AutoHashMapUnmanaged(usize, void) = .empty,
+            bytes: u64 = 0,
+
+            pub fn deinit(self: *Held) void {
+                self.seen.deinit(self.gpa);
+            }
+
+            pub fn take(self: *Held, a: mlx.mlx_array, bill: bool) !void {
+                if (a.ctx == null) return;
+                const store = if (mlx.engine.isOurs(a)) mlx.engine.storeKey(a) else @intFromPtr(a.ctx);
+                const fresh = !(try self.seen.getOrPut(self.gpa, store)).found_existing;
+                if (fresh and bill) self.bytes +|= pool_class.poolBytes(@intCast(ssm_cache.arrayBytes(a)));
+            }
+
+            pub fn see(self: *Held, cps: []const ssm_cache.SSMCheckpoint) !void {
+                for (cps) |cp| for (cp.layers) |l| for ([_]mlx.mlx_array{ l.conv_state, l.ssm_state }) |a| try self.take(a, false);
+            }
+
+            pub fn addPoint(self: *Held, arrays: []const [point_arrays]?mlx.mlx_array) !void {
+                for (arrays) |row| for (row) |maybe| if (maybe) |a| try self.take(a, true);
+            }
+
+            pub fn addPoints(self: *Held, r: *const RequestT, layers: usize) !void {
+                try Spec.addPoints(self, r, layers);
+            }
+
+            pub fn addRequest(self: *Held, r: *const RequestT, layers: usize) !void {
+                try Spec.addRequest(self, r, layers);
+            }
+
+            pub fn addModel(self: *Held, m: State) !void {
+                try self.addRequest(m.reqConst(), Spec.modelLayers(m));
+            }
+        };
+
+        pub fn requestHeldBytes(r: *const RequestT) u64 {
+            if (comptime @hasDecl(Spec, "requestHeldBytes")) {
+                return Spec.requestHeldBytes(r);
+            }
+            const gpa = r.gpa orelse return 0;
+            const layers: usize = if (r.model) |m| Spec.modelLayers(m) else r.num_layers;
+            if (layers == 0 and r.logits_fixed[0] == null and r.logits_fixed[1] == null) return 0;
+            var held: Held = .{ .gpa = gpa };
+            defer held.deinit();
+            held.addRequest(r, layers) catch |err| log.err(prefix_log_tag ++ " the request's held bytes are short: {s}\n", .{@errorName(err)});
+            return held.bytes;
+        }
+
+        pub fn pointsHeldBytes(m: State) !u64 {
+            const r = m.reqConst();
+            const layers = Spec.modelLayers(m);
+            var held: Held = .{ .gpa = m.gpa };
+            defer held.deinit();
+            var arrays: [max_state_arrays]mlx.mlx_array = undefined;
+            for (r.state[0..layers]) |*st| for (Spec.stateArrays(st, &arrays)) |a| try held.take(a, false);
+            try held.addPoints(r, layers);
+            return held.bytes;
+        }
+
+        pub fn heldBytes(m: State, hc: ?*pc.HotPrefixCache) u64 {
+            var held: Held = .{ .gpa = m.gpa };
+            defer held.deinit();
+            heldBytesInto(&held, m, hc) catch |err| log.err(prefix_log_tag ++ " the model's held bytes are short: {s}\n", .{@errorName(err)});
+            return held.bytes;
+        }
+
+        fn heldBytesInto(held: *Held, m: State, hc: ?*pc.HotPrefixCache) !void {
+            if (hc) |h| {
+                for (h.entries.items) |e| if (e.ssm_checkpoints) |cps| try held.see(cps);
+            }
+            try held.addModel(m);
+        }
+
+        pub fn checkLent(m: State) !void {
+            return m.checkLent();
+        }
+
+        pub fn parkedBytes(m: State, hc: ?*pc.HotPrefixCache) u64 {
+            if (!m.serves_requests) return heldBytes(m, hc);
+            var bytes: u64 = 0;
+            for (0..m.seats.len) |i| bytes += seatBytes(m, i);
+            return bytes;
+        }
+
+        fn seatBytes(m: *const ModelT, i: usize) u64 {
+            const seat = &m.seats[i];
+            return if (seat.holder == null) requestHeldBytes(&seat.req) else 0;
+        }
+
+        pub fn seatRequest(hc: *pc.HotPrefixCache, m: State, r: *RequestT, kv: kv_quant_mod.KVQuantConfig, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits, request_id: u64) void {
+            Ctrl.seatRequest(hc, m, r, kv, prompt, has_tools, media_limits, request_id);
+        }
+
+        fn trimSeat(m: State, i: usize) u64 {
+            const seat = &m.seats[i];
+            const before = seatBytes(m, i);
+            {
+                const latch = Bridge.Latch.begin();
+                defer latch.drop();
+                const lent = m.lend(&seat.req);
+                defer lent.end();
+                const cap = mlx.engine.uncapped();
+                defer mlx.engine.capped(cap);
+                m.reserveFor(seat.req.pos) catch |e| log.warn(prefix_log_tag ++ " a parked seat keeps its reserve: {s}\n", .{@errorName(e)});
+                mlx.engine.sync() catch |e| log.warn(prefix_log_tag ++ " a parked seat's cut was not synced: {s}\n", .{@errorName(e)});
+            }
+            return before -| seatBytes(m, i);
+        }
+
+        pub fn releaseSeats(hc: *pc.HotPrefixCache, m: State, want: u64, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits, kv: ?kv_quant_mod.KVQuantConfig) u64 {
+            return Ctrl.releaseSeats(hc, m, want, prompt, has_tools, media_limits, kv);
+        }
+
+        pub fn flushSeats(hc: *pc.HotPrefixCache, m: State, why: []const u8) void {
+            Ctrl.flushSeats(hc, m, why);
+        }
+
+        pub fn reset(m: State) void {
+            m.reset();
+        }
+
+        pub fn stateDigest(m: State, h: *std.crypto.hash.sha2.Sha256, _: mlx.mlx_stream) !void {
+            const r = try m.liveReqConst();
+            h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, r.pos)));
+            const points = try m.gpa.alloc(Point, Spec.modelLayers(m));
+            defer m.gpa.free(points);
+            try m.capturePoint(points);
+            defer freePoints(points);
+            for (points) |row| for (row) |maybe| try restore_dump.feedArray(h, maybe orelse .{ .ctx = null }, m.s);
+        }
+
+        pub fn checkpointsRequired(config: *const model.ModelConfig) bool {
+            _ = config;
+            return true;
+        }
+
+        fn modelOfTrunk(xfm: *trunk.Trunk) ?State {
+            return @field(xfm.arch_state, arch_field).model;
+        }
+
+        pub fn restorePointModel(xfm: *trunk.Trunk) bool {
+            return modelOfTrunk(xfm) != null;
+        }
+
+        pub fn ramBacking(xfm: *trunk.Trunk) prefix_arch.RamBacking {
+            const m = modelOfTrunk(xfm) orelse return .snapshots;
+            return if (m.serves_requests) .seats else .snapshots;
+        }
+
+        pub fn parkedSeatBytes(xfm: *trunk.Trunk, i: usize) ?u64 {
+            const m = modelOfTrunk(xfm) orelse return null;
+            if (!m.serves_requests or i >= m.seats.len) return null;
+            const seat = &m.seats[i];
+            if (seat.holder != null or seat.req.pos == 0) return null;
+            return requestHeldBytes(&seat.req);
+        }
+
+        pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, pos: usize, to_ssd: bool) !?ssm_cache.SSMCheckpoint {
+            const m = modelOfTrunk(xfm) orelse return null;
+            const lent = m.lendFor(Spec.requestOf(ctx));
+            defer if (lent) |l| l.end();
+            if ((try m.liveReqConst()).pos != pos) return Spec.CachePositionMismatch;
+            var cp = try captureKept(allocator, m, pos);
+            if (!to_ssd or pos < kv_disk_cache.MIN_PERSIST_TOKENS) cp.release();
+            return cp;
+        }
+
+        pub fn writeThrough(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, restored: ?kv_disk_cache.RestoredRows, cps: []ssm_cache.SSMCheckpoint, stage: live_points.Stage, s: mlx.mlx_stream) void {
+            Ctrl.writeThroughChain(hc, m, cache, prompt, has_tools, media, hc.takeCommitMeta().media_chain, restored, cps, stage, s);
+        }
+
+        pub fn writeEndPoint(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, tokens: []const u32, has_tools: bool, media: pc.MediaStamp, restored: ?kv_disk_cache.RestoredRows) void {
+            const chain = hc.takeCommitMeta().media_chain;
+            if (hc.disk == null or !hc.ssd_first or tokens.len < kv_disk_cache.MIN_PERSIST_TOKENS) return;
+            const r = m.liveReqConst() catch |e| {
+                log.err(prefix_log_tag ++ " no restore point behind the reply: {s}\n", .{@errorName(e)});
+                return;
+            };
+            if (r.pos != tokens.len) return;
+            const latch = Bridge.Latch.begin();
+            defer latch.drop();
+            var cps = [1]ssm_cache.SSMCheckpoint{captureKept(hc.allocator, m, tokens.len) catch |e| {
+                log.warn(prefix_log_tag ++ " no restore point behind the reply at {d}: {s}\n", .{ tokens.len, @errorName(e) });
+                return;
+            }};
+            defer cps[0].deinit(hc.allocator);
+            Ctrl.writeThroughChain(hc, m, cache, tokens, has_tools, media, chain, restored, &cps, .decode, m.s);
+        }
+
+        pub fn flushLive(hc: *pc.HotPrefixCache, m: State, why: []const u8) void {
+            Ctrl.flushLive(hc, m, why);
+        }
+
+        const FlushCtx = struct {
+            m: State,
+
+            pub fn capture(self: FlushCtx, allocator: std.mem.Allocator, p: *const LivePoint) !ssm_cache.SSMCheckpoint {
+                return captureLive(allocator, self.m, p);
+            }
+
+            pub fn prepare(_: FlushCtx, _: *trunk.KVCache) !void {}
+        };
+
+        pub fn releaseLive(hc: *pc.HotPrefixCache, m: State, why: []const u8) void {
+            Ctrl.releaseLive(hc, m, why);
+        }
+
+        pub fn handover(hc: *pc.HotPrefixCache, m: State, _: mlx.mlx_stream) void {
+            Ctrl.handover(hc, m);
+        }
+
+        pub fn rollbackLive(
+            hc: *pc.HotPrefixCache,
+            m: State,
+            target_cache: *trunk.KVCache,
+            target_moe_seq_offset: *usize,
+            s: mlx.mlx_stream,
+            prompt_ids: []const u32,
+            has_tools: bool,
+            media_limits: kv_disk_cache.MediaLimits,
+            ram_match: ?pc.RamMatch,
+        ) ?pc.LookupResult {
+            return Ctrl.rollbackLive(hc, m, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, ram_match);
+        }
+
+        pub fn captureKept(allocator: std.mem.Allocator, m: State, pos: usize) !ssm_cache.SSMCheckpoint {
+            const r = try m.liveReqConst();
+            if (r.pos != pos) return Spec.CachePositionMismatch;
+            try m.keepLivePoint();
+            const live = r.live_points.items;
+            return captureLive(allocator, m, &live[live.len - 1]);
+        }
+
+        pub fn capture(allocator: std.mem.Allocator, m: State, pos: usize) !ssm_cache.SSMCheckpoint {
+            const points = try allocator.alloc(Point, Spec.modelLayers(m));
+            defer allocator.free(points);
+            try m.capturePoint(points);
+            return pack(allocator, m, points, pos);
+        }
+
+        fn captureLive(allocator: std.mem.Allocator, m: State, p: *const LivePoint) !ssm_cache.SSMCheckpoint {
+            const points = try allocator.alloc(Point, Spec.modelLayers(m));
+            defer allocator.free(points);
+            try m.pointArrays(p, points);
+            errdefer freePoints(points);
+            try m.captureRows(points, p.pos);
+            return pack(allocator, m, points, p.pos);
+        }
+
+        pub fn pack(allocator: std.mem.Allocator, m: State, points: []Point, pos: usize) !ssm_cache.SSMCheckpoint {
+            const first = m.placeholder orelse {
+                freePoints(points);
+                return Spec.CheckpointPlaceholder;
+            };
+            const n = Spec.modelLayers(m);
+            const layers = allocator.alloc(ssm_cache.SSMCacheEntrySnapshot, per_layer * n) catch |err| {
+                freePoints(points);
+                return err;
+            };
+            var done: usize = 0;
+            errdefer {
+                for (layers[0..done]) |l| {
+                    _ = mlx.mlx_array_free(l.conv_state);
+                    _ = mlx.mlx_array_free(l.ssm_state);
+                }
+                freePoints(points);
+                allocator.free(layers);
+            }
+            for (points) |*row| for (snap_slots) |pair| {
+                var none: ?mlx.mlx_array = null;
+                const a = try orPlaceholder(&row[pair[0].?], first);
+                errdefer _ = mlx.mlx_array_free(a);
+                const b = try orPlaceholder(if (pair[1]) |i| &row[i] else &none, first);
+                layers[done] = .{ .conv_state = a, .ssm_state = b, .initialized = true };
+                done += 1;
+            };
+            return .{ .pos = pos, .layers = layers };
+        }
+
+        fn freePoints(points: []Point) void {
+            for (points) |*row| for (row) |*a| if (a.*) |x| {
+                _ = mlx.mlx_array_free(x);
+                a.* = null;
+            };
+        }
+
+        fn orPlaceholder(slot: *?mlx.mlx_array, placeholder: mlx.mlx_array) !mlx.mlx_array {
+            if (slot.*) |a| {
+                slot.* = null;
+                return a;
+            }
+            var again = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(again);
+            try mlx.check(mlx.mlx_array_set(&again, placeholder));
+            return again;
+        }
+
+        fn isPlaceholder(a: mlx.mlx_array) bool {
+            return mlx.mlx_array_dtype(a) == .uint8 and mlx.getShape(a).len == 1 and mlx.mlx_array_size(a) == 1;
+        }
+
+        pub fn reserveRequest(m: State, prompt: usize, max_tokens: u64, past_end: u64) !void {
+            return Ctrl.reserveRequest(m, prompt, max_tokens, past_end);
+        }
+
+        pub fn restore(m: State, cp: *const ssm_cache.SSMCheckpoint, ids: []const u32) !void {
+            const n = Spec.modelLayers(m);
+            if (cp.layers.len != per_layer * n) return Spec.CheckpointMismatch;
+            const points = try m.gpa.alloc(Point, n);
+            defer m.gpa.free(points);
+            for (points, 0..) |*row, l| {
+                row.* = @splat(null);
+                for (snap_slots, 0..) |pair, k| {
+                    const snap = cp.layers[per_layer * l + k];
+                    row[pair[0].?] = if (isPlaceholder(snap.conv_state)) null else snap.conv_state;
+                    if (pair[1]) |i| row[i] = if (isPlaceholder(snap.ssm_state)) null else snap.ssm_state;
+                }
+            }
+            try m.restorePoint(points, cp.pos, ids);
+            if (m.keepsRecord()) m.keepLivePoint() catch |err| log.warn(prefix_log_tag ++ " live point at {d} not kept: {s}\n", .{ cp.pos, @errorName(err) });
+        }
+
+        pub fn restoreEntry(hc: *pc.HotPrefixCache, m: State, e: *pc.Entry, restore_cap: usize, prompt_ids: []const u32) !usize {
+            return Ctrl.restoreEntry(hc, m, e, restore_cap, prompt_ids);
+        }
+
+        pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const model.ModelConfig, model_dir: []const u8, xfm: *trunk.Trunk) !?[]u8 {
+            _ = .{ model_dir, xfm };
+            return cacheBiasDiskLayoutKey(allocator, config);
+        }
+
+        pub const Into = struct {
+            m: State,
+            rows: [max_layers][point_arrays]usize = @splat(@splat(0)),
+            failed: ?anyerror = null,
+
+            fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: prefix_vfs_tensors.Named) anyerror!?[]u8 {
+                const self: *Into = @ptrCast(@alignCast(ctx));
+                if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) return null;
+                const i = snap_slots[li % per_layer][field] orelse return self.fail(Spec.PointMismatch);
+                const l = li / per_layer;
+                const out = self.m.restoreDest(l, i, row, t.dtype, t.shape) catch |e| return self.fail(e);
+                self.rows[l][i] += @intCast(t.shape[0]);
+                return out;
+            }
+
+            fn fail(self: *Into, e: anyerror) anyerror {
+                self.failed = e;
+                return e;
+            }
+        };
+
+        fn planDiskInto(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCache, idx: usize, pos: u32, into: *Into) !*kv_disk_cache.DiskTier.PointJob {
+            const kv = target_cache.config;
+            if (!Spec.acceptsDiskKv(kv)) return Spec.KvWidthUnsupported;
+            try m.restoreBegin(kv, pos);
+            return d.beginPoint(idx, pos, per_layer * Spec.modelLayers(m), .{ .ctx = into, .dest = Into.dest }, m.s) catch |e| return into.failed orelse e;
+        }
+
+        fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCache, job: *kv_disk_cache.DiskTier.PointJob, into: *const Into, ids: []const u32) !void {
+            try d.endPoint(job, target_cache, m.s);
+            try m.restoreEnd(job.pos, ids, into.rows[0..Spec.modelLayers(m)]);
+            if (m.keepsRecord()) m.keepLivePoint() catch |err| log.warn(prefix_log_tag ++ " live point at {d} not kept: {s}\n", .{ job.pos, @errorName(err) });
+        }
+
+        pub fn restoreDiskInto(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCache, idx: usize, pos: u32, ids: []const u32) !void {
+            return Ctrl.restoreDiskInto(d, m, target_cache, idx, pos, ids);
+        }
+
+        pub fn restoreDisk(
+            hc: *pc.HotPrefixCache,
+            d: *kv_disk_cache.DiskTier,
+            m: State,
+            target_cache: *trunk.KVCache,
+            ram_eff: usize,
+            prompt_ids: []const u32,
+            has_tools: bool,
+            media_limits: kv_disk_cache.MediaLimits,
+            dflash_target: ?pc.DflashTarget,
+            s: mlx.mlx_stream,
+        ) ?pc.LookupResult {
+            _ = .{ dflash_target, s };
+            return Ctrl.restoreDisk(hc, d, m, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
+        }
+
+        pub fn planDiskRestore(
+            hc: *pc.HotPrefixCache,
+            d: *kv_disk_cache.DiskTier,
+            m: State,
+            target_cache: *trunk.KVCache,
+            ram_eff: usize,
+            prompt_ids: []const u32,
+            has_tools: bool,
+            media_limits: kv_disk_cache.MediaLimits,
+        ) ?pc.LookupResult {
+            return Ctrl.planDiskRestore(hc, d, m, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
+        }
+
+        pub const Adapter = struct {
+            pub const Model = State;
+            pub const ConstModel = *const Spec.Model;
+            pub const Request = *Spec.Request;
+            pub const Record = Live;
+            pub const WriteThroughCache = *const trunk.KVCache;
+            pub const DiskInto = Into;
+            pub const log_tag = Spec.log_tag;
+            pub const require_ssd_first = false;
+            pub const always_release_on_write_through = true;
+
+            pub fn modelLayers(m: State) u32 {
+                return @intCast(Spec.modelLayers(m));
+            }
+
+            pub fn livesOf(hc: *pc.HotPrefixCache) *Self.Lives {
+                if (comptime !prefix_arch.has(arch_field)) unreachable;
+                return &@field(hc.arch, arch_field);
+            }
+
+            pub fn clearLive(live: *Live, _: *pc.HotPrefixCache, m: State) void {
+                live.clear(m);
+            }
+
+            pub fn seatMatch(live: *const Live, m: ConstModel, i: usize, kv: ?kv_quant_mod.KVQuantConfig, prompt: []const u32, has_tools: bool, cap: usize) ?usize {
+                const seat = &m.seats[i];
+                return (live.servesIdx(&seat.req, kv orelse seat.req.kv, prompt, has_tools, cap) orelse return null).pos;
+            }
+
+            pub fn lendSeat(m: State, i: usize) @TypeOf(m.lend(&m.seats[i].req)) {
+                return m.lend(&m.seats[i].req);
+            }
+
+            pub fn takeSeat(m: State, r: Request, i: usize) void {
+                m.takeSeat(r, i);
+            }
+
+            pub fn dropSeat(m: State, i: usize) void {
+                m.dropSeat(i);
+            }
+
+            pub fn seatBytes(_: *pc.HotPrefixCache, m: ConstModel, i: usize) u64 {
+                return Self.seatBytes(m, i);
+            }
+
+            pub const trimSeat = Self.trimSeat;
+            pub const restoreFromCheckpoint = Self.restore;
+            pub const resetModel = Self.reset;
+            pub const planDiskInto = Self.planDiskInto;
+            pub const installDisk = Self.installDisk;
+
+            pub fn flushStatePos(live: *const Live, m: State) ?usize {
+                const r = m.req();
+                if (live.epoch != r.epoch or live.points.items.len == 0) return null;
+                return r.pos;
+            }
+
+            pub fn makeFlushCtx(_: *kv_disk_cache.DiskTier, m: State) FlushCtx {
+                return .{ .m = m };
+            }
+
+            pub fn flushQuant(_: *const Live, m: State) kv_quant_mod.KVQuantConfig {
+                return m.req().kv;
+            }
+
+            pub fn stateStream(m: State) mlx.mlx_stream {
+                return m.s;
+            }
+
+            pub fn afterFlush(disk: *kv_disk_cache.DiskTier, m: State, f: FlushResult) void {
+                if (f.id) |id| live_points.markOnDisk(m.req().live_points.items, disk, id);
+            }
+
+            pub fn logFlush(why: []const u8, f: FlushResult) void {
+                log.info(Spec.log_tag ++ " live points to SSD ({s}): {d} points to {d}, {d:.2} MB staged\n", .{ why, f.points, f.top, @as(f64, @floatFromInt(f.bytes)) / 1e6 });
+            }
+
+            pub fn dropUnseatedLive(m: State) void {
+                m.dropLive();
+            }
+
+            pub fn unseatedRowsBase(m: State) usize {
+                return m.reqConst().rows_base;
+            }
+
+            pub fn markWrittenOnDisk(live: *Live, m: State, disk: *kv_disk_cache.DiskTier, id: u64) void {
+                for ([_][]LivePoint{ live.points.items, m.req().live_points.items }) |list| live_points.markOnDisk(list, disk, id);
+            }
+
+            pub fn logWriteThrough(prompt_len: usize, _: live_points.Stage, w: WrittenResult) void {
+                log.info(Spec.log_tag ++ " restore points to SSD at {d}: {d:.2} MB staged\n", .{ prompt_len, @as(f64, @floatFromInt(w.bytes)) / 1e6 });
+            }
+
+            pub fn matchLive(live: *Live, m: State, target_cache: *trunk.KVCache, prompt: []const u32, has_tools: bool, cap: usize) ?LiveMatch {
+                const r = m.req();
+                if (live.epoch != r.epoch) {
+                    live.clear(m);
+                    return null;
+                }
+                return live.servesIdx(r, target_cache.config, prompt, has_tools, cap);
+            }
+
+            pub fn beforeRollbackFlush(_: *const Live, m: State, _: []const u32) void {
+                m.dropLive();
+            }
+
+            pub fn rollbackCoveredPos(m: State) usize {
+                return m.req().pos;
+            }
+
+            pub fn applyRollback(_: *pc.HotPrefixCache, live: *Live, m: State, match: LiveMatch, prompt: []const u32) !void {
+                if (match.point_idx) |idx| {
+                    m.rollbackPoint(&live.points.items[idx], prompt.len) catch |err| {
+                        log.warn("  " ++ Spec.log_tag ++ " live state not rolled back: {s}\n", .{@errorName(err)});
+                        live.clear(m);
+                        m.reset();
+                        return err;
+                    };
+                }
+                live.truncateAfterRollback(m, match.pos);
+            }
+
+            pub fn onEntryRestored(hc: *pc.HotPrefixCache, m: State, cp: *const ssm_cache.SSMCheckpoint, _: Bridge.Latch) void {
+                if (liveFor(hc, m)) |live| live.base = cp.pos else m.req().rows_base = cp.pos;
+            }
+
+            pub fn reserveToEnd(m: State, end: usize) !void {
+                const r = try m.liveReq();
+                if (end >= r.pos) try m.reserveFor(end) else r.reach = end;
+            }
+
+            pub fn onDiskRestored(hc: *pc.HotPrefixCache, m: State, entry_id: u64, cp: u32, _: usize, _: u64, _: Bridge.Latch) pc.LookupResult {
+                hc.last_restored_disk_id = entry_id;
+                const r = m.req();
+                if (liveFor(hc, m)) |live| {
+                    live.base = cp;
+                    live.restored_disk = .{ .id = entry_id, .rows = cp };
+                } else r.rows_base = cp;
+                if (r.live_points.items.len > 0) r.live_points.items[r.live_points.items.len - 1].disk_id = entry_id;
+                return Bridge.diskLookupResult(entry_id, cp);
+            }
+
+            pub fn logDiskRestoreFailed(err: anyerror) void {
+                log.warn("  [disk-cache] " ++ Spec.disk_log_name ++ " restore failed: {s}; RAM or cold path\n", .{@errorName(err)});
+            }
+        };
+    };
+}
+
 // ── Host-tier unit tests ──
 
 const testing = std.testing;
