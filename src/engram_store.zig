@@ -1,12 +1,16 @@
 //! Unified small-row SSD table offload primitives (`EngramStore`):
+//! - Unified uncached file open (`openUncachedFd`: `O_RDONLY` + Darwin `F_NOCACHE=1` + `F_RDAHEAD=0`) and
+//!   EINTR-safe `preadExact`.
 //! - Scan-resistant 8-way `RowCache` with a 2-hit Bloom/doorkeeper admission filter (fills cold `EMPTY`
 //!   slots immediately on 1st sighting and gates full-set evictions on 2nd sighting, with 50%-fill aging reset)
 //!   and optional zero-allocation scale omission (`sl == 0`) when scales are RAM-resident.
 //! - Ref-counted `ScaleBuf` for RAM-resident scale sidecars safe across quarantined/detached workers.
 //! - Shared exact-count `ReadPool` / `PoolCore` (`part_cv.signal` + `wake_budget`, zero busy-spin, lazy worker
-//!   spawn, quarantine recovery, batched `InFlightDiag`, and uniform `SUSHI_ENGRAM_THREADS` concurrency cap).
+//!   spawn, quarantine recovery, batched `InFlightDiag`, and uniform `SUSHI_ENGRAM_THREADS` concurrency cap),
+//!   plus `BatchPool` for sorted/deduped narrow & wide small-row gathers.
 //! - Smooth headroom-gated host memory planning (`HostPlan`, `1M -> 4M -> 8M -> 16M` rows/table + resident
-//!   scales + `SUSHI_ENGRAM_CACHE_ROWS` / `SUSHI_ENGRAM_RESIDENT_SCALES` controls).
+//!   scales + `SUSHI_ENGRAM_CACHE_ROWS` / `SUSHI_ENGRAM_RESIDENT_SCALES` controls) and generic RAM-tiered
+//!   single-table `RowCache` sizing (`CacheTier`, `effectiveRamBytes`, `tieredCacheCapRows`, `singleTableRowCacheBytes`).
 //!
 //! Strictly MLX-free and architecture-agnostic so host billing, table loaders, and every model family
 //! share one implementation.
@@ -298,6 +302,60 @@ pub fn hostPlanForLoad(e: Geometry, live_avail: u64) HostPlan {
 /// which a load bills beside the trunk.
 pub fn cacheBytes(e: Geometry) u64 {
     return hostPlan(e).totalBytes();
+}
+
+/// One `(min_ram_bytes, cap_rows)` rung for `tieredCacheCapRows`, ordered ascending by `min_ram_bytes`.
+pub const CacheTier = struct {
+    min_ram_bytes: u64,
+    cap_rows: u64,
+};
+
+/// Default headroom-gated row-cache tiers for a single small-row SSD table
+/// (`< 32 GiB`: off, `32..63 GiB`: 256K, `64..127 GiB`: 512K, `>= 128 GiB`: 1M rows).
+pub const default_single_table_tiers = [_]CacheTier{
+    .{ .min_ram_bytes = 32 << 30, .cap_rows = 256 << 10 },
+    .{ .min_ram_bytes = 64 << 30, .cap_rows = 512 << 10 },
+    .{ .min_ram_bytes = 128 << 30, .cap_rows = 1 << 20 },
+};
+
+/// Effective host RAM ceiling given total physical RAM and an optional budget in tenths of GiB (`0` = uncapped).
+pub fn effectiveRamBytes(total_mem: u64, budget_tenths_gib: u32) u64 {
+    const budget: u64 = if (budget_tenths_gib > 0) (@as(u64, budget_tenths_gib) * (1 << 30)) / 10 else 0;
+    if (budget == 0) return total_mem;
+    return if (total_mem > 0) @min(total_mem, budget) else budget;
+}
+
+/// Selects the highest tier in `tiers` (ordered ascending by `min_ram_bytes`) satisfied by `ram_bytes`,
+/// or `0` when below the first tier.
+pub fn tieredCacheCapRows(ram_bytes: u64, tiers: []const CacheTier) u64 {
+    var cap: u64 = 0;
+    for (tiers) |tier| {
+        if (ram_bytes >= tier.min_ram_bytes) cap = tier.cap_rows else break;
+    }
+    return cap;
+}
+
+/// Resolves the row-cache capacity for `ram_bytes` against `tiers`, honoring `env.cache_rows`
+/// (`SUSHI_ENGRAM_CACHE_ROWS`) when set.
+pub fn tieredCacheCapRowsWithEnv(ram_bytes: u64, tiers: []const CacheTier, env: EnvOverrides) u64 {
+    return env.cache_rows orelse tieredCacheCapRows(ram_bytes, tiers);
+}
+
+/// Host bytes billed by a scale-free (`sl == 0`) `RowCache` for a single table of `table_rows` rows of
+/// `row_bytes` bytes each (`row_bytes <= max_row_bytes`), sized from `ram_bytes`, `tiers`, and `env`.
+pub fn singleTableRowCacheBytes(
+    table_rows: u64,
+    row_bytes: u64,
+    max_row_bytes: u64,
+    ram_bytes: u64,
+    tiers: []const CacheTier,
+    env: EnvOverrides,
+) u64 {
+    if (table_rows == 0 or row_bytes == 0 or row_bytes > max_row_bytes) return 0;
+    const wl = std.math.cast(u32, row_bytes) orelse return 0;
+    const cap_rows = tieredCacheCapRowsWithEnv(ram_bytes, tiers, env);
+    if (cap_rows == 0) return 0;
+    return RowCache.bytesFor(@min(cap_rows, table_rows), wl, 0);
 }
 
 /// Scan-resistant rows held in RAM by row id: 8-way set-associative LRU with a compact 1-bit
@@ -1598,6 +1656,349 @@ pub const ReadPool = struct {
     }
 };
 
+/// Model-agnostic parallel small-row batch reader backed by the shared exact-count `ReadPool`
+/// (zero eagerly spawned threads on boot, zero busy-spin, respects `SUSHI_ENGRAM_THREADS` uniformly).
+/// Sorts and deduplicates row IDs ascending for SSD locality, integrates with an optional `RowCache`
+/// (`sl == 0`), and invokes caller-supplied `ReadSiteFn` / `EmitRowFn` callbacks without knowing any
+/// table format or dequantization math.
+pub const BatchPool = struct {
+    pub const MAX_ROWS = 64;
+    pub const ROW_BUF = 512;
+    pub const WIDE_INSERT_BATCH: usize = 32;
+
+    pub const RowRead = struct {
+        row: i64,
+        dst: usize,
+
+        pub fn less(_: void, a: RowRead, b: RowRead) bool {
+            return a.row < b.row;
+        }
+    };
+
+    /// Reads one `(row_id, region)` payload into `buf`. Returns `false` on out-of-range row or I/O error.
+    pub const ReadSiteFn = *const fn (ctx: *const anyopaque, row_id: i64, region: usize, buf: []u8) bool;
+    /// Emits one raw row payload into every destination index in `refs` (all sharing the same `row`).
+    pub const EmitRowFn = *const fn (ctx: *anyopaque, raw: []const u8, refs: []const RowRead) void;
+
+    gpa: std.mem.Allocator,
+    read_pool: *ReadPool,
+    /// When `false` (tests), forces non-participating condvar wait on `ReadPool.part_done_cv`.
+    caller_participates: bool = true,
+    wide_preads: std.atomic.Value(u64) = .init(0),
+    narrow_preads: std.atomic.Value(u64) = .init(0),
+    condvar_waits: std.atomic.Value(u64) = .init(0),
+    unique_rows: [MAX_ROWS]i64 = undefined,
+    miss_rows: [MAX_ROWS]i64 = undefined,
+    miss_slots: [MAX_ROWS]u8 = undefined,
+    row_slot: [MAX_ROWS]u8 = undefined,
+    bufs: [MAX_ROWS][ROW_BUF]u8 = undefined,
+    failed: std.atomic.Value(u32) = .init(0),
+    /// Fan-out rounds issued.
+    runs: std.atomic.Value(u64) = .init(0),
+
+    pub fn create(gpa: std.mem.Allocator) !*BatchPool {
+        const p = try gpa.create(BatchPool);
+        errdefer gpa.destroy(p);
+        const rp = try ReadPool.create(gpa);
+        p.* = .{ .gpa = gpa, .read_pool = rp };
+        return p;
+    }
+
+    pub fn destroy(self: *BatchPool) void {
+        const gpa = self.gpa;
+        self.read_pool.destroy();
+        gpa.destroy(self);
+    }
+
+    /// Sorts `rows` ascending by row ID, deduplicates into `unique_out[0..n_unique]`,
+    /// and writes `slot_out[orig_idx] = unique_idx` so callers scatter back bit-identically.
+    pub fn planSortedUnique(rows: []const i64, unique_out: []i64, slot_out: []u8) usize {
+        std.debug.assert(rows.len <= MAX_ROWS);
+        if (rows.len == 0) return 0;
+        var order: [MAX_ROWS]RowRead = undefined;
+        for (rows, 0..) |r, i| order[i] = .{ .row = r, .dst = i };
+        std.sort.insertion(RowRead, order[0..rows.len], {}, RowRead.less);
+        var n_unique: usize = 0;
+        for (order[0..rows.len], 0..) |item, k| {
+            if (k == 0 or item.row != order[k - 1].row) {
+                unique_out[n_unique] = item.row;
+                n_unique += 1;
+            }
+            slot_out[item.dst] = @intCast(n_unique - 1);
+        }
+        return n_unique;
+    }
+
+    pub fn slotOf(self: *const BatchPool, idx: usize) usize {
+        return self.row_slot[idx];
+    }
+
+    fn lookupCacheBatch(
+        cache: *RowCache,
+        unique_rows: []const i64,
+        bufs: *[MAX_ROWS][ROW_BUF]u8,
+        miss_rows: []i64,
+        miss_slots: []u8,
+    ) usize {
+        cache.lock();
+        defer cache.unlock();
+        var n_miss: usize = 0;
+        for (unique_rows, 0..) |row, u| {
+            if (cache.lookupI64Locked(row)) |raw| {
+                @memcpy(bufs[u][0..raw.len], raw);
+            } else {
+                miss_rows[n_miss] = row;
+                miss_slots[n_miss] = @intCast(u);
+                n_miss += 1;
+            }
+        }
+        return n_miss;
+    }
+
+    fn insertCacheBatch(
+        cache: *RowCache,
+        miss_rows: []const i64,
+        miss_slots: []const u8,
+        bufs: *const [MAX_ROWS][ROW_BUF]u8,
+    ) void {
+        cache.lock();
+        defer cache.unlock();
+        for (miss_rows, miss_slots) |row, slot| {
+            cache.insertI64Locked(row, bufs[slot][0..cache.wl]);
+        }
+    }
+
+    /// Resolves cached rows in a sorted `refs` slice in-place under one lock, compacting missed runs to `refs[0..n_miss]`.
+    fn filterWideCache(
+        cache: *RowCache,
+        row_bytes: usize,
+        refs: []RowRead,
+        emit_ctx: *anyopaque,
+        emit_row: EmitRowFn,
+    ) usize {
+        if (row_bytes != cache.wl or cache.sl != 0) return refs.len;
+        cache.lock();
+        defer cache.unlock();
+        var miss_len: usize = 0;
+        var i: usize = 0;
+        while (i < refs.len) {
+            const row = refs[i].row;
+            var end = i + 1;
+            while (end < refs.len and refs[end].row == row) : (end += 1) {}
+            if (cache.lookupI64Locked(row)) |raw| {
+                emit_row(emit_ctx, raw, refs[i..end]);
+            } else {
+                for (refs[i..end]) |ref| {
+                    refs[miss_len] = ref;
+                    miss_len += 1;
+                }
+            }
+            i = end;
+        }
+        return miss_len;
+    }
+
+    /// Sorts/dedups `rows` (`<= MAX_ROWS`) ascending, serves hits from `cache` when present, and reads missed
+    /// unique `(row, region)` sites into `self.bufs`; callers read slot `self.slotOf(i)` for caller index `i`.
+    pub fn runNarrow(
+        self: *BatchPool,
+        ctx: *const anyopaque,
+        read_site: ReadSiteFn,
+        regions: usize,
+        cache: ?*RowCache,
+        rows: []const i64,
+    ) bool {
+        if (rows.len == 0 or regions == 0) return true;
+        std.debug.assert(rows.len <= MAX_ROWS);
+        const n_unique = planSortedUnique(rows, &self.unique_rows, &self.row_slot);
+        const active_cache: ?*RowCache = if (cache) |c|
+            if (c.sl == 0 and c.wl > 0 and c.wl <= ROW_BUF) c else null
+        else
+            null;
+        if (active_cache) |c| {
+            const n_miss = lookupCacheBatch(c, self.unique_rows[0..n_unique], &self.bufs, &self.miss_rows, &self.miss_slots);
+            if (n_miss == 0) return true;
+            const ok = self.dispatchNarrow(ctx, read_site, regions, self.miss_rows[0..n_miss], self.miss_slots[0..n_miss]);
+            if (ok) insertCacheBatch(c, self.miss_rows[0..n_miss], self.miss_slots[0..n_miss], &self.bufs);
+            return ok;
+        }
+        for (0..n_unique) |u| self.miss_slots[u] = @intCast(u);
+        return self.dispatchNarrow(ctx, read_site, regions, self.unique_rows[0..n_unique], self.miss_slots[0..n_unique]);
+    }
+
+    /// Sorts/dedups an arbitrarily wide single-region batch (`rows.len` unbounded, `row_bytes <= ROW_BUF`),
+    /// serves hits from `cache` under one lock, reads missed unique rows in parallel across `read_pool`,
+    /// emits each unique row to all of its duplicate destination slots via `emit_row`, and batch-inserts
+    /// misses back into `cache`.
+    pub fn runWide(
+        self: *BatchPool,
+        allocator: std.mem.Allocator,
+        ctx: *const anyopaque,
+        read_site: ReadSiteFn,
+        cache: ?*RowCache,
+        row_bytes: usize,
+        rows: []const i64,
+        emit_ctx: *anyopaque,
+        emit_row: EmitRowFn,
+    ) !bool {
+        if (rows.len == 0) return true;
+        if (row_bytes == 0 or row_bytes > ROW_BUF) return false;
+        const refs = try allocator.alloc(RowRead, rows.len);
+        defer allocator.free(refs);
+        for (refs, rows, 0..) |*ref, row, dst| ref.* = .{ .row = row, .dst = dst };
+        std.mem.sort(RowRead, refs, {}, RowRead.less);
+        const active_cache: ?*RowCache = if (cache) |c|
+            if (c.sl == 0 and c.wl == row_bytes) c else null
+        else
+            null;
+        const miss_refs = if (active_cache) |c|
+            refs[0..filterWideCache(c, row_bytes, refs, emit_ctx, emit_row)]
+        else
+            refs;
+        if (miss_refs.len == 0) return true;
+        return self.dispatchWide(ctx, read_site, active_cache, row_bytes, miss_refs, emit_ctx, emit_row);
+    }
+
+    const NarrowTask = struct {
+        pool: *BatchPool,
+        ctx: *const anyopaque,
+        read_site: ReadSiteFn,
+        regions: usize,
+        rows: []const i64,
+        buf_slots: []const u8,
+
+        fn runPart(raw: *anyopaque, slot: usize, stride: usize, _: usize) bool {
+            const self: *NarrowTask = @ptrCast(@alignCast(raw));
+            const n_rows = self.rows.len;
+            const total = n_rows * self.regions;
+            var reads: u64 = 0;
+            var ok = true;
+            var i = slot;
+            while (i < total) : (i += stride) {
+                const region = i / n_rows;
+                const r_idx = i % n_rows;
+                const dst_slot: usize = self.buf_slots[r_idx];
+                reads += 1;
+                if (!self.read_site(self.ctx, self.rows[r_idx], region, &self.pool.bufs[dst_slot])) {
+                    _ = self.pool.failed.fetchAdd(1, .acq_rel);
+                    ok = false;
+                }
+            }
+            _ = self.pool.narrow_preads.fetchAdd(reads, .monotonic);
+            return ok;
+        }
+    };
+
+    const WideTask = struct {
+        pool: *BatchPool,
+        ctx: *const anyopaque,
+        read_site: ReadSiteFn,
+        cache: ?*RowCache,
+        row_bytes: usize,
+        refs: []const RowRead,
+        emit_ctx: *anyopaque,
+        emit_row: EmitRowFn,
+
+        fn runPart(raw: *anyopaque, slot: usize, stride: usize, _: usize) bool {
+            const self: *WideTask = @ptrCast(@alignCast(raw));
+            const refs = self.refs;
+            const row_bytes = self.row_bytes;
+            std.debug.assert(row_bytes <= ROW_BUF);
+            var batch_rows: [WIDE_INSERT_BATCH]i64 = undefined;
+            var batch_raw: [WIDE_INSERT_BATCH * ROW_BUF]u8 = undefined;
+            var batch_len: usize = 0;
+            var reads: u64 = 0;
+            var ok = true;
+            var i = slot;
+            while (i < refs.len) : (i += stride) {
+                if (i > 0 and refs[i - 1].row == refs[i].row) continue;
+                reads += 1;
+                const row_dst = batch_raw[batch_len * row_bytes ..][0..row_bytes];
+                if (self.read_site(self.ctx, refs[i].row, 0, row_dst)) {
+                    var j = i + 1;
+                    while (j < refs.len and refs[j].row == refs[i].row) : (j += 1) {}
+                    self.emit_row(self.emit_ctx, row_dst, refs[i..j]);
+                    if (self.cache) |c| {
+                        batch_rows[batch_len] = refs[i].row;
+                        batch_len += 1;
+                        if (batch_len == WIDE_INSERT_BATCH) {
+                            c.insertBatchI64(batch_rows[0..batch_len], batch_raw[0 .. batch_len * row_bytes], row_bytes);
+                            batch_len = 0;
+                        }
+                    }
+                } else {
+                    _ = self.pool.failed.fetchAdd(1, .acq_rel);
+                    ok = false;
+                }
+            }
+            if (self.cache) |c| {
+                if (batch_len > 0) {
+                    c.insertBatchI64(batch_rows[0..batch_len], batch_raw[0 .. batch_len * row_bytes], row_bytes);
+                }
+            }
+            _ = self.pool.wide_preads.fetchAdd(reads, .monotonic);
+            return ok;
+        }
+    };
+
+    fn dispatchNarrow(
+        self: *BatchPool,
+        ctx: *const anyopaque,
+        read_site: ReadSiteFn,
+        regions: usize,
+        rows: []const i64,
+        buf_slots: []const u8,
+    ) bool {
+        const total_work = rows.len * regions;
+        if (total_work == 0) return true;
+        _ = self.runs.fetchAdd(1, .monotonic);
+        self.failed.store(0, .release);
+        const active: usize = @min(maxParThreads(), total_work);
+        var task: NarrowTask = .{
+            .pool = self,
+            .ctx = ctx,
+            .read_site = read_site,
+            .regions = regions,
+            .rows = rows,
+            .buf_slots = buf_slots,
+        };
+        if (active == 1 and self.caller_participates) {
+            return NarrowTask.runPart(&task, 0, 1, 0) and self.failed.load(.acquire) == 0;
+        }
+        return self.read_pool.runTasks(&task, NarrowTask.runPart, null, active, self.caller_participates, &self.condvar_waits) and self.failed.load(.acquire) == 0;
+    }
+
+    fn dispatchWide(
+        self: *BatchPool,
+        ctx: *const anyopaque,
+        read_site: ReadSiteFn,
+        cache: ?*RowCache,
+        row_bytes: usize,
+        refs: []const RowRead,
+        emit_ctx: *anyopaque,
+        emit_row: EmitRowFn,
+    ) bool {
+        if (refs.len == 0) return true;
+        _ = self.runs.fetchAdd(1, .monotonic);
+        self.failed.store(0, .release);
+        const active: usize = @min(maxParThreads(), refs.len);
+        var task: WideTask = .{
+            .pool = self,
+            .ctx = ctx,
+            .read_site = read_site,
+            .cache = cache,
+            .row_bytes = row_bytes,
+            .refs = refs,
+            .emit_ctx = emit_ctx,
+            .emit_row = emit_row,
+        };
+        if (active == 1 and self.caller_participates) {
+            return WideTask.runPart(&task, 0, 1, 0) and self.failed.load(.acquire) == 0;
+        }
+        return self.read_pool.runTasks(&task, WideTask.runPart, null, active, self.caller_participates, &self.condvar_waits) and self.failed.load(.acquire) == 0;
+    }
+};
+
 pub const WIDE_READ_ROWS = 4096;
 /// Target max serial `pread` ops per worker thread on latency-critical batches (each disk-scale row = 2 ops,
 /// each resident-scale / BF16 row = 1 op). Keeps `n = 48..144` disk-scale decode/verify misses at `<= 6` ops/thread
@@ -1612,13 +2013,6 @@ var cached_par_threads: std.atomic.Value(u8) = .init(0);
 pub var par_threads_override: ?usize = null;
 /// Tests only: override `envOverrides().cache_rows` without mutating process environment.
 pub var cache_rows_override: ?u64 = null;
-/// Smart `F_RDADVISE` cutoffs:
-/// - Disk-backed scales (2 preads/row): fire async read-ahead whenever `n < 256` (no `parts` cap).
-/// - RAM-resident scales / BF16 (1 pread/row): fire only on narrow batches (`parts <= 4` and `n < 48`),
-///   skipping `__fcntl` overhead on wide parallel batches (`>= 8` parts) that saturate NVMe queue depth.
-pub const ADVISE_BELOW = 48;
-pub const ADVISE_BELOW_DISK = 256;
-pub const ADVISE_MAX_PARTS = 4;
 
 pub fn partBounds(start: usize, end: usize, k: usize, parts: usize) struct { lo: usize, hi: usize } {
     const total = end - start;
@@ -1683,12 +2077,6 @@ pub fn readParts(n: usize) usize {
     return readPartsFor(n, false);
 }
 
-/// Whether a read of `n` rows across `parts` threads should issue Darwin `F_RDADVISE` async read-ahead.
-pub fn shouldAdvise(n: usize, parts: usize, disk_scales: bool) bool {
-    if (disk_scales) return n < ADVISE_BELOW_DISK;
-    return n < ADVISE_BELOW and parts <= ADVISE_MAX_PARTS;
-}
-
 /// Sets or clears `F_NOCACHE` on `fd` on Darwin (notifying `test_hooks.on_fcntl_nocache` in test builds).
 pub fn setFdNoCache(fd: c_int, enable: bool) void {
     if (comptime builtin.is_test) {
@@ -1706,13 +2094,35 @@ pub fn setFdReadahead(fd: c_int, enable: bool) void {
     }
 }
 
-/// macOS `struct radvisory`.
-const Radvisory = extern struct { ra_offset: i64, ra_count: c_int };
+/// Opens `path` read-only with unconditional Darwin `F_NOCACHE=1` and `F_RDAHEAD=0` hints so random
+/// small-row table reads bypass the OS page cache uniformly across every table reader.
+pub fn openUncachedFd(path: [:0]const u8) error{FileNotFound}!std.c.fd_t {
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.FileNotFound;
+    setFdNoCache(fd, true);
+    setFdReadahead(fd, false);
+    return fd;
+}
 
-pub fn rdadvise(fd: c_int, off: u64, len: usize) void {
-    if (comptime !builtin.os.tag.isDarwin()) return;
-    var ra: Radvisory = .{ .ra_offset = @intCast(off), .ra_count = @intCast(len) };
-    _ = std.c.fcntl(fd, std.c.F.RDADVISE, &ra);
+/// Reads exactly `dst.len` bytes from `fd` at `offset`, retrying on `EINTR` and partial reads.
+/// Returns `false` on negative fd, offset overflow, EOF, or I/O error.
+pub fn preadExact(fd: std.c.fd_t, dst: []u8, offset: u64) bool {
+    if (fd < 0) return false;
+    if (dst.len == 0) return true;
+    _ = io_util.checkedOffT(offset, dst.len) orelse return false;
+    var done: usize = 0;
+    while (done < dst.len) {
+        const off = io_util.checkedOffT(offset, done) orelse return false;
+        const n = std.c.pread(fd, dst[done..].ptr, dst.len - done, off);
+        if (n > 0) {
+            done += @intCast(n);
+            continue;
+        }
+        if (n == 0) return false;
+        if (std.posix.errno(n) == .INTR) continue;
+        return false;
+    }
+    return true;
 }
 
 pub const TestHooks = struct {
@@ -2275,5 +2685,190 @@ test "engram_store RowCache guarded prefetch parallel hasAll and tryLookupAllWit
         try testing.expectEqual(saved_tick, cache.tick);
         try testing.expectEqual(saved_hits, cache.hits);
         ids[n_wide - 3] = saved_id;
+    }
+}
+
+test "engram_store openUncachedFd, preadExact, and tiered RowCache sizing helpers" {
+    const testing = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const gib: u64 = 1 << 30;
+
+    // 1. effectiveRamBytes + tieredCacheCapRows + singleTableRowCacheBytes
+    try testing.expectEqual(@as(u64, 128 * gib), effectiveRamBytes(128 * gib, 0));
+    try testing.expectEqual(@as(u64, 48 * gib), effectiveRamBytes(128 * gib, 480));
+    try testing.expectEqual(@as(u64, 128 * gib), effectiveRamBytes(128 * gib, 2560));
+    try testing.expectEqual(@as(u64, 48 * gib), effectiveRamBytes(0, 480));
+
+    try testing.expectEqual(@as(u64, 0), tieredCacheCapRows(0, &default_single_table_tiers));
+    try testing.expectEqual(@as(u64, 0), tieredCacheCapRows(31 * gib, &default_single_table_tiers));
+    try testing.expectEqual(@as(u64, 256 << 10), tieredCacheCapRows(32 * gib, &default_single_table_tiers));
+    try testing.expectEqual(@as(u64, 512 << 10), tieredCacheCapRows(64 * gib, &default_single_table_tiers));
+    try testing.expectEqual(@as(u64, 1 << 20), tieredCacheCapRows(128 * gib, &default_single_table_tiers));
+    try testing.expectEqual(@as(u64, 32 << 10), tieredCacheCapRowsWithEnv(16 * gib, &default_single_table_tiers, .{ .cache_rows = 32 << 10 }));
+
+    try testing.expectEqual(RowCache.bytesFor(256 << 10, 320, 0), singleTableRowCacheBytes(10_000_000, 320, BatchPool.ROW_BUF, 48 * gib, &default_single_table_tiers, .{}));
+    try testing.expectEqual(RowCache.bytesFor(64, 320, 0), singleTableRowCacheBytes(64, 320, BatchPool.ROW_BUF, 128 * gib, &default_single_table_tiers, .{}));
+    try testing.expectEqual(@as(u64, 0), singleTableRowCacheBytes(10_000_000, BatchPool.ROW_BUF + 1, BatchPool.ROW_BUF, 128 * gib, &default_single_table_tiers, .{}));
+    try testing.expectEqual(@as(u64, 0), singleTableRowCacheBytes(10_000_000, @as(u64, std.math.maxInt(u32)) + 1, std.math.maxInt(u64), 128 * gib, &default_single_table_tiers, .{}));
+    try testing.expectEqual(@as(u64, 0), singleTableRowCacheBytes(10_000_000, 320, BatchPool.ROW_BUF, 16 * gib, &default_single_table_tiers, .{}));
+
+    // 2. openUncachedFd + preadExact
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const payload = "0123456789abcdef";
+    try td.dir.writeFile(io, .{ .sub_path = "sample.bin", .data = payload });
+    var root: [std.fs.max_path_bytes]u8 = undefined;
+    const rlen = try td.dir.realPath(io, &root);
+    var full: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&full, "{s}/sample.bin", .{root[0..rlen]}, 0);
+    var missing_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const missing = try std.fmt.bufPrintSentinel(&missing_buf, "{s}/nope.bin", .{root[0..rlen]}, 0);
+
+    try testing.expectError(error.FileNotFound, openUncachedFd(missing));
+
+    const Hook = struct {
+        var enabled: usize = 0;
+        var disabled: usize = 0;
+        fn on(_: c_int, enable: bool) void {
+            if (enable) enabled += 1 else disabled += 1;
+        }
+    };
+    const saved = test_hooks.on_fcntl_nocache;
+    defer test_hooks.on_fcntl_nocache = saved;
+    Hook.enabled = 0;
+    Hook.disabled = 0;
+    test_hooks.on_fcntl_nocache = Hook.on;
+
+    const fd = try openUncachedFd(path);
+    defer _ = std.c.close(fd);
+    try testing.expectEqual(@as(usize, 1), Hook.enabled);
+    try testing.expectEqual(@as(usize, 0), Hook.disabled);
+
+    var out: [6]u8 = undefined;
+    try testing.expect(preadExact(fd, &out, 4));
+    try testing.expectEqualStrings("456789", &out);
+    try testing.expect(!preadExact(fd, &out, 14));
+    try testing.expect(!preadExact(fd, &out, std.math.maxInt(u64)));
+    try testing.expect(!preadExact(fd, &out, @as(u64, @intCast(std.math.maxInt(std.c.off_t)))));
+    try testing.expect(!preadExact(-1, &out, 0));
+}
+
+test "engram_store BatchPool: narrow and wide sorted dedup gathers integrate with RowCache and propagate errors" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    const FakeStore = struct {
+        const N_ROWS = 128;
+        const ROW_LEN = 8;
+
+        fn readSite(_: *const anyopaque, row_id: i64, region: usize, buf: []u8) bool {
+            if (row_id < 0 or row_id >= N_ROWS or region >= 2) return false;
+            const r: u32 = @intCast(row_id);
+            const val: u32 = r *% 37 +% @as(u32, @intCast(region)) *% 1000 +% 7;
+            std.mem.writeInt(u32, buf[region * 4 ..][0..4], val, .little);
+            return true;
+        }
+
+        fn readSingle(_: *const anyopaque, row_id: i64, region: usize, buf: []u8) bool {
+            if (row_id < 0 or row_id >= N_ROWS or region != 0 or buf.len < ROW_LEN) return false;
+            const r: u32 = @intCast(row_id);
+            std.mem.writeInt(u32, buf[0..4], r ^ 0xA5A5_5A5A, .little);
+            std.mem.writeInt(u32, buf[4..8], r *% 13 +% 1, .little);
+            return true;
+        }
+
+        const EmitCtx = struct {
+            out: []u8,
+            fn emit(raw_ctx: *anyopaque, raw: []const u8, refs: []const BatchPool.RowRead) void {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+                for (refs) |ref| @memcpy(self.out[ref.dst * ROW_LEN ..][0..ROW_LEN], raw[0..ROW_LEN]);
+            }
+        };
+    };
+
+    const pool = try BatchPool.create(a);
+    defer pool.destroy();
+    var cache = try RowCache.init(a, 128, FakeStore.ROW_LEN, 0);
+    defer cache.deinit();
+    var dummy: u8 = 0;
+
+    // 1. Narrow 2-region batch with duplicates + RowCache hit on repeat.
+    const narrow_ids = [_]i64{ 19, 3, 19, 50, 3, 7 };
+    try testing.expect(pool.runNarrow(&dummy, FakeStore.readSite, 2, &cache, &narrow_ids));
+    try testing.expectEqual(@as(u64, 1), pool.runs.load(.monotonic));
+    try testing.expectEqual(@as(u64, 4 * 2), pool.narrow_preads.load(.monotonic));
+    for (narrow_ids, 0..) |rid, idx| {
+        const r: u32 = @intCast(rid);
+        const b = &pool.bufs[pool.slotOf(idx)];
+        try testing.expectEqual(r *% 37 +% 7, std.mem.readInt(u32, b[0..4], .little));
+        try testing.expectEqual(r *% 37 +% 1007, std.mem.readInt(u32, b[4..8], .little));
+    }
+    // Repeat narrow batch hits RowCache completely (0 new runs, 0 new preads).
+    try testing.expect(pool.runNarrow(&dummy, FakeStore.readSite, 2, &cache, &narrow_ids));
+    try testing.expectEqual(@as(u64, 1), pool.runs.load(.monotonic));
+    try testing.expectEqual(@as(u64, 8), pool.narrow_preads.load(.monotonic));
+    // Invalid row fails cleanly.
+    try testing.expect(!pool.runNarrow(&dummy, FakeStore.readSite, 2, null, &.{ 0, -1 }));
+
+    // 2. Wide 1-region batch (> MAX_ROWS) with duplicates + RowCache hit on repeat + condvar wait path.
+    var cache2 = try RowCache.init(a, 128, FakeStore.ROW_LEN, 0);
+    defer cache2.deinit();
+    var wide_ids: [100]i64 = undefined;
+    for (&wide_ids, 0..) |*r, i| r.* = @intCast((i * 11 + 5) % 40);
+    const out1 = try a.alloc(u8, wide_ids.len * FakeStore.ROW_LEN);
+    defer a.free(out1);
+    const out2 = try a.alloc(u8, wide_ids.len * FakeStore.ROW_LEN);
+    defer a.free(out2);
+    var emit1: FakeStore.EmitCtx = .{ .out = out1 };
+    var emit2: FakeStore.EmitCtx = .{ .out = out2 };
+
+    pool.caller_participates = false;
+    try testing.expect(try pool.runWide(a, &dummy, FakeStore.readSingle, &cache2, FakeStore.ROW_LEN, &wide_ids, &emit1, FakeStore.EmitCtx.emit));
+    try testing.expectEqual(@as(u64, 40), pool.wide_preads.load(.monotonic));
+    try testing.expect(pool.condvar_waits.load(.monotonic) > 0);
+    for (wide_ids, 0..) |rid, idx| {
+        const r: u32 = @intCast(rid);
+        const slice = out1[idx * FakeStore.ROW_LEN ..][0..FakeStore.ROW_LEN];
+        try testing.expectEqual(r ^ 0xA5A5_5A5A, std.mem.readInt(u32, slice[0..4], .little));
+        try testing.expectEqual(r *% 13 +% 1, std.mem.readInt(u32, slice[4..8], .little));
+    }
+    const runs_before_hit = pool.runs.load(.monotonic);
+    try testing.expect(try pool.runWide(a, &dummy, FakeStore.readSingle, &cache2, FakeStore.ROW_LEN, &wide_ids, &emit2, FakeStore.EmitCtx.emit));
+    try testing.expectEqual(runs_before_hit, pool.runs.load(.monotonic));
+    try testing.expectEqual(@as(u64, 40), pool.wide_preads.load(.monotonic));
+    try testing.expectEqualSlices(u8, out1, out2);
+
+    // 3. Mismatched RowCache geometries (sl != 0, wl == 0, wl != row_bytes, wl > ROW_BUF) must be safely
+    //    bypassed without panicking or corrupting the cache on both runNarrow and runWide.
+    pool.caller_participates = true;
+    {
+        var cache_with_scales = try RowCache.init(a, 16, FakeStore.ROW_LEN, 2);
+        defer cache_with_scales.deinit();
+        var cache_zero_wl = try RowCache.init(a, 16, 0, 0);
+        defer cache_zero_wl.deinit();
+        var cache_oversized = try RowCache.init(a, 16, BatchPool.ROW_BUF + 16, 0);
+        defer cache_oversized.deinit();
+        var cache_smaller_wl = try RowCache.init(a, 16, 4, 0);
+        defer cache_smaller_wl.deinit();
+
+        const preads_narrow0 = pool.narrow_preads.load(.monotonic);
+        try testing.expect(pool.runNarrow(&dummy, FakeStore.readSite, 2, &cache_with_scales, &.{ 1, 2 }));
+        try testing.expect(pool.runNarrow(&dummy, FakeStore.readSite, 2, &cache_zero_wl, &.{ 1, 2 }));
+        try testing.expect(pool.runNarrow(&dummy, FakeStore.readSite, 2, &cache_oversized, &.{ 1, 2 }));
+        try testing.expectEqual(preads_narrow0 + 3 * 4, pool.narrow_preads.load(.monotonic));
+        try testing.expect(!cache_with_scales.hasAll(&.{1}));
+        try testing.expect(!cache_zero_wl.hasAll(&.{1}));
+        try testing.expect(!cache_oversized.hasAll(&.{1}));
+
+        var out_mis: [2 * FakeStore.ROW_LEN]u8 = undefined;
+        var emit_mis: FakeStore.EmitCtx = .{ .out = &out_mis };
+        const preads_wide0 = pool.wide_preads.load(.monotonic);
+        try testing.expect(try pool.runWide(a, &dummy, FakeStore.readSingle, &cache_smaller_wl, FakeStore.ROW_LEN, &.{ 3, 4 }, &emit_mis, FakeStore.EmitCtx.emit));
+        try testing.expect(try pool.runWide(a, &dummy, FakeStore.readSingle, &cache_with_scales, FakeStore.ROW_LEN, &.{ 3, 4 }, &emit_mis, FakeStore.EmitCtx.emit));
+        try testing.expectEqual(preads_wide0 + 4, pool.wide_preads.load(.monotonic));
+        // Neither mismatched cache may have received truncated/corrupted rows.
+        try testing.expect(!cache_smaller_wl.hasAll(&.{3}));
+        try testing.expect(!cache_smaller_wl.hasAll(&.{4}));
+        try testing.expect(!cache_with_scales.hasAll(&.{3}));
     }
 }

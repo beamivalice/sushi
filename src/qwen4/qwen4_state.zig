@@ -358,7 +358,7 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
             };
         }
     }
-    // Once published the state may run its table's warm thread, which `deinit` joins.
+    // Release the opened n-gram table (fd, BatchPool, RowCache) if subsequent init fails.
     errdefer {
         st.deinit();
         allocator.destroy(st);
@@ -368,9 +368,6 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
             log.err("[qwen4] ngram_table.bin geometry {d}x{d} does not match the config ({d} rows, {d} heads x dim)\n", .{ st.table.rows, st.table.dim, st.hash.total_rows, st.hash.n_heads });
             return error.NgramTableMismatch;
         }
-        var gpu_bytes: usize = 0;
-        _ = mlx.mlx_get_active_memory(&gpu_bytes);
-        st.table.calibrateArm();
     }
     // Overlap bulk expert SSD reads with MTP head loading/eval, `ones_hidden`, and `qwen4_cooler.ownBuiltWeights`.
     // Qwen4 does not run `probeReadRate()` / SSD prefetch, so streamed cache warming is always safe here when not skipped.
@@ -408,7 +405,7 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
         try mlx.check(mlx.mlx_full(&ones_hidden.?, &h_shape, 1, one_val, .bfloat16, s));
     }
     if (config.ple_layer_idx >= 0) {
-        log.info("[qwen4] n-gram table {d} rows x {d} ({d}-bit, {s}), PLE at layer {d}, QSA budget {d}/{d}\n", .{ st.table.rows, st.table.dim, st.table.bits, if (st.table.bf16 != null) "sharded pread" else "mmapped", config.ple_layer_idx, config.indexer_budget, config.indexer_compress_ratio });
+        log.info("[qwen4] n-gram table {d} rows x {d} ({d}-bit, {s}), PLE at layer {d}, QSA budget {d}/{d}\n", .{ st.table.rows, st.table.dim, st.table.bits, if (st.table.bf16 != null) "sharded pread" else "direct pread", config.ple_layer_idx, config.indexer_budget, config.indexer_compress_ratio });
     } else {
         log.info("[qwen4] PLE disabled, QSA budget {d}/{d}\n", .{ config.indexer_budget, config.indexer_compress_ratio });
     }

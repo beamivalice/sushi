@@ -328,7 +328,7 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
   lazily).
 - **A RAM tier with no named size holds one session at the working context** (`oneSessionFor`, >= 2 GB, both arms; only
   reachable below the CLI now that RAM retention is opt-in)
-  where the ceiling holds it beside the weights, the n-gram page cache (`page_cache_claim`) and a cold full-context
+  where the ceiling holds it beside the weights, any arch page-cache claims (`bills_policy.pageCacheClaims`) and a cold full-context
   prompt's bill (MiMo refuses rather than evicts); else that room, at most half the bill, so an outgrown session's
   trim copy fits beside it. A flag stands, `2GB` too; context sizing and the chunk pin still read the raw ask.
 - A replacement over the budget sheds ring checkpoints (thinned as above) before the entry goes (`shedRingCheckpoints`).

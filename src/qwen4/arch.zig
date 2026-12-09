@@ -165,10 +165,8 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         try eng.awaitAsyncResidentLoad();
         try eng.awaitAsyncWarmCache();
     }
-    // Commit and synchronously wire Metal residency sets for all weights + resident/warmed expert slabs BEFORE the
-    // background 29.8 GB n-gram page-cache warm starts so wiring never contends with page-cache faulting on request 1.
+    // Commit and synchronously wire Metal residency sets for all weights + resident/warmed expert slabs before serving.
     if (held) mlx.engine.touchSync();
-    if (xfm.arch_state.qwen4.model) |st| st.table.startWarm();
     return xfm;
 }
 

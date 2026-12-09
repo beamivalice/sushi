@@ -175,7 +175,7 @@ const Qwen4LadderHostFixture = struct {
             const v = (prng.random().float(f32) - 0.5) * 2;
             std.mem.writeInt(u16, self.bytes[i * 2 ..][0..2], @truncate(@as(u32, @bitCast(v)) >> 16), .little);
         }
-        self.st = .{ .hash = hash, .table = .{ .map = self.bytes, .rows = hash.total_rows, .dim = dim, .bits = 16, .group_size = 0, .w_off = 0, .s_off = 0, .b_off = 0, .wcols = dim, .scols = 0 } };
+        self.st = .{ .hash = hash, .table = .{ .inline_bytes = self.bytes, .rows = hash.total_rows, .dim = dim, .bits = 16, .group_size = 0, .w_off = 0, .s_off = 0, .b_off = 0, .wcols = dim, .scols = 0 } };
         self.xfm_bytes = @splat(0);
         self.cache_bytes = @splat(0);
         const x = self.xfm();

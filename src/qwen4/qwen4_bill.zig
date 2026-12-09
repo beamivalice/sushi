@@ -11,7 +11,6 @@ const fp8_block = @import("../fp8_block.zig");
 const fp8_int8 = @import("../fp8_int8_nax.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const trunk_mod = @import("../trunk.zig");
-const qwen4_exp = @import("qwen4_exp.zig");
 const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
@@ -204,10 +203,6 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
         .copy_cap = copy_cap,
         .persist_from = persist_from,
     };
-}
-
-pub fn pageCacheClaim() u64 {
-    return qwen4_exp.page_cache_claim.load(.acquire);
 }
 
 /// The keys one QSA layer rebuilds dense from a quantized cache: what a forward of `fwd` rows cannot gather in place.

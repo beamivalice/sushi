@@ -2839,13 +2839,12 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
     const host: []f32 = if (need_host) try self.allocator.alloc(f32, n * emb_dim) else &.{};
     defer if (need_host) self.allocator.free(host);
     var gclk: ProfClock = if (diagEnvOnCached(&qwen4_common.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) ProfClock.init() else undefined;
-    const kv_len: u64 = @intCast(ctx.moe_seq_offset.*);
     if (raw_bf16) {
-        try st.table.gatherBf16Checked(self.allocator, rows, pk, kv_len);
+        try st.table.gatherBf16Checked(self.allocator, rows, pk);
     } else if (direct_quant_bf16) {
-        try st.table.gatherQuantToBf16Checked(rows, pk, kv_len);
+        try st.table.gatherQuantToBf16Checked(rows, pk);
     } else {
-        try st.table.gatherChecked(rows, host, kv_len);
+        try st.table.gatherChecked(rows, host);
     }
     if (diagEnvOnCached(&qwen4_common.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms\n", .{ seq_len, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
     if (need_host) {
@@ -4516,7 +4515,7 @@ test "pleGatherBf16 inside an active Cooler narrow arena waits only for token_id
     var qstate = qwen4_exp.Qwen4State{
         .hash = hash,
         .table = .{
-            .map = map_bytes,
+            .inline_bytes = map_bytes,
             .rows = hash.total_rows,
             .dim = dim,
             .bits = 16,
