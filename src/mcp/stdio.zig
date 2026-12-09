@@ -296,11 +296,6 @@ pub const ServerCtx = struct {
         return .{ .head = info.head, .unread_from_others = info.unread_from_others, .clear_gen = info.clear_gen };
     }
 
-    /// Posts a message to the centralized board using `.auto` delivery mode (back-compat wrapper).
-    pub fn postToBoard(self: *ServerCtx, allocator: std.mem.Allocator, agent: []const u8, text: []const u8) ![]u8 {
-        return self.postToBoardWithMode(allocator, agent, text, .auto);
-    }
-
     /// Posts a message to the centralized board and triggers mention delivery according to `mode`
     /// (`.auto`/`.steer`, `.follow_up`, or `.none`).
     ///
@@ -2829,7 +2824,7 @@ test "mcp_stdio: board_post, board_read, board_wait, cancel, agent_spawn(name) w
         ctx: *ServerCtx,
         fn run(self: @This()) void {
             std.Io.sleep(self.ctx.io, .fromMilliseconds(25), .awake) catch {};
-            if (self.ctx.postToBoard(self.ctx.allocator, "alice", "@coordinator verified!")) |j| {
+            if (self.ctx.postToBoardWithMode(self.ctx.allocator, "alice", "@coordinator verified!", .auto)) |j| {
                 self.ctx.allocator.free(j);
             } else |_| {}
         }

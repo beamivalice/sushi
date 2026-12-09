@@ -1,10 +1,10 @@
 //! Acyclic leaf owning the explicit 3-stage slot exit pipeline for `Scheduler`:
-//!   1. `commitOrSpill`  — close active prefill, idempotently commit prefix/thought-point
+//!   1. `commit`         — close active prefill, idempotently commit prefix/thought-point
 //!                         state to the hot/SSD prefix cache, and optionally flush pending
 //!                         SSD prefix writes.
-//!   2. `recordOutcome`  — settle outcome/spec-stats/arch-meter accounting while slot
+//!   2. `record_outcome` — settle outcome/spec-stats/arch-meter accounting while slot
 //!                         telemetry and generator fields remain live.
-//!   3. `recycleSlot`    — idempotently release pending logits, shared KV views,
+//!   3. `release`        — idempotently release pending logits, shared KV views,
 //!                         prefix-cache checkout, native arch request state, and ledger
 //!                         reservation, perform model-level cleanup, and transition
 //!                         `exec_phase` to `.terminated`.
@@ -46,16 +46,6 @@ pub fn releaseRequestState(slot: *const PrefixSlot, why: []const u8, hooks: *con
     if (!had_ledger and (released_checkout or state_before != state_after)) hooks.sync_parked(slot.model);
 }
 
-/// Idempotently releases request/checkout/ledger state at most once per slot (`slot.state_released`), inside
-/// the model's engine turn. Used directly by error/retry paths that do not hold a `Scheduler`.
-pub fn releaseStateOnce(slot: *const PrefixSlot, reason: []const u8, hooks: *const PrefixHooks) void {
-    const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
-    defer turn.end();
-    if (slot.state_released.*) return;
-    slot.state_released.* = true;
-    releaseRequestState(slot, reason, hooks);
-}
-
 fn flushCancelledDisk(host_opt: ?PrefixHost, slot: *const PrefixSlot, hooks: *const PrefixHooks) void {
     if (slot.model.prefix_cache) |*hc| {
         if (slot.model.handle) |h| {
@@ -68,35 +58,6 @@ fn flushCancelledDisk(host_opt: ?PrefixHost, slot: *const PrefixSlot, hooks: *co
         }
     }
     mlx.settleHandled("[disk-cache] a cancelled request's flush");
-}
-
-/// Stage 1 of the slot exit pipeline (`commitOrSpill`):
-/// Closes any active prefill driver, idempotently commits prefix/thought-point state
-/// (`slot.prefix_committed`, strictly before Stage 3 release), and optionally flushes
-/// pending SSD prefix writes for cancelled cleanup paths.
-pub fn commitOrSpill(
-    host_opt: ?PrefixHost,
-    slot: *const PrefixSlot,
-    mode: FinalizeMode,
-    hooks: *const PrefixHooks,
-    custom_commit: ?CommitHook,
-) void {
-    if (mode.close_prefill) {
-        if (hooks.close_prefill) |close| close(slot.raw);
-    }
-    if (mode.commit and !slot.prefix_committed.*) {
-        slot.prefix_committed.* = true;
-        if (host_opt) |host| {
-            if (custom_commit) |cb| {
-                cb.invoke(host.raw, slot.raw);
-            } else {
-                prefix_ops.commitSlotIfApplicable(host, slot);
-            }
-        }
-    }
-    if (mode.flush_disk_on_commit) {
-        flushCancelledDisk(host_opt, slot, hooks);
-    }
 }
 
 /// Stage 2 of the slot exit pipeline (`recordOutcome`):
@@ -115,32 +76,6 @@ pub fn recordOutcome(
     }
     if (mode.record_cleanup_spec) {
         hooks.finish_spec_at_cleanup(slot.raw);
-    }
-}
-
-/// Stage 3 of the slot exit pipeline (`recycleSlot`):
-/// Resets model tables (when cleaning up), idempotently releases native KV/SSM/spec/checkout/ledger
-/// state (`slot.state_released`), closes model request bookkeeping and publishes reserved bytes,
-/// and transitions `slot.exec_phase` to `.terminated`.
-pub fn recycleSlot(
-    host_opt: ?PrefixHost,
-    slot: *const PrefixSlot,
-    mode: FinalizeMode,
-    hooks: *const PrefixHooks,
-) void {
-    if (mode.cleanup_model_state) {
-        if (slot.model.handle) |h| hooks.reset_tables(arch_handle.trunk(h));
-    }
-    if (mode.release and !slot.state_released.*) {
-        slot.state_released.* = true;
-        releaseRequestState(slot, mode.release_reason, hooks);
-    }
-    if (mode.cleanup_model_state) {
-        if (slot.model.config) |c| hooks.close_request(c);
-        if (host_opt) |host| hooks.publish_model_reserved(host.raw, slot.model);
-    }
-    if (mode.terminate_phase) {
-        slot.enterTerminated();
     }
 }
 
@@ -192,7 +127,7 @@ const ExitBridge = struct {
 };
 
 /// Unified idempotent slot finalizer for paths without a `Scheduler` handle (e.g. `failPrefill`,
-/// `releaseNativeState`): runs Stage 1 (`closePrefill`, no commit) and Stage 3 (`recycleSlot`:
+/// `releaseNativeState`): runs Stage 1 (`closePrefill`, no commit) and Stage 3 (`releaseRequestState`:
 /// release request/checkout/ledger state once and transition `exec_phase` to `.terminated`).
 pub fn finalizeSlotWithoutCommitOnce(slot: *const PrefixSlot, reason: []const u8, hooks: *const PrefixHooks) void {
     const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
@@ -224,7 +159,7 @@ pub fn finalizeSlotWithoutCommitOnce(slot: *const PrefixSlot, reason: []const u8
 
 /// Unified idempotent 3-stage slot exit pipeline for every termination path (`finishSlot`,
 /// `postPrefillTerminalWith`, `cullDecodingWith`, `commitCancelledAtCleanup`, `cleanupSlot`).
-/// Delegates to `slot.runFinalizeOnce`, enforcing strict `commitOrSpill -> recordOutcome -> recycleSlot`
+/// Delegates to `slot.runFinalizeOnce`, enforcing strict `commit -> recordOutcome -> release`
 /// ordering under the model's engine turn and latching `prefix_committed` and `state_released`
 /// independently so each runs at most once.
 pub fn finalizeSlotOnce(
@@ -353,7 +288,7 @@ pub fn commitCancelledAtCleanup(
 
 /// Inference-thread cleanup step for one completed slot before `deinit`.
 /// Applies any deferred hosted error before checking commit eligibility, then runs the unified
-/// 3-stage pipeline (`commitOrSpill -> recordOutcome -> recycleSlot`) to commit/flush a genuine
+/// 3-stage pipeline (`commit -> record_outcome -> release`) to commit/flush a genuine
 /// unfinished cancellation, emit spec stats, reset arch tables, release request/ledger state,
 /// and publish updated model reservation accounting.
 pub fn cleanupSlot(host: PrefixHost, s: *const PrefixSlot) void {

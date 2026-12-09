@@ -887,8 +887,8 @@ test "admission respells a #640 media slot against a text-only record, shifts me
     // Turn 2 media prompt (20 tokens): pre-image text has `merged` (12 tokens) + turn/vision markers (3) +
     // 3 image placeholders at index 15..18 + vision_end + 'q'.
     const prompt = [_]u32{
-        256,       'h', 'i',     257,     256, 'o', 'k', merged, 'd', 'o', 'n', 'e',
-        257,       256, vis_start, img_tok, img_tok, img_tok, vis_end, 'q',
+        256, 'h', 'i',       257,     256,     'o',     'k',     merged, 'd', 'o', 'n', 'e',
+        257, 256, vis_start, img_tok, img_tok, img_tok, vis_end, 'q',
     };
     const mchain = [_]prefix_cache_mod.MediaSpan{.{ .start = 15, .len = 3, .key = k_img1 }};
 
@@ -1110,19 +1110,15 @@ test "admission respells a Turn 3 multi-image slot across image 1 against a Turn
     // Turn 2 cache entry (18 tokens): pre-image-1 text (9 tokens) + image 1 (3 tokens at start=9) +
     // post-image-1 text (6 tokens, also spelled apart with '.', '\n', '\n').
     const record2 = [_]u32{
-        256, 'a', '.', '\n', '\n', 'b', 257, 256, vis_start,
-        img_tok, img_tok, img_tok,
-        vis_end, 'c', '.', '\n', '\n', 'd',
+        256,     'a',     '.',     '\n',    '\n', 'b', 257,  256,  vis_start,
+        img_tok, img_tok, img_tok, vis_end, 'c',  '.', '\n', '\n', 'd',
     };
     // Turn 3 prompt (21 tokens): pre-image-1 has `merged` (image 1 at 7..10), post-image-1 has `merged`,
     // then image 2 at 17..19.
     const prompt3 = [_]u32{
-        256, 'a', merged, 'b', 257, 256, vis_start,
-        img_tok, img_tok, img_tok,
-        vis_end, 'c', merged, 'd',
-        257, 256, vis_start,
-        img_tok, img_tok,
-        vis_end, 'e',
+        256,     'a',     merged,    'b',     257,     256,     vis_start,
+        img_tok, img_tok, img_tok,   vis_end, 'c',     merged,  'd',
+        257,     256,     vis_start, img_tok, img_tok, vis_end, 'e',
     };
     const mchain3 = [_]prefix_cache_mod.MediaSpan{
         .{ .start = 7, .len = 3, .key = k_img1 },
@@ -5398,7 +5394,7 @@ const SlotExitStubSch = struct {
     }
 };
 
-test "slot_exit: 3-stage finalizeSlotOnce enforces commitOrSpill -> recordOutcome -> recycleSlot and idempotency" {
+test "slot_exit: 3-stage finalizeSlotOnce enforces commit -> recordOutcome -> release and idempotency" {
     SlotExitOpsState.reset();
     var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
     defer reg.deinit();
@@ -5444,43 +5440,6 @@ test "slot_exit: 3-stage finalizeSlotOnce enforces commitOrSpill -> recordOutcom
     try testing.expectEqual(@as(usize, 1), SlotExitOpsState.release_state_calls);
     try testing.expectEqual(@as(usize, 1), SlotExitOpsState.request_ended_calls);
     try testing.expectEqual(@as(usize, 1), SlotExitOpsState.sync_parked_calls);
-}
-
-test "slot_exit: standalone commitOrSpill, recordOutcome, and recycleSlot stages execute independently" {
-    SlotExitOpsState.reset();
-    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
-    defer reg.deinit();
-    var sch = SlotExitStubSch{};
-    var cfg: ModelConfig = .{};
-    const model = try reg.registerStub("stages", "stages", 1);
-    model.config = &cfg;
-    defer model.config = null;
-    var slot = SlotExitStubSlot{
-        .model = model,
-        .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
-        .request_bytes = 2048,
-    };
-    const sv = slot.view();
-    const mode: slot_mod.FinalizeMode = .{
-        .commit = true,
-        .record_cleanup_spec = true,
-        .release = true,
-        .cleanup_model_state = true,
-    };
-
-    slot_exit.commitOrSpill(sch.host(), &sv, mode, &slot_exit_stub_hooks, slot_exit_custom_commit);
-    try testing.expect(slot.prefix_committed);
-    try testing.expect(!slot.state_released);
-    try testing.expectEqualStrings("C", SlotExitOpsState.events[0..SlotExitOpsState.events_len]);
-
-    slot_exit.recordOutcome(&sv, mode, &slot_exit_stub_hooks);
-    try testing.expect(!slot.state_released);
-    try testing.expectEqualStrings("CO", SlotExitOpsState.events[0..SlotExitOpsState.events_len]);
-
-    slot_exit.recycleSlot(sch.host(), &sv, mode, &slot_exit_stub_hooks);
-    try testing.expect(slot.state_released);
-    try testing.expect(slot.terminated);
-    try testing.expectEqualStrings("CORESKPZ", SlotExitOpsState.events[0..SlotExitOpsState.events_len]);
 }
 
 test "slot_exit: cull commits open cancellations before release even when commitsAtCull is false" {
@@ -6250,7 +6209,8 @@ test "prefillUnitWithHosted preserves refused_why for failPrefill and prefillUni
     mlx.engine.setRefusal(refusal_msg);
     const err = if (sched_hooks.prefillUnitWithHosted(&sch, &slot, null, null)) |_|
         return error.TestUnexpectedResult
-    else |e| e;
+    else |e|
+        e;
     try t.expectEqual(error.Cancelled, err);
     failPrefill(&slot, err);
     try t.expect(mlx.engine.takeRefusal() == null);

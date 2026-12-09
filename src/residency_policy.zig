@@ -254,17 +254,6 @@ pub fn pickLruVictimPos(
     return best_pos;
 }
 
-/// Convenience wrapper returning the victim's caller `Entry.index`.
-pub fn pickLruVictim(
-    entries: []const Entry,
-    target_index: ?usize,
-    evicted_indices: []const usize,
-    skip_ledger: bool,
-) ?usize {
-    const pos = pickLruVictimPos(entries, target_index, evicted_indices, skip_ledger) orelse return null;
-    return entries[pos].index;
-}
-
 /// Computes the exact binding cap and held bytes beside `incoming` for refusal messaging, matching `planLoad`.
 pub fn refusalBounds(
     policy: Policy,

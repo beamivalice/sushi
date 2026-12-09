@@ -645,7 +645,7 @@ launch flag is gone ([flags](flags.md#removed)). Built-in GLM and DeepSeek words
 ## SSD prefix cache and settings (`/v1/prefix-cache`, `/v1/settings`)
 
 All four routes sit behind `--api-key` like the other admin routes, and a request carrying a foreign `Origin` is a 403
-(`crossOriginRefused`). Code: `src/prefix_cache_admin.zig`, `src/settings_api.zig`.
+(`crossOriginRefusedForPeer`). Code: `src/prefix_cache_admin.zig`, `src/settings_api.zig`.
 
 - `GET /v1/prefix-cache`: `{root, volume:{name,path,free_bytes,total_bytes}|null, total_bytes, namespaces:[{id, bytes, entries,
   newest_mtime (unix s), model|null, stale, held_by_other_process, tier:{used_bytes,cap_bytes,entries,written_bytes}|null}]}`.
@@ -741,7 +741,7 @@ All four routes sit behind `--api-key` like the other admin routes, and a reques
 
 ## Downloads (`/v1/downloads`)
 
-Behind `--api-key` like the other admin routes, a foreign `Origin` is a 403 (`crossOriginRefused`), and every method is
+Behind `--api-key` like the other admin routes, a foreign `Origin` is a 403 (`crossOriginRefusedForPeer`), and every method is
 answered before any model resolves, so a headless server with no model serves them. `POST /v1/downloads` from another
 machine is a 403 unless the server has `--api-key` (`download_progress.startRefused`). Code: `src/downloads.zig` (routes,
 catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte accounting, speed).
@@ -1062,7 +1062,7 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
   The model never supplies `directory`: the page does, from its own per-chat state, so no tool call moves the root.
 - Same-origin rule: `/v1/load-model`, `/v1/unload-model`, `/v1/models/rescan`, `/v1/prefix-cache`, `/v1/prefix-cache/clear`,
   `/v1/settings`, `/metrics/enable`, `/v1/downloads`, `/v1/downloads/cancel`, `/v1/slots/cancel` and the `/v1/responses` WebSocket
-  upgrade answer 403 when the request carries an Origin other than this server's own page (`crossOriginRefused`);
+  upgrade answer 403 when the request carries an Origin other than this server's own page (`crossOriginRefusedForPeer`);
   an explicit bind compares against its host, a wildcard bind against the request's `Host` when that is an IP literal
   (a LAN page is its own page at the address it reached; a DNS name is never trusted, since one rebound to this Mac
   sends itself as both Origin and Host) and against loopback otherwise; requests without an Origin (curl, SDKs) pass,

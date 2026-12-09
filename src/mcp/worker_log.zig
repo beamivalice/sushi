@@ -550,18 +550,6 @@ pub const WorkerLog = struct {
         }
     }
 
-    pub fn queryJson(
-        self: *WorkerLog,
-        allocator: std.mem.Allocator,
-        worker_id: []const u8,
-        worker_name: []const u8,
-        category_filter: ?LogCategory,
-        since_seq: u64,
-        limit_raw: usize,
-    ) ![]u8 {
-        return self.queryJsonWithLive(allocator, worker_id, worker_name, category_filter, since_seq, limit_raw, null);
-    }
-
     pub fn queryJsonWithLive(
         self: *WorkerLog,
         allocator: std.mem.Allocator,
@@ -843,7 +831,7 @@ test "worker_log: ring eviction, category filtering, lifetime counts, and JSONL 
     try std.testing.expectEqual(@as(i64, 522), entries[entries.len - 1].object.get("seq").?.integer);
 
     // Filter by category=usage and since=520.
-    const usage_json = try wl.queryJson(a, "w7", "rev-sushi-641", .usage, 520, 10);
+    const usage_json = try wl.queryJsonWithLive(a, "w7", "rev-sushi-641", .usage, 520, 10, null);
     defer a.free(usage_json);
     var parsed_u = try std.json.parseFromSlice(std.json.Value, a, usage_json, .{});
     defer parsed_u.deinit();

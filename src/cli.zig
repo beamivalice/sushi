@@ -1066,12 +1066,6 @@ fn packChecksOn(allocator: std.mem.Allocator, io: std.Io) bool {
 
 const ListEnv = struct { allocator: std.mem.Allocator, io: std.Io };
 
-/// `sushi list`'s size look for one repo, for the server's Downloads catalog.
-pub fn fetchRepoSize(allocator: std.mem.Allocator, io: std.Io, repo: []const u8) FetchOutcome {
-    var env = ListEnv{ .allocator = allocator, .io = io };
-    return fetchSizeViaCurl(&env, repo);
-}
-
 /// One repo's document for the server's Downloads catalog: its size for the page and its files for the space
 /// pre-check, which bills the listed bytes a folder already holds instead of the folder's own bytes.
 pub const RepoListing = struct { size: u64, files: []hf_pull.RepoFile };

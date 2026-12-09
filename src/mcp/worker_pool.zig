@@ -486,19 +486,6 @@ pub const WorkerPool = struct {
         );
     }
 
-    /// Back-compat wrapper over `deliverBoardNotificationWithMode(..., .auto)`.
-    pub fn deliverBoardNotification(
-        self: *WorkerPool,
-        sender: []const u8,
-        seq: u64,
-        clear_gen: u64,
-        text: []const u8,
-        targets: []const []const u8,
-        mention_all: bool,
-    ) DeliverySummary {
-        return self.deliverBoardNotificationWithMode(sender, seq, clear_gen, text, targets, mention_all, .auto);
-    }
-
     /// Delivers a centralized board `@mention` to matching live workers according to `mode`:
     /// - `.auto` / `.steer`: steer running workers, wake idle/errored workers.
     /// - `.follow_up`: queue follow-up on running workers, wake idle/errored workers.

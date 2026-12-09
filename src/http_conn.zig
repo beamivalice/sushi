@@ -1032,12 +1032,6 @@ fn originMatchesHostCaseInsensitive(origin: []const u8, expected_host: []const u
     return parsed_port == port;
 }
 
-/// Model load/unload/rescan and the Responses WebSocket change server state, so a request that carries an
-/// Origin (a browser) must come from this server's own page; clients that send none (curl, SDKs) pass.
-pub fn crossOriginRefused(method: []const u8, path: []const u8, headers: []const u8, host: []const u8, port: u16) bool {
-    return crossOriginRefusedForPeer(method, path, headers, host, port, false, null);
-}
-
 /// Cross-origin guard with TCP peer locality and this machine's own `.local` mDNS hostname:
 /// - Loopback peers (including `ssh -L <local>:127.0.0.1:<listen>`) are allowed when `Origin` is
 ///   `http://<loopback>[:<p>]` and `Host` names that exact same loopback host and port.
@@ -1703,15 +1697,6 @@ pub fn keyMatches(expected: []const u8, raw_headers: []const u8, raw_path: []con
     return false;
 }
 
-/// True if the request is authorized for the configured `g_api_key` (or no key
-/// is set). Accepts, in order: `Authorization: Bearer <key>`, HTTP Basic (key as
-/// the password), `x-api-key: <key>` (Anthropic), `x-goog-api-key: <key>` (Gemini),
-/// and `?api_key=` / `?key=`.
-pub fn apiKeyAuthorized(raw_headers: []const u8, raw_path: []const u8) bool {
-    const key = server_state.g_api_key orelse return true;
-    return keyMatches(key, raw_headers, raw_path);
-}
-
 /// Pure request-level authorization decision across `--api-key`, `--admin-key`, `--api-key-strict`,
 /// peer locality, route exemption, and admin-route classification:
 /// - Exempt GET/HEAD routes with no body (`/health`, Web UI HTML pages) stay open.
@@ -1750,41 +1735,36 @@ pub fn sendUnauthorized(allocator: std.mem.Allocator, stream: *Conn) !void {
     try sendErrorResponseWithHeaders(allocator, stream, "401 Unauthorized", "authentication_error", "missing or invalid API key", 401, "WWW-Authenticate: Basic realm=\"sushi\"\r\n");
 }
 
-test "apiKeyAuthorized accepts Bearer, x-api-key, Basic, and query param" {
-    const prev = server_state.g_api_key;
-    defer server_state.g_api_key = prev;
-    server_state.g_api_key = "s3cret";
-
+test "requestAuthorized accepts Bearer, x-api-key, Basic, and query param" {
     // Bearer
-    try std.testing.expect(apiKeyAuthorized("Authorization: Bearer s3cret\r\n", "/v1/chat/completions"));
+    try std.testing.expect(requestAuthorized("s3cret", null, false, false, false, false, "Authorization: Bearer s3cret\r\n", "/v1/chat/completions"));
     // x-api-key (Anthropic)
-    try std.testing.expect(apiKeyAuthorized("x-api-key: s3cret\r\n", "/v1/messages"));
+    try std.testing.expect(requestAuthorized("s3cret", null, false, false, false, false, "x-api-key: s3cret\r\n", "/v1/messages"));
     // x-goog-api-key (Gemini)
-    try std.testing.expect(apiKeyAuthorized("x-goog-api-key: s3cret\r\n", "/v1beta/models/m:generateContent"));
-    try std.testing.expect(apiKeyAuthorized("X-Goog-Api-Key: s3cret\r\n", "/v1beta/models/m:streamGenerateContent?alt=sse"));
+    try std.testing.expect(requestAuthorized("s3cret", null, false, false, false, false, "x-goog-api-key: s3cret\r\n", "/v1beta/models/m:generateContent"));
+    try std.testing.expect(requestAuthorized("s3cret", null, false, false, false, false, "X-Goog-Api-Key: s3cret\r\n", "/v1beta/models/m:streamGenerateContent?alt=sse"));
     // Basic — base64("user:s3cret") = "dXNlcjpzM2NyZXQ="
-    try std.testing.expect(apiKeyAuthorized("Authorization: Basic dXNlcjpzM2NyZXQ=\r\n", "/"));
+    try std.testing.expect(requestAuthorized("s3cret", null, false, false, false, false, "Authorization: Basic dXNlcjpzM2NyZXQ=\r\n", "/"));
     // Query param (browser fallback), including percent-encoded parameter names
-    try std.testing.expect(apiKeyAuthorized("", "/metrics.json?api_key=s3cret"));
-    try std.testing.expect(apiKeyAuthorized("", "/metrics?key=s3cret"));
+    try std.testing.expect(requestAuthorized("s3cret", null, false, false, false, false, "", "/metrics.json?api_key=s3cret"));
+    try std.testing.expect(requestAuthorized("s3cret", null, false, false, false, false, "", "/metrics?key=s3cret"));
     try std.testing.expectEqualStrings("s3cret", queryParamValue("/metrics?api%5Fkey=s3cret", "api_key").?);
     try std.testing.expectEqualStrings("s3cret", queryParamValue("/metrics?%6bey=s3cret", "key").?);
-    try std.testing.expect(apiKeyAuthorized("", "/metrics.json?api%5Fkey=s3cret"));
-    try std.testing.expect(apiKeyAuthorized("", "/metrics?%6bey=s3cret"));
-    try std.testing.expect(!apiKeyAuthorized("", "/metrics.json?api%5Fkey=wrong"));
+    try std.testing.expect(requestAuthorized("s3cret", null, false, false, false, false, "", "/metrics.json?api%5Fkey=s3cret"));
+    try std.testing.expect(requestAuthorized("s3cret", null, false, false, false, false, "", "/metrics?%6bey=s3cret"));
+    try std.testing.expect(!requestAuthorized("s3cret", null, false, false, false, false, "", "/metrics.json?api%5Fkey=wrong"));
 
     // Wrong / missing key is rejected
-    try std.testing.expect(!apiKeyAuthorized("Authorization: Bearer wrong\r\n", "/"));
-    try std.testing.expect(!apiKeyAuthorized("x-api-key: nope\r\n", "/"));
-    try std.testing.expect(!apiKeyAuthorized("x-goog-api-key: nope\r\n", "/v1beta/models/m:generateContent"));
+    try std.testing.expect(!requestAuthorized("s3cret", null, false, false, false, false, "Authorization: Bearer wrong\r\n", "/"));
+    try std.testing.expect(!requestAuthorized("s3cret", null, false, false, false, false, "x-api-key: nope\r\n", "/"));
+    try std.testing.expect(!requestAuthorized("s3cret", null, false, false, false, false, "x-goog-api-key: nope\r\n", "/v1beta/models/m:generateContent"));
     // RFC 7235: the auth scheme is case-insensitive.
-    try std.testing.expect(apiKeyAuthorized("authorization: bearer s3cret\r\n", "/v1/models"));
-    try std.testing.expect(apiKeyAuthorized("Authorization: BASIC dXNlcjpzM2NyZXQ=\r\n", "/"));
-    try std.testing.expect(!apiKeyAuthorized("", "/v1/models"));
+    try std.testing.expect(requestAuthorized("s3cret", null, false, false, false, false, "authorization: bearer s3cret\r\n", "/v1/models"));
+    try std.testing.expect(requestAuthorized("s3cret", null, false, false, false, false, "Authorization: BASIC dXNlcjpzM2NyZXQ=\r\n", "/"));
+    try std.testing.expect(!requestAuthorized("s3cret", null, false, false, false, false, "", "/v1/models"));
 
     // No key configured ⇒ always authorized (open mode)
-    server_state.g_api_key = null;
-    try std.testing.expect(apiKeyAuthorized("", "/v1/chat/completions"));
+    try std.testing.expect(requestAuthorized(null, null, false, false, false, false, "", "/v1/chat/completions"));
 }
 
 test "requestAuthorized: --admin-key gates admin routes while keeping LAN inference keyless" {
@@ -2573,7 +2553,7 @@ test "cross-origin policy: a foreign Origin is refused on the state-changing rou
         // The inference routes stay open to any page.
         .{ .method = "POST", .path = "/v1/chat/completions", .headers = "Origin: http://evil.test\r\n", .refused = false },
         .{ .method = "GET", .path = "/v1/responses", .headers = "Origin: http://evil.test\r\n", .refused = false },
-    }) |c| try t.expectEqual(c.refused, crossOriginRefused(c.method, c.path, c.headers, c.host, 12345));
+    }) |c| try t.expectEqual(c.refused, crossOriginRefusedForPeer(c.method, c.path, c.headers, c.host, 12345, false, null));
 }
 
 test "cross-origin policy: SSH loopback port-forward allows exact Origin == http://Host and refuses cross-port CSRF" {

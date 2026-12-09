@@ -1686,20 +1686,6 @@ pub const ModelRegistry = struct {
         self.state_cond.broadcast(self.io);
     }
 
-    /// Phase D: count of currently-loaded (`.ready` or `.evicting`) entries.
-    /// Caller holds `mutex`. Used by the cap-check before starting a load.
-    /// What the count cap holds: models resident or being evicted, and those another load than `exclude_id`'s has
-    /// claimed, which turn resident when it ends. Caller holds `mutex`.
-    pub fn countHeldLocked(self: *const ModelRegistry, exclude_id: []const u8) u32 {
-        var n: u32 = self.countLoadedLocked();
-        var it = self.entries.valueIterator();
-        while (@constCast(&it).next()) |entry_ptr| {
-            const entry = entry_ptr.*;
-            if (entry.state == .loading and !std.mem.eql(u8, entry.id, exclude_id)) n += 1;
-        }
-        return n;
-    }
-
     /// A load of another model than `entry` is in flight. Caller holds `mutex`.
     pub fn otherLoadInFlightLocked(self: *const ModelRegistry, entry: *const LoadedModel) bool {
         var it = self.entries.valueIterator();
@@ -2272,18 +2258,6 @@ pub const ModelRegistry = struct {
     /// reservation), for refusal text that names the exact same figure `planEvictionsLocked` checked. Caller holds `mutex`.
     pub fn heldMemBesideLocked(self: *const ModelRegistry, exclude_id: []const u8, incoming_estimate: u64) u64 {
         return self.memCapForRefusalLocked(exclude_id, incoming_estimate).held;
-    }
-
-    /// What every resident load on the ledger adds to a reading past its bytes: its seqlock-atomic post-cede floor
-    /// (`postCedeUnseen`), matching preflight. Caller holds `mutex`.
-    pub fn ledgerUnseenLocked(self: *const ModelRegistry, exclude_id: []const u8) u64 {
-        var total: u64 = 0;
-        var it = self.entries.valueIterator();
-        while (@constCast(&it).next()) |entry_ptr| {
-            const entry = entry_ptr.*;
-            if (entry.state == .ready and !std.mem.eql(u8, entry.id, exclude_id)) total +|= ledgerUnseenOf(entry);
-        }
-        return total;
     }
 
     /// Total bytes ready ledger donors (excluding `exclude_id`) can cede above their seal floors once parked state is
