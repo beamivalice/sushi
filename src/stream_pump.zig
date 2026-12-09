@@ -351,7 +351,8 @@ pub fn runRawTokenPump(
         if (has_token_progress and !progress_final) {
             progress_final = true;
             if (ts.slot) |s| {
-                sink.onTokenProgress(s) catch {
+                sink.onTokenProgress(s) catch |err| {
+                    if (@as(anyerror, err) == error.OutOfMemory) return error.OutOfMemory;
                     generation_stream.logClientCancel("progress write failed (client disconnected)", job.request_id);
                     s.cancel();
                     client_gone = true;
@@ -493,7 +494,8 @@ fn handleIdle(
     }
     if (has_idle_progress and !progress_final and ts.delivered == 0) {
         if (ts.slot) |s| {
-            const sent = sink.onIdleProgress(s) catch {
+            const sent = sink.onIdleProgress(s) catch |err| {
+                if (@as(anyerror, err) == error.OutOfMemory) return error.OutOfMemory;
                 generation_stream.logClientCancel("progress write failed (client disconnected)", cfg.request_id);
                 s.cancel();
                 return true;
@@ -584,7 +586,8 @@ pub fn run(
         if (has_token_progress and !progress_final) {
             progress_final = true;
             if (ts.slot) |s| {
-                sink.onTokenProgress(s) catch {
+                sink.onTokenProgress(s) catch |err| {
+                    if (@as(anyerror, err) == error.OutOfMemory) return error.OutOfMemory;
                     generation_stream.logClientCancel("progress write failed (client disconnected)", cfg.request_id);
                     s.cancel();
                     client_gone = true;
@@ -1481,5 +1484,91 @@ test "StreamPump.run: O(1) steady-state allocations over 1,000 streamed tokens w
         try testing.expectEqual(@as(usize, 1000), sink.content_bytes);
         // Must be O(1) warmup allocations, far below O(N) per-token allocations.
         try testing.expect(counter.alloc_count + counter.remap_count < 32);
+    }
+}
+
+test "StreamPump.run propagates OutOfMemory from onTokenProgress while classifying WriteFailed as client_disconnect" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos = [_]u32{tok.specialTokenId("<|im_end|>").?};
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 4);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const ProgressFailSink = struct {
+        fail_err: anyerror,
+        pub fn emitEvents(_: *@This(), _: []const reply_stream.Event) anyerror!void {}
+        pub fn onTokenProgress(self: *@This(), _: *const scheduler_mod.Slot) anyerror!void {
+            return self.fail_err;
+        }
+    };
+
+    // OutOfMemory must propagate and must not cancel the slot as client_disconnect.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer {
+            _ = std.c.close(sv[0]);
+            _ = std.c.close(sv[1]);
+        }
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        const prompt = [_]u32{'a'};
+        var sub = try submitStreamSlot(&sch, &tok, .{ .model = &lm, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &eos, .max_tokens = 8 }, .regular, &eos, null);
+        defer sub.deinit(a, &sch);
+        sub.slot.pushToken('x');
+        sub.slot.markFinished("stop");
+
+        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+        defer rs.deinit(a);
+        var sink = ProgressFailSink{ .fail_err = error.OutOfMemory };
+        try testing.expectError(error.OutOfMemory, run(a, &conn, &sub.ts, &rs, .{ .request_id = 301, .tok = &tok, .sch = &sch }, &sink));
+        try testing.expect(!sub.slot.cancelled.load(.acquire));
+    }
+
+    // WriteFailed must cancel the slot and report client_disconnect.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer {
+            _ = std.c.close(sv[0]);
+            _ = std.c.close(sv[1]);
+        }
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        const prompt = [_]u32{'a'};
+        var sub = try submitStreamSlot(&sch, &tok, .{ .model = &lm, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &eos, .max_tokens = 8 }, .regular, &eos, null);
+        defer sub.deinit(a, &sch);
+        sub.slot.pushToken('x');
+        sub.slot.markFinished("stop");
+
+        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+        defer rs.deinit(a);
+        var sink = ProgressFailSink{ .fail_err = error.WriteFailed };
+        var pr = try run(a, &conn, &sub.ts, &rs, .{ .request_id = 302, .tok = &tok, .sch = &sch }, &sink);
+        defer pr.deinit(a);
+        try testing.expect(pr.client_gone);
+        try testing.expect(sub.slot.cancelled.load(.acquire));
+        try testing.expectEqualStrings("client_disconnect", pr.finish_reason);
     }
 }

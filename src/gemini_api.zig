@@ -591,7 +591,6 @@ fn handleGeminiStreaming(
     include_thoughts: bool,
     alt_mode: gemini.AltMode,
 ) !void {
-    const rctx = try stream_pump.SurfaceReplyContext.fromJob(allocator, job);
     var rs_opt: ?reply_stream.ReplyStream = null;
     defer if (rs_opt) |*rs| rs.deinit(allocator);
 
@@ -609,7 +608,6 @@ fn handleGeminiStreaming(
         .capture_token_ids = true,
         .capture_delivered_reasoning = true,
         .log_spec_label = null,
-        .reply_ctx = rctx,
     }, &rs_opt, &sink);
     defer pr.deinit(allocator);
     const rs = &rs_opt.?;
@@ -627,7 +625,7 @@ fn handleGeminiStreaming(
 
     if (!pr.client_gone) {
         const thoughts_tokens: u32 = @intCast(
-            generation_stream.reasoningTokens(allocator, job.tok, rctx.reading, rctx.opens_think, pr.generated_ids.items, rs.delivered_reasoning.items) catch 0,
+            generation_stream.reasoningTokens(allocator, job.tok, rs.cfg.reading, rs.cfg.prompt_opened_think, pr.generated_ids.items, rs.delivered_reasoning.items) catch 0,
         );
         try sink.emitFormattedChunk(.{
             .finish_reason = gemini.finishReason(finish_reason),

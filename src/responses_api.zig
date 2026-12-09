@@ -23,7 +23,7 @@ const model_settings = @import("model_settings.zig");
 const generation_stream = @import("generation_stream.zig");
 const http_conn = @import("http_conn.zig");
 const ws_mod = @import("ws.zig");
-const bills = @import("bills.zig");
+const bills = @import("billing/root.zig");
 const request_arm = @import("request_arm.zig");
 const request_admission = @import("request_admission.zig");
 const request_ingress = @import("request_ingress.zig");
@@ -1185,24 +1185,27 @@ fn appendFunctionToolEcho(jw: *JsonWriter, scratch: std.mem.Allocator, tool: std
     try jw.endObject();
 }
 
-fn renderResponsesToolsEcho(allocator: std.mem.Allocator, tools_val: ?std.json.Value) ![]const u8 {
+fn renderResponsesToolsEcho(allocator: std.mem.Allocator, tools_val: ?std.json.Value) error{OutOfMemory}![]const u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    var jw = JsonWriter.init(&out.writer);
-    try jw.beginArray();
-    if (tools_val) |tv| if (tv == .array) {
-        for (tv.array.items) |tool_val| {
-            if (tool_val != .object) continue;
-            const tool = tool_val.object;
-            const t = if (tool.get("type")) |x| (if (x == .string) x.string else "") else "";
-            if (std.mem.eql(u8, t, "function")) {
-                try appendFunctionToolEcho(&jw, allocator, tool);
-            } else if (std.mem.eql(u8, t, "namespace")) {
-                try writeNamespaceToolEcho(&jw, allocator, tool);
-            }
+    _ = try json_text.writeAllocating(&out, .{ allocator, tools_val }, struct {
+        fn build(jw: *JsonWriter, alloc: std.mem.Allocator, tv_opt: ?std.json.Value) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginArray();
+            if (tv_opt) |tv| if (tv == .array) {
+                for (tv.array.items) |tool_val| {
+                    if (tool_val != .object) continue;
+                    const tool = tool_val.object;
+                    const t = if (tool.get("type")) |x| (if (x == .string) x.string else "") else "";
+                    if (std.mem.eql(u8, t, "function")) {
+                        try appendFunctionToolEcho(jw, alloc, tool);
+                    } else if (std.mem.eql(u8, t, "namespace")) {
+                        try writeNamespaceToolEcho(jw, alloc, tool);
+                    }
+                }
+            };
+            try jw.endArray();
         }
-    };
-    try jw.endArray();
+    }.build);
     return out.toOwnedSlice();
 }
 
@@ -1374,7 +1377,6 @@ fn buildResponsesEnvelope(
 ) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    var jw = JsonWriter.init(&out.writer);
 
     const input_tokens = if (usage) |u| u.input_tokens else 0;
     const cached_input_tokens = if (usage) |u| u.cached_input_tokens else 0;
@@ -1383,57 +1385,92 @@ fn buildResponsesEnvelope(
     const timings_obj = try generation_stream.formatTimingsObject(allocator, input_tokens, cached_input_tokens, completion_tokens_for_timings, prefill_ns, decode_ns, tokenize_ns);
     defer allocator.free(timings_obj);
 
-    try jw.beginObject();
-    try jw.fieldRaw("id", esc_resp_id);
-    try jw.fieldStr("object", "response");
-    try jw.fieldInt("created_at", io_util.nowSecs(io));
-    if (completed) try jw.fieldInt("completed_at", io_util.nowSecs(io)) else try jw.fieldNull("completed_at");
-    try jw.fieldStr("status", status_str);
-    if (incomplete) try jw.fieldRaw("incomplete_details", "{\"reason\":\"max_output_tokens\"}") else try jw.fieldNull("incomplete_details");
-    try jw.rawTail(details_field);
-    try jw.fieldRaw("model", esc_model);
-    try jw.fieldOptGenerated("previous_response_id", allocator, prev_id);
-    try jw.fieldOptGenerated("instructions", allocator, echo.instructions);
-    try jw.fieldRaw("output", output_json);
-    try jw.fieldNull("error");
-    try jw.fieldRaw("tools", echo.tools_json);
-    try jw.fieldRaw("tool_choice", echo.tool_choice_json);
-    try jw.fieldStr("truncation", echo.truncation);
-    try jw.fieldBool("parallel_tool_calls", echo.parallel_tool_calls);
-    try jw.fieldRaw("text", echo.text_json);
-    try jw.fieldFloat("top_p", echo.top_p);
-    try jw.fieldFloat("presence_penalty", echo.presence_penalty);
-    try jw.fieldFloat("frequency_penalty", echo.frequency_penalty);
-    try jw.fieldInt("top_logprobs", echo.top_logprobs);
-    try jw.fieldFloat("temperature", echo.temperature);
-    try jw.fieldRaw("reasoning", echo.reasoning_json);
+    _ = try json_text.writeAllocating(&out, .{
+        io,
+        allocator,
+        esc_resp_id,
+        esc_model,
+        status_str,
+        output_json,
+        usage,
+        should_store,
+        prev_id,
+        incomplete,
+        completed,
+        details_field,
+        echo,
+        timings_obj,
+    }, struct {
+        fn build(
+            jw: *JsonWriter,
+            io_arg: std.Io,
+            alloc: std.mem.Allocator,
+            resp_id_json: []const u8,
+            model_json: []const u8,
+            status_arg: []const u8,
+            output_arg: []const u8,
+            usage_arg: ?ResponsesUsage,
+            store_arg: bool,
+            prev_id_arg: ?[]const u8,
+            incomplete_arg: bool,
+            completed_arg: bool,
+            details_arg: []const u8,
+            echo_arg: ResponseEcho,
+            timings_arg: []const u8,
+        ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldRaw("id", resp_id_json);
+            try jw.fieldStr("object", "response");
+            try jw.fieldInt("created_at", io_util.nowSecs(io_arg));
+            if (completed_arg) try jw.fieldInt("completed_at", io_util.nowSecs(io_arg)) else try jw.fieldNull("completed_at");
+            try jw.fieldStr("status", status_arg);
+            if (incomplete_arg) try jw.fieldRaw("incomplete_details", "{\"reason\":\"max_output_tokens\"}") else try jw.fieldNull("incomplete_details");
+            try jw.rawTail(details_arg);
+            try jw.fieldRaw("model", model_json);
+            try jw.fieldOptGenerated("previous_response_id", alloc, prev_id_arg);
+            try jw.fieldOptGenerated("instructions", alloc, echo_arg.instructions);
+            try jw.fieldRaw("output", output_arg);
+            try jw.fieldNull("error");
+            try jw.fieldRaw("tools", echo_arg.tools_json);
+            try jw.fieldRaw("tool_choice", echo_arg.tool_choice_json);
+            try jw.fieldStr("truncation", echo_arg.truncation);
+            try jw.fieldBool("parallel_tool_calls", echo_arg.parallel_tool_calls);
+            try jw.fieldRaw("text", echo_arg.text_json);
+            try jw.fieldFloat("top_p", echo_arg.top_p);
+            try jw.fieldFloat("presence_penalty", echo_arg.presence_penalty);
+            try jw.fieldFloat("frequency_penalty", echo_arg.frequency_penalty);
+            try jw.fieldInt("top_logprobs", echo_arg.top_logprobs);
+            try jw.fieldFloat("temperature", echo_arg.temperature);
+            try jw.fieldRaw("reasoning", echo_arg.reasoning_json);
 
-    if (usage) |u| {
-        try jw.beginObjectField("usage");
-        try jw.fieldInt("input_tokens", u.input_tokens);
-        try jw.fieldInt("output_tokens", u.output_tokens);
-        try jw.fieldInt("total_tokens", u.input_tokens + u.output_tokens);
-        try jw.beginObjectField("input_tokens_details");
-        try jw.fieldInt("cached_tokens", u.cached_input_tokens);
-        try jw.endObject();
-        try jw.beginObjectField("output_tokens_details");
-        try jw.fieldInt("reasoning_tokens", u.reasoning_output_tokens);
-        try jw.endObject();
-        try jw.endObject();
-    } else {
-        try jw.fieldNull("usage");
-    }
+            if (usage_arg) |u| {
+                try jw.beginObjectField("usage");
+                try jw.fieldInt("input_tokens", u.input_tokens);
+                try jw.fieldInt("output_tokens", u.output_tokens);
+                try jw.fieldInt("total_tokens", u.input_tokens + u.output_tokens);
+                try jw.beginObjectField("input_tokens_details");
+                try jw.fieldInt("cached_tokens", u.cached_input_tokens);
+                try jw.endObject();
+                try jw.beginObjectField("output_tokens_details");
+                try jw.fieldInt("reasoning_tokens", u.reasoning_output_tokens);
+                try jw.endObject();
+                try jw.endObject();
+            } else {
+                try jw.fieldNull("usage");
+            }
 
-    try jw.fieldOptInt("max_output_tokens", echo.max_output_tokens);
-    try jw.fieldOptInt("max_tool_calls", echo.max_tool_calls);
-    try jw.fieldBool("store", should_store);
-    try jw.fieldBool("background", echo.background);
-    try jw.fieldGenerated("service_tier", allocator, echo.service_tier);
-    try jw.fieldRaw("metadata", echo.metadata_json);
-    try jw.fieldOptGenerated("safety_identifier", allocator, echo.safety_identifier);
-    try jw.fieldOptGenerated("prompt_cache_key", allocator, echo.prompt_cache_key);
-    if (timings_obj.len > 0) try jw.fieldRaw("timings", timings_obj);
-    try jw.endObject();
+            try jw.fieldOptInt("max_output_tokens", echo_arg.max_output_tokens);
+            try jw.fieldOptInt("max_tool_calls", echo_arg.max_tool_calls);
+            try jw.fieldBool("store", store_arg);
+            try jw.fieldBool("background", echo_arg.background);
+            try jw.fieldGenerated("service_tier", alloc, echo_arg.service_tier);
+            try jw.fieldRaw("metadata", echo_arg.metadata_json);
+            try jw.fieldOptGenerated("safety_identifier", alloc, echo_arg.safety_identifier);
+            try jw.fieldOptGenerated("prompt_cache_key", alloc, echo_arg.prompt_cache_key);
+            if (timings_arg.len > 0) try jw.fieldRaw("timings", timings_arg);
+            try jw.endObject();
+        }
+    }.build);
     return out.toOwnedSlice();
 }
 
@@ -1448,28 +1485,33 @@ fn emitResponsesReasoningStart(
 ) !void {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    var jw = JsonWriter.init(&out.writer);
-    try jw.beginObject();
-    try jw.fieldStr("type", "response.output_item.added");
-    try jw.fieldInt("output_index", output_index);
-    try jw.beginObjectField("item");
-    try jw.fieldStr("type", "reasoning");
-    try jw.fieldGenerated("id", allocator, item_id);
-    try jw.fieldRaw("summary", "[]");
-    try jw.endObject();
-    try jw.endObject();
-    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_item.added", out.written());
+    const item_added = try json_text.writeAllocating(&out, .{ allocator, output_index, item_id }, struct {
+        fn build(jw: *JsonWriter, alloc: std.mem.Allocator, idx: u32, id: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldStr("type", "response.output_item.added");
+            try jw.fieldInt("output_index", idx);
+            try jw.beginObjectField("item");
+            try jw.fieldStr("type", "reasoning");
+            try jw.fieldGenerated("id", alloc, id);
+            try jw.fieldRaw("summary", "[]");
+            try jw.endObject();
+            try jw.endObject();
+        }
+    }.build);
+    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_item.added", item_added);
 
-    out.clearRetainingCapacity();
-    jw = JsonWriter.init(&out.writer);
-    try jw.beginObject();
-    try jw.fieldStr("type", "response.reasoning_summary_part.added");
-    try jw.fieldGenerated("item_id", allocator, item_id);
-    try jw.fieldInt("output_index", output_index);
-    try jw.fieldInt("summary_index", @as(u32, 0));
-    try jw.fieldRaw("part", "{\"type\":\"summary_text\",\"text\":\"\"}");
-    try jw.endObject();
-    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_part.added", out.written());
+    const part_added = try json_text.writeAllocating(&out, .{ allocator, output_index, item_id }, struct {
+        fn build(jw: *JsonWriter, alloc: std.mem.Allocator, idx: u32, id: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldStr("type", "response.reasoning_summary_part.added");
+            try jw.fieldGenerated("item_id", alloc, id);
+            try jw.fieldInt("output_index", idx);
+            try jw.fieldInt("summary_index", @as(u32, 0));
+            try jw.fieldRaw("part", "{\"type\":\"summary_text\",\"text\":\"\"}");
+            try jw.endObject();
+        }
+    }.build);
+    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_part.added", part_added);
 }
 
 /// Whether output[] lists the reasoning item before the message: keeps the live wire order when both
@@ -1857,47 +1899,54 @@ fn emitResponsesReasoningEnd(
 ) !void {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    var jw = JsonWriter.init(&out.writer);
-    try jw.beginObject();
-    try jw.fieldStr("type", "response.reasoning_summary_text.done");
-    try jw.fieldGenerated("item_id", allocator, item_id);
-    try jw.fieldInt("output_index", output_index);
-    try jw.fieldInt("summary_index", @as(u32, 0));
-    try jw.fieldGenerated("text", allocator, full_text);
-    try jw.endObject();
-    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_text.done", out.written());
+    const done_ev = try json_text.writeAllocating(&out, .{ allocator, output_index, item_id, full_text }, struct {
+        fn build(jw: *JsonWriter, alloc: std.mem.Allocator, idx: u32, id: []const u8, text: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldStr("type", "response.reasoning_summary_text.done");
+            try jw.fieldGenerated("item_id", alloc, id);
+            try jw.fieldInt("output_index", idx);
+            try jw.fieldInt("summary_index", @as(u32, 0));
+            try jw.fieldGenerated("text", alloc, text);
+            try jw.endObject();
+        }
+    }.build);
+    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_text.done", done_ev);
 
-    out.clearRetainingCapacity();
-    jw = JsonWriter.init(&out.writer);
-    try jw.beginObject();
-    try jw.fieldStr("type", "response.reasoning_summary_part.done");
-    try jw.fieldGenerated("item_id", allocator, item_id);
-    try jw.fieldInt("output_index", output_index);
-    try jw.fieldInt("summary_index", @as(u32, 0));
-    try jw.beginObjectField("part");
-    try jw.fieldStr("type", "summary_text");
-    try jw.fieldGenerated("text", allocator, full_text);
-    try jw.endObject();
-    try jw.endObject();
-    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_part.done", out.written());
+    const part_done = try json_text.writeAllocating(&out, .{ allocator, output_index, item_id, full_text }, struct {
+        fn build(jw: *JsonWriter, alloc: std.mem.Allocator, idx: u32, id: []const u8, text: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldStr("type", "response.reasoning_summary_part.done");
+            try jw.fieldGenerated("item_id", alloc, id);
+            try jw.fieldInt("output_index", idx);
+            try jw.fieldInt("summary_index", @as(u32, 0));
+            try jw.beginObjectField("part");
+            try jw.fieldStr("type", "summary_text");
+            try jw.fieldGenerated("text", alloc, text);
+            try jw.endObject();
+            try jw.endObject();
+        }
+    }.build);
+    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_part.done", part_done);
 
-    out.clearRetainingCapacity();
-    jw = JsonWriter.init(&out.writer);
-    try jw.beginObject();
-    try jw.fieldStr("type", "response.output_item.done");
-    try jw.fieldInt("output_index", output_index);
-    try jw.beginObjectField("item");
-    try jw.fieldStr("type", "reasoning");
-    try jw.fieldGenerated("id", allocator, item_id);
-    try jw.beginArrayField("summary");
-    try jw.beginObject();
-    try jw.fieldStr("type", "summary_text");
-    try jw.fieldGenerated("text", allocator, full_text);
-    try jw.endObject();
-    try jw.endArray();
-    try jw.endObject();
-    try jw.endObject();
-    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_item.done", out.written());
+    const item_done = try json_text.writeAllocating(&out, .{ allocator, output_index, item_id, full_text }, struct {
+        fn build(jw: *JsonWriter, alloc: std.mem.Allocator, idx: u32, id: []const u8, text: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldStr("type", "response.output_item.done");
+            try jw.fieldInt("output_index", idx);
+            try jw.beginObjectField("item");
+            try jw.fieldStr("type", "reasoning");
+            try jw.fieldGenerated("id", alloc, id);
+            try jw.beginArrayField("summary");
+            try jw.beginObject();
+            try jw.fieldStr("type", "summary_text");
+            try jw.fieldGenerated("text", alloc, text);
+            try jw.endObject();
+            try jw.endArray();
+            try jw.endObject();
+            try jw.endObject();
+        }
+    }.build);
+    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_item.done", item_done);
 }
 
 /// Emit a full reasoning output item in one shot. Used when the entire
@@ -1967,14 +2016,17 @@ fn emitResponsesFunctionCallRest(allocator: std.mem.Allocator, stream: *Conn, se
     try emitResponsesFunctionCallDelta(allocator, stream, seq, output_index, call.id, call.arguments);
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    var jw = JsonWriter.init(&out.writer);
-    try jw.beginObject();
-    try jw.fieldStr("type", "response.function_call_arguments.done");
-    try jw.fieldGenerated("item_id", allocator, call.id);
-    try jw.fieldInt("output_index", output_index);
-    try jw.fieldGenerated("arguments", allocator, call.arguments);
-    try jw.endObject();
-    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.function_call_arguments.done", out.written());
+    const done_ev = try json_text.writeAllocating(&out, .{ allocator, output_index, call.id, call.arguments }, struct {
+        fn build(jw: *JsonWriter, alloc: std.mem.Allocator, idx: u32, id: []const u8, args: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldStr("type", "response.function_call_arguments.done");
+            try jw.fieldGenerated("item_id", alloc, id);
+            try jw.fieldInt("output_index", idx);
+            try jw.fieldGenerated("arguments", alloc, args);
+            try jw.endObject();
+        }
+    }.build);
+    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.function_call_arguments.done", done_ev);
     try sendResponsesCallItemEvent(allocator, stream, seq, "response.output_item.done", output_index, call);
 }
 
@@ -1989,30 +2041,35 @@ fn emitResponsesMessageStart(
 ) !void {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    var jw = JsonWriter.init(&out.writer);
-    try jw.beginObject();
-    try jw.fieldStr("type", "response.output_item.added");
-    try jw.fieldInt("output_index", output_index);
-    try jw.beginObjectField("item");
-    try jw.fieldStr("type", "message");
-    try jw.fieldGenerated("id", allocator, item_id);
-    try jw.fieldStr("role", "assistant");
-    try jw.fieldStr("status", "in_progress");
-    try jw.fieldRaw("content", "[]");
-    try jw.endObject();
-    try jw.endObject();
-    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_item.added", out.written());
+    const item_added = try json_text.writeAllocating(&out, .{ allocator, output_index, item_id }, struct {
+        fn build(jw: *JsonWriter, alloc: std.mem.Allocator, idx: u32, id: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldStr("type", "response.output_item.added");
+            try jw.fieldInt("output_index", idx);
+            try jw.beginObjectField("item");
+            try jw.fieldStr("type", "message");
+            try jw.fieldGenerated("id", alloc, id);
+            try jw.fieldStr("role", "assistant");
+            try jw.fieldStr("status", "in_progress");
+            try jw.fieldRaw("content", "[]");
+            try jw.endObject();
+            try jw.endObject();
+        }
+    }.build);
+    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_item.added", item_added);
 
-    out.clearRetainingCapacity();
-    jw = JsonWriter.init(&out.writer);
-    try jw.beginObject();
-    try jw.fieldStr("type", "response.content_part.added");
-    try jw.fieldGenerated("item_id", allocator, item_id);
-    try jw.fieldInt("output_index", output_index);
-    try jw.fieldInt("content_index", @as(u32, 0));
-    try jw.fieldRaw("part", "{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}");
-    try jw.endObject();
-    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.content_part.added", out.written());
+    const part_added = try json_text.writeAllocating(&out, .{ allocator, output_index, item_id }, struct {
+        fn build(jw: *JsonWriter, alloc: std.mem.Allocator, idx: u32, id: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldStr("type", "response.content_part.added");
+            try jw.fieldGenerated("item_id", alloc, id);
+            try jw.fieldInt("output_index", idx);
+            try jw.fieldInt("content_index", @as(u32, 0));
+            try jw.fieldRaw("part", "{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}");
+            try jw.endObject();
+        }
+    }.build);
+    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.content_part.added", part_added);
 }
 
 /// Emit a single output_text.delta event for an in-progress message.
@@ -2048,51 +2105,58 @@ fn emitResponsesMessageEnd(
 ) !void {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    var jw = JsonWriter.init(&out.writer);
-    try jw.beginObject();
-    try jw.fieldStr("type", "response.output_text.done");
-    try jw.fieldGenerated("item_id", allocator, item_id);
-    try jw.fieldInt("output_index", output_index);
-    try jw.fieldInt("content_index", @as(u32, 0));
-    try jw.fieldGenerated("text", allocator, full_text);
-    try jw.endObject();
-    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_text.done", out.written());
+    const done_ev = try json_text.writeAllocating(&out, .{ allocator, output_index, item_id, full_text }, struct {
+        fn build(jw: *JsonWriter, alloc: std.mem.Allocator, idx: u32, id: []const u8, text: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldStr("type", "response.output_text.done");
+            try jw.fieldGenerated("item_id", alloc, id);
+            try jw.fieldInt("output_index", idx);
+            try jw.fieldInt("content_index", @as(u32, 0));
+            try jw.fieldGenerated("text", alloc, text);
+            try jw.endObject();
+        }
+    }.build);
+    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_text.done", done_ev);
 
-    out.clearRetainingCapacity();
-    jw = JsonWriter.init(&out.writer);
-    try jw.beginObject();
-    try jw.fieldStr("type", "response.content_part.done");
-    try jw.fieldGenerated("item_id", allocator, item_id);
-    try jw.fieldInt("output_index", output_index);
-    try jw.fieldInt("content_index", @as(u32, 0));
-    try jw.beginObjectField("part");
-    try jw.fieldStr("type", "output_text");
-    try jw.fieldGenerated("text", allocator, full_text);
-    try jw.fieldRaw("annotations", "[]");
-    try jw.endObject();
-    try jw.endObject();
-    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.content_part.done", out.written());
+    const part_done = try json_text.writeAllocating(&out, .{ allocator, output_index, item_id, full_text }, struct {
+        fn build(jw: *JsonWriter, alloc: std.mem.Allocator, idx: u32, id: []const u8, text: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldStr("type", "response.content_part.done");
+            try jw.fieldGenerated("item_id", alloc, id);
+            try jw.fieldInt("output_index", idx);
+            try jw.fieldInt("content_index", @as(u32, 0));
+            try jw.beginObjectField("part");
+            try jw.fieldStr("type", "output_text");
+            try jw.fieldGenerated("text", alloc, text);
+            try jw.fieldRaw("annotations", "[]");
+            try jw.endObject();
+            try jw.endObject();
+        }
+    }.build);
+    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.content_part.done", part_done);
 
-    out.clearRetainingCapacity();
-    jw = JsonWriter.init(&out.writer);
-    try jw.beginObject();
-    try jw.fieldStr("type", "response.output_item.done");
-    try jw.fieldInt("output_index", output_index);
-    try jw.beginObjectField("item");
-    try jw.fieldStr("type", "message");
-    try jw.fieldGenerated("id", allocator, item_id);
-    try jw.fieldStr("role", "assistant");
-    try jw.fieldStr("status", "completed");
-    try jw.beginArrayField("content");
-    try jw.beginObject();
-    try jw.fieldStr("type", "output_text");
-    try jw.fieldGenerated("text", allocator, full_text);
-    try jw.fieldRaw("annotations", "[]");
-    try jw.endObject();
-    try jw.endArray();
-    try jw.endObject();
-    try jw.endObject();
-    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_item.done", out.written());
+    const item_done = try json_text.writeAllocating(&out, .{ allocator, output_index, item_id, full_text }, struct {
+        fn build(jw: *JsonWriter, alloc: std.mem.Allocator, idx: u32, id: []const u8, text: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldStr("type", "response.output_item.done");
+            try jw.fieldInt("output_index", idx);
+            try jw.beginObjectField("item");
+            try jw.fieldStr("type", "message");
+            try jw.fieldGenerated("id", alloc, id);
+            try jw.fieldStr("role", "assistant");
+            try jw.fieldStr("status", "completed");
+            try jw.beginArrayField("content");
+            try jw.beginObject();
+            try jw.fieldStr("type", "output_text");
+            try jw.fieldGenerated("text", alloc, text);
+            try jw.fieldRaw("annotations", "[]");
+            try jw.endObject();
+            try jw.endArray();
+            try jw.endObject();
+            try jw.endObject();
+        }
+    }.build);
+    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_item.done", item_done);
 }
 
 /// Emit a full message output item in one shot. Used when the entire visible

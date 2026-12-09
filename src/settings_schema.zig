@@ -733,7 +733,7 @@ pub fn parseMemoryBillFlag(state: *BillFlagState, args: []const []const u8, i: *
 }
 
 /// Comptime help block generator for `help.memory_bill_usage` from `memory_bill_flags`.
-/// Inserts `arch_lines` right after `--wired-margin-gib` (matching the existing layout).
+/// Inserts `arch_lines` right after `after_flag`.
 pub fn comptimeMemoryBillOptionsHelp(comptime arch_lines: []const u8, comptime after_flag: []const u8) []const u8 {
     comptime {
         @setEvalBranchQuota(200_000);

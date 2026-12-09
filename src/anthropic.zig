@@ -881,13 +881,16 @@ fn handleAnthropicNonStreaming(
             if (capped.text.len > 0) {
                 var blk_out: std.Io.Writer.Allocating = .init(allocator);
                 defer blk_out.deinit();
-                var bjw = JsonWriter.init(&blk_out.writer);
-                try bjw.beginObject();
-                try bjw.fieldStr("type", "thinking");
-                try bjw.fieldGenerated("thinking", allocator, capped.text);
-                try bjw.fieldStr("signature", "sushi-local");
-                try bjw.endObject();
-                try content.appendSlice(allocator, blk_out.written());
+                const blk = try json_text.writeAllocating(&blk_out, .{ allocator, capped.text }, struct {
+                    fn build(bjw: *JsonWriter, alloc: std.mem.Allocator, text: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+                        try bjw.beginObject();
+                        try bjw.fieldStr("type", "thinking");
+                        try bjw.fieldGenerated("thinking", alloc, text);
+                        try bjw.fieldStr("signature", "sushi-local");
+                        try bjw.endObject();
+                    }
+                }.build);
+                try content.appendSlice(allocator, blk);
                 block_count += 1;
             }
         }
@@ -929,20 +932,48 @@ fn handleAnthropicNonStreaming(
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    var jw = JsonWriter.init(&out.writer);
-    try jw.beginObject();
-    try jw.fieldPrintStr("id", "msg_{d}", .{io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(stream.io))});
-    try jw.fieldStr("type", "message");
-    try jw.fieldStr("role", "assistant");
-    try jw.fieldRaw("content", content.items);
-    try jw.fieldInnerEscaped("model", job.model_name);
-    try jw.fieldStr("stop_reason", stop_reason);
-    if (echo_stop_seq) try jw.fieldGenerated("stop_sequence", allocator, matched_stop_seq.?) else try jw.fieldNull("stop_sequence");
-    try jw.rawTail(stop_details);
-    try writeAnthropicUsageField(&jw, result.prompt_tokens, result.completion_tokens, result.cached_tokens);
-    if (timings_obj.len > 0) try jw.fieldRaw("timings", timings_obj);
-    try jw.endObject();
-    try http_conn.sendResponse(stream, "200 OK", "application/json", out.written());
+    const response = try json_text.writeAllocating(&out, .{
+        stream.io,
+        allocator,
+        content.items,
+        job.model_name,
+        stop_reason,
+        if (echo_stop_seq) matched_stop_seq else null,
+        stop_details,
+        result.prompt_tokens,
+        result.completion_tokens,
+        result.cached_tokens,
+        timings_obj,
+    }, struct {
+        fn build(
+            jw: *JsonWriter,
+            io: std.Io,
+            alloc: std.mem.Allocator,
+            content_json: []const u8,
+            model_name: []const u8,
+            reason: []const u8,
+            stop_seq: ?[]const u8,
+            details: []const u8,
+            prompt_toks: u32,
+            completion_toks: u32,
+            cached_toks: u32,
+            timings: []const u8,
+        ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldPrintStr("id", "msg_{d}", .{io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(io))});
+            try jw.fieldStr("type", "message");
+            try jw.fieldStr("role", "assistant");
+            try jw.fieldRaw("content", content_json);
+            try jw.fieldInnerEscaped("model", model_name);
+            try jw.fieldStr("stop_reason", reason);
+            if (stop_seq) |s| try jw.fieldGenerated("stop_sequence", alloc, s) else try jw.fieldNull("stop_sequence");
+            try jw.rawTail(details);
+            try writeAnthropicUsageField(jw, prompt_toks, completion_toks, cached_toks);
+            if (timings.len > 0) try jw.fieldRaw("timings", timings);
+            try jw.endObject();
+        }
+    }.build);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", response);
 }
 
 /// The text block of what the model said before its calls, then one `tool_use` block per call.
@@ -951,27 +982,32 @@ fn appendToolReplyBlocks(io: std.Io, allocator: std.mem.Allocator, content: *std
     defer blk_out.deinit();
     if (tool_reply.preamble.len > 0) {
         if (block_count.* > 0) try content.append(allocator, ',');
-        var jw = JsonWriter.init(&blk_out.writer);
-        try jw.beginObject();
-        try jw.fieldStr("type", "text");
-        try jw.fieldGenerated("text", allocator, tool_reply.preamble);
-        try jw.endObject();
-        try content.appendSlice(allocator, blk_out.written());
+        const blk = try json_text.writeAllocating(&blk_out, .{ allocator, tool_reply.preamble }, struct {
+            fn build(jw: *JsonWriter, alloc: std.mem.Allocator, preamble: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+                try jw.beginObject();
+                try jw.fieldStr("type", "text");
+                try jw.fieldGenerated("text", alloc, preamble);
+                try jw.endObject();
+            }
+        }.build);
+        try content.appendSlice(allocator, blk);
         block_count.* += 1;
     }
     for (tool_reply.calls) |tc| {
         if (block_count.* > 0) try content.append(allocator, ',');
         const tc_id = try io_util.callId(io, allocator, "toolu");
         defer allocator.free(tc_id);
-        blk_out.clearRetainingCapacity();
-        var jw = JsonWriter.init(&blk_out.writer);
-        try jw.beginObject();
-        try jw.fieldStr("type", "tool_use");
-        try jw.fieldStr("id", tc_id);
-        try jw.fieldGenerated("name", allocator, tc.name);
-        try jw.fieldRaw("input", tc.arguments);
-        try jw.endObject();
-        try content.appendSlice(allocator, blk_out.written());
+        const blk = try json_text.writeAllocating(&blk_out, .{ allocator, tc_id, tc.name, tc.arguments }, struct {
+            fn build(jw: *JsonWriter, alloc: std.mem.Allocator, id: []const u8, name: []const u8, args_json: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+                try jw.beginObject();
+                try jw.fieldStr("type", "tool_use");
+                try jw.fieldStr("id", id);
+                try jw.fieldGenerated("name", alloc, name);
+                try jw.fieldRaw("input", args_json);
+                try jw.endObject();
+            }
+        }.build);
+        try content.appendSlice(allocator, blk);
         block_count.* += 1;
     }
 }
@@ -990,11 +1026,10 @@ fn writeAnthropicUsageField(jw: *JsonWriter, prompt_tokens: u32, output_tokens: 
     try writeAnthropicUsageObject(jw, prompt_tokens, output_tokens, cached_tokens);
 }
 
-fn formatAnthropicUsage(allocator: std.mem.Allocator, prompt_tokens: u32, output_tokens: u32, cached_tokens: u32) ![]u8 {
+fn formatAnthropicUsage(allocator: std.mem.Allocator, prompt_tokens: u32, output_tokens: u32, cached_tokens: u32) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    var jw = JsonWriter.init(&out.writer);
-    try writeAnthropicUsageObject(&jw, prompt_tokens, output_tokens, cached_tokens);
+    _ = try json_text.writeAllocating(&out, .{ prompt_tokens, output_tokens, cached_tokens }, writeAnthropicUsageObject);
     return out.toOwnedSlice();
 }
 
@@ -1053,17 +1088,37 @@ fn handleAnthropicStreaming(
         {
             var out: std.Io.Writer.Allocating = .init(allocator);
             defer out.deinit();
-            var jw = JsonWriter.init(&out.writer);
-            try jw.beginObject();
-            try jw.fieldStr("type", "message_delta");
-            try jw.beginObjectField("delta");
-            try jw.fieldStr("stop_reason", stop_reason);
-            if (echo_stop_seq) try jw.fieldGenerated("stop_sequence", allocator, pr.stop_matched.?) else try jw.fieldNull("stop_sequence");
-            try jw.rawTail(if (stop_details.len > 0) stop_details else reply_mod.thoughtDetailsField("stop_details", pr.finish_details));
-            try jw.endObject();
-            try writeAnthropicUsageField(&jw, total_prompt, pr.completion_tokens, pr.cached_tokens);
-            try jw.endObject();
-            try http_conn.sendAnthropicEvent(stream, "message_delta", out.written());
+            const delta_body = try json_text.writeAllocating(&out, .{
+                allocator,
+                stop_reason,
+                if (echo_stop_seq) pr.stop_matched else null,
+                if (stop_details.len > 0) stop_details else reply_mod.thoughtDetailsField("stop_details", pr.finish_details),
+                total_prompt,
+                pr.completion_tokens,
+                pr.cached_tokens,
+            }, struct {
+                fn build(
+                    jw: *JsonWriter,
+                    alloc: std.mem.Allocator,
+                    reason: []const u8,
+                    stop_seq: ?[]const u8,
+                    details: []const u8,
+                    prompt_toks: u32,
+                    completion_toks: u32,
+                    cached_toks: u32,
+                ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+                    try jw.beginObject();
+                    try jw.fieldStr("type", "message_delta");
+                    try jw.beginObjectField("delta");
+                    try jw.fieldStr("stop_reason", reason);
+                    if (stop_seq) |s| try jw.fieldGenerated("stop_sequence", alloc, s) else try jw.fieldNull("stop_sequence");
+                    try jw.rawTail(details);
+                    try jw.endObject();
+                    try writeAnthropicUsageField(jw, prompt_toks, completion_toks, cached_toks);
+                    try jw.endObject();
+                }
+            }.build);
+            try http_conn.sendAnthropicEvent(stream, "message_delta", delta_body);
         }
         try http_conn.sendAnthropicEvent(stream, "message_stop", "{\"type\":\"message_stop\"}");
     }
@@ -1097,25 +1152,33 @@ const AnthropicSink = struct {
         try http_conn.sendSseHeaders(self.stream, "anthropic.messages", SSE_ALLOW_HEADERS_ANTHROPIC);
         var out: std.Io.Writer.Allocating = .init(self.allocator);
         defer out.deinit();
-        var jw = JsonWriter.init(&out.writer);
-        try jw.beginObject();
-        try jw.fieldStr("type", "message_start");
-        try jw.beginObjectField("message");
-        try jw.fieldPrintStr("id", "msg_{d}", .{io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(self.stream.io))});
-        try jw.fieldStr("type", "message");
-        try jw.fieldStr("role", "assistant");
-        try jw.fieldRaw("content", "[]");
-        try jw.fieldInnerEscaped("model", self.model_name);
-        try jw.fieldNull("stop_reason");
-        try jw.fieldNull("stop_sequence");
-        try jw.beginObjectField("usage");
-        try jw.fieldInt("input_tokens", self.prompt_token_count);
-        try jw.fieldInt("output_tokens", @as(u32, 1));
-        try jw.endObject();
-        try jw.rawTail(self.stream.effort_notice_json orelse "");
-        try jw.endObject();
-        try jw.endObject();
-        try http_conn.sendAnthropicEvent(self.stream, "message_start", out.written());
+        const start_body = try json_text.writeAllocating(&out, .{
+            self.stream.io,
+            self.model_name,
+            self.prompt_token_count,
+            self.stream.effort_notice_json orelse "",
+        }, struct {
+            fn build(jw: *JsonWriter, io: std.Io, model_name: []const u8, prompt_toks: u32, notice: []const u8) std.Io.Writer.Error!void {
+                try jw.beginObject();
+                try jw.fieldStr("type", "message_start");
+                try jw.beginObjectField("message");
+                try jw.fieldPrintStr("id", "msg_{d}", .{io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(io))});
+                try jw.fieldStr("type", "message");
+                try jw.fieldStr("role", "assistant");
+                try jw.fieldRaw("content", "[]");
+                try jw.fieldInnerEscaped("model", model_name);
+                try jw.fieldNull("stop_reason");
+                try jw.fieldNull("stop_sequence");
+                try jw.beginObjectField("usage");
+                try jw.fieldInt("input_tokens", prompt_toks);
+                try jw.fieldInt("output_tokens", @as(u32, 1));
+                try jw.endObject();
+                try jw.rawTail(notice);
+                try jw.endObject();
+                try jw.endObject();
+            }
+        }.build);
+        try http_conn.sendAnthropicEvent(self.stream, "message_start", start_body);
         try http_conn.sendAnthropicEvent(self.stream, "ping", "{\"type\":\"ping\"}");
     }
 

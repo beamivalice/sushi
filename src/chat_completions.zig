@@ -515,50 +515,76 @@ pub fn handleNonStreamingGeneration(
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    var jw = JsonWriter.init(&out.writer);
-    try jw.beginObject();
-    try jw.fieldPrintStr("id", "chatcmpl-{d}", .{nextCompletionId(&server_state.completion_id_counter, nowMs(stream.io))});
-    try jw.fieldStr("object", "chat.completion");
-    try jw.fieldInt("created", nowSecs(stream.io));
-    try jw.fieldInnerEscaped("model", job.model_name);
-    try jw.fieldStr("system_fingerprint", "sushi");
-    try jw.beginArrayField("choices");
-    try jw.beginObject();
-    try jw.fieldInt("index", @as(u32, 0));
-    try jw.beginObjectField("message");
-    try jw.fieldStr("role", "assistant");
-    if (tool_reply_opt) |tr| {
-        if (tr.preamble.len > 0) try jw.fieldGenerated("content", allocator, tr.preamble) else try jw.fieldNull("content");
-        if (reasoning_text) |r| try jw.fieldGenerated("reasoning_content", allocator, r);
-        try jw.beginArrayField("tool_calls");
-        for (tr.calls) |tc| {
-            const tc_id = try io_util.callId(stream.io, allocator, "call");
-            defer allocator.free(tc_id);
+    const response = try json_text.writeAllocating(&out, .{
+        stream.io,
+        allocator,
+        job.model_name,
+        tool_reply_opt,
+        think_split.content,
+        reasoning_text,
+        finish_reason,
+        finish_details,
+        usage_obj,
+        timings_obj,
+    }, struct {
+        fn build(
+            jw: *JsonWriter,
+            io: std.Io,
+            alloc: std.mem.Allocator,
+            model_name: []const u8,
+            tool_reply: ?reply_mod.ToolReply,
+            content: []const u8,
+            reasoning: ?[]const u8,
+            fin_reason: []const u8,
+            fin_details: []const u8,
+            usage: []const u8,
+            timings: []const u8,
+        ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
             try jw.beginObject();
-            try jw.fieldStr("id", tc_id);
-            try jw.fieldStr("type", "function");
-            try jw.beginObjectField("function");
-            try jw.fieldGenerated("name", allocator, tc.name);
-            try jw.fieldGenerated("arguments", allocator, tc.arguments);
-            try jw.endObject();
+            try jw.fieldPrintStr("id", "chatcmpl-{d}", .{nextCompletionId(&server_state.completion_id_counter, nowMs(io))});
+            try jw.fieldStr("object", "chat.completion");
+            try jw.fieldInt("created", nowSecs(io));
+            try jw.fieldInnerEscaped("model", model_name);
+            try jw.fieldStr("system_fingerprint", "sushi");
+            try jw.beginArrayField("choices");
+            try jw.beginObject();
+            try jw.fieldInt("index", @as(u32, 0));
+            try jw.beginObjectField("message");
+            try jw.fieldStr("role", "assistant");
+            if (tool_reply) |tr| {
+                if (tr.preamble.len > 0) try jw.fieldGenerated("content", alloc, tr.preamble) else try jw.fieldNull("content");
+                if (reasoning) |r| try jw.fieldGenerated("reasoning_content", alloc, r);
+                try jw.beginArrayField("tool_calls");
+                for (tr.calls) |tc| {
+                    const tc_id = try io_util.callId(io, alloc, "call");
+                    defer alloc.free(tc_id);
+                    try jw.beginObject();
+                    try jw.fieldStr("id", tc_id);
+                    try jw.fieldStr("type", "function");
+                    try jw.beginObjectField("function");
+                    try jw.fieldGenerated("name", alloc, tc.name);
+                    try jw.fieldGenerated("arguments", alloc, tc.arguments);
+                    try jw.endObject();
+                    try jw.endObject();
+                }
+                try jw.endArray();
+            } else {
+                try jw.fieldGenerated("content", alloc, content);
+                if (reasoning) |r| try jw.fieldGenerated("reasoning_content", alloc, r);
+            }
+            try jw.endObject(); // message
+            try jw.fieldNull("logprobs");
+            try jw.fieldStr("finish_reason", fin_reason);
+            try jw.rawTail(fin_details);
+            try jw.endObject(); // choice 0
+            try jw.endArray(); // choices
+            try jw.fieldRaw("usage", usage);
+            if (timings.len > 0) try jw.fieldRaw("timings", timings);
             try jw.endObject();
         }
-        try jw.endArray();
-    } else {
-        try jw.fieldGenerated("content", allocator, think_split.content);
-        if (reasoning_text) |r| try jw.fieldGenerated("reasoning_content", allocator, r);
-    }
-    try jw.endObject(); // message
-    try jw.fieldNull("logprobs");
-    try jw.fieldStr("finish_reason", finish_reason);
-    try jw.rawTail(finish_details);
-    try jw.endObject(); // choice 0
-    try jw.endArray(); // choices
-    try jw.fieldRaw("usage", usage_obj);
-    if (timings_obj.len > 0) try jw.fieldRaw("timings", timings_obj);
-    try jw.endObject();
+    }.build);
 
-    try http_conn.sendResponse(stream, "200 OK", "application/json", out.written());
+    try http_conn.sendResponse(stream, "200 OK", "application/json", response);
 }
 
 pub fn handleStreamingGeneration(
@@ -568,7 +594,6 @@ pub fn handleStreamingGeneration(
     include_usage: bool,
 ) !void {
     const chat_id = nextCompletionId(&server_state.completion_id_counter, nowMs(stream.io));
-    const rctx = try stream_pump.SurfaceReplyContext.fromJob(allocator, job);
     var rs_opt: ?reply_stream.ReplyStream = null;
     defer if (rs_opt) |*rs| rs.deinit(allocator);
 
@@ -629,7 +654,6 @@ pub fn handleStreamingGeneration(
         .keepalive_style = .sse_comment,
         .capture_token_ids = include_usage,
         .capture_delivered_reasoning = include_usage,
-        .reply_ctx = rctx,
     }, &rs_opt, &sink);
     defer pr.deinit(allocator);
     const rs = &rs_opt.?;
@@ -660,7 +684,7 @@ pub fn handleStreamingGeneration(
         try sendSSEChunk(allocator, stream, chat_id, job.model_name, .{ .role = null, .content = null }, .{ .reason = finish_reason, .details = pr.finish_details, .declined_field = if (declined_field.len > 0) declined_field else null }, null, null);
 
         if (include_usage) {
-            const details = try generation_stream.formatReasoningDetails(allocator, job.tok, rctx.reading, rctx.opens_think, pr.generated_ids.items, rs.delivered_reasoning.items);
+            const details = try generation_stream.formatReasoningDetails(allocator, job.tok, rs.cfg.reading, rs.cfg.prompt_opened_think, pr.generated_ids.items, rs.delivered_reasoning.items);
             defer allocator.free(details);
             const usage_json = try generation_stream.formatChatUsage(allocator, total_prompt, pr.completion_tokens, pr.cached_tokens, details);
             defer allocator.free(usage_json);
