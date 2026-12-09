@@ -57,17 +57,32 @@ pub const GpuWeights = struct {
     attn_queries: Arr, // [(n-1)*3, hidden]: layer L's stream i query at row (L-1)*3+i
     mlp_queries: Arr, // [n, hidden]
     output_query: Arr, // [hidden]
+    final_norm_pre: ?Arr = null, // [hidden]
+    attn_norm_pre: []?Arr = &.{}, // [hidden], local layers
+    q_input_norm_pre: []?Arr = &.{}, // [hidden], global layers
+    k_input_norm_pre: []?Arr = &.{},
+    v_input_norm_pre: []?Arr = &.{},
+    mlp_norm_pre: []?Arr = &.{}, // [hidden]
+    loop_queries: ?Arr = null, // [2 * core_len, hidden]
+    loop_kv_queries: ?Arr = null, // [2 * core_len, hidden]
+    ctrl_down: []?Arr = &.{}, // [4, gate_rank, 2 * hidden] en capas del núcleo
+    ctrl_gain: []?Arr = &.{}, // [4, hidden, gate_rank] en capas del núcleo
+    ctrl_forget: []?Arr = &.{}, // [4, hidden, gate_rank] en capas del núcleo
 
     /// Frees the list containers; the arrays belong to the `Ops` `upload` ran on.
     pub fn deinit(self: GpuWeights, allocator: std.mem.Allocator) void {
         const lists = [_][]?Arr{
-            self.attn_norm,    self.q_input_norm,   self.k_input_norm, self.v_input_norm,
-            self.mlp_norm,     self.kvqr,           self.q_l2_scale,   self.r_l2_scale,
-            self.rel_proj,     self.k_sconv_static, self.k_sconv_proj, self.v_sconv_static,
-            self.v_sconv_proj, self.wo,             self.attn_sconv,   self.mlp_sconv,
-            self.gate_w,       self.gate_bias,      self.w13,          self.w2,
+            self.attn_norm,        self.q_input_norm,     self.k_input_norm,     self.v_input_norm,
+            self.mlp_norm,         self.kvqr,             self.q_l2_scale,       self.r_l2_scale,
+            self.rel_proj,         self.k_sconv_static,   self.k_sconv_proj,     self.v_sconv_static,
+            self.v_sconv_proj,     self.wo,               self.attn_sconv,       self.mlp_sconv,
+            self.gate_w,           self.gate_bias,        self.w13,              self.w2,
+            self.attn_norm_pre,    self.q_input_norm_pre, self.k_input_norm_pre, self.v_input_norm_pre,
+            self.mlp_norm_pre,     self.ctrl_down,        self.ctrl_gain,        self.ctrl_forget,
         };
-        for (lists) |list| allocator.free(list);
+        for (lists) |list| {
+            if (list.len > 0) allocator.free(list);
+        }
     }
 };
 
@@ -93,6 +108,15 @@ fn upList(o: *Ops, allocator: std.mem.Allocator, list: [][]f32, shape: []const c
     return out;
 }
 
+fn validateLoop(cfg: Config) !void {
+    const lc = cfg.loop_config orelse return;
+    if (!(lc.core_start < lc.core_end and lc.core_end <= cfg.n_layers)) return error.ShapeMismatch;
+    if (lc.core_start % cfg.n_layers_per_block != 0 or lc.core_end % cfg.n_layers_per_block != 0) return error.ShapeMismatch;
+    if (lc.gate_rank == 0) return error.ShapeMismatch;
+    const min_passes: u32 = if (lc.is_varloop) 1 else 2;
+    if (lc.num_passes < min_passes) return error.ShapeMismatch;
+}
+
 /// Uploads every slice of `w` with the shape `ref_model.Weights` documents. On error the lists already built leak
 /// their containers only (the arrays stay with `o`); a caller that fails here tears the whole `Ops` down.
 pub fn upload(o: *Ops, allocator: std.mem.Allocator, cfg: Config, w: ref_model.Weights) !GpuWeights {
@@ -103,6 +127,7 @@ pub fn upload(o: *Ops, allocator: std.mem.Allocator, cfg: Config, w: ref_model.W
     const split_sum = 2 * kvhd + qdim + ci(cfg.heads * cfg.d_rel) + qdim + ci(cfg.heads);
     const n = cfg.n_layers;
     if (n == 0 or cfg.local.len < n or cfg.n_layers_per_block == 0) return error.ShapeMismatch;
+    try validateLoop(cfg);
     // rel_proj and the k/v static convs change shape with the layer kind.
     const rel_proj = try allocator.alloc(?Arr, n);
     const k_static = try allocator.alloc(?Arr, n);
@@ -116,6 +141,20 @@ pub fn upload(o: *Ops, allocator: std.mem.Allocator, cfg: Config, w: ref_model.W
     }
     const E = ci(cfg.experts);
     const I = ci(cfg.intermediate);
+    var loop_queries: ?Arr = null;
+    var loop_kv_queries: ?Arr = null;
+    var ctrl_down: []?Arr = &.{};
+    var ctrl_gain: []?Arr = &.{};
+    var ctrl_forget: []?Arr = &.{};
+    if (cfg.loop_config) |lc| {
+        const core_len: usize = lc.core_end - lc.core_start;
+        const rank = ci(lc.gate_rank);
+        loop_queries = try up(o, w.loop_queries, &.{ ci(2 * core_len), H });
+        loop_kv_queries = try up(o, w.loop_kv_queries, &.{ ci(2 * core_len), H });
+        ctrl_down = try upList(o, allocator, w.ctrl_down, &.{ 4, rank, 2 * H });
+        ctrl_gain = try upList(o, allocator, w.ctrl_gain, &.{ 4, H, rank });
+        ctrl_forget = try upList(o, allocator, w.ctrl_forget, &.{ 4, H, rank });
+    }
     return .{
         .embed = try up(o, w.embed, &.{ ci(cfg.vocab), H }),
         .embed_norm = try up(o, w.embed_norm, &.{H}),
@@ -144,6 +183,17 @@ pub fn upload(o: *Ops, allocator: std.mem.Allocator, cfg: Config, w: ref_model.W
         .attn_queries = try up(o, w.attn_queries, &.{ ci((n - 1) * 3), H }),
         .mlp_queries = try up(o, w.mlp_queries, &.{ ci(n), H }),
         .output_query = try up(o, w.output_query, &.{H}),
+        .final_norm_pre = try upOpt(o, w.final_norm_pre, &.{H}),
+        .attn_norm_pre = try upList(o, allocator, w.attn_norm_pre, &.{H}),
+        .q_input_norm_pre = try upList(o, allocator, w.q_input_norm_pre, &.{H}),
+        .k_input_norm_pre = try upList(o, allocator, w.k_input_norm_pre, &.{H}),
+        .v_input_norm_pre = try upList(o, allocator, w.v_input_norm_pre, &.{H}),
+        .mlp_norm_pre = try upList(o, allocator, w.mlp_norm_pre, &.{H}),
+        .loop_queries = loop_queries,
+        .loop_kv_queries = loop_kv_queries,
+        .ctrl_down = ctrl_down,
+        .ctrl_gain = ctrl_gain,
+        .ctrl_forget = ctrl_forget,
     };
 }
 
@@ -176,11 +226,44 @@ fn row(o: *Ops, a: Arr, r: usize, h: c_int) !Arr {
     return o.reshape(try o.slice(a, 0, ci(r), ci(r + 1)), &.{h});
 }
 
+fn slice3d0(o: *Ops, a: Arr, idx: usize, d1: c_int, d2: c_int) !Arr {
+    return o.reshape(try o.slice(a, 0, ci(idx), ci(idx + 1)), &.{ d1, d2 });
+}
+
 fn need(a: ?Arr) !Arr {
     return a orelse error.ShapeMismatch;
 }
 
-/// Decodificación incremental: por capa, la historia k/v YA convolucionada en un buffer preasignado
+fn optLayer(list: []const ?Arr, l: usize) ?Arr {
+    return if (l < list.len) list[l] else null;
+}
+
+/// RMSNorm con pre_weight opcional (`y = x * pre` si `pre != null`) y gamma.
+fn rmsPre(o: *Ops, x: Arr, gamma: Arr, pre: ?Arr, eps: f32) !Arr {
+    const y = if (pre) |p| try o.binary(.mul, x, p) else x;
+    return o.rms(y, gamma, eps);
+}
+
+/// Mezcla un mensaje del `LoopMessageBank` en un flujo destino (idéntico a `ref_model.mixMessage`):
+///   1. `msg = depthAttend(bank, null, query, normalize_values=true)`
+///   2. `both = [plainNorm(dest), plainNorm(msg)]` (RMSNorm sin gamma, eps = 1e-6)
+///   3. `st = down_w · both`, `forget = tanh(forget_w · st)`, `gain = tanh(gain_w · st)`
+///   4. `out = (1 - forget) * dest + gain * msg`
+fn mixMessage(o: *Ops, bank: []const Arr, query: Arr, dest: Arr, down_w: Arr, gain_w: Arr, forget_w: Arr) !Arr {
+    const msg = try prim.depthAttend(o, bank, null, query, true);
+    const dest_n = try o.rms(dest, .{}, 1e-6);
+    const msg_n = try o.rms(msg, .{}, 1e-6);
+    const both = try o.concat(&.{ dest_n, msg_n }, 1);
+    const st = try linear(o, both, down_w);
+    const forget = try raw1(o, mlx.mlx_tanh, try linear(o, st, forget_w));
+    const gain = try raw1(o, mlx.mlx_tanh, try linear(o, st, gain_w));
+    const one = try o.scalar(1.0, .float32);
+    const neg_one = try o.scalar(-1.0, .float32);
+    const keep = try o.binary(.add, one, try o.binary(.mul, neg_one, forget));
+    return o.binary(.add, try o.binary(.mul, keep, dest), try o.binary(.mul, gain, msg));
+}
+
+/// Decodificación incremental: por visita (`cfg.numVisits()`), la historia k/v YA convolucionada en un buffer preasignado
 /// `[cap, kvhd]` con `len` filas válidas (capacidad que se duplica cuando no alcanza, como el
 /// `ensureCap` del oráculo; `null`/0 antes del primer trozo) y las colas de conv `[K-1, D]`
 /// (`k_state`, `v_state`, `attn_state`, `mlp_state`; `null` al inicio equivalen a `prev = null`).
@@ -199,19 +282,22 @@ pub const GpuState = struct {
 
     /// Estado vacío listo para el primer trozo: `pos = 0`, historias y colas `null` (las conv
     /// rellenan el inicio con ceros, igual que `prev = null` en el oráculo).
+    /// Con bucle (`loop_config != null`) reserva `numVisits()` ranuras.
     pub fn initState(allocator: std.mem.Allocator, cfg: Config) !GpuState {
         const n = cfg.n_layers;
         if (n == 0 or cfg.local.len < n or cfg.n_layers_per_block == 0) return error.ShapeMismatch;
+        try validateLoop(cfg);
+        const nv = cfg.numVisits();
         var s = GpuState{
             .pos = 0,
-            .k_hist = try allocator.alloc(?Arr, n),
-            .v_hist = try allocator.alloc(?Arr, n),
-            .k_len = try allocator.alloc(u32, n),
-            .v_len = try allocator.alloc(u32, n),
-            .k_state = try allocator.alloc(?Arr, n),
-            .v_state = try allocator.alloc(?Arr, n),
-            .attn_state = try allocator.alloc(?Arr, n),
-            .mlp_state = try allocator.alloc(?Arr, n),
+            .k_hist = try allocator.alloc(?Arr, nv),
+            .v_hist = try allocator.alloc(?Arr, nv),
+            .k_len = try allocator.alloc(u32, nv),
+            .v_len = try allocator.alloc(u32, nv),
+            .k_state = try allocator.alloc(?Arr, nv),
+            .v_state = try allocator.alloc(?Arr, nv),
+            .attn_state = try allocator.alloc(?Arr, nv),
+            .mlp_state = try allocator.alloc(?Arr, nv),
         };
         errdefer s.deinit(allocator);
         @memset(s.k_hist, null);
@@ -369,10 +455,9 @@ fn moeStq(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr, experts: *
     const out = try inkling2_experts.routed(outer.s, res.rb, x, p_arr, r.weights);
     // Sin barrera por capa: cada capa `l` se visita una sola vez por token, así que ningún slot de
     // la capa se desaloja antes de que el token actual evalúe `logits` (y `moeStq` ya evalúa
-    // `r.picks` al inicio de la capa). Solo hace falta evaluar aquí cuando el `Ragged` viene del
-    // único buffer `box.spill` (el próximo spill lo reutiliza) o cuando el profiler necesita la
-    // frontera GPU para sus tiempos por fase.
-    if (res.used_spill or (real.profile.on and real.profile.active)) try mlx.check(mlx.mlx_array_eval(out));
+    // `r.picks` al inicio de la capa). Con bucle una misma capa se visita `num_passes` veces, así
+    // que sincronizamos también entonces, además de spill o profiler.
+    if (res.used_spill or cfg.loop_config != null or (real.profile.on and real.profile.active)) try mlx.check(mlx.mlx_array_eval(out));
     try real.profile.lap(5, null); // fase 5: routed (kernels STQ)
     return outer.own(out);
 }
@@ -410,6 +495,211 @@ fn logitHead(o: *Ops, cfg: Config, gw: GpuWeights, hidden: Arr) !Arr {
     return o.concat(&.{ valid, pad }, 1);
 }
 
+const StepCtx = struct {
+    so: *Ops,
+    allocator: std.mem.Allocator,
+    cfg: Config,
+    gw: GpuWeights,
+    state: *GpuState,
+    moe: Moe,
+    q_pos: []const u32,
+    kv_pos: []const u32,
+    base: usize,
+    total: usize,
+    T: c_int,
+};
+
+fn runLayer(
+    ctx: StepCtx,
+    l: usize,
+    pass_idx: usize,
+    bank: ?[]const Arr,
+    partial: *Arr,
+    blocks: *std.ArrayList(Arr),
+    srcs: *std.ArrayList(Arr),
+) !void {
+    const allocator = ctx.allocator;
+    const cfg = ctx.cfg;
+    const gw = ctx.gw;
+    const state = ctx.state;
+    const T = ctx.T;
+    const H = ci(cfg.hidden);
+    const K = ci(cfg.sconv_kernel);
+    const kvhd = ci(cfg.kv_heads * cfg.head_dim);
+    const qdim = ci(cfg.heads * cfg.head_dim);
+    const rdim = ci(cfg.heads * cfg.d_rel);
+    const split_sum = 2 * kvhd + qdim + rdim + qdim + ci(cfg.heads);
+    const eps = cfg.rms_norm_eps;
+    const visit = cfg.convLayerId(l, pass_idx);
+
+    // Wo/attn_sconv/mlp depthAttend/finalize de la capa anterior (y el embed del paso) no
+    // tienen fase propia: van al `resto`.
+    real.profile.gap();
+    // Un grafo scratch por visita (un `Ops` guarda un número acotado de arrays); lo que la
+    // siguiente capa lee (`partial`, los blocks cerrados) pasa a `so`.
+    var lo = Ops{ .s = ctx.so.s };
+    defer lo.deinit();
+    const is_local = cfg.local[l];
+    const raw_n: usize = if (is_local) 1 else 3;
+    var streams: [3]Arr = undefined;
+    for (0..raw_n) |i| {
+        if (blocks.items.len == 0) {
+            streams[i] = partial.*;
+        } else {
+            srcs.clearRetainingCapacity();
+            try srcs.appendSlice(allocator, blocks.items);
+            try srcs.append(allocator, partial.*);
+            streams[i] = try prim.depthAttend(&lo, srcs.items, null, try row(&lo, gw.attn_queries, (l - 1) * 3 + i, H), cfg.normalize_values);
+        }
+    }
+    var n_streams: usize = raw_n;
+    if (bank) |msg_bank| {
+        // Pasadas > 0: mezcla un mensaje distinto en Q, K y V (una capa local parte su flujo en 3).
+        const lc = cfg.loop_config.?;
+        const c = l - @as(usize, lc.core_start);
+        const rank = ci(lc.gate_rank);
+        const lq = try need(gw.loop_queries);
+        const lkvq = try need(gw.loop_kv_queries);
+        const queries = [3]Arr{
+            try row(&lo, lq, 2 * c, H),
+            try row(&lo, lkvq, 2 * c, H),
+            try row(&lo, lkvq, 2 * c + 1, H),
+        };
+        const cd = try need(optLayer(gw.ctrl_down, l));
+        const cg = try need(optLayer(gw.ctrl_gain, l));
+        const cf = try need(optLayer(gw.ctrl_forget, l));
+        var mixed: [3]Arr = undefined;
+        for (0..3) |m| {
+            const dest = if (is_local) streams[0] else streams[m];
+            const dw = try slice3d0(&lo, cd, m, rank, 2 * H);
+            const gwm = try slice3d0(&lo, cg, m, H, rank);
+            const fwm = try slice3d0(&lo, cf, m, H, rank);
+            mixed[m] = try mixMessage(&lo, msg_bank, queries[m], dest, dw, gwm, fwm);
+        }
+        streams = mixed;
+        n_streams = 3;
+    }
+    if (is_local) {
+        const norm = try need(gw.attn_norm[l]);
+        const pre = optLayer(gw.attn_norm_pre, l);
+        for (0..n_streams) |i| streams[i] = try rmsPre(&lo, streams[i], norm, pre, eps);
+    } else {
+        streams[0] = try rmsPre(&lo, streams[0], try need(gw.q_input_norm[l]), optLayer(gw.q_input_norm_pre, l), eps);
+        streams[1] = try rmsPre(&lo, streams[1], try need(gw.k_input_norm[l]), optLayer(gw.k_input_norm_pre, l), eps);
+        streams[2] = try rmsPre(&lo, streams[2], try need(gw.v_input_norm[l]), optLayer(gw.v_input_norm_pre, l), eps);
+    }
+    if (real.profile.on and real.profile.active) {
+        for (0..n_streams) |i| try mlx.check(mlx.mlx_array_eval(streams[i]));
+    }
+    try real.profile.lap(0, null); // fase 0: depth attention + normas
+
+    // kvqr: una fuente -> una proyección; tres -> k de sources.k, v de sources.v, el resto de
+    // sources.q. Con 3 fuentes se recorta `kvqr` en el eje 0 ANTES del matmul.
+    const kvqr = try need(gw.kvqr[l]);
+    var kc: Arr = undefined;
+    var vc: Arr = undefined;
+    var pq: Arr = undefined;
+    if (n_streams == 1) {
+        pq = try linear(&lo, streams[0], kvqr);
+        kc = try lo.slice(pq, 1, 0, kvhd);
+        vc = try lo.slice(pq, 1, kvhd, 2 * kvhd);
+    } else {
+        kc = try linear(&lo, streams[1], try lo.slice(kvqr, 0, 0, kvhd));
+        vc = try linear(&lo, streams[2], try lo.slice(kvqr, 0, kvhd, 2 * kvhd));
+        pq = try linear(&lo, streams[0], try lo.slice(kvqr, 0, 2 * kvhd, split_sum));
+    }
+    const qb: c_int = if (n_streams == 1) 2 * kvhd else 0;
+    const q = try lo.slice(pq, 1, qb, qb + qdim);
+    const r = try lo.slice(pq, 1, qb + qdim, qb + qdim + rdim);
+    const gate = try lo.slice(pq, 1, qb + qdim + rdim, qb + qdim + rdim + qdim);
+    const sinks = try lo.slice(pq, 1, qb + 2 * qdim + rdim, qb + 2 * qdim + rdim + ci(cfg.heads));
+
+    // k/v convs con la cola guardada de esta visita como `prev`; la cola nueva vive en `state`.
+    var k_conv: Arr = undefined;
+    var v_conv: Arr = undefined;
+    if (is_local) {
+        const ko = try prim.shortConv(&lo, kc, try need(gw.k_sconv_static[l]), state.k_state[visit]);
+        k_conv = ko.out;
+        try putState(&state.k_state[visit], ko.tail);
+        const vo = try prim.shortConv(&lo, vc, try need(gw.v_sconv_static[l]), state.v_state[visit]);
+        v_conv = vo.out;
+        try putState(&state.v_state[visit], vo.tail);
+    } else {
+        const kvh = ci(cfg.kv_heads);
+        const taps_k = try lo.reshape(try linear(&lo, streams[1], try need(gw.k_sconv_proj[l])), &.{ T, kvh, K });
+        const taps_v = try lo.reshape(try linear(&lo, streams[2], try need(gw.v_sconv_proj[l])), &.{ T, kvh, K });
+        const ko = try prim.dynamicConv(&lo, kc, kvh, taps_k, try need(gw.k_sconv_static[l]), state.k_state[visit]);
+        k_conv = ko.out;
+        try putState(&state.k_state[visit], ko.tail);
+        const vo = try prim.dynamicConv(&lo, vc, kvh, taps_v, try need(gw.v_sconv_static[l]), state.v_state[visit]);
+        v_conv = vo.out;
+        try putState(&state.v_state[visit], vo.tail);
+    }
+    // Los T tokens nuevos entran a la historia ya clippeados/normalizados (`attentionPrepped`
+    // no recalcula l2Clip(k)/rms(v) sobre toda la historia en cada paso de decode).
+    const kvh = ci(cfg.kv_heads);
+    const hd = ci(cfg.head_dim);
+    const k_prep = try lo.reshape(try prim.l2Clip(&lo, try lo.reshape(k_conv, &.{ T, kvh, hd }), null, cfg.qk_l2_threshold, null), &.{ T, kvhd });
+    const v_prep = try lo.reshape(try lo.rms(try lo.reshape(v_conv, &.{ T, kvh, hd }), .{}, eps), &.{ T, kvhd });
+    try appendHistCap(&lo, &state.k_hist[visit], &state.k_len[visit], k_prep);
+    try appendHistCap(&lo, &state.v_hist[visit], &state.v_len[visit], v_prep);
+    // La historia vive en el buffer `[cap, kvhd]`; las capas locales solo ven la ventana que
+    // este chunk puede atender (`[win_start, total)`), las globales ven `[0, total)`.
+    const win_start: usize = if (is_local and ctx.base >= cfg.sliding_window) ctx.base - cfg.sliding_window + 1 else 0;
+    const k_view = try lo.slice(try need(state.k_hist[visit]), 0, ci(win_start), @intCast(ctx.total));
+    const v_view = try lo.slice(try need(state.v_hist[visit]), 0, ci(win_start), @intCast(ctx.total));
+    try real.profile.lap(1, k_view); // fase 1: proyección kvqr + convs (evalua la historia)
+    try real.profile.lap(1, v_view);
+
+    const scales: prim.Scales = .{ .q = gw.q_l2_scale[l], .k = null, .r = gw.r_l2_scale[l] };
+    const attn_out = try prim.attentionPrepped(&lo, attnLayer(cfg, l), q, k_view, v_view, r, gate, sinks, scales, try need(gw.rel_proj[l]), ctx.q_pos, ctx.kv_pos[win_start..ctx.total]);
+    try real.profile.lap(2, attn_out); // fase 2: atención
+    const aco = try prim.shortConv(&lo, try linear(&lo, attn_out, try need(gw.wo[l])), try need(gw.attn_sconv[l]), state.attn_state[visit]);
+    try putState(&state.attn_state[visit], aco.tail);
+    const attention = aco.out;
+
+    // mlp_input + mensaje de bucle (si pasada > 0) + mlp_norm.
+    const boundary = l % cfg.n_layers_per_block == 0;
+    srcs.clearRetainingCapacity();
+    try srcs.appendSlice(allocator, blocks.items);
+    try srcs.append(allocator, partial.*);
+    if (boundary) try srcs.append(allocator, attention);
+    var mlp_raw = try prim.depthAttend(&lo, srcs.items, if (boundary) null else attention, try row(&lo, gw.mlp_queries, l, H), cfg.normalize_values);
+    if (bank) |msg_bank| {
+        const lc = cfg.loop_config.?;
+        const c = l - @as(usize, lc.core_start);
+        const rank = ci(lc.gate_rank);
+        const q_mlp = try row(&lo, try need(gw.loop_queries), 2 * c + 1, H);
+        const dw = try slice3d0(&lo, try need(optLayer(gw.ctrl_down, l)), 3, rank, 2 * H);
+        const gwm = try slice3d0(&lo, try need(optLayer(gw.ctrl_gain, l)), 3, H, rank);
+        const fwm = try slice3d0(&lo, try need(optLayer(gw.ctrl_forget, l)), 3, H, rank);
+        mlp_raw = try mixMessage(&lo, msg_bank, q_mlp, mlp_raw, dw, gwm, fwm);
+    }
+    const mlp_in = try rmsPre(&lo, mlp_raw, try need(gw.mlp_norm[l]), optLayer(gw.mlp_norm_pre, l), eps);
+    // Sincroniza wo/attn_sconv + mlp depthAttend/norm ANTES de la fase 3, para que su GPU no
+    // se cobre en el route: el `gap` de `moeStq` los pasa al `resto`.
+    if (real.profile.on and real.profile.active) try mlx.check(mlx.mlx_array_eval(mlp_in));
+    const mlp_out_moe = switch (ctx.moe) {
+        .dense => try moeDense(&lo, cfg, gw, l, mlp_in),
+        .stq => |ex| try moeStq(&lo, cfg, gw, l, mlp_in, ex),
+    };
+    const mco = try prim.shortConv(&lo, mlp_out_moe, try need(gw.mlp_sconv[l]), state.mlp_state[visit]);
+    try putState(&state.mlp_state[visit], mco.tail);
+    const mlp_out = mco.out;
+
+    // finalize_layer.
+    const sum = try lo.binary(.add, attention, mlp_out);
+    if (boundary) {
+        try blocks.append(allocator, partial.*);
+        partial.* = try ctx.so.own(try Ops.share(sum));
+    } else {
+        partial.* = try ctx.so.own(try Ops.share(try lo.binary(.add, partial.*, sum)));
+    }
+    // Igual arriba: el mlp_sconv + finalize de esta capa se fuerzan aquí para que el `gap` del
+    // siguiente trozo (al `resto`) no cargue su GPU en la fase 0 de la capa siguiente.
+    if (real.profile.on and real.profile.active) try mlx.check(mlx.mlx_array_eval(partial.*));
+}
+
 /// Decode incremental, igual que `ref_model.step`: procesa `ids` a continuación de `state.pos`.
 /// q usa las posiciones absolutas `pos..pos+T-1`, kv `0..pos+T-1`; las convs de k/v reciben la
 /// cola guardada como `prev` y guardan la nueva, y `attention` ve las k/v de TODA la historia.
@@ -421,14 +711,9 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
     var so = Ops{ .s = o.s };
     defer so.deinit();
     const T = ci(ids.len);
-    const H = ci(cfg.hidden);
-    const K = ci(cfg.sconv_kernel);
-    const kvhd = ci(cfg.kv_heads * cfg.head_dim);
-    const qdim = ci(cfg.heads * cfg.head_dim);
-    const rdim = ci(cfg.heads * cfg.d_rel);
-    const split_sum = 2 * kvhd + qdim + rdim + qdim + ci(cfg.heads);
     const eps = cfg.rms_norm_eps;
     if (ids.len == 0) return error.ShapeMismatch;
+    try validateLoop(cfg);
     if (real.profile.on and ids.len == 1) real.profile.arm();
     const base: usize = state.pos;
     const total = base + ids.len;
@@ -447,135 +732,44 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
     var srcs: std.ArrayList(Arr) = .empty;
     defer srcs.deinit(allocator);
 
-    for (0..cfg.n_layers) |l| {
-        // Wo/attn_sconv/mlp depthAttend/finalize de la capa anterior (y el embed del paso) no
-        // tienen fase propia: van al `resto`.
-        real.profile.gap();
-        // Un grafo scratch por capa (un `Ops` guarda un número acotado de arrays); lo que la
-        // siguiente capa lee (`partial`, los blocks cerrados) pasa a `o`.
-        var lo = Ops{ .s = so.s };
-        defer lo.deinit();
-        const is_local = cfg.local[l];
-        const n_streams: usize = if (is_local) 1 else 3;
-        var streams: [3]Arr = undefined;
-        for (0..n_streams) |i| {
-            if (blocks.items.len == 0) {
-                streams[i] = partial;
-            } else {
-                srcs.clearRetainingCapacity();
-                try srcs.appendSlice(allocator, blocks.items);
-                try srcs.append(allocator, partial);
-                streams[i] = try prim.depthAttend(&lo, srcs.items, null, try row(&lo, gw.attn_queries, (l - 1) * 3 + i, H), cfg.normalize_values);
+    const ctx = StepCtx{
+        .so = &so,
+        .allocator = allocator,
+        .cfg = cfg,
+        .gw = gw,
+        .state = state,
+        .moe = moe,
+        .q_pos = q_pos,
+        .kv_pos = kv_pos,
+        .base = base,
+        .total = total,
+        .T = T,
+    };
+
+    if (cfg.loop_config) |lc| {
+        for (0..lc.core_start) |l| try runLayer(ctx, l, 0, null, &partial, &blocks, &srcs);
+        const prelude_partial = partial;
+        const prelude_blocks = try allocator.dupe(Arr, blocks.items);
+        defer allocator.free(prelude_blocks);
+        var bank_buf: std.ArrayList(Arr) = .empty;
+        defer bank_buf.deinit(allocator);
+        var bank: ?[]const Arr = null;
+        for (0..lc.num_passes) |pass_idx| {
+            if (pass_idx > 0) {
+                const closed = blocks.items[prelude_blocks.len + 1 ..];
+                bank_buf.clearRetainingCapacity();
+                try bank_buf.appendSlice(allocator, closed);
+                try bank_buf.append(allocator, partial);
+                bank = bank_buf.items;
+                blocks.clearRetainingCapacity();
+                try blocks.appendSlice(allocator, prelude_blocks);
+                partial = prelude_partial;
             }
+            for (lc.core_start..lc.core_end) |l| try runLayer(ctx, l, pass_idx, bank, &partial, &blocks, &srcs);
         }
-        if (is_local) {
-            streams[0] = try lo.rms(streams[0], try need(gw.attn_norm[l]), eps);
-        } else {
-            streams[0] = try lo.rms(streams[0], try need(gw.q_input_norm[l]), eps);
-            streams[1] = try lo.rms(streams[1], try need(gw.k_input_norm[l]), eps);
-            streams[2] = try lo.rms(streams[2], try need(gw.v_input_norm[l]), eps);
-        }
-        if (real.profile.on and real.profile.active) {
-            for (0..n_streams) |i| try mlx.check(mlx.mlx_array_eval(streams[i]));
-        }
-        try real.profile.lap(0, null); // fase 0: depth attention + normas
-
-        // kvqr: una fuente -> una proyección; tres -> k de sources.k, v de sources.v, el resto de
-        // sources.q. En las globales se recorta `kvqr` en el eje 0 ANTES del matmul (las filas de
-        // K/V se multiplican aparte) en vez de tirar después el 93% de las filas del producto.
-        const kvqr = try need(gw.kvqr[l]);
-        var kc: Arr = undefined;
-        var vc: Arr = undefined;
-        var pq: Arr = undefined;
-        if (is_local) {
-            pq = try linear(&lo, streams[0], kvqr);
-            kc = try lo.slice(pq, 1, 0, kvhd);
-            vc = try lo.slice(pq, 1, kvhd, 2 * kvhd);
-        } else {
-            kc = try linear(&lo, streams[1], try lo.slice(kvqr, 0, 0, kvhd));
-            vc = try linear(&lo, streams[2], try lo.slice(kvqr, 0, kvhd, 2 * kvhd));
-            pq = try linear(&lo, streams[0], try lo.slice(kvqr, 0, 2 * kvhd, split_sum));
-        }
-        const qb: c_int = if (is_local) 2 * kvhd else 0;
-        const q = try lo.slice(pq, 1, qb, qb + qdim);
-        const r = try lo.slice(pq, 1, qb + qdim, qb + qdim + rdim);
-        const gate = try lo.slice(pq, 1, qb + qdim + rdim, qb + qdim + rdim + qdim);
-        const sinks = try lo.slice(pq, 1, qb + 2 * qdim + rdim, qb + 2 * qdim + rdim + ci(cfg.heads));
-
-        // k/v convs con la cola guardada como `prev`; la cola nueva vive en `state`.
-        var k_conv: Arr = undefined;
-        var v_conv: Arr = undefined;
-        if (is_local) {
-            const ko = try prim.shortConv(&lo, kc, try need(gw.k_sconv_static[l]), state.k_state[l]);
-            k_conv = ko.out;
-            try putState(&state.k_state[l], ko.tail);
-            const vo = try prim.shortConv(&lo, vc, try need(gw.v_sconv_static[l]), state.v_state[l]);
-            v_conv = vo.out;
-            try putState(&state.v_state[l], vo.tail);
-        } else {
-            const kvh = ci(cfg.kv_heads);
-            const taps_k = try lo.reshape(try linear(&lo, streams[1], try need(gw.k_sconv_proj[l])), &.{ T, kvh, K });
-            const taps_v = try lo.reshape(try linear(&lo, streams[2], try need(gw.v_sconv_proj[l])), &.{ T, kvh, K });
-            const ko = try prim.dynamicConv(&lo, kc, kvh, taps_k, try need(gw.k_sconv_static[l]), state.k_state[l]);
-            k_conv = ko.out;
-            try putState(&state.k_state[l], ko.tail);
-            const vo = try prim.dynamicConv(&lo, vc, kvh, taps_v, try need(gw.v_sconv_static[l]), state.v_state[l]);
-            v_conv = vo.out;
-            try putState(&state.v_state[l], vo.tail);
-        }
-        // Los T tokens nuevos entran a la historia ya clippeados/normalizados (`attentionPrepped`
-        // no recalcula l2Clip(k)/rms(v) sobre toda la historia en cada paso de decode).
-        const kvh = ci(cfg.kv_heads);
-        const hd = ci(cfg.head_dim);
-        const k_prep = try lo.reshape(try prim.l2Clip(&lo, try lo.reshape(k_conv, &.{ T, kvh, hd }), null, cfg.qk_l2_threshold, null), &.{ T, kvhd });
-        const v_prep = try lo.reshape(try lo.rms(try lo.reshape(v_conv, &.{ T, kvh, hd }), .{}, eps), &.{ T, kvhd });
-        try appendHistCap(&lo, &state.k_hist[l], &state.k_len[l], k_prep);
-        try appendHistCap(&lo, &state.v_hist[l], &state.v_len[l], v_prep);
-        // La historia vive en el buffer `[cap, kvhd]`; las capas locales solo ven la ventana que
-        // este chunk puede atender (`[win_start, total)`), las globales ven `[0, total)`.
-        const win_start: usize = if (is_local and base >= cfg.sliding_window) base - cfg.sliding_window + 1 else 0;
-        const k_view = try lo.slice(try need(state.k_hist[l]), 0, ci(win_start), @intCast(total));
-        const v_view = try lo.slice(try need(state.v_hist[l]), 0, ci(win_start), @intCast(total));
-        try real.profile.lap(1, k_view); // fase 1: proyección kvqr + convs (evalua la historia)
-        try real.profile.lap(1, v_view);
-
-        const scales: prim.Scales = .{ .q = gw.q_l2_scale[l], .k = null, .r = gw.r_l2_scale[l] };
-        const attn_out = try prim.attentionPrepped(&lo, attnLayer(cfg, l), q, k_view, v_view, r, gate, sinks, scales, try need(gw.rel_proj[l]), q_pos, kv_pos[win_start..total]);
-        try real.profile.lap(2, attn_out); // fase 2: atención
-        const aco = try prim.shortConv(&lo, try linear(&lo, attn_out, try need(gw.wo[l])), try need(gw.attn_sconv[l]), state.attn_state[l]);
-        try putState(&state.attn_state[l], aco.tail);
-        const attention = aco.out;
-
-        // mlp_input + mlp_norm.
-        const boundary = l % cfg.n_layers_per_block == 0;
-        srcs.clearRetainingCapacity();
-        try srcs.appendSlice(allocator, blocks.items);
-        try srcs.append(allocator, partial);
-        if (boundary) try srcs.append(allocator, attention);
-        const mlp_raw = try prim.depthAttend(&lo, srcs.items, if (boundary) null else attention, try row(&lo, gw.mlp_queries, l, H), cfg.normalize_values);
-        const mlp_in = try lo.rms(mlp_raw, try need(gw.mlp_norm[l]), eps);
-        // Sincroniza wo/attn_sconv + mlp depthAttend/norm ANTES de la fase 3, para que su GPU no
-        // se cobre en el route: el `gap` de `moeStq` los pasa al `resto`.
-        if (real.profile.on and real.profile.active) try mlx.check(mlx.mlx_array_eval(mlp_in));
-        const mlp_out_moe = switch (moe) {
-            .dense => try moeDense(&lo, cfg, gw, l, mlp_in),
-            .stq => |ex| try moeStq(&lo, cfg, gw, l, mlp_in, ex),
-        };
-        const mco = try prim.shortConv(&lo, mlp_out_moe, try need(gw.mlp_sconv[l]), state.mlp_state[l]);
-        try putState(&state.mlp_state[l], mco.tail);
-        const mlp_out = mco.out;
-
-        // finalize_layer.
-        const sum = try lo.binary(.add, attention, mlp_out);
-        if (boundary) {
-            try blocks.append(allocator, partial);
-            partial = try so.own(try Ops.share(sum));
-        } else {
-            partial = try so.own(try Ops.share(try lo.binary(.add, partial, sum)));
-        }
-        // Igual arriba: el mlp_sconv + finalize de esta capa se fuerzan aquí para que el `gap` del
-        // siguiente trozo (al `resto`) no cargue su GPU en la fase 0 de la capa siguiente.
-        if (real.profile.on and real.profile.active) try mlx.check(mlx.mlx_array_eval(partial));
+        for (lc.core_end..cfg.n_layers) |l| try runLayer(ctx, l, 0, null, &partial, &blocks, &srcs);
+    } else {
+        for (0..cfg.n_layers) |l| try runLayer(ctx, l, 0, null, &partial, &blocks, &srcs);
     }
 
     state.pos = @intCast(total);
@@ -585,7 +779,7 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
     srcs.clearRetainingCapacity();
     try srcs.appendSlice(allocator, blocks.items);
     try srcs.append(allocator, partial);
-    const hidden = try so.rms(try prim.depthAttend(&so, srcs.items, null, gw.output_query, cfg.normalize_values), gw.final_norm, eps);
+    const hidden = try rmsPre(&so, try prim.depthAttend(&so, srcs.items, null, gw.output_query, cfg.normalize_values), gw.final_norm, gw.final_norm_pre, eps);
     const logits = try logitHead(&so, cfg, gw, hidden);
     try real.profile.lap(6, logits); // fase 6: salida (output query, lm_head, softcap)
     return try Ops.share(logits);
@@ -606,11 +800,14 @@ pub fn forward(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeight
 
 const testing = std.testing;
 
-fn checkAgainstOracle(ids: []const u32) !void {
+fn checkAgainstOracleCfg(cfg: Config, seed: u64, ids: []const u32) !void {
+    return checkAgainstOracleTol(cfg, seed, ids, 1e-3);
+}
+
+fn checkAgainstOracleTol(cfg: Config, seed: u64, ids: []const u32, tol: f32) !void {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const cfg = ref_model.tiny;
-    const w = try ref_model.randomWeights(a, cfg, 1);
+    const w = try ref_model.randomWeights(a, cfg, seed);
     defer w.deinit(a);
     const want = try a.alloc(f32, ids.len * cfg.vocab);
     defer a.free(want);
@@ -635,8 +832,12 @@ fn checkAgainstOracle(ids: []const u32) !void {
         }
         max_err = @max(max_err, @abs(wv - gv));
     }
-    if (max_err >= 1e-3) std.debug.print("inkling2 forward_ops: {d} tokens, max |logit err| {d}\n", .{ ids.len, max_err });
-    try testing.expect(max_err < 1e-3);
+    if (max_err >= tol) std.debug.print("inkling2 forward_ops: {d} tokens, seed {d}, max |logit err| {d}\n", .{ ids.len, seed, max_err });
+    try testing.expect(max_err < tol);
+}
+
+fn checkAgainstOracle(ids: []const u32) !void {
+    return checkAgainstOracleCfg(ref_model.tiny, 1, ids);
 }
 
 test "inkling2_forward_ops: 6 tokens match ref_model.forward" {
@@ -649,15 +850,14 @@ test "inkling2_forward_ops: 10 tokens, past the sliding window and the rel exten
 
 /// Decodifica `ids` en trozos de `chunks` (la suma debe dar `ids.len`) con `step` y compara cada
 /// trozo contra las filas correspondientes de `ref_model.forward` de toda la secuencia (1e-3).
-fn checkDecodeAgainstOracle(ids: []const u32, chunks: []const usize) !void {
+fn checkDecodeAgainstOracleCfg(cfg: Config, seed: u64, ids: []const u32, chunks: []const usize) !void {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const cfg = ref_model.tiny;
     var total: usize = 0;
     for (chunks) |c| total += c;
     if (total != ids.len) return error.ShapeMismatch;
 
-    const w = try ref_model.randomWeights(a, cfg, 1);
+    const w = try ref_model.randomWeights(a, cfg, seed);
     defer w.deinit(a);
     const want = try a.alloc(f32, ids.len * cfg.vocab);
     defer a.free(want);
@@ -694,6 +894,10 @@ fn checkDecodeAgainstOracle(ids: []const u32, chunks: []const usize) !void {
     try testing.expectEqual(@as(u32, @intCast(ids.len)), state.pos);
 }
 
+fn checkDecodeAgainstOracle(ids: []const u32, chunks: []const usize) !void {
+    return checkDecodeAgainstOracleCfg(ref_model.tiny, 1, ids, chunks);
+}
+
 test "inkling2_forward_ops: decode de 1 en 1 sobre 6 tokens == ref_model.forward" {
     try checkDecodeAgainstOracle(&.{ 3, 17, 5, 29, 0, 11 }, &.{ 1, 1, 1, 1, 1, 1 });
 }
@@ -712,6 +916,43 @@ test "inkling2_forward_ops: decode de 1 en 1 sobre 40 tokens (varios crecimiento
     var chunks: [40]usize = undefined;
     @memset(&chunks, 1);
     try checkDecodeAgainstOracle(&ids, &chunks);
+}
+
+test "inkling2_forward_ops loop: 6 tokens match ref_model.forward" {
+    try checkAgainstOracleCfg(ref_model.tiny_loop, 13, &.{ 3, 17, 5, 29, 0, 11 });
+}
+
+test "inkling2_forward_ops loop: 10 tokens match ref_model.forward" {
+    try checkAgainstOracleCfg(ref_model.tiny_loop, 13, &.{ 1, 4, 9, 16, 25, 2, 7, 14, 21, 28 });
+}
+
+test "inkling2_forward_ops loop: decode de 1 en 1 sobre 6 tokens == ref_model.forward" {
+    try checkDecodeAgainstOracleCfg(ref_model.tiny_loop, 13, &.{ 3, 17, 5, 29, 0, 11 }, &.{ 1, 1, 1, 1, 1, 1 });
+}
+
+test "inkling2_forward_ops loop: decode de trozos 2, 1, 3 sobre 6 tokens == ref_model.forward" {
+    try checkDecodeAgainstOracleCfg(ref_model.tiny_loop, 13, &.{ 3, 17, 5, 29, 0, 11 }, &.{ 2, 1, 3 });
+}
+
+test "inkling2_forward_ops loop: decode de 1 en 1 sobre 10 tokens == ref_model.forward" {
+    try checkDecodeAgainstOracleCfg(ref_model.tiny_loop, 13, &.{ 1, 4, 9, 16, 25, 2, 7, 14, 21, 28 }, &.{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 });
+}
+
+// Unscaled N(0,1) weights through ten looped visits drift by a few 1e-3 between the Metal GEMM (T > 1) and the
+// oracle's dot products on some seeds; a real error in the loop is of order one. Every seed must hold 5e-3.
+test "inkling2_forward_ops loop: prefill matches the oracle on several seeds" {
+    for ([_]u64{ 1, 11, 13, 17, 23 }) |seed| {
+        try checkAgainstOracleTol(ref_model.tiny_loop, seed, &.{ 3, 17, 5, 29, 0, 11 }, 5e-3);
+    }
+}
+
+test "inkling2_forward_ops loop: pre_affine (pre_norm + final_norm) prefill y decode == ref_model.forward" {
+    var cfg = ref_model.tiny_loop;
+    cfg.pre_norm_pre_affine = true;
+    cfg.final_norm_pre_affine = true;
+    const ids = [_]u32{ 2, 7, 11, 4, 19, 1 };
+    try checkAgainstOracleCfg(cfg, 17, &ids);
+    try checkDecodeAgainstOracleCfg(cfg, 17, &ids, &.{ 2, 1, 3 });
 }
 
 test "inkling2_forward_ops: linear con x f32 y w bf16 devuelve f32 y coincide con la multiplicación directa en bf16" {
