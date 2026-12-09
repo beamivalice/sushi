@@ -29,6 +29,7 @@ const arch_media = @import("arch/media.zig");
 const arch_memory_bill = @import("arch/memory_bill.zig");
 const kv_quant = @import("kv_quant.zig");
 const model_settings = @import("model_settings.zig");
+const settings_schema = @import("settings_schema.zig");
 const loop_spec = @import("loop_spec.zig");
 const load_settings = @import("model_load/settings.zig");
 const prefix_policy = @import("prefix_policy.zig");
@@ -94,26 +95,6 @@ pub const ParseError = error{
     ConflictingFlags,
 };
 
-fn memoryBillFlagTakesValue(a: []const u8) bool {
-    const value_flags = [_][]const u8{
-        "--ctx-size",
-        "--memory-budget-gb",
-        "--ssd-budget-gb",
-        "--kv-quant",
-        "--prefill-chunk-max",
-        "--prefill-chunk-min",
-        "--max-concurrent",
-        "--prefix-cache-disk",
-        "--prefix-cache-mem",
-        "--wired-margin-gib",
-        "--drop-expert",
-        "--loop-depth",
-        "--plan-envelope",
-    };
-    for (value_flags) |vf| if (std.mem.eql(u8, a, vf)) return true;
-    return false;
-}
-
 /// Returns true iff `args[start..]` contains at least one positional (non-flag) argument
 /// after skipping all known flags and their values. Used so `--loop <pack> --json` never
 /// swallows `<pack>` as `opts.loop.dir` while `--loop <adapter> <pack>` still binds `<adapter>`.
@@ -123,7 +104,7 @@ fn hasTrailingPositional(args: []const []const u8, start: usize) bool {
     while (j < args.len) : (j += 1) {
         const tok = args[j];
         if (flag_value.isHelp(tok)) return false;
-        if (memoryBillFlagTakesValue(tok)) {
+        if (settings_schema.memoryBillTakesValue(tok)) {
             if (flag_value.follows(args, j)) j += 1;
         } else if (std.mem.eql(u8, tok, "--loop")) {
             if (flag_value.follows(args, j) and std.mem.eql(u8, args[j + 1], "off")) j += 1;
@@ -140,147 +121,49 @@ fn hasTrailingPositional(args: []const []const u8, start: usize) bool {
 
 pub fn parseArgs(args: []const []const u8) ParseResult {
     var opts: Options = .{};
-    var vision_on = false;
-    var vision_off = false;
-    var mtp_on = false;
-    var mtp_off = false;
+    var flags: settings_schema.BillFlagState = .{};
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (flag_value.isHelp(a)) return .help;
-        if (std.mem.eql(u8, a, "--json")) {
-            opts.json = true;
-        } else if (std.mem.eql(u8, a, "--vision")) {
-            vision_on = true;
-        } else if (std.mem.eql(u8, a, "--no-vision")) {
-            vision_off = true;
-        } else if (std.mem.eql(u8, a, "--vision-bf16")) {
-            opts.vision_bf16 = true;
-        } else if (std.mem.eql(u8, a, "--mtp")) {
-            mtp_on = true;
-        } else if (std.mem.eql(u8, a, "--no-mtp")) {
-            mtp_off = true;
-        } else if (std.mem.eql(u8, a, "--mtp-head-kv-quant")) {
-            opts.mtp_head_kv_quant = true;
-        } else if (std.mem.eql(u8, a, "--ctx-size")) {
-            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected integer token count" } };
-            i += 1;
-            opts.ctx_size = flag_value.parseDigits(u32, args[i]) orelse
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected non-negative integer" } };
-        } else if (std.mem.eql(u8, a, "--memory-budget-gb")) {
-            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected 0.1..512.0" } };
-            i += 1;
-            opts.memory_budget_tenths = streaming_budget.parseMemoryBudgetGbTenths(args[i]) catch
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected 0.1..512.0 with at most 1 decimal digit" } };
-        } else if (std.mem.eql(u8, a, "--ssd-budget-gb")) {
-            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected integer 1..512" } };
-            i += 1;
-            opts.ssd_budget_bytes = streaming_budget.parseSsdBudgetGb(args[i]) catch
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected integer in 1..512" } };
-        } else if (std.mem.eql(u8, a, "--kv-quant")) {
-            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected one of {16, 8, 6, 4, off}" } };
-            i += 1;
-            opts.kv_quant_flag = kv_quant.KVQuantConfig.fromJsonValue(.{ .string = args[i] }) orelse
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected one of {16, 8, 6, 4} (16 = BF16, also `off`)" } };
-        } else if (std.mem.eql(u8, a, "--prefill-chunk-max")) {
-            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
-            i += 1;
-            const n = flag_value.parseDigits(u32, args[i]) orelse
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
-            if (!settings_resolve.isStaticChunkRung(n))
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
-            opts.prefill_chunk_max = n;
-        } else if (std.mem.eql(u8, a, "--prefill-chunk-min")) {
-            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
-            i += 1;
-            const n = flag_value.parseDigits(u32, args[i]) orelse
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
-            if (!settings_resolve.isStaticChunkRung(n))
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
-            opts.prefill_chunk_min = n;
-        } else if (std.mem.eql(u8, a, "--max-concurrent")) {
-            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected integer in 1..64" } };
-            i += 1;
-            const n = flag_value.parseDigits(u32, args[i]) orelse
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected integer in 1..64" } };
-            if (n == 0 or n > 64)
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected integer in 1..64" } };
-            opts.max_concurrent = n;
-        } else if (std.mem.eql(u8, a, "--prefix-cache-disk")) {
-            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected '<n>{KB,MB,GB}' or '0'/'off'" } };
-            i += 1;
-            const bytes = prefix_policy.parseSizeArg(args[i]) catch
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected '<n>{KB,MB,GB}' or '0'/'off'" } };
-            opts.prefix_cache_disk = .{
-                .mode = if (bytes == 0) .off else .cap,
-                .bytes = bytes,
-                .source = .flag,
-            };
-        } else if (std.mem.eql(u8, a, "--prefix-cache-mem")) {
-            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected '<n>{KB,MB,GB}' or '0'/'off'" } };
-            i += 1;
-            const bytes = prefix_policy.parseSizeArg(args[i]) catch
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected '<n>{KB,MB,GB}' or '0'/'off'" } };
-            opts.prefix_cache_mem = .{
-                .enabled = bytes > 0,
-                .bytes = bytes,
-                .source = .flag,
-            };
-        } else if (std.mem.eql(u8, a, "--wired-margin-gib")) {
-            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected integer in 0..32" } };
-            i += 1;
-            opts.wired_margin_bytes = bills_machine.parseWiredMarginGib(args[i]) catch
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected integer in 0..32" } };
-        } else if (std.mem.eql(u8, a, "--drop-expert")) {
-            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected positive multiple of 8" } };
-            i += 1;
-            const n = flag_value.parseDigits(u16, args[i]) orelse
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected positive multiple of 8" } };
-            if (n == 0 or n % 8 != 0 or n >= 512)
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected positive multiple of 8" } };
-            opts.drop_expert = n;
+        if (settings_schema.parseMemoryBillFlag(&flags, args, &i)) |res| {
+            switch (res) {
+                .consumed => {},
+                .err => |e| return .{ .err = .{
+                    .code = switch (e.code) {
+                        .missing_value => error.MissingValue,
+                        .bad_value => error.BadValue,
+                    },
+                    .flag = e.flag,
+                    .detail = e.detail,
+                } },
+            }
         } else if (std.mem.eql(u8, a, "--loop")) {
-            opts.loop.loop_flag_given = true;
+            flags.loop.loop_flag_given = true;
             if (flag_value.follows(args, i)) {
                 const next = args[i + 1];
-                // Consume `next` as `opts.loop.dir` only when it is `"off"`, when `<pack>` was already seen,
+                // Consume `next` as `flags.loop.dir` only when it is `"off"`, when `<pack>` was already seen,
                 // or when another positional `<pack>` remains after it (so `--loop <pack> --json` never
                 // swallows `<pack>` as the loop adapter directory).
                 if (std.mem.eql(u8, next, "off")) {
                     i += 1;
-                    opts.loop.no_loop = true;
-                    opts.loop.enabled = false;
-                    opts.loop.dir = null;
+                    flags.loop.no_loop = true;
+                    flags.loop.enabled = false;
+                    flags.loop.dir = null;
                 } else if (opts.pack.len > 0 or hasTrailingPositional(args, i + 2)) {
                     i += 1;
-                    opts.loop.enabled = true;
-                    opts.loop.no_loop = false;
-                    opts.loop.dir = next;
+                    flags.loop.enabled = true;
+                    flags.loop.no_loop = false;
+                    flags.loop.dir = next;
                 } else {
-                    opts.loop.enabled = true;
-                    opts.loop.no_loop = false;
+                    flags.loop.enabled = true;
+                    flags.loop.no_loop = false;
                 }
             } else {
-                opts.loop.enabled = true;
-                opts.loop.no_loop = false;
+                flags.loop.enabled = true;
+                flags.loop.no_loop = false;
             }
-        } else if (std.mem.eql(u8, a, "--no-loop")) {
-            opts.loop.no_loop = true;
-            opts.loop.enabled = false;
-            opts.loop.dir = null;
-        } else if (std.mem.eql(u8, a, "--loop-depth")) {
-            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected integer in 1..8" } };
-            i += 1;
-            const n = flag_value.parseDigits(u32, args[i]) orelse
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected integer in 1..8" } };
-            if (n < 1 or n > loop_spec.max_depth)
-                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected integer in 1..8" } };
-            opts.loop.depth = n;
-        } else if (std.mem.eql(u8, a, "--plan-envelope")) {
-            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected path to .plan.bin" } };
-            i += 1;
-            opts.plan_envelope_path = args[i];
         } else if (arch_memory_bill.parseFlag(&opts.arch, args, &i)) |res| {
             switch (res) {
                 .consumed => {},
@@ -302,20 +185,36 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
     }
 
     if (opts.pack.len == 0) return .{ .err = .{ .code = error.MissingPack } };
-    if (opts.memory_budget_tenths > 0 and opts.ssd_budget_bytes > 0) {
+    if (flags.memory_budget_tenths > 0 and flags.ssd_budget_bytes > 0) {
         return .{ .err = .{ .code = error.ConflictingFlags, .flag = "--memory-budget-gb / --ssd-budget-gb", .detail = streaming_budget.budget_flags_conflict_msg } };
     }
-    if (vision_on and vision_off) {
+    if (flags.vision_on and flags.vision_off) {
         return .{ .err = .{ .code = error.ConflictingFlags, .flag = "--vision / --no-vision", .detail = "pass one of --vision or --no-vision" } };
     }
-    if (mtp_on and mtp_off) {
+    if (flags.mtp_on and flags.mtp_off) {
         return .{ .err = .{ .code = error.ConflictingFlags, .flag = "--mtp / --no-mtp", .detail = "pass one of --mtp or --no-mtp" } };
     }
-    if (opts.prefill_chunk_min != null and opts.prefill_chunk_max != null and opts.prefill_chunk_min.? > opts.prefill_chunk_max.?) {
+    if (flags.prefill_chunk_min != null and flags.prefill_chunk_max != null and flags.prefill_chunk_min.? > flags.prefill_chunk_max.?) {
         return .{ .err = .{ .code = error.ConflictingFlags, .flag = "--prefill-chunk-min / --prefill-chunk-max", .detail = "--prefill-chunk-min cannot exceed --prefill-chunk-max" } };
     }
-    opts.vision_flag = if (vision_on) true else if (vision_off) false else null;
-    opts.mtp_flag = if (mtp_on) true else if (mtp_off) false else null;
+    opts.ctx_size = flags.ctx_size;
+    opts.memory_budget_tenths = flags.memory_budget_tenths;
+    opts.ssd_budget_bytes = flags.ssd_budget_bytes;
+    opts.kv_quant_flag = flags.kv_quant_flag;
+    opts.mtp_head_kv_quant = flags.mtp_head_kv_quant;
+    opts.vision_flag = if (flags.vision_on) true else if (flags.vision_off) false else null;
+    opts.vision_bf16 = flags.vision_bf16;
+    opts.mtp_flag = if (flags.mtp_on) true else if (flags.mtp_off) false else null;
+    opts.prefill_chunk_max = flags.prefill_chunk_max;
+    opts.prefill_chunk_min = flags.prefill_chunk_min;
+    opts.max_concurrent = flags.max_concurrent;
+    opts.prefix_cache_disk = flags.prefix_cache_disk;
+    opts.prefix_cache_mem = flags.prefix_cache_mem;
+    opts.wired_margin_bytes = flags.wired_margin_bytes;
+    opts.drop_expert = flags.drop_expert;
+    opts.loop = flags.loop;
+    opts.plan_envelope_path = flags.plan_envelope_path;
+    opts.json = flags.json;
     return .{ .ok = opts };
 }
 
@@ -681,18 +580,15 @@ fn tryLoadCachedEnvelope(
 
 // ── Core Dry-Load Bill Computation Helpers ──
 
-/// Saves and restores every global flag/machine override touched during `compute` so calls stay
-/// pure, never wake MLX, and never leak info logs onto stderr.
+/// Saves and restores billing-module overrides read by external helpers (`bills_*`,
+/// `streaming_budget`, `status`, `gpu_mem`). Arch dry-load options and owned setting resolvers
+/// run purely through `arch_memory_bill.BillEnv` and `settings_resolve.ResolveEnv` with zero
+/// arch global mutation.
 const ScopedGlobals = struct {
     ctx: u32,
     max_conc: ?u32,
     kv: ?kv_quant.KVQuantConfig,
     mtp: ?bool,
-    loop_flag: loop_spec.LoopSpec,
-    prefix_disk_flag: ?prefix_policy.DiskCacheAsk,
-    prefix_mem_flag: ?prefix_policy.RamCacheAsk,
-    server_disk_gb: ?u32,
-    server_ram_tenths: ?u32,
     chunk_max: ?u32,
     chunk_min: ?u32,
     mtp_kv: bool,
@@ -705,7 +601,6 @@ const ScopedGlobals = struct {
     gpu_active: ?u64,
     gpu_cache: ?u64,
     log_level: log.Level,
-    arch: arch_memory_bill.SavedGlobals,
 
     fn enter(machine: MachineProfile) ScopedGlobals {
         const saved: ScopedGlobals = .{
@@ -713,11 +608,6 @@ const ScopedGlobals = struct {
             .max_conc = server_state.max_concurrent_flag,
             .kv = server_state.configured_kv_quant,
             .mtp = server_state.configured_mtp,
-            .loop_flag = server_state.loop_flag,
-            .prefix_disk_flag = server_state.prefix_cache_disk_flag,
-            .prefix_mem_flag = server_state.prefix_cache_mem_flag,
-            .server_disk_gb = server_state.serverDiskCacheGb(),
-            .server_ram_tenths = server_state.serverRamCacheTenths(),
             .chunk_max = settings_resolve.launch.prefill_chunk_max,
             .chunk_min = settings_resolve.launch.prefill_chunk_min,
             .mtp_kv = trunk_mod.Trunk.mtp_head_kv_quant_flag,
@@ -730,11 +620,8 @@ const ScopedGlobals = struct {
             .gpu_active = gpu_mem.active_bytes_override,
             .gpu_cache = gpu_mem.cache_bytes_override,
             .log_level = log.getLevel(),
-            .arch = arch_memory_bill.saveGlobals(),
         };
         log.setLevel(.err);
-        server_state.setServerDiskCacheGb(null);
-        server_state.setServerRamCacheTenths(null);
         bills_machine.static_ceiling_override = machine.working_set_bytes;
         bills_machine.wired_limit_mb_override = if (machine.wired_limit_declared_bytes) |w| w >> 20 else 0;
         bills_machine.wired_floor_logged.store(true, .monotonic);
@@ -749,11 +636,6 @@ const ScopedGlobals = struct {
         server_state.max_concurrent_flag = self.max_conc;
         server_state.configured_kv_quant = self.kv;
         server_state.configured_mtp = self.mtp;
-        server_state.loop_flag = self.loop_flag;
-        server_state.prefix_cache_disk_flag = self.prefix_disk_flag;
-        server_state.prefix_cache_mem_flag = self.prefix_mem_flag;
-        server_state.setServerDiskCacheGb(self.server_disk_gb);
-        server_state.setServerRamCacheTenths(self.server_ram_tenths);
         settings_resolve.launch.prefill_chunk_max = self.chunk_max;
         settings_resolve.launch.prefill_chunk_min = self.chunk_min;
         trunk_mod.Trunk.mtp_head_kv_quant_flag = self.mtp_kv;
@@ -766,12 +648,32 @@ const ScopedGlobals = struct {
         gpu_mem.active_bytes_override = self.gpu_active;
         gpu_mem.cache_bytes_override = self.gpu_cache;
         log.setLevel(self.log_level);
-        self.arch.restore();
     }
 };
 
-fn applyOptionGlobals(config: *ModelConfig, opts: Options, machine: MachineProfile) void {
-    arch_memory_bill.applyCoolerSide(config, opts.arch);
+fn resolveEnvFor(opts: Options, machine: MachineProfile) settings_resolve.ResolveEnv {
+    return .{
+        .max_concurrent_flag = opts.max_concurrent,
+        .server_max_concurrent = null,
+        .prefix_cache_disk_flag = opts.prefix_cache_disk,
+        .server_disk_cache_gb = null,
+        .prefix_cache_mem_flag = opts.prefix_cache_mem,
+        .server_ram_cache_tenths = null,
+        .prefill_chunk_max = opts.prefill_chunk_max,
+        .prefill_chunk_min = opts.prefill_chunk_min,
+        .loop_flag = opts.loop,
+        .total_mem_bytes = if (machine.total_ram_bytes > 0) machine.total_ram_bytes else null,
+    };
+}
+
+fn applyBillOptions(
+    config: *ModelConfig,
+    opts: Options,
+    machine: MachineProfile,
+    bill_env: arch_memory_bill.BillEnv,
+    resolve_env: settings_resolve.ResolveEnv,
+) void {
+    bill_env.applyToConfig(config);
     vision_common.vision_bf16 = opts.vision_bf16;
     config.max_concurrent = opts.max_concurrent;
     config.drop_expert = opts.drop_expert;
@@ -780,15 +682,11 @@ fn applyOptionGlobals(config: *ModelConfig, opts: Options, machine: MachineProfi
     server_state.max_concurrent_flag = opts.max_concurrent;
     server_state.configured_kv_quant = opts.kv_quant_flag;
     server_state.configured_mtp = opts.mtp_flag;
-    server_state.loop_flag = opts.loop;
-    server_state.prefix_cache_disk_flag = opts.prefix_cache_disk;
-    server_state.prefix_cache_mem_flag = opts.prefix_cache_mem;
     settings_resolve.launch.prefill_chunk_max = opts.prefill_chunk_max;
     settings_resolve.launch.prefill_chunk_min = opts.prefill_chunk_min;
-    arch_memory_bill.applyGlobals(opts.arch);
     trunk_mod.Trunk.mtp_head_kv_quant_flag = opts.mtp_head_kv_quant;
     bills_machine.bill_margin_override = machine.margin.bytes;
-    settings_resolve.resolvePrefixCache(config);
+    settings_resolve.resolvePrefixCacheWith(config, resolve_env);
 }
 
 fn resolvePackDir(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
@@ -805,6 +703,7 @@ fn resolveEarlyRefusal(
     allocator: std.mem.Allocator,
     config: *const ModelConfig,
     opts: Options,
+    bill_env: arch_memory_bill.BillEnv,
     ceiling: bills_machine.Ceiling,
     window_tokens: u32,
 ) !?[]u8 {
@@ -815,14 +714,7 @@ fn resolveEarlyRefusal(
     }
 
     // 2) Arch flag / KV quant compatibility checks.
-    var flag_use: arch_flags.LaunchFlagUse = .{
-        .kv_quant = opts.kv_quant_flag != null,
-        .mtp_head_kv_quant = opts.mtp_head_kv_quant,
-        .drop_expert = opts.drop_expert != 0,
-        .loop = opts.loop,
-    };
-    arch_memory_bill.fillFlagUse(opts.arch, &flag_use);
-    if (arch_flags.archFlagRefusal(config, flag_use)) |why| {
+    if (arch_flags.archFlagRefusal(config, bill_env.flag_use)) |why| {
         return try allocator.dupe(u8, why);
     }
     if (opts.kv_quant_flag) |kv_req| {
@@ -936,7 +828,7 @@ fn planMemoryBudgetStreaming(
     pack: *const streaming_budget.StreamingPack,
     pack_res: ?*const streaming_budget.StreamingPack,
     raw_split: model_weights.ResidentSplit,
-    opts: Options,
+    bill_env: arch_memory_bill.BillEnv,
     effective_budget: u64,
     mtp_on: bool,
     streamed_mtp_supported: bool,
@@ -965,8 +857,8 @@ fn planMemoryBudgetStreaming(
     switch (solved) {
         .fits => |ev| {
             config.* = ev.config;
-            // Re-apply test-mode Cooler pin if needed (copied from pack.streamed).
-            arch_memory_bill.reapplyTestCoolerSide(config, opts.arch);
+            // Re-apply pure dry-load arch overrides after config copy from `solveMemoryBudgetForPack`.
+            bill_env.reapplyAfterSolve(config);
             if (mtp_on and !streamed_mtp_supported and !kept_resident_mtp and (!ev.breakdown.resident or needs_resident_mtp_probe)) {
                 try handleStreamedMtpFallback(allocator, report, config, mtp_choice, early_refusal);
             }
@@ -1026,6 +918,7 @@ fn planWeightsAndExperts(
     catalog: *const CheckpointCatalog,
     streaming_layout: ?expert_quant.Layout,
     opts: Options,
+    bill_env: arch_memory_bill.BillEnv,
     effective_budget: u64,
     wants_stream_plan: bool,
     vision_on: bool,
@@ -1112,7 +1005,7 @@ fn planWeightsAndExperts(
                 &pack,
                 pack_res_ptr,
                 raw_split,
-                opts,
+                bill_env,
                 effective_budget,
                 mtp_on,
                 streamed_mtp_supported,
@@ -1402,7 +1295,9 @@ pub fn compute(
 
     var config = try model_parse.parseConfig(io, allocator, abs_dir);
     defer config.deinit(allocator);
-    applyOptionGlobals(&config, opts, machine);
+    const bill_env = arch_memory_bill.BillEnv.fromOptions(opts.arch, opts.kv_quant_flag != null, opts.mtp_head_kv_quant, opts.drop_expert != 0, opts.loop);
+    const resolve_env = resolveEnvFor(opts, machine);
+    applyBillOptions(&config, opts, machine, bill_env, resolve_env);
 
     // Open checkpoint headers in a single pass (zero weight I/O).
     var catalog = try CheckpointCatalog.openWithOptions(allocator, io, abs_dir, .{
@@ -1426,7 +1321,7 @@ pub fn compute(
         config.expert_layout = lay;
         arch_config.adoptLayout(&config);
     }
-    settings_resolve.resolveLoop(&config, arch_flags.supportsLoop(&config));
+    settings_resolve.resolveLoopWith(&config, arch_flags.supportsLoop(&config), resolve_env);
     load_settings.stampLoopAvailability(io, &config, abs_dir);
 
     // Resolve MTP / drafter, machine ceiling, budget, vision, and KV quant toggles.
@@ -1472,7 +1367,7 @@ pub fn compute(
     const vision_choice = model_settings.VisionChoice.resolve(opts.vision_flag, null, vision_default);
     const vision_on = config.has_vision and vision_choice.on;
     config.keeps_tower = vision_on;
-    settings_resolve.resolveConcurrency(&config);
+    settings_resolve.resolveConcurrencyWith(&config, resolve_env);
 
     const kv_cfg = bills_policy.configuredKvQuantFor(&config);
     const kv_bits = bills_policy.defaultKvBits(&config);
@@ -1520,7 +1415,7 @@ pub fn compute(
     kv_quant_owned = null;
     errdefer report.deinit(allocator);
 
-    var early_refusal: ?[]u8 = try resolveEarlyRefusal(allocator, &config, opts, ceiling, report.window_tokens);
+    var early_refusal: ?[]u8 = try resolveEarlyRefusal(allocator, &config, opts, bill_env, ceiling, report.window_tokens);
     errdefer if (early_refusal) |r| allocator.free(r);
 
     const budget_too_small_refusal = try planWeightsAndExperts(
@@ -1530,6 +1425,7 @@ pub fn compute(
         &catalog,
         streaming_layout,
         opts,
+        bill_env,
         effective_budget,
         wants_stream_plan,
         vision_on,
@@ -1539,8 +1435,8 @@ pub fn compute(
         &early_refusal,
     );
 
-    settings_resolve.resolveConcurrency(&config);
-    settings_resolve.resolvePrefixCache(&config);
+    settings_resolve.resolveConcurrencyWith(&config, resolve_env);
+    settings_resolve.resolvePrefixCacheWith(&config, resolve_env);
     report.max_concurrent = @max(1, config.max_concurrent);
 
     report.weights_and_slots_total_bytes = report.weights_resident_total_bytes +| report.expert_cache_bytes +| report.expert_stream_scratch_bytes;
@@ -1736,94 +1632,83 @@ pub fn writeText(r: *const Report, w: *std.Io.Writer) !void {
 }
 
 pub fn writeJson(r: *const Report, w: *std.Io.Writer) !void {
-    try w.writeAll("{");
-    try w.print("\"pack\":{f}", .{json_text.Str{ .s = r.pack_path }});
-    try w.print(",\"model_type\":{f}", .{json_text.Str{ .s = r.model_type }});
-    try w.print(",\"engine\":{f}", .{json_text.Str{ .s = r.engine.name() }});
-    try w.print(",\"kv_quant\":{f},\"kv_bits\":{d}", .{ json_text.Str{ .s = r.kv_quant_name }, r.kv_bits });
-    try w.print(",\"vision\":{s},\"mtp\":{s},\"max_concurrent\":{d}", .{
-        if (r.vision_on) "true" else "false",
-        if (r.mtp_on) "true" else "false",
-        r.max_concurrent,
-    });
-    try w.print(",\"shards\":{d},\"tensors\":{d},\"pack_disk_bytes\":{d}", .{ r.shard_count, r.tensor_count, r.pack_disk_bytes });
+    var jw = json_text.JsonWriter.init(w);
+    try jw.beginObject();
+    try jw.fieldStr("pack", r.pack_path);
+    try jw.fieldStr("model_type", r.model_type);
+    try jw.fieldStr("engine", r.engine.name());
+    try jw.fieldStr("kv_quant", r.kv_quant_name);
+    try jw.fieldInt("kv_bits", r.kv_bits);
+    try jw.fieldBool("vision", r.vision_on);
+    try jw.fieldBool("mtp", r.mtp_on);
+    try jw.fieldInt("max_concurrent", r.max_concurrent);
+    try jw.fieldInt("shards", r.shard_count);
+    try jw.fieldInt("tensors", r.tensor_count);
+    try jw.fieldInt("pack_disk_bytes", r.pack_disk_bytes);
 
-    try w.writeAll(",\"machine\":{");
-    try w.print("\"gpu_arch\":{f}", .{json_text.Str{ .s = r.gpu_arch }});
-    try w.print(",\"total_ram_bytes\":{d},\"working_set_bytes\":{d}", .{ r.total_ram_bytes, r.working_set_bytes });
-    if (r.wired_limit_declared_bytes) |wl| {
-        try w.print(",\"wired_limit_declared_bytes\":{d}", .{wl});
-    } else {
-        try w.writeAll(",\"wired_limit_declared_bytes\":null");
-    }
-    try w.print(",\"wired_margin_bytes\":{d},\"planning_ceiling_bytes\":{d},\"effective_budget_bytes\":{d},\"budget_source\":{f}", .{
-        r.wired_margin_bytes,
-        r.planning_ceiling_bytes,
-        r.effective_budget_bytes,
-        json_text.Str{ .s = r.budget_source },
-    });
-    try w.writeAll("}");
+    try jw.beginObjectField("machine");
+    try jw.fieldStr("gpu_arch", r.gpu_arch);
+    try jw.fieldInt("total_ram_bytes", r.total_ram_bytes);
+    try jw.fieldInt("working_set_bytes", r.working_set_bytes);
+    try jw.fieldOptInt("wired_limit_declared_bytes", r.wired_limit_declared_bytes);
+    try jw.fieldInt("wired_margin_bytes", r.wired_margin_bytes);
+    try jw.fieldInt("planning_ceiling_bytes", r.planning_ceiling_bytes);
+    try jw.fieldInt("effective_budget_bytes", r.effective_budget_bytes);
+    try jw.fieldStr("budget_source", r.budget_source);
+    try jw.endObject();
 
-    try w.writeAll(",\"breakdown\":{");
-    try w.print("\"resident_experts\":{s}", .{if (r.resident_experts) "true" else "false"});
-    try w.print(",\"weights_trunk_bytes\":{d},\"weights_mtp_bytes\":{d},\"weights_vision_bytes\":{d},\"weights_extra_bytes\":{d},\"weights_resident_total_bytes\":{d}", .{
-        r.weights_trunk_bytes,
-        r.weights_mtp_bytes,
-        r.weights_vision_bytes,
-        r.weights_extra_bytes,
-        r.weights_resident_total_bytes,
-    });
-    try w.print(",\"expert_all_bytes\":{d},\"expert_cache_bytes\":{d},\"expert_slots_per_layer\":{d},\"expert_total_per_layer\":{d},\"expert_stream_scratch_bytes\":{d},\"weights_and_slots_total_bytes\":{d}", .{
-        r.expert_all_bytes,
-        r.expert_cache_bytes,
-        r.expert_slots_per_layer,
-        r.expert_total_per_layer,
-        r.expert_stream_scratch_bytes,
-        r.weights_and_slots_total_bytes,
-    });
-    try w.print(",\"arena_source\":{f},\"narrow_arena_bytes\":{d},\"wide_arena_bytes\":{d},\"arena_total_bytes\":{d}", .{
-        json_text.Str{ .s = r.arena_source.name() },
-        r.narrow_arena_bytes,
-        r.wide_arena_bytes,
-        r.arena_total_bytes,
-    });
-    try w.print(",\"vision_encode_bytes\":{d},\"host_restore_points_bytes\":{d}", .{ r.vision_encode_bytes, r.host_restore_points_bytes });
-    try w.print(",\"margin_bytes\":{d},\"margin_source\":{f}", .{ r.margin_bytes, json_text.Str{ .s = r.margin_source.label() } });
-    try w.print(",\"request_fixed_bytes\":{d},\"request_points_bytes\":{d},\"kv_bytes_per_token\":{d},\"kv_per_request_bytes\":{d},\"kv_total_bytes\":{d}", .{
-        r.request_fixed_bytes,
-        r.request_points_bytes,
-        r.kv_bytes_per_token,
-        r.kv_per_request_bytes,
-        r.kv_total_bytes,
-    });
-    try w.print(",\"model_bill_bytes\":{d},\"total_need_bytes\":{d}", .{ r.model_bill_bytes, r.total_need_bytes });
-    try w.writeAll("}");
+    try jw.beginObjectField("breakdown");
+    try jw.fieldBool("resident_experts", r.resident_experts);
+    try jw.fieldInt("weights_trunk_bytes", r.weights_trunk_bytes);
+    try jw.fieldInt("weights_mtp_bytes", r.weights_mtp_bytes);
+    try jw.fieldInt("weights_vision_bytes", r.weights_vision_bytes);
+    try jw.fieldInt("weights_extra_bytes", r.weights_extra_bytes);
+    try jw.fieldInt("weights_resident_total_bytes", r.weights_resident_total_bytes);
+    try jw.fieldInt("expert_all_bytes", r.expert_all_bytes);
+    try jw.fieldInt("expert_cache_bytes", r.expert_cache_bytes);
+    try jw.fieldInt("expert_slots_per_layer", r.expert_slots_per_layer);
+    try jw.fieldInt("expert_total_per_layer", r.expert_total_per_layer);
+    try jw.fieldInt("expert_stream_scratch_bytes", r.expert_stream_scratch_bytes);
+    try jw.fieldInt("weights_and_slots_total_bytes", r.weights_and_slots_total_bytes);
+    try jw.fieldStr("arena_source", r.arena_source.name());
+    try jw.fieldInt("narrow_arena_bytes", r.narrow_arena_bytes);
+    try jw.fieldInt("wide_arena_bytes", r.wide_arena_bytes);
+    try jw.fieldInt("arena_total_bytes", r.arena_total_bytes);
+    try jw.fieldInt("vision_encode_bytes", r.vision_encode_bytes);
+    try jw.fieldInt("host_restore_points_bytes", r.host_restore_points_bytes);
+    try jw.fieldInt("margin_bytes", r.margin_bytes);
+    try jw.fieldStr("margin_source", r.margin_source.label());
+    try jw.fieldInt("request_fixed_bytes", r.request_fixed_bytes);
+    try jw.fieldInt("request_points_bytes", r.request_points_bytes);
+    try jw.fieldInt("kv_bytes_per_token", r.kv_bytes_per_token);
+    try jw.fieldInt("kv_per_request_bytes", r.kv_per_request_bytes);
+    try jw.fieldInt("kv_total_bytes", r.kv_total_bytes);
+    try jw.fieldInt("model_bill_bytes", r.model_bill_bytes);
+    try jw.fieldInt("total_need_bytes", r.total_need_bytes);
+    try jw.endObject();
 
-    try w.writeAll(",\"admission\":{");
-    try w.print("\"fits\":{s},\"admitted_chunk_rows\":{d},\"chunk_min_rows\":{d},\"chunk_max_rows\":{d}", .{
-        if (r.fits) "true" else "false",
-        r.admitted_chunk_rows,
-        r.chunk_min_rows,
-        r.chunk_max_rows,
-    });
-    try w.print(",\"window_tokens\":{d},\"requested_context_tokens\":{d},\"max_fitting_context_tokens\":{d},\"effective_context_tokens\":{d}", .{
-        r.window_tokens,
-        r.requested_context_tokens,
-        r.max_fitting_context_tokens,
-        r.effective_context_tokens,
-    });
-    try w.print(",\"remaining_bytes\":{d},\"shortfall_bytes\":{d}", .{ r.remaining_bytes, r.shortfall_bytes });
+    try jw.beginObjectField("admission");
+    try jw.fieldBool("fits", r.fits);
+    try jw.fieldInt("admitted_chunk_rows", r.admitted_chunk_rows);
+    try jw.fieldInt("chunk_min_rows", r.chunk_min_rows);
+    try jw.fieldInt("chunk_max_rows", r.chunk_max_rows);
+    try jw.fieldInt("window_tokens", r.window_tokens);
+    try jw.fieldInt("requested_context_tokens", r.requested_context_tokens);
+    try jw.fieldInt("max_fitting_context_tokens", r.max_fitting_context_tokens);
+    try jw.fieldInt("effective_context_tokens", r.effective_context_tokens);
+    try jw.fieldInt("remaining_bytes", r.remaining_bytes);
+    try jw.fieldInt("shortfall_bytes", r.shortfall_bytes);
     if (r.min_budget_tenths) |t| {
-        try w.print(",\"min_budget_gb\":{d}.{d}", .{ t / 10, t % 10 });
+        try jw.key("min_budget_gb");
+        try w.print("{d}.{d}", .{ t / 10, t % 10 });
+        jw.expect_value = false;
     } else {
-        try w.writeAll(",\"min_budget_gb\":null");
+        try jw.fieldNull("min_budget_gb");
     }
-    if (r.refusal_reason) |why| {
-        try w.print(",\"refusal_reason\":{f}", .{json_text.Str{ .s = why }});
-    } else {
-        try w.writeAll(",\"refusal_reason\":null");
-    }
-    try w.writeAll("}}\n");
+    try jw.fieldOptStr("refusal_reason", r.refusal_reason);
+    try jw.endObject();
+    try jw.endObject();
+    try w.writeByte('\n');
 }
 
 // ── CLI Entrypoint ──

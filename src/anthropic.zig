@@ -4,7 +4,6 @@ const request_parse = @import("request_parse.zig");
 const request_fields = @import("request_fields.zig");
 const http = @import("http.zig");
 const json_text = @import("text/json_text.zig");
-const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const generate_mod = @import("generate.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
@@ -16,11 +15,9 @@ const model_mod = @import("model.zig");
 const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
 const responses_mod = @import("responses.zig");
-const prefix_cache_mod = @import("prefix_cache.zig");
 const tokenize_cache_mod = @import("text/tokenize_cache.zig");
 const scheduler_mod = @import("scheduler.zig");
 const slot_admission = @import("slot_admission.zig");
-const vision_queue = @import("vision_queue.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
 const arch_media = @import("arch/media.zig");
@@ -33,7 +30,6 @@ const http_conn = @import("http_conn.zig");
 const request_media = @import("request_media.zig");
 const request_policy = @import("request_policy.zig");
 const io_util = @import("io_util.zig");
-const sampler = @import("sampler.zig");
 const reply_mod = @import("reply.zig");
 const reply_stream = @import("reply_stream.zig");
 const stream_pump = @import("stream_pump.zig");
@@ -50,6 +46,7 @@ const WireMessages = request_media.WireMessages;
 const WirePos = request_media.WirePos;
 const EffortNotice = request_policy.EffortNotice;
 const Stopwatch = io_util.Stopwatch;
+const JsonWriter = json_text.JsonWriter;
 
 /// Anthropic `output_config` — the 2026 spelling Claude Code sends: `effort`
 /// in place of the older `thinking` budget object, and `format` where this
@@ -535,15 +532,38 @@ pub fn handleAnthropicMessages(
         },
     }, &armed)) return;
 
-    const prompt_ids = prompt.rendered.ids;
-    const deferred_media = armed.takeMediaForSlot();
+    const job: stream_pump.StreamJobParams = .{
+        .lm = lm,
+        .tok = tok,
+        .prompt_ids = prompt.rendered.ids,
+        .max_tokens = armed.effective_max_tokens,
+        .sampling = armed.sampling,
+        .eos_token_ids = armed.eosIds(),
+        .stop_sequences = stop_sequences.items,
+        .model_name = model_name,
+        .has_tools = has_tools,
+        .tools_json = tools_json,
+        .allow_parallel_tools = prompt.allow_parallel_tools,
+        .enable_thinking = enable_thinking,
+        .reasoning_budget = armed.surface_budget,
+        .enable_drafter = spec_flags.enable_drafter,
+        .enable_mtp = armed.enable_mtp,
+        .allow_batch_mtp = spec_flags.allow_batch_mtp,
+        .deferred_media = armed.takeMediaForSlot(),
+        .media_chain = armed.media.chain,
+        .cache_key = cache_key,
+        .kv_quant_override = kv_quant_override,
+        .tokenize_ns = tokenize_ns,
+        .thought = armed.thoughtPtr().?,
+        .request_id = req_id,
+    };
     if (is_stream) {
-        handleAnthropicStreaming(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, armed.surface_budget, @intCast(prompt_ids.len), spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, deferred_media, armed.media.chain, cache_key, kv_quant_override, tokenize_ns, armed.thoughtPtr().?, req_id) catch |err| {
+        handleAnthropicStreaming(allocator, stream, job, @intCast(prompt.rendered.ids.len)) catch |err| {
             log.err("  -> streaming error: {}\n", .{err});
             generation_stream.sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
     } else {
-        handleAnthropicNonStreaming(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, armed.surface_budget, spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, deferred_media, armed.media.chain, cache_key, kv_quant_override, tokenize_ns, armed.thoughtPtr().?, req_id) catch |err| {
+        handleAnthropicNonStreaming(allocator, stream, job) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             generation_stream.sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
@@ -814,79 +834,27 @@ pub fn handleAnthropicCountTokens(allocator: std.mem.Allocator, stream: *Conn, b
 fn handleAnthropicNonStreaming(
     allocator: std.mem.Allocator,
     stream: *Conn,
-    lm: *LoadedModel,
-    tok: *const Tokenizer,
-    prompt_ids: []const u32,
-    max_tokens: u32,
-    sampling: sampler.SamplingParams,
-    eos_token_ids: []const u32,
-    stop_sequences: []const []const u8,
-    model_name: []const u8,
-    has_tools: bool,
-    /// OpenAI-shape tools JSON (for schema filtering and argument coercion); null when
-    /// the request defined no tools.
-    tools_json: ?[]const u8,
-    /// false = client set parallel_tool_calls:false (Anthropic:
-    /// tool_choice.disable_parallel_tool_use) — at most one call per response.
-    allow_parallel_tools: bool,
-    enable_thinking: bool,
-    reasoning_budget: i32,
-    enable_drafter: bool,
-    enable_mtp: bool,
-    allow_batch_mtp: bool,
-    deferred_media: ?*vision_queue.DeferredMedia,
-    media_chain: []const prefix_cache_mod.MediaSpan,
-    cache_key: u64,
-    /// Wave 1.A: per-request KV-quant override.
-    kv_quant_override: ?trunk.KVQuantConfig,
-    /// Iteration 1 instrumentation: nanoseconds of render+tokenize measured
-    /// by the parent handleAnthropicMessages. Threaded through so the
-    /// non-streaming response carries `timings.tokenize_ms`.
-    tokenize_ns: u64,
-    thought: *const generation_stream.ThoughtResume,
-    req_id: u64,
+    job: stream_pump.StreamJobParams,
 ) !void {
-    // Vision-array ownership: nulled below before scheduler.submit so the
-    // early-return defer doesn't double-free.
-    var ve_local = deferred_media;
-    defer if (ve_local) |d| d.deinit();
-
     var timer = Stopwatch.init(stream.io);
-
-    // Speculative decoding dispatch — same `requestSpecModes` as
-    // chat-completions (DFlash > MTP).
-    const spec = request_admission.requestSpecModes(enable_drafter, enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), sampling);
-    const use_mtp = spec.use_mtp;
-    const use_drafter = spec.use_drafter;
-
-    // Vision-bearing requests transfer ownership of `ve_local` into
-    // the slot.
-    const slot_ve: ?*vision_queue.DeferredMedia = blk: {
-        const v = ve_local;
-        ve_local = null;
-        break :blk v;
-    };
-    // Propagates to `handleAnthropicMessages`' one error arm, shared with the streaming twin.
-    const result = try generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, request_admission.getTimeoutNs(), slot_ve, media_chain, cache_key, kv_quant_override, stream, .{ .stops = stop_sequences }, thought, req_id);
+    const result = try stream_pump.runNonStreaming(allocator, stream, job, .{ .stops = job.stop_sequences });
     defer result.deinit(allocator);
 
     if (std.mem.eql(u8, result.finish_reason, "client_disconnect")) {
-        log.info("  <- {d}+{d} tokens [client_disconnect] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, req_id });
+        log.info("  <- {d}+{d} tokens [client_disconnect] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, job.request_id });
         return;
     }
 
-    // The stop that ended the generation (Anthropic reports it as stop_reason "stop_sequence" + the echoed
-    // `stop_sequence` field), the text it leaves and the calls in it (`reply.settle`).
-    const opens_think = request_arm.promptOpensThink(allocator, tok, prompt_ids);
-    const reading = generation_stream.replyReading(tok, sampling);
+    const opens_think = request_arm.promptOpensThink(allocator, job.tok, job.prompt_ids);
+    const reading = generation_stream.replyReading(job.tok, job.sampling);
     const settled = try reply_mod.settle(allocator, generation_stream.generatedOf(&result), .{
         .reading = reading,
-        .stops = stop_sequences,
-        .normalize = !decode_constraints.payloadRouted(sampling.constraint),
-        .has_tools = has_tools,
-        .tools_json = tools_json,
-        .allow_parallel = allow_parallel_tools,
-        .dialect = if (has_tools) try chat_mod.callDialect(allocator, lm.chat_config.?) else null,
+        .stops = job.stop_sequences,
+        .normalize = !decode_constraints.payloadRouted(job.sampling.constraint),
+        .has_tools = job.has_tools,
+        .tools_json = job.tools_json,
+        .allow_parallel = job.allow_parallel_tools,
+        .dialect = if (job.has_tools) try chat_mod.callDialect(allocator, job.lm.chat_config.?) else null,
         .opens_think = opens_think,
     });
     defer settled.deinit(allocator);
@@ -900,52 +868,43 @@ fn handleAnthropicNonStreaming(
     var content = std.ArrayList(u8).empty;
     defer content.deinit(allocator);
     try content.append(allocator, '[');
-
     var block_count: u32 = 0;
 
-    // Thinking block.
-    //
-    // The split here KEEPS unparsed tool markup in the content; the visible text block is cut at emission
-    // (`think_tags.trimLeakedToolMarkup`). The calls are read from the whole generation, as every surface does.
-    // Reasoning the model generated is always delivered as a thinking block —
-    // the request's thinking flag shaped the prompt, never the delivery.
     var routed: ?rp_mod.Delivery = null;
     defer if (routed) |*d| d.deinit(allocator);
     {
-        const think_split = try request_arm.splitConstrainedResponse(reading, allocator, &routed, sampling.constraint, final_text, result.constraint_payload_byte, true, opens_think);
-        // Reasoning is never fed back to the parser, so it is cut here.
+        const think_split = try request_arm.splitConstrainedResponse(reading, allocator, &routed, job.sampling.constraint, final_text, result.constraint_payload_byte, true, opens_think);
         const split_reasoning = think_split.reasoningWithoutMarkup(reading);
         if (split_reasoning) |reasoning| {
-            const capped = try think_tags.reasoningWithinBudget(allocator, tok, reasoning, reasoning_budget);
+            const capped = try think_tags.reasoningWithinBudget(allocator, job.tok, reasoning, job.reasoning_budget);
             defer if (capped.owned) allocator.free(capped.text);
             if (capped.text.len > 0) {
-                const esc_r = try json_text.jsonEscape(allocator, capped.text);
-                defer allocator.free(esc_r);
-                const thinking_block = try std.fmt.allocPrint(allocator,
-                    \\{{"type":"thinking","thinking":{s},"signature":"sushi-local"}}
-                , .{esc_r});
-                defer allocator.free(thinking_block);
-                try content.appendSlice(allocator, thinking_block);
+                var blk_out: std.Io.Writer.Allocating = .init(allocator);
+                defer blk_out.deinit();
+                var bjw = JsonWriter.init(&blk_out.writer);
+                try bjw.beginObject();
+                try bjw.fieldStr("type", "thinking");
+                try bjw.fieldGenerated("thinking", allocator, capped.text);
+                try bjw.fieldStr("signature", "sushi-local");
+                try bjw.endObject();
+                try content.appendSlice(allocator, blk_out.written());
                 block_count += 1;
             }
         }
         final_text = think_split.content;
     }
 
-    // Check for tool calls
-    if (has_tools and reply_mod.shouldParseToolCalls(result.finish_details)) {
+    if (job.has_tools and reply_mod.shouldParseToolCalls(result.finish_details)) {
         if (settled.reply) |tool_reply| {
             var tu_perf_buf: [160]u8 = undefined;
             const tu_perf = generation_stream.formatPerfBracket(&tu_perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
             log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [tool_use: {d}] req={d}\n", .{
                 result.prompt_tokens, result.completion_tokens, elapsed_ms, tu_perf, tool_reply.calls.len,
-                req_id,
+                job.request_id,
             });
             try appendToolReplyBlocks(stream.io, allocator, &content, &block_count, tool_reply);
             finish_reason = reply_mod.toolCallFinishReason(finish_reason);
         } else {
-            // No tool calls — emit text block. Nothing parsed, so any tool
-            // markup still in here is unparsed wreckage: cut it at emission.
             try appendAnswerText(allocator, &content, block_count, if (routed != null) final_text else think_tags.trimLeakedToolMarkup(reading, final_text));
         }
     } else {
@@ -955,209 +914,120 @@ fn handleAnthropicNonStreaming(
     try content.append(allocator, ']');
 
     const stop_reason = anthropicStopReason(finish_reason, matched_stop_seq);
-    // Echo the matched sequence exactly when the reason is "stop_sequence".
     const echo_stop_seq = std.mem.eql(u8, stop_reason, "stop_sequence");
-    const stop_seq_json: []const u8 = if (echo_stop_seq) try json_text.jsonEscape(allocator, matched_stop_seq.?) else "null";
-    defer if (echo_stop_seq) allocator.free(stop_seq_json);
     var perf_buf: [160]u8 = undefined;
     const perf = generation_stream.formatPerfBracket(&perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
     log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [{s}] req={d}\n", .{
         result.prompt_tokens, result.completion_tokens, elapsed_ms, perf, stop_reason,
-        req_id,
+        job.request_id,
     });
 
-    // Anthropic spec doesn't standardize a `timings` field; we attach one as
-    // an extension (mirrors what /v1/chat/completions already does) so bench
-    // tooling can read tokenize_ms / prompt_ms / predicted_ms from either
-    // surface without re-implementing the SSE accumulator.
-    const timings_obj = try generation_stream.formatTimingsObject(allocator, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns, tokenize_ns);
+    const timings_obj = try generation_stream.formatTimingsObject(allocator, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns, job.tokenize_ns);
     defer allocator.free(timings_obj);
-    const timings_field = if (timings_obj.len > 0)
-        try std.fmt.allocPrint(allocator, ",\"timings\":{s}", .{timings_obj})
-    else
-        try allocator.alloc(u8, 0);
-    defer allocator.free(timings_field);
-    const usage = try formatAnthropicUsage(allocator, result.prompt_tokens, result.completion_tokens, result.cached_tokens);
-    defer allocator.free(usage);
-
     const stop_details = try reply_mod.detailsField(allocator, "stop_details", settled.declined, reply_mod.thoughtDetailsField("stop_details", result.finish_details));
     defer allocator.free(stop_details);
-    const response = try std.fmt.allocPrint(allocator,
-        \\{{"id":"msg_{d}","type":"message","role":"assistant","content":{s},"model":"{s}","stop_reason":"{s}","stop_sequence":{s}{s},"usage":{s}{s}}}
-    , .{
-        io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(stream.io)),
-        content.items,
-        model_name,
-        stop_reason,
-        stop_seq_json,
-        stop_details,
-        usage,
-        timings_field,
-    });
-    defer allocator.free(response);
-    try http_conn.sendResponse(stream, "200 OK", "application/json", response);
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var jw = JsonWriter.init(&out.writer);
+    try jw.beginObject();
+    try jw.fieldPrintStr("id", "msg_{d}", .{io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(stream.io))});
+    try jw.fieldStr("type", "message");
+    try jw.fieldStr("role", "assistant");
+    try jw.fieldRaw("content", content.items);
+    try jw.fieldInnerEscaped("model", job.model_name);
+    try jw.fieldStr("stop_reason", stop_reason);
+    if (echo_stop_seq) try jw.fieldGenerated("stop_sequence", allocator, matched_stop_seq.?) else try jw.fieldNull("stop_sequence");
+    try jw.rawTail(stop_details);
+    try writeAnthropicUsageField(&jw, result.prompt_tokens, result.completion_tokens, result.cached_tokens);
+    if (timings_obj.len > 0) try jw.fieldRaw("timings", timings_obj);
+    try jw.endObject();
+    try http_conn.sendResponse(stream, "200 OK", "application/json", out.written());
 }
 
 /// The text block of what the model said before its calls, then one `tool_use` block per call.
 fn appendToolReplyBlocks(io: std.Io, allocator: std.mem.Allocator, content: *std.ArrayList(u8), block_count: *u32, tool_reply: reply_mod.ToolReply) !void {
+    var blk_out: std.Io.Writer.Allocating = .init(allocator);
+    defer blk_out.deinit();
     if (tool_reply.preamble.len > 0) {
         if (block_count.* > 0) try content.append(allocator, ',');
-        const esc_pre = try json_text.jsonEscape(allocator, tool_reply.preamble);
-        defer allocator.free(esc_pre);
-        try content.print(allocator, "{{\"type\":\"text\",\"text\":{s}}}", .{esc_pre});
+        var jw = JsonWriter.init(&blk_out.writer);
+        try jw.beginObject();
+        try jw.fieldStr("type", "text");
+        try jw.fieldGenerated("text", allocator, tool_reply.preamble);
+        try jw.endObject();
+        try content.appendSlice(allocator, blk_out.written());
         block_count.* += 1;
     }
     for (tool_reply.calls) |tc| {
         if (block_count.* > 0) try content.append(allocator, ',');
-        const esc_name = try json_text.jsonEscape(allocator, tc.name);
-        defer allocator.free(esc_name);
         const tc_id = try io_util.callId(io, allocator, "toolu");
         defer allocator.free(tc_id);
-        try content.print(allocator, "{{\"type\":\"tool_use\",\"id\":\"{s}\",\"name\":{s},\"input\":{s}}}", .{ tc_id, esc_name, tc.arguments });
+        blk_out.clearRetainingCapacity();
+        var jw = JsonWriter.init(&blk_out.writer);
+        try jw.beginObject();
+        try jw.fieldStr("type", "tool_use");
+        try jw.fieldStr("id", tc_id);
+        try jw.fieldGenerated("name", allocator, tc.name);
+        try jw.fieldRaw("input", tc.arguments);
+        try jw.endObject();
+        try content.appendSlice(allocator, blk_out.written());
         block_count.* += 1;
     }
 }
 
 /// Anthropic counts cache reads apart from `input_tokens`: a client adds the two to size its context.
+fn writeAnthropicUsageObject(jw: *JsonWriter, prompt_tokens: u32, output_tokens: u32, cached_tokens: u32) std.Io.Writer.Error!void {
+    try jw.beginObject();
+    try jw.fieldInt("input_tokens", prompt_tokens -| cached_tokens);
+    try jw.fieldInt("output_tokens", output_tokens);
+    try jw.fieldInt("cache_read_input_tokens", cached_tokens);
+    try jw.endObject();
+}
+
+fn writeAnthropicUsageField(jw: *JsonWriter, prompt_tokens: u32, output_tokens: u32, cached_tokens: u32) std.Io.Writer.Error!void {
+    try jw.key("usage");
+    try writeAnthropicUsageObject(jw, prompt_tokens, output_tokens, cached_tokens);
+}
+
 fn formatAnthropicUsage(allocator: std.mem.Allocator, prompt_tokens: u32, output_tokens: u32, cached_tokens: u32) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{{\"input_tokens\":{d},\"output_tokens\":{d},\"cache_read_input_tokens\":{d}}}", .{ prompt_tokens -| cached_tokens, output_tokens, cached_tokens });
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    var jw = JsonWriter.init(&out.writer);
+    try writeAnthropicUsageObject(&jw, prompt_tokens, output_tokens, cached_tokens);
+    return out.toOwnedSlice();
 }
 
 fn handleAnthropicStreaming(
     allocator: std.mem.Allocator,
     stream: *Conn,
-    lm: *LoadedModel,
-    tok: *const Tokenizer,
-    prompt_ids: []const u32,
-    max_tokens: u32,
-    sampling: sampler.SamplingParams,
-    eos_token_ids: []const u32,
-    stop_sequences: []const []const u8,
-    model_name: []const u8,
-    has_tools: bool,
-    /// OpenAI-shape tools JSON (for schema filtering and argument coercion); null when
-    /// the request defined no tools.
-    tools_json: ?[]const u8,
-    /// false = client set parallel_tool_calls:false (Anthropic:
-    /// tool_choice.disable_parallel_tool_use) — at most one call per response.
-    allow_parallel_tools: bool,
-    enable_thinking: bool,
-    reasoning_budget: i32,
+    job: stream_pump.StreamJobParams,
     prompt_token_count: u32,
-    enable_drafter: bool,
-    enable_mtp: bool,
-    allow_batch_mtp: bool,
-    deferred_media: ?*vision_queue.DeferredMedia,
-    media_chain: []const prefix_cache_mod.MediaSpan,
-    cache_key: u64,
-    /// Wave 1.A: per-request KV-quant override.
-    kv_quant_override: ?trunk.KVQuantConfig,
-    /// Iteration 1: tokenize_ns from parent handler. Anthropic streaming
-    /// doesn't currently emit `timings` over SSE (spec doesn't model it),
-    /// but plumbing the value through keeps the signature consistent with
-    /// non-streaming and unblocks a future message_delta extension.
-    tokenize_ns: u64,
-    thought: *const generation_stream.ThoughtResume,
-    req_id: u64,
 ) !void {
-    _ = tokenize_ns; // reserved; see doc comment
-    // Vision-array ownership: held by this handler on entry, transfers to
-    // the slot on submit (slot.deinit frees). Nulled before transfer.
-    var ve_local = deferred_media;
-    defer if (ve_local) |d| d.deinit();
-
-    // Pick speculative-decoding mode (regular / drafter / MTP). `stream_pump.run`
-    // drives `reply_stream.ReplyStream` and `AnthropicSink` the same way for all
-    // three modes.
-    const stream_mode = request_admission.pickStreamMode(enable_drafter, enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), sampling);
-    if (stream_mode == .drafter) log.info("  drafter=enabled (streaming, block_size={d}) req={d}\n", .{ lm.drafter_block_size, req_id });
-    if (stream_mode == .mtp) log.info("  {s}=enabled (streaming, depth={d}) req={d}\n", .{ request_admission.headDrafterName(lm), lm.mtp_depth, req_id });
-    request_admission.noteMtpRefused(enable_mtp, request_admission.mtpCapable(lm), sampling);
-
-    // Transfer vision ownership into the slot.
-    const slot_ve_anth = ve_local;
-    ve_local = null;
-    const sch = server_state.global_scheduler.?;
-    var submitted = try stream_pump.submitStreamSlot(sch, tok, .{
-        .request_id = req_id,
-        .model = lm,
-        .prompt_ids = prompt_ids,
-        .full_prompt = prompt_ids,
-        .cached_tokens = 0,
-        .has_tools = has_tools,
-        .enable_thinking = enable_thinking,
-        .sampling = sampling,
-        .eos_token_ids = eos_token_ids,
-        .max_tokens = max_tokens,
-        .timeout_ns = request_admission.getTimeoutNs(),
-        .enable_drafter = stream_mode == .drafter,
-        .dflash = if (stream_mode == .drafter) lm.dflash else null,
-        .drafter_block_size = lm.drafter_block_size,
-        .allow_batch_mtp = allow_batch_mtp,
-        .enable_mtp = stream_mode == .mtp,
-        .mtp = if (stream_mode == .mtp) lm.mtp else null,
-        .mtp_depth = lm.mtp_depth,
-        .deferred_media = slot_ve_anth,
-        .vision_key = prefix_cache_mod.chainKey(media_chain),
-        .media_chain = media_chain,
-        .cache_key = cache_key,
-        .kv_quant_config = kv_quant_override,
-    }, stream_mode, eos_token_ids, thought);
-    defer submitted.deinit(allocator, sch);
-
-    // SSE headers
-    try http_conn.sendSseHeaders(stream, "anthropic.messages", SSE_ALLOW_HEADERS_ANTHROPIC);
-
-    // message_start
-    {
-        const data = try std.fmt.allocPrint(allocator,
-            \\{{"type":"message_start","message":{{"id":"msg_{d}","type":"message","role":"assistant","content":[],"model":"{s}","stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":{d},"output_tokens":1}}{s}}}}}
-        , .{ io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(stream.io)), model_name, prompt_token_count, stream.effort_notice_json orelse "" });
-        defer allocator.free(data);
-        try http_conn.sendAnthropicEvent(stream, "message_start", data);
-    }
-    try http_conn.sendAnthropicEvent(stream, "ping", "{\"type\":\"ping\"}");
-
-    const prompt_opened_think = request_arm.promptOpensThink(allocator, tok, prompt_ids);
-    const reading = generation_stream.replyReading(tok, sampling);
-    const constrained_proto = decode_constraints.payloadRouted(sampling.constraint);
-    const dialect: ?tool_syntax.Dialect = if (has_tools) (if (lm.chat_config) |cc| try chat_mod.callDialect(allocator, cc) else null) else null;
-
-    var rs = reply_stream.ReplyStream.init(.{
-        .reading = reading,
-        .prompt_opened_think = prompt_opened_think,
-        .enable_thinking = enable_thinking,
-        .surface_budget = reasoning_budget,
-        .constrained_proto = if (constrained_proto) sampling.constraint.?.proto.? else null,
-        .has_tools = has_tools,
-        .tools_json = tools_json,
-        .allow_parallel_tools = allow_parallel_tools,
-        .dialect = dialect,
-        .tool_progress_policy = .{ .id_prefix = "toolu" },
-        .stop_sequences = stop_sequences,
-    });
-    defer rs.deinit(allocator);
+    var rs_opt: ?reply_stream.ReplyStream = null;
+    defer if (rs_opt) |*rs| rs.deinit(allocator);
 
     var sink = AnthropicSink{
         .allocator = allocator,
         .stream = stream,
-        .rs = &rs,
+        .rs_opt = &rs_opt,
+        .model_name = job.model_name,
+        .prompt_token_count = prompt_token_count,
     };
 
-    var pr = try stream_pump.run(allocator, stream, &submitted.ts, &rs, .{
-        .request_id = req_id,
-        .tok = tok,
-        .sch = sch,
+    var pr = try stream_pump.runSurfaceStream(allocator, stream, job, .{
         .keepalive_style = .anthropic_ping,
-    }, &sink);
+        .tool_progress_policy = .{ .id_prefix = "toolu" },
+    }, &rs_opt, &sink);
     defer pr.deinit(allocator);
+    const rs = &rs_opt.?;
 
     var finish_reason = pr.finish_reason;
     var stop_details: []const u8 = "";
     defer allocator.free(stop_details);
 
-    if (has_tools and !pr.client_gone) {
-        var gs = try rs.settleGated(allocator, tok, pr.stop_matched, finish_reason, pr.finish_details);
+    if (job.has_tools and !pr.client_gone) {
+        var gs = try rs.settleGated(allocator, job.tok, pr.stop_matched, finish_reason, pr.finish_details);
         defer gs.deinit(allocator);
         finish_reason = gs.finish_reason;
         const declined = if (gs.settled) |s| s.declined else null;
@@ -1168,33 +1038,32 @@ fn handleAnthropicStreaming(
     const total_prompt = pr.prompt_tokens;
     const stop_reason = anthropicStopReason(finish_reason, pr.stop_matched);
     const echo_stop_seq = std.mem.eql(u8, stop_reason, "stop_sequence");
-    const stop_seq_json: []const u8 = if (echo_stop_seq) try json_text.jsonEscape(allocator, pr.stop_matched.?) else "null";
-    defer if (echo_stop_seq) allocator.free(stop_seq_json);
 
     if (!pr.client_gone) {
         try closeAnthropicBlock(allocator, stream, &sink.block_index, &sink.text_block_open, &sink.thinking_block_open);
 
         // Ensure at least one content block
         if (sink.block_index == 0) {
-            const sd = try std.fmt.allocPrint(allocator,
-                \\{{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":""}}}}
-            , .{});
-            defer allocator.free(sd);
-            try http_conn.sendAnthropicEvent(stream, "content_block_start", sd);
-            const sd2 = "{\"type\":\"content_block_stop\",\"index\":0}";
-            try http_conn.sendAnthropicEvent(stream, "content_block_stop", sd2);
+            try http_conn.sendAnthropicEvent(stream, "content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}");
+            try http_conn.sendAnthropicEvent(stream, "content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}");
         }
 
         // The prefix-cache hit count is only known after prefill, so message_delta
         // restates input_tokens; clients take its usage over message_start's.
         {
-            const usage = try formatAnthropicUsage(allocator, total_prompt, pr.completion_tokens, pr.cached_tokens);
-            defer allocator.free(usage);
-            const md = try std.fmt.allocPrint(allocator,
-                \\{{"type":"message_delta","delta":{{"stop_reason":"{s}","stop_sequence":{s}{s}}},"usage":{s}}}
-            , .{ stop_reason, stop_seq_json, if (stop_details.len > 0) stop_details else reply_mod.thoughtDetailsField("stop_details", pr.finish_details), usage });
-            defer allocator.free(md);
-            try http_conn.sendAnthropicEvent(stream, "message_delta", md);
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            defer out.deinit();
+            var jw = JsonWriter.init(&out.writer);
+            try jw.beginObject();
+            try jw.fieldStr("type", "message_delta");
+            try jw.beginObjectField("delta");
+            try jw.fieldStr("stop_reason", stop_reason);
+            if (echo_stop_seq) try jw.fieldGenerated("stop_sequence", allocator, pr.stop_matched.?) else try jw.fieldNull("stop_sequence");
+            try jw.rawTail(if (stop_details.len > 0) stop_details else reply_mod.thoughtDetailsField("stop_details", pr.finish_details));
+            try jw.endObject();
+            try writeAnthropicUsageField(&jw, total_prompt, pr.completion_tokens, pr.cached_tokens);
+            try jw.endObject();
+            try http_conn.sendAnthropicEvent(stream, "message_delta", out.written());
         }
         try http_conn.sendAnthropicEvent(stream, "message_stop", "{\"type\":\"message_stop\"}");
     }
@@ -1202,8 +1071,8 @@ fn handleAnthropicStreaming(
     var perf_buf: [160]u8 = undefined;
     const perf = generation_stream.formatPerfBracket(&perf_buf, pr.prompt_tokens, pr.cached_tokens, pr.completion_tokens, pr.prefill_ns, pr.decode_ns);
     log.info("  <- {d}+{d} tokens streamed [{s}] [{s}] req={d}\n", .{
-        total_prompt, pr.completion_tokens, perf, stop_reason,
-        req_id,
+        total_prompt,   pr.completion_tokens, perf, stop_reason,
+        job.request_id,
     });
 }
 
@@ -1211,13 +1080,47 @@ fn handleAnthropicStreaming(
 const AnthropicSink = struct {
     allocator: std.mem.Allocator,
     stream: *Conn,
-    rs: *const reply_stream.ReplyStream,
+    rs: ?*const reply_stream.ReplyStream = null,
+    rs_opt: ?*const ?reply_stream.ReplyStream = null,
+    model_name: []const u8 = "",
+    prompt_token_count: u32 = 0,
     block_index: u32 = 0,
     text_block_open: bool = false,
     thinking_block_open: bool = false,
     tool_block: u32 = 0,
 
+    fn replyStream(self: *const AnthropicSink) *const reply_stream.ReplyStream {
+        return self.rs orelse &self.rs_opt.?.*.?;
+    }
+
+    pub fn onOpen(self: *AnthropicSink) !void {
+        try http_conn.sendSseHeaders(self.stream, "anthropic.messages", SSE_ALLOW_HEADERS_ANTHROPIC);
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        var jw = JsonWriter.init(&out.writer);
+        try jw.beginObject();
+        try jw.fieldStr("type", "message_start");
+        try jw.beginObjectField("message");
+        try jw.fieldPrintStr("id", "msg_{d}", .{io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(self.stream.io))});
+        try jw.fieldStr("type", "message");
+        try jw.fieldStr("role", "assistant");
+        try jw.fieldRaw("content", "[]");
+        try jw.fieldInnerEscaped("model", self.model_name);
+        try jw.fieldNull("stop_reason");
+        try jw.fieldNull("stop_sequence");
+        try jw.beginObjectField("usage");
+        try jw.fieldInt("input_tokens", self.prompt_token_count);
+        try jw.fieldInt("output_tokens", @as(u32, 1));
+        try jw.endObject();
+        try jw.rawTail(self.stream.effort_notice_json orelse "");
+        try jw.endObject();
+        try jw.endObject();
+        try http_conn.sendAnthropicEvent(self.stream, "message_start", out.written());
+        try http_conn.sendAnthropicEvent(self.stream, "ping", "{\"type\":\"ping\"}");
+    }
+
     pub fn emitEvents(self: *AnthropicSink, evs: []const reply_stream.Event) !void {
+        const rs = self.replyStream();
         for (evs) |ev| switch (ev) {
             .reasoning_delta => |d| if (d.len > 0) {
                 try emitAnthropicThinkingAfterText(self.allocator, self.stream, &self.block_index, &self.text_block_open, &self.thinking_block_open, d);
@@ -1230,7 +1133,7 @@ const AnthropicSink = struct {
                 if (self.thinking_block_open) {
                     try closeAnthropicBlock(self.allocator, self.stream, &self.block_index, &self.text_block_open, &self.thinking_block_open);
                 }
-                log.info("  reasoning budget exhausted ({d})\n", .{self.rs.cfg.surface_budget});
+                log.info("  reasoning budget exhausted ({d})\n", .{rs.cfg.surface_budget});
             },
             .content_delta => |d| if (d.len > 0) {
                 try emitAnthropicTextClosingThink(self.allocator, self.stream, &self.block_index, &self.text_block_open, &self.thinking_block_open, d);
@@ -1249,8 +1152,9 @@ const AnthropicSink = struct {
     /// Emit post-stream gated settlement: close any cut tool_use block, complete any kept-open first call,
     /// flush `gs.events` without block-index collisions, and emit any remaining whole tool_use blocks.
     pub fn emitGatedSettlement(self: *AnthropicSink, gs: *const reply_stream.GatedSettlement) !void {
-        try endCutToolUse(self.stream, &self.rs.tool_stream, self.tool_block, &self.block_index);
-        if (self.rs.tool_stream.opened != null and !self.rs.tool_stream.detached and gs.events.len > 0) {
+        const rs = self.replyStream();
+        try endCutToolUse(self.stream, &rs.tool_stream, self.tool_block, &self.block_index);
+        if (rs.tool_stream.opened != null and !rs.tool_stream.detached and gs.events.len > 0) {
             const calls = gs.settled.?.reply.?.calls;
             try sendToolUseBlock(self.allocator, self.stream, &self.block_index, calls[0], .arguments);
             try self.emitEvents(gs.events);
@@ -1260,7 +1164,7 @@ const AnthropicSink = struct {
             try self.emitEvents(gs.events);
             if (gs.settled) |s| if (s.reply) |tool_reply| {
                 try closeAnthropicBlock(self.allocator, self.stream, &self.block_index, &self.text_block_open, &self.thinking_block_open);
-                try sendToolUseBlocks(self.allocator, self.stream, &self.rs.tool_stream, &self.block_index, tool_reply.calls);
+                try sendToolUseBlocks(self.allocator, self.stream, &rs.tool_stream, &self.block_index, tool_reply.calls);
             };
         }
     }
@@ -1299,17 +1203,6 @@ fn endCutToolUse(stream: *Conn, progress: *const tool_progress.Progress, tool_bl
     block_index.* += 1;
 }
 
-inline fn writeParts(w: *std.Io.Writer, parts: anytype) std.Io.Writer.Error!void {
-    var total: usize = 0;
-    inline for (parts) |part| total += part.len;
-    const dst = try w.writableSlice(total);
-    var pos: usize = 0;
-    inline for (parts) |part| {
-        @memcpy(dst[pos..][0..part.len], part);
-        pos += part.len;
-    }
-}
-
 fn sendToolUseStart(allocator: std.mem.Allocator, stream: *Conn, index: u32, id: []const u8, name: []const u8) !void {
     var stack_buf: [4096]u8 = undefined;
     var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
@@ -1317,17 +1210,17 @@ fn sendToolUseStart(allocator: std.mem.Allocator, stream: *Conn, index: u32, id:
     defer out.deinit();
     (struct {
         fn write(w: *std.Io.Writer, scratch: std.mem.Allocator, idx: u32, call_id: []const u8, call_name: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
-            var idx_buf: [16]u8 = undefined;
-            const idx_str = std.fmt.bufPrint(&idx_buf, "{d}", .{idx}) catch unreachable;
-            try writeParts(w, .{
-                "{\"type\":\"content_block_start\",\"index\":",
-                idx_str,
-                ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"",
-                call_id,
-                "\",\"name\":",
-            });
-            try json_text.writeGenerated(w, scratch, call_name);
-            try w.writeAll(",\"input\":{}}}");
+            var jw = JsonWriter.init(w);
+            try jw.beginObject();
+            try jw.fieldStr("type", "content_block_start");
+            try jw.fieldInt("index", idx);
+            try jw.beginObjectField("content_block");
+            try jw.fieldStr("type", "tool_use");
+            try jw.fieldStr("id", call_id);
+            try jw.fieldGenerated("name", scratch, call_name);
+            try jw.fieldRaw("input", "{}");
+            try jw.endObject();
+            try jw.endObject();
         }
     }).write(&out.writer, allocator, index, id, name) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
@@ -1344,15 +1237,15 @@ fn writeAnthropicBlockDelta(
     comptime field_name: []const u8,
     value: []const u8,
 ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
-    var idx_buf: [16]u8 = undefined;
-    const idx_str = std.fmt.bufPrint(&idx_buf, "{d}", .{index}) catch unreachable;
-    try writeParts(w, .{
-        "{\"type\":\"content_block_delta\",\"index\":",
-        idx_str,
-        ",\"delta\":{\"type\":\"" ++ delta_type ++ "\",\"" ++ field_name ++ "\":",
-    });
-    try json_text.writeGenerated(w, scratch, value);
-    (try w.writableArray(2)).* = "}}".*;
+    var jw = JsonWriter.init(w);
+    try jw.beginObject();
+    try jw.fieldStr("type", "content_block_delta");
+    try jw.fieldInt("index", index);
+    try jw.beginObjectField("delta");
+    try jw.fieldStr("type", delta_type);
+    try jw.fieldGenerated(field_name, scratch, value);
+    try jw.endObject();
+    try jw.endObject();
 }
 
 fn sendAnthropicBlockDelta(
@@ -1784,9 +1677,9 @@ test "Anthropic usage uses post-respell prompt_tokens so input_tokens does not c
         var driver = Driver{ .sch = &sch, .eos = eos_id };
         const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
         if (streaming) {
-            try handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 8, .{}, &eos, &.{}, "m", false, null, false, false, -1, @intCast(prompt.len), false, false, false, null, &.{}, 0, null, 0, &thought, 1);
+            try handleAnthropicStreaming(a, &conn, .{ .lm = &lm, .tok = &tok, .prompt_ids = &prompt, .max_tokens = 8, .sampling = .{}, .eos_token_ids = &eos, .model_name = "m", .allow_parallel_tools = false, .thought = &thought, .request_id = 1 }, @intCast(prompt.len));
         } else {
-            try handleAnthropicNonStreaming(a, &conn, &lm, &tok, &prompt, 8, .{}, &eos, &.{}, "m", false, null, false, false, -1, false, false, false, null, &.{}, 0, null, 0, &thought, 1);
+            try handleAnthropicNonStreaming(a, &conn, .{ .lm = &lm, .tok = &tok, .prompt_ids = &prompt, .max_tokens = 8, .sampling = .{}, .eos_token_ids = &eos, .model_name = "m", .allow_parallel_tools = false, .thought = &thought, .request_id = 1 });
         }
         _ = std.c.close(sv[0]);
         t.join();
@@ -2567,7 +2460,7 @@ test "anthropic SSE characterization: message_start, thinking, text, tool_use, m
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
     var driver = Driver{ .sch = &sch, .tokens = seq.items };
     const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-    handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", true, tools, true, true, -1, 15, false, false, false, null, &.{}, 0, null, 0, &thought, 201) catch |err| {
+    handleAnthropicStreaming(a, &conn, .{ .lm = &lm, .tok = &tok, .prompt_ids = &prompt, .max_tokens = 64, .sampling = .{}, .eos_token_ids = &eos, .model_name = "m", .has_tools = true, .tools_json = tools, .enable_thinking = true, .thought = &thought, .request_id = 201 }, 15) catch |err| {
         driver.shutdown();
         _ = std.c.close(sv[0]);
         t.join();
@@ -2715,7 +2608,7 @@ test "anthropic stream flushes unstreamed preamble before tool_use blocks (Bug #
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
     var driver = Driver{ .sch = &sch, .tokens = seq.items };
     const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-    handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", true, tools, true, false, -1, 8, false, false, false, null, &.{}, 0, null, 0, &thought, 202) catch |err| {
+    handleAnthropicStreaming(a, &conn, .{ .lm = &lm, .tok = &tok, .prompt_ids = &prompt, .max_tokens = 64, .sampling = .{}, .eos_token_ids = &eos, .model_name = "m", .has_tools = true, .tools_json = tools, .thought = &thought, .request_id = 202 }, 8) catch |err| {
         driver.shutdown();
         _ = std.c.close(sv[0]);
         t.join();
@@ -2928,7 +2821,7 @@ test "anthropic stream arms may_continue and single-counts metrics across contin
     const think_seq = [_]u32{ open_id, 'h', 'm', 'm', close_id };
     var driver = Driver{ .sch = &sch, .gen1 = &gen1, .first_ref = &first_slot_ref, .think_tokens = &think_seq };
     const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-    handleAnthropicStreaming(a, &conn, &lm, &tok, head_prompt, 64, .{}, &eos, &.{}, "m", false, null, false, true, -1, @intCast(head_prompt.len), false, false, false, null, &.{}, 0, null, 0, &thought, 203) catch |err| {
+    handleAnthropicStreaming(a, &conn, .{ .lm = &lm, .tok = &tok, .prompt_ids = head_prompt, .max_tokens = 64, .sampling = .{}, .eos_token_ids = &eos, .model_name = "m", .allow_parallel_tools = false, .enable_thinking = true, .thought = &thought, .request_id = 203 }, @intCast(head_prompt.len)) catch |err| {
         driver.shutdown();
         _ = std.c.close(sv[0]);
         th.join();
@@ -3010,7 +2903,7 @@ test "anthropic stream arms may_continue and single-counts metrics across contin
     Conn.init(&conn2, .{ .socket = .{ .handle = sv2[0], .address = undefined } }, std.testing.io);
     var drv2 = NoContDriver{ .sch = &sch, .gen2 = &gen2, .second_ref = &second_slot_ref, .tokens = &normal_seq };
     const th2 = try std.Thread.spawn(.{}, NoContDriver.run, .{&drv2});
-    handleAnthropicStreaming(a, &conn2, &lm, &tok, head_prompt, 64, .{}, &eos, &.{}, "m", false, null, false, true, -1, @intCast(head_prompt.len), false, false, false, null, &.{}, 0, null, 0, &thought, 204) catch |err| {
+    handleAnthropicStreaming(a, &conn2, .{ .lm = &lm, .tok = &tok, .prompt_ids = head_prompt, .max_tokens = 64, .sampling = .{}, .eos_token_ids = &eos, .model_name = "m", .allow_parallel_tools = false, .enable_thinking = true, .thought = &thought, .request_id = 204 }, @intCast(head_prompt.len)) catch |err| {
         drv2.shutdown();
         _ = std.c.close(sv2[0]);
         th2.join();
@@ -3126,7 +3019,7 @@ test "anthropic stream emits zero empty thinking blocks on pre-delta budget exha
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
         var driver = Driver{ .sch = &sch, .tokens = c.seq };
         const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-        handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", c.has_tools, if (c.has_tools) tools else null, true, true, c.budget, 8, false, false, false, null, &.{}, 0, null, 0, &thought, @intCast(204 + idx)) catch |err| {
+        handleAnthropicStreaming(a, &conn, .{ .lm = &lm, .tok = &tok, .prompt_ids = &prompt, .max_tokens = 64, .sampling = .{}, .eos_token_ids = &eos, .model_name = "m", .has_tools = c.has_tools, .tools_json = if (c.has_tools) tools else null, .enable_thinking = true, .reasoning_budget = c.budget, .thought = &thought, .request_id = @intCast(204 + idx) }, 8) catch |err| {
             driver.shutdown();
             _ = std.c.close(sv[0]);
             th.join();
@@ -3249,7 +3142,7 @@ test "anthropic non-stream emits zero empty thinking blocks on budget=0" {
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
         var driver = Driver{ .sch = &sch, .tokens = seq };
         const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-        handleAnthropicNonStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, null, true, true, 0, false, false, false, null, &.{}, 0, null, 0, &thought, @intCast(300 + idx)) catch |err| {
+        handleAnthropicNonStreaming(a, &conn, .{ .lm = &lm, .tok = &tok, .prompt_ids = &prompt, .max_tokens = 64, .sampling = .{}, .eos_token_ids = &eos, .model_name = "m", .enable_thinking = true, .reasoning_budget = 0, .thought = &thought, .request_id = @intCast(300 + idx) }) catch |err| {
             driver.shutdown();
             _ = std.c.close(sv[0]);
             th.join();

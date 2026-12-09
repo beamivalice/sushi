@@ -9,14 +9,15 @@
 //! - `disableDrafter(config)` — clear arch-specific drafter layers when MTP is dropped/off;
 //! - `catalogResidentSplit(allocator, catalog, config, streamed, want_vision, mtp_on, engine)` —
 //!   arch-specific header-only `(trunk, mtp, vision)` resident byte accounting;
-//! - `OptionState`, `SavedGlobals`, `parseFlag`, `saveGlobals`, `applyGlobals`, `restoreGlobals`,
-//!   `fillFlagUse` — arch-owned dry-load CLI flags and scoped global save/restore.
+//! - `OptionState`, `parseFlag`, `fillFlagUse`, optional `applyConfig(state, config)` — arch-owned
+//!   dry-load CLI flags applied purely through `BillEnv` without mutating process globals.
 const std = @import("std");
 const builtin = @import("builtin");
 const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const cooler_side = @import("../cooler_side.zig");
+const loop_spec = @import("../loop_spec.zig");
 const registry = @import("registry.zig");
 const arch_config = @import("config.zig");
 const arch_flags = @import("flags.zig");
@@ -80,13 +81,47 @@ pub const Options = struct {
     }
 };
 
-pub const SavedGlobals = struct {
-    per_arch: PerArch("SavedGlobals") = .{},
+/// Pure per-call billing environment carrying dry-load arch options and `LaunchFlagUse`
+/// explicitly through `memory-bill` without mutating process-wide globals.
+pub const BillEnv = struct {
+    arch: Options = .{},
+    flag_use: arch_flags.LaunchFlagUse = .{},
 
-    pub fn restore(self: SavedGlobals) void {
+    pub fn fromOptions(
+        arch: Options,
+        kv_quant_given: bool,
+        mtp_head_kv_quant: bool,
+        drop_expert: bool,
+        loop: loop_spec.LoopSpec,
+    ) BillEnv {
+        var use: arch_flags.LaunchFlagUse = .{
+            .kv_quant = kv_quant_given,
+            .mtp_head_kv_quant = mtp_head_kv_quant,
+            .drop_expert = drop_expert,
+            .loop = loop,
+        };
+        fillFlagUse(arch, &use);
+        return .{ .arch = arch, .flag_use = use };
+    }
+
+    /// Purely applies Cooler opt-outs and arch dry-load options directly onto `config`.
+    pub fn applyToConfig(self: BillEnv, config: *model.ModelConfig) void {
+        applyCoolerSide(config, self.arch);
+        arch_flags.applyLaunchFlagsToConfig(config, self.flag_use);
         inline for (tags) |t| {
-            if (comptime hasDecl(t, "restoreGlobals")) {
-                memoryBillOf(t).restoreGlobals(@field(self.per_arch, @tagName(t)));
+            if (comptime hasDecl(t, "applyConfig")) {
+                memoryBillOf(t).applyConfig(@field(self.arch.per_arch, @tagName(t)), config);
+            }
+        }
+    }
+
+    /// Re-applies pure dry-load arch overrides after a budget solver replaces `config.*`.
+    pub fn reapplyAfterSolve(self: BillEnv, config: *model.ModelConfig) void {
+        reapplyTestCoolerSide(config, self.arch);
+        arch_flags.applyLaunchFlagsToConfig(config, self.flag_use);
+        inline for (tags) |t| {
+            if (comptime hasDecl(t, "applyConfig")) {
+                memoryBillOf(t).applyConfig(@field(self.arch.per_arch, @tagName(t)), config);
             }
         }
     }
@@ -112,26 +147,6 @@ pub fn parseFlag(opts: *Options, args: []const []const u8, i: *usize) ?FlagParse
         }
     }
     return null;
-}
-
-/// Snapshots any arch-owned process globals mutated during a dry-load compute.
-pub fn saveGlobals() SavedGlobals {
-    var saved: SavedGlobals = .{};
-    inline for (tags) |t| {
-        if (comptime hasDecl(t, "saveGlobals")) {
-            @field(saved.per_arch, @tagName(t)) = memoryBillOf(t).saveGlobals();
-        }
-    }
-    return saved;
-}
-
-/// Applies arch-owned dry-load options onto process globals (after `parseConfig`, paired with `SavedGlobals.restore`).
-pub fn applyGlobals(opts: Options) void {
-    inline for (tags) |t| {
-        if (comptime hasDecl(t, "applyGlobals")) {
-            memoryBillOf(t).applyGlobals(@field(opts.per_arch, @tagName(t)));
-        }
-    }
 }
 
 /// Populates arch-owned fields of `arch_flags.LaunchFlagUse` from dry-load options.
@@ -263,6 +278,25 @@ test "arch/memory_bill: envelopeArchName resolves for static-bill archs and retu
             try testing.expectEqualStrings(memoryBillOf(t).envelope_arch, envelopeArchName(&cfg).?);
         } else {
             try testing.expect(envelopeArchName(&cfg) == null);
+        }
+    }
+}
+
+test "arch/memory_bill: BillEnv applies Cooler opt-out onto config without mutating process globals" {
+    const testing = std.testing;
+    const saved_cooler_off = model.cooler_off;
+    inline for (tags) |t| {
+        if (comptime arch_config.coolerOptOut(t)) |opt_out| {
+            var opts: Options = .{};
+            var i: usize = 0;
+            const argv = [_][]const u8{opt_out.flag};
+            try testing.expect(parseFlag(&opts, &argv, &i).? == .consumed);
+            const env = BillEnv.fromOptions(opts, false, false, false, .{});
+            var cfg: model.ModelConfig = .{ .model_type = registry.Mod(t).model_types[0] };
+            env.applyToConfig(&cfg);
+            try testing.expectEqual(saved_cooler_off, model.cooler_off);
+            try testing.expect(cfg.cooler.ask == .flag);
+            try testing.expectEqual(@as(?bool, false), cfg.cooler.for_test);
         }
     }
 }

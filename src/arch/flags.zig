@@ -40,6 +40,12 @@ pub const LaunchFlagUse = struct {
     loop: loop_spec.LoopSpec = .{},
 };
 
+/// Purely stamps arch launch-flag knobs (such as `--qwen-gdn 16|32`) onto `config` without mutating
+/// process-wide globals. Used by `arch/memory_bill.BillEnv.applyToConfig`.
+pub fn applyLaunchFlagsToConfig(config: *model.ModelConfig, use: LaunchFlagUse) void {
+    config.gdn_state_f32 = !use.qwen_gdn_16;
+}
+
 /// `--help` text for one arch-only flag, written as the lines it prints, inserted before the line of shared flag `before`.
 pub const HelpChunk = struct { before: []const u8, text: []const u8 };
 

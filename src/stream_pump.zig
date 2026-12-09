@@ -3,6 +3,7 @@
 const std = @import("std");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
+const decode_constraints = @import("text/decode_constraints.zig");
 const reply_tags = @import("reply_tags.zig");
 const stop_seq_mod = @import("stop_sequences.zig");
 const scheduler_mod = @import("scheduler.zig");
@@ -11,10 +12,375 @@ const server_state = @import("server_state.zig");
 const http_conn = @import("http_conn.zig");
 const Conn = http_conn.Conn;
 const request_admission = @import("request_admission.zig");
+const request_arm = @import("request_arm.zig");
 const generation_stream = @import("generation_stream.zig");
 const StreamingTokenStream = generation_stream.StreamingTokenStream;
 const reply_stream = @import("reply_stream.zig");
 const ReplyStream = reply_stream.ReplyStream;
+const tool_progress = @import("tool_progress.zig");
+const tool_syntax = @import("tool_syntax.zig");
+const generate_mod = @import("generate.zig");
+const sampler = @import("sampler.zig");
+const trunk = @import("trunk.zig");
+const vision_queue = @import("vision_queue.zig");
+const prefix_cache_mod = @import("prefix_cache.zig");
+const model_registry_mod = @import("model_registry.zig");
+const chat_mod = @import("chat.zig");
+const io_util = @import("io_util.zig");
+const log = @import("log.zig");
+
+/// Unified per-request job descriptor shared across all 5 HTTP generative surfaces
+/// (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1beta/models`, `/v1/completions`),
+/// replacing the 19–27-argument streaming and non-streaming handler signatures.
+pub const StreamJobParams = struct {
+    lm: *model_registry_mod.LoadedModel,
+    tok: *const Tokenizer,
+    prompt_ids: []const u32,
+    max_tokens: u32,
+    sampling: sampler.SamplingParams,
+    eos_token_ids: []const u32,
+    stop_sequences: []const []const u8 = &.{},
+    model_name: []const u8 = "",
+    has_tools: bool = false,
+    tools_json: ?[]const u8 = null,
+    allow_parallel_tools: bool = true,
+    enable_thinking: bool = false,
+    reasoning_budget: i32 = -1,
+    enable_drafter: bool = false,
+    enable_mtp: bool = false,
+    allow_batch_mtp: bool = false,
+    deferred_media: ?*vision_queue.DeferredMedia = null,
+    media_chain: []const prefix_cache_mod.MediaSpan = &.{},
+    cache_key: u64 = 0,
+    kv_quant_override: ?trunk.KVQuantConfig = null,
+    tokenize_ns: u64 = 0,
+    thought: ?*const generation_stream.ThoughtResume = null,
+    request_id: u64 = 0,
+    keep_ids: bool = false,
+    return_progress: bool = false,
+    top_logprobs: ?u32 = null,
+};
+
+/// Shared prompt/reply decoding context computed once per generative turn.
+pub const SurfaceReplyContext = struct {
+    opens_think: bool,
+    reading: reply_tags.Reading,
+    constrained_proto: bool,
+    dialect: ?tool_syntax.Dialect,
+
+    pub fn fromJob(allocator: std.mem.Allocator, job: StreamJobParams) !SurfaceReplyContext {
+        return .{
+            .opens_think = request_arm.promptOpensThink(allocator, job.tok, job.prompt_ids),
+            .reading = generation_stream.replyReading(job.tok, job.sampling),
+            .constrained_proto = decode_constraints.payloadRouted(job.sampling.constraint),
+            .dialect = if (job.has_tools) (if (job.lm.chat_config) |cc| try chat_mod.callDialect(allocator, cc) else null) else null,
+        };
+    }
+};
+
+/// Surface-specific streaming behavior layered over `StreamJobParams`.
+pub const SurfaceStreamConfig = struct {
+    keepalive_style: generation_stream.KeepaliveStyle = .sse_comment,
+    capture_token_ids: bool = false,
+    capture_raw_text: bool = false,
+    capture_delivered_reasoning: bool = false,
+    live_tool_gate: bool = true,
+    tool_progress_policy: tool_progress.Policy = .{},
+    /// Optional label in drafter/MTP streaming boot logs (e.g. `"streaming"`, `"streaming responses"`); null suppresses.
+    log_spec_label: ?[]const u8 = "streaming",
+    /// Optional precomputed reply context (e.g. `/v1/responses` computes it before streaming).
+    reply_ctx: ?SurfaceReplyContext = null,
+};
+
+/// Shared monotonic `prompt_progress` tracker used by `/v1/chat/completions` and `/v1/completions`.
+pub const ProgressTracker = struct {
+    fallback: usize,
+    sent: ?generation_stream.PrefillNumbers = null,
+    sent_at: i64 = 0,
+    window: bool = false,
+
+    pub fn init(prompt_len: usize) ProgressTracker {
+        return .{ .fallback = prompt_len };
+    }
+
+    pub fn emitInitial(self: *ProgressTracker, io: std.Io, emit_fn: anytype) !void {
+        try emit_fn.emitProgress(self.fallback, 0, 0, 0);
+        self.sent = .{ .total = self.fallback, .cache = 0, .processed = 0, .time_ms = 0 };
+        self.sent_at = io_util.nowMsMonotonic(io);
+    }
+
+    pub fn onIdle(self: *ProgressTracker, io: std.Io, slot: *const scheduler_mod.Slot, emit_fn: anytype) !bool {
+        const sent = self.sent orelse return false;
+        const n = generation_stream.PrefillNumbers.of(slot, self.fallback);
+        if (!n.movedFrom(sent)) return false;
+        const now = io_util.nowMsMonotonic(io);
+        if (!self.window or now - self.sent_at >= generation_stream.PROGRESS_INTERVAL_MS) {
+            try emit_fn.emitProgress(n.total, n.cache, n.processed, n.time_ms);
+            self.sent = n;
+            self.sent_at = now;
+            self.window = true;
+        }
+        return true;
+    }
+
+    pub fn onFirstToken(self: *ProgressTracker, io: std.Io, slot: *const scheduler_mod.Slot, emit_fn: anytype) !void {
+        const sent = self.sent orelse return;
+        const fin = generation_stream.PrefillNumbers.finalOf(slot, self.fallback);
+        if (sent.processed != fin.processed or sent.total != fin.total) {
+            try emit_fn.emitProgress(fin.total, fin.cache, fin.processed, fin.time_ms);
+            self.sent = fin;
+            self.sent_at = io_util.nowMsMonotonic(io);
+        }
+    }
+};
+
+/// Submit a streaming slot from `job`, transferring `job.deferred_media` ownership safely into the
+/// scheduler (or freeing it on error), picking speculative mode, and arming thought continuation.
+pub fn submitSurfaceSlot(
+    stream: *Conn,
+    job: StreamJobParams,
+    log_spec_label: ?[]const u8,
+) !Submitted {
+    var ve_local = job.deferred_media;
+    defer if (ve_local) |d| d.deinit();
+
+    const stream_mode = request_admission.pickStreamMode(
+        job.enable_drafter,
+        job.enable_mtp,
+        job.lm.dflash != null,
+        request_admission.mtpCapable(job.lm),
+        job.sampling,
+    );
+    if (log_spec_label) |lbl| {
+        if (stream_mode == .drafter) log.info("  drafter=enabled ({s}, block_size={d}) req={d}\n", .{ lbl, job.lm.drafter_block_size, job.request_id });
+        if (stream_mode == .mtp) log.info("  {s}=enabled ({s}, depth={d}) req={d}\n", .{ request_admission.headDrafterName(job.lm), lbl, job.lm.mtp_depth, job.request_id });
+    }
+    request_admission.noteMtpRefused(job.enable_mtp, request_admission.mtpCapable(job.lm), job.sampling);
+
+    const slot_ve = ve_local;
+    ve_local = null;
+    const sch = server_state.global_scheduler.?;
+    return submitStreamSlot(sch, job.tok, .{
+        .request_id = job.request_id,
+        .model = job.lm,
+        .prompt_ids = job.prompt_ids,
+        .full_prompt = job.prompt_ids,
+        .keep_ids = job.keep_ids,
+        .cached_tokens = 0,
+        .has_tools = job.has_tools,
+        .enable_thinking = job.enable_thinking,
+        .sampling = job.sampling,
+        .eos_token_ids = job.eos_token_ids,
+        .max_tokens = job.max_tokens,
+        .timeout_ns = request_admission.getTimeoutNs(),
+        .enable_drafter = stream_mode == .drafter,
+        .dflash = if (stream_mode == .drafter) job.lm.dflash else null,
+        .drafter_block_size = job.lm.drafter_block_size,
+        .allow_batch_mtp = job.allow_batch_mtp,
+        .enable_mtp = stream_mode == .mtp,
+        .mtp = if (stream_mode == .mtp) job.lm.mtp else null,
+        .mtp_depth = job.lm.mtp_depth,
+        .return_progress = job.return_progress,
+        .deferred_media = slot_ve,
+        .vision_key = if (job.media_chain.len > 0) prefix_cache_mod.chainKey(job.media_chain) else 0,
+        .media_chain = job.media_chain,
+        .session_tag = stream.session_tag,
+        .ablation = stream.ablation,
+        .cache_key = job.cache_key,
+        .kv_quant_config = job.kv_quant_override,
+        .top_logprobs = job.top_logprobs,
+    }, stream_mode, job.eos_token_ids, job.thought);
+}
+
+pub const NonStreamStopSpec = struct {
+    stops: []const []const u8 = &.{},
+    completion_skip_special: ?bool = null,
+    keep_ids: bool = false,
+    top_logprobs: ?u32 = null,
+};
+
+/// Unified non-streaming scheduler submission for all 5 HTTP surfaces, transferring `job.deferred_media`
+/// ownership safely into the slot and picking speculative modes once.
+pub fn runNonStreaming(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    job: StreamJobParams,
+    stop: NonStreamStopSpec,
+) !generate_mod.GenerationResult {
+    var ve_local = job.deferred_media;
+    defer if (ve_local) |d| d.deinit();
+
+    const spec = request_admission.requestSpecModes(
+        job.enable_drafter,
+        job.enable_mtp,
+        job.lm.dflash != null,
+        request_admission.mtpCapable(job.lm),
+        job.sampling,
+    );
+    const slot_ve = ve_local;
+    ve_local = null;
+    return generation_stream.nonStreamingViaScheduler(
+        allocator,
+        server_state.global_scheduler.?,
+        job.lm,
+        job.tok,
+        job.prompt_ids,
+        job.prompt_ids,
+        job.max_tokens,
+        job.sampling,
+        job.eos_token_ids,
+        0,
+        job.has_tools,
+        job.enable_thinking,
+        spec.use_drafter,
+        spec.use_mtp,
+        job.allow_batch_mtp,
+        request_admission.getTimeoutNs(),
+        slot_ve,
+        job.media_chain,
+        job.cache_key,
+        job.kv_quant_override,
+        stream,
+        .{
+            .stops = stop.stops,
+            .completion_skip_special = stop.completion_skip_special,
+            .keep_ids = stop.keep_ids,
+            .top_logprobs = stop.top_logprobs,
+        },
+        job.thought,
+        job.request_id,
+    );
+}
+
+/// Unified end-to-end streaming pipeline for ReplyStream-driven surfaces (`chat_completions`,
+/// `anthropic`, `gemini_api`, `responses_api`): submits the slot, opens SSE headers via optional
+/// `sink.onOpen()`, initializes `rs_out`, and drives `stream_pump.run`.
+pub fn runSurfaceStream(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    job: StreamJobParams,
+    cfg: SurfaceStreamConfig,
+    rs_out: *?ReplyStream,
+    sink: anytype,
+) !PumpResult {
+    const SinkT = @TypeOf(sink.*);
+    const sch = server_state.global_scheduler.?;
+    var submitted = try submitSurfaceSlot(stream, job, cfg.log_spec_label);
+    defer submitted.deinit(allocator, sch);
+
+    if (comptime @hasDecl(SinkT, "onOpen")) {
+        try sink.onOpen();
+    }
+
+    const rctx = cfg.reply_ctx orelse try SurfaceReplyContext.fromJob(allocator, job);
+    rs_out.* = ReplyStream.init(.{
+        .reading = rctx.reading,
+        .prompt_opened_think = rctx.opens_think,
+        .enable_thinking = job.enable_thinking,
+        .surface_budget = job.reasoning_budget,
+        .constrained_proto = if (rctx.constrained_proto) job.sampling.constraint.?.proto.? else null,
+        .has_tools = job.has_tools,
+        .live_tool_gate = cfg.live_tool_gate,
+        .tools_json = job.tools_json,
+        .allow_parallel_tools = job.allow_parallel_tools,
+        .dialect = rctx.dialect,
+        .tool_progress_policy = cfg.tool_progress_policy,
+        .stop_sequences = job.stop_sequences,
+        .capture_raw_text = cfg.capture_raw_text,
+        .capture_delivered_reasoning = cfg.capture_delivered_reasoning,
+    });
+
+    return run(allocator, stream, &submitted.ts, &rs_out.*.?, .{
+        .request_id = job.request_id,
+        .tok = job.tok,
+        .sch = sch,
+        .keepalive_style = cfg.keepalive_style,
+        .capture_token_ids = cfg.capture_token_ids,
+    }, sink);
+}
+
+pub const RawTokenAction = enum { cont, stopped, client_gone };
+
+/// Unified streaming pump for raw-token surfaces (`/v1/completions`) that run their own
+/// token/logprob buffer instead of `ReplyStream`, sharing slot submission, idle keepalives,
+/// `return_progress`, client-disconnect cancellation, and two-phase slot finalization.
+pub fn runRawTokenPump(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    job: StreamJobParams,
+    sink: anytype,
+) !PumpResult {
+    const SinkT = @TypeOf(sink.*);
+    const has_idle_progress = comptime @hasDecl(SinkT, "onIdleProgress");
+    const has_token_progress = comptime @hasDecl(SinkT, "onTokenProgress");
+    const sch = server_state.global_scheduler.?;
+    var submitted = try submitSurfaceSlot(stream, job, "streaming");
+    defer submitted.deinit(allocator, sch);
+
+    if (comptime @hasDecl(SinkT, "onOpen")) {
+        try sink.onOpen();
+    }
+
+    var ts = &submitted.ts;
+    var tail_flush = false;
+    var stopped = false;
+    var client_gone = false;
+    var progress_final = false;
+
+    while (true) {
+        if (stopped) break;
+        var tok_lp: ?generate_mod.TokenLogprob = null;
+        defer if (tok_lp) |lp| lp.deinit(allocator);
+        const token_id: u32 = switch (try ts.nextOrIdle(allocator, Conn.STREAM_KEEPALIVE_MS)) {
+            .token => |t| blk: {
+                if (job.top_logprobs != null) tok_lp = ts.takeLastLogprob();
+                break :blk t;
+            },
+            .done => if (sink.hasHeld()) flush: {
+                tail_flush = true;
+                break :flush 0;
+            } else break,
+            .idle => {
+                if (try handleIdle(stream, ts, .{ .request_id = job.request_id, .tok = job.tok, .sch = sch, .keepalive_style = .sse_comment }, has_idle_progress, progress_final, sink)) {
+                    client_gone = true;
+                    break;
+                }
+                continue;
+            },
+        };
+        if (has_token_progress and !progress_final) {
+            progress_final = true;
+            if (ts.slot) |s| {
+                sink.onTokenProgress(s) catch {
+                    generation_stream.logClientCancel("progress write failed (client disconnected)", job.request_id);
+                    s.cancel();
+                    client_gone = true;
+                    break;
+                };
+            }
+        }
+        if (stream.peerClosed()) {
+            if (ts.slot) |s| s.cancel();
+            client_gone = true;
+            break;
+        }
+        switch (try sink.onToken(token_id, tail_flush, &tok_lp)) {
+            .cont => {},
+            .stopped => {
+                stopped = true;
+                if (ts.slot) |s| s.stop_hit.store(true, .release);
+            },
+            .client_gone => {
+                if (ts.slot) |s| s.cancel();
+                client_gone = true;
+                break;
+            },
+        }
+    }
+
+    if (stopped) ts.finalizeStopped(sch) else ts.finalize(sch);
+    return finishResult(ts, client_gone, stopped, null, .empty);
+}
 
 pub const Submitted = struct {
     slot: *scheduler_mod.Slot,
@@ -65,11 +431,84 @@ pub const PumpResult = struct {
     completion_tokens: u32,
     prefill_ns: u64,
     decode_ns: u64,
+    base_result: generate_mod.GenerationResult,
 
     pub fn deinit(self: *PumpResult, allocator: std.mem.Allocator) void {
         self.generated_ids.deinit(allocator);
     }
+
+    /// Build a `GenerationResult` from this completed pump result (derived via `StreamingTokenStream.result`).
+    pub fn toGenerationResult(
+        self: *const PumpResult,
+        text: []u8,
+        token_ids: []u32,
+        constraint_payload_byte: ?usize,
+    ) generate_mod.GenerationResult {
+        var r = self.base_result;
+        r.text = text;
+        r.token_ids = token_ids;
+        r.constraint_payload_byte = constraint_payload_byte;
+        return r;
+    }
 };
+
+fn finishResult(
+    ts: *const StreamingTokenStream,
+    client_gone: bool,
+    stopped: bool,
+    stop_matched: ?[]const u8,
+    generated_ids: std.ArrayList(u32),
+) PumpResult {
+    const finish_reason: []const u8 = if (client_gone) "client_disconnect" else if (stopped) "stop" else ts.finish_reason;
+    return .{
+        .client_gone = client_gone,
+        .stopped = stopped,
+        .stop_matched = stop_matched,
+        .generated_ids = generated_ids,
+        .finish_reason = finish_reason,
+        .finish_details = ts.finish_details,
+        .prompt_tokens = ts.prompt_tokens,
+        .cached_tokens = ts.cached_tokens,
+        .completion_tokens = ts.completion_tokens,
+        .prefill_ns = ts.prefill_ns,
+        .decode_ns = ts.decode_ns,
+        .base_result = ts.result(&.{}, &.{}, finish_reason, null, stop_matched),
+    };
+}
+
+/// Handle one `.idle` wake from `ts.nextOrIdle`: peer-close check, optional prefill progress, and keepalive.
+/// Returns `true` when the client disconnected and the caller must stop pumping.
+fn handleIdle(
+    stream: *Conn,
+    ts: *StreamingTokenStream,
+    cfg: PumpConfig,
+    comptime has_idle_progress: bool,
+    progress_final: bool,
+    sink: anytype,
+) !bool {
+    if (stream.peerClosed()) {
+        generation_stream.logClientCancel("client disconnected while waiting for tokens", cfg.request_id);
+        if (ts.slot) |s| s.cancel();
+        return true;
+    }
+    if (has_idle_progress and !progress_final and ts.delivered == 0) {
+        if (ts.slot) |s| {
+            const sent = sink.onIdleProgress(s) catch {
+                generation_stream.logClientCancel("progress write failed (client disconnected)", cfg.request_id);
+                s.cancel();
+                return true;
+            };
+            if (sent) return false;
+        }
+    }
+    const queued = if (ts.slot) |s| slot_admission.queueWait(cfg.sch, s) else null;
+    generation_stream.sendStreamIdleFor(stream, queued, cfg.keepalive_style) catch {
+        generation_stream.logClientCancel("keepalive write failed (client disconnected)", cfg.request_id);
+        if (ts.slot) |s| s.cancel();
+        return true;
+    };
+    return false;
+}
 
 /// Emit `evs` to `sink`, classifying non-OOM write failures as a client disconnect while propagating `error.OutOfMemory`.
 /// Returns `true` when the client disconnected so `run` stops pumping and reports `client_disconnect`.
@@ -135,30 +574,10 @@ pub fn run(
                 break :flush 0;
             } else break,
             .idle => {
-                if (stream.peerClosed()) {
-                    generation_stream.logClientCancel("client disconnected while waiting for tokens", cfg.request_id);
-                    if (ts.slot) |s| s.cancel();
+                if (try handleIdle(stream, ts, cfg, has_idle_progress, progress_final, sink)) {
                     client_gone = true;
                     break;
                 }
-                if (has_idle_progress and !progress_final and ts.delivered == 0) {
-                    if (ts.slot) |s| {
-                        const sent = sink.onIdleProgress(s) catch {
-                            generation_stream.logClientCancel("progress write failed (client disconnected)", cfg.request_id);
-                            s.cancel();
-                            client_gone = true;
-                            break;
-                        };
-                        if (sent) continue;
-                    }
-                }
-                const queued = if (ts.slot) |s| slot_admission.queueWait(cfg.sch, s) else null;
-                generation_stream.sendStreamIdleFor(stream, queued, cfg.keepalive_style) catch {
-                    generation_stream.logClientCancel("keepalive write failed (client disconnected)", cfg.request_id);
-                    if (ts.slot) |s| s.cancel();
-                    client_gone = true;
-                    break;
-                };
                 continue;
             },
         };
@@ -227,27 +646,11 @@ pub fn run(
     }
 
     if (stopped) ts.finalizeStopped(cfg.sch) else ts.finalize(cfg.sch);
-    const finish_reason: []const u8 = if (client_gone) "client_disconnect" else if (stopped) "stop" else ts.finish_reason;
-
-    return .{
-        .client_gone = client_gone,
-        .stopped = stopped,
-        .stop_matched = stop_gate.matched,
-        .generated_ids = generated_ids,
-        .finish_reason = finish_reason,
-        .finish_details = ts.finish_details,
-        .prompt_tokens = ts.prompt_tokens,
-        .cached_tokens = ts.cached_tokens,
-        .completion_tokens = ts.completion_tokens,
-        .prefill_ns = ts.prefill_ns,
-        .decode_ns = ts.decode_ns,
-    };
+    return finishResult(ts, client_gone, stopped, stop_gate.matched, generated_ids);
 }
 
 const testing = std.testing;
 const model_mod = @import("model.zig");
-const model_registry_mod = @import("model_registry.zig");
-const chat_mod = @import("chat.zig");
 
 test "submitStreamSlot sets may_continue only when thought and continueAfterThought are active" {
     const a = testing.allocator;
@@ -451,7 +854,6 @@ test "StreamPump.run handles null ts.slot, stop sequence truncation, and client 
 
 test "StreamPump.run dynamically follows ts.slot across thought continuation" {
     const a = testing.allocator;
-    const generate_mod = @import("generate.zig");
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
@@ -636,8 +1038,6 @@ test "sendStreamIdleFor dispatches sse_comment and anthropic_ping styles cleanly
 
 test "M-17: 33 simultaneous streaming thought-ending requests at max_concurrent=1 never deadlock" {
     const a = testing.allocator;
-    const generate_mod = @import("generate.zig");
-    const io_util = @import("io_util.zig");
     const reply_mod = @import("reply.zig");
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();

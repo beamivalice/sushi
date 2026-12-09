@@ -10,6 +10,7 @@ const log = @import("log.zig");
 const default_port = @import("default_port.zig");
 const effort = @import("effort.zig");
 const setting_source = @import("setting_source.zig");
+const settings_schema = @import("settings_schema.zig");
 const sched_policy = @import("sched_policy.zig");
 const loop_spec = @import("loop_spec.zig");
 
@@ -20,16 +21,14 @@ const Source = setting_source.Source;
 pub var preserve_thinking_flag: ?bool = null;
 
 /// What a load picks for a key with no flag and no file value; the load sites and the settings API read these.
-pub const default_mtp = true;
-pub const default_preserve_thinking = true;
-pub const default_max_request_mb: u32 = 128;
-pub const max_request_mb_limit: u32 = 1024;
-/// The safety margin under the GPU memory limit, in GiB: `--wired-margin-gib` and `server.wired_margin_gib` share it.
-/// Defaults to `0` (auto: leave other apps' measured GPU floor + 512 MiB slack unplanned under a declared wired limit).
-pub const default_wired_margin_gib: u32 = 0;
-pub const default_static_wired_margin_gib: u32 = default_wired_margin_gib;
-pub const wired_margin_gib_min: u32 = 0;
-pub const wired_margin_gib_max: u32 = 32;
+pub const default_mtp = settings_schema.default_mtp;
+pub const default_preserve_thinking = settings_schema.default_preserve_thinking;
+pub const default_max_request_mb = settings_schema.default_max_request_mb;
+pub const max_request_mb_limit = settings_schema.max_request_mb_limit;
+pub const default_wired_margin_gib = settings_schema.default_wired_margin_gib;
+pub const default_static_wired_margin_gib = settings_schema.default_static_wired_margin_gib;
+pub const wired_margin_gib_min = settings_schema.wired_margin_gib_min;
+pub const wired_margin_gib_max = settings_schema.wired_margin_gib_max;
 
 /// Cross-model `--expert-cache-bias` preset names; each arch maps them to native router score units.
 pub const CacheBiasPreset = enum {
@@ -39,7 +38,7 @@ pub const CacheBiasPreset = enum {
     high,
     max,
 
-    pub const choices = [_][]const u8{ "off", "low", "medium", "high", "max" };
+    pub const choices = settings_schema.cache_bias_choices;
 
     pub fn parse(raw: []const u8) ?CacheBiasPreset {
         if (std.mem.eql(u8, raw, "off")) return .off;
@@ -149,7 +148,7 @@ pub const ExpertCacheBias = union(enum) {
 /// `--expert-cache-bias <level|n>`; null = not given. It outranks a model's `expert_cache_bias`.
 pub var expert_cache_bias_flag: ?ExpertCacheBias = null;
 /// The most `--expert-cache-bias` / `expert_cache_bias` takes, in the router's own score units.
-pub const expert_cache_bias_max: f32 = 2;
+pub const expert_cache_bias_max = settings_schema.expert_cache_bias_max;
 
 /// The manual context: `--ctx-size` > `ctx_size` > auto. 0 = auto, i.e. not given, on both sides.
 pub fn contextPick(flag: u32, setting: u32) setting_source.Setting(u32) {
@@ -325,13 +324,11 @@ pub const Override = struct {
     loop_exit_cos: ?f64 = null,
 
     pub fn isEmpty(o: Override) bool {
-        return o.ctx_size == null and o.kv_quant == null and o.mtp == null and
-            o.memory_budget_gb == null and o.ssd_budget_gb == null and o.ssd_prefetch == null and o.preserve_thinking == null and
-            o.vision == null and o.ds41_cooler == null and o.qwen_cooler == null and o.max_tokens == null and o.yarn_factor == null and o.expert_cache_bias == null and
-            o.prefill_chunk_max == null and o.prefill_chunk_min == null and
-            o.max_concurrent == null and o.max_kv_tokens == null and
-            o.prefix_cache_disk_gb == null and o.prefix_cache_mem_tenths == null and
-            o.loop == null and o.loop_depth == null and o.loop_cd_omega == null and o.loop_cd_ref == null and o.loop_exit_cos == null;
+        inline for (@typeInfo(Override).@"struct".field_names) |fname| {
+            if (comptime std.mem.eql(u8, fname, "budget_conflict")) continue;
+            if (@field(o, fname) != null) return false;
+        }
+        return true;
     }
 };
 
@@ -377,84 +374,42 @@ fn fromValue(v: std.json.Value) Override {
         else => return .{},
     };
     var o: Override = .{};
-    if (obj.get("ctx_size")) |c| if (accepts("ctx_size", c)) {
-        o.ctx_size = @intCast(c.integer);
-    };
-    if (obj.get("kv_quant")) |k| if (accepts("kv_quant", k)) {
-        o.kv_quant = kv_quant.KVQuantConfig.fromJsonValue(k);
-    };
-    if (obj.get("mtp")) |m| switch (m) {
-        .bool => |b| o.mtp = b,
-        else => {},
-    };
-    if (obj.get("memory_budget_gb")) |g| if (parseMemoryBudgetJsonTenths(g)) |tenths| {
-        o.memory_budget_gb = tenths;
-    };
-    if (obj.get("ssd_budget_gb")) |g| if (accepts("ssd_budget_gb", g)) {
-        o.ssd_budget_gb = @intCast(g.integer);
-    };
+    inline for (@typeInfo(Override).@"struct".field_names, @typeInfo(Override).@"struct".field_types) |fname, FieldT| {
+        if (comptime settings_schema.findByStructField(&model_keys, fname)) |spec| {
+            if (obj.get(spec.name)) |val| {
+                if (comptime std.mem.eql(u8, spec.name, "memory_budget_gb")) {
+                    if (parseMemoryBudgetJsonTenths(val)) |tenths| o.memory_budget_gb = tenths;
+                } else if (comptime std.mem.eql(u8, spec.name, "prefix_cache_mem_gb")) {
+                    if (parsePrefixCacheMemJsonTenths(val)) |tenths| o.prefix_cache_mem_tenths = tenths;
+                } else if (comptime std.mem.eql(u8, spec.name, "loop_exit_cos")) {
+                    if (parseExitCosJson(val)) |cos| o.loop_exit_cos = cos;
+                } else if (comptime FieldT == ?bool) {
+                    if (val == .bool) @field(o, fname) = val.bool;
+                } else if (comptime FieldT == ?kv_quant.KVQuantConfig) {
+                    if (accepts(spec.name, val)) o.kv_quant = kv_quant.KVQuantConfig.fromJsonValue(val);
+                } else if (comptime FieldT == ?ExpertCacheBias) {
+                    if (accepts(spec.name, val)) o.expert_cache_bias = ExpertCacheBias.fromJsonValue(val);
+                } else if (comptime FieldT == ?loop_spec.CdRef) {
+                    if (accepts(spec.name, val)) o.loop_cd_ref = loop_spec.parseCdRef(val.string);
+                } else if (comptime std.mem.eql(u8, spec.name, "prefill_chunk_max") or std.mem.eql(u8, spec.name, "prefill_chunk_min")) {
+                    if (accepts(spec.name, val)) @field(o, fname) = std.fmt.parseInt(u32, chunkChoice(val).?, 10) catch unreachable;
+                } else if (comptime std.mem.eql(u8, spec.name, "yarn_factor")) {
+                    if (accepts(spec.name, val)) o.yarn_factor = std.fmt.parseInt(u8, yarnChoice(val).?, 10) catch unreachable;
+                } else if (comptime FieldT == ?f64) {
+                    if (accepts(spec.name, val)) @field(o, fname) = switch (val) {
+                        .float => |flt| flt,
+                        .integer => |i| @as(f64, @floatFromInt(i)),
+                        else => unreachable,
+                    };
+                } else {
+                    if (accepts(spec.name, val)) @field(o, fname) = @intCast(val.integer);
+                }
+            }
+        }
+    }
     if (o.memory_budget_gb != null and o.ssd_budget_gb != null) {
         o.budget_conflict = true;
     }
-    if (obj.get("ssd_prefetch")) |g| if (accepts("ssd_prefetch", g)) {
-        o.ssd_prefetch = @intCast(g.integer);
-    };
-    if (obj.get("preserve_thinking")) |p| switch (p) {
-        .bool => |b| o.preserve_thinking = b,
-        else => {},
-    };
-    if (obj.get("vision")) |p| switch (p) {
-        .bool => |b| o.vision = b,
-        else => {},
-    };
-    inline for (.{ "ds41_cooler", "qwen_cooler" }) |key| if (obj.get(key)) |p| switch (p) {
-        .bool => |b| @field(o, key) = b,
-        else => {},
-    };
-    if (obj.get("max_tokens")) |g| if (accepts("max_tokens", g)) {
-        o.max_tokens = @intCast(g.integer);
-    };
-    inline for (.{ "prefill_chunk_max", "prefill_chunk_min" }) |key| if (obj.get(key)) |g| if (accepts(key, g)) {
-        @field(o, key) = std.fmt.parseInt(u32, chunkChoice(g).?, 10) catch unreachable;
-    };
-    if (obj.get("max_concurrent")) |g| if (accepts("max_concurrent", g)) {
-        o.max_concurrent = @intCast(g.integer);
-    };
-    if (obj.get("max_kv_tokens")) |g| if (accepts("max_kv_tokens", g)) {
-        o.max_kv_tokens = @intCast(g.integer);
-    };
-    if (obj.get("prefix_cache_disk_gb")) |g| if (accepts("prefix_cache_disk_gb", g)) {
-        o.prefix_cache_disk_gb = @intCast(g.integer);
-    };
-    if (obj.get("prefix_cache_mem_gb")) |g| if (parsePrefixCacheMemJsonTenths(g)) |tenths| {
-        o.prefix_cache_mem_tenths = tenths;
-    };
-    if (obj.get("yarn_factor")) |g| if (accepts("yarn_factor", g)) {
-        o.yarn_factor = std.fmt.parseInt(u8, yarnChoice(g).?, 10) catch unreachable;
-    };
-    if (obj.get("expert_cache_bias")) |b| if (accepts("expert_cache_bias", b)) {
-        o.expert_cache_bias = ExpertCacheBias.fromJsonValue(b);
-    };
-    if (obj.get("loop")) |l| switch (l) {
-        .bool => |b| o.loop = b,
-        else => {},
-    };
-    if (obj.get("loop_depth")) |d| if (accepts("loop_depth", d)) {
-        o.loop_depth = @intCast(d.integer);
-    };
-    if (obj.get("loop_cd_omega")) |w| if (accepts("loop_cd_omega", w)) {
-        o.loop_cd_omega = switch (w) {
-            .float => |f| f,
-            .integer => |i| @as(f64, @floatFromInt(i)),
-            else => unreachable,
-        };
-    };
-    if (obj.get("loop_cd_ref")) |r| if (accepts("loop_cd_ref", r)) {
-        o.loop_cd_ref = loop_spec.parseCdRef(r.string);
-    };
-    if (obj.get("loop_exit_cos")) |e| if (parseExitCosJson(e)) |cos| {
-        o.loop_exit_cos = cos;
-    };
     return o;
 }
 
@@ -507,19 +462,8 @@ pub fn warnRejected(section: []const u8, obj: std.json.ObjectMap, specs: []const
 }
 
 /// Per-model keys a release removed. A file written before keeps loading; each one it still holds is named once.
-pub const removed_model_keys = [_]struct { name: []const u8, why: []const u8 }{
-    .{ .name = "mtp_acceptance", .why = "MTP accepts drafts by the exact rule only" },
-    .{ .name = "mtp_greedy_tail", .why = "MTP accepts drafts by the exact rule only" },
-    .{ .name = "prefix_cache_entries", .why = "the hot cache keeps as many finished conversations as the model's max_concurrent; set max_concurrent, and max_kv_tokens to bound its memory" },
-    .{ .name = "think_penalty", .why = "bound a thought with reasoning_effort or reasoning_budget_tokens" },
-    .{ .name = "logit_bias_file", .why = "sushi applies no vocabulary biases" },
-};
-
-/// Why `key` is no longer a setting; null when it never was one or still is.
-pub fn removedWhy(key: []const u8) ?[]const u8 {
-    for (removed_model_keys) |r| if (std.mem.eql(u8, r.name, key)) return r.why;
-    return null;
-}
+pub const removed_model_keys = settings_schema.removed_model_keys;
+pub const removedWhy = settings_schema.removedWhy;
 
 /// The warning for a removed key a model section still holds; null for any other key.
 pub fn removedLine(buf: []u8, section: []const u8, key: []const u8) ?[]const u8 {
@@ -633,173 +577,25 @@ pub fn yarnFactorIn(alloc: std.mem.Allocator, io: std.Io, settings_path: []const
 
 // ── Editing ──
 
-/// One editable per-model key. Every key is stamped at load, so a change reaches a loaded model at its next load.
-pub const KeySpec = struct {
-    name: []const u8,
-    kind: enum { int, bool, number, choice },
-    min: f64 = 0,
-    max: f64 = 0,
-    max_decimals: ?u8 = null,
-    choices: []const []const u8 = &.{},
-    /// For a `.choice` key that also accepts a bounded JSON number in `[min, max]` (e.g. `expert_cache_bias`).
-    allow_number: bool = false,
-    /// Maps every spelling the loader reads to its choice name; null = not a value.
-    normalize: ?*const fn (std.json.Value) ?[]const u8 = null,
-};
-
-/// Parse a JSON number with at most 1 decimal digit into exact tenths within `[min_tenths, max_tenths]`;
-/// returns null on invalid type, out-of-range, or > 1 decimal digit.
-pub fn parseTenthsJson(v: std.json.Value, min_tenths: u32, max_tenths: u32) ?u32 {
-    const max_whole: i64 = @intCast(max_tenths / 10);
-    switch (v) {
-        .integer => |i| {
-            if (i < 0 or i > max_whole) return null;
-            const tenths: u64 = @intCast(i * 10);
-            if (tenths < min_tenths or tenths > max_tenths) return null;
-            return @intCast(tenths);
-        },
-        .float => |f| {
-            const min_f: f64 = @as(f64, @floatFromInt(min_tenths)) / 10.0 - 0.05;
-            const max_f: f64 = @as(f64, @floatFromInt(max_tenths)) / 10.0 + 0.05;
-            if (!std.math.isFinite(f) or f < min_f or f > max_f) return null;
-            const scaled = f * 10.0;
-            const rounded = @round(scaled);
-            if (@abs(scaled - rounded) > 1e-6) return null;
-            const tenths: i64 = @intFromFloat(rounded);
-            if (tenths < @as(i64, min_tenths) or tenths > @as(i64, max_tenths)) return null;
-            return @intCast(tenths);
-        },
-        .number_string => |s| {
-            if (s.len == 0) return null;
-            const dot = std.mem.indexOfScalar(u8, s, '.');
-            const whole_slice: []const u8 = if (dot) |d| blk: {
-                if (d == 0 or d + 2 != s.len) return null;
-                break :blk s[0..d];
-            } else s;
-            var whole: u64 = 0;
-            for (whole_slice) |c| {
-                if (c < '0' or c > '9') return null;
-                whole = whole * 10 + (c - '0');
-                if (whole > @as(u64, @intCast(max_whole))) return null;
-            }
-            var frac: u64 = 0;
-            if (dot) |d| {
-                const fc = s[d + 1];
-                if (fc < '0' or fc > '9') return null;
-                frac = fc - '0';
-            }
-            const tenths = whole * 10 + frac;
-            if (tenths < min_tenths or tenths > max_tenths) return null;
-            return @intCast(tenths);
-        },
-        else => return null,
-    }
-}
-
-/// Parse a JSON number for `memory_budget_gb` into exact tenths of GiB (`1..5120`, i.e., `0.1..512.0` GiB
-/// with at most 1 decimal digit); returns null on invalid type, out-of-range, or > 1 decimal digit.
-pub fn parseMemoryBudgetJsonTenths(v: std.json.Value) ?u32 {
-    return parseTenthsJson(v, 1, 5120);
-}
-
-/// Parse a JSON number for `prefix_cache_mem_gb` into exact tenths of GiB (`0..5120`, i.e., `0` or `0.1..512.0` GiB
-/// with at most 1 decimal digit); returns null on invalid type, out-of-range, or > 1 decimal digit.
-pub fn parsePrefixCacheMemJsonTenths(v: std.json.Value) ?u32 {
-    return parseTenthsJson(v, 0, 5120);
-}
-
-/// Represent tenths of GiB as a JSON number value (`46` for 460, `45.5` for 455).
-pub fn tenthsJsonValue(tenths: u32) std.json.Value {
-    if (tenths % 10 == 0) return .{ .integer = @intCast(tenths / 10) };
-    return .{ .float = @as(f64, @floatFromInt(tenths)) / 10.0 };
-}
-
-fn kvQuantChoice(v: std.json.Value) ?[]const u8 {
-    return (kv_quant.KVQuantConfig.fromJsonValue(v) orelse return null).wireName();
-}
-
-fn yarnChoice(v: std.json.Value) ?[]const u8 {
-    return switch (v) {
-        .integer => |i| if (i == 1) "1" else if (i == 2) "2" else if (i == 4) "4" else null,
-        .string => |t| if (std.mem.eql(u8, t, "1") or std.mem.eql(u8, t, "off") or std.mem.eql(u8, t, "native"))
-            "1"
-        else if (std.mem.eql(u8, t, "2") or std.mem.eql(u8, t, "4"))
-            t
-        else
-            null,
-        else => null,
-    };
-}
-
-/// The six prefill chunk widths a model's two bounds take, as the settings page offers them.
-pub const chunk_choices = [_][]const u8{ "512", "1024", "2048", "4096", "8192", "16384" };
-
-fn chunkChoice(v: std.json.Value) ?[]const u8 {
-    var text_buf: [16]u8 = undefined;
-    const text: []const u8 = switch (v) {
-        .integer => |i| if (i > 0) std.fmt.bufPrint(&text_buf, "{d}", .{i}) catch return null else return null,
-        .string => |t| t,
-        else => return null,
-    };
-    for (chunk_choices) |c| if (std.mem.eql(u8, c, text)) return c;
-    return null;
-}
-
-/// The LoopCD-Hidden reference pass choices.
-pub const loop_cd_ref_choices = [_][]const u8{ "prev", "first" };
-
-pub const model_keys = [_]KeySpec{
-    .{ .name = "ctx_size", .kind = .int, .min = 1, .max = std.math.maxInt(u32) },
-    .{ .name = "kv_quant", .kind = .choice, .choices = &.{ "off", "4", "6", "8" }, .normalize = kvQuantChoice },
-    .{ .name = "mtp", .kind = .bool },
-    .{ .name = "memory_budget_gb", .kind = .number, .min = 0.1, .max = 512, .max_decimals = 1 },
-    .{ .name = "ssd_budget_gb", .kind = .int, .min = 1, .max = 512 },
-    .{ .name = "ssd_prefetch", .kind = .int, .min = 0, .max = 100 },
-    .{ .name = "preserve_thinking", .kind = .bool },
-    .{ .name = "vision", .kind = .bool },
-    .{ .name = "ds41_cooler", .kind = .bool },
-    .{ .name = "qwen_cooler", .kind = .bool },
-    .{ .name = "max_tokens", .kind = .int, .min = 1, .max = std.math.maxInt(u32) },
-    .{ .name = "yarn_factor", .kind = .choice, .choices = &.{ "1", "2", "4" }, .normalize = yarnChoice },
-    .{ .name = "expert_cache_bias", .kind = .choice, .choices = &CacheBiasPreset.choices, .min = 0, .max = expert_cache_bias_max, .allow_number = true },
-    .{ .name = "prefill_chunk_max", .kind = .choice, .choices = &chunk_choices, .normalize = chunkChoice },
-    .{ .name = "prefill_chunk_min", .kind = .choice, .choices = &chunk_choices, .normalize = chunkChoice },
-    .{ .name = "max_concurrent", .kind = .int, .min = 1, .max = sched_policy.MAX_BATCH_GROUP },
-    .{ .name = "max_kv_tokens", .kind = .int, .min = 0, .max = std.math.maxInt(u32) },
-    .{ .name = "prefix_cache_disk_gb", .kind = .int, .min = 0, .max = 1 << 20 },
-    .{ .name = "prefix_cache_mem_gb", .kind = .number, .min = 0, .max = 512, .max_decimals = 1 },
-    .{ .name = "loop", .kind = .bool },
-    .{ .name = "loop_depth", .kind = .int, .min = 1, .max = loop_spec.max_depth },
-    .{ .name = "loop_cd_omega", .kind = .number, .min = 0, .max = loop_spec.max_cd_omega },
-    .{ .name = "loop_cd_ref", .kind = .choice, .choices = &loop_cd_ref_choices },
-    .{ .name = "loop_exit_cos", .kind = .number, .min = loop_spec.min_exit_cos, .max = loop_spec.max_exit_cos, .max_decimals = loop_spec.exit_cos_max_decimals },
-};
-
-/// Server-wide keys, under the file's `"server"` object (a model's key is its absolute path, so the two never meet).
-pub const server_keys = [_]KeySpec{
-    .{ .name = "models_dir", .kind = .choice },
-    .{ .name = "prefix_cache_disk_gb", .kind = .int, .min = 0, .max = 1 << 20 },
-    .{ .name = "prefix_cache_mem_gb", .kind = .number, .min = 0, .max = 512, .max_decimals = 1 },
-    .{ .name = "update_check", .kind = .bool },
-    .{ .name = "pack_update_check", .kind = .bool },
-    .{ .name = "skip_mem_preflight", .kind = .bool },
-    .{ .name = "port", .kind = .int, .min = 1, .max = 65535 },
-    .{ .name = "mcp_port", .kind = .int, .min = 0, .max = 65535 },
-    .{ .name = "max_request_mb", .kind = .int, .min = 1, .max = max_request_mb_limit },
-    .{ .name = "wired_margin_gib", .kind = .int, .min = wired_margin_gib_min, .max = wired_margin_gib_max },
-    .{ .name = "continue_after_thought", .kind = .bool },
-    .{ .name = "max_concurrent", .kind = .int, .min = 1, .max = sched_policy.MAX_BATCH_GROUP },
-    .{ .name = "hf_cache", .kind = .bool },
-};
+pub const KeySpec = settings_schema.KeySpec;
+pub const parseTenthsJson = settings_schema.parseTenthsJson;
+pub const parseMemoryBudgetJsonTenths = settings_schema.parseMemoryBudgetJsonTenths;
+pub const parsePrefixCacheMemJsonTenths = settings_schema.parsePrefixCacheMemJsonTenths;
+pub const tenthsJsonValue = settings_schema.tenthsJsonValue;
+pub const parseExitCosJson = settings_schema.parseExitCosJson;
+pub const chunk_choices = settings_schema.chunk_choices;
+pub const loop_cd_ref_choices = settings_schema.loop_cd_ref_choices;
+pub const model_keys = settings_schema.model_keys;
+pub const server_keys = settings_schema.server_keys;
+pub const findKey = settings_schema.findKey;
+const yarnChoice = settings_schema.yarnChoice;
+const chunkChoice = settings_schema.chunkChoice;
+const isLoopKey = settings_schema.isLoopKey;
+const isChunkBound = settings_schema.isChunkBound;
 
 pub const server_section = "server";
 
 pub const EditError = error{ UnknownSetting, InvalidSetting };
-
-pub fn findKey(specs: []const KeySpec, name: []const u8) ?KeySpec {
-    for (specs) |k| if (std.mem.eql(u8, k.name, name)) return k;
-    return null;
-}
 
 /// What decides which keys and values a model honours; the loader's own gates read the same answers. The fields past
 /// `has_vision` default to "not ruled out", so a caller that cannot read one never hides a key.
@@ -895,12 +691,6 @@ pub fn ctxAboveWindowLine(buf: []u8, ctx: u32, window: u32, yarn: ?u8, source: s
     // yarn_factor 1 is the native window already: only a higher factor widens it.
     const fix = if (n <= 1) "raise yarn_factor" else "yarn_factor";
     return std.fmt.bufPrint(buf, "{s}{s} {d} is above the {d}-token window this model has with yarn_factor {d}; lower {s} or {s}", .{ prefix, key, ctx, window, n, key, fix }) catch null;
-}
-
-fn isLoopKey(key: []const u8) bool {
-    return std.mem.eql(u8, key, "loop") or std.mem.eql(u8, key, "loop_depth") or
-        std.mem.eql(u8, key, "loop_cd_omega") or std.mem.eql(u8, key, "loop_cd_ref") or
-        std.mem.eql(u8, key, "loop_exit_cos");
 }
 
 /// Why the loader ignores `key` for this model, as a sentence for the person editing; null when it takes effect.
@@ -1117,10 +907,6 @@ fn flagAboveKvTokens(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edi
     return null;
 }
 
-fn isChunkBound(key: []const u8) bool {
-    return std.mem.eql(u8, key, "prefill_chunk_max") or std.mem.eql(u8, key, "prefill_chunk_min");
-}
-
 /// A `prefill_chunk_min` the save leaves above its `prefill_chunk_max`; null when they hold or the save touches neither.
 fn chunkMinAboveMax(existing: ?std.json.ObjectMap, edits: []const Edit, buf: []u8) ?Refusal {
     var touches = false;
@@ -1170,69 +956,6 @@ pub fn canonicalValue(spec: KeySpec, v: std.json.Value) std.json.Value {
     return v;
 }
 
-/// Parse a JSON number for `loop_exit_cos` (`0.95..1.0` with at most 3 decimal digits) into exact f64.
-pub fn parseExitCosJson(v: std.json.Value) ?f64 {
-    const scaled = parseScaledDecimalJson(v, 950, 1000, loop_spec.exit_cos_max_decimals) orelse return null;
-    return @as(f64, @floatFromInt(scaled)) / 1000.0;
-}
-
-/// Parse a non-negative JSON number with at most `decimals` fractional digits (`1..6`) into exact
-/// fixed-point units within `[min_scaled, max_scaled]`; returns null on invalid type, out-of-range,
-/// or more than `decimals` fractional digits.
-fn parseScaledDecimalJson(v: std.json.Value, min_scaled: u64, max_scaled: u64, decimals: u8) ?u64 {
-    if (decimals == 0 or decimals > 6) return null;
-    const scale: u64 = std.math.powi(u64, 10, decimals) catch return null;
-    const scale_f: f64 = @floatFromInt(scale);
-    switch (v) {
-        .integer => |i| {
-            const u = std.math.cast(u64, i) orelse return null;
-            const scaled = std.math.mul(u64, u, scale) catch return null;
-            if (scaled < min_scaled or scaled > max_scaled) return null;
-            return scaled;
-        },
-        .float => |f| {
-            if (!std.math.isFinite(f) or f < 0) return null;
-            const scaled = f * scale_f;
-            if (!std.math.isFinite(scaled)) return null;
-            const rounded = @round(scaled);
-            if (@abs(scaled - rounded) > 1e-9) return null;
-            if (rounded < @as(f64, @floatFromInt(min_scaled)) or rounded > @as(f64, @floatFromInt(max_scaled))) return null;
-            const u: u64 = @intFromFloat(rounded);
-            if (u < min_scaled or u > max_scaled) return null;
-            return u;
-        },
-        .number_string => |s| {
-            if (s.len == 0) return null;
-            const dot = std.mem.indexOfScalar(u8, s, '.');
-            const whole_slice: []const u8 = if (dot) |d| blk: {
-                if (d == 0 or d + 1 >= s.len or s.len - (d + 1) > decimals) return null;
-                break :blk s[0..d];
-            } else s;
-            const max_whole: u64 = max_scaled / scale;
-            var whole: u64 = 0;
-            for (whole_slice) |c| {
-                if (c < '0' or c > '9') return null;
-                whole = whole * 10 + (c - '0');
-                if (whole > max_whole) return null;
-            }
-            var frac: u64 = 0;
-            if (dot) |d| {
-                const frac_slice = s[d + 1 ..];
-                var mult: u64 = scale / 10;
-                for (frac_slice) |fc| {
-                    if (fc < '0' or fc > '9') return null;
-                    frac += @as(u64, fc - '0') * mult;
-                    mult /= 10;
-                }
-            }
-            const scaled = whole * scale + frac;
-            if (scaled < min_scaled or scaled > max_scaled) return null;
-            return scaled;
-        },
-        else => return null,
-    }
-}
-
 /// Is `v` a value the key takes? A `choice` with no list (models_dir) takes an absolute path.
 pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
     switch (spec.kind) {
@@ -1252,7 +975,7 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
                 const scale: f64 = @floatFromInt(std.math.powi(u64, 10, d) catch return error.InvalidSetting);
                 const min_scaled: u64 = @intFromFloat(@round(spec.min * scale));
                 const max_scaled: u64 = @intFromFloat(@round(spec.max * scale));
-                if (parseScaledDecimalJson(v, min_scaled, max_scaled, d) == null) return error.InvalidSetting;
+                if (settings_schema.parseScaledDecimalJson(v, min_scaled, max_scaled, d) == null) return error.InvalidSetting;
                 return;
             }
             const x: f64 = switch (v) {
@@ -1423,44 +1146,26 @@ pub fn server(self: *const Settings) Server {
         else => return .{},
     };
     var out: Server = .{};
-    if (sec.get("models_dir")) |v| if (v == .string and std.fs.path.isAbsolute(v.string)) {
-        out.models_dir = v.string;
-    };
-    const disk_max = comptime findKey(&server_keys, "prefix_cache_disk_gb").?.max;
-    if (sec.get("prefix_cache_disk_gb")) |v| if (v == .integer and v.integer >= 0 and @as(f64, @floatFromInt(v.integer)) <= disk_max) {
-        out.prefix_cache_disk_gb = @intCast(v.integer);
-    };
-    if (sec.get("prefix_cache_mem_gb")) |v| if (parsePrefixCacheMemJsonTenths(v)) |tenths| {
-        out.prefix_cache_mem_tenths = tenths;
-    };
-    if (sec.get("update_check")) |v| if (v == .bool) {
-        out.update_check = v.bool;
-    };
-    if (sec.get("pack_update_check")) |v| if (v == .bool) {
-        out.pack_update_check = v.bool;
-    };
-    if (sec.get("skip_mem_preflight")) |v| if (v == .bool) {
-        out.skip_mem_preflight = v.bool;
-    };
-    if (sec.get("port")) |v| out.port = default_port.fromValue(v);
-    if (sec.get("mcp_port")) |v| if (v == .integer and v.integer >= 0 and v.integer <= 65535) {
-        out.mcp_port = @intCast(v.integer);
-    };
-    if (sec.get("max_request_mb")) |v| if (v == .integer and v.integer >= 1 and v.integer <= max_request_mb_limit) {
-        out.max_request_mb = @intCast(v.integer);
-    };
-    if (sec.get("wired_margin_gib")) |v| if (v == .integer and v.integer >= wired_margin_gib_min and v.integer <= wired_margin_gib_max) {
-        out.wired_margin_gib = @intCast(v.integer);
-    };
-    if (sec.get("continue_after_thought")) |v| if (v == .bool) {
-        out.continue_after_thought = v.bool;
-    };
-    if (sec.get("max_concurrent")) |v| if (v == .integer and v.integer >= 1 and v.integer <= sched_policy.MAX_BATCH_GROUP) {
-        out.max_concurrent = @intCast(v.integer);
-    };
-    if (sec.get("hf_cache")) |v| if (v == .bool) {
-        out.hf_cache = v.bool;
-    };
+    inline for (@typeInfo(Server).@"struct".field_names, @typeInfo(Server).@"struct".field_types) |fname, FieldT| {
+        if (comptime settings_schema.findByStructField(&server_keys, fname)) |spec| {
+            if (sec.get(spec.name)) |val| {
+                if (comptime std.mem.eql(u8, spec.name, "models_dir")) {
+                    if (val == .string and std.fs.path.isAbsolute(val.string)) out.models_dir = val.string;
+                } else if (comptime std.mem.eql(u8, spec.name, "prefix_cache_mem_gb")) {
+                    if (parsePrefixCacheMemJsonTenths(val)) |tenths| out.prefix_cache_mem_tenths = tenths;
+                } else if (comptime std.mem.eql(u8, spec.name, "port")) {
+                    out.port = default_port.fromValue(val);
+                } else if (comptime FieldT == ?bool) {
+                    if (val == .bool) @field(out, fname) = val.bool;
+                } else {
+                    const IntT = @typeInfo(FieldT).optional.child;
+                    if (validate(spec, val)) |_| {
+                        @field(out, fname) = std.math.cast(IntT, val.integer);
+                    } else |_| {}
+                }
+            }
+        }
+    }
     return out;
 }
 
@@ -1563,10 +1268,7 @@ pub const LaunchLocks = struct {
     }
 
     pub fn modelMut(self: *LaunchLocks, comptime name: []const u8) *Lock {
-        const i = comptime for (model_keys, 0..) |k, i| {
-            if (std.mem.eql(u8, k.name, name)) break i;
-        } else @compileError("no model setting named " ++ name);
-        return &self.models[i];
+        return &self.models[comptime settings_schema.modelKeyIndex(name)];
     }
 };
 

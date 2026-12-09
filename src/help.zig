@@ -1,6 +1,7 @@
 //! `sushi --help`: the shared text with each enabled arch's flag lines, subcommand lines and `--think` words placed in it.
 //! MLX-free, so a host test pins the whole text. The arch parts come from each arch's `flags` slot (`arch/flags.zig`).
 const std = @import("std");
+const settings_schema = @import("settings_schema.zig");
 const registry = @import("arch/registry.zig");
 const flags = @import("arch/flags.zig");
 const packs = @import("arch/config.zig");
@@ -496,6 +497,13 @@ pub const list_usage =
     \\  --include-fixtures  Also include local test-fixture folders (tiny-models, test-fixtures).
     \\
 ;
+const memory_bill_arch_options =
+    \\  --qwen-gdn <16|32>        GDN recurrent state width
+    \\  --ds41-mlx-engine         Price DeepSeek-V4.1 on MLX instead of Sushi Cooler
+    \\  --qwen-mlx-engine         Price Qwen3.8 on MLX instead of Sushi Cooler
+    \\
+;
+
 pub const memory_bill_usage =
     \\usage: sushi memory-bill <pack> [options]
     \\  Offline dry-load memory breakdown (reads config.json, shard headers, and any
@@ -503,26 +511,8 @@ pub const memory_bill_usage =
     \\  Exits 0 when the load fits, 1 on refusal (still printing the full breakdown).
     \\
     \\Options:
-    \\  --ctx-size <n>            Requested context length in tokens (0 = auto)
-    \\  --memory-budget-gb <n>    Total memory budget in GiB (0.1..512.0, 1 decimal)
-    \\  --ssd-budget-gb <n>       Legacy weights-only SSD budget in GiB (1..512)
-    \\  --kv-quant <spec>         KV width: 16/off (BF16), 8, 6, or 4
-    \\  --mtp-head-kv-quant       Apply --kv-quant to the MTP head KV cache
-    \\  --vision / --no-vision    Enable or disable the vision tower
-    \\  --vision-bf16             Keep vision tower weights in BF16
-    \\  --mtp / --no-mtp          Enable or disable the speculative MTP/drafter head
-    \\  --prefill-chunk-max <n>   Upper prefill chunk rung (512|1024|2048|4096|8192|16384)
-    \\  --prefill-chunk-min <n>   Lower prefill chunk rung (512|1024|2048|4096|8192|16384)
-    \\  --max-concurrent <n>      Concurrent request slots to budget (1..64, default 1)
-    \\  --prefix-cache-disk <sz>  SSD prefix cache cap (<n>{KB,MB,GB} or 0/off)
-    \\  --prefix-cache-mem <sz>   RAM prefix cache budget (<n>{KB,MB,GB} or 0/off)
-    \\  --wired-margin-gib <n>    Safety margin under iogpu.wired_limit_mb (default: 0 = auto, 0..32 GiB)
-    \\  --qwen-gdn <16|32>        GDN recurrent state width
-    \\  --drop-expert <n>         Drop n lowest-usage routed experts per layer (mult of 8)
-    \\  --ds41-mlx-engine         Price DeepSeek-V4.1 on MLX instead of Sushi Cooler
-    \\  --qwen-mlx-engine         Price Qwen3.8 on MLX instead of Sushi Cooler
-    \\  --plan-envelope <path>    Read D97 arena envelope from an explicit .plan.bin file
-    \\  --json                    Emit machine-readable JSON instead of text
+    \\
+++ settings_schema.comptimeMemoryBillOptionsHelp(memory_bill_arch_options, "--drop-expert") ++
     \\  -h, --help                Show this help text
     \\
 ;
@@ -562,6 +552,18 @@ test "--help is byte for byte what it has always printed, every arch built" {
 
 test "--help is raw text: no doubled opening brace survives into it" {
     try std.testing.expect(std.mem.indexOf(u8, text, "{{") == null);
+}
+
+test "--help documents every CLI flag declared in settings_schema" {
+    if (std.meta.tags(registry.Tag).len != 6) return error.SkipZigTest;
+    inline for (settings_schema.model_keys) |k| {
+        if (k.cli_flag) |f| try std.testing.expect(std.mem.indexOf(u8, text, f) != null);
+        if (k.cli_neg_flag) |f| try std.testing.expect(std.mem.indexOf(u8, text, f) != null);
+    }
+    inline for (settings_schema.server_keys) |k| {
+        if (k.cli_flag) |f| try std.testing.expect(std.mem.indexOf(u8, text, f) != null);
+        if (k.cli_neg_flag) |f| try std.testing.expect(std.mem.indexOf(u8, text, f) != null);
+    }
 }
 
 test "the --think words follow each arch's effort offer" {
