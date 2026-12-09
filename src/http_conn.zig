@@ -170,8 +170,11 @@ pub const SocketWriter = struct {
     fn init(fd: std.posix.fd_t, io: std.Io, buffer: []u8) SocketWriter {
         const sock_ms = @max(@as(i64, 1), @min(send_limit_ms, Conn.SHUTDOWN_POLL_MS));
         const limit: std.posix.timeval = .{ .sec = @intCast(@divTrunc(sock_ms, 1000)), .usec = @intCast(@rem(sock_ms, 1000) * 1000) };
-        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&limit)) catch |e|
-            log.warn("[http] a connection's writes stay unbounded: SO_SNDTIMEO refused ({s})\n", .{@errorName(e)});
+        const rc = std.posix.system.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, @ptrCast(&limit), @sizeOf(std.posix.timeval));
+        const err = std.posix.errno(rc);
+        if (err != .SUCCESS and err != .INVAL and err != .CONNRESET) {
+            log.warn("[http] a connection's writes stay unbounded: SO_SNDTIMEO refused ({t})\n", .{err});
+        }
         return .{ .fd = fd, .io = io, .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
     }
 
@@ -1387,7 +1390,7 @@ fn refuseAtShutdown(allocator: std.mem.Allocator, stream: *Conn, head: []const u
 /// already arrived past it. The result holds the head followed by the decoded body.
 fn readChunkedRequest(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64, head: []const u8, leftover: []const u8, max_request_bytes: usize) !ReadOutcome {
     var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
+    defer out.deinit(allocator);
     try out.appendSlice(allocator, head);
     var decoder: ChunkDecoder = .{};
     var budget = ByteBudget.init(max_request_bytes -| head.len);
@@ -1403,19 +1406,16 @@ fn readChunkedRequest(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64
                 const msg = payloadTooLargeMessage(&msg_buf, null, max_request_bytes);
                 log.warn("[http] 413: {s}\n", .{msg});
                 try sendErrorResponse(allocator, stream, "413 Payload Too Large", "invalid_request_error", msg, 413);
-                out.deinit(allocator);
                 return .refused;
             },
             error.FramingOverAllowance => {
                 const msg = "The chunked body's framing that carries no data (chunk extensions, padding, the last chunk and trailers) is over its 8 KiB allowance";
                 log.warn("[http] 413: {s}\n", .{msg});
                 try sendErrorResponse(allocator, stream, "413 Payload Too Large", "invalid_request_error", msg, 413);
-                out.deinit(allocator);
                 return .refused;
             },
             error.BadChunk => {
                 try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid chunked request body", 400);
-                out.deinit(allocator);
                 return .refused;
             },
         };
@@ -1432,11 +1432,9 @@ fn readChunkedRequest(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64
         }
         const left = body_deadline -| nowMsMonotonic(stream.io);
         if (left <= 0) {
-            out.deinit(allocator);
             return .stalled;
         }
         const n = stream.read(&buf, left) catch |err| {
-            out.deinit(allocator);
             return switch (err) {
                 error.Shutdown => {
                     try refuseAtShutdown(allocator, stream, head);
@@ -1447,7 +1445,6 @@ fn readChunkedRequest(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64
             };
         };
         if (n == 0) {
-            out.deinit(allocator);
             return .cut_short;
         }
         pending = buf[0..n];
@@ -4173,5 +4170,56 @@ test "headerValueSafe: bit-exact scalar parity across lengths, lanes, tails, tab
                 buf[pos] = saved;
             }
         }
+    }
+}
+
+test "readChunkedRequest: read error mid-chunked body does not double-free out buffer" {
+    const t = std.testing;
+    const head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+    // Case 1: peer resets connection mid-chunked body (no buffered payload, SO_LINGER{1,0} sends RST -> ReadFailed).
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+        var conn: Conn = undefined;
+        conn.init(.{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, t.io);
+
+        const Linger = extern struct { l_onoff: c_int, l_linger: c_int };
+        const rst: Linger = .{ .l_onoff = 1, .l_linger = 0 };
+        _ = std.c.setsockopt(pair.client_fd, std.posix.SOL.SOCKET, std.posix.SO.LINGER, @ptrCast(&rst), @sizeOf(Linger));
+        _ = std.c.close(pair.client_fd);
+
+        try t.expectError(error.ReadFailed, readChunkedRequest(t.allocator, &conn, 2_000, head, "10\r\nabc", 64 * 1024));
+    }
+
+    // Case 2: shutdown fires mid-chunked body while client is gone (refuseAtShutdown fails -> WriteFailed).
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+        var conn: Conn = undefined;
+        conn.init(.{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, t.io);
+
+        const Linger = extern struct { l_onoff: c_int, l_linger: c_int };
+        const rst: Linger = .{ .l_onoff = 1, .l_linger = 0 };
+        _ = std.c.setsockopt(pair.client_fd, std.posix.SOL.SOCKET, std.posix.SO.LINGER, @ptrCast(&rst), @sizeOf(Linger));
+        _ = std.c.close(pair.client_fd);
+
+        const prev_shutdown = server_state.shutdown_requested.swap(true, .acq_rel);
+        defer server_state.shutdown_requested.store(prev_shutdown, .release);
+
+        try t.expectError(error.WriteFailed, readChunkedRequest(t.allocator, &conn, 2_000, head, "10\r\nabc", 64 * 1024));
+    }
+
+    // Case 3 (F2b): Conn.init on a socket whose peer already sent RST must not panic in setsockopt(SO_SNDTIMEO).
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+        const Linger = extern struct { l_onoff: c_int, l_linger: c_int };
+        const rst: Linger = .{ .l_onoff = 1, .l_linger = 0 };
+        _ = std.c.setsockopt(pair.client_fd, std.posix.SOL.SOCKET, std.posix.SO.LINGER, @ptrCast(&rst), @sizeOf(Linger));
+        _ = std.c.close(pair.client_fd);
+
+        var conn: Conn = undefined;
+        conn.init(.{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, t.io);
     }
 }

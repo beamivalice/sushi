@@ -798,6 +798,42 @@ fn peerClass(handle: std.posix.socket_t) ?HostClass {
 
 const Hop = union(enum) { done: WebResult, redirect: []u8 };
 
+fn readHopBody(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    status: u16,
+    raw_content_type: ?[]const u8,
+    reader: *std.Io.Reader,
+    err_source: anytype,
+    max_bytes: usize,
+) !Hop {
+    var committed = false;
+    const content_type = try allocator.dupe(u8, raw_content_type orelse "");
+    defer if (!committed) allocator.free(content_type);
+    var body = std.ArrayList(u8).empty;
+    defer if (!committed) body.deinit(allocator);
+    var truncated = false;
+    reader.appendRemaining(allocator, &body, .limited(max_bytes)) catch |err| switch (err) {
+        error.StreamTooLong => truncated = true,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ReadFailed => {
+            const why = if (err_source.bodyErr()) |e| @errorName(e) else "read failed";
+            return .{ .done = try failText(allocator, "error: reading {s} failed ({s})", .{ url, why }) };
+        },
+    };
+    const final_url = try allocator.dupe(u8, url);
+    errdefer allocator.free(final_url);
+    const owned_body = try body.toOwnedSlice(allocator);
+    committed = true;
+    return .{ .done = .{ .page = .{
+        .status = status,
+        .content_type = content_type,
+        .body = owned_body,
+        .url = final_url,
+        .truncated = truncated,
+    } } };
+}
+
 fn webHop(client: *std.http.Client, allocator: std.mem.Allocator, url: []const u8, max_bytes: usize, hops_left: usize) !Hop {
     if (try urlRefusal(allocator, client.io, url)) |msg| return .{ .done = .{ .fail = msg } };
     const uri = std.Uri.parse(url) catch unreachable;
@@ -826,43 +862,17 @@ fn webHop(client: *std.http.Client, allocator: std.mem.Allocator, url: []const u
             return .{ .done = try failText(allocator, "refused: {s} redirected to a non-http location", .{url}) };
         return .{ .redirect = next };
     }
-    const content_type = try allocator.dupe(u8, response.head.content_type orelse "");
-    errdefer allocator.free(content_type);
     const decompress_buffer: []u8 = switch (response.head.content_encoding) {
         .identity => &.{},
         .zstd => try allocator.alloc(u8, std.compress.zstd.default_window_len),
         .deflate, .gzip => try allocator.alloc(u8, std.compress.flate.max_window_len),
-        .compress => {
-            allocator.free(content_type);
-            return .{ .done = try failText(allocator, "error: {s} uses an unsupported compression", .{url}) };
-        },
+        .compress => return .{ .done = try failText(allocator, "error: {s} uses an unsupported compression", .{url}) },
     };
     defer allocator.free(decompress_buffer);
     var transfer_buffer: [64]u8 = undefined;
     var decompress: std.http.Decompress = undefined;
     const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
-    var body = std.ArrayList(u8).empty;
-    errdefer body.deinit(allocator);
-    var truncated = false;
-    reader.appendRemaining(allocator, &body, .limited(max_bytes)) catch |err| switch (err) {
-        error.StreamTooLong => truncated = true,
-        error.OutOfMemory => return error.OutOfMemory,
-        error.ReadFailed => {
-            body.deinit(allocator);
-            allocator.free(content_type);
-            const why = if (response.bodyErr()) |e| @errorName(e) else "read failed";
-            return .{ .done = try failText(allocator, "error: reading {s} failed ({s})", .{ url, why }) };
-        },
-    };
-    const final_url = try allocator.dupe(u8, url);
-    errdefer allocator.free(final_url);
-    return .{ .done = .{ .page = .{
-        .status = @backingInt(status),
-        .content_type = content_type,
-        .body = try body.toOwnedSlice(allocator),
-        .url = final_url,
-        .truncated = truncated,
-    } } };
+    return readHopBody(allocator, url, @backingInt(status), response.head.content_type, reader, &response, max_bytes);
 }
 
 /// GET with every redirect hop re-checked. Errors are OOM or cancelation only.
@@ -3280,4 +3290,46 @@ test "repl tools: TextSink.text 16-byte ordinary run matches the per-byte walk" 
             for ([_]bool{ false, true }) |pre| for ([_]usize{ 0, 1, 16, 17, 1000 }) |max| try check(allocator, text, pre, max);
         }
     }
+}
+
+test "readHopBody: OOM after partial read + ReadFailed unwinds cleanly without double-free or leak" {
+    const FailingReader = struct {
+        interface: std.Io.Reader,
+        fed: bool = false,
+
+        fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("interface", r);
+            if (!self.fed) {
+                self.fed = true;
+                const chunk = "partial-response-body";
+                const n = limit.minInt(chunk.len);
+                try w.writeAll(chunk[0..n]);
+                return n;
+            }
+            return error.ReadFailed;
+        }
+    };
+
+    const ErrSrc = struct {
+        fn bodyErr(_: @This()) ?anyerror {
+            return error.ConnectionResetByPeer;
+        }
+    };
+
+    var fail_idx: usize = 0;
+    var saw_done = false;
+    while (fail_idx < 16) : (fail_idx += 1) {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_idx });
+        var fr: FailingReader = .{ .interface = .{ .vtable = &.{ .stream = FailingReader.stream }, .buffer = &.{}, .seek = 0, .end = 0 } };
+        const res = readHopBody(fa.allocator(), "https://example.com/page", 200, "text/html", &fr.interface, ErrSrc{}, 4096);
+        if (res) |hop| {
+            defer hop.done.deinit(fa.allocator());
+            try testing.expect(std.mem.indexOf(u8, hop.done.fail, "ConnectionResetByPeer") != null);
+            saw_done = true;
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try testing.expect(saw_done and fail_idx >= 2);
 }

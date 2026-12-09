@@ -41,14 +41,30 @@ pub const Responder = struct {
     /// When non-null (HTTP MCP mode), writes the JSON-RPC response line into this buffer;
     /// when null (stdio MCP mode), writes an NDJSON line to `ctx.stdout_file` under `ctx.stdout_mu`.
     out_buf: ?*std.ArrayList(u8) = null,
+    /// Optional tracker set to `true` once a response line is actually emitted.
+    replied: ?*bool = null,
 
     pub fn emit(self: Responder, line: []const u8) void {
         if (self.out_buf) |buf| {
             buf.clearRetainingCapacity();
-            buf.appendSlice(self.ctx.allocator, line) catch {};
+            buf.appendSlice(self.ctx.allocator, line) catch return;
+            if (self.replied) |r| r.* = true;
         } else {
             self.ctx.writeLine(line);
+            if (self.replied) |r| r.* = true;
         }
+    }
+
+    /// Zero-allocation fallback error line for stdio mode when heap formatting fails under OOM,
+    /// so a JSON-RPC client waiting on `id_json` never hangs indefinitely.
+    pub fn sendFallbackInternalError(self: Responder) void {
+        var stack: [512]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&stack);
+        const msg = http.formatJsonRpcError(fba.allocator(), self.id_json, -32603, "Internal server error") catch blk: {
+            fba.reset();
+            break :blk http.formatJsonRpcError(fba.allocator(), "null", -32603, "Internal server error") catch return;
+        };
+        self.emit(msg);
     }
 
     pub fn sendResult(self: Responder, result_json: []const u8) void {
@@ -1829,18 +1845,22 @@ pub fn dispatchJsonRpcLineSync(
     if (trimmed.len == 0) {
         const resp: Responder = .{ .ctx = ctx, .id_json = "null", .out_buf = &out_buf };
         resp.sendError(-32600, "Invalid Request");
+        if (out_buf.items.len == 0) return error.OutOfMemory;
         return try out_buf.toOwnedSlice(a);
     }
 
-    var parsed = std.json.parseFromSlice(std.json.Value, a, trimmed, .{}) catch {
+    var parsed = std.json.parseFromSlice(std.json.Value, a, trimmed, .{}) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         const resp: Responder = .{ .ctx = ctx, .id_json = "null", .out_buf = &out_buf };
         resp.sendError(-32700, "Parse error");
+        if (out_buf.items.len == 0) return error.OutOfMemory;
         return try out_buf.toOwnedSlice(a);
     };
     defer parsed.deinit();
     if (parsed.value != .object) {
         const resp: Responder = .{ .ctx = ctx, .id_json = "null", .out_buf = &out_buf };
         resp.sendError(-32600, "Invalid Request");
+        if (out_buf.items.len == 0) return error.OutOfMemory;
         return try out_buf.toOwnedSlice(a);
     }
     const root = parsed.value.object;
@@ -1850,6 +1870,7 @@ pub fn dispatchJsonRpcLineSync(
         defer a.free(err_id);
         const resp: Responder = .{ .ctx = ctx, .id_json = err_id, .out_buf = &out_buf };
         resp.sendError(-32600, "Invalid Request");
+        if (out_buf.items.len == 0) return error.OutOfMemory;
         return try out_buf.toOwnedSlice(a);
     };
     if (method_val != .string) {
@@ -1857,6 +1878,7 @@ pub fn dispatchJsonRpcLineSync(
         defer a.free(err_id);
         const resp: Responder = .{ .ctx = ctx, .id_json = err_id, .out_buf = &out_buf };
         resp.sendError(-32600, "Invalid Request");
+        if (out_buf.items.len == 0) return error.OutOfMemory;
         return try out_buf.toOwnedSlice(a);
     }
     const method = method_val.string;
@@ -1905,8 +1927,9 @@ pub fn dispatchJsonRpcLineSync(
     }
 
     if (out_buf.items.len == 0) {
-        out_buf.deinit(a);
-        return null;
+        // Non-notification request (`id_val != null`) produced no output (e.g. OOM in tool handler or responder):
+        // return OutOfMemory instead of `null` so HTTP MCP never misclassifies it as 202 Accepted.
+        return error.OutOfMemory;
     }
     return try out_buf.toOwnedSlice(a);
 }
@@ -1931,9 +1954,12 @@ const WorkerJob = struct {
             a.destroy(job);
             ctx.workerLeave();
         }
-        const resp: Responder = .{ .ctx = ctx, .id_json = job.id_json };
+        var replied = false;
+        const resp: Responder = .{ .ctx = ctx, .id_json = job.id_json, .replied = &replied };
+        defer if (!replied) resp.sendFallbackInternalError();
 
-        var parsed = std.json.parseFromSlice(std.json.Value, a, job.raw_line, .{}) catch {
+        var parsed = std.json.parseFromSlice(std.json.Value, a, job.raw_line, .{}) catch |err| {
+            if (err == error.OutOfMemory) return;
             resp.sendError(-32700, "Invalid JSON");
             return;
         };
@@ -3905,5 +3931,66 @@ test "mcp_stdio: agent_set_max_turns validates bounds, mutual exclusion, worker_
         defer a.free(after_exit);
         try expectContains(after_exit, "\"isError\":true", "agent_set_max_turns:exited_err");
         try expectContains(after_exit, "WorkerNotRunning", "agent_set_max_turns:exited_tag");
+    }
+}
+
+test "mcp_stdio: dispatchJsonRpcLineSync never drops a JSON-RPC request id into null on OOM" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const req = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"board_read\",\"arguments\":{}}}";
+    var saw_ok = false;
+    var fail_idx: usize = 0;
+    while (fail_idx < 64) : (fail_idx += 1) {
+        var ctx = try ServerCtx.init(a, io, "http://127.0.0.1:1", "/tmp", null, &builtin_tools, false, null);
+        defer ctx.deinit();
+
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        ctx.allocator = fa.allocator();
+        defer ctx.allocator = a;
+
+        var cs: mcp_http.CancelSlot = .{};
+        if (dispatchJsonRpcLineSync(&ctx, req, &cs)) |resp_opt| {
+            // A request with an id MUST NOT return null (notification / 202 Accepted) on OOM!
+            const resp = resp_opt orelse return error.TestUnexpectedResult;
+            defer fa.allocator().free(resp);
+            try expectContains(resp, "\"id\":42", "oom_id_preserved");
+            saw_ok = true;
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try std.testing.expect(saw_ok and fail_idx >= 2);
+
+    // Stdio mode fallback: when a Responder never emits (e.g. OOM inside a tool handler),
+    // sendFallbackInternalError writes a valid JSON-RPC -32603 line with zero heap allocations.
+    {
+        var pfd: [2]posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&pfd));
+        const rfd = pfd[0];
+        const wfd = pfd[1];
+        defer _ = std.c.close(rfd);
+        const wfile: std.Io.File = .{ .handle = wfd, .flags = .{ .nonblocking = false } };
+
+        var ctx = try ServerCtx.init(a, io, "http://127.0.0.1:1", "/tmp", null, &builtin_tools, false, wfile);
+        defer ctx.deinit();
+
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        ctx.allocator = fa.allocator();
+        defer ctx.allocator = a;
+
+        var replied = false;
+        const resp: Responder = .{ .ctx = &ctx, .id_json = "99", .replied = &replied };
+        resp.sendToolText("cannot allocate under OOM", false);
+        try std.testing.expect(!replied);
+        resp.sendFallbackInternalError();
+        try std.testing.expect(replied);
+        _ = std.c.close(wfd);
+
+        const line = (try readLineFromFd(a, rfd)) orelse return error.TestUnexpectedResult;
+        defer a.free(line);
+        try expectContains(line, "\"id\":99", "fallback_id");
+        try expectContains(line, "\"code\":-32603", "fallback_code");
     }
 }
