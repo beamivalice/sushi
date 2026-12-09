@@ -96,6 +96,7 @@
   // Switching views and tab visibility ask for an immediate poll; the 2 s minimum still holds across them.
   function pollSoon() {
     clearTimeout(timer);
+    if (inflight) { repoll = true; return; }
     const wait = Math.max(0, MIN_GAP - (Date.now() - lastPollAt));
     if (wait) timer = setTimeout(tick, wait); else tick();
   }
@@ -1245,7 +1246,8 @@
     } catch { /* the metrics poll already reports connection problems */ }
     finally {
       polling = false;
-      if (gen !== propsGen) pollServer();
+      // A generation bump mid-poll retries at once: the poll that just ran must not hold the retry back.
+      if (gen !== propsGen) { lastServerAt = 0; pollServer(); }
     }
   }
   // The strip reads the shared model list; a change in what is loaded refreshes the per-model figures at once, past the
