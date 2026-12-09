@@ -20,12 +20,14 @@ const worker_log = @import("worker_log.zig");
 pub const MAX_WORKERS: usize = 64;
 pub const MAX_WAIT_MS: u64 = 30_000;
 pub const MAX_RECENT_EVENTS: usize = native_worker.MAX_RECENT_EVENTS;
+pub const MAX_TURNS_TOPUP_LIMIT: u64 = native_worker.MAX_TURNS_TOPUP_LIMIT;
 
 pub const WorkerState = native_worker.WorkerState;
 pub const DeliveryMode = native_worker.DeliveryMode;
 pub const BoardHooks = native_worker.BoardHooks;
 pub const UnreadInfo = native_worker.UnreadInfo;
 pub const SamplingParams = native_worker.SamplingParams;
+pub const TurnBudgetUpdate = native_worker.TurnBudgetUpdate;
 
 /// Validates a human-friendly worker name: `1..=32` lowercase ASCII bytes (`[a-z0-9][a-z0-9_-]*`)
 /// and never the reserved broadcast name `"all"`. Reuses `board.isValidSender` directly.
@@ -603,6 +605,32 @@ pub const WorkerPool = struct {
         );
     }
 
+    /// Live non-interrupting turn-budget adjustment (`delta` or explicit `max_turns` in `1..=512`,
+    /// with optional `resume_if_idle`) looked up by worker `id` OR `name`.
+    pub fn updateTurnBudget(self: *WorkerPool, worker_id: []const u8, opts: TurnBudgetUpdate) ![]u8 {
+        try native_worker.validateTurnBudgetUpdate(opts);
+        if (worker_id.len == 0) return error.WorkerNotFound;
+        const w = self.findWorker(worker_id) orelse return error.WorkerNotFound;
+        defer w.release();
+        const nw = w.native orelse return error.WorkerNotRunning;
+
+        const res = try nw.updateTurnBudget(opts);
+        return std.fmt.allocPrint(
+            self.allocator,
+            "{{\"worker_id\":{f},\"name\":{f},\"state\":{f},\"burst_turns\":{d},\"turn_budget\":{d},\"max_turns\":{d},\"turns\":{d},\"resumed\":{s}}}",
+            .{
+                json_text.Str{ .s = w.id },
+                json_text.Str{ .s = w.name },
+                json_text.Str{ .s = res.state.name() },
+                res.burst_turns,
+                res.turn_budget,
+                res.max_turns,
+                res.turns,
+                if (res.resumed) "true" else "false",
+            },
+        );
+    }
+
     /// Formats list status (`worker_id_opt == null` or empty) or single-worker status.
     /// When `wait_ms > 0` on a single worker, sleeps at 0% CPU on `w.tel.cv` with `CancelSlot.bindWake`.
     pub fn status(
@@ -699,10 +727,13 @@ pub const WorkerPool = struct {
         }
         try out.print(
             a,
-            ",\"state\":{f},\"turns\":{d},\"tool_calls\":{d},\"thinking_chars\":{d},\"streaming_chars\":{d},\"last_event_ms\":{d},\"queued_steers\":{d},\"queued_follow_ups\":{d}",
+            ",\"state\":{f},\"turns\":{d},\"burst_turns\":{d},\"turn_budget\":{d},\"max_turns\":{d},\"tool_calls\":{d},\"thinking_chars\":{d},\"streaming_chars\":{d},\"last_event_ms\":{d},\"queued_steers\":{d},\"queued_follow_ups\":{d}",
             .{
                 json_text.Str{ .s = w.tel.state.name() },
                 w.tel.turns,
+                w.tel.burst_turns,
+                w.tel.turn_budget,
+                w.tel.max_turns,
                 w.tel.tool_calls,
                 w.tel.thinking_chars,
                 w.tel.stream_text_buf.items.len,
@@ -1465,4 +1496,108 @@ test "worker_pool: auto delivery steers running workers without duplicates and s
     // `.none` never delivers anything.
     const none_res = pool.deliverBoardNotificationWithMode("coordinator", 7, 0, "BOARD_PING", &.{"alpha"}, false, .none);
     try testing.expectEqual(@as(usize, 0), none_res.steered + none_res.woken + none_res.queued);
+}
+
+test "worker_pool: burst_turns/turn_budget/max_turns telemetry and live non-interrupting updateTurnBudget" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    var srv: MockSushiServer = .{
+        .lfd = -1,
+        .port = 0,
+        .pause_on_marker = "PAUSE_BUDGET",
+    };
+    try srv.start();
+    defer srv.shutdown();
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.port});
+    defer a.free(url);
+
+    var pool = WorkerPool.init(a, io, url, root_real, null);
+    defer pool.deinit();
+
+    const sp = try pool.spawn(.{ .prompt = "PAUSE_BUDGET", .model = "m", .name = "runner", .max_turns = 8 }, null);
+    defer a.free(sp);
+
+    for (0..200) |_| {
+        if (srv.paused.load(.acquire)) break;
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expect(srv.paused.load(.acquire));
+
+    // Bounds & unknown-worker validation.
+    try testing.expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{}));
+    try testing.expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{ .delta = 0 }));
+    try testing.expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{ .delta = 513 }));
+    try testing.expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{ .max_turns = 513 }));
+    try testing.expectError(error.WorkerNotFound, pool.updateTurnBudget("ghost", .{ .delta = 32 }));
+
+    // Live non-interrupting top-up while running: zero follow-up injected, budget raised 8 -> 40.
+    const up1 = try pool.updateTurnBudget("runner", .{ .delta = 32, .resume_if_idle = true });
+    defer a.free(up1);
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, a, up1, .{});
+        defer p.deinit();
+        const obj = p.value.object;
+        try testing.expectEqualStrings("runner", obj.get("name").?.string);
+        try testing.expectEqualStrings("running", obj.get("state").?.string);
+        try testing.expectEqual(@as(i64, 1), obj.get("burst_turns").?.integer);
+        try testing.expectEqual(@as(i64, 40), obj.get("turn_budget").?.integer);
+        try testing.expectEqual(@as(i64, 40), obj.get("max_turns").?.integer);
+        try testing.expect(!obj.get("resumed").?.bool);
+    }
+
+    // Both single status and list status serialize `burst_turns`, `turn_budget`, `max_turns`.
+    const list_j = try pool.status(null, 0, 10, null);
+    defer a.free(list_j);
+    {
+        var lp = try std.json.parseFromSlice(std.json.Value, a, list_j, .{});
+        defer lp.deinit();
+        const w0 = lp.value.object.get("workers").?.array.items[0].object;
+        try testing.expectEqual(@as(i64, 1), w0.get("burst_turns").?.integer);
+        try testing.expectEqual(@as(i64, 40), w0.get("turn_budget").?.integer);
+        try testing.expectEqual(@as(i64, 40), w0.get("max_turns").?.integer);
+        try testing.expectEqual(@as(i64, 0), w0.get("queued_follow_ups").?.integer);
+    }
+
+    // Let turn 1 finish cleanly to `.idle`, then top-up with `resume_if_idle = true`.
+    srv.release_pause.store(true, .release);
+    const st_idle = try pool.status("runner", 3000, 10, null);
+    defer a.free(st_idle);
+    try testing.expect(std.mem.indexOf(u8, st_idle, "\"state\":\"idle\"") != null);
+
+    const up2 = try pool.updateTurnBudget("runner", .{ .delta = 64, .resume_if_idle = true });
+    defer a.free(up2);
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, a, up2, .{});
+        defer p.deinit();
+        const obj = p.value.object;
+        try testing.expectEqualStrings("running", obj.get("state").?.string);
+        try testing.expectEqual(@as(i64, 104), obj.get("turn_budget").?.integer);
+        try testing.expectEqual(@as(i64, 104), obj.get("max_turns").?.integer);
+        try testing.expect(obj.get("resumed").?.bool);
+    }
+
+    const st_after = try pool.status("runner", 3000, 10, null);
+    defer a.free(st_after);
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, a, st_after, .{});
+        defer p.deinit();
+        const obj = p.value.object;
+        try testing.expectEqualStrings("idle", obj.get("state").?.string);
+        try testing.expectEqual(@as(i64, 2), obj.get("turns").?.integer);
+        try testing.expectEqual(@as(i64, 1), obj.get("burst_turns").?.integer);
+        try testing.expectEqual(@as(i64, 104), obj.get("turn_budget").?.integer);
+        try testing.expectEqual(@as(i64, 104), obj.get("max_turns").?.integer);
+    }
+
+    // Terminated worker returns `error.WorkerNotRunning`.
+    const ab = try pool.abort("runner", true);
+    defer a.free(ab);
+    try testing.expectError(error.WorkerNotRunning, pool.updateTurnBudget("runner", .{ .max_turns = 200 }));
 }

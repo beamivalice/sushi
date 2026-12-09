@@ -17,6 +17,7 @@ const mcp_board = @import("board.zig");
 const mcp_http = @import("http_client.zig");
 const mcp_stdio = @import("stdio.zig");
 const worker_log = @import("worker_log.zig");
+const worker_pool = @import("worker_pool.zig");
 
 /// Default suggested port when the user enables the HTTP MCP server (distinct from `sushi serve`'s 12345).
 pub const DEFAULT_ENABLED_PORT: u16 = 12346;
@@ -414,6 +415,92 @@ pub const HttpMcpServer = struct {
         return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
     }
 
+    pub fn handleBoardWorkerMaxTurns(self: *HttpMcpServer, allocator: std.mem.Allocator, body: []const u8) BoardHttpResponse {
+        if (!self.ctx.allow_files) {
+            return boardError(allocator, 403, "403 Forbidden", "permission_error", "worker control requires --mcp-root");
+        }
+        if (body.len > MAX_BOARD_POST_BYTES) {
+            return boardError(allocator, 413, "413 Payload Too Large", "invalid_request_error", "payload too large");
+        }
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid JSON body");
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "body must be a JSON object");
+        }
+        const obj = parsed.value.object;
+        const worker_v = obj.get("worker") orelse obj.get("worker_id") orelse {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing string field 'worker'");
+        };
+        if (worker_v != .string or worker_v.string.len == 0) {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'worker' must be a non-empty string");
+        }
+
+        var delta: ?u64 = null;
+        if (obj.get("delta")) |dv| {
+            switch (dv) {
+                .null => {},
+                .integer => |n| {
+                    const u = std.math.cast(u64, n) orelse {
+                        return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'delta' must be an integer in 1..512");
+                    };
+                    if (u < 1 or u > worker_pool.MAX_TURNS_TOPUP_LIMIT) {
+                        return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'delta' must be an integer in 1..512");
+                    }
+                    delta = u;
+                },
+                else => return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'delta' must be an integer in 1..512"),
+            }
+        }
+
+        var max_turns: ?u64 = null;
+        if (obj.get("max_turns")) |mv| {
+            switch (mv) {
+                .null => {},
+                .integer => |n| {
+                    const u = std.math.cast(u64, n) orelse {
+                        return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'max_turns' must be an integer in 1..512");
+                    };
+                    if (u < 1 or u > worker_pool.MAX_TURNS_TOPUP_LIMIT) {
+                        return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'max_turns' must be an integer in 1..512");
+                    }
+                    max_turns = u;
+                },
+                else => return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'max_turns' must be an integer in 1..512"),
+            }
+        }
+
+        if ((delta != null) == (max_turns != null)) {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "specify exactly one of 'delta' or 'max_turns' (1..512)");
+        }
+
+        var resume_if_idle = false;
+        if (obj.get("resume")) |rv| {
+            switch (rv) {
+                .null => {},
+                .bool => |b| resume_if_idle = b,
+                else => return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'resume' must be a boolean"),
+            }
+        }
+
+        const raw = self.ctx.pool.updateTurnBudget(worker_v.string, .{
+            .delta = delta,
+            .max_turns = max_turns,
+            .resume_if_idle = resume_if_idle,
+        }) catch |err| return switch (err) {
+            error.InvalidTurnBudget => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid turn budget (must be 1..512)"),
+            error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
+            error.WorkerNotRunning => boardError(allocator, 409, "409 Conflict", "conflict_error", "worker has exited"),
+            else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "worker max_turns update failed"),
+        };
+        defer self.allocator.free(raw);
+        const dup = allocator.dupe(u8, raw) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
+    }
+
     pub fn handleBoardWorkerLog(
         self: *HttpMcpServer,
         allocator: std.mem.Allocator,
@@ -777,7 +864,7 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
         }
     }
 
-    // 3. Route dispatch: `POST /mcp` + loopback-guarded `/board/{messages,wait,post,clear,workers,workers/abort,workers/<id>/log}`.
+    // 3. Route dispatch: `POST /mcp` + loopback-guarded `/board/{messages,wait,post,clear,workers,workers/abort,workers/max-turns,workers/<id>/log}`.
     const is_mcp = std.mem.eql(u8, path, "/mcp");
     const is_board_messages = std.mem.eql(u8, path, "/board/messages");
     const is_board_wait = std.mem.eql(u8, path, "/board/wait");
@@ -785,9 +872,10 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
     const is_board_clear = std.mem.eql(u8, path, "/board/clear");
     const is_board_workers = std.mem.eql(u8, path, "/board/workers");
     const is_board_workers_abort = std.mem.eql(u8, path, "/board/workers/abort");
+    const is_board_workers_max_turns = std.mem.eql(u8, path, "/board/workers/max-turns");
     const board_worker_log_id = extractWorkerLogId(path, "/board/workers/");
 
-    if (!is_mcp and !is_board_messages and !is_board_wait and !is_board_post and !is_board_clear and !is_board_workers and !is_board_workers_abort and board_worker_log_id == null) {
+    if (!is_mcp and !is_board_messages and !is_board_wait and !is_board_post and !is_board_clear and !is_board_workers and !is_board_workers_abort and !is_board_workers_max_turns and board_worker_log_id == null) {
         sendSimpleResponse(fd, "404 Not Found", "text/plain", "Not Found (use POST /mcp or /board/*)");
         return;
     }
@@ -831,9 +919,10 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
         sendSimpleResponse(fd, "411 Length Required", "text/plain", "Content-Length required");
         return;
     }
-    const max_len: usize = if (is_board_post or is_board_workers_abort) MAX_BOARD_POST_BYTES else MAX_BODY_BYTES;
+    const is_board_small_post = is_board_post or is_board_workers_abort or is_board_workers_max_turns;
+    const max_len: usize = if (is_board_small_post) MAX_BOARD_POST_BYTES else MAX_BODY_BYTES;
     if (content_length > max_len) {
-        if (is_board_post or is_board_workers_abort) {
+        if (is_board_small_post) {
             const resp = HttpMcpServer.boardError(a, 413, "413 Payload Too Large", "invalid_request_error", "payload exceeds 64 KiB limit");
             defer resp.deinit(a);
             sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
@@ -867,6 +956,12 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
     }
     if (is_board_workers_abort) {
         const resp = self.handleBoardWorkerAbort(a, body);
+        defer resp.deinit(a);
+        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
+        return;
+    }
+    if (is_board_workers_max_turns) {
+        const resp = self.handleBoardWorkerMaxTurns(a, body);
         defer resp.deinit(a);
         sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
         return;
@@ -1975,5 +2070,133 @@ test "mcp_http_server: GET /board/workers/<id>/log auth, 400/404/405 validation,
         try std.testing.expectEqualStrings("tool_start", entries[0].object.get("kind").?.string);
         try std.testing.expectEqualStrings("sample.txt", entries[0].object.get("summary").?.string);
         try std.testing.expectEqualStrings("tool_end", entries[1].object.get("kind").?.string);
+    }
+}
+
+test "mcp_http_server: POST /board/workers/max-turns enforces auth/origin/root/method/bounds and updates live budget" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Without `--mcp-root`, POST /board/workers/max-turns returns 403 Forbidden.
+    {
+        const srv_no_root = try HttpMcpServer.start(a, io, .{
+            .listen_port = 0,
+            .sushi_url = "http://127.0.0.1:1",
+            .api_key = "mt-key",
+        });
+        defer srv_no_root.stopAndDeinit();
+        const p0 = srv_no_root.port();
+
+        const b0 = "{\"worker\":\"w1\",\"delta\":32}";
+        const r0 = try std.fmt.allocPrint(a, "POST /board/workers/max-turns HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer mt-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p0, b0.len, b0 });
+        defer a.free(r0);
+        const resp0 = try sendRawHttp(a, p0, r0);
+        defer a.free(resp0);
+        try std.testing.expect(std.mem.startsWith(u8, resp0, "HTTP/1.1 403 "));
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    var mock_sse: TestMockSushiSse = .{};
+    try mock_sse.start();
+    defer mock_sse.shutdown();
+    const sushi_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock_sse.port});
+    defer a.free(sushi_url);
+
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = sushi_url,
+        .api_key = "mt-key",
+        .mcp_root = root_real,
+    });
+    defer srv.stopAndDeinit();
+    const p = srv.port();
+
+    // 2. Security, method, validation & 404 checks.
+    {
+        const body = "{\"worker\":\"ghost\",\"delta\":32}";
+        const r401 = try std.fmt.allocPrint(a, "POST /board/workers/max-turns HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, body.len, body });
+        defer a.free(r401);
+        const resp401 = try sendRawHttp(a, p, r401);
+        defer a.free(resp401);
+        try std.testing.expect(std.mem.startsWith(u8, resp401, "HTTP/1.1 401 "));
+
+        const r403 = try std.fmt.allocPrint(a, "POST /board/workers/max-turns HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer mt-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, body.len, body });
+        defer a.free(r403);
+        const resp403 = try sendRawHttp(a, p, r403);
+        defer a.free(resp403);
+        try std.testing.expect(std.mem.startsWith(u8, resp403, "HTTP/1.1 403 "));
+
+        const r405 = try std.fmt.allocPrint(a, "GET /board/workers/max-turns HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer mt-key\r\n\r\n", .{p});
+        defer a.free(r405);
+        const resp405 = try sendRawHttp(a, p, r405);
+        defer a.free(resp405);
+        try std.testing.expect(std.mem.startsWith(u8, resp405, "HTTP/1.1 405 "));
+
+        for ([_][]const u8{
+            "not-json",
+            "{\"worker\":\"ghost\"}",
+            "{\"worker\":\"ghost\",\"delta\":0}",
+            "{\"worker\":\"ghost\",\"delta\":513}",
+            "{\"worker\":\"ghost\",\"max_turns\":0}",
+            "{\"worker\":\"ghost\",\"max_turns\":513}",
+            "{\"worker\":\"ghost\",\"delta\":16,\"max_turns\":64}",
+            "{\"worker\":\"ghost\",\"delta\":16,\"resume\":\"yes\"}",
+        }) |bad| {
+            const r400 = try std.fmt.allocPrint(a, "POST /board/workers/max-turns HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer mt-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, bad.len, bad });
+            defer a.free(r400);
+            const resp400 = try sendRawHttp(a, p, r400);
+            defer a.free(resp400);
+            try std.testing.expect(std.mem.startsWith(u8, resp400, "HTTP/1.1 400 "));
+        }
+
+        const r404 = try std.fmt.allocPrint(a, "POST /board/workers/max-turns HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer mt-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, body.len, body });
+        defer a.free(r404);
+        const resp404 = try sendRawHttp(a, p, r404);
+        defer a.free(resp404);
+        try std.testing.expect(std.mem.startsWith(u8, resp404, "HTTP/1.1 404 "));
+    }
+
+    // 3. Spawn worker, top-up live while running, then terminate and verify 409 Conflict.
+    {
+        const sp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"topper\",\"prompt\":\"STALL_FOREVER\",\"model\":\"mock\",\"max_turns\":16}}}";
+        const r_sp = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer mt-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, sp.len, sp });
+        defer a.free(r_sp);
+        const resp_sp = try sendRawHttp(a, p, r_sp);
+        defer a.free(resp_sp);
+        try std.testing.expect(std.mem.startsWith(u8, resp_sp, "HTTP/1.1 200 "));
+
+        for (0..200) |_| {
+            if (mock_sse.paused.load(.acquire)) break;
+            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+        }
+        try std.testing.expect(mock_sse.paused.load(.acquire));
+
+        const up_b = "{\"worker\":\"topper\",\"delta\":32}";
+        const r_up = try std.fmt.allocPrint(a, "POST /board/workers/max-turns HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer mt-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, up_b.len, up_b });
+        defer a.free(r_up);
+        const resp_up = try sendRawHttp(a, p, r_up);
+        defer a.free(resp_up);
+        try std.testing.expect(std.mem.startsWith(u8, resp_up, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp_up, "\"turn_budget\":48") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp_up, "\"max_turns\":48") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp_up, "\"resumed\":false") != null);
+
+        // Terminate, then verify 409 Conflict on exited worker.
+        const term_b = "{\"worker_id\":\"topper\",\"terminate\":true}";
+        const r_term = try std.fmt.allocPrint(a, "POST /board/workers/abort HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer mt-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, term_b.len, term_b });
+        defer a.free(r_term);
+        const resp_term = try sendRawHttp(a, p, r_term);
+        defer a.free(resp_term);
+        try std.testing.expect(std.mem.startsWith(u8, resp_term, "HTTP/1.1 200 "));
+
+        const r_409 = try std.fmt.allocPrint(a, "POST /board/workers/max-turns HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer mt-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, up_b.len, up_b });
+        defer a.free(r_409);
+        const resp_409 = try sendRawHttp(a, p, r_409);
+        defer a.free(resp_409);
+        try std.testing.expect(std.mem.startsWith(u8, resp_409, "HTTP/1.1 409 "));
     }
 }

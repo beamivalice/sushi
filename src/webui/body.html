@@ -437,10 +437,23 @@
       </div>
     </section>
     <div id="boardContent" class="board-layout">
-      <section class="card" id="boardWorkersCard">
-        <div class="card-h">
-          <span>Workers</span>
-          <span class="sub muted num" id="boardWorkerCount" aria-live="polite">0 workers</span>
+      <section class="card" id="boardWorkersCard" data-workers-view="compact">
+        <div class="card-h board-workers-head">
+          <div class="board-workers-head-left">
+            <span class="board-workers-title">Workers</span>
+            <span class="sub muted num" id="boardWorkerCount" aria-live="polite">0 workers</span>
+            <button type="button" id="boardCoordBadge" class="board-coord-badge" hidden>
+              <span class="dot off" id="boardCoordDot" aria-hidden="true"></span>
+              <span class="board-coord-name">@coordinator</span>
+              <span class="board-coord-state" id="boardCoordState">standby</span>
+            </button>
+          </div>
+          <div class="board-workers-head-right">
+            <div class="seg board-workers-view-seg" id="boardWorkersViewToggle" role="group" aria-label="Workers view">
+              <button type="button" data-view="compact" aria-pressed="true">Compact</button>
+              <button type="button" data-view="table" aria-pressed="false">Table</button>
+            </div>
+          </div>
         </div>
         <div class="card-b">
           <div id="boardWorkers" class="board-workers"></div>
@@ -508,7 +521,7 @@
           <div class="board-inspector-empty-body">
             <span class="board-inspector-empty-icon" aria-hidden="true"><svg width="20" height="20"><use href="#i-split"/></svg></span>
             <div class="board-inspector-empty-title" id="boardInspectorEmptyTitle">Select a worker to inspect its live stream</div>
-            <p class="board-inspector-empty-sub" id="boardInspectorEmptySub">Click any worker pill above to watch live tool calls, thinking, and steer directly.</p>
+            <p class="board-inspector-empty-sub" id="boardInspectorEmptySub">Click any worker above to watch live tool calls, thinking, and steer directly.</p>
             <button class="btn sm primary" id="boardInspectorQuickPick" type="button" hidden></button>
           </div>
         </section>

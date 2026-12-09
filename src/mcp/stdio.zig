@@ -9,7 +9,7 @@
 //! - Direct Sushi server tools (`list_models`, `server_status`, `chat` with stateful `session_id`
 //!   transcripts for prefix-cache reuse & workspace-confined `files` reads via `repl_tools.confinePath`).
 //! - Built-in Sushi coding-agent worker pool tools (`agent_spawn`, `agent_steer`, `agent_follow_up`,
-//!   `agent_status`, `agent_log`, `agent_abort`), with automatic worker shutdown on EOF/exit.
+//!   `agent_status`, `agent_log`, `agent_abort`, `agent_set_max_turns`), with automatic worker shutdown on EOF/exit.
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
@@ -481,6 +481,12 @@ pub const builtin_tools = [_]ToolDef{
         .description = "Soft-abort a running Sushi worker's active turn, or permanently terminate and join the worker (terminate: true).",
         .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\"],\"properties\":{\"worker_id\":{\"type\":\"string\"},\"terminate\":{\"type\":\"boolean\",\"default\":false,\"description\":\"If true, permanently stop and join the worker thread.\"}}}",
         .handler = handleAgentAbort,
+    },
+    .{
+        .name = "agent_set_max_turns",
+        .description = "Live non-interrupting turn-budget adjustment for a Sushi worker: add turns via delta (1..512) or set explicit max_turns (1..512), optionally resuming an idle worker when resume=true.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker\"],\"properties\":{\"worker\":{\"type\":\"string\",\"description\":\"Worker id or name from agent_spawn.\"},\"delta\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":512,\"description\":\"Add this many turns to the active burst budget (mutually exclusive with max_turns).\"},\"max_turns\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":512,\"description\":\"Set the per-burst turn budget directly (mutually exclusive with delta).\"},\"resume\":{\"type\":\"boolean\",\"default\":false,\"description\":\"If true and the worker is idle (e.g. reached max_turns), wake it with a continue prompt after updating the budget.\"}}}",
+        .handler = handleAgentSetMaxTurns,
     },
 };
 
@@ -1660,6 +1666,96 @@ fn handleAgentAbort(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Ob
     resp_out.sendToolText(res_json, false);
 }
 
+fn handleAgentSetMaxTurns(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, _: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    const args = args_opt orelse {
+        resp_out.sendToolText("Missing arguments object ('worker' and one of 'delta' or 'max_turns' are required)", true);
+        return;
+    };
+    const worker_v = args.get("worker") orelse args.get("worker_id") orelse {
+        resp_out.sendToolText("'worker' must be a non-empty string", true);
+        return;
+    };
+    if (worker_v != .string or worker_v.string.len == 0) {
+        resp_out.sendToolText("'worker' must be a non-empty string", true);
+        return;
+    }
+
+    var delta: ?u64 = null;
+    if (args.get("delta")) |dv| {
+        switch (dv) {
+            .null => {},
+            .integer => |n| {
+                const u = std.math.cast(u64, n) orelse {
+                    resp_out.sendToolText("'delta' must be an integer in 1..512", true);
+                    return;
+                };
+                if (u < native_worker.MIN_TURNS_PER_BURST or u > native_worker.MAX_TURNS_TOPUP_LIMIT) {
+                    resp_out.sendToolText("'delta' must be an integer in 1..512", true);
+                    return;
+                }
+                delta = u;
+            },
+            else => {
+                resp_out.sendToolText("'delta' must be an integer in 1..512", true);
+                return;
+            },
+        }
+    }
+
+    var max_turns: ?u64 = null;
+    if (args.get("max_turns")) |mv| {
+        switch (mv) {
+            .null => {},
+            .integer => |n| {
+                const u = std.math.cast(u64, n) orelse {
+                    resp_out.sendToolText("'max_turns' must be an integer in 1..512", true);
+                    return;
+                };
+                if (u < native_worker.MIN_TURNS_PER_BURST or u > native_worker.MAX_TURNS_TOPUP_LIMIT) {
+                    resp_out.sendToolText("'max_turns' must be an integer in 1..512", true);
+                    return;
+                }
+                max_turns = u;
+            },
+            else => {
+                resp_out.sendToolText("'max_turns' must be an integer in 1..512", true);
+                return;
+            },
+        }
+    }
+
+    if ((delta != null) == (max_turns != null)) {
+        resp_out.sendToolText("Specify exactly one of 'delta' or 'max_turns' (1..512)", true);
+        return;
+    }
+
+    var resume_if_idle = false;
+    if (args.get("resume")) |rv| {
+        switch (rv) {
+            .null => {},
+            .bool => |b| resume_if_idle = b,
+            else => {
+                resp_out.sendToolText("'resume' must be a boolean", true);
+                return;
+            },
+        }
+    }
+
+    const res_json = ctx.pool.updateTurnBudget(worker_v.string, .{
+        .delta = delta,
+        .max_turns = max_turns,
+        .resume_if_idle = resume_if_idle,
+    }) catch |err| {
+        const msg = std.fmt.allocPrint(a, "agent_set_max_turns failed: {s}", .{@errorName(err)}) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
 // ── Shared Tool Call Execution & Sync Dispatch (used by both stdio & HTTP MCP) ──
 
 fn executeToolsCall(
@@ -1890,7 +1986,8 @@ pub const usage_text =
     \\  agent_follow_up   Send a follow-up prompt (immediate when idle, queued when busy)
     \\  agent_status      Poll worker state, counters, streaming_text, events, and latest assistant text
     \\  agent_log         Inspect categorized worker logs and live in-progress streaming state
-    \\  agent_abort       Abort a worker turn (or permanently terminate with terminate: true)
+    \\  agent_abort         Abort a worker turn (or permanently terminate with terminate: true)
+    \\  agent_set_max_turns Live non-interrupting turn-budget top-up or max_turns update (optional resume)
     \\
 ;
 
@@ -2427,7 +2524,7 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
     try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
     const r2 = (try readLineFromFd(a, out_fds[0])).?;
     defer a.free(r2);
-    for ([_][]const u8{ "list_models", "server_status", "chat", "board_post", "board_read", "board_wait", "agent_spawn", "agent_steer", "agent_follow_up", "agent_status", "agent_abort" }) |tn| {
+    for ([_][]const u8{ "list_models", "server_status", "chat", "board_post", "board_read", "board_wait", "agent_spawn", "agent_steer", "agent_follow_up", "agent_status", "agent_abort", "agent_set_max_turns" }) |tn| {
         try expectContains(r2, tn, "tools/list");
     }
 
@@ -3472,4 +3569,193 @@ test "mcp_stdio: commitSessionTurn refuses a partial turn at MAX_SESSION_MESSAGE
     try std.testing.expectError(error.SessionFull, ctx.commitSessionTurn("s1", &msgs, "reply"));
     // No partial mutation: the session still holds exactly the pre-turn messages.
     try std.testing.expectEqual(MAX_SESSION_MESSAGES - 1, ctx.sessions.items[0].messages.items.len);
+}
+
+test "mcp_stdio: agent_set_max_turns validates bounds, mutual exclusion, worker_id alias, live update, and exited error" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const raw_fd = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    if (raw_fd < 0) return error.SocketFailed;
+    const listen_fd: posix.socket_t = @intCast(raw_fd);
+    defer _ = std.c.close(listen_fd);
+    const one: c_int = 1;
+    _ = std.c.setsockopt(listen_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    if (std.c.bind(listen_fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)) != 0) return error.BindFailed;
+    if (std.c.listen(listen_fd, 8) != 0) return error.ListenFailed;
+    var bound_addr: posix.sockaddr.in = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    if (std.c.getsockname(listen_fd, @ptrCast(&bound_addr), &addr_len) != 0) return error.BindFailed;
+    const port = std.mem.bigToNative(u16, bound_addr.port);
+
+    const QuickMockSrv = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd_raw = std.c.accept(self.lfd, null, null);
+                if (cfd_raw < 0) break;
+                const cfd: posix.socket_t = @intCast(cfd_raw);
+                defer _ = std.c.close(cfd);
+                if (self.stop.load(.acquire)) break;
+                if (comptime builtin.os.tag.isDarwin()) {
+                    const nosig: c_int = 1;
+                    _ = std.c.setsockopt(cfd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, @ptrCast(&nosig), @sizeOf(c_int));
+                }
+                var req_buf: [65536]u8 = undefined;
+                var total: usize = 0;
+                while (total < req_buf.len) {
+                    const n = std.c.read(cfd, req_buf[total..].ptr, req_buf.len - total);
+                    if (n <= 0) break;
+                    total += @intCast(n);
+                    if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |sep| {
+                        var cl: usize = 0;
+                        if (std.ascii.findIgnoreCase(req_buf[0..sep], "content-length:")) |ci| {
+                            const rest = req_buf[ci + "content-length:".len .. sep];
+                            const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+                            cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
+                        }
+                        if (total >= sep + 4 + cl) break;
+                    }
+                }
+                const sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" ++
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n";
+                _ = std.c.write(cfd, sse.ptr, sse.len);
+            }
+        }
+    };
+
+    var mock = QuickMockSrv{ .lfd = listen_fd };
+    const srv_t = try std.Thread.spawn(.{}, QuickMockSrv.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(listen_fd, std.c.SHUT.RDWR);
+        const wake = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (wake >= 0) {
+            var wa: posix.sockaddr.in = .{
+                .family = posix.AF.INET,
+                .port = bound_addr.port,
+                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            _ = std.c.connect(wake, @ptrCast(&wa), @sizeOf(posix.sockaddr.in));
+            _ = std.c.close(wake);
+        }
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(url);
+
+    var ctx = try ServerCtx.init(a, io, url, root_real, null, &builtin_tools, true, null);
+    defer ctx.deinit();
+    var cs: mcp_http.CancelSlot = .{};
+
+    // 1. Validation rejects missing worker, mutual exclusion, out-of-range 0/513, and bad types.
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_set_max_turns\",\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_set_max_turns\",\"arguments\":{\"worker\":\"\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_set_max_turns\",\"arguments\":{\"worker\":\"w1\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_set_max_turns\",\"arguments\":{\"worker\":\"w1\",\"delta\":16,\"max_turns\":64}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_set_max_turns\",\"arguments\":{\"worker\":\"w1\",\"delta\":0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_set_max_turns\",\"arguments\":{\"worker\":\"w1\",\"delta\":513}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_set_max_turns\",\"arguments\":{\"worker\":\"w1\",\"max_turns\":0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_set_max_turns\",\"arguments\":{\"worker\":\"w1\",\"max_turns\":513}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_set_max_turns\",\"arguments\":{\"worker\":\"w1\",\"delta\":16,\"resume\":\"yes\"}}}",
+    }) |bad_req| {
+        const resp = (try dispatchJsonRpcLineSync(&ctx, bad_req, &cs)).?;
+        defer a.free(resp);
+        try expectContains(resp, "\"isError\":true", "agent_set_max_turns:bad_arg");
+    }
+
+    // Unknown worker returns WorkerNotFound error.
+    {
+        const resp = (try dispatchJsonRpcLineSync(
+            &ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_set_max_turns\",\"arguments\":{\"worker\":\"ghost\",\"delta\":32}}}",
+            &cs,
+        )).?;
+        defer a.free(resp);
+        try expectContains(resp, "\"isError\":true", "agent_set_max_turns:not_found");
+        try expectContains(resp, "WorkerNotFound", "agent_set_max_turns:not_found_tag");
+    }
+
+    // 2. Spawn worker (`max_turns = 12`), wait for idle, update via `worker` (`delta`) and `worker_id` alias (`max_turns` + `resume`).
+    {
+        const sp = (try dispatchJsonRpcLineSync(
+            &ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"budgetee\",\"prompt\":\"hi\",\"model\":\"mock\",\"max_turns\":12}}}",
+            &cs,
+        )).?;
+        defer a.free(sp);
+        try expectContains(sp, "\"isError\":false", "agent_set_max_turns:spawn");
+
+        const st = (try dispatchJsonRpcLineSync(
+            &ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"budgetee\",\"wait_ms\":3000}}}",
+            &cs,
+        )).?;
+        defer a.free(st);
+        try expectContains(st, "idle", "agent_set_max_turns:idle1");
+
+        // Update via `worker` + `delta` (12 -> 44, no resume).
+        const up1 = (try dispatchJsonRpcLineSync(
+            &ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_set_max_turns\",\"arguments\":{\"worker\":\"budgetee\",\"delta\":32}}}",
+            &cs,
+        )).?;
+        defer a.free(up1);
+        try expectContains(up1, "\"isError\":false", "agent_set_max_turns:up1_ok");
+        try expectContains(up1, "\\\"turn_budget\\\":44", "agent_set_max_turns:up1_budget");
+        try expectContains(up1, "\\\"max_turns\\\":44", "agent_set_max_turns:up1_max");
+        try expectContains(up1, "\\\"resumed\\\":false", "agent_set_max_turns:up1_no_resume");
+
+        // Update via `worker_id` alias + explicit `max_turns: 200` + `resume: true`.
+        const up2 = (try dispatchJsonRpcLineSync(
+            &ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_set_max_turns\",\"arguments\":{\"worker_id\":\"budgetee\",\"max_turns\":200,\"resume\":true}}}",
+            &cs,
+        )).?;
+        defer a.free(up2);
+        try expectContains(up2, "\"isError\":false", "agent_set_max_turns:up2_ok");
+        try expectContains(up2, "\\\"turn_budget\\\":200", "agent_set_max_turns:up2_budget");
+        try expectContains(up2, "\\\"max_turns\\\":200", "agent_set_max_turns:up2_max");
+        try expectContains(up2, "\\\"resumed\\\":true", "agent_set_max_turns:up2_resumed");
+
+        // Wait for resumed turn to settle to idle, terminate worker, and confirm exited error.
+        const st2 = (try dispatchJsonRpcLineSync(
+            &ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"budgetee\",\"wait_ms\":3000}}}",
+            &cs,
+        )).?;
+        defer a.free(st2);
+        try expectContains(st2, "idle", "agent_set_max_turns:idle2");
+
+        const term = (try dispatchJsonRpcLineSync(
+            &ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_abort\",\"arguments\":{\"worker_id\":\"budgetee\",\"terminate\":true}}}",
+            &cs,
+        )).?;
+        defer a.free(term);
+        try expectContains(term, "\"isError\":false", "agent_set_max_turns:term");
+
+        const after_exit = (try dispatchJsonRpcLineSync(
+            &ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_set_max_turns\",\"arguments\":{\"worker\":\"budgetee\",\"delta\":32}}}",
+            &cs,
+        )).?;
+        defer a.free(after_exit);
+        try expectContains(after_exit, "\"isError\":true", "agent_set_max_turns:exited_err");
+        try expectContains(after_exit, "WorkerNotRunning", "agent_set_max_turns:exited_tag");
+    }
 }

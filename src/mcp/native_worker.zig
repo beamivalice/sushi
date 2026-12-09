@@ -28,6 +28,8 @@ pub const MAX_STDERR_TAIL_BYTES: usize = 8 * 1024;
 pub const MAX_TURNS_PER_BURST: u64 = 96;
 /// Hard upper bound accepted for `agent_spawn` `max_turns`.
 pub const MAX_TURNS_LIMIT: u64 = 256;
+/// Hard upper bound accepted for live non-interrupting turn-budget top-ups / `setMaxTurns`.
+pub const MAX_TURNS_TOPUP_LIMIT: u64 = 512;
 /// Smallest accepted `max_turns` (a burst always gets at least one turn).
 pub const MIN_TURNS_PER_BURST: u64 = 1;
 /// Fraction of the burst budget after which a one-shot soft wrap-up nudge is injected.
@@ -52,6 +54,42 @@ pub fn nudgeTurnFor(max_turns: u64) ?u64 {
     if (max_turns < 5) return null;
     const at = (max_turns * TURNS_NUDGE_NUM) / TURNS_NUDGE_DEN;
     return @max(@as(u64, 1), @min(at, max_turns));
+}
+
+/// Returns true when an already-nudged burst has newly extended runway before the ~80%
+/// threshold of `turn_budget`, so `nudged` should reset for a fresh wrap-up notice.
+pub fn shouldResetNudge(burst_turns: u64, turn_budget: u64) bool {
+    const at = nudgeTurnFor(turn_budget) orelse return false;
+    return burst_turns < at;
+}
+
+pub const TurnBudgetUpdate = struct {
+    delta: ?u64 = null,
+    max_turns: ?u64 = null,
+    resume_if_idle: bool = false,
+};
+
+pub const TurnBudgetResult = struct {
+    state: WorkerState,
+    burst_turns: u64,
+    turn_budget: u64,
+    max_turns: u64,
+    turns: u64,
+    resumed: bool,
+};
+
+/// Validates `TurnBudgetUpdate`: requires exactly one of `delta` or `max_turns`, each in
+/// `MIN_TURNS_PER_BURST..=MAX_TURNS_TOPUP_LIMIT` (`1..=512`).
+pub fn validateTurnBudgetUpdate(opts: TurnBudgetUpdate) error{InvalidTurnBudget}!void {
+    const has_delta = opts.delta != null;
+    const has_max = opts.max_turns != null;
+    if (has_delta == has_max) return error.InvalidTurnBudget;
+    if (opts.delta) |d| {
+        if (d < MIN_TURNS_PER_BURST or d > MAX_TURNS_TOPUP_LIMIT) return error.InvalidTurnBudget;
+    }
+    if (opts.max_turns) |mt| {
+        if (mt < MIN_TURNS_PER_BURST or mt > MAX_TURNS_TOPUP_LIMIT) return error.InvalidTurnBudget;
+    }
 }
 
 /// Bounded turn-budget extension granted to a steered worker: steers can never reset the
@@ -251,6 +289,9 @@ pub const Telemetry = struct {
     aborted: bool = false,
     exit_code: ?i32 = null,
     turns: u64 = 0,
+    burst_turns: u64 = 0,
+    turn_budget: u64 = MAX_TURNS_PER_BURST,
+    max_turns: u64 = MAX_TURNS_PER_BURST,
     tool_calls: u64 = 0,
     thinking_chars: usize = 0,
     prompt_tokens: u64 = 0,
@@ -1860,6 +1901,8 @@ pub const NativeWorker = struct {
         const self = try allocator.create(NativeWorker);
         errdefer allocator.destroy(self);
 
+        const init_max_turns = @min(@max(MIN_TURNS_PER_BURST, cfg.max_turns), MAX_TURNS_LIMIT);
+
         self.* = .{
             .allocator = allocator,
             .io = io,
@@ -1875,7 +1918,7 @@ pub const NativeWorker = struct {
             .allow = allow,
             .board_hooks = cfg.board_hooks,
             .sampling = cfg.sampling,
-            .max_turns = @min(@max(MIN_TURNS_PER_BURST, cfg.max_turns), MAX_TURNS_LIMIT),
+            .max_turns = init_max_turns,
             .abort_pipe = abort_pipe,
         };
         self.follow_up_queue.append(allocator, .{ .text = init_prompt }) catch |err| {
@@ -1900,6 +1943,9 @@ pub const NativeWorker = struct {
         // Mark running before thread spawns so an immediate `status(wait_ms=...)` blocks cleanly.
         tel.mu.lockUncancelable(io);
         tel.state = .running;
+        tel.burst_turns = 0;
+        tel.turn_budget = init_max_turns;
+        tel.max_turns = init_max_turns;
         tel.last_event_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
         tel.mu.unlock(io);
 
@@ -2150,6 +2196,103 @@ pub const NativeWorker = struct {
 
     fn allocatorFreeSlice(allocator: std.mem.Allocator, s: []u8) void {
         allocator.free(s);
+    }
+
+    /// Live non-interrupting turn-budget mutation (`delta` top-up or explicit `max_turns`, `1..=512`).
+    /// Never cancels/aborts an active turn or injects a prompt into a `.running` worker.
+    /// When `resume_if_idle == true` and the worker is `.idle`, enqueues a clean `follow_up` wake prompt.
+    pub fn updateTurnBudget(self: *NativeWorker, opts: TurnBudgetUpdate) !TurnBudgetResult {
+        try validateTurnBudgetUpdate(opts);
+
+        var wake_msg: ?[]u8 = null;
+        errdefer if (wake_msg) |m| self.allocator.free(m);
+
+        var old_budget: u64 = 0;
+        var new_budget: u64 = 0;
+        var new_max: u64 = 0;
+        var should_resume = false;
+        var result: TurnBudgetResult = undefined;
+
+        {
+            self.mailbox_mu.lockUncancelable(self.io);
+            defer self.mailbox_mu.unlock(self.io);
+            if (self.terminating) return error.WorkerNotRunning;
+
+            self.tel.mu.lockUncancelable(self.io);
+            defer self.tel.mu.unlock(self.io);
+            if (self.tel.state == .exited) return error.WorkerNotRunning;
+
+            old_budget = self.tel.turn_budget;
+            const old_max = self.tel.max_turns;
+            const cur_burst = self.tel.burst_turns;
+            const cur_state = self.tel.state;
+
+            if (opts.delta) |d| {
+                new_budget = @max(old_budget, @min(MAX_TURNS_TOPUP_LIMIT, old_budget +| d));
+                new_max = @min(MAX_TURNS_TOPUP_LIMIT, @max(old_max, new_budget));
+            } else {
+                const v = opts.max_turns.?;
+                new_max = v;
+                new_budget = if (cur_state == .running) @max(cur_burst, v) else v;
+            }
+
+            should_resume = opts.resume_if_idle and cur_state == .idle;
+            if (should_resume) {
+                wake_msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Turn budget updated to {d} turns. Continue your task and post your summary when complete.",
+                    .{new_max},
+                );
+                try self.follow_up_queue.ensureUnusedCapacity(self.allocator, 1);
+            }
+
+            self.max_turns = new_max;
+            self.tel.max_turns = new_max;
+            self.tel.turn_budget = new_budget;
+            if (should_resume) {
+                self.follow_up_queue.appendAssumeCapacity(.{ .text = wake_msg.? });
+                wake_msg = null;
+                self.tel.state = .running;
+                self.tel.run_had_error = false;
+                self.tel.aborted = false;
+            }
+            self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+            const ev = std.fmt.allocPrint(
+                self.allocator,
+                "{{\"type\":\"max_turns_updated\",\"old_budget\":{d},\"turn_budget\":{d},\"max_turns\":{d},\"resumed\":{s}}}",
+                .{ old_budget, new_budget, new_max, if (should_resume) "true" else "false" },
+            ) catch null;
+            if (ev) |s| {
+                defer self.allocator.free(s);
+                self.tel.pushEventLocked(s);
+            }
+            result = .{
+                .state = self.tel.state,
+                .burst_turns = self.tel.burst_turns,
+                .turn_budget = self.tel.turn_budget,
+                .max_turns = self.tel.max_turns,
+                .turns = self.tel.turns,
+                .resumed = should_resume,
+            };
+        }
+
+        if (should_resume) self.mailbox_cv.broadcast(self.io);
+        self.tel.cv.broadcast(self.io);
+        {
+            var sum_buf: [128]u8 = undefined;
+            const sum = std.fmt.bufPrint(
+                &sum_buf,
+                "turn budget updated: {d} -> {d} (max_turns={d}{s})",
+                .{ old_budget, new_budget, new_max, if (should_resume) ", resumed" else "" },
+            ) catch "turn budget updated";
+            self.tel.appendLog(.{
+                .turn = result.turns,
+                .category = .lifecycle,
+                .kind = "max_turns_updated",
+                .summary = sum,
+            });
+        }
+        return result;
     }
 
     /// Soft abort (`terminate=false`): cancels the active SSE stream and kills any active `bash` process group,
@@ -3068,29 +3211,76 @@ pub const NativeWorker = struct {
             self.tel.thinking_chars = 0;
             self.tel.clearLiveThinkingLocked();
             self.tel.stream_text_buf.clearRetainingCapacity();
+            self.tel.burst_turns = 0;
+            self.tel.turn_budget = self.max_turns;
+            self.tel.max_turns = self.max_turns;
             self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
             self.tel.pushEventLocked("{\"type\":\"agent_start\"}");
             self.tel.mu.unlock(self.io);
             self.tel.cv.broadcast(self.io);
 
             var burst_turns: u64 = 0;
-            // Steers may grant a small bounded extension, never an unbounded reset.
-            var turn_budget: u64 = self.max_turns;
             var watchdog_recoveries: u8 = 0;
             var nudged = false;
-            const nudge_at = nudgeTurnFor(self.max_turns);
-            burst: while (burst_turns < turn_budget) {
+            burst: while (true) {
                 if (self.isTerminating()) break :outer;
                 if (self.isAbortedOrTerminating()) {
                     self.settleAborted();
                     break;
+                }
+                self.tel.mu.lockUncancelable(self.io);
+                const has_budget = burst_turns < self.tel.turn_budget;
+                self.tel.mu.unlock(self.io);
+                if (!has_budget) {
+                    // Reached `turn_budget` safety guard: re-check atomically under `mailbox_mu` -> `tel.mu`
+                    // in case a live top-up arrived, and settle cleanly to `idle` only if mailbox is empty.
+                    self.mailbox_mu.lockUncancelable(self.io);
+                    _ = self.pruneStaleBoardMailboxLocked();
+                    const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
+                    self.tel.mu.lockUncancelable(self.io);
+                    if (burst_turns < self.tel.turn_budget) {
+                        self.tel.mu.unlock(self.io);
+                        self.mailbox_mu.unlock(self.io);
+                        continue :burst;
+                    }
+                    const reached_max = self.tel.max_turns;
+                    const reached_budget = self.tel.turn_budget;
+                    self.tel.thinking_chars = 0;
+                    self.tel.clearLiveThinkingLocked();
+                    self.tel.setActiveToolLocked(null);
+                    self.tel.stream_text_buf.clearRetainingCapacity();
+                    const mt_ev = std.fmt.allocPrint(a, "{{\"type\":\"max_turns_reached\",\"max_turns\":{d},\"turn_budget\":{d}}}", .{ reached_max, reached_budget }) catch null;
+                    if (mt_ev) |s| {
+                        defer a.free(s);
+                        self.tel.pushEventLocked(s);
+                    }
+                    if (self.tel.latest_assistant_text.items.len == 0) {
+                        Telemetry.appendBounded(a, &self.tel.latest_assistant_text, "[stopped: reached max_turns limit]", MAX_ASSISTANT_TEXT_BYTES);
+                    }
+                    if (!has_queued) self.tel.state = .idle;
+                    self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+                    self.tel.pushEventLocked("{\"type\":\"agent_end\"}");
+                    self.tel.mu.unlock(self.io);
+                    self.mailbox_mu.unlock(self.io);
+                    if (!has_queued) {
+                        self.tel.appendLog(.{
+                            .turn = self.current_turn,
+                            .category = .lifecycle,
+                            .kind = "idle",
+                            .summary = "worker idle (max_turns reached)",
+                        });
+                    }
+                    self.tel.cv.broadcast(self.io);
+                    break :burst;
                 }
                 burst_turns += 1;
                 const turn_start_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
 
                 self.tel.mu.lockUncancelable(self.io);
                 self.tel.turns += 1;
+                self.tel.burst_turns = burst_turns;
                 const turn_no = self.tel.turns;
+                const cur_budget = self.tel.turn_budget;
                 self.tel.thinking_chars = 0;
                 self.tel.clearLiveThinkingLocked();
                 self.tel.stream_text_buf.clearRetainingCapacity();
@@ -3117,12 +3307,16 @@ pub const NativeWorker = struct {
 
                 self.maybeInjectUnreadBoardNotice(&history);
 
-                // One-shot soft wrap-up nudge at ~80% of the burst budget.
-                if (!nudged) if (nudge_at) |at| {
+                // Recalculate nudge state against live `cur_budget` so a top-up gives a fresh 80% notice.
+                if (nudged and shouldResetNudge(burst_turns, cur_budget)) {
+                    nudged = false;
+                }
+                // One-shot soft wrap-up nudge at ~80% of the active burst budget.
+                if (!nudged) if (nudgeTurnFor(cur_budget)) |at| {
                     if (burst_turns >= at) {
                         nudged = true;
-                        const turns_left = self.max_turns -| burst_turns;
-                        if (buildWrapUpNudge(a, self.max_turns, turns_left)) |nudge_text| {
+                        const turns_left = cur_budget -| burst_turns;
+                        if (buildWrapUpNudge(a, cur_budget, turns_left)) |nudge_text| {
                             history.append(a, .{ .user = nudge_text }) catch a.free(nudge_text);
                         } else |_| {}
                         self.tel.appendLog(.{
@@ -3485,7 +3679,10 @@ pub const NativeWorker = struct {
                         // If we are already on the final extended turn (`burst_turns >= max_turns + STEER_TURN_EXTENSION`),
                         // leave pending steers queued so the outer loop runs a fresh burst on them instead of
                         // consuming & marking them delivered right before `burst:` exits to `max_turns_reached`.
-                        if (self.steer_queue.items.len == 0 or burst_turns >= extendTurnBudget(turn_budget, self.max_turns)) {
+                        self.tel.mu.lockUncancelable(self.io);
+                        const max_steer_budget = @max(self.tel.turn_budget, extendTurnBudget(self.tel.turn_budget, self.tel.max_turns));
+                        self.tel.mu.unlock(self.io);
+                        if (self.steer_queue.items.len == 0 or burst_turns >= max_steer_budget) {
                             self.mailbox_mu.unlock(self.io);
                             break;
                         }
@@ -3495,7 +3692,12 @@ pub const NativeWorker = struct {
                         if (steer_item.board_seq) |bs| self.recordDeliveredBoardSeq(bs, steer_item.board_clear_gen);
                         history.append(a, .{ .user = steer_item.text }) catch a.free(steer_item.text);
                     }
-                    if (steered_any) turn_budget = extendTurnBudget(turn_budget, self.max_turns);
+                    if (steered_any) {
+                        self.tel.mu.lockUncancelable(self.io);
+                        self.tel.turn_budget = @max(self.tel.turn_budget, extendTurnBudget(self.tel.turn_budget, self.tel.max_turns));
+                        self.tel.mu.unlock(self.io);
+                        self.tel.cv.broadcast(self.io);
+                    }
                     continue;
                 }
 
@@ -3544,15 +3746,19 @@ pub const NativeWorker = struct {
                 // `follow_up` cannot re-wake the worker after it posts `[DONE]`.
                 _ = self.pruneStaleBoardMailboxLocked();
                 if (self.steer_queue.items.len > 0) {
-                    const next_budget = extendTurnBudget(turn_budget, self.max_turns);
-                    if (burst_turns < next_budget) {
+                    self.tel.mu.lockUncancelable(self.io);
+                    const next_budget = @max(self.tel.turn_budget, extendTurnBudget(self.tel.turn_budget, self.tel.max_turns));
+                    const can_continue = burst_turns < next_budget;
+                    if (can_continue) self.tel.turn_budget = next_budget;
+                    self.tel.mu.unlock(self.io);
+                    if (can_continue) {
                         const sm = self.steer_queue.orderedRemove(0);
                         self.mailbox_mu.unlock(self.io);
                         if (sm.board_seq) |bs| self.recordDeliveredBoardSeq(bs, sm.board_clear_gen);
                         history.append(a, .{ .user = sm.text }) catch a.free(sm.text);
                         // A steer extends the budget by a small bounded amount instead of resetting it,
                         // so routine board steers can never loop a worker past `max_turns` indefinitely.
-                        turn_budget = next_budget;
+                        self.tel.cv.broadcast(self.io);
                         continue;
                     }
                     // Already on the final extended turn: leave the steer queued so `max_turns_reached`
@@ -3562,13 +3768,18 @@ pub const NativeWorker = struct {
                 }
                 if (self.follow_up_queue.items.len > 0) {
                     const fm = self.follow_up_queue.orderedRemove(0);
+                    self.tel.mu.lockUncancelable(self.io);
+                    self.tel.burst_turns = 0;
+                    self.tel.turn_budget = self.max_turns;
+                    self.tel.max_turns = self.max_turns;
+                    self.tel.mu.unlock(self.io);
                     self.mailbox_mu.unlock(self.io);
                     if (fm.board_seq) |bs| self.recordDeliveredBoardSeq(bs, fm.board_clear_gen);
                     history.append(a, .{ .user = fm.text }) catch a.free(fm.text);
                     burst_turns = 0;
-                    turn_budget = self.max_turns;
                     nudged = false;
                     watchdog_recoveries = 0;
+                    self.tel.cv.broadcast(self.io);
                     continue;
                 }
                 self.tel.mu.lockUncancelable(self.io);
@@ -3585,38 +3796,6 @@ pub const NativeWorker = struct {
                 });
                 self.tel.cv.broadcast(self.io);
                 break;
-            } else {
-                // Reached `max_turns` safety guard: settle cleanly to `idle` only if mailbox is empty.
-                self.mailbox_mu.lockUncancelable(self.io);
-                _ = self.pruneStaleBoardMailboxLocked();
-                const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
-                self.tel.mu.lockUncancelable(self.io);
-                self.tel.thinking_chars = 0;
-                self.tel.clearLiveThinkingLocked();
-                self.tel.setActiveToolLocked(null);
-                self.tel.stream_text_buf.clearRetainingCapacity();
-                const mt_ev = std.fmt.allocPrint(a, "{{\"type\":\"max_turns_reached\",\"max_turns\":{d}}}", .{self.max_turns}) catch null;
-                if (mt_ev) |s| {
-                    defer a.free(s);
-                    self.tel.pushEventLocked(s);
-                }
-                if (self.tel.latest_assistant_text.items.len == 0) {
-                    Telemetry.appendBounded(a, &self.tel.latest_assistant_text, "[stopped: reached max_turns limit]", MAX_ASSISTANT_TEXT_BYTES);
-                }
-                if (!has_queued) self.tel.state = .idle;
-                self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-                self.tel.pushEventLocked("{\"type\":\"agent_end\"}");
-                self.tel.mu.unlock(self.io);
-                self.mailbox_mu.unlock(self.io);
-                if (!has_queued) {
-                    self.tel.appendLog(.{
-                        .turn = self.current_turn,
-                        .category = .lifecycle,
-                        .kind = "idle",
-                        .summary = "worker idle (max_turns reached)",
-                    });
-                }
-                self.tel.cv.broadcast(self.io);
             }
         }
 
@@ -5949,4 +6128,141 @@ test "mcp_native_worker: rollbackHistoryTo unwinds assistant tool_calls and part
         rollbackHistoryTo(a, &history, asst_idx);
         try std.testing.expectEqual(@as(usize, 2), history.items.len);
     }
+}
+
+test "mcp_native_worker: updateTurnBudget live non-interrupting delta, max_turns, bounds, nudge reset, and idle resume" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Nudge recalculation helper & top-up limit constant.
+    try std.testing.expectEqual(@as(u64, 512), MAX_TURNS_TOPUP_LIMIT);
+    try std.testing.expect(!shouldResetNudge(4, 4));
+    try std.testing.expect(!shouldResetNudge(8, 10));
+    try std.testing.expect(!shouldResetNudge(8, 11));
+    try std.testing.expect(shouldResetNudge(9, 42));
+    try std.testing.expect(shouldResetNudge(10, 15));
+
+    // 2. Standalone NativeWorker (no thread): test all state transitions & bounds cleanly in <1 ms.
+    var abort_pipe: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&abort_pipe));
+    var tel: Telemetry = .{
+        .allocator = a,
+        .io = io,
+        .state = .running,
+        .turns = 10,
+        .burst_turns = 10,
+        .turn_budget = 16,
+        .max_turns = 16,
+    };
+    defer tel.deinit();
+
+    var log_tmp = std.testing.tmpDir(.{});
+    defer log_tmp.cleanup();
+    const log_dir = try log_tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(log_dir);
+    var env_guard = try worker_log.EnvLogDirGuard.set(a, log_dir);
+    defer env_guard.restore();
+    try tel.initLog("w1", "topup");
+
+    var nw: NativeWorker = .{
+        .allocator = a,
+        .io = io,
+        .tel = &tel,
+        .worker_id = try a.dupe(u8, "w1"),
+        .worker_name = try a.dupe(u8, "topup"),
+        .cwd = try a.dupe(u8, "/tmp"),
+        .model = try a.dupe(u8, "mock"),
+        .sushi_url = try a.dupe(u8, "http://127.0.0.1:1"),
+        .system_prompt_text = try a.dupe(u8, "sys"),
+        .allow = .{},
+        .api_key = null,
+        .thinking = null,
+        .board_hooks = null,
+        .max_turns = 16,
+        .abort_pipe = abort_pipe,
+    };
+    defer {
+        _ = std.c.close(nw.abort_pipe[0]);
+        _ = std.c.close(nw.abort_pipe[1]);
+        for (nw.steer_queue.items) |m| a.free(m.text);
+        nw.steer_queue.deinit(a);
+        for (nw.follow_up_queue.items) |m| a.free(m.text);
+        nw.follow_up_queue.deinit(a);
+        a.free(nw.worker_id);
+        a.free(nw.worker_name);
+        a.free(nw.cwd);
+        a.free(nw.model);
+        a.free(nw.sushi_url);
+        a.free(nw.system_prompt_text);
+    }
+
+    // Invalid bounds & mutually-exclusive validation.
+    try std.testing.expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{}));
+    try std.testing.expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{ .delta = 10, .max_turns = 50 }));
+    try std.testing.expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{ .delta = 0 }));
+    try std.testing.expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{ .delta = 513 }));
+    try std.testing.expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{ .max_turns = 0 }));
+    try std.testing.expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{ .max_turns = 513 }));
+
+    // Live delta while `.running` (even with `resume_if_idle = true`): ZERO interruption, ZERO prompt injection.
+    const r1 = try nw.updateTurnBudget(.{ .delta = 32, .resume_if_idle = true });
+    try std.testing.expectEqual(WorkerState.running, r1.state);
+    try std.testing.expectEqual(@as(u64, 10), r1.burst_turns);
+    try std.testing.expectEqual(@as(u64, 48), r1.turn_budget);
+    try std.testing.expectEqual(@as(u64, 48), r1.max_turns);
+    try std.testing.expect(!r1.resumed);
+    try std.testing.expect(!nw.abort_requested);
+    try std.testing.expect(!nw.turn_cancel.isCancelled(io));
+    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+
+    // Explicit `max_turns` lower than `burst_turns` while running keeps `turn_budget = @max(burst_turns, v)`.
+    const r2 = try nw.updateTurnBudget(.{ .max_turns = 6 });
+    try std.testing.expectEqual(@as(u64, 6), r2.max_turns);
+    try std.testing.expectEqual(@as(u64, 10), r2.turn_budget);
+    try std.testing.expectEqual(@as(u64, 6), nw.max_turns);
+
+    // Delta clamps cleanly at `MAX_TURNS_TOPUP_LIMIT` (512).
+    const r3 = try nw.updateTurnBudget(.{ .delta = 512 });
+    try std.testing.expectEqual(@as(u64, 512), r3.turn_budget);
+    try std.testing.expectEqual(@as(u64, 512), r3.max_turns);
+
+    // Positive delta after a steer extension (turn_budget > 512) MUST NEVER shrink turn_budget below old_budget!
+    tel.state = .running;
+    tel.burst_turns = 515;
+    tel.turn_budget = 520;
+    tel.max_turns = 512;
+    nw.max_turns = 512;
+    const r3_ext = try nw.updateTurnBudget(.{ .delta = 32 });
+    try std.testing.expectEqual(@as(u64, 520), r3_ext.turn_budget);
+    try std.testing.expectEqual(@as(u64, 512), r3_ext.max_turns);
+    try std.testing.expectEqual(@as(u64, 515), r3_ext.burst_turns);
+
+    // Idle update without resume sets `turn_budget = v` directly without waking.
+    tel.state = .idle;
+    tel.burst_turns = 16;
+    const r4 = try nw.updateTurnBudget(.{ .max_turns = 12, .resume_if_idle = false });
+    try std.testing.expectEqual(WorkerState.idle, r4.state);
+    try std.testing.expectEqual(@as(u64, 12), r4.turn_budget);
+    try std.testing.expectEqual(@as(u64, 12), r4.max_turns);
+    try std.testing.expect(!r4.resumed);
+    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+
+    // Idle update WITH `resume_if_idle = true` enqueues wake prompt and sets `.running`.
+    const r5 = try nw.updateTurnBudget(.{ .delta = 64, .resume_if_idle = true });
+    try std.testing.expectEqual(WorkerState.running, r5.state);
+    try std.testing.expectEqual(@as(u64, 76), r5.turn_budget);
+    try std.testing.expectEqual(@as(u64, 76), r5.max_turns);
+    try std.testing.expect(r5.resumed);
+    try std.testing.expectEqual(@as(usize, 1), nw.follow_up_queue.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, nw.follow_up_queue.items[0].text, "Turn budget updated to 76 turns.") != null);
+
+    // Exited worker returns `error.WorkerNotRunning`.
+    tel.state = .exited;
+    try std.testing.expectError(error.WorkerNotRunning, nw.updateTurnBudget(.{ .delta = 32 }));
+
+    // Lifecycle log recorded `max_turns_updated`.
+    const log_json = try tel.log.?.queryJson(a, "w1", "topup", .lifecycle, 0, 50);
+    defer a.free(log_json);
+    try std.testing.expect(std.mem.indexOf(u8, log_json, "\"max_turns_updated\"") != null);
 }
