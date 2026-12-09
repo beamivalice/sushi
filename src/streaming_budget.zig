@@ -2875,9 +2875,11 @@ test "issue #483: streamed --loop memory-budget-gb bills loop weights and extra 
         .resident_bytes = loop_adapter_weights,
         .source = .model,
     };
+    const ple_cache_bytes = admission.residentExtra(&pack_off.streamed);
+    pack_off.split.trunk +|= ple_cache_bytes;
     pack_loop_preload.split.trunk +|= admission.residentExtra(&pack_loop_preload.streamed);
     try testing.expect(!pack_loop_preload.streamed.loop.active);
-    try testing.expectEqual(loop_adapter_weights, admission.residentExtra(&pack_loop_preload.streamed));
+    try testing.expectEqual(ple_cache_bytes + loop_adapter_weights, admission.residentExtra(&pack_loop_preload.streamed));
 
     // 1. At 24 GiB with 131k context, stock fits while depth-3 looped reasoning honestly returns `.too_small`
     //    (previously the solver ignored loop weights & extra layers, promised `.fits`, and crashed at `open`/`seal`).

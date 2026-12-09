@@ -327,7 +327,6 @@ pub const default_heartbeat_ns = engram_store.default_heartbeat_ns;
 pub const default_timeout_ns = engram_store.default_timeout_ns;
 pub const parseParThreads = engram_store.parseParThreads;
 pub const maxParThreads = engram_store.maxParThreads;
-pub const noCacheEnabled = engram_store.noCacheEnabled;
 pub const setFdNoCache = engram_store.setFdNoCache;
 pub const setFdReadahead = engram_store.setFdReadahead;
 pub const rdadvise = engram_store.rdadvise;
@@ -506,8 +505,6 @@ pub const Table = struct {
     sdim: u32,
     /// Bytes a row of `w`: `head_dim` FP8 codes, or twice that as BF16.
     w_row: u32,
-    /// True when `F_NOCACHE=1` is active on `fd` (`SUSHI_ENGRAM_NOCACHE=1`).
-    nocache: bool = false,
     /// Optional RAM-resident `[rows, sdim]` e8m0 scale table; null reads scales from `fd` at `s_off`.
     scales_buf: ?*ScaleBuf = null,
     /// Hot rows held in RAM; null reads every row from the shard.
@@ -516,8 +513,6 @@ pub const Table = struct {
     pool: ?*ReadPool = null,
     /// A counter of the rows `pread` from the shard, for a test to point at its own cell.
     rows_read: ?*std.atomic.Value(u64) = null,
-    /// A counter of the `F_RDADVISE` calls, for a test to point at its own cell.
-    advised: ?*std.atomic.Value(u64) = null,
 
     pub fn hasResidentScales(self: *const Table) bool {
         return self.scales_buf != null;
@@ -528,9 +523,9 @@ pub const Table = struct {
     }
 
     /// Reads the entire `[rows, sdim]` e8m0 scale tensor sequentially into RAM once at load time,
-    /// eliminating per-miss scale `pread` and `F_RDADVISE` syscalls at inference.
-    /// Temporarily sets `F_NOCACHE=1` + `F_RDAHEAD=1` on Darwin (restored in `defer`) so the one-time
-    /// sequential read achieves full NVMe bandwidth without polluting the OS page cache.
+    /// eliminating per-miss scale `pread` syscalls at inference.
+    /// Keeps `F_NOCACHE=1` intact and temporarily enables `F_RDAHEAD=1` on Darwin (restored to `0` in `defer`)
+    /// so the one-time sequential read achieves full NVMe bandwidth without polluting the OS page cache.
     pub fn loadResidentScales(self: *Table, gpa: std.mem.Allocator) !void {
         if (self.sdim == 0 or self.rows == 0 or self.scales_buf != null) return;
         const total_u64 = std.math.mul(u64, self.rows, self.sdim) catch return error.OutOfMemory;
@@ -538,12 +533,11 @@ pub const Table = struct {
         const sb = try ScaleBuf.create(gpa, total);
         errdefer sb.release();
 
-        const restore_nocache = self.nocache;
         engram_store.setFdNoCache(self.fd, true);
         engram_store.setFdReadahead(self.fd, true);
         defer {
             engram_store.setFdReadahead(self.fd, false);
-            engram_store.setFdNoCache(self.fd, restore_nocache);
+            engram_store.setFdNoCache(self.fd, true);
         }
 
         const chunk_max: usize = 16 << 20;
@@ -642,10 +636,10 @@ pub const Table = struct {
     /// The checkpoint's names of one table's code and scale tensors.
     pub const Names = struct { weight: []const u8, scale: []const u8 };
 
-    fn openShardFd(path: [:0]const u8, nocache: bool) !c_int {
-        const fd = try expert_io.openHinted(path, .{ .nocache = nocache, .readahead_off = true });
+    fn openShardFd(path: [:0]const u8) !c_int {
+        const fd = try expert_io.openHinted(path, .{ .nocache = true, .readahead_off = true });
         if (comptime builtin.is_test) {
-            if (engram_store.test_hooks.on_fcntl_nocache) |cb| cb(fd, nocache);
+            if (engram_store.test_hooks.on_fcntl_nocache) |cb| cb(fd, true);
         }
         return fd;
     }
@@ -659,9 +653,8 @@ pub const Table = struct {
         if (w.shape[1] != head_dim or s.shape[1] * 32 != head_dim) return error.EngramTableGeometry;
         const path = try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ catalog.dir_path, w.file }, 0);
         defer gpa.free(path);
-        const nocache = engram_store.noCacheEnabled();
-        const fd = try openShardFd(path, nocache);
-        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .w_off = w.start, .s_off = s.start, .sdim = head_dim / 32, .w_row = head_dim, .nocache = nocache };
+        const fd = try openShardFd(path);
+        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .w_off = w.start, .s_off = s.start, .sdim = head_dim / 32, .w_row = head_dim };
     }
 
     /// The table `names` in the checkpoint at `dir_path`.
@@ -678,10 +671,9 @@ pub const Table = struct {
         if (w.shape[0] != rows or s.shape[0] != rows) return error.EngramTableSize;
         if (w.shape[1] != head_dim or s.shape[1] * 32 != head_dim) return error.EngramTableGeometry;
         const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir_path, w.file }, 0);
-        // Rows are read at random: read-ahead would pull their neighbours in.
-        const nocache = engram_store.noCacheEnabled();
-        const fd = try openShardFd(path, nocache);
-        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .w_off = w.start, .s_off = s.start, .sdim = head_dim / 32, .w_row = head_dim, .nocache = nocache };
+        // Rows are read at random: bypass OS page cache and disable read-ahead.
+        const fd = try openShardFd(path);
+        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .w_off = w.start, .s_off = s.start, .sdim = head_dim / 32, .w_row = head_dim };
     }
 
     /// The BF16 table `name` resolved from an already-opened `CheckpointCatalog`.
@@ -691,9 +683,8 @@ pub const Table = struct {
         if (w.shape[1] != head_dim) return error.EngramTableGeometry;
         const path = try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ catalog.dir_path, w.file }, 0);
         defer gpa.free(path);
-        const nocache = engram_store.noCacheEnabled();
-        const fd = try openShardFd(path, nocache);
-        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .w_off = w.start, .s_off = 0, .sdim = 0, .w_row = 2 * head_dim, .nocache = nocache };
+        const fd = try openShardFd(path);
+        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .w_off = w.start, .s_off = 0, .sdim = 0, .w_row = 2 * head_dim };
     }
 
     /// The BF16 table `name` (`[rows, head_dim]`, no scales) in the checkpoint at `dir_path`.
@@ -708,9 +699,8 @@ pub const Table = struct {
         if (w.shape[0] != rows) return error.EngramTableSize;
         if (w.shape[1] != head_dim) return error.EngramTableGeometry;
         const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir_path, w.file }, 0);
-        const nocache = engram_store.noCacheEnabled();
-        const fd = try openShardFd(path, nocache);
-        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .w_off = w.start, .s_off = 0, .sdim = 0, .w_row = 2 * head_dim, .nocache = nocache };
+        const fd = try openShardFd(path);
+        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .w_off = w.start, .s_off = 0, .sdim = 0, .w_row = 2 * head_dim };
     }
 
     /// Rows `ids` as they sit on disk (host only, any thread).
@@ -842,12 +832,10 @@ pub const Table = struct {
             s_off: u64,
             sdim: u32,
             w_row: u32,
-            nocache: bool,
             scales_buf: ?*ScaleBuf,
             cache: ?*RowCache,
             pool: ?*ReadPool,
             rows_read: ?*std.atomic.Value(u64),
-            advised: ?*std.atomic.Value(u64),
         };
         const snap: Snap = blk: {
             if (ctx.table_mu) |mu| mu.lockUncancelable(io);
@@ -862,12 +850,10 @@ pub const Table = struct {
                 .s_off = self.s_off,
                 .sdim = self.sdim,
                 .w_row = self.w_row,
-                .nocache = self.nocache,
                 .scales_buf = sb,
                 .cache = self.cache,
                 .pool = if (ctx.core != null or ctx.table_mu != null) null else self.pool,
                 .rows_read = self.rows_read,
-                .advised = if (ctx.table_mu != null) null else self.advised,
             };
         };
         defer if (snap.scales_buf) |sb| sb.release();
@@ -886,7 +872,7 @@ pub const Table = struct {
         const cache = snap.cache orelse {
             if (repeats == 0) {
                 if (n <= 1) {
-                    try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.nocache, snap.scales_buf, snap.pool, snap.rows_read, snap.advised, ctx, ids, null, w, sc);
+                    try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, ctx, ids, null, w, sc);
                     return .{ .w = w, .s = sc };
                 }
                 var stack_only: [16 * MAX_COLS]u32 = undefined;
@@ -895,7 +881,7 @@ pub const Table = struct {
                 const only = heap_only orelse stack_only[0..n];
                 for (only, 0..) |*dst, i| dst.* = @intCast(i);
                 sortPositionsByRowId(ids, only);
-                try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.nocache, snap.scales_buf, snap.pool, snap.rows_read, snap.advised, ctx, ids, only, w, sc);
+                try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, ctx, ids, only, w, sc);
                 return .{ .w = w, .s = sc };
             }
             var stack_only: [16 * MAX_COLS]u32 = undefined;
@@ -908,7 +894,7 @@ pub const Table = struct {
                 k += 1;
             };
             sortPositionsByRowId(ids, only);
-            try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.nocache, snap.scales_buf, snap.pool, snap.rows_read, snap.advised, ctx, ids, only, w, sc);
+            try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, ctx, ids, only, w, sc);
             copyRepeatsScalars(snap.w_row, snap.sdim, first, w, sc);
             return .{ .w = w, .s = sc };
         };
@@ -933,7 +919,7 @@ pub const Table = struct {
             k = kept;
         }
         sortPositionsByRowId(ids, missed[0..k]);
-        try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.nocache, snap.scales_buf, snap.pool, snap.rows_read, snap.advised, ctx, ids, missed[0..k], w, sc);
+        try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, ctx, ids, missed[0..k], w, sc);
         {
             if (ctx.table_mu) |mu| mu.lockUncancelable(io);
             defer if (ctx.table_mu) |mu| mu.unlock(io);
@@ -953,7 +939,7 @@ pub const Table = struct {
 
     /// Reads `ids[i]` into row i of `w` and `sc` for every i of `only` (all of them when null).
     fn readInto(self: *const Table, ids: []const u32, only: ?[]const u32, w: []u8, sc: []u8) !void {
-        return readIntoSnap(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.nocache, self.scales_buf, self.pool, self.rows_read, self.advised, .{}, ids, only, w, sc);
+        return readIntoSnap(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.scales_buf, self.pool, self.rows_read, .{}, ids, only, w, sc);
     }
 
     fn readIntoSnap(
@@ -963,11 +949,9 @@ pub const Table = struct {
         s_off: u64,
         w_row: u32,
         sdim: u32,
-        nocache: bool,
         scales_buf: ?*ScaleBuf,
         pool: ?*ReadPool,
         rows_read: ?*std.atomic.Value(u64),
-        advised: ?*std.atomic.Value(u64),
         ctx: ReadCtx,
         ids: []const u32,
         only: ?[]const u32,
@@ -989,11 +973,9 @@ pub const Table = struct {
             .s_off = s_off,
             .w_row = w_row,
             .sdim = sdim,
-            .nocache = nocache,
             .scales_buf = scales_buf,
             .pool = pool,
             .core = ctx.core,
-            .advised = advised,
             .stop = ctx.stop,
             .diag = ctx.diag,
             .layer = ctx.layer,
@@ -1061,53 +1043,6 @@ pub const Table = struct {
         return self.dequantDryAs(gpa, n, .float32, s);
     }
 
-    /// Asks the kernel to read `[lo, hi)` of `ids` (or `only`) into the page cache now
-    /// (`F_RDADVISE`: asynchronous, no copy), so the preads behind it find the rows cached or in
-    /// flight and a small batch of random rows costs about one SSD latency, not one per row. An
-    /// out-of-range id is left for `read` to refuse. Larger batches (3+ threads or `>= ADVISE_BELOW` rows)
-    /// already queue deep enough via parallel `pread`s; advising them wastes kernel CPU in `fcntl`.
-    /// When scales are RAM-resident, scale `F_RDADVISE` is skipped completely.
-    fn advise(self: *const Table, ids: []const u32, only: ?[]const u32, lo: usize, hi: usize) void {
-        if (self.nocache) return;
-        const n = if (only) |o| o.len else ids.len;
-        const disk_scales = self.sdim > 0 and self.scales_buf == null;
-        if (!shouldAdvise(n, 1, disk_scales)) return;
-        adviseFields(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.scales_buf != null, self.advised, null, ids, only, lo, hi);
-    }
-
-    fn adviseFields(
-        fd: c_int,
-        rows: u64,
-        w_off: u64,
-        s_off: u64,
-        w_row: u32,
-        sdim: u32,
-        resident_scales: bool,
-        advised: ?*std.atomic.Value(u64),
-        stop: ?*const std.atomic.Value(bool),
-        ids: []const u32,
-        only: ?[]const u32,
-        lo: usize,
-        hi: usize,
-    ) void {
-        if (comptime !builtin.os.tag.isDarwin()) return;
-        const n = if (only) |o| o.len else ids.len;
-        const advise_scales = sdim > 0 and !resident_scales;
-        const bound = @min(hi, n);
-        var j = lo;
-        while (j < bound) : (j += 1) {
-            if (stop) |s| if (s.load(.acquire)) return;
-            const r: u64 = ids[if (only) |o| o[j] else j];
-            if (r >= rows) continue;
-            if (advised) |c| _ = c.fetchAdd(if (advise_scales) 2 else 1, .monotonic);
-            rdadvise(fd, w_off + r * w_row, w_row);
-            if (advise_scales) {
-                if (stop) |s| if (s.load(.acquire)) return;
-                rdadvise(fd, s_off + r * sdim, sdim);
-            }
-        }
-    }
-
     /// Snapshot of scalar table metadata for shard `pread`s; never dereferences `*const Table` or `*RowCache`.
     const Job = struct {
         fd: c_int,
@@ -1116,11 +1051,9 @@ pub const Table = struct {
         s_off: u64,
         w_row: u32,
         sdim: u32,
-        nocache: bool = false,
         scales_buf: ?*ScaleBuf = null,
         pool: ?*ReadPool = null,
         core: ?*PoolCore = null,
-        advised: ?*std.atomic.Value(u64) = null,
         stop: ?*const std.atomic.Value(bool) = null,
         diag: ?*InFlightDiag = null,
         layer: usize = 0,
@@ -1138,10 +1071,8 @@ pub const Table = struct {
                 .s_off = t.s_off,
                 .w_row = t.w_row,
                 .sdim = t.sdim,
-                .nocache = t.nocache,
                 .scales_buf = t.scales_buf,
                 .pool = t.pool,
-                .advised = t.advised,
                 .ids = ids,
                 .only = only,
                 .w = w,
@@ -1247,19 +1178,12 @@ pub const Table = struct {
         }
 
         /// Contiguous `[lo, hi)` partition of rows (ascending file offsets when sorted by caller).
-        fn run(self: *Job, lo: usize, hi: usize, parts: usize, slot_idx: usize) bool {
+        fn run(self: *Job, lo: usize, hi: usize, _: usize, slot_idx: usize) bool {
             if (self.isStopped()) return false;
             if (lo >= hi) return true;
             const wl = self.w_row;
             const sl = self.sdim;
             const scales_ram: ?[]const u8 = if (self.scales_buf) |sb| sb.data else null;
-            const n_total = if (self.only) |o| o.len else self.ids.len;
-            const disk_scales = sl > 0 and scales_ram == null;
-            // Skip F_RDADVISE when a worker only has 1 resident-scale row: advising immediately
-            // before pread on a single row yields zero overlap while burning kernel CPU in fcntl.
-            if (!self.nocache and shouldAdvise(n_total, parts, disk_scales) and (disk_scales or hi - lo > 1)) {
-                adviseFields(self.fd, self.rows, self.w_off, self.s_off, wl, sl, scales_ram != null, self.advised, self.stop, self.ids, self.only, lo, hi);
-            }
             if (self.diag) |d| d.beginBatch(slot_idx, self.layer);
             defer if (self.diag) |d| d.end(slot_idx);
             var op_idx: usize = 0;
@@ -2004,7 +1928,6 @@ test "engram: an id past the table is refused by a plain read and by one split o
     var buf: [512]u8 = undefined;
     var t = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, 4, 64);
     defer t.close();
-    t.advise(&.{ 3, 7 }, null, 0, 2);
     try testing.expectError(error.EngramRead, t.read(testing.allocator, &.{ 3, 1, 7 }));
     var ids: [144]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast((i * 7 + i / 5) % 4);
@@ -2117,11 +2040,7 @@ test "engram: readPartsFor keeps decode/verify batches at <= 6 pread ops/thread 
     try testing.expectEqual(@as(?usize, null), parseParThreads("abc"));
 }
 
-test "engram: smart F_RDADVISE fires for disk scales below 256 (any parts) and resident scales only on narrow batches (<= 4 parts, < 48)" {
-    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
-    const saved_nc = engram_store.nocache_override;
-    defer engram_store.nocache_override = saved_nc;
-    engram_store.nocache_override = false;
+test "engram: shouldAdvise predicates and direct F_NOCACHE reads preserve bit-exact rows across disk and resident scales" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
     defer td.cleanup();
@@ -2130,8 +2049,6 @@ test "engram: smart F_RDADVISE fires for disk scales below 256 (any parts) and r
     var buf: [512]u8 = undefined;
     var t = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, rows, 64);
     defer t.close();
-    var advised: std.atomic.Value(u64) = .init(0);
-    t.advised = &advised;
     var ids: [ADVISE_BELOW_DISK + 40]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast((i * 389) % rows);
 
@@ -2148,35 +2065,20 @@ test "engram: smart F_RDADVISE fires for disk scales below 256 (any parts) and r
     defer engram_store.par_threads_override = saved_par;
     engram_store.par_threads_override = DEFAULT_PAR_THREADS;
 
-    // Disk-backed scales: 2 advises/row (weight + scale) for all n < 256 regardless of parts; 0 at >= 256.
-    for ([_]struct { n: usize, advises: u64 }{
-        .{ .n = 16, .advises = 32 },
-        .{ .n = 64, .advises = 128 },
-        .{ .n = ADVISE_BELOW_DISK - 1, .advises = 2 * (ADVISE_BELOW_DISK - 1) },
-        .{ .n = ADVISE_BELOW_DISK, .advises = 0 },
-        .{ .n = ids.len, .advises = 0 },
-    }) |c| {
-        const before = advised.load(.monotonic);
-        const raw = try t.read(testing.allocator, ids[0..c.n]);
+    // Disk-backed scales under unconditional F_NOCACHE=1 across narrow and wide batch sizes.
+    for ([_]usize{ 16, 64, ADVISE_BELOW_DISK - 1, ADVISE_BELOW_DISK, ids.len }) |n| {
+        const raw = try t.read(testing.allocator, ids[0..n]);
         defer raw.deinit(testing.allocator);
-        try testing.expectEqual(c.advises, advised.load(.monotonic) - before);
-        try expectPatternRows(raw, ids[0..c.n]);
+        try expectPatternRows(raw, ids[0..n]);
     }
 
-    // RAM-resident scales: 1 advise/row (weight only) for n <= 24 (parts <= 4); 0 for wide batches (>= 32 / >= 48).
+    // RAM-resident scales under unconditional F_NOCACHE=1 across narrow and wide batch sizes.
     try t.loadResidentScales(testing.allocator);
     try testing.expect(t.hasResidentScales());
-    for ([_]struct { n: usize, advises: u64 }{
-        .{ .n = 24, .advises = 24 },
-        .{ .n = 32, .advises = 0 },
-        .{ .n = ADVISE_BELOW, .advises = 0 },
-        .{ .n = ids.len, .advises = 0 },
-    }) |c| {
-        const before = advised.load(.monotonic);
-        const raw = try t.read(testing.allocator, ids[0..c.n]);
+    for ([_]usize{ 24, 32, ADVISE_BELOW, ids.len }) |n| {
+        const raw = try t.read(testing.allocator, ids[0..n]);
         defer raw.deinit(testing.allocator);
-        try testing.expectEqual(c.advises, advised.load(.monotonic) - before);
-        try expectPatternRows(raw, ids[0..c.n]);
+        try expectPatternRows(raw, ids[0..n]);
     }
 }
 
@@ -2743,8 +2645,7 @@ test "engram: Prefetch refuses invalid specs and out-of-range take indices witho
     try expectPatternRows(raw, &want);
 }
 
-test "engram: a BF16 table counts one advise per row" {
-    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+test "engram: a BF16 table opens with F_NOCACHE=1 and reads exact rows" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
     defer td.cleanup();
@@ -2755,15 +2656,32 @@ test "engram: a BF16 table counts one advise per row" {
     @memset(shard[8 + hdr.len ..], 0x3f);
     try td.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = &shard });
 
+    const Hook = struct {
+        var events: [4]bool = undefined;
+        var count: usize = 0;
+        fn on(_: c_int, enable: bool) void {
+            if (count < events.len) {
+                events[count] = enable;
+                count += 1;
+            }
+        }
+    };
+    const saved_hooks = engram_store.test_hooks;
+    defer engram_store.test_hooks = saved_hooks;
+    Hook.count = 0;
+    engram_store.test_hooks = .{ .on_fcntl_nocache = Hook.on };
+
     var buf: [512]u8 = undefined;
     var table = try Table.openBf16(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], "layers.1.engram.weight", 4, 64);
     defer table.close();
-    var advised: std.atomic.Value(u64) = .init(0);
-    table.advised = &advised;
+    try testing.expectEqual(@as(usize, 1), Hook.count);
+    try testing.expect(Hook.events[0]);
 
     const raw = try table.read(testing.allocator, &.{ 0, 2, 3 });
     defer raw.deinit(testing.allocator);
-    try testing.expectEqual(@as(u64, 3), advised.load(.monotonic));
+    try testing.expectEqual(@as(usize, 3 * 128), raw.w.len);
+    try testing.expectEqual(@as(usize, 0), raw.s.len);
+    try testing.expect(std.mem.allEqual(u8, raw.w, 0x3f));
 }
 
 test "engram: Prefetch.take wakes and returns EngramRead when stopped or submitted to a stopped pool" {
@@ -3809,7 +3727,7 @@ test "engram: RowCache with omitted scales (sl=0) serves bit-exact rows alongsid
     try testing.expectEqual(@as(u64, 6), reads.load(.monotonic));
 }
 
-test "engram: SUSHI_ENGRAM_NOCACHE and loadResidentScales toggle and restore F_NOCACHE cleanly" {
+test "engram: Table.open and loadResidentScales keep F_NOCACHE=1 intact cleanly" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
     defer td.cleanup();
@@ -3834,40 +3752,21 @@ test "engram: SUSHI_ENGRAM_NOCACHE and loadResidentScales toggle and restore F_N
         }
     };
 
-    const saved_nc = engram_store.nocache_override;
-    defer engram_store.nocache_override = saved_nc;
+    const saved_hooks = engram_store.test_hooks;
+    defer engram_store.test_hooks = saved_hooks;
     engram_store.test_hooks = .{ .on_fcntl_nocache = NoCacheLog.hook };
-    defer engram_store.test_hooks = .{};
 
-    // 1. Default (unset -> nocache=true): Table.open sets nocache=true, skips F_RDADVISE, and loadResidentScales restores true.
-    engram_store.nocache_override = null;
+    // Table.open sets F_NOCACHE=1 unconditionally, and loadResidentScales keeps F_NOCACHE=1 intact (never clears it).
     NoCacheLog.reset();
     {
         var t = try Table.open(testing.allocator, dir, layer1, rows, 64);
         defer t.close();
-        try testing.expect(t.nocache);
-        var advised = std.atomic.Value(u64).init(0);
-        t.advised = &advised;
         try t.loadResidentScales(testing.allocator);
         try testing.expectEqual(@as(usize, 3), NoCacheLog.count);
         try testing.expectEqualSlices(bool, &.{ true, true, true }, NoCacheLog.events[0..3]);
         const raw = try t.read(testing.allocator, &.{ 0, 5, 17 });
         defer raw.deinit(testing.allocator);
         try expectPatternRows(raw, &.{ 0, 5, 17 });
-        try testing.expectEqual(@as(u64, 0), advised.load(.monotonic));
-    }
-
-    // 2. Explicit opt-out (SUSHI_ENGRAM_NOCACHE=0): Table.open opens with nocache=false; loadResidentScales sets
-    //    F_NOCACHE=1 for its sequential read and restores F_NOCACHE=0 in defer.
-    engram_store.nocache_override = false;
-    NoCacheLog.reset();
-    {
-        var t = try Table.open(testing.allocator, dir, layer1, rows, 64);
-        defer t.close();
-        try testing.expect(!t.nocache);
-        try t.loadResidentScales(testing.allocator);
-        try testing.expectEqual(@as(usize, 3), NoCacheLog.count);
-        try testing.expectEqualSlices(bool, &.{ false, true, false }, NoCacheLog.events[0..3]);
     }
 }
 

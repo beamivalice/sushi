@@ -691,8 +691,6 @@ test "qwen4 residentExtra bills NgramRowCache host RAM and honors memory-budget-
 
     const saved_mem = status_mod.total_mem_override;
     defer status_mod.total_mem_override = saved_mem;
-    const saved_nc = engram_store.nocache_override;
-    defer engram_store.nocache_override = saved_nc;
 
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -715,7 +713,6 @@ test "qwen4 residentExtra bills NgramRowCache host RAM and honors memory-budget-
     const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
 
     status_mod.total_mem_override = 128 * gib;
-    engram_store.nocache_override = true;
     var tbl = try qwen4_exp.NgramTable.openBf16(t.allocator, dir);
     defer tbl.close();
     const rc = tbl.row_cache orelse return error.TestUnexpectedResult;
@@ -727,7 +724,6 @@ test "qwen4 residentExtra bills NgramRowCache host RAM and honors memory-budget-
     try t.expect(billed >= alloc_bytes);
 
     // Release 160-dim BF16 PLE geometry on 128 GiB vs 256 GiB and under --memory-budget-gb tiers.
-    engram_store.nocache_override = false;
     var rel: Config = .{
         .model_type = "qwen4_exp",
         .hidden_size = 2560,
@@ -742,16 +738,11 @@ test "qwen4 residentExtra bills NgramRowCache host RAM and honors memory-budget-
     const want_1m = engram_store.RowCache.bytesFor(1 << 20, 320, 0);
     const want_256k = engram_store.RowCache.bytesFor(256 << 10, 320, 0);
 
-    // 128 GiB: 102.4 GB BF16 PLE exceeds 64 GiB cap -> 1M RowCache (328.5 MiB).
+    // 128 GiB and 256 GiB: unconditional F_NOCACHE=1 + RowCache always bills 1M RowCache (328.5 MiB).
     status_mod.total_mem_override = 128 * gib;
     try t.expectEqual(want_1m, residentExtra(&rel));
-
-    // 256 GiB: 102.4 GB fits under 128 GiB cap -> 0 B (unless NOCACHE=1).
     status_mod.total_mem_override = 256 * gib;
-    try t.expectEqual(@as(u64, 0), residentExtra(&rel));
-    engram_store.nocache_override = true;
     try t.expectEqual(want_1m, residentExtra(&rel));
-    engram_store.nocache_override = false;
 
     // Explicit --memory-budget-gb (48 -> 256K rows, 24 -> 0 B) and model-settings fallback.
     status_mod.total_mem_override = 128 * gib;
@@ -763,8 +754,7 @@ test "qwen4 residentExtra bills NgramRowCache host RAM and honors memory-budget-
     rel.overrides.memory_budget_tenths = 240;
     try t.expectEqual(@as(u64, 0), residentExtra(&rel));
 
-    // qwen4_moe (ple_layer_idx = -1) bills 0 PLE RowCache bytes even with NOCACHE=1.
-    engram_store.nocache_override = true;
+    // qwen4_moe (ple_layer_idx = -1) always bills 0 PLE RowCache bytes.
     const moe: Config = .{ .model_type = "qwen4_moe", .hidden_size = 2048, .num_hidden_layers = 40, .ple_layer_idx = -1 };
     try t.expectEqual(@as(u64, 0), residentExtra(&moe));
 }
