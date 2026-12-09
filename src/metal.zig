@@ -2126,7 +2126,7 @@ pub const Committed = struct {
         if (comptime !builtin.is_test) @compileError("test-only");
         const slot = c.m4 orelse return;
         const box = slot.fb orelse return;
-        _ = box.waitReady(5000 * std.time.ns_per_ms);
+        if (!box.waitReady(5000 * std.time.ns_per_ms)) return;
         box.start_s = 0;
         box.end_s = 0;
         box.had_error = true;

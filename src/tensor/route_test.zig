@@ -9009,3 +9009,41 @@ test "quantized gatherQmmRhs NAX: warming bm64 pre-warms sibling bm32 so sealed 
     try core.sync();
     try t_std.expectEqual(late_before, core.pipelines_late);
 }
+
+test "quantized NAX: warming rows=64 non-split-K qmm pre-warms sibling bm32 so sealed mid-width M=28 compiles zero late pipelines" {
+    try mlx.requireGpu();
+    const mm = @import("matmul.zig");
+    const g = try mm.gpu();
+    if (!g.nax) return error.SkipZigTest;
+
+    // K=64, N=4096 has vectorLimit=25 on M5 Max (12 on M5 Ultra) and k/k_align=1 so splitOfNax returns 1:
+    // both M=64 (bm=64) and M=28 (bm=32) route directly to non-split-K NAX qmm.
+    const k: usize = 64;
+    const n: usize = 4096;
+    const w_raw = try core.fresh(.bfloat16, &.{ @intCast(n), @intCast(k) });
+    defer core.release(w_raw);
+    const q4 = try stock.quantize(w_raw, 64, 4);
+    defer for (q4) |t| core.release(t);
+
+    const x64 = try core.fresh(.bfloat16, &.{ 64, @intCast(k) });
+    defer core.release(x64);
+    const x28 = try core.fresh(.bfloat16, &.{ 28, @intCast(k) });
+    defer core.release(x28);
+
+    stock.forget("affine_qmm_t_nax_bfloat16_t_gs_64_b_4_bm32_bn64_bk64_wm2_wn2_alN_true_batch_0");
+    stock.forget("affine_qmm_t_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_true_batch_0");
+
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+
+    core.sealed = false;
+    const y64 = try quantized.quantizedMatmul(x64, q4[0], q4[1], q4[2], .affine, 64, 4);
+    core.release(y64);
+
+    core.sealed = true;
+    const late_before = core.pipelines_late;
+    const y28 = try quantized.quantizedMatmul(x28, q4[0], q4[1], q4[2], .affine, 64, 4);
+    core.release(y28);
+    try core.sync();
+    try t_std.expectEqual(late_before, core.pipelines_late);
+}

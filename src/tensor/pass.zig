@@ -1329,6 +1329,7 @@ pub const Scheduler = struct {
         var n: usize = 0;
         for (self.untimed.items) |done| {
             if (done.cmd.hadFeedbackError()) {
+                self.gpu_last_end = 0;
                 done.cmd.release();
                 n += 1;
                 continue;
@@ -2373,22 +2374,33 @@ test "pass Scheduler readGpuSpans immediately releases errored zero-span Metal 4
     var p1 = dev.beginConcurrent(&rec);
     p1.ensureEncoder();
     const c1 = p1.commitWithTiming(true);
-    c1.waitDone();
-    c1.setTestFeedbackError("simulated MTL4 commit error");
+    {
+        errdefer c1.release();
+        c1.waitDone();
+        c1.setTestFeedbackError("simulated MTL4 commit error");
+        try sched.untimed.append(gpa, .{ .cmd = c1, .phase = 0, .kernels = .{} });
+    }
 
     var p2 = dev.beginConcurrent(&rec);
     p2.ensureEncoder();
     const c2 = p2.commitWithTiming(true);
-    c2.waitDone();
-    // Synchronize c2's FeedbackBox so its timestamps are populated.
-    try t.expect(!c2.failed());
+    {
+        errdefer c2.release();
+        c2.waitDone();
+        // Synchronize c2's FeedbackBox so its timestamps are populated.
+        try t.expect(!c2.failed());
+        try sched.untimed.append(gpa, .{ .cmd = c2, .phase = 0, .kernels = .{} });
+    }
 
-    try sched.untimed.append(gpa, .{ .cmd = c1, .phase = 0, .kernels = .{} });
-    try sched.untimed.append(gpa, .{ .cmd = c2, .phase = 0, .kernels = .{} });
+    // Seed a prior gpu_last_end before c2 to confirm the errored pass resets gpu_last_end
+    // instead of attributing the faulted pass's duration as a GPU idle gap before c2.
+    const c2_span = c2.gpuSpan();
+    if (c2_span[0] > 0.01) sched.gpu_last_end = c2_span[0] - 0.01;
 
     // Even with a large backlog (64), the errored zero-span pass must be released immediately instead of
     // wedging at index 0 and blocking the healthy pass behind it.
     sched.readGpuSpans(&stats, &profiler, 64);
     try t.expectEqual(@as(usize, 0), sched.untimed.items.len);
     try t.expectEqual(@as(u64, 0), stats.gpu_untimed);
+    try t.expectEqual(@as(u64, 0), stats.gpu_gap_ns);
 }
