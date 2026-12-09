@@ -41,7 +41,7 @@ pub const max_repeat: u32 = 1000;
 pub const max_states: usize = 4096;
 pub const max_parse_depth: u16 = 64;
 
-const AssertKind = enum {
+const AssertKind = enum(u3) {
     /// `^` — start of input or immediately after `\n`.
     line_start,
     /// `$` — end of input or immediately before `\n`.
@@ -65,6 +65,13 @@ const Transition = union(enum) {
     epsilon,
     /// Zero-width position assertion evaluated between `prev_byte` and `next_byte`.
     assert: AssertKind,
+};
+
+const EdgeKind = enum(u2) {
+    byte = 0,
+    class = 1,
+    epsilon = 2,
+    assert = 3,
 };
 
 const ByteClass = struct {
@@ -93,26 +100,62 @@ const ByteClass = struct {
     }
 };
 
-const Edge = struct {
-    transition: Transition,
-    /// Target state index.
-    target: StateIndex,
+/// Compact 4-byte CSR edge (`packed struct(u32)`), 3x denser than `{ Transition, StateIndex }`.
+/// Fits 16 edges per 64-byte cache line (32 per 128-byte Apple Silicon cache line).
+const Edge = packed struct(u32) {
+    kind: EdgeKind,
+    /// Target state index (`< max_states == 4096`).
+    target: u12,
+    /// Byte literal (`u8`), class index (`< max_states`), or `AssertKind` (`u3`).
+    payload: u18,
+
+    fn init(t: Transition, target: StateIndex) Edge {
+        std.debug.assert(target < max_states);
+        return switch (t) {
+            .byte => |b| .{ .kind = .byte, .target = @intCast(target), .payload = b },
+            .class => |cls| .{ .kind = .class, .target = @intCast(target), .payload = @intCast(cls) },
+            .epsilon => .{ .kind = .epsilon, .target = @intCast(target), .payload = 0 },
+            .assert => |k| .{ .kind = .assert, .target = @intCast(target), .payload = @backingInt(k) },
+        };
+    }
+
+    inline fn byteVal(self: Edge) u8 {
+        return @truncate(self.payload);
+    }
+
+    inline fn classIdx(self: Edge) usize {
+        return self.payload;
+    }
+
+    inline fn assertKind(self: Edge) AssertKind {
+        return @fromBackingInt(@as(u3, @truncate(self.payload)));
+    }
 };
 
 comptime {
-    std.debug.assert(max_states <= std.math.maxInt(u16));
-    std.debug.assert(max_states % 8 == 0);
+    std.debug.assert(max_states <= (1 << 12));
+    std.debug.assert(max_states % 64 == 0);
+    std.debug.assert(@sizeOf(Edge) == 4);
 }
 
 const StackBitSet = struct {
-    bits: [max_states / 8]u8 = @splat(0),
+    words: [max_states / 64]u64 = undefined,
+
+    /// Zero only the active words for `state_count` via a plain loop (avoids runtime `_bzero`
+    /// call overhead on small NFAs while skipping the unused tail of the 512-byte backing array).
+    inline fn initZeroed(state_count: usize) StackBitSet {
+        var self: StackBitSet = .{};
+        const n_words = (state_count + 63) >> 6;
+        for (0..n_words) |i| self.words[i] = 0;
+        return self;
+    }
 
     inline fn isSet(self: *const StackBitSet, idx: usize) bool {
-        return (self.bits[idx >> 3] >> @intCast(idx & 7)) & 1 == 1;
+        return (self.words[idx >> 6] >> @intCast(idx & 63)) & 1 == 1;
     }
 
     inline fn set(self: *StackBitSet, idx: usize) void {
-        self.bits[idx >> 3] |= @as(u8, 1) << @intCast(idx & 7);
+        self.words[idx >> 6] |= @as(u64, 1) << @intCast(idx & 63);
     }
 };
 
@@ -140,6 +183,8 @@ pub const Nfa = struct {
     edges: []Edge,
     /// Per-state accepting flag; `accept.len == stateCount()`.
     accept: []bool,
+    /// Unique Thompson accepting state index (`accept[accept_state] == true`).
+    accept_state: StateIndex,
     classes: []ByteClass,
     start: StateIndex,
 
@@ -179,24 +224,21 @@ pub const Nfa = struct {
     }
 
     fn hasAccept(self: *const Nfa, states: *const StateSet) bool {
-        var it = states.iterator();
-        while (it.next()) |s| {
-            if (self.accept[s]) return true;
-        }
-        return false;
+        return states.contains(self.accept_state);
     }
 
     /// Returns true if any state in `states` can reach an accepting state at end-of-input
     /// (`(states.prev_byte, null)`) via epsilon and satisfied zero-width assertions.
     /// Zero heap allocations.
     pub fn isAccepting(self: *const Nfa, states: *const StateSet) bool {
-        std.debug.assert(self.stateCount() <= max_states);
-        var visited: StackBitSet = .{};
+        const n_states = self.stateCount();
+        std.debug.assert(n_states <= max_states);
+        if (states.contains(self.accept_state)) return true;
+        var visited: StackBitSet = .initZeroed(n_states);
         var worklist: [max_states]u16 = undefined;
         var sp: usize = 0;
         var it = states.iterator();
         while (it.next()) |s_idx| {
-            if (self.accept[s_idx]) return true;
             if (!visited.isSet(s_idx)) {
                 visited.set(s_idx);
                 worklist[sp] = @intCast(s_idx);
@@ -207,15 +249,16 @@ pub const Nfa = struct {
             sp -= 1;
             const state = worklist[sp];
             for (self.outEdges(state)) |edge| {
-                const follow = switch (edge.transition) {
+                const follow = switch (edge.kind) {
                     .epsilon => true,
-                    .assert => |kind| evalAssert(kind, states.prev_byte, null),
+                    .assert => evalAssert(edge.assertKind(), states.prev_byte, null),
                     .byte, .class => false,
                 };
-                if (follow and !visited.isSet(edge.target)) {
-                    if (self.accept[edge.target]) return true;
-                    visited.set(edge.target);
-                    worklist[sp] = @intCast(edge.target);
+                const target: usize = edge.target;
+                if (follow and !visited.isSet(target)) {
+                    if (target == self.accept_state) return true;
+                    visited.set(target);
+                    worklist[sp] = edge.target;
                     sp += 1;
                 }
             }
@@ -234,10 +277,11 @@ pub const Nfa = struct {
         next: *StateSet,
         worklist: []StateIndex,
     ) void {
-        std.debug.assert(self.stateCount() <= max_states);
+        const n_states = self.stateCount();
+        std.debug.assert(n_states <= max_states);
         next.clear();
         next.prev_byte = byte;
-        var visited: StackBitSet = .{};
+        var visited: StackBitSet = .initZeroed(n_states);
         var sp: usize = 0;
         var it = current.iterator();
         while (it.next()) |s_idx| {
@@ -251,19 +295,20 @@ pub const Nfa = struct {
             sp -= 1;
             const state = worklist[sp];
             for (self.outEdges(state)) |edge| {
-                switch (edge.transition) {
-                    .epsilon => if (!visited.isSet(edge.target)) {
-                        visited.set(edge.target);
-                        worklist[sp] = edge.target;
+                const target: StateIndex = edge.target;
+                switch (edge.kind) {
+                    .epsilon => if (!visited.isSet(target)) {
+                        visited.set(target);
+                        worklist[sp] = target;
                         sp += 1;
                     },
-                    .assert => |kind| if (evalAssert(kind, current.prev_byte, byte) and !visited.isSet(edge.target)) {
-                        visited.set(edge.target);
-                        worklist[sp] = edge.target;
+                    .assert => if (evalAssert(edge.assertKind(), current.prev_byte, byte) and !visited.isSet(target)) {
+                        visited.set(target);
+                        worklist[sp] = target;
                         sp += 1;
                     },
-                    .byte => |b| if (b == byte) next.bits.set(edge.target),
-                    .class => |cls_idx| if (self.classes[cls_idx].contains(byte)) next.bits.set(edge.target),
+                    .byte => if (edge.byteVal() == byte) next.bits.set(target),
+                    .class => if (self.classes[edge.classIdx()].contains(byte)) next.bits.set(target),
                 }
             }
         }
@@ -281,9 +326,9 @@ pub const Nfa = struct {
         var it = current.iterator();
         while (it.next()) |s_idx| {
             for (self.outEdges(s_idx)) |edge| {
-                const matched = switch (edge.transition) {
-                    .byte => |b| b == byte,
-                    .class => |cls_idx| self.classes[cls_idx].contains(byte),
+                const matched = switch (edge.kind) {
+                    .byte => edge.byteVal() == byte,
+                    .class => self.classes[edge.classIdx()].contains(byte),
                     .epsilon, .assert => false,
                 };
                 if (matched) addClosureAt(self, next, worklist, edge.target, byte, next_byte);
@@ -329,14 +374,15 @@ fn addClosureAt(
         sp -= 1;
         const state = worklist[sp];
         for (nfa.outEdges(state)) |edge| {
-            const follow = switch (edge.transition) {
+            const follow = switch (edge.kind) {
                 .epsilon => true,
-                .assert => |kind| evalAssert(kind, prev, next),
+                .assert => evalAssert(edge.assertKind(), prev, next),
                 .byte, .class => false,
             };
-            if (follow and !set.contains(edge.target)) {
-                set.bits.set(edge.target);
-                worklist[sp] = edge.target;
+            const target: StateIndex = edge.target;
+            if (follow and !set.contains(target)) {
+                set.bits.set(target);
+                worklist[sp] = target;
                 sp += 1;
             }
         }
@@ -416,7 +462,7 @@ const Builder = struct {
         const old = self.out.items[from];
         var new = try self.arena.alloc(Edge, old.len + 1);
         @memcpy(new[0..old.len], old);
-        new[old.len] = .{ .transition = t, .target = to };
+        new[old.len] = Edge.init(t, to);
         if (old.len > 0) self.arena.free(old);
         self.out.items[from] = new;
     }
@@ -526,6 +572,7 @@ const Builder = struct {
             .edge_start = edge_start,
             .edges = edges,
             .accept = accept,
+            .accept_state = frag.accept,
             .classes = try self.classes.toOwnedSlice(self.arena),
             .start = frag.start,
         };
@@ -1553,11 +1600,14 @@ fn expectFlatLayout(nfa: *const Nfa) !void {
         if (nfa.accept[s]) accept_count += 1;
     }
     try testing.expectEqual(@as(usize, 1), accept_count);
+    try testing.expect(nfa.accept_state < count_idx);
+    try testing.expect(nfa.accept[nfa.accept_state]);
     // The runs tile the single edge array exactly: no edge lives outside a state's run.
     try testing.expectEqual(@as(usize, prev), nfa.edges.len);
+    try testing.expectEqual(@as(usize, 4), @sizeOf(Edge));
     for (nfa.edges) |edge| {
         try testing.expect(edge.target < count_idx);
-        if (edge.transition == .class) try testing.expect(edge.transition.class < class_count);
+        if (edge.kind == .class) try testing.expect(edge.classIdx() < class_count);
     }
 }
 
