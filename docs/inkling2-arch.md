@@ -11,8 +11,11 @@ through the registry (`arch.zig`, `inkling2_chat.zig`, `inkling2_reply.zig`). Th
 Validated against the CPU oracle on the tiny config (`fixtures/inkling2_small.json`): prefill and incremental
 decode match `inkling2_ref_model.zig`.
 
-NOT yet validated on real output. The rebuilt expert pack (`-v2`, rows interleaved gate/up instead of split in
-halves) is only 22/48 layers; the first pack pairs gate/up wrongly and yields nonsense.
+Validated on real output (2026-12-09) with the rebuilt expert pack (`-v2`, gate/up taken from the interleaved
+rows of `w13`): greedy from "The capital of France is" gives " Paris. It is a beautiful city with many famous
+landmarks", "1, 2, 3, 4, 5," gives " 6, 7, 8, 9,", and "La capital de Puerto Rico es" gives " San Juan. La capital
+de la República Dominicana es Santo". The first pack split `w13` in halves, which pairs gate/up wrongly and yields
+nonsense: use the `-v2` pack.
 
 ## Files
 
