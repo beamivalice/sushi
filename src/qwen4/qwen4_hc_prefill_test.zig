@@ -36,7 +36,7 @@ test "hc prefill: pending write, normalized streams, native inject reduction and
     const rnd = prng.random();
     const eps = mlx.mlx_array_new_float(1e-6);
     defer _ = mlx.mlx_array_free(eps);
-    for ([_][4]c_int{ .{ 2, 17, 4, 2560 }, .{ 1, 65, 4, 2560 }, .{ 1, 513, 4, 2560 }, .{ 1, 17, 1, 128 }, .{ 1, 33, 8, 4096 }, .{ 1, 8703, 4, 2560 } }) |shape| {
+    for ([_][4]c_int{ .{ 2, 17, 4, 2560 }, .{ 1, 65, 4, 2560 }, .{ 1, 513, 4, 2560 }, .{ 1, 17, 1, 128 }, .{ 1, 33, 8, 4096 }, .{ 1, hp.max_seq, 4, 2560 } }) |shape| {
         const b = shape[0];
         const seq = shape[1];
         xfm.config.hc_count = @intCast(shape[2]);

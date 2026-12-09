@@ -264,7 +264,11 @@ pub fn slotRing(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
 }
 
 pub fn neutralChunkWidth(config: *const model_mod.ModelConfig) ?u32 {
-    return config.prefillStartWidth();
+    const sr = @import("../settings_resolve.zig");
+    return switch (sr.chunkBounds(config)) {
+        .bounds => |b| if (b.max_given) @min(b.max, dsv41_config.widest_chunk) else config.prefillStartWidth(),
+        .refused => config.prefillStartWidth(),
+    };
 }
 
 pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {

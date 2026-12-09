@@ -629,7 +629,7 @@ test "every ladder rung the adaptive width can take divides the checkpoint strid
     const t = testing;
     const stride = effectiveSsmCheckpointStride(256, settings_resolve.static_chunk_rungs[0]);
     try t.expect(stride > 0);
-    for ([_]usize{ 8192, 4096, 2048, 1024, PREFILL_CHUNK_FLOOR }) |rung| {
+    for ([_]usize{ 16384, 8192, 4096, 2048, 1024, PREFILL_CHUNK_FLOOR }) |rung| {
         try t.expect(rung <= stride);
         try t.expectEqual(@as(usize, 0), stride % rung);
     }

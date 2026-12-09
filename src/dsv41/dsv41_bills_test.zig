@@ -110,6 +110,12 @@ test "DeepSeek prices its chunk per request: 8192 while the bill fits, then each
     sr.launch = .{ .prefill_chunk_max = 16384 };
     const need_16k = bills_mlx.prefillNeededAtChunk(&config, long, 2048, 16, 16384, .{});
     try t.expectEqual(@as(u32, 16384), bills_mlx.chooseRequestPrefillChunk(&config, long, 2048, 16, need_16k, 512, .{}));
+    // Off-Cooler (--ds41-mlx-engine) with --prefill-chunk-min 16384 must be admitted on a roomy host.
+    sr.launch = .{ .prefill_chunk_min = 16384 };
+    const roomy: u64 = 512 * (@as(u64, 1) << 30);
+    const sized_16k = bills_mlx.resolvePrefillChunk(&config, 16, roomy, 100 * (@as(u64, 1) << 30), 0, 0);
+    try t.expectEqual(@as(u32, 16384), sized_16k);
+    try t.expectEqual(@as(u32, 16384), bills_ledger.loadChunkWithin(bills_ledger.chunkBoundsOf(&config), sized_16k).chunk);
     sr.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
     try t.expectEqual(@as(u32, 512), bills_mlx.chooseRequestPrefillChunk(&config, 8192, 2048, 16, at96, 512, .{}));
     sr.launch = .{};

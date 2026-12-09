@@ -496,6 +496,8 @@ pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
     else switch (settings_resolve.chunkBounds(config)) {
         .bounds => |b| if (b.max_given and !b.raised_by_min)
             @min(b.max, arch_config.staticChunkMax(config))
+        else if (b.raised_by_min)
+            @min(bills_ledger.effectiveLedgerChunkMax(config, b), arch_config.staticChunkMax(config))
         else
             @min(arch_config.staticChunkMax(config), settings_resolve.chunk_rung_top),
         .refused => @min(arch_config.staticChunkMax(config), settings_resolve.chunk_rung_top),
@@ -2931,4 +2933,51 @@ test "issue #483: streamed --loop memory-budget-gb bills loop weights and extra 
         .arena = ArenaStub{ .cfg = &post_load_cfg, .bits = kv_bits },
     });
     try testing.expect(choice_post == .chunk);
+}
+
+test "plannedRamDefaultBeside: min-only prefill_chunk_min = 16384 matches explicit prefill_chunk_max = 16384" {
+    const server_state = @import("server_state.zig");
+    const saved_max = settings_resolve.launch.prefill_chunk_max;
+    const saved_min = settings_resolve.launch.prefill_chunk_min;
+    const saved_ctx = server_state.server_config.max_context_size;
+    defer {
+        settings_resolve.launch.prefill_chunk_max = saved_max;
+        settings_resolve.launch.prefill_chunk_min = saved_min;
+        server_state.server_config.max_context_size = saved_ctx;
+    }
+    server_state.server_config.max_context_size = 0;
+
+    var cfg: ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .max_position_embeddings = 1_048_576,
+        .num_hidden_layers = 48,
+        .full_attention_interval = 4,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .serve_defaults = .{ .context = 262_144 },
+        .expert_streaming = true,
+        .cooler = .{ .for_test = true },
+    };
+    cfg.prefix_cache.stamped = true;
+    cfg.prefix_cache.plan = .{
+        .disk = .{ .mode = .off, .bytes = 0, .source = .flag },
+        .ram = .{ .enabled = true, .bytes = 1 << 30, .source = .flag },
+    };
+
+    settings_resolve.launch.prefill_chunk_max = 16384;
+    settings_resolve.launch.prefill_chunk_min = null;
+    const explicit_16k = plannedRamDefaultBeside(&cfg);
+
+    settings_resolve.launch.prefill_chunk_max = null;
+    settings_resolve.launch.prefill_chunk_min = 16384;
+    const min_only_16k = plannedRamDefaultBeside(&cfg);
+
+    try testing.expectEqual(@as(u64, 16384), bills_ledger.chunkBeforeLoad(&cfg));
+    try testing.expectEqual(explicit_16k, min_only_16k);
 }

@@ -664,3 +664,34 @@ test "R5B-04b: step5 checkpointCap keeps copy_cap when RAM and SSD prefix tiers 
     const terms = ledgerTerms(&cfg, 8, 4096).?;
     try testing.expectEqual(server_state.disk_writer_permit_bytes, terms.copy_cap);
 }
+
+test "step5: scores_picked_keys gives chunkCeiling == 16384 and accepts prefill_chunk_min = 16384 despite head_dim == 192" {
+    const a = testing.allocator;
+    const settings_resolve = @import("../settings_resolve.zig");
+    const model_parse = @import("../model_parse.zig");
+    const arch_flags = @import("../arch/flags.zig");
+    const model_settings = @import("../model_settings.zig");
+    const saved = settings_resolve.launch;
+    defer settings_resolve.launch = saved;
+    settings_resolve.launch = .{};
+
+    const json = try step5_config.allocReleaseConfigJson(a);
+    defer a.free(json);
+    var cfg = try model_parse.parseConfigFromJson(a, json);
+    defer cfg.deinit(a);
+    try testing.expectEqual(@as(u32, 192), cfg.head_dim);
+    try testing.expectEqual(@as(u32, 0), cfg.prefillScoreHeadDim());
+    try testing.expectEqual(@as(u32, 16384), settings_resolve.chunkCeiling(&cfg));
+
+    cfg.overrides.prefill_chunk_min = 16384;
+    const picked = settings_resolve.chunkBounds(&cfg);
+    try testing.expect(picked == .bounds);
+    try testing.expectEqual(@as(u32, 16384), picked.bounds.min);
+    try testing.expectEqual(@as(u32, 16384), picked.bounds.max);
+    try testing.expect(picked.bounds.raised_by_min);
+
+    var buf: [200]u8 = undefined;
+    const fit = arch_flags.settingsFit(&cfg);
+    try testing.expectEqual(@as(u32, 16384), fit.prefill_chunk_ceiling);
+    try testing.expect(model_settings.refuseEdits(fit, null, &.{.{ .key = "prefill_chunk_min", .value = .{ .integer = 16384 } }}, &buf) == null);
+}
