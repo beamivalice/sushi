@@ -42,11 +42,6 @@ pub fn aliasEngineForServingWith(comptime AliasEngine: type, engine: ?*AliasEngi
     return null;
 }
 
-/// Logs a narrow or wide arena overflow refusal when `core.refused_wide` is latched and returns `true`.
-pub fn logWideRefusal(log_tag: []const u8, rows: usize, at: usize, region_rows: usize) bool {
-    return @import("dispatch.zig").logArenaRefusal(log_tag, rows, at, region_rows);
-}
-
 /// Logs the standard static-arena ready summary after `ArenaHost.mount`.
 pub fn logArenaReady(log_tag: []const u8, layout: region.Layout, narrow_bytes: u64, wide_rows: usize) void {
     log.info("{s} arena ready: wide scratch {d} KB, host ring {d} KB x {d}; own narrow {d} KB (wide chunk {d})\n", .{

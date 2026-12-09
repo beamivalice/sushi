@@ -684,7 +684,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   tensors (0.93 GB BF16, 0.63 GB at affine 8 with its grids; billed in the streamed split as stored). Attention scores
   512 query rows at a time and each stage runs in a scope of its own, so an encode holds the stream and one stage's
   buffers. For standalone scratch/test checks, `hy4_media.scratchBytes` calls `hy4_vision.encodeHeldBytes` to replay
-  the encode's buffers per pool size class, an affine product with its split-K partials (`quantized.partialsBytesHere`;
+  the encode's buffers per pool size class, an affine product with its split-K partials (`quantized.partialsBytesMost`;
   a pass frees them only when handed over); a test holds the measured held peak under it and within 5% of it, BF16 and
   affine. Live request admission bills via `hy4_media.mediaBill` -> `hy4_encode_plan.mediaBytes(v, rows) +| input_bytes`.
   The rows splice inside the model's pass, `offset` rows on from earlier chunks; an image id with no row left is a plain token.

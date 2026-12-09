@@ -317,10 +317,6 @@ pub const Manager = struct {
         return na.buffer.allocatedSize();
     }
 
-    pub fn narrowArenaLayout(na: *const NarrowArena) plan_region.Layout {
-        return na.layout;
-    }
-
     pub fn isSuspended(self: *const Manager) bool {
         return self.suspended_depth > 0;
     }

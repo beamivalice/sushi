@@ -220,11 +220,6 @@ pub fn recordChecked(
     return zeros.traces;
 }
 
-pub fn freeTraces(gpa: std.mem.Allocator, traces: []plan_trace.Trace) void {
-    var passes: plan.probe.Passes = .{ .gpa = gpa, .traces = traces };
-    passes.deinit();
-}
-
 /// Measures the shared wide region (`scratch`, `host`) across all `grids`.
 pub fn need(
     gpa: std.mem.Allocator,

@@ -1,7 +1,7 @@
 //! Arch-neutral Sushi Cooler recurrent-depth loop ops:
 //! - Fused mixed-precision LoRA (`loraDown`, `loraDownStream`, `loraUpAdd`, `loraUpAddInto`,
 //!   `loraAdd`, `loraAddInto`, `loraUpAddRowMajor`, `loraAddRowMajor`, `loraUpPairSwiglu`,
-//!   `loraUpPairSwigluStacked`, `loraUpAddRmsNorm`, `loraUpAddExpand`, `loraAddExpand`,
+//!   `loraUpPairSwigluStacked`, `loraUpAddRmsNorm`, `loraAddExpand`,
 //!   `loraUpAddRope`, `loraUpAddRopeInto`) with
 //!   zero `astype(x -> f32)`, zero hot-path transposes, and optional 0-B in-place writes over `base`.
 //! - Fused workspace entry (`entryNormConcat` -> `loraDownStream` -> `entryUpMix`/`entryUpMixInto`,
@@ -118,7 +118,7 @@ pub const HcExpand = struct {
     comb: A,
 };
 
-/// Maximum hyper-connection stream count supported by `loraUpAddExpand` / `loraAddExpand`.
+/// Maximum hyper-connection stream count supported by `loraAddExpand`.
 pub const expand_max_hc: usize = 8;
 
 /// Maximum hidden width served by the single-dispatch register-cached `loraUpAddRmsNorm` kernel.
@@ -2163,7 +2163,7 @@ pub fn loraUpAddRmsNorm(
 
 fn validateExpand(expand: HcExpand, l: usize, n: usize) !usize {
     const xdt = mlx.mlx_array_dtype(expand.x);
-    if (!isFloatDtype(xdt)) return core.refusing("loraUpAddExpand requires float16/bfloat16/float32 expand stream", error.TensorDtype);
+    if (!isFloatDtype(xdt)) return core.refusing("loraAddExpand requires float16/bfloat16/float32 expand stream", error.TensorDtype);
     try requireF32(expand.post);
     try requireF32(expand.comb);
     const xsh = mlx.getShape(expand.x);
@@ -2205,29 +2205,7 @@ fn loraUpAddExpandDispatch(s: S, base: A, mid: A, b: A, scale: f32, round: Round
     return outs[0];
 }
 
-/// Fused LoRA up-add + hyper-connection stream expand (`[L, HC, N]`, `HC in 1..8`) in 1 dispatch.
-/// Computes `y = loraUpAdd(base, mid, b, scale, round, dtype(expand.x))` in registers, then
-/// `out[r, i, n] = cast<XT>(fma(post[r, i], y[r, n], sum_j fma(comb[r, j, i], x[r, j, n], acc)))`.
-pub fn loraUpAddExpand(s: S, base: A, mid: A, b: A, scale: f32, round: Round, expand: HcExpand) !A {
-    const dt = mlx.mlx_array_dtype(base);
-    const wdt = mlx.mlx_array_dtype(b);
-    if (!isFloatDtype(dt) or !isFloatDtype(wdt)) return core.refusing("loraUpAddExpand requires float16/bfloat16/float32 operands", error.TensorDtype);
-    try requireF32(mid);
-
-    const bsh = mlx.getShape(base);
-    const msh = mlx.getShape(mid);
-    const wsh = mlx.getShape(b);
-    if (bsh.len != 2 or msh.len != 2 or wsh.len != 2) return error.TensorShape;
-    if (bsh[0] <= 0 or bsh[1] <= 0 or msh[1] <= 0) return error.TensorShape;
-    if (msh[0] != bsh[0] or wsh[0] != msh[1] or wsh[1] != bsh[1]) return error.TensorShape;
-
-    const l: usize = @intCast(bsh[0]);
-    const n: usize = @intCast(bsh[1]);
-    const hc = try validateExpand(expand, l, n);
-    return loraUpAddExpandDispatch(s, base, mid, b, scale, round, expand, l, n, hc);
-}
-
-/// Fused 2-dispatch LoRA (`loraDown` + `loraUpAddExpand`) with HC stream expand (`[L, HC, N]`).
+/// Fused 2-dispatch LoRA (`loraDown` + `loraUpAddExpandDispatch`) with HC stream expand (`[L, HC, N]`).
 /// When `pair.zero` or `pair.scale == 0.0`, skips `loraDown` and expands `base` directly in 1 dispatch.
 pub fn loraAddExpand(s: S, base: A, x_in: A, pair: LoraPair, expand: HcExpand) !A {
     const dt = mlx.mlx_array_dtype(base);

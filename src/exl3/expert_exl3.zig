@@ -6,7 +6,6 @@ pub const TILE_VALUES: usize = TILE * TILE;
 pub const HAD_DIM: usize = 128;
 pub const HAD_SCALE: f32 = 0.08838834764831845;
 pub const K4: u32 = 4;
-pub const K4_PACKED: usize = TILE_VALUES * K4 / 16;
 pub const MCG_MULT: u32 = 0xCBAC1FED;
 pub const MUL1_MULT: u32 = 0x83DCD12D;
 

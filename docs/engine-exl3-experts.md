@@ -778,8 +778,8 @@ the fold leaves of the shared stage is those GEMMs (2.2 to 2.6 ms of a 2048-row 
   release geometry (5120/2304, 384 experts in five groups, SPEC1 n64 shared). A deliberately wrong arm (the SwiGLU rounding
   left out of one lane) fails both tests.
 - **Served path** (proven at 0e709341, then the test went): the tiny STQ pack's two wide chunks (20 rows, then the rest)
-  ran with `Model.shared_fold` off and on; the fold was taken on the second arm only (`rate_groups.prefillFoldedCount`),
-  and the logits and the captured state were byte-equal; the wrong-arm SwiGLU failed it.
+  ran with `Model.shared_fold` off and on; the fold was taken on the second arm only, and the logits and the captured
+  state were byte-equal; the wrong-arm SwiGLU failed it.
 - **Per layer** (`sushi-ubench run dsv41.shared_prefill`, 73aac2a9, ReleaseFast, GPU lock, QUIET, `taskpolicy -a`, AC, fans
   auto, die 49 C at start, median of 7 interleaved rounds of 16 steps, synthetic uniform top-6 routes, us; the L5 and L23
   2048-row rungs ran at 80+ C):

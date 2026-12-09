@@ -3480,7 +3480,7 @@ fn laneChainBytesMatch(n: u32, dec: exl3.Decode, rows: usize, seed: u64) !void {
     const old = try clampedSortedReference(s, x, a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], a[7], a[9], 8, 10, .bfloat16);
     defer _ = mlx.mlx_array_free(old);
     const lanes = kernels.lane_decode_dispatches;
-    const got = try kernels.moeSwigluClamped(s, x, a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], a[7], a[9], 8, 10, .bfloat16);
+    const got = try kernels.moeSwigluClampedWithShared(s, x, a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], a[7], a[9], 8, 10, .bfloat16, null);
     defer _ = mlx.mlx_array_free(got);
     try std.testing.expectEqual(lanes + @as(usize, if (dec.codebook.servesLaneFastPaths()) 2 else 0), kernels.lane_decode_dispatches);
     var cs: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
@@ -4327,7 +4327,7 @@ test "exl3 clamped routing takes the lane kernels and preserves staged bytes at 
             const old = try clampedSortedReference(s, xa, tr, sc, sc, tr, sc, sc, tr, sc, sc, sl, ws, topk, 10, dtype);
             defer _ = mlx.mlx_array_free(old);
             const lanes = kernels.lane_decode_dispatches;
-            const got = try kernels.moeSwigluClamped(s, xa, tr, sc, sc, tr, sc, sc, tr, sc, sc, sl, ws, topk, 10, dtype);
+            const got = try kernels.moeSwigluClampedWithShared(s, xa, tr, sc, sc, tr, sc, sc, tr, sc, sc, sl, ws, topk, 10, dtype, null);
             defer _ = mlx.mlx_array_free(got);
             const lane_rows = dtype == .bfloat16 and rows <= kernels.DECODE_ROWS_MAX;
             try std.testing.expectEqual(lanes + @as(usize, if (lane_rows) 2 else 0), kernels.lane_decode_dispatches);
@@ -4401,7 +4401,7 @@ test "exl3 clamped routing preserves GLM production width bytes" {
         const old = try clampedSortedReference(s, x, a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], sl, sc, 8, 10, .bfloat16);
         defer _ = mlx.mlx_array_free(old);
         const lanes = kernels.lane_decode_dispatches;
-        const got = try kernels.moeSwigluClamped(s, x, a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], sl, sc, 8, 10, .bfloat16);
+        const got = try kernels.moeSwigluClampedWithShared(s, x, a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], sl, sc, 8, 10, .bfloat16, null);
         defer _ = mlx.mlx_array_free(got);
         // Decode widths take the lane gate/up and lane down kernels at every window.
         try std.testing.expectEqual(lanes + @as(usize, if (rows <= kernels.DECODE_ROWS_MAX) 2 else 0), kernels.lane_decode_dispatches);
@@ -4578,7 +4578,7 @@ fn clampedWindowBytes(hidden: usize, inter: usize, n: u32, aligned: bool) !void 
         const reference = try clampedSortedReference(s, x, v[0], v[3], v[4], v[1], v[3], v[4], v[2], v[5], v[6], slots, v[9], topk, 10, .bfloat16);
         defer _ = mlx.mlx_array_free(reference);
         kernels.resetFusedDispatchCount();
-        const actual = try kernels.moeSwigluClamped(s, x, v[0], v[3], v[4], v[1], v[3], v[4], v[2], v[5], v[6], slots, v[9], topk, 10, .bfloat16);
+        const actual = try kernels.moeSwigluClampedWithShared(s, x, v[0], v[3], v[4], v[1], v[3], v[4], v[2], v[5], v[6], slots, v[9], topk, 10, .bfloat16, null);
         defer _ = mlx.mlx_array_free(actual);
         try std.testing.expectEqual(@as(u32, 4), kernels.fusedDispatchCount());
         refs[pattern] = mlx.mlx_array_new();
@@ -4696,7 +4696,7 @@ test "exl3 paired cooperative projections preserve GLM width and mixed rate fall
         try mlx.check(mlx.mlx_astype(&x, v[8], .bfloat16, s));
         const expected = try clampedSortedReference(s, x, v[0], v[3], v[4], mixed_up, v[3], v[4], v[2], v[5], v[6], v[7], v[9], 8, 10, .bfloat16);
         defer _ = mlx.mlx_array_free(expected);
-        const actual = try kernels.moeSwigluClamped(s, x, v[0], v[3], v[4], mixed_up, v[3], v[4], v[2], v[5], v[6], v[7], v[9], 8, 10, .bfloat16);
+        const actual = try kernels.moeSwigluClampedWithShared(s, x, v[0], v[3], v[4], mixed_up, v[3], v[4], v[2], v[5], v[6], v[7], v[9], 8, 10, .bfloat16, null);
         defer _ = mlx.mlx_array_free(actual);
         var ef = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ef);
@@ -4883,7 +4883,7 @@ test "exl3 clamped decode adds the shared expert in the finish reduce to the byt
     defer _ = mlx.mlx_array_free(shared);
     try mlx.check(mlx.mlx_multiply(&shared, x, x, s));
     const plain_start = kernels.fused_dispatches;
-    const routed = try kernels.moeSwigluClamped(s, x, a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], a[7], a[9], 8, 10, .bfloat16);
+    const routed = try kernels.moeSwigluClampedWithShared(s, x, a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], a[7], a[9], 8, 10, .bfloat16, null);
     defer _ = mlx.mlx_array_free(routed);
     const plain = kernels.fused_dispatches - plain_start;
     var want = mlx.mlx_array_new();
@@ -4906,7 +4906,7 @@ test "exl3 clamped decode adds the shared expert in the finish reduce to the byt
 fn oneRowChain(s: mlx.mlx_stream, f: *const kernels.MoeFixture, x: mlx.mlx_array, limit: c_int, off: bool) !mlx.mlx_array {
     kernels.one_row_coop_off = off;
     const a = f.arrays;
-    const y = try kernels.moeSwigluClamped(s, x, a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], a[7], a[9], 8, limit, .bfloat16);
+    const y = try kernels.moeSwigluClampedWithShared(s, x, a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], a[7], a[9], 8, limit, .bfloat16, null);
     defer _ = mlx.mlx_array_free(y);
     var y32 = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(y32);
@@ -4948,7 +4948,7 @@ test "exl3 STQ shared expert at DeepSeek's shape: a one-row chain gives row 0 of
         defer _ = mlx.mlx_array_free(scores);
         try mlx.check(mlx.mlx_slice(&scores, a[9], &[_]c_int{0}, 1, &[_]c_int{rows}, 1, &[_]c_int{1}, 1, s));
         const before = kernels.one_row_coop_dispatches;
-        const y = try kernels.moeSwigluClamped(s, part, a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], slots, scores, 1, 10, .bfloat16);
+        const y = try kernels.moeSwigluClampedWithShared(s, part, a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], slots, scores, 1, 10, .bfloat16, null);
         defer _ = mlx.mlx_array_free(y);
         var y32 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(y32);

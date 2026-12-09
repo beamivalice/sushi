@@ -68,11 +68,6 @@ pub fn median(times: []u64) f64 {
     return @floatFromInt(times[times.len / 2]);
 }
 
-/// The fastest round: a box shared with another GPU job shows its best case there, a quiet box its median.
-pub fn fastest(times: []u64) f64 {
-    return @floatFromInt(std.mem.min(u64, times));
-}
-
 /// GB/s a call reads `bytes` at in `us`.
 pub fn gbps(bytes: f64, us: f64) f64 {
     return bytes / us / 1e3;

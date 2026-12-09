@@ -989,22 +989,6 @@ pub fn parseShardUnit(unit_name: []const u8) ParsedShard {
     return .{ .base = unit_name[0..p_pos], .idx = idx, .count = count };
 }
 
-/// Emits one `KernelSpec` inside `namespace k_<ns_idx> { ... }` with exact buffer layout,
-/// FC bindings, template instantiations, and macro cleanup. When `shard_count > 1`, only
-/// instantiations assigned to `shard_idx` (via `*inst_cursor % shard_count`) and their
-/// referenced IO signatures are emitted; specs with zero matching instantiations emit nothing.
-pub fn emitSpecSharded(
-    out: *std.ArrayList(u8),
-    a: std.mem.Allocator,
-    ks: *const KernelSpec,
-    ns_idx: usize,
-    shard_idx: usize,
-    shard_count: usize,
-    inst_cursor: *usize,
-) !void {
-    try emitSpecShardedCached(out, a, ks, ns_idx, shard_idx, shard_count, inst_cursor, null);
-}
-
 fn emitSpecShardedCached(
     out: *std.ArrayList(u8),
     a: std.mem.Allocator,
@@ -1264,11 +1248,6 @@ fn appendTemplateArgs(out: *std.ArrayList(u8), a: std.mem.Allocator, ks: *const 
     }
 }
 
-pub fn emitSpec(out: *std.ArrayList(u8), a: std.mem.Allocator, ks: *const KernelSpec, ns_idx: usize) !void {
-    var cursor: usize = 0;
-    try emitSpecSharded(out, a, ks, ns_idx, 0, 1, &cursor);
-}
-
 /// Counts the valid instantiations of `ks` (fast, zero source generation; used for LPT shard balancing).
 pub fn countSpecInsts(ks: *const KernelSpec) !usize {
     const Counter = struct {
@@ -1377,9 +1356,4 @@ pub fn emitSpecsUnitSharded(
     shard_count: usize,
 ) !void {
     try emitSpecListsSharded(out, a, is_nax, &.{specs}, mode, shard_idx, shard_count);
-}
-
-/// Emits all specs in `specs` matching `is_nax` into a complete `.metal` unit.
-pub fn emitSpecsUnit(out: *std.ArrayList(u8), a: std.mem.Allocator, specs: []const KernelSpec, is_nax: bool) !void {
-    try emitSpecsUnitSharded(out, a, specs, is_nax, .by_inst, 0, 1);
 }

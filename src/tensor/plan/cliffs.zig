@@ -11,7 +11,6 @@ const exl3_policy = @import("sushi_exl3").policy;
 
 pub const project_rows_max: usize = @intCast(exl3_policy.PROJECT_ROWS_MAX);
 pub const bf16_nax_max: usize = @intCast(exl3_policy.ROWS_NAX_BF16_MAX);
-pub const decode_rows_max: usize = exl3_policy.DECODE_ROWS_MAX;
 
 fn appendUnique(out: []usize, len: *usize, value: usize, min_val: usize) void {
     if (value < min_val) return;

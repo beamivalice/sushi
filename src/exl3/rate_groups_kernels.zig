@@ -1319,8 +1319,8 @@ const PREFILL_PAIR_PREP_I8_BASE: [:0]const u8 = src_f16.metalReplaceFound(
 
 pub const SHARED_PREFILL_PREP_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(PREFILL_PAIR_PREP_I8_BASE, "const uint orig = uint(order[slot]);", "const uint orig = slot;");
 
-/// Multi-row (4 SGs x 8 rows = 32 rows/TG) `MID_PLANES_SOURCE` caching `svhg`/`svhu`/`suhd` and
-/// plane pointers across consecutive sorted slots of the same expert; bit-exact with `MID_PLANES_SOURCE`.
+/// Multi-row (4 SGs x 8 rows = 32 rows/TG) mid caching `svhg`/`svhu`/`suhd` and plane pointers across
+/// consecutive sorted slots of the same expert.
 const MID_PLANES_MULTI_BASE: [:0]const u8 =
     \\const uint block = uint(threadgroup_position_in_grid.x);
     \\const uint sg = uint(simdgroup_index_in_threadgroup);
@@ -1557,7 +1557,7 @@ pub const MID_PLANES_MULTI_SOURCE: [:0]const u8 =
     \\}
 ;
 
-/// Multi-row (4 SGs x 8 rows = 32 rows/TG) `SHARED_MID_SOURCE` loading `svhg`/`svhu`/`suhd` once per SG.
+/// Multi-row (4 SGs x 8 rows = 32 rows/TG) shared mid loading `svhg`/`svhu`/`suhd` once per SG.
 pub const SHARED_MID_MULTI_SOURCE: [:0]const u8 =
     \\const uint block = uint(threadgroup_position_in_grid.x);
     \\const uint sg = uint(simdgroup_index_in_threadgroup);
@@ -1688,22 +1688,7 @@ pub const MID_PLANES_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
 
 pub const SHARED_MID_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(SHARED_MID_MULTI_SOURCE, yd_f16_store, src_i8.i8QuantBlock("yd", "yd_s", "d", "ODIM", "xb", "false"));
 
-/// `MID_SOURCE` reading the gate and up rows from the plane of the row's rate group (`ig0..`, `iu0..`) instead of a
-/// combined one.
-pub const MID_PLANES_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
-    src_f16.MID_SOURCE,
-    "if (eid >= uint(svhg_shape[0])) return;",
-    "if (eid >= uint(svhg_shape[0])) return;\nconst uint pg = meta[eid * 8u + 3u];\nconst device half *ig;\nconst device half *iu;\n" ++ planePick("ig", "ig") ++ planePick("iu", "iu"),
-);
-
-/// The shared expert's SwiGLU as the forward builds it from the shared linears' bf16 outputs: f32 ops, rounded to bf16
-/// once more before the down projection.
-pub const SHARED_MID_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(
-    src_f16.MID_SOURCE,
-    "const uint eid = uint(slots[slot]);",
-    "",
-), "if (eid >= uint(svhg_shape[0])) return;", ""), "const size_t sb = (size_t)eid * (size_t)(ODIM) + base;", "const size_t sb = base;"), "v = float4(float(iu[xb + lane]),", "g0 = float(bfloat16_t(g0)); g1 = float(bfloat16_t(g1)); g2 = float(bfloat16_t(g2)); g3 = float(bfloat16_t(g3));\nv = float4(float(iu[xb + lane]),"), "if constexpr (CLAMP_LIMIT > 0) {", "u0 = float(bfloat16_t(u0)); u1 = float(bfloat16_t(u1)); u2 = float(bfloat16_t(u2)); u3 = float(bfloat16_t(u3));\nif constexpr (CLAMP_LIMIT > 0) {"), "const float h0 = silu0 * u0;", "const float h0 = float(bfloat16_t(silu0 * u0));"), "const float h1 = silu1 * u1;", "const float h1 = float(bfloat16_t(silu1 * u1));"), "const float h2 = silu2 * u2;", "const float h2 = float(bfloat16_t(silu2 * u2));"), "const float h3 = silu3 * u3;", "const float h3 = float(bfloat16_t(silu3 * u3));");
-
+/// The token prepare's own arm: reads the row's own slot, and drops the shared expert's `eid` guard.
 pub const SHARED_PREPARE_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
     src_f16.metalReplaceFound(src_f16.TOKEN_PAIR_PREPARE_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;"),
     "if (eid >= uint(suhg_shape[0])) return;",
