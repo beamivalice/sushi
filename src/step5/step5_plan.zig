@@ -8,6 +8,7 @@ const mlx = @import("../mlx.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
+const envelope_hash = @import("../tensor/plan/envelope_hash.zig");
 const log = @import("../log.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
@@ -1628,47 +1629,10 @@ pub fn expertRatesHash(m: *const Model) [16]u8 {
 }
 
 pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
-    var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, in.manifest_key, in.reach, in.joined, joined_rows_max);
-    cooler_pipelines.addEnvelopeKv(&d, "kv ", in.kv);
-    d.addInt("has drafter", @intFromBool(in.has_drafter));
-    d.addInt("mtp layers", in.mtp_layers);
-    d.addInt("keep hidden", @intFromBool(in.keep_hidden));
-    d.addInt("serves requests", @intFromBool(in.serves_requests));
-    d.addInt("has encode", @intFromBool(in.has_encode));
-    d.addInt("max patches", in.max_patches);
-    d.addInt("vision layers", in.vision.layers);
-    d.addInt("vision width", in.vision.width);
-    d.addInt("vision heads", in.vision.heads);
-    d.addInt("vision patch", in.vision.patch_size);
-    d.addInt("vision image_size", in.vision.image_size);
-    d.addInt("vision out", in.vision.out_hidden);
-    d.addInt("vision mlp_inter", in.vision.mlp_inter);
-    d.addInt("vision quant bits", if (in.vision.quant) |q| q.bits else 0);
-    d.addInt("vision quant group", if (in.vision.quant) |q| q.group else 0);
-    d.addInt("has suppress", @intFromBool(in.has_suppress));
-    d.addInt("alignment", in.alignment);
-    d.addInt("guard", in.guard);
-    cooler_pipelines.addEnvelopeStreaming(&d, .{
-        .streamed = in.streamed,
-        .resident = in.resident,
-        .slots_per_layer = in.slots_per_layer,
-        .drop_n = in.drop_n,
-        .cache_bias_on = in.cache_bias_on,
-        .pick_tolerance_on = in.pick_tolerance_on,
-        .borrow_from = in.borrow_from,
-    });
-    d.addInt("embed gpu", @intFromBool(in.embed_gpu));
-    d.addInt("lm head stq", @intFromBool(in.lm_head_stq));
-    d.addInt("trunk stq", @intFromBool(in.trunk_stq));
-    d.addInt("trunk dec", in.trunk_dec_code);
-    d.addInt("expert stq", @intFromBool(in.expert_stq));
-    d.addInt("expert dec", in.expert_dec_code);
-    d.addInt("kernels on", @intFromBool(in.kernels_on));
-    d.addInt("attn force nax", in.attn_force_nax);
-    d.addInt("image id", in.image_id);
-    d.addInt("prefetch lead", in.prefetch_lead_rows);
-    d.add("trunk rates", &in.trunk_rates_hash);
-    d.add("expert rates", &in.expert_rates_hash);
+    var norm = in;
+    norm.joined = if (in.joined > 1) @min(in.joined, joined_rows_max) else 0;
+    var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, norm.manifest_key, norm.reach, norm.joined, joined_rows_max);
+    envelope_hash.hashStruct(&d, norm);
     return d.final();
 }
 

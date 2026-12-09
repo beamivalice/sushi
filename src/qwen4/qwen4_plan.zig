@@ -7,6 +7,7 @@ const core = @import("../tensor/core.zig");
 const arena_host = @import("../tensor/plan/arena_host.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
+const envelope_hash = @import("../tensor/plan/envelope_hash.zig");
 const kv_cache = @import("../kv_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const kv_quant = @import("../kv_quant.zig");
@@ -1575,84 +1576,22 @@ fn layerTypesHash(xfm: *const Trunk) [16]u8 {
 }
 
 pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
-    var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, in.manifest_key, in.reach, in.joined, MAX_BATCH_ROWS);
-    cooler_pipelines.addEnvelopeKv(&d, "kv ", in.kv);
-    cooler_pipelines.addEnvelopeKv(&d, "mtp kv ", in.mtp_head_kv);
-    d.addInt("has mtp", @intFromBool(in.has_mtp));
+    var norm = in;
+    norm.joined = if (in.joined > 1) @min(in.joined, MAX_BATCH_ROWS) else 0;
+    norm.ids_cap = @max(in.ids_cap, 0);
+    norm.logits_rows = @max(in.logits_rows, 0);
+    if (!norm.loop_active) {
+        norm.loop_depth = 1;
+        norm.loop_cd_armed = false;
+        norm.loop_cd_ref = 0;
+        norm.loop_cd_rms_mode = 0;
+        norm.loop_s_hat_mode = 0;
+        norm.loop_digest = 0;
+    }
+    var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, norm.manifest_key, norm.reach, norm.joined, MAX_BATCH_ROWS);
     d.addInt("mtp max depth", mtp_mod.MAX_DEPTH);
-    d.addInt("max concurrent", in.max_concurrent);
-    d.addInt("sched batches", @intFromBool(in.sched_batches));
-    d.addInt("has vision", @intFromBool(in.has_vision));
-    d.addInt("has encode", @intFromBool(in.has_encode));
-    d.addInt("vision quantized", @intFromBool(in.vision_quantized));
-    d.addInt("vision bf16", @intFromBool(in.vision_bf16));
-    d.addInt("max patches", in.max_patches);
-    d.addInt("vision depth", in.vision_depth);
-    d.addInt("vision hidden", in.vision_hidden);
-    d.addInt("vision heads", in.vision_heads);
-    d.addInt("vision inter", in.vision_inter);
-    d.addInt("vision merge", in.vision_merge);
-    d.addInt("vision out", in.vision_out_hidden);
-    d.addInt("vision attn rows", in.vision_attn_rows);
-    d.addInt("vision feat", in.vision_feat);
-    d.addInt("vision eval per block", @intFromBool(in.vision_eval_per_block));
-    d.addInt("has suppress", @intFromBool(in.has_suppress));
-    d.addInt("alignment", in.alignment);
-    d.addInt("guard", in.guard);
-    d.addInt("ids cap", @intCast(@max(in.ids_cap, 0)));
-    d.addInt("logits rows", @intCast(@max(in.logits_rows, 0)));
-    d.addInt("gdn state dtype", in.gdn_state_dtype);
-    d.addInt("gdn gate dtype", in.gdn_gate_dtype);
-    d.addInt("yarn active", @intFromBool(in.yarn_active));
-    d.addInt("indexer ratio", in.indexer_compress_ratio);
-    d.addInt("indexer heads", in.indexer_n_heads);
-    d.addInt("indexer hd", in.indexer_head_dim);
-    d.addInt("hc count", in.hc_count);
-    d.addInt("hc lowrank", in.hc_lowrank);
-    d.addInt("ple dim", in.ple_embed_dim);
-    d.addInt("ple layer", @as(u32, @bitCast(in.ple_layer_idx)));
-    d.addInt("inter", in.intermediate_size);
-    d.addInt("shared inter", in.shared_expert_intermediate_size);
-    d.addInt("kv heads", in.num_key_value_heads);
-    d.addInt("head dim", in.head_dim);
-    d.addInt("lin kh", in.linear_num_key_heads);
-    d.addInt("lin vh", in.linear_num_value_heads);
-    d.addInt("lin kd", in.linear_key_head_dim);
-    d.addInt("lin vd", in.linear_value_head_dim);
-    d.addInt("lin conv", in.linear_conv_kernel_dim);
-    d.addInt("kda sigmoid", @intFromBool(in.kda_sigmoid_out_gate));
-    d.addInt("ngram size", in.ngram_size);
-    d.addInt("ple conv", in.ple_conv_kernel);
-    d.addInt("image id", in.image_token_id);
-    cooler_pipelines.addEnvelopeStreaming(&d, .{
-        .streamed = in.streamed,
-        .resident = in.resident,
-        .slots_per_layer = in.slots_per_layer,
-        .drop_n = in.drop_n,
-        .cache_bias_on = in.cache_bias_on,
-        .pick_tolerance_on = in.pick_tolerance_on,
-        .borrow_from = in.borrow_from,
-    });
-    d.addInt("dflash loaded", @intFromBool(in.dflash_loaded));
-    if (in.dflash_loaded) d.addInt("dflash verify max", @import("../sampler_draw.zig").max_rows);
-    d.addInt("stream f32", @intFromBool(in.stream_f32));
-    d.addInt("decode ladder", in.decode_async_ladder);
-    d.addInt("qsa gather flags", in.qsa_gather_flags);
-    d.addInt("qsa nax", @intFromBool(in.qsa_nax_enabled));
-    d.addInt("int8 nax flags", in.int8_nax_flags);
-    d.addInt("qsa score sheet", in.qsa_score_sheet_budget);
-    d.addInt("top k", in.num_experts_per_tok);
-    d.addInt("partial rotary", in.partial_rotary_bits);
-    d.add("layer types", &in.layer_types_hash);
-    cooler_pipelines.addEnvelopeLoop(&d, .{
-        .active = in.loop_active,
-        .depth = in.loop_depth,
-        .cd_armed = in.loop_cd_armed,
-        .cd_ref = in.loop_cd_ref,
-        .cd_rms_mode = in.loop_cd_rms_mode,
-        .s_hat_mode = in.loop_s_hat_mode,
-        .digest = in.loop_digest,
-    });
+    if (norm.dflash_loaded) d.addInt("dflash verify max", @import("../sampler_draw.zig").max_rows);
+    envelope_hash.hashStruct(&d, norm);
     return d.final();
 }
 
@@ -1945,6 +1884,7 @@ test "qwen4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     xfm.arch_state = .{ .qwen4 = .{} };
     xfm.moe_layers = null;
     var eng: expert_stream.Engine = undefined;
+    eng.layers = &.{};
     eng.plan = .{ .slots_per_layer = 32, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
     eng.geometry = .{ .layers = 2, .experts = 64, .hidden = 64, .intermediate = 64 };
     eng.cache_bias = 0;

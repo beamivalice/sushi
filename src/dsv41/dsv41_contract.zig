@@ -11,8 +11,7 @@ const dsv41_store = @import("dsv41_store.zig");
 const dsv41_model_test = @import("dsv41_model_test.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const pool_class = @import("../tensor/pool_class.zig");
-const prefill_job = @import("../prefill_job.zig");
-const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
+const contract_util = @import("../arch/contract_util.zig");
 
 pub const fixtures = [_][:0]const u8{ "DSV41_STQ_TINY", "DSV41_STQ_TINY_PM", "DSV41_TINY" };
 
@@ -27,11 +26,8 @@ pub const reads_out_last_row_only = true;
 /// experts fit the cache, so its plan is resident and the load joins rows (the load refuses the claim over a streamed
 /// plan); an MXFP4 store is never resident.
 pub fn prepare(a: std.mem.Allocator, config: *model_mod.ModelConfig, dir: []const u8) !void {
-    config.expert_streaming = true;
-    config.stream_mtp_head = true;
-    config.expert_cache_bytes = 64 << 20;
+    try contract_util.prepareStreamed(a, config, dir, true, 64 << 20);
     config.expert_resident = if (config.dsv41) |c| c.expert_dec != null else false;
-    config.expert_source_dir = try a.dupe(u8, dir);
 }
 
 /// While on, the load's expand probe serves the arm its parse did not guess (`dsv41_config.Config.wide_arms`), so a
@@ -328,19 +324,7 @@ pub fn specTokens(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32) !
 
 /// `specTokens` under `sampling`.
 pub fn specTokensWith(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32, sampling: @import("../sampler.zig").SamplingParams) !std.ArrayList(u32) {
-    var tok = Tokenizer.initEmpty(a);
-    defer tok.deinit();
-    try xfm.resetCache();
-    var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, xfm, &tok, ids, n, sampling, &.{}, .{ .drafter_enabled = true });
-    defer gen.deinit(a);
-    gen.drafter_diag = .sweep;
-    var got: std.ArrayList(u32) = .empty;
-    errdefer got.deinit(a);
-    while (try @import("dsv41_dspark.zig").nextDrafterRound(&gen, a)) |r| {
-        defer a.free(r.tokens);
-        try got.appendSlice(a, r.tokens);
-    }
-    return got;
+    return contract_util.collectSpecTokens(a, xfm, ids, n, sampling, .{ .drafter_enabled = true }, .sweep, @import("dsv41_dspark.zig").nextDrafterRound);
 }
 
 /// `n` greedy tokens for each of `prompts`: each request prefills on a decode state of its own, then all of them decode
