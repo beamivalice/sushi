@@ -1025,11 +1025,14 @@ const Run = struct {
     fn committedWindowEntropy(a: std.mem.Allocator, io: std.Io, staging: []const u8, dir: []const u8, row: []f32, chosen: u32) !f64 {
         const path = try std.fmt.allocPrint(a, "{s}/{s}/logits.f32", .{ staging, dir });
         defer a.free(path);
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch return error.CalibWindowChanged;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch |err|
+            return if (err == error.OutOfMemory) err else error.CalibWindowChanged;
         defer a.free(bytes);
-        if (bytes.len != row.len * @sizeOf(f32) or chosen >= row.len) return error.CalibWindowChanged;
+        if (bytes.len != std.mem.sliceAsBytes(row).len or chosen >= row.len) return error.CalibWindowChanged;
         @memcpy(std.mem.sliceAsBytes(row), bytes);
-        return fixture_mod.rowNllAndEntropy(row, chosen).entropy;
+        const ent = fixture_mod.rowNllAndEntropy(row, chosen).entropy;
+        if (!std.math.isFinite(ent) or ent < 0) return error.CalibWindowChanged;
+        return ent;
     }
 
     fn restoredPromptRecord(a: std.mem.Allocator, io: std.Io, staging: []const u8, r: calib.WindowRecord, row: []f32) !fixture_mod.PromptRecord {
@@ -1776,6 +1779,7 @@ test "step5 layer-major capture parity: exact logits, bf16_split union pin, resu
             try testing.expectEqualStrings(wp.id, rp.id);
             try testing.expectEqual(wp.strict_nll_mean, rp.strict_nll_mean);
             try testing.expectEqual(wp.strict_perplexity, rp.strict_perplexity);
+            try testing.expect(wp.entropy_mean > 0);
             try testing.expectEqual(wp.entropy_mean, rp.entropy_mean);
         }
     }
@@ -2169,4 +2173,32 @@ test "step5 layer-major: restoredPromptRecord recovers exact entropy_mean from c
     try testing.expectEqual(@as(u64, @bitCast(written.strict_nll_mean)), @as(u64, @bitCast(restored.strict_nll_mean)));
     try testing.expectEqual(@as(u64, @bitCast(written.strict_perplexity)), @as(u64, @bitCast(restored.strict_perplexity)));
     try testing.expectEqual(@as(u64, @bitCast(written.entropy_mean)), @as(u64, @bitCast(restored.entropy_mean)));
+
+    // Rejects empty row, out-of-range chosen, and corrupt/truncated/missing logits.f32.
+    var rec = calib.WindowRecord{
+        .window = 0,
+        .id = written.id,
+        .dir = written.dir,
+        .tokens = 4,
+        .token_offset = 0,
+        .chosen = chosen,
+        .nll_bits = @bitCast(written.strict_nll_mean),
+        .logits_dtype = "float32",
+        .ids_sha256 = "",
+        .logits_sha256 = "",
+    };
+    try testing.expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &.{}));
+    rec.chosen = logits.len;
+    try testing.expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
+    rec.chosen = chosen;
+    const logits_path = try std.fmt.allocPrint(a, "{s}/{s}/logits.f32", .{ root, written.dir });
+    defer a.free(logits_path);
+    var nan_logits = logits;
+    nan_logits[0] = std.math.nan(f32);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = logits_path, .data = std.mem.sliceAsBytes(&nan_logits) });
+    try testing.expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = logits_path, .data = std.mem.sliceAsBytes(logits[0 .. logits.len - 1]) });
+    try testing.expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
+    try std.Io.Dir.cwd().deleteFile(io, logits_path);
+    try testing.expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
 }
