@@ -1614,11 +1614,11 @@ test "the expert cache resolves from --ssd-budget-gb" {
 
     const from_budget = try resolveExpertCache(60 * GiB, &cfg, split, false, fused);
     try t.expect(from_budget.ledger != null);
-    try t.expectEqual(@as(u16, 103), from_budget.ledger.?.slots_per_layer);
+    try t.expectEqual(@as(u16, 102), from_budget.ledger.?.slots_per_layer);
     try t.expectEqual(from_budget.ledger.?.cache_bytes, from_budget.cache_bytes);
 
     const with_mtp = try resolveExpertCache(60 * GiB, &cfg, split, true, fused);
-    try t.expectEqual(@as(u16, 92), with_mtp.ledger.?.slots_per_layer);
+    try t.expectEqual(@as(u16, 91), with_mtp.ledger.?.slots_per_layer);
 
     const no_budget = try resolveExpertCache(0, &cfg, split, false, fused);
     try t.expectEqual(@as(u64, 0), no_budget.cache_bytes);
@@ -2025,7 +2025,7 @@ test "the ssd budget falls back to the per-model setting, and a non-streaming mo
     cfg.moe_intermediate_size = 640;
     const split = model_weights.ResidentSplit{ .trunk = 9_900_000_000, .mtp = 5_200_000_000 };
     const via_setting = try resolveExpertCache(resolveSsdBudget(0, 60, true).bytes, &cfg, split, false, 9_830_400);
-    try t.expectEqual(@as(u16, 103), via_setting.ledger.?.slots_per_layer);
+    try t.expectEqual(@as(u16, 102), via_setting.ledger.?.slots_per_layer);
 }
 
 test "EXL3 streaming CPU settings budget engages the EXL3 loader" {
@@ -2271,8 +2271,8 @@ test "solveMemoryBudgetForPack: streamed Hy4 fills slabs in place with zero fill
     const req_bytes = bills_mlx.loadRequirementBytes(&planned, resident_weights, true, 0);
     const warmup_and_ctx = req_bytes -| resident_weights -| planned.expert_cache_bytes;
     try testing.expectEqual(staging +| planned.expert_bounce_bytes +| bills_mlx.warmNeedBytes(&planned), warmup_and_ctx);
-    // Warmup + bounce + union_meta stays well under 1 GiB (was ~4+ GiB with phantom fill_peak).
-    try testing.expect(warmup_and_ctx < GiB);
+    // Warmup + bounce + union_meta stays well under 1.5 GiB (was ~4+ GiB with phantom fill_peak).
+    try testing.expect(warmup_and_ctx < GiB + GiB / 2);
 
     var res_cfg = planned;
     res_cfg.expert_streaming = false;

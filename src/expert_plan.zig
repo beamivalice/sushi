@@ -46,8 +46,9 @@ pub fn fillPeakBytes(expert_bytes: u64, union_size: u16, slots_per_layer: u16, b
     return workspace +| layer +| workspace +| @min(workspace, batch_bytes);
 }
 
-/// The fill pools' bounce buffers: the serving pool's `FILL_WORKERS` and the prefetch pool's, each at `bounce_size`.
-pub const BOUNCE_BYTES: u64 = 8 * 64 * 1024 * 1024;
+/// The fill pools' bounce buffers: the serving pool's `SERVE_FILL_WORKERS` (8) and the prefetch pool's `FILL_WORKERS` (4),
+/// each at `bounce_size`.
+pub const BOUNCE_BYTES: u64 = 12 * 64 * 1024 * 1024;
 
 pub fn expertBytes(gate_up_rows: u32, hidden: u32, intermediate: u32) !u64 {
     if (gate_up_rows == 0 or hidden == 0 or intermediate == 0) return error.InvalidExpertGeometry;
@@ -641,7 +642,7 @@ test "expert stream cache plan uses decimal gigabytes and reserves full workspac
     try t.expectEqual(@as(u64, 9_830_400), p.expert_bytes);
     try t.expectEqual(@as(u64, 48 * 127 * 9_830_400), p.cache_bytes);
     try t.expectEqual(@as(u64, 512 * 9_830_400), p.workspace_bytes);
-    try t.expectEqual(@as(u64, 8 * 64 * 1024 * 1024), p.bounce_bytes);
+    try t.expectEqual(@as(u64, 12 * 64 * 1024 * 1024), p.bounce_bytes);
 }
 
 test "expert stream MXFP4 byte plan and dense prefix use absolute layers" {

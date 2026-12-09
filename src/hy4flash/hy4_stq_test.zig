@@ -1276,7 +1276,7 @@ test "hy4 stq served: with no flag and no setting the release takes the RAM-tier
     try testing.expectEqual(streaming_budget.ramTier(@import("../status.zig").getTotalMemBytes()), streaming_budget.ramDefaultTierFor(&config));
 }
 
-test "hy4 stq served: the RAM-tier default holds every routed expert resident, its vision tower beside them, on a 192 or 256 GB Mac and on a 128 GB one, and 390 of 512 slots on a 96 GB one" {
+test "hy4 stq served: the RAM-tier default holds every routed expert resident, its vision tower beside them, on a 192 or 256 GB Mac and on a 128 GB one, and 388 of 512 slots on a 96 GB one" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const model_load_settings = @import("../model_load/settings.zig");
@@ -1307,7 +1307,7 @@ test "hy4 stq served: the RAM-tier default holds every routed expert resident, i
         .{ .tier = .gb256, .ram = 256, .slots = 512 },
         .{ .tier = .gb192, .ram = 192, .slots = 512 },
         .{ .tier = .gb128, .ram = 128, .slots = 512 },
-        .{ .tier = .gb96, .ram = 96, .slots = 390 },
+        .{ .tier = .gb96, .ram = 96, .slots = 388 },
     }) |c| {
         const limits = bills_machine.BudgetLimits{ .ceiling = c.ram * GiB * 3 / 4, .ceiling_name = "the GPU working-set limit", .margin = 8 * GiB, .user_wire = 0, .user_wire_name = "", .user_wire_margin = GiB };
         const d = streaming_budget.ramDefaultBudget(c.tier, need, 4 * GiB, limits, flat);
