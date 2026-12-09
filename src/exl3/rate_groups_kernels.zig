@@ -447,7 +447,7 @@ const REDUCE_TRANSFORM =
 ;
 
 const REDUCE_STORE_STRIPED =
-    \\if (TOPK == 6 && ODIM == 5120 && S_DOWN_NSPLIT == 1) {
+    \\if (TOPK == 6 && ODIM == 5120) {
     \\  if (sg < 4u) {
     \\    const uint col = sg * 32u + lane;
     \\    float routed = 0.0f;

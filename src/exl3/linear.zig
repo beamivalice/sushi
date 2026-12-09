@@ -525,17 +525,23 @@ pub fn linearSharedNormedRing(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, d
 /// `linearWith` for a one-bank query projection whose `rp.hd`-channel heads leave tail-rotated by `rp.rd` in-register,
 /// returning null when the launch does not serve it.
 pub fn linearRope(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts, rp: project_rows.Rope) !?mlx.mlx_array {
-    if (p.columns != null or force_arm != null) return null;
+    if (force_arm != null) return null;
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(p.trellis);
     if (xs.len != 2 or ts.len != 4 or ts[0] != 1 or ts[1] * 16 != xs[1]) return error.BadExl3Shape;
     const rows = xs[0];
-    const out = ts[2] * 16;
+    const out: c_int = if (p.columns) |tiles| blk: {
+        if (!tiles.fits(ts[1], ts[2]) or tiles.it_lo != 0 or tiles.it != ts[1] or @rem(tiles.ot, 8) != 0 or
+            mlx.mlx_array_dtype(p.trellis) != .uint16 or
+            mlx.mlx_array_size(p.svh) != @as(usize, @intCast(tiles.ot)) * 16)
+            return error.BadExl3Shape;
+        break :blk tiles.ot * 16;
+    } else ts[2] * 16;
     const dt = mlx.mlx_array_dtype(x);
     if (@rem(xs[1], 128) != 0 or @rem(out, 128) != 0) return null;
     if (rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
     if (rows > project_rows.ROWS_NAX_BF16_MAX) {
-        if (mlx.mlx_array_dtype(p.trellis) != .uint16 or !project_rows.ropeDimsFit(out, rp)) return null;
+        if (p.columns != null or mlx.mlx_array_dtype(p.trellis) != .uint16 or !project_rows.ropeDimsFit(out, rp)) return null;
         if (!project_rows.row32EpilogueFits(.rope, xs[1], out, rows, 1, ts[3], dt, opts.rows, dec, kernels.int8PrefillActive())) return null;
         if (mlx.mlx_array_dtype(p.suh) != .float16 or mlx.mlx_array_size(p.suh) != @as(usize, @intCast(xs[1]))) return null;
         if (mlx.mlx_array_dtype(p.svh) != .float16 or mlx.mlx_array_size(p.svh) != @as(usize, @intCast(out))) return null;
@@ -549,9 +555,21 @@ pub fn linearRope(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.D
         defer _ = mlx.mlx_array_free(part);
         return try project_rows.rowsFinishRope(s, part, p.svh, l, nsplit, rp);
     }
-    const g = project_rows.rowsGeometry(xs[1], out, rows, 1, ts[3], opts.rows);
+    const g = if (p.columns != null)
+        project_rows.columnRowsGeometry(xs[1], out, rows, ts[3], opts.rows)
+    else
+        project_rows.rowsGeometry(xs[1], out, rows, 1, ts[3], opts.rows);
     if (rows > project_rows.geomRowsMax(g)) return null;
-    const l: project_rows.RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = dt };
+    const l: project_rows.RowsLaunch = .{
+        .in_dim = xs[1],
+        .out_dim = out,
+        .rows = rows,
+        .groups = 1,
+        .n = (try kernels.packedRate(ts[3])).n,
+        .out_dt = dt,
+        .ot_stride = if (p.columns != null) ts[2] else 0,
+        .ot_lo = if (p.columns) |tiles| tiles.ot_lo else 0,
+    };
     if (!project_rows.ropeKernelFits(l, g, dec.codebook)) return null;
     try dec.requireTable();
     kernels.setDecodeParams(dec);

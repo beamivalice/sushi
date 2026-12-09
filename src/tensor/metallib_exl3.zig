@@ -752,6 +752,9 @@ fn resolveSingleRate(
     } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_rows_nax_columns")) blk: {
         if (!hasResidentArgs(targs)) return false;
         break :blk "sushi_exl3_rows_nax";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_rows_nax_rope_columns")) blk: {
+        if (!hasResidentArgs(targs)) return false;
+        break :blk "sushi_exl3_rows_nax_rope";
     } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_dense_nax_i8_columns")) blk: {
         if (!hasResidentArgs(targs)) return false;
         break :blk "sushi_exl3_dense_nax_i8";
@@ -1628,6 +1631,13 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
                                 args_buf[k] = .{ .name = "RD", .value = .{ .int = 64 } };
                                 k += 1;
                                 try testing.expect(resolve(kname, &ins, &.{dt}, args_buf[0..k], &res));
+                                var col_name_buf: [96]u8 = undefined;
+                                const col_kname = try std.fmt.bufPrint(&col_name_buf, "sushi_exl3_rows_nax_rope_columns_{s}", .{cd.suffix});
+                                args_buf[k] = .{ .name = "OT_STRIDE", .value = .{ .int = @divExact(sh.out_dim, 16) * 4 } };
+                                k += 1;
+                                args_buf[k] = .{ .name = "OT_LO", .value = .{ .int = @divExact(sh.out_dim, 16) } };
+                                k += 1;
+                                try testing.expect(resolve(col_kname, &ins, &.{dt}, args_buf[0..k], &res));
                             }
                         }
                     }

@@ -3391,7 +3391,72 @@ test "dsv41 fused normedRing and linearRope match ropeKvRing bit-for-bit at r=1 
             try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(views[2]).?[0..mlx.mlx_array_size(views[2])], mlx.mlx_array_data_uint8(views[3]).?[0..mlx.mlx_array_size(views[3])]);
             try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(views[4]).?[0..mlx.mlx_array_size(views[4])], mlx.mlx_array_data_uint8(views[5]).?[0..mlx.mlx_array_size(views[5])]);
         }
+
+        // Column-sliced `p.columns != null` (Adaptive TP4 wq_b view): `linearRope` must match `linearWith + ropeTail` bit-for-bit.
+        const col_heads: c_int = @divExact(n_heads, 4);
+        const col_out: c_int = col_heads * kv_dim;
+        const col_ot: c_int = @divExact(col_out, 16);
+        const col_svh = try sc.slice(qb_p.svh, 1, @intCast(col_out), @intCast(2 * col_out));
+        const qb_col: exl3.Proj = .{
+            .trellis = qb_p.trellis,
+            .suh = qb_p.suh,
+            .svh = col_svh,
+            .columns = .{ .it = @divExact(q_dim, 16), .ot = col_ot, .ot_lo = col_ot },
+        };
+        const qr_in = try mkU16.gauss(&sc, &.{ L, q_dim }, 0x9500 + @as(u64, @intCast(L)), .bfloat16);
+        const col_got = try sc.reshape(try sc.keep((try exl3.linear.linearRope(s, qr_in, qb_col, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = freqs, .pos = pos, .hd = kv_dim, .rd = @intCast(rd) })).?), &.{ L, col_heads, kv_dim });
+        const col_ref_p = try sc.reshape(try sc.keep(try exl3.linear.linearWith(s, qr_in, qb_col, dec, .{ .rows = .{ .exact = false } })), &.{ L, col_heads, kv_dim });
+        const col_ref = try kernels.ropeTail(&sc, col_ref_p, freqs, pos, rd, false, .none, null);
+        const col_views = [_]A{
+            try sc.contiguous(try sc.view(col_ref, .uint8)),
+            try sc.contiguous(try sc.view(col_got, .uint8)),
+        };
+        try evalBatch(&col_views);
+        try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(col_views[0]).?[0..mlx.mlx_array_size(col_views[0])], mlx.mlx_array_data_uint8(col_views[1]).?[0..mlx.mlx_array_size(col_views[1])]);
     }
+
+    // Folded (`nsplit == 1`) column-sliced `linearRope` (Adaptive TP4 `wq_b`: 1280 -> 8192 sliced from 32768).
+    const tp4_in: c_int = 1280;
+    const tp4_out: c_int = 8192;
+    const tp4_full_out: c_int = tp4_out * 4;
+    const tp4_it: c_int = @divExact(tp4_in, 16);
+    const tp4_ot_full: c_int = @divExact(tp4_full_out, 16);
+    const tp4_ot: c_int = @divExact(tp4_out, 16);
+    const tp4_tr = try sc.keep(try mkU16.make(alloc, &.{ 1, tp4_it, tp4_ot_full, 80 }, 0xA100));
+    const tp4_suh = try sc.keep(try mkU16.signs(alloc, &.{ 1, tp4_in }, 0xA200));
+    const tp4_svh = try sc.keep(try mkU16.signs(alloc, &.{ 1, tp4_out }, 0xA300));
+    const tp4_p: exl3.Proj = .{
+        .trellis = tp4_tr,
+        .suh = tp4_suh,
+        .svh = tp4_svh,
+        .columns = .{ .it = tp4_it, .ot = tp4_ot, .ot_lo = tp4_ot },
+    };
+    const tp4_freqs = try mkU16.gauss(&sc, &.{@as(c_int, @intCast(rd / 2))}, 0xA400, .float32);
+    for ([_]c_int{ 1, 3, 6 }) |L| {
+        var pos_vals: [6]i32 = undefined;
+        for (0..@intCast(L)) |i| pos_vals[i] = @intCast(120 + i);
+        const pos = try sc.ints(pos_vals[0..@intCast(L)], &.{L});
+        const qr_in = try mkU16.gauss(&sc, &.{ L, tp4_in }, 0xA500 + @as(u64, @intCast(L)), .bfloat16);
+        const got_flat = (try exl3.linear.linearRope(s, qr_in, tp4_p, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = tp4_freqs, .pos = pos, .hd = kv_dim, .rd = @intCast(rd) })) orelse return error.TestUnexpectedResult;
+        const got = try sc.reshape(try sc.keep(got_flat), &.{ L, @divExact(tp4_out, kv_dim), kv_dim });
+        const ref_p = try sc.reshape(try sc.keep(try exl3.linear.linearWith(s, qr_in, tp4_p, dec, .{ .rows = .{ .exact = false } })), &.{ L, @divExact(tp4_out, kv_dim), kv_dim });
+        const ref = try kernels.ropeTail(&sc, ref_p, tp4_freqs, pos, rd, false, .none, null);
+        const views = [_]A{
+            try sc.contiguous(try sc.view(ref, .uint8)),
+            try sc.contiguous(try sc.view(got, .uint8)),
+        };
+        try evalBatch(&views);
+        try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(views[0]).?[0..mlx.mlx_array_size(views[0])], mlx.mlx_array_data_uint8(views[1]).?[0..mlx.mlx_array_size(views[1])]);
+    }
+    // Column-sliced linearRope must reject short svh and non-uint16 trellis (parity with projectColumns).
+    const pos1 = try sc.ints(&.{120}, &.{1});
+    const qr1 = try mkU16.gauss(&sc, &.{ 1, tp4_in }, 0xA600, .bfloat16);
+    var bad_svh = tp4_p;
+    bad_svh.svh = try sc.slice(tp4_svh, 1, 0, tp4_out - 16);
+    try testing.expectError(error.BadExl3Shape, exl3.linear.linearRope(s, qr1, bad_svh, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = tp4_freqs, .pos = pos1, .hd = kv_dim, .rd = @intCast(rd) }));
+    var bad_tr = tp4_p;
+    bad_tr.trellis = try sc.astype(tp4_tr, .float16);
+    try testing.expectError(error.BadExl3Shape, exl3.linear.linearRope(s, qr1, bad_tr, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = tp4_freqs, .pos = pos1, .hd = kv_dim, .rd = @intCast(rd) }));
 }
 
 test "dsv41 fused normedRing in-place matches out-of-place bit-for-bit and CoWs shared rings on Cooler" {
