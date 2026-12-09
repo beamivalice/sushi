@@ -5,7 +5,7 @@ const log = @import("../log.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const pool_class = @import("../tensor/pool_class.zig");
 const engram = @import("../engram.zig");
-const bills_policy = @import("../bills_policy.zig");
+const bills_policy = @import("../billing/policy.zig");
 
 pub const max_layers = 64;
 pub const max_engram = engram.max_modules;

@@ -1905,7 +1905,7 @@ fn heldOf(rig: *HeldRig, entry_counted: bool) !u64 {
 }
 
 test "hy4 prefix: admission credits no Hy4 entry, whose newest points share buffers with the live record" {
-    const bills = @import("../bills.zig");
+    const bills = @import("../billing/root.zig");
     const a = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
@@ -2286,14 +2286,14 @@ const ChunkFlags = struct {
     }
 };
 
-fn boundsOf(pick: @import("../bills_ledger.zig").ChunkBoundsPick) !@import("../bills_ledger.zig").ChunkBounds {
+fn boundsOf(pick: @import("../billing/ledger_plan.zig").ChunkBoundsPick) !@import("../billing/ledger_plan.zig").ChunkBounds {
     return switch (pick) {
         .bounds => |b| b,
         else => error.TestExpectedBounds,
     };
 }
 
-fn refusedOf(pick: @import("../bills_ledger.zig").ChunkBoundsPick) ![]const u8 {
+fn refusedOf(pick: @import("../billing/ledger_plan.zig").ChunkBoundsPick) ![]const u8 {
     return switch (pick) {
         .refused => |line| line,
         else => error.TestExpectedRefusal,
@@ -2301,7 +2301,7 @@ fn refusedOf(pick: @import("../bills_ledger.zig").ChunkBoundsPick) ![]const u8 {
 }
 
 test "hy4 bill: with no bound named, the max is 4096, and a given min wider than it raises it" {
-    const bills_ledger = @import("../bills_ledger.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
     const sr = @import("../settings_resolve.zig");
     const saved = ChunkFlags.save();
     defer saved.restore();
@@ -2330,7 +2330,7 @@ test "hy4 bill: with no bound named, the max is 4096, and a given min wider than
 }
 
 test "hy4 bill: a load's chunk bounds default to 512 and 4096; a flag outranks the file; a bound other than 512, 1024, 2048, 4096, 8192 or 16384 rows, from any source, or a min above the max is refused by name" {
-    const bills_ledger = @import("../bills_ledger.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
     const sr = @import("../settings_resolve.zig");
     const saved = ChunkFlags.save();
     defer saved.restore();
@@ -2366,8 +2366,8 @@ test "hy4 bill: a load's chunk bounds default to 512 and 4096; a flag outranks t
 }
 
 test "hy4 bill: a load whose chunk is fixed runs and prices exactly that chunk: no per-request chooser, no adaptive width, no merged tail" {
-    const bills_ledger = @import("../bills_ledger.zig");
-    const bills_mlx = @import("../bills_mlx.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
+    const bills_mlx = @import("../billing/legacy_mlx.zig");
     const prefill_plan = @import("../prefill_plan.zig");
     const sr = @import("../settings_resolve.zig");
     const saved = ChunkFlags.save();
@@ -2397,7 +2397,7 @@ test "hy4 bill: a load whose chunk is fixed runs and prices exactly that chunk: 
 }
 
 test "hy4 bill: a load's fixed chunk is the width its admission bills at every prompt length, the forward's own (HY4 release config)" {
-    const bills = @import("../bills.zig");
+    const bills = @import("../billing/root.zig");
     const prefill_plan = @import("../prefill_plan.zig");
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();

@@ -4,10 +4,10 @@
 const std = @import("std");
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
-const ledger = @import("../ledger.zig");
-const bills = @import("../bills.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_ledger = @import("../bills_ledger.zig");
+const ledger = @import("../billing/ledger.zig");
+const bills = @import("../billing/root.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_ledger = @import("../billing/ledger_plan.zig");
 const bills_server_state = @import("../server_state.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const hy4_config = @import("hy4_config.zig");
@@ -280,7 +280,7 @@ pub fn engramCacheBytes(config: *const model_mod.ModelConfig) u64 {
 }
 
 const testing = std.testing;
-const static_bill = @import("../static_bill.zig");
+const static_bill = @import("../billing/static_bill.zig");
 
 test "hy4 bill: a refusal beside a running request names the max_tokens a re-send is held for and then served at, on the connection thread's wire too" {
     const a = testing.allocator;

@@ -22,13 +22,13 @@ const model_registry_mod = @import("model_registry.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
 const log = @import("log.zig");
 const io_util = @import("io_util.zig");
-const bills_policy = @import("bills_policy.zig");
+const bills_policy = @import("billing/policy.zig");
 const model_load = @import("model_load.zig");
 const prefix_cache_admin = @import("prefix_cache_admin.zig");
 const sched = @import("arch/sched.zig");
 const slot_admission = @import("slot_admission.zig");
 const slot_outcome = @import("slot_outcome.zig");
-const streaming_budget = @import("streaming_budget.zig");
+const streaming_budget = @import("billing/budget.zig");
 const vision_queue = @import("vision_queue.zig");
 const scheduler = @import("scheduler.zig");
 const mtp_tick = @import("mtp_tick.zig");
@@ -153,7 +153,7 @@ test "a decode-phase cancel that never passed the cull commits at the cleanup dr
 }
 
 test "releaseRequestState on an already-ended slot leaves the ledger's parked line untouched" {
-    const ledger_mod = @import("ledger.zig");
+    const ledger_mod = @import("billing/ledger.zig");
     var led: ledger_mod.Ledger = .{};
     led.setBudget(1 << 30);
     _ = led.setLine(.parked, 128 * 1024);
@@ -3413,7 +3413,7 @@ test "turnFor: postPrefillTerminalWith, cullDecodingWith, failPrefill, and QSA-g
     xfm.expert_stream = null;
     xfm.config.num_hidden_layers = 1;
 
-    var led = @import("ledger.zig").Ledger{};
+    var led = @import("billing/ledger.zig").Ledger{};
     var cfg = ModelConfig{ .num_hidden_layers = 1, .static_ledger = &led };
     var model: LoadedModel = undefined;
     model.config = &cfg;
@@ -5494,7 +5494,7 @@ test "slot_exit: cull commits open cancellations before release even when commit
 }
 
 test "slot_exit: releaseRequestState keeps parked ledger accurate and clears restored state" {
-    const ledger_mod = @import("ledger.zig");
+    const ledger_mod = @import("billing/ledger.zig");
     SlotExitOpsState.reset();
     var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
     defer reg.deinit();
@@ -5838,7 +5838,7 @@ test "releaseRequestState frees Cooler slot KV, SSM/QSA, and Generator GPU state
     try mlx.requireGpu();
     const ta = testing.allocator;
     const cooler_side = @import("cooler_side.zig");
-    const ledger_mod = @import("ledger.zig");
+    const ledger_mod = @import("billing/ledger.zig");
     const qsa_state = @import("qwen4/qwen4_qsa_state.zig");
 
     const s = mlx.engine.stream();
@@ -6006,7 +6006,7 @@ test "ensureLoaded Stage-1 gate stamps --memory-budget-gb before billing Engram 
     };
     const status_mod = @import("status.zig");
     const mls = @import("model_load/streaming.zig");
-    const bills_machine = @import("bills_machine.zig");
+    const bills_machine = @import("billing/machine.zig");
     const arch_admission = @import("arch/config.zig");
     const a = testing.allocator;
     const io = testing.io;

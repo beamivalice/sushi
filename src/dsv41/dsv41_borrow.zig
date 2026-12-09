@@ -13,18 +13,18 @@ const cfg_mod = @import("dsv41_config.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
 const Config = cfg_mod.Config;
 const cooler_side = @import("../cooler_side.zig");
-const Mem = @import("../bills_refusal.zig").Mem;
+const Mem = @import("../billing/refusal.zig").Mem;
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
 
 /// The live headroom (`bills.headroomNow`), installed by the server. Unset (tests, `sushi kld`), nothing is ever released.
 pub var headroom_fn: ?*const fn (*const ModelConfig) Headroom = null;
-const Headroom = @import("../bills_policy.zig").Headroom;
+const Headroom = @import("../billing/policy.zig").Headroom;
 /// The need of the wide forward `beforeForward` is sizing, which a test's `headroom_fn` reads.
 pub var forward_need: u64 = 0;
 
 const forward_bill = @import("dsv41_bill.zig");
-const policy = @import("../bills_policy.zig");
+const policy = @import("../billing/policy.zig");
 
 /// The widest verify block: up to it a forward is a decode forward, whose cap admission always reserves.
 pub const verify_rows = cfg_mod.verify_rows;
@@ -32,7 +32,7 @@ pub const verify_rows = cfg_mod.verify_rows;
 /// What a prefill-width forward must find free before it runs: the most it may allocate on its side
 /// (`Config.forwardCapOn`).
 pub fn prefillNeed(c: *const Config, engine: bool, rows: u64, seq: u64) u64 {
-    return forward_bill.forwardCapOnWith(c, engine, rows, seq, policy.pricing_ablation);
+    return forward_bill.forwardCapOnWith(c, engine, rows, seq, policy.isPricingAblation());
 }
 
 /// PURE: the MLX buffer-pool cap of a forward of `rows`: the decode cap up to a verify block, the RAM-wide cap above
@@ -92,7 +92,7 @@ pub fn keepsScales(config: *const ModelConfig) bool {
 /// What the engine of our own may hold during a request at `seq`, beside MLX's cap: a decode forward's cap again,
 /// since a forward of ours makes on its own queue what MLX's would have made on MLX's.
 pub fn ownCap(c: *const Config, own: bool, seq: u64) u64 {
-    return if (own) forward_bill.forwardCapOnWith(c, true, verify_rows, seq, policy.pricing_ablation) else 0;
+    return if (own) forward_bill.forwardCapOnWith(c, true, verify_rows, seq, policy.isPricingAblation()) else 0;
 }
 
 fn rowsCap(rows: u64, config: *const ModelConfig) u64 {
@@ -140,7 +140,7 @@ pub fn enterForward(rows: u64, seq: u64, config: *const ModelConfig, c: *const C
 /// `enterForward` of a joined decode forward, a row per request at `seqs`: its cap is `Config.joinedCap`.
 pub fn enterRows(seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) bool {
     if (!arch_config.isOf(config, "dsv41")) return false;
-    const cap = forward_bill.joinedCapOnWith(c, cooler_side.onEngine(config), seqs, policy.pricing_ablation);
+    const cap = forward_bill.joinedCapOnWith(c, cooler_side.onEngine(config), seqs, policy.isPricingAblation());
     if (cooler_side.onEngine(config)) {
         ops.set_own(ownBudget(cap));
         return false;
@@ -153,7 +153,7 @@ pub fn enterRows(seqs: []const u64, config: *const ModelConfig, c: *const Config
 /// `enterRows` for a joined multi-row verify/decode forward where request `i` runs `rows[i]` tokens ending at `seqs[i]`.
 pub fn enterGroupRows(rows: []const u64, seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) bool {
     if (!arch_config.isOf(config, "dsv41")) return false;
-    const cap = forward_bill.joinedGroupsCapOnWith(c, cooler_side.onEngine(config), rows, seqs, policy.pricing_ablation);
+    const cap = forward_bill.joinedGroupsCapOnWith(c, cooler_side.onEngine(config), rows, seqs, policy.isPricingAblation());
     if (cooler_side.onEngine(config)) {
         ops.set_own(ownBudget(cap));
         return false;
@@ -205,25 +205,25 @@ pub const Lease = struct {
 /// `beforeForward` of a joined decode forward (`enterRows`).
 pub fn beforeRowsForward(engine: *stream.Engine, config: *const ModelConfig, c: *const Config, seqs: []const u64, lease: Lease) !void {
     const previous = policy.priceAblation(lease.ablated());
-    defer policy.pricing_ablation = previous;
+    defer policy.setPricingAblation(previous);
     try engine.healReleased();
     _ = enterRows(seqs, config, c, mlx_ops);
     const headroom = headroom_fn orelse return;
     if (engine.borrow_from >= engine.layers.len) return;
     if (!lease.readsBack()) return;
-    return restore(engine, config, headroom, forward_bill.joinedCapOnWith(c, cooler_side.onEngine(config), seqs, policy.pricing_ablation));
+    return restore(engine, config, headroom, forward_bill.joinedCapOnWith(c, cooler_side.onEngine(config), seqs, policy.isPricingAblation()));
 }
 
 /// `beforeRowsForward` for a joined multi-row verify/decode forward (`enterGroupRows`).
 pub fn beforeGroupRowsForward(engine: *stream.Engine, config: *const ModelConfig, c: *const Config, rows: []const u64, seqs: []const u64, lease: Lease) !void {
     const previous = policy.priceAblation(lease.ablated());
-    defer policy.pricing_ablation = previous;
+    defer policy.setPricingAblation(previous);
     try engine.healReleased();
     _ = enterGroupRows(rows, seqs, config, c, mlx_ops);
     const headroom = headroom_fn orelse return;
     if (engine.borrow_from >= engine.layers.len) return;
     if (!lease.readsBack()) return;
-    return restore(engine, config, headroom, forward_bill.joinedGroupsCapOnWith(c, cooler_side.onEngine(config), rows, seqs, policy.pricing_ablation));
+    return restore(engine, config, headroom, forward_bill.joinedGroupsCapOnWith(c, cooler_side.onEngine(config), rows, seqs, policy.isPricingAblation()));
 }
 
 /// The engine's budget of a forward that bills `bytes`; the warm's, which `endWarm` lifts, while it runs.
@@ -411,7 +411,7 @@ pub fn releaseCount(pools: []const u64, need: u64, headroom: u64) ?usize {
 /// `rest`: the prompt tokens the prefill runs after this forward (`ForwardCtx.prefill_rest`), 0 past it.
 pub fn beforeForward(engine: *stream.Engine, config: *const ModelConfig, c: *const Config, rows: u64, seq: u64, rest: u64, lease: Lease) !void {
     const previous = policy.priceAblation(lease.ablated());
-    defer policy.pricing_ablation = previous;
+    defer policy.setPricingAblation(previous);
     try engine.healReleased();
     _ = enterForward(rows, seq, config, c, mlx_ops);
     const headroom = headroom_fn orelse return;
@@ -1069,7 +1069,7 @@ test "dsv41 borrow: with decode on the engine of our own every forward installs 
             const sets = PoolProbe.own_sets;
             _ = endRequest(&config, PoolProbe.ops);
             try testing.expectEqual(sets, PoolProbe.own_sets);
-            const want_rest: u64 = if (@import("../bills_ledger.zig").ledgerArch(&config)) 0 else c.forwardCap(verify_rows, 1);
+            const want_rest: u64 = if (@import("../billing/ledger_plan.zig").ledgerArch(&config)) 0 else c.forwardCap(verify_rows, 1);
             try testing.expectEqual(want_rest, @import("../arch/handle.zig").restCap(&config));
             // The unload trims the engine's pool and leaves it without a cap for the next load.
             _ = unloadModel(&config, PoolProbe.ops);
@@ -1263,7 +1263,7 @@ test "dsv41 borrow: the ledger bills the pool that is parked: MLX's decode pool,
     try testing.expectEqual(c.forwardCap(verify_rows, 1), config.expertPoolBytes());
     try testing.expect(config.expertPoolBytes() < cfg_mod.dsv41_pool_bytes);
     // What a request's end leaves the engine is what the ledger billed (0 when on the static ledger).
-    const want_rest: u64 = if (@import("../bills_ledger.zig").ledgerArch(&config)) 0 else config.expertPoolBytes();
+    const want_rest: u64 = if (@import("../billing/ledger_plan.zig").ledgerArch(&config)) 0 else config.expertPoolBytes();
     try testing.expectEqual(want_rest, @import("../arch/handle.zig").restCap(&config));
 }
 
@@ -1319,7 +1319,7 @@ test "dsv41 borrow: a load's served warm runs its forwards under the warm budget
 /// A load's fit check that refuses it, noting the engine's free cap it found: the load's plan has capped the pool by then.
 const RefusingFit = struct {
     var free_cap_seen: ?u64 = null;
-    fn fit(_: *const ModelConfig, _: u64) ?@import("../streaming_budget.zig").ExpertCacheRefusal {
+    fn fit(_: *const ModelConfig, _: u64) ?@import("../billing/budget.zig").ExpertCacheRefusal {
         free_cap_seen = @import("../tensor/core.zig").free_cap;
         return .{ .err = error.ExpertCacheDoesNotFit, .refusal = .{ .needed = 1, .avail = .{ .bytes = 0, .free = 0 }, .wired_beside = 0 }, .readings = .{} };
     }
@@ -1475,15 +1475,15 @@ test "dsv41 borrow: a short prompt refused mid-prefill is offered the narrower -
 
 test "ablation admission reserves extra workspace on the static ledger only for the selected request" {
     const t = std.testing;
-    const ledger = @import("../ledger.zig");
-    const static = @import("../static_bill.zig");
+    const ledger = @import("../billing/ledger.zig");
+    const static = @import("../billing/static_bill.zig");
     var l: ledger.Ledger = .{};
     defer l.letGo();
     l.terms = .{ .per_token = 128 };
     var cfg = ModelConfig{ .model_type = "deepseek_v41", .static_prefill_chunk = 512, .static_ledger = &l };
     cfg.dsv41 = try cfg_mod.releaseStqForTest();
     const prev = policy.priceAblation(false);
-    defer policy.pricing_ablation = prev;
+    defer policy.setPricingAblation(prev);
     const plain = static.reservation(&cfg, 512, 64, null);
     try t.expectEqual(@as(u64, 0), plain.projection);
     _ = policy.priceAblation(true);

@@ -4,13 +4,13 @@
 const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
-const bills = @import("../bills.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_ledger = @import("../bills_ledger.zig");
-const bills_mlx = @import("../bills_mlx.zig");
-const bills_machine = @import("../bills_machine.zig");
-const ledger = @import("../ledger.zig");
-const static_bill = @import("../static_bill.zig");
+const bills = @import("../billing/root.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_ledger = @import("../billing/ledger_plan.zig");
+const bills_mlx = @import("../billing/legacy_mlx.zig");
+const bills_machine = @import("../billing/machine.zig");
+const ledger = @import("../billing/ledger.zig");
+const static_bill = @import("../billing/static_bill.zig");
 const sched = @import("../arch/sched.zig");
 const contract = @import("../cooler_contract_test.zig");
 const hy4_contract = @import("hy4_contract.zig");
@@ -948,7 +948,7 @@ test "hy4 ledger: streamed STQ fills slabs in place with zero expert_fill_peak_b
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
             const io = std.Io.Threaded.global_single_threaded.io();
-            const streaming_budget = @import("../streaming_budget.zig");
+            const streaming_budget = @import("../billing/budget.zig");
             const expert_plan = @import("../expert_plan.zig");
 
             var ld: Load = undefined;

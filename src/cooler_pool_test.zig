@@ -150,8 +150,8 @@ test "cooler contract: a contract load bills a chunk from what its trunk serves,
             var ld: Load = undefined;
             try ld.openLight(C, dir, true);
             defer _ = ld.close();
-            const bills_policy = @import("bills_policy.zig");
-            const bills_mlx = @import("bills_mlx.zig");
+            const bills_policy = @import("billing/policy.zig");
+            const bills_mlx = @import("billing/legacy_mlx.zig");
             const kv = bills_policy.configuredKvQuantFor(&ld.config);
             const bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
             const top: u64 = 8192;
@@ -180,8 +180,8 @@ test "an MLX Flash-Next prefill with its MTP head holds no more per prompt token
 /// them is the hold a prompt token adds, which no fixed part of either reading can hide.
 fn headPrefillWithinStorage(comptime Q: type, dir: []const u8) !void {
     const a = testing.allocator;
-    const bills = @import("bills.zig");
-    const bills_policy = @import("bills_policy.zig");
+    const bills = @import("billing/root.zig");
+    const bills_policy = @import("billing/policy.zig");
     const generate = @import("generate.zig");
     const ids = try Q.prompt(a, dir);
     defer a.free(ids);
@@ -247,7 +247,7 @@ const LeaseProbe = struct {
         restored = 0;
     }
 
-    fn headroom(_: *const model_mod.ModelConfig) @import("bills_policy.zig").Headroom {
+    fn headroom(_: *const model_mod.ModelConfig) @import("billing/policy.zig").Headroom {
         if (arm_pt) |pt| {
             mlx.engine.fault.armAt(pt);
             arm_pt = null;
@@ -412,7 +412,7 @@ test "cooler contract: a DeepSeek decoder pool left released with no lessee, on 
     for ([_]bool{ true, false }) |cooler| {
         {
             var cfg = try contract.prepareConfig(D, dir, cooler);
-            const on_ledger = @import("bills_ledger.zig").ledgerArch(&cfg);
+            const on_ledger = @import("billing/ledger_plan.zig").ledgerArch(&cfg);
             cfg.deinit(testing.allocator);
             if (on_ledger) continue;
         }
@@ -423,7 +423,7 @@ test "cooler contract: a DeepSeek decoder pool left released with no lessee, on 
 }
 
 fn lentHeldOff(dir: []const u8, cooler: bool) !void {
-    const bills = @import("bills.zig");
+    const bills = @import("billing/root.zig");
     const gpu_mem = @import("gpu_mem.zig");
     var lease: LentLease = undefined;
     try lease.open(dir, cooler);
@@ -432,7 +432,7 @@ fn lentHeldOff(dir: []const u8, cooler: bool) !void {
     // On Cooler the request parked the engine's free buffers, which admission credits as its forwards reuse them.
     if (cooler) try testing.expect(gpu_mem.engineFree() > 0);
     const config = &lease.ld.config;
-    var qwen = @import("bills_fixtures_test.zig").qwen4ExpOomConfig();
+    var qwen = @import("billing/fixtures_test.zig").qwen4ExpOomConfig();
     const Reading = struct { admission: u64, beside: u64, forward: u64, load: u64, own: u64 };
     const read = struct {
         fn at(c: *const model_mod.ModelConfig, q: *const model_mod.ModelConfig) Reading {
@@ -440,7 +440,7 @@ fn lentHeldOff(dir: []const u8, cooler: bool) !void {
                 .admission = bills.admissionAvailableNow(c),
                 .beside = bills.admissionAvailableNow(q),
                 .forward = bills.prefillHeadroomNow(c, 0),
-                .load = @import("bills_machine.zig").FitReadings.now().preflightAvailable().bytes orelse 0,
+                .load = @import("billing/machine.zig").FitReadings.now().preflightAvailable().bytes orelse 0,
                 .own = @import("dsv41/dsv41_bill.zig").dsv41Headroom(c).bound(),
             };
         }
@@ -559,7 +559,7 @@ const LentSweep = struct {
             .release_beside, .read_back => _ = try self.engine.borrowLayer(self.layer[0]),
             .heal => {
                 try self.strand();
-                self.stranded = @import("bills.zig").admissionAvailableNow(self.config);
+                self.stranded = @import("billing/root.zig").admissionAvailableNow(self.config);
             },
         }
     }
@@ -599,7 +599,7 @@ const LentSweep = struct {
         }
         const stranded = unmapped > 0 and e.grouped_union.len == 0;
         const lent: i64 = @intCast(@import("gpu_mem.zig").lentBytes());
-        const now = @import("bills.zig").admissionAvailableNow(self.config);
+        const now = @import("billing/root.zig").admissionAvailableNow(self.config);
         errdefer std.debug.print("{t} with {s} {d} refused: released {any}, union {}; lent {d} B, pools unmapped {d} B, union {d} B; admission at rest {d}, stranded {d}, now {d}\n", .{
             self.step, refused, k, .{ e.isBorrowed(self.layer[0]), e.isBorrowed(self.layer[1]) }, e.grouped_union.len != 0, lent, unmapped, self.union_read, self.rest, self.stranded, now,
         });
@@ -671,7 +671,7 @@ test "cooler contract: every exit of a DeepSeek pool's release, read-back and he
     for ([_]bool{ true, false }) |cooler| {
         {
             var cfg = try contract.prepareConfig(D, dir, cooler);
-            const on_ledger = @import("bills_ledger.zig").ledgerArch(&cfg);
+            const on_ledger = @import("billing/ledger_plan.zig").ledgerArch(&cfg);
             cfg.deinit(testing.allocator);
             if (on_ledger) continue;
         }
@@ -711,7 +711,7 @@ fn lentSweep(dir: []const u8, cooler: bool) !void {
     sw.union_read = sw.pool[0] - (admissionReading() - before);
     try sw.toRest();
     try testing.expect(sw.union_read > 0);
-    sw.rest = @import("bills.zig").admissionAvailableNow(sw.config);
+    sw.rest = @import("billing/root.zig").admissionAvailableNow(sw.config);
     for (std.meta.tags(LentSweep.Step)) |step| {
         sw.step = step;
         try sw.sweepSites(mlx.engine.fault, "pool buffer");
@@ -740,7 +740,7 @@ test "cooler contract: a DeepSeek read-back holds the union workspace beside the
     for ([_]bool{ true, false }) |cooler| {
         {
             var cfg = try contract.prepareConfig(D, dir, cooler);
-            const on_ledger = @import("bills_ledger.zig").ledgerArch(&cfg);
+            const on_ledger = @import("billing/ledger_plan.zig").ledgerArch(&cfg);
             cfg.deinit(testing.allocator);
             if (on_ledger) continue;
         }
@@ -751,7 +751,7 @@ test "cooler contract: a DeepSeek read-back holds the union workspace beside the
 }
 
 fn readBackHoldsUnion(dir: []const u8, cooler: bool) !void {
-    const bills = @import("bills.zig");
+    const bills = @import("billing/root.zig");
     var lease: LentLease = undefined;
     try lease.open(dir, cooler);
     defer lease.close();
@@ -789,7 +789,7 @@ test "cooler contract: a second DeepSeek model's own lessee reading counts only 
     for ([_]bool{ true, false }) |cooler| {
         {
             var cfg = try contract.prepareConfig(D, dir, cooler);
-            const on_ledger = @import("bills_ledger.zig").ledgerArch(&cfg);
+            const on_ledger = @import("billing/ledger_plan.zig").ledgerArch(&cfg);
             cfg.deinit(testing.allocator);
             if (on_ledger) continue;
         }
@@ -975,7 +975,7 @@ const HealProbe = struct {
     var need: u64 = 0;
     var healed: bool = false;
 
-    fn headroom(_: *const model_mod.ModelConfig) @import("bills_policy.zig").Headroom {
+    fn headroom(_: *const model_mod.ModelConfig) @import("billing/policy.zig").Headroom {
         if (!read) {
             read = true;
             room = (mlx.engine.poolLimit() orelse std.math.maxInt(u64)) -| (mlx.engine.poolTotal() - mlx.engine.poolFree());
@@ -1051,7 +1051,7 @@ const ReadBackProbe = struct {
     var in_use: [64]u64 = @splat(0);
     var room: u64 = 0;
 
-    fn headroom(c: *const model_mod.ModelConfig) @import("bills_policy.zig").Headroom {
+    fn headroom(c: *const model_mod.ModelConfig) @import("billing/policy.zig").Headroom {
         if (on and reads < in_use.len) {
             const used = mlx.engine.poolTotal() - mlx.engine.poolFree();
             if (reads == 0) room = (mlx.engine.poolLimit() orelse std.math.maxInt(u64)) -| used;
@@ -1133,11 +1133,11 @@ test "cooler contract: a DeepSeek request admitted while an earlier borrower's p
     defer test_support.restoreEngine(was_enabled);
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     try requirePoolCapDir(D, dir);
-    const bills = @import("bills.zig");
-    const bills_policy = @import("bills_policy.zig");
-    const bills_ledger = @import("bills_ledger.zig");
-    const bills_mlx = @import("bills_mlx.zig");
-    const bills_machine = @import("bills_machine.zig");
+    const bills = @import("billing/root.zig");
+    const bills_policy = @import("billing/policy.zig");
+    const bills_ledger = @import("billing/ledger_plan.zig");
+    const bills_mlx = @import("billing/legacy_mlx.zig");
+    const bills_machine = @import("billing/machine.zig");
     const borrow = @import("dsv41/dsv41_borrow.zig");
     var lease: LentLease = undefined;
     try lease.open(dir, true);
@@ -1145,9 +1145,9 @@ test "cooler contract: a DeepSeek request admitted while an earlier borrower's p
     const engine = lease.engine;
     const config = &lease.ld.config;
     const m = @import("dsv41/dsv41_state.zig").modelOf(arch_handle.trunk(lease.ld.h)).?;
-    const ceil_was = bills_machine.static_ceiling_override;
-    defer bills_machine.static_ceiling_override = ceil_was;
-    bills_machine.static_ceiling_override = 256 << 30;
+    const ceil_was = bills_machine.static_ceiling_override.*;
+    defer bills_machine.static_ceiling_override.* = ceil_was;
+    bills_machine.static_ceiling_override.* = 256 << 30;
     if (engine.layers.len - engine.borrow_from < 3) return error.SkipZigTest;
     const last: u16 = @intCast(engine.layers.len - 1);
     // The union workspace made before the reading at rest, as `lentHeldOff` does: only the pools move the readings.
@@ -1192,9 +1192,9 @@ test "cooler contract: a DeepSeek request admitted while an earlier borrower's p
         const avail_was = status.available_mem_override;
         defer status.available_mem_override = avail_was;
         // No declared wired limit, so the free RAM the override names is the live ceiling on every box.
-        const mb_was = @import("bills_machine.zig").wired_limit_mb_override;
-        defer @import("bills_machine.zig").wired_limit_mb_override = mb_was;
-        @import("bills_machine.zig").wired_limit_mb_override = 0;
+        const mb_was = @import("billing/machine.zig").wired_limit_mb_override.*;
+        defer @import("billing/machine.zig").wired_limit_mb_override.* = mb_was;
+        @import("billing/machine.zig").wired_limit_mb_override.* = 0;
         const r0: u64 = 4 << 30;
         status.available_mem_override = r0;
         const a0 = bills.admissionAvailableNow(config);
@@ -1233,20 +1233,20 @@ test "cooler contract: a DeepSeek prefill's chunk width holds where it held befo
     defer test_support.restoreEngine(was_enabled);
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     try requirePoolCapDir(D, dir);
-    const bills_policy = @import("bills_policy.zig");
-    const bills_ledger = @import("bills_ledger.zig");
-    const bills_machine = @import("bills_machine.zig");
+    const bills_policy = @import("billing/policy.zig");
+    const bills_ledger = @import("billing/ledger_plan.zig");
+    const bills_machine = @import("billing/machine.zig");
     var lease: LentLease = undefined;
     try lease.open(dir, true);
     defer lease.close();
     const engine = lease.engine;
     const config = &lease.ld.config;
     // The working set is the ceiling the width reads, whatever wired limit the box declares.
-    const ceil_was = bills_machine.static_ceiling_override;
-    const wired_was = bills_machine.wired_limit_mb_override;
-    defer bills_machine.static_ceiling_override = ceil_was;
-    defer bills_machine.wired_limit_mb_override = wired_was;
-    bills_machine.wired_limit_mb_override = 0;
+    const ceil_was = bills_machine.static_ceiling_override.*;
+    const wired_was = bills_machine.wired_limit_mb_override.*;
+    defer bills_machine.static_ceiling_override.* = ceil_was;
+    defer bills_machine.wired_limit_mb_override.* = wired_was;
+    bills_machine.wired_limit_mb_override.* = 0;
     if (engine.layers.len - engine.borrow_from < 3) return error.SkipZigTest;
     try testing.expect(bills_ledger.adaptivePrefillChunkEnabled(config));
     const last: u16 = @intCast(engine.layers.len - 1);
@@ -1255,9 +1255,9 @@ test "cooler contract: a DeepSeek prefill's chunk width holds where it held befo
     const chunk: u32 = 2048;
     const Pick = struct {
         fn at(c: *const model_mod.ModelConfig, ceiling: u64) u32 {
-            @import("bills_machine.zig").static_ceiling_override = ceiling;
+            @import("billing/machine.zig").static_ceiling_override.* = ceiling;
             var st: @import("mtp_plan.zig").AdaptiveWidthState = .{};
-            return @import("bills.zig").adaptivePrefillWidthNow(c, 8, 0, chunk, chunk, &st, 0);
+            return @import("billing/root.zig").adaptivePrefillWidthNow(c, 8, 0, chunk, chunk, &st, 0);
         }
     };
     // The ceiling at which the width just holds at rest: the pools still to release are what its chunk takes from.
@@ -1315,8 +1315,8 @@ test "cooler contract: a served request, plain or speculative, solo or joined, s
     try eachQwenServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
-            const bills_policy = @import("bills_policy.zig");
-            const bills_mlx = @import("bills_mlx.zig");
+            const bills_policy = @import("billing/policy.zig");
+            const bills_mlx = @import("billing/legacy_mlx.zig");
             const depth_bounds = @import("mtp_depth_bounds.zig");
             const saved = depth_bounds.active;
             defer depth_bounds.active = saved;
@@ -1478,7 +1478,7 @@ test "cooler contract: a DeepSeek chunk's cache growth is billed from the rows i
     try servedOn("dsv41", &.{"DSV41_STQ_TINY"}, struct {
         fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
-            const bills_policy = @import("bills_policy.zig");
+            const bills_policy = @import("billing/policy.zig");
             const ld = try contract.heldLoad(D, dir);
             // Stores no request has bound grow by the policy: a sixteenth in some chunks, the rows asked in others.
             const prompt = try a.alloc(u32, 1536);
@@ -1543,7 +1543,7 @@ test "cooler contract: a DeepSeek request's row stores are made at its last row 
             if (grown > 0) std.debug.print("cooler contract: the stores hold {d} B when the request ends; {d} of {d} chunk boundaries found them at other row counts, the first at {d} B\n", .{ end.total(), grown, log.n, log.stores[0].total() });
             try testing.expectEqual(@as(usize, 0), grown);
             // So no chunk it runs from its first boundary on is billed a growth.
-            const bills_policy = @import("bills_policy.zig");
+            const bills_policy = @import("billing/policy.zig");
             const bits = bills_policy.defaultKvBits(&ld.config);
             for (0..log.n - 1) |k| try testing.expectEqual(@as(u64, 0), bills_policy.chunkGrowthBytes(&ld.config, bits, log.pos[k + 1] - log.pos[k], log.pos[k], log.room[k]));
         }
@@ -1706,7 +1706,7 @@ test "cooler contract: a DeepSeek wide forward's pool growth, the buffers its pa
                 for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
                 const grew = try D.forwardHeld(a, ld.xfm, prompt, w + 1);
                 const cap = c.forwardCap(w, w);
-                const shape = cap - @import("bills_policy.zig").BILL_MARGIN_BYTES;
+                const shape = cap - @import("billing/policy.zig").BILL_MARGIN_BYTES;
                 errdefer std.debug.print("cooler contract: {d} rows: in use {d} B, held {d} B, shape sum {d} B, cap {d} B\n", .{ w, grew.in_use, grew.held, shape, cap });
                 try testing.expect(grew.in_use <= shape);
                 // The pool counts the buffers a pass frees and keeps pinned until it ends: past the shape sum, inside the margin.
@@ -1721,8 +1721,8 @@ test "cooler contract: a DeepSeek prefill holds no more than the needed and the 
         fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
             try requirePoolCapDir(D, dir);
             const a = testing.allocator;
-            const bills = @import("bills.zig");
-            const bills_policy = @import("bills_policy.zig");
+            const bills = @import("billing/root.zig");
+            const bills_policy = @import("billing/policy.zig");
             var ld: Load = undefined;
             try ld.openLight(D, dir, true);
             defer _ = ld.close();
@@ -1746,9 +1746,9 @@ test "cooler contract: a DeepSeek prefill holds no more than the needed and the 
 
 fn requestWithinBillOn(comptime Q: type, dir: []const u8) !bool {
     const a = testing.allocator;
-    const bills_policy = @import("bills_policy.zig");
-    const bills_ledger = @import("bills_ledger.zig");
-    const bills_mlx = @import("bills_mlx.zig");
+    const bills_policy = @import("billing/policy.zig");
+    const bills_ledger = @import("billing/ledger_plan.zig");
+    const bills_mlx = @import("billing/legacy_mlx.zig");
     // Past the threshold, so the cache reserves the prompt and the whole reply up front.
     const len: usize = @intCast(@import("kv_cache.zig").KVCache.RESERVE_MIN_TOKENS + 1);
     const n: u32 = 1024;
@@ -1825,10 +1825,10 @@ test "cooler contract: a Cooler request's bill is its larger phase, the prefill'
     const ids = try Q.prompt(a, dir);
     defer a.free(ids);
     const ld = try contract.heldLoad(Q, dir);
-    const bills = @import("bills.zig");
-    const bills_policy = @import("bills_policy.zig");
-    const bills_ledger = @import("bills_ledger.zig");
-    const bills_mlx = @import("bills_mlx.zig");
+    const bills = @import("billing/root.zig");
+    const bills_policy = @import("billing/policy.zig");
+    const bills_ledger = @import("billing/ledger_plan.zig");
+    const bills_mlx = @import("billing/legacy_mlx.zig");
     const KV = @import("kv_cache.zig").KVCache;
     const pool_class = @import("tensor/pool_class.zig");
     const s = mlx.engine.stream();
@@ -1968,9 +1968,9 @@ test "cooler contract: a commit hands its checkpoint the QSA history's own rows,
     const ids = try Q.prompt(a, dir);
     defer a.free(ids);
     const ld = try contract.heldLoad(Q, dir);
-    const bills = @import("bills.zig");
-    const bills_policy = @import("bills_policy.zig");
-    const bills_ledger = @import("bills_ledger.zig");
+    const bills = @import("billing/root.zig");
+    const bills_policy = @import("billing/policy.zig");
+    const bills_ledger = @import("billing/ledger_plan.zig");
     const qsa_state = @import("qwen4/qwen4_qsa_state.zig");
     const c = &ld.config;
     const kv = bills_policy.configuredKvQuantFor(c);
@@ -2164,8 +2164,8 @@ test "cooler contract: a speculative request whose reply ends at a cache step gr
     const ids = try Q.prompt(a, dir);
     defer a.free(ids);
     const ld = try contract.heldLoad(Q, dir);
-    const bills_policy = @import("bills_policy.zig");
-    const bills_mlx = @import("bills_mlx.zig");
+    const bills_policy = @import("billing/policy.zig");
+    const bills_mlx = @import("billing/legacy_mlx.zig");
     const depth_bounds = @import("mtp_depth_bounds.zig");
     const saved = depth_bounds.active;
     defer depth_bounds.active = saved;
@@ -2217,7 +2217,7 @@ test "cooler contract: a speculative request's growth commit, less its resident 
     const ids = try Q.prompt(a, dir);
     defer a.free(ids);
     const ld = try contract.heldLoad(Q, dir);
-    const bills_mlx = @import("bills_mlx.zig");
+    const bills_mlx = @import("billing/legacy_mlx.zig");
     const outstandingGrowth = @import("slot_admission.zig").outstandingGrowth;
     const depth_bounds = @import("mtp_depth_bounds.zig");
     const saved = depth_bounds.active;
@@ -2289,8 +2289,8 @@ fn oneTokenRequestHeld(comptime Q: type, cooler: bool) !void {
     defer if (!cooler) {
         _ = own_ld.close();
     };
-    const bills_policy = @import("bills_policy.zig");
-    const bills_mlx = @import("bills_mlx.zig");
+    const bills_policy = @import("billing/policy.zig");
+    const bills_mlx = @import("billing/legacy_mlx.zig");
     const c = &ld.config;
     const kv = bills_policy.configuredKvQuantFor(c);
     const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
@@ -2327,9 +2327,9 @@ test "cooler contract: a speculative commit peak across trunk KV, MTP head KV, h
     try qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
-            const bills_policy = @import("bills_policy.zig");
-            const bills_ledger = @import("bills_ledger.zig");
-            const bills_mlx = @import("bills_mlx.zig");
+            const bills_policy = @import("billing/policy.zig");
+            const bills_ledger = @import("billing/ledger_plan.zig");
+            const bills_mlx = @import("billing/legacy_mlx.zig");
             const trunk = @import("trunk.zig");
             const mtp_depth_bounds = @import("mtp_depth_bounds.zig");
             const qsa_state = @import("qwen4/qwen4_qsa_state.zig");

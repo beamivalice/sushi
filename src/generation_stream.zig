@@ -18,14 +18,14 @@ const log = @import("log.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const scheduler_mod = @import("scheduler.zig");
 const slot_outcome = @import("slot_outcome.zig");
-const streaming_budget = @import("streaming_budget.zig");
+const streaming_budget = @import("billing/budget.zig");
 const vision_queue = @import("vision_queue.zig");
 const slot_admission = @import("slot_admission.zig");
 const model_registry_mod = @import("model_registry.zig");
-const bills_mod = @import("bills.zig");
-const bills_mlx = @import("bills_mlx.zig");
-const bills_machine = @import("bills_machine.zig");
-const bills_refusal = @import("bills_refusal.zig");
+const bills_mod = @import("billing/root.zig");
+const bills_mlx = @import("billing/legacy_mlx.zig");
+const bills_machine = @import("billing/machine.zig");
+const bills_refusal = @import("billing/refusal.zig");
 const forward_refusal_mod = @import("forward_refusal.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const Generator = generate_mod.Generator;
@@ -2895,7 +2895,7 @@ test "a media encode refused after the restore reaches the client with the text 
 
 test "Sushi quant memory request refusal prices the actual KV width and MTP, and its maximum reaches the wire" {
     try test_note.needArchs(&.{"qwen4"});
-    const fixtures = @import("bills_fixtures_test.zig");
+    const fixtures = @import("billing/fixtures_test.zig");
     const saved_ctx = server_state.server_config.max_context_size;
     defer server_state.server_config.max_context_size = saved_ctx;
     const saved_mtp = server_state.configured_mtp;

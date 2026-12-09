@@ -60,6 +60,7 @@ const layers = [_]Layer{
     .{ .path = "src/text/prompt_tok_cache.zig", .rank = 1, .kind = .host_general },
     .{ .path = "src/text/json_grammar.zig", .rank = 2, .kind = .text_only },
     .{ .path = "src/text/tokenizer.zig", .rank = 2, .kind = .host_tokenizer },
+    .{ .path = "src/text/tokenizer_test.zig", .rank = 3, .kind = .host_tokenizer },
     .{ .path = "src/text/token_mask.zig", .rank = 3, .kind = .text_only },
     .{ .path = "src/text/json_text.zig", .rank = 3, .kind = .host_general },
     .{ .path = "src/text/tokenize_cache.zig", .rank = 3, .kind = .host_general },
@@ -69,6 +70,7 @@ const layers = [_]Layer{
 };
 
 const shared_subdirs = [_][]const u8{
+    "billing",
     "arch",
     "assets",
     "encoder",

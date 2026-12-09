@@ -1,0 +1,656 @@
+//! A load on the static bill's ledger (docs/bill_redesign.md parts 4 and 9): its budget, read once while its weights are
+//! resident and before its chunk is chosen; its model bill, committed at the seal from the engine's own counts; its
+//! context in closed form; and each request's admission and end, decided on the ledger's lines. A load is on it when
+//! its arch answers `ledgerTerms` (it plans) and it warms (its plans are built in the warm).
+const std = @import("std");
+const ledger = @import("ledger.zig");
+const bills = @import("root.zig");
+const bills_policy = @import("policy.zig");
+const bills_ledger = @import("ledger_plan.zig");
+const bills_machine = @import("machine.zig");
+const bills_refusal = @import("refusal.zig");
+const streaming_budget = @import("budget.zig");
+const gpu_mem = @import("../gpu_mem.zig");
+const model_mod = @import("../model.zig");
+const expert_io = @import("../expert_io.zig");
+const sched = @import("../arch/sched.zig");
+const log = @import("../log.zig");
+const metrics = @import("../status.zig");
+const scheduler_mod = @import("../scheduler.zig");
+const forward_refusal = @import("../forward_refusal.zig");
+const request_media = @import("../request_media.zig");
+const vision_queue = @import("../vision_queue.zig");
+const arch_media = @import("../arch/media.zig");
+const slot_admission = @import("../slot_admission.zig");
+const model_registry = @import("../model_registry.zig");
+const kv_quant = @import("../kv_quant.zig");
+const pc = @import("../prefix_cache.zig");
+const arch_flags = @import("../arch/flags.zig");
+
+const ModelConfig = model_mod.ModelConfig;
+pub const mb: u64 = 1 << 20;
+
+/// The engine's counts at a load's start: what the load holds is what they gained since.
+pub const Before = struct {
+    held: gpu_mem.EngineHeld,
+    weights: u64,
+    slots: u64,
+    metal: u64,
+    mlx: u64,
+    /// The active bytes (`gpu_mem.activeBytes`), MLX's and the engine's.
+    active: u64,
+
+    pub fn now() Before {
+        const m = gpu_mem.metalAllocated();
+        return .{ .held = gpu_mem.engineHeld(), .weights = model_mod.owned_bytes.load(.monotonic), .slots = expert_io.slab_bytes.load(.monotonic), .metal = m.metal, .mlx = m.mlx, .active = gpu_mem.activeBytes() };
+    }
+
+    /// What Metal allocated for the load past every buffer the engine and MLX count: the pipelines the warm compiled
+    /// before the seal, with whatever else the driver keeps for them. A remainder, so never below 0. The pool's free
+    /// buffers from before the load that it released (the warm's trim) left Metal's count, not the load's. Aliased
+    /// buffers (`EngineHeld.aliased`, e.g. expert slabs mapped over the static arena's tail) appear in Metal's count
+    /// under both the backing buffer and each aliased buffer, so their delta is excluded here rather than charged to
+    /// pipelines.
+    pub fn pipelinesSince(b: Before) u64 {
+        const m = gpu_mem.metalAllocated();
+        const h = gpu_mem.engineHeld();
+        return pipelinesRemainder(
+            b.heldSinceFrom(h, model_mod.owned_bytes.load(.monotonic), expert_io.slab_bytes.load(.monotonic)),
+            b.metal,
+            m.metal,
+            b.mlx,
+            m.mlx,
+            b.held.free -| h.free,
+            b.held.aliased,
+            h.aliased,
+        );
+    }
+
+    fn heldSinceFrom(b: Before, h: gpu_mem.EngineHeld, weights_now: u64, slots_now: u64) u64 {
+        return (h.pool -| b.held.pool) +| (h.free -| b.held.free) +| (h.arena -| b.held.arena) +| (weights_now -| b.weights) +| (slots_now -| b.slots);
+    }
+
+    /// Pure remainder calculation behind `pipelinesSince`, kept pure so host-tier tests can verify every signed delta
+    /// (free-pool trims, MLX delta, and aliased Metal buffer delta across initial loads, multi-model loads, and
+    /// rollbacks) without a live GPU.
+    pub fn pipelinesRemainder(
+        held_since: u64,
+        metal_before: u64,
+        metal_now: u64,
+        mlx_before: u64,
+        mlx_now: u64,
+        released_free: u64,
+        aliased_before: u64,
+        aliased_now: u64,
+    ) u64 {
+        const counted = @as(i128, held_since) +
+            (@as(i128, mlx_now) - @as(i128, mlx_before)) +
+            (@as(i128, aliased_now) - @as(i128, aliased_before)) -
+            @as(i128, released_free);
+        const rest = @as(i128, metal_now) - @as(i128, metal_before) - counted;
+        if (rest <= 0) return 0;
+        return @intCast(@min(rest, @as(i128, std.math.maxInt(u64))));
+    }
+
+    /// What this load holds as Metal holds it: the pool buffers it took into use and the free ones added since (a free
+    /// buffer it reused was the pool's before it), its arena, and the regions the loader mapped and the expert slabs,
+    /// whole pages (the engine's mapped count is the arrays' bytes).
+    pub fn heldSince(b: Before) u64 {
+        return b.heldSinceFrom(gpu_mem.engineHeld(), model_mod.owned_bytes.load(.monotonic), expert_io.slab_bytes.load(.monotonic));
+    }
+
+    /// What this load added to the active bytes (`gpu_mem.activeBytes`), whose mapped part is the arrays' bytes.
+    fn activeSince(b: Before) u64 {
+        return gpu_mem.engineHeld().total() -| b.held.total();
+    }
+
+    /// The load's model bill from the engine's own counts (part 4): the weights the loader mapped, the expert slabs,
+    /// the arena, what the pool keeps (`static`), and what Metal allocated past them (`pipelines`); the margin is
+    /// the S6 per-GPU constant (`bills_machine.billMarginBytes()`, D7).
+    pub fn modelBill(b: Before) ledger.ModelBill {
+        const h = gpu_mem.engineHeld();
+        return .{
+            .weights = model_mod.owned_bytes.load(.monotonic) -| b.weights,
+            .slots = expert_io.slab_bytes.load(.monotonic) -| b.slots,
+            .static = h.pool -| b.held.pool,
+            .arena = h.arena -| b.held.arena,
+            .pipelines = b.pipelinesSince(),
+            .margin = bills_machine.billMarginBytes(),
+        };
+    }
+};
+
+/// Whether a load of `config` serves on the ledger: its arch bills only there (`bills_ledger.ledgerArch`) and it warms.
+pub fn onLedger(config: *const ModelConfig, warms: bool) bool {
+    return warms and bills_ledger.ledgerArch(config);
+}
+
+/// B (part 9): the static-bill planning ceiling (`bills_machine.ceilingNowStatic`, 0 GiB default wired margin unless
+/// overridden) less what the process held before this load: what MLX holds, its cache too, and the other resident
+/// models (only the pre-load engine free-pool bytes still sitting idle in `engineFree()`, since any byte trimmed back
+/// to Metal is gone and any byte reused by this load is already counted in `activeSince()`/`heldSince()`), and the
+/// decoder pools lent out of it.
+pub fn budgetFor(b: Before) u64 {
+    const engine_free = gpu_mem.engineFree();
+    const mlx_cache = gpu_mem.cacheBytes() -| engine_free;
+    const others = (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| @min(b.held.free, engine_free);
+    return bills_machine.ceilingNowStatic().planning() -| others;
+}
+
+/// Exact unsigned bytes donors must cede so `budgetFor(b) >= target`, preserving any saturation deficit
+/// when `others > ceilingNowStatic().planning()`.
+pub fn budgetShortfall(b: Before, target: u64) u64 {
+    const engine_free = gpu_mem.engineFree();
+    const mlx_cache = gpu_mem.cacheBytes() -| engine_free;
+    const others = (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| @min(b.held.free, engine_free);
+    return (others +| target) -| bills_machine.ceilingNowStatic().planning();
+}
+
+/// The budget of a load's ledger inside `room` (`budgetFor`): `--memory-budget-gb`, the whole of what the user gave this
+/// model, bounds it where given, so the load's bill and its requests together stay under it. The machine's room bounds
+/// it otherwise, and always from above.
+pub fn budgetWithin(room: u64, config: *const ModelConfig) u64 {
+    const given = streaming_budget.memoryBudgetTenthsToBytes(config.expert_memory_budget_tenths);
+    return if (given > 0) @min(room, given) else room;
+}
+
+/// The load's ledger opens with its budget, read once here. Returns the room its chunk and context are chosen in: the
+/// budget less what the load holds now and its margin.
+pub fn open(config: *ModelConfig, b: Before) error{OutOfMemory}!u64 {
+    // Release idle load-time temporary pool buffers (e.g. stacked STQ fuse, ownBuiltWeights, coarse rerank build)
+    // before reading `heldSince` so dead freed buffers are not charged against the ledger's prefill/context room.
+    if (comptime !@import("build_options").host_tier) {
+        if (@import("../cooler_side.zig").onEngine(config)) {
+            const mlx = @import("../mlx.zig");
+            mlx.engine.close();
+            mlx.engine.trim();
+        }
+    }
+    const l = try std.heap.c_allocator.create(ledger.Ledger);
+    l.* = .{};
+    const room = budgetFor(b);
+    l.setBudget(budgetWithin(room, config));
+    config.static_ledger = l;
+    const held = b.heldSince();
+    if (l.budget() < room)
+        log.info("[ledger] budget {d} MB (--memory-budget-gb, inside the {d} MB the planning ceiling leaves beside MLX and the other models); the load holds {d} MB so far\n", .{ l.budget() / mb, room / mb, held / mb })
+    else
+        log.info("[ledger] budget {d} MB (the planning ceiling less what MLX and the other models hold); the load holds {d} MB so far\n", .{ l.budget() / mb, held / mb });
+    return l.budget() -| held -| bills_machine.billMarginBytes() -| bills_policy.heldPointsBill(config);
+}
+
+/// The load ends or fails: its ledger goes with it.
+pub fn close(config: *ModelConfig) void {
+    const l = config.static_ledger orelse return;
+    config.static_ledger = null;
+    l.letGo();
+    std.heap.c_allocator.destroy(l);
+}
+
+const SealContext = struct {
+    ctx: bills_ledger.LedgerContext,
+    fits: u32,
+    auto_window: u32,
+    window: u32,
+};
+
+pub fn sealContext(config: *const ModelConfig, room: u64, terms: ledger.RequestTerms) SealContext {
+    const auto_window = bills_ledger.ledgerAutoWindow(config);
+    const window = bills_ledger.ledgerWindow(config);
+    const auto_fits = ledger.contextFor(room, terms, auto_window);
+    const ctx = bills_ledger.ledgerContext(config, auto_fits);
+    const fits = if (window == auto_window) auto_fits else ledger.contextFor(room, terms, window);
+    return .{ .ctx = ctx, .fits = fits, .auto_window = auto_window, .window = window };
+}
+
+/// The load's warm ended: its plans are built and its pool keeps only what the load made. Its model bill is committed
+/// on the ledger, and its context computed once in closed form beside it (`ledger.contextFor`) and kept on the ledger
+/// (`Ledger.context`). The static and pipelines the warm added were not known when the chunk was chosen, so a fixed
+/// context (`--ctx-size`, the model's `ctx_size`, a pinned one) the lines no longer hold refuses the load by name, with
+/// the widest narrower chunk that holds it (`bills.chunkHoldingContext`, its arena measured dry from the plans).
+pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
+    const l = config.static_ledger.?;
+    var bill = b.modelBill();
+    // The restore points the SSD tier holds in RAM: a fixed budget, never released for an admission.
+    bill.host = bills_policy.heldPointsBill(config);
+    var why: ledger.Refusal = undefined;
+    bill.reserveOn(l, &why) catch {
+        log.err("[ledger] the model bill of {d} MB is past the budget of {d} MB ({t} refused at {d} MB committed)\n", .{ bill.sum() / mb, l.budget() / mb, why.line, why.committed / mb });
+        return error.ModelBillPastBudget;
+    };
+    const terms = l.terms.?;
+    const room = l.room();
+    const sc = sealContext(config, room, terms);
+    const ctx = sc.ctx;
+    const fits = sc.fits;
+    if (ctx.tokens == 0 or ctx.tokens > fits) {
+        var rung: ?u32 = null;
+        var chunks_buf: [256]u8 = undefined;
+        var min: u32 = 0;
+        switch (bills_ledger.prefillChunkBounds(&chunks_buf, config)) {
+            .bounds => |bounds| {
+                min = bounds.min;
+                rung = try bills_ledger.chunkHoldingContext(config, bounds, config.static_prefill_chunk, @max(ctx.tokens, 1), bill.sum() - bill.arena, l.budget(), arena);
+            },
+            .refused => {},
+        }
+        var line: [640]u8 = undefined;
+        log.err("{s}\n", .{contextRefusalLine(&line, .{ .context = ctx, .needed = terms.at(@max(ctx.tokens, 1)), .bill = bill.sum(), .budget = l.budget(), .room = room, .fits = fits, .chunk = config.static_prefill_chunk, .min = min, .rung = rung })});
+        return error.ContextDoesNotFit;
+    }
+    if (ctx.source == .auto) config.pinned_context = ctx.tokens;
+    l.context.store(fits, .release);
+    // `bill.sum()` already includes `bill.host = bills.heldPointsBill(config)`.
+    const floor = sealFloorBytes(config, l.budget(), bill.sum(), terms, ctx.tokens);
+    l.sealFloor(bill.sum(), ctx.tokens, sc.window, floor);
+    l.holdWhole(gpu_mem.activeBytes() -| b.active);
+    if (ctx.source == .auto and config.expert_memory_budget_tenths > 0 and config.expert_resident and ctx.tokens < sc.auto_window) {
+        var tbuf: [16]u8 = undefined;
+        log.info("[ledger] kept all routed experts resident inside --memory-budget-gb {s} GiB by trading down context from {d} default to {d} tokens\n", .{
+            bills_refusal.formatTenthsGb(&tbuf, config.expert_memory_budget_tenths),
+            sc.auto_window,
+            ctx.tokens,
+        });
+    }
+    const margin_info = bills_machine.billMarginNow();
+    log.info("[ledger] model bill {d} MB: weights {d} MB, slots {d} MB, static {d} MB, pipelines {d} MB, arena {d} MB, host {d} MB, margin {d} MB ({s}); budget {d} MB (floor {d} MB, cedable {d} MB); context {d} tokens ({t}) at {d} B a token beside {d} MB fixed and {d} MB of restore points a request, chunk {d}; Metal holds {d} MB for the process, its footprint is {d} MB\n", .{
+        bill.sum() / mb,  bill.weights / mb,          bill.slots / mb,   bill.static / mb,            bill.pipelines / mb,                 bill.arena / mb,                bill.host / mb,
+        bill.margin / mb, margin_info.source.label(), l.budget() / mb,   floor / mb,                  l.cedableNow() / mb,                 ctx.tokens,                     ctx.source,
+        terms.per_token,  terms.fixed / mb,           terms.points / mb, config.static_prefill_chunk, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb(),
+    });
+}
+
+/// Non-cedable seal floor for a static-ledger load: `model_bill` plus `max(1, max_concurrent)` full-context
+/// requests and, when a vision tower is kept resident (`config.keeps_tower`), the largest single-image encode/media
+/// headroom so donor ceding cannot invalidate an already-admitted media request.
+pub fn sealFloorBytes(
+    config: *const ModelConfig,
+    budget: u64,
+    model_bill_bytes: u64,
+    terms: ledger.RequestTerms,
+    served_ctx: u32,
+) u64 {
+    const vision_headroom: u64 = if (config.keeps_tower) arch_media.largestImageEncodeBytes(config) else 0;
+    return @min(budget, model_bill_bytes +| @as(u64, @max(1, config.max_concurrent)) *| terms.at(served_ctx) +| vision_headroom);
+}
+
+/// What a seal's refusal of a context says: the context and where it came from, what it needs beside the model bill at
+/// the load's chunk, the room the budget leaves and the tokens that hold, and the widest narrower chunk (down to `min`)
+/// that would hold it.
+pub const ContextRefusal = struct { context: bills_ledger.LedgerContext, needed: u64, bill: u64, budget: u64, room: u64, fits: u32, chunk: u64, min: u32, rung: ?u32 };
+
+pub fn contextRefusalLine(buf: []u8, r: ContextRefusal) []const u8 {
+    var remedy_buf: [192]u8 = undefined;
+    const label = r.context.source.label();
+    const remedy = if (r.rung) |rung|
+        std.fmt.bufPrint(&remedy_buf, "a prefill chunk of {d} rows holds it: pass --prefill-chunk-max {d}", .{ rung, rung }) catch "a narrower prefill chunk holds it"
+    else switch (r.context.source) {
+        .flag, .setting => std.fmt.bufPrint(&remedy_buf, "no prefill chunk down to the min of {d} rows holds it: lower {s}", .{ r.min, label }) catch "lower the context",
+        .pinned => "no prefill chunk holds it, and the session keeps the context it advertised: free memory, or restart the server",
+        .auto => "not one token fits at any prefill chunk: free memory",
+    };
+    return std.fmt.bufPrint(buf, "[ledger] {s} of {d} tokens needs {d} MB beside the model bill of {d} MB at a prefill chunk of {d} rows; the budget of {d} MB leaves {d} MB, which holds {d} tokens; {s}", .{ label, r.context.tokens, bills_policy.mbUp(r.needed), r.bill / mb, r.chunk, r.budget / mb, r.room / mb, r.fits, remedy }) catch "[ledger] the context does not fit";
+}
+
+/// Why a request's `kv_quant` is refused, in one text (D103), or null when the load takes it. A load on the ledger serves
+/// only its own width, since it sized its context and its region and planned its forwards there: a request naming another
+/// is refused by that width, and by the arch's own words too when its cache cannot store the width at all. Any other load
+/// is refused only by its arch. The text is written into `buf`.
+pub fn kvRefusal(buf: []u8, config: *const ModelConfig, kv: kv_quant.KVQuantConfig) !?[]const u8 {
+    const arch_says = arch_flags.kvQuantRequestRefusal(config, kv);
+    if (config.static_ledger == null) return arch_says;
+    const own = bills_policy.configuredKvQuantFor(config);
+    if (kv.scheme == own.scheme and (kv.scheme == .off or kv.bits == own.bits)) return arch_says;
+    return try std.fmt.bufPrint(buf, "This model serves only kv_quant {s}, the width it was loaded with (--kv-quant): a request may not name another.{s}{s}", .{ own.wireName(), if (arch_says != null) " " else "", arch_says orelse "" });
+}
+
+/// What a request reserves on its load's ledger, priced once by `reservation`: every reader of a request's bill (its
+/// admission, the connection thread's check, the scheduler's hold, a refusal's figures) reads this.
+pub const Reservation = struct {
+    /// The load's terms at the request's reach (prompt and max_tokens), device.
+    reach: u64,
+    projection: u64 = 0,
+    /// The rows its images' encode writes, device.
+    encode: u64 = 0,
+    /// Its images' decoded pixels, host.
+    media: u64 = 0,
+
+    /// What goes on the ledger's `state` line.
+    pub fn state(r: Reservation) u64 {
+        return r.reach +| r.encode +| r.projection;
+    }
+
+    pub fn total(r: Reservation) u64 {
+        return r.state() +| r.media;
+    }
+
+    fn take(r: Reservation, l: *ledger.Ledger, why: *ledger.Refusal) error{OverBudget}!void {
+        try l.reserveMany(&.{ .{ .state, r.state() }, .{ .media, r.media } }, why);
+    }
+
+    fn give(r: Reservation, l: *ledger.Ledger) void {
+        l.release(.state, r.state());
+        l.release(.media, r.media);
+    }
+};
+
+/// A request's bill on a load on the ledger, from the terms the load fixed (`Ledger.terms`) and the media it brings.
+pub fn reservation(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) Reservation {
+    var r: Reservation = .{ .reach = config.static_ledger.?.terms.?.at(@as(u64, prompt_len) +| max_tokens) };
+    if (bills_policy.isPricingAblation()) r.projection = (if (bills_policy.billingOf(config).ablation_workspace) |f| f(config, prompt_len, max_tokens) else null) orelse std.math.maxInt(u64);
+    if (media) |d| {
+        const in = request_media.mediaInputs(config, d.images, d.videos);
+        var rows: usize = 0;
+        for (d.blocks) |b| rows += b.rows;
+        r.encode = arch_media.mediaBill(config, in.worst, 0, rows) orelse 0;
+        r.media = in.input_bytes;
+    }
+    return r;
+}
+
+/// The connection thread's answer for a request on a load on the ledger: what admission would decide on the lines now.
+pub const Check = union(enum) {
+    /// Admit, release the parked state, or wait: the scheduler holds a wait.
+    proceed,
+    /// It does not fit even once the running request ends: the figures the client is told.
+    refused: model_registry.MemoryContextRefusal,
+};
+
+/// Off-ledger media encode fit check (`request_media.towerFitFault` against `visionEncodeAvailable`),
+/// returning the refusal when an oversized image/video would fail mid-stream in `vision_queue`.
+pub fn offLedgerMediaFault(config: *const ModelConfig, media: *const vision_queue.DeferredMedia) ?request_media.MediaFault {
+    var rows: usize = 0;
+    for (media.blocks) |b| rows += b.rows;
+    return request_media.towerFitFault(config, media.images, media.videos, rows, request_media.visionEncodeAvailable(config));
+}
+
+pub fn check(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) Check {
+    const l = config.static_ledger.?;
+    const r = reservation(config, prompt_len, max_tokens, media);
+    const s = l.snapshot();
+    if (ledger.decide(s, r.total()) != .refuse) return .proceed;
+    const room = s.roomAfter(.running);
+    // The reach that fits is what the room leaves past the encode's rows and the pixels.
+    const maximum = ledger.contextFor(room -| r.encode -| r.media -| r.projection, l.terms.?, bills_ledger.ledgerWindow(config));
+    const prompt: u64 = prompt_len;
+    log.warn("  prompt {d} tokens needs {d} MB, {d} MB is free once the running request ends and the parked state is released - rejecting\n", .{ prompt_len, r.total() / mb, room / mb });
+    return .{ .refused = .{
+        .requested = prompt +| max_tokens,
+        .maximum = maximum,
+        .needed = r.total(),
+        .available = room,
+        .kv_bits = bills_policy.defaultKvBits(config),
+        .chunk = config.static_prefill_chunk,
+        .asked_max_tokens = max_tokens,
+        .fitting_max_tokens = @intCast(@min(@as(u64, max_tokens), @as(u64, maximum) -| prompt)),
+        .smaller_pack = config.smaller_pack,
+    } };
+}
+
+/// Bytes held in `entry.prefix_cache` by non-checked-out RAM entries whose immutable `id` appears in `protect_ids`
+/// (shared/restored by live slots and therefore un-evictable until those slots finish or COW).
+pub fn protectedParkedBytes(entry: *const model_registry.LoadedModel, protect_ids: []const u64) u64 {
+    if (protect_ids.len == 0) return 0;
+    const hc = if (entry.prefix_cache) |*p| p else return 0;
+    var total: u64 = 0;
+    for (hc.entries.items) |e| {
+        if (e.checkout == null and e.id != 0 and std.mem.indexOfScalar(u64, protect_ids, e.id) != null) {
+            total +|= e.kv_bytes;
+        }
+    }
+    return total;
+}
+
+/// The scheduler's hold of a pending request on a load on the ledger: its reservation against the room `ledger.decide`
+/// admits it in once evictable parked state is released, excluding parked hot-cache entries currently protected by live
+/// slots (`protect_ids`). Null for a load off the ledger.
+pub fn holdBillProtecting(
+    config: *const ModelConfig,
+    model: ?*const model_registry.LoadedModel,
+    prompt_len: usize,
+    max_tokens: u32,
+    media: ?*const vision_queue.DeferredMedia,
+    protect_ids: []const u64,
+) ?slot_admission.MemoryBill {
+    const l = config.static_ledger orelse return null;
+    const r = reservation(config, prompt_len, max_tokens, media);
+    const protected = if (model) |m| protectedParkedBytes(m, protect_ids) else 0;
+    return .{ .needed = r.total(), .available = l.snapshot().roomAfter(.parked) -| protected, .held = r.total() };
+}
+
+pub const too_big = "This request does not fit in this model's memory budget; nothing ran.\nTo serve it:\n- Lower max_tokens, shorten the prompt or send fewer or smaller images.";
+pub const must_wait = "This request fits this model's memory budget only once the running request ends; nothing ran.\nTo serve it:\n- Retry once the running request ends.";
+
+/// Bytes held parked in `entry.prefix_cache`: its non-checked-out RAM entries. The SSD tier's held points are the
+/// load's host line (`bills.heldPointsBill`). Checked-out entries belong to an active slot already reserved on
+/// `.state` and are never evicted on admission.
+fn hotCacheParkedBytes(entry: *const model_registry.LoadedModel) u64 {
+    const hc = if (entry.prefix_cache) |*p| p else return 0;
+    var total: u64 = 0;
+    for (hc.entries.items) |e| {
+        if (e.checkout == null) total +|= e.kv_bytes;
+    }
+    return total;
+}
+
+/// All parked state bytes a model holds on the static ledger: arch-owned parked state plus unpinned hot-cache RAM.
+/// While a request holds `.state > 0`, queries `sched.parkedBesideLive` so single-row models (`!serves_rows` /
+/// `!serves_requests`) never double-count their live request's sole state onto `.parked`.
+pub fn parkedBytes(entry: *model_registry.LoadedModel) u64 {
+    const live = if (entry.config) |c| if (c.static_ledger) |l| l.of(.state) > 0 else false else false;
+    const arch_parked = if (live) sched.parkedBesideLive(entry) else sched.parkedStateBytes(entry);
+    return arch_parked +| hotCacheParkedBytes(entry);
+}
+
+/// Admission reclaims `.parked` memory until `ask.bytes` went: what the arch parks, then the RAM tier's sessions,
+/// each least recently used first with the waiting prompt's own last. What that covers stays. The SSD tier's held
+/// points are the load's fixed host line and stay too.
+fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) void {
+    const before = parkedBytes(entry);
+    var left = ask.bytes;
+    sched.releaseParked(entry, .{
+        .bytes = left,
+        .prompt = ask.prompt,
+        .has_tools = ask.has_tools,
+        .media_limits = ask.media_limits,
+        .kv = ask.kv,
+        .protect_ids = ask.protect_ids,
+    });
+    left = ask.bytes -| (before -| parkedBytes(entry));
+    if (left == 0) return;
+    if (entry.prefix_cache) |*hc| {
+        if (hc.releaseSessions(left, ask.prompt, ask.has_tools, ask.media_limits, ask.kv, ask.protect_ids, "admission") > 0) @import("../mlx.zig").engine.trim();
+    }
+}
+
+/// Decides after `releaseParked` + `syncParked` have drained every evictable parked item:
+/// an unreleasable `.parked` shortfall while another request is running (`.state > 0`) that fits
+/// once running ends refuses with `must_wait` instead of `too_big`.
+pub fn postReleaseRefusal(after: ledger.Snapshot, need: u64) ?[]const u8 {
+    if (after.committed +| need <= after.budget) return null;
+    if (after.of(.state) > 0 and (after.committed -| after.freeable(.running)) +| need <= after.budget) return must_wait;
+    return too_big;
+}
+
+/// Outcome of donor ceding (`cedeFromDonorWith` / `cedeFromDonor`): exact bytes ceded and whether parked-state
+/// flush ran (so callers refresh `Before.now()` whenever `flush_fn` touched Metal/pool state, even if `.parked`
+/// lagged before `syncParked`).
+pub const CedeDonorResult = struct {
+    given: u64 = 0,
+    flushed: bool = false,
+};
+
+fn logDonorCede(id: []const u8, given: u64, l: *const ledger.Ledger) void {
+    log.info("[ledger] donor {s} ceded {d} MB (budget now {d} MB, floor {d} MB, context {d} tokens)\n", .{
+        id,
+        given / mb,
+        l.budget() / mb,
+        l.floorBytes() / mb,
+        l.context.load(.acquire),
+    });
+}
+
+/// Pure core of donor ceding with parked-state flush (D90 amendment): if `l.cedableNow() < want` while
+/// `l.cedableAfterParked() > l.cedableNow()`, invokes `flush_fn(flush_ctx, flush_bytes)` first (releasing parked
+/// state above the seal floor via D86), then atomically calls `l.cede(want)`. Returns exact bytes ceded and
+/// whether `flush_fn` ran.
+pub fn cedeFromDonorWith(
+    l: *ledger.Ledger,
+    want: u64,
+    flush_ctx: anytype,
+    comptime flush_fn: fn (@TypeOf(flush_ctx), u64) void,
+) CedeDonorResult {
+    if (want == 0) return .{};
+    var flushed = false;
+    const now = l.cedableNow();
+    if (now < want) {
+        const after = l.cedableAfterParked();
+        if (after > now) {
+            flush_fn(flush_ctx, @min(want - now, after - now));
+            flushed = true;
+        }
+    }
+    return .{ .given = l.cede(want), .flushed = flushed };
+}
+
+/// Flushes `donor`'s parked state above its seal floor (D86) if needed, then atomically cedes up to `want` bytes
+/// from `donor`'s static ledger. Inference thread only (switches engine turn to `donor` while releasing parked state).
+/// Guards single-row donors with an active request (`l.of(.state) > 0` and nothing parked beside live) so live
+/// state is never synced onto `.parked` or wiped, while idle headroom above `@max(floor, committed)` still cedes.
+pub fn cedeFromDonor(donor: *model_registry.LoadedModel, want: u64, protect_ids: []const u64) CedeDonorResult {
+    if (want == 0) return .{};
+    const config = donor.config orelse return .{};
+    const l = config.static_ledger orelse return .{};
+    const has_backing = donor.handle != null or donor.prefix_cache != null;
+    if (has_backing) syncParked(donor);
+    if (has_backing and l.of(.state) > 0 and sched.parkedBesideLive(donor) == 0 and hotCacheParkedBytes(donor) == 0) {
+        const given = l.cede(want);
+        if (given > 0) logDonorCede(donor.id, given, l);
+        return .{ .given = given, .flushed = false };
+    }
+    const Ctx = struct { donor: *model_registry.LoadedModel, protect_ids: []const u64 };
+    const res = cedeFromDonorWith(l, want, Ctx{ .donor = donor, .protect_ids = protect_ids }, struct {
+        fn flush(ctx: Ctx, bytes: u64) void {
+            const turn = @import("../arch/handle.zig").turnFor(ctx.donor.handle, ctx.donor.config);
+            defer turn.end();
+            releaseParked(ctx.donor, .{
+                .bytes = bytes,
+                .protect_ids = ctx.protect_ids,
+            });
+            syncParked(ctx.donor);
+        }
+    }.flush);
+    if (res.given > 0) logDonorCede(donor.id, res.given, l);
+    return res;
+}
+
+/// Synchronizes the ledger's `.parked` line after an out-of-band prefix-cache eviction/spill (e.g. `spillIdleEntries`).
+pub fn syncParked(entry: *model_registry.LoadedModel) void {
+    const config = entry.config orelse return;
+    const l = config.static_ledger orelse return;
+    const now = parkedBytes(entry);
+    if (!l.setLine(.parked, now)) return;
+    l.publish();
+}
+
+/// The request in `slot` begins its prefill on a load on the ledger: its reservation is admitted on the ledger's lines
+/// (`ledger.decide`), the parked state released when it must be (protecting `protect_ids` held live by sibling slots),
+/// the reservation taken, and free RAM checked as an advisory warning only (never refuses a request within budget;
+/// macOS may compress or swap other apps' memory, #109). Inference thread, before the request allocates anything, its
+/// encode included.
+pub fn admit(slot: *scheduler_mod.Slot) error{PrefillDoesNotFit}!void {
+    return admitProtecting(slot, &.{});
+}
+
+pub fn admitProtecting(slot: *scheduler_mod.Slot, protect_ids: []const u64) error{PrefillDoesNotFit}!void {
+    const config = slot.model.config orelse return;
+    const l = config.static_ledger orelse return;
+    // A slot holds one reservation: a prefill run again (a retry) is admitted again from nothing.
+    if (slot.ledger) |held| held.give(l);
+    slot.ledger = null;
+    const pricing = bills_policy.priceAblation(@import("../arch/handle.zig").requestAblated(&slot.request));
+    defer bills_policy.setPricingAblation(pricing);
+    const r = reservation(config, slot.full_prompt.len, slot.max_tokens, slot.deferred_media);
+    // The parked line as held now: a release is sized from it, so one that lags would leave the request short.
+    syncParked(slot.model);
+    const s = l.snapshot();
+    const verdict = ledger.decide(s, r.total());
+    log.info("[admission] needed={d} MB committed={d} MB budget={d} MB verdict={t} req={d}\n", .{ r.total() / mb, s.committed / mb, s.budget / mb, verdict, slot.request_id });
+    switch (verdict) {
+        .admit => {},
+        .release_parked => {
+            const media_rule: pc.MediaRule = .{
+                .vision_key = slot.vision_key,
+                .media_start = slot.media_start,
+                .chain = slot.media_chain,
+            };
+            releaseParked(slot.model, .{
+                .bytes = (s.committed +| r.total()) -| s.budget,
+                .prompt = slot.full_prompt,
+                .has_tools = slot.has_tools,
+                .media_limits = media_rule.limits(),
+                .kv = slot.cache.config,
+                .protect_ids = protect_ids,
+            });
+            syncParked(slot.model);
+            if (postReleaseRefusal(l.snapshot(), r.total())) |why_text| return refuse(why_text);
+        },
+        // The scheduler holds a request the lines would make wait (`slot_admission.memoryAdmitCount`), so a wait here
+        // is a request the ledger cannot cover while another still holds its reservation.
+        .wait => return refuse(must_wait),
+        .refuse => return refuse(too_big),
+    }
+    var why: ledger.Refusal = undefined;
+    r.take(l, &why) catch return refuse(postReleaseRefusal(l.snapshot(), r.total()) orelse too_big);
+    const free_ram = metrics.getAvailableMemBytes();
+    if (ledger.freeRamBelowNeed(free_ram, r.total())) {
+        log.warn("[admission] free RAM {d} MB is below the {d} MB reservation; admitting within budget (macOS may compress/swap other apps) req={d}\n", .{ free_ram / mb, r.total() / mb, slot.request_id });
+    }
+    slot.ledger = r;
+}
+
+fn refuse(text: []const u8) error{PrefillDoesNotFit} {
+    forward_refusal.record(text);
+    return error.PrefillDoesNotFit;
+}
+
+/// Test-only counter incremented whenever `requestEnded` fires the over-park drift alarm (`held > r.state() +| was`).
+pub var over_park_alarms_for_test: u64 = 0;
+
+/// The request in `slot` ended on the inference thread (finished, failed, cancelled), or its slot is cleaned up (a client
+/// that left mid-decode never reaches the first): its reservation and the state it took over give way to what the model
+/// now parks for the next one (`parkedBytes`), in one step. A slot that holds no reservation (never
+/// admitted, or already ended) changes nothing. State held past the bill is said, by name.
+pub fn requestEnded(slot: *scheduler_mod.Slot) void {
+    const config = slot.model.config orelse return;
+    const l = config.static_ledger orelse return;
+    const r = slot.ledger orelse return;
+    slot.ledger = null;
+    const was = l.of(.parked);
+    const remaining_state = l.of(.state) -| r.state();
+    // Single-row loads (`!serves_rows` / `!serves_requests`) still hold `.state = r.state()` until `replaceLine`
+    // drops it atomically below, so when the last request ends (`remaining_state == 0`), fall back to
+    // `modelStateBytes` so the newly-parked single-row state is recorded on `.parked`.
+    const arch_parked = if (remaining_state > 0)
+        sched.parkedBesideLive(slot.model)
+    else
+        @max(sched.parkedStateBytes(slot.model), sched.modelStateBytes(slot));
+    const held = arch_parked +| hotCacheParkedBytes(slot.model);
+    if (held > r.state() +| was) {
+        if (@import("builtin").is_test) over_park_alarms_for_test += 1;
+        log.err("[ledger] the model parks {d} MB, past the {d} MB its request and the state it took over were billed\n", .{ held / mb, (r.state() +| was) / mb });
+    }
+    l.replaceLine(&.{ .{ .state, r.state() }, .{ .media, r.media } }, .parked, held);
+    const committed = l.snapshot().committed;
+    l.publish();
+    log.info("[ledger] request end: {d} tokens; it reserved {d} MB and the model parks {d} MB; {d} MB committed at its end of the {d} MB budget; Metal holds {d} MB for the process, its footprint is {d} MB req={d}\n", .{ slot.full_prompt.len +| slot.completion_tokens, r.state() / mb, held / mb, committed / mb, l.budget() / mb, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb(), slot.request_id });
+}
+
+/// `/props` `memory.ledger` of a load on the ledger; null for any other.
+pub fn propsJson(allocator: std.mem.Allocator, config: *const ModelConfig) !?[]u8 {
+    const l = config.static_ledger orelse return null;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try ledger.writeJson(l.snapshot(), &out.writer);
+    return try out.toOwnedSlice();
+}

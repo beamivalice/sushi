@@ -2,14 +2,12 @@
 const std = @import("std");
 const mimo_config = @import("mimo_config.zig");
 const model_mod = @import("../model.zig");
-const bills_mlx = @import("../bills_mlx.zig");
+const bills_mlx = @import("../billing/legacy_mlx.zig");
 const fp8_block = @import("../fp8_block.zig");
 const mimo_mtp = @import("mimo_mtp.zig");
 const mtp_mod = @import("../mtp.zig");
 const slot_admission = @import("../slot_admission.zig");
 const mimo_forward = @import("mimo_forward.zig");
-
-
 
 // Hooks: bills.zig reaches these through the arch's `bill` declaration; a hook returns null where it has no say.
 

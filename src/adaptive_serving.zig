@@ -2,7 +2,7 @@ const std = @import("std");
 const cfg = @import("adaptive_config.zig");
 const mode = @import("internal_mode.zig");
 const transfer = @import("cache_transfer.zig");
-const policy = @import("bills_policy.zig");
+const policy = @import("billing/policy.zig");
 const clock = @import("io_util.zig").nowMsMonotonic;
 const rdma = @import("cache_rdma.zig");
 const tp = @import("tp.zig");
@@ -106,7 +106,7 @@ fn detachedWork(ctx: *anyopaque) u32 {
 }
 
 fn roomMib(_: *anyopaque) ?u64 {
-    const bytes = @import("bills_machine.zig").preflightAvailableNow() orelse return null;
+    const bytes = @import("billing/machine.zig").preflightAvailableNow() orelse return null;
     return bytes >> 20;
 }
 

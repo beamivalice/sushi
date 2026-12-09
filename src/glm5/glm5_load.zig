@@ -2,9 +2,9 @@
 //! binding, and the load lines.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_mlx = @import("../bills_mlx.zig");
-const bills_machine = @import("../bills_machine.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_mlx = @import("../billing/legacy_mlx.zig");
+const bills_machine = @import("../billing/machine.zig");
 const log = @import("../log.zig");
 const scheduler_mod = @import("../scheduler.zig");
 const trunk_mod = @import("../trunk.zig");

@@ -3,7 +3,7 @@
 //! Rank 1 leaf in the CLI DAG (imports `cli_flags.zig` only among CLI modules; never imports
 //! `main.zig`, `cli_dispatch.zig`, or `cli_serve.zig`).
 const std = @import("std");
-const bills_policy = @import("bills_policy.zig");
+const bills_policy = @import("billing/policy.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");

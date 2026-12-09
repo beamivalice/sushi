@@ -43,8 +43,8 @@ const CacheLaunch = struct { ram: bool, disk: u64 };
 /// term of the request's bill.
 fn checkpointsTakenAndBilled(ld: *Load, dir: []const u8, ids: []const u32, launch: CacheLaunch) !struct { taken: usize, billed: u64, walk: u32, bill_stride: u32 } {
     const a = testing.allocator;
-    const bills_policy = @import("bills_policy.zig");
-    const bills_ledger = @import("bills_ledger.zig");
+    const bills_policy = @import("billing/policy.zig");
+    const bills_ledger = @import("billing/ledger_plan.zig");
     const server_state = @import("server_state.zig");
     const registry_mod = @import("model_registry.zig");
     const saved_pc = ld.config.prefix_cache;

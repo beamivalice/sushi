@@ -812,7 +812,7 @@ pub const Model = struct {
     }
 
     /// The rows a planned load's forward input holds (`ids_fixed`): the widest prefill chunk a load runs.
-    pub const ids_rows: c_int = @import("../bills_policy.zig").PREFILL_CHUNK_LADDER[0];
+    pub const ids_rows: c_int = @import("../billing/policy.zig").PREFILL_CHUNK_LADDER[0];
 
     /// `ids` [1, n] written into the input block, in place, and handed back as a view of its first `n`: a planned load's
     /// forward input asks for no buffer of its own. A wider input is refused by name.

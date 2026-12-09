@@ -1056,7 +1056,7 @@ pub const Model = struct {
         return view;
     }
 
-    pub const ids_rows: c_int = @import("../bills_policy.zig").PREFILL_CHUNK_LADDER[0];
+    pub const ids_rows: c_int = @import("../billing/policy.zig").PREFILL_CHUNK_LADDER[0];
 
     pub fn makeIdsBlock(self: *Model) !void {
         try fixed_ring.ensureShape(&self.ids_fixed, &.{ 1, ids_rows }, .uint32, self.s);

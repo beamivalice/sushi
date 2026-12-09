@@ -1008,7 +1008,7 @@ test "a queued vision encode is refused when its bill no longer fits, and an ear
     try testing.expect(unbilled.error_name == null);
 
     // A load on the ledger: the request's admission reserved its encode, so no live reading gates it.
-    var lines: @import("ledger.zig").Ledger = .{};
+    var lines: @import("billing/ledger.zig").Ledger = .{};
     cfg.static_ledger = &lines;
     defer cfg.static_ledger = null;
     Probe.capacity = 0;

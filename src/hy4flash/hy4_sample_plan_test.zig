@@ -38,7 +38,7 @@ const HeldResidentMasked = struct {
     const test_rest = @import("../test_rest.zig");
     const arch_handle = @import("../arch/handle.zig");
     const arch_sched = @import("../arch/sched.zig");
-    const bills_policy = @import("../bills_policy.zig");
+    const bills_policy = @import("../billing/policy.zig");
     const smp = std.heap.smp_allocator;
 
     var ld: ?*contract.Load = null;

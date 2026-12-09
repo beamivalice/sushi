@@ -18,6 +18,7 @@ const forbidden_files = [_][]const u8{
     "src/slot_outcome.zig",
     "src/slot_admission.zig",
     "src/static_bill.zig",
+    "src/billing/static_bill.zig",
     "src/vision_queue.zig",
     "src/mtp_tick.zig",
     "src/mtp_round.zig",
@@ -37,6 +38,7 @@ const forbidden_files = [_][]const u8{
 /// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` path is a
 /// concrete architecture folder and cannot be imported by a scheduler leaf module.
 const shared_subdirs = [_][]const u8{
+    "billing",
     "scheduler",
     "arch",
     "tensor",

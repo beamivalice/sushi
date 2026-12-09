@@ -19,21 +19,33 @@ comptime {
 test {
     // Each arch's `host_tests` read nothing of MLX; kept here instead of `src/arch/registry.zig`
     // so non-test binaries and other test domains do not AstGen-scan every arch's `arch_tests.zig`.
-    if (comptime @hasField(registry.Tag, "dsv41")) { inline for (@import("dsv41/arch_tests.zig").host_tests) |file| _ = file; } // arch:dsv41
-    if (comptime @hasField(registry.Tag, "glm5")) { inline for (@import("glm5/arch_tests.zig").host_tests) |file| _ = file; } // arch:glm5
-    if (comptime @hasField(registry.Tag, "hy4flash")) { inline for (@import("hy4flash/arch_tests.zig").host_tests) |file| _ = file; } // arch:hy4flash
-    if (comptime @hasField(registry.Tag, "mimo2")) { inline for (@import("mimo2/arch_tests.zig").host_tests) |file| _ = file; } // arch:mimo2
-    if (comptime @hasField(registry.Tag, "qwen4")) { inline for (@import("qwen4/arch_tests.zig").host_tests) |file| _ = file; } // arch:qwen4
-    if (comptime @hasField(registry.Tag, "step5")) { inline for (@import("step5/arch_tests.zig").host_tests) |file| _ = file; } // arch:step5
+    if (comptime @hasField(registry.Tag, "dsv41")) {
+        inline for (@import("dsv41/arch_tests.zig").host_tests) |file| _ = file;
+    } // arch:dsv41
+    if (comptime @hasField(registry.Tag, "glm5")) {
+        inline for (@import("glm5/arch_tests.zig").host_tests) |file| _ = file;
+    } // arch:glm5
+    if (comptime @hasField(registry.Tag, "hy4flash")) {
+        inline for (@import("hy4flash/arch_tests.zig").host_tests) |file| _ = file;
+    } // arch:hy4flash
+    if (comptime @hasField(registry.Tag, "mimo2")) {
+        inline for (@import("mimo2/arch_tests.zig").host_tests) |file| _ = file;
+    } // arch:mimo2
+    if (comptime @hasField(registry.Tag, "qwen4")) {
+        inline for (@import("qwen4/arch_tests.zig").host_tests) |file| _ = file;
+    } // arch:qwen4
+    if (comptime @hasField(registry.Tag, "step5")) {
+        inline for (@import("step5/arch_tests.zig").host_tests) |file| _ = file;
+    } // arch:step5
     _ = @import("metallib_path.zig");
     _ = @import("round_cost.zig");
-    _ = @import("bills_test.zig");
-    _ = @import("bills_machine.zig");
-    _ = @import("bills_refusal.zig");
-    _ = @import("bills_policy.zig");
-    _ = @import("bills_ledger.zig");
-    _ = @import("bills_mlx.zig");
-    _ = @import("streaming_budget.zig");
+    _ = @import("billing/bills_test.zig");
+    _ = @import("billing/machine_test.zig");
+    _ = @import("billing/refusal_test.zig");
+    _ = @import("billing/policy_test.zig");
+    _ = @import("billing/ledger_plan_test.zig");
+    _ = @import("billing/legacy_mlx_test.zig");
+    _ = @import("billing/budget_test.zig");
     _ = @import("memory_bill.zig");
     _ = @import("memory_bill_test.zig");
     _ = @import("arch/chat.zig");
@@ -60,16 +72,16 @@ test {
     _ = @import("drafter_rows.zig");
     _ = @import("dflash_policy.zig");
     _ = @import("prefix_policy.zig");
-    _ = @import("residency_policy.zig");
+    _ = @import("billing/residency_test.zig");
     _ = @import("sched_policy.zig");
     _ = @import("sdpa_split.zig");
     _ = @import("scheduler/slot.zig");
     _ = @import("prefetch_plan.zig");
     _ = @import("fill_marks.zig");
-    _ = @import("ledger.zig");
+    _ = @import("billing/ledger_test.zig");
     _ = @import("load_clock.zig");
     _ = @import("model_load/settings.zig");
-    _ = @import("static_bill.zig");
+    _ = @import("billing/static_bill_test.zig");
     _ = @import("tensor/plan/plan_trace.zig");
     _ = @import("tensor/plan/plan_region.zig");
     _ = @import("tensor/plan/plan_api.zig");

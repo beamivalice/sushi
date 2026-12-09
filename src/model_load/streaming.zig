@@ -16,12 +16,12 @@ const expert_store_mod = @import("../expert_store.zig");
 const expert_usage = @import("../expert_usage.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const cooler_side = @import("../cooler_side.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_ledger = @import("../bills_ledger.zig");
-const bills_mlx = @import("../bills_mlx.zig");
-const bills_machine = @import("../bills_machine.zig");
-const bills_refusal = @import("../bills_refusal.zig");
-const streaming_budget_mod = @import("../streaming_budget.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_ledger = @import("../billing/ledger_plan.zig");
+const bills_mlx = @import("../billing/legacy_mlx.zig");
+const bills_machine = @import("../billing/machine.zig");
+const bills_refusal = @import("../billing/refusal.zig");
+const streaming_budget_mod = @import("../billing/budget.zig");
 const services_mod = @import("../scheduler/services.zig");
 const arch_config = @import("../arch/config.zig");
 const arch_load = @import("../arch/handle.zig");
@@ -761,7 +761,7 @@ test "the drafter is billed at its quantized resident bytes and its load transie
     try testing.expect(billed < stored);
     try testing.expectEqual((try dflash_mod.assistantLoadBytes(io, a, dir, dflash_mod.quantBitsFromEnv())).resident, billed);
 
-    var f = try @import("../bills_fixtures_test.zig").LoadBillFixtures.init();
+    var f = try @import("../billing/fixtures_test.zig").LoadBillFixtures.init();
     defer f.deinit();
     const bare = bills_mlx.loadRequirementBytes(&f.qwen, 44 * gib, false, 0);
     f.qwen.dflash.load_transient_bytes = gib / 2;
@@ -778,7 +778,7 @@ test "a cold load reads the serving bill on the config the load stamps with the 
     const gib: u64 = 1 << 30;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var f = try @import("../bills_fixtures_test.zig").LoadBillFixtures.init();
+    var f = try @import("../billing/fixtures_test.zig").LoadBillFixtures.init();
     defer f.deinit();
     const Hook = struct {
         fn bill(config: *const ModelConfig, _: u64) ?services_mod.LoadServingBill {

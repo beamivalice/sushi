@@ -20,7 +20,7 @@ const Slot = scheduler_mod.Slot;
 const submitTestScheduler = scheduler_mod.submitTestScheduler;
 const sched = @import("arch/sched.zig");
 const sched_policy = @import("sched_policy.zig");
-const static_bill = @import("static_bill.zig");
+const static_bill = @import("billing/static_bill.zig");
 const forward_refusal_mod = @import("forward_refusal.zig");
 
 pub const PostEvictionWidth = @import("scheduler/services.zig").PostEvictionWidth;
@@ -39,9 +39,9 @@ pub fn postEvictionPrefillChunk(admitted: u32, reasked: u32) PostEvictionWidth {
 /// The growth a request commits once the eviction pass re-asked its width: the cache it reserves at the width it runs
 /// (`bills.admissionCommitBytes`), re-priced where the re-ask moved the width or the request restores a cache (the admitted
 /// commit priced a cold one: a restore's decode regrow starts from the capacity it holds).
-pub fn growthCommitAt(cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: PostEvictionWidth, warm: @import("bills_policy.zig").WarmPrefix) u64 {
+pub fn growthCommitAt(cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: PostEvictionWidth, warm: @import("billing/policy.zig").WarmPrefix) u64 {
     if (!decision.widened and !decision.moved and warm.matched_tokens == 0) return admitted_commit;
-    return @import("bills_mlx.zig").admissionCommitBytes(cfg, prompt_len, max_tokens, kv_bits, decision.width, warm);
+    return @import("billing/legacy_mlx.zig").admissionCommitBytes(cfg, prompt_len, max_tokens, kv_bits, decision.width, warm);
 }
 
 /// A GLM request whose prefix-cache checkpoints do not fit even with the hot cache evicted keeps
@@ -678,7 +678,7 @@ pub fn admitsWithinMemory(bills: []const ?MemoryBill, live_company: bool, outsta
 /// returns the total admitted count.
 pub fn admitsWithinMemoryPerBillMask(
     bills: []const ?MemoryBill,
-    domains: []const ?*const @import("ledger.zig").Ledger,
+    domains: []const ?*const @import("billing/ledger.zig").Ledger,
     live_company: []const bool,
     outstanding: []const u64,
     admitted_out: []bool,
@@ -725,7 +725,7 @@ pub fn admitsWithinMemoryPerBillMask(
 /// Count-only wrapper around `admitsWithinMemoryPerBillMask` (returns how many candidates fit across all domains).
 pub fn admitsWithinMemoryPerBill(
     bills: []const ?MemoryBill,
-    domains: []const ?*const @import("ledger.zig").Ledger,
+    domains: []const ?*const @import("billing/ledger.zig").Ledger,
     live_company: []const bool,
     outstanding: []const u64,
 ) usize {
@@ -734,12 +734,12 @@ pub fn admitsWithinMemoryPerBill(
     return admitsWithinMemoryPerBillMask(bills, domains, live_company, outstanding, mask[0..bills.len]);
 }
 
-fn slotLedger(s: *const Slot) ?*const @import("ledger.zig").Ledger {
+fn slotLedger(s: *const Slot) ?*const @import("billing/ledger.zig").Ledger {
     const cfg = s.model.config orelse return null;
     return cfg.static_ledger;
 }
 
-fn slotCountsForDomain(s: *const Slot, cand_ledger: ?*const @import("ledger.zig").Ledger) bool {
+fn slotCountsForDomain(s: *const Slot, cand_ledger: ?*const @import("billing/ledger.zig").Ledger) bool {
     const s_ledger = slotLedger(s);
     if (s_ledger != cand_ledger) return false;
     // On the same static ledger, once `s.ledger != null` its reservation is already subtracted from `roomAfter(.parked)`.
@@ -747,7 +747,7 @@ fn slotCountsForDomain(s: *const Slot, cand_ledger: ?*const @import("ledger.zig"
     return true;
 }
 
-fn liveCompanyForDomain(sch: *const Scheduler, cand_ledger: ?*const @import("ledger.zig").Ledger) bool {
+fn liveCompanyForDomain(sch: *const Scheduler, cand_ledger: ?*const @import("billing/ledger.zig").Ledger) bool {
     if (cand_ledger) |l| {
         if (l.of(.state) > 0 or l.of(.media) > 0) return true;
         for (sch.prefilling.items) |s| if (slotLedger(s) == l) return true;
@@ -771,7 +771,7 @@ fn liveCompanyForDomain(sch: *const Scheduler, cand_ledger: ?*const @import("led
     return sch.live_hold.requests > static_held;
 }
 
-fn outstandingForLedger(sch: *const Scheduler, cand_ledger: ?*const @import("ledger.zig").Ledger) u64 {
+fn outstandingForLedger(sch: *const Scheduler, cand_ledger: ?*const @import("billing/ledger.zig").Ledger) u64 {
     var outstanding: u64 = 0;
     for (sch.decoding.items) |s| {
         if (!s.joinsTick() or !slotCountsForDomain(s, cand_ledger)) continue;
@@ -838,7 +838,7 @@ pub fn releaseHoldLocked(sch: *Scheduler, freed: LiveHold) void {
 pub fn memoryAdmitFilter(sch: *Scheduler, admit_idx: []const usize, admitted_out: ?[]usize) usize {
     const numbers_fn = sch.services.admission.numbers;
     var bills: [64]?MemoryBill = undefined;
-    var domains: [64]?*const @import("ledger.zig").Ledger = undefined;
+    var domains: [64]?*const @import("billing/ledger.zig").Ledger = undefined;
     var live: [64]bool = undefined;
     var outstanding: [64]u64 = undefined;
     var admitted_mask: [64]bool = undefined;
@@ -853,9 +853,9 @@ pub fn memoryAdmitFilter(sch: *Scheduler, admit_idx: []const usize, admitted_out
         const cfg = s.model.config orelse continue;
         // A model with no handle is not loaded, except where a test's own bill hook stands in for the load.
         if (s.model.handle == null and numbers_fn == null) continue;
-        const policy = @import("bills_policy.zig");
+        const policy = @import("billing/policy.zig");
         const pricing = policy.priceAblation(@import("arch/handle.zig").requestAblated(&s.request));
-        defer policy.pricing_ablation = pricing;
+        defer policy.setPricingAblation(pricing);
         domains[i] = cfg.static_ledger;
         if (cfg.static_ledger != null) {
             var protect: EntryIdSet = .{};
@@ -1741,7 +1741,7 @@ test "live entry protection and retained token accounting handle more than 64 di
 test "memoryAdmitCount omits ledger-reserved prefilling slots for same-ledger candidates while other models still count them" {
     const a = testing.allocator;
     const gb: u64 = 1 << 30;
-    const ledger_mod = @import("ledger.zig");
+    const ledger_mod = @import("billing/ledger.zig");
 
     var l: ledger_mod.Ledger = .{};
     l.setBudget(10 * gb);
@@ -2003,7 +2003,7 @@ test "admitsWithinMemoryPerBill and memoryAdmitCount partition live_company, out
     const a = testing.allocator;
     const gb: u64 = 1 << 30;
     const mb: u64 = 1 << 20;
-    const ledger_mod = @import("ledger.zig");
+    const ledger_mod = @import("billing/ledger.zig");
 
     var l_a: ledger_mod.Ledger = .{};
     defer l_a.letGo();
@@ -2080,7 +2080,7 @@ test "memoryAdmitCount holds static-ledger pending slot while a live sibling pro
     const a = testing.allocator;
     const gb: u64 = 1 << 30;
     const mb: u64 = 1 << 20;
-    const ledger_mod = @import("ledger.zig");
+    const ledger_mod = @import("billing/ledger.zig");
 
     var l: ledger_mod.Ledger = .{};
     defer l.letGo();
@@ -2141,7 +2141,7 @@ test "memoryAdmitCount holds static-ledger pending slot while a live sibling pro
 test "publishLiveKvResidency updates static-ledger live_seen from live slots so unseen does not double-count allocated state" {
     const a = testing.allocator;
     const gb: u64 = 1 << 30;
-    const ledger_mod = @import("ledger.zig");
+    const ledger_mod = @import("billing/ledger.zig");
     const base_unseen = ledger_mod.unseenBeside(null);
 
     var l: ledger_mod.Ledger = .{};
@@ -2188,7 +2188,7 @@ test "publishLiveKvResidency updates static-ledger live_seen from live slots so 
 test "R5B-01: memoryAdmitCount and admitWithinCaps do not let a blocked model starve another model on an independent ledger" {
     const a = testing.allocator;
     const gb: u64 = 1 << 30;
-    const ledger_mod = @import("ledger.zig");
+    const ledger_mod = @import("billing/ledger.zig");
 
     // Model A's ledger has 0 free room (budget 10 GiB, weights 6 GiB + active state 4 GiB).
     var ledger_a: ledger_mod.Ledger = .{};
@@ -2381,7 +2381,7 @@ test "admitPending: syncs static_bill parked ledger after flushDeferredEvicts" {
     const mlx = @import("mlx.zig");
     const kv_disk_cache = @import("kv_disk_cache.zig");
     const prefix_cache = @import("prefix_cache.zig");
-    const ledger_mod = @import("ledger.zig");
+    const ledger_mod = @import("billing/ledger.zig");
     const gb: u64 = 1 << 30;
     const mb: u64 = 1 << 20;
 

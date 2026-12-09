@@ -48,8 +48,8 @@ promise-active src/models_api.zig:handleProps /props reports the active bytes as
 promise-active src/models_api.zig:handlePropsNoModel /props reports the active bytes as MLX and the engine count them, no promise
 promise-active src/expert_stream.zig:lentReading measures the lent term itself, on the reading admission subtracts it from
 promise-active src/model_load/warmup.zig:decodeFwdUbench the load's decode profile measures what its forwards allocate, no promise
-promise-active src/static_bill.zig:now the engine's counts at a load's start, which its `seen` is measured from, no promise
-promise-active src/static_bill.zig:seal measures what the active count holds of the load's own model bill (the ledger's `seen`), no promise
+promise-active src/billing/static_bill.zig:now the engine's counts at a load's start, which its `seen` is measured from, no promise
+promise-active src/billing/static_bill.zig:seal measures what the active count holds of the load's own model bill (the ledger's `seen`), no promise
 request-bool-read src/responses_api.zig:appendFunctionToolEcho echoes a tool's `strict` as null for another type; it reads nothing the request acts on
 request-bool-read src/web_tools.zig:handleWebTools refuses a non-bool browse, vision and write by name before reading them
 request-bool-read src/server.zig:handleLoadModelStrict refuses a non-bool default by name before reading it
@@ -79,7 +79,7 @@ pack-state-seam src/cli.zig:setPullMarker the pull is the marker's writer
 pack-state-seam src/cli.zig:pullRepo the pull is the record's and the marker's writer
 pack-state-seam src/downloads.zig:partialSize counts the bytes of the partial in flight for the progress bar, not a folder's state
 pack-state-seam src/pack_update.zig:lookWith reads the record's repo and commit for the update check, not the folder's state
-pack-state-seam src/model_registry.zig:markerGate a test gate that stands in for downloads.loadGate with the marker alone
+pack-state-seam src/model_registry_test.zig:markerGate a test gate that stands in for downloads.loadGate with the marker alone
 min-narrowed-arith src/glm5/glm5_rows_tick.zig:glmTreeNodes @min(2, ..) is a u2, which holds the 3 the + 1 makes
 min-narrowed-arith src/tensor/reduce.zig:all @min(.., 1024) is a u11, which holds the 1,055 the + 31 makes
 unchecked-mlx-eval src/glm5/glm5_attention.zig:deinit infallible PackedTile cleanup settles pending work before freeing its bank and scope

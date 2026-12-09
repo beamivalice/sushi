@@ -29,7 +29,7 @@ const prefill_job = @import("prefill_job.zig");
 const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
 const SamplingParams = @import("sampler.zig").SamplingParams;
 
-const static_bill = @import("static_bill.zig");
+const static_bill = @import("billing/static_bill.zig");
 const io = std.Io.Threaded.global_single_threaded.io();
 
 /// One test load of a fixture, on the side the test names. Its load and its unload run in the job turn a served load
@@ -152,7 +152,7 @@ pub const Load = struct {
     pub fn serveWith(self: *Load, verify_cap_override: ?usize) !void {
         const job = JobTurn.begin(self.h, &self.config);
         defer job.end();
-        const kv = @import("bills_policy.zig").kvCacheForLaunch(&self.config, null).config;
+        const kv = @import("billing/policy.zig").kvCacheForLaunch(&self.config, null).config;
         try load_weights.applyRuntimeSetup(.{
             .profile = .contract_test,
             .config = &self.config,
@@ -241,7 +241,7 @@ pub fn heldLoad(comptime C: type, dir: []const u8) !*Load {
 /// A cell of the pool-cap regime skips a load on the ledger, whose forwards run under no cap: its narrow phases on its
 /// plans, its wide ones in its region (D97), its pool its turn's gate (D64). The cell names the ledger's test of the same.
 pub fn requirePoolCap(config: *const model_mod.ModelConfig) error{SkipZigTest}!void {
-    if (!@import("bills_ledger.zig").ledgerArch(config)) return;
+    if (!@import("billing/ledger_plan.zig").ledgerArch(config)) return;
     @import("test_note.zig").notePartSkipped("a load on the ledger: its forwards run under no pool cap");
     return error.SkipZigTest;
 }
@@ -356,7 +356,7 @@ pub fn heldRest(w: *std.Io.Writer) bool {
             w.writeAll(" a held load's cache not reset;") catch {};
             left = true;
         };
-        h.ld.xfm.cache.reinit(h.ld.config.num_hidden_layers, @import("bills_policy.zig").kvCacheForLaunch(&h.ld.config, null).config) catch {
+        h.ld.xfm.cache.reinit(h.ld.config.num_hidden_layers, @import("billing/policy.zig").kvCacheForLaunch(&h.ld.config, null).config) catch {
             w.writeAll(" a held load's cache not made again;") catch {};
             left = true;
         };
@@ -712,7 +712,7 @@ test "cooler contract: test_skip_warm skips the warm on a light load and never r
             const cooler_warm = @import("cooler_warm.zig");
             const prompt = ids[0..@min(ids.len, 16)];
             var cfg = try prepareConfig(C, dir, true);
-            const is_ledger = @import("bills_ledger.zig").ledgerArch(&cfg);
+            const is_ledger = @import("billing/ledger_plan.zig").ledgerArch(&cfg);
             cfg.deinit(testing.allocator);
             if (is_ledger) {
                 const light_before = cooler_warm.runs_for_test;
@@ -909,7 +909,7 @@ pub const Served = struct {
     /// SSD tier and its state is released, so a conversation's next turn restores from the tier.
     pub fn releaseParked(self: *Served) void {
         @import("arch/sched.zig").releaseParked(self.entry, .{});
-        @import("static_bill.zig").syncParked(self.entry);
+        @import("billing/static_bill.zig").syncParked(self.entry);
         const hc = if (self.entry.prefix_cache) |*p| p else return;
         hc.flushPendingDisk(arch_handle.trunk(self.entry.handle.?).s);
         if (hc.disk) |*d| d.drainWriter();

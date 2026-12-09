@@ -450,9 +450,9 @@ test "hy4 dfly: coolerPipelineScope distinguishes DFly2 on vs off (HY4_STQ_TINY)
 }
 
 test "hy4 bill: warmNeedBytes and warmRequestBill bill Hy4 DFly2 warm request with drafting on" {
-    const bills = @import("../bills.zig");
-    const bills_policy = @import("../bills_policy.zig");
-    const bills_mlx = @import("../bills_mlx.zig");
+    const bills = @import("../billing/root.zig");
+    const bills_policy = @import("../billing/policy.zig");
+    const bills_mlx = @import("../billing/legacy_mlx.zig");
     const c = try hy4_config.parseText(hy4_config.release_config);
     var mc = @import("../model.zig").ModelConfig{
         .model_type = "hy_v4_flash",
@@ -485,7 +485,7 @@ test "hy4 bill: a 3-slot streamed load's ledger lines hold what it holds after e
     const a = testing.allocator;
     const contract = @import("../cooler_contract_test.zig");
     const hy4_contract = @import("hy4_contract.zig");
-    const static_bill = @import("../static_bill.zig");
+    const static_bill = @import("../billing/static_bill.zig");
     hy4_held.releaseHeld();
     var ld: contract.Load = undefined;
     try ld.prepare(hy4_contract, dir, true);

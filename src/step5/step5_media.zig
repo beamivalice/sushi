@@ -169,7 +169,7 @@ pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
     const qkv_bytes = patches * d * 3 * 2 * 2;
     const attn_bytes = h * q_rows * patches * 4 * 2;
     const mlp_bytes = patches * mlp * 2 * 2;
-    return @max(qkv_bytes + attn_bytes, mlp_bytes) + @import("../bills_policy.zig").BILL_MARGIN_BYTES;
+    return @max(qkv_bytes + attn_bytes, mlp_bytes) + @import("../billing/policy.zig").BILL_MARGIN_BYTES;
 }
 
 /// Request's encode bill (`arch/media.zig` `mediaBill`): its `Media` buffer plus host pixel uploads.

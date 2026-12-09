@@ -36,7 +36,7 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
         if (owners == null) owners = try rule.owners(arena, tree);
         if (rule.inTest(owners.?.items, t)) continue;
         const owner = rule.ownerOf(owners.?.items, t) orelse continue;
-        if (std.mem.eql(u8, report.file, "src/bills_machine.zig")) {
+        if (std.mem.eql(u8, report.file, "src/billing/machine.zig") or std.mem.eql(u8, report.file, "src/bills_machine.zig")) {
             const own = for (owner_fns) |f| {
                 if (std.mem.eql(u8, owner.key, f)) break true;
             } else false;

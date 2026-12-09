@@ -2221,8 +2221,8 @@ test "dsv41 widthExact and copyArm gate early_exit_cos, streamed bias/tolerance,
 test "dsv41_bill: Cooler static-bill defaults to 8192 chunk, steps down 8192->4096->2048->1024->512, and honors explicit max" {
     const t = std.testing;
     const dsv41_bill = @import("dsv41_bill.zig");
-    const bills_ledger = @import("../bills_ledger.zig");
-    const bills_policy = @import("../bills_policy.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
+    const bills_policy = @import("../billing/policy.zig");
     const bills_server_state = @import("../server_state.zig");
     const cooler_side = @import("../cooler_side.zig");
     const settings_resolve = @import("../settings_resolve.zig");

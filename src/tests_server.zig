@@ -45,7 +45,7 @@ test {
     _ = @import("downloads.zig");
     _ = @import("gemini_api.zig");
     _ = @import("generation_stream.zig");
-    _ = @import("http_conn.zig");
+    _ = @import("http_conn_test.zig");
     _ = @import("http_head.zig");
     _ = @import("launch.zig");
     _ = @import("loop_download.zig");

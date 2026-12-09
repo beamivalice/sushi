@@ -114,7 +114,7 @@ fn oneLayerStateBytes(c: *const step5_config.Config, rows: u64) u64 {
 /// Reserve beside carried residuals: one window's forward scratch (`window`), one layer's BF16 state, sums in flight,
 /// and the bill margin.
 pub fn reserveBytes(c: *const step5_config.Config, rows: u64, window: u64) u64 {
-    return window + oneLayerStateBytes(c, rows) + sumsInFlight(c) + @import("../bills_policy.zig").BILL_MARGIN_BYTES;
+    return window + oneLayerStateBytes(c, rows) + sumsInFlight(c) + @import("../billing/policy.zig").BILL_MARGIN_BYTES;
 }
 
 /// Peak scratch asked past state by a window of `rows` tokens run in `chunk`-row pieces at BF16 KV (dry recording, D104).

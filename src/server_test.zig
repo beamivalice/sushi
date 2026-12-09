@@ -14,9 +14,9 @@ const responses_api = @import("responses_api.zig");
 const http_conn = @import("http_conn.zig");
 const scheduler_mod = @import("scheduler.zig");
 const test_support = @import("test_support.zig");
-const bills = @import("bills.zig");
-const bills_machine = @import("bills_machine.zig");
-const streaming_budget = @import("streaming_budget.zig");
+const bills = @import("billing/root.zig");
+const bills_machine = @import("billing/machine.zig");
+const streaming_budget = @import("billing/budget.zig");
 const model_mod = @import("model.zig");
 const trunk = @import("trunk.zig");
 const http = @import("http.zig");
@@ -1084,7 +1084,7 @@ fn readExact(fd: std.posix.fd_t, out: []u8) !void {
 fn setWiredFloor(floor: u64) !void {
     const total = @import("status.zig").getTotalMemBytes();
     const limit_mb: u64 = total >> 20;
-    bills_machine.wired_limit_mb_override = limit_mb;
+    bills_machine.wired_limit_mb_override.* = limit_mb;
     server_state.wired_margin_flag_bytes = (limit_mb << 20) - floor;
     if (bills_machine.ceilingNow().floor() == floor) return;
     clearWiredFloor();
@@ -1092,7 +1092,7 @@ fn setWiredFloor(floor: u64) !void {
 }
 
 fn clearWiredFloor() void {
-    bills_machine.wired_limit_mb_override = null;
+    bills_machine.wired_limit_mb_override.* = null;
     server_state.wired_margin_flag_bytes = null;
 }
 
@@ -3202,7 +3202,7 @@ test "server: a request that fits once the running one finishes waits for it and
             var floor_serve: u64 = 0;
             if (cfg.static_ledger) |l| {
                 const s = l.snapshot();
-                const wait_need = @import("static_bill.zig").reservation(cfg, waiting_ids.len, 8, null).total();
+                const wait_need = @import("billing/static_bill.zig").reservation(cfg, waiting_ids.len, 8, null).total();
                 const idle = s.modelBill();
                 const slack = @min(@as(u64, 8 << 20), @min(s.of(.state) / 2, wait_need / 2));
                 if (live.requests != 2 or slack == 0) return error.NoRoomForTheRefusal;

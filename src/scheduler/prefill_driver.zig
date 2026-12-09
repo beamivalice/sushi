@@ -774,9 +774,9 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
 
         /// Drives one unit of `slot`'s prefill state machine (`restore -> encode -> plan -> chunks`).
         pub fn phases(sp: *Self, host: *const PrefillHost, slot: *const PrefillSlot) !PrefillStep {
-            const policy = @import("../bills_policy.zig");
+            const policy = @import("../billing/policy.zig");
             const previous_ablation = policy.priceAblation(slot.ablated);
-            defer policy.pricing_ablation = previous_ablation;
+            defer policy.setPricingAblation(previous_ablation);
             sp.looked_up = false;
             // In `.chunks`, `PrefillJob.step` checks cancel itself so it can salvage forwarded progress and SSM checkpoints.
             // In every earlier phase no chunks have run yet: abort before evicting cache, donating checkouts, or encoding media.

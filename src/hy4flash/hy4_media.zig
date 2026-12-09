@@ -88,7 +88,7 @@ pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
         log.err("hy_v4_flash: the vision encode's bill: {t}\n", .{e});
         return std.math.maxInt(u64);
     };
-    return held + @import("../bills_policy.zig").BILL_MARGIN_BYTES;
+    return held + @import("../billing/policy.zig").BILL_MARGIN_BYTES;
 }
 
 /// A request's encode bill (`arch/media.zig` `mediaBill`): its `Media`, closed form from its `rows`, and its images'

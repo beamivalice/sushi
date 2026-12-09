@@ -21,12 +21,12 @@ const slot_admission = @import("slot_admission.zig");
 const model_load = @import("model_load.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_discovery = @import("model_discovery.zig");
-const bills_ledger = @import("bills_ledger.zig");
-const bills_machine = @import("bills_machine.zig");
-const bills_mlx = @import("bills_mlx.zig");
-const bills_policy = @import("bills_policy.zig");
-const bills_refusal = @import("bills_refusal.zig");
-const streaming_budget = @import("streaming_budget.zig");
+const bills_ledger = @import("billing/ledger_plan.zig");
+const bills_machine = @import("billing/machine.zig");
+const bills_mlx = @import("billing/legacy_mlx.zig");
+const bills_policy = @import("billing/policy.zig");
+const bills_refusal = @import("billing/refusal.zig");
+const streaming_budget = @import("billing/budget.zig");
 const model_settings = @import("model_settings.zig");
 const loop_spec = @import("loop_spec.zig");
 const loop_download = @import("loop_download.zig");
@@ -36,7 +36,7 @@ const arch_config = @import("arch/config.zig");
 const arch_flags = @import("arch/flags.zig");
 const arch_serve = @import("arch/handle.zig");
 const cooler_side = @import("cooler_side.zig");
-const residency_policy = @import("residency_policy.zig");
+const residency_policy = @import("billing/residency.zig");
 const update_mod = @import("update.zig");
 const pack_update = @import("pack_update.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -1765,13 +1765,13 @@ fn memoryLedger(allocator: std.mem.Allocator, config: *const model_mod.ModelConf
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     try out.writer.writeAll(",\"ledger\":");
-    try @import("ledger.zig").writeJson(s, &out.writer);
+    try @import("billing/ledger.zig").writeJson(s, &out.writer);
     // Read after the snapshot, so never under its sum.
     return .{ .json = try out.toOwnedSlice(), .active = s.committed, .peak = l.peak() };
 }
 
 test "a load on the ledger's /props shows each line, the budget and what is committed, and its active_bytes is their sum" {
-    const ledger = @import("ledger.zig");
+    const ledger = @import("billing/ledger.zig");
     var l: ledger.Ledger = .{};
     l.setBudget(10_000);
     try (ledger.ModelBill{ .weights = 6000, .static = 300, .arena = 700, .margin = 256 }).reserveOn(&l, null);

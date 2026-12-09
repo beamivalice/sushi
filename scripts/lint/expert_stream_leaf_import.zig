@@ -25,6 +25,7 @@ const forbidden_files = [_][]const u8{
     "src/server.zig",
     "src/model_load.zig",
     "src/bills.zig",
+    "src/billing/root.zig",
     "src/generate.zig",
     "src/trunk.zig",
     "src/trunk_moe.zig",
@@ -51,6 +52,7 @@ const sibling_streaming_leaves = [_][]const u8{
     "src/prefetch_plan.zig",
     "src/ngram_store.zig",
     "src/streaming_budget.zig",
+    "src/billing/budget.zig",
 };
 
 const store_forbidden = [_][]const u8{
@@ -73,6 +75,7 @@ const txn_forbidden = [_][]const u8{
 /// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` path is a
 /// concrete architecture folder and cannot be imported by an expert_stream leaf module.
 const shared_subdirs = [_][]const u8{
+    "billing",
     "expert_stream",
     "scheduler",
     "arch",

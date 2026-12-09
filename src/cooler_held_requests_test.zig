@@ -316,10 +316,10 @@ test "cooler contract held loads: 3-model co-residence donor cede, rollback, Nar
     }
 
     const gpu_mem = @import("gpu_mem.zig");
-    const ledger_mod = @import("ledger.zig");
+    const ledger_mod = @import("billing/ledger.zig");
     const registry_mod = @import("model_registry.zig");
     const scheduler = @import("scheduler.zig");
-    const static_bill = @import("static_bill.zig");
+    const static_bill = @import("billing/static_bill.zig");
     const expert_io = @import("expert_io.zig");
     const Hy4C = arch_reg.Mod(.hy4flash).cooler_contract;
     const QwenC = arch_reg.Mod(.qwen4).cooler_contract;
@@ -1243,8 +1243,8 @@ test "cooler contract: a cold prompt admitted at its 512-row bill holds no more 
     defer test_support.restoreEngine(was_enabled);
     const dir = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
     const a = testing.allocator;
-    const bills_policy = @import("bills_policy.zig");
-    const bills_mlx = @import("bills_mlx.zig");
+    const bills_policy = @import("billing/policy.zig");
+    const bills_mlx = @import("billing/legacy_mlx.zig");
     const ids = try Q.prompt(a, dir);
     defer a.free(ids);
     const ld = try heldLoad(Q, dir);
@@ -2261,8 +2261,8 @@ fn commitCutHoldsOneBuffer(comptime Q: type) !void {
     const ids = try Q.prompt(a, dir);
     defer a.free(ids);
     const ld = try heldLoad(Q, dir);
-    const bills_policy = @import("bills_policy.zig");
-    const bills_mlx = @import("bills_mlx.zig");
+    const bills_policy = @import("billing/policy.zig");
+    const bills_mlx = @import("billing/legacy_mlx.zig");
     const len: usize = 4097;
     const n: u32 = 3072;
     const long = try a.alloc(u32, len);
@@ -2419,7 +2419,7 @@ fn groupedAfterPrefill(sv: *Served, long: []const u32, mtp: bool) !void {
         if (made == 1) try scheduler.runDecodeTick(sch, slots[0..1]);
     }
     // The second request's last chunk left its cap in force (pool-cap archs only; ledger archs run uncapped).
-    if (!@import("bills_ledger.zig").ledgerArch(sv.entry.config.?)) {
+    if (!@import("billing/ledger_plan.zig").ledgerArch(sv.entry.config.?)) {
         try testing.expect((mlx.engine.poolLimit() orelse uncapped) < uncapped);
     }
     var gauges = @import("metrics.zig").Metrics.init();
@@ -2476,7 +2476,7 @@ fn joinedAfterPrefill(sv: *Served, prompts: []const []const u32, mtp: []const bo
         try scheduler.runPrefill(sch, slot);
         sv.reused = slot.cached_tokens;
         if (!scheduler.postPrefillTerminal(sch, slot)) try sch.decoding.append(a, slot);
-        if (made == prompts.len and !@import("bills_ledger.zig").ledgerArch(sv.entry.config.?)) try testing.expect(capInForce() != null);
+        if (made == prompts.len and !@import("billing/ledger_plan.zig").ledgerArch(sv.entry.config.?)) try testing.expect(capInForce() != null);
         while (true) {
             var live: [4]*scheduler.Slot = undefined;
             var k: usize = 0;
@@ -2552,14 +2552,14 @@ const AdmittedBox = struct {
         const box: *AdmittedBox = @ptrCast(@alignCast(ctx));
         const used = (mlx.engine.poolTotal() - mlx.engine.poolFree()) -| box.in0;
         box.room = st.room;
-        const w = @import("bills_mlx.zig").adaptivePrefillWidth(box.cfg, box.bits, pos, box.avail -| used, cur, cap, st);
+        const w = @import("billing/legacy_mlx.zig").adaptivePrefillWidth(box.cfg, box.bits, pos, box.avail -| used, cur, cap, st);
         if (box.n < box.widths.len) box.widths[box.n] = if (w != 0) w else cur;
         box.n += 1;
         return w;
     }
     fn confirm(ctx: *anyopaque, pos: usize, want: u32) bool {
         const box: *AdmittedBox = @ptrCast(@alignCast(ctx));
-        const bills_mlx = @import("bills_mlx.zig");
+        const bills_mlx = @import("billing/legacy_mlx.zig");
         const used = (mlx.engine.poolTotal() - mlx.engine.poolFree()) -| box.in0;
         const fits = bills_mlx.prefillChunkCost(box.cfg, box.bits, want, pos, box.room) <= box.avail -| used;
         if (fits) box.widened += 1;

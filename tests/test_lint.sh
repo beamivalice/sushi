@@ -1671,122 +1671,136 @@ expect_green "valid acyclic EXL3 source/policy/dispatch/rate_groups and metallib
 
 # rule bills-leaf-import
 tree
-printf '%s\n' 'const br = @import("bills_refusal.zig");' 'pub fn f() void { _ = br; }' > "$TMP/t/src/bills_machine.zig"
-expect_red "bills_machine upward import of bills_refusal.zig" 'src/bills_machine.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("bills_refusal.zig")'
+mkdir -p "$TMP/t/src/billing"
+printf '%s\n' 'const br = @import("refusal.zig");' 'pub fn f() void { _ = br; }' > "$TMP/t/src/billing/machine.zig"
+expect_red "billing/machine upward import of refusal.zig" 'src/billing/machine.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("refusal.zig")'
 
 tree
-printf '%s\n' 'const bl = @import("bills_ledger.zig");' 'pub fn f() void { _ = bl; }' > "$TMP/t/src/bills_policy.zig"
-expect_red "bills_policy upward import of bills_ledger.zig" 'src/bills_policy.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("bills_ledger.zig")'
+mkdir -p "$TMP/t/src/billing"
+printf '%s\n' 'const bl = @import("ledger_plan.zig");' 'pub fn f() void { _ = bl; }' > "$TMP/t/src/billing/policy.zig"
+expect_red "billing/policy upward import of ledger_plan.zig" 'src/billing/policy.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("ledger_plan.zig")'
 
 tree
-printf '%s\n' 'const bm = @import("bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/bills_ledger.zig"
-expect_red "bills_ledger upward import of bills_mlx.zig" 'src/bills_ledger.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("bills_mlx.zig")'
+mkdir -p "$TMP/t/src/billing"
+printf '%s\n' 'const bm = @import("legacy_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/billing/ledger_plan.zig"
+expect_red "billing/ledger_plan upward import of legacy_mlx.zig" 'src/billing/ledger_plan.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("legacy_mlx.zig")'
 
 tree
-printf '%s\n' 'const b = @import("bills.zig");' 'pub fn f() void { _ = b; }' > "$TMP/t/src/streaming_budget.zig"
-expect_red "streaming_budget upward import of bills.zig" 'src/streaming_budget.zig:1:11 \[bills-leaf-import\] -: forbidden leaf @import("bills.zig")'
+mkdir -p "$TMP/t/src/billing"
+printf '%s\n' 'const b = @import("root.zig");' 'pub fn f() void { _ = b; }' > "$TMP/t/src/billing/budget.zig"
+expect_red "billing/budget upward import of root.zig" 'src/billing/budget.zig:1:11 \[bills-leaf-import\] -: forbidden leaf @import("root.zig")'
 
 tree
-printf '%s\n' 'const sb = @import("streaming_budget.zig");' 'pub fn f() void { _ = sb; }' > "$TMP/t/src/bills_mlx.zig"
-expect_red "bills_mlx upward import of streaming_budget.zig" 'src/bills_mlx.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("streaming_budget.zig")'
+mkdir -p "$TMP/t/src/billing"
+printf '%s\n' 'const sb = @import("budget.zig");' 'pub fn f() void { _ = sb; }' > "$TMP/t/src/billing/legacy_mlx.zig"
+expect_red "billing/legacy_mlx upward import of budget.zig" 'src/billing/legacy_mlx.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("budget.zig")'
 
 tree
-printf '%s\n' 'const ml = @import("model_load.zig");' 'const sch = @import("scheduler.zig");' 'const srv = @import("server.zig");' 'pub fn f() void { _ = ml; _ = sch; _ = srv; }' > "$TMP/t/src/bills_policy.zig"
-expect_red "bills_policy import of model_load.zig" 'src/bills_policy.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("model_load.zig")'
-expect_red "bills_policy import of scheduler.zig" 'src/bills_policy.zig:2:13 \[bills-leaf-import\] -: forbidden leaf @import("scheduler.zig")'
-expect_red "bills_policy import of server.zig" 'src/bills_policy.zig:3:13 \[bills-leaf-import\] -: forbidden leaf @import("server.zig")'
+mkdir -p "$TMP/t/src/billing"
+printf '%s\n' 'const ml = @import("../model_load.zig");' 'const sch = @import("../scheduler.zig");' 'const srv = @import("../server.zig");' 'pub fn f() void { _ = ml; _ = sch; _ = srv; }' > "$TMP/t/src/billing/policy.zig"
+expect_red "billing/policy import of model_load.zig" 'src/billing/policy.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("../model_load.zig")'
+expect_red "billing/policy import of scheduler.zig" 'src/billing/policy.zig:2:13 \[bills-leaf-import\] -: forbidden leaf @import("../scheduler.zig")'
+expect_red "billing/policy import of server.zig" 'src/billing/policy.zig:3:13 \[bills-leaf-import\] -: forbidden leaf @import("../server.zig")'
 
 tree
-printf '%s\n' 'const ml = @import("model_load/plan.zig");' 'pub fn f() void { _ = ml; }' > "$TMP/t/src/bills_ledger.zig"
-expect_red "bills_ledger import of model_load/* leaf" 'src/bills_ledger.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("model_load/plan.zig")'
+mkdir -p "$TMP/t/src/billing"
+printf '%s\n' 'const ml = @import("../model_load/plan.zig");' 'pub fn f() void { _ = ml; }' > "$TMP/t/src/billing/ledger_plan.zig"
+expect_red "billing/ledger_plan import of model_load/* leaf" 'src/billing/ledger_plan.zig:1:12 \[bills-leaf-import\] -: forbidden leaf @import("../model_load/plan.zig")'
 
 tree
-printf '%s\n' 'const d = @import("./myarch/myarch_bill.zig");' 'pub fn f() void { _ = d; }' > "$TMP/t/src/bills_refusal.zig"
-expect_red "bills_refusal import of concrete arch folder" 'src/bills_refusal.zig:1:11 \[bills-leaf-import\] -: forbidden leaf @import("./myarch/myarch_bill.zig")'
+mkdir -p "$TMP/t/src/billing"
+printf '%s\n' 'const d = @import("../myarch/myarch_bill.zig");' 'pub fn f() void { _ = d; }' > "$TMP/t/src/billing/refusal.zig"
+expect_red "billing/refusal import of concrete arch folder" 'src/billing/refusal.zig:1:11 \[bills-leaf-import\] -: forbidden leaf @import("../myarch/myarch_bill.zig")'
 
 tree
-printf '%s\n' 'test "root" { _ = @import("bills_policy.zig"); }' > "$TMP/t/src/tests.zig"
-printf '%s\n' 'test "bad" {' '    _ = @import("../src/bills.zig");' '}' > "$TMP/t/src/bills_policy.zig"
-expect_red "bills_policy test relative upward import of bills.zig" 'src/bills_policy.zig:2:9 \[bills-leaf-import\] bad: forbidden leaf @import("../src/bills.zig")'
+mkdir -p "$TMP/t/src/billing"
+printf '%s\n' 'test "root" { _ = @import("billing/policy.zig"); }' > "$TMP/t/src/tests.zig"
+printf '%s\n' 'test "bad" {' '    _ = @import("../billing/root.zig");' '}' > "$TMP/t/src/billing/policy.zig"
+expect_red "billing/policy test relative upward import of billing/root.zig" 'src/billing/policy.zig:2:9 \[bills-leaf-import\] bad: forbidden leaf @import("../billing/root.zig")'
 
 tree
-printf '%s\n' 'const std = @import("std");' 'pub fn ok() void { _ = std; }' > "$TMP/t/src/bills_machine.zig"
-printf '%s\n' 'const m = @import("bills_machine.zig");' 'pub fn ok() void { _ = m; }' > "$TMP/t/src/bills_refusal.zig"
-printf '%s\n' 'const m = @import("bills_machine.zig");' 'const r = @import("bills_refusal.zig");' 'pub fn ok() void { _ = m; _ = r; }' > "$TMP/t/src/bills_policy.zig"
-printf '%s\n' 'const m = @import("bills_machine.zig");' 'const p = @import("bills_policy.zig");' 'pub fn ok() void { _ = m; _ = p; }' > "$TMP/t/src/bills_ledger.zig"
-printf '%s\n' 'const m = @import("bills_machine.zig");' 'const p = @import("bills_policy.zig");' 'const l = @import("bills_ledger.zig");' 'pub fn ok() void { _ = m; _ = p; _ = l; }' > "$TMP/t/src/bills_mlx.zig"
-printf '%s\n' 'const p = @import("bills_policy.zig");' 'const x = @import("bills_mlx.zig");' 'pub fn ok() void { _ = p; _ = x; }' > "$TMP/t/src/bills_fixtures_test.zig"
-printf '%s\n' 'const m = @import("bills_machine.zig");' 'const r = @import("bills_refusal.zig");' 'const p = @import("bills_policy.zig");' 'const l = @import("bills_ledger.zig");' 'const x = @import("bills_mlx.zig");' 'const f = @import("bills_fixtures_test.zig");' 'pub fn ok() void { _ = m; _ = r; _ = p; _ = l; _ = x; _ = f; }' > "$TMP/t/src/streaming_budget.zig"
-printf '%s\n' 'const m = @import("bills_machine.zig");' 'const r = @import("bills_refusal.zig");' 'const p = @import("bills_policy.zig");' 'const l = @import("bills_ledger.zig");' 'const x = @import("bills_mlx.zig");' 'pub fn ok() void { _ = m; _ = r; _ = p; _ = l; _ = x; }' > "$TMP/t/src/bills.zig"
-expect_green "valid strict acyclic bills DAG across all 7 leaf ranks and top-level bills.zig"
+mkdir -p "$TMP/t/src/billing"
+printf '%s\n' 'const std = @import("std");' 'pub fn ok() void { _ = std; }' > "$TMP/t/src/billing/ledger.zig"
+printf '%s\n' 'const std = @import("std");' 'pub fn ok() void { _ = std; }' > "$TMP/t/src/billing/residency.zig"
+printf '%s\n' 'const l = @import("ledger.zig");' 'pub fn ok() void { _ = l; }' > "$TMP/t/src/billing/machine.zig"
+printf '%s\n' 'const m = @import("machine.zig");' 'pub fn ok() void { _ = m; }' > "$TMP/t/src/billing/refusal.zig"
+printf '%s\n' 'const m = @import("machine.zig");' 'const r = @import("refusal.zig");' 'pub fn ok() void { _ = m; _ = r; }' > "$TMP/t/src/billing/policy.zig"
+printf '%s\n' 'const m = @import("machine.zig");' 'const p = @import("policy.zig");' 'pub fn ok() void { _ = m; _ = p; }' > "$TMP/t/src/billing/ledger_plan.zig"
+printf '%s\n' 'const m = @import("machine.zig");' 'const p = @import("policy.zig");' 'const l = @import("ledger_plan.zig");' 'pub fn ok() void { _ = m; _ = p; _ = l; }' > "$TMP/t/src/billing/legacy_mlx.zig"
+printf '%s\n' 'const p = @import("policy.zig");' 'const x = @import("legacy_mlx.zig");' 'pub fn ok() void { _ = p; _ = x; }' > "$TMP/t/src/billing/fixtures_test.zig"
+printf '%s\n' 'const m = @import("machine.zig");' 'const r = @import("refusal.zig");' 'const p = @import("policy.zig");' 'const l = @import("ledger_plan.zig");' 'const x = @import("legacy_mlx.zig");' 'const f = @import("fixtures_test.zig");' 'pub fn ok() void { _ = m; _ = r; _ = p; _ = l; _ = x; _ = f; }' > "$TMP/t/src/billing/budget.zig"
+printf '%s\n' 'const m = @import("machine.zig");' 'const r = @import("refusal.zig");' 'const p = @import("policy.zig");' 'const l = @import("ledger_plan.zig");' 'const x = @import("legacy_mlx.zig");' 'pub fn ok() void { _ = m; _ = r; _ = p; _ = l; _ = x; }' > "$TMP/t/src/billing/root.zig"
+expect_green "valid strict acyclic src/billing/ DAG across all leaf ranks and billing/root.zig"
+
+tree
+mkdir -p "$TMP/t/src/billing" "$TMP/t/src/hy4flash" "$TMP/t/src/qwen4" "$TMP/t/src/dsv41" "$TMP/t/src/step5"
+printf '%s\n' 'const bm = @import("billing/legacy_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/cooler_warm.zig"
+printf '%s\n' 'const bm = @import("../billing/legacy_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/qwen4/qwen4_bill.zig"
+printf '%s\n' 'const bm = @import("../billing/legacy_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/dsv41/dsv41_config.zig"
+printf '%s\n' 'const bm = @import("../billing/legacy_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/hy4flash/hy4_ledger.zig"
+printf '%s\n' 'const bm = @import("../billing/legacy_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/hy4flash/hy4_media.zig"
+printf '%s\n' 'const bm = @import("../billing/legacy_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/step5/step5_bill.zig"
+printf '%s\n' 'const bm = @import("../billing/legacy_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/step5/step5_media.zig"
+printf '%s\n' 'test "bad" { _ = @import("legacy_mlx.zig"); }' > "$TMP/t/src/billing/static_bill.zig"
+printf '%s\n' 'const bm = @import("../billing/legacy_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/dsv41/dsv41_stream.zig"
+expect_red "cooler_warm import of billing/legacy_mlx.zig" 'src/cooler_warm.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("billing/legacy_mlx.zig")'
+expect_red "qwen4_bill import of billing/legacy_mlx.zig" 'src/qwen4/qwen4_bill.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../billing/legacy_mlx.zig")'
+expect_red "dsv41_config import of billing/legacy_mlx.zig" 'src/dsv41/dsv41_config.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../billing/legacy_mlx.zig")'
+expect_red "hy4_ledger import of billing/legacy_mlx.zig" 'src/hy4flash/hy4_ledger.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../billing/legacy_mlx.zig")'
+expect_red "hy4_media import of billing/legacy_mlx.zig" 'src/hy4flash/hy4_media.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../billing/legacy_mlx.zig")'
+expect_red "step5_bill import of billing/legacy_mlx.zig" 'src/step5/step5_bill.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../billing/legacy_mlx.zig")'
+expect_red "step5_media import of billing/legacy_mlx.zig" 'src/step5/step5_media.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../billing/legacy_mlx.zig")'
+expect_red "billing/static_bill test import of legacy_mlx.zig" 'src/billing/static_bill.zig:1:18 \[bills-leaf-import\] bad: forbidden Cooler @import("legacy_mlx.zig")'
+expect_red "dsv41_stream prod import of billing/legacy_mlx.zig" 'src/dsv41/dsv41_stream.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../billing/legacy_mlx.zig")'
 
 tree
 mkdir -p "$TMP/t/src/hy4flash" "$TMP/t/src/qwen4" "$TMP/t/src/dsv41" "$TMP/t/src/step5"
-printf '%s\n' 'const bm = @import("bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/cooler_warm.zig"
-printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/qwen4/qwen4_bill.zig"
-printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/dsv41/dsv41_config.zig"
-printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/hy4flash/hy4_ledger.zig"
-printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/hy4flash/hy4_media.zig"
-printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/step5/step5_bill.zig"
-printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/step5/step5_media.zig"
-printf '%s\n' 'test "bad" { _ = @import("bills_mlx.zig"); }' > "$TMP/t/src/static_bill.zig"
-printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/dsv41/dsv41_stream.zig"
-expect_red "cooler_warm import of bills_mlx.zig" 'src/cooler_warm.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("bills_mlx.zig")'
-expect_red "qwen4_bill import of bills_mlx.zig" 'src/qwen4/qwen4_bill.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
-expect_red "dsv41_config import of bills_mlx.zig" 'src/dsv41/dsv41_config.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
-expect_red "hy4_ledger import of bills_mlx.zig" 'src/hy4flash/hy4_ledger.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
-expect_red "hy4_media import of bills_mlx.zig" 'src/hy4flash/hy4_media.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
-expect_red "step5_bill import of bills_mlx.zig" 'src/step5/step5_bill.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
-expect_red "step5_media import of bills_mlx.zig" 'src/step5/step5_media.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
-expect_red "static_bill test import of bills_mlx.zig" 'src/static_bill.zig:1:18 \[bills-leaf-import\] bad: forbidden Cooler @import("bills_mlx.zig")'
-expect_red "dsv41_stream prod import of bills_mlx.zig" 'src/dsv41/dsv41_stream.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
-
-tree
-mkdir -p "$TMP/t/src/hy4flash" "$TMP/t/src/qwen4" "$TMP/t/src/dsv41" "$TMP/t/src/step5"
-printf '%s\n' 'const bp = @import("bills_policy.zig");' 'const bl = @import("bills_ledger.zig");' 'pub fn ok() void { _ = bp; _ = bl; }' > "$TMP/t/src/cooler_warm.zig"
-printf '%s\n' 'const bp = @import("../bills_policy.zig");' 'pub fn ok() void { _ = bp; }' > "$TMP/t/src/qwen4/qwen4_bill.zig"
-printf '%s\n' 'const bp = @import("../bills_policy.zig");' 'pub fn ok() void { _ = bp; }' > "$TMP/t/src/dsv41/dsv41_config.zig"
-printf '%s\n' 'const bp = @import("../bills_policy.zig");' 'pub fn ok() void { _ = bp; }' > "$TMP/t/src/hy4flash/hy4_ledger.zig"
-printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn ok() void { _ = bm; }' > "$TMP/t/src/hy4flash/hy4_ledger_test.zig"
-printf '%s\n' 'const bp = @import("../bills_policy.zig");' 'pub fn ok() void { _ = bp; }' > "$TMP/t/src/step5/step5_bill.zig"
-printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn ok() void { _ = bm; }' > "$TMP/t/src/step5/step5_plan_test.zig"
+printf '%s\n' 'const bp = @import("billing/policy.zig");' 'const bl = @import("billing/ledger_plan.zig");' 'pub fn ok() void { _ = bp; _ = bl; }' > "$TMP/t/src/cooler_warm.zig"
+printf '%s\n' 'const bp = @import("../billing/policy.zig");' 'pub fn ok() void { _ = bp; }' > "$TMP/t/src/qwen4/qwen4_bill.zig"
+printf '%s\n' 'const bp = @import("../billing/policy.zig");' 'pub fn ok() void { _ = bp; }' > "$TMP/t/src/dsv41/dsv41_config.zig"
+printf '%s\n' 'const bp = @import("../billing/policy.zig");' 'pub fn ok() void { _ = bp; }' > "$TMP/t/src/hy4flash/hy4_ledger.zig"
+printf '%s\n' 'const bm = @import("../billing/legacy_mlx.zig");' 'pub fn ok() void { _ = bm; }' > "$TMP/t/src/hy4flash/hy4_ledger_test.zig"
+printf '%s\n' 'const bp = @import("../billing/policy.zig");' 'pub fn ok() void { _ = bp; }' > "$TMP/t/src/step5/step5_bill.zig"
+printf '%s\n' 'const bm = @import("../billing/legacy_mlx.zig");' 'pub fn ok() void { _ = bm; }' > "$TMP/t/src/step5/step5_plan_test.zig"
 printf '%s\n' 'test "root" { _ = @import("dsv41/dsv41_stream.zig"); _ = @import("hy4flash/hy4_ledger_test.zig"); _ = @import("step5/step5_plan_test.zig"); }' > "$TMP/t/src/tests.zig"
-printf '%s\n' 'test "ok" { const bm = @import("../bills_mlx.zig"); _ = bm; }' > "$TMP/t/src/dsv41/dsv41_stream.zig"
-expect_green "live Cooler modules using bills_policy/bills_ledger, *_test.zig and dsv41_stream inline test stay green"
+printf '%s\n' 'test "ok" { const bm = @import("../billing/legacy_mlx.zig"); _ = bm; }' > "$TMP/t/src/dsv41/dsv41_stream.zig"
+expect_green "live Cooler modules using billing/policy & billing/ledger_plan, *_test.zig and dsv41_stream inline test stay green"
 
 tree
+mkdir -p "$TMP/t/src/billing"
 printf '%s\n' \
-  'const bp = @import("bills_policy.zig");' \
-  'const bl = @import("bills_ledger.zig");' \
-  'const bm = @import("bills_mlx.zig");' \
-  'pub const launch_state = @import("server_state.zig");' \
+  'const bp = @import("policy.zig");' \
+  'const bl = @import("ledger_plan.zig");' \
+  'const bm = @import("legacy_mlx.zig");' \
+  'pub const launch_state = @import("../server_state.zig");' \
   'pub const WarmPrefix = bp.WarmPrefix;' \
-  'pub const FLOOR: u64 = @import("bills_mlx.zig").FLOOR;' \
+  'pub const FLOOR: u64 = @import("legacy_mlx.zig").FLOOR;' \
   'pub fn fwdVal(x: u32) u32 { return bp.fwdVal(x); }' \
   'pub fn fwdVoid() void { bp.fwdVoid(); }' \
   'pub fn fwdTry(x: u32) !u32 { return try bl.fwdTry(x); }' \
-  'pub fn fwdInline(x: u32) u32 { return @import("bills_mlx.zig").fwdInline(x); }' \
-  'pub fn useBm() void { _ = bm; }' > "$TMP/t/src/bills.zig"
-expect_red "bills.zig pub const server_state re-export" 'src/bills.zig:4:11 \[bills-leaf-import\] launch_state: forbidden re-export shim'
-expect_red "bills.zig pub const leaf symbol re-export" 'src/bills.zig:5:11 \[bills-leaf-import\] WarmPrefix: forbidden re-export shim'
-expect_red "bills.zig pub const inline @import symbol re-export" 'src/bills.zig:6:11 \[bills-leaf-import\] FLOOR: forbidden re-export shim'
-expect_red "bills.zig pub fn value forwarder shim" 'src/bills.zig:7:8 \[bills-leaf-import\] fwdVal: forbidden forwarder shim'
-expect_red "bills.zig pub fn void forwarder shim" 'src/bills.zig:8:8 \[bills-leaf-import\] fwdVoid: forbidden forwarder shim'
-expect_red "bills.zig pub fn try forwarder shim" 'src/bills.zig:9:8 \[bills-leaf-import\] fwdTry: forbidden forwarder shim'
-expect_red "bills.zig pub fn inline @import forwarder shim" 'src/bills.zig:10:8 \[bills-leaf-import\] fwdInline: forbidden forwarder shim'
+  'pub fn fwdInline(x: u32) u32 { return @import("legacy_mlx.zig").fwdInline(x); }' \
+  'pub fn useBm() void { _ = bm; }' > "$TMP/t/src/billing/root.zig"
+expect_red "billing/root.zig pub const server_state re-export" 'src/billing/root.zig:4:11 \[bills-leaf-import\] launch_state: forbidden re-export shim'
+expect_red "billing/root.zig pub const leaf symbol re-export" 'src/billing/root.zig:5:11 \[bills-leaf-import\] WarmPrefix: forbidden re-export shim'
+expect_red "billing/root.zig pub const inline @import symbol re-export" 'src/billing/root.zig:6:11 \[bills-leaf-import\] FLOOR: forbidden re-export shim'
+expect_red "billing/root.zig pub fn value forwarder shim" 'src/billing/root.zig:7:8 \[bills-leaf-import\] fwdVal: forbidden forwarder shim'
+expect_red "billing/root.zig pub fn void forwarder shim" 'src/billing/root.zig:8:8 \[bills-leaf-import\] fwdVoid: forbidden forwarder shim'
+expect_red "billing/root.zig pub fn try forwarder shim" 'src/billing/root.zig:9:8 \[bills-leaf-import\] fwdTry: forbidden forwarder shim'
+expect_red "billing/root.zig pub fn inline @import forwarder shim" 'src/billing/root.zig:10:8 \[bills-leaf-import\] fwdInline: forbidden forwarder shim'
 
 tree
+mkdir -p "$TMP/t/src/billing"
 printf '%s\n' \
-  'const bp = @import("bills_policy.zig");' \
-  'const bl = @import("bills_ledger.zig");' \
-  'const bm = @import("bills_mlx.zig");' \
+  'const bp = @import("policy.zig");' \
+  'const bl = @import("ledger_plan.zig");' \
+  'const bm = @import("legacy_mlx.zig");' \
   'pub const Pick = struct { x: u32 };' \
   'fn helper(x: u32) u32 { return bp.a(x); }' \
   'pub fn combine(x: u32) u32 { return bl.a(x) orelse bm.b(x); }' \
   'pub fn bound(x: u32) u32 { return bp.headroom(x).bound(); }' \
   'pub fn multi(x: u32) u32 { const y = bp.a(x); return bm.b(y); }' \
-  'pub fn local(x: u32) u32 { return helper(x); }' > "$TMP/t/src/bills.zig"
-expect_green "genuine coordinator declarations in bills.zig stay green"
+  'pub fn local(x: u32) u32 { return helper(x); }' > "$TMP/t/src/billing/root.zig"
+expect_green "genuine coordinator declarations in billing/root.zig stay green"
 
 # rule model-load-leaf-import
 tree
@@ -2134,8 +2148,9 @@ printf '%s\n' \
   'comptime { _ = @import(("qwen4_forward.zig")); }' > "$TMP/t/src/qwen4/qwen4_common.zig"
 printf '%s\n' \
   'pub fn f() void { _ = @import("expert_" ++ "exl3.zig"); }' > "$TMP/t/src/exl3/policy.zig"
+mkdir -p "$TMP/t/src/billing"
 printf '%s\n' \
-  'pub fn f() void { const p = "bills.zig"; _ = @import(p); }' > "$TMP/t/src/bills_policy.zig"
+  'pub fn f() void { const p = "root.zig"; _ = @import(p); }' > "$TMP/t/src/billing/policy.zig"
 printf '%s\n' \
   'comptime { _ = @import("../model_load\x2ezig"); }' > "$TMP/t/src/model_load/weights.zig"
 printf '%s\n' \
@@ -2159,7 +2174,7 @@ expect_red "tensor-leaf-import grouped escaped @import in fn body" 'src/tensor/s
 expect_red "expert-stream-leaf-import concat @import in fn body" 'src/expert_stream/store.zig:1:23 \[expert-stream-leaf-import\] f: forbidden leaf @import("../server.zig")'
 expect_red "qwen4-forward-leaf-import comptime grouped @import" 'src/qwen4/qwen4_common.zig:1:16 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("qwen4_forward.zig")'
 expect_red "exl3-layer-import concat @import in fn body" 'src/exl3/policy.zig:1:23 \[exl3-layer-import\] f: forbidden @import("expert_exl3.zig")'
-expect_red "bills-leaf-import non-literal @import in fn body" 'src/bills_policy.zig:1:46 \[bills-leaf-import\] f: forbidden non-literal @import(...)'
+expect_red "bills-leaf-import non-literal @import in fn body" 'src/billing/policy.zig:1:45 \[bills-leaf-import\] f: forbidden non-literal @import(...)'
 expect_red "model-load-leaf-import comptime escaped @import" 'src/model_load/weights.zig:1:16 \[model-load-leaf-import\] -: forbidden leaf @import("../model_load.zig")'
 expect_red "server-ingress-layer grouped concat @import in fn body" 'src/http_conn.zig:1:23 \[server-ingress-layer\] f: layer violation @import("server.zig")'
 expect_red "arch-model-leaf-import comptime grouped concat @import" 'src/dsv41/dsv41_weights.zig:1:16 \[arch-model-leaf-import\] -: forbidden leaf @import("../hy4flash/hy4_model.zig")'

@@ -1,0 +1,1286 @@
+//! Pure host-tier streaming budget parsers, conflict/deprecation messages, fit checks,
+//! RAM-tier defaults, and total-memory budget solver (MLX-free, zero `model_load.zig`).
+const std = @import("std");
+const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
+const ModelConfig = model_mod.ModelConfig;
+const model_settings = @import("../model_settings.zig");
+const settings_resolve = @import("../settings_resolve.zig");
+const log = @import("../log.zig");
+const status = @import("../status.zig");
+const expert_plan = @import("../expert_plan.zig");
+const bills_policy = @import("policy.zig");
+const bills_ledger = @import("ledger_plan.zig");
+const bills_mlx = @import("legacy_mlx.zig");
+const bills_machine = @import("machine.zig");
+const bills_refusal = @import("refusal.zig");
+const ledger_mod = @import("ledger.zig");
+pub const admission = @import("../arch/config.zig");
+const arch_config = @import("../arch/config.zig");
+const arch_serve = @import("../arch/handle.zig");
+const arch_media = @import("../arch/media.zig");
+
+pub fn parseSsdBudgetGb(raw: []const u8) error{InvalidSsdBudgetGb}!u64 {
+    const gb = @import("../flag_value.zig").parseDigits(u64, raw) orelse return error.InvalidSsdBudgetGb;
+    if (gb == 0 or gb > 512) return error.InvalidSsdBudgetGb;
+    return std.math.mul(u64, gb, 1 << 30) catch return error.InvalidSsdBudgetGb;
+}
+
+/// Strict 1-decimal-digit parser for `--memory-budget-gb <N[.d]>`: accepts positive integers (`1..512`)
+/// or 1-decimal-digit numbers (`0.1..512.0`), strictly rejecting `<= 0`, `> 512.0`, `> 1` decimal digit,
+/// trailing dot (`45.`), leading dot (`.5`), signs (`+`, `-`), underscores, or non-numeric input.
+/// Returns exact tenths of GiB (`1..5120`).
+pub fn parseMemoryBudgetGbTenths(raw: []const u8) error{InvalidMemoryBudgetGb}!u32 {
+    if (raw.len == 0) return error.InvalidMemoryBudgetGb;
+    const dot = std.mem.indexOfScalar(u8, raw, '.');
+    const whole_slice: []const u8 = if (dot) |d| blk: {
+        // Must have at least one digit before '.' and exactly one digit after '.'.
+        if (d == 0 or d + 2 != raw.len) return error.InvalidMemoryBudgetGb;
+        break :blk raw[0..d];
+    } else raw;
+    var whole: u64 = 0;
+    for (whole_slice) |c| {
+        if (c < '0' or c > '9') return error.InvalidMemoryBudgetGb;
+        whole = whole * 10 + (c - '0');
+        if (whole > 512) return error.InvalidMemoryBudgetGb;
+    }
+    var frac: u64 = 0;
+    if (dot) |d| {
+        const fc = raw[d + 1];
+        if (fc < '0' or fc > '9') return error.InvalidMemoryBudgetGb;
+        frac = fc - '0';
+    }
+    const tenths = whole * 10 + frac;
+    if (tenths == 0 or tenths > bills_refusal.memory_budget_max_tenths) return error.InvalidMemoryBudgetGb;
+    return @intCast(tenths);
+}
+
+/// Exact bytes for a budget expressed in tenths of GiB: `floor(tenths * GiB / 10)`.
+pub fn memoryBudgetTenthsToBytes(tenths: u32) u64 {
+    if (tenths == 0) return 0;
+    return (@as(u64, tenths) * (1 << 30)) / 10;
+}
+
+pub fn parseMemoryBudgetGb(raw: []const u8) error{InvalidMemoryBudgetGb}!u64 {
+    return memoryBudgetTenthsToBytes(try parseMemoryBudgetGbTenths(raw));
+}
+
+/// Exact smallest tenths of GiB `t` such that `memoryBudgetTenthsToBytes(t) >= bytes`.
+pub fn bytesToMemoryBudgetTenthsCeil(bytes: u64) u32 {
+    if (bytes == 0) return 0;
+    const num: u128 = @as(u128, bytes) * 10;
+    const t = std.math.divCeil(u128, num, 1 << 30) catch unreachable;
+    return @intCast(@min(t, std.math.maxInt(u32)));
+}
+
+pub const budget_flags_conflict_msg = "cannot pass both --memory-budget-gb and --ssd-budget-gb; use --memory-budget-gb <n[.d]> (--ssd-budget-gb is deprecated)";
+pub const budget_settings_conflict_msg = "cannot set both memory_budget_gb and ssd_budget_gb in model-settings.json; remove ssd_budget_gb and use memory_budget_gb (--memory-budget-gb)";
+pub const ssd_budget_flag_deprecated_msg = "warning: --ssd-budget-gb is deprecated and will be removed in Sushi 2.0 (it budgets weights only); switch to --memory-budget-gb <n[.d]> for total RAM budgeting";
+pub const ssd_budget_setting_deprecated_msg = "warning: model-settings.json \"ssd_budget_gb\" is deprecated and will be removed in Sushi 2.0 (it budgets weights only); switch to \"memory_budget_gb\" (--memory-budget-gb) for total RAM budgeting";
+
+pub fn checkBudgetFlagConflict(memory_budget_bytes: u64, ssd_budget_bytes: u64) error{ConflictingBudgetFlags}!void {
+    if (memory_budget_bytes > 0 and ssd_budget_bytes > 0) return error.ConflictingBudgetFlags;
+}
+
+pub fn ssdBudgetAdmits(budget_bytes: u64, kv_bytes: u64, limit: u64) bool {
+    return budget_bytes +| kv_bytes <= limit;
+}
+
+/// PURE: the `iogpu.wired_limit_mb` value that would admit this plan — quoted by the refusal.
+pub fn wiredLimitMbForBudget(budget_bytes: u64, kv_bytes: u64) u64 {
+    const MB: u64 = 1024 * 1024;
+    return (budget_bytes +| kv_bytes +| (MB - 1)) / MB;
+}
+
+pub fn expertStreamingLoadFits(ceiling: u64, active_mem: u64, resident_bytes: u64, cache_bytes: u64, bounce_bytes: u64, fill_peak_bytes: u64, serving_bytes: u64) bool {
+    const needed = active_mem +| resident_bytes +| cache_bytes +| bounce_bytes +| fill_peak_bytes +| serving_bytes;
+    return needed <= ceiling;
+}
+
+/// What a streamed load must leave under its ceiling beside what it holds: a request's working set at the planned
+/// context, the served warm's narrowest chunk (which lends no decoder pool), and an image encode.
+fn expertStreamingBesideLoadBytes(config: *const model_mod.ModelConfig) u64 {
+    const warm = if (bills_ledger.ledgerArch(config)) 0 else bills_mlx.warmFloorChunkBytes(config);
+    return @max(@max(bills_mlx.expertStreamingServingBytes(config), warm), config.expert_vision_encode_bytes);
+}
+
+/// What a streamed load holds beside its ssd budget: the planned KV and, under `--vision`, its largest image encode.
+pub fn expertStreamingBesideBudgetBytes(config: *const model_mod.ModelConfig) u64 {
+    return bills_mlx.expertStreamingPlannedKvBytes(config) +| config.expert_vision_encode_bytes;
+}
+
+pub const ExpertCacheRefusal = struct {
+    err: error{ SsdBudgetExceedsWiredLimit, ExpertCacheDoesNotFit },
+    refusal: bills_refusal.LoadMemoryRefusal,
+    /// What it was read against, which the budget it names is priced on.
+    readings: bills_machine.FitReadings,
+};
+
+/// PURE: the refusal of a streamed load whose ssd budget and planned KV pass the GPU limit as a whole, or whose expert
+/// cache, workspace and serving state do not fit the ceiling beside what is loaded; null when it fits.
+pub fn expertCacheRefusal(config: *const model_mod.ModelConfig, resident_bytes: u64, r: bills_machine.FitReadings) ?ExpertCacheRefusal {
+    if (!config.expert_streaming) return null;
+    const c = r.ceiling;
+    const declared = c.floor() != null;
+    const budget = config.expert_ssd_budget_bytes;
+    if (budget > 0) {
+        const beside = expertStreamingBesideBudgetBytes(config);
+        // The ceiling the preflight and admission read: a declared limit's floor, else Metal's working set.
+        const limit = c.planning();
+        if (!ssdBudgetAdmits(budget, beside, limit)) return .{
+            .err = error.SsdBudgetExceedsWiredLimit,
+            .refusal = .{
+                .needed = budget +| beside,
+                .avail = .{ .bytes = limit, .free = null, .gpu = if (declared) null else limit, .declared = if (declared) limit else null },
+                .wired_limit_mb = (c.declared orelse 0) >> 20,
+                // The budget is admitted against the limit as a whole, less what stays unplanned under it.
+                .wired_beside = c.unplanned,
+                .total_ram = c.total_ram,
+                .check = .budget,
+            },
+            .readings = r,
+        };
+    }
+    const eff_free = r.effectiveFree();
+    const ceiling = c.runtimeWithFree(r.active +| r.cache, eff_free);
+    if (expertStreamingConfigFits(config, ceiling, r.active, resident_bytes)) return null;
+    const room = ceiling -| r.active;
+    const avail: bills_machine.SushiAvailable = if (declared)
+        .{ .bytes = room, .free = null, .declared = room }
+    else
+        .{ .bytes = room, .free = if (eff_free) |f| r.cache +| f else null, .gpu = c.working_set -| r.active };
+    // When the static GPU ceiling (`c.planning()`) holds the load and only transient free RAM binds,
+    // classify as `.preflight` so `model_load` runs `settleAvailableBytes` first and honors `--skip-mem-preflight`.
+    const static_fits = !declared and expertStreamingConfigFits(config, c.planning(), r.active, resident_bytes);
+    const check: bills_refusal.LoadMemoryRefusal.Check = if (static_fits and avail.bound() == .free_ram) .preflight else .fit;
+    return .{ .err = error.ExpertCacheDoesNotFit, .refusal = .{
+        .needed = expertStreamingFitNeed(config, 0, resident_bytes),
+        .avail = avail,
+        .wired_limit_mb = (c.declared orelse 0) >> 20,
+        .wired_beside = r.active +| c.unplanned,
+        .total_ram = c.total_ram,
+        .check = check,
+    }, .readings = r };
+}
+
+/// The live check a streamed load runs once its plan is applied (`FitResolver`).
+pub fn expertCacheFitForLoad(config: *const model_mod.ModelConfig, resident_bytes: u64) ?ExpertCacheRefusal {
+    return expertCacheRefusal(config, resident_bytes, bills_machine.FitReadings.nowFor(bills_ledger.ledgerArch(config)));
+}
+
+/// What the streamed load's fit check holds under its ceiling: `active` and the load's resident, cache, workspace,
+/// bounce and the request or warm beside it.
+pub fn expertStreamingFitNeed(config: *const model_mod.ModelConfig, active_mem: u64, resident_bytes: u64) u64 {
+    return active_mem +| resident_bytes +| config.expert_cache_bytes +| config.expert_bounce_bytes +|
+        bills_policy.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes) +| expertStreamingBesideLoadBytes(config);
+}
+
+pub fn expertStreamingConfigFits(config: *const model_mod.ModelConfig, ceiling: u64, active_mem: u64, resident_bytes: u64) bool {
+    return expertStreamingLoadFits(
+        ceiling,
+        active_mem,
+        resident_bytes,
+        config.expert_cache_bytes,
+        config.expert_bounce_bytes,
+        bills_policy.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes),
+        expertStreamingBesideLoadBytes(config),
+    );
+}
+
+pub fn rowSsdBudgetGb(effective_bytes: u64, setting_gb: u32) u32 {
+    if (effective_bytes > 0) return @intCast(effective_bytes >> 30);
+    return setting_gb;
+}
+
+/// Concrete callback interface for evaluating a streamed load's memory requirement at a candidate budget.
+pub const NeedPlanner = struct {
+    ctx: ?*const anyopaque = null,
+    need_at: *const fn (?*const anyopaque, u64) ?u64,
+
+    pub fn needAt(self: NeedPlanner, budget_bytes: u64) ?u64 {
+        return self.need_at(self.ctx, budget_bytes);
+    }
+
+    pub fn from(comptime T: type, ptr: *const T) NeedPlanner {
+        const Adapter = struct {
+            fn call(ctx: ?*const anyopaque, budget_bytes: u64) ?u64 {
+                const self: *const T = @ptrCast(@alignCast(ctx.?));
+                return self.needAt(budget_bytes);
+            }
+        };
+        return .{ .ctx = @ptrCast(ptr), .need_at = Adapter.call };
+    }
+
+    pub fn fromStateless(comptime f: fn (u64) ?u64) NeedPlanner {
+        const Adapter = struct {
+            fn call(_: ?*const anyopaque, budget_bytes: u64) ?u64 {
+                return f(budget_bytes);
+            }
+        };
+        return .{ .ctx = null, .need_at = Adapter.call };
+    }
+};
+
+/// Concrete callback interface for planning a streamed load's applied config & resident bytes at a candidate budget.
+pub const BudgetPlanSource = struct {
+    ctx: *const anyopaque,
+    plan_at: *const fn (*const anyopaque, u64) ?PlannedBudget,
+    beside: u64,
+    mtp_on: bool,
+
+    pub fn planAt(self: BudgetPlanSource, budget_bytes: u64) ?PlannedBudget {
+        return self.plan_at(self.ctx, budget_bytes);
+    }
+
+    pub fn from(comptime T: type, ptr: *const T) BudgetPlanSource {
+        const Adapter = struct {
+            fn call(ctx: *const anyopaque, budget_bytes: u64) ?PlannedBudget {
+                const self: *const T = @ptrCast(@alignCast(ctx));
+                return self.planAt(budget_bytes);
+            }
+        };
+        return .{
+            .ctx = @ptrCast(ptr),
+            .plan_at = Adapter.call,
+            .beside = ptr.beside,
+            .mtp_on = ptr.mtp_on,
+        };
+    }
+};
+
+/// PURE: the largest whole-GiB ssd budget below `budget` whose streamed load fits `avail`, priced by the load's own
+/// planner (`planner.needAt(budget_bytes)`, null where it refuses the budget); 0 when none does. Past the planner's
+/// smallest budget the need only grows with the budget, so the search halves.
+pub fn streamedBudgetThatFitsNeed(budget: u64, avail: u64, planner: NeedPlanner) u64 {
+    var lo: u64 = 0;
+    const whole: u64 = budget >> 30;
+    var hi: u64 = if ((budget & ((1 << 30) - 1)) != 0) whole +| 1 else whole;
+    while (hi - lo > 1) {
+        const mid = lo + (hi - lo) / 2;
+        const need = planner.needAt(mid << 30);
+        if (need == null or need.? <= avail) lo = mid else hi = mid;
+    }
+    if (lo == 0 or planner.needAt(lo << 30) == null) return 0;
+    return lo;
+}
+
+/// Compatibility entry point preserving source compatibility for callers passing a planner struct directly.
+pub fn streamedBudgetThatFits(budget: u64, avail: u64, planner: anytype) u64 {
+    const active = if (comptime @hasDecl(@TypeOf(planner), "prepared")) planner.prepared() else planner;
+    return streamedBudgetThatFitsNeed(budget, avail, NeedPlanner.from(@TypeOf(active), &active));
+}
+
+pub const BudgetMode = enum {
+    /// Legacy `--ssd-budget-gb` / `ssd_budget_gb` / RAM default: `bytes` is the weights-only budget.
+    weights_only,
+    /// Canonical `--memory-budget-gb` / `memory_budget_gb`: `bytes` is the total RAM budget (weights + cache + scratch + serving).
+    total_memory,
+};
+
+pub const SsdBudgetOrigin = enum { none, flag, model_settings, ram_default };
+
+pub const SsdBudgetChoice = struct {
+    bytes: u64,
+    origin: SsdBudgetOrigin,
+    setting_ignored: bool,
+    mode: BudgetMode = .weights_only,
+    /// Requested tenths of GiB when `mode == .total_memory` (e.g. 455 = 45.5 GiB); 0 otherwise.
+    tenths: u32 = 0,
+    /// The `iogpu.wired_limit_mb` that earned a 128 GB Mac the larger default; 0 = none did.
+    wired_limit_mb: u64 = 0,
+    /// The RAM default holds every routed expert resident (a 48, 64, 192, 256 or 512 GB Mac where it fits).
+    resident: bool = false,
+};
+
+/// Resolve the streaming budget with strict precedence:
+/// explicit CLI flag (`--memory-budget-gb` or `--ssd-budget-gb`) overrides any model-settings entry
+/// (switching modes cleanly), then model-settings (`memory_budget_gb` or `ssd_budget_gb`), else none (RAM default).
+pub fn resolveBudget(
+    memory_flag_tenths: u32,
+    ssd_flag_bytes: u64,
+    memory_setting_tenths: u32,
+    ssd_setting_gb: u32,
+    streaming: bool,
+) SsdBudgetChoice {
+    const any_setting = memory_setting_tenths > 0 or ssd_setting_gb > 0;
+    if (!streaming) return .{ .bytes = 0, .origin = .none, .setting_ignored = any_setting };
+    if (memory_flag_tenths > 0) return .{
+        .bytes = memoryBudgetTenthsToBytes(memory_flag_tenths),
+        .origin = .flag,
+        .setting_ignored = false,
+        .mode = .total_memory,
+        .tenths = memory_flag_tenths,
+    };
+    if (ssd_flag_bytes > 0) return .{
+        .bytes = ssd_flag_bytes,
+        .origin = .flag,
+        .setting_ignored = false,
+        .mode = .weights_only,
+    };
+    if (memory_setting_tenths > 0) return .{
+        .bytes = memoryBudgetTenthsToBytes(memory_setting_tenths),
+        .origin = .model_settings,
+        .setting_ignored = false,
+        .mode = .total_memory,
+        .tenths = memory_setting_tenths,
+    };
+    if (ssd_setting_gb > 0) return .{
+        .bytes = @as(u64, ssd_setting_gb) << 30,
+        .origin = .model_settings,
+        .setting_ignored = false,
+        .mode = .weights_only,
+    };
+    return .{ .bytes = 0, .origin = .none, .setting_ignored = false };
+}
+
+/// The launch flag wins over the per-model setting; a non-streaming model ignores the
+/// setting (warned once). 0 bytes with origin `none` leaves the RAM default to the load.
+pub fn resolveSsdBudget(flag_bytes: u64, setting_gb: u32, streaming: bool) SsdBudgetChoice {
+    return resolveBudget(0, flag_bytes, 0, setting_gb, streaming);
+}
+
+pub fn writeRefusalText(buf: ?*[640]u8, len_out: ?*usize, text: []const u8) void {
+    const dst = buf orelse return;
+    const out = len_out orelse return;
+    const n = @min(text.len, dst.len);
+    @memcpy(dst[0..n], text[0..n]);
+    out.* = n;
+}
+
+pub const CheckedBudget = struct {
+    budget: SsdBudgetChoice,
+    streamed: bool,
+};
+
+/// Validates conflicting budget settings, resolves the active streaming budget (CLI > model-settings > none),
+/// emits deprecation warnings for legacy `ssd_budget_gb` model settings, and determines whether streaming engages.
+pub fn resolveBudgetChecked(
+    config: *const ModelConfig,
+    memory_budget_tenths: u32,
+    ssd_budget_bytes: u64,
+    refusal_buf: ?*[640]u8,
+    refusal_len: ?*usize,
+) error{ConflictingBudgetSettings}!CheckedBudget {
+    if (memory_budget_tenths == 0 and ssd_budget_bytes == 0 and config.overrides.budget_settings_conflict) {
+        log.err("{s}\n", .{budget_settings_conflict_msg});
+        writeRefusalText(refusal_buf, refusal_len, budget_settings_conflict_msg);
+        return error.ConflictingBudgetSettings;
+    }
+    const streaming_budget = resolveBudget(
+        memory_budget_tenths,
+        ssd_budget_bytes,
+        config.overrides.memory_budget_tenths,
+        config.overrides.ssd_budget_gb,
+        config.supportsExpertStreaming(),
+    );
+    if (streaming_budget.mode == .weights_only and streaming_budget.origin == .model_settings) {
+        log.warnYellow(ssd_budget_setting_deprecated_msg);
+    }
+    const streamed = expert_plan.expertStreamingEngaged(
+        config.supportsExpertStreaming(),
+        config.expertStreamingRequired(),
+        streaming_budget.bytes,
+    );
+    return .{ .budget = streaming_budget, .streamed = streamed };
+}
+
+/// The Macs a load picks its own `--ssd-budget-gb` on, by physical RAM.
+pub const RamTier = enum {
+    gb48,
+    gb64,
+    gb96,
+    gb128,
+    gb192,
+    gb256,
+    gb512,
+
+    fn gib(self: RamTier) u64 {
+        return switch (self) {
+            .gb48 => 48,
+            .gb64 => 64,
+            .gb96 => 96,
+            .gb128 => 128,
+            .gb192 => 192,
+            .gb256 => 256,
+            .gb512 => 512,
+        };
+    }
+
+    /// Whether the tier wants the pack's whole resident need as its default: a Mac that can hold the pack loads it
+    /// resident, one that cannot streams at the largest budget its limits and preflight admit.
+    fn wantsResident(self: RamTier) bool {
+        return switch (self) {
+            .gb48, .gb64, .gb192, .gb256, .gb512 => true,
+            .gb96, .gb128 => false,
+        };
+    }
+};
+
+/// The tier `ram_bytes` belongs to, within 3% of its nominal size, or null.
+pub fn ramTier(ram_bytes: u64) ?RamTier {
+    for (std.enums.values(RamTier)) |tier| {
+        const nominal = tier.gib() << 30;
+        if (ram_bytes *| 100 >= nominal * 97 and ram_bytes <= nominal * 103 / 100) return tier;
+    }
+    return null;
+}
+
+/// The tier a load with no flag and no setting takes its default budget from: a model that asks for one, on a tiered Mac.
+pub fn ramDefaultTierFor(config: *const ModelConfig) ?RamTier {
+    if (!config.serve_defaults.ram_budget) return null;
+    return ramTier(status.getTotalMemBytes());
+}
+
+/// A 128 GB Mac takes the larger default only with the wired limit raised to at least this (`iogpu.wired_limit_mb`).
+const wired_limit_for_108: u64 = 120_000 << 20;
+
+pub const RamDefault = struct {
+    wired_limit_mb: u64 = 0,
+    bytes: u64,
+    resident: bool,
+    /// What the tier asked for, 0 when the pack cannot load resident on a resident tier.
+    wanted_bytes: u64,
+    /// The limit that stepped the budget down, empty when nothing did.
+    bound_by: []const u8,
+};
+
+fn stepDownByFree(d: RamDefault, limits: bills_machine.BudgetLimits, preflight: NeedPlanner) RamDefault {
+    const free = limits.free orelse return d;
+    if (d.bytes == 0) return d;
+    const need = preflight.needAt(d.bytes) orelse return d;
+    if (need <= free) return d;
+    const fits = streamedBudgetThatFitsNeed(d.bytes, free, preflight);
+    if (fits == 0) return d;
+    return .{ .bytes = fits << 30, .resident = false, .wanted_bytes = if (d.wanted_bytes > 0) d.wanted_bytes else d.bytes, .bound_by = limits.free_name };
+}
+
+/// PURE: the budget a load takes with no flag and no setting. A 96 GB Mac streams at 80 GiB and a 128 GB Mac at
+/// 96, or 108 once `iogpu.wired_limit_mb` is at least 120000;
+/// 48, 64, 192, 256 and 512 GB Macs load fully resident (`resident_need`, the planner's bytes for it, 0 = the pack cannot)
+/// where the limits and the preflight hold it, else at the largest streamed budget they do.
+/// A budget the limits cannot hold beside `beside` (the 1M request bill and the image encode) steps down to the
+/// largest whole-GiB streamed budget they do, and one whose load needs more than `limits.free` (`preflight.needAt`,
+/// the load preflight's need) to the largest the preflight admits; none admitted leaves the preflight to refuse it.
+pub fn ramDefaultBudget(tier: RamTier, resident_need: u64, beside: u64, limits: bills_machine.BudgetLimits, preflight: NeedPlanner) RamDefault {
+    return stepDownByFree(limitsDefault(tier, resident_need, beside, limits), limits, preflight);
+}
+
+/// The default a load takes: the limits' default, stepped down to the largest budget every check the load runs admits
+/// on `readings` (`LoadPlannerOf(BudgetPlanSource)`); none admitted leaves it to the load, whose refusal names the budget that fits.
+pub fn ramDefaultAtLoad(tier: RamTier, resident_need: u64, beside: u64, limits: bills_machine.BudgetLimits, plan: BudgetPlanSource, readings: bills_machine.FitReadings) RamDefault {
+    var at = limits;
+    at.free = 0;
+    at.free_name = "the memory free at the load";
+    const lp = LoadPlannerOf(BudgetPlanSource){ .plan = plan, .readings = readings };
+    return ramDefaultBudget(tier, resident_need, beside, at, NeedPlanner.from(LoadPlannerOf(BudgetPlanSource), &lp));
+}
+
+/// What a RAM-default load reserves beside a candidate weights budget `B`:
+/// - when `--ctx-size` / `ctx_size` is set, the candidate plan's exact concurrent KV + vision encode
+///   (`expertStreamingBesideBudgetBytes`);
+/// - otherwise (auto context), `max(1, max_concurrent)` requests at the model's default context plus
+///   vision encode, floored at `expertStreamingBesideBudgetBytes`.
+/// Reads `config.max_concurrent` after `applyStreamingPlan` so streamed candidates honor `streamedRowsCap`.
+pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
+    const budget_beside = expertStreamingBesideBudgetBytes(config);
+    if (bills_policy.manualContext(config) > 0) return budget_beside;
+    const def_ctx = config.defaultContext();
+    const conc: u64 = @max(1, config.max_concurrent);
+    const chunk: u64 = if (config.static_prefill_chunk != 0)
+        config.static_prefill_chunk
+    else switch (settings_resolve.chunkBounds(config)) {
+        .bounds => |b| if (b.max_given and !b.raised_by_min)
+            @min(b.max, arch_config.staticChunkMax(config))
+        else if (b.raised_by_min)
+            @min(bills_ledger.effectiveLedgerChunkMax(config, b), arch_config.staticChunkMax(config))
+        else
+            @min(arch_config.staticChunkMax(config), settings_resolve.chunk_rung_top),
+        .refused => @min(arch_config.staticChunkMax(config), settings_resolve.chunk_rung_top),
+    };
+    const reqs: u64 = if (bills_ledger.ledgerTermsAt(config, bills_policy.defaultKvBits(config), chunk)) |terms|
+        conc *| terms.at(def_ctx)
+    else blk: {
+        var probe = config.*;
+        probe.expert_streaming = false;
+        probe.expert_borrow_bytes = std.math.maxInt(u64) / 2;
+        const one = bills_mlx.prefillNeededAtChunk(
+            &probe,
+            def_ctx,
+            0,
+            16,
+            bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1],
+            .{},
+        );
+        const kv_bits = bills_policy.defaultKvBits(config);
+        const extra = (conc -| 1) *| (bills_policy.sessionBytesPerToken(config, kv_bits) *| def_ctx +| bills_policy.slotRingBytes(config, kv_bits));
+        break :blk one +| extra;
+    };
+    return @max(reqs +| config.expert_vision_encode_bytes, budget_beside);
+}
+
+/// Plan-aware `ramDefaultBudget`: evaluates `plannedRamDefaultBeside` at each candidate weights budget so
+/// streamed step-downs honor `streamedRowsCap` and explicit `--ctx-size` rather than subtracting resident
+/// max concurrency at full default context across every tier.
+pub fn ramDefaultBudgetForPlan(
+    tier: RamTier,
+    resident_need: u64,
+    resident_beside: u64,
+    limits: bills_machine.BudgetLimits,
+    plan: BudgetPlanSource,
+    preflight: NeedPlanner,
+) RamDefault {
+    return stepDownByFree(limitsDefaultForPlan(tier, resident_need, resident_beside, limits, plan), limits, preflight);
+}
+
+/// Plan-aware `ramDefaultAtLoad`: pairs `limitsDefaultForPlan` with `LoadPlannerOf(BudgetPlanSource)` on `readings`.
+pub fn ramDefaultAtLoadForPlan(
+    tier: RamTier,
+    resident_need: u64,
+    resident_beside: u64,
+    limits: bills_machine.BudgetLimits,
+    plan: BudgetPlanSource,
+    readings: bills_machine.FitReadings,
+) RamDefault {
+    var at = limits;
+    at.free = 0;
+    at.free_name = "the memory free at the load";
+    const lp = LoadPlannerOf(BudgetPlanSource){ .plan = plan, .readings = readings };
+    return ramDefaultBudgetForPlan(tier, resident_need, resident_beside, at, plan, NeedPlanner.from(LoadPlannerOf(BudgetPlanSource), &lp));
+}
+
+fn limitsDefaultForPlan(
+    tier: RamTier,
+    resident_need: u64,
+    resident_beside: u64,
+    limits: bills_machine.BudgetLimits,
+    plan: BudgetPlanSource,
+) RamDefault {
+    const GiB: u64 = 1 << 30;
+    const wanted: u64 = switch (tier) {
+        .gb96 => 80 * GiB,
+        .gb128 => if (limits.wired_limit >= wired_limit_for_108) 108 * GiB else 96 * GiB,
+        .gb48, .gb64, .gb192, .gb256, .gb512 => resident_need,
+    };
+    const ceiling_cap = limits.ceiling -| limits.margin;
+    const wire_cap = if (limits.user_wire > 0) limits.user_wire -| limits.user_wire_margin else std.math.maxInt(u64);
+    const hard_cap = @min(ceiling_cap, wire_cap);
+    const bound_name = if (wanted == 0) "" else if (wire_cap < ceiling_cap) limits.user_wire_name else limits.ceiling_name;
+
+    if (wanted > 0) {
+        if (tier.wantsResident()) {
+            if (wanted +| resident_beside <= hard_cap) {
+                return .{
+                    .bytes = wanted,
+                    .resident = true,
+                    .wanted_bytes = wanted,
+                    .bound_by = "",
+                };
+            }
+        } else {
+            const wanted_beside: u64 = if (plan.planAt(wanted)) |at|
+                plannedRamDefaultBeside(&at.config)
+            else
+                resident_beside;
+            if (wanted +| wanted_beside <= hard_cap) {
+                return .{
+                    .bytes = wanted,
+                    .resident = false,
+                    .wanted_bytes = wanted,
+                    .bound_by = "",
+                    .wired_limit_mb = if (tier == .gb128 and wanted == 108 * GiB) limits.wired_limit >> 20 else 0,
+                };
+            }
+        }
+    }
+
+    const LimitsNeed = struct {
+        plan: BudgetPlanSource,
+        pub fn needAt(self: @This(), budget_bytes: u64) ?u64 {
+            const at = self.plan.planAt(budget_bytes) orelse return null;
+            return budget_bytes +| plannedRamDefaultBeside(&at.config);
+        }
+    };
+    const ln = LimitsNeed{ .plan = plan };
+    const search_cap = if (wanted > 0 and !tier.wantsResident()) @min(wanted, hard_cap) else hard_cap;
+    const max_gib: u64 = (std.math.maxInt(u64) / GiB) - 1;
+    const top_gib = @min(search_cap / GiB, max_gib);
+    const fits_gib = if (top_gib > 0)
+        streamedBudgetThatFitsNeed((top_gib + 1) * GiB, hard_cap, NeedPlanner.from(LimitsNeed, &ln))
+    else
+        0;
+    return .{
+        .bytes = fits_gib * GiB,
+        .resident = false,
+        .wanted_bytes = wanted,
+        .bound_by = bound_name,
+    };
+}
+
+fn limitsDefault(tier: RamTier, resident_need: u64, beside: u64, limits: bills_machine.BudgetLimits) RamDefault {
+    const GiB: u64 = 1 << 30;
+    const wanted: u64 = switch (tier) {
+        .gb96 => 80 * GiB,
+        .gb128 => if (limits.wired_limit >= wired_limit_for_108) 108 * GiB else 96 * GiB,
+        .gb48, .gb64, .gb192, .gb256, .gb512 => resident_need,
+    };
+    const by_ceiling = limits.ceiling -| limits.margin -| beside;
+    const by_wire = if (limits.user_wire > 0) limits.user_wire -| limits.user_wire_margin -| beside else std.math.maxInt(u64);
+    const room = @min(by_ceiling, by_wire);
+    if (wanted > 0 and wanted <= room)
+        return .{
+            .bytes = wanted,
+            .resident = tier.wantsResident(),
+            .wanted_bytes = wanted,
+            .bound_by = "",
+            .wired_limit_mb = if (tier == .gb128 and wanted == 108 * GiB) limits.wired_limit >> 20 else 0,
+        };
+    return .{
+        .bytes = room / GiB * GiB,
+        .resident = false,
+        .wanted_bytes = wanted,
+        .bound_by = if (wanted == 0) "" else if (by_wire < by_ceiling) limits.user_wire_name else limits.ceiling_name,
+    };
+}
+
+/// The load line naming the arm and where the budget came from.
+pub fn budgetOriginLine(buf: []u8, choice: SsdBudgetChoice, resident: bool) []const u8 {
+    if (choice.mode == .total_memory) {
+        var tbuf: [16]u8 = undefined;
+        const ts = bills_refusal.formatTenthsGb(&tbuf, choice.tenths);
+        return (switch (choice.origin) {
+            .flag => std.fmt.bufPrint(buf, "[expert-stream] memory budget {s} GiB (--memory-budget-gb)", .{ts}),
+            .model_settings => std.fmt.bufPrint(buf, "[expert-stream] memory budget {s} GiB (model-settings.json)", .{ts}),
+            .ram_default, .none => std.fmt.bufPrint(buf, "[expert-stream] memory budget {s} GiB", .{ts}),
+        }) catch "[expert-stream] memory budget";
+    }
+    const gib = choice.bytes >> 30;
+    return (switch (choice.origin) {
+        .flag => std.fmt.bufPrint(buf, "[expert-stream] ssd budget {d} GiB (--ssd-budget-gb)", .{gib}),
+        .model_settings => std.fmt.bufPrint(buf, "[expert-stream] ssd budget {d} GiB (model-settings.json)", .{gib}),
+        .ram_default => if (resident)
+            std.fmt.bufPrint(buf, "[expert-stream] ssd budget: resident (RAM default)", .{})
+        else if (choice.wired_limit_mb > 0)
+            std.fmt.bufPrint(buf, "[expert-stream] ssd budget: streamed {d} GB (RAM default, iogpu.wired_limit_mb {d})", .{ gib, choice.wired_limit_mb })
+        else
+            std.fmt.bufPrint(buf, "[expert-stream] ssd budget: streamed {d} GB (RAM default)", .{gib}),
+        .none => std.fmt.bufPrint(buf, "[expert-stream] ssd budget {d} GiB", .{gib}),
+    }) catch "[expert-stream] ssd budget";
+}
+
+/// Why a step-down happened, naming the default, what was chosen and the limit that bound it.
+pub fn stepDownLine(buf: []u8, d: RamDefault) []const u8 {
+    return std.fmt.bufPrint(buf, "[expert-stream] default ssd budget {d} GiB does not fit {s}; using {d} GiB streamed", .{
+        d.wanted_bytes >> 30,
+        d.bound_by,
+        d.bytes >> 30,
+    }) catch "[expert-stream] default ssd budget stepped down";
+}
+
+/// The refusal for a load that needs a budget and has no default: names the flag, the setting and the two tiers' defaults.
+pub const budget_required_message = "This checkpoint streams its experts from SSD and needs --memory-budget-gb <n[.d]> or \"memory_budget_gb\" in model-settings.json; with neither, a 48, 64, 192, 256 or 512 GB Mac loads the pack fully resident where its memory holds it and else takes the largest budget that fits, a 96 GB Mac takes 80, and a 128 GB Mac 96 (108 with iogpu.wired_limit_mb at 120000 or more); a Mac of another memory size has no default.";
+
+/// The refusal of a streamed load with no flag, no setting and no RAM tier to take a default from.
+pub fn requireBudgetSource(choice: SsdBudgetChoice, tier: ?RamTier) error{ExpertStreamingRequired}!void {
+    if (choice.bytes == 0 and tier == null) {
+        log.err("{s}\n", .{budget_required_message});
+        return error.ExpertStreamingRequired;
+    }
+}
+
+pub const StreamingPlan = struct {
+    layout: expert_plan.quant.Layout,
+    /// `vision` is the tower only when the load keeps it.
+    split: model_weights.ResidentSplit,
+    resolved: ExpertCacheResolution,
+    cache: expert_plan.CachePlan,
+    vision: VisionCost,
+};
+
+/// What the pack's tower costs a streamed load: its weights in the budget, its largest image
+/// encode beside it. Slot counts come from the ssd-budget ledger: `slots_without` 0 = no
+/// ledger, `slots_with` null = the budget cannot hold the tower.
+pub const VisionCost = struct {
+    on: bool = false,
+    tower_bytes: u64 = 0,
+    encode_bytes: u64 = 0,
+    slots_without: u16 = 0,
+    slots_with: ?u16 = null,
+};
+
+/// Disk-inspected streaming metadata of a pack, built once so any number of budget candidates can be evaluated in memory.
+pub const StreamingPack = struct {
+    streamed: ModelConfig,
+    split: model_weights.ResidentSplit,
+    per_expert: u64,
+};
+
+/// Budget-invariant streaming geometry computed ONCE from a `CheckpointCatalog` so every
+/// `planFromGeometry`, `packFromGeometry`, `solveMemoryBudgetForPack`, `memoryBudgetThatFits`,
+/// `streamedBudgetThatFits`, and `bills_refusal.smallestBudgetGb` step is pure O(1) in-memory
+/// arithmetic with zero syscalls and zero allocations.
+pub const StreamingGeometry = struct {
+    layout: expert_plan.quant.Layout,
+    raw_split: model_weights.ResidentSplit,
+    bill: expert_plan.ExpertBill,
+};
+
+/// PURE O(1) in-memory construction of a `StreamingPack` from precomputed `StreamingGeometry` (zero syscalls).
+pub fn packFromGeometry(
+    geom: *const StreamingGeometry,
+    config: *const ModelConfig,
+    assistant_bytes: u64,
+) StreamingPack {
+    const geometry = config.expertGeometry();
+    var streamed = config.*;
+    streamed.expert_layout = geom.layout;
+    var split = geom.raw_split;
+    if (!config.has_vision) split.vision = 0;
+    if (!config.stream_mtp_head) split.mtp = 0;
+    split.trunk +|= bills_policy.coarseHeadBytes(&streamed) +| bills_policy.streamedRerankCoarseBill(split, &streamed) +|
+        bills_policy.fp8ExpertScratchBytes(geom.layout, geometry) +| assistant_bytes +|
+        admission.residentExtra(&streamed);
+    streamed.expert_shape = geom.bill.shape;
+    streamed.expert_shape.pool_bytes = config.expertPoolBytes();
+    streamed.expert_shape.kept_bytes = if (config.expertKeepsScales()) geom.bill.shape.scale_bytes else 0;
+    return .{ .streamed = streamed, .split = split, .per_expert = geom.bill.expert_bytes };
+}
+
+/// PURE (zero disk I/O): build the `StreamingPlan` for `pack` at weights budget `budget_bytes`.
+pub fn planFromPack(pack: *const StreamingPack, budget_bytes: u64, vision: bool) !StreamingPlan {
+    var split = pack.split;
+    const picked = try resolveStreamedVision(budget_bytes, &pack.streamed, split, pack.per_expert, vision);
+    if (!picked.cost.on) split.vision = 0;
+    // A budget of 0 (a RAM default the GPU memory limit left no room for) holds no expert cache.
+    if (budget_bytes == 0) return error.SsdBudgetBelowResident;
+    const cache = try expert_plan.cachePlanBytesForGeometry(picked.resolved.cache_bytes, try pack.streamed.checkedExpertGeometry(), pack.per_expert);
+    return .{ .layout = pack.streamed.expert_layout, .split = split, .resolved = picked.resolved, .cache = cache, .vision = picked.cost };
+}
+
+/// PURE O(1) in-memory streaming plan from precomputed `StreamingGeometry` (zero syscalls, zero allocations).
+pub fn planFromGeometry(
+    geom: *const StreamingGeometry,
+    config: *const ModelConfig,
+    budget_bytes: u64,
+    vision: bool,
+    assistant_bytes: u64,
+    log_errors: bool,
+) !StreamingPlan {
+    const pack = packFromGeometry(geom, config, assistant_bytes);
+    return planFromPack(&pack, budget_bytes, vision) catch |err| {
+        if (log_errors and err == error.SsdBudgetBelowVision) log.err("[vision] --ssd-budget-gb {d} cannot hold the vision tower ({d:.2} GB) beside two expert slots per layer; raise the budget or pass --no-vision\n", .{
+            budget_bytes >> 30,
+            @as(f64, @floatFromInt(pack.split.vision)) / 1e9,
+        });
+        return err;
+    };
+}
+
+/// Breakdown of a load planned under `--memory-budget-gb` (total RAM budget).
+pub const TotalMemoryBreakdown = struct {
+    /// Exact weights/cache/scratch budget `W` handed to `applyStreamingPlan` (`expert_ssd_budget_bytes`).
+    weights_budget_bytes: u64,
+    /// Resident weights (trunk + mtp + vision + beside drafter).
+    resident_bytes: u64,
+    /// Expert LRU cache bytes (or all routed experts when resident).
+    cache_bytes: u64,
+    /// Streaming scratch (workspace + selected + bounce + pool + kept scales).
+    scratch_bytes: u64,
+    /// Non-weight serving/KV/vision/warm overhead (`total_need_bytes -| weights_budget_bytes`).
+    serving_bytes: u64,
+    /// What a load on the ledger commits beside its weights that is known before it loads
+    /// (`bills.ledgerBesideLoadBytes`); 0 off the ledger.
+    cooler_bytes: u64 = 0,
+    /// Exact binding load requirement: `@max(budget_need, @max(fit_need, preflight_need))` and `cooler_bytes`.
+    total_need_bytes: u64,
+    budget_need_bytes: u64,
+    fit_need_bytes: u64,
+    preflight_need_bytes: u64,
+    slots_per_layer: u16,
+    resident: bool,
+};
+
+pub const TotalMemoryEval = struct {
+    plan: StreamingPlan,
+    config: ModelConfig,
+    resident: u64,
+    breakdown: TotalMemoryBreakdown,
+};
+
+pub const TotalMemorySolve = union(enum) {
+    fits: TotalMemoryEval,
+    too_small: struct {
+        /// True when text-only (`--no-vision`) fits `total_budget_bytes`, so the vision tower pushed it over.
+        below_vision: bool,
+        floor: TotalMemoryBreakdown,
+        min_tenths: u32,
+    },
+};
+
+/// PURE: evaluate a candidate weights budget `W` against all three load checks (budget check, fit check without active,
+/// and preflight check). Returns null if `W` cannot plan the minimum expert cache / tower.
+pub fn evaluateWeightsBudget(
+    pack: *const StreamingPack,
+    weights_budget_bytes: u64,
+    vision: bool,
+    beside_drafter: u64,
+    mtp_on: bool,
+) ?TotalMemoryEval {
+    const plan = planFromPack(pack, weights_budget_bytes, vision) catch return null;
+    const led = plan.resolved.ledger orelse return null;
+    var planned = pack.streamed;
+    applyStreamingPlan(&planned, plan, weights_budget_bytes);
+    const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
+    const weights = resident +| beside_drafter;
+    const budget_need = weights_budget_bytes +| expertStreamingBesideBudgetBytes(&planned);
+    const fit_need = expertStreamingFitNeed(&planned, 0, resident);
+    const preflight_need = bills_mlx.loadRequirementBytes(&planned, weights, mtp_on, 0);
+    const cooler = bills_mlx.ledgerBesideLoadBytes(&planned);
+    const total_need = @max(budget_need, @max(fit_need, preflight_need)) +| cooler;
+    const scratch = led.workspace_bytes +| led.selected_bytes +| led.bounce_bytes +| led.pool_bytes +| led.kept_bytes;
+    return .{
+        .plan = plan,
+        .config = planned,
+        .resident = resident,
+        .breakdown = .{
+            .weights_budget_bytes = weights_budget_bytes,
+            .resident_bytes = weights,
+            .cache_bytes = led.cache_bytes,
+            .scratch_bytes = scratch,
+            .serving_bytes = total_need -| weights_budget_bytes,
+            .cooler_bytes = cooler,
+            .total_need_bytes = total_need,
+            .budget_need_bytes = budget_need,
+            .fit_need_bytes = fit_need,
+            .preflight_need_bytes = preflight_need,
+            .slots_per_layer = plan.cache.slots_per_layer,
+            .resident = led.resident,
+        },
+    };
+}
+
+/// PURE: given total RAM budget `total_budget_bytes` (`--memory-budget-gb`), find the largest whole-slot weights
+/// budget `W <= total_budget_bytes` whose full load requirement (budget check, fit check without active, AND preflight
+/// check) is `<= total_budget_bytes`. Stops at the exact resident cap when all experts + serving fit.
+pub fn solveMemoryBudgetForPack(
+    pack: *const StreamingPack,
+    total_budget_bytes: u64,
+    vision: bool,
+    beside_drafter: u64,
+    mtp_on: bool,
+) !TotalMemorySolve {
+    const layers = std.math.cast(u16, pack.streamed.expertLayerCount()) orelse return error.InvalidExpertGeometry;
+    const experts = std.math.cast(u16, pack.streamed.keptExperts()) orelse return error.InvalidExpertGeometry;
+    const top_k = std.math.cast(u16, pack.streamed.num_experts_per_tok) orelse return error.InvalidExpertGeometry;
+    const per_expert: u64 = pack.per_expert;
+    if (layers == 0 or experts == 0 or top_k == 0 or per_expert == 0) return error.InvalidExpertGeometry;
+    const shape = expert_plan.servedShape(try pack.streamed.checkedExpertGeometry(), pack.streamed.expert_shape);
+    const vision_bytes: u64 = if (vision) pack.split.vision else 0;
+    const mtp_bytes: u64 = if (pack.streamed.stream_mtp_head) pack.split.mtp else 0;
+    const trunk_bytes: u64 = pack.split.trunk;
+
+    // 1. Resident cap: if all routed experts fit resident beside trunk/mtp/vision/pool + serving inside B,
+    // stop at the exact resident weights need so no workspace/bounce is billed and leftover room goes to context.
+    // When `ctx_size` is unpinned (`expertStreamingPinnedContext == 0`), `evaluateWeightsBudget` prices the resident
+    // arm at model bill + one request at the narrowest chunk, preferring resident-at-smaller-context over streamed;
+    // when pinned (`--ctx-size` / `ctx_size` / `pinned_context`), full-context pricing is kept so D89 is honored.
+    const resident_beside = trunk_bytes +| mtp_bytes +| vision_bytes +| shape.pool_bytes;
+    const w_resident: ?u64 = if (shape.all_bytes > 0) resident_beside +| shape.all_bytes else null;
+    const res_eval: ?TotalMemoryEval = if (w_resident) |wr|
+        evaluateWeightsBudget(pack, wr, vision, beside_drafter, mtp_on)
+    else
+        null;
+    if (res_eval) |re| {
+        if (re.breakdown.total_need_bytes <= total_budget_bytes) {
+            return .{ .fits = re };
+        }
+    }
+
+    // 2. Streamed slot ladder: W(s) = fixed + s * per_slot for s in [min_slots .. max_slots].
+    const workspace_bytes = try expert_plan.workspaceBytes(experts, per_expert, shape);
+    const selected_bytes = @as(u64, @min(top_k, experts)) *| per_expert;
+    const fixed = trunk_bytes +| mtp_bytes +| vision_bytes +| workspace_bytes +| selected_bytes +| expert_plan.BOUNCE_BYTES +| shape.pool_bytes +| shape.kept_bytes;
+    const per_slot = @as(u64, layers) *| per_expert;
+    const min_slots: u64 = @max(@as(u64, 2), std.math.divCeil(u64, shape.layer_floor_bytes, per_expert) catch unreachable);
+    var max_slots: u64 = experts;
+    var has_streamed_floor = min_slots <= max_slots;
+    if (w_resident) |wr| {
+        if (fixed >= wr) {
+            has_streamed_floor = false;
+        } else {
+            const under_res = (wr - 1 - fixed) / per_slot;
+            max_slots = @min(max_slots, under_res);
+            has_streamed_floor = min_slots <= max_slots;
+        }
+    }
+
+    const floor_eval: ?TotalMemoryEval = if (has_streamed_floor)
+        evaluateWeightsBudget(pack, fixed +| min_slots *| per_slot, vision, beside_drafter, mtp_on)
+    else
+        null;
+
+    if (floor_eval) |fe| {
+        if (fe.breakdown.total_need_bytes <= total_budget_bytes) {
+            var lo: u64 = min_slots;
+            var hi: u64 = max_slots;
+            var best = fe;
+            if (hi > lo) {
+                if (evaluateWeightsBudget(pack, fixed +| hi *| per_slot, vision, beside_drafter, mtp_on)) |top_eval| {
+                    if (top_eval.breakdown.total_need_bytes <= total_budget_bytes) {
+                        return .{ .fits = top_eval };
+                    }
+                }
+                while (hi - lo > 1) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (evaluateWeightsBudget(pack, fixed +| mid *| per_slot, vision, beside_drafter, mtp_on)) |mid_eval| {
+                        if (mid_eval.breakdown.total_need_bytes <= total_budget_bytes) {
+                            lo = mid;
+                            best = mid_eval;
+                            continue;
+                        }
+                    }
+                    hi = mid;
+                }
+            }
+            return .{ .fits = best };
+        }
+    }
+
+    // 3. Even the minimum viable plan exceeds B: pick the smallest total need between streamed floor and resident cap.
+    const min_eval: TotalMemoryEval = blk: {
+        if (floor_eval) |fe| {
+            if (res_eval) |re| {
+                break :blk if (re.breakdown.total_need_bytes < fe.breakdown.total_need_bytes) re else fe;
+            }
+            break :blk fe;
+        }
+        break :blk res_eval orelse return error.SsdBudgetBelowResident;
+    };
+    const min_tenths = bytesToMemoryBudgetTenthsCeil(min_eval.breakdown.total_need_bytes);
+    const below_vision = if (vision and pack.split.vision > 0) blk: {
+        const text_only = solveMemoryBudgetForPack(pack, total_budget_bytes, false, beside_drafter, mtp_on) catch break :blk false;
+        break :blk text_only == .fits;
+    } else false;
+    return .{ .too_small = .{
+        .below_vision = below_vision,
+        .floor = min_eval.breakdown,
+        .min_tenths = min_tenths,
+    } };
+}
+
+pub const StreamedGateSolve = union(enum) {
+    gate_bytes: u64,
+    too_small: @FieldType(TotalMemorySolve, "too_small"),
+};
+
+/// PURE: Stage-1 registry eviction estimate for a streamed cold load (`pack` already includes `assistant_bytes`).
+/// Under `.total_memory` returns `solveMemoryBudgetForPack`'s `ev.breakdown.total_need_bytes` directly (keeping
+/// `ev.config` and `cooler_bytes = bills.ledgerBesideLoadBytes(&ev.config)`). Under `.weights_only` / RAM-default
+/// applies `plan` onto a planned `ModelConfig` copy and returns `loadRequirementBytes` + `bills.ledgerBesideLoadBytes`.
+pub fn resolveStreamedColdLoadGate(
+    pack: *const StreamingPack,
+    mode: BudgetMode,
+    budget_bytes: u64,
+    load_vision: bool,
+    mtp_on: bool,
+    log_errors: bool,
+) !StreamedGateSolve {
+    if (mode == .total_memory) {
+        return switch (try solveMemoryBudgetForPack(pack, budget_bytes, load_vision, 0, mtp_on)) {
+            .too_small => |ts| .{ .too_small = ts },
+            .fits => |ev| .{ .gate_bytes = ev.breakdown.total_need_bytes },
+        };
+    }
+    const plan = planFromPack(pack, budget_bytes, load_vision) catch |err| {
+        if (log_errors and err == error.SsdBudgetBelowVision) log.err("[vision] --ssd-budget-gb {d} cannot hold the vision tower ({d:.2} GB) beside two expert slots per layer; raise the budget or pass --no-vision\n", .{
+            budget_bytes >> 30,
+            @as(f64, @floatFromInt(pack.split.vision)) / 1e9,
+        });
+        return err;
+    };
+    var planned = pack.streamed;
+    applyStreamingPlan(&planned, plan, budget_bytes);
+    const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
+    return .{ .gate_bytes = bills_mlx.loadRequirementBytes(&planned, resident, mtp_on, 0) +| bills_mlx.ledgerBesideLoadBytes(&planned) };
+}
+
+/// PURE: returns true if a solved total-RAM plan passes all three live checks on `readings`, with room for what a load
+/// on the ledger commits beside its weights (`cooler_bytes`).
+fn totalMemoryPlanFitsReadings(eval: TotalMemoryEval, beside_drafter: u64, mtp_on: bool, readings: bills_machine.FitReadings) bool {
+    if (expertCacheRefusal(&eval.config, eval.resident, readings) != null) return false;
+    const weights = eval.resident +| beside_drafter;
+    const avail = readings.preflightAvailable().bytes;
+    if (bills_machine.memInsufficientForLoad(weights, avail, bills_mlx.loadRequirementBytes(&eval.config, weights, mtp_on, 0))) return false;
+    // What a load on the ledger commits beside its weights stands under the same reading as its dearest check.
+    const dearest = @max(eval.breakdown.budget_need_bytes, @max(eval.breakdown.fit_need_bytes, eval.breakdown.preflight_need_bytes));
+    if (eval.breakdown.cooler_bytes > 0) if (avail) |a| if (dearest +| eval.breakdown.cooler_bytes > a) return false;
+    return true;
+}
+
+/// PURE: largest `--memory-budget-gb` (in tenths of GiB) strictly below `upper_tenths` whose solved plan passes all
+/// three checks on `readings`; 0 when none does. Pass `bills_refusal.memory_budget_max_tenths + 1` to include `512.0`.
+pub fn memoryBudgetThatFits(
+    upper_tenths: u32,
+    pack: *const StreamingPack,
+    vision: bool,
+    beside_drafter: u64,
+    mtp_on: bool,
+    readings: bills_machine.FitReadings,
+) u32 {
+    if (upper_tenths <= 1) return 0;
+    const cap_tenths: u32 = @min(upper_tenths - 1, bills_refusal.memory_budget_max_tenths);
+    const probe = solveMemoryBudgetForPack(pack, 1, vision, beside_drafter, mtp_on) catch return 0;
+    const min_tenths: u32 = switch (probe) {
+        .fits => 1,
+        .too_small => |ts| ts.min_tenths,
+    };
+    if (min_tenths == 0 or min_tenths > cap_tenths) return 0;
+    const floor_solve = solveMemoryBudgetForPack(pack, memoryBudgetTenthsToBytes(min_tenths), vision, beside_drafter, mtp_on) catch return 0;
+    switch (floor_solve) {
+        .too_small => return 0,
+        .fits => |fe| if (!totalMemoryPlanFitsReadings(fe, beside_drafter, mtp_on, readings)) return 0,
+    }
+    if (cap_tenths > min_tenths) {
+        const top_solve = solveMemoryBudgetForPack(pack, memoryBudgetTenthsToBytes(cap_tenths), vision, beside_drafter, mtp_on) catch return min_tenths;
+        if (top_solve == .fits and totalMemoryPlanFitsReadings(top_solve.fits, beside_drafter, mtp_on, readings)) return cap_tenths;
+    }
+    var lo: u32 = min_tenths;
+    var hi: u32 = cap_tenths;
+    while (hi - lo > 1) {
+        const mid = lo + (hi - lo) / 2;
+        const solved = solveMemoryBudgetForPack(pack, memoryBudgetTenthsToBytes(mid), vision, beside_drafter, mtp_on) catch {
+            hi = mid;
+            continue;
+        };
+        if (solved == .fits and totalMemoryPlanFitsReadings(solved.fits, beside_drafter, mtp_on, readings)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/// Transparent boot line for `--memory-budget-gb` showing total budget -> weights/cache + serving/KV/arena breakdown.
+pub fn memoryBudgetBreakdownLine(buf: []u8, asked_tenths: u32, plan: StreamingPlan, b: TotalMemoryBreakdown) []const u8 {
+    const led = plan.resolved.ledger orelse return "[expert-stream] memory budget";
+    var tbuf: [16]u8 = undefined;
+    var kept_buf: [48]u8 = undefined;
+    return std.fmt.bufPrint(buf, "[expert-stream] memory budget {s} GiB -> weights/cache {d:.2} GB (trunk {d:.2} GB, mtp {d:.2} GB, vision {d:.2} GB, workspace {d:.2} GB, selected {d:.2} GB, bounce {d:.2} GB, mlx pool {d:.2} GB{s}, expert cache {d:.2} GB = {d} slots/layer{s}) + serving/KV/arena {d:.2} GB = {d:.2} GB total", .{
+        bills_refusal.formatTenthsGb(&tbuf, asked_tenths),
+        @as(f64, @floatFromInt(b.weights_budget_bytes)) / 1e9,
+        @as(f64, @floatFromInt(led.trunk_bytes)) / 1e9,
+        @as(f64, @floatFromInt(led.mtp_bytes)) / 1e9,
+        @as(f64, @floatFromInt(led.vision_bytes)) / 1e9,
+        @as(f64, @floatFromInt(led.workspace_bytes)) / 1e9,
+        @as(f64, @floatFromInt(led.selected_bytes)) / 1e9,
+        @as(f64, @floatFromInt(led.bounce_bytes)) / 1e9,
+        @as(f64, @floatFromInt(led.pool_bytes)) / 1e9,
+        if (led.kept_bytes > 0) std.fmt.bufPrint(&kept_buf, ", kept scales {d:.2} GB", .{@as(f64, @floatFromInt(led.kept_bytes)) / 1e9}) catch "" else "",
+        @as(f64, @floatFromInt(led.cache_bytes)) / 1e9,
+        plan.cache.slots_per_layer,
+        if (led.resident) ", every routed expert resident" else "",
+        @as(f64, @floatFromInt(b.serving_bytes)) / 1e9,
+        @as(f64, @floatFromInt(b.total_need_bytes)) / 1e9,
+    }) catch "[expert-stream] memory budget";
+}
+
+/// Boot notice emitted when resident mode inside `--memory-budget-gb` trades down unpinned auto context
+/// below the model's default context rather than demoting to expert streaming. Null when streamed, pinned,
+/// or when the budget holds the full default context.
+pub fn residentContextTradeDownLine(buf: []u8, asked_tenths: u32, budget_bytes: u64, ev: TotalMemoryEval) ?[]const u8 {
+    if (!ev.breakdown.resident or bills_ledger.expertStreamingPinnedContext(&ev.config) > 0) return null;
+    var tbuf: [16]u8 = undefined;
+    const budget_s = bills_refusal.formatTenthsGb(&tbuf, asked_tenths);
+    const default_ctx = bills_ledger.ledgerAutoWindow(&ev.config);
+    if (bills_ledger.ledgerArch(&ev.config)) {
+        const min_chunk = bills_ledger.chunkBoundsOf(&ev.config).min;
+        const terms = bills_ledger.ledgerTermsAt(&ev.config, bills_policy.defaultKvBits(&ev.config), min_chunk) orelse return null;
+        const room = budget_bytes -| ev.breakdown.weights_budget_bytes -| ev.breakdown.cooler_bytes;
+        const est = ledger_mod.contextFor(room, terms, default_ctx);
+        if (est >= default_ctx) return null;
+        return std.fmt.bufPrint(buf, "[expert-stream] keeping all routed experts resident inside --memory-budget-gb {s} GiB (trades down context from {d} default to ~{d} tokens; exact context fixed at seal)", .{ budget_s, default_ctx, est }) catch null;
+    }
+    const conc: u64 = @max(1, ev.config.max_concurrent);
+    const full_seq = @min(ev.config.contextCap(), @as(u64, 65_536));
+    const kv_bits = bills_policy.defaultKvBits(&ev.config);
+    const full_kv = conc *| (bills_policy.sessionBytesPerToken(&ev.config, kv_bits) *| full_seq +| bills_policy.slotRingBytes(&ev.config, kv_bits));
+    if (ev.breakdown.weights_budget_bytes +| full_kv +| ev.config.expert_vision_encode_bytes <= budget_bytes) return null;
+    return std.fmt.bufPrint(buf, "[expert-stream] keeping all routed experts resident inside --memory-budget-gb {s} GiB with reduced context headroom (vs {d} default)", .{ budget_s, default_ctx }) catch null;
+}
+
+/// Refusal text when `--memory-budget-gb` fits text-only but cannot hold the vision tower + encode reserve.
+pub fn memoryBudgetVisionRefusal(buf: []u8, asked_tenths: u32, tower_bytes: u64, min_tenths: u32, source: bills_refusal.BudgetSource) []const u8 {
+    var asked_buf: [16]u8 = undefined;
+    var min_buf: [16]u8 = undefined;
+    const asked_s = bills_refusal.formatTenthsGb(&asked_buf, asked_tenths);
+    const min_s = bills_refusal.formatTenthsGbDecimal(&min_buf, min_tenths);
+    const tower_gb = @as(f64, @floatFromInt(tower_bytes)) / 1e9;
+    return (switch (source) {
+        .flag => std.fmt.bufPrint(buf, "[vision] --memory-budget-gb {s} cannot hold the vision tower ({d:.2} GB) beside two expert slots per layer and serving; raise to --memory-budget-gb {s} or pass --no-vision", .{ asked_s, tower_gb, min_s }),
+        .setting, .ram_default => std.fmt.bufPrint(buf, "[vision] Memory budget (GiB) ({s}) cannot hold the vision tower ({d:.2} GB) beside two expert slots per layer and serving; raise memory_budget_gb (--memory-budget-gb) to {s} or pass --no-vision", .{ asked_s, tower_gb, min_s }),
+    }) catch "[vision] --memory-budget-gb cannot hold the vision tower; raise the budget or pass --no-vision";
+}
+
+/// PURE: the expert cache with the pack's tower (`split.vision`) kept or left off, and what
+/// keeping it costs. Asked for on a budget that cannot hold it, it is refused by name.
+pub fn resolveStreamedVision(budget_bytes: u64, config: *const ModelConfig, split: model_weights.ResidentSplit, per_expert: u64, want: bool) !struct { resolved: ExpertCacheResolution, cost: VisionCost } {
+    var text = split;
+    text.vision = 0;
+    const without = try resolveExpertCache(budget_bytes, config, text, config.stream_mtp_head, per_expert);
+    if (split.vision == 0) return .{ .resolved = without, .cost = .{} };
+    const with: ?ExpertCacheResolution = resolveExpertCache(budget_bytes, config, split, config.stream_mtp_head, per_expert) catch |err| switch (err) {
+        error.SsdBudgetBelowResident => null,
+        else => return err,
+    };
+    if (want and with == null) return error.SsdBudgetBelowVision;
+    const cost = VisionCost{
+        .on = want,
+        .tower_bytes = split.vision,
+        .encode_bytes = arch_media.largestImageEncodeBytes(config),
+        .slots_without = if (without.ledger) |l| l.slots_per_layer else 0,
+        .slots_with = if (with) |w| (if (w.ledger) |l| l.slots_per_layer else null) else null,
+    };
+    return .{ .resolved = if (want) with.? else without, .cost = cost };
+}
+
+/// One `[vision]` line per load: its choice and source, and on a streamed load what the tower costs.
+pub fn visionLoadLine(buf: []u8, choice: model_settings.VisionChoice, streamed: bool, cost: VisionCost) []const u8 {
+    const tower = @as(f64, @floatFromInt(cost.tower_bytes)) / 1e9;
+    const encode = @as(f64, @floatFromInt(cost.encode_bytes)) / 1e9;
+    if (!streamed or (!choice.on and choice.source != .default))
+        return std.fmt.bufPrint(buf, "[vision] {s} ({s})", .{ if (choice.on) "on" else "off", choice.sourceName() }) catch "[vision]";
+    if (cost.tower_bytes == 0) return "[vision] off: this checkpoint ships no vision tower weights";
+    const lost = cost.slots_without -| (cost.slots_with orelse 0);
+    return (if (cost.on and cost.slots_without == 0)
+        std.fmt.bufPrint(buf, "[vision] on ({s}): tower {d:.2} GB resident beside the expert cache; an image encode up to {d:.2} GB is billed per request", .{ choice.sourceName(), tower, encode })
+    else if (cost.on)
+        std.fmt.bufPrint(buf, "[vision] on ({s}): tower {d:.2} GB in the ssd budget (-{d} slots/layer); an image encode up to {d:.2} GB is billed per request", .{ choice.sourceName(), tower, lost, encode })
+    else if (cost.slots_without == 0)
+        std.fmt.bufPrint(buf, "[vision] off under expert streaming; pass --vision to load the tower (+{d:.2} GB resident)", .{tower})
+    else if (cost.slots_with == null)
+        std.fmt.bufPrint(buf, "[vision] off under expert streaming; pass --vision to load the tower (+{d:.2} GB: more than this ssd budget holds)", .{tower})
+    else
+        std.fmt.bufPrint(buf, "[vision] off under expert streaming; pass --vision to load the tower (+{d:.2} GB, -{d} slots/layer)", .{ tower, lost })) catch "[vision]";
+}
+
+/// A streamed load's fit check once its plan is applied (`expertCacheFitForLoad`): its refusal, or null.
+pub const FitResolver = *const fn (*const model_mod.ModelConfig, u64) ?ExpertCacheRefusal;
+
+/// `Plan` gives the config a load at a budget applies and its resident bytes (`planAt`), and the `beside` and `mtp_on`
+/// its preflight bills: `model_load.BudgetPlanner`, or a test's stand-in for a pack's planner.
+pub fn LoadPlannerOf(comptime Plan: type) type {
+    return struct {
+        plan: Plan,
+        readings: bills_machine.FitReadings,
+
+        pub fn prepared(p: @This()) if (@hasDecl(Plan, "prepared")) LoadPlannerOf(@TypeOf(p.plan.prepared())) else @This() {
+            if (comptime @hasDecl(Plan, "prepared")) {
+                return .{ .plan = p.plan.prepared(), .readings = p.readings };
+            }
+            return p;
+        }
+
+        pub fn needAt(p: @This(), budget_bytes: u64) ?u64 {
+            const at = p.plan.planAt(budget_bytes) orelse return null;
+            const r = p.readings;
+            if (expertCacheRefusal(&at.config, at.resident, r) != null) return std.math.maxInt(u64);
+            const weights = at.resident +| p.plan.beside;
+            const avail = r.preflightAvailable().bytes;
+            if (bills_machine.memInsufficientForLoad(weights, avail, bills_mlx.loadRequirementBytes(&at.config, weights, p.plan.mtp_on, 0))) return std.math.maxInt(u64);
+            return 0;
+        }
+    };
+}
+
+pub const PreparedPlanFloor = struct {
+    config: *const ModelConfig,
+    geom: ?StreamingGeometry,
+    vision: bool,
+    assistant: u64,
+
+    pub fn heldAt(p: PreparedPlanFloor, budget_bytes: u64) ?u64 {
+        const g = p.geom orelse return null;
+        const plan = planFromGeometry(&g, p.config, budget_bytes, p.vision, p.assistant, false) catch return null;
+        const led = plan.resolved.ledger orelse return null;
+        return led.trunk_bytes +| led.mtp_bytes +| led.vision_bytes +| led.workspace_bytes +| led.selected_bytes +| led.bounce_bytes +| led.pool_bytes +| led.kept_bytes;
+    }
+};
+
+pub const PlannedBudget = struct { config: ModelConfig, resident: u64 };
+
+/// Zero-syscall O(1) budget planner holding precomputed `StreamingGeometry` by value.
+pub const PreparedBudgetPlanner = struct {
+    config: *const ModelConfig,
+    geom: ?StreamingGeometry,
+    vision: bool,
+    assistant: u64,
+    beside: u64,
+    mtp_on: bool,
+
+    pub fn planAt(p: PreparedBudgetPlanner, budget_bytes: u64) ?PlannedBudget {
+        const g = p.geom orelse return null;
+        const plan = planFromGeometry(&g, p.config, budget_bytes, p.vision, p.assistant, false) catch return null;
+        var planned = p.config.*;
+        applyStreamingPlan(&planned, plan, budget_bytes);
+        return .{ .config = planned, .resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision };
+    }
+
+    pub fn needAt(p: PreparedBudgetPlanner, budget_bytes: u64) ?u64 {
+        const at = p.planAt(budget_bytes) orelse return null;
+        return bills_mlx.loadRequirementBytes(&at.config, at.resident +| p.beside, p.mtp_on, 0);
+    }
+};
+
+/// Marks the config streamed: the fields every streamed forward and bill reads.
+pub fn applyStreamingPlan(config: *ModelConfig, plan: StreamingPlan, budget_bytes: u64) void {
+    config.expert_layout = plan.layout;
+    config.expert_streaming = true;
+    config.expert_resident = plan.cache.resident;
+    config.expert_cache_slots = plan.cache.slots_per_layer;
+    arch_config.adoptPlan(config);
+    settings_resolve.resolveConcurrency(config);
+    config.expert_cache_bytes = plan.cache.cache_bytes;
+    config.expert_ssd_budget_bytes = if (plan.resolved.ledger != null) budget_bytes else 0;
+    config.expert_workspace_bytes = plan.cache.workspace_bytes;
+    config.expert_bounce_bytes = plan.cache.bounce_bytes;
+    config.expert_fill_peak_bytes = bills_policy.billedFillPeakBytes(config, plan.cache.prefill_peak_bytes);
+    config.expert_borrow_bytes = arch_serve.plannedBorrowBytes(config, plan.layout == .exl3_k4, plan.cache.cache_bytes);
+    config.expert_vision_tower_bytes = plan.split.vision;
+    config.expert_vision_encode_bytes = if (plan.vision.on) plan.vision.encode_bytes else 0;
+    config.keeps_tower = plan.vision.on and config.has_vision;
+}
+
+pub const ExpertCacheResolution = struct {
+    cache_bytes: u64,
+    ledger: ?expert_plan.BudgetLedger,
+};
+
+/// PURE: the expert-cache byte budget for this load. `--ssd-budget-gb` is the weights budget (KV and prefill beside it) and the cache is what is left of it
+/// after the resident trunk, the MTP head (only when it stays resident), the vision tower the
+/// split carries, the whole-layer prefill union, the selected-expert slab and the fill bounce buffers.
+pub fn resolveExpertCache(
+    budget_bytes: u64,
+    config: *const model_mod.ModelConfig,
+    split: model_weights.ResidentSplit,
+    mtp_resident: bool,
+    per_expert: u64,
+) !ExpertCacheResolution {
+    if (budget_bytes == 0) return .{ .cache_bytes = 0, .ledger = null };
+    const layers = std.math.cast(u16, config.expertLayerCount()) orelse return error.InvalidExpertGeometry;
+    const experts = std.math.cast(u16, config.keptExperts()) orelse return error.InvalidExpertGeometry;
+    const top_k = std.math.cast(u16, config.num_experts_per_tok) orelse return error.InvalidExpertGeometry;
+    const geom = try config.checkedExpertGeometry();
+    const ledger = try expert_plan.budgetLedger(
+        budget_bytes,
+        split.trunk,
+        if (mtp_resident) split.mtp else 0,
+        split.vision,
+        layers,
+        experts,
+        top_k,
+        per_expert,
+        expert_plan.BOUNCE_BYTES,
+        expert_plan.servedShape(geom, config.expert_shape),
+    );
+    return .{ .cache_bytes = ledger.cache_bytes, .ledger = ledger };
+}
