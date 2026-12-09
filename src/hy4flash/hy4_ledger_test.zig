@@ -1038,7 +1038,9 @@ test "hy4 bill: before its load a request on the ledger is priced by one functio
     var config = try @import("../model_parse.zig").parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     @import("../cooler_side.zig").forTest(&config, true);
-    const widest = @import("../arch/config.zig").staticChunkMax(&config);
+    // PR #766 made 16k chunks opt-in (`staticChunkMax` = 16384, default unflagged ceiling `chunk_rung_top` = 8192).
+    const arch_max = @import("../arch/config.zig").staticChunkMax(&config);
+    const widest = @min(arch_max, @import("../settings_resolve.zig").chunk_rung_top);
     const terms = bills_ledger.ledgerTermsAt(&config, bills_policy.defaultKvBits(&config), widest).?;
     const planned = terms.at(bills_ledger.expertStreamingPlannedSeq(&config));
     try testing.expectEqual(terms.at(config.defaultContext()), bills.defaultRequestBill(&config));
@@ -1046,6 +1048,14 @@ test "hy4 bill: before its load a request on the ledger is priced by one functio
     try testing.expectEqual(planned, bills_mlx.expertStreamingServingBytes(&config));
     // The warm runs its longest request at the chunk the load fixes, which the widest bounds.
     try testing.expectEqual(terms.at(bills_policy.warmLongestPrompt(&config, widest) + bills_policy.WARM_REPLY_TOKENS), bills_mlx.warmNeedBytes(&config));
+    // Opting into `prefill_chunk_max = staticChunkMax` widens all four pre-load prices to `arch_max`.
+    config.overrides.prefill_chunk_max = arch_max;
+    const opt_terms = bills_ledger.ledgerTermsAt(&config, bills_policy.defaultKvBits(&config), arch_max).?;
+    const opt_planned = opt_terms.at(bills_ledger.expertStreamingPlannedSeq(&config));
+    try testing.expectEqual(opt_terms.at(config.defaultContext()), bills.defaultRequestBill(&config));
+    try testing.expectEqual(opt_planned, bills_mlx.expertStreamingPlannedKvBytes(&config));
+    try testing.expectEqual(opt_planned, bills_mlx.expertStreamingServingBytes(&config));
+    try testing.expectEqual(opt_terms.at(bills_policy.warmLongestPrompt(&config, arch_max) + bills_policy.WARM_REPLY_TOKENS), bills_mlx.warmNeedBytes(&config));
 }
 
 test "hy4 bill: prefillChunkCost honors chunkTransientFloor on release config when keeps_tower is set" {

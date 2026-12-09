@@ -373,13 +373,17 @@ const SharedServer = struct {
         stop_event.reset();
         serve_err = null;
         serve_thread = try std.Thread.spawn(.{}, serveMain, .{});
-        ready_event.waitUncancelable(shared_io);
-        if (serve_err) |e| {
+        errdefer {
+            active = false;
+            active_name = "";
+            test_rest.held = .{};
             stop_event.set(shared_io);
             serve_thread.join();
             server_state.shutdown_requested.store(false, .release);
-            return e;
+            instr.process = .{};
         }
+        ready_event.waitUncancelable(shared_io);
+        if (serve_err) |e| return e;
         active = true;
         active_name = x.name;
         active_long_replies = long_replies;
@@ -390,10 +394,7 @@ const SharedServer = struct {
         server_gpa = shared_alloc;
         scenario_limit_ms = load_limit_ms;
         failed = null;
-        ready() catch |e| {
-            stop();
-            return e;
-        };
+        try ready();
         drainQuiet();
         test_rest.held = .{
             .holds = mlx.engine.holdCount(),
@@ -1231,8 +1232,8 @@ const CancelRow = struct {
 const cancel_rows = [_]CancelRow{
     .{ .surface = .chat, .stream = true, .path = "/v1/chat/completions", .body = "{\"model\":\"tiny\",\"max_tokens\":2000,\"temperature\":0,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"write a long story about rivers\"}]}" },
     .{ .surface = .chat, .stream = false, .path = "/v1/chat/completions", .body = "{\"model\":\"tiny\",\"max_tokens\":2000,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"write a long story about rivers\"}]}" },
-    .{ .surface = .completions, .stream = true, .path = "/v1/completions", .body = "{\"model\":\"tiny\",\"prompt\":\"a long tale of the sea\",\"max_tokens\":64,\"temperature\":0,\"ignore_eos\":true,\"stream\":true,\"stream_options\":{\"include_usage\":true}}" },
-    .{ .surface = .completions, .stream = false, .path = "/v1/completions", .body = "{\"model\":\"tiny\",\"prompt\":\"a long tale of the sea\",\"max_tokens\":64,\"temperature\":0,\"ignore_eos\":true}" },
+    .{ .surface = .completions, .stream = true, .path = "/v1/completions", .body = "{\"model\":\"tiny\",\"prompt\":\"a long tale of the sea\",\"max_tokens\":1000,\"temperature\":0,\"ignore_eos\":true,\"stream\":true,\"stream_options\":{\"include_usage\":true}}" },
+    .{ .surface = .completions, .stream = false, .path = "/v1/completions", .body = "{\"model\":\"tiny\",\"prompt\":\"a long tale of the sea\",\"max_tokens\":1000,\"temperature\":0,\"ignore_eos\":true}" },
     .{ .surface = .messages, .stream = true, .path = "/v1/messages", .body = "{\"model\":\"tiny\",\"max_tokens\":2000,\"temperature\":0,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"write a long story about rivers\"}]}" },
     .{ .surface = .messages, .stream = false, .path = "/v1/messages", .body = "{\"model\":\"tiny\",\"max_tokens\":2000,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"write a long story about rivers\"}]}" },
     .{ .surface = .responses, .stream = true, .path = "/v1/responses", .body = "{\"model\":\"tiny\",\"max_output_tokens\":2000,\"temperature\":0,\"stream\":true,\"input\":\"write a long story about rivers\"}" },
@@ -1281,18 +1282,38 @@ const InFlight = struct {
         f.asked = .{ .path = f.row.path, .body = f.row.body };
         f.thread = try std.Thread.spawn(.{}, Background.run, .{&f.asked});
     }
+    /// Tears down an in-flight request on an error path before `finish()`: shuts down and closes any stream/WS socket
+    /// and joins any non-stream thread so neither a stack reference nor an active server connection can leak.
+    fn abort(f: *InFlight) void {
+        if (f.fd >= 0) {
+            _ = std.c.shutdown(f.fd, std.posix.SHUT.RDWR);
+            _ = std.c.close(f.fd);
+            f.fd = -1;
+        }
+        if (f.thread) |t| {
+            t.join();
+            f.thread = null;
+            gpa.free(f.asked.out);
+            f.asked.out = &.{};
+        }
+    }
     /// Everything the request answered, to its terminal; the caller frees.
     fn finish(f: *InFlight) ![]u8 {
         if (f.thread) |t| {
             t.join();
-            return f.asked.out;
+            f.thread = null;
+            const out = f.asked.out;
+            f.asked.out = &.{};
+            return out;
         }
-        defer _ = std.c.close(f.fd);
-        if (f.row.surface != .ws) return readUntil(f.fd, null);
+        const fd = f.fd;
+        f.fd = -1;
+        defer _ = std.c.close(fd);
+        if (f.row.surface != .ws) return readUntil(fd, null);
         var all: std.ArrayList(u8) = .empty;
         errdefer all.deinit(gpa);
         while (true) {
-            const frame = try wsReadFrameOf(f.fd);
+            const frame = try wsReadFrameOf(fd);
             defer gpa.free(frame.payload);
             if (frame.opcode == 0x8) break;
             try all.appendSlice(gpa, frame.payload);
@@ -1547,11 +1568,11 @@ const running_body = blk: {
     for (0..24) |_| s = s ++ chunk16;
     break :blk s ++ "11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26],\"max_tokens\":1300,\"temperature\":0,\"ignore_eos\":true,\"enable_mtp\":false}";
 };
-/// Static-ledger arches price exact state bytes without needing a 19.5 MB wired-memory noise margin, so 48 tokens
-/// suffices to stay decoding until `PrefillHold` catches the blocker and then drain cleanly.
+/// Static-ledger arches price exact state bytes without needing a 19.5 MB wired-memory noise margin; 512 tokens
+/// stays decoding comfortably on fast M5 Ultra hardware until `PrefillHold` catches the blocker, then drains quickly.
 const running_body_ledger = blk: {
     const chunk16 = "11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,";
-    break :blk "{\"model\":\"tiny\",\"prompt\":[" ++ chunk16 ++ chunk16 ++ chunk16 ++ "11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26],\"max_tokens\":48,\"temperature\":0,\"ignore_eos\":true,\"enable_mtp\":false}";
+    break :blk "{\"model\":\"tiny\",\"prompt\":[" ++ chunk16 ++ chunk16 ++ chunk16 ++ "11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26],\"max_tokens\":512,\"temperature\":0,\"ignore_eos\":true,\"enable_mtp\":false}";
 };
 const waiting_ids = [_]u32{ 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116 };
 const waiting_body = "{\"model\":\"tiny\",\"prompt\":[101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116],\"max_tokens\":8,\"temperature\":0,\"ignore_eos\":true,\"enable_mtp\":false}";
@@ -3109,10 +3130,8 @@ test "server: a request cancelled before its first token or mid-reply ends on ev
                     t.join();
                     gpa.free(blocked.out);
                 };
+                errdefer f.abort();
                 defer PrefillHold.release();
-                errdefer if (f.fd >= 0) {
-                    _ = std.c.shutdown(f.fd, std.posix.SHUT.RDWR);
-                };
                 if (queued) {
                     PrefillHold.arm();
                     blocker = try std.Thread.spawn(.{}, Background.run, .{&blocked});
@@ -3344,10 +3363,10 @@ test "server: a non-stream reply on every surface frees every allocation of its 
 
 test "server: /v1/messages reads a system message inside messages into the prompt" {
     try eachArch(2, .{ .shared = true }, struct {
-        const with_sys = "{\"model\":\"x\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":\"note\"},{\"role\":\"user\",\"content\":\"say ok\"}]}";
-        const without_sys = "{\"model\":\"x\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"say ok\"}]}";
-        const bad_role = "{\"model\":\"x\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"developer\",\"content\":\"note\"},{\"role\":\"user\",\"content\":\"say ok\"}]}";
-        const bad_content = "{\"model\":\"x\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":5},{\"role\":\"user\",\"content\":\"say ok\"}]}";
+        const with_sys = "{\"model\":\"tiny\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":\"note\"},{\"role\":\"user\",\"content\":\"say ok\"}]}";
+        const without_sys = "{\"model\":\"tiny\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"say ok\"}]}";
+        const bad_role = "{\"model\":\"tiny\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"developer\",\"content\":\"note\"},{\"role\":\"user\",\"content\":\"say ok\"}]}";
+        const bad_content = "{\"model\":\"tiny\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":5},{\"role\":\"user\",\"content\":\"say ok\"}]}";
         fn countTokens(body: []const u8) !u64 {
             const resp = try request("POST", "/v1/messages/count_tokens", body);
             defer gpa.free(resp);
@@ -4040,10 +4059,8 @@ test "server: a shutdown mid-reply ends the stream of every surface in one termi
             // The long replies first; the completion, which ends within its context, joins them last.
             var flights: [5]InFlight = undefined;
             var n: usize = 0;
-            // A test that fails before it reads lets the server's writes end, so serve's drain still ends.
-            errdefer for (flights[0..n]) |f| if (f.fd >= 0) {
-                _ = std.c.shutdown(f.fd, std.posix.SHUT.RDWR);
-            };
+            // A test that fails before it reads lets the server's writes end and closes every client fd cleanly.
+            errdefer for (flights[0..n]) |*f| f.abort();
             for ([_]bool{ false, true }) |short| {
                 for (cancel_rows) |row| if (row.stream and (row.surface == .completions) == short) {
                     flights[n] = try InFlight.start(row);
