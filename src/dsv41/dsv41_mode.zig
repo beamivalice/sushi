@@ -281,7 +281,10 @@ fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, warm_rope: bool
     const shape = mlx.getShape(q.p.trellis);
     const max_batch_bytes: u64 = 32 << 20;
     const est: u64 = @as(u64, @intCast(rows)) * (@as(u64, @intCast(shape[1] * 16)) + q.outDim()) * 4 * (if (grouped) @as(u64, @intCast(shape[0])) * 2 else 1);
-    if (queued_bytes.* > 0 and queued_bytes.* + est > max_batch_bytes) {
+    const rmode = m.rowsOf(kind);
+    const want_rope = warm_rope and !grouped and m.cfg.rope_dim > 0 and rows <= exl3.project_rows.rowsMax(rmode);
+    const need: u64 = if (want_rope) est * 2 else est;
+    if (queued_bytes.* > 0 and queued_bytes.* + need > max_batch_bytes) {
         try mlx.check(mlx.mlx_eval(ev_vec.*));
         _ = mlx.mlx_vector_array_free(ev_vec.*);
         ev_vec.* = mlx.mlx_vector_array_new();
@@ -289,7 +292,7 @@ fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, warm_rope: bool
         sc.* = @import("dsv41_scope.zig").Scope.plain(m.gpa, m.s);
         queued_bytes.* = 0;
     }
-    sc.rows = m.rowsOf(kind);
+    sc.rows = rmode;
     const input = if (grouped)
         try sc.zeros(&.{ shape[0], rows, shape[1] * 16 }, in_dt)
     else
@@ -297,7 +300,7 @@ fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, warm_rope: bool
     const output = if (grouped) try q.applyGrouped(sc, input) else try q.apply(sc, input);
     try mlx.check(mlx.mlx_vector_array_append_value(ev_vec.*, output));
     queued_bytes.* += est;
-    if (warm_rope and !grouped and m.cfg.rope_dim > 0 and rows <= exl3.project_rows.ROWS_NAX_BF16_MAX) {
+    if (want_rope) {
         const freqs = try sc.zeros(&.{@intCast(m.cfg.rope_dim / 2)}, .float32);
         const pos = try sc.zeros(&.{rows}, .int32);
         if (try exl3.linear.linearRope(sc.s, input, q.p, q.dec, .{ .rows = sc.rows }, .{ .freqs = freqs, .pos = pos, .hd = @intCast(m.cfg.head_dim), .rd = @intCast(m.cfg.rope_dim) })) |rq| {

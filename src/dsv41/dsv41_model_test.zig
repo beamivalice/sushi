@@ -3459,6 +3459,148 @@ test "dsv41 fused normedRing and linearRope match ropeKvRing bit-for-bit at r=1 
     try testing.expectError(error.BadExl3Shape, exl3.linear.linearRope(s, qr1, bad_tr, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = tp4_freqs, .pos = pos1, .hd = kv_dim, .rd = @intCast(rd) }));
 }
 
+test "dsv41 column-sliced linearRope matches linearWith+ropeTail bit-for-bit on Cooler (folded and split-K)" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const alloc = testing.allocator;
+    const dec = exl3.kernels.SPEC1_W15;
+    try dec.requireTable();
+    defer exl3.kernels.setDecodeParams(.mul1);
+    defer {
+        exl3.project_rows.nax_force = null;
+        exl3.project_rows.nax_geom_force = null;
+    }
+
+    var sc = Scope.plain(alloc, s);
+    defer sc.deinit();
+
+    const tp4_in: c_int = 1280;
+    const tp4_out: c_int = 8192;
+    const tp4_full_out: c_int = tp4_out * 4;
+    const kv_dim: c_int = 512;
+    const rd: usize = 64;
+    const tp4_it: c_int = @divExact(tp4_in, 16);
+    const tp4_ot_full: c_int = @divExact(tp4_full_out, 16);
+    const tp4_ot: c_int = @divExact(tp4_out, 16);
+    const tp4_heads: c_int = @divExact(tp4_out, kv_dim);
+
+    const mk = struct {
+        fn u16s(a: std.mem.Allocator, shape: []const c_int, seed: u64) !A {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try a.alloc(u16, n);
+            defer a.free(buf);
+            var prng = std.Random.DefaultPrng.init(seed);
+            prng.random().bytes(std.mem.sliceAsBytes(buf));
+            return mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .uint16);
+        }
+        fn signs(a: std.mem.Allocator, shape: []const c_int, seed: u64) !A {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try a.alloc(u16, n);
+            defer a.free(buf);
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rnd = prng.random();
+            for (buf) |*v| v.* = if (rnd.boolean()) 0x3C00 else 0xBC00;
+            return mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float16);
+        }
+        fn gauss(scope: *Scope, shape: []const c_int, seed: u64, dt: mlx.mlx_dtype) !A {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try scope.a.alloc(f32, n);
+            defer scope.a.free(buf);
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rnd = prng.random();
+            for (buf) |*v| v.* = @floatCast(rnd.floatNorm(f64) * 0.5);
+            const f = try scope.floats(buf, shape);
+            return if (dt == .float32) f else scope.astype(f, dt);
+        }
+    };
+
+    const tp4_tr = try sc.keep(try mk.u16s(alloc, &.{ 1, tp4_it, tp4_ot_full, 80 }, 0xB100));
+    const tp4_suh = try sc.keep(try mk.signs(alloc, &.{ 1, tp4_in }, 0xB200));
+    const tp4_svh_full = try sc.keep(try mk.signs(alloc, &.{ 1, tp4_full_out }, 0xB300));
+    const tp4_freqs = try mk.gauss(&sc, &.{@as(c_int, @intCast(rd / 2))}, 0xB400, .float32);
+
+    const rows_mode: exl3.project_rows.Mode = .{ .exact = true, .wide = true };
+    const Arm = struct {
+        nax_only: bool,
+        nax_force: ?bool,
+        geom_force: ?exl3.policy.NaxSplit,
+        expect_nax: bool,
+        expect_fold: bool,
+        rows_list: []const c_int,
+    };
+    const arms = [_]Arm{
+        .{ .nax_only = true, .nax_force = null, .geom_force = .{ .kph = 4, .nsplit = 1 }, .expect_nax = true, .expect_fold = true, .rows_list = &.{ 1, 6, 9 } },
+        .{ .nax_only = true, .nax_force = null, .geom_force = .{ .kph = 1, .nsplit = 5 }, .expect_nax = true, .expect_fold = false, .rows_list = &.{ 1, 6, 9 } },
+        .{ .nax_only = false, .nax_force = false, .geom_force = null, .expect_nax = false, .expect_fold = false, .rows_list = &.{ 1, 6 } },
+    };
+
+    for (arms, 0..) |arm, arm_idx| {
+        if (arm.nax_only and !mlx.engine.matrixUnits()) continue;
+        exl3.project_rows.nax_force = arm.nax_force;
+        exl3.project_rows.nax_geom_force = arm.geom_force;
+        for (arm.rows_list) |L| {
+            const g = exl3.project_rows.columnRowsGeometry(tp4_in, tp4_out, L, 80, rows_mode);
+            try testing.expectEqual(arm.expect_nax, g.nax);
+            try testing.expectEqual(arm.expect_fold, exl3.policy.rowsFolds(g));
+
+            var pos_vals: [9]i32 = undefined;
+            for (0..@intCast(L)) |i| pos_vals[i] = @intCast(200 + i);
+            const pos = try sc.ints(pos_vals[0..@intCast(L)], &.{L});
+            const qr_in = try mk.gauss(&sc, &.{ L, tp4_in }, 0xB500 + @as(u64, @intCast(arm_idx * 32)) + @as(u64, @intCast(L)), .bfloat16);
+
+            for ([_]c_int{ 0, tp4_ot }) |ot_lo| {
+                const col_lo: usize = @intCast(ot_lo * 16);
+                const col_svh = try sc.slice(tp4_svh_full, 1, col_lo, col_lo + @as(usize, @intCast(tp4_out)));
+                const tp4_p: exl3.Proj = .{
+                    .trellis = tp4_tr,
+                    .suh = tp4_suh,
+                    .svh = col_svh,
+                    .columns = .{ .it = tp4_it, .ot = tp4_ot, .ot_lo = ot_lo },
+                };
+                const lends_before = mlx.engine.stats().lends;
+                const got_flat = (try exl3.linear.linearRope(s, qr_in, tp4_p, dec, .{ .rows = rows_mode }, .{ .freqs = tp4_freqs, .pos = pos, .hd = kv_dim, .rd = @intCast(rd) })) orelse return error.TestUnexpectedResult;
+                const got_kept = try sc.keep(got_flat);
+                try mlx.check(mlx.mlx_array_eval(got_kept));
+                try testing.expectEqual(lends_before, mlx.engine.stats().lends);
+
+                const got = try sc.reshape(got_kept, &.{ L, tp4_heads, kv_dim });
+                const ref_p = try sc.reshape(try sc.keep(try exl3.linear.linearWith(s, qr_in, tp4_p, dec, .{ .rows = rows_mode })), &.{ L, tp4_heads, kv_dim });
+                const ref = try kernels.ropeTail(&sc, ref_p, tp4_freqs, pos, rd, false, .none, null);
+                const views = [_]A{
+                    try sc.contiguous(try sc.view(ref, .uint8)),
+                    try sc.contiguous(try sc.view(got, .uint8)),
+                };
+                try evalBatch(&views);
+                try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(views[0]).?[0..mlx.mlx_array_size(views[0])], mlx.mlx_array_data_uint8(views[1]).?[0..mlx.mlx_array_size(views[1])]);
+            }
+        }
+    }
+
+    // L=17 exceeds ROWS_NAX_BF16_MAX (16); column-sliced linearRope must return null (falls back cleanly to linearWith + ropeTail).
+    exl3.project_rows.nax_force = null;
+    exl3.project_rows.nax_geom_force = null;
+    var pos17_vals: [17]i32 = undefined;
+    for (0..17) |i| pos17_vals[i] = @intCast(300 + i);
+    const pos17 = try sc.ints(&pos17_vals, &.{17});
+    const qr17 = try mk.gauss(&sc, &.{ 17, tp4_in }, 0xB900, .bfloat16);
+    const col0_svh = try sc.slice(tp4_svh_full, 1, 0, @intCast(tp4_out));
+    const tp4_p0: exl3.Proj = .{
+        .trellis = tp4_tr,
+        .suh = tp4_suh,
+        .svh = col0_svh,
+        .columns = .{ .it = tp4_it, .ot = tp4_ot, .ot_lo = 0 },
+    };
+    try testing.expect((try exl3.linear.linearRope(s, qr17, tp4_p0, dec, .{ .rows = rows_mode }, .{ .freqs = tp4_freqs, .pos = pos17, .hd = kv_dim, .rd = @intCast(rd) })) == null);
+}
+
 test "dsv41 fused normedRing in-place matches out-of-place bit-for-bit and CoWs shared rings on Cooler" {
     try mlx.requireGpu();
     const was = mlx.engine.enabled;

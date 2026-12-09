@@ -381,6 +381,11 @@ const rows_cnt_pair_ins = [_]InputSlot{
 fn foldColumnRowsSpec(comptime original: KernelSpec) KernelSpec {
     var s = original;
     s.params = original.params ++ &[_]custom.ParamSpec{ common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) };
+    s.fc_filter = if (original.fc_filter) |prev| struct {
+        fn check(args: []const custom.RuntimeTarg) bool {
+            return prev(args) and trunkDenseColumnsFit(args);
+        }
+    }.check else trunkDenseColumnsFit;
     s.source_fn = custom.codegenFn(struct {
         fn source(a: std.mem.Allocator, arg: usize) ![]const u8 {
             const body = try original.source_fn.?(a, arg);
