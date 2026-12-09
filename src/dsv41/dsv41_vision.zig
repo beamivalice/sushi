@@ -710,31 +710,84 @@ pub const Dsv41Vision = struct {
     /// pairs and a column angle in its second, `[n, 1, head_dim / 2]` f32 apiece.
     fn ropeTables(sc: *Scope, v: cfg_mod.Vision, grid_h: u32, grid_w: u32) !Rope {
         const half: usize = v.headDim() / 2;
-        const axis = half / 2;
-        const inv = try sc.a.alloc(f32, axis);
-        defer sc.a.free(inv);
-        for (0..axis) |i| {
-            const e = @as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(half));
-            inv[i] = @floatCast(1.0 / std.math.pow(f64, v.rope_theta, e));
-        }
         const n: usize = @as(usize, grid_h) * grid_w;
         const cos = try sc.a.alloc(f32, n * half);
         defer sc.a.free(cos);
         const sin = try sc.a.alloc(f32, n * half);
         defer sc.a.free(sin);
-        for (0..grid_h) |r| for (0..grid_w) |col| {
-            const row = r * grid_w + col;
-            for (0..axis) |i| {
-                const hr = @as(f32, @floatFromInt(r)) * inv[i];
-                const wc = @as(f32, @floatFromInt(col)) * inv[i];
-                cos[row * half + i] = @cos(hr);
-                sin[row * half + i] = @sin(hr);
-                cos[row * half + axis + i] = @cos(wc);
-                sin[row * half + axis + i] = @sin(wc);
-            }
-        };
+        try fillRopeTablesHost(sc.a, half, v.rope_theta, grid_h, grid_w, cos, sin);
         const shape = [_]c_int{ ci(n), 1, ci(half) };
         return .{ .cos = try sc.keep(try mlx.newData(cos.ptr, &shape, .float32)), .sin = try sc.keep(try mlx.newData(sin.ptr, &shape, .float32)) };
+    }
+
+    fn fillRopeTablesHost(
+        a: std.mem.Allocator,
+        half: usize,
+        rope_theta: f64,
+        grid_h: u32,
+        grid_w: u32,
+        cos: []f32,
+        sin: []f32,
+    ) !void {
+        const axis = half / 2;
+        if (grid_h == 0 or grid_w == 0 or axis == 0) return;
+        const inv = try a.alloc(f32, axis);
+        defer a.free(inv);
+        for (0..axis) |i| {
+            const e = @as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(half));
+            inv[i] = @floatCast(1.0 / std.math.pow(f64, rope_theta, e));
+        }
+        const row_cos = try a.alloc(f32, @as(usize, grid_h) * axis);
+        defer a.free(row_cos);
+        const row_sin = try a.alloc(f32, @as(usize, grid_h) * axis);
+        defer a.free(row_sin);
+        const col_cos = try a.alloc(f32, @as(usize, grid_w) * axis);
+        defer a.free(col_cos);
+        const col_sin = try a.alloc(f32, @as(usize, grid_w) * axis);
+        defer a.free(col_sin);
+
+        for (0..grid_h) |r| {
+            const rf: f32 = @floatFromInt(r);
+            for (0..axis) |i| {
+                const hr = rf * inv[i];
+                row_cos[r * axis + i] = @cos(hr);
+                row_sin[r * axis + i] = @sin(hr);
+            }
+        }
+        for (0..grid_w) |col| {
+            const cf: f32 = @floatFromInt(col);
+            for (0..axis) |i| {
+                const wc = cf * inv[i];
+                col_cos[col * axis + i] = @cos(wc);
+                col_sin[col * axis + i] = @sin(wc);
+            }
+        }
+
+        const V8 = @Vector(8, f32);
+        for (0..grid_h) |r| {
+            const rc = row_cos[r * axis ..][0..axis];
+            const rs = row_sin[r * axis ..][0..axis];
+            for (0..grid_w) |col| {
+                const row = r * grid_w + col;
+                const cc = col_cos[col * axis ..][0..axis];
+                const cs = col_sin[col * axis ..][0..axis];
+                const dc = cos[row * half ..][0..half];
+                const ds = sin[row * half ..][0..half];
+                var i: usize = 0;
+                while (i + 8 <= axis) : (i += 8) {
+                    dc[i..][0..8].* = @as(V8, rc[i..][0..8].*);
+                    ds[i..][0..8].* = @as(V8, rs[i..][0..8].*);
+                    dc[axis + i ..][0..8].* = @as(V8, cc[i..][0..8].*);
+                    ds[axis + i ..][0..8].* = @as(V8, cs[i..][0..8].*);
+                }
+                while (i < axis) : (i += 1) {
+                    dc[i] = rc[i];
+                    ds[i] = rs[i];
+                    dc[axis + i] = cc[i];
+                    ds[axis + i] = cs[i];
+                }
+            }
+        }
     }
 
     /// `x [n, heads, head_dim]` rotated in f32, back in its dtype.
@@ -1885,4 +1938,53 @@ test "dsv41 vision: llmCells and planGrid avoid u32 overflow and preprocess work
     try testing.expectEqual(@as(usize, 1 * 3 * 2 * 2 * 4), px.bytes.len);
     const first_f32: f32 = @bitCast(px.bytes[0..4].*);
     try testing.expectApproxEqAbs(normalizePixel(127), first_f32, 1e-6);
+}
+
+test "dsv41 vision: fillRopeTablesHost matches scalar bit-for-bit across empty, sub-vector, exact, and odd-tail axes" {
+    const scalar = struct {
+        fn run(a: std.mem.Allocator, half: usize, theta: f64, gh: u32, gw: u32, cos: []f32, sin: []f32) !void {
+            const axis = half / 2;
+            const inv = try a.alloc(f32, axis);
+            defer a.free(inv);
+            for (0..axis) |i| {
+                const e = @as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(half));
+                inv[i] = @floatCast(1.0 / std.math.pow(f64, theta, e));
+            }
+            for (0..gh) |r| for (0..gw) |col| {
+                const row = r * gw + col;
+                for (0..axis) |i| {
+                    const hr = @as(f32, @floatFromInt(r)) * inv[i];
+                    const wc = @as(f32, @floatFromInt(col)) * inv[i];
+                    cos[row * half + i] = @cos(hr);
+                    sin[row * half + i] = @sin(hr);
+                    cos[row * half + axis + i] = @cos(wc);
+                    sin[row * half + axis + i] = @sin(wc);
+                }
+            };
+        }
+    }.run;
+
+    const Case = struct { half: usize, gh: u32, gw: u32 };
+    const cases = [_]Case{
+        .{ .half = 32, .gh = 0, .gw = 4 },
+        .{ .half = 6, .gh = 3, .gw = 5 }, // axis = 3 (sub-vector)
+        .{ .half = 16, .gh = 5, .gw = 7 }, // axis = 8 (exact)
+        .{ .half = 22, .gh = 7, .gw = 9 }, // axis = 11 (8 + 3 tail)
+        .{ .half = 32, .gh = 11, .gw = 13 }, // axis = 16 (production)
+    };
+    for (cases) |c| {
+        const n = @as(usize, c.gh) * c.gw * c.half;
+        const want_c = try testing.allocator.alloc(f32, n);
+        defer testing.allocator.free(want_c);
+        const want_s = try testing.allocator.alloc(f32, n);
+        defer testing.allocator.free(want_s);
+        const got_c = try testing.allocator.alloc(f32, n);
+        defer testing.allocator.free(got_c);
+        const got_s = try testing.allocator.alloc(f32, n);
+        defer testing.allocator.free(got_s);
+        try scalar(testing.allocator, c.half, 10000.0, c.gh, c.gw, want_c, want_s);
+        try Dsv41Vision.fillRopeTablesHost(testing.allocator, c.half, 10000.0, c.gh, c.gw, got_c, got_s);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_c), std.mem.sliceAsBytes(got_c));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_s), std.mem.sliceAsBytes(got_s));
+    }
 }

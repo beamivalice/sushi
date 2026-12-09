@@ -532,55 +532,12 @@ pub const QwenVision = struct {
     /// 16 freqs; each token gets [h_emb(16) ‖ w_emb(16)], tiled ×2 over head_dim.
     fn buildVisionRope(self: *QwenVision, grid_h: u32, grid_w: u32) !struct { cos: mlx.mlx_array, sin: mlx.mlx_array } {
         const hd: usize = self.head_dim;
-        const half = hd / 2; // 32
-        const nfreq = half / 2; // 16
-        const merge = self.merge;
-        const mh = grid_h / merge;
-        const mw = grid_w / merge;
-        const n: usize = grid_h * grid_w;
-
-        var inv_freq = try self.allocator.alloc(f64, nfreq);
-        defer self.allocator.free(inv_freq);
-        for (0..nfreq) |k| {
-            const exp = -@as(f64, @floatFromInt(2 * k)) / @as(f64, @floatFromInt(half));
-            inv_freq[k] = std.math.pow(f64, self.rope_theta, exp);
-        }
-
-        var cos_buf = try self.allocator.alloc(f32, n * hd);
+        const n: usize = @as(usize, grid_h) * grid_w;
+        const cos_buf = try self.allocator.alloc(f32, n * hd);
         defer self.allocator.free(cos_buf);
-        var sin_buf = try self.allocator.alloc(f32, n * hd);
+        const sin_buf = try self.allocator.alloc(f32, n * hd);
         defer self.allocator.free(sin_buf);
-
-        var token: usize = 0;
-        var bh: usize = 0;
-        while (bh < mh) : (bh += 1) {
-            var bw: usize = 0;
-            while (bw < mw) : (bw += 1) {
-                var ir: usize = 0;
-                while (ir < merge) : (ir += 1) {
-                    var ic: usize = 0;
-                    while (ic < merge) : (ic += 1) {
-                        const row: f64 = @floatFromInt(bh * merge + ir);
-                        const col: f64 = @floatFromInt(bw * merge + ic);
-                        const o = token * hd;
-                        for (0..nfreq) |k| {
-                            const ah = row * inv_freq[k];
-                            const aw = col * inv_freq[k];
-                            // emb = [h(16), w(16)] then tile ×2 over head_dim.
-                            cos_buf[o + k] = @floatCast(@cos(ah));
-                            cos_buf[o + nfreq + k] = @floatCast(@cos(aw));
-                            cos_buf[o + half + k] = @floatCast(@cos(ah));
-                            cos_buf[o + half + nfreq + k] = @floatCast(@cos(aw));
-                            sin_buf[o + k] = @floatCast(@sin(ah));
-                            sin_buf[o + nfreq + k] = @floatCast(@sin(aw));
-                            sin_buf[o + half + k] = @floatCast(@sin(ah));
-                            sin_buf[o + half + nfreq + k] = @floatCast(@sin(aw));
-                        }
-                        token += 1;
-                    }
-                }
-            }
-        }
+        try fillVisionRopeHost(self.allocator, grid_h, grid_w, hd, self.merge, self.rope_theta, cos_buf, sin_buf);
 
         const shape = [_]c_int{ @intCast(n), 1, @intCast(hd) };
         const cos_f = try mlx.newData(cos_buf.ptr, &shape, .float32);
@@ -594,6 +551,104 @@ pub const QwenVision = struct {
         errdefer _ = mlx.mlx_array_free(sin);
         try mlx.check(mlx.mlx_astype(&sin, sin_f, .bfloat16, self.s));
         return .{ .cos = cos, .sin = sin };
+    }
+
+    fn fillVisionRopeHost(
+        allocator: std.mem.Allocator,
+        grid_h: u32,
+        grid_w: u32,
+        hd: usize,
+        merge: u32,
+        rope_theta: f64,
+        cos_buf: []f32,
+        sin_buf: []f32,
+    ) !void {
+        const half = hd / 2;
+        const nfreq = half / 2;
+        if (grid_h == 0 or grid_w == 0 or nfreq == 0) return;
+        const mh = grid_h / merge;
+        const mw = grid_w / merge;
+
+        const inv_freq = try allocator.alloc(f64, nfreq);
+        defer allocator.free(inv_freq);
+        for (0..nfreq) |k| {
+            const exp = -@as(f64, @floatFromInt(2 * k)) / @as(f64, @floatFromInt(half));
+            inv_freq[k] = std.math.pow(f64, rope_theta, exp);
+        }
+
+        const row_cos = try allocator.alloc(f32, @as(usize, grid_h) * nfreq);
+        defer allocator.free(row_cos);
+        const row_sin = try allocator.alloc(f32, @as(usize, grid_h) * nfreq);
+        defer allocator.free(row_sin);
+        const col_cos = try allocator.alloc(f32, @as(usize, grid_w) * nfreq);
+        defer allocator.free(col_cos);
+        const col_sin = try allocator.alloc(f32, @as(usize, grid_w) * nfreq);
+        defer allocator.free(col_sin);
+
+        for (0..grid_h) |r| {
+            const rf: f64 = @floatFromInt(r);
+            for (0..nfreq) |k| {
+                const ah = rf * inv_freq[k];
+                row_cos[r * nfreq + k] = @floatCast(@cos(ah));
+                row_sin[r * nfreq + k] = @floatCast(@sin(ah));
+            }
+        }
+        for (0..grid_w) |c| {
+            const cf: f64 = @floatFromInt(c);
+            for (0..nfreq) |k| {
+                const aw = cf * inv_freq[k];
+                col_cos[c * nfreq + k] = @floatCast(@cos(aw));
+                col_sin[c * nfreq + k] = @floatCast(@sin(aw));
+            }
+        }
+
+        const V8 = @Vector(8, f32);
+        var token: usize = 0;
+        var bh: usize = 0;
+        while (bh < mh) : (bh += 1) {
+            var bw: usize = 0;
+            while (bw < mw) : (bw += 1) {
+                var ir: usize = 0;
+                while (ir < merge) : (ir += 1) {
+                    const row = bh * merge + ir;
+                    const rc = row_cos[row * nfreq ..][0..nfreq];
+                    const rs = row_sin[row * nfreq ..][0..nfreq];
+                    var ic: usize = 0;
+                    while (ic < merge) : (ic += 1) {
+                        const col = bw * merge + ic;
+                        const cc = col_cos[col * nfreq ..][0..nfreq];
+                        const cs = col_sin[col * nfreq ..][0..nfreq];
+                        const o = token * hd;
+                        var k: usize = 0;
+                        while (k + 8 <= nfreq) : (k += 8) {
+                            const vrc: V8 = rc[k..][0..8].*;
+                            const vrs: V8 = rs[k..][0..8].*;
+                            const vcc: V8 = cc[k..][0..8].*;
+                            const vcs: V8 = cs[k..][0..8].*;
+                            cos_buf[o + k ..][0..8].* = vrc;
+                            cos_buf[o + nfreq + k ..][0..8].* = vcc;
+                            cos_buf[o + half + k ..][0..8].* = vrc;
+                            cos_buf[o + half + nfreq + k ..][0..8].* = vcc;
+                            sin_buf[o + k ..][0..8].* = vrs;
+                            sin_buf[o + nfreq + k ..][0..8].* = vcs;
+                            sin_buf[o + half + k ..][0..8].* = vrs;
+                            sin_buf[o + half + nfreq + k ..][0..8].* = vcs;
+                        }
+                        while (k < nfreq) : (k += 1) {
+                            cos_buf[o + k] = rc[k];
+                            cos_buf[o + nfreq + k] = cc[k];
+                            cos_buf[o + half + k] = rc[k];
+                            cos_buf[o + half + nfreq + k] = cc[k];
+                            sin_buf[o + k] = rs[k];
+                            sin_buf[o + nfreq + k] = cs[k];
+                            sin_buf[o + half + k] = rs[k];
+                            sin_buf[o + half + nfreq + k] = cs[k];
+                        }
+                        token += 1;
+                    }
+                }
+            }
+        }
     }
 
     /// Interpolated learned position embeddings, merge-block order → [N, hidden] bf16.
@@ -2528,4 +2583,65 @@ test "qwen vision: qwen4_encode_plan.run acquires the wide-arena tail lease when
     defer core.abortNarrow();
     try std.testing.expectError(error.TensorUnsupported, encode_plan.run(&plans, &tower, &media, 0, std.mem.sliceAsBytes(px), gh, gw));
     try std.testing.expect(!core.arenaLeaseHeld());
+}
+
+test "QwenVision.fillVisionRopeHost matches scalar bit-for-bit across empty, sub-vector, exact, and odd-tail dims" {
+    const a = std.testing.allocator;
+    const scalar = struct {
+        fn run(allocator: std.mem.Allocator, gh: u32, gw: u32, hd: usize, merge: u32, theta: f64, cos_buf: []f32, sin_buf: []f32) !void {
+            const half = hd / 2;
+            const nfreq = half / 2;
+            const mh = gh / merge;
+            const mw = gw / merge;
+            const inv_freq = try allocator.alloc(f64, nfreq);
+            defer allocator.free(inv_freq);
+            for (0..nfreq) |k| {
+                const exp = -@as(f64, @floatFromInt(2 * k)) / @as(f64, @floatFromInt(half));
+                inv_freq[k] = std.math.pow(f64, theta, exp);
+            }
+            var token: usize = 0;
+            for (0..mh) |bh| for (0..mw) |bw| for (0..merge) |ir| for (0..merge) |ic| {
+                const row: f64 = @floatFromInt(bh * merge + ir);
+                const col: f64 = @floatFromInt(bw * merge + ic);
+                const o = token * hd;
+                for (0..nfreq) |k| {
+                    const ah = row * inv_freq[k];
+                    const aw = col * inv_freq[k];
+                    cos_buf[o + k] = @floatCast(@cos(ah));
+                    cos_buf[o + nfreq + k] = @floatCast(@cos(aw));
+                    cos_buf[o + half + k] = @floatCast(@cos(ah));
+                    cos_buf[o + half + nfreq + k] = @floatCast(@cos(aw));
+                    sin_buf[o + k] = @floatCast(@sin(ah));
+                    sin_buf[o + nfreq + k] = @floatCast(@sin(aw));
+                    sin_buf[o + half + k] = @floatCast(@sin(ah));
+                    sin_buf[o + half + nfreq + k] = @floatCast(@sin(aw));
+                }
+                token += 1;
+            };
+        }
+    }.run;
+
+    const Case = struct { gh: u32, gw: u32, hd: usize, merge: u32 };
+    const cases = [_]Case{
+        .{ .gh = 0, .gw = 4, .hd = 64, .merge = 2 },
+        .{ .gh = 4, .gw = 6, .hd = 12, .merge = 2 }, // nfreq = 3 (sub-vector)
+        .{ .gh = 4, .gw = 6, .hd = 32, .merge = 2 }, // nfreq = 8 (exact)
+        .{ .gh = 6, .gw = 8, .hd = 44, .merge = 2 }, // nfreq = 11 (8 + 3 tail)
+        .{ .gh = 8, .gw = 12, .hd = 64, .merge = 2 }, // nfreq = 16 (production)
+    };
+    for (cases) |c| {
+        const n = @as(usize, c.gh) * c.gw * c.hd;
+        const want_c = try a.alloc(f32, n);
+        defer a.free(want_c);
+        const want_s = try a.alloc(f32, n);
+        defer a.free(want_s);
+        const got_c = try a.alloc(f32, n);
+        defer a.free(got_c);
+        const got_s = try a.alloc(f32, n);
+        defer a.free(got_s);
+        try scalar(a, c.gh, c.gw, c.hd, c.merge, 10000.0, want_c, want_s);
+        try QwenVision.fillVisionRopeHost(a, c.gh, c.gw, c.hd, c.merge, 10000.0, got_c, got_s);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_c), std.mem.sliceAsBytes(got_c));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_s), std.mem.sliceAsBytes(got_s));
+    }
 }

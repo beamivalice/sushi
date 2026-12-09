@@ -428,21 +428,76 @@ pub const NgramTable = struct {
     /// sits at bit offset i * bits of the little-endian u32 stream and may
     /// straddle a word boundary at 3/5/6 bits).
     fn dequantRow(self: *const NgramTable, words: []const u8, scales: []const u8, biases: []const u8, out: []f32) void {
-        if (self.bits == 4 and self.group_size % 8 == 0) {
+        const V8f = @Vector(8, f32);
+        const V8u8 = @Vector(8, u8);
+        const V8u32 = @Vector(8, u32);
+        const is_le = comptime @import("builtin").cpu.arch.endian() == .little;
+        if (is_le and self.bits == 4 and self.group_size % 8 == 0) {
             const wpg = self.group_size / 8;
+            const mask4: V8u8 = @splat(0x0F);
+            const sh4: @Vector(8, u3) = @splat(4);
             var g: u32 = 0;
             var dst: usize = 0;
             while (g < self.scols) : (g += 1) {
-                const sc = bf16ToF32(std.mem.readInt(u16, scales[g * 2 ..][0..2], .little));
-                const bi = bf16ToF32(std.mem.readInt(u16, biases[g * 2 ..][0..2], .little));
+                const sc_v: V8f = @splat(bf16ToF32(std.mem.readInt(u16, scales[g * 2 ..][0..2], .little)));
+                const bi_v: V8f = @splat(bf16ToF32(std.mem.readInt(u16, biases[g * 2 ..][0..2], .little)));
+                const g_off = @as(usize, g) * wpg * 4;
+                var wi: u32 = 0;
+                while (wi + 2 <= wpg) : (wi += 2) {
+                    const b: V8u8 = words[g_off + wi * 4 ..][0..8].*;
+                    const lo = b & mask4;
+                    const hi = b >> sh4;
+                    const p0: V8u8 = @shuffle(u8, lo, hi, [8]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1), 2, ~@as(i32, 2), 3, ~@as(i32, 3) });
+                    const p1: V8u8 = @shuffle(u8, lo, hi, [8]i32{ 4, ~@as(i32, 4), 5, ~@as(i32, 5), 6, ~@as(i32, 6), 7, ~@as(i32, 7) });
+                    out[dst..][0..8].* = @as(V8f, @floatFromInt(p0)) * sc_v + bi_v;
+                    out[dst + 8 ..][0..8].* = @as(V8f, @floatFromInt(p1)) * sc_v + bi_v;
+                    dst += 16;
+                }
+                while (wi < wpg) : (wi += 1) {
+                    const b4: @Vector(4, u8) = words[g_off + wi * 4 ..][0..4].*;
+                    const lo4 = b4 & @as(@Vector(4, u8), @splat(0x0F));
+                    const hi4 = b4 >> @as(@Vector(4, u3), @splat(4));
+                    const p: V8u8 = @shuffle(u8, lo4, hi4, [8]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1), 2, ~@as(i32, 2), 3, ~@as(i32, 3) });
+                    out[dst..][0..8].* = @as(V8f, @floatFromInt(p)) * sc_v + bi_v;
+                    dst += 8;
+                }
+            }
+            return;
+        }
+        if (is_le and self.bits == 8 and self.group_size % 8 == 0) {
+            var g: u32 = 0;
+            var dst: usize = 0;
+            while (g < self.scols) : (g += 1) {
+                const sc_v: V8f = @splat(bf16ToF32(std.mem.readInt(u16, scales[g * 2 ..][0..2], .little)));
+                const bi_v: V8f = @splat(bf16ToF32(std.mem.readInt(u16, biases[g * 2 ..][0..2], .little)));
+                var j: u32 = 0;
+                while (j < self.group_size) : (j += 8) {
+                    const q: V8u8 = words[dst..][0..8].*;
+                    out[dst..][0..8].* = @as(V8f, @floatFromInt(q)) * sc_v + bi_v;
+                    dst += 8;
+                }
+            }
+            return;
+        }
+        if (self.bits == 2 and self.group_size % 16 == 0) {
+            const wpg = self.group_size / 16;
+            const sh_lo: @Vector(8, u5) = .{ 0, 2, 4, 6, 8, 10, 12, 14 };
+            const sh_hi: @Vector(8, u5) = .{ 16, 18, 20, 22, 24, 26, 28, 30 };
+            const mask2: V8u32 = @splat(0x3);
+            var g: u32 = 0;
+            var dst: usize = 0;
+            while (g < self.scols) : (g += 1) {
+                const sc_v: V8f = @splat(bf16ToF32(std.mem.readInt(u16, scales[g * 2 ..][0..2], .little)));
+                const bi_v: V8f = @splat(bf16ToF32(std.mem.readInt(u16, biases[g * 2 ..][0..2], .little)));
                 var wi: u32 = 0;
                 while (wi < wpg) : (wi += 1) {
-                    var word = std.mem.readInt(u32, words[(g * wpg + wi) * 4 ..][0..4], .little);
-                    inline for (0..8) |_| {
-                        out[dst] = @as(f32, @floatFromInt(word & 0xF)) * sc + bi;
-                        word >>= 4;
-                        dst += 1;
-                    }
+                    const word = std.mem.readInt(u32, words[(g * wpg + wi) * 4 ..][0..4], .little);
+                    const wv: V8u32 = @splat(word);
+                    const q0 = (wv >> sh_lo) & mask2;
+                    const q1 = (wv >> sh_hi) & mask2;
+                    out[dst..][0..8].* = @as(V8f, @floatFromInt(q0)) * sc_v + bi_v;
+                    out[dst + 8 ..][0..8].* = @as(V8f, @floatFromInt(q1)) * sc_v + bi_v;
+                    dst += 16;
                 }
             }
             return;
@@ -469,22 +524,87 @@ pub const NgramTable = struct {
         return @intCast(rounded >> 16);
     }
 
+    inline fn f32Vec8ToBf16(vals: @Vector(8, f32)) @Vector(8, u16) {
+        const V8u32 = @Vector(8, u32);
+        const shift16: @Vector(8, u5) = @splat(16);
+        const bias: V8u32 = @splat(0x7FFF);
+        const ones: V8u32 = @splat(1);
+        const bits: V8u32 = @bitCast(vals);
+        const rounded = bits +% bias +% ((bits >> shift16) & ones);
+        return @intCast(rounded >> shift16);
+    }
+
     fn dequantRowBf16(self: *const NgramTable, words: []const u8, scales: []const u8, biases: []const u8, out: []u16) void {
-        if (self.bits == 4 and self.group_size % 8 == 0) {
+        const V8f = @Vector(8, f32);
+        const V8u8 = @Vector(8, u8);
+        const V8u32 = @Vector(8, u32);
+        const is_le = comptime @import("builtin").cpu.arch.endian() == .little;
+        if (is_le and self.bits == 4 and self.group_size % 8 == 0) {
             const wpg = self.group_size / 8;
+            const mask4: V8u8 = @splat(0x0F);
+            const sh4: @Vector(8, u3) = @splat(4);
             var g: u32 = 0;
             var dst: usize = 0;
             while (g < self.scols) : (g += 1) {
-                const sc = bf16ToF32(std.mem.readInt(u16, scales[g * 2 ..][0..2], .little));
-                const bi = bf16ToF32(std.mem.readInt(u16, biases[g * 2 ..][0..2], .little));
+                const sc_v: V8f = @splat(bf16ToF32(std.mem.readInt(u16, scales[g * 2 ..][0..2], .little)));
+                const bi_v: V8f = @splat(bf16ToF32(std.mem.readInt(u16, biases[g * 2 ..][0..2], .little)));
+                const g_off = @as(usize, g) * wpg * 4;
+                var wi: u32 = 0;
+                while (wi + 2 <= wpg) : (wi += 2) {
+                    const b: V8u8 = words[g_off + wi * 4 ..][0..8].*;
+                    const lo = b & mask4;
+                    const hi = b >> sh4;
+                    const p0: V8u8 = @shuffle(u8, lo, hi, [8]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1), 2, ~@as(i32, 2), 3, ~@as(i32, 3) });
+                    const p1: V8u8 = @shuffle(u8, lo, hi, [8]i32{ 4, ~@as(i32, 4), 5, ~@as(i32, 5), 6, ~@as(i32, 6), 7, ~@as(i32, 7) });
+                    out[dst..][0..8].* = f32Vec8ToBf16(@as(V8f, @floatFromInt(p0)) * sc_v + bi_v);
+                    out[dst + 8 ..][0..8].* = f32Vec8ToBf16(@as(V8f, @floatFromInt(p1)) * sc_v + bi_v);
+                    dst += 16;
+                }
+                while (wi < wpg) : (wi += 1) {
+                    const b4: @Vector(4, u8) = words[g_off + wi * 4 ..][0..4].*;
+                    const lo4 = b4 & @as(@Vector(4, u8), @splat(0x0F));
+                    const hi4 = b4 >> @as(@Vector(4, u3), @splat(4));
+                    const p: V8u8 = @shuffle(u8, lo4, hi4, [8]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1), 2, ~@as(i32, 2), 3, ~@as(i32, 3) });
+                    out[dst..][0..8].* = f32Vec8ToBf16(@as(V8f, @floatFromInt(p)) * sc_v + bi_v);
+                    dst += 8;
+                }
+            }
+            return;
+        }
+        if (is_le and self.bits == 8 and self.group_size % 8 == 0) {
+            var g: u32 = 0;
+            var dst: usize = 0;
+            while (g < self.scols) : (g += 1) {
+                const sc_v: V8f = @splat(bf16ToF32(std.mem.readInt(u16, scales[g * 2 ..][0..2], .little)));
+                const bi_v: V8f = @splat(bf16ToF32(std.mem.readInt(u16, biases[g * 2 ..][0..2], .little)));
+                var j: u32 = 0;
+                while (j < self.group_size) : (j += 8) {
+                    const q: V8u8 = words[dst..][0..8].*;
+                    out[dst..][0..8].* = f32Vec8ToBf16(@as(V8f, @floatFromInt(q)) * sc_v + bi_v);
+                    dst += 8;
+                }
+            }
+            return;
+        }
+        if (self.bits == 2 and self.group_size % 16 == 0) {
+            const wpg = self.group_size / 16;
+            const sh_lo: @Vector(8, u5) = .{ 0, 2, 4, 6, 8, 10, 12, 14 };
+            const sh_hi: @Vector(8, u5) = .{ 16, 18, 20, 22, 24, 26, 28, 30 };
+            const mask2: V8u32 = @splat(0x3);
+            var g: u32 = 0;
+            var dst: usize = 0;
+            while (g < self.scols) : (g += 1) {
+                const sc_v: V8f = @splat(bf16ToF32(std.mem.readInt(u16, scales[g * 2 ..][0..2], .little)));
+                const bi_v: V8f = @splat(bf16ToF32(std.mem.readInt(u16, biases[g * 2 ..][0..2], .little)));
                 var wi: u32 = 0;
                 while (wi < wpg) : (wi += 1) {
-                    var word = std.mem.readInt(u32, words[(g * wpg + wi) * 4 ..][0..4], .little);
-                    inline for (0..8) |_| {
-                        out[dst] = f32ToBf16(@as(f32, @floatFromInt(word & 0xF)) * sc + bi);
-                        word >>= 4;
-                        dst += 1;
-                    }
+                    const word = std.mem.readInt(u32, words[(g * wpg + wi) * 4 ..][0..4], .little);
+                    const wv: V8u32 = @splat(word);
+                    const q0 = (wv >> sh_lo) & mask2;
+                    const q1 = (wv >> sh_hi) & mask2;
+                    out[dst..][0..8].* = f32Vec8ToBf16(@as(V8f, @floatFromInt(q0)) * sc_v + bi_v);
+                    out[dst + 8 ..][0..8].* = f32Vec8ToBf16(@as(V8f, @floatFromInt(q1)) * sc_v + bi_v);
+                    dst += 16;
                 }
             }
             return;
@@ -2654,4 +2774,115 @@ test "ngram dry-run recording skips pool and logs, and live gather keeps pooled/
     try testing.expect(ple_prefill_arm_said[1][1].load(.monotonic));
     try testing.expectEqualSlices(f32, out_f32_a, out_f32_b);
     try testing.expectEqualSlices(u16, out_bf16_a, out_bf16_b);
+}
+
+test "ngram dequantRow / dequantRowBf16 SIMD matches scalar bit-for-bit across 2/4/8-bit, odd groups, and IEEE edge cases" {
+    const scalarRef = struct {
+        fn run(dim: u32, bits: u32, gs: u32, words: []const u8, scales: []const u8, biases: []const u8, out_f32: []f32, out_bf16: []u16) void {
+            const mask: u32 = (@as(u32, 1) << @intCast(bits)) - 1;
+            var i: u32 = 0;
+            while (i < dim) : (i += 1) {
+                const off = i * bits;
+                const w = off / 32;
+                const shift = off % 32;
+                var v: u64 = std.mem.readInt(u32, words[w * 4 ..][0..4], .little);
+                if (shift + bits > 32) v |= @as(u64, std.mem.readInt(u32, words[w * 4 + 4 ..][0..4], .little)) << 32;
+                const q: u32 = @truncate((v >> @intCast(shift)) & mask);
+                const g = i / gs;
+                const sc = bf16ToF32(std.mem.readInt(u16, scales[g * 2 ..][0..2], .little));
+                const bi = bf16ToF32(std.mem.readInt(u16, biases[g * 2 ..][0..2], .little));
+                const val = @as(f32, @floatFromInt(q)) * sc + bi;
+                out_f32[i] = val;
+                out_bf16[i] = NgramTable.f32ToBf16(val);
+            }
+        }
+    }.run;
+
+    const Case = struct { bits: u32, gs: u32, scols: u32 };
+    // Covers empty (scols=0), odd wpg (gs=8 -> wpg=1 for 4-bit, gs=24 -> wpg=3), exact multiples, and 2/4/8-bit.
+    const cases = [_]Case{
+        .{ .bits = 4, .gs = 8, .scols = 0 },
+        .{ .bits = 4, .gs = 8, .scols = 1 },
+        .{ .bits = 4, .gs = 24, .scols = 3 },
+        .{ .bits = 4, .gs = 32, .scols = 5 },
+        .{ .bits = 4, .gs = 64, .scols = 4 },
+        .{ .bits = 8, .gs = 8, .scols = 0 },
+        .{ .bits = 8, .gs = 8, .scols = 3 },
+        .{ .bits = 8, .gs = 24, .scols = 2 },
+        .{ .bits = 8, .gs = 32, .scols = 5 },
+        .{ .bits = 2, .gs = 16, .scols = 0 },
+        .{ .bits = 2, .gs = 16, .scols = 3 },
+        .{ .bits = 2, .gs = 32, .scols = 5 },
+        .{ .bits = 2, .gs = 48, .scols = 2 },
+    };
+    const special_bf16 = [_]u16{
+        0x0000, // +0.0
+        0x8000, // -0.0
+        0x3F80, // +1.0
+        0xBF80, // -1.0
+        0x3E01, // non-dyadic scale
+        0x7F80, // +Inf
+        0xFF80, // -Inf
+        0x7FC0, // qNaN
+        0x0001, // min subnormal
+        0x7F7F, // max finite bf16
+    };
+
+    var prng = std.Random.DefaultPrng.init(0xD39A_4816);
+    const rnd = prng.random();
+    for (cases) |c| {
+        const dim = c.gs * c.scols;
+        const wcols = (dim * c.bits) / 32;
+        const words = try testing.allocator.alloc(u8, wcols * 4);
+        defer testing.allocator.free(words);
+        const scales = try testing.allocator.alloc(u8, c.scols * 2);
+        defer testing.allocator.free(scales);
+        const biases = try testing.allocator.alloc(u8, c.scols * 2);
+        defer testing.allocator.free(biases);
+        rnd.bytes(words);
+        for (0..c.scols) |g| {
+            const sc_u16 = special_bf16[(g * 3 + c.bits) % special_bf16.len];
+            const bi_u16 = special_bf16[(g * 5 + 1) % special_bf16.len];
+            std.mem.writeInt(u16, scales[g * 2 ..][0..2], sc_u16, .little);
+            std.mem.writeInt(u16, biases[g * 2 ..][0..2], bi_u16, .little);
+        }
+
+        const want_f32 = try testing.allocator.alloc(f32, dim);
+        defer testing.allocator.free(want_f32);
+        const got_f32 = try testing.allocator.alloc(f32, dim);
+        defer testing.allocator.free(got_f32);
+        const want_bf16 = try testing.allocator.alloc(u16, dim);
+        defer testing.allocator.free(want_bf16);
+        const got_bf16 = try testing.allocator.alloc(u16, dim);
+        defer testing.allocator.free(got_bf16);
+
+        scalarRef(dim, c.bits, c.gs, words, scales, biases, want_f32, want_bf16);
+        const tbl: NgramTable = .{
+            .rows = 1,
+            .dim = dim,
+            .bits = c.bits,
+            .group_size = c.gs,
+            .w_off = 0,
+            .s_off = 0,
+            .b_off = 0,
+            .wcols = wcols,
+            .scols = c.scols,
+        };
+        tbl.dequantRow(words, scales, biases, got_f32);
+        tbl.dequantRowBf16(words, scales, biases, got_bf16);
+        for (0..dim) |i| {
+            const wb: u32 = @bitCast(want_f32[i]);
+            const gb: u32 = @bitCast(got_f32[i]);
+            if (std.math.isNan(want_f32[i])) {
+                try testing.expect(std.math.isNan(got_f32[i]));
+            } else {
+                try testing.expectEqual(wb, gb);
+            }
+            if ((want_bf16[i] & 0x7FFF) > 0x7F80) {
+                try testing.expect((got_bf16[i] & 0x7FFF) > 0x7F80);
+            } else {
+                try testing.expectEqual(want_bf16[i], got_bf16[i]);
+            }
+        }
+    }
 }

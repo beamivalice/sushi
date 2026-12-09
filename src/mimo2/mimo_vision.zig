@@ -530,39 +530,126 @@ pub const MimoVision = struct {
     fn buildRope(self: *MimoVision, grid_w: u32, count: usize, order: ?[]const i32) !Rope {
         const a = self.allocator;
         const d: usize = self.head_dim;
-        const quarter = d / 4;
-        const m = self.merge;
-        const blocks_w = grid_w / m;
         const cosv = try a.alloc(f32, count * d);
         defer a.free(cosv);
         const sinv = try a.alloc(f32, count * d);
         defer a.free(sinv);
-        // A head dim that is not a multiple of 4 leaves the tail lanes of every
-        // slot unwritten; zero them so the rope never reads uninitialized memory.
-        @memset(cosv, 0);
-        @memset(sinv, 0);
-        for (0..count) |slot| {
-            const p: usize = if (order) |o| @intCast(o[slot]) else slot;
-            const unit_i = p / (m * m);
-            const within = p % (m * m);
-            const row: f32 = @floatFromInt((unit_i / blocks_w) * m + within / m);
-            const col: f32 = @floatFromInt((unit_i % blocks_w) * m + within % m);
-            for (0..quarter) |j| {
-                const inv = 1.0 / std.math.pow(f32, ROPE_THETA, @as(f32, @floatFromInt(2 * j)) / @as(f32, @floatFromInt(2 * quarter)));
-                for ([_]usize{ j, j + quarter }, [_]f32{ row, col }) |at, pos| {
-                    const angle = pos * inv;
-                    for ([_]usize{ at, at + 2 * quarter }) |k| {
-                        cosv[slot * d + k] = @cos(angle);
-                        sinv[slot * d + k] = @sin(angle);
-                    }
-                }
-            }
-        }
+        try fillRopeHost(a, grid_w, count, d, self.merge, order, cosv, sinv);
         const shape = [_]c_int{ @intCast(count), 1, @intCast(d) };
         return .{
             .cos = mlx.mlx_array_new_data(cosv.ptr, &shape, 3, .float32),
             .sin = mlx.mlx_array_new_data(sinv.ptr, &shape, 3, .float32),
         };
+    }
+
+    fn fillRopeHost(
+        a: std.mem.Allocator,
+        grid_w: u32,
+        count: usize,
+        d: usize,
+        m: usize,
+        order: ?[]const i32,
+        cosv: []f32,
+        sinv: []f32,
+    ) !void {
+        // A head dim that is not a multiple of 4 leaves the tail lanes of every
+        // slot unwritten; zero them so the rope never reads uninitialized memory.
+        @memset(cosv, 0);
+        @memset(sinv, 0);
+        const quarter = d / 4;
+        if (count == 0 or quarter == 0) return;
+        const half = 2 * quarter;
+        const blocks_w = grid_w / m;
+        const m2 = m * m;
+
+        var max_row: usize = 0;
+        var max_col: usize = 0;
+        if (order) |o| {
+            for (o[0..count]) |raw_p| {
+                const p: usize = @intCast(raw_p);
+                const unit_i = p / m2;
+                const within = p % m2;
+                max_row = @max(max_row, (unit_i / blocks_w) * m + within / m);
+                max_col = @max(max_col, (unit_i % blocks_w) * m + within % m);
+            }
+        } else {
+            const last = count - 1;
+            max_row = ((last / m2) / blocks_w) * m + (m - 1);
+            max_col = grid_w - 1;
+        }
+        const n_rows = max_row + 1;
+        const n_cols = max_col + 1;
+
+        const inv = try a.alloc(f32, quarter);
+        defer a.free(inv);
+        for (0..quarter) |j| {
+            inv[j] = 1.0 / std.math.pow(f32, ROPE_THETA, @as(f32, @floatFromInt(2 * j)) / @as(f32, @floatFromInt(2 * quarter)));
+        }
+        const row_cos = try a.alloc(f32, n_rows * quarter);
+        defer a.free(row_cos);
+        const row_sin = try a.alloc(f32, n_rows * quarter);
+        defer a.free(row_sin);
+        const col_cos = try a.alloc(f32, n_cols * quarter);
+        defer a.free(col_cos);
+        const col_sin = try a.alloc(f32, n_cols * quarter);
+        defer a.free(col_sin);
+
+        for (0..n_rows) |r| {
+            const rf: f32 = @floatFromInt(r);
+            for (0..quarter) |j| {
+                const angle = rf * inv[j];
+                row_cos[r * quarter + j] = @cos(angle);
+                row_sin[r * quarter + j] = @sin(angle);
+            }
+        }
+        for (0..n_cols) |c| {
+            const cf: f32 = @floatFromInt(c);
+            for (0..quarter) |j| {
+                const angle = cf * inv[j];
+                col_cos[c * quarter + j] = @cos(angle);
+                col_sin[c * quarter + j] = @sin(angle);
+            }
+        }
+
+        const V8 = @Vector(8, f32);
+        for (0..count) |slot| {
+            const p: usize = if (order) |o| @intCast(o[slot]) else slot;
+            const unit_i = p / m2;
+            const within = p % m2;
+            const r = (unit_i / blocks_w) * m + within / m;
+            const c = (unit_i % blocks_w) * m + within % m;
+            const dc = cosv[slot * d ..][0..d];
+            const ds = sinv[slot * d ..][0..d];
+            const rc = row_cos[r * quarter ..][0..quarter];
+            const rs = row_sin[r * quarter ..][0..quarter];
+            const cc = col_cos[c * quarter ..][0..quarter];
+            const cs = col_sin[c * quarter ..][0..quarter];
+            var j: usize = 0;
+            while (j + 8 <= quarter) : (j += 8) {
+                const vrc: V8 = rc[j..][0..8].*;
+                const vrs: V8 = rs[j..][0..8].*;
+                const vcc: V8 = cc[j..][0..8].*;
+                const vcs: V8 = cs[j..][0..8].*;
+                dc[j..][0..8].* = vrc;
+                dc[quarter + j ..][0..8].* = vcc;
+                dc[half + j ..][0..8].* = vrc;
+                dc[half + quarter + j ..][0..8].* = vcc;
+                ds[j..][0..8].* = vrs;
+                ds[quarter + j ..][0..8].* = vcs;
+                ds[half + j ..][0..8].* = vrs;
+                ds[half + quarter + j ..][0..8].* = vcs;
+            }
+            while (j < quarter) : (j += 1) {
+                dc[j] = rc[j];
+                dc[quarter + j] = cc[j];
+                dc[half + j] = rc[j];
+                dc[half + quarter + j] = cc[j];
+                ds[j] = rs[j];
+                ds[quarter + j] = cs[j];
+                ds[half + j] = rs[j];
+                ds[half + quarter + j] = cs[j];
+            }
+        }
     }
 
     /// x·cos + rotate_half(x)·sin over [N, heads, D], in f32 like the reference.
@@ -1217,5 +1304,68 @@ test "fillBandMasks keeps the band window and the key-0 column at every block" {
             }
         }
         try std.testing.expectEqual(@as(usize, if (blk <= 1) 1 else 0), ones);
+    }
+}
+
+test "MimoVision.fillRopeHost matches scalar bit-for-bit across dims, tails, and permuted order" {
+    const a = std.testing.allocator;
+    const scalar = struct {
+        fn run(grid_w: u32, count: usize, d: usize, m: usize, order: ?[]const i32, cosv: []f32, sinv: []f32) void {
+            const quarter = d / 4;
+            const blocks_w = grid_w / m;
+            @memset(cosv, 0);
+            @memset(sinv, 0);
+            for (0..count) |slot| {
+                const p: usize = if (order) |o| @intCast(o[slot]) else slot;
+                const unit_i = p / (m * m);
+                const within = p % (m * m);
+                const row: f32 = @floatFromInt((unit_i / blocks_w) * m + within / m);
+                const col: f32 = @floatFromInt((unit_i % blocks_w) * m + within % m);
+                for (0..quarter) |j| {
+                    const inv = 1.0 / std.math.pow(f32, MimoVision.ROPE_THETA, @as(f32, @floatFromInt(2 * j)) / @as(f32, @floatFromInt(2 * quarter)));
+                    for ([_]usize{ j, j + quarter }, [_]f32{ row, col }) |at, pos| {
+                        const angle = pos * inv;
+                        for ([_]usize{ at, at + 2 * quarter }) |k| {
+                            cosv[slot * d + k] = @cos(angle);
+                            sinv[slot * d + k] = @sin(angle);
+                        }
+                    }
+                }
+            }
+        }
+    }.run;
+
+    const Case = struct { gh: u32, gw: u32, d: usize, m: usize, perm: bool };
+    const cases = [_]Case{
+        .{ .gh = 0, .gw = 4, .d = 64, .m = 2, .perm = false }, // empty
+        .{ .gh = 2, .gw = 2, .d = 3, .m = 2, .perm = false }, // quarter = 0
+        .{ .gh = 4, .gw = 6, .d = 12, .m = 2, .perm = false }, // sub-vector quarter = 3
+        .{ .gh = 4, .gw = 6, .d = 32, .m = 2, .perm = false }, // exact quarter = 8
+        .{ .gh = 6, .gw = 8, .d = 42, .m = 2, .perm = true }, // odd quarter = 10 + tail lanes
+        .{ .gh = 8, .gw = 12, .d = 64, .m = 2, .perm = true }, // production quarter = 16
+        .{ .gh = 6, .gw = 6, .d = 76, .m = 3, .perm = true }, // quarter = 19 (2x8 + 3 tail), merge=3
+    };
+    for (cases) |c| {
+        const count = @as(usize, c.gh) * c.gw;
+        const order = if (c.perm and count > 0) blk: {
+            const o = try a.alloc(i32, count);
+            for (o, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % count);
+            break :blk o;
+        } else null;
+        defer if (order) |o| a.free(o);
+
+        const want_c = try a.alloc(f32, count * c.d);
+        defer a.free(want_c);
+        const want_s = try a.alloc(f32, count * c.d);
+        defer a.free(want_s);
+        const got_c = try a.alloc(f32, count * c.d);
+        defer a.free(got_c);
+        const got_s = try a.alloc(f32, count * c.d);
+        defer a.free(got_s);
+
+        scalar(c.gw, count, c.d, c.m, order, want_c, want_s);
+        try MimoVision.fillRopeHost(a, c.gw, count, c.d, c.m, order, got_c, got_s);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_c), std.mem.sliceAsBytes(got_c));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_s), std.mem.sliceAsBytes(got_s));
     }
 }

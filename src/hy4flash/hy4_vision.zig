@@ -461,17 +461,7 @@ pub const Tower = struct {
         defer a.free(ys);
         const xs = try axis(a, grid_w, self.edge);
         defer a.free(xs);
-        for (0..grid_h) |i| for (0..grid_w) |j| {
-            const p = i * grid_w + j;
-            const y = ys[i];
-            const x = xs[j];
-            const corners = [4][2]u32{ .{ y.lo, x.lo }, .{ y.lo, x.hi }, .{ y.hi, x.lo }, .{ y.hi, x.hi } };
-            const weights = [4]f32{ (1 - y.t) * (1 - x.t), (1 - y.t) * x.t, y.t * (1 - x.t), y.t * x.t };
-            for (corners, weights, 0..) |c, wt, k| {
-                idx[k * n + p] = 1 + c[0] * self.edge + c[1];
-                wts[k * n + p] = wt;
-            }
-        };
+        try fillPositionsGrid(a, self.edge, ys, xs, idx, wts);
         const ni: c_int = @intCast(n);
         const ids = try o.own(try mlx.newData(idx.ptr, &[_]c_int{4 * ni}, .uint32));
         const ws = try o.own(try mlx.newData(wts.ptr, &[_]c_int{ 4, ni, 1 }, .float32));
@@ -518,6 +508,83 @@ fn handOver() !void {
 }
 
 const Tap = struct { lo: u32, hi: u32, t: f32 };
+
+fn fillPositionsGrid(
+    a: std.mem.Allocator,
+    edge: u32,
+    ys: []const Tap,
+    xs: []const Tap,
+    idx: []u32,
+    wts: []f32,
+) !void {
+    const gh = ys.len;
+    const gw = xs.len;
+    const n = gh * gw;
+    if (n == 0) return;
+
+    const x_lo = try a.alloc(u32, gw);
+    defer a.free(x_lo);
+    const x_hi = try a.alloc(u32, gw);
+    defer a.free(x_hi);
+    const x_t = try a.alloc(f32, gw);
+    defer a.free(x_t);
+    const x_1mt = try a.alloc(f32, gw);
+    defer a.free(x_1mt);
+    for (xs, 0..) |x, j| {
+        x_lo[j] = x.lo;
+        x_hi[j] = x.hi;
+        x_t[j] = x.t;
+        x_1mt[j] = 1 - x.t;
+    }
+
+    const idx0 = idx[0..n];
+    const idx1 = idx[n .. 2 * n];
+    const idx2 = idx[2 * n .. 3 * n];
+    const idx3 = idx[3 * n .. 4 * n];
+    const w0 = wts[0..n];
+    const w1 = wts[n .. 2 * n];
+    const w2 = wts[2 * n .. 3 * n];
+    const w3 = wts[3 * n .. 4 * n];
+    const V8u = @Vector(8, u32);
+    const V8f = @Vector(8, f32);
+
+    for (ys, 0..) |y, i| {
+        const b0 = 1 + y.lo * edge;
+        const b1 = 1 + y.hi * edge;
+        const y1mt = 1 - y.t;
+        const b0v: V8u = @splat(b0);
+        const b1v: V8u = @splat(b1);
+        const ytv: V8f = @splat(y.t);
+        const y1mtv: V8f = @splat(y1mt);
+        const row = i * gw;
+        var j: usize = 0;
+        while (j + 8 <= gw) : (j += 8) {
+            const xlov: V8u = x_lo[j..][0..8].*;
+            const xhiv: V8u = x_hi[j..][0..8].*;
+            const xtv: V8f = x_t[j..][0..8].*;
+            const x1mtv: V8f = x_1mt[j..][0..8].*;
+            idx0[row + j ..][0..8].* = b0v + xlov;
+            idx1[row + j ..][0..8].* = b0v + xhiv;
+            idx2[row + j ..][0..8].* = b1v + xlov;
+            idx3[row + j ..][0..8].* = b1v + xhiv;
+            w0[row + j ..][0..8].* = y1mtv * x1mtv;
+            w1[row + j ..][0..8].* = y1mtv * xtv;
+            w2[row + j ..][0..8].* = ytv * x1mtv;
+            w3[row + j ..][0..8].* = ytv * xtv;
+        }
+        while (j < gw) : (j += 1) {
+            const p = row + j;
+            idx0[p] = b0 + x_lo[j];
+            idx1[p] = b0 + x_hi[j];
+            idx2[p] = b1 + x_lo[j];
+            idx3[p] = b1 + x_hi[j];
+            w0[p] = y1mt * x_1mt[j];
+            w1[p] = y1mt * x_t[j];
+            w2[p] = y.t * x_1mt[j];
+            w3[p] = y.t * x_t[j];
+        }
+    }
+}
 
 /// The learned table's grid side from its row count: the class token's row plus `edge` x `edge` positions. A table of
 /// one row has no grid at all (`edge` 0), which `axis` and `positions` would index past.
@@ -873,4 +940,54 @@ test "hy4 vision: encodeHeldBytes uses dm (not hardcoded 4*d) for merge=4" {
     var r_stale: Replay = .{ .quant = v_affine.quant };
     try r_stale.linear(256, 4 * 64, 64 * 4 * 4);
     try t.expect(r_dm.held() > r_stale.held());
+}
+
+test "hy4 vision: fillPositionsGrid SIMD matches scalar bit-for-bit across empty, sub-vector, exact, and odd widths" {
+    const t = std.testing;
+    const a = t.allocator;
+    const scalar = struct {
+        fn run(edge: u32, ys: []const Tap, xs: []const Tap, idx: []u32, wts: []f32) void {
+            const n = ys.len * xs.len;
+            for (0..ys.len) |i| for (0..xs.len) |j| {
+                const p = i * xs.len + j;
+                const y = ys[i];
+                const x = xs[j];
+                const corners = [4][2]u32{ .{ y.lo, x.lo }, .{ y.lo, x.hi }, .{ y.hi, x.lo }, .{ y.hi, x.hi } };
+                const weights = [4]f32{ (1 - y.t) * (1 - x.t), (1 - y.t) * x.t, y.t * (1 - x.t), y.t * x.t };
+                for (corners, weights, 0..) |c, wt, k| {
+                    idx[k * n + p] = 1 + c[0] * edge + c[1];
+                    wts[k * n + p] = wt;
+                }
+            };
+        }
+    }.run;
+
+    const Case = struct { edge: u32, gh: u32, gw: u32 };
+    const cases = [_]Case{
+        .{ .edge = 16, .gh = 0, .gw = 8 },
+        .{ .edge = 16, .gh = 1, .gw = 1 },
+        .{ .edge = 16, .gh = 3, .gw = 7 },
+        .{ .edge = 16, .gh = 8, .gw = 8 },
+        .{ .edge = 32, .gh = 11, .gw = 17 },
+        .{ .edge = 32, .gh = 15, .gw = 31 },
+    };
+    for (cases) |c| {
+        const ys = try axis(a, c.gh, c.edge);
+        defer a.free(ys);
+        const xs = try axis(a, c.gw, c.edge);
+        defer a.free(xs);
+        const n = @as(usize, c.gh) * c.gw;
+        const want_i = try a.alloc(u32, 4 * n);
+        defer a.free(want_i);
+        const want_w = try a.alloc(f32, 4 * n);
+        defer a.free(want_w);
+        const got_i = try a.alloc(u32, 4 * n);
+        defer a.free(got_i);
+        const got_w = try a.alloc(f32, 4 * n);
+        defer a.free(got_w);
+        scalar(c.edge, ys, xs, want_i, want_w);
+        try fillPositionsGrid(a, c.edge, ys, xs, got_i, got_w);
+        try t.expectEqualSlices(u32, want_i, got_i);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want_w), std.mem.sliceAsBytes(got_w));
+    }
 }
