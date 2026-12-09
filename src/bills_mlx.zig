@@ -98,9 +98,9 @@ pub fn prefillTransientReserveAtKv(
     kv_len: u64,
 ) u64 {
     const seq: u64 = @max(kv_len, chunk);
-    if (bills_policy.archHook("transientReserve", u64, config, .{ kv_bits, chunk, seq })) |reserve| return reserve;
+    if (bills_policy.billingOf(config).transient_reserve) |f| if (f(config, kv_bits, chunk, seq)) |reserve| return reserve;
     const fwd: u64 = @min(chunk, @max(seq, 1));
-    const credit: u64 = bills_policy.archHook("transientReserveCredit", u64, config, .{fwd}) orelse 0;
+    const credit: u64 = if (bills_policy.billingOf(config).transient_reserve_credit) |f| (f(config, fwd) orelse 0) else 0;
     return prefillMemoryNeeded(
         seq,
         config.num_attention_heads,
@@ -230,7 +230,7 @@ pub fn kvRebuildDenseBytes(config: *const model_mod.ModelConfig, seq: u64, fwd: 
 /// cap, and every caching layer rebuilds the whole sequence.
 fn kvRebuildRowsCap(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
     // A QSA layer rebuilds only what a forward of this width cannot gather in place.
-    const qsa_rows: ?u64 = bills_policy.archHook("denseRebuildRows", u64, config, .{fwd});
+    const qsa_rows: ?u64 = if (bills_policy.billingOf(config).dense_rebuild_rows) |f| f(config, fwd) else null;
     if (config.swaRingTokens() == 0 and qsa_rows == null) return null;
     // A layer whose prefill attention reads the PACKED cache one dispatch at a
     // time (`transformer.fusedSdpaPrefillKv`) never rebuilds more than a
@@ -300,7 +300,7 @@ pub fn resolvePrefillChunk(
     ctx_kv_bytes: u64,
     hot_cache_ask: u64,
 ) u32 {
-    if (bills_policy.archHook("neutralChunkWidth", u32, config, .{})) |width| return contextNeutralChunk(config, kv_bits, ceiling, active_mem, width);
+    if (bills_policy.billingOf(config).neutral_chunk_width) |f| if (f(config)) |width| return contextNeutralChunk(config, kv_bits, ceiling, active_mem, width);
     const top: u32 = switch (settings_resolve.chunkBounds(config)) {
         .bounds => |b| if (b.max_given) b.max else settings_resolve.chunk_rung_top,
         .refused => settings_resolve.chunk_rung_top,
@@ -532,7 +532,7 @@ pub fn prefillChunkLoadLine(buf: []u8, config: *const model_mod.ModelConfig, pin
         const widest = bills_ledger.widestServedRung(config);
         return std.fmt.bufPrint(buf, "Prefill chunk: per request, up to {d} at a short prompt (the widest rung each request's bill admits); load-time fallback {d}\n", .{ widest, pinned }) catch null;
     }
-    if (bills_policy.archHook("prefillChunkLoadLine", []const u8, config, .{ buf, pinned, @as(usize, max) })) |line| return line;
+    if (bills_policy.billingOf(config).prefill_chunk_load_line) |f| if (f(config, buf, pinned, @as(usize, max))) |line| return line;
     if (pinned >= max) return null;
     return std.fmt.bufPrint(buf, "Prefill chunk: {d} tokens (memory-sized down from {d}; --prefill-chunk-max sets the most)\n", .{ pinned, max }) catch null;
 }
@@ -662,10 +662,10 @@ pub fn memoryContextAtChunk(config: *const model_mod.ModelConfig, kv_bits: u64, 
     if (config.longCtxGated()) {
         return maxSushiContextAtWidth(config, kv_bits, bills_policy.contextBudget(config, ceiling, active_mem), null, .{ .mtp_on = bills_policy.mtpHeadDefaultOn(config) });
     }
-    if (bills_policy.archHook("requestBillContextUpper", u32, config, .{})) |upper| {
+    if (bills_policy.billingOf(config).request_bill_context_upper) |f| if (f(config)) |upper| {
         return maxSushiContextUpTo(config, upper, kv_bits, bills_policy.contextBudget(config, ceiling, active_mem), chunk, .{});
-    }
-    if (bills_policy.archHook("memoryContext", u32, config, .{ kv_bits, ceiling, active_mem, chunk })) |ctx| return ctx;
+    };
+    if (bills_policy.billingOf(config).memory_context) |f| if (f(config, kv_bits, ceiling, active_mem, chunk)) |ctx| return ctx;
     //   KV cache: the arch's own caching-layer count and K/V widths, billed at the active kv-quant width.
     const per_tok: u64 = bills_policy.sessionBytesPerToken(config, kv_bits);
     return bills_policy.safeContextForBudget(
@@ -1046,7 +1046,7 @@ pub fn prefillRequestTermsWith(
     if (!config.reservesKvCapacity()) return .{};
     const kv_per_tok = bills_policy.kvBytesPerTokenAtBits(kv_dense_per_tok, kv_bits);
     const hold = bills_policy.requestHold(config, seq, max_tokens, chunk, getEffectiveContextLength(config), past);
-    const head_bits = if (mtp_on) bills_policy.archHook("headKvBits", u64, config, .{}) orelse bills_policy.defaultKvBits(config) else 0;
+    const head_bits = if (mtp_on) bills_policy.headKvBitsOrDefault(config) else 0;
     // The whole cache the request holds by its last row, reserved up front or grown to (`cacheCapacityTokens`).
     const storage = bills_policy.cacheStorageForHold(config, seq, kv_bits, warm, hold, mtp_on, head_bits, kv_per_tok);
     const reserved = storage.rows;
@@ -1124,7 +1124,7 @@ pub fn requestHeldBytes(
 ) u64 {
     var request = warm;
     request.ablated = warm.ablated or bills_policy.pricing_ablation;
-    if (bills_policy.archHook("requestBill", u64, config, .{ seq, max_tokens, kv_bits, chunk, request })) |bill| return bill;
+    if (bills_policy.billingOf(config).request_bill) |f| if (f(config, seq, max_tokens, kv_bits, chunk, request)) |bill| return bill;
     return requestPhasesFor(config, seq, max_tokens, kv_bits, chunk, warm).peak();
 }
 
@@ -1277,8 +1277,8 @@ pub fn prefillChunkCost(
 fn chunkCostLending(config: *const model_mod.ModelConfig, kv_bits: u64, width: u64, kv_len: u64, room: trunk.Room, lent: u64) u64 {
     // An arch whose forward's cap grows with the position it ends at prices the chunk as the forward it becomes;
     // an arch with a vision-arena floor (`chunkTransientFloor`) bounds the text transient from below.
-    const base = bills_policy.archHook("chunkTransientAt", u64, config, .{ kv_bits, width, kv_len }) orelse prefillTransientReserveAtKv(config, kv_bits, width, kv_len);
-    const floor = bills_policy.archHook("chunkTransientFloor", u64, config, .{}) orelse 0;
+    const base = (if (bills_policy.billingOf(config).chunk_transient_at) |f| f(config, kv_bits, width, kv_len) else null) orelse prefillTransientReserveAtKv(config, kv_bits, width, kv_len);
+    const floor = if (bills_policy.billingOf(config).chunk_transient_floor) |f| (f(config) orelse 0) else 0;
     const transient = @max(base, floor);
     return (transient -| lent) +| bills_policy.chunkGrowthBytes(config, kv_bits, width, kv_len, room);
 }
@@ -1394,7 +1394,7 @@ pub fn adaptiveChunkCost(config: *const model_mod.ModelConfig, kv_bits: u64, wid
 /// to come and the regrow's transient, which a later admission leaves free beside its own `needed` (its larger phase)
 /// because the regrow lands while that request is resident. The prefill chunk's transient is not in it.
 pub fn admissionCommitBytes(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) u64 {
-    const stored = bills_policy.archHook("commitBytes", u64, config, .{ prompt_len, max_tokens, kv_bits, chunk, warm.mtp_on, &getEffectiveContextLength }) orelse return 0;
+    const stored = (if (bills_policy.billingOf(config).commit_bytes) |f| f(config, prompt_len, max_tokens, kv_bits, chunk, warm.mtp_on, &getEffectiveContextLength) else null) orelse return 0;
     // The decode regrow (`decodeRegrowBytes`) starts from the capacity a restore holds, which the arch's hook is not given.
     // A request's end holds either the regrow's transient (MLX) or its commit's trim copy (Sushi Cooler), never both.
     return stored +| @max(decodeRegrowBytes(config, prompt_len, max_tokens, kv_bits, chunk, warm), commitTrimBytes(config, prompt_len, max_tokens, kv_bits, chunk, warm));
@@ -1895,7 +1895,7 @@ test "prefillTransientReserveAtKv uses billUplift16ths (16/16 on Cooler, no phan
                 cooler_cfg.model_type = registry.Mod(tag).config_types[0];
                 try testing.expect(cooler_side.onEngine(&cooler_cfg));
                 try testing.expectEqual(@as(u64, 16), bills_policy.billUplift16ths(&cooler_cfg, 512));
-                const credit: u64 = bills_policy.archHook("transientReserveCredit", u64, &cooler_cfg, .{@as(u64, 512)}) orelse 0;
+                const credit: u64 = if (bills_policy.billingOf(&cooler_cfg).transient_reserve_credit) |f| (f(&cooler_cfg, 512) orelse 0) else 0;
                 const extra = (forwardWidthBytes(&cooler_cfg, 8, 512, 512, false) -| credit) +
                     bills_machine.cadenceInflightBytes(bills_machine.mlx_mb_per_buffer);
                 const want_16 = prefillMemoryNeeded(

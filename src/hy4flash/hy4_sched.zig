@@ -960,7 +960,7 @@ test "hy4 parkSeat drops open verify and mark and resets the request instead of 
     try testing.expect(m.seats[0].req.verify == null);
     try testing.expect(!m.seats[0].req.marked);
     try testing.expectEqual(@as(usize, 0), m.seats[0].req.pos);
-    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[0].turn);
+    try testing.expectEqual(@import("../arch/prefix_controller.zig").Turn{}, m.seats[0].turn);
 
     // Case 2: open r.marked without r.verify.
     var req1: hy4_model.Request = .{ .gpa = testing.allocator };
@@ -974,7 +974,7 @@ test "hy4 parkSeat drops open verify and mark and resets the request instead of 
     try testing.expect(m.seats[0].req.verify == null);
     try testing.expect(!m.seats[0].req.marked);
     try testing.expectEqual(@as(usize, 0), m.seats[0].req.pos);
-    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[0].turn);
+    try testing.expectEqual(@import("../arch/prefix_controller.zig").Turn{}, m.seats[0].turn);
 }
 
 test "epoch-move suppression: hy4 grouped cost and gate skip samples when any batch slot moved epoch" {

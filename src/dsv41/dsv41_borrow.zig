@@ -883,7 +883,7 @@ test "dsv41 borrow: a forward on the engine runs under its own cap whether or no
             var config = try dsv41Config();
             const c = &config.dsv41.?;
             config.cooler.for_test = true;
-            PoolProbe.own = @import("../arch/cooler.zig").restCap(&config);
+            PoolProbe.own = @import("../arch/handle.zig").restCap(&config);
             _ = enterForward(4097, 4097, &config, c, PoolProbe.ops);
             try testing.expectEqual(c.forwardCap(4097, 4097), PoolProbe.own);
             _ = enterForward(1, 4098, &config, c, PoolProbe.ops);
@@ -1070,7 +1070,7 @@ test "dsv41 borrow: with decode on the engine of our own every forward installs 
             _ = endRequest(&config, PoolProbe.ops);
             try testing.expectEqual(sets, PoolProbe.own_sets);
             const want_rest: u64 = if (@import("../bills_ledger.zig").ledgerArch(&config)) 0 else c.forwardCap(verify_rows, 1);
-            try testing.expectEqual(want_rest, @import("../arch/cooler.zig").restCap(&config));
+            try testing.expectEqual(want_rest, @import("../arch/handle.zig").restCap(&config));
             // The unload trims the engine's pool and leaves it without a cap for the next load.
             _ = unloadModel(&config, PoolProbe.ops);
             try testing.expectEqual(@as(u64, std.math.maxInt(u64)), PoolProbe.own);
@@ -1264,7 +1264,7 @@ test "dsv41 borrow: the ledger bills the pool that is parked: MLX's decode pool,
     try testing.expect(config.expertPoolBytes() < cfg_mod.dsv41_pool_bytes);
     // What a request's end leaves the engine is what the ledger billed (0 when on the static ledger).
     const want_rest: u64 = if (@import("../bills_ledger.zig").ledgerArch(&config)) 0 else config.expertPoolBytes();
-    try testing.expectEqual(want_rest, @import("../arch/cooler.zig").restCap(&config));
+    try testing.expectEqual(want_rest, @import("../arch/handle.zig").restCap(&config));
 }
 
 test "the opt-out flag reaches a DeepSeek load's decode side through the parse and the settings stamp, and outranks a test's side" {
@@ -1304,7 +1304,7 @@ test "the opt-out flag reaches a DeepSeek load's decode side through the parse a
 }
 
 test "dsv41 borrow: a load's served warm runs its forwards under the warm budget, which its end lifts" {
-    const arch_state = @import("../arch/arch_state.zig");
+    const arch_state = @import("../arch/handle.zig");
     defer {
         warm_budget = false;
         warm_budget_set = false;

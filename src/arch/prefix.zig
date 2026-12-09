@@ -15,29 +15,42 @@ const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
 const registry = @import("registry.zig");
 const pc = @import("../prefix_cache.zig");
-const kv_quant = @import("../kv_quant.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const trunk = @import("../trunk.zig");
-const arch_state = @import("arch_state.zig");
+const arch_state = @import("handle.zig");
 
 const Tag = registry.Tag;
 const tags = std.enums.values(Tag);
+
+fn PT(comptime t: Tag) type {
+    return registry.Mod(t).PrefixTypes;
+}
+
+fn pt(comptime t: Tag) PT(t) {
+    return registry.Mod(t).prefix_traits;
+}
 
 fn P(comptime t: Tag) type {
     return registry.Mod(t).prefix;
 }
 
-fn Payload(comptime t: Tag, comptime name: []const u8) type {
-    return if (@hasDecl(P(t), name)) @field(P(t), name) else void;
+const PayloadKind = enum { state, rows, cache_state };
+
+fn Payload(comptime t: Tag, comptime which: PayloadKind) type {
+    return switch (which) {
+        .state => PT(t).State,
+        .rows => PT(t).Rows,
+        .cache_state => PT(t).CacheState,
+    };
 }
 
-fn ByTag(comptime name: []const u8) type {
+fn ByTag(comptime which: PayloadKind) type {
     var names: [tags.len][]const u8 = undefined;
     var types: [tags.len]type = undefined;
     for (tags, &names, &types) |t, *n, *ty| {
         n.* = @tagName(t);
-        ty.* = Payload(t, name);
+        ty.* = Payload(t, which);
     }
     return @Union(.auto, Tag, &names, &types, &@splat(.{}));
 }
@@ -63,9 +76,9 @@ pub fn has(comptime name: []const u8) bool {
 }
 
 /// The restore target of an arch whose state is not SSM entries: one prong per enabled arch, void where it has none.
-pub const State = ByTag("State");
+pub const State = ByTag(.state);
 
-const RowsUnion = ByTag("Rows");
+const RowsUnion = ByTag(.rows);
 
 /// A lookup target holding the arch's state.
 pub fn recurrent(comptime name: []const u8, state: anytype) pc.Recurrent {
@@ -132,7 +145,7 @@ pub const Rows = struct {
     /// The checkpoints these rows can restore from: `cps` without those past the rows, the rest freed.
     pub fn keepCheckpoints(self: *const Rows, allocator: std.mem.Allocator, cps: []trunk.SSMCheckpoint) []trunk.SSMCheckpoint {
         switch (self.v) {
-            inline else => |r, t| if (comptime isVoid(@TypeOf(r))) unreachable else return P(t).keepThrough(allocator, cps, r.len),
+            inline else => |r, t| if (comptime isVoid(@TypeOf(r))) unreachable else return pt(t).keep_through.?(allocator, cps, r.len),
         }
     }
 
@@ -149,7 +162,7 @@ pub const Rows = struct {
         s: mlx.mlx_stream,
     ) !kv_disk_cache.PersistOutcome {
         switch (self.v) {
-            inline else => |*r, t| if (comptime isVoid(@TypeOf(r.*))) unreachable else return P(t).persistRows(d, r, tokens, has_tools, media, cps, dflash, whole, s),
+            inline else => |*r, t| if (comptime isVoid(@TypeOf(r.*))) unreachable else return pt(t).persist_rows.?(d, r, tokens, has_tools, media, cps, dflash, whole, s),
         }
     }
 };
@@ -161,7 +174,7 @@ pub const CacheState = blk: {
     var attrs: [tags.len]std.lang.Type.Struct.FieldAttributes = undefined;
     for (tags, &names, &types, &attrs) |t, *n, *ty, *a| {
         n.* = @tagName(t);
-        ty.* = Payload(t, "CacheState");
+        ty.* = Payload(t, .cache_state);
         a.* = .{ .default_value_ptr = defaultOf(ty.*) };
     }
     break :blk @Struct(.auto, null, &names, &types, &attrs);
@@ -169,25 +182,20 @@ pub const CacheState = blk: {
 
 /// A record an arch keeps beside the cache's entries (a live state's): its tokens, readiness, tools flag, KV width,
 /// and media boundary.
-pub const LiveRecord = struct {
-    tokens: []const u32,
-    has_tools: bool,
-    quant: kv_quant.KVQuantConfig = .dense,
-    vision_key: u64 = 0,
-    media_start: ?usize = null,
-    ready: bool = true,
-};
+pub const LiveRecord = @import("traits.zig").LiveRecord;
 
-/// The `i`th such record over every enabled arch; null past the last. An arch that keeps none has no `liveRecord`.
+/// The `i`th such record over every enabled arch; null past the last. An arch that keeps none has no `live_record`.
 pub fn liveRecord(cs: *const CacheState, i: usize) ?LiveRecord {
     var at = i;
     inline for (tags) |t| {
-        if (comptime !isVoid(Payload(t, "CacheState")) and @hasDecl(P(t), "liveRecord")) {
-            var n: usize = 0;
-            while (P(t).liveRecord(&@field(cs, @tagName(t)), n)) |r| : (n += 1) {
-                if (n == at) return r;
+        if (comptime !isVoid(Payload(t, .cache_state))) {
+            if (comptime pt(t).live_record) |f| {
+                var n: usize = 0;
+                while (f(&@field(cs, @tagName(t)), n)) |r| : (n += 1) {
+                    if (n == at) return r;
+                }
+                at -= n;
             }
-            at -= n;
         }
     }
     return null;
@@ -195,20 +203,20 @@ pub fn liveRecord(cs: *const CacheState, i: usize) ?LiveRecord {
 
 pub fn deinitCacheState(cs: *CacheState, allocator: std.mem.Allocator) void {
     inline for (tags) |t| {
-        if (comptime !isVoid(Payload(t, "CacheState"))) @field(cs, @tagName(t)).deinit(allocator);
+        if (comptime !isVoid(Payload(t, .cache_state))) @field(cs, @tagName(t)).deinit(allocator);
     }
 }
 
 pub fn reset(s: State) void {
     switch (s) {
-        inline else => |p, t| if (comptime isVoid(@TypeOf(p))) unreachable else P(t).reset(p),
+        inline else => |p, t| if (comptime isVoid(@TypeOf(p))) unreachable else pt(t).reset.?(p),
     }
 }
 
 /// Feeds the restored request state into a restore-tape digest; an arch without the hook adds nothing.
 pub fn stateDigest(s: State, h: *std.crypto.hash.sha2.Sha256, st: mlx.mlx_stream) !void {
     switch (s) {
-        inline else => |p, t| if (comptime isVoid(@TypeOf(p))) unreachable else if (comptime @hasDecl(P(t), "stateDigest")) try P(t).stateDigest(p, h, st),
+        inline else => |p, t| if (comptime isVoid(@TypeOf(p))) unreachable else if (comptime pt(t).state_digest) |f| try f(p, h, st),
     }
 }
 
@@ -216,8 +224,8 @@ pub fn stateDigest(s: State, h: *std.crypto.hash.sha2.Sha256, st: mlx.mlx_stream
 pub fn headDigest(xfm: *trunk.Trunk, h: *std.crypto.hash.sha2.Sha256, st: mlx.mlx_stream) !bool {
     switch (registry.handleOf(xfm)) {
         inline else => |m, t| {
-            if (comptime !@hasDecl(P(t), "headDigest")) return false;
-            try P(t).headDigest(m, h, st);
+            const f = (comptime pt(t).head_digest) orelse return false;
+            try f(m, h, st);
             return true;
         },
     }
@@ -227,20 +235,20 @@ pub fn headDigest(xfm: *trunk.Trunk, h: *std.crypto.hash.sha2.Sha256, st: mlx.ml
 /// anything is touched.
 pub fn liveVariant(s: State) bool {
     switch (s) {
-        inline else => |p, t| return if (comptime @hasDecl(P(t), "liveVariant")) P(t).liveVariant(p) else false,
+        inline else => |p, t| return if (comptime pt(t).live_variant) |f| f(p) else false,
     }
 }
 
 pub fn checkLent(s: State) !void {
     switch (s) {
-        inline else => |p, t| if (comptime isVoid(@TypeOf(p))) unreachable else if (comptime @hasDecl(P(t), "checkLent")) try P(t).checkLent(p),
+        inline else => |p, t| if (comptime isVoid(@TypeOf(p))) unreachable else if (comptime pt(t).check_lent) |f| try f(p),
     }
 }
 
 /// The request's state is about to be replaced: what the arch keeps of the last one reaches SSD first.
 pub fn handover(hc: *pc.HotPrefixCache, s: State, st: mlx.mlx_stream) void {
     switch (s) {
-        inline else => |p, t| if (comptime isVoid(@TypeOf(p))) unreachable else if (comptime @hasDecl(P(t), "handover")) P(t).handover(hc, p, st),
+        inline else => |p, t| if (comptime isVoid(@TypeOf(p))) unreachable else if (comptime pt(t).handover) |f| f(hc, p, st),
     }
 }
 
@@ -259,14 +267,14 @@ pub fn rollbackLive(
     switch (s) {
         inline else => |p, t| {
             if (comptime isVoid(@TypeOf(p))) unreachable;
-            if (comptime !@hasDecl(P(t), "rollbackLive")) return null;
-            return P(t).rollbackLive(hc, p, target_cache, target_moe_seq_offset, st, prompt_ids, has_tools, media_limits, ram_match);
+            const f = (comptime pt(t).rollback_live) orelse return null;
+            return f(hc, p, target_cache, target_moe_seq_offset, st, prompt_ids, has_tools, media_limits, ram_match);
         },
     }
 }
 
 /// The SSD arm for the arch's restore target. Null falls back to the cold path: an arch with a state never
-/// restores through the dense chunks. `stepped`: an arch that reads a point in place (`planDiskRestore`) plans the
+/// restores through the dense chunks. `stepped`: an arch that reads a point in place (`plan_disk_restore`) plans the
 /// restore and leaves it pending on `hc`; any other restores whole.
 pub fn restoreDisk(
     hc: *pc.HotPrefixCache,
@@ -284,10 +292,10 @@ pub fn restoreDisk(
     switch (s) {
         inline else => |p, t| {
             if (comptime isVoid(@TypeOf(p))) unreachable;
-            if (comptime @hasDecl(P(t), "planDiskRestore")) {
-                if (stepped) return P(t).planDiskRestore(hc, d, p, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
+            if (comptime pt(t).plan_disk_restore) |f| {
+                if (stepped) return f(hc, d, p, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
             }
-            return P(t).restoreDisk(hc, d, p, target_cache, ram_eff, prompt_ids, has_tools, media_limits, dflash_target, st);
+            return pt(t).restore_disk.?(hc, d, p, target_cache, ram_eff, prompt_ids, has_tools, media_limits, dflash_target, st);
         },
     }
 }
@@ -298,7 +306,7 @@ pub fn restoreEntry(hc: *pc.HotPrefixCache, s: State, e: *pc.Entry, restore_cap:
     switch (s) {
         inline else => |p, t| {
             if (comptime isVoid(@TypeOf(p))) unreachable;
-            return P(t).restoreEntry(hc, p, e, restore_cap, prompt_ids);
+            return pt(t).restore_entry.?(hc, p, e, restore_cap, prompt_ids);
         },
     }
 }
@@ -307,7 +315,7 @@ pub fn restoreEntry(hc: *pc.HotPrefixCache, s: State, e: *pc.Entry, restore_cap:
 pub fn ownsState(config: *const model.ModelConfig) bool {
     const tag = registry.ofModelType(config.model_type) orelse return false;
     switch (tag) {
-        inline else => |t| return comptime @hasDecl(P(t), "State"),
+        inline else => |t| return comptime !isVoid(Payload(t, .state)),
     }
 }
 
@@ -315,7 +323,7 @@ pub fn ownsState(config: *const model.ModelConfig) bool {
 pub fn checkpointsRequired(config: *const model.ModelConfig) bool {
     const tag = registry.ofModelType(config.model_type) orelse return false;
     switch (tag) {
-        inline else => |t| return if (comptime @hasDecl(P(t), "checkpointsRequired")) P(t).checkpointsRequired(config) else false,
+        inline else => |t| return if (comptime registry.Mod(t).billing_traits.checkpoints_required) |f| f(config) else false,
     }
 }
 
@@ -323,19 +331,19 @@ pub fn checkpointsRequired(config: *const model.ModelConfig) bool {
 /// prefill reads the next chunk's rows ahead.
 pub fn restorePointModel(xfm: *trunk.Trunk) bool {
     switch (registry.handleOf(xfm)) {
-        inline else => |m, t| return if (comptime @hasDecl(P(t), "restorePointModel")) P(t).restorePointModel(m) else false,
+        inline else => |m, t| return if (comptime pt(t).restore_point_model) |f| f(m) else false,
     }
 }
 
 /// How a loaded model's RAM prefix tier holds reusable state:
 /// `.snapshots` = detached copies inside `HotPrefixCache.entries`;
 /// `.seats` = live per-seat request state parked in-place (served Hy4-Flash / Step-5).
-pub const RamBacking = enum { snapshots, seats };
+pub const RamBacking = @import("traits.zig").RamBacking;
 
 /// How `xfm`'s RAM prefix tier stores reusable state.
 pub fn ramBacking(xfm: *trunk.Trunk) RamBacking {
     switch (registry.handleOf(xfm)) {
-        inline else => |m, t| return if (comptime @hasDecl(P(t), "ramBacking")) P(t).ramBacking(m) else .snapshots,
+        inline else => |m, t| return if (comptime pt(t).ram_backing) |f| f(m) else .snapshots,
     }
 }
 
@@ -343,7 +351,7 @@ pub fn ramBacking(xfm: *trunk.Trunk) RamBacking {
 /// empty, currently held by an active request, or the arch has no seated backing.
 pub fn parkedSeatBytes(xfm: *trunk.Trunk, seat_idx: usize) ?u64 {
     switch (registry.handleOf(xfm)) {
-        inline else => |m, t| return if (comptime @hasDecl(P(t), "parkedSeatBytes")) P(t).parkedSeatBytes(m, seat_idx) else null,
+        inline else => |m, t| return if (comptime pt(t).parked_seat_bytes) |f| f(m, seat_idx) else null,
     }
 }
 
@@ -351,7 +359,7 @@ pub fn parkedSeatBytes(xfm: *trunk.Trunk, seat_idx: usize) ?u64 {
 /// forward, so the arch may share its rows. Null for a model that checkpoints by other means.
 pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, pos: usize, to_ssd: bool) !?trunk.SSMCheckpoint {
     switch (registry.handleOf(xfm)) {
-        inline else => |m, t| return if (comptime @hasDecl(P(t), "captureCheckpoint")) try P(t).captureCheckpoint(allocator, m, ctx, pos, to_ssd) else null,
+        inline else => |m, t| return if (comptime pt(t).capture_checkpoint) |f| try f(allocator, m, ctx, pos, to_ssd) else null,
     }
 }
 
@@ -359,7 +367,7 @@ pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *trunk.Trunk, ctx: *
 /// keeps none beside its KV cache.
 pub fn rowCaps(xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, into: *@FieldType(trunk.Room, "rows")) !void {
     switch (registry.handleOf(xfm)) {
-        inline else => |m, t| if (comptime @hasDecl(P(t), "rowCaps")) try P(t).rowCaps(m, ctx, into),
+        inline else => |m, t| if (comptime pt(t).row_caps) |f| try f(m, ctx, into),
     }
 }
 
@@ -367,7 +375,7 @@ pub fn rowCaps(xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, into: *@FieldTyp
 /// made that long now, as the KV cache is made its reservation. No-op where the arch keeps none.
 pub fn bindRows(xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, end: usize) !void {
     switch (registry.handleOf(xfm)) {
-        inline else => |m, t| if (comptime @hasDecl(P(t), "bindRows")) try P(t).bindRows(m, ctx, end),
+        inline else => |m, t| if (comptime pt(t).bind_rows) |f| try f(m, ctx, end),
     }
 }
 
@@ -375,7 +383,7 @@ pub fn bindRows(xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, end: usize) !vo
 pub fn checkpointMax(config: *const model.ModelConfig, global: u32) u32 {
     const tag = registry.ofModelType(config.model_type) orelse return global;
     switch (tag) {
-        inline else => |t| return if (comptime @hasDecl(P(t), "checkpointMax")) P(t).checkpointMax(global) else global,
+        inline else => |t| return if (comptime pt(t).checkpoint_max) |f| f(global) else global,
     }
 }
 
@@ -383,7 +391,7 @@ pub fn checkpointMax(config: *const model.ModelConfig, global: u32) u32 {
 pub fn diskCheckpointCap(config: *const model.ModelConfig) ?u32 {
     const tag = registry.ofModelType(config.model_type) orelse return null;
     switch (tag) {
-        inline else => |t| return if (comptime @hasDecl(P(t), "disk_checkpoint_cap")) P(t).disk_checkpoint_cap else null,
+        inline else => |t| return pt(t).disk_checkpoint_cap,
     }
 }
 
@@ -395,7 +403,7 @@ pub const arraysOn = @import("../cooler_side.zig").stream;
 pub fn holdsOffGridPoints(config: *const model.ModelConfig) bool {
     const tag = registry.ofModelType(config.model_type) orelse return false;
     return switch (tag) {
-        inline else => |t| comptime @hasDecl(P(t), "holds_off_grid_points") and P(t).holds_off_grid_points,
+        inline else => |t| registry.Mod(t).billing_traits.holds_off_grid_points,
     };
 }
 
@@ -403,7 +411,7 @@ pub fn holdsOffGridPoints(config: *const model.ModelConfig) bool {
 pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const model.ModelConfig, tier: *kv_disk_cache.DiskTier) !void {
     const tag = registry.ofModelType(config.model_type) orelse return;
     switch (tag) {
-        inline else => |t| if (comptime @hasDecl(P(t), "setDiskGrownSpec")) try P(t).setDiskGrownSpec(allocator, config, tier),
+        inline else => |t| if (comptime pt(t).set_disk_grown_spec) |f| try f(allocator, config, tier),
     }
 }
 
@@ -417,6 +425,7 @@ pub const Traits = struct {
 };
 
 pub fn traits(config: *const model.ModelConfig, ram_enabled: bool) Traits {
+    assertContracts();
     const arch_config = @import("config.zig");
     const state_beside_kv = arch_config.fact(config, "state_beside_kv");
     const long_ctx = config.longCtxGated();
@@ -434,49 +443,45 @@ pub fn traits(config: *const model.ModelConfig, ram_enabled: bool) Traits {
     };
 }
 
-comptime {
-    const arch_config = @import("config.zig");
-    for (tags) |t| {
-        const Mod = registry.Mod(t);
-        const Pref = Mod.prefix;
-        const owns_state = @hasDecl(Pref, "State");
-        const owns_rows = @hasDecl(Pref, "Rows");
-        const has_grown_spec = @hasDecl(Pref, "setDiskGrownSpec");
-        const facts = if (@hasDecl(Mod, "config_facts")) Mod.config_facts else arch_config.Facts{};
+/// Compile-time check of every enabled arch's `prefix_traits` contract. Called from GPU-tier entrypoints
+/// (`traits`, `registry_test`) rather than a top-level `comptime` block so MLX-free host-tier tests that
+/// only inspect `CacheState` or `checkpointsRequired` do not materialize GPU prefix hooks.
+pub fn assertContracts() void {
+    comptime {
+        const arch_config = @import("config.zig");
+        for (tags) |t| {
+            const Mod = registry.Mod(t);
+            const pref = pt(t);
+            const owns_state = !isVoid(Payload(t, .state));
+            const owns_rows = !isVoid(Payload(t, .rows));
+            const has_grown_spec = pref.set_disk_grown_spec != null;
+            const facts = if (@hasDecl(Mod, "config_facts")) Mod.config_facts else arch_config.Facts{};
 
-        if (owns_state) {
-            for (.{ "reset", "restoreDisk", "restoreEntry", "stateDigest" }) |hook| {
-                if (!@hasDecl(Pref, hook)) @compileError(@tagName(t) ++ " declares prefix.State without " ++ hook);
+            if (owns_state) {
+                if (pref.reset == null) @compileError(@tagName(t) ++ " declares prefix_traits State without reset");
+                if (pref.restore_disk == null) @compileError(@tagName(t) ++ " declares prefix_traits State without restore_disk");
+                if (pref.restore_entry == null) @compileError(@tagName(t) ++ " declares prefix_traits State without restore_entry");
+                if (pref.state_digest == null) @compileError(@tagName(t) ++ " declares prefix_traits State without state_digest");
+            }
+            if (owns_rows) {
+                if (pref.keep_through == null) @compileError(@tagName(t) ++ " declares prefix_traits Rows without keep_through");
+                if (pref.persist_rows == null) @compileError(@tagName(t) ++ " declares prefix_traits Rows without persist_rows");
+            }
+            // Every arch with grown-row restore points (`State` + `set_disk_grown_spec`) keeps its state beside KVCache
+            // and needs a >= 64 SSD checkpoint cap for 8192-token grids out to 1M context.
+            if (owns_state and has_grown_spec) {
+                if (!facts.state_beside_kv)
+                    @compileError(@tagName(t) ++ " declares State + set_disk_grown_spec without config_facts.state_beside_kv = true");
+                if (pref.disk_checkpoint_cap == null or pref.disk_checkpoint_cap.? < 64)
+                    @compileError(@tagName(t) ++ " declares State + set_disk_grown_spec without prefix_traits.disk_checkpoint_cap >= 64");
+            }
+            // Any arch declaring custom `ram_backing` must be SSD-first capable or long-context gated.
+            if (pref.ram_backing != null) {
+                if (!(facts.ssd_first_capable or facts.long_ctx_gated))
+                    @compileError(@tagName(t) ++ " declares prefix_traits.ram_backing without ssd_first_capable or long_ctx_gated");
             }
         }
-        if (owns_rows) {
-            for (.{ "keepThrough", "persistRows" }) |hook| {
-                if (!@hasDecl(Pref, hook)) @compileError(@tagName(t) ++ " declares prefix.Rows without " ++ hook);
-            }
-        }
-        // Every arch with grown-row restore points (`State` + `setDiskGrownSpec`) keeps its state beside KVCache
-        // and needs a >= 64 SSD checkpoint cap for 8192-token grids out to 1M context.
-        if (owns_state and has_grown_spec) {
-            if (!facts.state_beside_kv)
-                @compileError(@tagName(t) ++ " declares State + setDiskGrownSpec without config_facts.state_beside_kv = true");
-            if (!@hasDecl(Pref, "disk_checkpoint_cap") or Pref.disk_checkpoint_cap < 64)
-                @compileError(@tagName(t) ++ " declares State + setDiskGrownSpec without prefix.disk_checkpoint_cap >= 64");
-        }
-        // Any arch declaring custom `ramBacking` must be SSD-first capable or long-context gated.
-        if (@hasDecl(Pref, "ramBacking")) {
-            if (!(facts.ssd_first_capable or facts.long_ctx_gated))
-                @compileError(@tagName(t) ++ " declares prefix.ramBacking without ssd_first_capable or long_ctx_gated");
-        }
     }
-}
-
-// The hooks below serve the archs whose prefill checkpoints a slot request (`captureRequest`); every call sits behind
-// a request `prefillRequest` returned, so a build with no such arch never reaches one.
-fn requestHook(comptime name: []const u8, comptime R: type, args: anytype) R {
-    inline for (tags) |t| {
-        if (comptime @hasDecl(P(t), name)) return @call(.auto, @field(P(t), name), args);
-    }
-    @panic("no arch keeps a slot request");
 }
 
 /// The forward context's request when its arch's prefill chunks and checkpoints by it; null otherwise (an arch whose
@@ -484,7 +489,7 @@ fn requestHook(comptime name: []const u8, comptime R: type, args: anytype) R {
 pub fn prefillRequest(ctx: *const trunk.ForwardCtx) ?arch_state.RequestRef {
     const request = arch_state.requestOf(ctx) orelse return null;
     switch (request.arch()) {
-        inline else => |t| return if (comptime @hasDecl(P(t), "captureRequest")) request else null,
+        inline else => |t| return if (comptime pt(t).capture_request != null) request else null,
     }
 }
 
@@ -494,8 +499,8 @@ pub fn captureRequest(allocator: std.mem.Allocator, request: arch_state.RequestR
     switch (request.member) {
         inline else => |r, m| {
             const t = @field(Tag, @tagName(m));
-            if (comptime !@hasDecl(P(t), "captureRequest")) unreachable;
-            return P(t).captureRequest(allocator, r, pos, s);
+            const f = (comptime pt(t).capture_request) orelse unreachable;
+            return f(allocator, r, pos, s);
         },
     }
 }
@@ -504,34 +509,46 @@ pub fn captureRequest(allocator: std.mem.Allocator, request: arch_state.RequestR
 pub fn restorableCheckpoint(request: ?arch_state.RequestRef, pos: usize) bool {
     const r = request orelse return true;
     switch (r.arch()) {
-        inline else => |t| return if (comptime @hasDecl(P(t), "restorableAt")) P(t).restorableAt(pos) else true,
+        inline else => |t| return if (comptime pt(t).restorable_at) |f| f(pos) else true,
     }
 }
 
 /// The absolute-position grid a request's prefill chunks on.
 pub fn requestCheckpointStride() usize {
-    return requestHook("requestCheckpointStride", usize, .{});
+    inline for (tags) |t| {
+        if (comptime pt(t).request_checkpoint_stride) |f| return f();
+    }
+    @panic("no arch keeps a slot request");
 }
 
 /// The grid its checkpoints are kept on.
 pub fn requestCaptureStride() usize {
-    return requestHook("requestCaptureStride", usize, .{});
+    inline for (tags) |t| {
+        if (comptime pt(t).request_capture_stride) |f| return f();
+    }
+    @panic("no arch keeps a slot request");
 }
 
 /// Tail tokens the chunk loop holds back for the final checkpoint, for a prompt of `prompt_len` starting at `offset`.
 pub fn requestCaptureBackoff(cap: u32, offset: usize, prompt_len: usize) usize {
-    return requestHook("requestCaptureBackoff", usize, .{ cap, offset, prompt_len });
+    inline for (tags) |t| {
+        if (comptime pt(t).request_capture_backoff) |f| return f(cap, offset, prompt_len);
+    }
+    @panic("no arch keeps a slot request");
 }
 
 /// The end of the next prefill chunk, which lands on every grid point.
 pub fn requestChunkEnd(pos: usize, prefix_len: usize, default_chunk: usize, grid: usize, offset: usize, adaptive_width: bool) usize {
-    return requestHook("requestChunkEnd", usize, .{ pos, prefix_len, default_chunk, grid, offset, adaptive_width });
+    inline for (tags) |t| {
+        if (comptime pt(t).request_chunk_end) |f| return f(pos, prefix_len, default_chunk, grid, offset, adaptive_width);
+    }
+    @panic("no arch keeps a slot request");
 }
 
 /// The stored-state layout the SSD namespace is keyed by, when the loaded arch names more than the config's own tag.
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const model.ModelConfig, model_dir: []const u8, xfm: *trunk.Trunk) !?[]u8 {
     switch (registry.handleOf(xfm)) {
-        inline else => |_, t| return if (comptime @hasDecl(P(t), "diskLayoutKey")) P(t).diskLayoutKey(allocator, config, model_dir, xfm) else null,
+        inline else => |_, t| return if (comptime pt(t).disk_layout_key) |f| f(allocator, config, model_dir, xfm) else null,
     }
 }
 
@@ -539,7 +556,7 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const model.ModelCon
 /// blind: an arch with no in-checkpoint head declines every snapshot.
 pub fn adoptSpecHead(xfm: *trunk.Trunk, plan: pc.SpecAdopt, snap: *const pc.DflashSnap, base_pos: *usize) ?usize {
     switch (registry.handleOf(xfm)) {
-        inline else => |m, t| return if (comptime @hasDecl(P(t), "adoptSpecHead")) P(t).adoptSpecHead(m, plan, snap, base_pos) else null,
+        inline else => |m, t| return if (comptime pt(t).adopt_spec_head) |f| f(m, plan, snap, base_pos) else null,
     }
 }
 
@@ -687,19 +704,19 @@ test "the dispatch unions have one prong per enabled arch, in registry order" {
     inline for (names, tags) |name, t| try std.testing.expectEqualStrings(@tagName(t), name);
 }
 
-test "every enabled arch has a prefix module, and only the archs with the state declare it" {
+test "every enabled arch has a prefix_traits contract, and only the archs with the state declare it" {
     inline for (tags) |t| {
-        const owns_rows = comptime @hasDecl(P(t), "Rows");
-        const owns_state = comptime @hasDecl(P(t), "State");
-        try std.testing.expectEqual(owns_rows, comptime !isVoid(Payload(t, "Rows")));
-        try std.testing.expectEqual(owns_state, comptime !isVoid(Payload(t, "State")));
-        // A restore target without its hooks would fall through the dispatch at runtime.
-        if (owns_state) inline for (.{ "reset", "restoreDisk", "restoreEntry" }) |hook| {
-            if (!@hasDecl(P(t), hook)) @compileError(@tagName(t) ++ " declares State without " ++ hook);
-        };
-        if (owns_rows) inline for (.{ "keepThrough", "persistRows" }) |hook| {
-            if (!@hasDecl(P(t), hook)) @compileError(@tagName(t) ++ " declares Rows without " ++ hook);
-        };
+        const pref = pt(t);
+        const owns_rows = comptime !isVoid(Payload(t, .rows));
+        const owns_state = comptime !isVoid(Payload(t, .state));
+        try std.testing.expectEqual(owns_rows, comptime @hasDecl(P(t), "Rows"));
+        try std.testing.expectEqual(owns_state, comptime @hasDecl(P(t), "State"));
+        if (owns_state) {
+            try std.testing.expect(pref.reset != null and pref.restore_disk != null and pref.restore_entry != null);
+        }
+        if (owns_rows) {
+            try std.testing.expect(pref.keep_through != null and pref.persist_rows != null);
+        }
     }
 }
 

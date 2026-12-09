@@ -1,7 +1,7 @@
 const std = @import("std");
 const test_note = @import("test_note.zig");
 const arch_handle = @import("arch/handle.zig");
-const arch_kernels = @import("arch/kernels.zig");
+const arch_kernels = @import("arch/config.zig");
 const trunk = @import("trunk.zig");
 const model_mod = @import("model.zig");
 const model_registry_mod = @import("model_registry.zig");
@@ -854,7 +854,7 @@ pub fn memoryAdmitFilter(sch: *Scheduler, admit_idx: []const usize, admitted_out
         // A model with no handle is not loaded, except where a test's own bill hook stands in for the load.
         if (s.model.handle == null and numbers_fn == null) continue;
         const policy = @import("bills_policy.zig");
-        const pricing = policy.priceAblation(@import("arch/adaptive.zig").requestAblated(&s.request));
+        const pricing = policy.priceAblation(@import("arch/handle.zig").requestAblated(&s.request));
         defer policy.pricing_ablation = pricing;
         domains[i] = cfg.static_ledger;
         if (cfg.static_ledger != null) {

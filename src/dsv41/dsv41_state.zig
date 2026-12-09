@@ -2,7 +2,7 @@
 //! requests, and the streams its routed experts come through. They live in `Trunk.arch_state.dsv41` (`arch/arch_state.zig`).
 const std = @import("std");
 const trunk = @import("../trunk.zig");
-const arch_state = @import("../arch/arch_state.zig");
+const arch_state = @import("../arch/handle.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_stream = @import("dsv41_stream.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");

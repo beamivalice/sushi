@@ -18,9 +18,9 @@ const log = @import("../log.zig");
 const tp = @import("../tp.zig");
 const services_mod = @import("../scheduler/services.zig");
 const arch_handle = @import("../arch/handle.zig");
-const arch_load = @import("../arch/load.zig");
-const arch_state = @import("../arch/arch_state.zig");
-const arch_cooler = @import("../arch/cooler.zig");
+const arch_load = @import("../arch/handle.zig");
+const arch_state = @import("../arch/handle.zig");
+const arch_cooler = @import("../arch/handle.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 
 const exl3_kernels = @import("sushi_exl3").kernels;

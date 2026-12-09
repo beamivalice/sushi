@@ -138,7 +138,7 @@ fn warmEnteredOnLoaded(cooler: *Load, drafter: ?@import("generate.zig").MtpHeadR
     defer job.end();
     var pipelines = cooler_lifecycle.beginPipelines(io, cooler.a, &cooler.config);
     defer if (pipelines) |*p| p.deinit();
-    @import("arch/cooler.zig").warmBegins(cooler.xfm);
+    @import("arch/handle.zig").warmBegins(cooler.xfm);
     const before = cooler_warm.runs_for_test;
     mlx.fault.arm(1);
     const r = cooler_warm.warmServed(io, cooler.a, cooler.xfm, drafter);
@@ -180,7 +180,7 @@ fn warmEnteredOpts(comptime C: type, dir: []const u8, opts: WarmOpts) !WarmEnter
     const kv = @import("bills_policy.zig").kvCacheForLaunch(&cooler.config, null).config;
     try cooler.xfm.cache.reinit(cooler.config.num_hidden_layers, kv);
     const mtp_on = cooler.mtpOn();
-    if (mtp_on) _ = try @import("arch/arch_state.zig").buildDraftRerank(cooler.xfm);
+    if (mtp_on) _ = try @import("arch/handle.zig").buildDraftRerank(cooler.xfm);
     const policy = @import("mtp_policy.zig");
     const verify_cap: ?u32 = if (mtp_on) @min(policy.resolveMtpDepthCapForProfile(0, .generic), policy.mtpVerifyDraftsMax(&cooler.config)) else null;
     // Settle the manifest before `openLedger` (matching `LoadTransaction.settlePipelines`) so `settledScope()` and
@@ -189,7 +189,7 @@ fn warmEnteredOpts(comptime C: type, dir: []const u8, opts: WarmOpts) !WarmEnter
     var pipelines = cooler_lifecycle.beginPipelines(io, cooler.a, &cooler.config);
     defer if (pipelines) |*p| p.deinit();
     try cooler_lifecycle.openLedger(&cooler.config, cooler.xfm, cooler.before, true, null);
-    @import("arch/cooler.zig").warmBegins(cooler.xfm);
+    @import("arch/handle.zig").warmBegins(cooler.xfm);
 
     const drafter = @import("generate.zig").MtpHeadRef.fromModel(cooler.xfm, verify_cap != null, null);
     const before = cooler_warm.runs_for_test;

@@ -649,7 +649,7 @@ pub const Tower = struct {
             @import("../log.zig").info("[vision] engine tower: pipelines made from the manifest, no warm\n", .{});
             return;
         }
-        const making = @import("../arch/cooler.zig").making(true).?;
+        const making = @import("../arch/handle.zig").making(true).?;
         defer making.end();
         const io_util = @import("../io_util.zig");
         var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
@@ -1156,12 +1156,12 @@ fn buildDummyVisionWeights(allocator: std.mem.Allocator, v: step5_config.VisionC
     var buf: [168]u8 = undefined;
     for (0..v.layers) |i| {
         const blk_names = [_][]const u8{
-            "ln_1.weight",       "ln_1.bias",
-            "attn.in_proj_weight", "attn.in_proj_bias",
+            "ln_1.weight",          "ln_1.bias",
+            "attn.in_proj_weight",  "attn.in_proj_bias",
             "attn.out_proj.weight", "attn.out_proj.bias",
-            "ln_2.weight",       "ln_2.bias",
-            "mlp.c_fc.weight",   "mlp.c_fc.bias",
-            "mlp.c_proj.weight", "mlp.c_proj.bias",
+            "ln_2.weight",          "ln_2.bias",
+            "mlp.c_fc.weight",      "mlp.c_fc.bias",
+            "mlp.c_proj.weight",    "mlp.c_proj.bias",
         };
         for (blk_names) |leaf| {
             try putDummyWeight(&w, try std.fmt.bufPrint(&buf, "vision_model.transformer.resblocks.{d}.{s}", .{ i, leaf }));

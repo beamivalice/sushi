@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const media_mode = @import("arch/media_mode.zig");
+const media_mode = @import("arch/chat.zig");
 const effort_mod = @import("effort.zig");
 const arch_chat = @import("arch/chat.zig");
 const template_engine = @import("template/template.zig");

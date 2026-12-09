@@ -78,7 +78,7 @@ fn runCli(init: std.process.Init) !void {
         settleDeviceReads();
     }
     // Resolve lazily-cached env reads on the main thread before other threads exist.
-    @import("arch/kernels.zig").warmEnvCaches();
+    @import("arch/config.zig").warmEnvCaches();
 
     // mlx-c's default handler exits the process; latch MLX failures instead (#353).
     mlx.installErrorHandler();

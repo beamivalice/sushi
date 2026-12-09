@@ -37,11 +37,11 @@ test {
     _ = @import("memory_bill.zig");
     _ = @import("memory_bill_test.zig");
     _ = @import("arch/chat.zig");
-    _ = @import("arch/packs.zig");
-    _ = @import("arch/seats.zig");
+    _ = @import("arch/config.zig");
     _ = @import("arch/prefix_controller.zig");
     _ = @import("arch/flags.zig");
     _ = @import("arch/memory_bill.zig");
+    _ = @import("arch/traits.zig");
     _ = @import("expert_drop.zig");
     _ = @import("expert_plan.zig");
     _ = @import("expert_stream/cache.zig");

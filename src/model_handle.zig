@@ -7,12 +7,12 @@ const KVCache = kv_cache.KVCache;
 const SSMCacheEntry = ssm_cache.SSMCacheEntry;
 const trunk = @import("trunk.zig");
 const Trunk = trunk.Trunk;
-const arch_forward = @import("arch/forward.zig");
+const arch_forward = @import("arch/handle.zig");
 const arch_prefix = @import("arch/prefix.zig");
-const arch_life = @import("arch/life.zig");
-const arch_request = @import("arch/request.zig");
+const arch_life = @import("arch/handle.zig");
+const arch_request = @import("arch/handle.zig");
 const arch_registry = @import("arch/registry.zig");
-const arch_state = @import("arch/arch_state.zig");
+const arch_state = @import("arch/handle.zig");
 
 // ── Forward context ──
 //

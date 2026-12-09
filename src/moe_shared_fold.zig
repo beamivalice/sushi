@@ -37,7 +37,7 @@ pub fn folded(s: mlx.mlx_stream, x: Arr, mw: *const trunk_mod.MoeMlpWeights, ind
     };
     if (result != null and !logged) {
         logged = true;
-        @import("arch/kernels.zig").sharedFoldEngaged();
+        @import("arch/config.zig").sharedFoldEngaged();
     }
     return result;
 }

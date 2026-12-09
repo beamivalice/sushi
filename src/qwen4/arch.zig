@@ -10,8 +10,9 @@ const qwen4_sched = @import("qwen4_sched.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
-const admission = @import("../arch/admission.zig");
+const admission = @import("../arch/config.zig");
 const registry = @import("../arch/registry.zig");
+const traits = @import("../arch/traits.zig");
 const Trunk = trunk.Trunk;
 
 pub const model_types = chat.model_types;
@@ -23,7 +24,7 @@ pub const Ctx = qwen4_state.Ctx;
 pub const packs = struct { // slot:packs (S2h)
     pub const dflash_target = true;
     pub const product = "Qwen3.8-Flash-Next";
-    pub const aliases = [_]@import("../arch/packs.zig").Alias{
+    pub const aliases = [_]@import("../arch/config.zig").Alias{
         .{ .name = "qwen3.8-flash-next", .tag = "2bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw", .tier_gb = 48, .recommend_gb = 32, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 131072 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
         .{ .name = "qwen3.8-flash-next", .tag = "2.75bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 250000 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
         .{ .name = "qwen3.8-flash-next", .tag = "4bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", .tier_gb = 96, .recommend_gb = 96, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 500000 --prefill-chunk-max 2048 --max-tokens 64000 --prefix-cache-disk 20GB --temp 1" },
@@ -68,7 +69,7 @@ pub const kernels = struct {
         @import("../log.zig").info("[qwen] shared expert rides the routed launches engaged\n", .{});
     }
 
-    pub inline fn moeStandin() @import("../arch/kernels.zig").MoeStandin {
+    pub fn moeStandin() traits.MoeStandin {
         const s = qwen4_common.qwen4Standin();
         return .{ .moe_shared = s.moe_shared, .moe_router = s.moe_router, .moe_gateup = s.moe_gateup, .moe_down = s.moe_down };
     }
@@ -450,6 +451,108 @@ pub const memory_bill = struct {
         use.qwen_gdn_16 = state.gdn_f32 == false;
     }
 };
+
+pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTraits, .{
+    .commit_bytes = bill.commitBytes,
+    .cooler_pipeline_scope = coolerPipelineScope,
+    .dense_rebuild_rows = bill.denseRebuildRows,
+    .fp8_scratch = bill.fp8Scratch,
+    .gathered_mask_bytes = bill.gatheredMaskBytes,
+    .head_kv_bits = bill.headKvBits,
+    .head_kv_per_token = bill.headKvPerToken,
+    .head_qsa_ring = bill.headQsaRing,
+    .head_state_per_token = bill.headStatePerToken,
+    .holds_off_grid_points = prefix.holds_off_grid_points,
+    .ledger_terms = bill.ledgerTerms,
+    .load_fused_stream_folds_norm = load.fusedStreamFoldsNorm,
+    .load_fused_stream_key = load.fusedStreamKey,
+    .resident_checkpoint_cap = bill.residentCheckpointCap,
+    .thought_point = bill.thoughtPoint,
+    .transient_reserve_credit = bill.transientReserveCredit,
+});
+
+pub const kernel_traits: traits.KernelTraits = traits.make(traits.KernelTraits, .{
+    .batched_gather_on = kernels.batchedGatherOn,
+    .batched_gather_floor = kernels.batchedGatherFloor,
+    .score_fused_for = kernels.scoreFusedFor,
+    .moe_standin = kernels.moeStandin,
+    .shared_fold_engaged = kernels.sharedFoldEngaged,
+    .diag_armed = kernels.diagArmed,
+    .warm_env_caches = kernels.warmEnvCaches,
+});
+
+pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTraits, .{
+    .init = init,
+    .deinit = deinit,
+    .reset_cache = resetCache,
+    .warmup = warmup,
+    .forward = forward,
+    .lm_head_for_draft = lmHeadForDraft,
+    .owns_module_decode_state = ownsModuleDecodeState,
+    .warm_packed_gather = warmPackedGather,
+    .warm_logits_dtypes = warm_logits_dtypes,
+    .plan_record = planRecord,
+    .plan_arena = planArena,
+    .plan_build = planBuild,
+    .sample_begin = sampleBegin,
+    .sample_token = sampleToken,
+    .sample_forced = sampleForced,
+    .sample_end = sampleEnd,
+    .sample_fail = sampleFail,
+    .forward_ids = forwardIds,
+    .glue_begin = glueBegin,
+    .glue_keep = glueKeep,
+    .glue_end = glueEnd,
+    .glue_abort = glueAbort,
+    .load_resident_bytes = load.residentLoadBytes,
+    .load_warm_verify = load.warmVerify,
+    .load_check_ple_placement = load.checkPlePlacement,
+    .load_drafter_chosen = load.drafterChosen,
+    .load_bind_dflash = load.bindDflash,
+    .load_dflash_row_bounds = load.dflashRowBounds,
+    .load_log_dflash_ready = load.logDflashReady,
+});
+
+pub const PrefixTypes = traits.PrefixTraits(void, void, void);
+pub const prefix_traits: PrefixTypes = traits.make(
+    PrefixTypes,
+    .{
+        .capture_checkpoint = prefix.captureCheckpoint,
+        .bind_rows = prefix.bindRows,
+        .disk_layout_key = prefix.diskLayoutKey,
+        .adopt_spec_head = prefix.adoptSpecHead,
+        .head_digest = prefix.headDigest,
+    },
+);
+
+pub const SpecTypes = traits.SpecTraits(drafter.Head, drafter.Cache);
+pub const spec_traits: SpecTypes = traits.make(
+    SpecTypes,
+    .{
+        .kinds = &drafter.kinds,
+        .head_kind = drafter.head_kind,
+        .batches_head_rows = drafter.batches_head_rows,
+        .dflash_adaptive_rows = drafter.dflash_adaptive_rows,
+        .dflash_cost_ladder = drafter.dflash_cost_ladder,
+        .head_of = drafter.headOf,
+        .module_owned = drafter.moduleOwned,
+        .make_cache = drafter.makeCache,
+        .forward = drafter.forward,
+        .append_history = drafter.appendHistory,
+        .forward_batched_step = drafter.forwardBatchedStep,
+        .draft_select_batched = drafter.draftSelectBatched,
+        .can_rerank_drafts = drafter.canRerankDrafts,
+        .draft_select = drafter.draftSelect,
+        .draft_shortlist = drafter.draftShortlist,
+        .cost_surface = drafter.costSurface,
+        .ev_seed = drafter.evSeed,
+        .set_ev_seed = drafter.setEvSeed,
+    },
+);
+
+pub const spec_round_traits: traits.SpecRoundTraits = traits.make(traits.SpecRoundTraits, .{
+    .next_dflash = spec_rounds.nextDflash,
+});
 
 test "qwen4 coolerPipelineScope keys a looped load apart from stock before the loop loads, and the same after" {
     const base: Config = .{ .model_type = "qwen4_exp", .num_hidden_layers = 4, .hidden_size = 256, .num_experts = 8 };

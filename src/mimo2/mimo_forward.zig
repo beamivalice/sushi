@@ -3,7 +3,7 @@
 const trunk_mod = @import("../trunk.zig");
 const arch_config = @import("../arch/config.zig");
 const mimo_config = @import("mimo_config.zig");
-const arch_state = @import("../arch/arch_state.zig");
+const arch_state = @import("../arch/handle.zig");
 const forward_diag = @import("../forward_diag.zig");
 const moe_router = @import("../moe_router.zig");
 const Trunk = trunk_mod.Trunk;
@@ -2000,7 +2000,7 @@ fn qkvMppRunProbe(kernel: mlx.mlx_fast_metal_kernel, key: QkvMppKey) bool {
     const shapes = [_][4]c_int{
         .{ 1, 1, QKV_MPP_PAGE, kv_quant.packedWords(key.dk, key.bits) }, .{ 1, 1, QKV_MPP_PAGE, @divExact(key.dk, gs) },
         .{ 1, 1, QKV_MPP_PAGE, @divExact(key.dk, gs) },                  .{ 1, 1, QKV_MPP_PAGE, kv_quant.packedWords(key.dv, key.bits) },
-        .{ 1, 1, QKV_MPP_PAGE, @divExact(key.dv, gs) },  .{ 1, 1, QKV_MPP_PAGE, @divExact(key.dv, gs) },
+        .{ 1, 1, QKV_MPP_PAGE, @divExact(key.dv, gs) },                  .{ 1, 1, QKV_MPP_PAGE, @divExact(key.dv, gs) },
     };
     var arrs: [9]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (arrs) |a| if (a.ctx != null) {
@@ -2052,7 +2052,6 @@ fn qkvMppKernelFor(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, sourc
     slot.* = kk;
     return kk;
 }
-
 
 /// Packed-KV attention through matmul2d, t_q 1..8, no mask or end-aligned causal. Null = declined.
 pub fn qkvAttnMppKernel(s: mlx.mlx_stream, q_in: mlx.mlx_array, view: *const DenseKVView, scale: f32, mask_mode: []const u8) !?mlx.mlx_array {
@@ -2208,7 +2207,6 @@ pub fn qkvMppPartition(t_k: c_int) [2]c_int {
     const nsplit = qkvMppSplits(t_k);
     return .{ nsplit, @divTrunc(pages + nsplit - 1, nsplit) };
 }
-
 
 /// Whether a decode row (t_q 1) over `view` gets the matmul2d kernel, its template set probed.
 pub fn qkvMppDecodeProbeOk(q: mlx.mlx_array, view: *const DenseKVView) bool {

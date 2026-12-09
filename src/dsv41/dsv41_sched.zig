@@ -89,7 +89,7 @@ pub fn sampleJoinedRows(
 ) !bool {
     const m = xfm.arch_state.dsv41.model orelse return false;
     const p = m.plans orelse return false;
-    return @import("../arch/cooler.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
+    return @import("../arch/handle.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
 }
 
 /// Maximum concurrent request slots (decoupled from the 32-row grouped DSpark verify ceiling).

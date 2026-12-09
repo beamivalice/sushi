@@ -701,7 +701,7 @@ test "hy4 ledger: the arena a load's chunk is chosen on is the arena it then hol
     try contract.servedOn("hy4flash", &.{ "HY4_BF16_TINY", "HY4_STQ_TINY" }, struct {
         fn run(comptime C: type, dir: []const u8, _: []const u32) !void {
             const model_load_cooler = @import("../model_load/cooler_lifecycle.zig");
-            const cooler = @import("../arch/cooler.zig");
+            const cooler = @import("../arch/handle.zig");
             const before = static_bill.Before.now();
             var ld: Load = undefined;
             try ld.prepare(C, dir, true);
@@ -766,7 +766,7 @@ const Tight = struct { chunk: u32, tokens: u32, sealed: anyerror!void, arena: bi
 fn sealedTight(ld: *Load, comptime C: type, dir: []const u8, ctx: u32) !Tight {
     const model_load_cooler = @import("../model_load/cooler_lifecycle.zig");
     const model_load_warmup = @import("../model_load/warmup.zig");
-    const cooler = @import("../arch/cooler.zig");
+    const cooler = @import("../arch/handle.zig");
     try ld.prepare(C, dir, true);
     try ld.load(dir);
     errdefer ld.discard();
@@ -775,7 +775,7 @@ fn sealedTight(ld: *Load, comptime C: type, dir: []const u8, ctx: u32) !Tight {
     const kv_cfg = bills_policy.kvCacheForLaunch(&ld.config, null).config;
     try ld.xfm.cache.reinit(ld.config.num_hidden_layers, kv_cfg);
     const mtp_on = ld.mtpOn();
-    if (mtp_on) _ = try @import("../arch/arch_state.zig").buildDraftRerank(ld.xfm);
+    if (mtp_on) _ = try @import("../arch/handle.zig").buildDraftRerank(ld.xfm);
     const policy = @import("../mtp_policy.zig");
     const verify_cap: ?u32 = if (mtp_on) @min(policy.resolveMtpDepthCapForProfile(0, .generic), policy.mtpVerifyDraftsMax(&ld.config)) else null;
     const room = try static_bill.open(&ld.config, ld.before);

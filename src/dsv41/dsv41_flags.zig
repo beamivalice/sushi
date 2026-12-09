@@ -9,7 +9,7 @@ const dsv41_loop = @import("dsv41_loop.zig");
 const dsv41_lora = @import("dsv41_lora.zig");
 const drafter_rows = @import("../drafter_rows.zig");
 const source = @import("dsv41_source.zig");
-const arch_serve = @import("../arch/serve.zig");
+const arch_serve = @import("../arch/handle.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const log = @import("../log.zig");
 

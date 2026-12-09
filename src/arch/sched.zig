@@ -14,7 +14,7 @@ const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
 const registry = @import("registry.zig");
 const arch_config = @import("config.zig");
-const arch_state = @import("arch_state.zig");
+const arch_state = @import("handle.zig");
 const pc = @import("../prefix_cache.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const kv_quant = @import("../kv_quant.zig");
@@ -237,12 +237,12 @@ pub fn singleRequestStreamedOneRow(config: *const ModelConfig) bool {
 pub fn coolerRowsLine(buf: []u8, config: *const ModelConfig) ?[]const u8 {
     const rows = coolerRows(config);
     if (singleRequestStreamedOneRow(config) and rows.rows > 1) {
-        return coolerRowsLineOf(buf, arch_handle.onEngine(null, config), .{
+        return coolerRowsLineOf(buf, cooler_side.onEngine(config), .{
             .rows = 1,
             .why = "single-request streamed load (--max-concurrent 1)",
         });
     }
-    return coolerRowsLineOf(buf, arch_handle.onEngine(null, config), rows);
+    return coolerRowsLineOf(buf, cooler_side.onEngine(config), rows);
 }
 
 pub fn coolerRowsLineOf(buf: []u8, on_engine: bool, rows: CoolerRows) ?[]const u8 {
@@ -258,7 +258,7 @@ pub fn batches(config: *const ModelConfig) bool {
         inline else => |t| if (comptime has(t, "batches")) S(t).batches(config) else false,
     };
     if (!arch_batches) return false;
-    return coolerBatches(arch_handle.onEngine(null, config), coolerRows(config), true);
+    return coolerBatches(cooler_side.onEngine(config), coolerRows(config), true);
 }
 
 /// The rows one batched forward carries for this config, when the arch bounds it below `MAX_BATCH_GROUP`; a Cooler
@@ -268,7 +268,7 @@ pub fn rowCap(config: *const ModelConfig) ?usize {
     const cap = switch (tag) {
         inline else => |t| if (comptime has(t, "rowCap")) S(t).rowCap(config) else null,
     };
-    if (!arch_handle.onEngine(null, config)) return cap;
+    if (!cooler_side.onEngine(config)) return cap;
     return coolerRowCap(true, coolerRows(config), cap);
 }
 
@@ -279,7 +279,7 @@ pub fn modelBatches(xfm: *const Trunk) bool {
         inline else => |t| if (comptime has(t, "modelBatches")) S(t).modelBatches(xfm) else false,
     };
     if (!arch_batches) return false;
-    return coolerBatches(arch_handle.onEngine(null, &xfm.config), coolerRows(&xfm.config), true);
+    return coolerBatches(cooler_side.onEngine(&xfm.config), coolerRows(&xfm.config), true);
 }
 
 /// Whether the slot whose context this is can merge into this tick's batch; one that cannot yet decodes serially.
@@ -733,12 +733,12 @@ pub fn afterSpecBlock(slot: *Slot, gen: *Generator, block: []const u32) void {
 /// A request ended on this model.
 pub fn endRequest(config: *const ModelConfig) void {
     closeRequest(config);
-    @import("cooler.zig").rest(config);
+    @import("handle.zig").rest(config);
 }
 
 /// A request ended on this model, its slot still to be freed: the pool comes to rest once it is (`cooler.rest`).
 pub fn closeRequest(config: *const ModelConfig) void {
-    defer @import("cooler.zig").closeRequest(config);
+    defer @import("handle.zig").closeRequest(config);
     const tag = tagOfConfig(config) orelse return;
     switch (tag) {
         inline else => |t| if (comptime has(t, "endRequest")) S(t).endRequest(config),

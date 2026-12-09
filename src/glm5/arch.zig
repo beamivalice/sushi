@@ -4,8 +4,9 @@ const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
 const glm5_state = @import("glm5_state.zig");
 const serving = @import("glm5_serving.zig");
-const admission = @import("../arch/admission.zig");
+const admission = @import("../arch/config.zig");
 const registry = @import("../arch/registry.zig");
+const traits = @import("../arch/traits.zig");
 const Trunk = trunk.Trunk;
 
 pub const model_types = chat.model_types;
@@ -17,7 +18,7 @@ pub const Ctx = glm5_state.Ctx;
 pub const packs = struct { // slot:packs (S2h)
     pub const dflash_target = true;
     pub const product = "GLM-5.3-Flash";
-    pub const aliases = [_]@import("../arch/packs.zig").Alias{
+    pub const aliases = [_]@import("../arch/config.zig").Alias{
         .{ .name = "glm-5.3-flash", .tag = "2bpw", .repo = "beamster/GLM-5.3-Flash-Sushi-2bpw", .tier_gb = 96, .recommend_gb = 96 },
         .{ .name = "glm-5.3-flash", .tag = "2.4bpw", .repo = "beamster/GLM-5.3-Flash-Sushi-2.4bpw", .is_default = true, .tier_gb = 128, .recommend_gb = 128 },
     };
@@ -119,6 +120,88 @@ pub const memory_bill = struct {
         return try @import("glm5_diagnostic.zig").selectedSplitFromCatalog(catalog, config.num_hidden_layers, streamed, want_vision);
     }
 };
+
+fn logLoadHook(config: *const Config, kv: @import("../kv_quant_config.zig").KVQuantConfig, mtp_on: bool, info: traits.LoadLogInfo) void {
+    load.logLoad(config, kv, mtp_on, info);
+}
+
+pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTraits, .{
+    .cache_reserve = bill.cacheReserve,
+    .commit_bytes = bill.commitBytes,
+    .load_warmup = bill.loadWarmup,
+    .neutral_chunk_width = bill.neutralChunkWidth,
+    .prefill_chunk_load_line = bill.prefillChunkLoadLine,
+    .request_bill = bill.requestBill,
+    .retained_checkpoints = bill.retainedCheckpoints,
+    .session_bytes = bill.sessionBytes,
+    .slot_ring = bill.slotRing,
+    .state_billed = bill.stateBilled,
+    .transient_reserve = bill.transientReserve,
+    .unnamed_cache_ask = bill.unnamedCacheAsk,
+});
+
+pub const kernel_traits: traits.KernelTraits = .{};
+
+pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTraits, .{
+    .init = init,
+    .deinit = deinit,
+    .reset_cache = resetCache,
+    .warmup = warmup,
+    .forward = forward,
+    .lm_head_for_draft = lmHeadForDraft,
+    .owns_module_decode_state = ownsModuleDecodeState,
+    .load_weights = load.weights,
+    .load_resident_bytes = load.residentLoadBytes,
+    .load_drafter_off = load.drafterOff,
+    .load_stage_drafter = load.stageDrafter,
+    .load_prepare_drafter = load.prepareDrafter,
+    .load_refusals = .{
+        .exl3_rate_groups_unsupported = load.refusals.Exl3RateGroupsUnsupported,
+    },
+    .load_dflash = load.loadDflash,
+    .load_bind_dflash = load.bindDflash,
+    .load_dflash_row_bounds = load.dflashRowBounds,
+    .load_log_load = logLoadHook,
+    .load_log_dflash_ready = load.logDflashReady,
+    .load_warm_ubench = load.warmUbench,
+});
+
+pub const PrefixTypes = traits.PrefixTraits(prefix.State, prefix.Rows, void);
+pub const prefix_traits: PrefixTypes = traits.make(
+    PrefixTypes,
+    .{
+        .checkpoint_max = prefix.checkpointMax,
+        .reset = prefix.reset,
+        .state_digest = prefix.stateDigest,
+        .restore_disk = prefix.restoreDisk,
+        .restore_entry = prefix.restoreEntry,
+        .keep_through = prefix.keepThrough,
+        .persist_rows = prefix.persistRows,
+        .capture_request = prefix.captureRequest,
+        .restorable_at = prefix.restorableAt,
+        .request_checkpoint_stride = prefix.requestCheckpointStride,
+        .request_capture_stride = prefix.requestCaptureStride,
+        .request_capture_backoff = prefix.requestCaptureBackoff,
+        .request_chunk_end = prefix.requestChunkEnd,
+    },
+);
+
+pub const SpecTypes = traits.SpecTraits(void, void);
+pub const spec_traits: SpecTypes = traits.make(
+    SpecTypes,
+    .{
+        .kinds = &drafter.kinds,
+        .shipped_subdir = drafter.shipped_subdir,
+        .native_eligible = drafter.nativeEligible,
+        .reserve_native = drafter.reserveNative,
+        .in_dir_cache_valid = drafter.inDirCacheValid,
+    },
+);
+
+pub const spec_round_traits: traits.SpecRoundTraits = traits.make(traits.SpecRoundTraits, .{
+    .next_dflash = spec_rounds.nextDflash,
+    .log_native_round_stats = spec_rounds.logNativeRoundStats,
+});
 
 test "a model stamped as glm5 is dispatched to glm5" {
     const tag = registry.ofModelType(model_types[0]) orelse return;

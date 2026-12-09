@@ -3126,7 +3126,7 @@ test "bill hot-path dedup, regrow early-out, and shared hold/terms match the nai
             const hold = bills_policy.requestHold(config, seq, max_tokens, chunk, bills_mlx.getEffectiveContextLength(config), bills_policy.speculativeRowsPastEnd(config, warm));
             const start = if (warm.matched_tokens > 0) warm.capacity_tokens else 0;
             var head_row: u64 = if (bills_policy.headBilled(config, warm)) bills_policy.mtpHeadKvBytesPerToken(config) else 0;
-            const head_bits = bills_policy.archHook("headKvBits", u64, config, .{}) orelse bills_policy.defaultKvBits(config);
+            const head_bits = bills_policy.headKvBitsOrDefault(config);
             const on_engine = cooler_side.onEngine(config);
             var most: u64 = bills_policy.ringCompactionBytes(config, kv_bits);
             var li: u32 = 0;
@@ -3147,7 +3147,7 @@ test "bill hot-path dedup, regrow early-out, and shared hold/terms match the nai
             if (!config.reservesKvCapacity() or !cooler_side.onEngine(config)) return 0;
             const hold = bills_policy.requestHold(config, seq, max_tokens, chunk, bills_mlx.getEffectiveContextLength(config), bills_policy.speculativeRowsPastEnd(config, warm));
             const rows = trunk.KVCache.heldRows(0, hold.end, hold, &.{}) -| 1;
-            const head_bits = bills_policy.archHook("headKvBits", u64, config, .{}) orelse bills_policy.defaultKvBits(config);
+            const head_bits = bills_policy.headKvBitsOrDefault(config);
             const head_init = bills_policy.headBilled(config, warm);
             var head = head_init;
             var widest: u64 = 0;
@@ -3171,7 +3171,7 @@ test "bill hot-path dedup, regrow early-out, and shared hold/terms match the nai
             const state_rows = @max(capacity(config, seq, max_tokens, chunk, ctx, past, null), seq);
             const head = bills_policy.headBilled(config, warm);
             const head_state: u64 = if (head) bills_policy.mtpHeadStateBytesPerToken(config) else 0;
-            const head_bits = bills_policy.archHook("headKvBits", u64, config, .{}) orelse bills_policy.defaultKvBits(config);
+            const head_bits = bills_policy.headKvBitsOrDefault(config);
             const head_rows = if (head) @max(capacity(config, seq, max_tokens, chunk, ctx, past, head_bits), seq) else 0;
             return .{
                 .rows = rows,

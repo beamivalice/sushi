@@ -6007,7 +6007,7 @@ test "ensureLoaded Stage-1 gate stamps --memory-budget-gb before billing Engram 
     const status_mod = @import("status.zig");
     const mls = @import("model_load/streaming.zig");
     const bills_machine = @import("bills_machine.zig");
-    const arch_admission = @import("arch/admission.zig");
+    const arch_admission = @import("arch/config.zig");
     const a = testing.allocator;
     const io = testing.io;
     const gib: u64 = 1 << 30;

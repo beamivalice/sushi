@@ -3453,7 +3453,7 @@ fn checkCoolerRow32OnFixture(comptime fixture_env: [:0]const u8, comptime verify
     const core = @import("../tensor/core.zig");
     const arch_handle = @import("../arch/handle.zig");
     const arch_sched = @import("../arch/sched.zig");
-    const arch_state = @import("../arch/arch_state.zig");
+    const arch_state = @import("../arch/handle.zig");
     const mtp_policy = @import("../mtp_policy.zig");
     const qwen4_plan = @import("qwen4_plan.zig");
     const qwen4_store = @import("qwen4_store.zig");

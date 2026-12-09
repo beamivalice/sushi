@@ -100,7 +100,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
         fn attachLoadedProfiles(handle: ?arch_handle.Handle, verify_tp: bool) !void {
             const h = handle orelse return;
             const profiles = @import("../adaptive_config.zig").active_profiles.load(.acquire);
-            @import("../arch/adaptive.zig").attachProfiles(arch_handle.trunk(h), profiles);
+            @import("../arch/handle.zig").attachProfiles(arch_handle.trunk(h), profiles);
             if (!verify_tp) return;
             const tp = @import("../tp.zig");
             if (!tp.configured() or tp.isLost()) return;

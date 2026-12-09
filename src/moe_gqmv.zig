@@ -1,6 +1,6 @@
 const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const trunk = @import("trunk.zig");
-const arch_kernels = @import("arch/kernels.zig");
+const arch_kernels = @import("arch/config.zig");
 const std = @import("std");
 const expert_plan = @import("expert_plan.zig");
 const expert_stream_mod = @import("expert_stream.zig");
@@ -225,19 +225,6 @@ fn getGatherQmvGateUpKernel() !mlx.mlx_fast_metal_kernel {
     gqmv_gateup_kernel = kernel;
     return kernel;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 /// One quant group per pack: a word for 2/4/8-bit, a byte triple (8 values) for 3-bit.
 fn affineQmvUnitOk(bits: u32, group_size: u32) bool {

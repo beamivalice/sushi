@@ -205,7 +205,7 @@ test "cooler contract: a served request cancelled at its prefill leaves the pool
             var sv: Served = undefined;
             try sv.init(ld, dir);
             defer sv.deinit();
-            const rest = @import("arch/cooler.zig").restCap(&ld.config);
+            const rest = @import("arch/handle.zig").restCap(&ld.config);
             const prompt = ids[0..@min(ids.len, 40)];
             var from: u32 = 0;
             var done = try sv.request(prompt, 8, &from);

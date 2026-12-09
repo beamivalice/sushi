@@ -6,7 +6,7 @@
 //! and `restoreEnd(Hooks)`.
 const std = @import("std");
 const builtin = @import("builtin");
-const arch_cooler = @import("arch/cooler.zig");
+const arch_cooler = @import("arch/handle.zig");
 const arch_handle = @import("arch/handle.zig");
 const bills_policy = @import("bills_policy.zig");
 const generate = @import("generate.zig");

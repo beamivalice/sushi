@@ -388,7 +388,7 @@ pub const Tower = struct {
             log.info("[vision] engine tower: pipelines made from the manifest, no warm\n", .{});
             return;
         }
-        const making = @import("../arch/cooler.zig").making(true).?;
+        const making = @import("../arch/handle.zig").making(true).?;
         defer making.end();
         var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
         const made_before = mlx.engine.pipelinesMade().count;

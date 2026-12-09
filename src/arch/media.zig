@@ -15,7 +15,7 @@ const model_weights = @import("../model_weights.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const vision_common = @import("../vision_common.zig");
 const registry = @import("registry.zig");
-const media_mode = @import("media_mode.zig");
+const media_mode = @import("chat.zig");
 
 pub const Mode = media_mode.Mode;
 pub const modeNamed = media_mode.modeNamed;

@@ -11,8 +11,9 @@ const dsv41_vision = @import("dsv41_vision.zig");
 const bills_ledger = @import("../bills_ledger.zig");
 const cooler_side = @import("../cooler_side.zig");
 const serving = @import("dsv41_serving.zig");
-const admission = @import("../arch/admission.zig");
+const admission = @import("../arch/config.zig");
 const registry = @import("../arch/registry.zig");
+const traits = @import("../arch/traits.zig");
 const tp = @import("../tp.zig");
 const Trunk = trunk.Trunk;
 
@@ -24,7 +25,7 @@ pub const Ctx = dsv41_state.Ctx;
 
 pub const packs = struct { // slot:packs (S2h)
     pub const product = "DeepSeek-V4.1-Flash";
-    pub const aliases = [_]@import("../arch/packs.zig").Alias{
+    pub const aliases = [_]@import("../arch/config.zig").Alias{
         .{ .name = "deepseek-v4.1-flash", .tag = "1.75bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", .is_default = true, .tier_gb = 96, .recommend_gb = 96, .streams_experts = true },
         .{ .name = "deepseek-v4.1-flash", .tag = "2.7bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", .tier_gb = 64, .recommend_gb = 256, .streams_experts = true },
     };
@@ -628,3 +629,116 @@ test "dsv41 arch: residentExtra bills Engram headroom tiers and honors --memory-
 }
 
 pub const adaptive = @import("dsv41_adaptive.zig");
+
+pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTraits, .{
+    .ablation_workspace = bill.ablationWorkspace,
+    .billed_parked_bytes = bill.billedParkedBytes,
+    .ced_capture_stride = bill.cedCaptureStride,
+    .checkpoint_reserve = bill.checkpointReserve,
+    .checkpoints_required = prefix.checkpointsRequired,
+    .chunk_growth_bytes = bill.chunkGrowthBytes,
+    .chunk_transient_at = bill.chunkTransientAt,
+    .commit_bytes = bill.commitBytes,
+    .cooler_pipeline_scope = coolerPipelineScope,
+    .disk_token_bytes = bill.diskTokenBytes,
+    .ledger_terms = bill.ledgerTerms,
+    .ledger_wide_chunk_max = bill.ledgerWideChunkMax,
+    .load_ships_head = load.shipsHead,
+    .neutral_chunk_width = bill.neutralChunkWidth,
+    .parked_bytes = bill.parkedBytes,
+    .prefill_chunk_load_line = bill.prefillChunkLoadLine,
+    .request_bill = bill.requestBill,
+    .request_bill_context_upper = bill.requestBillContextUpper,
+    .reusable_under_cap = bill.reusableUnderCap,
+    .room_after = bill.roomAfter,
+    .serve_planned_borrow_bytes = flags.serve.plannedBorrowBytes,
+    .session_bytes = bill.sessionBytes,
+    .slot_ring = bill.slotRing,
+    .supports_adaptive = true,
+    .transient_reserve = bill.transientReserve,
+});
+
+pub const kernel_traits: traits.KernelTraits = .{};
+
+pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTraits, .{
+    .init = init,
+    .deinit = deinit,
+    .reset_cache = resetCache,
+    .warmup = warmup,
+    .forward = forward,
+    .lm_head_for_draft = lmHeadForDraft,
+    .owns_module_decode_state = ownsModuleDecodeState,
+    .follow_loop = followLoop,
+    .warm_logits_dtypes = warm_logits_dtypes,
+    .plan_record = planRecord,
+    .plan_arena = planArena,
+    .plan_build = planBuild,
+    .sample_begin = sampleBegin,
+    .sample_token = sampleToken,
+    .sample_forced = sampleForced,
+    .sample_end = sampleEnd,
+    .sample_fail = sampleFail,
+    .forward_ids = forwardIds,
+    .serve_install = flags.serve.install,
+    .serve_uninstall = flags.serve.uninstall,
+    .serve_pool_capped = flags.serve.poolCapped,
+    .serve_unload_model = flags.serve.unloadModel,
+    .serve_enter_vision = flags.serve.enterVision,
+    .serve_leave_vision = flags.serve.leaveVision,
+    .serve_load_lines = flags.serve.loadLines,
+    .load_weights = load.weights,
+    .load_follow_until_warm_done = load.followUntilWarmDone,
+    .load_refusals = .{
+        .ssd_budget_below_vision = load.refusals.SsdBudgetBelowVision,
+    },
+    .adaptive_enabled = adaptive.enabled,
+    .adaptive_attach_profiles = adaptive.attachProfiles,
+    .adaptive_rebind = adaptive.rebind,
+    .adaptive_follow = adaptive.follow,
+    .adaptive_stamp_identity = adaptive.stampIdentity,
+    .adaptive_capture = adaptive.snapshots.capture,
+    .adaptive_attach = adaptive.snapshots.attach,
+});
+
+pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, prefix.CacheState);
+pub const prefix_traits: PrefixTypes = traits.make(
+    PrefixTypes,
+    .{
+        .restore_point_model = prefix.restorePointModel,
+        .capture_checkpoint = prefix.captureCheckpoint,
+        .row_caps = prefix.rowCaps,
+        .bind_rows = prefix.bindRows,
+        .checkpoint_max = prefix.checkpointMax,
+        .disk_checkpoint_cap = prefix.disk_checkpoint_cap,
+        .set_disk_grown_spec = prefix.setDiskGrownSpec,
+        .disk_layout_key = prefix.diskLayoutKey,
+        .reset = prefix.reset,
+        .state_digest = prefix.stateDigest,
+        .live_variant = prefix.liveVariant,
+        .check_lent = prefix.checkLent,
+        .handover = prefix.handover,
+        .rollback_live = prefix.rollbackLive,
+        .plan_disk_restore = prefix.planDiskRestore,
+        .restore_disk = prefix.restoreDisk,
+        .restore_entry = prefix.restoreEntry,
+        .live_record = prefix.liveRecord,
+    },
+);
+
+pub const SpecTypes = traits.SpecTraits(drafter.Head, void);
+pub const spec_traits: SpecTypes = traits.make(
+    SpecTypes,
+    .{
+        .kinds = &drafter.kinds,
+        .head_kind = drafter.head_kind,
+        .head_of = drafter.headOf,
+        .drafter_diag = drafter.drafterDiag,
+        .stage_block = drafter.stageBlock,
+        .solo_cost_priors = drafter.soloCostPriors,
+    },
+);
+
+pub const spec_round_traits: traits.SpecRoundTraits = traits.make(traits.SpecRoundTraits, .{
+    .next_drafter_round = spec_rounds.nextDrafterRound,
+    .drafter_resume_after_forced = spec_rounds.drafterResumeAfterForced,
+});

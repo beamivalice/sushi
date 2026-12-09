@@ -20,9 +20,9 @@ const catalog_mod = @import("../checkpoint_catalog.zig");
 const load_clock = @import("../load_clock.zig");
 const log = @import("../log.zig");
 const arch_config = @import("../arch/config.zig");
-const arch_state = @import("../arch/arch_state.zig");
-const arch_load = @import("../arch/load.zig");
-const arch_packs = @import("../arch/packs.zig");
+const arch_state = @import("../arch/handle.zig");
+const arch_load = @import("../arch/handle.zig");
+const arch_packs = @import("../arch/config.zig");
 const drafter_mod = @import("../arch/drafter.zig");
 
 const ModelConfig = model_mod.ModelConfig;

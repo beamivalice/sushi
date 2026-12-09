@@ -33,7 +33,7 @@ const pack_state = @import("pack_state.zig");
 const pack_update = @import("pack_update.zig");
 const download_progress = @import("download_progress.zig");
 const model_settings = @import("model_settings.zig");
-const packs = @import("arch/packs.zig");
+const packs = @import("arch/config.zig");
 const flag_value = @import("flag_value.zig");
 
 // ── Unparsed-argument reporting ─────────────────────────────────────────

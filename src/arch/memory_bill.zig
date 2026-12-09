@@ -198,12 +198,12 @@ pub fn envelopeArchName(config: *const model.ModelConfig) ?[]const u8 {
     };
 }
 
-/// Pipeline manifest scope hex for `config`; null when the arch declares no `coolerPipelineScope`.
+/// Pipeline manifest scope hex for `config`; null when the arch declares no `cooler_pipeline_scope`.
 pub fn scopeHexForConfig(config: *const model.ModelConfig) ?[16]u8 {
     const tag = arch_config.tagOf(config) orelse return null;
     return switch (tag) {
-        inline else => |t| if (comptime @hasDecl(registry.Mod(t), "coolerPipelineScope"))
-            registry.Mod(t).coolerPipelineScope(config)
+        inline else => |t| if (comptime registry.Mod(t).billing_traits.cooler_pipeline_scope) |f|
+            f(config)
         else
             null,
     };

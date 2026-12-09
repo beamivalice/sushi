@@ -337,7 +337,7 @@ pub const Reservation = struct {
 /// A request's bill on a load on the ledger, from the terms the load fixed (`Ledger.terms`) and the media it brings.
 pub fn reservation(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) Reservation {
     var r: Reservation = .{ .reach = config.static_ledger.?.terms.?.at(@as(u64, prompt_len) +| max_tokens) };
-    if (bills_policy.pricing_ablation) r.projection = bills_policy.archHook("ablationWorkspace", u64, config, .{ prompt_len, max_tokens }) orelse std.math.maxInt(u64);
+    if (bills_policy.pricing_ablation) r.projection = (if (bills_policy.billingOf(config).ablation_workspace) |f| f(config, prompt_len, max_tokens) else null) orelse std.math.maxInt(u64);
     if (media) |d| {
         const in = request_media.mediaInputs(config, d.images, d.videos);
         var rows: usize = 0;
@@ -568,7 +568,7 @@ pub fn admitProtecting(slot: *scheduler_mod.Slot, protect_ids: []const u64) erro
     // A slot holds one reservation: a prefill run again (a retry) is admitted again from nothing.
     if (slot.ledger) |held| held.give(l);
     slot.ledger = null;
-    const pricing = bills_policy.priceAblation(@import("arch/adaptive.zig").requestAblated(&slot.request));
+    const pricing = bills_policy.priceAblation(@import("arch/handle.zig").requestAblated(&slot.request));
     defer bills_policy.pricing_ablation = pricing;
     const r = reservation(config, slot.full_prompt.len, slot.max_tokens, slot.deferred_media);
     // The parked line as held now: a release is sized from it, so one that lags would leave the request short.

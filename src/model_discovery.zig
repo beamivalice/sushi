@@ -12,7 +12,7 @@
 //! On-demand load + LRU eviction live in plan 05 phases 2-5 and depend on
 //! plan 01 Phase 0 (detangling Trunk state).
 
-const arch_packs = @import("arch/packs.zig");
+const arch_packs = @import("arch/config.zig");
 const disk_placement = @import("disk_placement.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
 const std = @import("std");

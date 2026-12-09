@@ -25,7 +25,7 @@ const Constraint = decode_constraints.Constraint;
 const DrafterStepResult = Generator.DrafterStepResult;
 const Generator = generate_mod.Generator;
 const verifyArgmax = spec_types.verifyArgmax;
-const arch_cooler = @import("arch/cooler.zig");
+const arch_cooler = @import("arch/handle.zig");
 const seen_penalty = @import("seen_penalty.zig");
 pub const RoundMeter = @import("round_meter.zig").RoundMeter;
 
