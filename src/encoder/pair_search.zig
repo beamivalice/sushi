@@ -73,40 +73,25 @@ pub const Search = struct {
                 const sb: u5 = 16 - kn;
                 const t0 = x[2 * pi];
                 const t1 = x[2 * pi + 1];
-                const row = self.back[pi * self.stride ..];
-                for (0..@as(usize, 1) << sb) |e| {
-                    var best: f32 = h_inf;
-                    var bf: u8 = 0;
-                    for (0..@as(usize, 1) << kn) |a| {
-                        const cw = (a << sb) | e;
-                        const d0 = self.w0[cw] - t0;
-                        const d1 = self.w1[cw] - t1;
-                        const err: f32 = if (step == 0) blk: {
-                            if (pinned and (cw >> kc) != pin) break :blk h_inf;
-                            break :blk @min(@mulAdd(f32, d1, d1, d0 * d0), h_inf);
-                        } else @mulAdd(f32, d1, d1, @mulAdd(f32, d0, d0, @as(f32, @floatCast(prev[cw >> kc]))));
-                        if (err < best) {
-                            best = err;
-                            bf = @intCast(a);
-                        }
+                const edges = @as(usize, 1) << sb;
+                const kk = @as(usize, 1) << kn;
+                const row = self.back[pi * self.stride ..][0..edges];
+                if (step == 0) {
+                    pairStep0Vec(self.w0, self.w1, curr[0..edges], row, sb, kk, kc, t0, t1, pinned, pin);
+                } else {
+                    switch (kc) {
+                        0 => pairStepNextVec(.k0, self.w0, self.w1, prev, curr[0..edges], row, sb, kk, kc, t0, t1),
+                        1 => pairStepNextVec(.k1, self.w0, self.w1, prev, curr[0..edges], row, sb, kk, kc, t0, t1),
+                        2 => pairStepNextVec(.k2, self.w0, self.w1, prev, curr[0..edges], row, sb, kk, kc, t0, t1),
+                        else => pairStepNextVec(.k3plus, self.w0, self.w1, prev, curr[0..edges], row, sb, kk, kc, t0, t1),
                     }
-                    curr[e] = @floatCast(best);
-                    row[e] = bf;
                 }
                 std.mem.swap([]f16, &prev, &curr);
             }
             var edge: usize = pin;
             if (pass == 0) {
-                var best: f32 = h_inf;
-                edge = 0;
                 const closing = @as(usize, 1) << @intCast(16 - self.ks[roll & 7]);
-                for (prev[0..closing], 0..) |c, e| {
-                    const v: f32 = @floatCast(c);
-                    if (v < best) {
-                        best = v;
-                        edge = e;
-                    }
-                }
+                edge = encode.argminF16Below(prev[0..closing], h_inf);
             }
             var st: usize = steps;
             while (st > 0) {
@@ -126,6 +111,137 @@ pub const Search = struct {
         }
     }
 };
+
+const PairShiftKind = enum { k0, k1, k2, k3plus };
+const PairVec = @Vector(8, f32);
+const PairHalf = @Vector(8, f16);
+const PairU8 = @Vector(8, u8);
+const PairU32 = @Vector(8, u32);
+const PairShift = @Vector(8, u5);
+
+fn pairStep0Vec(
+    w0: []const f32,
+    w1: []const f32,
+    curr: []f16,
+    row: []u8,
+    sb: u5,
+    kk: usize,
+    kc: u5,
+    t0: f32,
+    t1: f32,
+    pinned: bool,
+    pin: usize,
+) void {
+    const edges = curr.len;
+    const t0_v: PairVec = @splat(t0);
+    const t1_v: PairVec = @splat(t1);
+    const h_inf_v: PairVec = @splat(h_inf);
+    const pin_v: PairU32 = @splat(@intCast(pin));
+    const kc_v: PairShift = @splat(kc);
+    const iota8: PairU32 = std.simd.iota(u32, 8);
+    var e: usize = 0;
+    while (e + 8 <= edges) : (e += 8) {
+        var best: PairVec = h_inf_v;
+        var bf: PairU8 = @splat(0);
+        for (0..kk) |a| {
+            const base = (a << sb) | e;
+            const d0 = @as(PairVec, w0[base..][0..8].*) - t0_v;
+            const d1 = @as(PairVec, w1[base..][0..8].*) - t1_v;
+            var err = @min(@mulAdd(PairVec, d1, d1, d0 * d0), h_inf_v);
+            if (pinned) {
+                const cw_v = @as(PairU32, @splat(@intCast(base))) + iota8;
+                const ok = (cw_v >> kc_v) == pin_v;
+                err = @select(f32, ok, err, h_inf_v);
+            }
+            const lt = err < best;
+            best = @select(f32, lt, err, best);
+            bf = @select(u8, lt, @as(PairU8, @splat(@intCast(a))), bf);
+        }
+        curr[e..][0..8].* = @as(PairHalf, @floatCast(best));
+        row[e..][0..8].* = bf;
+    }
+    while (e < edges) : (e += 1) {
+        var best: f32 = h_inf;
+        var bf: u8 = 0;
+        for (0..kk) |a| {
+            const cw = (a << sb) | e;
+            const d0 = w0[cw] - t0;
+            const d1 = w1[cw] - t1;
+            const err: f32 = if (pinned and (cw >> kc) != pin) h_inf else @min(@mulAdd(f32, d1, d1, d0 * d0), h_inf);
+            if (err < best) {
+                best = err;
+                bf = @intCast(a);
+            }
+        }
+        curr[e] = @floatCast(best);
+        row[e] = bf;
+    }
+}
+
+fn pairStepNextVec(
+    comptime kind: PairShiftKind,
+    w0: []const f32,
+    w1: []const f32,
+    prev: []const f16,
+    curr: []f16,
+    row: []u8,
+    sb: u5,
+    kk: usize,
+    kc: u5,
+    t0: f32,
+    t1: f32,
+) void {
+    const edges = curr.len;
+    const t0_v: PairVec = @splat(t0);
+    const t1_v: PairVec = @splat(t1);
+    const h_inf_v: PairVec = @splat(h_inf);
+    var e: usize = 0;
+    while (e + 8 <= edges) : (e += 8) {
+        var best: PairVec = h_inf_v;
+        var bf: PairU8 = @splat(0);
+        for (0..kk) |a| {
+            const base = (a << sb) | e;
+            const p0 = base >> kc;
+            const pv: PairVec = switch (kind) {
+                .k3plus => @splat(@as(f32, @floatCast(prev[p0]))),
+                .k2 => blk: {
+                    const p_lo: f32 = @floatCast(prev[p0]);
+                    const p_hi: f32 = @floatCast(prev[p0 + 1]);
+                    break :blk .{ p_lo, p_lo, p_lo, p_lo, p_hi, p_hi, p_hi, p_hi };
+                },
+                .k1 => blk: {
+                    const p4: @Vector(4, f32) = @floatCast(@as(@Vector(4, f16), prev[p0..][0..4].*));
+                    break :blk @shuffle(f32, p4, undefined, [8]i32{ 0, 0, 1, 1, 2, 2, 3, 3 });
+                },
+                .k0 => @floatCast(@as(PairHalf, prev[p0..][0..8].*)),
+            };
+            const d0 = @as(PairVec, w0[base..][0..8].*) - t0_v;
+            const d1 = @as(PairVec, w1[base..][0..8].*) - t1_v;
+            const err = @mulAdd(PairVec, d1, d1, @mulAdd(PairVec, d0, d0, pv));
+            const lt = err < best;
+            best = @select(f32, lt, err, best);
+            bf = @select(u8, lt, @as(PairU8, @splat(@intCast(a))), bf);
+        }
+        curr[e..][0..8].* = @as(PairHalf, @floatCast(best));
+        row[e..][0..8].* = bf;
+    }
+    while (e < edges) : (e += 1) {
+        var best: f32 = h_inf;
+        var bf: u8 = 0;
+        for (0..kk) |a| {
+            const cw = (a << sb) | e;
+            const d0 = w0[cw] - t0;
+            const d1 = w1[cw] - t1;
+            const err = @mulAdd(f32, d1, d1, @mulAdd(f32, d0, d0, @as(f32, @floatCast(prev[cw >> kc]))));
+            if (err < best) {
+                best = err;
+                bf = @intCast(a);
+            }
+        }
+        curr[e] = @floatCast(best);
+        row[e] = bf;
+    }
+}
 
 /// Every weight's 16-bit window from the pair codewords, for the scalar packer: the odd window is the pair's
 /// codeword, the even one the previous pair's shifted by weight 2j's fresh bits plus those bits (the high ones of
@@ -278,4 +394,96 @@ test "pair_search: the host search writes sashimi's pair codewords and decoded t
     }
     for (threads[0..spawned]) |th| th.join();
     for (errs) |e| if (e) |err| return err;
+}
+
+test "pair_search: vectorized pair DP steps match scalar bit for bit across all shift kinds and edge lengths" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var prng = std.Random.DefaultPrng.init(0x9a12_5e01);
+    const rnd = prng.random();
+    const sb: u5 = 5;
+    const edges = @as(usize, 1) << sb;
+    const kk: usize = 8;
+    const w0 = try alloc.alloc(f32, kk * edges);
+    defer alloc.free(w0);
+    const w1 = try alloc.alloc(f32, kk * edges);
+    defer alloc.free(w1);
+    for (w0, w1) |*a, *b| {
+        a.* = rnd.floatNorm(f32) * 2.0;
+        b.* = rnd.floatNorm(f32) * 2.0;
+    }
+    // Tie and clamp edge cases
+    w0[0] = 0.25;
+    w1[0] = -0.25;
+    w0[edges] = 0.25;
+    w1[edges] = -0.25;
+    w0[2 * edges + 5] = 1e4;
+    const prev = try alloc.alloc(f16, kk * edges);
+    defer alloc.free(prev);
+    for (prev) |*p| p.* = @floatCast(@abs(rnd.floatNorm(f32)) * 4.0);
+    prev[0] = @as(f16, -0.0);
+    prev[1] = @as(f16, 0.0);
+
+    const t0: f32 = 0.15;
+    const t1: f32 = -0.4;
+    for ([_]u5{ 0, 1, 2, 3, 4 }) |kc| {
+        for ([_]usize{ 0, 1, 3, 7, 8, 9, 15, edges }) |len| {
+            const want_c = try alloc.alloc(f16, len);
+            defer alloc.free(want_c);
+            const got_c = try alloc.alloc(f16, len);
+            defer alloc.free(got_c);
+            const want_b = try alloc.alloc(u8, len);
+            defer alloc.free(want_b);
+            const got_b = try alloc.alloc(u8, len);
+            defer alloc.free(got_b);
+
+            for ([_]bool{ false, true }) |pinned| {
+                const pin: usize = 2;
+                for (0..len) |e| {
+                    var best: f32 = h_inf;
+                    var bf: u8 = 0;
+                    for (0..kk) |a| {
+                        const cw = (a << sb) | e;
+                        const d0 = w0[cw] - t0;
+                        const d1 = w1[cw] - t1;
+                        const err: f32 = if (pinned and (cw >> kc) != pin) h_inf else @min(@mulAdd(f32, d1, d1, d0 * d0), h_inf);
+                        if (err < best) {
+                            best = err;
+                            bf = @intCast(a);
+                        }
+                    }
+                    want_c[e] = @floatCast(best);
+                    want_b[e] = bf;
+                }
+                pairStep0Vec(w0, w1, got_c, got_b, sb, kk, kc, t0, t1, pinned, pin);
+                try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want_c), std.mem.sliceAsBytes(got_c));
+                try t.expectEqualSlices(u8, want_b, got_b);
+            }
+
+            for (0..len) |e| {
+                var best: f32 = h_inf;
+                var bf: u8 = 0;
+                for (0..kk) |a| {
+                    const cw = (a << sb) | e;
+                    const d0 = w0[cw] - t0;
+                    const d1 = w1[cw] - t1;
+                    const err = @mulAdd(f32, d1, d1, @mulAdd(f32, d0, d0, @as(f32, @floatCast(prev[cw >> kc]))));
+                    if (err < best) {
+                        best = err;
+                        bf = @intCast(a);
+                    }
+                }
+                want_c[e] = @floatCast(best);
+                want_b[e] = bf;
+            }
+            switch (kc) {
+                0 => pairStepNextVec(.k0, w0, w1, prev, got_c, got_b, sb, kk, kc, t0, t1),
+                1 => pairStepNextVec(.k1, w0, w1, prev, got_c, got_b, sb, kk, kc, t0, t1),
+                2 => pairStepNextVec(.k2, w0, w1, prev, got_c, got_b, sb, kk, kc, t0, t1),
+                else => pairStepNextVec(.k3plus, w0, w1, prev, got_c, got_b, sb, kk, kc, t0, t1),
+            }
+            try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want_c), std.mem.sliceAsBytes(got_c));
+            try t.expectEqualSlices(u8, want_b, got_b);
+        }
+    }
 }

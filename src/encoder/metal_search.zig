@@ -1525,15 +1525,13 @@ const Ldlq = struct {
         const comp = self.comp;
         @memcpy(comp[0 .. height * cols], self.prod[(i + step.bi) * cols ..][0 .. height * cols]);
         for (step.bj..step.chunk) |m| {
-            for (self.err_row, self.inner[(i + m) * cols ..][0..cols], self.rec[(i + m) * cols ..][0..cols]) |*e, wv, rv| e.* = wv - rv;
+            subRowVec(self.err_row, self.inner[(i + m) * cols ..][0..cols], self.rec[(i + m) * cols ..][0..cols]);
             for (0..height) |r| {
                 const lv = self.l[(i + m) * rows + i + step.bi + r];
-                for (comp[r * cols ..][0..cols], self.err_row) |*c, e| c.* = @mulAdd(f32, lv, e, c.*);
+                fmaRowVec(comp[r * cols ..][0..cols], self.err_row, lv);
             }
         }
-        for (0..height) |r| for (comp[r * cols ..][0..cols], self.inner[(i + step.bi + r) * cols ..][0..cols]) |*c, wv| {
-            c.* = wv + c.*;
-        };
+        for (0..height) |r| addRowVec(comp[r * cols ..][0..cols], self.inner[(i + step.bi + r) * cols ..][0..cols]);
         const out_tiles = cols / 16;
         for (0..out_tiles) |tn| {
             const dst = tiles_out[tn * tile_len ..][0..tile_len];
@@ -1554,7 +1552,7 @@ const Ldlq = struct {
         if (i > 0) {
             const chunk = step.chunk;
             for (0..chunk) |m| {
-                for (self.err_blk[m * cols ..][0..cols], self.inner[(i + m) * cols ..][0..cols], self.rec[(i + m) * cols ..][0..cols]) |*e, wv, rv| e.* = wv - rv;
+                subRowVec(self.err_blk[m * cols ..][0..cols], self.inner[(i + m) * cols ..][0..cols], self.rec[(i + m) * cols ..][0..cols]);
             }
             transposeBlock(self.l_blk[0 .. i * chunk], self.l[i * self.rows ..], self.rows, i, chunk);
             const near = i -| ldlq_chunk;
@@ -1599,6 +1597,31 @@ fn transposeBlock(dst: []f32, src: []const f32, stride: usize, rows: usize, chun
 
 const ldlq_chunk = 128;
 const FeedLanes = @Vector(16, f32);
+
+inline fn subRowVec(dst: []f32, a: []const f32, b: []const f32) void {
+    var c: usize = 0;
+    while (c + 16 <= dst.len) : (c += 16) {
+        dst[c..][0..16].* = @as(FeedLanes, a[c..][0..16].*) - @as(FeedLanes, b[c..][0..16].*);
+    }
+    while (c < dst.len) : (c += 1) dst[c] = a[c] - b[c];
+}
+
+inline fn fmaRowVec(dst: []f32, err: []const f32, lv: f32) void {
+    const lvv: FeedLanes = @splat(lv);
+    var c: usize = 0;
+    while (c + 16 <= dst.len) : (c += 16) {
+        dst[c..][0..16].* = @mulAdd(FeedLanes, lvv, @as(FeedLanes, err[c..][0..16].*), @as(FeedLanes, dst[c..][0..16].*));
+    }
+    while (c < dst.len) : (c += 1) dst[c] = @mulAdd(f32, lv, err[c], dst[c]);
+}
+
+inline fn addRowVec(dst: []f32, src: []const f32) void {
+    var c: usize = 0;
+    while (c + 16 <= dst.len) : (c += 16) {
+        dst[c..][0..16].* = @as(FeedLanes, src[c..][0..16].*) + @as(FeedLanes, dst[c..][0..16].*);
+    }
+    while (c < dst.len) : (c += 1) dst[c] = src[c] + dst[c];
+}
 
 /// prod[r] += sum over m of lt[r][m] * err[m], each element accumulated in ascending m with one fused multiply-add
 /// per term, so every value matches the row-at-a-time loop bit for bit.
@@ -3157,5 +3180,52 @@ test "metal_search: parallel argmin and backward decode match CPU oracle on tied
             try t.expectEqualSlices(u16, wp[0..c.n], gp[ti * c.n ..][0..c.n]);
             try t.expectEqualSlices(f32, &wr, gr[ti * tile_len ..][0..tile_len]);
         }
+    }
+}
+
+test "metal_search: 16-lane subRowVec, fmaRowVec, and addRowVec match scalar bit for bit" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var prng = std.Random.DefaultPrng.init(0x41d0_7731);
+    const rnd = prng.random();
+    const lens = [_]usize{ 0, 1, 7, 15, 16, 17, 31, 32, 33, 128, 257 };
+    const specials = [_]f32{ 0.0, -0.0, 1.0, -1.0, 1e-30, -1e-30, 1e10, -1e10 };
+    for (lens) |n| {
+        const a = try alloc.alloc(f32, n);
+        defer alloc.free(a);
+        const b = try alloc.alloc(f32, n);
+        defer alloc.free(b);
+        const want = try alloc.alloc(f32, n);
+        defer alloc.free(want);
+        const got = try alloc.alloc(f32, n);
+        defer alloc.free(got);
+        for (a, b, 0..) |*av, *bv, idx| {
+            if (idx < specials.len) {
+                av.* = specials[idx];
+                bv.* = specials[(idx + 3) % specials.len];
+            } else {
+                av.* = rnd.floatNorm(f32) * 3.0;
+                bv.* = rnd.floatNorm(f32) * 3.0;
+            }
+        }
+        // subRowVec
+        for (want, a, b) |*w, av, bv| w.* = av - bv;
+        subRowVec(got, a, b);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+
+        // fmaRowVec
+        const lv: f32 = -0.375;
+        @memcpy(want, a);
+        @memcpy(got, a);
+        for (want, b) |*w, bv| w.* = @mulAdd(f32, lv, bv, w.*);
+        fmaRowVec(got, b, lv);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+
+        // addRowVec
+        @memcpy(want, a);
+        @memcpy(got, a);
+        for (want, b) |*w, bv| w.* = bv + w.*;
+        addRowVec(got, b);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
     }
 }

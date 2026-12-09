@@ -2,6 +2,7 @@
 //! codes in [0, 2^bits). Columns are rounded left to right, and each column's error is fed to the columns after it
 //! through the upper Cholesky factor U of the damped inverse input Gram (H^-1 = U'U), 128 columns at a time.
 const std = @import("std");
+const builtin = @import("builtin");
 const quantize = @import("quantize.zig");
 const pool_mod = @import("pool.zig");
 
@@ -109,6 +110,58 @@ pub const Rounded = struct {
         const per: usize = 32 / @as(usize, bits);
         if (self.codes.len % per != 0) return error.GptqShape;
         const out = try allocator.alloc(u32, self.codes.len / per);
+        if (comptime builtin.cpu.arch.endian() == .little) {
+            if (bits == 8) {
+                @memcpy(std.mem.sliceAsBytes(out), self.codes);
+                return out;
+            }
+            if (bits == 4) {
+                const V16 = @Vector(16, u8);
+                const sh4: @Vector(16, u3) = @splat(4);
+                const even_mask = [16]i32{ 0, 2, 4, 6, 8, 10, 12, 14, -1, -3, -5, -7, -9, -11, -13, -15 };
+                const odd_mask = [16]i32{ 1, 3, 5, 7, 9, 11, 13, 15, -2, -4, -6, -8, -10, -12, -14, -16 };
+                const out_bytes = std.mem.sliceAsBytes(out);
+                var wi: usize = 0;
+                while (wi + 4 <= out.len) : (wi += 4) {
+                    const a: V16 = self.codes[wi * 8 ..][0..16].*;
+                    const b: V16 = self.codes[wi * 8 + 16 ..][0..16].*;
+                    const even = @shuffle(u8, a, b, even_mask);
+                    const odd = @shuffle(u8, a, b, odd_mask);
+                    out_bytes[wi * 4 ..][0..16].* = even | (odd << sh4);
+                }
+                while (wi < out.len) : (wi += 1) {
+                    var word: u32 = 0;
+                    for (0..8) |s| word |= @as(u32, self.codes[wi * 8 + s]) << @intCast(s * 4);
+                    out[wi] = word;
+                }
+                return out;
+            }
+            if (bits == 2) {
+                const V16 = @Vector(16, u8);
+                const sh2: @Vector(16, u3) = @splat(2);
+                const sh4: @Vector(16, u3) = @splat(4);
+                const even_mask = [16]i32{ 0, 2, 4, 6, 8, 10, 12, 14, -1, -3, -5, -7, -9, -11, -13, -15 };
+                const odd_mask = [16]i32{ 1, 3, 5, 7, 9, 11, 13, 15, -2, -4, -6, -8, -10, -12, -14, -16 };
+                const out_bytes = std.mem.sliceAsBytes(out);
+                var wi: usize = 0;
+                while (wi + 4 <= out.len) : (wi += 4) {
+                    const base = wi * 16;
+                    const v0: V16 = self.codes[base + 0 ..][0..16].*;
+                    const v1: V16 = self.codes[base + 16 ..][0..16].*;
+                    const v2: V16 = self.codes[base + 32 ..][0..16].*;
+                    const v3: V16 = self.codes[base + 48 ..][0..16].*;
+                    const p01 = @shuffle(u8, v0, v1, even_mask) | (@shuffle(u8, v0, v1, odd_mask) << sh2);
+                    const p23 = @shuffle(u8, v2, v3, even_mask) | (@shuffle(u8, v2, v3, odd_mask) << sh2);
+                    out_bytes[wi * 4 ..][0..16].* = @shuffle(u8, p01, p23, even_mask) | (@shuffle(u8, p01, p23, odd_mask) << sh4);
+                }
+                while (wi < out.len) : (wi += 1) {
+                    var word: u32 = 0;
+                    for (0..16) |s| word |= @as(u32, self.codes[wi * 16 + s]) << @intCast(s * 2);
+                    out[wi] = word;
+                }
+                return out;
+            }
+        }
         for (out, 0..) |*o, wi| {
             var word: u32 = 0;
             for (0..per) |s| word |= @as(u32, self.codes[wi * per + s]) << @intCast(s * bits);
@@ -195,16 +248,11 @@ const Rows = struct {
                 for (b0..b1) |j| {
                     const grp = j / g;
                     if (j % g == 0) {
-                        var lo = row[j];
-                        var hi = row[j];
-                        for (row[j..][0..g]) |v| {
-                            lo = @min(lo, v);
-                            hi = @max(hi, v);
-                        }
-                        var scale = bf16Round((hi - lo) / maxq);
+                        const mm = minMaxSlice(row[j..][0..g]);
+                        var scale = bf16Round((mm.hi - mm.lo) / maxq);
                         if (scale == 0) scale = 1;
                         self.r.scales[gi * groups + grp] = bf16Bits(scale);
-                        self.r.biases[gi * groups + grp] = bf16Bits(bf16Round(lo));
+                        self.r.biases[gi * groups + grp] = bf16Bits(bf16Round(mm.lo));
                     }
                     const scale = bf16Value(self.r.scales[gi * groups + grp]);
                     const bias = bf16Value(self.r.biases[gi * groups + grp]);
@@ -234,6 +282,29 @@ const Rows = struct {
 const lanes = 8;
 const Lanes = @Vector(lanes, f32);
 const Codes = @Vector(lanes, u8);
+
+inline fn minMaxSlice(slice: []const f32) struct { lo: f32, hi: f32 } {
+    var lo = slice[0];
+    var hi = slice[0];
+    var i: usize = 0;
+    if (slice.len >= lanes) {
+        var lo_v: Lanes = slice[0..lanes].*;
+        var hi_v: Lanes = lo_v;
+        i = lanes;
+        while (i + lanes <= slice.len) : (i += lanes) {
+            const v: Lanes = slice[i..][0..lanes].*;
+            lo_v = @min(lo_v, v);
+            hi_v = @max(hi_v, v);
+        }
+        lo = @reduce(.Min, lo_v);
+        hi = @reduce(.Max, hi_v);
+    }
+    while (i < slice.len) : (i += 1) {
+        lo = @min(lo, slice[i]);
+        hi = @max(hi, slice[i]);
+    }
+    return .{ .lo = lo, .hi = hi };
+}
 
 /// `row[c] -= e * urow[c]` for `c` in `lo..hi`: eight columns per vector, the same separate multiply-then-
 /// subtract rounding as the scalar loop.
@@ -316,20 +387,39 @@ fn bf16Value(b: u16) f32 {
 
 /// tr(E H E') / tr(W H W') with E = deq - w: the error the input Gram `h` weighs, relative to the weight's.
 pub fn relErr(deq: []const f32, w: []const f32, h: []const f32, out: usize, in: usize) f64 {
+    const F32x4 = @Vector(4, f32);
+    const F64x4 = @Vector(4, f64);
     var num: f64 = 0;
     var den: f64 = 0;
     const e = std.heap.page_allocator.alloc(f64, in) catch return std.math.nan(f64);
     defer std.heap.page_allocator.free(e);
     for (0..out) |r| {
-        for (e, deq[r * in ..][0..in], w[r * in ..][0..in]) |*o, d, x| o.* = @as(f64, d) - x;
+        const dr = deq[r * in ..][0..in];
         const wr = w[r * in ..][0..in];
+        var j: usize = 0;
+        while (j + 4 <= in) : (j += 4) {
+            const dv: F64x4 = @floatCast(@as(F32x4, dr[j..][0..4].*));
+            const wv: F64x4 = @floatCast(@as(F32x4, wr[j..][0..4].*));
+            e[j..][0..4].* = dv - wv;
+        }
+        while (j < in) : (j += 1) e[j] = @as(f64, dr[j]) - wr[j];
         for (0..in) |i| {
-            var se: f64 = 0;
-            var sw: f64 = 0;
+            var se_v: F64x4 = @splat(0);
+            var sw_v: F64x4 = @splat(0);
             const hr = h[i * in ..][0..in];
-            for (hr, e, wr) |hv, ev, wv| {
-                se += hv * ev;
-                sw += hv * wv;
+            var k: usize = 0;
+            while (k + 4 <= in) : (k += 4) {
+                const hv: F64x4 = @floatCast(@as(F32x4, hr[k..][0..4].*));
+                const ev: F64x4 = e[k..][0..4].*;
+                const wv: F64x4 = @floatCast(@as(F32x4, wr[k..][0..4].*));
+                se_v += hv * ev;
+                sw_v += hv * wv;
+            }
+            var se: f64 = @reduce(.Add, se_v);
+            var sw: f64 = @reduce(.Add, sw_v);
+            while (k < in) : (k += 1) {
+                se += @as(f64, hr[k]) * e[k];
+                sw += @as(f64, hr[k]) * wr[k];
             }
             num += e[i] * se;
             den += @as(f64, wr[i]) * sw;
@@ -706,5 +796,102 @@ test "gptq: the eight-lane dequantized weights match the scalar tail at odd grou
         };
         for (0..out) |i| materializeDeq(got[i * in ..][0..in], codes[i * in ..][0..in], scales[i * groups ..][0..groups], biases[i * groups ..][0..groups], in, g);
         for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "gptq: vectorized packed32, minMaxSlice, and relErr match scalar across edge lengths and specials" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(0x6970_7471);
+    const rnd = prng.random();
+
+    // 1. packed32 across bits = 1, 2, 4, 8 and word counts 0, 1, 2, 3, 4, 5, 7, 8, 9, 17.
+    for ([_]u8{ 1, 2, 4, 8 }) |bits| {
+        const per: usize = 32 / @as(usize, bits);
+        const mask: u8 = @intCast((@as(u32, 1) << @intCast(bits)) - 1);
+        for ([_]usize{ 0, 1, 2, 3, 4, 5, 7, 8, 9, 17 }) |words| {
+            const codes = try t.allocator.alloc(u8, words * per);
+            defer t.allocator.free(codes);
+            for (codes) |*c| c.* = rnd.int(u8) & mask;
+            const dummy = Rounded{ .codes = codes, .scales = &.{}, .biases = &.{}, .deq = &.{} };
+            const got = try dummy.packed32(t.allocator, bits);
+            defer t.allocator.free(got);
+            try t.expectEqual(words, got.len);
+            for (got, 0..) |g, wi| {
+                var want: u32 = 0;
+                for (0..per) |s| want |= @as(u32, codes[wi * per + s]) << @intCast(s * bits);
+                try t.expectEqual(want, g);
+            }
+        }
+    }
+
+    // 2. minMaxSlice across sub-vector, exact, odd tails, and min/max at every lane position.
+    for ([_]usize{ 1, 2, 3, 7, 8, 9, 15, 16, 17, 32, 64, 65 }) |len| {
+        const buf = try t.allocator.alloc(f32, len);
+        defer t.allocator.free(buf);
+        for (buf) |*v| v.* = rnd.floatNorm(f32);
+        // Place extreme min/max in every position (bounded to keep test fast).
+        const probes = @min(len, 17);
+        for (0..probes) |pos| {
+            const idx = (pos * 7) % len;
+            const saved = buf[idx];
+            buf[idx] = -1000.0;
+            const mm1 = minMaxSlice(buf);
+            var lo1 = buf[0];
+            var hi1 = buf[0];
+            for (buf) |v| {
+                lo1 = @min(lo1, v);
+                hi1 = @max(hi1, v);
+            }
+            try t.expectEqual(@as(u32, @bitCast(lo1)), @as(u32, @bitCast(mm1.lo)));
+            try t.expectEqual(@as(u32, @bitCast(hi1)), @as(u32, @bitCast(mm1.hi)));
+            buf[idx] = 1000.0;
+            const mm2 = minMaxSlice(buf);
+            var lo2 = buf[0];
+            var hi2 = buf[0];
+            for (buf) |v| {
+                lo2 = @min(lo2, v);
+                hi2 = @max(hi2, v);
+            }
+            try t.expectEqual(@as(u32, @bitCast(lo2)), @as(u32, @bitCast(mm2.lo)));
+            try t.expectEqual(@as(u32, @bitCast(hi2)), @as(u32, @bitCast(mm2.hi)));
+            buf[idx] = saved;
+        }
+    }
+
+    // 3. relErr parity against scalar f64 loop across sub-vector, exact, and odd `in`.
+    for ([_]usize{ 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33 }) |in_dim| {
+        const out_dim: usize = 3;
+        const w = try t.allocator.alloc(f32, out_dim * in_dim);
+        defer t.allocator.free(w);
+        const deq = try t.allocator.alloc(f32, out_dim * in_dim);
+        defer t.allocator.free(deq);
+        const h = try t.allocator.alloc(f32, in_dim * in_dim);
+        defer t.allocator.free(h);
+        for (w) |*v| v.* = rnd.floatNorm(f32);
+        for (deq, w) |*d, v| d.* = v + rnd.floatNorm(f32) * 0.05;
+        for (0..in_dim) |i| for (0..in_dim) |j| {
+            h[i * in_dim + j] = if (i == j) 2.0 + rnd.float(f32) else 0.05 * rnd.floatNorm(f32);
+        };
+        const got = relErr(deq, w, h, out_dim, in_dim);
+        var num: f64 = 0;
+        var den: f64 = 0;
+        const e_buf = try t.allocator.alloc(f64, in_dim);
+        defer t.allocator.free(e_buf);
+        for (0..out_dim) |r| {
+            const dr = deq[r * in_dim ..][0..in_dim];
+            const wr = w[r * in_dim ..][0..in_dim];
+            for (e_buf, dr, wr) |*o, d, x| o.* = @as(f64, d) - x;
+            for (0..in_dim) |i| {
+                var se: f64 = 0;
+                var sw: f64 = 0;
+                for (h[i * in_dim ..][0..in_dim], e_buf, wr) |hv, ev, wv| {
+                    se += @as(f64, hv) * ev;
+                    sw += @as(f64, hv) * @as(f64, wv);
+                }
+                num += e_buf[i] * se;
+                den += @as(f64, wr[i]) * sw;
+            }
+        }
+        try t.expectApproxEqRel(num / den, got, 1e-13);
     }
 }

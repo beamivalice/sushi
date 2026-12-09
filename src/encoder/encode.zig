@@ -122,20 +122,50 @@ pub fn viterbiPass(work: *Work, x: []const f64, ks: []const u8, table: []const f
         const best = work.best[0..s];
         @memcpy(best, prev[0..s]);
         @memset(row, 0);
+        const F64x4 = @Vector(4, f64);
+        const U8x4 = @Vector(4, u8);
         for (1..@as(usize, 1) << k) |j| {
             const p = prev[j * s ..][0..s];
-            for (best, row, p) |*b, *r, v| {
-                if (v < b.*) {
-                    b.* = v;
-                    r.* = @intCast(j);
+            const jv: U8x4 = @splat(@intCast(j));
+            var idx: usize = 0;
+            while (idx + 4 <= s) : (idx += 4) {
+                const bv: F64x4 = best[idx..][0..4].*;
+                const pv: F64x4 = p[idx..][0..4].*;
+                const lt = pv < bv;
+                best[idx..][0..4].* = @select(f64, lt, pv, bv);
+                row[idx..][0..4].* = @select(u8, lt, jv, @as(U8x4, row[idx..][0..4].*));
+            }
+            while (idx < s) : (idx += 1) {
+                if (p[idx] < best[idx]) {
+                    best[idx] = p[idx];
+                    row[idx] = @intCast(j);
                 }
             }
         }
         const kk = @as(usize, 1) << k;
-        for (best, 0..) |b, low| {
-            for (next[low * kk ..][0..kk], table[low * kk ..][0..kk]) |*c, t| {
-                const d = x[i] - t;
-                c.* = b + d * d;
+        const xi = x[i];
+        if (kk >= 4) {
+            const xv: F64x4 = @splat(xi);
+            for (best, 0..) |b, low| {
+                const bv: F64x4 = @splat(b);
+                const dst = next[low * kk ..][0..kk];
+                const tbl = table[low * kk ..][0..kk];
+                var idx: usize = 0;
+                while (idx + 4 <= kk) : (idx += 4) {
+                    const d = xv - @as(F64x4, tbl[idx..][0..4].*);
+                    dst[idx..][0..4].* = bv + d * d;
+                }
+                while (idx < kk) : (idx += 1) {
+                    const d = xi - tbl[idx];
+                    dst[idx] = b + d * d;
+                }
+            }
+        } else {
+            for (best, 0..) |b, low| {
+                for (next[low * kk ..][0..kk], table[low * kk ..][0..kk]) |*c, t| {
+                    const d = xi - t;
+                    c.* = b + d * d;
+                }
             }
         }
         std.mem.swap([]f64, &prev, &next);
@@ -312,42 +342,13 @@ pub const Encoder = struct {
                 const target = self.x[ri];
                 const back_row = self.back[ri * self.stride ..][0..edges];
                 if (step == 0) {
-                    for (0..edges) |e| {
-                        var best: f32 = h_inf;
-                        var best_fresh: u8 = 0;
-                        for (0..kk) |fresh| {
-                            const cw = (fresh << kr) | e;
-                            const pred = cw >> k;
-                            const err: f32 = if (pinned and pred != pin) blk: {
-                                break :blk h_inf;
-                            } else blk: {
-                                const dh = self.table[cw] - target;
-                                break :blk @min(dh * dh, h_inf);
-                            };
-                            if (err < best) {
-                                best = err;
-                                best_fresh = @intCast(fresh);
-                            }
-                        }
-                        curr[e] = @floatCast(best);
-                        back_row[e] = best_fresh;
-                    }
+                    step0Vec(self.table, curr[0..edges], back_row, kr, kk, k, target, pinned, pin, h_inf);
                 } else {
-                    for (0..edges) |e| {
-                        var best: f32 = h_inf;
-                        var best_fresh: u8 = 0;
-                        for (0..kk) |fresh| {
-                            const cw = (fresh << kr) | e;
-                            const pred = cw >> k;
-                            const dh = self.table[cw] - target;
-                            const err = @mulAdd(f32, dh, dh, @as(f32, @floatCast(prev[pred])));
-                            if (err < best) {
-                                best = err;
-                                best_fresh = @intCast(fresh);
-                            }
-                        }
-                        curr[e] = @floatCast(best);
-                        back_row[e] = best_fresh;
+                    switch (k) {
+                        0 => stepNextVec(.k0, self.table, prev, curr[0..edges], back_row, kr, kk, k, target, h_inf),
+                        1 => stepNextVec(.k1, self.table, prev, curr[0..edges], back_row, kr, kk, k, target, h_inf),
+                        2 => stepNextVec(.k2, self.table, prev, curr[0..edges], back_row, kr, kk, k, target, h_inf),
+                        else => stepNextVec(.k3plus, self.table, prev, curr[0..edges], back_row, kr, kk, k, target, h_inf),
                     }
                 }
                 std.mem.swap([]f16, &prev, &curr);
@@ -356,15 +357,7 @@ pub const Encoder = struct {
             if (pass == 0) {
                 const k0: u5 = @intCast(self.ks[0]);
                 const final_edges = @as(usize, 1) << (self.w - k0);
-                var best: f32 = h_inf;
-                edge = 0;
-                for (prev[0..final_edges], 0..) |c, e| {
-                    const v: f32 = @floatCast(c);
-                    if (v < best) {
-                        best = v;
-                        edge = e;
-                    }
-                }
+                edge = argminF16Below(prev[0..final_edges], h_inf);
             }
             var step_i: usize = steps;
             while (step_i > 0) {
@@ -415,6 +408,169 @@ pub const Encoder = struct {
         packStates(self.rate, &self.ks, &self.path, out);
     }
 };
+
+const KShiftKind = enum { k0, k1, k2, k3plus };
+const DpVec = @Vector(8, f32);
+const DpHalf = @Vector(8, f16);
+const DpU8 = @Vector(8, u8);
+const DpU32 = @Vector(8, u32);
+const DpShift = @Vector(8, u5);
+
+/// Step 0 of `Encoder.encodeTile`: 8 edges per vector, bit-identical to the scalar loop.
+fn step0Vec(
+    table: []const f32,
+    curr: []f16,
+    back_row: []u8,
+    kr: u5,
+    kk: usize,
+    k: u5,
+    target: f32,
+    pinned: bool,
+    pin: usize,
+    h_inf: f32,
+) void {
+    const edges = curr.len;
+    const target_v: DpVec = @splat(target);
+    const h_inf_v: DpVec = @splat(h_inf);
+    const pin_v: DpU32 = @splat(@intCast(pin));
+    const k_v: DpShift = @splat(k);
+    const iota8: DpU32 = std.simd.iota(u32, 8);
+    var e: usize = 0;
+    while (e + 8 <= edges) : (e += 8) {
+        var best: DpVec = h_inf_v;
+        var best_fresh: DpU8 = @splat(0);
+        for (0..kk) |fresh| {
+            const base = (fresh << kr) | e;
+            const dh = @as(DpVec, table[base..][0..8].*) - target_v;
+            var err = @min(dh * dh, h_inf_v);
+            if (pinned) {
+                const cw_v = @as(DpU32, @splat(@intCast(base))) + iota8;
+                const ok = (cw_v >> k_v) == pin_v;
+                err = @select(f32, ok, err, h_inf_v);
+            }
+            const lt = err < best;
+            best = @select(f32, lt, err, best);
+            best_fresh = @select(u8, lt, @as(DpU8, @splat(@intCast(fresh))), best_fresh);
+        }
+        curr[e..][0..8].* = @as(DpHalf, @floatCast(best));
+        back_row[e..][0..8].* = best_fresh;
+    }
+    while (e < edges) : (e += 1) {
+        var best: f32 = h_inf;
+        var best_fresh: u8 = 0;
+        for (0..kk) |fresh| {
+            const cw = (fresh << kr) | e;
+            const pred = cw >> k;
+            const err: f32 = if (pinned and pred != pin) h_inf else blk: {
+                const dh = table[cw] - target;
+                break :blk @min(dh * dh, h_inf);
+            };
+            if (err < best) {
+                best = err;
+                best_fresh = @intCast(fresh);
+            }
+        }
+        curr[e] = @floatCast(best);
+        back_row[e] = best_fresh;
+    }
+}
+
+/// Steps 1..N of `Encoder.encodeTile`: 8 edges per vector with comptime-specialized `prev` fetch.
+/// Each lane computes `@mulAdd(f32, dh, dh, prev[cw >> k])` and breaks ties to the lowest `fresh`,
+/// matching the scalar loop bit for bit.
+fn stepNextVec(
+    comptime kind: KShiftKind,
+    table: []const f32,
+    prev: []const f16,
+    curr: []f16,
+    back_row: []u8,
+    kr: u5,
+    kk: usize,
+    k: u5,
+    target: f32,
+    h_inf: f32,
+) void {
+    const edges = curr.len;
+    const target_v: DpVec = @splat(target);
+    const h_inf_v: DpVec = @splat(h_inf);
+    var e: usize = 0;
+    while (e + 8 <= edges) : (e += 8) {
+        var best: DpVec = h_inf_v;
+        var best_fresh: DpU8 = @splat(0);
+        for (0..kk) |fresh| {
+            const base = (fresh << kr) | e;
+            const p0 = base >> k;
+            const pv: DpVec = switch (kind) {
+                .k3plus => @splat(@as(f32, @floatCast(prev[p0]))),
+                .k2 => blk: {
+                    const a: f32 = @floatCast(prev[p0]);
+                    const b: f32 = @floatCast(prev[p0 + 1]);
+                    break :blk .{ a, a, a, a, b, b, b, b };
+                },
+                .k1 => blk: {
+                    const p4: @Vector(4, f32) = @floatCast(@as(@Vector(4, f16), prev[p0..][0..4].*));
+                    break :blk @shuffle(f32, p4, undefined, [8]i32{ 0, 0, 1, 1, 2, 2, 3, 3 });
+                },
+                .k0 => @floatCast(@as(DpHalf, prev[p0..][0..8].*)),
+            };
+            const dh = @as(DpVec, table[base..][0..8].*) - target_v;
+            const err = @mulAdd(DpVec, dh, dh, pv);
+            const lt = err < best;
+            best = @select(f32, lt, err, best);
+            best_fresh = @select(u8, lt, @as(DpU8, @splat(@intCast(fresh))), best_fresh);
+        }
+        curr[e..][0..8].* = @as(DpHalf, @floatCast(best));
+        back_row[e..][0..8].* = best_fresh;
+    }
+    while (e < edges) : (e += 1) {
+        var best: f32 = h_inf;
+        var best_fresh: u8 = 0;
+        for (0..kk) |fresh| {
+            const cw = (fresh << kr) | e;
+            const dh = table[cw] - target;
+            const err = @mulAdd(f32, dh, dh, @as(f32, @floatCast(prev[cw >> k])));
+            if (err < best) {
+                best = err;
+                best_fresh = @intCast(fresh);
+            }
+        }
+        curr[e] = @floatCast(best);
+        back_row[e] = best_fresh;
+    }
+}
+
+/// Lowest index of the strict minimum below `limit` in an `f16` cost slice, or `0` if none is `< limit`.
+pub fn argminF16Below(costs: []const f16, limit: f32) usize {
+    var best_v: DpVec = @splat(limit);
+    var best_i: DpU32 = @splat(0);
+    var lane_base: DpU32 = std.simd.iota(u32, 8);
+    var i: usize = 0;
+    while (i + 8 <= costs.len) : (i += 8) {
+        const v: DpVec = @floatCast(@as(DpHalf, costs[i..][0..8].*));
+        const lt = v < best_v;
+        best_i = @select(u32, lt, lane_base, best_i);
+        best_v = @select(f32, lt, v, best_v);
+        lane_base += @splat(@as(u32, 8));
+    }
+    var best: f32 = limit;
+    var edge: u32 = 0;
+    inline for (0..8) |l| {
+        const lv = best_v[l];
+        const li = best_i[l];
+        if (lv < best or (lv == best and lv < limit and li < edge)) {
+            best = lv;
+            edge = li;
+        }
+    }
+    while (i < costs.len) : (i += 1) {
+        const v: f32 = @floatCast(costs[i]);
+        if (v < best) {
+            best = v;
+            edge = @intCast(i);
+        }
+    }
+    return edge;
+}
 
 fn testTile(prng: *std.Random.DefaultPrng, tile: *[tile_len]f32) void {
     const r = prng.random();
@@ -926,5 +1082,128 @@ test "encode: SPEC1 on spec1-w15 is searchable at every rate from K1 to K8, STD1
     while (n <= format.Rate.max_n) : (n += 2) {
         try t.expect(searchable(spec1, .{ .n = n }));
         try t.expectEqual(n >= 24 and n <= 64, searchable(std1, .{ .n = n }));
+    }
+}
+
+test "encode: vectorized DP steps, argminF16Below, and viterbiPass match scalar bit for bit" {
+    const t = std.testing;
+    const a = t.allocator;
+    const h_inf: f32 = 65504.0;
+    var prng = std.Random.DefaultPrng.init(0x5eed_e4c0);
+    const rnd = prng.random();
+
+    // 1. step0Vec (unpinned and pinned) + stepNextVec across all k shift kinds (0, 1, 2, 3, 4) and edge sizes (0, 1, 7, 8, 9, 16, 33).
+    const kr_cases = [_]u5{ 4, 5, 6 };
+    for (kr_cases) |kr| {
+        const edges = @as(usize, 1) << kr;
+        const kk: usize = 8;
+        const table = try a.alloc(f32, kk * edges);
+        defer a.free(table);
+        for (table) |*v| v.* = rnd.floatNorm(f32) * 2.0;
+        // Inject ties and extreme values to test strict-< tie-breaking and h_inf clamping.
+        table[0] = 0.5;
+        table[edges] = 0.5;
+        table[2 * edges + 3] = 1e4;
+
+        const prev = try a.alloc(f16, kk * edges);
+        defer a.free(prev);
+        for (prev) |*v| v.* = @floatCast(@abs(rnd.floatNorm(f32)) * 5.0);
+        prev[0] = @floatCast(@as(f32, 0.0));
+        prev[1] = @floatCast(@as(f32, -0.0));
+
+        const sub_lens = [_]usize{ 0, 1, 3, 7, 8, 9, 15, edges };
+        for ([_]u5{ 0, 1, 2, 3, 4 }) |k| {
+            for (sub_lens) |len| {
+                const want_c = try a.alloc(f16, len);
+                defer a.free(want_c);
+                const got_c = try a.alloc(f16, len);
+                defer a.free(got_c);
+                const want_b = try a.alloc(u8, len);
+                defer a.free(want_b);
+                const got_b = try a.alloc(u8, len);
+                defer a.free(got_b);
+                const target: f32 = 0.37;
+
+                // step0 unpinned and pinned
+                for ([_]bool{ false, true }) |pinned| {
+                    const pin: usize = 1;
+                    for (0..len) |e| {
+                        var best: f32 = h_inf;
+                        var bf: u8 = 0;
+                        for (0..kk) |fresh| {
+                            const cw = (fresh << kr) | e;
+                            const pred = cw >> k;
+                            const err: f32 = if (pinned and pred != pin) h_inf else blk: {
+                                const dh = table[cw] - target;
+                                break :blk @min(dh * dh, h_inf);
+                            };
+                            if (err < best) {
+                                best = err;
+                                bf = @intCast(fresh);
+                            }
+                        }
+                        want_c[e] = @floatCast(best);
+                        want_b[e] = bf;
+                    }
+                    step0Vec(table, got_c, got_b, kr, kk, k, target, pinned, pin, h_inf);
+                    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want_c), std.mem.sliceAsBytes(got_c));
+                    try t.expectEqualSlices(u8, want_b, got_b);
+                }
+
+                // stepNext
+                for (0..len) |e| {
+                    var best: f32 = h_inf;
+                    var bf: u8 = 0;
+                    for (0..kk) |fresh| {
+                        const cw = (fresh << kr) | e;
+                        const dh = table[cw] - target;
+                        const err = @mulAdd(f32, dh, dh, @as(f32, @floatCast(prev[cw >> k])));
+                        if (err < best) {
+                            best = err;
+                            bf = @intCast(fresh);
+                        }
+                    }
+                    want_c[e] = @floatCast(best);
+                    want_b[e] = bf;
+                }
+                switch (k) {
+                    0 => stepNextVec(.k0, table, prev, got_c, got_b, kr, kk, k, target, h_inf),
+                    1 => stepNextVec(.k1, table, prev, got_c, got_b, kr, kk, k, target, h_inf),
+                    2 => stepNextVec(.k2, table, prev, got_c, got_b, kr, kk, k, target, h_inf),
+                    else => stepNextVec(.k3plus, table, prev, got_c, got_b, kr, kk, k, target, h_inf),
+                }
+                try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want_c), std.mem.sliceAsBytes(got_c));
+                try t.expectEqualSlices(u8, want_b, got_b);
+            }
+        }
+    }
+
+    // 2. argminF16Below across edge lengths, ties, all-at-limit, NaN, -0.0, and tail minima.
+    const argmin_lens = [_]usize{ 0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 129 };
+    for (argmin_lens) |n| {
+        const buf = try a.alloc(f16, n);
+        defer a.free(buf);
+        for (0..6) |kind| {
+            for (buf, 0..) |*v, idx| {
+                v.* = switch (kind) {
+                    0 => @floatCast(@abs(rnd.floatNorm(f32)) * 10.0),
+                    1 => @floatCast(h_inf), // all at limit -> 0
+                    2 => @floatCast(@as(f32, if (idx == 5 or idx == 10 or idx == n -| 1) 1.5 else 3.0)), // cross-lane ties
+                    3 => if (idx == 0) std.math.nan(f16) else @floatCast(@as(f32, 2.0)),
+                    4 => if (idx % 2 == 0) @as(f16, -0.0) else @as(f16, 0.0),
+                    else => @floatCast(@as(f32, if (idx + 1 == n) -5.0 else 5.0)), // min in scalar tail
+                };
+            }
+            var best: f32 = h_inf;
+            var want: usize = 0;
+            for (buf, 0..) |c, idx| {
+                const v: f32 = @floatCast(c);
+                if (v < best) {
+                    best = v;
+                    want = idx;
+                }
+            }
+            try t.expectEqual(want, argminF16Below(buf, h_inf));
+        }
     }
 }

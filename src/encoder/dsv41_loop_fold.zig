@@ -220,7 +220,7 @@ const FoldTap = struct {
         if (count != dst.len) return error.FoldGramShapeMismatch;
         const src_ptr = mlx.mlx_array_data_float32(c) orelse return error.MlxArrayDataNull;
         const src_slice = src_ptr[0..count];
-        for (dst, src_slice) |*acc_v, gv| acc_v.* += @as(f64, gv);
+        addF32IntoF64(dst, src_slice);
         self.grams[slot_idx].rows[@backingInt(gs)] += n_rows;
         if (gs == .attn_in) self.total_adapted_rows += n_rows;
     }
@@ -1032,6 +1032,17 @@ test "loop_fold: the eight-lane LoRA delta keeps NaN, Inf, subnormals and signed
     }
 }
 
+/// Elementwise `dst[i] += @as(f64, src[i])`, 8 lanes per vector (exact f32->f64 widen, bit-identical to scalar).
+fn addF32IntoF64(dst: []f64, src: []const f32) void {
+    std.debug.assert(dst.len == src.len);
+    var i: usize = 0;
+    while (i + lanes <= dst.len) : (i += lanes) {
+        const s: Lanes = @floatCast(@as(@Vector(lanes, f32), src[i..][0..lanes].*));
+        dst[i..][0..lanes].* = @as(Lanes, dst[i..][0..lanes].*) + s;
+    }
+    while (i < dst.len) : (i += 1) dst[i] += @as(f64, src[i]);
+}
+
 /// The per-column scalar form `addLoraDelta` replaced, kept here as the reference.
 fn addLoraDeltaScalar(w: []f32, a_mat: []const f32, b_mat: []const f32, in: usize, rank: usize, out: usize, scale: f32) void {
     const sc: f64 = scale;
@@ -1042,6 +1053,33 @@ fn addLoraDeltaScalar(w: []f32, a_mat: []const f32, b_mat: []const f32, in: usiz
             var acc: f64 = 0;
             for (0..rank) |k| acc += @as(f64, a_row[k]) * @as(f64, b_mat[k * out + j]);
             w_row[j] = @floatCast(@as(f64, w_row[j]) + sc * acc);
+        }
+    }
+}
+
+test "loop_fold: addF32IntoF64 matches scalar bit for bit across edge lengths and specials" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var prng = std.Random.DefaultPrng.init(0x100b_f640);
+    const rnd = prng.random();
+    const specials = [_]f32{ 0.0, -0.0, 1.0, -1.0, std.math.floatMin(f32), std.math.floatMax(f32), std.math.inf(f32), -std.math.inf(f32) };
+    for ([_]usize{ 0, 1, 3, 7, 8, 9, 15, 16, 17, 65 }) |n| {
+        const want = try alloc.alloc(f64, n);
+        defer alloc.free(want);
+        const got = try alloc.alloc(f64, n);
+        defer alloc.free(got);
+        const src = try alloc.alloc(f32, n);
+        defer alloc.free(src);
+        for (0..n) |i| {
+            want[i] = if (i < specials.len) @as(f64, specials[i]) else rnd.floatNorm(f64) * 5.0;
+            got[i] = want[i];
+            src[i] = if (i < specials.len) specials[(i + 3) % specials.len] else rnd.floatNorm(f32) * 2.0;
+        }
+        for (want, src) |*w, s| w.* += @as(f64, s);
+        addF32IntoF64(got, src);
+        for (want, got) |x, y| {
+            if (std.math.isNan(x) and std.math.isNan(y)) continue;
+            try t.expectEqual(@as(u64, @bitCast(x)), @as(u64, @bitCast(y)));
         }
     }
 }
