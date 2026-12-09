@@ -294,7 +294,7 @@ pub fn build(b: *std.Build) void {
             if (steps.len == 0) continue;
 
             var filters: std.ArrayList([]const u8) = .empty;
-            for (files) |f| filters.append(b.allocator, tp.dotPrefix(b, f)) catch @panic("OOM");
+            for (files) |f| filters.append(b.allocator, tp.testPrefix(b, f)) catch @panic("OOM");
             const domain_root = makeMlxTestModule(
                 test_env,
                 d.root,
