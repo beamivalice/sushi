@@ -57,6 +57,19 @@ const bills_mlx_paths = [_][]const u8{
     "src/billing/legacy_mlx.zig",
     "src/bills_mlx.zig",
 };
+/// Temporary Wave B root compatibility bridges. Leaves under `src/billing/` must not bypass the
+/// DAG or MLX isolation by importing these (except the two intentional same-rank state bridges:
+/// `billing/machine.zig` -> `bills_machine.zig` and `billing/policy.zig` -> `bills_policy.zig`),
+/// and `src/billing/root.zig` must not re-export symbols through them.
+const legacy_bridge_paths = [_][]const u8{
+    "src/ledger.zig",
+    "src/bills_machine.zig",
+    "src/bills_refusal.zig",
+    "src/bills_policy.zig",
+    "src/bills_ledger.zig",
+    "src/bills_mlx.zig",
+    "src/streaming_budget.zig",
+};
 const bills_top_path = "src/billing/root.zig";
 const server_state_path = "src/server_state.zig";
 
@@ -159,8 +172,13 @@ fn unwrapGroup(tree: *const Ast, start: Node.Index) Node.Index {
     return n;
 }
 
+fn isAllowedWaveBStateBridge(src_file: []const u8, resolved: []const u8) bool {
+    return (std.mem.eql(u8, src_file, "src/billing/machine.zig") and std.mem.eql(u8, resolved, "src/bills_machine.zig")) or
+        (std.mem.eql(u8, src_file, "src/billing/policy.zig") and std.mem.eql(u8, resolved, "src/bills_policy.zig"));
+}
+
 fn isShimTargetModule(resolved: []const u8) bool {
-    return rankOf(resolved) != null or std.mem.eql(u8, resolved, server_state_path);
+    return rankOf(resolved) != null or inList(&legacy_bridge_paths, resolved) or std.mem.eql(u8, resolved, server_state_path);
 }
 
 fn resolvedImportTarget(arena: std.mem.Allocator, tree: *const Ast, dir: []const u8, node: Node.Index) !?[]const u8 {
@@ -285,6 +303,14 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
         }
 
         if (src_rank) |rank| {
+            if (rank == 0) {
+                try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): bills rank 0 ({s}) must stay a pure std-only leaf", .{ target, report.file });
+                continue;
+            }
+            if (inList(&legacy_bridge_paths, resolved) and !isAllowedWaveBStateBridge(report.file, resolved)) {
+                try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): src/billing/ leaves cannot bypass the DAG via legacy bridge {s}", .{ target, resolved });
+                continue;
+            }
             if (rankOf(resolved)) |dst_rank| {
                 if (dst_rank >= rank) {
                     try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): bills rank {d} cannot import rank {d} ({s})", .{ target, rank, dst_rank, resolved });
