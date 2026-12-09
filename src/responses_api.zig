@@ -1964,6 +1964,17 @@ const ResponsesSink = struct {
     }
 };
 
+inline fn writeParts(w: *std.Io.Writer, parts: anytype) std.Io.Writer.Error!void {
+    var total: usize = 0;
+    inline for (parts) |part| total += part.len;
+    const dst = try w.writableSlice(total);
+    var pos: usize = 0;
+    inline for (parts) |part| {
+        @memcpy(dst[pos..][0..part.len], part);
+        pos += part.len;
+    }
+}
+
 fn writeResponsesDeltaPayload(
     w: *std.Io.Writer,
     scratch: std.mem.Allocator,
@@ -1975,9 +1986,11 @@ fn writeResponsesDeltaPayload(
 ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
     try w.writeAll("{\"type\":\"" ++ event_type ++ "\",\"item_id\":");
     try json_text.writeGenerated(w, scratch, item_id);
-    try w.print(",\"output_index\":{d}" ++ mid_fields ++ ",\"delta\":", .{output_index});
+    var idx_buf: [16]u8 = undefined;
+    const idx_str = std.fmt.bufPrint(&idx_buf, "{d}", .{output_index}) catch unreachable;
+    try writeParts(w, .{ ",\"output_index\":", idx_str, mid_fields ++ ",\"delta\":" });
     try json_text.writeGenerated(w, scratch, delta_text);
-    try w.writeByte('}');
+    (try w.writableArray(1)).* = "}".*;
 }
 
 fn sendResponsesDeltaEvent(
