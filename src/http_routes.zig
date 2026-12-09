@@ -171,14 +171,45 @@ pub fn boardWorkerLogId(path: []const u8) ?[]const u8 {
     return id;
 }
 
+const exact_route_index = blk: {
+    @setEvalBranchQuota(20_000);
+    var count: usize = 0;
+    for (table) |r| {
+        if (r.match == .exact) count += 1;
+    }
+    var entries: [count]struct { []const u8, usize } = undefined;
+    var j: usize = 0;
+    for (table, 0..) |r, idx| {
+        if (r.match == .exact) {
+            entries[j] = .{ r.pattern, idx };
+            j += 1;
+        }
+    }
+    break :blk std.StaticStringMap(usize).initComptime(entries);
+};
+
+const prefix_routes = blk: {
+    var count: usize = 0;
+    for (table) |r| {
+        if (r.match == .prefix) count += 1;
+    }
+    var out: [count]Spec = undefined;
+    var j: usize = 0;
+    for (table) |r| {
+        if (r.match == .prefix) {
+            out[j] = r;
+            j += 1;
+        }
+    }
+    break :blk out;
+};
+
 /// Resolve `path` (query string already stripped) against the route table, checking exact
 /// paths ahead of prefix paths.
 pub fn find(path: []const u8) ?Spec {
-    for (table) |r| {
-        if (r.match == .exact and std.mem.eql(u8, path, r.pattern)) return r;
-    }
-    for (table) |r| {
-        if (r.match == .prefix and std.mem.startsWith(u8, path, r.pattern)) {
+    if (exact_route_index.get(path)) |idx| return table[idx];
+    for (prefix_routes) |r| {
+        if (std.mem.startsWith(u8, path, r.pattern)) {
             if (r.id == .board_worker_log) {
                 if (boardWorkerLogId(path) != null) return r;
                 continue;
