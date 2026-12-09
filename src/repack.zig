@@ -210,7 +210,11 @@ fn stampsAgree(spec: exl3.Spec, info: Info) !void {
 fn tilesOf(e: Entry, order: exl3.format.TileOrder) !gl.TileDims {
     if (!std.mem.eql(u8, e.dtype, "U16")) return error.Exl3GroupGeometry;
     const dims = gl.tileDims(order, e.shape) orelse return error.Exl3GroupGeometry;
-    const bytes = std.math.mul(u64, e.shape[0], dims.it * dims.ot * dims.n * 2) catch return error.Exl3GroupGeometry;
+    // Every factor is a header value: a product that overflows is a corrupt shard, not a geometry.
+    const per_expert = std.math.mul(u64, dims.it, dims.ot) catch return error.Exl3GroupGeometry;
+    const per_expert_n = std.math.mul(u64, per_expert, dims.n) catch return error.Exl3GroupGeometry;
+    const per_expert_bytes = std.math.mul(u64, per_expert_n, 2) catch return error.Exl3GroupGeometry;
+    const bytes = std.math.mul(u64, e.shape[0], per_expert_bytes) catch return error.Exl3GroupGeometry;
     if (dims.it == 0 or dims.ot == 0 or dims.ot % 2 != 0 or dims.n == 0 or e.shape[0] == 0 or bytes != e.end - e.start) return error.Exl3GroupGeometry;
     return dims;
 }
@@ -796,6 +800,18 @@ test "repack: a refusal is a sentence, never prefixed by the raw error name" {
     try t.expectEqualStrings("no such file or folder", refusal(error.FileNotFound, null));
     try t.expectEqualStrings("shard x is short", refusal(error.RepackStampMissing, "shard x is short"));
     try t.expectEqualStrings("the pack revision id", refusal(error.RepackStampBadId, ""));
+}
+
+test "repack: tilesOf refuses a tile grid whose byte count overflows" {
+    const t = std.testing;
+    // Each factor is a header value: their product overflows u64 before the expert count is applied.
+    const huge = [_]u64{ 1, 1 << 32, 1 << 32, 1 << 32 };
+    const e = Entry{ .key = "x", .dtype = "U16", .shape = &huge, .start = 0, .end = 0 };
+    try t.expectError(error.Exl3GroupGeometry, tilesOf(e, .pack));
+    // A grid whose product fits still reads its span.
+    const ok_shape = [_]u64{ 2, 4, 8, 16 };
+    const ok = Entry{ .key = "x", .dtype = "U16", .shape = &ok_shape, .start = 0, .end = 2 * 4 * 8 * 16 * 2 };
+    try t.expectEqual(@as(gl.TileDims, .{ .it = 4, .ot = 8, .n = 16 }), try tilesOf(ok, .pack));
 }
 
 const usage = "usage: sushi repack <pack> [--pack-revision <id> [--shards <name-or-glob>]... [--unstamped <shard>]...] | --check [--pack-revision <id>] [--shards <name-or-glob>]...";

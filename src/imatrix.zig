@@ -55,6 +55,11 @@ fn decodeF32Le(slice: []const u8, vals: []f32) void {
     while (i < vals.len) : (i += 1) vals[i] = @bitCast(std.mem.readInt(u32, slice[i * 4 ..][0..4], .little));
 }
 
+/// The bytes `elems` values of `width` bytes occupy. A state file whose span overflows is corrupt, not merely large.
+fn bytesOf(elems: usize, width: usize) !usize {
+    return std.math.mul(usize, elems, width) catch error.ImatrixStateCorrupt;
+}
+
 /// How the SOURCE checkpoint names a decoder layer and the layer's expert block. The converter looks the imatrix up
 /// by those names, never by the engine's internal module names, and they differ per checkpoint. An arch declares
 /// its own (`imatrix_naming` in its `kld` module).
@@ -592,7 +597,7 @@ pub const Collector = struct {
         const tok_meta = try parseTensor(parsed.value.object, "tokens", body.len);
         if (!std.mem.eql(u8, tok_meta.dtype, "U32") or tok_meta.ndim != 1) return error.ImatrixStateCorrupt;
         if (@as(usize, @intCast(tok_meta.shape[0])) != self.layers.len) return error.ImatrixStateGeometry;
-        if (tok_meta.hi - tok_meta.lo != self.layers.len * 4) return error.ImatrixStateCorrupt;
+        if (tok_meta.hi - tok_meta.lo != try bytesOf(self.layers.len, @sizeOf(u32))) return error.ImatrixStateCorrupt;
         const tok_bytes = body[tok_meta.lo..tok_meta.hi];
 
         var key_buf: [64]u8 = undefined;
@@ -607,7 +612,7 @@ pub const Collector = struct {
                 if (tm.shape[0] != self.experts) return error.ImatrixStateGeometry;
                 var elems: usize = 1;
                 for (tm.shape[0..tm.ndim]) |d| elems = try std.math.mul(usize, elems, @intCast(d));
-                if (tm.hi - tm.lo != elems * 4) return error.ImatrixStateCorrupt;
+                if (tm.hi - tm.lo != try bytesOf(elems, @sizeOf(f32))) return error.ImatrixStateCorrupt;
                 const vals = try self.allocator.alloc(f32, elems);
                 defer self.allocator.free(vals);
                 const slice = body[tm.lo..tm.hi];
@@ -1028,6 +1033,16 @@ test "imatrix: the eight-lane LE f32 decode equals readInt for every length" {
         decodeF32Le(off[1..], got);
         for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
     }
+}
+
+test "imatrix: a state tensor's byte span is a checked multiply" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 0), try bytesOf(0, @sizeOf(f32)));
+    try t.expectEqual(@as(usize, 12), try bytesOf(3, @sizeOf(f32)));
+    try t.expectEqual(@as(usize, 8), try bytesOf(2, @sizeOf(u32)));
+    // A header whose shape multiplies out past the address space is a corrupt state file, not a huge one.
+    try t.expectError(error.ImatrixStateCorrupt, bytesOf(std.math.maxInt(usize) / 2, @sizeOf(f32)));
+    try t.expectError(error.ImatrixStateCorrupt, bytesOf(std.math.maxInt(usize), @sizeOf(u32)));
 }
 
 test "imatrix: the eight-lane LE f32 decode keeps NaN, Inf, subnormals and signed zeros" {

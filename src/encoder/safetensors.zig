@@ -20,6 +20,34 @@ pub const TensorView = struct {
     bytes: []const u8,
 };
 
+/// The bytes one element of a safetensors `dtype` occupies; null for a name this parser does not know.
+fn dtypeBytes(dtype: []const u8) ?usize {
+    const widths = [_]struct { name: []const u8, bytes: usize }{
+        .{ .name = "BOOL", .bytes = 1 },
+        .{ .name = "U8", .bytes = 1 },
+        .{ .name = "UINT8", .bytes = 1 },
+        .{ .name = "I8", .bytes = 1 },
+        .{ .name = "F8_E5M2", .bytes = 1 },
+        .{ .name = "F8_E4M3", .bytes = 1 },
+        .{ .name = "F8_E4M3FN", .bytes = 1 },
+        .{ .name = "F8_E8M0", .bytes = 1 },
+        .{ .name = "U16", .bytes = 2 },
+        .{ .name = "I16", .bytes = 2 },
+        .{ .name = "F16", .bytes = 2 },
+        .{ .name = "BF16", .bytes = 2 },
+        .{ .name = "U32", .bytes = 4 },
+        .{ .name = "UINT32", .bytes = 4 },
+        .{ .name = "I32", .bytes = 4 },
+        .{ .name = "F32", .bytes = 4 },
+        .{ .name = "U64", .bytes = 8 },
+        .{ .name = "I64", .bytes = 8 },
+        .{ .name = "F64", .bytes = 8 },
+        .{ .name = "C64", .bytes = 8 },
+    };
+    for (widths) |w| if (std.mem.eql(u8, dtype, w.name)) return w.bytes;
+    return null;
+}
+
 pub const File = struct {
     tensors: std.StringHashMap(TensorView),
     metadata: std.StringHashMap([]const u8),
@@ -83,6 +111,11 @@ pub fn parse(allocator: std.mem.Allocator, raw: []const u8) !File {
         const start = std.math.cast(usize, lo.integer) orelse return error.TruncatedSafetensors;
         const end = std.math.cast(usize, hi.integer) orelse return error.TruncatedSafetensors;
         if (end > data.len or start > end) return error.TruncatedSafetensors;
+        // Every known dtype tensor span must hold a whole number of elements.
+        // Alignment is checked at the typed slice boundary (`trySlice`) so unpadded MLX / disk_format files still parse.
+        if (dtypeBytes(dtype.string)) |width| {
+            if ((end - start) % width != 0) return error.BadSafetensorsHeader;
+        }
         var shape = try allocator.alloc(usize, shape_v.array.items.len);
         errdefer allocator.free(shape);
         for (shape_v.array.items, 0..) |d, i| {
@@ -102,8 +135,34 @@ pub fn parse(allocator: std.mem.Allocator, raw: []const u8) !File {
     return file;
 }
 
+pub fn trySlice(comptime T: type, view: TensorView) error{ MisalignedTensor, BadTensorLength }![]const T {
+    comptime {
+        if (@sizeOf(T) == 0) @compileError("safetensors.trySlice requires a non-zero-sized element type");
+    }
+    if (view.bytes.len % @sizeOf(T) != 0) return error.BadTensorLength;
+    if (@intFromPtr(view.bytes.ptr) % @alignOf(T) != 0) return error.MisalignedTensor;
+    const aligned_bytes: []align(@alignOf(T)) const u8 = @alignCast(view.bytes);
+    return std.mem.bytesAsSlice(T, aligned_bytes);
+}
+
 pub fn slice(comptime T: type, view: TensorView) []const T {
-    return @alignCast(std.mem.bytesAsSlice(T, view.bytes));
+    return trySlice(T, view) catch |err| switch (err) {
+        error.MisalignedTensor => @panic("safetensors.slice: misaligned tensor view"),
+        error.BadTensorLength => @panic("safetensors.slice: tensor byte length not divisible by element size"),
+    };
+}
+
+/// A safetensors image of `hdr`, space-padded to a multiple of 8, and `body`.
+fn image(allocator: std.mem.Allocator, hdr: []const u8, body: []const u8) ![]align(8) u8 {
+    const padded = std.mem.alignForward(usize, hdr.len, 8);
+    const buf = try allocator.alignedAlloc(u8, .of(u64), 8 + padded + body.len);
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, padded, .little);
+    @memcpy(buf[0..8], &len_buf);
+    @memcpy(buf[8..][0..hdr.len], hdr);
+    @memset(buf[8 + hdr.len ..][0 .. padded - hdr.len], ' ');
+    @memcpy(buf[8 + padded ..][0..body.len], body);
+    return buf;
 }
 
 test "safetensors: parse frees already-parsed tensors and metadata on mid-parse error" {
@@ -128,7 +187,9 @@ test "safetensors: parse frees already-parsed tensors and metadata on mid-parse 
 
 test "safetensors: parse accepts null __metadata__ emitted by MLX save_safetensors" {
     const t = std.testing;
+    // Unpadded 74-byte header (74 % 8 == 2), matching mx.save_safetensors output.
     const hdr = "{\"__metadata__\":null,\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+    try t.expectEqual(@as(usize, 74), hdr.len);
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(t.allocator);
     var len_buf: [8]u8 = undefined;
@@ -140,4 +201,85 @@ test "safetensors: parse accepts null __metadata__ emitted by MLX save_safetenso
     defer f.deinit(t.allocator);
     try t.expectEqual(@as(usize, 0), f.metadata.count());
     try t.expectEqual(@as(usize, 1), f.tensors.count());
+}
+
+test "safetensors: parse accepts unpadded MLX headers and tightly-packed odd start offsets" {
+    const t = std.testing;
+    // 1-byte UINT8 tensor followed immediately by an F32 tensor at byte offset 1, with unpadded header.
+    const hdr = "{\"s\":{\"dtype\":\"UINT8\",\"shape\":[1],\"data_offsets\":[0,1]},\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[1,5]}}";
+    try t.expect(hdr.len % 8 != 0);
+    const body = [_]u8{ 0x2a, 0x00, 0x00, 0x80, 0x3f };
+    const buf = try t.allocator.alignedAlloc(u8, .of(u64), 8 + hdr.len + body.len);
+    defer t.allocator.free(buf);
+    std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
+    @memcpy(buf[8..][0..hdr.len], hdr);
+    @memcpy(buf[8 + hdr.len ..][0..body.len], &body);
+
+    var f = try parse(t.allocator, buf);
+    defer f.deinit(t.allocator);
+    try t.expectEqualSlices(u8, &.{0x2a}, f.tensors.get("s").?.bytes);
+    try t.expectEqualSlices(u8, &.{ 0x00, 0x00, 0x80, 0x3f }, f.tensors.get("w").?.bytes);
+}
+
+test "safetensors: parse refuses data_offsets that are not a whole number of elements" {
+    const t = std.testing;
+    const cases = [_][]const u8{
+        // F32 span of 6 bytes.
+        "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,6]}}",
+        // U16 span of 3 bytes.
+        "{\"a\":{\"dtype\":\"U16\",\"shape\":[1],\"data_offsets\":[0,3]}}",
+        // UINT32 span of 6 bytes.
+        "{\"a\":{\"dtype\":\"UINT32\",\"shape\":[1],\"data_offsets\":[0,6]}}",
+        // C64 span of 4 bytes.
+        "{\"a\":{\"dtype\":\"C64\",\"shape\":[1],\"data_offsets\":[0,4]}}",
+    };
+    for (cases) |hdr| {
+        const buf = try image(t.allocator, hdr, &.{ 0, 0, 0, 0, 0, 0, 0, 0 });
+        defer t.allocator.free(buf);
+        try t.expectError(error.BadSafetensorsHeader, parse(t.allocator, buf));
+    }
+}
+
+test "safetensors: trySlice rejects misaligned views and bad element byte lengths" {
+    const t = std.testing;
+    // 1. Misaligned start offset inside an 8-byte-aligned image.
+    {
+        const hdr = "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[2,6]},\"b\":{\"dtype\":\"F8_E4M3FN\",\"shape\":[2],\"data_offsets\":[0,2]}}";
+        const buf = try image(t.allocator, hdr, &.{ 1, 2, 0, 0, 0, 0, 0, 0 });
+        defer t.allocator.free(buf);
+        var f = try parse(t.allocator, buf);
+        defer f.deinit(t.allocator);
+        try t.expectError(error.MisalignedTensor, trySlice(f32, f.tensors.get("a").?));
+        // Length not divisible by @sizeOf(f32) (2 bytes vs 4).
+        try t.expectError(error.BadTensorLength, trySlice(f32, f.tensors.get("b").?));
+        // 1-byte element slice still succeeds.
+        try t.expectEqualSlices(u8, &.{ 1, 2 }, try trySlice(u8, f.tensors.get("b").?));
+    }
+    // 2. Unaligned raw buffer base pointer (raw shifted by +1 byte) even with aligned header + start offset 0.
+    {
+        const hdr = "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+        const img = try image(t.allocator, hdr, &.{ 0, 0, 0, 0 });
+        defer t.allocator.free(img);
+        const shifted = try t.allocator.alignedAlloc(u8, .of(u64), img.len + 1);
+        defer t.allocator.free(shifted);
+        shifted[0] = 0;
+        @memcpy(shifted[1..], img);
+        var f = try parse(t.allocator, shifted[1..]);
+        defer f.deinit(t.allocator);
+        try t.expectError(error.MisalignedTensor, trySlice(f32, f.tensors.get("a").?));
+        try t.expectError(error.BadTensorLength, trySlice(u64, f.tensors.get("a").?));
+    }
+}
+
+test "safetensors: trySlice and slice keep element-aligned views sliceable" {
+    const t = std.testing;
+    const hdr = "{\"a\":{\"dtype\":\"U16\",\"shape\":[2],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}";
+    const buf = try image(t.allocator, hdr, &.{ 1, 0, 0, 0, 0, 0, 0, 0 });
+    defer t.allocator.free(buf);
+    var f = try parse(t.allocator, buf);
+    defer f.deinit(t.allocator);
+    try t.expectEqualSlices(u16, &.{ 1, 0 }, try trySlice(u16, f.tensors.get("a").?));
+    try t.expectEqualSlices(f32, &.{0}, try trySlice(f32, f.tensors.get("b").?));
+    try t.expectEqualSlices(u16, &.{ 1, 0 }, slice(u16, f.tensors.get("a").?));
+    try t.expectEqualSlices(f32, &.{0}, slice(f32, f.tensors.get("b").?));
 }
