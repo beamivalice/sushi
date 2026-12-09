@@ -394,7 +394,6 @@ test "GLM sizes its context with no cache reserve; its unnamed ask is its 1 GiB 
     try std.testing.expectEqual(@as(u64, 6 << 30), bills_policy.defaultPrefixCacheAskFor(&glm, 6 << 30, true, 8 << 30));
 }
 
-
 test "a model whose SSD tier did not come up bills and budgets as with --prefix-cache-disk off" {
     const t = std.testing;
     var glm = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
@@ -499,10 +498,10 @@ test "GLM billed checkpoint peak equals the checkpoints its prefill captures, wh
     const per_cp = cfg.ssmCheckpointBytes();
     const Case = struct { seq: u64, matched: u64 };
     const cases = [_]Case{
-        .{ .seq = 16, .matched = 0 },       .{ .seq = 31, .matched = 0 },          .{ .seq = 40, .matched = 0 },
-        .{ .seq = 2049, .matched = 0 },     .{ .seq = 5000, .matched = 0 },        .{ .seq = 18432, .matched = 0 },
-        .{ .seq = 70000, .matched = 0 },    .{ .seq = 65536, .matched = 61440 },   .{ .seq = 18432, .matched = 16384 },
-        .{ .seq = 9000, .matched = 8188 },  .{ .seq = 9100, .matched = 8188 },
+        .{ .seq = 16, .matched = 0 },      .{ .seq = 31, .matched = 0 },        .{ .seq = 40, .matched = 0 },
+        .{ .seq = 2049, .matched = 0 },    .{ .seq = 5000, .matched = 0 },      .{ .seq = 18432, .matched = 0 },
+        .{ .seq = 70000, .matched = 0 },   .{ .seq = 65536, .matched = 61440 }, .{ .seq = 18432, .matched = 16384 },
+        .{ .seq = 9000, .matched = 8188 }, .{ .seq = 9100, .matched = 8188 },
     };
     for ([_]u32{ 256, 2048, 8192, 65536 }) |stride| {
         server_state.ssm_checkpoint_stride = stride;
@@ -550,31 +549,31 @@ test "GLM SSD-only bills its checkpoints and window, no writer term (the shared 
 
 test "bill pin: the checkpoint and thought-point terms" {
     try fixtures.pinConfigs("checkpointTerms", &.{
-        115458048, 0, 0, 0, 0, 0, 0, 0,
-        115458048, 115458048, 115458048, 0, 0, 0, 0, 0,
-        0, 0, 115458048, 115458048, 346374144, 0, 0, 0,
-        0, 0, 0, 0, 230916096, 230916096, 346374144, 0,
-        0, 0, 0, 0, 0, 0, 230916096, 230916096,
-        0, 0, 0, 0, 0, 0, 115458048, 115458048,
-        3, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 147619840, 0, 0, 0, 0, 0,
-        0, 0, 147619840, 147619840, 147619840, 0, 0, 0,
-        0, 0, 0, 0, 147619840, 147619840, 1328578560, 0,
-        0, 0, 0, 0, 0, 0, 295239680, 295239680,
-        1328578560, 0, 0, 0, 0, 0, 0, 0,
-        295239680, 295239680, 0, 0, 0, 0, 0, 0,
-        0, 147619840, 0, 0, 67487440, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 67487440, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        169837440, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 169837440, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0,
+        115458048,  0,         0,         0,         0,         0,         0,          0,
+        115458048,  115458048, 115458048, 0,         0,         0,         0,          0,
+        0,          0,         115458048, 115458048, 346374144, 0,         0,          0,
+        0,          0,         0,         0,         230916096, 230916096, 346374144,  0,
+        0,          0,         0,         0,         0,         0,         230916096,  230916096,
+        0,          0,         0,         0,         0,         0,         115458048,  115458048,
+        3,          0,         0,         0,         0,         0,         0,          0,
+        0,          0,         0,         0,         0,         0,         0,          0,
+        0,          0,         0,         0,         0,         0,         0,          0,
+        0,          0,         0,         0,         0,         0,         0,          0,
+        0,          0,         0,         0,         0,         0,         0,          0,
+        0,          0,         0,         0,         0,         0,         0,          0,
+        0,          0,         147619840, 0,         0,         0,         0,          0,
+        0,          0,         147619840, 147619840, 147619840, 0,         0,          0,
+        0,          0,         0,         0,         147619840, 147619840, 1328578560, 0,
+        0,          0,         0,         0,         0,         0,         295239680,  295239680,
+        1328578560, 0,         0,         0,         0,         0,         0,          0,
+        295239680,  295239680, 0,         0,         0,         0,         0,          0,
+        0,          147619840, 0,         0,         67487440,  0,         0,          0,
+        0,          0,         0,         0,         0,         0,         67487440,   0,
+        0,          0,         0,         0,         0,         0,         0,          0,
+        169837440,  0,         0,         0,         0,         0,         0,          0,
+        0,          0,         169837440, 0,         0,         0,         0,          0,
+        0,          0,         0,         0,         0,         0,         0,          0,
+        0,          0,         0,         0,
     }, struct {
         fn run(c: *const PinCfg, g: *fixtures.PinGot) void {
             for ([_]u64{ 5000, 120_000 }) |seq| for ([_]u64{ 0, 3000 }) |matched| {
@@ -596,11 +595,11 @@ test "bill pin: the checkpoint and thought-point terms" {
 
 test "bill pin: the GLM terms" {
     try fixtures.pinConfigsRagged("glmTerms", &.{
-        1, 0, 0, 0, 0, 0, 0, 2,
-        0, 0, 0, 0, 0, 0, 1, 0,
-        0, 0, 0, 0, 0, 3251384576, 61636608, 1120247784,
-        3250570240, 110297088, 1181447424, 2, 0, 0, 0, 0,
-        0, 0,
+        1,          0,         0,          0, 0, 0,          0,        2,
+        0,          0,         0,          0, 0, 0,          1,        0,
+        0,          0,         0,          0, 0, 3251384576, 61636608, 1120247784,
+        3250570240, 110297088, 1181447424, 2, 0, 0,          0,        0,
+        0,          0,
     }, .{ 7, 7, 13, 7 }, struct {
         fn run(c: *const PinCfg, g: *fixtures.PinGot) void {
             g.add(glmMlaLayersPending(c, 2));
@@ -618,4 +617,45 @@ test "bill pin: the GLM terms" {
             }
         }
     }.run);
+}
+
+test "glm5: chunkCeiling caps at 2048 (glm5_forward.prefill_chunk) and refuses prefill_chunk_min = 4096" {
+    const a = std.testing.allocator;
+    const settings_resolve = @import("../settings_resolve.zig");
+    const arch_flags = @import("../arch/flags.zig");
+    const model_settings = @import("../model_settings.zig");
+    const saved = settings_resolve.launch;
+    defer settings_resolve.launch = saved;
+    settings_resolve.launch = .{};
+
+    const json = arch_config.fixtureConfig("glm5") orelse return error.MissingGlm5Fixture;
+    var cfg = try model_parse.parseConfigFromJson(a, json);
+    defer cfg.deinit(a);
+
+    try std.testing.expectEqual(@as(u32, 2048), settings_resolve.chunkCeiling(&cfg));
+    try std.testing.expectEqual(@as(?u32, 2048), neutralChunkWidth(&cfg));
+
+    // prefill_chunk_min = 4096 must be refused cleanly by chunkBounds (min_above_arch_ceiling), not at load time.
+    cfg.overrides.prefill_chunk_min = 4096;
+    const refused = settings_resolve.chunkBounds(&cfg);
+    try std.testing.expect(refused == .refused);
+    try std.testing.expect(refused.refused == .min_above_arch_ceiling);
+    try std.testing.expectEqual(@as(u32, 2048), refused.refused.min_above_arch_ceiling.ceiling);
+    try std.testing.expectEqual(@as(u32, 4096), refused.refused.min_above_arch_ceiling.min);
+
+    // prefill_chunk_min = 2048 is accepted cleanly.
+    cfg.overrides.prefill_chunk_min = 2048;
+    const accepted = settings_resolve.chunkBounds(&cfg);
+    try std.testing.expect(accepted == .bounds);
+    try std.testing.expectEqual(@as(u32, 2048), accepted.bounds.min);
+    try std.testing.expectEqual(@as(u32, 2048), accepted.bounds.max);
+
+    // WebUI / model-settings.json validation agrees on prefill_chunk_ceiling == 2048.
+    var buf: [200]u8 = undefined;
+    const fit = arch_flags.settingsFit(&cfg);
+    try std.testing.expectEqual(@as(u32, 2048), fit.prefill_chunk_ceiling);
+    const edit_refusal = model_settings.refuseEdits(fit, null, &.{.{ .key = "prefill_chunk_min", .value = .{ .integer = 4096 } }}, &buf);
+    try std.testing.expect(edit_refusal != null);
+    try std.testing.expectEqualStrings("prefill_chunk_min", edit_refusal.?.key);
+    try std.testing.expect(model_settings.refuseEdits(fit, null, &.{.{ .key = "prefill_chunk_min", .value = .{ .integer = 2048 } }}, &buf) == null);
 }

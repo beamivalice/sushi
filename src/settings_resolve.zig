@@ -112,7 +112,9 @@ const file_min_name = "model-settings.json prefill_chunk_min";
 
 /// The widest chunk this model's prefill width reaches at a short prompt: a named min above it is refused.
 pub fn chunkCeiling(config: *const model_mod.ModelConfig) u32 {
-    return @intCast(prefill_plan.boundedPrefillChunk(max_chunk_rung, config.prefillScoreHeadDim(), config.num_attention_heads, 1, config.has_sliding_window, config.isMoe(), config.longCtxGated()));
+    const plan_ceiling: u32 = @intCast(prefill_plan.boundedPrefillChunk(max_chunk_rung, config.prefillScoreHeadDim(), config.num_attention_heads, 1, config.has_sliding_window, config.isMoe(), config.longCtxGated()));
+    const arch_ceiling = arch_config.prefillChunkCeiling(config);
+    return if (arch_ceiling != 0) @min(plan_ceiling, arch_ceiling) else plan_ceiling;
 }
 
 pub const BoundsPick = union(enum) {

@@ -2289,6 +2289,106 @@ fn selectImageIoKind(encoded: []const u8) ?ImageIoKind {
     return null;
 }
 
+/// Validates basic JPEG structural completeness in O(segments): walks markers from SOI (`FF D8`)
+/// past length-prefixed segments (such as EXIF/APP1 blocks containing embedded thumbnail `FF D9`
+/// markers) to SOS (`FF DA`), then verifies the payload ends with EOI (`FF D9`) ignoring trailing
+/// zero padding. Returns false on truncated or non-standard trailing payloads so ImageIO falls back
+/// to `stb_image` instead of silently returning an untouched all-black bitmap.
+fn jpegHasCompleteFraming(encoded: []const u8) bool {
+    if (encoded.len < 4 or encoded[0] != 0xFF or encoded[1] != 0xD8) return false;
+    var pos: usize = 2;
+    while (pos < encoded.len) {
+        if (encoded[pos] != 0xFF) return false;
+        while (pos < encoded.len and encoded[pos] == 0xFF) : (pos += 1) {}
+        if (pos >= encoded.len) return false;
+        const marker = encoded[pos];
+        pos += 1;
+        // Stuffed byte outside entropy scan or premature EOI before any scan.
+        if (marker == 0x00 or marker == 0xD9) return false;
+        // Standalone markers without a 2-byte length field (SOI, TEM, RST0..RST7).
+        if (marker == 0xD8 or marker == 0x01 or (marker >= 0xD0 and marker <= 0xD7)) continue;
+        if (pos + 2 > encoded.len) return false;
+        const seg_len: usize = std.mem.readInt(u16, encoded[pos..][0..2], .big);
+        if (seg_len < 2 or pos + seg_len > encoded.len) return false;
+        pos += seg_len;
+        if (marker == 0xDA) {
+            var end: usize = encoded.len;
+            while (end > pos and encoded[end - 1] == 0x00) : (end -= 1) {}
+            return end >= pos + 2 and encoded[end - 2] == 0xFF and encoded[end - 1] == 0xD9;
+        }
+    }
+    return false;
+}
+
+/// Validates PNG chunk framing, critical CRCs, zlib header, and `IEND` completeness in O(chunks)
+/// before invoking macOS ImageIO on `.large_png`. Only non-interlaced 8-bit RGB/RGBA PNGs pass
+/// (matching the fast path's supported pixel layouts); interlaced, corrupted-CRC, truncated, or
+/// missing-`IEND` inputs return false so the caller cleanly falls back to `stb_image`.
+fn pngHasCompleteFraming(encoded: []const u8) bool {
+    const iend_crc: u32 = 0xAE426082; // IEEE CRC-32 of "IEND"
+    if (!isPngMagic(encoded) or encoded.len < 8 + 25 + 12) return false;
+
+    var pos: usize = 8;
+    var first = true;
+    var saw_idat = false;
+    var idat_closed = false;
+    var saw_iend = false;
+    var idat_total: usize = 0;
+    var zlib_hdr: [2]u8 = .{ 0, 0 };
+
+    while (pos < encoded.len) {
+        if (encoded.len - pos < 12) return false;
+        const chunk_len: usize = std.mem.readInt(u32, encoded[pos..][0..4], .big);
+        if (chunk_len > 0x7FFF_FFFF or chunk_len > encoded.len - pos - 12) return false;
+        const ctype = encoded[pos + 4 ..][0..4];
+        const data = encoded[pos + 8 ..][0..chunk_len];
+        const want_crc = std.mem.readInt(u32, encoded[pos + 8 + chunk_len ..][0..4], .big);
+
+        if (first) {
+            first = false;
+            if (!std.mem.eql(u8, ctype, "IHDR") or chunk_len != 13) return false;
+            if (std.hash.Crc32.hash(encoded[pos + 4 .. pos + 8 + chunk_len]) != want_crc) return false;
+            const ihdr_w = std.mem.readInt(u32, data[0..4], .big);
+            const ihdr_h = std.mem.readInt(u32, data[4..8], .big);
+            const bit_depth = data[8];
+            const color_type = data[9];
+            const compression = data[10];
+            const filter = data[11];
+            const interlace = data[12];
+            if (ihdr_w == 0 or ihdr_h == 0) return false;
+            if (compression != 0 or filter != 0 or interlace != 0) return false;
+            if (bit_depth != 8 or (color_type != 2 and color_type != 6)) return false;
+        } else if (std.mem.eql(u8, ctype, "CgBI") or std.mem.eql(u8, ctype, "IHDR")) {
+            return false;
+        } else if (std.mem.eql(u8, ctype, "IDAT")) {
+            if (idat_closed) return false;
+            saw_idat = true;
+            if (std.hash.Crc32.hash(encoded[pos + 4 .. pos + 8 + chunk_len]) != want_crc) return false;
+            if (idat_total < 2 and chunk_len > 0) {
+                const take = @min(2 - idat_total, chunk_len);
+                @memcpy(zlib_hdr[idat_total .. idat_total + take], data[0..take]);
+            }
+            idat_total += chunk_len;
+        } else {
+            if (saw_idat) idat_closed = true;
+            if (std.mem.eql(u8, ctype, "IEND")) {
+                if (chunk_len != 0 or want_crc != iend_crc) return false;
+                saw_iend = true;
+                break;
+            }
+        }
+        pos += 12 + chunk_len;
+    }
+
+    if (!saw_iend or !saw_idat or idat_total < 6) return false;
+    const cmf = zlib_hdr[0];
+    const flg = zlib_hdr[1];
+    if ((cmf & 0x0F) != 8 or (cmf >> 4) > 7) return false;
+    if ((flg & 0x20) != 0) return false;
+    if ((@as(u16, cmf) * 256 + flg) % 31 != 0) return false;
+    return true;
+}
+
 /// macOS-only ImageIO (`CGImageSource` + `CGBitmapContext`) decode path.
 /// Only referenced inside `comptime builtin.os.tag == .macos` so non-macOS
 /// targets never analyze or link Apple frameworks.
@@ -2399,6 +2499,10 @@ const macos_imageio = struct {
         expected_h: ?u32,
     ) ImageIoDecodeResult {
         if (encoded.len == 0 or encoded.len > std.math.maxInt(c_int)) return .fallback;
+        switch (kind) {
+            .jpeg => if (!jpegHasCompleteFraming(encoded)) return .fallback,
+            .large_png => if (!pngHasCompleteFraming(encoded)) return .fallback,
+        }
 
         const cf_data = CFDataCreateWithBytesNoCopy(
             kCFAllocatorDefault,
@@ -2496,6 +2600,12 @@ const macos_imageio = struct {
                 const last_row_off = std.math.mul(usize, @as(usize, uh) - 1, row_bytes) catch return .fallback;
                 const needed_len = std.math.add(usize, last_row_off, min_row) catch return .fallback;
                 if (needed_len > raw_len) return .fallback;
+                // macOS ImageIO can report kCGImageStatusComplete with zero-filled bottom rows
+                // when a non-interlaced PNG's IDAT zlib stream is truncated even with valid CRCs
+                // and a valid trailing IEND. Fall back to stb_image if the bottom scanline is
+                // completely zeroed so truncated zlib is rejected (HTTP 400) while genuinely
+                // all-zero bottom rows still decode identically via stb_image.
+                if (std.mem.allEqual(u8, raw_ptr[last_row_off..][0..min_row], 0)) return .fallback;
 
                 const rgb = allocator.alloc(u8, total_px * 3) catch return .fallback;
                 const dst_row: usize = @as(usize, uw) * 3;
@@ -5235,4 +5345,166 @@ test "malformed and truncated JPEGs safely fall back or return null with zero le
 
     // Mismatched expected dimensions trigger clean fallback without leaking.
     try std.testing.expectEqual(ImageIoDecodeResult.fallback, decodeRgbImageIO(a, test_jpeg_32x16, .jpeg, 16, 32));
+}
+
+fn findJpegSosOffset(jpg: []const u8) !usize {
+    if (jpg.len < 4 or jpg[0] != 0xFF or jpg[1] != 0xD8) return error.InvalidJpeg;
+    var pos: usize = 2;
+    while (pos < jpg.len) {
+        if (jpg[pos] != 0xFF) return error.InvalidJpeg;
+        while (pos < jpg.len and jpg[pos] == 0xFF) : (pos += 1) {}
+        if (pos >= jpg.len) return error.InvalidJpeg;
+        const marker = jpg[pos];
+        pos += 1;
+        if (marker == 0xD8 or marker == 0x01 or (marker >= 0xD0 and marker <= 0xD7)) continue;
+        if (pos + 2 > jpg.len) return error.InvalidJpeg;
+        const seg_len: usize = std.mem.readInt(u16, jpg[pos..][0..2], .big);
+        if (marker == 0xDA) return pos - 2;
+        pos += seg_len;
+    }
+    return error.MissingSos;
+}
+
+fn buildJpegWithExifThumbnail(a: std.mem.Allocator, base_jpg: []const u8) ![]u8 {
+    // Embed an APP1 segment after SOI containing a dummy thumbnail with an inner FF D9 EOI marker.
+    const app1_body = "Exif\x00\x00\xFF\xD8\x01\x02\x03\xFF\xD9";
+    const seg_len: u16 = @intCast(2 + app1_body.len);
+    var out = try std.ArrayList(u8).initCapacity(a, base_jpg.len + 4 + app1_body.len);
+    errdefer out.deinit(a);
+    try out.appendSlice(a, base_jpg[0..2]); // SOI FF D8
+    try out.appendSlice(a, &.{ 0xFF, 0xE1 }); // APP1
+    var len_bytes: [2]u8 = undefined;
+    std.mem.writeInt(u16, &len_bytes, seg_len, .big);
+    try out.appendSlice(a, &len_bytes);
+    try out.appendSlice(a, app1_body);
+    try out.appendSlice(a, base_jpg[2..]);
+    return try out.toOwnedSlice(a);
+}
+
+fn buildTruncatedIdatPngWithValidIend(a: std.mem.Allocator, valid_png: []const u8, keep_idat_frac_num: usize, keep_idat_frac_den: usize) ![]u8 {
+    // Parse IHDR and IDAT from `valid_png` (single-IDAT test PNG), truncate IDAT payload,
+    // recompute a valid IDAT CRC-32, and append a valid 12-byte IEND chunk.
+    if (valid_png.len < 8 + 25 + 12) return error.InvalidPng;
+    const ihdr_chunk = valid_png[8 .. 8 + 25];
+    const idat_pos: usize = 8 + 25;
+    const orig_idat_len: usize = std.mem.readInt(u32, valid_png[idat_pos..][0..4], .big);
+    if (!std.mem.eql(u8, valid_png[idat_pos + 4 ..][0..4], "IDAT")) return error.MissingIdat;
+    const orig_idat = valid_png[idat_pos + 8 ..][0..orig_idat_len];
+    const trunc_len = @max(@as(usize, 8), (orig_idat_len * keep_idat_frac_num) / keep_idat_frac_den);
+
+    var out = try std.ArrayList(u8).initCapacity(a, 8 + 25 + 12 + trunc_len + 12);
+    errdefer out.deinit(a);
+    try out.appendSlice(a, valid_png[0..8]);
+    try out.appendSlice(a, ihdr_chunk);
+
+    var word: [4]u8 = undefined;
+    std.mem.writeInt(u32, &word, @intCast(trunc_len), .big);
+    try out.appendSlice(a, &word);
+    const body_at = out.items.len;
+    try out.appendSlice(a, "IDAT");
+    try out.appendSlice(a, orig_idat[0..trunc_len]);
+    std.mem.writeInt(u32, &word, std.hash.Crc32.hash(out.items[body_at..]), .big);
+    try out.appendSlice(a, &word);
+
+    // Valid 12-byte IEND chunk (len = 0, CRC = 0xAE426082).
+    try out.appendSlice(a, &.{ 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82 });
+    return try out.toOwnedSlice(a);
+}
+
+test "H2-2: JPEG framing rejects early-scan truncations (sos+10/20/50) and preserves EXIF-thumbnail fast path" {
+    const a = std.testing.allocator;
+    const sos = try findJpegSosOffset(test_jpeg_32x16);
+
+    // (a) Early-scan truncations right after SOS must NOT return .ok from ImageIO.
+    for ([_]usize{ 10, 20, 50 }) |delta| {
+        const cut = @min(sos + delta, test_jpeg_32x16.len - 2);
+        const trunc = test_jpeg_32x16[0..cut];
+        try std.testing.expect(!jpegHasCompleteFraming(trunc));
+        try std.testing.expectEqual(ImageIoDecodeResult.fallback, decodeRgbImageIO(a, trunc, .jpeg, null, null));
+    }
+
+    // (b) Valid JPEG with embedded EXIF thumbnail FF D9 (and optional trailing zero padding) still takes fast path.
+    const exif_thumb_jpg = try buildJpegWithExifThumbnail(a, test_jpeg_32x16);
+    defer a.free(exif_thumb_jpg);
+    try std.testing.expect(jpegHasCompleteFraming(exif_thumb_jpg));
+
+    const exif_sos = try findJpegSosOffset(exif_thumb_jpg);
+    for ([_]usize{ 10, 20, 50 }) |delta| {
+        const cut = @min(exif_sos + delta, exif_thumb_jpg.len - 2);
+        try std.testing.expect(!jpegHasCompleteFraming(exif_thumb_jpg[0..cut]));
+        try std.testing.expectEqual(ImageIoDecodeResult.fallback, decodeRgbImageIO(a, exif_thumb_jpg[0..cut], .jpeg, null, null));
+    }
+    // Truncated right after the embedded EXIF thumbnail's FF D9 (before main SOS) must also reject.
+    const thumb_eoi_end = std.mem.indexOf(u8, exif_thumb_jpg, "\xFF\xD9").? + 2;
+    try std.testing.expect(!jpegHasCompleteFraming(exif_thumb_jpg[0..thumb_eoi_end]));
+    try std.testing.expectEqual(ImageIoDecodeResult.fallback, decodeRgbImageIO(a, exif_thumb_jpg[0..thumb_eoi_end], .jpeg, null, null));
+
+    const padded_jpg = try std.mem.concat(a, u8, &.{ exif_thumb_jpg, "\x00\x00\x00\x00" });
+    defer a.free(padded_jpg);
+    try std.testing.expect(jpegHasCompleteFraming(padded_jpg));
+
+    if (builtin.os.tag == .macos) {
+        const stb_ref = decodeRgbStb(a, exif_thumb_jpg) orelse return error.StbExifFailed;
+        defer stb_ref.deinit(a);
+        for ([_][]const u8{ exif_thumb_jpg, padded_jpg }) |jpg| {
+            const iio = switch (decodeRgbImageIO(a, jpg, .jpeg, 32, 16)) {
+                .ok => |d| d,
+                else => return error.ImageIoExifThumbFailed,
+            };
+            defer iio.deinit(a);
+            try std.testing.expectEqual(stb_ref.w, iio.w);
+            try std.testing.expectEqual(stb_ref.h, iio.h);
+        }
+    }
+}
+
+test "H2-2: PNG framing and bottom-row guard reject truncated IDAT (with or without IEND) and bad IDAT CRC" {
+    const a = std.testing.allocator;
+
+    // 64x64 RGBA PNG for direct ImageIO + stb_image checks.
+    const valid_64 = try buildTestColorPng(a, 64, 64, true);
+    defer a.free(valid_64);
+    try std.testing.expect(pngHasCompleteFraming(valid_64));
+
+    // (c) Truncated IDAT without IEND (both small direct and >2 MiB threshold via decodeRgbOwned).
+    const trunc_no_iend = valid_64[0 .. valid_64.len / 2];
+    try std.testing.expect(!pngHasCompleteFraming(trunc_no_iend));
+    try std.testing.expectEqual(ImageIoDecodeResult.fallback, decodeRgbImageIO(a, trunc_no_iend, .large_png, 64, 64));
+    try std.testing.expect(decodeRgbOwned(a, trunc_no_iend) == null);
+
+    // (d) Truncated IDAT WITH valid recomputed IDAT CRC and valid trailing IEND chunk.
+    const trunc_with_iend = try buildTruncatedIdatPngWithValidIend(a, valid_64, 1, 2);
+    defer a.free(trunc_with_iend);
+    try std.testing.expect(pngHasCompleteFraming(trunc_with_iend));
+    try std.testing.expectEqual(ImageIoDecodeResult.fallback, decodeRgbImageIO(a, trunc_with_iend, .large_png, 64, 64));
+    try std.testing.expect(decodeRgbOwned(a, trunc_with_iend) == null);
+
+    // (e) Bad IDAT CRC-32 must trigger ImageIO fallback immediately.
+    const bad_crc_png = try a.dupe(u8, valid_64);
+    defer a.free(bad_crc_png);
+    bad_crc_png[bad_crc_png.len - 12 - 1] ^= 0xFF; // flip last byte of IDAT CRC (right before 12-byte IEND)
+    try std.testing.expect(!pngHasCompleteFraming(bad_crc_png));
+    try std.testing.expectEqual(ImageIoDecodeResult.fallback, decodeRgbImageIO(a, bad_crc_png, .large_png, 64, 64));
+
+    // Also verify end-to-end >2 MiB PNG path (`selectImageIoKind == .large_png`) rejects both truncation classes.
+    const big_png = try buildTestColorPng(a, 768, 768, true);
+    defer a.free(big_png);
+    try std.testing.expect(big_png.len > LARGE_PNG_IMAGEIO_THRESHOLD);
+    const big_trunc_no_iend = big_png[0 .. LARGE_PNG_IMAGEIO_THRESHOLD + 64 * 1024];
+    try std.testing.expect(big_trunc_no_iend.len > LARGE_PNG_IMAGEIO_THRESHOLD);
+    try std.testing.expectEqual(ImageIoDecodeResult.fallback, decodeRgbImageIO(a, big_trunc_no_iend, .large_png, 768, 768));
+    try std.testing.expect(decodeRgbOwned(a, big_trunc_no_iend) == null);
+
+    const big_trunc_with_iend = try buildTruncatedIdatPngWithValidIend(a, big_png, 9, 10);
+    defer a.free(big_trunc_with_iend);
+    try std.testing.expect(big_trunc_with_iend.len > LARGE_PNG_IMAGEIO_THRESHOLD);
+    try std.testing.expectEqual(ImageIoDecodeResult.fallback, decodeRgbImageIO(a, big_trunc_with_iend, .large_png, 768, 768));
+    try std.testing.expect(decodeRgbOwned(a, big_trunc_with_iend) == null);
+
+    // Near-end truncation (missing only the last few bytes of the bottom scanline + Adler-32) with valid CRC + IEND.
+    const near_end_trunc = try buildTruncatedIdatPngWithValidIend(a, valid_64, 999, 1000);
+    defer a.free(near_end_trunc);
+    try std.testing.expect(pngHasCompleteFraming(near_end_trunc));
+    try std.testing.expectEqual(ImageIoDecodeResult.fallback, decodeRgbImageIO(a, near_end_trunc, .large_png, 64, 64));
+    try std.testing.expect(decodeRgbOwned(a, near_end_trunc) == null);
 }

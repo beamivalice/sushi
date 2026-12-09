@@ -1547,9 +1547,11 @@ pub const Engine = struct {
         return ov;
     }
 
-    /// Joins the background miss `pread` started by `beginDecodeOverlap`, publishes and leases `self.grouped_union`
-    /// (`gl.union_ragged`), admits the newly read misses into `layer.slabs` (safe because GPU HITs only indexed
-    /// non-victim HIT slots), and returns a `Prepared` over `&gl.union_ragged` for `stqRoutedRedo`.
+    /// Joins the background miss `pread` started by `beginDecodeOverlap`, publishes and leases both
+    /// `self.grouped_union` (`gl.union_ragged`) and `layer.slabs` (`gl.cache_ragged`), admits the newly read
+    /// misses into `layer.slabs` (safe because GPU HITs only indexed non-victim HIT slots), and returns a
+    /// `Prepared` holding both slab-set leases so both `stqRoutedRedo` (`union_ragged`) and the `stqRoutedNoLora`
+    /// fallback (`cache_ragged`) stay reader-leased until `prepared.deinit()` / `drainPendingReaders()`.
     pub fn finishDecodeOverlap(self: *Engine, ov: *DecodeOverlap) !Prepared {
         const layer = &self.layers[ov.layer_index];
         const gl = ov.gl;
@@ -1578,7 +1580,7 @@ pub const Engine = struct {
             }
             gl.caches[entry.g].markReady(entry.cache_slot);
         }
-        try ov.txn.retireSet(cache_set_idx);
+        try ov.txn.publishAndLease(cache_set_idx);
         const back = copy_clock.lap();
         layer.stats.copy_ns += back;
         self.copy_ns_total += back;
@@ -7040,8 +7042,8 @@ test "expert stream: tryConfirmSpecHit and prepareGrouped zero-miss route skip f
     stale_map[1] = slot1 + 1;
     try t.expect(!eng.tryConfirmSpecHit(1, &.{ 1, 3 }, &stale_map));
     try t.expect(!eng.tryConfirmSpecHit(1, &.{ 0, 3 }, &map));
-    try t.expect(!eng.tryConfirmSpecHit(1, &.{ 99 }, &map));
-    try t.expect(!eng.tryConfirmSpecHit(99, &.{ 1 }, &map));
+    try t.expect(!eng.tryConfirmSpecHit(1, &.{99}, &map));
+    try t.expect(!eng.tryConfirmSpecHit(99, &.{1}, &map));
     try t.expectEqual(stats_mid.groups, layer.stats.groups);
     try t.expectEqual(t0_mid, gl.caches[0].tick);
 
@@ -7150,6 +7152,12 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
         try t.expectEqual(prepared.remapped[1], prepared.remapped[3]);
         try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
 
+        // H2-1 invariant: BOTH `grouped_union` and `layer.slabs` stay reader-leased across `finishDecodeOverlap`
+        // so `stqRoutedNoLora` fallback reads of `ov.cacheBank()` cannot race with a concurrent `Prefetcher` fill.
+        for (eng.grouped_union) |op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+        for (layer.slabs) |op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+        try t.expectError(error.SlabLeased, layer.slabs[0].slab.?.tryBeginFill());
+
         // Verify missed expert 3 landed byte-exact in both grouped_union and admitted layer.slabs, and cache is ready.
         const g1_slot = gl.caches[1].expert_to_slot[1];
         try t.expect(g1_slot >= 0 and gl.caches[1].ready[@intCast(g1_slot)]);
@@ -7168,7 +7176,16 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
             gl.unionRegion(&eng.grouped_union[svh_ci], 0, svh_ci, u0_pos),
         );
     }
+    // Even after `prepared.deinit()`, deferred GPU reader leases keep `layer.slabs` leased (blocking concurrent
+    // `Prefetcher` fills on repeated loop visits) until the next router sync calls `drainPendingReaders()`.
+    try t.expectEqual(@as(usize, 2 * quant.component_count), eng.pendingReaders());
+    for (eng.grouped_union) |op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+    for (layer.slabs) |op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+    try t.expectError(error.SlabLeased, layer.slabs[0].slab.?.tryBeginFill());
     eng.drainPendingReaders();
+    try t.expectEqual(@as(usize, 0), eng.pendingReaders());
+    for (eng.grouped_union) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+    for (layer.slabs) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
     try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
 
     // Filling slab in layer.slabs causes beginDecodeOverlap to return null cleanly without mutating caches.
