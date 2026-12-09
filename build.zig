@@ -14,8 +14,16 @@ comptime {
 
 pub fn build(b: *std.Build) void {
     // Match libmlx's macOS 26.2 deployment target, required by its NAX kernels.
+    // macOS 26.2 on aarch64 requires Apple Silicon (M1+), so default to apple_m1
+    // (ARMv8.5-A: LSE atomics, FP16, dotprod, Apple scheduling) instead of generic
+    // ARMv8.0 baseline while staying portable across all Apple Silicon Macs.
+    // Callers can still override via `-Dcpu=native` (e.g. apple_m5).
     const target = b.standardTargetOptions(.{
         .default_target = .{
+            .cpu_model = if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64)
+                .{ .explicit = &std.Target.aarch64.cpu.apple_m1 }
+            else
+                .determined_by_arch_os,
             .os_version_min = .{ .semver = .{ .major = 26, .minor = 2, .patch = 0 } },
         },
     });

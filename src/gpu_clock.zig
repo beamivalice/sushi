@@ -221,6 +221,7 @@ pub const Sampler = struct {
     }
 
     fn readMain(self: *Sampler) void {
+        io_util.setBackgroundThreadQos();
         var token: ?c_int = null;
         var last = io_util.nowMsMonotonic(self.io);
         while (!self.stopping.load(.acquire)) {

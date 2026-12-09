@@ -272,7 +272,7 @@ pub const NgramTable = struct {
         t.cache_ram_bytes = ram_bytes;
         log.info("[qwen4] ngram table: {d} rows x {d} at {d} bits ({d:.1} GB)\n", .{ t.rows, t.dim, t.bits, asGb(size) });
         t.pool = PrefetchPool.create() catch null;
-        if (t.pastResidencyCapFor(ram_bytes) or engram_store.noCacheEnabled()) {
+        if (t.pastResidencyCapFor(ram_bytes) or engram_store.noCacheForced()) {
             engram_store.setFdNoCache(t.fd, true);
             engram_store.setFdReadahead(t.fd, false);
             _ = t.enableRowCache(std.heap.page_allocator, effectiveNgramRowCacheCapRows(ram_bytes));
@@ -632,7 +632,7 @@ pub const NgramTable = struct {
 
     fn usesDirectUncachedIo(self: *const NgramTable) bool {
         if (self.bf16) |*store| return store.nocache;
-        return self.pastResidencyCap() or engram_store.noCacheEnabled();
+        return self.pastResidencyCap() or engram_store.noCacheForced();
     }
 
     /// Call only at the table's final address; the warm thread retains `self`

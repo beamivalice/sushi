@@ -67,14 +67,17 @@ pub const GroupShape = struct {
         return out;
     }
 
-    pub fn width(self: GroupShape) u32 {
+    pub fn width(self: *const GroupShape) u32 {
         var result: u32 = 0;
         for (self.rows[0..self.n]) |code| result = @max(result, part(code, 0));
         return result;
     }
 
-    fn same(a: GroupShape, b: GroupShape) bool {
-        return std.meta.eql(a, b);
+    fn same(a: *const GroupShape, b: *const GroupShape) bool {
+        if (a.n != b.n or a.kv_format != b.kv_format or a.head_format != b.head_format or
+            a.padding != b.padding or a.attention != b.attention or a.moe != b.moe or
+            a.head_calls != b.head_calls) return false;
+        return std.mem.eql(u64, &a.rows, &b.rows);
     }
 };
 
@@ -115,12 +118,12 @@ pub const Table = struct {
         var oldest_plain_age: u32 = 0;
         var oldest_spec: ?usize = null;
         var oldest_spec_age: u32 = 0;
-        for (self.shapes, 0..) |entry, i| {
+        for (&self.shapes, 0..) |*entry, i| {
             if (entry.cell.n == 0) {
                 if (first_empty == null) first_empty = i;
                 continue;
             }
-            if (GroupShape.same(entry.shape, key)) {
+            if (GroupShape.same(&entry.shape, &key)) {
                 exact_idx = i;
                 break;
             }
@@ -153,7 +156,7 @@ pub const Table = struct {
             break :blk oldest_spec orelse first_empty orelse oldest_plain orelse 0;
         };
         var entry = &self.shapes[victim];
-        if (entry.cell.n == 0 or !GroupShape.same(entry.shape, key)) entry.* = .{ .shape = key };
+        if (entry.cell.n == 0 or !GroupShape.same(&entry.shape, &key)) entry.* = .{ .shape = key };
         if (entry.cell.n > 0 and entry.cell.wall != wall) return .wall_mismatch;
         self.shape_seq +%= 1;
         const old = entry.cell;
@@ -182,7 +185,7 @@ pub const Table = struct {
     pub fn shapeCell(self: *const Table, input: GroupShape) ?ShapeCell {
         if (!input.valid()) return null;
         const key = input.canonical();
-        for (self.shapes) |entry| if (entry.cell.n > 0 and GroupShape.same(entry.shape, key)) return entry;
+        for (&self.shapes) |*entry| if (entry.cell.n > 0 and GroupShape.same(&entry.shape, &key)) return entry.*;
         return null;
     }
 

@@ -12,6 +12,7 @@
 //! share one implementation.
 const std = @import("std");
 const builtin = @import("builtin");
+const io_util = @import("io_util.zig");
 const status = @import("status.zig");
 
 pub const EngramStore = @This();
@@ -782,12 +783,12 @@ pub const RowCache = struct {
                     k += 1;
                     continue;
                 }
-                @memcpy(s[i * sdim ..][0..sdim], ram[@as(usize, id) * sdim ..][0..sdim]);
+                io_util.fastCopy(s[i * sdim ..][0..sdim], ram[@as(usize, id) * sdim ..][0..sdim]);
             } else if (self.sl > 0) {
-                @memcpy(s[i * self.sl ..][0..self.sl], self.s[slot * self.sl ..][0..self.sl]);
+                io_util.fastCopy(s[i * self.sl ..][0..self.sl], self.s[slot * self.sl ..][0..self.sl]);
             }
             self.bump(slot);
-            if (self.wl > 0) @memcpy(w[i * self.wl ..][0..self.wl], self.w[slot * self.wl ..][0..self.wl]);
+            if (self.wl > 0) io_util.fastCopy(w[i * self.wl ..][0..self.wl], self.w[slot * self.wl ..][0..self.wl]);
         }
         self.hits += ids.len - k;
         self.misses += k;
@@ -826,8 +827,8 @@ pub const RowCache = struct {
         };
         self.keys[slot] = id;
         self.bump(slot);
-        if (self.wl > 0) @memcpy(self.w[slot * self.wl ..][0..self.wl], w_src[0..self.wl]);
-        if (self.sl > 0) @memcpy(self.s[slot * self.sl ..][0..self.sl], s_src[0..self.sl]);
+        if (self.wl > 0) io_util.fastCopy(self.w[slot * self.wl ..][0..self.wl], w_src[0..self.wl]);
+        if (self.sl > 0) io_util.fastCopy(self.s[slot * self.sl ..][0..self.sl], s_src[0..self.sl]);
     }
 
     /// Keeps the rows just read (positions `missed` of `ids`), filling cold `EMPTY` slots immediately on 1st sighting
@@ -1675,8 +1676,9 @@ pub fn maxParThreads() usize {
     return val;
 }
 
-/// A/B control for bypassing the OS page cache (`F_NOCACHE=1`) on random weight `pread`s.
-/// Default `false` (`0`) so cold `1x` runs keep page-cache assist until A/B-proven; set `SUSHI_ENGRAM_NOCACHE=1` to enable.
+/// A/B control for bypassing the OS page cache (`F_NOCACHE=1`) on Engram random weight `pread`s.
+/// Default `true` (`1`) to prevent Engram random reads + `F_RDADVISE` from thrashing OS page cache
+/// and kernel CPU (`sys_ms` / `page_wait_ms`); set `SUSHI_ENGRAM_NOCACHE=0` to opt out for A/B testing.
 pub fn noCacheEnabled() bool {
     if (comptime builtin.is_test) {
         if (nocache_override) |v| return v;
@@ -1684,11 +1686,20 @@ pub fn noCacheEnabled() bool {
     const cached = cached_nocache.load(.monotonic);
     if (cached != 0) return cached == 2;
     const val: bool = if (std.c.getenv("SUSHI_ENGRAM_NOCACHE")) |p|
-        parseEnvBool(std.mem.sliceTo(p, 0)) orelse false
+        parseEnvBool(std.mem.sliceTo(p, 0)) orelse true
     else
-        false;
+        true;
     cached_nocache.store(if (val) 2 else 1, .monotonic);
     return val;
+}
+
+/// True only when `SUSHI_ENGRAM_NOCACHE=1` is explicitly forced (used by Qwen4 PLE / `Bf16NgramStore`
+/// which already auto-enable `F_NOCACHE=1` via their RAM residency cap while keeping page-cache warm on 256+ GB hosts).
+pub fn noCacheForced() bool {
+    if (comptime builtin.is_test) {
+        if (nocache_override) |v| return v;
+    }
+    return envOverrides().nocache == true;
 }
 
 /// Threads a read of `n` rows takes, caller included: targets `<= PAR_OPS_PER_THREAD` (6) `pread` ops/thread

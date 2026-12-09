@@ -165,7 +165,7 @@ pub const Bf16NgramStore = struct {
         }
         const total_rows = std.math.mul(u64, rows_per_shard, shard_count) catch return error.InvalidNgramTensor;
         const total_bytes = std.math.mul(u64, total_rows, @as(u64, dim) * 2) catch return error.InvalidNgramTensor;
-        const nocache = cache_limit == 0 or total_bytes > cache_limit or engram_store.noCacheEnabled();
+        const nocache = cache_limit == 0 or total_bytes > cache_limit or engram_store.noCacheForced();
         if (nocache) {
             for (files_list.items) |file| {
                 engram_store.setFdNoCache(file.fd, true);

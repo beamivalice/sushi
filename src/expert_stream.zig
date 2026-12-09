@@ -8,6 +8,7 @@ const core = @import("tensor/core.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const log = @import("log.zig");
 const io_mod = @import("expert_io.zig");
+const io_util = @import("io_util.zig");
 const kernels = @import("expert_bf16_kernels.zig");
 pub const quant = @import("expert_quant.zig");
 const plan_mod = @import("expert_plan.zig");
@@ -623,7 +624,7 @@ pub const Engine = struct {
         for (0..ci) |cj| {
             if (cj % 3 != 0) at += self.store.spanAt(layer, expert, cj).len;
         }
-        @memcpy(dst, entry[at..][0..dst.len]);
+        io_util.fastCopy(dst, entry[at..][0..dst.len]);
         if (ci == 1) k.served += 1;
         return true;
     }

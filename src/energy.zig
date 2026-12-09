@@ -4,6 +4,7 @@
 //! zero. Docs: process-measurement.md#energy-per-token.
 const std = @import("std");
 const builtin = @import("builtin");
+const io_util = @import("io_util.zig");
 const testing = std.testing;
 
 const is_macos = builtin.os.tag == .macos;
@@ -219,6 +220,7 @@ pub const CpuTimeline = struct {
     }
 
     fn sampleMain(self: *CpuTimeline) void {
+        io_util.setBackgroundThreadQos();
         while (!self.stopping.load(.acquire)) {
             std.Io.sleep(self.io, .fromMilliseconds(period_ms), .real) catch {};
             _ = self.mark();
