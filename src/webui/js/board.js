@@ -689,6 +689,7 @@
   }
 
   async function submitBudgetEdit(wid, name, rawValue, inputNode = null, applyBtn = null) {
+    if (!wid || offline || pendingBudgetWorkers.has(wid)) return;
     const trimmed = String(rawValue ?? "").trim();
     const parsed = Number(trimmed);
     if (!trimmed || !Number.isInteger(parsed) || parsed < 1 || parsed > MAX_TURNS_TOPUP_LIMIT) {
@@ -704,7 +705,7 @@
         closeBudgetEditor({ restoreFocusWid: wid });
       }
     } finally {
-      if (applyBtn) applyBtn.disabled = false;
+      if (applyBtn) applyBtn.disabled = pendingBudgetWorkers.has(wid);
     }
   }
 
@@ -1026,7 +1027,7 @@
       editor.appendChild(applyBtn);
 
       inp.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") {
+        if (e.key === "Enter" && !e.isComposing) {
           e.preventDefault();
           submitBudgetEdit(wid, name, inp.value, inp, applyBtn);
         } else if (e.key === "Escape") {
@@ -1175,11 +1176,18 @@
             if (i === editedIdx) {
               const state = String(w.state || "unknown");
               const name = String(w.name || w.worker_id || "worker");
+              knownBoardAgents.add(name.toLowerCase());
               const wid = String(w.worker_id || name);
               const ts = getWorkerTurnStats(w);
+              if (logWorker && logWorker.wid === wid && !logWorker.logPath && typeof w.log_path === "string" && w.log_path.trim()) {
+                logWorker.logPath = w.log_path.trim();
+                setLogPathDisplay(logWorker.logPath);
+              }
               populateWorkerNonEditorCells(editedRow, w, wid, name, state, ts);
               const burstNode = editedRow.querySelector(".bw-turns-burst");
               if (burstNode) burstNode.textContent = `${ts.burst} /`;
+              const applyNode = editedRow.querySelector(".bw-topup-btn.is-apply");
+              if (applyNode) applyNode.disabled = pendingBudgetWorkers.has(wid);
               const fillNode = editedRow.querySelector(".bw-progress-fill");
               if (fillNode) {
                 fillNode.className = "bw-progress-fill" + (ts.capped ? " is-cap" : ts.warn ? " is-warn" : "");
