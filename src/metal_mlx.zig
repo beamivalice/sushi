@@ -20,7 +20,7 @@ pub fn bufferOf(arr: mlx.mlx_array) Error!metal.Bound {
     var raw: ?*anyopaque = null;
     var offset: usize = 0;
     try mlx.check(mlx._mlx_array_metal_buffer(&raw, &offset, arr));
-    return .{ .buffer = .{ .raw = raw orelse return error.NotEvaluated }, .offset = offset };
+    return .{ .buffer = metal.Buffer.fromExternal(raw orelse return error.NotEvaluated), .offset = offset };
 }
 
 /// Elements from `arr`'s first to its last, as its strides lay them out.
@@ -51,7 +51,7 @@ fn loadTestScale(dev: *const metal.Device) !metal.Pipeline {
         lib,
         test_scale_fn,
         &.{ .{ .index = spec.fc_bool_base, .value = false }, .{ .index = spec.fc_bool_base + 1, .value = true } },
-        &.{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinSameOp.multiply) }},
+        &.{.{ .index = spec.fc_op, .value = @backingInt(spec.BinSameOp.multiply) }},
     );
 }
 

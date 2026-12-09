@@ -782,7 +782,7 @@ pub const MappedStorage = struct {
         try mlx.check(mlx.mlx_array_set(&kept, a));
         const raw_buf = raw orelse return error.NotEvaluated;
         const store = gpa.create(Store) catch return error.OutOfMemory;
-        store.* = .{ .buffer = .{ .raw = raw_buf }, .at = at, .ptr = ptr, .len = metal_mlx.span(a) * itemSize(dtype), .origin = .{ .mlx = kept } };
+        store.* = .{ .buffer = metal.Buffer.fromExternal(raw_buf), .at = at, .ptr = ptr, .len = metal_mlx.span(a) * itemSize(dtype), .origin = .{ .mlx = kept } };
         t.store = store;
         stats.imports += 1;
         return t;
