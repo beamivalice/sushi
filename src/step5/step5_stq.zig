@@ -301,6 +301,15 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
         .svh = ok_svh,
         .dec = dec,
     }, 0));
+    var bad_dt_suh = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bad_dt_suh);
+    try mlx.check(mlx.mlx_zeros(&bad_dt_suh, &[_]c_int{ 1, 128 }, 2, .float32, s));
+    try testing.expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
+        .w = ok_w,
+        .suh = bad_dt_suh,
+        .svh = ok_svh,
+        .dec = dec,
+    }, 0));
     var gather = try EmbedGather.ofWith(testing.allocator, .{
         .w = ok_w,
         .suh = bad_suh,
@@ -308,6 +317,7 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
         .dec = dec,
     }, 0);
     defer gather.deinit(testing.allocator);
+    try gather.rows(testing.allocator, &.{}, &.{});
     var out: [2 * 128]f32 = @splat(0);
     try testing.expectError(error.TokenOutOfRange, gather.rows(testing.allocator, &.{ 0, 128 }, &out));
     try gather.rows(testing.allocator, &.{ 0, 127 }, &out);
@@ -387,11 +397,15 @@ test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId wit
     const gpu_rows = (mlx.mlx_array_data_float32(gpu_rows_arr) orelse return error.HostRead)[0 .. ids.len * dim];
     try testing.expectEqualSlices(u32, @ptrCast(host_out), @ptrCast(gpu_rows));
 
-    // Verify fused single-token in-register Hadamard `rowFromId` matches `Gather.rows` across block boundaries.
+    // Verify fused single-token in-register Hadamard `rowFromId` matches `Gather.rows` across block boundaries
+    // (exercising both uint32 cast and int32 same-dtype short-circuit).
     for (ids, 0..) |tid, idx| {
         var ro: Ops = .{ .s = es };
         defer ro.deinit();
-        const id_arr = try ro.own(try mlx.newData(&[_]u32{tid}, &.{1}, .uint32));
+        const id_arr = if (idx % 2 == 0)
+            try ro.own(try mlx.newData(&[_]u32{tid}, &.{1}, .uint32))
+        else
+            try ro.own(try mlx.newData(&[_]i32{@intCast(tid)}, &.{1}, .int32));
         const got_arr = try ro.own(try gpu.rowFromId(es, id_arr));
         try mlx.check(mlx.mlx_array_eval(got_arr));
         const got = (mlx.mlx_array_data_float32(got_arr) orelse return error.HostRead)[0..dim];
@@ -403,6 +417,12 @@ test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId wit
         }
         try testing.expect(max_diff < 1e-4);
     }
+
+    // Wrong scale dtype and OOB token ID must be rejected upfront on GPU Gather too.
+    const bad_suh_f32 = try o.zeros(&.{ 1, @intCast(dim) }, .float32);
+    const bad_gpu: step5_embed.Gather = .{ .bank = .{ .w = w, .suh = bad_suh_f32, .svh = svh, .dec = dec } };
+    try testing.expectError(error.BadExl3Shape, bad_gpu.rows(a, es, &.{0}));
+    try testing.expectError(error.TokenOutOfRange, gpu.rows(a, es, &.{ 0, vocab }));
 }
 
 test "step5 stq: routedAs rejects non-whole swiglu limit" {

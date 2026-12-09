@@ -1548,6 +1548,21 @@ pub fn freshArray(res: *A, dims: []const c_int, dtype: mlx.mlx_dtype) c_int {
     return put(res, core.fresh(dtype, dims) catch |e| return fail("fresh", e));
 }
 
+/// Writes `update` into engine-owned `dst.*` at `[start, stop)` (unit strides) in place and settles immediately so
+/// pending group scratch does not accumulate across groups. Engine-only: refuses non-engine destinations.
+pub fn writeSlice(dst: *A, update: A, start: []const c_int, stop: []const c_int) !void {
+    if (!core.isOurs(dst.*)) return core.refusing("a slice write into a non-engine destination", error.TensorUnsupported);
+    const up = blk: {
+        var next = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(next);
+        try mlx.check(op2("slice_update", &next, dst.*, update, ops.sliceUpdate, .{ start, stop }));
+        break :blk next;
+    };
+    _ = mlx.mlx_array_free(dst.*);
+    dst.* = up;
+    try settleNow(dst.*);
+}
+
 /// `matmul(a, b)` into `dst` (`matmul.matmulInto`).
 pub fn matmulInto(a: A, b: A, dst: A) c_int {
     const ta = core.take(a) catch |e| return fail("matmulInto", e);

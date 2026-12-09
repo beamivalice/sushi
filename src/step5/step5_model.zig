@@ -2637,7 +2637,11 @@ pub const Model = struct {
             defer _ = mlx.mlx_array_free(e);
             try mlx.check(mlx.mlx_array_eval(e));
             // Single-token fused Hadamard gather (`sushi_exl3_stq_embed_row_from_id` + index math).
-            const id0 = try mlx.newData(&[_]u32{0}, &.{1}, .uint32);
+            const id0 = blk: {
+                const host = mlx.engine.enter(self.s);
+                defer host.end();
+                break :blk try mlx.newData(&[_]u32{0}, &.{1}, .uint32);
+            };
             defer _ = mlx.mlx_array_free(id0);
             const r0 = try g.rowFromId(self.s, id0);
             defer _ = mlx.mlx_array_free(r0);

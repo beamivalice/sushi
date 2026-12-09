@@ -9047,3 +9047,42 @@ test "quantized NAX: warming rows=64 non-split-K qmm pre-warms sibling bm32 so s
     try core.sync();
     try t_std.expectEqual(late_before, core.pipelines_late);
 }
+
+test "engine: writeSlice updates engine freshArray in place (slice_update) and refuses non-engine destinations" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const was = route.enabled;
+    defer {
+        route.close();
+        route.enabled = was;
+    }
+    route.enabled = true;
+
+    // Create a non-engine MLX destination outside any engine scope.
+    const cpu_s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu_s);
+    var foreign = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(foreign);
+    try mlx.check(mlx.mlx_zeros(&foreign, &[_]c_int{ 4, 2 }, 2, .float32, cpu_s));
+
+    const es = route.stream();
+    const scope = route.enter(es);
+    defer scope.end();
+
+    var dst = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dst);
+    try mlx.check(route.freshArray(&dst, &.{ 4, 2 }, .float32));
+
+    const first = try mlx.newData(&[_]f32{ 1, 2, 3, 4 }, &.{ 2, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(first);
+    const second = try mlx.newData(&[_]f32{ 5, 6, 7, 8 }, &.{ 2, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(second);
+
+    try route.writeSlice(&dst, first, &.{ 0, 0 }, &.{ 2, 2 });
+    try route.writeSlice(&dst, second, &.{ 2, 0 }, &.{ 4, 2 });
+    const got = (mlx.mlx_array_data_float32(dst) orelse return error.HostRead)[0..8];
+    try t.expectEqualSlices(f32, &[_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 }, got);
+
+    // Non-engine MLX buffer must be refused by name.
+    try t.expectError(error.TensorUnsupported, route.writeSlice(&foreign, first, &.{ 0, 0 }, &.{ 2, 2 }));
+}
