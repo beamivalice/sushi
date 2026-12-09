@@ -326,7 +326,9 @@ pub const WorkerPool = struct {
         errdefer if (chosen_model_owned) |p| a.free(p);
         if (cancel_slot) |cs| if (cs.isCancelled(self.io)) return error.Cancelled;
 
-        // 4. Construct worker and launch its native execution thread.
+        // 4. Construct worker and its `NativeWorker` state WITHOUT touching the filesystem (`.jsonl` log)
+        //    or launching the OS thread yet. If atomic registration in step 5 rejects this spawn,
+        //    `errdefer worker.deinit()` frees everything with zero external side effects.
         const worker = try a.create(Worker);
         worker.* = .{
             .allocator = a,
@@ -348,8 +350,7 @@ pub const WorkerPool = struct {
         var worker_owned: ?*Worker = worker;
         errdefer if (worker_owned) |w| w.deinit();
 
-        worker.tel.initLog(worker.id, worker.name) catch {};
-        worker.native = try native_worker.NativeWorker.start(a, self.io, &worker.tel, .{
+        worker.native = try native_worker.NativeWorker.create(a, self.io, &worker.tel, .{
             .worker_id = worker.id,
             .worker_name = worker.name,
             .cwd = worker.cwd,
@@ -395,6 +396,27 @@ pub const WorkerPool = struct {
         }
 
         const w = retained.?;
+
+        // 6. Launch the OS thread and initialize the `.jsonl` log ONLY AFTER atomic registration succeeded.
+        //    On failure (`Thread.spawn` failure or concurrent shutdown/abort), unlink from `self.workers`
+        //    and wake any concurrent `status()` waiter so no ghost worker remains in the pool.
+        w.native.?.launch(req.prompt) catch |err| {
+            var unlinked: ?*Worker = null;
+            {
+                self.mu.lockUncancelable(self.io);
+                defer self.mu.unlock(self.io);
+                for (self.workers.items, 0..) |item, idx| {
+                    if (item == w) {
+                        unlinked = self.workers.orderedRemove(idx);
+                        break;
+                    }
+                }
+            }
+            w.terminateAndJoin();
+            if (unlinked) |u| u.release();
+            return err;
+        };
+
         return std.fmt.allocPrint(
             a,
             "{{\"worker_id\":{f},\"name\":{f},\"flavor\":\"sushi\",\"cwd\":{f},\"model\":{f},\"state\":\"running\",\"command_id\":\"prompt-1\"}}",
@@ -877,7 +899,7 @@ pub const WorkerPool = struct {
             .active_tool_args = active_tool_args_copy,
         };
 
-        if (w.tel.log) |wl| {
+        if (w.tel.getLog()) |wl| {
             return wl.queryJsonWithLive(allocator, w.id, w.name, category, since, limit, snap);
         }
         var empty_log = worker_log.WorkerLog{ .allocator = allocator, .io = self.io };
@@ -947,6 +969,9 @@ const MockSushiServer = struct {
     usage_chunk: ?[]const u8 = null,
     paused: std.atomic.Value(bool) = .init(false),
     release_pause: std.atomic.Value(bool) = .init(false),
+    hold_models: std.atomic.Value(bool) = .init(false),
+    models_requests: std.atomic.Value(usize) = .init(0),
+    chat_requests: std.atomic.Value(usize) = .init(0),
     thread: ?std.Thread = null,
 
     fn start(self: *MockSushiServer) !void {
@@ -973,6 +998,7 @@ const MockSushiServer = struct {
     }
 
     fn shutdown(self: *MockSushiServer) void {
+        self.hold_models.store(false, .release);
         self.release_pause.store(true, .release);
         self.stop.store(true, .release);
         _ = std.c.shutdown(self.lfd, std.c.SHUT.RDWR);
@@ -1025,6 +1051,11 @@ const MockSushiServer = struct {
         }
         const req = req_buf[0..total];
         if (std.mem.startsWith(u8, req, "GET /v1/models ")) {
+            _ = self.models_requests.fetchAdd(1, .acq_rel);
+            while (self.hold_models.load(.acquire) and !self.stop.load(.acquire)) {
+                var pfd = [_]posix.pollfd{.{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 }};
+                _ = std.c.poll(&pfd, 1, 2);
+            }
             const body = "{\"data\":[{\"id\":\"cold-model\",\"loaded\":false},{\"id\":\"sushi-loaded-model\",\"loaded\":true}]}";
             var hbuf: [256]u8 = undefined;
             const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch return;
@@ -1033,6 +1064,7 @@ const MockSushiServer = struct {
             return;
         }
         if (!std.mem.startsWith(u8, req, "POST /v1/chat/completions ")) return;
+        _ = self.chat_requests.fetchAdd(1, .acq_rel);
 
         const sep = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return;
         const body = req[sep + 4 ..];
@@ -1780,4 +1812,239 @@ test "worker_pool: burst_turns/turn_budget/max_turns telemetry and live non-inte
     const ab = try pool.abort("runner", true);
     defer a.free(ab);
     try testing.expectError(error.WorkerNotRunning, pool.updateTurnBudget("runner", .{ .max_turns = 200 }));
+}
+
+fn countJsonlFiles(io: std.Io, dir: std.Io.Dir) !usize {
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".jsonl")) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+test "worker_pool: ST-2 concurrent duplicate-name, at-capacity, and shutdown spawns emit zero stray threads or logs" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    var srv: MockSushiServer = .{
+        .lfd = -1,
+        .port = 0,
+    };
+    try srv.start();
+    defer srv.shutdown();
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.port});
+    defer a.free(url);
+
+    const SpawnOutcome = enum { pending, ok, duplicate, too_many, shutting_down, other };
+    const RaceJob = struct {
+        pool: *WorkerPool,
+        name: []const u8,
+        outcome: SpawnOutcome = .pending,
+        ok_name: ?[]const u8 = null,
+
+        fn run(job: *@This()) void {
+            const res = job.pool.spawn(.{
+                .prompt = "hello",
+                .name = job.name,
+            }, null) catch |err| {
+                job.outcome = switch (err) {
+                    error.DuplicateWorkerName => .duplicate,
+                    error.TooManyWorkers => .too_many,
+                    error.ShuttingDown => .shutting_down,
+                    else => .other,
+                };
+                return;
+            };
+            job.pool.allocator.free(res);
+            job.outcome = .ok;
+            job.ok_name = job.name;
+        }
+    };
+
+    // 1. Concurrent duplicate-name race: 6 callers pass Step 1 together, pause in `/v1/models`,
+    //    then storm atomic Step 5 simultaneously -> exactly 1 succeeds, 5 rejected with ZERO stray
+    //    `/v1/chat/completions` calls and ZERO stray `.jsonl` logs on disk.
+    {
+        var log_tmp = testing.tmpDir(.{});
+        defer log_tmp.cleanup();
+        const log_dir = try log_tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(log_dir);
+        var env_guard = try worker_log.EnvLogDirGuard.set(a, log_dir);
+        defer env_guard.restore();
+
+        srv.models_requests.store(0, .release);
+        srv.chat_requests.store(0, .release);
+        srv.hold_models.store(true, .release);
+
+        var pool = WorkerPool.init(a, io, url, root_real, null);
+        defer pool.deinit();
+
+        var jobs: [6]RaceJob = undefined;
+        var threads: [6]std.Thread = undefined;
+        for (&jobs, 0..) |*j, i| {
+            j.* = .{ .pool = &pool, .name = "dup-race" };
+            threads[i] = try std.Thread.spawn(.{}, RaceJob.run, .{j});
+        }
+
+        for (0..300) |_| {
+            if (srv.models_requests.load(.acquire) >= jobs.len) break;
+            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+        }
+        try testing.expectEqual(jobs.len, srv.models_requests.load(.acquire));
+        srv.hold_models.store(false, .release);
+
+        for (&threads) |th| th.join();
+
+        var ok_n: usize = 0;
+        var dup_n: usize = 0;
+        for (&jobs) |*j| {
+            switch (j.outcome) {
+                .ok => ok_n += 1,
+                .duplicate => dup_n += 1,
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), ok_n);
+        try testing.expectEqual(@as(usize, 5), dup_n);
+
+        const st = try pool.status("dup-race", 3000, 10, null);
+        defer a.free(st);
+        try testing.expect(std.mem.indexOf(u8, st, "\"state\":\"idle\"") != null);
+        try testing.expectEqual(@as(usize, 1), srv.chat_requests.load(.acquire));
+        try testing.expectEqual(@as(usize, 1), try countJsonlFiles(io, log_tmp.dir));
+    }
+
+    // 2. Concurrent at-capacity race (`max_workers = 2`): 6 distinct names pass Step 1 together,
+    //    then collide in Step 5 -> exactly 2 succeed, 4 return `TooManyWorkers`, ZERO stray threads/logs.
+    {
+        var log_tmp = testing.tmpDir(.{});
+        defer log_tmp.cleanup();
+        const log_dir = try log_tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(log_dir);
+        var env_guard = try worker_log.EnvLogDirGuard.set(a, log_dir);
+        defer env_guard.restore();
+
+        srv.models_requests.store(0, .release);
+        srv.chat_requests.store(0, .release);
+        srv.hold_models.store(true, .release);
+
+        var pool = WorkerPool.init(a, io, url, root_real, null);
+        pool.max_workers = 2;
+        defer pool.deinit();
+
+        const names = [_][]const u8{ "cap-0", "cap-1", "cap-2", "cap-3", "cap-4", "cap-5" };
+        var jobs: [6]RaceJob = undefined;
+        var threads: [6]std.Thread = undefined;
+        for (&jobs, 0..) |*j, i| {
+            j.* = .{ .pool = &pool, .name = names[i] };
+            threads[i] = try std.Thread.spawn(.{}, RaceJob.run, .{j});
+        }
+
+        for (0..300) |_| {
+            if (srv.models_requests.load(.acquire) >= jobs.len) break;
+            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+        }
+        try testing.expectEqual(jobs.len, srv.models_requests.load(.acquire));
+        srv.hold_models.store(false, .release);
+
+        for (&threads) |th| th.join();
+
+        var ok_n: usize = 0;
+        var cap_n: usize = 0;
+        for (&jobs) |*j| {
+            switch (j.outcome) {
+                .ok => {
+                    ok_n += 1;
+                    const st = try pool.status(j.ok_name.?, 3000, 10, null);
+                    defer a.free(st);
+                    try testing.expect(std.mem.indexOf(u8, st, "\"state\":\"idle\"") != null);
+                },
+                .too_many => cap_n += 1,
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        try testing.expectEqual(@as(usize, 2), ok_n);
+        try testing.expectEqual(@as(usize, 4), cap_n);
+        try testing.expectEqual(@as(usize, 2), srv.chat_requests.load(.acquire));
+        try testing.expectEqual(@as(usize, 2), try countJsonlFiles(io, log_tmp.dir));
+    }
+
+    // 3. Concurrent shutdown race during model discovery -> rejected cleanly with ZERO stray threads/logs.
+    {
+        var log_tmp = testing.tmpDir(.{});
+        defer log_tmp.cleanup();
+        const log_dir = try log_tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(log_dir);
+        var env_guard = try worker_log.EnvLogDirGuard.set(a, log_dir);
+        defer env_guard.restore();
+
+        srv.models_requests.store(0, .release);
+        srv.chat_requests.store(0, .release);
+        srv.hold_models.store(true, .release);
+
+        var pool = WorkerPool.init(a, io, url, root_real, null);
+        defer pool.deinit();
+
+        var jobs: [2]RaceJob = .{
+            .{ .pool = &pool, .name = "sd-0" },
+            .{ .pool = &pool, .name = "sd-1" },
+        };
+        var threads: [2]std.Thread = undefined;
+        for (&jobs, 0..) |*j, i| {
+            threads[i] = try std.Thread.spawn(.{}, RaceJob.run, .{j});
+        }
+
+        for (0..300) |_| {
+            if (srv.models_requests.load(.acquire) >= jobs.len) break;
+            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+        }
+        try testing.expectEqual(jobs.len, srv.models_requests.load(.acquire));
+        pool.shutdownAll();
+        srv.hold_models.store(false, .release);
+
+        for (&threads) |th| th.join();
+
+        for (&jobs) |*j| {
+            try testing.expectEqual(SpawnOutcome.shutting_down, j.outcome);
+        }
+        try testing.expectEqual(@as(usize, 0), srv.chat_requests.load(.acquire));
+        try testing.expectEqual(@as(usize, 0), try countJsonlFiles(io, log_tmp.dir));
+    }
+
+    // 4. `NativeWorker.launch` after `terminateAndJoin` refuses to launch a thread or create a `.jsonl` log.
+    {
+        var log_tmp = testing.tmpDir(.{});
+        defer log_tmp.cleanup();
+        const log_dir = try log_tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(log_dir);
+        var env_guard = try worker_log.EnvLogDirGuard.set(a, log_dir);
+        defer env_guard.restore();
+
+        var tel: native_worker.Telemetry = .{ .allocator = a, .io = io };
+        defer tel.deinit();
+        const nw = try native_worker.NativeWorker.create(a, io, &tel, .{
+            .worker_id = "w-race",
+            .worker_name = "race-term",
+            .cwd = root_real,
+            .model = "m",
+            .sushi_url = url,
+            .initial_prompt = "hi",
+        });
+        defer nw.deinit();
+
+        nw.terminateAndJoin();
+        try testing.expectError(error.ShuttingDown, nw.launch("hi"));
+        try testing.expect(nw.thread == null);
+        try testing.expect(tel.logPath() == null);
+        try testing.expectEqual(@as(usize, 0), try countJsonlFiles(io, log_tmp.dir));
+    }
 }

@@ -3,7 +3,7 @@
 //! Security & resource guarantees:
 //! - Default is OFF (`mcp_port == 0` -> zero sockets, zero threads, 0.0% CPU).
 //! - When enabled (default suggested port `12346`), binds strictly `127.0.0.1:<port>` on `POST /mcp`.
-//! - Enforces `Authorization: Bearer <api_key>` when `sushi serve` has an API key configured.
+//! - Enforces `Authorization: Bearer <auth_key>` when `sushi serve` has `--admin-key` or `--api-key` configured.
 //! - Rejects non-loopback `Origin` headers with `403 Forbidden` (DNS-rebinding / CSRF protection).
 //! - Stays 100% filesystem-blind & agent-disabled (`direct_only_tools`, `allow_files = false`)
 //!   unless an explicit `--mcp-root <dir>` is configured.
@@ -28,13 +28,36 @@ pub const MAX_BOARD_POST_BYTES: usize = 64 * 1024;
 pub const WEBUI_MAX_WAIT_MS: u64 = mcp_board.DEFAULT_WAIT_MS;
 pub const MAX_CONCURRENT_HTTP_CALLS: usize = 64;
 
+pub const ResolvedKeys = struct {
+    auth_key: ?[]const u8,
+    upstream_api_key: ?[]const u8,
+};
+
+/// Resolves inbound MCP control-plane auth and upstream inference API keys from
+/// `sushi serve`'s `--api-key` and `--admin-key` flags:
+/// - Inbound `/mcp` and `/board/*` require `admin_key` when set, else `api_key`, else open
+///   (matching `http_conn.requestAuthorized` for `.admin = true` routes).
+/// - Upstream `/v1/*` requests and spawned worker `SUSHI_API_KEY` receive only `api_key`,
+///   so `--admin-key` is never leaked into worker `bash` child environments.
+pub fn resolveServeKeys(api_key: ?[]const u8, admin_key: ?[]const u8) ResolvedKeys {
+    const clean_api: ?[]const u8 = if (api_key) |k| (if (k.len > 0) k else null) else null;
+    const clean_admin: ?[]const u8 = if (admin_key) |k| (if (k.len > 0) k else null) else null;
+    return .{
+        .auth_key = clean_admin orelse clean_api,
+        .upstream_api_key = clean_api,
+    };
+}
+
 pub const Config = struct {
     /// Port to bind on `127.0.0.1`. Pass `0` in tests to pick an ephemeral OS port.
     listen_port: u16 = DEFAULT_ENABLED_PORT,
     /// Upstream Sushi HTTP server URL (e.g. `http://127.0.0.1:12345`).
     sushi_url: []const u8,
-    /// Optional Bearer token required on every `POST /mcp` request AND forwarded to `sushi_url`.
-    api_key: ?[]const u8 = null,
+    /// Optional Bearer token required on every inbound `/mcp` and `/board/*` request.
+    auth_key: ?[]const u8 = null,
+    /// Optional Bearer token forwarded to `sushi_url` (`/v1/*`) and worker `SUSHI_API_KEY`.
+    /// Must never carry `--admin-key` so admin credentials are not exposed to worker `bash` shells.
+    upstream_api_key: ?[]const u8 = null,
     /// Optional workspace root (`--mcp-root`). When null, filesystem (`chat.files`) and `agent_*` tools stay disabled.
     mcp_root: ?[]const u8 = null,
 };
@@ -45,7 +68,8 @@ pub const HttpMcpServer = struct {
     listen_fd: posix.socket_t,
     bound_port: u16,
     wake_pipe: [2]posix.fd_t,
-    api_key_owned: ?[]u8,
+    auth_key_owned: ?[]u8,
+    upstream_api_key_owned: ?[]u8,
     sushi_url_owned: []u8,
     root_owned: []u8,
     ctx: mcp_stdio.ServerCtx,
@@ -99,8 +123,11 @@ pub const HttpMcpServer = struct {
         const sushi_url_owned = try allocator.dupe(u8, cfg.sushi_url);
         errdefer allocator.free(sushi_url_owned);
 
-        const api_key_owned: ?[]u8 = if (cfg.api_key) |k| (if (k.len > 0) try allocator.dupe(u8, k) else null) else null;
-        errdefer if (api_key_owned) |k| allocator.free(k);
+        const auth_key_owned: ?[]u8 = if (cfg.auth_key) |k| (if (k.len > 0) try allocator.dupe(u8, k) else null) else null;
+        errdefer if (auth_key_owned) |k| allocator.free(k);
+
+        const upstream_api_key_owned: ?[]u8 = if (cfg.upstream_api_key) |k| (if (k.len > 0) try allocator.dupe(u8, k) else null) else null;
+        errdefer if (upstream_api_key_owned) |k| allocator.free(k);
 
         const has_root = cfg.mcp_root != null and cfg.mcp_root.?.len > 0;
         const root_owned: []u8 = if (has_root) blk: {
@@ -121,7 +148,8 @@ pub const HttpMcpServer = struct {
             .listen_fd = listen_fd,
             .bound_port = bound_port,
             .wake_pipe = wake_pipe,
-            .api_key_owned = api_key_owned,
+            .auth_key_owned = auth_key_owned,
+            .upstream_api_key_owned = upstream_api_key_owned,
             .sushi_url_owned = sushi_url_owned,
             .root_owned = root_owned,
             .ctx = try mcp_stdio.ServerCtx.init(
@@ -129,7 +157,7 @@ pub const HttpMcpServer = struct {
                 io,
                 sushi_url_owned,
                 root_owned,
-                api_key_owned,
+                upstream_api_key_owned,
                 tools,
                 has_root,
                 null,
@@ -178,7 +206,8 @@ pub const HttpMcpServer = struct {
         _ = std.c.close(self.listen_fd);
         _ = std.c.close(self.wake_pipe[0]);
         _ = std.c.close(self.wake_pipe[1]);
-        if (self.api_key_owned) |k| a.free(k);
+        if (self.auth_key_owned) |k| a.free(k);
+        if (self.upstream_api_key_owned) |k| a.free(k);
         a.free(self.sushi_url_owned);
         a.free(self.root_owned);
         a.destroy(self);
@@ -857,7 +886,7 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
         sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Unsupported Transfer-Encoding or duplicate Content-Length");
         return;
     }
-    if (self.api_key_owned) |key| {
+    if (self.auth_key_owned) |key| {
         if (!bearerMatches(key, auth_hdr)) {
             sendSimpleResponse(fd, "401 Unauthorized", "text/plain", "Unauthorized");
             return;
@@ -1085,7 +1114,7 @@ test "mcp_http_server: POST /mcp tools/list, Origin guard, Bearer auth, notifica
     const srv = try HttpMcpServer.start(a, io, .{
         .listen_port = 0,
         .sushi_url = "http://127.0.0.1:1",
-        .api_key = "s3cr3t-tok",
+        .auth_key = "s3cr3t-tok",
         .mcp_root = null, // default filesystem-blind mode!
     });
     defer srv.stopAndDeinit();
@@ -1409,7 +1438,7 @@ test "mcp_http_server: /board/{messages,wait,post,workers} security gates, insta
     const srv = try HttpMcpServer.start(a, io, .{
         .listen_port = 0,
         .sushi_url = sushi_url,
-        .api_key = "board-secret",
+        .auth_key = "board-secret",
         .mcp_root = root_real,
     });
     defer srv.stopAndDeinit();
@@ -1721,7 +1750,7 @@ test "mcp_http_server: POST /board/post delivery/notify control, native silent b
     const srv = try HttpMcpServer.start(a, io, .{
         .listen_port = 0,
         .sushi_url = sushi_url,
-        .api_key = "secret",
+        .auth_key = "secret",
         .mcp_root = root_real,
     });
     defer srv.stopAndDeinit();
@@ -1865,7 +1894,7 @@ test "mcp_http_server: POST /board/workers/abort enforces auth/origin/root/metho
         const srv_no_root = try HttpMcpServer.start(a, io, .{
             .listen_port = 0,
             .sushi_url = "http://127.0.0.1:1",
-            .api_key = "abort-key",
+            .auth_key = "abort-key",
         });
         defer srv_no_root.stopAndDeinit();
         const p0 = srv_no_root.port();
@@ -1892,7 +1921,7 @@ test "mcp_http_server: POST /board/workers/abort enforces auth/origin/root/metho
     const srv = try HttpMcpServer.start(a, io, .{
         .listen_port = 0,
         .sushi_url = sushi_url,
-        .api_key = "abort-key",
+        .auth_key = "abort-key",
         .mcp_root = root_real,
     });
     defer srv.stopAndDeinit();
@@ -2018,7 +2047,7 @@ test "mcp_http_server: GET /board/workers/<id>/log auth, 400/404/405 validation,
     const srv = try HttpMcpServer.start(a, io, .{
         .listen_port = 0,
         .sushi_url = sushi_url,
-        .api_key = "log-secret",
+        .auth_key = "log-secret",
         .mcp_root = root_real,
     });
     defer srv.stopAndDeinit();
@@ -2113,7 +2142,7 @@ test "mcp_http_server: POST /board/workers/max-turns enforces auth/origin/root/m
         const srv_no_root = try HttpMcpServer.start(a, io, .{
             .listen_port = 0,
             .sushi_url = "http://127.0.0.1:1",
-            .api_key = "mt-key",
+            .auth_key = "mt-key",
         });
         defer srv_no_root.stopAndDeinit();
         const p0 = srv_no_root.port();
@@ -2140,7 +2169,7 @@ test "mcp_http_server: POST /board/workers/max-turns enforces auth/origin/root/m
     const srv = try HttpMcpServer.start(a, io, .{
         .listen_port = 0,
         .sushi_url = sushi_url,
-        .api_key = "mt-key",
+        .auth_key = "mt-key",
         .mcp_root = root_real,
     });
     defer srv.stopAndDeinit();
@@ -2229,5 +2258,120 @@ test "mcp_http_server: POST /board/workers/max-turns enforces auth/origin/root/m
         const resp_409 = try sendRawHttp(a, p, r_409);
         defer a.free(resp_409);
         try std.testing.expect(std.mem.startsWith(u8, resp_409, "HTTP/1.1 409 "));
+    }
+}
+
+test "mcp_http_server: ST-1 separates inbound admin/auth key from upstream api key across all 4 key combinations" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Empty strings normalize to null so an empty --admin-key never shadows --api-key.
+    {
+        const k = resolveServeKeys("INFER_KEY", "");
+        try std.testing.expectEqualStrings("INFER_KEY", k.auth_key.?);
+        try std.testing.expectEqualStrings("INFER_KEY", k.upstream_api_key.?);
+        const k2 = resolveServeKeys("", "ADMIN_KEY");
+        try std.testing.expectEqualStrings("ADMIN_KEY", k2.auth_key.?);
+        try std.testing.expect(k2.upstream_api_key == null);
+    }
+
+    const Case = struct {
+        api_key: ?[]const u8,
+        admin_key: ?[]const u8,
+        expect_no_auth: []const u8,
+        expect_infer_auth: []const u8,
+        expect_admin_auth: []const u8,
+        expect_upstream: ?[]const u8,
+    };
+    const cases = [_]Case{
+        // 1. Neither --api-key nor --admin-key: open loopback, no upstream key.
+        .{
+            .api_key = null,
+            .admin_key = null,
+            .expect_no_auth = "HTTP/1.1 200 ",
+            .expect_infer_auth = "HTTP/1.1 200 ",
+            .expect_admin_auth = "HTTP/1.1 200 ",
+            .expect_upstream = null,
+        },
+        // 2. --api-key only: inbound requires INFER_KEY, upstream receives INFER_KEY.
+        .{
+            .api_key = "INFER_KEY",
+            .admin_key = null,
+            .expect_no_auth = "HTTP/1.1 401 ",
+            .expect_infer_auth = "HTTP/1.1 200 ",
+            .expect_admin_auth = "HTTP/1.1 401 ",
+            .expect_upstream = "INFER_KEY",
+        },
+        // 3. --admin-key only: inbound requires ADMIN_KEY (no bypass!), upstream stays null (never leaks ADMIN_KEY).
+        .{
+            .api_key = null,
+            .admin_key = "ADMIN_KEY",
+            .expect_no_auth = "HTTP/1.1 401 ",
+            .expect_infer_auth = "HTTP/1.1 401 ",
+            .expect_admin_auth = "HTTP/1.1 200 ",
+            .expect_upstream = null,
+        },
+        // 4. Split --api-key + --admin-key: inbound rejects INFER_KEY (401) and accepts ADMIN_KEY (200);
+        //    upstream ServerCtx/WorkerPool receives only INFER_KEY (never ADMIN_KEY).
+        .{
+            .api_key = "INFER_KEY",
+            .admin_key = "ADMIN_KEY",
+            .expect_no_auth = "HTTP/1.1 401 ",
+            .expect_infer_auth = "HTTP/1.1 401 ",
+            .expect_admin_auth = "HTTP/1.1 200 ",
+            .expect_upstream = "INFER_KEY",
+        },
+    };
+
+    const ping_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+    for (cases) |c| {
+        const keys = resolveServeKeys(c.api_key, c.admin_key);
+        const srv = try HttpMcpServer.start(a, io, .{
+            .listen_port = 0,
+            .sushi_url = "http://127.0.0.1:1",
+            .auth_key = keys.auth_key,
+            .upstream_api_key = keys.upstream_api_key,
+        });
+        defer srv.stopAndDeinit();
+        const p = srv.port();
+
+        // Verify ServerCtx & WorkerPool received only upstream_api_key (never ADMIN_KEY).
+        if (c.expect_upstream) |exp| {
+            try std.testing.expectEqualStrings(exp, srv.ctx.api_key.?);
+            try std.testing.expectEqualStrings(exp, srv.ctx.pool.api_key.?);
+        } else {
+            try std.testing.expect(srv.ctx.api_key == null);
+            try std.testing.expect(srv.ctx.pool.api_key == null);
+        }
+
+        const Probe = struct { hdr: []const u8, expect: []const u8 };
+        const probes = [_]Probe{
+            .{ .hdr = "", .expect = c.expect_no_auth },
+            .{ .hdr = "Authorization: Bearer INFER_KEY\r\n", .expect = c.expect_infer_auth },
+            .{ .hdr = "Authorization: Bearer ADMIN_KEY\r\n", .expect = c.expect_admin_auth },
+        };
+        for (probes) |pr| {
+            // Check POST /mcp
+            const req_mcp = try std.fmt.allocPrint(
+                a,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n{s}Content-Length: {d}\r\n\r\n{s}",
+                .{ p, pr.hdr, ping_body.len, ping_body },
+            );
+            defer a.free(req_mcp);
+            const resp_mcp = try sendRawHttp(a, p, req_mcp);
+            defer a.free(resp_mcp);
+            try std.testing.expect(std.mem.startsWith(u8, resp_mcp, pr.expect));
+
+            // Check GET /board/messages
+            const req_board = try std.fmt.allocPrint(
+                a,
+                "GET /board/messages HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n{s}\r\n",
+                .{ p, pr.hdr },
+            );
+            defer a.free(req_board);
+            const resp_board = try sendRawHttp(a, p, req_board);
+            defer a.free(resp_board);
+            try std.testing.expect(std.mem.startsWith(u8, resp_board, pr.expect));
+        }
     }
 }

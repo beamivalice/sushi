@@ -367,10 +367,12 @@ pub fn prepareServeEnv(
                 std.fmt.bufPrint(&url_buf, "http://[{s}]:{d}", .{ upstream_host, launch.port }) catch "http://127.0.0.1:12345"
             else
                 std.fmt.bufPrint(&url_buf, "http://{s}:{d}", .{ upstream_host, launch.port }) catch "http://127.0.0.1:12345";
+            const mcp_keys = mcp_http_server.resolveServeKeys(server_state.g_api_key, server_state.g_admin_key);
             env.mcp_server = mcp_http_server.HttpMcpServer.start(allocator, io, .{
                 .listen_port = launch.mcp_port,
                 .sushi_url = local_url,
-                .api_key = server_state.g_api_key,
+                .auth_key = mcp_keys.auth_key,
+                .upstream_api_key = mcp_keys.upstream_api_key,
                 .mcp_root = launch.mcp_root,
             }) catch |err| {
                 log.err("--mcp-port {d}: failed to bind loopback HTTP MCP listener: {s}\n", .{ launch.mcp_port, @errorName(err) });
