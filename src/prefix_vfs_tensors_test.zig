@@ -4,7 +4,7 @@ const std = @import("std");
 const mlx = @import("mlx.zig");
 const st = @import("safetensors.zig");
 const vt = @import("prefix_vfs_tensors.zig");
-const prefix_vfs = @import("prefix_vfs.zig");
+const prefix_vfs = @import("prefix/store.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
 const kv_disk_fs = @import("kv_disk_fs.zig");
 const kv_quant = @import("kv_quant.zig");
@@ -14,7 +14,7 @@ const testing = std.testing;
 const ta = testing.allocator;
 const tio = testing.io;
 const DiskTier = kv_disk_cache.DiskTier;
-const Vfs = prefix_vfs.Vfs;
+const Vfs = prefix_vfs.Store;
 const RowMap = vt.RowMap;
 
 /// The file's tensors as MLX's arrays, on its CPU stream as the tier reads them.

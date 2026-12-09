@@ -1865,14 +1865,14 @@ test "kv_disk_writer: fenceTicket racing in-flight .last part preserves publish-
 test "kv_disk_writer: lazy eviction-time staged write survives immediate caller buffer free and shutdown drain lands bit-exact" {
     const a = testing.allocator;
     const io = testing.io;
-    const prefix_vfs = @import("prefix_vfs.zig");
+    const prefix_store = @import("prefix/store.zig");
 
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var root_buf: [512]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
 
-    const vfs = try prefix_vfs.Vfs.open(a, io, root, .{});
+    const vfs = try prefix_store.Store.open(a, io, root, .{});
     defer vfs.close();
 
     var stats: write_stats.Stats = .{};
@@ -1887,12 +1887,12 @@ test "kv_disk_writer: lazy eviction-time staged write survives immediate caller 
 
     const sink: OpSink = .{
         .ctx = vfs,
-        .hashBlocks = prefix_vfs.Vfs.opHashBlocks,
-        .appendBlocks = prefix_vfs.Vfs.opAppendBlocks,
-        .fillBlocks = prefix_vfs.Vfs.opFillBlocks,
-        .journalRecord = prefix_vfs.Vfs.opJournalRecord,
-        .publish = prefix_vfs.Vfs.opPublish,
-        .abort = prefix_vfs.Vfs.opAbort,
+        .hashBlocks = prefix_store.Store.opHashBlocks,
+        .appendBlocks = prefix_store.Store.opAppendBlocks,
+        .fillBlocks = prefix_store.Store.opFillBlocks,
+        .journalRecord = prefix_store.Store.opJournalRecord,
+        .publish = prefix_store.Store.opPublish,
+        .abort = prefix_store.Store.opAbort,
     };
 
     // Simulate staging two evicted/shutdown entries and IMMEDIATELY poisoning + freeing the caller's RAM buffers.
@@ -1909,7 +1909,7 @@ test "kv_disk_writer: lazy eviction-time staged write survives immediate caller 
 
         const seg_bytes = try a.dupe(u8, ram_buf);
         errdefer a.free(seg_bytes);
-        const segs = try a.alloc(prefix_vfs.Segment, 1);
+        const segs = try a.alloc(prefix_store.Segment, 1);
         segs[0] = .{ .bytes = seg_bytes };
         const ticket = try vfs.hold(paths[idx], .replace, .{ .kind = .kv, .segments = segs });
 

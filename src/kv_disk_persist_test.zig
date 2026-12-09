@@ -2672,9 +2672,9 @@ test "kv_disk_persist: appendSsmOnly frees qsa_segs on writeMeta failure" {
     const dir1 = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
     defer testing.allocator.free(dir1);
     try tier.fs.mkdirp(dir1);
-    // Block writeMeta's temp file so writeMeta fails cleanly.
-    var staging: [64]u8 = undefined;
-    try kv_disk_fs.testMkdirAt(io, base, try std.fmt.bufPrint(&staging, "fp-ssmonly-leak/e1/meta.json.{d}.tmp", .{std.c.getpid()}));
+    // Fail writeMeta so appendSsmOnly exercises its error cleanup path.
+    tier.fs.vfs.fail_write_substr = "meta.json";
+    defer tier.fs.vfs.fail_write_substr = null;
 
     const segs = try testing.allocator.dupe(disk.SideSeg, &.{.{ .bytes = 128, .hash = 42 }});
     try tier.entries.append(testing.allocator, .{
@@ -2691,7 +2691,7 @@ test "kv_disk_persist: appendSsmOnly frees qsa_segs on writeMeta failure" {
         .last_used = 1,
     });
     // appendSsmOnly dupes qsa_segs inside persistQsaHistory, then fails in writeMeta; testing.allocator catches any leak!
-    try testing.expectError(error.IsDir, tier.appendSsmOnly(0, null, null, null, &.{}, s));
+    try testing.expectError(error.NoSpaceLeft, tier.appendSsmOnly(0, null, null, null, &.{}, s));
 }
 
 test "kv_disk_persist: appendCommitWith uses max(restored.rows, rows_base) as landed so superseded off-grid points are pruned" {
@@ -3235,14 +3235,13 @@ test "L-82: failed index commit keeps prior ring restore-point files intact on d
         try testing.expectEqual(@as(usize, 1), tier.entryCount());
         try testing.expectEqual(@as(usize, RING_DISK_MAX_PER_ENTRY), tier.entries.items[0].rings.len);
 
-        // Block meta.json.<pid>.tmp so the next commit fails at writeMeta after persistRings!
-        var staging: [96]u8 = undefined;
-        const block_rel = try std.fmt.bufPrint(&staging, "fp-l82-ring/e1/meta.json.{d}.tmp", .{std.c.getpid()});
-        try kv_disk_fs.testMkdirAt(io, base, block_rel);
+        // Inject failure on meta.json so the next commit fails at writeMeta after persistRings!
+        tier.fs.vfs.fail_write_substr = "meta.json";
+        defer tier.fs.vfs.fail_write_substr = null;
 
         // Extending to 1536 wants a 9th ring file, which causes retention to drop one prior ring file.
         const rc_next: disk.RingCommit = .{ .window = 64 };
-        try testing.expectError(error.IsDir, tier.appendCommitWithRing(cache.entries, 1536, cache.config, tokens[0..1536], false, null, null, null, rc_next, s));
+        try testing.expectError(error.NoSpaceLeft, tier.appendCommitWithRing(cache.entries, 1536, cache.config, tokens[0..1536], false, null, null, null, rc_next, s));
 
         // ALL 8 prior ring files must STILL exist intact on disk because the index commit failed!
         for (initial_positions) |pos| {
@@ -3297,12 +3296,11 @@ test "L-82: failed index commit keeps prior SSM restore-point files intact on di
         _ = try tier.appendCommit(cache.entries, 512, cache.config, tokens[0..512], false, &cps1, s);
         try testing.expectEqualSlices(u32, &.{ 128, 256 }, tier.entries.items[0].ssm_positions);
 
-        // Block meta.json.<pid>.tmp so adding pos=384 (which wants to drop pos=128) fails at writeMeta!
-        var staging: [96]u8 = undefined;
-        const block_rel = try std.fmt.bufPrint(&staging, "fp-l82-ssm/e1/meta.json.{d}.tmp", .{std.c.getpid()});
-        try kv_disk_fs.testMkdirAt(io, base, block_rel);
+        // Inject failure on meta.json so adding pos=384 (which wants to drop pos=128) fails at writeMeta!
+        tier.fs.vfs.fail_write_substr = "meta.json";
+        defer tier.fs.vfs.fail_write_substr = null;
 
-        try testing.expectError(error.IsDir, tier.appendCommit(cache.entries, 640, cache.config, tokens[0..640], false, &cps2, s));
+        try testing.expectError(error.NoSpaceLeft, tier.appendCommit(cache.entries, 640, cache.config, tokens[0..640], false, &cps2, s));
 
         // Prior restore-point files s0000128 and s0000256 MUST still exist intact on disk!
         for ([_]u32{ 128, 256 }) |pos| {
@@ -3434,17 +3432,16 @@ test "R3S-06: failed extend commit rolls back newly held points in DiskTier.held
     const held_before = tier.held.items.len;
     const held_bytes_before = tier.held_bytes;
 
-    // Block meta.json.<pid>.tmp so extending to 640 with a new held point at 600 fails at writeMeta.
-    var staging: [96]u8 = undefined;
-    const block_rel = try std.fmt.bufPrint(&staging, "fp-r3s-extend-held/e{d}/meta.json.{d}.tmp", .{ id, std.c.getpid() });
-    try kv_disk_fs.testMkdirAt(io, base, block_rel);
+    // Inject failure on meta.json so extending to 640 with a new held point at 600 fails at writeMeta.
+    tier.fs.vfs.fail_write_substr = "meta.json";
+    defer tier.fs.vfs.fail_write_substr = null;
 
     var ssm2 = buildHybridEntries(s, 3.0, 4.0);
     defer freeHybridEntries(&ssm2);
     var cp2 = try trunk.captureSsmCheckpoint(testing.allocator, &ssm2, 600, s);
     defer cp2.deinit(testing.allocator);
 
-    try testing.expectError(error.IsDir, tier.appendCommit(cache.entries, 640, cache.config, tokens[0..640], false, &.{ cp1, cp2 }, s));
+    try testing.expectError(error.NoSpaceLeft, tier.appendCommit(cache.entries, 640, cache.config, tokens[0..640], false, &.{ cp1, cp2 }, s));
     try testing.expect(tier.heldIndex(id, 600) == null);
     try testing.expectEqual(held_before, tier.held.items.len);
     try testing.expectEqual(held_bytes_before, tier.held_bytes);

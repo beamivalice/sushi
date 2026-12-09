@@ -6,7 +6,7 @@ const std = @import("std");
 const http = @import("http.zig");
 const log = @import("log.zig");
 const disk_placement = @import("disk_placement.zig");
-const prefix_vfs = @import("prefix_vfs.zig");
+const prefix_store = @import("prefix/store.zig");
 const model_registry_mod = @import("model_registry.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const prefix_policy = @import("prefix_policy.zig");
@@ -66,16 +66,16 @@ fn scanRoot(allocator: std.mem.Allocator, io: std.Io, root_abs: []const u8, seen
 /// A content-addressed layer's `e<id>` records as `scanRoot` lists plain ones: their files' sizes, a linked file
 /// once, and an entry per manifest. Read without opening the layer for writes, since a live tier may hold it.
 fn scanLayer(allocator: std.mem.Allocator, io: std.Io, root_abs: []const u8, out: *Namespace) void {
-    const v = prefix_vfs.Vfs.open(allocator, io, root_abs, .{ .read_only = true }) catch return;
+    const v = prefix_store.Store.open(allocator, io, root_abs, .{ .read_only = true }) catch return;
     defer v.close();
     const top = v.iterate(allocator, "") catch return;
-    defer prefix_vfs.Vfs.freeEntries(allocator, top);
+    defer prefix_store.Store.freeEntries(allocator, top);
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer seen.deinit(allocator);
     for (top) |d| {
         if (!d.is_dir or d.name.len < 2 or d.name[0] != 'e') continue;
         const files = v.iterate(allocator, d.name) catch continue;
-        defer prefix_vfs.Vfs.freeEntries(allocator, files);
+        defer prefix_store.Store.freeEntries(allocator, files);
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         for (files) |f| {
             if (f.is_dir) continue;
@@ -818,7 +818,7 @@ test "prefix cache admin: clearDisk: the index, the files and the budget agree, 
     // What the tier reports holding on the volume (`used_bytes`): no journal of the records the clear dropped. The
     // layer's folder keeps one named record, its snapshot's state record, which that count leaves out.
     try testing.expectEqual(@as(u64, 0), hc.disk.?.diskBytes());
-    try testing.expectEqual(prefix_vfs.state_record_bytes, hc.disk.?.fs.vfs.physicalBytes());
+    try testing.expectEqual(prefix_store.state_record_bytes, hc.disk.?.fs.vfs.physicalBytes());
 
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 900);
     _ = try hc.commit(&cache, &tokens, false);
