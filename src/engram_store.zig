@@ -6,7 +6,7 @@
 //! - Shared exact-count `ReadPool` / `PoolCore` (`part_cv.signal` + `wake_budget`, zero busy-spin, lazy worker
 //!   spawn, quarantine recovery, batched `InFlightDiag`, and uniform `SUSHI_ENGRAM_THREADS` concurrency cap).
 //! - Smooth headroom-gated host memory planning (`HostPlan`, `1M -> 4M -> 8M -> 16M` rows/table + resident
-//!   scales + `SUSHI_ENGRAM_CACHE_ROWS` / `SUSHI_ENGRAM_RESIDENT_SCALES` / `SUSHI_ENGRAM_NOCACHE` controls).
+//!   scales + `SUSHI_ENGRAM_CACHE_ROWS` / `SUSHI_ENGRAM_RESIDENT_SCALES` controls).
 //!
 //! Strictly MLX-free and architecture-agnostic so host billing, table loaders, and every model family
 //! share one implementation.
@@ -98,12 +98,10 @@ pub const large_cache_min_headroom: u64 = 36 << 30;
 /// Minimum RAM headroom above the model bill required to expand `RowCache` to `16M` rows/table (256 GiB Macs: 56 GiB headroom; 512 GiB: 312 GiB).
 pub const max_cache_min_headroom: u64 = 48 << 30;
 
-/// Optional A/B environment overrides (`SUSHI_ENGRAM_RESIDENT_SCALES=0|1`, `SUSHI_ENGRAM_CACHE_ROWS=<n>[K|M]`,
-/// `SUSHI_ENGRAM_NOCACHE=0|1`).
+/// Optional A/B environment overrides (`SUSHI_ENGRAM_RESIDENT_SCALES=0|1`, `SUSHI_ENGRAM_CACHE_ROWS=<n>[K|M]`).
 pub const EnvOverrides = struct {
     resident_scales: ?bool = null,
     cache_rows: ?u64 = null,
-    nocache: ?bool = null,
 };
 
 /// Planned host memory for a model's Engram tables (RowCaches + optional RAM-resident e8m0 scale tables).
@@ -167,12 +165,8 @@ pub fn envOverrides() EnvOverrides {
     if (std.c.getenv("SUSHI_ENGRAM_CACHE_ROWS")) |p| {
         out.cache_rows = parseEnvRows(std.mem.sliceTo(p, 0));
     }
-    if (std.c.getenv("SUSHI_ENGRAM_NOCACHE")) |p| {
-        out.nocache = parseEnvBool(std.mem.sliceTo(p, 0));
-    }
     if (comptime builtin.is_test) {
         if (cache_rows_override) |v| out.cache_rows = v;
-        if (nocache_override) |v| out.nocache = v;
     }
     return out;
 }
@@ -1614,11 +1608,8 @@ pub const PAR_THREADS_MAX = 64;
 /// exact-count `wake_budget` + `signal` costs zero extra wakeups on narrow decode batches.
 pub const DEFAULT_PAR_THREADS = 64;
 var cached_par_threads: std.atomic.Value(u8) = .init(0);
-var cached_nocache: std.atomic.Value(u8) = .init(0);
 /// Tests only: override `maxParThreads()` without mutating process environment.
 pub var par_threads_override: ?usize = null;
-/// Tests only: override `noCacheEnabled()` without mutating process environment.
-pub var nocache_override: ?bool = null;
 /// Tests only: override `envOverrides().cache_rows` without mutating process environment.
 pub var cache_rows_override: ?u64 = null;
 /// Smart `F_RDADVISE` cutoffs:
@@ -1674,32 +1665,6 @@ pub fn maxParThreads() usize {
         DEFAULT_PAR_THREADS;
     cached_par_threads.store(@intCast(val), .monotonic);
     return val;
-}
-
-/// A/B control for bypassing the OS page cache (`F_NOCACHE=1`) on Engram random weight `pread`s.
-/// Default `true` (`1`) to prevent Engram random reads + `F_RDADVISE` from thrashing OS page cache
-/// and kernel CPU (`sys_ms` / `page_wait_ms`); set `SUSHI_ENGRAM_NOCACHE=0` to opt out for A/B testing.
-pub fn noCacheEnabled() bool {
-    if (comptime builtin.is_test) {
-        if (nocache_override) |v| return v;
-    }
-    const cached = cached_nocache.load(.monotonic);
-    if (cached != 0) return cached == 2;
-    const val: bool = if (std.c.getenv("SUSHI_ENGRAM_NOCACHE")) |p|
-        parseEnvBool(std.mem.sliceTo(p, 0)) orelse true
-    else
-        true;
-    cached_nocache.store(if (val) 2 else 1, .monotonic);
-    return val;
-}
-
-/// True only when `SUSHI_ENGRAM_NOCACHE=1` is explicitly forced (used by Qwen4 PLE / `Bf16NgramStore`
-/// which already auto-enable `F_NOCACHE=1` via their RAM residency cap while keeping page-cache warm on 256+ GB hosts).
-pub fn noCacheForced() bool {
-    if (comptime builtin.is_test) {
-        if (nocache_override) |v| return v;
-    }
-    return envOverrides().nocache == true;
 }
 
 /// Threads a read of `n` rows takes, caller included: targets `<= PAR_OPS_PER_THREAD` (6) `pread` ops/thread

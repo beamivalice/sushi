@@ -2462,13 +2462,12 @@ pub fn initEngram(lc: *LoadCtx, w: *model_weights.Weights, dir_path: []const u8)
         engrams[i] = .{ .layer = l, .wkv = wkv, .qk = prod, .table = table };
         opened = i + 1;
     }
-    log.info("[engram] {d} table(s): row_cache={d} rows/table ({d:.0} MB, scan-resist=2hit), e8m0 scales={s} ({d:.2} GB, nocache={d}, threads={d})\n", .{
+    log.info("[engram] {d} table(s): row_cache={d} rows/table ({d:.0} MB, scan-resist=2hit), e8m0 scales={s} ({d:.2} GB, F_NOCACHE=1, threads={d})\n", .{
         e.n,
         plan.cache_rows_per_table,
         @as(f64, @floatFromInt(row_cache_bytes)) / 1e6,
         if (tables_with_resident_scales == e.n and e.n > 0) "RAM-resident" else if (tables_with_resident_scales > 0) "partial-RAM" else "disk",
         @as(f64, @floatFromInt(scales_resident_bytes)) / 1e9,
-        @as(u8, @intFromBool(engram_core.noCacheEnabled())),
         engram_core.maxParThreads(),
     });
     // Flush staged evals while `temps` still hold `qw`/`kw` alive so MLX allocates `e.qk` fresh rather than donating.

@@ -156,22 +156,14 @@ hidden 2560, expert intermediate 640. Served STQ packs and the BF16 checkpoint d
 
 - `mx.quantize` packs DENSELY (element i at bit offset `i*bits`, straddling words at 3/5/6 bits; `dequantRow` tested
   at every width) or raw bf16 (bits-16 arm).
-- A random read into a cold 32 GB mmap is a serial SSD fault, so `gather` rides a `PrefetchPool`
-  and `startWarm` preads the table at load (`SUSHI_NGRAM_WARM=0`).
-- A wide prefill gather walks a resident table serially below `PREFILL_PREFETCH_MIN_KV` (256k) and pools past it;
-  `QWEN4_PLE_PREFETCH_PREFILL=0|1` forces either arm, and the one-shot `PLE prefill gather:` line names the reason.
-- Which arm a wide gather takes is MEASURED on the table, not predicted from RAM: `calibrateArm` reads 128 random rows
-  both ways, on DISJOINT sets so neither arm warms the other's pages, before the warm thread faults the table in, and
-  takes the pool only when it wins by 20%; SSD and page-cache state determine the choice on each load.
-- A pool chosen on a cold table yields to the serial walk only while the table is RESIDENT: once the warm has read every
-  byte, each wide gather below the kv gate samples the OS page cache with `mincore` over the first page of each region of
-  256 of its own rows (`residentFraction`) and walks serially at or above `RESIDENT_MIN` (99%), else keeps the pool. A
-  table the OS evicts again (a 64 GB Mac: ~30 GB of table beside ~48 GB of weights) therefore keeps the pool. The
-  `PLE prefill gather:` line names the sampled residency when it decided and is printed again whenever the arm changes.
-- `SUSHI_NGRAM_WARM` preads the whole table, and the residency cap (`ngramCacheLimit` = half of RAM) declines any
-  table that cannot be held, bf16 or 4-bit (a 32 GB Mac reads the 4-bit table by row). Calibration and residency measurements: [perf-baselines](qwen4-perf.md#ngram-arm).
-- A table under the cap is a page-cache claim from `startWarm` to `close` (`page_cache_claim`), billed as GPU memory
-  by the hot cache's unnamed budget ([engine-prefix-cache](engine-prefix-cache.md#budget)): wired KV evicts it.
+- Opened tables (`NgramTable.open`, `NgramTable.openBf16`, `Bf16NgramStore.open`) unconditionally set `F_NOCACHE=1`
+  and `F_RDAHEAD=0` on their descriptors and serve gathers through `PrefetchPool` backed by a scan-resistant
+  8-way `NgramRowCache` (headroom-tiered: 0 rows under 32 GiB, 256K / 512K / 1M rows at 32 / 64 / 128+ GiB,
+  overridable via `SUSHI_ENGRAM_CACHE_ROWS` and billed in `residentExtra`).
+- Because direct `F_NOCACHE=1` I/O bypasses the OS page cache, `startWarm` skips background page-cache warming and
+  claims zero OS page-cache bytes (`page_cache_claim = 0`), avoiding page-cache thrashing and kernel CPU overhead.
+- `QWEN4_PLE_PREFETCH_PREFILL=0|1` remains available to force the serial mmap walk or pooled path; the one-shot
+  `PLE prefill gather:` line names the active arm.
 - The n-gram hash's eos is the TEXT config's (`ngram_eos`).
 - `SUSHI_NGRAM_BF16_DIR=<hf checkpoint>` serves any pack with the ORIGINAL bf16 n-gram table, so `kld compare`
   isolates the PLE table's cost.
