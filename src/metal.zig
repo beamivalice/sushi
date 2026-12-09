@@ -6,6 +6,7 @@
 //! failed command buffer is reported at its `wait`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const id = ?*anyopaque;
 const SEL = ?*anyopaque;
@@ -1156,6 +1157,7 @@ pub const Device = struct {
             (send(id, raw, "newCommandQueueWithMaxCommandBufferCount:", .{@as(usize, 256)}) orelse return error.MetalUnavailable)
         else
             null;
+        errdefer if (queue != null) send(void, queue, "release", .{});
         const has_unretained = if (queue != null)
             verifyObjcMethod(queue, sel("commandBufferWithUnretainedReferences"), "@@:", false)
         else
@@ -2116,6 +2118,22 @@ pub const Committed = struct {
         if (send(usize, c.cmd, "status", .{}) == completed) return;
         noteError(send(id, c.cmd, "error", .{}), "the command buffer failed");
         return error.MetalCommand;
+    }
+
+    /// TEST-ONLY: marks a profiled Metal 4 `Committed`'s `FeedbackBox` as ready with an error and zero GPU timestamps
+    /// (matching a GPU fault reported by `MTL4CommitFeedback`).
+    pub fn setTestFeedbackError(c: Committed, msg: []const u8) void {
+        if (comptime !builtin.is_test) @compileError("test-only");
+        const slot = c.m4 orelse return;
+        const box = slot.fb orelse return;
+        if (!box.waitReady(5000 * std.time.ns_per_ms)) return;
+        box.start_s = 0;
+        box.end_s = 0;
+        box.had_error = true;
+        const n = @min(msg.len, box.err_buf.len);
+        @memcpy(box.err_buf[0..n], msg[0..n]);
+        box.err_len = n;
+        box.signalReady();
     }
 };
 

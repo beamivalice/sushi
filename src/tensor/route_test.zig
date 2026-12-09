@@ -8833,3 +8833,217 @@ test "arena: WideFull diagnostic distinguishes narrow vs wide executions" {
     const bare = try route.formatWideFull(&buf, "test_op", null);
     try t_std.expectEqualStrings("[engine] test_op: WideFull", bare);
 }
+
+test "quantized NAX: warming rows=64 split-K pre-warms sibling bm32 so sealed mid-width M=28 compiles zero late pipelines" {
+    try mlx.requireGpu();
+    const mm = @import("matmul.zig");
+    const g = try mm.gpu();
+    if (!g.nax) return error.SkipZigTest;
+
+    // K=4096, N=4096 has vectorLimit=25 on M5 Max (Class.c): standard warmup widths {1, 2, 16, 17, 64}
+    // route M<=17 to qmv/qmvWide and M=64 to qmmSplitKNax(bm=64), never calling M in 25..32.
+    // Warming M=64 before seal must also warm bm=32 so a sealed M=28 prompt triggers zero late pipelines.
+    const k: usize = 4096;
+    const n: usize = 4096;
+    const w_raw = try core.fresh(.bfloat16, &.{ @intCast(n), @intCast(k) });
+    defer core.release(w_raw);
+    const q4 = try stock.quantize(w_raw, 64, 4);
+    defer for (q4) |t| core.release(t);
+
+    const x64 = try core.fresh(.bfloat16, &.{ 64, @intCast(k) });
+    defer core.release(x64);
+    const x28 = try core.fresh(.bfloat16, &.{ 28, @intCast(k) });
+    defer core.release(x28);
+
+    // Forget both bm32 and bm64 split-K NAX pipelines so this test starts cold regardless of prior tests.
+    stock.forget("affine_qmm_t_splitk_nax_bfloat16_t_gs_64_b_4_bm32_bn64_bk64_wm2_wn2_alN_true");
+    stock.forget("affine_qmm_t_splitk_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_true");
+
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+
+    core.sealed = false;
+    const y64 = try quantized.quantizedMatmul(x64, q4[0], q4[1], q4[2], .affine, 64, 4);
+    core.release(y64);
+
+    core.sealed = true;
+    const late_before = core.pipelines_late;
+    const y28 = try quantized.quantizedMatmul(x28, q4[0], q4[1], q4[2], .affine, 64, 4);
+    core.release(y28);
+    try core.sync();
+    try t_std.expectEqual(late_before, core.pipelines_late);
+}
+
+test "dense matmul gemvWide: warming M=2 pre-warms sibling nv3 (and non-NAX kl16/kl32) so sealed M=3 compiles zero late pipelines" {
+    try mlx.requireGpu();
+    const mm = @import("matmul.zig");
+    const g = try mm.gpu();
+    if (g.gen < 15) return error.SkipZigTest;
+
+    const k: usize = 256;
+    const n: usize = 128;
+    const w = try core.fresh(.bfloat16, &.{ @intCast(n), @intCast(k) });
+    defer core.release(w);
+    const wt = try ops.transpose(w, &.{ 1, 0 });
+    defer core.release(wt);
+
+    const x2 = try core.fresh(.bfloat16, &.{ 2, @intCast(k) });
+    defer core.release(x2);
+    const x3 = try core.fresh(.bfloat16, &.{ 3, @intCast(k) });
+    defer core.release(x3);
+
+    stock.forget("gemv_wide_fc_bfloat16_kl32_nv2_nc0_axpby0");
+    stock.forget("gemv_wide_fc_bfloat16_kl32_nv3_nc0_axpby0");
+    stock.forget("gemv_wide_fc_bfloat16_kl32_nv4_nc0_axpby0");
+    stock.forget("gemv_wide_fc_bfloat16_kl32_nv5_nc0_axpby0");
+    stock.forget("gemv_wide_fc_bfloat16_kl16_nv3_nc0_axpby0");
+
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+
+    core.sealed = false;
+    const y2 = try mm.matmul(x2, wt);
+    core.release(y2);
+
+    core.sealed = true;
+    const late_before = core.pipelines_late;
+    const y3 = try mm.matmul(x3, wt);
+    core.release(y3);
+    if (!g.nax) {
+        for ([_]c_int{ 4, 5, 6 }) |m| {
+            const xm = try core.fresh(.bfloat16, &.{ m, @intCast(k) });
+            defer core.release(xm);
+            const ym = try mm.matmul(xm, wt);
+            core.release(ym);
+        }
+    }
+    try core.sync();
+    try t_std.expectEqual(late_before, core.pipelines_late);
+}
+
+test "quantized qmvWide: warming M=2 pre-warms sibling nv3..nv5 so sealed M=3 and M=6 compile zero late pipelines" {
+    try mlx.requireGpu();
+    const mm = @import("matmul.zig");
+    const g = try mm.gpu();
+    if (g.gen < 15) return error.SkipZigTest;
+
+    // K=256 (<512), N=512 keeps M=2..6 below vectorLimit on every M3/M4/M5 Max and Ultra GPU so all hit qmvWide.
+    const k: usize = 256;
+    const n: usize = 512;
+    const w_raw = try core.fresh(.bfloat16, &.{ @intCast(n), @intCast(k) });
+    defer core.release(w_raw);
+    const q4 = try stock.quantize(w_raw, 64, 4);
+    defer for (q4) |t| core.release(t);
+
+    const x2 = try core.fresh(.bfloat16, &.{ 2, @intCast(k) });
+    defer core.release(x2);
+
+    stock.forget("affine_qmv_wide_bfloat16_t_gs_64_b_4_nv_2_kl_8_batch_0");
+    stock.forget("affine_qmv_wide_bfloat16_t_gs_64_b_4_nv_3_kl_8_batch_0");
+    stock.forget("affine_qmv_wide_bfloat16_t_gs_64_b_4_nv_4_kl_8_batch_0");
+    stock.forget("affine_qmv_wide_bfloat16_t_gs_64_b_4_nv_5_kl_8_batch_0");
+
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+
+    core.sealed = false;
+    const y2 = try quantized.quantizedMatmul(x2, q4[0], q4[1], q4[2], .affine, 64, 4);
+    core.release(y2);
+
+    core.sealed = true;
+    const late_before = core.pipelines_late;
+    for ([_]c_int{ 3, 4, 5, 6 }) |m| {
+        const xm = try core.fresh(.bfloat16, &.{ m, @intCast(k) });
+        defer core.release(xm);
+        const ym = try quantized.quantizedMatmul(xm, q4[0], q4[1], q4[2], .affine, 64, 4);
+        core.release(ym);
+    }
+    try core.sync();
+    try t_std.expectEqual(late_before, core.pipelines_late);
+}
+
+test "quantized gatherQmmRhs NAX: warming bm64 pre-warms sibling bm32 so sealed mid-density MoE compiles zero late pipelines" {
+    try mlx.requireGpu();
+    const mm = @import("matmul.zig");
+    const g = try mm.gpu();
+    if (!g.nax) return error.SkipZigTest;
+
+    // E=2 experts: rows=128 -> rows/E=64 (bm=64), rows=32 -> rows/E=16 in [4, 64) (bm=32).
+    const e: usize = 2;
+    const k: usize = 128;
+    const n: usize = 64;
+    const w_raw = try core.fresh(.bfloat16, &.{ @intCast(e), @intCast(n), @intCast(k) });
+    defer core.release(w_raw);
+    const q4 = try stock.quantize(w_raw, 64, 4);
+    defer for (q4) |t| core.release(t);
+
+    const x128 = try core.fresh(.bfloat16, &.{ 128, 1, @intCast(k) });
+    defer core.release(x128);
+    const x32 = try core.fresh(.bfloat16, &.{ 32, 1, @intCast(k) });
+    defer core.release(x32);
+
+    var idx128_host: [128]u32 = undefined;
+    for (&idx128_host, 0..) |*v, i| v.* = if (i < 64) 0 else 1;
+    const idx128 = try core.fromHost(std.mem.sliceAsBytes(&idx128_host), .uint32, &.{128});
+    defer core.release(idx128);
+
+    var idx32_host: [32]u32 = undefined;
+    for (&idx32_host, 0..) |*v, i| v.* = if (i < 16) 0 else 1;
+    const idx32 = try core.fromHost(std.mem.sliceAsBytes(&idx32_host), .uint32, &.{32});
+    defer core.release(idx32);
+
+    stock.forget("affine_gather_qmm_rhs_nax_nt_bfloat16_t_gs_64_b_4_bm_32_bn_64_bk_64_wm_2_wn_2_align_N_t_align_K_t");
+    stock.forget("affine_gather_qmm_rhs_nax_nt_bfloat16_t_gs_64_b_4_bm_64_bn_64_bk_64_wm_2_wn_2_align_N_t_align_K_t");
+
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+
+    core.sealed = false;
+    const y128 = try quantized.gatherQmm(x128, q4[0], q4[1], q4[2], null, idx128, .affine, 64, 4, true);
+    core.release(y128);
+
+    core.sealed = true;
+    const late_before = core.pipelines_late;
+    const y32 = try quantized.gatherQmm(x32, q4[0], q4[1], q4[2], null, idx32, .affine, 64, 4, true);
+    core.release(y32);
+    try core.sync();
+    try t_std.expectEqual(late_before, core.pipelines_late);
+}
+
+test "quantized NAX: warming rows=64 non-split-K qmm pre-warms sibling bm32 so sealed mid-width M=28 compiles zero late pipelines" {
+    try mlx.requireGpu();
+    const mm = @import("matmul.zig");
+    const g = try mm.gpu();
+    if (!g.nax) return error.SkipZigTest;
+
+    // K=64, N=4096 has vectorLimit=25 on M5 Max (12 on M5 Ultra) and k/k_align=1 so splitOfNax returns 1:
+    // both M=64 (bm=64) and M=28 (bm=32) route directly to non-split-K NAX qmm.
+    const k: usize = 64;
+    const n: usize = 4096;
+    const w_raw = try core.fresh(.bfloat16, &.{ @intCast(n), @intCast(k) });
+    defer core.release(w_raw);
+    const q4 = try stock.quantize(w_raw, 64, 4);
+    defer for (q4) |t| core.release(t);
+
+    const x64 = try core.fresh(.bfloat16, &.{ 64, @intCast(k) });
+    defer core.release(x64);
+    const x28 = try core.fresh(.bfloat16, &.{ 28, @intCast(k) });
+    defer core.release(x28);
+
+    stock.forget("affine_qmm_t_nax_bfloat16_t_gs_64_b_4_bm32_bn64_bk64_wm2_wn2_alN_true_batch_0");
+    stock.forget("affine_qmm_t_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_true_batch_0");
+
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+
+    core.sealed = false;
+    const y64 = try quantized.quantizedMatmul(x64, q4[0], q4[1], q4[2], .affine, 64, 4);
+    core.release(y64);
+
+    core.sealed = true;
+    const late_before = core.pipelines_late;
+    const y28 = try quantized.quantizedMatmul(x28, q4[0], q4[1], q4[2], .affine, 64, 4);
+    core.release(y28);
+    try core.sync();
+    try t_std.expectEqual(late_before, core.pipelines_late);
+}

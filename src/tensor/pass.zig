@@ -1328,15 +1328,19 @@ pub const Scheduler = struct {
     pub fn readGpuSpans(self: *Scheduler, stats: *Stats, profiler: *KernelProfiler, backlog: usize) void {
         var n: usize = 0;
         for (self.untimed.items) |done| {
+            if (done.cmd.hadFeedbackError()) {
+                self.gpu_last_end = 0;
+                done.cmd.release();
+                n += 1;
+                continue;
+            }
             const span = done.cmd.gpuSpan();
             if ((span[0] <= 0 or span[1] < span[0]) and self.untimed.items.len - n <= backlog) break;
-            if (!done.cmd.hadFeedbackError()) {
-                // An op's time starts where the buffer before it ended: a buffer begun early waits there for its fence.
-                const from = @max(span[0], self.gpu_last_end);
-                self.noteGpuSpan(stats, span, done.phase);
-                if (done.kernels.n > 0 and span[0] > 0 and span[1] >= span[0])
-                    profiler.noteKernels(done.kernels, if (span[1] > from) @intFromFloat((span[1] - from) * 1e9) else 0);
-            }
+            // An op's time starts where the buffer before it ended: a buffer begun early waits there for its fence.
+            const from = @max(span[0], self.gpu_last_end);
+            self.noteGpuSpan(stats, span, done.phase);
+            if (done.kernels.n > 0 and span[0] > 0 and span[1] >= span[0])
+                profiler.noteKernels(done.kernels, if (span[1] > from) @intFromFloat((span[1] - from) * 1e9) else 0);
             done.cmd.release();
             n += 1;
         }
@@ -2341,4 +2345,62 @@ test "pass Scheduler pools Metal 3 fences safely across overlapping passes and e
     try sched.syncState(env);
     try t.expectEqual(@as(usize, 0), sched.retiring_len);
     try t.expectEqual(pooled_after_drain, sched.free_fences_n);
+}
+
+test "pass Scheduler readGpuSpans immediately releases errored zero-span Metal 4 feedback without wedging untimed" {
+    const t = std.testing;
+    const dev = metal.device() catch return error.SkipZigTest;
+    if (!dev.metal4Active()) return error.SkipZigTest;
+
+    var sched: Scheduler = .{};
+    var stats: Stats = .{};
+    var profiler: KernelProfiler = .{};
+    defer {
+        for (sched.untimed.items) |u| u.cmd.release();
+        sched.untimed.deinit(gpa);
+    }
+
+    // Commit two profiled Metal 4 passes: mark the first as having a feedback error with zero timestamps,
+    // and leave the second healthy with real GPU timestamps.
+    var rec: metal.Recorder = .{};
+    defer {
+        rec.cmds.deinit(std.heap.c_allocator);
+        rec.binds.deinit(std.heap.c_allocator);
+        rec.byte_recs.deinit(std.heap.c_allocator);
+        rec.arena.deinit(std.heap.c_allocator);
+        rec.order.deinit(std.heap.c_allocator);
+        rec.counts.deinit(std.heap.c_allocator);
+    }
+    var p1 = dev.beginConcurrent(&rec);
+    p1.ensureEncoder();
+    const c1 = p1.commitWithTiming(true);
+    {
+        errdefer c1.release();
+        c1.waitDone();
+        c1.setTestFeedbackError("simulated MTL4 commit error");
+        try sched.untimed.append(gpa, .{ .cmd = c1, .phase = 0, .kernels = .{} });
+    }
+
+    var p2 = dev.beginConcurrent(&rec);
+    p2.ensureEncoder();
+    const c2 = p2.commitWithTiming(true);
+    {
+        errdefer c2.release();
+        c2.waitDone();
+        // Synchronize c2's FeedbackBox so its timestamps are populated.
+        try t.expect(!c2.failed());
+        try sched.untimed.append(gpa, .{ .cmd = c2, .phase = 0, .kernels = .{} });
+    }
+
+    // Seed a prior gpu_last_end before c2 to confirm the errored pass resets gpu_last_end
+    // instead of attributing the faulted pass's duration as a GPU idle gap before c2.
+    const c2_span = c2.gpuSpan();
+    if (c2_span[0] > 0.01) sched.gpu_last_end = c2_span[0] - 0.01;
+
+    // Even with a large backlog (64), the errored zero-span pass must be released immediately instead of
+    // wedging at index 0 and blocking the healthy pass behind it.
+    sched.readGpuSpans(&stats, &profiler, 64);
+    try t.expectEqual(@as(usize, 0), sched.untimed.items.len);
+    try t.expectEqual(@as(u64, 0), stats.gpu_untimed);
+    try t.expectEqual(@as(u64, 0), stats.gpu_gap_ns);
 }
