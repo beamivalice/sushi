@@ -76,4 +76,5 @@ test {
     _ = @import("tensor/plan/dispatch.zig");
     _ = @import("tensor/plan/cliffs.zig");
     _ = @import("tensor/plan/probe_driver.zig");
+    _ = @import("tensor/plan/envelope_hash.zig");
 }

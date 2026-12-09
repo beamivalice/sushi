@@ -1,165 +1,66 @@
-//! Step-5 samples on the D97 narrow arena, backed by shared `plan.sample_arena`.
+//! Step-5 samples on the D97 narrow arena, backed by `sample_binding`.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const exl3 = @import("sushi_exl3");
 const plan = @import("../tensor/plan/plan_api.zig");
 const sample_arena = plan.sample_arena;
-const sampler = @import("../sampler.zig");
+const sample_binding = @import("../tensor/plan/sample_binding.zig");
 const step5_model = @import("step5_model.zig");
 const fwd = @import("step5_forward.zig");
-const Plans = @import("step5_plan.zig").Plans;
-const Model = step5_model.Model;
-const Mix = sampler.Mix;
-const Arr = mlx.mlx_array;
 
-pub const token_slots = sample_arena.token_slots;
-pub const max_verdict_rows: usize = 16;
-pub const State = sample_arena.State;
-pub const Masks = sample_arena.Masks;
-pub const Probe = sample_arena.Probe;
-pub const Inputs = sample_arena.Inputs(max_verdict_rows);
+const Spec = struct {
+    pub const Model = step5_model.Model;
+    pub const Plans = @import("step5_plan.zig").Plans;
+    pub const Rounds = @import("step5_drafter.zig").rounds;
+    pub const max_verdict_rows: usize = 16;
+    pub const probe_mix_err = error.Step5SampleProbeMix;
+    pub const joined_samples = true;
+    pub const token_cfg: sample_arena.TokenConfig = .{
+        .probe_grammar_off = true,
+        .flat_logits = false,
+        .log_tag = "[step5-plan]",
+    };
 
-const token_cfg: sample_arena.TokenConfig = .{
-    .probe_grammar_off = true,
-    .flat_logits = false,
-    .log_tag = "[step5-plan]",
+    pub fn vocabOf(m: *const Model) u32 {
+        return m.config.vocab_size;
+    }
+
+    pub fn rowsMax(m: *const Model, p: *const Plans) u8 {
+        return sample_arena.sampleRowsMax(
+            p.drafter != null,
+            @min(@as(usize, @intCast(fwd.verify_rows_max)), Spec.max_verdict_rows),
+            p.joined,
+            m.logits_rows,
+            Binding.max_group_verdict_rows,
+        );
+    }
+
+    pub fn groupedVerdictSpec(m: *const Model, p: *const Plans) ?sample_binding.GroupedVerdictSpec {
+        const d = p.drafter orelse return null;
+        if (p.joined < 4 or d.num_layers == 0) return null;
+        return .{ .draft = d.num_layers, .verify_cap = @intCast(fwd.verify_rows_max), .logits_rows = m.logits_rows };
+    }
 };
 
-pub fn begin(m: *Model, mix: Mix) !bool {
-    const p = m.plans orelse return false;
-    return sample_arena.begin(&p.sample, &p.host, m.s, mix);
-}
+const Binding = sample_binding.Bind(Spec);
 
-pub fn end(m: *Model) !void {
-    try sample_arena.end(&m.plans.?.sample);
-}
-
-pub fn fail(m: *Model) void {
-    sample_arena.fail(&m.plans.?.sample);
-}
-
-pub fn token(m: *Model, lazy: Arr) !Arr {
-    return sample_arena.token(&m.plans.?.sample, m.s, lazy);
-}
-
-pub fn forced(m: *Model, id: u32) !?Arr {
-    const p = m.plans orelse return null;
-    return sample_arena.forced(&p.sample, m.s, id);
-}
-
-pub fn mixes(gpa: std.mem.Allocator, st: *const State) ![]Mix {
-    var solo = st.*;
-    solo.rows_max = @min(st.rows_max, @as(u8, @intCast(max_verdict_rows)));
-    return sample_arena.mixes(gpa, &solo);
-}
-
-pub fn makeInputs(m: *Model, st: *const State, gpa: std.mem.Allocator, probe: Probe) !Inputs {
-    return sample_arena.makeInputs(
-        max_verdict_rows,
-        token_cfg.flat_logits,
-        m.logits_fixed[0].?,
-        m.config.vocab_size,
-        m.s,
-        st,
-        gpa,
-        probe,
-    );
-}
-
-pub const Drawn = sample_arena.DrawnWith(@import("step5_drafter.zig").rounds.Verdict);
-
-pub fn draw(m: *Model, st: *State, in: *const Inputs, mix: Mix) !Drawn {
-    return sample_arena.drawWith(
-        max_verdict_rows,
-        @import("step5_drafter.zig").rounds,
-        error.Step5SampleProbeMix,
-        m.s,
-        st,
-        in,
-        mix,
-    );
-}
-
-const max_group_verdict_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
-
-/// Maximum verdict rows sized into the narrow sample arena (`verify_rows_max` solo, `p.joined` grouped up to 32).
-pub fn sampleRowsMax(m: *const Model, p: *const Plans) u8 {
-    return sample_arena.sampleRowsMax(
-        p.drafter != null,
-        @min(@as(usize, @intCast(fwd.verify_rows_max)), max_verdict_rows),
-        p.joined,
-        m.logits_rows,
-        max_group_verdict_rows,
-    );
-}
-
-fn recordGroupedVerdicts(m: *Model, p: *Plans, masks: Masks) !void {
-    const d = p.drafter orelse return;
-    if (p.joined < 4 or d.num_layers == 0) return;
-    const caps = sample_arena.groupedVerdictCaps(d.num_layers, @intCast(fwd.verify_rows_max), p.joined, m.logits_rows, max_group_verdict_rows);
-    try sample_arena.recordGroupedVerdicts(
-        max_group_verdict_rows,
-        token_cfg,
-        @import("step5_drafter.zig").rounds,
-        m.logits_fixed[0].?,
-        m.config.vocab_size,
-        m.s,
-        p.gpa,
-        &p.narrow,
-        p.alignment,
-        p.guard,
-        caps.cap,
-        caps.v_max,
-        masks,
-    );
-}
-
-fn recordJoinedSamples(m: *Model, p: *Plans, masks: Masks) !void {
-    try sample_arena.recordJoinedSamples(
-        token_cfg.log_tag,
-        m.logits_fixed[0].?,
-        m.config.vocab_size,
-        m.s,
-        p.gpa,
-        &p.narrow,
-        p.alignment,
-        p.guard,
-        p.joined,
-        m.logits_rows,
-        p.sample.rows_max,
-        max_verdict_rows,
-        masks,
-    );
-}
-
-pub fn initCached(m: *Model, p: *Plans, masks: Masks) !void {
-    if (m.logits_fixed[0] == null) try m.makeLogitsBlocks();
-    const rows_max = sampleRowsMax(m, p);
-    try sample_arena.initState(token_cfg, &p.sample, m.config.vocab_size, m.s, masks, rows_max);
-}
-
-pub fn record(m: *Model, p: *Plans, masks: Masks) !void {
-    if (m.logits_fixed[0] == null) try m.makeLogitsBlocks();
-    const rows_max = sampleRowsMax(m, p);
-    try sample_arena.recordEnvelopes(
-        max_verdict_rows,
-        token_cfg,
-        &p.sample,
-        &p.narrow,
-        p.alignment,
-        p.guard,
-        m.logits_fixed[0].?,
-        m.config.vocab_size,
-        m.s,
-        p.gpa,
-        masks,
-        rows_max,
-        m,
-        draw,
-    );
-    try recordGroupedVerdicts(m, p, masks);
-    try recordJoinedSamples(m, p, masks);
-}
+pub const token_slots = Binding.token_slots;
+pub const max_verdict_rows = Binding.max_verdict_rows;
+pub const State = Binding.State;
+pub const Masks = Binding.Masks;
+pub const Probe = Binding.Probe;
+pub const Inputs = Binding.Inputs;
+pub const Drawn = Binding.Drawn;
+pub const begin = Binding.begin;
+pub const end = Binding.end;
+pub const fail = Binding.fail;
+pub const token = Binding.token;
+pub const forced = Binding.forced;
+pub const mixes = Binding.mixes;
+pub const makeInputs = Binding.makeInputs;
+pub const draw = Binding.draw;
+pub const sampleRowsMax = Binding.sampleRowsMax;
+pub const initCached = Binding.initCached;
+pub const record = Binding.record;
 
 test "step5 sample plan: sampleRowsMax covers solo verify_rows_max and grouped joined rows" {
     const testing = std.testing;
@@ -171,7 +72,7 @@ test "step5 sample plan: sampleRowsMax covers solo verify_rows_max and grouped j
         .s = s,
         .logits_rows = 16,
     };
-    var p = Plans{
+    var p = Spec.Plans{
         .gpa = testing.allocator,
         .reach = 64,
         .joined = 16,

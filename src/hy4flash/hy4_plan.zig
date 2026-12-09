@@ -8,6 +8,7 @@ const mlx = @import("../mlx.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
+const envelope_hash = @import("../tensor/plan/envelope_hash.zig");
 const log = @import("../log.zig");
 const hy4_model = @import("hy4_model.zig");
 const hy4_joined = @import("hy4_joined.zig");
@@ -1255,63 +1256,10 @@ fn dflyTargetsHash(df: *const hy4_config.Dfly) [16]u8 {
 }
 
 pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
-    var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, in.manifest_key, in.reach, in.joined, joined_rows_max);
-    cooler_pipelines.addEnvelopeKv(&d, "kv ", in.kv);
-    d.addInt("drafts", @intFromBool(in.drafts));
-    d.addInt("dfly draft", in.dfly_draft);
-    d.addInt("dfly layers", in.dfly_layers);
-    d.add("dfly targets", &in.dfly_targets_hash);
-    d.addInt("keep hidden", @intFromBool(in.keep_hidden));
-    d.addInt("serves requests", @intFromBool(in.serves_requests));
-    d.addInt("has encode", @intFromBool(in.has_encode));
-    d.addInt("max patches", in.max_patches);
-    d.addInt("vision attn rows", in.vision_attn_rows);
-    d.addInt("vision layers", in.vision.layers);
-    d.addInt("vision hidden", in.vision.hidden);
-    d.addInt("vision heads", in.vision.heads);
-    d.addInt("vision inter", in.vision.inter);
-    d.addInt("vision patch", in.vision.patch);
-    d.addInt("vision merge", in.vision.merge);
-    d.addInt("vision out", in.vision.out_hidden);
-    d.addInt("vision qbits", if (in.vision.quant) |q| q.bits else 0);
-    d.addInt("vision qgroup", if (in.vision.quant) |q| q.group else 0);
-    d.addInt("has suppress", @intFromBool(in.has_suppress));
-    d.addInt("alignment", in.alignment);
-    d.addInt("guard", in.guard);
-    cooler_pipelines.addEnvelopeStreaming(&d, .{
-        .streamed = in.streamed,
-        .resident = in.resident,
-        .slots_per_layer = in.slots_per_layer,
-        .drop_n = in.drop_n,
-        .cache_bias_on = in.cache_bias_on,
-        .pick_tolerance_on = in.pick_tolerance_on,
-        .borrow_from = in.borrow_from,
-    });
-    d.addInt("has engram", @intFromBool(in.has_engram));
-    d.add("engram geom", &in.engram_hash);
-    d.addInt("embed gpu", @intFromBool(in.embed_gpu));
-    d.addInt("embed gather", @intFromBool(in.embed_gather));
-    d.addInt("lm head stq", @intFromBool(in.lm_head_stq));
-    d.addInt("trunk stq", @intFromBool(in.trunk_stq));
-    d.addInt("trunk dec", in.trunk_dec_code);
-    d.addInt("expert stq", @intFromBool(in.expert_stq));
-    d.addInt("expert dec", in.expert_dec_code);
-    d.addInt("dense layers", in.dense_layers);
-    d.addInt("dense inter", in.dense_inter);
-    d.addInt("nope dim", in.nope_dim);
-    d.addInt("v dim", in.v_dim);
-    d.addInt("indexer hd", in.indexer_head_dim);
-    d.add("layer kinds", &in.kinds_hash);
-    d.addInt("image id", in.image_id);
-    d.addInt("hc tg", in.hc_tg);
-    d.addInt("wide on", @intFromBool(in.wide_on));
-    d.addInt("pick tg", in.pick_tg);
-    d.addInt("fwd flags", in.fwd_flags);
-    d.addInt("widen block bytes", in.widen_block_bytes);
-    d.addInt("products", in.products);
-    d.addInt("prefetch lead", in.prefetch_lead_rows);
-    d.add("trunk rates", &in.trunk_rates_hash);
-    d.add("expert rates", &in.expert_rates_hash);
+    var norm = in;
+    norm.joined = if (in.joined > 1) @min(in.joined, joined_rows_max) else 0;
+    var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, norm.manifest_key, norm.reach, norm.joined, joined_rows_max);
+    envelope_hash.hashStruct(&d, norm);
     return d.final();
 }
 

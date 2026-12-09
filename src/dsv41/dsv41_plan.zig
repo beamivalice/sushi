@@ -9,6 +9,7 @@ const core = @import("../tensor/core.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
+const envelope_hash = @import("../tensor/plan/envelope_hash.zig");
 const log = @import("../log.zig");
 const model = @import("../model.zig");
 const tp = @import("../tp.zig");
@@ -2142,110 +2143,55 @@ fn modelFlagsMask(m: *const Model) u32 {
 /// Revision of the TP wide-prefill layout (microbatch, SP indexer, engram shard, defer expand): bumping it retires every cached TP envelope.
 const tp_prefill_rev: u32 = 8;
 
-fn addTpPrefillPath(d: anytype, in: EnvelopeKeyInput) void {
-    d.addInt("tp prefill rev", tp_prefill_rev);
-    d.addInt("tp microbatch", @intFromBool(in.tp_microbatch));
-    d.addInt("tp sp indexer", @intFromBool(in.tp_sp_indexer));
-    if (in.tp_sp_indexer_auto != 0) d.addInt("tp sp indexer auto", in.tp_sp_indexer_auto);
-    d.addInt("tp engram shard", @intFromBool(in.tp_engram_shard));
-    d.addInt("tp defer expand", @intFromBool(in.tp_defer_expand));
-}
-
 pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
-    var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, in.manifest_key, in.reach, in.joined, @intCast(exl3.project_rows.NAX_ROWS_MAX));
-    if (in.adaptive_tp) d.addInt("adaptive tp envelope", 1);
-    d.addInt("chunk max", in.chunk_max);
-    d.addInt("lazy head", @intFromBool(in.lazy_head));
-    d.addInt("route spec", @intFromBool(in.route_spec));
-    d.addInt("has dspark", @intFromBool(in.has_dspark));
-    d.addInt("dspark block", in.dspark_block);
-    d.addInt("has vision", @intFromBool(in.has_vision));
-    d.addInt("has encode", @intFromBool(in.has_encode));
-    d.addInt("vision quantized", @intFromBool(in.vision_quantized));
-    d.addInt("max patches", in.max_patches);
-    d.addInt("vision layers", in.vision_layers);
-    d.addInt("vision hidden", in.vision_hidden);
-    d.addInt("vision heads", in.vision_heads);
-    d.addInt("vision inter", in.vision_inter);
-    d.addInt("vision patch", in.vision_patch);
-    d.addInt("vision downsample", in.vision_downsample);
-    d.addInt("vision max tokens", in.vision_max_tokens);
-    d.addInt("has suppress", @intFromBool(in.has_suppress));
-    d.addInt("alignment", in.alignment);
-    d.addInt("guard", in.guard);
-    d.addInt("wide band limit", in.wide_band_limit);
-    d.addInt("act dtype", in.act_dtype);
-    d.addInt("qat on", @intFromBool(in.qat_on));
-    d.addInt("spill pools", @intFromBool(in.spill_pools));
-    d.addInt("wide arms", in.wide_arms_mask);
-    d.addInt("ced split", in.ced_split);
-    d.addInt("pipe depth", in.pipe_depth);
-    d.addInt("window", in.window);
-    d.addInt("max ratio", in.max_ratio);
-    d.addInt("serves rows", @intFromBool(in.serves_rows));
-    d.addInt("joined rows cap", in.joined_rows_cap);
-    d.addInt("verify max", in.verify_max);
+    const joined_max: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+    var norm = in;
+    norm.joined = if (in.joined > 1) @min(in.joined, joined_max) else 0;
+    norm.logits_rows = @max(in.logits_rows, 0);
+    if (norm.tp_size <= 1) {
+        norm.tp_rank = 0;
+        norm.tp_size = 1;
+        norm.tp_heads = 0;
+        norm.tp_o_groups = 0;
+        norm.tp_moe_inter = 0;
+        norm.tp_vocab_lo = 0;
+        norm.tp_vocab_hi = 0;
+        if (!norm.adaptive_tp) {
+            norm.tp_microbatch = false;
+            norm.tp_sp_indexer = false;
+            norm.tp_sp_indexer_auto = 0;
+            norm.tp_engram_shard = false;
+            norm.tp_defer_expand = true;
+        }
+    }
+    if (!norm.loop_active) {
+        norm.loop_depth = 1;
+        norm.loop_core_start = 0;
+        norm.loop_core_end = 0;
+        norm.loop_entry_rank = 0;
+        norm.loop_round = 0;
+        norm.loop_control = false;
+        norm.loop_cd_armed = false;
+        norm.loop_cd_ref = 0;
+        norm.loop_digest = 0;
+        norm.loop_folded = false;
+        norm.loop_folded_rate_n = 0;
+        norm.loop_folded_dspark = false;
+        norm.loop_folded_dspark_rate_n = 0;
+        norm.loop_folded_dspark_extras = false;
+        norm.loop_early_exit = false;
+        norm.loop_ring_window = 0;
+    } else {
+        if (!norm.loop_folded) norm.loop_folded_rate_n = 0;
+        if (!norm.loop_folded_dspark) {
+            norm.loop_folded_dspark_rate_n = 0;
+            norm.loop_folded_dspark_extras = false;
+        }
+    }
+    var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, norm.manifest_key, norm.reach, norm.joined, joined_max);
+    if (norm.tp_size > 1 or norm.adaptive_tp) d.addInt("tp prefill rev", tp_prefill_rev);
     d.addInt("async settle", 1);
-    d.addInt("logits rows", @intCast(@max(in.logits_rows, 0)));
-    d.addInt("model flags", in.model_flags);
-    d.addInt("index nax keys", in.index_nax_keys);
-    d.addInt("index stream tile", in.index_stream_tile);
-    d.addInt("prefetch lead", in.prefetch_lead_rows);
-    cooler_pipelines.addEnvelopeStreaming(&d, .{
-        .streamed = in.streamed,
-        .resident = in.resident,
-        .slots_per_layer = in.slots_per_layer,
-        .drop_n = in.drop_n,
-        .cache_bias_on = in.cache_bias_on,
-        .pick_tolerance_on = in.pick_tolerance_on,
-        .borrow_from = in.borrow_from,
-        .resident_layer_hash = in.resident_layer_hash,
-    });
-    d.addInt("keeps scales", @intFromBool(in.keeps_scales));
-    d.addInt("has engram", @intFromBool(in.has_engram));
-    d.addInt("stq experts", @intFromBool(in.stq_experts));
-    if (in.tp_size > 1) {
-        d.addInt("tp rank", in.tp_rank);
-        d.addInt("tp size", in.tp_size);
-        d.addInt("tp heads", in.tp_heads);
-        d.addInt("tp o_groups", in.tp_o_groups);
-        d.addInt("tp moe_inter", in.tp_moe_inter);
-        d.addInt("tp vocab_lo", in.tp_vocab_lo);
-        d.addInt("tp vocab_hi", in.tp_vocab_hi);
-        addTpPrefillPath(&d, in);
-    } else if (in.adaptive_tp) {
-        addTpPrefillPath(&d, in);
-    }
-    if (!in.attn_qtile) d.addInt("attn qtile off", 1);
-    if (!in.attn_full_span) d.addInt("attn full span off", 1);
-    if (in.hoist_fp4_max_nc != dsv41_kernels.default_hoist_fp4_max_nc) d.addInt("hoist fp4 max nc", in.hoist_fp4_max_nc);
-    if (!in.index_wide) d.addInt("index wide off", 1);
-    if (in.int8_moe) d.addInt("int8 moe", 1);
-    cooler_pipelines.addEnvelopeLoop(&d, .{
-        .active = in.loop_active,
-        .depth = in.loop_depth,
-        .cd_armed = in.loop_cd_armed,
-        .cd_ref = in.loop_cd_ref,
-        .digest = in.loop_digest,
-    });
-    if (in.loop_active) {
-        d.addInt("loop core start", in.loop_core_start);
-        d.addInt("loop core end", in.loop_core_end);
-        d.addInt("loop entry rank", in.loop_entry_rank);
-        d.addInt("loop round", in.loop_round);
-        d.addInt("loop control", @intFromBool(in.loop_control));
-        if (in.loop_folded) {
-            d.addInt("loop folded", 1);
-            d.addInt("loop folded rate n", in.loop_folded_rate_n);
-        }
-        if (in.loop_folded_dspark) {
-            d.addInt("loop folded dspark", 1);
-            d.addInt("loop folded dspark rate n", in.loop_folded_dspark_rate_n);
-            if (in.loop_folded_dspark_extras) d.addInt("loop folded dspark extras", 1);
-        }
-        if (in.loop_early_exit) d.addInt("loop early exit", 1);
-        if (in.loop_ring_window != 0) d.addInt("loop ring window", in.loop_ring_window);
-    }
+    envelope_hash.hashStruct(&d, norm);
     return d.final();
 }
 

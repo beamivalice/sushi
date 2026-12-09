@@ -6,7 +6,7 @@ const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const mtp_round = @import("../mtp_round.zig");
-const prefill_job = @import("../prefill_job.zig");
+const contract_util = @import("../arch/contract_util.zig");
 
 /// One per format Sushi Cooler runs (`qwen4_cooler.formatOf`): the STQ toy, the served-geometry STQ cut a full-suite
 /// run names (`docs/testsuite.md`: only it reaches the served kernels' widths), and the BF16 tiny.
@@ -27,11 +27,8 @@ pub fn prepare(_: std.mem.Allocator, _: *model_mod.ModelConfig, _: []const u8) !
 pub fn dropExperts(a: std.mem.Allocator, config: *model_mod.ModelConfig, dir: []const u8) !?u16 {
     const fmt = @import("qwen4_cooler.zig").formatOf(config) orelse return null;
     if (!fmt.isTrellis()) return null;
-    config.expert_streaming = true;
-    config.stream_mtp_head = true;
     // A cap: the kept set of every fixture fits, so a pack whose layers are all rate-grouped plans them resident.
-    config.expert_cache_bytes = 4 << 30;
-    config.expert_source_dir = try a.dupe(u8, dir);
+    try contract_util.prepareStreamed(a, config, dir, true, 4 << 30);
     return @intCast(config.num_experts / 4 * 3);
 }
 
@@ -88,18 +85,7 @@ pub fn specTokensWith(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u3
 
 /// `specTokensWith` with the request's draft depth cap at `depth` (0: the load's).
 pub fn specTokensAt(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32, sampling: @import("../sampler.zig").SamplingParams, depth: u32) !std.ArrayList(u32) {
-    var tok = Tokenizer.initEmpty(a);
-    defer tok.deinit();
-    try xfm.resetCache();
-    var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, xfm, &tok, ids, n, sampling, &.{}, specOptions(xfm, depth));
-    defer gen.deinit(a);
-    var got: std.ArrayList(u32) = .empty;
-    errdefer got.deinit(a);
-    while (try mtp_round.nextMtp(&gen, a)) |r| {
-        defer a.free(r.tokens);
-        try got.appendSlice(a, r.tokens);
-    }
-    return got;
+    return contract_util.collectSpecTokens(a, xfm, ids, n, sampling, specOptions(xfm, depth), null, mtp_round.nextMtp);
 }
 
 /// A speculative request's generator options with its draft depth cap at `depth` (0: the load's).
@@ -206,7 +192,6 @@ fn lastArgmax(xfm: *Trunk, logits: mlx.mlx_array) !u32 {
 
 const generate = @import("../generate.zig");
 const Generator = generate.Generator;
-const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
 
 /// Whether the load holds the MTP head the fixture ships.
 pub fn headLoaded(xfm: *Trunk) bool {
