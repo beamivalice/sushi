@@ -52,7 +52,7 @@ const specSnapBytes = prefix_cache_evict.specSnapBytes;
 const ringedBytes = prefix_cache_evict.ringedBytes;
 const ringTrimLen = prefix_cache_evict.ringTrimLen;
 const logTrimInputs = prefix_cache_evict.logTrimInputs;
-const truncateCheckpoints = prefix_cache_evict.truncateCheckpoints;
+const truncateCheckpointsCap = prefix_cache_evict.truncateCheckpointsCap;
 const endCheckout = prefix_cache_evict.endCheckout;
 const highestCheckpointAtOrBelow = types.highestCheckpointAtOrBelow;
 
@@ -602,6 +602,105 @@ test "keptFromEntries: a floor past the entry count holds the oldest time, never
     try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), keptFromTimes(ScanStub, entries[0..0], 1));
 }
 
+test "keepNewestCheckpointsCapAlloc: an OOM on the kept list still bounds the checkpoints in place" {
+    const t = std.testing;
+    const a = t.allocator;
+    const cps = try a.alloc(SSMCheckpoint, 4);
+    for (cps, 0..) |*cp, i| cp.* = .{ .pos = 100 * (i + 1), .layers = &.{} };
+    var list: ?[]SSMCheckpoint = cps;
+    var cap: usize = 0;
+    defer if (list) |l| {
+        for (l) |*cp| cp.deinit(a);
+        var full = l;
+        disk_format.freeOwned(SSMCheckpoint, a, &full, &cap);
+    };
+    var failing = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    keepNewestCheckpointsCapAlloc(failing.allocator(), &list, &cap, 600);
+    const kept = list.?;
+    try t.expectEqual(@as(usize, CHECKPOINT_HOT_KEPT), kept.len);
+    try t.expectEqual(@as(usize, 300), kept[0].pos);
+    try t.expectEqual(@as(usize, 400), kept[1].pos);
+}
+
+test "boundCheckpointListCapAlloc: an OOM on the live list still enforces ssm_checkpoint_max in place" {
+    const t = std.testing;
+    const a = t.allocator;
+    const cps = try a.alloc(SSMCheckpoint, 4);
+    for (cps, 0..) |*cp, i| cp.* = .{ .pos = 100 * (i + 1), .layers = &.{} };
+    cps[1].release();
+    var list: ?[]SSMCheckpoint = cps;
+    var cap: usize = 0;
+    defer if (list) |l| {
+        for (l) |*cp| cp.deinit(a);
+        var full = l;
+        disk_format.freeOwned(SSMCheckpoint, a, &full, &cap);
+    };
+    var failing = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    boundCheckpointListCapAlloc(failing.allocator(), 2, .oldest, null, false, &list, &cap);
+    const kept = list.?;
+    try t.expectEqual(@as(usize, 2), kept.len);
+    try t.expectEqual(@as(usize, 300), kept[0].pos);
+    try t.expectEqual(@as(usize, 400), kept[1].pos);
+}
+
+test "mergeCheckpointListsCapAlloc: frees full backing slices when old and new were OOM-compacted in place" {
+    const t = std.testing;
+    const a = t.allocator;
+    // 1. Success path: both old and new were compacted in place (cap > len) before merging.
+    {
+        const old_raw = try a.alloc(SSMCheckpoint, 4);
+        for (old_raw, 0..) |*cp, i| cp.* = .{ .pos = 100 * (i + 1), .layers = &.{} };
+        var old_list: ?[]SSMCheckpoint = old_raw;
+        var old_cap: usize = 0;
+        var oom_old = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        keepNewestCheckpointsCapAlloc(oom_old.allocator(), &old_list, &old_cap, 1000);
+        try t.expectEqual(@as(usize, CHECKPOINT_HOT_KEPT), old_list.?.len);
+        try t.expectEqual(@as(usize, 4), old_cap);
+
+        const new_raw = try a.alloc(SSMCheckpoint, 4);
+        for (new_raw, 0..) |*cp, i| cp.* = .{ .pos = 500 + 100 * (i + 1), .layers = &.{} };
+        var new_list: ?[]SSMCheckpoint = new_raw;
+        var new_cap: usize = 0;
+        var oom_new = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        keepNewestCheckpointsCapAlloc(oom_new.allocator(), &new_list, &new_cap, 1000);
+        try t.expectEqual(@as(usize, CHECKPOINT_HOT_KEPT), new_list.?.len);
+        try t.expectEqual(@as(usize, 4), new_cap);
+
+        const merged = (try mergeCheckpointListsCapAlloc(a, 8, .oldest, null, false, old_list.?, old_cap, new_list.?, new_cap)).?;
+        defer {
+            for (merged) |*cp| cp.deinit(a);
+            a.free(merged);
+        }
+        try t.expectEqual(@as(usize, 4), merged.len);
+        try t.expectEqual(@as(usize, 300), merged[0].pos);
+        try t.expectEqual(@as(usize, 400), merged[1].pos);
+        try t.expectEqual(@as(usize, 800), merged[2].pos);
+        try t.expectEqual(@as(usize, 900), merged[3].pos);
+    }
+    // 2. OOM errdefer path: failing during merge still frees both compacted backing slices by cap.
+    {
+        const old_raw = try a.alloc(SSMCheckpoint, 4);
+        for (old_raw, 0..) |*cp, i| cp.* = .{ .pos = 100 * (i + 1), .layers = &.{} };
+        var old_list: ?[]SSMCheckpoint = old_raw;
+        var old_cap: usize = 0;
+        var oom_old = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        keepNewestCheckpointsCapAlloc(oom_old.allocator(), &old_list, &old_cap, 1000);
+
+        const new_raw = try a.alloc(SSMCheckpoint, 4);
+        for (new_raw, 0..) |*cp, i| cp.* = .{ .pos = 500 + 100 * (i + 1), .layers = &.{} };
+        var new_list: ?[]SSMCheckpoint = new_raw;
+        var new_cap: usize = 0;
+        var oom_new = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        keepNewestCheckpointsCapAlloc(oom_new.allocator(), &new_list, &new_cap, 1000);
+
+        var oom_merge = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try t.expectError(
+            error.OutOfMemory,
+            mergeCheckpointListsCapAlloc(oom_merge.allocator(), 8, .oldest, null, false, old_list.?, old_cap, new_list.?, new_cap),
+        );
+    }
+}
+
 test "oldestIdleIndexIn: the 8-lane min scan matches the scalar over edge lengths and every shape" {
     const t = std.testing;
     const a = t.allocator;
@@ -729,6 +828,7 @@ pub fn mergeCheckpointListsCapAlloc(
     old: []SSMCheckpoint,
     old_cap: usize,
     new: []SSMCheckpoint,
+    new_cap: usize,
 ) !?[]SSMCheckpoint {
     var merged = std.ArrayList(SSMCheckpoint).empty;
     var i: usize = 0;
@@ -742,7 +842,8 @@ pub fn mergeCheckpointListsCapAlloc(
             for (new[@min(j, new.len)..]) |*c| c.deinit(allocator);
             const full_old = disk_format.fullSlice(SSMCheckpoint, old, old_cap);
             if (full_old.len > 0) allocator.free(full_old);
-            allocator.free(new);
+            const full_new = disk_format.fullSlice(SSMCheckpoint, new, new_cap);
+            if (full_new.len > 0) allocator.free(full_new);
         }
     }
     while (i < old.len or j < new.len) {
@@ -793,7 +894,8 @@ pub fn mergeCheckpointListsCapAlloc(
     }
     const full_old = disk_format.fullSlice(SSMCheckpoint, old, old_cap);
     if (full_old.len > 0) allocator.free(full_old);
-    allocator.free(new);
+    const full_new = disk_format.fullSlice(SSMCheckpoint, new, new_cap);
+    if (full_new.len > 0) allocator.free(full_new);
     sources_freed = true;
     if (merged.items.len == 0) {
         merged.deinit(allocator);
@@ -865,7 +967,31 @@ pub fn boundCheckpointListCapAlloc(
     }
     var live = std.ArrayList(SSMCheckpoint).empty;
     live.ensureTotalCapacity(allocator, cps.len) catch {
-        keepOnlyLatestQsaHistory(cps);
+        // OOM fallback: the list is already owned, so compact it in place — the cap must hold even
+        // when no scratch list can be allocated.
+        var n: usize = 0;
+        for (cps) |*cp| {
+            if (cp.isReleased()) {
+                cp.deinit(allocator);
+            } else {
+                cps[n] = cp.*;
+                n += 1;
+            }
+        }
+        var in_place = std.ArrayList(SSMCheckpoint).initBuffer(cps[0..n]);
+        in_place.items.len = n;
+        thinCheckpointList(allocator, &in_place, ssm_checkpoint_max, cp_thin, arrays_on);
+        const full_cap = if (cap.* == 0) cps.len else cap.*;
+        if (in_place.items.len == 0) {
+            const full = disk_format.fullSlice(SSMCheckpoint, cps, full_cap);
+            if (full.len > 0) allocator.free(full);
+            list.* = null;
+            cap.* = 0;
+            return;
+        }
+        keepOnlyLatestQsaHistory(in_place.items);
+        list.* = takeCpsIfQsaBankCapAlloc(allocator, qsa_history_required, in_place.items, full_cap);
+        cap.* = if (list.* == null) 0 else full_cap;
         return;
     };
     for (cps) |*cp| {
@@ -922,7 +1048,26 @@ pub fn keepNewestCheckpointsCapAlloc(allocator: std.mem.Allocator, list: *?[]SSM
         cap.* = 0;
         return;
     }
-    const kept = allocator.alloc(SSMCheckpoint, n_keep) catch return;
+    const kept = allocator.alloc(SSMCheckpoint, n_keep) catch {
+        // OOM fallback: compact the kept checkpoints to the front of the owned slice in place.
+        live_seen = 0;
+        var at: usize = 0;
+        for (cps) |*cp| {
+            const released = cp.isReleased();
+            const live_after: usize = if (released) 0 else live_total - live_seen - 1;
+            if (!released) live_seen += 1;
+            if (prefix_policy.keepNewestCheckpointEntry(released, cp.pos, text_len, live_after, newest)) {
+                cps[at] = cp.*;
+                at += 1;
+            } else {
+                cp.deinit(allocator);
+            }
+        }
+        keepOnlyLatestQsaHistory(cps[0..at]);
+        list.* = cps[0..at];
+        if (cap.* == 0) cap.* = cps.len;
+        return;
+    };
     live_seen = 0;
     var at: usize = 0;
     for (cps) |*cp| {
@@ -1412,6 +1557,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var new_rows_bytes: u64 = if (new_rows) |*rows| rows.bytes() else 0;
             const quant_config = source_cache.config;
             var ssm_cps = all_cps;
+            var ssm_cps_cap: usize = 0;
 
             // Never commit a cache whose shared KV views were already released (step > 0 with zero
             // initialized layers, no split tier_rows, and no SSM/points_hold_state checkpoints):
@@ -1477,14 +1623,15 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             };
             const hot_keeps_newest = self.pending_disk != null and (new_rows != null or (tier_rows.ram == null and tier_rows.disk == null));
             const record_text: usize = if (new_rows != null) std.math.maxInt(usize) else disk_len;
-            if (hot_keeps_newest and new_rows != null) keepNewestCheckpoints(self, &ssm_cps, record_text);
+            if (hot_keeps_newest and new_rows != null) keepNewestCheckpointsCap(self, &ssm_cps, &ssm_cps_cap, record_text);
 
             var replace_idx = findReplaceTarget(self.entries.items, tokens, has_tools, eff_vision_key, quant_config, commit_slot);
 
             var new_snap = (if (record_taken) self.pending_disk.?.snapshot.share() else source_cache.snapshotRetained(types.arraysStream(self.arrays_on))) catch |err| {
                 if (ssm_cps) |cps| {
                     for (cps) |*cp| cp.deinit(self.allocator);
-                    self.allocator.free(cps);
+                    const full = disk_format.fullSlice(SSMCheckpoint, cps, ssm_cps_cap);
+                    if (full.len > 0) self.allocator.free(full);
                 }
                 return err;
             };
@@ -1502,6 +1649,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var new_bytes = new_kv_bytes + new_ssm_bytes + new_dflash_bytes + new_mtp_bytes + new_ring_bytes + new_rows_bytes;
             var eff_tokens = tokens;
             var eff_cps = ssm_cps;
+            var eff_cap = ssm_cps_cap;
             if (self.max_kv_bytes > 0 and new_bytes > self.max_kv_bytes) {
                 // Capture full untrimmed prefix before trimming/declining; do NOT gate on `pending_disk == null`,
                 // so consecutive oversized commits (e.g. two cancels culled in one pass) flush the prior record first.
@@ -1543,7 +1691,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                             if (new_mtp) |*m3| m3.deinit();
                             if (eff_cps) |cps| {
                                 for (cps) |*cp| cp.deinit(self.allocator);
-                                self.allocator.free(cps);
+                                const full = disk_format.fullSlice(SSMCheckpoint, cps, eff_cap);
+                                if (full.len > 0) self.allocator.free(full);
                             }
                             log.info("  [hot-cache] kept resident {d}-token prefix; oversized candidate ({d} tokens, {d:.2} MB > {d:.2} MB budget) trims no further\n", .{
                                 self.entries.items[idx].tokens.len,
@@ -1573,8 +1722,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         };
                     };
                     var cand_cps = eff_cps;
+                    var cand_cap = eff_cap;
                     if (eff_cps) |cps| {
-                        cand_cps = truncateCheckpoints(self.allocator, cps, tl, types.arraysStream(self.arrays_on)) catch |err| {
+                        cand_cps = truncateCheckpointsCap(self.allocator, cps, eff_cap, tl, types.arraysStream(self.arrays_on)) catch |err| {
                             cand_snap.deinit();
                             if (cand_rows) |*cr| cr.deinit();
                             decline = switch (err) {
@@ -1584,6 +1734,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                             decline_err = err;
                             break :trim_blk;
                         };
+                        cand_cap = 0;
                     }
                     new_snap.deinit();
                     new_snap = cand_snap;
@@ -1593,6 +1744,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         new_rows_bytes = cr.bytes();
                     }
                     eff_cps = cand_cps;
+                    eff_cap = cand_cap;
                     if (new_rows == null) if (new_dflash) |*d| {
                         d.deinit();
                         new_dflash = null;
@@ -1640,7 +1792,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     if (new_mtp) |*m3| m3.deinit();
                     if (eff_cps) |cps| {
                         for (cps) |*cp| cp.deinit(self.allocator);
-                        self.allocator.free(cps);
+                        const full = disk_format.fullSlice(SSMCheckpoint, cps, eff_cap);
+                        if (full.len > 0) self.allocator.free(full);
                     }
                     const err_sep: []const u8 = if (decline_err != null) ": " else "";
                     const err_name: []const u8 = if (decline_err) |e| @errorName(e) else "";
@@ -1662,7 +1815,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 if (new_mtp) |*m3| m3.deinit();
                 if (eff_cps) |cps| {
                     for (cps) |*cp| cp.deinit(self.allocator);
-                    self.allocator.free(cps);
+                    const full = disk_format.fullSlice(SSMCheckpoint, cps, eff_cap);
+                    if (full.len > 0) self.allocator.free(full);
                 }
                 return err;
             };
@@ -1696,29 +1850,34 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     break :inherit;
                 }) orelse break :inherit;
                 if (eff_cps) |own| {
-                    const merged = mergeCheckpointLists(self, cloned, own) catch |err| {
+                    const merged = mergeCheckpointListsCap(self, cloned, 0, own, eff_cap) catch |err| {
                         log.warn("  [hot-cache] checkpoint merge failed: {s}\n", .{@errorName(err)});
                         eff_cps = null;
+                        eff_cap = 0;
                         new_bytes -= new_ssm_bytes;
                         new_ssm_bytes = 0;
                         break :inherit;
                     };
                     if (merged) |m| {
                         eff_cps = m;
+                        eff_cap = 0;
                     } else {
                         eff_cps = null;
+                        eff_cap = 0;
                         new_bytes -= new_ssm_bytes;
                         new_ssm_bytes = 0;
                         break :inherit;
                     }
                 } else {
                     eff_cps = cloned;
+                    eff_cap = 0;
                 }
                 if (eff_cps) |cps| {
-                    if (takeCpsIfQsaBank(self, cps)) |kept| {
+                    if (takeCpsIfQsaBankCap(self, cps, eff_cap)) |kept| {
                         eff_cps = kept;
                     } else {
                         eff_cps = null;
+                        eff_cap = 0;
                         new_bytes -= new_ssm_bytes;
                         new_ssm_bytes = 0;
                         break :inherit;
@@ -1765,18 +1924,22 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
                 var merged_cps_cap: usize = 0;
                 var merged_cps: ?[]SSMCheckpoint = blk: {
-                    var old = e.ssm_checkpoints orelse break :blk eff_cps;
+                    var old = e.ssm_checkpoints orelse {
+                        merged_cps_cap = eff_cap;
+                        break :blk eff_cps;
+                    };
                     var old_cap = e.ssm_checkpoints_cap;
                     e.ssm_checkpoints = null;
                     e.ssm_checkpoints_cap = 0;
                     if (eff_tokens.len < old_tokens_len) {
-                        old = prefix_cache_evict.truncateCheckpointsCap(self.allocator, old, old_cap, eff_tokens.len, types.arraysStream(self.arrays_on)) catch |err| {
+                        old = truncateCheckpointsCap(self.allocator, old, old_cap, eff_tokens.len, types.arraysStream(self.arrays_on)) catch |err| {
                             for (old) |*cp| cp.deinit(self.allocator);
                             const full_old = disk_format.fullSlice(SSMCheckpoint, old, old_cap);
                             if (full_old.len > 0) self.allocator.free(full_old);
                             if (eff_cps) |ncps| {
                                 for (ncps) |*cp| cp.deinit(self.allocator);
-                                self.allocator.free(ncps);
+                                const full_new = disk_format.fullSlice(SSMCheckpoint, ncps, eff_cap);
+                                if (full_new.len > 0) self.allocator.free(full_new);
                             }
                             self.allocator.free(tokens_owned);
                             var snap = new_snap;
@@ -1792,7 +1955,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         merged_cps_cap = old_cap;
                         break :blk old;
                     };
-                    break :blk mergeCheckpointListsCap(self, old, old_cap, new) catch |err| {
+                    break :blk mergeCheckpointListsCap(self, old, old_cap, new, eff_cap) catch |err| {
                         self.allocator.free(tokens_owned);
                         var snap = new_snap;
                         snap.deinit();
@@ -1891,9 +2054,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             }
 
             if (hot_keeps_newest) {
-                keepNewestCheckpoints(self, &eff_cps, record_text);
+                keepNewestCheckpointsCap(self, &eff_cps, &eff_cap, record_text);
             } else if (eff_cps != null) {
-                var eff_cap: usize = 0;
                 boundCheckpointListCapAlloc(self.allocator, self.ssm_checkpoint_max, self.cp_thin, self.arrays_on, self.qsa_history_required, &eff_cps, &eff_cap);
             }
             {
@@ -1926,6 +2088,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 .end_note = end_note,
                 .kv_bytes = new_bytes,
                 .ssm_checkpoints = eff_cps,
+                .ssm_checkpoints_cap = eff_cap,
                 .ssm_bytes = new_ssm_bytes,
                 .dflash = new_dflash,
                 .dflash_bytes = new_dflash_bytes,
@@ -2294,11 +2457,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         }
 
         pub fn mergeCheckpointLists(self: *HotPrefixCache, old: []SSMCheckpoint, new: []SSMCheckpoint) !?[]SSMCheckpoint {
-            return mergeCheckpointListsCap(self, old, 0, new);
+            return mergeCheckpointListsCap(self, old, 0, new, 0);
         }
 
-        pub fn mergeCheckpointListsCap(self: *HotPrefixCache, old: []SSMCheckpoint, old_cap: usize, new: []SSMCheckpoint) !?[]SSMCheckpoint {
-            return mergeCheckpointListsCapAlloc(self.allocator, self.ssm_checkpoint_max, self.cp_thin, self.arrays_on, self.qsa_history_required, old, old_cap, new);
+        pub fn mergeCheckpointListsCap(self: *HotPrefixCache, old: []SSMCheckpoint, old_cap: usize, new: []SSMCheckpoint, new_cap: usize) !?[]SSMCheckpoint {
+            return mergeCheckpointListsCapAlloc(self.allocator, self.ssm_checkpoint_max, self.cp_thin, self.arrays_on, self.qsa_history_required, old, old_cap, new, new_cap);
         }
 
         pub fn takeCpsIfQsaBank(self: *HotPrefixCache, cps: []SSMCheckpoint) ?[]SSMCheckpoint {
@@ -2319,11 +2482,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
         pub fn textCheckpoints(self: *const HotPrefixCache, cps: ?[]SSMCheckpoint, len: usize, tokens_len: usize) ?TextCps {
             return textCheckpointsAlloc(self.allocator, self.arrays_on, cps, len, tokens_len);
-        }
-
-        pub fn keepNewestCheckpoints(self: *HotPrefixCache, list: *?[]SSMCheckpoint, text_len: usize) void {
-            var cap: usize = 0;
-            keepNewestCheckpointsCap(self, list, &cap, text_len);
         }
 
         pub fn keepNewestCheckpointsCap(self: *HotPrefixCache, list: *?[]SSMCheckpoint, cap: *usize, text_len: usize) void {

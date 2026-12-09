@@ -434,21 +434,18 @@ fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
         defer a.free(raw);
         if (raw.len < 8) return error.Dsv41SumsCorrupt;
         const hlen = std.mem.readInt(u64, raw[0..8], .little);
-        if (8 + hlen > raw.len) return error.Dsv41SumsCorrupt;
+        if (hlen > raw.len - 8) return error.Dsv41SumsCorrupt;
         const parsed = try std.json.parseFromSlice(std.json.Value, a, raw[8 .. 8 + hlen], .{});
         defer parsed.deinit();
         const body = raw[8 + hlen ..];
         for (job.entries) |*e| {
-            const t = (parsed.value.object.get(e.name) orelse return error.Dsv41SumsCorrupt).object;
-            const off = t.get("data_offsets").?.array.items;
-            const lo: usize = @intCast(off[0].integer);
-            const hi: usize = @intCast(off[1].integer);
-            if (hi - lo != e.data.len * 4 or hi > body.len) return error.Dsv41SumsCorrupt;
-            for (e.data, 0..) |*v, i| v.* += @bitCast(std.mem.readInt(u32, body[lo + i * 4 ..][0..4], .little));
+            const span = try tensorSpan(parsed.value, e.name, body.len);
+            if (span[1] - span[0] != e.data.len * 4) return error.Dsv41SumsCorrupt;
+            for (e.data, 0..) |*v, i| v.* += @bitCast(std.mem.readInt(u32, body[span[0] + i * 4 ..][0..4], .little));
             var key_buf: [160]u8 = undefined;
-            const rt = (parsed.value.object.get(try std.fmt.bufPrint(&key_buf, "{s}.rows", .{e.name})) orelse return error.Dsv41SumsCorrupt).object;
-            const roff = rt.get("data_offsets").?.array.items;
-            e.rows += std.mem.readInt(u64, body[@intCast(roff[0].integer)..][0..8], .little);
+            const rows = try tensorSpan(parsed.value, try std.fmt.bufPrint(&key_buf, "{s}.rows", .{e.name}), body.len);
+            if (rows[1] - rows[0] != 8) return error.Dsv41SumsCorrupt;
+            e.rows += std.mem.readInt(u64, body[rows[0]..][0..8], .little);
         }
     }
     var header: std.Io.Writer.Allocating = .init(a);
@@ -489,6 +486,19 @@ fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
     }
     const cwd = std.Io.Dir.cwd();
     try cwd.rename(tmp, cwd, final, io);
+}
+
+/// Where tensor `name` sits in a safetensors body of `body_len` bytes, by its header `header`.
+fn tensorSpan(header: std.json.Value, name: []const u8, body_len: usize) ![2]usize {
+    if (header != .object) return error.Dsv41SumsCorrupt;
+    const t = header.object.get(name) orelse return error.Dsv41SumsCorrupt;
+    if (t != .object) return error.Dsv41SumsCorrupt;
+    const off = t.object.get("data_offsets") orelse return error.Dsv41SumsCorrupt;
+    if (off != .array or off.array.items.len != 2 or off.array.items[0] != .integer or off.array.items[1] != .integer) return error.Dsv41SumsCorrupt;
+    const lo = std.math.cast(usize, off.array.items[0].integer) orelse return error.Dsv41SumsCorrupt;
+    const hi = std.math.cast(usize, off.array.items[1].integer) orelse return error.Dsv41SumsCorrupt;
+    if (lo > hi or hi > body_len) return error.Dsv41SumsCorrupt;
+    return .{ lo, hi };
 }
 
 /// Folds at most two layers' sums at a time off the inference thread; MLX stays on the caller.
@@ -1567,7 +1577,7 @@ fn expectImatrixMatches(a: std.mem.Allocator, io: std.Io, root: []const u8, name
             }
         };
         var key: [96]u8 = undefined;
-        const gu = file.tensor(try std.fmt.bufPrint(&key, "layers.{d}.ffn.experts.gate_up_proj", .{layer})) orelse return error.ImatrixMissing;
+        const gu = (try file.tensor(try std.fmt.bufPrint(&key, "layers.{d}.ffn.experts.gate_up_proj", .{layer}))) orelse return error.ImatrixMissing;
         var peak: f64 = 0;
         for (want_gu) |v| peak = @max(peak, v);
         for (want_gu, 0..) |v, i| {
@@ -1577,9 +1587,9 @@ fn expectImatrixMatches(a: std.mem.Allocator, io: std.Io, root: []const u8, name
                 return error.ImatrixMismatch;
             }
         }
-        const counts = file.tensor(try std.fmt.bufPrint(&key, "layers.{d}.ffn.experts.gate_up_proj.rows", .{layer})) orelse return error.ImatrixMissing;
+        const counts = (try file.tensor(try std.fmt.bufPrint(&key, "layers.{d}.ffn.experts.gate_up_proj.rows", .{layer}))) orelse return error.ImatrixMissing;
         for (want_rows, 0..) |v, e| try testing.expectEqual(@as(f32, @floatCast(v)), @as(f32, @bitCast(std.mem.readInt(u32, counts[e * 4 ..][0..4], .little))));
-        const down = file.tensor(try std.fmt.bufPrint(&key, "layers.{d}.ffn.experts.down_proj", .{layer})) orelse return error.ImatrixMissing;
+        const down = (try file.tensor(try std.fmt.bufPrint(&key, "layers.{d}.ffn.experts.down_proj", .{layer}))) orelse return error.ImatrixMissing;
         var down_peak: f64 = 0;
         for (rec.down[layer]) |v| down_peak = @max(down_peak, v / @as(f64, @floatFromInt(tokens)));
         for (rec.down[layer], 0..) |v, i| {
@@ -1628,8 +1638,15 @@ const SumsFile = struct {
     fn open(a: std.mem.Allocator, io: std.Io, path_root: []const u8, comptime fmt: []const u8, args: anytype) !SumsFile {
         const raw = try readFile(a, io, path_root, fmt, args);
         errdefer a.free(raw);
+        if (raw.len < 8) return error.Dsv41SumsCorrupt;
         const hlen = std.mem.readInt(u64, raw[0..8], .little);
-        return .{ .raw = raw, .header = try std.json.parseFromSlice(std.json.Value, a, raw[8 .. 8 + hlen], .{}), .body_at = @intCast(8 + hlen) };
+        if (hlen > raw.len - 8) return error.Dsv41SumsCorrupt;
+        const header = std.json.parseFromSlice(std.json.Value, a, raw[8 .. 8 + hlen], .{}) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return error.Dsv41SumsCorrupt;
+        };
+        errdefer header.deinit();
+        return .{ .raw = raw, .header = header, .body_at = @intCast(8 + hlen) };
     }
 
     fn deinit(self: *SumsFile, a: std.mem.Allocator) void {
@@ -1637,10 +1654,11 @@ const SumsFile = struct {
         a.free(self.raw);
     }
 
-    fn tensor(self: *const SumsFile, name: []const u8) ?[]const u8 {
-        const t = (self.header.value.object.get(name) orelse return null).object;
-        const off = t.get("data_offsets").?.array.items;
-        return self.raw[self.body_at + @as(usize, @intCast(off[0].integer)) ..][0..@intCast(off[1].integer - off[0].integer)];
+    fn tensor(self: *const SumsFile, name: []const u8) !?[]const u8 {
+        if (self.header.value != .object) return error.Dsv41SumsCorrupt;
+        if (!self.header.value.object.contains(name)) return null;
+        const span = try tensorSpan(self.header.value, name, self.raw.len - self.body_at);
+        return self.raw[self.body_at + span[0] ..][0 .. span[1] - span[0]];
     }
 };
 
@@ -1658,13 +1676,13 @@ fn expectSumsMatch(a: std.mem.Allocator, io: std.Io, calib: []const u8, rec: *co
             var name_buf: [64]u8 = undefined;
             const name = if (layer == rec.layers) "head_in" else try std.fmt.bufPrint(&name_buf, "layers.{d}.{s}", .{ layer, @tagName(kind) });
             const want = rec.sums[layer][k] orelse {
-                if (file.tensor(name) != null) {
+                if (try file.tensor(name) != null) {
                     std.debug.print("{s} is in the file and was never fed\n", .{name});
                     return error.SumsUnexpected;
                 }
                 continue;
             };
-            const got = file.tensor(name) orelse return error.SumsMissing;
+            const got = (try file.tensor(name)) orelse return error.SumsMissing;
             try testing.expectEqual(want.len * 4, got.len);
             var peak: f64 = 0;
             for (want) |v| peak = @max(peak, @abs(v));
@@ -1676,7 +1694,7 @@ fn expectSumsMatch(a: std.mem.Allocator, io: std.Io, calib: []const u8, rec: *co
                 }
             }
             var rows_buf: [72]u8 = undefined;
-            const rows = file.tensor(try std.fmt.bufPrint(&rows_buf, "{s}.rows", .{name})) orelse return error.SumsMissing;
+            const rows = (try file.tensor(try std.fmt.bufPrint(&rows_buf, "{s}.rows", .{name}))) orelse return error.SumsMissing;
             try testing.expectEqual(rec.rows[layer][k], std.mem.readInt(u64, rows[0..8], .little));
             checked += 1;
         }
@@ -2414,8 +2432,8 @@ test "deepseek_v41 layer-major capture runs end to end and resumes on a Sushi Co
     try testing.expectEqual(@as(usize, 2), base.prompts.len);
     var imatrix = try SumsFile.open(a, io, root, "cap/calib/imatrix.safetensors", .{});
     defer imatrix.deinit(a);
-    try testing.expect(imatrix.tensor("layers.0.ffn.experts.gate_up_proj") != null);
-    try testing.expect(imatrix.tensor("layers.0.ffn.experts.down_proj") != null);
+    try testing.expect((try imatrix.tensor("layers.0.ffn.experts.gate_up_proj")) != null);
+    try testing.expect((try imatrix.tensor("layers.0.ffn.experts.down_proj")) != null);
 }
 
 test "dsv41 layer-major capture honors model-settings.json and preserves --memory-budget-gb" {
@@ -2495,4 +2513,56 @@ test "dsv41 layer-major capture honors model-settings.json and preserves --memor
     try testing.expectEqual(floor_cli, resolved.budget.bytes);
     try testing.expectEqual(streaming_budget.BudgetMode.weights_only, resolved.budget.mode);
     try testing.expectEqual(@as(u32, 240), cfg_cli.expert_memory_budget_tenths);
+}
+
+test "SumsFile and foldJob: a corrupt sums file is refused, never a panic" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    // Truncated header-length framing.
+    try tmp.dir.writeFile(io, .{ .sub_path = "short.safetensors", .data = "tiny" });
+    try testing.expectError(error.Dsv41SumsCorrupt, SumsFile.open(a, io, root, "short.safetensors", .{}));
+
+    // A header length past EOF.
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, 4096, .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "hlen.safetensors", .data = &len_buf });
+    try testing.expectError(error.Dsv41SumsCorrupt, SumsFile.open(a, io, root, "hlen.safetensors", .{}));
+
+    // A tensor whose data_offsets are not a 2-element integer array.
+    const bad_hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0]}}";
+    var bad: [8 + bad_hdr.len + 8]u8 = @splat(0);
+    std.mem.writeInt(u64, bad[0..8], bad_hdr.len, .little);
+    @memcpy(bad[8 .. 8 + bad_hdr.len], bad_hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.safetensors", .data = &bad });
+    var file = try SumsFile.open(a, io, root, "bad.safetensors", .{});
+    defer file.deinit(a);
+    try testing.expectError(error.Dsv41SumsCorrupt, file.tensor("w"));
+    try testing.expect((try file.tensor("absent")) == null);
+
+    // A data_offsets span past the body.
+    const past_hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,16]}}";
+    var past: [8 + past_hdr.len + 8]u8 = @splat(0);
+    std.mem.writeInt(u64, past[0..8], past_hdr.len, .little);
+    @memcpy(past[8 .. 8 + past_hdr.len], past_hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = "past.safetensors", .data = &past });
+    var past_file = try SumsFile.open(a, io, root, "past.safetensors", .{});
+    defer past_file.deinit(a);
+    try testing.expectError(error.Dsv41SumsCorrupt, past_file.tensor("w"));
+
+    // foldJob refuses the same corruption in the previous file instead of unwrapping its header.
+    try tmp.dir.writeFile(io, .{ .sub_path = "trunk-00.000001.safetensors", .data = &bad });
+    const entries = try a.alloc(Entry, 1);
+    entries[0] = .{ .name = try a.dupe(u8, "w"), .shape = try a.alloc(usize, 1), .data = try a.alloc(f32, 1), .rows = 0 };
+    entries[0].shape[0] = 1;
+    entries[0].data[0] = 0;
+    defer {
+        for (entries) |*e| e.deinit(a);
+        a.free(entries);
+    }
+    try testing.expectError(error.Dsv41SumsCorrupt, foldJob(a, root, .{ .layer = 0, .from = 1, .to = 2, .entries = entries }));
 }

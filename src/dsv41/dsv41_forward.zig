@@ -594,7 +594,8 @@ pub fn applyLoopCdRows(
 /// Runs all backbone layers for a joined multi-request pass, executing the Cooler-native loop core
 /// (`entryApply`, per-pass `swapPassRings`, core/coda LoRAs, and per-row masked `loopCdHidden`) when `m.loop != null`.
 fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows: *JoinedRows, total_rows: usize) !void {
-    const lp = m.loop orelse {
+    const lp_active = if (m.loop) |lp| (if (lp.depth > 1 or lp.meta.control) lp else null) else null;
+    const lp = lp_active orelse {
         for (0..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
         try drainSpecRingRowsTo(m, ps, joined, rows, total_rows, 1);
         return;

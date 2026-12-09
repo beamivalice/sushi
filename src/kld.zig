@@ -1339,6 +1339,12 @@ pub fn runLoopSweep(io: std.Io, allocator: std.mem.Allocator, loaded: *Loaded, o
                 const arm_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ opts.out_dir, arm.label });
                 defer allocator.free(arm_dir);
                 arm_opts.out_dir = arm_dir;
+                var arm_hidden: ?[]u8 = null;
+                defer if (arm_hidden) |p| allocator.free(p);
+                if (opts.hidden_out.len > 0) {
+                    arm_hidden = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ opts.hidden_out, arm.label });
+                    arm_opts.hidden_out = arm_hidden.?;
+                }
                 out.print("\n[kld] sweep {d}/{d} {s} (d={d}, cd_omega={d:.2}, cd_ref={s}, think={s})\n", .{
                     idx + 1,
                     sweep.items.len,
