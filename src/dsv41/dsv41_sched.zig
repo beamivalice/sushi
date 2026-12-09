@@ -2841,7 +2841,8 @@ test "dsv41 streamed plain_gain ticks with prior strike/window do not trip Episo
         }
         var total_rows: usize = 0;
         for (out4) |w| total_rows += w;
-        gs.observeVerify(4, total_rows, 5.0, 55.0 + @as(f64, @floatFromInt(total_rows - 4)) * 4.0, 1.5, 7, false, false);
+        const emitted: u32 = @intFromFloat(@round(4.0 + @as(f64, @floatFromInt(total_rows - 4)) * 0.95));
+        gs.observeVerify(4, total_rows, 5.0, 55.0 + @as(f64, @floatFromInt(total_rows - 4)) * 4.0, 1.5, emitted, false, false);
     }
     try testing.expect(gs.cost.row_ms < 8.0);
 }
@@ -3082,7 +3083,7 @@ test "dsv41 Wave-4B: streamed B=3 skips wasted drafting on low prior, approves r
     gs.ensure(cost_policy, false);
     gs.cost.observePlainWithFill(3, 63.1, 3.4);
     gs.gates[3].serial_ms = 63.1 / 3.0;
-    for (0..25) |i| {
+    for (0..50) |i| {
         if (i % 5 < 3) {
             gs.observeVerifyWithLookupFill(3, 6, 5.4, 98.6, 1.0, 4.2, 5, false, false, false);
         } else {

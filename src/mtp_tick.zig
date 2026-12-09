@@ -2083,6 +2083,7 @@ test "observeGroupRound skips mtp_group_cost on the first tick after an epoch mo
     slot.model = &model;
     slot.state = .decoding;
     slot.ensureDecoding().planner_price_transition = false;
+    slot.ensureDecoding().planner_plain_transition = false;
 
     var gen: Generator = undefined;
     gen.work_epoch = 1;
@@ -2095,10 +2096,12 @@ test "observeGroupRound skips mtp_group_cost on the first tick after an epoch mo
     slot.legacy_gen = gen;
 
     var st: mtp_round.MtpRoundState = undefined;
+    st.plain_rider = false;
     st.retained = 2;
     st.verify_len = 3;
     st.moe_seq_offset_snap = 100;
     st.chain = undefined;
+    st.chain.lookup = false;
     st.chain.m = 2;
     st.chain.n_drafted = 2;
     st.chain.off0 = 100;
@@ -2731,11 +2734,13 @@ test "planTickDecision uses planner_last_width for switching hysteresis to suppr
         dec.planner_last_group_sig = sig;
     }
 
-    // Plain = 20 ms (100 tok/s); {1,1} = 30 ms (~132.3 tok/s); {1,2} = 36.7 ms (~135.0 tok/s, +2% < 4% hysteresis).
+    // Plain = 20 ms (100 tok/s); {1,1} = 30 ms (~132.3 tok/s); {1,2} = 36.7 ms (~135.0 tok/s, +2% < 4% hysteresis);
+    // {2,2} = 55 ms (~108 tok/s) so interpolatedPrice does not extrapolate a faster unobserved {2,2}.
     for (0..3) |_| {
         _ = table.observeShape(prices.keyFor(active, &.{ 0, 0 }), 20.0, &.{ 1, 1 }, .round);
         _ = table.observeShape(prices.keyFor(active, &.{ 1, 1 }), 30.0, &.{ 2, 2 }, .round);
         _ = table.observeShape(prices.keyFor(active, &.{ 1, 2 }), 36.7, &.{ 2, 3 }, .round);
+        _ = table.observeShape(prices.keyFor(active, &.{ 2, 2 }), 55.0, &.{ 3, 3 }, .round);
     }
     const held = planTickDecision(&prices, active, &rows);
     try testing.expectEqualSlices(u8, &.{ 1, 1 }, held.decision.widths[0..2]);
@@ -2746,11 +2751,12 @@ test "planTickDecision uses planner_last_width for switching hysteresis to suppr
     const held_swapped = planTickDecision(&prices, &swapped, &rows);
     try testing.expectEqualSlices(u8, &.{ 1, 1 }, held_swapped.decision.widths[0..2]);
 
-    // Stale `planner_last_width` from a different group size/membership (e.g. c=3 -> c=2) must NOT hold {1,1}.
+    // Stale `planner_last_width` from a different group size/membership (e.g. c=3 -> c=2) must NOT hold {1,1};
+    // `MtpGroupCostTable` keys by multiset so symmetric `{2,1}` and `{1,2}` tie and the planner assigns index 0 first.
     const stale_sig = plannerGroupSig(r.slots[0..3]);
     for (active) |slot| slot.ensureDecoding().planner_last_group_sig = stale_sig;
     const fresh_after_membership_change = planTickDecision(&prices, active, &rows);
-    try testing.expectEqualSlices(u8, &.{ 1, 2 }, fresh_after_membership_change.decision.widths[0..2]);
+    try testing.expectEqualSlices(u8, &.{ 2, 1 }, fresh_after_membership_change.decision.widths[0..2]);
 
     // Restore current group signature and verify a > 4% challenger ({2,2}) switches cleanly.
     for (active) |slot| slot.ensureDecoding().planner_last_group_sig = sig;

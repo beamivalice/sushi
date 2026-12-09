@@ -884,8 +884,7 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
             if (pf) |p| try p.mark(.shared, &.{sa});
         }
         const host0 = if (pf != null and hk.host_ns != null) hk.host_ns.?(hk.ctx) else 0;
-        const raw_out = try hk.apply(hk.ctx, sc, li, h, r.idx, r.wts, r.logits, r.local, sy);
-        const out = if (mlx.mlx_array_dtype(raw_out) == ctx.act) raw_out else try sc.astype(raw_out, ctx.act);
+        const out = try sc.astype(try hk.apply(hk.ctx, sc, li, h, r.idx, r.wts, r.logits, r.local, sy), ctx.act);
         if (pf) |p| {
             try p.mark(.routed, &.{out});
             if (hk.host_ns) |f| p.hostShare(f(hk.ctx) - host0);
@@ -1848,28 +1847,29 @@ pub fn engramPackLocal(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, row
 /// per copy plus a shared value, and the gate is the sigmoid of the signed sqrt of a per-copy
 /// normalized stream-key dot.
 pub fn engramApply(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A) !A {
-    if (engramShardFits(ctx, dim(x, 0))) |sp| {
+    const L = dim(x, 0);
+    if (engramShardFits(ctx, L)) |sp| {
         const packed_local = try engramPackLocal(sc, ctx, e, x, rows, sp);
         if (sp.sim) return engramApplyPacked(sc, ctx, x, packed_local);
         var h = try tp.allGatherBegin(sc, packed_local);
         errdefer h.deinit();
         const packed_all = try tp.allGatherAwait(sc, &h);
-        EngramDiag.fence("shard gather", dim(x, 0), packed_all);
+        EngramDiag.fence("shard gather", L, packed_all);
         const applied = try engramApplyPacked(sc, ctx, x, packed_all);
-        EngramDiag.fence("shard apply", dim(x, 0), applied);
+        EngramDiag.fence("shard apply", L, applied);
         return applied;
     }
     if (ctx.engram_shard) |sp| if (sp.rows_local) return error.EngramShard;
-    const reshaped = try sc.reshape(rows, &.{ ci(dim(x, 0)), -1 });
+    const reshaped = try sc.reshape(rows, &.{ ci(L), -1 });
     const wkv_in = if (mlx.mlx_array_dtype(reshaped) == ctx.act) reshaped else try sc.astype(reshaped, ctx.act);
     if (ctx.tap) |t| try t.input(t.ctx, e.layer, .engram_in, wkv_in);
     EngramDiag.begin();
-    EngramDiag.fence("inputs x", dim(x, 0), x);
-    EngramDiag.fence("inputs rows", dim(x, 0), wkv_in);
+    EngramDiag.fence("inputs x", L, x);
+    EngramDiag.fence("inputs rows", L, wkv_in);
     const kv = try e.wkv.apply(sc, wkv_in);
-    EngramDiag.fence("wkv", dim(x, 0), kv);
+    EngramDiag.fence("wkv", L, kv);
     const gated = try engramGateApply(sc, ctx, e, x, kv);
-    EngramDiag.fence("gate", dim(x, 0), gated);
+    EngramDiag.fence("gate", L, gated);
     return gated;
 }
 

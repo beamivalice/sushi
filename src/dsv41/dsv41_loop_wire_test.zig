@@ -2069,7 +2069,7 @@ test "dsv41 loop wire: calibrated LDLQ fold-loop produces verified folded_trunk.
 
         // Pre-load `probeLoop` stamps `folded_rate_n = 80` so `beginPipelinesAsync` and post-load `warmLoad` compute identical `scopeKey`s.
         var pre_cfg = srv.config;
-        pre_cfg.loop = .{ .spec = .{ .enabled = true, .dir = exp_path, .depth = 3 } };
+        pre_cfg.loop = .{ .spec = .{ .enabled = true, .dir = exp_path, .depth = 3, .cd_omega_given = true } };
         @import("dsv41_flags.zig").probeLoop(io, &pre_cfg, dir, true);
         try testing.expectEqual(@as(u32, 80), pre_cfg.loop.folded_rate_n);
         try testing.expectEqual(lp.resident_bytes, pre_cfg.loop.resident_bytes);
@@ -4060,14 +4060,14 @@ test "dsv41 loop wire: manifest-driven delta_rms_match parity, zero-delta guard,
     // 1. Pre-load `probeLoop` stamps `delta_rms_match` and isolates `scopeKey` even for the same spec.dir.
     var probe_false = try model_parse.parseConfig(io, gpa, model_dir);
     defer probe_false.deinit(gpa);
-    probe_false.loop.spec = .{ .enabled = true, .dir = dir_false, .depth = 3 };
+    probe_false.loop.spec = .{ .enabled = true, .dir = dir_false, .depth = 3, .cd_omega_given = true };
     dsv41_flags.probeLoop(io, &probe_false, model_dir, true);
     try testing.expect(probe_false.loop.probed);
     try testing.expect(!probe_false.loop.delta_rms_match);
 
     var probe_true = try model_parse.parseConfig(io, gpa, model_dir);
     defer probe_true.deinit(gpa);
-    probe_true.loop.spec = .{ .enabled = true, .dir = dir_true, .depth = 3 };
+    probe_true.loop.spec = .{ .enabled = true, .dir = dir_true, .depth = 3, .cd_omega_given = true };
     dsv41_flags.probeLoop(io, &probe_true, model_dir, true);
     try testing.expect(probe_true.loop.probed);
     try testing.expect(probe_true.loop.delta_rms_match);
@@ -4563,7 +4563,7 @@ test "dsv41 loop wire: calibrated LDLQ fold-dspark produces verified folded_dspa
         // once `stream_mtp_head` is enabled, and preserves `--no-mtp` parity when `stream_mtp_head == false`.
         var pre_cfg = srv.config;
         pre_cfg.stream_mtp_head = false;
-        pre_cfg.loop = .{ .spec = .{ .enabled = true, .dir = exp_path, .depth = 3 } };
+        pre_cfg.loop = .{ .spec = .{ .enabled = true, .dir = exp_path, .depth = 3, .cd_omega_given = true } };
         @import("dsv41_flags.zig").probeLoop(io, &pre_cfg, dir, true);
         try testing.expectEqual(@as(u32, 80), pre_cfg.loop.folded_dspark_rate_n);
         var no_mtp_post = pre_cfg;

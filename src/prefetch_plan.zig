@@ -40,14 +40,18 @@ pub const PrefetchCredit = struct {
     /// Whether the next job could read `bytes` whole: a prediction is worth making only then.
     pub fn affords(self: *const PrefetchCredit, bytes: u64) bool {
         const b: f64 = @floatFromInt(bytes);
-        return self.credit - self.reserved >= b and self.slice - self.reserved + self.share >= b;
+        // Tolerate sub-byte f64 rounding drift when `target_layers` fractional shares (`grant / target_layers`)
+        // sum back to `grant` (e.g. `7 * (b / 7.0) == b - 7e-12`).
+        const need = b * (1.0 - 1e-9);
+        return self.credit - self.reserved >= need and self.slice - self.reserved + self.share >= need;
     }
 
     /// Whether the next target layer can read `bytes` whole. When the round still holds `bytes` of unreserved credit
     /// but this layer's slice plus its share falls short, its unspent share carries into `slice` for a later layer.
     pub fn nextAffords(self: *PrefetchCredit, bytes: u64) bool {
         if (self.affords(bytes)) return true;
-        if (self.credit - self.reserved >= @as(f64, @floatFromInt(bytes))) self.slice += self.share;
+        const b: f64 = @floatFromInt(bytes);
+        if (self.credit - self.reserved >= b * (1.0 - 1e-9)) self.slice += self.share;
         return false;
     }
 
@@ -68,9 +72,10 @@ pub const PrefetchCredit = struct {
     /// Spends `bytes` when the job's slice and the credit both hold them whole.
     pub fn take(self: *PrefetchCredit, bytes: u64) bool {
         const b: f64 = @floatFromInt(bytes);
-        if (self.credit - self.reserved < b or self.slice - self.reserved < b) return false;
-        self.credit -= b;
-        self.slice -= b;
+        const need = b * (1.0 - 1e-9);
+        if (!(self.credit - self.reserved >= need) or !(self.slice - self.reserved >= need)) return false;
+        self.credit = @max(0, self.credit - b);
+        self.slice = @max(0, self.slice - b);
         return true;
     }
 };

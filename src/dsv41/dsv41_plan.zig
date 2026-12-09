@@ -2623,6 +2623,7 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     m.loop = null;
 
     var eng: expert_stream.Engine = undefined;
+    eng.layers = &.{};
     eng.plan = .{ .slots_per_layer = 32, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
     eng.geometry = .{ .layers = 2, .experts = 64, .hidden = 64, .intermediate = 64 };
     eng.kept = null;

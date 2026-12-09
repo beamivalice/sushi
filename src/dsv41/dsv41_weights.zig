@@ -435,13 +435,16 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
         };
         const g = if (shared) pair[0] else try ly.shared[0].apply(sc, h);
         const u = if (shared) pair[1] else try ly.shared[1].apply(sc, h);
-        const rows = dim(h, 0);
-        const act = if (sl.fused and mlx.streamIsGpu(sc.s) and sc.rows.i8_row32 and rows > NARROW_ROWS and rows <= JOINED_NARROW_ROWS and (sl.act == .bfloat16 or sl.act == .float32) and mlx.mlx_array_dtype(g) == sl.act and mlx.mlx_array_dtype(u) == sl.act) blk: {
-            const N = dim(g, 1);
-            const ones_buf: [JOINED_NARROW_ROWS]f32 = @splat(1.0);
-            const ones = try sc.floats(ones_buf[0..rows], &.{ci(rows)});
-            const act3 = try kernels.moeAct(sc, try sc.reshape(g, &.{ ci(rows), 1, ci(N) }), try sc.reshape(u, &.{ ci(rows), 1, ci(N) }), ones, sl.swiglu_limit);
-            break :blk try sc.reshape(act3, &.{ ci(rows), ci(N) });
+        const act = if (sl.fused and mlx.streamIsGpu(sc.s) and sc.rows.i8_row32 and (sl.act == .bfloat16 or sl.act == .float32)) act_blk: {
+            const rows = dim(h, 0);
+            if (rows > NARROW_ROWS and rows <= JOINED_NARROW_ROWS and mlx.mlx_array_dtype(g) == sl.act and mlx.mlx_array_dtype(u) == sl.act) {
+                const N = dim(g, 1);
+                const ones_buf: [JOINED_NARROW_ROWS]f32 = @splat(1.0);
+                const ones = try sc.floats(ones_buf[0..rows], &.{ci(rows)});
+                const act3 = try kernels.moeAct(sc, try sc.reshape(g, &.{ ci(rows), 1, ci(N) }), try sc.reshape(u, &.{ ci(rows), 1, ci(N) }), ones, sl.swiglu_limit);
+                break :act_blk try sc.reshape(act3, &.{ ci(rows), ci(N) });
+            }
+            break :act_blk try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
         } else try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
         if (sl.tap) |t| try t.input(t.ctx, sl.li, .shared_act, act);
         return ly.shared[2].apply(sc, act);

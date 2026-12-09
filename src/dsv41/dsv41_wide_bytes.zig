@@ -267,32 +267,47 @@ pub fn joinedProjectionBytes(c: *const Config, rows: u64) u64 {
     return t.bytes;
 }
 
-/// A stage's hyper-connection mixes on a wide block: `[L, (2 + hc) hc]` mixes, the split, the normed input, its eps; with
-/// `expand`, the stream expanded by the attention's output first, with the expand's chain (`expandChain`), which the
-/// layer's scope holds to its end.
+/// Whether `hcPreNax` / `hcPreExNax` serve wide forwards on this GPU (freeing `z`, `fns`, `col`, `rss` in a child
+/// scope before attention/MoE run).
+fn hcPreNaxActive(c: *const Config) bool {
+    return armsOf(c).grouped_heads and c.hc_mult == 4 and c.dim > 0 and c.dim <= 8192 and c.dim % 32 == 0 and (4 * c.dim) % 64 == 0 and sushi_exl3.device.current().has(.matrix_g17);
+}
+
+/// Whether `gateLogitsNax` serves wide router logits directly from BF16 without casting `[L, D]` / `[E, D]` to f32.
+fn gateNaxActive(c: *const Config) bool {
+    return armsOf(c).grouped_heads and c.experts <= 1024 and c.dim > 0 and c.dim % 8 == 0 and sushi_exl3.device.current().has(.matrix_g17);
+}
+
+/// A stage's hyper-connection mixes on a wide block: `[L, (2 + hc) hc]` mixes (freed inside `hcPreNax`/`hcPreExNax`
+/// when NAX wide HC serves), the split, the normed input, its eps; with `expand`, the stream expanded by the
+/// attention's output first, with the expand's chain (`expandChain`), which the layer's scope holds to its end.
 fn hcPre(t: *Tally, c: *const Config, L: u64, expand: bool) void {
     const hc: u64 = c.hc_mult;
     if (expand) {
         t.t(1, L * hc * c.dim * act);
         expandChain(t, c, L);
     }
-    t.t(1, L * (2 + hc) * hc * f32b);
+    if (!hcPreNaxActive(c)) t.t(1, L * (2 + hc) * hc * f32b);
     t.t(2, L * hc * f32b);
     t.t(1, L * hc * hc * f32b);
     t.t(1, L * c.dim * act);
     t.t(1, 8);
 }
 
-/// The router: the f32 input and weight, a tile of `gate_tile_rows` logits at a time and their concat, the picks and
-/// their weights.
+/// The router: `gateLogitsNax` emits `[L, E]` f32 directly from BF16; otherwise `gateLogitsWide` casts `[L, D]` and
+/// `[E, D]` to f32 and concats `gate_tile_rows` tiles, plus the picks and their weights.
 fn router(t: *Tally, c: *const Config, L: u64) void {
     const E: u64 = c.experts;
-    t.t(1, L * c.dim * f32b);
-    t.t(1, E * c.dim * f32b);
-    const T = cfg_mod.gate_tile_rows;
-    var lo: u64 = 0;
-    while (lo < L) : (lo += T) t.t(1, @min(T, L - lo) * E * f32b);
-    if (L > T) t.t(1, L * E * f32b);
+    if (gateNaxActive(c)) {
+        t.t(1, L * E * f32b);
+    } else {
+        t.t(1, L * c.dim * f32b);
+        t.t(1, E * c.dim * f32b);
+        const T = cfg_mod.gate_tile_rows;
+        var lo: u64 = 0;
+        while (lo < L) : (lo += T) t.t(1, @min(T, L - lo) * E * f32b);
+        if (L > T) t.t(1, L * E * f32b);
+    }
     t.t(2, L * c.top_k * 4);
     t.t(1, 4);
 }
@@ -378,8 +393,10 @@ fn attention(c: *const Config, li: usize, L: u64, p0: u64) u64 {
         const wo_b_dec = decodedTrunkWeight(c, L, wo_b_in, c.dim, 1);
         const wo_a_prep = prepPeakBytes(wo_a_i8, L, H * hd);
         const wo_b_prep = prepPeakBytes(wo_b_i8, L, wo_b_in);
-        const wo_a_peak = flat_bytes + stqProjPeak(wo_a_prep, wo_a_dec, oa_bytes, wo_a_i8 and wo_a_dec > 0);
-        const wo_b_peak = oa_bytes + mid_bytes + stqProjPeak(wo_b_prep, wo_b_dec, wo_b_out, wo_b_i8 and wo_b_dec > 0);
+        const wo_a_fused_i8 = wo_a_i8 and wo_a_dec > 0;
+        const wo_a_peak = flat_bytes + stqProjPeak(wo_a_prep, wo_a_dec, oa_bytes, wo_a_fused_i8);
+        // `linearGroupedRows` (`denseNaxI8FastFused(..., row_major = true)`) writes `mid` directly without a separate `oa`.
+        const wo_b_peak = oa_bytes + (if (wo_a_fused_i8) @as(u64, 0) else mid_bytes) + stqProjPeak(wo_b_prep, wo_b_dec, wo_b_out, wo_b_i8 and wo_b_dec > 0);
         out.bytes += @max(wo_a_peak, wo_b_peak);
     } else {
         const wo_b_in: u64 = c.o_groups * c.o_lora;
@@ -796,8 +813,9 @@ test "dsv41 wide attention prices one grouped head buffer across prefill spans" 
     const wo_a_i8 = trunkInt8Active(&c);
     const wo_a_dec = decodedTrunkWeight(&c, rows, 4096, 1024, 8);
     const wo_b_dec = decodedTrunkWeight(&c, rows, 8 * 1024, 5120, 1);
-    const wo_a_peak = stqProjPeak(prepPeakBytes(wo_a_i8, rows, 64 * 512), wo_a_dec, oa_bytes, wo_a_i8 and wo_a_dec > 0);
-    const wo_b_peak = 2 * oa_bytes + stqProjPeak(prepPeakBytes(wo_a_i8, rows, 8 * 1024), wo_b_dec, wo_b_out, wo_a_i8 and wo_b_dec > 0);
+    const wo_a_fused_i8 = wo_a_i8 and wo_a_dec > 0;
+    const wo_a_peak = stqProjPeak(prepPeakBytes(wo_a_i8, rows, 64 * 512), wo_a_dec, oa_bytes, wo_a_fused_i8);
+    const wo_b_peak = (if (wo_a_fused_i8) oa_bytes else 2 * oa_bytes) + stqProjPeak(prepPeakBytes(wo_a_i8, rows, 8 * 1024), wo_b_dec, wo_b_out, wo_a_i8 and wo_b_dec > 0);
     try std.testing.expectEqual(@as(u64, input_bytes + head_bytes + @max(wo_a_peak, wo_b_peak)), attention(&c, 0, rows, 0));
     // Below DENSE_I8_FAST_MIN_ROWS (32), decoded dense does not run; on release STQ with INT8 fast active,
     // L >= 32 bills 1-byte decoded int8 weight while routed still dominates attention for L >= 1024.

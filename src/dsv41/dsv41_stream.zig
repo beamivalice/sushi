@@ -2113,10 +2113,16 @@ test "dsv41 prefetch: experts read ahead leave the pool, the map and the slab by
     p.deinit();
     try testing.expectEqual(filled, ahead.engine.fill_experts_total);
     try testing.expectEqual(@as(u64, 3), ahead.engine.prefetcher.?.experts_read.load(.monotonic));
-    // Experts the pool holds are not read again.
-    ahead.engine.prefetch(layer, &cand, &ranked_scores, 2, 3, 2);
+    // Experts the pool holds are not read again, while remaining uncached candidates from `cand`
+    // (`7`, `2`) are prefetched when requested.
+    const held_cand = [_]u16{ 5, 1, 1, 6 };
+    const held_scores = [_]f32{ 3.0, 2.0, 3.0, 2.0 };
+    ahead.engine.prefetch(layer, &held_cand, &held_scores, 2, 2, 2);
     ahead.engine.prefetchWait(layer);
     try testing.expectEqual(@as(u64, 3), ahead.engine.prefetcher.?.experts_read.load(.monotonic));
+    ahead.engine.prefetch(layer, &cand, &ranked_scores, 2, 3, 2);
+    ahead.engine.prefetchWait(layer);
+    try testing.expectEqual(@as(u64, 5), ahead.engine.prefetcher.?.experts_read.load(.monotonic));
 }
 
 test "dsv41 prefetch: decode steps and verify rounds with the pools read ahead give the bytes of a model that reads nothing ahead, through hits, misses and rebuilt layers (DSV41_STQ_TINY)" {
@@ -2327,9 +2333,13 @@ test "dsv41 prefetch: fractional per-layer share still schedules jobs across tar
     var frac: StqServed = undefined;
     try frac.init(dir, .bfloat16, true, true, 3, s);
     defer frac.deinit();
-    try enablePrefetch(&frac, 1, 8, 2);
+    try enablePrefetch(&frac, 2, 8, 2);
+    // Keep speculative prefetch active across all target layers on this 3/8-cached tiny fixture so
+    // the fractional per-layer credit accumulator reaches `min_bytes` without SpecGate cooldown,
+    // and use lead=2 so `settleRecordAt`'s in-flight slab guard (`pred_visit > latest_visit`) allows dispatch.
+    frac.m.route_spec_rebuilds = std.math.maxInt(u32);
     const pf = frac.engine.prefetcher.?;
-    const target_layers = frac.engine.prefetchTargets(1);
+    const target_layers = frac.engine.prefetchTargets(2);
     try testing.expect(target_layers >= 2);
     // Grant just enough for one expert across all target layers, so each layer's share is < min_bytes.
     const grant: f64 = @floatFromInt(pf.min_bytes);

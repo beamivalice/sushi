@@ -6474,12 +6474,16 @@ fn hcRmsSplit(sc: *Scope, mix: A, col: A, rss: A, norm_w: A, eps: A, L: usize, D
 }
 
 /// Fused wide NAX `hcMix + hcCollapse + rmsSplit` (no expand, `ex == null`).
+/// Runs `hcFnSplit` and the pre-RMS mix/collapse in a child scope so `fns`, `mix`, `col`, and `rss`
+/// are released immediately after `hcRmsSplit` instead of staying pinned across attention and MoE.
 pub fn hcPreNax(sc: *Scope, x: A, cpre: A, norm_w: A, hw: HcWeights, iters: usize, eps: A) !HcPreWideOut {
     const L = dim(x, 0);
     const D = dim(x, 2);
-    const fns = try hcFnSplit(sc, hw.fn_w);
+    var sub = sc.child();
+    defer sub.deinit();
+    const fns = try hcFnSplit(&sub, hw.fn_w);
     var mco: [3]A = undefined;
-    try launch(sc, &hc_mix_collapse_nax_def, &.{ x, fns, hw.scale, hw.base, eps, cpre }, &.{
+    try launch(&sub, &hc_mix_collapse_nax_def, &.{ x, fns, hw.scale, hw.base, eps, cpre }, &.{
         .{ .shape = &.{ ci(L), 24 }, .dt = .float32 },
         .{ .shape = &.{ ci(L), ci(D) }, .dt = .bfloat16 },
         .{ .shape = &.{ci(L)}, .dt = .float32 },
@@ -6489,20 +6493,25 @@ pub fn hcPreNax(sc: *Scope, x: A, cpre: A, norm_w: A, hw: HcWeights, iters: usiz
 }
 
 /// Fused wide NAX `hcExpand + hcMix + hcCollapse + rmsSplit` (`ex != null`).
+/// Runs `hcFnSplit` and the pre-RMS expand/mix/collapse in a child scope so only `x1` and `rso`
+/// outlive this call into the layer scope.
 pub fn hcPreExNax(sc: *Scope, x: A, y_in: A, spost: A, scomb: A, cpre: A, norm_w: A, hw: HcWeights, iters: usize, eps: A) !HcPreWideOut {
     const L = dim(x, 0);
     const D = dim(x, 2);
-    const y = if (mlx.mlx_array_dtype(y_in) == .bfloat16) y_in else try sc.astype(y_in, .bfloat16);
-    const fns = try hcFnSplit(sc, hw.fn_w);
+    var sub = sc.child();
+    defer sub.deinit();
+    const y = if (mlx.mlx_array_dtype(y_in) == .bfloat16) y_in else try sub.astype(y_in, .bfloat16);
+    const fns = try hcFnSplit(&sub, hw.fn_w);
     var mco: [4]A = undefined;
-    try launch(sc, &hc_expand_mix_collapse_nax_def, &.{ x, y, spost, scomb, fns, hw.scale, hw.base, eps, cpre }, &.{
+    try launch(&sub, &hc_expand_mix_collapse_nax_def, &.{ x, y, spost, scomb, fns, hw.scale, hw.base, eps, cpre }, &.{
         .{ .shape = &.{ ci(L), 24 }, .dt = .float32 },
         .{ .shape = &.{ ci(L), ci(D) }, .dt = .bfloat16 },
         .{ .shape = &.{ci(L)}, .dt = .float32 },
         .{ .shape = &.{ ci(L), 4, ci(D) }, .dt = .bfloat16 },
     }, .{ ((L + 15) / 16) * 256, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &mco);
+    const x1 = try sc.share(mco[3]);
     const rso = try hcRmsSplit(sc, mco[0], mco[1], mco[2], norm_w, eps, L, D, iters);
-    return .{ .h = rso[3], .x1 = mco[3], .sp = .{ .pre = rso[0], .post = rso[1], .comb = rso[2] } };
+    return .{ .h = rso[3], .x1 = x1, .sp = .{ .pre = rso[0], .post = rso[1], .comb = rso[2] } };
 }
 
 /// Whether `hcExpandFused` reproduces this GPU's `hcExpandOps` byte for byte; set by `probeHc`.

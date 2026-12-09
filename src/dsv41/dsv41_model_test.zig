@@ -2207,8 +2207,10 @@ test "dsv41 draftBatch: NAX dsparkAttention and batched Markov match solo NAX dr
             try testing.expectEqualSlices(u32, solo.ids, batched_nax[i].ids);
             try testing.expectEqual(solo.conf.len, batched_nax[i].conf.len);
             try testing.expectEqual(solo.logits.len, batched_nax[i].logits.len);
+            // On M5 NAX (`matmul.zig` #765), solo widths `<= 3` take SIMD `gemvWide` while batched width `7` routes
+            // to NAX `fused_nax`, crossing the same SIMD-vs-NAX boundary as `batched_ref` vs `batched_nax` below.
             for (solo.conf, batched_nax[i].conf) |w, g| {
-                try testing.expectApproxEqAbs(w, g, 2e-2 * @max(@as(f32, 1.0), @abs(w)));
+                try testing.expectApproxEqAbs(w, g, 5e-2 * @max(@as(f32, 1.0), @abs(w)));
             }
             // Step 0 shares identical prev = t1s[i] across NAX and non-NAX arms.
             try testing.expectApproxEqAbs(batched_ref[i].conf[0], batched_nax[i].conf[0], 5e-2 * @max(@as(f32, 1.0), @abs(batched_ref[i].conf[0])));
@@ -3137,6 +3139,9 @@ test "dsv41 fused prefill attention spans issue no standalone causal band" {
     defer sh.deinit(testing.allocator);
     const h = try sc.zeros(&.{ 32, ci(m.cfg.dim) }, m.act);
 
+    const saved_full_span = mla.attn_full_span_override;
+    mla.attn_full_span_override = false;
+    defer mla.attn_full_span_override = saved_full_span;
     try core.sync();
     const old_prof = core.kernel_prof_hook;
     core.kernel_prof_hook = true;
@@ -3172,6 +3177,9 @@ test "dsv41 grouped prefill heads reach the projection without a span join" {
     var rng = std.Random.DefaultPrng.init(317);
     for (vals) |*v| v.* = rng.random().float(f32) - 0.5;
     const h = try sc.astype(try sc.floats(vals, &.{ 43, ci(m.cfg.dim) }), m.act);
+    const saved_full_span = mla.attn_full_span_override;
+    mla.attn_full_span_override = false;
+    defer mla.attn_full_span_override = saved_full_span;
     var outputs: [2]A = undefined;
     for ([_]usize{ 43, 16 }, &outputs) |span, *out| {
         var st = try newState(m);
