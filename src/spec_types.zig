@@ -6,6 +6,7 @@ const mtp_mod = @import("mtp.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
 const spec_cost_gate = @import("spec_cost_gate.zig");
 const spec_kind = @import("spec_kind.zig");
+const spec_core = @import("spec/types.zig");
 
 /// A head's last healthy acceptance surface; it dies with the head, so a seed never crosses models.
 pub const EvSeed = struct { accept: [mtp_mod.MAX_DEPTH]f32, m_lo: u32 };
@@ -111,25 +112,9 @@ pub fn verifyRows2d(probs_all: mlx.mlx_array, m: u32, s: mlx.mlx_stream) !mlx.ml
     return out;
 }
 
-pub fn isEosId(id: u32, eos: []const u32) bool {
-    for (eos) |e| if (id == e) return true;
-    return false;
-}
-
-/// Truthy if the env var is exactly "1". Anything else (unset, "0", "true",
-/// "yes") is false — keep matching surface tight to avoid surprises.
-pub fn readEnvBool(name: [:0]const u8) bool {
-    const raw = std.c.getenv(name.ptr);
-    if (raw == null) return false;
-    const slice = std.mem.sliceTo(raw.?, 0);
-    return std.mem.eql(u8, slice, "1");
-}
-
-/// How far a head's position has drifted from where the next round would read it.
-pub fn headPositionDrift(pos_base: i64, seq_offset: usize, next_pos_offset: i64) i64 {
-    if (seq_offset == 0) return 0;
-    return next_pos_offset - (pos_base + @as(i64, @intCast(seq_offset)));
-}
+pub const isEosId = spec_core.isEosId;
+pub const readEnvBool = spec_core.readEnvBool;
+pub const headPositionDrift = spec_core.headPositionDrift;
 
 /// Adaptive (EV) controller gate — DEFAULT ON. SUSHI_MTP_ADAPTIVE=0
 /// reverts to the fixed-depth windowed controller for same-boot A/Bs.
@@ -175,17 +160,7 @@ pub const MTP_PRICE_WINDOW: u32 = spec_cost_gate.PRICE_WINDOW_LEN;
 pub const MtpEvCosts = spec_kind.MtpEvCosts;
 pub const MTP_EV_DEFAULT_COSTS = spec_kind.MTP_EV_DEFAULT_COSTS;
 
-/// One round's draft plan. `m_hi > m_lo` means "pay the chunk-A sync and
-/// extend to m_hi when the chain log-confidence clears tau_ln".
-pub const MtpRoundPlan = struct {
-    m_lo: u32,
-    m_hi: u32,
-    tau_ln: f32,
-    /// A width-trial round (single-chunk at m_lo+1, measuring the round
-    /// cost table): skipped by the regime gate, which compares shapes
-    /// at ONE base depth.
-    width_trial: bool = false,
-};
+pub const MtpRoundPlan = spec_core.MtpRoundPlan;
 
 /// Per-phase wall-time accumulator behind SUSHI_MTP_TRACE=1. Pure
 /// bookkeeping; `nextMtp` stamps phases with a Stopwatch and emits one

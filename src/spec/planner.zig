@@ -1,0 +1,1371 @@
+//! Rank 0 pure MLX-free speculative width pickers, online confidence calibration,
+//! solo verify-width policy (`SoloPolicy`), and grouped width allocator / scheduler state
+//! (`GroupSchedState`, `allocateGroupWidths*`, `pickPlannedTemplate`, `TemplateList`).
+const std = @import("std");
+const cost_model = @import("cost_model.zig");
+const mtp_lookup = @import("../mtp_lookup.zig");
+const spec_types = @import("types.zig");
+
+pub const MAX_ROWS = cost_model.MAX_ROWS;
+pub const MAX_DRAFTS = cost_model.MAX_DRAFTS;
+pub const Costs = cost_model.Costs;
+pub const max_rows = spec_types.max_rows;
+
+/// NaN/Inf-safe probability clamping into `[0, 1]`.
+pub fn unitProb(x: f64) f64 {
+    return if (std.math.isFinite(x)) std.math.clamp(x, 0.0, 1.0) else 0.0;
+}
+
+/// NaN/Inf-safe f32 probability clamping into `[0, 1]`.
+pub fn unitProbF32(x: f32) f32 {
+    return if (std.math.isFinite(x)) std.math.clamp(x, 0.0, 1.0) else 0.0;
+}
+
+/// Logistic sigmoid `1 / (1 + exp(-x))` for raw drafter confidence logits.
+pub fn sigmoidF32(x: f32) f32 {
+    return 1.0 / (1.0 + @exp(-x));
+}
+
+// ── Single-slot verify width picker & confidence calibration ──
+
+pub const Choice = struct {
+    /// Rows to verify, t1 included (1 = no draft is worth its row).
+    rows: u32,
+    /// Expected tokens the round emits.
+    tokens: f32,
+};
+
+/// A row count within this fraction of the best rate loses to the cheaper one: the model is not that
+/// exact, and a verify's cost is certain where its tokens are not.
+const ROW_TIE: f32 = 0.02;
+
+/// The row count with the best expected tokens per unit cost. `p[k]` is the probability that draft k is
+/// accepted given drafts 0..k-1 were.
+pub fn chooseRows(p: []const f32, costs: *const Costs) Choice {
+    const n: usize = @min(p.len, MAX_DRAFTS);
+    var tokens: [MAX_ROWS + 1]f32 = undefined;
+    tokens[1] = 1;
+    var alive: f32 = 1;
+    for (p[0..n], 0..) |pk, k| {
+        alive *= if (pk >= 0) @min(pk, 1) else 0;
+        tokens[k + 2] = tokens[k + 1] + alive;
+    }
+    return bestRows(&tokens, n, costs);
+}
+
+fn bestRows(tokens: *const [MAX_ROWS + 1]f32, n: usize, costs: *const Costs) Choice {
+    var best: f32 = 0;
+    for (1..n + 2) |r| best = @max(best, tokens[r] / costs[r]);
+    for (1..n + 2) |r| {
+        if (tokens[r] / costs[r] >= best * (1 - ROW_TIE)) return .{ .rows = @intCast(r), .tokens = tokens[r] };
+    }
+    return .{ .rows = 1, .tokens = 1 };
+}
+
+/// Probability that a draft is accepted given its predecessors were, by the drafter's confidence in it:
+/// online bins over `-log10(1 - conf)`, each pulled toward a logistic prior by a few pseudo-counts and
+/// forgetting its old rounds, so a change of content class re-calibrates in a few rounds.
+pub const Calibration = struct {
+    const BINS = 12;
+    const PER_UNIT: f32 = 4;
+    const PRIOR_WEIGHT: f32 = 3;
+    pub const KEEP: f32 = 0.97;
+
+    identity_prior: bool = false,
+    hit: [BINS]f32 = @splat(0),
+    seen: [BINS]f32 = @splat(0),
+
+    fn axis(conf: f32) f32 {
+        return -std.math.log10(@max(1 - std.math.clamp(conf, 0, 1), 1e-3));
+    }
+
+    pub fn bin(conf: f32) usize {
+        return @min(BINS - 1, @as(usize, @intFromFloat(axis(conf) * PER_UNIT)));
+    }
+
+    pub fn prior(conf: f32) f32 {
+        return 1 / (1 + @exp(-(-1.15 + 1.58 * axis(conf))));
+    }
+
+    pub fn probability(self: *const Calibration, conf: f32) f32 {
+        const b = bin(conf);
+        if (self.identity_prior) return std.math.clamp(conf + self.hit[b] / (self.seen[b] + PRIOR_WEIGHT), 0, 1);
+        return (self.hit[b] + PRIOR_WEIGHT * prior(conf)) / (self.seen[b] + PRIOR_WEIGHT);
+    }
+
+    pub fn observe(self: *Calibration, conf: f32, accepted: bool) void {
+        const b = bin(conf);
+        const outcome: f32 = if (accepted) 1 else 0;
+        const sample = if (self.identity_prior) outcome - conf else outcome;
+        self.hit[b] = self.hit[b] * KEEP + sample;
+        self.seen[b] = self.seen[b] * KEEP + 1;
+    }
+
+    pub fn observeRound(self: *Calibration, conf: []const f32, drafts: u32, accepted: u32) void {
+        const m: usize = @min(@min(drafts, conf.len), MAX_DRAFTS);
+        for (0..m) |k| {
+            if (k > accepted) break;
+            self.observe(conf[k], k < accepted);
+        }
+    }
+
+    pub fn observeTree(self: *Calibration, conf: []const f32, parents: []const i32, count: usize, accepted: []const u32) void {
+        var on_path: [16]bool = @splat(false);
+        for (accepted) |row| on_path[row] = true;
+        for (1..@min(count, @min(conf.len, 16))) |row| {
+            if (on_path[@intCast(parents[row])]) self.observe(conf[row], on_path[row]);
+        }
+    }
+};
+
+/// Identity-prior confidence calibration: 30 pseudo-counts per bin prevent 1-2 early misses
+/// from pushing calibrated confidence below the gain cutoff and starving recovery.
+pub fn identityCalibration() Calibration {
+    return .{ .identity_prior = true, .seen = @splat(30) };
+}
+
+/// Rows for a tree of drafts in the order taken (`parents[k]` is a draft index before k, or -1 under t1; `conf[k]`
+/// the drafter's probability of draft k among its siblings).
+pub fn chooseTreeRows(calib: *const Calibration, parents: []const i32, conf: []const f32, costs: *const Costs) Choice {
+    const n: usize = @min(@min(parents.len, conf.len), MAX_DRAFTS);
+    var tokens: [MAX_ROWS + 1]f32 = undefined;
+    var path: [MAX_DRAFTS]f32 = undefined;
+    tokens[1] = 1;
+    for (0..n) |k| {
+        const own = calib.probability(conf[k]);
+        path[k] = (if (own >= 0) @min(own, 1) else 0) * (if (parents[k] < 0) 1 else path[@intCast(parents[k])]);
+        tokens[k + 2] = tokens[k + 1] + path[k];
+    }
+    return bestRows(&tokens, n, costs);
+}
+
+pub fn pickTreeRows(calib: *const Calibration, parents: []const i32, conf: []const f32, min: u32, max: u32, costs: *const Costs) u32 {
+    return std.math.clamp(chooseTreeRows(calib, parents, conf, costs).rows, min, max);
+}
+
+pub fn pickRowsFor(calib: *const Calibration, conf: []const f32, min: u32, max: u32, costs: *const Costs) u32 {
+    var p: [MAX_DRAFTS]f32 = undefined;
+    const n = @min(conf.len, p.len);
+    for (conf[0..n], p[0..n]) |c, *out| out.* = calib.probability(c);
+    return std.math.clamp(chooseRows(p[0..n], costs).rows, min, max);
+}
+
+pub fn pickRows(calib: *const Calibration, conf: []const f32, min: u32, max: u32) u32 {
+    const costs = cost_model.ladder();
+    return pickRowsFor(calib, conf, min, max, &costs);
+}
+
+// ── Solo block-drafter verify-width policy ──
+
+/// The verify widths `--mtp-min-depth` / `--mtp-max-depth` leave a round: depth is the drafts a round verifies, so a
+/// width is depth + 1. A depth past the checkpoint's block clamps to it (`clamped`), never an error.
+pub const Range = struct {
+    min_rows: u32 = 1,
+    max_rows: u32,
+    clamped: bool = false,
+
+    pub fn of(b: spec_types.Bounds, block_drafts: u32) Range {
+        const cap = if (b.max == 0) block_drafts else @min(b.max, block_drafts);
+        if (b.pinned()) |d| {
+            const rows = @min(d, block_drafts) + 1;
+            return .{ .min_rows = rows, .max_rows = rows, .clamped = d > block_drafts };
+        }
+        const floor: u32 = if (b.min <= 1) 0 else @min(b.min, cap);
+        return .{ .min_rows = floor + 1, .max_rows = cap + 1, .clamped = (b.max > block_drafts) or (b.min > block_drafts) };
+    }
+
+    pub fn floored(self: Range) bool {
+        return self.min_rows > 1;
+    }
+};
+
+pub const SoloPolicy = struct {
+    pub const short_drafts: u32 = 2;
+    pub const draft_ladder = [_]u32{ 2, 5, 8, 12, 15 };
+    const ladder_up_thresh = [_]u32{ 2, 5, 7, 10, std.math.maxInt(u32) };
+    const ladder_down_thresh = [_]u32{ 0, 1, 4, 6, 9 };
+    const ladder_start_rung: u8 = 1;
+    const ladder_down_streak: u8 = 2;
+
+    pub const gate_cfg: cost_model.EpisodeConfig = .{
+        .episode_reprice = true,
+        .fast_backoff = .{},
+    };
+
+    low_stages: u2 = 0,
+    draft_rung: u8 = ladder_start_rung,
+    rung_low_streak: u8 = 0,
+    gate: cost_model.EpisodeGate = cost_model.EpisodeGate.init(gate_cfg),
+    calib: Calibration = identityCalibration(),
+    cost: cost_model.SoloCost = .{},
+    group_prior_hits: f32 = group_prior_init,
+    group_prior_trials: f32 = 1.0,
+    group_accept_prior: f32 = group_prior_init,
+    range: Range = .{ .max_rows = spec_types.default_block + 1 },
+
+    const group_prior_init: f32 = 0.75;
+    const group_prior_min: f32 = 0.05;
+    const group_prior_max: f32 = 0.98;
+    const group_prior_ema: f32 = 0.75;
+
+    pub fn init(bounds: spec_types.Bounds, block_drafts: u32) SoloPolicy {
+        return initWithPriors(bounds, block_drafts, null);
+    }
+
+    pub fn initWithPriors(bounds: spec_types.Bounds, block_drafts: u32, priors: ?cost_model.SoloCostPriors) SoloPolicy {
+        var p: SoloPolicy = .{ .range = Range.of(bounds, block_drafts) };
+        if (priors) |pr| {
+            p.cost = cost_model.SoloCost.fromPriors(pr);
+        }
+        return p;
+    }
+
+    fn ladderTopRung(max_drafts_allowed: u32) u8 {
+        for (draft_ladder, 0..) |w, i| {
+            if (w >= max_drafts_allowed) return @intCast(i);
+        }
+        return @intCast(draft_ladder.len - 1);
+    }
+
+    fn updateDraftLadder(self: *SoloPolicy, accepted: u32) void {
+        const max_d: u32 = self.range.max_rows -| 1;
+        if (max_d <= spec_types.default_block or self.range.min_rows != 1) return;
+        const top = ladderTopRung(max_d);
+        if (self.draft_rung > top) self.draft_rung = top;
+        const r = self.draft_rung;
+        if (r < top and accepted >= ladder_up_thresh[r]) {
+            self.draft_rung = r + 1;
+            self.rung_low_streak = 0;
+        } else if (r > 0 and accepted < ladder_down_thresh[r]) {
+            self.rung_low_streak +|= 1;
+            if (self.rung_low_streak >= ladder_down_streak) {
+                self.draft_rung = r - 1;
+                self.rung_low_streak = 0;
+            }
+        } else {
+            self.rung_low_streak = 0;
+        }
+    }
+
+    pub fn next(self: *SoloPolicy) cost_model.Action {
+        self.cost.tick();
+        if (self.range.floored()) return .round;
+        return self.gate.next();
+    }
+
+    pub fn draftLimit(self: *const SoloPolicy) ?u32 {
+        if (self.range.min_rows != 1) return null;
+        const max_d: u32 = self.range.max_rows -| 1;
+        if (max_d > spec_types.default_block) {
+            const top = ladderTopRung(max_d);
+            const r = @min(self.draft_rung, top);
+            return if (r >= top) null else draft_ladder[r];
+        }
+        return if (self.low_stages == 3) short_drafts else null;
+    }
+
+    pub fn draftCap(self: *const SoloPolicy, diag: spec_types.Diag, forced: ?usize, block_drafts: u32, rem_tokens: ?u32) ?u32 {
+        return switch (diag) {
+            .rows, .sweep => null,
+            .off, .log => {
+                var lim: ?u32 = if (forced == null) self.draftLimit() else null;
+                var cap_d: u32 = self.range.max_rows -| 1;
+                if (rem_tokens) |rem| cap_d = @min(cap_d, rem -| 1);
+                if (cap_d < block_drafts) {
+                    lim = if (lim) |l| @min(l, cap_d) else cap_d;
+                }
+                return lim;
+            },
+        };
+    }
+
+    pub fn rows(self: *const SoloPolicy, conf: []const f32) u32 {
+        var p: [MAX_DRAFTS]f32 = undefined;
+        const n = @min(conf.len, p.len);
+        for (conf[0..n], p[0..n]) |c, *o| o.* = self.calib.probability(sigmoidF32(c));
+        const costs = self.cost.costs();
+        const chosen = chooseRows(p[0..@min(n, self.range.max_rows - 1)], &costs).rows;
+        return std.math.clamp(chosen, self.range.min_rows, self.range.max_rows);
+    }
+
+    pub fn observeRound(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32, draft_ms: f32, verify_ms: f32) void {
+        var p: [MAX_DRAFTS]f32 = undefined;
+        const n = @min(conf.len, p.len);
+        for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoidF32(c);
+        self.low_stages = if (accepted < short_drafts) self.low_stages +| 1 else 0;
+        const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
+        self.updateDraftLadder(stage_accepted);
+        self.calib.observeRound(p[0..n], verified - 1, accepted);
+        self.cost.observeRound(verified, verify_ms, draft_ms);
+        const round_ms: f32 = draft_ms + verify_ms;
+        self.gate.observeRoundWithRef(round_ms, 1 + accepted, self.cost.plain_ms);
+    }
+
+    pub fn observeGroupedRound(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32) void {
+        var p: [MAX_DRAFTS]f32 = undefined;
+        const n = @min(conf.len, p.len);
+        for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoidF32(c);
+        self.low_stages = if (accepted < short_drafts) self.low_stages +| 1 else 0;
+        const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
+        self.updateDraftLadder(stage_accepted);
+        if (verified > 1) self.calib.observeRound(p[0..n], verified - 1, accepted);
+    }
+
+    pub fn observeGroupPrior(self: *SoloPolicy, hits: f32, trials: f32) void {
+        if (!std.math.isFinite(hits) or !std.math.isFinite(trials) or trials <= 0) return;
+        const h = std.math.clamp(hits, @as(f32, 0.0), trials);
+        self.group_prior_hits = self.group_prior_hits * group_prior_ema + h;
+        self.group_prior_trials = self.group_prior_trials * group_prior_ema + trials;
+        self.group_accept_prior = std.math.clamp(
+            self.group_prior_hits / self.group_prior_trials,
+            group_prior_min,
+            group_prior_max,
+        );
+    }
+
+    pub fn observePlain(self: *SoloPolicy, ms: f32) void {
+        self.cost.observePlain(ms);
+        self.gate.observePlain(ms);
+    }
+
+    pub fn observePipelinedPlain(self: *SoloPolicy, ms: f32) void {
+        self.cost.observePipelinedPlain(ms);
+        self.gate.observePlain(ms);
+    }
+
+    pub fn nextIsPlainAfter(self: *const SoloPolicy, steps: u32) bool {
+        if (self.range.floored()) return false;
+        return self.gate.nextIsPlainAfter(steps);
+    }
+
+    pub fn nextIsPlainAfterPlain(self: *const SoloPolicy) bool {
+        return self.nextIsPlainAfter(1);
+    }
+
+    pub fn resetGate(self: *SoloPolicy) void {
+        self.gate = cost_model.EpisodeGate.init(gate_cfg);
+    }
+};
+
+// ── Grouped width pickers, templates, and scheduler state ──
+
+/// Classifies why a slot ran a plain 1-row step after grouped drafting/width allocation.
+pub fn classifyGroupPlain(draft_idx: ?usize, slot_max_rows: usize, cap_blocked: bool) spec_types.PlainReason {
+    if (draft_idx == null or slot_max_rows <= 1) return .ineligible;
+    return if (cap_blocked) .cap else .gain;
+}
+
+/// Evaluates expected batch tokens/ms for candidate descending width `tpl` mapped onto `perm[0..n]`.
+pub fn expectedTemplateRate(
+    n: usize,
+    tpl: []const u16,
+    perm: []const usize,
+    probs: []const []const f32,
+    base_ms: f64,
+    row_ms: f64,
+) f64 {
+    if (!std.math.isFinite(base_ms) or !std.math.isFinite(row_ms) or row_ms < 0) return 0.0;
+    var total_rows: usize = 0;
+    var exp_tok: f64 = 0;
+    for (0..n) |k| {
+        const w: usize = tpl[k];
+        total_rows += w;
+        exp_tok += 1.0;
+        const orig = perm[k];
+        var surv: f64 = 1.0;
+        for (0..w -| 1) |j| {
+            const pj: f64 = if (j < probs[orig].len) unitProb(@floatCast(probs[orig][j])) else 0.0;
+            surv *= pj;
+            exp_tok += surv;
+        }
+    }
+    const exp_ms = base_ms + row_ms * @as(f64, @floatFromInt(total_rows -| n));
+    return exp_tok / @max(exp_ms, 1e-3);
+}
+
+pub fn pickPlannedTemplate(
+    n: usize,
+    templates: []const [max_rows]u16,
+    allowed: ?[]const bool,
+    perm: []const usize,
+    min_rows: []const usize,
+    max_rows_slot: []const usize,
+    probs: []const []const f32,
+    base_ms: f64,
+    row_ms: f64,
+    allow_plain: bool,
+) ?usize {
+    if (n == 0 or n > max_rows or !std.math.isFinite(base_ms) or !std.math.isFinite(row_ms) or row_ms < 0) return null;
+    const plain_rate = @as(f64, @floatFromInt(n)) / @max(base_ms, 1e-3);
+    const min_rate = if (allow_plain) plain_rate * 1.01 else 0.0;
+    var best: ?usize = null;
+    var best_rate: f64 = min_rate;
+    for ([_]bool{ true, false }) |enforce_min| {
+        for (templates, 0..) |tpl, ti| {
+            if (allowed) |al| if (!al[ti]) continue;
+            var fits = true;
+            for (0..n) |k| {
+                const orig = perm[k];
+                const w: usize = tpl[k];
+                if (w == 0 or w > max_rows_slot[orig]) {
+                    fits = false;
+                    break;
+                }
+                if (enforce_min and w < min_rows[orig]) {
+                    fits = false;
+                    break;
+                }
+            }
+            if (!fits) continue;
+            const rate = expectedTemplateRate(n, tpl[0..n], perm, probs, base_ms, row_ms);
+            if (rate > best_rate) {
+                best_rate = rate;
+                best = ti;
+            }
+        }
+        if (best != null or !enforce_min) break;
+    }
+    return best;
+}
+
+pub fn sortPermByDesired(n: usize, desired_rows: []const usize, prob_slices: []const []const f32, perm: []usize) void {
+    var i_sort: usize = 1;
+    while (i_sort < n) : (i_sort += 1) {
+        const key = perm[i_sort];
+        const key_w = desired_rows[key];
+        const key_p: f32 = if (prob_slices[key].len > 0) prob_slices[key][0] else 0.0;
+        var j_sort = i_sort;
+        while (j_sort > 0) : (j_sort -= 1) {
+            const prev = perm[j_sort - 1];
+            const prev_w = desired_rows[prev];
+            const prev_p: f32 = if (prob_slices[prev].len > 0) prob_slices[prev][0] else 0.0;
+            if (prev_w > key_w or (prev_w == key_w and prev_p >= key_p)) break;
+            perm[j_sort] = prev;
+        }
+        perm[j_sort] = key;
+    }
+}
+
+pub const TemplateList = struct {
+    dst: [][max_rows]u16,
+    count: usize = 0,
+    slots: usize,
+    lim: usize,
+    cap_w: usize,
+
+    pub fn add(self: *TemplateList, vals: []const u16) void {
+        if (self.count >= self.dst.len or vals.len != self.slots) return;
+        var sum: usize = 0;
+        var any_multi = false;
+        for (vals, 0..) |v, i| {
+            if (v == 0 or v > self.cap_w) return;
+            if (i > 0 and v > vals[i - 1]) return;
+            if (v >= 2) any_multi = true;
+            sum += v;
+        }
+        if (!any_multi or sum > self.lim) return;
+        for (0..self.count) |j| if (std.mem.eql(u16, self.dst[j][0..self.slots], vals)) return;
+        @memcpy(self.dst[self.count][0..self.slots], vals);
+        self.count += 1;
+    }
+
+    pub fn addFill(self: *TemplateList, k: usize, hi: u16) void {
+        if (k == 0 or k > self.slots) return;
+        var row: [max_rows]u16 = @splat(1);
+        @memset(row[0..k], hi);
+        self.add(row[0..self.slots]);
+    }
+
+    pub fn addUniform(self: *TemplateList, uniform_max: usize) void {
+        if (uniform_max < 2) return;
+        for (2..uniform_max + 1) |w| {
+            var row: [max_rows]u16 = @splat(@intCast(w));
+            self.add(row[0..self.slots]);
+        }
+    }
+
+    pub fn addTwoTier(self: *TemplateList, prefixes: []const [4]u16) void {
+        if (self.slots < 4) return;
+        for (prefixes) |prefix| {
+            var row: [max_rows]u16 = @splat(1);
+            @memcpy(row[0..4], &prefix);
+            self.add(row[0..self.slots]);
+        }
+    }
+};
+
+pub fn maxTemplateWidth(templates: []const [max_rows]u16, fallback: usize) usize {
+    var hi = fallback;
+    for (templates) |tpl| hi = @max(hi, tpl[0]);
+    return hi;
+}
+
+pub fn groupDraftWidthFrom(templates: []const [max_rows]u16, uniform_rows: usize, slots: usize) usize {
+    const max_w = maxTemplateWidth(templates, 0);
+    if (templates.len == 0 or max_w < 2 or slots == 0) return 0;
+    const share = uniform_rows -| 1;
+    const by_batch = (64 / slots) -| 1;
+    return @min(share, @min(max_w -| 1, by_batch));
+}
+
+pub fn joinedGroupProbeSlots(joined: usize, max_batch_slots: usize, out: *[max_rows]usize) []usize {
+    if (joined < 4) return out[0..0];
+    const max_sl = @min(@min(joined / 2, max_batch_slots), max_rows + 1);
+    if (max_sl < 2) return out[0..0];
+    var n: usize = 0;
+    for (2..max_sl + 1) |sl| {
+        out[n] = sl;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+pub const ProbeTemplatePicks = struct {
+    tis: [3]usize = @splat(0),
+    sums: [3]usize = @splat(0),
+    len: usize = 0,
+};
+
+pub fn selectGroupProbeTemplates(templates: []const [max_rows]u16, slots: usize, bf16_cap: ?usize) ProbeTemplatePicks {
+    if (templates.len == 0) return .{};
+    var best_sum: usize = 0;
+    var best_ti: usize = 0;
+    var widest_w: u16 = 0;
+    var widest_sum: usize = 0;
+    var widest_ti: usize = 0;
+    var bf16_sum: usize = 0;
+    var bf16_ti: usize = 0;
+    for (templates, 0..) |tpl, ti| {
+        var sum: usize = 0;
+        for (tpl[0..slots]) |w| sum += w;
+        if (sum > best_sum or (sum == best_sum and tpl[0] > templates[best_ti][0])) {
+            best_sum = sum;
+            best_ti = ti;
+        }
+        if (tpl[0] > widest_w or (tpl[0] == widest_w and sum > widest_sum)) {
+            widest_w = tpl[0];
+            widest_sum = sum;
+            widest_ti = ti;
+        }
+        if (bf16_cap) |cap| if (sum <= cap and (sum > bf16_sum or (sum == bf16_sum and tpl[0] > templates[bf16_ti][0]))) {
+            bf16_sum = sum;
+            bf16_ti = ti;
+        };
+    }
+    var out: ProbeTemplatePicks = .{
+        .tis = .{ best_ti, widest_ti, bf16_ti },
+        .sums = .{ best_sum, widest_sum, bf16_sum },
+        .len = 1,
+    };
+    if (templates[widest_ti][0] > templates[best_ti][0]) {
+        out.tis[out.len] = widest_ti;
+        out.sums[out.len] = widest_sum;
+        out.len += 1;
+    }
+    if (bf16_cap) |cap| if (best_sum > cap and bf16_sum > 0 and bf16_ti != best_ti and (out.len < 2 or bf16_ti != out.tis[1])) {
+        out.tis[out.len] = bf16_ti;
+        out.sums[out.len] = bf16_sum;
+        out.len += 1;
+    };
+    return out;
+}
+
+pub fn slotWantsGroupDraft(p: spec_types.SlotDraftPolicy) bool {
+    if (!p.eligible or p.rem_tokens <= 1) return false;
+    if (p.diag_rows) |r| return r > 1;
+    if (p.diag_sweep) return true;
+    return p.policy_max_rows > 1 and (p.policy_draft_limit orelse 1) > 0;
+}
+
+pub fn allocateGroupWidths(
+    n: usize,
+    cap: usize,
+    base_ms: f64,
+    row_ms: f64,
+    min_rows: []const usize,
+    max_rows_slot: []const usize,
+    probs: []const []const f32,
+    out_rows: []usize,
+) void {
+    allocateGroupWidthsWithCensus(n, cap, base_ms, row_ms, min_rows, max_rows_slot, probs, out_rows, null);
+}
+
+pub fn allocateGroupWidthsWithCensus(
+    n: usize,
+    cap: usize,
+    base_ms: f64,
+    row_ms: f64,
+    min_rows: []const usize,
+    max_rows_slot: []const usize,
+    probs: []const []const f32,
+    out_rows: []usize,
+    census: ?*spec_types.AllocCensus,
+) void {
+    if (census) |c| c.* = .{};
+    if (n == 0 or n > max_rows) return;
+    var total_rows: usize = 0;
+    var exp_tok: f64 = 0;
+    var surv: [max_rows]f64 = @splat(1.0);
+    for (0..n) |i| {
+        const rem_slots = n - 1 - i;
+        const cap_here = @max(@as(usize, 1), cap -| total_rows -| rem_slots);
+        const lo = @max(@as(usize, 1), @min(@min(min_rows[i], max_rows_slot[i]), cap_here));
+        out_rows[i] = lo;
+        total_rows += lo;
+        exp_tok += 1.0;
+        for (0..lo - 1) |j| {
+            const pj: f64 = if (j < probs[i].len) unitProb(@floatCast(probs[i][j])) else 0.0;
+            surv[i] *= pj;
+            exp_tok += surv[i];
+        }
+    }
+    if (!std.math.isFinite(row_ms) or row_ms <= 0) return;
+    const safe_base = if (std.math.isFinite(base_ms) and base_ms > 0) base_ms else 1e-3;
+    var exp_ms: f64 = safe_base + row_ms * @as(f64, @floatFromInt(total_rows -| n));
+    var pass_caps: [2]usize = undefined;
+    var n_passes: usize = 0;
+    if (cap > 2 * n) {
+        pass_caps[n_passes] = cap / n;
+        n_passes += 1;
+    }
+    pass_caps[n_passes] = std.math.maxInt(usize);
+    n_passes += 1;
+    for (pass_caps[0..n_passes]) |slot_cap| {
+        while (total_rows < cap) {
+            var best_i: ?usize = null;
+            var best_q: f64 = 0;
+            for (0..n) |i| {
+                const next_j = out_rows[i] - 1;
+                const slot_lim = @min(max_rows_slot[i], slot_cap);
+                if (out_rows[i] >= slot_lim or next_j >= probs[i].len) continue;
+                const pj: f64 = unitProb(@floatCast(probs[i][next_j]));
+                const q = surv[i] * pj;
+                if (q > best_q) {
+                    best_q = q;
+                    best_i = i;
+                }
+            }
+            const bi = best_i orelse break;
+            if (best_q * exp_ms <= exp_tok * row_ms) break;
+            surv[bi] = best_q;
+            out_rows[bi] += 1;
+            total_rows += 1;
+            exp_tok += best_q;
+            exp_ms += row_ms;
+        }
+    }
+    if (census) |c| if (total_rows >= cap) {
+        var sim_rows: [max_rows]usize = undefined;
+        @memcpy(sim_rows[0..n], out_rows[0..n]);
+        while (true) {
+            var best_i: ?usize = null;
+            var best_q: f64 = 0;
+            for (0..n) |i| {
+                const next_j = sim_rows[i] - 1;
+                if (sim_rows[i] >= max_rows_slot[i] or next_j >= probs[i].len) continue;
+                const pj: f64 = unitProb(@floatCast(probs[i][next_j]));
+                const q = surv[i] * pj;
+                if (q > best_q) {
+                    best_q = q;
+                    best_i = i;
+                }
+            }
+            const bi = best_i orelse break;
+            if (best_q * exp_ms <= exp_tok * row_ms) break;
+            if (out_rows[bi] == 1 and sim_rows[bi] == 1) {
+                c.cap_blocked_first_draft[bi] = true;
+            }
+            c.refused_drafts[bi] += 1;
+            c.refused_exp_tok[bi] += best_q;
+            surv[bi] = best_q;
+            sim_rows[bi] += 1;
+            exp_tok += best_q;
+            exp_ms += row_ms;
+        }
+    };
+}
+
+pub fn expectedAllocationRate(
+    cost: *const cost_model.GroupCost,
+    n: usize,
+    rows: []const usize,
+    probs: []const []const f32,
+) f64 {
+    return expectedAllocationRateWithDraft(cost, n, rows, probs, 0.0);
+}
+
+pub fn expectedAllocationRateWithDraft(
+    cost: *const cost_model.GroupCost,
+    n: usize,
+    rows: []const usize,
+    probs: []const []const f32,
+    draft_ms: f64,
+) f64 {
+    if (n == 0 or n > max_rows or rows.len < n or probs.len < n) return 0.0;
+    var total_rows: usize = 0;
+    var exp_tok: f64 = 0.0;
+    for (0..n) |i| {
+        const w = rows[i];
+        total_rows += w;
+        exp_tok += 1.0;
+        var surv: f64 = 1.0;
+        for (0..w -| 1) |j| {
+            const pj: f64 = if (j < probs[i].len) unitProb(@floatCast(probs[i][j])) else 0.0;
+            surv *= pj;
+            exp_tok += surv;
+        }
+    }
+    const extra_draft = if (std.math.isFinite(draft_ms) and draft_ms > 0.0) draft_ms else 0.0;
+    const exp_ms = cost.expectedMs(n, total_rows) + extra_draft;
+    if (!std.math.isFinite(exp_ms) or exp_ms <= 0) return 0.0;
+    return exp_tok / @max(exp_ms, 1e-3);
+}
+
+pub fn allocationBeatsPlainWithDraft(
+    cost: *const cost_model.GroupCost,
+    n: usize,
+    rows: []const usize,
+    probs: []const []const f32,
+    draft_ms: f64,
+) bool {
+    if (n == 0 or n > max_rows or rows.len < n or probs.len < n) return false;
+    var total_rows: usize = 0;
+    for (rows[0..n]) |w| total_rows += w;
+    if (total_rows <= n) return false;
+    const base_ms = cost.plainAt(n);
+    if (!std.math.isFinite(base_ms) or base_ms <= 0.0) return true;
+    const plain_rate = @as(f64, @floatFromInt(n)) / @max(base_ms, 1e-3);
+    return expectedAllocationRateWithDraft(cost, n, rows, probs, draft_ms) > plain_rate;
+}
+
+pub fn predraftBatchProfitable(
+    cost: *const cost_model.GroupCost,
+    n: usize,
+    cap: usize,
+    priors: []const f32,
+    max_d: []const usize,
+    draft_margin: f64,
+) bool {
+    const n_cand = @min(priors.len, max_d.len);
+    if (n == 0 or n > max_rows or cap <= n or n_cand == 0) return false;
+    const base_ms = cost.plainAt(n);
+    if (!std.math.isFinite(base_ms) or base_ms <= 0.0 or !std.math.isFinite(cost.row_ms) or cost.row_ms <= 0.0) return true;
+    const plain_rate = @as(f64, @floatFromInt(n)) / @max(base_ms, 1e-3);
+    const q_min = plain_rate * cost.row_ms;
+    const draft_ms = if (std.math.isFinite(cost.draft_ms) and cost.draft_ms > 0.0) cost.draft_ms else 0.0;
+    const m = if (std.math.isFinite(draft_margin)) std.math.clamp(draft_margin, 0.0, 1.0) else 1.0;
+    const q_draft = plain_rate * draft_ms * m;
+
+    const m_cand = @min(n_cand, max_rows);
+    var surv: [max_rows]f64 = @splat(1.0);
+    var clamped: [max_rows]f64 = @splat(0.0);
+    var used_d: [max_rows]usize = @splat(0);
+    for (0..m_cand) |k| {
+        clamped[k] = if (std.math.isFinite(priors[k])) std.math.clamp(@as(f64, priors[k]), 0.05, 0.98) else 0.75;
+    }
+
+    const extra_cap = cap - n;
+    var extra_used: usize = 0;
+    var surplus: f64 = 0.0;
+    while (extra_used < extra_cap) {
+        var best_k: ?usize = null;
+        var best_q: f64 = q_min;
+        for (0..m_cand) |k| {
+            if (used_d[k] >= max_d[k]) continue;
+            const q = surv[k] * clamped[k];
+            if (q > best_q) {
+                best_q = q;
+                best_k = k;
+            }
+        }
+        const bk = best_k orelse break;
+        surv[bk] = best_q;
+        used_d[bk] += 1;
+        extra_used += 1;
+        surplus += best_q - q_min;
+        if (surplus > q_draft) return true;
+    }
+    return surplus > q_draft;
+}
+
+pub fn allocateGroupWidthsPiecewise(
+    cost: *const cost_model.GroupCost,
+    n: usize,
+    cap: usize,
+    min_rows: []const usize,
+    max_rows_slot: []const usize,
+    probs: []const []const f32,
+    out_rows: []usize,
+) void {
+    if (n == 0 or n > max_rows) return;
+    const cliff = cost.cliff_rows;
+    if (cliff == 0 or n > cliff or cap <= cliff) {
+        allocateGroupWidths(n, cap, cost.plainAt(n), cost.row_ms, min_rows, max_rows_slot, probs, out_rows);
+        return;
+    }
+
+    var min_sum: usize = 0;
+    for (0..n) |i| {
+        min_sum += @max(@as(usize, 1), @min(min_rows[i], max_rows_slot[i]));
+    }
+
+    const base_ms = cost.plainAt(n);
+    var wide_rows: [max_rows]usize = @splat(1);
+    allocateGroupWidths(n, cap, base_ms + cost.cliff_ms, cost.wide_row_ms, min_rows, max_rows_slot, probs, wide_rows[0..n]);
+    if (min_sum > cliff) {
+        @memcpy(out_rows[0..n], wide_rows[0..n]);
+        return;
+    }
+
+    var narrow_rows: [max_rows]usize = @splat(1);
+    allocateGroupWidths(n, cliff, base_ms, cost.row_ms, min_rows, max_rows_slot, probs, narrow_rows[0..n]);
+
+    var wide_total: usize = 0;
+    for (wide_rows[0..n]) |w| wide_total += w;
+    if (wide_total > cliff) {
+        const rate_narrow = expectedAllocationRate(cost, n, narrow_rows[0..n], probs);
+        const rate_wide = expectedAllocationRate(cost, n, wide_rows[0..n], probs);
+        if (rate_wide > rate_narrow) {
+            @memcpy(out_rows[0..n], wide_rows[0..n]);
+            return;
+        }
+    }
+    @memcpy(out_rows[0..n], narrow_rows[0..n]);
+}
+
+/// Deferred end-of-tick observation captured before sampling/token emit and finalized via `completePendingTick`.
+pub const PendingTickObs = union(enum) {
+    plain: struct {
+        n: usize,
+        round_draft_ms: ?f64,
+        fill_ms: ?f64 = null,
+        lookup_plain: bool = false,
+        predraft_plain: bool = false,
+        epoch_moved: bool,
+    },
+    verify: struct {
+        n: usize,
+        total_rows: usize,
+        draft_ms: f64,
+        verify_only_ms: f64,
+        finish_overhead_ms: f64,
+        fill_ms: ?f64 = null,
+        pre_ns: u64,
+        total_tokens: u32,
+        any_forced: bool,
+        lookup_only: bool = false,
+        epoch_moved: bool,
+    },
+};
+
+pub fn initGroupGates() [max_rows + 1]cost_model.EpisodeGate {
+    var gates: [max_rows + 1]cost_model.EpisodeGate = @splat(cost_model.EpisodeGate.init(.{ .episode_reprice = true }));
+    for (&gates, 0..) |*g, n| {
+        g.reprobe_scale = @max(@as(u32, 1), @as(u32, @intCast(n)));
+    }
+    return gates;
+}
+
+pub const CopyAcceptTracker = struct {
+    pub const prior_prob: f32 = 0.92;
+    pub const strong_bonus: f32 = 0.04;
+    pub const min_prob: f32 = 0.25;
+    pub const max_prob: f32 = 0.98;
+    const prior_weight: f32 = 8.0;
+    const decay: f32 = 0.90;
+
+    hits: f32 = prior_prob * prior_weight,
+    trials: f32 = prior_weight,
+
+    pub fn probability(self: *const CopyAcceptTracker, strong: bool) f32 {
+        const base = if (self.trials > 0 and std.math.isFinite(self.hits) and std.math.isFinite(self.trials))
+            std.math.clamp(self.hits / self.trials, min_prob, max_prob)
+        else
+            prior_prob;
+        return if (strong) @min(max_prob, base + strong_bonus) else base;
+    }
+
+    pub fn observe(self: *CopyAcceptTracker, verified_drafts: usize, accepted: u32) void {
+        if (verified_drafts == 0) return;
+        const acc = @min(@as(usize, accepted), verified_drafts);
+        const t = @min(acc + 1, verified_drafts);
+        self.hits = self.hits * decay + @as(f32, @floatFromInt(acc));
+        self.trials = self.trials * decay + @as(f32, @floatFromInt(t));
+    }
+};
+
+pub const GroupCopyResult = struct {
+    len: usize = 0,
+    strong: bool = false,
+};
+
+pub const GroupCopyOpts = struct {
+    verify_rows_cap: usize,
+    rem_tokens: usize,
+    cap: usize,
+    n: usize,
+    stage_max_d: usize,
+    min_d: usize,
+    copy_narrow: usize,
+    max_drafts_cap: usize,
+    copy_only: bool = false,
+};
+
+pub fn dsparkDraftCapWithCopy(cap: usize, n: usize, n_dspark: usize, copy_draft_lens: []const usize) usize {
+    const avail = cap -| n;
+    if (avail == 0 or n_dspark == 0) return 0;
+    if (copy_draft_lens.len == 0) return @min(cap, @max(n_dspark, avail));
+    const n_total = n_dspark + copy_draft_lens.len;
+    const fair_share = @max(@as(usize, 1), avail / n_total);
+    var copy_reserved: usize = 0;
+    for (copy_draft_lens) |cl| copy_reserved += @min(cl, fair_share);
+    return @min(cap, @max(n_dspark, avail -| copy_reserved));
+}
+
+pub fn probeGroupCopy(
+    idx: *const mtp_lookup.Index,
+    t1: u32,
+    backoff: *mtp_lookup.CopyBackoff,
+    opts: GroupCopyOpts,
+    out_drafts: []u32,
+) GroupCopyResult {
+    const copy_cap = @min(
+        @min(out_drafts.len, opts.max_drafts_cap),
+        @min(opts.rem_tokens -| 1, @min(opts.verify_rows_cap -| 1, opts.cap -| opts.n)),
+    );
+    if (copy_cap == 0) return .{};
+    const min_copy: usize = if (opts.copy_only)
+        @max(@min(copy_cap, 2), opts.min_d)
+    else
+        @max(@min(opts.stage_max_d, 3), opts.min_d);
+    if (min_copy == 0 or copy_cap < min_copy) return .{};
+
+    const match = idx.matchBest(t1, @intCast(copy_cap)) orelse return .{};
+    const available = idx.copyAvailable(t1, match, min_copy - 1);
+    if (available < min_copy) return .{};
+
+    const strong = match.suffix >= mtp_lookup.STRONG_SUFFIX;
+    const width_cap = if (strong) copy_cap else @min(copy_cap, opts.copy_narrow);
+    const n_copy = @min(available, backoff.width(width_cap, opts.copy_narrow));
+    const min_accept = @max(opts.min_d, @min(min_copy, 2));
+    if (n_copy < min_accept or !backoff.take()) return .{};
+
+    @memcpy(out_drafts[0..n_copy], match.draft[0..n_copy]);
+    return .{ .len = n_copy, .strong = strong };
+}
+
+pub fn probeGroupCopyExtend(
+    idx: *const mtp_lookup.Index,
+    tail_ids: []const u32,
+    block: usize,
+    verify_rows_cap: usize,
+    rem_tokens: usize,
+    cap: usize,
+    n: usize,
+    max_drafts_cap: usize,
+    out_extra: []u32,
+) GroupCopyResult {
+    const rows = tail_ids.len;
+    if (rows < mtp_lookup.NGRAM or out_extra.len == 0) return .{};
+    const max_total_rows = @min(
+        @min(max_drafts_cap + 1, rem_tokens),
+        @min(verify_rows_cap, (cap -| n) + 1),
+    );
+    if (max_total_rows <= rows) return .{};
+    const extra = @min(@min(max_total_rows - rows, rows - 1), out_extra.len);
+    if (extra == 0) return .{};
+
+    const match = idx.matchTail(tail_ids, @intCast(extra)) orelse return .{};
+    const min_suffix: u32 = if (rows - 1 >= block and rows > mtp_lookup.NGRAM)
+        @intCast(rows - 1)
+    else
+        @max(@as(u32, @intCast(rows - 1)), mtp_lookup.MIN_SUFFIX);
+    if (match.suffix < min_suffix or match.draft.len == 0) return .{};
+
+    @memcpy(out_extra[0..match.draft.len], match.draft);
+    return .{ .len = match.draft.len, .strong = match.suffix >= mtp_lookup.STRONG_SUFFIX };
+}
+
+pub const GroupSchedState = struct {
+    pub const plain_gain_probe_interval: u32 = 8;
+    pub const streamed_plain_gain_probe_interval: u32 = 3;
+    pub const predraft_slot_margin: f64 = 0.85;
+    pub const predraft_draft_margin: f64 = 0.85;
+    pub const predraft_probe_interval: u32 = 10;
+    pub const plain_gain_probe_min_prob: f32 = 0.35;
+
+    inited: bool = false,
+    gates: [max_rows + 1]cost_model.EpisodeGate = initGroupGates(),
+    cost: cost_model.GroupCost = .{},
+    calib: Calibration = identityCalibration(),
+    copy_accept: CopyAcceptTracker = .{},
+    draft_rr: usize = 0,
+    plain_gain_streak: u32 = 0,
+    plain_gain_probed: bool = false,
+    plain_gain_probe_lost: bool = false,
+    predraft_skip_streak: u32 = 0,
+    predraft_probed: bool = false,
+    predraft_slot_probe_ticks: u32 = 0,
+    tick_all_copy: bool = false,
+    tick_predraft_skip: bool = false,
+    rows_logged: bool = false,
+    group_logged: bool = false,
+    pending_tick_obs: ?PendingTickObs = null,
+
+    pub fn ensure(self: *GroupSchedState, policy: cost_model.CostPolicy, resident: bool) void {
+        if (self.inited) return;
+        self.inited = true;
+        self.gates = initGroupGates();
+        self.cost = cost_model.GroupCost.forLoad(policy, resident);
+        self.calib = identityCalibration();
+        self.copy_accept = .{};
+        self.draft_rr = 0;
+        self.plain_gain_streak = 0;
+        self.plain_gain_probed = false;
+        self.plain_gain_probe_lost = false;
+        self.predraft_skip_streak = 0;
+        self.predraft_probed = false;
+        self.predraft_slot_probe_ticks = 0;
+        self.tick_all_copy = false;
+        self.tick_predraft_skip = false;
+        self.rows_logged = false;
+        self.group_logged = false;
+        self.pending_tick_obs = null;
+    }
+
+    pub fn resetPlainGain(self: *GroupSchedState) void {
+        self.plain_gain_streak = 0;
+        self.plain_gain_probed = false;
+        self.plain_gain_probe_lost = false;
+    }
+
+    pub fn resetPredraftGate(self: *GroupSchedState) void {
+        self.predraft_skip_streak = 0;
+        self.predraft_probed = false;
+        self.predraft_slot_probe_ticks = 0;
+    }
+
+    pub fn plainGainProbeInterval(self: *const GroupSchedState) u32 {
+        return if (self.cost.stream_mode and self.cost.robustOutlierOn())
+            streamed_plain_gain_probe_interval
+        else
+            plain_gain_probe_interval;
+    }
+
+    pub fn predraftGatingReady(self: *const GroupSchedState, n: usize) bool {
+        return self.cost.stream_mode and n >= 2 and self.cost.plainReady(n) and self.cost.verifyReady();
+    }
+
+    pub fn shouldSkipPredraftBatch(
+        self: *GroupSchedState,
+        n: usize,
+        cap: usize,
+        priors: []const f32,
+        max_d: []const usize,
+        any_forced: bool,
+    ) bool {
+        if (any_forced or !self.predraftGatingReady(n)) {
+            self.predraft_skip_streak = 0;
+            self.predraft_probed = false;
+            return false;
+        }
+        if (predraftBatchProfitable(&self.cost, n, cap, priors, max_d, predraft_draft_margin)) {
+            self.predraft_skip_streak = 0;
+            self.predraft_probed = false;
+            return false;
+        }
+        if (self.gates[n].trial and self.gates[n].window == 0) {
+            self.predraft_skip_streak = 0;
+            self.predraft_probed = true;
+            return false;
+        }
+        self.predraft_skip_streak +|= 1;
+        if (self.predraft_skip_streak >= predraft_probe_interval) {
+            self.predraft_skip_streak = 0;
+            self.predraft_probed = true;
+            return false;
+        }
+        self.predraft_probed = false;
+        return true;
+    }
+
+    pub fn predraftSlotMinPrior(self: *GroupSchedState, n: usize, any_forced: bool) f64 {
+        if (any_forced or !self.predraftGatingReady(n) or self.predraft_probed) return 0.0;
+        self.predraft_slot_probe_ticks +%= 1;
+        if ((self.predraft_slot_probe_ticks % predraft_probe_interval) == 0) return 0.0;
+        return self.cost.minRowAcceptProb(n) * predraft_slot_margin;
+    }
+
+    pub fn maybeProbePlainGain(
+        self: *GroupSchedState,
+        n: usize,
+        cap: usize,
+        max_rows_slot: []const usize,
+        prob_slices: []const []const f32,
+        final_rows: []usize,
+    ) bool {
+        if (n == 0 or n > max_rows) return false;
+        var total_rows: usize = 0;
+        for (final_rows[0..n]) |w| total_rows += w;
+        const avail = cap -| total_rows;
+        if (avail == 0) {
+            self.plain_gain_streak = 0;
+            return false;
+        }
+
+        var has_candidate = false;
+        for (0..n) |i| {
+            if (final_rows[i] == 0 or final_rows[i] >= max_rows_slot[i]) continue;
+            const next_j = final_rows[i] - 1;
+            if (next_j >= prob_slices[i].len) continue;
+            if (unitProbF32(prob_slices[i][next_j]) >= plain_gain_probe_min_prob) {
+                has_candidate = true;
+                break;
+            }
+        }
+        if (!has_candidate) {
+            self.plain_gain_streak = 0;
+            return false;
+        }
+        self.plain_gain_streak +|= 1;
+        if (self.plain_gain_streak < self.plainGainProbeInterval()) return false;
+        self.plain_gain_streak = 0;
+
+        const target_extra = @min(avail, @max(@as(usize, 2), (n * 3 + 3) / 4));
+        var surv: [max_rows]f64 = @splat(1.0);
+        for (0..n) |i| {
+            for (0..final_rows[i] -| 1) |j| {
+                const pj: f64 = if (j < prob_slices[i].len) unitProb(@floatCast(prob_slices[i][j])) else 0.0;
+                surv[i] *= pj;
+            }
+        }
+        var added: usize = 0;
+        while (added < target_extra) {
+            var best_i: ?usize = null;
+            var best_q: f64 = 0.0;
+            for (0..n) |k| {
+                const i = ((self.draft_rr % n) + k) % n;
+                if (final_rows[i] == 0 or final_rows[i] >= max_rows_slot[i]) continue;
+                const next_j = final_rows[i] - 1;
+                if (next_j >= prob_slices[i].len) continue;
+                const q = surv[i] * unitProb(@floatCast(prob_slices[i][next_j]));
+                if (q > best_q) {
+                    best_q = q;
+                    best_i = i;
+                }
+            }
+            const bi = best_i orelse break;
+            if (best_q < @as(f64, plain_gain_probe_min_prob)) break;
+            surv[bi] = best_q;
+            final_rows[bi] += 1;
+            added += 1;
+        }
+        if (added > 0) self.plain_gain_probed = true;
+        return added > 0;
+    }
+
+    pub fn resetGateOnBatchChange(self: *GroupSchedState, n: usize, sig: u64) void {
+        if (n == 0 or n > max_rows) return;
+        const batch_changed = sig != self.gates[n].batch_sig;
+        const was_plain = self.gates[n].mode == .plain;
+        self.gates[n].resetOnBatchChange(sig);
+        if (was_plain and self.gates[n].mode != .plain) self.resetPlainGain();
+        if (batch_changed) self.resetPredraftGate();
+    }
+
+    pub fn copyOnlyAllowedDuringPlain(self: *const GroupSchedState, n: usize) bool {
+        if (n == 0 or n > max_rows) return false;
+        return self.gates[n].mode == .plain and self.gates[n].plain_tokens >= 3 *| @as(u32, @intCast(n));
+    }
+
+    pub fn observeVerify(
+        self: *GroupSchedState,
+        n: usize,
+        total_rows: usize,
+        draft_ms: f64,
+        verify_only_ms: f64,
+        finish_overhead_ms: f64,
+        total_tokens: u32,
+        any_forced: bool,
+        epoch_moved: bool,
+    ) void {
+        self.observeVerifyWithLookup(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, false, epoch_moved);
+    }
+
+    pub fn observeVerifyWithLookup(
+        self: *GroupSchedState,
+        n: usize,
+        total_rows: usize,
+        draft_ms: f64,
+        verify_only_ms: f64,
+        finish_overhead_ms: f64,
+        total_tokens: u32,
+        any_forced: bool,
+        lookup_only: bool,
+        epoch_moved: bool,
+    ) void {
+        self.observeVerifyWithLookupFill(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, null, total_tokens, any_forced, lookup_only, epoch_moved);
+    }
+
+    pub fn observeVerifyWithLookupFill(
+        self: *GroupSchedState,
+        n: usize,
+        total_rows: usize,
+        draft_ms: f64,
+        verify_only_ms: f64,
+        finish_overhead_ms: f64,
+        fill_ms: ?f64,
+        total_tokens: u32,
+        any_forced: bool,
+        lookup_only: bool,
+        epoch_moved: bool,
+    ) void {
+        const was_probe = self.plain_gain_probed;
+        self.plain_gain_probed = false;
+        self.predraft_probed = false;
+        if (epoch_moved or n == 0 or n > max_rows) return;
+        const prev_row_ms = self.cost.row_ms;
+        const plain_ready = !self.cost.policy.require_measured_plain or self.cost.plain_ms[n] > 0;
+        self.cost.observeVerifyWithFill(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms, fill_ms);
+        if (!lookup_only) self.predraft_skip_streak = 0;
+        if (!was_probe) {
+            self.plain_gain_streak = 0;
+            self.plain_gain_probe_lost = false;
+        } else if (self.cost.row_ms < prev_row_ms - 1e-6) {
+            self.plain_gain_probe_lost = false;
+        }
+        if (!any_forced and total_tokens > 0) {
+            if (lookup_only) {
+                self.gates[n].observeLookup(total_tokens);
+                return;
+            }
+            const round_ms = draft_ms + verify_only_ms + finish_overhead_ms;
+            if (std.math.isFinite(draft_ms) and draft_ms >= 0 and
+                std.math.isFinite(verify_only_ms) and verify_only_ms >= 0 and
+                std.math.isFinite(finish_overhead_ms) and finish_overhead_ms >= 0 and
+                std.math.isFinite(round_ms) and round_ms > 0)
+            {
+                const gate = &self.gates[n];
+                const lost = if (gate.serial_ms) |serial|
+                    cost_model.Profitability.msPerTokLoses(round_ms, @floatFromInt(total_tokens), serial, gate.cfg.margin)
+                else
+                    false;
+                gate.observeRound(round_ms, total_tokens);
+                if (gate.mode == .plain) {
+                    self.resetPlainGain();
+                    self.resetPredraftGate();
+                } else if (was_probe) {
+                    if (lost and plain_ready and self.cost.row_ms >= prev_row_ms - 1e-6) {
+                        self.plain_gain_probe_lost = true;
+                    } else if (!lost or self.cost.row_ms < prev_row_ms - 1e-6) {
+                        self.plain_gain_probe_lost = false;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn observePlainLookupWithFill(self: *GroupSchedState, n: usize, ms: f64, fill_ms: ?f64, epoch_moved: bool) void {
+        self.predraft_probed = false;
+        if (epoch_moved or n == 0 or n > max_rows) return;
+        if (!std.math.isFinite(ms) or ms <= 0) return;
+        self.cost.observePlainWithFill(n, ms, fill_ms);
+        self.gates[n].observeLookup(@intCast(n));
+    }
+
+    pub fn observePlainPredraft(self: *GroupSchedState, n: usize, ms: f64, fill_ms: ?f64, epoch_moved: bool) void {
+        self.predraft_probed = false;
+        if (epoch_moved or n == 0 or n > max_rows) return;
+        if (!std.math.isFinite(ms) or ms <= 0) return;
+        const allow_drift = self.cost.minRowAcceptProb(n) > 0.85;
+        self.cost.observePlainWithFillOptDrift(n, ms, fill_ms, allow_drift);
+        self.gates[n].reprice_first = 0;
+        self.gates[n].since_probe +|= @intCast(n);
+    }
+
+    pub fn observePlain(
+        self: *GroupSchedState,
+        n: usize,
+        ms: f64,
+        round_draft_ms: ?f64,
+        epoch_moved: bool,
+    ) void {
+        self.observePlainWithFill(n, ms, null, round_draft_ms, epoch_moved);
+    }
+
+    pub fn observePlainWithFill(
+        self: *GroupSchedState,
+        n: usize,
+        ms: f64,
+        fill_ms: ?f64,
+        round_draft_ms: ?f64,
+        epoch_moved: bool,
+    ) void {
+        const was_predraft_probe = self.predraft_probed;
+        self.predraft_probed = false;
+        if (epoch_moved or n == 0 or n > max_rows) return;
+        if (!std.math.isFinite(ms) or ms <= 0) return;
+        self.cost.observePlainWithFill(n, ms, fill_ms);
+        const gate = &self.gates[n];
+        if (round_draft_ms) |draft_ms| {
+            gate.reprice_first = 0;
+            const shield_probe = !was_predraft_probe and self.plain_gain_streak > 0 and
+                (!self.plain_gain_probe_lost or (gate.trial and gate.window == 0));
+            if (!shield_probe) {
+                const round_ms = draft_ms + ms;
+                if (std.math.isFinite(draft_ms) and draft_ms >= 0 and std.math.isFinite(round_ms) and round_ms > 0) {
+                    gate.observeRound(round_ms, @intCast(n));
+                    if (gate.mode == .plain) {
+                        self.resetPlainGain();
+                        self.resetPredraftGate();
+                    }
+                }
+            }
+        } else {
+            self.resetPlainGain();
+            self.resetPredraftGate();
+            const per_tok = ms / @as(f64, @floatFromInt(n));
+            gate.observePlainBatch(per_tok, @intCast(n));
+        }
+    }
+
+    pub fn completePendingTick(self: *GroupSchedState, tick_ns: u64) void {
+        const obs = self.pending_tick_obs orelse return;
+        self.pending_tick_obs = null;
+        switch (obs) {
+            .plain => |p| {
+                if (tick_ns == 0) {
+                    self.plain_gain_probed = false;
+                    self.predraft_probed = false;
+                    return;
+                }
+                const ms_total: f64 = @as(f64, @floatFromInt(tick_ns)) / 1e6;
+                if (p.lookup_plain) {
+                    self.observePlainLookupWithFill(p.n, ms_total, p.fill_ms, p.epoch_moved);
+                    return;
+                }
+                if (p.predraft_plain) {
+                    self.observePlainPredraft(p.n, ms_total, p.fill_ms, p.epoch_moved);
+                    return;
+                }
+                if (p.round_draft_ms) |d| {
+                    if (!std.math.isFinite(d) or d < 0) {
+                        self.plain_gain_probed = false;
+                        self.predraft_probed = false;
+                        return;
+                    }
+                }
+                const plain_only_ms: f64 = if (p.round_draft_ms) |d| @max(0.1, ms_total - d) else ms_total;
+                self.observePlainWithFill(p.n, plain_only_ms, p.fill_ms, p.round_draft_ms, p.epoch_moved);
+            },
+            .verify => |v| {
+                const post_ms: f64 = @max(0.0, @as(f64, @floatFromInt(tick_ns -| v.pre_ns)) / 1e6);
+                self.observeVerifyWithLookupFill(v.n, v.total_rows, v.draft_ms, v.verify_only_ms, v.finish_overhead_ms + post_ms, v.fill_ms, v.total_tokens, v.any_forced, v.lookup_only, v.epoch_moved);
+            },
+        }
+    }
+
+    pub fn estimatedPlainNs(self: *const GroupSchedState, n: usize) u64 {
+        return self.cost.estimatedPlainNs(n);
+    }
+};

@@ -1,221 +1,27 @@
-//! DFlash round policy for a sparse target, where a verify row is not free: a round drafts once,
-//! then verifies only the first R rows (t1 and R - 1 drafts), the R that maximizes emitted tokens
-//! per ms under a per-position acceptance probability learned online from the drafter's own
-//! confidence. Pure data, no MLX.
-//!
-//! The confidence calibration and the row choice follow mlx-serve's `dflash_policy.zig`
-//! (https://github.com/ddalcu/mlx-serve, MIT); per-arch verify cost ladders are passed via
-//! `CostLadder` (with a neutral fallback ladder here).
+//! DFlash round policy for a sparse target. Re-exports shared ladder, calibration, and width-picker
+//! primitives from `src/spec/{cost_model,planner}.zig` alongside DFlash2 gate window helpers.
 const std = @import("std");
+const cost_model = @import("spec/cost_model.zig");
+const planner = @import("spec/planner.zig");
 const round_cost = @import("round_cost.zig");
 const spec_cost_gate = @import("spec_cost_gate.zig");
 
-/// t1 plus the drafts of the widest block a drafter serves.
-pub const MAX_ROWS: u32 = 16;
-pub const MAX_DRAFTS: u32 = MAX_ROWS - 1;
+pub const MAX_ROWS = cost_model.MAX_ROWS;
+pub const MAX_DRAFTS = cost_model.MAX_DRAFTS;
+pub const Costs = cost_model.Costs;
+pub const CostLadder = cost_model.CostLadder;
+pub const ladderFor = cost_model.ladderFor;
+pub const ladder = cost_model.ladder;
+pub const breakEvenDrafts = cost_model.breakEvenDrafts;
+pub const linearLadder = cost_model.linearLadder;
 
-/// Round cost by verify rows relative to a one-row round; index = rows, 0 unused.
-pub const Costs = [MAX_ROWS + 1]f32;
-
-/// Parameterized sparse-target verify-cost ladder: measured verify forward ms by row count
-/// (index = rows, 0 unused; rows past `verify_ms.len - 1` extrapolate at the `2..last` slope)
-/// plus the fixed per-round overhead (`fixed_ms`: drafter, head/selector, accept and append).
-pub const CostLadder = struct {
-    verify_ms: []const f32,
-    fixed_ms: f32,
-
-    /// Neutral default sparse-target ladder when an arch supplies no calibrated table:
-    /// 1-row verify = 1.0, +0.20 per extra row, fixed round overhead = 0.20.
-    pub const neutral_verify_ms = [_]f32{ 0, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.4 };
-    pub const neutral: CostLadder = .{ .verify_ms = &neutral_verify_ms, .fixed_ms = 0.2 };
-
-    pub fn verifyMs(self: CostLadder, rows: usize) f32 {
-        if (self.verify_ms.len == 0) return 0;
-        if (rows < self.verify_ms.len) return self.verify_ms[rows];
-        const last = self.verify_ms.len - 1;
-        if (last < 2) return self.verify_ms[last];
-        const slope = if (last == 2)
-            self.verify_ms[last] - self.verify_ms[last - 1]
-        else
-            (self.verify_ms[last] - self.verify_ms[2]) / @as(f32, @floatFromInt(last - 2));
-        return self.verify_ms[last] + slope * @as(f32, @floatFromInt(rows - last));
-    }
-
-    pub fn costs(self: CostLadder) Costs {
-        var out: Costs = undefined;
-        out[0] = 0;
-        const one = self.verifyMs(1) + self.fixed_ms;
-        for (1..MAX_ROWS + 1) |r| out[r] = (self.verifyMs(r) + self.fixed_ms) / one;
-        return out;
-    }
-
-    /// Accepted drafts per round at which a round of `rows` rows (fractional for a mean) costs the same
-    /// per token as a serial step (`verifyMs(1)`).
-    pub fn breakEvenDrafts(self: CostLadder, rows: f32) f32 {
-        const c = self.costs();
-        const r = std.math.clamp(rows, 1, @as(f32, MAX_ROWS));
-        const lo: usize = @intFromFloat(@floor(r));
-        const hi: usize = @min(lo + 1, MAX_ROWS);
-        const cost = c[lo] + (c[hi] - c[lo]) * (r - @as(f32, @floatFromInt(lo)));
-        return cost * (self.verifyMs(1) + self.fixed_ms) / self.verifyMs(1) - 1;
-    }
-};
-
-pub fn ladderFor(spec: CostLadder) Costs {
-    return spec.costs();
-}
-
-pub fn ladder() Costs {
-    return CostLadder.neutral.costs();
-}
-
-/// Accepted drafts per round at which a round of `rows` rows (fractional for a mean) costs the same per
-/// token as a serial step, under the neutral default ladder.
-pub fn breakEvenDrafts(rows: f32) f32 {
-    return CostLadder.neutral.breakEvenDrafts(rows);
-}
-
-pub const Choice = struct {
-    /// Rows to verify, t1 included (1 = no draft is worth its row).
-    rows: u32,
-    /// Expected tokens the round emits.
-    tokens: f32,
-};
-
-/// A row count within this fraction of the best rate loses to the cheaper one: the model is not that
-/// exact, and a verify's cost is certain where its tokens are not.
-const ROW_TIE: f32 = 0.02;
-
-/// The row count with the best expected tokens per unit cost. `p[k]` is the probability that draft k is
-/// accepted given drafts 0..k-1 were.
-pub fn chooseRows(p: []const f32, costs: *const Costs) Choice {
-    const n: usize = @min(p.len, MAX_DRAFTS);
-    var tokens: [MAX_ROWS + 1]f32 = undefined;
-    tokens[1] = 1;
-    var alive: f32 = 1;
-    for (p[0..n], 0..) |pk, k| {
-        alive *= if (pk >= 0) @min(pk, 1) else 0; // a NaN is no acceptance
-        tokens[k + 2] = tokens[k + 1] + alive;
-    }
-    return bestRows(&tokens, n, costs);
-}
-
-fn bestRows(tokens: *const [MAX_ROWS + 1]f32, n: usize, costs: *const Costs) Choice {
-    var best: f32 = 0;
-    for (1..n + 2) |r| best = @max(best, tokens[r] / costs[r]);
-    for (1..n + 2) |r| {
-        if (tokens[r] / costs[r] >= best * (1 - ROW_TIE)) return .{ .rows = @intCast(r), .tokens = tokens[r] };
-    }
-    return .{ .rows = 1, .tokens = 1 };
-}
-
-/// Round cost for a ladder that starts at `first` for one row and adds `step` per row.
-pub fn linearLadder(first: f32, step: f32) Costs {
-    var out: Costs = undefined;
-    out[0] = 0;
-    for (1..MAX_ROWS + 1) |r| out[r] = first + step * @as(f32, @floatFromInt(r - 1));
-    return out;
-}
-
-/// Rows for a tree of drafts in the order taken (`parents[k]` is a draft index before k, or -1 under t1; `conf[k]`
-/// the drafter's probability of draft k among its siblings): a draft adds the probability that the accepted path
-/// runs through it, since at most one sibling does.
-pub fn chooseTreeRows(calib: *const Calibration, parents: []const i32, conf: []const f32, costs: *const Costs) Choice {
-    const n: usize = @min(@min(parents.len, conf.len), MAX_DRAFTS);
-    var tokens: [MAX_ROWS + 1]f32 = undefined;
-    var path: [MAX_DRAFTS]f32 = undefined;
-    tokens[1] = 1;
-    for (0..n) |k| {
-        const own = calib.probability(conf[k]);
-        path[k] = (if (own >= 0) @min(own, 1) else 0) * (if (parents[k] < 0) 1 else path[@intCast(parents[k])]);
-        tokens[k + 2] = tokens[k + 1] + path[k];
-    }
-    return bestRows(&tokens, n, costs);
-}
-
-/// Probability that a draft is accepted given its predecessors were, by the drafter's confidence in it:
-/// online bins over `-log10(1 - conf)`, each pulled toward a logistic prior by a few pseudo-counts and
-/// forgetting its old rounds, so a change of content class re-calibrates in a few rounds.
-pub const Calibration = struct {
-    const BINS = 12;
-    const PER_UNIT: f32 = 4;
-    /// Pseudo-observations the prior is worth.
-    const PRIOR_WEIGHT: f32 = 3;
-    /// A bin forgets this share of its history per observation it takes.
-    const KEEP: f32 = 0.97;
-
-    /// Start from the draft's own confidence and learn a bin's correction to it (outcome - confidence), so a bin's
-    /// low and high confidences stay apart; off, a bin's hit rate prices every confidence in it alike.
-    identity_prior: bool = false,
-    hit: [BINS]f32 = @splat(0),
-    seen: [BINS]f32 = @splat(0),
-
-    /// 0 at a coin flip's confidence, 1 at 0.9, 2 at 0.99, capped at 3.
-    fn axis(conf: f32) f32 {
-        return -std.math.log10(@max(1 - std.math.clamp(conf, 0, 1), 1e-3));
-    }
-
-    fn bin(conf: f32) usize {
-        return @min(BINS - 1, @as(usize, @intFromFloat(axis(conf) * PER_UNIT)));
-    }
-
-    fn prior(conf: f32) f32 {
-        return 1 / (1 + @exp(-(-1.15 + 1.58 * axis(conf))));
-    }
-
-    pub fn probability(self: *const Calibration, conf: f32) f32 {
-        const b = bin(conf);
-        if (self.identity_prior) return std.math.clamp(conf + self.hit[b] / (self.seen[b] + PRIOR_WEIGHT), 0, 1);
-        return (self.hit[b] + PRIOR_WEIGHT * prior(conf)) / (self.seen[b] + PRIOR_WEIGHT);
-    }
-
-    pub fn observe(self: *Calibration, conf: f32, accepted: bool) void {
-        const b = bin(conf);
-        const outcome: f32 = if (accepted) 1 else 0;
-        const sample = if (self.identity_prior) outcome - conf else outcome;
-        self.hit[b] = self.hit[b] * KEEP + sample;
-        self.seen[b] = self.seen[b] * KEEP + 1;
-    }
-
-    /// A round that verified `drafts` drafts with confidences `conf` and kept `accepted` of them: it reached
-    /// every position up to the first rejection and no further.
-    pub fn observeRound(self: *Calibration, conf: []const f32, drafts: u32, accepted: u32) void {
-        const m: usize = @min(@min(drafts, conf.len), MAX_DRAFTS);
-        for (0..m) |k| {
-            if (k > accepted) break;
-            self.observe(conf[k], k < accepted);
-        }
-    }
-
-    /// A verified tree: row k (parent row `parents[k]`, 0 = t1) was reached when its parent was accepted, and is
-    /// accepted when it is on the path `accepted` (rows in order, t1 first).
-    pub fn observeTree(self: *Calibration, conf: []const f32, parents: []const i32, count: usize, accepted: []const u32) void {
-        var on_path: [16]bool = @splat(false);
-        for (accepted) |row| on_path[row] = true;
-        for (1..@min(count, @min(conf.len, 16))) |row| {
-            if (on_path[@intCast(parents[row])]) self.observe(conf[row], on_path[row]);
-        }
-    }
-};
-
-/// Rows (t1 included) for a tree of drafts in the order taken, kept inside `min..max`.
-pub fn pickTreeRows(calib: *const Calibration, parents: []const i32, conf: []const f32, min: u32, max: u32, costs: *const Costs) u32 {
-    return std.math.clamp(chooseTreeRows(calib, parents, conf, costs).rows, min, max);
-}
-
-/// Rows (t1 included) for a round whose drafts carry confidences `conf` under `costs`, kept inside `min..max`.
-pub fn pickRowsFor(calib: *const Calibration, conf: []const f32, min: u32, max: u32, costs: *const Costs) u32 {
-    var p: [MAX_DRAFTS]f32 = undefined;
-    const n = @min(conf.len, p.len);
-    for (conf[0..n], p[0..n]) |c, *out| out.* = calib.probability(c);
-    return std.math.clamp(chooseRows(p[0..n], costs).rows, min, max);
-}
-
-/// Rows (t1 included) for a round whose drafts carry confidences `conf`, kept inside `min..max`.
-pub fn pickRows(calib: *const Calibration, conf: []const f32, min: u32, max: u32) u32 {
-    const costs = ladder();
-    return pickRowsFor(calib, conf, min, max, &costs);
-}
+pub const Choice = planner.Choice;
+pub const chooseRows = planner.chooseRows;
+pub const chooseTreeRows = planner.chooseTreeRows;
+pub const Calibration = planner.Calibration;
+pub const pickTreeRows = planner.pickTreeRows;
+pub const pickRowsFor = planner.pickRowsFor;
+pub const pickRows = planner.pickRows;
 
 const testing = std.testing;
 

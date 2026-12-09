@@ -15,7 +15,6 @@ const sched_policy = @import("sched_policy.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
 const mtp_mod = @import("mtp.zig");
 const round_cost = @import("round_cost.zig");
-const spec_cost_gate = @import("spec_cost_gate.zig");
 const spec_stats = @import("spec_stats.zig");
 const group_planner = @import("mtp_group_planner.zig");
 const seen_penalty = @import("seen_penalty.zig");
@@ -38,7 +37,9 @@ const mtp_plan = @import("mtp_plan.zig");
 const degenerate = @import("degenerate.zig");
 const drafter = @import("arch/drafter.zig");
 const spec_commit = @import("spec_commit.zig");
+const spec_decode = @import("spec/decode_state.zig");
 const spec_kind = @import("spec_kind.zig");
+const spec_logprobs = @import("spec/logprobs.zig");
 const spec_types = @import("spec_types.zig");
 const arch_cooler = @import("arch/handle.zig");
 const Constraint = decode_constraints.Constraint;
@@ -49,74 +50,9 @@ const isEosId = spec_types.isEosId;
 /// `--no-mtp-lookup`: no prompt-lookup drafts in MTP rounds or GLM DFlash2 chains .
 pub var mtp_lookup_disabled: bool = false;
 
-pub fn tickUbenchN(raw: ?[*:0]const u8) u32 {
-    const v = raw orelse return 0;
-    if (v[0] == '0') return 0;
-    return std.fmt.parseInt(u32, std.mem.sliceTo(v, 0), 10) catch 0;
-}
-
-var tick_ubench_left: ?u32 = null;
-
-pub fn tickUbenchArmed() bool {
-    if (tick_ubench_left == null) {
-        tick_ubench_left = tickUbenchN(std.c.getenv("SUSHI_DECODE_TICK_UBENCH"));
-    }
-    return tick_ubench_left.? > 0;
-}
-
-fn tickUbenchConsume() void {
-    if (tick_ubench_left) |*n| {
-        if (n.* > 0) n.* -= 1;
-    }
-}
-
-const TickKind = enum(u2) { fwd, sample, resolve, eval };
-
-const TickProf = struct {
-    on: bool,
-    wall: io_util.Stopwatch,
-    ns: [4]u64 = @splat(0),
-
-    fn begin() TickProf {
-        if (!tickUbenchArmed()) return .{ .on = false, .wall = undefined };
-        return .{ .on = true, .wall = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io()) };
-    }
-
-    fn mark(self: *const TickProf) u64 {
-        if (!self.on) return 0;
-        return self.wall.read();
-    }
-
-    fn add(self: *TickProf, kind: TickKind, t0: u64) void {
-        if (!self.on) return;
-        self.ns[@backingInt(kind)] += self.wall.read() - t0;
-    }
-
-    fn finish(self: *TickProf) void {
-        if (!self.on) return;
-        const wall = self.wall.read();
-        const fwd = self.ns[@backingInt(TickKind.fwd)];
-        const sample = self.ns[@backingInt(TickKind.sample)];
-        const resolve = self.ns[@backingInt(TickKind.resolve)];
-        const eval = self.ns[@backingInt(TickKind.eval)];
-        const accounted = fwd + sample + resolve + eval;
-        const rest = if (wall > accounted) wall - accounted else 0;
-        const ms = struct {
-            fn f(n: u64) f64 {
-                return @as(f64, @floatFromInt(n)) / 1e6;
-            }
-        }.f;
-        log.info("[tick-ubench] wall={d:.3} ms fwd={d:.3} sample={d:.3} resolve={d:.3} eval={d:.3} rest={d:.3}\n", .{
-            ms(wall),
-            ms(fwd),
-            ms(sample),
-            ms(resolve),
-            ms(eval),
-            ms(rest),
-        });
-        tickUbenchConsume();
-    }
-};
+pub const tickUbenchN = spec_decode.tickUbenchN;
+pub const tickUbenchArmed = spec_decode.tickUbenchArmed;
+const TickProf = spec_decode.TickProf;
 
 /// `--max-mtp-ctx N`: MTP stays off past N context tokens (0 = unlimited). Read by the HTTP
 /// admission gate and by `nextMtp` per round (`mtp.mtpCtxWithinLimit`).
@@ -140,20 +76,9 @@ test "decode tick ubench count is off unless a positive integer" {
     try std.testing.expectEqual(@as(u32, 8), tickUbenchN("8"));
 }
 
-pub const LogprobEntry = struct {
-    token_id: u32,
-    logprob: f64,
-};
-
-pub const TokenLogprob = struct {
-    token_id: u32,
-    logprob: f64,
-    top: []LogprobEntry,
-
-    pub fn deinit(self: TokenLogprob, allocator: std.mem.Allocator) void {
-        allocator.free(self.top);
-    }
-};
+pub const LogprobEntry = spec_logprobs.LogprobEntry;
+pub const TokenLogprob = spec_logprobs.TokenLogprob;
+pub const SpecState = spec_decode.SpecState;
 
 /// Generation result (for non-streaming use).
 pub const GenerationResult = struct {
@@ -204,27 +129,9 @@ pub const GenerationResult = struct {
     }
 };
 
-/// Throughput in tokens/sec. Returns 0 when no time elapsed so unmeasured paths
-/// report 0 rather than inf / NaN.
-pub fn tokensPerSec(tokens: u64, elapsed_ns: u64) f64 {
-    if (elapsed_ns == 0) return 0.0;
-    const tok_f: f64 = @floatFromInt(tokens);
-    const ns_f: f64 = @floatFromInt(elapsed_ns);
-    return tok_f * @as(f64, @floatFromInt(std.time.ns_per_s)) / ns_f;
-}
-
-/// True prefill compute throughput: divides by the tokens actually pushed through
-/// the model (prompt minus the prefix served from KV cache). A near-full cache
-/// hit therefore reports the small suffix's real rate, not an inflated
-/// full-prompt number. With `cached_tokens == 0` this is just the full-prompt
-/// rate, matching the pre-instrumentation behavior.
-pub fn prefillTokensPerSec(prompt_tokens: u32, cached_tokens: u32, prefill_ns: u64) f64 {
-    const uncached: u32 = if (prompt_tokens > cached_tokens) prompt_tokens - cached_tokens else 0;
-    return tokensPerSec(uncached, prefill_ns);
-}
-
-/// The assistant window as prefill left it, committed with the prefix.
-pub const SpecWindow = struct { snapshot: trunk.KVCacheSnapshot, base_pos: usize };
+pub const tokensPerSec = spec_decode.tokensPerSec;
+pub const prefillTokensPerSec = spec_decode.prefillTokensPerSec;
+pub const SpecWindow = spec_decode.SpecWindow;
 
 /// A prefill checkpoint at absolute `pos`: the slot's SSM entries, the GLM request's KDA state, or DeepSeek's whole request state.
 /// `to_ssd`: a write-through takes the point to the SSD tier before the next forward, so DeepSeek's shares its rows.
@@ -559,82 +466,11 @@ pub const Generator = struct {
     /// Inter-tick wall clock feeding the table's serial cell. Stopped = the next read seeds.
     mtp_serial_clock: sched_policy.EpochClock = .{},
 
-    /// Native GLM DFlash2 per-request speculation state (draft rate, lookup counters, prefill snapshot,
-    /// round phase timings, cost gate, and plain-tick accounting).
-    pub const NativeDflashState = struct {
-        enabled: bool = false,
-        /// Accepted share of a DFlash2 round's drafts, smoothed; the grouped tick prices draft rows with it.
-        draft_rate: f32 = 0.8,
-        /// Verbatim-copy rounds (`glmLookupChain`) and the drafts they landed, for `[spec-stats]`.
-        lookup: struct { rounds: u64 = 0, landed: u64 = 0 } = .{},
-        /// The GLM assistant window as prefill left it, committed with the prefix: every GLM restore
-        /// point lies at or below the prompt end, which a window cropped at the reply's end can miss.
-        prefill_window: ?SpecWindow = null,
-        /// Cumulative GLM DFlash2 drafts proposed and round phases, for `[spec-stats]`.
-        round: struct { drafted: u64 = 0, draft_ns: u64 = 0, verify_ns: u64 = 0, replay_ns: u64 = 0, commit_ns: u64 = 0 } = .{},
-        /// Whether a DFlash2 round pays against a plain one-row tick for this request, and the plain ticks it ran.
-        gate: spec_cost_gate.Gate = .{},
-        plain: struct { ticks: u64 = 0, verify_ns: u64 = 0, replay_ns: u64 = 0, commit_ns: u64 = 0 } = .{},
-    };
-
-    /// External DFlash block-drafter acceptance, calibration, cost-gate window, and per-phase trace state.
-    pub const DflashState = struct {
-        /// Wall ms of this request's DFlash rounds, for the cost gate.
-        wall_ms: f64 = 0,
-        gate_window: dflash_policy.DflashGateWindow = .{},
-        /// Drafts the verifies of this request carried, and the selector-confidence calibration that picks rows.
-        drafts_verified: u64 = 0,
-        calib: dflash_policy.Calibration = .{},
-        /// Drafts this round ran (0 = serial), read by the table feed.
-        round_width: u32 = 0,
-        /// Stats: count of nextDflash calls that ran a verify forward.
-        attempted: u64 = 0,
-        /// Stats: cumulative draft tokens accepted (excluding always-accepted t1).
-        accepted_tokens: u64 = 0,
-        /// Per-phase wall-time trace (SUSHI_DFLASH_TRACE=1; else untouched).
-        trace: DflashTrace = .{},
-        /// Trace-only stopwatch across the scheduler gap (round return → next round entry).
-        gap_watch: ?io_util.Stopwatch = null,
-    };
-
-    /// Prompt-lookup drafting counters, suffix index, and smoothed yield EMAs for MTP rounds.
-    pub const MtpLookupState = struct {
-        rounds: u64 = 0,
-        drafted: u64 = 0,
-        accepted: u64 = 0,
-        /// Prompt + committed output, indexed up to `gen` generated tokens.
-        idx: ?mtp_lookup.Index = null,
-        gen: usize = 0,
-        /// Landed drafts per round, smoothed, for lookup and MTP rounds (`mtp_lookup.gate`).
-        ema: f32 = @floatFromInt(mtp_lookup.MAX_DRAFT),
-        round_ema: f32 = 0,
-        /// Drafts per MTP round, smoothed: the width `round_ema`'s rounds actually ran.
-        round_drafted_ema: f32 = 0,
-        /// The previous round was a lookup round.
-        after_lookup: bool = false,
-        /// The last lookup round landed every draft (`mtp_lookup.gate` streak).
-        streak: bool = false,
-    };
-
-    /// Adaptive MTP depth moving window and promotion-cooldown state.
-    pub const MtpDepthWindow = struct {
-        drafted: [spec_types.MTP_DEPTH_WINDOW]u8 = @splat(0),
-        accepted: [spec_types.MTP_DEPTH_WINDOW]u8 = @splat(0),
-        idx: u32 = 0,
-        rounds_since_switch: u32 = 0,
-        /// Rounds remaining during which promotion is blocked after a demotion.
-        promote_cooldown: u32 = 0,
-    };
-
-    /// Two-chunk MTP extension counter and dry-spell cooldown gate.
-    pub const MtpExtGate = struct {
-        /// Rounds where the confidence gate extended into chunk B.
-        rounds: u64 = 0,
-        /// Consecutive extension-considered rounds whose confidence gate did not clear.
-        dry_streak: u32 = 0,
-        /// Single-chunk cooldown triggered by a full dry streak.
-        cooldown: u32 = 0,
-    };
+    pub const NativeDflashState = spec_decode.NativeDflashState;
+    pub const DflashState = spec_decode.DflashState;
+    pub const MtpLookupState = spec_decode.MtpLookupState;
+    pub const MtpDepthWindow = spec_decode.MtpDepthWindow;
+    pub const MtpExtGate = spec_decode.MtpExtGate;
 
     /// Verifier rows a round of this request carried on average: the block's until a round has run.
     pub fn dflashMeanRows(self: *const Generator) f32 {
@@ -642,83 +478,34 @@ pub const Generator = struct {
         return 1 + @as(f32, @floatFromInt(self.dflash_state.drafts_verified)) / @as(f32, @floatFromInt(self.dflash_state.attempted));
     }
 
-    /// Emit a stable, easy-to-grep one-line summary of spec-decode acceptance
-    /// for this request. External tooling parses the `[spec-stats]` prefix;
-    /// keep the format stable.
-    ///
-    /// No-op when this Generator never ran a speculative path.
-    ///
-    /// Field semantics:
-    /// - `attempts` = number of speculative rounds (one verify forward each).
-    /// - `accepts` = total drafted tokens accepted across all rounds (excludes
-    ///   the always-committed t1 token at the start of each round).
-    /// - `avg_per_round` = accepts/attempts. Bounded by `(block_size - 1)` for
-    ///   the drafter.
-    /// - `per_draft_pct` (drafter only) = accepts / (attempts × (block_size-1)),
-    ///   the per-draft acceptance probability comparable to vLLM's reported
-    ///   "62% acceptance rate" metric.
-    /// The arch's per-request meters (`arch_state.logMeters`), emitted next to `[spec-stats]`. The process-wide
-    /// engaged/declined meters cannot say what ran on THIS request at THIS context length; the tally rides this
-    /// request's own ForwardCtx, so concurrent slots never merge into whichever finishes first.
     pub fn logArchMeters(self: *Generator) void {
         arch_state.logMeters(&self.ctx.arch_ctx);
     }
 
-    pub const DrafterStats = struct {
-        rounds: u64 = 0,
-        plain: u64 = 0,
-        drafted: u64 = 0,
-        accepted: u64 = 0,
-        draft_ns: u64 = 0,
-        verify_ns: u64 = 0,
-        rows_hist: [drafter_rows.max_drafts + 2]u32 = @splat(0),
-        mask_ns: u64 = 0,
-        serial: u64 = 0,
-        copy_rounds: u64 = 0,
-        copy_drafted: u64 = 0,
-        copy_accepted: u64 = 0,
-        group_plain: u64 = 0,
-        group_plain_ns: u64 = 0,
-        group_plain_cap: u64 = 0,
-        group_plain_gain: u64 = 0,
-        group_plain_inelig: u64 = 0,
-        group_plain_gate: u64 = 0,
-        group_refused_drafts: u64 = 0,
-        group_refused_exp_tok: f64 = 0,
-    };
+    pub const DrafterStats = spec_decode.DrafterStats;
+    pub const DrafterSpecMetrics = spec_decode.DrafterSpecMetrics;
+    pub const drafterSpecMetrics = spec_decode.drafterSpecMetrics;
 
-    pub const DrafterSpecMetrics = struct {
-        total_plain: u64,
-        total_tokens: u64,
-        total_ns: u64,
-        per_round: f64,
-        per_draft_pct: f64,
-        draft_ms: f64,
-        verify_ms: f64,
-        round_ms: f64,
-        tok_s: f64,
-        mask_ms: f64,
-    };
-
-    /// Honest block-drafter summary metrics: folds grouped plain slot-ticks into `total_plain`,
-    /// `total_tokens`, and `total_ns` without double-counting solo `plain` rounds, and guards `rounds == 0`.
-    pub fn drafterSpecMetrics(st: DrafterStats) DrafterSpecMetrics {
-        const total_plain = st.plain + st.group_plain;
-        const total_tokens = st.rounds + st.accepted + st.group_plain;
-        const total_ns = st.draft_ns + st.verify_ns + st.group_plain_ns;
-        const rounds: f64 = @floatFromInt(st.rounds);
-        return .{
-            .total_plain = total_plain,
-            .total_tokens = total_tokens,
-            .total_ns = total_ns,
-            .per_round = if (st.rounds > 0) @as(f64, @floatFromInt(st.accepted)) / rounds else 0.0,
-            .per_draft_pct = if (st.drafted > 0) 100.0 * @as(f64, @floatFromInt(st.accepted)) / @as(f64, @floatFromInt(st.drafted)) else 0.0,
-            .draft_ms = if (st.rounds > 0) @as(f64, @floatFromInt(st.draft_ns)) / rounds / 1e6 else 0.0,
-            .verify_ms = if (st.rounds > 0) @as(f64, @floatFromInt(st.verify_ns)) / rounds / 1e6 else 0.0,
-            .round_ms = if (st.rounds > 0) @as(f64, @floatFromInt(st.draft_ns + st.verify_ns)) / rounds / 1e6 else 0.0,
-            .tok_s = if (total_ns > 0) @as(f64, @floatFromInt(total_tokens)) * 1e9 / @as(f64, @floatFromInt(total_ns)) else 0.0,
-            .mask_ms = if (st.rounds > 0) @as(f64, @floatFromInt(st.mask_ns)) / rounds / 1e6 else 0.0,
-        };
+    /// Tagged view of this generator's active speculation runtime state.
+    pub fn specState(self: *Generator) SpecState {
+        if (self.dflash) |df| return .{ .dflash = .{
+            .model = df,
+            .state = &self.dflash_state,
+            .native = &self.native_dflash,
+            .disabled = self.spec_disabled_runtime,
+        } };
+        if (self.drafter_on) return .{ .drafter = .{
+            .policy = &self.drafter_policy,
+            .stats = &self.drafter_stats,
+            .diag = self.drafter_diag,
+            .disabled = self.spec_disabled_runtime,
+        } };
+        if (self.mtp) |head| return .{ .mtp = .{
+            .head = head,
+            .cache = self.mtp_cache,
+            .disabled = self.spec_disabled_runtime,
+        } };
+        return .none;
     }
 
     /// Runtime speculation paradigm armed on this Generator (keeps autoregressive MTP,
@@ -2028,44 +1815,7 @@ pub const Generator = struct {
     /// Per-phase wall-time accumulator behind SUSHI_DFLASH_TRACE=1.
     /// `nextDflash` stamps phases with a Stopwatch and emits one summary line
     /// every LOG_EVERY rounds. Zero cost when the env is absent.
-    pub const DflashTrace = struct {
-        pub const LOG_EVERY: u32 = 16;
-        pub const Phase = enum(u4) { assist, head, verify, accept, append, gap };
-        pub const N_PHASES = @typeInfo(Phase).@"enum".field_names.len;
-
-        rounds: u32 = 0,
-        ns: [N_PHASES]u64 = @splat(0),
-        accepted: u64 = 0,
-
-        pub fn add(self: *DflashTrace, phase: Phase, dur_ns: u64) void {
-            self.ns[@backingInt(phase)] += dur_ns;
-        }
-
-        /// Close one round; true when a summary line is due (caller logs,
-        /// then calls reset()).
-        pub fn endRound(self: *DflashTrace, accepted_n: u32) bool {
-            self.rounds += 1;
-            self.accepted += accepted_n;
-            return self.rounds >= LOG_EVERY;
-        }
-
-        pub fn avgMs(self: *const DflashTrace, phase: Phase) f64 {
-            if (self.rounds == 0) return 0.0;
-            return @as(f64, @floatFromInt(self.ns[@backingInt(phase)])) /
-                (@as(f64, @floatFromInt(self.rounds)) * 1e6);
-        }
-
-        pub fn totalAvgMs(self: *const DflashTrace) f64 {
-            if (self.rounds == 0) return 0.0;
-            var total: u64 = 0;
-            for (self.ns) |v| total += v;
-            return @as(f64, @floatFromInt(total)) / (@as(f64, @floatFromInt(self.rounds)) * 1e6);
-        }
-
-        pub fn reset(self: *DflashTrace) void {
-            self.* = .{};
-        }
-    };
+    pub const DflashTrace = spec_decode.DflashTrace;
 
     // Adaptive serial: the EV controller picks the best depth but never compares a round with
     // the serial step it replaces, and the acceptance floor is a model fitted where a verify
@@ -2764,39 +2514,9 @@ pub fn drawRoot(io: std.Io, seed: ?u64) !u64 {
     return std.mem.readInt(u64, &bytes, .little);
 }
 
-/// The engine's GPU time since the last request's line, as Metal timed its command buffers (`took`: busy and
-/// idle-between-passes ns): every row's work in that window, so one request's own only when it ran alone. Null when
-/// the window ran none.
-fn gpuShareLine(buf: []u8, took: [2]u64) ?[]const u8 {
-    if (took[0] + took[1] == 0) return null;
-    return std.fmt.bufPrint(buf, "GPU busy {d} ms, idle between passes {d} ms ({d}% busy) since the last request's line", .{ took[0] / std.time.ns_per_ms, took[1] / std.time.ns_per_ms, took[0] * 100 / (took[0] + took[1]) }) catch null;
-}
-
-/// Returns the buffers a request's forwards freed into MLX's pool. A model that forwards on the engine parks none
-/// there: its own pool is held to a cap each forward installs (`engine.budget`).
-/// `SUSHI_MLX_CALLS_TRACE`: every entry point of mlx-c this process has called, with its count.
-/// What the engine of our own has done since the load, where a model runs on it: every request's line, whatever its
-/// speculative mode.
-fn logEngineStats(req: u64) void {
-    if (mlx.engine.enabled) {
-        const e = mlx.engine.stats();
-        var gpu_buf: [128]u8 = undefined;
-        if (gpuShareLine(&gpu_buf, mlx.engine.gpuTimeTaken())) |line| log.info("  [engine] {s} req={d}\n", .{ line, req });
-        log.debug("  [engine] since load: {d} dispatches, {d} command buffers, {d} waits, {d} imports, {d} kernel keys built, {d} lends ({d} of a weight the engine wraps), {d} ops on MLX, {d} calls refused; slice updates {d} in place, {d} copied; pool {d} MB, {d} free, {d} asked by tensors in use, {d} buffers released for the budget; {d} kernels compiled after the load; GPU busy {d} ms, idle between passes {d} ms; pauses under 20 us / 100 us / 1 ms / longer: {d} ({d} ms) / {d} ({d} ms) / {d} ({d} ms) / {d} ({d} ms); before other / forward / draft / verify / round end: {d} / {d} / {d} / {d} / {d} ms; {d} MLX calls\n", .{ e.dispatches, e.submits, e.waits, e.imports, mlx.engine.kernelKeyBuilds(), e.lends, e.mapped_lends, mlx.engine.mlx_ops, mlx.engine.refusals, e.updates_in_place, e.updates_copied, e.pool_bytes >> 20, e.pool_free >> 20, e.pool_asked >> 20, e.pool_evictions, mlx.engine.latePipelines(), e.gpu_busy_ns / std.time.ns_per_ms, e.gpu_gap_ns / std.time.ns_per_ms, e.gpu_gap_count[0], e.gpu_gap_sum[0] / std.time.ns_per_ms, e.gpu_gap_count[1], e.gpu_gap_sum[1] / std.time.ns_per_ms, e.gpu_gap_count[2], e.gpu_gap_sum[2] / std.time.ns_per_ms, e.gpu_gap_count[3], e.gpu_gap_sum[3] / std.time.ns_per_ms, e.gpu_gap_phase[0] / std.time.ns_per_ms, e.gpu_gap_phase[1] / std.time.ns_per_ms, e.gpu_gap_phase[2] / std.time.ns_per_ms, e.gpu_gap_phase[3] / std.time.ns_per_ms, e.gpu_gap_phase[4] / std.time.ns_per_ms, mlx.engine.mlxCalls() });
-        mlx.engine.logKernelProfile(1);
-        mlx.engine.logPoolPeakTrace();
-    }
-    logMlxCalls();
-}
-
-pub fn logMlxCalls() void {
-    if (!mlx.callNamesTraced()) return;
-    var names: std.ArrayList(mlx.NameCount) = .empty;
-    defer names.deinit(std.heap.c_allocator);
-    mlx.callsByName(&names, std.heap.c_allocator) catch return;
-    log.debug("  [mlx-calls] {d} since the process began\n", .{mlx.calls.load(.monotonic)});
-    for (names.items) |n| log.debug("  [mlx-calls] {s} {d}\n", .{ n.name, n.count });
-}
+const gpuShareLine = spec_decode.gpuShareLine;
+const logEngineStats = spec_decode.logEngineStats;
+pub const logMlxCalls = spec_decode.logMlxCalls;
 
 /// Between prefill chunks and before decode: the free buffers no pass still binds go back, on either side.
 pub fn clearPool(xfm: *const Trunk) void {
@@ -3136,213 +2856,9 @@ test "drafterSpecMetrics: folds group_plain honestly without double-counting sol
     }
 }
 
-pub fn computeTokenLogprob(
-    allocator: std.mem.Allocator,
-    logits: mlx.mlx_array,
-    s: mlx.mlx_stream,
-    chosen_id: u32,
-    top_n: u32,
-    defined_vocab: usize,
-) !TokenLogprob {
-    const host = mlx.engine.enter(s);
-    defer host.end();
-
-    const shape = mlx.getShape(logits);
-    if (shape.len == 0) return error.InvalidLogitsShape;
-    const vocab_i = shape[shape.len - 1];
-    if (vocab_i <= 0) return error.InvalidLogitsShape;
-    const vocab: usize = @intCast(vocab_i);
-
-    var row = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(row);
-    if (shape.len == 1) {
-        try mlx.check(mlx.mlx_reshape(&row, logits, &[_]c_int{vocab_i}, 1, s));
-    } else if (shape.len == 2) {
-        if (shape[0] == 1) {
-            try mlx.check(mlx.mlx_reshape(&row, logits, &[_]c_int{vocab_i}, 1, s));
-        } else {
-            var sliced = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(sliced);
-            try mlx.check(mlx.mlx_slice(&sliced, logits, &[_]c_int{ shape[0] - 1, 0 }, 2, &[_]c_int{ shape[0], vocab_i }, 2, &[_]c_int{ 1, 1 }, 2, s));
-            try mlx.check(mlx.mlx_reshape(&row, sliced, &[_]c_int{vocab_i}, 1, s));
-        }
-    } else if (shape.len == 3) {
-        if (shape[0] == 1 and shape[1] == 1) {
-            try mlx.check(mlx.mlx_reshape(&row, logits, &[_]c_int{vocab_i}, 1, s));
-        } else {
-            var sliced = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(sliced);
-            try mlx.check(mlx.mlx_slice(&sliced, logits, &[_]c_int{ shape[0] - 1, shape[1] - 1, 0 }, 3, &[_]c_int{ shape[0], shape[1], vocab_i }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            try mlx.check(mlx.mlx_reshape(&row, sliced, &[_]c_int{vocab_i}, 1, s));
-        }
-    } else return error.InvalidLogitsShape;
-
-    var row_f32: mlx.mlx_array = .{ .ctx = null };
-    defer if (row_f32.ctx != null) {
-        _ = mlx.mlx_array_free(row_f32);
-    };
-    const src_f32: mlx.mlx_array = if (mlx.mlx_array_dtype(row) != .float32) blk: {
-        row_f32 = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_astype(&row_f32, row, .float32, s));
-        break :blk row_f32;
-    } else row;
-
-    var contiguous = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(contiguous);
-    try mlx.check(mlx.mlx_contiguous(&contiguous, src_f32, false, s));
-    try mlx.check(mlx.mlx_array_eval(contiguous));
-    const ptr = mlx.mlx_array_data_float32(contiguous) orelse return error.LogitsUnreadable;
-    return computeTokenLogprobFromSlice(allocator, ptr[0..vocab], chosen_id, top_n, defined_vocab);
-}
-
-/// The largest finite value of a logits row, 8 lanes at a time; a row with no finite value reports 0.
-/// `@max` is order-independent and f32->f64 is exact, so the result equals the scalar `v > max` scan.
-fn rowMaxFinite(row: []const f32) f64 {
-    const F = @Vector(8, f32);
-    const B = @Vector(8, u1);
-    const inf: F = @splat(std.math.inf(f32));
-    var acc: F = @splat(-std.math.inf(f32));
-    var i: usize = 0;
-    while (i + 8 <= row.len) : (i += 8) {
-        const v: F = row[i..][0..8].*;
-        // `v > acc` is already false for a NaN lane; the abs test drops ±inf.
-        const gt: B = @bitCast(v > acc);
-        const finite: B = @bitCast(@abs(v) != inf);
-        acc = @select(f32, @as(@Vector(8, bool), @bitCast(gt & finite)), v, acc);
-    }
-    var m: f32 = -std.math.inf(f32);
-    inline for (0..8) |l| m = @max(m, acc[l]);
-    while (i < row.len) : (i += 1) {
-        const v = row[i];
-        if (!std.math.isFinite(v)) continue;
-        if (v > m) m = v;
-    }
-    return if (std.math.isFinite(m)) @floatCast(m) else 0.0;
-}
-
-pub fn computeTokenLogprobFromSlice(
-    allocator: std.mem.Allocator,
-    raw_logits: []const f32,
-    chosen_id: u32,
-    top_n: u32,
-    defined_vocab: usize,
-) !TokenLogprob {
-    const valid_vocab: usize = if (defined_vocab > 0) @min(raw_logits.len, defined_vocab) else raw_logits.len;
-    const max_val: f64 = rowMaxFinite(raw_logits[0..valid_vocab]);
-
-    var sum_exp: f64 = 0.0;
-    for (raw_logits[0..valid_vocab]) |x| {
-        const v: f64 = @floatCast(x);
-        if (std.math.isFinite(v)) sum_exp += @exp(v - max_val);
-    }
-    const log_z: f64 = max_val + @log(@max(sum_exp, 1e-300));
-
-    const chosen_lp: f64 = if (chosen_id < raw_logits.len) blk: {
-        const v: f64 = @floatCast(raw_logits[chosen_id]);
-        if (!std.math.isFinite(v)) break :blk -1e9;
-        const lp = v - log_z;
-        break :blk if (lp == 0.0) 0.0 else lp;
-    } else -1e9;
-
-    const k: usize = @min(@as(usize, top_n), valid_vocab);
-    const top = try allocator.alloc(LogprobEntry, k);
-    errdefer allocator.free(top);
-    if (k == 0) {
-        return .{ .token_id = chosen_id, .logprob = chosen_lp, .top = top };
-    }
-
-    const Cand = struct { val: f64, id: u32 };
-    const isBetter = struct {
-        fn f(a: Cand, b: Cand) bool {
-            if (a.val != b.val) return a.val > b.val;
-            return a.id < b.id;
-        }
-    }.f;
-    const heap = try allocator.alloc(Cand, k);
-    defer allocator.free(heap);
-
-    // Offer one candidate to the k-element min-heap, sifting down only when it beats the root.
-    const offerTopK = struct {
-        fn f(logits: []const f32, idx: usize, kk: usize, hp: []Cand) void {
-            const v_raw: f64 = @floatCast(logits[idx]);
-            const cand = Cand{ .val = if (std.math.isFinite(v_raw)) v_raw else -std.math.inf(f64), .id = @intCast(idx) };
-            if (!isBetter(cand, hp[0])) return;
-            hp[0] = cand;
-            var cur: usize = 0;
-            while (true) {
-                const left = cur * 2 + 1;
-                if (left >= kk) break;
-                const right = left + 1;
-                const worst_child = if (right < kk and isBetter(hp[left], hp[right])) right else left;
-                if (isBetter(hp[cur], hp[worst_child])) {
-                    const tmp = hp[cur];
-                    hp[cur] = hp[worst_child];
-                    hp[worst_child] = tmp;
-                    cur = worst_child;
-                } else break;
-            }
-        }
-    }.f;
-
-    var filled: usize = 0;
-    var idx: usize = 0;
-    // Fill phase: the first k elements, scalar and identical.
-    while (idx < valid_vocab and filled < k) : (idx += 1) {
-        const v_raw: f64 = @floatCast(raw_logits[idx]);
-        const v: f64 = if (std.math.isFinite(v_raw)) v_raw else -std.math.inf(f64);
-        heap[filled] = .{ .val = v, .id = @intCast(idx) };
-        // Sift up to keep min-heap (root is worst of top-k).
-        var cur = filled;
-        while (cur > 0) {
-            const parent = (cur - 1) / 2;
-            if (isBetter(heap[parent], heap[cur])) {
-                const tmp = heap[parent];
-                heap[parent] = heap[cur];
-                heap[cur] = tmp;
-                cur = parent;
-            } else break;
-        }
-        filled += 1;
-    }
-    // Scan phase: a block whose every lane is below the heap root skips the k-way sift entirely.
-    // `v >= root` in f32 is exact — the root value came from an f32.
-    const F = @Vector(8, f32);
-    const B = @Vector(8, u1);
-    while (idx + 8 <= valid_vocab) : (idx += 8) {
-        const thr: f32 = @floatCast(heap[0].val);
-        const v: F = raw_logits[idx..][0..8].*;
-        // A NaN lane scores -inf, which still beats an all -inf root on id: keep it then.
-        const ge: B = @bitCast(v >= @as(F, @splat(thr)));
-        const nan: B = @bitCast(v != v);
-        const keep_nan: B = @splat(@intFromBool(thr == -std.math.inf(f32)));
-        const hit: @Vector(8, bool) = @bitCast(ge | (nan & keep_nan));
-        if (!@reduce(.Or, hit)) continue;
-        inline for (0..8) |l| {
-            if (hit[l]) offerTopK(raw_logits, idx + l, k, heap);
-        }
-    }
-    while (idx < valid_vocab) : (idx += 1) offerTopK(raw_logits, idx, k, heap);
-
-    std.mem.sort(Cand, heap, {}, struct {
-        fn lessThan(_: void, a: Cand, b: Cand) bool {
-            return isBetter(a, b);
-        }
-    }.lessThan);
-
-    for (heap, top) |c, *dst| {
-        const lp = if (std.math.isFinite(c.val)) blk: {
-            const raw = c.val - log_z;
-            break :blk if (raw == 0.0) 0.0 else raw;
-        } else -1e9;
-        dst.* = .{ .token_id = c.id, .logprob = lp };
-    }
-
-    return .{
-        .token_id = chosen_id,
-        .logprob = chosen_lp,
-        .top = top,
-    };
-}
+pub const computeTokenLogprob = spec_logprobs.computeTokenLogprob;
+const rowMaxFinite = spec_logprobs.rowMaxFinite;
+pub const computeTokenLogprobFromSlice = spec_logprobs.computeTokenLogprobFromSlice;
 
 test "computeTokenLogprobFromSlice: exact f64 log_softmax, descending order, and defined_vocab clamp" {
     const logits = [_]f32{ 1.0, 3.0, 2.0, 100.0 }; // id 3 is past defined_vocab=3

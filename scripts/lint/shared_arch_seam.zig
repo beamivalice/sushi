@@ -39,6 +39,7 @@ const shared_subdirs = [_][]const u8{
     "mcp",
     "model_load",
     "scheduler",
+    "spec",
     "sushibar",
     "template",
     "tensor",

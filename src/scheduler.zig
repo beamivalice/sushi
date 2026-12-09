@@ -45,13 +45,11 @@ const spec_dispatch = @import("arch/spec_dispatch.zig");
 const model_mod = @import("model.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const metrics_mod = @import("metrics.zig");
-const kv_disk_cache = @import("kv_disk_cache.zig");
 const model_registry_mod = @import("model_registry.zig");
 const log = @import("log.zig");
 const io_util = @import("io_util.zig");
 
 const Trunk = trunk.Trunk;
-const KVCache = trunk.KVCache;
 const ForwardCtx = model_handle.ForwardCtx;
 const ModelConfig = model_mod.ModelConfig;
 const Generator = generate_mod.Generator;
@@ -60,7 +58,6 @@ const DflashModel = dflash_mod.DflashModel;
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
 const slot_outcome = @import("slot_outcome.zig");
-const mtp_tick = @import("mtp_tick.zig");
 const prefix_cache_admin = @import("prefix_cache_admin.zig");
 const slot_admission = @import("slot_admission.zig");
 pub const control_plane = @import("scheduler/control_plane.zig");
@@ -77,14 +74,11 @@ pub const test_harness_mod = if (builtin.is_test) @import("scheduler/test_harnes
 pub const token_sink = @import("scheduler/token_sink.zig");
 const vision_queue = @import("vision_queue.zig");
 const model_load = @import("model_load.zig");
-const load_settings = @import("model_load/settings.zig");
-const load_streaming = @import("model_load/streaming.zig");
 const prefix_attach = @import("model_load/prefix_attach.zig");
 const bills_policy = @import("billing/policy.zig");
 const streaming_budget = @import("billing/budget.zig");
 const sched = @import("arch/sched.zig");
 const arch_prefix = @import("arch/prefix.zig");
-const sampler = @import("sampler.zig");
 
 pub const FinalizeMode = slot_mod.FinalizeMode;
 pub const PrefillStep = prefill_driver.PrefillStep;
@@ -98,136 +92,14 @@ pub const CheckpointPlan = services_mod.CheckpointPlan;
 pub const Services = services_mod.Services;
 pub const ModelRuntime = model_lifecycle_mod.ModelRuntime;
 
-const default_spec_hooks: services_mod.SpecHooks = .{
+pub const default_spec_hooks: services_mod.SpecHooks = .{
     .resume_after_forced = spec_dispatch.resumeAfterForced,
     .observe_plain_tick = spec_dispatch.observePlainTick,
 };
 
-const SlotDeps = struct {
-    pub const LoadedModel = model_registry_mod.LoadedModel;
-    pub const ModelConfig = model_mod.ModelConfig;
-    pub const KVCache = trunk.KVCache;
-    pub const KVQuantConfig = trunk.KVQuantConfig;
-    pub const SSMCacheEntry = trunk.SSMCacheEntry;
-    pub const ForwardCtx = model_handle.ForwardCtx;
-    pub const Generator = generate_mod.Generator;
-    pub const TokenLogprob = generate_mod.TokenLogprob;
-    pub const LogprobEntry = generate_mod.LogprobEntry;
-    pub const CancelledCheckpointSink = generate_mod.Generator.CancelledCheckpointSink;
-    pub const SpecMode = generate_mod.Generator.SpecMode;
-    pub const SamplingParams = sampler.SamplingParams;
-    pub const Drafter = @import("arch/drafter.zig").Drafter;
-    pub const DflashModel = dflash_mod.DflashModel;
-    pub const MlxArray = mlx.mlx_array;
-    pub const NativeRequest = sched.NativeRequest;
-    pub const DeferredMedia = vision_queue.DeferredMedia;
-    pub const LedgerReservation = @import("billing/static_bill.zig").Reservation;
-    pub const Head = slot_outcome.Head;
-    pub const PrefillDriver = SlotPrefill;
-    pub const RingCps = prefix_cache_mod.SlotRingCps;
-    pub const RestoredRows = kv_disk_cache.RestoredRows;
-    pub const MemoryContextRefusal = model_registry_mod.MemoryContextRefusal;
-
-    pub fn initCache(allocator: std.mem.Allocator, config: *const model_mod.ModelConfig, kv_quant_config: trunk.KVQuantConfig) !trunk.KVCache {
-        var cache = try trunk.KVCache.initWithConfig(allocator, config.num_hidden_layers, kv_quant_config);
-        if (config.swaRingTokens() > 0) cache.setSwaRing(config.sliding_window);
-        return cache;
-    }
-
-    pub fn initSsmEntries(allocator: std.mem.Allocator, config: *const model_mod.ModelConfig) !?[]trunk.SSMCacheEntry {
-        if (!config.needsSsmEntries()) return null;
-        const entries = try allocator.alloc(trunk.SSMCacheEntry, config.num_hidden_layers);
-        for (entries) |*e| {
-            e.* = .{
-                .conv_state = mlx.mlx_array_new(),
-                .ssm_state = mlx.mlx_array_new(),
-                .initialized = false,
-            };
-        }
-        return entries;
-    }
-
-    pub fn freeSsmEntries(allocator: std.mem.Allocator, model: *model_registry_mod.LoadedModel, entries: []trunk.SSMCacheEntry, on_deinit: bool) void {
-        if (on_deinit) {
-            if (model.handle) |h| arch_state.dropGroup(arch_handle.trunk(h), entries) catch |err| {
-                log.err("[scheduler] ssm group drop failed during deinit ({s}) model={s}\n", .{ mlx.settledErrorName(err), model.id });
-            };
-        }
-        for (entries) |*e| {
-            if (on_deinit) trunk.ssmFreeSpecCapture(e);
-            trunk.ssm_cache.ssmFreeFixed(e);
-            if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
-            if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
-            arch_prefix.aux.ssmFreeQsaState(e);
-        }
-        allocator.free(entries);
-    }
-
-    pub fn initRequest(allocator: std.mem.Allocator, config: *const model_mod.ModelConfig) !?sched.NativeRequest {
-        return sched.initRequest(allocator, config);
-    }
-
-    pub fn facts(config: *const model_mod.ModelConfig) sched.Facts {
-        return sched.facts(config);
-    }
-
-    pub fn buildForwardCtx(
-        cache: *trunk.KVCache,
-        moe_seq_offset: *usize,
-        ssm_entries: ?[]trunk.SSMCacheEntry,
-        req: ?*sched.NativeRequest,
-        vision_embeddings: ?mlx.mlx_array,
-        mrope: slot_mod.MropeSpec,
-    ) model_handle.ForwardCtx {
-        var ctx = model_handle.ForwardCtx{
-            .cache = cache,
-            .moe_seq_offset = moe_seq_offset,
-            .ssm_entries = ssm_entries,
-            .ssm_member_gen = trunk.nextSsmMemberGen(),
-            .arch_ctx = arch_state.ctxForSlot(req),
-            .vision_embeddings = vision_embeddings,
-            .capture_hidden = null,
-        };
-        arch_state.setMrope(&ctx.arch_ctx, mrope.pos, mrope.total, mrope.delta);
-        return ctx;
-    }
-
-    pub fn bindForwardCtx(
-        ctx: *model_handle.ForwardCtx,
-        cache: *trunk.KVCache,
-        moe_seq_offset: *usize,
-        ssm_entries: ?[]trunk.SSMCacheEntry,
-        vision_embeddings: ?mlx.mlx_array,
-        mrope: slot_mod.MropeSpec,
-    ) void {
-        ctx.cache = cache;
-        ctx.moe_seq_offset = moe_seq_offset;
-        ctx.ssm_entries = ssm_entries;
-        ctx.vision_embeddings = vision_embeddings;
-        ctx.capture_hidden = null;
-        arch_state.setMrope(&ctx.arch_ctx, mrope.pos, mrope.total, mrope.delta);
-    }
-
-    pub fn closePrefill(raw: *anyopaque) void {
-        const slot: *Slot = @ptrCast(@alignCast(raw));
-        Scheduler_closePrefill(slot);
-    }
-
-    pub fn markTablesStale(model: *model_registry_mod.LoadedModel) void {
-        if (model.handle) |h| arch_state.markTablesStale(arch_handle.trunk(h));
-    }
-
-    pub fn freeVisionArray(ve: mlx.mlx_array) void {
-        vision_queue.freeVisionArray(ve);
-    }
-
-    pub const testEmptyCache = if (builtin.is_test) test_harness_mod.testEmptyCache else @compileError("SlotDeps.testEmptyCache is test-only");
-    pub const testDefaultForwardCtx = if (builtin.is_test) test_harness_mod.testDefaultForwardCtx else @compileError("SlotDeps.testDefaultForwardCtx is test-only");
-};
-
-pub const SubmitParams = slot_mod.SubmitParamsFor(SlotDeps);
-pub const Slot = slot_mod.SlotFor(SlotDeps);
-pub const ExecPhase = Slot.ExecPhase;
+pub const SubmitParams = slot_mod.SubmitParams;
+pub const Slot = slot_mod.Slot;
+pub const ExecPhase = slot_mod.ExecPhase;
 pub const freeVisionArray = vision_queue.freeVisionArray;
 
 fn slotPrefixView(slot: *Slot) prefix_ops.PrefixSlot {
@@ -270,7 +142,7 @@ fn slotPrefixView(slot: *Slot) prefix_ops.PrefixSlot {
         .allocator = slot.allocator,
         .model = slot.model,
         .cache = &slot.cache,
-        .legacy_gen = &slot.legacy_gen,
+        .decode_state = slot.decodeStateSlot(),
         .ssm_entries = slot.ssm_entries,
         .full_prompt = slot.full_prompt,
         .eos_token_ids = slot.eos_token_ids,
@@ -311,7 +183,7 @@ fn slotPrefixViewOpaque(raw: *anyopaque) prefix_ops.PrefixSlot {
     return slotPrefixView(slot);
 }
 
-fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
+pub fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
     const Callbacks = struct {
         fn getDriver(raw: *anyopaque) ?*anyopaque {
             const s: *Slot = @ptrCast(@alignCast(raw));
@@ -355,7 +227,7 @@ fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
         .moe_seq_offset = &slot.moe_seq_offset,
         .ssm_entries = slot.ssm_entries,
         .ctx = &slot.ctx,
-        .legacy_gen = &slot.legacy_gen,
+        .decode_state = slot.decodeStateSlot(),
         .facts = slot.facts,
         .full_prompt = slot.full_prompt,
         .sampling = slot.sampling,
@@ -406,7 +278,7 @@ fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
 
 const PrefixBridge = struct {
     fn closePrefill(raw: *anyopaque) void {
-        Scheduler_closePrefill(@ptrCast(@alignCast(raw)));
+        self_mod.closePrefill(@ptrCast(@alignCast(raw)));
     }
     fn prepareCommit(raw: *anyopaque) anyerror!void {
         return sched.prepareCommit(@ptrCast(@alignCast(raw)));
@@ -665,7 +537,7 @@ const PrefillBridge = struct {
     }
 };
 
-const prefill_hooks: prefill_driver.PrefillHooks = .{
+pub const prefill_hooks: prefill_driver.PrefillHooks = .{
     .prefix = &prefix_hooks,
     .reset_for_retry = PrefillBridge.resetForRetry,
     .restore_target = PrefillBridge.restoreTarget,
@@ -718,9 +590,6 @@ fn Scheduler_publishDiskStats(sch: *Scheduler) void {
 fn Scheduler_ranOther(sch: *Scheduler) void {
     ranOther(sch);
 }
-fn Scheduler_closePrefill(slot: *Slot) void {
-    closePrefill(slot);
-}
 fn Scheduler_hasActiveDecoders(sch: *Scheduler) bool {
     return hasActiveDecoders(sch);
 }
@@ -743,185 +612,21 @@ pub const AdminQueue = control_plane.AdminQueueFor(LoadRequest, prefix_cache_adm
 pub const AdminCmd = AdminQueue.Command;
 const coldLoadDisk = control_plane.coldLoadDisk;
 
-const ModelLifecycleDeps = struct {
-    pub const Scheduler = self_mod.Scheduler;
-    pub const LoadRequest = self_mod.LoadRequest;
+const model_lifecycle_ops = model_lifecycle_mod;
+const queue_ops = queue_ops_mod;
+const inference_loop_ops = inference_loop_mod;
+const decode_tick_ops = decode_tick_mod;
+const test_harness_ops = if (builtin.is_test) test_harness_mod else struct {};
 
-    pub const preloadCpuState = model_load.preloadCpuState;
-    pub const freeCpuState = model_load.freeCpuState;
-    pub const applyModelSettings = load_settings.applyModelSettings;
-    pub const stampLoopAvailability = load_settings.stampLoopAvailability;
-    pub const launchRefusal = load_settings.launchRefusal;
-    pub const openLoadCatalog = load_settings.openLoadCatalog;
-    pub const mtpChoiceFor = load_settings.mtpChoiceFor;
-    pub const mtpStreamingVerdict = load_settings.mtpStreamingVerdict;
-    pub const coldLoadDrafterDir = load_settings.coldLoadDrafterDir;
-    pub const coldLoadVision = load_settings.coldLoadVision;
-    pub const logConcurrency = load_settings.logConcurrency;
-
-    pub const streamedHeadSupportedFromCatalog = load_streaming.streamedHeadSupportedFromCatalog;
-    pub const streamedHeadSupportedAt = load_streaming.streamedHeadSupportedAt;
-    pub const streamedAssistantBytes = load_streaming.streamedAssistantBytes;
-    pub const computeStreamingGeometry = load_streaming.computeStreamingGeometry;
-    pub const computeStreamingGeometryForDir = load_streaming.computeStreamingGeometryForDir;
-    pub const ramDefaultFromGeometry = load_streaming.ramDefaultFromGeometry;
-    pub const ssdBudgetBelowRefusalFromGeometry = load_streaming.ssdBudgetBelowRefusalFromGeometry;
-    pub const residentColdLoadBillBytes = load_streaming.residentColdLoadBillBytes;
-
-    pub const coldLoadBill = sched.coldLoadBill;
-    pub fn onLedger(cfg: *const ModelConfig, on_engine: bool) bool {
-        return @import("billing/static_bill.zig").onLedger(cfg, on_engine);
-    }
-    pub fn postAdmin(self: *self_mod.Scheduler, cmd: AdminCmd) (error{Shutdown} || std.mem.Allocator.Error)!void {
-        return self.postAdmin(cmd);
-    }
-};
-const model_lifecycle_ops = model_lifecycle_mod.ModelLifecycleFor(ModelLifecycleDeps);
-
-const QueueDeps = struct {
-    pub const Scheduler = self_mod.Scheduler;
-    pub const Slot = self_mod.Slot;
-    pub const SubmitParams = self_mod.SubmitParams;
-    pub const AdminCmd = self_mod.AdminCmd;
-    pub const orphan_vision_cap = vision_queue.orphan_vision_cap;
-    pub const cand_max = slot_admission.CAND_MAX;
-
-    pub fn refusingLocked(self: *const self_mod.Scheduler) bool {
-        return self.refusingLocked();
-    }
-    pub fn failQueuedWaiters(self: *self_mod.Scheduler) void {
-        self.failQueuedWaiters();
-    }
-    pub const handOver = slot_outcome.handOver;
-    pub const recordSlotCleanup = slot_outcome.recordSlotCleanup;
-    pub const checkKvQuant = sched.checkKvQuant;
-    pub const parkedBesideLive = sched.parkedBesideLive;
-    pub const parkedStateBytes = sched.parkedStateBytes;
-    pub const requestBytes = sched.requestBytes;
-    pub const modelStateBytes = sched.modelStateBytes;
-    pub const admitWithinCaps = slot_admission.admitWithinCaps;
-    pub const queueLogLine = slot_admission.queueLogLine;
-    pub const queueStartLine = slot_admission.queueStartLine;
-    pub const countHoldLocked = slot_admission.countHoldLocked;
-    pub const heldBy = slot_admission.heldBy;
-    pub const releaseHoldLocked = slot_admission.releaseHoldLocked;
-    pub const dropGroup = arch_state.dropGroup;
-    pub const closePrefill = self_mod.closePrefill;
-    pub const cleanupSlot = self_mod.cleanupSlot;
-    pub const releaseNativeStateWith = self_mod.releaseNativeStateWith;
-    pub fn coolerRest(c: *const ModelConfig) void {
-        @import("arch/handle.zig").rest(c);
-    }
-};
-const queue_ops = queue_ops_mod.QueueOpsFor(QueueDeps);
-
-const InferenceLoopDeps = struct {
-    pub const Scheduler = self_mod.Scheduler;
-    pub const Slot = self_mod.Slot;
-    pub const SlotPrefill = self_mod.SlotPrefill;
-    pub const LoadRequest = self_mod.LoadRequest;
-    pub const AdminQueue = self_mod.AdminQueue;
-    pub const AdminCmd = self_mod.AdminCmd;
-    pub const LoadParams = model_load.LoadParams;
-    pub const orphan_vision_cap = vision_queue.orphan_vision_cap;
-    pub const prefill_hooks = &self_mod.prefill_hooks;
-
-    pub const signalStarted = model_load.signalStarted;
-    pub const doLoadOnInferenceThread = model_load.doLoadOnInferenceThread;
-    pub const recordLoadError = model_load.recordLoadError;
-    pub const runLoadRequest = model_load.runLoadRequest;
-    pub const runUnloadRequest = model_load.runUnloadRequest;
-
-    pub fn runTpFollowerIfNeeded(handle: ?arch_handle.Handle) bool {
-        const tp = @import("tp.zig");
-        if (!tp.isFollower()) return false;
-        @import("arch/handle.zig").followLoop(handle) catch |err| {
-            log.err("[tp] follower loop exited with error: {s}\n", .{mlx.settledErrorName(err)});
-        };
-        @import("server_state.zig").wakeShutdown();
-        return true;
-    }
-
-    pub const freeVisionArray = vision_queue.freeVisionArray;
-    pub const finishSlot = slot_outcome.finishSlot;
-    pub const allowsHostedNarrow = sched.allowsHostedNarrow;
-
-    pub const takeTeardownLocked = self_mod.takeTeardownLocked;
-    pub const takeOrphanedVisionLocked = self_mod.takeOrphanedVisionLocked;
-    pub const drainSlots = self_mod.drainSlots;
-    pub const destroyAbandoned = self_mod.destroyAbandoned;
-    pub const runPrefixClear = self_mod.runPrefixClear;
-    pub const rearmDeclinedTiers = self_mod.rearmDeclinedTiers;
-    pub const reviseHotCacheBudgets = self_mod.reviseHotCacheBudgets;
-    pub const ranOther = self_mod.ranOther;
-    pub const hasWorkPendingLocked = self_mod.hasWorkPendingLocked;
-    pub const rearmCheckDue = self_mod.rearmCheckDue;
-    pub const gpuWarmTick = self_mod.gpuWarmTick;
-    pub const flushLiveStates = self_mod.flushLiveStates;
-    pub const flushImatrixCaptures = self_mod.flushImatrixCaptures;
-    pub const admitPending = self_mod.admitPending;
-    pub const closePrefill = self_mod.closePrefill;
-    pub const endPrefillPass = self_mod.endPrefillPass;
-    pub const prefillDecodeShare = self_mod.prefillDecodeShare;
-    pub const prefillDecodeShareFor = self_mod.prefillDecodeShareFor;
-    pub const cullDecoding = self_mod.cullDecoding;
-    pub const prefillUnitsLeft = self_mod.prefillUnitsLeft;
-    pub const failPrefill = self_mod.failPrefill;
-    pub const slotPrefillView = self_mod.slotPrefillView;
-    pub const postPrefillTerminal = self_mod.postPrefillTerminal;
-    pub const releaseNativeState = self_mod.releaseNativeState;
-    pub const runDecodeTick = self_mod.runDecodeTick;
-    pub const failTick = self_mod.failTick;
-    pub const publishLiveTokens = self_mod.publishLiveTokens;
-    pub const slotOnEngine = self_mod.slotOnEngine;
-    pub const runSideTick = self_mod.runSideTick;
-    pub fn prefillHost(sch: *self_mod.Scheduler) prefill_driver.PrefillHost {
-        return sch.prefillHost();
-    }
-};
-const inference_loop_ops = inference_loop_mod.InferenceLoopFor(InferenceLoopDeps);
-
-const DecodeTickDeps = struct {
-    pub const Scheduler = self_mod.Scheduler;
-    pub const Slot = self_mod.Slot;
-
-    pub const releasePending = spec_dispatch.releasePending;
-    pub const detachForPlainBatch = spec_dispatch.detachForPlainBatch;
-    pub const tickParadigm = spec_dispatch.tickParadigm;
-    pub const soloStep = spec_dispatch.soloStep;
-
-    pub const modelBatches = sched.modelBatches;
-    pub const tickClass = sched.tickClass;
-    pub const rowsInCompany = sched.rowsInCompany;
-    pub const afterSpecBlock = sched.afterSpecBlock;
-    pub const readyToBatch = sched.readyToBatch;
-    pub const plannerObservesPlainRows = sched.plannerObservesPlainRows;
-    pub const joinedRowsMin = sched.joinedRowsMin;
-    pub const batchArm = sched.batchArm;
-    pub const batchedForward = sched.batchedForward;
-    pub const sampleJoinedRows = sched.sampleJoinedRows;
-    pub const observeBatchedTick = sched.observeBatchedTick;
-
-    pub const runPlannerTicks = mtp_tick.runPlannerTicks;
-    pub const mtpCrowdThresholdFor = mtp_tick.mtpCrowdThresholdFor;
-    pub const anyPenalised = mtp_tick.anyPenalised;
-    pub const runMtpGroups = mtp_tick.runMtpGroups;
-    pub const plannerShape = mtp_tick.plannerShape;
-
-    pub const noteSerial = slot_admission.noteSerial;
-    pub const padWasteKeepCount = slot_admission.padWasteKeepCount;
-    pub const finishSlot = slot_outcome.finishSlot;
-    pub const releaseGroup = arch_state.releaseGroup;
-    pub const publishLiveTokens = self_mod.publishLiveTokens;
-};
-const decode_tick_ops = decode_tick_mod.DecodeTickFor(DecodeTickDeps);
-
-const TestHarnessDeps = struct {
-    pub const Scheduler = self_mod.Scheduler;
-    pub const first_request_id = self_mod.first_request_id;
-    pub const default_spec_hooks = self_mod.default_spec_hooks;
-};
-const test_harness_ops = if (builtin.is_test) test_harness_mod.TestHarnessFor(TestHarnessDeps) else struct {};
+pub fn runTpFollowerIfNeeded(handle: ?arch_handle.Handle) bool {
+    const tp = @import("tp.zig");
+    if (!tp.isFollower()) return false;
+    @import("arch/handle.zig").followLoop(handle) catch |err| {
+        log.err("[tp] follower loop exited with error: {s}\n", .{mlx.settledErrorName(err)});
+    };
+    @import("server_state.zig").wakeShutdown();
+    return true;
+}
 
 /// Cohesive startup-load synchronization and error-reporting state embedded on `Scheduler`.
 pub const StartupState = struct {
@@ -1386,7 +1091,7 @@ pub const Scheduler = struct {
         };
     }
 
-    fn prefillHost(self: *Scheduler) prefill_driver.PrefillHost {
+    pub fn prefillHost(self: *Scheduler) prefill_driver.PrefillHost {
         return .{
             .raw = self,
             .allocator = self.allocator,
@@ -1404,7 +1109,7 @@ pub const Scheduler = struct {
     }
 
     /// Whether new work is refused: a shutdown was asked (queue_mu).
-    fn refusingLocked(self: *const Scheduler) bool {
+    pub fn refusingLocked(self: *const Scheduler) bool {
         return self.shutdownGate().isRefusing();
     }
 
@@ -1448,7 +1153,7 @@ pub const Scheduler = struct {
     }
 
     /// Ends every queued admin waiter the inference thread has not taken with the shutdown error.
-    fn failQueuedWaiters(self: *Scheduler) void {
+    pub fn failQueuedWaiters(self: *Scheduler) void {
         self.admin.failQueuedWaiters(self.io);
     }
 
@@ -1630,7 +1335,7 @@ pub fn skipMemPreflight() bool {
 
 pub const hotCacheMemForLoad = control_plane.hotCacheMemForLoad;
 
-fn reviseHotCacheBudgets(sch: *Scheduler) void {
+pub fn reviseHotCacheBudgets(sch: *Scheduler) void {
     control_plane.reviseHotCacheBudgets(sch.budgetReviseTarget());
 }
 
@@ -1641,9 +1346,9 @@ pub fn publishHotCacheResidency(sch: *Scheduler) void {
 pub const takeTeardownLocked = queue_ops.takeTeardownLocked;
 pub const destroyAbandoned = queue_ops.destroyAbandoned;
 pub const takeOrphanedVisionLocked = queue_ops.takeOrphanedVisionLocked;
-const hasWorkPendingLocked = queue_ops.hasWorkPendingLocked;
+pub const hasWorkPendingLocked = queue_ops.hasWorkPendingLocked;
 
-fn rearmCheckDue(sch: *const Scheduler) bool {
+pub fn rearmCheckDue(sch: *const Scheduler) bool {
     return control_plane.rearmCheckDue(&sch.rearm, &sch.tiers_declined);
 }
 
@@ -1657,7 +1362,7 @@ fn cacheAttach(sch: *const Scheduler) prefix_attach.CacheAttach {
     );
 }
 
-fn rearmDeclinedTiers(sch: *Scheduler) void {
+pub fn rearmDeclinedTiers(sch: *Scheduler) void {
     control_plane.rearmDeclinedTiers(
         prefix_attach.CacheAttach,
         sch.allocator,
@@ -1671,7 +1376,7 @@ fn rearmDeclinedTiers(sch: *Scheduler) void {
 
 pub const effectiveGpuWarmParkNs = control_plane.effectiveGpuWarmParkNs;
 
-fn gpuWarmTick(sch: *Scheduler) void {
+pub fn gpuWarmTick(sch: *Scheduler) void {
     control_plane.gpuWarmTick(sch.io, sch.registry);
 }
 
@@ -1749,15 +1454,15 @@ pub fn flushLiveState(entry: *model_registry_mod.LoadedModel, why: []const u8) v
     control_plane.flushLiveState(entry, why, sched.flushResident, @import("billing/static_bill.zig").syncParked);
 }
 
-fn flushLiveStates(sch: *Scheduler, why: []const u8) void {
+pub fn flushLiveStates(sch: *Scheduler, why: []const u8) void {
     control_plane.flushLiveStates(sch.io, sch.registry, &sch.live_unflushed, why, sched.flushResident, @import("billing/static_bill.zig").syncParked);
 }
 
-fn flushImatrixCaptures(sch: *Scheduler) void {
+pub fn flushImatrixCaptures(sch: *Scheduler) void {
     control_plane.flushImatrixCaptures(sch.io, sch.registry);
 }
 
-fn runPrefixClear(sch: *Scheduler, req: *prefix_cache_admin.ClearRequest) void {
+pub fn runPrefixClear(sch: *Scheduler, req: *prefix_cache_admin.ClearRequest) void {
     prefix_cache_admin.runClear(sch.io, req);
     publishDiskStats(sch);
 }
@@ -1794,7 +1499,7 @@ pub const walkCheckpointStride = prefill_driver.walkCheckpointStride;
 const waitPassesOut = queue_ops.waitPassesOut;
 const hasActiveDecoders = queue_ops.hasActiveDecoders;
 const admitForPrefillLocked = queue_ops.admitForPrefillLocked;
-const endPrefillPass = queue_ops.endPrefillPass;
+pub const endPrefillPass = queue_ops.endPrefillPass;
 
 const handoverToken = token_sink.handoverToken;
 
@@ -1803,7 +1508,7 @@ pub fn closePrefill(slot: *Slot) void {
     SlotPrefill.close(&sv, &prefill_hooks);
 }
 
-fn prefillUnitsLeft(slot: *const Slot) u32 {
+pub fn prefillUnitsLeft(slot: *const Slot) u32 {
     return SlotPrefill.unitsLeftParts(
         slot.prefillDriver(),
         slot.model.config,
@@ -1821,7 +1526,7 @@ const runHostedNarrowTickWith = inference_loop_ops.runHostedNarrowTickWith;
 pub const prefillUnit = inference_loop_ops.prefillUnit;
 pub const runPrefill = inference_loop_ops.runPrefill;
 
-fn ranOther(sch: *Scheduler) void {
+pub fn ranOther(sch: *Scheduler) void {
     sch.work_epoch +%= 1;
 }
 
@@ -1831,7 +1536,7 @@ const recordDrained = queue_ops.recordDrained;
 pub const slotOnEngine = decode_tick_ops.slotOnEngine;
 pub const runDecodeTick = decode_tick_ops.runDecodeTick;
 pub const decodeTickRows = decode_tick_ops.decodeTickRows;
-const runSideTick = decode_tick_ops.runSideTick;
+pub const runSideTick = decode_tick_ops.runSideTick;
 
 pub const finishWithDecision = decode_tick_ops.finishWithDecision;
 pub const applyEmitOutcome = decode_tick_ops.applyEmitOutcome;

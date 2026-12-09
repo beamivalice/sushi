@@ -55,7 +55,7 @@ pub fn plannerShape(slots: []const *Slot, widths: []const u8) group_cost_mod.Gro
     const xfm = arch_handle.trunk(slots[0].model.handle.?);
     var shape = group_cost_mod.GroupShape{ .n = @intCast(slots.len), .kv_format = cacheCostFormat(slots[0].cache.config) };
     for (slots, widths, 0..) |slot, width, i| {
-        const gen = &slot.legacy_gen.?;
+        const gen = slot.decodeState().?;
         const kv: u8 = @intCast(xfm.spec.round_cost.bucketOf(@intCast(slot.moe_seq_offset)));
         if (width == 0) {
             shape.rows[i] = group_cost_mod.GroupShape.row(0, 0, 0, kv, 0, 0, group_cost_mod.GroupShape.samplingMode(false, false, false, !sampler.isGreedyTemperature(gen.sampling.temperature)));
@@ -201,7 +201,7 @@ const PlannerPrices = struct {
         var shape = group_cost_mod.GroupShape{ .n = @intCast(slots.len), .kv_format = cacheCostFormat(slots[0].cache.config) };
         const head_fmt: ?u64 = if (arch_state.headCache(&xfm.arch_state)) |hc| cacheCostFormat(hc.config) else null;
         for (slots, 0..) |slot, i| {
-            const gen = &slot.legacy_gen.?;
+            const gen = slot.decodeState().?;
             const kv: u8 = @intCast(xfm.spec.round_cost.bucketOf(@intCast(slot.moe_seq_offset)));
             const head_ref = gen.mtp orelse if (slot.enable_mtp) slot.model.mtp else null;
             if (head_ref) |head| {
@@ -626,7 +626,7 @@ fn planProbe(
     var row_probing: [Planner.MAX_ROWS]bool = @splat(false);
     var probing = false;
     for (active, rows, 0..) |slot, row, i| {
-        const gen = &slot.legacy_gen.?;
+        const gen = slot.decodeState().?;
         // A row that cannot probe (a plain row, a room of 1, a budget under the probe's floor) rides the round plain
         // unless it already won a speculative width from `choose` (preserving calibrated peers when a new slot joins).
         const probed = switch (source) {
@@ -669,7 +669,7 @@ fn planProbe(
         // and this refusal repeat for as long as the request decodes.
         for (active, row_probing[0..active.len]) |slot, was_probing| {
             if (!was_probing) continue;
-            const gen = &slot.legacy_gen.?;
+            const gen = slot.decodeState().?;
             if (source == .calibrate) gen.mtp_planner_probes = Planner.CALIBRATION_DONE;
             gen.mtp_planner_recovery.observe(gen.completion_tokens, false);
         }
@@ -694,7 +694,7 @@ fn plannerRowFits(sch: *const Scheduler, slot: *Slot) bool {
     // A request that opted out of batched MTP, and a penalty neither the plain batched tick nor the head tick's row
     // samples.
     if (!slot.allow_batch_mtp or sampler.penaltyActive(slot.sampling)) return false;
-    const gen = if (slot.legacy_gen) |*g| g else return false;
+    const gen = slot.decodeState() orelse return false;
     // M-RoPE positions are a table the grouped rows do not read.
     if (arch_state.mropeOf(&gen.ctx.arch_ctx) != null) return false;
     // A grammar, a forced call, a head release still to land: a slot that is neither a plain batchable row
@@ -735,7 +735,7 @@ fn plannerRows(sch: *const Scheduler, active: []*Slot) PlannerRowSplit {
 /// The `batchVerdict` `slot` will see in `decode_tick.zig` after `runPlannerTicks` returns
 /// (`decode_tick` sets `planner_force_plain = true` on every remaining `mtp_planner_owned` slot).
 fn effectivePostPlannerVerdict(sch: *const Scheduler, slot: *Slot) sched_policy.BatchVerdict {
-    const owns = if (slot.legacy_gen) |*gen| gen.mtp_planner_owned else false;
+    const owns = if (slot.decodeStateConst()) |gen| gen.mtp_planner_owned else false;
     if (!owns) return sch.batchVerdict(slot);
     const prev_phase = slot.exec_phase;
     slot.setPlannerForcePlain(true);
@@ -788,7 +788,7 @@ fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!usize {
     const n = split.kept;
     if (n == 0 or n > Planner.MAX_ROWS) return 0;
     if (n == 1) {
-        const gen = &active[0].legacy_gen.?;
+        const gen = active[0].decodeState().?;
         if (!gen.mtp_planner_owned) return 0;
     }
     if (!try plannerTickRows(sch, active[0..n])) return 0;
@@ -857,7 +857,7 @@ fn planTickDecision(prices: *PlannerPrices, active: []*Slot, rows: []const Plann
     var plan: TickPlan = .{ .decision = Planner.chooseWithIncumbent(rows, prices, incumbent) };
     var probe_rounds: u8 = std.math.maxInt(u8);
     for (active, rows) |slot, row| if (row.cap > 0) {
-        probe_rounds = @min(probe_rounds, slot.legacy_gen.?.mtp_planner_probes);
+        probe_rounds = @min(probe_rounds, slot.decodeState().?.mtp_planner_probes);
     };
     if (!planner_depth_two_reject_logged and probe_rounds >= Planner.CALIBRATION_WIDE_START and Planner.shouldProbe(plan.decision, probe_rounds)) {
         var depth_two: [Planner.MAX_ROWS]u8 = @splat(0);
@@ -886,7 +886,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
     var pending_pipeline = false;
     var pending_draft = false;
     for (active, 0..) |slot, i| {
-        const gen = &slot.legacy_gen.?;
+        const gen = slot.decodeState().?;
         pending_pipeline = pending_pipeline or gen.pending != null;
         pending_draft = pending_draft or gen.mtp_pre_draft != null;
         const mtp_row = sch.batchVerdict(slot) == .spec_active;
@@ -899,12 +899,12 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
     const entry = Planner.entry(pending_pipeline, pending_draft);
     if (entry == .wait_predraft) {
         // Consume the pending rounds without perpetually replacing their successors.
-        for (active) |slot| slot.legacy_gen.?.mtp_planner_pending = true;
+        for (active) |slot| slot.decodeState().?.mtp_planner_pending = true;
         return false;
     }
     if (entry == .drain) {
         for (active, rows[0..active.len]) |slot, row| {
-            const gen = &slot.legacy_gen.?;
+            const gen = slot.decodeState().?;
             if (gen.mtp != null) try mtp_round.mtpDetachHead(gen, slot.allocator, true);
             if (row.cap > 0) gen.mtp_planner_owned = true;
             const dec = slot.ensureDecoding();
@@ -920,7 +920,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
     var live: [Planner.MAX_ROWS]*Slot = undefined;
     var count: usize = 0;
     for (active) |slot| {
-        const gen = &slot.legacy_gen.?;
+        const gen = slot.decodeState().?;
         if (try loopGuardTick(sch, slot, gen)) continue;
         if (try checkDispatchStop(sch, slot, gen)) continue;
         live[count] = slot;
@@ -939,7 +939,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
         return true;
     }
     for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
-        slot.legacy_gen.?.mtp_planner_owned = true;
+        slot.decodeState().?.mtp_planner_owned = true;
     };
     var prices = PlannerPrices.init(active);
     const planned = planTickDecision(&prices, active, rows[0..active.len]);
@@ -956,7 +956,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
         }
     }
     var stale: [Planner.MAX_ROWS]bool = undefined;
-    for (active, 0..) |slot, row| stale[row] = slot.legacy_gen.?.mtp_hidden_stale;
+    for (active, 0..) |slot, row| stale[row] = slot.decodeState().?.mtp_hidden_stale;
     const execution = Planner.execution(decision.widths[0..active.len], stale[0..active.len]);
     const prime = execution.prime;
     var positives: [Planner.MAX_ROWS]*Slot = undefined;
@@ -977,7 +977,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
     }
     for (execution.plain[0..zn], 0..) |row, i| {
         const slot = active[row];
-        const gen = &slot.legacy_gen.?;
+        const gen = slot.decodeState().?;
         const dec = slot.ensureDecoding();
         dec.planner_plain_transition = gen.mtp_hist_stash != null or gen.mtp_pre_draft != null or prime;
         if (gen.mtp != null) try mtp_round.mtpDetachHead(gen, slot.allocator, true);
@@ -989,7 +989,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
     }
     for (execution.speculative[0..pn], 0..) |row, i| {
         const slot = active[row];
-        const gen = &slot.legacy_gen.?;
+        const gen = slot.decodeState().?;
         gen.mtp_planner_width = decision.widths[row];
         gen.mtp_planner_probe = probe;
         gen.mtp_planner_recovering = recovering;
@@ -1025,7 +1025,7 @@ fn canFusePlainWithVerify(xfm: *const Trunk, positives: []const *Slot, plains: [
     if (!arch_state.rowVerify(&xfm.arch_state) or xfm.expert_stream != null) return false;
     var total_rows: usize = plains.len;
     for (positives) |slot| {
-        const gen = if (slot.legacy_gen) |*g| g else return false;
+        const gen = slot.decodeState() orelse return false;
         total_rows += 1 + @as(usize, gen.mtp_planner_width orelse 1);
     }
     if (sched.rowCap(&xfm.config)) |rc| {
@@ -1035,7 +1035,7 @@ fn canFusePlainWithVerify(xfm: *const Trunk, positives: []const *Slot, plains: [
         if ((@as(u64, total_rows) * xfm.config.num_experts_per_tok) / xfm.config.num_experts >= 4) return false;
     }
     for (plains) |slot| {
-        const gen = if (slot.legacy_gen) |*g| g else return false;
+        const gen = slot.decodeState() orelse return false;
         if (gen.pending != null or gen.ctx.ssm_entries == null or gen.top_logprobs != null) return false;
         if (arch_state.mropeOf(&gen.ctx.arch_ctx) != null or gen.ctx.vision_embeddings != null) return false;
         if (gen.ctx.capture_hidden != null or gen.ctx.capture_hidden_all != null or gen.ctx.capture_layers != null or gen.ctx.batch_slots != null) return false;
@@ -1090,7 +1090,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
     const head_calls_before = moe_gqmv.mtp_head_row_dispatches;
     defer cost_xfm.spec.cost_trace.active = false;
     defer for (group) |slot| {
-        if (slot.legacy_gen) |*gen| gen.mtp_batch_head = false;
+        if (slot.decodeState()) |gen| gen.mtp_batch_head = false;
     };
     var tick_sw = io_util.Stopwatch.init(group[0].io);
     var gens: [MAX_BATCH_GROUP]*generate_mod.Generator = undefined;
@@ -1105,7 +1105,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
     defer for (chains[0..n_chain]) |*c| c.deinit(live[0].allocator);
 
     for (group) |slot| {
-        const gen = &slot.legacy_gen.?;
+        const gen = slot.decodeState().?;
         if (try loopGuardTick(sch, slot, gen)) continue;
         gen.mtp_group_cap = 0;
         capMtpRoundToThinkBound(gen);
@@ -1210,7 +1210,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
         vn += 1;
     }
     for (plain_riders) |slot| {
-        const gen = &slot.legacy_gen.?;
+        const gen = slot.decodeState().?;
         if (try loopGuardTick(sch, slot, gen)) continue;
         if (try gen.checkStop()) {
             publishMtpResult(sch, slot, gen, null);
@@ -1253,7 +1253,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
                 slot.exec_phase.decoding.planner_price_transition = false;
                 if (st.plain_rider) slot.exec_phase.decoding.planner_plain_transition = false;
             }
-            if (slot.legacy_gen) |*g| g.epoch_moved = false;
+            slot.clearEpochMoved();
         }
     } else {
         observeGroupRound(vlive[0..vn], states[0..vn], group.len + plain_riders.len, &tick_sw, head_calls_before);
@@ -1290,7 +1290,7 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
     if (live.len > group_cost_mod.MAX_GROUP_ROWS) return;
     var price_transition = false;
     for (live, states) |slot, st| {
-        const epoch_moved = if (slot.legacy_gen) |*g| g.epoch_moved else false;
+        const epoch_moved = slot.epochMoved();
         const price_tr = if (slot.decodingPhase()) |d| d.planner_price_transition else false;
         const plain_tr = if (st.plain_rider) (if (slot.decodingPhase()) |d| d.planner_plain_transition else false) else false;
         price_transition = price_transition or price_tr or plain_tr or epoch_moved;
@@ -1301,7 +1301,7 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
                 slot.exec_phase.decoding.planner_price_transition = false;
                 if (st.plain_rider) slot.exec_phase.decoding.planner_plain_transition = false;
             }
-            if (slot.legacy_gen) |*g| g.epoch_moved = false;
+            slot.clearEpochMoved();
         }
     }
     var emitted: [group_cost_mod.MAX_GROUP_ROWS]u32 = undefined;
@@ -1324,7 +1324,7 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
     var probe_n: usize = 0;
     for (live, states, 0..) |slot, st, i| {
         if (st.plain_rider) {
-            const mode = group_cost_mod.GroupShape.samplingMode(false, false, false, !sampler.isGreedyTemperature(slot.legacy_gen.?.sampling.temperature));
+            const mode = group_cost_mod.GroupShape.samplingMode(false, false, false, !sampler.isGreedyTemperature(slot.decodeState().?.sampling.temperature));
             key.rows[i] = group_cost_mod.GroupShape.row(0, 0, 0, @intCast(xfm.spec.round_cost.bucketOf(@intCast(st.moe_seq_offset_snap))), 0, 0, mode);
             continue;
         }
@@ -1333,7 +1333,7 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
         const chain = st.chain;
         if (chain.lookup) return;
         if (chain.m > round_cost_mod.MAX_WIDTH or chain.n_drafted > round_cost_mod.MAX_WIDTH or chain.head_input_rows > round_cost_mod.MAX_WIDTH + 2) return;
-        const mode = group_cost_mod.GroupShape.samplingMode(slot.legacy_gen.?.mtp.?.canRerankDrafts(), chain.conf_arrs != null, chain.q_probs != null, !sampler.isGreedyTemperature(slot.legacy_gen.?.sampling.temperature));
+        const mode = group_cost_mod.GroupShape.samplingMode(slot.decodeState().?.mtp.?.canRerankDrafts(), chain.conf_arrs != null, chain.q_probs != null, !sampler.isGreedyTemperature(slot.decodeState().?.sampling.temperature));
         key.rows[i] = group_cost_mod.GroupShape.row(@intCast(chain.m), @intCast(chain.n_drafted), @intCast(@min(chain.plan.m_lo, chain.n_drafted)), @intCast(xfm.spec.round_cost.bucketOf(@intCast(st.moe_seq_offset_snap))), @intCast(xfm.spec.round_cost.bucketOf(@intCast(chain.off0))), @intCast(chain.head_input_rows), mode);
         key.padding += @intCast(st.verify_len - (1 + chain.m));
     }
@@ -1346,7 +1346,7 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
 fn recordRound(table: *group_cost_mod.Table, key: group_cost_mod.GroupShape, ms: f32, emitted: []const u32, rows: []const *Slot) void {
     const verdict = table.observeShape(key, ms, emitted, .round);
     if (verdict != .folded and verdict != .reseeded) return;
-    for (rows) |slot| mtp_policy.mtpPlannerProbeRecorded(&slot.legacy_gen.?);
+    for (rows) |slot| mtp_policy.mtpPlannerProbeRecorded(slot.decodeState().?);
 }
 
 /// One verify forward for a whole group: ragged rows ride the row-axis form, equal-lane
@@ -1575,7 +1575,7 @@ test "a plain batched tick checks the thinking budget before its rows forward" {
     gen.timer = io_util.Stopwatch.init(testing.io);
     var slot = Slot.initForTest(std.testing.io, std.testing.allocator, scheduler_mod.testSlotModel());
     slot.bindCtxForTest();
-    slot.legacy_gen = gen;
+    _ = slot.installDecodeState(gen);
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
     var active = [_]*Slot{&slot};
     var live: [1]*Slot = undefined;
@@ -1767,7 +1767,7 @@ const ProbeRows = struct {
             slot.* = Slot.initForTest(std.testing.io, std.testing.allocator, &self.model);
             slot.bindCtxForTest();
             slot.model = &self.model;
-            slot.legacy_gen = gen;
+            _ = slot.installDecodeState(gen);
             self.slots[i] = slot;
         }
     }
@@ -1780,7 +1780,7 @@ const ProbeRows = struct {
     }
 
     fn probes(self: *ProbeRows, row: usize) *u8 {
-        return &self.slots[row].legacy_gen.?.mtp_planner_probes;
+        return &self.slots[row].decodeState().?.mtp_planner_probes;
     }
 };
 
@@ -1814,9 +1814,9 @@ test "a calibration probe is refused only by a standing price over its rows' cei
     try testing.expectEqualSlices(u8, &.{ 0, 0 }, decision.widths[0..2]);
     for (0..2) |i| try testing.expectEqual(Planner.CALIBRATION_DONE, r.probes(i).*);
     // A refused recovery waits out its idle tokens again.
-    for (active) |slot| slot.legacy_gen.?.completion_tokens = 60;
+    for (active) |slot| slot.decodeState().?.completion_tokens = 60;
     try testing.expect(!planProbe(&prices, active, &rows, &decision, .recovery));
-    try testing.expectEqual(@as(u32, 60), active[0].legacy_gen.?.mtp_planner_recovery.last_spec_tokens);
+    try testing.expectEqual(@as(u32, 60), active[0].decodeState().?.mtp_planner_recovery.last_spec_tokens);
     // A refused shape is observed no more, so its price lapses once the table has moved on, and a probe measures it again.
     for (0..2) |i| r.probes(i).* = 0;
     table.shape_seq +%= group_cost_mod.RESEED_GAP + 1;
@@ -1955,8 +1955,8 @@ test "calibration refusal does not let recovery clobber a winning choose decisio
         _ = table.observeShape(prices.keyFor(active, &.{ 2, 2 }), 130, &.{ 3, 3 }, .round);
     }
     for (0..2) |i| r.probes(i).* = 0;
-    active[0].legacy_gen.?.completion_tokens = 10;
-    active[1].legacy_gen.?.completion_tokens = 60;
+    active[0].decodeState().?.completion_tokens = 10;
+    active[1].decodeState().?.completion_tokens = 60;
 
     const planned = planTickDecision(&prices, active, &rows);
     try testing.expect(!planned.probe);
@@ -1986,7 +1986,7 @@ test "calibration refusal suppresses same-tick recovery on plain decisions and w
     }
     for (0..2) |i| {
         r.probes(i).* = Planner.CALIBRATION_WIDE_START;
-        active[i].legacy_gen.?.completion_tokens = 60;
+        active[i].decodeState().?.completion_tokens = 60;
     }
 
     const refused = planTickDecision(&prices, active, &rows);
@@ -1995,18 +1995,18 @@ test "calibration refusal suppresses same-tick recovery on plain decisions and w
     try testing.expectEqualSlices(u8, &.{ 0, 0 }, refused.decision.widths[0..2]);
     for (0..2) |i| {
         try testing.expectEqual(Planner.CALIBRATION_DONE, r.probes(i).*);
-        try testing.expectEqual(@as(u32, 60), active[i].legacy_gen.?.mtp_planner_recovery.last_spec_tokens);
+        try testing.expectEqual(@as(u32, 60), active[i].decodeState().?.mtp_planner_recovery.last_spec_tokens);
     }
 
     // Still under 48 idle tokens after the refusal: recovery stays quiet.
-    for (active) |slot| slot.legacy_gen.?.completion_tokens = 107;
+    for (active) |slot| slot.decodeState().?.completion_tokens = 107;
     const waiting = planTickDecision(&prices, active, &rows);
     try testing.expect(!waiting.probe);
     try testing.expect(!waiting.recovering);
     try testing.expectEqualSlices(u8, &.{ 0, 0 }, waiting.decision.widths[0..2]);
 
     // 48 idle tokens later: recovery fires cleanly.
-    for (active) |slot| slot.legacy_gen.?.completion_tokens = 108;
+    for (active) |slot| slot.decodeState().?.completion_tokens = 108;
     const recovered = planTickDecision(&prices, active, &rows);
     try testing.expect(recovered.probe);
     try testing.expect(recovered.recovering);
@@ -2052,7 +2052,7 @@ test "a probe counts where the cost table records its round, and a round it does
     var prices = r.prices(2, 2);
     const key = prices.keyFor(r.slots[0..2], &.{ 1, 1 });
     const table = &r.xfm.spec.mtp_group_cost;
-    r.slots[0].legacy_gen.?.mtp_planner_probe = true;
+    r.slots[0].decodeState().?.mtp_planner_probe = true;
     // A sample the table refuses (no wall) is no probe.
     recordRound(table, key, 0, &.{ 2, 2 }, r.slots[0..2]);
     try testing.expectEqual(@as(u8, 0), r.probes(0).*);
@@ -2094,7 +2094,7 @@ test "observeGroupRound skips mtp_group_cost on the first tick after an epoch mo
     gen.mtp_planner_recovering = false;
     gen.mtp_planner_recovery = .{};
     gen.mtp_planner_probes = 0;
-    slot.legacy_gen = gen;
+    _ = slot.installDecodeState(gen);
 
     var st: mtp_round.MtpRoundState = undefined;
     st.plain_rider = false;
@@ -2117,16 +2117,16 @@ test "observeGroupRound skips mtp_group_cost on the first tick after an epoch mo
     const states = [_]mtp_round.MtpRoundState{st};
 
     // Epoch moved before this tick: observeGroupRound must treat it as a transition and record nothing.
-    slot.legacy_gen.?.enterEpoch(2);
+    slot.decodeState().?.enterEpoch(2);
     observeGroupRound(&live, &states, 1, &sw, moe_gqmv.mtp_head_row_dispatches);
     try testing.expectEqual(@as(u32, 0), xfm.spec.mtp_group_cost.shapes[0].cell.n);
-    try testing.expectEqual(@as(u8, 0), slot.legacy_gen.?.mtp_planner_probes);
+    try testing.expectEqual(@as(u8, 0), slot.decodeState().?.mtp_planner_probes);
 
     // Same epoch on the next tick: resumes recording cleanly.
-    slot.legacy_gen.?.enterEpoch(2);
+    slot.decodeState().?.enterEpoch(2);
     observeGroupRound(&live, &states, 1, &sw, moe_gqmv.mtp_head_row_dispatches);
     try testing.expectEqual(@as(u32, 1), xfm.spec.mtp_group_cost.shapes[0].cell.n);
-    try testing.expectEqual(@as(u8, 1), slot.legacy_gen.?.mtp_planner_probes);
+    try testing.expectEqual(@as(u8, 1), slot.decodeState().?.mtp_planner_probes);
 }
 
 test "observeGroupRound preserves GroupShape head/base width after st.releaseFinishedArrays()" {
@@ -2151,7 +2151,7 @@ test "observeGroupRound preserves GroupShape head/base width after st.releaseFin
     gen.mtp_planner_probe = true;
     gen.mtp_planner_recovering = false;
     gen.mtp_planner_probes = 0;
-    slot.legacy_gen = gen;
+    _ = slot.installDecodeState(gen);
 
     const drafts = try testing.allocator.alloc(u32, 2);
     var chain = spec_types.MtpPreDraft{
@@ -2199,7 +2199,7 @@ test "observeGroupRound preserves GroupShape head/base width after st.releaseFin
     try testing.expectEqual(@as(u32, 1), xfm.spec.mtp_group_cost.shapes[0].cell.n);
     const recorded_row = xfm.spec.mtp_group_cost.shapes[0].shape.rows[0];
     const kv_bucket: u8 = @intCast(xfm.spec.round_cost.bucketOf(100));
-    const expected_row = group_cost_mod.GroupShape.row(2, 2, 2, kv_bucket, kv_bucket, 2, group_cost_mod.GroupShape.samplingMode(slot.legacy_gen.?.mtp.?.canRerankDrafts(), false, false, false));
+    const expected_row = group_cost_mod.GroupShape.row(2, 2, 2, kv_bucket, kv_bucket, 2, group_cost_mod.GroupShape.samplingMode(slot.decodeState().?.mtp.?.canRerankDrafts(), false, false, false));
     try testing.expectEqual(expected_row, recorded_row);
 }
 
@@ -2333,11 +2333,11 @@ test "observeGroupRound records fused plain-rider shapes and skips lookup rounds
     g0.mtp_planner_probe = false;
     g0.mtp_planner_recovering = false;
     g0.mtp_planner_probes = 0;
-    s0.legacy_gen = g0;
+    _ = s0.installDecodeState(g0);
 
     var g1 = g0;
     g1.mtp = null; // Non-MTP plain rider!
-    s1.legacy_gen = g1;
+    _ = s1.installDecodeState(g1);
 
     var st0: mtp_round.MtpRoundState = undefined;
     st0.retained = 3;
@@ -2381,13 +2381,13 @@ test "observeGroupRound records fused plain-rider shapes and skips lookup rounds
 
     // Non-lookup fused {2, 0} round records cleanly (including a plain rider with gen.mtp == null)
     // and never increments `mtp_planner_probes` on a plain rider even if `mtp_planner_probe` were set.
-    s0.legacy_gen.?.mtp_planner_probe = true;
-    s1.legacy_gen.?.mtp_planner_probe = true;
+    s0.decodeState().?.mtp_planner_probe = true;
+    s1.decodeState().?.mtp_planner_probe = true;
     observeGroupRound(&live, &.{ st0, st1 }, 2, &sw, moe_gqmv.mtp_head_row_dispatches);
     try testing.expectEqual(@as(u32, 1), xfm.spec.mtp_group_cost.shapes[0].cell.n);
     try testing.expectEqual(@as(u8, 2), xfm.spec.mtp_group_cost.shapes[0].shape.n);
-    try testing.expectEqual(@as(u8, 1), s0.legacy_gen.?.mtp_planner_probes);
-    try testing.expectEqual(@as(u8, 0), s1.legacy_gen.?.mtp_planner_probes);
+    try testing.expectEqual(@as(u8, 1), s0.decodeState().?.mtp_planner_probes);
+    try testing.expectEqual(@as(u8, 0), s1.decodeState().?.mtp_planner_probes);
 }
 
 test "planner math guards NaN/Inf/zero/negative inputs and respects unfused mixed pricing" {
@@ -2518,8 +2518,8 @@ test "plannerRows keeps mixed-length Qwen4 QSA slots together and enforces MAX_P
         slot.allow_batch_mtp = true;
         slot.sampling = .{};
         slot.bindCtxForTest();
-        slot.legacy_gen = base_gen;
-        slot.legacy_gen.?.ctx = slot.ctx;
+        _ = slot.installDecodeState(base_gen);
+        slot.decodeState().?.ctx = slot.ctx;
         q4_ptrs[i] = slot;
     }
     const q4_split = plannerRows(&sch, &q4_ptrs);
@@ -2561,8 +2561,8 @@ test "plannerRows keeps mixed-length Qwen4 QSA slots together and enforces MAX_P
         slot.allow_batch_mtp = true;
         slot.sampling = .{};
         slot.bindCtxForTest();
-        slot.legacy_gen = base_gen;
-        slot.legacy_gen.?.ctx = slot.ctx;
+        _ = slot.installDecodeState(base_gen);
+        slot.decodeState().?.ctx = slot.ctx;
         dense_ptrs[i] = slot;
     }
     const dense_split = plannerRows(&sch, &dense_ptrs);
@@ -2594,11 +2594,11 @@ test "plannerRows keeps mixed-length Qwen4 QSA slots together and enforces MAX_P
     var dummy_ssm: [1]trunk.SSMCacheEntry = undefined;
     for (dense_ptrs[2..4]) |slot| {
         slot.enable_mtp = true;
-        slot.legacy_gen.?.mtp = MtpHeadRef.of("qwen4", &dense_xfm);
-        slot.legacy_gen.?.mtp_cache = MtpHeadRef.Cache.of("qwen4", undefined);
-        slot.legacy_gen.?.has_last_hidden = true;
-        slot.legacy_gen.?.ctx.ssm_entries = &dummy_ssm;
-        slot.legacy_gen.?.mtp_planner_owned = true;
+        slot.decodeState().?.mtp = MtpHeadRef.of("qwen4", &dense_xfm);
+        slot.decodeState().?.mtp_cache = MtpHeadRef.Cache.of("qwen4", undefined);
+        slot.decodeState().?.has_last_hidden = true;
+        slot.decodeState().?.ctx.ssm_entries = &dummy_ssm;
+        slot.decodeState().?.mtp_planner_owned = true;
     }
     try testing.expect(slotMtpGroupable(dense_ptrs[2]));
     try testing.expectEqual(sched_policy.BatchVerdict.spec_active, sch.batchVerdict(dense_ptrs[2]));
@@ -2607,7 +2607,7 @@ test "plannerRows keeps mixed-length Qwen4 QSA slots together and enforces MAX_P
 
     // Without `mtp_planner_owned`, 2 ejected MTP slots (< crowd_thr=3) run solo in `runMtpGroups`,
     // so `notePlannerPadWaste` records `decode_serial.pad_waste` once per slot.
-    for (dense_ptrs[2..4]) |slot| slot.legacy_gen.?.mtp_planner_owned = false;
+    for (dense_ptrs[2..4]) |slot| slot.decodeState().?.mtp_planner_owned = false;
     notePlannerPadWaste(&sch, dense_ptrs[2..4], dense_ptrs[2..4]);
     try testing.expectEqual(@as(u64, 3), metrics.decode_serial_total[@backingInt(sched_policy.BatchVerdict.pad_waste)].load());
 }
@@ -2663,7 +2663,7 @@ test "detached-to-prime-to-attached transitions price identically and cannot pin
         .{ .history = &hist_good, .cap = 2, .latency_ms = 250 },
         .{ .history = &hist_good, .cap = 2, .latency_ms = 250 },
     };
-    for (active) |slot| slot.legacy_gen.?.mtp_planner_probes = Planner.CALIBRATION_DONE;
+    for (active) |slot| slot.decodeState().?.mtp_planner_probes = Planner.CALIBRATION_DONE;
 
     // Populate plain {0,0,0} at 41.7 ms (71.9 tok/s), plus two recurring histories for {0,2,2}:
     // history=2 (20 samples @ 64 ms) and history=3 (3 noisy samples @ 88 ms, which alone loses to plain).
@@ -2704,14 +2704,14 @@ test "detached-to-prime-to-attached transitions price identically and cannot pin
         for (active) |slot| {
             slot.enable_mtp = true;
             slot.moe_seq_offset = 4096;
-            slot.legacy_gen.?.xfm = &r.xfm;
-            slot.legacy_gen.?.sampling = .{ .temperature = 0 };
-            slot.legacy_gen.?.mtp_hist_stash = null;
-            slot.legacy_gen.?.mtp_cache = null;
-            slot.legacy_gen.?.mtp = MtpHeadRef.of("qwen4", &r.xfm);
+            slot.decodeState().?.xfm = &r.xfm;
+            slot.decodeState().?.sampling = .{ .temperature = 0 };
+            slot.decodeState().?.mtp_hist_stash = null;
+            slot.decodeState().?.mtp_cache = null;
+            slot.decodeState().?.mtp = MtpHeadRef.of("qwen4", &r.xfm);
         }
         const attached = PlannerPrices.init(active);
-        active[1].legacy_gen.?.mtp = null;
+        active[1].decodeState().?.mtp = null;
         const detached = PlannerPrices.init(active);
         try testing.expectEqual(attached.keyFor(active, &.{ 0, 2, 2 }), detached.keyFor(active, &.{ 0, 2, 2 }));
     }
@@ -2729,7 +2729,7 @@ test "planTickDecision uses planner_last_width for switching hysteresis to suppr
     const rows: [2]Planner.Row = @splat(.{ .history = &hist, .cap = 2, .latency_ms = 250 });
     const sig = plannerGroupSig(active);
     for (active) |slot| {
-        slot.legacy_gen.?.mtp_planner_probes = Planner.CALIBRATION_DONE;
+        slot.decodeState().?.mtp_planner_probes = Planner.CALIBRATION_DONE;
         const dec = slot.ensureDecoding();
         dec.planner_last_width = 1;
         dec.planner_last_group_sig = sig;

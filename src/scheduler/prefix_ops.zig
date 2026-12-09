@@ -57,7 +57,7 @@ pub const PrefixSlot = struct {
     allocator: std.mem.Allocator,
     model: *LoadedModel,
     cache: *trunk.KVCache,
-    legacy_gen: *?Generator,
+    decode_state: *?Generator,
     ssm_entries: ?[]trunk.SSMCacheEntry = null,
     full_prompt: []const u32 = &.{},
     eos_token_ids: []const u32 = &.{},
@@ -423,7 +423,7 @@ pub fn settleThoughtPoint(slot: *const PrefixSlot, gen: *Generator) void {
 }
 
 /// Commit the forwarded prefix of a prefill the client disconnected from
-/// (error.Cancelled out of `Generator.initWithOptions`; `legacy_gen` was
+/// (error.Cancelled out of `Generator.initWithOptions`; `decode_state` was
 /// never assigned). The partial KV in `slot.cache` is valid — every chunk
 /// that ran was a real forward — so the next request sharing this prefix
 /// skips exactly those chunks.
@@ -476,7 +476,7 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
     if (mlx.errorPending()) return;
     defer mlx.settleHandled("[hot-cache] the commit");
     defer _ = hc.takeCommitMeta();
-    const gen_ptr = if (slot.legacy_gen.*) |*g| g else {
+    const gen_ptr = if (slot.decode_state.*) |*g| g else {
         commitCancelledPrefillSlot(slot, hc, host.hooks);
         host.hooks.publish_hot_cache_residency(host.raw);
         return;
@@ -579,7 +579,7 @@ const StubSlot = struct {
     allocator: std.mem.Allocator = testing.allocator,
     model: *LoadedModel,
     cache: trunk.KVCache,
-    legacy_gen: ?Generator = null,
+    decode_state: ?Generator = null,
     request_bytes: u64 = 0,
     ledger: ?*anyopaque = null,
     ssm_entries: ?[]trunk.SSMCacheEntry = null,
@@ -669,7 +669,7 @@ const StubSlot = struct {
             .allocator = self.allocator,
             .model = self.model,
             .cache = &self.cache,
-            .legacy_gen = &self.legacy_gen,
+            .decode_state = &self.decode_state,
             .ssm_entries = self.ssm_entries,
             .full_prompt = self.full_prompt,
             .eos_token_ids = self.eos_token_ids,
