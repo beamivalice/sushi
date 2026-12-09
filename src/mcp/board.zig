@@ -221,7 +221,7 @@ pub const Board = struct {
     next_seq: u64 = 1,
     head_seq: u64 = 0,
     clear_gen: u64 = 0,
-    messages: std.ArrayList(Message) = .empty,
+    messages: std.Deque(Message) = .empty,
 
     /// Clients currently blocked inside `waitJson`/`waitJsonWithPeer` awaiting `@coordinator`.
     /// Both fields are only mutated and read under `mu`.
@@ -271,7 +271,7 @@ pub const Board = struct {
 
     pub fn deinit(self: *Board) void {
         self.shutdown();
-        for (self.messages.items) |m| {
+        while (self.messages.popFront()) |m| {
             self.allocator.free(m.agent);
             self.allocator.free(m.text);
         }
@@ -297,7 +297,7 @@ pub const Board = struct {
             if (self.shutting_down.load(.acquire)) return error.ShuttingDown;
             const seq = self.next_seq;
             const ts_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-            try self.messages.append(self.allocator, .{
+            try self.messages.pushBack(self.allocator, .{
                 .seq = seq,
                 .ts_ms = ts_ms,
                 .agent = agent_copy,
@@ -312,8 +312,8 @@ pub const Board = struct {
                 self.coordinator_last_seen_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
             }
             const clear_gen = self.clear_gen;
-            if (self.messages.items.len > MAX_MESSAGES) {
-                const oldest = self.messages.orderedRemove(0);
+            if (self.messages.len > MAX_MESSAGES) {
+                const oldest = self.messages.popFront().?;
                 self.allocator.free(oldest.agent);
                 self.allocator.free(oldest.text);
             }
@@ -342,12 +342,11 @@ pub const Board = struct {
     /// Returns both the dropped count and the new `clear_gen`.
     pub fn clearWithGen(self: *Board) ClearResult {
         self.mu.lockUncancelable(self.io);
-        const dropped = self.messages.items.len;
-        for (self.messages.items) |m| {
+        const dropped = self.messages.len;
+        while (self.messages.popFront()) |m| {
             self.allocator.free(m.agent);
             self.allocator.free(m.text);
         }
-        self.messages.clearRetainingCapacity();
         self.next_seq = 1;
         self.head_seq = 0;
         self.clear_gen += 1;
@@ -375,7 +374,8 @@ pub const Board = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         var unread: usize = 0;
-        for (self.messages.items) |m| {
+        var it = self.messages.iterator();
+        while (it.next()) |m| {
             if (m.seq <= since_seq) continue;
             if (std.mem.eql(u8, m.agent, self_agent)) continue;
             unread += 1;
@@ -396,7 +396,8 @@ pub const Board = struct {
             self.clear_gen,
         });
         var emitted: usize = 0;
-        for (self.messages.items) |m| {
+        var it = self.messages.iterator();
+        while (it.next()) |m| {
             if (m.seq <= since) continue;
             if (emitted >= limit) break;
             if (emitted > 0) try out.append(allocator, ',');
@@ -511,7 +512,8 @@ pub const Board = struct {
             if (cancelled) "true" else "false",
         });
         var emitted: usize = 0;
-        for (self.messages.items) |m| {
+        var it = self.messages.iterator();
+        while (it.next()) |m| {
             if (m.seq <= since) continue;
             if (emitted >= limit) break;
             if (emitted > 0) try out.append(allocator, ',');
@@ -525,7 +527,8 @@ pub const Board = struct {
     /// Caller holds `mu`. True when some message after `since` matches `mention` (any message
     /// when `mention` is null).
     fn hasMatchingAfterLocked(self: *Board, since: u64, mention: ?[]const u8) bool {
-        for (self.messages.items) |m| {
+        var it = self.messages.iterator();
+        while (it.next()) |m| {
             if (m.seq <= since) continue;
             if (mention) |target| {
                 if (!textMentionsAgent(m.text, m.agent, target)) continue;
@@ -933,7 +936,7 @@ fn postWithFailures(allocator: std.mem.Allocator) !void {
         // A failed post must not consume a sequence number, report a head, or keep a message.
         try testing.expectEqual(@as(u64, 0), board.head_seq);
         try testing.expectEqual(@as(u64, 1), board.next_seq);
-        try testing.expectEqual(@as(usize, 0), board.messages.items.len);
+        try testing.expectEqual(@as(usize, 0), board.messages.len);
         return err;
     };
     r.deinit(allocator);

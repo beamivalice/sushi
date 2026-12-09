@@ -172,7 +172,7 @@ const Staged = struct {
     path: []u8,
     mode: Mode,
     kind: Kind,
-    held: std.ArrayList(OwnedPayload) = .empty,
+    held: std.Deque(OwnedPayload) = .empty,
     hashed: ?Hashed = null,
     fill: ?Fill = null,
     exts: []Ext = &.{},
@@ -180,7 +180,7 @@ const Staged = struct {
     unreported: u64 = 0,
 
     fn freeHeld(self: *Staged, a: Allocator) void {
-        for (self.held.items) |h| h.deinit(a);
+        while (self.held.popFront()) |h| h.deinit(a);
         self.held.deinit(a);
         if (self.hashed) |h| h.deinit(a);
         self.hashed = null;
@@ -676,10 +676,10 @@ pub const Vfs = struct {
         errdefer a.free(owned);
         var size: u64 = 0;
         for (payload.segments) |sg| size += sg.bytes.len;
-        var held: std.ArrayList(OwnedPayload) = .empty;
+        var held: std.Deque(OwnedPayload) = .empty;
         try held.ensureTotalCapacity(a, 1);
         errdefer held.deinit(a);
-        held.appendAssumeCapacity(payload);
+        held.pushBackAssumeCapacity(payload);
         self.lock();
         defer self.unlock();
         if (self.isBroken()) return error.VfsBroken;
@@ -709,7 +709,7 @@ pub const Vfs = struct {
             payload.deinit(a);
             return 0;
         };
-        st.held.append(a, payload) catch |e| {
+        st.held.pushBack(a, payload) catch |e| {
             payload.deinit(a);
             return e;
         };
@@ -736,11 +736,10 @@ pub const Vfs = struct {
             self.unlock();
             return error.NotFilled;
         }
-        if (st0.held.items.len == 0) {
+        const payload = st0.held.popFront() orelse {
             self.unlock();
             return;
-        }
-        const payload = st0.held.orderedRemove(0);
+        };
         self.unlock();
         errdefer payload.deinit(a);
         const addrs = try a.alloc(Addr, payload.segments.len);
@@ -768,7 +767,7 @@ pub const Vfs = struct {
         const staged = st.unreported;
         st.unreported = 0;
         const h = st.hashed orelse {
-            if (st.held.items.len != 0) return error.NotHashed;
+            if (st.held.len != 0) return error.NotHashed;
             return staged;
         };
         const payload = h.payload;
@@ -954,7 +953,7 @@ pub const Vfs = struct {
         errdefer self.unlock();
         if (self.isBroken()) return error.VfsBroken;
         const st = self.tickets.getPtr(id) orelse return error.UnknownTicket;
-        if (st.held.items.len != 0 or st.hashed != null) return error.NotAppended;
+        if (st.held.len != 0 or st.hashed != null) return error.NotAppended;
         if (st.fill != null) return error.NotFilled;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();

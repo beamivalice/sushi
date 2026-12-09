@@ -2351,7 +2351,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
         pub fn flushPendingDisk(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) void {
             const s = self.arrays_on orelse caller_stream;
-            if (self.deferred_evicts.items.len > 0) evict.flushDeferredEvicts(self, s);
+            if (self.deferred_evicts.len > 0) evict.flushDeferredEvicts(self, s);
             if (!self.disk_dirty and self.pending_disk == null) return;
             const d = if (self.disk) |*dd| dd else return;
             if (self.qsa_history_required) d.qsa_history_required = true;
@@ -2370,7 +2370,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         /// background writer so every staged file lands cleanly before teardown.
         pub fn flushDirtyEntries(self: *HotPrefixCache, caller_stream: mlx.mlx_stream, why: []const u8) void {
             const s = self.arrays_on orelse caller_stream;
-            if (self.deferred_evicts.items.len > 0) evict.flushDeferredEvicts(self, s);
+            if (self.deferred_evicts.len > 0) evict.flushDeferredEvicts(self, s);
             if (self.disk_dirty or self.pending_disk != null) {
                 flushPendingDisk(self, s);
             }

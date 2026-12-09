@@ -3401,12 +3401,12 @@ test "HotPrefixCache: lazy hybrid trimVictim spills full checkpoints before trun
         const freed = hc.evictOldestForTokensDeferringSpill(500, &.{});
         try testing.expectEqual(@as(u64, 600), freed);
         try testing.expectEqual(@as(usize, 0), hc.entryCount());
-        try testing.expectEqual(@as(usize, 1), hc.deferred_evicts.items.len);
+        try testing.expectEqual(@as(usize, 1), hc.deferred_evicts.len);
         try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
 
         hc.flushDeferredEvicts(cpu);
         hc.disk.?.drainWriter();
-        try testing.expectEqual(@as(usize, 0), hc.deferred_evicts.items.len);
+        try testing.expectEqual(@as(usize, 0), hc.deferred_evicts.len);
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
         const disk_id = hc.disk.?.entries.items[0].id;
 
@@ -3705,7 +3705,7 @@ test "HotPrefixCache: evictOldestForTokensDeferringSpill skips vision-only entri
 
     const freed = hc.evictOldestForTokensDeferringSpill(256, &.{});
     try testing.expectEqual(@as(u64, 512), freed);
-    try testing.expectEqual(@as(usize, 0), hc.deferred_evicts.items.len);
+    try testing.expectEqual(@as(usize, 0), hc.deferred_evicts.len);
     try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
 }
 
