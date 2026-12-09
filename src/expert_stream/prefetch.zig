@@ -23,6 +23,8 @@ const FillTxn = txn_mod.FillTxn;
 const PrefetchCredit = prefetch_plan.PrefetchCredit;
 
 pub const FILL_WORKERS: usize = 4;
+/// A serving fill reads ~0.25 MB spans: an SSD reaches its rate at that size only with 8+ reads in flight.
+pub const SERVE_FILL_WORKERS: usize = 8;
 pub const COALESCE_MAX: u64 = 64 * 1024 * 1024;
 
 pub const probe_widths = [_]usize{ 2, 4, 8 };

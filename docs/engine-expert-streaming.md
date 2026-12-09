@@ -20,7 +20,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 | `src/expert_stream/store.zig` | Shard/safetensors byte-span store (`ExpertStore`, `SlabSpec`, `Component`, `profiledAllotForVisits`) |
 | `src/expert_stream/slabs.zig` | Metal zero-copy slab lifecycle, rate-grouped pools, kept scales, and per-layer state (`SlabOperand`, `GroupedLayer`, `KeptScales`, `LayerState`, `FusedViews`, `slab_release_timeouts`) |
 | `src/expert_stream/txn.zig` | RAII fill/staged/alias transactions & fill scratch (`FillScratch`, `Staged`, `FillTxn`, `AliasTransaction`) |
-| `src/expert_stream/prefetch.zig` | Background SSD prefetch worker, read-rate probe, and async split prefill tasks (`Prefetcher`, `PrefillTask`, `AsyncTask`, `ProbeReading`, `FILL_WORKERS`) |
+| `src/expert_stream/prefetch.zig` | Background SSD prefetch worker, read-rate probe, and async split prefill tasks (`Prefetcher`, `PrefillTask`, `AsyncTask`, `ProbeReading`, `FILL_WORKERS`, `SERVE_FILL_WORKERS`) |
 | `src/expert_stream_fixtures_test.zig` | Test-only tiny safetensors expert and quantized pack checkpoint writers (`writeTinyExpertCheckpoint`, `TinyQuantPack`, `writeTinyQuantCheckpoint`, `writeTinyMxfp4Checkpoint`) |
 | `src/ngram_store.zig` | `Bf16NgramStore`: BF16 safetensors n-gram embedding table reader used by Flash-Next PLE and model discovery |
 | `src/expert_store.zig` | `QuantStore`: every routed bank of every layout as per-expert byte spans in the source shards, opened once per load from the safetensors index; `src/expert_quant.zig` re-exports it. EXL3/STQ key and span reading is `src/exl3/pack.zig`; the `--drop-expert` set it bills against is `src/expert_drop.zig` |
@@ -386,6 +386,12 @@ its reason read that trait. Named presets (`off`, `low`, `medium`, `high`, `max`
   prefill, one load an arm): 10.2 to 11.8 GB/s a chunk at 4 workers, 10.4 to 12.0 at 8, 10.8 to 12.0 at 16. Uncached
   1 and 6 MiB reads on the same shards alone run 13.7 to 14.1 GB/s at 4, 8 and 16 threads, and the load's cache fill,
   with the GPU idle, 13.1 GB/s. `FILL_WORKERS` stays 4.
+- **A small cache on a slower SSD wants more readers** (against `931b63c`, Qwen4-35B-A3B STQ 4bpw, M6 16 GB,
+  ~7.1 GB/s SSD, `--memory-budget-gb 12`, `tests/bench.sh --rungs 4k,8k`, A B B A): every read went through the bounce
+  (`reads_direct=0`), ~0.25 MB a read, where 4 uncached threads reach 6.3 GB/s and 8 to 16 reach 6.9 to 7.1. The serving
+  pool reads with `SERVE_FILL_WORKERS` = 8, the prefetch pool keeps `FILL_WORKERS` = 4, and `BOUNCE_BYTES` bills both
+  (98 slots a layer against 102). Prefill rose 5.6 to 8.7% in every cell (code 677 -> 715 and 640 -> 695 tok/s at 4k and
+  8k), decode stayed within the arms' spread; exact greedy replies (`--no-mtp --expert-cache-bias off`) are identical.
 - The `[expert-stream] forward=` line ends with `bounced_gb` (bytes read through the bounce buffer since boot) and
   `reshuffled_gb` (tile bytes the CPU permuted); a pair-major pack on aligned shards shows both falling to the share
   of reads that cannot be direct, `reshuffled_gb` at 0.

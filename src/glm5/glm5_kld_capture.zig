@@ -1069,7 +1069,7 @@ const TinyCapture = struct {
             .hidden_out = try std.fmt.allocPrint(arena, "{s}/{s}-hidden", .{ self.root, name }),
             .tokens = 1,
             .no_template = true,
-            .ssd_budget_bytes = 1 << 30,
+            .ssd_budget_bytes = (1 << 30) + (256 << 20),
             .label = "tiny",
             .layer_major = batch != 0,
             .batch_windows = batch,

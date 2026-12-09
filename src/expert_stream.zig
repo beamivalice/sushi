@@ -99,7 +99,7 @@ pub fn activeFillWaitHook() ?FillWaitHook {
 }
 
 pub const Options = struct {
-    io_workers: usize = FILL_WORKERS,
+    io_workers: usize = prefetch_mod.SERVE_FILL_WORKERS,
     bounce_size: usize = 64 * 1024 * 1024,
     layout: quant.Layout = .bf16_fused,
     /// A drop the engine frees with itself once `initWithOptions` returns; `geometry.drop` must point at it.
@@ -7239,4 +7239,9 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
     eng.async_task = null;
     try eng.setVisitSchedule(&.{ 0, 1 });
     try eng.setVisitSchedule(null);
+}
+
+test "expert stream: the bounce bill covers the default serving pool and the prefetch pool" {
+    const opts: Options = .{};
+    try std.testing.expect((opts.io_workers + FILL_WORKERS) * opts.bounce_size <= plan_mod.BOUNCE_BYTES);
 }
