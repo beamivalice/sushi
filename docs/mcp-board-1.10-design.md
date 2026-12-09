@@ -48,7 +48,8 @@ Landed first on `feat/msgboard` so every 1.10.0 feature drops into clean, indepe
 
 - **Configuration Surface:**
   - CLI flag: `--fast-model <model-id>` (optional; unset = default to active/primary loaded model).
-  - `model-settings.json` (`server.fast_model: ?[]const u8`) + Settings API (`GET/PATCH /api/settings`) + exposed in `GET /props` and `GET /api/board/workers` as:
+  - **Settings UI placement:** Normal Settings tab keeps ONLY a single **Enable / Disable MCP Board** switch. All agentic/board settings (**Fast Model**, **Default Auto-Compact %**, **Default Max Turns**, **Default Access Mode**, workspace root readout) live inside a **`⚙ Board Settings`** drawer inside the Board tab!
+  - Persisted in `model-settings.json` (`server.board.{enabled, fast_model, default_compact_pct, default_max_turns, default_access}`) + exposed in `GET /props` and `GET /api/board/workers` as:
     ```json
     "fast_model": {
       "configured": "Qwen4-35B-A3B-Sushi-STQ-4bpw",
@@ -148,14 +149,16 @@ Landed first on `feat/msgboard` so every 1.10.0 feature drops into clean, indepe
 | `POST /api/board/workers/compact` | Trigger immediate manual compaction on worker `wid` | Non-destructive; wakes idle worker or queues compaction at end of active turn |
 | `POST /api/board/workers/pause` | Cancel current generation without killing worker | Transitions to `.paused` (preserves full conversation history so user can `@steer`, compact, or resume) |
 | `POST /api/board/workers/abort-all` | Emergency stop all active/paused workers | Single-click fleet kill switch |
-| `POST /api/board/workers/prune` | Remove finished/aborted/errored rows from pool list | Keeps board messages intact |
+| `POST /api/board/workers/delete` | Remove one ended/aborted worker (`wid`) or all ended/aborted workers (`target: "ended"`) from the pane | Refuses active/running workers (must Abort first); keeps board messages intact |
 | `GET /api/board/workers` *(extended)* | Add `model`, `access_mode`, `cwd_rel`, `max_context_tokens`, `ctx_pct`, `compactions`, `compacting`, `last_compact_model`, `stall_sec` per worker + top-level `fast_model` object | Backwards-compatible additive JSON fields |
 
 #### Board UI (`src/webui/js/board*.js`) Additions
 1. **Board Header Bar:**
    - **`+ Create`** button (opens Create Worker modal; disabled with tooltip if 0 models loaded).
-   - **Fast Model** status chip (e.g., `Compact: Qwen4-35B` or `Compact: primary (no headroom)`).
-   - **`Prune Done`** button (appears when dead/finished workers > 0) + **`Abort All`** red button (with confirm dialog when active workers > 0).
+   - **Fast Model** status chip (clicks open **`⚙ Board Settings`**; shows active compaction model + headroom fallback badge).
+   - **`⚙ Board Settings`** button (drawer housing Fast Model selector, default Auto-Compact %, default Max Turns, default Access Mode, and `--mcp-root` readout — keeping the normal Settings tab strictly to a single Enable/Disable switch).
+   - **`Abort All`** red button (with confirm dialog when active workers > 0).
+   - Workers subheader shows a subtle **`Clear Ended (N)`** button (only when finished/aborted agents > 0) to bulk-remove ended rows from the pane.
 2. **`Create Worker` Modal:**
    - **Model `<select>`:** Populated from `GET /v1/models` filtered to `loaded === true` (shows model ID + context window, e.g., `DeepSeek-V4.1-Flash-STQ-2.7bpw (128k)`).
    - **Access Toggle:** Segmented **Read-only** (`read_file, grep, board`) vs **Full-access** (`+ edit_file, bash`).
@@ -164,8 +167,8 @@ Landed first on `feat/msgboard` so every 1.10.0 feature drops into clean, indepe
    - **Task Prompt:** Textarea for the initial brief (auto-posted to board as `@<name>`).
    - **Collapsible Advanced:** Relative `cwd` inside workspace root, optional isolated git worktree checkbox (RW only), `max_turns` (default `96`), `compact_at` (default `90%`), `thinking` effort.
 3. **Workers Table View (Full-Width) & Compact Pills:**
-   - **Table columns:** `Worker` (`@name` + `RO`/`RW` pill + stall badge if >120s on bash) · `Model` (shortened display name + full ID tooltip) · `State` · `Context` (`42k / 128k · 33%` bar, amber ≥75%, red ≥90%, compaction count `C:1`, inline `Compact` button) · `Turns` (existing live budget editor + `+32` / `+64 & Resume`) · `Actions` (`Pause` / `Abort`).
-   - **Compact pills:** Show `@name`, `RO`/`RW` dot, short model tag, and mini `ctx%` badge when ≥75%.
+   - **Table columns:** `Worker` (`@name` + `RO`/`RW` pill + stall badge if >120s on bash) · `Model` (shortened display name + full ID tooltip) · `State` · `Context` (`42k / 128k · 33%` bar, amber ≥75%, red ≥90%, compaction count `C:1`, inline `Compact` button) · `Turns` (existing live budget editor + `+32` / `+64 & Resume`) · `Actions` (`Pause` / `Abort` while active → switches to **`Delete`** once `aborted` or `done` so you can remove the agent directly from the pane).
+   - **Compact pills:** Show `@name`, `RO`/`RW` dot, short model tag, mini `ctx%` badge, and an inline `✕` **Delete** button once `aborted` or `done`.
 
 ---
 
@@ -176,7 +179,7 @@ Collapses Sushi's current **10 separate board/worker MCP tools** (`board_post`, 
 | Tool | Audience | Actions | Parameters |
 |---|---|---|---|
 | **`board`** | **All members** (workers + coordinator) | `post`, `read`, `wait` | `action`, `text` (`post`, auto-routes `@name`/`@all`/`@only-actives`/`@only-idlers`), `since`, `limit`, `seqs` (`read`), `timeout_ms`, `mentions_only` (`wait`) |
-| **`fleet`** | **Admin / coordinator ONLY** *(never exposed to workers)* | `status`, `models`, `spawn`, `steer`, `budget`, `compact`, `pause`, `abort`, `log`, `prune` | `action`, `prompt`/`name`/`model`/`access` (`read_only`\|`full_access`)/`cwd`/`worktree`/`max_turns`/`compact_at` (`spawn`), `target` (`<name\|wid\|all>`), `text`/`interrupt` (`steer`), `delta`/`max_turns`/`resume` (`budget`), `since`/`limit` (`log`) |
+| **`fleet`** | **Admin / coordinator ONLY** *(never exposed to workers)* | `status`, `models`, `spawn`, `steer`, `budget`, `compact`, `pause`, `abort`, `delete`, `log` | `action`, `prompt`/`name`/`model`/`access` (`read_only`\|`full_access`)/`cwd`/`worktree`/`max_turns`/`compact_at` (`spawn`), `target` (`<name\|wid\|all\|ended>`), `text`/`interrupt` (`steer`), `delta`/`max_turns`/`resume` (`budget`), `since`/`limit` (`log`) |
 
 *(Legacy 10-tool names can optionally remain behind `--mcp-legacy-tools` for one release cycle, or be replaced directly in 1.10.0.)*
 
