@@ -23,7 +23,7 @@ pub fn geometry(mode: ModeSlice, heads: u32, groups: u32, inter: u32, vocab: u32
         .vocab = full_vocab,
         .plan = null,
     };
-    const plan = try slicing.SlicePlan.initFull(mode.rank, mode.size, groups, inter, vocab, true);
+    const plan = try slicing.SlicePlan.initWithVocab(mode.rank, mode.size, groups, inter, vocab);
     const attn = try plan.attnRange();
     return .{
         .heads = (attn.hi - attn.lo) * (heads / groups),
@@ -368,19 +368,24 @@ fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, warm_rope: bool
     }
 }
 
-fn warmDsparkSegFfnIn(m: *model.Model) !void {
-    if (!m.fused or !mlx.engine.isStream(m.s) or m.dspark == null) return;
+pub fn warmDsparkSegFfnIn(m: *model.Model) !void {
+    if (!dsparkSharded(m) or !m.fused or !mlx.engine.isStream(m.s)) return;
     const c = &m.cfg;
     if (c.dspark.top_k == 0 or c.dspark.block == 0 or m.layers.len <= c.layers) return;
     const ly = &m.layers[c.layers];
+    const gate_sh = mlx.getShape(ly.gate_w);
+    const fn_sh = mlx.getShape(ly.hc_ffn.fn_w);
+    if (gate_sh.len != 2 or gate_sh[0] <= 0 or fn_sh.len == 0 or fn_sh[0] <= 0) return;
+    if (ly.gate_bias.ctx == null or ly.hc_ffn.scale.ctx == null or ly.hc_ffn.base.ctx == null or ly.ffn_norm.ctx == null) return;
     const kernels = @import("dsv41_kernels.zig");
-    const E = mlx.getShape(ly.gate_w)[0];
-    const dmax: usize = @min(@as(usize, c.dspark.block), 8);
+    const E: usize = @intCast(gate_sh[0]);
+    const mix: usize = @intCast(fn_sh[0]);
+    const dmax: usize = @min(@as(usize, c.dspark.block), 6);
     for (1..dmax + 1) |rows| {
         var sc = @import("dsv41_scope.zig").Scope.plain(m.gpa, m.s);
         defer sc.deinit();
         const x = try sc.zeros(&.{ @intCast(rows), @intCast(c.hc_mult), @intCast(c.dim) }, m.act);
-        if (!kernels.segFfnInServes(sc.s, rows, c.dim, @intCast(E), c.dspark.top_k, c.hc_mult, @intCast(mlx.getShape(ly.hc_ffn.fn_w)[0]), x, ly.ffn_norm, ly.gate_w)) continue;
+        if (!kernels.segFfnInServes(sc.s, rows, c.dim, E, c.dspark.top_k, c.hc_mult, mix, x, ly.ffn_norm, ly.gate_w)) continue;
         const y = try sc.zeros(&.{ @intCast(rows), @intCast(c.dim) }, m.act);
         const sa = kernels.HcSplit{
             .pre = try sc.zeros(&.{ @intCast(rows), @intCast(c.hc_mult) }, .float32),
@@ -397,6 +402,80 @@ fn warmDsparkSegFfnIn(m: *model.Model) !void {
     }
 }
 
+pub fn warmDsparkSlotKernels(m: *model.Model, seen_og: *[7]u32, seen_og_n: *usize, warmed_markov: *bool) !void {
+    if (!dsparkSharded(m) or !m.fused or !mlx.engine.isStream(m.s)) return;
+    const c = &m.cfg;
+    const kernels = @import("dsv41_kernels.zig");
+    var sc = @import("dsv41_scope.zig").Scope.plain(m.gpa, m.s);
+    defer sc.deinit();
+    const ev_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ev_vec);
+    var n_ev: usize = 0;
+
+    // 1. `attnDsparkNax` and `attnDsparkNax_ride` specialize on `OG = c.o_groups` (`8 -> 4 / 2` under TP2/TP4).
+    const ds_ly = &m.layers[c.layers];
+    var og_dup = false;
+    for (seen_og[0..seen_og_n.*]) |prev| if (prev == c.o_groups) {
+        og_dup = true;
+        break;
+    };
+    if (!og_dup and m.attn_nax and c.rope_dim > 0 and c.rope_dim <= c.head_dim and c.rope_dim % 2 == 0 and
+        m.act == .bfloat16 and ds_ly.sink.ctx != null and
+        kernels.attnDecodeNaxFits(c.heads, c.head_dim, m.act, m.act, false, 0) and
+        kernels.attnEpilogueFits(c.heads, c.head_dim, c.o_groups))
+    {
+        if (seen_og_n.* < seen_og.len) {
+            seen_og[seen_og_n.*] = c.o_groups;
+            seen_og_n.* += 1;
+        }
+        const q = try sc.zeros(&.{ 1, @intCast(c.heads), @intCast(c.head_dim) }, m.act);
+        const win = try sc.zeros(&.{ 1, @intCast(c.head_dim) }, m.act);
+        const blk = try sc.zeros(&.{ 1, @intCast(c.head_dim) }, m.act);
+        const sink = try sc.zeros(&.{ 1, @intCast(c.heads), 1 }, mlx.mlx_array_dtype(ds_ly.sink));
+        const freqs = try sc.zeros(&.{@intCast(c.rope_dim / 2)}, .float32);
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.head_dim)));
+        const plain = try kernels.attnDsparkNax(&sc, q, win, blk, sink, 0, scale, freqs, c.rope_dim, m.qat_on, c.o_groups, null, null);
+        try mlx.check(mlx.mlx_vector_array_append_value(ev_vec, plain));
+        n_ev += 1;
+        if (c.hc_mult > 0 and c.hc_mult <= 5 and c.hc_iters > 0) {
+            const z = try sc.zeros(&.{ 1, @intCast((2 + c.hc_mult) * c.hc_mult) }, .float32);
+            const eps = try kernels.hcEps(&sc, c.eps, c.hc_eps);
+            var sp: ?kernels.HcSplit = null;
+            const ridden = try kernels.attnDsparkNax(&sc, q, win, blk, sink, 0, scale, freqs, c.rope_dim, m.qat_on, c.o_groups, .{ .z = z, .hc = c.hc_mult, .iters = c.hc_iters, .eps = eps }, &sp);
+            try mlx.check(mlx.mlx_vector_array_append_value(ev_vec, ridden));
+            n_ev += 1;
+        }
+    }
+
+    // 2. Sharded Markov pack + global pick (`markovStepPack` / `markovPickGlobal`) only run when `vocabSharded()`.
+    if (!warmed_markov.* and m.vocabSharded()) {
+        const ds = &m.dspark.?;
+        const mh_sh = mlx.getShape(ds.markov_head);
+        const me_sh = mlx.getShape(ds.markov_embed);
+        const cw_sh = mlx.getShape(ds.conf);
+        if (mh_sh.len == 2 and mh_sh[0] > 0 and mh_sh[1] > 0 and
+            me_sh.len == 2 and me_sh[0] > 0 and me_sh[1] == mh_sh[1] and
+            cw_sh.len == 2 and cw_sh[0] > 0 and cw_sh[1] == @as(c_int, @intCast(c.dim)) + mh_sh[1] and
+            mlx.mlx_array_dtype(ds.markov_head) == mlx.mlx_array_dtype(ds.markov_embed) and
+            mlx.mlx_array_dtype(ds.conf) == .float32)
+        {
+            const lg = try sc.zeros(&.{ 1, mh_sh[0] }, .float32);
+            const prev = try sc.ints(&.{0}, &.{1});
+            const hout = try sc.zeros(&.{ 1, @intCast(c.dim) }, m.act);
+            const step = try kernels.markovStepPack(&sc, lg, ds.markov_head, ds.markov_embed, prev, hout, ds.conf, 0, m.vocab_lo);
+            const gathered = try sc.zeros(&.{ 2, 2 }, .uint32);
+            const pick = try kernels.markovPickGlobal(&sc, gathered);
+            try mlx.check(mlx.mlx_vector_array_append_value(ev_vec, step.packed_pair));
+            try mlx.check(mlx.mlx_vector_array_append_value(ev_vec, step.conf));
+            try mlx.check(mlx.mlx_vector_array_append_value(ev_vec, pick));
+            n_ev += 3;
+            warmed_markov.* = true;
+        }
+    }
+
+    if (n_ev > 0) try mlx.check(mlx.mlx_eval(ev_vec));
+}
+
 pub fn prewarmAdaptivePsos(m: *model.Model) !void {
     const modes = try stage(m);
     if (modes.warmed) return;
@@ -408,6 +487,9 @@ pub fn prewarmAdaptivePsos(m: *model.Model) !void {
     defer model.ownEnd(m, was);
     const phase = mlx.engine.widePhase();
     defer phase.end();
+    var seen_ds_og: [7]u32 = undefined;
+    var seen_ds_og_n: usize = 0;
+    var warmed_markov = false;
     for (0..modes.views.len) |slot| {
         try switchTo(m, modes, slot);
         try h.resident_views.?.warm(h.ctx, m);
@@ -423,6 +505,7 @@ pub fn prewarmAdaptivePsos(m: *model.Model) !void {
                 .attn_nax = m.attn_nax,
             });
         }
+        try warmDsparkSlotKernels(m, &seen_ds_og, &seen_ds_og_n, &warmed_markov);
         var seen: std.AutoHashMapUnmanaged(struct { dec: exl3.format.Decode, dims: [4]c_int, ot: usize, lo: c_int, grouped: bool, warm_rope: bool, in_dt: mlx.mlx_dtype }, void) = .empty;
         defer seen.deinit(m.gpa);
         const warm_layers = if (dsparkSharded(m)) m.layers else m.layers[0..m.cfg.layers];
