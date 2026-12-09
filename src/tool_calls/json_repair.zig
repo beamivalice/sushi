@@ -68,40 +68,61 @@ pub fn truncatedJsonCallName(content: []const u8) ?[]const u8 {
     return null;
 }
 
+const JsonScanState = enum { normal, in_string, escape };
+
 /// Whether the JSON value `text` starts (`{` or `[`) is still open where the text ends: no bracket of it is left
 /// unclosed by a mismatch, and no closer of a call's own markup stands outside a string. A value the model ended with
 /// a closer after it is finished, however malformed; only one that runs to the end of the generation is cut.
 fn jsonValueOpenAtEnd(text: []const u8) bool {
     var stack: [64]u8 = undefined;
     var depth: usize = 0;
-    var in_string = false;
-    var escape = false;
-    for (text, 0..) |c, i| {
-        if (escape) {
-            escape = false;
-            continue;
-        }
-        if (in_string) {
-            if (c == '\\') escape = true else if (c == '"') in_string = false;
-            continue;
-        }
-        switch (c) {
-            '"' => in_string = true,
-            '{', '[' => {
-                if (depth == stack.len) return false;
-                stack[depth] = if (c == '{') '}' else ']';
-                depth += 1;
-            },
-            '}', ']' => {
-                if (depth == 0 or stack[depth - 1] != c) return false;
-                depth -= 1;
-                if (depth == 0) return false;
-            },
-            '<' => if (std.mem.startsWith(u8, text[i..], "</tool")) return false,
-            else => {},
-        }
+    var i: usize = 0;
+    sw: switch (JsonScanState.normal) {
+        .normal => {
+            while (i < text.len) : (i += 1) {
+                switch (text[i]) {
+                    '"' => {
+                        i += 1;
+                        continue :sw .in_string;
+                    },
+                    '{', '[' => |c| {
+                        if (depth == stack.len) return false;
+                        stack[depth] = if (c == '{') '}' else ']';
+                        depth += 1;
+                    },
+                    '}', ']' => |c| {
+                        if (depth == 0 or stack[depth - 1] != c) return false;
+                        depth -= 1;
+                        if (depth == 0) return false;
+                    },
+                    '<' => if (std.mem.startsWith(u8, text[i..], "</tool")) return false,
+                    else => {},
+                }
+            }
+            return depth > 0;
+        },
+        .in_string => {
+            while (i < text.len) : (i += 1) {
+                switch (text[i]) {
+                    '\\' => {
+                        i += 1;
+                        continue :sw .escape;
+                    },
+                    '"' => {
+                        i += 1;
+                        continue :sw .normal;
+                    },
+                    else => {},
+                }
+            }
+            return depth > 0;
+        },
+        .escape => {
+            if (i >= text.len) return depth > 0;
+            i += 1;
+            continue :sw .in_string;
+        },
     }
-    return depth > 0;
 }
 
 /// Appends an owned `ParsedToolCall` to `list`, freeing `tc.name` and `tc.arguments` on OOM.
@@ -206,44 +227,59 @@ fn completeUnbalancedJsonObject(allocator: std.mem.Allocator, content: []const u
     if (trimmed.len == 0 or trimmed[0] != '{') return null;
     var stack: [16]u8 = undefined;
     var depth: usize = 0;
-    var in_string = false;
-    var escape = false;
-    for (trimmed) |c| {
-        if (escape) {
-            escape = false;
-            continue;
-        }
-        if (in_string) {
-            if (c == '\\') {
-                escape = true;
-            } else if (c == '"') {
-                in_string = false;
+    var idx: usize = 0;
+    sw: switch (JsonScanState.normal) {
+        .normal => {
+            while (idx < trimmed.len) : (idx += 1) {
+                switch (trimmed[idx]) {
+                    '"' => {
+                        idx += 1;
+                        continue :sw .in_string;
+                    },
+                    '{' => {
+                        if (depth == stack.len) return null;
+                        stack[depth] = '}';
+                        depth += 1;
+                    },
+                    '[' => {
+                        if (depth == stack.len) return null;
+                        stack[depth] = ']';
+                        depth += 1;
+                    },
+                    '}', ']' => |c| {
+                        if (depth == 0 or stack[depth - 1] != c) return null;
+                        depth -= 1;
+                        // Balanced before the end → trailing garbage, not a
+                        // truncated tail. balancedJsonObject owns that case.
+                        if (depth == 0) return null;
+                    },
+                    else => {},
+                }
             }
-            continue;
-        }
-        switch (c) {
-            '"' => in_string = true,
-            '{' => {
-                if (depth == stack.len) return null;
-                stack[depth] = '}';
-                depth += 1;
-            },
-            '[' => {
-                if (depth == stack.len) return null;
-                stack[depth] = ']';
-                depth += 1;
-            },
-            '}', ']' => {
-                if (depth == 0 or stack[depth - 1] != c) return null;
-                depth -= 1;
-                // Balanced before the end → trailing garbage, not a
-                // truncated tail. balancedJsonObject owns that case.
-                if (depth == 0) return null;
-            },
-            else => {},
-        }
+        },
+        .in_string => {
+            while (idx < trimmed.len) : (idx += 1) {
+                switch (trimmed[idx]) {
+                    '\\' => {
+                        idx += 1;
+                        continue :sw .escape;
+                    },
+                    '"' => {
+                        idx += 1;
+                        continue :sw .normal;
+                    },
+                    else => {},
+                }
+            }
+            return null; // ends mid-string
+        },
+        .escape => {
+            if (idx >= trimmed.len) return null; // ends mid-string escape
+            idx += 1;
+            continue :sw .in_string;
+        },
     }
-    if (in_string or depth == 0) return null;
+    if (depth == 0) return null;
     var out = allocator.alloc(u8, trimmed.len + depth) catch return null;
     @memcpy(out[0..trimmed.len], trimmed);
     var i: usize = 0;
@@ -260,35 +296,48 @@ fn balancedJsonArray(content: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, content, " \t\n\r");
     const start = std.mem.indexOfScalar(u8, trimmed, '[') orelse return null;
     var depth: i32 = 0;
-    var in_string: bool = false;
-    var escape: bool = false;
     var i: usize = start;
-    while (i < trimmed.len) : (i += 1) {
-        const c = trimmed[i];
-        if (escape) {
-            escape = false;
-            continue;
-        }
-        if (in_string) {
-            if (c == '\\') {
-                escape = true;
-                continue;
+    sw: switch (JsonScanState.normal) {
+        .normal => {
+            while (i < trimmed.len) : (i += 1) {
+                switch (trimmed[i]) {
+                    '"' => {
+                        i += 1;
+                        continue :sw .in_string;
+                    },
+                    '[', '{' => depth += 1,
+                    ']', '}' => {
+                        depth -= 1;
+                        if (depth == 0) return trimmed[start .. i + 1];
+                        if (depth < 0) return null; // mismatched — give up
+                    },
+                    else => {},
+                }
             }
-            if (c == '"') in_string = false;
-            continue;
-        }
-        switch (c) {
-            '"' => in_string = true,
-            '[', '{' => depth += 1,
-            ']', '}' => {
-                depth -= 1;
-                if (depth == 0) return trimmed[start .. i + 1];
-                if (depth < 0) return null; // mismatched — give up
-            },
-            else => {},
-        }
+            return null;
+        },
+        .in_string => {
+            while (i < trimmed.len) : (i += 1) {
+                switch (trimmed[i]) {
+                    '\\' => {
+                        i += 1;
+                        continue :sw .escape;
+                    },
+                    '"' => {
+                        i += 1;
+                        continue :sw .normal;
+                    },
+                    else => {},
+                }
+            }
+            return null;
+        },
+        .escape => {
+            if (i >= trimmed.len) return null;
+            i += 1;
+            continue :sw .in_string;
+        },
     }
-    return null;
 }
 
 /// Parse a JSON array of tool-call objects (`[{"name":…,"arguments":…}, …]`)
