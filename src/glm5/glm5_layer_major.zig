@@ -129,13 +129,7 @@ const Collector = struct {
 };
 
 fn hostBytes(a: std.mem.Allocator, x: Arr) ![]u8 {
-    var c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(c);
-    try mlx.check(mlx.mlx_contiguous(&c, x, false, mlx.gpuStream()));
-    try mlx.check(mlx.mlx_array_eval(c));
-    const n = mlx.mlx_array_size(c) * mlx.mlx_array_itemsize(c);
-    const data: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint8(c) orelse return error.MlxArrayDataNull);
-    return a.dupe(u8, data[0..n]);
+    return @import("../kld_calib.zig").hostBytes(a, mlx.gpuStream(), x);
 }
 
 /// The native capture's own window-major loop: a fresh request per window, `chunk`-row forwards.

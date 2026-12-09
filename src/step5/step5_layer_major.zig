@@ -25,6 +25,7 @@ const kld = @import("../kld.zig");
 const fixture_mod = @import("../kld_fixture.zig");
 const util = @import("../kld_capture_util.zig");
 const calib = @import("../kld_calib.zig");
+const lm = @import("../kld_layer_major.zig");
 const kv_quant = @import("../kv_quant.zig");
 const expert_plan = @import("../expert_plan.zig");
 const expert_stream = @import("../expert_stream.zig");
@@ -158,20 +159,12 @@ pub fn floorBudget(c: *const step5_config.Config, resident: u64, per_expert: u64
 
 /// Largest batch (at most `batch_cap` windows of `rows` tokens) that fits `budget` beside `floor` and `reserveBytes`.
 pub fn batchWindows(c: *const step5_config.Config, budget: u64, floor: u64, rows: u64, window: u64) !u32 {
-    const reserve = reserveBytes(c, rows, window);
-    if (budget <= floor or budget - floor <= reserve) return error.Step5CaptureBudgetTooSmall;
-    const fits = (budget - floor - reserve) / carriedPerWindow(c, rows);
-    if (fits == 0) return error.Step5CaptureBudgetTooSmall;
-    return @intCast(@min(fits, batch_cap));
+    return lm.batchWindows(budget, floor, reserveBytes(c, rows, window), carriedPerWindow(c, rows), batch_cap, error.Step5CaptureBudgetTooSmall);
 }
 
 /// Verifies a batch `w` windows wide fits `budget`, or refuses by name.
 pub fn checkBatch(c: *const step5_config.Config, budget: u64, floor: u64, rows: u64, window: u64, w: u32) !void {
-    const need = floor +| reserveBytes(c, rows, window) +| @as(u64, w) *| carriedPerWindow(c, rows);
-    if (need > budget) {
-        @import("../log.zig").err("[kld] layer-major: --batch-windows {d} of {d}-token windows needs {d:.2} GB, the budget gives {d:.2}\n", .{ w, rows, @as(f64, @floatFromInt(need)) / 1e9, @as(f64, @floatFromInt(budget)) / 1e9 });
-        return error.Step5CaptureBudgetExceeded;
-    }
+    return lm.checkBatch(budget, floor, reserveBytes(c, rows, window), carriedPerWindow(c, rows), rows, w, error.Step5CaptureBudgetExceeded);
 }
 
 /// Bytes the remaining windows still write: `mlp-in` rows (MoE layers only), routes, token ids, trunk sums (two
@@ -186,25 +179,10 @@ pub fn diskBytes(c: *const step5_config.Config, tokens: u64, windows: u64, mlp_i
 }
 
 /// Head input rows file in `calib/`.
-pub const head_rows_file = "head-in.f32";
+pub const head_rows_file = lm.head_rows_file;
 
 /// Extra outputs beyond standard fixture + calib.
-pub const Mode = struct {
-    head_rows: bool = false,
-    lean: bool = false,
-
-    /// Manifest mode tag that resume must match; null for default capture.
-    pub fn tag(self: Mode) ?[]const u8 {
-        if (!self.head_rows) return null;
-        return if (self.lean) "head-rows-lean" else "head-rows";
-    }
-
-    /// A lean run writes only `head-in.f32`, so lean without head rows is refused by name.
-    pub fn check(self: Mode) !Mode {
-        if (self.lean and !self.head_rows) return error.Step5CaptureLeanNeedsHeadRows;
-        return self;
-    }
-};
+pub const Mode = lm.ModeWith(error.Step5CaptureLeanNeedsHeadRows);
 
 pub fn modeFromEnv() !Mode {
     const diagEnvOn = @import("../trunk.zig").diagEnvOn;
@@ -225,15 +203,8 @@ pub const Capture = struct {
     a: std.mem.Allocator,
     s: mlx.mlx_stream,
     cfg: *const step5_config.Config,
-    /// Maps decoder layer index `0..num_hidden_layers-1` -> MoE file slot (`-1` on dense layers).
-    moe_slot: [step5_config.max_layers]i16 = @splat(-1),
-    /// Per active MoE layer: `mlp-in`, `route` u16, `route-w` f32; empty when lean.
-    fds: []std.c.fd_t,
+    files: lm.CalibFiles,
     folder: *calib.Folder,
-    /// `mlp-in-LL` as BF16 (lossless in Step-5) or F32.
-    bf16: bool,
-    /// `head-in.f32`, or -1 when head rows are off.
-    head_fd: std.c.fd_t = -1,
     /// Forward tap bound to this capture (`bind`).
     tap_value: fwd.Tap = undefined,
     /// Active layer (`cfg.num_hidden_layers` is the head).
@@ -245,101 +216,39 @@ pub const Capture = struct {
     io: std.Io = std.Io.Threaded.global_single_threaded.io(),
 
     pub fn open(a: std.mem.Allocator, s: mlx.mlx_stream, cfg: *const step5_config.Config, dir: []const u8, folder: *calib.Folder, bf16: bool, mode: Mode) !Capture {
-        var moe_slot: [step5_config.max_layers]i16 = @splat(-1);
-        var moe_count: usize = 0;
-        if (!mode.lean) {
-            for (0..cfg.num_hidden_layers) |l| {
-                if (cfg.isMoeLayer(l)) {
-                    moe_slot[l] = @intCast(moe_count);
-                    moe_count += 1;
-                }
-            }
-        }
-        const fds = try a.alloc(std.c.fd_t, 3 * moe_count);
-        errdefer a.free(fds);
-        @memset(fds, -1);
-        errdefer for (fds) |fd| if (fd >= 0) {
-            _ = std.c.close(fd);
-        };
-        var name: [48]u8 = undefined;
-        const ext = if (bf16) "bf16" else "f32";
-        if (!mode.lean) {
-            for (0..cfg.num_hidden_layers) |l| {
-                if (!cfg.isMoeLayer(l)) continue;
-                const i: usize = @intCast(moe_slot[l]);
-                fds[3 * i] = try calib.openAppend(dir, try std.fmt.bufPrint(&name, "mlp-in-{d:0>2}.{s}", .{ l, ext }));
-                fds[3 * i + 1] = try calib.openAppend(dir, try std.fmt.bufPrint(&name, "route-{d:0>2}.u16", .{l}));
-                fds[3 * i + 2] = try calib.openAppend(dir, try std.fmt.bufPrint(&name, "route-w-{d:0>2}.f32", .{l}));
-            }
-        }
-        const head_fd = if (mode.head_rows) try calib.openAppend(dir, head_rows_file) else -1;
-        return .{
-            .lean = mode.lean,
-            .a = a,
-            .s = s,
-            .cfg = cfg,
-            .moe_slot = moe_slot,
-            .fds = fds,
-            .folder = folder,
-            .bf16 = bf16,
-            .head_fd = head_fd,
-        };
+        const files = try lm.CalibFiles.open(a, dir, cfg.num_hidden_layers, cfg.*, step5_config.Config.isMoeLayer, bf16, mode.head_rows, mode.lean);
+        return .{ .lean = mode.lean, .a = a, .s = s, .cfg = cfg, .files = files, .folder = folder };
     }
 
     pub fn close(self: *Capture) void {
-        self.resetSums();
-        for (self.fds) |fd| _ = std.c.close(fd);
-        if (self.head_fd >= 0) _ = std.c.close(self.head_fd);
-        self.a.free(self.fds);
+        lm.resetSums(Kind, &self.acc, &self.rows);
+        self.files.close();
     }
 
     fn fileOf(self: *const Capture, layer: usize, which: usize) !std.c.fd_t {
-        if (layer >= self.cfg.num_hidden_layers) return error.Step5CaptureOutOfOrder;
-        const slot = self.moe_slot[layer];
-        if (slot < 0) return error.Step5CaptureOutOfOrder;
-        return self.fds[3 * @as(usize, @intCast(slot)) + which];
-    }
-
-    fn resetSums(self: *Capture) void {
-        for (&self.acc) |*x| {
-            if (x.ctx != null) _ = mlx.mlx_array_free(x.*);
-            x.* = .{ .ctx = null };
-        }
-        self.rows = @splat(0);
+        return self.files.fileOf(layer, which, error.Step5CaptureOutOfOrder);
     }
 
     pub fn begin(self: *Capture, layer: usize) void {
-        self.resetSums();
+        lm.resetSums(Kind, &self.acc, &self.rows);
         self.layer = layer;
     }
 
     pub fn itemsize(self: *const Capture) u64 {
-        return if (self.bf16) 2 else 4;
+        return self.files.itemsize();
     }
 
     pub fn headRowBytes(self: *const Capture) u64 {
-        return if (self.head_fd >= 0) @as(u64, self.cfg.hidden_size) * 4 else 0;
+        return self.files.headRowBytes(self.cfg.hidden_size);
     }
 
     /// Truncates every append-only file back to `tokens` committed rows (dropping an interrupted batch's tail).
     pub fn truncate(self: *Capture, tokens: u64) !void {
-        const k: u64 = self.cfg.moe_top_k;
-        if (self.head_fd >= 0) try calib.truncateFd(self.head_fd, tokens * self.headRowBytes());
-        for (0..self.fds.len / 3) |i| {
-            try calib.truncateFd(self.fds[3 * i], tokens * self.cfg.hidden_size * self.itemsize());
-            try calib.truncateFd(self.fds[3 * i + 1], tokens * k * 2);
-            try calib.truncateFd(self.fds[3 * i + 2], tokens * k * 4);
-        }
-    }
-
-    fn fullSync(fd: std.c.fd_t) !void {
-        if (!@import("builtin").is_test and std.c.fcntl(fd, std.c.F.FULLFSYNC) == 0) return;
-        if (std.c.fsync(fd) != 0) return error.CalibCaptureWriteFailed;
+        try self.files.truncate(tokens, self.cfg.hidden_size, self.cfg.moe_top_k, self.cfg.hidden_size);
     }
 
     pub fn sync(self: *Capture) !void {
-        for (self.fds) |f| try fullSync(f);
-        if (self.head_fd >= 0) try fullSync(self.head_fd);
+        try self.files.sync();
     }
 
     fn timed(self: *Capture) std.Io.Timestamp {
@@ -360,61 +269,17 @@ pub const Capture = struct {
         if (layer != self.layer or (kind == .head_in) != (layer == self.cfg.num_hidden_layers)) return error.Step5CaptureOutOfOrder;
         const started = self.timed();
         defer self.charge(started);
-        if (kind == .head_in and self.head_fd >= 0) try self.headRows(x);
+        if (kind == .head_in and self.files.head_fd >= 0) {
+            try lm.writeHeadRowsF32(self.a, self.s, self.files.head_fd, x, self.cfg.hidden_size, true, error.Step5CaptureHeadRowsDtype, error.Step5CaptureWidth);
+        }
         if (self.lean) return;
         if (kind == .ffn_in and self.cfg.isMoeLayer(layer)) try self.mlpIn(layer, x);
-
-        const shape = mlx.getShape(x);
-        const in: usize = @intCast(shape[shape.len - 1]);
-        if (in != width(self.cfg, layer, kind)) return error.Step5CaptureWidth;
-        const rows = mlx.mlx_array_size(x) / in;
-        var flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_reshape(&flat, x, &[_]c_int{ @intCast(rows), @intCast(in) }, 2, self.s));
-        var xf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(xf);
-        try mlx.check(mlx.mlx_astype(&xf, flat, .float32, self.s));
-        var xt = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(xt);
-        try mlx.check(mlx.mlx_transpose(&xt, xf, self.s));
-        var g = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(g);
-        try mlx.check(mlx.mlx_matmul(&g, xt, xf, self.s));
         const k = @backingInt(kind);
-        var total = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(total);
-        if (self.acc[k].ctx != null)
-            try mlx.check(mlx.mlx_add(&total, self.acc[k], g, self.s))
-        else
-            try mlx.check(mlx.mlx_array_set(&total, g));
-        if (self.acc[k].ctx != null) try mlx.check(mlx.mlx_array_eval(self.acc[k]));
-        const pending = mlx.mlx_vector_array_new_value(total);
-        defer _ = mlx.mlx_vector_array_free(pending);
-        try mlx.check(mlx.mlx_async_eval(pending));
-        if (self.acc[k].ctx != null) _ = mlx.mlx_array_free(self.acc[k]);
-        self.acc[k] = total;
-        self.rows[k] += rows;
-    }
-
-    /// Appends `[T, hidden]` final-norm rows to `head-in.f32`: accepts `.float32` directly or widens `.bfloat16`
-    /// losslessly (every BF16 value is exact in F32), refusing any other dtype.
-    fn headRows(self: *Capture, x: Arr) !void {
-        const dt = mlx.mlx_array_dtype(x);
-        if (dt != .float32 and dt != .bfloat16) return error.Step5CaptureHeadRowsDtype;
-        var wide = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wide);
-        const src = if (dt == .float32) x else blk: {
-            try mlx.check(mlx.mlx_astype(&wide, x, .float32, self.s));
-            break :blk wide;
-        };
-        const bytes = try calib.hostBytes(self.a, self.s, src);
-        defer self.a.free(bytes);
-        if (bytes.len % (@as(usize, self.cfg.hidden_size) * 4) != 0) return error.Step5CaptureWidth;
-        try calib.writeAll(self.head_fd, bytes);
+        try lm.accumulateGram(self.s, &self.acc[k], &self.rows[k], x, width(self.cfg, layer, kind), error.Step5CaptureWidth);
     }
 
     /// Appends a MoE layer's routed-expert input rows (`ffn_in`, `[T, hidden]`) to `mlp-in-LL.{bf16,f32}`.
-    /// When `self.bf16`, `.bfloat16` writes directly and `.float32` is checked for zero low-16 bits (never rounded).
+    /// When `self.files.bf16`, `.bfloat16` writes directly and `.float32` is checked for zero low-16 bits (never rounded).
     fn mlpIn(self: *Capture, layer: usize, x: Arr) !void {
         if (layer != self.layer) return error.Step5CaptureOutOfOrder;
         const dt = mlx.mlx_array_dtype(x);
@@ -423,7 +288,7 @@ pub const Capture = struct {
         const in: usize = @intCast(shape[shape.len - 1]);
         if (in != self.cfg.hidden_size) return error.Step5CaptureWidth;
         const fd = try self.fileOf(layer, 0);
-        if (self.bf16) {
+        if (self.files.bf16) {
             if (dt == .bfloat16) {
                 const bytes = try calib.hostBytes(self.a, self.s, x);
                 defer self.a.free(bytes);
@@ -453,25 +318,7 @@ pub const Capture = struct {
     }
 
     fn packExactBf16FromF32Le(raw: []const u8, halves: []u16) error{Step5CaptureInputNotBf16}!void {
-        std.debug.assert(raw.len >= halves.len * 4);
-        var i: usize = 0;
-        if (comptime @import("builtin").cpu.arch.endian() == .little) {
-            const V8u32 = @Vector(8, u32);
-            const V8u16 = @Vector(8, u16);
-            const lo_mask: V8u32 = @splat(0xffff);
-            const shift16: @Vector(8, u5) = @splat(16);
-            while (i + 8 <= halves.len) : (i += 8) {
-                const bytes: @Vector(32, u8) = raw[i * 4 ..][0..32].*;
-                const bits: V8u32 = @bitCast(bytes);
-                if (@reduce(.Or, bits & lo_mask) != 0) return error.Step5CaptureInputNotBf16;
-                halves[i..][0..8].* = @as(V8u16, @intCast(bits >> shift16));
-            }
-        }
-        while (i < halves.len) : (i += 1) {
-            const bits = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
-            if (bits & 0xffff != 0) return error.Step5CaptureInputNotBf16;
-            halves[i] = @intCast(bits >> 16);
-        }
+        lm.packExactBf16FromF32Le(raw, halves) catch return error.Step5CaptureInputNotBf16;
     }
 
     /// Appends a MoE layer's top-k expert ids (`route-LL.u16`) and router weights (`route-w-LL.f32`).
@@ -480,22 +327,7 @@ pub const Capture = struct {
         if (layer != self.layer) return error.Step5CaptureOutOfOrder;
         const started = self.timed();
         defer self.charge(started);
-        const k: usize = self.cfg.moe_top_k;
-        if (picks.len % k != 0) return error.Step5CaptureWidth;
-        const packed_ids = try self.a.alloc(u16, picks.len);
-        defer self.a.free(packed_ids);
-        for (picks, packed_ids) |p, *o| {
-            if (p >= self.cfg.moe_num_experts) return error.ExpertOutOfRange;
-            o.* = @intCast(p);
-        }
-        try calib.writeAll(try self.fileOf(layer, 1), std.mem.sliceAsBytes(packed_ids));
-        var wf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wf);
-        try mlx.check(mlx.mlx_astype(&wf, weights, .float32, self.s));
-        const w = try calib.hostBytes(self.a, self.s, wf);
-        defer self.a.free(w);
-        if (w.len != picks.len * 4) return error.Step5CaptureWidth;
-        try calib.writeAll(try self.fileOf(layer, 2), w);
+        try lm.writeRoutes(self.a, self.s, try self.fileOf(layer, 1), try self.fileOf(layer, 2), picks, weights, self.cfg.moe_num_experts, self.cfg.moe_top_k, error.Step5CaptureWidth);
     }
 
     /// Submits the layer's (or head's) accumulated sums to the background folder for windows `[from, to)`.
@@ -503,38 +335,8 @@ pub const Capture = struct {
         if (self.lean) return;
         const started = self.timed();
         defer self.charge(started);
-        var entries: std.ArrayList(calib.Entry) = .empty;
-        errdefer {
-            for (entries.items) |*e| e.deinit(self.a);
-            entries.deinit(self.a);
-        }
-        const head = self.layer == self.cfg.num_hidden_layers;
-        for (std.enums.values(Kind)) |kind| {
-            const k = @backingInt(kind);
-            const x = self.acc[k];
-            if (x.ctx == null) continue;
-            try mlx.check(mlx.mlx_array_eval(x));
-            const n = mlx.mlx_array_size(x);
-            const src = mlx.mlx_array_data_float32(x) orelse return error.MlxArrayDataNull;
-            const data = try self.a.dupe(f32, src[0..n]);
-            errdefer self.a.free(data);
-            const shape = try self.a.alloc(usize, mlx.mlx_array_ndim(x));
-            errdefer self.a.free(shape);
-            for (shape, mlx.getShape(x)) |*o, d| o.* = @intCast(d);
-            const name = if (head)
-                try self.a.dupe(u8, "head_in")
-            else
-                try std.fmt.allocPrint(self.a, "layers.{d}.{s}", .{ self.layer, @tagName(kind) });
-            errdefer self.a.free(name);
-            try entries.append(self.a, .{ .name = name, .shape = shape, .data = data, .rows = self.rows[k] });
-        }
-        self.resetSums();
-        try self.folder.submit(.{
-            .layer = if (head) null else self.layer,
-            .from = from,
-            .to = to,
-            .entries = try entries.toOwnedSlice(self.a),
-        });
+        const layer: ?usize = if (self.layer == self.cfg.num_hidden_layers) null else self.layer;
+        try lm.submitLayerSums(Kind, self.a, self.folder, &self.acc, &self.rows, layer, from, to);
     }
 
     /// Binds `step5_forward.Tap` to this capture's address.
@@ -560,24 +362,6 @@ pub const Capture = struct {
 };
 
 // ── the run ──────────────────────────────────────────────────────────────────────────────────────
-
-const Manifest = struct {
-    schema: []const u8 = "sushi-step5-layer-major-capture-v1",
-    model: []const u8,
-    config_sha256: []const u8,
-    index_sha256: []const u8,
-    tokenizer_sha256: []const u8,
-    shard_stat_sha256: []const u8,
-    prompts: []const u8,
-    inputs_sha256: []const u8,
-    prompt_count: usize,
-    chunk: usize,
-    top_k: u32,
-    label: []const u8,
-    engine_sha256: []const u8,
-    /// Absent for default capture; a resume in another mode is refused.
-    mode: ?[]const u8 = null,
-};
 
 const Layout = struct {
     schema: []const u8 = "sushi-step5-calibration-v1",
@@ -685,41 +469,12 @@ fn runInternal(
     var prompts = try fixture_mod.loadPrompts(a, io, opts.prompts, opts.limit);
     defer prompts.deinit();
     if (prompts.items.len == 0) return error.NoPromptsFound;
-    const inputs = try a.alloc([]u32, prompts.items.len);
-    defer a.free(inputs);
-    var encoded: usize = 0;
-    defer for (inputs[0..encoded]) |ids| a.free(ids);
-    for (prompts.items, inputs) |p, *ids| {
-        ids.* = if (p.ids) |given|
-            try a.dupe(u32, given)
-        else if (tok) |tk|
-            try tk.encodeRequest(a, p.text)
-        else
-            return error.Step5CaptureNeedsPromptIds;
-        encoded += 1;
-        if (ids.len == 0) return error.EmptyPrompt;
-        for (ids.*) |id| if (id >= c.vocab_size) return error.InvalidStep5Prompt;
-        if (ids.len > c.max_position_embeddings) return error.Step5ContextExceeded;
-    }
+    const inputs = try lm.encodePrompts(a, prompts.items, tok, c.vocab_size, c.max_position_embeddings, error.InvalidStep5Prompt, error.Step5ContextExceeded, error.Step5CaptureNeedsPromptIds);
+    defer lm.freeInputs(a, inputs);
 
     const config_sha = try util.metadataHash(a, io, opts.model_dir, "config.json");
     const stat_sha = try calib.sourceStatSha(a, io, opts.model_dir);
-    const inputs_sha = util.inputsSha(prompts.items, inputs);
-    const manifest = try std.json.Stringify.valueAlloc(a, Manifest{
-        .model = opts.model_dir,
-        .config_sha256 = &config_sha,
-        .index_sha256 = &try util.metadataHash(a, io, opts.model_dir, "model.safetensors.index.json"),
-        .tokenizer_sha256 = &try util.metadataHash(a, io, opts.model_dir, "tokenizer.json"),
-        .shard_stat_sha256 = &stat_sha,
-        .prompts = opts.prompts,
-        .inputs_sha256 = &inputs_sha,
-        .prompt_count = prompts.items.len,
-        .chunk = chunk,
-        .top_k = opts.top_k,
-        .label = opts.label,
-        .engine_sha256 = &try util.engineSha(a, io),
-        .mode = mode.tag(),
-    }, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+    const manifest = try lm.buildManifest(a, io, "sushi-step5-layer-major-capture-v1", opts, prompts.items, inputs, chunk, mode.tag(), &config_sha, &stat_sha);
     defer a.free(manifest);
 
     var ledger = try calib.Ledger.open(a, io, staging, calib_dir, manifest);
@@ -765,36 +520,9 @@ fn runInternal(
         records.deinit(a);
     }
     const started = std.Io.Timestamp.now(io, .awake);
-    try run.capturePrompts(batch, &records);
-    ledger.dropStale(prompts.items.len);
+    try lm.capturePromptsLoop(a, io, &ledger, &folder, prompts.items, inputs, run.row, batch, opts.pause_file, out, &records, &run, error.Step5CaptureDiskTooSmall, error.Step5CaptureRowCountMismatch);
     const elapsed = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / 1e9;
-    try fixture_mod.writeBaseline(a, io, staging, .{
-        .rope = rope,
-        .label = opts.label,
-        .model = opts.model_dir,
-        .run = opts.label,
-        .kv_cache_format = "bf16",
-        .inference_profile = "greedy",
-        .prompt_set = opts.prompts,
-        .ssd_budget_gb = ssd_budget_gb,
-        .tokens_per_prompt = opts.tokens,
-        .top_k = opts.top_k,
-        .elapsed_secs = elapsed,
-    }, records.items);
-    try util.completeBaseline(a, io, staging, records.items.len, opts.tokens);
-    if (!std.mem.eql(u8, &config_sha, &try util.metadataHash(a, io, opts.model_dir, "config.json")) or
-        !std.mem.eql(u8, &stat_sha, &try calib.sourceStatSha(a, io, opts.model_dir)))
-        return error.Step5CaptureSourceChanged;
-    if (!mode.lean) try calib.finalizeSums(a, io, calib_dir, c.num_hidden_layers, prompts.items.len);
-    try util.json(a, io, calib_dir, "layout.json", layoutOf(c, bf16, mode));
-    try util.json(a, io, staging, "progress.json", .{
-        .complete = true,
-        .phase = "complete",
-        .completed_prompts = records.items.len,
-        .tokens = ledger.committed_tokens,
-    });
-    try cwd.renamePreserve(staging, cwd, opts.out_dir, io);
-    out.print("[kld] layer-major Step-5 captured {d} windows into {s}\n", .{ records.items.len, opts.out_dir });
+    try lm.finalizeCalibRun(a, io, &ledger, staging, calib_dir, opts, rope, ssd_budget_gb, elapsed, records.items, &config_sha, &stat_sha, c.num_hidden_layers, mode.lean, layoutOf(c, bf16, mode), "Step-5", out, error.Step5CaptureSourceChanged);
 }
 
 const Run = struct {
@@ -813,26 +541,24 @@ const Run = struct {
     pause_file: []const u8,
     row: []f32,
 
-    const Result = struct { record: ?fixture_mod.PromptRecord = null, chosen: u32 = 0, logits_sha256: [64]u8 = undefined };
-    const Stats = struct { fill_bytes: u64, fill_ns: u64, wall_ns: u64, pin_ns: u64, extra_ns: u64 };
+    const Result = lm.WindowResult;
+    const Stats = lm.BatchStats;
     const Piece = struct { hs: Arr, p0: usize, t: usize };
 
     fn writeWindow(self: *Run, w: usize, logits: Arr) !Result {
-        if (mlx.mlx_array_size(logits) != self.row.len) return error.InvalidStep5Logits;
-        var wide = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wide);
-        try mlx.check(mlx.mlx_astype(&wide, logits, .float32, self.m.s));
-        try mlx.check(mlx.mlx_array_eval(wide));
-        @memcpy(self.row, (mlx.mlx_array_data_float32(wide) orelse return error.MlxArrayDataNull)[0..self.row.len]);
-        const scan = util.rowScan(self.row);
-        if (!scan.finite) return error.NonfiniteStep5Logits;
-        const chosen = scan.chosen;
-        const p = self.prompts[w];
-        var writer = try fixture_mod.PromptWriter.begin(self.a, self.io, self.ledger.staging, w, p.id);
-        defer writer.deinit();
-        try writer.appendRow(self.row, chosen);
-        const record = try writer.finish(p.text, p.text, self.inputs[w], &[_]u32{chosen});
-        return .{ .record = record, .chosen = chosen, .logits_sha256 = util.shaHex(std.mem.sliceAsBytes(self.row)) };
+        return lm.writeWindowFixture(self.a, self.io, self.m.s, self.ledger.staging, w, self.prompts[w], self.inputs[w], logits, self.row, error.InvalidStep5Logits, error.NonfiniteStep5Logits, null);
+    }
+
+    pub fn truncateCapture(self: *Run, tokens: u64) !void {
+        try self.capture.truncate(tokens);
+    }
+
+    pub fn syncCapture(self: *Run) !void {
+        try self.capture.sync();
+    }
+
+    pub fn diskBytesRemaining(self: *const Run, remaining_tokens: u64, remaining_windows: usize) u64 {
+        return diskBytes(&self.m.config, remaining_tokens, remaining_windows, self.capture.itemsize(), self.capture.headRowBytes(), self.capture.lean);
     }
 
     fn embedPiece(self: *Run, ids: []const u32) !Arr {
@@ -871,7 +597,7 @@ const Run = struct {
     }
 
     /// Runs windows `[first, end)` layer-by-layer (pinning each MoE layer's expert union once), then reads out heads.
-    fn runBatch(self: *Run, first: usize, end: usize, results: []Result) !Stats {
+    pub fn runBatch(self: *Run, first: usize, end: usize, results: []Result) !Stats {
         const a = self.a;
         const m = self.m;
         const c = &m.config;
@@ -1021,143 +747,8 @@ const Run = struct {
         }
     }
 
-    /// Recomputes a committed window's exact Shannon entropy from its verified `logits.f32` on resume.
-    fn committedWindowEntropy(a: std.mem.Allocator, io: std.Io, staging: []const u8, dir: []const u8, row: []f32, chosen: u32) !f64 {
-        const path = try std.fmt.allocPrint(a, "{s}/{s}/logits.f32", .{ staging, dir });
-        defer a.free(path);
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch |err|
-            return if (err == error.OutOfMemory) err else error.CalibWindowChanged;
-        defer a.free(bytes);
-        if (bytes.len != std.mem.sliceAsBytes(row).len or chosen >= row.len) return error.CalibWindowChanged;
-        @memcpy(std.mem.sliceAsBytes(row), bytes);
-        const ent = fixture_mod.rowNllAndEntropy(row, chosen).entropy;
-        if (!std.math.isFinite(ent) or ent < 0) return error.CalibWindowChanged;
-        return ent;
-    }
-
     fn restoredPromptRecord(a: std.mem.Allocator, io: std.Io, staging: []const u8, r: calib.WindowRecord, row: []f32) !fixture_mod.PromptRecord {
-        const nll: f64 = @bitCast(r.nll_bits);
-        const ent = try committedWindowEntropy(a, io, staging, r.dir, row, r.chosen);
-        const id = try a.dupe(u8, r.id);
-        errdefer a.free(id);
-        const dir = try a.dupe(u8, r.dir);
-        errdefer a.free(dir);
-        return .{
-            .id = id,
-            .dir = dir,
-            .prompt_tokens = r.tokens,
-            .generated_tokens = 1,
-            .strict_nll_mean = nll,
-            .strict_perplexity = @exp(nll),
-            .entropy_mean = ent,
-        };
-    }
-
-    fn capturePrompts(self: *Run, batch: u32, records: *std.ArrayList(fixture_mod.PromptRecord)) !void {
-        const a = self.a;
-        const c = &self.m.config;
-        for (self.ledger.records) |r| {
-            try records.ensureUnusedCapacity(a, 1);
-            records.appendAssumeCapacity(try restoredPromptRecord(a, self.io, self.ledger.staging, r, self.row));
-        }
-        try self.capture.truncate(self.ledger.committed_tokens);
-        try self.ledger.truncateTokens();
-        var next = self.ledger.records.len;
-        self.ledger.dropStale(next);
-        var remaining: u64 = 0;
-        for (self.inputs[next..]) |ids| remaining += ids.len;
-        const needed = diskBytes(c, remaining, self.prompts.len - next, self.capture.itemsize(), self.capture.headRowBytes(), self.capture.lean);
-        if (@import("../disk_placement.zig").volumeSpace(self.ledger.calib)) |space| if (space.free < needed + (16 << 30)) {
-            @import("../log.zig").err("[kld] layer-major: {d} GB still to write, {d} GB free (16 GiB margin)\n", .{ needed / 1_000_000_000, space.free / 1_000_000_000 });
-            return error.Step5CaptureDiskTooSmall;
-        };
-        const run_clock = expert_metrics.Clock.init();
-        var run_tokens: u64 = 0;
-        const results = try a.alloc(Result, batch);
-        defer a.free(results);
-        var lines: std.ArrayList(calib.WindowRecord) = .empty;
-        defer lines.deinit(a);
-        while (next < self.prompts.len) {
-            try util.waitWhilePaused(a, self.io, self.pause_file, next, self.out);
-            const end = @min(self.prompts.len, next + batch);
-            const batch_results = results[0 .. end - next];
-            @memset(batch_results, .{});
-            defer for (batch_results) |r| if (r.record) |rec| rec.deinit(a);
-            const stats = try self.runBatch(next, end, batch_results);
-            try self.folder.drain();
-            try self.capture.sync();
-            lines.clearRetainingCapacity();
-            var offset = self.ledger.committed_tokens;
-            var tokens: u64 = 0;
-            const ids_shas = try a.alloc([64]u8, end - next);
-            defer a.free(ids_shas);
-            for (batch_results, next.., ids_shas) |*res, i, *ids_sha| {
-                const record = res.record orelse return error.Step5CaptureRowCountMismatch;
-                for ([_][]const u8{ "logits.f32", "prompt_tokens.txt", "generated_tokens.txt" }) |leaf| {
-                    const path = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ self.ledger.staging, record.dir, leaf });
-                    defer a.free(path);
-                    try util.fsyncPath(path);
-                }
-                ids_sha.* = util.shaHex(std.mem.sliceAsBytes(self.inputs[i]));
-                try lines.append(a, .{
-                    .window = i,
-                    .id = record.id,
-                    .dir = record.dir,
-                    .tokens = self.inputs[i].len,
-                    .token_offset = offset,
-                    .chosen = res.chosen,
-                    .nll_bits = @bitCast(record.strict_nll_mean),
-                    .logits_dtype = "float32",
-                    .ids_sha256 = ids_sha,
-                    .logits_sha256 = &res.logits_sha256,
-                });
-                offset += self.inputs[i].len;
-                tokens += self.inputs[i].len;
-            }
-            try self.ledger.commit(self.inputs[next..end], lines.items);
-            self.ledger.dropStale(end);
-            for (batch_results) |*res| {
-                try records.append(a, res.record.?);
-                res.record = null;
-            }
-            const wall = @as(f64, @floatFromInt(stats.wall_ns)) / 1e9;
-            const pin = @as(f64, @floatFromInt(stats.pin_ns)) / 1e9;
-            const extra = @as(f64, @floatFromInt(stats.extra_ns)) / 1e9;
-            const forward = wall - pin - extra;
-            run_tokens += tokens;
-            remaining -= tokens;
-            const rate = @as(f64, @floatFromInt(run_tokens)) / (@as(f64, @floatFromInt(run_clock.start.untilNow(run_clock.io, .boot).nanoseconds)) / 1e9);
-            try util.json(a, self.io, self.ledger.staging, "progress.json", .{
-                .complete = false,
-                .phase = "layer-major",
-                .committed_windows = end,
-                .total_windows = self.prompts.len,
-                .batch_windows = batch,
-                .batch_seconds = wall,
-                .batch_forward_seconds = forward,
-                .batch_pin_seconds = pin,
-                .batch_extra_seconds = extra,
-                .batch_fill_seconds = @as(f64, @floatFromInt(stats.fill_ns)) / 1e9,
-                .batch_fill_bytes = stats.fill_bytes,
-                .batch_tokens = tokens,
-                .tokens_per_second = rate,
-                .eta_hours = @as(f64, @floatFromInt(remaining)) / rate / 3600,
-            });
-            self.out.print("[kld] layer-major windows {d}..{d} of {d}: {d} tokens in {d:.1} s ({d:.2} tok/s), read {d:.1} GB; forward {d:.1} s, expert pin {d:.1} s, capture extras {d:.1} s; {d:.2} h left\n", .{
-                next,
-                end,
-                self.prompts.len,
-                tokens,
-                wall,
-                @as(f64, @floatFromInt(tokens)) / wall,
-                @as(f64, @floatFromInt(stats.fill_bytes)) / 1e9,
-                forward,
-                pin,
-                extra,
-                @as(f64, @floatFromInt(remaining)) / rate / 3600,
-            });
-            next = end;
-        }
+        return lm.restoredPromptRecord(a, io, staging, r, row, error.CalibLogCorrupt, error.CalibWindowChanged);
     }
 };
 

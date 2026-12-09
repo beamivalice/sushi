@@ -15,8 +15,6 @@ const codebook_tables = api.codebook_tables;
 const source = @import("source.zig");
 const convert = @import("convert.zig");
 const hessians = @import("hessians.zig");
-const metal_search = @import("metal_search.zig");
-const quantize = @import("quantize.zig");
 const pack = @import("pack.zig");
 const shard_mod = @import("shard.zig");
 const st = @import("safetensors.zig");
@@ -24,6 +22,7 @@ const rate_plan = @import("rate_plan.zig");
 const stages_mod = @import("stages.zig");
 const encode = @import("encode.zig");
 const pool_mod = @import("pool.zig");
+const drv = @import("stq_driver.zig");
 
 const dsv = host.dsv41_model;
 const dsv_cfg = host.dsv41_config;
@@ -35,10 +34,8 @@ pub const head_rate = format.Rate{ .n = 96 };
 pub const default_stage_rate = format.Rate{ .n = 32 };
 pub const embed_bits: u32 = 4;
 pub const embed_group: u32 = 64;
-pub const trunk_dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
-/// The seed the expert converter's signs use (`convert.Policy.seed`).
-const sign_seed: u64 = 0x5eed_e3c0_de00_0001;
-pub const expert_dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = codebook_tables.indexOf("pair1-w16-v1") };
+pub const trunk_dec = drv.trunk_dec;
+pub const expert_dec = drv.default_expert_dec;
 
 pub const Options = struct {
     model_dir: []const u8,
@@ -80,16 +77,8 @@ pub const Summary = struct {
     trunk_identity: usize = 0,
 };
 
-pub const Sink = struct {
-    ctx: ?*anyopaque = null,
-    write: *const fn (?*anyopaque, []const u8) void,
-};
-
-fn say(sink: ?Sink, comptime fmt: []const u8, args: anytype) void {
-    const s = sink orelse return;
-    var buf: [512]u8 = undefined;
-    s.write(s.ctx, std.fmt.bufPrint(&buf, fmt, args) catch return);
-}
+pub const Sink = drv.Sink;
+const say = drv.say;
 
 const progress_name = "convert-progress.json";
 
@@ -114,13 +103,8 @@ const block_linears = [_]Linear{
 
 // ── files ────────────────────────────────────────────────────────────────────────────────────────────
 
-fn layerExpertsFile(buf: []u8, layer: u32) ![]const u8 {
-    return std.fmt.bufPrint(buf, "model-layer-{d:0>2}.safetensors", .{layer});
-}
-
-fn layerTrunkFile(buf: []u8, layer: u32) ![]const u8 {
-    return std.fmt.bufPrint(buf, "model-trunk-{d:0>2}.safetensors", .{layer});
-}
+const layerExpertsFile = drv.layerExpertsFile;
+const layerTrunkFile = drv.layerTrunkFile;
 
 fn stageExpertsFile(buf: []u8, stage: u32) ![]const u8 {
     return std.fmt.bufPrint(buf, "model-mtp-{d}.safetensors", .{stage});
@@ -130,150 +114,16 @@ fn stageTrunkFile(buf: []u8, stage: u32) ![]const u8 {
     return std.fmt.bufPrint(buf, "model-mtp-trunk-{d}.safetensors", .{stage});
 }
 
-const globals_file = "model-globals.safetensors";
-
-fn exists(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
-    _ = dir.statFile(io, name, .{}) catch return false;
-    return true;
-}
-
-/// A file's bytes as a GPU array `[rows, cols]` without a copy where Metal takes the mapping.
-pub fn fileArray(a: std.mem.Allocator, path: []const u8, rows: usize, cols: usize, dtype: mlx.mlx_dtype, itemsize: usize) !A {
-    const z = try a.dupeSentinel(u8, path, 0);
-    defer a.free(z);
-    const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.CaptureFileMissing;
-    defer _ = std.c.close(fd);
-    var pool = host.expert_io.IoPool.init(a, host.expert_io.IoPool.default_workers);
-    defer pool.deinit();
-    const shape = [_]c_int{ @intCast(rows), @intCast(cols) };
-    const t = try host.model_weights.readTensorArray(&pool, fd, 0, rows * cols * itemsize, &shape, dtype);
-    return t.array;
-}
-
-pub fn fileSize(a: std.mem.Allocator, path: []const u8) !u64 {
-    const z = try a.dupeSentinel(u8, path, 0);
-    defer a.free(z);
-    const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.CaptureFileMissing;
-    defer _ = std.c.close(fd);
-    var s: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &s) != 0) return error.CaptureFileMissing;
-    return @intCast(s.size);
-}
-
-fn readWhole(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
-    const len = try fileSize(a, path);
-    const buf = try a.alloc(u8, len);
-    errdefer a.free(buf);
-    var f = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer f.close(io);
-    try pack.readAllChunked(f, io, buf, 0, pack.read_chunk);
-    return buf;
-}
-
-/// Streams `dir/name` into `h`, length-prefixing both the filename and byte length so files >2 GiB
-/// hash safely without loading into RAM or colliding across file boundaries.
-pub fn hashCaptureFile(io: std.Io, dir: std.Io.Dir, name: []const u8, h: *std.crypto.hash.sha2.Sha256, chunk: []u8) !void {
-    var f = dir.openFile(io, name, .{}) catch |err| return if (err == error.FileNotFound) error.CaptureFileMissing else err;
-    defer f.close(io);
-    const size = (try f.stat(io)).size;
-    var hdr: [8]u8 = undefined;
-    std.mem.writeInt(u64, &hdr, name.len, .little);
-    h.update(&hdr);
-    h.update(name);
-    std.mem.writeInt(u64, &hdr, size, .little);
-    h.update(&hdr);
-    var off: u64 = 0;
-    while (off < size) {
-        const n: usize = @intCast(@min(chunk.len, size - off));
-        const got = try f.readPositionalAll(io, chunk[0..n], off);
-        if (got != n) return error.UnexpectedEndOfFile;
-        h.update(chunk[0..got]);
-        off += got;
-    }
-}
-
-/// Routed ids `[tokens * top_k]` from a `route-*.u16` file.
-pub fn readRoutes(a: std.mem.Allocator, io: std.Io, path: []const u8, experts: usize) ![]i32 {
-    const raw = try readWhole(a, io, path);
-    defer a.free(raw);
-    const ids = try a.alloc(i32, raw.len / 2);
-    errdefer a.free(ids);
-    for (ids, 0..) |*o, i| {
-        const v = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
-        if (v >= experts) return error.CaptureRouteOutOfRange;
-        o.* = v;
-    }
-    return ids;
-}
-
-// ── the stored X^T X sums ───────────────────────────────────────────────────────────────────────────
-
-pub const Sums = struct {
-    raw: []u8,
-    file: st.File,
-
-    pub fn open(a: std.mem.Allocator, io: std.Io, path: []const u8) !Sums {
-        const raw = try readWhole(a, io, path);
-        errdefer a.free(raw);
-        return .{ .raw = raw, .file = try st.parse(a, raw) };
-    }
-
-    pub fn deinit(self: *Sums, a: std.mem.Allocator) void {
-        self.file.deinit(a);
-        a.free(self.raw);
-    }
-
-    /// `name`'s sum (f32, `expected_floats` elements) and its row count, or null when the capture holds none.
-    pub fn get(self: *const Sums, name: []const u8, expected_floats: usize) error{CaptureSumShape}!?struct { gram: []const f32, rows: u64 } {
-        var buf: [192]u8 = undefined;
-        const g = self.file.tensors.get(name) orelse return null;
-        const r = self.file.tensors.get(std.fmt.bufPrint(&buf, "{s}.rows", .{name}) catch return error.CaptureSumShape) orelse return error.CaptureSumShape;
-        const expected_bytes = std.math.mul(usize, expected_floats, @sizeOf(f32)) catch return error.CaptureSumShape;
-        if (!std.mem.eql(u8, g.dtype, "F32") or g.bytes.len != expected_bytes) return error.CaptureSumShape;
-        if (!std.mem.eql(u8, r.dtype, "I64") or r.bytes.len != @sizeOf(i64)) return error.CaptureSumShape;
-        const rows = std.mem.readInt(i64, r.bytes[0..@sizeOf(i64)], .little);
-        if (rows < 0) return error.CaptureSumShape;
-        if (@intFromPtr(g.bytes.ptr) % @alignOf(f32) != 0) return error.CaptureSumShape;
-        return .{ .gram = st.slice(f32, g), .rows = @intCast(rows) };
-    }
-};
-
-// ── one dense trellis linear ────────────────────────────────────────────────────────────────────────
-
-pub const Dense = struct {
-    trellis: []u16,
-    suh: []u16,
-    svh: []u16,
-
-    pub fn deinit(self: *Dense, a: std.mem.Allocator) void {
-        a.free(self.trellis);
-        a.free(self.suh);
-        a.free(self.svh);
-    }
-};
-
-/// One tensor `w` (public `[in, out]`) rounded with input Hessian `h` (identity when null), signs seeded by `name`.
-pub fn quantizeDense(a: std.mem.Allocator, s: mlx.mlx_stream, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages) !Dense {
-    const h = try a.alloc(f32, in * in);
-    defer a.free(h);
-    if (h_in) |given| {
-        if (given.len != h.len) return error.CaptureSumShape;
-        @memcpy(h, given);
-    } else {
-        @memset(h, 0);
-        for (0..in) |i| h[i * in + i] = 1;
-    }
-    const signs = try quantize.signs(a, sign_seed, name, in + out);
-    defer a.free(signs);
-    const job = [_]metal_search.TensorJob{.{ .w = w, .h = h, .sign_in = signs[0..in], .sign_out = signs[in..] }};
-    var prepared = try metal_search.prepareBatch(a, pool, &job, in, out, .auto, .f64);
-    defer prepared.deinit();
-    var result: [1]quantize.Quantized = undefined;
-    try metal_search.finishBatch(a, s, pool, &prepared, rate, trunk_dec, pin_pass, stages, &result, null);
-    return .{ .trellis = result[0].packed_out, .suh = result[0].suh, .svh = result[0].svh };
-}
+const globals_file = drv.globals_file;
+const exists = drv.exists;
+pub const fileArray = drv.fileArray;
+pub const fileSize = drv.fileSize;
+const readWhole = drv.readWhole;
+pub const hashCaptureFile = drv.hashCaptureFile;
+pub const readRoutes = drv.readRoutes;
+pub const Sums = drv.Sums;
+pub const Dense = drv.Dense;
+pub const quantizeDense = drv.quantizeDense;
 
 /// A trunk shard under construction: the converted linears and every tensor kept as stored.
 const TrunkWriter = struct {
@@ -401,11 +251,8 @@ const TrunkWriter = struct {
             const loc = self.src.tensors.get(name) orelse continue;
             const raw = try self.src.readAllAlloc(self.a, name);
             defer self.a.free(raw);
-            const row = raw.len / perm.len;
-            if (loc.shape[0] != perm.len or row * perm.len != raw.len) return error.RouterShape;
-            const out = try self.a.alloc(u8, raw.len);
+            const out = try drv.permuteRows(self.a, raw, loc.shape[0], perm);
             defer self.a.free(out);
-            for (perm, 0..) |p, i| @memcpy(out[i * row ..][0..row], raw[p * row ..][0..row]);
             try self.builder.add(name, loc.dtype, loc.shape, out);
             try self.mark(name);
         }
@@ -808,22 +655,8 @@ fn buildConfig(a: std.mem.Allocator, source_config: []const u8, widest: format.R
     if (parsed != .object) return error.UnknownSourceFormat;
     var root = parsed.object;
     var k_buf: [2][16]u8 = undefined;
-    for ([_]struct { key: []const u8, dec: format.Decode, k: []const u8, pair_major: bool }{
-        .{ .key = "expert_quant", .dec = expert_dec, .k = widest.kText(&k_buf[0]), .pair_major = true },
-        .{ .key = "trunk_quant", .dec = trunk_dec, .k = trunk_widest.kText(&k_buf[1]), .pair_major = false },
-    }) |q| {
-        const spec = pack.expertQuant(q.dec, q.k, provenance);
-        var o = std.json.ObjectMap.empty;
-        if (q.pair_major) try o.put(ar, "tile_order", .{ .string = "pair_major" });
-        try o.put(ar, "format", .{ .string = spec.format });
-        try o.put(ar, "k", .{ .number_string = spec.k_text });
-        try o.put(ar, "codebook", .{ .string = spec.codebook });
-        try o.put(ar, "window", .{ .integer = spec.window });
-        try o.put(ar, "codebook_table", .{ .string = spec.table.? });
-        try o.put(ar, "codebook_digest", .{ .string = spec.digest.? });
-        for (provenance) |pair| try o.put(ar, pair[0], .{ .string = pair[1] });
-        try root.put(ar, q.key, .{ .object = o });
-    }
+    try drv.putQuantObject(ar, &root, "expert_quant", expert_dec, widest.kText(&k_buf[0]), true, provenance);
+    try drv.putQuantObject(ar, &root, "trunk_quant", trunk_dec, trunk_widest.kText(&k_buf[1]), false, provenance);
     return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
 }
 
@@ -862,95 +695,23 @@ fn cloneEngram(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsS
     return total;
 }
 
-/// The index over every `model-*.safetensors` the pack wrote, and the Engram clones.
-/// The index of a pack whose routed trellis tensors are `trellis_pm`: tensors in the sorted order of their pack-order names, then
-/// every shard's pads in file-name order. This is the text `sushi repack` writes (docs/pack-format.md#repack), kept byte for
-/// byte; `total_size` counts the tensors, not the pads.
-pub fn pairMajorIndex(a: std.mem.Allocator, entries: []const pack.IndexEntry, pads: []const pack.IndexEntry, total: u64) ![]u8 {
-    const order = try a.alloc(usize, entries.len);
-    defer a.free(order);
-    for (order, 0..) |*o, i| o.* = i;
-    const Ctx = struct {
-        e: []const pack.IndexEntry,
-        fn packName(t: []const u8) []const u8 {
-            return if (std.mem.endsWith(u8, t, ".trellis_pm")) t[0 .. t.len - "_pm".len] else t;
-        }
-        fn lt(c: @This(), x: usize, y: usize) bool {
-            return std.mem.lessThan(u8, packName(c.e[x].tensor), packName(c.e[y].tensor));
-        }
-    };
-    std.mem.sortUnstable(usize, order, Ctx{ .e = entries }, Ctx.lt);
-    const pad_order = try a.alloc(usize, pads.len);
-    defer a.free(pad_order);
-    for (pad_order, 0..) |*o, i| o.* = i;
-    // A stable sort by file keeps each shard's pads in data order.
-    std.mem.sort(usize, pad_order, pads, struct {
-        fn lt(p: []const pack.IndexEntry, x: usize, y: usize) bool {
-            return std.mem.lessThan(u8, p[x].file, p[y].file);
-        }
-    }.lt);
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(a);
-    try out.print(a, "{{\n \"metadata\": {{\"total_size\":{d}}},\n \"weight_map\": {{\n", .{total});
-    var n: usize = 0;
-    for (order) |i| {
-        try out.print(a, "{s}  {f}: {f}", .{ if (n == 0) "" else ",\n", std.json.fmt(entries[i].tensor, .{}), std.json.fmt(entries[i].file, .{}) });
-        n += 1;
-    }
-    for (pad_order) |i| {
-        try out.print(a, "{s}  {f}: {f}", .{ if (n == 0) "" else ",\n", std.json.fmt(pads[i].tensor, .{}), std.json.fmt(pads[i].file, .{}) });
-        n += 1;
-    }
-    try out.appendSlice(a, "\n }\n}\n");
-    return out.toOwnedSlice(a);
-}
+pub const pairMajorIndex = drv.pairMajorIndex;
 
 fn writeIndex(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSource, opts: *const Options, out: std.Io.Dir) !void {
-    var entries = std.ArrayList(pack.IndexEntry).empty;
+    var extra = std.ArrayList(pack.IndexEntry).empty;
     defer {
-        for (entries.items) |e| {
+        for (extra.items) |e| {
             a.free(e.tensor);
             a.free(e.file);
         }
-        entries.deinit(a);
+        extra.deinit(a);
     }
-    var pads = std.ArrayList(pack.IndexEntry).empty;
-    defer {
-        for (pads.items) |e| {
-            a.free(e.tensor);
-            a.free(e.file);
-        }
-        pads.deinit(a);
-    }
-    var total: u64 = 0;
-    var it = out.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.startsWith(u8, entry.name, "model-") or !std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
-        const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ opts.out_dir, entry.name });
-        defer a.free(path);
-        const z = try a.dupeSentinel(u8, path, 0);
-        defer a.free(z);
-        total += try pack.appendShardEntries(a, z, entry.name, &entries);
-        try pack.appendPadEntries(a, z, entry.name, &pads);
-    }
-    total += try cloneEngram(a, io, src, opts, out, &entries);
-    const body = try pairMajorIndex(a, entries.items, pads.items, total);
-    defer a.free(body);
-    try shard_mod.writeAtomicSynced(io, out, "model.safetensors.index.json", body);
+    const extra_total = try cloneEngram(a, io, src, opts, out, &extra);
+    try drv.writePackIndex(a, io, out, opts.out_dir, true, extra.items, extra_total);
 }
 
-fn uniformClasses(a: std.mem.Allocator, experts: usize, rate: format.Rate) ![]convert.Class {
-    const ids = try a.alloc(u32, experts);
-    for (ids, 0..) |*v, e| v.* = @intCast(e);
-    const out = try a.alloc(convert.Class, 1);
-    out[0] = .{ .gate_up = rate, .down = rate, .ids = ids };
-    return out;
-}
-
-fn freeClasses(a: std.mem.Allocator, classes: []convert.Class) void {
-    for (classes) |c| a.free(c.ids);
-    a.free(classes);
-}
+const uniformClasses = drv.uniformClasses;
+const freeClasses = drv.freeClasses;
 
 fn addStats(sum: *Summary, stats: convert.LayerStats) void {
     sum.gate_up_identity += stats.gate_up_identity;
@@ -984,12 +745,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: Options, s
     if (!encode.validPinPass(opts.pin_pass)) return error.PinPassUnsupported;
     for ([_]format.Rate{ opts.trunk_rate, opts.drafterTrunkRate() }) |r| if (!encode.searchable(trunk_dec, r)) return error.RateUnsupported;
     if (!encode.searchable(expert_dec, opts.drafter_experts_rate)) return error.RateUnsupported;
-    if (opts.plan) |plan| {
-        if (plan.layers.len != cfg.layers) return error.RateUnsupported;
-        for (plan.layers) |cl| if (cl) |classes| for (classes) |c| for ([2]format.Rate{ c.gate_up, c.down }) |r| {
-            if (!encode.searchable(expert_dec, r)) return error.RateUnsupported;
-        };
-    }
+    if (opts.plan) |plan| try drv.validatePlan(plan, cfg.layers, expert_dec);
     var src = try source.SafetensorsSource.open(a, io, src_dir);
     defer src.deinit();
 
@@ -1018,6 +774,23 @@ pub fn run(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: Options, s
         break :blk all;
     };
     defer if (opts.only_layers == null) a.free(layers);
+
+    if (opts.resuming) {
+        var check_buf: [64]u8 = undefined;
+        for (layers) |layer| {
+            _ = try drv.validateShardFile(a, io, out, try layerExpertsFile(&check_buf, layer));
+            _ = try drv.validateShardFile(a, io, out, try layerTrunkFile(&check_buf, layer));
+        }
+        if (opts.only_layers == null) {
+            if (cfg.n_mtp > 0 and cfg.dspark.block > 0) {
+                for (0..cfg.n_mtp) |si| {
+                    _ = try drv.validateShardFile(a, io, out, try stageExpertsFile(&check_buf, @intCast(si)));
+                    _ = try drv.validateShardFile(a, io, out, try stageTrunkFile(&check_buf, @intCast(si)));
+                }
+            }
+            _ = try drv.validateShardFile(a, io, out, globals_file);
+        }
+    }
 
     for (layers) |layer| {
         var eb: [64]u8 = undefined;
@@ -1735,6 +1508,30 @@ test "encoder v41: --resume into a missing, empty, or stateless --out refuses wi
     done_opts.out_dir = done_out;
     try testing.expectError(error.ResumePackComplete, run(a, io, mlx.gpuStream(), done_opts, null));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "done/" ++ progress_name, .{}));
+
+    // Regression: --resume refuses a truncated shard whose on-disk payload is shorter than data_offsets.
+    try tmp.dir.createDirPath(io, "trunc");
+    var trunc_dir = try tmp.dir.openDir(io, "trunc", .{});
+    defer trunc_dir.close(io);
+    const trunc_out = try std.fmt.allocPrint(a, "{s}/trunc", .{root});
+    defer a.free(trunc_out);
+    var trunc_opts = base_opts;
+    trunc_opts.out_dir = trunc_out;
+    const cfg = try dsv_cfg.readFile(io, a, model_dir);
+    const route0_path = try std.fmt.allocPrint(a, "{s}/route-00.u16", .{calib_dir});
+    defer a.free(route0_path);
+    const tok_count = (try fileSize(a, route0_path)) / (2 * cfg.top_k);
+    const pk = try policyKey(a, &trunc_opts, tok_count);
+    defer a.free(pk);
+    try trunc_dir.writeFile(io, .{ .sub_path = progress_name, .data = pk });
+    var tb = pack.ShardBuilder.init(a);
+    defer tb.deinit();
+    try tb.add("layers.0.norm.weight", "BF16", &.{ 4, 2 }, &dummy);
+    try tb.flush(io, trunc_dir, "model-trunk-00.safetensors", &.{});
+    const full = try trunc_dir.readFileAlloc(io, "model-trunk-00.safetensors", a, .limited(1 << 20));
+    defer a.free(full);
+    try trunc_dir.writeFile(io, .{ .sub_path = "model-trunk-00.safetensors", .data = full[0 .. full.len - 1] });
+    try testing.expectError(error.TruncatedSafetensors, run(a, io, mlx.gpuStream(), trunc_opts, null));
 }
 
 test "encoder v41: post-config.json finalization removes .dspark and progress file and preserves them on write failure" {

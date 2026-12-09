@@ -7,6 +7,8 @@ const model_weights = @import("../model_weights.zig");
 const kld = @import("../kld.zig");
 const fixture_mod = @import("../kld_fixture.zig");
 const util = @import("../kld_capture_util.zig");
+const calib = @import("../kld_calib.zig");
+const lm = @import("../kld_layer_major.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const mlx = @import("../mlx.zig");
 const native = @import("glm5_diagnostic.zig");
@@ -522,21 +524,7 @@ const Ledger = struct {
     /// Restores a committed window's exact Shannon entropy: directly from `entropy_bits` when
     /// recorded, or from its verified `logits.f32` when resuming a pre-`entropy_bits` staging log.
     fn restoredEntropy(a: std.mem.Allocator, io: std.Io, staging: []const u8, r: WindowRecord, row: []f32) !f64 {
-        if (r.entropy_bits) |bits| {
-            const ent: f64 = @bitCast(bits);
-            if (!std.math.isFinite(ent) or ent < 0) return error.GlmLayerMajorLogCorrupt;
-            return ent;
-        }
-        const path = try std.fmt.allocPrint(a, "{s}/{s}/logits.f32", .{ staging, r.dir });
-        defer a.free(path);
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch |err|
-            return if (err == error.OutOfMemory) err else error.GlmLayerMajorWindowChanged;
-        defer a.free(bytes);
-        if (bytes.len != std.mem.sliceAsBytes(row).len or r.chosen >= row.len) return error.GlmLayerMajorWindowChanged;
-        @memcpy(std.mem.sliceAsBytes(row), bytes);
-        const ent = fixture_mod.rowNllAndEntropy(row, r.chosen).entropy;
-        if (!std.math.isFinite(ent) or ent < 0) return error.GlmLayerMajorWindowChanged;
-        return ent;
+        return lm.restoredEntropy(a, io, staging, r.dir, r.chosen, r.entropy_bits, row, error.GlmLayerMajorLogCorrupt, error.GlmLayerMajorWindowChanged);
     }
 
     /// Runs every uncommitted window, a batch at a time, and leaves `records` with every window's fixture record.
@@ -565,10 +553,7 @@ const Ledger = struct {
         for (b.inputs[next..]) |ids| remaining += ids.len;
         // A full disk would stop the run mid-batch; refuse before the first batch instead, with a 16 GiB margin.
         const needed = layerMajorDiskBytes(remaining, b.prompts.len - next, if (b.hidden != null) self.run.hidden_boundaries else 0, self.run.hidden_width, b.row.len);
-        if (@import("../disk_placement.zig").volumeSpace(if (b.hidden != null) self.run.hidden_out else self.staging)) |space| if (space.free < needed + (16 << 30)) {
-            @import("../log.zig").err("[kld] layer-major: {d} GB still to write, {d} GB free (16 GiB margin)\n", .{ needed / 1_000_000_000, space.free / 1_000_000_000 });
-            return error.GlmLayerMajorDiskTooSmall;
-        };
+        try lm.checkDiskSpace(if (b.hidden != null) self.run.hidden_out else self.staging, needed, error.GlmLayerMajorDiskTooSmall);
         while (next < b.prompts.len) {
             try util.waitWhilePaused(a, b.io, b.pause_file, next, b.out);
             const counted = b.imatrix != null and (b.imatrix_windows == 0 or next < b.imatrix_windows);
@@ -586,11 +571,7 @@ const Ledger = struct {
             var tokens: u64 = 0;
             for (sink.results, next..) |*res, i| {
                 const record = res.record orelse return error.NativeGlmTeacherRowCountMismatch;
-                for ([_][]const u8{ "logits.f32", "prompt_tokens.txt", "generated_tokens.txt" }) |leaf| {
-                    const path = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ self.staging, record.dir, leaf });
-                    defer a.free(path);
-                    try util.fsyncPath(path);
-                }
+                try lm.syncWindowFixtureFiles(a, self.staging, record.dir);
                 const ids_sha = util.shaHex(std.mem.sliceAsBytes(b.inputs[i]));
                 const hidden_sha = std.fmt.bytesToHex(sink.hashes[i - next].finalResult(), .lower);
                 const line = try std.json.Stringify.valueAlloc(a, WindowRecord{
@@ -612,7 +593,7 @@ const Ledger = struct {
                 offset += b.inputs[i].len;
                 tokens += b.inputs[i].len;
             }
-            if (std.c.fsync(self.log_fd) != 0) return error.LayerMajorSyncFailed;
+            try calib.fullSyncLog(self.log_fd);
             if (b.imatrix != null) self.dropImatrixStatesExcept(b.io, covered(b, end));
             for (sink.results) |*res| {
                 try records.append(a, res.record.?);
