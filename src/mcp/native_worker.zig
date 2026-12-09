@@ -648,7 +648,7 @@ const schema_grep =
     \\{"type":"function","function":{"name":"grep","description":"Read-only literal substring search confined to the workspace (no subprocess, no bash). Returns `<rel_path>:<line_no>: <trimmed_line>` for each match.","parameters":{"type":"object","required":["pattern"],"properties":{"pattern":{"type":"string","description":"Literal substring to search for (non-empty, <= 256 bytes)."},"path":{"type":"string","description":"Workspace-relative file or directory to search (default '.')."},"case_insensitive":{"type":"boolean","description":"Case-insensitive match (default false)."},"extension":{"type":"string","description":"Only search files with this extension, e.g. '.zig' or 'zig'."},"max_matches":{"type":"integer","minimum":1,"maximum":200,"description":"Maximum matches to return (default 50)."}}}}}
 ;
 const schema_board_post =
-    \\{"type":"function","function":{"name":"board_post","description":"Post a message to the shared swarm board (use @name or @all to notify peers; set notify=false for silent summaries).","parameters":{"type":"object","required":["text"],"properties":{"text":{"type":"string","description":"Message text."},"delivery":{"type":"string","enum":["auto","steer","follow_up","none"],"description":"Notification mode for @mentions."},"notify":{"type":"boolean","description":"Set false to post silently without waking/steering peers."}}}}}
+    \\{"type":"function","function":{"name":"board_post","description":"Post a message to the shared swarm board (use @name, @all, @only-actives (running workers only), or @only-idlers (idle workers only) to notify peers; set notify=false for silent summaries).","parameters":{"type":"object","required":["text"],"properties":{"text":{"type":"string","description":"Message text."},"delivery":{"type":"string","enum":["auto","steer","follow_up","none"],"description":"Notification mode for @mentions."},"notify":{"type":"boolean","description":"Set false to post silently without waking/steering peers."}}}}}
 ;
 const schema_board_read =
     \\{"type":"function","function":{"name":"board_read","description":"Read recent messages from the shared swarm board with seq > since.","parameters":{"type":"object","properties":{"since":{"type":"integer","minimum":0,"description":"Return messages with seq > since (default 0)."},"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum messages to return (default 20)."}}}}}
@@ -733,7 +733,7 @@ pub fn buildSystemPrompt(
     if (allow.edit_file) try out.appendSlice(allocator, "- `edit_file`: exact string replacement in existing files, or create new files with empty old_string.\n");
     if (allow.bash) try out.appendSlice(allocator, "- `bash`: run shell commands in cwd (searches, git, tests, builds).\n");
     if (allow.grep) try out.appendSlice(allocator, "- `grep`: read-only literal substring search over workspace files (`pattern` required; optional `path`, `case_insensitive`, `extension`, `max_matches`).\n");
-    if (allow.board_post) try out.appendSlice(allocator, "- `board_post`: post updates to the shared board (`delivery`: auto/steer/follow_up/none; `notify: false` records silently).\n");
+    if (allow.board_post) try out.appendSlice(allocator, "- `board_post`: post updates to the shared board (`delivery`: auto/steer/follow_up/none; `notify: false` records silently; `@only-actives`/`@only-idlers` reach running/idle peers only).\n");
     if (allow.board_read) try out.appendSlice(allocator, "- `board_read`: read messages from the shared board since a sequence number.\n");
     if (allow.board_post or allow.board_read) {
         try out.appendSlice(
@@ -2105,13 +2105,25 @@ pub const NativeWorker = struct {
     }
 
     /// Delivers a board mention atomically without races (`auto`/`steer` vs `follow_up`),
-    /// returning `.steered`, `.woken`, `.queued`, or `.exited`.
-    pub const DeliverOutcome = enum { steered, woken, queued, exited };
+    /// returning `.steered`, `.woken`, `.queued`, `.exited`, or `.skipped`.
+    pub const DeliverOutcome = enum { steered, woken, queued, exited, skipped };
 
     /// Delivers a board mention atomically and tags the queued message with its board `seq`
     /// and `clear_gen` so `maybeInjectUnreadBoardNotice` never double-notifies for a message
     /// already delivered verbatim and ignores stale pre-clear mentions after `board_clear`.
     pub fn deliverBoardMessageWithSeq(self: *NativeWorker, seq: u64, clear_gen: u64, message: []const u8, mode: DeliveryMode) !DeliverOutcome {
+        return self.deliverBoardMessageWithSeqFiltered(seq, clear_gen, message, mode, .any);
+    }
+
+    /// State predicate enforced atomically under `mailbox_mu -> tel.mu` during board
+    /// delivery so concurrent state transitions between pool scan and delivery never
+    /// wake an idle worker on `@only-actives` or steer a running worker on `@only-idlers`.
+    pub const StateFilter = enum { any, only_running, only_idle };
+
+    /// Like `deliverBoardMessageWithSeq`, enforcing `filter` atomically under
+    /// `mailbox_mu -> tel.mu` (returning `.skipped` without mutating state, queues,
+    /// or logs when the worker's live state does not match `filter`).
+    pub fn deliverBoardMessageWithSeqFiltered(self: *NativeWorker, seq: u64, clear_gen: u64, message: []const u8, mode: DeliveryMode, filter: StateFilter) !DeliverOutcome {
         const msg_copy = try self.allocator.dupe(u8, message);
         // No `errdefer`: every error path below frees `msg_copy` explicitly before returning, so an
         // append OOM can never leak the queued text.
@@ -2138,8 +2150,15 @@ pub const NativeWorker = struct {
         const st = self.tel.state;
         const outcome: DeliverOutcome = switch (st) {
             .exited => .exited,
-            .running => if (mode == .follow_up) .queued else .steered,
-            .idle, .@"error" => blk: {
+            .running => if (filter == .only_idle)
+                .skipped
+            else if (mode == .follow_up)
+                .queued
+            else
+                .steered,
+            .idle, .@"error" => if (filter == .only_running)
+                .skipped
+            else blk: {
                 self.tel.state = .running;
                 self.tel.run_had_error = false;
                 self.tel.aborted = false;
@@ -2148,10 +2167,10 @@ pub const NativeWorker = struct {
         };
         self.tel.mu.unlock(self.io);
 
-        if (outcome == .exited) {
+        if (outcome == .exited or outcome == .skipped) {
             self.mailbox_mu.unlock(self.io);
             allocatorFreeSlice(self.allocator, msg_copy);
-            return .exited;
+            return outcome;
         }
 
         if (outcome == .steered) {
@@ -6058,6 +6077,118 @@ test "mcp_native_worker: deliverBoardMessageWithSeq frees msg_copy when a queue 
         try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
         try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
     }
+}
+
+test "mcp_native_worker: deliverBoardMessageWithSeqFiltered enforces StateFilter atomically" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var abort_pipe: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&abort_pipe));
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    var log_tmp = std.testing.tmpDir(.{});
+    defer log_tmp.cleanup();
+    const log_dir = try log_tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(log_dir);
+    var env_guard = try worker_log.EnvLogDirGuard.set(a, log_dir);
+    defer env_guard.restore();
+    try tel.initLog("w1", "alice");
+
+    var nw: NativeWorker = .{
+        .allocator = a,
+        .io = io,
+        .tel = &tel,
+        .worker_id = try a.dupe(u8, "w1"),
+        .worker_name = try a.dupe(u8, "alice"),
+        .cwd = try a.dupe(u8, "/tmp"),
+        .model = try a.dupe(u8, "mock"),
+        .sushi_url = try a.dupe(u8, "http://127.0.0.1:1"),
+        .system_prompt_text = try a.dupe(u8, "sys"),
+        .allow = .{},
+        .api_key = null,
+        .thinking = null,
+        .board_hooks = null,
+        .max_turns = 8,
+        .abort_pipe = abort_pipe,
+    };
+    defer {
+        _ = std.c.close(nw.abort_pipe[0]);
+        _ = std.c.close(nw.abort_pipe[1]);
+        for (nw.steer_queue.items) |m| a.free(m.text);
+        nw.steer_queue.deinit(a);
+        for (nw.follow_up_queue.items) |m| a.free(m.text);
+        nw.follow_up_queue.deinit(a);
+        a.free(nw.worker_id);
+        a.free(nw.worker_name);
+        a.free(nw.cwd);
+        a.free(nw.model);
+        a.free(nw.sushi_url);
+        a.free(nw.system_prompt_text);
+    }
+
+    // 1. `.only_running` on `.idle` -> `.skipped` (state unchanged, 0 queued, 0 logs, 0 leaks).
+    tel.state = .idle;
+    try std.testing.expectEqual(NativeWorker.DeliverOutcome.skipped, try nw.deliverBoardMessageWithSeqFiltered(1, 0, "ping", .auto, .only_running));
+    try std.testing.expectEqual(NativeWorker.DeliverOutcome.skipped, try nw.deliverBoardMessageWithSeqFiltered(2, 0, "ping", .follow_up, .only_running));
+    try std.testing.expectEqual(WorkerState.idle, tel.state);
+    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+
+    // 2. `.only_running` on `.@"error"` -> `.skipped` (state and error/abort flags untouched, 0 queued, 0 leaks).
+    tel.state = .@"error";
+    tel.run_had_error = true;
+    tel.aborted = true;
+    try std.testing.expectEqual(NativeWorker.DeliverOutcome.skipped, try nw.deliverBoardMessageWithSeqFiltered(3, 0, "ping", .auto, .only_running));
+    try std.testing.expectEqual(WorkerState.@"error", tel.state);
+    try std.testing.expect(tel.run_had_error);
+    try std.testing.expect(tel.aborted);
+    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+
+    // 3. `.only_idle` on `.running` -> `.skipped` (never steers or queues a running worker).
+    tel.state = .running;
+    try std.testing.expectEqual(NativeWorker.DeliverOutcome.skipped, try nw.deliverBoardMessageWithSeqFiltered(4, 0, "ping", .auto, .only_idle));
+    try std.testing.expectEqual(NativeWorker.DeliverOutcome.skipped, try nw.deliverBoardMessageWithSeqFiltered(5, 0, "ping", .follow_up, .only_idle));
+    try std.testing.expectEqual(WorkerState.running, tel.state);
+    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+
+    // 4. `.exited` is never woken or steered under any filter.
+    tel.state = .exited;
+    for ([_]NativeWorker.StateFilter{ .any, .only_running, .only_idle }) |f| {
+        try std.testing.expectEqual(NativeWorker.DeliverOutcome.exited, try nw.deliverBoardMessageWithSeqFiltered(6, 0, "ping", .auto, f));
+    }
+    try std.testing.expectEqual(WorkerState.exited, tel.state);
+    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+
+    // None of the skipped/exited attempts above should have written a board log entry.
+    {
+        const log_json = try tel.log.?.queryJsonWithLive(a, "w1", "alice", .board, 0, 50, null);
+        defer a.free(log_json);
+        var p = try std.json.parseFromSlice(std.json.Value, a, log_json, .{});
+        defer p.deinit();
+        try std.testing.expectEqual(@as(usize, 0), p.value.object.get("entries").?.array.items.len);
+    }
+
+    // 5. `.only_idle` on `.@"error"` -> `.woken` (resets state/flags and queues follow-up).
+    tel.state = .@"error";
+    tel.run_had_error = true;
+    tel.aborted = true;
+    try std.testing.expectEqual(NativeWorker.DeliverOutcome.woken, try nw.deliverBoardMessageWithSeqFiltered(7, 0, "wake-err", .auto, .only_idle));
+    try std.testing.expectEqual(WorkerState.running, tel.state);
+    try std.testing.expect(!tel.run_had_error);
+    try std.testing.expect(!tel.aborted);
+    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 1), nw.follow_up_queue.items.len);
+
+    // 6. `.only_running` on `.running` steers (`.auto`) / queues (`.follow_up`).
+    try std.testing.expectEqual(NativeWorker.DeliverOutcome.steered, try nw.deliverBoardMessageWithSeqFiltered(8, 0, "steer-run", .auto, .only_running));
+    try std.testing.expectEqual(NativeWorker.DeliverOutcome.queued, try nw.deliverBoardMessageWithSeqFiltered(9, 0, "queue-run", .follow_up, .only_running));
+    try std.testing.expectEqual(@as(usize, 1), nw.steer_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 2), nw.follow_up_queue.items.len);
 }
 
 test "mcp_native_worker: rollbackHistoryTo unwinds assistant tool_calls and partial tool results without leaking" {

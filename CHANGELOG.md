@@ -4,6 +4,10 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
+## Unreleased
+
+- **State-filtered MCP board broadcasts:** `@only-actives` notifies only running native workers and `@only-idlers` only idle ones, alongside the existing `@all`.
+
 ## v1.9.3-dev1 — Faster Looped Reasoning, Adaptive Early Exit, 16 GB Qwen4 & Stability Hardening (2026-12-06)
 
 ### Looped Reasoning & Performance
