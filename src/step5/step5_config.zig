@@ -747,8 +747,14 @@ fn parseVision(root: std.json.ObjectMap, c: Config) Error!?VisionConfig {
         try uint(u32, v, "intermediate_size")
     else if (width == 1536)
         8960
-    else
-        @intFromFloat(@round(@as(f64, @floatFromInt(width)) * (8960.0 / 1536.0)));
+    else blk: {
+        // The default is the tower's own 8960/1536 ratio; a width whose product
+        // leaves the u32 range would trap in `@intFromFloat`, so refuse it first.
+        const scaled = @round(@as(f64, @floatFromInt(width)) * (8960.0 / 1536.0));
+        if (!std.math.isFinite(scaled) or scaled < 1.0 or scaled > @as(f64, @floatFromInt(std.math.maxInt(u32))))
+            return refuse("vision mlp_inter out of range", .{});
+        break :blk @intFromFloat(scaled);
+    };
     if (mlp_inter == 0) return refuse("vision mlp_inter is 0", .{});
 
     const ln_eps: f32 = if (field(v, "layer_norm_eps") != null) @floatCast(try num(v, "layer_norm_eps")) else 1e-5;
@@ -1116,6 +1122,21 @@ test "step5 config: vision mlp_ratio rounds to nearest integer" {
     defer testing.allocator.free(edited);
     const c = try parseText(edited);
     try testing.expectEqual(@as(u32, 8960), c.vision_config.?.mlp_inter);
+}
+
+test "step5 config: the default vision mlp_inter refuses a width whose ratio leaves u32" {
+    const old = "\"width\":192,\"layers\":2,\"heads\":2,\"mlp_ratio\":2.0";
+    const at = std.mem.indexOf(u8, tiny_oracle_config, old) orelse return error.TestEditNotFound;
+    // width 4e9 × 8960/1536 ≈ 2.3e10 used to trap in `@intFromFloat`.
+    const bad = "\"width\":4000000000,\"layers\":2,\"heads\":2";
+    const edited = try std.mem.concat(testing.allocator, u8, &.{ tiny_oracle_config[0..at], bad, tiny_oracle_config[at + old.len ..] });
+    defer testing.allocator.free(edited);
+    try testing.expectError(error.UnsupportedStep5Config, parseText(edited));
+    // The default path itself still resolves the tower's own 8960/1536 ratio.
+    const ok = "\"width\":192,\"layers\":2,\"heads\":2";
+    const ok_edited = try std.mem.concat(testing.allocator, u8, &.{ tiny_oracle_config[0..at], ok, tiny_oracle_config[at + old.len ..] });
+    defer testing.allocator.free(ok_edited);
+    try testing.expectEqual(@as(u32, 1120), (try parseText(ok_edited)).vision_config.?.mlp_inter);
 }
 
 test "step5 config: invalid or unsupported shapes are refused by name" {

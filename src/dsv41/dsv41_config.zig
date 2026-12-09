@@ -16,6 +16,12 @@ pub const max_block = 16;
 /// Rows a backbone window ring keeps past the window while DSpark is on, so a verify chunk writes its rows and
 /// still rolls back to any accepted prefix.
 pub const ring_slack: u32 = 16;
+/// The exclusive upper bound of a `swiglu_limit`: the STQ paths narrow it to `c_int`, and the largest `f32` below
+/// `maxInt(c_int)` is the last value that narrowing takes.
+pub const max_swiglu_limit: f32 = @floatFromInt(std.math.maxInt(c_int));
+/// The inclusive lower bound of a `swiglu_limit`, for the same narrowing: `minInt(c_int)` is exact in `f32`, so a
+/// limit at or above it always converts. A non-positive limit means "no clamp" (`clampedSwiglu`), not an error.
+pub const min_swiglu_limit: f32 = @floatFromInt(std.math.minInt(c_int));
 
 /// The widest decode pass that queues its routed chains before their picks are read (`dsv41_model.specOn`). The queue
 /// saves a wait a layer and loses a layer's work when a pick is outside the cache map; each row brings `top_k` picks.
@@ -675,7 +681,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
         c.q_lora == 0 or c.o_lora == 0 or c.moe_inter == 0 or c.max_pos == 0 or
         c.rope_dim == 0 or c.rope_dim > c.head_dim or c.rope_dim % 2 != 0 or c.window == 0 or
         c.experts == 0 or c.top_k == 0 or c.top_k > c.experts or c.o_groups == 0 or c.heads % c.o_groups != 0 or
-        !std.math.isFinite(c.eps) or !(c.eps > 0) or !std.math.isFinite(c.swiglu_limit) or !std.math.isFinite(c.route_scale) or
+        !std.math.isFinite(c.eps) or !(c.eps > 0) or !std.math.isFinite(c.swiglu_limit) or !(c.swiglu_limit < max_swiglu_limit) or !(c.swiglu_limit >= min_swiglu_limit) or !std.math.isFinite(c.route_scale) or
         !std.math.isFinite(c.rope_theta) or !(c.rope_theta > 0) or
         !std.math.isFinite(c.compress_rope_theta) or !(c.compress_rope_theta > 0) or
         !std.math.isFinite(c.yarn_factor) or !(c.yarn_factor > 0) or
@@ -1179,6 +1185,9 @@ test "dsv41 config: shapes the forward does not implement are refused by name" {
         .{ .from = "\"candidate_source_layer_id\": 20", .to = "\"candidate_source_layer_id\": 21" },
         .{ .from = "\"engram_n_heads\": 8", .to = "\"engram_n_heads\": 0" },
         .{ .from = "\"rope_type\": \"yarn\"", .to = "\"rope_type\": \"linear\"" },
+        // The STQ paths narrow the clamp to `c_int`: 1e30 and -1e30 trapped in `@intFromFloat`.
+        .{ .from = "\"swiglu_limit\": 10.0", .to = "\"swiglu_limit\": 1e30" },
+        .{ .from = "\"swiglu_limit\": 10.0", .to = "\"swiglu_limit\": -1e30" },
     };
     for (cases) |case| {
         const json = try std.mem.replaceOwned(u8, testing.allocator, release_config, case.from, case.to);

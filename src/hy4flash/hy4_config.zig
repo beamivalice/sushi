@@ -27,6 +27,9 @@ pub const max_concurrent_slots: usize = 16;
 pub const vision_min_pixels: u32 = 4096;
 pub const vision_max_pixels: u32 = 4194304;
 pub const vision_attn_query_rows: u32 = 512;
+/// The exclusive upper bound of a `swiglu_limit`: `hy4_stq.routed` narrows it to `c_int`, and the largest `f32` below
+/// `maxInt(c_int)` is the last value that narrowing takes.
+pub const max_swiglu_limit: f32 = @floatFromInt(std.math.maxInt(c_int));
 
 pub const LayerKind = enum(u1) { sliding, sparse };
 
@@ -298,7 +301,8 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
     if ((try uint(u32, text, "routed_expert_hidden_size")) != c.moe_inter) return refuse("routed_expert_hidden_size is not moe_intermediate_size", .{});
     if ((try uint(u32, text, "n_shared_experts")) != 1) return refuse("n_shared_experts is not 1", .{});
     if ((try uint(u32, text, "n_group")) != 1 or (try uint(u32, text, "topk_group")) != 1) return refuse("n_group and topk_group are not 1", .{});
-    if (c.experts == 0 or c.experts > 1024 or c.top_k == 0 or c.top_k > c.experts or c.moe_inter == 0 or !std.math.isFinite(c.route_scale) or !std.math.isFinite(c.swiglu_limit) or !(c.swiglu_limit > 0) or c.swiglu_limit != @trunc(c.swiglu_limit))
+    // `hy4_stq.routed` narrows the limit to `c_int`, so it must fit that range.
+    if (c.experts == 0 or c.experts > 1024 or c.top_k == 0 or c.top_k > c.experts or c.moe_inter == 0 or !std.math.isFinite(c.route_scale) or !std.math.isFinite(c.swiglu_limit) or !(c.swiglu_limit > 0) or c.swiglu_limit != @trunc(c.swiglu_limit) or !(c.swiglu_limit < max_swiglu_limit))
         return refuse("MoE geometry (experts {d}, top-k {d}, swiglu_limit {d})", .{ c.experts, c.top_k, c.swiglu_limit });
 
     // iHC: the hyper-connection streams with no comb.
@@ -704,6 +708,14 @@ test "hy4 config: a form the release does not take is refused by name" {
         .{ "\"num_hidden_layers\": 27", "\"num_hidden_layers\": 0" },
     };
     for (edits) |e| try testing.expectError(error.UnsupportedHy4Config, parseEdited(e[0], e[1]));
+}
+
+test "hy4 config: a swiglu_limit the STQ clamp cannot narrow to c_int is refused" {
+    // `hy4_stq.routed` does `@intFromFloat(limit)` into a `c_int`: 1e30 trapped there.
+    try testing.expectError(error.UnsupportedHy4Config, parseEdited("\"swiglu_limit\": 10.0", "\"swiglu_limit\": 1e30"));
+    // The largest whole f32 below maxInt(c_int) still narrows cleanly.
+    const c = try parseEdited("\"swiglu_limit\": 10.0", "\"swiglu_limit\": 2147483520.0");
+    try testing.expectEqual(@as(f32, 2147483520.0), c.swiglu_limit);
 }
 
 test "hy4 config: a pack's vision_quant reads as affine 8 at the tower's group, naming exactly the matrices it keeps BF16, and any other form is refused by name" {
