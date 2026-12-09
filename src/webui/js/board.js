@@ -53,7 +53,7 @@
     ALLOW_DATA_ATTR: false,
     ADD_ATTR: ["target"],
   };
-  const knownBoardAgents = new Set(["all", "coordinator", "user"]);
+  const knownBoardAgents = new Set(["all", "only-actives", "only-idlers", "coordinator", "user"]);
 
   let active = false;
   let headSeq = 0;
@@ -336,7 +336,7 @@
   }
 
   function makeMentionPill(name) {
-    const pill = el("span", "board-mention" + (name === "all" ? " all" : ""), "@" + name);
+    const pill = el("span", "board-mention" + (name === "all" || name === "only-actives" || name === "only-idlers" ? " all" : ""), "@" + name);
     pill.setAttribute("role", "button");
     pill.tabIndex = 0;
     pill.title = "Insert @" + name + " into composer";

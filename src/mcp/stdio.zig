@@ -310,7 +310,7 @@ pub const ServerCtx = struct {
     ) ![]u8 {
         var res = try self.board.post(agent, text);
         defer res.deinit(self.allocator);
-        const delivery = self.pool.deliverBoardNotificationWithMode(agent, res.seq, res.clear_gen, text, res.targets, res.mention_all, mode);
+        const delivery = self.pool.deliverBoardNotificationWithMode(agent, res.seq, res.clear_gen, text, res.targets, res.mention_all, res.mention_only_actives, res.mention_only_idlers, mode);
         return std.fmt.allocPrint(
             allocator,
             "{{\"seq\":{d},\"head\":{d},\"ts_ms\":{d},\"steered\":{d},\"woken\":{d},\"queued\":{d},\"failed\":{d}}}",
@@ -419,8 +419,8 @@ pub const builtin_tools = [_]ToolDef{
     },
     .{
         .name = "board_post",
-        .description = "Post a message to the centralized Sushi message board and optionally notify mentioned live agent workers (@name or @all) via auto/steer, follow_up, or none.",
-        .input_schema_json = "{\"type\":\"object\",\"required\":[\"agent\",\"text\"],\"properties\":{\"agent\":{\"type\":\"string\",\"description\":\"Sender agent identifier ([a-z0-9][a-z0-9_-]{0,31}, not 'all').\"},\"text\":{\"type\":\"string\",\"description\":\"Message body (up to 32 KiB; include @name or @all to notify other agents).\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"auto\",\"steer\",\"follow_up\",\"none\"],\"default\":\"auto\",\"description\":\"Notification mode for mentioned workers: 'auto'/'steer' steers running and wakes idle, 'follow_up' queues without interrupting running and wakes idle, 'none' records silently without waking workers.\"},\"notify\":{\"type\":\"boolean\",\"default\":true,\"description\":\"Set false as shorthand for delivery='none' (record on board without steering or waking workers).\"}}}",
+        .description = "Post a message to the centralized Sushi message board and optionally notify mentioned live agent workers (@name, @all, @only-actives = running workers only, or @only-idlers = idle workers only) via auto/steer, follow_up, or none.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"agent\",\"text\"],\"properties\":{\"agent\":{\"type\":\"string\",\"description\":\"Sender agent identifier ([a-z0-9][a-z0-9_-]{0,31}, not 'all', 'only-actives', or 'only-idlers').\"},\"text\":{\"type\":\"string\",\"description\":\"Message body (up to 32 KiB; include @name, @all, @only-actives, or @only-idlers to notify other agents).\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"auto\",\"steer\",\"follow_up\",\"none\"],\"default\":\"auto\",\"description\":\"Notification mode for mentioned workers: 'auto'/'steer' steers running and wakes idle, 'follow_up' queues without interrupting running and wakes idle, 'none' records silently without waking workers.\"},\"notify\":{\"type\":\"boolean\",\"default\":true,\"description\":\"Set false as shorthand for delivery='none' (record on board without steering or waking workers).\"}}}",
         .handler = handleBoardPost,
     },
     .{
@@ -432,7 +432,7 @@ pub const builtin_tools = [_]ToolDef{
     .{
         .name = "board_wait",
         .description = "Long-poll the centralized Sushi message board at 0% CPU until a message after since arrives (optionally mentioning a target agent or @all), timeout expires, or the call is cancelled.",
-        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"since\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,\"description\":\"Wait for messages with seq > since.\"},\"mention\":{\"type\":\"string\",\"description\":\"Optional target agent name (wakes on @<mention> or @all; omit to wake on any message).\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":20,\"description\":\"Maximum messages to return (1..100).\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":30000,\"default\":30000,\"description\":\"Maximum wait duration in milliseconds (0..30000).\"}}}",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"since\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,\"description\":\"Wait for messages with seq > since.\"},\"mention\":{\"type\":\"string\",\"description\":\"Optional target agent name (wakes on @<mention> or @all; @only-actives/@only-idlers group broadcasts never wake a named wait; omit to wake on any message).\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":20,\"description\":\"Maximum messages to return (1..100).\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":30000,\"default\":30000,\"description\":\"Maximum wait duration in milliseconds (0..30000).\"}}}",
         .handler = handleBoardWait,
     },
     .{
@@ -444,7 +444,7 @@ pub const builtin_tools = [_]ToolDef{
     .{
         .name = "agent_spawn",
         .description = "Spawn a built-in Sushi 6-tool native coding worker (read_file, edit_file, bash, grep, board_post, board_read in-process) pointed at the connected Sushi server.",
-        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the worker.\"},\"name\":{\"type\":\"string\",\"description\":\"Optional human-friendly worker name ([a-z0-9][a-z0-9_-]{0,31}, not 'all') used for @mentions and SUSHI_AGENT_NAME.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist (e.g. 'read_file,edit_file,bash,grep,board_post,board_read'; 'grep' may also be named 'search').\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking/reasoning effort level.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override.\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt.\"},\"temperature\":{\"type\":\"number\",\"minimum\":0,\"maximum\":2,\"description\":\"Optional sampling temperature (0.0..2.0). Omitted = model default.\"},\"top_p\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"maximum\":1,\"description\":\"Optional nucleus sampling probability (0.0 < top_p <= 1.0). Omitted = model default.\"},\"top_k\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000,\"description\":\"Optional top-k sampling cutoff (0..10000). Omitted = model default.\"},\"min_p\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"Optional min-p sampling floor (0.0..1.0). Omitted = model default.\"},\"max_tokens\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000,\"description\":\"Optional per-turn generation cap (1..1000000). Omitted = model default.\"},\"max_turns\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256,\"default\":96,\"description\":\"Optional per-burst turn budget (1..256, default 96). A soft wrap-up nudge fires at ~80% of the budget.\"}}}",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the worker.\"},\"name\":{\"type\":\"string\",\"description\":\"Optional human-friendly worker name ([a-z0-9][a-z0-9_-]{0,31}, not 'all', 'only-actives', or 'only-idlers') used for @mentions and SUSHI_AGENT_NAME.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist (e.g. 'read_file,edit_file,bash,grep,board_post,board_read'; 'grep' may also be named 'search').\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking/reasoning effort level.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override.\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt.\"},\"temperature\":{\"type\":\"number\",\"minimum\":0,\"maximum\":2,\"description\":\"Optional sampling temperature (0.0..2.0). Omitted = model default.\"},\"top_p\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"maximum\":1,\"description\":\"Optional nucleus sampling probability (0.0 < top_p <= 1.0). Omitted = model default.\"},\"top_k\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000,\"description\":\"Optional top-k sampling cutoff (0..10000). Omitted = model default.\"},\"min_p\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"Optional min-p sampling floor (0.0..1.0). Omitted = model default.\"},\"max_tokens\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000,\"description\":\"Optional per-turn generation cap (1..1000000). Omitted = model default.\"},\"max_turns\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256,\"default\":96,\"description\":\"Optional per-burst turn budget (1..256, default 96). A soft wrap-up nudge fires at ~80% of the budget.\"}}}",
         .handler = handleAgentSpawn,
     },
     .{
@@ -2897,6 +2897,8 @@ test "mcp_stdio: board_post, board_read, board_wait, cancel, agent_spawn(name) w
     defer a.free(list_resp);
     try expectContains(list_resp, "\"delivery\"", "tools/list:board_post_delivery");
     try expectContains(list_resp, "\"notify\"", "tools/list:board_post_notify");
+    try expectContains(list_resp, "@only-actives", "tools/list:board_post_only_actives");
+    try expectContains(list_resp, "@only-idlers", "tools/list:board_post_only_idlers");
     try expectContains(list_resp, "\"board_clear\"", "tools/list:board_clear");
     try expectContains(list_resp, "\"interrupt\"", "tools/list:agent_steer_interrupt");
     try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"omp\"") == null);
@@ -2922,6 +2924,84 @@ test "mcp_stdio: board_post, board_read, board_wait, cancel, agent_spawn(name) w
         std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
     }
     try std.testing.expect(mock.paused.load(.acquire));
+
+    // 6b. State-filtered group broadcasts: `@only-actives` reaches running workers
+    // only, `@only-idlers` idle workers only; the sender is always skipped and the
+    // reserved group names are refused as senders. `alice` is stalled-running above.
+    const bad_group_agent = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"only-idlers\",\"text\":\"nope\"}}}",
+        &cs,
+    )).?;
+    defer a.free(bad_group_agent);
+    try expectContains(bad_group_agent, "\"isError\":true", "board_post:group_agent_refused");
+
+    const spawn_bob = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"bob\",\"prompt\":\"boot-bob\",\"model\":\"mock\"}}}",
+        &cs,
+    )).?;
+    defer a.free(spawn_bob);
+    try expectContains(spawn_bob, "\"isError\":false", "only_groups:spawn_bob");
+    const st_bob0 = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"bob\",\"wait_ms\":3000}}}",
+        &cs,
+    )).?;
+    defer a.free(st_bob0);
+    try expectContains(st_bob0, "\\\"state\\\":\\\"idle\\\"", "only_groups:bob_idle");
+
+    // `@only-actives` steers stalled-running `alice` only; idle `bob` never wakes.
+    const act_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"coordinator\",\"text\":\"@only-actives heads-up\"}}}",
+        &cs,
+    )).?;
+    defer a.free(act_resp);
+    try expectContains(act_resp, "\\\"steered\\\":1", "only_groups:actives_steered");
+    try expectContains(act_resp, "\\\"woken\\\":0", "only_groups:actives_no_wake");
+    const st_bob1 = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"bob\"}}}",
+        &cs,
+    )).?;
+    defer a.free(st_bob1);
+    try expectContains(st_bob1, "\\\"state\\\":\\\"idle\\\"", "only_groups:bob_still_idle");
+    try std.testing.expect(std.mem.indexOf(u8, st_bob1, "heads-up") == null);
+
+    // `@only-idlers` wakes idle `bob` only; running `alice` gains no second steer.
+    const idl_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"coordinator\",\"text\":\"@only-idlers free req\"}}}",
+        &cs,
+    )).?;
+    defer a.free(idl_resp);
+    try expectContains(idl_resp, "\\\"woken\\\":1", "only_groups:idlers_woken");
+    try expectContains(idl_resp, "\\\"steered\\\":0", "only_groups:idlers_no_steer");
+    const st_bob2 = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"bob\",\"wait_ms\":3000}}}",
+        &cs,
+    )).?;
+    defer a.free(st_bob2);
+    try expectContains(st_bob2, "@only-idlers free req", "only_groups:bob_got_idlers_post");
+    const st_alice_q = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":37,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"alice\"}}}",
+        &cs,
+    )).?;
+    defer a.free(st_alice_q);
+    try expectContains(st_alice_q, "\\\"queued_steers\\\":1", "only_groups:alice_one_steer");
+
+    // Sender self-skip: running `alice` posting `@only-actives` reaches nobody.
+    const self_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":38,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"alice\",\"text\":\"@only-actives selfcheck\"}}}",
+        &cs,
+    )).?;
+    defer a.free(self_resp);
+    try expectContains(self_resp, "\\\"steered\\\":0", "only_groups:self_no_steer");
+    try expectContains(self_resp, "\\\"woken\\\":0", "only_groups:self_no_wake");
 
     const int_steer = (try dispatchJsonRpcLineSync(
         &ctx,
@@ -2954,7 +3034,7 @@ test "mcp_stdio: board_post, board_read, board_wait, cancel, agent_spawn(name) w
     defer a.free(clear_resp);
     try expectContains(clear_resp, "\\\"cleared\\\":true", "board_clear:cleared");
     try expectContains(clear_resp, "\\\"head\\\":0", "board_clear:head");
-    try expectContains(clear_resp, "\\\"dropped\\\":4", "board_clear:dropped");
+    try expectContains(clear_resp, "\\\"dropped\\\":7", "board_clear:dropped");
 }
 
 test "mcp_stdio: agent_spawn calls board_post in-process to wake a peer worker" {

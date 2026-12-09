@@ -30,7 +30,8 @@ pub const SamplingParams = native_worker.SamplingParams;
 pub const TurnBudgetUpdate = native_worker.TurnBudgetUpdate;
 
 /// Validates a human-friendly worker name: `1..=32` lowercase ASCII bytes (`[a-z0-9][a-z0-9_-]*`)
-/// and never the reserved broadcast name `"all"`. Reuses `board.isValidSender` directly.
+/// and never a reserved broadcast name (`"all"`, `"only-actives"`, `"only-idlers"`).
+/// Reuses `board.isValidSender` directly.
 pub fn isValidWorkerName(name: []const u8) bool {
     return mcp_board.isValidSender(name);
 }
@@ -490,6 +491,13 @@ pub const WorkerPool = struct {
     /// - `.auto` / `.steer`: steer running workers, wake idle/errored workers.
     /// - `.follow_up`: queue follow-up on running workers, wake idle/errored workers.
     /// - `.none`: skip all delivery.
+    ///
+    /// Audience: `@all` (`mention_all`) reaches every live worker, `@only-actives`
+    /// only `.running` ones, and `@only-idlers` only idle/errored ones (state read
+    /// once under `tel.mu` during the scan as a fast-path pre-filter, then enforced
+    /// atomically under `mailbox_mu -> tel.mu` in `deliverBoardMessageWithSeqFiltered`).
+    /// An explicit `@name` in `targets` always delivers regardless of state; the sender
+    /// is always skipped.
     pub fn deliverBoardNotificationWithMode(
         self: *WorkerPool,
         sender: []const u8,
@@ -498,12 +506,18 @@ pub const WorkerPool = struct {
         text: []const u8,
         targets: []const []const u8,
         mention_all: bool,
+        mention_only_actives: bool,
+        mention_only_idlers: bool,
         mode: DeliveryMode,
     ) DeliverySummary {
         var summary: DeliverySummary = .{};
         if (mode == .none) return summary;
 
-        var matched: [MAX_WORKERS]*Worker = undefined;
+        const MatchedWorker = struct {
+            w: *Worker,
+            filter: native_worker.NativeWorker.StateFilter,
+        };
+        var matched: [MAX_WORKERS]MatchedWorker = undefined;
         var matched_len: usize = 0;
 
         {
@@ -513,27 +527,39 @@ pub const WorkerPool = struct {
             for (self.workers.items) |w| {
                 if (matched_len >= MAX_WORKERS) break;
                 w.tel.mu.lockUncancelable(self.io);
-                const exited = w.tel.state == .exited;
+                const st = w.tel.state;
                 w.tel.mu.unlock(self.io);
-                if (exited) continue;
+                if (st == .exited) continue;
                 // Never echo a board notification back to its author.
                 if (std.mem.eql(u8, w.name, sender) or std.mem.eql(u8, w.id, sender)) continue;
-                var hit = mention_all;
-                if (!hit) {
-                    for (targets) |t| {
-                        if (std.mem.eql(u8, t, w.name) or std.mem.eql(u8, t, w.id)) {
-                            hit = true;
-                            break;
-                        }
+
+                // Always inspect explicit `@name` targets even when a state-filtered
+                // group broadcast is also present so an explicitly named worker gets
+                // `.any` and still receives delivery if its state changes mid-flight.
+                var explicit_target = false;
+                for (targets) |t| {
+                    if (std.mem.eql(u8, t, w.name) or std.mem.eql(u8, t, w.id)) {
+                        explicit_target = true;
+                        break;
                     }
                 }
-                if (!hit) continue;
+
+                const filter: native_worker.NativeWorker.StateFilter = if (explicit_target or mention_all or (mention_only_actives and mention_only_idlers))
+                    .any
+                else if (mention_only_actives) blk: {
+                    if (st != .running) continue;
+                    break :blk .only_running;
+                } else if (mention_only_idlers) blk: {
+                    if (st == .running) continue;
+                    break :blk .only_idle;
+                } else continue;
+
                 w.retain();
-                matched[matched_len] = w;
+                matched[matched_len] = .{ .w = w, .filter = filter };
                 matched_len += 1;
             }
         }
-        defer for (matched[0..matched_len]) |w| w.release();
+        defer for (matched[0..matched_len]) |m| m.w.release();
 
         if (matched_len == 0) return summary;
 
@@ -543,14 +569,14 @@ pub const WorkerPool = struct {
         };
         defer self.allocator.free(msg);
 
-        for (matched[0..matched_len]) |w| {
-            const nw = w.native orelse continue;
-            if (nw.deliverBoardMessageWithSeq(seq, clear_gen, msg, mode)) |outcome| {
+        for (matched[0..matched_len]) |m| {
+            const nw = m.w.native orelse continue;
+            if (nw.deliverBoardMessageWithSeqFiltered(seq, clear_gen, msg, mode, m.filter)) |outcome| {
                 switch (outcome) {
                     .steered => summary.steered += 1,
                     .woken => summary.woken += 1,
                     .queued => summary.queued += 1,
-                    .exited => {},
+                    .exited, .skipped => {},
                 }
             } else |_| {
                 summary.failed += 1;
@@ -1073,6 +1099,8 @@ test "worker_pool: name validation delegates to board.isValidSender and parseDef
     try testing.expect(isValidWorkerName("alpha"));
     try testing.expect(isValidWorkerName("w1-test_9"));
     try testing.expect(!isValidWorkerName("all"));
+    try testing.expect(!isValidWorkerName("only-actives"));
+    try testing.expect(!isValidWorkerName("only-idlers"));
     try testing.expect(!isValidWorkerName(""));
     try testing.expect(!isValidWorkerName("Upper"));
     try testing.expect(!isValidWorkerName("-bad"));
@@ -1328,12 +1356,12 @@ test "worker_pool: deliverBoardNotificationWithMode handles wake, none, self-ski
     defer a.free(st_b);
 
     // DeliveryMode.none skips all workers.
-    const none_res = pool.deliverBoardNotificationWithMode("coordinator", 1, 0, "BOARD_PING", &.{"alpha"}, false, .none);
+    const none_res = pool.deliverBoardNotificationWithMode("coordinator", 1, 0, "BOARD_PING", &.{"alpha"}, false, false, false, .none);
     try testing.expectEqual(@as(usize, 0), none_res.woken);
     try testing.expectEqual(@as(usize, 0), none_res.steered);
 
     // Self-mention is skipped, while broadcast wakes peer only.
-    const bc_res = pool.deliverBoardNotificationWithMode("alpha", 2, 0, "BOARD_PING @all", &.{}, true, .auto);
+    const bc_res = pool.deliverBoardNotificationWithMode("alpha", 2, 0, "BOARD_PING @all", &.{}, true, false, false, .auto);
     try testing.expectEqual(@as(usize, 1), bc_res.woken);
 
     const st_b2 = try pool.status("beta", 3000, 10, null);
@@ -1424,7 +1452,7 @@ test "worker_pool: auto delivery steers running workers without duplicates and s
     const nw = w.native orelse return error.TestUnexpectedResult;
 
     // `.auto` on a running worker steers (non-interrupting) instead of waking it.
-    const auto1 = pool.deliverBoardNotificationWithMode("coordinator", 5, 0, "BOARD_PING", &.{"alpha"}, false, .auto);
+    const auto1 = pool.deliverBoardNotificationWithMode("coordinator", 5, 0, "BOARD_PING", &.{"alpha"}, false, false, false, .auto);
     try testing.expectEqual(@as(usize, 1), auto1.steered);
     try testing.expectEqual(@as(usize, 0), auto1.woken);
     try testing.expectEqual(@as(usize, 0), auto1.queued);
@@ -1440,7 +1468,7 @@ test "worker_pool: auto delivery steers running workers without duplicates and s
 
     // Retried delivery of the SAME board seq must never leave a duplicate notification behind:
     // it reports the existing outcome but the mailbox length stays at 1.
-    const auto1_dup = pool.deliverBoardNotificationWithMode("coordinator", 5, 0, "BOARD_PING", &.{"alpha"}, false, .auto);
+    const auto1_dup = pool.deliverBoardNotificationWithMode("coordinator", 5, 0, "BOARD_PING", &.{"alpha"}, false, false, false, .auto);
     try testing.expectEqual(@as(usize, 1), auto1_dup.steered);
     try testing.expectEqual(@as(usize, 0), auto1_dup.woken);
     try testing.expectEqual(@as(usize, 0), auto1_dup.queued);
@@ -1459,7 +1487,7 @@ test "worker_pool: auto delivery steers running workers without duplicates and s
     }
 
     // A newer board follow_up (#6 > last_seen_board_seq) IS preserved.
-    const fu6 = pool.deliverBoardNotificationWithMode("coordinator", 6, 0, "BOARD_PING", &.{"alpha"}, false, .follow_up);
+    const fu6 = pool.deliverBoardNotificationWithMode("coordinator", 6, 0, "BOARD_PING", &.{"alpha"}, false, false, false, .follow_up);
     try testing.expectEqual(@as(usize, 1), fu6.queued);
     try testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
     try testing.expectEqual(@as(usize, 0), nw.pruneStaleBoardMailbox());
@@ -1481,8 +1509,173 @@ test "worker_pool: auto delivery steers running workers without duplicates and s
     }
 
     // `.none` never delivers anything.
-    const none_res = pool.deliverBoardNotificationWithMode("coordinator", 7, 0, "BOARD_PING", &.{"alpha"}, false, .none);
+    const none_res = pool.deliverBoardNotificationWithMode("coordinator", 7, 0, "BOARD_PING", &.{"alpha"}, false, false, false, .none);
     try testing.expectEqual(@as(usize, 0), none_res.steered + none_res.woken + none_res.queued);
+}
+
+test "worker_pool: @only-actives/@only-idlers deliveries filter by worker state" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    var srv: MockSushiServer = .{
+        .lfd = -1,
+        .port = 0,
+        .pause_on_marker = "PAUSE_TURN_2",
+    };
+    try srv.start();
+    defer srv.shutdown();
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.port});
+    defer a.free(url);
+
+    var pool = WorkerPool.init(a, io, url, root_real, null);
+    defer pool.deinit();
+
+    const sp_busy = try pool.spawn(.{ .prompt = "hello", .model = "m", .name = "busy" }, null);
+    defer a.free(sp_busy);
+    const st_busy = try pool.status("busy", 3000, 10, null);
+    defer a.free(st_busy);
+    const sp_free = try pool.spawn(.{ .prompt = "hello", .model = "m", .name = "free" }, null);
+    defer a.free(sp_free);
+    const st_free = try pool.status("free", 3000, 10, null);
+    defer a.free(st_free);
+    const sp_gone = try pool.spawn(.{ .prompt = "hello", .model = "m", .name = "gone" }, null);
+    defer a.free(sp_gone);
+    const st_gone = try pool.status("gone", 3000, 10, null);
+    defer a.free(st_gone);
+    const ab_gone = try pool.abort("gone", true);
+    defer a.free(ab_gone);
+
+    // Hold `busy` in `.running` (paused mid-turn); `free` stays `.idle`; `gone` is `.exited`.
+    const fu = try pool.followUp("busy", "PAUSE_TURN_2");
+    defer a.free(fu);
+    for (0..200) |_| {
+        if (srv.paused.load(.acquire)) break;
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expect(srv.paused.load(.acquire));
+
+    const w_busy = pool.findWorker("busy") orelse return error.TestUnexpectedResult;
+    defer w_busy.release();
+    const nw_busy = w_busy.native orelse return error.TestUnexpectedResult;
+    const w_free = pool.findWorker("free") orelse return error.TestUnexpectedResult;
+    defer w_free.release();
+    const nw_free = w_free.native orelse return error.TestUnexpectedResult;
+
+    // `@only-actives` steers the running worker only; idle and exited workers are untouched.
+    const act = pool.deliverBoardNotificationWithMode("coordinator", 11, 0, "@only-actives BOARD_PING", &.{}, false, true, false, .auto);
+    try testing.expectEqual(@as(usize, 1), act.steered);
+    try testing.expectEqual(@as(usize, 0), act.woken);
+    try testing.expectEqual(@as(usize, 0), act.queued);
+    try testing.expectEqual(@as(usize, 0), act.failed);
+    try testing.expectEqual(@as(usize, 1), nw_busy.queuedSteers());
+    try testing.expectEqual(@as(usize, 0), nw_free.queuedSteers());
+    try testing.expectEqual(@as(usize, 0), nw_free.queuedFollowUps());
+    {
+        const st = try pool.status("free", 0, 10, null);
+        defer a.free(st);
+        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
+        defer p.deinit();
+        try testing.expectEqualStrings("idle", p.value.object.get("state").?.string);
+    }
+    {
+        const st = try pool.status("gone", 0, 10, null);
+        defer a.free(st);
+        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
+        defer p.deinit();
+        try testing.expectEqualStrings("exited", p.value.object.get("state").?.string);
+    }
+
+    // `@only-idlers` wakes the idle worker only; running and exited workers are untouched.
+    const idl = pool.deliverBoardNotificationWithMode("coordinator", 12, 0, "@only-idlers BOARD_PING", &.{}, false, false, true, .auto);
+    try testing.expectEqual(@as(usize, 0), idl.steered);
+    try testing.expectEqual(@as(usize, 1), idl.woken);
+    try testing.expectEqual(@as(usize, 0), idl.queued);
+    try testing.expectEqual(@as(usize, 0), idl.failed);
+    try testing.expectEqual(@as(usize, 1), nw_busy.queuedSteers());
+    const st_free2 = try pool.status("free", 3000, 10, null);
+    defer a.free(st_free2);
+    {
+        const st = try pool.status("gone", 0, 10, null);
+        defer a.free(st);
+        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
+        defer p.deinit();
+        try testing.expectEqualStrings("exited", p.value.object.get("state").?.string);
+    }
+
+    // Explicit `@name` overrides `@only-idlers`: `busy` is running yet steered by name,
+    // while `free` wakes via the group flag and `gone` remains exited.
+    const named = pool.deliverBoardNotificationWithMode("coordinator", 13, 0, "@only-idlers @busy BOARD_PING", &.{"busy"}, false, false, true, .auto);
+    try testing.expectEqual(@as(usize, 1), named.steered);
+    try testing.expectEqual(@as(usize, 1), named.woken);
+    try testing.expectEqual(@as(usize, 2), nw_busy.queuedSteers());
+    const st_free_named = try pool.status("free", 3000, 10, null);
+    defer a.free(st_free_named);
+
+    // Explicit `@name` overrides `@only-actives`: `free` is idle yet woken by name,
+    // while `busy` is steered via the group flag and `gone` remains exited.
+    const named_act = pool.deliverBoardNotificationWithMode("coordinator", 14, 0, "@only-actives @free BOARD_PING", &.{"free"}, false, true, false, .auto);
+    try testing.expectEqual(@as(usize, 1), named_act.steered);
+    try testing.expectEqual(@as(usize, 1), named_act.woken);
+    try testing.expectEqual(@as(usize, 0), named_act.queued);
+    try testing.expectEqual(@as(usize, 0), named_act.failed);
+    try testing.expectEqual(@as(usize, 3), nw_busy.queuedSteers());
+    const st_free_act = try pool.status("free", 3000, 10, null);
+    defer a.free(st_free_act);
+
+    // Both group flags together reach every live worker (union), still excluding `.exited`.
+    const both = pool.deliverBoardNotificationWithMode("coordinator", 15, 0, "@only-actives @only-idlers BOARD_PING", &.{}, false, true, true, .auto);
+    try testing.expectEqual(@as(usize, 1), both.steered);
+    try testing.expectEqual(@as(usize, 1), both.woken);
+    try testing.expectEqual(@as(usize, 4), nw_busy.queuedSteers());
+    const st_free3 = try pool.status("free", 3000, 10, null);
+    defer a.free(st_free3);
+
+    // The sender never receives its own group broadcast, even as the only active.
+    const self_res = pool.deliverBoardNotificationWithMode("busy", 16, 0, "@only-actives BOARD_PING", &.{}, false, true, false, .auto);
+    try testing.expectEqual(@as(usize, 0), self_res.steered + self_res.woken + self_res.queued + self_res.failed);
+    try testing.expectEqual(@as(usize, 4), nw_busy.queuedSteers());
+
+    // `.none` suppresses group broadcasts too.
+    const none_res = pool.deliverBoardNotificationWithMode("coordinator", 17, 0, "@only-actives BOARD_PING", &.{}, false, true, false, .none);
+    try testing.expectEqual(@as(usize, 0), none_res.steered + none_res.woken + none_res.queued + none_res.failed);
+
+    // Let `busy` settle to `.idle`: `@only-actives` now matches nobody, while
+    // `@only-actives @free` still wakes the explicitly named idle worker `free`.
+    srv.release_pause.store(true, .release);
+    const st_busy_idle = try pool.status("busy", 3000, 10, null);
+    defer a.free(st_busy_idle);
+    try testing.expect(std.mem.indexOf(u8, st_busy_idle, "\"state\":\"idle\"") != null);
+
+    const act_none = pool.deliverBoardNotificationWithMode("coordinator", 18, 0, "@only-actives BOARD_PING", &.{}, false, true, false, .auto);
+    try testing.expectEqual(@as(usize, 0), act_none.steered + act_none.woken + act_none.queued + act_none.failed);
+
+    const act_named_idle = pool.deliverBoardNotificationWithMode("coordinator", 19, 0, "@only-actives @free BOARD_PING", &.{"free"}, false, true, false, .auto);
+    try testing.expectEqual(@as(usize, 0), act_named_idle.steered);
+    try testing.expectEqual(@as(usize, 1), act_named_idle.woken);
+    try testing.expectEqual(@as(usize, 0), act_named_idle.queued);
+    try testing.expectEqual(@as(usize, 0), act_named_idle.failed);
+    const st_free_final = try pool.status("free", 3000, 10, null);
+    defer a.free(st_free_final);
+    {
+        const st = try pool.status("busy", 0, 10, null);
+        defer a.free(st);
+        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
+        defer p.deinit();
+        try testing.expectEqualStrings("idle", p.value.object.get("state").?.string);
+    }
+    {
+        const st = try pool.status("gone", 0, 10, null);
+        defer a.free(st);
+        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
+        defer p.deinit();
+        try testing.expectEqualStrings("exited", p.value.object.get("state").?.string);
+    }
 }
 
 test "worker_pool: burst_turns/turn_budget/max_turns telemetry and live non-interrupting updateTurnBudget" {

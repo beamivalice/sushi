@@ -18,6 +18,12 @@ pub const DEFAULT_WAIT_MS: u64 = 30_000;
 /// `all` is reserved for `@all` broadcasts, so no agent may claim it.
 const BROADCAST_NAME = "all";
 
+/// `only-actives`/`only-idlers` are reserved for state-filtered group broadcasts
+/// (`@only-actives` reaches running native workers only, `@only-idlers` idle
+/// ones), so no agent may claim them either.
+const ONLY_ACTIVES_NAME = "only-actives";
+const ONLY_IDLERS_NAME = "only-idlers";
+
 /// The shared coordinator/client presence name; a client blocked waiting on it is the `@coordinator` pill.
 pub const COORDINATOR_NAME = "coordinator";
 
@@ -48,9 +54,11 @@ pub fn isValidName(name: []const u8) bool {
     return true;
 }
 
-/// A valid sender is a valid name that is not the reserved `@all` broadcast target.
+/// A valid sender is a valid name that is not a reserved broadcast target
+/// (`all`, `only-actives`, or `only-idlers`).
 pub fn isValidSender(name: []const u8) bool {
-    return isValidName(name) and !std.mem.eql(u8, name, BROADCAST_NAME);
+    return isValidName(name) and !std.mem.eql(u8, name, BROADCAST_NAME) and
+        !std.mem.eql(u8, name, ONLY_ACTIVES_NAME) and !std.mem.eql(u8, name, ONLY_IDLERS_NAME);
 }
 
 /// A mention may only start at the beginning of the text or after a byte that cannot
@@ -92,6 +100,8 @@ fn scanMentions(text: []const u8, ctx: anytype) !void {
 
 pub const ParsedMentions = struct {
     mention_all: bool = false,
+    mention_only_actives: bool = false,
+    mention_only_idlers: bool = false,
     targets: [][]u8,
 
     pub fn deinit(self: *ParsedMentions, allocator: std.mem.Allocator) void {
@@ -105,10 +115,20 @@ const ExtractCtx = struct {
     sender: []const u8,
     list: *std.ArrayList([]u8),
     mention_all: bool = false,
+    mention_only_actives: bool = false,
+    mention_only_idlers: bool = false,
 
     fn visit(self: *ExtractCtx, ident: []const u8) !bool {
         if (std.mem.eql(u8, ident, BROADCAST_NAME)) {
             self.mention_all = true;
+            return true;
+        }
+        if (std.mem.eql(u8, ident, ONLY_ACTIVES_NAME)) {
+            self.mention_only_actives = true;
+            return true;
+        }
+        if (std.mem.eql(u8, ident, ONLY_IDLERS_NAME)) {
+            self.mention_only_idlers = true;
             return true;
         }
         if (std.mem.eql(u8, ident, self.sender)) return true;
@@ -131,7 +151,12 @@ pub fn extractMentions(allocator: std.mem.Allocator, text: []const u8, sender: [
     }
     var ctx: ExtractCtx = .{ .allocator = allocator, .sender = sender, .list = &list };
     try scanMentions(text, &ctx);
-    return .{ .mention_all = ctx.mention_all, .targets = try list.toOwnedSlice(allocator) };
+    return .{
+        .mention_all = ctx.mention_all,
+        .mention_only_actives = ctx.mention_only_actives,
+        .mention_only_idlers = ctx.mention_only_idlers,
+        .targets = try list.toOwnedSlice(allocator),
+    };
 }
 
 const MatchCtx = struct {
@@ -150,6 +175,8 @@ const MatchCtx = struct {
 };
 
 /// Zero-allocation check: does `text` mention `target` (or `@all`)? Self-mentions never count.
+/// `@only-actives`/`@only-idlers` match only a target literally naming the group: they
+/// address native workers by state (pool delivery), never a specific named waiter.
 pub fn textMentionsAgent(text: []const u8, sender: []const u8, target: []const u8) bool {
     if (std.mem.eql(u8, sender, target)) return false;
     var ctx: MatchCtx = .{ .sender = sender, .target = target };
@@ -175,6 +202,8 @@ pub const PostResult = struct {
     clear_gen: u64 = 0,
     ts_ms: i64,
     mention_all: bool,
+    mention_only_actives: bool,
+    mention_only_idlers: bool,
     targets: [][]u8,
 
     pub fn deinit(self: *PostResult, allocator: std.mem.Allocator) void {
@@ -297,6 +326,8 @@ pub const Board = struct {
             .clear_gen = posted.clear_gen,
             .ts_ms = posted.ts_ms,
             .mention_all = mentions.mention_all,
+            .mention_only_actives = mentions.mention_only_actives,
+            .mention_only_idlers = mentions.mention_only_idlers,
             .targets = mentions.targets,
         };
     }
@@ -376,7 +407,8 @@ pub const Board = struct {
         return out.toOwnedSlice(allocator);
     }
 
-    /// Long-polls at 0% CPU until a message after `since` mentions `mention_opt` (or `@all`),
+    /// Long-polls at 0% CPU until a message after `since` mentions `mention_opt` (or `@all`;
+    /// `@only-actives`/`@only-idlers` match only a wait naming that group),
     /// the deadline expires, `cancel_slot` fires, or the board shuts down.
     pub fn waitJson(
         self: *Board,
@@ -574,6 +606,11 @@ test "mcp_board: name validation accepts lowercase identifiers and rejects reser
 
     try testing.expect(isValidSender("worker-1"));
     try testing.expect(!isValidSender("all"));
+    // The state-filtered broadcast names are reserved exactly like `all`.
+    try testing.expect(isValidName("only-actives"));
+    try testing.expect(isValidName("only-idlers"));
+    try testing.expect(!isValidSender("only-actives"));
+    try testing.expect(!isValidSender("only-idlers"));
     try testing.expect(!isValidSender("Alice"));
 }
 
@@ -640,6 +677,76 @@ test "mcp_board: mention extraction honors boundaries, broadcasts, self-suppress
     try testing.expect(!textMentionsAgent("@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "alice", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
     try testing.expect(!textMentionsAgent("@import(\"std\")", "alice", "import"));
     try testing.expect(!textMentionsAgent("@alice hi", "alice", "alice"));
+}
+
+test "mcp_board: @only-actives and @only-idlers are state-filtered broadcast flags, never named targets" {
+    const a = testing.allocator;
+
+    var act = try extractMentions(a, "@only-actives heads up", "alice");
+    defer act.deinit(a);
+    try testing.expect(act.mention_only_actives);
+    try testing.expect(!act.mention_only_idlers);
+    try testing.expect(!act.mention_all);
+    try testing.expectEqual(@as(usize, 0), act.targets.len);
+
+    var idl = try extractMentions(a, "@only-idlers free workers?", "alice");
+    defer idl.deinit(a);
+    try testing.expect(!idl.mention_only_actives);
+    try testing.expect(idl.mention_only_idlers);
+    try testing.expectEqual(@as(usize, 0), idl.targets.len);
+
+    // Case-insensitive like every mention; both flags may coexist with named targets.
+    var both = try extractMentions(a, "@ONLY-ACTIVES and @Only-Idlers, plus @bob", "alice");
+    defer both.deinit(a);
+    try testing.expect(both.mention_only_actives);
+    try testing.expect(both.mention_only_idlers);
+    try testing.expectEqual(@as(usize, 1), both.targets.len);
+    try testing.expectEqualStrings("bob", both.targets[0]);
+
+    // A longer identifier is a plain (if unclaimable) target, not the group broadcast.
+    var longer = try extractMentions(a, "@only-activesx hi", "alice");
+    defer longer.deinit(a);
+    try testing.expect(!longer.mention_only_actives);
+    try testing.expectEqual(@as(usize, 1), longer.targets.len);
+    try testing.expectEqualStrings("only-activesx", longer.targets[0]);
+
+    // Email-style tokens never parse as mentions, group broadcasts included.
+    var email = try extractMentions(a, "mail user@only-actives.com", "alice");
+    defer email.deinit(a);
+    try testing.expect(!email.mention_only_actives);
+    try testing.expect(!email.mention_only_idlers);
+    try testing.expectEqual(@as(usize, 0), email.targets.len);
+
+    // Group broadcasts must not wake a wait for a specific named agent...
+    try testing.expect(!textMentionsAgent("@only-actives hi", "alice", "bob"));
+    try testing.expect(!textMentionsAgent("@only-idlers hi", "alice", "bob"));
+    // ...only a wait explicitly naming the group (self-mentions still never count).
+    try testing.expect(textMentionsAgent("@only-actives hi", "alice", "only-actives"));
+    try testing.expect(textMentionsAgent("@only-idlers hi", "alice", "only-idlers"));
+    try testing.expect(!textMentionsAgent("@only-actives hi", "only-actives", "only-actives"));
+
+    // `post` surfaces the flags and reserves the sender names.
+    var board = Board.init(a, testing.io);
+    defer board.deinit();
+    var r = try board.post("alice", "@only-idlers ping");
+    defer r.deinit(a);
+    try testing.expect(r.mention_only_idlers);
+    try testing.expect(!r.mention_only_actives);
+    try testing.expect(!r.mention_all);
+    try testing.expectEqual(@as(usize, 0), r.targets.len);
+
+    // A named wait does not wake on a group broadcast; a group-named wait does, at once.
+    const named = try board.waitJson(a, 0, "bob", 10, 20, null);
+    defer a.free(named);
+    var p_named = try parseJson(a, named);
+    defer p_named.deinit();
+    try testing.expect(p_named.value.object.get("timed_out").?.bool);
+    const grouped = try board.waitJson(a, 0, "only-idlers", 10, 5_000, null);
+    defer a.free(grouped);
+    var p_grouped = try parseJson(a, grouped);
+    defer p_grouped.deinit();
+    try testing.expect(!p_grouped.value.object.get("timed_out").?.bool);
+    try testing.expectEqual(@as(usize, 1), p_grouped.value.object.get("messages").?.array.items.len);
 }
 
 test "mcp_board: monotonic seq, readJson pagination, and FIFO eviction past MAX_MESSAGES" {
@@ -712,6 +819,8 @@ test "mcp_board: post rejects invalid senders, empty text, and oversized text" {
     defer board.deinit();
 
     try testing.expectError(error.InvalidAgentName, board.post("all", "hi"));
+    try testing.expectError(error.InvalidAgentName, board.post("only-actives", "hi"));
+    try testing.expectError(error.InvalidAgentName, board.post("only-idlers", "hi"));
     try testing.expectError(error.InvalidAgentName, board.post("Alice", "hi"));
     try testing.expectError(error.EmptyMessage, board.post("alice", ""));
 

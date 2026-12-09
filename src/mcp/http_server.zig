@@ -1792,6 +1792,37 @@ test "mcp_http_server: POST /board/post delivery/notify control, native silent b
         try std.testing.expect(std.mem.indexOf(u8, resp_sa, "\\\"turns\\\":1") != null);
     }
 
+    // 3b. HTTP `@only-actives` with nobody running delivers nowhere; `@only-idlers` wakes idle peers only.
+    {
+        const act_body = "{\"agent\":\"coordinator\",\"text\":\"@only-actives http actives check\"}";
+        const req_act = try std.fmt.allocPrint(a, "POST /board/post HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer secret\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, act_body.len, act_body });
+        defer a.free(req_act);
+        const resp_act = try sendRawHttp(a, p, req_act);
+        defer a.free(resp_act);
+        try std.testing.expect(std.mem.startsWith(u8, resp_act, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp_act, "\"steered\":0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp_act, "\"woken\":0") != null);
+
+        const idl_body = "{\"agent\":\"coordinator\",\"text\":\"@only-idlers http idlers check\"}";
+        const req_idl = try std.fmt.allocPrint(a, "POST /board/post HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer secret\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, idl_body.len, idl_body });
+        defer a.free(req_idl);
+        const resp_idl = try sendRawHttp(a, p, req_idl);
+        defer a.free(resp_idl);
+        try std.testing.expect(std.mem.startsWith(u8, resp_idl, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp_idl, "\"woken\":2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp_idl, "\"steered\":0") != null);
+
+        for ([_][]const u8{ "alice", "bob" }) |wid| {
+            const st_body = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"agent_status\",\"arguments\":{{\"worker_id\":\"{s}\",\"wait_ms\":3000}}}}}}", .{wid});
+            defer a.free(st_body);
+            const req_st = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer secret\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, st_body.len, st_body });
+            defer a.free(req_st);
+            const resp_st = try sendRawHttp(a, p, req_st);
+            defer a.free(resp_st);
+            try std.testing.expect(std.mem.indexOf(u8, resp_st, "http idlers check") != null);
+        }
+    }
+
     // 4. POST /board/clear enforces auth, rejects GET with 405, clears messages, and resets head to 0.
     {
         const req_401 = try std.fmt.allocPrint(a, "POST /board/clear HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 0\r\n\r\n", .{p});
@@ -1813,7 +1844,7 @@ test "mcp_http_server: POST /board/post delivery/notify control, native silent b
         try std.testing.expect(std.mem.startsWith(u8, r_clr, "HTTP/1.1 200 "));
         try std.testing.expect(std.mem.indexOf(u8, r_clr, "\"cleared\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, r_clr, "\"head\":0") != null);
-        try std.testing.expect(std.mem.indexOf(u8, r_clr, "\"dropped\":2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_clr, "\"dropped\":4") != null);
 
         const req_msgs = try std.fmt.allocPrint(a, "GET /board/messages?since=0 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer secret\r\n\r\n", .{p});
         defer a.free(req_msgs);
