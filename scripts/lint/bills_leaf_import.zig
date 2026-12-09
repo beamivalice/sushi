@@ -57,10 +57,8 @@ const bills_mlx_paths = [_][]const u8{
     "src/billing/legacy_mlx.zig",
     "src/bills_mlx.zig",
 };
-/// Temporary Wave B root compatibility bridges. Leaves under `src/billing/` must not bypass the
-/// DAG or MLX isolation by importing these (except the two intentional same-rank state bridges:
-/// `billing/machine.zig` -> `bills_machine.zig` and `billing/policy.zig` -> `bills_policy.zig`),
-/// and `src/billing/root.zig` must not re-export symbols through them.
+/// Removed root billing bridge paths. Leaves under `src/billing/` must never import any of these,
+/// and `src/billing/root.zig` must never re-export symbols through them.
 const legacy_bridge_paths = [_][]const u8{
     "src/ledger.zig",
     "src/bills_machine.zig",
@@ -114,7 +112,9 @@ const shared_subdirs = [_][]const u8{
     "fixtures",
     "kernels",
     "model_load",
+    "prefix",
     "scheduler",
+    "spec",
     "sushibar",
     "template",
     "tensor",
@@ -170,11 +170,6 @@ fn unwrapGroup(tree: *const Ast, start: Node.Index) Node.Index {
         n = tree.nodeData(n).node_and_token[0];
     }
     return n;
-}
-
-fn isAllowedWaveBStateBridge(src_file: []const u8, resolved: []const u8) bool {
-    return (std.mem.eql(u8, src_file, "src/billing/machine.zig") and std.mem.eql(u8, resolved, "src/bills_machine.zig")) or
-        (std.mem.eql(u8, src_file, "src/billing/policy.zig") and std.mem.eql(u8, resolved, "src/bills_policy.zig"));
 }
 
 fn isShimTargetModule(resolved: []const u8) bool {
@@ -307,7 +302,7 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
                 try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): bills rank 0 ({s}) must stay a pure std-only leaf", .{ target, report.file });
                 continue;
             }
-            if (inList(&legacy_bridge_paths, resolved) and !isAllowedWaveBStateBridge(report.file, resolved)) {
+            if (inList(&legacy_bridge_paths, resolved)) {
                 try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): src/billing/ leaves cannot bypass the DAG via legacy bridge {s}", .{ target, resolved });
                 continue;
             }

@@ -1085,7 +1085,7 @@ pub fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) v
     const m = xfm.arch_state.dsv41.model orelse return;
     if (m.serves_rows) {
         const hc = if (entry.prefix_cache) |*p| p else return;
-        const freed = if (@import("../bills_policy.zig").pricing_ablation)
+        const freed = if (@import("../billing/policy.zig").isPricingAblation())
             dsv41_prefix.releaseSeatsForVariant(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits)
         else
             dsv41_prefix.releaseSeatsFor(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, null);
@@ -1352,7 +1352,7 @@ pub fn afterSpecBlock(slot: *Slot, gen: *Generator, block: []const u32) void {
 }
 
 pub fn endRequest(config: *const ModelConfig) void {
-    if (!@import("../bills_ledger.zig").ledgerArch(config)) dsv41_borrow.endRequestMlx(config);
+    if (!@import("../billing/ledger_plan.zig").ledgerArch(config)) dsv41_borrow.endRequestMlx(config);
 }
 
 pub fn flushResident(entry: *model_registry.LoadedModel, why: []const u8) void {
@@ -1702,7 +1702,7 @@ test "dsv41 groupForward error unwind resets verifying slots committed before a 
 
 test "dsv41 cleanupSlot parks exclusive request state before billing static ledger .parked" {
     const testing = std.testing;
-    const ledger = @import("../ledger.zig");
+    const ledger = @import("../billing/ledger.zig");
     const store = @import("dsv41_store.zig");
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -1893,8 +1893,8 @@ test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any 
 test "dsv41 single-row active donor: cedeFromDonor never wipes live state or double-counts .parked while ceding idle headroom" {
     const testing = std.testing;
     const store = @import("dsv41_store.zig");
-    const ledger_mod = @import("../ledger.zig");
-    const static_bill = @import("../static_bill.zig");
+    const ledger_mod = @import("../billing/ledger.zig");
+    const static_bill = @import("../billing/static_bill.zig");
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
 

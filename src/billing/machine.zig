@@ -1,9 +1,6 @@
 //! Machine limits, declared wired ceiling, GPU floor, command-buffer cadence, raw/fit memory readings,
 //! promised active bytes, available bytes, and settle waits (MLX-free, host tier).
 const std = @import("std");
-// Temporary Wave B compat state bridge so Track 2A (memory_bill.zig, settings_api.zig) shares the exact same override vars.
-// Delete this import and inline the 5 storage vars once Track 2A merges and src/bills_machine.zig is removed.
-const legacy_state = @import("../bills_machine.zig");
 const device = @import("sushi_device");
 const model_mod = @import("../model.zig");
 const log = @import("../log.zig");
@@ -78,7 +75,8 @@ pub fn parseWiredMarginGib(raw: []const u8) error{InvalidWiredMargin}!u64 {
 /// startup before MLX holds a model (`measureGpuFloor`), and lowered at a load with no model
 /// resident (`refreshIdleGpuFloor`). A command buffer fails once MLX's peak
 /// passes the wired limit less this floor; above it the counter is elastic.
-pub const gpu_floor_bytes: *std.atomic.Value(u64) = &legacy_state.gpu_floor_bytes;
+var gpu_floor_bytes_storage = std.atomic.Value(u64).init(0);
+pub const gpu_floor_bytes: *std.atomic.Value(u64) = &gpu_floor_bytes_storage;
 
 /// What the bill may still be wrong by once the floor is planned, including sushi's own non-MLX
 /// Metal objects that arrive after the startup reading.
@@ -157,7 +155,8 @@ pub fn gpuCeilingWithWiredFloor(
 }
 
 /// Test seam: `iogpu.wired_limit_mb` in MB; `null` reads the machine.
-pub const wired_limit_mb_override: *?u64 = &legacy_state.wired_limit_mb_override;
+var wired_limit_mb_override_storage: ?u64 = null;
+pub const wired_limit_mb_override: *?u64 = &wired_limit_mb_override_storage;
 
 var wired_limit_bytes_cached: u64 = 0;
 
@@ -346,7 +345,8 @@ pub fn billMarginFor(profile: device.Profile, total_ram: u64) BillMargin {
 }
 
 /// Test seam: override `billMarginNow()` / `billMarginBytes()`; `null` uses the host GPU profile and RAM.
-pub const bill_margin_override: *?u64 = &legacy_state.bill_margin_override;
+var bill_margin_override_storage: ?u64 = null;
+pub const bill_margin_override: *?u64 = &bill_margin_override_storage;
 
 /// Current host's S6 static-bill margin and its provenance (MLX-free, host-tier safe).
 pub fn billMarginNow() BillMargin {
@@ -453,7 +453,8 @@ pub fn defaultBudgetLimits() BudgetLimits {
     return defaultBudgetLimitsFor(false);
 }
 
-pub const wired_floor_logged: *std.atomic.Value(bool) = &legacy_state.wired_floor_logged;
+var wired_floor_logged_storage = std.atomic.Value(bool).init(false);
+pub const wired_floor_logged: *std.atomic.Value(bool) = &wired_floor_logged_storage;
 
 /// The next reading logs its `[mem] ceiling` line again, after an input of the ceiling (the margin) moved.
 pub fn relogCeiling() void {
@@ -483,7 +484,8 @@ pub fn mlxCacheLimitBytes(total_ram: u64) u64 {
 
 /// Metal's recommended working set, the ceiling's term that does not move with free RAM.
 /// Tests only: stand in for the machine's working-set limit (CI runners have 7 GB).
-pub const static_ceiling_override: *?u64 = &legacy_state.static_ceiling_override;
+var static_ceiling_override_storage: ?u64 = null;
+pub const static_ceiling_override: *?u64 = &static_ceiling_override_storage;
 
 fn staticGpuMemoryCeiling() u64 {
     return static_ceiling_override.* orelse gpu_mem.getGpuWorkingSetLimit();
