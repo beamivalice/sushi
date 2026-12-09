@@ -9337,4 +9337,56 @@ test "stock F1: Split-K NAX dense matmul and quantized gather NAX partial row/co
             try testing.expect(max_err <= 0.25);
         }
     }
+
+    // 3. MXFP4 `fp_qmm_t_nax_fc` (non-split-K NAX via `m > 64` or wide `N`) with unaligned M/N tail warps.
+    {
+        const m: usize = 81; // BM=64, SM=32 -> tile 1 has 17 rows (warp 0..1 partial=17, warp 2..3 inactive=-15)
+        const n: usize = 109;
+        const k: usize = 128;
+        const x_f32 = try alloc.alloc(f32, m * k);
+        defer alloc.free(x_f32);
+        loopFillDeterministic(x_f32, 0xF301, 0.5);
+        const x_u16 = try alloc.alloc(u16, m * k);
+        defer alloc.free(x_u16);
+        for (x_f32, x_u16) |v, *dst| dst.* = @truncate(@as(u32, @bitCast(v)) >> 16);
+        const qw_words = try alloc.alloc(u32, n * (k / 8));
+        defer alloc.free(qw_words);
+        const qs_bytes = try alloc.alloc(u8, n * (k / 32));
+        defer alloc.free(qs_bytes);
+        for (qw_words, 0..) |*word, i| word.* = @truncate((i *% 2654435761) ^ 0x5A3C_A519);
+        for (qs_bytes, 0..) |*sc, i| sc.* = @intCast(124 + (i % 3));
+
+        const x_t = try core.fromHost(std.mem.sliceAsBytes(x_u16), .bfloat16, &.{ @intCast(m), @intCast(k) });
+        defer core.release(x_t);
+        const qw_t = try core.fromHost(std.mem.sliceAsBytes(qw_words), .uint32, &.{ @intCast(n), @intCast(k / 8) });
+        defer core.release(qw_t);
+        const qs_t = try core.fromHost(qs_bytes, .uint8, &.{ @intCast(n), @intCast(k / 32) });
+        defer core.release(qs_t);
+
+        const deq = try stock.dequantize(qw_t, qs_t, null, 32, 4, .mxfp4, null, .bfloat16);
+        defer core.release(deq);
+        const deq_copy = try alloc.dupe(u16, @as([]const u16, @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(deq)))));
+        defer alloc.free(deq_copy);
+
+        const got_t = try quantized.quantizedMatmul(x_t, qw_t, qs_t, null, .mxfp4, 32, 4);
+        defer core.release(got_t);
+        const got_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(got_t)));
+
+        var max_err: f64 = 0;
+        for (0..m) |row| {
+            for (0..n) |col| {
+                var acc: f64 = 0;
+                for (0..k) |kk| {
+                    const av: f64 = @as(f32, @bitCast(@as(u32, x_u16[row * k + kk]) << 16));
+                    const wv: f64 = @as(f32, @bitCast(@as(u32, deq_copy[col * k + kk]) << 16));
+                    acc += av * wv;
+                }
+                const gv: f64 = @as(f32, @bitCast(@as(u32, got_u16[row * n + col]) << 16));
+                const err = @abs(gv - acc);
+                if (err > max_err) max_err = err;
+            }
+        }
+        errdefer std.debug.print("F1 mxfp4 qmm_t_nax_fc (M=81 N=109 K=128): max_err={e:.4}\n", .{max_err});
+        try testing.expect(max_err <= 0.25);
+    }
 }
