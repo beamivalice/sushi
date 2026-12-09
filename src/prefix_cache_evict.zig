@@ -1080,7 +1080,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     const key = evicted.cache_key;
                     self.current_kv_bytes -|= evicted.kv_bytes;
                     if (entryNeedsLazySpill(self.lazyDiskPersist(), &evicted)) {
-                        self.deferred_evicts.append(self.allocator, evicted) catch {
+                        self.deferred_evicts.pushBack(self.allocator, evicted) catch {
                             freeEntryOwnedState(self.allocator, &evicted);
                         };
                     } else {
@@ -1106,14 +1106,14 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         /// Spill and free any lazy-dirty entries parked by `evictOldestForTokensDeferringSpill`.
         /// Must run outside `queue_mu` and inside the model's `arch_handle.turnFor`.
         pub fn flushDeferredEvicts(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) void {
-            if (self.deferred_evicts.items.len == 0) return;
+            if (self.deferred_evicts.len == 0) return;
             const s = self.arrays_on orelse caller_stream;
             const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
             defer if (owned_wide) |w| w.end();
             // LIFO: free all evicted entry handles before trimming buffers back to Metal.
             defer if (mlx.engine.isStream(s)) mlx.engine.trim();
-            while (self.deferred_evicts.items.len > 0) {
-                var evicted = self.deferred_evicts.orderedRemove(0);
+            while (self.deferred_evicts.popFront()) |ev| {
+                var evicted = ev;
                 if (entryNeedsLazySpill(self.lazyDiskPersist(), &evicted)) {
                     if (self.disk) |*d| {
                         if (self.qsa_history_required) d.qsa_history_required = true;

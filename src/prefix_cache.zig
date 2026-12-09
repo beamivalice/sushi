@@ -271,7 +271,7 @@ pub const HotPrefixCache = struct {
     lazy_flush_writes: u64 = 0,
     /// Dirty lazy entries evicted while `sch.queue_mu` was held (`evictOldestForTokensDeferringSpill`),
     /// awaiting spill + free outside the lock inside `arch_handle.turnFor` (`flushDeferredEvicts`).
-    deferred_evicts: std.ArrayList(Entry) = .empty,
+    deferred_evicts: std.Deque(Entry) = .empty,
     /// Byte floor for `restoreWouldPinEntry`; a field so a test can reproduce the live shape.
     restore_pin_min_bytes: u64 = RESTORE_PIN_MIN_BYTES,
 
@@ -301,8 +301,9 @@ pub const HotPrefixCache = struct {
             freeEntryOwnedState(self.allocator, e);
         }
         self.entries.deinit(self.allocator);
-        for (self.deferred_evicts.items) |*e| {
-            freeEntryOwnedState(self.allocator, e);
+        while (self.deferred_evicts.popFront()) |ev| {
+            var e = ev;
+            freeEntryOwnedState(self.allocator, &e);
         }
         self.deferred_evicts.deinit(self.allocator);
         if (self.pending_disk) |*p| p.deinit(self.allocator);
@@ -361,7 +362,7 @@ pub const HotPrefixCache = struct {
     /// True if any non-checked-out RAM entry holds unpersisted changes awaiting lazy spill or idle/shutdown flush.
     pub fn hasDirtyEntries(self: *const HotPrefixCache) bool {
         if (self.disk == null) return false;
-        if (self.disk_dirty or self.pending_disk != null or self.deferred_evicts.items.len > 0) return true;
+        if (self.disk_dirty or self.pending_disk != null or self.deferred_evicts.len > 0) return true;
         for (self.entries.items) |*e| {
             if (e.disk_dirty and e.checkout == null) return true;
         }
@@ -406,10 +407,10 @@ pub const HotPrefixCache = struct {
             p.deinit(self.allocator);
             self.pending_disk = null;
         }
-        for (self.deferred_evicts.items) |*e| {
-            freeEntryOwnedState(self.allocator, e);
+        while (self.deferred_evicts.popFront()) |ev| {
+            var e = ev;
+            freeEntryOwnedState(self.allocator, &e);
         }
-        self.deferred_evicts.clearRetainingCapacity();
         if (self.entries.items.len == 0) return;
         log.info("  [hot-cache] invalidating all {d} entries: {s}\n", .{ self.entries.items.len, reason });
         for (self.entries.items) |*e| {
@@ -466,10 +467,10 @@ pub const HotPrefixCache = struct {
         self.disk_only_written_seq = 0;
         if (self.pending_disk) |*p| p.deinit(self.allocator);
         self.pending_disk = null;
-        for (self.deferred_evicts.items) |*e| {
-            freeEntryOwnedState(self.allocator, e);
+        while (self.deferred_evicts.popFront()) |ev| {
+            var e = ev;
+            freeEntryOwnedState(self.allocator, &e);
         }
-        self.deferred_evicts.clearRetainingCapacity();
         for (self.entries.items) |*e| {
             e.disk_dirty = false;
             e.disk_restored = null;

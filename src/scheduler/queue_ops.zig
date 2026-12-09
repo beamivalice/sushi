@@ -644,7 +644,7 @@ pub fn QueueOpsFor(comptime Deps: type) type {
             var has_deferred = false;
             for (snap.models[0..snap.len], snap.bytes[0..snap.len]) |m, before_bytes| {
                 const hc = if (m.prefix_cache) |*h| h else continue;
-                const deferred = hc.deferred_evicts.items.len > 0;
+                const deferred = hc.deferred_evicts.len > 0;
                 if (!deferred and hc.current_kv_bytes == before_bytes) continue;
                 if (deferred) has_deferred = true;
                 snap.models[kept] = m;
