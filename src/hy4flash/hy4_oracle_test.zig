@@ -2325,9 +2325,11 @@ test "hy4 bill: with no bound named, the max is 4096, and a given min wider than
     try testing.expectEqual(@as(u32, 2048), @import("../model_load/settings.zig").ssdHoldStride(&config, 256));
     sr.launch = .{ .prefill_chunk_max = 8192 };
     try testing.expectEqual(bills_ledger.ChunkBounds{ .min = 512, .max = 8192, .max_given = true }, try boundsOf(bills_ledger.prefillChunkBounds(&buf, &config)));
+    sr.launch = .{ .prefill_chunk_max = 16384 };
+    try testing.expectEqual(bills_ledger.ChunkBounds{ .min = 512, .max = 16384, .max_given = true }, try boundsOf(bills_ledger.prefillChunkBounds(&buf, &config)));
 }
 
-test "hy4 bill: a load's chunk bounds default to 512 and 4096; a flag outranks the file; a bound other than 512, 1024, 2048, 4096 or 8192 rows, from any source, or a min above the max is refused by name" {
+test "hy4 bill: a load's chunk bounds default to 512 and 4096; a flag outranks the file; a bound other than 512, 1024, 2048, 4096, 8192 or 16384 rows, from any source, or a min above the max is refused by name" {
     const bills_ledger = @import("../bills_ledger.zig");
     const sr = @import("../settings_resolve.zig");
     const saved = ChunkFlags.save();
@@ -2348,15 +2350,15 @@ test "hy4 bill: a load's chunk bounds default to 512 and 4096; a flag outranks t
     config.overrides.prefill_chunk_min = null;
     config.overrides.prefill_chunk_max = null;
     sr.launch = .{ .prefill_chunk_max = 3000 };
-    try testing.expectEqualStrings("--prefill-chunk-max 3000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqualStrings("--prefill-chunk-max 3000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096, 8192 or 16384 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     sr.launch = .{ .prefill_chunk_min = 256 };
-    try testing.expectEqualStrings("--prefill-chunk-min 256 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqualStrings("--prefill-chunk-min 256 is not a prefill chunk this model runs: 512, 1024, 2048, 4096, 8192 or 16384 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     sr.launch = .{};
     config.overrides.prefill_chunk_max = 9000;
-    try testing.expectEqualStrings("model-settings.json prefill_chunk_max 9000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqualStrings("model-settings.json prefill_chunk_max 9000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096, 8192 or 16384 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     config.overrides.prefill_chunk_max = 4096;
     config.overrides.prefill_chunk_min = 1000;
-    try testing.expectEqualStrings("model-settings.json prefill_chunk_min 1000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqualStrings("model-settings.json prefill_chunk_min 1000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096, 8192 or 16384 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     config.overrides.prefill_chunk_min = null;
     config.overrides.prefill_chunk_max = 1024;
     sr.launch.prefill_chunk_min = 2048;

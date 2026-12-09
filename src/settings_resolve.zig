@@ -75,7 +75,7 @@ pub fn defaultChunkMaxForMem(config: *const model_mod.ModelConfig, total_mem_byt
             return snapStaticChunkRung(target);
         }
     }
-    return snapStaticChunkRung(config.prefillStartWidth());
+    return snapStaticChunkRung(@min(config.prefillStartWidth(), chunk_rung_top));
 }
 
 /// `defaultChunkMaxForMem` for this host's physical RAM.
@@ -112,7 +112,7 @@ const file_min_name = "model-settings.json prefill_chunk_min";
 
 /// The widest chunk this model's prefill width reaches at a short prompt: a named min above it is refused.
 pub fn chunkCeiling(config: *const model_mod.ModelConfig) u32 {
-    return @intCast(prefill_plan.boundedPrefillChunk(chunk_rung_top, config.prefillScoreHeadDim(), config.num_attention_heads, 1, config.has_sliding_window, config.isMoe(), config.longCtxGated()));
+    return @intCast(prefill_plan.boundedPrefillChunk(max_chunk_rung, config.prefillScoreHeadDim(), config.num_attention_heads, 1, config.has_sliding_window, config.isMoe(), config.longCtxGated()));
 }
 
 pub const BoundsPick = union(enum) {
@@ -140,9 +140,11 @@ pub fn chunkBounds(config: *const model_mod.ModelConfig) BoundsPick {
     return .{ .bounds = .{ .min = lo, .max = hi, .max_given = max != null or raised, .min_given = min != null, .raised_by_min = raised, .min_from_file = if (min) |g| std.mem.eql(u8, g.name, file_min_name) else false } };
 }
 
-/// The widest chunk a no-flag load ran with: the model's max where a bound named it, else the widest rung (8192, the
+/// The widest chunk a no-flag load ran with: the model's max where a bound named it, else 8192 (the
 /// old global default). A bound-free load keeps every figure it had, and the checkpoint stride it must cover.
-pub const chunk_rung_top: u32 = static_chunk_rungs[0];
+pub const chunk_rung_top: u32 = 8192;
+/// The widest prefill chunk rung any explicit `--prefill-chunk-max` / `prefill_chunk_max` bound may name.
+pub const max_chunk_rung: u32 = static_chunk_rungs[0];
 
 /// The rows one batched tick of this model carries: the arch's own bound, else the shared batch width. An exclusive
 /// model has one.
@@ -544,14 +546,18 @@ test "snapStaticChunkRung snaps every width down to a valid static_chunk_rungs e
         .{ .width = 3000, .want = 2048 },
         .{ .width = 6000, .want = 4096 },
         .{ .width = 8192, .want = 8192 },
-        .{ .width = 16384, .want = 8192 },
-        .{ .width = std.math.maxInt(u32), .want = 8192 },
+        .{ .width = 16383, .want = 8192 },
+        .{ .width = 16384, .want = 16384 },
+        .{ .width = std.math.maxInt(u32), .want = 16384 },
     };
     for (cases) |c| {
         const got = snapStaticChunkRung(c.width);
         try testing.expectEqual(c.want, got);
         try testing.expect(isStaticChunkRung(got));
     }
+    // Generic models with no arch start width keep the safe 8192 default unless explicitly opted into 16384.
+    const generic = model_mod.ModelConfig{};
+    try testing.expectEqual(@as(u32, 8192), defaultChunkMaxForMem(&generic, 512 * (@as(u64, 1) << 30)));
 }
 
 test "settings precedence: prefix_cache_disk and prefix_cache_mem obey flag > model_key > server_key > default" {

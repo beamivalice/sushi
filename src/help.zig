@@ -240,7 +240,7 @@ const shared =
     \\                          body field.
     \\  --prefill-chunk-max <n>
     \\                      The widest prefill chunk any forward of this model runs:
-    \\                        512, 1024, 2048, 4096 or 8192 rows (default: the
+    \\                        512, 1024, 2048, 4096, 8192 or 16384 rows (default: the
     \\                        width the model's own prefill starts at; Hy4-Flash
     \\                        and Step-5 fix 4096 at load). Any other value is
     \\                        refused. It outranks the model's prefill_chunk_max
@@ -511,8 +511,8 @@ pub const memory_bill_usage =
     \\  --vision / --no-vision    Enable or disable the vision tower
     \\  --vision-bf16             Keep vision tower weights in BF16
     \\  --mtp / --no-mtp          Enable or disable the speculative MTP/drafter head
-    \\  --prefill-chunk-max <n>   Upper prefill chunk rung (512|1024|2048|4096|8192)
-    \\  --prefill-chunk-min <n>   Lower prefill chunk rung (512|1024|2048|4096|8192)
+    \\  --prefill-chunk-max <n>   Upper prefill chunk rung (512|1024|2048|4096|8192|16384)
+    \\  --prefill-chunk-min <n>   Lower prefill chunk rung (512|1024|2048|4096|8192|16384)
     \\  --max-concurrent <n>      Concurrent request slots to budget (1..64, default 1)
     \\  --prefix-cache-disk <sz>  SSD prefix cache cap (<n>{KB,MB,GB} or 0/off)
     \\  --prefix-cache-mem <sz>   RAM prefix cache budget (<n>{KB,MB,GB} or 0/off)

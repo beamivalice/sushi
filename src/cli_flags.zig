@@ -873,8 +873,8 @@ test "both boot modes build their server defaults from the same launch flags" {
 }
 
 test "launch flags: --prefill-chunk is gone and refuses by name, naming both replacements and their values" {
-    try std.testing.expectEqualStrings("--prefill-chunk is removed: use --prefill-chunk-max <n> and --prefill-chunk-min <n> (512, 1024, 2048, 4096 or 8192 rows)", removedFlagRefusal("--prefill-chunk").?);
-    try std.testing.expectEqualStrings("--prefill-chunk is removed: use --prefill-chunk-max <n> and --prefill-chunk-min <n> (512, 1024, 2048, 4096 or 8192 rows)", removedFlagRefusal("--prefill-chunk=4096").?);
+    try std.testing.expectEqualStrings("--prefill-chunk is removed: use --prefill-chunk-max <n> and --prefill-chunk-min <n> (512, 1024, 2048, 4096, 8192 or 16384 rows)", removedFlagRefusal("--prefill-chunk").?);
+    try std.testing.expectEqualStrings("--prefill-chunk is removed: use --prefill-chunk-max <n> and --prefill-chunk-min <n> (512, 1024, 2048, 4096, 8192 or 16384 rows)", removedFlagRefusal("--prefill-chunk=4096").?);
     try std.testing.expect(removedFlagRefusal("--prefill-chunk-max") == null);
     try std.testing.expect(removedFlagRefusal("--prefill-chunk-min") == null);
 }

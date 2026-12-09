@@ -493,8 +493,13 @@ pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
     const conc: u64 = @max(1, config.max_concurrent);
     const chunk: u64 = if (config.static_prefill_chunk != 0)
         config.static_prefill_chunk
-    else
-        arch_config.staticChunkMax(config);
+    else switch (settings_resolve.chunkBounds(config)) {
+        .bounds => |b| if (b.max_given and !b.raised_by_min)
+            @min(b.max, arch_config.staticChunkMax(config))
+        else
+            @min(arch_config.staticChunkMax(config), settings_resolve.chunk_rung_top),
+        .refused => @min(arch_config.staticChunkMax(config), settings_resolve.chunk_rung_top),
+    };
     const reqs: u64 = if (bills_ledger.ledgerTermsAt(config, bills_policy.defaultKvBits(config), chunk)) |terms|
         conc *| terms.at(def_ctx)
     else blk: {

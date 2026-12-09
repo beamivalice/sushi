@@ -802,21 +802,25 @@ test "--qwen-mlx-engine takes no value and keeps Flash-Next loads on MLX; a mode
     }
 }
 
-test "flags: --prefill-chunk-max and --prefill-chunk-min parse 512, 1024, 2048, 4096 or 8192 rows on every model and refuse any other" {
+test "flags: --prefill-chunk-max and --prefill-chunk-min parse 512, 1024, 2048, 4096, 8192 or 16384 rows on every model and refuse any other" {
     const saved = settings_resolve.launch;
     defer settings_resolve.launch = saved;
     settings_resolve.launch = .{};
     var i: usize = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&.{ "--prefill-chunk-max", "16384" }, &i).?);
+    try testing.expectEqual(@as(usize, 1), i);
+    try testing.expectEqual(@as(?u32, 16384), settings_resolve.launch.prefill_chunk_max);
+    i = 0;
     try testing.expectEqual(Parsed.applied, parseOption(&.{ "--prefill-chunk-max", "4096" }, &i).?);
     try testing.expectEqual(@as(usize, 1), i);
     try testing.expectEqual(@as(?u32, 4096), settings_resolve.launch.prefill_chunk_max);
     i = 0;
     try testing.expectEqual(Parsed.applied, parseOption(&.{ "--prefill-chunk-min", "512" }, &i).?);
     try testing.expectEqual(@as(?u32, 512), settings_resolve.launch.prefill_chunk_min);
-    for ([_][]const u8{ "0", "31", "256", "3000", "4095", "8193", "16384", "-1", "4k" }) |bad| for ([_][]const u8{ "--prefill-chunk-max", "--prefill-chunk-min" }) |flag| {
+    for ([_][]const u8{ "0", "31", "256", "3000", "4095", "8193", "16385", "32768", "-1", "4k" }) |bad| for ([_][]const u8{ "--prefill-chunk-max", "--prefill-chunk-min" }) |flag| {
         i = 0;
         const refused = parseOption(&.{ flag, bad }, &i).?.refused;
-        try testing.expectEqualStrings("expected 512, 1024, 2048, 4096 or 8192 rows", refused.expected);
+        try testing.expectEqualStrings("expected 512, 1024, 2048, 4096, 8192 or 16384 rows", refused.expected);
     };
     i = 0;
     try testing.expect(parseOption(&.{"--prefill-chunk-min"}, &i) == null);

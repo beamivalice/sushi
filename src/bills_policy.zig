@@ -328,7 +328,7 @@ pub fn defaultKvBits(config: *const model_mod.ModelConfig) u64 {
 /// Widths `resolvePrefillChunk` will step down through. Descending, floored at
 /// `prefill_plan.PREFILL_CHUNK_FLOOR` — below that the score-budget path refuses to
 /// go either, and a 256-token forward stops amortizing the per-chunk sweeps.
-pub const PREFILL_CHUNK_LADDER = [_]u32{ 8192, 4096, 2048, 1024, 512 };
+pub const PREFILL_CHUNK_LADDER = [_]u32{ 16384, 8192, 4096, 2048, 1024, 512 };
 
 /// The hot prefix cache's smallest useful budget: a prefill chunk that would price the cache
 /// under this steps down instead. Stops `requested == 0` from resolving to the 1-byte floor.

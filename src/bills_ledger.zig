@@ -26,7 +26,7 @@ pub fn planReach(config: *const model_mod.ModelConfig) u32 {
     if (manual >= cap) return cap;
     const chunk_cap: u64 = if (ledgerArch(config)) switch (settings_resolve.chunkBounds(config)) {
         .bounds => |b| effectiveLedgerChunkMax(config, b),
-        .refused => arch_config.staticChunkMax(config),
+        .refused => @min(arch_config.staticChunkMax(config), settings_resolve.chunk_rung_top),
     } else 0;
     const warm: u64 = bills_policy.warmReach(config, chunk_cap) +| @import("mtp_policy.zig").mtpVerifyDraftsMax(config) +| 1;
     const two_chunks: u64 = if (chunk_cap > 0) 2 *| chunk_cap +| 128 else 0;
@@ -202,7 +202,7 @@ pub fn chunkBeforeLoad(config: *const model_mod.ModelConfig) u64 {
         },
         .refused => {},
     }
-    return arch_max;
+    return @min(arch_max, settings_resolve.chunk_rung_top);
 }
 
 /// The default context ceiling for an auto-sized load on the ledger: the model's serve default where it has one
@@ -621,24 +621,27 @@ test "issue #469: expertStreamingPlannedSeq honors session-pinned context on str
     try testing.expectEqual(@as(u64, 200_000), expertStreamingPlannedSeq(&cfg));
     try testing.expectEqual(@as(u32, 200_000), ledgerContext(&cfg, 65_536).tokens);
 
-    // Explicit --prefill-chunk-max narrows chunkBeforeLoad below staticChunkMax.
-    try testing.expectEqual(arch_config.staticChunkMax(&cfg), chunkBeforeLoad(&cfg));
+    // Explicit --prefill-chunk-max narrows or widens chunkBeforeLoad; unflagged stays at the default ceiling (8192).
+    const default_cap: u64 = @min(arch_config.staticChunkMax(&cfg), settings_resolve.chunk_rung_top);
+    try testing.expectEqual(default_cap, chunkBeforeLoad(&cfg));
+    settings_resolve.launch.prefill_chunk_max = 16384;
+    try testing.expectEqual(@as(u64, 16384), chunkBeforeLoad(&cfg));
     settings_resolve.launch.prefill_chunk_max = 1024;
     try testing.expectEqual(@as(u64, 1024), chunkBeforeLoad(&cfg));
     settings_resolve.launch.prefill_chunk_max = null;
     cfg.overrides.prefill_chunk_max = 2048;
     try testing.expectEqual(@as(u64, 2048), chunkBeforeLoad(&cfg));
 
-    // Refused chunk bounds (non-rung max or min > max) must fall back to staticChunkMax without panicking,
+    // Refused chunk bounds (non-rung max or min > max) must fall back to default_cap without panicking,
     // and off-ledger archs with staticChunkMax == 0 must stay at 0 even when b.max_given is true.
     const saved_min = settings_resolve.launch.prefill_chunk_min;
     defer settings_resolve.launch.prefill_chunk_min = saved_min;
     settings_resolve.launch.prefill_chunk_min = null;
     cfg.overrides.prefill_chunk_max = 777; // not on static_chunk_rungs -> .refused
-    try testing.expectEqual(arch_config.staticChunkMax(&cfg), chunkBeforeLoad(&cfg));
+    try testing.expectEqual(default_cap, chunkBeforeLoad(&cfg));
     cfg.overrides.prefill_chunk_max = 1024;
     cfg.overrides.prefill_chunk_min = 2048; // min > max -> .refused
-    try testing.expectEqual(arch_config.staticChunkMax(&cfg), chunkBeforeLoad(&cfg));
+    try testing.expectEqual(default_cap, chunkBeforeLoad(&cfg));
     cfg.overrides.prefill_chunk_min = null;
     cfg.overrides.prefill_chunk_max = 1024;
 

@@ -94,8 +94,10 @@ test "DeepSeek prices its chunk per request: 8192 while the bill fits, then each
     try t.expectEqual(@as(u32, 4096), bills_mlx.chooseRequestPrefillChunk(&config, 8192, 2048, 16, at96, 512, .{}));
     // Its attention scores only the picked keys, so a long prompt keeps each rung while that rung's bill fits.
     const long: u64 = 524_288;
+    const default_max = bills_ledger.chunkBoundsOf(&config).max;
     var wider: u64 = std.math.maxInt(u64);
     for (bills_policy.PREFILL_CHUNK_LADDER) |rung| {
+        if (rung > default_max) continue;
         const need = bills_mlx.prefillNeededAtChunk(&config, long, 2048, 16, rung, .{});
         try t.expect(need < wider);
         wider = need;
@@ -105,6 +107,9 @@ test "DeepSeek prices its chunk per request: 8192 while the bill fits, then each
     const sr = @import("../settings_resolve.zig");
     const saved = sr.launch;
     defer sr.launch = saved;
+    sr.launch = .{ .prefill_chunk_max = 16384 };
+    const need_16k = bills_mlx.prefillNeededAtChunk(&config, long, 2048, 16, 16384, .{});
+    try t.expectEqual(@as(u32, 16384), bills_mlx.chooseRequestPrefillChunk(&config, long, 2048, 16, need_16k, 512, .{}));
     sr.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
     try t.expectEqual(@as(u32, 512), bills_mlx.chooseRequestPrefillChunk(&config, 8192, 2048, 16, at96, 512, .{}));
     sr.launch = .{};

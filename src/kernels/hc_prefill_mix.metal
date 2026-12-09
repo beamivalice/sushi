@@ -3,7 +3,7 @@ if(idx>=rows*H)return;
 const int row=idx/H,col=idx%H;
 T value=T(0);
 for(int h=0;h<HC;h++) {
-  const int off=(row*HC+h)*H+col;
+  const long off=((long)row*HC+h)*H+col;
   T sig=sigtab[as_type<ushort>(up[off])];
   T product=T(float(sig)*float(normed[off]));
   value=h==0 ? product : T(float(product)+float(value));

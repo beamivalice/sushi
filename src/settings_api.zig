@@ -2142,13 +2142,13 @@ test "settings api: a ready model reports the default each key resolves to; an u
     try testing.expect(d.get("ctx_size") == null);
     try testing.expect(d.get("ssd_budget_gb") == null);
     try testing.expect(models[1].object.get("defaults").? == .null);
-    // Every model's prefill chunk keys are a choice of five widths, defaulting to the model's own.
+    // Every model's prefill chunk keys are a choice of six widths, defaulting to the model's own.
     const keys = parsed.value.object.get("model_keys").?.array.items;
     for (keys) |k| {
         const key = k.object;
         if (!std.mem.startsWith(u8, key.get("name").?.string, "prefill_chunk_")) continue;
         try testing.expectEqualStrings("choice", key.get("type").?.string);
-        try testing.expectEqual(@as(usize, 5), key.get("choices").?.array.items.len);
+        try testing.expectEqual(@as(usize, 6), key.get("choices").?.array.items.len);
     }
     try testing.expectEqual(@as(i64, @intCast(settings_resolve.defaultChunkMax(&dsv41))), d.get("prefill_chunk_max").?.integer);
     try testing.expectEqual(@as(i64, 512), d.get("prefill_chunk_min").?.integer);

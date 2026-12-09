@@ -74,9 +74,10 @@ pub fn boundedPrefillChunk(base_chunk: usize, score_head_dim: u32, n_heads: u32,
     // the 8K rung, flat at 32K.
     // Never raises a caller-lowered base.
     if (head_dim == 256 and !sliding_band_arch and trunk.fused256CausalMode() == .all) {
-        // A long-context-gated MoE prices the 8192 rung per request in `chooseRequestPrefillChunk`
-        // (+8% prefill for +3 GB peak here); every other MoE keeps the measured 4096 cap.
-        return @min(base_chunk, if (is_moe and !long_ctx_gated) @as(usize, 4096) else @as(usize, 8192));
+        // A long-context-gated MoE prices wide rungs per request in `chooseRequestPrefillChunk`
+        // (+8% prefill for +3 GB peak at 8192; up to `max_chunk_rung` when explicitly requested);
+        // every other MoE keeps the measured 4096 cap.
+        return @min(base_chunk, if (is_moe and !long_ctx_gated) @as(usize, 4096) else @as(usize, settings_resolve.max_chunk_rung));
     }
     // Composed-causal fallback (the parity oracle, `fused256_override = false`): SMALL chunks
     // measured strictly faster AND lighter on the 27B (2026-07-12 ladder,
@@ -832,6 +833,9 @@ test "boundedPrefillChunk: a long-context-gated MoE hd-256 arch offers the 8192 
     try testing.expectEqual(@as(usize, 4096), boundedPrefillChunk(8192, 256, 24, 140_000, false, true, false));
     try testing.expectEqual(@as(usize, 2048), boundedPrefillChunk(2048, 256, 24, 8192, false, true, true));
     try testing.expectEqual(@as(usize, 8192), boundedPrefillChunk(8192, 256, 24, 140_000, false, false, true));
+    try testing.expectEqual(@as(usize, 16384), boundedPrefillChunk(16384, 256, 24, 140_000, false, true, true));
+    try testing.expectEqual(@as(usize, 16384), boundedPrefillChunk(16384, 256, 24, 140_000, false, false, true));
+    try testing.expectEqual(@as(usize, 4096), boundedPrefillChunk(16384, 256, 24, 140_000, false, true, false));
 }
 
 test "boundedPrefillChunk: composed-causal keeps the 2048 cap + score formula" {

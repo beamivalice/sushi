@@ -173,7 +173,7 @@ test "oneSessionEntryBytes: a cached session is billed with its SSM checkpoints 
     // A request at the working context reserves past it (`reservedCacheTokens`), and the entry
     // shares that capacity: no session the context admits outgrows the default.
     for ([_]u64{ ctx - 4000, ctx }) |seq| {
-        const reserved = reservedCacheTokens(seq, 8192, PREFILL_CHUNK_LADDER[0], ctx);
+        const reserved = reservedCacheTokens(seq, 8192, @import("../settings_resolve.zig").chunk_rung_top, ctx);
         try t.expect(reserved > ctx);
         try t.expect(sessionBytesPerToken(&cfg, 16) * reserved + fixed <= entry);
     }

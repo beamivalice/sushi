@@ -301,8 +301,13 @@ pub fn resolvePrefillChunk(
     hot_cache_ask: u64,
 ) u32 {
     if (bills_policy.archHook("neutralChunkWidth", u32, config, .{})) |width| return contextNeutralChunk(config, kv_bits, ceiling, active_mem, width);
+    const top: u32 = switch (settings_resolve.chunkBounds(config)) {
+        .bounds => |b| if (b.max_given) b.max else settings_resolve.chunk_rung_top,
+        .refused => settings_resolve.chunk_rung_top,
+    };
     const cap: u64 = prefillChunkCap(config, ceiling, active_mem, ctx_kv_bytes, hot_cache_ask);
     for (bills_policy.PREFILL_CHUNK_LADDER) |chunk| {
+        if (chunk > top) continue;
         if (prefillTransientReserve(config, kv_bits, chunk) <= cap) return chunk;
     }
     // Nothing fits the share — the model barely fits at all. Take the narrowest
@@ -602,7 +607,7 @@ pub fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64
 /// and the SSM checkpoints a cold prefill of that length retains.
 pub fn oneSessionEntryBytes(config: *const model_mod.ModelConfig, kv_bits: u64, ctx_tokens: u64, chunk: u64) u64 {
     const ring = config.swaRingBytes() +| @as(u64, prefix_cache_mod.RING_CHECKPOINT_MAX) *| config.swaRingCheckpointBytes();
-    return bills_policy.sessionBytesPerToken(config, kv_bits) *| (ctx_tokens +| @as(u64, bills_policy.PREFILL_CHUNK_LADDER[0])) +|
+    return bills_policy.sessionBytesPerToken(config, kv_bits) *| (ctx_tokens +| @max(chunk, @as(u64, settings_resolve.chunk_rung_top))) +|
         config.qsaRingBytes() +| bills_policy.kvBytesPerTokenAtBits(ring, kv_bits) +| bills_ledger.retainedSsmCheckpointBytes(config, ctx_tokens, 0, chunk);
 }
 
