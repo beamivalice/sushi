@@ -401,11 +401,13 @@ pub const SynthBank = struct {
 
 // ── shard payload validation & --resume checks ───────────────────────────────────────────────────────
 
-/// Verifies that the safetensors file on disk contains the complete payload declared by every tensor's
-/// `data_offsets` in its parsed `header`. Rejects missing/malformed `data_offsets`, negative/inverted ranges,
-/// overflow, or a truncated file with `error.TruncatedSafetensors`.
-pub fn validateShardPayload(io: std.Io, dir: std.Io.Dir, file: []const u8, header: *const trunk_from.Header) !void {
-    const stat = try dir.statFile(io, file, .{});
+/// Verifies that `file_size` contains the complete payload declared by every tensor's `data_offsets`
+/// in `header`. Rejects missing/malformed `data_offsets`, negative/inverted ranges, `u64` overflow,
+/// or a truncated payload with `error.TruncatedSafetensors`.
+fn validateShardPayloadSize(file_size: u64, header: *const trunk_from.Header) !void {
+    const header_end = std.math.add(u64, 8, header.len) catch return error.TruncatedSafetensors;
+    if (file_size < header_end) return error.TruncatedSafetensors;
+    const payload_len = file_size - header_end;
     var max_end: u64 = 0;
     var it = header.root.iterator();
     while (it.next()) |e| {
@@ -417,34 +419,68 @@ pub fn validateShardPayload(io: std.Io, dir: std.Io.Dir, file: []const u8, heade
         const lo = offs.array.items[0].integer;
         const hi = offs.array.items[1].integer;
         if (lo < 0 or hi < lo) return error.TruncatedSafetensors;
-        max_end = @max(max_end, @as(u64, @intCast(hi)));
+        const hi_u64: u64 = @intCast(hi);
+        if (hi_u64 > payload_len) return error.TruncatedSafetensors;
+        max_end = @max(max_end, hi_u64);
     }
-    const need_size = std.math.add(u64, 8 + header.len, max_end) catch return error.TruncatedSafetensors;
-    if (stat.size < need_size) return error.TruncatedSafetensors;
+    const need_size = std.math.add(u64, header_end, max_end) catch return error.TruncatedSafetensors;
+    if (file_size < need_size) return error.TruncatedSafetensors;
+}
+
+/// Opens `file` once, validates its 8-byte header length against its on-disk size before allocating,
+/// and parses the JSON header object. Returns `null` if absent (`FileNotFound`), propagates
+/// `error.OutOfMemory`, and maps truncated/empty/malformed headers to `error.TruncatedSafetensors`.
+fn readShardHeader(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, file: []const u8) !?struct { header: trunk_from.Header, size: u64 } {
+    var f = dir.openFile(io, file, .{}) catch |err| return if (err == error.FileNotFound) null else err;
+    defer f.close(io);
+    const size = (try f.stat(io)).size;
+    if (size < 8) return error.TruncatedSafetensors;
+    var len_buf: [8]u8 = undefined;
+    if (try f.readPositionalAll(io, &len_buf, 0) != 8) return error.TruncatedSafetensors;
+    const len = std.mem.readInt(u64, &len_buf, .little);
+    if (len == 0 or len > 1 << 30 or len > size - 8) return error.TruncatedSafetensors;
+    const raw = try a.alloc(u8, @intCast(len));
+    defer a.free(raw);
+    if (try f.readPositionalAll(io, raw, 8) != len) return error.TruncatedSafetensors;
+    const parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch |err|
+        return if (err == error.OutOfMemory) err else error.TruncatedSafetensors;
+    if (parsed.value != .object) {
+        parsed.deinit();
+        return error.TruncatedSafetensors;
+    }
+    return .{ .header = .{ .parsed = parsed, .len = len, .root = parsed.value.object }, .size = size };
+}
+
+/// Verifies that the safetensors file on disk contains the complete payload declared by every tensor's
+/// `data_offsets` in its parsed `header`. Rejects missing/malformed `data_offsets`, negative/inverted ranges,
+/// overflow, or a truncated file with `error.TruncatedSafetensors`.
+pub fn validateShardPayload(io: std.Io, dir: std.Io.Dir, file: []const u8, header: *const trunk_from.Header) !void {
+    const stat = try dir.statFile(io, file, .{});
+    try validateShardPayloadSize(stat.size, header);
 }
 
 /// Checks whether `file` exists on disk as a structurally valid, untruncated safetensors shard.
-/// Returns `false` if absent (`FileNotFound`), `true` if valid, or propagates truncation/parse errors.
+/// Returns `false` if absent (`FileNotFound`), `true` if valid, or propagates truncation/OOM errors.
 pub fn validateShardFile(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, file: []const u8) !bool {
-    var header = trunk_from.readHeader(a, io, dir, file) catch |err| return if (err == error.FileNotFound) false else err;
-    defer header.parsed.deinit();
-    try validateShardPayload(io, dir, file, &header);
+    var opened = (try readShardHeader(a, io, dir, file)) orelse return false;
+    defer opened.header.parsed.deinit();
+    try validateShardPayloadSize(opened.size, &opened.header);
     return true;
 }
 
 /// With `resuming`, checks whether `file` was already written by this run's `revision`, matches `want_pair_major`
 /// tile order, and contains the full payload declared by every tensor's `data_offsets`.
 pub fn resumableShard(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, file: []const u8, revision: []const u8, want_pair_major: bool) !bool {
-    var header = trunk_from.readHeader(a, io, dir, file) catch |err| return if (err == error.FileNotFound) false else err;
-    defer header.parsed.deinit();
-    const md = header.root.get("__metadata__") orelse return error.ResumeRevisionMismatch;
+    var opened = (try readShardHeader(a, io, dir, file)) orelse return false;
+    defer opened.header.parsed.deinit();
+    const md = opened.header.root.get("__metadata__") orelse return error.ResumeRevisionMismatch;
     if (md != .object) return error.ResumeRevisionMismatch;
     const rev = md.object.get("pack_revision") orelse return error.ResumeRevisionMismatch;
     if (rev != .string or !std.mem.eql(u8, rev.string, revision)) return error.ResumeRevisionMismatch;
     const want: ?[]const u8 = if (want_pair_major) "pair_major" else null;
     const have: ?[]const u8 = if (md.object.get("tile_order")) |t| (if (t == .string) t.string else "") else null;
     if ((want == null) != (have == null) or (want != null and !std.mem.eql(u8, want.?, have.?))) return error.ResumeTileOrderMismatch;
-    try validateShardPayload(io, dir, file, &header);
+    try validateShardPayloadSize(opened.size, &opened.header);
     return true;
 }
 
@@ -824,10 +860,13 @@ pub fn StqWriter(comptime Arch: type) type {
             if (!std.mem.eql(u8, gram_t.dtype, "F32") or gram_t.hi - gram_t.lo != h.len * 4 or rows_t.hi - rows_t.lo != 8) return error.CaptureSumShape;
             var f = try dir.openFile(self.io, file, .{});
             defer f.close(self.io);
+            const payload_start = std.math.add(u64, 8, header.len) catch return error.TruncatedSafetensors;
+            const rows_off = std.math.add(u64, payload_start, rows_t.lo) catch return error.TruncatedSafetensors;
+            const gram_off = std.math.add(u64, payload_start, gram_t.lo) catch return error.TruncatedSafetensors;
             var rows: i64 = 0;
-            if (try f.readPositionalAll(self.io, std.mem.asBytes(&rows), 8 + header.len + rows_t.lo) != 8) return error.TruncatedSafetensors;
+            if (try f.readPositionalAll(self.io, std.mem.asBytes(&rows), rows_off) != 8) return error.TruncatedSafetensors;
             if (rows < self.opts.min_rows) return .short;
-            if (try f.readPositionalAll(self.io, std.mem.sliceAsBytes(h), 8 + header.len + gram_t.lo) != h.len * 4) return error.TruncatedSafetensors;
+            if (try f.readPositionalAll(self.io, std.mem.sliceAsBytes(h), gram_off) != h.len * 4) return error.TruncatedSafetensors;
             return .captured;
         }
 
@@ -1134,4 +1173,67 @@ test "stq_driver: validateShardFile and resumableShard reject truncated payload 
     try tmp.dir.writeFile(io, .{ .sub_path = "trunc.safetensors", .data = full[0 .. full.len - 1] });
     try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "trunc.safetensors"));
     try testing.expectError(error.TruncatedSafetensors, resumableShard(a, io, tmp.dir, "trunc.safetensors", "synthetic-deadbeef1234", false));
+
+    // Empty/zero-byte shard, short (<8 byte) prefix, zero-length header, oversized header len, and malformed JSON.
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty.safetensors", .data = "" });
+    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "empty.safetensors"));
+    try testing.expectError(error.TruncatedSafetensors, resumableShard(a, io, tmp.dir, "empty.safetensors", "synthetic-deadbeef1234", false));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "short4.safetensors", .data = "1234" });
+    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "short4.safetensors"));
+
+    var bogus_hdr: [16]u8 = @splat(0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "zero_hlen.safetensors", .data = &bogus_hdr });
+    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "zero_hlen.safetensors"));
+
+    // Huge header length (500 MiB) on a 16-byte file must reject before allocating.
+    std.mem.writeInt(u64, bogus_hdr[0..8], 500 << 20, .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "huge_hlen.safetensors", .data = &bogus_hdr });
+    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "huge_hlen.safetensors"));
+
+    // u64 overflow in header length (maxInt(u64) - 4).
+    std.mem.writeInt(u64, bogus_hdr[0..8], std.math.maxInt(u64) - 4, .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "overflow_hlen.safetensors", .data = &bogus_hdr });
+    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "overflow_hlen.safetensors"));
+
+    // Malformed JSON header and non-object JSON header.
+    const writeRawShard = struct {
+        fn call(alloc: std.mem.Allocator, io_arg: std.Io, dir: std.Io.Dir, name: []const u8, hdr_json: []const u8, body: []const u8) !void {
+            var buf = std.ArrayList(u8).empty;
+            defer buf.deinit(alloc);
+            var lb: [8]u8 = undefined;
+            std.mem.writeInt(u64, &lb, hdr_json.len, .little);
+            try buf.appendSlice(alloc, &lb);
+            try buf.appendSlice(alloc, hdr_json);
+            try buf.appendSlice(alloc, body);
+            try dir.writeFile(io_arg, .{ .sub_path = name, .data = buf.items });
+        }
+    }.call;
+
+    try writeRawShard(a, io, tmp.dir, "malformed.safetensors", "{not valid json", &payload);
+    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "malformed.safetensors"));
+    try testing.expectError(error.TruncatedSafetensors, resumableShard(a, io, tmp.dir, "malformed.safetensors", "synthetic-deadbeef1234", false));
+
+    try writeRawShard(a, io, tmp.dir, "array_root.safetensors", "[1,2,3]", &payload);
+    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "array_root.safetensors"));
+
+    // Inverted data_offsets (lo > hi), negative lo, and huge >i64::MAX hi.
+    try writeRawShard(a, io, tmp.dir, "inverted.safetensors", "{\"t\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[16,8]}}", &payload);
+    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "inverted.safetensors"));
+
+    try writeRawShard(a, io, tmp.dir, "negative.safetensors", "{\"t\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[-1,8]}}", &payload);
+    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "negative.safetensors"));
+
+    try writeRawShard(a, io, tmp.dir, "u64max_hi.safetensors", "{\"t\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[0,18446744073709551615]}}", &payload);
+    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "u64max_hi.safetensors"));
+
+    // Direct validateShardPayload call with crafted header.len near maxInt(u64) must not overflow 8 + header.len.
+    var parsed_good = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
+    defer parsed_good.deinit();
+    const crafted = trunk_from.Header{ .parsed = parsed_good, .len = std.math.maxInt(u64) - 4, .root = parsed_good.value.object };
+    try testing.expectError(error.TruncatedSafetensors, validateShardPayload(io, tmp.dir, "good.safetensors", &crafted));
+
+    // OOM during header allocation/parse propagates error.OutOfMemory cleanly without leaking fds.
+    var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, validateShardFile(failing.allocator(), io, tmp.dir, "good.safetensors"));
 }

@@ -304,20 +304,22 @@ fn writeAll(fd: std.c.fd_t, bytes: []const u8) !void {
     return kld_calib.writeAll(fd, bytes) catch return error.Dsv41CaptureWriteFailed;
 }
 
-fn truncateFd(fd: std.c.fd_t, bytes: u64) !void {
-    return kld_calib.truncateFd(fd, bytes) catch |err| return switch (err) {
-        error.CalibCaptureRowsMissing => error.Dsv41CaptureRowsMissing,
-        else => error.Dsv41CaptureOpenFailed,
-    };
-}
-
-fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
-    return kld_calib.foldJob(a, dir, job) catch |err| return switch (err) {
+fn mapCalibError(err: anyerror) anyerror {
+    return switch (err) {
         error.CalibSumsCorrupt => error.Dsv41SumsCorrupt,
         error.CalibCaptureOpenFailed => error.Dsv41CaptureOpenFailed,
         error.CalibCaptureWriteFailed => error.Dsv41CaptureWriteFailed,
+        error.CalibCaptureRowsMissing => error.Dsv41CaptureRowsMissing,
         else => err,
     };
+}
+
+fn truncateFd(fd: std.c.fd_t, bytes: u64) !void {
+    return kld_calib.truncateFd(fd, bytes) catch |err| return mapCalibError(err);
+}
+
+fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
+    return kld_calib.foldJob(a, dir, job) catch |err| return mapCalibError(err);
 }
 
 fn foldAddF32Le(dst: []f32, src: []const u8) void {
@@ -533,7 +535,8 @@ const Capture = struct {
         const started = std.Io.Timestamp.now(self.io, .awake);
         defer self.extra_ns += @intCast(started.untilNow(self.io, .awake).nanoseconds);
         const layer: ?usize = if (self.layer == head_layer) null else self.layer;
-        try kld_lm.submitLayerSums(dsv.TapKind, self.a, self.folder, &self.acc, &self.rows, layer, from, to);
+        kld_lm.submitLayerSums(dsv.TapKind, self.a, self.folder, &self.acc, &self.rows, layer, from, to) catch |err|
+            return mapCalibError(err);
     }
 };
 
@@ -578,7 +581,7 @@ const Run = struct {
         const tmp = try self.statePath(&tmp_buf, n, true);
         const final = try self.statePath(&final_buf, n, false);
         try self.collector.?.saveState(tmp);
-        try util.fsyncPath(tmp);
+        try kld_calib.fullSyncPath(tmp);
         const cwd = std.Io.Dir.cwd();
         try cwd.rename(tmp, cwd, final, self.io);
     }
@@ -685,7 +688,7 @@ const Run = struct {
             records.appendAssumeCapacity(try kld_lm.restoredPromptRecord(a, self.io, self.staging, r, self.row, error.GlmLayerMajorLogCorrupt, error.GlmLayerMajorWindowChanged));
         }
         try self.capture.truncate(self.ledger.committed_tokens);
-        try self.ledger.truncateTokens();
+        self.ledger.truncateTokens() catch |err| return mapCalibError(err);
         var next = self.ledger.records.len;
         if (!self.mode.lean) try self.restoreImatrix(next);
         self.ledger.dropStale(next);
@@ -706,7 +709,7 @@ const Run = struct {
             @memset(batch_results, .{});
             defer for (batch_results) |r| if (r.record) |rec| rec.deinit(a);
             const stats = try self.runBatch(next, end, batch_results);
-            try self.folder.drain();
+            self.folder.drain() catch |err| return mapCalibError(err);
             try self.capture.sync();
             if (!self.mode.lean) try self.saveImatrix(end);
             lines.clearRetainingCapacity();
@@ -735,7 +738,7 @@ const Run = struct {
                 tokens += self.inputs[i].len;
             }
             self.ledger.commit(self.inputs[next..end], lines.items) catch |err|
-                return if (err == error.CalibCaptureWriteFailed) error.Dsv41CaptureWriteFailed else err;
+                return mapCalibError(err);
             self.ledger.dropStale(end);
             for (batch_results) |*res| {
                 try records.append(a, res.record.?);
@@ -2165,15 +2168,17 @@ test "kld_capture Folder: executes chained same-layer jobs in strict FIFO order 
     // Under slot-0-first priority, job 3 can preempt job 2 (queued in slot 1) and fail with FileNotFound.
     for (0..8) |step| {
         const entries = try a.alloc(Entry, 1);
-        errdefer a.free(entries);
-        entries[0] = .{
-            .name = try a.dupe(u8, "w"),
-            .shape = try a.alloc(usize, 1),
-            .data = try a.alloc(f32, 1),
-            .rows = 1,
-        };
-        entries[0].shape[0] = 1;
-        entries[0].data[0] = @floatFromInt(step + 1);
+        var submitted = false;
+        errdefer if (!submitted) a.free(entries);
+        const name = try a.dupe(u8, "w");
+        errdefer if (!submitted) a.free(name);
+        const shape = try a.alloc(usize, 1);
+        errdefer if (!submitted) a.free(shape);
+        const data = try a.alloc(f32, 1);
+        shape[0] = 1;
+        data[0] = @floatFromInt(step + 1);
+        entries[0] = .{ .name = name, .shape = shape, .data = data, .rows = 1 };
+        submitted = true;
         try folder.submit(.{ .layer = 0, .from = step, .to = step + 1, .entries = entries });
     }
     try folder.drain();

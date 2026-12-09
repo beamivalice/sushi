@@ -33,21 +33,50 @@ pub fn writeAll(fd: std.c.fd_t, bytes: []const u8) !void {
     }
 }
 
+fn syncFd(fd: std.c.fd_t) bool {
+    if (comptime !builtin.is_test and @hasDecl(std.c.F, "FULLFSYNC")) {
+        while (true) {
+            if (std.c.fcntl(fd, std.c.F.FULLFSYNC) == 0) return true;
+            const err = std.c._errno().*;
+            if (err == @backingInt(std.c.E.INTR)) continue;
+            // Fall back to fsync only when the volume/descriptor does not support F_FULLFSYNC;
+            // surface genuine I/O or bad-fd errors directly instead of letting fsync mask them.
+            if (err != @backingInt(std.c.E.NOTSUP) and
+                err != @backingInt(std.c.E.OPNOTSUPP) and
+                err != @backingInt(std.c.E.INVAL) and
+                err != @backingInt(std.c.E.NOTTY)) return false;
+            break;
+        }
+    }
+    while (true) {
+        if (std.c.fsync(fd) == 0) return true;
+        if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+        return false;
+    }
+}
+
 pub fn fullSync(fd: std.c.fd_t) !void {
-    if (!builtin.is_test and std.c.fcntl(fd, std.c.F.FULLFSYNC) == 0) return;
-    if (std.c.fsync(fd) != 0) return error.CalibCaptureWriteFailed;
+    if (!syncFd(fd)) return error.CalibCaptureWriteFailed;
 }
 
 pub fn fullSyncLog(fd: std.c.fd_t) !void {
-    if (!builtin.is_test and std.c.fcntl(fd, std.c.F.FULLFSYNC) == 0) return;
-    if (std.c.fsync(fd) != 0) return error.LayerMajorSyncFailed;
+    if (!syncFd(fd)) return error.LayerMajorSyncFailed;
+}
+
+pub fn fullSyncPath(path: []const u8) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return error.LayerMajorSyncFailed;
+    const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.LayerMajorSyncFailed;
+    defer _ = std.c.close(fd);
+    try fullSyncLog(fd);
 }
 
 /// A file shorter than `bytes` lost committed rows; longer is an interrupted batch's tail.
 pub fn truncateFd(fd: std.c.fd_t, bytes: u64) !void {
     var st: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &st) != 0 or @as(u64, @intCast(st.size)) < bytes) return error.CalibCaptureRowsMissing;
-    if (std.c.ftruncate(fd, @intCast(bytes)) != 0) return error.CalibCaptureOpenFailed;
+    if (std.c.fstat(fd, &st) != 0 or st.size < 0 or @as(u64, @intCast(st.size)) < bytes) return error.CalibCaptureRowsMissing;
+    if (bytes > std.math.maxInt(std.c.off_t) or std.c.ftruncate(fd, @intCast(bytes)) != 0) return error.CalibCaptureOpenFailed;
 }
 
 /// The array's bytes on the host, contiguous (the caller frees).
@@ -185,6 +214,8 @@ pub fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
     defer a.free(tmp_z);
     const fd = std.c.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
     if (fd < 0) return error.CalibCaptureOpenFailed;
+    const cwd = std.Io.Dir.cwd();
+    errdefer cwd.deleteFile(io, tmp) catch {};
     {
         defer _ = std.c.close(fd);
         var len: [8]u8 = undefined;
@@ -195,7 +226,6 @@ pub fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
         for (job.entries) |e| try writeAll(fd, std.mem.asBytes(&e.rows));
         try fullSync(fd);
     }
-    const cwd = std.Io.Dir.cwd();
     try cwd.rename(tmp, cwd, final, io);
 }
 
@@ -369,7 +399,8 @@ pub const Ledger = struct {
             const tmp = try std.fmt.allocPrint(a, "{s}.tmp", .{manifest});
             defer a.free(tmp);
             try cwd.writeFile(io, .{ .sub_path = tmp, .data = expected });
-            try util.fsyncPath(tmp);
+            errdefer cwd.deleteFile(io, tmp) catch {};
+            try fullSyncPath(tmp);
             try cwd.rename(tmp, cwd, manifest, io);
         }
         try io_util.makeDirPath(io, calib);
@@ -409,7 +440,8 @@ pub const Ledger = struct {
             const ids_sha = util.shaHex(std.mem.sliceAsBytes(inputs[i]));
             const path = try std.fmt.allocPrint(self.a, "{s}/{s}/logits.f32", .{ self.staging, r.dir });
             defer self.a.free(path);
-            const logits = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.a, .limited(64 << 20)) catch return error.CalibWindowChanged;
+            const logits = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.a, .limited(64 << 20)) catch |err|
+                return if (err == error.OutOfMemory) err else error.CalibWindowChanged;
             defer self.a.free(logits);
             const logits_sha = util.shaHex(logits);
             if (!std.mem.eql(u8, r.ids_sha256, &ids_sha) or !std.mem.eql(u8, r.logits_sha256, &logits_sha)) return error.CalibWindowChanged;
@@ -636,19 +668,25 @@ test "kld_layer_major: restoredEntropy preserves exact entropy_mean, propagates 
     defer restored.deinit(a);
     try t.expectEqual(@as(u64, @bitCast(written.entropy_mean)), @as(u64, @bitCast(restored.entropy_mean)));
 
-    // Legacy fallback (entropy_bits == null) recovers exact entropy from logits.f32 and propagates OutOfMemory.
+    // Legacy fallback (entropy_bits == null) recovers exact entropy from logits.f32 and propagates OutOfMemory
+    // both on path allocation (fail_index = 0) and on readFileAlloc (fail_index = 1).
     const ent_legacy = try lm.restoredEntropy(a, io, root, written.dir, chosen, null, &scratch, error.CalibLogCorrupt, error.CalibWindowChanged);
     try t.expectEqual(@as(u64, @bitCast(written.entropy_mean)), @as(u64, @bitCast(ent_legacy)));
-    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    try t.expectError(error.OutOfMemory, lm.restoredEntropy(failing.allocator(), io, root, written.dir, chosen, null, &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
+    for ([_]usize{ 0, 1 }) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        try t.expectError(error.OutOfMemory, lm.restoredEntropy(failing.allocator(), io, root, written.dir, chosen, null, &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
+    }
 
     // Rejects negative/non-finite entropy_bits.
     try t.expectError(error.CalibLogCorrupt, lm.restoredEntropy(a, io, root, written.dir, chosen, @bitCast(@as(f64, -0.5)), &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
     try t.expectError(error.CalibLogCorrupt, lm.restoredEntropy(a, io, root, written.dir, chosen, @bitCast(std.math.nan(f64)), &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
     try t.expectError(error.CalibLogCorrupt, lm.restoredEntropy(a, io, root, written.dir, chosen, @bitCast(std.math.inf(f64)), &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
 
-    // fullSync and syncWindowFixtureFiles succeed on valid files and reject invalid fds.
+    // fullSync, fullSyncPath, and syncWindowFixtureFiles succeed on valid files and reject invalid fds/paths.
     try lm.syncWindowFixtureFiles(a, root, written.dir);
+    const missing_path = try std.fmt.allocPrint(a, "{s}/does-not-exist", .{root});
+    defer a.free(missing_path);
+    try t.expectError(error.LayerMajorSyncFailed, fullSyncPath(missing_path));
     try t.expectError(error.CalibCaptureWriteFailed, fullSync(-1));
     try t.expectError(error.LayerMajorSyncFailed, fullSyncLog(-1));
 }

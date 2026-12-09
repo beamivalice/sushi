@@ -116,7 +116,7 @@ pub fn checkBatch(budget: u64, floor: u64, reserve: u64, carried: u64, rows: u64
 }
 
 pub fn checkDiskSpace(path: []const u8, needed: u64, comptime disk_err: anyerror) !void {
-    if (@import("disk_placement.zig").volumeSpace(path)) |space| if (space.free < needed + (16 << 30)) {
+    if (@import("disk_placement.zig").volumeSpace(path)) |space| if (space.free < needed +| (16 << 30)) {
         @import("log.zig").err("[kld] layer-major: {d} GB still to write, {d} GB free (16 GiB margin)\n", .{
             needed / 1_000_000_000,
             space.free / 1_000_000_000,
@@ -538,12 +538,9 @@ pub fn restoredPromptRecord(
 /// with `F.FULLFSYNC` (non-test) before appending its `windows.jsonl` record.
 pub fn syncWindowFixtureFiles(a: std.mem.Allocator, staging: []const u8, dir: []const u8) !void {
     for ([_][]const u8{ "logits.f32", "prompt_tokens.txt", "generated_tokens.txt" }) |leaf| {
-        const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}/{s}", .{ staging, dir, leaf }, 0);
+        const path = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ staging, dir, leaf });
         defer a.free(path);
-        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-        if (fd < 0) return error.LayerMajorSyncFailed;
-        defer _ = std.c.close(fd);
-        try calib.fullSyncLog(fd);
+        try calib.fullSyncPath(path);
     }
 }
 

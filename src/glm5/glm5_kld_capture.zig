@@ -343,7 +343,8 @@ const Ledger = struct {
             const tmp = try std.fmt.allocPrint(a, "{s}.tmp", .{manifest});
             defer a.free(tmp);
             try cwd.writeFile(io, .{ .sub_path = tmp, .data = expected });
-            try util.fsyncPath(tmp);
+            errdefer cwd.deleteFile(io, tmp) catch {};
+            try calib.fullSyncPath(tmp);
             try cwd.rename(tmp, cwd, manifest, io);
         }
         var self = Ledger{ .a = a, .staging = staging, .run = run_value, .arena = .init(a) };
@@ -472,7 +473,7 @@ const Ledger = struct {
         const tmp = try self.imatrixStatePath(&tmp_buf, n, true);
         const final = try self.imatrixStatePath(&final_buf, n, false);
         try c.saveState(tmp);
-        try util.fsyncPath(tmp);
+        try calib.fullSyncPath(tmp);
         const cwd = std.Io.Dir.cwd();
         try cwd.rename(tmp, cwd, final, io);
     }
