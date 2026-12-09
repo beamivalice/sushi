@@ -26,6 +26,10 @@ pub const WIDE_PIPELINE: usize = 2;
 /// while minimizing per-chunk handshakes and saturating 80 Gbps TB5 links.
 pub const WIDE_DEFAULT_CHUNK_BYTES: usize = 1920 * 1024;
 pub const WIDE_MAX_CHUNK_BYTES: usize = TB5_MAX_POSTED_RECV_BYTES - FRAME_SIZE;
+/// Minimum per-shard bytes for `size > 2` fused RS+AG to fan out across `WidePool` helper threads.
+/// Below this (fewer than ~3 full 1920 KiB chunks per shard), helper wakeups hurt more than NEON sum4 gains;
+/// 2-rank collectives and unfused gathers always run single-threaded.
+pub const WIDE_POOL_SHARD_MIN_BYTES: usize = 4 * 1024 * 1024;
 /// Minimum slice size to fan out across `WidePool` helper threads (smaller slices run inline).
 pub const WIDE_POOL_MIN_BYTES: usize = 256 * 1024;
 /// Apple macOS TB5 `librdma` per-QP posted-recv byte ceiling (`MSV_WINDOW` stays strictly below 4 MiB).
@@ -3507,7 +3511,9 @@ pub const MeshGroup = struct {
             break :blk w_stage;
         };
 
-        self.wide_pool = try WidePool.create(self.allocator, resolvedWideThreads());
+        if (self.size > 2 and self.n_wires == 1) {
+            self.wide_pool = try WidePool.create(self.allocator, resolvedWideThreads());
+        }
         self.wide_ready = true;
     }
 
@@ -3989,7 +3995,6 @@ pub const MeshGroup = struct {
     fn allSumWireWide(self: *MeshGroup, comptime dt: DType, w: usize, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
         try self.drainWireSends(w);
         const elem_b = dt.elemBytes();
-        const pool: ?*WidePool = if (self.n_wires == 1) self.wide_pool else null;
         var peers_buf: [MAX_PEERS]WidePeer = undefined;
         for (self.conns[w], 0..) |*cn, i| peers_buf[i] = WidePeer.from(Connection, cn, true);
         const peers = peers_buf[0..self.size];
@@ -4003,13 +4008,15 @@ pub const MeshGroup = struct {
                 .send_buf_fn = MeshWideCtx.sendBuf,
                 .post_send_peer_fn = MeshWideCtx.postSendPeer,
             };
-            return wideAllReduceDirectWith(dt, host, in_ptr, out_ptr, count, self.wide_chunk_bytes, self.wide_depth, pool);
+            // Single-threaded 1920 KiB saturates 2-rank TB5; WidePool only adds helper wakeup overhead.
+            return wideAllReduceDirectWith(dt, host, in_ptr, out_ptr, count, self.wide_chunk_bytes, self.wide_depth, null);
         }
 
         // TP4 / size > 2: ONE outer reduce-scatter + ONE outer all-gather across the entire wide tensor,
         // driving all `size - 1` TB5 links simultaneously with sliding-window pipelining.
         const chunk = count / self.size;
         const base = chunk * self.size;
+        const pool: ?*WidePool = if (self.n_wires == 1 and chunk * elem_b >= WIDE_POOL_SHARD_MIN_BYTES) self.wide_pool else null;
         if (chunk > 0) {
             var sc_ctx: MeshWideCtx = .{ .grp = self, .wire = w, .use_wide = true, .use_scatter = true };
             const sc_host: WideHost = .{
@@ -4056,7 +4063,7 @@ pub const MeshGroup = struct {
                 .send_buf_fn = MeshWideCtx.sendBuf,
                 .post_send_peer_fn = MeshWideCtx.postSendPeer,
             };
-            return wideAllGatherWith(host, in_ptr, out_ptr, n_bytes, n_bytes, self.wide_chunk_bytes, self.wide_depth, self.wide_pool);
+            return wideAllGatherWith(host, in_ptr, out_ptr, n_bytes, n_bytes, self.wide_chunk_bytes, self.wide_depth, null);
         }
         const window = PIPELINE * MAX_BUFFER_SIZE;
         var off: usize = 0;
@@ -4086,8 +4093,7 @@ pub const MeshGroup = struct {
         };
         const chunk_b = if (use_wide) self.wide_chunk_bytes else MAX_BUFFER_SIZE;
         const depth = if (use_wide) self.wide_depth else PIPELINE;
-        const pool: ?*WidePool = if (use_wide) self.wide_pool else null;
-        try wideAllGatherVarWith(host, local, out_data, offsets, lens, chunk_b, depth, pool);
+        try wideAllGatherVarWith(host, local, out_data, offsets, lens, chunk_b, depth, null);
     }
 
     fn allGatherWire(self: *MeshGroup, w: usize, in_ptr: [*]const u8, out_ptr: [*]u8, n_bytes: usize, stride: usize) !void {
