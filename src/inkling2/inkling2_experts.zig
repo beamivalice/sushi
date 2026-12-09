@@ -6,6 +6,7 @@ const log = @import("../log.zig");
 const safetensors = @import("../safetensors.zig");
 const exl3 = @import("sushi_exl3");
 const owned_weights = @import("../owned_weights.zig");
+const model_weights = @import("../model_weights.zig");
 
 const Ops = mlx_ops.Ops;
 const Arr = mlx.mlx_array;
@@ -163,6 +164,238 @@ pub fn loadLayerExpertsSubset(
     };
     return owned_weights.raggedOwned(s, &.{bank}, .pair_major, null);
 }
+
+/// El pack de expertos de una capa con descriptor de archivo persistente, slabs GPU preasignados y
+/// LRU por experto: `resolve` solo hace `pread` de los expertos que faltan, directo a un slab que
+/// la GPU ya tiene mapeado (sin buffers temporales ni copias extra por token). El fd y la metadata
+/// del archivo (`codebook`/`window`/`k`/`tile_order`, shapes y strides de los 9 tensores) se
+/// parsean una sola vez en `init`.
+pub const LayerSlabCache = struct {
+    gpa: std.mem.Allocator,
+    /// Descriptor abierto en `init` y cerrado en `deinit`.
+    fd: std.c.fd_t,
+    /// Offset en el archivo y stride por experto (bytes) de cada uno de los 9 tensores, en el orden
+    /// `part * 3 + pi` (igual que `owned_weights.raggedOwned`): `0..2` trellis de gate/up/down,
+    /// `3..5` suh y `6..8` svh.
+    offsets: [9]u64,
+    strides: [9]usize,
+    n_experts: u32,
+    hidden: u32,
+    inter: u32,
+    rates: [3]u32,
+    /// Slabs preasignados: `@min(requested_slots, n_experts)` expertos por capa.
+    slots: u32,
+    regions: [9]?*model_weights.MappedRegion,
+    /// Punteros escribibles de cada region (tomados antes de `wrapOwned`; la region vive mientras
+    /// viva el `Ragged`).
+    ptrs: [9][*]u8,
+    rb: exl3.Ragged,
+    slot_of_expert: []i32,
+    expert_of_slot: []i32,
+    last_used: []u64,
+    clock: u64 = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+
+    pub fn init(gpa: std.mem.Allocator, s: mlx.mlx_stream, pack_dir: []const u8, layer: u32, requested_slots: u32) !LayerSlabCache {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const path_z = try std.fmt.allocPrintSentinel(aa, "{s}/layer-{d}.experts.stq.safetensors", .{ pack_dir, layer }, 0);
+        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) return error.FileNotFound;
+        var fd_live = true;
+        errdefer if (fd_live) {
+            _ = std.c.close(fd);
+        };
+        const hdr = try safetensors.readHeaderFd(aa, fd);
+        try checkMeta(&hdr, "codebook", "pair1", error.Inkling2ExpertCodebook);
+        try checkMeta(&hdr, "window", "16", error.Inkling2ExpertWindow);
+        try checkMeta(&hdr, "k", "2", error.Inkling2ExpertRate);
+        try checkMeta(&hdr, "tile_order", "pair_major", error.Inkling2ExpertTileOrder);
+
+        var offsets: [9]u64 = undefined;
+        var strides: [9]usize = undefined;
+        var grids: [3]exl3.group_layout.TileDims = undefined;
+        var n_experts: u32 = 0;
+        for ([_][]const u8{ "gate", "up", "down" }, 0..) |proj, pi| {
+            for ([_][]const u8{ "trellis_pm", "suh", "svh" }, 0..) |leaf, li| {
+                const name = try std.fmt.allocPrint(aa, "model.llm.layers.{d}.mlp.experts.{s}_proj.weight.{s}", .{ layer, proj, leaf });
+                const entry = hdr.find(name) orelse {
+                    log.err("inkling2_experts: missing tensor '{s}'\n", .{name});
+                    return error.Inkling2ExpertMissing;
+                };
+                if (entry.shape.len < 2 or entry.shape[0] <= 0) return error.Inkling2ExpertMissing;
+                const e: usize = @intCast(entry.shape[0]);
+                if (li == 0) {
+                    if (entry.dtype != .uint16 or entry.shape.len > 5) return error.BadExl3Shape;
+                    var wide: [5]u64 = undefined;
+                    for (entry.shape, 0..) |d, i| wide[i] = std.math.cast(u64, d) orelse return error.BadExl3Shape;
+                    grids[pi] = exl3.group_layout.tileDims(.pair_major, wide[0..entry.shape.len]) orelse return error.BadExl3Shape;
+                    if (pi == 0) n_experts = @intCast(e);
+                } else {
+                    if (entry.dtype != .float16 or entry.shape[1] <= 0) return error.BadExl3Shape;
+                }
+                if (e != n_experts) return error.BadExl3Shape;
+                if (entry.nbytes % e != 0) return error.BadExl3Shape;
+                offsets[li * 3 + pi] = @as(u64, @intCast(hdr.data_start)) + entry.offset;
+                strides[li * 3 + pi] = entry.nbytes / e;
+            }
+        }
+        const hidden: u32 = @intCast(grids[0].it * 16);
+        const inter: u32 = @intCast(grids[0].ot * 16);
+        var rates: [3]u32 = undefined;
+        for (0..3) |pi| {
+            rates[pi] = (exl3.format.kFromPackedDim(@intCast(grids[pi].n)) orelse return error.BadExl3Shape).n;
+            const in: usize = if (pi == 2) inter else hidden;
+            const out: usize = if (pi == 2) hidden else inter;
+            if (strides[3 + pi] != in * 2 or strides[6 + pi] != out * 2) return error.BadExl3Shape;
+        }
+        const slots: u32 = @min(requested_slots, n_experts);
+        var regions: [9]?*model_weights.MappedRegion = @splat(null);
+        var regions_tracked = true;
+        errdefer if (regions_tracked) for (regions) |r| if (r) |p| model_weights.destroyRegion(p);
+        for (0..9) |k| regions[k] = try model_weights.ownedRegion(@as(usize, slots) * strides[k]);
+        var ptrs: [9][*]u8 = undefined;
+        for (0..9) |k| ptrs[k] = regions[k].?.ptr;
+        const slot_of_expert = try gpa.alloc(i32, n_experts);
+        @memset(slot_of_expert, -1);
+        const expert_of_slot = gpa.alloc(i32, slots) catch |err| {
+            gpa.free(slot_of_expert);
+            return err;
+        };
+        @memset(expert_of_slot, -1);
+        const last_used = gpa.alloc(u64, slots) catch |err| {
+            gpa.free(slot_of_expert);
+            gpa.free(expert_of_slot);
+            return err;
+        };
+        @memset(last_used, 0);
+        var self: LayerSlabCache = .{
+            .gpa = gpa,
+            .fd = fd,
+            .offsets = offsets,
+            .strides = strides,
+            .n_experts = n_experts,
+            .hidden = hidden,
+            .inter = inter,
+            .rates = rates,
+            .slots = slots,
+            .regions = regions,
+            .ptrs = ptrs,
+            .rb = .{},
+            .slot_of_expert = slot_of_expert,
+            .expert_of_slot = expert_of_slot,
+            .last_used = last_used,
+        };
+        errdefer self.deinit();
+        regions_tracked = false;
+        fd_live = false;
+        var arrays: [9]Arr = @splat(.{ .ctx = null });
+        defer for (arrays) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (0..3) |pi| {
+            const in: c_int = @intCast(if (pi == 2) inter else hidden);
+            const out: c_int = @intCast(if (pi == 2) hidden else inter);
+            const rc: c_int = @intCast(slots);
+            arrays[pi] = try model_weights.wrapOwned(&self.regions[pi], &.{@intCast(@as(usize, slots) * strides[pi] / 2)}, .uint16);
+            arrays[3 + pi] = try model_weights.wrapOwned(&self.regions[3 + pi], &.{ rc, in }, .float16);
+            arrays[6 + pi] = try model_weights.wrapOwned(&self.regions[6 + pi], &.{ rc, out }, .float16);
+        }
+        self.rb = try exl3.Ragged.initPools(s, hidden, inter, &.{.{ .slots = slots, .rates = rates }}, arrays[0..3].*, arrays[3..6].*, arrays[6..9].*);
+        self.rb.tile_major = true;
+        return self;
+    }
+
+    /// Resuelve los expertos a los slots del cache: primero los hits (fijados con el `clock` actual,
+    /// que nunca se desalojan), luego los misses con `pread` directo al slot victima (el vacio, o el
+    /// de `last_used` menor). Precondicion: `experts.len <= slots`, `out_slots.len == experts.len` y
+    /// elementos unicos `< n_experts`. Devuelve el `Ragged` de la capa.
+    pub fn resolve(self: *LayerSlabCache, experts: []const u32, out_slots: []u32) !*const exl3.Ragged {
+        std.debug.assert(experts.len <= self.slots and out_slots.len == experts.len);
+        self.clock += 1;
+        for (experts, out_slots) |e, *o| {
+            const sl = self.slot_of_expert[e];
+            if (sl >= 0) {
+                const us: usize = @intCast(sl);
+                self.last_used[us] = self.clock;
+                o.* = @intCast(sl);
+                self.hits += 1;
+            }
+        }
+        for (experts, out_slots) |e, *o| {
+            if (self.slot_of_expert[e] >= 0) continue;
+            var victim: ?usize = null;
+            for (self.expert_of_slot, 0..) |es, si| {
+                if (es < 0) {
+                    victim = si;
+                    break;
+                }
+            }
+            if (victim == null) {
+                var best: usize = 0;
+                for (1..self.last_used.len) |si| {
+                    if (self.last_used[si] < self.last_used[best]) best = si;
+                }
+                victim = best;
+            }
+            const v = victim.?;
+            if (self.expert_of_slot[v] >= 0) self.slot_of_expert[@intCast(self.expert_of_slot[v])] = -1;
+            for (0..9) |k| {
+                const row = self.ptrs[k][v * self.strides[k] ..][0..self.strides[k]];
+                try preadAll(self.fd, row, self.offsets[k] + @as(u64, e) * self.strides[k]);
+            }
+            self.slot_of_expert[e] = @intCast(v);
+            self.expert_of_slot[v] = @intCast(e);
+            self.last_used[v] = self.clock;
+            o.* = @intCast(v);
+            self.misses += 1;
+        }
+        return &self.rb;
+    }
+
+    /// Fallback cuando `experts.len > slots` (prefill largo con muchos expertos unicos): reutiliza
+    /// el fd y los offsets/strides del cache (sin `open` ni parseo JSON), aloja regiones del tamano
+    /// exacto de `experts.len` y hace `pread` directo a ellas (sin `makeArrayFilled` ni la doble
+    /// copia de `raggedOwned`).
+    pub fn loadSubsetDirect(self: *const LayerSlabCache, _: std.mem.Allocator, s: mlx.mlx_stream, experts: []const u32) !exl3.Ragged {
+        const n = experts.len;
+        var regions: [9]?*model_weights.MappedRegion = @splat(null);
+        errdefer for (regions) |r| if (r) |p| model_weights.destroyRegion(p);
+        for (0..9) |k| regions[k] = try model_weights.ownedRegion(n * self.strides[k]);
+        for (0..9) |k| {
+            const dst = regions[k].?.ptr;
+            for (experts, 0..) |e, i| {
+                try preadAll(self.fd, dst[i * self.strides[k] ..][0..self.strides[k]], self.offsets[k] + @as(u64, e) * self.strides[k]);
+            }
+        }
+        var arrays: [9]Arr = @splat(.{ .ctx = null });
+        defer for (arrays) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (0..3) |pi| {
+            const in: c_int = @intCast(if (pi == 2) self.inter else self.hidden);
+            const out: c_int = @intCast(if (pi == 2) self.hidden else self.inter);
+            const rc: c_int = @intCast(n);
+            arrays[pi] = try model_weights.wrapOwned(&regions[pi], &.{@intCast(n * self.strides[pi] / 2)}, .uint16);
+            arrays[3 + pi] = try model_weights.wrapOwned(&regions[3 + pi], &.{ rc, in }, .float16);
+            arrays[6 + pi] = try model_weights.wrapOwned(&regions[6 + pi], &.{ rc, out }, .float16);
+        }
+        var rb = try exl3.Ragged.initPools(s, self.hidden, self.inter, &.{.{ .slots = @intCast(n), .rates = self.rates }}, arrays[0..3].*, arrays[3..6].*, arrays[6..9].*);
+        rb.tile_major = true;
+        return rb;
+    }
+
+    pub fn deinit(self: *LayerSlabCache) void {
+        self.rb.deinit();
+        for (self.regions) |r| if (r) |p| model_weights.destroyRegion(p);
+        self.gpa.free(self.slot_of_expert);
+        self.gpa.free(self.expert_of_slot);
+        self.gpa.free(self.last_used);
+        _ = std.c.close(self.fd);
+    }
+};
 
 /// Runs Inkling-2's softcapped SwiGLU MoE (`gate_cap = 4`, `up_cap = 25`) over `x` `[T, hidden]`, returning `[T, hidden]` FP32.
 pub fn routed(s: mlx.mlx_stream, rb: *const exl3.Ragged, x: Arr, picks: Arr, weights: Arr) !Arr {
@@ -583,6 +816,96 @@ test "inkling2_experts: layer 0 subset (T=2) == full layer" {
 
 test "inkling2_experts: layer 0 subset (T=40) == full layer" {
     try runSubsetParity(40, "prefill");
+}
+
+/// `LayerSlabCache` de capa 0 con 6 slots: hits, misses y eviccion LRU contra
+/// `loadLayerExpertsSubset` (mismos bytes, diferencia maxima < 1e-5).
+fn runSlabCacheParity(rows: usize) !void {
+    const dir = subsetPackDir() orelse return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var cache = try LayerSlabCache.init(gpa, s, dir, 0, 6);
+    defer cache.deinit();
+    for (cache.rb.storage()) |a| try mlx.check(mlx.mlx_array_eval(a));
+
+    const hf: usize = @intCast(cache.rb.hidden);
+    const topk: usize = 4;
+    var prng = std.Random.DefaultPrng.init(0x51abcde + rows);
+    const rng = prng.random();
+
+    const xf = try gpa.alloc(f32, rows * hf);
+    defer gpa.free(xf);
+    for (xf) |*v| v.* = rng.floatNorm(f32);
+    const weights = try gpa.alloc(f32, rows * topk);
+    defer gpa.free(weights);
+    for (weights) |*w| w.* = 0.05 + rng.float(f32);
+
+    const x_arr = mlx.mlx_array_new_data(xf.ptr, &.{ @intCast(rows), @intCast(hf) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x_arr);
+    const w_arr = mlx.mlx_array_new_data(weights.ptr, &.{ @intCast(rows), @intCast(topk) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(w_arr);
+
+    const steps = [_][]const u32{
+        &.{ 0, 5, 10, 15 }, // 4 misses, 0 hits
+        &.{ 5, 15, 20, 25 }, // 2 hits (5, 15) + 2 misses
+        &.{ 30, 35, 40, 5 }, // 5 sigue en cache; 30/35/40 desalojan los menos usados
+    };
+    const expect_hits = [_]u64{ 0, 2, 3 };
+    const expect_misses = [_]u64{ 4, 6, 9 };
+    const local = try gpa.alloc(u32, cache.n_experts);
+    defer gpa.free(local);
+    const picks = try gpa.alloc(u32, rows * topk);
+    defer gpa.free(picks);
+    const picks_loc = try gpa.alloc(u32, rows * topk);
+    defer gpa.free(picks_loc);
+    const picks_sub = try gpa.alloc(u32, rows * topk);
+    defer gpa.free(picks_sub);
+    const out_slots = try gpa.alloc(u32, 4);
+    defer gpa.free(out_slots);
+
+    for (steps, expect_hits, expect_misses) |experts, want_hits, want_misses| {
+        try std.testing.expect(cache.n_experts > experts[experts.len - 1]);
+        const rb = try cache.resolve(experts, out_slots);
+        try std.testing.expectEqual(want_hits, cache.hits);
+        try std.testing.expectEqual(want_misses, cache.misses);
+        @memset(local, std.math.maxInt(u32));
+        for (experts, out_slots) |e, sl| local[e] = sl;
+        for (0..rows) |r| for (0..topk) |j| {
+            const k = (r + j) % experts.len;
+            const e = experts[k];
+            picks[r * topk + j] = e;
+            picks_loc[r * topk + j] = local[e];
+            picks_sub[r * topk + j] = @intCast(k);
+        };
+        {
+            const p_arr = mlx.mlx_array_new_data(picks_loc.ptr, &.{ @intCast(rows), @intCast(topk) }, 2, .uint32);
+            defer _ = mlx.mlx_array_free(p_arr);
+            const y_cache = try routed(s, rb, x_arr, p_arr, w_arr);
+            defer _ = mlx.mlx_array_free(y_cache);
+            try mlx.check(mlx.mlx_array_eval(y_cache));
+
+            var sub = try loadLayerExpertsSubset(gpa, s, dir, 0, experts);
+            defer sub.deinit();
+            for (sub.storage()) |a| try mlx.check(mlx.mlx_array_eval(a));
+            const p_sub = mlx.mlx_array_new_data(picks_sub.ptr, &.{ @intCast(rows), @intCast(topk) }, 2, .uint32);
+            defer _ = mlx.mlx_array_free(p_sub);
+            const y_sub = try routed(s, &sub, x_arr, p_sub, w_arr);
+            defer _ = mlx.mlx_array_free(y_sub);
+            try mlx.check(mlx.mlx_array_eval(y_sub));
+
+            const cd = (mlx.mlx_array_data_float32(y_cache) orelse return error.Unreadable)[0 .. rows * hf];
+            const sd = (mlx.mlx_array_data_float32(y_sub) orelse return error.Unreadable)[0 .. rows * hf];
+            var max_diff: f32 = 0;
+            for (cd, sd) |c, d| max_diff = @max(max_diff, @abs(c - d));
+            if (max_diff >= 1e-5) std.debug.print("inkling2_experts slab cache (T={d}): max_diff={d:.9}\n", .{ rows, max_diff });
+            try std.testing.expect(max_diff < 1e-5);
+        }
+    }
+}
+
+test "inkling2_experts: LayerSlabCache layer 0 hits y eviccion LRU" {
+    try runSlabCacheParity(2);
 }
 
 fn decodeWeightPairMajor(

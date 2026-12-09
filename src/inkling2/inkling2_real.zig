@@ -30,7 +30,23 @@ pub const StqExperts = struct {
         /// Los expertos del subconjunto en cache (orden del `Ragged` actual), o `null` si `cur` es la
         /// capa entera.
         cur_experts: ?[]const u32 = null,
+    /// Cache LRU multi-capa (`LayerSlabCache`), inicializada perezosamente en el primer acceso a
+    /// cada capa para que los tests de 1 capa no alojen las 48.
+    caches: [inkling2_config.max_layers]?inkling2_experts.LayerSlabCache = @splat(null),
+    /// Fallback de prefill cuando `uniq.len > cache.slots`; liberado antes del siguiente spill y en
+    /// `deinit`.
+    spill: ?exl3.Ragged = null,
+    /// Slabs por capa (`SUSHI_INKLING2_CACHE_SLOTS`, default 192).
+    cache_slots: u32 = 192,
     };
+
+/// Slabs por capa del `LayerSlabCache`: `SUSHI_INKLING2_CACHE_SLOTS` si es un entero valido >= 8,
+/// si no 192 (default, ~50% de los 384 expertos residentes por capa).
+fn cacheSlotsFromEnv() u32 {
+    const raw = std.c.getenv("SUSHI_INKLING2_CACHE_SLOTS") orelse return 192;
+    const n = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch return 192;
+    return if (n >= 8) n else 192;
+}
 
     pub fn init(gpa: std.mem.Allocator, pack: []const u8) !*StqExperts {
         const self = try gpa.create(StqExperts);
@@ -38,6 +54,7 @@ pub const StqExperts = struct {
         const box = try gpa.create(Box);
         errdefer gpa.destroy(box);
         box.* = .{};
+    box.cache_slots = cacheSlotsFromEnv();
         self.* = .{ .gpa = gpa, .pack_dir = pack, .box = box };
         return self;
     }
@@ -45,6 +62,10 @@ pub const StqExperts = struct {
     pub fn deinit(self: *StqExperts) void {
         if (self.box.cur) |*rb| rb.deinit();
         if (self.box.cur_experts) |e| self.gpa.free(e);
+    if (self.box.spill) |*rb| rb.deinit();
+    for (&self.box.caches) |*c| {
+        if (c.*) |*cache| cache.deinit();
+    }
         self.gpa.destroy(self.box);
         self.gpa.destroy(self);
     }
@@ -84,6 +105,24 @@ pub const StqExperts = struct {
         self.box.cur_layer = ul;
         self.box.cur_experts = copy;
         return &self.box.cur.?;
+    }
+
+    /// Los expertos únicos de la capa `l` servidos por el `LayerSlabCache` de la capa: cero copias
+    /// por token cuando `uniq.len <= cache.slots` (solo los expertos que faltan hacen `pread`,
+    /// directo al slab GPU); si hay más únicos que slots, un `loadSubsetDirect` de tamaño exacto
+    /// (reutilizando el fd del cache) que queda en `box.spill`. `out_slots` (len `uniq.len`)
+    /// recibe el slot de cada experto para remapear los picks a índices locales del `Ragged`.
+    pub fn resolve(self: *const StqExperts, s: mlx.mlx_stream, l: usize, uniq: []const u32, out_slots: []u32) !*const exl3.Ragged {
+        if (self.box.caches[l] == null) {
+            self.box.caches[l] = try inkling2_experts.LayerSlabCache.init(self.gpa, s, self.pack_dir, @intCast(l), self.box.cache_slots);
+        }
+        const cache = &self.box.caches[l].?;
+        if (uniq.len <= cache.slots) return try cache.resolve(uniq, out_slots);
+        if (self.box.spill) |*old| old.deinit();
+        const rb = try cache.loadSubsetDirect(self.gpa, s, uniq);
+        for (out_slots, 0..) |*o, i| o.* = @intCast(i);
+        self.box.spill = rb;
+        return &self.box.spill.?;
     }
 };
 
@@ -378,6 +417,19 @@ pub fn generate(
         }
         const tot = @as(f64, @floatFromInt(profile.total_ns)) / @as(f64, @floatFromInt(profile.steps));
         std.debug.print("  {s:<42} {d:8.3} ms/token\n", .{ "total", tot / 1e6 });
+    }
+    if (profile.on) {
+        var hits: u64 = 0;
+        var misses: u64 = 0;
+        for (&experts.box.caches) |c| {
+            if (c) |*cache| {
+                hits += cache.hits;
+                misses += cache.misses;
+            }
+        }
+        const total = hits + misses;
+        const pct = if (total != 0) 100.0 * @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(total)) else 0.0;
+        std.debug.print("inkling2 cache LRU: hits={d} misses={d} hit_rate={d:.1}%\n", .{ hits, misses, pct });
     }
     return tok.decode(a, out_ids.items);
 }

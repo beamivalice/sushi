@@ -329,8 +329,8 @@ fn moeDense(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr) !Arr {
 }
 
 /// The STQ MoE: `prim.route` sobre el gate de la capa, los expertos únicos de la capa en el host,
-/// `StqExperts.subset` (solo esas filas del pack), picks remapeados a índices locales 0..n-1 y
-/// `inkling2_experts.routed` con el `Ragged` del subconjunto.
+/// `StqExperts.resolve` (LRU de slabs GPU por capa: solo los expertos que faltan hacen `pread`),
+/// picks remapeados al slot de cada experto y `inkling2_experts.routed` con ese `Ragged`.
 fn moeStq(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr, experts: *const real.StqExperts) !Arr {
     var scratch = Ops{ .s = outer.s };
     defer scratch.deinit();
@@ -358,11 +358,13 @@ fn moeStq(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr, experts: *
             n_uniq += 1;
         }
     }
-    const rb = try experts.subset(outer.s, l, uniq[0..n_uniq]);
-    try real.profile.lap(4, null); // fase 4: armar el Ragged del subconjunto (pread + subida)
+    const slot_of_uniq = try pa.alloc(u32, n_uniq);
+    defer pa.free(slot_of_uniq);
+    const rb = try experts.resolve(outer.s, l, uniq[0..n_uniq], slot_of_uniq[0..n_uniq]);
+    try real.profile.lap(4, null); // fase 4: resolver el Ragged de la capa (pread de los que faltan)
     const picks_loc = try pa.alloc(u32, picks.len);
     defer pa.free(picks_loc);
-    for (picks, picks_loc) |p, *dst| dst.* = local[p];
+    for (picks, picks_loc) |p, *dst| dst.* = slot_of_uniq[local[p]];
     const p_arr = try o.own(mlx.mlx_array_new_data(picks_loc.ptr, &.{ @intCast(t), k }, 2, .uint32));
     const out = try inkling2_experts.routed(outer.s, rb, x, p_arr, r.weights);
     // El grafo lazy retiene los bancos de la capa hasta evaluarse; evaluar aquí libera el pack de
