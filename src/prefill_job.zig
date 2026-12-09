@@ -63,6 +63,31 @@ pub fn stepChunkWidth(cur_chunk: usize, cap: usize) usize {
     return if (cap > 0) @min(cur_chunk, cap) else cur_chunk;
 }
 
+pub const VisionChunking = struct {
+    vision_chunked: bool,
+    default_chunk: usize,
+    adapt_chunked: bool,
+};
+
+/// Resolves vision chunking and initial chunk width for `PrefillJob.init`.
+/// Static-bill Cooler loads (`static_prefill_chunk != 0`) pin their arena and `idsArray` buffer at
+/// `static_prefill_chunk` (matching `bills_mlx.requestPrefillPick`), so `SUSHI_VISION_CHUNKED=0`
+/// cannot widen `default_chunk` to `loop_end` or disable `vision_rows_consumed` splice tracking.
+pub fn resolveVisionChunking(
+    has_vision: bool,
+    vision_chunked_enabled: bool,
+    static_prefill_chunk: u32,
+    prefill_chunk: usize,
+    loop_end: usize,
+) VisionChunking {
+    const unchunked_vision = has_vision and !vision_chunked_enabled and static_prefill_chunk == 0;
+    return .{
+        .vision_chunked = has_vision and !unchunked_vision,
+        .default_chunk = if (unchunked_vision) loop_end else prefill_chunk,
+        .adapt_chunked = !unchunked_vision,
+    };
+}
+
 /// A prompt's prefill as a resumable cursor: `init` reserves and plans, each `step` forwards one chunk of the prefix,
 /// and `finish` forwards the final span and hands the state to the Generator. `deinit` is idempotent and frees what
 /// the job still holds: everything before `finish` returned a Generator, its scratch after.
@@ -356,11 +381,6 @@ pub const PrefillJob = struct {
         // ssmSnapshotBackoff), and the final forward covers the held-back
         // tail + the last token in the same weight sweep.
         var final_start: usize = prompt_ids.len - 1;
-        // Chunked vision prefill (issue #197): placeholder rows consumed by
-        // completed chunks, fed to ctx.vision_splice_offset per forward
-        // (chunk loop AND final-span forward). Stays 0 on the kill-switch arm
-        // so that path is byte-identical to the old whole-prompt behavior.
-        const vision_chunked = has_vision and prefill_plan.visionChunkedPrefillEnabled();
         var adapt_state: mtp_plan.AdaptiveWidthState = .{
             .width_min = @intCast(PREFILL_CHUNK),
             .width_max = @intCast(PREFILL_CHUNK),
@@ -376,8 +396,10 @@ pub const PrefillJob = struct {
         const loop_end = prefix_len - snapshot_backoff;
         // Vision prompts chunk like text (issue #197) — the splice offset
         // below keeps the row scatter chunk-exact. Kill switch restores
-        // the whole-prompt forward.
-        const default_chunk = if (has_vision and !vision_chunked) loop_end else PREFILL_CHUNK;
+        // the whole-prompt forward only on non-static-bill loads (`static_prefill_chunk == 0`).
+        const vc = resolveVisionChunking(has_vision, prefill_plan.visionChunkedPrefillEnabled(), xfm.config.static_prefill_chunk, PREFILL_CHUNK, loop_end);
+        const vision_chunked = vc.vision_chunked;
+        const default_chunk = vc.default_chunk;
 
         // Every request bounds its caches at its last row before anything writes, a one-token tail (a full hot-cache
         // match) as much as a prompt: an unbound cache cannot grow (`KVCache.grownCapacity`). A grow is not in place,
@@ -399,7 +421,7 @@ pub const PrefillJob = struct {
         // Per-chunk adaptive width: the first chunk runs the arch's widest width, and every
         // boundary re-asks the same estimator. `cap_adapt` is the widest this arch forwards
         // for this prompt, never wider than `ssm_cp_stride`.
-        const adapt_chunked = !(has_vision and !vision_chunked);
+        const adapt_chunked = vc.adapt_chunked;
         // The scaled tail-merge bound reads the arch predicate, never `width_priced` (priced process-wide).
         const width_is_adaptive = adapt_chunked and options.adaptive_chunk_width;
         const bounds = @import("bills_ledger.zig").chunkBoundsOf(&xfm.config);
@@ -1716,4 +1738,43 @@ test "prefill_job: stepChunkWidth drops to interleave_chunk beside decoders and 
         pos = end;
     }
     try testing.expectEqualSlices(usize, &.{ 8192, 2048, 2048, 8192, 8192 }, &widths);
+}
+
+test "prefill_job: SUSHI_VISION_CHUNKED=0 respects static_prefill_chunk and keeps vision splice chunked" {
+    const loop_end: usize = 20_000; // exceeds 16384 Cooler ids_rows limit
+
+    // Static-bill Cooler load (static_prefill_chunk = 4096): kill switch must NOT widen to loop_end
+    // and must keep vision_chunked = true so vision_rows_consumed advances across chunks.
+    const static_vc = resolveVisionChunking(true, false, 4096, 4096, loop_end);
+    try testing.expect(static_vc.vision_chunked);
+    try testing.expectEqual(@as(usize, 4096), static_vc.default_chunk);
+    try testing.expect(static_vc.adapt_chunked);
+
+    var pos: usize = 0;
+    var chunks: usize = 0;
+    while (pos < loop_end) {
+        const end = prefill_plan.chunkEndFor(true, pos, loop_end, static_vc.default_chunk, false, 0, 0, false);
+        try testing.expect(end > pos);
+        try testing.expect(end - pos <= 4096);
+        pos = end;
+        chunks += 1;
+    }
+    try testing.expectEqual(@as(usize, 5), chunks);
+
+    // Non-static-bill load (static_prefill_chunk == 0): kill switch still restores whole-prompt forward.
+    const dynamic_vc = resolveVisionChunking(true, false, 0, 4096, loop_end);
+    try testing.expect(!dynamic_vc.vision_chunked);
+    try testing.expectEqual(loop_end, dynamic_vc.default_chunk);
+    try testing.expect(!dynamic_vc.adapt_chunked);
+
+    // Default chunked vision (enabled = true) and text-only prompts behave identically.
+    const default_vc = resolveVisionChunking(true, true, 0, 4096, loop_end);
+    try testing.expect(default_vc.vision_chunked);
+    try testing.expectEqual(@as(usize, 4096), default_vc.default_chunk);
+    try testing.expect(default_vc.adapt_chunked);
+
+    const text_vc = resolveVisionChunking(false, false, 4096, 4096, loop_end);
+    try testing.expect(!text_vc.vision_chunked);
+    try testing.expectEqual(@as(usize, 4096), text_vc.default_chunk);
+    try testing.expect(text_vc.adapt_chunked);
 }

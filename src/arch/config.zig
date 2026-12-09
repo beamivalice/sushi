@@ -60,6 +60,8 @@ pub const Facts = struct {
     prefill_start_width: u32 = 0,
     /// `prefill_start_width` by the GPU's name (`chip.chipBrand()`), where it is set.
     prefill_start_width_of: ?*const fn (chip: []const u8) u32 = null,
+    /// Hard upper bound on this arch's prefill chunk width in rows (e.g. a fixed numerics cap); 0 = uncapped beyond `prefill_plan.boundedPrefillChunk`.
+    prefill_chunk_ceiling: u32 = 0,
     /// A load on the static bill fixes its prefill chunk once, within `--prefill-chunk-min`/`--prefill-chunk-max` (D4):
     /// this is the widest forward it runs, in rows. 0 = not on the static bill (its chunk is chosen as before).
     static_chunk_max: u32 = 0,
@@ -199,6 +201,11 @@ pub fn hasDraftRerank(config: *const model.ModelConfig) bool {
 /// it is not, or the config is unclaimed.
 pub fn staticChunkMax(config: *const model.ModelConfig) u32 {
     return if (facts(config)) |f| f.static_chunk_max else 0;
+}
+
+/// Hard upper bound on this arch's prefill chunk width in rows (`Facts.prefill_chunk_ceiling`); 0 = uncapped.
+pub fn prefillChunkCeiling(config: *const model.ModelConfig) u32 {
+    return if (facts(config)) |f| f.prefill_chunk_ceiling else 0;
 }
 
 /// The arch's `Facts.interleave_chunk`; 0 for an unclaimed config.
