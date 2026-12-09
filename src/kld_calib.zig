@@ -33,6 +33,14 @@ pub fn writeAll(fd: std.c.fd_t, bytes: []const u8) !void {
     }
 }
 
+fn isFullFsyncUnsupported(err: c_int) bool {
+    const is_notsup = if (comptime @hasField(std.c.E, "NOTSUP")) err == @backingInt(std.c.E.NOTSUP) else false;
+    return is_notsup or
+        err == @backingInt(std.c.E.OPNOTSUPP) or
+        err == @backingInt(std.c.E.INVAL) or
+        err == @backingInt(std.c.E.NOTTY);
+}
+
 fn syncFd(fd: std.c.fd_t) bool {
     if (comptime !builtin.is_test and @hasDecl(std.c.F, "FULLFSYNC")) {
         while (true) {
@@ -41,10 +49,7 @@ fn syncFd(fd: std.c.fd_t) bool {
             if (err == @backingInt(std.c.E.INTR)) continue;
             // Fall back to fsync only when the volume/descriptor does not support F_FULLFSYNC;
             // surface genuine I/O or bad-fd errors directly instead of letting fsync mask them.
-            if (err != @backingInt(std.c.E.NOTSUP) and
-                err != @backingInt(std.c.E.OPNOTSUPP) and
-                err != @backingInt(std.c.E.INVAL) and
-                err != @backingInt(std.c.E.NOTTY)) return false;
+            if (!isFullFsyncUnsupported(err)) return false;
             break;
         }
     }
@@ -689,4 +694,9 @@ test "kld_layer_major: restoredEntropy preserves exact entropy_mean, propagates 
     try t.expectError(error.LayerMajorSyncFailed, fullSyncPath(missing_path));
     try t.expectError(error.CalibCaptureWriteFailed, fullSync(-1));
     try t.expectError(error.LayerMajorSyncFailed, fullSyncLog(-1));
+    try t.expect(isFullFsyncUnsupported(@backingInt(std.c.E.OPNOTSUPP)));
+    try t.expect(isFullFsyncUnsupported(@backingInt(std.c.E.INVAL)));
+    try t.expect(isFullFsyncUnsupported(@backingInt(std.c.E.NOTTY)));
+    try t.expect(!isFullFsyncUnsupported(@backingInt(std.c.E.IO)));
+    try t.expect(!isFullFsyncUnsupported(@backingInt(std.c.E.BADF)));
 }
