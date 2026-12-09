@@ -632,6 +632,11 @@ pub fn buildPixelValuesVideo(
     }
 }
 
+/// The most temporal slots a still image's `pixel_values` can duplicate its
+/// single frame into: the `reps` stack array below is this long, and every
+/// config that reaches `buildPixelValues` bounds `tps` to it.
+pub const MAX_TEMPORAL_PATCH = 8;
+
 /// Build one still IMAGE's `pixel_values` — the `tps` slots the Conv3d-as-Linear
 /// weight expects are filled by duplicating the single frame, per Qwen's own
 /// image processor (there is no second real frame for a still image). Thin
@@ -646,8 +651,13 @@ pub fn buildPixelValues(
     tps: u32,
     merge: u32,
 ) void {
-    std.debug.assert(tps <= 8);
-    var reps: [8][]const f32 = undefined;
+    // A `tps` outside 1..MAX_TEMPORAL_PATCH has no Conv3d weight to match it and
+    // would write past `reps`; zero the buffer instead of corrupting the stack.
+    if (tps == 0 or tps > MAX_TEMPORAL_PATCH) {
+        @memset(out, 0);
+        return;
+    }
+    var reps: [MAX_TEMPORAL_PATCH][]const f32 = undefined;
     for (0..tps) |i| reps[i] = img_chw;
     buildPixelValuesVideo(out, reps[0..tps], C, rh, rw, patch, merge);
 }
@@ -994,6 +1004,23 @@ test "qwen buildPixelValues merge-order + [C,tps,py,px] feature layout" {
         11, 11, 111, 111, 211, 211, // token3 row1col1
     };
     try std.testing.expectEqualSlices(f32, &expect, pv);
+}
+
+test "buildPixelValues zeroes its output for a temporal patch size outside 1..8 instead of overflowing the stack" {
+    // `reps` holds MAX_TEMPORAL_PATCH slots: a tps of 9 wrote a ninth entry past
+    // the array (a stack smash in ReleaseFast, a panic in ReleaseSafe).
+    const C: u32 = 3;
+    const rh: u32 = 2;
+    const rw: u32 = 2;
+    const img: [3 * 2 * 2]f32 = @splat(1);
+    const zeroed: [4 * 3 * 9]f32 = @splat(0);
+    var out: [4 * 3 * 9]f32 = @splat(-1);
+    buildPixelValues(&out, &img, C, rh, rw, 1, 9, 1);
+    try std.testing.expectEqualSlices(f32, &zeroed, &out);
+    // tps = 0 has no Conv3d slot to fill either.
+    var none: [3]f32 = @splat(-1);
+    buildPixelValues(&none, &img, C, rh, rw, 1, 0, 1);
+    try std.testing.expectEqualSlices(f32, zeroed[0..3], &none);
 }
 
 test "qwen buildPixelValuesVideo reads REAL per-frame data, not one frame duplicated" {

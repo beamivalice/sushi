@@ -66,10 +66,13 @@ fn parseMimoVision(c: *ModelConfig, obj: std.json.ObjectMap) !void {
     c.qv_temporal_patch = try mimoUint(vc, "temporal_patch_size", 2);
     c.mvit_window = try mimoUint(vc, "visual_token_window_size", 0);
     c.mvit_sinks = try mimoBool(vc, "use_sink", false);
+    // `applyRope` `@divExact`s the head dim in half and `buildRope` fills it in
+    // quarters, so it must be a multiple of 4; `buildPixelValues` holds one
+    // temporal slot per `qv_temporal_patch`, so that stays within 1..8.
     if (c.qv_depth == 0 or c.qv_depth > MAX_VISION_LAYERS or c.qv_hidden == 0 or c.qv_heads == 0 or
-        c.qv_head_dim == 0 or c.mvit_kv_heads == 0 or c.qv_heads % c.mvit_kv_heads != 0 or
+        c.qv_head_dim == 0 or c.qv_head_dim % 4 != 0 or c.mvit_kv_heads == 0 or c.qv_heads % c.mvit_kv_heads != 0 or
         c.qv_intermediate == 0 or c.qv_out_hidden != c.hidden_size or c.qv_patch == 0 or c.qv_merge == 0 or
-        c.qv_temporal_patch == 0 or c.mvit_window == 0)
+        c.qv_temporal_patch == 0 or c.qv_temporal_patch > 8 or c.mvit_window == 0)
         return error.UnsupportedMimoV2Config;
 
     var full: [MAX_VISION_LAYERS]bool = @splat(false);
@@ -318,6 +321,32 @@ test "mimo_v2 config refuses a MiMo-ViT whose block tables disagree with its dep
         defer testing.allocator.free(json);
         try expectError(error.UnsupportedMimoV2Config, parseConfigFromJson(testing.allocator, json));
     }
+}
+
+test "mimo_v2 config bounds the ViT temporal patch size and head dim" {
+    try built();
+    // `buildPixelValues` keeps at most 8 temporal slots, so a checkpoint asking
+    // for more (or none) would overflow its stack array.
+    for ([_][]const u8{ "\"temporal_patch_size\": 0", "\"temporal_patch_size\": 9" }) |bad| {
+        const json = try std.mem.replaceOwned(u8, testing.allocator, MIMO_V2_VISION_JSON, "\"temporal_patch_size\": 2", bad);
+        defer testing.allocator.free(json);
+        try expectError(error.UnsupportedMimoV2Config, parseConfigFromJson(testing.allocator, json));
+    }
+    // `applyRope` `@divExact`s the head dim in half and `buildRope` fills it in
+    // quarters, so a head dim that is not a multiple of 4 leaves lanes unwritten.
+    for ([_]u32{ 62, 66 }) |bad| {
+        const rep = try std.fmt.allocPrint(testing.allocator, "\"num_heads\": 4, \"qk_channels\": {d},", .{bad});
+        defer testing.allocator.free(rep);
+        const json = try std.mem.replaceOwned(u8, testing.allocator, MIMO_V2_VISION_JSON, "\"num_heads\": 4,", rep);
+        defer testing.allocator.free(json);
+        try expectError(error.UnsupportedMimoV2Config, parseConfigFromJson(testing.allocator, json));
+    }
+    // The bounds themselves are accepted: 8 temporal slots and a 4-multiple head dim.
+    const ok_json = try std.mem.replaceOwned(u8, testing.allocator, MIMO_V2_VISION_JSON, "\"temporal_patch_size\": 2", "\"temporal_patch_size\": 8");
+    defer testing.allocator.free(ok_json);
+    const ok = try parseConfigFromJson(testing.allocator, ok_json);
+    try testing.expectEqual(@as(u32, 8), ok.qv_temporal_patch);
+    try testing.expectEqual(@as(u32, 64), ok.qv_head_dim);
 }
 
 test "mimo_v2 config rejects unsupported routing and malformed layer geometry" {

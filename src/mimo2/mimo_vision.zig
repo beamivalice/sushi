@@ -537,6 +537,10 @@ pub const MimoVision = struct {
         defer a.free(cosv);
         const sinv = try a.alloc(f32, count * d);
         defer a.free(sinv);
+        // A head dim that is not a multiple of 4 leaves the tail lanes of every
+        // slot unwritten; zero them so the rope never reads uninitialized memory.
+        @memset(cosv, 0);
+        @memset(sinv, 0);
         for (0..count) |slot| {
             const p: usize = if (order) |o| @intCast(o[slot]) else slot;
             const unit_i = p / (m * m);
