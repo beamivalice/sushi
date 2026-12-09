@@ -122,11 +122,6 @@ pub const AuxSlot = struct {
         vt.append_eval(@ptrCast(&self.raw.storage), vec);
     }
 
-    pub fn zeroFixed(self: *AuxSlot) void {
-        const vt = self.raw.vtable orelse return;
-        vt.zero_fixed(@ptrCast(&self.raw.storage));
-    }
-
     pub fn freeFixed(self: *AuxSlot) void {
         const vt = self.raw.vtable orelse return;
         vt.free_fixed(@ptrCast(&self.raw.storage));
@@ -487,23 +482,6 @@ pub fn ssmFreeSpecCapture(entry: *SSMCacheEntry) void {
     }
     entry.spec_ple_len = 0;
     entry.aux_ext.freeSpecCapture();
-}
-
-/// Clear Cooler fixed-buffer handles without releasing them (for non-owning struct copies).
-pub fn ssmZeroFixed(entry: *SSMCacheEntry) void {
-    entry.conv_fixed = .{ null, null };
-    entry.conv_turn = 0;
-    entry.ssm_fixed = .{ null, null };
-    entry.ssm_turn = 0;
-    entry.ple_fixed = .{ null, null };
-    entry.ple_turn = 0;
-    entry.spec_state_fixed = null;
-    entry.spec_conv_fixed = null;
-    entry.spec_ple_fixed = null;
-    entry.spec_a_fixed = null;
-    entry.spec_b_fixed = null;
-    entry.spec_ab_fixed = null;
-    entry.aux_ext.zeroFixed();
 }
 
 /// Release and null all Cooler fixed buffers held on `entry`.

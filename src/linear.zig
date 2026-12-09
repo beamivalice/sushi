@@ -209,10 +209,6 @@ pub const Linear = union(enum) {
         };
     }
 
-    pub fn isPresent(self: *const Linear) bool {
-        return self.* != .absent;
-    }
-
     /// `x @ W`, in the numbers the kind's path has always given.
     pub fn apply(self: *const Linear, ctx: Ctx, x: mlx.mlx_array) !mlx.mlx_array {
         return self.applyImpl(ctx, x, null, true);

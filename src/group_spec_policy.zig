@@ -1560,10 +1560,6 @@ pub const GroupSchedState = struct {
     /// Feeds a post-draft plain fallback from a zero-draft copy tick (`all_copy` in `.rounds`) into `cost`
     /// and advances gate clocks via `observeLookup`, preserving `plain_gain_streak` so tick-8
     /// `maybeProbePlainGain` can fire and recover from a transient `row_ms` spike.
-    pub fn observePlainLookup(self: *GroupSchedState, n: usize, ms: f64, epoch_moved: bool) void {
-        self.observePlainLookupWithFill(n, ms, null, epoch_moved);
-    }
-
     pub fn observePlainLookupWithFill(self: *GroupSchedState, n: usize, ms: f64, fill_ms: ?f64, epoch_moved: bool) void {
         self.predraft_probed = false;
         if (epoch_moved or n == 0 or n > max_rows) return;

@@ -880,15 +880,6 @@ pub fn stableSort(comptime T: type, items: []T, scratch: []T, ctx: anytype, comp
     }
 }
 
-fn toF(n: anytype) f64 {
-    @setRuntimeSafety(true);
-    return switch (n) {
-        .int => |i| @floatFromInt(i),
-        .float => |f| f,
-        .big => |t| bigToFloat(t),
-    };
-}
-
 /// Python truth.
 pub fn truthy(v: Value) bool {
     @setRuntimeSafety(true);

@@ -481,12 +481,6 @@ pub fn table(f: Family) Table {
     return merge(f, publishedEdits(f));
 }
 
-/// The default word the file names for this arch's family, if it names one.
-pub fn fileDefault(model_type: []const u8) ?Effort {
-    const snap = snapshot();
-    return fileDefaultIn(&snap, model_type);
-}
-
 pub fn fileDefaultIn(snap: *const Snapshot, model_type: []const u8) ?Effort {
     return snap[@backingInt(Family.of(model_type) orelse return null)].default;
 }

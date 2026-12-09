@@ -896,13 +896,6 @@ pub fn promptTailOpensThink(tail: []const u8) bool {
     return endsWithThinkOpenTag(trimmed) != null;
 }
 
-/// Narrow form used by generation-side phase switches: armed against the bare
-/// `</think>` boundary only.
-pub fn promptTailOpensBareThink(tail: []const u8) bool {
-    const trimmed = std.mem.trimEnd(u8, tail, "\n\r\t ");
-    return std.mem.endsWith(u8, trimmed, "<think>");
-}
-
 /// Which reasoning opener a rendered generation prompt ENDS with (trailing
 /// whitespace ignored): a bare `<think>`, or nothing. Generation-side protocol
 /// resolution consumes this.

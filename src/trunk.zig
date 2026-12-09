@@ -1221,7 +1221,6 @@ fn scanAffinePrefillProfile(
     pub const ladderStep = trunk_ops.ladderStep;
     pub const ladderStepMulti = trunk_ops.ladderStepMulti;
     pub const prefillEvalCadence = trunk_ops.prefillEvalCadence;
-    pub const clearCompiledClosures = trunk_ops.clearCompiledClosures;
     pub const bindOwnRows = trunk_ops.bindOwnRows;
     pub const warmupTrunk = trunk_ops.warmupTrunk;
     pub const SpecWarmSlot = trunk_ops.SpecWarmSlot;
@@ -1244,7 +1243,6 @@ fn scanAffinePrefillProfile(
     pub const ropeCosSinFromFreqs = trunk_ops.ropeCosSinFromFreqs;
     pub const ropeApplyCosSin = trunk_ops.ropeApplyCosSin;
     pub const mtpProjectionRows = trunk_ops.mtpProjectionRows;
-    pub const buildMropeCosSin = trunk_ops.buildMropeCosSin;
     pub const MropeCosSin = trunk_ops.MropeCosSin;
     pub const mropeCosSinAt = trunk_ops.mropeCosSinAt;
     pub const yarnActive = trunk_ops.yarnActive;

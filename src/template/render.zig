@@ -225,12 +225,6 @@ pub const Renderer = struct {
         return .{ .list = l };
     }
 
-    pub fn newString(self: *Renderer, text: Str) Failure!Value {
-        @setRuntimeSafety(true);
-        try self.charge(text.bytes.len);
-        return .{ .string = text };
-    }
-
     /// Python `str(v)`, its bytes taking the strictest origin of the strings in `v`.
     pub fn toText(self: *Renderer, v: Value) Failure!Str {
         @setRuntimeSafety(true);

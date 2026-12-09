@@ -221,36 +221,6 @@ pub const IDX_SCORE_DOT =
     \\for (int h = 0; h < IH_CAP; ++h) { if (h >= IH) break; s += (float(w[l * IH + h]) * wsc[0]) * metal::max(dots[h], 0.0f); }
 ;
 
-/// `IDX_SCORE_SECOND` with q in four-wide rows, for `IDX_SCORE_DOT4`.
-pub const IDX_SCORE_SECOND4 =
-    \\threadgroup float4 qs[IH * IHD / 4];
-    \\for (uint k = tid; k < IH * IHD / 4; k += tgn) {
-    \\  const device float* qp = q + size_t(l) * IH * IHD + 4 * k;
-    \\  qs[k] = float4(qp[0], qp[1], qp[2], qp[3]);
-    \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\if (n >= nb) return;
-    \\float dots[IH];
-    \\for (int h = 0; h < IH; ++h) dots[h] = 0.0f;
-;
-
-/// `IDX_SCORE_DOT` reading four channels of q a threadgroup load: each head still adds channel j, j + 1, j + 2, j + 3 in
-/// that order, so the scores keep their bits.
-pub const IDX_SCORE_DOT4 =
-    \\for (int j = 0; j < IHD; j += 4) {
-    \\  const float k0 = KEY(j), k1 = KEY(j + 1), k2 = KEY(j + 2), k3 = KEY(j + 3);
-    \\  for (int h = 0; h < IH; ++h) {
-    \\    const float4 qv = qs[(h * IHD + j) / 4];
-    \\    dots[h] += qv.x * k0;
-    \\    dots[h] += qv.y * k1;
-    \\    dots[h] += qv.z * k2;
-    \\    dots[h] += qv.w * k3;
-    \\  }
-    \\}
-    \\float s = 0.0f;
-    \\for (int h = 0; h < IH; ++h) s += (float(w[l * IH + h]) * wsc[0]) * metal::max(dots[h], 0.0f);
-;
-
 pub const IDX_SCORE_TAIL =
     \\const int seen = (meta[0] + l + 1) / meta[1];
     \\scores[size_t(l) * nb + n] = n < seen ? s : -INFINITY;

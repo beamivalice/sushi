@@ -719,14 +719,10 @@ pub const Buffer = struct {
         send(void, b.raw, "release", .{});
     }
 
-    /// One more holder of the buffer, who lets go with `unretain`.
+    /// One more holder of the buffer, who lets go with `release`.
     pub fn retain(b: Buffer) Buffer {
         _ = send(id, b.raw, "retain", .{});
         return b;
-    }
-
-    pub fn unretain(b: Buffer) void {
-        send(void, b.raw, "release", .{});
     }
 };
 
