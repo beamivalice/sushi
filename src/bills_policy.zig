@@ -1015,11 +1015,6 @@ pub fn ssmResidentCap(config: *const model_mod.ModelConfig) ?u64 {
     return archHook("residentCheckpointCap", u64, config, .{});
 }
 
-/// The recurrent states a speculative round's capture keeps past the new state, by the arch's rule.
-pub fn roundCaptureBytes(config: *const model_mod.ModelConfig) u64 {
-    return (archHook("roundCaptureStates", u64, config, .{}) orelse 0) *| config.ssmCheckpointBytes();
-}
-
 /// On a Cooler load each cache buffer is held at its pool size class: at least a 16 KiB page for small buffers
 /// (`pool_class.poolBytes`) and at most a sixteenth over its bytes for multi-buffer sums or large buffers.
 pub fn pooledCacheBytes(config: *const model_mod.ModelConfig, bytes: u64) u64 {

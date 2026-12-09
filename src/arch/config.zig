@@ -212,15 +212,6 @@ pub fn staticChunkDefault(config: *const model.ModelConfig) u32 {
     return if (f.static_chunk_default != 0) f.static_chunk_default else f.static_chunk_max;
 }
 
-/// The model types whose loads are on the static bill, for the refusal of their flags elsewhere.
-pub const static_bill_types = blk: {
-    var out: []const u8 = "";
-    for (std.meta.tags(Tag)) |t| if (registry.Mod(t).config_facts.static_chunk_max != 0) {
-        out = out ++ (if (out.len == 0) "" else ", ") ++ registry.Mod(t).model_types[0];
-    };
-    break :blk out;
-};
-
 /// The `mtp_head_markers` of every built arch that declares any.
 pub const mtp_head_markers = blk: {
     var out: []const []const u8 = &.{};

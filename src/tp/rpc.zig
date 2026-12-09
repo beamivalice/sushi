@@ -180,9 +180,6 @@ pub const Header = extern struct {
     pub const flag_ablate: u32 = 1 << 1;
     pub const flag_prev_finish: u32 = 1 << 2;
     pub const flag_prev_record: u32 = 1 << 3;
-    pub const flag_greedy_head: u32 = 1 << 4;
-    pub const flag_state_only: u32 = 1 << 5;
-    pub const flag_verify_open: u32 = 1 << 6;
 
     pub const words = @sizeOf(Header) / 4;
 
@@ -200,18 +197,6 @@ pub const Header = extern struct {
 
     pub fn prevFinishRecord(self: Header) bool {
         return (self.flags & flag_prev_record) != 0;
-    }
-
-    pub fn hasGreedyHead(self: Header) bool {
-        return (self.flags & flag_greedy_head) != 0;
-    }
-
-    pub fn hasStateOnly(self: Header) bool {
-        return (self.flags & flag_state_only) != 0;
-    }
-
-    pub fn hasVerifyOpen(self: Header) bool {
-        return (self.flags & flag_verify_open) != 0;
     }
 
     pub fn decodeOp(self: Header) error{SushiTpInvalidOp}!Op {

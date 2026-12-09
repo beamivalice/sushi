@@ -863,10 +863,6 @@ fn landSteps(sink: OpSink, ticket: u64) !u64 {
 
 var landings: std.atomic.Value(u64) = .init(0);
 
-/// Ops landed in this process so far: what `SUSHI_TEST_CRASH_AFTER_LANDINGS` counts.
-pub fn landingCount() u64 {
-    return landings.load(.monotonic);
-}
 const CRASH_AFTER_UNINIT: u64 = std.math.maxInt(u64);
 /// `CRASH_AFTER_UNINIT` = not read yet, `0` = disabled, `1..maxInt(u64)-1` = armed count.
 var crash_after_val: std.atomic.Value(u64) = .init(CRASH_AFTER_UNINIT);

@@ -16,7 +16,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-kv-cache](engine-k
 | `src/prefix_cache_index.zig`, `src/prefix_cache_evict.zig`, `src/prefix_cache_commit.zig` | Hot prefix cache focused modules: RAM lookup/restore (resetting target cache on failed spec clamp or `QsaHistoryGap`) & digests; takeover/checkout, trim math (skipping released checkpoints on all arms, strict reclaim progress) & eviction; commit, SSD spill/flush & checkpoint donors |
 | `src/scheduler/prefix_ops.zig` | Scheduler-level commit, SSD-only/Cooler `shrinkForCommit` guard (`hc.ram_enabled`), `finalizeSlotOnce`, and state release orchestration |
 | `src/ssm_cache.zig` | Shared GDN/SSM checkpoint capture, RAM/disk checkpoint retention, and type-erased `ReplaySlot`/`AuxSlot`/`AuxHooks` seams (QSA accelerator state lives in `src/qwen4/qwen4_qsa_state.zig`) |
-| `src/live_points.zig` | Live restore-point tracking (`onDisk`, `markOnDisk`, `anyUnflushed`, `write`, `releaseOffGrid`, `flush`) shared by DeepSeek-V4.1, Hy4-Flash, and Step-5 |
+| `src/live_points.zig` | Live restore-point tracking (`onDisk`, `markOnDisk`, `anyUnflushedFrom`, `write`, `releaseOffGrid`, `flush`) shared by DeepSeek-V4.1, Hy4-Flash, and Step-5 |
 | `src/arch/prefix_controller.zig` | Unified arch-agnostic restore-point & seat prefix controller (`Lives`, `Controller`, `EngineBridge`, pure cursor/point invariants, seat lifecycle, write-through, flush, rollback, and whole/stepped SSD restore `DiskJob`), host-tier tested |
 | `src/kv_disk_cache.zig` | SSD tier struct, public types, lifecycle, and method delegations (`--prefix-cache-disk`) |
 | `src/kv_disk_restore.zig`, `src/kv_disk_persist.zig`, `src/kv_disk_index.zig` | SSD tier focused modules: lookup & restore; commit/chunk/sidecar/ring/held persistence & donor linking; manifest/scan, poisoning & budget/GC/cut |
@@ -128,8 +128,9 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
   record holds what it would have written. A row the request recomputed (past its restore point) is written, never
   linked. An image turn used to rewrite its whole restored prefix past the first image: 66 MB a turn of a 100k-token
   conversation with a screenshot every other turn, and ~170 MB of row segments per image turn on DeepSeek-V4.1.
-- **`HotPrefixCache.commit_media_chain` is a borrow of the slot's chain**: a consumer takes it first (`takeMediaChain`),
-  before any return, so a path that writes nothing never leaves it for the next request's consumer to apply.
+- **`HotPrefixCache.commit_media_chain` is a borrow of the slot's chain**: the commit takes it first
+  (`prefix_cache_commit`), before any return, so a path that writes nothing never leaves it for the next request's
+  consumer to apply.
 - **A record claims only the media blocks its rows cover** (`truncatedMediaKey`): a write-through chunk, a budget cut,
   a live rollback/flush, or a cancelled prefill that stops between two blocks claims the chain up to the last block
   inside it. Key 0 means no media row at all, which is what lets a text prompt share a record whole. Overclaiming is

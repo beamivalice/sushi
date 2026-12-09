@@ -69,10 +69,6 @@ pub fn ladder() Costs {
     return CostLadder.neutral.costs();
 }
 
-pub fn breakEvenDraftsFor(spec: CostLadder, rows: f32) f32 {
-    return spec.breakEvenDrafts(rows);
-}
-
 /// Accepted drafts per round at which a round of `rows` rows (fractional for a mean) costs the same per
 /// token as a serial step, under the neutral default ladder.
 pub fn breakEvenDrafts(rows: f32) f32 {
