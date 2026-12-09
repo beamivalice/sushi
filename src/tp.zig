@@ -100,7 +100,7 @@ const RdmaJob = struct {
     count: usize = 0,
 };
 
-const WorkerExecFn = *const fn (ctx: ?*anyopaque, job: RdmaJob, stop: *const std.atomic.Value(bool)) anyerror!void;
+const WorkerExecFn = *const fn (ctx: ?*anyopaque, job: RdmaJob, stop: *const std.atomic.Value(bool), ready: *jaccl.ReadySignal) anyerror!void;
 
 const RdmaQueue = struct {
     // Producer/consumer ring indices, fence, park, error, and stop atomics each isolated at
@@ -808,12 +808,13 @@ fn workerLoop(q: *RdmaQueue, gpu_ptr: *const std.atomic.Value(u32), rdma_ptr: *s
             _ = overlap.wait_gpu_ns.fetchAdd(t_gpu -| t_pick, .monotonic);
             _ = overlap.exec_ns.fetchAdd(t_end -| t_gpu, .monotonic);
         };
+        var ready: jaccl.ReadySignal = .{ .ptr = rdma_ptr, .value = target };
         if (gpu_ready and q.err_seq.load(.acquire) == 0 and !q.stop.load(.acquire)) {
             const res = if (q.exec_fn) |efn|
-                efn(q.exec_ctx, job, &q.stop)
+                efn(q.exec_ctx, job, &q.stop, &ready)
             else if (grp) |*g| switch (job.op) {
-                .sum => g.allSum(job.dtype, job.src_ptr, job.dst_ptr, job.count),
-                .all_gather => g.allGather(job.src_ptr, job.dst_ptr, job.count),
+                .sum => g.allSumWithSignal(job.dtype, job.src_ptr, job.dst_ptr, job.count, &ready),
+                .all_gather => g.allGatherWithSignal(job.src_ptr, job.dst_ptr, job.count, &ready),
             } else error.TpNotInitialized;
             res catch |e| {
                 recordQueueError(q, job.seq, e);
@@ -821,7 +822,7 @@ fn workerLoop(q: *RdmaQueue, gpu_ptr: *const std.atomic.Value(u32), rdma_ptr: *s
             };
         }
         if (gpu_ready or q.err_seq.load(.acquire) != 0 or q.stop.load(.acquire)) {
-            rdma_ptr.store(target, .release);
+            ready.fire();
         }
         local_tail += 1;
         q.tail.store(local_tail, .release);
@@ -1626,7 +1627,7 @@ test "tp: M-26 cancelForShutdown and deinit abort wedged worker promptly before 
         gpu_done: std.atomic.Value(u32) = .init(1),
         rdma_done: std.atomic.Value(u32) = .init(0),
 
-        fn exec(ctx_ptr: ?*anyopaque, _: RdmaJob, _: *const std.atomic.Value(bool)) anyerror!void {
+        fn exec(ctx_ptr: ?*anyopaque, _: RdmaJob, _: *const std.atomic.Value(bool), _: *jaccl.ReadySignal) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
             self.entered.store(true, .release);
             // Simulate a worker blocked in RDMA poll waiting on a dead peer with a 30s timeout.
@@ -1720,7 +1721,7 @@ test "tp: M-25 fence epoch rollover and 64-bit doneCached cross 2^32 without har
         completed: std.atomic.Value(u32) = .init(0),
         last_fence_val: std.atomic.Value(u32) = .init(0),
 
-        fn exec(ctx_ptr: ?*anyopaque, job: RdmaJob, _: *const std.atomic.Value(bool)) anyerror!void {
+        fn exec(ctx_ptr: ?*anyopaque, job: RdmaJob, _: *const std.atomic.Value(bool), _: *jaccl.ReadySignal) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
             self.last_fence_val.store(job.fence_val, .release);
             _ = self.completed.fetchAdd(1, .acq_rel);
@@ -2367,7 +2368,7 @@ test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort
         order: [4]u64 = @splat(0),
         order_len: std.atomic.Value(usize) = .init(0),
 
-        fn exec(ctx_ptr: ?*anyopaque, job: RdmaJob, stop: *const std.atomic.Value(bool)) anyerror!void {
+        fn exec(ctx_ptr: ?*anyopaque, job: RdmaJob, stop: *const std.atomic.Value(bool), _: *jaccl.ReadySignal) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
             if (job.seq == 1) {
                 self.started_1.store(true, .release);
@@ -2521,7 +2522,7 @@ test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort
             rdma_done: std.atomic.Value(u32) = .init(0),
             exec_calls: std.atomic.Value(usize) = .init(0),
 
-            fn exec(raw: ?*anyopaque, _: RdmaJob, _: *const std.atomic.Value(bool)) anyerror!void {
+            fn exec(raw: ?*anyopaque, _: RdmaJob, _: *const std.atomic.Value(bool), _: *jaccl.ReadySignal) anyerror!void {
                 const self: *@This() = @ptrCast(@alignCast(raw.?));
                 _ = self.exec_calls.fetchAdd(1, .monotonic);
             }
@@ -2689,7 +2690,7 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
 
         const DrainCtx = struct {
             exec_calls: std.atomic.Value(usize) = .init(0),
-            fn exec(raw: ?*anyopaque, _: RdmaJob, _: *const std.atomic.Value(bool)) anyerror!void {
+            fn exec(raw: ?*anyopaque, _: RdmaJob, _: *const std.atomic.Value(bool), _: *jaccl.ReadySignal) anyerror!void {
                 const self: *@This() = @ptrCast(@alignCast(raw.?));
                 _ = self.exec_calls.fetchAdd(1, .monotonic);
             }
@@ -2759,7 +2760,7 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
 
         const StallCtx = struct {
             entered: std.atomic.Value(bool) = .init(false),
-            fn exec(raw: ?*anyopaque, _: RdmaJob, stop: *const std.atomic.Value(bool)) anyerror!void {
+            fn exec(raw: ?*anyopaque, _: RdmaJob, stop: *const std.atomic.Value(bool), _: *jaccl.ReadySignal) anyerror!void {
                 const self: *@This() = @ptrCast(@alignCast(raw.?));
                 self.entered.store(true, .release);
                 // Block until cancelled by takeDown/stopWorker (simulating a hung/dead peer).
@@ -2852,4 +2853,97 @@ test "RdmaQueue isolates producer, consumer, fence, park and error atomics on di
             try t.expect(line_a != @offsetOf(RdmaQueue, tail_field) / cl);
         }
     }
+}
+
+test "tp: workerLoop early ReadySignal wakeup, idempotent fallback fire, and error-after-early-fire" {
+    const t = std.testing;
+    defer deinit();
+
+    const SigCtx = struct {
+        gpu_done: std.atomic.Value(u32) = .init(4),
+        rdma_done: std.atomic.Value(u32) = .init(0),
+        release_early_job: std.atomic.Value(bool) = .init(false),
+        calls: std.atomic.Value(u32) = .init(0),
+
+        fn exec(ctx_ptr: ?*anyopaque, job: RdmaJob, stop: *const std.atomic.Value(bool), ready: *jaccl.ReadySignal) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            switch (job.seq) {
+                1 => {
+                    // Early ReadySignal wakeup: fire before simulated postRecvBytes finishes.
+                    ready.fire();
+                    while (!self.release_early_job.load(.acquire) and !stop.load(.acquire)) {
+                        std.atomic.spinLoopHint();
+                    }
+                },
+                2 => {
+                    // Fallback fire path: do not call ready.fire(); workerLoop fires after exec returns.
+                },
+                3 => {
+                    // Error-after-early-fire: output written + ready fired, then RX repost fails.
+                    ready.fire();
+                    return error.JacclPostRecvFailed;
+                },
+                else => return error.UnexpectedJob,
+            }
+        }
+
+        fn runWorker(self: *@This()) void {
+            workerLoop(&rdma_queue, &self.gpu_done, &self.rdma_done);
+        }
+    };
+
+    var ctx: SigCtx = .{};
+    size = 2;
+    rank = 0;
+    rdma_seq = 4;
+    rdma_queue = .{
+        .wait_timeout_ns = .init(500 * std.time.ns_per_ms),
+        .rdma_done_override = &ctx.rdma_done,
+        .exec_fn = SigCtx.exec,
+        .exec_ctx = &ctx,
+    };
+    rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true };
+    rdma_queue.ring[1] = .{ .seq = 2, .fence_val = 2, .wait_gpu = true };
+    rdma_queue.ring[2] = .{ .seq = 3, .fence_val = 3, .wait_gpu = true };
+    rdma_queue.ring[3] = .{ .seq = 4, .fence_val = 4, .wait_gpu = true };
+    rdma_queue.head.store(1, .release);
+
+    worker_thread = try std.Thread.spawn(.{}, SigCtx.runWorker, .{&ctx});
+
+    const wake = struct {
+        fn signal() void {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            rdma_queue.park_mu.lockUncancelable(io);
+            rdma_queue.parked.store(0, .release);
+            rdma_queue.park_cv.signal(io);
+            rdma_queue.park_mu.unlock(io);
+        }
+    };
+
+    // 1. Job 1 fires ReadySignal early: rdma_done advances to 1 while q.tail is still 0.
+    while (ctx.rdma_done.load(.acquire) < 1) std.atomic.spinLoopHint();
+    try t.expectEqual(@as(u64, 0), rdma_queue.tail.load(.acquire));
+    // Release simulated postRecvBytes; workerLoop's fallback ready.fire() is idempotent and advances tail.
+    ctx.release_early_job.store(true, .release);
+    while (rdma_queue.tail.load(.acquire) < 1) std.atomic.spinLoopHint();
+    try t.expectEqual(@as(u32, 1), ctx.rdma_done.load(.acquire));
+
+    // 2. Job 2 does not call ready.fire(); workerLoop's fallback fire advances rdma_done to 2.
+    rdma_queue.head.store(2, .seq_cst);
+    wake.signal();
+    while (rdma_queue.tail.load(.acquire) < 2) std.atomic.spinLoopHint();
+    try t.expectEqual(@as(u32, 2), ctx.rdma_done.load(.acquire));
+    try t.expect(!isLost());
+
+    // 3. Job 3 fires early then returns error; Job 4 is skipped (err_seq != 0) yet fallback-fired.
+    rdma_queue.head.store(4, .seq_cst);
+    wake.signal();
+    while (rdma_queue.tail.load(.acquire) < 4) std.atomic.spinLoopHint();
+    try t.expectEqual(@as(u32, 4), ctx.rdma_done.load(.acquire));
+    try t.expectEqual(@as(u32, 3), ctx.calls.load(.acquire));
+    try t.expectEqual(@as(u64, 3), rdma_queue.err_seq.load(.acquire));
+    try t.expectEqual(@as(?anyerror, error.JacclPostRecvFailed), rdma_queue.firstError());
+    try t.expect(isLost());
+    try t.expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 3));
 }

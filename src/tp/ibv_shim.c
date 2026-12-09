@@ -445,6 +445,40 @@ void bf16_sum2_hw(const uint16_t* __restrict a, const uint16_t* __restrict b, ui
 static __attribute__((target("arch=armv8.6-a"), noinline))
 void bf16_sum4_hw(const uint16_t* a, const uint16_t* b, const uint16_t* c, const uint16_t* d, uint16_t* out, size_t n) {
     size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const bfloat16x8_t a0 = vreinterpretq_bf16_u16(vld1q_u16(a + i));
+        const bfloat16x8_t a1 = vreinterpretq_bf16_u16(vld1q_u16(a + i + 8));
+        const bfloat16x8_t b0 = vreinterpretq_bf16_u16(vld1q_u16(b + i));
+        const bfloat16x8_t b1 = vreinterpretq_bf16_u16(vld1q_u16(b + i + 8));
+        const bfloat16x8_t c0 = vreinterpretq_bf16_u16(vld1q_u16(c + i));
+        const bfloat16x8_t c1 = vreinterpretq_bf16_u16(vld1q_u16(c + i + 8));
+        const bfloat16x8_t d0 = vreinterpretq_bf16_u16(vld1q_u16(d + i));
+        const bfloat16x8_t d1 = vreinterpretq_bf16_u16(vld1q_u16(d + i + 8));
+
+        const bfloat16x8_t ab0 = vcvtq_high_bf16_f32(
+            vcvtq_low_bf16_f32(vaddq_f32(vcvtq_low_f32_bf16(a0), vcvtq_low_f32_bf16(b0))),
+            vaddq_f32(vcvtq_high_f32_bf16(a0), vcvtq_high_f32_bf16(b0)));
+        const bfloat16x8_t ab1 = vcvtq_high_bf16_f32(
+            vcvtq_low_bf16_f32(vaddq_f32(vcvtq_low_f32_bf16(a1), vcvtq_low_f32_bf16(b1))),
+            vaddq_f32(vcvtq_high_f32_bf16(a1), vcvtq_high_f32_bf16(b1)));
+
+        const bfloat16x8_t abc0 = vcvtq_high_bf16_f32(
+            vcvtq_low_bf16_f32(vaddq_f32(vcvtq_low_f32_bf16(ab0), vcvtq_low_f32_bf16(c0))),
+            vaddq_f32(vcvtq_high_f32_bf16(ab0), vcvtq_high_f32_bf16(c0)));
+        const bfloat16x8_t abc1 = vcvtq_high_bf16_f32(
+            vcvtq_low_bf16_f32(vaddq_f32(vcvtq_low_f32_bf16(ab1), vcvtq_low_f32_bf16(c1))),
+            vaddq_f32(vcvtq_high_f32_bf16(ab1), vcvtq_high_f32_bf16(c1)));
+
+        const bfloat16x8_t r0 = vcvtq_high_bf16_f32(
+            vcvtq_low_bf16_f32(vaddq_f32(vcvtq_low_f32_bf16(abc0), vcvtq_low_f32_bf16(d0))),
+            vaddq_f32(vcvtq_high_f32_bf16(abc0), vcvtq_high_f32_bf16(d0)));
+        const bfloat16x8_t r1 = vcvtq_high_bf16_f32(
+            vcvtq_low_bf16_f32(vaddq_f32(vcvtq_low_f32_bf16(abc1), vcvtq_low_f32_bf16(d1))),
+            vaddq_f32(vcvtq_high_f32_bf16(abc1), vcvtq_high_f32_bf16(d1)));
+
+        vst1q_u16(out + i, vreinterpretq_u16_bf16(r0));
+        vst1q_u16(out + i + 8, vreinterpretq_u16_bf16(r1));
+    }
     for (; i + 4 <= n; i += 4) {
         const float32x4_t x = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(a + i)));
         const float32x4_t y = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(b + i)));
