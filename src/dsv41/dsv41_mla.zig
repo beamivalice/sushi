@@ -569,7 +569,7 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
             break :blk try sc.ints(lo_h, &.{ ci(Ls), 1 });
         } else none;
         var local_picked: A = undefined;
-        const wide_nax = indexWideNaxOn(sc, ctx, rows, q);
+        const wide_nax = indexWideNaxOn(sc, ctx, rows, Ls, q);
         if (streamsIndex(sc, ctx, Ls, tail_nb)) {
             _ = index_streams.fetchAdd(1, .monotonic);
             const raw_idx = try indexStreamWindowed(sc, rows, key_lo, tail_nb, q, wts, wscale, p0_eff, r, tail_kk, ctx.index_stream_tile, row_lo_local, wide_nax);
@@ -621,7 +621,7 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
     var idx: A = undefined;
     // The scan's top-k launch gives the picks already masked to each query's groups.
     var below = none;
-    const wide_nax = indexWideNaxOn(sc, ctx, rows, q);
+    const wide_nax = indexWideNaxOn(sc, ctx, rows, Ls, q);
     if (masked and mlx.mlx_array_dtype(cand.*) == .int32 and rows.pack != null) {
         const pk = rows.pack.?;
         const keys = try sc.slice(rows.buf.array, 0, 0, nb);
@@ -716,10 +716,11 @@ fn indexNaxOn(ctx: AttnCtx, pk: Rows.Pack, q: A, nb: usize, gather: bool) bool {
 }
 
 /// Whether a wide prefill scan (`Ls > NARROW_ROWS`) uses the direct-FP4 NAX indexer (`indexScoresWideNax` / `indexScoresWideGatherNax`).
-fn indexWideNaxOn(sc: *const Scope, ctx: AttnCtx, rows: *const Rows, q: A) bool {
+fn indexWideNaxOn(sc: *const Scope, ctx: AttnCtx, rows: *const Rows, Ls: usize, q: A) bool {
+    if (Ls <= NARROW_ROWS) return false;
     const pk = rows.pack orelse return false;
     return kernels.indexWideOn() and ctx.fusedOn(sc) and ctx.index_nax and ctx.qat_on and
-        dim(q, 0) > NARROW_ROWS and kernels.indexNaxFits(pk.mode, pk.group, dim(q, 1), dim(q, 2));
+        kernels.indexNaxFits(pk.mode, pk.group, dim(q, 1), dim(q, 2));
 }
 
 /// Whether `indexScores` runs the scalar kernel (a few rows), which reads packed keys as they are.

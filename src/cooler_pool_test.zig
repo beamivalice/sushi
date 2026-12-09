@@ -1517,7 +1517,10 @@ test "cooler contract: a DeepSeek request's row stores are made at its last row 
         fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
             const ld = try contract.heldLoad(D, dir);
-            const prompt = try a.alloc(u32, 3000);
+            // Span at least two prefill chunk boundaries even on high-memory static-bill loads (e.g. 8192-row chunk).
+            const static_chunk: usize = ld.config.static_prefill_chunk;
+            const prompt_len: usize = @max(@as(usize, 3000), static_chunk * 2 + 128);
+            const prompt = try a.alloc(u32, prompt_len);
             defer a.free(prompt);
             for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
             const Log = BoundaryLog(D);
@@ -1525,6 +1528,7 @@ test "cooler contract: a DeepSeek request's row stores are made at its last row 
             var got = try contract.serialPricingWidth(ld, prompt, 1, .{ .temperature = 0.0 }, .{ .pinned_prefill_chunk = 64 }, .{ .ctx = &log, .call = Log.call, .confirm = Log.confirm });
             got.deinit(a);
             if (log.failed) |e| return e;
+            try testing.expect(log.n >= 2);
             const end = try D.rowStores(ld.xfm);
             var grown: usize = 0;
             for (log.stores[0..log.n]) |boundary| {

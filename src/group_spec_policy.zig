@@ -777,7 +777,7 @@ pub const GroupCost = struct {
         } else {
             const f_cap = @max(self.fill_row_ms, 0.25) * @max(self.outlier_cap_mult, 2.0);
             const f_eff = @min(med_f, f_cap);
-            const f_alpha = self.stepAlpha(self.fill_samples);
+            const f_alpha = @max(self.stepAlpha(self.fill_samples), 0.2);
             self.fill_row_ms = (1.0 - f_alpha) * self.fill_row_ms + f_alpha * f_eff;
         }
         return @max(1e-3, verify_only_ms - @min(excess_fill, f_ms));
@@ -864,9 +864,25 @@ pub const GroupCost = struct {
         if (!std.math.isFinite(verify_only_ms) or verify_only_ms <= 0 or total_rows <= n) return;
         if (self.policy.require_measured_plain and self.plain_ms[n] == 0) return;
         const extra_rows = total_rows - n;
-        if (self.policy.guard_sparse_verify and extra_rows < minDenseExtraRows(n)) return;
+        const sparse = self.policy.guard_sparse_verify and extra_rows < minDenseExtraRows(n);
         const base_n = self.plainAt(n);
         const extra: f64 = @floatFromInt(extra_rows);
+        if (sparse) {
+            // Sparse verify rounds (`extra_rows < minDenseExtraRows(n)`) must never inflate `row_ms`
+            // via `1 / extra` jitter amplification, but when `row_ms` is inflated above the measured
+            // narrow slope on at least 2 extra rows, allow downward-only recovery so the allocator
+            // does not deadlock in a sparse width (e.g. `[2, 2, 1, 1]` at c=4) while plain drift is off.
+            if (extra_rows < 2 or (self.cliff_rows > 0 and n <= self.cliff_rows and total_rows > self.cliff_rows)) return;
+            const raw_sample = std.math.clamp((verify_only_ms - base_n) / extra, 0.05, 80.0);
+            if (raw_sample >= self.row_ms) return;
+            self.row_samples +|= 1;
+            const alpha = self.stepAlpha(self.row_samples);
+            self.row_ms = (1.0 - alpha) * self.row_ms + alpha * raw_sample;
+            if (self.cliff_rows > 0 and self.wide_slope_samples == 0) {
+                self.wide_row_ms = self.row_ms;
+            }
+            return;
+        }
         const adj_verify_ms = self.stripExcessFill(n, verify_only_ms, total_rows, fill_ms);
 
         if (self.cliff_rows > 0 and n <= self.cliff_rows and total_rows > self.cliff_rows) {

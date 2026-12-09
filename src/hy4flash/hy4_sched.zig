@@ -1397,8 +1397,13 @@ test "hy4_sched: slotMaxDrafts and groupDraftPlanWidth clamp pre-draftBatch widt
     try testing.expectEqual(@as(usize, 5), slotMaxDrafts(&gen, 5, 16, 2));
     try testing.expectEqual(@as(usize, 2), slotMaxDrafts(&gen, 5, 4, 2));
     try testing.expectEqual(@as(usize, 0), slotMaxDrafts(&gen, 5, 2, 2));
+    // For wide blocks (max_d > 5), the adaptive draftLimit ladder starts at rung 1 (5 drafts)
+    // and climbs to rung 2 (8 drafts), where verify_rows_max - 1 (7) clamps pre-draftBatch.
     gen.drafter_policy.range = Range.of(.{}, 10);
+    try testing.expectEqual(@as(usize, 5), slotMaxDrafts(&gen, 10, 16, 2));
+    gen.drafter_policy.draft_rung = 2;
     try testing.expectEqual(@as(usize, 7), slotMaxDrafts(&gen, 10, 16, 2));
+    gen.drafter_policy.draft_rung = 1;
     gen.drafter_policy.range = Range.of(.{}, 5);
 
     // --mtp-max-depth 2 clamps via drafter_policy.range.max_rows (= 3 => 2 drafts).
