@@ -675,12 +675,11 @@ fn takeDown() void {
         // (Metal 3 unretained CBs and Metal 4 raw gpuAddress residency).
         rdma_queue.stop.store(true, .seq_cst);
         if (rdma_done_buf) |rb| {
-            const base = rdma_queue.fence_epoch_base.load(.acquire);
-            if (rdma_seq > base) {
-                const cur_token: u32 = @truncate(rdma_seq - base);
-                const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rb.bytes().ptr));
-                rdma_ptr.store(cur_token, .release);
-            }
+            // `stopWorker()` has already joined the RDMA worker and `rb` is released immediately after
+            // `core.sync()`: unconditionally publish `maxInt(u32)` so any spinning GPU `fence_wait`
+            // releases immediately even if a pass waited on `seq > rdma_seq` or `rdma_seq <= base`.
+            const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rb.bytes().ptr));
+            rdma_ptr.store(std.math.maxInt(u32), .release);
         }
         core.sync() catch {};
         core.setRdmaSync(null);
