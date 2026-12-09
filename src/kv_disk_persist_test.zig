@@ -3491,3 +3491,193 @@ test "R3S-10: failed writeSpecSidecar on extend preserves prior spec and total_b
     defer loaded.snap.deinit();
     try testing.expectEqual(@as(usize, 496), loaded.base);
 }
+
+test "R2D-03: cutEntryTo on sole inherited resident followed by off-chunk extend preserves exact total_bytes" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-r2d-cut-inh", 0, 512);
+    defer tier.deinit();
+    tier.ssd_first = true;
+    tier.armTestSpace(1 << 40, 2 << 40);
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try fillCache(&cache, s, 1, 1600, 8, 1.0, .float32);
+
+    var tok_donor: [1200]u32 = undefined;
+    for (&tok_donor, 0..) |*t, i| t.* = @intCast(100 + i);
+    var tok_heir: [1500]u32 = undefined;
+    @memcpy(tok_heir[0..1024], tok_donor[0..1024]);
+    for (tok_heir[1024..], 0..) |*t, i| t.* = @intCast(50_000 + i);
+
+    // Donor commits 1200 tokens (3 chunks: 0, 1, 2).
+    _ = try tier.appendCommit(cache.entries, 1200, cache.config, &tok_donor, false, null, s);
+    // Heir shares first 1024 tokens -> inherits chunks 0 and 1 (inherited_chunks = 2).
+    _ = try tier.appendCommit(cache.entries, 1200, cache.config, tok_heir[0..1200], false, null, s);
+    try testing.expectEqual(@as(usize, 2), tier.entryCount());
+    try testing.expectEqual(@as(u32, 2), tier.entries.items[1].inherited_chunks);
+
+    // Evict donor so heir is the sole resident (c0, c1 now nlink == 1, billed in total_bytes).
+    tier.removeAt(0);
+    try testing.expectEqual(@as(usize, 1), tier.entryCount());
+
+    // Cut heir to off-chunk-boundary 700 (keeps chunks 0, 1; chunk 1 is partial).
+    tier.cutEntryTo(0, 700);
+    try testing.expectEqual(@as(u32, 700), tier.entries.items[0].kv_len);
+
+    // Extend heir to 1500: keep = 700 / 512 = 1; rewrites chunk 1 and writes chunk 2.
+    _ = try tier.appendCommit(cache.entries, 1500, cache.config, &tok_heir, false, null, s);
+    try testing.expectEqual(@as(u32, 1500), tier.entries.items[0].kv_len);
+
+    // Removing the sole entry must return total_bytes to exactly 0 (no permanent upward drift).
+    tier.removeAt(0);
+    try testing.expectEqual(@as(usize, 0), tier.entryCount());
+    try testing.expectEqual(@as(u64, 0), tier.total_bytes);
+}
+
+test "R2D-04: writeSpecSidecar failure after segment mutation or shrink preserves consistency" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-r2d-spec-seg", 0, 128);
+    defer tier.deinit();
+    tier.seg_span = 8;
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try fillCache(&cache, s, 1, 768, 8, 0.0, .float32);
+    var tokens: [768]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 77);
+
+    // Commit 512 tokens with a 12-row MTP cache (span=8 -> p00000.safetensors + 4-row spec.safetensors).
+    var mcache1 = try KVCache.init(testing.allocator, 1);
+    defer mcache1.deinit();
+    try fillCache(&mcache1, s, 1, 12, 8, 1.0, .float32);
+    const mtp1: SpecCommit = .{ .entries = mcache1.entries, .step = 12, .config = mcache1.config, .base_pos = 500 };
+    _ = try tier.appendCommitWithSpec(cache.entries, 512, cache.config, tokens[0..512], false, null, null, mtp1, s);
+    const id = tier.entries.items[0].id;
+    try testing.expectEqual(@as(usize, 1), tier.entries.items[0].spec_segs.len);
+    const p0_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/p00000.safetensors", .{ tier.root, id });
+    defer testing.allocator.free(p0_path);
+    try testing.expect(tier.fs.stat(p0_path) != null);
+
+    // Case A: extend with shorter MTP (step = 4 -> n = 0 < prev.own.len = 1), fail saving spec.safetensors.
+    // p00000 must NOT be deleted before spec.safetensors lands, so keepOldSpec remains loadable!
+    var mcache_short = try KVCache.init(testing.allocator, 1);
+    defer mcache_short.deinit();
+    try fillCache(&mcache_short, s, 1, 4, 8, 2.0, .float32);
+    const mtp_short: SpecCommit = .{ .entries = mcache_short.entries, .step = 4, .config = mcache_short.config, .base_pos = 636 };
+    tier.fs.vfs.fail_write_substr = "spec.safetensors";
+    _ = try tier.appendCommitWithSpec(cache.entries, 640, cache.config, tokens[0..640], false, null, null, mtp_short, s);
+    tier.fs.vfs.fail_write_substr = null;
+    try testing.expect(tier.fs.stat(p0_path) != null);
+    try testing.expectEqual(@as(usize, 1), tier.entries.items[0].spec_segs.len);
+    {
+        var loaded = tier.loadSpecSnap(0, .mtp, 1, mcache1.config) orelse return error.TestUnexpectedResult;
+        defer loaded.snap.deinit();
+        try testing.expectEqual(@as(usize, 500), loaded.base);
+    }
+
+    // Case B: extend with mutated p0 (different values -> p0 overwritten), fail saving spec.safetensors.
+    // Because p0 was overwritten, stale spec.safetensors must be invalidated instead of joining mismatched p0 + old spec.
+    var mcache_mut = try KVCache.init(testing.allocator, 1);
+    defer mcache_mut.deinit();
+    try fillCache(&mcache_mut, s, 1, 12, 8, 99.0, .float32);
+    const mtp_mut: SpecCommit = .{ .entries = mcache_mut.entries, .step = 12, .config = mcache_mut.config, .base_pos = 756 };
+    tier.fs.vfs.fail_write_substr = "spec.safetensors";
+    _ = try tier.appendCommitWithSpec(cache.entries, 768, cache.config, tokens[0..768], false, null, null, mtp_mut, s);
+    tier.fs.vfs.fail_write_substr = null;
+    try testing.expect(tier.entries.items[0].spec_mtp == null);
+    try testing.expectEqual(@as(usize, 0), tier.entries.items[0].spec_segs.len);
+    try testing.expect(tier.loadSpecSnap(0, .mtp, 1, mcache1.config) == null);
+}
+
+test "R2D-05: extending donor whose qsa.safetensors is hard-linked preserves total_bytes across heir eviction" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-r2d-qsa-bill", 0, 512);
+    defer tier.deinit();
+    tier.ssd_first = true;
+    tier.enableBackgroundWriter();
+    tier.armTestSpace(1 << 40, 2 << 40);
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try fillCache(&cache, s, 1, 1500, 8, 1.0, .float32);
+
+    var tok_donor: [1500]u32 = undefined;
+    for (&tok_donor, 0..) |*t, i| t.* = @intCast(200 + i);
+    var tok_heir: [1000]u32 = undefined;
+    @memcpy(tok_heir[0..600], tok_donor[0..600]);
+    for (tok_heir[600..], 0..) |*t, i| t.* = @intCast(60_000 + i);
+
+    // Build two checkpoints with QSA pooled banks of different sizes (rows 1000 vs 1500).
+    const mkQsaCp = struct {
+        fn make(alloc: std.mem.Allocator, pos: usize, n_blocks: c_int, stream: mlx.mlx_stream) !trunk.SSMCheckpoint {
+            const layers = try alloc.alloc(trunk.SSMCacheEntrySnapshot, 1);
+            var pooled = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_arange(&pooled, 0, @floatFromInt(n_blocks * 4), 1, .float32, stream));
+            var pooled3 = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_reshape(&pooled3, pooled, &[_]c_int{ 1, n_blocks, 4 }, 3, stream));
+            _ = mlx.mlx_array_free(pooled);
+            var aux = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_arange(&aux, 0, 8, 1, .float32, stream));
+            var aux3 = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_reshape(&aux3, aux, &[_]c_int{ 1, 2, 4 }, 3, stream));
+            _ = mlx.mlx_array_free(aux);
+            try mlx.check(mlx.mlx_array_eval(pooled3));
+            try mlx.check(mlx.mlx_array_eval(aux3));
+            layers[0] = .{
+                .conv_state = mlx.mlx_array_new(),
+                .ssm_state = mlx.mlx_array_new(),
+                .initialized = true,
+                .aux_state = aux3,
+                .qsa_pooled = pooled3,
+                .qsa_ratio = 4,
+                .qsa_rows = @intCast(pos),
+            };
+            return .{ .pos = pos, .layers = layers };
+        }
+    }.make;
+
+    var cp1 = try mkQsaCp(testing.allocator, 1000, 250, s);
+    defer cp1.deinit(testing.allocator);
+    _ = try tier.appendCommit(cache.entries, 1000, cache.config, tok_donor[0..1000], false, &.{cp1}, s);
+    tier.drainWriter();
+    try testing.expect(tier.entries.items[0].qsa_history_bytes > 0);
+
+    // Heir shares 600 tokens with donor (1 whole chunk) and has no newer QSA -> hard-links donor's qsa.safetensors.
+    _ = try tier.appendCommit(cache.entries, 1000, cache.config, &tok_heir, false, null, s);
+    tier.drainWriter();
+    try testing.expectEqual(@as(usize, 2), tier.entryCount());
+    try testing.expect(tier.entries.items[1].inherited_qsa);
+
+    // Donor extends to 1500 tokens with a larger QSA bank, replacing its qsa.safetensors while heir still links the old one.
+    var cp2 = try mkQsaCp(testing.allocator, 1500, 375, s);
+    defer cp2.deinit(testing.allocator);
+    _ = try tier.appendCommit(cache.entries, 1500, cache.config, &tok_donor, false, &.{ cp1, cp2 }, s);
+    tier.drainWriter();
+
+    // Evict heir: total_bytes must equal donor's own bytes (must not under-count by old qsa_history_bytes).
+    tier.removeAt(1);
+    try testing.expectEqual(@as(usize, 1), tier.entryCount());
+    try testing.expectEqual(tier.entries.items[0].bytes, tier.total_bytes);
+
+    // Evict donor: total_bytes returns to 0.
+    tier.removeAt(0);
+    try testing.expectEqual(@as(u64, 0), tier.total_bytes);
+}

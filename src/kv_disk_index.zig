@@ -1876,7 +1876,16 @@ pub fn Ops(comptime DiskTier: type) type {
             var qsa_added: u64 = 0;
             trimOrInvalidateQsaOnCutAt(self.allocator, &self.fs, self.seg_span, e, &ep_dir, p, &freed, &qsa_added);
             self.total_bytes = (self.total_bytes -| freed) +| qsa_added;
-            if (self.entries.items.len == 1) e.bytes = self.total_bytes;
+            if (self.entries.items.len == 1) {
+                // Sole resident owns every surviving file on disk (nlink == 1) and is billed for `self.total_bytes`;
+                // clear inherited counts so a later off-chunk extend credits any replaced chunk properly.
+                e.inherited_chunks = 0;
+                e.inherited_grown = 0;
+                e.inherited_qsa = false;
+                e.qsa_segs_inherited = 0;
+                e.spec_segs_inherited = 0;
+                e.bytes = self.total_bytes;
+            }
 
             const tpath = ep.file("tokens.bin") catch |err| {
                 self.allocator.free(tokens);
@@ -2428,7 +2437,7 @@ test "decodeTokensLe: the 32-byte vector load is bit-exact against the scalar re
     var got: [8]u32 = undefined;
     decodeTokensLe(&raw, &got);
     try t.expectEqualSlices(u32, &.{
-        0,           0xFFFF_FFFF, 0x8000_0000, 0x7FFF_FFFF,
-        1,           0x0100_0000, 0x7FFF_FFFF, 0x8000_0000,
+        0, 0xFFFF_FFFF, 0x8000_0000, 0x7FFF_FFFF,
+        1, 0x0100_0000, 0x7FFF_FFFF, 0x8000_0000,
     }, &got);
 }

@@ -534,6 +534,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         .full_match = full_match,
                         .dflash_base = diskRestoreSpec(d, rm.idx, dflash_target, final_len, s, .dflash),
                         .mtp_base = disk_mtp,
+                        .disk_restore = .{ .id = d.entries.items[rm.idx].id, .rows = @intCast(final_len) },
                     };
                 }
                 const dm = d.bestMatch(prompt_ids, has_tools, target_cache.config, media_limits) orelse {
@@ -814,7 +815,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             // already `final_len`, so unconditional clamping is safe and restores the
             // invariant cache.offset == matched. The stale KV tail has no matching
             // token id, so the match can never reach into it — discarding it is correct.
+            const had_trunc_err = mlx.errorPending();
             target_cache.truncate(final_len, s) catch |err| {
+                mlx.dropLatchedErrorUnless(had_trunc_err);
                 // A ringed sliding layer holds a window, not a prefix: a clamp below
                 // the rows it kept cannot be served, so this match is not restorable
                 // and the request cold-prefills.

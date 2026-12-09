@@ -586,12 +586,15 @@ pub const KVCache = struct {
             .{ &dst.values_scales, src.values_scales.array }, .{ &dst.values_biases, src.values_biases.array },
         };
         const n: usize = if (self.config.scheme != .off) 6 else 2;
-        for (pairs[0..n]) |p| {
+        var staged: [6]mlx.mlx_array = undefined;
+        for (pairs[0..n], 0..) |p, idx| {
             const owned = try rowsOwned(p[1], from, from + rows, s);
             p[0].deinit();
             p[0].* = mlx_pages.InPlace.adopt(owned, .ring);
-            _ = mlx.mlx_vector_array_append_value(vec, owned);
+            staged[idx] = owned;
         }
+        // Only append to `vec` once all `n` tensors succeeded so a partial failure never leaves freed handles in `vec`.
+        for (staged[0..n]) |owned| _ = mlx.mlx_vector_array_append_value(vec, owned);
     }
 
     /// Fill each ring mark this layer's write has reached, from rows the ring still holds. Reads
@@ -600,11 +603,13 @@ pub const KVCache = struct {
         const src = &self.entries[layer];
         const vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(vec);
+        const had_error = mlx.errorPending();
         for (self.ring_marks) |*m| {
             const dst = &m.entries[layer];
             if (dst.initialized) continue;
             const rows = self.ringRowsAt(src, m.step) orelse continue;
             self.copyRingRows(src, dst, m.step, rows, s, vec) catch {
+                mlx.dropLatchedErrorUnless(had_error);
                 freeKVEntry(dst);
                 dst.* = newEmptyKVEntry();
             };
@@ -1132,7 +1137,10 @@ pub const KVCache = struct {
             row_vq.scales = try sliceStackedRow(s, new_vq.scales, i);
             _ = mlx.mlx_array_free(row_vq.biases);
             row_vq.biases = try sliceStackedRow(s, new_vq.biases, i);
-            _ = try cache.writeAffineChunk(layer, row_kq, row_vq, s, max_seq);
+            if (try cache.writeAffineChunk(layer, row_kq, row_vq, s, max_seq)) {
+                const old = try handOffRingViews(&cache.entries[layer], s, 6, max_seq);
+                for (old) |a| _ = mlx.mlx_array_free(a);
+            }
         }
     }
 
@@ -1276,7 +1284,7 @@ pub const KVCache = struct {
         try buildSliceView(s, &entry.value_scales_view, entry.values_scales.array, total, view_start);
         try buildSliceView(s, &entry.value_biases_view, entry.values_biases.array, total, view_start);
         const compacted = try self.ringCompact(layer, s);
-        return self.finishAffineMode(entry, compacted, s, deferred);
+        return self.finishAffineMode(entry, compacted, s, max_seq, deferred);
     }
 
     /// `update` for rows the caller already quantized with this cache's scheme.
@@ -1287,14 +1295,14 @@ pub const KVCache = struct {
     fn appendQuantizedMode(self: *KVCache, layer: u32, new_kq: kv_quant.QuantizedKV, new_vq: kv_quant.QuantizedKV, s: mlx.mlx_stream, max_seq: u32, deferred: bool) !DenseKVView {
         const entry = &self.entries[layer];
         const compacted = try self.writeAffineChunk(layer, new_kq, new_vq, s, max_seq);
-        return self.finishAffineMode(entry, compacted, s, deferred);
+        return self.finishAffineMode(entry, compacted, s, max_seq, deferred);
     }
 
-    fn finishAffineMode(self: *KVCache, entry: *KVCacheEntry, compacted: bool, s: mlx.mlx_stream, deferred: bool) !DenseKVView {
+    fn finishAffineMode(self: *KVCache, entry: *KVCacheEntry, compacted: bool, s: mlx.mlx_stream, max_seq: u32, deferred: bool) !DenseKVView {
         const group_size: u32 = self.config.group_size;
         const bits: u8 = self.config.bits;
         var trip = [6]mlx.mlx_array{ entry.key_view, entry.key_scales_view, entry.key_biases_view, entry.value_view, entry.value_scales_view, entry.value_biases_view };
-        if (compacted) trip = try handOffRingViews(entry, s, 6);
+        if (compacted) trip = try handOffRingViews(entry, s, 6, max_seq);
         errdefer if (compacted) for (trip) |a| {
             _ = mlx.mlx_array_free(a);
         };
@@ -1346,7 +1354,7 @@ pub const KVCache = struct {
     /// A compaction leaves the entry's views slicing the pre-compaction buffer, which this
     /// forward still reads. Hand them to the forward (the caller frees them) and re-point the
     /// entry at its ring, so only the forward's graph keeps the old buffer alive.
-    fn handOffRingViews(entry: *KVCacheEntry, s: mlx.mlx_stream, comptime n: usize) ![n]mlx.mlx_array {
+    fn handOffRingViews(entry: *KVCacheEntry, s: mlx.mlx_stream, comptime n: usize, max_seq: u32) ![n]mlx.mlx_array {
         const views = [6]*mlx.mlx_array{ &entry.key_view, &entry.key_scales_view, &entry.key_biases_view, &entry.value_view, &entry.value_scales_view, &entry.value_biases_view };
         const bufs = [6]mlx.mlx_array{ entry.keys.array, entry.keys_scales.array, entry.keys_biases.array, entry.values.array, entry.values_scales.array, entry.values_biases.array };
         const pick = if (n == 2) [2]usize{ 0, 3 } else [6]usize{ 0, 1, 2, 3, 4, 5 };
@@ -1358,7 +1366,12 @@ pub const KVCache = struct {
         errdefer for (out) |a| {
             _ = mlx.mlx_array_free(a);
         };
-        for (pick) |vi| try buildSliceView(s, views[vi], bufs[vi], @intCast(entry.offset), 0);
+        const total: c_int = @intCast(entry.offset);
+        const view_start: c_int = if (max_seq > 0 and entry.offset > max_seq)
+            total - @as(c_int, @intCast(max_seq))
+        else
+            0;
+        for (pick) |vi| try buildSliceView(s, views[vi], bufs[vi], total, view_start);
         return out;
     }
 
@@ -1604,7 +1617,7 @@ pub const KVCache = struct {
         try buildSliceView(s, &entry.key_view, entry.keys.array, total, view_start);
         try buildSliceView(s, &entry.value_view, entry.values.array, total, view_start);
         if (try self.ringCompact(layer, s)) {
-            const kv = try handOffRingViews(entry, s, 2);
+            const kv = try handOffRingViews(entry, s, 2, max_seq);
             return .{ .k = kv[0], .v = kv[1], .owned = true };
         }
 
@@ -5086,4 +5099,97 @@ test "KVCache: truncate clamps to step on 0-layer and arch-owned uninitialized c
     try testing.expectEqual(@as(usize, 12), arch_owned.step);
     try arch_owned.truncate(500, s);
     try testing.expectEqual(@as(usize, 12), arch_owned.step);
+}
+
+test "R2P-06: handOffRingViews and appendAffineBatched enforce max_seq on denseView after ring compaction" {
+    try mlx.requireGpu();
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const window: u32 = 8;
+    const cap = KVCache.ringCap(window);
+    for ([_]KVQuantConfig{ KVQuantConfig.dense, KVQuantConfig.affine(8) }) |cfg| {
+        for ([_]bool{ false, true }) |use_batched| {
+            var cache = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+            defer cache.deinit();
+            cache.setSwaRing(window);
+
+            // Advance to exact compaction threshold (cap), then append 1 token so offset == cap + 1 > cap triggers compaction.
+            var k_pre = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_pre);
+            var v_pre = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(v_pre);
+            try mlx.check(mlx.mlx_zeros(&k_pre, &[_]c_int{ 1, 2, @intCast(cap), 64 }, 4, .bfloat16, s));
+            try mlx.check(mlx.mlx_zeros(&v_pre, &[_]c_int{ 1, 2, @intCast(cap), 64 }, 4, .bfloat16, s));
+            var v0 = try cache.update(0, k_pre, v_pre, s, window);
+            v0.deinit();
+            try testing.expectEqual(cap, cache.entries[0].offset);
+
+            var k1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k1);
+            var v1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(v1);
+            try mlx.check(mlx.mlx_zeros(&k1, &[_]c_int{ 1, 2, 1, 64 }, 4, .bfloat16, s));
+            try mlx.check(mlx.mlx_zeros(&v1, &[_]c_int{ 1, 2, 1, 64 }, 4, .bfloat16, s));
+
+            const caches = [_]*KVCache{&cache};
+            try KVCache.appendFromStacked(k1, v1, &caches, 0, s, window, use_batched);
+            // Compaction must have run (`offset == ringKeep(window)` > `window`).
+            try testing.expectEqual(KVCache.ringKeep(window), cache.entries[0].offset);
+            // Subsequent denseView must still expose exactly `max_seq` (`window`) rows, not `ringKeep(window)`.
+            var dv = try cache.denseView(0, s);
+            defer dv.deinit();
+            try testing.expectEqual(@as(c_int, @intCast(window)), mlx.getShape(dv.k)[2]);
+            try testing.expectEqual(@as(c_int, @intCast(window)), mlx.getShape(dv.v)[2]);
+        }
+    }
+}
+
+test "R2P-07: captureRingMarks drops swallowed MLX latch on fault without poisoning subsequent ops" {
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    const window: u32 = 8;
+    var cache = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.dense);
+    defer cache.deinit();
+    cache.setSwaRing(window);
+
+    var k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k);
+    var v = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v);
+    try mlx.check(mlx.mlx_zeros(&k, &[_]c_int{ 1, 2, 16, 64 }, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_zeros(&v, &[_]c_int{ 1, 2, 16, 64 }, 4, .bfloat16, s));
+    var dv = try cache.update(0, k, v, s, window);
+    dv.deinit();
+
+    var mark = try cache.ringMark(12);
+    defer mark.deinit();
+    var marks = [_]KVCacheSnapshot{mark};
+    defer mark = marks[0];
+    cache.ring_marks = &marks;
+    defer cache.ring_marks = &.{};
+
+    mlx.dropLatchedErrorUnless(false);
+    // Fault the 2nd engine alloc inside copyRingRows (after keys succeeds, values fails) to exercise both
+    // partial-copy rollback and latch cleanup.
+    mlx.engine.fault.arm(2);
+    defer {
+        mlx.engine.fault.disarm();
+        mlx.dropLatchedErrorUnless(false);
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+    cache.captureRingMarks(0, s);
+    try testing.expect(!mlx.engine.fault.armed());
+    try testing.expect(!mlx.errorPending());
+    try testing.expect(!marks[0].entries[0].initialized);
+    try mlx.checkError();
 }

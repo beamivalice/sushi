@@ -1113,7 +1113,9 @@ fn buildPendingDiskRecord(
     const cut = text_len < all_tokens.len;
     const dflash = if (cut) null else all_dflash;
     const mtp = if (cut) null else all_mtp;
+    const had_error = mlx.errorPending();
     var snap = source_cache.snapshotRetained(types.arraysStream(arrays_on)) catch |err| {
+        mlx.dropLatchedErrorUnless(had_error);
         log.warn("  [disk-cache] live snapshot failed: {s} — flushing the RAM entry instead\n", .{@errorName(err)});
         return null;
     };
@@ -1130,11 +1132,15 @@ fn buildPendingDiskRecord(
     };
     if (ring_cps) |cps| rec.ring_cps = shareRingCpsUpTo(allocator, cps, std.math.maxInt(usize), null) catch null;
     if (rows) |r| rec.rows = r.share() catch {
+        mlx.dropLatchedErrorUnless(had_error);
         rec.deinit(allocator);
         return null;
     };
     if (ssm_cps) |cps| {
-        rec.ssm_cps = cloneCheckpointsWithBank(allocator, cps, text_len, null, types.arraysStream(arrays_on)) catch null;
+        rec.ssm_cps = cloneCheckpointsWithBank(allocator, cps, text_len, null, types.arraysStream(arrays_on)) catch blk: {
+            mlx.dropLatchedErrorUnless(had_error);
+            break :blk null;
+        };
     }
     const quant = source_cache.config;
     const cap = @min(if (prompt_len == 0) text_len else prompt_len, text_len);
@@ -1154,7 +1160,10 @@ fn buildPendingDiskRecord(
         const inherited = (if (max_own_bank < limit)
             cloneCheckpointsWithBank(allocator, donor_cps, limit, null, types.arraysStream(arrays_on))
         else
-            cloneCheckpointsUpTo(allocator, donor_cps, limit, null)) catch break :inherit orelse break :inherit;
+            cloneCheckpointsUpTo(allocator, donor_cps, limit, null)) catch {
+            mlx.dropLatchedErrorUnless(had_error);
+            break :inherit;
+        } orelse break :inherit;
         rec.ssm_cps = mergeDiskCheckpoints(allocator, inherited, rec.ssm_cps) catch null;
         if (rec.ssm_cps) |cps| keepOnlyLatestQsaHistory(cps);
     }
@@ -1165,12 +1174,12 @@ fn buildPendingDiskRecord(
     if (dflash) |d| {
         if (d.cache.snapshot()) |ds| {
             rec.dflash = .{ .snapshot = ds, .base_pos = d.base_pos };
-        } else |_| {}
+        } else |_| mlx.dropLatchedErrorUnless(had_error);
     }
     if (mtp) |m2| {
         if (m2.cache.snapshot()) |ms| {
             rec.mtp = DflashSnap.ofCommit(m2, ms, types.arraysStream(arrays_on));
-        } else |_| {}
+        } else |_| mlx.dropLatchedErrorUnless(had_error);
     }
     return rec;
 }
@@ -1193,70 +1202,79 @@ fn entryDurableOnDisk(d: *kv_disk_cache.DiskTier, disk_id: ?u64, errs_before: u6
     return d.entryWholeOnDisk(id);
 }
 
-/// Resolve the SSD entry id holding `e`'s state after `persistEntryToDisk` returned `.persisted`.
+/// Resolve the SSD entry id holding `e`'s state after persistence returned `.persisted`.
+/// Validates `(has_tools, quant_config, vision_key, media_start)` and handles split-rows,
+/// `points_hold_state`, ringed, and standard KV entries uniformly.
 fn entryPersistedDiskId(d: *const kv_disk_cache.DiskTier, e: *const Entry) ?u64 {
     if (d.last_store_id) |id| return id;
     const text_len = diskTextLen(e.tokens.len, e.vision_key, e.media_start);
     if (text_len == 0) return null;
     const tokens = e.tokens[0..text_len];
-    if (e.rows) |*rows| {
-        for (d.entries.items) |*de| {
-            if (!de.poisoned and de.has_tools == e.has_tools and std.meta.eql(de.quant, e.quant_config) and
-                de.tokens.len >= tokens.len and std.mem.eql(u32, de.tokens[0..tokens.len], tokens) and de.kv_len >= rows.len())
-                return de.id;
+    const media = MediaStamp.of(e.vision_key, e.media_start);
+    const state_only = e.rows == null and d.points_hold_state and !kv_disk_cache.anyInitialized(e.snapshot.entries);
+    const kv_target: usize = if (e.rows) |*rows|
+        rows.len()
+    else if (state_only)
+        @min(e.snapshot.step, tokens.len)
+    else
+        kv_disk_cache.persistTargetLen(e.snapshot.entries, e.snapshot.step, tokens.len);
+    if (kv_target == 0) return null;
+    const is_ringed = e.rows == null and !state_only and e.snapshot.swa_ring_window > 0;
+    for (d.entries.items) |*de| {
+        if (de.poisoned or de.has_tools != e.has_tools) continue;
+        if (!std.meta.eql(de.quant, e.quant_config)) continue;
+        if (de.vision_key != media.key or de.media_start != media.start) continue;
+        if (de.tokens.len < tokens.len or !std.mem.eql(u32, de.tokens[0..tokens.len], tokens)) continue;
+        if (de.kv_len < kv_target) continue;
+        if (e.rows != null) return de.id;
+        if (state_only) {
+            if (de.ssm_positions.len > 0) return de.id;
+            continue;
         }
-        return null;
+        if (is_ringed and de.rings.len == 0) continue;
+        if (d.chunk_tokens == 0) continue;
+        const want: usize = (@as(usize, de.kv_len) + d.chunk_tokens - 1) / d.chunk_tokens;
+        if (de.chunk_bytes.len < want) continue;
+        var whole = true;
+        for (de.chunk_bytes[0..want]) |b| {
+            if (b == 0) {
+                whole = false;
+                break;
+            }
+        }
+        if (whole) return de.id;
     }
-    return d.fullPrefixEntryId(e.snapshot.entries, e.snapshot.step, tokens, e.has_tools, e.snapshot.config);
+    return null;
 }
 
 /// Write one idle RAM entry to the SSD tier and verify durability; returns true when marked `spill_durable`.
 fn spillOneIdleEntry(d: *kv_disk_cache.DiskTier, e: *Entry, errs_before: u64, s: mlx.mlx_stream) bool {
     defer if (mlx.engine.isStream(s)) mlx.engine.trim();
     const specs = entrySpecCommits(e);
-    if (e.rows) |*rows| {
-        const media = MediaStamp.of(e.vision_key, e.media_start);
-        const outcome = rows.persist(d, e.tokens, e.has_tools, media, e.ssm_checkpoints, specs.dflash, true, s) catch |err| {
-            log.warn("  [hot-cache] idle spill failed: {s} — entry stays resident\n", .{@errorName(err)});
-            return false;
-        };
-        if (outcome != .persisted) return false;
-        const disk_id = d.last_store_id orelse blk: {
-            for (d.entries.items) |*de| {
-                if (!de.poisoned and de.has_tools == e.has_tools and de.tokens.len >= e.tokens.len and
-                    std.mem.eql(u32, de.tokens[0..e.tokens.len], e.tokens) and de.kv_len >= rows.len())
-                    break :blk de.id;
-            }
-            break :blk null;
-        } orelse return false;
-        if (d.entryWritesPending(disk_id)) return false;
-        if (d.writeErrors() != errs_before) {
-            log.warn("  [hot-cache] idle spill: background write failed — entry stays resident\n", .{});
-            return false;
-        }
-        if (!d.entryWholeOnDisk(disk_id)) {
-            log.warn("  [hot-cache] idle spill: the persisted chunks do not match the index — entry stays resident\n", .{});
-            return false;
-        }
-        e.spill_durable = true;
-        return true;
-    }
-    const outcome = d.appendCommitWithSpec(
-        e.snapshot.entries,
-        e.snapshot.step,
-        e.snapshot.config,
-        e.tokens,
-        e.has_tools,
-        e.ssm_checkpoints,
-        specs.dflash,
-        specs.mtp,
-        s,
-    ) catch |err| {
+    const media = MediaStamp.of(e.vision_key, e.media_start);
+    d.last_store_id = null;
+    const outcome = (if (e.rows) |*rows|
+        rows.persist(d, e.tokens, e.has_tools, media, e.ssm_checkpoints, specs.dflash, true, s)
+    else
+        d.appendCommitWith(.{
+            .kv_entries = e.snapshot.entries,
+            .step = e.snapshot.step,
+            .config = e.snapshot.config,
+            .tokens = e.tokens,
+            .has_tools = e.has_tools,
+            .ssm_checkpoints = e.ssm_checkpoints,
+            .dflash_snap = specs.dflash,
+            .mtp_snap = specs.mtp,
+            .ring = ringCommitOf(&e.snapshot, e.ring_cps),
+            .vision_key = media.key,
+            .media_start = media.start,
+            .restored = e.disk_restored,
+        }, s, .{})) catch |err| {
         log.warn("  [hot-cache] idle spill failed: {s} — entry stays resident\n", .{@errorName(err)});
         return false;
     };
     if (outcome != .persisted) return false;
-    const disk_id = d.fullPrefixEntryId(e.snapshot.entries, e.snapshot.step, e.tokens, e.has_tools, e.snapshot.config) orelse {
+    const disk_id = entryPersistedDiskId(d, e) orelse {
         log.warn("  [hot-cache] idle spill: the tier does not hold the full prefix — entry stays resident\n", .{});
         return false;
     };
@@ -1616,7 +1634,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 if (record_taken) self.disk_dirty = true;
                 if (split_disk_exceeds_ram and record_taken) oversized_pending = true;
             }
-            errdefer if (self.pending_disk) |*p| {
+            errdefer if (record_taken or oversized_pending) if (self.pending_disk) |*p| {
                 p.deinit(self.allocator);
                 self.pending_disk = null;
                 self.disk_dirty = false;
@@ -1718,7 +1736,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                             return .{ .kept_resident = self.entries.items[idx].tokens.len };
                         }
                     }
+                    const had_trim_err = mlx.errorPending();
                     var cand_snap = new_snap.trimmedCopy(tl, ring_cp, types.arraysStream(self.arrays_on)) catch |err| {
+                        mlx.dropLatchedErrorUnless(had_trim_err);
                         decline = .snapshot_copy_failed;
                         decline_err = err;
                         if (self.cp_thin == .min_span) break :trim_blk;
@@ -1730,6 +1750,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     var cand_rows: ?prefix_arch.Rows = null;
                     if (new_rows) |*rows| if (tl < rows.len()) {
                         cand_rows = rows.trimmedCopy(tl, types.arraysStream(self.arrays_on)) catch |err| {
+                            mlx.dropLatchedErrorUnless(had_trim_err);
                             cand_snap.deinit();
                             decline = .snapshot_copy_failed;
                             decline_err = err;
@@ -1740,6 +1761,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     var cand_cap = eff_cap;
                     if (eff_cps) |cps| {
                         cand_cps = truncateCheckpointsCap(self.allocator, cps, eff_cap, tl, types.arraysStream(self.arrays_on)) catch |err| {
+                            mlx.dropLatchedErrorUnless(had_trim_err);
                             cand_snap.deinit();
                             if (cand_rows) |*cr| cr.deinit();
                             decline = switch (err) {
@@ -1860,7 +1882,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         if (above >= CHECKPOINT_HOT_KEPT) break :inherit;
                     }
                 }
+                const had_inherit_err = mlx.errorPending();
                 const cloned = (cloneCheckpointsWithBank(self.allocator, donor_cps, inherit_limit, budget, types.arraysStream(self.arrays_on)) catch |err| {
+                    mlx.dropLatchedErrorUnless(had_inherit_err);
                     log.warn("  [hot-cache] checkpoint inheritance failed: {s}\n", .{@errorName(err)});
                     break :inherit;
                 }) orelse break :inherit;

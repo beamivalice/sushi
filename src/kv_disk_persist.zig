@@ -819,6 +819,28 @@ pub fn writeSegmentsAt(
     kind: write_stats.Kind,
     s: mlx.mlx_stream,
 ) !SegResult {
+    return writeSegmentsImpl(allocator, fs, stats, writer, root, seg_span, dir_abs, letter, list, rows, growthOf, ratio, prev, kind, s, false, null);
+}
+
+fn writeSegmentsImpl(
+    allocator: std.mem.Allocator,
+    fs: *const kv_disk_fs.Fs,
+    stats: *write_stats.Stats,
+    writer: ?*disk_writer.Writer,
+    root: []const u8,
+    seg_span: u32,
+    dir_abs: []const u8,
+    letter: u8,
+    list: *std.ArrayList(NamedTensor),
+    rows: u32,
+    growthOf: *const fn ([]const u8, u32) ?Growth,
+    ratio: u32,
+    prev: SegPrev,
+    kind: write_stats.Kind,
+    s: mlx.mlx_stream,
+    defer_delete_tail: bool,
+    mutated_existing: ?*bool,
+) !SegResult {
     const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
     defer if (owned_wide) |w| w.end();
     const span = seg_span;
@@ -842,6 +864,8 @@ pub fn writeSegmentsAt(
     }
     var segs = std.ArrayList(SideSeg).empty;
     errdefer segs.deinit(allocator);
+    var created_end: usize = prev.own.len;
+    errdefer if (created_end > prev.own.len) deleteSegFilesAt(allocator, fs, writer, dir_abs, letter, prev.own.len, created_end);
     var res: SegResult = .{};
     var leading = true;
     var j: u32 = 0;
@@ -869,6 +893,11 @@ pub fn writeSegmentsAt(
             continue;
         }
         if (leading and prev.donor_id != null and j < prev.donor.len and prev.donor[j].hash == hash and linkSegAt(fs, writer, root, prev.donor_id.?, prev.id, letter, j)) {
+            if (j < prev.own.len) {
+                if (mutated_existing) |m| m.* = true;
+            } else {
+                created_end = @max(created_end, @as(usize, j) + 1);
+            }
             try segs.append(allocator, prev.donor[j]);
             res.inherited += 1;
             continue;
@@ -878,10 +907,15 @@ pub fn writeSegmentsAt(
         if (writer == null) fs.deleteFile(path);
         path_owned = null;
         const sz = try saveNamedAt(allocator, fs, stats, writer, path, part.items, &.{}, kind, s);
+        if (j < prev.own.len) {
+            if (mutated_existing) |m| m.* = true;
+        } else {
+            created_end = @max(created_end, @as(usize, j) + 1);
+        }
         res.written += sz;
         try segs.append(allocator, .{ .bytes = sz, .hash = hash });
     }
-    if (prev.own.len > n) deleteSegFilesAt(allocator, fs, writer, dir_abs, letter, n, prev.own.len);
+    if (!defer_delete_tail and prev.own.len > n) deleteSegFilesAt(allocator, fs, writer, dir_abs, letter, n, prev.own.len);
     if (n > 0) {
         for (list.items) |*t| {
             const g = growthOf(t.key, ratio) orelse continue;
@@ -933,15 +967,19 @@ pub fn writeSpecSidecarAt(
     if (dflash) |dc| res.dflash = try appendSpecTensorsAlloc(allocator, &list, "d", dc, s);
     if (mtp) |mc| res.mtp = try appendSpecTensorsAlloc(allocator, &list, "m", mc, s);
     const ratio: u32 = if (res.mtp) |m| if (m.head) |h| @intCast(@max(h.ratio, 1)) else 1 else 1;
-    const seg = try writeSegmentsAt(allocator, fs, stats, writer, root, seg_span, dir_abs, 'p', &list, if (res.mtp) |m| m.step else 0, specGrowth, ratio, prev, .spec, s);
+    var mutated_existing = false;
+    const seg = writeSegmentsImpl(allocator, fs, stats, writer, root, seg_span, dir_abs, 'p', &list, if (res.mtp) |m| m.step else 0, specGrowth, ratio, prev, .spec, s, true, &mutated_existing) catch |err| {
+        if (mutated_existing) {
+            invalidateSpecFiles(allocator, fs, writer, dir_abs, prev.own.len);
+            return error.SpecSidecarInvalidated;
+        }
+        return err;
+    };
     res.segs = seg.segs;
     res.segs_inherited = seg.inherited;
     res.written = seg.written;
-    errdefer for (prev.own.len..res.segs.len) |j| {
-        const sp = std.fmt.allocPrint(allocator, "{s}/p{d:0>5}.safetensors", .{ dir_abs, j }) catch continue;
-        defer allocator.free(sp);
-        if (writer) |w| w.fence(sp);
-        fs.deleteFile(sp);
+    errdefer if (!mutated_existing and res.segs.len > prev.own.len) {
+        deleteSegFilesAt(allocator, fs, writer, dir_abs, 'p', prev.own.len, res.segs.len);
     };
     // The file is replaced before the manifest commits; equal-shaped windows share a byte
     // size, so the load re-checks base/step from here.
@@ -954,9 +992,26 @@ pub fn writeSpecSidecarAt(
         n_meta += 1;
     }
     const path = try std.fmt.allocPrint(allocator, "{s}/spec.safetensors", .{dir_abs});
-    res.bytes = try saveNamedAt(allocator, fs, stats, writer, path, list.items, meta[0..n_meta], .spec, s);
+    res.bytes = saveNamedAt(allocator, fs, stats, writer, path, list.items, meta[0..n_meta], .spec, s) catch |err| {
+        if (mutated_existing) {
+            invalidateSpecFiles(allocator, fs, writer, dir_abs, @max(prev.own.len, res.segs.len));
+            return error.SpecSidecarInvalidated;
+        }
+        return err;
+    };
     res.written += res.bytes;
+    // Delete obsolete tail segments only AFTER `spec.safetensors` succeeds so a failure above leaves `keepOldSpec` intact.
+    if (prev.own.len > res.segs.len) deleteSegFilesAt(allocator, fs, writer, dir_abs, 'p', res.segs.len, prev.own.len);
     return res;
+}
+
+fn invalidateSpecFiles(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, writer: ?*disk_writer.Writer, dir_abs: []const u8, seg_count: usize) void {
+    if (std.fmt.allocPrint(allocator, "{s}/spec.safetensors", .{dir_abs})) |sp| {
+        defer allocator.free(sp);
+        if (writer) |w| w.fence(sp);
+        fs.deleteFile(sp);
+    } else |_| {}
+    deleteSegFilesAt(allocator, fs, writer, dir_abs, 'p', 0, seg_count);
 }
 
 // ── Top-level T-independent SSM, grown-segment & ring persistence helpers ──
@@ -1395,12 +1450,23 @@ pub fn chunkLandedAt(fs: *const kv_disk_fs.Fs, writer: ?*disk_writer.Writer, abs
 }
 
 pub fn unlinkChunkRangeAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root: []const u8, id: u64, from: u32, to: u32) void {
+    _ = unlinkChunkRangeCountFreedAt(allocator, fs, root, id, from, to);
+}
+
+pub fn unlinkChunkRangeCountFreedAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root: []const u8, id: u64, from: u32, to: u32) u64 {
+    var freed: u64 = 0;
     var i: u32 = from;
     while (i < to) : (i += 1) {
         const path = std.fmt.allocPrint(allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ root, id, i }) catch continue;
         defer allocator.free(path);
-        fs.deleteFile(path);
+        const st = fs.stat(path);
+        if (fs.deleteFileChecked(path)) {
+            if (st) |s| if (s.nlink <= 1) {
+                freed +|= s.size;
+            };
+        }
     }
+    return freed;
 }
 
 pub fn unlinkSegmentAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root: []const u8, id: u64, j: u32) void {
@@ -1894,9 +1960,10 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             var qsa_own_inherited: u32 = if (extend_idx) |i| self.entries.items[i].qsa_segs_inherited else 0;
             var inherited_qsa_rows: u32 = if (extend_idx) |i| self.entries.items[i].qsa_history_rows else 0;
             var inherited_qsa_bytes: u64 = if (extend_idx) |i| self.entries.items[i].qsa_history_bytes else 0;
+            var unlinked_inherited_freed: u64 = 0;
             // A real check: a rewrite must never land on a link (the sync arm truncates in place).
             if (keep < inherited) {
-                unlinkChunkRange(self, id, keep, inherited);
+                unlinked_inherited_freed = unlinkChunkRangeCountFreedAt(self.allocator, &self.fs, self.root, id, keep, inherited);
                 log.warn("  [disk-cache] chunk share: e{d} would rewrite an inherited chunk (keep {d} < inherited {d}) — writing from {d} instead\n", .{ id, keep, inherited, keep });
                 inherited = keep;
                 if (chunk_sizes.items.len > keep) chunk_sizes.shrinkRetainingCapacity(keep);
@@ -1991,8 +2058,15 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 .donor_id = if (side_donor) |d| d.id else null,
                 .donor = if (side_donor) |d| self.entries.items[d.idx].qsa_segs else &.{},
             };
+            const old_qsa_shared_bytes: u64 = if (extend_idx != null and !inherited_qsa and inherited_qsa_bytes > 0) blk: {
+                var qbuf: [std.fs.max_path_bytes]u8 = undefined;
+                const qpath = std.fmt.bufPrint(&qbuf, "{s}/qsa.safetensors", .{dir_rel}) catch break :blk 0;
+                const st = self.fs.stat(qpath) orelse break :blk 0;
+                break :blk if (st.nlink > 1) inherited_qsa_bytes else 0;
+            } else 0;
             const qsa_res = try prefix_arch.disk.persistQsaHistory(self, dir_rel, qsa_cps, inherited_qsa, inherited_qsa_rows, inherited_qsa_bytes, inherited_qsa_has_pooled, prefix_rows, s, qsa_prev);
             errdefer self.allocator.free(qsa_res.segs);
+            const qsa_unfreed: u64 = if (qsa_res.written > 0 and !qsa_res.inherited) old_qsa_shared_bytes else 0;
             written_bytes += qsa_res.written;
             const complete = chunk_complete and ssm_res.complete;
 
@@ -2007,6 +2081,10 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 try keepOldSpec(self.allocator, self.entries.items, extend_idx)
             else
                 writeSpecSidecar(self, dir_rel, dflash_snap, mtp_snap, s, spec_prev) catch |err| blk: {
+                    if (err == error.SpecSidecarInvalidated) {
+                        log.warn("  [disk-cache] spec persist failed after segment rewrite — entry drops stale spec\n", .{});
+                        break :blk .{};
+                    }
                     if (extend_idx != null) {
                         log.warn("  [disk-cache] spec persist failed: {s} — entry keeps its old spec\n", .{@errorName(err)});
                     } else {
@@ -2091,7 +2169,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 try index.writeMeta(self, new_entry);
                 const ssm_unfreed = deleteSupersededSsmFiles(self, id, old_ssm_pos, old_ssm_bytes, new_entry.ssm_positions);
                 const ring_unfreed = deleteSupersededRingFiles(self, id, old_rings, new_entry.rings);
-                self.total_bytes = clampAdd(self.total_bytes, delta + @as(i64, @intCast(ssm_unfreed + ring_unfreed)));
+                self.total_bytes = clampAdd(self.total_bytes, delta + @as(i64, @intCast(ssm_unfreed + ring_unfreed + qsa_unfreed)) - @as(i64, @intCast(unlinked_inherited_freed)));
                 index.freeIndexEntryOwned(self, e);
                 e.* = new_entry;
                 entry_installed = true;
@@ -2193,8 +2271,15 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             errdefer ssm_res.deinit(self.allocator);
             const rings = try persistRings(self, e.id, dir_rel, e.quant, e.rings, ring_srcs, &written_bytes, s);
             errdefer self.allocator.free(rings);
+            const old_qsa_shared_bytes: u64 = if (!e.inherited_qsa and e.qsa_history_bytes > 0) blk: {
+                var qbuf: [std.fs.max_path_bytes]u8 = undefined;
+                const qpath = std.fmt.bufPrint(&qbuf, "{s}/qsa.safetensors", .{dir_rel}) catch break :blk 0;
+                const st = self.fs.stat(qpath) orelse break :blk 0;
+                break :blk if (st.nlink > 1) e.qsa_history_bytes else 0;
+            } else 0;
             const qsa_res = try prefix_arch.disk.persistQsaHistory(self, dir_rel, qsa_cps, e.inherited_qsa, e.qsa_history_rows, e.qsa_history_bytes, e.qsa_has_pooled, e.kv_len, s, .{ .id = e.id, .own = e.qsa_segs, .own_inherited = e.qsa_segs_inherited });
             errdefer self.allocator.free(qsa_res.segs);
+            const qsa_unfreed: u64 = if (qsa_res.written > 0 and !qsa_res.inherited) old_qsa_shared_bytes else 0;
             e.qsa_segs = qsa_res.segs;
             e.qsa_segs_inherited = qsa_res.segs_inherited;
 
@@ -2210,7 +2295,17 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                     e.spec_segs_inherited = spec_res.segs_inherited;
                     spec_rewritten = true;
                 } else |err| {
-                    log.warn("  [disk-cache] spec persist failed: {s} — entry keeps its old spec\n", .{@errorName(err)});
+                    if (err == error.SpecSidecarInvalidated) {
+                        log.warn("  [disk-cache] spec persist failed after segment rewrite — entry drops stale spec\n", .{});
+                        e.spec_bytes = 0;
+                        e.spec_dflash = null;
+                        e.spec_mtp = null;
+                        e.spec_segs = &.{};
+                        e.spec_segs_inherited = 0;
+                        spec_rewritten = true;
+                    } else {
+                        log.warn("  [disk-cache] spec persist failed: {s} — entry keeps its old spec\n", .{@errorName(err)});
+                    }
                 }
             }
 
@@ -2249,7 +2344,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             self.allocator.free(live_now.qsa_segs);
             live_now.* = updated;
             held_committed = true;
-            self.total_bytes = clampAdd(self.total_bytes, delta + @as(i64, @intCast(ssm_unfreed + ring_unfreed)));
+            self.total_bytes = clampAdd(self.total_bytes, delta + @as(i64, @intCast(ssm_unfreed + ring_unfreed + qsa_unfreed)));
             self.last_store_id = updated.id;
             settleHeld(self, s);
             index.enforceBudget(self);

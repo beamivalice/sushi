@@ -3799,3 +3799,142 @@ test "HotPrefixCache: retainNewEntry decline keeps pending_disk disk-only and tr
     try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
     try testing.expect(hc.disk_only_written_id != null);
 }
+
+test "R2P-01: SSD-first spillIdleEntries persists ringed entries instead of dropping them as unpersistable" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    hc.ssd_first = true;
+    hc.session_floor = 1;
+    hc.ssd_idle_mem = 0;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-r2p-ring-spill", 0, 128);
+    defer hc.deinit();
+    hc.disk.?.ssd_first = true;
+    hc.disk.?.armTestSpace(1 << 40, 2 << 40);
+
+    // 2 layers: layer 0 global, layer 1 ringed (window=128).
+    const helpers = @import("prefix_cache_helpers_test.zig");
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    cache.setSwaRing(128);
+    try helpers.ringFill(&cache, s, 2, 128, 0, 600, 64);
+
+    var toks1: [600]u32 = undefined;
+    var toks2: [600]u32 = undefined;
+    for (0..600) |i| {
+        toks1[i] = @intCast(1000 + i);
+        toks2[i] = @intCast(9000 + i);
+    }
+    // Commit two ringed sessions without flushing pending_disk so session 1 becomes idle past session_floor=1.
+    _ = try helpers.commitUnflushed(&hc, &cache, &toks1);
+    _ = try helpers.commitUnflushed(&hc, &cache, &toks2);
+    try testing.expectEqual(@as(usize, 2), hc.entryCount());
+
+    hc.spillIdleEntries(s);
+    // Session 1 must be persisted to SSD (with its ring file) and evicted from RAM, leaving session 2 resident.
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    try testing.expect(hc.disk.?.entries.items[0].rings.len > 0);
+}
+
+test "R2P-02: flushDirtyEntries clears disk_dirty on superseded points_hold_state entry and avoids cross-media id match" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    hc.lazy_disk_persist = true;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-r2p-state-only", 0, 128);
+    defer hc.deinit();
+    hc.disk.?.points_hold_state = true;
+    hc.disk.?.armTestSpace(1 << 40, 2 << 40);
+
+    var toks: [512]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(2000 + i);
+    var src_kv = try KVCache.init(testing.allocator, 3);
+    defer src_kv.deinit();
+    src_kv.step = 512;
+    var ssm = pcBuildHybrid(s, 5.0, 6.0);
+    defer pcFreeHybrid(&ssm);
+
+    // Pre-populate SSD with the exact same state-only entry so lazy flush hits the superseded branch (last_store_id == null).
+    var cp_disk = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm, 512, s);
+    defer cp_disk.deinit(testing.allocator);
+    try testing.expectEqual(kv_disk_cache.PersistOutcome.persisted, try hc.disk.?.appendCommit(src_kv.entries, 512, src_kv.config, &toks, false, &.{cp_disk}, s));
+
+    const cps_ram = try testing.allocator.alloc(SSMCheckpoint, 1);
+    cps_ram[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm, 512, s);
+    _ = try hc.commitWithSsm(&src_kv, &toks, false, cps_ram, null, null);
+    try testing.expect(hc.entries.items[0].disk_dirty);
+
+    // Idle flush hits superseded `.persisted` (`last_store_id == null`) and must still resolve the disk ID and clear `disk_dirty`.
+    hc.flushDirtyEntries(s, "idle");
+    try testing.expect(!hc.entries.items[0].disk_dirty);
+}
+
+test "R2P-03: commitImpl OOM on normal commit does not wipe an unrelated prior oversized pending_disk" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var cache_big = try KVCache.init(testing.allocator, 2);
+    defer cache_big.deinit();
+    try testFillCache(&cache_big, s, 2, 1024);
+    var snap_big = try cache_big.snapshot();
+    const big_bytes = HotPrefixCache.snapshotBytes(&snap_big);
+    snap_big.deinit();
+
+    var cache_small = try KVCache.init(testing.allocator, 2);
+    defer cache_small.deinit();
+    try testFillCache(&cache_small, s, 2, 64);
+
+    // Budget allows 64-token entry but forces 1024-token Commit A to capture pending_disk and trim.
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const fa = failing.allocator();
+    var hc = HotPrefixCache.initWithMem(fa, 4, big_bytes / 2);
+    hc.lazy_disk_persist = true;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-r2p-pending-oom", 0, 128);
+    defer hc.deinit();
+
+    var toks_a: [1024]u32 = undefined;
+    for (&toks_a, 0..) |*t, i| t.* = @intCast(100 + i);
+    _ = try hc.commit(&cache_big, &toks_a, false);
+    try testing.expect(hc.pending_disk != null);
+    try testing.expect(hc.disk_dirty);
+    const saved_pending_seq = hc.pending_disk.?.commit_seq;
+
+    // Commit B (normal-sized, does NOT capture pending_disk) hits OOM on `tokens_owned = dupe(...)`.
+    var toks_b: [64]u32 = undefined;
+    for (&toks_b, 0..) |*t, i| t.* = @intCast(50_000 + i);
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, hc.commit(&cache_small, &toks_b, false));
+    failing.fail_index = std.math.maxInt(usize);
+
+    // Commit A's unrelated pending_disk and disk_dirty must survive Commit B's OOM.
+    try testing.expect(hc.pending_disk != null);
+    try testing.expectEqual(saved_pending_seq, hc.pending_disk.?.commit_seq);
+    try testing.expect(hc.disk_dirty);
+}

@@ -2864,3 +2864,44 @@ test "HotPrefixCache: recordsStamp moves on post-media edits and tracks SSD toke
     try testing.expectEqual(cut_hash, reloaded.entries.items[0].tokens_hash);
     try testing.expectEqual(disk_format.hashTokens(reloaded.entries.items[0].tokens), reloaded.entries.items[0].tokens_hash);
 }
+
+test "R2P-04: ringed SSD restore populates disk_restore while preserving admission contract" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+    defer hc.deinit();
+    hc.ssd_first = true;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, root, "fp-r2p-ring-owned", 0, 128);
+    hc.disk.?.ssd_first = true;
+    hc.disk.?.armTestSpace(1 << 40, 2 << 40);
+
+    var prompt: [600]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(500 + i);
+    var src_kv = try KVCache.init(testing.allocator, 2);
+    defer src_kv.deinit();
+    src_kv.setSwaRing(128);
+    try util.ringFill(&src_kv, s, 2, 128, 0, 600, 64);
+
+    _ = try hc.commit(&src_kv, &prompt, false);
+    hc.flushPendingDisk(s);
+    try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    const disk_id = hc.disk.?.entries.items[0].id;
+
+    var dst_kv = try KVCache.init(testing.allocator, 2);
+    defer dst_kv.deinit();
+    dst_kv.setSwaRing(128);
+    var moe_off: usize = 0;
+    const hit = try hc.lookupAndRestore(&dst_kv, &moe_off, null, s, &prompt, false, 0, null, null);
+    try testing.expectEqual(@as(usize, 599), hit.matched);
+    try testing.expect(!hit.ownsRestoredRows());
+    try testing.expect(hit.disk_restore != null);
+    try testing.expectEqual(disk_id, hit.disk_restore.?.id);
+    try testing.expectEqual(@as(u32, 599), hit.disk_restore.?.rows);
+}

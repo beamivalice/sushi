@@ -44,20 +44,22 @@ pub const PointSink = struct {
 /// side.
 pub const Reading = struct {
     s: mlx.mlx_stream,
+    owned_stream: bool,
     wide: ?@TypeOf(mlx.engine.widePhase()),
     scope: mlx.engine.Scope,
 
     pub fn end(r: Reading) void {
         if (r.wide) |w| w.end();
         r.scope.end();
-        _ = mlx.mlx_stream_free(r.s);
+        if (r.owned_stream) _ = mlx.mlx_stream_free(r.s);
     }
 };
 
 pub fn reading(arrays_on: ?mlx.mlx_stream) Reading {
+    const owned = arrays_on == null;
     const s = arrays_on orelse mlx.mlx_default_cpu_stream_new();
     const wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    return .{ .s = s, .wide = wide, .scope = mlx.engine.enter(s) };
+    return .{ .s = s, .owned_stream = owned, .wide = wide, .scope = mlx.engine.enter(s) };
 }
 
 pub fn metaValue(pairs: []const vt.MetaPair, key: []const u8) ?[]const u8 {

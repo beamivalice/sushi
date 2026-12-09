@@ -1098,7 +1098,12 @@ pub const TcpSideChannel = struct {
         const hp = try parseHostPort(allocator, coord_addr);
         defer allocator.free(hp.ip_z);
 
-        const deadline_ms: i64 = opts.deadline_at_ms orelse if (timeout_ms > 0) monotonicMs() + timeout_ms else 0;
+        const deadline_ms: i64 = if (opts.deadline_at_ms) |d|
+            @max(d, 1)
+        else if (timeout_ms > 0)
+            monotonicMs() +| timeout_ms
+        else
+            0;
         try formationLive(deadline_ms, opts.cancel);
         const sockets = try allocator.alloc(c_int, size - 1);
         @memset(sockets, -1);
@@ -1680,10 +1685,13 @@ pub const Connection = struct {
             self.ready_received += 1;
         } else if (work_type == ready_send_wr) {} else if (work_type == SEND_WR) {
             if (self.pending_sends == 0) return error.JacclUnexpectedSendWc;
-            self.pending_sends -= 1;
             if (send_buf_done) |done| {
                 const b: usize = @intCast((wc.wr_id >> 8) & 0xff);
+                if (b >= PIPELINE) return error.JacclUnexpectedSendWc;
+                self.pending_sends -= 1;
                 done[b] += 1;
+            } else {
+                self.pending_sends -= 1;
             }
         } else if (work_type == RECV_WR) {
             if (self.arrived_len >= RECV_POOL) return error.JacclRecvQueueOverflow;
@@ -1713,6 +1721,13 @@ pub const Connection = struct {
         }
         try self.stalled(self.cq != null);
         return 0;
+    }
+
+    fn drainPendingSends(self: *Connection) !void {
+        self.resetStall();
+        while (self.pending_sends > 0) {
+            _ = try self.pollEvents(null);
+        }
     }
 
     /// One empty poll of a wait: its deadline, the peer checks and the pause before the next poll.
@@ -4238,12 +4253,32 @@ pub const RingGroup = struct {
         return self;
     }
 
+    fn teardownRingResources(
+        comptime ConnT: type,
+        comptime BufT: type,
+        right: []ConnT,
+        left: []ConnT,
+        send_buffers: []BufT,
+        skip_drain: bool,
+    ) void {
+        if (!skip_drain) {
+            for (right) |*cn| cn.drainPendingSends() catch {};
+            for (left) |*cn| cn.drainPendingSends() catch {};
+        }
+        // Destroy QPs and CQs before deregistering send MRs so cancelling mid-collective never
+        // leaves active WRs referencing those MRs (which makes `ibv_dereg_mr` fail and leaks pinned pages).
+        for (right) |*cn| cn.releaseQueue();
+        for (left) |*cn| cn.releaseQueue();
+        for (send_buffers) |*b| b.deinit();
+        for (right) |*cn| cn.deinit();
+        for (left) |*cn| cn.deinit();
+    }
+
     pub fn deinit(self: *RingGroup) void {
-        for (self.send_buffers) |*b| b.deinit();
+        const skip_drain = self.failure.isFailed() or self.failure.isCancelled();
+        teardownRingResources(Connection, SharedBuffer, self.right, self.left, self.send_buffers, skip_drain);
         self.allocator.free(self.send_buffers);
-        for (self.right) |*cn| cn.deinit();
         self.allocator.free(self.right);
-        for (self.left) |*cn| cn.deinit();
         self.allocator.free(self.left);
         if (self.owns_failure) self.allocator.destroy(self.failure);
         self.side_channel.deinit();
@@ -6954,4 +6989,109 @@ test "jaccl: WidePool isolates done_count on its own cache line" {
     const pool = try WidePool.create(t.allocator, 4);
     defer pool.destroy(t.allocator);
     try t.expectEqual(@as(usize, 0), @intFromPtr(pool) % cl);
+}
+
+test "jaccl: Connection.applyWc rejects out-of-range SEND_WR buffer index and TcpSideChannel.initWithOptions honors non-positive deadline_at_ms" {
+    const t = std.testing;
+    var conn: Connection = .{ .pending_sends = 2 };
+    var done: [PIPELINE]usize = @splat(0);
+    // Out-of-bounds buffer index (>= PIPELINE) must return JacclUnexpectedSendWc instead of panicking or corrupting stack.
+    for ([_]u64{ PIPELINE, 255 }) |bad_b| {
+        const wc: c.ibv_shim_wc = .{
+            .wr_id = (SEND_WR << 16) | (bad_b << 8),
+            .status = 0,
+            .opcode = 0,
+            .byte_len = 64,
+            .qp_num = 1,
+        };
+        try t.expectError(error.JacclUnexpectedSendWc, conn.applyWc(wc, &done));
+    }
+    try t.expectEqual(@as(usize, 2), conn.pending_sends);
+    for (done) |d| try t.expectEqual(@as(usize, 0), d);
+
+    // Explicit non-positive deadline_at_ms must expire immediately rather than disabling deadlines.
+    const taken = try TestTakenPort.open(t.allocator);
+    defer taken.close(t.allocator);
+    for ([_]i64{ 0, -1, std.math.minInt(i64) }) |expired| {
+        try t.expectError(error.JacclCoordinatorTimeout, TcpSideChannel.initWithOptions(
+            t.allocator,
+            0,
+            2,
+            taken.addr,
+            10_000,
+            .{ .deadline_at_ms = expired },
+        ));
+    }
+}
+
+test "jaccl: RingGroup teardown drains sends and destroys QPs/CQs before deregistering send MRs" {
+    const t = std.testing;
+    const State = struct {
+        queues_alive: usize = 0,
+        drained: usize = 0,
+        dereg_while_queue_alive: usize = 0,
+        dereg_after_pd_freed: usize = 0,
+        pds_freed: usize = 0,
+        dereg_count: usize = 0,
+    };
+    const MockConn = struct {
+        st: *State,
+        queue_alive: bool = true,
+        pd_alive: bool = true,
+        fn drainPendingSends(self: *@This()) !void {
+            if (!self.queue_alive) return error.QueueDestroyedEarly;
+            self.st.drained += 1;
+        }
+        fn releaseQueue(self: *@This()) void {
+            if (self.queue_alive) {
+                self.queue_alive = false;
+                self.st.queues_alive -= 1;
+            }
+        }
+        fn deinit(self: *@This()) void {
+            self.releaseQueue();
+            if (self.pd_alive) {
+                self.pd_alive = false;
+                self.st.pds_freed += 1;
+            }
+        }
+    };
+    const MockBuf = struct {
+        st: *State,
+        fn deinit(self: *@This()) void {
+            if (self.st.queues_alive > 0) self.st.dereg_while_queue_alive += 1;
+            if (self.st.pds_freed > 0) self.st.dereg_after_pd_freed += 1;
+            self.st.dereg_count += 1;
+        }
+    };
+
+    // Normal teardown: drain -> releaseQueue -> send MR deinit -> conn PD deinit.
+    {
+        var st: State = .{ .queues_alive = 2 };
+        var right = [_]MockConn{.{ .st = &st }};
+        var left = [_]MockConn{.{ .st = &st }};
+        var bufs = [_]MockBuf{ .{ .st = &st }, .{ .st = &st } };
+        RingGroup.teardownRingResources(MockConn, MockBuf, &right, &left, &bufs, false);
+        try t.expectEqual(@as(usize, 2), st.drained);
+        try t.expectEqual(@as(usize, 0), st.queues_alive);
+        try t.expectEqual(@as(usize, 0), st.dereg_while_queue_alive);
+        try t.expectEqual(@as(usize, 0), st.dereg_after_pd_freed);
+        try t.expectEqual(@as(usize, 2), st.dereg_count);
+        try t.expectEqual(@as(usize, 2), st.pds_freed);
+    }
+
+    // Cancelled/failed teardown: skips drain, still destroys QPs/CQs before send MR deinit.
+    {
+        var st: State = .{ .queues_alive = 2 };
+        var right = [_]MockConn{.{ .st = &st }};
+        var left = [_]MockConn{.{ .st = &st }};
+        var bufs = [_]MockBuf{ .{ .st = &st }, .{ .st = &st } };
+        RingGroup.teardownRingResources(MockConn, MockBuf, &right, &left, &bufs, true);
+        try t.expectEqual(@as(usize, 0), st.drained);
+        try t.expectEqual(@as(usize, 0), st.queues_alive);
+        try t.expectEqual(@as(usize, 0), st.dereg_while_queue_alive);
+        try t.expectEqual(@as(usize, 0), st.dereg_after_pd_freed);
+        try t.expectEqual(@as(usize, 2), st.dereg_count);
+        try t.expectEqual(@as(usize, 2), st.pds_freed);
+    }
 }
