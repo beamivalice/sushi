@@ -1438,9 +1438,19 @@ pub fn adoptFixedStream(pf: *store_mod.PassFixed, x_turn: *u1, cpre_turn: *u1, x
     defer _ = mlx.mlx_array_free(new_cpre);
     const nx_slot = x_turn.* ^ 1;
     const nc_slot = cpre_turn.* ^ 1;
-    const fx = try store_mod.storeFixed(&pf.x[nx_slot], new_x, pf.x_cap, s);
+    const fx = if (store_mod.isViewOf(new_x, pf.x[nx_slot])) blk: {
+        var v = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(v);
+        try mlx.check(mlx.mlx_array_set(&v, new_x));
+        break :blk v;
+    } else try store_mod.storeFixed(&pf.x[nx_slot], new_x, pf.x_cap, s);
     errdefer _ = mlx.mlx_array_free(fx);
-    const fc = try store_mod.storeFixed(&pf.cpre[nc_slot], new_cpre, pf.cpre_cap, s);
+    const fc = if (store_mod.isViewOf(new_cpre, pf.cpre[nc_slot])) blk: {
+        var v = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(v);
+        try mlx.check(mlx.mlx_array_set(&v, new_cpre));
+        break :blk v;
+    } else try store_mod.storeFixed(&pf.cpre[nc_slot], new_cpre, pf.cpre_cap, s);
     freeHandle(x);
     freeHandle(cpre);
     x.* = fx;
@@ -1688,6 +1698,15 @@ pub fn hcCollapse(sc: *Scope, x: A, pre: A) !A {
 pub fn hcExpand(sc: *Scope, fused: bool, x: A, y: A, post: A, comb: A) !A {
     if (fused and mlx.streamIsGpu(sc.s) and kernels.hcExpandServes(x)) return kernels.hcExpandFused(sc, x, y, post, comb);
     return hcExpandOps(sc, x, y, post, comb);
+}
+
+/// Zero-copy `hcExpand` directly into pre-allocated sole fixed ring owner `dst` (`PassFixed.x[nx_slot]`).
+/// Returns a reshaped view over `dst` (owned by caller, not `sc`) on success, or `null` to fall back to `hcExpand`.
+pub fn hcExpandIntoFixed(sc: *Scope, fused: bool, dst: ?A, x: A, y: A, post: A, comb: A) !?A {
+    const d = dst orelse return null;
+    if (!fused or !mlx.streamIsGpu(sc.s) or !kernels.hcExpandServes(x)) return null;
+    if (!try kernels.hcExpandFusedInto(sc, d, x, y, post, comb)) return null;
+    return try store_mod.viewFixed(d, mlx.getShape(x), sc.s);
 }
 
 /// `out[k] = post[k] * y + sum_j comb[j, k] * x[j]` — the new stream.

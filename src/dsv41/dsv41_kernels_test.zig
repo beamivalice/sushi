@@ -3035,6 +3035,15 @@ test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expa
                 const want = try hostOf(&sc, if (use_ops) try w_mod.hcExpandOps(&sc, x, y, post, comb) else try hcExpandPerColumn(&sc, x, y, post, comb));
                 const got = try hostOf(&sc, try hcExpandFused(&sc, x, y, post, comb));
                 try expectBitEqual("hcExpandFused tail/L=1", got, want);
+                if (on_engine and @rem(D, 4) == 0) {
+                    const dst = (try @import("../mlx_pages.zig").ringBuffer(&.{ 4 * D * 2, 1 }, .bfloat16, s)).array;
+                    defer _ = mlx.mlx_array_free(dst);
+                    try testing.expect(try kernels.hcExpandFusedInto(&sc, dst, x, y, post, comb));
+                    const view = try @import("dsv41_store.zig").viewFixed(dst, mlx.getShape(x), s);
+                    defer _ = mlx.mlx_array_free(view);
+                    const got_ip = try hostOf(&sc, view);
+                    try expectBitEqual("hcExpandFusedInto L=1", got_ip, want);
+                }
             }
         }
     }
@@ -3397,6 +3406,71 @@ test "dsv41 kernels: hcStageFastEx matches hcExpandFused + hcStageFast and local
     try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(pick_u));
     const got_u = try sc_mod.hostI32(try sc.view(pick_u, .int32));
     try testing.expectEqual(@as(u32, 13345), @as(u32, @bitCast(got_u[0])));
+}
+
+test "dsv41 globalPickU32Rows: multi-row sharded argmax matches full-vocab argmax across 4 ranks with ties and mask" {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    const sz: usize = 4;
+    const loc_v: usize = 4096;
+    const L: usize = 6;
+    var rank_packed: [sz]A = undefined;
+    var want: [L]u32 = undefined;
+    var want_v: [L]f32 = @splat(-std.math.inf(f32));
+
+    var mask_full: [sz * loc_v]u8 = @splat(0);
+    // Mask out a decoy peak on rank 2 row 3.
+    mask_full[2 * loc_v + 777] = 1;
+
+    var buf: [L * loc_v]f32 = undefined;
+    for (0..sz) |rk| {
+        const v_lo: u32 = @intCast(rk * loc_v);
+        for (0..L) |row| {
+            for (0..loc_v) |j| {
+                buf[row * loc_v + j] = @as(f32, @floatFromInt((row * 37 + rk * 13 + j) % 89)) - 45.0;
+            }
+        }
+        // Plant distinct winners on different ranks + a cross-rank tie on row 4 (rank 1 vs rank 3 -> rank 1 wins).
+        if (rk == 0) buf[0 * loc_v + 123] = 200.0;
+        if (rk == 3) buf[1 * loc_v + 3999] = 250.0;
+        if (rk == 1) buf[2 * loc_v + 0] = 300.0;
+        if (rk == 2) buf[3 * loc_v + 777] = 999.0; // masked out
+        if (rk == 0) buf[3 * loc_v + 2048] = 150.0;
+        if (rk == 1) buf[4 * loc_v + 500] = 400.0;
+        if (rk == 3) buf[4 * loc_v + 10] = 400.0; // tie: rank 1 has lower global idx
+        if (rk == 2) buf[5 * loc_v + 4095] = 180.0;
+
+        for (0..L) |row| {
+            for (0..loc_v) |j| {
+                const g_idx: u32 = v_lo + @as(u32, @intCast(j));
+                if (mask_full[g_idx] != 0) continue;
+                const v = buf[row * loc_v + j];
+                if (v > want_v[row] or (v == want_v[row] and g_idx < want[row])) {
+                    want_v[row] = v;
+                    want[row] = g_idx;
+                }
+            }
+        }
+        const logits_rk = try sc.floats(&buf, &.{ ci(L), ci(loc_v) });
+        const mask_rk = try sc.keep(try mlx.newData(mask_full[rk * loc_v ..][0..loc_v].ptr, &.{ci(loc_v)}, .uint8));
+        rank_packed[rk] = try localMaxIdxMasked(&sc, logits_rk, v_lo, mask_rk);
+    }
+    const gathered = try sc.concat(&rank_packed, 0);
+    const picks = try kernels.globalPickU32Rows(&sc, gathered, L);
+    try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(picks));
+    try testing.expectEqual(@as(usize, L), mlx.mlx_array_size(picks));
+    const got = try sc_mod.hostI32(try sc.view(picks, .int32));
+    for (0..L) |row| {
+        try testing.expectEqual(want[row], @as(u32, @bitCast(got[row])));
+    }
 }
 
 test "dsv41 markovStepBatch: matches markovStepWith bit-for-bit on Cooler and MLX across aligned/odd R, write_row, ties, and bounds" {

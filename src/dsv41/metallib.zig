@@ -213,39 +213,87 @@ fn srcGate(a: std.mem.Allocator, _: usize) ![]const u8 {
         \\using XElem = metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(x[0])>>>;
         \\using WElem = metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(w[0])>>>;
         \\const device WElem* wr = w + size_t(e) * D;
-        \\const device XElem* xr = x + size_t(l) * D;
-        \\float acc = 0.0f;
+        \\if (nr == 1) {
+        \\  const device XElem* xr = x + size_t(l0) * D;
+        \\  float acc = 0.0f;
+        \\  for (int k = int(lane) * 8; k < D; k += 256) {
+        \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(xr + k);
+        \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(xr + k + 4);
+        \\    const metal::vec<WElem, 4> w0 = *(const device metal::vec<WElem, 4>*)(wr + k);
+        \\    const metal::vec<WElem, 4> w1 = *(const device metal::vec<WElem, 4>*)(wr + k + 4);
+        \\    acc += float(x0.x) * float(w0.x);
+        \\    acc += float(x0.y) * float(w0.y);
+        \\    acc += float(x0.z) * float(w0.z);
+        \\    acc += float(x0.w) * float(w0.w);
+        \\    acc += float(x1.x) * float(w1.x);
+        \\    acc += float(x1.y) * float(w1.y);
+        \\    acc += float(x1.z) * float(w1.z);
+        \\    acc += float(x1.w) * float(w1.w);
+        \\  }
+        \\  acc = metal::simd_sum(acc);
+        \\  if (lane == 0u) logits[size_t(l0) * E + e] = acc;
+        \\  return;
+        \\}
+        \\float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         \\for (int k = int(lane) * 8; k < D; k += 256) {
-        \\  const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(xr + k);
-        \\  const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(xr + k + 4);
         \\  const metal::vec<WElem, 4> w0 = *(const device metal::vec<WElem, 4>*)(wr + k);
         \\  const metal::vec<WElem, 4> w1 = *(const device metal::vec<WElem, 4>*)(wr + k + 4);
-        \\  acc += float(x0.x) * float(w0.x);
-        \\  acc += float(x0.y) * float(w0.y);
-        \\  acc += float(x0.z) * float(w0.z);
-        \\  acc += float(x0.w) * float(w0.w);
-        \\  acc += float(x1.x) * float(w1.x);
-        \\  acc += float(x1.y) * float(w1.y);
-        \\  acc += float(x1.z) * float(w1.z);
-        \\  acc += float(x1.w) * float(w1.w);
+        \\  const float fw0x = float(w0.x), fw0y = float(w0.y), fw0z = float(w0.z), fw0w = float(w0.w);
+        \\  const float fw1x = float(w1.x), fw1y = float(w1.y), fw1z = float(w1.z), fw1w = float(w1.w);
+        \\  for (int r = 0; r < nr; ++r) {
+        \\    const device XElem* xr = x + size_t(l0 + r) * D;
+        \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(xr + k);
+        \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(xr + k + 4);
+        \\    acc[r] += float(x0.x) * fw0x;
+        \\    acc[r] += float(x0.y) * fw0y;
+        \\    acc[r] += float(x0.z) * fw0z;
+        \\    acc[r] += float(x0.w) * fw0w;
+        \\    acc[r] += float(x1.x) * fw1x;
+        \\    acc[r] += float(x1.y) * fw1y;
+        \\    acc[r] += float(x1.z) * fw1z;
+        \\    acc[r] += float(x1.w) * fw1w;
+        \\  }
         \\}
     ,
         \\const size_t w_row = size_t(e) * D;
-        \\const size_t x_row = size_t(l) * D;
-        \\float acc = 0.0f;
+        \\if (nr == 1) {
+        \\  const size_t x_row = size_t(l0) * D;
+        \\  float acc = 0.0f;
+        \\  for (int k = int(lane) * 8; k < D; k += 256) {
+        \\    const float4 x0 = sushi_fc_ld4(x, x_row + k, XT_DT);
+        \\    const float4 x1 = sushi_fc_ld4(x, x_row + k + 4, XT_DT);
+        \\    const float4 w0 = sushi_fc_ld4(w, w_row + k, WT_DT);
+        \\    const float4 w1 = sushi_fc_ld4(w, w_row + k + 4, WT_DT);
+        \\    acc += x0.x * w0.x;
+        \\    acc += x0.y * w0.y;
+        \\    acc += x0.z * w0.z;
+        \\    acc += x0.w * w0.w;
+        \\    acc += x1.x * w1.x;
+        \\    acc += x1.y * w1.y;
+        \\    acc += x1.z * w1.z;
+        \\    acc += x1.w * w1.w;
+        \\  }
+        \\  acc = metal::simd_sum(acc);
+        \\  if (lane == 0u) logits[size_t(l0) * E + e] = acc;
+        \\  return;
+        \\}
+        \\float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         \\for (int k = int(lane) * 8; k < D; k += 256) {
-        \\  const float4 x0 = sushi_fc_ld4(x, x_row + k, XT_DT);
-        \\  const float4 x1 = sushi_fc_ld4(x, x_row + k + 4, XT_DT);
         \\  const float4 w0 = sushi_fc_ld4(w, w_row + k, WT_DT);
         \\  const float4 w1 = sushi_fc_ld4(w, w_row + k + 4, WT_DT);
-        \\  acc += x0.x * w0.x;
-        \\  acc += x0.y * w0.y;
-        \\  acc += x0.z * w0.z;
-        \\  acc += x0.w * w0.w;
-        \\  acc += x1.x * w1.x;
-        \\  acc += x1.y * w1.y;
-        \\  acc += x1.z * w1.z;
-        \\  acc += x1.w * w1.w;
+        \\  for (int r = 0; r < nr; ++r) {
+        \\    const size_t x_row = size_t(l0 + r) * D;
+        \\    const float4 x0 = sushi_fc_ld4(x, x_row + k, XT_DT);
+        \\    const float4 x1 = sushi_fc_ld4(x, x_row + k + 4, XT_DT);
+        \\    acc[r] += x0.x * w0.x;
+        \\    acc[r] += x0.y * w0.y;
+        \\    acc[r] += x0.z * w0.z;
+        \\    acc[r] += x0.w * w0.w;
+        \\    acc[r] += x1.x * w1.x;
+        \\    acc[r] += x1.y * w1.y;
+        \\    acc[r] += x1.z * w1.z;
+        \\    acc[r] += x1.w * w1.w;
+        \\  }
         \\}
     );
 }
@@ -757,18 +805,16 @@ fn srcHcStageFast(a: std.mem.Allocator, _: usize) ![]const u8 {
     );
     s = try repExact(a, s,
         \\  const device T* xr = x + (size_t(l0) * 4 + i) * D;
-        \\  float dd0 = 0.0f, dd1 = 0.0f, sq = 0.0f;
+        \\  float dd = 0.0f, sq = 0.0f;
         \\  for (int d = int(tid) * 4; d < D; d += 1024) {
-        \\    const float4 fv0 = *(const device float4*)(fr0 + d);
-        \\    const float4 fv1 = *(const device float4*)(fr1 + d);
+        \\    const float4 fv = *(const device float4*)(fr + d);
         \\    const metal::vec<T, 4> xv = *(const device metal::vec<T, 4>*)(xr + d);
         \\    const float x0 = float(xv[0]), x1 = float(xv[1]), x2 = float(xv[2]), x3 = float(xv[3]);
     ,
         \\  const size_t x_off = (size_t(l0) * 4 + i) * D;
-        \\  float dd0 = 0.0f, dd1 = 0.0f, sq = 0.0f;
+        \\  float dd = 0.0f, sq = 0.0f;
         \\  for (int d = int(tid) * 4; d < D; d += 1024) {
-        \\    const float4 fv0 = *(const device float4*)(fr0 + d);
-        \\    const float4 fv1 = *(const device float4*)(fr1 + d);
+        \\    const float4 fv = *(const device float4*)(fr + d);
         \\    const float4 xv = sushi_fc_ld4(x, x_off + d, T_DT);
         \\    const float x0 = xv[0], x1 = xv[1], x2 = xv[2], x3 = xv[3];
     );
