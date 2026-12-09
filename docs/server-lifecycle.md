@@ -160,7 +160,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   cluster obeys a strict acyclic layer DAG locked by lint `server-ingress-layer`: `src/http.zig` holds HTTP bind,
   error envelopes, HTTP/SSE logging and `jsonEscape`; `src/http_conn.zig` owns `Conn`, `SocketWriter`,
   `sendResponse*`/`sendErrorResponse`/`sendAnthropic*`/`sendResponsesEvent`, chunked/WS framing, `ROUTE_PATHS`, auth
-  and `crossOriginRefused`; `src/byte_budget.zig` enforces payload and idle-framing caps (`ByteBudget`);
+  and `crossOriginRefusedForPeer`; `src/byte_budget.zig` enforces payload and idle-framing caps (`ByteBudget`);
   `src/request_parse.zig` and `src/request_fields.zig` validate and read requests; `src/request_arm.zig` arms
   decode-time `ThinkBound`, `CallForce` and `ReasoningProtocol` (`armThinkBound`, `armCallForce`, `loopCloseBound`,
   `resolveReasoningProtocol`); `src/web_tools.zig` serves `/v1/web-tools`; `src/request_admission.zig` owns
@@ -274,7 +274,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   while equal values pin one depth.
 - A load refused by `--max-resident-models` (every resident model serving a request) is a 503 `resident_models_cap`
   naming that flag, with `Retry-After`; `--max-resident-mem` is a 503 `out_of_memory` naming its own flag. The count
-  cap counts a model another load has claimed (`countHeldLocked`), and a cold load waits for another model's load in
+  cap counts resident and evicting models (`countLoadedLocked`), and a cold load waits for another model's load in
   flight before it plans its evictions, so a model switch queues behind it; a model still pinned by its requests then
   refuses as above.
 - Per-model settings live in `~/.sushi/model-settings.json` (`src/model_settings.zig`: `ctx_size`, `kv_quant`,

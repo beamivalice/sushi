@@ -202,10 +202,6 @@ pub fn WsConn(comptime ConnT: type) type {
             try writeFrame(Transport.from(ConnT, self.conn), .text, true, payload);
         }
 
-        pub fn writePing(self: *Self, payload: []const u8) !void {
-            try writeFrame(Transport.from(ConnT, self.conn), .ping, true, payload);
-        }
-
         pub fn writePong(self: *Self, payload: []const u8) !void {
             try writeFrame(Transport.from(ConnT, self.conn), .pong, true, payload);
         }

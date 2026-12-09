@@ -22,7 +22,6 @@ const worker_log = @import("worker_log.zig");
 pub const MAX_RECENT_EVENTS: usize = 64;
 pub const MAX_EVENT_FIELD_BYTES: usize = 160;
 pub const MAX_ASSISTANT_TEXT_BYTES: usize = 128 * 1024;
-pub const MAX_STDERR_TAIL_BYTES: usize = 8 * 1024;
 
 /// Default per-burst turn budget (`agent_spawn` `max_turns` default).
 pub const MAX_TURNS_PER_BURST: u64 = 96;
@@ -2109,11 +2108,7 @@ pub const NativeWorker = struct {
     /// returning `.steered`, `.woken`, `.queued`, or `.exited`.
     pub const DeliverOutcome = enum { steered, woken, queued, exited };
 
-    pub fn deliverBoardMessage(self: *NativeWorker, message: []const u8, mode: DeliveryMode) !DeliverOutcome {
-        return self.deliverBoardMessageWithSeq(0, 0, message, mode);
-    }
-
-    /// Like `deliverBoardMessage`, additionally tagging the queued message with its board `seq`
+    /// Delivers a board mention atomically and tags the queued message with its board `seq`
     /// and `clear_gen` so `maybeInjectUnreadBoardNotice` never double-notifies for a message
     /// already delivered verbatim and ignores stale pre-clear mentions after `board_clear`.
     pub fn deliverBoardMessageWithSeq(self: *NativeWorker, seq: u64, clear_gen: u64, message: []const u8, mode: DeliveryMode) !DeliverOutcome {
@@ -5182,7 +5177,7 @@ test "mcp_native_worker: emits all 6 worker_log categories, thinking_preview, an
     try std.testing.expect(std.mem.indexOf(u8, disk_data, "\"category\":\"usage\"") != null);
 
     // Query `WorkerLog` and assert ALL 6 categories are populated!
-    const qjson = try tel.log.?.queryJson(a, "logw1", "log-native", null, 0, 200);
+    const qjson = try tel.log.?.queryJsonWithLive(a, "logw1", "log-native", null, 0, 200, null);
     defer a.free(qjson);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, qjson, .{});
     defer parsed.deinit();
@@ -6262,7 +6257,7 @@ test "mcp_native_worker: updateTurnBudget live non-interrupting delta, max_turns
     try std.testing.expectError(error.WorkerNotRunning, nw.updateTurnBudget(.{ .delta = 32 }));
 
     // Lifecycle log recorded `max_turns_updated`.
-    const log_json = try tel.log.?.queryJson(a, "w1", "topup", .lifecycle, 0, 50);
+    const log_json = try tel.log.?.queryJsonWithLive(a, "w1", "topup", .lifecycle, 0, 50, null);
     defer a.free(log_json);
     try std.testing.expect(std.mem.indexOf(u8, log_json, "\"max_turns_updated\"") != null);
 }

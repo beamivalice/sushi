@@ -389,10 +389,6 @@ pub fn publishHotCacheResidency(target: ResidencyTarget) void {
 
 /// Every model's `hot_gauge` from its own cache, none for a model that is not ready; returns ready models' sum.
 /// Caller must not hold `registry.mutex`.
-pub fn publishModelGauges(io: std.Io, registry: *ModelRegistry) u64 {
-    return publishModelGaugesWith(io, registry, null);
-}
-
 pub fn publishModelGaugesWith(io: std.Io, registry: *ModelRegistry, parked_beside_live: ?ParkedBytesFn) u64 {
     registry.mutex.lockUncancelable(io);
     defer registry.mutex.unlock(io);
@@ -406,18 +402,6 @@ pub fn publishModelGaugesWith(io: std.Io, registry: *ModelRegistry, parked_besid
         if (hc) |h| sum += h.residentBytes() +| seated;
     }
     return sum;
-}
-
-/// Publishes every ready model's hot-cache entries (and parked seats on `.seats`-backed models) into `cached_sessions` under `digest_mu`.
-/// Caller must not hold `registry.mutex`.
-pub fn publishCachedSessions(
-    io: std.Io,
-    registry: *ModelRegistry,
-    digest_mu: *std.Io.Mutex,
-    cached_sessions: []metrics_mod.Session,
-    cached_session_count: *usize,
-) void {
-    publishCachedSessionsWith(io, registry, digest_mu, cached_sessions, cached_session_count, null);
 }
 
 pub fn publishCachedSessionsWith(
@@ -861,7 +845,7 @@ test "control_plane: hot-tier bytes gauge sums ready models and disk-stats prese
         entry.prefix_cache.?.current_kv_bytes = bytes;
         e.* = entry;
     }
-    try testing.expectEqual(@as(u64, 120), publishModelGauges(testing.io, reg));
+    try testing.expectEqual(@as(u64, 120), publishModelGaugesWith(testing.io, reg, null));
     for (entries, [_]u64{ 100, 20, 0 }) |e, bytes| try testing.expectEqual(bytes, e.hot_gauge.resident.load(.monotonic));
     for (entries) |e| e.state = .unloaded;
 

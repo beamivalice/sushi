@@ -116,7 +116,7 @@ pooled index (`src/glm5/glm5_prefix.zig`; [glm5-arch](glm5-arch.md)).
     without drafts.
   - A flush that swaps one checkpoint position for another compares the position lists, not their lengths
     (`appendCommitWithSpecBounded`); with eight kept, the prompt-end checkpoint was otherwise dropped from the index.
-- **A decode-phase cancel commits before release** (`cullDecodingWith` -> `prefix_ops.cullDecodingWith`): the drop decision is taken once per slot under `queue_mu`, and `prefix_ops.finalizeSlotOnce` runs outside it on the dropped slots, gating the prefix commit (`slot.prefix_committed`) before `releaseNativeState` (`releaseStateOnce`, `slot.state_released`) resets the request (`postPrefillTerminalWith` enforces the same order on prefill cancels in `glm5_rows_tick.zig`), so a late cancel waits for the next tick.
+- **A decode-phase cancel commits before release** (`cullDecodingWith` -> `prefix_ops.cullDecodingWith`): the drop decision is taken once per slot under `queue_mu`, and `prefix_ops.finalizeSlotOnce` runs outside it on the dropped slots, gating the prefix commit (`slot.prefix_committed`) before `releaseNativeState` (`finalizeSlotWithoutCommitOnce`, `slot.state_released`) resets the request (`postPrefillTerminalWith` enforces the same order on prefill cancels in `glm5_rows_tick.zig`), so a late cancel waits for the next tick.
 - **`commitImpl` owns the transferred checkpoints on every outcome**, including a failure of the retention snapshot.
 - **One schedule drives the capture and its bill** (`glm5_generate.glmCaptureSchedule`: the grid points in the tail, the
   prompt-end checkpoint, pool alignment, cold/warm backoff, the cap). The configured stride never enters, and

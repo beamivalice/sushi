@@ -74,10 +74,10 @@ fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, drafter
     d.addInt("chunk", chunk);
     d.addInt("interleave chunk", besideChunk(c, chunk));
     d.addInt("longest", longest);
-    d.addInt("kv scheme", @intFromEnum(kv.scheme));
+    d.addInt("kv scheme", @backingInt(kv.scheme));
     d.addInt("kv bits", kv.bits);
     d.addInt("kv group", kv.group_size);
-    d.addInt("drafter", if (drafter) |h| @as(u64, @intFromEnum(h.kind())) + 1 else 0);
+    d.addInt("drafter", if (drafter) |h| @as(u64, @backingInt(h.kind())) + 1 else 0);
     d.addInt("verify drafts", mtp_policy.mtpVerifyDraftsMax(c));
     if (drafter != null) {
         const depth = @import("mtp_depth_bounds.zig").active;
@@ -584,18 +584,6 @@ fn narrowAfterOn(xfm: *Trunk, ids: []const u32) !void {
     }
 }
 
-/// Every narrow chunk width once more, appended after `ids`: a prompt restored from the prefix cache prefills its tail
-/// there, and past a sparse indexer's budget the attention's block selection takes the width as a template value too.
-pub fn narrowAfter(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, chunk: usize) !void {
-    var tok = Tokenizer.initEmpty(a);
-    defer tok.deinit();
-    try xfm.resetCache();
-    var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, ids, 1, .{ .temperature = 0 }, &.{}, .{ .skip_lazy_preforward = true, .pinned_prefill_chunk = chunk });
-    defer gen.deinit(a);
-    _ = try gen.next(a);
-    try narrowAfterOn(xfm, ids);
-}
-
 /// Dry-discovers Metal pipelines for architectures providing `warmDryPipelines`; returns false otherwise.
 fn archWarmDryPipelines(xfm: *Trunk, chunk: u32, beside: u32) !bool {
     const registry = @import("arch/registry.zig");
@@ -1003,7 +991,7 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
 }
 
 /// What a prompt restored from the prefix cache past a sparse indexer's budget reads that no cold chunk does (the
-/// cached keys in their stored form), made over the keys `narrowAfter` left in the cache, by the arch that has it.
+/// cached keys in their stored form), made over the keys `narrowAfterOn` left in the cache, by the arch that has it.
 fn archWarmPackedGather(xfm: *Trunk) !void {
     const registry = @import("arch/registry.zig");
     switch (registry.handleOf(xfm)) {
