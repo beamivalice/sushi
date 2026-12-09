@@ -2811,7 +2811,7 @@ fn tryHoistFp4Comp(
     if (comp_ref.dtype != .bfloat16 or !kernels.dequantCompFp4GroupFits(hd, pk.group)) return none;
     const nc_total = (p0 + L) / ly.ratio;
     if (nc_total == 0 or comp_ref.buf.array.ctx == null or comp_ref.sbuf.array.ctx == null) return none;
-    const nc_cap = dim(comp_ref.buf.array, 0);
+    const nc_cap = @min(dim(comp_ref.buf.array, 0), dim(comp_ref.sbuf.array, 0));
     if (nc_total > nc_cap or nc_total > kernels.hoistFp4MaxNc() or L * c.index_topk < 4 * nc_total) return none;
     const codes_live = try hoist_sc.slice(comp_ref.buf.array, 0, 0, nc_total);
     const scales_live = try hoist_sc.slice(comp_ref.sbuf.array, 0, 0, nc_total);

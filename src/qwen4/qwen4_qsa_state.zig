@@ -1372,6 +1372,7 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
                 acc.key_buf.deinit();
                 acc.key_buf = .none;
                 acc.key_rows = 0;
+                acc.clearScoreBank();
 
                 if (ash[1] > 0) {
                     var a0 = mlx.mlx_array_new();
@@ -1386,6 +1387,8 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
                     const xacc = qsaAccel(xs);
                     xacc.key_buf.deinit();
                     xacc.key_buf = .none;
+                    xacc.key_rows = 0;
+                    xacc.clearScoreBank();
                     if (xs.aux_state.ctx != null) _ = mlx.mlx_array_free(xs.aux_state);
                     xs.aux_state = .{ .ctx = null };
                     if (ash[1] > 0) {
@@ -1394,8 +1397,6 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
                         try mlx.check(mlx.mlx_slice(&av, src_aux, &.{ p_row, 0, 0 }, 3, &.{ p_row + 1, ash[1], ash[2] }, 3, &.{ 1, 1, 1 }, 3, s));
                         xs.aux_state = try materializedOwnedCopy(s, av);
                         xacc.key_rows = ash[1];
-                    } else {
-                        xacc.key_rows = 0;
                     }
                     xs.qsa_ratio = ratio;
                     xs.qsa_hist_rows = hist_rows;
@@ -1556,9 +1557,9 @@ fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.
         if (!try qsaResliceToKeep(entry, keep, s)) {
             const ratio = @max(entry.qsa_ratio, 1);
             if (entry.aux_state.ctx == null) {
-                if (keep < 0 or @mod(keep, ratio) != 0) return error.QsaRollbackBeyondRing;
-                entry.qsa_hist_rows = keep;
+                if (keep < 0 or keep > hist or @mod(keep, ratio) != 0) return error.QsaRollbackBeyondRing;
                 try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
+                entry.qsa_hist_rows = keep;
                 const acc = qsaAccel(entry);
                 acc.pooled_buf.deinit();
                 acc.pooled_buf = .none;
@@ -1581,6 +1582,10 @@ fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.
                     try mlx.check(mlx.mlx_slice(&view, entry.aux_state, &start, 3, &stop, 3, &strides, 3, s));
                     break :blk try materializedOwnedCopy(s, view);
                 } else .{ .ctx = null };
+                errdefer if (owned.ctx != null) {
+                    _ = mlx.mlx_array_free(owned);
+                };
+                try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
                 const pooled = entry.qsa_pooled;
                 entry.qsa_pooled = .{ .ctx = null };
                 // Preserve `loop_extra` across ring reslice (only free pass-0 QSA buffers).
@@ -1595,7 +1600,6 @@ fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.
                 entry.aux_state = owned;
                 qsaAccel(entry).key_rows = new_held;
                 entry.qsa_hist_rows = keep;
-                try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
                 qsaAccel(entry).pooled_blocks = if (entry.qsa_pooled.ctx != null) mlx.getShape(entry.qsa_pooled)[1] else 0;
             }
         }
