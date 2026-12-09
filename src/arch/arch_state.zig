@@ -5,7 +5,7 @@
 //! A `State` may declare `init` (filled after the trunk's weights, from `InitArgs`), `ctx(*State) Ctx` (what the
 //! default context carries), `runsOwnModel` (its own model, not the trunk's layers, runs the forward), `sharesReadonly`
 //! (weights every slot reads), `specRollsBack`, `rawEmbedding`, `headShortlist` (an argmax-only readout of the lm
-//! head), `clearCompiled` (closures bound to the compiling thread) and the trunk ops below that take the trunk. A `Ctx`
+//! head) and the trunk ops below that take the trunk. A `Ctx`
 //! with a `request` field points at the request a slot owns beside its KV cache (`SlotRequest`); one may declare
 //! `mrope`/`setMrope` (an M-RoPE position table) and `logMeters` (per-request meters).
 const std = @import("std");
@@ -88,13 +88,6 @@ pub fn sharesReadonly(s: *const State) bool {
         if (comptime has(Decl(t, "State"), "sharesReadonly")) if (@field(s, @tagName(t)).sharesReadonly()) return true;
     }
     return false;
-}
-
-/// Frees the arch's compiled closures, bound to the thread that compiled them.
-pub fn clearCompiled(s: *State) void {
-    inline for (tags) |t| {
-        if (comptime has(Decl(t, "State"), "clearCompiled")) @field(s, @tagName(t)).clearCompiled();
-    }
 }
 
 /// Which of an arch's kernels a load compiles: a server compiles every one, the offline tools the decode-state gates.

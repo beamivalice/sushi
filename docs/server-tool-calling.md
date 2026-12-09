@@ -18,7 +18,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
 - **A call is a call wherever the generation puts it, on every surface** (`reply.toolReply`, `reply.Origin`): one the
   model wrote inside a prompt-opened thought it never closed ships, its markup cut out of `reasoning_content`
   (`splitThinkBlock`), since dropping it turns an agent turn into a bare `stop`; a call inside a thought that closed
-  stays skipped. A call a generation leaves open (`tool_reading.openCallStart`, alongside `reply.declinedBareCall`: the last opener has no
+  stays skipped. A call a generation leaves open (alongside `reply.declinedBareCall`: the last opener has no
   closer) is declined however the generation ended (a stop sequence, the length cap, a cancel, the model's own end) and
   the reply NAMES it: `finish_details` (`stop_details` on `/v1/messages`, the response object's `finish_details` on
   Responses) is `{"type":"tool_call_cut","name":"<tool>"}`, `name` left out when the markup stopped before it

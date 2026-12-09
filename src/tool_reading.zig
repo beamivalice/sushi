@@ -536,13 +536,6 @@ fn nextCall(text: []const u8, from: usize, model_ended: bool, scan: *Scan) ?Call
     return null;
 }
 
-/// Where the call the text leaves open starts: the first call that has no end. Null when the text stops outside one.
-pub fn openCallStart(reading: reply_tags.Reading, text: []const u8, model_ended: bool) ?usize {
-    var reader = Reader.init(reading, text, model_ended);
-    while (reader.next()) |c| if (c.end == null) return c.start;
-    return null;
-}
-
 /// A call the generation did not finish: it stops inside the call, or lost the close of its last value.
 pub const Defect = struct { start: usize, end: usize };
 
@@ -758,15 +751,6 @@ fn spanHoldsOnlyOpener(text: []const u8, at: usize, span_close: usize, scan: *Sc
 /// and is skipped; a complete closed call inside backticks or markup after an unpaired backtick still cuts.
 pub fn markupStart(reading: reply_tags.Reading, text: []const u8) ?usize {
     return switch (markupScanIn(reading, text, true)) {
-        .cut => |at| at,
-        .none, .wait => null,
-    };
-}
-
-/// Like `markupStart` for an in-flight stream buffer where more bytes may still decide a trailing opener or an
-/// unclosed inline code span.
-pub fn markupStartStreaming(reading: reply_tags.Reading, text: []const u8) ?usize {
-    return switch (markupScanIn(reading, text, false)) {
         .cut => |at| at,
         .none, .wait => null,
     };

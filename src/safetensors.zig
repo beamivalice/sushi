@@ -286,11 +286,6 @@ pub fn dtypeName(d: mlx.mlx_dtype) ?[]const u8 {
     };
 }
 
-/// Safetensors dtype string to `mlx_dtype` (matches MLX: FP8 codes load as `uint8`).
-pub fn dtypeFromName(name: []const u8) ?mlx.mlx_dtype {
-    return (WireDtype.fromName(name) orelse return null).toMlx();
-}
-
 pub fn itemSize(d: mlx.mlx_dtype) usize {
     return switch (d) {
         .bool_, .uint8, .int8 => 1,

@@ -207,8 +207,8 @@ pub const DegenerateTail = struct {
 };
 
 /// The smallest period in `[min_period, max_period]` whose cycle repeats
-/// `reps` times at the tail, or null. `isDegenerateTailLoopRange` is this
-/// predicate — one implementation, so the detector and the trim can never
+/// `reps` times at the tail, or null. The detector and the trim share this
+/// predicate — one implementation, so they can never
 /// disagree about what was convicted.
 fn exactCyclePeriod(tokens: []const u32, min_period: usize, max_period: usize, reps: usize, min_span: usize) ?usize {
     if (max_period == 0 or reps < 2) return null;
@@ -430,12 +430,6 @@ pub const StallClock = struct {
 /// cost is independent of total generated length.
 pub fn isDegenerateTailLoop(tokens: []const u32, max_period: usize, reps: usize) bool {
     return exactCyclePeriod(tokens, 1, max_period, reps, degenerate_loop_min_span) != null;
-}
-
-/// Range variant so a long-period tier can scan 9..64 without also lowering
-/// the rep threshold for short cycles (a few "ha ha ha" reps stay legal).
-pub fn isDegenerateTailLoopRange(tokens: []const u32, min_period: usize, max_period: usize, reps: usize) bool {
-    return exactCyclePeriod(tokens, min_period, max_period, reps, 0) != null;
 }
 
 test "StallClock: progress resets the deadline, silence expires it, 0 disables" {

@@ -617,12 +617,10 @@ pub fn swiglu(self: *const Trunk, gate: mlx.mlx_array, x: mlx.mlx_array) !mlx.ml
 
 // ── Forward dispatch ──
 
-const EVAL_EVERY_N_LAYERS: u32 = 48;
 /// One value for the prefill loops AND the admission bill: at most `cadence + 1`
 /// linear layers hold a chunk-wide stream between cadence points.
 pub const PREFILL_EVAL_CADENCE_DEFAULT: u32 = 4;
 pub const MOE_EVAL_EVERY_N_LAYERS: u32 = PREFILL_EVAL_CADENCE_DEFAULT;
-const RECURRENCE_EVAL_INTERVAL: usize = 32;
 
 /// Per-layer prefill transient (bytes) above which the layer loop eval()s
 /// after EVERY layer instead of the coarse default cadence. Between eval
@@ -770,19 +768,6 @@ pub fn prefillEvalCadence(
 }
 
 // Per-model forward code lives in the model files; these keep the method API.
-
-/// Free compiled JIT closures (`closures.gelu` / `closures.geglu` /
-/// `closures.moe_routing`). They get
-/// bound to the calling thread's mlx GPU stream at compile time; once
-/// inference moves to a different thread (Phase 2 scheduler) calls
-/// against them fail with "no Stream(gpu, N) in current thread". Clear
-/// them here so subsequent forward calls take the unfused fallback path,
-/// then optionally re-warm on the new thread to recompile against its
-/// own stream.
-pub fn clearCompiledClosures(self: *Trunk) void {
-    self.closures.clear();
-    arch_state_mod.clearCompiled(&self.arch_state);
-}
 
 /// Binds this model's own request state, its KV cache and QSA histories, for a pass no request runs (a warm, a KLD
 /// run, a capture) that writes `rows` rows: an unbound cache cannot grow (`KVCache.grownCapacity`), and a pass past
@@ -1589,15 +1574,6 @@ pub fn mtpProjectionRows(self: *Trunk, x: mlx.mlx_array, lin: *const Linear, lm_
 }
 
 // ── Full Attention for MoE models (with optional output gate) ──
-
-/// Build per-token interleaved-M-RoPE cos/sin [1,1,seq_len,rope_dims] (bf16).
-/// Positions inside the prompt come from the explicit 3-D table; positions
-/// beyond it are generated text and collapse to scalar `absolute + delta`.
-/// `positions.base` lets a suffix-only speculative KV cache map its relative
-/// offsets back to the full prompt table.
-pub fn buildMropeCosSin(self: *Trunk, positions: mrope.PositionContext, offset: usize, seq_len: usize) !MropeCosSin {
-    return self.mropeCosSinAt(positions, offset, 1, seq_len, .bfloat16);
-}
 
 pub const MropeCosSin = struct { cos: mlx.mlx_array, sin: mlx.mlx_array };
 

@@ -262,21 +262,7 @@ pub fn recordGroupSlotCensusWithSuppression(
     }
 }
 
-/// Records plain-fallback grouped census across `batch` after drafting when width allocation or template
-/// selection fell back to a plain joined tick.
-pub fn recordGroupPlainPostDraft(
-    batch: []const *Slot,
-    slot_draft_idx: []const ?usize,
-    max_rows_slot: []const usize,
-    desired_rows: []const usize,
-    census: *const group_policy.AllocCensus,
-    total_ns: u64,
-    template_cap_blocked: bool,
-) void {
-    recordGroupPlainPostDraftWithSuppression(batch, slot_draft_idx, max_rows_slot, desired_rows, census, total_ns, template_cap_blocked, null, null);
-}
-
-/// Like `recordGroupPlainPostDraft`, classifying eligible siblings suppressed by `copy_only_gate`
+/// Like `recordGroupPlainPostDraftWithSuppression`, classifying eligible siblings suppressed by `copy_only_gate`
 /// (`gate_wants_draft[i] == true` and `slot_draft_idx[i] == null`) as `.gate` instead of `.ineligible`.
 pub fn recordGroupPlainPostDraftWithGate(
     batch: []const *Slot,

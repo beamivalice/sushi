@@ -42,33 +42,6 @@ pub fn sliceTensorEntry(entry: *catalog_mod.TensorEntry, sl: TensorSlice) !Slice
     return .{ .outer = outer, .run_bytes = run_bytes, .piece_bytes = piece_bytes };
 }
 
-/// The checkpoint's weight shards in name order; the caller frees each name and the list.
-pub fn shardNames(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !std.ArrayList([]const u8) {
-    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
-    defer dir.close(io);
-    var shards: std.ArrayList([]const u8) = .empty;
-    errdefer freeShardNames(allocator, &shards);
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file and entry.kind != .sym_link) continue;
-        if (!std.mem.startsWith(u8, entry.name, "model") or !std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
-        try shards.ensureUnusedCapacity(allocator, 1);
-        shards.appendAssumeCapacity(try allocator.dupe(u8, entry.name));
-    }
-    std.mem.sort([]const u8, shards.items, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lt);
-    if (shards.items.len == 0) return error.NoWeightFiles;
-    return shards;
-}
-
-pub fn freeShardNames(allocator: std.mem.Allocator, shards: *std.ArrayList([]const u8)) void {
-    for (shards.items) |f| allocator.free(f);
-    shards.deinit(allocator);
-}
-
 fn isTransientEntry(comptime transient_fn: anytype, entry: *const catalog_mod.TensorEntry, ctx: anytype) bool {
     if (@TypeOf(transient_fn) == @TypeOf(null)) return false;
     return transient_fn(entry, ctx);
@@ -293,23 +266,4 @@ pub fn loadWhereWithTransient(comptime tag: []const u8, io: std.Io, allocator: s
     var cat = try CheckpointCatalog.open(allocator, io, dir_path);
     defer cat.deinit();
     return loadWhereFromCatalogWithTransient(tag, allocator, &cat, ctx, keep, transient_fn);
-}
-
-pub fn loadWhereWithTransientSliced(
-    comptime tag: []const u8,
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    dir_path: []const u8,
-    ctx: anytype,
-    comptime keep: anytype,
-    comptime transient_fn: anytype,
-    slice_ctx: anytype,
-    comptime slice_fn: anytype,
-) !model_weights.Weights {
-    if (CheckpointCatalog.currentFor(dir_path)) |cat| {
-        return loadWhereFromCatalogWithTransientSliced(tag, allocator, cat, ctx, keep, transient_fn, slice_ctx, slice_fn);
-    }
-    var cat = try CheckpointCatalog.open(allocator, io, dir_path);
-    defer cat.deinit();
-    return loadWhereFromCatalogWithTransientSliced(tag, allocator, &cat, ctx, keep, transient_fn, slice_ctx, slice_fn);
 }

@@ -220,20 +220,6 @@ pub const CheckpointCatalog = struct {
         while (it.next()) |k| if (std.mem.startsWith(u8, k.*, prefix)) return true;
         return false;
     }
-
-    /// Returns the shard filename for `key` from `weight_map` if indexed, else from `by_name`.
-    pub fn indexedShardOf(self: *const CheckpointCatalog, key: []const u8) ?[]const u8 {
-        if (self.has_index) return self.weight_map.get(key);
-        const entry = self.get(key) orelse return null;
-        return self.shards[entry.shard_idx].name;
-    }
-
-    /// Returns the `TensorEntry` for `key` verifying that when indexed it resides in its `weight_map` shard.
-    pub fn getIndexed(self: *const CheckpointCatalog, key: []const u8) ?*const TensorEntry {
-        const entry = self.get(key) orelse return null;
-        if (self.uses_index and !entry.indexed) return null;
-        return entry;
-    }
 };
 
 threadlocal var active_catalog: ?*const CheckpointCatalog = null;
