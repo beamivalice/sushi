@@ -33,6 +33,7 @@ pub const trunk = @import("trunk.zig");
 /// The microbench bodies `sushi-ubench` runs; its host root supplies `report`.
 pub const ubench = @import("ubench.zig");
 pub const trunk_stq = @import("trunk_stq.zig");
+pub const stq_driver = @import("stq_driver.zig");
 pub const stq_tensor = @import("stq_tensor.zig");
 pub const vision_affine = @import("vision_affine.zig");
 
@@ -70,5 +71,6 @@ test {
     _ = trunk;
     _ = vision_affine;
     _ = trunk_stq;
+    _ = stq_driver;
     _ = stq_tensor;
 }

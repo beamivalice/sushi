@@ -33,6 +33,16 @@ pub fn writeAll(fd: std.c.fd_t, bytes: []const u8) !void {
     }
 }
 
+pub fn fullSync(fd: std.c.fd_t) !void {
+    if (!builtin.is_test and std.c.fcntl(fd, std.c.F.FULLFSYNC) == 0) return;
+    if (std.c.fsync(fd) != 0) return error.CalibCaptureWriteFailed;
+}
+
+pub fn fullSyncLog(fd: std.c.fd_t) !void {
+    if (!builtin.is_test and std.c.fcntl(fd, std.c.F.FULLFSYNC) == 0) return;
+    if (std.c.fsync(fd) != 0) return error.LayerMajorSyncFailed;
+}
+
 /// A file shorter than `bytes` lost committed rows; longer is an interrupted batch's tail.
 pub fn truncateFd(fd: std.c.fd_t, bytes: u64) !void {
     var st: std.c.Stat = undefined;
@@ -109,7 +119,7 @@ pub fn sumsPath(a: std.mem.Allocator, dir: []const u8, layer: ?usize, windows: u
 
 /// Add a little-endian f32 blob into `data`, 8 lanes at a time. The same f32 add per element in the
 /// same order, so the sum is bit-exact with the scalar `readInt` loop.
-fn addLeF32(data: []f32, raw: []const u8) void {
+pub fn addLeF32(data: []f32, raw: []const u8) void {
     std.debug.assert(raw.len >= data.len * 4);
     var i: usize = 0;
     if (builtin.cpu.arch.endian() == .little) {
@@ -183,14 +193,14 @@ pub fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
         try writeAll(fd, header.written());
         for (job.entries) |e| try writeAll(fd, std.mem.sliceAsBytes(e.data));
         for (job.entries) |e| try writeAll(fd, std.mem.asBytes(&e.rows));
-        if (std.c.fsync(fd) != 0) return error.CalibCaptureWriteFailed;
+        try fullSync(fd);
     }
     const cwd = std.Io.Dir.cwd();
     try cwd.rename(tmp, cwd, final, io);
 }
 
 /// Where tensor `name` sits in a safetensors body of `body_len` bytes, by its header `header`.
-fn tensorSpan(header: std.json.Value, name: []const u8, body_len: usize) ![2]usize {
+pub fn tensorSpan(header: std.json.Value, name: []const u8, body_len: usize) ![2]usize {
     if (header != .object) return error.CalibSumsCorrupt;
     const t = header.object.get(name) orelse return error.CalibSumsCorrupt;
     if (t != .object) return error.CalibSumsCorrupt;
@@ -321,6 +331,7 @@ pub const WindowRecord = struct {
     token_offset: u64,
     chosen: u32,
     nll_bits: u64,
+    entropy_bits: ?u64 = null,
     logits_dtype: []const u8,
     ids_sha256: []const u8,
     logits_sha256: []const u8,
@@ -428,14 +439,14 @@ pub const Ledger = struct {
     /// Commits windows whose every file is synced: their ids into `tokens.bin`, then one line each.
     pub fn commit(self: *Ledger, inputs: []const []u32, lines: []const WindowRecord) !void {
         for (inputs) |ids| try writeAll(self.tokens_fd, std.mem.sliceAsBytes(ids));
-        if (std.c.fsync(self.tokens_fd) != 0) return error.CalibCaptureWriteFailed;
+        try fullSync(self.tokens_fd);
         for (lines) |r| {
-            const line = try std.json.Stringify.valueAlloc(self.a, r, .{});
+            const line = try std.json.Stringify.valueAlloc(self.a, r, .{ .emit_null_optional_fields = false });
             defer self.a.free(line);
             try util.appendLine(self.log_fd, line);
             self.committed_tokens += r.tokens;
         }
-        if (std.c.fsync(self.log_fd) != 0) return error.LayerMajorSyncFailed;
+        try fullSyncLog(self.log_fd);
     }
 
     /// Removes the run's recoverable leftovers except those of the first `keep` windows: imatrix states in the staging
@@ -580,4 +591,64 @@ test "Folder: preserves strict FIFO order across dependent same-layer jobs and r
     const rows = std.mem.readInt(u64, body[4..12], .little);
     try t.expectEqual(@as(f32, @floatFromInt(steps)), sum_f32);
     try t.expectEqual(@as(u64, steps), rows);
+}
+
+test "kld_layer_major: restoredEntropy preserves exact entropy_mean, propagates OOM, and rejects non-finite/negative values" {
+    const lm = @import("kld_layer_major.zig");
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    const logits = [_]f32{ -0.5, 2.0, 0.25, 1.5, -1.25, 0.75, 0.0, 1.0 };
+    const chosen: u32 = 1;
+    var writer = try fixture.PromptWriter.begin(a, io, root, 0, "w0");
+    defer writer.deinit();
+    try writer.appendRow(&logits, chosen);
+    const written = try writer.finish("t", "t", &.{ 1, 2, 3 }, &.{chosen});
+    defer written.deinit(a);
+    try t.expect(written.entropy_mean > 0);
+
+    var scratch: [logits.len]f32 = undefined;
+    // Direct entropy_bits round-trip via WindowRecord JSON.
+    const rec_with = WindowRecord{
+        .window = 0,
+        .id = written.id,
+        .dir = written.dir,
+        .tokens = 3,
+        .token_offset = 0,
+        .chosen = chosen,
+        .nll_bits = @bitCast(written.strict_nll_mean),
+        .entropy_bits = @bitCast(written.entropy_mean),
+        .logits_dtype = "float32",
+        .ids_sha256 = "",
+        .logits_sha256 = "",
+    };
+    const json_with = try std.json.Stringify.valueAlloc(a, rec_with, .{ .emit_null_optional_fields = false });
+    defer a.free(json_with);
+    const parsed_with = try std.json.parseFromSlice(WindowRecord, a, json_with, .{});
+    defer parsed_with.deinit();
+    const restored = try lm.restoredPromptRecord(a, io, root, parsed_with.value, &scratch, error.CalibLogCorrupt, error.CalibWindowChanged);
+    defer restored.deinit(a);
+    try t.expectEqual(@as(u64, @bitCast(written.entropy_mean)), @as(u64, @bitCast(restored.entropy_mean)));
+
+    // Legacy fallback (entropy_bits == null) recovers exact entropy from logits.f32 and propagates OutOfMemory.
+    const ent_legacy = try lm.restoredEntropy(a, io, root, written.dir, chosen, null, &scratch, error.CalibLogCorrupt, error.CalibWindowChanged);
+    try t.expectEqual(@as(u64, @bitCast(written.entropy_mean)), @as(u64, @bitCast(ent_legacy)));
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.OutOfMemory, lm.restoredEntropy(failing.allocator(), io, root, written.dir, chosen, null, &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
+
+    // Rejects negative/non-finite entropy_bits.
+    try t.expectError(error.CalibLogCorrupt, lm.restoredEntropy(a, io, root, written.dir, chosen, @bitCast(@as(f64, -0.5)), &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
+    try t.expectError(error.CalibLogCorrupt, lm.restoredEntropy(a, io, root, written.dir, chosen, @bitCast(std.math.nan(f64)), &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
+    try t.expectError(error.CalibLogCorrupt, lm.restoredEntropy(a, io, root, written.dir, chosen, @bitCast(std.math.inf(f64)), &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
+
+    // fullSync and syncWindowFixtureFiles succeed on valid files and reject invalid fds.
+    try lm.syncWindowFixtureFiles(a, root, written.dir);
+    try t.expectError(error.CalibCaptureWriteFailed, fullSync(-1));
+    try t.expectError(error.LayerMajorSyncFailed, fullSyncLog(-1));
 }

@@ -17,7 +17,6 @@
 //! Rows are appended in window order; a window commits (windows.jsonl) only after every file of its batch is synced,
 //! and a rerun of the same command truncates to the committed windows and continues.
 const std = @import("std");
-const io_util = @import("../io_util.zig");
 const arch_config = @import("../arch/config.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const mlx = @import("../mlx.zig");
@@ -41,6 +40,8 @@ const tokenizer_mod = @import("../text/tokenizer.zig");
 const expert_plan = @import("../expert_plan.zig");
 const expert_metrics = @import("../expert_stream/metrics.zig");
 const util = @import("../kld_capture_util.zig");
+const kld_calib = @import("../kld_calib.zig");
+const kld_lm = @import("../kld_layer_major.zig");
 const model_load_settings = @import("../model_load/settings.zig");
 const model_load_streaming = @import("../model_load/streaming.zig");
 const model_load_weights = @import("../model_load/weights.zig");
@@ -48,7 +49,6 @@ const model_settings = @import("../model_settings.zig");
 const streaming_budget = @import("../streaming_budget.zig");
 const bills_machine = @import("../bills_machine.zig");
 const log = @import("../log.zig");
-const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const A = sc_mod.A;
 const Scope = sc_mod.Scope;
@@ -62,15 +62,7 @@ const kinds = std.enums.values(dsv.TapKind).len;
 const head_layer = std.math.maxInt(usize);
 
 /// What a run writes beyond the standard outputs.
-pub const Mode = struct {
-    head_rows: bool = false,
-    lean: bool = false,
-
-    fn tag(self: Mode) ?[]const u8 {
-        if (!self.head_rows) return null;
-        return if (self.lean) "head-rows-lean" else "head-rows";
-    }
-};
+pub const Mode = kld_lm.ModeWith(error.Dsv41CaptureLeanNeedsHeadRows);
 
 fn modeFromEnv() !Mode {
     const diagEnvOn = @import("../trunk.zig").diagEnvOn;
@@ -79,8 +71,7 @@ fn modeFromEnv() !Mode {
 
 /// A lean run keeps only the head rows, so without them it would write nothing a quantizer can use.
 fn checkedMode(head_rows: bool, lean: bool) !Mode {
-    if (lean and !head_rows) return error.Dsv41CaptureLeanNeedsHeadRows;
-    return .{ .head_rows = head_rows, .lean = lean };
+    return (Mode{ .head_rows = head_rows, .lean = lean }).check();
 }
 
 /// DeepSeek-V4.1 keeps its own state in the activation dtype and has no hidden-boundary or imatrix tap:
@@ -259,11 +250,7 @@ fn minBudget(dc: *const dsv_cfg.Config, floor: u64, rows: usize) u64 {
 
 /// The largest batch, at most `batch_cap` windows of `rows` tokens, that fits `budget`.
 pub fn batchWindows(dc: *const dsv_cfg.Config, budget: u64, floor: u64, rows: usize) !u32 {
-    const reserve = batchReserve(dc, rows);
-    if (budget <= floor or budget - floor <= reserve) return error.Dsv41CaptureBudgetTooSmall;
-    const fits = (budget - floor - reserve) / carriedPerWindow(dc, rows);
-    if (fits == 0) return error.Dsv41CaptureBudgetTooSmall;
-    return @intCast(@min(fits, batch_cap));
+    return kld_lm.batchWindows(budget, floor, batchReserve(dc, rows), carriedPerWindow(dc, rows), batch_cap, error.Dsv41CaptureBudgetTooSmall);
 }
 
 const Sizing = struct { budget: streaming_budget.SsdBudgetChoice, batch: u32 };
@@ -296,315 +283,50 @@ fn ramDefaultTooSmallLine(buf: []u8, budget: streaming_budget.SsdBudgetChoice, n
     }) catch "[kld] the RAM default ssd budget does not fit this layer-major capture: pass --memory-budget-gb <GB>";
 }
 
-// ── what a resumed run must match ────────────────────────────────────────────────────────────────
+// ── shared calib & ledger adapters ───────────────────────────────────────────────────────────────
 
-const Manifest = struct {
-    schema: []const u8 = "sushi-dsv41-layer-major-capture-v1",
-    model: []const u8,
-    config_sha256: []const u8,
-    index_sha256: []const u8,
-    tokenizer_sha256: []const u8,
-    shard_stat_sha256: []const u8,
-    prompts: []const u8,
-    inputs_sha256: []const u8,
-    prompt_count: usize,
-    chunk: usize,
-    top_k: u32,
-    label: []const u8,
-    engine_sha256: []const u8,
-    /// Absent for the default outputs, so earlier runs' manifests still match.
-    mode: ?[]const u8 = null,
-};
-
-/// One line of `windows.jsonl`, written only after the window's rows, routes, sums and logits reached the device.
-const WindowRecord = struct {
-    window: usize,
-    id: []const u8,
-    dir: []const u8,
-    tokens: usize,
-    token_offset: u64,
-    chosen: u32,
-    nll_bits: u64,
-    entropy_bits: ?u64 = null,
-    logits_dtype: []const u8,
-    ids_sha256: []const u8,
-    logits_sha256: []const u8,
-};
+const WindowRecord = kld_calib.WindowRecord;
+const Entry = kld_calib.Entry;
+const Job = kld_calib.Job;
+const Folder = kld_calib.Folder;
+const hostBytes = kld_calib.hostBytes;
 
 fn sourceStatSha(a: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![64]u8 {
-    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
-    defer dir.close(io);
-    var names: std.ArrayList([]u8) = .empty;
-    defer {
-        for (names.items) |n| a.free(n);
-        names.deinit(a);
-    }
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.startsWith(u8, entry.name, "model") or !std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
-        try names.ensureUnusedCapacity(a, 1);
-        names.appendAssumeCapacity(try a.dupe(u8, entry.name));
-    }
-    std.mem.sort([]u8, names.items, {}, struct {
-        fn less(_: void, x: []u8, y: []u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.less);
-    if (names.items.len == 0) return error.MissingIndexedDsv41Weight;
-    var hash = Sha256.init(.{});
-    for (names.items) |name| {
-        const stat = try dir.statFile(io, name, .{});
-        const stamp = try std.fmt.allocPrint(a, "{s}:{d}:{d}\n", .{ name, stat.size, stat.mtime.nanoseconds });
-        defer a.free(stamp);
-        hash.update(stamp);
-    }
-    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+    return kld_calib.sourceStatSha(a, io, dir_path) catch |err|
+        return if (err == error.CalibSourceHasNoShards) error.MissingIndexedDsv41Weight else err;
 }
 
-// ── small file helpers ──────────────────────────────────────────────────────────────────────────
-
 fn openAppend(dir: []const u8, name: []const u8) !std.c.fd_t {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir, name }, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .NOFOLLOW = true }, @as(std.c.mode_t, 0o644));
-    if (fd < 0) return error.Dsv41CaptureOpenFailed;
-    return fd;
+    return kld_calib.openAppend(dir, name) catch return error.Dsv41CaptureOpenFailed;
 }
 
 fn writeAll(fd: std.c.fd_t, bytes: []const u8) !void {
-    var done: usize = 0;
-    while (done < bytes.len) {
-        const got = std.c.write(fd, bytes[done..].ptr, bytes.len - done);
-        if (got < 0) {
-            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
-            return error.Dsv41CaptureWriteFailed;
-        }
-        if (got == 0) return error.Dsv41CaptureWriteFailed;
-        done += @intCast(got);
-    }
+    return kld_calib.writeAll(fd, bytes) catch return error.Dsv41CaptureWriteFailed;
 }
 
-/// A file shorter than `bytes` lost committed rows; longer is an interrupted batch's tail.
 fn truncateFd(fd: std.c.fd_t, bytes: u64) !void {
-    var st: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &st) != 0 or @as(u64, @intCast(st.size)) < bytes) return error.Dsv41CaptureRowsMissing;
-    if (std.c.ftruncate(fd, @intCast(bytes)) != 0) return error.Dsv41CaptureOpenFailed;
+    return kld_calib.truncateFd(fd, bytes) catch |err| return switch (err) {
+        error.CalibCaptureRowsMissing => error.Dsv41CaptureRowsMissing,
+        else => error.Dsv41CaptureOpenFailed,
+    };
 }
 
-/// The array's bytes on the host (the caller frees).
-fn hostBytes(a: std.mem.Allocator, s: mlx.mlx_stream, x: A) ![]u8 {
-    var c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(c);
-    try mlx.check(mlx.mlx_contiguous(&c, x, false, s));
-    try mlx.check(mlx.mlx_array_eval(c));
-    const n = mlx.mlx_array_size(c) * mlx.mlx_array_itemsize(c);
-    const data: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint8(c) orelse return error.MlxArrayDataNull);
-    return a.dupe(u8, data[0..n]);
-}
-
-// ── the trunk sums: one safetensors file per layer, folded on a worker thread ────────────────────────
-
-const Entry = struct {
-    name: []u8,
-    shape: []usize,
-    data: []f32,
-    rows: u64,
-
-    fn deinit(self: *Entry, a: std.mem.Allocator) void {
-        a.free(self.name);
-        a.free(self.shape);
-        a.free(self.data);
-    }
-};
-
-const Job = struct { layer: usize, from: usize, to: usize, entries: []Entry };
-
-fn sumsPath(a: std.mem.Allocator, dir: []const u8, layer: usize, windows: usize, tmp: bool) ![]u8 {
-    const suffix = if (tmp) ".tmp.safetensors" else ".safetensors";
-    if (layer == head_layer) return std.fmt.allocPrint(a, "{s}/trunk-head.{d:0>6}{s}", .{ dir, windows, suffix });
-    return std.fmt.allocPrint(a, "{s}/trunk-{d:0>2}.{d:0>6}{s}", .{ dir, layer, windows, suffix });
-}
-
-/// Adds the previous file's sums into the job's, writes the new file whole and renames it into place.
 fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    if (job.from > 0) {
-        const prev_path = try sumsPath(a, dir, job.layer, job.from, false);
-        defer a.free(prev_path);
-        const raw = try std.Io.Dir.cwd().readFileAlloc(io, prev_path, a, .limited(16 << 30));
-        defer a.free(raw);
-        if (raw.len < 8) return error.Dsv41SumsCorrupt;
-        const hlen = std.mem.readInt(u64, raw[0..8], .little);
-        if (hlen > raw.len - 8) return error.Dsv41SumsCorrupt;
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw[8 .. 8 + hlen], .{});
-        defer parsed.deinit();
-        const body = raw[8 + hlen ..];
-        for (job.entries) |*e| {
-            const span = try tensorSpan(parsed.value, e.name, body.len);
-            if (span[1] - span[0] != e.data.len * 4) return error.Dsv41SumsCorrupt;
-            foldAddF32Le(e.data, body[span[0]..span[1]]);
-            var key_buf: [160]u8 = undefined;
-            const rows = try tensorSpan(parsed.value, try std.fmt.bufPrint(&key_buf, "{s}.rows", .{e.name}), body.len);
-            if (rows[1] - rows[0] != 8) return error.Dsv41SumsCorrupt;
-            e.rows += std.mem.readInt(u64, body[rows[0]..][0..8], .little);
-        }
-    }
-    var header: std.Io.Writer.Allocating = .init(a);
-    defer header.deinit();
-    const w = &header.writer;
-    try w.print("{{\"__metadata__\":{{\"windows\":\"{d}\",\"producer\":\"sushi kld capture --layer-major\"}}", .{job.to});
-    var offset: u64 = 0;
-    for (job.entries) |e| {
-        try w.print(",\"{s}\":{{\"dtype\":\"F32\",\"shape\":[", .{e.name});
-        for (e.shape, 0..) |d, i| try w.print("{s}{d}", .{ if (i == 0) "" else ",", d });
-        try w.print("],\"data_offsets\":[{d},{d}]}}", .{ offset, offset + e.data.len * 4 });
-        offset += e.data.len * 4;
-    }
-    for (job.entries) |e| {
-        try w.print(",\"{s}.rows\":{{\"dtype\":\"I64\",\"shape\":[1],\"data_offsets\":[{d},{d}]}}", .{ e.name, offset, offset + 8 });
-        offset += 8;
-    }
-    try w.writeAll("}");
-    while (header.written().len % 8 != 0) try w.writeByte(' ');
-
-    const tmp = try sumsPath(a, dir, job.layer, job.to, true);
-    defer a.free(tmp);
-    const final = try sumsPath(a, dir, job.layer, job.to, false);
-    defer a.free(final);
-    const tmp_z = try std.fmt.allocPrintSentinel(a, "{s}", .{tmp}, 0);
-    defer a.free(tmp_z);
-    const fd = std.c.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-    if (fd < 0) return error.Dsv41CaptureOpenFailed;
-    {
-        defer _ = std.c.close(fd);
-        var len: [8]u8 = undefined;
-        std.mem.writeInt(u64, &len, header.written().len, .little);
-        try writeAll(fd, &len);
-        try writeAll(fd, header.written());
-        for (job.entries) |e| try writeAll(fd, std.mem.sliceAsBytes(e.data));
-        for (job.entries) |e| try writeAll(fd, std.mem.asBytes(&e.rows));
-        if (std.c.fsync(fd) != 0) return error.Dsv41CaptureWriteFailed;
-    }
-    const cwd = std.Io.Dir.cwd();
-    try cwd.rename(tmp, cwd, final, io);
+    return kld_calib.foldJob(a, dir, job) catch |err| return switch (err) {
+        error.CalibSumsCorrupt => error.Dsv41SumsCorrupt,
+        error.CalibCaptureOpenFailed => error.Dsv41CaptureOpenFailed,
+        error.CalibCaptureWriteFailed => error.Dsv41CaptureWriteFailed,
+        else => err,
+    };
 }
 
 fn foldAddF32Le(dst: []f32, src: []const u8) void {
-    std.debug.assert(src.len >= dst.len * 4);
-    var i: usize = 0;
-    if (comptime @import("builtin").cpu.arch.endian() == .little) {
-        const V8f = @Vector(8, f32);
-        while (i + 8 <= dst.len) : (i += 8) {
-            const bytes: @Vector(32, u8) = src[i * 4 ..][0..32].*;
-            const sv: V8f = @bitCast(bytes);
-            const dv: V8f = dst[i..][0..8].*;
-            dst[i..][0..8].* = dv + sv;
-        }
-    }
-    while (i < dst.len) : (i += 1) {
-        dst[i] += @bitCast(std.mem.readInt(u32, src[i * 4 ..][0..4], .little));
-    }
+    kld_calib.addLeF32(dst, src);
 }
 
-/// Where tensor `name` sits in a safetensors body of `body_len` bytes, by its header `header`.
 fn tensorSpan(header: std.json.Value, name: []const u8, body_len: usize) ![2]usize {
-    if (header != .object) return error.Dsv41SumsCorrupt;
-    const t = header.object.get(name) orelse return error.Dsv41SumsCorrupt;
-    if (t != .object) return error.Dsv41SumsCorrupt;
-    const off = t.object.get("data_offsets") orelse return error.Dsv41SumsCorrupt;
-    if (off != .array or off.array.items.len != 2 or off.array.items[0] != .integer or off.array.items[1] != .integer) return error.Dsv41SumsCorrupt;
-    const lo = std.math.cast(usize, off.array.items[0].integer) orelse return error.Dsv41SumsCorrupt;
-    const hi = std.math.cast(usize, off.array.items[1].integer) orelse return error.Dsv41SumsCorrupt;
-    if (lo > hi or hi > body_len) return error.Dsv41SumsCorrupt;
-    return .{ lo, hi };
+    return kld_calib.tensorSpan(header, name, body_len) catch return error.Dsv41SumsCorrupt;
 }
-
-/// Folds at most two layers' sums at a time off the inference thread; MLX stays on the caller.
-const Folder = struct {
-    a: std.mem.Allocator,
-    io: std.Io,
-    dir: []const u8,
-    mu: std.Io.Mutex = .init,
-    work: std.Io.Condition = .init,
-    idle: std.Io.Condition = .init,
-    queue: [2]?Job = .{ null, null },
-    head: u1 = 0,
-    count: u8 = 0,
-    busy: bool = false,
-    stopping: bool = false,
-    failure: ?anyerror = null,
-    thread: ?std.Thread = null,
-
-    fn start(self: *Folder) !void {
-        self.thread = try std.Thread.spawn(.{}, loop, .{self});
-    }
-
-    fn stop(self: *Folder) void {
-        self.mu.lockUncancelable(self.io);
-        self.stopping = true;
-        self.work.broadcast(self.io);
-        self.mu.unlock(self.io);
-        if (self.thread) |t| t.join();
-        self.thread = null;
-        for (&self.queue) |*slot| if (slot.*) |job| {
-            for (job.entries) |*e| e.deinit(self.a);
-            self.a.free(job.entries);
-            slot.* = null;
-        };
-        self.head = 0;
-        self.count = 0;
-    }
-
-    /// Takes the job's entries; waits while both slots are taken.
-    fn submit(self: *Folder, job: Job) !void {
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        while (self.failure == null and self.count == self.queue.len) self.idle.waitUncancelable(self.io, &self.mu);
-        if (self.failure) |e| {
-            for (job.entries) |*x| @constCast(x).deinit(self.a);
-            self.a.free(job.entries);
-            return e;
-        }
-        const slot: usize = (@as(usize, self.head) + self.count) & 1;
-        self.queue[slot] = job;
-        self.count += 1;
-        self.work.signal(self.io);
-    }
-
-    /// Returns once every submitted job has been written.
-    fn drain(self: *Folder) !void {
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        while (self.failure == null and (self.busy or self.count != 0)) self.idle.waitUncancelable(self.io, &self.mu);
-        if (self.failure) |e| return e;
-    }
-
-    fn loop(self: *Folder) void {
-        while (true) {
-            self.mu.lockUncancelable(self.io);
-            while (!self.stopping and self.count == 0) self.work.waitUncancelable(self.io, &self.mu);
-            if (self.stopping) {
-                self.mu.unlock(self.io);
-                return;
-            }
-            const slot: usize = self.head;
-            const job = self.queue[slot].?;
-            self.busy = true;
-            self.mu.unlock(self.io);
-            const result = foldJob(self.a, self.dir, job);
-            for (job.entries) |*e| e.deinit(self.a);
-            self.a.free(job.entries);
-            self.mu.lockUncancelable(self.io);
-            self.queue[slot] = null;
-            self.head ^= 1;
-            self.count -= 1;
-            self.busy = false;
-            if (result) |_| {} else |err| self.failure = err;
-            self.idle.broadcast(self.io);
-            self.mu.unlock(self.io);
-        }
-    }
-};
 
 // ── the tap sink ─────────────────────────────────────────────────────────────────────────────────
 
@@ -699,8 +421,8 @@ const Capture = struct {
     }
 
     fn sync(self: *Capture) !void {
-        for (self.fds) |fd| if (std.c.fsync(fd) != 0) return error.Dsv41CaptureWriteFailed;
-        if (self.head_fd >= 0 and std.c.fsync(self.head_fd) != 0) return error.Dsv41CaptureWriteFailed;
+        for (self.fds) |fd| kld_calib.fullSync(fd) catch return error.Dsv41CaptureWriteFailed;
+        if (self.head_fd >= 0) kld_calib.fullSync(self.head_fd) catch return error.Dsv41CaptureWriteFailed;
     }
 
     /// The head's input rows as the forward made them; bf16 is the activation dtype, so this rounds nothing.
@@ -810,32 +532,8 @@ const Capture = struct {
         if (self.lean) return;
         const started = std.Io.Timestamp.now(self.io, .awake);
         defer self.extra_ns += @intCast(started.untilNow(self.io, .awake).nanoseconds);
-        const layer = self.layer;
-        var entries: std.ArrayList(Entry) = .empty;
-        errdefer {
-            for (entries.items) |*e| e.deinit(self.a);
-            entries.deinit(self.a);
-        }
-        for (std.enums.values(dsv.TapKind)) |kind| {
-            const k = @backingInt(kind);
-            const x = self.acc[k];
-            if (x.ctx != null) {
-                try mlx.check(mlx.mlx_array_eval(x));
-                const n = mlx.mlx_array_size(x);
-                const src = mlx.mlx_array_data_float32(x) orelse return error.MlxArrayDataNull;
-                const data = try self.a.alloc(f32, n);
-                errdefer self.a.free(data);
-                @memcpy(data, src[0..n]);
-                const shape = try self.a.alloc(usize, mlx.mlx_array_ndim(x));
-                errdefer self.a.free(shape);
-                for (shape, mlx.getShape(x)) |*o, d| o.* = @intCast(d);
-                const name = if (kind == .head_in) try self.a.dupe(u8, "head_in") else try std.fmt.allocPrint(self.a, "layers.{d}.{s}", .{ layer, @tagName(kind) });
-                errdefer self.a.free(name);
-                try entries.append(self.a, .{ .name = name, .shape = shape, .data = data, .rows = self.rows[k] });
-            }
-        }
-        self.resetSums();
-        try self.folder.submit(.{ .layer = layer, .from = from, .to = to, .entries = try entries.toOwnedSlice(self.a) });
+        const layer: ?usize = if (self.layer == head_layer) null else self.layer;
+        try kld_lm.submitLayerSums(dsv.TapKind, self.a, self.folder, &self.acc, &self.rows, layer, from, to);
     }
 };
 
@@ -863,11 +561,7 @@ const Run = struct {
     collector: ?*imatrix_capture.Collector,
     folder: *Folder,
     mode: Mode,
-    log_fd: std.c.fd_t = -1,
-    tokens_fd: std.c.fd_t = -1,
-    records: []WindowRecord = &.{},
-    arena: std.heap.ArenaAllocator,
-    committed_tokens: u64 = 0,
+    ledger: *kld_calib.Ledger,
     row: []f32,
     chunk: usize,
     out: *kld.Out,
@@ -889,131 +583,14 @@ const Run = struct {
         try cwd.rename(tmp, cwd, final, self.io);
     }
 
-    /// Removes this run's recoverable leftovers except the files of the first `keep` windows.
-    fn dropStale(self: *Run, keep: usize) void {
-        const cwd = std.Io.Dir.cwd();
-        var keep_state: [64]u8 = undefined;
-        const keep_name = std.fmt.bufPrint(&keep_state, "imatrix-{d}.safetensors", .{keep}) catch return;
-        var keep_suffix: [32]u8 = undefined;
-        const keep_sums = std.fmt.bufPrint(&keep_suffix, ".{d:0>6}.safetensors", .{keep}) catch return;
-        if (cwd.openDir(self.io, self.staging, .{ .iterate = true })) |opened| {
-            var dir = opened;
-            defer dir.close(self.io);
-            var it = dir.iterate();
-            while (it.next(self.io) catch null) |entry| {
-                if (std.mem.startsWith(u8, entry.name, "imatrix-") and !std.mem.eql(u8, entry.name, keep_name)) dir.deleteFile(self.io, entry.name) catch {};
-            }
-        } else |_| {}
-        if (cwd.openDir(self.io, self.calib, .{ .iterate = true })) |opened| {
-            var dir = opened;
-            defer dir.close(self.io);
-            var it = dir.iterate();
-            while (it.next(self.io) catch null) |entry| {
-                if (std.mem.startsWith(u8, entry.name, "trunk-") and !std.mem.endsWith(u8, entry.name, keep_sums)) dir.deleteFile(self.io, entry.name) catch {};
-            }
-        } else |_| {}
-    }
-
-    fn openLedger(self: *Run, expected: []const u8) !void {
-        const a = self.a;
-        const cwd = std.Io.Dir.cwd();
-        const manifest = try std.fmt.allocPrint(a, "{s}/layer-major.json", .{self.staging});
-        defer a.free(manifest);
-        if (cwd.access(self.io, self.staging, .{})) |_| {
-            const stored = cwd.readFileAlloc(self.io, manifest, a, .limited(1 << 20)) catch |err| return if (err == error.FileNotFound) error.Dsv41LayerMajorStagingUnknown else err;
-            defer a.free(stored);
-            if (!std.mem.eql(u8, stored, expected)) {
-                @import("../log.zig").err("[kld] layer-major: {s} belongs to another run.\nstored:\n{s}\nthis run:\n{s}\n", .{ self.staging, stored, expected });
-                return error.Dsv41LayerMajorResumeMismatch;
-            }
-        } else |err| {
-            if (err != error.FileNotFound) return err;
-            try cwd.createDir(self.io, self.staging, .default_dir);
-            const tmp = try std.fmt.allocPrint(a, "{s}.tmp", .{manifest});
-            defer a.free(tmp);
-            try cwd.writeFile(self.io, .{ .sub_path = tmp, .data = expected });
-            try util.fsyncPath(tmp);
-            try cwd.rename(tmp, cwd, manifest, self.io);
-        }
-        try io_util.makeDirPath(self.io, self.calib);
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const log_path = try std.fmt.bufPrintSentinel(&buf, "{s}/windows.jsonl", .{self.staging}, 0);
-        self.log_fd = std.c.open(log_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true, .NOFOLLOW = true }, @as(std.c.mode_t, 0o644));
-        if (self.log_fd < 0) return error.GlmLayerMajorLogUnreadable;
-        const arena = self.arena.allocator();
-        const body = try cwd.readFileAlloc(self.io, log_path, arena, .limited(1 << 30));
-        // A line without its newline was being written when the run died; it commits nothing.
-        const whole = if (std.mem.lastIndexOfScalar(u8, body, '\n')) |e| e + 1 else 0;
-        if (whole != body.len and std.c.ftruncate(self.log_fd, @intCast(whole)) != 0) return error.GlmLayerMajorLogUnreadable;
-        var lines: std.ArrayList(WindowRecord) = .empty;
-        var it = std.mem.splitScalar(u8, body[0..whole], '\n');
-        while (it.next()) |line| {
-            if (line.len == 0) continue;
-            try lines.append(arena, std.json.parseFromSliceLeaky(WindowRecord, arena, line, .{}) catch return error.GlmLayerMajorLogCorrupt);
-        }
-        self.records = lines.items;
-        self.tokens_fd = try openAppend(self.calib, "tokens.bin");
-    }
-
-    fn closeLedger(self: *Run) void {
-        if (self.log_fd >= 0) _ = std.c.close(self.log_fd);
-        if (self.tokens_fd >= 0) _ = std.c.close(self.tokens_fd);
-        self.arena.deinit();
-    }
-
-    /// Every committed window must still be the same input and logits row.
-    fn verify(self: *Run) !void {
-        var offset: u64 = 0;
-        for (self.records, 0..) |r, i| {
-            if (r.window != i or i >= self.prompts.len or !std.mem.eql(u8, r.id, self.prompts[i].id) or r.tokens != self.inputs[i].len or r.token_offset != offset) return error.GlmLayerMajorWindowChanged;
-            const ids_sha = util.shaHex(std.mem.sliceAsBytes(self.inputs[i]));
-            const path = try std.fmt.allocPrint(self.a, "{s}/{s}/logits.f32", .{ self.staging, r.dir });
-            defer self.a.free(path);
-            const logits = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.a, .limited(64 << 20)) catch return error.GlmLayerMajorWindowChanged;
-            defer self.a.free(logits);
-            const logits_sha = util.shaHex(logits);
-            if (!std.mem.eql(u8, r.ids_sha256, &ids_sha) or !std.mem.eql(u8, r.logits_sha256, &logits_sha)) return error.GlmLayerMajorWindowChanged;
-            offset += r.tokens;
-        }
-        self.committed_tokens = offset;
-        if (self.records.len == 0) return;
-        const bytes = try self.a.alloc(u8, @intCast(offset * 4));
-        defer self.a.free(bytes);
-        const path = try std.fmt.allocPrint(self.a, "{s}/tokens.bin", .{self.calib});
-        defer self.a.free(path);
-        var file = try std.Io.Dir.cwd().openFile(self.io, path, .{});
-        defer file.close(self.io);
-        if (file.readPositionalAll(self.io, bytes, 0) catch 0 != bytes.len) return error.GlmLayerMajorWindowChanged;
-        var at: usize = 0;
-        for (self.records, 0..) |r, i| {
-            if (!std.mem.eql(u8, bytes[at * 4 ..][0 .. r.tokens * 4], std.mem.sliceAsBytes(self.inputs[i]))) return error.GlmLayerMajorWindowChanged;
-            at += r.tokens;
-        }
-    }
-
-    const Result = struct { record: ?fixture_mod.PromptRecord = null, chosen: u32 = 0, logits_sha256: [64]u8 = undefined };
+    const Result = kld_lm.WindowResult;
 
     /// Writes one window's standard fixture row from its logits.
     fn writeWindow(self: *Run, w: usize, logits: A) !Result {
-        if (mlx.mlx_array_size(logits) != self.row.len) return error.InvalidDsv41Logits;
-        var wide = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wide);
-        try mlx.check(mlx.mlx_astype(&wide, logits, .float32, self.m.s));
-        try mlx.check(mlx.mlx_array_eval(wide));
-        @memcpy(self.row, (mlx.mlx_array_data_float32(wide) orelse return error.MlxArrayDataNull)[0..self.row.len]);
-        const scan = util.rowScan(self.row);
-        if (!scan.finite) return error.NonfiniteDsv41Logits;
-        if (!scan.nonzero) return error.Dsv41ZeroNormLogits;
-        const chosen = scan.chosen;
-        const p = self.prompts[w];
-        var writer = try fixture_mod.PromptWriter.begin(self.a, self.io, self.staging, w, p.id);
-        defer writer.deinit();
-        try writer.appendRow(self.row, chosen);
-        const record = try writer.finish(p.text, p.text, self.inputs[w], &[_]u32{chosen});
-        return .{ .record = record, .chosen = chosen, .logits_sha256 = util.shaHex(std.mem.sliceAsBytes(self.row)) };
+        return kld_lm.writeWindowFixture(self.a, self.io, self.m.s, self.staging, w, self.prompts[w], self.inputs[w], logits, self.row, error.InvalidDsv41Logits, error.NonfiniteDsv41Logits, error.Dsv41ZeroNormLogits);
     }
 
-    const BatchStats = struct { fill_bytes: u64, fill_ns: u64, wall_ns: u64, pin_ns: u64, extra_ns: u64 };
+    const BatchStats = kld_lm.BatchStats;
 
     /// Windows `[first, end)` through every layer, then their heads.
     fn runBatch(self: *Run, first: usize, end: usize, results: []Result) !BatchStats {
@@ -1097,52 +674,31 @@ const Run = struct {
     /// Restores a committed window's exact Shannon entropy: directly from `entropy_bits` when
     /// recorded, or from its verified `logits.f32` when resuming a pre-`entropy_bits` staging log.
     fn restoredEntropy(a: std.mem.Allocator, io: std.Io, staging: []const u8, r: WindowRecord, row: []f32) !f64 {
-        if (r.entropy_bits) |bits| {
-            const ent: f64 = @bitCast(bits);
-            if (!std.math.isFinite(ent) or ent < 0) return error.GlmLayerMajorLogCorrupt;
-            return ent;
-        }
-        const path = try std.fmt.allocPrint(a, "{s}/{s}/logits.f32", .{ staging, r.dir });
-        defer a.free(path);
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch |err|
-            return if (err == error.OutOfMemory) err else error.GlmLayerMajorWindowChanged;
-        defer a.free(bytes);
-        if (bytes.len != std.mem.sliceAsBytes(row).len or r.chosen >= row.len) return error.GlmLayerMajorWindowChanged;
-        @memcpy(std.mem.sliceAsBytes(row), bytes);
-        const ent = fixture_mod.rowNllAndEntropy(row, r.chosen).entropy;
-        if (!std.math.isFinite(ent) or ent < 0) return error.GlmLayerMajorWindowChanged;
-        return ent;
+        return kld_lm.restoredEntropy(a, io, staging, r.dir, r.chosen, r.entropy_bits, row, error.GlmLayerMajorLogCorrupt, error.GlmLayerMajorWindowChanged);
     }
 
     /// Every uncommitted window, a batch at a time.
     fn capturePrompts(self: *Run, batch: u32, records: *std.ArrayList(fixture_mod.PromptRecord)) !void {
         const a = self.a;
-        for (self.records) |r| {
-            const nll: f64 = @bitCast(r.nll_bits);
-            const ent = try restoredEntropy(a, self.io, self.staging, r, self.row);
-            const id = try a.dupe(u8, r.id);
-            errdefer a.free(id);
-            const dir = try a.dupe(u8, r.dir);
-            errdefer a.free(dir);
+        for (self.ledger.records) |r| {
             try records.ensureUnusedCapacity(a, 1);
-            records.appendAssumeCapacity(.{ .id = id, .dir = dir, .prompt_tokens = r.tokens, .generated_tokens = 1, .strict_nll_mean = nll, .strict_perplexity = @exp(nll), .entropy_mean = ent });
+            records.appendAssumeCapacity(try kld_lm.restoredPromptRecord(a, self.io, self.staging, r, self.row, error.GlmLayerMajorLogCorrupt, error.GlmLayerMajorWindowChanged));
         }
-        try self.capture.truncate(self.committed_tokens);
-        var next = self.records.len;
-        var offset = self.committed_tokens;
+        try self.capture.truncate(self.ledger.committed_tokens);
+        try self.ledger.truncateTokens();
+        var next = self.ledger.records.len;
         if (!self.mode.lean) try self.restoreImatrix(next);
-        self.dropStale(next);
+        self.ledger.dropStale(next);
         const run_clock = expert_metrics.Clock.init();
         var run_tokens: u64 = 0;
         var remaining: u64 = 0;
         for (self.inputs[next..]) |ids| remaining += ids.len;
         const needed = diskBytes(&self.m.cfg, remaining, self.prompts.len - next, self.row.len, self.mode);
-        if (@import("../disk_placement.zig").volumeSpace(self.calib)) |space| if (space.free < needed + (16 << 30)) {
-            @import("../log.zig").err("[kld] layer-major: {d} GB still to write, {d} GB free (16 GiB margin)\n", .{ needed / 1_000_000_000, space.free / 1_000_000_000 });
-            return error.GlmLayerMajorDiskTooSmall;
-        };
+        try kld_lm.checkDiskSpace(self.calib, needed, error.GlmLayerMajorDiskTooSmall);
         const results = try a.alloc(Result, batch);
         defer a.free(results);
+        var lines: std.ArrayList(WindowRecord) = .empty;
+        defer lines.deinit(a);
         while (next < self.prompts.len) {
             try util.waitWhilePaused(a, self.io, self.pause_file, next, self.out);
             const end = @min(self.prompts.len, next + batch);
@@ -1151,20 +707,18 @@ const Run = struct {
             defer for (batch_results) |r| if (r.record) |rec| rec.deinit(a);
             const stats = try self.runBatch(next, end, batch_results);
             try self.folder.drain();
-            for (self.inputs[next..end]) |ids| try writeAll(self.tokens_fd, std.mem.sliceAsBytes(ids));
-            if (std.c.fsync(self.tokens_fd) != 0) return error.Dsv41CaptureWriteFailed;
             try self.capture.sync();
             if (!self.mode.lean) try self.saveImatrix(end);
+            lines.clearRetainingCapacity();
+            var offset = self.ledger.committed_tokens;
             var tokens: u64 = 0;
-            for (batch_results, next..) |*res, i| {
+            const ids_shas = try a.alloc([64]u8, end - next);
+            defer a.free(ids_shas);
+            for (batch_results, next.., ids_shas) |*res, i, *ids_sha| {
                 const record = res.record orelse return error.Dsv41CaptureRowCountMismatch;
-                for ([_][]const u8{ "logits.f32", "prompt_tokens.txt", "generated_tokens.txt" }) |leaf| {
-                    const path = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ self.staging, record.dir, leaf });
-                    defer a.free(path);
-                    try util.fsyncPath(path);
-                }
-                const ids_sha = util.shaHex(std.mem.sliceAsBytes(self.inputs[i]));
-                const line = try std.json.Stringify.valueAlloc(a, WindowRecord{
+                try kld_lm.syncWindowFixtureFiles(a, self.staging, record.dir);
+                ids_sha.* = util.shaHex(std.mem.sliceAsBytes(self.inputs[i]));
+                try lines.append(a, .{
                     .window = i,
                     .id = record.id,
                     .dir = record.dir,
@@ -1174,17 +728,15 @@ const Run = struct {
                     .nll_bits = @bitCast(record.strict_nll_mean),
                     .entropy_bits = @bitCast(record.entropy_mean),
                     .logits_dtype = "float32",
-                    .ids_sha256 = &ids_sha,
+                    .ids_sha256 = ids_sha,
                     .logits_sha256 = &res.logits_sha256,
-                }, .{});
-                defer a.free(line);
-                try util.appendLine(self.log_fd, line);
+                });
                 offset += self.inputs[i].len;
                 tokens += self.inputs[i].len;
             }
-            if (std.c.fsync(self.log_fd) != 0) return error.LayerMajorSyncFailed;
-            self.committed_tokens = offset;
-            self.dropStale(end);
+            self.ledger.commit(self.inputs[next..end], lines.items) catch |err|
+                return if (err == error.CalibCaptureWriteFailed) error.Dsv41CaptureWriteFailed else err;
+            self.ledger.dropStale(end);
             for (batch_results) |*res| {
                 try records.append(a, res.record.?);
                 res.record = null;
@@ -1236,78 +788,59 @@ pub fn runLoadedMode(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld
     if (cwd.access(io, opts.out_dir, .{})) |_| return error.Dsv41CaptureOutputExists else |err| if (err != error.FileNotFound) return err;
     const staging = try std.fmt.allocPrint(a, "{s}.partial", .{opts.out_dir});
     defer a.free(staging);
-    const calib = try std.fmt.allocPrint(a, "{s}/calib", .{staging});
-    defer a.free(calib);
+    const calib_dir = try std.fmt.allocPrint(a, "{s}/calib", .{staging});
+    defer a.free(calib_dir);
 
     var prompts = try fixture_mod.loadPrompts(a, io, opts.prompts, opts.limit);
     defer prompts.deinit();
     if (prompts.items.len == 0) return error.NoPromptsFound;
-    const inputs = try a.alloc([]u32, prompts.items.len);
-    defer a.free(inputs);
-    var encoded: usize = 0;
-    defer for (inputs[0..encoded]) |ids| a.free(ids);
-    for (prompts.items, inputs) |p, *ids| {
-        ids.* = if (p.ids) |given| try a.dupe(u32, given) else try l.tok.encodeRequest(a, p.text);
-        encoded += 1;
-        if (ids.len == 0) return error.EmptyPrompt;
-        for (ids.*) |id| if (id >= dc.vocab) return error.InvalidDsv41Prompt;
-        if (ids.len > dc.max_pos) return error.Dsv41ContextExceeded;
-    }
+    const inputs = try kld_lm.encodePrompts(a, prompts.items, &l.tok, dc.vocab, dc.max_pos, error.InvalidDsv41Prompt, error.Dsv41ContextExceeded, error.InvalidDsv41Prompt);
+    defer kld_lm.freeInputs(a, inputs);
 
     const config_sha = try util.metadataHash(a, io, opts.model_dir, "config.json");
-    const index_sha = try util.metadataHash(a, io, opts.model_dir, "model.safetensors.index.json");
-    const tokenizer_sha = try util.metadataHash(a, io, opts.model_dir, "tokenizer.json");
     const stat_sha = try sourceStatSha(a, io, opts.model_dir);
-    const inputs_sha = util.inputsSha(prompts.items, inputs);
-    const engine_sha = try util.engineSha(a, io);
-    const manifest = try std.json.Stringify.valueAlloc(a, Manifest{
-        .model = opts.model_dir,
-        .config_sha256 = &config_sha,
-        .index_sha256 = &index_sha,
-        .tokenizer_sha256 = &tokenizer_sha,
-        .shard_stat_sha256 = &stat_sha,
-        .prompts = opts.prompts,
-        .inputs_sha256 = &inputs_sha,
-        .prompt_count = prompts.items.len,
-        .chunk = chunk,
-        .top_k = opts.top_k,
-        .label = opts.label,
-        .engine_sha256 = &engine_sha,
-        .mode = mode.tag(),
-    }, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+    const manifest = try kld_lm.buildManifest(a, io, "sushi-dsv41-layer-major-capture-v1", opts, prompts.items, inputs, chunk, mode.tag(), &config_sha, &stat_sha);
     defer a.free(manifest);
 
-    const imatrix_path = if (opts.imatrix_out.len != 0) opts.imatrix_out else try std.fmt.allocPrint(a, "{s}/imatrix.safetensors", .{calib});
+    const imatrix_path = if (opts.imatrix_out.len != 0) opts.imatrix_out else try std.fmt.allocPrint(a, "{s}/imatrix.safetensors", .{calib_dir});
     defer if (opts.imatrix_out.len == 0) a.free(imatrix_path);
     const collector: ?*imatrix_capture.Collector = if (mode.lean) null else try imatrix_capture.Collector.init(a, m.s, imatrix_path, dc.layers, @intCast(dc.experts), ffn_naming);
     defer if (collector) |c| c.deinit();
-    var folder = Folder{ .a = a, .io = io, .dir = calib };
+    var ledger = kld_calib.Ledger.open(a, io, staging, calib_dir, manifest) catch |err| return switch (err) {
+        error.CalibStagingUnknown => error.Dsv41LayerMajorStagingUnknown,
+        error.CalibResumeMismatch => error.Dsv41LayerMajorResumeMismatch,
+        error.CalibLogUnreadable => error.GlmLayerMajorLogUnreadable,
+        error.CalibLogCorrupt => error.GlmLayerMajorLogCorrupt,
+        error.CalibCaptureOpenFailed => error.Dsv41CaptureOpenFailed,
+        else => err,
+    };
+    defer ledger.close();
+    ledger.verify(prompts.items, inputs) catch |err|
+        return if (err == error.CalibWindowChanged) error.GlmLayerMajorWindowChanged else err;
+    var folder = Folder{ .a = a, .io = io, .dir = calib_dir };
     var run = Run{
         .a = a,
         .io = io,
         .m = m,
         .stream = stream,
         .staging = staging,
-        .calib = calib,
+        .calib = calib_dir,
         .prompts = prompts.items,
         .inputs = inputs,
         .capture = undefined,
         .collector = collector,
         .folder = &folder,
         .mode = mode,
-        .arena = .init(a),
+        .ledger = &ledger,
         .row = try a.alloc(f32, dc.vocab),
         .chunk = chunk,
         .out = out,
         .pause_file = opts.pause_file,
     };
     defer a.free(run.row);
-    try run.openLedger(manifest);
-    defer run.closeLedger();
-    try run.verify();
     if (!mode.lean) try folder.start();
     defer folder.stop();
-    var capture = try Capture.open(a, m.s, dc, calib, collector, &folder, mode);
+    var capture = try Capture.open(a, m.s, dc, calib_dir, collector, &folder, mode);
     defer capture.close();
     run.capture = &capture;
     m.tap = capture.tap();
@@ -1322,33 +855,17 @@ pub fn runLoadedMode(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld
     const started = std.Io.Timestamp.now(io, .awake);
     try run.capturePrompts(batch, &records);
     if (collector) |c| _ = try c.flush();
-    run.dropStale(prompts.items.len);
+    ledger.dropStale(prompts.items.len);
     const elapsed = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / 1e9;
     try fixture_mod.writeBaseline(a, io, staging, .{ .rope = kld.ropeOf(&l.config), .label = opts.label, .model = opts.model_dir, .run = opts.label, .kv_cache_format = "bf16", .inference_profile = "greedy", .prompt_set = opts.prompts, .ssd_budget_gb = kld.capturedSsdBudgetGb(&l.config, if (opts.ssd_budget_bytes > 0) opts.ssd_budget_bytes else opts.memory_budget_bytes), .tokens_per_prompt = opts.tokens, .top_k = opts.top_k, .elapsed_secs = elapsed }, records.items);
     try util.completeBaseline(a, io, staging, records.items.len, opts.tokens);
     try kld.stampBaselineTf32(a, io, staging, kld.captureTf32Enabled());
     if (!std.mem.eql(u8, &config_sha, &try util.metadataHash(a, io, opts.model_dir, "config.json")) or !std.mem.eql(u8, &stat_sha, &try sourceStatSha(a, io, opts.model_dir))) return error.Dsv41CaptureSourceChanged;
-    if (!mode.lean) try finalizeSums(a, io, calib, prompts.items.len, dc);
+    if (!mode.lean) try kld_calib.finalizeSums(a, io, calib_dir, dc.layers, prompts.items.len);
     try util.json(a, io, staging, "layout.json", layout(dc, mode));
-    try util.json(a, io, staging, "progress.json", .{ .complete = true, .phase = "complete", .completed_prompts = records.items.len, .tokens = run.committed_tokens });
+    try util.json(a, io, staging, "progress.json", .{ .complete = true, .phase = "complete", .completed_prompts = records.items.len, .tokens = ledger.committed_tokens });
     try cwd.renamePreserve(staging, cwd, opts.out_dir, io);
     out.print("[kld] layer-major DeepSeek-V4.1 captured {d} windows into {s}\n", .{ records.items.len, opts.out_dir });
-}
-
-/// The finished running totals become the layers' sums files.
-fn finalizeSums(a: std.mem.Allocator, io: std.Io, calib: []const u8, windows: usize, dc: *const dsv_cfg.Config) !void {
-    const cwd = std.Io.Dir.cwd();
-    for (0..dc.layers + 1) |k| {
-        const layer = if (k == dc.layers) head_layer else k;
-        const from = try sumsPath(a, calib, layer, windows, false);
-        defer a.free(from);
-        const to = if (layer == head_layer)
-            try std.fmt.allocPrint(a, "{s}/trunk-head.safetensors", .{calib})
-        else
-            try std.fmt.allocPrint(a, "{s}/trunk-{d:0>2}.safetensors", .{ calib, layer });
-        defer a.free(to);
-        try cwd.rename(from, cwd, to, io);
-    }
 }
 
 const Layout = struct {

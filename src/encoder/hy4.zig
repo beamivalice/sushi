@@ -18,53 +18,24 @@ const api = @import("sushi_exl3");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
 const source = @import("source.zig");
-const convert = @import("convert.zig");
 const shard = @import("shard.zig");
 const pack = @import("pack.zig");
 const st = @import("safetensors.zig");
 const rate_plan = @import("rate_plan.zig");
 const pool_mod = @import("pool.zig");
 const encode = @import("encode.zig");
-const hessians = @import("hessians.zig");
-const stages_mod = @import("stages.zig");
-const dsv41 = @import("dsv41.zig");
-const trunk_from = @import("trunk_from.zig");
-const quantize = @import("quantize.zig");
-const metal_search = @import("metal_search.zig");
+const drv = @import("stq_driver.zig");
 const mlx = host.mlx;
 
 const hy4_config = host.hy4_config;
 const census = host.hy4_census;
 
 pub const default_trunk_rate = format.Rate{ .n = 96 };
-pub const default_min_rows = 64;
-/// The seed the expert converter's signs use (`convert.Policy.seed`).
-const sign_seed: u64 = 0x5eed_e3c0_de00_0001;
-/// The working memory one trunk search batch may take (`trunkJobBytes` per bank).
-const trunk_batch_bytes: usize = 24 << 30;
-
-/// One bank's share of a batch: its weight, Hessian and signs here, and `prepareBatch`'s regularized weight, factor
-/// and damped Hessian.
-fn trunkJobBytes(in: usize, out: usize) usize {
-    return 4 * (3 * in * in + 2 * in * out + in + out);
-}
-pub const trunk_dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
-pub const default_expert_dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = codebook_tables.indexOf("pair1-w16-v1") };
-
-pub const Codes = enum {
-    synthetic,
-    identity_hessian,
-    capture,
-
-    /// The `hessian` stamp of the pack's banks.
-    fn hessian(self: Codes) []const u8 {
-        return switch (self) {
-            .synthetic => "none",
-            .identity_hessian => "identity",
-            .capture => "capture",
-        };
-    }
-};
+pub const default_min_rows = drv.default_min_rows;
+pub const trunk_dec = drv.trunk_dec;
+pub const default_expert_dec = drv.default_expert_dec;
+pub const Codes = drv.Codes;
+pub const Sink = drv.Sink;
 
 pub const Options = struct {
     model_dir: []const u8,
@@ -122,27 +93,10 @@ pub const Summary = struct {
     }
 };
 
-pub const Sink = struct {
-    ctx: ?*anyopaque = null,
-    write: *const fn (?*anyopaque, []const u8) void,
-};
-
-fn say(sink: ?Sink, comptime fmt: []const u8, args: anytype) void {
-    const s = sink orelse return;
-    var buf: [512]u8 = undefined;
-    s.write(s.ctx, std.fmt.bufPrint(&buf, fmt, args) catch return);
-}
-
-pub const globals_file = "model-globals.safetensors";
+pub const globals_file = drv.globals_file;
 pub const dfly_file = "model-dfly.safetensors";
-
-pub fn layerExpertsFile(buf: []u8, layer: u32) ![]const u8 {
-    return std.fmt.bufPrint(buf, "model-layer-{d:0>2}.safetensors", .{layer});
-}
-
-pub fn layerTrunkFile(buf: []u8, layer: u32) ![]const u8 {
-    return std.fmt.bufPrint(buf, "model-trunk-{d:0>2}.safetensors", .{layer});
-}
+pub const layerExpertsFile = drv.layerExpertsFile;
+pub const layerTrunkFile = drv.layerTrunkFile;
 
 /// The source's `config.json`, parsed by the engine's own Hy4 parser.
 fn readConfig(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !struct { raw: []u8, cfg: hy4_config.Config } {
@@ -157,32 +111,15 @@ fn readConfig(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !struct { raw: 
     return .{ .raw = raw, .cfg = try hy4_config.parse(text.object, parsed.value.object) };
 }
 
-/// Where a source tensor goes.
-const Form = enum {
-    /// A SPEC1 K6 bank `<base>.{trellis,suh,svh}` replacing `<base>.weight`.
-    trunk_bank,
-    /// A layer's fused routed banks, written as rate groups in the layer's experts shard.
-    routed,
-    /// Router rows, reordered into group order.
-    router,
-    /// The source shard is cloned; the index points the table at the clone.
-    engram_table,
-    stored,
-};
-
-fn onGrid(shape: []const usize) bool {
-    return shape.len == 2 and shape[0] % 128 == 0 and shape[1] % 128 == 0;
-}
-
 /// A linear of the trunk, the drafter, the embedding or the head becomes a bank when both sides sit on the 128 grid
 /// (`kv_a_proj_with_mqa`'s 576 rows do not, and stay as stored). The indexer and Engram projections stay as stored.
-fn formOf(role: census.Role, name: []const u8, loc: source.TensorLoc) Form {
+fn formOf(role: census.Role, name: []const u8, loc: source.TensorLoc) drv.Form {
     return switch (role) {
         .routed_experts => .routed,
         .router => .router,
         .engram_table => .engram_table,
         .embedding, .lm_head, .attention, .dense_ffn, .shared_experts, .latent_proj, .dfly2 => if (std.mem.endsWith(u8, name, ".weight") and
-            std.mem.eql(u8, loc.dtype, "BF16") and onGrid(loc.shape)) .trunk_bank else .stored,
+            std.mem.eql(u8, loc.dtype, "BF16") and drv.onGrid(loc.shape)) .trunk_bank else .stored,
         .final_norm, .hc_head, .layer_norm, .hc_mix, .indexer, .ffn_norm, .engram, .vision => .stored,
     };
 }
@@ -199,7 +136,7 @@ const Unit = union(enum) {
     dfly,
     globals,
 
-    fn eql(x: Unit, y: Unit) bool {
+    pub fn eql(x: Unit, y: Unit) bool {
         return switch (x) {
             .layer => |l| y == .layer and y.layer == l,
             .dfly => y == .dfly,
@@ -208,472 +145,10 @@ const Unit = union(enum) {
     }
 };
 
-// ── synthetic codes ─────────────────────────────────────────────────────────────────────────────────
-
-fn tensorSeed(seed: u64, name: []const u8) u64 {
-    return std.hash.Wyhash.hash(seed, name);
-}
-
-fn fillCodes(dst: []u16, seed: u64) void {
-    var prng = std.Random.DefaultPrng.init(seed);
-    prng.random().bytes(std.mem.sliceAsBytes(dst));
-}
-
-/// The RMS of the weights random codes decode to at unit scales: a scale of `rms / codeRms` gives a bank of RMS `rms`.
-fn codeRms(a: std.mem.Allocator, rate: format.Rate, dec: format.Decode) !f32 {
-    const side = 256;
-    const trellis = try a.alloc(u16, (side / 16) * (side / 16) * rate.n);
-    defer a.free(trellis);
-    fillCodes(trellis, 0x5ca1e ^ rate.n);
-    var ones: [side]u16 = undefined;
-    @memset(&ones, format.f32ToF16Bits(1));
-    const w = try a.alloc(u16, side * side);
-    defer a.free(w);
-    try format.reconstructPublic(a, trellis, &ones, &ones, side, side, rate, dec, w);
-    var sum: f64 = 0;
-    for (w) |b| {
-        const v: f64 = format.f16BitsToF32(b);
-        sum += v * v;
-    }
-    const rms: f32 = @floatCast(@sqrt(sum / @as(f64, @floatFromInt(w.len))));
-    if (!(rms > 0) or !std.math.isFinite(rms)) return error.SyntheticCodeRms;
-    return rms;
-}
-
-fn rmsBf16(raw: []const u8) f32 {
-    var sum: f64 = 0;
-    const n = raw.len / 2;
-    for (0..n) |i| {
-        const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
-        const v: f64 = @as(f32, @bitCast(@as(u32, bits) << 16));
-        sum += v * v;
-    }
-    return @floatCast(@sqrt(sum / @as(f64, @floatFromInt(@max(n, 1)))));
-}
-
-/// One synthetic bank `[experts, in/16, out/16, n]`: random codes, `suh` the RMS-matching scale, `svh` one.
-const SynthBank = struct {
-    trellis: []u16,
-    suh: []u16,
-    svh: []u16,
-
-    fn init(a: std.mem.Allocator, experts: usize, in: usize, out: usize, rate: format.Rate, scale: f32, seed: u64) !SynthBank {
-        const bank = try alloc(a, experts, in, out, rate);
-        fillCodes(bank.trellis, seed);
-        @memset(bank.suh, format.f32ToF16Bits(scale));
-        @memset(bank.svh, format.f32ToF16Bits(1));
-        return bank;
-    }
-
-    fn alloc(a: std.mem.Allocator, experts: usize, in: usize, out: usize, rate: format.Rate) !SynthBank {
-        const trellis = try a.alloc(u16, experts * (in / 16) * (out / 16) * rate.n);
-        errdefer a.free(trellis);
-        const suh = try a.alloc(u16, experts * in);
-        errdefer a.free(suh);
-        return .{ .trellis = trellis, .suh = suh, .svh = try a.alloc(u16, experts * out) };
-    }
-
-    fn deinit(self: *SynthBank, a: std.mem.Allocator) void {
-        a.free(self.trellis);
-        a.free(self.suh);
-        a.free(self.svh);
-    }
-};
-
-// ── the writer ──────────────────────────────────────────────────────────────────────────────────────
-
-const Writer = struct {
-    a: std.mem.Allocator,
-    io: std.Io,
-    src: *const source.SafetensorsSource,
-    out: std.Io.Dir,
-    opts: *const Options,
-    /// Each source tensor's census entry, by name.
-    entries: std.StringHashMap(census.Entry),
-    s: mlx.mlx_stream,
-    pool: *pool_mod.Pool,
-    trunk_code_rms: f32,
-    drafter_code_rms: f32,
-    /// `codeRms` of the expert codec by rate, filled on first use.
-    expert_code_rms: [format.Rate.max_n + 1]f32 = @splat(0),
-    revision: []const u8,
-    summary: *Summary,
-    stages: stages_mod.Stages = .{},
-    cfg: *const hy4_config.Config,
-    /// Whether the routed experts' shards are pair-major (`Naming.pair_major`).
-    pair_major: bool,
-    /// Every trunk bank `roundTrunk` rounded, by base name, until its shard takes it.
-    rounded: std.StringHashMap(dsv41.Dense),
-
-    fn deinit(self: *Writer) void {
-        var it = self.rounded.iterator();
-        while (it.next()) |e| {
-            self.a.free(e.key_ptr.*);
-            e.value_ptr.deinit(self.a);
-        }
-        self.rounded.deinit();
-    }
-
-    /// The rate of the bank `base`: the drafter's (`model.dfly_layers.*`) or the trunk's.
-    fn rateOf(self: *const Writer, base: []const u8) format.Rate {
-        return if (std.mem.startsWith(u8, base, "model.dfly_layers.")) self.opts.drafterRate() else self.opts.trunk_rate;
-    }
-
-    fn metadata(self: *const Writer, k_buf: []u8, rate: format.Rate) [9][2][]const u8 {
-        return .{
-            .{ "format", "stq" },
-            .{ "codebook", "spec1" },
-            .{ "codebook_table", "spec1-w15" },
-            .{ "window", "15" },
-            .{ "k", rate.kText(k_buf) },
-            .{ "encoder", self.opts.version },
-            .{ "synthetic", if (self.opts.codes == .synthetic) "true" else "false" },
-            .{ "hessian", self.opts.codes.hessian() },
-            .{ "pack_revision", self.revision },
-        };
-    }
-
-    /// The tensors of `unit` in name order, each with its form.
-    fn unitNames(self: *const Writer, unit: Unit) ![][]const u8 {
-        var names = std.ArrayList([]const u8).empty;
-        errdefer names.deinit(self.a);
-        var it = self.entries.iterator();
-        while (it.next()) |e| {
-            if (!unitOf(e.value_ptr.*).eql(unit)) continue;
-            const f = formOf(e.value_ptr.role, e.key_ptr.*, self.src.tensors.get(e.key_ptr.*).?);
-            if (f == .routed or f == .engram_table) continue;
-            try names.append(self.a, e.key_ptr.*);
-        }
-        std.mem.sortUnstable([]const u8, names.items, {}, struct {
-            fn lt(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.lessThan(u8, x, y);
-            }
-        }.lt);
-        return names.toOwnedSlice(self.a);
-    }
-
-    /// With `resuming`, whether `file` is already written by this run's recipe: a shard is published whole (written
-    /// under a temp name, then renamed or linked), so one present is complete; one of another revision is refused, and so
-    /// is a `routed` experts shard in the other tile order than this run writes (the pack never holds both).
-    fn resumable(self: *const Writer, file: []const u8, routed: bool) !bool {
-        if (!self.opts.resuming) return false;
-        var header = trunk_from.readHeader(self.a, self.io, self.out, file) catch |err| return if (err == error.FileNotFound) false else err;
-        defer header.parsed.deinit();
-        const md = header.root.get("__metadata__") orelse return error.ResumeRevisionMismatch;
-        if (md != .object) return error.ResumeRevisionMismatch;
-        const rev = md.object.get("pack_revision") orelse return error.ResumeRevisionMismatch;
-        if (rev != .string or !std.mem.eql(u8, rev.string, self.revision)) return error.ResumeRevisionMismatch;
-        const want: ?[]const u8 = if (routed and self.pair_major) "pair_major" else null;
-        const have: ?[]const u8 = if (md.object.get("tile_order")) |t| (if (t == .string) t.string else "") else null;
-        if ((want == null) != (have == null) or (want != null and !std.mem.eql(u8, want.?, have.?))) return error.ResumeTileOrderMismatch;
-        return true;
-    }
-
-    /// A trunk, drafter or globals shard: its banks, its router in group order, the rest as stored.
-    fn writeUnit(self: *Writer, unit: Unit, file: []const u8, perm: ?[]const u32) !void {
-        const names = try self.unitNames(unit);
-        defer self.a.free(names);
-        var b = pack.ShardBuilder.init(self.a);
-        defer b.deinit();
-        for (names) |name| {
-            const loc = self.src.tensors.get(name).?;
-            switch (formOf(self.entries.get(name).?.role, name, loc)) {
-                .trunk_bank => try self.addTrunkBank(&b, name, loc),
-                .router => try self.addRouter(&b, name, loc, perm orelse return error.RouterWithoutExperts),
-                .stored => {
-                    const raw = try self.src.readAllAlloc(self.a, name);
-                    defer self.a.free(raw);
-                    try b.add(name, loc.dtype, loc.shape, raw);
-                    self.summary.stored += 1;
-                },
-                .routed, .engram_table => unreachable,
-            }
-        }
-        self.summary.bytes_written += b.size();
-        var k_buf: [16]u8 = undefined;
-        const md = self.metadata(&k_buf, if (unit == .dfly) self.opts.drafterRate() else self.opts.trunk_rate);
-        try b.flush(self.io, self.out, file, &md);
-    }
-
-    fn addTrunkBank(self: *Writer, b: *pack.ShardBuilder, name: []const u8, loc: source.TensorLoc) !void {
-        const out = loc.shape[0];
-        const in = loc.shape[1];
-        const base = name[0 .. name.len - ".weight".len];
-        const rate = self.rateOf(base);
-        var bank: SynthBank = undefined;
-        switch (self.opts.codes) {
-            .synthetic => {
-                const raw = try self.src.readAllAlloc(self.a, name);
-                defer self.a.free(raw);
-                bank = try SynthBank.init(self.a, 1, in, out, rate, rmsBf16(raw) / (if (rate.n == self.opts.trunk_rate.n) self.trunk_code_rms else self.drafter_code_rms), tensorSeed(self.opts.seed, name));
-            },
-            .identity_hessian, .capture => {
-                const kv = self.rounded.fetchRemove(base) orelse return error.TrunkBankNotRounded;
-                self.a.free(kv.key);
-                bank = .{ .trellis = kv.value.trellis, .suh = kv.value.suh, .svh = kv.value.svh };
-            },
-        }
-        defer bank.deinit(self.a);
-        var nb: [192]u8 = undefined;
-        try b.add(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}), "U16", &.{ in / 16, out / 16, rate.n }, std.mem.sliceAsBytes(bank.trellis));
-        try b.add(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}), "F16", &.{in}, std.mem.sliceAsBytes(bank.suh));
-        try b.add(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}), "F16", &.{out}, std.mem.sliceAsBytes(bank.svh));
-        self.summary.trunk_banks += 1;
-    }
-
-    /// The captured X^T X of `base`'s input into `h` [in, in], or why the bank rounds against the identity: no capture,
-    /// a bank the capture has no tap for (the embedding, the drafter), or a sum of fewer than `min_rows` rows. A tapped
-    /// input the capture lacks is an error. One sum is read at a time: a layer's sums hold `o_in` at heads·v squared.
-    fn trunkHessian(self: *const Writer, base: []const u8, h: []f32) !enum { captured, no_capture, untapped, short } {
-        if (self.opts.codes != .capture) return .no_capture;
-        const kind = tapKindOf(base) orelse return .untapped;
-        var pb: [std.fs.max_path_bytes]u8 = undefined;
-        const file = if (kind.layer) |l| try std.fmt.bufPrint(&pb, "trunk-{d:0>2}.safetensors", .{l}) else "trunk-head.safetensors";
-        var nb: [96]u8 = undefined;
-        const key = if (kind.layer) |l| try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ l, kind.name }) else kind.name;
-        var dir = try std.Io.Dir.cwd().openDir(self.io, self.opts.capture_dir, .{});
-        defer dir.close(self.io);
-        var header = try trunk_from.readHeader(self.a, self.io, dir, file);
-        defer header.parsed.deinit();
-        var rb: [128]u8 = undefined;
-        const rows_v = header.root.get(try std.fmt.bufPrint(&rb, "{s}.rows", .{key})) orelse return error.CaptureSumMissing;
-        const gram_v = header.root.get(key) orelse return error.CaptureSumMissing;
-        const rows_t = try trunk_from.Tensor.of(self.a, rows_v);
-        defer rows_t.deinit(self.a);
-        const gram_t = try trunk_from.Tensor.of(self.a, gram_v);
-        defer gram_t.deinit(self.a);
-        if (!std.mem.eql(u8, gram_t.dtype, "F32") or gram_t.hi - gram_t.lo != h.len * 4 or rows_t.hi - rows_t.lo != 8) return error.CaptureSumShape;
-        var f = try dir.openFile(self.io, file, .{});
-        defer f.close(self.io);
-        var rows: i64 = 0;
-        if (try f.readPositionalAll(self.io, std.mem.asBytes(&rows), 8 + header.len + rows_t.lo) != 8) return error.TruncatedSafetensors;
-        if (rows < self.opts.min_rows) return .short;
-        if (try f.readPositionalAll(self.io, std.mem.sliceAsBytes(h), 8 + header.len + gram_t.lo) != h.len * 4) return error.TruncatedSafetensors;
-        return .captured;
-    }
-
-    /// Rounds every trunk bank of `units` before any trunk shard is written: the banks of one shape share one LDLQ and
-    /// search batch, as many as `trunk_batch_bytes` of working memory holds. One bank alone leaves the GPU idle: each
-    /// LDLQ step searches only that bank's `out/16` tiles.
-    fn roundTrunk(self: *Writer, units: []const Unit) !void {
-        const Job = struct { base: []const u8, in: usize, out: usize, n: u32 };
-        var jobs = std.ArrayList(Job).empty;
-        defer jobs.deinit(self.a);
-        var it = self.entries.iterator();
-        while (it.next()) |e| {
-            const loc = self.src.tensors.get(e.key_ptr.*).?;
-            if (formOf(e.value_ptr.role, e.key_ptr.*, loc) != .trunk_bank) continue;
-            const u = unitOf(e.value_ptr.*);
-            var wanted = false;
-            for (units) |x| wanted = wanted or x.eql(u);
-            if (!wanted) continue;
-            const base = e.key_ptr.*[0 .. e.key_ptr.len - ".weight".len];
-            try jobs.append(self.a, .{ .base = base, .in = loc.shape[1], .out = loc.shape[0], .n = self.rateOf(base).n });
-        }
-        std.mem.sortUnstable(Job, jobs.items, {}, struct {
-            fn lt(_: void, x: Job, y: Job) bool {
-                if (x.n != y.n) return x.n < y.n;
-                if (x.in != y.in) return x.in < y.in;
-                if (x.out != y.out) return x.out < y.out;
-                return std.mem.lessThan(u8, x.base, y.base);
-            }
-        }.lt);
-        var i: usize = 0;
-        while (i < jobs.items.len) {
-            const first = jobs.items[i];
-            const cost = trunkJobBytes(first.in, first.out);
-            var j = i + 1;
-            while (j < jobs.items.len and jobs.items[j].n == first.n and jobs.items[j].in == first.in and jobs.items[j].out == first.out and (j - i + 1) * cost <= trunk_batch_bytes) j += 1;
-            const bases = try self.a.alloc([]const u8, j - i);
-            defer self.a.free(bases);
-            for (bases, jobs.items[i..j]) |*b, job| b.* = job.base;
-            try self.roundBatch(bases, first.in, first.out, .{ .n = first.n });
-            i = j;
-        }
-    }
-
-    /// The banks `bases` (all `[out, in]`) in one LDLQ and search batch, into `rounded`.
-    fn roundBatch(self: *Writer, bases: []const []const u8, in: usize, out: usize, rate: format.Rate) !void {
-        const n = bases.len;
-        const bufs = try self.a.alloc([]f32, 3 * n);
-        defer self.a.free(bufs);
-        var made: usize = 0;
-        defer for (bufs[0..made]) |b| self.a.free(b);
-        const jobs = try self.a.alloc(metal_search.TensorJob, n);
-        defer self.a.free(jobs);
-        for (bases, jobs) |base, *job| {
-            const w = try self.a.alloc(f32, in * out);
-            bufs[made] = w;
-            made += 1;
-            const h = try self.a.alloc(f32, in * in);
-            bufs[made] = h;
-            made += 1;
-            const sg = try quantize.signs(self.a, sign_seed, base, in + out);
-            bufs[made] = sg;
-            made += 1;
-            try self.src.readLinearPublic(self.a, base, out, in, w);
-            const why = try self.trunkHessian(base, h);
-            if (why != .captured) {
-                @memset(h, 0);
-                for (0..in) |r| h[r * in + r] = 1;
-            }
-            self.summary.untapped_banks += @intFromBool(why == .untapped);
-            self.summary.short_banks += @intFromBool(why == .short);
-            job.* = .{ .w = w, .h = h, .sign_in = sg[0..in], .sign_out = sg[in..] };
-        }
-        var prepared = try metal_search.prepareBatch(self.a, self.pool, jobs, in, out, .auto, .f64);
-        defer prepared.deinit();
-        const results = try self.a.alloc(quantize.Quantized, n);
-        defer self.a.free(results);
-        try metal_search.finishBatch(self.a, self.s, self.pool, &prepared, rate, trunk_dec, self.opts.pin_pass, &self.stages, results, null);
-        var kept: usize = 0;
-        errdefer for (results[kept..]) |*r| r.deinit(self.a);
-        try self.rounded.ensureUnusedCapacity(@intCast(n));
-        for (bases, results) |base, r| {
-            const key = try self.a.dupe(u8, base);
-            self.rounded.putAssumeCapacity(key, .{ .trellis = r.packed_out, .suh = r.suh, .svh = r.svh });
-            kept += 1;
-        }
-    }
-
-    /// Row i of the stored router is the source's row `perm[i]` (weight and correction bias alike).
-    fn addRouter(self: *Writer, b: *pack.ShardBuilder, name: []const u8, loc: source.TensorLoc, perm: []const u32) !void {
-        const raw = try self.src.readAllAlloc(self.a, name);
-        defer self.a.free(raw);
-        if (loc.shape[0] != perm.len or raw.len % perm.len != 0) return error.RouterShape;
-        const row = raw.len / perm.len;
-        const out = try self.a.alloc(u8, raw.len);
-        defer self.a.free(out);
-        for (perm, 0..) |p, i| @memcpy(out[i * row ..][0..row], raw[p * row ..][0..row]);
-        try b.add(name, loc.dtype, loc.shape, out);
-        self.summary.stored += 1;
-    }
-
-    /// Layer `layer`'s routed experts as rate groups (`classes` in stored order) in `model-layer-LL.safetensors`.
-    fn writeExperts(self: *Writer, layer: u32, classes: []const convert.Class, file: []const u8) !void {
-        var nb: [128]u8 = undefined;
-        const gu = self.src.tensors.get(try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.experts.gate_up_proj", .{layer})) orelse return error.SourceTensorMissing;
-        const dn = self.src.tensors.get(try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.experts.down_proj", .{layer})) orelse return error.SourceTensorMissing;
-        const g = try expertGeometry(gu, dn);
-        if (self.opts.codes != .synthetic) return self.searchExperts(layer, classes, file, g);
-        // Each projection's scale from expert 0's rows: reading every expert would double the run's I/O.
-        const first = try self.a.alloc(u8, 2 * g.inter * g.latent * 2);
-        defer self.a.free(first);
-        try self.src.readRange(gu, 0, first);
-        const down0 = try self.a.alloc(u8, g.latent * g.inter * 2);
-        defer self.a.free(down0);
-        try self.src.readRange(dn, 0, down0);
-        const half = g.inter * g.latent * 2;
-        const rms = [3]f32{ rmsBf16(first[0..half]), rmsBf16(first[half..]), rmsBf16(down0) };
-        const dims = [3][2]usize{ .{ g.latent, g.inter }, .{ g.latent, g.inter }, .{ g.inter, g.latent } };
-        const roles = [3][]const u8{ "gate", "up", "down" };
-
-        const banks = try self.a.alloc([3]SynthBank, classes.len);
-        defer self.a.free(banks);
-        var made: usize = 0;
-        defer for (banks[0..made]) |*set| for (set) |*bk| bk.deinit(self.a);
-        const groups = try self.a.alloc(shard.Group, classes.len);
-        defer self.a.free(groups);
-        for (classes, 0..) |c, gi| {
-            const rates = [3]format.Rate{ c.gate_up, c.gate_up, c.down };
-            for (0..3) |p| {
-                var sb: [96]u8 = undefined;
-                const seed_name = try std.fmt.bufPrint(&sb, "model.layers.{d}.mlp.experts.{s}.g{d}", .{ layer, roles[p], gi });
-                if (self.expert_code_rms[rates[p].n] == 0) self.expert_code_rms[rates[p].n] = try codeRms(self.a, rates[p], self.opts.expert_dec);
-                const scale = rms[p] / self.expert_code_rms[rates[p].n];
-                banks[gi][p] = SynthBank.init(self.a, c.ids.len, dims[p][0], dims[p][1], rates[p], scale, tensorSeed(self.opts.seed, seed_name)) catch |err| {
-                    for (banks[gi][0..p]) |*bk| bk.deinit(self.a);
-                    return err;
-                };
-            }
-            made += 1;
-            var gb: [3]shard.Bank = undefined;
-            for (&gb, banks[gi], dims) |*o, bk, d| o.* = .{ .experts = c.ids.len, .in_features = d[0], .out_features = d[1], .trellis = bk.trellis, .suh = bk.suh, .svh = bk.svh };
-            groups[gi] = .{ .banks = gb, .rates = rates };
-        }
-        var nest_buf: [48]u8 = undefined;
-        const provenance = [_][2][]const u8{
-            .{ "encoder", self.opts.version },
-            .{ "synthetic", if (self.opts.codes == .synthetic) "true" else "false" },
-            .{ "hessian", self.opts.codes.hessian() },
-            .{ "pack_revision", self.revision },
-        };
-        try shard.writeGroupsNamed(self.a, self.io, self.out, .{ .nest = try std.fmt.bufPrint(&nest_buf, "model.layers.{d}", .{layer}), .file = file, .pair_major = self.pair_major }, groups, self.opts.expert_dec, &provenance);
-        for (groups) |gr| for (gr.banks) |bk| {
-            self.summary.bytes_written += (bk.trellis.len + bk.suh.len + bk.svh.len) * 2;
-        };
-        self.summary.expert_layers += 1;
-        self.summary.expert_groups += groups.len;
-    }
-
-    /// Layer `layer`'s experts rounded by the expert converter in batches of `batch`, Hessians from the capture's
-    /// routed rows or the identity.
-    fn searchExperts(self: *Writer, layer: u32, classes: []const convert.Class, file: []const u8, g: ExpertGeometry) !void {
-        var widest = format.Rate{ .n = 0 };
-        for (classes) |c| widest.n = @max(widest.n, @max(c.gate_up.n, c.down.n));
-        var tok_buf: [24]u8 = undefined;
-        var rows_buf: [24]u8 = undefined;
-        var pin_buf: [24]u8 = undefined;
-        var nest_buf: [48]u8 = undefined;
-        const geom = convert.Geometry{ .experts = g.experts, .hidden = g.latent, .inter = g.inter };
-        var rh: ?hessians.RowsHessians = null;
-        var ids: []i32 = &.{};
-        defer if (ids.len > 0) self.a.free(ids);
-        var x: ?mlx.mlx_array = null;
-        defer if (rh) |*r| r.deinit();
-        defer if (x) |arr| {
-            _ = mlx.mlx_array_free(arr);
-        };
-        if (self.opts.codes == .capture) {
-            var pb: [2][std.fs.max_path_bytes]u8 = undefined;
-            const routes_path = try std.fmt.bufPrint(&pb[0], "{s}/route-{d:0>2}.u16", .{ self.opts.capture_dir, layer });
-            const rf = try rowsFile(self.a, &pb[1], self.opts.capture_dir, layer);
-            ids = try dsv41.readRoutes(self.a, self.io, routes_path, g.experts);
-            const tokens = ids.len / self.cfg.top_k;
-            if (ids.len % self.cfg.top_k != 0 or try dsv41.fileSize(self.a, rf.path) != tokens * g.latent * rf.itemsize) return error.CaptureRowsMismatch;
-            x = try dsv41.fileArray(self.a, rf.path, tokens, g.latent, rf.dtype, rf.itemsize);
-            rh = try hessians.RowsHessians.init(self.a, self.s, self.src, layer, false, geom, x.?, ids, self.cfg.top_k);
-            rh.?.arch = .hy_v4_flash;
-            rh.?.limit = self.cfg.swiglu_limit;
-        }
-        const provenance = [_][2][]const u8{
-            .{ "encoder", self.opts.version },
-            .{ "quantizer", "ldlq" },
-            .{ "synthetic", "false" },
-            .{ "hessian", self.opts.codes.hessian() },
-            .{ "calib_tokens", try std.fmt.bufPrint(&tok_buf, "{d}", .{ids.len / self.cfg.top_k}) },
-            .{ "hessian_min_rows", try std.fmt.bufPrint(&rows_buf, "{d}", .{self.opts.min_rows}) },
-            .{ "pin_pass", try std.fmt.bufPrint(&pin_buf, "{d}", .{self.opts.pin_pass}) },
-            .{ "pack_revision", self.revision },
-        };
-        const stats = try convert.convertQwenLayer(self.a, self.s, self.io, self.out, self.src, layer, false, geom, .{
-            .rate = widest,
-            .dec = self.opts.expert_dec,
-            .min_rows = self.opts.min_rows,
-            .batch = self.opts.batch,
-            .pin_pass = self.opts.pin_pass,
-            .provenance = &provenance,
-            .classes = classes,
-            .arch = .hy_v4_flash,
-            .naming = .{ .nest = try std.fmt.bufPrint(&nest_buf, "model.layers.{d}", .{layer}), .file = file, .pair_major = self.pair_major },
-        }, if (rh) |*r| r.hessianSource() else null);
-        self.stages.merge(&stats.stages);
-        self.summary.short_banks += if (self.opts.codes == .capture) stats.gate_up_identity + stats.down_identity else 0;
-        self.summary.bytes_written += try fileBytes(self.io, self.out, file);
-        self.summary.expert_layers += 1;
-        self.summary.expert_groups += classes.len;
-    }
-};
-
-fn fileBytes(io: std.Io, dir: std.Io.Dir, name: []const u8) !u64 {
-    const stat = try dir.statFile(io, name, .{});
-    return stat.size;
-}
-
 /// The capture's tap kind whose X^T X a linear reads (`hy4_forward.TapKind`), and its layer; null for the embedding, the
 /// drafter and the indexer's f32 pooling projections, which the capture does not tap. Linears kept as stored map too, so
 /// the capture is checked whole against the source.
-fn tapKindOf(base: []const u8) ?struct { name: []const u8, layer: ?u32 } {
+fn tapKindOf(base: []const u8) ?drv.TapKind {
     if (std.mem.eql(u8, base, "lm_head")) return .{ .name = "head_in", .layer = null };
     const pre = "model.layers.";
     if (!std.mem.startsWith(u8, base, pre)) return null;
@@ -706,63 +181,6 @@ fn tapKindOf(base: []const u8) ?struct { name: []const u8, layer: ?u32 } {
     return null;
 }
 
-/// The capture against the source before anything is written: every MoE layer of `layers` has its routes and rows, and
-/// every linear of `layers` (and the head, with `head`) the X^T X sum of its input at its width.
-/// A MoE layer's captured rows: `mlp-in-LL.bf16` at the BF16 products, `mlp-in-LL.f32` at the f32 products a lossless
-/// teacher runs. The Hessians widen either to f32. A layer holding both is refused, as is one holding neither.
-const RowsFile = struct { path: []const u8, dtype: mlx.mlx_dtype, itemsize: usize };
-
-fn rowsFile(a: std.mem.Allocator, buf: []u8, capture_dir: []const u8, layer: usize) !RowsFile {
-    const forms = [_]struct { ext: []const u8, dtype: mlx.mlx_dtype, itemsize: usize }{
-        .{ .ext = "bf16", .dtype = .bfloat16, .itemsize = 2 },
-        .{ .ext = "f32", .dtype = .float32, .itemsize = 4 },
-    };
-    var found: ?usize = null;
-    for (forms, 0..) |f, i| {
-        const path = try std.fmt.bufPrint(buf, "{s}/mlp-in-{d:0>2}.{s}", .{ capture_dir, layer, f.ext });
-        _ = dsv41.fileSize(a, path) catch |err| if (err == error.CaptureFileMissing) continue else return err;
-        if (found != null) return error.CaptureRowsAmbiguous;
-        found = i;
-    }
-    const f = forms[found orelse return error.CaptureFileMissing];
-    return .{ .path = try std.fmt.bufPrint(buf, "{s}/mlp-in-{d:0>2}.{s}", .{ capture_dir, layer, f.ext }), .dtype = f.dtype, .itemsize = f.itemsize };
-}
-
-fn checkCapture(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSource, cfg: *const hy4_config.Config, capture_dir: []const u8, layers: []const u32, head: bool) !void {
-    var dir = try std.Io.Dir.cwd().openDir(io, capture_dir, .{});
-    defer dir.close(io);
-    var pb: [std.fs.max_path_bytes]u8 = undefined;
-    var nb: [128]u8 = undefined;
-    for (layers) |l| if (l >= cfg.dense_layers) {
-        const gu = src.tensors.get(try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.experts.gate_up_proj", .{l})) orelse return error.SourceTensorMissing;
-        const latent = gu.shape[2];
-        const routes = try dsv41.fileSize(a, try std.fmt.bufPrint(&pb, "{s}/route-{d:0>2}.u16", .{ capture_dir, l }));
-        if (routes % (2 * cfg.top_k) != 0) return error.CaptureRowsMismatch;
-        const rf = try rowsFile(a, &pb, capture_dir, l);
-        if (try dsv41.fileSize(a, rf.path) != routes / (2 * cfg.top_k) * latent * rf.itemsize) return error.CaptureRowsMismatch;
-    };
-    for (0..layers.len + @intFromBool(head)) |i| {
-        const layer: ?u32 = if (i < layers.len) layers[i] else null;
-        const file = if (layer) |l| try std.fmt.bufPrint(&pb, "trunk-{d:0>2}.safetensors", .{l}) else "trunk-head.safetensors";
-        var header = trunk_from.readHeader(a, io, dir, file) catch |err| return if (err == error.FileNotFound) error.CaptureSumMissing else err;
-        defer header.parsed.deinit();
-        var it = src.tensors.iterator();
-        while (it.next()) |e| {
-            const name = e.key_ptr.*;
-            if (!std.mem.endsWith(u8, name, ".weight") or e.value_ptr.shape.len != 2) continue;
-            const kind = tapKindOf(name[0 .. name.len - ".weight".len]) orelse continue;
-            if (!std.meta.eql(kind.layer, layer)) continue;
-            const key = if (kind.layer) |l| try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ l, kind.name }) else kind.name;
-            var rb: [136]u8 = undefined;
-            if (header.root.get(try std.fmt.bufPrint(&rb, "{s}.rows", .{key})) == null) return error.CaptureSumMissing;
-            const gram = try trunk_from.Tensor.of(a, header.root.get(key) orelse return error.CaptureSumMissing);
-            defer gram.deinit(a);
-            const in = e.value_ptr.shape[1];
-            if (!std.mem.eql(u8, gram.dtype, "F32") or !std.mem.eql(usize, gram.shape, &.{ in, in })) return error.CaptureSumShape;
-        }
-    }
-}
-
 pub const ExpertGeometry = struct { experts: usize, latent: usize, inter: usize };
 
 /// The fused banks' widths: `gate_up_proj` `[E, 2I, L]`, `down_proj` `[E, L, I]`, both sides on the 128 grid.
@@ -774,29 +192,103 @@ fn expertGeometry(gu: source.TensorLoc, dn: source.TensorLoc) !ExpertGeometry {
     return g;
 }
 
-fn uniformClasses(a: std.mem.Allocator, experts: usize, rate: format.Rate) ![]convert.Class {
-    const ids = try a.alloc(u32, experts);
-    errdefer a.free(ids);
-    for (ids, 0..) |*v, e| v.* = @intCast(e);
-    const out = try a.alloc(convert.Class, 1);
-    out[0] = .{ .gate_up = rate, .down = rate, .ids = ids };
-    return out;
-}
+const Hy4 = @This();
 
-fn freeClasses(a: std.mem.Allocator, classes: []convert.Class) void {
-    for (classes) |c| a.free(c.ids);
-    a.free(classes);
+const ArchSpec = struct {
+    pub const Config = hy4_config.Config;
+    pub const Options = Hy4.Options;
+    pub const Summary = Hy4.Summary;
+    pub const Entry = census.Entry;
+    pub const Unit = Hy4.Unit;
+
+    pub const convert_arch = source.Arch.hy_v4_flash;
+    pub const post_silu_clamp = false;
+
+    pub fn formOf(_: *const Config, _: *const Hy4.Options, role: census.Role, name: []const u8, loc: source.TensorLoc) drv.Form {
+        return Hy4.formOf(role, name, loc);
+    }
+    pub fn unitOf(entry: Entry) Hy4.Unit {
+        return Hy4.unitOf(entry);
+    }
+    pub fn bankRate(_: *const Config, _: census.Role, name: []const u8, opts: *const Hy4.Options) format.Rate {
+        return if (std.mem.startsWith(u8, name, "model.dfly_layers.")) opts.drafterRate() else opts.trunk_rate;
+    }
+    pub fn unitRate(_: *const Config, opts: *const Hy4.Options, unit: Hy4.Unit) format.Rate {
+        return if (unit == .dfly) opts.drafterRate() else opts.trunk_rate;
+    }
+    pub fn tapKindOf(base: []const u8) ?drv.TapKind {
+        return Hy4.tapKindOf(base);
+    }
+    pub fn allowMissingCaptureLayer(_: *const Config, _: u32) bool {
+        return false;
+    }
+    pub fn isMoeLayer(cfg: *const Config, layer: u32) bool {
+        return layer >= cfg.dense_layers;
+    }
+    pub fn numLayers(cfg: *const Config) usize {
+        return cfg.layers;
+    }
+    pub fn numExperts(cfg: *const Config) usize {
+        return cfg.experts;
+    }
+    pub fn topK(cfg: *const Config) usize {
+        return cfg.top_k;
+    }
+    pub fn swigluLimit(cfg: *const Config, _: u32) f32 {
+        return cfg.swiglu_limit;
+    }
+    pub fn onUnitWritten(_: *const Config, _: *Hy4.Summary, _: Hy4.Unit) void {}
+
+    pub fn expertInputDim(src: *const source.SafetensorsSource, layer: u32) !usize {
+        var nb: [128]u8 = undefined;
+        const gu = src.tensors.get(try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.experts.gate_up_proj", .{layer})) orelse return error.SourceTensorMissing;
+        return gu.shape[2];
+    }
+
+    pub fn expertGeometry(src: *const source.SafetensorsSource, layer: u32) !drv.ExpertGeom {
+        var nb: [2][128]u8 = undefined;
+        const gu = src.tensors.get(try std.fmt.bufPrint(&nb[0], "model.layers.{d}.mlp.experts.gate_up_proj", .{layer})) orelse return error.SourceTensorMissing;
+        const dn = src.tensors.get(try std.fmt.bufPrint(&nb[1], "model.layers.{d}.mlp.experts.down_proj", .{layer})) orelse return error.SourceTensorMissing;
+        const g = try Hy4.expertGeometry(gu, dn);
+        return .{ .experts = g.experts, .in = g.latent, .inter = g.inter };
+    }
+
+    pub fn readExpert0Rms(a: std.mem.Allocator, src: *const source.SafetensorsSource, layer: u32, g: drv.ExpertGeom) ![3]f32 {
+        var nb: [2][128]u8 = undefined;
+        const gu = src.tensors.get(try std.fmt.bufPrint(&nb[0], "model.layers.{d}.mlp.experts.gate_up_proj", .{layer})) orelse return error.SourceTensorMissing;
+        const dn = src.tensors.get(try std.fmt.bufPrint(&nb[1], "model.layers.{d}.mlp.experts.down_proj", .{layer})) orelse return error.SourceTensorMissing;
+        const first = try a.alloc(u8, 2 * g.inter * g.in * 2);
+        defer a.free(first);
+        try src.readRange(gu, 0, first);
+        const down0 = try a.alloc(u8, g.in * g.inter * 2);
+        defer a.free(down0);
+        try src.readRange(dn, 0, down0);
+        const half = g.inter * g.in * 2;
+        return .{ drv.rmsBf16(first[0..half]), drv.rmsBf16(first[half..]), drv.rmsBf16(down0) };
+    }
+
+    pub fn synthExpertSeed(buf: []u8, layer: u32, role: []const u8, gi: usize) ![]const u8 {
+        return std.fmt.bufPrint(buf, "model.layers.{d}.mlp.experts.{s}.g{d}", .{ layer, role, gi });
+    }
+};
+
+const Writer = drv.StqWriter(ArchSpec);
+
+fn checkCapture(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSource, cfg: *const hy4_config.Config, capture_dir: []const u8, layers: []const u32, head: bool) !void {
+    try drv.checkCaptureCore(a, io, src, capture_dir, layers, head, cfg.top_k, cfg, ArchSpec);
 }
 
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 
 /// Each source shard holding an Engram table, cloned copy-on-write as `engram-<shard>`; the clone's other tensors are
 /// not indexed. A clone needs the pack on the source's volume: a copy of 127 GB is not done in its place.
-fn cloneEngram(w: *Writer, entries: *std.ArrayList(pack.IndexEntry), clones: *std.ArrayList([]u8)) !void {
+fn cloneEngram(w: *Writer, entries: *std.ArrayList(pack.IndexEntry), clones: *std.ArrayList([]u8)) !u64 {
+    var extra_bytes: u64 = 0;
     var it = w.entries.iterator();
     while (it.next()) |e| {
         if (e.value_ptr.role != .engram_table) continue;
-        const shard_name = w.src.shards[w.src.tensors.get(e.key_ptr.*).?.shard_idx];
+        const loc = w.src.tensors.get(e.key_ptr.*).?;
+        const shard_name = w.src.shards[loc.shard_idx];
         const dst_name = try std.fmt.allocPrint(w.a, "engram-{s}", .{shard_name});
         var known = false;
         for (clones.items) |c| known = known or std.mem.eql(u8, c, dst_name);
@@ -818,54 +310,30 @@ fn cloneEngram(w: *Writer, entries: *std.ArrayList(pack.IndexEntry), clones: *st
         const tensor = try w.a.dupe(u8, e.key_ptr.*);
         errdefer w.a.free(tensor);
         entries.appendAssumeCapacity(.{ .tensor = tensor, .file = try std.fmt.allocPrint(w.a, "engram-{s}", .{shard_name}) });
+        extra_bytes += loc.end - loc.start;
         w.summary.engram_tables += 1;
     }
+    return extra_bytes;
 }
 
 /// The index over every `model-*.safetensors` written and the Engram clones.
 fn writeIndex(w: *Writer, clones: *std.ArrayList([]u8)) !void {
     const a = w.a;
-    var entries = std.ArrayList(pack.IndexEntry).empty;
+    var extra = std.ArrayList(pack.IndexEntry).empty;
     defer {
-        for (entries.items) |e| {
+        for (extra.items) |e| {
             a.free(e.tensor);
             a.free(e.file);
         }
-        entries.deinit(a);
+        extra.deinit(a);
     }
-    var pads = std.ArrayList(pack.IndexEntry).empty;
-    defer {
-        for (pads.items) |e| {
-            a.free(e.tensor);
-            a.free(e.file);
-        }
-        pads.deinit(a);
-    }
-    var total: u64 = 0;
-    var it = w.out.iterate();
-    while (try it.next(w.io)) |entry| {
-        if (entry.kind != .file or !std.mem.startsWith(u8, entry.name, "model-") or !std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
-        const z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ w.opts.out_dir, entry.name }, 0);
-        defer a.free(z);
-        total += try pack.appendShardEntries(a, z, entry.name, &entries);
-        try pack.appendPadEntries(a, z, entry.name, &pads);
-    }
-    try cloneEngram(w, &entries, clones);
-    var eit = w.entries.iterator();
-    while (eit.next()) |e| if (e.value_ptr.role == .engram_table) {
-        const loc = w.src.tensors.get(e.key_ptr.*).?;
-        total += loc.end - loc.start;
-    };
-    const body = if (w.pair_major) try dsv41.pairMajorIndex(a, entries.items, pads.items, total) else try pack.buildIndex(a, entries.items, total);
-    defer a.free(body);
-    try w.out.writeFile(w.io, .{ .sub_path = ".model.safetensors.index.json.tmp", .data = body });
-    try w.out.rename(".model.safetensors.index.json.tmp", w.out, "model.safetensors.index.json", w.io);
+    const extra_bytes = try cloneEngram(w, &extra, clones);
+    try drv.writePackIndex(a, w.io, w.out, w.opts.out_dir, w.pair_major, extra.items, extra_bytes);
 }
 
 /// The source's `config.json` with the pack's stamps: `expert_quant` (the routed experts), `trunk_quant` (the trunk,
 /// embedding and head banks), `drafter_quant` (the DFly2 drafter's, when it ships), `engram_tables`, `synthetic` and
-/// `pack_revision` (the clones unstamped). `expert_quant` carries `tile_order` when the routed experts are `pair_major`
-/// and the plan's `rate_plan_sha256` when a rate plan wrote them.
+/// `pack_revision` (the clones unstamped).
 fn buildConfig(a: std.mem.Allocator, source_config: []const u8, widest: format.Rate, opts: *const Options, revision: []const u8, unstamped: []const []u8, version: []const u8, has_dfly: bool, pair_major: bool) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -874,26 +342,15 @@ fn buildConfig(a: std.mem.Allocator, source_config: []const u8, widest: format.R
     if (parsed != .object) return error.SourceConfigInvalid;
     var root = parsed.object;
     var k_buf: [3][16]u8 = undefined;
-    for ([_]struct { key: []const u8, dec: format.Decode, k: []const u8, pair_major: bool }{
-        .{ .key = "expert_quant", .dec = opts.expert_dec, .k = widest.kText(&k_buf[0]), .pair_major = pair_major },
-        .{ .key = "trunk_quant", .dec = trunk_dec, .k = opts.trunk_rate.kText(&k_buf[1]), .pair_major = false },
-        .{ .key = "drafter_quant", .dec = trunk_dec, .k = opts.drafterRate().kText(&k_buf[2]), .pair_major = false },
-    }) |q| {
-        if (std.mem.eql(u8, q.key, "drafter_quant") and !has_dfly) continue;
-        const spec = pack.expertQuant(q.dec, q.k, &.{});
-        var o = std.json.ObjectMap.empty;
-        if (q.pair_major) try o.put(ar, "tile_order", .{ .string = "pair_major" });
-        try o.put(ar, "format", .{ .string = spec.format });
-        try o.put(ar, "k", .{ .number_string = spec.k_text });
-        try o.put(ar, "codebook", .{ .string = spec.codebook });
-        try o.put(ar, "window", .{ .integer = spec.window });
-        try o.put(ar, "codebook_table", .{ .string = spec.table.? });
-        try o.put(ar, "codebook_digest", .{ .string = spec.digest.? });
-        try o.put(ar, "encoder", .{ .string = version });
-        try o.put(ar, "hessian", .{ .string = opts.codes.hessian() });
-        if (std.mem.eql(u8, q.key, "expert_quant")) if (opts.plan) |p| try o.put(ar, "rate_plan_sha256", .{ .string = &p.sha256 });
-        try root.put(ar, q.key, .{ .object = o });
-    }
+    const base_extra = [_][2][]const u8{ .{ "encoder", version }, .{ "hessian", opts.codes.hessian() } };
+    var expert_extra: [3][2][]const u8 = .{ base_extra[0], base_extra[1], .{ "", "" } };
+    const expert_slice: []const [2][]const u8 = if (opts.plan) |p| blk: {
+        expert_extra[2] = .{ "rate_plan_sha256", &p.sha256 };
+        break :blk &expert_extra;
+    } else &base_extra;
+    try drv.putQuantObject(ar, &root, "expert_quant", opts.expert_dec, widest.kText(&k_buf[0]), pair_major, expert_slice);
+    try drv.putQuantObject(ar, &root, "trunk_quant", trunk_dec, opts.trunk_rate.kText(&k_buf[1]), false, &base_extra);
+    if (has_dfly) try drv.putQuantObject(ar, &root, "drafter_quant", trunk_dec, opts.drafterRate().kText(&k_buf[2]), false, &base_extra);
     try root.put(ar, "engram_tables", .{ .string = "bf16" });
     try root.put(ar, "synthetic", .{ .bool = opts.codes == .synthetic });
     var rev = std.json.ObjectMap.empty;
@@ -905,76 +362,22 @@ fn buildConfig(a: std.mem.Allocator, source_config: []const u8, widest: format.R
     return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
 }
 
-/// Streaming SHA-256 over `trunk-head.safetensors` and every requested layer's capture inputs in ascending
-/// layer order (`trunk-LL.safetensors`, plus `route-LL.u16` and `mlp-in-LL.*` on MoE layers).
 fn captureDigest(a: std.mem.Allocator, io: std.Io, capture_dir: []const u8, dense_layers: u32, layers: []const u32) ![32]u8 {
-    var dir = try std.Io.Dir.cwd().openDir(io, capture_dir, .{});
-    defer dir.close(io);
-    const chunk = try a.alloc(u8, 1 << 20);
-    defer a.free(chunk);
-    const sorted = try a.dupe(u32, layers);
-    defer a.free(sorted);
-    std.mem.sortUnstable(u32, sorted, {}, std.sort.asc(u32));
-
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    try dsv41.hashCaptureFile(io, dir, "trunk-head.safetensors", &h, chunk);
-    var nb: [64]u8 = undefined;
-    var pb: [std.fs.max_path_bytes]u8 = undefined;
-    var prev: ?u32 = null;
-    for (sorted) |l| {
-        if (prev != null and prev.? == l) continue;
-        prev = l;
-        try dsv41.hashCaptureFile(io, dir, try std.fmt.bufPrint(&nb, "trunk-{d:0>2}.safetensors", .{l}), &h, chunk);
-        if (l >= dense_layers) {
-            try dsv41.hashCaptureFile(io, dir, try std.fmt.bufPrint(&nb, "route-{d:0>2}.u16", .{l}), &h, chunk);
-            const rf = try rowsFile(a, &pb, capture_dir, l);
-            try dsv41.hashCaptureFile(io, dir, std.fs.path.basename(rf.path), &h, chunk);
+    return drv.captureDigest(a, io, capture_dir, layers, dense_layers, struct {
+        fn isMoe(dense: u32, l: u32) bool {
+            return l >= dense;
         }
-    }
-    return h.finalResult();
+    }.isMoe);
 }
 
 /// `synthetic-<12 hex>` of the encoder, the recipe and the source's config and index: the same inputs give the same id.
 fn revisionId(buf: []u8, opts: *const Options, source_config: []const u8, index: []const u8, capture_digest: []const u8) ![]const u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var k_buf: [16]u8 = undefined;
-    h.update(opts.version);
-    h.update(opts.rate.kText(&k_buf));
-    if (opts.plan) |p| h.update(&p.sha256);
-    h.update(std.mem.asBytes(&opts.seed));
-    h.update(@tagName(opts.codes));
-    h.update(@tagName(opts.expert_dec.codebook));
-    const win_bits = opts.expert_dec.window.bits();
-    h.update(std.mem.asBytes(&win_bits));
-    if (opts.expert_dec.table) |tab| {
-        h.update(&.{ 1, tab });
-    } else {
-        h.update(&.{0});
-    }
-    h.update(std.mem.asBytes(&opts.pin_pass));
+    drv.hashCommonRevisionPrefix(&h, opts.version, opts.rate, opts.plan, opts.seed, opts.codes, opts.expert_dec, opts.pin_pass);
     h.update(opts.trunk_rate.kText(&k_buf));
     h.update(opts.drafterRate().kText(&k_buf));
-    h.update(source_config);
-    h.update(index);
-    h.update(capture_digest);
-    h.update(std.mem.asBytes(&opts.min_rows));
-    const hex = std.fmt.bytesToHex(h.finalResult(), .lower);
-    return std.fmt.bufPrint(buf, "{s}-{s}", .{ switch (opts.codes) {
-        .synthetic => "synthetic",
-        .identity_hessian => "identity",
-        .capture => "capture",
-    }, hex[0..12] });
-}
-
-fn sayStages(sink: ?Sink, label: []const u8, stages: *const stages_mod.Stages) void {
-    var buf: [448]u8 = undefined;
-    var sw = std.Io.Writer.fixed(&buf);
-    stages.write(&sw) catch {};
-    say(sink, "{s}: {s}", .{ label, sw.buffered() });
-}
-
-fn secondsBetween(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
-    return @as(f64, @floatFromInt(from.durationTo(to).nanoseconds)) / 1e9;
+    return drv.finishRevisionId(buf, &h, opts.codes, source_config, index, capture_digest, opts.min_rows);
 }
 
 /// Converts the checkpoint into a pack whose routed experts are pair-major (`trellis_pm`, docs/pack-format.md#tile-order): the one
@@ -995,27 +398,24 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
     defer a.free(conf.raw);
     const cfg = conf.cfg;
     if (cfg.swiglu_limit != @round(cfg.swiglu_limit)) return error.SwigluLimitNotWhole;
-    if (opts.plan) |plan| {
-        if (plan.layers.len != cfg.layers) return error.RateUnsupported;
-        for (plan.layers) |cl| if (cl) |classes| for (classes) |c| for ([2]format.Rate{ c.gate_up, c.down }) |r| {
-            if (!encode.searchable(opts.expert_dec, r)) return error.RateUnsupported;
-        };
-    }
+    if (opts.plan) |plan| try drv.validatePlan(plan, cfg.layers, opts.expert_dec);
 
     var src = try source.SafetensorsSource.open(a, io, src_dir);
     defer src.deinit();
 
     var entries = std.StringHashMap(census.Entry).init(a);
     defer entries.deinit();
+    var has_dfly = false;
     var tit = src.tensors.iterator();
-    while (tit.next()) |t| try entries.put(t.key_ptr.*, try census.roleOf(&cfg, t.key_ptr.*));
+    while (tit.next()) |t| {
+        const entry = try census.roleOf(&cfg, t.key_ptr.*);
+        has_dfly = has_dfly or entry.role == .dfly2;
+        try entries.put(t.key_ptr.*, entry);
+    }
 
     // Every layer's experts are checked before anything is written.
     for (cfg.dense_layers..cfg.layers) |l| {
-        var nb: [2][128]u8 = undefined;
-        const gu = src.tensors.get(try std.fmt.bufPrint(&nb[0], "model.layers.{d}.mlp.experts.gate_up_proj", .{l})) orelse return error.SourceTensorMissing;
-        const dn = src.tensors.get(try std.fmt.bufPrint(&nb[1], "model.layers.{d}.mlp.experts.down_proj", .{l})) orelse return error.SourceTensorMissing;
-        const g = try expertGeometry(gu, dn);
+        const g = try ArchSpec.expertGeometry(&src, @intCast(l));
         if (g.experts != cfg.experts) return error.Hy4ExpertLayout;
     }
 
@@ -1052,50 +452,27 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
         .out = out,
         .opts = &opts,
         .entries = entries,
-        .trunk_code_rms = try codeRms(a, opts.trunk_rate, trunk_dec),
-        .drafter_code_rms = try codeRms(a, opts.drafterRate(), trunk_dec),
         .revision = revision,
         .summary = &summary,
         .cfg = &cfg,
         .pair_major = pair_major,
-        .rounded = std.StringHashMap(dsv41.Dense).init(a),
+        .rounded = std.StringHashMap(drv.Dense).init(a),
     };
     defer w.deinit();
+
+    const extra_resume: []const []const u8 = if (opts.only_layers == null and has_dfly) &.{dfly_file} else &.{};
+    try w.validateResumableShards(layers, extra_resume);
+
     var widest = opts.rate;
     const perms = try a.alloc(?[]u32, layers.len);
     defer a.free(perms);
     @memset(perms, null);
     defer for (perms) |p| if (p) |x| a.free(x);
-    for (layers, perms) |layer, *perm| {
-        if (layer < cfg.dense_layers) continue;
-        const t0 = std.Io.Timestamp.now(io, .awake);
-        var owned: ?[]convert.Class = null;
-        defer if (owned) |c| freeClasses(a, c);
-        const classes: []const convert.Class = (if (opts.plan) |p| p.classes(layer) else null) orelse blk: {
-            owned = try uniformClasses(a, cfg.experts, opts.rate);
-            break :blk owned.?;
-        };
-        for (classes) |c| widest.n = @max(widest.n, @max(c.gate_up.n, c.down.n));
-        perm.* = try rate_plan.permutation(a, classes);
-        var eb: [64]u8 = undefined;
-        const file = try layerExpertsFile(&eb, layer);
-        if (try w.resumable(file, true)) {
-            summary.experts_resumed += 1;
-            continue;
-        }
-        try w.writeExperts(layer, classes, file);
-        say(sink, "layer {d}/{d} experts: {d:.1} s", .{ layer + 1, cfg.layers, secondsBetween(t0, std.Io.Timestamp.now(io, .awake)) });
-        sayStages(sink, "experts stages", &w.stages);
-        w.stages = .{};
-    }
+    try w.runExperts(layers, perms, &widest, sink);
 
-    var has_dfly = false;
-    var eit = entries.valueIterator();
-    while (eit.next()) |e| has_dfly = has_dfly or e.role == .dfly2;
-    const Pending = struct { unit: Unit, file: []const u8, perm: ?[]const u32 };
     const name_bufs = try a.alloc([32]u8, layers.len);
     defer a.free(name_bufs);
-    var pending = std.ArrayList(Pending).empty;
+    var pending = std.ArrayList(Writer.PendingUnit).empty;
     defer pending.deinit(a);
     for (layers, perms, name_bufs) |layer, perm, *nb| {
         try pending.append(a, .{ .unit = .{ .layer = layer }, .file = try layerTrunkFile(nb, layer), .perm = perm });
@@ -1104,26 +481,7 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
         if (has_dfly) try pending.append(a, .{ .unit = .dfly, .file = dfly_file, .perm = null });
         try pending.append(a, .{ .unit = .globals, .file = globals_file, .perm = null });
     }
-    var units = std.ArrayList(Unit).empty;
-    defer units.deinit(a);
-    var kept: usize = 0;
-    for (pending.items) |p| {
-        if (try w.resumable(p.file, false)) {
-            summary.units_resumed += 1;
-            continue;
-        }
-        try units.append(a, p.unit);
-        pending.items[kept] = p;
-        kept += 1;
-    }
-    pending.shrinkRetainingCapacity(kept);
-    if (opts.codes != .synthetic) {
-        const t0 = std.Io.Timestamp.now(io, .awake);
-        try w.roundTrunk(units.items);
-        say(sink, "trunk banks: {d:.1} s", .{secondsBetween(t0, std.Io.Timestamp.now(io, .awake))});
-        sayStages(sink, "trunk stages", &w.stages);
-    }
-    for (pending.items) |p| try w.writeUnit(p.unit, p.file, p.perm);
+    try w.runUnits(&pending, sink);
     if (opts.only_layers != null) return summary;
 
     var clones = std.ArrayList([]u8).empty;
@@ -1135,8 +493,7 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
     _ = try pack.copySidecars(a, io, src_dir, out);
     const config = try buildConfig(a, conf.raw, widest, &opts, revision, clones.items, opts.version, has_dfly, pair_major);
     defer a.free(config);
-    try out.writeFile(io, .{ .sub_path = ".config.json.tmp", .data = config });
-    try out.rename(".config.json.tmp", out, "config.json", io);
+    try shard.writeAtomicSynced(io, out, "config.json", config);
     return summary;
 }
 
@@ -1358,7 +715,7 @@ test "hy4 convert: an identity-Hessian pack holds every census tensor and decode
     defer pk.deinit(a);
     const pool = try pool_mod.Pool.init(a, 4);
     defer pool.deinit();
-    var stages: stages_mod.Stages = .{};
+    var stages: @import("stages.zig").Stages = .{};
     var nb: [96]u8 = undefined;
     for ([_][]const u8{ "self_attn.q_a_proj", "self_attn.o_proj" }) |leaf| {
         const base = try std.fmt.bufPrint(&nb, "model.layers.{d}.{s}", .{ conf.cfg.dense_layers, leaf });
@@ -1367,7 +724,7 @@ test "hy4 convert: an identity-Hessian pack holds every census tensor and decode
         const w = try a.alloc(f32, loc.shape[0] * loc.shape[1]);
         defer a.free(w);
         try src.readLinearPublic(a, base, loc.shape[0], loc.shape[1], w);
-        var alone = try dsv41.quantizeDense(a, mlx.gpuStream(), pool, w, null, loc.shape[1], loc.shape[0], default_trunk_rate, encode.default_pin_pass, base, &stages);
+        var alone = try drv.quantizeDense(a, mlx.gpuStream(), pool, w, null, loc.shape[1], loc.shape[0], default_trunk_rate, encode.default_pin_pass, base, &stages);
         defer alone.deinit(a);
         try testing.expectEqualSlices(u16, alone.trellis, st.slice(u16, pk.get(try std.fmt.bufPrint(&wb, "{s}.trellis", .{base})).?));
         try testing.expectEqualSlices(u16, alone.suh, st.slice(u16, pk.get(try std.fmt.bufPrint(&wb, "{s}.suh", .{base})).?));
@@ -1378,8 +735,8 @@ test "hy4 convert: an identity-Hessian pack holds every census tensor and decode
 /// Every source tensor in its form in the pack at `out_dir`, and its stamps: synthetic banks at about the source's
 /// RMS, identity-Hessian banks near the source's weights.
 fn verifyPack(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSource, cfg: *const hy4_config.Config, out_dir: []const u8, plan: ?*const rate_plan.Plan, summary: *const Summary, codes: Codes) !void {
-    const uniform = try uniformClasses(a, cfg.experts, .{ .n = 64 });
-    defer freeClasses(a, uniform);
+    const uniform = try drv.uniformClasses(a, cfg.experts, .{ .n = 64 });
+    defer drv.freeClasses(a, uniform);
     var out = try std.Io.Dir.cwd().openDir(io, out_dir, .{ .iterate = true });
     defer out.close(io);
     var pk = try Pack.open(a, io, out);
@@ -1432,7 +789,7 @@ fn verifyPack(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSo
 
     // Every tensor the census names, in its form.
     var nb: [192]u8 = undefined;
-    var forms: std.EnumArray(Form, usize) = .initFill(0);
+    var forms: std.EnumArray(drv.Form, usize) = .initFill(0);
     var it = src.tensors.iterator();
     while (it.next()) |e| {
         const name = e.key_ptr.*;
@@ -1489,7 +846,7 @@ fn verifyPack(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSo
                 defer a.free(want);
                 switch (codes) {
                     .synthetic => {
-                        const ratio = @sqrt(sum / @as(f64, @floatFromInt(dec.len))) / rmsBf16(want);
+                        const ratio = @sqrt(sum / @as(f64, @floatFromInt(dec.len))) / drv.rmsBf16(want);
                         try testing.expect(ratio > 0.8 and ratio < 1.25);
                     },
                     .identity_hessian, .capture => {
@@ -1547,10 +904,11 @@ fn verifyPack(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSo
                     }
                 };
             },
+            .skip => unreachable,
         }
     }
     // The fixture reaches every form, the drafter's banks among the trunk's.
-    for (std.enums.values(Form)) |f| try testing.expect(forms.get(f) > 0);
+    for ([_]drv.Form{ .trunk_bank, .routed, .router, .engram_table, .stored }) |f| try testing.expect(forms.get(f) > 0);
     try testing.expect(pk.get("model.embed_tokens.trellis") != null and pk.get("lm_head.trellis") != null);
     var dfly_banks: usize = 0;
     var pit = pk.weight_map.iterator();
@@ -1910,8 +1268,8 @@ test "hy4 convert: the drafter's banks round at their own rate, the trunk's at i
         try src.readLinearPublic(a, base, out_dim, in_dim, w);
         const pool = try pool_mod.Pool.init(a, 4);
         defer pool.deinit();
-        var stages: stages_mod.Stages = .{};
-        var dense = try dsv41.quantizeDense(a, mlx.gpuStream(), pool, w, null, in_dim, out_dim, k4, encode.default_pin_pass, base, &stages);
+        var stages: @import("stages.zig").Stages = .{};
+        var dense = try drv.quantizeDense(a, mlx.gpuStream(), pool, w, null, in_dim, out_dim, k4, encode.default_pin_pass, base, &stages);
         defer dense.deinit(a);
         const dec = try a.alloc(u16, in_dim * out_dim);
         defer a.free(dec);
@@ -1990,7 +1348,7 @@ test "hy4 convert: a capture pack's banks beat the identity pack's under the cap
 
     // The first MoE layer's q_a against its attn_in sum.
     var sums_path: [std.fs.max_path_bytes]u8 = undefined;
-    var sums = try dsv41.Sums.open(a, io, try std.fmt.bufPrint(&sums_path, "{s}/trunk-{d:0>2}.safetensors", .{ paths[0], layer }));
+    var sums = try drv.Sums.open(a, io, try std.fmt.bufPrint(&sums_path, "{s}/trunk-{d:0>2}.safetensors", .{ paths[0], layer }));
     defer sums.deinit(a);
     const base = try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.q_a_proj", .{layer});
     var wb: [192]u8 = undefined;
@@ -2001,7 +1359,7 @@ test "hy4 convert: a capture pack's banks beat the identity pack's under the cap
     // Expert 0's gate against the latent rows routed to it.
     const lat = cfg.moe_inter;
     var rp: [std.fs.max_path_bytes]u8 = undefined;
-    const ids = try dsv41.readRoutes(a, io, try std.fmt.bufPrint(&rp, "{s}/route-{d:0>2}.u16", .{ paths[0], layer }), cfg.experts);
+    const ids = try drv.readRoutes(a, io, try std.fmt.bufPrint(&rp, "{s}/route-{d:0>2}.u16", .{ paths[0], layer }), cfg.experts);
     defer a.free(ids);
     const rows_raw = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&rp, "{s}/mlp-in-{d:0>2}.bf16", .{ paths[0], layer }), a, .limited(1 << 30));
     defer a.free(rows_raw);
@@ -2440,6 +1798,22 @@ test "hy4 convert: --resume into a missing, empty, or shardless --out refuses wi
     var done_opts = base_opts;
     done_opts.out_dir = done_out;
     try testing.expectError(error.ResumePackComplete, run(a, io, done_opts, null));
+
+    // Regression: --resume refuses a truncated shard whose on-disk payload is shorter than data_offsets.
+    const trunc_out = try std.fmt.allocPrint(a, "{s}/trunc-pack", .{root});
+    defer a.free(trunc_out);
+    const write_opts: Options = .{ .model_dir = model_dir, .out_dir = trunc_out, .rate = .{ .n = 64 }, .codes = .synthetic, .version = "test" };
+    _ = try run(a, io, write_opts, null);
+    var od = try std.Io.Dir.cwd().openDir(io, trunc_out, .{});
+    defer od.close(io);
+    try od.deleteFile(io, "config.json");
+    const full = try od.readFileAlloc(io, globals_file, a, .limited(1 << 20));
+    defer a.free(full);
+    try testing.expect(full.len > 16);
+    try od.writeFile(io, .{ .sub_path = globals_file, .data = full[0 .. full.len - 1] });
+    var res_opts = write_opts;
+    res_opts.resuming = true;
+    try testing.expectError(error.TruncatedSafetensors, run(a, io, res_opts, null));
 }
 
 test "hy4 convert: revisionId hashes pin_pass, expert_dec window/table, and per-layer capture inputs" {
