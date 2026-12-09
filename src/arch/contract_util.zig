@@ -53,10 +53,18 @@ pub fn oraclePrompt(
     const ids = w.get("ids") orelse return missing_err;
     if (mlx.mlx_array_dtype(ids) != .int32) return missing_err;
     try mlx.check(mlx.mlx_array_eval(ids));
-    const n: usize = max_len orelse @intCast(mlx.mlx_array_size(ids));
+    const total: usize = @intCast(mlx.mlx_array_size(ids));
+    const n: usize = if (max_len) |cap| blk: {
+        if (total < cap) return missing_err;
+        break :blk cap;
+    } else total;
     const v = (mlx.mlx_array_data_int32(ids) orelse return error.HostRead)[0..n];
     const out = try a.alloc(u32, n);
-    for (v, out) |x, *d| d.* = @intCast(x);
+    errdefer a.free(out);
+    for (v, out) |x, *d| {
+        if (x < 0) return missing_err;
+        d.* = @intCast(x);
+    }
     return out;
 }
 
@@ -68,9 +76,11 @@ fn seededPrompt(a: std.mem.Allocator, dir: []const u8, len: usize, seed: u64) ![
     defer a.free(raw);
     const parsed = try std.json.parseFromSlice(struct { text_config: struct { vocab_size: u32 } }, a, raw, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
+    const vocab = parsed.value.text_config.vocab_size;
+    if (vocab <= 1) return error.InvalidVocabSize;
     const out = try a.alloc(u32, len);
     var r = std.Random.DefaultPrng.init(seed);
-    for (out) |*id| id.* = r.random().uintLessThan(u32, parsed.value.text_config.vocab_size - 1) + 1;
+    for (out) |*id| id.* = r.random().uintLessThan(u32, vocab - 1) + 1;
     return out;
 }
 

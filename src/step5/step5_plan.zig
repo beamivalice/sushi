@@ -1786,3 +1786,60 @@ test "step5 plan: joined-groups verify templates and batched draft widths stay b
     }
     try t.expect(has_16x2);
 }
+
+test "step5 plan: envelopeKey invalidates on mutations and normalizes joined and float zeros" {
+    const t = std.testing;
+    const base: EnvelopeKeyInput = .{
+        .manifest_key = .{ .scope = @splat('s'), .build = @splat('5') },
+        .reach = 4096,
+        .joined = 4,
+        .kv = KVQuantConfig.engine_default,
+    };
+    const k0 = envelopeKey(base);
+    try t.expectEqualSlices(u8, &k0, &envelopeKey(base));
+
+    // joined <= 1 collapses to 0; joined > joined_rows_max clamps to joined_rows_max.
+    var j0 = base;
+    j0.joined = 0;
+    var j1 = base;
+    j1.joined = 1;
+    try t.expectEqualSlices(u8, &envelopeKey(j0), &envelopeKey(j1));
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(j0)));
+
+    var jmax = base;
+    jmax.joined = joined_rows_max;
+    var jover = base;
+    jover.joined = joined_rows_max + 9;
+    try t.expectEqualSlices(u8, &envelopeKey(jmax), &envelopeKey(jover));
+
+    // Vision float canonicalization (-0.0 == +0.0) and optional quant domain separation.
+    var vpos = base;
+    vpos.vision.layer_norm_eps = 0.0;
+    vpos.vision.rope_theta = 0.0;
+    var vneg = base;
+    vneg.vision.layer_norm_eps = -0.0;
+    vneg.vision.rope_theta = -0.0;
+    try t.expectEqualSlices(u8, &envelopeKey(vpos), &envelopeKey(vneg));
+
+    var vq_zero = base;
+    vq_zero.vision.quant = .{ .bits = 0, .group = 0 };
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(vq_zero)));
+
+    // Key fields invalidate the digest.
+    var m_kv = base;
+    m_kv.kv = KVQuantConfig.dense;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_kv)));
+
+    var m_draft = base;
+    m_draft.has_drafter = true;
+    m_draft.mtp_layers = 3;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_draft)));
+
+    var m_bias = base;
+    m_bias.cache_bias_on = true;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_bias)));
+
+    var m_rates = base;
+    m_rates.expert_rates_hash[0] = 'x';
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_rates)));
+}
