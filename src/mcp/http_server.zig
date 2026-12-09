@@ -713,6 +713,7 @@ pub fn isLoopbackOrigin(origin: []const u8) bool {
         trimmed["https://".len..]
     else
         return false;
+    if (rest.len == 0 or rest[0] == ' ' or rest[0] == '\t') return false;
     return isLoopbackHost(rest);
 }
 
@@ -1066,14 +1067,28 @@ test "mcp_http_server: isLoopbackOrigin accepts loopback and rejects remote/smug
 test "mcp_http_server: isLoopbackHost/Origin enforces strict port digits and case-insensitive localhost, and rejects non-digit Content-Length" {
     try std.testing.expect(isLoopbackHost("LOCALHOST:8080"));
     try std.testing.expect(isLoopbackHost("Localhost"));
+    try std.testing.expect(isLoopbackHost("[::1]:65535"));
+    try std.testing.expect(isLoopbackOrigin("http://LOCALHOST"));
     try std.testing.expect(isLoopbackOrigin("http://LOCALHOST:8080"));
+    try std.testing.expect(isLoopbackOrigin("HTTP://LOCALHOST:8080"));
+    try std.testing.expect(isLoopbackOrigin("HTTPS://[::1]:65535"));
+    try std.testing.expect(!isLoopbackOrigin("http:// localhost:8080"));
+    try std.testing.expect(!isLoopbackOrigin("https://\t127.0.0.1"));
+    try std.testing.expect(!isLoopbackHost("localhost:"));
     try std.testing.expect(!isLoopbackHost("localhost:+80"));
     try std.testing.expect(!isLoopbackHost("localhost:8_0"));
     try std.testing.expect(!isLoopbackHost("localhost:0"));
     try std.testing.expect(!isLoopbackHost("localhost:0080"));
+    try std.testing.expect(!isLoopbackHost("localhost:65536"));
     try std.testing.expect(!isLoopbackHost("127.0.0.1:+8080"));
+    try std.testing.expect(!isLoopbackHost("127.0.0.1:65536"));
+    try std.testing.expect(!isLoopbackHost("[::1]:0"));
+    try std.testing.expect(!isLoopbackHost("[::1]:65536"));
     try std.testing.expect(!isLoopbackHost("[::1]:+8080"));
     try std.testing.expect(!isLoopbackHost("[::1]:8_0"));
+    try std.testing.expectEqual(@as(?usize, 0), parseStrictContentLength("0"));
+    try std.testing.expectEqual(@as(?usize, 0), parseStrictContentLength("00"));
+    try std.testing.expectEqual(@as(?usize, null), parseStrictContentLength("99999999999999999999999999999"));
 
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -1081,12 +1096,36 @@ test "mcp_http_server: isLoopbackHost/Origin enforces strict port digits and cas
     defer srv.stopAndDeinit();
     const p = srv.port();
 
-    for ([_][]const u8{ "+2", "1_0", "-0" }) |bad_cl| {
+    for ([_][]const u8{ "+2", "1_0", "-0", "99999999999999999999999999999" }) |bad_cl| {
         const req = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {s}\r\n\r\n{{}}", .{ p, bad_cl });
         defer a.free(req);
         const resp = try sendRawHttp(a, p, req);
         defer a.free(resp);
         try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 "));
+    }
+
+    // Valid Content-Length: 0 and uppercase Host: LOCALHOST:<port> are accepted.
+    {
+        const req = try std.fmt.allocPrint(a, "POST /board/clear HTTP/1.1\r\nHost: LOCALHOST:{d}\r\nContent-Length: 0\r\n\r\n", .{p});
+        defer a.free(req);
+        const resp = try sendRawHttp(a, p, req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+    }
+    // Numeric Content-Length exceeding max body returns 413, not 400.
+    {
+        const req = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 99999999\r\n\r\n", .{p});
+        defer a.free(req);
+        const resp = try sendRawHttp(a, p, req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 413 "));
+    }
+    // Non-loopback Host is still rejected even when Origin is loopback.
+    {
+        const req = "GET /board/messages HTTP/1.1\r\nHost: evil.example\r\nOrigin: http://LOCALHOST:8080\r\n\r\n";
+        const resp = try sendRawHttp(a, p, req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 403 "));
     }
 }
 

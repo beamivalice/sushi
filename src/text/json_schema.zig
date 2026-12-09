@@ -949,14 +949,19 @@ test "a JSON pointer keeps an unknown ~ escape and decodes ~0 and ~1" {
 }
 
 test "a JSON pointer enforces RFC 6901 leading slash and preserves empty-string keys" {
-    // "#/" addresses the empty-string key at root, and "#//a" addresses root[""]["a"], not root or root["a"].
+    // "#/" addresses the empty-string key at root, "#//a" addresses root[""]["a"], "#/a/" addresses root["a"][""],
+    // and "~01" decodes in RFC 6901 order to "~1" rather than "/".
     var ok = try parseStr(testing.allocator,
-        \\{"type":"object","properties":{"empty_root":{"$ref":"#/"},"nested_empty":{"$ref":"#//a"}},
-        \\ "":{"type":"string","a":{"type":"integer"}}}
+        \\{"type":"object","properties":{"empty_root":{"$ref":"#/"},"nested_empty":{"$ref":"#//a"},"trailing_empty":{"$ref":"#/a/"},"tilde_order":{"$ref":"#/$defs/~01"}},
+        \\ "":{"type":"string","a":{"type":"integer"}},
+        \\ "a":{"":{"type":"boolean"}},
+        \\ "$defs":{"~1":{"type":"number"},"/":{"type":"string"}}}
     );
     defer ok.deinit();
     try testing.expectEqual(Kind.string, ok.root.obj_properties[0].schema.kind);
     try testing.expectEqual(Kind.integer, ok.root.obj_properties[1].schema.kind);
+    try testing.expectEqual(Kind.number, ok.root.obj_properties[2].schema.kind);
+    try testing.expectEqual(Kind.boolean, ok.root.obj_properties[3].schema.kind);
     try testing.expectEqual(@as(?[]const u8, null), ok.relaxed);
 
     // "#foo" lacks the leading '/' required by RFC 6901 and must not resolve root["foo"].

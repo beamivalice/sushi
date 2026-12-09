@@ -1467,13 +1467,25 @@ test "template: request text marked with private-use characters keeps the input'
 test "slicing strings with invalid or truncated UTF-8 never panics and stays consistent with cpCount/cpSlice" {
     const a = testing.allocator;
     const cases = [_]struct { input: []const u8, expr: []const u8, want: []const u8 }{
+        .{ .input = "", .expr = "{{ s[:] }}", .want = "" },
+        .{ .input = "", .expr = "{{ s[::-1] }}", .want = "" },
+        .{ .input = "\x80\x80", .expr = "{{ s[:] }}", .want = "" },
+        .{ .input = "\x80\x80", .expr = "{{ s[::-1] }}", .want = "" },
         .{ .input = "\xE4a", .expr = "{{ s[:] }}", .want = "\xE4a" },
         .{ .input = "\xE4a", .expr = "{{ s[0:2] }}", .want = "\xE4a" },
         .{ .input = "\xE4a", .expr = "{{ s[::-1] }}", .want = "a\xE4" },
         .{ .input = "\xE4a", .expr = "{{ s[1:] }}", .want = "a" },
+        .{ .input = "\xE4a", .expr = "{{ s[3:1] }}", .want = "" },
+        .{ .input = "\xE4\xB8a", .expr = "{{ s[-1:] }}", .want = "a" },
+        .{ .input = "\xE4\xB8a", .expr = "{{ s[:-1] }}", .want = "\xE4\xB8" },
+        .{ .input = "x\xF0\x9Fy", .expr = "{{ s[::2] }}", .want = "xy" },
+        .{ .input = "x\xF0\x9Fy", .expr = "{{ s[::-1] }}", .want = "y\xF0\x9Fx" },
+        .{ .input = "a\xF0\x9F\x8E", .expr = "{{ s[-1:] }}", .want = "\xF0\x9F\x8E" },
+        .{ .input = "a\xF0\x9F\x8E", .expr = "{{ s[::-1] }}", .want = "\xF0\x9F\x8Ea" },
         .{ .input = "\xC3\xC3", .expr = "{{ s[:] }}", .want = "\xC3\xC3" },
         .{ .input = "\x80\x80abc", .expr = "{{ s[0:2] }}", .want = "ab" },
         .{ .input = "\x80\x80abc", .expr = "{{ s[::-1] }}", .want = "cba" },
+        .{ .input = "\x80\x80abc", .expr = "{{ s[-1:-4:-2] }}", .want = "ca" },
         .{ .input = "a\xC3\xA9\xF0\x9F\x8E\x89b", .expr = "{{ s[1:3] }}", .want = "\xC3\xA9\xF0\x9F\x8E\x89" },
         .{ .input = "a\xC3\xA9\xF0\x9F\x8E\x89b", .expr = "{{ s[::-1] }}", .want = "b\xF0\x9F\x8E\x89\xC3\xA9a" },
     };

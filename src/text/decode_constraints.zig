@@ -411,6 +411,24 @@ test "CallForce: transitioning from answer to name with an empty forced prefix e
         const d = cf.decide(&.{});
         try t.expectEqual(CallForce.Decision{ .force = 100 }, d);
     }
+    // Transitioning .thinking -> .answer -> .name in one decide call with empty forced prefix and full drain to .done.
+    {
+        const single = [_][]const u32{&name_a};
+        var cf = CallForce{
+            .forced = &.{},
+            .call_at = 0,
+            .closer_id = CLOSE,
+            .phase = .thinking,
+            .last = 5,
+            .names = &single,
+            .choice_buf = &choice_buf,
+        };
+        try t.expectEqual(CallForce.Decision.sample, cf.decide(&.{ 1, 2 }));
+        try t.expectEqual(CallForce.Decision{ .force = 100 }, cf.decide(&.{ 1, 2, CLOSE }));
+        try t.expectEqual(CallForce.Decision{ .force = 101 }, cf.decide(&.{ 1, 2, CLOSE, 100 }));
+        try t.expectEqual(CallForce.Decision.sample, cf.decide(&.{ 1, 2, CLOSE, 100, 101 }));
+        try t.expect(!cf.pending());
+    }
 }
 
 test "ThinkBound: counts only tokens inside the think block and fires at the budget" {

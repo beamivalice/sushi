@@ -3906,4 +3906,40 @@ test "settings api: writeLimits reports accurate why for max_concurrent and pref
     const ref_str = model_settings.refuseEdits(fit, null, &.{.{ .key = "prefill_chunk_min", .value = .{ .string = "8192" } }}, &buf).?;
     try testing.expectEqualStrings("prefill_chunk_min", ref_str.key);
     try testing.expect(std.mem.indexOf(u8, ref_str.why, "4096 rows") != null);
+
+    // Ceiling == 16384 keeps all chunk choices (not narrowed), while ceiling < 512 narrows to empty choices, and exclusive_decode fixes max_concurrent at 1.
+    const edge_rows = [_]ModelRow{
+        .{ .id = "m_full", .path = "/m/b", .state = "ready", .bytes = 10, .fit = .{
+            .arch = "qwen4_exp",
+            .streams_experts = false,
+            .has_vision = false,
+            .prefill_chunk_ceiling = 16384,
+            .exclusive_decode = true,
+            .max_concurrent_cap = 1,
+        } },
+        .{ .id = "m_tiny", .path = "/m/c", .state = "ready", .bytes = 10, .fit = .{
+            .arch = "qwen4_exp",
+            .streams_experts = false,
+            .has_vision = false,
+            .prefill_chunk_ceiling = 256,
+        } },
+    };
+    const edge_body = try render(a, "/h/s.json", &file, &edge_rows, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
+    defer a.free(edge_body);
+    var edge_parsed = try std.json.parseFromSlice(std.json.Value, a, edge_body, .{});
+    defer edge_parsed.deinit();
+    const m_full_lims = edge_parsed.value.object.get("models").?.array.items[0].object.get("limits").?.object;
+    const full_pcm = m_full_lims.get("prefill_chunk_min").?.object;
+    try testing.expectEqual(@as(i64, 16384), full_pcm.get("max").?.integer);
+    try testing.expect(full_pcm.get("choices") == null);
+    try testing.expectEqualStrings("This model's prefill width reaches at most 16384 rows.", full_pcm.get("why").?.string);
+    const excl_mc = m_full_lims.get("max_concurrent").?.object;
+    try testing.expectEqual(@as(i64, 1), excl_mc.get("max").?.integer);
+    try testing.expectEqualStrings("This model serves one request at a time.", excl_mc.get("why").?.string);
+
+    const m_tiny_lims = edge_parsed.value.object.get("models").?.array.items[1].object.get("limits").?.object;
+    const tiny_pcm = m_tiny_lims.get("prefill_chunk_min").?.object;
+    try testing.expectEqual(@as(i64, 256), tiny_pcm.get("max").?.integer);
+    try testing.expectEqual(@as(usize, 0), tiny_pcm.get("choices").?.array.items.len);
+    try testing.expectEqualStrings("This model's prefill width reaches at most 256 rows.", tiny_pcm.get("why").?.string);
 }
