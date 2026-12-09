@@ -276,8 +276,8 @@ pub const Profile = struct {
 pub var profile: Profile = .{};
 
 const model_dir = "/Volumes/Modelos/Inkling-2-Small";
-const pack_dir = "/Volumes/Modelos/Inkling-2-Small-Sushi-STQ-2.0bpw-expertos";
-const pack_dir_v2 = "/Volumes/Modelos/Inkling-2-Small-Sushi-STQ-2.0bpw-expertos-v2";
+const pack_dir = "/Users/chainmakers/models/Inkling-2-Small-Sushi-STQ-2.0bpw-expertos-v2";
+const pack_dir_v2 = "/Users/chainmakers/models/Inkling-2-Small-Sushi-STQ-2.0bpw-expertos-v2";
 const eos_token = "<|content_model_end_sampling|>";
 
 fn zpath(a: std.mem.Allocator, p: []const u8) ![:0]const u8 {

@@ -635,7 +635,7 @@ fn u16Slice(a: Arr) []const u16 {
     return @as([*]const u16, @ptrCast(@alignCast(safetensors.bytesOf(a).?.ptr)))[0..mlx.mlx_array_size(a)];
 }
 
-const test_pack_dir = "/Volumes/Modelos/Inkling-2-Small-Sushi-STQ-2.0bpw-expertos";
+const test_pack_dir = "/Users/chainmakers/models/Inkling-2-Small-Sushi-STQ-2.0bpw-expertos-v2";
 
 fn checkPackExists() !void {
     const fd = std.c.open(test_pack_dir ++ "/layer-0.experts.stq.safetensors", .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
@@ -947,7 +947,7 @@ fn decodeWeightPairMajor(
 
 /// The pack built from the interleaved split (gate = even rows of `w13`, up = odd rows), Inkling's own layout.
 /// The first pack (`test_pack_dir`) split `w13` in halves and pairs the wrong rows: its gate/up are not Inkling's.
-const fixed_pack_dir = "/Volumes/Modelos/Inkling-2-Small-Sushi-STQ-2.0bpw-expertos-v2";
+const fixed_pack_dir = "/Users/chainmakers/models/Inkling-2-Small-Sushi-STQ-2.0bpw-expertos-v2";
 
 test "inkling2_experts: layer 0 expert 0 gate/up NMSE vs BF16, rows interleaved" {
     {
