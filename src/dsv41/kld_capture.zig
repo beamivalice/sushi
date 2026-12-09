@@ -325,6 +325,7 @@ const WindowRecord = struct {
     token_offset: u64,
     chosen: u32,
     nll_bits: u64,
+    entropy_bits: ?u64 = null,
     logits_dtype: []const u8,
     ids_sha256: []const u8,
     logits_sha256: []const u8,
@@ -375,7 +376,7 @@ fn writeAll(fd: std.c.fd_t, bytes: []const u8) !void {
     while (done < bytes.len) {
         const got = std.c.write(fd, bytes[done..].ptr, bytes.len - done);
         if (got < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.Dsv41CaptureWriteFailed;
         }
         if (got == 0) return error.Dsv41CaptureWriteFailed;
@@ -755,7 +756,7 @@ const Capture = struct {
             const xf = try sc.astype(try sc.reshape(x, &.{ sc_mod.ci(rows), sc_mod.ci(width) }), .float32);
             g = try sc.matmul(try sc.t2(xf), xf);
         }
-        const k = @intFromEnum(kind);
+        const k = @backingInt(kind);
         const total = if (self.acc[k].ctx != null) sc.out(try sc.add(self.acc[k], g)) else sc.out(g);
         try mlx.check(mlx.mlx_array_eval(total));
         if (self.acc[k].ctx != null) _ = mlx.mlx_array_free(self.acc[k]);
@@ -816,7 +817,7 @@ const Capture = struct {
             entries.deinit(self.a);
         }
         for (std.enums.values(dsv.TapKind)) |kind| {
-            const k = @intFromEnum(kind);
+            const k = @backingInt(kind);
             const x = self.acc[k];
             if (x.ctx != null) {
                 try mlx.check(mlx.mlx_array_eval(x));
@@ -1093,15 +1094,38 @@ const Run = struct {
         return .{ .fill_bytes = engine.fill_bytes_total - fill_bytes, .fill_ns = engine.fill_ns_total - fill_ns, .wall_ns = clock.lap(), .pin_ns = self.pin_ns - pin_ns, .extra_ns = self.capture.extra_ns - extra_ns };
     }
 
+    /// Restores a committed window's exact Shannon entropy: directly from `entropy_bits` when
+    /// recorded, or from its verified `logits.f32` when resuming a pre-`entropy_bits` staging log.
+    fn restoredEntropy(a: std.mem.Allocator, io: std.Io, staging: []const u8, r: WindowRecord, row: []f32) !f64 {
+        if (r.entropy_bits) |bits| {
+            const ent: f64 = @bitCast(bits);
+            if (!std.math.isFinite(ent) or ent < 0) return error.GlmLayerMajorLogCorrupt;
+            return ent;
+        }
+        const path = try std.fmt.allocPrint(a, "{s}/{s}/logits.f32", .{ staging, r.dir });
+        defer a.free(path);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch |err|
+            return if (err == error.OutOfMemory) err else error.GlmLayerMajorWindowChanged;
+        defer a.free(bytes);
+        if (bytes.len != std.mem.sliceAsBytes(row).len or r.chosen >= row.len) return error.GlmLayerMajorWindowChanged;
+        @memcpy(std.mem.sliceAsBytes(row), bytes);
+        const ent = fixture_mod.rowNllAndEntropy(row, r.chosen).entropy;
+        if (!std.math.isFinite(ent) or ent < 0) return error.GlmLayerMajorWindowChanged;
+        return ent;
+    }
+
     /// Every uncommitted window, a batch at a time.
     fn capturePrompts(self: *Run, batch: u32, records: *std.ArrayList(fixture_mod.PromptRecord)) !void {
         const a = self.a;
         for (self.records) |r| {
             const nll: f64 = @bitCast(r.nll_bits);
+            const ent = try restoredEntropy(a, self.io, self.staging, r, self.row);
             const id = try a.dupe(u8, r.id);
             errdefer a.free(id);
+            const dir = try a.dupe(u8, r.dir);
+            errdefer a.free(dir);
             try records.ensureUnusedCapacity(a, 1);
-            records.appendAssumeCapacity(.{ .id = id, .dir = try a.dupe(u8, r.dir), .prompt_tokens = r.tokens, .generated_tokens = 1, .strict_nll_mean = nll, .strict_perplexity = @exp(nll) });
+            records.appendAssumeCapacity(.{ .id = id, .dir = dir, .prompt_tokens = r.tokens, .generated_tokens = 1, .strict_nll_mean = nll, .strict_perplexity = @exp(nll), .entropy_mean = ent });
         }
         try self.capture.truncate(self.committed_tokens);
         var next = self.records.len;
@@ -1148,6 +1172,7 @@ const Run = struct {
                     .token_offset = offset,
                     .chosen = res.chosen,
                     .nll_bits = @bitCast(record.strict_nll_mean),
+                    .entropy_bits = @bitCast(record.entropy_mean),
                     .logits_dtype = "float32",
                     .ids_sha256 = &ids_sha,
                     .logits_sha256 = &res.logits_sha256,
@@ -1519,7 +1544,7 @@ const Recorder = struct {
         defer sc.deinit();
         const shape = mlx.getShape(x);
         const host = try sc_mod.hostF32(try sc.contiguous(try sc.astype(x, .float32)));
-        const k = @intFromEnum(kind);
+        const k = @backingInt(kind);
         const groups: usize = if (kind == .wo_a_in) @intCast(shape[1]) else 1;
         const width: usize = @intCast(shape[shape.len - 1]);
         const rows: usize = host.len / (groups * width);
@@ -1696,7 +1721,7 @@ fn expectSumsMatch(a: std.mem.Allocator, io: std.Io, calib: []const u8, rec: *co
         defer file.deinit(a);
         for (std.enums.values(dsv.TapKind)) |kind| {
             if ((kind == .head_in) != (layer == rec.layers)) continue;
-            const k = @intFromEnum(kind);
+            const k = @backingInt(kind);
             var name_buf: [64]u8 = undefined;
             const name = if (layer == rec.layers) "head_in" else try std.fmt.bufPrint(&name_buf, "layers.{d}.{s}", .{ layer, @tagName(kind) });
             const want = rec.sums[layer][k] orelse {
@@ -1763,6 +1788,22 @@ fn expectSameCapture(a: std.mem.Allocator, io: std.Io, root: []const u8, left: [
         const y = try readFile(a, io, root, "{s}/prompts/{d:0>2}_w{d}/logits.f32", .{ right, w, w });
         defer a.free(y);
         try testing.expectEqualSlices(u8, x, y);
+    }
+    const left_dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, left });
+    defer a.free(left_dir);
+    const right_dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, right });
+    defer a.free(right_dir);
+    var left_base = try fixture_mod.readBaseline(a, io, left_dir);
+    defer left_base.deinit();
+    var right_base = try fixture_mod.readBaseline(a, io, right_dir);
+    defer right_base.deinit();
+    try testing.expectEqual(left_base.prompts.len, right_base.prompts.len);
+    for (left_base.prompts, right_base.prompts) |lp, rp| {
+        try testing.expectEqualStrings(lp.id, rp.id);
+        try testing.expectEqual(lp.strict_nll_mean, rp.strict_nll_mean);
+        try testing.expectEqual(lp.strict_perplexity, rp.strict_perplexity);
+        try testing.expect(lp.entropy_mean > 0);
+        try testing.expectEqual(lp.entropy_mean, rp.entropy_mean);
     }
 }
 
@@ -2670,4 +2711,83 @@ test "kld_capture: foldAddF32Le SIMD matches scalar bit-for-bit across lengths, 
             }
         }
     }
+}
+
+test "kld_capture: resume restores exact entropy_mean from entropy_bits and legacy logits.f32" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const logits = [_]f32{ -0.5, 1.75, 0.25, 2.5, -1.0, 0.75, 1.25, -0.25 };
+    const chosen: u32 = 3;
+    var writer = try fixture_mod.PromptWriter.begin(a, io, root, 0, "w0");
+    defer writer.deinit();
+    try writer.appendRow(&logits, chosen);
+    const written = try writer.finish("t", "t", &.{ 1, 2 }, &.{chosen});
+    defer written.deinit(a);
+    try testing.expect(written.entropy_mean > 0);
+
+    var scratch: [logits.len]f32 = undefined;
+    const with_bits = WindowRecord{
+        .window = 0,
+        .id = written.id,
+        .dir = written.dir,
+        .tokens = 2,
+        .token_offset = 0,
+        .chosen = chosen,
+        .nll_bits = @bitCast(written.strict_nll_mean),
+        .entropy_bits = @bitCast(written.entropy_mean),
+        .logits_dtype = "float32",
+        .ids_sha256 = "",
+        .logits_sha256 = "",
+    };
+    const json_with = try std.json.Stringify.valueAlloc(a, with_bits, .{});
+    defer a.free(json_with);
+    const parsed_with = try std.json.parseFromSlice(WindowRecord, a, json_with, .{});
+    defer parsed_with.deinit();
+    try testing.expectEqual(@as(u64, @bitCast(written.entropy_mean)), @as(u64, @bitCast(try Run.restoredEntropy(a, io, root, parsed_with.value, &scratch))));
+
+    // Legacy windows.jsonl line without `entropy_bits` still parses and recovers exact entropy from logits.f32.
+    const legacy_json = try std.fmt.allocPrint(a, "{{\"window\":0,\"id\":\"{s}\",\"dir\":\"{s}\",\"tokens\":2,\"token_offset\":0,\"chosen\":{d},\"nll_bits\":{d},\"logits_dtype\":\"float32\",\"ids_sha256\":\"\",\"logits_sha256\":\"\"}}", .{
+        written.id,
+        written.dir,
+        chosen,
+        @as(u64, @bitCast(written.strict_nll_mean)),
+    });
+    defer a.free(legacy_json);
+    const parsed_legacy = try std.json.parseFromSlice(WindowRecord, a, legacy_json, .{});
+    defer parsed_legacy.deinit();
+    try testing.expect(parsed_legacy.value.entropy_bits == null);
+    try testing.expectEqual(@as(u64, @bitCast(written.entropy_mean)), @as(u64, @bitCast(try Run.restoredEntropy(a, io, root, parsed_legacy.value, &scratch))));
+
+    // High-bit u64 round-trips losslessly through std.json; negative and non-finite entropy_bits are rejected.
+    var bad_bits = with_bits;
+    bad_bits.entropy_bits = @bitCast(@as(f64, -1.0));
+    const json_neg = try std.json.Stringify.valueAlloc(a, bad_bits, .{});
+    defer a.free(json_neg);
+    const parsed_neg = try std.json.parseFromSlice(WindowRecord, a, json_neg, .{});
+    defer parsed_neg.deinit();
+    try testing.expectEqual(@as(?u64, @bitCast(@as(f64, -1.0))), parsed_neg.value.entropy_bits);
+    try testing.expectError(error.GlmLayerMajorLogCorrupt, Run.restoredEntropy(a, io, root, parsed_neg.value, &scratch));
+    bad_bits.entropy_bits = @bitCast(std.math.nan(f64));
+    try testing.expectError(error.GlmLayerMajorLogCorrupt, Run.restoredEntropy(a, io, root, bad_bits, &scratch));
+
+    // Legacy fallback rejects empty row, out-of-range chosen, and corrupt/truncated/missing logits.f32.
+    var bad_legacy = parsed_legacy.value;
+    try testing.expectError(error.GlmLayerMajorWindowChanged, Run.restoredEntropy(a, io, root, bad_legacy, &.{}));
+    bad_legacy.chosen = logits.len;
+    try testing.expectError(error.GlmLayerMajorWindowChanged, Run.restoredEntropy(a, io, root, bad_legacy, &scratch));
+    const logits_path = try std.fmt.allocPrint(a, "{s}/{s}/logits.f32", .{ root, written.dir });
+    defer a.free(logits_path);
+    var nan_logits = logits;
+    nan_logits[0] = std.math.nan(f32);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = logits_path, .data = std.mem.sliceAsBytes(&nan_logits) });
+    try testing.expectError(error.GlmLayerMajorWindowChanged, Run.restoredEntropy(a, io, root, parsed_legacy.value, &scratch));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = logits_path, .data = std.mem.sliceAsBytes(logits[0 .. logits.len - 1]) });
+    try testing.expectError(error.GlmLayerMajorWindowChanged, Run.restoredEntropy(a, io, root, parsed_legacy.value, &scratch));
+    try std.Io.Dir.cwd().deleteFile(io, logits_path);
+    try testing.expectError(error.GlmLayerMajorWindowChanged, Run.restoredEntropy(a, io, root, parsed_legacy.value, &scratch));
 }
