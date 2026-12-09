@@ -56,15 +56,18 @@ pub const Responder = struct {
     }
 
     /// Zero-allocation fallback error line for stdio mode when heap formatting fails under OOM,
-    /// so a JSON-RPC client waiting on `id_json` never hangs indefinitely.
+    /// so a JSON-RPC client waiting on `id_json` (of any length) never hangs indefinitely.
     pub fn sendFallbackInternalError(self: Responder) void {
-        var stack: [512]u8 = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&stack);
-        const msg = http.formatJsonRpcError(fba.allocator(), self.id_json, -32603, "Internal server error") catch blk: {
-            fba.reset();
-            break :blk http.formatJsonRpcError(fba.allocator(), "null", -32603, "Internal server error") catch return;
-        };
-        self.emit(msg);
+        if (self.out_buf) |buf| {
+            const msg = http.formatJsonRpcError(self.ctx.allocator, self.id_json, -32603, "Internal server error") catch return;
+            defer self.ctx.allocator.free(msg);
+            buf.clearRetainingCapacity();
+            buf.appendSlice(self.ctx.allocator, msg) catch return;
+            if (self.replied) |r| r.* = true;
+        } else {
+            self.ctx.writeJsonRpcErrorLine(self.id_json, -32603, "Internal server error");
+            if (self.replied) |r| r.* = true;
+        }
     }
 
     pub fn sendResult(self: Responder, result_json: []const u8) void {
@@ -224,6 +227,17 @@ pub const ServerCtx = struct {
         var buf: [8192]u8 = undefined;
         var w = sf.writerStreaming(self.io, &buf);
         w.interface.writeAll(line) catch {};
+        w.interface.writeByte('\n') catch {};
+        w.interface.flush() catch {};
+    }
+
+    pub fn writeJsonRpcErrorLine(self: *ServerCtx, id_json: []const u8, code: i32, message: []const u8) void {
+        const sf = self.stdout_file orelse return;
+        self.stdout_mu.lockUncancelable(self.io);
+        defer self.stdout_mu.unlock(self.io);
+        var buf: [8192]u8 = undefined;
+        var w = sf.writerStreaming(self.io, &buf);
+        http.writeJsonRpcError(&w.interface, id_json, code, message) catch {};
         w.interface.writeByte('\n') catch {};
         w.interface.flush() catch {};
     }
@@ -2189,8 +2203,10 @@ pub fn runWithFiles(
 
             // Register `job.cancel_slot` BEFORE spawning the thread so immediate cancellation/EOF never misses it.
             ctx.registerCall(job.id_json, &job.cancel_slot) catch {
-                const resp: Responder = .{ .ctx = &ctx, .id_json = job.id_json };
+                var replied = false;
+                const resp: Responder = .{ .ctx = &ctx, .id_json = job.id_json, .replied = &replied };
                 resp.sendError(-32603, "Failed to register tool call");
+                if (!replied) resp.sendFallbackInternalError();
                 allocator.free(job.id_json);
                 id_owned = null;
                 allocator.free(job.raw_line);
@@ -2202,8 +2218,10 @@ pub fn runWithFiles(
 
             const t = std.Thread.spawn(.{}, WorkerJob.run, .{job}) catch {
                 ctx.unregisterCall(&job.cancel_slot);
-                const resp: Responder = .{ .ctx = &ctx, .id_json = job.id_json };
+                var replied = false;
+                const resp: Responder = .{ .ctx = &ctx, .id_json = job.id_json, .replied = &replied };
                 resp.sendError(-32603, "Failed to spawn tool worker thread");
+                if (!replied) resp.sendFallbackInternalError();
                 allocator.free(job.id_json);
                 id_owned = null;
                 allocator.free(job.raw_line);
@@ -3963,8 +3981,18 @@ test "mcp_stdio: dispatchJsonRpcLineSync never drops a JSON-RPC request id into 
     }
     try std.testing.expect(saw_ok and fail_idx >= 2);
 
+    // Notifications must still return null (never an error response).
+    {
+        var ctx = try ServerCtx.init(a, io, "http://127.0.0.1:1", "/tmp", null, &builtin_tools, false, null);
+        defer ctx.deinit();
+        var cs: mcp_http.CancelSlot = .{};
+        try std.testing.expectEqual(@as(?[]u8, null), try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", &cs));
+        try std.testing.expectEqual(@as(?[]u8, null), try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"method\":\"custom/notify\"}", &cs));
+    }
+
     // Stdio mode fallback: when a Responder never emits (e.g. OOM inside a tool handler),
-    // sendFallbackInternalError writes a valid JSON-RPC -32603 line with zero heap allocations.
+    // sendFallbackInternalError writes a valid JSON-RPC -32603 line with zero heap allocations,
+    // preserving both short and long (>512 byte) JSON-RPC ids intact.
     {
         var pfd: [2]posix.fd_t = undefined;
         try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&pfd));
@@ -3976,6 +4004,12 @@ test "mcp_stdio: dispatchJsonRpcLineSync never drops a JSON-RPC request id into 
         var ctx = try ServerCtx.init(a, io, "http://127.0.0.1:1", "/tmp", null, &builtin_tools, false, wfile);
         defer ctx.deinit();
 
+        var long_id_buf: [650]u8 = undefined;
+        long_id_buf[0] = '"';
+        @memset(long_id_buf[1 .. long_id_buf.len - 1], 'x');
+        long_id_buf[long_id_buf.len - 1] = '"';
+        const long_id = long_id_buf[0..];
+
         var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
         ctx.allocator = fa.allocator();
         defer ctx.allocator = a;
@@ -3986,11 +4020,24 @@ test "mcp_stdio: dispatchJsonRpcLineSync never drops a JSON-RPC request id into 
         try std.testing.expect(!replied);
         resp.sendFallbackInternalError();
         try std.testing.expect(replied);
+
+        var long_replied = false;
+        const long_resp: Responder = .{ .ctx = &ctx, .id_json = long_id, .replied = &long_replied };
+        long_resp.sendFallbackInternalError();
+        try std.testing.expect(long_replied);
         _ = std.c.close(wfd);
 
         const line = (try readLineFromFd(a, rfd)) orelse return error.TestUnexpectedResult;
         defer a.free(line);
         try expectContains(line, "\"id\":99", "fallback_id");
         try expectContains(line, "\"code\":-32603", "fallback_code");
+
+        const long_line = (try readLineFromFd(a, rfd)) orelse return error.TestUnexpectedResult;
+        defer a.free(long_line);
+        try expectContains(long_line, long_id, "fallback_long_id");
+        try expectContains(long_line, "\"code\":-32603", "fallback_long_code");
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, long_line, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(long_id[1 .. long_id.len - 1], parsed.value.object.get("id").?.string);
     }
 }

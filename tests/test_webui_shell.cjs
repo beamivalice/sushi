@@ -576,7 +576,7 @@ async function main() {
       await page.waitForTimeout(100);
       assert.equal(await page.getAttribute('#boardDelivery', 'aria-expanded'), 'false', 'switching tabs closes delivery menu');
 
-      // 503 on POST /api/board/post transitions offline and keeps #boardSend disabled (finally must not re-enable).
+      // 503 on POST /api/board/post transitions offline, keeps #boardSend disabled, and does not steal focus.
       await page.click('#navBoard');
       await page.waitForSelector('#boardSend:not([disabled])');
       postStatus = 503;
@@ -584,6 +584,17 @@ async function main() {
       await page.click('#boardSend');
       await page.waitForSelector('#boardOffline:not([hidden])');
       assert.equal(await page.evaluate(() => document.getElementById('boardSend').disabled), true, '503 on board post keeps #boardSend disabled while offline');
+      assert.equal(await page.evaluate(() => document.activeElement?.id !== 'boardInput'), true, 'offline transition does not refocus #boardInput');
+
+      // Offline -> online recovery via #boardRetry re-enables #boardSend and clears the offline card.
+      postStatus = 200;
+      await page.click('#boardRetry');
+      await page.waitForSelector('#boardContent:not([hidden])');
+      assert.equal(await page.evaluate(() => document.getElementById('boardOffline').hidden), true, 'offline -> online recovery hides #boardOffline');
+      assert.equal(await page.evaluate(() => document.getElementById('boardSend').disabled), false, 'offline -> online recovery re-enables #boardSend');
+      assert.equal(await page.evaluate(() => document.getElementById('boardClear').disabled), false, 'offline -> online recovery re-enables #boardClear');
+      assert.equal(await page.evaluate(() => document.getElementById('boardSessionSend').disabled), false, 'offline -> online recovery re-enables #boardSessionSend');
+      assert.equal(await page.evaluate(() => document.getElementById('boardSessionStop').disabled), false, 'offline -> online recovery re-enables #boardSessionStop');
       await context.close();
     }
 

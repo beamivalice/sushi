@@ -555,13 +555,15 @@ test "Folder: preserves strict FIFO order across dependent same-layer jobs and r
     const steps: usize = 24;
     for (0..steps) |step| {
         const entries = try a.alloc(Entry, 1);
-        errdefer a.free(entries);
+        var submitted = false;
+        errdefer if (!submitted) a.free(entries);
         const name = try a.dupe(u8, "layers.0.in");
-        errdefer a.free(name);
+        errdefer if (!submitted) a.free(name);
         const shape = try a.dupe(usize, &.{ 1, 1 });
-        errdefer a.free(shape);
+        errdefer if (!submitted) a.free(shape);
         const data = try a.dupe(f32, &.{1.0});
         entries[0] = .{ .name = name, .shape = shape, .data = data, .rows = 1 };
+        submitted = true;
         try folder.submit(.{ .layer = 0, .from = step, .to = step + 1, .entries = entries });
     }
     try folder.drain();

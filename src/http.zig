@@ -366,6 +366,14 @@ pub fn formatJsonRpcError(allocator: std.mem.Allocator, id_json: []const u8, cod
     });
 }
 
+/// Streams a JSON-RPC 2.0 error response line directly to `w` with zero heap allocations,
+/// preserving arbitrarily long `id_json` values even under OOM.
+pub fn writeJsonRpcError(w: *std.Io.Writer, id_json: []const u8, code: i32, message: []const u8) !void {
+    try w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":{f}}}}}", .{
+        id_json, code, json_text.Str{ .s = message },
+    });
+}
+
 /// A code as written in a body: its number, or `null`.
 fn codeText(buf: *[16]u8, code: ?u32) []const u8 {
     const c = code orelse return "null";
