@@ -2322,7 +2322,7 @@ pub fn Ops(comptime DiskTier: type) type {
             if (dead.poisoned or dead.rings.len > 0) return;
             var best: ?struct { heir: usize, pos: u32, bytes: u64 } = null;
             for (self.entries.items, 0..) |*e, i| {
-                if (i == idx or e.poisoned or e.rings.len > 0 or e.has_tools != dead.has_tools or !std.meta.eql(e.quant, dead.quant)) continue;
+                if (i == idx or e.poisoned or e.rings.len > 0 or !std.meta.eql(e.quant, dead.quant)) continue;
                 const media_cap = commitShares(e, .{ .key = dead.vision_key, .start = dead.media_start });
                 const token_shared: u32 = @intCast(@min(commonPrefixLen(e.tokens, dead.tokens), e.kv_len, dead.kv_len));
                 const shared: u32 = if (self.grown != null) token_shared else @min(token_shared, media_cap);

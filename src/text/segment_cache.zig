@@ -22,14 +22,25 @@ pub const SegmentCache = struct {
     budget: usize,
     mu: std.Io.Mutex = .init,
     map: std.StringHashMapUnmanaged(*Node) = .empty,
-    /// Most recently used first.
-    head: ?*Node = null,
-    tail: ?*Node = null,
+    /// SLRU probationary tier (1-hit segments, MRU at `prob_head`, LRU at `prob_tail`).
+    prob_head: ?*Node = null,
+    prob_tail: ?*Node = null,
+    prob_used: usize = 0,
+    /// SLRU protected tier (segments hit >= 2 times, capped at 75% of `budget`, MRU at `prot_head`, LRU at `prot_tail`).
+    prot_head: ?*Node = null,
+    prot_tail: ?*Node = null,
+    prot_used: usize = 0,
     used: usize = 0,
     /// Entries removed since the map was last built: each left a tombstone that a miss probes past.
     dead: usize = 0,
 
-    const Node = struct { key: []u8, ids: []u32, prev: ?*Node = null, next: ?*Node = null };
+    const Node = struct {
+        key: []u8,
+        ids: []u32,
+        prev: ?*Node = null,
+        next: ?*Node = null,
+        protected: bool = false,
+    };
 
     pub fn init(gpa: std.mem.Allocator, budget: usize) SegmentCache {
         return .{ .gpa = gpa, .budget = budget };
@@ -50,10 +61,20 @@ pub const SegmentCache = struct {
         return key_len + ids_len * @sizeOf(u32) + entry_overhead;
     }
 
+    /// Maximum single-entry byte budget: up to a quarter of the cache (16 MiB at default 64 MiB),
+    /// allowing large system prompts / repo dumps to cache while still preventing one segment from emptying the cache.
+    pub fn maxEntryBytes(self: *const SegmentCache) usize {
+        return self.budget / 4;
+    }
+
+    fn protectedCap(self: *const SegmentCache) usize {
+        return (self.budget * 3) / 4;
+    }
+
     /// Appends the ids of `segment` to `out` and says so, or leaves `out` as it was on a miss.
     pub fn appendIds(self: *SegmentCache, out_gpa: std.mem.Allocator, out: *std.ArrayList(u32), segment: []const u8) !bool {
         // Never kept, so never looked up or counted.
-        if (cost(segment.len, 0) > self.budget / 16) return false;
+        if (cost(segment.len, 0) > self.maxEntryBytes()) return false;
         const io = self.lock();
         defer self.mu.unlock(io);
         const node = self.map.get(segment) orelse {
@@ -61,8 +82,7 @@ pub const SegmentCache = struct {
             return false;
         };
         try out.appendSlice(out_gpa, node.ids);
-        self.unlink(node);
-        self.pushFront(node);
+        self.touchHitLocked(node);
         cache_stats.process.recordTokenLookup(true);
         return true;
     }
@@ -70,12 +90,14 @@ pub const SegmentCache = struct {
     /// Keeps `segment`'s `ids`; a segment already held, or one too large for the budget, is left out.
     pub fn put(self: *SegmentCache, segment: []const u8, ids: []const u32) !void {
         const need = cost(segment.len, ids.len);
-        // One entry may take a sixteenth of the budget: no single segment a client sends empties the cache.
-        if (need > self.budget / 16) return;
+        if (need > self.maxEntryBytes()) return;
         const io = self.lock();
         defer self.mu.unlock(io);
         if (self.map.contains(segment)) return;
-        while (self.used + need > self.budget) self.drop(self.tail.?, true);
+        while (self.used + need > self.budget) {
+            const victim = self.prob_tail orelse self.prot_tail orelse break;
+            self.drop(victim, true);
+        }
         if (self.dead > self.map.count() / 4 + 32 or self.map.capacity() > 4 * self.map.count() + 64) self.rebuild();
         const node = try self.gpa.create(Node);
         errdefer self.gpa.destroy(node);
@@ -84,8 +106,9 @@ pub const SegmentCache = struct {
         const owned = try self.gpa.dupe(u32, ids);
         errdefer self.gpa.free(owned);
         try self.map.put(self.gpa, key, node);
-        node.* = .{ .key = key, .ids = owned };
-        self.pushFront(node);
+        node.* = .{ .key = key, .ids = owned, .protected = false };
+        self.pushFrontProb(node);
+        self.prob_used += need;
         self.grow(need);
     }
 
@@ -94,7 +117,9 @@ pub const SegmentCache = struct {
         var fresh: std.StringHashMapUnmanaged(*Node) = .empty;
         // Short of memory, the old map serves on; the next put tries again.
         fresh.ensureTotalCapacity(self.gpa, self.map.count() + 1) catch return;
-        var it = self.head;
+        var it = self.prot_head;
+        while (it) |node| : (it = node.next) fresh.putAssumeCapacityNoClobber(node.key, node);
+        it = self.prob_head;
         while (it) |node| : (it = node.next) fresh.putAssumeCapacityNoClobber(node.key, node);
         self.map.deinit(self.gpa);
         self.map = fresh;
@@ -109,7 +134,8 @@ pub const SegmentCache = struct {
     }
 
     fn dropAll(self: *SegmentCache) void {
-        while (self.tail) |node| self.drop(node, false);
+        while (self.prob_tail) |node| self.drop(node, false);
+        while (self.prot_tail) |node| self.drop(node, false);
     }
 
     /// Bytes held now.
@@ -124,11 +150,47 @@ pub const SegmentCache = struct {
         cache_stats.process.addTokenBytes(@intCast(n));
     }
 
+    fn touchHitLocked(self: *SegmentCache, node: *Node) void {
+        const n = cost(node.key.len, node.ids.len);
+        if (node.protected) {
+            self.unlinkProt(node);
+            self.pushFrontProt(node);
+            return;
+        }
+        const prot_cap = self.protectedCap();
+        if (n <= prot_cap) {
+            self.unlinkProb(node);
+            self.prob_used -= n;
+            node.protected = true;
+            self.pushFrontProt(node);
+            self.prot_used += n;
+            while (self.prot_used > prot_cap) {
+                const demoted = self.prot_tail orelse break;
+                if (demoted == node) break;
+                const dn = cost(demoted.key.len, demoted.ids.len);
+                self.unlinkProt(demoted);
+                self.prot_used -= dn;
+                demoted.protected = false;
+                self.pushFrontProb(demoted);
+                self.prob_used += dn;
+            }
+        } else {
+            self.unlinkProb(node);
+            self.pushFrontProb(node);
+        }
+    }
+
     fn drop(self: *SegmentCache, node: *Node, evicted: bool) void {
         const n = cost(node.key.len, node.ids.len);
         _ = self.map.remove(node.key);
         self.dead += 1;
-        self.unlink(node);
+        if (node.protected) {
+            self.unlinkProt(node);
+            self.prot_used -= n;
+        } else {
+            self.unlinkProb(node);
+            self.prob_used -= n;
+        }
         self.used -= n;
         cache_stats.process.addTokenBytes(-@as(i64, @intCast(n)));
         if (evicted) cache_stats.process.recordTokenEviction();
@@ -137,17 +199,30 @@ pub const SegmentCache = struct {
         self.gpa.destroy(node);
     }
 
-    fn unlink(self: *SegmentCache, node: *Node) void {
-        if (node.prev) |p| p.next = node.next else self.head = node.next;
-        if (node.next) |n| n.prev = node.prev else self.tail = node.prev;
+    fn unlinkProb(self: *SegmentCache, node: *Node) void {
+        if (node.prev) |p| p.next = node.next else self.prob_head = node.next;
+        if (node.next) |nx| nx.prev = node.prev else self.prob_tail = node.prev;
         node.prev = null;
         node.next = null;
     }
 
-    fn pushFront(self: *SegmentCache, node: *Node) void {
-        node.next = self.head;
-        if (self.head) |h| h.prev = node else self.tail = node;
-        self.head = node;
+    fn pushFrontProb(self: *SegmentCache, node: *Node) void {
+        node.next = self.prob_head;
+        if (self.prob_head) |h| h.prev = node else self.prob_tail = node;
+        self.prob_head = node;
+    }
+
+    fn unlinkProt(self: *SegmentCache, node: *Node) void {
+        if (node.prev) |p| p.next = node.next else self.prot_head = node.next;
+        if (node.next) |nx| nx.prev = node.prev else self.prot_tail = node.prev;
+        node.prev = null;
+        node.next = null;
+    }
+
+    fn pushFrontProt(self: *SegmentCache, node: *Node) void {
+        node.next = self.prot_head;
+        if (self.prot_head) |h| h.prev = node else self.prot_tail = node;
+        self.prot_head = node;
     }
 };
 
@@ -171,9 +246,9 @@ test "segment cache: what it holds never passes its budget, whatever the client 
         try c.put(&key, &(@as([10]u32, @splat(@intCast(i)))));
         try testing.expect(c.bytes() <= c.budget);
     }
-    // A segment past a sixteenth of the budget is not kept, and pushes nothing out.
+    // A segment past a quarter of the budget is not kept, and pushes nothing out.
     const held = c.bytes();
-    const huge = try testing.allocator.alloc(u8, one);
+    const huge = try testing.allocator.alloc(u8, one * 4 + 1);
     defer testing.allocator.free(huge);
     @memset(huge, 'z');
     try c.put(huge, &.{1});
@@ -319,22 +394,41 @@ const RandomFail = struct {
     }
 };
 
-/// The list runs both ways, every node is the map's, and the bytes add up within the budget.
+/// Both SLRU lists run both ways, every node is the map's, and the bytes add up within the budget.
 fn expectConsistent(c: *SegmentCache) !void {
     var n: usize = 0;
-    var bytes_sum: usize = 0;
-    var it = c.head;
-    var prev: ?*SegmentCache.Node = null;
-    while (it) |node| : (it = node.next) {
-        try testing.expect(node.prev == prev);
-        try testing.expect(c.map.get(node.key).? == node);
-        bytes_sum += SegmentCache.cost(node.key.len, node.ids.len);
-        n += 1;
-        prev = node;
+    var prob_sum: usize = 0;
+    var prot_sum: usize = 0;
+    {
+        var it = c.prob_head;
+        var prev: ?*SegmentCache.Node = null;
+        while (it) |node| : (it = node.next) {
+            try testing.expect(!node.protected);
+            try testing.expect(node.prev == prev);
+            try testing.expect(c.map.get(node.key).? == node);
+            prob_sum += SegmentCache.cost(node.key.len, node.ids.len);
+            n += 1;
+            prev = node;
+        }
+        try testing.expect(c.prob_tail == prev);
     }
-    try testing.expect(c.tail == prev);
+    {
+        var it = c.prot_head;
+        var prev: ?*SegmentCache.Node = null;
+        while (it) |node| : (it = node.next) {
+            try testing.expect(node.protected);
+            try testing.expect(node.prev == prev);
+            try testing.expect(c.map.get(node.key).? == node);
+            prot_sum += SegmentCache.cost(node.key.len, node.ids.len);
+            n += 1;
+            prev = node;
+        }
+        try testing.expect(c.prot_tail == prev);
+    }
+    try testing.expectEqual(prob_sum, c.prob_used);
+    try testing.expectEqual(prot_sum, c.prot_used);
     try testing.expectEqual(n, c.map.count());
-    try testing.expectEqual(bytes_sum, c.used);
+    try testing.expectEqual(prob_sum + prot_sum, c.used);
     try testing.expect(c.used <= c.budget);
 }
 
@@ -367,4 +461,54 @@ test "segment cache: under random allocation failure its list, map, bytes and ga
     fa.rate = 0;
     c.deinit();
     try testing.expectEqual(gauge0, cache_stats.process.snapshot().token_bytes);
+}
+
+test "C7: SegmentCache accepts up to budget/4 (large repo segments) and SLRU protects 2-hit segments from 1-shot bursts" {
+    // 1. A segment between budget/16 (4 MiB) and budget/4 (16 MiB) — scaled down cleanly — hits 100% instead of 0%.
+    {
+        const budget: usize = 64 * 1024; // 64 KiB scaled mirror of 64 MiB
+        var c = SegmentCache.init(testing.allocator, budget);
+        defer c.deinit();
+        // ~6 KiB total cost (exceeds old budget/16 = 4 KiB, fits new budget/4 = 16 KiB).
+        const big_seg = try testing.allocator.alloc(u8, 4500);
+        defer testing.allocator.free(big_seg);
+        @memset(big_seg, 'R');
+        const big_ids: [256]u32 = @splat(10);
+        try c.put(big_seg, &big_ids);
+        var hits: usize = 0;
+        for (0..20) |_| {
+            if (try idsOf(&c, big_seg)) |got| {
+                defer testing.allocator.free(got);
+                try testing.expectEqualSlices(u32, &big_ids, got);
+                hits += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 20), hits);
+    }
+
+    // 2. SLRU 2-hit frequency protection: hot shared system prompt survives a burst of 200 unique 1-shot tool outputs.
+    {
+        const one = SegmentCache.cost(64, 16);
+        var c = SegmentCache.init(testing.allocator, one * 16);
+        defer c.deinit();
+        const sys_seg: [64]u8 = @splat('S');
+        const sys_ids: [16]u32 = @splat(7);
+        try c.put(&sys_seg, &sys_ids);
+        // 2nd sighting promotes `sys_seg` into the SLRU protected tier.
+        const warm = (try idsOf(&c, &sys_seg)).?;
+        testing.allocator.free(warm);
+
+        var tool_seg: [64]u8 = undefined;
+        const tool_ids: [16]u32 = @splat(9);
+        for (0..200) |i| {
+            @memset(&tool_seg, 't');
+            _ = std.fmt.bufPrint(&tool_seg, "tool-output-{d}", .{i}) catch unreachable;
+            try c.put(&tool_seg, &tool_ids);
+        }
+        try expectConsistent(&c);
+        // `sys_seg` must still be cached with bit-exact token IDs!
+        const after = (try idsOf(&c, &sys_seg)).?;
+        defer testing.allocator.free(after);
+        try testing.expectEqualSlices(u32, &sys_ids, after);
+    }
 }

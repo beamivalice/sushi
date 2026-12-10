@@ -37,6 +37,10 @@ const commonPrefixLen = types.commonPrefixLen;
 pub const PointSink = struct {
     ctx: *anyopaque,
     dest: *const fn (ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) anyerror!?[]u8,
+    /// Optional alternate snapshot layer count accepted from the point file (e.g. DSV4.1 with vs without DSpark stages).
+    alt_n_layers: ?usize = null,
+    /// Optional metadata callback invoked once the point file's `layers` header is validated.
+    on_meta: ?*const fn (ctx: *anyopaque, file_layers: usize) anyerror!void = null,
 };
 
 /// A read's stream, and the handles a read makes without one (maps, vectors) on that stream's side until `end`. Every
@@ -73,6 +77,8 @@ pub const PointRead = struct {
     divs: []const u32,
     span: u32,
     n_layers: usize,
+    /// Validated layer count declared in the point file's header (equals `n_layers` or `sink.alt_n_layers`).
+    file_layers: usize = 0,
     /// The row segments the point leans on, from its file's `grown`; null until its metadata is read.
     grown: ?u32 = null,
     /// The segment being read (1-based), 0 for the point's own file.
@@ -82,7 +88,12 @@ pub const PointRead = struct {
         const r: *PointRead = @ptrCast(@alignCast(ctx));
         if (r.segment > 0) return;
         const layers = metaValue(pairs, "layers") orelse return error.DiskCacheCorruptSsm;
-        if ((std.fmt.parseInt(usize, layers, 10) catch return error.DiskCacheCorruptSsm) != r.n_layers) return error.DiskCacheSsmLayerMismatch;
+        const recorded = std.fmt.parseInt(usize, layers, 10) catch return error.DiskCacheCorruptSsm;
+        if (recorded != r.n_layers and (r.sink.alt_n_layers == null or recorded != r.sink.alt_n_layers.?)) {
+            return error.DiskCacheSsmLayerMismatch;
+        }
+        r.file_layers = recorded;
+        if (r.sink.on_meta) |cb| try cb(r.sink.ctx, recorded);
         const k = metaValue(pairs, "grown") orelse "0";
         r.grown = std.fmt.parseInt(u32, k, 10) catch return error.DiskCacheCorruptSsm;
     }
@@ -94,7 +105,8 @@ pub const PointRead = struct {
         const li = std.fmt.parseInt(usize, t.key[1..dot], 10) catch return error.DiskCacheCorruptSsm;
         const name = t.key[dot + 1 ..];
         const field: u1 = if (std.mem.eql(u8, name, "conv")) 0 else if (std.mem.eql(u8, name, "ssm")) 1 else return error.DiskCacheCorruptSsm;
-        if (li >= r.n_layers) return error.DiskCacheCorruptSsm;
+        const max_layers = if (r.file_layers > 0) r.file_layers else r.n_layers;
+        if (li >= max_layers) return error.DiskCacheCorruptSsm;
         // A growing array's rows past the segments sit in the point's own file (`encodePoint`); a fixed one is whole.
         const div: u32 = if (li < r.divs.len) r.divs[li] else 0;
         const grows = div > 0 and r.span % div == 0 and t.shape.len == 2 and t.shape[0] > 0;
@@ -152,12 +164,12 @@ pub fn bestMatchEntries(
     quant: kv_quant.KVQuantConfig,
     media: MediaLimits,
 ) ?Match {
+    _ = has_tools;
     var best_idx: ?usize = null;
     var best_usable: u32 = 0;
     for (entries, 0..) |*e, i| {
         if (e.poisoned) continue; // a failed write killed it: this is a MISS
         if (e.rings.len > 0) continue; // its chunks lack the ringed layers: `bestRingMatch`
-        if (e.has_tools != has_tools) continue;
         if (!std.meta.eql(e.quant, quant)) continue;
         const cap = media.at(e) orelse continue;
         const shared = commonPrefixLen(e.tokens, prompt_ids);
@@ -185,10 +197,10 @@ pub fn bestHybridMatchEntries(
     limit: u32,
     media: MediaLimits,
 ) ?HybridMatch {
+    _ = has_tools;
     var best: ?HybridMatch = null;
     for (entries, 0..) |*e, i| {
         if (e.poisoned) continue; // a failed write killed it: this is a MISS
-        if (e.has_tools != has_tools) continue;
         if (!std.meta.eql(e.quant, quant)) continue;
         const cap = media.at(e) orelse continue;
         const shared = commonPrefixLen(e.tokens, prompt_ids);
@@ -212,10 +224,10 @@ pub fn bestRingMatchEntries(
     window: u32,
     media: MediaLimits,
 ) ?RingMatch {
+    _ = has_tools;
     var best: ?RingMatch = null;
     for (entries, 0..) |*e, i| {
         if (e.poisoned or e.rings.len == 0) continue;
-        if (e.has_tools != has_tools) continue;
         if (!std.meta.eql(e.quant, quant)) continue;
         const cap = media.at(e) orelse continue;
         const usable: u32 = @intCast(@min(@min(commonPrefixLen(e.tokens, prompt_ids), e.kv_len), @min(@as(usize, limit), @as(usize, cap))));
@@ -243,10 +255,10 @@ pub fn ringPointsHeldEntries(
     held: []bool,
     media: MediaLimits,
 ) void {
+    _ = has_tools;
     @memset(held, false);
     for (entries) |*e| {
         if (e.poisoned or e.rings.len == 0) continue;
-        if (e.has_tools != has_tools) continue;
         if (!std.meta.eql(e.quant, quant)) continue;
         const cap = media.at(e) orelse continue;
         const common = @min(commonPrefixLen(e.tokens, tokens), @as(usize, cap));
@@ -520,13 +532,16 @@ const DecodedSsm = struct {
 };
 
 /// Decode a loaded SSM safetensors container into a transient `SSMCheckpoint` (before grown segment join & eval).
-fn decodeSsmLoaded(allocator: std.mem.Allocator, loaded: *safetensors.Loaded, pos: u32, n_layers: usize) !DecodedSsm {
+/// Accepts `alt_n_layers` when non-null (used for cross-`dspark` DSV4.1 restores where stage rings may be present/absent).
+fn decodeSsmLoaded(allocator: std.mem.Allocator, loaded: *safetensors.Loaded, pos: u32, n_layers: usize, alt_n_layers: ?usize) !DecodedSsm {
     const layers_s = loaded.getMeta("layers") orelse return error.DiskCacheCorruptSsm;
     const recorded = std.fmt.parseInt(usize, layers_s, 10) catch return error.DiskCacheCorruptSsm;
-    if (recorded != n_layers) return error.DiskCacheSsmLayerMismatch;
+    if (recorded != n_layers and (alt_n_layers == null or recorded != alt_n_layers.?)) {
+        return error.DiskCacheSsmLayerMismatch;
+    }
     const init_str = loaded.getMeta("init") orelse return error.DiskCacheCorruptSsm;
 
-    const layers = try allocator.alloc(trunk.SSMCacheEntrySnapshot, n_layers);
+    const layers = try allocator.alloc(trunk.SSMCacheEntrySnapshot, recorded);
     for (layers) |*l| l.* = .{
         .conv_state = mlx.mlx_array_new(),
         .ssm_state = mlx.mlx_array_new(),
@@ -569,7 +584,7 @@ fn decodeSsmLoaded(allocator: std.mem.Allocator, loaded: *safetensors.Loaded, po
     var it = std.mem.tokenizeScalar(u8, init_str, ',');
     while (it.next()) |tok| {
         const li = std.fmt.parseInt(usize, tok, 10) catch return error.DiskCacheCorruptSsm;
-        if (li >= n_layers) return error.DiskCacheCorruptSsm;
+        if (li >= recorded) return error.DiskCacheCorruptSsm;
         layers[li].initialized = true;
     }
 
@@ -1115,6 +1130,19 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             n_layers: usize,
             s: mlx.mlx_stream,
         ) !trunk.SSMCheckpoint {
+            return restoreCheckpointIntoWithAlt(self, cache, idx, cp_pos, n_layers, null, s);
+        }
+
+        /// Like `restoreCheckpointInto`, accepting an alternate layer count `alt_n_layers` (e.g. DSV4.1 cross-`dspark`).
+        pub fn restoreCheckpointIntoWithAlt(
+            self: *DiskTier,
+            cache: *KVCache,
+            idx: usize,
+            cp_pos: u32,
+            n_layers: usize,
+            alt_n_layers: ?usize,
+            s: mlx.mlx_stream,
+        ) !trunk.SSMCheckpoint {
             const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
             defer if (owned_wide) |w| w.end();
             defer if (mlx.engine.isStream(s)) mlx.engine.trim();
@@ -1124,7 +1152,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             const e = &self.entries.items[idx];
             if (cp_pos == 0 or cp_pos > e.kv_len) return error.DiskCacheNoCheckpoint;
             if (std.mem.indexOfScalar(u32, e.ssm_positions, cp_pos) == null) return error.DiskCacheNoCheckpoint;
-            var cp = try loadSsmFile(self, e.id, cp_pos, n_layers);
+            var cp = try loadSsmFileWithAlt(self, e.id, cp_pos, n_layers, alt_n_layers);
             errdefer cp.deinit(self.allocator);
             try restoreKvInto(self, cache, e, cp_pos, s);
             e.last_used = index.bump(self);
@@ -1323,6 +1351,11 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
 
         /// Load a persisted SSM checkpoint file into a transient `SSMCheckpoint` (caller frees via `deinit`).
         pub fn loadSsmFile(self: *DiskTier, id: u64, pos: u32, n_layers: usize) !trunk.SSMCheckpoint {
+            return loadSsmFileWithAlt(self, id, pos, n_layers, null);
+        }
+
+        /// Like `loadSsmFile`, also accepting an alternate recorded layer count `alt_n_layers`.
+        pub fn loadSsmFileWithAlt(self: *DiskTier, id: u64, pos: u32, n_layers: usize, alt_n_layers: ?usize) !trunk.SSMCheckpoint {
             const rd = mod.reading(self.arrays_on);
             defer rd.end();
             const cpu = rd.s;
@@ -1337,7 +1370,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             };
             defer loaded.deinit();
 
-            var dec = try decodeSsmLoaded(self.allocator, &loaded, pos, n_layers);
+            var dec = try decodeSsmLoaded(self.allocator, &loaded, pos, n_layers, alt_n_layers);
             errdefer dec.cp.deinit(self.allocator);
             if (!dec.has_qsa_rows_meta) {
                 for (dec.cp.layers) |*l| {

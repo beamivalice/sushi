@@ -84,8 +84,10 @@ test "HotPrefixCache: findBestMatch returns longest shared prefix" {
     try testing.expectEqual(@as(usize, 1), m2.idx);
     try testing.expectEqual(@as(usize, 6), m2.shared);
 
-    // has_tools mismatch returns null.
-    try testing.expectEqual(@as(?@TypeOf(m), null), cache.findBestMatch(&lookup_ids, true, 0, kv_quant.KVQuantConfig.dense));
+    // C1: toggling has_tools still hits (tools are rendered into prompt tokens and never enter forward math).
+    const m_tools = cache.findBestMatch(&lookup_ids, true, 0, kv_quant.KVQuantConfig.dense).?;
+    try testing.expectEqual(@as(usize, 0), m_tools.idx);
+    try testing.expectEqual(@as(usize, 5), m_tools.shared);
     // vision_key mismatch returns null both ways: a text entry never serves an
     // image request and an image entry only serves the same pixels.
     try testing.expectEqual(@as(?@TypeOf(m), null), cache.findBestMatch(&lookup_ids, false, 7, kv_quant.KVQuantConfig.dense));
@@ -146,8 +148,10 @@ test "HotPrefixCache: a prompt that renders the last reply in the tokenizer's me
     try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, next, false, dense, tok.speller()));
     const other = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', '!', 'd', 'o', 'n', 'e', 257 };
     try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &other, false, dense, tok.speller()));
-    // A record the request cannot restore from (run with tools, or under another KV width) is not followed.
-    try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, true, dense, tok.speller()));
+    // C1: toggling has_tools still respells from the record; another KV width is not followed.
+    const next_tools = (try cache.respelledPrompt(a, &prompt, true, dense, tok.speller())) orelse return error.TestExpectedRespell;
+    defer a.free(next_tools);
+    try testing.expectEqualSlices(u32, next, next_tools);
     var other_width = dense;
     other_width.bits = 8;
     try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, false, other_width, tok.speller()));
@@ -245,12 +249,13 @@ test "HotPrefixCache: respelledPrompt skips ineligible records (pending_disk qua
     cache.entries.items[0].vision_key = 0;
     const s_tools0 = cache.recordsStamp();
     cache.entries.items[0].has_tools = true;
-    try testing.expect(s_tools0 != cache.recordsStamp());
+    // C1: has_tools no longer partitions respelling, so flipping it keeps recordsStamp stable.
+    try testing.expectEqual(s_tools0, cache.recordsStamp());
     cache.entries.items[0].has_tools = false;
 
     // (d) Arch live record: unready dsv41 record is skipped and flipping ready moves recordsStamp.
     if (comptime prefix_arch.has("dsv41")) {
-        cache.entries.items[0].has_tools = true; // exclude RAM entry so only live record can serve
+        cache.entries.items[0].quant_config = q4; // exclude RAM entry so only live record can serve
         cache.arch.dsv41.recs[0].tokens = try a.dupe(u32, &record);
         cache.arch.dsv41.recs[0].has_tools = false;
         cache.arch.dsv41.recs[0].quant = dense;
@@ -327,7 +332,8 @@ test "HotPrefixCache: admission credits a retained entry only where the lookup w
     try testing.expectEqual(@as(u64, tokens.len), cache.restoreEntry(&prompt, own).tokens);
     var other = own;
     other.has_tools = true;
-    try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&prompt, other).tokens);
+    // C1: has_tools toggle preserves 100% prefix restore credit.
+    try testing.expectEqual(@as(u64, tokens.len), cache.restoreEntry(&prompt, other).tokens);
     other = own;
     other.quant_config = kv_quant.KVQuantConfig.affine(4);
     try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&prompt, other).tokens);
@@ -1497,6 +1503,10 @@ test "a fork entry keeps its donor's ring checkpoint, so evicting the donor stil
         if (e.tokens.len == toks.len) try testing.expectEqual(end_bytes + 2 * cp_bytes, e.kv_bytes);
     }
 
+    // Promote fork to match donor's SLRU tier so an unrelated commit under the count cap evicts the older donor.
+    for (hc.entries.items) |*e| {
+        if (e.tokens.len == toks.len) e.hit_count = 1;
+    }
     // An unrelated request under the count cap evicts the donor, the LRU entry.
     var other = try KVCache.init(testing.allocator, n_layers);
     defer other.deinit();

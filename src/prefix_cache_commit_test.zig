@@ -1019,6 +1019,8 @@ test "RAM and SSD: a fork inherits the donor's newest checkpoints, and the donor
     // It inherited the donor's 600 and prompt end, then released the older of its three.
     try testing.expectEqualSlices(usize, &.{ prompt, fork_prompt }, ringCpSteps(&hc, fork_idx, &steps));
 
+    // Promote fork to match donor's SLRU tier so an unrelated commit under the count cap evicts the older donor.
+    hc.entries.items[fork_idx].hit_count = 1;
     // An unrelated request under the count cap evicts the donor from RAM.
     var other = try KVCache.init(testing.allocator, n_layers);
     defer other.deinit();
@@ -1976,7 +1978,8 @@ test "DiskTier.holdsFullPrefix: the INDEX must agree before a RAM copy is discar
     _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s);
     tier.drainWriter();
     try testing.expect(tier.holdsFullPrefix(cache.entries, cache.step, &tokens, false, cache.config));
-    try testing.expect(!tier.holdsFullPrefix(cache.entries, cache.step, &tokens, true, cache.config));
+    // C1: has_tools toggle shares prefix coverage on SSD; quant mismatch still misses.
+    try testing.expect(tier.holdsFullPrefix(cache.entries, cache.step, &tokens, true, cache.config));
     try testing.expect(!tier.holdsFullPrefix(cache.entries, cache.step, &tokens, false, .{ .scheme = .affine, .bits = 4, .group_size = 64 }));
 
     // A truncated tail chunk, the shape `scan` records after a kill -9.
@@ -3210,7 +3213,8 @@ test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-ex
         try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
         try testing.expectEqual(@as(u64, 3), hc.lazy_deferred_commits);
 
-        // Turn 4 (conv C, 512 tokens) -> evicts LRU conv A (640 tokens), spilling A cleanly to SSD!
+        // Turn 4 (conv C, 512 tokens) -> SLRU keeps multi-turn protected conv A (640) hot in RAM and evicts
+        // 1-shot probationary conv B (512), spilling B cleanly to SSD!
         {
             var c = try KVCache.init(testing.allocator, 2);
             defer c.deinit();
@@ -3221,7 +3225,7 @@ test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-ex
         try testing.expectEqual(@as(usize, 2), hc.entryCount());
         try testing.expectEqual(@as(u64, 1), hc.lazy_eviction_spills);
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
-        try testing.expectEqual(@as(u32, 640), hc.disk.?.entries.items[0].kv_len);
+        try testing.expectEqual(@as(u32, 512), hc.disk.?.entries.items[0].kv_len);
 
         // Graceful shutdown flush persists conv B and conv C cleanly in ascending last_used order and drains writer.
         hc.flushDirtyEntries(cpu, "shutdown");

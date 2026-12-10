@@ -198,11 +198,11 @@ pub fn qsaHistorySource(cps: []const SSMCheckpoint, restored: *const SSMCheckpoi
 /// How many leading tokens of a `prompt_len`-token prompt the entry `e` may serve a request of `key`, or null when it
 /// serves none: the ONE compatibility read of the lookup and of admission's credit, so the two cannot disagree. A
 /// checked-out entry's buffers belong to another slot (its snapshot is empty), and an entry committed under another
-/// tools flag or KV layout restores nothing; under another media key it serves only the text before the first block the
-/// two prompts do not share (placeholder ids do not encode pixels).
+/// KV layout restores nothing; under another media key it serves only the text before the first block the
+/// two prompts do not share (placeholder ids do not encode pixels). `has_tools` is intentionally ignored because
+/// tools are rendered purely into prompt tokens and never enter forward math.
 pub fn servedSpan(e: *const Entry, key: RestoreKey, prompt_len: usize) ?usize {
     if (e.checkout != null) return null;
-    if (e.has_tools != key.has_tools) return null;
     if (!std.meta.eql(e.quant_config, key.quant_config)) return null;
     const limit = mediaShareLimit(e.vision_key, e.media_start, key.vision_key, key.media_start, key.media_chain) orelse return null;
     return @min(@min(e.tokens.len, prompt_len), limit);
@@ -860,6 +860,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
             const full_reuse = full_match and effective_matched > 1;
             const matched = if (full_reuse) effective_matched - 1 else effective_matched;
+            e.hit_count +|= 1;
             if (full_reuse) {
                 target_moe_seq_offset.* = matched;
                 log.info("  [hot-cache] full reuse {d}/{d}, re-forwarding last token\n", .{ matched, prompt_ids.len });
@@ -996,8 +997,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     gen: u64,
                 ) void {
                     const flags: u8 = (@as(u8, @intFromBool(eligible)) << 0) |
-                        (@as(u8, @intFromBool(has_tools)) << 1) |
                         (@as(u8, @intFromBool(media_start != null)) << 2);
+                    _ = has_tools;
                     w.update(&.{flags});
                     const q_scheme = @backingInt(quant.scheme);
                     w.update(std.mem.asBytes(&q_scheme));
@@ -1101,24 +1102,25 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 }
             }.run;
 
+            _ = has_tools;
             for (self.entries.items) |*e| {
-                if (e.checkout == null and e.has_tools == has_tools and std.meta.eql(e.quant_config, quant)) {
+                if (e.checkout == null and std.meta.eql(e.quant_config, quant)) {
                     if (try consider(&best, &scratch, a, prompt, media, e.tokens, e.vision_key, e.media_start, sp)) return null;
                 }
             }
             if (self.pending_disk) |*p| {
-                if (p.has_tools == has_tools and std.meta.eql(p.snapshot.config, quant)) {
+                if (std.meta.eql(p.snapshot.config, quant)) {
                     if (try consider(&best, &scratch, a, prompt, media, p.tokens, p.media.key, if (p.media.start) |m| @as(usize, m) else null, sp)) return null;
                 }
             }
             if (self.disk) |*d| for (d.entries.items) |*e| {
-                if (!e.poisoned and e.has_tools == has_tools and std.meta.eql(e.quant, quant)) {
+                if (!e.poisoned and std.meta.eql(e.quant, quant)) {
                     if (try consider(&best, &scratch, a, prompt, media, e.tokens, e.vision_key, if (e.media_start) |m| @as(usize, m) else null, sp)) return null;
                 }
             };
             var i: usize = 0;
             while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) {
-                if (r.ready and r.has_tools == has_tools and std.meta.eql(r.quant, quant)) {
+                if (r.ready and std.meta.eql(r.quant, quant)) {
                     if (try consider(&best, &scratch, a, prompt, media, r.tokens, r.vision_key, r.media_start, sp)) return null;
                 }
             }

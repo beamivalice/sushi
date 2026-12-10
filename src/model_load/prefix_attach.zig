@@ -239,7 +239,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
                     d.fullPrefixEntryId(e.snapshot.entries, e.snapshot.step, e.tokens[0..text_len], e.has_tools, e.snapshot.config) != null
                 else blk: {
                     for (d.entries.items) |*de| {
-                        if (!de.poisoned and de.has_tools == e.has_tools and std.meta.eql(de.quant, e.quant_config) and
+                        if (!de.poisoned and std.meta.eql(de.quant, e.quant_config) and
                             de.tokens.len >= text_len and std.mem.eql(u32, de.tokens[0..text_len], e.tokens[0..text_len]) and
                             de.kv_len >= e.rows.?.len())
                             break :blk true;

@@ -74,9 +74,7 @@ pub const LayerPools = struct {
 pub const ResidentRoute = struct { map: mlx.mlx_array, bank: *const Ragged };
 
 fn touchCacheSlot(cache: *GroupCache, slot: u16) void {
-    cache.tick +%= 1;
-    if (cache.tick == 0) cache.tick = 1;
-    cache.ages[slot] = cache.tick;
+    cache.touchHit(slot);
 }
 
 pub fn SpecFor(comptime Engine: type) type {

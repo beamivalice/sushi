@@ -32,6 +32,6 @@ pub fn stampIdentity(config: *ModelConfig, t: *Trunk, quant: @import("../kv_quan
     pack.update(@tagName(config.expert_layout));
     var settings = Hash.init(.{});
     const c = &m.cfg;
-    inline for (.{ c.rope_theta, c.compress_rope_theta, c.yarn_factor, c.yarn_orig, c.beta_fast, c.beta_slow, c.window, @as(u32, @intCast(@backingInt(m.act))), @as(u8, @backingInt(quant.scheme)), quant.bits, quant.group_size, m.dspark != null }) |v| settings.update(std.mem.asBytes(&v));
+    inline for (.{ c.rope_theta, c.compress_rope_theta, c.yarn_factor, c.yarn_orig, c.beta_fast, c.beta_slow, c.window, @as(u32, @intCast(@backingInt(m.act))), @as(u8, @backingInt(quant.scheme)), quant.bits, quant.group_size }) |v| settings.update(std.mem.asBytes(&v));
     config.cache_identity = .{ .pack_identity = pack.finalResult(), .settings_key = settings.finalResult() };
 }

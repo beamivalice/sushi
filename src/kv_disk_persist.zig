@@ -448,11 +448,11 @@ pub fn fullPrefixEntryIdIn(
     has_tools: bool,
     config: kv_quant.KVQuantConfig,
 ) ?u64 {
+    _ = has_tools;
     const target = persistTargetLen(kv_entries, step, tokens.len);
     if (target == 0) return null;
     for (entries) |*e| {
         if (e.poisoned) continue;
-        if (e.has_tools != has_tools) continue;
         if (!std.meta.eql(e.quant, config)) continue;
         if (e.tokens.len < tokens.len) continue;
         if (!std.mem.eql(u32, e.tokens[0..tokens.len], tokens)) continue;
@@ -1305,11 +1305,12 @@ pub fn heldMatchForEntries(
     config: kv_quant.KVQuantConfig,
     media: CommitMedia,
 ) HeldMatch {
+    _ = has_tools;
     if (h.id == id) return .extended;
     const e = for (entries) |*e| {
         if (e.id == h.id) break e;
     } else return .orphan;
-    if (e.has_tools != has_tools or !std.meta.eql(e.quant, config)) return .none;
+    if (!std.meta.eql(e.quant, config)) return .none;
     const share = commitShares(e, media);
     if (h.pos <= share and h.pos <= e.tokens.len and h.pos <= tokens.len and std.mem.eql(u32, e.tokens[0..h.pos], tokens[0..h.pos])) {
         return .extended;
@@ -1328,11 +1329,12 @@ pub fn heldDivergedFromEntries(
     config: kv_quant.KVQuantConfig,
     media: CommitMedia,
 ) bool {
+    _ = has_tools;
     if (h.id == id) return false;
     const e = for (entries) |*e| {
         if (e.id == h.id) break e;
     } else return false;
-    if (e.has_tools != has_tools or !std.meta.eql(e.quant, config)) return false;
+    if (!std.meta.eql(e.quant, config)) return false;
     return prefix_policy.heldTipDiverged(e.tokens, tokens, h.pos, commitShares(e, media));
 }
 
@@ -1371,10 +1373,10 @@ pub fn chunkShareDonorIn(
     chain: []const prefix_policy.MediaSpan,
     skip: ?usize,
 ) ?ChunkDonor {
+    _ = has_tools;
     var best: ?ChunkDonor = null;
     for (entries, 0..) |*e, i| {
         if (e.poisoned or i == skip) continue; // never inherit from a dead entry
-        if (e.has_tools != has_tools) continue;
         if (!std.meta.eql(e.quant, config)) continue;
         const common: u32 = @min(@as(u32, @intCast(commonPrefixLen(e.tokens, tokens))), commitSharesWithChain(e, media, chain));
         const shared = @min(common, kv_target, e.kv_len);
@@ -1398,9 +1400,10 @@ pub fn segmentDonorIn(
     media: CommitMedia,
     chain: []const prefix_policy.MediaSpan,
 ) ?ChunkDonor {
+    _ = has_tools;
     var best: ?ChunkDonor = null;
     for (entries, 0..) |*e, i| {
-        if (e.poisoned or e.has_tools != has_tools or !std.meta.eql(e.quant, config) or e.grown_span != g.span) continue;
+        if (e.poisoned or !std.meta.eql(e.quant, config) or e.grown_span != g.span) continue;
         const common: u32 = @min(@min(@as(u32, @intCast(commonPrefixLen(e.tokens, tokens))), commitSharesWithChain(e, media, chain)), rows_base);
         const usable: u32 = @min(@as(u32, @intCast(e.grown.len)), @min(common, kv_target) / g.span);
         if (usable == 0) continue;
@@ -2530,10 +2533,10 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             mtp_snap: ?SpecCommit,
             ring_srcs: []const mod.RingSource,
         ) StoreTarget {
+            _ = has_tools;
             var t: StoreTarget = .{};
             for (self.entries.items, 0..) |*e, i| {
                 if (e.poisoned) continue;
-                if (e.has_tools != has_tools) continue;
                 if (!std.meta.eql(e.quant, config)) continue;
                 const shares = commitShares(e, media);
                 if (e.tokens.len >= tokens.len) {

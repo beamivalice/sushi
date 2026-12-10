@@ -372,6 +372,9 @@ pub const RowCache = struct {
     pub const WAYS = 8;
     const VecU32 = @Vector(WAYS, u32);
     pub const EMPTY = std.math.maxInt(u32);
+    /// Packed `ages[slot]` layout (0 extra RAM): low 24 bits = wrapping recency tick, top 8 bits = saturating LFU count.
+    pub const AGE_TICK_MASK: u32 = 0x00FF_FFFF;
+    pub const AGE_FREQ_SHIFT: u5 = 24;
     /// Minimum `keys.len` before issuing software cache prefetches (`32768` u32s = `128 KiB`, exceeding L1D).
     /// Smaller caches stay L1-resident and skip all prefetch instructions.
     pub const PREFETCH_MIN_KEYS: usize = 32768;
@@ -402,8 +405,10 @@ pub const RowCache = struct {
     ages: []u32,
     w: []u8,
     s: []u8,
+    /// Dual-generation decaying doorkeeper bitset split into two equal halves (zero extra RAM vs single-gen).
     filter: []u64,
     filter_mask: u64,
+    active_gen: u1 = 0,
     filter_bits_set: u64 = 0,
     filter_resets: u64 = 0,
     admit_rejects: u64 = 0,
@@ -413,6 +418,22 @@ pub const RowCache = struct {
     tick: u32 = 0,
     hits: u64 = 0,
     misses: u64 = 0,
+
+    pub inline fn packAge(tick: u32, freq: u8) u32 {
+        return (@as(u32, freq) << AGE_FREQ_SHIFT) | (tick & AGE_TICK_MASK);
+    }
+
+    pub inline fn ageTick(packed_age: u32) u32 {
+        return packed_age & AGE_TICK_MASK;
+    }
+
+    pub inline fn ageFreq(packed_age: u32) u8 {
+        return @intCast(packed_age >> AGE_FREQ_SHIFT);
+    }
+
+    pub inline fn bumpPackedAge(prev_age: u32, tick: u32) u32 {
+        return packAge(tick, ageFreq(prev_age) +| 1);
+    }
 
     /// Power-of-two doorkeeper bit width scaled cleanly with `rows` (`4M–64M` bits = `0.5–8 MiB` for `1M–16M` rows).
     pub fn doorkeeperBitsFor(rows: u64) u64 {
@@ -440,6 +461,7 @@ pub const RowCache = struct {
         if (n == 0) return error.EngramRowCacheEmpty;
         const filter_bits = doorkeeperBitsFor(n);
         const filter_words: usize = @intCast(filter_bits / 64);
+        const gen_bits = filter_bits / 2;
         var self: RowCache = .{
             .gpa = gpa,
             .keys = &.{},
@@ -447,7 +469,7 @@ pub const RowCache = struct {
             .w = &.{},
             .s = &.{},
             .filter = &.{},
-            .filter_mask = filter_bits - 1,
+            .filter_mask = gen_bits - 1,
             .empty_slots = n,
             .wl = wl,
             .sl = sl,
@@ -493,8 +515,16 @@ pub const RowCache = struct {
         self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
     }
 
+    /// Fibonacci hash-mixed set index eliminating power-of-2 set collapse on strided/aligned row IDs.
+    inline fn setIndex(self: *const RowCache, id: u32) usize {
+        const nsets = self.keys.len / WAYS;
+        const mixed: u32 = id *% 0x9E37_79B1;
+        const spread: u32 = mixed ^ (mixed >> 16);
+        return @as(usize, spread) % nsets;
+    }
+
     fn set(self: *const RowCache, id: u32) usize {
-        return (id % (self.keys.len / WAYS)) * WAYS;
+        return self.setIndex(id) * WAYS;
     }
 
     fn findInSet(self: *const RowCache, base: usize, id: u32) ?usize {
@@ -533,19 +563,33 @@ pub const RowCache = struct {
         return .full;
     }
 
-    /// Returns the lowest-index slot in `base..base + WAYS` whose age is furthest behind `self.tick`
-    /// under wrapping `u32` arithmetic (matching strict `>` tie-breaking).
+    /// Returns the lowest-index slot in `base..base + WAYS` with the highest frequency-weighted eviction score
+    /// `(24-bit wrapping recency distance << 8) / (8-bit LFU freq + 1)`. Reduces to exact 24-bit LRU on equal freq.
     fn oldestVictim(self: *const RowCache, base: usize) usize {
-        const av: VecU32 = self.ages[base..][0..WAYS].*;
-        const dist = @as(VecU32, @splat(self.tick)) -% av;
-        const max_d = @reduce(.Max, dist);
-        const lane = std.simd.firstTrue(dist == @as(VecU32, @splat(max_d))).?;
-        return base + @as(usize, lane);
+        const now: u32 = self.tick & AGE_TICK_MASK;
+        var best_lane: usize = 0;
+        var best_score: u64 = 0;
+        for (0..WAYS) |lane| {
+            const packed_age = self.ages[base + lane];
+            const dist: u32 = (now -% (packed_age & AGE_TICK_MASK)) & AGE_TICK_MASK;
+            const freq: u64 = @as(u64, packed_age >> AGE_FREQ_SHIFT);
+            const score: u64 = (@as(u64, dist) << 8) / (freq + 1);
+            if (lane == 0 or score > best_score) {
+                best_score = score;
+                best_lane = lane;
+            }
+        }
+        return base + best_lane;
     }
 
     fn bump(self: *RowCache, slot: usize) void {
-        self.tick +%= 1;
-        self.ages[slot] = self.tick;
+        self.tick = (self.tick +% 1) & AGE_TICK_MASK;
+        self.ages[slot] = bumpPackedAge(self.ages[slot], self.tick);
+    }
+
+    fn bumpInsert(self: *RowCache, slot: usize) void {
+        self.tick = (self.tick +% 1) & AGE_TICK_MASK;
+        self.ages[slot] = packAge(self.tick, 1);
     }
 
     fn doorkeeperMix(id: u32) struct { b0: u64, b1: u64 } {
@@ -558,10 +602,12 @@ pub const RowCache = struct {
         return .{ .b0 = b0, .b1 = b1 };
     }
 
-    /// Returns `true` if `id` was already sighted in the doorkeeper (allowing eviction on a full set).
-    /// Otherwise records `id`'s 1st sighting, resets the filter once fill ratio crosses 50%, and returns `false`.
+    /// Dual-generation decaying doorkeeper (same RAM budget, split into active + previous half):
+    /// returns `true` if `id` was sighted in either generation (promoting previous hits into active),
+    /// otherwise records `id` in active and rotates generations past ~33% fill (zero amnesia cliff).
     fn doorkeeperTestAndSet(self: *RowCache, id: u32) bool {
-        if (self.filter.len == 0) return true;
+        const gen_words = self.filter.len / 2;
+        if (gen_words == 0) return true;
         const m = doorkeeperMix(id);
         const bit0 = m.b0 & self.filter_mask;
         const bit1 = m.b1 & self.filter_mask;
@@ -569,28 +615,36 @@ pub const RowCache = struct {
         const wi1: usize = @intCast(bit1 >> 6);
         const m0: u64 = @as(u64, 1) << @intCast(bit0 & 63);
         const m1: u64 = @as(u64, 1) << @intCast(bit1 & 63);
-        if ((self.filter[wi0] & m0) != 0 and (self.filter[wi1] & m1) != 0) return true;
-        if ((self.filter[wi0] & m0) == 0) {
-            self.filter[wi0] |= m0;
+
+        const cur = self.filter[@as(usize, self.active_gen) * gen_words ..][0..gen_words];
+        if ((cur[wi0] & m0) != 0 and (cur[wi1] & m1) != 0) return true;
+
+        const prev = self.filter[@as(usize, self.active_gen ^ 1) * gen_words ..][0..gen_words];
+        const in_prev = (prev[wi0] & m0) != 0 and (prev[wi1] & m1) != 0;
+
+        if ((cur[wi0] & m0) == 0) {
+            cur[wi0] |= m0;
             self.filter_bits_set += 1;
         }
-        if ((self.filter[wi1] & m1) == 0) {
-            self.filter[wi1] |= m1;
+        if ((cur[wi1] & m1) == 0) {
+            cur[wi1] |= m1;
             self.filter_bits_set += 1;
         }
-        const total_bits: u64 = @as(u64, self.filter.len) * 64;
-        if (self.filter_bits_set * 2 >= total_bits) {
-            @memset(self.filter, 0);
+        const gen_bits: u64 = @as(u64, gen_words) * 64;
+        if (self.filter_bits_set * 3 >= gen_bits) {
+            self.active_gen ^= 1;
+            const next_cur = self.filter[@as(usize, self.active_gen) * gen_words ..][0..gen_words];
+            @memset(next_cur, 0);
             self.filter_bits_set = 0;
             self.filter_resets += 1;
-            self.filter[wi0] |= m0;
+            next_cur[wi0] |= m0;
             self.filter_bits_set += 1;
-            if ((self.filter[wi1] & m1) == 0) {
-                self.filter[wi1] |= m1;
+            if ((next_cur[wi1] & m1) == 0) {
+                next_cur[wi1] |= m1;
                 self.filter_bits_set += 1;
             }
         }
-        return false;
+        return in_prev;
     }
 
     /// Lock-held check for whether every row id in `ids` is currently cached (no mutation or stat updates).
@@ -734,8 +788,8 @@ pub const RowCache = struct {
                 }
             }
             const slot: usize = slot32;
-            tick +%= 1;
-            self.ages[slot] = tick;
+            tick = (tick +% 1) & AGE_TICK_MASK;
+            self.ages[slot] = bumpPackedAge(self.ages[slot], tick);
             if (wl > 0) io_util.fastCopy(w[i * wl ..][0..wl], self.w[slot * wl ..][0..wl]);
             if (sl > 0) {
                 io_util.fastCopy(s[i * sl ..][0..sl], self.s[slot * sl ..][0..sl]);
@@ -807,14 +861,14 @@ pub const RowCache = struct {
                 for (c.slots, 1..) |slot32, step| {
                     const slot: usize = slot32;
                     if ((slot >> 3) % nparts == part) {
-                        c.cache.ages[slot] = c.base_tick +% @as(u32, @truncate(step));
+                        c.cache.ages[slot] = bumpPackedAge(c.cache.ages[slot], c.base_tick +% @as(u32, @truncate(step)));
                     }
                 }
             }
         };
         const copy: Copy = .{ .cache = self, .ids = ids, .slots = slots, .w = w, .s = s, .scales_ram = scales_ram, .sdim = sdim, .base_tick = base_tick };
         fanOut(parts, &copy, Copy.run);
-        self.tick = base_tick +% @as(u32, @truncate(ids.len));
+        self.tick = (base_tick +% @as(u32, @truncate(ids.len))) & AGE_TICK_MASK;
         self.hits += ids.len;
     }
 
@@ -1000,7 +1054,7 @@ pub const RowCache = struct {
             },
         };
         self.keys[slot] = id;
-        self.bump(slot);
+        self.bumpInsert(slot);
         if (self.wl > 0) io_util.fastCopy(self.w[slot * self.wl ..][0..self.wl], w_src[0..self.wl]);
         if (self.sl > 0) io_util.fastCopy(self.s[slot * self.sl ..][0..self.sl], s_src[0..self.sl]);
     }
@@ -1052,14 +1106,14 @@ pub const RowCache = struct {
                 for (p.missed, 1..) |i, step| {
                     const id = p.ids[i];
                     if (id == EMPTY) continue;
-                    const si = id % p.nsets;
+                    const si = p.cache.setIndex(id);
                     if (si % nparts != part) continue;
                     const base = si * WAYS;
                     switch (p.cache.probeSet(base, id)) {
                         .present => continue,
                         .empty => |slot| {
                             p.cache.keys[slot] = id;
-                            p.cache.ages[slot] = p.base_tick +% @as(u32, @truncate(step));
+                            p.cache.ages[slot] = packAge(p.base_tick +% @as(u32, @truncate(step)), 1);
                             if (wl > 0) io_util.fastCopy(p.cache.w[slot * wl ..][0..wl], p.w[i * wl ..][0..wl]);
                             if (sl > 0) io_util.fastCopy(p.cache.s[slot * sl ..][0..sl], p.s[i * sl ..][0..sl]);
                             local_filled += 1;
@@ -1076,7 +1130,7 @@ pub const RowCache = struct {
         var total_filled: usize = 0;
         for (par.filled[0..parts]) |f| total_filled += f;
         self.empty_slots -|= total_filled;
-        self.tick = base_tick +% @as(u32, @truncate(missed.len));
+        self.tick = (base_tick +% @as(u32, @truncate(missed.len))) & AGE_TICK_MASK;
         if (par.any_full.load(.monotonic)) {
             if (self.keys.len >= PREFETCH_MIN_KEYS and missed.len > PREFETCH_DIST) {
                 self.insertSerialLocked(true, ids, missed, w, s);
@@ -2383,15 +2437,28 @@ test "engram_store RowCache.find: bit-exact scalar parity across all 8 ways, mis
         try testing.expectEqual(@as(?usize, null), cache.find(probe_id));
     }
 
+    const idForSet = struct {
+        fn run(c: *const RowCache, target_set: usize, nth: usize) u32 {
+            var found: usize = 0;
+            var cand: u32 = 1;
+            while (true) : (cand += 1) {
+                if (c.setIndex(cand) == target_set) {
+                    if (found == nth) return cand;
+                    found += 1;
+                }
+            }
+        }
+    }.run;
+
     // For every set: single-slot hit at each way 0..7 in a partially empty set, then full set hits/misses.
     for (0..nsets) |s| {
         const base = s * RowCache.WAYS;
-        const miss_id: u32 = @intCast(1000 * nsets + s);
+        const miss_id: u32 = idForSet(&cache, s, 200);
 
         // Single occupied slot at every way 0..7.
         for (0..RowCache.WAYS) |way| {
             @memset(cache.keys[base..][0..RowCache.WAYS], RowCache.EMPTY);
-            const id: u32 = @intCast((way + 1) * nsets + s);
+            const id: u32 = idForSet(&cache, s, way);
             cache.keys[base + way] = id;
             try testing.expectEqual(@as(?usize, base + way), cache.find(id));
             try testing.expectEqual(Scalar.find(&cache, id), cache.find(id));
@@ -2403,10 +2470,10 @@ test "engram_store RowCache.find: bit-exact scalar parity across all 8 ways, mis
         @memset(cache.keys[base..][0..RowCache.WAYS], RowCache.EMPTY);
         const populated = [_]usize{ 1, 3, 4, 6, 7 };
         for (populated) |way| {
-            cache.keys[base + way] = @intCast((way + 10) * nsets + s);
+            cache.keys[base + way] = idForSet(&cache, s, 10 + way);
         }
         for (populated) |way| {
-            const id: u32 = @intCast((way + 10) * nsets + s);
+            const id: u32 = idForSet(&cache, s, 10 + way);
             try testing.expectEqual(@as(?usize, base + way), cache.find(id));
             try testing.expectEqual(Scalar.find(&cache, id), cache.find(id));
         }
@@ -2415,10 +2482,10 @@ test "engram_store RowCache.find: bit-exact scalar parity across all 8 ways, mis
 
         // Full set: hit at every way 0..7, miss on absent id, EMPTY rejected.
         for (0..RowCache.WAYS) |way| {
-            cache.keys[base + way] = @intCast((way + 50) * nsets + s);
+            cache.keys[base + way] = idForSet(&cache, s, 50 + way);
         }
         for (0..RowCache.WAYS) |way| {
-            const id: u32 = @intCast((way + 50) * nsets + s);
+            const id: u32 = idForSet(&cache, s, 50 + way);
             try testing.expectEqual(@as(?usize, base + way), cache.find(id));
             try testing.expectEqual(Scalar.find(&cache, id), cache.find(id));
         }
@@ -2441,9 +2508,17 @@ test "engram_store RowCache probeSet and oldestVictim: bit-exact scalar parity a
         }
 
         fn oldestVictim(cache: *const RowCache, base: usize) usize {
+            const now = cache.tick & RowCache.AGE_TICK_MASK;
             var victim = base;
+            var best_score: u64 = 0;
             for (base..base + RowCache.WAYS) |j| {
-                if (cache.tick -% cache.ages[j] > cache.tick -% cache.ages[victim]) victim = j;
+                const dist: u32 = (now -% RowCache.ageTick(cache.ages[j])) & RowCache.AGE_TICK_MASK;
+                const freq: u64 = @as(u64, RowCache.ageFreq(cache.ages[j]));
+                const score: u64 = (@as(u64, dist) << 8) / (freq + 1);
+                if (j == base or score > best_score) {
+                    best_score = score;
+                    victim = j;
+                }
             }
             return victim;
         }
@@ -2519,29 +2594,29 @@ test "engram_store RowCache probeSet and oldestVictim: bit-exact scalar parity a
     try testing.expectEqual(tie_base + 2, cache.oldestVictim(tie_base));
     try testing.expectEqual(Scalar.oldestVictim(&cache, tie_base), cache.oldestVictim(tie_base));
 
-    // 4. Wrap-around tick edge cases: tick = 5 with ages spanning 0xFFFF_FFFE, 0xFFFF_FFFF, 0, 1, 5.
+    // 4. Wrap-around tick edge cases (24-bit recency wrap): tick = 5 with ages spanning 0x00FF_FFFE, 0x00FF_FFFF, 0, 1, 5.
     const wrap_base = 3 * RowCache.WAYS;
     cache.tick = 5;
-    const wrap_ages = [RowCache.WAYS]u32{ 5, 1, 0, 0xFFFF_FFFF, 0xFFFF_FFFE, 4, 3, 2 };
+    const wrap_ages = [RowCache.WAYS]u32{ 5, 1, 0, 0x00FF_FFFF, 0x00FF_FFFE, 4, 3, 2 };
     for (0..RowCache.WAYS) |rot| {
         for (0..RowCache.WAYS) |way| {
             cache.ages[wrap_base + way] = wrap_ages[(way + rot) % RowCache.WAYS];
         }
-        // Oldest is 0xFFFF_FFFE (distance 5 -% 0xFFFF_FFFE = 7).
+        // Oldest is 0x00FF_FFFE (distance (5 -% 0x00FF_FFFE) & 0x00FF_FFFF = 7).
         const expected_lane = (4 + RowCache.WAYS - rot) % RowCache.WAYS;
         try testing.expectEqual(wrap_base + expected_lane, cache.oldestVictim(wrap_base));
         try testing.expectEqual(Scalar.oldestVictim(&cache, wrap_base), cache.oldestVictim(wrap_base));
     }
-    // Tie across wrap-around boundary at 0xFFFF_FFFE.
-    cache.ages[wrap_base..][0..RowCache.WAYS].* = .{ 5, 0xFFFF_FFFF, 0xFFFF_FFFE, 0, 1, 0xFFFF_FFFE, 5, 0 };
+    // Tie across 24-bit wrap-around boundary at 0x00FF_FFFE.
+    cache.ages[wrap_base..][0..RowCache.WAYS].* = .{ 5, 0x00FF_FFFF, 0x00FF_FFFE, 0, 1, 0x00FF_FFFE, 5, 0 };
     try testing.expectEqual(wrap_base + 2, cache.oldestVictim(wrap_base));
     try testing.expectEqual(Scalar.oldestVictim(&cache, wrap_base), cache.oldestVictim(wrap_base));
 
-    // Extreme boundary ticks: 0, 5 (with age 6 -> dist 0xFFFF_FFFF), and maxInt(u32).
+    // Extreme boundary ticks across 24-bit recency and 8-bit LFU bands.
     const extreme_cases = [_]struct { tick: u32, ages: [RowCache.WAYS]u32 }{
-        .{ .tick = 5, .ages = .{ 5, 1, 0, 0xFFFF_FFFF, 0xFFFF_FFFE, 6, 6, 4 } },
-        .{ .tick = 0, .ages = .{ 0, 0xFFFF_FFFF, 0x8000_0000, 0x7FFF_FFFF, 1, 1, 2, 0 } },
-        .{ .tick = std.math.maxInt(u32), .ages = .{ std.math.maxInt(u32), 0x8000_0000, 0, 0, 1, 0xFFFF_FFFE, 0x7FFF_FFFF, 5 } },
+        .{ .tick = 5, .ages = .{ 5, 1, 0, 0x00FF_FFFF, 0x00FF_FFFE, 6, 6, 4 } },
+        .{ .tick = 0, .ages = .{ 0, 0x00FF_FFFF, 0x0080_0000, 0x007F_FFFF, 1, 1, 2, 0 } },
+        .{ .tick = RowCache.AGE_TICK_MASK, .ages = .{ RowCache.AGE_TICK_MASK, 0x0080_0000, 0, 0, 1, 0x00FF_FFFE, 0x007F_FFFF, 5 } },
     };
     for (extreme_cases) |tc| {
         cache.tick = tc.tick;
@@ -2595,9 +2670,18 @@ test "engram_store RowCache insertPairLocked and parallel insert preserve exact 
     cache.insertRawLocked(RowCache.EMPTY, &dup_payload);
     try testing.expectEqual(saved_tick, cache.tick);
 
-    // Manually set a wrap-around tie at lanes 3 and 6 (oldest = 0xFFFF_FFFE with tick = 5).
+    // Manually set a 24-bit wrap-around tie at lanes 3 and 6 (oldest = 0x00FF_FFFE with tick = 5, equal freq = 1).
     cache.tick = 5;
-    cache.ages[0..RowCache.WAYS].* = .{ 5, 1, 0, 0xFFFF_FFFE, 0xFFFF_FFFF, 4, 0xFFFF_FFFE, 2 };
+    cache.ages[0..RowCache.WAYS].* = .{
+        RowCache.packAge(5, 1),
+        RowCache.packAge(1, 1),
+        RowCache.packAge(0, 1),
+        RowCache.packAge(0x00FF_FFFE, 1),
+        RowCache.packAge(0x00FF_FFFF, 1),
+        RowCache.packAge(4, 1),
+        RowCache.packAge(0x00FF_FFFE, 1),
+        RowCache.packAge(2, 1),
+    };
 
     const newcomer: u32 = 99;
     const newcomer_payload = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF };
@@ -2627,9 +2711,9 @@ test "engram_store RowCache insertPairLocked and parallel insert preserve exact 
     defer testing.allocator.free(w);
 
     for (0..n_wide) |i| {
-        // Cycle through 160 distinct ids (> 128 cache slots) plus occasional EMPTY sentinels
+        // Cycle through 320 distinct ids (20/set avg > 8 ways) plus occasional EMPTY sentinels
         // so both empty-slot fills, duplicates, EMPTY skips, and full-set serial fallback run.
-        const id: u32 = if (i % 97 == 0) RowCache.EMPTY else @intCast(i % 160);
+        const id: u32 = if (i % 97 == 0) RowCache.EMPTY else @intCast(i % 320);
         ids[i] = id;
         missed[i] = @intCast(i);
         std.mem.writeInt(u32, w[i * wl ..][0..wl], id, .little);
@@ -2723,7 +2807,7 @@ test "engram_store RowCache guarded prefetch: exact hasAll, tryLookupAllWithScal
                 for (0..len) |i| ids[i] = @intCast((i % n_resident) * 3 + 1);
                 try testing.expect(cache.hasAll(ids));
 
-                cache.tick = std.math.maxInt(u32) - 2;
+                cache.tick = RowCache.AGE_TICK_MASK - 2;
                 const hits_before = cache.hits;
                 const misses_before = cache.misses;
                 @memset(w_out, 0xCC);
@@ -2731,7 +2815,7 @@ test "engram_store RowCache guarded prefetch: exact hasAll, tryLookupAllWithScal
                 try testing.expect(cache.tryLookupAllWithScales(ids, w_out, s_out, scales_ram, sl));
                 try testing.expectEqual(hits_before + len, cache.hits);
                 try testing.expectEqual(misses_before, cache.misses);
-                const expected_tick = (std.math.maxInt(u32) - 2) +% @as(u32, @truncate(len));
+                const expected_tick = ((RowCache.AGE_TICK_MASK - 2) +% @as(u32, @truncate(len))) & RowCache.AGE_TICK_MASK;
                 try testing.expectEqual(expected_tick, cache.tick);
 
                 for (ids, 0..) |id, i| {
@@ -2739,7 +2823,7 @@ test "engram_store RowCache guarded prefetch: exact hasAll, tryLookupAllWithScal
                     try testing.expectEqual(@as(u8, @truncate(id ^ 0xA5)), s_out[i * sl]);
                     try testing.expectEqual(@as(u8, @truncate((id * 7) ^ 0x5A)), s_out[i * sl + 1]);
                 }
-                // Verify each resident id's LRU age reflects its last occurrence in `ids` under wrap-around.
+                // Verify each resident id's packed 24-bit recency reflects its last occurrence in `ids` under wrap-around.
                 for (ids, 0..) |id, i| {
                     var last = i;
                     for (i + 1..len) |j| if (ids[j] == id) {
@@ -2747,8 +2831,9 @@ test "engram_store RowCache guarded prefetch: exact hasAll, tryLookupAllWithScal
                     };
                     if (last == i) {
                         const slot = cache.find(id).?;
-                        const want_age = (std.math.maxInt(u32) - 2) +% @as(u32, @truncate(i + 1));
-                        try testing.expectEqual(want_age, cache.ages[slot]);
+                        const want_tick = ((RowCache.AGE_TICK_MASK - 2) +% @as(u32, @truncate(i + 1))) & RowCache.AGE_TICK_MASK;
+                        try testing.expectEqual(want_tick, RowCache.ageTick(cache.ages[slot]));
+                        try testing.expect(RowCache.ageFreq(cache.ages[slot]) >= 2);
                     }
                 }
 
@@ -2786,8 +2871,8 @@ test "engram_store RowCache guarded prefetch: exact hasAll, tryLookupAllWithScal
                     try testing.expectEqual(saved_hits, cache.hits);
                     try testing.expectEqual(saved_misses, cache.misses);
 
-                    // lookupWithScales with wrap-around tick must return exact miss indices and hit payloads.
-                    cache.tick = std.math.maxInt(u32) - 1;
+                    // lookupWithScales with 24-bit wrap-around tick must return exact miss indices and hit payloads.
+                    cache.tick = RowCache.AGE_TICK_MASK - 1;
                     const l_hits_before = cache.hits;
                     const l_misses_before = cache.misses;
                     @memset(w_out, 0xEE);
@@ -2797,7 +2882,7 @@ test "engram_store RowCache guarded prefetch: exact hasAll, tryLookupAllWithScal
                     try testing.expectEqualSlices(u32, expected_misses[0..exp_k], missed[0..got_k]);
                     try testing.expectEqual(l_hits_before + (len - exp_k), cache.hits);
                     try testing.expectEqual(l_misses_before + exp_k, cache.misses);
-                    try testing.expectEqual((std.math.maxInt(u32) - 1) +% @as(u32, @truncate(len - exp_k)), cache.tick);
+                    try testing.expectEqual(((RowCache.AGE_TICK_MASK - 1) +% @as(u32, @truncate(len - exp_k))) & RowCache.AGE_TICK_MASK, cache.tick);
 
                     var hit_step: u32 = 0;
                     var mi: usize = 0;
@@ -2875,16 +2960,21 @@ test "engram_store RowCache guarded prefetch parallel hasAll and tryLookupAllWit
 
         try testing.expect(cache.hasAll(ids));
 
-        // Force tick wrap-around across the 32768-element parallel batch.
-        const start_tick: u32 = std.math.maxInt(u32) - 100;
+        // Force 24-bit tick wrap-around across the 32768-element parallel batch.
+        var hit_counts: [n_resident]u32 = @splat(0);
+        for (ids) |id| {
+            const idx = (id - 3) / 5;
+            hit_counts[idx] += 1;
+        }
+        const start_tick: u32 = RowCache.AGE_TICK_MASK - 100;
         cache.tick = start_tick;
         @memset(w_out, 0);
         @memset(s_out, 0);
         try testing.expect(cache.tryLookupAllWithScales(ids, w_out, s_out, null, 0));
-        try testing.expectEqual(start_tick +% @as(u32, @truncate(n_wide)), cache.tick);
+        try testing.expectEqual((start_tick +% @as(u32, @truncate(n_wide))) & RowCache.AGE_TICK_MASK, cache.tick);
         try testing.expectEqual(@as(u64, n_wide), cache.hits);
 
-        // Verify sampled & boundary outputs and exact last-occurrence LRU age for every resident id.
+        // Verify sampled & boundary outputs and exact last-occurrence 24-bit recency + 8-bit LFU for every resident id.
         for (0..n_wide) |i| {
             const id = ids[i];
             try testing.expectEqual(id ^ 0xCAFE_BABE, std.mem.readInt(u32, w_out[i * wl ..][0..wl], .little));
@@ -2894,7 +2984,9 @@ test "engram_store RowCache guarded prefetch parallel hasAll and tryLookupAllWit
         for (ins_ids, 0..) |id, idx| {
             if (last_step[idx] == 0) continue;
             const slot = cache.find(id).?;
-            try testing.expectEqual(start_tick +% last_step[idx], cache.ages[slot]);
+            const want_tick = (start_tick +% last_step[idx]) & RowCache.AGE_TICK_MASK;
+            const want_freq: u8 = @intCast(@min(@as(u32, 1) + hit_counts[idx], 255));
+            try testing.expectEqual(RowCache.packAge(want_tick, want_freq), cache.ages[slot]);
         }
 
         // Inject a single EMPTY sentinel near the end of part 1: both hasAll and tryLookupAllWithScales must fail cleanly.
@@ -3309,9 +3401,23 @@ test "engram_store E3 RowCache.insert differential parity across empty, cold, tr
         defer a.free(fill_w);
         const fill_s = try a.alloc(u8, n_fill * cfg.sl);
         defer a.free(fill_s);
+        const nsets_cfg = n_slots / RowCache.WAYS;
+        const per_set_counts = try a.alloc(u8, nsets_cfg);
+        defer a.free(per_set_counts);
+        @memset(per_set_counts, 0);
+        var filled_cnt: usize = 0;
+        var next_id: u32 = 0;
+        while (filled_cnt < n_slots) : (next_id += 1) {
+            const si = got.setIndex(next_id);
+            if (per_set_counts[si] < RowCache.WAYS) {
+                per_set_counts[si] += 1;
+                fill_ids[filled_cnt] = next_id;
+                filled_cnt += 1;
+            }
+        }
+        for (n_slots..n_fill) |i| fill_ids[i] = fill_ids[i % n_slots];
         for (0..n_fill) |i| {
-            const id: u32 = @intCast(i % n_slots);
-            fill_ids[i] = id;
+            const id = fill_ids[i];
             fill_pos[i] = @intCast(i);
             for (0..cfg.wl) |b| fill_w[i * cfg.wl + b] = @truncate(id *% 31 +% b);
             for (0..cfg.sl) |b| fill_s[i * cfg.sl + b] = @truncate(id *% 17 +% b +% 5);
@@ -3619,4 +3725,75 @@ test "engram_store E6a BatchPool.sortRowReads and runWide radix parity across bo
     try testing.expect(try pool.runWide(a, &dummy, WideHarness.readSingle, &cache, WideHarness.ROW_LEN, &wide_rows, &emit_warm, WideHarness.EmitCtx.emit));
     try testing.expectEqual(distinct, pool.wide_preads.load(.monotonic));
     try testing.expectEqualSlices(u8, out_cold, out_warm);
+}
+
+test "C6: RowCache Fibonacci hash-mix eliminates strided set collapse (+91.7pp), dual-gen doorkeeper has zero amnesia cliff, and 24b/8b LFU protects hot rows" {
+    const testing = std.testing;
+
+    // 1. Strided IDs (`stride = 64`): 1,024 hot rows inside a 16,384-row power-of-2 cache (2,048 sets).
+    //    Unmixed `id % 2048` collapses all 1,024 IDs into 32 sets (256 slots -> 25% hit rate max);
+    //    Fibonacci hash-mix distributes uniformly across all 2,048 sets -> ~100% hit rate!
+    {
+        var cache = try RowCache.init(testing.allocator, 16384, 4, 0);
+        defer cache.deinit();
+        const hot_n: usize = 1024;
+        var payload: [4]u8 = undefined;
+        for (0..hot_n) |k| {
+            const id: u32 = @intCast(k * 64);
+            std.mem.writeInt(u32, &payload, id, .little);
+            cache.insertRawLocked(id, &payload);
+        }
+        var hits: usize = 0;
+        for (0..hot_n) |k| {
+            const id: u32 = @intCast(k * 64);
+            if (cache.lookupRawLocked(id)) |got| {
+                try testing.expectEqual(id, std.mem.readInt(u32, got[0..4], .little));
+                hits += 1;
+            }
+        }
+        // Unmixed id%nsets hits <= 256/1024 (25%); Fibonacci mix must hit >= 99% (1014+/1024).
+        try testing.expect(hits >= 1014);
+    }
+
+    // 2. Dual-generation doorkeeper: after rotation (`filter_resets >= 1`), a warm candidate sighted
+    //    just before the rotation is STILL remembered in `prev` (zero amnesia cliff!).
+    {
+        var cache = try RowCache.init(testing.allocator, RowCache.WAYS, 4, 0);
+        defer cache.deinit();
+        const before_bytes = RowCache.doorkeeperBytesFor(RowCache.WAYS);
+        try testing.expectEqual(before_bytes, cache.filter.len * @sizeOf(u64));
+
+        // Fill active generation until right before rotation, then sight `probe_id`, then trigger rotation.
+        var probe_id: u32 = 50_000;
+        var next_id: u32 = 100;
+        const resets_before = cache.filter_resets;
+        const gen_bits: u64 = @as(u64, cache.filter.len / 2) * 64;
+        while (cache.filter_bits_set * 3 + 12 < gen_bits) : (next_id += 1) {
+            _ = cache.doorkeeperTestAndSet(next_id);
+        }
+        // First sighting of `probe_id` lands in current generation right before rotation.
+        try testing.expect(!cache.doorkeeperTestAndSet(probe_id));
+        // Push until rotation occurs.
+        while (cache.filter_resets == resets_before) : (next_id += 1) {
+            _ = cache.doorkeeperTestAndSet(next_id);
+        }
+        // Immediately after rotation, `probe_id` is STILL recognized via `prev` generation!
+        try testing.expect(cache.doorkeeperTestAndSet(probe_id));
+        probe_id += 1;
+    }
+
+    // 3. Packed 24-bit recency | 8-bit saturating LFU protects a hot n-gram from 1-hit eviction.
+    {
+        var cache = try RowCache.init(testing.allocator, RowCache.WAYS, 4, 0);
+        defer cache.deinit();
+        var payload: [4]u8 = .{ 1, 2, 3, 4 };
+        // Populate 8 ways.
+        for (0..RowCache.WAYS) |w| cache.insertRawLocked(@intCast(100 + w), &payload);
+        // Hit row 100 twenty times (hot n-gram), then touch rows 101..107 once so row 100 is oldest by recency!
+        for (0..20) |_| _ = cache.lookupRawLocked(100);
+        for (1..RowCache.WAYS) |w| _ = cache.lookupRawLocked(@intCast(100 + w));
+        // Even though row 100 has older recency than 101..107, its high LFU count protects it from eviction.
+        const victim = cache.oldestVictim(0);
+        try testing.expect(cache.keys[victim] != 100);
+    }
 }

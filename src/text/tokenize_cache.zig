@@ -30,6 +30,9 @@ const chat_mod = @import("../chat.zig");
 pub const TokenizeCache = struct {
     /// Default cap on a single cached entry (key bytes + token IDs). Oversized prompts skip caching.
     pub const DEFAULT_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+    /// Default cap on serialized key bytes so multi-MB multi-turn misses abort in O(N_messages)
+    /// with zero heap allocation or Wyhash churn (long prompts use `PromptTokCache` + `SegmentCache`).
+    pub const DEFAULT_MAX_KEY_BYTES: usize = 512 * 1024;
     /// Default cap on total bytes retained across all resident entries.
     pub const DEFAULT_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
@@ -39,6 +42,8 @@ pub const TokenizeCache = struct {
     capacity: u32,
     /// Maximum bytes for any single entry (key_bytes.len + tokens.len * @sizeOf(u32)).
     max_entry_bytes: usize = DEFAULT_MAX_ENTRY_BYTES,
+    /// Maximum serialized key bytes built by callers before skipping exact-match lookup.
+    max_key_bytes: usize = DEFAULT_MAX_KEY_BYTES,
     /// Maximum aggregate bytes across all resident entries.
     max_total_bytes: usize = DEFAULT_MAX_TOTAL_BYTES,
     /// Current aggregate bytes of all resident entries.
@@ -78,6 +83,7 @@ pub const TokenizeCache = struct {
             .allocator = allocator,
             .capacity = capacity,
             .max_entry_bytes = max_entry_bytes,
+            .max_key_bytes = @min(DEFAULT_MAX_KEY_BYTES, max_entry_bytes),
             .max_total_bytes = max_total_bytes,
         };
     }
@@ -111,7 +117,77 @@ pub const TokenizeCache = struct {
         return (try keyForCapped(allocator, messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final, preserve_thinking, std.math.maxInt(usize))).?;
     }
 
-    /// Like `keyFor`, but aborts and returns `null` if the serialized key would exceed `max_bytes`.
+    /// Exact serialized key byte length computed in O(messages) with zero heap allocation,
+    /// returning `null` if it would exceed `max_bytes`.
+    fn serializedKeyLenCapped(
+        messages: []const chat_mod.Message,
+        tools_json: ?[]const u8,
+        tool_choice_instruction: ?[]const u8,
+        enable_thinking: bool,
+        reasoning_effort: ?[]const u8,
+        continue_final: bool,
+        preserve_thinking: ?bool,
+        max_bytes: usize,
+    ) ?usize {
+        var total: usize = 0;
+        const add = struct {
+            inline fn bytes(acc: *usize, n: usize, limit: usize) bool {
+                if (n > limit or acc.* > limit - n) return false;
+                acc.* += n;
+                return true;
+            }
+            inline fn field(acc: *usize, s: []const u8, limit: usize) bool {
+                return bytes(acc, @sizeOf(u64), limit) and bytes(acc, s.len, limit);
+            }
+        };
+        for (messages) |m| {
+            if (!add.field(&total, m.role, max_bytes)) return null;
+            if (!add.bytes(&total, 1, max_bytes)) return null;
+            if (!add.field(&total, m.content, max_bytes)) return null;
+            if (!add.bytes(&total, 1, max_bytes)) return null;
+            if (m.tool_call_id) |id| if (!add.field(&total, id, max_bytes)) return null;
+            if (!add.bytes(&total, 1, max_bytes)) return null;
+            if (m.reasoning_content) |rc| if (!add.field(&total, rc, max_bytes)) return null;
+            if (!add.bytes(&total, 1, max_bytes)) return null;
+            if (m.task) |task| if (!add.field(&total, task, max_bytes)) return null;
+            if (!add.bytes(&total, 1, max_bytes)) return null;
+            if (m.media_parts) |parts| for (parts) |part| {
+                if (!add.bytes(&total, @sizeOf(@TypeOf(part.at)), max_bytes)) return null;
+                if (!add.field(&total, @tagName(part.kind), max_bytes)) return null;
+            };
+            if (!add.bytes(&total, 1, max_bytes)) return null;
+            if (m.tool_calls) |tcs| {
+                for (tcs) |tc| {
+                    if (!add.field(&total, tc.id, max_bytes)) return null;
+                    if (!add.field(&total, tc.name, max_bytes)) return null;
+                    if (!add.bytes(&total, 1, max_bytes)) return null;
+                    if (!add.field(&total, tc.arguments, max_bytes)) return null;
+                    if (!add.bytes(&total, 1, max_bytes)) return null;
+                }
+            }
+            if (!add.bytes(&total, 1, max_bytes)) return null;
+        }
+        if (tools_json) |t| {
+            if (!add.field(&total, t, max_bytes)) return null;
+        } else if (!add.bytes(&total, "(no-tools)".len, max_bytes)) return null;
+        if (!add.bytes(&total, 1, max_bytes)) return null;
+        if (tool_choice_instruction) |t| {
+            if (!add.field(&total, t, max_bytes)) return null;
+        } else if (!add.bytes(&total, "(no-tc)".len, max_bytes)) return null;
+        if (!add.bytes(&total, 1, max_bytes)) return null;
+        if (!add.bytes(&total, if (enable_thinking) "thinking=on".len else "thinking=off".len, max_bytes)) return null;
+        if (!add.bytes(&total, 1, max_bytes)) return null;
+        if (reasoning_effort) |e| {
+            if (!add.field(&total, e, max_bytes)) return null;
+        } else if (!add.bytes(&total, "(no-effort)".len, max_bytes)) return null;
+        if (!add.bytes(&total, 1, max_bytes)) return null;
+        if (!add.bytes(&total, if (continue_final) "continue=on".len else "continue=off".len, max_bytes)) return null;
+        if (!add.bytes(&total, 1, max_bytes)) return null;
+        if (!add.bytes(&total, if (preserve_thinking) |p| (if (p) "preserve=on".len else "preserve=off".len) else "(no-preserve)".len, max_bytes)) return null;
+        return total;
+    }
+
+    /// Like `keyFor`, but aborts in O(messages) with zero allocations if the serialized key would exceed `max_bytes`.
     pub fn keyForCapped(
         allocator: std.mem.Allocator,
         messages: []const chat_mod.Message,
@@ -123,8 +199,10 @@ pub const TokenizeCache = struct {
         preserve_thinking: ?bool,
         max_bytes: usize,
     ) error{OutOfMemory}!?Key {
+        const exact_len = serializedKeyLenCapped(messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final, preserve_thinking, max_bytes) orelse return null;
         var list = std.ArrayList(u8).empty;
         errdefer list.deinit(allocator);
+        try list.ensureTotalCapacityPrecise(allocator, exact_len);
         const h: Writer = .{ .list = &list, .allocator = allocator, .max_bytes = max_bytes };
         for (messages) |m| {
             h.field(m.role) catch |err| return if (err == error.KeyTooLarge) blk: {
@@ -505,10 +583,31 @@ test "M-47: TokenizeCache bounds per-entry and total byte usage and keyForCapped
     defer a.free(hit3);
     try std.testing.expectEqualSlices(u32, &.{ 9, 10, 11, 12 }, hit3);
 
-    // keyForCapped returns null without allocating an unbounded key buffer.
+    // keyForCapped returns null with ZERO allocations when serialized key exceeds max_bytes.
     const long_msg = [_]chat_mod.Message{.{ .role = "user", .content = "this message easily exceeds a tiny cap" }};
-    const capped = try TokenizeCache.keyForCapped(a, &long_msg, null, null, false, null, false, null, 16);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const capped = try TokenizeCache.keyForCapped(failing.allocator(), &long_msg, null, null, false, null, false, null, 16);
     try std.testing.expectEqual(@as(?TokenizeCache.Key, null), capped);
+}
+
+test "C7: TokenizeCache DEFAULT_MAX_KEY_BYTES skips multi-MB miss key copy with zero heap allocations" {
+    const a = std.testing.allocator;
+    const big = try a.alloc(u8, TokenizeCache.DEFAULT_MAX_KEY_BYTES + 1024);
+    defer a.free(big);
+    @memset(big, 'x');
+    const msgs = [_]chat_mod.Message{.{ .role = "user", .content = big }};
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const res = try TokenizeCache.keyForCapped(failing.allocator(), &msgs, null, null, true, "high", false, false, TokenizeCache.DEFAULT_MAX_KEY_BYTES);
+    try std.testing.expectEqual(@as(?TokenizeCache.Key, null), res);
+
+    // Keys within DEFAULT_MAX_KEY_BYTES still serialize with exact length and bit-exact round-trip.
+    const small_msgs = [_]chat_mod.Message{.{ .role = "user", .content = "exact key parity check" }};
+    const k_uncapped = try TokenizeCache.keyFor(a, &small_msgs, "{\"a\":1}", "auto", true, "low", false, true);
+    defer a.free(k_uncapped.bytes);
+    const k_capped = (try TokenizeCache.keyForCapped(a, &small_msgs, "{\"a\":1}", "auto", true, "low", false, true, TokenizeCache.DEFAULT_MAX_KEY_BYTES)).?;
+    defer a.free(k_capped.bytes);
+    try std.testing.expectEqual(k_uncapped.hash, k_capped.hash);
+    try std.testing.expectEqualSlices(u8, k_uncapped.bytes, k_capped.bytes);
 }
 
 pub fn testKey(messages: []const chat_mod.Message, tools_json: ?[]const u8, tool_choice_instruction: ?[]const u8, enable_thinking: bool, reasoning_effort: ?[]const u8, continue_final: bool, preserve_thinking: ?bool) !u64 {

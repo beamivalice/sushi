@@ -4,6 +4,7 @@
 //! never imported by `dsv41_weights`, `dsv41_mla`, `dsv41_moe`, or `dsv41_model`.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const mlx_pages = @import("../mlx_pages.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const store_mod = @import("dsv41_store.zig");
 const moe_mod = @import("dsv41_moe.zig");
@@ -146,8 +147,16 @@ fn restoreRows(r: *Rows, buf: A, sbuf: A, want: usize, s: S, on_engine: bool) !v
 /// Makes the request's state the restore point `slots` at position `n`, over the first `n` of the request's
 /// token ids (the Engram history). A failure leaves the state reset.
 pub fn restoreState(m: *Model, slots: []const Slot, n: usize, ids: []const u32) !void {
+    return restoreStateWithDspark(m, slots, m.dspark != null, n, ids);
+}
+
+/// Like `restoreState`, allowing checkpoints captured under the opposite `dspark` mode (`saved_has_ds != (m.dspark != null)`):
+/// remaps live trunk window rows `[n - min(n, window), n)` across `window` <-> `window + ring_slack` and ignores/zeroes
+/// optional DSpark stage rings so trunk state is 100% bit-exact.
+pub fn restoreStateWithDspark(m: *Model, slots: []const Slot, saved_has_ds: bool, n: usize, ids: []const u32) !void {
     try moe_mod.pipeDrain(m.pipeCtx());
-    if (slots.len != slotCount(m) or ids.len < n) return error.Dsv41CheckpointMismatch;
+    const expected_slots = store_mod.slotCountFor(&m.cfg, saved_has_ds);
+    if (slots.len != expected_slots or ids.len < n) return error.Dsv41CheckpointMismatch;
     const s = dsv41_model.stateStream(m);
     const owned = if (m.onEngine()) mlx.engine.widePhase() else null;
     defer if (owned) |o| o.end();
@@ -161,13 +170,34 @@ pub fn restoreState(m: *Model, slots: []const Slot, n: usize, ids: []const u32) 
         break :blk try dsv41_model.ensureState(m);
     };
     if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
+    const expected_win_cap = m.cfg.window + (if (saved_has_ds) store_mod.ring_slack else 0);
     for (st.layers, 0..) |*ls, li| {
         const a = slots[2 * li];
         const b = slots[2 * li + 1];
-        if (!present(a[0]) or dim(a[0], 0) != ls.win.cap) return error.Dsv41CheckpointMismatch;
+        if (!present(a[0]) or dim(a[0], 0) != expected_win_cap) return error.Dsv41CheckpointMismatch;
+        if (expected_win_cap == ls.win.cap) {
+            if (m.onEngine()) {
+                try ls.win.writeAll(a[0], s);
+                ls.win.dt = mlx.mlx_array_dtype(a[0]);
+            } else {
+                try store_mod.shareBuf(&ls.win.buf, a[0], .ring);
+                ls.win.dt = mlx.mlx_array_dtype(a[0]);
+            }
+        } else {
+            const src_dt = mlx.mlx_array_dtype(a[0]);
+            ls.win.dt = src_dt;
+            if (m.onEngine()) {
+                @memset(try mlx.engine.hostWritable(ls.win.buf.array), 0);
+            }
+            const src_ring: store_mod.Ring = .{
+                .buf = mlx_pages.InPlace.adopt(a[0], .ring),
+                .cap = expected_win_cap,
+                .width = ls.win.width,
+                .dt = src_dt,
+            };
+            try ls.win.copyRowsFrom(&src_ring, 0, n, s);
+        }
         if (m.onEngine()) {
-            try ls.win.writeAll(a[0], s);
-            ls.win.dt = mlx.mlx_array_dtype(a[0]);
             const r = m.ratio(li);
             if (m.cfg.isKvSource(li) and r > 1) {
                 if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
@@ -184,8 +214,6 @@ pub fn restoreState(m: *Model, slots: []const Slot, n: usize, ids: []const u32) 
                 }
             }
         } else {
-            try store_mod.shareBuf(&ls.win.buf, a[0], .ring);
-            ls.win.dt = mlx.mlx_array_dtype(a[0]);
             try store_mod.shareInto(&ls.pend_kv, a[1]);
             try store_mod.shareInto(&ls.pend_gate, a[2]);
         }
@@ -193,10 +221,14 @@ pub fn restoreState(m: *Model, slots: []const Slot, n: usize, ids: []const u32) 
         if (ls.comp) |*rows| try restoreRows(rows, b[0], b[1], n / r, s, m.onEngine());
         if (ls.idx_k) |*rows| try restoreRows(rows, b[2], b[3], n / r, s, m.onEngine());
     }
-    for (st.ds, 0..) |*ring, si| {
-        const a = slots[2 * st.layers.len + si][0];
-        if (!present(a) or dim(a, 0) != ring.cap) return error.Dsv41CheckpointMismatch;
-        if (m.onEngine()) try ring.writeAll(a, s) else try store_mod.shareBuf(&ring.buf, a, .ring);
+    if (saved_has_ds) {
+        for (st.ds, 0..) |*ring, si| {
+            const a = slots[2 * st.layers.len + si][0];
+            if (!present(a) or dim(a, 0) != ring.cap) return error.Dsv41CheckpointMismatch;
+            if (m.onEngine()) try ring.writeAll(a, s) else try store_mod.shareBuf(&ring.buf, a, .ring);
+        }
+    } else if (m.onEngine()) {
+        for (st.ds) |*ring| @memset(try mlx.engine.hostWritable(ring.buf.array), 0);
     }
     st.n = n;
     st.tp_sync_needed = true;
@@ -295,7 +327,37 @@ pub fn packState(gpa: std.mem.Allocator, m: *Model, st: *const State, scrub: boo
     return out.toOwnedSlice(gpa);
 }
 
+fn packedStateBytes(m: *const Model, st: *const State, pos: usize, has_ds: bool) usize {
+    const win_cap = m.cfg.window + (if (has_ds) store_mod.ring_slack else 0);
+    const win_row_bytes: usize = m.cfg.head_dim * @as(usize, @intCast(@import("../tensor/core.zig").itemSize(m.act)));
+    var total: usize = 0;
+    for (st.layers, 0..) |*ls, li| {
+        const r = m.cfg.ratios[li];
+        const open_want: usize = if (ls.comp != null and r > 1) pos % r else 0;
+        const used_rows: usize = if (r > 0) pos / r else 0;
+        total += win_cap * win_row_bytes;
+        if (open_want > 0) {
+            if (ls.pend_kv_buf) |b| total += store_mod.rowBytes(b, open_want);
+            if (ls.pend_gate_buf) |b| total += store_mod.rowBytes(b, open_want);
+        }
+        if (ls.comp) |rows| if (used_rows > 0) {
+            total += store_mod.rowBytes(rows.buf.array, used_rows);
+            if (rows.pack != null) total += store_mod.rowBytes(rows.sbuf.array, used_rows);
+        };
+        if (ls.idx_k) |rows| if (used_rows > 0) {
+            total += store_mod.rowBytes(rows.buf.array, used_rows);
+            if (rows.pack != null) total += store_mod.rowBytes(rows.sbuf.array, used_rows);
+        };
+    }
+    if (has_ds) {
+        total += m.cfg.n_mtp * m.cfg.window * win_row_bytes;
+    }
+    return total;
+}
+
 /// Unpacks a broadcast state buffer from `packRestoredState` into Rank > 0's `State` at `pos`.
+/// Supports cross-`dspark` transfer snapshots by detecting the source layout from `src.len` and
+/// remapping live trunk window rows across `window` <-> `window + ring_slack`.
 pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32, src: []const u8) !void {
     if (!m.onEngine()) return error.Dsv41RestoreOffEngine;
     try moe_mod.pipeDrain(m.pipeCtx());
@@ -304,14 +366,34 @@ pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32
     defer owned.end();
     errdefer dsv41_model.resetState(m);
     const st = try dsv41_model.ensureState(m);
-    try store_mod.emptyForRestore(st, &m.cfg, m.act, m.dspark != null, true, @max(pos, goal), s);
+    const dst_has_ds = m.dspark != null;
+    try store_mod.emptyForRestore(st, &m.cfg, m.act, dst_has_ds, true, @max(pos, goal), s);
     if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
+    const same_len = packedStateBytes(m, st, pos, dst_has_ds);
+    const src_has_ds: bool = if (src.len == same_len)
+        dst_has_ds
+    else if (src.len == packedStateBytes(m, st, pos, !dst_has_ds))
+        !dst_has_ds
+    else
+        return error.Dsv41CheckpointMismatch;
+    const src_win_cap = m.cfg.window + (if (src_has_ds) store_mod.ring_slack else 0);
+    const win_row_bytes: usize = m.cfg.head_dim * @as(usize, @intCast(@import("../tensor/core.zig").itemSize(m.act)));
+    const src_win_bytes = src_win_cap * win_row_bytes;
     var at: usize = 0;
     for (st.layers, 0..) |*ls, li| {
         const r = m.cfg.ratios[li];
         const open_want: usize = if (ls.comp != null and r > 1) pos % r else 0;
         const used_rows: usize = if (r > 0) pos / r else 0;
-        try copyHostBytes(ls.win.buf.array, src, &at, @intCast(store_mod.arrayBytes(ls.win.buf.array)));
+        if (src_win_cap == ls.win.cap) {
+            try copyHostBytes(ls.win.buf.array, src, &at, @intCast(store_mod.arrayBytes(ls.win.buf.array)));
+        } else {
+            if (at + src_win_bytes > src.len) return error.Dsv41CheckpointMismatch;
+            const dst_raw = try mlx.engine.hostWritable(ls.win.buf.array);
+            const dst_bytes: usize = @intCast(store_mod.arrayBytes(ls.win.buf.array));
+            if (dst_raw.len < dst_bytes) return error.Dsv41CheckpointMismatch;
+            store_mod.Ring.remapHostBytes(dst_raw[0..dst_bytes], ls.win.cap, src[at..][0..src_win_bytes], src_win_cap, pos);
+            at += src_win_bytes;
+        }
         ls.win.dt = m.act;
         if (open_want > 0) {
             const kv_dst = ls.pend_kv_buf orelse return error.Dsv41CheckpointMismatch;
@@ -336,8 +418,18 @@ pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32
             rows.used = used_rows;
         }
     }
-    for (st.ds) |ring| {
-        try copyHostBytes(ring.buf.array, src, &at, @intCast(store_mod.arrayBytes(ring.buf.array)));
+    if (src_has_ds and dst_has_ds) {
+        for (st.ds) |ring| {
+            try copyHostBytes(ring.buf.array, src, &at, @intCast(store_mod.arrayBytes(ring.buf.array)));
+        }
+    } else if (src_has_ds and !dst_has_ds) {
+        const skip_ds = m.cfg.n_mtp * m.cfg.window * win_row_bytes;
+        if (at + skip_ds > src.len) return error.Dsv41CheckpointMismatch;
+        at += skip_ds;
+    } else if (!src_has_ds and dst_has_ds) {
+        for (st.ds) |ring| {
+            @memset(try mlx.engine.hostWritable(ring.buf.array), 0);
+        }
     }
     if (at != src.len) return error.Dsv41CheckpointMismatch;
     if (m.hash != null) {

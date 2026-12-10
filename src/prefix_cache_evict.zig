@@ -726,60 +726,84 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
         pub fn shedCheckpointsToFit(self: *HotPrefixCache) void {
             if (self.max_kv_bytes == 0 or self.current_kv_bytes <= self.max_kv_bytes) return;
-            // Never mutate a checked-out entry (its slot owns its buffers/checkpoints); pick the newest idle entry.
-            var newest_idx: ?usize = null;
-            var newest_used: u64 = 0;
-            for (self.entries.items, 0..) |*e, i| {
-                if (e.checkout != null) continue;
-                if (newest_idx == null or e.last_used > newest_used) {
-                    newest_used = e.last_used;
-                    newest_idx = i;
-                }
-            }
-            const newest = &self.entries.items[newest_idx orelse return];
-            shedRingCheckpoints(self, newest);
-            var cps = newest.ssm_checkpoints orelse return;
-            var n = cps.len;
-            var shed: usize = 0;
-            while (n > 1 and self.current_kv_bytes > self.max_kv_bytes) {
-                const drop = trunk_mod.ssmCheckpointDropIndex(cps[0..n], self.cp_thin, null);
-                if (checkpointHasQsaPooled(&cps[drop])) {
-                    if (drop > 0) {
-                        const had_err = mlx.errorPending();
-                        sliceQsaHistoryOntoCheckpoint(&cps[drop - 1], &cps[drop], cps[drop - 1].pos, types.arraysStream(self.arrays_on)) catch |err| {
-                            mlx.dropLatchedErrorUnless(had_err);
-                            log.warn("  [hot-cache] shed dropped the QSA indexer history: {s}\n", .{@errorName(err)});
-                        };
+            // Never mutate a checked-out entry (its slot owns its buffers/checkpoints); shed oldest idle entries first
+            // so the hottest active conversations keep their fine-grained restore points under RAM pressure.
+            var total_shed: usize = 0;
+            while (self.current_kv_bytes > self.max_kv_bytes) {
+                const bytes_before = self.current_kv_bytes;
+                var victim_idx: ?usize = null;
+                var victim_used: u64 = std.math.maxInt(u64);
+                var victim_prot: bool = true;
+                for (self.entries.items, 0..) |*e, i| {
+                    if (e.checkout != null) continue;
+                    const has_ring = e.ring_cps != null and e.ring_cps.?.len > 0;
+                    const has_ssm = e.ssm_checkpoints != null and e.ssm_checkpoints.?.len > 1;
+                    if (!has_ring and !has_ssm) continue;
+                    const prot = e.hit_count > 0;
+                    const better = if (victim_idx == null)
+                        true
+                    else if (prot != victim_prot)
+                        !prot
+                    else
+                        e.last_used < victim_used;
+                    if (better) {
+                        victim_prot = prot;
+                        victim_used = e.last_used;
+                        victim_idx = i;
                     }
                 }
-                cps[drop].deinit(self.allocator);
-                var k = drop;
-                while (k + 1 < n) : (k += 1) cps[k] = cps[k + 1];
-                // Zero the vacated slot so no live checkpoint alias can survive past `n - 1`.
-                cps[n - 1] = .{ .pos = 0, .layers = &.{} };
-                n -= 1;
-                shed += 1;
-                // What the kept checkpoints hold, the bank a slice moved onto the one below included.
-                rebillCheckpoints(self, newest, checkpointListBytes(cps[0..n]));
-            }
-            if (shed == 0) return;
-            disk_format.shrinkOwned(SSMCheckpoint, self.allocator, &cps, &newest.ssm_checkpoints_cap, n);
-            newest.ssm_checkpoints = if (cps.len > 0) cps else null;
-            if (newest.ssm_checkpoints) |kept_in| {
-                if (types.takeCpsIfQsaBankCap(self.allocator, self.qsa_history_required, kept_in, newest.ssm_checkpoints_cap)) |kept| {
-                    newest.ssm_checkpoints = kept;
-                    n = kept.len;
-                } else {
-                    const leftover = newest.ssm_bytes;
-                    newest.ssm_checkpoints = null;
-                    newest.ssm_checkpoints_cap = 0;
-                    newest.ssm_bytes = 0;
-                    newest.kv_bytes -|= leftover;
-                    self.current_kv_bytes -|= leftover;
-                    n = 0;
+                const target = &self.entries.items[victim_idx orelse break];
+                shedRingCheckpoints(self, target);
+                if (target.ssm_checkpoints) |cps_in| {
+                    var cps = cps_in;
+                    var n = cps.len;
+                    var shed: usize = 0;
+                    while (n > 1 and self.current_kv_bytes > self.max_kv_bytes) {
+                        const drop = trunk_mod.ssmCheckpointDropIndex(cps[0..n], self.cp_thin, null);
+                        if (checkpointHasQsaPooled(&cps[drop])) {
+                            if (drop > 0) {
+                                const had_err = mlx.errorPending();
+                                sliceQsaHistoryOntoCheckpoint(&cps[drop - 1], &cps[drop], cps[drop - 1].pos, types.arraysStream(self.arrays_on)) catch |err| {
+                                    mlx.dropLatchedErrorUnless(had_err);
+                                    log.warn("  [hot-cache] shed dropped the QSA indexer history: {s}\n", .{@errorName(err)});
+                                };
+                            }
+                        }
+                        cps[drop].deinit(self.allocator);
+                        var k = drop;
+                        while (k + 1 < n) : (k += 1) cps[k] = cps[k + 1];
+                        // Zero the vacated slot so no live checkpoint alias can survive past `n - 1`.
+                        cps[n - 1] = .{ .pos = 0, .layers = &.{} };
+                        n -= 1;
+                        shed += 1;
+                        // What the kept checkpoints hold, the bank a slice moved onto the one below included.
+                        rebillCheckpoints(self, target, checkpointListBytes(cps[0..n]));
+                    }
+                    if (shed > 0) {
+                        disk_format.shrinkOwned(SSMCheckpoint, self.allocator, &cps, &target.ssm_checkpoints_cap, n);
+                        target.ssm_checkpoints = if (cps.len > 0) cps else null;
+                        if (target.ssm_checkpoints) |kept_in| {
+                            if (types.takeCpsIfQsaBankCap(self.allocator, self.qsa_history_required, kept_in, target.ssm_checkpoints_cap)) |kept| {
+                                target.ssm_checkpoints = kept;
+                                n = kept.len;
+                            } else {
+                                const leftover = target.ssm_bytes;
+                                target.ssm_checkpoints = null;
+                                target.ssm_checkpoints_cap = 0;
+                                target.ssm_bytes = 0;
+                                target.kv_bytes -|= leftover;
+                                self.current_kv_bytes -|= leftover;
+                                n = 0;
+                            }
+                        }
+                        total_shed += shed;
+                    }
                 }
+                if (self.current_kv_bytes >= bytes_before) break;
             }
-            log.info("  [hot-cache] shed {d} checkpoints to fit the byte budget ({d} kept)\n", .{ shed, n });
+            if (total_shed > 0) {
+                log.info("  [hot-cache] shed {d} checkpoints to fit the byte budget\n", .{total_shed});
+            }
         }
 
         /// While the cache is over its budget, the way `thinRingCps` drops them.
@@ -968,10 +992,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             protect_ids: []const u64,
             reason: []const u8,
         ) u64 {
+            _ = has_tools;
             var own_id: ?u64 = null;
             var reach: usize = 0;
             for (self.entries.items) |*e| {
-                if (e.checkout != null or e.has_tools != has_tools) continue;
+                if (e.checkout != null) continue;
                 if (kv) |k| if (!std.meta.eql(e.quant_config, k)) continue;
                 if (e.id == 0 or std.mem.indexOfScalar(u64, protect_ids, e.id) != null) continue;
                 const entry_start: ?u32 = if (e.media_start) |v| @intCast(@min(v, kv_disk_cache.MediaLimits.UNBOUNDED)) else null;

@@ -809,159 +809,88 @@ pub const BestMatch = struct {
     }
 };
 
-/// Stack histogram of eligible-entry counts per `cache_key`, so the workload-fair victim scan is
-/// two O(n) passes instead of the O(n²) rescan. `cache_key` is a 64-bit hash, so the table is a
-/// small open-addressing map; a list with more distinct keys than slots reports `overflow` and the
-/// caller falls back to the rescan (exact, and never allocates).
-const KeyHistogram = struct {
-    const slots = 256;
-
-    keys: [slots]u64 = @splat(0),
-    counts: [slots]u32 = @splat(0),
-    overflow: bool = false,
-
-    inline fn home(key: u64) usize {
-        // Fibonacci mixing: the low bits of a Wyhash key are already uniform, but a caller's
-        // hand-built key (a small constant) is not.
-        return @intCast((key *% 0x9E37_79B9_7F4A_7C15) >> 56);
-    }
-
-    fn bump(self: *KeyHistogram, key: u64) void {
-        var slot = home(key);
-        var probes: usize = 0;
-        while (probes < slots) : (probes += 1) {
-            if (self.counts[slot] == 0) {
-                self.keys[slot] = key;
-                self.counts[slot] = 1;
-                return;
-            }
-            if (self.keys[slot] == key) {
-                self.counts[slot] += 1;
-                return;
-            }
-            slot = (slot + 1) & (slots - 1);
-        }
-        // Every slot holds a different key: the caller falls back to the exact rescan.
-        self.overflow = true;
-    }
-
-    fn get(self: *const KeyHistogram, key: u64) u32 {
-        var slot = home(key);
-        var probes: usize = 0;
-        while (probes < slots) : (probes += 1) {
-            if (self.counts[slot] == 0) return 0;
-            if (self.keys[slot] == key) return self.counts[slot];
-            slot = (slot + 1) & (slots - 1);
-        }
-        return 0;
-    }
-};
-
-/// The victim scan's selection fold: `count` decides, the older `last_used` breaks a count tie, and
-/// the earlier index breaks a full one (strict comparisons, so the first candidate always wins).
-inline fn offerLru(best: *?usize, best_used: *u64, max_count: *usize, i: usize, count: usize, last_used: u64) void {
-    if (count > max_count.* or (count == max_count.* and last_used < best_used.*)) {
-        max_count.* = count;
-        best_used.* = last_used;
-        best.* = i;
-    }
+/// SLRU victim selection: probationary entries (`hit_count == 0`, or all entries when `E` lacks `hit_count`)
+/// are evicted LRU-first while protected entries (`hit_count > 0`) stay within the protected budget (75% of
+/// eligible entries, at least 1 when `eligible >= 2`). Once protected exceeds its cap or no probationary entry
+/// remains, the oldest protected entry is evicted. Ties break to the earlier index.
+inline fn entryProtected(comptime E: type, e: *const E) bool {
+    return if (comptime @hasField(E, "hit_count")) e.hit_count > 0 else false;
 }
 
-/// Least-recently-used entry index, skipping the one whose `last_used` equals `protect`.
-/// Workload-fair: only entries of the `cache_key` holding the most eligible entries
-/// (`incoming_key` counts as one more) are candidates, so a sweep evicts its own
-/// documents before another workload's conversation. One key = plain LRU.
-/// `E` carries `checkout`, `cache_key` and `last_used`; a checked-out entry owns its buffers
-/// (evicting it frees nothing) and is never a candidate.
+inline fn slruPickVictim(
+    n_eligible: usize,
+    n_prot: usize,
+    prob_best: ?usize,
+    prot_best: ?usize,
+) ?usize {
+    if (n_eligible == 0) return null;
+    if (prob_best) |pb| {
+        const prot_cap: usize = if (n_eligible <= 1) 0 else @max(@as(usize, 1), (n_eligible * 3) / 4);
+        if (n_prot <= prot_cap or prot_best == null) return pb;
+    }
+    return prot_best orelse prob_best;
+}
+
+/// SLRU eviction candidate index, skipping the entry whose `last_used` equals `protect`.
+/// Scan-resistant: multi-hit entries (`hit_count > 0`) sit in the protected tier (up to 75% of eligible
+/// entries) so one-shot scan bursts evict their own probationary entries rather than active sessions.
+/// Checked-out entries own their buffers and are never candidates.
 pub fn lruIndexExcluding(comptime E: type, entries: []const E, protect: ?u64, incoming_key: ?u64) ?usize {
-    var hist: KeyHistogram = .{};
-    for (entries) |*e| {
-        if (e.checkout != null) continue;
-        if (protect) |p| if (e.last_used == p) continue;
-        hist.bump(e.cache_key);
-        if (hist.overflow) return lruIndexExcludingRescan(E, entries, protect, incoming_key);
-    }
-    var best: ?usize = null;
-    var best_used: u64 = std.math.maxInt(u64);
-    var max_count: usize = 0;
+    _ = incoming_key;
+    var n_eligible: usize = 0;
+    var n_prot: usize = 0;
+    var prob_best: ?usize = null;
+    var prob_used: u64 = std.math.maxInt(u64);
+    var prot_best: ?usize = null;
+    var prot_used: u64 = std.math.maxInt(u64);
     for (entries, 0..) |*e, i| {
         if (e.checkout != null) continue;
         if (protect) |p| if (e.last_used == p) continue;
-        var count: usize = hist.get(e.cache_key);
-        if (incoming_key) |k| if (k == e.cache_key) {
-            count += 1;
-        };
-        offerLru(&best, &best_used, &max_count, i, count, e.last_used);
-    }
-    return best;
-}
-
-/// `lruIndexExcluding`'s original O(n²) rescan, kept for the histogram-overflow case.
-fn lruIndexExcludingRescan(comptime E: type, entries: []const E, protect: ?u64, incoming_key: ?u64) ?usize {
-    var best: ?usize = null;
-    var best_used: u64 = std.math.maxInt(u64);
-    var max_count: usize = 0;
-    for (entries, 0..) |*e, i| {
-        if (e.checkout != null) continue;
-        if (protect) |p| {
-            if (e.last_used == p) continue;
-        }
-        var count: usize = if (incoming_key != null and incoming_key.? == e.cache_key) 1 else 0;
-        for (entries) |*o| {
-            if (o.checkout != null or o.cache_key != e.cache_key) continue;
-            if (protect) |p| {
-                if (o.last_used == p) continue;
+        n_eligible += 1;
+        if (entryProtected(E, e)) {
+            n_prot += 1;
+            if (prot_best == null or e.last_used < prot_used) {
+                prot_used = e.last_used;
+                prot_best = i;
             }
-            count += 1;
+        } else {
+            if (prob_best == null or e.last_used < prob_used) {
+                prob_used = e.last_used;
+                prob_best = i;
+            }
         }
-        offerLru(&best, &best_used, &max_count, i, count, e.last_used);
     }
-    return best;
+    return slruPickVictim(n_eligible, n_prot, prob_best, prot_best);
 }
 
-/// Least-recently-used entry index, skipping any entry whose immutable non-zero `id` is in `protect_ids`.
-/// Workload-fair: only entries of the `cache_key` holding the most eligible entries (`incoming_key` counts as
-/// one more) are candidates. Checked-out entries are never candidates.
+/// SLRU eviction candidate index, skipping any entry whose immutable non-zero `id` is in `protect_ids`.
+/// Checked-out entries are never candidates.
 pub fn lruIndexExcludingIds(comptime E: type, entries: []const E, protect_ids: []const u64, incoming_key: ?u64) ?usize {
-    var hist: KeyHistogram = .{};
-    for (entries) |*e| {
-        if (e.checkout != null) continue;
-        if (e.id != 0 and std.mem.indexOfScalar(u64, protect_ids, e.id) != null) continue;
-        hist.bump(e.cache_key);
-        if (hist.overflow) return lruIndexExcludingIdsRescan(E, entries, protect_ids, incoming_key);
-    }
-    var best: ?usize = null;
-    var best_used: u64 = std.math.maxInt(u64);
-    var max_count: usize = 0;
+    _ = incoming_key;
+    var n_eligible: usize = 0;
+    var n_prot: usize = 0;
+    var prob_best: ?usize = null;
+    var prob_used: u64 = std.math.maxInt(u64);
+    var prot_best: ?usize = null;
+    var prot_used: u64 = std.math.maxInt(u64);
     for (entries, 0..) |*e, i| {
         if (e.checkout != null) continue;
         if (e.id != 0 and std.mem.indexOfScalar(u64, protect_ids, e.id) != null) continue;
-        var count: usize = hist.get(e.cache_key);
-        if (incoming_key) |k| if (k == e.cache_key) {
-            count += 1;
-        };
-        offerLru(&best, &best_used, &max_count, i, count, e.last_used);
-    }
-    return best;
-}
-
-/// `lruIndexExcludingIds`'s original O(n²) rescan, kept for the histogram-overflow case.
-fn lruIndexExcludingIdsRescan(comptime E: type, entries: []const E, protect_ids: []const u64, incoming_key: ?u64) ?usize {
-    var best: ?usize = null;
-    var best_used: u64 = std.math.maxInt(u64);
-    var max_count: usize = 0;
-    for (entries, 0..) |*e, i| {
-        if (e.checkout != null) continue;
-        if (e.id != 0 and std.mem.indexOfScalar(u64, protect_ids, e.id) != null) continue;
-        var count: usize = if (incoming_key != null and incoming_key.? == e.cache_key) 1 else 0;
-        for (entries) |*o| {
-            if (o.checkout != null or o.cache_key != e.cache_key) continue;
-            if (o.id != 0 and std.mem.indexOfScalar(u64, protect_ids, o.id) != null) continue;
-            count += 1;
+        n_eligible += 1;
+        if (entryProtected(E, e)) {
+            n_prot += 1;
+            if (prot_best == null or e.last_used < prot_used) {
+                prot_used = e.last_used;
+                prot_best = i;
+            }
+        } else {
+            if (prob_best == null or e.last_used < prob_used) {
+                prob_used = e.last_used;
+                prob_best = i;
+            }
         }
-        offerLru(&best, &best_used, &max_count, i, count, e.last_used);
     }
-    return best;
+    return slruPickVictim(n_eligible, n_prot, prob_best, prot_best);
 }
 
 /// Which of two entries tied on `last_used` is the newest.
@@ -1365,30 +1294,34 @@ test "common prefix: bit-exact scalar parity across lengths, asymmetry, lane off
 
 const EntryStub = struct { checkout: ?usize = null, cache_key: u64 = 0, last_used: u64 };
 
-test "eviction order: the LRU of the key holding the most eligible entries goes" {
+test "eviction order: SLRU evicts oldest probationary first, protects hit-promoted entries up to cap, and ignores cache_key max_cnt" {
+    const SlruStub = struct { cache_key: u64 = 0, last_used: u64 = 0, hit_count: u32 = 0, checkout: ?u8 = null, id: u64 = 0 };
     const key_a: u64 = 0xa;
     const key_b: u64 = 0xb;
-    var entries = [_]EntryStub{
-        .{ .cache_key = key_a, .last_used = 1 },
-        .{ .cache_key = key_b, .last_used = 2 },
-        .{ .cache_key = key_b, .last_used = 3 },
-        .{ .cache_key = key_b, .last_used = 4 },
+    // Active shared-key entries (key_b, hit_count > 0) must NOT be evicted ahead of cold 1-shot (key_a, hit_count == 0).
+    var entries = [_]SlruStub{
+        .{ .cache_key = key_a, .last_used = 10, .hit_count = 0, .id = 1 }, // cold 1-shot, newer last_used
+        .{ .cache_key = key_b, .last_used = 2, .hit_count = 2, .id = 2 }, // hot protected
+        .{ .cache_key = key_b, .last_used = 3, .hit_count = 1, .id = 3 }, // hot protected
+        .{ .cache_key = key_b, .last_used = 4, .hit_count = 3, .id = 4 }, // hot protected
     };
-    try testing.expectEqual(@as(?usize, 1), lruIndexExcluding(EntryStub, &entries, null, key_b));
-    try testing.expectEqual(@as(?usize, 1), lruIndexExcluding(EntryStub, &entries, null, null));
-    // The incoming key counts as one more: A (1 + 1) still loses to B (3 + 0).
-    try testing.expectEqual(@as(?usize, 1), lruIndexExcluding(EntryStub, &entries, null, key_a));
-    try testing.expectEqual(@as(?usize, 2), lruIndexExcluding(EntryStub, &entries, 2, key_b));
+    // 3 protected <= prot_cap (4*3/4 = 3), 1 probationary -> probationary entry 0 goes first!
+    try testing.expectEqual(@as(?usize, 0), lruIndexExcluding(SlruStub, &entries, null, key_b));
+    try testing.expectEqual(@as(?usize, 0), lruIndexExcluding(SlruStub, &entries, null, null));
+    // Protect entry 0 by last_used: all remaining eligible are protected -> oldest protected (idx 1) goes.
+    try testing.expectEqual(@as(?usize, 1), lruIndexExcluding(SlruStub, &entries, 10, key_b));
+    // Check out entry 0 and 1: oldest remaining protected (idx 2) goes.
+    entries[0].checkout = 1;
     entries[1].checkout = 7;
-    try testing.expectEqual(@as(?usize, 2), lruIndexExcluding(EntryStub, &entries, null, key_b));
+    try testing.expectEqual(@as(?usize, 2), lruIndexExcluding(SlruStub, &entries, null, key_b));
+    entries[0].checkout = null;
     entries[1].checkout = null;
-    for (&entries) |*e| e.cache_key = 0;
-    try testing.expectEqual(@as(?usize, 0), lruIndexExcluding(EntryStub, &entries, null, 0));
+    // When all entries are checked out, no victim exists.
     for (&entries) |*e| e.checkout = 1;
-    try testing.expectEqual(@as(?usize, null), lruIndexExcluding(EntryStub, &entries, null, null));
+    try testing.expectEqual(@as(?usize, null), lruIndexExcluding(SlruStub, &entries, null, null));
 }
 
-test "eviction order: a tie in count goes to the older entry, then to the earlier one" {
+test "eviction order: plain entries without hit_count follow global LRU with earlier-index tie break" {
     var entries = [_]EntryStub{
         .{ .cache_key = 1, .last_used = 9 },
         .{ .cache_key = 2, .last_used = 5 },
@@ -1431,71 +1364,88 @@ test "lruIndexExcludingIds protects every listed entry id regardless of last_use
     try testing.expectEqual(@as(?usize, null), lruIndexExcludingIds(IdStub, &entries, &.{ 10, 20, 30 }, null));
 }
 
-// The O(n) histogram victim scan must agree with the O(n²) rescan on every shape, including the
-// `want_count == 0` case (an eligible entry whose key has no other member still wins), full ties,
-// checked-out entries, and a key set wide enough to overflow the stack histogram.
-test "lruIndexExcluding: histogram scan matches the rescan over edge lengths and adversarial shapes" {
+test "lruIndexExcluding: SLRU scan-burst hit-rate parity (4 active shared-key sessions survive 20-req 1-shot bursts)" {
     const t = std.testing;
-    const a = t.allocator;
-    const Stub = struct { checkout: ?u8 = null, cache_key: u64 = 0, last_used: u64 = 0, id: u64 = 0 };
-    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 512 };
-    var prng = std.Random.DefaultPrng.init(0x5eed_0f1e);
-    const rnd = prng.random();
-    for (lens) |n| {
-        const entries = try a.alloc(Stub, n);
-        defer a.free(entries);
-        for (0..6) |shape| {
-            for (entries, 0..) |*e, i| {
-                e.* = switch (shape) {
-                    // one key: plain LRU
-                    0 => .{ .cache_key = 0, .last_used = i, .id = i + 1 },
-                    // every key distinct: every count is 0 or 1
-                    1 => .{ .cache_key = i, .last_used = i, .id = i + 1 },
-                    // two keys, all ties on last_used
-                    2 => .{ .cache_key = i % 2, .last_used = 0, .id = i + 1 },
-                    // descending last_used with a third of the entries checked out
-                    3 => .{ .checkout = if (i % 3 == 0) @as(u8, 1) else null, .cache_key = i % 3, .last_used = n - i, .id = i + 1 },
-                    // random keys and times, a non-zero id on every entry
-                    4 => .{ .checkout = if (rnd.boolean()) @as(u8, 1) else null, .cache_key = rnd.uintLessThan(u64, 4), .last_used = rnd.uintLessThan(u64, 4), .id = i + 1 },
-                    // more distinct keys than the histogram has slots
-                    else => .{ .cache_key = rnd.int(u64), .last_used = rnd.int(u64), .id = i + 1 },
-                };
-            }
-            for ([_]?u64{ null, 0, 1, 2, 3 }) |protect| {
-                for ([_]?u64{ null, 0, 1, 2 }) |incoming| {
-                    try t.expectEqual(
-                        lruIndexExcludingRescan(Stub, entries, protect, incoming),
-                        lruIndexExcluding(Stub, entries, protect, incoming),
-                    );
+    const SimEntry = struct { id: u64, cache_key: u64 = 0, last_used: u64 = 0, hit_count: u32 = 0, checkout: ?u8 = null };
+    const cap: usize = 16;
+    var cache: std.ArrayList(SimEntry) = .empty;
+    defer cache.deinit(t.allocator);
+
+    var clock: u64 = 0;
+    var active_hits: usize = 0;
+    var active_lookups: usize = 0;
+    var next_oneshot: u64 = 1000;
+
+    // Warm 4 active sessions sharing one system-prompt cache_key (2 turns each so they promote to protected).
+    for (0..2) |_| {
+        for (1..5) |sid| {
+            clock += 1;
+            var found = false;
+            for (cache.items) |*e| {
+                if (e.id == sid) {
+                    e.last_used = clock;
+                    e.hit_count += 1;
+                    found = true;
+                    break;
                 }
             }
-            // Every entry carries a non-zero id, so `protect_ids` really filters.
-            for ([_]usize{ 0, 1, 4, 16 }) |plen| {
-                const pids = try a.alloc(u64, plen);
-                defer a.free(pids);
-                for (pids, 0..) |*v, i| v.* = i * 3 + 1;
-                for ([_]?u64{ null, 0, 1 }) |incoming| {
-                    try t.expectEqual(
-                        lruIndexExcludingIdsRescan(Stub, entries, pids, incoming),
-                        lruIndexExcludingIds(Stub, entries, pids, incoming),
-                    );
+            if (!found) try cache.append(t.allocator, .{ .id = sid, .cache_key = 0xAA, .last_used = clock, .hit_count = 0 });
+        }
+    }
+
+    // Interleave 20-request 1-shot scan bursts between rounds of the 4 active sessions.
+    for (0..5) |_| {
+        for (0..20) |_| {
+            clock += 1;
+            if (cache.items.len >= cap) {
+                const victim = lruIndexExcluding(SimEntry, cache.items, null, 0).?;
+                _ = cache.swapRemove(victim);
+            }
+            next_oneshot += 1;
+            try cache.append(t.allocator, .{ .id = next_oneshot, .cache_key = next_oneshot, .last_used = clock, .hit_count = 0 });
+        }
+        for (1..5) |sid| {
+            active_lookups += 1;
+            clock += 1;
+            var found = false;
+            for (cache.items) |*e| {
+                if (e.id == sid) {
+                    e.last_used = clock;
+                    e.hit_count += 1;
+                    active_hits += 1;
+                    found = true;
+                    break;
                 }
+            }
+            if (!found) {
+                if (cache.items.len >= cap) {
+                    const victim = lruIndexExcluding(SimEntry, cache.items, null, 0xAA).?;
+                    _ = cache.swapRemove(victim);
+                }
+                try cache.append(t.allocator, .{ .id = sid, .cache_key = 0xAA, .last_used = clock, .hit_count = 0 });
             }
         }
     }
+    // Every single one of the 4 active sessions must survive all five 20-request scan bursts (100% hit rate).
+    try t.expectEqual(active_lookups, active_hits);
 }
 
-test "lruIndexExcluding: an entry whose key has no other member is still a candidate (want_count 0)" {
-    const Stub = struct { checkout: ?u8 = null, cache_key: u64 = 0, last_used: u64 = 0 };
-    // Every key distinct: each count is 0, so the scalar's `max_count = 0` seed lets the oldest win.
-    const entries = [_]Stub{
-        .{ .cache_key = 7, .last_used = 9 },
-        .{ .cache_key = 8, .last_used = 4 },
-        .{ .cache_key = 9, .last_used = 6 },
-    };
-    try testing.expectEqual(@as(?usize, 1), lruIndexExcluding(Stub, &entries, null, null));
-    // The incoming key adds one to its own count, so key 9 now holds two and wins.
-    try testing.expectEqual(@as(?usize, 2), lruIndexExcluding(Stub, &entries, null, 9));
+test "lruIndexExcluding: protected-tier cap prevents stale protected entries from starving new sessions" {
+    const t = std.testing;
+    const Stub = struct { checkout: ?u8 = null, cache_key: u64 = 0, last_used: u64 = 0, hit_count: u32 = 0, id: u64 = 0 };
+    // 13 protected + 3 probationary (n_eligible = 16, prot_cap = 12): protected exceeds cap -> oldest protected (idx 0) goes.
+    var entries: [16]Stub = undefined;
+    for (&entries, 0..) |*e, i| {
+        e.* = .{
+            .id = i + 1,
+            .last_used = i + 1,
+            .hit_count = if (i < 13) 5 else 0,
+        };
+    }
+    try t.expectEqual(@as(?usize, 0), lruIndexExcluding(Stub, &entries, null, null));
+    try t.expectEqual(@as(?usize, 0), lruIndexExcludingIds(Stub, &entries, &.{}, null));
+    // Protecting id 1 skips idx 0: still 12 protected out of 15 eligible (prot_cap = 11) -> idx 1 goes.
+    try t.expectEqual(@as(?usize, 1), lruIndexExcludingIds(Stub, &entries, &.{1}, null));
 }
 
 const TestWords = struct {

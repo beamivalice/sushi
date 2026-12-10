@@ -387,7 +387,10 @@ pub const PromptTokCache = struct {
                 best_entry_idx = ei;
                 best_boundary_idx = bi;
                 best_split_byte = split_byte;
-                best_strict_ext = (lcp == e.bytes.len and text.bytes.len > e.bytes.len);
+                // Trigger in-place session replacement when LCP covers >= 50% of the matched entry
+                // and new suffix bytes follow (handles both strict extensions and `preserve_thinking=false`
+                // think-stripped turns without letting a shorter strict-prefix probe overwrite a deeper session).
+                best_strict_ext = (e.bytes.len > 0 and lcp * 2 >= e.bytes.len and lcp < text.bytes.len);
             }
         }
 
@@ -477,14 +480,14 @@ pub const PromptTokCache = struct {
             }
         }
 
-        // Strict-extension in-place replacement: if `replace_entry_id` is still present
-        // and `owned_bytes` strictly extends it in bytes and origins, upgrade that slot in place.
+        // Session in-place replacement: if `replace_entry_id` is still present and `owned_bytes`
+        // shares >= 50% of its `(byte, origin)` prefix with new suffix bytes (handling both strict
+        // multi-turn extensions and `preserve_thinking=false` think-stripped turns), upgrade that slot in place.
         if (replace_entry_id) |target_id| {
             for (self.entries.items) |*e| {
                 if (e.id != target_id) continue;
-                if (owned_bytes.len > e.bytes.len and
-                    commonByteAndOriginPrefix(e.bytes, e.origin, e.runs, owned_bytes, compact_origin, owned_runs) == e.bytes.len)
-                {
+                const lcp = commonByteAndOriginPrefix(e.bytes, e.origin, e.runs, owned_bytes, compact_origin, owned_runs);
+                if (e.bytes.len > 0 and lcp * 2 >= e.bytes.len and lcp < owned_bytes.len) {
                     self.total_bytes -|= e.mem_bytes;
                     self.freeEntry(e);
                     self.counter += 1;
@@ -1057,7 +1060,7 @@ fn lookupNaiveRef(
             best_entry_idx = ei;
             best_boundary_idx = bi;
             best_split_byte = split_byte;
-            best_strict_ext = (lcp == e.bytes.len and text.bytes.len > e.bytes.len);
+            best_strict_ext = (e.bytes.len > 0 and lcp * 2 >= e.bytes.len and lcp < text.bytes.len);
         }
     }
     if (best_entry_idx) |ei| {
@@ -1218,4 +1221,85 @@ test "prompt_tok_cache: O(1) boundary-suffix prefilter exact parity across K=32 
         defer freeLookupResult(a, got);
         try expectLookupEqual(want, got);
     }
+}
+
+test "C7: PromptTokCache replaces think-stripped sessions in place when lcp >= 50% (saves RAM and prevents eviction)" {
+    const a = testing.allocator;
+    const sig: u64 = 0xC7_516;
+    var cache = PromptTokCache.initWithConfig(a, .{
+        .capacity = 32,
+        .max_entry_bytes = 256 * 1024,
+        .max_total_bytes = 256 * 1024,
+        .min_prompt_bytes = 0,
+        .min_reuse_bytes = 16,
+    });
+    defer cache.deinit();
+
+    var dummy: u8 = 0;
+    // Simulate 4 concurrent sessions × 15 turns with `preserve_thinking=false`:
+    // each turn strips the prior turn's `<think>...</think>` tail and appends a new turn.
+    const n_sess: usize = 4;
+    const n_turns: usize = 15;
+    var history: [n_sess]std.ArrayList(u8) = .{ .empty, .empty, .empty, .empty };
+    defer for (&history) |*h| h.deinit(a);
+    for (0..n_sess) |si| {
+        const header = try std.fmt.allocPrint(a, "<|im_start|>system\nSession {d} shared instructions payload padding 0123456789abcdef<|im_end|>\n", .{si});
+        defer a.free(header);
+        try history[si].appendSlice(a, header);
+    }
+
+    var prefix_hits: usize = 0;
+    for (0..n_turns) |turn| {
+        for (0..n_sess) |si| {
+            const turn_body = try std.fmt.allocPrint(a, "<|im_start|>user\nturn {d} request text<|im_end|>\n<|im_start|>assistant\n", .{turn});
+            defer a.free(turn_body);
+            try history[si].appendSlice(a, turn_body);
+
+            const think_tail = "<think>verbose chain of thought block</think>final answer<|im_end|>\n";
+            var full_prompt: std.ArrayList(u8) = .empty;
+            defer full_prompt.deinit(a);
+            try full_prompt.appendSlice(a, history[si].items);
+            try full_prompt.appendSlice(a, think_tail);
+
+            var toks: std.ArrayList(u32) = .empty;
+            defer toks.deinit(a);
+            var bnds: std.ArrayList(Boundary) = .empty;
+            defer bnds.deinit(a);
+            const marker = "<|im_end|>\n";
+            var pos: usize = 0;
+            while (std.mem.indexOfPos(u8, full_prompt.items, pos, marker)) |m_idx| {
+                const end = m_idx + marker.len;
+                for (full_prompt.items[pos..end]) |b| try toks.append(a, b);
+                try bnds.append(a, .{ .byte_start = @intCast(m_idx), .byte_end = @intCast(end), .tok_end = @intCast(toks.items.len) });
+                pos = end;
+            }
+            for (full_prompt.items[pos..]) |b| try toks.append(a, b);
+
+            const res = try cache.lookup(a, sig, .{ .bytes = full_prompt.items }, 16, true, &dummy, alwaysSafe);
+            var replace_id: ?u64 = null;
+            switch (res) {
+                .prefix => |hit| {
+                    defer a.free(hit.prefix_tokens);
+                    defer a.free(hit.prefix_boundaries);
+                    prefix_hits += 1;
+                    // Verify bit-exact prefix token parity against the full tokenization!
+                    try testing.expectEqualSlices(u32, toks.items[0..hit.prefix_tokens.len], hit.prefix_tokens);
+                    if (hit.strict_extension) replace_id = hit.entry_id;
+                },
+                .exact => |ex| a.free(ex),
+                .miss => {},
+            }
+            try cache.put(sig, .{ .bytes = full_prompt.items }, toks.items, bnds.items, replace_id);
+
+            // Commit stripped answer (no `<think>...</think>`) to history for the next turn.
+            try history[si].appendSlice(a, "final answer<|im_end|>\n");
+        }
+    }
+
+    const st = cache.statsSnapshot();
+    // All 4 sessions must occupy at most 4 slots (1 per session via in-place replacement), NOT 4 * 15 = 60!
+    try testing.expectEqual(n_sess, st.entries);
+    try testing.expectEqual(@as(usize, n_sess * (n_turns - 1)), prefix_hits);
+    try testing.expectEqual(@as(u64, n_sess * (n_turns - 1)), st.in_place_updates);
+    try testing.expectEqual(@as(u64, 0), st.evictions);
 }

@@ -1188,6 +1188,7 @@ pub fn Controller(comptime B: type, comptime A: type) type {
         /// Reads SSD entry `idx`'s point at `pos` whole into `m`'s state.
         pub fn restoreDiskInto(d: B.Disk, m: A.Model, target_cache: B.KVCache, idx: usize, pos: u32, ids: []const u32) !void {
             var into: A.DiskInto = .{ .m = m };
+            defer if (comptime @hasDecl(A.DiskInto, "deinit")) into.deinit();
             const job = try A.planDiskInto(d, m, target_cache, idx, pos, &into);
             defer job.deinit();
             while (try job.step(std.math.maxInt(u64))) {}
@@ -1225,6 +1226,7 @@ pub fn Controller(comptime B: type, comptime A: type) type {
             fn finish(ctx: *anyopaque, failed: ?anyerror) ?B.LookupResult {
                 const job: *DiskJob = @ptrCast(@alignCast(ctx));
                 defer B.cacheAllocator(job.hc).destroy(job);
+                defer if (comptime @hasDecl(A.DiskInto, "deinit")) job.into.deinit();
                 defer job.point.deinit();
                 const sw = B.beginTimer(job.d);
                 const cap = B.uncapEngine();
@@ -1270,6 +1272,7 @@ pub fn Controller(comptime B: type, comptime A: type) type {
             };
             job.* = .{ .hc = hc, .d = d, .m = m, .target_cache = target_cache, .ids = prompt_ids, .entry_id = entry_id, .into = .{ .m = m }, .point = undefined };
             job.point = A.planDiskInto(d, m, target_cache, hm.idx, hm.cp, &job.into) catch |err| {
+                if (comptime @hasDecl(A.DiskInto, "deinit")) job.into.deinit();
                 alloc.destroy(job);
                 diskRestoreFailed(d, m, target_cache, entry_id, err, refusals, latch);
                 return null;
@@ -1469,8 +1472,9 @@ pub fn PointPrefix(comptime Spec: type) type {
             pub const Serve = struct { pos: usize, point: ?*const LivePoint };
 
             pub fn servesIdx(self: *const Live, r: *const RequestT, want: kv_quant_mod.KVQuantConfig, prompt: []const u32, has_tools: bool, media_cap: usize) ?LiveMatch {
+                _ = has_tools;
                 const tokens = self.tokens.items;
-                if (self.epoch != r.epoch or tokens.len == 0 or prompt.len < 2 or self.has_tools != has_tools) return null;
+                if (self.epoch != r.epoch or tokens.len == 0 or prompt.len < 2) return null;
                 if (r.kv.scheme != want.scheme or r.kv.bits != want.bits or r.kv.group_size != want.group_size) return null;
                 const limit = restoreLimit(sharedPrefixLen(tokens, prompt), null, prompt.len, media_cap);
                 if (self.version == r.version and r.pos > 0 and r.pos <= limit) return .{ .pos = r.pos, .point_idx = null };

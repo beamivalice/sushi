@@ -274,6 +274,8 @@ pub const Entry = struct {
     snapshot_gen: u64 = 0,
     snapshot: KVCacheSnapshot,
     last_used: u64,
+    /// Number of successful RAM hits / in-place session extensions; `> 0` promotes the entry into SLRU protected tier.
+    hit_count: u32 = 0,
     quant_config: kv_quant.KVQuantConfig,
     spill_durable: bool = false,
     /// True when this RAM entry has changes not yet persisted to the SSD tier (lazy/on-eviction persistence).

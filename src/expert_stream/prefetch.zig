@@ -564,9 +564,20 @@ pub const Prefetcher = struct {
             for (want[0..wanted]) |expert| {
                 if (gl.groups.groupOf(expert) == resolved) try local.append(allocator, expert - gl.groups.base[resolved]);
             }
-            resolutions[resolved] = try gl.caches[resolved].resolve(allocator, local.items);
+            resolutions[resolved] = try gl.caches[resolved].resolvePrefetch(allocator, local.items);
             resolved += 1;
             if (resolutions[resolved - 1].workspace) return error.PrefetchTooWide;
+        }
+
+        var admitted_experts: usize = 0;
+        for (resolutions[0..count]) |resolution| {
+            for (resolution.bindings) |binding| {
+                if (!binding.hit and binding.slot != null) admitted_experts += 1;
+            }
+        }
+        if (admitted_experts == 0) {
+            _ = txn.commit();
+            return;
         }
 
         const slab_set = try txn.beginSlabs(layer.slabs, .all);
@@ -576,9 +587,10 @@ pub const Prefetcher = struct {
         for (resolutions[0..count], 0..) |resolution, g| {
             for (resolution.bindings) |binding| {
                 if (binding.hit) continue;
+                const slot = binding.slot orelse continue;
                 for (0..n) |ci| {
                     const source = self.host.store.spanAt(job.layer, gl.groups.base[g] + binding.expert, ci);
-                    const dst = gl.cacheRegion(&layer.slabs[ci], g, ci, binding.slot orelse return error.ExpertBindingMissing);
+                    const dst = gl.cacheRegion(&layer.slabs[ci], g, ci, slot);
                     try spans.append(allocator, gl.fillSpan(source, dst, g, ci));
                 }
             }
@@ -592,12 +604,12 @@ pub const Prefetcher = struct {
         try txn.retireSet(slab_set);
         for (resolutions[0..count], 0..) |resolution, g| {
             for (resolution.bindings) |binding| {
-                if (!binding.hit) gl.caches[g].markReady(binding.slot.?);
+                if (!binding.hit) if (binding.slot) |slot| gl.caches[g].markReady(slot);
             }
         }
         _ = txn.commit();
         _ = self.jobs_run.fetchAdd(1, .monotonic);
-        _ = self.experts_read.fetchAdd(wanted, .monotonic);
+        _ = self.experts_read.fetchAdd(admitted_experts, .monotonic);
     }
 };
 

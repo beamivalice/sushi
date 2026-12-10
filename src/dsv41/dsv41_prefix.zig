@@ -254,15 +254,42 @@ fn captureLive(allocator: std.mem.Allocator, m: *model.Model, p: *const LivePoin
 }
 
 /// Makes the request's state `cp` over the first `cp.pos` of `ids`; the checkpoint's arrays are shared.
+/// Accepts checkpoints written with either `dspark` on or off, remapping trunk window rings across
+/// `window` <-> `window + ring_slack` and ignoring/zeroing optional DSpark stage rings.
 pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []const u32) !void {
-    const base_slots = dsv41_snapshot.slotCount(m);
-    if (cp.layers.len < 2 * base_slots or cp.layers.len % 2 != 0) return error.Dsv41CheckpointMismatch;
+    if (cp.layers.len % 2 != 0) return error.Dsv41CheckpointMismatch;
     const total_slots = cp.layers.len / 2;
-    const extra = total_slots - base_slots;
-    if (m.loop) |lp| {
-        if (extra != lp.extraLayers()) return error.Dsv41CheckpointMismatch;
-    } else if (model.currentState(m) catch null) |cur| {
-        if (cur.extra_rings.len > 0 and extra != cur.extra_rings.len) return error.Dsv41CheckpointMismatch;
+    const cur_has_ds = m.dspark != null;
+    const expected_extra: ?usize = if (m.loop) |lp|
+        lp.extraLayers()
+    else if (model.currentState(m) catch null) |cur|
+        (if (cur.extra_rings.len > 0) cur.extra_rings.len else null)
+    else
+        null;
+
+    const cur_base = store.slotCountFor(&m.cfg, cur_has_ds);
+    const alt_base = store.slotCountFor(&m.cfg, !cur_has_ds);
+    const saved_has_ds: bool = blk: {
+        if (cp.layers.len >= 2 and store.present(cp.layers[0].conv_state)) {
+            const w0 = store.dim(cp.layers[0].conv_state, 0);
+            if (w0 == m.cfg.window) break :blk false;
+            if (w0 == m.cfg.window + cfg_mod.ring_slack) break :blk true;
+            return error.Dsv41CheckpointMismatch;
+        }
+        if (expected_extra) |exp_e| {
+            if (total_slots == cur_base + exp_e) break :blk cur_has_ds;
+            if (m.cfg.n_mtp > 0 and total_slots == alt_base + exp_e) break :blk !cur_has_ds;
+            return error.Dsv41CheckpointMismatch;
+        }
+        if (total_slots == cur_base) break :blk cur_has_ds;
+        if (m.cfg.n_mtp > 0 and total_slots == alt_base) break :blk !cur_has_ds;
+        return error.Dsv41CheckpointMismatch;
+    };
+    const saved_base = store.slotCountFor(&m.cfg, saved_has_ds);
+    if (total_slots < saved_base) return error.Dsv41CheckpointMismatch;
+    const extra = total_slots - saved_base;
+    if (expected_extra) |exp_e| {
+        if (extra != exp_e) return error.Dsv41CheckpointMismatch;
     }
     const slots = try m.gpa.alloc(store.Slot, total_slots);
     defer m.gpa.free(slots);
@@ -271,23 +298,39 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
         const hi = cp.layers[2 * i + 1];
         sl.* = .{ lo.conv_state, lo.ssm_state, hi.conv_state, hi.ssm_state };
     }
-    const expected_cap = m.extraRingWindow() + (if (m.dspark != null) cfg_mod.ring_slack else 0);
-    for (slots[base_slots..]) |sl| {
-        if (!store.present(sl[0]) or store.dim(sl[0], 0) != expected_cap or store.dim(sl[0], 1) != m.cfg.head_dim) {
+    const expected_src_extra_cap = m.extraRingWindow() + (if (saved_has_ds) cfg_mod.ring_slack else 0);
+    const expected_dst_extra_cap = m.extraRingWindow() + (if (cur_has_ds) cfg_mod.ring_slack else 0);
+    for (slots[saved_base..]) |sl| {
+        if (!store.present(sl[0]) or store.dim(sl[0], 0) != expected_src_extra_cap or store.dim(sl[0], 1) != m.cfg.head_dim) {
             return error.Dsv41CheckpointMismatch;
         }
         if (m.onEngine() and mlx.mlx_array_dtype(sl[0]) != m.act) return error.Dsv41CheckpointMismatch;
     }
     errdefer dsv41_model.resetState(m);
-    try dsv41_snapshot.restoreState(m, slots[0..base_slots], cp.pos, ids);
+    try dsv41_snapshot.restoreStateWithDspark(m, slots[0..saved_base], saved_has_ds, cp.pos, ids);
     if (extra > 0) {
         const st = try model.ensureState(m);
         const s = model.stateStream(m);
         if (st.extra_rings.len == 0) {
-            try st.initExtraRings(extra, expected_cap, m.cfg.head_dim, mlx.mlx_array_dtype(slots[base_slots][0]), s);
-            if (m.onEngine()) try store.ensureFixedOwners(st, &m.cfg, m.act, m.dspark != null, s);
+            try st.initExtraRings(extra, expected_dst_extra_cap, m.cfg.head_dim, mlx.mlx_array_dtype(slots[saved_base][0]), s);
+            if (m.onEngine()) try store.ensureFixedOwners(st, &m.cfg, m.act, cur_has_ds, s);
         }
-        try store.restoreExtraSlots(st, slots[base_slots..], m.onEngine(), s);
+        if (expected_src_extra_cap == expected_dst_extra_cap) {
+            try store.restoreExtraSlots(st, slots[saved_base..], m.onEngine(), s);
+        } else {
+            for (st.extra_rings, slots[saved_base..]) |*ls, sl| {
+                const src_dt = mlx.mlx_array_dtype(sl[0]);
+                ls.win.dt = src_dt;
+                if (m.onEngine()) @memset(try mlx.engine.hostWritable(ls.win.buf.array), 0);
+                const src_ring: store.Ring = .{
+                    .buf = mlx_pages.InPlace.adopt(sl[0], .ring),
+                    .cap = expected_src_extra_cap,
+                    .width = ls.win.width,
+                    .dt = src_dt,
+                };
+                try ls.win.copyRowsFrom(&src_ring, 0, cp.pos, s);
+            }
+        }
     }
 }
 
@@ -483,7 +526,8 @@ pub const Live = struct {
 
     /// `pick` over `st`, the state the record would be rolled back in.
     pub fn pickIn(self: *const Live, st: *const store.State, prompt: []const u32, has_tools: bool, media_cap: usize) ?usize {
-        if (!self.ready or self.state_id != st.id or self.has_tools != has_tools) return null;
+        _ = has_tools;
+        if (!self.ready or self.state_id != st.id) return null;
         const limit = prefix_controller.restoreLimit(prefix_controller.sharedPrefixLen(self.tokens, prompt), st.n, prompt.len, media_cap);
         return prefix_controller.bestPointAtOrBelow(self.points.items, limit);
     }
@@ -547,10 +591,11 @@ pub fn markRows(cache: *transformer.KVCache, s: mlx.mlx_stream) !void {
     e.initialized = true;
 }
 
-/// Names the stored layout for the SSD cache namespace: a restore point written under another layout, or
-/// with a different set of slots, is never read.
+/// Names the canonical trunk layout for the SSD cache namespace: trunk MLA/KV rows are identical whether DSpark
+/// drafting is enabled or disabled, so both modes share `"dsv41-state-v6"` and remap window slack on cross-mode restore.
 pub fn namespaceTag(dspark: bool) []const u8 {
-    return if (dspark) "dsv41-state-v6-dspark" else "dsv41-state-v6";
+    _ = dspark;
+    return "dsv41-state-v6";
 }
 
 /// Tokens of compressed rows and index keys one `g<n>` segment of an SSD entry holds.
@@ -775,26 +820,123 @@ pub fn rollbackLive(
 }
 
 /// Where a point's arrays land in the request's state, and the rows each took.
+/// Supports cross-`dspark` SSD restores (`saved_has_ds != (m.dspark != null)`) by staging mismatched-capacity
+/// window rings into temporary host buffers that `installDisk` remaps into `st`'s ring slots.
 const Into = struct {
     m: State,
     counts: [2 * (2 * cfg_mod.max_layers + cfg_mod.max_targets)][2]usize = @splat(.{ 0, 0 }),
     failed: ?anyerror = null,
+    saved_has_ds: bool = false,
+    cross_dspark: bool = false,
+    remap_wins: [cfg_mod.max_layers]?[]u8 = @splat(null),
+    remap_src_cap: usize = 0,
+    remap_extra: ?[]?[]u8 = null,
+    remap_extra_src_cap: usize = 0,
+
+    pub fn deinit(self: *Into) void {
+        for (&self.remap_wins) |*slot| {
+            if (slot.*) |buf| self.m.gpa.free(buf);
+            slot.* = null;
+        }
+        if (self.remap_extra) |extras| {
+            for (extras) |slot| if (slot) |buf| self.m.gpa.free(buf);
+            self.m.gpa.free(extras);
+            self.remap_extra = null;
+        }
+    }
+
+    fn onMeta(ctx: *anyopaque, file_layers: usize) anyerror!void {
+        const self: *Into = @ptrCast(@alignCast(ctx));
+        const cur_has_ds = self.m.dspark != null;
+        const extra = if (model.currentState(self.m) catch null) |st| st.extra_rings.len else 0;
+        const cur_layers = 2 * store.slotCountWithExtra(&self.m.cfg, cur_has_ds, extra);
+        if (file_layers == cur_layers) {
+            self.saved_has_ds = cur_has_ds;
+            self.cross_dspark = false;
+            return;
+        }
+        const alt_layers = 2 * store.slotCountWithExtra(&self.m.cfg, !cur_has_ds, extra);
+        if (self.m.cfg.n_mtp > 0 and file_layers == alt_layers) {
+            self.saved_has_ds = !cur_has_ds;
+            self.cross_dspark = true;
+            self.remap_src_cap = self.m.cfg.window + (if (self.saved_has_ds) cfg_mod.ring_slack else 0);
+            self.remap_extra_src_cap = self.m.extraRingWindow() + (if (self.saved_has_ds) cfg_mod.ring_slack else 0);
+            if (extra > 0) {
+                const extras = try self.m.gpa.alloc(?[]u8, extra);
+                @memset(extras, null);
+                self.remap_extra = extras;
+            }
+            return;
+        }
+        return self.fail(error.Dsv41CheckpointMismatch);
+    }
+
+    fn allocRingStage(self: *Into, target: *?[]u8, expected_rows: usize, dtype: mlx.mlx_dtype, want_dt: mlx.mlx_dtype, shape: []const c_int, width: usize) ![]u8 {
+        if (shape.len != 2 or shape[0] < 0 or shape[1] < 0) return error.Dsv41CheckpointMismatch;
+        const rows: usize = @intCast(shape[0]);
+        const cols: usize = @intCast(shape[1]);
+        if (dtype != want_dt or rows != expected_rows or cols != width) return error.Dsv41CheckpointMismatch;
+        const item_size: usize = @intCast(@import("../tensor/core.zig").itemSize(dtype));
+        const total = std.math.mul(usize, rows, cols * item_size) catch return error.Dsv41CheckpointMismatch;
+        if (target.* != null) return error.Dsv41CheckpointMismatch;
+        const buf = try self.m.gpa.alloc(u8, total);
+        target.* = buf;
+        return buf;
+    }
 
     fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: @import("../prefix_vfs_tensors.zig").Named) anyerror!?[]u8 {
         const self: *Into = @ptrCast(@alignCast(ctx));
         if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) return null;
-        const base_snap = 2 * dsv41_snapshot.slotCount(self.m);
-        if (li < base_snap) {
-            if (li >= self.counts.len) return self.fail(error.Dsv41CheckpointMismatch);
+        if (!self.cross_dspark) {
+            const base_snap = 2 * dsv41_snapshot.slotCount(self.m);
+            if (li < base_snap) {
+                if (li >= self.counts.len) return self.fail(error.Dsv41CheckpointMismatch);
+                const out = dsv41_snapshot.restoreDest(self.m, li, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
+                self.counts[li][field] += @intCast(t.shape[0]);
+                return out;
+            }
+            const st = (model.currentState(self.m) catch |e| return self.fail(e)) orelse return self.fail(error.Dsv41CheckpointMismatch);
+            const ei = li - base_snap;
+            if (ei >= st.restore_extra_counts.len) return self.fail(error.Dsv41CheckpointMismatch);
+            const out = dsv41_snapshot.restoreDest(self.m, li, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
+            st.restore_extra_counts[ei][field] += @intCast(t.shape[0]);
+            return out;
+        }
+        // Cross-dspark path: remap mismatched trunk/extra window rings through host stage buffers and skip/zero ds slots.
+        const c = &self.m.cfg;
+        const st = (model.currentState(self.m) catch |e| return self.fail(e)) orelse return self.fail(error.Dsv41CheckpointMismatch);
+        const trunk_snap = 4 * c.layers;
+        const saved_base_snap = 2 * store.slotCountFor(c, self.saved_has_ds);
+        if (li < trunk_snap) {
+            const layer_idx = li / 4;
+            const sub = li % 4;
+            if (sub == 0 and field == 0 and row == 0) {
+                const ls = &st.layers[layer_idx];
+                const buf = self.allocRingStage(&self.remap_wins[layer_idx], self.remap_src_cap, t.dtype, ls.win.dt, t.shape, ls.win.width) catch |e| return self.fail(e);
+                self.counts[li][field] = ls.win.cap;
+                return buf;
+            }
             const out = dsv41_snapshot.restoreDest(self.m, li, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
             self.counts[li][field] += @intCast(t.shape[0]);
             return out;
         }
-        const st = (model.currentState(self.m) catch |e| return self.fail(e)) orelse return self.fail(error.Dsv41CheckpointMismatch);
-        const ei = li - base_snap;
-        if (ei >= st.restore_extra_counts.len) return self.fail(error.Dsv41CheckpointMismatch);
-        const out = dsv41_snapshot.restoreDest(self.m, li, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
-        st.restore_extra_counts[ei][field] += @intCast(t.shape[0]);
+        if (li < saved_base_snap) {
+            // Saved file has DSpark stage windows while current model has dspark off: skip cleanly.
+            return null;
+        }
+        const ei_snap = li - saved_base_snap;
+        const ei = ei_snap / 2;
+        if (ei >= st.extra_rings.len or ei_snap >= st.restore_extra_counts.len) return self.fail(error.Dsv41CheckpointMismatch);
+        if (ei_snap % 2 == 0 and field == 0 and row == 0) {
+            const ls = &st.extra_rings[ei];
+            const extras = self.remap_extra orelse return self.fail(error.Dsv41CheckpointMismatch);
+            const buf = self.allocRingStage(&extras[ei], self.remap_extra_src_cap, t.dtype, ls.win.dt, t.shape, ls.win.width) catch |e| return self.fail(e);
+            st.restore_extra_counts[ei_snap][field] = ls.win.cap;
+            return buf;
+        }
+        const cur_base_snap = 2 * dsv41_snapshot.slotCount(self.m);
+        const out = dsv41_snapshot.restoreDest(self.m, cur_base_snap + ei_snap, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
+        st.restore_extra_counts[ei_snap][field] += @intCast(t.shape[0]);
         return out;
     }
 
@@ -804,11 +946,22 @@ const Into = struct {
     }
 };
 
+fn altSnapshotLayers(m: *const model.Model) ?usize {
+    if (m.cfg.n_mtp == 0) return null;
+    const extra = if (model.currentState(m) catch null) |st| st.extra_rings.len else 0;
+    return 2 * store.slotCountWithExtra(&m.cfg, m.dspark == null, extra);
+}
+
 /// Zero-pool Cooler SSD restore, its plan: `m`'s buffers readied for entry `idx`'s point at `pos` (`restoreBegin`)
 /// and the reads that fill them planned, each into the state's own bytes (`restoreDest`).
 fn planDiskInto(d: *kv_disk_cache.DiskTier, m: State, idx: usize, pos: u32, into: *Into) !*kv_disk_cache.DiskTier.PointJob {
     try dsv41_snapshot.restoreBegin(m, pos);
-    return d.beginPoint(idx, pos, snapshotLayers(m), .{ .ctx = into, .dest = Into.dest }, model.stateStream(m)) catch |e| return into.failed orelse e;
+    return d.beginPoint(idx, pos, snapshotLayers(m), .{
+        .ctx = into,
+        .dest = Into.dest,
+        .alt_n_layers = altSnapshotLayers(m),
+        .on_meta = Into.onMeta,
+    }, model.stateStream(m)) catch |e| return into.failed orelse e;
 }
 
 /// The state stands at the point `job` read, over `ids` (`restoreEnd`).
@@ -816,14 +969,41 @@ fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, job
     try d.endPoint(job, target_cache, model.stateStream(m));
     const base_snap = 2 * dsv41_snapshot.slotCount(m);
     const st = (try model.currentState(m)) orelse return error.Dsv41NoLiveState;
+    var counts_buf = into.counts;
+    if (into.cross_dspark) {
+        for (st.layers, 0..) |*ls, li| {
+            if (into.remap_wins[li]) |src_buf| {
+                const dst_raw = try mlx.engine.hostWritable(ls.win.buf.array);
+                const dst_bytes: usize = @intCast(store.arrayBytes(ls.win.buf.array));
+                if (dst_raw.len < dst_bytes) return error.Dsv41CheckpointMismatch;
+                store.Ring.remapHostBytes(dst_raw[0..dst_bytes], ls.win.cap, src_buf, into.remap_src_cap, job.pos);
+            }
+        }
+        if (into.remap_extra) |extras| {
+            for (st.extra_rings, 0..) |*ls, ei| {
+                if (extras[ei]) |src_buf| {
+                    const dst_raw = try mlx.engine.hostWritable(ls.win.buf.array);
+                    const dst_bytes: usize = @intCast(store.arrayBytes(ls.win.buf.array));
+                    if (dst_raw.len < dst_bytes) return error.Dsv41CheckpointMismatch;
+                    store.Ring.remapHostBytes(dst_raw[0..dst_bytes], ls.win.cap, src_buf, into.remap_extra_src_cap, job.pos);
+                }
+            }
+        }
+        if (!into.saved_has_ds and m.dspark != null) {
+            for (st.ds, 0..) |*ring, si| {
+                @memset(try mlx.engine.hostWritable(ring.buf.array), 0);
+                counts_buf[2 * (2 * m.cfg.layers + si)][0] = ring.cap;
+            }
+        }
+    }
     if (st.extra_rings.len == 0) {
-        try dsv41_snapshot.restoreEnd(m, job.pos, ids, into.counts[0..base_snap]);
+        try dsv41_snapshot.restoreEnd(m, job.pos, ids, counts_buf[0..base_snap]);
         return;
     }
     const total = base_snap + st.restore_extra_counts.len;
     const all_counts = try m.gpa.alloc([2]usize, total);
     defer m.gpa.free(all_counts);
-    @memcpy(all_counts[0..base_snap], into.counts[0..base_snap]);
+    @memcpy(all_counts[0..base_snap], counts_buf[0..base_snap]);
     @memcpy(all_counts[base_snap..], st.restore_extra_counts);
     try dsv41_snapshot.restoreEnd(m, job.pos, ids, all_counts);
 }
@@ -1223,7 +1403,7 @@ const Adapter = struct {
         sw: Bridge.Timer,
     ) ?pc.LookupResult {
         const s = model.stateStream(m);
-        var cp = d.restoreCheckpointInto(target_cache, idx, cp_pos, snapshotLayers(m), s) catch |err| {
+        var cp = d.restoreCheckpointIntoWithAlt(target_cache, idx, cp_pos, snapshotLayers(m), altSnapshotLayers(m), s) catch |err| {
             log.warn("  [disk-cache] DeepSeek restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
             pc.HotPrefixCache.poisonUnreadable(d, idx, err, refusals);
             target_cache.truncate(0, s) catch {};
@@ -1240,7 +1420,17 @@ const Adapter = struct {
         };
         hc.last_restored_disk_id = entry_id;
         restoredAt(m, cp.pos);
-        if (liveFor(hc, m)) |live| live.keepRestored(hc.allocator, m, &cp, entry_id) catch latch.drop();
+        if (liveFor(hc, m)) |live| {
+            if (cp.layers.len == snapshotLayers(m)) {
+                live.keepRestored(hc.allocator, m, &cp, entry_id) catch latch.drop();
+            } else if (m.onEngine()) {
+                live.keepRestoredFromState(hc.allocator, m, cp.pos, entry_id) catch latch.drop();
+            } else if (capture(hc.allocator, m, cp.pos)) |norm_val| {
+                var norm = norm_val;
+                defer norm.deinit(hc.allocator);
+                live.keepRestored(hc.allocator, m, &norm, entry_id) catch latch.drop();
+            } else |_| latch.drop();
+        }
         log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (dsv41@{d})\n", .{ cp_pos, prompt_ids.len, sw.read() / std.time.ns_per_ms, cp_pos });
         return Bridge.diskLookupResult(entry_id, cp_pos);
     }
@@ -1319,13 +1509,16 @@ test "layoutKey: a boot that drops other experts or picks leniently has its own 
     const k_dspark_tp2 = try layoutKey(a, true, true, true, true, null, 0, true, 0, 2);
     defer a.free(k_dspark_tp2);
 
-    // The served keys are unchanged, and a model without DSpark has no verify rows to sum differently.
+    // C2: DSV4.1 trunk namespace is decoupled from drafterOn() so toggling --mtp preserves SSD trunk cache,
+    // while inexact DSpark verify (`dspark && !dspark_exact`) and lossy `-cbias` remain strictly isolated.
     try testing.expectEqualStrings("dsv41-state-v6", full);
     try testing.expectEqualStrings("dsv41-state-v6-simd", k_simd);
-    try testing.expectEqualStrings("dsv41-state-v6-dspark", k_dspark);
+    try testing.expectEqualStrings("dsv41-state-v6", k_dspark);
+    try testing.expectEqualStrings("dsv41-state-v6-dsparkinexact", k_dspark_inexact);
     try testing.expectEqualStrings("dsv41-state-v6-tp2", k_tp2);
     try testing.expectEqualStrings("dsv41-state-v6-tp4", k_tp4);
-    try testing.expectEqualStrings("dsv41-state-v6-dspark-tp2", k_dspark_tp2);
+    try testing.expectEqualStrings("dsv41-state-v6-tp2", k_dspark_tp2);
+    try testing.expectEqualStrings(k8, k8_dspark);
     // The ALU mix sums in another order than the matrix-unit one: its states are their own, beside either attention arm.
     const k_hcalu = try layoutKey(a, false, true, true, true, null, 0, false, 0, 1);
     defer a.free(k_hcalu);
@@ -1338,7 +1531,7 @@ test "layoutKey: a boot that drops other experts or picks leniently has its own 
     try testing.expectEqualStrings(full, no_dspark);
 
     try testing.expectEqualStrings(k8, k8_same);
-    const distinct = [_][]const u8{ full, k8, k8_other, k16, k8_dspark, k_lossy, k_lossier, k8_lossy, k_simd, k8_simd, k_composed, k_composed_simd, k_dspark, k_dspark_inexact, k_dspark_composed, k_tp2, k_tp4, k_dspark_tp2 };
+    const distinct = [_][]const u8{ full, k8, k8_other, k16, k_lossy, k_lossier, k8_lossy, k_simd, k8_simd, k_composed, k_composed_simd, k_dspark_inexact, k_dspark_composed, k_tp2, k_tp4 };
     for (distinct, 0..) |x, i| for (distinct[i + 1 ..]) |y| try testing.expect(!std.mem.eql(u8, x, y));
 
     // A cache-biased boot stores states no exact boot may read.

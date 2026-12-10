@@ -2059,38 +2059,46 @@ test "HotPrefixCache: a commit whose only eviction candidates are checked out st
     }
 }
 
-test "HotPrefixCache: eviction picks the LRU of the key holding the most entries" {
+test "HotPrefixCache: SLRU eviction picks oldest probationary before protected entries" {
     var cache = HotPrefixCache.init(testing.allocator, 8);
     defer cache.deinit();
     const key_a: u64 = 0xa;
     const key_b: u64 = 0xb;
-    // C (conversation, key A, the global LRU) then D1..D3 (sweep docs, key B).
-    const keys = [_]u64{ key_a, key_b, key_b, key_b };
-    for (keys, 1..) |k, used| {
+    // Entry 0 (probationary, key A, newer) vs Entries 1..3 (protected active shared-key B, older).
+    const specs = [_]struct { k: u64, used: u64, hits: u32 }{
+        .{ .k = key_a, .used = 10, .hits = 0 },
+        .{ .k = key_b, .used = 2, .hits = 2 },
+        .{ .k = key_b, .used = 3, .hits = 1 },
+        .{ .k = key_b, .used = 4, .hits = 3 },
+    };
+    for (specs) |sp| {
         try cache.entries.append(testing.allocator, .{
-            .tokens = try testing.allocator.dupe(u32, &[_]u32{ 1, @intCast(used) }),
+            .tokens = try testing.allocator.dupe(u32, &[_]u32{ 1, @intCast(sp.used) }),
             .has_tools = false,
-            .cache_key = k,
+            .cache_key = sp.k,
             .snapshot = .{ .entries = try testing.allocator.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = trunk_mod.KVQuantConfig.dense },
-            .last_used = used,
+            .last_used = sp.used,
+            .hit_count = sp.hits,
             .quant_config = kv_quant.KVQuantConfig.dense,
             .kv_bytes = 0,
             .ssm_checkpoints = null,
             .ssm_bytes = 0,
         });
     }
-    // A fourth sweep doc arriving: the sweep evicts its own oldest, never C.
-    try testing.expectEqual(@as(?usize, 1), cache.lruIndexExcluding(null, key_b));
-    // No incoming key: the largest existing group (B) still pays.
-    try testing.expectEqual(@as(?usize, 1), cache.lruIndexExcluding(null, null));
-    // D1 protected / checked out: next LRU within B.
-    try testing.expectEqual(@as(?usize, 2), cache.lruIndexExcluding(2, key_b));
+    // Probationary entry 0 goes first, protecting all 3 active key_b entries.
+    try testing.expectEqual(@as(?usize, 0), cache.lruIndexExcluding(null, key_b));
+    try testing.expectEqual(@as(?usize, 0), cache.lruIndexExcluding(null, null));
+    // Protect entry 0 by last_used: oldest protected entry 1 goes next.
+    try testing.expectEqual(@as(?usize, 1), cache.lruIndexExcluding(10, key_b));
+    // Check out entries 0 and 1: oldest remaining protected entry 2 goes.
+    cache.entries.items[0].checkout = .{ .slot = 6, .kind = .whole };
     cache.entries.items[1].checkout = .{ .slot = 7, .kind = .whole };
     try testing.expectEqual(@as(?usize, 2), cache.lruIndexExcluding(null, key_b));
+    cache.entries.items[0].checkout = null;
     cache.entries.items[1].checkout = null;
-    // One workload = plain LRU: C goes first.
-    for (cache.entries.items) |*e| e.cache_key = 0;
-    try testing.expectEqual(@as(?usize, 0), cache.lruIndexExcluding(null, 0));
+    // All probationary (hit_count == 0): strict global LRU (oldest last_used = entry 1).
+    for (cache.entries.items) |*e| e.hit_count = 0;
+    try testing.expectEqual(@as(?usize, 1), cache.lruIndexExcluding(null, 0));
 }
 
 /// Two layerless entries of 100 and 200 bytes, the first the LRU.
@@ -2478,6 +2486,47 @@ test "prefix_cache_evict: shedCheckpointsToFit survives shrink failure without d
     try testing.expectEqual(@as(usize, 384), hc.entries.items[0].ssm_checkpoints.?[0].pos);
     try testing.expectEqual(@as(usize, 3), hc.entries.items[0].ssm_checkpoints_cap);
     try testing.expectEqual(@as(usize, 3), hc.entries.items[1].ssm_checkpoints.?.len);
+}
+
+test "prefix_cache_evict C5b: shedCheckpointsToFit sheds oldest idle entries first and preserves newest active checkpoints" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+
+    var hc = HotPrefixCache.initWithMem(a, 16, 0);
+    defer hc.deinit();
+
+    var src = pcBuildHybrid(s, 1.0, 2.0);
+    defer pcFreeHybrid(&src);
+
+    // 4 idle entries each holding 4 checkpoints: entry 0..1 are older, entry 2..3 are MRU active conversations.
+    var cp_bytes: u64 = 0;
+    for (0..4) |ei| {
+        const cps = try a.alloc(SSMCheckpoint, 4);
+        for (cps, 0..) |*cp, ci| cp.* = try trunk_mod.captureSsmCheckpoint(a, &src, (ci + 1) * 128, s);
+        cp_bytes = ssmCheckpointBytes(&cps[0]);
+        try hc.entries.append(a, .{
+            .tokens = try a.dupe(u32, &.{ @intCast(ei + 1), 2, 3, 4 }),
+            .has_tools = false,
+            .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = kv_quant.KVQuantConfig.dense },
+            .last_used = ei + 1,
+            .hit_count = if (ei >= 2) 3 else 0,
+            .quant_config = kv_quant.KVQuantConfig.dense,
+            .kv_bytes = 4 * cp_bytes,
+            .ssm_checkpoints = cps,
+            .ssm_bytes = 4 * cp_bytes,
+        });
+    }
+    hc.current_kv_bytes = 16 * cp_bytes;
+    // Trim 4 checkpoints (25%): must shed from oldest idle entries (0 and 1), keeping 100% of MRU entries 2 and 3.
+    hc.max_kv_bytes = 12 * cp_bytes;
+    hc.shedCheckpointsToFit();
+
+    try testing.expectEqual(12 * cp_bytes, hc.current_kv_bytes);
+    try testing.expectEqual(@as(usize, 1), hc.entries.items[0].ssm_checkpoints.?.len);
+    try testing.expectEqual(@as(usize, 3), hc.entries.items[1].ssm_checkpoints.?.len);
+    try testing.expectEqual(@as(usize, 4), hc.entries.items[2].ssm_checkpoints.?.len);
+    try testing.expectEqual(@as(usize, 4), hc.entries.items[3].ssm_checkpoints.?.len);
 }
 
 test "prefix_cache_evict: HotCacheGauge excludes checked-out entries from reclaimable bytes" {
