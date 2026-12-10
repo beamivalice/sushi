@@ -53,19 +53,29 @@ fn convTail(ops: *Ops, win: Arr, t: c_int, k: c_int, d: c_int) !Arr {
     return ops.reshape(try ops.slice(win, 1, t, t + k - 1), &.{ k - 1, d });
 }
 
-/// Kernel Metal fusionado del caso decode (`t == 1`, `prev != null`): `out [1, D]` y `tail
-/// [K-1, D]` en un solo dispatch, con `x`, `w` y `prev` ya contiguos `.float32` y `D`/`K` como
-/// template args. `out[d] = (sum_{j<K-1} prev[j*D+d]*w[d*K+j] + x[d]*w[d*K+K-1] + x[d]) *
-/// rsqrt(K+1)`; `tail` desplaza `prev` una fila arriba y escribe `x` al final.
+/// Kernel Metal fusionado de bloques cortos (`1 <= t <= 16`, `prev != null`): `out [T, D]` y
+/// `tail [K-1, D]` en un solo dispatch, con `x`, `w` y `prev` ya contiguos `.float32` y `D`/`K`/`T`
+/// como template args. La fila r ve su propia ventana de `[prev | x]` (cola previa + filas
+/// anteriores del bloque): `out[r,d] = (sum_{j<K} win[r+j,d]*w[d*K+j] + x[r,d]) * rsqrt(K+1)`;
+/// `tail` son las últimas K-1 filas de la misma ventana.
 const SHORTCONV_DECODE_SOURCE: [:0]const u8 =
     \\const int d = thread_position_in_grid.x;
-    \\float acc = x[d] * w[size_t(d) * K + (K - 1)];
+    \\const float inv = rsqrt(float(K + 1));
+    \\for (int r = 0; r < T; ++r) {
+    \\  const float xr = x[size_t(r) * D + d];
+    \\  float acc = xr * w[size_t(d) * K + (K - 1)];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int j = 0; j < K - 1; ++j) {
+    \\    const int wi = r + j;
+    \\    acc += ((wi < K - 1) ? prev[size_t(wi) * D + d] : x[size_t(wi - (K - 1)) * D + d]) * w[size_t(d) * K + j];
+    \\  }
+    \\  out[size_t(r) * D + d] = (acc + xr) * inv;
+    \\}
     \\#pragma clang loop unroll(full)
-    \\for (int j = 0; j < K - 1; ++j) acc += prev[size_t(j) * D + d] * w[size_t(d) * K + j];
-    \\out[d] = (acc + x[d]) * rsqrt(float(K + 1));
-    \\#pragma clang loop unroll(full)
-    \\for (int j = 0; j < K - 2; ++j) tail[size_t(j) * D + d] = prev[size_t(j + 1) * D + d];
-    \\tail[size_t(K - 2) * D + d] = x[d];
+    \\for (int j = 0; j < K - 1; ++j) {
+    \\  const int wi = T + j;
+    \\  tail[size_t(j) * D + d] = (wi < K - 1) ? prev[size_t(wi) * D + d] : x[size_t(wi - (K - 1)) * D + d];
+    \\}
 ;
 
 var shortconv_decode_def = metal_def.Def{
@@ -89,19 +99,20 @@ pub fn shortConv(ops: *Ops, x: Arr, w: Arr, prev: ?Arr) !ConvOut {
         const ps = mlx.getShape(p);
         if (ps.len != 2 or ps[0] != k - 1 or ps[1] != d) return error.ShapeMismatch;
     }
-    // Caso caliente (decode): un dispatch fusionado para `out` y `tail`.
-    if (t == 1 and k >= 2) {
+    // Caso caliente (bloques cortos T <= 16): un dispatch fusionado para `out` y `tail`.
+    if (t >= 1 and t <= 16 and k >= 2) {
         if (prev) |p| {
             const x32 = try ops.contiguous(try ops.cast(x, .float32));
             const w32 = try ops.contiguous(try ops.cast(w, .float32));
             const p32 = try ops.contiguous(try ops.cast(p, .float32));
             // `metal_def.launch` is an `mlx_fast_metal_kernel` node of the lazy graph: MLX schedules
             // its inputs first, so no eval (a GPU->CPU barrier per call) is needed here.
-            const shape_out = [_]c_int{ 1, d };
+            const shape_out = [_]c_int{ t, d };
             const shape_tail = [_]c_int{ k - 1, d };
             const ints = [_]metal_def.Tmpl{
                 .{ .name = "D", .v = d },
                 .{ .name = "K", .v = k },
+                .{ .name = "T", .v = t },
             };
             var result: [2]Arr = undefined;
             try metal_def.launch(
@@ -245,6 +256,41 @@ test "inkling2_ops: shortConv matches ref_ops, whole and split in two calls with
     try expectClose(ref_null[0 .. split * d], (mlx.mlx_array_data_float32(r1.out) orelse return error.HostRead)[0 .. split * d]);
     try expectClose(ref_null[split * d ..], (mlx.mlx_array_data_float32(r2.out) orelse return error.HostRead)[0 .. (t - split) * d]);
     try expectClose(ref_null_tail, (mlx.mlx_array_data_float32(r2.tail) orelse return error.HostRead)[0 .. (k - 1) * d]);
+}
+
+test "inkling2_ops: shortConv block kernel T=2,5,8,16 with prev matches ref_ops" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = testing.allocator;
+    var ops = Ops{ .s = s };
+    defer ops.deinit();
+    const d: usize = 128;
+    const k: usize = 4;
+    const w = try gpuRand(a, d * k, 201);
+    defer a.free(w);
+    const prev = try gpuRand(a, (k - 1) * d, 202);
+    defer a.free(prev);
+    const wh = try f32Data(w, &.{ @intCast(d), @intCast(k) });
+    defer _ = mlx.mlx_array_free(wh);
+    const ph = try f32Data(prev, &.{ @intCast(k - 1), @intCast(d) });
+    defer _ = mlx.mlx_array_free(ph);
+    for ([_]usize{ 2, 5, 8, 16 }) |t| {
+        const x = try gpuRand(a, t * d, 300 + t);
+        defer a.free(x);
+        const ref_out = try a.alloc(f32, t * d);
+        defer a.free(ref_out);
+        const ref_tail = try a.alloc(f32, (k - 1) * d);
+        defer a.free(ref_tail);
+        try ref_ops.shortConv(x, t, d, w, k, prev, ref_out, ref_tail);
+        const xh = try f32Data(x, &.{ @intCast(t), @intCast(d) });
+        defer _ = mlx.mlx_array_free(xh);
+        const r = try shortConv(&ops, xh, wh, ph);
+        try mlx.check(mlx.mlx_array_eval(r.out));
+        try mlx.check(mlx.mlx_array_eval(r.tail));
+        try expectClose(ref_out, (mlx.mlx_array_data_float32(r.out) orelse return error.HostRead)[0 .. t * d]);
+        try expectClose(ref_tail, (mlx.mlx_array_data_float32(r.tail) orelse return error.HostRead)[0 .. (k - 1) * d]);
+    }
 }
 
 test "inkling2_ops: shortConv decode T=1 with prev matches ref_ops, w f32 and bf16" {
@@ -457,26 +503,29 @@ pub fn depthAttend(ops: *Ops, sources: []const Arr, addend: ?Arr, query: Arr, no
     }
     const qs = mlx.getShape(query);
     if (qs.len != 1 or qs[0] != h) return error.ShapeMismatch;
-    if (t == 1) return depthAttendDecode(ops, sources, addend, query, normalize_values, @intCast(sources.len), h);
+    if (t >= 1 and t <= 16) return depthAttendDecode(ops, sources, addend, query, normalize_values, @intCast(sources.len), h, t);
     return depthAttendOps(ops, sources, addend, query, normalize_values);
 }
 
-/// Kernel Metal fusionado del caso decode (`T == 1`): las N fuentes `[N, H]` (el addend ya sumado
-/// en la última), la query `[H]` y `normalize_values` como template; un dispatch calcula los
-/// logits por fuente, el softmax sobre las N fuentes y la mezcla — `out [1, H]`. Un threadgroup
-/// de 128 threads recorre H con estride y reduce en threadgroup memory.
+/// Kernel Metal fusionado de bloques cortos (`1 <= T <= 16`): las N fuentes `[N, T, H]` (el addend
+/// ya sumado en la última), la query `[H]` y `normalize_values` como template; un threadgroup por
+/// fila calcula los logits por fuente, el softmax sobre las N fuentes y la mezcla — `out [T, H]`.
+/// Un threadgroup de 128 threads recorre H con estride y reduce en threadgroup memory; las filas
+/// son independientes (la mezcla es por token, no entre filas).
 const DEPTHATTEND_DECODE_SOURCE: [:0]const u8 =
     \\const int tid = thread_position_in_threadgroup.x;
+    \\const int row = threadgroup_position_in_grid.x;
     \\threadgroup float rd[256];
     \\threadgroup float lg[N];
     \\threadgroup float st[N];
     \\threadgroup float wt[N];
     \\const float qsc = rsqrt(float(H));
+    \\const size_t base = size_t(row) * H;
     \\for (int n = 0; n < N; ++n) {
     \\  float d = 0.0f;
     \\  float s = 0.0f;
     \\  for (int i = tid; i < H; i += 128) {
-    \\    const float x = all[size_t(n) * H + i];
+    \\    const float x = all[(size_t(n) * T + row) * H + i];
     \\    d += x * q[i];
     \\    s += x * x;
     \\  }
@@ -514,8 +563,8 @@ const DEPTHATTEND_DECODE_SOURCE: [:0]const u8 =
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\for (int i = tid; i < H; i += 128) {
     \\  float a = 0.0f;
-    \\  for (int n = 0; n < N; ++n) a += wt[n] * all[size_t(n) * H + i];
-    \\  out[i] = a;
+    \\  for (int n = 0; n < N; ++n) a += wt[n] * all[(size_t(n) * T + row) * H + i];
+    \\  out[base + i] = a;
     \\}
 ;
 
@@ -526,19 +575,23 @@ var depthattend_decode_def = metal_def.Def{
     .source = DEPTHATTEND_DECODE_SOURCE,
 };
 
-fn depthAttendDecode(ops: *Ops, sources: []const Arr, addend: ?Arr, query: Arr, normalize_values: bool, n_src: c_int, h: c_int) !Arr {
+fn depthAttendDecode(ops: *Ops, sources: []const Arr, addend: ?Arr, query: Arr, normalize_values: bool, n_src: c_int, h: c_int, t: c_int) !Arr {
     var srcs: [64]Arr = undefined;
     for (sources, 0..) |src, i| srcs[i] = src;
     if (addend) |ad| srcs[sources.len - 1] = try ops.binary(.add, srcs[sources.len - 1], ad);
-    // Con T == 1 cada fuente ya es `[1, H]`: concatenar por el eje 0 da el `[N, H]` del kernel.
-    const all = try ops.concat(srcs[0..sources.len], 0);
+    // Cada fuente es `[T, H]`: apiladas como `[1, T, H]` y concatenadas por el eje 0 dan el
+    // `[N, T, H]` del kernel (una fila por threadgroup).
+    var stack: [64]Arr = undefined;
+    for (srcs[0..sources.len], 0..) |src, i| stack[i] = try ops.reshape(src, &.{ 1, t, h });
+    const all = try ops.concat(stack[0..sources.len], 0);
     const all32 = try ops.contiguous(try ops.cast(all, .float32));
     const q32 = try ops.contiguous(try ops.cast(query, .float32));
-    const shape_out = [_]c_int{ 1, h };
+    const shape_out = [_]c_int{ t, h };
     const ints = [_]metal_def.Tmpl{
         .{ .name = "N", .v = @intCast(n_src) },
         .{ .name = "H", .v = h },
         .{ .name = "NORM", .v = if (normalize_values) 1 else 0 },
+        .{ .name = "T", .v = t },
     };
     var result: [1]Arr = undefined;
     try metal_def.launch(
@@ -546,8 +599,8 @@ fn depthAttendDecode(ops: *Ops, sources: []const Arr, addend: ?Arr, query: Arr, 
         &depthattend_decode_def,
         &.{ all32, q32 },
         &.{.{ .shape = &shape_out, .dt = .float32 }},
-        // El `grid` de MLX es en HILOS (dispatch_threads), no en threadgroups: 128 threads = 1 grupo.
-        .{ 128, 1, 1 },
+        // El `grid` de MLX es en HILOS (dispatch_threads), no en threadgroups: T grupos de 128.
+        .{ @as(usize, @intCast(t)) * 128, 1, 1 },
         .{ 128, 1, 1 },
         &ints,
         &.{},
@@ -679,6 +732,64 @@ test "inkling2_ops: depthAttend decode T=1 kernel matches the ops route and ref_
     }
 }
 
+test "inkling2_ops: depthAttend block kernel T=2,5,8,16 matches the ops route and ref_ops, N=2,5,17" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = testing.allocator;
+    const h: usize = 7;
+    const query = try gpuRand(a, h, 301);
+    defer a.free(query);
+    const qh = try f32Data(query, &.{@intCast(h)});
+    defer _ = mlx.mlx_array_free(qh);
+    for ([_]usize{ 2, 5, 8, 16 }) |t| {
+        for ([_]usize{ 2, 5, 17 }) |n| {
+            // `Ops` es un scratch de slots que se libera en `deinit`: uno nuevo por (t, n) como el
+            // resto de los tests de kernels, para no acumular grafos entre casos.
+            var ops = Ops{ .s = s };
+            defer ops.deinit();
+            var bufs: [17][]f32 = undefined;
+            var arrs: [17]Arr = undefined;
+            for (bufs[0..n], 0..) |*b, i| {
+                b.* = try gpuRand(a, t * h, 400 + t * 100 + i);
+                arrs[i] = try f32Data(b.*, &.{ @intCast(t), @intCast(h) });
+            }
+            defer {
+                for (bufs[0..n]) |b| a.free(b);
+            }
+            defer {
+                for (arrs[0..n]) |ar| _ = mlx.mlx_array_free(ar);
+            }
+            const add = try gpuRand(a, t * h, 500 + t);
+            defer a.free(add);
+            const dh = try f32Data(add, &.{ @intCast(t), @intCast(h) });
+            defer _ = mlx.mlx_array_free(dh);
+            for ([_]bool{ false, true }) |norm| {
+                for ([_]bool{ false, true }) |with_add| {
+                    // Las fuentes son siempre las originales: `depthAttend`/`depthAttendOps` suman el
+                    // addend en la última por su cuenta.
+                    const srcs: []const Arr = arrs[0..n];
+                    const addend: ?Arr = if (with_add) dh else null;
+                    const r = try depthAttend(&ops, srcs, addend, qh, norm);
+                    try mlx.check(mlx.mlx_array_eval(r));
+                    const got = (mlx.mlx_array_data_float32(r) orelse return error.HostRead)[0 .. t * h];
+                    // Ruta de ops (misma semántica, sin kernel).
+                    const r_ops = try depthAttendOps(&ops, srcs, addend, qh, norm);
+                    try mlx.check(mlx.mlx_array_eval(r_ops));
+                    try expectClose(got, (mlx.mlx_array_data_float32(r_ops) orelse return error.HostRead)[0 .. t * h]);
+                    // Oráculo CPU.
+                    const ref_out = try a.alloc(f32, t * h);
+                    defer a.free(ref_out);
+                    var src_slices: [17][]const f32 = undefined;
+                    for (bufs[0..n], 0..) |b, i| src_slices[i] = b;
+                    try ref_ops.depthAttend(src_slices[0..n], if (with_add) add else null, query, t, h, norm, ref_out);
+                    try expectClose(ref_out, got);
+                }
+            }
+        }
+    }
+}
+
 
 /// `ref_ops.softcapSwiGLU`, elementwise:
 /// `out = (gate_cap*tanh(gate/gate_cap)*sigmoid(gate)) * (up_cap*tanh(up/up_cap))`.
@@ -805,27 +916,34 @@ fn gqaExpand(ops: *Ops, x: Arr, n: c_int, kvh: c_int, group: c_int, hd: c_int) !
 /// `[heads*d_rel]`, each null = no scale.
 pub const Scales = struct { q: ?Arr = null, k: ?Arr = null, r: ?Arr = null };
 
-/// Kernel Metal fusionado del decode (`nq == 1`): un threadgroup por cabeza q (`grid = heads*TG`)
-/// recorre el KV por bloques de `BLK` posiciones con softmax en línea (máximo y suma corridos,
-/// reescalando el acumulador de v), sin guardar todos los scores, e integra la columna sink, la
-/// máscara causal + ventana y el gate sigmoide en un solo dispatch. `qc [heads,hd]`,
-/// `kc/vc [nh,kvh,hd]`, `bias [heads,nh]` (sesgo relativo ya gathereado y cero fuera de extent),
-/// `allowed [nh]` (causal+ventana, 1/0), `sinks [heads]`, `gate [heads,hd]`; salida
-/// `out [1,heads*hd]`. Los clips, tau, `rc @ proj` y el gather del sesgo quedan en ops MLX.
-/// `nh`/`kvh` se leen del shape de `kc` (runtime), así una sola compilación sirve para cualquier
-/// longitud de contexto. El softmax arranca con `m = sinks[h]`, `l = 1` (la columna sink sobre una
-/// fila de ceros) y cada bloque entra con `l = l*exp(m-m_new) + suma`, `acc *= exp(m-m_new)`.
+/// Kernel Metal fusionado de bloques cortos (`1 <= nq <= 16`): un threadgroup por (fila, cabeza q)
+/// (`grid = nq*heads*TG`) recorre el KV por bloques de `BLK` posiciones con softmax en línea
+/// (máximo y suma corridos, reescalando el acumulador de v), sin guardar todos los scores, e
+/// integra la columna sink, la máscara causal + ventana y el gate sigmoide en un solo dispatch.
+/// `qc [nq*heads,hd]`, `kc/vc [nh,kvh,hd]`, `bias [nq*heads,nh]` (sesgo relativo ya gathereado y
+/// cero fuera de extent), `allowed [nq,nh]` (causal+ventana por fila, 1/0), `sinks [nq*heads]`,
+/// `gate [nq*heads,hd]`; salida `out [nq,heads*hd]`. La causalidad ENTRE las filas del bloque la
+/// porta la propia máscara `allowed` de cada fila (la fila `r`, posición `pos+r`, ve el KV hasta
+/// su posición).
+/// Los clips, tau, `rc @ proj` y el gather del sesgo quedan en ops MLX. `nh`/`kvh` se leen del
+/// shape de `kc` (runtime), así una sola compilación sirve para cualquier longitud de contexto. El
+/// softmax arranca con `m = sinks[fila]`, `l = 1` (la columna sink sobre una fila de ceros) y cada
+/// bloque entra con `l = l*exp(m-m_new) + suma`, `acc *= exp(m-m_new)`.
 const ATTENTION_DECODE_SOURCE: [:0]const u8 =
-    \\const int h = threadgroup_position_in_grid.x;
+    \\const int tgidx = threadgroup_position_in_grid.x;
     \\const int lane = thread_position_in_threadgroup.x;
     \\const int nh = kc_shape[0];
     \\const int kvh = kc_shape[1];
+    \\const int heads = kvh * GROUP;
+    \\const int row = tgidx / heads;
+    \\const int h = tgidx % heads;
+    \\const size_t qrow = size_t(row) * heads + h;
     \\const int g = h / GROUP;
     \\const float scale = rsqrt(float(HD));
     \\threadgroup float sc[BLK];
     \\threadgroup float acc[HD];
     \\threadgroup float red[TG];
-    \\float m = sinks[h];
+    \\float m = sinks[qrow];
     \\float l = 1.0f;
     \\for (int d = lane; d < HD; d += TG) acc[d] = 0.0f;
     \\for (int b = 0; b < nh; b += BLK) {
@@ -834,9 +952,9 @@ const ATTENTION_DECODE_SOURCE: [:0]const u8 =
     \\  for (int j = b + lane; j < bhi; j += TG) {
     \\    float dot = 0.0f;
     \\    #pragma clang loop unroll(full)
-    \\    for (int d = 0; d < HD; ++d) dot += qc[size_t(h) * HD + d] * kc[(size_t(j) * kvh + g) * HD + d];
-    \\    float s = dot * scale + bias[size_t(h) * nh + j];
-    \\    s = (allowed[j] > 0.5f) ? s : (s - 1e30f);
+    \\    for (int d = 0; d < HD; ++d) dot += qc[qrow * HD + d] * kc[(size_t(j) * kvh + g) * HD + d];
+    \\    float s = dot * scale + bias[qrow * nh + j];
+    \\    s = (allowed[size_t(row) * nh + j] > 0.5f) ? s : (s - 1e30f);
     \\    sc[j - b] = s;
     \\    lm = max(lm, s);
     \\  }
@@ -877,8 +995,8 @@ const ATTENTION_DECODE_SOURCE: [:0]const u8 =
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\}
     \\for (int d = lane; d < HD; d += TG) {
-    \\  const float gz = gate[size_t(h) * HD + d];
-    \\  out[size_t(h) * HD + d] = acc[d] / l * (1.0f / (1.0f + exp(-gz)));
+    \\  const float gz = gate[qrow * HD + d];
+    \\  out[qrow * HD + d] = acc[d] / l * (1.0f / (1.0f + exp(-gz)));
     \\}
 ;
 
@@ -889,8 +1007,8 @@ var attention_decode_def = metal_def.Def{
     .source = ATTENTION_DECODE_SOURCE,
 };
 
-/// Lanza `attention_decode_def`. `qc [heads,hd]`, `kc/vc [nh,kvh,hd]`, `bias [heads,nh]`,
-/// `allowed [nh]`, `sinks [heads]`, `gate [heads,hd]`; devuelve `out [1,heads*hd]`.
+/// Lanza `attention_decode_def`. `qc [nq*heads,hd]`, `kc/vc [nh,kvh,hd]`, `bias [nq*heads,nh]`,
+/// `allowed [nq,nh]`, `sinks [nq*heads]`, `gate [nq*heads,hd]`; devuelve `out [nq,heads*hd]`.
 fn attentionDecode(
     ops: *Ops,
     qc: Arr,
@@ -900,20 +1018,21 @@ fn attentionDecode(
     allowed: Arr,
     sinks: Arr,
     gate: Arr,
+    nq: c_int,
     heads: c_int,
     group: c_int,
     hd: c_int,
 ) !Arr {
     const tg: usize = 128;
-    const qc32 = try ops.contiguous(try ops.cast(try ops.reshape(qc, &.{ heads * hd }), .float32));
+    const qc32 = try ops.contiguous(try ops.cast(try ops.reshape(qc, &.{ nq * heads * hd }), .float32));
     const kc32 = try ops.contiguous(try ops.cast(kc, .float32));
     const vc32 = try ops.contiguous(try ops.cast(vc, .float32));
     const nh: c_int = @intCast(mlx.getShape(kc32)[0]);
-    const bias32 = try ops.contiguous(try ops.cast(try ops.reshape(bias, &.{ heads * nh }), .float32));
-    const allowed32 = try ops.contiguous(try ops.cast(try ops.reshape(allowed, &.{nh}), .float32));
-    const sinks32 = try ops.contiguous(try ops.cast(try ops.reshape(sinks, &.{heads}), .float32));
-    const gate32 = try ops.contiguous(try ops.cast(try ops.reshape(gate, &.{ heads * hd }), .float32));
-    const shape_out = [_]c_int{ 1, heads * hd };
+    const bias32 = try ops.contiguous(try ops.cast(try ops.reshape(bias, &.{ nq * heads * nh }), .float32));
+    const allowed32 = try ops.contiguous(try ops.cast(try ops.reshape(allowed, &.{ nq, nh }), .float32));
+    const sinks32 = try ops.contiguous(try ops.cast(try ops.reshape(sinks, &.{ nq * heads }), .float32));
+    const gate32 = try ops.contiguous(try ops.cast(try ops.reshape(gate, &.{ nq * heads * hd }), .float32));
+    const shape_out = [_]c_int{ nq, heads * hd };
     const ints = [_]metal_def.Tmpl{
         .{ .name = "HD", .v = hd },
         .{ .name = "GROUP", .v = group },
@@ -926,7 +1045,7 @@ fn attentionDecode(
         &attention_decode_def,
         &.{ qc32, kc32, vc32, bias32, allowed32, sinks32, gate32 },
         &.{.{ .shape = &shape_out, .dt = .float32 }},
-        .{ @as(usize, @intCast(heads)) * tg, 1, 1 },
+        .{ @as(usize, @intCast(nq * heads)) * tg, 1, 1 },
         .{ tg, 1, 1 },
         &ints,
         &.{},
@@ -1069,12 +1188,13 @@ fn attentionImpl(
     const rel = try ops.reshape(try ops.binary(.mm, try ops.reshape(rc, &.{ nq * heads, dr }), proj), &.{ nq, heads, extent });
     const bias = try ops.binary(.mul, try takeAlong(ops, rel, idx3, 2), valid3);
 
-    // Caso decode (`nq == 1`): un kernel por cabeza q fusiona scores + máscara + softmax con la
-    // columna sink + mezcla de v + gate sigmoide. Los clips, tau, `rc @ proj` y el gather del sesgo
-    // quedan en ops MLX (arriba); el kernel recorre el KV por bloques con softmax en línea, así que
-    // sirve para cualquier `nh`. Se toma sólo si `use_kernel`; el resto cae a ops.
-    if (use_kernel and nq == 1) {
-        return attentionDecode(ops, qc, kc, v3, bias, allowed3, sinks, gate, heads, group, hd);
+    // Caso bloque corto (`1 <= nq <= 16`): un kernel por (fila, cabeza q) fusiona scores + máscara
+    // + softmax con la columna sink + mezcla de v + gate sigmoide. Los clips, tau, `rc @ proj` y el
+    // gather del sesgo quedan en ops MLX (arriba); el kernel recorre el KV por bloques con softmax
+    // en línea, así que sirve para cualquier `nh`. La causalidad entre filas del bloque ya vive en
+    // `allowed` (fila r, posición pos+r). Se toma sólo si `use_kernel`; el resto cae a ops.
+    if (use_kernel and nq >= 1 and nq <= 16) {
+        return attentionDecode(ops, qc, kc, v3, bias, allowed3, sinks, gate, nq, heads, group, hd);
     }
 
     // The scores: q . k over head_dim, scaled, plus the bias; masked entries go to -1e30.
@@ -1209,11 +1329,13 @@ test "inkling2_ops: attention local layer with a sliding window matches ref_attn
     try attendCase(a, &ops, layer, 4, 91, true);
 }
 
-/// Caso decode (`nq == 1`): la ruta del kernel contra la de ops y contra `ref_attn.attendRows`.
+/// Caso bloque corto (`1 <= nq <= 16`): la ruta del kernel contra la de ops y contra
+/// `ref_attn.attendRows`. Las filas del bloque ocupan las últimas T posiciones del KV.
 fn attendDecodeCase(
     a: std.mem.Allocator,
     ops: *Ops,
     layer: ref_attn.Layer,
+    t: usize,
     nh: usize,
     seed: u64,
     spread: bool,
@@ -1223,17 +1345,17 @@ fn attendDecodeCase(
     const hd: usize = layer.head_dim;
     const dr: usize = layer.d_rel;
     const ext: usize = layer.extent;
-    const q = try gpuRand(a, heads * hd, seed);
+    const q = try gpuRand(a, t * heads * hd, seed);
     defer a.free(q);
     const k = try gpuRand(a, nh * kvh * hd, seed + 1);
     defer a.free(k);
     const v = try gpuRand(a, nh * kvh * hd, seed + 2);
     defer a.free(v);
-    const r = try gpuRand(a, heads * dr, seed + 3);
+    const r = try gpuRand(a, t * heads * dr, seed + 3);
     defer a.free(r);
-    const gate = try gpuRand(a, heads * hd, seed + 4);
+    const gate = try gpuRand(a, t * heads * hd, seed + 4);
     defer a.free(gate);
-    const sinks = try gpuRand(a, heads, seed + 5);
+    const sinks = try gpuRand(a, t * heads, seed + 5);
     defer a.free(sinks);
     const proj = try gpuRand(a, dr * ext, seed + 6);
     defer a.free(proj);
@@ -1246,19 +1368,21 @@ fn attendDecodeCase(
     const kv_pos = try a.alloc(u32, nh);
     defer a.free(kv_pos);
     for (0..nh) |i| kv_pos[i] = if (spread) @intCast(i * 3) else @intCast(i);
-    const q_pos = [_]u32{kv_pos[nh - 1]};
+    const q_pos = try a.alloc(u32, t);
+    defer a.free(q_pos);
+    for (0..t) |i| q_pos[i] = kv_pos[nh - t + i];
 
-    const qh = try f32Data(q, &.{ 1, @intCast(heads * hd) });
+    const qh = try f32Data(q, &.{ @intCast(t), @intCast(heads * hd) });
     defer _ = mlx.mlx_array_free(qh);
     const kh = try f32Data(k, &.{ @intCast(nh), @intCast(kvh * hd) });
     defer _ = mlx.mlx_array_free(kh);
     const vh = try f32Data(v, &.{ @intCast(nh), @intCast(kvh * hd) });
     defer _ = mlx.mlx_array_free(vh);
-    const rh = try f32Data(r, &.{ 1, @intCast(heads * dr) });
+    const rh = try f32Data(r, &.{ @intCast(t), @intCast(heads * dr) });
     defer _ = mlx.mlx_array_free(rh);
-    const gh = try f32Data(gate, &.{ 1, @intCast(heads * hd) });
+    const gh = try f32Data(gate, &.{ @intCast(t), @intCast(heads * hd) });
     defer _ = mlx.mlx_array_free(gh);
-    const sh = try f32Data(sinks, &.{ 1, @intCast(heads) });
+    const sh = try f32Data(sinks, &.{ @intCast(t), @intCast(heads) });
     defer _ = mlx.mlx_array_free(sh);
     const ph = try f32Data(proj, &.{ @intCast(dr), @intCast(ext) });
     defer _ = mlx.mlx_array_free(ph);
@@ -1270,19 +1394,19 @@ fn attendDecodeCase(
     defer _ = mlx.mlx_array_free(rsh);
     const scales = Scales{ .q = qsh, .k = ksh, .r = rsh };
 
-    const ref_out = try a.alloc(f32, heads * hd);
+    const ref_out = try a.alloc(f32, t * heads * hd);
     defer a.free(ref_out);
-    try ref_attn.attendRows(a, layer, q, k, v, r, gate, sinks, qs, ks, rs, proj, &q_pos, kv_pos, ref_out);
+    try ref_attn.attendRows(a, layer, q, k, v, r, gate, sinks, qs, ks, rs, proj, q_pos, kv_pos, ref_out);
 
-    // Ruta del kernel (`attention` con nq == 1).
-    const got = try attention(ops, layer, qh, kh, vh, rh, gh, sh, scales, ph, &q_pos, kv_pos);
+    // Ruta del kernel (`attention` con nq == t).
+    const got = try attention(ops, layer, qh, kh, vh, rh, gh, sh, scales, ph, q_pos, kv_pos);
     try mlx.check(mlx.mlx_array_eval(got));
-    try expectClose(ref_out, (mlx.mlx_array_data_float32(got) orelse return error.HostRead)[0 .. heads * hd]);
+    try expectClose(ref_out, (mlx.mlx_array_data_float32(got) orelse return error.HostRead)[0 .. t * heads * hd]);
 
     // Ruta de ops (mismo camino, sin kernel).
-    const got_ops = try attentionImpl(ops, layer, qh, kh, vh, rh, gh, sh, scales, ph, &q_pos, kv_pos, false, false);
+    const got_ops = try attentionImpl(ops, layer, qh, kh, vh, rh, gh, sh, scales, ph, q_pos, kv_pos, false, false);
     try mlx.check(mlx.mlx_array_eval(got_ops));
-    try expectClose(ref_out, (mlx.mlx_array_data_float32(got_ops) orelse return error.HostRead)[0 .. heads * hd]);
+    try expectClose(ref_out, (mlx.mlx_array_data_float32(got_ops) orelse return error.HostRead)[0 .. t * heads * hd]);
 }
 
 test "inkling2_ops: attention decode (nq=1) kernel matches ref_attn and the ops route, global layers, nh=1,7,40,5000,12000" {
@@ -1306,7 +1430,7 @@ test "inkling2_ops: attention decode (nq=1) kernel matches ref_attn and the ops 
     for ([_]usize{ 1, 7, 40, 5000, 12000 }) |nh| {
         var o = Ops{ .s = s };
         defer o.deinit();
-        try attendDecodeCase(a, &o, layer, nh, 71 + nh, false);
+        try attendDecodeCase(a, &o, layer, 1, nh, 71 + nh, false);
     }
 }
 
@@ -1330,6 +1454,55 @@ test "inkling2_ops: attention decode (nq=1) kernel matches ref_attn and the ops 
     for ([_]usize{ 1, 7, 40, 5000, 12000 }) |nh| {
         var o = Ops{ .s = s };
         defer o.deinit();
-        try attendDecodeCase(a, &o, layer, nh, 131 + nh, false);
+        try attendDecodeCase(a, &o, layer, 1, nh, 131 + nh, false);
+    }
+}
+
+test "inkling2_ops: attention block kernel T=2,5,8,16 matches ref_attn and the ops route, global layers, nh=5000" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = testing.allocator;
+    // GQA 4 q heads / 2 kv heads, extent 3 < las distancias (tau pasado del piso).
+    const layer = ref_attn.Layer{
+        .heads = 4,
+        .kv_heads = 2,
+        .head_dim = 3,
+        .d_rel = 2,
+        .extent = 3,
+        .qk_threshold = 1.5,
+        .rel_threshold = 1.5,
+        .n_floor = 2,
+        .alpha = 0.5,
+        .v_norm_eps = 1e-6,
+    };
+    for ([_]usize{ 2, 5, 8, 16 }) |t| {
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        try attendDecodeCase(a, &o, layer, t, 5000, 200 + t, false);
+    }
+}
+
+test "inkling2_ops: attention block kernel T=2,5,8,16 matches ref_attn and the ops route, local window layer, nh=5000" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = testing.allocator;
+    // Window 5: cada fila r (posición pos+r) atiende solo las distancias 0..4 hasta su posición;
+    // con T filas el bloque entero debe cortarse por su propia máscara causal.
+    const layer = ref_attn.Layer{
+        .heads = 3,
+        .kv_heads = 1,
+        .head_dim = 4,
+        .d_rel = 2,
+        .extent = 8,
+        .qk_threshold = 1e30,
+        .rel_threshold = 1e30,
+        .window = 5,
+    };
+    for ([_]usize{ 2, 5, 8, 16 }) |t| {
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        try attendDecodeCase(a, &o, layer, t, 5000, 300 + t, false);
     }
 }

@@ -454,6 +454,23 @@ pub fn generate(
         }
         try out_ids.append(a, last);
     }
+    // SUSHI_INKLING2_VERIFY_BENCH=1: cost of one step over T rows (a speculative verify), T = 1, 2, 4, 8, 16.
+    if (std.c.getenv("SUSHI_INKLING2_VERIFY_BENCH") != null and out_ids.items.len >= 16) {
+        for ([_]usize{ 1, 2, 4, 8, 16, 1 }) |t| {
+            var best_ns: u64 = std.math.maxInt(u64);
+            var rep: usize = 0;
+            while (rep < 6) : (rep += 1) {
+                var o = Ops{ .s = s };
+                defer o.deinit();
+                const t0 = load_clock.now();
+                const lg = try forward_ops.step(&o, a, rcfg, gw, &state, out_ids.items[0..t], .{ .stq = experts });
+                defer _ = mlx.mlx_array_free(lg);
+                try mlx.check(mlx.mlx_array_eval(lg));
+                best_ns = @min(best_ns, load_clock.now() - t0);
+            }
+            std.debug.print("inkling2 verify-bench: T={d} mejor {d:.2} ms\n", .{ t, @as(f64, @floatFromInt(best_ns)) / 1e6 });
+        }
+    }
     if (decode_ns > 0 and out_ids.items.len > 1) {
         const tps: f64 = @as(f64, @floatFromInt(out_ids.items.len - 1)) /
             (@as(f64, @floatFromInt(decode_ns)) / 1e9);
