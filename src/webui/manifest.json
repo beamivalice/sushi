@@ -51,6 +51,12 @@
     "file": "js/stream.js"
   },
   {
+    "text": "</script>\n<script id=\"modelsScript\">\n"
+  },
+  {
+    "file": "js/models.js"
+  },
+  {
     "text": "</script>\n<script id=\"adminScript\">\n"
   },
   {

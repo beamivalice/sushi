@@ -2,6 +2,7 @@
 
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <symbol id="i-back" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="m14.5 5.5-6.5 6.5 6.5 6.5"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="m9 6 6 6-6 6"/></symbol>
   <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5.5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="18.5" cy="12" r="1.8" fill="currentColor"/></symbol>
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2.4" fill="none" stroke="currentColor" stroke-width="2.2"/><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></symbol>
   <symbol id="i-folder" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z"/></symbol>
@@ -295,6 +296,7 @@
     <div class="md" id="modelsMd">
       <div class="card list" id="modelsListCard">
         <div class="filter" id="modelsFilterBox" hidden><input id="modelsFilter" type="text" autocomplete="off" aria-label="Filter models" placeholder="Filter models"></div>
+        <div class="models-list-filter" id="modelsListFilterBar" hidden><div id="modelsListFilterHost"></div></div>
         <div id="modelsList" role="list" aria-label="Models"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>
       </div>
       <div class="card detail" id="modelsDetail"></div>
@@ -303,6 +305,7 @@
   <div class="page-body narrow" id="downloadsPanel">
     <div id="dlAlert" class="alert err" role="alert" hidden></div>
     <section class="card" id="dlMacCard"><div class="card-b"><div class="kv" id="dlMac"></div><div class="callout" id="dlNote" style="margin-top:12px" hidden></div></div></section>
+    <div class="card dl-toolbar" id="dlToolbar" hidden><div id="dlFilterHost"></div><span class="muted dl-count" id="dlCountLabel"></span></div>
     <section class="card list" id="dlList" aria-label="Sushi packs"><div class="skel"></div><div class="skel"></div><div class="skel"></div></section>
   </div>
 </section>

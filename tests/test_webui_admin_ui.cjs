@@ -305,7 +305,8 @@ async function main() {
       const { page, context, errors } = await open(browser, server, '/models#Deep-C');
       const box = `${row('ds41_cooler')} input[type="checkbox"]`;
       await page.waitForSelector(box);
-      assert.equal(await page.locator(row('ds41_cooler')).evaluate((n) => n.closest('.grp')?.querySelector('h4')?.textContent), 'DeepSeek 4.1 Inference');
+      assert.equal(await page.locator(row('ds41_cooler')).evaluate((n) => n.closest('.grp')?.querySelector('.ui-domain-title')?.textContent), 'Capabilities & Engine');
+      assert.equal(await page.locator(row('ds41_cooler')).evaluate((n) => n.closest('.grp')?.dataset.domain), 'runtime');
       assert.match(await page.textContent(`${row('ds41_cooler')} .lab`), /Use Sushi's Cooler Engine instead of MLX/);
       assert.equal(await page.isChecked(box), true, 'ticked by default');
       assert.equal(await page.getAttribute(`${row('ds41_cooler')} a.report`, 'href'), 'https://github.com/beamivalice/sushi/issues/new');
@@ -350,7 +351,8 @@ async function main() {
       const { page, context, errors } = await open(browser, server, '/models#Qwen-A');
       const box = `${row('qwen_cooler')} input[type="checkbox"]`;
       await page.waitForSelector(box);
-      assert.equal(await page.locator(row('qwen_cooler')).evaluate((n) => n.closest('.grp')?.querySelector('h4')?.textContent), 'Qwen3.8 Inference');
+      assert.equal(await page.locator(row('qwen_cooler')).evaluate((n) => n.closest('.grp')?.querySelector('.ui-domain-title')?.textContent), 'Capabilities & Engine');
+      assert.equal(await page.locator(row('qwen_cooler')).evaluate((n) => n.closest('.grp')?.dataset.domain), 'runtime');
       assert.match(await page.textContent(`${row('qwen_cooler')} .lab`), /Use Sushi's Cooler Engine instead of MLX/);
       assert.equal(await page.isChecked(box), true, 'ticked by default');
       assert.equal(await page.getAttribute(`${row('qwen_cooler')} a.report`, 'href'), 'https://github.com/beamivalice/sushi/issues/new');
@@ -372,14 +374,17 @@ async function main() {
     }
 
     {
-      // The user's choice for the "More settings" fold, and the model they picked, survive polls.
+      // The user's choice for domain & tuning CollapsiblePanes, and the model they picked, survive polls.
       const server = makeServer();
       const { page, context } = await open(browser, server, '/models#Qwen-A', { mode: 'advanced' });
-      await page.waitForSelector('details.more-set');
-      assert.equal(await page.evaluate(() => document.querySelector('details.more-set').open), true, 'Advanced opens it');
-      await page.click('details.more-set > summary');
+      await page.waitForSelector('.ui-domain-pane[data-domain="generation"] .ui-tuning-toggle');
+      assert.equal(await page.getAttribute('.ui-domain-pane[data-domain="generation"] .ui-tuning-body', 'data-state'), 'open', 'Advanced opens tuning sub-pane');
+      await page.click('.ui-domain-pane[data-domain="generation"] .ui-tuning-toggle');
       await settle(page, 16_000);
-      assert.equal(await page.evaluate(() => document.querySelector('details.more-set').open), false, 'a collapsed fold stays collapsed');
+      assert.equal(await page.getAttribute('.ui-domain-pane[data-domain="generation"] .ui-tuning-body', 'data-state'), 'closed', 'a collapsed tuning pane stays collapsed across polls');
+      await page.click('.ui-domain-pane[data-domain="generation"] .ui-domain-head');
+      await settle(page, 16_000);
+      assert.equal(await page.getAttribute('.ui-domain-pane[data-domain="generation"]', 'data-state'), 'closed', 'a collapsed domain pane stays collapsed across polls');
       await context.close();
     }
 
@@ -489,12 +494,16 @@ async function main() {
       assert.equal(await page.isDisabled(`${row('kv_quant')} select`), true);
       assert.match(await page.textContent(row('kv_quant')), /--kv-quant 8/);
       assert.match(await page.textContent(row('kv_quant')), /Set at launch/);
+      assert.equal(await page.getAttribute('.ui-domain-pane[data-domain="runtime"]', 'data-state'), 'closed', 'uncustomized Capabilities & Engine starts collapsed in Compact');
+      await page.click('.ui-domain-pane[data-domain="runtime"] .ui-domain-head');
       assert.equal(await page.isVisible(row('vision')), true, 'an image model lists its vision tower');
       assert.equal(await page.locator(row('memory_budget_gb')).count(), 0, 'a resident model has no memory budget row');
       assert.equal(await page.locator(row('ssd_budget_gb')).count(), 0, 'a resident model has no SSD budget row');
       await page.click('.list [data-id="Deep-C"]');
+      await page.waitForSelector('.ui-domain-pane[data-domain="memory"]');
+      await page.click('.ui-domain-pane[data-domain="memory"] .ui-domain-head');
       await page.waitForSelector(row('memory_budget_gb'));
-      assert.equal(await page.isVisible(row('memory_budget_gb')), true, 'a streamed model shows memory_budget_gb in Compact');
+      assert.equal(await page.isVisible(row('memory_budget_gb')), true, 'a streamed model shows memory_budget_gb inside Memory & SSD Streaming');
       assert.equal(await page.locator(row('vision')).count(), 0, 'a text model has no vision row');
       assert.equal(await page.evaluate(() => location.hash), '#Deep-C');
       // `streaming` only says the pack can stream; with no budget it loads resident.
@@ -648,8 +657,11 @@ async function main() {
       assert.match(await page.textContent(row('mtp')), /cannot run while they stream/);
       await page.fill(`${row('memory_budget_gb')} input`, '');
       assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), false);
-      await page.fill(`${row('ssd_budget_gb')} input`, '8');
-      assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), true, 'a legacy SSD budget also switches MTP off at once');
+      assert.equal(await page.locator(row('ssd_budget_gb')).count(), 0, 'deprecated ssd_budget_gb stays hidden when unset');
+      server.state.models[2].settings.ssd_budget_gb = keyState({ file: 8, source: 'file' });
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForSelector(`${row('ssd_budget_gb')} input`);
+      assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), true, 'a saved legacy SSD budget also switches MTP off at once');
       await page.fill(`${row('ssd_budget_gb')} input`, '');
       assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), false);
       assert.deepEqual(errors, []);
@@ -918,9 +930,10 @@ async function main() {
       await page.fill(`${row('ssd_prefetch')} input`, 'abc');
       await page.click('#modeToggle [data-mode="compact"]');
       await settle(page);
-      assert.equal(await page.evaluate(() => document.querySelector('details.more-set').open), true, 'the fold holding the error is open');
+      assert.equal(await page.getAttribute('.ui-domain-pane[data-domain="memory"]', 'data-state'), 'open', 'the domain holding the error is open');
+      assert.equal(await page.getAttribute('.ui-domain-pane[data-domain="memory"] .ui-tuning-body', 'data-state'), 'open', 'the tuning sub-pane holding the error is open');
       assert.equal(await page.isVisible(`${row('ssd_prefetch')} .bad`), true);
-      assert.match(await page.textContent('details.more-set summary'), /1 invalid/);
+      assert.match(await page.textContent('.ui-domain-pane[data-domain="memory"] .ui-domain-head'), /1 invalid/);
     });
     await scenario('a saved value on a disabled key can be removed', { serverOpts: { limits: true }, path: '/models#Deep-C', open: { mode: 'advanced' }, setup: (s) => {
       s.state.models[2].settings.preserve_thinking = keyState({ file: true, source: 'file' });
@@ -1388,7 +1401,7 @@ async function main() {
         else {
           const labels = await page.$$eval('.set', (rows) => Object.fromEntries(rows.map((r) => [r.dataset.key, r.querySelector('.lab [data-tip]')?.textContent])));
           assert.deepEqual([labels.kv_quant, labels.mtp, labels.vision], ['KV cache precision', 'Speculative decoding', 'Vision (image input)']);
-          assert.ok((await page.$$eval('.sect h3', (ns) => ns.map((n) => n.textContent))).includes('Prompt cache'), 'the model page names its cache section');
+          assert.ok((await page.$$eval('.ui-domain-pane .ui-domain-title', (ns) => ns.map((n) => n.textContent))).includes('Prompt cache'), 'the model page names its unified Prompt cache domain');
         }
         const words = await page.evaluate(() => [...document.querySelectorAll('body *:not(script):not(style)')].flatMap((n) => [...n.childNodes].filter((c) => c.nodeType === 3).map((c) => c.textContent)
           .concat(['tip', 'term'].map((k) => n.dataset[k]), n.getAttribute('aria-label'), n.title)).filter(Boolean).join('\n'));
@@ -1818,6 +1831,8 @@ async function main() {
     const withYarn = (rope, file) => (s) => { Object.assign(s.state.models[0], { keys: [...BASE_KEYS, 'yarn_factor'], rope }); if (file) s.state.models[0].settings.yarn_factor = keyState({ file, source: 'file' }); };
     await scenario('Context extension offers Model default, Off (native), YaRN x2 and x4, and previews the resulting window before a load', { path: '/models#Qwen-A', setup: withYarn({ method: 'native', factor: 0, native: 262144, window: 262144 }) }, async ({ page, server }) => {
       server.state.models[0].state = 'unloaded';
+      await page.waitForSelector('.ui-domain-pane[data-domain="context"] .ui-tuning-toggle');
+      await page.click('.ui-domain-pane[data-domain="context"] .ui-tuning-toggle');
       await page.waitForSelector(`${row('yarn_factor')} select`);
       assert.match(await page.textContent(`${row('yarn_factor')} .lab`), /Context extension/);
       assert.deepEqual(await page.$$eval(`${row('yarn_factor')} select option`, (o) => o.map((n) => n.textContent)), ['Model default', 'Off (native)', 'YaRN ×2', 'YaRN ×4']);
@@ -1834,6 +1849,8 @@ async function main() {
       assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1), { model: 'Qwen-A', set: { yarn_factor: '4' } });
     });
     await scenario('a pack that already ships YaRN previews the same window, says what the model default is, and lets Off (native) disable YaRN', { path: '/models#Qwen-A', setup: withYarn({ method: 'yarn', factor: 4, native: 262144, window: 1048576 }) }, async ({ page, server }) => {
+      await page.waitForSelector('.ui-domain-pane[data-domain="context"] .ui-tuning-toggle');
+      await page.click('.ui-domain-pane[data-domain="context"] .ui-tuning-toggle');
       await page.waitForSelector(`${row('yarn_factor')} select`);
       assert.match(await page.textContent(`${row('yarn_factor')} .hint`), /Model default: yarn, factor 4, original 262,144 · up to 1,048,576 tokens/);
       await page.selectOption(`${row('yarn_factor')} select`, '2');
@@ -1873,7 +1890,7 @@ async function main() {
       const ctxGroup = await page.evaluate(() => {
         const g = document.querySelector('.grp[data-group="context"]');
         return {
-          heading: g?.querySelector('h4')?.textContent ?? null,
+          heading: g?.querySelector('.ui-domain-title')?.textContent ?? null,
           inDetails: !!g?.closest('details'),
           keys: [...(g?.querySelectorAll('.set') ?? [])].map((r) => r.dataset.key),
           labels: [...(g?.querySelectorAll('.set .lab > [data-tip]') ?? [])].map((n) => n.textContent),
@@ -2320,9 +2337,10 @@ async function main() {
       await page.waitForSelector(`${row('prefix_cache_disk_gb')} input`);
       const grp = await page.evaluate(() => {
         const d = document.querySelector('.set[data-key="prefix_cache_disk_gb"]')?.closest('.grp');
-        return { heading: d?.querySelector('h4')?.textContent ?? null, inDetails: !!d?.closest('details'), keys: [...(d?.querySelectorAll('.set') ?? [])].map((r) => r.dataset.key) };
+        return { heading: d?.querySelector('.ui-domain-title')?.textContent ?? null, domain: d?.dataset.domain ?? null, inDetails: !!d?.closest('details'), keys: [...(d?.querySelectorAll('.set') ?? [])].map((r) => r.dataset.key) };
       });
       assert.equal(grp.heading, 'Prompt cache');
+      assert.equal(grp.domain, 'prompt-cache');
       assert.equal(grp.inDetails, false);
       assert.deepEqual(grp.keys, ['prefix_cache_disk_gb', 'prefix_cache_mem_gb']);
       assert.equal(await page.getAttribute(`${row('prefix_cache_disk_gb')} input`, 'placeholder'), 'Default (100)');
@@ -2372,13 +2390,16 @@ async function main() {
       await page.waitForSelector('.grp[data-group="loop"]');
       const grp = await page.evaluate(() => {
         const d = document.querySelector('.grp[data-group="loop"]');
-        return { heading: d?.querySelector('h4')?.textContent ?? null, inDetails: !!d?.closest('details'), keys: [...(d?.querySelectorAll('.set') ?? [])].map((r) => r.dataset.key) };
+        return { heading: d?.querySelector('.ui-domain-title')?.textContent ?? null, domain: d?.dataset.domain ?? null, inDetails: !!d?.closest('details'), keys: [...(d?.querySelectorAll('.set') ?? [])].map((r) => r.dataset.key) };
       });
-      assert.equal(grp.heading, 'Looped reasoning (experimental)');
+      assert.equal(grp.heading, 'Looped reasoning');
+      assert.equal(grp.domain, 'loop');
       assert.equal(grp.inDetails, false);
       assert.deepEqual(grp.keys, ['loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref']);
       assert.equal(await page.getAttribute(`${row('loop_depth')} input`, 'placeholder'), 'Default (4 trained)');
       assert.match(await page.textContent(`${row('loop_depth')} .hint`), /Trained for 4 passes/);
+      await page.click('.grp[data-group="loop"] .ui-domain-head');
+      await page.click('.grp[data-group="loop"] .ui-tuning-toggle');
       assert.equal(await page.getAttribute(`${row('loop_cd_omega')} input`, 'step'), '0.05');
       assert.match(await page.textContent(`${row('loop')} .badges`), /Next load/);
 
@@ -2581,6 +2602,8 @@ async function main() {
       s.state.models[0].limits = { ctx_size: { max: 131072, why: 'Max context is 131072.' }, loop_cd_omega: { max: 4 } };
     } }, async ({ page, server }) => {
       await page.waitForSelector(`${row('ctx_size')} input`);
+      await page.click('.grp[data-group="loop"] .ui-domain-head');
+      await page.click('.grp[data-group="loop"] .ui-tuning-toggle');
       await page.waitForSelector(`${row('loop_cd_omega')} input`);
 
       // Tighten ctx_size.max (131072 -> 32768) and loop_cd_omega.max (4 -> 2) dynamically via /v1/settings refresh.
@@ -2614,6 +2637,8 @@ async function main() {
       };
     } }, async ({ page }) => {
       await page.waitForSelector(`${row('ctx_size')} input`);
+      await page.click('.grp[data-group="loop"] .ui-domain-head');
+      await page.click('.grp[data-group="loop"] .ui-tuning-toggle');
       await page.waitForSelector(`${row('loop_cd_omega')} input`);
 
       // Part A: trigger server refusal on ctx_size, switch to GLM-B confirming Discard, switch back to Qwen-A.
@@ -2658,7 +2683,9 @@ async function main() {
       s.state.models[0].loop = { supported: true, exit_supported: false, baked_available: true, active: false, depth: 1, trained_passes: 3, cd_omega: 0, cd_ref: 'prev', exit_cos: 1, source: 'default' };
       s.state.models[0].propsLoop = { supported: true, exit_supported: false, baked_available: true, active: false, depth: 1, trained_passes: 3, cd_omega: 0, cd_ref: 'prev', exit_cos: 1, source: 'default' };
     } }, async ({ page, server }) => {
-      // 1. Visible for Deep-C (`exit_supported: true`) inside Looped reasoning (experimental), 95–100%, step 0.1, Default (100% · Off).
+      // 1. Visible for Deep-C (`exit_supported: true`) inside Looped reasoning domain, 95–100%, step 0.1, Default (100% · Off).
+      await page.waitForSelector('.grp[data-group="loop"] .ui-tuning-toggle');
+      await page.click('.grp[data-group="loop"] .ui-tuning-toggle');
       await page.waitForSelector(`${row('loop_exit_cos')} input`);
       const grpKeys = await page.evaluate(() => [...document.querySelectorAll('.grp[data-group="loop"] .set')].map((r) => r.dataset.key));
       assert.deepEqual(grpKeys, ['loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref', 'loop_exit_cos']);
@@ -2908,10 +2935,9 @@ async function main() {
       await page.fill(memIn, '40');
       await page.waitForSelector(ssdRemove);
       await page.click(ssdRemove);
-      await page.waitForFunction((sel) => document.querySelector(sel)?.hidden === true, `${row('ssd_budget_gb')} button`);
+      await page.waitForFunction((sel) => !document.querySelector(sel), row('ssd_budget_gb'));
       await page.fill(memIn, '');
-      assert.equal(await page.textContent(`${row('ssd_budget_gb')} .bad`), '', 'stale refused error must not reappear after removeSaved');
-      assert.equal(await page.$eval(row('ssd_budget_gb'), (n) => n.classList.contains('dirty')), false, 'row must not stay dirty after removeSaved');
+      assert.equal(await page.locator(row('ssd_budget_gb')).count(), 0, 'deprecated ssd_budget_gb disappears once removed');
       assert.equal(await page.$eval('.savebar', (n) => n.hidden), true, 'savebar closes cleanly after removeSaved clears refused');
     });
     const groupLabels = (page) => page.evaluate(() => [...document.querySelectorAll('#modelsList .group-l')].map((n) => n.textContent));
@@ -2966,6 +2992,45 @@ async function main() {
       await page.evaluate(() => modelStore.refresh());
       await page.waitForFunction(() => [...document.querySelectorAll('#modelsList .group-l')].map((n) => n.textContent).join('|') === 'Last loaded|On disk');
       assert.deepEqual(await listIds(page), ['Qwen-A', 'Broke-D', 'Deep-C', 'GLM-B']);
+    });
+    await scenario('Models 1.10 domain grouping: customized counts, All vs Customized filter, live SSD resize vs Reload Savebar, and Memory & SSD Streaming', {
+      path: '/models#Qwen-A',
+      setup: (s) => {
+        s.state.models[0].keys = [...BASE_KEYS, 'vision', 'prefix_cache_disk_gb', 'prefix_cache_mem_gb'];
+        s.state.models[0].defaults = { ...(s.state.models[0].defaults ?? {}), prefix_cache_disk_gb: 20, prefix_cache_mem_gb: 0 };
+        s.state.models[2].keys = [...BASE_KEYS, 'memory_budget_gb', 'ssd_budget_gb', 'expert_cache_bias', 'ssd_prefetch'];
+        s.state.models[2].settings.ssd_budget_gb = keyState({ file: 32, source: 'file' });
+      },
+    }, async ({ page }) => {
+      await page.waitForSelector('.ui-domain-pane[data-domain="context"]');
+      assert.equal(await page.getAttribute('.ui-domain-pane[data-domain="context"]', 'data-customized-count'), '1');
+      assert.equal(await page.getAttribute('.ui-domain-pane[data-domain="context"]', 'data-locked-count'), '1');
+      assert.ok(await page.isVisible('[data-ui="meter-bar"][data-meter="memory"]'));
+      assert.ok(await page.isVisible('[data-ui="meter-bar"][data-meter="context"]'));
+
+      // Live SSD resize -> Applies immediately (no Save & Reload)
+      await page.fill(`${row('prefix_cache_disk_gb')} input`, '50');
+      assert.match(await page.textContent('.savebar'), /Applies immediately/);
+      assert.equal(await page.getAttribute('.savebar', 'data-reload-needed'), 'false');
+      assert.equal(await page.isVisible('.savebar button:text-is("Save & Reload")'), false);
+
+      // Reload-bound key -> Reload needed after save + Save & Reload visible
+      await page.fill(`${row('ctx_size')} input`, '32768');
+      assert.match(await page.textContent('.savebar'), /Reload needed after save/);
+      assert.equal(await page.getAttribute('.savebar', 'data-reload-needed'), 'true');
+      assert.equal(await page.isVisible('.savebar button:text-is("Save & Reload")'), true);
+      await page.click('.savebar button:text-is("Discard")');
+
+      // Customized filter hides uncustomized domains (generation, prompt-cache, runtime)
+      await page.click('.domain-toolbar button[data-value="customized"]');
+      assert.equal(await page.isVisible('.ui-domain-pane[data-domain="context"]'), true);
+      assert.equal(await page.isVisible('.ui-domain-pane[data-domain="generation"]'), false);
+      await page.click('.domain-toolbar button[data-value="all"]');
+
+      // Deep-C shows Memory & SSD Streaming with deprecated ssd_budget_gb migration cue
+      await page.click('.list [data-id="Deep-C"]');
+      await page.waitForSelector('.ui-domain-pane[data-domain="memory"] .deprecated-note');
+      assert.equal(await page.getAttribute('.ui-domain-pane[data-domain="memory"]', 'data-customized-count'), '1');
     });
     if (failures.length) throw new Error(`${failures.length} admin scenario(s) failed:\n  ${failures.join('\n  ')}`);
     console.log('Web UI admin views (browser): passed');

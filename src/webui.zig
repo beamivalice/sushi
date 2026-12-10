@@ -29,6 +29,8 @@ pub const parts = [_]Part{
     .{ .file = "js/chat.js" },
     .{ .text = "\n" },
     .{ .file = "js/stream.js" },
+    .{ .text = "</script>\n<script id=\"modelsScript\">\n" },
+    .{ .file = "js/models.js" },
     .{ .text = "</script>\n<script id=\"adminScript\">\n" },
     .{ .file = "js/admin.js" },
     .{ .text = "</script>\n<script id=\"boardScript\">\n" },
@@ -125,6 +127,7 @@ test "webui: assembled page is well-formed and self-contained" {
     try t.expect(std.mem.indexOf(u8, index_html, "<script id=\"dompurify\">\n") != null);
     try t.expect(std.mem.indexOf(u8, index_html, "<script id=\"primitivesScript\">\n") != null);
     try t.expect(std.mem.indexOf(u8, index_html, "</script>\n<script>\n") != null);
+    try t.expect(std.mem.indexOf(u8, index_html, "<script id=\"modelsScript\">\n") != null);
     try t.expect(std.mem.indexOf(u8, index_html, "<script id=\"adminScript\">\n") != null);
     try t.expect(std.mem.indexOf(u8, index_html, "<script id=\"boardScript\">\n") != null);
     try t.expect(std.mem.indexOf(u8, index_html, "<script id=\"dashboardScript\">\n") != null);

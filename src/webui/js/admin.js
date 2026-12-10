@@ -304,6 +304,8 @@ function nextPrefillRun(run, prev, row, stepPre, gapMs, idx = { t: 0, pre: 2, pr
 function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact"; }
 (() => {
   const q = (id) => document.getElementById(id);
+  const UI = window.SushiUI;
+  const SM = window.SushiModels;
   const h = (tag, attrs, ...kids) => {
     const n = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs || {})) {
@@ -393,7 +395,6 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "Stops looping early on tokens that have already settled after pass 2, while still giving harder tokens the full 3 passes. 100% (default) turns early exit off so every token runs all passes. Try 98.0% as the recommended balanced starting point (99.9% is strictest; 95.0% is fastest). Only active at pass depth 3 or higher, and takes effect the next time the model loads.", "token-level adaptive early exit"],
   };
   const CONTEXT_KEYS = ["ctx_size", "kv_quant", "max_kv_tokens", "max_concurrent"];
-  const COMMON = ["mtp", "vision", "memory_budget_gb", "max_tokens", "yarn_factor"];
   const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos"];
   const CHOICE_LABEL = { yarn_factor: { 1: "Off (native)", 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, expert_cache_bias: { off: "Off", low: "Low", medium: "Medium", high: "High", max: "Max" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
   const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
@@ -474,9 +475,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     get cache() { return this.stores.cache.value; },
     // The cache's failure counts only while the page wants the cache.
     get error() { const e = this.stores.settings.error ?? (needCache() ? this.stores.cache.error : null); return e && adminErrorText(e); },
-    sel: null, auto: null, leaving: false, passNav: false, form: null, per: new Map(), props: new Map(), propsSig: new Map(), propsBusy: new Set(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, cacheMemText: null, dirText: null, portText: null, mcpPortText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "",
+    sel: null, auto: null, leaving: false, passNav: false, form: null, listFilter: "all", per: new Map(), props: new Map(), propsSig: new Map(), propsBusy: new Set(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, cacheMemText: null, dirText: null, portText: null, mcpPortText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "",
     busy: new Set(), wsample: null, rates: new Map() };
-  const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, badInput: {}, moreOpen: null, saveError: "" }); return A.per.get(id); };
+  const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, badInput: {}, domainOpen: {}, tuningOpen: {}, domainFilter: "all", saveError: "" }); return A.per.get(id); };
   // Fields owned by live `/v1/settings` (polled for all models) that must never be shadowed by a stale `/props` snapshot.
   const LOOP_LIVE_KEYS = [
     "download_repo", "download_bytes", "download_blocked_reason",
@@ -605,16 +606,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   }
 
   // limits[key]: { choices, max, unset: [keys], disabled, why }, present only for a constrained key.
-  const specsOf = (m) => (A.settings?.model_keys ?? []).filter((spec) => {
-    const s = m.settings[spec.name];
-    if (spec.name === "loop_exit_cos") {
-      return loopControlsVisible(m) && (!!loopMeta(m)?.exit_supported || (m.keys ?? []).includes("loop_exit_cos") || s?.file != null || s?.flag != null);
-    }
-    if (LOOP_KEYS.includes(spec.name)) return loopControlsVisible(m);
-    return s?.file != null || s?.flag != null || (m.keys ?? []).includes(spec.name) || (modeNow() === "advanced" && !!m.limits?.[spec.name]?.disabled);
-  }).map((spec) => { const max = m.limits?.[spec.name]?.max, min = Math.max(spec.min, CONTEXT_FLOOR[spec.name] ?? 0); return max < spec.max || min > spec.min ? { ...spec, min, max: Math.min(max ?? Infinity, spec.max) } : spec; });
-  // A window smaller than this cannot hold a chat template and a question.
-  const CONTEXT_FLOOR = { ctx_size: 256 };
+  const specsOf = (m) => SM.filterVisibleSpecs(A.settings?.model_keys ?? [], m, {
+    loopControlsVisible: loopControlsVisible(m),
+    loopMeta: loopMeta(m),
+    advMode: modeNow() === "advanced",
+  });
   const isSet = (m, k) => { const s = m.settings[k], t = per(m.id).texts; return s?.locked ? s.flag != null : k in t ? t[k] !== "" : s?.file != null; };
   const whyDisabled = (m, key) => {
     const lim = m.limits?.[key];
@@ -631,6 +627,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     return [...new Set([...Object.keys(adminChanges(specsOf(m), m.settings, sendable(m), P.badInput).set), ...invalidKeys(m)])];
   }
   const invalidKeys = (m) => Object.keys(per(m.id).errors).filter((k) => per(m.id).errors[k] && !whyDisabled(m, k));
+  const refusedKeys = (m) => Object.keys(per(m.id).refused).filter((k) => per(m.id).refused[k] && !whyDisabled(m, k));
   const isDirty = (id) => !!id && dirtyKeys(id).length > 0;
   // True when the saved file differs from what the loaded model started with.
   // A file value the loader drops (a key the model lacks, a choice it cannot store) is never stamped on a load.
@@ -651,31 +648,48 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const phrase = modelStore.pending.has(m.id) || m.state === "loading" ? "Loading…" : m.state === "error" || (failed && m.state === "unloaded") ? `Load failed${failed && m.id !== A.sel ? ` · ${failed.split("\n")[0].slice(0, 60)}` : ""}` : !ready && streams ? "runs partly from SSD" : n ? `${n} saved` : "";
     return [adminSizeLine(ready ? m.bytes_resident : m.bytes_on_disk, fullSizeOf(m), !ready && streams), phrase].filter(Boolean).join(" · ");
   }
+  const modelsListFilterSeg = UI?.SegmentedControl?.create({
+    label: "Filter installed models", size: "xs", full: true, value: "all",
+    options: [{ value: "all", label: "All" }, { value: "ready", label: "Loaded" }, { value: "updates", label: "Updates" }],
+    onChange: (v) => { A.listFilter = v; renderModels(); },
+  });
+  if (modelsListFilterSeg && q("modelsListFilterHost")) q("modelsListFilterHost").replaceChildren(modelsListFilterSeg.el);
+
   function renderList(rows) {
     const list = q("modelsList");
     setHidden(q("modelsFilterBox"), rows.length <= 6);
     if (rows.length <= 6 && q("modelsFilter").value) q("modelsFilter").value = "";
+    const hasFilterBar = rows.length > 1;
+    setHidden(q("modelsListFilterBar"), !hasFilterBar);
+    if (!hasFilterBar && A.listFilter !== "all") {
+      A.listFilter = "all";
+      modelsListFilterSeg?.setValue("all", { silent: true });
+    }
     const filter = q("modelsFilter").value.trim().toLowerCase();
     q("modelsFilter").placeholder = `Filter ${rows.length} models`;
-    const shown = rows.filter((m) => !filter || m.id.toLowerCase().includes(filter)).sort((a, b) => a.id.localeCompare(b.id));
+    const hasUpdate = (m) => Boolean(m.meta?.pack_update || loopMeta(m)?.update_available);
+    const shown = SM.filterInstalledModels(rows, { query: filter, filter: A.listFilter, isLoaded, hasUpdate }).sort((a, b) => a.id.localeCompare(b.id));
     const live = shown.filter(isLoaded);
     const recent = !rows.some(isLoaded) ? shown.find((m) => m.id === modelStore.lastLoaded()) ?? null : null;
     const top = live.length ? live : recent ? [recent] : [];
     const topLabel = live.length ? "Loaded" : "Last loaded";
     const both = top.length > 0 && top.length < shown.length;
-    const state = (m) => [m.id, dotOf(m), metaOf(m), m.id === A.sel, isDirty(m.id), m.state, modelStore.pending.has(m.id), evictNote(m)];
+    const state = (m) => [m.id, dotOf(m), metaOf(m), m.id === A.sel, isDirty(m.id), needsReload(m), hasUpdate(m), savedCount(m), m.state, modelStore.pending.has(m.id), evictNote(m)];
     const roots = rootsInUse(A.settings?.server.models_dir ?? { boot_roots: [] }).join(", ") || "the models folder";
     const item = (m) => {
       const canLoad = (m.state === "unloaded" || m.state === "error") && !modelStore.pending.has(m.id);
       const open = (e) => { if (e.metaKey || e.ctrlKey || e.shiftKey) return; e.preventDefault(); trySelect(m.id); };
+      const pills = [];
+      if (needsReload(m)) pills.push(UI.StatusPill.create({ label: "Reload", tone: "warn" }).el);
+      if (hasUpdate(m)) pills.push(UI.StatusPill.create({ label: "Update", tone: "accent" }).el);
       return h("div", { class: `row${m.id === A.sel ? " selected" : ""}`, role: "listitem", "data-id": m.id, onclick: (e) => { if (e.target === e.currentTarget) trySelect(m.id); } },
-        h("span", { class: `dot ${dotOf(m)}` }), h("a", { class: "main", href: `/models#${encodeURIComponent(m.id)}`, "aria-current": m.id === A.sel ? "true" : null, onclick: open, onkeydown: (e) => { if (e.key === " ") open(e); } }, h("div", { class: "name", text: m.id }), h("div", { class: `meta${m.state === "error" && !modelStore.pending.has(m.id) ? " err" : ""}`, text: metaOf(m) })),
+        h("span", { class: `dot ${dotOf(m)}` }), h("a", { class: "main", href: `/models#${encodeURIComponent(m.id)}`, "aria-current": m.id === A.sel ? "true" : null, onclick: open, onkeydown: (e) => { if (e.key === " ") open(e); } }, h("div", { class: "name", text: m.id }), h("div", { class: `meta${m.state === "error" && !modelStore.pending.has(m.id) ? " err" : ""}`, text: metaOf(m) }), pills.length ? h("div", { class: "pills" }, ...pills) : null),
         isDirty(m.id) ? h("span", { class: "edit-dot", title: "Unsaved changes" }) : null,
         canLoad ? h("button", { class: "btn sm", type: "button", text: "Load", title: evictNote(m) || null, onclick: (e) => { e.stopPropagation(); modelStore.act(m.id, "load"); } }) : null);
     };
     const group = (t) => h("div", { class: "group-l", text: t });
     const at = document.activeElement, held = list.contains(at) ? { id: at.closest(".row")?.dataset.id, button: at.tagName === "BUTTON" } : null;
-    fill(list, JSON.stringify([shown.map(state), top.map((m) => m.id), topLabel, both, rows.length, roots]), () => shown.length
+    fill(list, JSON.stringify([shown.map(state), top.map((m) => m.id), topLabel, both, rows.length, roots, A.listFilter]), () => shown.length
       ? [...(both ? [group(topLabel)] : []), ...top.map(item), ...(both ? [group("On disk")] : []), ...shown.filter((m) => !top.includes(m)).map(item)]
       : [h("div", { class: "empty" }, h("span", { text: rows.length ? "No model matches the filter." : `No models in ${roots}. Download a pack, or put a pack folder there.` }),
         ...(rows.length ? [] : [" ", h("button", { class: "btn sm primary", type: "button", text: "See available packs", onclick: () => q("modelsTabAvailable").click() }), " ", ...(A.settings?.server.models_dir.locked ? [] : [h("button", { class: "btn sm", type: "button", text: "Choose folder…", onclick: pickModelsDir })])]))]);
@@ -800,7 +814,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const rows = rowsOf(), sel = A.leaving ? A.sel : selectionNow(rows);
     pruneModelProps(rows);
     syncLoopWatch(rows, settingsSeq);
-    if (sel !== A.sel) { A.sel = sel; A.form = null; }
+    if (sel !== A.sel) { A.sel = sel; destroyForm(A.form); A.form = null; }
     const dir = A.settings?.server.models_dir, hf = A.settings?.server.hf_cache;
     setText(q("modelsDir"), dir ? rootsInUse(dir).join(", ") : "");
     q("modelsDir").dataset.tip = !dir ? "" : dir.locked ? "Set by --model-dir at launch. Start sushi without it to change it here." : dir.file ? `Chosen here; the default is ${dir.default}.` : "The default models folder.";
@@ -830,8 +844,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     renderList(rows);
     // A model the filter hides has no detail, unless it holds unsaved edits.
     const filter = q("modelsFilter").value.trim().toLowerCase();
-    const m = rows.find((x) => x.id === A.sel && (!filter || x.id.toLowerCase().includes(filter) || isDirty(x.id)));
+    const hasUpdate = (x) => Boolean(x.meta?.pack_update || loopMeta(x)?.update_available);
+    const listShown = new Set(SM.filterInstalledModels(rows, { query: filter, filter: A.listFilter, isLoaded, hasUpdate }).map((x) => x.id));
+    const m = rows.find((x) => x.id === A.sel && (listShown.has(x.id) || isDirty(x.id)));
     if (!m) {
+      destroyForm(A.form);
       A.form = null;
       const gone = A.leaving || rows.some((x) => x.id === hashId()) ? "" : hashId();
       fill(q("modelsDetail"), `gone:${gone}`, () => gone ? [h("div", { class: "empty" }, h("span", { text: `Model ${gone} was not found.` }), " ", h("button", { class: "btn sm", type: "button", text: "Back to Models", onclick: backToList }))] : []);
@@ -847,17 +864,31 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     Saved: "A value of your own is saved here; without it the default applies.", Now: "Takes effect as soon as you save.",
     "Next load": "Takes effect the next time the model loads. If it is loaded now, Reload it.", "Next start": "Takes effect the next time sushi starts." };
   const BADGE_TERM = { "Set at launch": "launch flag", Saved: "value saved in model-settings.json", Now: "applied live", "Next load": "applied at model load", "Next start": "applied at server start" };
-  const badge = (cls, text, ...kids) => h("span", { class: `badge ${cls}`, tabindex: "0", "data-tip": BADGE_TIP[text], "data-term": BADGE_TERM[text] }, ...kids, text);
+  const badge = (cls, text, ...kids) => {
+    const tone = cls === "flag" ? "warn" : cls === "saved" ? "info" : cls === "live" ? "ok" : "neutral";
+    return h("span", { class: `badge ui-pill ${cls}`.trim(), tabindex: "0", "data-ui": "status-pill", "data-tone": tone, "data-tip": BADGE_TIP[text], "data-term": BADGE_TERM[text] }, ...kids, text);
+  };
   function badges(node, st, applies) {
     const sig = `${st.locked}|${st.file != null}|${applies}`;
     fill(node, sig, () => [...(st.locked ? [badge("flag", "Set at launch", icon("lock", 11))] : st.file != null ? [badge("saved", "Saved")] : []),
       ...(applies && !st.locked ? [badge(/at once/.test(applies) ? "live" : "", whenOf(applies))] : [])]);
   }
   function setRow(key, label, forId, tip, term) {
-    const badge = h("span", { class: "badges" }), help = h("div", { class: "help" }), ctl = h("div", { class: "ctl" }), hint = h("div", { class: "hint" }), bad = h("div", { class: "bad", role: "alert" });
+    const badgeEl = h("span", { class: "badges" }), help = h("div", { class: "help ui-field-help" }), ctl = h("div", { class: "ctl ui-field-ctl" }), hint = h("div", { class: "hint ui-field-hint" }), bad = h("div", { class: "bad ui-field-err", role: "alert" });
     const name = { class: "tip-u", tabindex: "0", "data-tip": tip, "data-term": term, text: label };
-    const row = h("div", { class: "set", "data-key": key }, h("div", { class: "lab" }, forId ? h("label", { for: forId, ...name }) : h("span", name), badge), help, ctl);
-    return { row, badge, help, ctl, hint, bad };
+    const row = h("div", {
+      class: "set ui-field ui-field-row",
+      "data-ui": "field-row",
+      "data-key": key,
+      "data-name": key,
+      "data-layout": "row",
+      "data-source": "default",
+      "data-apply-mode": "next-load",
+      "data-dirty": "false",
+      "data-invalid": "false",
+      "data-locked": "false",
+    }, h("div", { class: "lab ui-field-lab" }, forId ? h("label", { for: forId, ...name }) : h("span", name), badgeEl), help, ctl);
+    return { row, badge: badgeEl, help, ctl, hint, bad };
   }
   // Keys whose bool control is a checkbox, ticked by default, rather than the Default/On/Off segments.
   const CHECKBOX_KEYS = ["ds41_cooler", "qwen_cooler"];
@@ -865,8 +896,6 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const SEGMENTED_KEYS = ["expert_cache_bias"];
   // The page that takes a report of a breaking bug.
   const ISSUES_URL = "https://github.com/beamivalice/sushi/issues/new";
-  // A key's settings group: its rows sit under this heading, outside the "More settings" fold.
-  const GROUP_OF = { prefix_cache_disk_gb: "Prompt cache", prefix_cache_mem_gb: "Prompt cache", ds41_cooler: "DeepSeek 4.1 Inference", qwen_cooler: "Qwen3.8 Inference", loop: "Looped reasoning (experimental)", loop_depth: "Looped reasoning (experimental)", loop_cd_omega: "Looped reasoning (experimental)", loop_cd_ref: "Looped reasoning (experimental)", loop_exit_cos: "Looped reasoning (experimental)" };
   // Number keys rendered as `<input type="number">` with an explicit step attribute.
   const STEP_KEYS = { loop_cd_omega: "0.05", loop_exit_cos: "0.1" };
   // A control for one key: a segmented Default/On/Off, a select, or a text box. `lock` disables it (showing the launch flag's
@@ -959,9 +988,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const fixed = !!lim && lim.max != null && lim.max > 0 && lim.max <= Math.max(1, S.spec.min);
     const fixedSaved = fixed && !locked && s.file != null;
     if (fixed && !fixedSaved) S.control.set(String(lim.max));
-    S.row.classList.toggle("locked", locked || !!why || fixed);
-    badges(S.badge, s, LOOP_KEYS.includes(key) ? (A.settings?.applies || "next load of the model") : undefined);
-    S.control.lock(locked || !!why || fixed, locked ? s.flag ?? "" : fixed && !fixedSaved ? String(lim.max) : undefined);
+    const isLocked = locked || !!why || fixed;
+    S.row.classList.toggle("locked", isLocked);
+    S.control.lock(isLocked, locked ? s.flag ?? "" : fixed && !fixedSaved ? String(lim.max) : undefined);
     S.control.allow?.(lim?.choices);
     S.control.def(defaultLabel(m, S.spec));
     S.control.saved?.(adminFileText(s.file, key));
@@ -970,7 +999,18 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     setHidden(S.remove, locked || (!why && !fixed) || s.file == null);
     const text = S.control.get(), saved = adminFileText(s.file, key), parsed = adminControlValue(S.spec, text, P.badInput[key]);
     const changed = !locked && !why && !fixed && key in P.texts && !(parsed.ok && adminSameAsFile(parsed, s.file));
-    S.row.classList.toggle("dirty", changed || !!((P.errors[key] || P.refused[key]) && !why));
+    const hasErr = !!((P.errors[key] || P.refused[key]) && !why);
+    const isDirtyRow = changed || hasErr;
+    S.row.classList.toggle("dirty", isDirtyRow);
+    const applyMode = SM.keyApplyMode(m, key, text);
+    const showTiming = !locked && (applyMode === "now" || LOOP_KEYS.includes(key) || changed || modeNow() === "advanced");
+    const appliesStr = showTiming ? (applyMode === "now" ? "applies at once" : (A.settings?.applies || "next load of the model")) : undefined;
+    badges(S.badge, s, appliesStr);
+    UI.patchData(S.row, "source", locked ? "flag" : s.file != null ? "file" : "default");
+    UI.patchData(S.row, "applyMode", applyMode);
+    UI.patchData(S.row, "dirty", String(isDirtyRow));
+    UI.patchData(S.row, "invalid", String(hasErr));
+    UI.patchData(S.row, "locked", String(isLocked));
     const cut = lim?.choices && S.spec.choices?.filter((c) => !lim.choices.includes(c)).map((c) => choiceLabel(key, c));
     let hint = fixedSaved ? (saved !== String(lim.max) ? `Saved value (${saved}) is capped at ${lim.max} while this model is fixed at ${lim.max}.` : `Saved value (${saved}) matches this model's fixed limit (${lim.max}).`)
       : (key === "ctx_size" || (key === "max_kv_tokens" && Number(text) > 0)) && text && !P.errors[key] ? `${adminTokens(Number(text))} tokens` : cut?.length && !locked && !why ? lim.why || `${cut.join(", ")} not available for this model.` : "";
@@ -998,30 +1038,133 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     setText(S.bad, why ? "" : P.errors[key] || P.refused[key] || ignored);
   }
 
+  function destroyForm(F) {
+    if (!F) return;
+    F.domainFilterSeg?.destroy?.();
+    F.expandAllBtn?.destroy?.();
+    F.saveImpact?.destroy?.();
+    F.memMeter?.destroy?.();
+    F.ctxMeter?.destroy?.();
+    F.cacheMeter?.destroy?.();
+    if (F.domains) {
+      for (const d of F.domains.values()) {
+        d.paneCtrl?.destroy?.();
+        d.tuningCtrl?.destroy?.();
+      }
+      F.domains.clear();
+    }
+  }
+
   function buildDetail(m) {
-    const F = A.form = { id: m.id, sig: "", sets: new Map() };
-    F.name = h("h2"); F.facts = h("div", { class: "facts" }); F.actions = h("div", { class: "d-actions" });
-    F.preview = h("div", { class: "think-line", hidden: true });
-    F.alert = h("div", { class: "alert err", role: "alert", hidden: true });
-    F.callout = h("div", { class: "callout", hidden: true }, h("span", { text: "Your saved settings are not in use yet. Reload the model to apply them." }),
+    destroyForm(A.form);
+    const F = A.form = { id: m.id, sig: "", sets: new Map(), domains: new Map(), heroMeterSig: "", cacheMeterSig: "", saving: false };
+    F.name = h("h2");
+    F.caps = h("div", { class: "model-hero-caps" });
+    F.facts = h("div", { class: "facts" });
+    F.actions = h("div", { class: "d-actions" });
+    F.memMeter = UI.MeterBar.create({ label: "Model memory footprint", height: 6 });
+    UI.patchData(F.memMeter.el, "meter", "memory");
+    F.ctxMeter = UI.MeterBar.create({ label: "Context window", height: 6, tone: "info" });
+    UI.patchData(F.ctxMeter.el, "meter", "context");
+    F.heroMeters = h("div", { class: "model-hero-meters", hidden: true }, F.memMeter.el, F.ctxMeter.el);
+    const hero = h("div", { class: "d-head model-hero" },
+      h("div", { class: "model-hero-top" }, h("div", { class: "grow" }, F.name, F.caps), F.actions),
+      F.heroMeters,
+      F.facts);
+
+    F.preview = h("div", { class: "ui-banner", "data-ui": "banner", "data-banner": "load-preview", "data-tone": "info", "data-visible": "false", role: "status", hidden: true }, F.previewText = h("span"));
+    F.alert = h("div", { class: "alert err ui-banner", "data-ui": "banner", "data-tone": "err", "data-visible": "false", role: "alert", hidden: true });
+    F.callout = h("div", { class: "callout ui-banner", "data-ui": "banner", "data-banner": "reload", "data-tone": "warn", "data-visible": "false", role: "status", hidden: true },
+      h("span", { text: "Your saved settings are not in use yet. Reload the model to apply them." }),
       h("button", { class: "btn sm primary", type: "button", text: "Reload now", onclick: () => actOn(F.id, "reload") }));
-    F.update = h("div", { class: "callout", hidden: true }, F.updateText = h("span"),
-      h("button", { class: "btn sm primary", type: "button", text: "View update", onclick: () => { D.pick = F.pick; q("modelsTabAvailable").click(); } }));
-    F.saveErr = h("div", { class: "alert err", role: "alert", hidden: true });
-    F.rows = h("div", { class: "rows" });
-    F.think = h("div", { class: "think-line", hidden: true });
-    F.cacheKv = h("div", { class: "kv" });
+    F.update = h("div", { class: "callout ui-banner", "data-ui": "banner", "data-banner": "update", "data-tone": "accent", "data-visible": "false", role: "status", hidden: true },
+      F.updateText = h("span"),
+      h("button", { class: "btn sm primary", type: "button", text: "View update", onclick: () => { D.pick = F.pick; D.filter = "all"; dlFilterSeg?.setValue("all", { silent: true }); q("modelsTabAvailable").click(); } }));
+    F.saveErr = h("div", { class: "alert err ui-banner", "data-ui": "banner", "data-tone": "err", "data-visible": "false", role: "alert", hidden: true });
+    F.banners = h("div", { class: "model-banners", hidden: true }, F.preview, F.callout, F.update, F.alert, F.saveErr);
+
+    const P = per(F.id);
+    F.domainFilterSeg = UI.SegmentedControl.create({
+      label: "Filter setting domains", size: "xs", value: P.domainFilter || "all",
+      options: [{ value: "all", label: "All domains" }, { value: "customized", label: "Customized (0)" }],
+      onChange: (v) => { per(F.id).domainFilter = v; patchDetail(info(F.id)); },
+    });
+    F.modeHint = h("span", { class: "domain-toolbar-meta" });
+    F.expandAllBtn = UI.ActionButton.create({
+      label: "Expand all", size: "xs", variant: "ghost",
+      onClick: () => {
+        const curP = per(F.id);
+        const visible = [...F.domains.values()].filter((d) => !d.paneEl.hidden);
+        const allOpen = visible.length > 0 && visible.every((d) => d.paneCtrl.isOpen());
+        const next = !allOpen;
+        for (const d of visible) {
+          curP.domainOpen[d.id] = next;
+          if (next) d.paneCtrl.open({ reason: "bulk" });
+          else d.paneCtrl.close({ reason: "bulk" });
+          UI.patchData(d.paneEl, "state", next ? "open" : "closed");
+        }
+        patchDomainToolbar(F, info(F.id));
+      },
+    });
+    F.toolbar = h("div", { class: "domain-toolbar" }, F.domainFilterSeg.el, h("div", { class: "bulk" }, F.modeHint, F.expandAllBtn.el));
+
+    F.rows = h("div", { class: "sect domain-stack rows" });
+    F.emptyFilter = h("div", { class: "ui-table-empty", text: "No customized overrides on this model yet. Switch to All domains to tune settings.", hidden: true });
+    F.think = h("div", { class: "domain-inline-card think-line", hidden: true });
+    F.cacheMeter = UI.MeterBar.create({ label: "Model SSD prompt cache", height: 6, thresholds: { warn: 80, err: 95 } });
     F.cacheBtn = h("button", { class: "btn sm danger", type: "button", onclick: () => clearModel(F.id) });
-    F.cacheSect = h("div", { class: "sect", hidden: true }, h("h3", { text: "Prompt cache" }), h("div", { class: "lead", text: "Saved conversations, so a follow-up skips re-reading its prompt." }), F.cacheKv, h("div", {}, F.cacheBtn));
+    F.cacheBox = h("div", { class: "domain-cache-box", hidden: true },
+      F.cacheMeter.el,
+      h("div", { class: "domain-cache-foot" },
+        h("span", { text: "Saved prompt prefixes let follow-ups skip re-reading shared context." }),
+        F.cacheBtn));
+    F.cacheEmpty = h("div", { class: "domain-inline-card", hidden: true }, F.cacheEmptyText = h("span"));
+    F.deprecatedSsdBtn = h("button", { class: "btn xs danger", type: "button", text: "Remove & migrate", onclick: () => removeSaved(F, "ssd_budget_gb", F.deprecatedSsdBtn) });
+    F.deprecatedSsdNote = h("div", { class: "deprecated-note", hidden: true },
+      h("span", { text: "Deprecated: ssd_budget_gb is removed in Sushi 2.0 and conflicts with Memory budget (GiB)." }),
+      F.deprecatedSsdBtn);
+    F.loopStatus = h("div", { class: "loop-dl" });
+
     F.saveMsg = h("span", { class: "msg" });
+    F.saveImpact = UI.StatusPill.create({ label: "", tone: "neutral", hidden: true });
     F.discard = h("button", { class: "btn sm ghost", type: "button", text: "Discard", onclick: () => { Object.assign(per(F.id), { texts: {}, errors: {}, refused: {}, badInput: {}, saveError: "" }); for (const S of F.sets.values()) S.control.node.removeAttribute?.("aria-invalid"); patchDetail(info(F.id)); } });
     F.save = h("button", { class: "btn sm primary", type: "button", text: "Save", onclick: () => saveModel(F) });
-    F.savebar = h("div", { class: "savebar", hidden: true }, F.saveMsg, F.discard, F.save);
-    const lead = h("div", { class: "lead", text: "Saved for this model. They apply the next time it loads. A value set when sushi was started wins over these." });
+    F.saveReload = h("button", { class: "btn sm primary", type: "button", text: "Save & Reload", hidden: true, onclick: () => saveModel(F, { reloadAfter: true }) });
+    F.savebar = h("div", { class: "savebar", "data-dirty-count": "0", "data-invalid-count": "0", "data-reload-needed": "false", hidden: true },
+      F.saveMsg, F.saveImpact.el, h("span", { class: "spacer" }), F.discard, F.save, F.saveReload);
+
     delete q("modelsDetail").dataset.sig;
-    q("modelsDetail").replaceChildren(h("div", { class: "d-head" }, h("div", { class: "grow" }, F.name, F.facts), F.actions), F.preview, F.alert,
-      h("div", { class: "sect" }, h("h3", { text: "Settings" }), lead, F.think, F.callout, F.update, F.saveErr, F.rows), F.cacheSect, F.savebar);
+    q("modelsDetail").replaceChildren(hero, F.banners, F.toolbar, F.rows, F.savebar);
   }
+
+  function domainStateOf(F, m) {
+    const P = per(F.id);
+    const ns = m.state === "ready" ? (A.cache?.namespaces ?? []).find((x) => x.model === m.id) ?? null : null;
+    const think = effortSummary(modelStore.list.find((x) => x.id === m.id));
+    return SM.partitionDomains(m, F.specs || specsOf(m), {
+      loopVisible: loopVisible(m),
+      loopMeta: loopMeta(m),
+      streamsExperts: streamsExperts(m),
+      cacheNs: ns,
+      serverSettings: A.settings?.server ?? null,
+      effortInfo: think,
+      draftTexts: P.texts,
+      dirtyKeys: dirtyKeys(F.id),
+      invalidKeys: invalidKeys(m),
+      refusedKeys: refusedKeys(m),
+      advMode: modeNow() === "advanced",
+    });
+  }
+
+  function patchDomainToolbar(F, m) {
+    if (!F || !m) return;
+    const visible = [...F.domains.values()].filter((d) => !d.paneEl.hidden);
+    const allOpen = visible.length > 0 && visible.every((d) => d.paneCtrl.isOpen());
+    F.expandAllBtn.setLabel(allOpen ? "Collapse all" : "Expand all");
+    F.expandAllBtn.setDisabled(visible.length === 0);
+    setText(F.modeHint, modeNow() === "advanced" ? "Advanced tuning expanded" : "Compact view");
+  }
+
   function buildRows(F, m) {
     const specs = F.specs = specsOf(m), P = per(F.id);
     F.sets = new Map(specs.map((spec) => {
@@ -1033,19 +1176,97 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       }
       return [spec.name, makeSet(F, spec)];
     }));
-    const contextRows = CONTEXT_KEYS.filter((k) => F.sets.has(k)).map((k) => F.sets.get(k).row);
-    const contextGroup = contextRows.length ? [h("div", { class: "grp", "data-group": "context" }, h("h4", { text: "Context & KV cache" }), ...contextRows)] : [];
-    F.moreList = specs.filter((s) => !CONTEXT_KEYS.includes(s.name) && !COMMON.includes(s.name) && !GROUP_OF[s.name]);
-    F.more = F.moreList.length ? h("details", { class: "more-set" }, F.moreSum = h("summary"), ...F.moreList.map((s) => F.sets.get(s.name).row)) : null;
-    F.more?.addEventListener("toggle", () => { if (!F.moreProg) P.moreOpen = F.more.open; });
-    const groupsList = [...new Set(specs.filter((s) => GROUP_OF[s.name]).map((s) => GROUP_OF[s.name]))];
-    if (loopVisible(m) && !groupsList.includes("Looped reasoning (experimental)")) groupsList.push("Looped reasoning (experimental)");
-    F.loopStatus = F.loopStatus ?? h("div", { class: "loop-dl" });
-    const groups = groupsList.map((name) => {
-      const isLoop = name === "Looped reasoning (experimental)";
-      return h("div", { class: "grp", "data-group": isLoop ? "loop" : null }, h("h4", { text: name }), ...(isLoop ? [F.loopStatus] : []), ...specs.filter((s) => GROUP_OF[s.name] === name).map((s) => F.sets.get(s.name).row));
-    });
-    F.rows.replaceChildren(...contextGroup, ...specs.filter((s) => COMMON.includes(s.name)).map((s) => F.sets.get(s.name).row), ...(F.more ? [F.more] : []), ...groups);
+    for (const prev of F.domains.values()) {
+      prev.paneCtrl?.destroy();
+      prev.tuningCtrl?.destroy();
+    }
+    F.domains.clear();
+
+    const domains = domainStateOf(F, m);
+    const adv = modeNow() === "advanced";
+    const safeId = F.id.replace(/[^a-z0-9]/gi, "-");
+    const domainEls = [];
+
+    for (const d of domains) {
+      const paneId = `domain-${safeId}-${d.id}`;
+      const headId = `${paneId}-head`;
+      const titleEl = d.id === "context"
+        ? h("span", { class: "ui-domain-title", text: "Context & KV cache" })
+        : h("span", { class: "ui-domain-title", text: d.title });
+      const sumEl = h("span", { class: "ui-domain-sum", text: d.summary });
+      const badgesEl = h("span", { class: "ui-domain-badges" });
+      const chev = UI.svg("svg", { class: "ui-domain-chev", viewBox: "0 0 24 24", "aria-hidden": "true" }, UI.svg("use", { href: "#i-chev" }));
+      const triggerBtn = h("button", { type: "button", id: headId, class: "ui-domain-head" },
+        h("span", { class: "ui-domain-head-l" }, chev, h("span", { class: "ui-domain-titles" }, titleEl, sumEl)),
+        badgesEl);
+
+      const bodyKids = [];
+      if (d.hasThinkBar) bodyKids.push(F.think);
+      if (d.hasCacheBox) bodyKids.push(F.cacheBox, F.cacheEmpty);
+      if (d.hasLoopPanel) bodyKids.push(F.loopStatus);
+      for (const sp of d.quickSpecs) {
+        const S = F.sets.get(sp.name);
+        if (S) bodyKids.push(S.row);
+      }
+
+      let tuningWrap = null, tuningBtn = null, tuningTitleEl = null, tuningBadgesEl = null, tuningBodyEl = null, tuningCtrl = null;
+      if (d.tuningSpecs.length) {
+        const tHeadId = `${paneId}-tuning-head`;
+        const tChev = UI.svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, UI.svg("use", { href: "#i-chev" }));
+        tuningTitleEl = h("span", { text: `Tuning (${d.tuningSpecs.length})` });
+        tuningBadgesEl = h("span", { class: "ui-domain-badges" });
+        tuningBtn = h("button", { type: "button", id: tHeadId, class: "ui-tuning-toggle" }, tChev, tuningTitleEl, tuningBadgesEl);
+        const tKids = [];
+        for (const sp of d.tuningSpecs) {
+          if (sp.name === "ssd_budget_gb") tKids.push(F.deprecatedSsdNote);
+          const S = F.sets.get(sp.name);
+          if (S) tKids.push(S.row);
+        }
+        tuningBodyEl = h("div", { class: "ui-tuning-body", id: `${paneId}-tuning`, "aria-labelledby": tHeadId }, ...tKids);
+        const tHasActive = d.tuningSpecs.some((sp) => SM.isKeyCustomized(m, sp.name) || Boolean(m.settings[sp.name]?.locked) || sp.name in P.texts || Boolean(P.errors[sp.name]) || Boolean(P.refused[sp.name]));
+        const tInitOpen = P.tuningOpen[d.id] ?? (adv || tHasActive);
+        tuningCtrl = UI.CollapsiblePane.bind(tuningBodyEl, tuningBtn, {
+          id: `${paneId}-tuning`, open: tInitOpen, closeOnEscape: false,
+          onToggle: (open, { reason }) => { if (reason !== "sync") per(F.id).tuningOpen[d.id] = open; },
+        });
+        tuningWrap = h("div", { class: "ui-tuning-wrap" }, tuningBtn, tuningBodyEl);
+        bodyKids.push(tuningWrap);
+      }
+
+      const bodyEl = h("div", { class: "ui-domain-body", id: paneId, "aria-labelledby": headId }, ...bodyKids);
+      const initOpen = P.domainOpen[d.id] ?? (adv || d.defaultOpen);
+      const paneEl = h("div", {
+        class: "grp ui-domain-pane",
+        "data-ui": "domain-pane",
+        "data-domain": d.id,
+        "data-group": d.legacyGroup || null,
+        "data-state": initOpen ? "open" : "closed",
+        "data-customized-count": String(d.customizedCount),
+        "data-dirty-count": String(d.dirtyCount),
+        "data-locked-count": String(d.lockedCount),
+        "data-invalid-count": String(d.invalidCount),
+      }, triggerBtn, bodyEl);
+
+      const paneCtrl = UI.CollapsiblePane.bind(bodyEl, triggerBtn, {
+        id: paneId, open: initOpen, closeOnEscape: false,
+        onToggle: (open, { reason }) => {
+          UI.patchData(paneEl, "state", open ? "open" : "closed");
+          if (reason !== "sync") {
+            per(F.id).domainOpen[d.id] = open;
+            patchDomainToolbar(F, info(F.id));
+          }
+        },
+      });
+      F.domains.set(d.id, {
+        id: d.id, paneEl, triggerBtn, titleEl, sumEl, badgesEl, bodyEl, paneCtrl,
+        tuningWrap, tuningBtn, tuningTitleEl, tuningBadgesEl, tuningBodyEl, tuningCtrl,
+        quickKeys: d.quickSpecs.map((s) => s.name),
+        tuningKeys: d.tuningSpecs.map((s) => s.name),
+      });
+      domainEls.push(paneEl);
+    }
+
+    F.rows.replaceChildren(...domainEls, F.emptyFilter);
     for (const S of F.sets.values()) if (S.spec.name in P.texts) {
       if (!(S.control.focused() && S.control.badInput?.())) S.control.set(P.texts[S.spec.name]);
       validateSet(F, S, m);
@@ -1184,6 +1405,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         w.pending = false;
         A.loopWatching.delete(m.id);
         if (finished) {
+          per(m.id).domainOpen.loop = true;
           toast(w.update ? `Loop adapter updated for ${m.id}.` : `Loop adapter installed for ${m.id}.`);
           invalidate({ models: true, settings: true });
           if (m.state === "ready") refreshModelProps(m.id);
@@ -1202,71 +1424,217 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const P = per(F.id), pend = modelStore.pending.get(m.id), why = loadError(m);
     setText(F.name, m.id);
     const words = pend ? (pend === "unload" ? "Unloading…" : "Loading…") : { ready: "Loaded", loading: "Loading…", error: "Load failed" }[m.state] ?? "Not loaded";
-    const facts = [m.bytes_on_disk && [`${adminBytes(m.bytes_on_disk)} in-memory size`, "The weight files (*.safetensors) the engine loads and bills against memory; tables it reads from the SSD (Engram) are left out.", "bytes_on_disk"], fullSizeOf(m) && [`${adminBytes(fullSizeOf(m))} full weight size`, "Everything the pack holds, a lookup table such as ngram_table.bin included: what Hugging Face downloads.", "size_bytes (Hugging Face repo)"], m.bytes_linked > 0 && [`${adminBytes(m.bytes_linked)} linked from elsewhere`, "Bytes the pack folder reaches through links to files kept elsewhere.", "bytes_linked"], m.state === "ready" && m.bytes_resident && [`${adminBytes(m.bytes_resident)} in memory`, "Memory the loaded model holds now: its weights and caches.", "bytes_resident (MLX weights + caches)"], m.context_length && [`${adminTokens(m.context_length)} max context`, "The most text one conversation can hold, prompt and generated tokens together.", "context_length (ctx_size)"], (m.input_modalities ?? []).includes("image") && ["sees images", "Takes images as input: the chat shows an attach button.", "vision (input_modalities: image)"], streamsExperts(m) ? ["runs partly from SSD", "Part of this model stays on the SSD and is read as it runs, so it needs less memory than its size, at some cost in speed.", "expert streaming (streams_experts, memory_budget_gb, ssd_budget_gb)"] : m.streaming && ["can run partly from SSD", "When memory is short, part of this model can stay on the SSD. Set Memory budget (GiB) below.", "expert streaming (streams_experts, memory_budget_gb, ssd_budget_gb)"]].filter(Boolean);
+    const stateTone = pend || m.state === "loading" ? "info" : m.state === "ready" ? "ok" : m.state === "error" ? "err" : "neutral";
+    const lMeta = loopMeta(m);
+    const hasVision = (m.input_modalities ?? []).includes("image");
+    const coolerKey = (m.keys ?? []).includes("ds41_cooler") ? "ds41_cooler" : (m.keys ?? []).includes("qwen_cooler") ? "qwen_cooler" : null;
+    const coolerOn = coolerKey ? SM.effectiveBool(m, coolerKey, P.texts, true) : false;
+    const loopOn = Boolean(lMeta?.supported && SM.effectiveBool(m, "loop", P.texts, Boolean(lMeta.active)));
+    const loopDepthLabel = SM.effectiveRaw(m, "loop_depth", P.texts) || lMeta?.default_depth || lMeta?.trained_passes || lMeta?.depth || "";
+    const capsSpec = [
+      [words, stateTone, dotOf(m)],
+      hasVision ? ["Vision", "info", null] : null,
+      streamsExperts(m) ? ["SSD Streaming", "warn", null] : m.streaming ? ["Streaming-capable", "neutral", null] : null,
+      lMeta?.supported ? [loopOn && (lMeta.baked_available || lMeta.active) ? `Looped${loopDepthLabel ? ` · T=${loopDepthLabel}` : ""}` : "Looped-ready", loopOn ? "accent" : "neutral", null] : null,
+      coolerKey ? [coolerOn ? "Sushi Cooler" : "MLX fallback", coolerOn ? "ok" : "warn", null] : null,
+    ].filter(Boolean);
+    fill(F.caps, JSON.stringify(capsSpec), () => capsSpec.map(([lbl, tone, dot]) => UI.StatusPill.create({ label: lbl, tone, dot }).el));
+
+    const meters = SM.computeHeroMeters(m, A.settings?.gpu_limit, P.texts);
+    const meterSig = JSON.stringify(meters);
+    if (F.heroMeterSig !== meterSig) {
+      F.heroMeterSig = meterSig;
+      setHidden(F.heroMeters, !meters.memory.visible && !meters.context.visible);
+      F.memMeter.update({ hidden: !meters.memory.visible, value: meters.memory.value, max: meters.memory.max, thresholds: meters.memory.thresholds, captionLeft: meters.memory.captionLeft, captionRight: meters.memory.captionRight });
+      F.ctxMeter.update({ hidden: !meters.context.visible, value: meters.context.value, max: meters.context.max, tone: meters.context.tone, captionLeft: meters.context.captionLeft, captionRight: meters.context.captionRight });
+    }
+
+    const facts = [m.bytes_on_disk && [`${adminBytes(m.bytes_on_disk)} in-memory size`, "The weight files (*.safetensors) the engine loads and bills against memory; tables it reads from the SSD (Engram) are left out.", "bytes_on_disk"], fullSizeOf(m) && [`${adminBytes(fullSizeOf(m))} full weight size`, "Everything the pack holds, a lookup table such as ngram_table.bin included: what Hugging Face downloads.", "size_bytes (Hugging Face repo)"], m.bytes_linked > 0 && [`${adminBytes(m.bytes_linked)} linked from elsewhere`, "Bytes the pack folder reaches through links to files kept elsewhere.", "bytes_linked"], m.state === "ready" && m.bytes_resident && [`${adminBytes(m.bytes_resident)} in memory`, "Memory the loaded model holds now: its weights and caches.", "bytes_resident (MLX weights + caches)"], m.context_length && [`${adminTokens(m.context_length)} max context`, "The most text one conversation can hold, prompt and generated tokens together.", "context_length (ctx_size)"], hasVision && ["sees images", "Takes images as input: the chat shows an attach button.", "vision (input_modalities: image)"], streamsExperts(m) ? ["runs partly from SSD", "Part of this model stays on the SSD and is read as it runs, so it needs less memory than its size, at some cost in speed.", "expert streaming (streams_experts, memory_budget_gb, ssd_budget_gb)"] : m.streaming && ["can run partly from SSD", "When memory is short, part of this model can stay on the SSD. Set Memory budget (GiB) below.", "expert streaming (streams_experts, memory_budget_gb, ssd_budget_gb)"]].filter(Boolean);
     fill(F.facts, [dotOf(m), words, ...facts.map(([t]) => t), m.path].join("|"), () => [h("span", {}, h("span", { class: `dot ${dotOf(m)}` }), words), ...facts.map(([t, tip, term]) => h("span", { class: "tip-u", tabindex: "0", "data-tip": tip, "data-term": term, text: t })), ...(m.path ? [h("span", { class: "adv mono", text: m.path })] : [])]);
-    const think = effortSummary(modelStore.list.find((x) => x.id === m.id));
-    setHidden(F.think, !think);
-    if (think) fill(F.think, JSON.stringify(think), () => [h("span", { class: "tip-u", tabindex: "0", text: think.text, "data-tip": "The effort a request gets when it names none, and the most thinking tokens each effort level allows. Change them on Settings.", "data-term": "default_reasoning_effort, reasoning_effort_budgets" }), " · ", h("a", { href: "/settings", "data-fam": think.family, text: "Edit",
-      "data-tip": `Edit the ${EFFORT_FAMILY_LABEL[think.family]} thinking-effort table on Settings.`, onclick: (e) => { e.preventDefault(); openEffort(think.family); } })]);
+
     const stale = needsReload(m);
     fill(F.actions, `${m.state}|${pend ?? ""}|${stale}|${evictNote(m)}`, () => {
       const btn = (text, kind, cls = "", busy = false, title = "") => h("button", { class: `btn sm ${cls}`, type: "button", text, title: title || null, disabled: busy, "aria-busy": busy ? "true" : null, onclick: () => actOn(F.id, kind) });
       return pend ? [btn(pend === "unload" ? "Unloading…" : pend === "reload" ? "Reloading…" : "Loading…", "", "primary", true)]
         : m.state === "ready" ? [...(stale ? [] : [btn("Reload", "reload")]), btn("Unload", "unload")] : m.state === "loading" ? [btn("Loading…", "", "primary", true)] : [btn("Load", "load", "primary", false, evictNote(m))];
     });
+
+    const previewRow = A.previews.get(m.id);
     const note = evictNote(m);
     const showPreview = !pend && m.state !== "ready" && A.previews.has(m.id) && !!note;
     setHidden(F.preview, !showPreview);
-    if (showPreview) setText(F.preview, note);
-    alertIn(F.alert, !pend && m.state !== "ready" && (why || m.state === "error") ? (why ? `Load failed: ${why}` : "The last load failed.") : "");
-    alertIn(F.saveErr, P.saveError ? `Couldn't save: ${P.saveError}` : "");
+    UI.patchData(F.preview, "visible", String(showPreview));
+    if (showPreview) {
+      const pTone = SM.previewTone(previewRow, note);
+      UI.patchData(F.preview, "tone", pTone);
+      UI.patchAttr(F.preview, "role", pTone === "err" ? "alert" : "status");
+      setText(F.previewText, note);
+    }
+    const loadErrMsg = !pend && m.state !== "ready" && (why || m.state === "error") ? (why ? `Load failed: ${why}` : "The last load failed.") : "";
+    alertIn(F.alert, loadErrMsg);
+    const saveErrMsg = P.saveError ? `Couldn't save: ${P.saveError}` : "";
+    alertIn(F.saveErr, saveErrMsg);
     setHidden(F.callout, !stale);
+    UI.patchData(F.callout, "visible", String(stale));
     const up = m.meta?.pack_update;
     F.pick = up?.repo;
     setHidden(F.update, !up);
+    UI.patchData(F.update, "visible", String(Boolean(up)));
     if (up) setText(F.updateText, `A newer version of this model (${up.latest}) is available; you have ${up.current}.`);
-    const sig = `${specsOf(m).map((s) => `${s.name}:${s.min}:${s.max}`).join()}|loop:${loopVisible(m) ? 1 : 0}`;
+    setHidden(F.banners, !showPreview && !stale && !up && !loadErrMsg && !saveErrMsg);
+
+    const think = effortSummary(modelStore.list.find((x) => x.id === m.id));
+    setHidden(F.think, !think);
+    if (think) fill(F.think, JSON.stringify(think), () => [h("span", { class: "tip-u", tabindex: "0", text: think.text, "data-tip": "The effort a request gets when it names none, and the most thinking tokens each effort level allows. Change them on Settings.", "data-term": "default_reasoning_effort, reasoning_effort_budgets" }), " · ", h("a", { href: "/settings", "data-fam": think.family, text: "Edit",
+      "data-tip": `Edit the ${EFFORT_FAMILY_LABEL[think.family]} thinking-effort table on Settings.`, onclick: (e) => { e.preventDefault(); openEffort(think.family); } })]);
+
+    const visSpecs = specsOf(m);
+    const sig = `${visSpecs.map((s) => `${s.name}:${s.min}:${s.max}`).join()}|loop:${loopVisible(m) ? 1 : 0}|ready:${m.state === "ready" ? 1 : 0}|think:${think ? 1 : 0}`;
     if (F.sig !== sig) { F.sig = sig; buildRows(F, m); }
+
     patchLoopPanel(F, m);
     for (const k of Object.keys(P.texts)) { const S = F.sets.get(k); if (S && !P.errors[k] && P.texts[k] === adminFileText(m.settings[k]?.file, k)) delete P.texts[k]; }
     for (const S of F.sets.values()) patchSet(F, S, m);
-    const keys = dirtyKeys(F.id), n = keys.length;
-    setHidden(F.savebar, n === 0);
-    const bad = invalidKeys(m);
-    setText(F.saveMsg, `${n} change${n === 1 ? "" : "s"}${bad.length ? ` · ${bad.length} invalid` : ""}`);
-    F.save.disabled = bad.length > 0 || F.save.getAttribute("aria-busy") === "true";
-    if (F.more) {
-      const changed = F.moreList.filter((s) => keys.includes(s.name)).length, saved = F.moreList.filter((s) => m.settings[s.name]?.file != null).length;
-      const invalid = F.moreList.filter((s) => bad.includes(s.name)).length;
-      setText(F.moreSum, `More settings (${F.moreList.length})${invalid ? ` · ${invalid} invalid` : changed ? ` · ${changed} changed` : saved ? ` · ${saved} saved` : ""}`);
-      const open = invalid > 0 || (P.moreOpen ?? modeNow() === "advanced");
-      if (F.more.open !== open) { F.moreProg = true; F.more.open = open; setTimeout(() => { F.moreProg = false; }); }
-    }
-    renderList(rowsOf());
-    setHidden(F.cacheSect, m.state !== "ready");
-    if (m.state === "ready") {
-      const ns = (A.cache?.namespaces ?? []).find((x) => x.model === m.id);
-      const line = ns ? `${adminBytes(ns.bytes)} · ${ns.entries} ${ns.entries === 1 ? "entry" : "entries"} · last used ${adminAgo(ns.newest_mtime, Date.now())}` : A.cache ? "Nothing cached yet." : "…";
-      fill(F.cacheKv, line, () => kvRows([["Size", line]]));
-      setHidden(F.cacheBtn, !ns);
-      if (ns) {
-        const mine = A.busy.has(JSON.stringify(reqModel(m.id)));
-        setText(F.cacheBtn, mine ? "Clearing…" : `Clear this model's cache (${adminBytes(ns.bytes)})…`);
-        F.cacheBtn.disabled = A.busy.size > 0;
-        if (mine) F.cacheBtn.setAttribute("aria-busy", "true"); else F.cacheBtn.removeAttribute("aria-busy");
+
+    const hasSsdBudget = F.sets.has("ssd_budget_gb");
+    const ssdLocked = Boolean(m.settings.ssd_budget_gb?.locked);
+    setHidden(F.deprecatedSsdNote, !hasSsdBudget);
+    setHidden(F.deprecatedSsdBtn, ssdLocked || m.settings.ssd_budget_gb?.file == null);
+
+    // Unified Prompt Cache live SSD meter & Clear cache button inside Domain 4
+    const ns = m.state === "ready" ? (A.cache?.namespaces ?? []).find((x) => x.model === m.id) ?? null : null;
+    setHidden(F.cacheBox, !(m.state === "ready" && ns));
+    setHidden(F.cacheEmpty, Boolean(m.state === "ready" && ns));
+    if (m.state === "ready" && ns) {
+      const savedDiskGb = Number(m.settings.prefix_cache_disk_gb?.file);
+      const capBytes = ns.tier?.cap_bytes || (Number.isFinite(savedDiskGb) && savedDiskGb > 0 ? savedDiskGb * GiB : 0) || A.settings?.server?.prefix_cache_disk_gb?.effective_bytes || ns.bytes || 1;
+      const agoStr = adminAgo(ns.newest_mtime, Date.now());
+      const cSig = `${ns.bytes}|${capBytes}|${ns.entries}|${agoStr}`;
+      if (F.cacheMeterSig !== cSig) {
+        F.cacheMeterSig = cSig;
+        F.cacheMeter.update({
+          value: ns.bytes,
+          max: Math.max(capBytes, 1),
+          captionLeft: `SSD cache used: ${adminBytes(ns.bytes)} / ${adminBytes(capBytes)}`,
+          captionRight: `${ns.entries} ${ns.entries === 1 ? "entry" : "entries"} · last used ${agoStr}`,
+        });
       }
+      const mine = A.busy.has(JSON.stringify(reqModel(m.id)));
+      setText(F.cacheBtn, mine ? "Clearing…" : `Clear this model's cache (${adminBytes(ns.bytes)})…`);
+      F.cacheBtn.disabled = A.busy.size > 0;
+      if (mine) F.cacheBtn.setAttribute("aria-busy", "true"); else F.cacheBtn.removeAttribute("aria-busy");
+    } else {
+      setText(F.cacheEmptyText, m.state === "ready" ? (A.cache ? "Nothing cached yet. Prompts save automatically after the first reply." : "Loading cache status…") : "Load this model to inspect or clear its live SSD prompt cache.");
     }
+
+    // Patch domain headers, badges, filters, and CollapsiblePane open/closed persistence
+    const domains = domainStateOf(F, m);
+    const totalFiltered = domains.reduce((sum, d) => sum + d.filterMatchCount, 0);
+    F.domainFilterSeg.updateOption("all", { label: `All domains (${domains.length})` });
+    F.domainFilterSeg.updateOption("customized", { label: `Customized (${totalFiltered})` });
+    const domFilter = P.domainFilter || "all";
+    if (F.domainFilterSeg.getValue() !== domFilter) F.domainFilterSeg.setValue(domFilter, { silent: true });
+
+    const adv = modeNow() === "advanced";
+    const dirtySet = new Set(dirtyKeys(F.id));
+    const badList = invalidKeys(m);
+    const badSet = new Set(badList);
+    const refusedSet = new Set(refusedKeys(m));
+    let visibleDomains = 0;
+
+    for (const d of domains) {
+      const uiD = F.domains.get(d.id);
+      if (!uiD) continue;
+      const matchesFilter = domFilter === "all" || d.filterMatchCount > 0;
+      setHidden(uiD.paneEl, !matchesFilter);
+      if (matchesFilter) visibleDomains++;
+
+      setText(uiD.sumEl, d.summary);
+      UI.patchData(uiD.paneEl, "customizedCount", d.customizedCount);
+      UI.patchData(uiD.paneEl, "dirtyCount", d.dirtyCount);
+      UI.patchData(uiD.paneEl, "lockedCount", d.lockedCount);
+      UI.patchData(uiD.paneEl, "invalidCount", d.invalidCount);
+
+      const headPills = [];
+      if (d.invalidCount > 0) headPills.push([`${d.invalidCount} invalid`, "err", false]);
+      if (d.refusedCount > 0) headPills.push([`${d.refusedCount} refused`, "err", false]);
+      if (d.dirtyCount > 0) headPills.push([`${d.dirtyCount} unsaved`, "warn", false]);
+      if (d.customizedCount > 0) headPills.push([`${d.customizedCount} customized`, "accent", false]);
+      if (d.lockedCount > 0) headPills.push([`${d.lockedCount} locked`, "neutral", true]);
+      if (d.liveTag) headPills.push([d.liveTag, "ok", false]);
+      if (d.streamingTag) headPills.push([d.streamingTag, d.streamingTag === "Resident" ? "neutral" : "warn", false]);
+      fill(uiD.badgesEl, JSON.stringify(headPills), () => headPills.map(([lbl, tone, lockIc]) =>
+        lockIc
+          ? h("span", { class: "badge ui-pill", "data-ui": "status-pill", "data-tone": tone }, icon("lock", 10), h("span", { class: "ui-pill-label", text: lbl }))
+          : UI.StatusPill.create({ label: lbl, tone }).el));
+
+      // Row visibility under `Customized` filter
+      const rowMatches = (k) => domFilter === "all" || SM.isKeyCustomized(m, k) || dirtySet.has(k) || badSet.has(k) || refusedSet.has(k) || Boolean(m.settings[k]?.locked);
+      for (const k of uiD.quickKeys) { const S = F.sets.get(k); if (S) setHidden(S.row, !rowMatches(k)); }
+      if (uiD.tuningWrap) {
+        let visTuning = 0, tCust = 0, tDirty = 0, tBad = 0, tRefused = 0, tLocked = 0;
+        for (const k of uiD.tuningKeys) {
+          const S = F.sets.get(k);
+          const vis = rowMatches(k);
+          if (S) setHidden(S.row, !vis);
+          if (vis) visTuning++;
+          if (SM.isKeyCustomized(m, k)) tCust++;
+          if (dirtySet.has(k)) tDirty++;
+          if (badSet.has(k)) tBad++;
+          if (refusedSet.has(k)) tRefused++;
+          if (m.settings[k]?.locked) tLocked++;
+        }
+        setHidden(uiD.tuningWrap, visTuning === 0);
+        setText(uiD.tuningTitleEl, `Tuning (${visTuning})`);
+        const tPills = [];
+        if (tBad > 0) tPills.push([`${tBad} invalid`, "err"]);
+        if (tRefused > 0) tPills.push([`${tRefused} refused`, "err"]);
+        if (tDirty > 0) tPills.push([`${tDirty} unsaved`, "warn"]);
+        if (tCust > 0) tPills.push([`${tCust} custom`, "accent"]);
+        fill(uiD.tuningBadgesEl, JSON.stringify(tPills), () => tPills.map(([lbl, tone]) => UI.StatusPill.create({ label: lbl, tone }).el));
+
+        const wantTOpen = tBad > 0 || tRefused > 0 || (P.tuningOpen[d.id] ?? (adv || domFilter === "customized" || tCust > 0 || tDirty > 0 || tLocked > 0));
+        if (wantTOpen && !uiD.tuningCtrl.isOpen()) uiD.tuningCtrl.open({ reason: "sync" });
+        else if (!wantTOpen && uiD.tuningCtrl.isOpen()) uiD.tuningCtrl.close({ reason: "sync" });
+      }
+
+      const wantOpen = d.invalidCount > 0 || d.refusedCount > 0 || (P.domainOpen[d.id] ?? (adv || domFilter === "customized" || d.defaultOpen || d.dirtyCount > 0));
+      if (wantOpen && !uiD.paneCtrl.isOpen()) uiD.paneCtrl.open({ reason: "sync" });
+      else if (!wantOpen && uiD.paneCtrl.isOpen()) uiD.paneCtrl.close({ reason: "sync" });
+      UI.patchData(uiD.paneEl, "state", uiD.paneCtrl.isOpen() ? "open" : "closed");
+    }
+    setHidden(F.emptyFilter, !(domFilter === "customized" && visibleDomains === 0));
+    patchDomainToolbar(F, m);
+
+    // Smart Sticky Savebar
+    const keys = [...dirtySet], n = keys.length;
+    setHidden(F.savebar, n === 0);
+    const impact = SM.computeSaveImpact(m, keys, badList, P.texts);
+    UI.patchData(F.savebar, "dirtyCount", n);
+    UI.patchData(F.savebar, "invalidCount", badList.length);
+    UI.patchData(F.savebar, "reloadNeeded", String(impact.reloadNeeded));
+    setText(F.saveMsg, `${n} change${n === 1 ? "" : "s"}${badList.length ? ` · ${badList.length} invalid` : ""}`);
+    F.saveImpact.update({ label: impact.label, tone: impact.tone, hidden: !impact.label });
+    const busySave = Boolean(F.saving) || F.save.getAttribute("aria-busy") === "true" || F.saveReload.getAttribute("aria-busy") === "true";
+    F.save.disabled = badList.length > 0 || busySave;
+    F.save.classList.toggle("primary", !impact.canSaveAndReload);
+    setHidden(F.saveReload, !impact.canSaveAndReload);
+    F.saveReload.disabled = badList.length > 0 || busySave;
+    F.discard.disabled = busySave;
+
+    renderList(rowsOf());
   }
   async function actOn(id, kind) {
     if ((kind === "unload" || kind === "reload") && chatAbort && $("modelSelect").value === id) {
       const verb = kind === "unload" ? "Unload" : "Reload";
-      if (!(await confirmAction({ title: `${verb} ${id}?`, body: "The reply being written will stop.", confirm: verb }))) return;
+      if (!(await confirmAction({ title: `${verb} ${id}?`, body: "The reply being written will stop.", confirm: verb }))) return false;
       chatAbort?.abort();
     }
     A.props.delete(id);
     A.propsSig.delete(id);
     await modelStore.act(id, kind);
     if (info(id)?.state === "ready") refreshModelProps(id);
+    return true;
   }
   // The page's copy of the file follows a save at once, so the form is clean before the next poll.
   function noteSaved(F, set) {
@@ -1276,9 +1644,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       if (row) row.settings[k] = { ...row.settings[k], file: v, source: v === null ? "default" : "file" };
     }
   }
-  async function removeSaved(F, key) {
+  async function removeSaved(F, key, btnOverride = null) {
     let removed = false;
-    await withBusy(F.sets.get(key).remove, "Removing…", async () => {
+    const targetBtn = btnOverride || F.sets.get(key)?.remove;
+    if (!targetBtn) return;
+    await withBusy(targetBtn, "Removing…", async () => {
       try {
         await postJson("/v1/settings", { model: F.id, set: { [key]: null } });
         removed = true;
@@ -1292,7 +1662,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     });
     await invalidate({ models: true, settings: true, failures: removed && F.id });
   }
-  async function saveModel(F) {
+  async function saveModel(F, { reloadAfter = false } = {}) {
+    if (F.saving) return;
     const m = info(F.id), P = per(F.id), { set } = adminChanges(F.specs, m.settings, sendable(m), P.badInput);
     if (!Object.keys(set).length) return;
     const lowered = adminContextWithinBudget(set, m.settings);
@@ -1305,20 +1676,37 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       shown.scrollIntoView({ block: "nearest" });
       return;
     }
-    await withBusy(F.save, "Saving…", async () => {
-      try {
-        const r = await postJson("/v1/settings", { model: F.id, set });
-        noteSaved(F, set);
-        const done = r.applied?.model === "applied to the running tier" ? "Saved. Applied to the running tier." : r.model_loaded ? `Saved. Reload ${F.id} to use them.` : `Saved. Applies the next time ${F.id} loads.`;
-        toast(lowered ? `${done} ${lowered}` : done);
-      } catch (e) {
-        // A refusal that names a setting belongs on that setting's row; either way it is shown there, not as a toast.
-        const raw = adminErrorText(e), key = F.specs.find((sp) => new RegExp(`\\b${sp.name}\\b`).test(raw))?.name, text = labelled(raw);
-        adminSaveRefused(P, key, text);
-        shown = key ? F.sets.get(key).row : F.saveErr;
-      }
-    });
+    const triggerBtn = reloadAfter ? F.saveReload : F.save;
+    const siblingSave = reloadAfter ? F.save : F.saveReload;
+    let savedOk = false, doneMsg = "";
+    F.saving = true;
+    siblingSave.disabled = true;
+    F.discard.disabled = true;
+    try {
+      await withBusy(triggerBtn, "Saving…", async () => {
+        try {
+          const r = await postJson("/v1/settings", { model: F.id, set });
+          savedOk = true;
+          noteSaved(F, set);
+          doneMsg = r.applied?.model === "applied to the running tier" ? "Saved. Applied to the running tier." : r.model_loaded ? `Saved. Reload ${F.id} to use them.` : `Saved. Applies the next time ${F.id} loads.`;
+          if (!reloadAfter) toast(lowered ? `${doneMsg} ${lowered}` : doneMsg);
+        } catch (e) {
+          // A refusal that names a setting belongs on that setting's row; either way it is shown there, not as a toast.
+          const raw = adminErrorText(e), key = F.specs.find((sp) => new RegExp(`\\b${sp.name}\\b`).test(raw))?.name, text = labelled(raw);
+          adminSaveRefused(P, key, text);
+          shown = key ? F.sets.get(key).row : F.saveErr;
+        }
+      });
+    } finally {
+      F.saving = false;
+      F.discard.disabled = false;
+    }
     await invalidate({ models: true, settings: true, cache: !shown && "prefix_cache_disk_gb" in set, failures: !shown && F.id });
+    if (savedOk && reloadAfter) {
+      const reloaded = await actOn(F.id, "reload");
+      if (!reloaded) toast(lowered ? `${doneMsg} ${lowered}` : doneMsg);
+      else if (lowered) toast(`Saved and reloading ${F.id}. ${lowered}`);
+    }
     shown?.scrollIntoView({ block: "nearest" });
   }
 
@@ -1447,7 +1835,6 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
 
   // MCP Board single Enable/Disable switch (`--mcp-port`): off by default (0 -> zero threads, 0% idle CPU);
   // all agentic/fleet defaults (Fast Model, auto-compact %, max turns, default access) live inside Board -> Board Settings.
-  const UI = window.SushiUI;
   const mcpServerPort = () => Number(A.settings?.server?.port?.flag ?? A.settings?.server?.port?.file ?? A.settings?.server?.port?.default ?? 12345);
   const mcpSuggestedPort = (p) => {
     const base = p?.suggested ?? 12346, srvPort = mcpServerPort();
@@ -2007,7 +2394,18 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   window.addEventListener("focus", () => refresh());
 
   // Downloads: the packs on Hugging Face, this Mac's fit and the server's download queue (/v1/downloads).
-  const D = { store: new Store(), get data() { return this.store.value; }, get error() { return this.store.error && adminErrorText(this.store.error); }, timer: null, rows: new Map(), order: "", seen: null, pick: null, scrolled: false };
+  const D = { store: new Store(), get data() { return this.store.value; }, get error() { return this.store.error && adminErrorText(this.store.error); }, timer: null, rows: new Map(), order: "", filter: "all", seen: null, pick: null, scrolled: false };
+  const dlFilterSeg = UI?.SegmentedControl?.create({
+    label: "Filter catalog packs", size: "xs", value: "all",
+    options: [
+      { value: "all", label: "All" },
+      { value: "fits", label: "Fits this Mac" },
+      { value: "installed", label: "Downloaded" },
+      { value: "updates", label: "Updates" },
+    ],
+    onChange: (v) => { D.filter = v; D.order = ""; renderDownloads(); },
+  });
+  if (dlFilterSeg && q("dlFilterHost")) q("dlFilterHost").replaceChildren(dlFilterSeg.el);
   const SEEN_KEY = "sushi-seen-packs";
   const packKeys = (d) => d.packs.flatMap((p) => [p.repo, ...(p.update ? [`${p.repo}@${p.update.latest}`] : [])]);
   // The dot names a pack (or an update) this browser has not listed before; the first full catalog seeds the list
@@ -2087,7 +2485,13 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       : p.installed ? (p.path ? btn("Open", "", openInstalled) : null)
       : btn(p.partial_bytes || j?.phase === "cancelled" || j?.phase === "failed" ? "Resume" : "Download", p.recommended ? "primary" : "", startDownload);
     const prog = h("div", { class: "prog", hidden: !live }, h("div", { class: "meter", role: "progressbar", "aria-label": `${label(p)} download`, "aria-valuemin": "0", "aria-valuemax": "100" }, h("span")), h("div", { class: "meter-text" }, h("span", { class: "a" }), h("span", { class: "b" })));
-    const el = h("div", { class: "dl-row", "data-repo": p.repo },
+    const el = h("div", {
+      class: "dl-row",
+      "data-repo": p.repo,
+      "data-fit": SM.packFitTag(p),
+      "data-installed": String(Boolean(p.installed)),
+      "data-has-update": String(Boolean(p.update)),
+    },
       h("div", { class: "main" }, h("div", { class: "name" }, h("span", /bpw/i.test(p.repo) ? { class: "tip-u", tabindex: "0", "data-tip": BPW_TIP, text: label(p) } : { text: label(p) }), ...badges), h("div", { class: "meta", text: meta }),
         why ? h("div", { class: `why${j?.phase === "failed" ? " err" : ""}`, text: why }) : null),
       h("div", { class: "act" }, action), prog);
@@ -2118,14 +2522,17 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const note = d.catalog === "offline" ? "Hugging Face can't be reached, so this list shows only the packs this sushi version knows, without sizes. Check the internet connection, then Check again." : d.catalog === "loading" ? "Checking Hugging Face…" : "";
     setText(q("dlNote"), note);
     setHidden(q("dlNote"), !note);
-    const rows = d.packs.map(packRow);
+    const visiblePacks = SM.filterCatalogPacks(d.packs, D.filter);
+    setHidden(q("dlToolbar"), d.packs.length === 0);
+    if (q("dlCountLabel")) setText(q("dlCountLabel"), `${visiblePacks.length} of ${d.packs.length} pack${d.packs.length === 1 ? "" : "s"}`);
+    const rows = visiblePacks.map(packRow);
     for (const repo of [...D.rows.keys()]) if (!d.packs.some((p) => p.repo === repo)) D.rows.delete(repo);
-    const order = d.packs.map((p) => D.rows.get(p.repo).sig).join("\n");
+    const order = `${D.filter}|${visiblePacks.map((p) => D.rows.get(p.repo).sig).join("\n")}`;
     if (D.order !== order) {
       D.order = order;
-      q("dlList").replaceChildren(...(rows.length ? rows.map((r) => r.el) : [h("div", { class: "card-b muted", text: "No packs are published yet." })]));
+      q("dlList").replaceChildren(...(rows.length ? rows.map((r) => r.el) : [h("div", { class: "card-b muted", text: d.packs.length ? "No packs match this filter." : "No packs are published yet." })]));
     }
-    for (const p of d.packs) progress(D.rows.get(p.repo), jobOf(p.repo));
+    for (const p of visiblePacks) progress(D.rows.get(p.repo), jobOf(p.repo));
     // A pack the Models tab sent us here for is marked, and scrolled to once.
     for (const [repo, r] of D.rows) r.el.classList.toggle("pick", repo === D.pick);
     if (D.pick && !D.scrolled && D.rows.has(D.pick)) { D.scrolled = true; D.rows.get(D.pick).el.scrollIntoView({ block: "center" }); }
