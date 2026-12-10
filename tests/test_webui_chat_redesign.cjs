@@ -772,6 +772,22 @@ function main() {
     const unclosed = mdHost('- item\n  ```py\n  print(1)\n\n  print(2)');
     assert.equal(unclosed.querySelector('li pre code').textContent, 'print(1)\n\nprint(2)', 'unclosed nested fence runs to EOF');
     assert.equal(mdHost('- item\n  ```').querySelectorAll('li pre').length, 1, 'fence opener as last line terminates');
+    // Blank-separated indented code or prose after a list item must not be flattened into the <li>
+    const afterList = mdHost('- a\n\n    function foo() {\n      return 42;\n    }');
+    assert.equal(afterList.querySelector('li').textContent, 'a', 'indented code after a list is not folded into the item');
+    assert.equal(afterList.querySelector('li pre'), null);
+    assert.equal(afterList.querySelector('pre code').textContent, 'function foo() {\n  return 42;\n}', 'it stays a separate code block with formatting intact');
+    const loose = mdHost('- p1\n\n  p2');
+    assert.equal(loose.querySelector('li').textContent, 'p1', 'blank-separated prose is not glued to the item');
+    assert.equal(loose.querySelectorAll('p').length, 1);
+    // A four-space indented list or table continues the paragraph rather than interrupting it
+    const lazyList = mdHost('para\n    - item');
+    assert.equal(lazyList.querySelectorAll('li').length + lazyList.querySelectorAll('pre').length, 0, 'indented list does not interrupt a paragraph');
+    assert.equal(lazyList.querySelectorAll('p').length, 1);
+    const lazyTable = mdHost('para\n    | A | B |\n    |---|---|');
+    assert.equal(lazyTable.querySelectorAll('table').length + lazyTable.querySelectorAll('pre').length, 0, 'indented table does not interrupt a paragraph');
+    assert.equal(lazyTable.querySelectorAll('p').length, 1);
+    assert.equal(mdHost('para\n  - item').querySelectorAll('li').length, 1, 'a list indented under four spaces still interrupts');
     const manyBlank = mdHost('- a' + '\n'.repeat(20000) + 'tail');
     assert.equal(manyBlank.querySelectorAll('li').length, 1, 'long blank runs after a list item stay linear');
 
@@ -876,6 +892,39 @@ function main() {
     flushRaf();
     assert.equal(view.contentEl.querySelector('pre code').textContent, 'const a = 1;\n```extra\nconst b = 2;');
     view.finalize();
+
+    // Streaming commit scan vs indented code and blank-separated list content
+    const streamFlow = (steps) => {
+      const v = sCtx.createStreamingView();
+      const seen = [];
+      for (const chunk of steps) {
+        v.text += chunk;
+        v.schedule();
+        flushRaf();
+        seen.push([...v.contentEl.children]);
+      }
+      v.finalize();
+      return { v, seen };
+    };
+    // (a) a fence-like line inside indented code must not trap the scan: later paragraphs still freeze
+    const trap = streamFlow(['    # ex\n    ```js\n    x = 1\n\npara one\n\n', 'para two\n\n', 'para three\n\n']);
+    assert.equal(trap.seen[2].length, 4, 'code block + three paragraphs');
+    assert.equal(trap.seen[2][1], trap.seen[1][1], 'paragraph committed after indented code stays the same frozen node');
+    assert.equal(trap.seen[2][2], trap.seen[1][2], 'later paragraphs freeze too');
+    assert.equal(trap.seen[2][0].querySelector('pre code').textContent, '# ex\n```js\nx = 1');
+    // (b) blank lines inside streamed indented code and list-nested fences do not split the block
+    const codeFlow = streamFlow(['    a\n\n', '    b\n\nafter\n\n']);
+    const codeKids = codeFlow.seen[1];
+    assert.equal(codeKids.filter((n) => n.classList.contains('code-block')).length, 1, 'indented code with a blank line stays one block while streaming');
+    assert.equal(codeKids[0].querySelector('pre code').textContent, 'a\n\nb');
+    const listFlow = streamFlow(['1. First\n\n', '   ```js\n   x\n   ```\n2. Second\n\nTail\n\n']);
+    const listKids = listFlow.seen[1];
+    assert.equal(listKids.filter((n) => n.tagName === 'OL').length, 1, 'list with a blank-separated nested fence stays one <ol> while streaming');
+    assert.equal(listKids[0].querySelector('li pre code').textContent, 'x');
+    assert.equal(listKids[0].querySelectorAll('li').length, 2);
+    // Plain paragraphs still freeze at each blank line
+    const plain = streamFlow(['one\n\n', 'two\n\n']);
+    assert.equal(plain.seen[1][0], plain.seen[0][0], 'ordinary paragraph freezes at its blank line');
 
     // Verify runResearchTurn appends assistant & tool nodes incrementally (zero full transcript rebuilds)
     const loopStart = mainScript.indexOf('const WEB_FILE_TOOLS =');

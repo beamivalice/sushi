@@ -475,6 +475,7 @@ function indentOf(line) {
   }
   return n;
 }
+const isDeep = (line) => line.startsWith("    ") || line[0] === "\t";
 const MAX_LIST_DEPTH = 32;
 // A list's items sit at the indent of its first; a deeper item opens a list inside the item above it, up to MAX_LIST_DEPTH.
 function readList(lines, start, parentIndent, depth = 0, opts = null) {
@@ -501,11 +502,12 @@ function readList(lines, start, parentIndent, depth = 0, opts = null) {
     }
     item.appendChild(inlineNodes(task ? task[2] : itemMatch[3], opts));
     index += 1;
-    // Blank lines stay inside the item when its indented content resumes after them (e.g. a fence after a gap).
+    // Blank lines stay inside the item only when a nested fence or list resumes after them; other indented text ends it.
     for (;;) {
       let at = index;
       while (at < lines.length && !lines[at].trim()) at += 1;
       if (at >= lines.length || indentOf(lines[at]) < base + 2) break;
+      if (at > index && !FENCE_OPEN.test(lines[at]) && !LIST_ITEM.test(lines[at])) break;
       index = at;
       const next = lines[index];
       const fence = next.match(FENCE_OPEN);
@@ -545,12 +547,12 @@ function renderMarkdown(text, opts = null) {
       continue;
     }
     // Four spaces or a tab open an indented code block; it runs through blank lines until a less-indented line.
-    if ((line.startsWith("    ") || line[0] === "\t") && line.trim()) {
+    if (isDeep(line) && line.trim()) {
       const code = [];
       let end = index;
       while (index < lines.length) {
         const row = lines[index];
-        const deep = row.startsWith("    ") || row[0] === "\t";
+        const deep = isDeep(row);
         if (row.trim() && !deep) break;
         code.push(deep ? row.slice(row[0] === "\t" ? 1 : 4) : "");
         index += 1;
@@ -654,8 +656,9 @@ function renderMarkdown(text, opts = null) {
       !FENCE_OPEN.test(lines[index]) &&
       !/^#{1,6}\s/.test(lines[index]) &&
       !/^>\s?/.test(lines[index]) &&
-      !lines[index].match(/^(\s*)([-*+]|\d+[.)])\s+/) &&
-      !(index + 1 < lines.length && lines[index].includes("|") && lines[index + 1].includes("|") && tableCells(lines[index]) && isTableSeparator(lines[index + 1]))
+      // Four-space indented lists and tables continue the paragraph instead of interrupting it.
+      (isDeep(lines[index]) || (!lines[index].match(/^(\s*)([-*+]|\d+[.)])\s+/) &&
+      !(index + 1 < lines.length && lines[index].includes("|") && lines[index + 1].includes("|") && tableCells(lines[index]) && isTableSeparator(lines[index + 1]))))
     ) {
       paragraph.push(lines[index]);
       index += 1;

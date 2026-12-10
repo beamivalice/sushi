@@ -335,6 +335,9 @@ function createStreamingView() {
   let fenceLen = 0;
   let fenceIndent = 0;
   let fenceEpoch = 0;
+  // Block context for the commit scan: a blank line only freezes text when the block above cannot resume after it.
+  const blk = { pending: -1, inList: false, inCode: false, prevBlank: true };
+  const resetBlk = () => { blk.pending = -1; blk.inList = false; blk.inCode = false; blk.prevBlank = true; };
   let openCodeTextNode = null;
   let openFenceAppendedPos = 0;
   let renderedTextLen = 0;
@@ -367,16 +370,34 @@ function createStreamingView() {
           fenceIndent = 0;
           fenceEpoch += 1;
         }
-      } else {
-        const open = rawLine.match(FENCE_OPEN);
-        if (open) {
-          fenceChar = open[2][0];
-          fenceLen = open[2].length;
-          fenceIndent = open[1].length;
-          fenceEpoch += 1;
-        } else if (rawLine.length === 0) {
-          commitEnd = scanPos;
+      } else if (!rawLine.trim()) {
+        blk.prevBlank = true;
+        if (!rawLine) {
+          if (blk.inList || blk.inCode) blk.pending = scanPos;
+          else commitEnd = scanPos;
         }
+      } else {
+        const indent = indentOf(rawLine);
+        if (blk.pending >= 0) {
+          if (!((blk.inList && indent >= 2) || (blk.inCode && indent >= 4))) commitEnd = blk.pending;
+          blk.pending = -1;
+        }
+        const open = rawLine.match(FENCE_OPEN);
+        if (indent >= 4 && !blk.inList && (!open || blk.inCode)) {
+          // Indented code: it starts after a blank line, and a fence-like line inside it is plain code.
+          blk.inCode = blk.inCode || blk.prevBlank;
+        } else {
+          blk.inCode = false;
+          if (open) {
+            fenceChar = open[2][0];
+            fenceLen = open[2].length;
+            fenceIndent = open[1].length;
+            fenceEpoch += 1;
+            if (indent < 2) blk.inList = false;
+          } else if (indent < 2) blk.inList = LIST_ITEM.test(rawLine);
+          else if (indent < 4 && LIST_ITEM.test(rawLine)) blk.inList = true;
+        }
+        blk.prevBlank = false;
       }
     }
     return commitEnd;
@@ -428,6 +449,7 @@ function createStreamingView() {
         fenceLen = 0;
         fenceIndent = 0;
         fenceEpoch += 1;
+        resetBlk();
         openCodeTextNode = null;
         openFenceAppendedPos = 0;
         tailNodes = [];
@@ -445,6 +467,7 @@ function createStreamingView() {
           fenceLen = 0;
           fenceIndent = 0;
           fenceEpoch += 1;
+          resetBlk();
           openCodeTextNode = null;
           openFenceAppendedPos = 0;
           tailNodes = [];
@@ -496,6 +519,7 @@ function createStreamingView() {
           fenceLen = 0;
           fenceIndent = 0;
           fenceEpoch += 1;
+          resetBlk();
           openCodeTextNode = null;
           openFenceAppendedPos = 0;
           tailNodes = [];
