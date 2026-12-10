@@ -237,7 +237,7 @@ pub fn shiftRows(out: *mlx.mlx_array, logits: mlx.mlx_array, ids: mlx.mlx_array,
 }
 
 /// `shiftRows` by the `[1, L, V]` count tensor: any shape, and the reference the block form is tested against.
-fn shiftRowsDense(out: *mlx.mlx_array, logits: mlx.mlx_array, ids: mlx.mlx_array, committed: mlx.mlx_array, pen: Penalties, s: mlx.mlx_stream) !void {
+pub fn shiftRowsDense(out: *mlx.mlx_array, logits: mlx.mlx_array, ids: mlx.mlx_array, committed: mlx.mlx_array, pen: Penalties, s: mlx.mlx_stream) !void {
     const shape = mlx.getShape(logits);
     var vocab_ids = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(vocab_ids);
@@ -258,110 +258,4 @@ fn shiftRowsDense(out: *mlx.mlx_array, logits: mlx.mlx_array, ids: mlx.mlx_array
     defer _ = mlx.mlx_array_free(counts);
     try mlx.check(mlx.mlx_add(&counts, through, committed, s));
     try apply(out, logits, counts, pen, s);
-}
-
-const testing = std.testing;
-
-test "Counter follows growing ids and starts over when they are not the ones it tallied" {
-    var c: Counter = .{};
-    defer c.deinit();
-    const v = 8;
-    try c.sync(&.{ 1, 2, 2 }, v);
-    try testing.expectEqualSlices(i32, &.{ 0, 1, 2, 0, 0, 0, 0, 0 }, c.counts);
-    try c.sync(&.{ 1, 2, 2, 7, 2, 99 }, v); // grown: only the tail is tallied; 99 is outside the vocab
-    try testing.expectEqualSlices(i32, &.{ 0, 1, 3, 0, 0, 0, 0, 1 }, c.counts);
-    try testing.expectEqual(@as(usize, 6), c.synced);
-    try c.sync(&.{ 1, 2, 2, 7, 2, 99 }, v); // unchanged
-    try testing.expectEqualSlices(i32, &.{ 0, 1, 3, 0, 0, 0, 0, 1 }, c.counts);
-    try c.sync(&.{ 1, 2 }, v); // shorter: a new request on the same buffer
-    try testing.expectEqualSlices(i32, &.{ 0, 1, 1, 0, 0, 0, 0, 0 }, c.counts);
-    try c.sync(&.{ 4, 2, 5 }, v); // longer but another first id
-    try testing.expectEqualSlices(i32, &.{ 0, 0, 1, 0, 1, 1, 0, 0 }, c.counts);
-    try c.sync(&.{ 4, 2, 5, 6 }, 16); // another vocab
-    try testing.expectEqual(@as(usize, 16), c.counts.len);
-    try testing.expectEqual(@as(i32, 1), c.counts[6]);
-    c.reset();
-    try c.sync(&.{}, 16);
-    for (c.counts) |n| try testing.expectEqual(@as(i32, 0), n);
-}
-
-test "Counter's array is buildCounts' array" {
-    const a = testing.allocator;
-    var c: Counter = .{};
-    defer c.deinit();
-    const ids = [_]u32{ 5, 3, 5, 9, 63, 64 };
-    for (1..ids.len + 1) |n| {
-        const got = try c.array(ids[0..n], 64);
-        defer _ = mlx.mlx_array_free(got);
-        const want = try buildCounts(a, ids[0..n], 64);
-        defer _ = mlx.mlx_array_free(want);
-        try mlx.check(mlx.mlx_array_eval(got));
-        try mlx.check(mlx.mlx_array_eval(want));
-        try testing.expectEqualSlices(i32, mlx.mlx_array_data_int32(want).?[0..64], mlx.mlx_array_data_int32(got).?[0..64]);
-    }
-}
-
-test "shiftRows by the block of drafted columns equals the dense count tensor, duplicate ids included" {
-    const a = testing.allocator;
-    const s = mlx.gpuStream();
-    const v: usize = 40;
-    const Case = struct { committed: []const u32, ids: []const i32 };
-    const cases = [_]Case{
-        .{ .committed = &.{ 3, 7, 7, 12 }, .ids = &.{ 7, 5, 5, 31, 3, 7 } },
-        .{ .committed = &.{}, .ids = &.{ 9, 9, 9, 2 } },
-        .{ .committed = &.{ 0, 39 }, .ids = &.{20} },
-        .{ .committed = &.{1}, .ids = &.{ 39, 0, 39, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 } },
-    };
-    const pens = [_]Penalties{
-        .{ .repeat = 1.3 },
-        .{ .presence = 1.5 },
-        .{ .repeat = 0.8, .presence = 0.25 },
-        .{ .frequency = 0.6 },
-        .{ .repeat = 1.2, .presence = 0.3, .frequency = 0.45 },
-    };
-    for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dtype| {
-        for (cases) |c| {
-            const rows = c.ids.len;
-            var host: [17 * v]f32 = undefined;
-            for (host[0 .. rows * v], 0..) |*x, i| x.* = @as(f32, @floatFromInt((i * 37) % 23)) * 0.375 - 4.0;
-            const shape = [_]c_int{ 1, @intCast(rows), @intCast(v) };
-            const raw = try mlx.newData(&host, &shape, .float32);
-            defer _ = mlx.mlx_array_free(raw);
-            var block = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(block);
-            try mlx.check(mlx.mlx_astype(&block, raw, dtype, s));
-            const id_shape = [_]c_int{ 1, @intCast(rows) };
-            const ids = try mlx.newData(c.ids.ptr, &id_shape, .int32);
-            defer _ = mlx.mlx_array_free(ids);
-            const committed = try buildCounts(a, c.committed, v);
-            defer _ = mlx.mlx_array_free(committed);
-            for (pens) |p| {
-                var fast = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(fast);
-                try shiftRows(&fast, block, ids, committed, p, s);
-                var dense = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(dense);
-                try shiftRowsDense(&dense, block, ids, committed, p, s);
-                try testing.expectEqual(mlx.mlx_array_dtype(dense), mlx.mlx_array_dtype(fast));
-                const got = try readFlat(a, fast, rows * v, s);
-                defer a.free(got);
-                const want = try readFlat(a, dense, rows * v, s);
-                defer a.free(want);
-                try testing.expectEqualSlices(f32, want, got);
-            }
-        }
-    }
-}
-
-fn readFlat(allocator: std.mem.Allocator, arr: mlx.mlx_array, n: usize, s: mlx.mlx_stream) ![]f32 {
-    var as_f32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(as_f32);
-    try mlx.check(mlx.mlx_astype(&as_f32, arr, .float32, s));
-    var dense = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(dense);
-    try mlx.check(mlx.mlx_contiguous(&dense, as_f32, false, s));
-    try mlx.check(mlx.mlx_array_eval(dense));
-    const out = try allocator.alloc(f32, n);
-    @memcpy(out, mlx.mlx_array_data_float32(dense).?[0..n]);
-    return out;
 }
