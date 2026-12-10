@@ -89,8 +89,10 @@ pub const ServerView = struct {
     total_ram: u64 = 0,
     wired_in_use: u64 = 0,
     wire_now: bills_machine.WireLimits = .{},
-    /// Workspace root passed via `--mcp-root` (null when unset).
+    /// Workspace root passed via `--mcp-root` or auto-resolved (null when unset).
     mcp_root: ?[]const u8 = null,
+    /// Resolved built-in default MCP workspace root (`<home>/.sushi/workspace`, or `""` when HOME is unset).
+    default_workspace_root: []const u8 = "",
     /// True when the loopback HTTP MCP listener / Board is actively running in this server process.
     board_active: bool = false,
 };
@@ -564,6 +566,17 @@ pub fn render(
             try jw.fieldStr("applies", if (locks_arg.fast_model.set) fast_model_flag_applies else "applies at once");
             try jw.endObject();
 
+            const ws_locked = locks_arg.mcp_root.set;
+            const ws_flag: ?[]const u8 = if (ws_locked) locks_arg.mcp_root.text() else null;
+            try jw.beginObjectField("workspace_root");
+            try jw.fieldOptStr("file", srv.board.workspace_root);
+            try jw.fieldOptStr("flag", ws_flag);
+            try jw.fieldStr("default", view_arg.default_workspace_root);
+            try jw.fieldStr("source", if (ws_locked) "flag" else if (srv.board.workspace_root != null) "file" else "default");
+            try jw.fieldBool("locked", ws_locked);
+            try jw.fieldStr("applies", if (ws_locked) workspace_root_flag_applies else workspace_root_applies);
+            try jw.endObject();
+
             try jw.beginObjectField("default_compact_pct");
             try jw.fieldOptInt("file", srv.board.default_compact_pct);
             try jw.fieldInt("default", model_settings.default_board_compact_pct);
@@ -749,13 +762,17 @@ fn collectBoard(arena: std.mem.Allocator, obj: std.json.ObjectMap, edits: *std.A
             edits.append(arena, .{ .key = spec.name, .value = null }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
             continue;
         }
-        // Empty string for fast_model clears it back to Auto (default primary).
-        if (std.mem.eql(u8, spec.name, "fast_model") and kv.value_ptr.* == .string and kv.value_ptr.string.len == 0) {
+        // Empty string for fast_model / workspace_root clears it back to default.
+        if ((std.mem.eql(u8, spec.name, "fast_model") or std.mem.eql(u8, spec.name, "workspace_root")) and kv.value_ptr.* == .string and kv.value_ptr.string.len == 0) {
             edits.append(arena, .{ .key = spec.name, .value = null }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
             continue;
         }
-        model_settings.validate(spec, kv.value_ptr.*) catch
+        model_settings.validate(spec, kv.value_ptr.*) catch {
+            if (std.mem.eql(u8, spec.name, "workspace_root")) {
+                return reject(arena, 400, "invalid_setting", "\"board.workspace_root\" must be an absolute path or ~/... without '..' or control characters", .{});
+            }
             return reject(arena, 400, "invalid_setting", "\"board.{s}\" does not take that value", .{spec.name});
+        };
         edits.append(arena, .{ .key = spec.name, .value = model_settings.canonicalValue(spec, kv.value_ptr.*) }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
     }
     return null;
@@ -1022,6 +1039,8 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
     defer allocator.free(default_dir);
     const hf_dir = model_discovery.hfHubCacheRoot(allocator) catch null;
     defer if (hf_dir) |p| allocator.free(p);
+    var default_ws_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const default_ws = model_settings.defaultWorkspaceRoot(&default_ws_buf);
     const roots: []const []const u8 = if (registry.discovery) |d| d.roots else &.{};
     const body = try render(allocator, path, &file, rows, &model_settings.launch_locks, .{
         .default_models_dir = default_dir,
@@ -1034,6 +1053,7 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
         .wired_in_use = bills_machine.ceilingNow().declared orelse 0,
         .wire_now = bills_machine.wireLimitsNow(),
         .mcp_root = server_state.mcp_root,
+        .default_workspace_root = default_ws,
         .board_active = server_state.global_mcp_server != null,
     });
     defer allocator.free(body);
@@ -1351,11 +1371,18 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
     if (plan.namesEffort()) {
         if (try effortSections(arena, &file, plan.effort, &next, &sections)) |refused| return .{ .refused = refused };
     }
+    if (plan.board_reset and (locks.mcp_root.set or server_state.mcp_root_locked)) {
+        return .{ .refused = "workspace_root is locked by --mcp-root; restart without --mcp-root to reset board settings" };
+    }
+    const board_edits = switch (try resolveBoardEditsForSave(arena, io, locks, plan.board_edits)) {
+        .ok => |edits| edits,
+        .refused => |message| return .{ .refused = message },
+    };
     if (plan.server_edits.len > 0) try sections.append(arena, .{ .section = model_settings.server_section, .edits = plan.server_edits });
     if (plan.board_reset) {
         try sections.append(arena, .{ .section = model_settings.server_section, .edits = &.{.{ .key = model_settings.board_subsection, .value = null }} });
-    } else if (plan.board_edits.len > 0) {
-        try sections.append(arena, .{ .section = model_settings.server_section, .subsection = model_settings.board_subsection, .edits = plan.board_edits });
+    } else if (board_edits.len > 0) {
+        try sections.append(arena, .{ .section = model_settings.server_section, .subsection = model_settings.board_subsection, .edits = board_edits });
     }
     if (plan.model_edits.len > 0) try sections.append(arena, .{ .section = model_path, .edits = plan.model_edits });
 
@@ -2062,6 +2089,55 @@ fn portMessage(locks: *const model_settings.LaunchLocks) []const u8 {
 const fast_model_flag_applies = "set by --fast-model until a start without it";
 const board_enabled_applies = "saved; applies at the next start";
 const board_enabled_flag_applies = "set by --mcp-port until a start without it";
+const workspace_root_applies = "saved; applies at the next start";
+const workspace_root_flag_applies = "set by --mcp-root until a start without it";
+
+const ResolvedBoardEdits = union(enum) {
+    ok: []const Edit,
+    refused: []const u8,
+};
+
+/// Validates any `server.board.workspace_root` edit against `--mcp-root` lock, `~/` expansion,
+/// and existing-directory checks, returning normalized edits with `~/` expanded to an absolute path.
+fn resolveBoardEditsForSave(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    locks: *const model_settings.LaunchLocks,
+    raw_edits: []const Edit,
+) !ResolvedBoardEdits {
+    var has_ws = false;
+    for (raw_edits) |e| if (std.mem.eql(u8, e.key, "workspace_root")) {
+        has_ws = true;
+        break;
+    };
+    if (!has_ws) return .{ .ok = raw_edits };
+
+    const out = try arena.dupe(Edit, raw_edits);
+    for (out) |*e| {
+        if (!std.mem.eql(u8, e.key, "workspace_root")) continue;
+        if (locks.mcp_root.set or server_state.mcp_root_locked) {
+            return .{ .refused = "workspace_root is locked by --mcp-root; restart without --mcp-root to change it" };
+        }
+        const v = e.value orelse continue; // null or "" resets to default ~/.sushi/workspace
+        if (v != .string) return .{ .refused = "workspace_root must be an absolute path or ~/... directory" };
+        var exp_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const expanded = settings_schema.expandWorkspaceRoot(&exp_buf, v.string, io_util.homeDir()) catch |err| {
+            return .{ .refused = switch (err) {
+                error.HomeNotSet => "workspace_root: HOME is not set; cannot expand '~'",
+                else => "workspace_root must be an absolute path or ~/... without '..' or control characters",
+            } };
+        };
+        var dir = std.Io.Dir.openDirAbsolute(io, expanded, .{}) catch |err| {
+            return .{ .refused = switch (err) {
+                error.AccessDenied, error.PermissionDenied => "workspace_root: no permission to open directory",
+                else => "workspace_root must be an existing directory",
+            } };
+        };
+        dir.close(io);
+        e.value = .{ .string = try arena.dupe(u8, expanded) };
+    }
+    return .{ .ok = out };
+}
 
 fn applyBoardEdit(io: std.Io, e: Edit) void {
     const eql = std.mem.eql;
@@ -2080,11 +2156,14 @@ fn applyBoardEdit(io: std.Io, e: Edit) void {
 
 fn boardMessage(locks: *const model_settings.LaunchLocks, plan: Plan) []const u8 {
     var touched_enabled = plan.board_reset;
+    var touched_workspace = plan.board_reset;
     var touched_fast = plan.board_reset;
     var touched_other = plan.board_reset;
     for (plan.board_edits) |e| {
         if (std.mem.eql(u8, e.key, "enabled")) {
             touched_enabled = true;
+        } else if (std.mem.eql(u8, e.key, "workspace_root")) {
+            touched_workspace = true;
         } else if (std.mem.eql(u8, e.key, "fast_model")) {
             touched_fast = true;
         } else {
@@ -2094,9 +2173,14 @@ fn boardMessage(locks: *const model_settings.LaunchLocks, plan: Plan) []const u8
     if (touched_fast and locks.fast_model.set) {
         return "saved; --fast-model still sets the fast model until a start without it";
     }
-    if (touched_enabled) {
-        if (locks.mcp_port.set) return "saved; --mcp-port still controls the MCP listener until a start without it";
-        if (touched_fast or touched_other) return "saved; board enabled applies at the next start, other board settings apply at once";
+    if (touched_enabled or touched_workspace) {
+        if (touched_enabled and locks.mcp_port.set) return "saved; --mcp-port still controls the MCP listener until a start without it";
+        if (touched_workspace and locks.mcp_root.set) return "saved; --mcp-root still sets the workspace root until a start without it";
+        if (touched_fast or touched_other) {
+            if (touched_enabled and touched_workspace) return "saved; board enabled and workspace_root apply at the next start, other board settings apply at once";
+            if (touched_workspace) return "saved; workspace_root applies at the next start, other board settings apply at once";
+            return "saved; board enabled applies at the next start, other board settings apply at once";
+        }
         return board_enabled_applies;
     }
     return "applies at once";
@@ -4661,6 +4745,7 @@ test "settings api: server.board renders defaults, file values, and --fast-model
             .boot_roots = &.{},
             .ask_bytes = 20 << 30,
             .mcp_root = "/workspace/project",
+            .default_workspace_root = "/h/.sushi/workspace",
         });
         defer a.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
@@ -4673,6 +4758,13 @@ test "settings api: server.board renders defaults, file values, and --fast-model
         try testing.expect(b.get("fast_model").?.object.get("file").? == .null);
         try testing.expect(b.get("fast_model").?.object.get("flag").? == .null);
         try testing.expectEqualStrings("default", b.get("fast_model").?.object.get("source").?.string);
+        const ws = b.get("workspace_root").?.object;
+        try testing.expect(ws.get("file").? == .null);
+        try testing.expect(ws.get("flag").? == .null);
+        try testing.expectEqualStrings("/h/.sushi/workspace", ws.get("default").?.string);
+        try testing.expectEqualStrings("default", ws.get("source").?.string);
+        try testing.expectEqual(false, ws.get("locked").?.bool);
+        try testing.expectEqualStrings("saved; applies at the next start", ws.get("applies").?.string);
         try testing.expectEqual(@as(i64, 90), b.get("default_compact_pct").?.object.get("default").?.integer);
         try testing.expectEqual(@as(i64, 50), b.get("default_compact_pct").?.object.get("min").?.integer);
         try testing.expectEqual(@as(i64, 98), b.get("default_compact_pct").?.object.get("max").?.integer);
@@ -4681,20 +4773,29 @@ test "settings api: server.board renders defaults, file values, and --fast-model
         try testing.expectEqualStrings("read_only", b.get("default_access").?.object.get("default").?.string);
     }
 
-    // Render with persisted file values + --fast-model and --mcp-port launch locks.
+    // Render with persisted file values + --fast-model, --mcp-port, and --mcp-root launch locks.
     {
         var file = try model_settings.parse(a,
-            \\{"server":{"mcp_port":12346,"board":{"enabled":true,"fast_model":"file-fast","default_compact_pct":85,"default_max_turns":128,"default_access":"full_access"}}}
+            \\{"server":{"mcp_port":12346,"board":{"enabled":true,"fast_model":"file-fast","workspace_root":"/saved/work","default_compact_pct":85,"default_max_turns":128,"default_access":"full_access"}}}
         );
         defer file.deinit();
         var locks: model_settings.LaunchLocks = .{};
         locks.fast_model.pin("cli-fast", .{});
         locks.mcp_port.pin("12347", .{});
-        const body = try render(a, "/h/s.json", &file, &.{}, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30, .board_active = true });
+        locks.mcp_root.pin("/cli/root", .{});
+        const body = try render(a, "/h/s.json", &file, &.{}, &locks, .{
+            .default_models_dir = "/h",
+            .boot_roots = &.{},
+            .ask_bytes = 20 << 30,
+            .mcp_root = "/cli/root",
+            .default_workspace_root = "/h/.sushi/workspace",
+            .board_active = true,
+        });
         defer a.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
         defer parsed.deinit();
         const b = parsed.value.object.get("server").?.object.get("board").?.object;
+        try testing.expectEqualStrings("/cli/root", b.get("mcp_root").?.string);
         try testing.expectEqual(true, b.get("active").?.bool);
         try testing.expectEqual(true, b.get("enabled").?.object.get("file").?.bool);
         try testing.expectEqual(true, b.get("enabled").?.object.get("default").?.bool);
@@ -4706,6 +4807,13 @@ test "settings api: server.board renders defaults, file values, and --fast-model
         try testing.expectEqualStrings("cli-fast", b.get("fast_model").?.object.get("flag").?.string);
         try testing.expectEqualStrings("flag", b.get("fast_model").?.object.get("source").?.string);
         try testing.expect(b.get("fast_model").?.object.get("locked").?.bool);
+        const ws = b.get("workspace_root").?.object;
+        try testing.expectEqualStrings("/saved/work", ws.get("file").?.string);
+        try testing.expectEqualStrings("/cli/root", ws.get("flag").?.string);
+        try testing.expectEqualStrings("/h/.sushi/workspace", ws.get("default").?.string);
+        try testing.expectEqualStrings("flag", ws.get("source").?.string);
+        try testing.expect(ws.get("locked").?.bool);
+        try testing.expectEqualStrings("set by --mcp-root until a start without it", ws.get("applies").?.string);
         try testing.expectEqual(@as(i64, 85), b.get("default_compact_pct").?.object.get("file").?.integer);
         try testing.expectEqual(@as(i64, 128), b.get("default_max_turns").?.object.get("file").?.integer);
         try testing.expectEqualStrings("full_access", b.get("default_access").?.object.get("file").?.string);
@@ -4737,8 +4845,133 @@ test "settings api: server.board renders defaults, file values, and --fast-model
     try expectRejected("{\"server\":{\"board\":{\"default_max_turns\":257}}}", 400, "invalid_setting");
     try expectRejected("{\"server\":{\"board\":{\"default_access\":\"admin\"}}}", 400, "invalid_setting");
     try expectRejected("{\"server\":{\"board\":{\"fast_model\":42}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"workspace_root\":\"relative/path\"}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"workspace_root\":\"/tmp/../etc\"}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"workspace_root\":\"~/../etc\"}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"workspace_root\":\"/tmp/a\\u0000b\"}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"workspace_root\":123}}}", 400, "invalid_setting");
     try expectRejected("{\"server\":{\"board\":123}}", 400, "invalid_request_error");
     try expectRejected("{\"server\":{\"board\":{}}}", 400, "invalid_request_error");
+}
+
+test "settings api: server.board.workspace_root validates existing dir, refuses when --mcp-root locked, and resets on null or empty" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    try tmp.dir.createDirPath(io, "ws_valid");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws_file.txt", .data = "x" });
+
+    var settings_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const settings_path = try std.fmt.bufPrint(&settings_buf, "{s}/model-settings.json", .{base});
+    var ws_valid_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ws_valid = try std.fmt.bufPrint(&ws_valid_buf, "{s}/ws_valid", .{base});
+    var ws_missing_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ws_missing = try std.fmt.bufPrint(&ws_missing_buf, "{s}/no_such_dir", .{base});
+    var ws_file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ws_file = try std.fmt.bufPrint(&ws_file_buf, "{s}/ws_file.txt", .{base});
+
+    const saved_locks = model_settings.launch_locks;
+    const saved_locked = server_state.mcp_root_locked;
+    defer {
+        model_settings.launch_locks = saved_locks;
+        server_state.mcp_root_locked = saved_locked;
+    }
+    model_settings.launch_locks = .{};
+    server_state.mcp_root_locked = false;
+
+    const StubHost = struct {
+        io: std.Io,
+        path: []const u8,
+        fn write(self: *@This(), arena: std.mem.Allocator, sections: []const model_settings.SectionEdits) !void {
+            return model_settings.writeSectionsLocked(arena, self.io, self.path, sections);
+        }
+        fn forgetAll(_: *@This()) void {}
+        fn forgetModel(_: *@This()) void {}
+        fn cacheBudget(_: *@This(), _: ?std.json.Value) []const u8 {
+            return "";
+        }
+        fn modelCacheBudget(_: *@This(), _: ?std.json.Value) void {}
+        fn modelsDir(_: *@This(), _: std.mem.Allocator) []const u8 {
+            return "";
+        }
+        fn hfCache(_: *@This(), _: std.mem.Allocator) []const u8 {
+            return "";
+        }
+        fn rearmDisk(_: *@This()) void {}
+    };
+    var host = StubHost{ .io = io, .path = settings_path };
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Valid existing directory persists cleanly (trailing slash trimmed).
+    const body_ok = try std.fmt.allocPrint(arena, "{{\"server\":{{\"board\":{{\"workspace_root\":\"{s}/\"}}}}}}", .{ws_valid});
+    const out_ok = try save(&host, arena, io, settings_path, parseRequest(arena, body_ok).ok, "", null);
+    try testing.expect(out_ok == .saved);
+    {
+        var disk = model_settings.load(a, io, settings_path);
+        defer disk.deinit();
+        try testing.expectEqualStrings(ws_valid, model_settings.server(&disk).board.workspace_root.?);
+    }
+
+    // 2. Nonexistent directory is refused with clear human-readable message.
+    const body_missing = try std.fmt.allocPrint(arena, "{{\"server\":{{\"board\":{{\"workspace_root\":\"{s}\"}}}}}}", .{ws_missing});
+    const out_missing = try save(&host, arena, io, settings_path, parseRequest(arena, body_missing).ok, "", null);
+    try testing.expect(out_missing == .refused);
+    try testing.expectEqualStrings("workspace_root must be an existing directory", out_missing.refused);
+
+    // 3. Regular file (not a directory) is refused.
+    const body_file = try std.fmt.allocPrint(arena, "{{\"server\":{{\"board\":{{\"workspace_root\":\"{s}\"}}}}}}", .{ws_file});
+    const out_file = try save(&host, arena, io, settings_path, parseRequest(arena, body_file).ok, "", null);
+    try testing.expect(out_file == .refused);
+    try testing.expectEqualStrings("workspace_root must be an existing directory", out_file.refused);
+
+    // 4. Locked by --mcp-root refuses setting a valid directory, null / "" reset, and full board reset without clobbering disk.
+    model_settings.launch_locks.mcp_root.pin("{s}", .{ws_valid});
+    server_state.mcp_root_locked = true;
+    const out_locked = try save(&host, arena, io, settings_path, parseRequest(arena, body_ok).ok, "", null);
+    try testing.expect(out_locked == .refused);
+    try testing.expect(std.mem.indexOf(u8, out_locked.refused, "--mcp-root") != null);
+    const out_locked_null = try save(&host, arena, io, settings_path, parseRequest(arena, "{\"server\":{\"board\":{\"workspace_root\":null}}}").ok, "", null);
+    try testing.expect(out_locked_null == .refused);
+    const out_locked_empty = try save(&host, arena, io, settings_path, parseRequest(arena, "{\"server\":{\"board\":{\"workspace_root\":\"\"}}}").ok, "", null);
+    try testing.expect(out_locked_empty == .refused);
+    const out_locked_board_reset = try save(&host, arena, io, settings_path, parseRequest(arena, "{\"server\":{\"board\":null}}").ok, "", null);
+    try testing.expect(out_locked_board_reset == .refused);
+    try testing.expect(std.mem.indexOf(u8, out_locked_board_reset.refused, "--mcp-root") != null);
+    {
+        var disk = model_settings.load(a, io, settings_path);
+        defer disk.deinit();
+        try testing.expectEqualStrings(ws_valid, model_settings.server(&disk).board.workspace_root.?);
+    }
+
+    // 5. Unlocked null and "" both clear workspace_root back to default; combined boardMessage names both next-start keys.
+    model_settings.launch_locks = .{};
+    server_state.mcp_root_locked = false;
+    const combined_plan = parseRequest(arena, "{\"server\":{\"board\":{\"enabled\":true,\"workspace_root\":null,\"default_max_turns\":64}}}").ok;
+    try testing.expectEqualStrings(
+        "saved; board enabled and workspace_root apply at the next start, other board settings apply at once",
+        boardMessage(&model_settings.launch_locks, combined_plan),
+    );
+    const out_clear_empty = try save(&host, arena, io, settings_path, parseRequest(arena, "{\"server\":{\"board\":{\"workspace_root\":\"\"}}}").ok, "", null);
+    try testing.expect(out_clear_empty == .saved);
+    {
+        var disk = model_settings.load(a, io, settings_path);
+        defer disk.deinit();
+        try testing.expect(model_settings.server(&disk).board.workspace_root == null);
+    }
+    const out_set2 = try save(&host, arena, io, settings_path, parseRequest(arena, body_ok).ok, "", null);
+    try testing.expect(out_set2 == .saved);
+    const out_clear_null = try save(&host, arena, io, settings_path, parseRequest(arena, "{\"server\":{\"board\":{\"workspace_root\":null}}}").ok, "", null);
+    try testing.expect(out_clear_null == .saved);
+    {
+        var disk = model_settings.load(a, io, settings_path);
+        defer disk.deinit();
+        try testing.expect(model_settings.server(&disk).board.workspace_root == null);
+    }
 }
 
 test "settings api: saving server.board persists to file and updates live server_state" {

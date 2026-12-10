@@ -282,8 +282,16 @@ pub var global_registry: ?*ModelRegistry = null;
 /// and cleared by `ServeEnv.deinit` after `serve()` has drained all connection threads.
 pub var global_mcp_server: ?*mcp_http_server.HttpMcpServer = null;
 
-/// Workspace root passed via `--mcp-root` (null when unset). Read-only after launch.
+/// Effective active workspace root of the running MCP listener (CLI `--mcp-root`, saved
+/// `server.board.workspace_root`, or auto-created `~/.sushi/workspace`; null when MCP is off).
+/// Read-only after startup.
 pub var mcp_root: ?[]const u8 = null;
+
+/// Explicit `--mcp-root <dir>` CLI flag value (null when not passed on the command line).
+pub var mcp_root_flag: ?[]const u8 = null;
+
+/// True when `--mcp-root` was explicitly passed on the CLI, locking `server.board.workspace_root`.
+pub var mcp_root_locked: bool = false;
 
 /// Optional `--fast-model <id>` launch flag; outranks `server.board.fast_model` when set.
 pub var fast_model_flag: ?[]const u8 = null;
@@ -893,4 +901,134 @@ test "server_state isolates completion_id_counter from read-mostly server global
     try t.expectEqual(@as(usize, 0), max_req_addr % cl);
     try t.expect(cid_addr / cl != shut_addr / cl);
     try t.expect(cid_addr / cl != max_req_addr / cl);
+}
+
+test "mcp workspace root: resolution priority, ~/.sushi/workspace auto-create, fallback, and confinement" {
+    const t = std.testing;
+    const io = t.io;
+    const a = t.allocator;
+    const settings_schema = @import("settings_schema.zig");
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "home/saved_proj");
+    try tmp.dir.createDirPath(io, "cli_dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "not_a_dir.txt", .data = "hi" });
+
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = try std.fmt.bufPrint(&home_buf, "{s}/home", .{base});
+    var saved_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const saved_dir = try std.fmt.bufPrint(&saved_buf, "{s}/home/saved_proj", .{base});
+    var cli_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cli_dir = try std.fmt.bufPrint(&cli_buf, "{s}/cli_dir", .{base});
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const regular_file = try std.fmt.bufPrint(&file_buf, "{s}/not_a_dir.txt", .{base});
+    var expected_default_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const expected_default = try std.fmt.bufPrint(&expected_default_buf, "{s}/.sushi/workspace", .{home});
+
+    // 1. Default auto-creates <home>/.sushi/workspace when neither CLI nor file sets one.
+    {
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, null, null, home);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.default, res.source);
+        try t.expectEqualStrings(expected_default, res.path.?);
+        var created = try std.Io.Dir.openDirAbsolute(io, expected_default, .{});
+        created.close(io);
+    }
+
+    // 2. Saved server.board.workspace_root (absolute or ~/...) overrides auto-default.
+    {
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, null, "~/saved_proj", home);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.file, res.source);
+        try t.expectEqualStrings(saved_dir, res.path.?);
+    }
+
+    // 3. Explicit CLI --mcp-root overrides both saved setting and auto-default.
+    {
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, cli_dir, saved_dir, home);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.flag, res.source);
+        try t.expectEqualStrings(cli_dir, res.path.?);
+    }
+
+    // 4. Missing or non-directory saved path falls back cleanly to default ~/.sushi/workspace.
+    {
+        var missing_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const missing = try std.fmt.bufPrint(&missing_buf, "{s}/does_not_exist", .{base});
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, null, missing, home);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.default, res.source);
+        try t.expectEqualStrings(expected_default, res.path.?);
+    }
+    {
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, null, regular_file, home);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.default, res.source);
+        try t.expectEqualStrings(expected_default, res.path.?);
+    }
+
+    // 5. Explicit CLI --mcp-root that is empty, missing, or a regular file errors instead of silently falling back.
+    try t.expectError(error.Empty, model_settings.resolveMcpWorkspaceRoot(a, io, "", saved_dir, home));
+    try t.expectError(error.NotDir, model_settings.resolveMcpWorkspaceRoot(a, io, regular_file, null, home));
+
+    // 6. Security invariant: unset HOME never exposes `/` or `$HOME`, and symlinked workspace -> `.`, `..`, or `../..`
+    //    is refused (blocks `~/.sushi`, `$HOME`, and ancestors), while an external symlink target is allowed.
+    {
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, null, null, null);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.none, res.source);
+        try t.expect(res.path == null);
+    }
+    for ([_][2][]const u8{
+        .{ "evil_dot_home", "." },
+        .{ "evil_home", ".." },
+        .{ "evil_parent_home", "../.." },
+    }) |case| {
+        var sub_buf: [128]u8 = undefined;
+        try tmp.dir.createDirPath(io, try std.fmt.bufPrint(&sub_buf, "nest/{s}/.sushi", .{case[0]}));
+        var link_buf: [128]u8 = undefined;
+        try tmp.dir.symLink(io, case[1], try std.fmt.bufPrint(&link_buf, "nest/{s}/.sushi/workspace", .{case[0]}), .{ .is_directory = true });
+        var evil_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const evil_home = try std.fmt.bufPrint(&evil_buf, "{s}/nest/{s}", .{ base, case[0] });
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, null, null, evil_home);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.none, res.source);
+        try t.expect(res.path == null);
+    }
+    {
+        try tmp.dir.createDirPath(io, "ext_vol/my_ws");
+        try tmp.dir.createDirPath(io, "ext_home/.sushi");
+        var ext_target_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const ext_target = try std.fmt.bufPrint(&ext_target_buf, "{s}/ext_vol/my_ws", .{base});
+        try tmp.dir.symLink(io, ext_target, "ext_home/.sushi/workspace", .{ .is_directory = true });
+        var ext_home_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const ext_home = try std.fmt.bufPrint(&ext_home_buf, "{s}/ext_home", .{base});
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, null, null, ext_home);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.default, res.source);
+        try t.expectEqualStrings(ext_target, res.path.?);
+    }
+
+    // 7. Syntax, UTF-8, & ~/ expansion rules.
+    var exp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try t.expectEqualStrings("/Users/u/proj", try settings_schema.expandWorkspaceRoot(&exp_buf, "~/proj/", "/Users/u"));
+    try t.expectEqualStrings("/Users/u", try settings_schema.expandWorkspaceRoot(&exp_buf, "~", "/Users/u/"));
+    try t.expectEqualStrings("/var/work/a..b", try settings_schema.expandWorkspaceRoot(&exp_buf, "/var/work/a..b/", "/Users/u"));
+    try t.expectError(error.Empty, settings_schema.expandWorkspaceRoot(&exp_buf, "", "/Users/u"));
+    try t.expectError(error.NotAbsolute, settings_schema.expandWorkspaceRoot(&exp_buf, "relative/dir", "/Users/u"));
+    try t.expectError(error.NotAbsolute, settings_schema.expandWorkspaceRoot(&exp_buf, "~other/dir", "/Users/u"));
+    try t.expectError(error.PathTraversal, settings_schema.expandWorkspaceRoot(&exp_buf, "/Users/u/../etc", "/Users/u"));
+    try t.expectError(error.PathTraversal, settings_schema.expandWorkspaceRoot(&exp_buf, "~/../etc", "/Users/u"));
+    try t.expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "/tmp/bad\x00dir", "/Users/u"));
+    try t.expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "/tmp/bad\ndir", "/Users/u"));
+    try t.expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "/tmp/bad\xffdir", "/Users/u"));
+    try t.expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "~/\xc0\xaf", "/Users/u"));
+    try t.expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "~/proj", "/Users/\xff"));
+    try t.expectEqualStrings("", settings_schema.defaultWorkspaceRootForHome(&exp_buf, "/Users/\xff"));
+    try t.expectError(error.HomeNotSet, settings_schema.expandWorkspaceRoot(&exp_buf, "~/proj", null));
 }

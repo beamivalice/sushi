@@ -84,6 +84,7 @@ fn autoResidentMemBytes(flag: ?u64) u64 {
 pub const ServeEnv = struct {
     default_models_root_storage: ?[]u8 = null,
     hf_root_storage: ?[]u8 = null,
+    mcp_root_storage: ?[]u8 = null,
     discovery_storage: ?model_discovery.DiscoveryResult = null,
     prompt_body: ?[]u8 = null,
     prompt_state: ?PromptClient = null,
@@ -96,6 +97,12 @@ pub const ServeEnv = struct {
         log.closeFile();
         prompt_client = null;
         if (self.prompt_body) |body| allocator.free(body);
+        if (self.mcp_root_storage) |r| {
+            if (server_state.mcp_root) |cur| {
+                if (cur.ptr == r.ptr and cur.len == r.len) server_state.mcp_root = null;
+            }
+            allocator.free(r);
+        }
         if (self.hf_root_storage) |r| allocator.free(r);
         if (self.default_models_root_storage) |r| allocator.free(r);
         self.* = .{};
@@ -272,6 +279,82 @@ fn discoverServeModels(
     }
 }
 
+fn startMcpHttpListener(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *ServeEnv,
+    launch: *const cli_flags.LaunchArgs,
+    listen_port: u16,
+) !void {
+    var settings_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var settings_file = model_settings_mod.load(allocator, io, model_settings_mod.defaultPath(&settings_path_buf));
+    defer settings_file.deinit();
+    const saved_ws_root = model_settings_mod.server(&settings_file).board.workspace_root;
+    const resolved_root = try model_settings_mod.resolveMcpWorkspaceRoot(
+        allocator,
+        io,
+        launch.mcp_root,
+        saved_ws_root,
+        io_util.homeDir(),
+    );
+    const owned_root: ?[]u8 = resolved_root.path;
+    errdefer if (owned_root) |r| allocator.free(r);
+
+    var url_buf: [320]u8 = undefined;
+    const upstream_host: []const u8 = if (launch.host.len == 0 or
+        std.mem.eql(u8, launch.host, "0.0.0.0") or
+        std.mem.eql(u8, launch.host, "127.0.0.1") or
+        std.mem.eql(u8, launch.host, "localhost") or
+        std.mem.eql(u8, launch.host, "::") or
+        std.mem.eql(u8, launch.host, "::1"))
+        "127.0.0.1"
+    else
+        launch.host;
+    const is_bare_ipv6 = std.mem.indexOfScalar(u8, upstream_host, ':') != null and upstream_host[0] != '[';
+    const local_url = if (is_bare_ipv6)
+        std.fmt.bufPrint(&url_buf, "http://[{s}]:{d}", .{ upstream_host, launch.port }) catch "http://127.0.0.1:12345"
+    else
+        std.fmt.bufPrint(&url_buf, "http://{s}:{d}", .{ upstream_host, launch.port }) catch "http://127.0.0.1:12345";
+    const mcp_keys = mcp_http_server.resolveServeKeys(server_state.g_api_key, server_state.g_admin_key);
+    const ms = try mcp_http_server.HttpMcpServer.start(allocator, io, .{
+        .listen_port = listen_port,
+        .sushi_url = local_url,
+        .auth_key = mcp_keys.auth_key,
+        .upstream_api_key = mcp_keys.upstream_api_key,
+        .mcp_root = owned_root,
+        .legacy_tools = launch.mcp_legacy_tools,
+    });
+
+    // Commit live env & server globals only after `HttpMcpServer.start` succeeds.
+    if (env.mcp_server) |old_ms| {
+        if (server_state.global_mcp_server == old_ms) server_state.global_mcp_server = null;
+        old_ms.stopAndDeinit();
+    }
+    if (env.mcp_root_storage) |old_root| {
+        if (server_state.mcp_root) |cur| {
+            if (cur.ptr == old_root.ptr and cur.len == old_root.len) server_state.mcp_root = null;
+        }
+        allocator.free(old_root);
+    }
+    env.mcp_server = ms;
+    env.mcp_root_storage = owned_root;
+    server_state.mcp_root = owned_root;
+    server_state.mcp_root_locked = launch.mcp_root != null;
+    server_state.mcp_root_flag = launch.mcp_root;
+    server_state.global_mcp_server = ms;
+
+    const active_port = ms.port();
+    if (owned_root) |root| {
+        log.info("MCP HTTP listener: http://127.0.0.1:{d}/mcp (workspace={s}, source={s})\n", .{
+            active_port,
+            root,
+            @tagName(resolved_root.source),
+        });
+    } else {
+        log.info("MCP HTTP listener: http://127.0.0.1:{d}/mcp (filesystem=off)\n", .{active_port});
+    }
+}
+
 /// Prepares the serving/offline runtime environment (subcommand plumbing, effort tables,
 /// prompt client, default models root, log file, model-settings defaults, parent watchdog,
 /// model discovery, port availability check, REPL thread, metrics, and GGUF format refusal).
@@ -353,38 +436,14 @@ pub fn prepareServeEnv(
             return err;
         };
         if (launch.mcp_port > 0) {
-            var url_buf: [320]u8 = undefined;
-            const upstream_host: []const u8 = if (launch.host.len == 0 or
-                std.mem.eql(u8, launch.host, "0.0.0.0") or
-                std.mem.eql(u8, launch.host, "127.0.0.1") or
-                std.mem.eql(u8, launch.host, "localhost") or
-                std.mem.eql(u8, launch.host, "::") or
-                std.mem.eql(u8, launch.host, "::1"))
-                "127.0.0.1"
-            else
-                launch.host;
-            const is_bare_ipv6 = std.mem.indexOfScalar(u8, upstream_host, ':') != null and upstream_host[0] != '[';
-            const local_url = if (is_bare_ipv6)
-                std.fmt.bufPrint(&url_buf, "http://[{s}]:{d}", .{ upstream_host, launch.port }) catch "http://127.0.0.1:12345"
-            else
-                std.fmt.bufPrint(&url_buf, "http://{s}:{d}", .{ upstream_host, launch.port }) catch "http://127.0.0.1:12345";
-            const mcp_keys = mcp_http_server.resolveServeKeys(server_state.g_api_key, server_state.g_admin_key);
-            env.mcp_server = mcp_http_server.HttpMcpServer.start(allocator, io, .{
-                .listen_port = launch.mcp_port,
-                .sushi_url = local_url,
-                .auth_key = mcp_keys.auth_key,
-                .upstream_api_key = mcp_keys.upstream_api_key,
-                .mcp_root = launch.mcp_root,
-                .legacy_tools = launch.mcp_legacy_tools,
-            }) catch |err| {
-                log.err("--mcp-port {d}: failed to bind loopback HTTP MCP listener: {s}\n", .{ launch.mcp_port, @errorName(err) });
+            startMcpHttpListener(allocator, io, env, launch, launch.mcp_port) catch |err| {
+                if (launch.mcp_root) |r| {
+                    log.err("--mcp-port {d} / --mcp-root {s}: failed to start HTTP MCP listener ({s})\n", .{ launch.mcp_port, r, @errorName(err) });
+                } else {
+                    log.err("--mcp-port {d}: failed to bind loopback HTTP MCP listener: {s}\n", .{ launch.mcp_port, @errorName(err) });
+                }
                 std.process.exit(1);
             };
-            server_state.global_mcp_server = env.mcp_server;
-            log.info("MCP HTTP listener: http://127.0.0.1:{d}/mcp (filesystem={s})\n", .{
-                launch.mcp_port,
-                if (launch.mcp_root != null) "confined" else "off",
-            });
         }
     }
 
@@ -902,4 +961,97 @@ test "R3A-05: discoverServeModels honors saved server.hf_cache when models_root 
     try std.testing.expect(env.discovery_storage != null);
     try std.testing.expectEqual(@as(usize, 1), env.discovery_storage.?.models.len);
     try std.testing.expectEqualStrings("mlx-community/CachedTiny", env.discovery_storage.?.models[0].id);
+}
+
+test "cli_serve: startMcpHttpListener auto-creates ~/.sushi/workspace, honors saved workspace_root, and locks --mcp-root" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "home/.sushi");
+    try tmp.dir.createDirPath(io, "saved_ws");
+    try tmp.dir.createDirPath(io, "cli_ws");
+
+    const new_home = try std.fmt.allocPrintSentinel(a, "{s}/home", .{base}, 0);
+    defer a.free(new_home);
+    const expected_default = try std.fmt.allocPrint(a, "{s}/home/.sushi/workspace", .{base});
+    defer a.free(expected_default);
+    const saved_ws = try std.fmt.allocPrint(a, "{s}/saved_ws", .{base});
+    defer a.free(saved_ws);
+    const cli_ws = try std.fmt.allocPrint(a, "{s}/cli_ws", .{base});
+    defer a.free(cli_ws);
+
+    const old_home = if (std.c.getenv("HOME")) |p| try std.fmt.allocPrintSentinel(a, "{s}", .{std.mem.span(p)}, 0) else null;
+    defer {
+        if (old_home) |oh| {
+            _ = setenv("HOME", oh.ptr, 1);
+            a.free(oh);
+        } else _ = unsetenv("HOME");
+    }
+    _ = setenv("HOME", new_home.ptr, 1);
+
+    const prev_root = server_state.mcp_root;
+    const prev_flag = server_state.mcp_root_flag;
+    const prev_locked = server_state.mcp_root_locked;
+    defer {
+        server_state.mcp_root = prev_root;
+        server_state.mcp_root_flag = prev_flag;
+        server_state.mcp_root_locked = prev_locked;
+    }
+
+    // 1. Default auto-creates ~/.sushi/workspace and boots HttpMcpServer confined to it.
+    {
+        var env: ServeEnv = .{};
+        defer env.deinit(a);
+        var launch: cli_flags.LaunchArgs = .{};
+        try startMcpHttpListener(a, io, &env, &launch, 0);
+        try std.testing.expectEqualStrings(expected_default, server_state.mcp_root.?);
+        try std.testing.expect(!server_state.mcp_root_locked);
+        try std.testing.expect(server_state.mcp_root_flag == null);
+        try std.testing.expect(env.mcp_server != null);
+        try std.testing.expect(env.mcp_server.?.ctx.allow_files);
+        try std.testing.expectEqualStrings(expected_default, env.mcp_server.?.root_owned);
+    }
+    try std.testing.expect(server_state.mcp_root == null);
+
+    // 2. Persisted server.board.workspace_root overrides auto-default.
+    const ms_json = try std.fmt.allocPrint(a, "{{\"server\":{{\"board\":{{\"workspace_root\":\"{s}\"}}}}}}", .{saved_ws});
+    defer a.free(ms_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.sushi/model-settings.json", .data = ms_json });
+    {
+        var env: ServeEnv = .{};
+        defer env.deinit(a);
+        var launch: cli_flags.LaunchArgs = .{};
+        try startMcpHttpListener(a, io, &env, &launch, 0);
+        try std.testing.expectEqualStrings(saved_ws, server_state.mcp_root.?);
+        try std.testing.expect(!server_state.mcp_root_locked);
+        try std.testing.expectEqualStrings(saved_ws, env.mcp_server.?.root_owned);
+    }
+
+    // 3. Explicit CLI --mcp-root overrides saved workspace_root and marks locked = true.
+    {
+        var env: ServeEnv = .{};
+        defer env.deinit(a);
+        var launch: cli_flags.LaunchArgs = .{};
+        launch.mcp_root = cli_ws;
+        try startMcpHttpListener(a, io, &env, &launch, 0);
+        try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root.?);
+        try std.testing.expect(server_state.mcp_root_locked);
+        try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root_flag.?);
+        try std.testing.expectEqualStrings(cli_ws, env.mcp_server.?.root_owned);
+
+        // 4. Transactional rollback: bind failure on an occupied port leaves existing state untouched & leak-free.
+        var env_fail: ServeEnv = .{};
+        defer env_fail.deinit(a);
+        var launch_fail: cli_flags.LaunchArgs = .{};
+        launch_fail.mcp_root = saved_ws;
+        try std.testing.expectError(error.AddressInUse, startMcpHttpListener(a, io, &env_fail, &launch_fail, env.mcp_server.?.port()));
+        try std.testing.expect(env_fail.mcp_root_storage == null);
+        try std.testing.expect(env_fail.mcp_server == null);
+        try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root.?);
+        try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root_flag.?);
+    }
 }

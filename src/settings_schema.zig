@@ -101,6 +101,103 @@ pub fn parseFastModelJson(v: std.json.Value) ?[]const u8 {
     };
 }
 
+pub const WorkspaceRootError = error{
+    Empty,
+    InvalidCharacters,
+    PathTraversal,
+    NotAbsolute,
+    HomeNotSet,
+    PathTooLong,
+};
+
+fn trimTrailingSlash(p: []const u8) []const u8 {
+    var s = p;
+    while (s.len > 1 and s[s.len - 1] == '/') s = s[0 .. s.len - 1];
+    return s;
+}
+
+fn hasControlBytes(s: []const u8) bool {
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7f) return true;
+    }
+    return false;
+}
+
+fn hasParentTraversal(s: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, s, '/');
+    while (it.next()) |comp| {
+        if (std.mem.eql(u8, comp, "..")) return true;
+    }
+    return false;
+}
+
+/// Validates raw `server.board.workspace_root` syntax before `~/` expansion:
+/// non-empty, <= `std.fs.max_path_bytes`, no NUL or ASCII control bytes, no `..` traversal
+/// components, and either an absolute path (`/…`) or a home-relative path (`~` / `~/…`).
+pub fn checkWorkspaceRootSyntax(raw: []const u8) WorkspaceRootError!void {
+    if (raw.len == 0) return error.Empty;
+    if (raw.len > std.fs.max_path_bytes) return error.PathTooLong;
+    if (!std.unicode.utf8ValidateSlice(raw) or hasControlBytes(raw)) return error.InvalidCharacters;
+    const check_slice: []const u8 = if (std.fs.path.isAbsolute(raw))
+        raw
+    else if (std.mem.eql(u8, raw, "~"))
+        ""
+    else if (std.mem.startsWith(u8, raw, "~/"))
+        raw[2..]
+    else
+        return error.NotAbsolute;
+    if (hasParentTraversal(check_slice)) return error.PathTraversal;
+}
+
+pub fn isValidWorkspaceRootSyntax(raw: []const u8) bool {
+    checkWorkspaceRootSyntax(raw) catch return false;
+    return true;
+}
+
+pub fn parseWorkspaceRootJson(v: std.json.Value) ?[]const u8 {
+    return switch (v) {
+        .string => |s| if (isValidWorkspaceRootSyntax(s)) s else null,
+        else => null,
+    };
+}
+
+/// Resolves the built-in default MCP Board workspace directory (`<home>/.sushi/workspace`) for `home`.
+/// Returns `""` if `home` is unset, empty, non-absolute, or malformed (never falls back to `/` or `$HOME`).
+pub fn defaultWorkspaceRootForHome(buf: []u8, home: ?[]const u8) []const u8 {
+    const h = home orelse return "";
+    if (h.len == 0 or !std.fs.path.isAbsolute(h) or !std.unicode.utf8ValidateSlice(h) or hasControlBytes(h) or hasParentTraversal(h)) return "";
+    const trimmed = trimTrailingSlash(h);
+    if (std.mem.eql(u8, trimmed, "/")) return std.fmt.bufPrint(buf, "/.sushi/workspace", .{}) catch "";
+    return std.fmt.bufPrint(buf, "{s}/.sushi/workspace", .{trimmed}) catch "";
+}
+
+/// Validates `raw` and expands leading `~` / `~/...` against `home`, writing the normalized
+/// absolute path (trailing slashes trimmed except `"/"`) into `buf`.
+pub fn expandWorkspaceRoot(buf: []u8, raw: []const u8, home: ?[]const u8) WorkspaceRootError![]const u8 {
+    try checkWorkspaceRootSyntax(raw);
+    if (std.fs.path.isAbsolute(raw)) {
+        const clean = trimTrailingSlash(raw);
+        if (clean.len > buf.len or clean.len > std.fs.max_path_bytes) return error.PathTooLong;
+        @memcpy(buf[0..clean.len], clean);
+        return buf[0..clean.len];
+    }
+    const h = home orelse return error.HomeNotSet;
+    if (h.len == 0 or !std.fs.path.isAbsolute(h)) return error.HomeNotSet;
+    if (!std.unicode.utf8ValidateSlice(h) or hasControlBytes(h)) return error.InvalidCharacters;
+    if (hasParentTraversal(h)) return error.PathTraversal;
+    const h_clean = trimTrailingSlash(h);
+    const suffix = if (raw.len > 2) std.mem.trimStart(u8, raw[2..], "/") else "";
+    const out = if (suffix.len == 0)
+        std.fmt.bufPrint(buf, "{s}", .{h_clean}) catch return error.PathTooLong
+    else if (std.mem.eql(u8, h_clean, "/"))
+        std.fmt.bufPrint(buf, "/{s}", .{suffix}) catch return error.PathTooLong
+    else
+        std.fmt.bufPrint(buf, "{s}/{s}", .{ h_clean, suffix }) catch return error.PathTooLong;
+    const clean = trimTrailingSlash(out);
+    if (clean.len > std.fs.max_path_bytes) return error.PathTooLong;
+    return clean;
+}
+
 // ── Unified Setting Key Schema ──
 
 /// One editable per-model or server-wide setting key, with validation bounds, load-reach metadata,
@@ -345,6 +442,7 @@ pub const server_keys = [_]KeySpec{
 pub const board_keys = [_]KeySpec{
     .{ .name = "enabled", .kind = .bool, .reaches_load = false },
     .{ .name = "fast_model", .kind = .string, .reaches_load = false, .cli_flag = "--fast-model" },
+    .{ .name = "workspace_root", .kind = .choice, .reaches_load = false, .cli_flag = "--mcp-root" },
     .{ .name = "default_compact_pct", .kind = .int, .min = 0, .max = board_compact_pct_max, .reaches_load = false },
     .{ .name = "default_max_turns", .kind = .int, .min = board_max_turns_min, .max = board_max_turns_max, .reaches_load = false },
     .{ .name = "default_access", .kind = .choice, .choices = &board_access_choices, .reaches_load = false },

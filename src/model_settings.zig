@@ -437,7 +437,7 @@ pub fn expectedText(buf: []u8, spec: KeySpec) []const u8 {
             std.fmt.bufPrint(buf, "a number from {d} to {d}", .{ spec.min, spec.max }),
         .string => std.fmt.bufPrint(buf, "a non-empty model id", .{}),
         .choice => if (spec.choices.len == 0)
-            std.fmt.bufPrint(buf, "an absolute path", .{})
+            std.fmt.bufPrint(buf, "{s}", .{if (std.mem.eql(u8, spec.name, "workspace_root")) "an absolute path or ~/... directory without '..'" else "an absolute path"})
         else blk: {
             var w = std.Io.Writer.fixed(buf);
             w.writeAll("one of ") catch break :blk error.NoSpaceLeft;
@@ -549,6 +549,126 @@ pub fn defaultPort(alloc: std.mem.Allocator, io: std.Io) u16 {
 pub fn defaultPath(buf: []u8) []const u8 {
     const home = io_util.homeDir() orelse return "";
     return std.fmt.bufPrint(buf, "{s}/.sushi/model-settings.json", .{home}) catch "";
+}
+
+/// Default MCP Board workspace directory (`<home>/.sushi/workspace`), or `""` when `$HOME` is unset.
+pub fn defaultWorkspaceRoot(buf: []u8) []const u8 {
+    return settings_schema.defaultWorkspaceRootForHome(buf, io_util.homeDir());
+}
+
+pub const defaultWorkspaceRootForHome = settings_schema.defaultWorkspaceRootForHome;
+
+pub const McpWorkspaceSource = enum { flag, file, default, none };
+
+pub const ResolvedMcpWorkspace = struct {
+    /// Owned canonical realpath of the active MCP workspace root, or null when filesystem tools stay disabled.
+    path: ?[]u8 = null,
+    source: McpWorkspaceSource = .none,
+};
+
+fn openAndRealPathDirBuf(io: std.Io, path: []const u8, buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+    defer dir.close(io);
+    const n = try dir.realPath(io, buf);
+    return buf[0..n];
+}
+
+fn openAndRealPathDir(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real = try openAndRealPathDirBuf(io, path, &buf);
+    return try allocator.dupe(u8, real);
+}
+
+fn isSelfOrAncestor(candidate: []const u8, target: []const u8) bool {
+    if (std.mem.eql(u8, candidate, target)) return true;
+    if (std.mem.eql(u8, candidate, "/")) return true;
+    return target.len > candidate.len and std.mem.startsWith(u8, target, candidate) and target[candidate.len] == '/';
+}
+
+/// Resolves the effective MCP workspace root when the HTTP MCP listener is enabled (`mcp_port > 0`):
+/// 1. Explicit CLI `--mcp-root` (`cli_mcp_root`) — highest priority; errors if empty, missing, or not a directory.
+/// 2. Saved `server.board.workspace_root` from `model-settings.json` (expands `~/...`); if invalid or
+///    missing on disk, logs a clear warning and falls back to the default `~/.sushi/workspace`.
+/// 3. Auto-default `<home>/.sushi/workspace`: auto-created via `io_util.makeDirPath` if absent and
+///    resolved to its canonical realpath. Never exposes `$HOME`, `~/.sushi`, or any ancestor (`/` etc.) by default.
+pub fn resolveMcpWorkspaceRoot(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cli_mcp_root: ?[]const u8,
+    saved_workspace_root: ?[]const u8,
+    home_dir: ?[]const u8,
+) !ResolvedMcpWorkspace {
+    // 1. Explicit CLI `--mcp-root <dir>` wins unconditionally (`locked = true`).
+    if (cli_mcp_root) |raw| {
+        if (raw.len == 0) return error.Empty;
+        var exp_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const target: []const u8 = if (std.mem.eql(u8, raw, "~") or std.mem.startsWith(u8, raw, "~/"))
+            try settings_schema.expandWorkspaceRoot(&exp_buf, raw, home_dir)
+        else
+            raw;
+        const real = try openAndRealPathDir(allocator, io, target);
+        return .{ .path = real, .source = .flag };
+    }
+
+    // 2. Saved `server.board.workspace_root` from `model-settings.json`.
+    if (saved_workspace_root) |saved| if (saved.len > 0) {
+        var exp_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (settings_schema.expandWorkspaceRoot(&exp_buf, saved, home_dir)) |expanded| {
+            if (openAndRealPathDir(allocator, io, expanded)) |real| {
+                return .{ .path = real, .source = .file };
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                log.warn("[model-settings] server.board.workspace_root '{s}' cannot be opened ({s}), falling back to default workspace\n", .{ expanded, @errorName(err) });
+            }
+        } else |err| {
+            log.warn("[model-settings] server.board.workspace_root '{s}' is invalid ({s}), falling back to default workspace\n", .{ saved, @errorName(err) });
+        }
+    };
+
+    // 3. Auto-default `~/.sushi/workspace`: auto-create if absent, confine strictly inside it.
+    var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const default_ws = defaultWorkspaceRootForHome(&ws_buf, home_dir);
+    if (default_ws.len == 0) {
+        log.warn("[mcp] HOME is not set; MCP workspace root disabled (pass --mcp-root <dir> or set server.board.workspace_root)\n", .{});
+        return .{ .path = null, .source = .none };
+    }
+    io_util.makeDirPath(io, default_ws) catch |err| {
+        log.warn("[mcp] cannot create default workspace '{s}' ({s}); MCP filesystem tools disabled\n", .{ default_ws, @errorName(err) });
+        return .{ .path = null, .source = .none };
+    };
+    const real = openAndRealPathDir(allocator, io, default_ws) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        log.warn("[mcp] cannot resolve default workspace '{s}' ({s}); MCP filesystem tools disabled\n", .{ default_ws, @errorName(err) });
+        return .{ .path = null, .source = .none };
+    };
+    errdefer allocator.free(real);
+
+    // Security invariant (fail-closed): never expose `~/.sushi`, `$HOME`, or any ancestor (e.g. `/Users`, `/`)
+    // by default — even if `~/.sushi/workspace` is a symlink pointing to `.`, `..`, `../..`, or `/`.
+    // External symlink targets (e.g. `/Volumes/SSD/workspace`) remain allowed.
+    const dot_sushi_path = std.fs.path.dirname(default_ws) orelse {
+        allocator.free(real);
+        return .{ .path = null, .source = .none };
+    };
+    var dot_sushi_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dot_sushi_real = openAndRealPathDirBuf(io, dot_sushi_path, &dot_sushi_buf) catch |err| {
+        log.warn("[mcp] cannot resolve '{s}' ({s}); refusing default workspace\n", .{ dot_sushi_path, @errorName(err) });
+        allocator.free(real);
+        return .{ .path = null, .source = .none };
+    };
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home_real = openAndRealPathDirBuf(io, home_dir.?, &home_buf) catch |err| {
+        log.warn("[mcp] cannot resolve HOME '{s}' ({s}); refusing default workspace\n", .{ home_dir.?, @errorName(err) });
+        allocator.free(real);
+        return .{ .path = null, .source = .none };
+    };
+    if (isSelfOrAncestor(real, dot_sushi_real) or isSelfOrAncestor(real, home_real)) {
+        log.warn("[mcp] default workspace '{s}' resolves to '{s}'; refusing to expose ~/.sushi, $HOME, or an ancestor by default\n", .{ default_ws, real });
+        allocator.free(real);
+        return .{ .path = null, .source = .none };
+    }
+
+    return .{ .path = real, .source = .default };
 }
 
 /// The one call load sites make: read the default file, look the model up, log a hit.
@@ -1045,6 +1165,10 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
                 else => return error.InvalidSetting,
             };
             if (spec.choices.len == 0) {
+                if (std.mem.eql(u8, spec.name, "workspace_root")) {
+                    if (!settings_schema.isValidWorkspaceRootSyntax(text)) return error.InvalidSetting;
+                    return;
+                }
                 if (text.len == 0 or text.len > std.fs.max_path_bytes or !std.fs.path.isAbsolute(text)) return error.InvalidSetting;
                 return;
             }
@@ -1157,6 +1281,8 @@ pub const Board = struct {
     enabled: ?bool = null,
     /// Optional fast model ID for background compaction; borrows from `Settings`.
     fast_model: ?[]const u8 = null,
+    /// Optional workspace root directory for MCP tools & workers (`~/.sushi/workspace` when unset); borrows from `Settings`.
+    workspace_root: ?[]const u8 = null,
     /// Auto-compaction context threshold percentage: `0` (off) or `50..98` (default `90`).
     default_compact_pct: ?u8 = null,
     /// Default turn cap for spawned board workers: `1..256` (default `96`).
@@ -1165,8 +1291,8 @@ pub const Board = struct {
     default_access: ?BoardAccess = null,
 
     pub fn isEmpty(b: Board) bool {
-        return b.enabled == null and b.fast_model == null and b.default_compact_pct == null and
-            b.default_max_turns == null and b.default_access == null;
+        return b.enabled == null and b.fast_model == null and b.workspace_root == null and
+            b.default_compact_pct == null and b.default_max_turns == null and b.default_access == null;
     }
 };
 
@@ -1263,6 +1389,9 @@ fn boardFromObject(obj: std.json.ObjectMap) Board {
     };
     if (obj.get("fast_model")) |v| {
         b.fast_model = settings_schema.parseFastModelJson(v);
+    }
+    if (obj.get("workspace_root")) |v| {
+        b.workspace_root = settings_schema.parseWorkspaceRootJson(v);
     }
     if (obj.get("default_compact_pct")) |v| {
         b.default_compact_pct = settings_schema.parseBoardCompactPctJson(v);
@@ -1372,6 +1501,7 @@ pub const LaunchLocks = struct {
     max_concurrent: Lock = .{},
     hf_cache: Lock = .{},
     fast_model: Lock = .{},
+    mcp_root: Lock = .{},
 
     pub fn model(self: *const LaunchLocks, name: []const u8) ?*const Lock {
         for (model_keys, 0..) |k, i| if (std.mem.eql(u8, k.name, name)) return &self.models[i];
@@ -2594,13 +2724,14 @@ test "model_settings: server.board parses, validates boundaries, and merges subs
     // Parse valid server.board settings.
     {
         var s = try parse(t.allocator,
-            \\{"server":{"port":12345,"board":{"enabled":true,"fast_model":"small-4bpw","default_compact_pct":90,"default_max_turns":96,"default_access":"full_access"}}}
+            \\{"server":{"port":12345,"board":{"enabled":true,"fast_model":"small-4bpw","workspace_root":"/Users/x/work","default_compact_pct":90,"default_max_turns":96,"default_access":"full_access"}}}
         );
         defer s.deinit();
         const srv = server(&s);
         try t.expectEqual(@as(?u16, 12345), srv.port);
         try t.expectEqual(@as(?bool, true), srv.board.enabled);
         try t.expectEqualStrings("small-4bpw", srv.board.fast_model.?);
+        try t.expectEqualStrings("/Users/x/work", srv.board.workspace_root.?);
         try t.expectEqual(@as(?u8, 90), srv.board.default_compact_pct);
         try t.expectEqual(@as(?u16, 96), srv.board.default_max_turns);
         try t.expectEqual(@as(?BoardAccess, .full_access), srv.board.default_access);
@@ -2628,6 +2759,21 @@ test "model_settings: server.board parses, validates boundaries, and merges subs
     try t.expectError(error.InvalidSetting, validate(fast_spec, .{ .string = "" }));
     try t.expectError(error.InvalidSetting, validate(fast_spec, .{ .string = "   " }));
     try t.expectError(error.InvalidSetting, validate(fast_spec, .{ .integer = 7 }));
+
+    const ws_spec = findKey(&board_keys, "workspace_root").?;
+    try validate(ws_spec, .{ .string = "/Users/x/work" });
+    try validate(ws_spec, .{ .string = "~/work" });
+    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "" }));
+    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "relative/dir" }));
+    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "/Users/x/../etc" }));
+    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "~/../etc" }));
+    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "/tmp/bad\x00dir" }));
+    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "/tmp/bad\ndir" }));
+    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .integer = 42 }));
+
+    var ws_rej_buf: [256]u8 = undefined;
+    const ws_rej = rejectionLine(&ws_rej_buf, "server.board", ws_spec, .{ .string = "relative" }).?;
+    try t.expect(std.mem.indexOf(u8, ws_rej, "an absolute path or ~/...") != null);
 
     var line_buf: [256]u8 = undefined;
     const rej = rejectionLine(&line_buf, "server.board", compact_spec, .{ .integer = 42 }).?;
