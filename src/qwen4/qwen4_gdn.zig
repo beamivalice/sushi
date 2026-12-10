@@ -3642,7 +3642,7 @@ fn projectGdnInputs(
             out.a = outs4[2];
             out.b = outs4[3];
         }
-    } else if (dims.batch == 1 and dims.seq_len == 1 and la.qkvzab != .absent) {
+    } else if (dims.batch == 1 and dims.seq_len == 1 and la.qkvzab != .absent and trunk_mod.linear_tap == null) {
         const all = try self.qmatmul(x, &la.qkvzab);
         defer _ = mlx.mlx_array_free(all);
         const qkv_end = la.qkv_rows;

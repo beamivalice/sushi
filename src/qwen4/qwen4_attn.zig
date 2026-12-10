@@ -266,7 +266,7 @@ fn gatedFullAttnImpl(
         const p = Linear.sharedPreQuantPlan(self.linearCtx(), &.{ &fa.q, &fa.k, &fa.v, &fa.idx_qk }, total_rows, @intCast(cfg.hidden_size), mlx.mlx_array_dtype(x));
         break :blk_fp if (p == .fp8_block_g128 or p == .mxfp8_g32) p else .none;
     } else .none;
-    const fused_decode_qkv_idx = given == null and !wide_rows and batch == 1 and seq_len == 1 and fa.qkv_idx != .absent;
+    const fused_decode_qkv_idx = given == null and !wide_rows and batch == 1 and seq_len == 1 and fa.qkv_idx != .absent and trunk_mod.linear_tap == null;
     const share_idx_qk = idx_qk_proj != null or (want_qsa and fused_decode_qkv_idx and fa.idx_qk_rows > 0) or (want_qsa and given == null and wide_rows and
         nax_gate.verifyQmmNaxAvailable() and
         ((total_rows >= affine_int8.MIN_M and affine_int8.enabled() and fa.idx_qk == .affine and (fa.q == .affine or fa.k == .affine or fa.v == .affine)) or
@@ -341,21 +341,26 @@ fn gatedFullAttnImpl(
         var qp = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(qp);
         try mlx.check(mlx.mlx_slice(&qp, all, &.{ 0, 0, 0 }, 3, &.{ 1, 1, q_end }, 3, &.{ 1, 1, 1 }, 3, self.s));
-        q_proj = qp;
         var kp = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(kp);
         try mlx.check(mlx.mlx_slice(&kp, all, &.{ 0, 0, q_end }, 3, &.{ 1, 1, k_end }, 3, &.{ 1, 1, 1 }, 3, self.s));
-        k_proj = kp;
         var vp = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(vp);
         try mlx.check(mlx.mlx_slice(&vp, all, &.{ 0, 0, k_end }, 3, &.{ 1, 1, v_end }, 3, &.{ 1, 1, 1 }, 3, self.s));
-        v_proj = vp;
+        var ip: ?mlx.mlx_array = null;
+        errdefer if (ip) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
         if (share_idx_qk and idx_qk_proj == null and fa.idx_qk_rows > 0) {
-            var ip = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(ip);
-            try mlx.check(mlx.mlx_slice(&ip, all, &.{ 0, 0, v_end }, 3, &.{ 1, 1, v_end + fa.idx_qk_rows }, 3, &.{ 1, 1, 1 }, 3, self.s));
-            idx_qk_proj = ip;
+            var tmp = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(tmp);
+            try mlx.check(mlx.mlx_slice(&tmp, all, &.{ 0, 0, v_end }, 3, &.{ 1, 1, v_end + fa.idx_qk_rows }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            ip = tmp;
         }
+        q_proj = qp;
+        k_proj = kp;
+        v_proj = vp;
+        if (ip) |a| idx_qk_proj = a;
     } else {
         q_proj = try self.qmatmul(x, &fa.q);
         k_proj = try self.qmatmul(x, &fa.k);
