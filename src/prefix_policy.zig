@@ -809,11 +809,13 @@ pub const BestMatch = struct {
     }
 };
 
-/// SLRU victim selection: probationary entries (`hit_count == 0`, or all entries when `E` lacks `hit_count`)
-/// are evicted LRU-first while protected entries (`hit_count > 0`) stay within the protected budget (75% of
-/// eligible entries, at least 1 when `eligible >= 2`). Once protected exceeds its cap or no probationary entry
-/// remains, the oldest protected entry is evicted. Ties break to the earlier index.
+/// SLRU victim selection: probationary entries (an entry `E.protected` unset, `hit_count == 0` for a stub
+/// that lacks the flag, or all entries when `E` lacks both) are evicted LRU-first while protected entries
+/// stay within the protected budget (75% of eligible entries, at least 1 when `eligible >= 2`). Once
+/// protected exceeds its cap or no probationary entry remains, the oldest protected entry is evicted.
+/// Ties break to the earlier index.
 inline fn entryProtected(comptime E: type, e: *const E) bool {
+    if (comptime @hasField(E, "protected")) return e.protected;
     return if (comptime @hasField(E, "hit_count")) e.hit_count > 0 else false;
 }
 
@@ -832,8 +834,9 @@ inline fn slruPickVictim(
 }
 
 /// SLRU eviction candidate index, skipping the entry whose `last_used` equals `protect`.
-/// Scan-resistant: multi-hit entries (`hit_count > 0`) sit in the protected tier (up to 75% of eligible
-/// entries) so one-shot scan bursts evict their own probationary entries rather than active sessions.
+/// Scan-resistant: reused entries (`protected`, or `hit_count > 0` for a stub without the flag) sit in the
+/// protected tier (up to 75% of eligible entries) so one-shot scan bursts evict their own probationary
+/// entries rather than active sessions.
 /// Checked-out entries own their buffers and are never candidates.
 pub fn lruIndexExcluding(comptime E: type, entries: []const E, protect: ?u64, incoming_key: ?u64) ?usize {
     _ = incoming_key;

@@ -2078,7 +2078,7 @@ test "HotPrefixCache: SLRU eviction picks oldest probationary before protected e
             .cache_key = sp.k,
             .snapshot = .{ .entries = try testing.allocator.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = trunk_mod.KVQuantConfig.dense },
             .last_used = sp.used,
-            .hit_count = sp.hits,
+            .protected = sp.hits > 0,
             .quant_config = kv_quant.KVQuantConfig.dense,
             .kv_bytes = 0,
             .ssm_checkpoints = null,
@@ -2096,8 +2096,8 @@ test "HotPrefixCache: SLRU eviction picks oldest probationary before protected e
     try testing.expectEqual(@as(?usize, 2), cache.lruIndexExcluding(null, key_b));
     cache.entries.items[0].checkout = null;
     cache.entries.items[1].checkout = null;
-    // All probationary (hit_count == 0): strict global LRU (oldest last_used = entry 1).
-    for (cache.entries.items) |*e| e.hit_count = 0;
+    // All probationary: strict global LRU (oldest last_used = entry 1).
+    for (cache.entries.items) |*e| e.protected = false;
     try testing.expectEqual(@as(?usize, 1), cache.lruIndexExcluding(null, 0));
 }
 
@@ -2510,7 +2510,7 @@ test "prefix_cache_evict C5b: shedCheckpointsToFit sheds oldest idle entries fir
             .has_tools = false,
             .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = kv_quant.KVQuantConfig.dense },
             .last_used = ei + 1,
-            .hit_count = if (ei >= 2) 3 else 0,
+            .protected = ei >= 2,
             .quant_config = kv_quant.KVQuantConfig.dense,
             .kv_bytes = 4 * cp_bytes,
             .ssm_checkpoints = cps,

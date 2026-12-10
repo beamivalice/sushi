@@ -888,7 +888,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
             const full_reuse = full_match and effective_matched > 1;
             const matched = if (full_reuse) effective_matched - 1 else effective_matched;
-            e.hit_count +|= 1;
+            evict.recordHit(self, m.idx);
             if (full_reuse) {
                 target_moe_seq_offset.* = matched;
                 log.info("  [hot-cache] full reuse {d}/{d}, re-forwarding last token\n", .{ matched, prompt_ids.len });

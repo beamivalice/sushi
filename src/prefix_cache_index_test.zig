@@ -13,11 +13,13 @@ const kv_disk_fs = @import("kv_disk_fs.zig");
 const cache_stats = @import("cache_stats.zig");
 const pc = @import("prefix_cache.zig");
 const pci = @import("prefix_cache_index.zig");
+const prefix_cache_evict = @import("prefix_cache_evict.zig");
 const util = @import("prefix_cache_helpers_test.zig");
 
 const KVCache = trunk_mod.KVCache;
 const KVCacheSnapshot = trunk_mod.KVCacheSnapshot;
 const HotPrefixCache = pc.HotPrefixCache;
+const slruOps = prefix_cache_evict.Ops(HotPrefixCache, pc.restoreMoveEnabled);
 const CommitStatus = pc.CommitStatus;
 const SlotRingCps = pc.SlotRingCps;
 const MediaSpan = pc.MediaSpan;
@@ -178,7 +180,6 @@ test "HotPrefixCache: a prompt that renders the last reply in the tokenizer's me
 
 test "HotPrefixCache: respelledPrompt skips ineligible records (pending_disk quant, checkout, media ceiling) and recordsStamp tracks eligibility flips" {
     const tokenizer_mod = @import("text/tokenizer.zig");
-    const prefix_cache_evict = @import("prefix_cache_evict.zig");
     const prefix_arch = @import("arch/prefix.zig");
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
@@ -1506,7 +1507,7 @@ test "a fork entry keeps its donor's ring checkpoint, so evicting the donor stil
 
     // Promote fork to match donor's SLRU tier so an unrelated commit under the count cap evicts the older donor.
     for (hc.entries.items) |*e| {
-        if (e.tokens.len == toks.len) e.hit_count = 1;
+        if (e.tokens.len == toks.len) e.protected = true;
     }
     // An unrelated request under the count cap evicts the donor, the LRU entry.
     var other = try KVCache.init(testing.allocator, n_layers);
@@ -3074,4 +3075,97 @@ test "prefix_cache_index: lookups count every served entry as a candidate, head-
     try testing.expectEqual(@as(usize, 10), m.shared);
     try testing.expectEqual(@as(usize, 4), probe.candidates);
     try testing.expectEqual(@as(usize, 10), probe.best_raw);
+}
+
+/// A hand-built RAM entry: a zero-length snapshot and a fixed bill, so the eviction policy is
+/// tested without a GPU.
+fn slruEntry(a: std.mem.Allocator, tokens: []const u32, kv_bytes: u64, last_used: u64) !pc.Entry {
+    return .{
+        .tokens = try a.dupe(u32, tokens),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = trunk_mod.KVQuantConfig.dense },
+        .last_used = last_used,
+        .quant_config = kv_quant.KVQuantConfig.dense,
+        .kv_bytes = kv_bytes,
+    };
+}
+
+fn slruAppend(hc: *HotPrefixCache, tokens: []const u32, kv_bytes: u64, last_used: u64) !void {
+    try hc.entries.append(hc.allocator, try slruEntry(hc.allocator, tokens, kv_bytes, last_used));
+    hc.current_kv_bytes += kv_bytes;
+}
+
+test "HotPrefixCache: an entry larger than half the budget stays probationary on repeat hits" {
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 8, 1000);
+    defer hc.deinit();
+    // A 400-byte prefix the protected share holds.
+    try slruAppend(&hc, &.{ 1, 2 }, 400, 1);
+    slruOps.recordHit(&hc, 0);
+    try testing.expect(hc.entries.items[0].protected);
+    // 600 bytes is over the 500-byte share: repeated hits never promote it and never displace the
+    // entry the share does hold.
+    try slruAppend(&hc, &.{ 3, 4 }, 600, 2);
+    slruOps.recordHit(&hc, 1);
+    slruOps.recordHit(&hc, 1);
+    try testing.expectEqual(@as(u32, 2), hc.entries.items[1].hit_count);
+    try testing.expect(!hc.entries.items[1].protected);
+    try testing.expect(hc.entries.items[0].protected);
+
+    // Exactly the share may be protected: 500 of 1000.
+    var edge = HotPrefixCache.initWithMem(testing.allocator, 8, 1000);
+    defer edge.deinit();
+    try slruAppend(&edge, &.{ 5, 6 }, 500, 1);
+    slruOps.recordHit(&edge, 0);
+    try testing.expect(edge.entries.items[0].protected);
+}
+
+test "HotPrefixCache: protected entries over the byte share demote the oldest protected first" {
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 8, 1000);
+    defer hc.deinit();
+    for (1..4) |i| {
+        try slruAppend(&hc, &.{@intCast(i)}, 200, i);
+        slruOps.recordHit(&hc, i - 1);
+    }
+    // 600 protected bytes over the 500-byte share: the oldest protected entry demoted, not dropped.
+    try testing.expectEqual(@as(usize, 3), hc.entries.items.len);
+    try testing.expectEqual(@as(u64, 600), hc.current_kv_bytes);
+    try testing.expect(!hc.entries.items[0].protected);
+    try testing.expect(hc.entries.items[1].protected and hc.entries.items[2].protected);
+    var protected_bytes: u64 = 0;
+    for (hc.entries.items) |*e| if (e.protected) {
+        protected_bytes += e.kv_bytes;
+    };
+    try testing.expect(protected_bytes <= hc.max_kv_bytes / 2);
+}
+
+test "HotPrefixCache: an entry grown in place past the byte share demotes cleanly to probationary" {
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 8, 1000);
+    defer hc.deinit();
+    try slruAppend(&hc, &.{ 1, 2 }, 400, 1);
+    try slruAppend(&hc, &.{ 2, 2 }, 100, 2);
+    slruOps.recordHit(&hc, 0);
+    slruOps.recordHit(&hc, 1);
+    try testing.expect(hc.entries.items[0].protected and hc.entries.items[1].protected);
+
+    // An in-place continuation grows entry 0 past the 500-byte share; the continuation's own hit
+    // demotes it back to probationary instead of letting it hold the protected tier.
+    hc.current_kv_bytes += 200;
+    hc.entries.items[0].kv_bytes = 600;
+    slruOps.recordHit(&hc, 0);
+    try testing.expect(!hc.entries.items[0].protected);
+    try testing.expectEqual(@as(u32, 2), hc.entries.items[0].hit_count);
+    var protected_bytes: u64 = 0;
+    for (hc.entries.items) |*e| if (e.protected) {
+        protected_bytes += e.kv_bytes;
+    };
+    try testing.expect(protected_bytes <= hc.max_kv_bytes / 2);
+    // The grown entry is the probationary victim now, ahead of the protected one.
+    try testing.expectEqual(@as(?usize, 0), hc.lruIndexExcluding(null, null));
+
+    // A growth no hit recorded yet (the state a commit replacement leaves) is normalized before
+    // the next victim is picked.
+    hc.entries.items[0].protected = true;
+    hc.entries.items[0].last_used = 3;
+    _ = hc.lruIndexExcluding(null, null);
+    try testing.expect(!hc.entries.items[0].protected);
 }
