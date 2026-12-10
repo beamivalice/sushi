@@ -457,28 +457,60 @@ pub const LaunchOpts = struct {
     outs: []const OutSpec = &.{},
 };
 
+fn canonicalizeFcs(
+    flags: []const metal.Flag,
+    ints_fc: []const metal.IntConstant,
+    flags_out: *[catalog.max_fc_bools]metal.Flag,
+    ints_out: *[catalog.max_fc_ints]metal.IntConstant,
+) LaunchError!struct { flags: []const metal.Flag, ints: []const metal.IntConstant } {
+    if (flags.len > catalog.max_fc_bools or ints_fc.len > catalog.max_fc_ints) return error.TensorShape;
+    @memcpy(flags_out[0..flags.len], flags);
+    @memcpy(ints_out[0..ints_fc.len], ints_fc);
+    const f_slice = flags_out[0..flags.len];
+    const i_slice = ints_out[0..ints_fc.len];
+    if (f_slice.len > 1) {
+        std.mem.sortUnstable(metal.Flag, f_slice, {}, struct {
+            fn lt(_: void, a: metal.Flag, b: metal.Flag) bool {
+                return a.index < b.index;
+            }
+        }.lt);
+        for (1..f_slice.len) |i| if (f_slice[i].index == f_slice[i - 1].index) return error.TensorShape;
+    }
+    if (i_slice.len > 1) {
+        std.mem.sortUnstable(metal.IntConstant, i_slice, {}, struct {
+            fn lt(_: void, a: metal.IntConstant, b: metal.IntConstant) bool {
+                return a.index < b.index;
+            }
+        }.lt);
+        for (1..i_slice.len) |i| if (i_slice[i].index == i_slice[i - 1].index) return error.TensorShape;
+    }
+    return .{ .flags = f_slice, .ints = i_slice };
+}
+
 /// Fetches the precompiled Metal pipeline for `spec`, honoring dry recording (`core.dryNoPipeline` / `core.dryOn`).
 pub fn precompiledPipeline(spec: Precompiled) LaunchError!metal.Pipeline {
     if (core.dryNoPipeline()) return core.dry_pipeline;
     const made = blk: {
         if (spec.flags.len == 0 and spec.ints.len == 0) {
-            break :blk stock.kernelMade(spec.fn_name) catch |e| return mapStockError(e);
+            break :blk try stock.kernelMade(spec.fn_name);
         }
+        var flags_sorted: [catalog.max_fc_bools]metal.Flag = undefined;
+        var ints_sorted: [catalog.max_fc_ints]metal.IntConstant = undefined;
+        const canon = try canonicalizeFcs(spec.flags, spec.ints, &flags_sorted, &ints_sorted);
         var key_storage: [1024]u8 = undefined;
         const hash_key = if (spec.hash_key.len > 0)
             spec.hash_key
         else
-            formatPrecompiledHashKey(&key_storage, spec.fn_name, spec.flags, spec.ints) catch return error.OutOfMemory;
-        break :blk stock.kernelConstantsMade(spec.fn_name, hash_key, spec.flags, spec.ints) catch |e| return mapStockError(e);
+            formatPrecompiledHashKey(&key_storage, spec.fn_name, canon.flags, canon.ints) catch return error.OutOfMemory;
+        break :blk try stock.kernelConstantsMade(spec.fn_name, hash_key, canon.flags, canon.ints);
     };
     return if (core.dryOn()) core.dry_pipeline else made;
 }
 
-fn mapStockError(e: anyerror) LaunchError {
-    return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => |other| @as(LaunchError, @errorCast(other)),
-    };
+fn validateLaunchDims(grid: [3]c_int, group: [3]c_int) LaunchError!void {
+    inline for (0..3) |i| {
+        if (grid[i] <= 0 or group[i] <= 0) return error.TensorShape;
+    }
 }
 
 fn formatPrecompiledHashKey(buf: []u8, fn_name: []const u8, flags: []const metal.Flag, ints_fc: []const metal.IntConstant) error{OutOfMemory}![]const u8 {
@@ -529,6 +561,7 @@ pub fn launchPrecompiledCounted(spec: Precompiled, inputs: []const *Tensor, opts
 pub fn launchPrecompiledInPlace(spec: Precompiled, inputs: []const *Tensor, grid: [3]c_int, group: [3]c_int, dsts: []*Tensor) LaunchError!void {
     if (inputs.len > max_inputs or dsts.len > max_outputs) return error.TensorShape;
     if (spec.shape_infos.len != 0 and spec.shape_infos.len != inputs.len) return error.TensorShape;
+    try validateLaunchDims(grid, group);
     if (bindingSlotsFor(spec.shape_infos, inputs, dsts.len) > metal.max_buffer_slots)
         return core.refusing("a kernel launch binds more buffer slots than Metal allows", error.TensorUnsupported);
 
@@ -556,7 +589,9 @@ pub fn launchPrecompiledInPlace(spec: Precompiled, inputs: []const *Tensor, grid
 fn launchPrecompiledWith(spec: Precompiled, inputs: []const *Tensor, opts: LaunchOpts, outputs: []*Tensor, how: Outputs) LaunchError!void {
     if (core.intoArmed()) |dst| for (inputs) |in| if (in.store == dst) return core.refusing("a launch whose output `into` names reads it too", error.TensorUnsupported);
     if (inputs.len > max_inputs or opts.outs.len > max_outputs or outputs.len != opts.outs.len) return error.TensorShape;
+    if ((how == .into or how == .counted) and opts.outs.len == 0) return error.TensorShape;
     if (spec.shape_infos.len != 0 and spec.shape_infos.len != inputs.len) return error.TensorShape;
+    try validateLaunchDims(opts.grid, opts.group);
     if (bindingSlotsFor(spec.shape_infos, inputs, opts.outs.len) > metal.max_buffer_slots)
         return core.refusing("a kernel launch binds more buffer slots than Metal allows", error.TensorUnsupported);
 
@@ -601,7 +636,9 @@ fn bindInputs(inputs: []const *Tensor, ensure_row_contiguous: bool, bound: *[max
 }
 
 fn checkThreadGroup(name: []const u8, pipeline: metal.Pipeline, group: [3]c_int) LaunchError!void {
-    const threads = @as(usize, @intCast(group[0])) * @as(usize, @intCast(group[1])) * @as(usize, @intCast(group[2]));
+    if (group[0] <= 0 or group[1] <= 0 or group[2] <= 0) return error.TensorShape;
+    const t01 = std.math.mul(usize, @intCast(group[0]), @intCast(group[1])) catch return error.ThreadGroupTooLarge;
+    const threads = std.math.mul(usize, t01, @intCast(group[2])) catch return error.ThreadGroupTooLarge;
     const granted = if (std.mem.startsWith(u8, name, grant_cap_name)) @min(pipeline.max_threads, grant_cap) else pipeline.max_threads;
     if (threads > granted) {
         refused_limit = granted;
@@ -1192,7 +1229,7 @@ test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero sou
     try testing.expectEqual(keys_before, key_builds);
     try testing.expectEqual([4]f32{ 78, 79, 80, 81 }, std.mem.bytesAsSlice(f32, try core.hostBytes(dst))[0..4].*);
 
-    // 4. Slot-cap guard on launchPrecompiled.
+    // 4. Slot-cap, non-positive dims, empty-outs into/counted, and duplicate/canonical FC guards on launchPrecompiled.
     const many_shapes: [8][3]bool = @splat(.{ true, true, true });
     const over_spec: Precompiled = .{
         .fn_name = resolved.fnName(),
@@ -1205,4 +1242,38 @@ test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero sou
         .group = .{ 1, 1, 1 },
         .outs = &.{.{ .shape = &.{1}, .dtype = .float32 }},
     }, &over_out));
+    try testing.expectError(error.TensorShape, launchPrecompiled(direct_spec, &.{x}, .{
+        .grid = .{ 0, 1, 1 },
+        .group = .{ 1, 1, 1 },
+        .outs = &.{.{ .shape = &.{4}, .dtype = .float32 }},
+    }, &over_out));
+    try testing.expectError(error.TensorShape, launchPrecompiledInPlace(direct_spec, &.{x}, .{ 4, 1, 1 }, .{ -1, 1, 1 }, &dsts));
+    var empty_outs: [0]*Tensor = .{};
+    try testing.expectError(error.TensorShape, launchPrecompiledInto(direct_spec, &.{x}, .{ .grid = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } }, &empty_outs, dst));
+    try testing.expectError(error.TensorShape, launchPrecompiledCounted(direct_spec, &.{x}, .{ .grid = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } }, &empty_outs));
+
+    // Duplicate FC slot indices are rejected; unsorted FC slices canonicalize to the exact same hash key (zero new PSOs).
+    const dup_ints = [_]metal.IntConstant{ .{ .index = 0, .value = 1 }, .{ .index = 0, .value = 2 } };
+    try testing.expectError(error.TensorShape, precompiledPipeline(.{ .fn_name = resolved.fnName(), .ints = &dup_ints }));
+    const rev_flags = [_]metal.Flag{ .{ .index = 9, .value = true }, .{ .index = 2, .value = false } };
+    const fwd_flags = [_]metal.Flag{ .{ .index = 2, .value = false }, .{ .index = 9, .value = true } };
+    const rev_ints = [_]metal.IntConstant{ .{ .index = 7, .value = 11 }, .{ .index = 1, .value = 3 } };
+    const fwd_ints = [_]metal.IntConstant{ .{ .index = 1, .value = 3 }, .{ .index = 7, .value = 11 } };
+    var cf1: [catalog.max_fc_bools]metal.Flag = undefined;
+    var ci1: [catalog.max_fc_ints]metal.IntConstant = undefined;
+    var cf2: [catalog.max_fc_bools]metal.Flag = undefined;
+    var ci2: [catalog.max_fc_ints]metal.IntConstant = undefined;
+    const c_rev = try canonicalizeFcs(&rev_flags, &rev_ints, &cf1, &ci1);
+    const c_fwd = try canonicalizeFcs(&fwd_flags, &fwd_ints, &cf2, &ci2);
+    var kbuf1: [256]u8 = undefined;
+    var kbuf2: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        try formatPrecompiledHashKey(&kbuf1, "fn", c_fwd.flags, c_fwd.ints),
+        try formatPrecompiledHashKey(&kbuf2, "fn", c_rev.flags, c_rev.ints),
+    );
+    const p_before_canon = mlx.engine.pipelinesMade().count;
+    const p_from_resolved = try precompiledPipeline(spec);
+    const p_from_direct = try precompiledPipeline(direct_spec);
+    try testing.expectEqual(p_from_resolved.raw, p_from_direct.raw);
+    try testing.expectEqual(p_before_canon, mlx.engine.pipelinesMade().count);
 }

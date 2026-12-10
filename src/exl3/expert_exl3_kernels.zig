@@ -1593,6 +1593,7 @@ pub const DenseI8Args = struct {
     out_dim: c_int,
     rate: exl3.Rate,
     inv_sw_h_bits: u16,
+    dec: exl3.Decode = .mul1,
 };
 
 pub fn validateDenseI8Args(x: PreparedI8, trellis: mlx.mlx_array, columns: ?TileView) !DenseI8Args {
@@ -1617,7 +1618,7 @@ pub fn validateDenseI8ArgsFor(x: PreparedI8, trellis: mlx.mlx_array, columns: ?T
     if (tsh[1] * 16 != in_dim or xssh[0] != total_rows or xssh[1] * 128 != in_dim) return error.BadExl3Shape;
     if (@rem(out_dim, 128) != 0 or !gemmNaxOn()) return error.BadExl3Shape;
     const ws = exl3.int8WeightScale(dec, rate) orelse return error.BadExl3Shape;
-    return .{ .groups = groups, .total_rows = total_rows, .rows = rows, .in_dim = in_dim, .out_dim = out_dim, .rate = rate, .inv_sw_h_bits = ws.inv_sw_h_bits };
+    return .{ .groups = groups, .total_rows = total_rows, .rows = rows, .in_dim = in_dim, .out_dim = out_dim, .rate = rate, .inv_sw_h_bits = ws.inv_sw_h_bits, .dec = dec };
 }
 
 /// Decode-once `BM=64, BN=128` 8-SG dense INT8 NAX GEMM returning `inner: float16 [G*rows, out_dim]`.
@@ -1657,7 +1658,7 @@ pub fn innerDenseNaxI8FastW(s: mlx.mlx_stream, x: PreparedI8, a: DenseI8Args, w:
     };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, a.groups));
     const out = try applyUnary(s, k, &.{ x.q, x.scales, w }, cfg);
-    logFunnel(activeDecode(), funnelReads(a.rate.n), a.rate.n, .nax, .int8);
+    logFunnel(a.dec, funnelReads(a.rate.n), a.rate.n, .nax, .int8);
     gemm_nax_worked = true;
     return out;
 }
@@ -1673,12 +1674,25 @@ pub fn denseNaxI8FastFused(
     out_dt: mlx.mlx_dtype,
     row_major_out: bool,
 ) !mlx.mlx_array {
+    return denseNaxI8FastFusedFor(s, x, trellis, svh, columns, out_dt, row_major_out, activeDecode());
+}
+
+pub fn denseNaxI8FastFusedFor(
+    s: mlx.mlx_stream,
+    x: PreparedI8,
+    trellis: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    columns: ?TileView,
+    out_dt: mlx.mlx_dtype,
+    row_major_out: bool,
+    dec: exl3.Decode,
+) !mlx.mlx_array {
     const scope = host_side.enter(s);
     defer scope.end();
-    const a = try validateDenseI8Args(x, trellis, columns);
+    const a = try validateDenseI8ArgsFor(x, trellis, columns, dec);
     const svh_sh = mlx.getShape(svh);
     if (mlx.mlx_array_dtype(svh) != .float16 or svh_sh.len != 2 or svh_sh[0] != a.groups or svh_sh[1] != a.out_dim) return error.BadExl3Shape;
-    const w = try decodeDenseI8(s, trellis, columns);
+    const w = try decodeDenseI8For(s, trellis, columns, dec);
     defer _ = mlx.mlx_array_free(w);
     return denseNaxI8FastFusedW(s, x, a, w, svh, out_dt, row_major_out);
 }
@@ -1716,7 +1730,7 @@ pub fn denseNaxI8FastFusedW(s: mlx.mlx_stream, x: PreparedI8, a: DenseI8Args, w:
     };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, a.groups));
     const out = try applyUnary(s, k, &.{ x.q, x.scales, w, svh }, cfg);
-    logFunnel(activeDecode(), funnelReads(a.rate.n), a.rate.n, .nax, .int8);
+    logFunnel(a.dec, funnelReads(a.rate.n), a.rate.n, .nax, .int8);
     gemm_nax_worked = true;
     return out;
 }
