@@ -799,7 +799,7 @@ async function runResearchTurn(model, messages, signal, tools, vision, directory
     const keepTop = scroll ? scroll.scrollTop : scroller.scrollTop;
     const toBottom = scroll ? scroll.atBottom : isChatAtBottom(scroller);
     try {
-      if (message.role === "assistant") $("chatMessages").querySelector(".msg.last")?.classList.remove("last");
+      $("chatMessages").querySelector(".msg.last")?.classList.remove("last");
       const node = appendMessageNode(message, { last: message.role === "assistant", toolCall });
       if (node) node.dataset.mi = String(index);
     } catch {

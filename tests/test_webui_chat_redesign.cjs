@@ -742,6 +742,39 @@ function main() {
     assert.equal(tblHost.querySelectorAll('td').length, 4);
     assert.equal(tblHost.querySelectorAll('td')[3].textContent, '4');
 
+    // Indented code blocks: 4 spaces / tab, blank lines kept inside, trailing blanks trimmed, prefix stripped
+    const mdHost = (src) => { const h = sWin.el('div'); h.appendChild(sCtx.renderMarkdown(src)); return h; };
+    const indented = mdHost('Intro\n\n    const a = 1;\n\n      const b = 2;\n\n\nAfter');
+    assert.equal(indented.querySelectorAll('pre code').length, 1, '4-space indented lines render one code block');
+    assert.equal(indented.querySelector('pre code').textContent, 'const a = 1;\n\n  const b = 2;', 'prefix stripped, inner blanks kept, trailing blanks trimmed');
+    assert.equal(indented.querySelectorAll('p').length, 2, 'text before and after stays paragraphs');
+    assert.equal(mdHost('\tfoo()\n\t\tbar()').querySelector('pre code').textContent, 'foo()\n\tbar()', 'tab-indented lines render a code block');
+    assert.equal(mdHost('para\n    still para').querySelectorAll('pre').length, 0, 'indented line continuing a paragraph is not code');
+    assert.equal(mdHost('- a\n    - b').querySelectorAll('pre').length, 0, 'nested list item is not indented code');
+
+    // Fenced code nested in list items renders a real code block inside the <li>, keeping text before and after
+    for (const [tag, marker] of [['ul', '-'], ['ol', '1.']]) {
+      const pad = ' '.repeat(marker.length + 1);
+      const nested = mdHost(`${marker} Before text\n${pad}\`\`\`js\n${pad}let x = 1;\n${pad}\`\`\`\n${pad}After text\n${marker === '-' ? '-' : '2.'} Second`);
+      assert.equal(nested.querySelectorAll(tag).length, 1, `${tag}: one list`);
+      const items = nested.querySelectorAll('li');
+      assert.equal(items.length, 2, `${tag}: two items`);
+      assert.equal(items[0].querySelector('pre code').textContent, 'let x = 1;', `${tag}: fence is a code block inside the li`);
+      assert.ok(items[0].textContent.includes('Before text') && items[0].textContent.includes('After text'), `${tag}: text around the fence is preserved`);
+      assert.equal(items[1].querySelectorAll('pre').length, 0);
+    }
+    // A blank line before the nested fence keeps the item (and numbering) in one list
+    const gap = mdHost('1. First\n\n   ```\n   code\n\n   more\n   ```\n2. Second');
+    assert.equal(gap.querySelectorAll('ol').length, 1, 'blank line before nested fence does not split the list');
+    assert.equal(gap.querySelectorAll('li').length, 2);
+    assert.equal(gap.querySelectorAll('li')[0].querySelector('pre code').textContent, 'code\n\nmore');
+    // Unclosed nested fence at EOF terminates and renders what it has
+    const unclosed = mdHost('- item\n  ```py\n  print(1)\n\n  print(2)');
+    assert.equal(unclosed.querySelector('li pre code').textContent, 'print(1)\n\nprint(2)', 'unclosed nested fence runs to EOF');
+    assert.equal(mdHost('- item\n  ```').querySelectorAll('li pre').length, 1, 'fence opener as last line terminates');
+    const manyBlank = mdHost('- a' + '\n'.repeat(20000) + 'tail');
+    assert.equal(manyBlank.querySelectorAll('li').length, 1, 'long blank runs after a list item stay linear');
+
     // Verify incremental createStreamingView: frozen blocks stay identical across frames, open fences never split
     const view = sCtx.createStreamingView();
     const flushRaf = () => { const q = rafQueue; rafQueue = []; for (const fn of q) fn(); };
@@ -889,6 +922,39 @@ function main() {
       assert.equal(appended[1].role, 'tool');
       assert.equal(appended[1].node.dataset.mi, '2', 'tool node.dataset.mi matches index 2');
       assert.equal(appended[1].toolCall?.id, 'tc1');
+
+      // .msg.last must never go stale: assistant -> tool -> assistant -> tool leaves it only on the newest assistant, and none after a tool
+      const lastChat = { id: 't2', messages: [{ role: 'user', content: 'hi' }] };
+      const lastHost = streamDoc.getElementById('chatMessages');
+      lastHost.replaceChildren();
+      const lastCounts = [];
+      const lWin = {
+        ...rWin,
+        currentChat: lastChat,
+        appendMessageNode: (msg, opts) => {
+          const node = sWin.el('div', `msg ${msg.role}${opts?.last ? ' last' : ''}`);
+          lastHost.appendChild(node);
+          lastCounts.push({ role: msg.role, last: lastHost.querySelectorAll('.msg.last').length, onNew: node.classList.contains('last') });
+          return node;
+        },
+        streamReply: (() => {
+          let round = 0;
+          return async () => {
+            round += 1;
+            if (round <= 2) return { text: `Step ${round}`, reasoning: '', meta: null, tool_calls: [{ id: `tc${round}`, type: 'function', function: { name: 'read_file', arguments: '{}' } }] };
+            return { text: 'Done', reasoning: '', meta: null, tool_calls: [] };
+          };
+        })(),
+      };
+      lWin.window = lWin;
+      const lCtx = vm.createContext(lWin);
+      vm.runInContext(mainScript.slice(outStart, outEnd), lCtx);
+      vm.runInContext(mainScript.slice(loopStart, loopEnd), lCtx);
+      await lCtx.runResearchTurn('m', lastChat.messages, { aborted: false }, [{ type: 'function', function: { name: 'read_file' } }], false, '/tmp', false);
+      assert.deepEqual(lastCounts.map((c) => c.role), ['assistant', 'tool', 'assistant', 'tool']);
+      assert.deepEqual(lastCounts.map((c) => c.last), [1, 0, 1, 0], 'at most one .msg.last, never left on an intermediate assistant after a tool message');
+      assert.deepEqual(lastCounts.map((c) => c.onNew), [true, false, true, false], 'only assistant nodes are created as last');
+      assert.equal(lastHost.querySelectorAll('.msg.last').length, 0, 'no stale .msg.last after a tool round');
 
       // 7. Verify imagePreviewCache 24 MiB byte-capped LRU & promise-ref drop on settle
       const imgStart = mainScript.indexOf('const imagePreviewCache =');

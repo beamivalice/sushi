@@ -501,7 +501,12 @@ function readList(lines, start, parentIndent, depth = 0, opts = null) {
     }
     item.appendChild(inlineNodes(task ? task[2] : itemMatch[3], opts));
     index += 1;
-    while (index < lines.length && indentOf(lines[index]) >= base + 2) {
+    // Blank lines stay inside the item when its indented content resumes after them (e.g. a fence after a gap).
+    for (;;) {
+      let at = index;
+      while (at < lines.length && !lines[at].trim()) at += 1;
+      if (at >= lines.length || indentOf(lines[at]) < base + 2) break;
+      index = at;
       const next = lines[index];
       const fence = next.match(FENCE_OPEN);
       if (fence) {
@@ -537,6 +542,22 @@ function renderMarkdown(text, opts = null) {
       const block = readFence(lines, index, fence);
       host.appendChild(block.node);
       frame.index = block.next;
+      continue;
+    }
+    // Four spaces or a tab open an indented code block; it runs through blank lines until a less-indented line.
+    if ((line.startsWith("    ") || line[0] === "\t") && line.trim()) {
+      const code = [];
+      let end = index;
+      while (index < lines.length) {
+        const row = lines[index];
+        const deep = row.startsWith("    ") || row[0] === "\t";
+        if (row.trim() && !deep) break;
+        code.push(deep ? row.slice(row[0] === "\t" ? 1 : 4) : "");
+        index += 1;
+        if (row.trim()) end = index;
+      }
+      host.appendChild(codeBlockNode("", code.slice(0, end - frame.index).join("\n")));
+      frame.index = index;
       continue;
     }
     const heading = line.match(/^(#{1,6})\s+(.*)$/);
