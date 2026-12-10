@@ -108,7 +108,7 @@ pub fn LoadRequestFor(comptime FitResolver: type) type {
         expert_cache_fit_resolver: ?FitResolver = null,
         ssm_checkpoint_stride: u32 = 0,
         ssm_checkpoint_max: u32 = 16,
-        tokenize_cache_entries: u32 = 4,
+        tokenize_cache_entries: u32 = 32,
 
         /// Victims to evict before the load (already `.evicting`, refcount == 0).
         evict_entries: []*LoadedModel = &.{},

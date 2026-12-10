@@ -767,6 +767,99 @@ pub fn modelFingerprintWithLayout(allocator: std.mem.Allocator, io: std.Io, mode
     return modelFingerprintFor(allocator, io, model_dir, layout, null);
 }
 
+/// Hash a JSON value in canonical form (sorted object keys, normalized numbers, whitespace-independent)
+/// so formatting or key-order changes in `--config-overrides` do not orphan SSD prefix caches.
+fn hashCanonicalJsonValue(h: *std.hash.XxHash64, arena: std.mem.Allocator, val: std.json.Value) !void {
+    switch (val) {
+        .null => h.update("N"),
+        .bool => |b| h.update(if (b) "T" else "F"),
+        .integer => |n| {
+            // Normalize numbers through f64 when exact ([-2^53, 2^53]) so `4` and `4.0` hash identically.
+            const max_exact_f64: i64 = @as(i64, 1) << 53;
+            if (n >= -max_exact_f64 and n <= max_exact_f64) {
+                const f: f64 = @floatFromInt(n);
+                const bits: u64 = @bitCast(if (f == 0.0) @as(f64, 0.0) else f);
+                h.update("D");
+                h.update(std.mem.asBytes(&bits));
+            } else {
+                h.update("I");
+                h.update(std.mem.asBytes(&n));
+            }
+        },
+        .float => |f| {
+            const norm: f64 = if (f == 0.0) 0.0 else f;
+            const bits: u64 = @bitCast(norm);
+            h.update("D");
+            h.update(std.mem.asBytes(&bits));
+        },
+        .number_string => |s| {
+            if (std.fmt.parseFloat(f64, s)) |f| {
+                const norm: f64 = if (f == 0.0) 0.0 else f;
+                const bits: u64 = @bitCast(norm);
+                h.update("D");
+                h.update(std.mem.asBytes(&bits));
+            } else |_| {
+                h.update("U");
+                const len: u64 = s.len;
+                h.update(std.mem.asBytes(&len));
+                h.update(s);
+            }
+        },
+        .string => |s| {
+            h.update("S");
+            const len: u64 = s.len;
+            h.update(std.mem.asBytes(&len));
+            h.update(s);
+        },
+        .array => |arr| {
+            h.update("[");
+            const len: u64 = arr.items.len;
+            h.update(std.mem.asBytes(&len));
+            for (arr.items) |item| try hashCanonicalJsonValue(h, arena, item);
+            h.update("]");
+        },
+        .object => |obj| {
+            h.update("{");
+            const keys = try arena.alloc([]const u8, obj.count());
+            var ki: usize = 0;
+            var it = obj.iterator();
+            while (it.next()) |entry| : (ki += 1) keys[ki] = entry.key_ptr.*;
+            std.mem.sort([]const u8, keys, {}, struct {
+                fn less(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.less);
+            const len: u64 = keys.len;
+            h.update(std.mem.asBytes(&len));
+            for (keys) |k| {
+                h.update("K");
+                const klen: u64 = k.len;
+                h.update(std.mem.asBytes(&klen));
+                h.update(k);
+                try hashCanonicalJsonValue(h, arena, obj.get(k).?);
+            }
+            h.update("}");
+        },
+    }
+}
+
+/// Mix `--config-overrides` into `h` canonically (whitespace & key-order independent; empty `{}` is a no-op).
+fn hashCanonicalConfigOverrides(h: *std.hash.XxHash64, allocator: std.mem.Allocator, raw: []const u8) void {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, aa, trimmed, .{}) catch {
+        h.update(trimmed);
+        return;
+    };
+    if (doc == .object and doc.object.count() == 0) return;
+    hashCanonicalJsonValue(h, aa, doc) catch {
+        h.update(trimmed);
+    };
+}
+
 /// `yarn_factor` is the per-model RoPE override the model's config was parsed with: stored KV is only valid under the
 /// RoPE that computed it, as with the global `--config-overrides`.
 pub fn modelFingerprintFor(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, layout: ?[]const u8, yarn_factor: ?u8) ![]u8 {
@@ -813,7 +906,7 @@ pub fn modelFingerprintFor(allocator: std.mem.Allocator, io: std.Io, model_dir: 
     }.less);
     for (names.items) |name| fingerprintFile(&h, io, dir, name);
     fingerprintFile(&h, io, dir, "ngram_table.bin");
-    if (setting_source.getConfigOverrides()) |raw| h.update(raw);
+    if (setting_source.getConfigOverrides()) |raw| hashCanonicalConfigOverrides(&h, allocator, raw);
     if (yarn_factor) |f| h.update(&[_]u8{ 'y', f });
     if (layout) |tag| h.update(tag);
     return std.fmt.allocPrint(allocator, "{x:0>16}", .{h.final()});
@@ -977,14 +1070,25 @@ test "modelFingerprint: rolls with --config-overrides" {
     defer testing.allocator.free(fp_again);
     try testing.expectEqualStrings(fp_over, fp_again);
 
-    // Raw-bytes pin: a whitespace-different spelling of the same JSON is a
-    // different fingerprint (canonicalizing would hide a YaRN boot restoring
-    // an unscaled SSD prefix if the override was re-spelled).
-    const yarn_ws = "{\"text_config\": {\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0}}}";
+    // Canonical JSON hashing: whitespace, key-order, and int-vs-float spelling of identical JSON
+    // produce the EXACT same fingerprint so cosmetic formatting changes never orphan SSD caches,
+    // while any value change still produces a distinct fingerprint.
+    const yarn_ws = "{\"text_config\": {\"rope_parameters\": {\"factor\": 4, \"rope_type\": \"yarn\"}}}";
     setting_source.setConfigOverrides(yarn_ws);
     const fp_ws = try modelFingerprint(testing.allocator, io, dir_a);
     defer testing.allocator.free(fp_ws);
-    try testing.expect(!std.mem.eql(u8, fp_over, fp_ws));
+    try testing.expectEqualStrings(fp_over, fp_ws);
+
+    const yarn_diff = "{\"text_config\":{\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":2.0}}}";
+    setting_source.setConfigOverrides(yarn_diff);
+    const fp_diff = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(fp_diff);
+    try testing.expect(!std.mem.eql(u8, fp_over, fp_diff));
+
+    setting_source.setConfigOverrides(" { } ");
+    const fp_empty = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(fp_empty);
+    try testing.expectEqualStrings(fp_none, fp_empty);
 }
 
 test "modelFingerprint: a per-model YaRN factor gets its own namespace, and no factor leaves the fingerprint as it was" {

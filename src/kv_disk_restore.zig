@@ -37,6 +37,10 @@ const commonPrefixLen = types.commonPrefixLen;
 pub const PointSink = struct {
     ctx: *anyopaque,
     dest: *const fn (ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) anyerror!?[]u8,
+    /// Optional alternate snapshot layer count accepted from the point file (e.g. DSV4.1 with vs without DSpark stages).
+    alt_n_layers: ?usize = null,
+    /// Optional metadata callback invoked once the point file's `layers` header is validated.
+    on_meta: ?*const fn (ctx: *anyopaque, file_layers: usize) anyerror!void = null,
 };
 
 /// A read's stream, and the handles a read makes without one (maps, vectors) on that stream's side until `end`. Every
@@ -73,6 +77,8 @@ pub const PointRead = struct {
     divs: []const u32,
     span: u32,
     n_layers: usize,
+    /// Validated layer count declared in the point file's header (equals `n_layers` or `sink.alt_n_layers`).
+    file_layers: usize = 0,
     /// The row segments the point leans on, from its file's `grown`; null until its metadata is read.
     grown: ?u32 = null,
     /// The segment being read (1-based), 0 for the point's own file.
@@ -82,7 +88,12 @@ pub const PointRead = struct {
         const r: *PointRead = @ptrCast(@alignCast(ctx));
         if (r.segment > 0) return;
         const layers = metaValue(pairs, "layers") orelse return error.DiskCacheCorruptSsm;
-        if ((std.fmt.parseInt(usize, layers, 10) catch return error.DiskCacheCorruptSsm) != r.n_layers) return error.DiskCacheSsmLayerMismatch;
+        const recorded = std.fmt.parseInt(usize, layers, 10) catch return error.DiskCacheCorruptSsm;
+        if (recorded != r.n_layers and (r.sink.alt_n_layers == null or recorded != r.sink.alt_n_layers.?)) {
+            return error.DiskCacheSsmLayerMismatch;
+        }
+        r.file_layers = recorded;
+        if (r.sink.on_meta) |cb| try cb(r.sink.ctx, recorded);
         const k = metaValue(pairs, "grown") orelse "0";
         r.grown = std.fmt.parseInt(u32, k, 10) catch return error.DiskCacheCorruptSsm;
     }
@@ -94,7 +105,8 @@ pub const PointRead = struct {
         const li = std.fmt.parseInt(usize, t.key[1..dot], 10) catch return error.DiskCacheCorruptSsm;
         const name = t.key[dot + 1 ..];
         const field: u1 = if (std.mem.eql(u8, name, "conv")) 0 else if (std.mem.eql(u8, name, "ssm")) 1 else return error.DiskCacheCorruptSsm;
-        if (li >= r.n_layers) return error.DiskCacheCorruptSsm;
+        const max_layers = if (r.file_layers > 0) r.file_layers else r.n_layers;
+        if (li >= max_layers) return error.DiskCacheCorruptSsm;
         // A growing array's rows past the segments sit in the point's own file (`encodePoint`); a fixed one is whole.
         const div: u32 = if (li < r.divs.len) r.divs[li] else 0;
         const grows = div > 0 and r.span % div == 0 and t.shape.len == 2 and t.shape[0] > 0;
@@ -152,12 +164,12 @@ pub fn bestMatchEntries(
     quant: kv_quant.KVQuantConfig,
     media: MediaLimits,
 ) ?Match {
+    _ = has_tools;
     var best_idx: ?usize = null;
     var best_usable: u32 = 0;
     for (entries, 0..) |*e, i| {
         if (e.poisoned) continue; // a failed write killed it: this is a MISS
         if (e.rings.len > 0) continue; // its chunks lack the ringed layers: `bestRingMatch`
-        if (e.has_tools != has_tools) continue;
         if (!std.meta.eql(e.quant, quant)) continue;
         const cap = media.at(e) orelse continue;
         const shared = commonPrefixLen(e.tokens, prompt_ids);
@@ -185,10 +197,10 @@ pub fn bestHybridMatchEntries(
     limit: u32,
     media: MediaLimits,
 ) ?HybridMatch {
+    _ = has_tools;
     var best: ?HybridMatch = null;
     for (entries, 0..) |*e, i| {
         if (e.poisoned) continue; // a failed write killed it: this is a MISS
-        if (e.has_tools != has_tools) continue;
         if (!std.meta.eql(e.quant, quant)) continue;
         const cap = media.at(e) orelse continue;
         const shared = commonPrefixLen(e.tokens, prompt_ids);
@@ -212,10 +224,10 @@ pub fn bestRingMatchEntries(
     window: u32,
     media: MediaLimits,
 ) ?RingMatch {
+    _ = has_tools;
     var best: ?RingMatch = null;
     for (entries, 0..) |*e, i| {
         if (e.poisoned or e.rings.len == 0) continue;
-        if (e.has_tools != has_tools) continue;
         if (!std.meta.eql(e.quant, quant)) continue;
         const cap = media.at(e) orelse continue;
         const usable: u32 = @intCast(@min(@min(commonPrefixLen(e.tokens, prompt_ids), e.kv_len), @min(@as(usize, limit), @as(usize, cap))));
@@ -243,10 +255,10 @@ pub fn ringPointsHeldEntries(
     held: []bool,
     media: MediaLimits,
 ) void {
+    _ = has_tools;
     @memset(held, false);
     for (entries) |*e| {
         if (e.poisoned or e.rings.len == 0) continue;
-        if (e.has_tools != has_tools) continue;
         if (!std.meta.eql(e.quant, quant)) continue;
         const cap = media.at(e) orelse continue;
         const common = @min(commonPrefixLen(e.tokens, tokens), @as(usize, cap));

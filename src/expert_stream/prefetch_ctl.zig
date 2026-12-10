@@ -350,11 +350,19 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
             pf.quiesce();
         }
 
-        /// Pick-score penalty (`--expert-cache-bias`) for prefetch ranking; false when bias is off or a job owns the layer.
+        /// Pick-score penalty (`--expert-cache-bias`) for prefetch ranking; falls back to the last committed
+        /// `spec_host` snapshot while a prefetch job owns the layer so speculative ranking stays bias-consistent.
         pub fn prefetchPenalty(self: *Engine, layer_index: u16, out: []f32) bool {
             if (!(self.cache_bias > 0) or layer_index >= self.layers.len) return false;
             if (self.prefetcher) |pf| {
-                if (pf.isLayerBusy(layer_index)) return false;
+                if (pf.isLayerBusy(layer_index)) {
+                    const layer = &self.layers[layer_index];
+                    if (layer.spec_host.len == out.len and layer.spec_host.len > 0) {
+                        @import("../expert_plan.zig").biasPenalty(layer.spec_host, self.cache_bias, out);
+                        return true;
+                    }
+                    return false;
+                }
             }
             return self.cachePenaltyHost(layer_index, out) catch false;
         }

@@ -25,7 +25,7 @@ const http_conn = @import("http_conn.zig");
 const Conn = http_conn.Conn;
 
 /// Default entry count of the per-model tokenized-prompt cache.
-pub const tokenize_cache_entries: u32 = 4;
+pub const tokenize_cache_entries: u32 = 32;
 
 /// Sampling-default resolution chain: request body > CLI launch flag >
 /// model generation_config.json > hardcoded fallback. An explicit request
@@ -104,7 +104,7 @@ pub fn cachedFormatChat(
 ) ![]u32 {
     const cache_ptr: ?*tokenize_cache_mod.TokenizeCache = if (lm.tokenize_cache) |*tc| tc else null;
     const key_opt: ?tokenize_cache_mod.TokenizeCache.Key = if (cache_ptr) |cache|
-        try tokenize_cache_mod.TokenizeCache.keyForCapped(allocator, messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final, chat_config.preserve_thinking, cache.max_entry_bytes)
+        try tokenize_cache_mod.TokenizeCache.keyForCapped(allocator, messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final, chat_config.preserve_thinking, @min(cache.max_entry_bytes, cache.max_key_bytes))
     else
         null;
     defer if (key_opt) |key| allocator.free(key.bytes);

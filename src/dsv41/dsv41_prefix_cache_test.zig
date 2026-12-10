@@ -1637,10 +1637,11 @@ test "DeepSeek SSD tier: the namespace names the layout and another layout's ent
     cfg.stream_mtp_head = true;
     const tag = cfg.cacheLayoutNamespace() orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings(dsv41_prefix.namespaceTag(cfg.drafterOn()), tag);
-    try testing.expect(!std.mem.eql(u8, dsv41_prefix.namespaceTag(true), dsv41_prefix.namespaceTag(false)));
+    // C2: DSpark on/off share canonical trunk namespace ("dsv41-state-v6").
+    try testing.expectEqualStrings(dsv41_prefix.namespaceTag(true), dsv41_prefix.namespaceTag(false));
     const a = try disk_placement.modelFingerprintWithLayout(testing.allocator, io, dir, dsv41_prefix.namespaceTag(true));
     defer testing.allocator.free(a);
-    const b = try disk_placement.modelFingerprintWithLayout(testing.allocator, io, dir, dsv41_prefix.namespaceTag(false));
+    const b = try disk_placement.modelFingerprintWithLayout(testing.allocator, io, dir, "dsv41-state-v6-simd");
     defer testing.allocator.free(b);
     try testing.expect(!std.mem.eql(u8, a, b));
 

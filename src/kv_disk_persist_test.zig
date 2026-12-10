@@ -2230,9 +2230,18 @@ test "DiskTier budget: the cap is measured in bytes on the volume, so two record
     defer tier.deinit();
     tier.ssd_first = true;
     tier.armTestSpace(1024 * 1024 * 1024 * 1024, 2048 * 1024 * 1024 * 1024);
-    // The same rows under two keys: no chunk is linked, and the layer stores their equal blocks once.
+    // The same rows under two keys (distinct vision_key with media_start=0 prevents chunk linking):
+    // the layer stores their equal blocks once.
     _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &toks.a, false, null, s);
-    _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &toks.a, true, null, s);
+    _ = try tier.appendCommitWith(.{
+        .kv_entries = cache.entries,
+        .step = cache.step,
+        .config = cache.config,
+        .tokens = &toks.a,
+        .has_tools = false,
+        .vision_key = 0x1,
+        .media_start = 0,
+    }, s, .{});
     try testing.expectEqual(@as(usize, 2), tier.entryCount());
     try testing.expect(tier.budgetBytes() < tier.total_bytes);
     tier.max_bytes = tier.total_bytes - 1;

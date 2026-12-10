@@ -139,8 +139,9 @@ test "DiskTier: chunked commit + restore round-trips exact KV, step, offsets" {
         }
     }
 
-    // Mismatched key never matches.
-    try testing.expect(tier2.bestMatch(&tokens, true, kv_quant.KVQuantConfig.dense, .{}) == null);
+    // C1: toggling has_tools still hits; mismatched quant config never matches.
+    const tools_m = tier2.bestMatch(&tokens, true, kv_quant.KVQuantConfig.dense, .{});
+    try testing.expect(tools_m != null and tools_m.?.usable == tokens.len);
     try testing.expect(tier2.bestMatch(&tokens, false, kv_quant.KVQuantConfig.affine(4), .{}) == null);
 }
 
@@ -2064,4 +2065,44 @@ test "R2D-01: Reading.end does not free a borrowed arrays_on MLX stream" {
     const rd_owned = kv_disk_restore.reading(null);
     rd_owned.end();
     try testing.expectEqual(before_owned + 2, mlx.calls.load(.monotonic));
+}
+
+test "C1: DiskTier bestMatchEntries and restorePrefixInto hit 100% across has_tools toggle" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-c1-tools-toggle", 0, 128);
+    defer tier.deinit();
+
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try fillCache(&cache, s, 2, 512, 8, 1.5, .float32);
+    var tokens: [512]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 33);
+    // Commit with has_tools = true
+    _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, true, null, s);
+
+    // Follow-up queries toggling has_tools false/true must achieve 100% hit rate (39/39) and exact KV restore.
+    var follow: [544]u32 = undefined;
+    @memcpy(follow[0..512], &tokens);
+    for (follow[512..], 0..) |*t, i| t.* = @intCast(9000 + i);
+    var hits: usize = 0;
+    for (0..39) |turn| {
+        const want_tools = (turn % 2) == 1;
+        if (tier.bestMatch(&follow, want_tools, cache.config, .{})) |m| {
+            try testing.expectEqual(@as(u32, 512), m.usable);
+            hits += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 39), hits);
+
+    var restored = try KVCache.init(testing.allocator, 2);
+    defer restored.deinit();
+    const m = tier.bestMatch(&follow, false, cache.config, .{}).?;
+    try tier.restorePrefixInto(&restored, m.idx, m.usable, s);
+    try testing.expectEqual(@as(usize, 512), restored.step);
 }

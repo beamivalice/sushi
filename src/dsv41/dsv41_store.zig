@@ -37,6 +37,7 @@ pub const narrow_cap: usize = @max(cfg_mod.verify_rows, @as(usize, @intCast(exl3
 /// Maximum rows of one speculative-routed pass (`specOn` / `specOnRows` disable route-spec past `DECODE_ROWS_MAX`).
 pub const spec_cap: usize = @max(cfg_mod.verify_rows, exl3.kernels.DECODE_ROWS_MAX);
 
+pub const ring_slack: usize = cfg_mod.ring_slack;
 /// Maximum rows of a single request's attention segment (`<= ring_slack` joined, `<= verify_rows` solo).
 pub const slot_row_cap: usize = @max(cfg_mod.verify_rows, cfg_mod.ring_slack);
 
@@ -332,6 +333,33 @@ pub const Ring = struct {
             _ = mlx.mlx_array_free(self.buf.array);
             self.buf = next;
             try next.landed(s);
+            done += run;
+        }
+    }
+
+    /// Remaps live ring rows for positions `[pos - min(pos, min(src_cap, dst_cap)), pos)` from a
+    /// host ring buffer of capacity `src_cap` into a host ring buffer of capacity `dst_cap`, zeroing unused rows.
+    pub fn remapHostBytes(dst: []u8, dst_cap: usize, src: []const u8, src_cap: usize, pos: usize) void {
+        if (dst_cap == 0 or src_cap == 0) return;
+        const row_bytes = dst.len / dst_cap;
+        std.debug.assert(dst.len == dst_cap * row_bytes);
+        std.debug.assert(src.len == src_cap * row_bytes);
+        if (dst_cap == src_cap) {
+            @memcpy(dst, src);
+            return;
+        }
+        @memset(dst, 0);
+        const keep_n = @min(pos, @min(src_cap, dst_cap));
+        const first = pos - keep_n;
+        var done: usize = 0;
+        while (done < keep_n) {
+            const src_slot = (first + done) % src_cap;
+            const dst_slot = (first + done) % dst_cap;
+            const run = @min(keep_n - done, @min(src_cap - src_slot, dst_cap - dst_slot));
+            @memcpy(
+                dst[dst_slot * row_bytes ..][0 .. run * row_bytes],
+                src[src_slot * row_bytes ..][0 .. run * row_bytes],
+            );
             done += run;
         }
     }
@@ -2292,4 +2320,37 @@ test "dsv41 store: pinFixedSlot swaps matching sole owners zero-copy, viewFixed 
     try testing.expectEqual(cur_live, mlx.engine.storePointer(live_slot.?));
     try testing.expectEqual(fb_ptr, mlx.engine.storePointer(fb_slot.?));
     try testing.expectEqual(fb_ptr, mlx.engine.storePointer(fb_view));
+}
+
+test "C2: Ring.remapHostBytes preserves bit-exact live window rows across window <-> window+ring_slack" {
+    const row_bytes: usize = 8; // one u64 tag per row
+    const win: usize = 16;
+    const slack: usize = 6;
+    const cap_lo = win;
+    const cap_hi = win + slack;
+
+    for ([_]usize{ 0, 1, 5, win - 1, win, win + 3, cap_hi, cap_hi + 7, 1000 }) |pos| {
+        // Populate ring of cap_hi with position tag `p + 1` at `p % cap_hi`.
+        var hi_buf: [cap_hi * row_bytes]u8 = @splat(0);
+        var lo_buf: [cap_lo * row_bytes]u8 = @splat(0);
+        const keep = @min(pos, win);
+        const first = pos - keep;
+        for (first..pos) |p| {
+            const val: u64 = @intCast(p + 1);
+            std.mem.writeInt(u64, hi_buf[(p % cap_hi) * row_bytes ..][0..8], val, .little);
+        }
+        // Remap cap_hi -> cap_lo (dspark=true -> dspark=false)
+        Ring.remapHostBytes(&lo_buf, cap_lo, &hi_buf, cap_hi, pos);
+        for (first..pos) |p| {
+            const got = std.mem.readInt(u64, lo_buf[(p % cap_lo) * row_bytes ..][0..8], .little);
+            try testing.expectEqual(@as(u64, @intCast(p + 1)), got);
+        }
+        // Remap back cap_lo -> cap_hi (dspark=false -> dspark=true)
+        var hi_roundtrip: [cap_hi * row_bytes]u8 = @splat(0xAA);
+        Ring.remapHostBytes(&hi_roundtrip, cap_hi, &lo_buf, cap_lo, pos);
+        for (first..pos) |p| {
+            const got = std.mem.readInt(u64, hi_roundtrip[(p % cap_hi) * row_bytes ..][0..8], .little);
+            try testing.expectEqual(@as(u64, @intCast(p + 1)), got);
+        }
+    }
 }

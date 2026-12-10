@@ -171,14 +171,25 @@ pub fn BorrowFor(comptime Deps: type) type {
             if (layer.borrowed) return 0;
             self.drainPendingReaders();
             _ = mlx.mlx_synchronize(self.s);
-            var saved: std.ArrayList(u16) = .empty;
-            errdefer saved.deinit(self.allocator);
+            const SavedEntry = struct { expert: u16, age: u64 };
+            var ranked: std.ArrayList(SavedEntry) = .empty;
+            defer ranked.deinit(self.allocator);
             for (gl.caches[0..gl.caches_made], 0..) |*cache, g| {
-                for (cache.slot_to_expert, cache.ready) |expert, ready| {
-                    if (ready and expert != std.math.maxInt(u16)) try saved.append(self.allocator, @intCast(gl.groups.base[g] + expert));
+                for (cache.slot_to_expert, cache.ready, cache.ages) |expert, ready, age| {
+                    if (ready and expert != std.math.maxInt(u16)) {
+                        try ranked.append(self.allocator, .{ .expert = @intCast(gl.groups.base[g] + expert), .age = age });
+                    }
                 }
             }
-            layer.saved = try saved.toOwnedSlice(self.allocator);
+            // Preserve SLRU/recency order (oldest probationary first, hottest protected last) across borrow/restore.
+            std.mem.sort(SavedEntry, ranked.items, {}, struct {
+                fn less(_: void, a: SavedEntry, b: SavedEntry) bool {
+                    return a.age < b.age;
+                }
+            }.less);
+            const saved = try self.allocator.alloc(u16, ranked.items.len);
+            for (ranked.items, saved) |entry, *dst| dst.* = entry.expert;
+            layer.saved = saved;
             const before = Deps.lentReading();
             const freed = dropPool(self, layer, gl);
             // Measured as the pool leaves, so every exit that leaves the layer released publishes it, stranded included.

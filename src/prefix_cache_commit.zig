@@ -167,7 +167,7 @@ pub fn donorShared(
     media_chain: []const MediaSpan,
     quant_config: kv_quant.KVQuantConfig,
 ) ?usize {
-    if (e.has_tools != has_tools) return null;
+    _ = has_tools;
     if (!std.meta.eql(e.quant_config, quant_config)) return null;
     const limit = mediaShareLimit(e.vision_key, e.media_start, vision_key, media_start, media_chain) orelse return null;
     const max_shared = @min(@min(e.tokens.len, tokens.len), limit);
@@ -393,9 +393,9 @@ fn findReplaceTarget(
     quant_config: kv_quant.KVQuantConfig,
     commit_slot: ?usize,
 ) ?usize {
+    _ = has_tools;
     var replace_idx: ?usize = null;
     for (entries, 0..) |*e, i| {
-        if (e.has_tools != has_tools) continue;
         if (e.vision_key != eff_vision_key) continue;
         if (!std.meta.eql(e.quant_config, quant_config)) continue;
         // Never hijack another slot's checked-out entry when slot identity is known; prefer our own checkout.
@@ -1227,7 +1227,7 @@ fn entryPersistedDiskId(d: *const kv_disk_cache.DiskTier, e: *const Entry) ?u64 
         break :blk false;
     };
     for (d.entries.items) |*de| {
-        if (de.poisoned or de.has_tools != e.has_tools) continue;
+        if (de.poisoned) continue;
         if (!std.meta.eql(de.quant, e.quant_config)) continue;
         if (de.vision_key != media.key or de.media_start != media.start) continue;
         if (de.tokens.len < tokens.len or !std.mem.eql(u32, de.tokens[0..tokens.len], tokens)) continue;
@@ -2072,6 +2072,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 const replaced_id = e.id;
                 const replaced_gen = e.snapshot_gen;
                 e.last_used = replaced_used;
+                e.hit_count +|= 1;
                 self.disk_only_written_id = null;
                 self.disk_only_written_seq = 0;
                 self.current_kv_bytes += e.kv_bytes;
@@ -2548,9 +2549,9 @@ test "S4 findReplaceTarget: O(1) tail reject + SIMD commonPrefixLen matches scal
             quant_config: kv_quant.KVQuantConfig,
             commit_slot: ?usize,
         ) ?usize {
+            _ = has_tools;
             var replace_idx: ?usize = null;
             for (entries, 0..) |*e, i| {
-                if (e.has_tools != has_tools) continue;
                 if (e.vision_key != eff_vision_key) continue;
                 if (!std.meta.eql(e.quant_config, quant_config)) continue;
                 if (e.checkout) |c| {
