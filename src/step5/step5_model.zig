@@ -2,6 +2,8 @@
 //! per-request state, seats, live restore points, joined decode ticks, and multimodal splice.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
+const core = @import("../tensor/core.zig");
+const tp_mod = @import("../tp.zig");
 const log = @import("../log.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
@@ -2389,9 +2391,106 @@ pub const Model = struct {
         }
     }
 
+    /// True when a Cooler D97 planned load (`plans != null or recorded != null`) can dry-discover Metal PSOs
+    /// under `core.dry_makes = true` instead of executing real GPU forwards.
+    pub fn canDryWarm(self: *const Model) bool {
+        return api.isStream(self.s) and
+            (self.plans != null or self.recorded != null) and
+            !core.sealed and
+            !tp_mod.on() and
+            plan_api.session.mode == .off;
+    }
+
+    fn runDryStage(self: *Model, stage: *plan_api.DryStage, ctx: anytype, comptime body: anytype) !void {
+        const Wrap = struct { m: *Model, inner: @TypeOf(ctx) };
+        _ = try stage.run(Wrap{ .m = self, .inner = ctx }, struct {
+            fn run(w: Wrap) !void {
+                defer w.m.dropLastMoeAcc();
+                try body(w.inner);
+            }
+        }.run);
+    }
+
+    const WarmJoinedCtx = struct { m: *Model, rows: usize, kv: kv_quant.KVQuantConfig };
+    const WarmMtpCtx = struct { m: *Model, d: *const @import("step5_mtp.zig").Drafter, kv: kv_quant.KVQuantConfig };
+    const WarmGroupsDraftCtx = struct { m: *Model, d: *const @import("step5_mtp.zig").Drafter, rows: usize, kv: kv_quant.KVQuantConfig };
+
+    /// Runs all Step-5 arch warmup stages (`warmKernels`, `warmJoined`, and when present MTP `warmKernels` +
+    /// `warmJoinedGroups`): dry under `core.dry_makes = true` with per-stage `plan.DryStage` branch exploration on
+    /// unsealed D97 Cooler loads, and on the real GPU otherwise.
+    pub fn warmAll(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig, drafter: ?*const @import("step5_mtp.zig").Drafter) !void {
+        if (self.canDryWarm()) {
+            if (self.plans) |p| try p.host.releaseAliasLease();
+            const dry_guard = plan_api.DryMakesGuard.begin();
+            defer dry_guard.end();
+            var stage = plan_api.DryStage.init(self.gpa);
+            defer stage.deinit();
+            const made0 = core.pipelines;
+            const t0 = @import("../load_clock.zig").now();
+            try self.runDryStage(&stage, self, struct {
+                fn run(m: *Model) !void {
+                    try m.warmKernelsBody();
+                }
+            }.run);
+            try self.runDryStage(&stage, WarmJoinedCtx{ .m = self, .rows = rows, .kv = kv }, struct {
+                fn run(c: WarmJoinedCtx) !void {
+                    try c.m.warmJoinedBody(c.rows, c.kv);
+                }
+            }.run);
+            if (drafter) |d| {
+                try self.runDryStage(&stage, WarmMtpCtx{ .m = self, .d = d, .kv = kv }, struct {
+                    fn run(c: WarmMtpCtx) !void {
+                        try c.d.warmKernelsBody(c.m, c.kv);
+                    }
+                }.run);
+                try self.runDryStage(&stage, WarmJoinedCtx{ .m = self, .rows = rows, .kv = kv }, struct {
+                    fn run(c: WarmJoinedCtx) !void {
+                        try c.m.warmJoinedGroupsExtendBody(c.rows, c.kv);
+                    }
+                }.run);
+                try self.runDryStage(&stage, WarmGroupsDraftCtx{ .m = self, .d = d, .rows = rows, .kv = kv }, struct {
+                    fn run(c: WarmGroupsDraftCtx) !void {
+                        try c.m.warmJoinedGroupsDraftBody(c.rows, c.kv, c.d);
+                    }
+                }.run);
+            }
+            const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
+            log.info("[step5-warm] dry arch warm: {d} pipelines in {d} ms\n", .{ core.pipelines - made0, ms });
+            return;
+        }
+        try self.warmKernelsBody();
+        try self.warmJoinedBody(rows, kv);
+        if (drafter) |d| {
+            try d.warmKernelsBody(self, kv);
+            try self.warmJoinedGroupsExtendBody(rows, kv);
+            try self.warmJoinedGroupsDraftBody(rows, kv, d);
+        }
+    }
+
+    /// Standalone dry PSO discovery wrapper for `Drafter.warmKernels` when invoked directly on an unsealed D97 load.
+    pub fn warmMtpDry(self: *Model, d: *const @import("step5_mtp.zig").Drafter, kv: kv_quant.KVQuantConfig) !void {
+        if (self.plans) |p| try p.host.releaseAliasLease();
+        _ = try plan_api.runDryPasses(self.gpa, WarmMtpCtx{ .m = self, .d = d, .kv = kv }, struct {
+            fn run(c: WarmMtpCtx) !void {
+                defer c.m.dropLastMoeAcc();
+                try c.d.warmKernelsBody(c.m, c.kv);
+            }
+        }.run);
+    }
+
     fn seedWarmReq(self: *Model, req_: *Request) !void {
         const lent = self.lend(req_);
         defer lent.end();
+        if (core.dryOn()) {
+            const min_reach: usize = @max(self.config.sliding_window + 1, 512);
+            const reach: usize = if (self.config.max_position_embeddings > 0)
+                @min(self.config.max_position_embeddings, min_reach)
+            else
+                min_reach;
+            try self.dryState(1, reach);
+            if (self.keep_hidden) try self.dryHandover();
+            return;
+        }
         if (self.experts) |e| e.beginForward();
         defer if (self.experts) |e| e.finishForward(1);
         const logits = try self.forwardReadout(&.{0}, .last);
@@ -2399,14 +2498,15 @@ pub const Model = struct {
     }
 
     fn warmGroupRun(self: *Model, groups: []const Group, total_w: usize) !void {
+        const dry = core.dryOn();
         for ([_]bool{ false, true }) |nax| {
             if (nax and (total_w <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !exl3.kernels.gemmNaxOn())) continue;
             const push = self.pushRowsLmHeadNax(if (nax) true else null);
             defer push.end();
             const scope = try exl3.linear.GemmScope.begin();
             defer scope.end();
-            if (self.experts) |e| e.beginForward();
-            defer if (self.experts) |e| e.finishForward(total_w);
+            if (!dry) if (self.experts) |e| e.beginForward();
+            defer if (!dry) if (self.experts) |e| e.finishForward(total_w);
             const out = try self.extendGroups(groups);
             defer api.free(out);
             try api.eval(out);
@@ -2414,6 +2514,31 @@ pub const Model = struct {
     }
 
     pub fn warmJoinedGroups(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig, drafter: ?*const @import("step5_mtp.zig").Drafter) !void {
+        if (self.canDryWarm()) {
+            if (self.plans) |p| try p.host.releaseAliasLease();
+            const dry_guard = plan_api.DryMakesGuard.begin();
+            defer dry_guard.end();
+            var stage = plan_api.DryStage.init(self.gpa);
+            defer stage.deinit();
+            try self.runDryStage(&stage, WarmJoinedCtx{ .m = self, .rows = rows, .kv = kv }, struct {
+                fn run(c: WarmJoinedCtx) !void {
+                    try c.m.warmJoinedGroupsExtendBody(c.rows, c.kv);
+                }
+            }.run);
+            if (drafter) |d| {
+                try self.runDryStage(&stage, WarmGroupsDraftCtx{ .m = self, .d = d, .rows = rows, .kv = kv }, struct {
+                    fn run(c: WarmGroupsDraftCtx) !void {
+                        try c.m.warmJoinedGroupsDraftBody(c.rows, c.kv, c.d);
+                    }
+                }.run);
+            }
+            return;
+        }
+        try self.warmJoinedGroupsExtendBody(rows, kv);
+        if (drafter) |d| try self.warmJoinedGroupsDraftBody(rows, kv, d);
+    }
+
+    fn warmJoinedGroupsExtendBody(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
         const mtp = @import("step5_mtp.zig");
         const cap = @min(rows, @as(usize, @intCast(fwd.joinedRowsMax())));
         if (cap < 4) return;
@@ -2463,103 +2588,123 @@ pub const Model = struct {
                 try self.warmGroupRun(groups[0..k], total_rows);
             }
         }
+    }
 
+    fn warmJoinedGroupsDraftBody(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig, d: *const @import("step5_mtp.zig").Drafter) !void {
+        const mtp = @import("step5_mtp.zig");
+        const cap = @min(rows, @as(usize, @intCast(fwd.joinedRowsMax())));
+        if (cap < 4) return;
+        const n_slots: usize = @min(cap / 2, mtp.max_batch_slots);
+        if (n_slots < 2) return;
         // Warm batched MTP drafting (`draftBatch`) across every valid slot count (2..=n_slots) in uniform warm,
         // mixed (`has_tail` false + true), and uniform cold states, plus exact `17..=24` mixed `(cold, half)`
         // totals so `eh_proj` / `shared_head` row-32 INT8 PSOs compile before seal.
-        if (drafter) |d| if (n_slots >= 2) {
-            var o: Ops = .{ .s = self.s };
-            defer o.deinit();
-            const hist_len: usize = 4;
-            var hist_ids: [hist_len]u32 = undefined;
-            for (&hist_ids, 0..) |*id, i| id.* = @intCast(i % self.config.vocab_size);
-            const h_hist = try o.zeros(&.{ ci(hist_len), ci(self.config.hidden_size) }, .float32);
-            const h_hist_half = try o.zeros(&.{ 2, ci(self.config.hidden_size) }, .float32);
-            const h_last = try o.zeros(&.{ 1, ci(self.config.hidden_size) }, .float32);
+        var o: Ops = .{ .s = self.s };
+        defer o.deinit();
+        const hist_len: usize = 4;
+        var hist_ids: [hist_len]u32 = undefined;
+        for (&hist_ids, 0..) |*id, i| id.* = @intCast(i % self.config.vocab_size);
+        const h_hist = try o.zeros(&.{ ci(hist_len), ci(self.config.hidden_size) }, .float32);
+        const h_hist_half = try o.zeros(&.{ 2, ci(self.config.hidden_size) }, .float32);
+        const h_last = try o.zeros(&.{ 1, ci(self.config.hidden_size) }, .float32);
 
-            var mtp_states: [mtp.max_batch_slots]mtp.MtpRequestState = undefined;
-            var mtp_made: usize = 0;
-            defer for (mtp_states[0..mtp_made]) |*ms| ms.deinit();
-            for (0..n_slots) |i| {
-                mtp_states[i] = d.newState(self.config, kv);
-                mtp_made = i + 1;
-                try mtp_states[i].reserve(self.s);
-                try mtp_states[i].syncCommitted(d, self, &hist_ids, h_hist);
+        var mtp_states: [mtp.max_batch_slots]mtp.MtpRequestState = undefined;
+        var mtp_made: usize = 0;
+        defer for (mtp_states[0..mtp_made]) |*ms| ms.deinit();
+        for (0..n_slots) |i| {
+            mtp_states[i] = d.newState(self.config, kv);
+            mtp_made = i + 1;
+            try mtp_states[i].reserve(self.s);
+            try mtp_states[i].syncCommitted(d, self, &hist_ids, h_hist);
+        }
+
+        var ptrs: [mtp.max_batch_slots]*mtp.MtpRequestState = undefined;
+        var t1s: [mtp.max_batch_slots]u32 = undefined;
+        var h_targets: [mtp.max_batch_slots]Arr = undefined;
+        for (0..n_slots) |i| {
+            ptrs[i] = &mtp_states[i];
+            t1s[i] = @intCast(i % self.config.vocab_size);
+            h_targets[i] = h_last;
+        }
+        var batch_out: [mtp.max_batch_slots]mtp.Draft = undefined;
+
+        for (0..3) |mode| {
+            if (mode == 1) {
+                mtp_states[0].empty();
+            } else if (mode == 2) {
+                for (1..n_slots) |i| mtp_states[i].empty();
             }
-
-            var ptrs: [mtp.max_batch_slots]*mtp.MtpRequestState = undefined;
-            var t1s: [mtp.max_batch_slots]u32 = undefined;
-            var h_targets: [mtp.max_batch_slots]Arr = undefined;
-            for (0..n_slots) |i| {
-                ptrs[i] = &mtp_states[i];
-                t1s[i] = @intCast(i % self.config.vocab_size);
-                h_targets[i] = h_last;
+            for (2..n_slots + 1) |ns| {
+                const n_use = plan.groupDraftWidth(d.num_layers, cap, ns);
+                if (n_use == 0 or ns * (n_use + 1) > 64) continue;
+                const scope = try exl3.linear.GemmScope.begin();
+                defer scope.end();
+                try d.draftBatch(self, ptrs[0..ns], t1s[0..ns], h_targets[0..ns], n_use, batch_out[0..ns]);
+                for (batch_out[0..ns]) |*b| b.deinit();
             }
-            var batch_out: [mtp.max_batch_slots]mtp.Draft = undefined;
+        }
 
-            for (0..3) |mode| {
-                if (mode == 1) {
-                    mtp_states[0].empty();
-                } else if (mode == 2) {
-                    for (1..n_slots) |i| mtp_states[i].empty();
-                }
-                for (2..n_slots + 1) |ns| {
-                    const n_use = plan.groupDraftWidth(d.num_layers, cap, ns);
-                    if (n_use == 0 or ns * (n_use + 1) > 64) continue;
+        // Cover every `17..=24` (`k=2`, `ns=8`) and `17..=20` (`k=1`, `ns=10`) row total in `draftBatch`.
+        if (cap > fwd.max_joined_slots and d.num_layers >= 2) {
+            const ns3 = @min(n_slots, cap / @as(usize, @intCast(fwd.verify_rows_max)));
+            const n_use3 = if (ns3 >= 2) plan.groupDraftWidth(d.num_layers, cap, ns3) else 0;
+            if (n_use3 >= 3 and ns3 * 3 > fwd.max_joined_slots) {
+                for (fwd.max_joined_slots + 1..ns3 * 3 + 1) |total_rows| {
+                    const deficit = ns3 * 3 - total_rows;
+                    const cold = deficit / 2;
+                    const half = deficit % 2;
+                    for (0..ns3) |i| {
+                        mtp_states[i].empty();
+                        if (i >= cold + half) {
+                            try mtp_states[i].syncCommitted(d, self, &hist_ids, h_hist);
+                        } else if (i >= cold) {
+                            try mtp_states[i].syncCommitted(d, self, hist_ids[0..2], h_hist_half);
+                        }
+                    }
                     const scope = try exl3.linear.GemmScope.begin();
                     defer scope.end();
-                    try d.draftBatch(self, ptrs[0..ns], t1s[0..ns], h_targets[0..ns], n_use, batch_out[0..ns]);
-                    for (batch_out[0..ns]) |*b| b.deinit();
+                    try d.draftBatch(self, ptrs[0..ns3], t1s[0..ns3], h_targets[0..ns3], n_use3, batch_out[0..ns3]);
+                    for (batch_out[0..ns3]) |*b| b.deinit();
                 }
             }
-
-            // Cover every `17..=24` (`k=2`, `ns=8`) and `17..=20` (`k=1`, `ns=10`) row total in `draftBatch`.
-            if (cap > fwd.max_joined_slots and d.num_layers >= 2) {
-                const ns3 = @min(n_slots, cap / @as(usize, @intCast(fwd.verify_rows_max)));
-                const n_use3 = if (ns3 >= 2) plan.groupDraftWidth(d.num_layers, cap, ns3) else 0;
-                if (n_use3 >= 3 and ns3 * 3 > fwd.max_joined_slots) {
-                    for (fwd.max_joined_slots + 1..ns3 * 3 + 1) |total_rows| {
-                        const deficit = ns3 * 3 - total_rows;
-                        const cold = deficit / 2;
-                        const half = deficit % 2;
-                        for (0..ns3) |i| {
-                            mtp_states[i].empty();
-                            if (i >= cold + half) {
-                                try mtp_states[i].syncCommitted(d, self, &hist_ids, h_hist);
-                            } else if (i >= cold) {
-                                try mtp_states[i].syncCommitted(d, self, hist_ids[0..2], h_hist_half);
-                            }
-                        }
-                        const scope = try exl3.linear.GemmScope.begin();
-                        defer scope.end();
-                        try d.draftBatch(self, ptrs[0..ns3], t1s[0..ns3], h_targets[0..ns3], n_use3, batch_out[0..ns3]);
-                        for (batch_out[0..ns3]) |*b| b.deinit();
+            const ns2 = @min(n_slots, cap / 3);
+            const n_use2 = if (ns2 >= 2) plan.groupDraftWidth(d.num_layers, cap, ns2) else 0;
+            if (n_use2 >= 2 and ns2 * 2 > fwd.max_joined_slots) {
+                for (fwd.max_joined_slots + 1..ns2 * 2 + 1) |total_rows| {
+                    const cold = ns2 * 2 - total_rows;
+                    for (0..ns2) |i| {
+                        mtp_states[i].empty();
+                        if (i >= cold) try mtp_states[i].syncCommitted(d, self, &hist_ids, h_hist);
                     }
-                }
-                const ns2 = @min(n_slots, cap / 3);
-                const n_use2 = if (ns2 >= 2) plan.groupDraftWidth(d.num_layers, cap, ns2) else 0;
-                if (n_use2 >= 2 and ns2 * 2 > fwd.max_joined_slots) {
-                    for (fwd.max_joined_slots + 1..ns2 * 2 + 1) |total_rows| {
-                        const cold = ns2 * 2 - total_rows;
-                        for (0..ns2) |i| {
-                            mtp_states[i].empty();
-                            if (i >= cold) try mtp_states[i].syncCommitted(d, self, &hist_ids, h_hist);
-                        }
-                        const scope = try exl3.linear.GemmScope.begin();
-                        defer scope.end();
-                        try d.draftBatch(self, ptrs[0..ns2], t1s[0..ns2], h_targets[0..ns2], n_use2, batch_out[0..ns2]);
-                        for (batch_out[0..ns2]) |*b| b.deinit();
-                    }
+                    const scope = try exl3.linear.GemmScope.begin();
+                    defer scope.end();
+                    try d.draftBatch(self, ptrs[0..ns2], t1s[0..ns2], h_targets[0..ns2], n_use2, batch_out[0..ns2]);
+                    for (batch_out[0..ns2]) |*b| b.deinit();
                 }
             }
-        };
+        }
     }
 
     // ── Kernel & Joined-Row Warmup ───────────────────────────────────────────────────────────────
 
     pub fn warmJoined(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
+        if (self.canDryWarm()) {
+            if (self.plans) |p| try p.host.releaseAliasLease();
+            _ = try plan_api.runDryPasses(self.gpa, WarmJoinedCtx{ .m = self, .rows = rows, .kv = kv }, struct {
+                fn run(c: WarmJoinedCtx) !void {
+                    defer c.m.dropLastMoeAcc();
+                    try c.m.warmJoinedBody(c.rows, c.kv);
+                }
+            }.run);
+            return;
+        }
+        try self.warmJoinedBody(rows, kv);
+    }
+
+    fn warmJoinedBody(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
         const cap = @min(@min(rows, @as(usize, @intCast(fwd.joinedRowsMax()))), fwd.max_joined_slots);
         if (cap < 2) return;
+        const dry = core.dryOn();
         const reqs = try self.gpa.alloc(Request, cap);
         defer self.gpa.free(reqs);
         var made: usize = 0;
@@ -2579,8 +2724,8 @@ pub const Model = struct {
                 defer push.end();
                 const scope = try exl3.linear.GemmScope.begin();
                 defer scope.end();
-                if (self.experts) |e| e.beginForward();
-                defer if (self.experts) |e| e.finishForward(w);
+                if (!dry) if (self.experts) |e| e.beginForward();
+                defer if (!dry) if (self.experts) |e| e.finishForward(w);
                 const out = try self.extendRows(segs[0..w]);
                 defer api.free(out);
                 try api.eval(out);
@@ -2589,6 +2734,20 @@ pub const Model = struct {
     }
 
     pub fn warmKernels(self: *Model) !void {
+        if (self.canDryWarm()) {
+            if (self.plans) |p| try p.host.releaseAliasLease();
+            _ = try plan_api.runDryPasses(self.gpa, self, struct {
+                fn run(m: *Model) !void {
+                    defer m.dropLastMoeAcc();
+                    try m.warmKernelsBody();
+                }
+            }.run);
+            return;
+        }
+        try self.warmKernelsBody();
+    }
+
+    fn warmKernelsBody(self: *Model) !void {
         if (self.embed_gpu) |g| {
             var ids: [step5_embed.group_blocks]u32 = undefined;
             for (&ids, 0..) |*id, b| id.* = @intCast((b * 128) % self.config.vocab_size);

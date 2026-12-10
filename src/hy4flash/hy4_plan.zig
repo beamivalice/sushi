@@ -673,9 +673,8 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
     const specs = try coveringProbes(gpa, &m.config, p.reach, chunk, beside, keep_h, drafts);
     defer gpa.free(specs);
 
-    const was_dry = core.dry_makes;
-    core.dry_makes = true;
-    defer core.dry_makes = was_dry;
+    const dry = plan.DryMakesGuard.begin();
+    defer dry.end();
 
     const made0 = core.pipelines;
     const t0 = @import("../load_clock.zig").now();

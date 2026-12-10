@@ -561,7 +561,13 @@ pub const Drafter = struct {
     }
 
     /// Warms every MTP kernel path (syncCommitted + draftBlock + draftBatch across all layers) on throwaway states.
+    /// Runs dry under `core.dry_makes = true` on unsealed D97 Cooler loads, and on the real GPU otherwise.
     pub fn warmKernels(self: *const Drafter, m: *step5_model.Model, kv_cfg: kv_quant.KVQuantConfig) !void {
+        if (m.canDryWarm()) return m.warmMtpDry(self, kv_cfg);
+        try self.warmKernelsBody(m, kv_cfg);
+    }
+
+    pub fn warmKernelsBody(self: *const Drafter, m: *step5_model.Model, kv_cfg: kv_quant.KVQuantConfig) !void {
         var st = self.newState(m.config, kv_cfg);
         defer st.deinit();
         try st.reserve(m.s);

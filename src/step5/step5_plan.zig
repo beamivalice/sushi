@@ -823,9 +823,8 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
     const specs = try coveringProbes(gpa, &m.config, p.reach, chunk, beside, keep_h, drafts);
     defer gpa.free(specs);
 
-    const was_dry = core.dry_makes;
-    core.dry_makes = true;
-    defer core.dry_makes = was_dry;
+    const dry = plan.DryMakesGuard.begin();
+    defer dry.end();
 
     const made0 = core.pipelines;
     const t0 = @import("../load_clock.zig").now();
@@ -1523,4 +1522,121 @@ test "step5 plan: envelopeKey normalizes joined and float zeros and separates op
     var no_enc = base;
     no_enc.encode = null;
     try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(no_enc)));
+}
+
+test "step5 plan: dry arch warm discovers kernels and joined/grouped pipelines with zero late PSOs under seal" {
+    const t = std.testing;
+    const Ops = @import("../mlx_ops.zig").Ops;
+    const a = t.allocator;
+    const was_en = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_en);
+    const es = api.engine.stream();
+    const scope = api.engine.enter(es);
+    defer scope.end();
+
+    const H: c_int = 128;
+    const I: c_int = 256;
+    const V: c_int = 64;
+    const HQ: c_int = 4;
+    const G: c_int = 2;
+    const D: c_int = 192;
+    const cfg: step5_config.Config = .{
+        .vocab_size = V,
+        .hidden_size = H,
+        .intermediate_size = I,
+        .num_hidden_layers = 1,
+        .num_attention_heads = HQ,
+        .num_attention_groups = G,
+        .head_dim = D,
+        .sliding_window = 8,
+        .max_position_embeddings = 64,
+        .use_head_wise_attn_gate = true,
+        .use_moe = false,
+    };
+
+    var wops: Ops = .{ .s = es };
+    defer wops.deinit();
+    const embed_w = try wops.zeros(&.{ V, H }, .bfloat16);
+    const norm_w = try wops.zeros(&.{H}, .bfloat16);
+    const head_w = try wops.zeros(&.{ V, H }, .bfloat16);
+    const q_w = try wops.zeros(&.{ HQ * D, H }, .bfloat16);
+    const k_w = try wops.zeros(&.{ G * D, H }, .bfloat16);
+    const v_w = try wops.zeros(&.{ G * D, H }, .bfloat16);
+    const o_w = try wops.zeros(&.{ H, HQ * D }, .bfloat16);
+    const g_w = try wops.zeros(&.{ HQ, H }, .bfloat16);
+    const qk_norm = try wops.zeros(&.{D}, .float32);
+    const inv_freq = try wops.zeros(&.{D / 2}, .float32);
+    const mlp_g = try wops.zeros(&.{ I, H }, .bfloat16);
+    const mlp_u = try wops.zeros(&.{ I, H }, .bfloat16);
+    const mlp_d = try wops.zeros(&.{ H, I }, .bfloat16);
+    try api.evalAll(&.{ embed_w, norm_w, head_w, q_w, k_w, v_w, o_w, g_w, qk_norm, inv_freq, mlp_g, mlp_u, mlp_d });
+
+    var m: Model = .{
+        .gpa = a,
+        .config = cfg,
+        .s = es,
+        .embed = embed_w,
+        .final_norm = norm_w,
+        .lm_head = fwd.Lin.dense(head_w),
+    };
+    m.own.initServedInPlace(a, cfg, .dense);
+    defer m.own.deinit();
+    defer m.freeLogitsBlocks();
+    defer if (m.ids_fixed) |idb| {
+        api.free(idb);
+        m.ids_fixed = null;
+    };
+    m.layers[0] = .{
+        .idx = 0,
+        .input_norm = norm_w,
+        .post_norm = norm_w,
+        .attn = .{
+            .q = fwd.Lin.dense(q_w),
+            .k = fwd.Lin.dense(k_w),
+            .v = fwd.Lin.dense(v_w),
+            .o = fwd.Lin.dense(o_w),
+            .g = fwd.Lin.dense(g_w),
+            .q_norm = qk_norm,
+            .k_norm = qk_norm,
+        },
+        .attn_inv_freq = inv_freq,
+        .ffn = .{ .dense = .{
+            .gate = fwd.Lin.dense(mlp_g),
+            .up = fwd.Lin.dense(mlp_u),
+            .down = fwd.Lin.dense(mlp_d),
+        } },
+    };
+
+    try t.expect(!m.canDryWarm());
+    const p = try record(&m, a, 32, null, .dense, null, 4);
+    defer {
+        m.plans = null;
+        m.recorded = null;
+        p.destroy(a);
+    }
+    m.recorded = p;
+
+    const was_sealed = core.sealed;
+    core.sealed = false;
+    defer core.sealed = was_sealed;
+    try t.expect(m.canDryWarm());
+
+    const dry_before = core.dry_makes;
+    try m.warmAll(4, .dense, null);
+    try m.warmJoinedGroups(4, .dense, null);
+    try t.expectEqual(dry_before, core.dry_makes);
+    try t.expectEqual(plan.Mode.off, plan.session.mode);
+    try t.expect(m.last_moe_acc == null);
+    try t.expect(try makeWarmPipelines(&m, a, 16, 8));
+    try t.expectEqual(dry_before, core.dry_makes);
+
+    // Seal engine and verify real GPU arch-warm/joined/grouped ticks compile zero late Metal PSOs.
+    core.sealed = true;
+    try t.expect(!m.canDryWarm());
+    const late0 = core.pipelines_late;
+    try m.warmKernels();
+    try m.warmJoined(4, .dense);
+    try m.warmJoinedGroups(4, .dense, null);
+    try t.expectEqual(late0, core.pipelines_late);
 }

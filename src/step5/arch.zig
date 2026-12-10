@@ -375,12 +375,8 @@ pub fn warmup(xfm: Model) !void {
         return;
     };
     if (xfm.arch_state.step5.model) |m| {
-        try m.warmKernels();
-        try m.warmJoined(joined, kv);
-        if (xfm.arch_state.step5.drafter) |*d| {
-            try d.warmKernels(m, kv);
-            try m.warmJoinedGroups(joined, kv, d);
-        }
+        const mtp_drafter: ?*const step5_mtp.Drafter = if (xfm.arch_state.step5.drafter) |*d| d else null;
+        try m.warmAll(joined, kv, mtp_drafter);
     }
     try arch_host.warmupHost(xfm);
     if (marker) |mk| api.engine.pipeline_registry.recordMarker("step5 arch warm", &mk);

@@ -248,13 +248,9 @@ pub fn warmup(xfm: Model) !void {
         return;
     };
     const hy4_warm = @import("hy4_warm.zig");
-    if (xfm.arch_state.hy4flash.model) |m| try hy4_warm.warmKernels(m);
     if (xfm.arch_state.hy4flash.model) |m| {
-        try hy4_warm.warmJoined(m, joined, kv);
-        if (xfm.arch_state.hy4flash.drafter) |*d| {
-            try hy4_warm.warmDrafter(m, d, kv);
-            try hy4_warm.warmJoinedGroups(m, d, joined, kv);
-        }
+        const dfly: ?*const @import("hy4_dfly.zig").Drafter = if (xfm.arch_state.hy4flash.drafter) |*d| d else null;
+        try hy4_warm.warmAll(m, dfly, joined, kv);
     }
     try arch_host.warmupHost(xfm);
     if (marker) |mk| api.engine.pipeline_registry.recordMarker("hy4 arch warm", &mk);
