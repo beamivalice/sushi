@@ -246,18 +246,12 @@ a test that skips only inside a helper counts as gpu or cpu.
 | `src/dsv41/` | dsv41 | 37 | 48 | 222 | 148 | 164 | 582 |
 | total | | 418 | 1887 | 916 | 632 | 3287 | 6722 |
 
-(`tests/suite_guards.py --map` currently counts those 7 roots and does not yet list `src/hy4flash/` or `src/step5/`.)
+A Zig AST lint rule (`scripts/lint/arch_test_scope.zig`, run by `zig build lint` and verified by `tests/test_lint.sh`) keeps the folders honest using `tests/guards/lint.allow` (stale entries fail `zig build lint`):
 
-A hermetic guard keeps the folders honest. It is checked by `python3 tests/test_suite_guards.py` (the hermetic guards run it) and
-reads an allowlist that `python3 tests/suite_guards.py --write` regenerates; run it after every landing that moves code,
-and commit the allowlist diff with it. `python3 tests/suite_guards.py` alone checks.
-
-- **Arch-test guard.** A test whose name mentions a model (`qwen`, `mimo`, `glm`, `dsv41`, `deepseek`; `suite_guards.py` does not yet include `hy4` or `step5`) must sit in a
-  folder of a model it names, or its name is in `tests/guards/arch-tests.allow`: shared code tested at that model's
-  geometry. The list keys the test name, so moving a test between shared files changes nothing. A stale entry (the
-  test moved into its folder, or renamed) only prints a note; `--write` drops it, and a renamed test needs the same
-  `--write` to list its new name. To clear a failure, move the test into
-  `src/<model>/`, or rename it for the shared code it tests.
+- **Arch-test guard (`arch-test-scope`).** A test whose name mentions an architecture (`qwen`, `mimo`, `glm`, `dsv41`/`deepseek`, `hy4`/`hy_v4`, `step5`/`Step-5`, or any dynamically discovered `src/<arch>/` folder) must sit in a
+  folder of a model it names, or be allowlisted in `tests/guards/lint.allow` as shared code tested at that model's
+  geometry (`src/encoder/` is exempt as the offline converter module). To clear a failure, move the test into
+  `src/<model>/`, rename it for the shared code it tests, or add an allowlist entry in `tests/guards/lint.allow`.
 - **Shell guard.** `python3 tests/shell_guards.py` (checked by `python3 tests/test_shell_guards.py`) refuses a pipe into
   a reader that can exit before its input ends (`grep -q`/`-m N`, `head`, `sed` with `q`, `awk` with `exit`) in every
   `.sh` under `tests/` and `scripts/` that sets pipefail, and in `tests/lib/`: the writer's SIGPIPE makes the pipeline

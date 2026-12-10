@@ -150,7 +150,7 @@ prepare_drop() {
   for f in "$REGISTRY" src/tests_host_bills.zig src/tests_cooler.zig src/tests_prefix_cache.zig; do
     [ -f "$dir/wt/$f" ] && sed -i.bak "/\/\/ arch:$arch\$/d" "$dir/wt/$f" && rm -f "$dir/wt/$f.bak"
   done
-  # lint fails an allowlist entry whose file is gone; arch-tests.allow names shared tests, which a drop leaves in place.
+  # lint fails an allowlist entry whose file is gone; shared arch-test-scope entries sit outside src/<arch>/.
   sed -i.bak "/^[a-z-]* src\/$arch\//d" "$dir/wt/tests/guards/lint.allow" && rm -f "$dir/wt/tests/guards/lint.allow.bak"
 }
 

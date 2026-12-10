@@ -209,26 +209,6 @@ pub fn toolRoot(b: *std.Build, roots: []const BuildRoots) ?[]const u8 {
     return picked;
 }
 
-/// A microbench file holds no `test` block: a bench is timed by `sushi-ubench`, never run by the suite.
-/// `ubench_report.zig` is the harness's host tier and keeps its tests.
-pub fn guardBenchFiles(b: *std.Build, roots: []const BuildRoots) void {
-    const io = b.graph.io;
-    const shared = [_][]const u8{ "src/ubench_shared.zig", "src/exl3_ubench/ubench.zig", "src/encoder/ubench.zig" };
-    var files: std.ArrayList([]const u8) = .empty;
-    files.appendSlice(b.allocator, &shared) catch @panic("OOM");
-    for (roots) |r| files.appendSlice(b.allocator, r.benches) catch @panic("OOM");
-    for (files.items) |path| {
-        const source = buildRootHandle(b).readFileAlloc(io, path, b.allocator, .limited(8 << 20)) catch |e| std.debug.panic("{s}: {t}", .{ path, e });
-        b.dependOnFileContents(b.path(path));
-        var lines = std.mem.splitScalar(u8, source, '\n');
-        while (lines.next()) |line| {
-            const at = std.mem.indexOf(u8, line, "test \"") orelse continue;
-            if (std.mem.trim(u8, line[0..at], " ").len == 0)
-                std.debug.panic("{s} holds a test block: a microbench is never a test ({s})", .{ path, line });
-        }
-    }
-}
-
 test "a build_roots.zon declares tools and benches, and a misspelt key is refused" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

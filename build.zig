@@ -419,7 +419,6 @@ pub fn build(b: *std.Build) void {
 
     runs.finish();
 
-    deps.guardBenchFiles(b, build_roots);
     const ubench_step = b.step("ubench", "Build zig-out/bin/sushi-ubench (always ReleaseFast): the microbenches, which no test step builds");
     ubench_step.dependOn(&install_metallib.step);
     ubench_step.dependOn(&install_ubench_metallib.step);

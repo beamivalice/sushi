@@ -17,7 +17,6 @@ const ssmCheckpointBytes = trunk_mod.ssmCheckpointBytes;
 const HotPrefixCache = pc.HotPrefixCache;
 const Entry = pc.Entry;
 const CommitStatus = pc.CommitStatus;
-const TrimDecline = pc.TrimDecline;
 const MissKind = pc.MissKind;
 const missKind = pc.missKind;
 const unlimited_entries = pc.unlimited_entries;
@@ -1330,16 +1329,6 @@ test "prefix cache: a failed trimmed copy retries at the next-lower checkpoint" 
         @as(?usize, null),
         HotPrefixCache.trimLenForBudgetPure(budget, 255, 4, &positions, &bytes, .min_span_recency, null),
     );
-}
-
-test "prefix cache: an oversized commit names WHICH outcome declined it" {
-    const a = TrimDecline.no_restorable_prefix.reason();
-    const b = TrimDecline.snapshot_copy_failed.reason();
-    const c = TrimDecline.checkpoint_list_copy_failed.reason();
-    try testing.expect(a.len > 0 and b.len > 0 and c.len > 0);
-    try testing.expect(!std.mem.eql(u8, a, b));
-    try testing.expect(!std.mem.eql(u8, a, c));
-    try testing.expect(!std.mem.eql(u8, b, c));
 }
 
 test "prefix cache: the ungated retention + trim arms reproduce the previous policy exactly" {

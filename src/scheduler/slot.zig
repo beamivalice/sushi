@@ -395,6 +395,22 @@ pub const ExecPhase = union(enum) {
     pub fn deinitSalvage(self: *Self) void {
         self.deinitSalvageWith(defaultDeinitSalvage);
     }
+
+    comptime {
+        // Cross-phase states are unrepresentable at compile time.
+        for (.{ "driver", "deferred_finish", "planner_force_plain", "hosted_needs_toplevel" }) |f| {
+            if (@hasField(PendingPhase, f)) @compileError("PendingPhase must not carry field '" ++ f ++ "'");
+        }
+        for (.{ "respell_stamp", "queue_logged", "deferred_finish", "planner_force_plain", "hosted_needs_toplevel" }) |f| {
+            if (@hasField(PrefillingPhase, f)) @compileError("PrefillingPhase must not carry field '" ++ f ++ "'");
+        }
+        for (.{ "driver", "respell_stamp", "cancelled_salvage", "restore_tier" }) |f| {
+            if (@hasField(DecodingPhase, f)) @compileError("DecodingPhase must not carry field '" ++ f ++ "'");
+        }
+        for (.{ "driver", "deferred_finish", "hosted_needs_toplevel", "respell_stamp" }) |f| {
+            if (@hasField(TerminatedPhase, f)) @compileError("TerminatedPhase must not carry field '" ++ f ++ "'");
+        }
+    }
 };
 
 /// Whether and when an arch records a thought restore point behind `</think>`.
@@ -591,6 +607,33 @@ pub const Slot = struct {
     pub const ExecPhase = ExecPhaseType;
     pub const DecodeState = Generator;
     pub const SpecState = generate_mod.SpecState;
+
+    comptime {
+        const cl = std.atomic.cache_line;
+        if (@alignOf(Self) < cl) @compileError("Slot alignment must be at least one cache line");
+        const isolated = [_][]const u8{ "out_mu", "cancelled" };
+        for (isolated, 0..) |name_a, i| {
+            const a_start = @offsetOf(Self, name_a) / cl;
+            const a_end = (@offsetOf(Self, name_a) + @sizeOf(@FieldType(Self, name_a)) - 1) / cl;
+            for (isolated[i + 1 ..]) |name_b| {
+                const b_start = @offsetOf(Self, name_b) / cl;
+                const b_end = (@offsetOf(Self, name_b) + @sizeOf(@FieldType(Self, name_b)) - 1) / cl;
+                if (!(a_end < b_start or b_end < a_start)) {
+                    @compileError("Slot." ++ name_a ++ " and Slot." ++ name_b ++ " share a cache line");
+                }
+            }
+            for (@typeInfo(Self).@"struct".field_names) |fname| {
+                const fsize = @sizeOf(@FieldType(Self, fname));
+                if (fsize == 0) continue;
+                if (std.mem.eql(u8, fname, name_a)) continue;
+                const f_start = @offsetOf(Self, fname) / cl;
+                const f_end = (@offsetOf(Self, fname) + fsize - 1) / cl;
+                if (!(a_end < f_start or f_end < a_start)) {
+                    @compileError("Slot." ++ name_a ++ " shares a cache line with Slot." ++ fname);
+                }
+            }
+        }
+    }
 
     // ── Hot cross-thread synchronization fields (each on its own cache line) ──
     // Isolated at `2 * cache_line` ahead of the `cache_line`-aligned `allocator` sentinel so
@@ -1765,36 +1808,6 @@ const HostSalvageSpy = struct {
 
 const HostSlot = Slot;
 
-test "slot: ExecPhase makes cross-phase states unrepresentable at compile time" {
-    const Prefilling = PrefillingPhase;
-    const Terminated = TerminatedPhase;
-
-    // Pending cannot hold prefill driver, restore tier, or decode planner/hosted fields.
-    try testing.expect(!@hasField(PendingPhase, "driver"));
-    try testing.expect(!@hasField(PendingPhase, "deferred_finish"));
-    try testing.expect(!@hasField(PendingPhase, "planner_force_plain"));
-    try testing.expect(!@hasField(PendingPhase, "hosted_needs_toplevel"));
-
-    // Prefilling cannot hold pending respell/queue state or decode planner/hosted/deferred fields.
-    try testing.expect(!@hasField(Prefilling, "respell_stamp"));
-    try testing.expect(!@hasField(Prefilling, "queue_logged"));
-    try testing.expect(!@hasField(Prefilling, "deferred_finish"));
-    try testing.expect(!@hasField(Prefilling, "planner_force_plain"));
-    try testing.expect(!@hasField(Prefilling, "hosted_needs_toplevel"));
-
-    // Decoding cannot hold pending respell state or active prefill driver / salvage.
-    try testing.expect(!@hasField(DecodingPhase, "driver"));
-    try testing.expect(!@hasField(DecodingPhase, "respell_stamp"));
-    try testing.expect(!@hasField(DecodingPhase, "cancelled_salvage"));
-    try testing.expect(!@hasField(DecodingPhase, "restore_tier"));
-
-    // Terminated cannot hold active prefill driver, pending queue flags, or hosted-tick deferral.
-    try testing.expect(!@hasField(Terminated, "driver"));
-    try testing.expect(!@hasField(Terminated, "deferred_finish"));
-    try testing.expect(!@hasField(Terminated, "hosted_needs_toplevel"));
-    try testing.expect(!@hasField(Terminated, "respell_stamp"));
-}
-
 test "slot: ExecPhase transitions preserve carry-over state and are idempotent" {
     var model = hostTestModel();
     var s = HostSlot.initForTest(testing.io, testing.allocator, &model);
@@ -2370,18 +2383,4 @@ test "slot: installRespelledPrompt replaces prompt and media coordinates without
     try testing.expectEqual(@as(?usize, 6), slot.media_start);
     try testing.expectEqual(@as(u32, 8), slot.max_tokens);
     try testing.expectEqual(@as(u64, 14), slot.prefill_progress.total.load(.acquire));
-}
-
-test "Slot isolates output channel and cancellation atomics on distinct cache lines" {
-    const cl = std.atomic.cache_line;
-
-    try testing.expect(@alignOf(HostSlot) >= cl);
-    const out_line = @offsetOf(HostSlot, "out_mu") / cl;
-    const cancel_line = @offsetOf(HostSlot, "cancelled") / cl;
-    try testing.expect(out_line != cancel_line);
-    inline for (.{ "allocator", "out_buf", "stop_hit", "in_pass", "completion_tokens", "decode_ns", "prefill_progress", "state" }) |tail_field| {
-        const line = @offsetOf(HostSlot, tail_field) / cl;
-        try testing.expect(out_line != line);
-        try testing.expect(cancel_line != line);
-    }
 }

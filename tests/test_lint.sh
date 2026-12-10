@@ -2684,6 +2684,68 @@ printf '%s\n' 'const mlx = @import("../mlx.zig");' 'test "oracle" { _ = mlx; }' 
 printf '%s\n' 'const mlx = @import("../mlx.zig");' 'test "oracle" { _ = mlx; }' > "$TMP/t/src/step5/step5_mtp_test.zig"
 expect_green "tensor/api.zig, step5/hy4flash prod on api.zig, and *_test.zig oracle tests stay green"
 
+# arch-test-scope: AST guard over all architectures (including hy4flash, step5, and dynamically discovered arch dirs)
+taskpolicy -a "$ZIG" test scripts/lint/arch_test_scope.zig >"$TMP/out" 2>&1 || fail "scripts/lint/arch_test_scope.zig unit tests pass"
+
+tree
+printf '%s\n' \
+  'test "GLM planted outside its folder" {}' \
+  'test "Hy4-Flash vision planted" {}' \
+  'test "Step-5 video planted" {}' \
+  'test "hy\x34 escaped planted" {}' \
+  'test step5_ident_planted {}' > "$TMP/t/src/engine.zig"
+expect_red "arch-test-scope catches GLM in shared file" 'src/engine.zig:1:1 \[arch-test-scope\] GLM_planted_outside_its_folder:'
+expect_red "arch-test-scope catches Hy4-Flash in shared file" 'src/engine.zig:2:1 \[arch-test-scope\] Hy4_Flash_vision_planted:'
+expect_red "arch-test-scope catches Step-5 in shared file" 'src/engine.zig:3:1 \[arch-test-scope\] Step_5_video_planted:'
+expect_red "arch-test-scope catches escaped hy4 literal" 'src/engine.zig:4:1 \[arch-test-scope\] hy_x34_escaped_planted:'
+expect_red "arch-test-scope catches identifier test name" 'src/engine.zig:5:1 \[arch-test-scope\] step5_ident_planted:'
+
+tree
+mkdir -p "$TMP/t/src/mimo2" "$TMP/t/src/nova7"
+printf '%s\n' 'pub const tag = 1;' > "$TMP/t/src/nova7/arch.zig"
+printf '%s\n' 'test "qwen4 planted in another folder" {}' > "$TMP/t/src/mimo2/mimo_other.zig"
+printf '%s\n' 'test "nova7 planted outside its dynamic folder" {}' > "$TMP/t/src/engine.zig"
+expect_red "arch-test-scope catches cross-arch test in wrong arch folder" 'src/mimo2/mimo_other.zig:1:1 \[arch-test-scope\] qwen4_planted_in_another_folder:'
+expect_red "arch-test-scope discovers dynamic arch folders via arch.zig" 'src/engine.zig:1:1 \[arch-test-scope\] nova7_planted_outside_its_dynamic_folder:'
+
+tree
+mkdir -p "$TMP/t/src/hy4flash" "$TMP/t/src/step5" "$TMP/t/src/encoder" "$TMP/t/src/nova7"
+printf '%s\n' 'pub const tag = 1;' > "$TMP/t/src/nova7/arch.zig"
+printf '%s\n' 'test "Hy4-Flash own folder" {}' > "$TMP/t/src/hy4flash/hy4_model.zig"
+printf '%s\n' 'test "Step-5 own folder" {}' > "$TMP/t/src/step5/step5_model.zig"
+printf '%s\n' 'test "nova7 own dynamic folder" {}' > "$TMP/t/src/nova7/model.zig"
+printf '%s\n' 'test "step5 convert in encoder" {}' > "$TMP/t/src/encoder/step5.zig"
+printf '%s\n' 'test "step 5 of pipeline" {}' 'test {}' > "$TMP/t/src/engine.zig"
+expect_green "arch-test-scope allows own folders, dynamic arch folder, encoder, unnamed tests, and near misses"
+
+# bench-no-tests: AST guard replacing build.zig's guardBenchFiles substring scan
+taskpolicy -a "$ZIG" test scripts/lint/bench_no_tests.zig >"$TMP/out" 2>&1 || fail "scripts/lint/bench_no_tests.zig unit tests pass"
+
+tree
+mkdir -p "$TMP/t/src/qwen4" "$TMP/t/src/hy4flash" "$TMP/t/src/exl3_ubench"
+printf '%s\n' 'test "named bench test" {}' 'test {}' 'test ident_bench_test {}' > "$TMP/t/src/ubench_shared.zig"
+printf '\ttest "tabbed bench test" {}\n' > "$TMP/t/src/qwen4/ubench_qwen4.zig"
+printf '%s\n' 'const S = struct { test "nested bench test" {} };' > "$TMP/t/src/hy4flash/ubench.zig"
+printf '%s\n' 'test "util bench test" {}' > "$TMP/t/src/exl3_ubench/bench_util.zig"
+expect_red "bench-no-tests catches named test in ubench_shared.zig" 'src/ubench_shared.zig:1:1 \[bench-no-tests\] named_bench_test:'
+expect_red "bench-no-tests catches unnamed test {} in ubench_shared.zig" 'src/ubench_shared.zig:2:1 \[bench-no-tests\] (unnamed):'
+expect_red "bench-no-tests catches identifier test in ubench_shared.zig" 'src/ubench_shared.zig:3:1 \[bench-no-tests\] ident_bench_test:'
+expect_red "bench-no-tests catches tabbed test in arch ubench" 'src/qwen4/ubench_qwen4.zig:1:2 \[bench-no-tests\] tabbed_bench_test:'
+expect_red "bench-no-tests catches nested struct test in hy4flash ubench" 'src/hy4flash/ubench.zig:1:20 \[bench-no-tests\] nested_bench_test:'
+expect_red "bench-no-tests catches test inside exl3_ubench/" 'src/exl3_ubench/bench_util.zig:1:1 \[bench-no-tests\] util_bench_test:'
+
+tree
+mkdir -p "$TMP/t/src/custom"
+printf '%s\n' '.{ .benches = .{"src/custom/perf_probe.zig"} }' > "$TMP/t/src/custom/build_roots.zon"
+printf '%s\n' 'test "listed in build_roots.zon" {}' > "$TMP/t/src/custom/perf_probe.zig"
+expect_red "bench-no-tests catches test in custom bench listed in build_roots.zon" 'src/custom/perf_probe.zig:1:1 \[bench-no-tests\] listed_in_build_roots_zon:'
+
+tree
+printf '%s\n' 'test "report keeps its tests" {}' > "$TMP/t/src/ubench_report.zig"
+printf '%s\n' 'test "fixtures keep tests" {}' > "$TMP/t/src/ubench_report_fixtures_test.zig"
+printf '%s\n' '// test "comment only" {}' 'pub const s = "test \"string\" {}";' > "$TMP/t/src/ubench_shared.zig"
+expect_green "bench-no-tests allows ubench_report.zig, *_test.zig, and comments/strings in benches"
+
 # the allowlist
 tree
 printf '%s\n' 'const S = struct { x: u32 };' 'fn handleOf(s: *S) *S { return s; }' 'fn f(self: *const S) *S {' \

@@ -649,6 +649,33 @@ pub const StartupState = struct {
 /// allocated on the inference thread so mlx's thread-local GPU stream is
 /// bound on the right thread from the start.
 pub const Scheduler = struct {
+    comptime {
+        const cl = std.atomic.cache_line;
+        if (@alignOf(Scheduler) < cl) @compileError("Scheduler alignment must be at least one cache line");
+        const isolated = [_][]const u8{ "queue_mu", "digest_mu", "req_seq" };
+        for (isolated, 0..) |name_a, i| {
+            const a_start = @offsetOf(Scheduler, name_a) / cl;
+            const a_end = (@offsetOf(Scheduler, name_a) + @sizeOf(@FieldType(Scheduler, name_a)) - 1) / cl;
+            for (isolated[i + 1 ..]) |name_b| {
+                const b_start = @offsetOf(Scheduler, name_b) / cl;
+                const b_end = (@offsetOf(Scheduler, name_b) + @sizeOf(@FieldType(Scheduler, name_b)) - 1) / cl;
+                if (!(a_end < b_start or b_end < a_start)) {
+                    @compileError("Scheduler." ++ name_a ++ " and Scheduler." ++ name_b ++ " share a cache line");
+                }
+            }
+            for (@typeInfo(Scheduler).@"struct".field_names) |fname| {
+                const fsize = @sizeOf(@FieldType(Scheduler, fname));
+                if (fsize == 0) continue;
+                if (std.mem.eql(u8, fname, name_a)) continue;
+                const f_start = @offsetOf(Scheduler, fname) / cl;
+                const f_end = (@offsetOf(Scheduler, fname) + fsize - 1) / cl;
+                if (!(a_end < f_start or f_end < a_start)) {
+                    @compileError("Scheduler." ++ name_a ++ " shares a cache line with Scheduler." ++ fname);
+                }
+            }
+        }
+    }
+
     // ── Hot cross-thread locks & request-sequence atomic (each on its own cache line) ──
     // Isolated at `2 * cache_line` ahead of the `cache_line`-aligned `allocator` sentinel so
     // Zig's unstable alignment sort can never pack unaligned fields onto these lines.

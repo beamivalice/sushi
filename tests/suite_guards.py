@@ -1,29 +1,17 @@
 #!/usr/bin/env python3
 # sushi-test: tier=tool
-"""Scope guards for the Zig sources. Default mode checks; --write regenerates the allowlists in tests/guards/.
+"""Folder map printer for docs/testsuite.md (`--map`).
 
-    python3 tests/suite_guards.py [--root DIR] [--write | --map]
+    python3 tests/suite_guards.py --map [--root DIR]
 
---map prints the folder map of docs/testsuite.md: test counts per folder and tier.
-
-Arch-test guard: a test whose name mentions a model must live in that model's folder (src/<model>/) unless its
-name is in tests/guards/arch-tests.allow (shared at arch geometry). The list keys the name, not the file, so
-moving a test between shared files never breaks it.
+The arch-test scope guard moved to the Zig AST linter (`scripts/lint/arch_test_scope.zig`),
+run automatically by `zig build lint` and `tests/test_lint.sh`.
 """
 import argparse
 import glob
 import os
 import re
 import sys
-
-MODELS = {
-    "qwen4": re.compile(r"(?<![a-z])qwen", re.I),
-    "mimo2": re.compile(r"(?<![a-z])mimo", re.I),
-    "glm5": re.compile(r"(?<![a-z])glm", re.I),
-    "dsv41": re.compile(r"(?<![a-z])(dsv41|deepseek)", re.I),
-}
-ALLOW_DIR = "tests/guards"
-ARCH_ALLOW = f"{ALLOW_DIR}/arch-tests.allow"
 
 
 def blank(text, keep_strings):
@@ -96,75 +84,24 @@ def zig_files(root, dirs, recurse):
                     yield os.path.relpath(os.path.join(dp, f), root)
 
 
-def model_dirs(root):
-    return [m for m in ("qwen4", "mimo2", "glm5", "dsv41") if os.path.isdir(os.path.join(root, "src", m))]
-
-
-def all_tests(root):
-    """(rel path, line, name) of every named test under src/."""
-    for rel in zig_files(root, ["src"], True):
-        with open(os.path.join(root, rel)) as f:
-            text = f.read()
-        found, _ = tests_of(text)
-        for name, start, _end in found:
-            if name is not None:
-                yield rel, text.count("\n", 0, start) + 1, name
-
-
-def folder_model(rel):
-    parts = rel.split("/")
-    return parts[1] if len(parts) > 2 and parts[1] in MODELS else None
-
-
-def arch_violations(root):
-    """Tests named for a model that live outside every model folder they name: {name: [file:line]}."""
-    bad = {}
-    for rel, line, name in all_tests(root):
-        named = {m for m, rx in MODELS.items() if rx.search(name)}
-        if named and folder_model(rel) not in named:
-            bad.setdefault(name, []).append(f"{rel}:{line}")
-    return bad
-
-
-def read_allow(root, rel):
-    path = os.path.join(root, rel)
-    if not os.path.exists(path):
-        return []
-    with open(path) as f:
-        return [l.rstrip("\n") for l in f if l.strip() and not l.startswith("#")]
-
-
-def write_allow(root, rel, header, lines):
-    path = os.path.join(root, rel)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        f.write("".join(f"# {h}\n" for h in header) + "".join(l + "\n" for l in lines))
-
-
-def arch_check(root, write):
-    bad = arch_violations(root)
-    if write:
-        write_allow(root, ARCH_ALLOW, [
-            "Tests named for a model that stay outside src/<model>/ because they test shared code at that model's geometry.",
-            "Generated: python3 tests/suite_guards.py --write. One test name per line; it keys the name, not the file.",
-        ], sorted(bad))
-        return 0
-    allowed = set(read_allow(root, ARCH_ALLOW))
-    fail = 0
-    for name in sorted(set(bad) - allowed):
-        fail += 1
-        print(f"arch-test guard: {bad[name][0]}: test \"{name}\" names a model but is outside its folder; "
-              f"move it into src/<model>/ or list it with --write", file=sys.stderr)
-    for name in sorted(allowed - set(bad)):
-        print(f"arch-test guard: \"{name}\" is no longer outside its folder; run --write to drop it", file=sys.stderr)
-    return fail
-
-
-FOLDERS = [
-    ("src", "shared (every model)"), ("src/exl3", "shared (the sushi_exl3 module)"), ("src/encoder", "shared (the encoder, `-Dmodel=enc`)"),
-    ("src/qwen4", "qwen4"), ("src/mimo2", "mimo2"), ("src/glm5", "glm5"), ("src/dsv41", "dsv41"),
-]
 PACK_MARKS = ("SkipZigTest", "getenv", "packPath")
+
+
+def folders_of(root):
+    rows = [
+        ("src", "shared (every model)"),
+        ("src/exl3", "shared (the sushi_exl3 module)"),
+        ("src/encoder", "shared (the encoder, `-Dmodel=enc`)"),
+    ]
+    src_dir = os.path.join(root, "src")
+    if os.path.isdir(src_dir):
+        for name in sorted(os.listdir(src_dir)):
+            full = os.path.join(src_dir, name)
+            if not os.path.isdir(full):
+                continue
+            if os.path.exists(os.path.join(full, "arch.zig")) or os.path.exists(os.path.join(full, "arch_tests.zig")):
+                rows.append((f"src/{name}", name))
+    return rows
 
 
 def host_files(root):
@@ -197,7 +134,7 @@ def tier_of(rel, body, host):
 def folder_map(root):
     host = host_files(root)
     rows = []
-    for d, model in FOLDERS:
+    for d, model in folders_of(root):
         counts = {"host": 0, "gpu": 0, "pack": 0, "cpu": 0}
         files = 0
         for rel in zig_files(root, [d], d != "src"):
@@ -220,14 +157,12 @@ def folder_map(root):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    ap.add_argument("--write", action="store_true", help="regenerate the allowlists instead of checking")
     ap.add_argument("--map", action="store_true", help="print the folder map table")
     args = ap.parse_args()
     if args.map:
         print(folder_map(args.root))
         return
-    fail = arch_check(args.root, args.write)
-    sys.exit(1 if fail else 0)
+    sys.exit(0)
 
 
 if __name__ == "__main__":

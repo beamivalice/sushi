@@ -47,6 +47,23 @@ pub const AsyncTask = struct {
 /// Persistent background coordinator for overlapping prefill SSD fills (`startPrefillSplit` / `finishPrefillSplit`
 /// and cooperative yield during `runFill`).
 pub const PrefillTask = struct {
+    comptime {
+        const cl = std.atomic.cache_line;
+        if (@alignOf(PrefillTask) < cl) @compileError("PrefillTask alignment must be at least one cache line");
+        const done_start = @offsetOf(PrefillTask, "done") / cl;
+        const done_end = (@offsetOf(PrefillTask, "done") + @sizeOf(@FieldType(PrefillTask, "done")) - 1) / cl;
+        for (@typeInfo(PrefillTask).@"struct".field_names) |fname| {
+            const fsize = @sizeOf(@FieldType(PrefillTask, fname));
+            if (fsize == 0) continue;
+            if (std.mem.eql(u8, fname, "done")) continue;
+            const f_start = @offsetOf(PrefillTask, fname) / cl;
+            const f_end = (@offsetOf(PrefillTask, fname) + fsize - 1) / cl;
+            if (!(done_end < f_start or f_end < done_start)) {
+                @compileError("PrefillTask.done shares a cache line with PrefillTask." ++ fname);
+            }
+        }
+    }
+
     /// Lock-free completion flag polled by the inference thread during cooperative fill-wait yield,
     /// isolated on its own cache line from mutex/job-state writes.
     done: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(true),
@@ -274,6 +291,20 @@ pub const Prefetcher = struct {
     pub const jobs_max = 32;
     comptime {
         std.debug.assert(rows_max * cand_max <= prefetch_plan.candidates_max);
+        const cl = std.atomic.cache_line;
+        if (@alignOf(Prefetcher) < cl) @compileError("Prefetcher alignment must be at least one cache line");
+        const live_start = @offsetOf(Prefetcher, "live") / cl;
+        const live_end = (@offsetOf(Prefetcher, "live") + @sizeOf(@FieldType(Prefetcher, "live")) - 1) / cl;
+        for (@typeInfo(Prefetcher).@"struct".field_names) |fname| {
+            const fsize = @sizeOf(@FieldType(Prefetcher, fname));
+            if (fsize == 0) continue;
+            if (std.mem.eql(u8, fname, "live")) continue;
+            const f_start = @offsetOf(Prefetcher, fname) / cl;
+            const f_end = (@offsetOf(Prefetcher, fname) + fsize - 1) / cl;
+            if (!(live_end < f_start or f_end < live_start)) {
+                @compileError("Prefetcher.live shares a cache line with Prefetcher." ++ fname);
+            }
+        }
     }
 
     pub const Job = struct {
@@ -734,35 +765,4 @@ test "prefetcher: VisitSchedule and VisitSpecCache keep distinct picks across re
     cache.record(3, 1, &.{ 19, 21 }, &.{ 0.95, 0.6 }, 1, 2);
     try t.expectEqualSlices(u16, &.{ 4, 7 }, cache.get(1).?.candidates());
     try t.expectEqualSlices(u16, &.{ 19, 21 }, cache.get(3).?.candidates());
-}
-
-test "PrefillTask and Prefetcher isolate lock-free poll atomics on dedicated cache lines" {
-    const t = std.testing;
-    const cl = std.atomic.cache_line;
-
-    try t.expect(@alignOf(PrefillTask) >= cl);
-    const done_line = @offsetOf(PrefillTask, "done") / cl;
-    inline for (.{ "mu", "cv", "quit", "has_job", "plan", "err", "elapsed_ns" }) |field_name| {
-        try t.expect(done_line != @offsetOf(PrefillTask, field_name) / cl);
-    }
-
-    try t.expect(@alignOf(Prefetcher) >= cl);
-    const live_line = @offsetOf(Prefetcher, "live") / cl;
-    inline for (.{
-        "mu",
-        "cv",
-        "credit",
-        "head",
-        "len",
-        "busy",
-        "quit",
-        "jobs_queued",
-        "jobs_run",
-        "experts_read",
-        "experts_skipped",
-        "host_wait_ns",
-        "job_ns",
-    }) |field_name| {
-        try t.expect(live_line != @offsetOf(Prefetcher, field_name) / cl);
-    }
 }

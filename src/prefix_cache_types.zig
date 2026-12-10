@@ -78,7 +78,7 @@ pub fn missKind(candidates: usize, best_raw: usize) MissKind {
     return .no_checkpoint;
 }
 
-/// Why an oversized commit retained nothing; three outcomes used to print one identical line.
+/// Why an oversized commit retained nothing; every variant carries a non-empty, distinct reason line.
 pub const TrimDecline = enum {
     no_restorable_prefix,
     snapshot_copy_failed,
@@ -93,7 +93,24 @@ pub const TrimDecline = enum {
             .qsa_history_slice_failed => "the QSA indexer history could not be carried onto the kept checkpoint",
         };
     }
+
+    comptime {
+        const tags = std.meta.tags(TrimDecline);
+        for (tags, 0..) |a, i| {
+            const ra = a.reason();
+            if (ra.len == 0) @compileError("TrimDecline." ++ @tagName(a) ++ ".reason() must be non-empty");
+            for (tags[i + 1 ..]) |b| {
+                if (std.mem.eql(u8, ra, b.reason())) {
+                    @compileError("TrimDecline." ++ @tagName(a) ++ " and ." ++ @tagName(b) ++ " must have distinct reason() strings");
+                }
+            }
+        }
+    }
 };
+
+comptime {
+    _ = TrimDecline;
+}
 
 /// Outcome of a cache commit, so callers can log the truth.
 pub const CommitStatus = union(enum) {
