@@ -741,16 +741,14 @@ pub fn beginEnvelopeDigest(
     return d;
 }
 
-/// Hashes a `KVQuantConfig`'s `(scheme, bits, group)` fields under `prefix` into a plan-envelope digest.
-pub fn addEnvelopeKv(d: *manifest.Digest, comptime prefix: []const u8, kv: @import("../kv_quant_config.zig").KVQuantConfig) void {
-    d.addInt(prefix ++ "scheme", @backingInt(kv.scheme));
-    d.addInt(prefix ++ "bits", kv.bits);
-    d.addInt(prefix ++ "group", kv.group_size);
-}
+/// Comptime-exhaustive deterministic struct hasher for static-bill plan-envelope digests.
+/// Re-exported from `tensor/plan/envelope_hash.zig` so all Cooler plan modules share one facade.
+pub const hashStruct = @import("../tensor/plan/envelope_hash.zig").hashStruct;
 
 /// Shared expert-streaming fields hashed into every Cooler architecture's plan-envelope key.
-/// Populated via `EnvelopeStreaming.fromEngine(streamed, engine)` so no arch can omit
-/// `pick_tolerance_on`, `cache_bias_on`, `borrow_from`, or slot geometry.
+/// Embedded directly in each arch's `EnvelopeKeyInput` and populated via
+/// `EnvelopeStreaming.fromEngine(streamed, engine)` so no arch can omit
+/// `pick_tolerance_on`, `cache_bias_on`, `borrow_from`, `resident_layer_hash`, or slot geometry.
 pub const EnvelopeStreaming = struct {
     streamed: bool = false,
     resident: bool = true,
@@ -789,41 +787,6 @@ pub const EnvelopeStreaming = struct {
         };
     }
 };
-
-/// Hashes all shared expert-streaming and cache-bias / pick-tolerance fields into a plan-envelope digest.
-pub fn addEnvelopeStreaming(d: *manifest.Digest, s: EnvelopeStreaming) void {
-    d.addInt("streamed", @intFromBool(s.streamed));
-    d.addInt("resident", @intFromBool(s.resident));
-    d.addInt("slots per layer", s.slots_per_layer);
-    d.addInt("drop n", s.drop_n);
-    d.addInt("cache bias on", @intFromBool(s.cache_bias_on));
-    d.addInt("pick tolerance on", @intFromBool(s.pick_tolerance_on));
-    d.addInt("borrow from", s.borrow_from);
-    if (s.resident_layer_hash != 0) d.addInt("resident layer hash", s.resident_layer_hash);
-}
-
-/// Shared Loop-runtime fields hashed into Cooler plan-envelope keys (`dsv41`, `qwen4`, and any future Loop arch).
-pub const EnvelopeLoop = struct {
-    active: bool = false,
-    depth: u32 = 1,
-    cd_armed: bool = false,
-    cd_ref: u8 = 0,
-    cd_rms_mode: u8 = 0,
-    s_hat_mode: u8 = 0,
-    digest: u64 = 0,
-};
-
-/// Hashes Loop-runtime depth, CD armed/reference/RMS/s_hat modes, and adapter digest into a plan-envelope digest.
-pub fn addEnvelopeLoop(d: *manifest.Digest, lp: EnvelopeLoop) void {
-    if (!lp.active) return;
-    d.addInt("loop active", 1);
-    d.addInt("loop depth", lp.depth);
-    d.addInt("loop cd armed", @intFromBool(lp.cd_armed));
-    d.addInt("loop cd ref", lp.cd_ref);
-    d.addInt("loop cd rms mode", lp.cd_rms_mode);
-    d.addInt("loop s hat mode", lp.s_hat_mode);
-    d.addInt("loop digest", lp.digest);
-}
 
 /// Logs the standard cached plan-envelope restoration summary.
 pub fn logEnvelopeRestored(
@@ -1543,7 +1506,7 @@ test "pipelines: failed, off-root, or write-error second load never contaminates
     try t.expectEqual(sentinel_sec, (try tmp.dir.statFile(t.io, rel_a, .{})).mtime.toSeconds());
 }
 
-test "pipelines: stqDecodeCode, beginEnvelopeDigest, and addEnvelopeKv distinguish codes, joined clamps, and KV configs" {
+test "pipelines: stqDecodeCode, beginEnvelopeDigest, and hashStruct distinguish codes, joined clamps, KV, streaming, optionals, and unions" {
     const t = std.testing;
     const format = @import("sushi_exl3").format;
     const kv_cfg = @import("../kv_quant_config.zig").KVQuantConfig;
@@ -1564,74 +1527,65 @@ test "pipelines: stqDecodeCode, beginEnvelopeDigest, and addEnvelopeKv distingui
     try t.expectEqualSlices(u8, &d16.final(), &d32.final());
     try t.expect(!std.mem.eql(u8, &d0.final(), &d16.final()));
 
-    var dk_dense = beginEnvelopeDigest("arch_a", key, 4096, 8, 16);
-    var dk_q8 = beginEnvelopeDigest("arch_a", key, 4096, 8, 16);
-    addEnvelopeKv(&dk_dense, "kv ", kv_cfg.dense);
-    addEnvelopeKv(&dk_q8, "kv ", kv_cfg.affine(8));
-    try t.expect(!std.mem.eql(u8, &dk_dense.final(), &dk_q8.final()));
-
-    // Shared streaming envelope core invalidates on every field (including pick_tolerance_on and borrow_from).
-    const s_base: EnvelopeStreaming = .{
-        .streamed = true,
-        .resident = false,
-        .slots_per_layer = 16,
-        .drop_n = 2,
-        .cache_bias_on = true,
-        .pick_tolerance_on = false,
-        .borrow_from = 4,
+    const SubMode = union(enum) { off, fast: u16, full: struct { depth: u32, tag: u8 } };
+    const SampleInput = struct {
+        kv: kv_cfg = kv_cfg.dense,
+        streaming: EnvelopeStreaming = .{},
+        opt_val: ?u32 = null,
+        mode: SubMode = .off,
+        rates: [4]u8 = .{ '0', '1', '2', '3' },
     };
-    const hashStream = struct {
-        fn f(k: manifest.Key, s: EnvelopeStreaming) [32]u8 {
+    const digestOf = struct {
+        fn f(k: manifest.Key, in: SampleInput) [32]u8 {
             var d = beginEnvelopeDigest("arch_s", k, 4096, 8, 16);
-            addEnvelopeStreaming(&d, s);
+            hashStruct(&d, in);
             return d.final();
         }
     }.f;
-    const hs0 = hashStream(key, s_base);
-    var s_tol = s_base;
-    s_tol.pick_tolerance_on = true;
-    try t.expect(!std.mem.eql(u8, &hs0, &hashStream(key, s_tol)));
-    var s_bor = s_base;
-    s_bor.borrow_from = 8;
-    try t.expect(!std.mem.eql(u8, &hs0, &hashStream(key, s_bor)));
-    var s_per_res = s_base;
-    s_per_res.resident_layer_hash = 0xdeadbeef;
-    try t.expect(!std.mem.eql(u8, &hs0, &hashStream(key, s_per_res)));
-    var s_bias = s_base;
-    s_bias.cache_bias_on = false;
-    try t.expect(!std.mem.eql(u8, &hs0, &hashStream(key, s_bias)));
 
-    // Shared loop envelope core invalidates on active, depth, cd_armed, cd_ref, cd_rms_mode, s_hat_mode, and digest.
-    const l_base: EnvelopeLoop = .{
-        .active = true,
-        .depth = 2,
-        .cd_armed = false,
-        .cd_ref = 0,
-        .cd_rms_mode = 0,
-        .s_hat_mode = 0,
-        .digest = 0x1234,
+    const base: SampleInput = .{
+        .streaming = .{
+            .streamed = true,
+            .resident = false,
+            .slots_per_layer = 16,
+            .drop_n = 2,
+            .cache_bias_on = true,
+            .pick_tolerance_on = false,
+            .borrow_from = 4,
+        },
     };
-    const hashLoop = struct {
-        fn f(k: manifest.Key, lp: EnvelopeLoop) [32]u8 {
-            var d = beginEnvelopeDigest("arch_l", k, 4096, 8, 16);
-            addEnvelopeLoop(&d, lp);
-            return d.final();
-        }
-    }.f;
-    const hl0 = hashLoop(key, l_base);
-    var l_cd = l_base;
-    l_cd.cd_armed = true;
-    try t.expect(!std.mem.eql(u8, &hl0, &hashLoop(key, l_cd)));
-    var l_ref = l_base;
-    l_ref.cd_ref = 1;
-    try t.expect(!std.mem.eql(u8, &hl0, &hashLoop(key, l_ref)));
-    var l_rms = l_base;
-    l_rms.cd_rms_mode = 1;
-    try t.expect(!std.mem.eql(u8, &hl0, &hashLoop(key, l_rms)));
-    var l_shat = l_base;
-    l_shat.s_hat_mode = 1;
-    try t.expect(!std.mem.eql(u8, &hl0, &hashLoop(key, l_shat)));
-    var l_off = l_base;
-    l_off.active = false;
-    try t.expect(!std.mem.eql(u8, &hl0, &hashLoop(key, l_off)));
+    const h0 = digestOf(key, base);
+    try t.expectEqualSlices(u8, &h0, &digestOf(key, base));
+
+    var s_kv = base;
+    s_kv.kv = kv_cfg.affine(8);
+    try t.expect(!std.mem.eql(u8, &h0, &digestOf(key, s_kv)));
+
+    var s_tol = base;
+    s_tol.streaming.pick_tolerance_on = true;
+    try t.expect(!std.mem.eql(u8, &h0, &digestOf(key, s_tol)));
+
+    var s_bor = base;
+    s_bor.streaming.borrow_from = 8;
+    try t.expect(!std.mem.eql(u8, &h0, &digestOf(key, s_bor)));
+
+    var s_per_res = base;
+    s_per_res.streaming.resident_layer_hash = 0xdeadbeef;
+    try t.expect(!std.mem.eql(u8, &h0, &digestOf(key, s_per_res)));
+
+    var s_opt = base;
+    s_opt.opt_val = 0; // null vs Some(0) must differ
+    try t.expect(!std.mem.eql(u8, &h0, &digestOf(key, s_opt)));
+
+    var s_fast = base;
+    s_fast.mode = .{ .fast = 4 };
+    var s_full = base;
+    s_full.mode = .{ .full = .{ .depth = 3, .tag = 1 } };
+    const hf = digestOf(key, s_fast);
+    try t.expect(!std.mem.eql(u8, &h0, &hf));
+    try t.expect(!std.mem.eql(u8, &hf, &digestOf(key, s_full)));
+
+    var s_rates = base;
+    s_rates.rates[2] = '9';
+    try t.expect(!std.mem.eql(u8, &h0, &digestOf(key, s_rates)));
 }

@@ -9,7 +9,6 @@ const core = @import("../tensor/core.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
-const envelope_hash = @import("../tensor/plan/envelope_hash.zig");
 const log = @import("../log.zig");
 const model = @import("../model.zig");
 const tp = @import("../tp.zig");
@@ -2027,28 +2026,77 @@ pub fn runJoined(m: *Model, segs: []const dsv41_forward.Seg, lazy_head: bool, ou
 
 pub const envelope_arch = "dsv41-halves-v3";
 
+pub const VisionEncodeKey = struct {
+    quantized: bool = false,
+    max_patches: u64 = 0,
+    layers: u32 = 0,
+    hidden: u32 = 0,
+    heads: u32 = 0,
+    inter: u32 = 0,
+    patch: u32 = 0,
+    downsample: u32 = 0,
+    max_tokens: u32 = 0,
+};
+
+pub const TpPrefillKey = struct {
+    microbatch: bool = false,
+    sp_indexer: bool = false,
+    /// The chunk start auto row-sharded index picks begin at (`mla.sp_index_auto_p0`), 0 when off.
+    sp_indexer_auto: u32 = 0,
+    engram_shard: bool = false,
+    defer_expand: bool = true,
+};
+
+pub const TpMeshKey = struct {
+    adaptive: bool = false,
+    rank: u32 = 0,
+    size: u32,
+    heads: u32 = 0,
+    o_groups: u32 = 0,
+    moe_inter: u32 = 0,
+    vocab_lo: u32 = 0,
+    vocab_hi: u32 = 0,
+    prefill: TpPrefillKey = .{},
+};
+
+pub const TpKey = union(enum) {
+    off,
+    adaptive: TpPrefillKey,
+    sharded: TpMeshKey,
+};
+
+pub const LoopFoldedDsparkKey = struct {
+    rate_n: u32 = 0,
+    extras: bool = false,
+};
+
+pub const LoopKey = struct {
+    depth: u32 = 1,
+    core_start: u32 = 0,
+    core_end: u32 = 0,
+    entry_rank: u32 = 0,
+    round: u8 = 0,
+    control: bool = false,
+    cd_armed: bool = false,
+    cd_ref: u8 = 0,
+    digest: u64 = 0,
+    folded_rate_n: ?u32 = null,
+    folded_dspark: ?LoopFoldedDsparkKey = null,
+    early_exit: bool = false,
+    ring_window: u32 = 0,
+};
+
 /// Exact inputs steering DeepSeek-V4.1's static-bill plan envelopes.
 pub const EnvelopeKeyInput = struct {
-    adaptive_tp: bool = false,
     manifest_key: manifest.Key,
     reach: usize,
     joined: usize,
     chunk_max: usize = 0,
     lazy_head: bool = true,
     route_spec: bool = true,
-    has_dspark: bool = false,
-    dspark_block: u32 = 0,
+    dspark_block: ?u32 = null,
     has_vision: bool = false,
-    has_encode: bool = false,
-    vision_quantized: bool = false,
-    max_patches: u64 = 0,
-    vision_layers: u32 = 0,
-    vision_hidden: u32 = 0,
-    vision_heads: u32 = 0,
-    vision_inter: u32 = 0,
-    vision_patch: u32 = 0,
-    vision_downsample: u32 = 0,
-    vision_max_tokens: u32 = 0,
+    encode: ?VisionEncodeKey = null,
     has_suppress: bool = false,
     alignment: u64 = plan.region.default_alignment,
     guard: u64 = plan.region.test_guard,
@@ -2057,7 +2105,7 @@ pub const EnvelopeKeyInput = struct {
     qat_on: bool = false,
     spill_pools: bool = false,
     wide_arms_mask: u8 = 0xff,
-    ced_split: usize = std.math.maxInt(usize),
+    ced_split: ?usize = null,
     pipe_depth: usize = 0,
     window: u32 = 0,
     max_ratio: usize = 1,
@@ -2069,52 +2117,17 @@ pub const EnvelopeKeyInput = struct {
     index_nax_keys: usize = 0,
     index_stream_tile: usize = 0,
     prefetch_lead_rows: u8 = 0,
-    streamed: bool = false,
-    resident: bool = true,
-    slots_per_layer: u16 = 0,
-    drop_n: u16 = 0,
+    streaming: cooler_pipelines.EnvelopeStreaming = .{},
     keeps_scales: bool = false,
-    borrow_from: usize = std.math.maxInt(usize),
-    cache_bias_on: bool = false,
-    pick_tolerance_on: bool = false,
-    resident_layer_hash: u64 = 0,
     has_engram: bool = false,
     stq_experts: bool = false,
-    tp_rank: u32 = 0,
-    tp_size: u32 = 1,
-    tp_heads: u32 = 0,
-    tp_o_groups: u32 = 0,
-    tp_moe_inter: u32 = 0,
-    tp_vocab_lo: u32 = 0,
-    tp_vocab_hi: u32 = 0,
-    tp_microbatch: bool = false,
-    tp_sp_indexer: bool = false,
-    /// The chunk start auto row-sharded index picks begin at (`mla.sp_index_auto_p0`), 0 when off.
-    tp_sp_indexer_auto: u32 = 0,
-    tp_engram_shard: bool = false,
-    tp_defer_expand: bool = true,
+    tp: TpKey = .off,
     attn_qtile: bool = true,
     attn_full_span: bool = true,
     hoist_fp4_max_nc: u32 = dsv41_kernels.default_hoist_fp4_max_nc,
     index_wide: bool = true,
     int8_moe: bool = false,
-    loop_active: bool = false,
-    loop_depth: u32 = 1,
-    loop_core_start: u32 = 0,
-    loop_core_end: u32 = 0,
-    loop_entry_rank: u32 = 0,
-    loop_round: u8 = 0,
-    loop_control: bool = false,
-    loop_cd_armed: bool = false,
-    loop_cd_ref: u8 = 0,
-    loop_digest: u64 = 0,
-    loop_folded: bool = false,
-    loop_folded_rate_n: u32 = 0,
-    loop_folded_dspark: bool = false,
-    loop_folded_dspark_rate_n: u32 = 0,
-    loop_folded_dspark_extras: bool = false,
-    loop_early_exit: bool = false,
-    loop_ring_window: u32 = 0,
+    loop: ?LoopKey = null,
 };
 
 fn modelFlagsMask(m: *const Model) u32 {
@@ -2148,50 +2161,16 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     var norm = in;
     norm.joined = if (in.joined > 1) @min(in.joined, joined_max) else 0;
     norm.logits_rows = @max(in.logits_rows, 0);
-    if (norm.tp_size <= 1) {
-        norm.tp_rank = 0;
-        norm.tp_size = 1;
-        norm.tp_heads = 0;
-        norm.tp_o_groups = 0;
-        norm.tp_moe_inter = 0;
-        norm.tp_vocab_lo = 0;
-        norm.tp_vocab_hi = 0;
-        if (!norm.adaptive_tp) {
-            norm.tp_microbatch = false;
-            norm.tp_sp_indexer = false;
-            norm.tp_sp_indexer_auto = 0;
-            norm.tp_engram_shard = false;
-            norm.tp_defer_expand = true;
-        }
-    }
-    if (!norm.loop_active) {
-        norm.loop_depth = 1;
-        norm.loop_core_start = 0;
-        norm.loop_core_end = 0;
-        norm.loop_entry_rank = 0;
-        norm.loop_round = 0;
-        norm.loop_control = false;
-        norm.loop_cd_armed = false;
-        norm.loop_cd_ref = 0;
-        norm.loop_digest = 0;
-        norm.loop_folded = false;
-        norm.loop_folded_rate_n = 0;
-        norm.loop_folded_dspark = false;
-        norm.loop_folded_dspark_rate_n = 0;
-        norm.loop_folded_dspark_extras = false;
-        norm.loop_early_exit = false;
-        norm.loop_ring_window = 0;
-    } else {
-        if (!norm.loop_folded) norm.loop_folded_rate_n = 0;
-        if (!norm.loop_folded_dspark) {
-            norm.loop_folded_dspark_rate_n = 0;
-            norm.loop_folded_dspark_extras = false;
+    if (norm.tp == .sharded) {
+        const sh = norm.tp.sharded;
+        if (sh.size <= 1) {
+            norm.tp = if (sh.adaptive) .{ .adaptive = sh.prefill } else .off;
         }
     }
     var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, norm.manifest_key, norm.reach, norm.joined, joined_max);
-    if (norm.tp_size > 1 or norm.adaptive_tp) d.addInt("tp prefill rev", tp_prefill_rev);
+    if (norm.tp != .off) d.addInt("tp prefill rev", tp_prefill_rev);
     d.addInt("async settle", 1);
-    envelope_hash.hashStruct(&d, norm);
+    cooler_pipelines.hashStruct(&d, norm);
     return d.final();
 }
 
@@ -2209,30 +2188,46 @@ pub fn envelopeKeyFor(
 ) [32]u8 {
     const v = if (has_encode) m.cfg.vision else null;
     const has_vision = hasVisionRows(m);
-    const es = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine);
     const tp_eff = tp.effSize();
     const tp_active = tp.on() or tp_eff > 1;
+    const tp_prefill: TpPrefillKey = .{
+        .microbatch = dsv41_model.tpMicrobatchEnabled(),
+        .sp_indexer = dsv41_model.tpSpIndexerEnabled(),
+        .sp_indexer_auto = if (mla.spIndexAutoMode()) @intCast(mla.sp_index_auto_p0) else 0,
+        .engram_shard = true,
+        .defer_expand = true,
+    };
+    const tp_key: TpKey = if (tp_active) .{ .sharded = .{
+        .adaptive = m.adaptive_tp,
+        .rank = if (tp.on()) tp.rank else 0,
+        .size = tp_eff,
+        .heads = m.cfg.heads,
+        .o_groups = m.cfg.o_groups,
+        .moe_inter = m.cfg.moe_inter,
+        .vocab_lo = m.vocab_lo,
+        .vocab_hi = m.vocab_hi,
+        .prefill = tp_prefill,
+    } } else if (m.adaptive_tp) .{ .adaptive = tp_prefill } else .off;
     return envelopeKey(.{
-        .adaptive_tp = m.adaptive_tp,
         .manifest_key = manifest_key,
         .reach = reach,
         .joined = joined,
         .chunk_max = chunk_max,
         .lazy_head = m.lazy_head,
         .route_spec = m.route_spec,
-        .has_dspark = m.dspark != null,
-        .dspark_block = m.cfg.dspark.block,
+        .dspark_block = if (m.dspark != null) m.cfg.dspark.block else null,
         .has_vision = has_vision,
-        .has_encode = has_encode,
-        .vision_quantized = has_encode and vision_quantized,
-        .max_patches = max_patches,
-        .vision_layers = if (v) |vis| vis.layers else 0,
-        .vision_hidden = if (v) |vis| vis.hidden else 0,
-        .vision_heads = if (v) |vis| vis.heads else 0,
-        .vision_inter = if (v) |vis| vis.inter else 0,
-        .vision_patch = if (v) |vis| vis.patch else 0,
-        .vision_downsample = if (v) |vis| vis.downsample else 0,
-        .vision_max_tokens = if (v) |vis| vis.max_tokens else 0,
+        .encode = if (has_encode) .{
+            .quantized = vision_quantized,
+            .max_patches = max_patches,
+            .layers = if (v) |vis| vis.layers else 0,
+            .hidden = if (v) |vis| vis.hidden else 0,
+            .heads = if (v) |vis| vis.heads else 0,
+            .inter = if (v) |vis| vis.inter else 0,
+            .patch = if (v) |vis| vis.patch else 0,
+            .downsample = if (v) |vis| vis.downsample else 0,
+            .max_tokens = if (v) |vis| vis.max_tokens else 0,
+        } else null,
         .has_suppress = has_suppress,
         .wide_band_limit = plan.region.wide_band_limit,
         .act_dtype = @bitCast(@backingInt(m.act)),
@@ -2242,7 +2237,7 @@ pub fn envelopeKeyFor(
             (@as(u8, @intFromBool(wa.expand_fused)) | (@as(u8, @intFromBool(wa.engram_fused)) << 1) | (@as(u8, @intFromBool(wa.grouped_heads)) << 2))
         else
             0xff,
-        .ced_split = m.ced_split orelse std.math.maxInt(usize),
+        .ced_split = m.ced_split,
         .pipe_depth = m.pipe_depth,
         .window = m.cfg.window,
         .max_ratio = maxRatio(&m.cfg),
@@ -2254,51 +2249,34 @@ pub fn envelopeKeyFor(
         .index_nax_keys = m.index_nax_keys,
         .index_stream_tile = m.index_stream_tile,
         .prefetch_lead_rows = m.prefetch_lead_rows,
-        .streamed = es.streamed,
-        .resident = es.resident,
-        .slots_per_layer = es.slots_per_layer,
-        .drop_n = es.drop_n,
+        .streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine),
         .keeps_scales = if (engine) |e| e.kept != null else false,
-        .borrow_from = es.borrow_from,
-        .cache_bias_on = es.cache_bias_on,
-        .pick_tolerance_on = es.pick_tolerance_on,
-        .resident_layer_hash = es.resident_layer_hash,
         .has_engram = m.hash != null,
         .stq_experts = m.cfg.expert_dec != null,
-        .tp_rank = if (tp.on()) tp.rank else 0,
-        .tp_size = if (tp_active) tp_eff else 1,
-        .tp_heads = m.cfg.heads,
-        .tp_o_groups = m.cfg.o_groups,
-        .tp_moe_inter = m.cfg.moe_inter,
-        .tp_vocab_lo = m.vocab_lo,
-        .tp_vocab_hi = m.vocab_hi,
-        .tp_microbatch = (tp_active or m.adaptive_tp) and dsv41_model.tpMicrobatchEnabled(),
-        .tp_sp_indexer = (tp_active or m.adaptive_tp) and dsv41_model.tpSpIndexerEnabled(),
-        .tp_sp_indexer_auto = if ((tp_active or m.adaptive_tp) and mla.spIndexAutoMode()) @intCast(mla.sp_index_auto_p0) else 0,
-        .tp_engram_shard = tp_active or m.adaptive_tp,
-        .tp_defer_expand = tp_active or m.adaptive_tp,
+        .tp = tp_key,
         .attn_qtile = dsv41_kernels.attnQtileOn(),
         .attn_full_span = mla.attnFullSpanOn(),
         .hoist_fp4_max_nc = @intCast(dsv41_kernels.hoistFp4MaxNc()),
         .index_wide = dsv41_kernels.indexWideOn(),
         .int8_moe = exl3.kernels.int8MoeActive(),
-        .loop_active = m.loop != null,
-        .loop_depth = if (m.loop) |lp| @intCast(lp.depth) else 1,
-        .loop_core_start = if (m.loop) |lp| lp.meta.core_start else 0,
-        .loop_core_end = if (m.loop) |lp| lp.meta.core_end else 0,
-        .loop_entry_rank = if (m.loop) |lp| lp.meta.entry_rank else 0,
-        .loop_round = if (m.loop) |lp| @backingInt(lp.meta.round) else 0,
-        .loop_control = if (m.loop) |lp| lp.meta.control else false,
-        .loop_cd_armed = if (m.loop) |lp| lp.cdArmed() else false,
-        .loop_cd_ref = if (m.loop) |lp| @backingInt(lp.cd_ref) else 0,
-        .loop_digest = if (m.loop) |lp| lp.digest else 0,
-        .loop_folded = if (m.loop) |lp| lp.folded_active else false,
-        .loop_folded_rate_n = if (m.loop) |lp| lp.folded_rate_n else 0,
-        .loop_folded_dspark = if (m.loop) |lp| lp.folded_dspark_active else false,
-        .loop_folded_dspark_rate_n = if (m.loop) |lp| lp.folded_dspark_rate_n else 0,
-        .loop_folded_dspark_extras = if (m.loop) |lp| lp.folded_dspark_has_extras else false,
-        .loop_early_exit = if (m.loop) |lp| lp.earlyExitActive() else false,
-        .loop_ring_window = if (m.loop) |lp| lp.ring_window else 0,
+        .loop = if (m.loop) |lp| .{
+            .depth = @intCast(lp.depth),
+            .core_start = lp.meta.core_start,
+            .core_end = lp.meta.core_end,
+            .entry_rank = lp.meta.entry_rank,
+            .round = @backingInt(lp.meta.round),
+            .control = lp.meta.control,
+            .cd_armed = lp.cdArmed(),
+            .cd_ref = @backingInt(lp.cd_ref),
+            .digest = lp.digest,
+            .folded_rate_n = if (lp.folded_active) lp.folded_rate_n else null,
+            .folded_dspark = if (lp.folded_dspark_active) .{
+                .rate_n = lp.folded_dspark_rate_n,
+                .extras = lp.folded_dspark_has_extras,
+            } else null,
+            .early_exit = lp.earlyExitActive(),
+            .ring_window = lp.ring_window,
+        } else null,
     });
 }
 
@@ -2338,192 +2316,52 @@ pub fn saveEnvelope(p: *Plans) void {
     cooler_pipelines.saveCachedEnvelope(p.gpa, envelope_arch, p.envelope_key, p.narrow, p.encode, &p.wide_cache, &.{}, &p.envelope_dirty);
 }
 
-test "dsv41 plan: envelopeKey invalidates on every key input mutation" {
+test "dsv41 plan: envelopeKey normalizes joined, logits_rows, and degenerate TP1 sharded mode" {
     const t = std.testing;
+    const joined_max: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
     const base: EnvelopeKeyInput = .{
         .manifest_key = .{ .scope = @splat('d'), .build = @splat('1') },
         .reach = 32768,
         .joined = 4,
-        .chunk_max = 2048,
-        .lazy_head = true,
-        .route_spec = true,
-        .has_dspark = true,
-        .dspark_block = 4,
-        .has_vision = true,
-        .has_encode = true,
-        .max_patches = 4096,
-        .vision_layers = 24,
-        .vision_hidden = 1152,
-        .vision_heads = 16,
-        .vision_inter = 4304,
-        .vision_patch = 14,
-        .vision_downsample = 2,
-        .vision_max_tokens = 1120,
-        .has_suppress = true,
-        .spill_pools = true,
-        .ced_split = 20,
-        .slots_per_layer = 32,
     };
     const k0 = envelopeKey(base);
     try t.expectEqualSlices(u8, &k0, &envelopeKey(base));
 
-    var m_reach = base;
-    m_reach.reach = 65536;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_reach)));
+    var j0 = base;
+    j0.joined = 0;
+    var j1 = base;
+    j1.joined = 1;
+    try t.expectEqualSlices(u8, &envelopeKey(j0), &envelopeKey(j1));
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(j0)));
 
-    var m_joined = base;
-    m_joined.joined = 8;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_joined)));
+    var jmax = base;
+    jmax.joined = joined_max;
+    var jover = base;
+    jover.joined = joined_max + 9;
+    try t.expectEqualSlices(u8, &envelopeKey(jmax), &envelopeKey(jover));
 
-    var m_chunk = base;
-    m_chunk.chunk_max = 4096;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_chunk)));
+    var lr0 = base;
+    lr0.logits_rows = 0;
+    var lr_neg = base;
+    lr_neg.logits_rows = -5;
+    try t.expectEqualSlices(u8, &envelopeKey(lr0), &envelopeKey(lr_neg));
 
-    var m_lazy = base;
-    m_lazy.lazy_head = false;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_lazy)));
+    // Degenerate `.sharded` with `size <= 1` collapses to `.off` (or `.adaptive` when adaptive=true).
+    var tp1_off = base;
+    tp1_off.tp = .{ .sharded = .{ .size = 1, .rank = 7, .heads = 16, .prefill = .{ .microbatch = true } } };
+    try t.expectEqualSlices(u8, &k0, &envelopeKey(tp1_off));
 
-    var m_spec = base;
-    m_spec.route_spec = false;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_spec)));
+    const prefill: TpPrefillKey = .{ .microbatch = true, .sp_indexer = true };
+    var tp_ad = base;
+    tp_ad.tp = .{ .adaptive = prefill };
+    var tp1_ad = base;
+    tp1_ad.tp = .{ .sharded = .{ .adaptive = true, .size = 1, .rank = 3, .prefill = prefill } };
+    try t.expectEqualSlices(u8, &envelopeKey(tp_ad), &envelopeKey(tp1_ad));
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(tp_ad)));
 
-    var m_dspark = base;
-    m_dspark.has_dspark = false;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_dspark)));
-
-    var m_vis = base;
-    m_vis.has_vision = false;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_vis)));
-
-    var m_enc = base;
-    m_enc.has_encode = false;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_enc)));
-
-    var m_patches = base;
-    m_patches.max_patches = 2048;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_patches)));
-
-    var m_sup = base;
-    m_sup.has_suppress = false;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_sup)));
-
-    var m_ced = base;
-    m_ced.ced_split = std.math.maxInt(usize);
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_ced)));
-
-    var m_manifest = base;
-    m_manifest.manifest_key.build = @splat('2');
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_manifest)));
-
-    var m_vq = base;
-    m_vq.vision_quantized = !base.vision_quantized;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_vq)));
-
-    var m_band = base;
-    m_band.wide_band_limit = 0;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_band)));
-
-    var m_bias = base;
-    m_bias.cache_bias_on = true;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_bias)));
-
-    var m_tol = base;
-    m_tol.pick_tolerance_on = true;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_tol)));
-
-    var m_vmax = base;
-    m_vmax.verify_max = 16;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_vmax)));
-
-    var m_loop_live = base;
-    m_loop_live.loop_active = true;
-    m_loop_live.loop_depth = 3;
-    m_loop_live.loop_digest = 0x1111;
-    const k_live = envelopeKey(m_loop_live);
-    var m_loop_fold = m_loop_live;
-    m_loop_fold.loop_folded = true;
-    m_loop_fold.loop_folded_rate_n = 80;
-    const k_fold = envelopeKey(m_loop_fold);
-    try t.expect(!std.mem.eql(u8, &k_live, &k_fold));
-    var m_loop_fold64 = m_loop_fold;
-    m_loop_fold64.loop_folded_rate_n = 64;
-    try t.expect(!std.mem.eql(u8, &k_fold, &envelopeKey(m_loop_fold64)));
-
-    var m_loop_fdsp = m_loop_fold;
-    m_loop_fdsp.loop_folded_dspark = true;
-    m_loop_fdsp.loop_folded_dspark_rate_n = 80;
-    const k_fdsp = envelopeKey(m_loop_fdsp);
-    try t.expect(!std.mem.eql(u8, &k_fold, &k_fdsp));
-    var m_loop_fdsp64 = m_loop_fdsp;
-    m_loop_fdsp64.loop_folded_dspark_rate_n = 64;
-    try t.expect(!std.mem.eql(u8, &k_fdsp, &envelopeKey(m_loop_fdsp64)));
-    var m_loop_fdsp_v2 = m_loop_fdsp;
-    m_loop_fdsp_v2.loop_folded_dspark_extras = true;
-    const k_fdsp_v2 = envelopeKey(m_loop_fdsp_v2);
-    try t.expect(!std.mem.eql(u8, &k_fdsp, &k_fdsp_v2));
-    var m_loop_fdsp_b15 = m_loop_fdsp_v2;
-    m_loop_fdsp_b15.dspark_block = 15;
-    try t.expect(!std.mem.eql(u8, &k_fdsp_v2, &envelopeKey(m_loop_fdsp_b15)));
-
-    var m_loop_ee = m_loop_live;
-    m_loop_ee.loop_early_exit = true;
-    try t.expect(!std.mem.eql(u8, &k_live, &envelopeKey(m_loop_ee)));
-
-    var m_loop_rw0 = m_loop_fold;
-    m_loop_rw0.loop_ring_window = 0;
-    try t.expectEqualSlices(u8, &k_fold, &envelopeKey(m_loop_rw0));
-    var m_loop_rw4k = m_loop_fold;
-    m_loop_rw4k.loop_ring_window = 4096;
-    const k_rw4k = envelopeKey(m_loop_rw4k);
-    try t.expect(!std.mem.eql(u8, &k_fold, &k_rw4k));
-    var m_loop_rw8k = m_loop_fold;
-    m_loop_rw8k.loop_ring_window = 8192;
-    try t.expect(!std.mem.eql(u8, &k_rw4k, &envelopeKey(m_loop_rw8k)));
-
-    // TP microbatch flag invalidates envelope key when TP is active (and leaves TP1 untouched).
-    var m_tp1_mb = base;
-    m_tp1_mb.tp_microbatch = true;
-    try t.expectEqualSlices(u8, &k0, &envelopeKey(m_tp1_mb));
-
-    var m_tp2_off = base;
-    m_tp2_off.tp_size = 2;
-    m_tp2_off.tp_microbatch = false;
-    var m_tp2_on = m_tp2_off;
-    m_tp2_on.tp_microbatch = true;
-    try t.expect(!std.mem.eql(u8, &envelopeKey(m_tp2_off), &envelopeKey(m_tp2_on)));
-
-    // Every TP prefill-path toggle splits TP keys; TP1 keys ignore the TP-only ones.
-    var m_tp1_sp = base;
-    m_tp1_sp.tp_sp_indexer = true;
-    m_tp1_sp.tp_engram_shard = true;
-    try t.expectEqualSlices(u8, &k0, &envelopeKey(m_tp1_sp));
-    const tp_toggles = [_][]const u8{ "tp_microbatch", "tp_sp_indexer", "tp_engram_shard", "tp_defer_expand", "attn_qtile", "attn_full_span", "index_wide" };
-    inline for (tp_toggles) |field| {
-        var off = m_tp2_on;
-        off.tp_sp_indexer = true;
-        var on = off;
-        @field(off, field) = false;
-        @field(on, field) = true;
-        try t.expect(!std.mem.eql(u8, &envelopeKey(off), &envelopeKey(on)));
-    }
-
-    // Kernel-path toggles that change prefill scratch split TP1 keys only when flipped from default (defaults keep k0).
-    inline for (.{ "attn_qtile", "attn_full_span", "index_wide" }) |field| {
-        var off = base;
-        @field(off, field) = false;
-        try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(off)));
-    }
-    var m_i8_moe = base;
-    m_i8_moe.int8_moe = true;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_i8_moe)));
-
-    // Auto row-sharded index picks split TP keys by their start; TP1 keys ignore them.
-    var m_tp1_auto = base;
-    m_tp1_auto.tp_sp_indexer_auto = @intCast(mla.sp_index_auto_p0);
-    try t.expectEqualSlices(u8, &k0, &envelopeKey(m_tp1_auto));
-    var m_tp2_auto = m_tp2_on;
-    m_tp2_auto.tp_sp_indexer_auto = @intCast(mla.sp_index_auto_p0);
-    try t.expect(!std.mem.eql(u8, &envelopeKey(m_tp2_on), &envelopeKey(m_tp2_auto)));
+    var tp2 = base;
+    tp2.tp = .{ .sharded = .{ .size = 2, .prefill = prefill } };
+    try t.expect(!std.mem.eql(u8, &envelopeKey(tp_ad), &envelopeKey(tp2)));
 }
 
 test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {
@@ -2656,42 +2494,6 @@ test "dsv41 plan: per-mode fixed_sizes keeps CED-only large fixed asks from trig
     };
     try t.expect(!plain_fixed.contains(ced_only_fixed));
     try t.expect(ced_fixed.contains(ced_only_fixed));
-}
-
-test "dsv41 loop envelopeKey separates entry_rank, round, control, and digest" {
-    const t = std.testing;
-    const base: EnvelopeKeyInput = .{
-        .manifest_key = .{ .build = "0123456789abcdef".*, .scope = "fedcba9876543210".* },
-        .reach = 1024,
-        .joined = 4,
-        .chunk_max = 64,
-        .loop_active = true,
-        .loop_depth = 2,
-        .loop_core_start = 4,
-        .loop_core_end = 16,
-        .loop_entry_rank = 8,
-        .loop_round = @backingInt(@import("dsv41_loop.zig").Round.trainer),
-        .loop_control = false,
-        .loop_cd_armed = false,
-        .loop_digest = 0x1111_2222_3333_4444,
-    };
-    const k_base = envelopeKey(base);
-
-    var diff_rank = base;
-    diff_rank.loop_entry_rank = 64;
-    try t.expect(!std.mem.eql(u8, &k_base, &envelopeKey(diff_rank)));
-
-    var diff_round = base;
-    diff_round.loop_round = @backingInt(@import("dsv41_loop.zig").Round.sushi);
-    try t.expect(!std.mem.eql(u8, &k_base, &envelopeKey(diff_round)));
-
-    var diff_ctrl = base;
-    diff_ctrl.loop_control = true;
-    try t.expect(!std.mem.eql(u8, &k_base, &envelopeKey(diff_ctrl)));
-
-    var diff_digest = base;
-    diff_digest.loop_digest = 0x5555_6666_7777_8888;
-    try t.expect(!std.mem.eql(u8, &k_base, &envelopeKey(diff_digest)));
 }
 
 test "dsv41 engram: row-sharded TP2 and TP4 match unsharded bit-exact (plain and ablated)" {

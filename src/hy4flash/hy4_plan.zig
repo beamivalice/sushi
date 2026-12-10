@@ -8,7 +8,6 @@ const api = @import("../tensor/api.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
-const envelope_hash = @import("../tensor/plan/envelope_hash.zig");
 const log = @import("../log.zig");
 const hy4_model = @import("hy4_model.zig");
 const hy4_joined = @import("hy4_joined.zig");
@@ -869,34 +868,33 @@ pub const endJoinedGroups = Exec.endJoinedGroups;
 
 pub const envelope_arch = "hy4flash-v2";
 
+pub const DrafterKey = struct {
+    draft: u32 = 0,
+    layers: u32 = 0,
+    targets_hash: [16]u8 = @splat('0'),
+};
+
+pub const VisionEncodeKey = struct {
+    max_patches: u64 = 0,
+    attn_rows: u64 = 0,
+    vision: hy4_config.Vision = .{},
+};
+
 /// Exact inputs steering Hy4-Flash's static-bill plan envelopes and latched HC grants.
 pub const EnvelopeKeyInput = struct {
     manifest_key: manifest.Key,
     reach: usize,
     joined: usize,
     kv: KVQuantConfig,
-    drafts: bool,
-    dfly_draft: u32 = 0,
-    dfly_layers: u32 = 0,
-    dfly_targets_hash: [16]u8 = @splat('0'),
+    drafter: ?DrafterKey = null,
     keep_hidden: bool = false,
     serves_requests: bool = true,
-    has_encode: bool = false,
-    max_patches: u64 = 0,
-    vision_attn_rows: u64 = 0,
-    vision: hy4_config.Vision = .{},
+    encode: ?VisionEncodeKey = null,
     has_suppress: bool = false,
     alignment: u64 = plan.region.default_alignment,
     guard: u64 = plan.region.test_guard,
-    streamed: bool = false,
-    resident: bool = true,
-    slots_per_layer: u16 = 0,
-    drop_n: u16 = 0,
-    cache_bias_on: bool = false,
-    pick_tolerance_on: bool = false,
-    borrow_from: usize = std.math.maxInt(usize),
-    has_engram: bool = false,
-    engram_hash: [16]u8 = @splat('0'),
+    streaming: cooler_pipelines.EnvelopeStreaming = .{},
+    engram_hash: ?[16]u8 = null,
     embed_gpu: bool = false,
     embed_gather: bool = false,
     lm_head_stq: bool = false,
@@ -991,7 +989,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     var norm = in;
     norm.joined = if (in.joined > 1) @min(in.joined, joined_rows_max) else 0;
     var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, norm.manifest_key, norm.reach, norm.joined, joined_rows_max);
-    envelope_hash.hashStruct(&d, norm);
+    cooler_pipelines.hashStruct(&d, norm);
     return d.final();
 }
 
@@ -1007,32 +1005,26 @@ pub fn envelopeKeyFor(
     joined: usize,
     has_suppress: bool,
 ) [32]u8 {
-    const es = cooler_pipelines.EnvelopeStreaming.fromEngine(m.streamed, m.experts);
     return envelopeKey(.{
         .manifest_key = manifest_key,
         .reach = reach,
         .joined = joined,
         .kv = kv,
-        .drafts = drafter != null,
-        .dfly_draft = m.config.dfly.draft,
-        .dfly_layers = m.config.dfly.layers,
-        .dfly_targets_hash = dflyTargetsHash(&m.config.dfly),
+        .drafter = if (drafter != null) .{
+            .draft = m.config.dfly.draft,
+            .layers = m.config.dfly.layers,
+            .targets_hash = dflyTargetsHash(&m.config.dfly),
+        } else null,
         .keep_hidden = m.keep_hidden,
         .serves_requests = m.serves_requests,
-        .has_encode = has_encode,
-        .max_patches = max_patches,
-        .vision_attn_rows = vision_attn_rows,
-        .vision = if (has_encode) (m.config.vision orelse .{}) else .{},
+        .encode = if (has_encode) .{
+            .max_patches = max_patches,
+            .attn_rows = vision_attn_rows,
+            .vision = m.config.vision orelse .{},
+        } else null,
         .has_suppress = has_suppress,
-        .streamed = es.streamed,
-        .resident = es.resident,
-        .slots_per_layer = es.slots_per_layer,
-        .drop_n = es.drop_n,
-        .cache_bias_on = es.cache_bias_on,
-        .pick_tolerance_on = es.pick_tolerance_on,
-        .borrow_from = es.borrow_from,
-        .has_engram = m.hash != null,
-        .engram_hash = engramHash(&m.config.engram),
+        .streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(m.streamed, m.experts),
+        .engram_hash = if (m.hash != null) engramHash(&m.config.engram) else null,
         .embed_gpu = m.embed_gpu != null,
         .embed_gather = m.embed_gather != null,
         .lm_head_stq = m.lm_head_stq != null,
@@ -1106,94 +1098,29 @@ pub fn saveEnvelope(m: *const Model, p: *Plans) void {
     cooler_pipelines.saveCachedEnvelope(p.gpa, envelope_arch, p.envelope_key, p.narrow, p.encode, &p.wide_cache, grants_bytes, &p.envelope_dirty);
 }
 
-test "hy4 plan: envelopeKey invalidates on every key input mutation" {
+test "hy4 plan: envelopeKey normalizes joined" {
     const t = std.testing;
     const base: EnvelopeKeyInput = .{
         .manifest_key = .{ .scope = @splat('a'), .build = @splat('1') },
         .reach = 32768,
         .joined = 4,
         .kv = KVQuantConfig.engine_default,
-        .drafts = true,
-        .dfly_draft = 5,
-        .dfly_layers = 1,
-        .keep_hidden = true,
-        .has_encode = true,
-        .max_patches = 4096,
-        .vision_attn_rows = 2048,
-        .vision = .{ .layers = 24, .hidden = 1152, .heads = 16, .inter = 4304, .patch = 14, .merge = 2, .out_hidden = 2048 },
-        .has_suppress = true,
-        .streamed = true,
-        .resident = false,
-        .slots_per_layer = 32,
-        .hc_tg = 512,
-        .wide_on = true,
     };
     const k0 = envelopeKey(base);
     try t.expectEqualSlices(u8, &k0, &envelopeKey(base));
 
-    var m_reach = base;
-    m_reach.reach = 65536;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_reach)));
+    var j0 = base;
+    j0.joined = 0;
+    var j1 = base;
+    j1.joined = 1;
+    try t.expectEqualSlices(u8, &envelopeKey(j0), &envelopeKey(j1));
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(j0)));
 
-    var m_joined = base;
-    m_joined.joined = 8;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_joined)));
-
-    var m_kv = base;
-    m_kv.kv = KVQuantConfig.dense;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_kv)));
-
-    var m_drafts = base;
-    m_drafts.drafts = false;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_drafts)));
-
-    var m_enc = base;
-    m_enc.has_encode = false;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_enc)));
-
-    var m_patches = base;
-    m_patches.max_patches = 9216;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_patches)));
-
-    var m_slots = base;
-    m_slots.slots_per_layer = 64;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_slots)));
-
-    var m_sup = base;
-    m_sup.has_suppress = false;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_sup)));
-
-    var m_manifest = base;
-    m_manifest.manifest_key.build = @splat('2');
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_manifest)));
-
-    var m_tg = base;
-    m_tg.hc_tg = 256;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_tg)));
-
-    var m_wide = base;
-    m_wide.wide_on = false;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_wide)));
-
-    var m_serves = base;
-    m_serves.serves_requests = false;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_serves)));
-
-    var m_dense = base;
-    m_dense.dense_inter = 8192;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_dense)));
-
-    var m_dec = base;
-    m_dec.trunk_dec_code = 7;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_dec)));
-
-    var m_bias = base;
-    m_bias.cache_bias_on = true;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_bias)));
-
-    var m_erates = base;
-    m_erates.expert_rates_hash = @splat('9');
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_erates)));
+    var jmax = base;
+    jmax.joined = joined_rows_max;
+    var jover = base;
+    jover.joined = joined_rows_max + 9;
+    try t.expectEqualSlices(u8, &envelopeKey(jmax), &envelopeKey(jover));
 }
 
 test "hy4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert rates change (N392-03)" {

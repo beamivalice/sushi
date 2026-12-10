@@ -169,26 +169,24 @@ test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distingui
         try testing.expect(!std.mem.eql(u8, &arch.coolerPipelineScope(&c_vq), &arch.coolerPipelineScope(&c_vq2)));
     }
 
-    // EnvelopeKeyInput differentiation: vision mlp_inter, vision quant, trunk_rates_hash, expert_rates_hash, prefetch_lead_rows, image_id.
+    // EnvelopeKeyInput differentiation: optional vision encode, vision quant, trunk/expert rates, drafter, and streaming.
     const mk: manifest.Key = .{ .scope = base_scope, .build = @splat('a') };
     const env_base: step5_plan.EnvelopeKeyInput = .{
         .manifest_key = mk,
         .reach = 2048,
         .joined = 4,
         .kv = kv,
-        .has_encode = true,
-        .max_patches = 64,
-        .vision = own.vision_config.?,
+        .encode = .{ .max_patches = 64, .vision = own.vision_config.? },
         .image_id = own.image_token_id,
     };
     const k0 = step5_plan.envelopeKey(env_base);
     {
         var e1 = env_base;
-        e1.vision.mlp_inter += 64;
+        e1.encode.?.vision.mlp_inter += 64;
         try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e1)));
 
         var e2 = env_base;
-        e2.vision.quant = .{ .bits = 8, .group = 64 };
+        e2.encode.?.vision.quant = .{ .bits = 8, .group = 64 };
         try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e2)));
 
         var e3 = env_base;
@@ -208,13 +206,12 @@ test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distingui
         try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e6)));
 
         var e7 = env_base;
-        e7.has_drafter = true;
         e7.mtp_layers = 3;
         e7.keep_hidden = true;
         try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e7)));
 
         var e8 = env_base;
-        e8.cache_bias_on = true;
+        e8.streaming.cache_bias_on = true;
         try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e8)));
     }
 

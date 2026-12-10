@@ -8,7 +8,6 @@ const api = @import("../tensor/api.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
-const envelope_hash = @import("../tensor/plan/envelope_hash.zig");
 const log = @import("../log.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
@@ -1265,28 +1264,24 @@ pub const endJoinedGroups = Exec.endJoinedGroups;
 
 pub const envelope_arch = "step5-v2";
 
+pub const VisionEncodeKey = struct {
+    max_patches: u64 = 0,
+    vision: step5_config.VisionConfig = .{},
+};
+
 pub const EnvelopeKeyInput = struct {
     manifest_key: manifest.Key,
     reach: usize,
     joined: usize,
     kv: KVQuantConfig,
-    has_drafter: bool = false,
-    mtp_layers: u8 = 0,
+    mtp_layers: ?u8 = null,
     keep_hidden: bool = false,
     serves_requests: bool = true,
-    has_encode: bool = false,
-    max_patches: u64 = 0,
-    vision: step5_config.VisionConfig = .{},
+    encode: ?VisionEncodeKey = null,
     has_suppress: bool = false,
     alignment: u64 = plan.region.default_alignment,
     guard: u64 = plan.region.test_guard,
-    streamed: bool = false,
-    resident: bool = true,
-    slots_per_layer: u16 = 0,
-    drop_n: u16 = 0,
-    cache_bias_on: bool = false,
-    pick_tolerance_on: bool = false,
-    borrow_from: usize = std.math.maxInt(usize),
+    streaming: cooler_pipelines.EnvelopeStreaming = .{},
     embed_gpu: bool = false,
     lm_head_stq: bool = false,
     trunk_stq: bool = false,
@@ -1294,7 +1289,7 @@ pub const EnvelopeKeyInput = struct {
     expert_stq: bool = false,
     expert_dec_code: u32 = 0,
     kernels_on: bool = true,
-    attn_force_nax: u8 = 0,
+    attn_force_nax: ?bool = null,
     image_id: u32 = 0,
     prefetch_lead_rows: u8 = 0,
     trunk_rates_hash: [16]u8 = @splat('0'),
@@ -1339,7 +1334,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     var norm = in;
     norm.joined = if (in.joined > 1) @min(in.joined, joined_rows_max) else 0;
     var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, norm.manifest_key, norm.reach, norm.joined, joined_rows_max);
-    envelope_hash.hashStruct(&d, norm);
+    cooler_pipelines.hashStruct(&d, norm);
     return d.final();
 }
 
@@ -1354,28 +1349,20 @@ pub fn envelopeKeyFor(
     joined: usize,
     has_suppress: bool,
 ) [32]u8 {
-    const fnax: u8 = if (@import("step5_attn.zig").force_nax) |b| (if (b) 2 else 1) else 0;
-    const es = cooler_pipelines.EnvelopeStreaming.fromEngine(m.streamed, m.experts);
     return envelopeKey(.{
         .manifest_key = manifest_key,
         .reach = reach,
         .joined = joined,
         .kv = kv,
-        .has_drafter = drafter != null,
-        .mtp_layers = if (drafter) |d| @intCast(d.num_layers) else 0,
+        .mtp_layers = if (drafter) |d| @intCast(d.num_layers) else null,
         .keep_hidden = m.keep_hidden,
         .serves_requests = m.serves_requests,
-        .has_encode = has_encode,
-        .max_patches = max_patches,
-        .vision = if (has_encode) (m.config.vision_config orelse .{}) else .{},
+        .encode = if (has_encode) .{
+            .max_patches = max_patches,
+            .vision = m.config.vision_config orelse .{},
+        } else null,
         .has_suppress = has_suppress,
-        .streamed = es.streamed,
-        .resident = es.resident,
-        .slots_per_layer = es.slots_per_layer,
-        .drop_n = es.drop_n,
-        .cache_bias_on = es.cache_bias_on,
-        .pick_tolerance_on = es.pick_tolerance_on,
-        .borrow_from = es.borrow_from,
+        .streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(m.streamed, m.experts),
         .embed_gpu = m.embed_gpu != null,
         .lm_head_stq = m.lm_head.stq != null,
         .trunk_stq = m.quant.trunk != null,
@@ -1383,7 +1370,7 @@ pub fn envelopeKeyFor(
         .expert_stq = m.quant.expert != null,
         .expert_dec_code = cooler_pipelines.stqDecodeCode(m.quant.expert),
         .kernels_on = fwd.kernels_on,
-        .attn_force_nax = fnax,
+        .attn_force_nax = @import("step5_attn.zig").force_nax,
         .image_id = m.config.image_token_id,
         .prefetch_lead_rows = m.prefetch_lead_rows,
         .trunk_rates_hash = trunkRatesHash(m),
@@ -1494,13 +1481,14 @@ test "step5 plan: joined-groups verify templates and batched draft widths stay b
     try t.expect(has_16x2);
 }
 
-test "step5 plan: envelopeKey invalidates on mutations and normalizes joined and float zeros" {
+test "step5 plan: envelopeKey normalizes joined and float zeros and separates optional sub-modes" {
     const t = std.testing;
     const base: EnvelopeKeyInput = .{
         .manifest_key = .{ .scope = @splat('s'), .build = @splat('5') },
         .reach = 4096,
         .joined = 4,
         .kv = KVQuantConfig.engine_default,
+        .encode = .{},
     };
     const k0 = envelopeKey(base);
     try t.expectEqualSlices(u8, &k0, &envelopeKey(base));
@@ -1519,34 +1507,20 @@ test "step5 plan: envelopeKey invalidates on mutations and normalizes joined and
     jover.joined = joined_rows_max + 9;
     try t.expectEqualSlices(u8, &envelopeKey(jmax), &envelopeKey(jover));
 
-    // Vision float canonicalization (-0.0 == +0.0) and optional quant domain separation.
+    // Vision float canonicalization (-0.0 == +0.0) and optional quant / encode domain separation.
     var vpos = base;
-    vpos.vision.layer_norm_eps = 0.0;
-    vpos.vision.rope_theta = 0.0;
+    vpos.encode.?.vision.layer_norm_eps = 0.0;
+    vpos.encode.?.vision.rope_theta = 0.0;
     var vneg = base;
-    vneg.vision.layer_norm_eps = -0.0;
-    vneg.vision.rope_theta = -0.0;
+    vneg.encode.?.vision.layer_norm_eps = -0.0;
+    vneg.encode.?.vision.rope_theta = -0.0;
     try t.expectEqualSlices(u8, &envelopeKey(vpos), &envelopeKey(vneg));
 
     var vq_zero = base;
-    vq_zero.vision.quant = .{ .bits = 0, .group = 0 };
+    vq_zero.encode.?.vision.quant = .{ .bits = 0, .group = 0 };
     try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(vq_zero)));
 
-    // Key fields invalidate the digest.
-    var m_kv = base;
-    m_kv.kv = KVQuantConfig.dense;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_kv)));
-
-    var m_draft = base;
-    m_draft.has_drafter = true;
-    m_draft.mtp_layers = 3;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_draft)));
-
-    var m_bias = base;
-    m_bias.cache_bias_on = true;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_bias)));
-
-    var m_rates = base;
-    m_rates.expert_rates_hash[0] = 'x';
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_rates)));
+    var no_enc = base;
+    no_enc.encode = null;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(no_enc)));
 }
