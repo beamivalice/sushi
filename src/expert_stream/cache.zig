@@ -113,7 +113,7 @@ pub const GroupCache = struct {
     freq_ops: u32 = 0,
     freq_window: u32 = 256,
     tick: u64 = 0,
-    /// Number of slots whose `ages[slot]` carries `PROTECTED_BIT`. Maintained incrementally by `setProtected`
+    /// Number of slots whose `ages[slot]` carries `PROTECTED_BIT`. Maintained incrementally by `setAge`
     /// so `rebalanceProtected` is an O(1) no-op whenever the protected tier fits `protectedCap(n)`.
     protected_count: usize = 0,
 
@@ -890,6 +890,8 @@ fn expectCacheIs(want: *const CacheSnapshot, cache: *const GroupCache) !void {
     try t.expectEqualSlices(u64, want.ages, cache.ages);
     try t.expectEqualSlices(bool, want.ready, cache.ready);
     try t.expectEqual(want.tick, cache.tick);
+    // Every observation of a cache is also a check that the O(1) tier counter still mirrors the age words.
+    try expectProtectedCountMatchesScan(cache);
 }
 
 /// The O(1) `protected_count` mirror must equal a fresh full scan of `PROTECTED_BIT` at every observation point.
@@ -2464,6 +2466,47 @@ test "C3.2: rebalanceProtected matches the rescan-per-demotion oracle for k > 1 
     }
 }
 
+test "C3.2: rebalanceProtected matches the oracle when the excess exceeds DEMOTE_BATCH" {
+    const t = std.testing;
+    const capacity: usize = 400;
+    const cap = GroupCache.protectedCap(capacity);
+    try t.expect(capacity - cap > GroupCache.DEMOTE_BATCH);
+
+    var prng = std.Random.DefaultPrng.init(0xC32_BA7C);
+    const rng = prng.random();
+    var pinned_last: [capacity + 4]usize = undefined;
+
+    for (0..8) |case| {
+        var cache = try GroupCache.init(t.allocator, capacity, capacity + 4);
+        defer cache.deinit();
+        // Every slot protected with coarse ages (ties on both keys), a few pinned slots in the odd cases.
+        for (cache.ages) |*age| age.* = GroupCache.PROTECTED_BIT | (rng.uintLessThan(u64, 6) + 1);
+        cache.protected_count = capacity;
+        for (cache.slot_to_expert, 0..) |*e, slot| e.* = @intCast(slot);
+        for (cache.freq) |*f| f.* = @intCast(rng.uintLessThan(u8, 4));
+        for (&pinned_last) |*p| p.* = std.math.maxInt(usize);
+        if (case % 2 == 1) {
+            for (0..capacity) |slot| {
+                if (rng.uintLessThan(u8, 8) == 0) pinned_last[slot] = slot;
+            }
+        }
+        try expectProtectedCountMatchesScan(&cache);
+
+        const ages = try t.allocator.dupe(u64, cache.ages);
+        defer t.allocator.free(ages);
+        rebalanceProtectedScanOracle(&cache, &pinned_last);
+        var want = try CacheSnapshot.take(t.allocator, &cache);
+        defer want.deinit(t.allocator);
+        const want_count = cache.protected_count;
+
+        @memcpy(cache.ages, ages);
+        cache.protected_count = capacity;
+        cache.rebalanceProtected(&pinned_last);
+        try expectCacheIs(&want, &cache);
+        try t.expectEqual(want_count, cache.protected_count);
+    }
+}
+
 test "C3.2: rebalanceProtected is an O(1) no-op when the tier fits and still demotes all excess slots" {
     const t = std.testing;
     var cache = try GroupCache.init(t.allocator, 8, 8);
@@ -2481,10 +2524,16 @@ test "C3.2: rebalanceProtected is an O(1) no-op when the tier fits and still dem
     try expectProtectedCountMatchesScan(&cache);
     var no_pins: [8]usize = undefined;
     for (&no_pins) |*p| p.* = std.math.maxInt(usize);
+    var all_protected: [8]u64 = undefined;
+    @memcpy(&all_protected, cache.ages);
     rebalanceProtectedScanOracle(&cache, &no_pins);
     var want = try CacheSnapshot.take(t.allocator, &cache);
     defer want.deinit(t.allocator);
     try t.expectEqual(GroupCache.protectedCap(8), cache.protected_count);
+    // The oracle demoted `cache` in place: put the over-full tier back so the incremental path has excess to demote.
+    @memcpy(cache.ages, &all_protected);
+    cache.protected_count = 8;
+    try expectProtectedCountMatchesScan(&cache);
     cache.rebalanceProtected(&no_pins);
     try expectCacheIs(&want, &cache);
     try t.expectEqual(GroupCache.protectedCap(8), cache.protected_count);
