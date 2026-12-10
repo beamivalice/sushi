@@ -55,26 +55,44 @@ async function copyText(text, message = "Copied to clipboard") {
     area.remove();
   }
 }
-function toast(message, tone = "ok", { stay = false } = {}) {
-  if ([...$("toastHost").children].some((shown) => shown.textContent === message)) return;
-  const node = el("div", `toast ${tone}`);
-  node.appendChild(icon(tone === "err" ? "x" : "check", 15));
-  node.appendChild(document.createTextNode(message));
-  $("toastHost").appendChild(node);
-  const drop = () => {
-    node.style.transition = "opacity .25s ease";
-    node.style.opacity = "0";
-    setTimeout(() => node.remove(), 260);
+// Guards IME composition commit keys (including Safari firing compositionend right before Enter or keyCode 229).
+const _createImeGuard = (input) => {
+  if (!input) return () => false;
+  let composing = false;
+  let sawComposingEnter = false;
+  let compositionEndAt = 0;
+  input.addEventListener("compositionstart", () => {
+    composing = true;
+    sawComposingEnter = false;
+    compositionEndAt = 0;
+  });
+  input.addEventListener("compositionend", () => {
+    composing = false;
+    compositionEndAt = sawComposingEnter ? 0 : performance.now();
+    sawComposingEnter = false;
+  });
+  return (event) => {
+    const isEnter = event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter";
+    if (event.isComposing || composing || event.keyCode === 229 || event.which === 229) {
+      if (isEnter && (composing || event.isComposing)) sawComposingEnter = true;
+      compositionEndAt = 0;
+      return true;
+    }
+    if (event.key === "Enter" && compositionEndAt && performance.now() - compositionEndAt < 100) {
+      compositionEndAt = 0;
+      return true;
+    }
+    if (event.key !== "Enter") compositionEndAt = 0;
+    return false;
   };
-  if (tone !== "err") return setTimeout(drop, 2400);
-  // The server's refusal stays until dismissed: it can carry a command to copy and take longer than any timer to read.
-  if (!stay) setTimeout(drop, 8000);
-  node.setAttribute("role", "alert");
-  const close = el("button", "icon-btn");
-  close.setAttribute("aria-label", "Dismiss");
-  close.appendChild(icon("x", 14));
-  close.onclick = drop;
-  node.appendChild(close);
+};
+if (typeof window !== "undefined") window.createImeGuard = _createImeGuard;
+if (typeof globalThis !== "undefined") globalThis.createImeGuard = _createImeGuard;
+
+function toast(message, tone = "ok", opts = {}) {
+  const ui = typeof window !== "undefined" ? window.SushiUI : null;
+  if (ui?.toast) return ui.toast(message, tone, opts);
+  return null;
 }
 /* A confirmation dialog resolving "ok", "alt", or "cancel" (Escape, backdrop, Cancel, or aborted signal). */
 function confirmChoice({ title, body = "", rows = [], confirm = "Confirm", alt = "", cancel = "Cancel", danger = true, signal = null }) {
@@ -212,7 +230,7 @@ $("keyForm").addEventListener("submit", async (event) => {
   window.sushiBoard?.refresh();
   await refreshModels();
   loadVersion();
-  if (location.pathname === "/chat" || location.pathname === "/") $("promptInput").focus();
+  if (location.pathname === "/chat") $("promptInput").focus();
 });
 for (const button of [$("forgetKeyButton"), $("forgetKeyMenu")]) {
   button.onclick = () => {
@@ -290,9 +308,18 @@ const LAST_LOADED_KEY = "sushi-last-loaded";
 const modelStore = {
   store: new Store(), online: null, error: "", view: "chat", timer: null,
   subs: new Set(), pending: new Map(), failed: new Map(), seenReady: null, lastLoadedId: null,
+  _byId: new Map(), _byIdList: null,
   get list() { return this.store.value?.data ?? []; },
   get answered() { return this.store.value !== null; },
-  byId(id) { return this.list.find((model) => model.id === id); },
+  byId(id) {
+    const list = this.list;
+    if (this._byIdList !== list) {
+      this._byId.clear();
+      for (const model of list) this._byId.set(model.id, model);
+      this._byIdList = list;
+    }
+    return this._byId.get(id);
+  },
   lastLoaded() { return readStore(LAST_LOADED_KEY) || this.lastLoadedId || ""; },
   rememberLoaded(id) {
     if (!id) return false;
@@ -302,10 +329,16 @@ const modelStore = {
   },
   // The model the server last reported loaded, remembered by this browser; shared by Chat and Models when nothing is loaded.
   noteLoaded(list) {
-    const ready = list.filter((m) => (m.state ? m.state === "ready" || m.state === "loading" : !!m.loaded)).map((m) => m.id);
+    const ready = [];
+    for (const m of list) {
+      if (m.state ? m.state === "ready" || m.state === "loading" : !!m.loaded) ready.push(m.id);
+    }
+    const readySet = new Set(ready);
     const prev = this.lastLoaded();
-    const fresh = this.seenReady ? ready.filter((id) => !this.seenReady.includes(id)) : ready.includes(prev) ? [] : ready.slice(0, 1);
-    this.seenReady = ready;
+    const fresh = this.seenReady
+      ? ready.filter((id) => !this.seenReady.has(id))
+      : readySet.has(prev) ? [] : ready.slice(0, 1);
+    this.seenReady = readySet;
     return fresh.length ? this.rememberLoaded(fresh.at(-1)) : false;
   },
   subscribe(fn) { this.subs.add(fn); return () => this.subs.delete(fn); },
@@ -446,6 +479,7 @@ const tipState = { anchor: null, timer: 0 };
 function tipOpen(anchor) {
   const tip = $("tip");
   clearTimeout(tipState.timer);
+  tipState.timer = 0;
   if (!anchor.isConnected || !anchor.dataset.tip) return;
   if (tipState.anchor !== anchor) tipClose();
   tipState.anchor = anchor;
@@ -464,6 +498,7 @@ function tipOpen(anchor) {
 }
 function tipClose() {
   clearTimeout(tipState.timer);
+  tipState.timer = 0;
   if (!tipState.anchor) return;
   tipState.anchor.removeAttribute("aria-describedby");
   tipState.anchor = null;
@@ -476,13 +511,14 @@ function setupTips() {
   document.body.appendChild(tip);
   const within = (node) => !!node && (tip.contains(node) || !!tipState.anchor?.contains(node));
   document.addEventListener("pointerover", (event) => {
-    if (tip.contains(event.target)) return clearTimeout(tipState.timer);
+    if (tip.contains(event.target)) { clearTimeout(tipState.timer); tipState.timer = 0; return; }
     const anchor = event.target.closest?.("[data-tip]");
     if (!anchor || anchor === tipState.anchor) return;
     clearTimeout(tipState.timer);
     tipState.timer = setTimeout(() => tipOpen(anchor), event.pointerType === "touch" || tipState.anchor ? 0 : 400);
   });
   document.addEventListener("pointerout", (event) => {
+    if (!tipState.anchor && !tipState.timer) return;
     if (within(event.relatedTarget)) return;
     if (tipState.anchor || event.target.closest?.("[data-tip]")) {
       clearTimeout(tipState.timer);
@@ -499,6 +535,6 @@ function setupTips() {
     if (event.key === "Escape" && tipState.anchor) { event.preventDefault(); tipClose(); }
     else if (event.metaKey || event.ctrlKey) tipClose();
   }, true);
-  addEventListener("scroll", (event) => { if (event.target === document || event.target.contains?.(tipState.anchor)) tipClose(); }, true);
+  addEventListener("scroll", (event) => { if (!tipState.anchor) return; if (event.target === document || event.target.contains?.(tipState.anchor)) tipClose(); }, true);
   addEventListener("resize", tipClose);
 }

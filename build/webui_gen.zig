@@ -320,7 +320,12 @@ pub fn generate(
         }
     }
 
-    // 5. Assemble exact HTML bytes in manifest order, retaining body.html and js/primitives.js for contract checks.
+    // 5. Assemble HTML in manifest order: keep raw bytes for exact-line validation, and apply lossless
+    //    comment/whitespace trimming ONLY to .css and .html parts when emitting index.html (.js is verbatim).
+    var raw_assembled: std.ArrayList(u8) = .empty;
+    defer raw_assembled.deinit(allocator);
+    try raw_assembled.ensureTotalCapacity(allocator, 512 * 1024);
+
     var assembled: std.ArrayList(u8) = .empty;
     defer assembled.deinit(allocator);
     try assembled.ensureTotalCapacity(allocator, 512 * 1024);
@@ -341,22 +346,35 @@ pub fn generate(
                 );
                 return error.MissingManifestFile;
             };
-            if (std.mem.eql(u8, rel, "body.html")) {
+            const keep_body = std.mem.eql(u8, rel, "body.html");
+            const keep_prim = std.mem.eql(u8, rel, "js/primitives.js");
+            if (keep_body) {
                 body_html = bytes;
-            } else if (std.mem.eql(u8, rel, "js/primitives.js")) {
+            } else if (keep_prim) {
                 primitives_js = bytes;
-            } else {
-                defer allocator.free(bytes);
-                try assembled.appendSlice(allocator, bytes);
-                continue;
             }
-            try assembled.appendSlice(allocator, bytes);
+            defer if (!keep_body and !keep_prim) allocator.free(bytes);
+
+            try raw_assembled.appendSlice(allocator, bytes);
+            if (std.mem.endsWith(u8, rel, ".css")) {
+                const trimmed = try trimCss(allocator, bytes);
+                defer allocator.free(trimmed);
+                try assembled.appendSlice(allocator, trimmed);
+            } else if (std.mem.endsWith(u8, rel, ".html")) {
+                const trimmed = try trimHtml(allocator, bytes);
+                defer allocator.free(trimmed);
+                try assembled.appendSlice(allocator, trimmed);
+            } else {
+                try assembled.appendSlice(allocator, bytes);
+            }
         } else if (entry.text) |text| {
+            try raw_assembled.appendSlice(allocator, text);
             try assembled.appendSlice(allocator, text);
         }
     }
 
-    // 6. Validate assembled HTML invariants (size cap, framing, required script anchors, zero external URLs/CDNs).
+    // 6. Validate raw external URLs (exact raw line numbers) + emitted HTML invariants (size cap, framing, anchors).
+    try validateExternalUrls(allocator, raw_assembled.items, diag);
     try validateAssembledHtml(allocator, assembled.items, max_html_bytes, diag);
 
     // 7. Validate static `data-ui="..."` tokens in body.html against `UI_KINDS` in js/primitives.js.
@@ -454,27 +472,29 @@ pub fn validateExternalUrls(
             }
         }
 
-        // 2. HTML `src="http(s)://..."` or `src='http(s)://...'` or `src="//..."`
-        if ((ch == 's' or ch == 'S') and (i == 0 or isAsciiSpace(html[i - 1])) and startsWithIgnoreCase(html[i..], "src=")) {
-            const val = skipSpaces(html, i + 4);
-            if (quotedExternalUrl(html, val)) |snippet| {
-                try setDiag(
-                    allocator,
-                    diag,
-                    "[webui-gen] error: line {d}: forbidden external resource src={s}",
-                    .{ lineNumberAt(html, i), snippet },
-                );
-                return error.ExternalResourceForbidden;
+        // 2. HTML `src="http(s)://..."`, `src='http(s)://...'`, `src="//..."`, or unquoted `src=http(s)://...`
+        if (ch == 's' or ch == 'S') {
+            if (matchAttrEq(html, i, "src")) |after_eq| {
+                const val = skipSpaces(html, after_eq);
+                if (htmlAttrExternalUrl(html, val)) |snippet| {
+                    try setDiag(
+                        allocator,
+                        diag,
+                        "[webui-gen] error: line {d}: forbidden external resource src={s}",
+                        .{ lineNumberAt(html, i), snippet },
+                    );
+                    return error.ExternalResourceForbidden;
+                }
             }
         }
 
-        // 3. `<link ... href="http(s)://...">` (or single-quoted / protocol-relative)
+        // 3. `<link ... href="http(s)://...">` (quoted, whitespace-padded, or unquoted)
         if (ch == '<' and startsWithIgnoreCase(html[i..], "<link") and
             i + 5 < html.len and isAsciiSpace(html[i + 5]))
         {
             const tag_end = std.mem.indexOfScalarPos(u8, html, i + 5, '>') orelse html.len;
             const tag = html[i..tag_end];
-            if (findAttrExternalUrl(tag, "href=")) |snippet| {
+            if (findAttrExternalUrl(tag, "href")) |snippet| {
                 try setDiag(
                     allocator,
                     diag,
@@ -537,15 +557,17 @@ pub fn parseUiKinds(
     const marker = "UI_KINDS";
     var search_pos: usize = 0;
     const array_start = while (std.mem.indexOfPos(u8, primitives_js, search_pos, marker)) |pos| {
-        const after_name = skipSpaces(primitives_js, pos + marker.len);
-        if (after_name < primitives_js.len and primitives_js[after_name] == '=') {
-            const rhs = skipSpaces(primitives_js, after_name + 1);
-            if (std.mem.startsWith(u8, primitives_js[rhs..], "Object.freeze")) {
-                const after_freeze = skipSpaces(primitives_js, rhs + "Object.freeze".len);
-                if (after_freeze < primitives_js.len and primitives_js[after_freeze] == '(') {
-                    const after_paren = skipSpaces(primitives_js, after_freeze + 1);
-                    if (after_paren < primitives_js.len and primitives_js[after_paren] == '[') {
-                        break after_paren + 1;
+        if (pos == 0 or !isIdentChar(primitives_js[pos - 1])) {
+            const after_name = skipSpaces(primitives_js, pos + marker.len);
+            if (after_name < primitives_js.len and primitives_js[after_name] == '=') {
+                const rhs = skipSpaces(primitives_js, after_name + 1);
+                if (std.mem.startsWith(u8, primitives_js[rhs..], "Object.freeze")) {
+                    const after_freeze = skipSpaces(primitives_js, rhs + "Object.freeze".len);
+                    if (after_freeze < primitives_js.len and primitives_js[after_freeze] == '(') {
+                        const after_paren = skipSpaces(primitives_js, after_freeze + 1);
+                        if (after_paren < primitives_js.len and primitives_js[after_paren] == '[') {
+                            break after_paren + 1;
+                        }
                     }
                 }
             }
@@ -642,9 +664,9 @@ pub fn validateDataUiTokens(
             continue;
         }
 
-        if (startsWithIgnoreCase(body_html[i..], "data-ui=") and (i == 0 or isAsciiSpace(body_html[i - 1]))) {
+        if (matchAttrEq(body_html, i, "data-ui")) |after_eq| {
             const attr_pos = i;
-            var pos = skipSpaces(body_html, i + "data-ui=".len);
+            var pos = skipSpaces(body_html, after_eq);
             var token: []const u8 = "";
             if (pos < body_html.len and (body_html[pos] == '"' or body_html[pos] == '\'')) {
                 const quote = body_html[pos];
@@ -662,7 +684,7 @@ pub fn validateDataUiTokens(
                 i = end + 1;
             } else {
                 const start = pos;
-                while (pos < body_html.len and !isAsciiSpace(body_html[pos]) and body_html[pos] != '>') : (pos += 1) {}
+                while (pos < body_html.len and !isAsciiSpace(body_html[pos]) and body_html[pos] != '>' and body_html[pos] != '/') : (pos += 1) {}
                 token = body_html[start..pos];
                 i = pos;
             }
@@ -717,6 +739,7 @@ fn collectTreeRecursive(
                 try collectTreeRecursive(io, allocator, base_dir, child_rel, dirs_out, files_out);
             },
             .file, .sym_link => {
+                errdefer allocator.free(child_rel);
                 try files_out.append(allocator, child_rel);
             },
             else => allocator.free(child_rel),
@@ -786,14 +809,33 @@ fn hasExternalScheme(s: []const u8) bool {
         std.mem.startsWith(u8, s, "//");
 }
 
+fn matchAttrEq(src: []const u8, pos: usize, attr: []const u8) ?usize {
+    if (pos > 0 and !isAsciiSpace(src[pos - 1])) return null;
+    if (!startsWithIgnoreCase(src[pos..], attr)) return null;
+    const eq_pos = skipSpaces(src, pos + attr.len);
+    if (eq_pos >= src.len or src[eq_pos] != '=') return null;
+    return eq_pos + 1;
+}
+
 fn quotedExternalUrl(src: []const u8, pos: usize) ?[]const u8 {
     if (pos >= src.len) return null;
     const q = src[pos];
     if (q != '"' and q != '\'' and q != '`') return null;
     const inner = src[pos + 1 ..];
-    if (!hasExternalScheme(inner)) return null;
+    const trimmed = skipSpaces(inner, 0);
+    if (!hasExternalScheme(inner[trimmed..])) return null;
     const end_rel = std.mem.indexOfScalar(u8, inner, q) orelse @min(inner.len, 48);
     return src[pos .. pos + 1 + @min(end_rel, 48) + @intFromBool(end_rel < inner.len)];
+}
+
+fn htmlAttrExternalUrl(src: []const u8, pos: usize) ?[]const u8 {
+    if (pos >= src.len) return null;
+    if (src[pos] == '"' or src[pos] == '\'' or src[pos] == '`') return quotedExternalUrl(src, pos);
+    if (!hasExternalScheme(src[pos..])) return null;
+    const rest = src[pos..];
+    var end: usize = 0;
+    while (end < rest.len and end < 48 and !isAsciiSpace(rest[end]) and rest[end] != '>') : (end += 1) {}
+    return rest[0..end];
 }
 
 fn maybeQuotedExternalUrl(src: []const u8, pos: usize) ?[]const u8 {
@@ -808,12 +850,239 @@ fn maybeQuotedExternalUrl(src: []const u8, pos: usize) ?[]const u8 {
 fn findAttrExternalUrl(tag: []const u8, attr: []const u8) ?[]const u8 {
     var i: usize = 0;
     while (i + attr.len < tag.len) : (i += 1) {
-        if ((i == 0 or isAsciiSpace(tag[i - 1])) and startsWithIgnoreCase(tag[i..], attr)) {
-            const val_pos = skipSpaces(tag, i + attr.len);
-            if (quotedExternalUrl(tag, val_pos)) |snippet| return snippet;
+        if (matchAttrEq(tag, i, attr)) |after_eq| {
+            const val_pos = skipSpaces(tag, after_eq);
+            if (htmlAttrExternalUrl(tag, val_pos)) |snippet| return snippet;
         }
     }
     return null;
+}
+
+/// Losslessly trim CSS: strip `/* ... */` comments outside single/double-quoted strings,
+/// drop empty lines, and trim leading/trailing ASCII whitespace per line.
+/// Must match `trimCss` in `tests/lib/webui_html.cjs` byte-for-byte.
+pub fn trimCss(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
+    var stripped: std.ArrayList(u8) = .empty;
+    defer stripped.deinit(allocator);
+    try stripped.ensureTotalCapacity(allocator, src.len);
+
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < src.len) {
+        const c = src[i];
+        if (quote != 0) {
+            try stripped.append(allocator, c);
+            if (c == '\\' and i + 1 < src.len) {
+                try stripped.append(allocator, src[i + 1]);
+                i += 2;
+                continue;
+            }
+            if (c == quote) quote = 0;
+            i += 1;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            quote = c;
+            try stripped.append(allocator, c);
+            i += 1;
+            continue;
+        }
+        if (c == '/' and i + 1 < src.len and src[i + 1] == '*') {
+            var had_nl = false;
+            const prev_non_ws = stripped.items.len > 0 and !isAsciiSpace(stripped.items[stripped.items.len - 1]);
+            var j = i + 2;
+            while (j + 1 < src.len and !(src[j] == '*' and src[j + 1] == '/')) : (j += 1) {
+                if (src[j] == '\n') had_nl = true;
+            }
+            i = if (j + 1 < src.len) j + 2 else src.len;
+            if (had_nl) {
+                try stripped.append(allocator, '\n');
+            } else if (prev_non_ws and i < src.len and !isAsciiSpace(src[i])) {
+                try stripped.append(allocator, ' ');
+            }
+            continue;
+        }
+        try stripped.append(allocator, c);
+        i += 1;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, stripped.items.len);
+
+    var lines = std.mem.splitScalar(u8, stripped.items, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) continue;
+
+        const line_start = out.items.len;
+        var lq: u8 = 0;
+        var pending_space = false;
+        var after_punct = false;
+        var k: usize = 0;
+        while (k < trimmed.len) {
+            const c = trimmed[k];
+            if (lq != 0) {
+                try out.append(allocator, c);
+                if (c == '\\' and k + 1 < trimmed.len) {
+                    try out.append(allocator, trimmed[k + 1]);
+                    k += 2;
+                    continue;
+                }
+                if (c == lq) lq = 0;
+                k += 1;
+                continue;
+            }
+            if (c == ' ' or c == '\t') {
+                if (!after_punct and out.items.len > line_start) pending_space = true;
+                k += 1;
+                continue;
+            }
+            if (c == '{' or c == '}' or c == ';' or c == ',') {
+                pending_space = false;
+                if (c == '}' and out.items.len > line_start and out.items[out.items.len - 1] == ';') {
+                    out.items.len -= 1;
+                }
+                try out.append(allocator, c);
+                after_punct = true;
+                k += 1;
+                continue;
+            }
+            if (pending_space and !after_punct and out.items.len > line_start) {
+                try out.append(allocator, ' ');
+            }
+            pending_space = false;
+            after_punct = false;
+            if (c == '"' or c == '\'') lq = c;
+            try out.append(allocator, c);
+            k += 1;
+        }
+        try out.append(allocator, '\n');
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+const raw_html_tags = [_][]const u8{ "script", "style", "pre", "textarea" };
+
+const RawOpenTag = struct {
+    tag: []const u8,
+    end: usize,
+};
+
+fn matchOpenRawTag(src: []const u8, pos: usize) ?RawOpenTag {
+    if (pos + 2 >= src.len or src[pos] != '<') return null;
+    for (raw_html_tags) |tag| {
+        if (!startsWithIgnoreCase(src[pos + 1 ..], tag)) continue;
+        const after = pos + 1 + tag.len;
+        if (after >= src.len) continue;
+        const ch = src[after];
+        if (!isAsciiSpace(ch) and ch != '>' and ch != '/') continue;
+        var j = after;
+        var q: u8 = 0;
+        while (j < src.len) : (j += 1) {
+            const c = src[j];
+            if (q != 0) {
+                if (c == q) q = 0;
+            } else if (c == '"' or c == '\'') {
+                q = c;
+            } else if (c == '>') {
+                break;
+            }
+        }
+        if (j >= src.len) return null;
+        var k = j;
+        while (k > after and isAsciiSpace(src[k - 1])) : (k -= 1) {}
+        if (k > after and src[k - 1] == '/') return null;
+        return .{ .tag = tag, .end = j + 1 };
+    }
+    return null;
+}
+
+fn findCloseRawTag(src: []const u8, start: usize, tag: []const u8) ?usize {
+    var i = start;
+    while (i + 2 + tag.len < src.len) : (i += 1) {
+        if (src[i] == '<' and src[i + 1] == '/' and startsWithIgnoreCase(src[i + 2 ..], tag)) {
+            const after = skipSpaces(src, i + 2 + tag.len);
+            if (after < src.len and src[after] == '>') return after + 1;
+        }
+    }
+    return null;
+}
+
+/// Losslessly trim HTML: strip `<!-- ... -->` comments outside `<script>`/`<style>`/`<pre>`/`<textarea>`,
+/// drop empty lines, and trim leading/trailing ASCII whitespace per line outside raw blocks.
+/// Must match `trimHtml` in `tests/lib/webui_html.cjs` byte-for-byte.
+pub fn trimHtml(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, src.len);
+
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < src.len) {
+        if (std.mem.startsWith(u8, src[i..], "<!--")) {
+            if (std.mem.indexOfPos(u8, src, i + 4, "-->")) |end| {
+                i = end + 3;
+            } else {
+                i = src.len;
+            }
+            continue;
+        }
+
+        if (src[i] == '<') {
+            if (matchOpenRawTag(src, i)) |open| {
+                const close_end = findCloseRawTag(src, open.end, open.tag) orelse src.len;
+                const block = src[i..close_end];
+                if (std.mem.indexOfScalar(u8, block, '\n') != null) {
+                    const trimmed_prefix = std.mem.trim(u8, line_buf.items, " \t\r");
+                    if (trimmed_prefix.len > 0) {
+                        const lead_trimmed = std.mem.trimStart(u8, line_buf.items, " \t\r");
+                        try out.appendSlice(allocator, lead_trimmed);
+                    }
+                    line_buf.clearRetainingCapacity();
+                    try out.appendSlice(allocator, block);
+                    if (close_end < src.len and src[close_end] == '\n') {
+                        try out.append(allocator, '\n');
+                        i = close_end + 1;
+                    } else if (close_end + 1 < src.len and src[close_end] == '\r' and src[close_end + 1] == '\n') {
+                        try out.append(allocator, '\n');
+                        i = close_end + 2;
+                    } else {
+                        i = close_end;
+                    }
+                    continue;
+                } else {
+                    try line_buf.appendSlice(allocator, block);
+                    i = close_end;
+                    continue;
+                }
+            }
+        }
+
+        if (src[i] == '\n') {
+            const trimmed = std.mem.trim(u8, line_buf.items, " \t\r");
+            if (trimmed.len > 0) {
+                try out.appendSlice(allocator, trimmed);
+                try out.append(allocator, '\n');
+            }
+            line_buf.clearRetainingCapacity();
+            i += 1;
+            continue;
+        }
+
+        try line_buf.append(allocator, src[i]);
+        i += 1;
+    }
+
+    const tail = std.mem.trim(u8, line_buf.items, " \t\r");
+    if (tail.len > 0) {
+        try out.appendSlice(allocator, tail);
+        try out.append(allocator, '\n');
+    }
+
+    return out.toOwnedSlice(allocator);
 }
 
 fn lineNumberAt(src: []const u8, offset: usize) usize {
@@ -1014,11 +1283,18 @@ test "webui_gen: rejects external URLs and CDNs while allowing github links and 
 
     const bad_cases = [_][]const u8{
         "<script src=\"https://example.com/a.js\"></script>",
+        "<script src=https://example.com/a.js></script>",
+        "<script src = \" https://example.com/a.js\"></script>",
+        "<script src = //example.com/a.js></script>",
         "<link rel=\"stylesheet\" href=\"https://example.com/a.css\">",
+        "<link rel=\"stylesheet\" href=https://example.com/a.css>",
+        "<link rel=\"stylesheet\" href = \" https://example.com/a.css\">",
         "body { background: url(https://example.com/bg.png); }",
         "body { background: url('http://example.com/bg.png'); }",
+        "body { background: url(\" https://example.com/bg.png\"); }",
         "@import \"other.css\";",
         "fetch(\"https://api.example.com/data\")",
+        "fetch(\" https://api.example.com/data\")",
         "const x = \"https://cdn.example.com/lib.js\";",
         "const f = \"https://fonts.googleapis.com/css2\";",
     };
@@ -1041,4 +1317,116 @@ test "webui_gen: rejects unknown data-ui token in body.html with line number" {
     try t.expectError(error.UnknownDataUiToken, generate(t.io, t.allocator, fx.src_path, fx.out_path, default_max_html_bytes, &diag));
     try t.expect(std.mem.indexOf(u8, diag.items, "body.html:3") != null);
     try t.expect(std.mem.indexOf(u8, diag.items, "stauts-pill") != null);
+}
+
+test "webui_gen: handles whitespace around data-ui=, self-closing unquoted data-ui, and UI_KINDS identifier boundary" {
+    const t = std.testing;
+    var diag: std.ArrayList(u8) = .empty;
+    defer diag.deinit(t.allocator);
+
+    const prim =
+        \\const FOO_UI_KINDS = Object.freeze(["fake-kind"]);
+        \\const UI_KINDS = Object.freeze(["status-pill", "banner"]);
+    ;
+    var kinds = try parseUiKinds(t.allocator, prim, &diag);
+    defer kinds.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 2), kinds.items.len);
+    try t.expectEqualStrings("status-pill", kinds.items[0]);
+    try t.expectEqualStrings("banner", kinds.items[1]);
+
+    // Self-closing unquoted data-ui and spaces around `=` validate cleanly.
+    const valid_html = "<span data-ui=status-pill/><div data-ui = \"banner\">hi</div>";
+    try t.expectEqual(@as(usize, 2), try validateDataUiTokens(t.allocator, valid_html, kinds.items, &diag));
+
+    // Whitespace before `=` still catches unknown tokens.
+    const bad_spaced = "<div data-ui = \"stauts-pill\">typo</div>";
+    try t.expectError(error.UnknownDataUiToken, validateDataUiTokens(t.allocator, bad_spaced, kinds.items, &diag));
+
+    // Self-closing unquoted unknown token still fails cleanly.
+    const bad_self_close = "<span data-ui=fake-kind/>";
+    try t.expectError(error.UnknownDataUiToken, validateDataUiTokens(t.allocator, bad_self_close, kinds.items, &diag));
+}
+
+test "webui_gen: trimCss preserves quoted comment-like strings and strips comments/indentation" {
+    const t = std.testing;
+    const raw =
+        "/* Header comment */\n" ++
+        "  .a::before { content: \"/* keep */\"; }  \n" ++
+        "  .b::after { content: \"\\\"/* also keep */\\\"\"; }\n" ++
+        "  /* multi-line\n" ++
+        "     comment */\n" ++
+        "\n" ++
+        "  .c :focus-visible, .d { width: calc(100% - 16px); border: 1px/*sep*/solid red; } /* trailing */\n";
+    const trimmed = try trimCss(t.allocator, raw);
+    defer t.allocator.free(trimmed);
+    const expected =
+        \\.a::before{content: "/* keep */"}
+        \\.b::after{content: "\"/* also keep */\""}
+        \\.c :focus-visible,.d{width: calc(100% - 16px);border: 1px solid red}
+        \\
+    ;
+    try t.expectEqualStrings(expected, trimmed);
+    try t.expect(trimmed.len < raw.len);
+}
+
+test "webui_gen: trimHtml strips comments/indent outside raw tags while preserving pre/textarea/script/style" {
+    const t = std.testing;
+    const raw =
+        \\  <body>
+        \\    <!-- single line comment -->
+        \\    <div>
+        \\      <!-- multi
+        \\           line -->
+        \\      <span>ok</span>
+        \\      <textarea id="t"><!-- keep textarea --></textarea>
+        \\      <pre>
+        \\        <!-- keep pre -->
+        \\        indented line
+        \\      </pre>
+        \\    </div>
+        \\  </body>
+        \\
+    ;
+    const trimmed = try trimHtml(t.allocator, raw);
+    defer t.allocator.free(trimmed);
+    const expected =
+        \\<body>
+        \\<div>
+        \\<span>ok</span>
+        \\<textarea id="t"><!-- keep textarea --></textarea>
+        \\<pre>
+        \\        <!-- keep pre -->
+        \\        indented line
+        \\      </pre>
+        \\</div>
+        \\</body>
+        \\
+    ;
+    try t.expectEqualStrings(expected, trimmed);
+    try t.expect(trimmed.len < raw.len);
+}
+
+test "webui_gen: generate trims css/html parts while leaving js verbatim and preserving raw line numbers" {
+    const t = std.testing;
+    var fx = try TestFixture.init(t.allocator);
+    defer fx.deinit(t.allocator);
+
+    const raw_css = "/* css comment */\n  body { content: \"/* keep */\"; }\n\n";
+    const raw_body = "<body>\n  <!-- strip me -->\n  <span data-ui=\"status-pill\">ok</span>\n";
+    const raw_core = "  // keep js comment and indent\n  const core = 1;\n";
+    try fx.tmp.dir.writeFile(t.io, .{ .sub_path = "src/styles.css", .data = raw_css });
+    try fx.tmp.dir.writeFile(t.io, .{ .sub_path = "src/body.html", .data = raw_body });
+    try fx.tmp.dir.writeFile(t.io, .{ .sub_path = "src/js/core.js", .data = raw_core });
+
+    var diag: std.ArrayList(u8) = .empty;
+    defer diag.deinit(t.allocator);
+    const summary = try generate(t.io, t.allocator, fx.src_path, fx.out_path, default_max_html_bytes, &diag);
+    const emitted = try fx.tmp.dir.readFileAlloc(t.io, "out/index.html", t.allocator, .limited(64 * 1024));
+    defer t.allocator.free(emitted);
+    try t.expectEqual(summary.html_bytes, emitted.len);
+    try t.expect(std.mem.indexOf(u8, emitted, "/* css comment */") == null);
+    try t.expect(std.mem.indexOf(u8, emitted, "content: \"/* keep */\"") != null);
+    try t.expect(std.mem.indexOf(u8, emitted, "<!-- strip me -->") == null);
+    try t.expect(std.mem.indexOf(u8, emitted, "\n<span data-ui=\"status-pill\">ok</span>\n") != null);
+    try t.expect(std.mem.indexOf(u8, emitted, raw_core) != null);
 }

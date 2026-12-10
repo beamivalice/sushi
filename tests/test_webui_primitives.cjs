@@ -360,20 +360,414 @@ async function main() {
     assert.equal(node.dataset.tone, 'err');
     assert.equal(node.dataset.visible, 'true');
     assert.equal(node.getAttribute('role'), 'alert');
+    assert.ok(node.querySelector('.ui-banner-msg'), 'Banner manages dedicated .ui-banner-msg span');
+    assert.equal(node.querySelector('.ui-banner-msg').textContent, 'Spawn failed');
     banner.clear();
     assert.equal(node.hidden, true);
     assert.equal(node.dataset.visible, 'false');
+
+    // Banner preserves child action buttons on bind/show/clear
+    const actBtn = UI.el('button', { type: 'button', text: 'Retry' });
+    const slotBannerEl = UI.el('div', { hidden: true }, actBtn);
+    const slotBanner = UI.Banner.bind(slotBannerEl);
+    assert.equal(slotBannerEl.dataset.tone, 'info');
+    assert.equal(slotBannerEl.getAttribute('role'), 'status');
+    slotBanner.show('Connection lost', { tone: 'err' });
+    assert.strictEqual(slotBannerEl.querySelector('button'), actBtn, 'Banner must preserve child action button');
+    assert.equal(slotBannerEl.querySelector('.ui-banner-msg').textContent, 'Connection lost');
+    slotBanner.clear();
+    assert.strictEqual(slotBannerEl.querySelector('button'), actBtn);
 
     const host = document.getElementById('toastHost');
     const t1 = UI.toast('Saved settings', 'ok');
     const tDup = UI.toast('Saved settings', 'ok');
     assert.ok(t1);
-    assert.equal(tDup, null, 'duplicate toast message is suppressed');
+    assert.equal(tDup, null, 'duplicate toast message with same tone is suppressed');
     assert.equal(host.children.length, 1);
     assert.equal(t1.dataset.ui, 'toast');
+    // Escalating tone for same message is NOT suppressed
+    const tEsc = UI.toast('Saved settings', 'err');
+    assert.ok(tEsc, 'toast with escalated tone is not suppressed by different-tone toast');
+    assert.equal(host.children.length, 2);
   }
 
-  console.log('Web UI primitives: passed (9 primitives verified headlessly in Node)');
+  // 11. Regression tests: mini_dom + el() select value + capture/bubbling + details open
+  {
+    const { UI: UI2, document: doc2, timers: timers2 } = loadPrimitives();
+
+    // el() applies value AFTER appending <option> children (real-browser <select> semantics)
+    const sel = UI2.el('select', { value: 'b' },
+      UI2.el('option', { value: 'a', text: 'A' }),
+      UI2.el('option', { value: 'b', text: 'B' }),
+    );
+    assert.equal(sel.value, 'b', 'el(select, { value }) must select matching option after children are appended');
+
+    // Verify mini_dom rejects setting select.value before options exist (matching real browsers)
+    const rawSel = doc2.createElement('select');
+    rawSel.value = 'b';
+    rawSel.appendChild(UI2.el('option', { value: 'a', text: 'A' }));
+    rawSel.appendChild(UI2.el('option', { value: 'b', text: 'B' }));
+    assert.equal(rawSel.value, 'a', 'setting select.value before options exist must not stick');
+    rawSel.value = 'missing';
+    assert.equal(rawSel.value, '', 'unknown select.value yields empty string');
+
+    // <details open> sync + toggle event + isConnected
+    const det = doc2.createElement('details');
+    assert.equal(det.isConnected, false);
+    doc2.body.appendChild(det);
+    assert.equal(det.isConnected, true);
+    let toggleCount = 0;
+    det.addEventListener('toggle', () => { toggleCount += 1; });
+    assert.equal(det.open, false);
+    det.open = true;
+    assert.equal(det.open, true);
+    assert.equal(det.hasAttribute('open'), true);
+    assert.equal(toggleCount, 1);
+    det.open = false;
+    assert.equal(det.hasAttribute('open'), false);
+    assert.equal(toggleCount, 2);
+
+    // Event capture + stopImmediatePropagation + bubbling to document
+    const order = [];
+    const box = UI2.el('div', null);
+    const child = UI2.el('button', { type: 'button' });
+    box.appendChild(child);
+    doc2.body.appendChild(box);
+    const onDocCap = () => order.push('doc-cap');
+    const onDocBub = () => order.push('doc-bub');
+    doc2.addEventListener('keydown', onDocCap, true);
+    doc2.addEventListener('keydown', onDocBub);
+    child.addEventListener('keydown', (e) => { order.push('child-1'); e.stopImmediatePropagation(); });
+    child.addEventListener('keydown', () => order.push('child-2'));
+    child.dispatchEvent({ type: 'keydown', key: 'x' });
+    assert.deepEqual(order, ['doc-cap', 'child-1']);
+    doc2.removeEventListener('keydown', onDocCap, true);
+    doc2.removeEventListener('keydown', onDocBub);
+
+    // 12. CollapsiblePane regressions: capture defaultPrevented, IME, nested Escape, canClose, disabled trigger, re-bind, destroy
+    const outerPane = UI2.el('section', { hidden: true }); // intentionally no id
+    const outerTrig = UI2.el('button', { type: 'button', text: 'Outer' });
+    const innerPane = UI2.el('section', { id: 'innerPane', hidden: true });
+    const innerTrig = UI2.el('button', { type: 'button', text: 'Inner' });
+    outerPane.append(innerTrig, innerPane);
+    doc2.body.append(outerTrig, outerPane);
+
+    let allowClose = true;
+    const outerCtrl = UI2.CollapsiblePane.bind(outerPane, outerTrig, { id: 'outerPane', canClose: () => allowClose });
+    assert.equal(outerPane.id, 'outerPane', 'bind assigns missing paneEl.id from opts.id');
+    assert.equal(outerTrig.getAttribute('aria-controls'), 'outerPane');
+    const innerCtrl = UI2.CollapsiblePane.bind(innerPane, innerTrig, { id: 'innerPane' });
+
+    outerCtrl.open();
+    innerCtrl.open();
+
+    // Capture-phase Escape preventDefault (e.g., core.js tooltip dismiss) must NOT close pane
+    const tipIntercept = (e) => { if (e.key === 'Escape') e.preventDefault(); };
+    doc2.addEventListener('keydown', tipIntercept, true);
+    innerPane.dispatchEvent({ type: 'keydown', key: 'Escape' });
+    assert.equal(innerCtrl.isOpen(), true, 'defaultPrevented Escape must not close pane');
+    assert.equal(outerCtrl.isOpen(), true);
+    doc2.removeEventListener('keydown', tipIntercept, true);
+
+    // IME composing Escape must NOT close pane
+    innerPane.dispatchEvent({ type: 'keydown', key: 'Escape', isComposing: true });
+    assert.equal(innerCtrl.isOpen(), true, 'IME composing Escape must not close pane');
+
+    // Nested Escape closes ONLY inner pane (stopPropagation)
+    innerPane.dispatchEvent({ type: 'keydown', key: 'Escape' });
+    assert.equal(innerCtrl.isOpen(), false);
+    assert.equal(outerCtrl.isOpen(), true, 'nested Escape must not bubble to close outer pane');
+
+    // canClose returning false blocks Escape close
+    allowClose = false;
+    outerPane.dispatchEvent({ type: 'keydown', key: 'Escape' });
+    assert.equal(outerCtrl.isOpen(), true, 'canClose() === false must prevent Escape close');
+    allowClose = true;
+
+    // Disabled trigger blocks Escape close
+    outerTrig.disabled = true;
+    outerPane.dispatchEvent({ type: 'keydown', key: 'Escape' });
+    assert.equal(outerCtrl.isOpen(), true, 'disabled trigger must prevent Escape close');
+    outerTrig.disabled = false;
+
+    // Duplicate bind destroys prior controller (single trigger click toggles cleanly once)
+    let toggleCalls = 0;
+    const rebound = UI2.CollapsiblePane.bind(outerPane, outerTrig, {
+      id: 'outerPane',
+      open: false,
+      onToggle: () => { toggleCalls += 1; },
+    });
+    outerTrig.click();
+    assert.equal(rebound.isOpen(), true, 'duplicate bind must not double-toggle');
+    assert.equal(toggleCalls, 1);
+
+    // Post-destroy calls are no-ops
+    rebound.destroy();
+    rebound.close();
+    assert.equal(rebound.isOpen(), true, 'methods after destroy() must be no-ops');
+    assert.equal(toggleCalls, 1);
+    innerCtrl.destroy();
+
+    // 13. SegmentedControl regressions: roving tabindex fallback, ArrowUp/Down, destroy, bind parity
+    const seg2 = UI2.SegmentedControl.create({
+      label: 'Modes',
+      mode: 'radiogroup',
+      value: 'missing',
+      options: [
+        { value: 'a', label: 'A', disabled: true },
+        { value: 'b', label: 'B' },
+        { value: 'c', label: 'C' },
+      ],
+    });
+    doc2.body.appendChild(seg2.el);
+    const sBtns = seg2.el.querySelectorAll('button');
+    assert.equal(sBtns[0].getAttribute('tabindex'), '-1', 'disabled option must not get tabindex=0');
+    assert.equal(sBtns[1].getAttribute('tabindex'), '0', 'first enabled option gets roving tabindex=0 fallback');
+    assert.equal(sBtns[2].getAttribute('tabindex'), '-1');
+
+    // ArrowRight from unmatched value (-1) lands on first enabled ('b'), NOT second ('c')
+    seg2.el.dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+    assert.equal(seg2.getValue(), 'b');
+    // ArrowDown works in radiogroup
+    seg2.el.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+    assert.equal(seg2.getValue(), 'c');
+    // updateOption patches tip & term, and disables selected option -> tabindex falls back to 'b'
+    seg2.updateOption('c', { tip: 'Tip C', term: 'term_c', disabled: true });
+    assert.equal(sBtns[2].dataset.tip, 'Tip C');
+    assert.equal(sBtns[2].dataset.term, 'term_c');
+    assert.equal(sBtns[1].getAttribute('tabindex'), '0', 'disabling selected option moves tabindex=0 to remaining enabled');
+    // destroy stops delegated clicks and API mutations
+    seg2.destroy();
+    sBtns[1].click();
+    assert.equal(seg2.getValue(), 'c', 'clicks after destroy() must be ignored');
+    seg2.setValue('b');
+    assert.equal(seg2.getValue(), 'c', 'setValue after destroy() must be no-op');
+
+    // SegmentedControl.bind() parity: radiogroup + roving tabindex + pre-lock disabled preservation
+    const bindHost = UI2.el('div', { role: 'radiogroup' },
+      UI2.el('button', { type: 'button', dataset: { value: 'x' }, text: 'X' }),
+      UI2.el('button', { type: 'button', dataset: { value: 'y' }, disabled: true, text: 'Y' }),
+      UI2.el('button', { type: 'button', dataset: { value: 'z' }, text: 'Z' }),
+    );
+    doc2.body.appendChild(bindHost);
+    const bCtrl = UI2.SegmentedControl.bind(bindHost, { mode: 'radiogroup', value: 'x' });
+    const bBtns = bindHost.querySelectorAll('button');
+    assert.equal(bBtns[0].getAttribute('aria-checked'), 'true');
+    assert.equal(bBtns[0].getAttribute('tabindex'), '0');
+    assert.equal(bBtns[1].disabled, true);
+    bCtrl.setLocked(true);
+    assert.equal(bBtns[0].disabled, true);
+    assert.equal(bBtns[1].disabled, true);
+    assert.equal(bBtns[2].disabled, true);
+    bCtrl.setLocked(false);
+    assert.equal(bBtns[0].disabled, false);
+    assert.equal(bBtns[1].disabled, true, 'bind().setLocked(false) must preserve pre-lock disabled button');
+    assert.equal(bBtns[2].disabled, false);
+    // Re-enabling a previously-disabled button while unlocked must survive no-op setLocked(false) polls
+    bBtns[1].disabled = false;
+    bCtrl.setLocked(false);
+    assert.equal(bBtns[1].disabled, false, 'no-op setLocked(false) must not re-disable consumer-enabled button');
+    bBtns[1].disabled = true;
+    bindHost.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+    assert.equal(bCtrl.getValue(), 'z', 'bind() skips disabled button and handles ArrowDown in radiogroup');
+    bCtrl.destroy();
+    bBtns[0].click();
+    assert.equal(bCtrl.getValue(), 'z', 'bind().destroy() stops click handling');
+
+    // SegmentedControl.bind() preserves empty-string active data-value="" (does not fall back to buttons[0])
+    const emptyValHost = UI2.el('div', { role: 'group' },
+      UI2.el('button', { type: 'button', dataset: { value: 'first' }, 'aria-pressed': 'false', text: 'First' }),
+      UI2.el('button', { type: 'button', dataset: { value: '' }, 'aria-pressed': 'true', text: 'Auto' }),
+    );
+    const emptyValCtrl = UI2.SegmentedControl.bind(emptyValHost, { mode: 'group' });
+    assert.equal(emptyValCtrl.getValue(), '', 'bind() preserves active empty-string data-value');
+    emptyValCtrl.destroy();
+
+    // 14. StatusPill regressions: disabled, iconName, span onClick keyboard role
+    let pillClicks = 0;
+    const btnPill = UI2.StatusPill.create({ tag: 'button', label: 'Locked', iconName: 'lock', disabled: true, onClick: () => { pillClicks += 1; } });
+    assert.equal(btnPill.el.disabled, true);
+    assert.equal(btnPill.el.querySelector('.ui-pill-icon').hidden, false);
+    btnPill.el.click();
+    assert.equal(pillClicks, 0);
+    btnPill.update({ disabled: false, iconName: null });
+    assert.equal(btnPill.el.disabled, false);
+    assert.equal(btnPill.el.querySelector('.ui-pill-icon').hidden, true);
+    btnPill.el.click();
+    assert.equal(pillClicks, 1);
+
+    let spanClicks = 0;
+    const spanPill = UI2.StatusPill.create({ tag: 'span', label: 'Chip', onClick: () => { spanClicks += 1; } });
+    assert.equal(spanPill.el.getAttribute('role'), 'button');
+    assert.equal(spanPill.el.getAttribute('tabindex'), '0');
+    spanPill.el.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    assert.equal(spanClicks, 1);
+    spanPill.destroy();
+
+    // 15. MeterBar regressions: null/"" thresholds, negative value, max=0, sync wrapper vs track, captionRight+actions, setSlot
+    const mNull = UI2.MeterBar.compute(0, 100, { warn: 75, err: null }, 'info');
+    assert.equal(mNull.tone, 'ok', 'null err threshold must not trigger err at 0%');
+    const mEmpty = UI2.MeterBar.compute(0, 100, { warn: '', err: '' }, 'info');
+    assert.equal(mEmpty.tone, 'ok', 'empty string thresholds must not trigger err/warn at 0%');
+    const mNeg = UI2.MeterBar.compute(-10, 100, { warn: 75, err: 90 }, 'info');
+    assert.equal(mNeg.value, 0, 'negative value must clamp to 0');
+    assert.equal(mNeg.pct, 0);
+    const mZeroMax = UI2.MeterBar.compute(50, 0, null, 'info');
+    assert.equal(mZeroMax.pct, 0);
+
+    // sync on wrapper-around-track
+    const mFill = UI2.el('span', { class: 'ui-meter-fill' });
+    const mTrack = UI2.el('div', { role: 'meter', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': '0' }, mFill);
+    const mWrap = UI2.el('div', { class: 'ui-meter' }, mTrack);
+    UI2.MeterBar.sync(mWrap, mFill, { value: 60, max: 100, thresholds: { warn: 75, err: 90 }, ariaValueText: '60 GiB / 100 GiB' });
+    assert.equal(mWrap.dataset.ui, 'meter-bar');
+    assert.equal(mWrap.dataset.pct, '60');
+    assert.equal(mWrap.dataset.tone, 'ok');
+    assert.equal(mTrack.getAttribute('aria-valuenow'), '60');
+    assert.equal(mTrack.getAttribute('aria-valuetext'), '60 GiB / 100 GiB');
+    assert.equal(mWrap.getAttribute('aria-valuenow'), null, 'aria-valuenow belongs on inner [role=meter] track, not wrapper');
+    assert.equal(mFill.style.width, '60%');
+
+    // create() simultaneous captionRight + actions + setSlot node-to-string replacement
+    const actNode = UI2.el('button', { type: 'button', text: 'Act' });
+    const capSpan = UI2.el('span', { text: 'Same' });
+    const mBoth = UI2.MeterBar.create({ label: 'Test', value: 25, max: 100, captionRight: capSpan, actions: actNode, ariaValueText: '25%' });
+    assert.equal(mBoth.el.querySelector('.ui-meter-track').getAttribute('aria-valuetext'), '25%');
+    assert.strictEqual(mBoth.el.querySelector('.ui-meter-actions button'), actNode, 'actions must render alongside captionRight');
+    mBoth.update({ captionRight: 'Same' });
+    assert.equal(mBoth.el.querySelector('.ui-meter-right-cap').firstChild.nodeType, 3, 'setSlot replaces DOM node with plain text node even when textContent matches');
+
+    // 16. ActionButton regressions: focus restore, setBusy, setVariant preserving classes, empty label, destroy
+    let relBtn;
+    const ab = UI2.ActionButton.create({ label: 'Save', variant: 'primary' });
+    doc2.body.appendChild(ab.el);
+    ab.el.classList.add('ext-class');
+    ab.setVariant('danger');
+    assert.equal(ab.el.classList.contains('ext-class'), true, 'setVariant must preserve external classes');
+    assert.equal(ab.el.classList.contains('danger'), true);
+    assert.equal(ab.el.classList.contains('primary'), false);
+
+    ab.el.focus();
+    assert.equal(doc2.activeElement, ab.el);
+    const runP = ab.run('Saving…', () => new Promise((r) => { relBtn = r; }));
+    assert.equal(doc2.activeElement, doc2.body, 'disabling focused button drops focus to body');
+    relBtn('done');
+    await runP;
+    assert.equal(doc2.activeElement, ab.el, 'run() restores focus to button in finally when focus dropped to body');
+
+    // setBusy toggles aria-busy + data-busy + restores focus
+    ab.el.focus();
+    ab.setBusy(true, 'Working…');
+    assert.equal(ab.el.getAttribute('aria-busy'), 'true');
+    assert.equal(ab.el.dataset.busy, 'true');
+    assert.equal(ab.el.querySelector('.ui-btn-label').textContent, 'Working…');
+    ab.setBusy(false);
+    assert.equal(ab.el.getAttribute('aria-busy'), null);
+    assert.equal(ab.el.dataset.busy, 'false');
+    assert.equal(doc2.activeElement, ab.el);
+
+    // Empty label hides .ui-btn-label
+    const iconOnly = UI2.ActionButton.create({ label: '', iconName: 'plus', ariaLabel: 'Add' });
+    assert.equal(iconOnly.el.querySelector('.ui-btn-label').hidden, true);
+    iconOnly.destroy();
+    assert.equal(await iconOnly.run('X', () => 42), undefined, 'run() after destroy() is no-op');
+
+    // 17. FieldRow regressions: aria-describedby, radiogroup target, tip-u tabindex, setLocked disables input
+    const inp2 = UI2.el('input', { id: 'fInp2', type: 'text', 'aria-describedby': 'extDesc' });
+    const fr2 = UI2.FieldRow.create({ name: 'k', label: 'Key', forId: 'fInp2', hint: 'Helpful', tip: 'Info', control: inp2 });
+    const hintId = fr2.el.querySelector('.ui-field-hint').id;
+    const errId = fr2.el.querySelector('.ui-field-err').id;
+    assert.ok(hintId && errId);
+    assert.equal(inp2.getAttribute('aria-describedby'), `extDesc ${hintId}`);
+    fr2.setError('Bad value');
+    assert.equal(inp2.getAttribute('aria-describedby'), `extDesc ${hintId} ${errId}`);
+    fr2.setError('');
+    assert.equal(inp2.getAttribute('aria-describedby'), `extDesc ${hintId}`);
+    fr2.setLocked(true);
+    assert.equal(inp2.disabled, true, 'setLocked(true) disables inputEl');
+    fr2.setLocked(false);
+    assert.equal(inp2.disabled, false);
+
+    // FieldRow with radiogroup & tip without forId
+    const rg = UI2.el('div', { role: 'radiogroup' });
+    const frRg = UI2.FieldRow.create({ name: 'acc', label: 'Access', tip: 'Pick mode', control: rg });
+    assert.equal(frRg.el.querySelector('.ui-field-lab').getAttribute('tabindex'), '0', 'tip-u label without forId gets tabindex=0');
+    frRg.setError('Required');
+    assert.equal(rg.getAttribute('aria-invalid'), 'true', 'FieldRow sets aria-invalid on composite radiogroup');
+    assert.ok(rg.getAttribute('aria-describedby').includes(frRg.el.querySelector('.ui-field-err').id));
+
+    // 18. DataTable regressions: setSelectedKey, duplicate keys, _cols cache, scope=col, click-skip, destroy
+    const picked = [];
+    const dt2 = UI2.DataTable.create({
+      ariaLabel: 'Items',
+      columns: [{ key: 'name', label: 'Name' }],
+      rowKey: (x) => x.id,
+      onSelect: (k) => picked.push(k),
+      renderRow: (x, tr) => { tr._cols.name.textContent = x.name; },
+    });
+    doc2.body.appendChild(dt2.el);
+    assert.equal(dt2.table.querySelector('th').getAttribute('scope'), 'col');
+    dt2.setRows([
+      { id: 'dup', name: 'first' },
+      { id: 'dup', name: 'second' },
+      { id: 'other', name: 'third' },
+    ], { selectedKey: 'dup' });
+    assert.equal(dt2.state().rowCount, 2, 'duplicate rowKeys deduplicate in rowCount');
+    assert.equal(dt2.el.dataset.rowCount, '2');
+    assert.equal(dt2.tbody.children.length, 2);
+    assert.equal(dt2.getRow('dup')._cols.name.textContent, 'second');
+
+    dt2.setSelectedKey('other');
+    assert.equal(dt2.state().selectedKey, 'other');
+    assert.equal(dt2.el.dataset.selectedKey, 'other');
+    assert.equal(dt2.getRow('dup').dataset.selected, 'false');
+    assert.equal(dt2.getRow('other').dataset.selected, 'true');
+    assert.equal(dt2.getRow('other').getAttribute('aria-selected'), 'true');
+
+    // Click on interactive label / role=button inside cell does NOT trigger onSelect
+    const roleBtn = UI2.el('span', { role: 'button', text: 'Act' });
+    dt2.getRow('other')._cols.name.appendChild(roleBtn);
+    roleBtn.click();
+    assert.deepEqual(picked, [], '[role=button] inside row must be skipped by onSelect');
+    dt2.getRow('other')._cols.name.click();
+    assert.deepEqual(picked, ['other']);
+
+    dt2.destroy();
+    assert.equal(dt2.tbody.children.length, 0, 'destroy() clears tbody');
+    dt2.setRows([{ id: 'z', name: 'Z' }]);
+    assert.equal(dt2.tbody.children.length, 0, 'setRows() after destroy() is no-op');
+
+    // 19. PixelAvatar regressions: invalid size normalization, size-only reuse, SVG cache
+    const av2 = UI2.PixelAvatar.create({ name: 'cobalt-otter-1', size: null });
+    assert.equal(av2.state().size, 32, 'null size normalizes to 32');
+    const svgRef = av2.el.firstElementChild;
+    av2.update({ size: 24 });
+    assert.strictEqual(av2.el.firstElementChild, svgRef, 'size-only update reuses existing SVG element');
+    assert.equal(svgRef.getAttribute('width'), '24');
+    av2.update({ size: 'bad' });
+    assert.equal(av2.state().size, 32, 'NaN size normalizes to 32');
+    const avClone = UI2.PixelAvatar.create({ name: 'cobalt-otter-9', size: 32 });
+    assert.notStrictEqual(avClone.el.firstElementChild, av2.el.firstElementChild, 'cached SVG clone produces distinct DOM node');
+
+    // 20. uiToast regressions: Dismiss cancels autoTimer, double-click safe, dropping toast doesn't block fresh toast
+    const host2 = doc2.getElementById('toastHost');
+    const errToast = UI2.toast('Disk full', 'err');
+    const autoT = timers2.find((t) => t.ms === 8000);
+    assert.ok(autoT && !autoT.cleared, 'err toast schedules 8000ms autoTimer');
+    const dismissBtn = errToast.querySelector('[aria-label="Dismiss"]');
+    dismissBtn.click();
+    assert.equal(autoT.cleared, true, 'Dismiss cancels pending 8000ms autoTimer');
+    const fadeTimersBefore = timers2.filter((t) => t.ms === 260).length;
+    dismissBtn.click();
+    assert.equal(timers2.filter((t) => t.ms === 260).length, fadeTimersBefore, 'double-clicking Dismiss does not schedule duplicate fade timer');
+    assert.equal(errToast.dataset.dropping, 'true');
+    // Dropping toast must NOT suppress a fresh toast with the same message
+    const freshToast = UI2.toast('Disk full', 'err');
+    assert.ok(freshToast, 'dropping toast must not suppress a new identical toast');
+    assert.equal(host2.children.length, 2);
+  }
+
+  console.log('Web UI primitives: passed (9 primitives + regression contracts verified headlessly in Node)');
 }
 
 main().catch((err) => {

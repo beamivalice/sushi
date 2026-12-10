@@ -362,7 +362,7 @@
     </table></div>
     <div class="cached-bar" id="dashCachedBar" hidden>
       <button class="cached-toggle" id="dashCachedToggle" type="button" aria-expanded="false" aria-controls="dashCachedWrap">
-        <svg class="chev" width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="m8 5 7 7-7 7"/></svg>
+        <svg class="chev" width="12" height="12" aria-hidden="true"><use href="#i-chev"/></svg>
         <span class="phase cached ui-pill" data-ui="status-pill" data-tone="neutral" data-phase="cached" aria-hidden="true">Cached</span>
         <span class="cached-sum num" id="dashCachedSummary">Cached conversations</span>
         <span class="cached-tiers-badges" id="dashCachedTiers"></span>
@@ -516,7 +516,7 @@
       <div class="card-h">Prompt cache</div>
       <div class="card-b">
         <div class="usage"><span id="cacheUsage"></span><span id="cacheFree"></span></div>
-        <div class="meter" role="meter" aria-label="Prompt cache used" aria-valuemin="0" aria-valuemax="100" id="cacheMeter"><span id="cacheBar"></span></div>
+        <div class="meter" data-ui="meter-bar" role="meter" aria-label="Prompt cache used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="cacheMeter"><span id="cacheBar"></span></div>
         <div class="kv" id="cacheKv"></div>
         <div id="cacheSet"></div>
         <div id="cacheMemSet"></div>
@@ -710,7 +710,7 @@
               <div id="boardDeliveryWrap" class="board-delivery-wrap">
                 <button id="boardDelivery" class="board-delivery" type="button" value="auto" data-value="auto" aria-haspopup="listbox" aria-expanded="false" aria-controls="boardDeliveryMenu" aria-label="Delivery mode: Auto" title="How mentioned workers receive this post">
                   <span id="boardDeliveryLabel" class="board-delivery-label">Auto</span>
-                  <svg class="board-delivery-chev" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="m4 6 4 4 4-4"/></svg>
+                  <svg class="board-delivery-chev" width="12" height="12" aria-hidden="true"><use href="#i-chev"/></svg>
                 </button>
                 <div id="boardDeliveryMenu" class="board-delivery-menu" role="listbox" aria-label="Delivery mode" hidden>
                   <button type="button" class="board-delivery-opt selected" role="option" data-value="auto" aria-selected="true">

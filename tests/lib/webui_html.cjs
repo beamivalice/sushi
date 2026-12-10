@@ -12,12 +12,237 @@ function readWebuiManifest() {
   return JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
 }
 
+function isAsciiSpace(ch) {
+  return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n';
+}
+
+function trimSpacesEnds(line) {
+  let s = 0;
+  let e = line.length;
+  while (s < e && (line[s] === ' ' || line[s] === '\t' || line[s] === '\r')) s += 1;
+  while (e > s && (line[e - 1] === ' ' || line[e - 1] === '\t' || line[e - 1] === '\r')) e -= 1;
+  return line.slice(s, e);
+}
+
+function trimStartSpaces(line) {
+  let s = 0;
+  while (s < line.length && (line[s] === ' ' || line[s] === '\t' || line[s] === '\r')) s += 1;
+  return line.slice(s);
+}
+
+// Lossless CSS trimmer — must match `trimCss` in `build/webui_gen.zig` byte-for-byte.
+function trimCss(src) {
+  const parts = [];
+  let quote = '';
+  let i = 0;
+  let lastCh = '';
+  const push = (s) => {
+    if (!s) return;
+    parts.push(s);
+    lastCh = s[s.length - 1];
+  };
+  while (i < src.length) {
+    const c = src[i];
+    if (quote) {
+      if (c === '\\' && i + 1 < src.length) {
+        push(src.slice(i, i + 2));
+        i += 2;
+        continue;
+      }
+      push(c);
+      if (c === quote) quote = '';
+      i += 1;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      push(c);
+      i += 1;
+      continue;
+    }
+    if (c === '/' && i + 1 < src.length && src[i + 1] === '*') {
+      let hadNl = false;
+      const prevNonWs = lastCh !== '' && !isAsciiSpace(lastCh);
+      let j = i + 2;
+      while (j + 1 < src.length && !(src[j] === '*' && src[j + 1] === '/')) {
+        if (src[j] === '\n') hadNl = true;
+        j += 1;
+      }
+      i = j + 1 < src.length ? j + 2 : src.length;
+      if (hadNl) {
+        push('\n');
+      } else if (prevNonWs && i < src.length && !isAsciiSpace(src[i])) {
+        push(' ');
+      }
+      continue;
+    }
+    push(c);
+    i += 1;
+  }
+  const stripped = parts.join('');
+  const out = [];
+  for (const line of stripped.split('\n')) {
+    const trimmed = trimSpacesEnds(line);
+    if (!trimmed) continue;
+    const lineOut = [];
+    let lq = '';
+    let pendingSpace = false;
+    let afterPunct = false;
+    let k = 0;
+    while (k < trimmed.length) {
+      const c = trimmed[k];
+      if (lq) {
+        if (c === '\\' && k + 1 < trimmed.length) {
+          lineOut.push(trimmed.slice(k, k + 2));
+          k += 2;
+          continue;
+        }
+        lineOut.push(c);
+        if (c === lq) lq = '';
+        k += 1;
+        continue;
+      }
+      if (c === ' ' || c === '\t') {
+        if (!afterPunct && lineOut.length > 0) pendingSpace = true;
+        k += 1;
+        continue;
+      }
+      if (c === '{' || c === '}' || c === ';' || c === ',') {
+        pendingSpace = false;
+        if (c === '}' && lineOut.length > 0 && lineOut[lineOut.length - 1] === ';') {
+          lineOut.pop();
+        }
+        lineOut.push(c);
+        afterPunct = true;
+        k += 1;
+        continue;
+      }
+      if (pendingSpace && !afterPunct && lineOut.length > 0) lineOut.push(' ');
+      pendingSpace = false;
+      afterPunct = false;
+      if (c === '"' || c === "'") lq = c;
+      lineOut.push(c);
+      k += 1;
+    }
+    out.push(lineOut.join(''), '\n');
+  }
+  return out.join('');
+}
+
+const RAW_HTML_TAGS = ['script', 'style', 'pre', 'textarea'];
+
+function startsWithIgnoreCaseAt(src, pos, needle) {
+  if (pos + needle.length > src.length) return false;
+  return src.slice(pos, pos + needle.length).toLowerCase() === needle;
+}
+
+function matchOpenRawTag(src, pos) {
+  if (pos + 2 >= src.length || src[pos] !== '<') return null;
+  for (const tag of RAW_HTML_TAGS) {
+    if (!startsWithIgnoreCaseAt(src, pos + 1, tag)) continue;
+    const after = pos + 1 + tag.length;
+    if (after >= src.length) continue;
+    const ch = src[after];
+    if (!isAsciiSpace(ch) && ch !== '>' && ch !== '/') continue;
+    let j = after;
+    let q = '';
+    while (j < src.length) {
+      const c = src[j];
+      if (q) {
+        if (c === q) q = '';
+      } else if (c === '"' || c === "'") {
+        q = c;
+      } else if (c === '>') {
+        break;
+      }
+      j += 1;
+    }
+    if (j >= src.length) return null;
+    let k = j;
+    while (k > after && isAsciiSpace(src[k - 1])) k -= 1;
+    if (k > after && src[k - 1] === '/') return null;
+    return { tag, end: j + 1 };
+  }
+  return null;
+}
+
+function findCloseRawTag(src, start, tag) {
+  for (let i = start; i + 2 + tag.length < src.length; i += 1) {
+    if (src[i] === '<' && src[i + 1] === '/' && startsWithIgnoreCaseAt(src, i + 2, tag)) {
+      let after = i + 2 + tag.length;
+      while (after < src.length && isAsciiSpace(src[after])) after += 1;
+      if (after < src.length && src[after] === '>') return after + 1;
+    }
+  }
+  return null;
+}
+
+// Lossless HTML trimmer — must match `trimHtml` in `build/webui_gen.zig` byte-for-byte.
+function trimHtml(src) {
+  const out = [];
+  let lineBuf = '';
+  let i = 0;
+  while (i < src.length) {
+    if (src.startsWith('<!--', i)) {
+      const end = src.indexOf('-->', i + 4);
+      i = end >= 0 ? end + 3 : src.length;
+      continue;
+    }
+    if (src[i] === '<') {
+      const open = matchOpenRawTag(src, i);
+      if (open) {
+        const closeEnd = findCloseRawTag(src, open.end, open.tag) ?? src.length;
+        const block = src.slice(i, closeEnd);
+        if (block.includes('\n')) {
+          if (trimSpacesEnds(lineBuf).length > 0) {
+            out.push(trimStartSpaces(lineBuf));
+          }
+          lineBuf = '';
+          out.push(block);
+          if (closeEnd < src.length && src[closeEnd] === '\n') {
+            out.push('\n');
+            i = closeEnd + 1;
+          } else if (closeEnd + 1 < src.length && src[closeEnd] === '\r' && src[closeEnd + 1] === '\n') {
+            out.push('\n');
+            i = closeEnd + 2;
+          } else {
+            i = closeEnd;
+          }
+          continue;
+        }
+        lineBuf += block;
+        i = closeEnd;
+        continue;
+      }
+    }
+    if (src[i] === '\n') {
+      const trimmed = trimSpacesEnds(lineBuf);
+      if (trimmed.length > 0) out.push(trimmed, '\n');
+      lineBuf = '';
+      i += 1;
+      continue;
+    }
+    lineBuf += src[i];
+    i += 1;
+  }
+  const tail = trimSpacesEnds(lineBuf);
+  if (tail.length > 0) out.push(tail, '\n');
+  return out.join('');
+}
+
 function assembleWebuiBuffer() {
   const manifest = readWebuiManifest();
   const chunks = [];
   for (const part of manifest) {
     if (typeof part.file === 'string' && part.text === undefined) {
-      chunks.push(fs.readFileSync(path.join(WEBUI_DIR, part.file)));
+      const raw = fs.readFileSync(path.join(WEBUI_DIR, part.file));
+      if (part.file.endsWith('.css')) {
+        chunks.push(Buffer.from(trimCss(raw.toString('utf8')), 'utf8'));
+      } else if (part.file.endsWith('.html')) {
+        chunks.push(Buffer.from(trimHtml(raw.toString('utf8')), 'utf8'));
+      } else {
+        chunks.push(raw);
+      }
     } else if (typeof part.text === 'string' && part.file === undefined) {
       chunks.push(Buffer.from(part.text, 'utf8'));
     } else {

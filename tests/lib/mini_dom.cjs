@@ -35,6 +35,7 @@ class MiniClassList {
 function makeStyle() {
   const map = new Map();
   const obj = {
+    _map: map,
     setProperty(k, v) { map.set(k, String(v)); },
     getPropertyValue(k) { return map.get(k) || ''; },
     removeProperty(k) { map.delete(k); },
@@ -50,6 +51,11 @@ function makeStyle() {
       return true;
     },
   });
+}
+
+function normalizeListenerOpts(opts) {
+  if (typeof opts === 'boolean') return { capture: opts, once: false };
+  return { capture: Boolean(opts?.capture), once: Boolean(opts?.once) };
 }
 
 function parseSimpleSelector(part) {
@@ -115,6 +121,14 @@ class MiniNode {
   }
   get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
   get firstElementChild() { return this.children[0] || null; }
+  get isConnected() {
+    let cur = this;
+    while (cur) {
+      if (cur === this.ownerDocument) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
   appendChild(child) {
     if (!child) return child;
     if (child.nodeType === 11) {
@@ -181,10 +195,16 @@ class MiniText extends MiniNode {
   constructor(value, doc) { super(3, doc); this.nodeValue = String(value ?? ''); }
   get textContent() { return this.nodeValue; }
   set textContent(v) { this.nodeValue = String(v ?? ''); }
+  cloneNode() { return new MiniText(this.nodeValue, this.ownerDocument); }
 }
 
 class MiniFragment extends MiniNode {
   constructor(doc) { super(11, doc); }
+  cloneNode(deep = false) {
+    const frag = new MiniFragment(this.ownerDocument);
+    if (deep) for (const c of this.childNodes) frag.appendChild(c.cloneNode(true));
+    return frag;
+  }
 }
 
 class MiniElement extends MiniNode {
@@ -199,8 +219,8 @@ class MiniElement extends MiniNode {
     this.classList = new MiniClassList(this);
     this.style = makeStyle();
     this._value = '';
+    this._selectCleared = false;
     this.checked = false;
-    this.open = false;
     this.scrollTop = 0;
     this.scrollHeight = 100;
     this.clientHeight = 100;
@@ -231,7 +251,26 @@ class MiniElement extends MiniNode {
   get hidden() { return this._attrs.has('hidden'); }
   set hidden(v) { if (v) this._attrs.set('hidden', ''); else this._attrs.delete('hidden'); }
   get disabled() { return this._attrs.has('disabled'); }
-  set disabled(v) { if (v) this._attrs.set('disabled', ''); else this._attrs.delete('disabled'); }
+  set disabled(v) {
+    if (v) {
+      this._attrs.set('disabled', '');
+      if (this.ownerDocument && this.ownerDocument.activeElement === this) {
+        this.ownerDocument.activeElement = this.ownerDocument.body;
+      }
+    } else {
+      this._attrs.delete('disabled');
+    }
+  }
+  get open() { return this._attrs.has('open'); }
+  set open(v) {
+    const next = Boolean(v);
+    const prev = this._attrs.has('open');
+    if (next) this._attrs.set('open', '');
+    else this._attrs.delete('open');
+    if (this.tagName === 'DETAILS' && next !== prev) {
+      this.dispatchEvent({ type: 'toggle', bubbles: false });
+    }
+  }
   get title() { return this._attrs.get('title') || ''; }
   set title(v) { if (v) this._attrs.set('title', String(v)); else this._attrs.delete('title'); }
   get type() { return this._attrs.get('type') || ''; }
@@ -239,21 +278,42 @@ class MiniElement extends MiniNode {
   get value() {
     if (this.tagName === 'SELECT') {
       const opts = this.options;
-      if (this._value !== '' && opts.some((o) => o.value === this._value)) return this._value;
+      if (this._selectCleared) return '';
       const sel = opts.find((o) => o.selected);
       if (sel) return sel.value;
-      return opts[0]?.value ?? this._value;
+      return opts[0]?.value ?? '';
     }
     return this._value;
   }
   set value(v) {
-    this._value = String(v ?? '');
+    const s = String(v ?? '');
     if (this.tagName === 'SELECT') {
-      for (const o of this.options) o.selected = o.value === this._value;
+      const opts = this.options;
+      if (opts.length === 0) {
+        this._selectCleared = false;
+        this._value = '';
+        return;
+      }
+      let matched = false;
+      for (const o of opts) {
+        const hit = !matched && o.value === s;
+        o.selected = hit;
+        if (hit) matched = true;
+      }
+      this._selectCleared = !matched;
+      this._value = matched ? s : '';
+      return;
     }
+    this._value = s;
   }
   get options() { return this.querySelectorAll('option'); }
-  get selectedIndex() { return this.options.findIndex((o) => o.value === this.value); }
+  get selectedIndex() {
+    if (this._selectCleared) return -1;
+    const opts = this.options;
+    const sel = opts.findIndex((o) => o.selected);
+    if (sel >= 0) return sel;
+    return opts.length > 0 ? 0 : -1;
+  }
   get textContent() {
     let out = '';
     for (const c of this.childNodes) out += c.textContent;
@@ -266,7 +326,7 @@ class MiniElement extends MiniNode {
     const k = String(name);
     const s = String(val);
     if (k === 'class') { this.className = s; return; }
-    if (k === 'value') { this.value = s; }
+    if (k === 'value' && this.tagName !== 'SELECT') { this._value = s; }
     this._attrs.set(k, s);
   }
   getAttribute(name) {
@@ -305,15 +365,31 @@ class MiniElement extends MiniNode {
     return out;
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  cloneNode(deep = false) {
+    const copy = new MiniElement(this.localName, this.ownerDocument, this.namespaceURI);
+    for (const [k, v] of this._attrs) copy._attrs.set(k, v);
+    copy.className = this._className;
+    copy._value = this._value;
+    copy._selectCleared = this._selectCleared;
+    copy.checked = this.checked;
+    if (this.selected !== undefined) copy.selected = this.selected;
+    for (const [k, v] of this.style._map) copy.style._map.set(k, v);
+    if (deep) {
+      for (const c of this.childNodes) copy.appendChild(c.cloneNode(true));
+    }
+    return copy;
+  }
   addEventListener(type, fn, opts) {
     if (typeof fn !== 'function') return;
+    const { capture, once } = normalizeListenerOpts(opts);
     if (!this._listeners.has(type)) this._listeners.set(type, []);
-    this._listeners.get(type).push({ fn, once: Boolean(opts?.once) });
+    this._listeners.get(type).push({ fn, capture, once });
   }
-  removeEventListener(type, fn) {
+  removeEventListener(type, fn, opts) {
     const list = this._listeners.get(type);
     if (!list) return;
-    this._listeners.set(type, list.filter((x) => x.fn !== fn));
+    const { capture } = normalizeListenerOpts(opts);
+    this._listeners.set(type, list.filter((x) => !(x.fn === fn && x.capture === capture)));
   }
   dispatchEvent(ev) {
     const event = {
@@ -329,23 +405,44 @@ class MiniElement extends MiniNode {
       bubbles: ev?.bubbles !== false,
       defaultPrevented: false,
       _stopped: false,
+      _stoppedImmediate: false,
       target: this,
       currentTarget: this,
       preventDefault() { this.defaultPrevented = true; },
       stopPropagation() { this._stopped = true; },
+      stopImmediatePropagation() { this._stoppedImmediate = true; this._stopped = true; },
       ...(ev || {}),
     };
     event.target = this;
+    const path = [];
     let cur = this;
     while (cur) {
-      event.currentTarget = cur;
-      const list = [...(cur._listeners?.get(event.type) || [])];
-      for (const entry of list) {
-        if (entry.once) cur.removeEventListener(event.type, entry.fn);
-        entry.fn.call(cur, event);
-      }
-      if (!event.bubbles || event._stopped) break;
+      path.push(cur);
       cur = cur.parentNode;
+    }
+    const invoke = (node, phaseFilter) => {
+      event.currentTarget = node;
+      const list = [...(node._listeners?.get(event.type) || [])];
+      for (const entry of list) {
+        if (phaseFilter !== null && entry.capture !== phaseFilter) continue;
+        if (entry.once) node.removeEventListener(event.type, entry.fn, entry.capture);
+        entry.fn.call(node, event);
+        if (event._stoppedImmediate) break;
+      }
+    };
+    // 1. Capture phase (ancestors top-down)
+    for (let i = path.length - 1; i >= 1 && !event._stopped; i -= 1) {
+      invoke(path[i], true);
+    }
+    // 2. Target phase (all listeners on target in registration order)
+    if (!event._stopped) {
+      invoke(path[0], null);
+    }
+    // 3. Bubble phase (ancestors bottom-up)
+    if (event.bubbles) {
+      for (let i = 1; i < path.length && !event._stopped; i += 1) {
+        invoke(path[i], false);
+      }
     }
     return !event.defaultPrevented;
   }
@@ -390,6 +487,7 @@ function parseHtmlInto(parent, html, doc) {
         else if (k === 'selected') node.selected = true;
         else if (k === 'hidden') node.hidden = true;
         else if (k === 'disabled') node.disabled = true;
+        else if (k === 'open') node._attrs.set('open', '');
         else node.setAttribute(k, v);
       }
       stack[stack.length - 1].appendChild(node);
@@ -408,6 +506,7 @@ function parseHtmlInto(parent, html, doc) {
 function createMiniDocument(initialHtml = '') {
   const doc = {
     nodeType: 9,
+    parentNode: null,
     visibilityState: 'visible',
     activeElement: null,
     _listeners: new Map(),
@@ -416,16 +515,37 @@ function createMiniDocument(initialHtml = '') {
     createTextNode(text) { return new MiniText(text, doc); },
     createDocumentFragment() { return new MiniFragment(doc); },
     addEventListener(type, fn, opts) {
+      if (typeof fn !== 'function') return;
+      const { capture, once } = normalizeListenerOpts(opts);
       if (!this._listeners.has(type)) this._listeners.set(type, []);
-      this._listeners.get(type).push({ fn, once: Boolean(opts?.once) });
+      this._listeners.get(type).push({ fn, capture, once });
     },
-    removeEventListener(type, fn) {
+    removeEventListener(type, fn, opts) {
       const list = this._listeners.get(type);
-      if (list) this._listeners.set(type, list.filter((x) => x.fn !== fn));
+      if (!list) return;
+      const { capture } = normalizeListenerOpts(opts);
+      this._listeners.set(type, list.filter((x) => !(x.fn === fn && x.capture === capture)));
     },
     dispatchEvent(ev) {
-      const list = [...(this._listeners.get(ev.type) || [])];
-      for (const entry of list) entry.fn.call(doc, ev);
+      const event = {
+        type: ev?.type || '',
+        defaultPrevented: false,
+        _stopped: false,
+        _stoppedImmediate: false,
+        target: doc,
+        currentTarget: doc,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this._stopped = true; },
+        stopImmediatePropagation() { this._stoppedImmediate = true; this._stopped = true; },
+        ...(ev || {}),
+      };
+      const list = [...(this._listeners.get(event.type) || [])];
+      for (const entry of list) {
+        if (entry.once) this.removeEventListener(event.type, entry.fn, entry.capture);
+        entry.fn.call(doc, event);
+        if (event._stoppedImmediate) break;
+      }
+      return !event.defaultPrevented;
     },
     getElementById(id) { return doc.body.querySelector(`#${id}`); },
     querySelector(sel) { return doc.body.querySelector(sel); },
@@ -433,6 +553,7 @@ function createMiniDocument(initialHtml = '') {
   };
   doc.body = new MiniElement('body', doc);
   doc.documentElement = new MiniElement('html', doc);
+  doc.documentElement.parentNode = doc;
   doc.documentElement.appendChild(doc.body);
   if (initialHtml) parseHtmlInto(doc.body, initialHtml, doc);
   return doc;
