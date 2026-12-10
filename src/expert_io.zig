@@ -987,6 +987,8 @@ pub const ImportOptions = struct {
     /// slice of the static arena's tail); on the engine path, wraps via `wrapMappedAliased` so Metal double-counting is
     /// tracked separately.
     aliased: bool = false,
+    /// Backing pages belong to a streaming `PageSlab` that may be asynchronously filled under `fill_marks`.
+    fillable: bool = false,
 };
 
 pub fn importHostBytes(
@@ -1006,9 +1008,15 @@ pub fn importHostBytes(
     if (opts.engine) {
         if (opts.copy) return error.ImportFailed;
         const array = if (opts.aliased)
-            mlx.engine.wrapMappedAliased(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease)
+            (if (opts.fillable)
+                mlx.engine.wrapMappedAliasedFillable(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease)
+            else
+                mlx.engine.wrapMappedAliased(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease))
         else
-            mlx.engine.wrapMapped(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease);
+            (if (opts.fillable)
+                mlx.engine.wrapMappedFillable(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease)
+            else
+                mlx.engine.wrapMapped(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease));
         if (array.ctx == null) return error.ImportFailed;
         _ = aliased_imports.fetchAdd(1, .monotonic);
         return .{ .array = array, .aliased = true, .data_ptr = @ptrCast(bytes.ptr), .host_ptr = @ptrCast(bytes.ptr) };
@@ -1056,6 +1064,7 @@ pub fn importSlab(
     payload.epoch = slab.currentEpoch();
     var import_opts = opts;
     if (!slab.owns_mapping) import_opts.aliased = true;
+    import_opts.fillable = true;
     return importHostBytes(slab.bytes[0..needed], shape, dtype, payload, import_opts);
 }
 
@@ -2394,7 +2403,7 @@ test "issue #790: PageSlab pins owned slabs, skips aliased slabs, and retries or
         var unlocks: usize = 0;
         fn lock(_: [*]const u8, _: usize) i32 {
             locks += 1;
-            return if (fail) @intCast(@intFromEnum(std.c.E.AGAIN)) else 0;
+            return if (fail) @intCast(@backingInt(std.c.E.AGAIN)) else 0;
         }
         fn unlock(_: [*]const u8, _: usize) void {
             unlocks += 1;

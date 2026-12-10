@@ -1653,7 +1653,7 @@ test "a pass that binds the landed half of a wrapped slab runs while the other h
     const values: []f32 = @alignCast(std.mem.bytesAsSlice(f32, ptr[0..len]));
     for (values, 0..) |*v, i| v.* = @floatFromInt(i);
     Region.span = .{ @intFromPtr(ptr), len };
-    const slab = core.handle(try core.wrapMapped(ptr, .float32, &.{n}, &Region.span, Region.release));
+    const slab = core.handle(try core.wrapMappedFillable(ptr, .float32, &.{n}, &Region.span, Region.release));
     defer _ = mlx.mlx_array_free(slab);
     const s = core.stream();
     const half = @divExact(n, 2);

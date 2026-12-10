@@ -209,7 +209,7 @@ var arena_mgr: arena_mod.Manager = .{};
 fn st() Error!*State {
     if (state == null) {
         try profiler.initDoubleEnv();
-        state = .{ .dev = try metal.device() };
+        state = .{ .dev = try metal.device(), .sched = .{ .rdma_active = rdma_sync != null } };
     }
     return &state.?;
 }
@@ -235,7 +235,10 @@ fn execEnv(s: *State) pass_mod.ExecEnv {
 
 pub fn setRdmaSync(cfg: ?RdmaSync) void {
     rdma_sync = cfg;
-    if (state) |*s| s.sched.rdma.reset();
+    if (state) |*s| {
+        s.sched.rdma.reset();
+        s.sched.rdma_active = cfg != null;
+    }
     storage.changeRdmaQueue();
 }
 
@@ -1127,13 +1130,25 @@ pub fn fromHost(bytes: []const u8, dtype: Dtype, shape: []const c_int) Error!*Te
 /// A tensor over `ptr`, page-aligned memory its maker mapped and filled: no copy, and the pages are wired once.
 pub fn wrapMapped(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
     const s = try st();
-    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false);
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, false);
 }
 
 /// Like `wrapMapped`, for pages already owned and accounted for under another Metal buffer (e.g. static arena tail).
 pub fn wrapMappedAliased(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
     const s = try st();
-    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true);
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, false);
+}
+
+/// Like `wrapMapped`, for streaming `PageSlab` mappings whose bytes may be asynchronously filled under `fill_marks`.
+pub fn wrapMappedFillable(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
+    const s = try st();
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, true);
+}
+
+/// Like `wrapMappedAliased`, for streaming `PageSlab` mappings whose bytes may be asynchronously filled under `fill_marks`.
+pub fn wrapMappedAliasedFillable(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
+    const s = try st();
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, true);
 }
 
 /// `wrapMapped` for a state owner's buffer (a request's `Media`): written in place by an op while it is sole.
@@ -1264,6 +1279,7 @@ pub fn adopt(t: *Tensor, from: *Tensor) void {
     t.store = from.store;
     t.offset = from.offset;
     t.strides = from.strides;
+    t.row_contiguous = from.row_contiguous;
     state.?.boxes.unbox(from);
 }
 
@@ -1298,58 +1314,81 @@ pub fn freePending(p: *Pending) void {
 /// The open pass, begun now if none is.
 pub fn pass() Error!metal.Pass {
     const s = try st();
-    if (dryOn()) return .{ .pool = null, .cmd = null, .encoder = null, .rec = &dry_rec };
-    return s.sched.openPass(execEnv(s), kernelProfOn());
+    const dry = dryOn();
+    const prof = kernelProfOn();
+    const rec = recordingOn();
+    const dbl = (if (comptime builtin.is_test) kernel_double_hook != null else false) or profiler.double_env != null;
+    s.sched.pass_flags = .{
+        .dry_on = dry,
+        .kernel_prof_on = prof,
+        .recording_on = rec,
+        .doubling_on = dbl,
+    };
+    if (dry) return .{ .pool = null, .cmd = null, .encoder = null, .rec = &dry_rec };
+    return s.sched.openPass(execEnv(s), prof);
 }
 
 /// Binds the bytes of `t`, which the dispatch being encoded reads, at `index` of the open pass.
 pub fn bind(p: metal.Pass, t: *const Tensor, index: usize) void {
     const s = &state.?;
-    const dry = dryOn();
-    const tail_range = if (!dry and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
-    s.sched.bind(p, t, index, dry, kernelProfOn(), tail_range);
+    const flags = s.sched.pass_flags;
+    const tail_range = if (!flags.dry_on and t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
+    s.sched.bind(p, t, index, flags.dry_on, flags.kernel_prof_on, tail_range);
 }
 
 /// `bind` for bytes the dispatch being encoded writes.
 pub fn bindOut(p: metal.Pass, t: *const Tensor, index: usize) void {
     const s = &state.?;
-    const dry = dryOn();
-    const tail_range = if (!dry and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
-    s.sched.bindOut(p, t, index, dry, kernelProfOn(), tail_range);
+    const flags = s.sched.pass_flags;
+    const tail_range = if (!flags.dry_on and t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
+    s.sched.bindOut(p, t, index, flags.dry_on, flags.kernel_prof_on, tail_range);
 }
 
 /// `bindOut` for a write that misses every element the dispatches before it write to `t`.
 pub fn bindOutDisjoint(p: metal.Pass, t: *const Tensor, index: usize) void {
     const s = &state.?;
-    const dry = dryOn();
-    const tail_range = if (!dry and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
-    s.sched.bindOutDisjoint(p, t, index, dry, kernelProfOn(), tail_range);
+    const flags = s.sched.pass_flags;
+    const tail_range = if (!flags.dry_on and t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
+    s.sched.bindOutDisjoint(p, t, index, flags.dry_on, flags.kernel_prof_on, tail_range);
 }
 
-fn beforeDispatch() void {
+inline fn beforeDispatch() void {
     const s = &state.?;
-    s.sched.beforeDispatch(&s.stats, dryOn(), &dry_rec, s.boxes.counters, recordingOn(), recording.gen, kernelProfOn(), &profiler);
+    const flags = s.sched.pass_flags;
+    s.sched.beforeDispatch(&s.stats, flags.dry_on, &dry_rec, s.boxes.counters, flags.recording_on, recording.gen, flags.kernel_prof_on, &profiler);
 }
 
 /// Records the dispatch whose buffers were just bound, at its level in the pass.
 pub fn dispatch(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
+    const s = &state.?;
+    const flags = s.sched.pass_flags;
     beforeDispatch();
-    if (dryOn()) return;
+    if (flags.dry_on) return;
     p.dispatch(grid, group);
-    if (profiler.kernelDoubled(kernel_double_hook, &state.?.stats)) {
-        state.?.sched.doubledLevel();
-        p.dispatch(grid, group);
+    if (flags.doubling_on) {
+        @branchHint(.unlikely);
+        const hook = if (comptime builtin.is_test) kernel_double_hook else null;
+        if (profiler.kernelDoubled(hook, &s.stats)) {
+            s.sched.doubledLevel();
+            p.dispatch(grid, group);
+        }
     }
 }
 
 /// `dispatch` with `grid` in threadgroups.
 pub fn dispatchGroups(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
+    const s = &state.?;
+    const flags = s.sched.pass_flags;
     beforeDispatch();
-    if (dryOn()) return;
+    if (flags.dry_on) return;
     p.dispatchGroups(grid, group);
-    if (profiler.kernelDoubled(kernel_double_hook, &state.?.stats)) {
-        state.?.sched.doubledLevel();
-        p.dispatchGroups(grid, group);
+    if (flags.doubling_on) {
+        @branchHint(.unlikely);
+        const hook = if (comptime builtin.is_test) kernel_double_hook else null;
+        if (profiler.kernelDoubled(hook, &s.stats)) {
+            s.sched.doubledLevel();
+            p.dispatchGroups(grid, group);
+        }
     }
 }
 

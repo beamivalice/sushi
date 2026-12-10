@@ -557,9 +557,15 @@ fn dot(a: *Tensor, b: *Tensor, k: usize, shape: []const c_int, dst_in: ?*Tensor)
     const blocks = ((k + 31) / 32 + group - 1) / group;
     const partials = try core.fresh(.float32, &.{@intCast(blocks)});
     defer core.release(partials);
-    var buf: [64]u8 = undefined;
+    const dot_key = (stock.StockKey.GemvWide{ .kind = .mm_dot, .dtype = stock.StockKey.dtypeCode(a.dtype) }).bits();
+    const dot_kern = stock.lookupFast(dot_key) orelse blk: {
+        var buf: [64]u8 = undefined;
+        const made = try stock.kernel(try stock.named(&buf, "dot_product_{s}_it32_tg512_sg16", .{try stock.typeName(a.dtype)}));
+        stock.putFast(dot_key, made);
+        break :blk made;
+    };
     const p = try core.pass();
-    p.pipeline(try stock.kernel(try stock.named(&buf, "dot_product_{s}_it32_tg512_sg16", .{try stock.typeName(a.dtype)})));
+    p.pipeline(dot_kern);
     core.bind(p, a, 0);
     core.bind(p, b, 1);
     core.bindOut(p, partials, 2);
@@ -604,16 +610,26 @@ fn byteOffset(t: *const Tensor) usize {
 }
 
 fn gemvWideKernel(c: Call, lanes: usize, vecs: usize, has_batch: bool) Error!metal.Pipeline {
+    const key = (stock.StockKey.GemvWide{
+        .kind = .mm_gemv_wide,
+        .dtype = stock.StockKey.dtypeCode(c.out.dtype),
+        .lanes = @intCast(lanes),
+        .vecs = @intCast(vecs),
+        .has_batch = @intFromBool(has_batch),
+    }).bits();
+    if (stock.lookupFast(key)) |p| return p;
     var name_buf: [96]u8 = undefined;
     const name = try stock.named(&name_buf, "gemv_wide_fc_{s}_kl{d}", .{ try stock.typeName(c.out.dtype), lanes });
     var hash_buf: [128]u8 = undefined;
     const hash = try stock.named(&hash_buf, "{s}_nv{d}_nc{d}_axpby0", .{ name, vecs, @intFromBool(has_batch) });
-    return stock.kernelConstants(
+    const made = try stock.kernelConstants(
         name,
         hash,
         &.{ .{ .index = 0, .value = has_batch }, .{ .index = 1, .value = false } },
         &.{.{ .index = 2, .value = @intCast(vecs) }},
     );
+    stock.putFast(key, made);
+    return made;
 }
 
 /// MLX's `gemv_wide`: up to fifteen rows against a transposed half-precision weight, the weight streamed once per
@@ -714,11 +730,25 @@ fn gemvKernel(c: Call, t: GemvTile) Error!metal.Pipeline {
     const b_is_matrix = c.n != 1;
     const transpose_mat = if (b_is_matrix) !c.b.transposed else c.a.transposed;
     const nc = c.batches.n != 1;
+    const key = (stock.StockKey.Gemv{
+        .transpose_mat = @intFromBool(transpose_mat),
+        .dtype = stock.StockKey.dtypeCode(c.out.dtype),
+        .bm = @intCast(t.bm),
+        .bn = @intCast(t.bn),
+        .sm = @intCast(t.sm),
+        .sn = @intCast(t.sn),
+        .tm = @intCast(t.tm),
+        .tn = @intCast(t.tn),
+        .nc = @intFromBool(nc),
+    }).bits();
+    if (stock.lookupFast(key)) |p| return p;
     var name_buf: [96]u8 = undefined;
     const name = try stock.named(&name_buf, "gemv_{s}fc_{s}_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_axpby0", .{ if (transpose_mat) "t_" else "", try stock.typeName(c.out.dtype), t.bm, t.bn, t.sm, t.sn, t.tm, t.tn });
     var hash_buf: [112]u8 = undefined;
     const hash = try stock.named(&hash_buf, "{s}_nc{d}", .{ name, @intFromBool(nc) });
-    return stock.kernelFlags(name, hash, &.{.{ .index = 0, .value = nc }});
+    const made = try stock.kernelFlags(name, hash, &.{.{ .index = 0, .value = nc }});
+    stock.putFast(key, made);
+    return made;
 }
 
 fn gemv(c: Call) Error!void {
@@ -991,13 +1021,36 @@ pub fn fusedNaxTileFor(class: device.Class, m: usize, arm_m: usize, n: usize, k:
 /// The fused kernel of `family` for a product whose M, N and K are whole tiles or not: MLX specializes it by those three
 /// facts, so a prompt's length alone picks which of the eight a request launches.
 fn fusedKernel(comptime family: []const u8, c: Call, t: Tile, align_m: bool, align_n: bool, align_k: bool) Error!metal.Pipeline {
+    const is_nax: bool = comptime if (std.mem.eql(u8, family, "steel_gemm_fused"))
+        false
+    else if (std.mem.eql(u8, family, "steel_gemm_fused_nax"))
+        true
+    else
+        @compileError("matmul.fusedKernel: unsupported family '" ++ family ++ "'");
+    const has_batch = c.batches.n > 1;
+    const key = (stock.StockKey.SteelTile{
+        .kind = .mm_fused,
+        .nax = @intFromBool(is_nax),
+        .a_t = @intFromBool(c.a.transposed),
+        .b_t = @intFromBool(c.b.transposed),
+        .dtype = stock.StockKey.dtypeCode(c.out.dtype),
+        .bm = @intCast(t.bm),
+        .bn = @intCast(t.bn),
+        .bk = @intCast(t.bk),
+        .wm = @intCast(t.wm),
+        .wn = @intCast(t.wn),
+        .f0 = @intFromBool(has_batch),
+        .f1 = @intFromBool(align_m),
+        .f2 = @intFromBool(align_n),
+        .f3 = @intFromBool(align_k),
+    }).bits();
+    if (stock.lookupFast(key)) |p| return p;
     const type_name = try stock.typeName(c.out.dtype);
     var name_buf: [128]u8 = undefined;
     const name = try stock.named(&name_buf, family ++ "_{c}{c}_{s}_{s}_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}", .{ letter(c.a.transposed), letter(c.b.transposed), type_name, type_name, t.bm, t.bn, t.bk, t.wm, t.wn });
-    const has_batch = c.batches.n > 1;
     var hash_buf: [256]u8 = undefined;
     const hash = try stock.named(&hash_buf, "{s}_has_batch_{c}_use_out_source_n_do_axpby_n_align_M_{c}_align_N_{c}_align_K_{c}", .{ name, letter(has_batch), letter(align_m), letter(align_n), letter(align_k) });
-    return stock.kernelFlags(name, hash, &.{
+    const made = try stock.kernelFlags(name, hash, &.{
         .{ .index = 10, .value = has_batch },
         .{ .index = 100, .value = false },
         .{ .index = 110, .value = false },
@@ -1005,6 +1058,8 @@ fn fusedKernel(comptime family: []const u8, c: Call, t: Tile, align_m: bool, ali
         .{ .index = 201, .value = align_n },
         .{ .index = 202, .value = align_k },
     });
+    stock.putFast(key, made);
+    return made;
 }
 
 fn fusedLaunch(c: Call, comptime family: []const u8, t: Tile, swizzle: u5) Error!void {
@@ -1068,8 +1123,7 @@ fn blockDims(dims: [3]usize) metal.Size {
 
 /// Sum FP32 split-K partials `[count, m, n]` into `out` (`[m, n]` in `out.dtype`) with a single final cast.
 pub fn accumulateSplitK(parts: *Tensor, out: *Tensor, m: usize, n: usize, count: usize) Error!void {
-    var buf: [96]u8 = undefined;
-    const kern = try stock.kernel(try stock.named(&buf, "steel_gemm_splitk_accum_{s}_float32", .{try stock.typeName(out.dtype)}));
+    const kern = try accumulateKernelForDtype(out.dtype);
     const p = try core.pass();
     p.pipeline(kern);
     core.bind(p, parts, 0);
@@ -1093,9 +1147,17 @@ fn accumulate(c: Call, parts: *Tensor, count: usize) Error!void {
     core.dispatch(p, .{ .x = c.n, .y = c.m, .z = 1 }, blockDims(.{ c.n, c.m, 1 }));
 }
 
-fn accumulateKernel(c: Call) Error!metal.Pipeline {
+fn accumulateKernelForDtype(dtype: core.Dtype) Error!metal.Pipeline {
+    const key = (stock.StockKey.GemvWide{ .kind = .mm_splitk_accum, .dtype = stock.StockKey.dtypeCode(dtype) }).bits();
+    if (stock.lookupFast(key)) |p| return p;
     var buf: [96]u8 = undefined;
-    return stock.kernel(try stock.named(&buf, "steel_gemm_splitk_accum_{s}_float32", .{try stock.typeName(c.out.dtype)}));
+    const made = try stock.kernel(try stock.named(&buf, "steel_gemm_splitk_accum_{s}_float32", .{try stock.typeName(dtype)}));
+    stock.putFast(key, made);
+    return made;
+}
+
+fn accumulateKernel(c: Call) Error!metal.Pipeline {
+    return accumulateKernelForDtype(c.out.dtype);
 }
 
 fn nextPowerOfTwo(v: usize) usize {
@@ -1103,11 +1165,27 @@ fn nextPowerOfTwo(v: usize) usize {
 }
 
 fn splitKKernel(c: Call, t: Tile, aligned_mn: bool, aligned_k: bool) Error!metal.Pipeline {
+    const key = (stock.StockKey.SteelTile{
+        .kind = .mm_splitk,
+        .a_t = @intFromBool(c.a.transposed),
+        .b_t = @intFromBool(c.b.transposed),
+        .dtype = stock.StockKey.dtypeCode(c.out.dtype),
+        .bm = @intCast(t.bm),
+        .bn = @intCast(t.bn),
+        .bk = @intCast(t.bk),
+        .wm = @intCast(t.wm),
+        .wn = @intCast(t.wn),
+        .f0 = @intFromBool(aligned_mn),
+        .f1 = @intFromBool(aligned_k),
+    }).bits();
+    if (stock.lookupFast(key)) |p| return p;
     var name_buf: [128]u8 = undefined;
     const name = try stock.named(&name_buf, "steel_gemm_splitk_fc_{c}{c}_{s}_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}", .{ letter(c.a.transposed), letter(c.b.transposed), try stock.typeName(c.out.dtype), t.bm, t.bn, t.bk, t.wm, t.wn });
     var hash_buf: [160]u8 = undefined;
     const hash = try stock.named(&hash_buf, "{s}_MN_{c}aligned_K_{c}aligned", .{ name, letter(aligned_mn), letter(aligned_k) });
-    return stock.kernelFlags(name, hash, &.{ .{ .index = 200, .value = aligned_mn }, .{ .index = 201, .value = aligned_k } });
+    const made = try stock.kernelFlags(name, hash, &.{ .{ .index = 200, .value = aligned_mn }, .{ .index = 201, .value = aligned_k } });
+    stock.putFast(key, made);
+    return made;
 }
 
 fn splitKTile(c: Call) Tile {
@@ -1199,11 +1277,28 @@ pub fn splitKNaxTileFor(class: device.Class, arm_m: usize, n: usize, k: usize) S
 }
 
 fn splitKNaxKernel(c: Call, t: Tile, align_m: bool, align_n: bool, align_k: bool) Error!metal.Pipeline {
+    const key = (stock.StockKey.SteelTile{
+        .kind = .mm_splitk_nax,
+        .a_t = @intFromBool(c.a.transposed),
+        .b_t = @intFromBool(c.b.transposed),
+        .dtype = stock.StockKey.dtypeCode(c.out.dtype),
+        .bm = @intCast(t.bm),
+        .bn = @intCast(t.bn),
+        .bk = @intCast(t.bk),
+        .wm = @intCast(t.wm),
+        .wn = @intCast(t.wn),
+        .f0 = @intFromBool(align_m),
+        .f1 = @intFromBool(align_n),
+        .f2 = @intFromBool(align_k),
+    }).bits();
+    if (stock.lookupFast(key)) |p| return p;
     var name_buf: [128]u8 = undefined;
     const name = try stock.named(&name_buf, "steel_gemm_splitk_nax_{c}{c}_{s}_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}", .{ letter(c.a.transposed), letter(c.b.transposed), try stock.typeName(c.out.dtype), t.bm, t.bn, t.bk, t.wm, t.wn });
     var hash_buf: [192]u8 = undefined;
     const hash = try stock.named(&hash_buf, "{s}_align_M_{c}_align_N_{c}_align_K_{c}", .{ name, letter(align_m), letter(align_n), letter(align_k) });
-    return stock.kernelFlags(name, hash, &.{ .{ .index = 200, .value = align_m }, .{ .index = 201, .value = align_n } });
+    const made = try stock.kernelFlags(name, hash, &.{ .{ .index = 200, .value = align_m }, .{ .index = 201, .value = align_n } });
+    stock.putFast(key, made);
+    return made;
 }
 
 /// Worst-case FP32 split-K NAX partial buffer bytes allocated for a dense `[m, k] @ [k, n]` matmul on Class.d,

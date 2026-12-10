@@ -341,6 +341,24 @@ pub fn wrapMappedAliased(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, 
     return core.handle(t);
 }
 
+/// Like `wrapMapped`, for streaming `PageSlab` mappings whose bytes may be filled under `fill_marks`.
+pub fn wrapMappedFillable(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
+    const t = core.wrapMappedFillable(ptr, dtype, dims, payload, release) catch |e| {
+        _ = fail("wrap_mapped_fillable", e);
+        return .{};
+    };
+    return core.handle(t);
+}
+
+/// Like `wrapMappedAliased`, for streaming `PageSlab` mappings whose bytes may be filled under `fill_marks`.
+pub fn wrapMappedAliasedFillable(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
+    const t = core.wrapMappedAliasedFillable(ptr, dtype, dims, payload, release) catch |e| {
+        _ = fail("wrap_mapped_aliased_fillable", e);
+        return .{};
+    };
+    return core.handle(t);
+}
+
 /// `core.wrapOwned`: a state owner's mapping, written in place while it is sole; a null handle, the reason latched, when
 /// it cannot be wrapped.
 pub fn wrapOwned(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
@@ -1709,8 +1727,23 @@ pub fn mlx_log1p(res: *A, a: A, _: S) c_int {
     return op1("log1p", res, a, onFloat(stock.log1p), .{});
 }
 
+inline fn cstrEql(s: [*:0]const u8, comptime lit: [:0]const u8) bool {
+    inline for (lit, 0..) |ch, i| {
+        if (s[i] != ch) return false;
+    }
+    return s[lit.len] == 0;
+}
+
+inline fn parseQuantMode(comptime ModeT: type, mode: [*:0]const u8) ?ModeT {
+    return switch (mode[0]) {
+        'a' => if (cstrEql(mode, "affine")) .affine else null,
+        'm' => if (cstrEql(mode, "mxfp4")) .mxfp4 else if (cstrEql(mode, "mxfp8")) .mxfp8 else null,
+        else => null,
+    };
+}
+
 pub fn mlx_quantized_matmul(res: *A, x: A, w: A, scales: A, biases: A, transpose_w: bool, group_size: mlx.mlx_optional_int, bits: mlx.mlx_optional_int, mode: [*:0]const u8, _: S) c_int {
-    const what = std.meta.stringToEnum(quantized.Mode, std.mem.span(mode)) orelse return fail("quantized_matmul", core.refusing("a mode other than affine, mxfp4 and mxfp8 (nvfp4) is not ported", error.TensorUnsupported));
+    const what = parseQuantMode(quantized.Mode, mode) orelse return fail("quantized_matmul", core.refusing("a mode other than affine, mxfp4 and mxfp8 (nvfp4) is not ported", error.TensorUnsupported));
     if (!transpose_w) return fail("quantized_matmul", core.refusing("a weight that is not transposed is not ported", error.TensorUnsupported));
     // `quantization_params_from_mode`: affine defaults to 64 and 4, the mx modes have their own.
     const group = widthOf(group_size, if (what == .affine) 64 else 32) orelse return negativeWidth("quantized_matmul");
@@ -1759,7 +1792,7 @@ fn quantizedOperands(mode: quantized.Mode, x: *Tensor, scales: *Tensor, biases: 
 }
 
 pub fn mlx_gather_qmm(res: *A, x: A, w: A, scales: A, biases: A, lhs_indices: A, rhs_indices: A, transpose_w: bool, group_size: mlx.mlx_optional_int, bits: mlx.mlx_optional_int, mode: [*:0]const u8, sorted_indices: bool, _: S) c_int {
-    const what = std.meta.stringToEnum(quantized.Mode, std.mem.span(mode)) orelse return fail("gather_qmm", core.refusing("a mode other than affine, mxfp4 and mxfp8 (nvfp4) is not ported", error.TensorUnsupported));
+    const what = parseQuantMode(quantized.Mode, mode) orelse return fail("gather_qmm", core.refusing("a mode other than affine, mxfp4 and mxfp8 (nvfp4) is not ported", error.TensorUnsupported));
     if (!transpose_w) return fail("gather_qmm", core.refusing("a weight that is not transposed is not ported", error.TensorUnsupported));
     const group = widthOf(group_size, if (what == .affine) 64 else 32) orelse return negativeWidth("gather_qmm");
     const width = widthOf(bits, switch (what) {
@@ -1798,8 +1831,12 @@ pub fn mlx_gather_mm(res: *A, a: A, b: A, lhs_indices: A, rhs_indices: A, sorted
 pub fn mlx_fast_scaled_dot_product_attention(res: *A, queries: A, keys: A, values: A, scale: f32, mask_mode: [*:0]const u8, mask_arr: A, sinks: A, force_fused: bool, s: S) c_int {
     const what = "scaled_dot_product_attention";
     if (sinks.ctx != null) return fail(what, core.refusing("sinks are not ported", error.TensorUnsupported));
-    const mode = std.mem.span(mask_mode);
-    const kind: attention.MaskKind = if (std.mem.eql(u8, mode, "causal")) .causal else if (std.mem.eql(u8, mode, "array") or (mode.len == 0 and mask_arr.ctx != null)) .array else if (mode.len == 0) .none else return fail(what, core.refusing("a mask mode MLX does not name", error.TensorUnsupported));
+    const kind: attention.MaskKind = switch (mask_mode[0]) {
+        0 => if (mask_arr.ctx != null) .array else .none,
+        'c' => if (cstrEql(mask_mode, "causal")) .causal else return fail(what, core.refusing("a mask mode MLX does not name", error.TensorUnsupported)),
+        'a' => if (cstrEql(mask_mode, "array")) .array else return fail(what, core.refusing("a mask mode MLX does not name", error.TensorUnsupported)),
+        else => return fail(what, core.refusing("a mask mode MLX does not name", error.TensorUnsupported)),
+    };
     if ((kind == .array) != (mask_arr.ctx != null)) return fail(what, core.refusing("a mask array that does not match its mode", error.TensorUnsupported));
     const q = core.take(queries) catch |e| return fail(what, e);
     defer core.release(q);
@@ -1930,7 +1967,7 @@ fn lowest(dtype: mlx.mlx_dtype) f32 {
 }
 
 pub fn mlx_dequantize(res: *A, w: A, scales: A, biases: A, group_size: mlx.mlx_optional_int, bits: mlx.mlx_optional_int, mode: [*:0]const u8, global_scale: A, dtype: mlx.mlx_optional_dtype, _: S) c_int {
-    const what = std.meta.stringToEnum(stock.QuantMode, std.mem.span(mode)) orelse return fail("dequantize", core.refusing("a mode other than affine, mxfp4 and mxfp8 (nvfp4) is not ported", error.TensorUnsupported));
+    const what = parseQuantMode(stock.QuantMode, mode) orelse return fail("dequantize", core.refusing("a mode other than affine, mxfp4 and mxfp8 (nvfp4) is not ported", error.TensorUnsupported));
     const tw = core.take(w) catch |e| return fail("dequantize", e);
     defer core.release(tw);
     const ts = core.take(scales) catch |e| return fail("dequantize", e);
@@ -1950,7 +1987,7 @@ pub fn mlx_dequantize(res: *A, w: A, scales: A, biases: A, group_size: mlx.mlx_o
 
 /// Affine only: the float modes' quantizers are not the engine's.
 pub fn mlx_quantize(res: *V, w: A, group_size: mlx.mlx_optional_int, bits: mlx.mlx_optional_int, mode: [*:0]const u8, global_scale: A, _: S) c_int {
-    const what = std.meta.stringToEnum(stock.QuantMode, std.mem.span(mode)) orelse return fail("quantize", core.refusing("a mode MLX does not name", error.TensorUnsupported));
+    const what = parseQuantMode(stock.QuantMode, mode) orelse return fail("quantize", core.refusing("a mode MLX does not name", error.TensorUnsupported));
     if (what != .affine or global_scale.ctx != null) return fail("quantize", core.refusing("only the affine quantizer is ported", error.TensorUnsupported));
     const tw = core.take(w) catch |e| return fail("quantize", e);
     defer core.release(tw);
@@ -2012,7 +2049,7 @@ pub fn putAlongInPlace(a: A, indices: A, values: A, axis: c_int) core.Error!void
 }
 
 pub fn mlx_pad(res: *A, a: A, axes: [*]const c_int, n_axes: usize, low: [*]const c_int, n_low: usize, high: [*]const c_int, n_high: usize, pad_value: A, mode: [*:0]const u8, _: S) c_int {
-    if (!std.mem.eql(u8, std.mem.span(mode), "constant")) return fail("pad", core.refusing("a pad mode other than constant", error.TensorUnsupported));
+    if (!cstrEql(mode, "constant")) return fail("pad", core.refusing("a pad mode other than constant", error.TensorUnsupported));
     return op2("pad", res, a, pad_value, padOf, .{ axes[0..n_axes], low[0..n_low], high[0..n_high] });
 }
 

@@ -45,6 +45,7 @@ pub fn reshape(t: *Tensor, shape_in: []const c_int) Error!*Tensor {
             view.shape[i] = shape[i];
             view.strides[i] = strides[i];
         }
+        view.refreshRowContiguous();
         return view;
     };
     const base = if (t.rowContiguous()) try core.share(t) else try contiguousCopy(t);
@@ -57,6 +58,7 @@ pub fn reshape(t: *Tensor, shape_in: []const c_int) Error!*Tensor {
         base.strides[axis] = stride;
         stride *= @intCast(shape[axis]);
     }
+    base.row_contiguous = true;
     return base;
 }
 
@@ -112,6 +114,7 @@ pub fn transpose(t: *Tensor, axes: []const c_int) Error!*Tensor {
         v.shape[i] = t.shape[from];
         v.strides[i] = t.strides[from];
     }
+    v.refreshRowContiguous();
     return v;
 }
 
@@ -132,6 +135,7 @@ pub fn slice(t: *Tensor, start: []const c_int, stop: []const c_int, step: []cons
         v.strides[i] = t.strides[i] * @as(usize, @intCast(step[i]));
     }
     v.offset += skip * core.itemSize(t.dtype);
+    v.refreshRowContiguous();
     return v;
 }
 
@@ -145,6 +149,7 @@ fn dropAxes(t: *Tensor, drop: []const bool) Error!*Tensor {
         n += 1;
     }
     v.ndim = n;
+    v.refreshRowContiguous();
     return v;
 }
 
@@ -174,6 +179,7 @@ pub fn expandDims(t: *Tensor, axis_in: c_int) Error!*Tensor {
     v.shape[axis] = 1;
     v.strides[axis] = if (axis < t.ndim) t.strides[axis] * @as(usize, @intCast(t.shape[axis])) else 1;
     v.ndim = t.ndim + 1;
+    v.refreshRowContiguous();
     return v;
 }
 
@@ -198,6 +204,7 @@ pub fn broadcastTo(t: *Tensor, shape: []const c_int) Error!*Tensor {
         } else return error.TensorShape;
     }
     v.ndim = @intCast(shape.len);
+    v.refreshRowContiguous();
     return v;
 }
 
@@ -243,17 +250,73 @@ pub fn reinterpret(t: *Tensor, dtype: Dtype) Error!*Tensor {
         base.strides[axis] = stride;
         stride = std.math.mul(usize, stride, @intCast(shape[axis])) catch return error.TensorShape;
     }
+    base.row_contiguous = true;
     return base;
 }
 
 // ── Precompiled kernels of the engine's own (`sushi.metallib` via `metallib_spec`) ──
 
 fn specDtype(d: Dtype) Error!spec.Dtype {
-    return spec.Dtype.fromInt(@intFromEnum(d)) orelse core.refusing("an ops dtype not supported in sushi.metallib", error.TensorDtype);
+    return spec.Dtype.fromInt(@backingInt(d)) orelse core.refusing("an ops dtype not supported in sushi.metallib", error.TensorDtype);
 }
 
-fn elemKernel(tag: []const u8, mode: spec.ElemMode, in_types: []const Dtype, out_type: Dtype) Error!metal.Pipeline {
-    if (core.dryNoPipeline()) return core.dry_pipeline;
+fn elemTagId(comptime tag: []const u8) u8 {
+    comptime {
+        const eff_tag = if (std.mem.eql(u8, tag, "eq_all")) "bin_equal" else tag;
+        var id: u8 = 0;
+        for (spec.bin_same_cases) |c| {
+            if (std.mem.eql(u8, eff_tag, c.tag)) return id;
+            id += 1;
+        }
+        for (spec.bin_cmp_cases) |c| {
+            if (std.mem.eql(u8, eff_tag, c.tag)) return id;
+            id += 1;
+        }
+        for (spec.un_same_cases) |c| {
+            if (std.mem.eql(u8, eff_tag, c.tag)) return id;
+            id += 1;
+        }
+        for (spec.tern_same_cases) |c| {
+            if (std.mem.eql(u8, eff_tag, c.tag)) return id;
+            id += 1;
+        }
+        const specials = [_][]const u8{
+            "cast",
+            "where",
+            "isfinite",
+            "all_miss",
+            "all_none",
+            "any_bytes",
+            "any_true",
+        };
+        for (specials) |s| {
+            if (std.mem.eql(u8, eff_tag, s)) return id;
+            id += 1;
+        }
+        @compileError("ops.elemTagId: unregistered elementwise tag '" ++ tag ++ "'");
+    }
+}
+
+inline fn elemModeCode(mode: spec.ElemMode) u4 {
+    return switch (mode) {
+        .flat => |m| m,
+        .g3 => 8,
+        .i32 => 9,
+        .wide => 10,
+    };
+}
+
+fn elemKernel(comptime tag: []const u8, mode: spec.ElemMode, in_types: []const Dtype, out_type: Dtype) Error!metal.Pipeline {
+    const key = (stock.StockKey.OpsElem{
+        .tag_id = comptime elemTagId(tag),
+        .mode = elemModeCode(mode),
+        .n_in = @intCast(in_types.len),
+        .in0 = if (in_types.len > 0) stock.StockKey.dtypeCode(in_types[0]) else 0,
+        .in1 = if (in_types.len > 1) stock.StockKey.dtypeCode(in_types[1]) else 0,
+        .in2 = if (in_types.len > 2) stock.StockKey.dtypeCode(in_types[2]) else 0,
+        .out = stock.StockKey.dtypeCode(out_type),
+    }).bits();
+    if (stock.lookupFast(key)) |p| return p;
     var s_ins: [3]spec.Dtype = undefined;
     for (in_types, 0..) |d, i| s_ins[i] = try specDtype(d);
     const s_out = try specDtype(out_type);
@@ -265,16 +328,24 @@ fn elemKernel(tag: []const u8, mode: spec.ElemMode, in_types: []const Dtype, out
     const hash = res.cacheKey(&key_buf, mode, s_ins[0..in_types.len], s_out) catch return error.TensorShape;
     var flags: [3]metal.Flag = undefined;
     for (res.flagSlice(), 0..) |f, i| flags[i] = .{ .index = f.index, .value = f.value };
-    if (res.op_id) |op_id| {
+    const made = if (res.op_id) |op_id| blk: {
         const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = op_id }};
-        return stock.kernelConstants(fn_name, hash, flags[0..res.n_flags], &ints);
-    }
-    if (res.n_flags > 0) return stock.kernelFlags(fn_name, hash, flags[0..res.n_flags]);
-    return stock.kernel(fn_name);
+        break :blk try stock.kernelConstants(fn_name, hash, flags[0..res.n_flags], &ints);
+    } else if (res.n_flags > 0)
+        try stock.kernelFlags(fn_name, hash, flags[0..res.n_flags])
+    else
+        try stock.kernel(fn_name);
+    stock.putFast(key, made);
+    return made;
 }
 
 fn copyIntoKernel(src_dtype: Dtype, dst_dtype: Dtype) Error!metal.Pipeline {
-    if (core.dryNoPipeline()) return core.dry_pipeline;
+    const key = (stock.StockKey.OpsSimple{
+        .kind = .ops_copy_into,
+        .a = stock.StockKey.dtypeCode(src_dtype),
+        .b = stock.StockKey.dtypeCode(dst_dtype),
+    }).bits();
+    if (stock.lookupFast(key)) |p| return p;
     const s_in = try specDtype(src_dtype);
     const s_out = try specDtype(dst_dtype);
     const k: spec.OpKernel = .{ .copy_into = s_in };
@@ -282,12 +353,19 @@ fn copyIntoKernel(src_dtype: Dtype, dst_dtype: Dtype) Error!metal.Pipeline {
     const fn_name = k.fnName(&fn_buf) catch return error.TensorShape;
     var key_buf: [128]u8 = undefined;
     const hash = spec.opsFnName(&key_buf, "copy_into", "", &.{s_in}, s_out) catch return error.TensorShape;
-    const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(s_out) }};
-    return stock.kernelConstants(fn_name, hash, &.{}, &ints);
+    const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(s_out) }};
+    const made = try stock.kernelConstants(fn_name, hash, &.{}, &ints);
+    stock.putFast(key, made);
+    return made;
 }
 
 fn reduceKernel(op: Reduce, dtype: Dtype) Error!metal.Pipeline {
-    if (core.dryNoPipeline()) return core.dry_pipeline;
+    const key = (stock.StockKey.OpsSimple{
+        .kind = .ops_reduce,
+        .sub = @intFromBool(op == .max),
+        .a = stock.StockKey.dtypeCode(dtype),
+    }).bits();
+    if (stock.lookupFast(key)) |p| return p;
     const s_d = try specDtype(dtype);
     if (!s_d.isInt()) return core.refusing("integer axis reduction on a non-integer dtype", error.TensorDtype);
     const k: spec.OpKernel = .{ .red = s_d };
@@ -297,19 +375,39 @@ fn reduceKernel(op: Reduce, dtype: Dtype) Error!metal.Pipeline {
     var key_buf: [128]u8 = undefined;
     const hash = spec.opsFnName(&key_buf, tag, "", &.{s_d}, s_d) catch return error.TensorShape;
     const red_op: spec.RedOp = if (op == .sum) .sum else .max;
-    const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(red_op) }};
-    return stock.kernelConstants(fn_name, hash, &.{}, &ints);
+    const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(red_op) }};
+    const made = try stock.kernelConstants(fn_name, hash, &.{}, &ints);
+    stock.putFast(key, made);
+    return made;
 }
 
 fn widthSpecialKernel(k: spec.OpKernel) Error!metal.Pipeline {
+    const fast_key: ?u64 = switch (k) {
+        .zeros => |bw| (stock.StockKey.OpsSimple{ .kind = .ops_width_special, .sub = 0, .a = @backingInt(bw) }).bits(),
+        .pad => |bw| (stock.StockKey.OpsSimple{ .kind = .ops_width_special, .sub = 1, .a = @backingInt(bw) }).bits(),
+        .concat => |c| if (c.k <= std.math.maxInt(u8))
+            (stock.StockKey.OpsSimple{ .kind = .ops_width_special, .sub = 2, .a = @backingInt(c.width), .b = @intCast(c.k) }).bits()
+        else
+            null,
+        else => null,
+    };
+    if (fast_key) |fk| if (stock.lookupFast(fk)) |p| return p;
     if (core.dryNoPipeline()) return core.dry_pipeline;
     var fn_buf: [128]u8 = undefined;
     const fn_name = k.fnName(&fn_buf) catch return error.TensorShape;
-    return stock.kernel(fn_name);
+    const made = try stock.kernel(fn_name);
+    if (fast_key) |fk| stock.putFast(fk, made);
+    return made;
 }
 
 fn indexedKernel(comptime put: bool, val_dtype: Dtype, idx_dtype: Dtype) Error!metal.Pipeline {
-    if (core.dryNoPipeline()) return core.dry_pipeline;
+    const key = (stock.StockKey.OpsSimple{
+        .kind = .ops_indexed,
+        .sub = @intFromBool(put),
+        .a = stock.StockKey.dtypeCode(val_dtype),
+        .b = stock.StockKey.dtypeCode(idx_dtype),
+    }).bits();
+    if (stock.lookupFast(key)) |p| return p;
     const s_val = try specDtype(val_dtype);
     const s_idx = try specDtype(idx_dtype);
     if (!s_idx.isInt()) return core.refusing("indexed gather/scatter with non-integer indices", error.TensorDtype);
@@ -319,8 +417,10 @@ fn indexedKernel(comptime put: bool, val_dtype: Dtype, idx_dtype: Dtype) Error!m
     const fn_name = k.fnName(&fn_buf) catch return error.TensorShape;
     var key_buf: [128]u8 = undefined;
     const hash = std.fmt.bufPrint(&key_buf, "{s}_{s}", .{ fn_name, s_idx.shortName() }) catch return error.TensorShape;
-    const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(s_idx) }};
-    return stock.kernelConstants(fn_name, hash, &.{}, &ints);
+    const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(s_idx) }};
+    const made = try stock.kernelConstants(fn_name, hash, &.{}, &ints);
+    stock.putFast(key, made);
+    return made;
 }
 
 /// A shape as the grid kernels index it: at least three axes, the last two the grid's x and y.
@@ -513,7 +613,7 @@ const promote_table = blk: {
 };
 
 pub fn promoteTypes(a: Dtype, b: Dtype) Dtype {
-    return promote_table[@intCast(@intFromEnum(a))][@intCast(@intFromEnum(b))];
+    return promote_table[@intCast(@backingInt(a))][@intCast(@backingInt(b))];
 }
 
 /// An elementwise op of two tensors broadcast together, each cast first to the type they promote to, as MLX does. A

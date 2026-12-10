@@ -3,6 +3,7 @@
 //! with zero runtime Metal source compilation; an unregistered kernel is refused by name.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const metal = @import("../metal.zig");
 const log = @import("../log.zig");
 const catalog = @import("../metallib_catalog.zig");
@@ -127,6 +128,8 @@ pub const Def = struct {
     atomic_outputs: bool,
     /// Per input: whether the source reads its `_shape`, `_strides`, `_ndim`, each one more buffer.
     shape_infos: [][3]bool,
+    /// True when at least one entry in `shape_infos` is true; false lets `bindAndDispatch` skip per-input descriptor checks.
+    has_shape_infos: bool = false,
     instances: std.StringHashMapUnmanaged(metal.Pipeline) = .empty,
     /// The instantiations launched last, compared field by field: a launch that finds its own skips the key.
     recent: [recent_slots]Recent = undefined,
@@ -153,6 +156,7 @@ pub const Def = struct {
         const stripped: ?[]u8 = if (source.len > 0) try custom.stripComments(gpa, source) else null;
         defer if (stripped) |s| gpa.free(s);
         var in_done: usize = 0;
+        var has_shape_infos = false;
         errdefer for (dup_inputs[0..in_done]) |s| gpa.free(s);
         for (inputs, 0..) |n, i| {
             dup_inputs[i] = try gpa.dupe(u8, n);
@@ -161,7 +165,9 @@ pub const Def = struct {
                 inline for (.{ "_shape", "_strides", "_ndim" }, 0..) |suffix, k| {
                     const needle = try std.mem.concat(gpa, u8, &.{ n, suffix });
                     defer gpa.free(needle);
-                    shape_infos[i][k] = std.mem.indexOf(u8, st, needle) != null;
+                    const found = std.mem.indexOf(u8, st, needle) != null;
+                    shape_infos[i][k] = found;
+                    if (found) has_shape_infos = true;
                 }
             } else {
                 shape_infos[i] = .{ false, false, false };
@@ -183,6 +189,7 @@ pub const Def = struct {
             .ensure_row_contiguous = ensure_row_contiguous,
             .atomic_outputs = atomic_outputs,
             .shape_infos = shape_infos,
+            .has_shape_infos = has_shape_infos,
         };
         next_def += 1;
         return d;
@@ -193,7 +200,15 @@ pub const Def = struct {
     pub fn createPrecompiled(name: []const u8, inputs: []const []const u8, outputs: []const []const u8, shape_infos: []const [3]bool, ensure_row_contiguous: bool) !*Def {
         if (shape_infos.len != 0 and shape_infos.len != inputs.len) return error.TensorShape;
         const d = try create(name, inputs, outputs, "", "", ensure_row_contiguous, false);
-        if (shape_infos.len == inputs.len) @memcpy(d.shape_infos, shape_infos);
+        if (shape_infos.len == inputs.len) {
+            @memcpy(d.shape_infos, shape_infos);
+            for (shape_infos) |si| {
+                if (si[0] or si[1] or si[2]) {
+                    d.has_shape_infos = true;
+                    break;
+                }
+            }
+        }
         return d;
     }
 
@@ -398,6 +413,7 @@ pub fn launchDisjoint(def: *Def, inputs: []const *Tensor, cfg: *Config, outputs:
 
 /// Total Metal buffer slots a launch binds across `inputs` (plus shape/strides/ndim descriptors) and `n_out` outputs.
 pub fn bindingSlots(def: *const Def, inputs: []const *Tensor, n_out: usize) usize {
+    if (!def.has_shape_infos) return inputs.len + n_out;
     return bindingSlotsFor(def.shape_infos, inputs, n_out);
 }
 
@@ -646,7 +662,10 @@ fn checkThreadGroup(name: []const u8, pipeline: metal.Pipeline, group: [3]c_int)
     if (group[0] <= 0 or group[1] <= 0 or group[2] <= 0) return error.TensorShape;
     const t01 = std.math.mul(usize, @intCast(group[0]), @intCast(group[1])) catch return error.ThreadGroupTooLarge;
     const threads = std.math.mul(usize, t01, @intCast(group[2])) catch return error.ThreadGroupTooLarge;
-    const granted = if (std.mem.startsWith(u8, name, grant_cap_name)) @min(pipeline.max_threads, grant_cap) else pipeline.max_threads;
+    const granted = if (comptime builtin.is_test)
+        (if (std.mem.startsWith(u8, name, grant_cap_name)) @min(pipeline.max_threads, grant_cap) else pipeline.max_threads)
+    else
+        pipeline.max_threads;
     if (threads > granted) {
         refused_limit = granted;
         refused_threads = threads;
@@ -658,23 +677,30 @@ fn bindAndDispatch(pipeline: metal.Pipeline, bound: []const *Tensor, shape_infos
     const p = try core.pass();
     p.pipeline(pipeline);
     var index: usize = 0;
-    for (bound, 0..) |in, i| {
-        core.bind(p, in, index);
-        index += 1;
-        if (in.ndim == 0 or i >= shape_infos.len) continue;
-        if (shape_infos[i][0]) {
-            p.bytes(std.mem.sliceAsBytes(in.shape[0..in.ndim]), index);
+    if (shape_infos.len == 0) {
+        for (bound) |in| {
+            core.bind(p, in, index);
             index += 1;
         }
-        if (shape_infos[i][1]) {
-            var strides: [core.max_dims]i64 = undefined;
-            for (in.strides[0..in.ndim], 0..) |s, k| strides[k] = @intCast(s);
-            p.bytes(std.mem.sliceAsBytes(strides[0..in.ndim]), index);
+    } else {
+        for (bound, 0..) |in, i| {
+            core.bind(p, in, index);
             index += 1;
-        }
-        if (shape_infos[i][2]) {
-            p.constant(@as(c_int, in.ndim), index);
-            index += 1;
+            if (in.ndim == 0 or i >= shape_infos.len) continue;
+            if (shape_infos[i][0]) {
+                p.bytes(std.mem.sliceAsBytes(in.shape[0..in.ndim]), index);
+                index += 1;
+            }
+            if (shape_infos[i][1]) {
+                var strides: [core.max_dims]i64 = undefined;
+                for (in.strides[0..in.ndim], 0..) |s, k| strides[k] = @intCast(s);
+                p.bytes(std.mem.sliceAsBytes(strides[0..in.ndim]), index);
+                index += 1;
+            }
+            if (shape_infos[i][2]) {
+                p.constant(@as(c_int, in.ndim), index);
+                index += 1;
+            }
         }
     }
     for (outputs, 0..) |out, i| {
@@ -719,7 +745,7 @@ pub fn launchInPlace(def: *Def, inputs: []const *Tensor, cfg: *Config, dsts: []*
         core.countUpdate(in_place);
     }
 
-    try bindAndDispatch(pipeline, bound[0..n_bound], def.shape_infos, dsts, .fresh, cfg.grid, cfg.group);
+    try bindAndDispatch(pipeline, bound[0..n_bound], if (def.has_shape_infos) def.shape_infos else &.{}, dsts, .fresh, cfg.grid, cfg.group);
 }
 
 /// `launch` whose last output (u32 [core.counter_page_words]) is the engine's counter page, read and written: counted
@@ -771,7 +797,7 @@ fn launchWith(def: *Def, inputs: []const *Tensor, cfg: *Config, outputs: []*Tens
         made += 1;
     }
 
-    try bindAndDispatch(pipeline, bound[0..n_bound], def.shape_infos, outputs, how, cfg.grid, cfg.group);
+    try bindAndDispatch(pipeline, bound[0..n_bound], if (def.has_shape_infos) def.shape_infos else &.{}, outputs, how, cfg.grid, cfg.group);
 }
 
 // ── Tests ──

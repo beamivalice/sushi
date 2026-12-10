@@ -3355,15 +3355,33 @@ pub fn tpSpIndexerEnabled() bool {
 }
 
 fn killSwitchOn(comptime name: [:0]const u8) bool {
-    const raw = if (std.c.getenv(name)) |p| std.mem.sliceTo(p, 0) else null;
-    return tpMicrobatchEnabledWith(raw);
+    const Cache = struct {
+        const key = name;
+        var cached: std.atomic.Value(u8) = .init(0);
+    };
+    const v = Cache.cached.load(.monotonic);
+    if (v != 0) return v == 2;
+    const raw = if (std.c.getenv(Cache.key)) |p| std.mem.sliceTo(p, 0) else null;
+    const on = tpMicrobatchEnabledWith(raw);
+    Cache.cached.store(if (on) 2 else 1, .monotonic);
+    return on;
 }
 
 fn optInSwitchOn(comptime name: [:0]const u8) bool {
-    const raw = if (std.c.getenv(name)) |p| std.mem.sliceTo(p, 0) else return false;
-    const s = std.mem.trim(u8, raw, " \t\r\n");
-    if (s.len == 0) return false;
-    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true");
+    const Cache = struct {
+        const key = name;
+        var cached: std.atomic.Value(u8) = .init(0);
+    };
+    const v = Cache.cached.load(.monotonic);
+    if (v != 0) return v == 2;
+    const on = blk: {
+        const raw = if (std.c.getenv(Cache.key)) |p| std.mem.sliceTo(p, 0) else break :blk false;
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (s.len == 0) break :blk false;
+        break :blk std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true");
+    };
+    Cache.cached.store(if (on) 2 else 1, .monotonic);
+    return on;
 }
 
 fn lcmUsize(a: usize, b: usize) usize {
