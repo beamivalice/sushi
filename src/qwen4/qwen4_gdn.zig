@@ -3642,6 +3642,21 @@ fn projectGdnInputs(
             out.a = outs4[2];
             out.b = outs4[3];
         }
+    } else if (dims.batch == 1 and dims.seq_len == 1 and la.qkvzab != .absent) {
+        const all = try self.qmatmul(x, &la.qkvzab);
+        defer _ = mlx.mlx_array_free(all);
+        const qkv_end = la.qkv_rows;
+        const z_end = qkv_end + la.z_rows;
+        const ab_end = z_end + la.ab_rows;
+        out.qkv = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&out.qkv, all, &.{ 0, 0, 0 }, 3, &.{ 1, 1, qkv_end }, 3, &.{ 1, 1, 1 }, 3, self.s));
+        out.z = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&out.z, all, &.{ 0, 0, qkv_end }, 3, &.{ 1, 1, z_end }, 3, &.{ 1, 1, 1 }, 3, self.s));
+        out.a = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&out.a, all, &.{ 0, 0, z_end }, 3, &.{ 1, 1, ab_end }, 3, &.{ 1, 1, 1 }, 3, self.s));
+        out.b = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&out.b, out.a));
+        out.ab_packed = true;
     } else {
         const proj = try gdnProjGpu(self, x, la);
         out.qkv = proj.qkv;
