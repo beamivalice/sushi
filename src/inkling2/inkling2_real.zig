@@ -439,6 +439,7 @@ fn generateSpec(
         .local = &local,
     };
     var drafter = try inkling2_drafter.Drafter.init(s, &mtp, geo, gw.lm_head, gw.embed, gw.embed_norm);
+    drafter.lm_head_q = gw.lm_head_q;
     defer drafter.deinit();
     const block: usize = geo.block;
 
