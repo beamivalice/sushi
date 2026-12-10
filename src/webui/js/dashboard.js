@@ -1110,9 +1110,14 @@
     const ownRead = (p, id) => {
       const total = Math.max(0, Number(p?.total) || 0);
       if (!total) return null;
-      const reported = { total, cache: Math.max(0, Number(p.cache) || 0), processed: Math.min(total, Math.max(0, Number(p.processed) || 0)), time_ms: Math.max(0, Number(p.time_ms) || 0) };
-      const anchor = reanchorRead(readAnchors.get(id), reported, now);
-      readAnchors.set(id, anchor);
+      const cache0 = Math.max(0, Number(p.cache) || 0), processed0 = Math.min(total, Math.max(0, Number(p.processed) || 0)), time0 = Math.max(0, Number(p.time_ms) || 0);
+      // A poll that repeats the anchor's numbers keeps the anchor and re-uses it as the report: no allocation, same math.
+      let anchor = readAnchors.get(id), reported = anchor;
+      if (!(anchor && anchor.total === total && anchor.cache === cache0 && anchor.processed === processed0 && anchor.time_ms === time0)) {
+        reported = { total, cache: cache0, processed: processed0, time_ms: time0 };
+        anchor = reanchorRead(anchor, reported, now);
+        readAnchors.set(id, anchor);
+      }
       const cr = carriedRead(anchor, now), cache = cr.cache, read = cr.processed;
       const work = total - cache;
       const pct = work > 0 ? Math.max(0, Math.min(100, 100 * (read - cache) / work)) : 100;
@@ -1580,11 +1585,16 @@
   // opts: tEnd, max (+ exact: use it as the axis top), dec, smooth (3-sample mean within a run), gapZero (idle samples are
   // gaps), stack (+ over: keys drawn as lines over the stack), ceiling (+ ceilingLabel: a dashed line), empty (text shown
   // when nothing is drawn), extra (tooltip rows for sample i).
+  function sameLineKeys(keys, lines) {
+    if (keys.length !== lines.length) return false;
+    for (let i = 0; i < keys.length; i++) if (keys[i] !== lines[i][0]) return false;
+    return true;
+  }
   function chart(id, lines, opts = {}) {
     const t = series.t, n = t.length;
-    const cacheKey = id === 'c-gpuc' ? `${seriesVersion}:${clockMax}:${lines.length}` : `${seriesVersion}:${lines.length}`;
+    // Cached geometry depends on the series (seriesVersion), the clock ceiling that scales the clk series, and which lines draw.
     let cached = chartCache.get(id);
-    if (!cached || cached.key !== cacheKey) {
+    if (!cached || cached.version !== seriesVersion || cached.clockMax !== clockMax || !sameLineKeys(cached.keys, lines)) {
       const runs = {}, data = {};
       for (const [k] of lines) {
         const s = series[k]; runs[k] = runsOf(s, opts.gapZero || opts.gapKeys?.includes(k)); data[k] = s;
@@ -1604,7 +1614,7 @@
         activeIdx = [];
         for (let i = 0; i < n; i++) if (lines.some(([k]) => series[k][i] > 0)) activeIdx.push(i);
       }
-      cached = { key: cacheKey, runs, data, plot, under, dataMax, activeIdx };
+      cached = { version: seriesVersion, clockMax, keys: lines.map(l => l[0]), runs, data, plot, under, dataMax, activeIdx };
       chartCache.set(id, cached);
     }
     const { runs, data, plot, under, dataMax, activeIdx } = cached;

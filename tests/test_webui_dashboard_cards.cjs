@@ -965,6 +965,40 @@ function collectElements(root, pred, out = []) {
   assert.equal(dash.reqs.length, 151);
   assert.equal(dash.specReqs.length, 151);
 
+  // 5. Prefill-row poll ticks that repeat the server's read numbers keep the anchor (no re-anchor, no churn);
+  //    a moved report re-anchors exactly once.
+  {
+    const { win: w5, dash: d5 } = bootDashboardHarness();
+    const calls = [];
+    const real = w5.reanchorRead;
+    w5.reanchorRead = (old, rep, t) => { const a = real(old, rep, t); calls.push({ old, rep, a }); return a; };
+    const row = (processed, time_ms) => [{ request_id: 91, model: 'org/DeepSeek-V4.1', phase: 'prefill', context_length: 32768, context_tokens: 12000, cached_tokens: 9000, generated_tokens: 0, elapsed_seconds: 2, prefill: { total: 12000, cache: 9000, processed, time_ms } }];
+    d5.sessions(row(10500, 1500), now, { requests_running: 1, requests_prefilling: 1 }, {});
+    assert.equal(calls.length, 1, 'first prefill report anchors once');
+    const first = calls[0].a;
+    d5.sessions(row(10500, 1500), now + 2000, { requests_running: 1, requests_prefilling: 1 }, {});
+    d5.sessions(row(10500, 1500), now + 4000, { requests_running: 1, requests_prefilling: 1 }, {});
+    assert.equal(calls.length, 1, 'identical report ticks do not re-anchor or allocate a fresh anchor');
+    d5.sessions(row(11000, 3500), now + 6000, { requests_running: 1, requests_prefilling: 1 }, {});
+    assert.equal(calls.length, 2, 'a moved report re-anchors exactly once');
+    assert.equal(calls[1].old, first, 'the re-anchor is measured against the prior anchor');
+    assert.equal(calls[1].a.processed, 11000);
+    d5.sessions(row(11000, 3500), now + 8000, { requests_running: 1, requests_prefilling: 1 }, {});
+    assert.equal(calls.length, 2, 'steady ticks after the move stay quiet');
+  }
+
+  // 6. Dashboard StatusPill a11y contract: dots are decorative; no live region nested in a pill that re-renders every poll.
+  {
+    const { document: d6 } = bootDashboardHarness();
+    for (const sel of ['#dashDot', '#dashReqStatusPill .dot']) {
+      assert.equal(d6.querySelector(sel).getAttribute('aria-hidden'), 'true', `${sel} must carry aria-hidden="true"`);
+    }
+    const pill = d6.getElementById('dashStatusPill');
+    assert.equal(pill.getAttribute('data-ui'), 'status-pill');
+    assert.equal(d6.getElementById('dashStatus').getAttribute('role'), null, '#dashStatus must not be a live region');
+    assert.equal(collectElements(pill, (n) => n.getAttribute('role') === 'status').length, 0, 'no nested role="status" inside #dashStatusPill');
+  }
+
   // Flush any remaining cancel timers harmlessly
   for (const t of timers) if (!t.cleared && t.ms === 2000) t.fn();
 
