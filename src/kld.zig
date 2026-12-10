@@ -1168,10 +1168,10 @@ pub fn runCompareSummary(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, o
         scores.items.len,
         total_positions,
     });
-    var bucket_line: [4096]u8 = undefined;
-    var bucket_writer = std.Io.Writer.fixed(&bucket_line);
-    try writeMassBucketLine(&bucket_writer, opts.label, buckets);
-    out.print("{s}", .{bucket_writer.buffered()});
+    var bucket_line: std.Io.Writer.Allocating = .init(allocator);
+    defer bucket_line.deinit();
+    try writeMassBucketLine(&bucket_line.writer, opts.label, buckets);
+    out.print("{s}", .{bucket_line.written()});
 
     if (opts.json_out.len > 0) {
         var f = try std.Io.Dir.cwd().createFile(io, opts.json_out, .{});
@@ -1665,7 +1665,17 @@ test "kld: the teacher-mass summary line names both buckets and the worst row, a
             "uncertain=2 KLD=1.500000000 top1=0.500000 NLL=2.500000000 worst_kld=2.500000000\n",
         w.buffered(),
     );
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), "mean KLD=") == null);
+}
+
+test "kld: the teacher-mass summary line takes any label length" {
+    const label = try testing.allocator.alloc(u8, 5000);
+    defer testing.allocator.free(label);
+    @memset(label, 'x');
+    var line: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer line.deinit();
+    try writeMassBucketLine(&line.writer, label, sample_buckets);
+    try testing.expect(std.mem.startsWith(u8, line.written(), "[kld] xxxx"));
+    try testing.expect(std.mem.endsWith(u8, line.written(), "worst_kld=2.500000000\n"));
 }
 
 test "kld: compare memory report serializes aggregate MLX byte counters" {

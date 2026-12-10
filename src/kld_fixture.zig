@@ -33,11 +33,11 @@ pub const Bucket = struct {
     worst_kld: f64 = 0,
 
     fn add(self: *Bucket, s: RowScore) void {
+        if (self.positions == 0 or s.kld > self.worst_kld) self.worst_kld = s.kld;
         self.positions += 1;
         self.kld_sum += s.kld;
         self.nll_sum += s.nll;
         if (s.top1) self.top1 += 1;
-        if (s.kld > self.worst_kld) self.worst_kld = s.kld;
     }
 
     fn mean(self: Bucket, sum: f64) f64 {
@@ -67,7 +67,10 @@ pub const MassBuckets = struct {
         bucket.add(s);
     }
 
+    /// The largest KLD of any scored position; 0 when none was scored.
     pub fn worstKld(self: MassBuckets) f64 {
+        if (self.confident.positions == 0) return self.uncertain.worst_kld;
+        if (self.uncertain.positions == 0) return self.confident.worst_kld;
         return @max(self.confident.worst_kld, self.uncertain.worst_kld);
     }
 };
@@ -1605,6 +1608,27 @@ test "kld fixture: worst_kld is the exact maximum row and each bucket keeps its 
     try testing.expectEqual(want_uncertain, buckets.uncertain.worst_kld);
     try testing.expectEqual(want_all, buckets.worstKld());
     try testing.expect(buckets.worstKld() > buckets.confident.meanKld());
+}
+
+test "kld fixture: a row exactly at the cutoff is confident, the next float down is not" {
+    const at: RowScore = .{ .kld = 0, .nll = 0, .top1 = true, .cosine_similarity = 1, .cosine_loss = 0, .teacher_top_mass = CONFIDENT_MASS };
+    var below = at;
+    below.teacher_top_mass = std.math.nextAfter(f64, CONFIDENT_MASS, 0);
+    var buckets: MassBuckets = .{};
+    buckets.add(at);
+    buckets.add(below);
+    try testing.expectEqual(@as(usize, 1), buckets.confident.positions);
+    try testing.expectEqual(@as(usize, 1), buckets.uncertain.positions);
+}
+
+test "kld fixture: worst_kld of negative-noise rows is their maximum, not the empty zero" {
+    const teacher = [_]f32{ 0, -51 };
+    const model = [_]f32{ 0, -50 };
+    const s = try scoreRow(&teacher, &model, 0);
+    var buckets: MassBuckets = .{};
+    buckets.add(s);
+    try testing.expectEqual(s.kld, buckets.worstKld());
+    try testing.expectEqual(s.kld, buckets.confident.worst_kld);
 }
 
 test "kld fixture: an empty bucket reads zero, never NaN" {
