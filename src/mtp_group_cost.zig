@@ -146,7 +146,7 @@ fn canonicalOrder(shape: *const GroupShape) [MAX_GROUP_ROWS]usize {
     var order: [MAX_GROUP_ROWS]usize = undefined;
     for (0..shape.n) |i| order[i] = i;
     std.sort.insertion(usize, order[0..shape.n], shape, struct {
-        fn less(input: GroupShape, a: usize, b: usize) bool {
+        fn less(input: *const GroupShape, a: usize, b: usize) bool {
             return input.rows[a] < input.rows[b];
         }
     }.less);
