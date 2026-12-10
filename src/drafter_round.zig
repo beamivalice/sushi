@@ -187,6 +187,7 @@ pub fn Rounds(comptime A: type) type {
                 var agreed: usize = 1;
                 while (agreed < neural_limit and ids[1 + agreed] == match.draft[agreed]) : (agreed += 1) {}
                 @memcpy(ids[1 .. 1 + n], match.draft[0..n]);
+                idx.lock(match);
                 return .{ .rows = 1 + n, .neural_drafts = agreed, .assisted = true };
             }
 
@@ -194,6 +195,7 @@ pub fn Rounds(comptime A: type) type {
                 const n: usize = @min(match.draft.len, blind_replace_max_drafts, cap -| 1);
                 if (n >= 2 and self.drafter_copy_backoff.take()) {
                     @memcpy(ids[1 .. 1 + n], match.draft[0..n]);
+                    idx.lock(match);
                     return .{ .rows = 1 + n, .neural_drafts = 0, .assisted = true, .replaced = true };
                 }
             }
@@ -214,10 +216,11 @@ pub fn Rounds(comptime A: type) type {
             const idx = try self.ensureLookupIndex(allocator);
             const match = idx.matchBest(t1, @intCast(cap)) orelse return 0;
             const available = idx.copyAvailable(t1, match, copy_floor);
-            const width_cap = if (match.suffix >= mtp_lookup.STRONG_SUFFIX) cap else @min(cap, copy_narrow);
+            const width_cap = if (mtp_lookup.wideCopyOk(match)) cap else @min(cap, copy_narrow);
             const n = @min(available, self.drafter_copy_backoff.width(width_cap, copy_narrow));
             if (n == 0 or !self.drafter_copy_backoff.take()) return 0;
             @memcpy(drafts[0..n], match.draft[0..n]);
+            idx.lock(match);
             return n;
         }
 

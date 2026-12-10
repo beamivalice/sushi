@@ -16,6 +16,23 @@ pub const STRONG_SUFFIX: u32 = 32;
 const SUFFIX_CAP: u32 = 64;
 /// Earlier occurrences `matchBest` compares.
 const CANDIDATES: u32 = 8;
+/// Separates shadow views in an index: no n-gram holding it is keyed and no match runs across it.
+const SENTINEL: u32 = std.math.maxInt(u32);
+/// Candidates this far forward of the last copy's end count as the same file occurrence.
+const CURSOR_WINDOW: usize = 512;
+/// Effective suffix a candidate inside the cursor window gains over one outside it.
+const CURSOR_BONUS: u32 = 16;
+/// Agreement a copy needs to arm the cursor: a short coincidence never does.
+const LOCK_SUFFIX: u32 = 10;
+/// Agreement a locked match needs to skip the second-occurrence check of `copyAvailable`.
+const CURSOR_MIN_SUFFIX: u32 = 5;
+/// Agreement a shadow-view match needs: three views triple the haystack for coincidences.
+const SHADOW_MIN_SUFFIX: u32 = 5;
+/// Prompt text a shadow view is built from (its tail).
+const SHADOW_MAX_BYTES: usize = 128 * 1024;
+const SHADOW_MAX_TOKENS: usize = 40 * 1024;
+/// Prompt tokens per decoded chunk; a shadow match's age is exact to the chunks after its piece.
+const SHADOW_CHUNK: usize = 512;
 
 /// Round costs in one unit (the caller's EV cost units): an MTP round at the chain's
 /// width, and a lookup round by draft count.
@@ -42,9 +59,40 @@ pub const Match = struct {
     /// The agreement runs past the start of a line: the output copies lines, not the tail of
     /// one line whose next line it will not follow (a diff's `-`/`+`/` ` prefix, a quote).
     crosses_line: bool = true,
-    /// Committed history distance from the matched continuation (`p`) to the current committed end (`toks.len - p`).
+    /// Committed history distance from the matched continuation (`p`) to the current committed end (`toks.len - p`); for a
+    /// shadow match, the distance from where its view's text began in the prompt (an upper bound).
     age: usize = 0,
+    /// Position of `draft[0]` in its view, and the uncommitted query tokens the match already covers.
+    pos: usize = 0,
+    tail_len: u32 = 0,
+    /// Found in a shadow view (JSON-escaped or diff-prefixed prompt text).
+    shadow: bool = false,
+    /// The match sits inside the warm cursor's window: an edit's next hunk, not a stale duplicate copy.
+    locked_cursor: bool = false,
 };
+
+/// Whether a copy round may verify past the narrow pass: a warm cursor backs it, or the agreement is a quoted span.
+pub fn wideCopyOk(m: Match) bool {
+    return m.locked_cursor or m.suffix >= STRONG_SUFFIX;
+}
+
+/// Query tokens: the committed history plus a not yet committed tail.
+const Query = struct {
+    head: []const u32,
+    tail: []const u32,
+
+    fn len(self: Query) usize {
+        return self.head.len + self.tail.len;
+    }
+
+    fn at(self: Query, pos: usize) u32 {
+        return if (pos < self.head.len) self.head[pos] else self.tail[pos - self.head.len];
+    }
+};
+
+fn effective(m: Match) u32 {
+    return m.suffix + if (m.locked_cursor) CURSOR_BONUS else 0;
+}
 
 /// Flat open-addressed n-gram table: `keys` holds a mixed 64-bit hash of the four token ids
 /// (never 0, which marks an empty slot) and `vals` the position of the token after the n-gram.
@@ -148,6 +196,23 @@ pub const Index = struct {
     next: Table = .{},
     /// By the position of an n-gram's token after it: the same position for the n-gram's previous occurrence, or `none`.
     prev: std.ArrayList(u32) = .empty,
+    /// The prompt's tail re-rendered as the model emits it inside tool calls, `SENTINEL`-separated; itself an index.
+    shadow: ?*Index = null,
+    /// Set on a shadow index: the prompt token its text began at, the prompt's length, the pieces each view holds, the
+    /// position where each piece begins (view by view), and the prompt tokens that lie wholly after each piece.
+    shadow_origin: ?usize = null,
+    shadow_prompt_len: usize = 0,
+    shadow_pieces: usize = 0,
+    piece_starts: std.ArrayList(u32) = .empty,
+    piece_after: std.ArrayList(u32) = .empty,
+    shadow_view_ends: [3]usize = .{ 0, 0, 0 },
+    /// Warm cursor: where the last copy's source stands, aligned to the next committed token. It follows agreeing
+    /// committed tokens, waits at an edit, and goes after a copy that never landed or `CURSOR_WINDOW` idle tokens.
+    last_match_end: ?usize = null,
+    last_match_shadow: bool = false,
+    cursor_lead: u32 = 0,
+    cursor_proven: bool = false,
+    cursor_idle: u32 = 0,
 
     const none: u32 = std.math.maxInt(u32);
 
@@ -160,9 +225,16 @@ pub const Index = struct {
         self.breaks.deinit(self.allocator);
         self.next.deinit(self.allocator);
         self.prev.deinit(self.allocator);
+        self.piece_starts.deinit(self.allocator);
+        self.piece_after.deinit(self.allocator);
+        if (self.shadow) |s| {
+            s.deinit();
+            self.allocator.destroy(s);
+        }
     }
 
-    /// `lines.hasNewline(id)` says which tokens carry a line break.
+    /// `lines.hasNewline(id)` says which tokens carry a line break. A `SENTINEL` is stored but never keyed, and no
+    /// n-gram holding one is.
     pub fn extend(self: *Index, ids: []const u32, lines: anytype) !void {
         const new_total = std.math.add(usize, self.toks.items.len, ids.len) catch return error.OutOfMemory;
         const max_new_ngrams = std.math.cast(u32, new_total -| @max(self.toks.items.len, NGRAM)) orelse return error.OutOfMemory;
@@ -172,17 +244,20 @@ pub const Index = struct {
         if (max_new_ngrams > 0) try self.next.ensureUnusedCapacity(self.allocator, max_new_ngrams);
         for (ids) |id| {
             self.toks.appendAssumeCapacity(id);
-            self.breaks.appendAssumeCapacity(lines.hasNewline(id));
+            self.breaks.appendAssumeCapacity(id != SENTINEL and lines.hasNewline(id));
             const n = self.toks.items.len;
             self.prev.items.len = n;
             self.prev.items[n - 1] = none;
-            if (n <= NGRAM) continue;
+            self.followCursor(id);
+            if (n <= NGRAM or id == SENTINEL) continue;
             const toks = self.toks.items;
             // The n-gram is the NGRAM tokens before the newest one, whose position is the continuation.
-            const a = toks[n - 5];
-            const b = toks[n - 4];
-            const c = toks[n - 3];
-            const d = toks[n - 2];
+            const g = toks[n - 1 - NGRAM .. n - 1];
+            if (std.mem.findScalar(u32, g, SENTINEL) != null) continue;
+            const a = g[0];
+            const b = g[1];
+            const c = g[2];
+            const d = g[3];
             const h = Table.hash4(a, b, c, d);
             const pos = n - 1;
             var slot = self.next.probeStart(h);
@@ -206,6 +281,132 @@ pub const Index = struct {
         }
     }
 
+    /// Indexes the prompt's tail as the model re-emits it inside tool calls: JSON-escaped (a `write_file` string), then every
+    /// line `+`-prefixed and ` `-prefixed (a unified diff), as separate `SENTINEL`-bounded views. `codec` decodes ids to
+    /// bytes and encodes bytes to ids. The tail is up to `SHADOW_MAX_BYTES` of text from its first full line; each view
+    /// holds all of it, encoded in pieces that end at a line break near every `SHADOW_CHUNK` prompt tokens, so a shadow
+    /// position maps back to the prompt. A prompt with no text leaves no shadow. Call once per index.
+    pub fn buildShadow(self: *Index, codec: anytype, lines: anytype, prompt_ids: []const u32) !void {
+        if (self.shadow != null or prompt_ids.len <= NGRAM) return;
+        var chunks: std.ArrayList([]u8) = .empty;
+        defer {
+            for (chunks.items) |c| self.allocator.free(c);
+            chunks.deinit(self.allocator);
+        }
+        var bytes: usize = 0;
+        var begin = prompt_ids.len;
+        while (begin > 0 and chunks.items.len < SHADOW_MAX_TOKENS / SHADOW_CHUNK) {
+            const start = begin -| SHADOW_CHUNK;
+            const buf = try codec.decode(self.allocator, prompt_ids[start..begin]);
+            if (bytes + buf.len > SHADOW_MAX_BYTES and chunks.items.len > 0) {
+                self.allocator.free(buf);
+                break;
+            }
+            chunks.append(self.allocator, buf) catch |err| {
+                self.allocator.free(buf);
+                return err;
+            };
+            bytes += buf.len;
+            begin = start;
+        }
+        if (bytes == 0) return;
+
+        const joined = try self.allocator.alloc(u8, bytes);
+        defer self.allocator.free(joined);
+        const chunk_at = try self.allocator.alloc(usize, chunks.items.len);
+        defer self.allocator.free(chunk_at);
+        var at: usize = 0;
+        for (chunk_at, 0..) |*chunk_start, i| {
+            const c = chunks.items[chunks.items.len - 1 - i];
+            chunk_start.* = at;
+            @memcpy(joined[at..][0..c.len], c);
+            at += c.len;
+        }
+        // A tail that starts mid-prompt starts at its first full line, whichever chunk that falls in.
+        const lead = if (begin > 0) (std.mem.findScalar(u8, joined, '\n') orelse return) + 1 else 0;
+        const text = joined[lead..];
+        if (text.len == 0) return;
+        for (chunk_at) |*chunk_start| chunk_start.* -|= lead;
+        var ends: std.ArrayList(usize) = .empty;
+        defer ends.deinit(self.allocator);
+        for (chunk_at[1..]) |chunk_start| {
+            const last = if (ends.items.len > 0) ends.items[ends.items.len - 1] else 0;
+            if (chunk_start < last) continue;
+            const nl = std.mem.findScalar(u8, text[chunk_start..], '\n') orelse break;
+            if (chunk_start + nl + 1 < text.len) try ends.append(self.allocator, chunk_start + nl + 1);
+        }
+        try ends.append(self.allocator, text.len);
+
+        const view = try self.allocator.create(Index);
+        view.* = Index.init(self.allocator);
+        view.shadow_origin = begin;
+        view.shadow_prompt_len = prompt_ids.len;
+        view.shadow_pieces = ends.items.len;
+        errdefer {
+            view.deinit();
+            self.allocator.destroy(view);
+        }
+        for (ends.items) |end| {
+            var after: usize = 0;
+            for (chunk_at) |chunk_start| after += if (chunk_start >= end) SHADOW_CHUNK else 0;
+            try view.piece_after.append(self.allocator, @intCast(after));
+        }
+        for (0..3) |kind| {
+            var from: usize = 0;
+            for (ends.items) |end| {
+                defer from = end;
+                try view.piece_starts.append(self.allocator, @intCast(view.toks.items.len));
+                const rendered = switch (kind) {
+                    0 => try jsonEscape(self.allocator, text[from..end]),
+                    1 => try prefixLines(self.allocator, text[from..end], '+'),
+                    else => try prefixLines(self.allocator, text[from..end], ' '),
+                };
+                defer self.allocator.free(rendered);
+                const ids = try codec.encode(self.allocator, rendered);
+                defer self.allocator.free(ids);
+                try view.extend(ids, lines);
+            }
+            try view.extend(&.{SENTINEL}, lines);
+            view.shadow_view_ends[kind] = view.toks.items.len;
+        }
+        self.shadow = view;
+    }
+
+    /// Records that a round drafted from `m`, so the next matches prefer the same occurrence's forward neighbourhood.
+    pub fn lock(self: *Index, m: Match) void {
+        if (!m.locked_cursor and m.suffix < LOCK_SUFFIX) return;
+        const end = std.math.sub(usize, m.pos, m.tail_len) catch return;
+        self.cursor_proven = self.cursor_proven and m.locked_cursor and self.last_match_shadow == m.shadow;
+        self.last_match_end = end;
+        self.last_match_shadow = m.shadow;
+        self.cursor_lead = m.tail_len;
+        self.cursor_idle = 0;
+    }
+
+    fn clearCursor(self: *Index) void {
+        self.last_match_end = null;
+        self.last_match_shadow = false;
+        self.cursor_lead = 0;
+        self.cursor_proven = false;
+        self.cursor_idle = 0;
+    }
+
+    /// A committed token `id` was just appended: the cursor steps over it while the source agrees.
+    fn followCursor(self: *Index, id: u32) void {
+        const end = self.last_match_end orelse return;
+        if (self.cursor_idle == 0) {
+            const view: []const u32 = if (self.last_match_shadow) (if (self.shadow) |s| s.toks.items else &.{}) else self.toks.items[0 .. self.toks.items.len - 1];
+            if (end < view.len and view[end] == id) {
+                self.last_match_end = end + 1;
+                if (self.cursor_lead > 0) self.cursor_lead -= 1 else self.cursor_proven = true;
+                return;
+            }
+            if (!self.cursor_proven) return self.clearCursor();
+        }
+        self.cursor_idle += 1;
+        if (self.cursor_idle > CURSOR_WINDOW) self.clearCursor();
+    }
+
     /// Continuation after the latest earlier occurrence of the last NGRAM-1
     /// committed tokens plus `t1` (not yet committed).
     pub fn match(self: *const Index, t1: u32, max_draft: u32) ?Match {
@@ -213,7 +414,7 @@ pub const Index = struct {
         if (toks.len < NGRAM - 1 or max_draft == 0) return null;
         const t = toks[toks.len - (NGRAM - 1) ..];
         const p: usize = self.lookup(t[0], t[1], t[2], t1) orelse return null;
-        return self.matchAt(p, &.{t1}, max_draft);
+        return self.matchAt(.{ .head = toks, .tail = &.{t1} }, p, max_draft);
     }
 
     /// `match`, but of the last `CANDIDATES` occurrences the one that agrees furthest back (the latest among equals): an
@@ -222,72 +423,132 @@ pub const Index = struct {
         return self.matchTail(&.{t1}, max_draft);
     }
 
+    /// `matchBest` over a proposed block, across the raw history and the shadow views. A candidate inside the warm
+    /// cursor's window ranks `CURSOR_BONUS` tokens longer than it agrees.
     pub fn matchTail(self: *const Index, tail: []const u32, max_draft: u32) ?Match {
-        const total = self.toks.items.len + tail.len;
-        if (tail.len == 0 or total < NGRAM or max_draft == 0) return null;
+        const q = Query{ .head = self.toks.items, .tail = tail };
+        if (tail.len == 0 or q.len() < NGRAM or max_draft == 0) return null;
+        const found = self.search(q, if (self.last_match_shadow) null else self.last_match_end, max_draft);
+        const view = self.shadow orelse return found;
+        const alt = view.search(q, if (self.last_match_shadow) self.last_match_end else null, max_draft) orelse return found;
+        if (alt.suffix < SHADOW_MIN_SUFFIX) return found;
+        const main = found orelse return alt;
+        return if (effective(alt) > effective(main)) alt else main;
+    }
+
+    /// The best of the latest `CANDIDATES` occurrences of the query's last n-gram in this view, and the one inside the
+    /// cursor window after `cursor`, the source position aligned to the next committed token.
+    fn search(self: *const Index, q: Query, cursor: ?usize, max_draft: u32) ?Match {
         var gram: [NGRAM]u32 = undefined;
-        for (&gram, total - NGRAM..) |*v, i| v.* = self.at(tail, i);
-        var p: usize = self.lookup(gram[0], gram[1], gram[2], gram[3]) orelse return null;
-        var best = self.matchAt(p, tail, max_draft);
-        var seen: u32 = 1;
-        while (seen < CANDIDATES and best.suffix < SUFFIX_CAP and self.prev.items[p] != none) : (seen += 1) {
+        for (&gram, q.len() - NGRAM..) |*v, i| v.* = q.at(i);
+        var best: ?Match = null;
+        if (cursor) |end| if (self.cursorCandidate(gram, end, end + q.tail.len)) |p| {
+            var m = self.matchAt(q, p, max_draft);
+            m.locked_cursor = true;
+            best = m;
+        };
+        var p: usize = self.lookup(gram[0], gram[1], gram[2], gram[3]) orelse return best;
+        var seen: u32 = 0;
+        while (true) {
+            seen += 1;
+            const m = self.matchAt(q, p, max_draft);
+            if (best == null or effective(m) > effective(best.?)) best = m;
+            if (seen >= CANDIDATES or effective(best.?) >= SUFFIX_CAP or self.prev.items[p] == none) break;
             p = self.prev.items[p];
-            const m = self.matchAt(p, tail, max_draft);
-            if (m.suffix > best.suffix) best = m;
         }
         return best;
     }
 
-    fn at(self: *const Index, tail: []const u32, pos: usize) u32 {
+    /// The first position within `CURSOR_WINDOW` of `from` whose preceding n-gram is `gram`, without leaving the view
+    /// the cursor `end` is in.
+    fn cursorCandidate(self: *const Index, gram: [NGRAM]u32, end: usize, from: usize) ?usize {
         const toks = self.toks.items;
-        return if (pos < toks.len) toks[pos] else tail[pos - toks.len];
+        if (toks.len <= NGRAM) return null;
+        const window = @min(from + CURSOR_WINDOW + 1, toks.len);
+        const limit = std.mem.findScalarPos(u32, toks[0..window], @min(end, window), SENTINEL) orelse window;
+        var p = @max(from, NGRAM);
+        while (p < limit) : (p += 1) {
+            if (std.mem.eql(u32, toks[p - NGRAM .. p], &gram)) return p;
+        }
+        return null;
     }
 
     /// How far past `block` the history backs `best`: as far as a second occurrence agrees, and no further than any
-    /// equally long match agrees (one-backed short copies kept 6 of 24 tokens, two-backed 20 of 20). 0: no copy.
+    /// equally long match agrees (one-backed short copies kept 6 of 24 tokens, two-backed 20 of 20). 0: no copy. A match
+    /// on the warm cursor needs no second occurrence: the cursor is what picked it among the duplicates.
     pub fn copyAvailable(self: *const Index, t1: u32, best: Match, block: usize) usize {
         if (best.draft.len <= block) return 0;
-        const toks = self.toks.items;
-        if (toks.len < NGRAM - 1) return 0;
-        const t = toks[toks.len - (NGRAM - 1) ..];
-        var pos = self.lookup(t[0], t[1], t[2], t1) orelse return 0;
+        if (best.locked_cursor and best.suffix >= CURSOR_MIN_SUFFIX) return best.draft.len;
+        const q = Query{ .head = self.toks.items, .tail = &.{t1} };
+        if (q.len() < NGRAM) return 0;
+        const view = if (best.shadow) (self.shadow orelse return 0) else self;
+        var gram: [NGRAM]u32 = undefined;
+        for (&gram, q.len() - NGRAM..) |*v, i| v.* = q.at(i);
+        var pos = view.lookup(gram[0], gram[1], gram[2], gram[3]) orelse return 0;
         var supported = copyLen(best, best.draft.len, block, COPY_SUFFIX);
         var unanimous = best.draft.len;
+        const best_view = if (best.shadow) view.shadowViewOf(best.pos) else 0;
         for (0..CANDIDATES) |_| {
-            const other = self.matchAt(pos, &.{t1}, @intCast(best.draft.len));
-            if (other.draft.ptr != best.draft.ptr and other.suffix >= @min(best.suffix, 6)) {
-                const shared = std.mem.findDiff(u32, best.draft, other.draft) orelse best.draft.len;
-                supported = @max(supported, shared);
-                if (other.suffix == best.suffix) unanimous = @min(unanimous, shared);
-                if (unanimous <= block) return 0;
+            if (!best.shadow or view.shadowViewOf(pos) == best_view) {
+                const other = view.matchAt(q, pos, @intCast(best.draft.len));
+                if (other.draft.ptr != best.draft.ptr and other.suffix >= @min(best.suffix, 6)) {
+                    const shared = std.mem.findDiff(u32, best.draft, other.draft) orelse best.draft.len;
+                    supported = @max(supported, shared);
+                    if (other.suffix == best.suffix) unanimous = @min(unanimous, shared);
+                    if (unanimous <= block) return 0;
+                }
             }
-            pos = self.prev.items[pos];
+            pos = view.prev.items[pos];
             if (pos == none) break;
         }
         const n = @min(supported, unanimous);
         return if (n > block) n else 0;
     }
 
-    fn matchAt(self: *const Index, p: usize, tail: []const u32, max_draft: u32) Match {
+    fn matchAt(self: *const Index, q: Query, p: usize, max_draft: u32) Match {
         const toks = self.toks.items;
         var suffix: u32 = 0;
         var crosses = false;
         var a: usize = p;
-        var b: usize = toks.len + tail.len;
-        while (suffix < SUFFIX_CAP and a > 0) : (suffix += 1) {
+        var b: usize = q.len();
+        while (suffix < SUFFIX_CAP and a > 0 and b > 0) : (suffix += 1) {
             a -= 1;
             b -= 1;
-            if (toks[a] != self.at(tail, b)) break;
+            if (toks[a] == SENTINEL or toks[a] != q.at(b)) break;
             // A break counts only with agreement after it: a line's last token (a code line
             // ends in e.g. `):\n`) agrees whatever the next line starts with.
             crosses = crosses or (suffix > 0 and self.breaks.items[a]);
         }
+        var end = @min(p + max_draft, toks.len);
+        if (std.mem.findScalar(u32, toks[p..end], SENTINEL)) |i| end = p + i;
         return .{
-            .draft = toks[p..@min(p + max_draft, toks.len)],
+            .draft = toks[p..end],
             .suffix = suffix,
             .crosses_line = crosses,
-            .age = toks.len - p,
+            .age = if (self.shadow_origin != null) self.shadowAge(q.head.len, p) else toks.len - p,
+            .pos = p,
+            .tail_len = @intCast(q.tail.len),
+            .shadow = self.shadow_origin != null,
         };
+    }
+
+    /// A shadow match's age: the tokens committed since the prompt plus the prompt tokens wholly after its piece, a
+    /// lower bound whatever the view's expansion.
+    fn shadowAge(self: *const Index, committed: usize, p: usize) usize {
+        const starts = self.piece_starts.items;
+        var lo: usize = 0;
+        var hi: usize = starts.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (starts[mid] <= p) lo = mid + 1 else hi = mid;
+        }
+        return committed -| self.shadow_prompt_len + self.piece_after.items[(lo -| 1) % self.shadow_pieces];
+    }
+
+    fn shadowViewOf(self: *const Index, pos: usize) usize {
+        if (pos < self.shadow_view_ends[0]) return 0;
+        if (pos < self.shadow_view_ends[1]) return 1;
+        return 2;
     }
 
     /// Position of the token after the n-gram `a, b, c, d`, or null. A probe hit is only
@@ -306,7 +567,6 @@ pub const Index = struct {
             if (sameGram(toks, p, a, b, c, d)) return p;
         }
     }
-
 };
 
 /// True when the n-gram whose continuation sits at `p` in `toks` is `a, b, c, d`.
@@ -314,6 +574,35 @@ inline fn sameGram(toks: []const u32, p: usize, a: u32, b: u32, c: u32, d: u32) 
     return p >= NGRAM and p <= toks.len and
         toks[p - NGRAM] == a and toks[p - NGRAM + 1] == b and
         toks[p - NGRAM + 2] == c and toks[p - NGRAM + 3] == d;
+}
+
+/// `text` as the inside of a JSON string.
+pub fn jsonEscape(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out = try std.ArrayList(u8).initCapacity(allocator, text.len + text.len / 8);
+    errdefer out.deinit(allocator);
+    for (text) |c| switch (c) {
+        '\n' => try out.appendSlice(allocator, "\\n"),
+        '\r' => try out.appendSlice(allocator, "\\r"),
+        '\t' => try out.appendSlice(allocator, "\\t"),
+        '"' => try out.appendSlice(allocator, "\\\""),
+        '\\' => try out.appendSlice(allocator, "\\\\"),
+        0...8, 11, 12, 14...31 => try out.appendSlice(allocator, &.{ '\\', 'u', '0', '0', "0123456789abcdef"[c >> 4], "0123456789abcdef"[c & 15] }),
+        else => try out.append(allocator, c),
+    };
+    return out.toOwnedSlice(allocator);
+}
+
+/// `text` with `prefix` at the start of every line, as a unified diff's added (`+`) and context (` `) lines.
+pub fn prefixLines(allocator: std.mem.Allocator, text: []const u8, prefix: u8) ![]u8 {
+    var out = try std.ArrayList(u8).initCapacity(allocator, text.len + text.len / 16 + 1);
+    errdefer out.deinit(allocator);
+    var line_start = true;
+    for (text) |c| {
+        if (line_start) try out.append(allocator, prefix);
+        try out.append(allocator, c);
+        line_start = c == '\n';
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 /// DSpark copy rounds: agreement that marks a quoted span; a shorter one lands too few drafts to pay for the wider verify.
@@ -757,6 +1046,450 @@ test "table: capacity requests that overflow usize report OutOfMemory" {
     defer t.deinit(testing.allocator);
     try testing.expectError(error.OutOfMemory, t.ensureTotalCapacity(testing.allocator, std.math.maxInt(usize)));
     try testing.expectError(error.OutOfMemory, t.ensureUnusedCapacity(testing.allocator, std.math.maxInt(usize)));
+}
+
+/// One token per byte: shadow views read as the text they render.
+const ByteCodec = struct {
+    pub fn decode(_: ByteCodec, allocator: std.mem.Allocator, ids: []const u32) ![]u8 {
+        const out = try allocator.alloc(u8, ids.len);
+        for (out, ids) |*o, id| o.* = @intCast(id);
+        return out;
+    }
+
+    pub fn encode(_: ByteCodec, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
+        const out = try allocator.alloc(u32, text.len);
+        for (out, text) |*o, c| o.* = c;
+        return out;
+    }
+
+    pub fn hasNewline(_: ByteCodec, id: u32) bool {
+        return id == '\n';
+    }
+};
+
+const EmptyCodec = struct {
+    pub fn decode(_: EmptyCodec, allocator: std.mem.Allocator, _: []const u32) ![]u8 {
+        return allocator.alloc(u8, 0);
+    }
+
+    pub fn encode(_: EmptyCodec, _: std.mem.Allocator, _: []const u8) ![]u32 {
+        return error.Unreachable;
+    }
+};
+
+fn byteIds(comptime text: []const u8) [text.len]u32 {
+    var out: [text.len]u32 = undefined;
+    for (&out, text) |*o, c| o.* = c;
+    return out;
+}
+
+fn draftText(allocator: std.mem.Allocator, m: Match) ![]u8 {
+    return ByteCodec.decode(.{}, allocator, m.draft);
+}
+
+/// A file read into the prompt twice: `1 2 3 4` is followed by `50 51 52 ...` in the earlier copy, the latest one is
+/// deeper in context. Queries after `90 91 92 105` agree 10 tokens with the first, after `100 .. 105` 10 with the second.
+fn duplicateCopies(idx: *Index, lead_filler: usize) !void {
+    var filler: [600]u32 = undefined;
+    for (&filler, 0..) |*t, i| t.* = @intCast(1000 + i);
+    try idx.extend(filler[0..lead_filler], ByteCodec{});
+    try idx.extend(&.{ 70, 71, 90, 91, 92, 105, 1, 2, 3, 4, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59 }, ByteCodec{});
+    try idx.extend(filler[0..20], ByteCodec{});
+    try idx.extend(&.{ 100, 101, 102, 103, 104, 105, 1, 2, 3, 4, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59 }, ByteCodec{});
+}
+
+test "lookup cursor: a candidate inside the window after the last copy beats a longer one on another duplicate" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    try duplicateCopies(&idx, 0);
+    try idx.extend(&.{ 100, 101, 102, 103, 104, 105, 1, 2, 3 }, ByteCodec{});
+    const stale = idx.matchBest(4, 3) orelse return error.NoMatch;
+    try testing.expect(!stale.locked_cursor);
+    try testing.expectEqual(@as(u32, 10), stale.suffix);
+    try testing.expectEqualSlices(u32, &.{ 50, 51, 52 }, stale.draft);
+    try testing.expect(stale.pos > 20);
+
+    // The cursor stands on the first copy's `4` (index 9): its continuation is the next candidate.
+    idx.last_match_end = 9;
+    const warm = idx.matchBest(4, 3) orelse return error.NoMatch;
+    try testing.expect(warm.locked_cursor);
+    try testing.expectEqual(@as(u32, 5), warm.suffix);
+    try testing.expectEqual(@as(usize, 10), warm.pos);
+    try testing.expectEqualSlices(u32, &.{ 50, 51, 52 }, warm.draft);
+
+    // The window ends `CURSOR_WINDOW` past the cursor: a cursor that far behind the copy does not lock it.
+    var far = Index.init(testing.allocator);
+    defer far.deinit();
+    try duplicateCopies(&far, CURSOR_WINDOW + 40);
+    try far.extend(&.{ 100, 101, 102, 103, 104, 105, 1, 2, 3 }, ByteCodec{});
+    far.last_match_end = 9;
+    const cold = far.matchBest(4, 3) orelse return error.NoMatch;
+    try testing.expect(!cold.locked_cursor);
+    try testing.expectEqual(@as(u32, 10), cold.suffix);
+    far.last_match_end = CURSOR_WINDOW + 40 + 9 - CURSOR_WINDOW;
+    try testing.expect((far.matchBest(4, 3) orelse return error.NoMatch).locked_cursor);
+}
+
+test "lookup cursor: locks the active file occurrence across edit hunks, waits at the edit, and clears on a miss" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    try duplicateCopies(&idx, 0);
+    try idx.extend(&.{ 70, 71, 90, 91, 92, 105, 1, 2, 3 }, ByteCodec{});
+    const first = idx.matchBest(4, 4) orelse return error.NoMatch;
+    try testing.expectEqual(@as(usize, 10), first.pos);
+    idx.lock(first);
+    try testing.expectEqual(@as(?usize, 9), idx.last_match_end);
+
+    // The model copies `4 50 51`, rewrites the next line (77 for 52) and carries on with `53 54 55`.
+    try idx.extend(&.{ 4, 50, 51 }, ByteCodec{});
+    try testing.expectEqual(@as(?usize, 12), idx.last_match_end);
+    try idx.extend(&.{ 77, 53, 54, 55 }, ByteCodec{});
+    try testing.expectEqual(@as(?usize, 12), idx.last_match_end);
+
+    // The later copy ties the first on agreement; the cursor keeps the first.
+    const hunk = idx.matchBest(56, 3) orelse return error.NoMatch;
+    try testing.expect(hunk.locked_cursor);
+    try testing.expectEqual(@as(usize, 17), hunk.pos);
+    try testing.expectEqualSlices(u32, &.{ 57, 58, 59 }, hunk.draft);
+    idx.clearCursor();
+    const tie = idx.matchBest(56, 3) orelse return error.NoMatch;
+    try testing.expect(!tie.locked_cursor);
+    try testing.expect(tie.pos > hunk.pos);
+
+    // A cursor with no hit for the whole window goes.
+    idx.lock(hunk);
+    try idx.extend(&.{ 56, 57 }, ByteCodec{});
+    try testing.expectEqual(@as(?usize, 18), idx.last_match_end);
+    try idx.extend(&.{800}, ByteCodec{});
+    var noise: [CURSOR_WINDOW - 1]u32 = undefined;
+    for (&noise, 0..) |*t, i| t.* = @intCast(2000 + i);
+    try idx.extend(&noise, ByteCodec{});
+    try testing.expectEqual(@as(?usize, 18), idx.last_match_end);
+    try idx.extend(&.{900}, ByteCodec{});
+    try testing.expectEqual(@as(?usize, null), idx.last_match_end);
+}
+
+test "lookup cursor: a copy that never lands past the matched tokens clears the cursor it set" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    try duplicateCopies(&idx, 0);
+    try idx.extend(&.{ 70, 71, 90, 91, 92, 105, 1, 2, 3 }, ByteCodec{});
+    idx.lock(idx.matchBest(4, 4) orelse return error.NoMatch);
+    try idx.extend(&.{ 4, 99 }, ByteCodec{});
+    try testing.expectEqual(@as(?usize, null), idx.last_match_end);
+    try testing.expect(!idx.last_match_shadow);
+}
+
+test "lookup sentinel: no n-gram holding it is keyed, and no draft or agreement runs across it" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    try idx.extend(&.{ 1, 2, 3, 4, 5, SENTINEL, 6, 7, 8, 9, SENTINEL, 1, 2, 3, 4, 11 }, ByteCodec{});
+    // Only `1 2 3 4` is a key, at both of its sites.
+    try testing.expectEqual(@as(usize, 1), idx.next.count());
+    try testing.expect(idx.lookup(4, 5, SENTINEL, 6) == null);
+    try testing.expect(idx.lookup(7, 8, 9, SENTINEL) == null);
+    try testing.expect(idx.lookup(SENTINEL, 1, 2, 3) == null);
+
+    var cut = Index.init(testing.allocator);
+    defer cut.deinit();
+    try cut.extend(&.{ 1, 2, 3, 4, 5, SENTINEL, 6, 7 }, ByteCodec{});
+    const m = cut.matchTail(&.{ 1, 2, 3, 4 }, 6) orelse return error.NoMatch;
+    try testing.expectEqualSlices(u32, &.{5}, m.draft);
+
+    // The query's own history holds a sentinel too: agreement stops there instead of running through it.
+    var both = Index.init(testing.allocator);
+    defer both.deinit();
+    try both.extend(&.{ 9, 9, SENTINEL, 1, 2, 3, 4, 5, 20, 21, 9, 9, SENTINEL, 1, 2, 3 }, ByteCodec{});
+    const edge = both.matchBest(4, 6) orelse return error.NoMatch;
+    try testing.expectEqual(@as(u32, 4), edge.suffix);
+    try testing.expectEqualSlices(u32, &.{ 5, 20, 21, 9, 9 }, edge.draft);
+}
+
+test "lookup shadow: JSON escaping and diff line prefixes" {
+    const json = try jsonEscape(testing.allocator, "a\n\"b\\\t\r\x01");
+    defer testing.allocator.free(json);
+    try testing.expectEqualStrings("a\\n\\\"b\\\\\\t\\r\\u0001", json);
+    const plus = try prefixLines(testing.allocator, "ab\ncd\n", '+');
+    defer testing.allocator.free(plus);
+    try testing.expectEqualStrings("+ab\n+cd\n", plus);
+    const space = try prefixLines(testing.allocator, "ab\n\ncd", ' ');
+    defer testing.allocator.free(space);
+    try testing.expectEqualStrings(" ab\n \n cd", space);
+    const none_left = try prefixLines(testing.allocator, "", '+');
+    defer testing.allocator.free(none_left);
+    try testing.expectEqual(@as(usize, 0), none_left.len);
+}
+
+const shadow_prompt = "fn main() {\n    let x = \"hi\";\n    println!(\"{}\", x);\n}\n";
+
+const Found = struct {
+    draft: []u8,
+    shadow: bool,
+    suffix: u32,
+    age: usize,
+    committed_len: usize,
+    available: usize,
+
+    fn deinit(self: Found) void {
+        testing.allocator.free(self.draft);
+    }
+};
+
+/// The prompt is indexed (with its shadow views when `shadow`), the model has written `committed` and is about to write `t1`.
+fn continuation(shadow: bool, prompt: []const u8, committed: []const u8, t1: u8) !?Found {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    const prompt_ids = try ByteCodec.encode(.{}, testing.allocator, prompt);
+    defer testing.allocator.free(prompt_ids);
+    const committed_ids = try ByteCodec.encode(.{}, testing.allocator, committed);
+    defer testing.allocator.free(committed_ids);
+    try idx.extend(prompt_ids, ByteCodec{});
+    if (shadow) try idx.buildShadow(ByteCodec{}, ByteCodec{}, prompt_ids);
+    try idx.extend(committed_ids, ByteCodec{});
+    const m = idx.matchBest(t1, 40) orelse return null;
+    return .{
+        .draft = try draftText(testing.allocator, m),
+        .shadow = m.shadow,
+        .suffix = m.suffix,
+        .age = m.age,
+        .committed_len = idx.toks.items.len,
+        .available = idx.copyAvailable(t1, m, 4),
+    };
+}
+
+test "lookup shadow: a JSON-escaped continuation of the prompt's file is found in the escaped view" {
+    const escaped_so_far = "fn main() {\\n    let x = \\\"hi\\\";\\n    pri";
+    const expected = "tln!(\\\"{}\\\", x);\\n}\\n";
+    const found = (try continuation(true, shadow_prompt, escaped_so_far, 'n')) orelse return error.NoMatch;
+    defer found.deinit();
+    try testing.expectEqualStrings(expected, found.draft);
+    try testing.expect(found.shadow);
+    try testing.expect(found.suffix >= SHADOW_MIN_SUFFIX);
+    try testing.expect(found.age >= escaped_so_far.len and found.age < found.committed_len);
+    try testing.expectEqual(expected.len, found.available);
+
+    // The raw index alone copies `"` where the JSON string needs `\"`.
+    const raw = (try continuation(false, shadow_prompt, escaped_so_far, 'n')) orelse return error.NoMatch;
+    defer raw.deinit();
+    try testing.expect(!raw.shadow);
+    try testing.expectEqual(@as(u8, '"'), raw.draft[5]);
+}
+
+test "lookup shadow: unified-diff added and context lines are found behind their prefixes" {
+    const added = (try continuation(true, shadow_prompt, "+fn main() {\n+    let x = \"hi\";\n+    pri", 'n')) orelse return error.NoMatch;
+    defer added.deinit();
+    try testing.expectEqualStrings("tln!(\"{}\", x);\n+}\n", added.draft);
+    try testing.expect(added.shadow);
+
+    const context = (try continuation(true, shadow_prompt, " fn main() {\n     let x = \"hi\";\n     pri", 'n')) orelse return error.NoMatch;
+    defer context.deinit();
+    try testing.expectEqualStrings("tln!(\"{}\", x);\n }\n", context.draft);
+    try testing.expect(context.shadow);
+}
+
+test "lookup shadow: a short coincidence with the escaped view loses to the raw history, and no shadow means no shadow matches" {
+    // A 4-token coincidence matches in every view; a shadow match needs `SHADOW_MIN_SUFFIX` to take over.
+    const found = (try continuation(true, shadow_prompt, "zz x)", ';')) orelse return error.NoMatch;
+    defer found.deinit();
+    try testing.expect(!found.shadow);
+    var bare = Index.init(testing.allocator);
+    defer bare.deinit();
+    try bare.extend(&byteIds("abcdefgh"), ByteCodec{});
+    try bare.buildShadow(EmptyCodec{}, ByteCodec{}, &byteIds("abcdefgh"));
+    try testing.expect(bare.shadow == null);
+}
+
+test "lookup shadow: only the prompt's tail is rendered" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    var prompt: std.ArrayList(u32) = .empty;
+    defer prompt.deinit(testing.allocator);
+    for ("head-marker line\n") |c| try prompt.append(testing.allocator, c);
+    while (prompt.items.len < 3 * SHADOW_MAX_BYTES) {
+        for ("let value_0000 = compute(a, b);\n") |c| try prompt.append(testing.allocator, c);
+    }
+    try idx.extend(prompt.items, ByteCodec{});
+    try idx.buildShadow(ByteCodec{}, ByteCodec{}, prompt.items);
+    const view = idx.shadow orelse return error.NoShadow;
+    try testing.expect(view.toks.items.len <= 3 * (2 * SHADOW_MAX_TOKENS + 4));
+    try testing.expectEqual(prompt.items.len - SHADOW_MAX_TOKENS, view.shadow_origin.?);
+    try testing.expect(std.mem.find(u32, view.toks.items, &byteIds("head-marker")) == null);
+    try testing.expect(std.mem.find(u32, view.toks.items, &byteIds("+let value_0000")) != null);
+}
+
+/// A prompt of numbered lines, `lines` of them.
+fn numberedPrompt(lines: usize) !std.ArrayList(u8) {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(testing.allocator);
+    var buf: [48]u8 = undefined;
+    for (0..lines) |i| try out.appendSlice(testing.allocator, try std.fmt.bufPrint(&buf, "line {d:0>4}: value computed here\n", .{i}));
+    return out;
+}
+
+/// The JSON-escaped continuation of numbered line `line` (nine bytes in, so its last n-gram is its own), after the two lines before it.
+fn escapedAfterLines(prompt: []const u8, line: usize, t1: *u8) ![]u8 {
+    const line_len = "line 0000: value computed here\n".len;
+    const start = (line - 2) * line_len;
+    const raw = prompt[start .. line * line_len + 9];
+    t1.* = prompt[line * line_len + 9];
+    return jsonEscape(testing.allocator, raw);
+}
+
+test "lookup shadow: a match in the prompt's last tokens stays inside the drafter window, one from its head does not" {
+    var prompt = try numberedPrompt(1000);
+    defer prompt.deinit(testing.allocator);
+    try testing.expect(prompt.items.len > 5000);
+    for ([_]struct { line: usize, blind: bool }{ .{ .line = 990, .blind = false }, .{ .line = 5, .blind = true } }) |c| {
+        var t1: u8 = undefined;
+        const committed = try escapedAfterLines(prompt.items, c.line, &t1);
+        defer testing.allocator.free(committed);
+        const found = (try continuation(true, prompt.items, committed, t1)) orelse return error.NoMatch;
+        defer found.deinit();
+        try testing.expect(found.shadow);
+        try testing.expectEqual(c.blind, found.age > 4096);
+    }
+}
+
+test "lookup cursor: only a long agreement arms the cursor, and wide copies need the cursor or a quoted span" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    try idx.extend(&.{ 803, 1, 2, 3, 4, 50, 51, 52, 53, 54, 55, 56, 57, 58 }, ByteCodec{});
+    try idx.extend(&.{ 900, 1, 2, 3 }, ByteCodec{});
+    var m = idx.matchBest(4, 8) orelse return error.NoMatch;
+    try testing.expectEqual(@as(u32, NGRAM), m.suffix);
+
+    idx.lock(m);
+    try testing.expectEqual(@as(?usize, null), idx.last_match_end);
+    try testing.expect(!wideCopyOk(m));
+    try testing.expectEqual(@as(usize, 0), idx.copyAvailable(4, m, 2));
+
+    // A locked match skips the second-occurrence check only from `CURSOR_MIN_SUFFIX` of agreement.
+    m.locked_cursor = true;
+    try testing.expect(wideCopyOk(m));
+    try testing.expectEqual(@as(usize, 0), idx.copyAvailable(4, m, 2));
+    m.suffix = CURSOR_MIN_SUFFIX;
+    try testing.expectEqual(m.draft.len, idx.copyAvailable(4, m, 2));
+
+    m.locked_cursor = false;
+    m.suffix = LOCK_SUFFIX;
+    idx.lock(m);
+    try testing.expectEqual(@as(?usize, m.pos - 1), idx.last_match_end);
+    try testing.expect(!wideCopyOk(m));
+    m.suffix = STRONG_SUFFIX;
+    try testing.expect(wideCopyOk(m));
+}
+
+test "lookup shadow: a match that agrees with the whole query stops at its start, in a view longer than the query" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    try idx.extend(&byteIds("\\\\\\\\"), ByteCodec{});
+    try idx.buildShadow(ByteCodec{}, ByteCodec{}, &byteIds("\\\\\\\\\\\\\\\\"));
+    const found = idx.matchBest('\\', 4) orelse return error.NoMatch;
+    try testing.expect(found.shadow);
+    try testing.expectEqual(@as(u32, 5), found.suffix);
+}
+
+test "lookup cursor: a cursor stays inside its shadow view" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    const prompt = byteIds(shadow_prompt);
+    try idx.extend(&prompt, ByteCodec{});
+    try idx.buildShadow(ByteCodec{}, ByteCodec{}, &prompt);
+    const view = idx.shadow orelse return error.NoShadow;
+    const plus_end = std.mem.findScalarPos(u32, view.toks.items, std.mem.findScalar(u32, view.toks.items, SENTINEL).? + 1, SENTINEL).?;
+    try idx.extend(&byteIds(" fn ma"[0..5]), ByteCodec{});
+    idx.last_match_end = plus_end - 2;
+    idx.last_match_shadow = true;
+    const found = idx.matchBest('a', 4) orelse return error.NoMatch;
+    try testing.expect(!found.locked_cursor);
+}
+
+test "lookup shadow: a source far back in a view that expands each prompt token is not aged past the drafter window" {
+    // Each NUL is a six-token escape in the JSON view, so the view runs far longer than the prompt.
+    const prompt = "A\"BCDEFGHIJK" ++ @as([1400]u8, @splat(0));
+    const found = (try continuation(true, prompt, "A\\\"BCDEFGHI", 'J')) orelse return error.NoMatch;
+    defer found.deinit();
+    try testing.expect(found.shadow);
+    try testing.expect(found.age <= 4096);
+}
+
+test "lookup shadow: a single line longer than a chunk keeps its second half in the views" {
+    var prompt: std.ArrayList(u8) = .empty;
+    defer prompt.deinit(testing.allocator);
+    var buf: [8]u8 = undefined;
+    for (0..250) |i| try prompt.appendSlice(testing.allocator, try std.fmt.bufPrint(&buf, "w{d:0>4}\"", .{i}));
+    const word = 6;
+    const cut = word * 203 + 5;
+    const committed = try jsonEscape(testing.allocator, prompt.items[0..cut]);
+    defer testing.allocator.free(committed);
+    const rest = try jsonEscape(testing.allocator, prompt.items[cut..]);
+    defer testing.allocator.free(rest);
+    const found = (try continuation(true, prompt.items, committed, rest[0])) orelse return error.NoMatch;
+    defer found.deinit();
+    try testing.expect(found.shadow);
+    try testing.expect(found.draft.len >= 20);
+    try testing.expectEqualStrings(rest[1..][0..found.draft.len], found.draft);
+}
+
+test "lookup shadow: each view holds the prompt tail whole, with no text dropped at chunk joins" {
+    var prompt: std.ArrayList(u8) = .empty;
+    defer prompt.deinit(testing.allocator);
+    var buf: [48]u8 = undefined;
+    for (0..60) |i| try prompt.appendSlice(testing.allocator, try std.fmt.bufPrint(&buf, "let s{d:0>3} = \"quoted\\text\";\n", .{i}));
+    try testing.expect(prompt.items.len > 3 * SHADOW_CHUNK);
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    const prompt_ids = try ByteCodec.encode(.{}, testing.allocator, prompt.items);
+    defer testing.allocator.free(prompt_ids);
+    try idx.buildShadow(ByteCodec{}, ByteCodec{}, prompt_ids);
+    const view = idx.shadow orelse return error.NoShadow;
+    const renders = [_][]u8{
+        try jsonEscape(testing.allocator, prompt.items),
+        try prefixLines(testing.allocator, prompt.items, '+'),
+        try prefixLines(testing.allocator, prompt.items, ' '),
+    };
+    defer for (renders) |r| testing.allocator.free(r);
+    var from: usize = 0;
+    for (renders) |rendered| {
+        const end = from + (std.mem.findScalarPos(u32, view.toks.items, from, SENTINEL) orelse return error.NoSentinel) - from;
+        const got = try ByteCodec.decode(.{}, testing.allocator, view.toks.items[from..end]);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(rendered, got);
+        from = end + 1;
+    }
+}
+
+test "lookup shadow: a tail clipped mid-line starts at its first full line, even when that is past the first chunk" {
+    var prompt: std.ArrayList(u8) = .empty;
+    defer prompt.deinit(testing.allocator);
+    try prompt.appendNTimes(testing.allocator, 'z', SHADOW_CHUNK + 1);
+    try prompt.appendSlice(testing.allocator, "0123456789partial\n");
+    while (prompt.items.len < SHADOW_MAX_TOKENS + 1) try prompt.appendSlice(testing.allocator, "line\n");
+    prompt.shrinkRetainingCapacity(SHADOW_MAX_TOKENS + 1);
+    // `+0123456789` would agree with a view that put its diff prefix on the clipped half line.
+    if (try continuation(true, prompt.items, "+012345678", '9')) |found| {
+        defer found.deinit();
+        try testing.expect(!found.shadow);
+    }
+}
+
+test "lookup shadow: a single-occurrence prompt phrase does not self-corroborate across shadow views" {
+    const prompt = "alpha beta gamma delta epsilon zeta eta theta iota kappa\n";
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    const prompt_ids = try ByteCodec.encode(.{}, testing.allocator, prompt);
+    defer testing.allocator.free(prompt_ids);
+    try idx.extend(prompt_ids, ByteCodec{});
+    try idx.buildShadow(ByteCodec{}, ByteCodec{}, prompt_ids);
+    // Append a short prefix matching a single-occurrence line inside the `' '`-prefixed view.
+    const committed = try ByteCodec.encode(.{}, testing.allocator, " alpha b");
+    defer testing.allocator.free(committed);
+    try idx.extend(committed, ByteCodec{});
+    const m = idx.matchBest('e', 16) orelse return error.NoMatch;
+    try testing.expect(m.shadow);
+    try testing.expect(m.suffix < COPY_SUFFIX);
+    // Only one occurrence exists in each shadow view: must not self-corroborate across the 3 views.
+    try testing.expectEqual(@as(usize, 0), idx.copyAvailable('e', m, 4));
 }
 
 test "lookup: a 4-gram repeated at many sites keeps the latest continuation and links prev" {
