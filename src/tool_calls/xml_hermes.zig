@@ -412,9 +412,16 @@ fn isBareToolName(body: []const u8) bool {
 }
 
 fn earliestIndexOfAny(text: []const u8, from: usize, needles: []const []const u8) ?usize {
+    if (from > text.len) return null;
     var best: ?usize = null;
     for (needles) |n| {
-        if (std.mem.indexOfPos(u8, text, from, n)) |q| {
+        if (n.len == 0) return from;
+        const limit = if (best) |b| blk: {
+            if (b == from) return from;
+            break :blk @min(text.len, b +| (n.len - 1));
+        } else text.len;
+        if (from >= limit) continue;
+        if (std.mem.indexOfPos(u8, text[0..limit], from, n)) |q| {
             if (best == null or q < best.?) best = q;
         }
     }
@@ -436,6 +443,25 @@ fn trailingNameRun(text: []const u8, end: usize) []const u8 {
     return text[start..end];
 }
 
+/// Monotonic forward-cached cursor for `dsmlFind` so repeated probes across parameters and calls stay O(N).
+const DsmlCursor = struct {
+    hit: ?tool_syntax.DsmlHit = null,
+    known: bool = false,
+
+    inline fn find(self: *DsmlCursor, text: []const u8, from: usize, comptime tag: tool_syntax.DsmlTag) ?tool_syntax.DsmlHit {
+        if (self.known) {
+            if (self.hit) |h| {
+                if (h.at >= from) return h;
+            } else {
+                return null;
+            }
+        }
+        self.hit = dsmlFind(text, from, tag);
+        self.known = true;
+        return self.hit;
+    }
+};
+
 /// DeepSeek-V4 DSML tool calls:
 ///   `<｜DSML｜tool_calls>` wrapping
 ///   `<｜DSML｜invoke name="X">` +
@@ -448,9 +474,12 @@ fn trailingNameRun(text: []const u8, end: usize) []const u8 {
 /// truncation salvages NAME + completed pairs (fragments dropped), keys are
 /// escaped + deduped (last wins) so emitted arguments are ALWAYS valid JSON.
 pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall)) !void {
-    const Param = struct { key: []const u8, value: []const u8, is_string: bool };
+    const ParamVal = struct { value: []const u8, is_string: bool };
+    var invoke_cur: DsmlCursor = .{};
+    var param_cur: DsmlCursor = .{};
+    var close_cur: DsmlCursor = .{};
     var pos: usize = 0;
-    while (dsmlFind(text, pos, DSML_INVOKE_TAG)) |inv| {
+    while (invoke_cur.find(text, pos, DSML_INVOKE_TAG)) |inv| {
         var p = inv.end;
         const tag_end = std.mem.indexOfScalarPos(u8, text, p, '>') orelse break;
         const name = dsmlAttr(text[p..tag_end], "name") orelse {
@@ -459,12 +488,12 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
         };
         p = tag_end + 1;
 
-        var params = std.ArrayList(Param).empty;
+        var params: std.StringArrayHashMapUnmanaged(ParamVal) = .empty;
         defer params.deinit(allocator);
         while (true) {
-            const next_param = dsmlFind(text, p, DSML_PARAM_TAG);
-            const next_close = dsmlFind(text, p, DSML_INVOKE_CLOSE);
-            const next_invoke = dsmlFind(text, p, DSML_INVOKE_TAG);
+            const next_param = param_cur.find(text, p, DSML_PARAM_TAG);
+            const next_close = close_cur.find(text, p, DSML_INVOKE_CLOSE);
+            const next_invoke = invoke_cur.find(text, p, DSML_INVOKE_TAG);
             const np = if (next_param) |h| h.at else std.math.maxInt(usize);
             const nc = if (next_close) |h| h.at else std.math.maxInt(usize);
             const ni = if (next_invoke) |h| h.at else std.math.maxInt(usize);
@@ -503,17 +532,8 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
                 const value = text[vstart..vclose.at];
                 // Only the template's own `string="false"` marks a JSON value; an absent attr is a string.
                 const is_string = if (pstring) |sf| !std.mem.eql(u8, sf, "false") else true;
-                // dedup: last wins
-                var replaced = false;
-                for (params.items) |*prm| {
-                    if (std.mem.eql(u8, prm.key, k)) {
-                        prm.value = value;
-                        prm.is_string = is_string;
-                        replaced = true;
-                        break;
-                    }
-                }
-                if (!replaced) try params.append(allocator, .{ .key = k, .value = value, .is_string = is_string });
+                // dedup: last wins while preserving first-seen key order
+                try params.put(allocator, k, .{ .value = value, .is_string = is_string });
             }
             p = q;
         }
@@ -523,9 +543,11 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
         var out = std.ArrayList(u8).empty;
         errdefer out.deinit(allocator);
         try out.append(allocator, '{');
-        for (params.items, 0..) |prm, i| {
+        const keys = params.keys();
+        const vals = params.values();
+        for (keys, vals, 0..) |k, prm, i| {
             if (i > 0) try out.append(allocator, ',');
-            try appendJsonString(allocator, &out, prm.key);
+            try appendJsonString(allocator, &out, k);
             try out.append(allocator, ':');
             if (!prm.is_string) {
                 if (try dsmlJsonValue(allocator, prm.value)) |json_val| {
@@ -683,7 +705,8 @@ pub fn parseArgKeyToolCalls(allocator: std.mem.Allocator, text: []const u8, call
         //     untouched.
         const body = after_base + 1;
         const this_close = std.mem.indexOfPos(u8, text, body, "</tool_call") orelse text.len;
-        const ak_probe = std.mem.indexOfPos(u8, text, body, "<arg_key") orelse text.len;
+        const ak_probe_limit = @min(text.len, this_close +| ("<arg_key".len - 1));
+        const ak_probe = std.mem.indexOfPos(u8, text[0..ak_probe_limit], body, "<arg_key") orelse text.len;
         // A parameterless GLM call has no <arg_key>: its whole body is
         // the bare NAME, a shape neither the JSON nor `<function=` arms read.
         if (!(ak_probe < this_close or isBareToolName(text[body..this_close]))) {
@@ -696,9 +719,16 @@ pub fn parseArgKeyToolCalls(allocator: std.mem.Allocator, text: []const u8, call
         // call (weak model) closes the name with </arg_value> instead of
         // newline/<arg_key>, so accept any of them. No marker at all → the cut
         // happened inside the name; nothing to recover.
-        const name_end = earliestIndexOfAny(text, name_start, &.{
-            "<arg_key", "<arg_value", "</tool_call", "</arg_key", "</arg_value",
-        }) orelse {
+        const name_bound = @min(this_close, ak_probe);
+        const other_limit = @min(text.len, name_bound +| ("</arg_value".len - 1));
+        const other_end = earliestIndexOfAny(text[0..other_limit], name_start, &.{
+            "<arg_value", "</arg_key", "</arg_value",
+        });
+        const name_end: usize = blk: {
+            if (other_end) |oe| {
+                if (oe < name_bound) break :blk oe;
+            }
+            if (name_bound < text.len) break :blk name_bound;
             pos = name_start;
             continue;
         };
@@ -717,12 +747,16 @@ pub fn parseArgKeyToolCalls(allocator: std.mem.Allocator, text: []const u8, call
         // match the KEY block's close TOLERANTLY (</arg_key> OR </arg_value>), as
         // a weak model closes it with </arg_value>. The well-formed path is
         // unchanged: </arg_key> is the earliest close.
+        var call_end: usize = this_close;
         var i: usize = name_end;
         var truncated_value = false;
         while (true) {
             // Past the previous value, so a close a value spelled is not this call's.
-            const call_end = std.mem.indexOfPos(u8, text, i, "</tool_call") orelse text.len;
-            const ak_at = std.mem.indexOfPos(u8, text, i, "<arg_key") orelse break;
+            if (call_end < i) {
+                call_end = std.mem.indexOfPos(u8, text, i, "</tool_call") orelse text.len;
+            }
+            const ak_limit = @min(text.len, call_end +| ("<arg_key".len - 1));
+            const ak_at = std.mem.indexOfPos(u8, text[0..ak_limit], i, "<arg_key") orelse break;
             if (ak_at >= call_end) break;
             const ak_len = tagLenAt(text[ak_at..], "<arg_key") orelse {
                 i = ak_at + "<arg_key".len;
@@ -740,7 +774,9 @@ pub fn parseArgKeyToolCalls(allocator: std.mem.Allocator, text: []const u8, call
             };
             // A doubled opener (`<arg_key><arg_key>K`) keys on the last one.
             var real_start = key_start;
-            while (std.mem.indexOfPos(u8, text, real_start, "<arg_key")) |n| {
+            const dup_limit = @min(text.len, ak_close +| ("<arg_key".len - 1));
+            while (real_start < ak_close) {
+                const n = std.mem.indexOfPos(u8, text[0..dup_limit], real_start, "<arg_key") orelse break;
                 if (n >= ak_close) break;
                 real_start = n + (tagLenAt(text[n..], "<arg_key") orelse break);
             }
@@ -775,11 +811,16 @@ pub fn parseArgKeyToolCalls(allocator: std.mem.Allocator, text: []const u8, call
 
         if (truncated_value) {
             pos = text.len;
-        } else if (std.mem.indexOfPos(u8, text, i, "</tool_call")) |cl| {
-            const cl_len = tagLenAt(text[cl..], "</tool_call") orelse 0;
-            pos = if (cl_len > 0) cl + cl_len else cl + "</tool_call".len;
         } else {
-            pos = i;
+            if (call_end < i) {
+                call_end = std.mem.indexOfPos(u8, text, i, "</tool_call") orelse text.len;
+            }
+            if (call_end < text.len) {
+                const cl_len = tagLenAt(text[call_end..], "</tool_call") orelse 0;
+                pos = if (cl_len > 0) call_end + cl_len else call_end + "</tool_call".len;
+            } else {
+                pos = i;
+            }
         }
     }
 }
@@ -874,7 +915,7 @@ pub fn parseHermesToolCallSpan(allocator: std.mem.Allocator, block: []const u8) 
     // produce a duplicate JSON key (std.json rejects those with DuplicateField —
     // invalid JSON to the client; live soak record 443, a 0.8B model emitting two
     // `<parameter=edits>` blocks). First occurrence wins.
-    var seen_names = std.ArrayList([]const u8).empty;
+    var seen_names: std.StringHashMapUnmanaged(void) = .empty;
     defer seen_names.deinit(allocator);
 
     var param_search: usize = 0;
@@ -902,18 +943,11 @@ pub fn parseHermesToolCallSpan(allocator: std.mem.Allocator, block: []const u8) 
         const p_val = if (framed) stripHermesValueFraming(raw_val) else raw_val;
 
         // Skip a duplicate name (first wins); still advance past its block.
-        var dup = false;
-        for (seen_names.items) |seen| {
-            if (std.mem.eql(u8, seen, p_name)) {
-                dup = true;
-                break;
-            }
-        }
-        if (dup) {
+        const gop = seen_names.getOrPut(allocator, p_name) catch return null;
+        if (gop.found_existing) {
             param_search = p_val_start + p_val_end + "</parameter>".len;
             continue;
         }
-        seen_names.append(allocator, p_name) catch return null;
 
         if (!first_param) args_map.append(allocator, ',') catch return null;
         first_param = false;

@@ -329,11 +329,14 @@ pub fn nextInvokeParam(body: []const u8, from: usize, d: InvokeDialect) ?InvokeP
 /// spells the closer is the model's text, so the call ends after it; null when the text stops before the closer, inside
 /// a value included.
 pub fn invokeCloserOutsideValue(body: []const u8, d: InvokeDialect) ?usize {
+    var closer = std.mem.indexOfPos(u8, body, 0, d.invoke_close) orelse return null;
     var pos: usize = 0;
     while (true) {
-        const closer = std.mem.indexOfPos(u8, body, pos, d.invoke_close);
+        if (closer < pos) {
+            closer = std.mem.indexOfPos(u8, body, pos, d.invoke_close) orelse return null;
+        }
         const param = nextInvokeParam(body, pos, d) orelse return closer;
-        if (closer) |c| if (c < param.open) return c;
+        if (closer < param.open) return closer;
         const vend = param.vend orelse return null;
         pos = vend + d.param_close.len;
     }
@@ -481,6 +484,289 @@ pub const ValueSpans = enum {
 /// The end of a value that never ends: the text stops inside it.
 pub const never = std.math.maxInt(usize);
 
+inline fn isJsonWs(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+/// Incremental monotonic cursor for `jsonBodyStringEnd`, maintaining quote/escape state and raw brace-close state
+/// across rising `at` positions so checking `K` candidate closers in one JSON body stays O(N) instead of O(K*N).
+pub const JsonCloserCursor = struct {
+    start: usize,
+    is_json: bool,
+    pos: usize,
+    in_string: bool = false,
+    escape: bool = false,
+    brace_depth: usize = 0,
+    first_close_at: ?usize = null,
+    non_ws_after_close: bool = false,
+
+    pub fn init(body: []const u8) JsonCloserCursor {
+        return initAt(body, 0);
+    }
+
+    pub fn initAt(text: []const u8, from: usize) JsonCloserCursor {
+        var s = from;
+        while (s < text.len and isJsonWs(text[s])) : (s += 1) {}
+        return .{
+            .start = s,
+            .is_json = s < text.len and text[s] == '{',
+            .pos = s,
+        };
+    }
+
+    pub fn reset(self: *JsonCloserCursor) void {
+        self.pos = self.start;
+        self.in_string = false;
+        self.escape = false;
+        self.brace_depth = 0;
+        self.first_close_at = null;
+        self.non_ws_after_close = false;
+    }
+
+    inline fn stepBrace(self: *JsonCloserCursor, c: u8, idx: usize) void {
+        if (self.first_close_at == null) {
+            if (c == '{') {
+                self.brace_depth += 1;
+            } else if (c == '}') {
+                if (self.brace_depth > 0) {
+                    self.brace_depth -= 1;
+                    if (self.brace_depth == 0) self.first_close_at = idx;
+                }
+            }
+        } else if (!self.non_ws_after_close) {
+            if (!isJsonWs(c)) self.non_ws_after_close = true;
+        }
+    }
+
+    fn advanceTo(self: *JsonCloserCursor, text: []const u8, at: usize) void {
+        const v_quote: V16 = @splat('"');
+        const v_bslash: V16 = @splat('\\');
+        const v_lbrace: V16 = @splat('{');
+        const v_rbrace: V16 = @splat('}');
+        var i = self.pos;
+        while (i < at) {
+            if (self.escape) {
+                self.stepBrace(text[i], i);
+                self.escape = false;
+                i += 1;
+                continue;
+            }
+            if (self.first_close_at == null) {
+                if (self.in_string) {
+                    while (i + 16 <= at) {
+                        const v: V16 = text[i..][0..16].*;
+                        const hit = maskOf16(v == v_quote) | maskOf16(v == v_bslash) | maskOf16(v == v_lbrace) | maskOf16(v == v_rbrace);
+                        if (hit != 0) {
+                            i += @ctz(hit);
+                            break;
+                        }
+                        i += 16;
+                    }
+                    if (i >= at) break;
+                    const c = text[i];
+                    self.stepBrace(c, i);
+                    i += 1;
+                    if (c == '\\') {
+                        self.escape = true;
+                    } else if (c == '"') {
+                        self.in_string = false;
+                    }
+                } else {
+                    while (i + 16 <= at) {
+                        const v: V16 = text[i..][0..16].*;
+                        const hit = maskOf16(v == v_quote) | maskOf16(v == v_lbrace) | maskOf16(v == v_rbrace);
+                        if (hit != 0) {
+                            i += @ctz(hit);
+                            break;
+                        }
+                        i += 16;
+                    }
+                    if (i >= at) break;
+                    const c = text[i];
+                    self.stepBrace(c, i);
+                    i += 1;
+                    if (c == '"') self.in_string = true;
+                }
+            } else if (!self.non_ws_after_close) {
+                const c = text[i];
+                if (!isJsonWs(c)) self.non_ws_after_close = true;
+                i += 1;
+                if (self.in_string) {
+                    if (c == '\\') {
+                        self.escape = true;
+                    } else if (c == '"') {
+                        self.in_string = false;
+                    }
+                } else if (c == '"') {
+                    self.in_string = true;
+                }
+            } else {
+                if (self.in_string) {
+                    while (i + 16 <= at) {
+                        const v: V16 = text[i..][0..16].*;
+                        const hit = maskOf16(v == v_quote) | maskOf16(v == v_bslash);
+                        if (hit != 0) {
+                            i += @ctz(hit);
+                            break;
+                        }
+                        i += 16;
+                    }
+                    if (i >= at) break;
+                    const c = text[i];
+                    i += 1;
+                    if (c == '\\') {
+                        self.escape = true;
+                    } else if (c == '"') {
+                        self.in_string = false;
+                    }
+                } else {
+                    while (i + 16 <= at) {
+                        const v: V16 = text[i..][0..16].*;
+                        const hit = maskOf16(v == v_quote);
+                        if (hit != 0) {
+                            i += @ctz(hit);
+                            break;
+                        }
+                        i += 16;
+                    }
+                    if (i >= at) break;
+                    if (text[i] == '"') self.in_string = true;
+                    i += 1;
+                }
+            }
+        }
+        self.pos = i;
+    }
+
+    /// Exact incremental equivalent of `jsonBodyStringEnd` for offset `at` into `text`: returns the position just past
+    /// the closing quote (`never` if unterminated), or `null` when `at` is outside strings or raw braces closed there.
+    pub fn stringEndAt(self: *JsonCloserCursor, text: []const u8, at: usize) ?usize {
+        if (!self.is_json or at <= self.start) return null;
+        if (at < self.pos) self.reset();
+        self.advanceTo(text, at);
+        if (!self.in_string) return null;
+        if (self.first_close_at != null and !self.non_ws_after_close) return null;
+        return findOpenStringEnd(text, at, self.escape);
+    }
+};
+
+/// Monotonic per-call closer-in-value cursor for `firstEndBefore` and `opensourceContainerEnd`:
+/// carries `JsonCloserCursor` for JSON wrappers and monotonic param cursors for `.dsml` and `.invoke`,
+/// turning O(K*N) repeated `closerValueEnd` rescans into O(N) total across all candidate closers in a call.
+pub const CloserCursor = struct {
+    reading: reply_tags.Reading,
+    from: usize,
+    mode: Mode,
+    gt: ?usize = null,
+    json: JsonCloserCursor = .{ .start = 0, .is_json = false, .pos = 0 },
+    dsml_pos: usize = 0,
+    dsml_last: ?DsmlHit = null,
+    dsml_next: ?DsmlHit = null,
+    dsml_next_known: bool = false,
+    invoke_pos: usize = 0,
+    invoke_cur: ?InvokeParam = null,
+    invoke_known: bool = false,
+
+    const Mode = enum { none, json, hermes, arg_value, dsml, invoke };
+
+    pub fn init(reading: reply_tags.Reading, spans: ValueSpans, text: []const u8, from: usize) CloserCursor {
+        var cur: CloserCursor = .{ .reading = reading, .from = from, .mode = .none };
+        switch (spans) {
+            .wrapper => {
+                const gt = std.mem.indexOfScalarPos(u8, text, from, '>') orelse return cur;
+                cur.gt = gt;
+                const jc = JsonCloserCursor.initAt(text, gt + 1);
+                if (jc.is_json) {
+                    cur.mode = .json;
+                    cur.json = jc;
+                } else if (jc.start < text.len and std.mem.startsWith(u8, text[jc.start..], "<function=")) {
+                    cur.mode = .hermes;
+                } else {
+                    cur.mode = .arg_value;
+                }
+            },
+            .dsml => {
+                cur.mode = .dsml;
+                cur.dsml_pos = from;
+            },
+            .invoke => {
+                cur.mode = .invoke;
+                cur.invoke_pos = from;
+            },
+            .function_tag => {
+                cur.mode = .hermes;
+            },
+        }
+        return cur;
+    }
+
+    pub fn valueEndAt(self: *CloserCursor, text: []const u8, at: usize) ?usize {
+        return switch (self.mode) {
+            .none => null,
+            .json => blk: {
+                if (at <= self.gt.?) break :blk null;
+                if (at <= self.json.start) break :blk argValueEndAt(self.reading, text, self.from, at);
+                break :blk self.json.stringEndAt(text, at);
+            },
+            .hermes => blk: {
+                if (self.gt) |g| {
+                    if (at <= g) break :blk null;
+                    const body = std.mem.trimStart(u8, text[g + 1 .. at], " \t\r\n");
+                    if (!std.mem.startsWith(u8, body, "<function=")) break :blk argValueEndAt(self.reading, text, self.from, at);
+                }
+                break :blk hermesValueEndAt(self.reading, text, self.from, at);
+            },
+            .arg_value => blk: {
+                if (at <= self.gt.?) break :blk null;
+                break :blk argValueEndAt(self.reading, text, self.from, at);
+            },
+            .dsml => blk: {
+                if (self.dsml_last) |last| if (last.at >= at) {
+                    self.dsml_pos = self.from;
+                    self.dsml_last = null;
+                    self.dsml_next = null;
+                    self.dsml_next_known = false;
+                };
+                while (true) {
+                    if (!self.dsml_next_known) {
+                        self.dsml_next = dsmlFind(text, self.dsml_pos, DSML_PARAM_TAG);
+                        self.dsml_next_known = true;
+                    }
+                    const hit = self.dsml_next orelse break;
+                    if (hit.at >= at) break;
+                    self.dsml_last = hit;
+                    self.dsml_pos = hit.end;
+                    self.dsml_next_known = false;
+                }
+                const open = self.dsml_last orelse break :blk null;
+                const gt = std.mem.indexOfScalarPos(u8, text, open.end, '>') orelse break :blk at + 1;
+                if (gt >= at) break :blk at + 1;
+                const end = (dsmlParamClose(text, gt + 1) orelse break :blk never).at;
+                break :blk if (end >= at) end else null;
+            },
+            .invoke => blk: {
+                if (at < self.invoke_pos) {
+                    self.invoke_pos = self.from;
+                    self.invoke_cur = null;
+                    self.invoke_known = false;
+                }
+                while (true) {
+                    if (!self.invoke_known) {
+                        self.invoke_cur = nextInvokeParam(text, self.invoke_pos, BARE_INVOKE);
+                        self.invoke_known = true;
+                    }
+                    const param = self.invoke_cur orelse break :blk null;
+                    if (param.open >= at) break :blk null;
+                    const vend = param.vend orelse break :blk never;
+                    if (at < vend) break :blk vend;
+                    self.invoke_pos = vend + BARE_INVOKE.param_close.len;
+                    self.invoke_known = false;
+                }
+            },
+        };
+    }
+};
+
 /// Where the value the closer at `at` stands inside ends (`never` when the text stops inside it), or null when the closer
 /// is outside every value. Every closer before that end stands inside the same value, so a reader asks once per value.
 pub fn closerValueEnd(reading: reply_tags.Reading, spans: ValueSpans, text: []const u8, from: usize, at: usize) ?usize {
@@ -582,7 +868,14 @@ fn jsonStringEnd(text: []const u8, start: usize, at: usize) ?usize {
         }
     }
     if (!in_string) return null;
-    i = at;
+    return findOpenStringEnd(text, at, escape);
+}
+
+fn findOpenStringEnd(text: []const u8, at: usize, init_escape: bool) usize {
+    const v_quote: V16 = @splat('"');
+    const v_bslash: V16 = @splat('\\');
+    var escape = init_escape;
+    var i = at;
     while (i < text.len) {
         if (escape) {
             escape = false;
@@ -626,14 +919,23 @@ fn argValueEndAt(reading: reply_tags.Reading, text: []const u8, from: usize, at:
 }
 
 fn dsmlValueEndAt(text: []const u8, from: usize, at: usize) ?usize {
-    var last: ?DsmlHit = null;
-    var p = from;
-    while (dsmlFind(text, p, DSML_PARAM_TAG)) |hit| : (p = hit.end) {
-        if (hit.at >= at) break;
-        last = hit;
+    if (at <= from) return null;
+    var end_bound = @min(text.len, at +| (DSML_PARAM_TAG.open.len - 1));
+    var open: ?DsmlHit = null;
+    while (end_bound > from) {
+        const rel = std.mem.lastIndexOf(u8, text[from..end_bound], DSML_PARAM_TAG.open) orelse break;
+        const hit_at = from + rel;
+        if (hit_at < at) {
+            if (dsmlAt(text, hit_at, DSML_PARAM_TAG)) |hit_end| {
+                open = .{ .at = hit_at, .end = hit_end };
+                break;
+            }
+        }
+        if (hit_at == from) break;
+        end_bound = hit_at + (DSML_PARAM_TAG.open.len - 1);
     }
-    const open = last orelse return null;
-    const gt = std.mem.indexOfScalarPos(u8, text, open.end, '>') orelse return at + 1;
+    const found = open orelse return null;
+    const gt = std.mem.indexOfScalarPos(u8, text, found.end, '>') orelse return at + 1;
     if (gt >= at) return at + 1;
     const end = (dsmlParamClose(text, gt + 1) orelse return never).at;
     return if (end >= at) end else null;
@@ -860,6 +1162,167 @@ test "tool_syntax: SIMD balancedJsonObject, bracesCloseObject, and jsonStringEnd
         try testing.expectEqual(bracesCloseObjectScalarRef(s), bracesCloseObject(s));
         for (0..s.len + 1) |at| {
             try testing.expectEqual(jsonStringEndScalarRef(s, 0, at), jsonStringEnd(s, 0, at));
+        }
+    }
+}
+
+fn invokeCloserOutsideValueRef(body: []const u8, d: InvokeDialect) ?usize {
+    var pos: usize = 0;
+    while (true) {
+        const closer = std.mem.indexOfPos(u8, body, pos, d.invoke_close);
+        const param = nextInvokeParam(body, pos, d) orelse return closer;
+        if (closer) |c| if (c < param.open) return c;
+        const vend = param.vend orelse return null;
+        pos = vend + d.param_close.len;
+    }
+}
+
+fn dsmlValueEndAtRef(text: []const u8, from: usize, at: usize) ?usize {
+    var last: ?DsmlHit = null;
+    var p = from;
+    while (dsmlFind(text, p, DSML_PARAM_TAG)) |hit| : (p = hit.end) {
+        if (hit.at >= at) break;
+        last = hit;
+    }
+    const open = last orelse return null;
+    const gt = std.mem.indexOfScalarPos(u8, text, open.end, '>') orelse return at + 1;
+    if (gt >= at) return at + 1;
+    const end = (dsmlParamClose(text, gt + 1) orelse return never).at;
+    return if (end >= at) end else null;
+}
+
+test "TC5 parity: invokeCloserOutsideValue matches reference on empty, closed, truncated, nested-closer, and 32 KiB payloads" {
+    const a = testing.allocator;
+    const static_cases = [_][]const u8{
+        "",
+        "</invoke>",
+        "prefix </invoke> <parameter name=\"a\">v</parameter>",
+        "<parameter name=\"a\">val </invoke> more</parameter></invoke>",
+        "<parameter name=\"a\">val </invoke> more</parameter><parameter name=\"b\">x</parameter>",
+        "<parameter name=\"a\">unterminated </invoke> tail",
+        "<parameter name=\"a\">v1</parameter><parameter name=\"b\">v2</parameter></invoke> extra </invoke>",
+    };
+    for (static_cases) |body| {
+        try testing.expectEqual(invokeCloserOutsideValueRef(body, BARE_INVOKE), invokeCloserOutsideValue(body, BARE_INVOKE));
+    }
+
+    // Multi-param + 32 KiB final parameter (both closed and truncated, and with embedded `</invoke>`).
+    for ([_]bool{ false, true }) |closed| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        for (0..80) |idx| {
+            try buf.print(a, "<parameter name=\"p{d}\">v{d}{s}</parameter>", .{
+                idx,
+                idx,
+                if (idx % 10 == 0) " </invoke> inner" else "",
+            });
+        }
+        try buf.appendSlice(a, "<parameter name=\"content\">");
+        try buf.appendNTimes(a, 'x', 32 * 1024);
+        try buf.appendSlice(a, "</parameter>");
+        if (closed) try buf.appendSlice(a, "</invoke>");
+        try testing.expectEqual(
+            invokeCloserOutsideValueRef(buf.items, BARE_INVOKE),
+            invokeCloserOutsideValue(buf.items, BARE_INVOKE),
+        );
+    }
+}
+
+test "TC2 parity: JsonCloserCursor, CloserCursor, and backward dsmlValueEndAt match reference across all dialects and 32 KiB payloads" {
+    const a = testing.allocator;
+    const dsml = "\u{ff5c}DSML\u{ff5c}";
+
+    // 1. Exhaustive every-byte sweep of JsonCloserCursor vs jsonBodyStringEnd on tricky JSON shapes
+    //    (mangled quote, escaped quotes/braces, whitespace/non-ws after final `}`, non-JSON, unterminated).
+    const json_bodies = [_][]const u8{
+        "",
+        "   ",
+        "not json",
+        "{}",
+        "  {\"name\":\"f\",\"arguments\":{\"k\":\"v}}</tool_call> done\"}}</tool_call>",
+        "{\"name\":\"f\",\"arguments\":{\"k\":\"v}}  \n </tool_call>",
+        "{\"name\":\"f\",\"arguments\":{\"k\":\"v}} x </tool_call>\"}}",
+        "{\"a\":\"\\{\\}\\\"0123456789abcdef</tool_call>\\\"\",\"b\":\"0123456789abcdef</tool_call>\"}}</tool_call>",
+        "{\"k\":\"unterminated </tool_call> tail",
+        "{}\"x",
+    };
+    for (json_bodies) |body| {
+        var cur = JsonCloserCursor.init(body);
+        for (0..body.len + 1) |at| {
+            try testing.expectEqual(jsonBodyStringEnd(body, at), cur.stringEndAt(body, at));
+        }
+        // Also verify non-monotonic rewind safety (descending positions).
+        var at = body.len;
+        while (true) : (at -= 1) {
+            try testing.expectEqual(jsonBodyStringEnd(body, at), cur.stringEndAt(body, at));
+            if (at == 0) break;
+        }
+    }
+
+    // 2. Large 32 KiB JSON wrapper payload with 120 embedded `</tool_call>` occurrences across strings.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "<tool_call>{\"name\":\"edit\",\"arguments\":{\"edits\":[");
+        for (0..120) |k| {
+            if (k > 0) try buf.append(a, ',');
+            try buf.appendSlice(a, "{\"old\":\"a </tool_call> \\\"b\\\"\",\"new\":\"");
+            try buf.appendNTimes(a, 'z', 256);
+            try buf.appendSlice(a, "\"}");
+        }
+        try buf.appendSlice(a, "]}}</tool_call>");
+
+        var cc = CloserCursor.init(.text, .wrapper, buf.items, 0);
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, buf.items, from, "</tool_call>")) |at| : (from = at + 1) {
+            try testing.expectEqual(
+                closerValueEnd(.text, .wrapper, buf.items, 0, at),
+                cc.valueEndAt(buf.items, at),
+            );
+        }
+    }
+
+    // 3. Multi-param DSML (with spaced & unspaced tags + 32 KiB payload) and Invoke parity.
+    {
+        var dsml_buf: std.ArrayList(u8) = .empty;
+        defer dsml_buf.deinit(a);
+        try dsml_buf.appendSlice(a, "<" ++ dsml ++ "invoke name=\"w\">");
+        for (0..60) |k| {
+            try dsml_buf.print(a, "<" ++ dsml ++ "{s}parameter name=\"k{d}\" string=\"true\">a </" ++ dsml ++ "invoke> ", .{
+                if (k % 2 == 0) "" else " ",
+                k,
+            });
+            try dsml_buf.appendNTimes(a, 'q', 512);
+            try dsml_buf.appendSlice(a, "</" ++ dsml ++ "parameter>");
+        }
+        try dsml_buf.appendSlice(a, "</" ++ dsml ++ "invoke>");
+
+        var cc = CloserCursor.init(.text, .dsml, dsml_buf.items, 0);
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, dsml_buf.items, from, "</" ++ dsml ++ "invoke>")) |at| : (from = at + 1) {
+            const ref = dsmlValueEndAtRef(dsml_buf.items, 0, at);
+            try testing.expectEqual(ref, dsmlValueEndAt(dsml_buf.items, 0, at));
+            try testing.expectEqual(ref, cc.valueEndAt(dsml_buf.items, at));
+        }
+    }
+    {
+        var inv_buf: std.ArrayList(u8) = .empty;
+        defer inv_buf.deinit(a);
+        try inv_buf.appendSlice(a, "<invoke name=\"w\">");
+        for (0..60) |k| {
+            try inv_buf.print(a, "<parameter name=\"k{d}\">a </invoke> ", .{k});
+            try inv_buf.appendNTimes(a, 'm', 512);
+            try inv_buf.appendSlice(a, "</parameter>");
+        }
+        try inv_buf.appendSlice(a, "</invoke>");
+
+        var cc = CloserCursor.init(.text, .invoke, inv_buf.items, 0);
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, inv_buf.items, from, "</invoke>")) |at| : (from = at + 1) {
+            try testing.expectEqual(
+                closerValueEnd(.text, .invoke, inv_buf.items, 0, at),
+                cc.valueEndAt(inv_buf.items, at),
+            );
         }
     }
 }

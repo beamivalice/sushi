@@ -12,7 +12,7 @@ const jsonIsValidObject = tool_syntax.jsonIsValidObject;
 const balancedJsonObject = tool_syntax.balancedJsonObject;
 const BARE_INVOKE = tool_syntax.BARE_INVOKE;
 const hermesParamSpanEnclosing = tool_syntax.hermesParamSpanEnclosing;
-const jsonBodyStringEnd = tool_syntax.jsonBodyStringEnd;
+const JsonCloserCursor = tool_syntax.JsonCloserCursor;
 const NoteSink = json_repair.NoteSink;
 const truncatedJsonCallName = json_repair.truncatedJsonCallName;
 const unwrapDoubleBraces = json_repair.unwrapDoubleBraces;
@@ -277,18 +277,20 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
                 (std.ascii.isAlphanumeric(effective_text[name_end]) or effective_text[name_end] == '_')) : (name_end += 1)
             {}
             const open_name = effective_text[tag_origin + 1 .. name_end];
+            var json_cursor = JsonCloserCursor.init(hay);
             var exact_buf: [40]u8 = undefined;
             if (open_name.len + 3 <= exact_buf.len) {
                 const exact = std.fmt.bufPrint(&exact_buf, "</{s}>", .{open_name}) catch unreachable;
                 var from: usize = 0;
                 while (std.mem.indexOfPos(u8, hay, from, exact)) |found| {
                     // A `<parameter=…>` value or a JSON string may spell the wrapper's own close.
-                    if (hermesParamSpanEnclosing(hay, found)) |past| {
+                    if (json_cursor.is_json) {
+                        if (json_cursor.stringEndAt(hay, found)) |past| {
+                            from = @min(past, hay.len);
+                            continue;
+                        }
+                    } else if (hermesParamSpanEnclosing(hay, found)) |past| {
                         from = past;
-                        continue;
-                    }
-                    if (jsonBodyStringEnd(hay, found)) |past| {
-                        from = @min(past, hay.len);
                         continue;
                     }
                     close_rel = found;
@@ -297,6 +299,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
                 }
             }
             if (close_rel == null) {
+                if (json_cursor.is_json) json_cursor.reset();
                 var cpos: usize = 0;
                 while (std.mem.indexOf(u8, hay[cpos..], "</tool")) |found| {
                     const open_at = cpos + found;
@@ -311,12 +314,13 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
                         }
                     }
                     if (word_only and j < jlimit and hay[j] == '>') {
-                        if (hermesParamSpanEnclosing(hay, open_at)) |past| {
+                        if (json_cursor.is_json) {
+                            if (json_cursor.stringEndAt(hay, open_at)) |past| {
+                                cpos = @min(past, hay.len);
+                                continue;
+                            }
+                        } else if (hermesParamSpanEnclosing(hay, open_at)) |past| {
                             cpos = past;
-                            continue;
-                        }
-                        if (jsonBodyStringEnd(hay, open_at)) |past| {
-                            cpos = @min(past, hay.len);
                             continue;
                         }
                         close_rel = open_at;

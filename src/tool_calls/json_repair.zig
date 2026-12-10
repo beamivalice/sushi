@@ -1,11 +1,21 @@
 //! Strict + loose JSON repair, `tryParseJsonToolCall`, and JSON completion/recovery helpers.
 //! Rank 3 in the `chat-parse-layer` DAG (imports only L0..L2).
 const std = @import("std");
+const builtin = @import("builtin");
 const tool_syntax = @import("../tool_syntax.zig");
 const tool_reading = @import("../tool_reading.zig");
 const ParsedToolCall = tool_syntax.ParsedToolCall;
 pub const balancedJsonObject = tool_syntax.balancedJsonObject;
 pub const bareJsonCallStart = tool_reading.bareJsonCallStart;
+
+const Vec16 = @Vector(16, u8);
+
+/// A 16-lane comparison result as an endian-safe bitmask: lane `k` is bit `k`. Zig 0.17 has no bitwise
+/// operators on `@Vector(16, bool)`, so every mask is folded into a `u16` first.
+inline fn maskOf(v: @Vector(16, bool)) u16 {
+    const raw: u16 = @bitCast(v);
+    return if (comptime builtin.cpu.arch.endian() == .big) @bitReverse(raw) else raw;
+}
 
 /// Narrow diagnostic sink so `json_repair` (Rank 3) and `tag_dispatch` (Rank 5)
 /// record `[tool-parse]` notes through `tool_calls.note` (Rank 6) without any upward import.
@@ -24,17 +34,66 @@ pub const NoteSink = struct {
 pub fn truncatedJsonCallName(content: []const u8) ?[]const u8 {
     const t = std.mem.trimStart(u8, content, " \t\n\r");
     if (!std.mem.startsWith(u8, t, "{")) return null;
+    const v_quote: Vec16 = @splat('"');
+    const v_bslash: Vec16 = @splat('\\');
+    const v_lbrace: Vec16 = @splat('{');
+    const v_lbrack: Vec16 = @splat('[');
+    const v_rbrace: Vec16 = @splat('}');
+    const v_rbrack: Vec16 = @splat(']');
+    const v_colon: Vec16 = @splat(':');
+    const v_comma: Vec16 = @splat(',');
     var depth: usize = 0;
     var i: usize = 0;
     var last_str: ?[]const u8 = null; // most recent complete string at depth 1
     var after_name_colon = false;
-    while (i < t.len) : (i += 1) {
+    while (i < t.len) {
+        if (!after_name_colon) {
+            if (depth == 1) {
+                while (i + 16 <= t.len) {
+                    const v: Vec16 = t[i..][0..16].*;
+                    const hit = maskOf(v == v_quote) | maskOf(v == v_lbrace) | maskOf(v == v_lbrack) |
+                        maskOf(v == v_rbrace) | maskOf(v == v_rbrack) | maskOf(v == v_colon) | maskOf(v == v_comma);
+                    if (hit != 0) {
+                        i += @ctz(hit);
+                        break;
+                    }
+                    i += 16;
+                }
+            } else {
+                while (i + 16 <= t.len) {
+                    const v: Vec16 = t[i..][0..16].*;
+                    const hit = maskOf(v == v_quote) | maskOf(v == v_lbrace) | maskOf(v == v_lbrack) |
+                        maskOf(v == v_rbrace) | maskOf(v == v_rbrack);
+                    if (hit != 0) {
+                        i += @ctz(hit);
+                        break;
+                    }
+                    i += 16;
+                }
+            }
+            if (i >= t.len) break;
+        }
         const c = t[i];
         if (c == '"') {
             const start = i + 1;
             var j = start;
-            while (j < t.len and t[j] != '"') : (j += 1) {
-                if (t[j] == '\\') j += 1;
+            while (j < t.len) {
+                while (j + 16 <= t.len) {
+                    const v: Vec16 = t[j..][0..16].*;
+                    const hit = maskOf(v == v_quote) | maskOf(v == v_bslash);
+                    if (hit != 0) {
+                        j += @ctz(hit);
+                        break;
+                    }
+                    j += 16;
+                }
+                if (j >= t.len) break;
+                if (t[j] == '"') break;
+                if (t[j] == '\\') {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
             }
             if (j >= t.len) return null; // unterminated string = the cut
             const str = t[start..j];
@@ -42,7 +101,7 @@ pub fn truncatedJsonCallName(content: []const u8) ?[]const u8 {
                 if (after_name_colon) return if (str.len > 0) str else null;
                 last_str = str;
             }
-            i = j;
+            i = j + 1;
             continue;
         }
         switch (c) {
@@ -64,6 +123,7 @@ pub fn truncatedJsonCallName(content: []const u8) ?[]const u8 {
             ' ', '\t', '\n', '\r' => {},
             else => after_name_colon = false,
         }
+        i += 1;
     }
     return null;
 }
@@ -74,12 +134,30 @@ const JsonScanState = enum { normal, in_string, escape };
 /// unclosed by a mismatch, and no closer of a call's own markup stands outside a string. A value the model ended with
 /// a closer after it is finished, however malformed; only one that runs to the end of the generation is cut.
 fn jsonValueOpenAtEnd(text: []const u8) bool {
+    const v_quote: Vec16 = @splat('"');
+    const v_bslash: Vec16 = @splat('\\');
+    const v_lbrace: Vec16 = @splat('{');
+    const v_lbrack: Vec16 = @splat('[');
+    const v_rbrace: Vec16 = @splat('}');
+    const v_rbrack: Vec16 = @splat(']');
+    const v_lt: Vec16 = @splat('<');
     var stack: [64]u8 = undefined;
     var depth: usize = 0;
     var i: usize = 0;
     sw: switch (JsonScanState.normal) {
         .normal => {
             while (i < text.len) : (i += 1) {
+                while (i + 16 <= text.len) {
+                    const v: Vec16 = text[i..][0..16].*;
+                    const hit = maskOf(v == v_quote) | maskOf(v == v_lbrace) | maskOf(v == v_lbrack) |
+                        maskOf(v == v_rbrace) | maskOf(v == v_rbrack) | maskOf(v == v_lt);
+                    if (hit != 0) {
+                        i += @ctz(hit);
+                        break;
+                    }
+                    i += 16;
+                }
+                if (i >= text.len) break;
                 switch (text[i]) {
                     '"' => {
                         i += 1;
@@ -103,6 +181,16 @@ fn jsonValueOpenAtEnd(text: []const u8) bool {
         },
         .in_string => {
             while (i < text.len) : (i += 1) {
+                while (i + 16 <= text.len) {
+                    const v: Vec16 = text[i..][0..16].*;
+                    const hit = maskOf(v == v_quote) | maskOf(v == v_bslash);
+                    if (hit != 0) {
+                        i += @ctz(hit);
+                        break;
+                    }
+                    i += 16;
+                }
+                if (i >= text.len) break;
                 switch (text[i]) {
                     '\\' => {
                         i += 1;
@@ -225,12 +313,29 @@ fn appendCompleteArrayElements(allocator: std.mem.Allocator, array: []const u8, 
 fn completeUnbalancedJsonObject(allocator: std.mem.Allocator, content: []const u8) ?[]u8 {
     const trimmed = std.mem.trim(u8, content, " \t\n\r");
     if (trimmed.len == 0 or trimmed[0] != '{') return null;
+    const v_quote: Vec16 = @splat('"');
+    const v_bslash: Vec16 = @splat('\\');
+    const v_lbrace: Vec16 = @splat('{');
+    const v_lbrack: Vec16 = @splat('[');
+    const v_rbrace: Vec16 = @splat('}');
+    const v_rbrack: Vec16 = @splat(']');
     var stack: [16]u8 = undefined;
     var depth: usize = 0;
     var idx: usize = 0;
     sw: switch (JsonScanState.normal) {
         .normal => {
             while (idx < trimmed.len) : (idx += 1) {
+                while (idx + 16 <= trimmed.len) {
+                    const v: Vec16 = trimmed[idx..][0..16].*;
+                    const hit = maskOf(v == v_quote) | maskOf(v == v_lbrace) | maskOf(v == v_lbrack) |
+                        maskOf(v == v_rbrace) | maskOf(v == v_rbrack);
+                    if (hit != 0) {
+                        idx += @ctz(hit);
+                        break;
+                    }
+                    idx += 16;
+                }
+                if (idx >= trimmed.len) break;
                 switch (trimmed[idx]) {
                     '"' => {
                         idx += 1;
@@ -259,6 +364,16 @@ fn completeUnbalancedJsonObject(allocator: std.mem.Allocator, content: []const u
         },
         .in_string => {
             while (idx < trimmed.len) : (idx += 1) {
+                while (idx + 16 <= trimmed.len) {
+                    const v: Vec16 = trimmed[idx..][0..16].*;
+                    const hit = maskOf(v == v_quote) | maskOf(v == v_bslash);
+                    if (hit != 0) {
+                        idx += @ctz(hit);
+                        break;
+                    }
+                    idx += 16;
+                }
+                if (idx >= trimmed.len) break;
                 switch (trimmed[idx]) {
                     '\\' => {
                         idx += 1;
@@ -295,11 +410,28 @@ fn completeUnbalancedJsonObject(allocator: std.mem.Allocator, content: []const u
 fn balancedJsonArray(content: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, content, " \t\n\r");
     const start = std.mem.indexOfScalar(u8, trimmed, '[') orelse return null;
+    const v_quote: Vec16 = @splat('"');
+    const v_bslash: Vec16 = @splat('\\');
+    const v_lbrace: Vec16 = @splat('{');
+    const v_lbrack: Vec16 = @splat('[');
+    const v_rbrace: Vec16 = @splat('}');
+    const v_rbrack: Vec16 = @splat(']');
     var depth: i32 = 0;
     var i: usize = start;
     sw: switch (JsonScanState.normal) {
         .normal => {
             while (i < trimmed.len) : (i += 1) {
+                while (i + 16 <= trimmed.len) {
+                    const v: Vec16 = trimmed[i..][0..16].*;
+                    const hit = maskOf(v == v_quote) | maskOf(v == v_lbrace) | maskOf(v == v_lbrack) |
+                        maskOf(v == v_rbrace) | maskOf(v == v_rbrack);
+                    if (hit != 0) {
+                        i += @ctz(hit);
+                        break;
+                    }
+                    i += 16;
+                }
+                if (i >= trimmed.len) break;
                 switch (trimmed[i]) {
                     '"' => {
                         i += 1;
@@ -318,6 +450,16 @@ fn balancedJsonArray(content: []const u8) ?[]const u8 {
         },
         .in_string => {
             while (i < trimmed.len) : (i += 1) {
+                while (i + 16 <= trimmed.len) {
+                    const v: Vec16 = trimmed[i..][0..16].*;
+                    const hit = maskOf(v == v_quote) | maskOf(v == v_bslash);
+                    if (hit != 0) {
+                        i += @ctz(hit);
+                        break;
+                    }
+                    i += 16;
+                }
+                if (i >= trimmed.len) break;
                 switch (trimmed[i]) {
                     '\\' => {
                         i += 1;
@@ -438,14 +580,6 @@ pub fn looseRepairContainer(allocator: std.mem.Allocator, text: []const u8) ?[]c
 const LooseStringCtx = enum { key, object_value, array_value };
 const LooseError = error{ Malformed, OutOfMemory };
 const loose_max_depth = 32;
-
-const Vec16 = @Vector(16, u8);
-
-/// A 16-lane comparison result as a bitmask: lane `k` is bit `k`. Zig 0.17 has no bitwise
-/// operators on `@Vector(16, bool)`, so every mask is folded into a `u16` first.
-inline fn maskOf(v: @Vector(16, bool)) u16 {
-    return @bitCast(v);
-}
 
 /// Bytes `looseEmitString` copies as themselves: not `"`, not `\`, not a control byte.
 inline fn ordinaryMask(v: Vec16) u16 {
@@ -1127,5 +1261,312 @@ test "appendBareJsonCalls leaks zero memory on OOM across single object and arra
             }
             try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
         }
+    }
+}
+
+fn truncatedJsonCallNameScalarRef(content: []const u8) ?[]const u8 {
+    const t = std.mem.trimStart(u8, content, " \t\n\r");
+    if (!std.mem.startsWith(u8, t, "{")) return null;
+    var depth: usize = 0;
+    var i: usize = 0;
+    var last_str: ?[]const u8 = null;
+    var after_name_colon = false;
+    while (i < t.len) : (i += 1) {
+        const c = t[i];
+        if (c == '"') {
+            const start = i + 1;
+            var j = start;
+            while (j < t.len and t[j] != '"') : (j += 1) {
+                if (t[j] == '\\') j += 1;
+            }
+            if (j >= t.len) return null;
+            const str = t[start..j];
+            if (depth == 1) {
+                if (after_name_colon) return if (str.len > 0) str else null;
+                last_str = str;
+            }
+            i = j;
+            continue;
+        }
+        switch (c) {
+            '{', '[' => {
+                depth += 1;
+                after_name_colon = false;
+            },
+            '}', ']' => {
+                if (depth == 0) return null;
+                depth -= 1;
+            },
+            ':' => if (depth == 1) {
+                if (last_str) |k| after_name_colon = std.mem.eql(u8, k, "name");
+            },
+            ',' => {
+                after_name_colon = false;
+                if (depth == 1) last_str = null;
+            },
+            ' ', '\t', '\n', '\r' => {},
+            else => after_name_colon = false,
+        }
+    }
+    return null;
+}
+
+fn jsonValueOpenAtEndScalarRef(text: []const u8) bool {
+    var stack: [64]u8 = undefined;
+    var depth: usize = 0;
+    var i: usize = 0;
+    sw: switch (JsonScanState.normal) {
+        .normal => {
+            while (i < text.len) : (i += 1) {
+                switch (text[i]) {
+                    '"' => {
+                        i += 1;
+                        continue :sw .in_string;
+                    },
+                    '{', '[' => |c| {
+                        if (depth == stack.len) return false;
+                        stack[depth] = if (c == '{') '}' else ']';
+                        depth += 1;
+                    },
+                    '}', ']' => |c| {
+                        if (depth == 0 or stack[depth - 1] != c) return false;
+                        depth -= 1;
+                        if (depth == 0) return false;
+                    },
+                    '<' => if (std.mem.startsWith(u8, text[i..], "</tool")) return false,
+                    else => {},
+                }
+            }
+            return depth > 0;
+        },
+        .in_string => {
+            while (i < text.len) : (i += 1) {
+                switch (text[i]) {
+                    '\\' => {
+                        i += 1;
+                        continue :sw .escape;
+                    },
+                    '"' => {
+                        i += 1;
+                        continue :sw .normal;
+                    },
+                    else => {},
+                }
+            }
+            return depth > 0;
+        },
+        .escape => {
+            if (i >= text.len) return depth > 0;
+            i += 1;
+            continue :sw .in_string;
+        },
+    }
+}
+
+fn completeUnbalancedJsonObjectScalarRef(allocator: std.mem.Allocator, content: []const u8) ?[]u8 {
+    const trimmed = std.mem.trim(u8, content, " \t\n\r");
+    if (trimmed.len == 0 or trimmed[0] != '{') return null;
+    var stack: [16]u8 = undefined;
+    var depth: usize = 0;
+    var idx: usize = 0;
+    sw: switch (JsonScanState.normal) {
+        .normal => {
+            while (idx < trimmed.len) : (idx += 1) {
+                switch (trimmed[idx]) {
+                    '"' => {
+                        idx += 1;
+                        continue :sw .in_string;
+                    },
+                    '{' => {
+                        if (depth == stack.len) return null;
+                        stack[depth] = '}';
+                        depth += 1;
+                    },
+                    '[' => {
+                        if (depth == stack.len) return null;
+                        stack[depth] = ']';
+                        depth += 1;
+                    },
+                    '}', ']' => |c| {
+                        if (depth == 0 or stack[depth - 1] != c) return null;
+                        depth -= 1;
+                        if (depth == 0) return null;
+                    },
+                    else => {},
+                }
+            }
+        },
+        .in_string => {
+            while (idx < trimmed.len) : (idx += 1) {
+                switch (trimmed[idx]) {
+                    '\\' => {
+                        idx += 1;
+                        continue :sw .escape;
+                    },
+                    '"' => {
+                        idx += 1;
+                        continue :sw .normal;
+                    },
+                    else => {},
+                }
+            }
+            return null;
+        },
+        .escape => {
+            if (idx >= trimmed.len) return null;
+            idx += 1;
+            continue :sw .in_string;
+        },
+    }
+    if (depth == 0) return null;
+    var out = allocator.alloc(u8, trimmed.len + depth) catch return null;
+    @memcpy(out[0..trimmed.len], trimmed);
+    var i: usize = 0;
+    while (i < depth) : (i += 1) {
+        out[trimmed.len + i] = stack[depth - 1 - i];
+    }
+    return out;
+}
+
+fn balancedJsonArrayScalarRef(content: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, content, " \t\n\r");
+    const start = std.mem.indexOfScalar(u8, trimmed, '[') orelse return null;
+    var depth: i32 = 0;
+    var i: usize = start;
+    sw: switch (JsonScanState.normal) {
+        .normal => {
+            while (i < trimmed.len) : (i += 1) {
+                switch (trimmed[i]) {
+                    '"' => {
+                        i += 1;
+                        continue :sw .in_string;
+                    },
+                    '[', '{' => depth += 1,
+                    ']', '}' => {
+                        depth -= 1;
+                        if (depth == 0) return trimmed[start .. i + 1];
+                        if (depth < 0) return null;
+                    },
+                    else => {},
+                }
+            }
+            return null;
+        },
+        .in_string => {
+            while (i < trimmed.len) : (i += 1) {
+                switch (trimmed[i]) {
+                    '\\' => {
+                        i += 1;
+                        continue :sw .escape;
+                    },
+                    '"' => {
+                        i += 1;
+                        continue :sw .normal;
+                    },
+                    else => {},
+                }
+            }
+            return null;
+        },
+        .escape => {
+            if (i >= trimmed.len) return null;
+            i += 1;
+            continue :sw .in_string;
+        },
+    }
+}
+
+test "TC6 parity: SIMD JSON scanners in json_repair match scalar references across lanes, edge cases, and 32 KiB payloads" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    const checkAll = struct {
+        fn run(allocator: std.mem.Allocator, s: []const u8) !void {
+            const want_name = truncatedJsonCallNameScalarRef(s);
+            const got_name = truncatedJsonCallName(s);
+            try testing.expectEqual(want_name != null, got_name != null);
+            if (want_name) |w| try testing.expectEqualStrings(w, got_name.?);
+
+            try testing.expectEqual(jsonValueOpenAtEndScalarRef(s), jsonValueOpenAtEnd(s));
+
+            const want_comp = completeUnbalancedJsonObjectScalarRef(allocator, s);
+            defer if (want_comp) |w| allocator.free(w);
+            const got_comp = completeUnbalancedJsonObject(allocator, s);
+            defer if (got_comp) |g| allocator.free(g);
+            try testing.expectEqual(want_comp != null, got_comp != null);
+            if (want_comp) |w| try testing.expectEqualStrings(w, got_comp.?);
+
+            const want_arr = balancedJsonArrayScalarRef(s);
+            const got_arr = balancedJsonArray(s);
+            try testing.expectEqual(want_arr != null, got_arr != null);
+            if (want_arr) |w| try testing.expectEqualStrings(w, got_arr.?);
+        }
+    }.run;
+
+    // 1. Empty, normal, truncated, mismatched, escape-at-EOF, `</tool` inside vs outside strings.
+    const samples = [_][]const u8{
+        "",
+        "   ",
+        "{}",
+        "[]",
+        "{\"name\":\"write_file\",\"arguments\":{\"content\":\"hello",
+        "{\"arguments\":{\"nested\":{\"name\":\"inner\",\"s\":\"0123456789abcdef\\\"</tool_call>\"}},\"name\":\"outer\"",
+        "{\"name\": 123, \"name\": \"after_num\"",
+        "{\"name\": \"\"",
+        "{\"a\":\"0123456789abcde\\",
+        "{\"a\":\"0123456789abcdef</tool_call>\" , \"b\": [1, 2",
+        "{\"a\": 12345678901234567890} </tool_call>",
+        "{\"a\": [1, 2, {\"b\": \"0123456789abcdef\\\"}\"}",
+        "[{\"name\":\"a\",\"arguments\":{\"x\":\"0123456789abcdef\\\"[}]\"}},{\"name\":\"b\"}] extra",
+        "[{\"name\":\"a\",\"arguments\":{\"x\":\"0123456789abcdef\"}},{\"name\":\"b\"",
+        "[[[[[[[[[[[[[[[[[",
+        "{]}",
+    };
+    for (samples) |s| try checkAll(a, s);
+
+    // 2. Lane sweep 0..17 for escapes, quotes, brackets, and `</tool` across 16-byte vector boundaries.
+    var lane_buf: [96]u8 = undefined;
+    const markers = [_][]const u8{ "\"", "\\\"", "\\\\\"", "\\", "{", "}", "[", "]", "</tool", "</tool_call>" };
+    for (markers) |m| {
+        for (0..18) |lane| {
+            @memset(&lane_buf, 'a');
+            lane_buf[0] = '{';
+            lane_buf[1] = '"';
+            lane_buf[2] = 'x';
+            lane_buf[3] = '"';
+            lane_buf[4] = ':';
+            lane_buf[5] = '"';
+            @memcpy(lane_buf[6 + lane ..][0..m.len], m);
+            lane_buf[48] = '"';
+            lane_buf[49] = ',';
+            @memcpy(lane_buf[50..][0..15], "\"name\":\"tool_x\"");
+            for ([_]usize{ 24, 49, 65, 96 }) |cut| {
+                try checkAll(a, lane_buf[0..cut]);
+            }
+        }
+    }
+
+    // 3. 32 KiB JSON payload (arguments before name, unbalanced object, and array of calls).
+    {
+        var big: std.ArrayList(u8) = .empty;
+        defer big.deinit(a);
+        try big.appendSlice(a, "{\"arguments\":{\"content\":\"");
+        try big.appendNTimes(a, 'A', 16 * 1024);
+        try big.appendSlice(a, "\\\"</tool_call>\\\\");
+        try big.appendNTimes(a, 'B', 16 * 1024);
+        try big.appendSlice(a, "\"},\"name\":\"write_file\"");
+        try checkAll(a, big.items);
+
+        try big.append(a, '}');
+        try checkAll(a, big.items);
+    }
+    {
+        var arr: std.ArrayList(u8) = .empty;
+        defer arr.deinit(a);
+        try arr.appendSlice(a, "[{\"name\":\"write\",\"arguments\":{\"c\":\"");
+        try arr.appendNTimes(a, 'Z', 32 * 1024);
+        try arr.appendSlice(a, "\"}},{\"name\":\"read\",\"arguments\":{\"p\":\"a.zig\"}}]");
+        try checkAll(a, arr.items);
+        try checkAll(a, arr.items[0 .. arr.items.len - 5]);
     }
 }
