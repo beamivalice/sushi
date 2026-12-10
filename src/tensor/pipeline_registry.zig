@@ -24,7 +24,7 @@ pub fn recipes() []const Recipe {
 }
 
 fn recipeHash(r: Recipe) u64 {
-    var h = std.hash.Wyhash.init(@intFromEnum(r.kind));
+    var h = std.hash.Wyhash.init(@backingInt(r.kind));
     h.update(r.function);
     h.update(&.{0});
     h.update(r.key);
@@ -148,14 +148,20 @@ pub fn manifestClosed() void {
 /// dropped. A marker a warm recorded under the last load leaves `recorded` too, so the manifest written next holds
 /// this load's markers only; the early markers are this load's.
 pub fn settleMarkers(trusted: bool) void {
-    var i: usize = 0;
+    // Single-pass in-place compaction: the markers of the last load leave `recorded`, the recipes it made keep
+    // their exact relative order. `orderedRemove` per marker made this O(R^2) over a load's ~2,300 recipes.
+    var write_idx: usize = 0;
     var removed_any = false;
-    while (i < recorded.items.len) {
-        if (recorded.items[i].kind == .marker) {
-            freeRecipe(recorded.orderedRemove(i));
+    for (recorded.items) |r| {
+        if (r.kind == .marker) {
+            freeRecipe(r);
             removed_any = true;
-        } else i += 1;
+        } else {
+            recorded.items[write_idx] = r;
+            write_idx += 1;
+        }
     }
+    recorded.items.len = write_idx;
     if (removed_any) {
         rebuildIndex();
         generation += 1;
@@ -347,6 +353,34 @@ test "pipeline registry: a pipeline put again, as a like-for-like reload's manif
         try testing.expect(!try putStock(stocked, fake));
     }
     try testing.expectEqual(held, Live.bytes);
+}
+
+test "pipeline registry: settleMarkers compacts markers in one pass and keeps the other recipes' relative order" {
+    resetForTest();
+    defer resetForTest();
+    const names = [_][]const u8{ "k0", "k1", "k2", "k3" };
+    for (names) |n| record(.{ .kind = .stock, .function = n, .key = n });
+    settleMarkers(false);
+    // Interleave markers between live recipes: a load's warm recorded them after its manifest settled.
+    inline for (names) |n| {
+        recordMarker("served warm", n);
+        record(.{ .kind = .stock_flags, .function = n, .key = n ++ "#1" });
+        try testing.expect(markerRecorded(n));
+    }
+    const gen_before = generation;
+    settleMarkers(false);
+    try testing.expect(generation > gen_before);
+    var kept: usize = 0;
+    for (recipes()) |r| {
+        try testing.expect(r.kind != .marker);
+        // Surviving recipes keep their exact relative order: k0, k0#1, k1, k1#1, ...
+        if (r.kind == .stock) {
+            try testing.expect(std.mem.eql(u8, r.key, names[kept]));
+            kept += 1;
+        }
+    }
+    try testing.expectEqual(names.len, kept);
+    try testing.expectEqual(@as(usize, 2 * names.len), recipes().len);
 }
 
 test "pipeline registry: settleMarkers advances generation when dropping old markers" {

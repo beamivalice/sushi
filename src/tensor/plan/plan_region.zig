@@ -106,7 +106,13 @@ pub const Fit = struct {
     /// Mirrored top cold band `[cap - high, cap)` indexed downward from `cap` (`d = cap - hi`).
     pub const ColdBand = struct {
         gaps: std.ArrayList(Gap) = .empty,
+        /// Live shadows, oldest first: `untake` pops the one its `take` appended.
         shadows: std.ArrayList(Shadow) = .empty,
+        /// O(1) shadow lookup by `band_at` -> index into `shadows`: `give` of a diverted ask is the common case
+        /// of a narrow pass, and a linear scan over every live small allocation made it O(S) per free.
+        shadow_at: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+        /// Upper bound on `hi - lo` over `gaps`, as `Fit.max_gap_len` holds for the primary gaps.
+        max_gap_len: u64 = 0,
         cap: u64 = 0,
         top: u64 = 0,
         top_mark: u64 = 0,
@@ -116,6 +122,10 @@ pub const Fit = struct {
     };
 
     gaps: std.ArrayList(Gap) = .empty,
+    /// Upper bound on `hi - lo` over `gaps` (never below the true maximum, so `len > max_gap_len` proves no gap
+    /// holds `len`). Tightened to the exact maximum whenever a full scan finds no fit, so the dominant miss case
+    /// (`len` larger than every gap) returns in O(1) instead of scanning `gaps`.
+    max_gap_len: u64 = 0,
     top: u64 = 0,
     /// Highest mark of bytes the top came down over: any allocation overlapping `[top_mark_lo, top_mark_hi)`
     /// carries `top_mark`, while untouched headroom in `[top, top_mark_lo)` remains cold (`0`).
@@ -131,6 +141,7 @@ pub const Fit = struct {
         f.gaps.deinit(gpa);
         f.cold.gaps.deinit(gpa);
         f.cold.shadows.deinit(gpa);
+        f.cold.shadow_at.deinit(gpa);
     }
 
     /// Empties the placement, keeping the gap and shadow lists' capacities.
@@ -138,10 +149,12 @@ pub const Fit = struct {
         var gaps = f.gaps;
         var cold_gaps = f.cold.gaps;
         var shadows = f.cold.shadows;
+        var shadow_at = f.cold.shadow_at;
         gaps.clearRetainingCapacity();
         cold_gaps.clearRetainingCapacity();
         shadows.clearRetainingCapacity();
-        f.* = .{ .gaps = gaps, .cold = .{ .gaps = cold_gaps, .shadows = shadows } };
+        shadow_at.clearRetainingCapacity();
+        f.* = .{ .gaps = gaps, .cold = .{ .gaps = cold_gaps, .shadows = shadows, .shadow_at = shadow_at } };
     }
 
     /// Combined peak reach of primary `[0, high)` and mirrored cold band `[cap - cold.high, cap)`.
@@ -155,36 +168,48 @@ pub const Fit = struct {
     pub fn untake(f: *Fit, gpa: std.mem.Allocator, at: u64, len: u64, mark: u64, prev: Fit) void {
         if (f.cold.shadows.items.len > prev.cold.shadows.items.len) {
             const sh = f.cold.shadows.pop().?;
+            _ = f.cold.shadow_at.remove(sh.band_at);
             const d_lo = f.cold.cap - (sh.band_at + sh.len);
             const d_hi = f.cold.cap - sh.band_at;
             if (f.cold.gaps.ensureUnusedCapacity(gpa, 1)) |_| {
-                giveCore(&f.cold.gaps, &f.cold.top, &f.cold.top_mark, &f.cold.top_mark_lo, &f.cold.top_mark_hi, d_lo, d_hi, mark);
+                const cold_len = giveCore(&f.cold.gaps, &f.cold.top, &f.cold.top_mark, &f.cold.top_mark_lo, &f.cold.top_mark_hi, d_lo, d_hi, mark);
+                if (cold_len > f.cold.max_gap_len) f.cold.max_gap_len = cold_len;
             } else |_| {}
             if (f.gaps.ensureUnusedCapacity(gpa, 1)) |_| {
-                giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, sh.pri_at, sh.pri_at + sh.len, sh.pri_mark);
+                const pri_len = giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, sh.pri_at, sh.pri_at + sh.len, sh.pri_mark);
+                if (pri_len > f.max_gap_len) f.max_gap_len = pri_len;
             } else |_| {}
         } else {
             if (f.gaps.ensureUnusedCapacity(gpa, 1)) |_| {
-                giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, at, at + len, mark);
+                const given = giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, at, at + len, mark);
+                if (given > f.max_gap_len) f.max_gap_len = given;
             } else |_| {}
         }
         const gaps = f.gaps;
         const cold_gaps = f.cold.gaps;
         const shadows = f.cold.shadows;
+        const shadow_at = f.cold.shadow_at;
         f.* = prev;
         f.gaps = gaps;
         f.cold.gaps = cold_gaps;
         f.cold.shadows = shadows;
+        f.cold.shadow_at = shadow_at;
     }
 
     /// Lowest gap that holds `len` (already aligned), or the top; returns placement offset and carried mark.
     pub fn take(f: *Fit, len: u64) Taken {
-        for (f.gaps.items, 0..) |*g, i| if (g.hi - g.lo >= len) {
-            const at = g.lo;
-            const mark = g.mark;
-            if (g.hi - g.lo == len) _ = f.gaps.orderedRemove(i) else g.lo += len;
-            return .{ .at = at, .mark = mark };
-        };
+        // `max_gap_len` bounds every gap's size from above, so a `len` past it cannot fit any of them: the dominant
+        // miss case returns here without touching `gaps`.
+        if (len <= f.max_gap_len) {
+            for (f.gaps.items, 0..) |*g, i| if (g.hi - g.lo >= len) {
+                const at = g.lo;
+                const mark = g.mark;
+                if (g.hi - g.lo == len) _ = f.gaps.orderedRemove(i) else g.lo += len;
+                return .{ .at = at, .mark = mark };
+            };
+            // No gap held it: every gap is shorter than `len`, which bounds the rest until a `give` grows one.
+            if (len > 0) f.max_gap_len = len - 1;
+        }
         const at = f.top;
         const hi = at + len;
         const mark = if (f.top_mark > 0 and hi > f.top_mark_lo and at < f.top_mark_hi) f.top_mark else 0;
@@ -207,19 +232,27 @@ pub const Fit = struct {
     ) ?Taken {
         if (len > max_band) return null;
 
-        // 1. Lowest cold gap (`mark < hot_mark`) inside the cold band: zero intra-pass barrier.
+        // 1. Lowest cold gap (`mark < hot_mark`) inside the cold band: zero intra-pass barrier. A `len` past
+        // `max_gap_len` cannot fit any of them, so this scan is skipped (and its bound tightened) on that miss.
         var best_hot_i: ?usize = null;
-        for (c.gaps.items, 0..) |*g, i| {
-            if (g.hi - g.lo < len or g.lo + len > max_band) continue;
-            if (g.mark < hot_mark) {
-                const at = g.lo;
-                const mark = g.mark;
-                if (g.hi - g.lo == len) _ = c.gaps.orderedRemove(i) else g.lo += len;
-                return .{ .at = at, .mark = mark };
+        if (len <= c.max_gap_len) {
+            var gap_max: u64 = 0;
+            for (c.gaps.items, 0..) |*g, i| {
+                const size = g.hi - g.lo;
+                if (size > gap_max) gap_max = size;
+                if (size < len or g.lo + len > max_band) continue;
+                if (g.mark < hot_mark) {
+                    const at = g.lo;
+                    const mark = g.mark;
+                    if (size == len) _ = c.gaps.orderedRemove(i) else g.lo += len;
+                    return .{ .at = at, .mark = mark };
+                }
+                if (g.mark < pri_mark and (best_hot_i == null or g.mark < c.gaps.items[best_hot_i.?].mark)) {
+                    best_hot_i = i;
+                }
             }
-            if (g.mark < pri_mark and (best_hot_i == null or g.mark < c.gaps.items[best_hot_i.?].mark)) {
-                best_hot_i = i;
-            }
+            // The whole list was scanned and none held `len`: every cold gap is shorter than it.
+            c.max_gap_len = gap_max;
         }
 
         // 2. Untouched or cold bytes at the band's top (skipping past any hot `top_mark_hi` if room allows).
@@ -252,6 +285,7 @@ pub const Fit = struct {
             if (c.top_mark_hi + len <= max_band) {
                 if (c.top_mark_hi > c.top) {
                     c.gaps.appendAssumeCapacity(.{ .lo = c.top, .hi = c.top_mark_hi, .mark = c.top_mark });
+                    if (c.top_mark_hi - c.top > c.max_gap_len) c.max_gap_len = c.top_mark_hi - c.top;
                     c.top = c.top_mark_hi;
                 }
                 c.top_mark = 0;
@@ -311,6 +345,7 @@ pub const Fit = struct {
     ) Error!Taken {
         if (len > 0 and len <= small_limit and band_limit > 0 and band_limit <= cap) {
             try f.cold.shadows.ensureUnusedCapacity(gpa, 1);
+            try f.cold.shadow_at.ensureUnusedCapacity(gpa, 1);
             try f.cold.gaps.ensureUnusedCapacity(gpa, 1);
         }
         const pri = f.take(len);
@@ -328,6 +363,8 @@ pub const Fit = struct {
             .pri_at = pri.at,
             .pri_mark = pri.mark,
         });
+        // The shadow the append just made is the one `give` finds by `band_at` (each live shadow's offset is unique).
+        f.cold.shadow_at.putAssumeCapacity(band_at, f.cold.shadows.items.len - 1);
         return .{ .at = band_at, .mark = cold_got.mark };
     }
 
@@ -345,7 +382,7 @@ pub const Fit = struct {
         lo_in: u64,
         hi_in: u64,
         mark_in: u64,
-    ) void {
+    ) u64 {
         var lo = lo_in;
         var hi = hi_in;
         var mark = mark_in;
@@ -399,7 +436,7 @@ pub const Fit = struct {
                 top_mark.* = @max(top_mark.*, mark);
                 top_mark_hi.* = @max(top_mark_hi.*, hi);
             }
-            return;
+            return hi - lo;
         }
         if (merge_left and merge_right) {
             items[i - 1] = .{ .lo = lo, .hi = hi, .mark = mark };
@@ -411,26 +448,36 @@ pub const Fit = struct {
         } else {
             gaps.insertAssumeCapacity(i, .{ .lo = lo, .hi = hi, .mark = mark });
         }
+        return hi - lo;
     }
 
     /// Releases `[lo, hi)` back to `Fit`, recording `mark` as the highest dispatch mark over these bytes.
     pub fn give(f: *Fit, gpa: std.mem.Allocator, lo_in: u64, hi_in: u64, mark_in: u64) Error!void {
         if (f.cold.shadows.items.len > 0) {
-            for (f.cold.shadows.items, 0..) |sh, idx| {
-                if (sh.band_at == lo_in and sh.band_at + sh.len == hi_in) {
+            if (f.cold.shadow_at.get(lo_in)) |idx| {
+                const sh = f.cold.shadows.items[idx];
+                if (sh.band_at == lo_in and sh.len == hi_in - lo_in) {
                     try f.cold.gaps.ensureUnusedCapacity(gpa, 1);
                     try f.gaps.ensureUnusedCapacity(gpa, 1);
-                    _ = f.cold.shadows.swapRemove(idx);
+                    _ = f.cold.shadow_at.remove(lo_in);
+                    const moved = f.cold.shadows.pop().?;
+                    if (idx < f.cold.shadows.items.len) {
+                        f.cold.shadows.items[idx] = moved;
+                        f.cold.shadow_at.putAssumeCapacity(moved.band_at, idx);
+                    }
                     const d_lo = f.cold.cap - hi_in;
                     const d_hi = f.cold.cap - lo_in;
-                    giveCore(&f.cold.gaps, &f.cold.top, &f.cold.top_mark, &f.cold.top_mark_lo, &f.cold.top_mark_hi, d_lo, d_hi, mark_in);
-                    giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, sh.pri_at, sh.pri_at + sh.len, sh.pri_mark);
+                    const cold_len = giveCore(&f.cold.gaps, &f.cold.top, &f.cold.top_mark, &f.cold.top_mark_lo, &f.cold.top_mark_hi, d_lo, d_hi, mark_in);
+                    if (cold_len > f.cold.max_gap_len) f.cold.max_gap_len = cold_len;
+                    const pri_len = giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, sh.pri_at, sh.pri_at + sh.len, sh.pri_mark);
+                    if (pri_len > f.max_gap_len) f.max_gap_len = pri_len;
                     return;
                 }
             }
         }
         try f.gaps.ensureUnusedCapacity(gpa, 1);
-        giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, lo_in, hi_in, mark_in);
+        const len = giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, lo_in, hi_in, mark_in);
+        if (len > f.max_gap_len) f.max_gap_len = len;
     }
 };
 
@@ -1156,6 +1203,8 @@ fn assertFitInvariants(f: *const Fit, live: []const StressLiveAlloc, cap: u64) !
     for (f.gaps.items, 0..) |g, i| {
         try testing.expect(g.lo < g.hi);
         try testing.expect(g.hi < f.top);
+        // `max_gap_len` is an upper bound on every gap's size, which `take` relies on to skip the scan.
+        try testing.expect(g.hi - g.lo <= f.max_gap_len);
         if (i + 1 < f.gaps.items.len) try testing.expect(g.hi < f.gaps.items[i + 1].lo);
     }
     if (f.cold.top_mark > 0) {
@@ -1165,8 +1214,12 @@ fn assertFitInvariants(f: *const Fit, live: []const StressLiveAlloc, cap: u64) !
     for (f.cold.gaps.items, 0..) |g, i| {
         try testing.expect(g.lo < g.hi);
         try testing.expect(g.hi < f.cold.top);
+        try testing.expect(g.hi - g.lo <= f.cold.max_gap_len);
         if (i + 1 < f.cold.gaps.items.len) try testing.expect(g.hi < f.cold.gaps.items[i + 1].lo);
     }
+    // The shadow index holds exactly the live shadows, each at its own offset.
+    try testing.expectEqual(f.cold.shadows.items.len, f.cold.shadow_at.count());
+    for (f.cold.shadows.items, 0..) |sh, i| try testing.expectEqual(i, f.cold.shadow_at.get(sh.band_at).?);
     try testing.expect(f.narrowHigh() <= cap);
     for (live, 0..) |lv, i| {
         try testing.expect(lv.lo < lv.hi);
@@ -1630,6 +1683,84 @@ test "region: N392-01 randomized narrow placement parity across adversarial size
             try testing.expectEqual(@as(u64, 0), f.cold.top);
         }
     }
+}
+
+test "region: Fit.take skips the gap scan once len is past the longest gap, and give raises the bound again" {
+    const gpa = testing.allocator;
+    var f: Fit = .{};
+    defer f.deinit(gpa);
+    // Two pages live, the middle one given back: one 4096-byte gap, so the bound is 4096.
+    const a = f.take(4096);
+    const b = f.take(4096);
+    const c = f.take(4096);
+    _ = .{ a, c };
+    try f.give(gpa, b.at, b.at + 4096, 3);
+    try testing.expectEqual(@as(u64, 4096), f.max_gap_len);
+    try testing.expectEqual(@as(usize, 1), f.gaps.items.len);
+
+    // A longer ask cannot fit the gap: it lands on the top without the scan, which leaves the (still exact) bound alone.
+    const big = f.take(8192);
+    try testing.expectEqual(@as(u64, 3 * 4096), big.at);
+    try testing.expectEqual(@as(u64, 4096), f.max_gap_len);
+    try testing.expectEqual(@as(usize, 1), f.gaps.items.len);
+
+    // An ask the gap holds scans it and takes it, carrying its mark: the fast path never skips a gap that holds `len`.
+    const small = f.take(4096);
+    try testing.expectEqual(b.at, small.at);
+    try testing.expectEqual(@as(u64, 3), small.mark);
+    try testing.expectEqual(@as(usize, 0), f.gaps.items.len);
+
+    // Giving a bigger region back raises the bound, so the next ask of that size scans again and takes it.
+    try f.give(gpa, big.at, big.at + 8192, 5);
+    try testing.expectEqual(@as(u64, 8192), f.max_gap_len);
+    const again = f.take(8192);
+    try testing.expectEqual(big.at, again.at);
+    try testing.expectEqual(@as(u64, 5), again.mark);
+}
+
+test "region: Fit.give finds a diverted shadow by band_at, and reset drops the index with the shadows" {
+    const gpa = testing.allocator;
+    const cap: u64 = 4096;
+    const page: u64 = 512;
+    const band: u64 = 3 * page;
+    const hot: u64 = 10;
+    // Freed below `hot`, so the cold band's bytes read cold again and a later small ask can divert into them.
+    const cool: u64 = 1;
+    var f: Fit = .{};
+    defer f.deinit(gpa);
+
+    // A diversion needs a hot primary slot: take three pages and give them back hot, so the next three small asks
+    // find hot primary gaps and divert into the cold band; each holds its primary shadow at its own offset.
+    const prim = [_]Fit.Taken{ f.take(page), f.take(page), f.take(page) };
+    for (prim) |pr| try f.give(gpa, pr.at, pr.at + page, hot);
+    var cold: [3]Fit.Taken = undefined;
+    for (&cold) |*p| p.* = try f.takePreferColdBand(gpa, page, hot, cap, page, band);
+    try testing.expectEqual(@as(usize, 3), f.cold.shadows.items.len);
+    try testing.expectEqual(@as(usize, 3), f.cold.shadow_at.count());
+    for (f.cold.shadows.items, 0..) |sh, i| try testing.expectEqual(i, f.cold.shadow_at.get(sh.band_at).?);
+
+    // Freeing the middle one finds its shadow in one probe, releasing both its cold bytes and its primary slot.
+    try f.give(gpa, cold[1].at, cold[1].at + page, cool);
+    try testing.expectEqual(@as(usize, 2), f.cold.shadows.items.len);
+    try testing.expectEqual(@as(usize, 2), f.cold.shadow_at.count());
+    try testing.expect(f.cold.shadow_at.get(cold[1].at) == null);
+    // The shadow that moved into the freed slot is still found at its own offset.
+    for (f.cold.shadows.items, 0..) |sh, i| try testing.expectEqual(i, f.cold.shadow_at.get(sh.band_at).?);
+
+    // Freeing the rest empties both the list and the index.
+    try f.give(gpa, cold[0].at, cold[0].at + page, cool);
+    try f.give(gpa, cold[2].at, cold[2].at + page, cool);
+    try testing.expectEqual(@as(usize, 0), f.cold.shadows.items.len);
+    try testing.expectEqual(@as(usize, 0), f.cold.shadow_at.count());
+
+    // `reset` empties the index with the lists and keeps their capacity.
+    _ = try f.takePreferColdBand(gpa, page, hot, cap, page, band);
+    try testing.expectEqual(@as(usize, 1), f.cold.shadow_at.count());
+    f.reset();
+    try testing.expectEqual(@as(usize, 0), f.cold.shadows.items.len);
+    try testing.expectEqual(@as(usize, 0), f.cold.shadow_at.count());
+    try testing.expectEqual(@as(u64, 0), f.max_gap_len);
+    try testing.expect(f.cold.shadows.capacity > 0);
 }
 
 test "region: Fit.untake on overflowing primary never destroys a live cold-band shadow at the same offset" {
