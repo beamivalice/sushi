@@ -263,7 +263,9 @@ pub const AsyncCpuPreload = struct {
             .tok = tok,
             .chat_config = cc,
         };
-        p.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{p}) catch blk: {
+        // Use default OS stack size (zero extra RSS until touched) so recursive JSON parsing and
+        // Jinja chat-template compilation (`loadChatConfig` -> `compileSaying`) have full stack headroom.
+        p.thread = std.Thread.spawn(.{}, workerMain, .{p}) catch blk: {
             workerMain(p);
             break :blk null;
         };

@@ -332,9 +332,11 @@ pub fn loadWeightsFromCatalog(
                 else => error.GlmShardOpenFailed,
             };
         }
-        errdefer _ = std.c.close(fd);
-        expert_io.applyReadHints(fd, .{ .readahead_off = false });
-        try open_fds.append(allocator, fd);
+        {
+            errdefer _ = std.c.close(fd);
+            expert_io.applyReadHints(fd, .{ .readahead_off = false });
+            try open_fds.append(allocator, fd);
+        }
 
         try reads.ensureUnusedCapacity(allocator, end - idx);
         for (items.items[idx..end]) |*it| {

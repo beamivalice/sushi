@@ -2452,7 +2452,6 @@ pub const EngramPreload = struct {
             .tables = tables,
             .oom = oom,
         };
-        errdefer p.deinit();
 
         for (0..e.n) |i| {
             p.tables[i] = engram.openTable(gpa, dir_path, e.layers[i], e.rows[i], e.head_dim) catch |err| {
