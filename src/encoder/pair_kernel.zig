@@ -16,17 +16,14 @@ pub const Plan = struct {
 };
 
 /// Per-thread state limits a plan, so the wide-state low rates run one tile on many threads and hash, the high rates
-/// several tiles on few threads and read the table. sashimi's per-rate plans, with n32, n36 and n38 re-timed in the
-/// Zig launcher (`SUSHI_ENCODER_PAIR1_UBENCH`).
+/// several tiles on few threads and read the table. Re-timed across all PAIR1 slots against the MLX launcher
+/// (`sushi-ubench run enc.pair1`).
 pub fn planFor(n: u32) Plan {
     return switch (n) {
-        0...28 => .{ .tiles = 1, .threads = 1024, .table_rows = 0 },
-        30 => .{ .tiles = 1, .threads = 1024, .table_rows = 0 },
-        32 => .{ .tiles = 2, .threads = 256, .table_rows = 256 },
-        34 => .{ .tiles = 2, .threads = 512, .table_rows = 256 },
-        36, 38 => .{ .tiles = 2, .threads = 128, .table_rows = 256 },
+        0...30 => .{ .tiles = 1, .threads = 1024, .table_rows = 0 },
+        32...38 => .{ .tiles = 2, .threads = 256, .table_rows = 256 },
         40...46 => .{ .tiles = 4, .threads = 256, .table_rows = 256 },
-        48...62 => .{ .tiles = 4, .threads = 128, .table_rows = 256 },
+        48...64 => .{ .tiles = 4, .threads = 128, .table_rows = 256 },
         else => .{ .tiles = 2, .threads = 128, .table_rows = 256 },
     };
 }
@@ -44,7 +41,35 @@ pub const Shape = struct {
 pub fn shapeOf(n: u32, plan: Plan) Shape {
     const ks = pair_search.ksteps(.{ .n = n });
     const sm = @as(u32, 1) << @intCast(16 - std.mem.min(u8, &ks));
-    return .{ .ks = ks, .sm = sm, .pins_device = plan.tiles * 2 * sm * 2 + 4 * plan.tiles > tg_bytes };
+    const tg_need = @as(u64, plan.tiles) * 2 * sm * 2 + 4 * @as(u64, plan.tiles);
+    return .{ .ks = ks, .sm = sm, .pins_device = tg_need > tg_bytes };
+}
+
+/// Whether `plan` is admissible for PAIR1 rate `n`: valid rate, non-zero tiles, power-of-two threadgroup in
+/// `[32 * tiles, min(1024, 2^(16 - max(ks)))]`, cost rows fit in 32 KiB threadgroup memory, and `table_rows <= 256`.
+pub fn isValidPlan(n: u32, plan: Plan) bool {
+    if (format.pair1Pair(.{ .n = n }) == null) return false;
+    if (plan.tiles == 0 or plan.threads < 32 or plan.threads > 1024) return false;
+    if (!std.math.isPowerOfTwo(plan.threads)) return false;
+    if (@as(u64, plan.tiles) * 32 > plan.threads) return false;
+    if (plan.table_rows > 256) return false;
+    const shape = shapeOf(n, plan);
+    if (@as(u64, plan.tiles) * 2 * shape.sm * 2 > tg_bytes) return false;
+    const max_threads = @as(u32, 1) << @intCast(16 - std.mem.max(u8, &shape.ks));
+    return plan.threads <= max_threads;
+}
+
+/// Parses `<tiles>,<threads>,<table_rows>` (e.g. `1,1024,0` or `2,256,256`).
+pub fn parsePlan(spec: []const u8) ?Plan {
+    var it = std.mem.splitScalar(u8, spec, ',');
+    const tiles_s = it.next() orelse return null;
+    const threads_s = it.next() orelse return null;
+    const rows_s = it.next() orelse return null;
+    if (it.next() != null) return null;
+    const tiles = std.fmt.parseUnsigned(u32, tiles_s, 10) catch return null;
+    const threads = std.fmt.parseUnsigned(u32, threads_s, 10) catch return null;
+    const table_rows = std.fmt.parseUnsigned(u32, rows_s, 10) catch return null;
+    return .{ .tiles = tiles, .threads = threads, .table_rows = table_rows };
 }
 
 /// The (fresh bits of this step, of the next) variants of a rate, in sashimi's order, and each phase's variant.
@@ -450,6 +475,7 @@ test "pair_kernel: every rate's plan fits the threadgroup and its states" {
     var n: u32 = 24;
     while (n <= 64) : (n += 2) {
         const plan = planFor(n);
+        try t.expect(isValidPlan(n, plan));
         const shape = shapeOf(n, plan);
         try t.expect(plan.tiles * 2 * shape.sm * 2 <= tg_bytes);
         try t.expect(plan.threads >= 32 * plan.tiles);
@@ -459,4 +485,32 @@ test "pair_kernel: every rate's plan fits the threadgroup and its states" {
         const hdr = try header(t.allocator, n);
         t.allocator.free(hdr);
     }
+}
+
+test "pair_kernel: isValidPlan and parsePlan reject malformed and out-of-bounds plans" {
+    const t = std.testing;
+    try t.expectEqual(@as(?Plan, .{ .tiles = 1, .threads = 1024, .table_rows = 0 }), parsePlan("1,1024,0"));
+    try t.expectEqual(@as(?Plan, .{ .tiles = 4, .threads = 128, .table_rows = 256 }), parsePlan("4,128,256"));
+    try t.expect(parsePlan("") == null);
+    try t.expect(parsePlan("1,1024") == null);
+    try t.expect(parsePlan("1,1024,0,1") == null);
+    try t.expect(parsePlan("1,abc,0") == null);
+    try t.expect(parsePlan("-1,1024,0") == null);
+
+    try t.expect(isValidPlan(30, .{ .tiles = 1, .threads = 1024, .table_rows = 0 }));
+    try t.expect(isValidPlan(30, .{ .tiles = 1, .threads = 512, .table_rows = 0 }));
+    try t.expect(isValidPlan(34, .{ .tiles = 2, .threads = 256, .table_rows = 256 }));
+    try t.expect(isValidPlan(64, .{ .tiles = 4, .threads = 128, .table_rows = 256 }));
+    try t.expect(!isValidPlan(31, .{ .tiles = 1, .threads = 1024, .table_rows = 0 })); // odd rate
+    try t.expect(!isValidPlan(22, .{ .tiles = 1, .threads = 1024, .table_rows = 0 })); // below range
+    try t.expect(!isValidPlan(66, .{ .tiles = 1, .threads = 128, .table_rows = 0 })); // above range
+    try t.expect(!isValidPlan(30, .{ .tiles = 0, .threads = 1024, .table_rows = 0 })); // zero tiles
+    try t.expect(!isValidPlan(30, .{ .tiles = 2, .threads = 1024, .table_rows = 0 })); // 64 KiB > tg_bytes
+    try t.expect(!isValidPlan(30, .{ .tiles = 1, .threads = 192, .table_rows = 0 })); // non-power-of-two threads
+    try t.expect(!isValidPlan(30, .{ .tiles = 1, .threads = 2048, .table_rows = 0 })); // > 1024 threads
+    try t.expect(!isValidPlan(30, .{ .tiles = 1, .threads = 16, .table_rows = 0 })); // < 32 threads
+    try t.expect(!isValidPlan(64, .{ .tiles = 4, .threads = 64, .table_rows = 256 })); // threads < 32 * tiles
+    try t.expect(!isValidPlan(64, .{ .tiles = 2, .threads = 512, .table_rows = 256 })); // > 2^(16-8) = 256
+    try t.expect(!isValidPlan(32, .{ .tiles = 2, .threads = 256, .table_rows = 257 })); // table_rows > 256
+    try t.expect(!isValidPlan(30, .{ .tiles = std.math.maxInt(u32), .threads = 1024, .table_rows = 0 })); // u32 overflow guard
 }

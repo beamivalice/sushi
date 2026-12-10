@@ -68,6 +68,7 @@ const registry = [_]report.Bench{
     exl3_ubench.exl3_rate_groups_rows,
     encoder.ubench.factor,
     encoder.ubench.search,
+    encoder.ubench.pair1,
 } ++ shared.benches;
 
 comptime {
