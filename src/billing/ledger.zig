@@ -191,20 +191,21 @@ pub const Ledger = struct {
     /// clamped to what it holds (and counted in `release_underflows`): no arithmetic here can wrap `u64` past zero.
     pub fn release(l: *Ledger, line: Line, bytes: u64) void {
         const odd = l.writeLock();
-        defer l.writeUnlock(odd);
         const idx = @backingInt(line);
         const prev_line = l.mut.by_line[idx].load(.monotonic);
         const prev_total = l.mut.total.load(.monotonic);
         const actual = @min(prev_line, bytes);
+        if (actual != bytes) _ = l.mut.release_underflows.fetchAdd(1, .monotonic);
+        l.mut.by_line[idx].store(prev_line - actual, .seq_cst);
+        l.storeTotal(prev_total -| actual);
+        if (line == .state) l.dropLiveSeenLocked(actual, prev_line - actual);
+        l.writeUnlock(odd);
+        // Never do stderr I/O under the seqlock's spinlock: readers and other writers spin on it.
         if (actual != bytes) {
-            _ = l.mut.release_underflows.fetchAdd(1, .monotonic);
             std.log.warn("ledger: release of {d} on line {s} exceeds its {d} held; giving back {d}", .{
                 bytes, @tagName(line), prev_line, actual,
             });
         }
-        l.mut.by_line[idx].store(prev_line - actual, .seq_cst);
-        l.storeTotal(prev_total - actual);
-        if (line == .state) l.dropLiveSeenLocked(actual, prev_line - actual);
     }
 
     /// How many `release` calls asked for more than their line held.

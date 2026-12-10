@@ -775,3 +775,35 @@ test "residency_policy: rankDonors, collectPinnedBlockers and planDonorCede keep
         }
     }
 }
+
+test "residency_policy: rankDonors and planDonorCede keep the exact top donors past the 256-donor stack" {
+    // 600 eligible donors, the better the later: any donor dropped because a fixed stack filled would be a winner.
+    var fleet: [600]Entry = undefined;
+    for (&fleet, 0..) |*e, i| {
+        e.* = .{
+            .index = i,
+            .state = .ready,
+            .is_ledger = true,
+            .last_used_ns = @intCast(i),
+            .bytes_resident = 1000,
+            .cedable_now = 10 + i,
+            .cedable_after_parked = 10 + i,
+            .ledger_budget = 5000,
+            .ledger_floor = 500,
+        };
+    }
+    var ranked: [8]usize = undefined;
+    const n = residency.rankDonors(&fleet, null, &.{}, &ranked);
+    try testing.expectEqual(@as(usize, 8), n);
+    for (ranked, 0..) |idx, k| try testing.expectEqual(599 - k, idx);
+
+    // Excluding the target and an evicted donor shifts the top without losing the tail.
+    const n2 = residency.rankDonors(&fleet, 599, &.{598}, &ranked);
+    try testing.expectEqual(@as(usize, 8), n2);
+    for (ranked, 0..) |idx, k| try testing.expectEqual(597 - k, idx);
+
+    var out: [4]DonorAction = undefined;
+    const plan = planDonorCede(&fleet, null, &.{}, 1, &out);
+    try testing.expectEqual(@as(usize, 1), plan.len);
+    try testing.expectEqual(@as(usize, 599), out[0].index);
+}

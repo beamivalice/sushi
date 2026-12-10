@@ -400,7 +400,7 @@ pub fn donorBetter(a: Entry, b: Entry) bool {
     return a.index < b.index;
 }
 
-/// The most donors one ranking keeps: every caller's `out` buffer is far smaller (64 in the registry).
+/// The most donors one ranking holds at once: every caller's `out` buffer is far smaller (64 in the registry).
 const max_donors = 256;
 
 /// The total order donors are ranked in, keyed by position in the entry list.
@@ -432,6 +432,35 @@ const ParkedSlot = struct {
     }
 };
 
+/// Collects the surviving `.ready` ledger donors' entry positions into `pos_stack`, best first, returning how many
+/// were kept. Only the best `keep` (the caller's `out.len`) can matter, so when the stack fills the collection is
+/// compacted in place to its best `keep` and goes on: the result is the exact top-`keep` of ALL `entries`, however
+/// many there are. The ranking is a total order, so a dropped position can never outrank a kept one. A `keep` of
+/// `max_donors` or more cannot be compacted (nothing to drop), and the donors past the first `max_donors` are ignored.
+fn collectDonors(
+    entries: []const Entry,
+    target_index: ?usize,
+    evicted_indices: []const usize,
+    keep: usize,
+    pos_stack: *[max_donors]usize,
+) usize {
+    var count: usize = 0;
+    for (entries, 0..) |e, pos| {
+        if (e.state != .ready or !e.is_ledger or e.cedable_after_parked == 0) continue;
+        if (isExcluded(e.index, target_index)) continue;
+        if (containsIndex(evicted_indices, e.index)) continue;
+        if (count == pos_stack.len) {
+            if (keep >= pos_stack.len) break;
+            std.sort.pdq(usize, pos_stack[0..count], entries, DonorPos.before);
+            count = keep;
+        }
+        pos_stack[count] = pos;
+        count += 1;
+    }
+    std.sort.pdq(usize, pos_stack[0..count], entries, DonorPos.before);
+    return count;
+}
+
 /// Collects and ranks surviving `.ready` ledger donors (`cedable_after_parked > 0`) into `out`,
 /// returning the count written. Works cleanly for arbitrary `entries.len` without heap allocation.
 pub fn rankDonors(
@@ -443,16 +472,7 @@ pub fn rankDonors(
     if (out.len == 0) return 0;
     // One collection pass into positions (so no `findByIndex` rescan), one sort, then the ranked indices.
     var pos_stack: [max_donors]usize = undefined;
-    var count: usize = 0;
-    for (entries, 0..) |e, pos| {
-        if (e.state != .ready or !e.is_ledger or e.cedable_after_parked == 0) continue;
-        if (isExcluded(e.index, target_index)) continue;
-        if (containsIndex(evicted_indices, e.index)) continue;
-        if (count >= pos_stack.len) break;
-        pos_stack[count] = pos;
-        count += 1;
-    }
-    std.sort.pdq(usize, pos_stack[0..count], entries, DonorPos.before);
+    const count = collectDonors(entries, target_index, evicted_indices, out.len, &pos_stack);
     const n = @min(count, out.len);
     for (pos_stack[0..n], 0..) |pos, i| out[i] = entries[pos].index;
     return n;
@@ -474,16 +494,7 @@ pub fn planDonorCede(
     // One collection pass into positions, one sort, then materialize the actions in ranked order: no per-step
     // rescan of `entries` (was O(E^2) through `findByIndex`).
     var pos_stack: [max_donors]usize = undefined;
-    var count: usize = 0;
-    for (entries, 0..) |e, pos| {
-        if (e.state != .ready or !e.is_ledger or e.cedable_after_parked == 0) continue;
-        if (isExcluded(e.index, target_index)) continue;
-        if (containsIndex(evicted_indices, e.index)) continue;
-        if (count >= pos_stack.len) break;
-        pos_stack[count] = pos;
-        count += 1;
-    }
-    std.sort.pdq(usize, pos_stack[0..count], entries, DonorPos.before);
+    const count = collectDonors(entries, target_index, evicted_indices, out.len, &pos_stack);
     // Keep only the best `out.len` donors, as the buffer bounds.
     const n_kept = @min(count, out.len);
     const ranked = pos_stack[0..n_kept];
