@@ -3,6 +3,7 @@ const sched_policy = @import("sched_policy.zig");
 const mlx = @import("mlx.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
+const script_ban = @import("text/script_ban.zig");
 const log = @import("log.zig");
 const mtp_mod = @import("mtp.zig");
 const seen_penalty = @import("seen_penalty.zig");
@@ -86,14 +87,33 @@ pub fn argmaxOnlyRequest(sampling: SamplingParams) bool {
 /// nothing — a mask that suppressed the whole vocab is `-inf` everywhere,
 /// which argmaxes to id 0 (the all-false-mask class, from the other side).
 pub fn buildSuppressMask(ids: []const u32, defined_vocab: usize, vocab: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    return (try buildSuppressMaskWith(ids, &.{}, defined_vocab, vocab, s)).mask;
+}
+
+pub const FillSuppressResult = struct {
+    extra_applied: usize = 0,
+    rolled_back: bool = false,
+};
+
+pub fn buildSuppressMaskWith(
+    ids: []const u32,
+    extra_ids: []const u32,
+    defined_vocab: usize,
+    vocab: usize,
+    s: mlx.mlx_stream,
+) !struct { mask: mlx.mlx_array, extra_applied: usize, rolled_back: bool } {
     const host = mlx.engine.enter(s);
     defer host.end();
     const alloc = std.heap.page_allocator;
     const buf = try alloc.alloc(bool, vocab);
     defer alloc.free(buf);
-    fillSuppressMask(buf, ids, defined_vocab);
+    const fill = fillSuppressMaskWith(buf, ids, extra_ids, defined_vocab);
     const shape = [_]c_int{@intCast(vocab)};
-    return try mlx.newData(buf.ptr, &shape, .bool_);
+    return .{
+        .mask = try mlx.newData(buf.ptr, &shape, .bool_),
+        .extra_applied = fill.extra_applied,
+        .rolled_back = fill.rolled_back,
+    };
 }
 
 /// The host half of `buildSuppressMask`, pure so the row set is testable
@@ -108,6 +128,24 @@ pub fn fillSuppressMask(buf: []bool, ids: []const u32, defined_vocab: usize) voi
     }
 }
 
+/// Like `fillSuppressMask`, also masking `extra_ids` (e.g. `--ban-script`). Returns how many
+/// newly masked rows were added and whether `extra_ids` was rolled back to avoid masking every row.
+pub fn fillSuppressMaskWith(buf: []bool, ids: []const u32, extra_ids: []const u32, defined_vocab: usize) FillSuppressResult {
+    fillSuppressMask(buf, ids, defined_vocab);
+    if (extra_ids.len == 0 or buf.len == 0) return .{};
+    var added: usize = 0;
+    for (extra_ids) |id| {
+        if (id < buf.len and !buf[id]) {
+            buf[id] = true;
+            added += 1;
+        }
+    }
+    if (added == 0) return .{};
+    for (buf) |b| if (!b) return .{ .extra_applied = added };
+    fillSuppressMask(buf, ids, defined_vocab);
+    return .{ .extra_applied = 0, .rolled_back = true };
+}
+
 /// Install the reserved-token suppression mask on a freshly-built Trunk (both
 /// the serve load path and the CLI run path call this), after
 /// `Tokenizer.bindTemplate` derived the id set: `special: true` added tokens
@@ -115,6 +153,22 @@ pub fn fillSuppressMask(buf: []bool, ids: []const u32, defined_vocab: usize) voi
 /// load — a mask build error logs and leaves the mask null (suppression off),
 /// and engagement is one-shot-logged so a silent no-op is visible.
 pub fn installSuppressMask(xfm: *Trunk, tok: *const Tokenizer) void {
+    installSuppressMaskWith(xfm, tok, &.{}, .off, "default");
+}
+
+/// Like `installSuppressMask`, optionally merging output script-banned IDs (`ban_script`,
+/// exempting added/special tokens and `exempt_ids` such as EOS).
+pub fn installSuppressMaskWith(
+    xfm: *Trunk,
+    tok: *const Tokenizer,
+    exempt_ids: []const u32,
+    ban_script: script_ban.Script,
+    ban_source: []const u8,
+) void {
+    if (xfm.suppress_mask) |old| {
+        _ = mlx.mlx_array_free(old);
+        xfm.suppress_mask = null;
+    }
     const ids = tok.reserved_ids;
     const logits_dim: usize = xfm.config.vocab_size;
     // Padding rows past the tokenizer's last defined id.
@@ -123,13 +177,45 @@ pub fn installSuppressMask(xfm: *Trunk, tok: *const Tokenizer) void {
         logits_dim - defined_vocab
     else
         0;
-    if (ids.len == 0 and pad_rows == 0) return;
-    xfm.suppress_mask = buildSuppressMask(ids, defined_vocab, logits_dim, xfm.outStream()) catch |err| {
+    var script_ids: []u32 = &.{};
+    defer if (script_ids.len > 0) std.heap.page_allocator.free(script_ids);
+    if (ban_script.active()) {
+        script_ids = script_ban.collectIds(std.heap.page_allocator, tok, ban_script, exempt_ids) catch |err| blk: {
+            log.warn("[suppress] ban-script={s} scan failed ({s}); script suppression off\n", .{ ban_script.wireName(), @errorName(err) });
+            break :blk &.{};
+        };
+    }
+    if (ids.len == 0 and pad_rows == 0 and script_ids.len == 0) {
+        if (ban_script.active()) {
+            log.info("[suppress] ban-script={s} ({s}): 0 of {d} vocab ids masked\n", .{ ban_script.wireName(), ban_source, defined_vocab });
+        }
+        return;
+    }
+    const built = buildSuppressMaskWith(ids, script_ids, defined_vocab, logits_dim, xfm.outStream()) catch |err| {
         log.warn("[suppress] mask build failed ({s}); reserved-token suppression off\n", .{@errorName(err)});
         return;
     };
-    var line_buf: [320]u8 = undefined;
-    log.info("{s}\n", .{suppressLine(&line_buf, ids, tok.flagged_specials, pad_rows, defined_vocab, logits_dim)});
+    if (ids.len == 0 and pad_rows == 0 and built.extra_applied == 0) {
+        _ = mlx.mlx_array_free(built.mask);
+        if (built.rolled_back) {
+            log.warn("[suppress] ban-script={s} ({s}) skipped: would mask entire vocab\n", .{ ban_script.wireName(), ban_source });
+        } else if (ban_script.active()) {
+            log.info("[suppress] ban-script={s} ({s}): 0 of {d} vocab ids masked\n", .{ ban_script.wireName(), ban_source, defined_vocab });
+        }
+        return;
+    }
+    xfm.suppress_mask = built.mask;
+    if (ids.len > 0 or pad_rows > 0) {
+        var line_buf: [320]u8 = undefined;
+        log.info("{s}\n", .{suppressLine(&line_buf, ids, tok.flagged_specials, pad_rows, defined_vocab, logits_dim)});
+    }
+    if (ban_script.active()) {
+        if (built.rolled_back) {
+            log.warn("[suppress] ban-script={s} ({s}) skipped: would mask entire vocab\n", .{ ban_script.wireName(), ban_source });
+        } else {
+            log.info("[suppress] ban-script={s} ({s}): {d} of {d} vocab ids masked\n", .{ ban_script.wireName(), ban_source, built.extra_applied, defined_vocab });
+        }
+    }
 }
 
 /// The load's `[suppress]` line. The masked ids are the reserved flagged specials and the ids only the template or a

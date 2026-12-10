@@ -13,6 +13,7 @@ const setting_source = @import("setting_source.zig");
 const settings_schema = @import("settings_schema.zig");
 const sched_policy = @import("sched_policy.zig");
 const loop_spec = @import("loop_spec.zig");
+const script_ban = @import("text/script_ban.zig");
 
 const Source = setting_source.Source;
 
@@ -1320,9 +1321,16 @@ pub const Server = struct {
     max_concurrent: ?u32 = null,
     /// Also discover models already downloaded into the Hugging Face Hub cache (read-only); null = off.
     hf_cache: ?bool = null,
+    /// Output script suppression mode (`off` | `cjk`); null = off.
+    ban_script: ?script_ban.Script = null,
     /// MCP Board settings (`server.board.*`).
     board: Board = .{},
 };
+
+/// Output script suppression: `--ban-script` > `server.ban_script` > `off`.
+pub fn banScript(flag: ?script_ban.Script, file: ?script_ban.Script) setting_source.Setting(script_ban.Script) {
+    return setting_source.resolve(script_ban.Script, flag, file, .off);
+}
 
 /// An automatic network look is on unless `--no-update-check` or the file turns it off.
 pub fn autoCheck(no_update_check: bool, file: ?bool) setting_source.Setting(bool) {
@@ -1365,6 +1373,8 @@ pub fn server(self: *const Settings) Server {
                     if (parsePrefixCacheMemJsonTenths(val)) |tenths| out.prefix_cache_mem_tenths = tenths;
                 } else if (comptime std.mem.eql(u8, spec.name, "port")) {
                     out.port = default_port.fromValue(val);
+                } else if (comptime std.mem.eql(u8, spec.name, "ban_script")) {
+                    if (val == .string) out.ban_script = script_ban.Script.parse(val.string);
                 } else if (comptime FieldT == ?bool) {
                     if (val == .bool) @field(out, fname) = val.bool;
                 } else {
@@ -1500,6 +1510,7 @@ pub const LaunchLocks = struct {
     continue_after_thought: Lock = .{},
     max_concurrent: Lock = .{},
     hf_cache: Lock = .{},
+    ban_script: Lock = .{},
     fast_model: Lock = .{},
     mcp_root: Lock = .{},
 
@@ -2368,6 +2379,32 @@ test "model_settings: hf_cache defaults off, honors file setting, and --hf-cache
     var s = try parse(t.allocator, "{\"server\":{\"hf_cache\":true}}");
     defer s.deinit();
     try t.expectEqual(@as(?bool, true), server(&s).hf_cache);
+}
+
+test "model_settings: ban_script defaults off, honors file setting, validates choices, and --ban-script outranks file" {
+    const t = std.testing;
+    try t.expectEqual(script_ban.Script.off, banScript(null, null).value);
+    try t.expectEqual(Source.default, banScript(null, null).source);
+    try t.expectEqual(script_ban.Script.cjk, banScript(null, .cjk).value);
+    try t.expectEqual(Source.model_settings, banScript(null, .cjk).source);
+    try t.expectEqual(script_ban.Script.off, banScript(.off, .cjk).value);
+    try t.expectEqual(Source.flag, banScript(.off, .cjk).source);
+    try t.expectEqual(script_ban.Script.cjk, banScript(.cjk, .off).value);
+    try t.expectEqual(Source.flag, banScript(.cjk, .off).source);
+
+    var s = try parse(t.allocator, "{\"server\":{\"ban_script\":\"cjk\"}}");
+    defer s.deinit();
+    try t.expectEqual(@as(?script_ban.Script, .cjk), server(&s).ban_script);
+
+    var bad = try parse(t.allocator, "{\"server\":{\"ban_script\":\"latin\"}}");
+    defer bad.deinit();
+    try t.expectEqual(@as(?script_ban.Script, null), server(&bad).ban_script);
+
+    const spec = findKey(&server_keys, "ban_script").?;
+    try validate(spec, .{ .string = "off" });
+    try validate(spec, .{ .string = "cjk" });
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .string = "latin" }));
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .bool = true }));
 }
 
 test "model_settings: memory_budget_gb accepts 1-decimal-digit GiB and is mutually exclusive with ssd_budget_gb" {

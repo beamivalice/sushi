@@ -109,6 +109,7 @@ pub const LaunchFlag = enum {
     loopcd_omega,
     loopcd_ref,
     loop_exit_cos,
+    ban_script,
 };
 
 pub fn launchFlagSpec(flag: LaunchFlag) LaunchFlagSpec {
@@ -200,6 +201,7 @@ pub fn launchFlagSpec(flag: LaunchFlag) LaunchFlagSpec {
         .loopcd_omega => .{ .name = "--loopcd-omega", .takes_value = true },
         .loopcd_ref => .{ .name = "--loopcd-ref", .takes_value = true },
         .loop_exit_cos => .{ .name = "--loop-exit-cos", .takes_value = true },
+        .ban_script => .{ .name = "--ban-script", .takes_value = true },
     };
 }
 

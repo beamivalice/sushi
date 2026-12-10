@@ -79,10 +79,10 @@ pub fn warmSpliceNeeded(c: *const @import("model.zig").ModelConfig) bool {
 
 /// What the served warm's requests are made of, as the key of its manifest marker: the manifest's scope (the pack, and
 /// what selects its kernels), the widths, the KV scheme, the drafter and the MTP settings its rounds read (lookup, the
-/// context ceiling, the depth bounds), the bill of its widest request (which reads the whole config) and what the pool
-/// and the checkpoints hold around it. A load that differs in any of them makes or measures what these requests would
-/// not, so it warms in full.
-pub fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, drafter: ?generate.MtpHeadRef, chunk: u32, top: u32, longest: usize, kv: trunk_mod.KVQuantConfig) [16]u8 {
+/// context ceiling, the depth bounds), the bill of its widest request (which reads the whole config), whether a logit
+/// suppression mask is active, and what the pool and the checkpoints hold around it. A load that differs in any of them
+/// makes or measures what these requests would not, so it warms in full.
+pub fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, drafter: ?generate.MtpHeadRef, chunk: u32, top: u32, longest: usize, kv: trunk_mod.KVQuantConfig, has_suppress: bool) [16]u8 {
     var d: manifest.Digest = .{};
     d.add("scope", &scope);
     d.addInt("rung", top);
@@ -110,6 +110,7 @@ pub fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, dra
     d.addInt("joined warm", @intFromBool(warmJoinedNeeded(c)));
     d.addInt("streaming", @intFromBool(c.expert_streaming));
     d.addInt("resident", @intFromBool(c.expert_resident));
+    d.addInt("suppress mask", @intFromBool(has_suppress));
     return d.hex();
 }
 
@@ -240,7 +241,7 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
     const drafts = if (drafter) |d| d.kind().label() else "no drafter";
     // A manifest that holds the marker of a warm that ran whole under this shape has every pipeline these requests
     // make, already made from it: they are skipped, the fit above still holds. A load with no manifest has no marker.
-    const marker: ?[16]u8 = if (@import("arch/cooler_pipelines.zig").settledScope()) |scope| warmMarker(scope, c, drafter, chunk, top, longest, kv) else null;
+    const marker: ?[16]u8 = if (@import("arch/cooler_pipelines.zig").settledScope()) |scope| warmMarker(scope, c, drafter, chunk, top, longest, kv, xfm.suppress_mask != null) else null;
     if (marker) |m| if (mlx.engine.pipeline_registry.takeMarker(&m)) {
         log.info("[warm] served requests skipped: the manifest holds a complete served warm of {d}-row chunks to {d} tokens with {s}, and made every pipeline it makes\n", .{ chunk, longest, drafts });
         return;
@@ -1246,24 +1247,28 @@ test "cooler warm: warmMarker ignores expert cache/SSD budgets and gates joined/
     try t.expect(!warmImageNeeded(&base));
     try t.expect(!warmSpliceNeeded(&base));
 
-    const m0 = warmMarker(scope, &base, null, 2048, 2048, 2048, kv);
+    const m0 = warmMarker(scope, &base, null, 2048, 2048, 2048, kv, false);
 
     // Changing expert cache / SSD budget must NOT invalidate `warmMarker`.
     var diff_budget = base;
     diff_budget.expert_cache_bytes = 12 << 30;
     diff_budget.expert_ssd_budget_bytes = 32 << 30;
-    try t.expectEqualSlices(u8, &m0, &warmMarker(scope, &diff_budget, null, 2048, 2048, 2048, kv));
+    try t.expectEqualSlices(u8, &m0, &warmMarker(scope, &diff_budget, null, 2048, 2048, 2048, kv, false));
+
+    // Enabling a suppression mask (`--ban-script` / reserved specials) compiles extra where-mask PSOs
+    // and must distinguish `warmMarker` so a prior unmasked warm never skips `warmServed`.
+    try t.expect(!std.mem.eql(u8, &m0, &warmMarker(scope, &base, null, 2048, 2048, 2048, kv, true)));
 
     // Enabling concurrency (>1) enables joined warm stages and distinguishes the marker.
     var conc = base;
     conc.max_concurrent = 4;
     try t.expect(warmJoinedNeeded(&conc));
-    try t.expect(!std.mem.eql(u8, &m0, &warmMarker(scope, &conc, null, 2048, 2048, 2048, kv)));
+    try t.expect(!std.mem.eql(u8, &m0, &warmMarker(scope, &conc, null, 2048, 2048, 2048, kv, false)));
 
     // Enabling vision tower (`keeps_tower = true`) enables image/splice stages and distinguishes the marker.
     var vis = base;
     vis.keeps_tower = true;
     try t.expect(warmImageNeeded(&vis));
     try t.expect(warmSpliceNeeded(&vis));
-    try t.expect(!std.mem.eql(u8, &m0, &warmMarker(scope, &vis, null, 2048, 2048, 2048, kv)));
+    try t.expect(!std.mem.eql(u8, &m0, &warmMarker(scope, &vis, null, 2048, 2048, 2048, kv, false)));
 }

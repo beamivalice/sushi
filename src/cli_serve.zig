@@ -205,6 +205,7 @@ fn applyServerSettings(
     server_state.setMaxRequestMb(srv.max_request_mb);
     server_state.setWiredMarginFile(srv.wired_margin_gib);
     server_state.setMaxConcurrentFile(srv.max_concurrent);
+    server_state.setBanScriptFile(srv.ban_script);
     server_state.setContinueAfterThought(model_settings_mod.continueAfterThought(launch.no_continue_after_thought, srv.continue_after_thought).value);
     server_state.applyBoardSettings(io, srv.board);
     const hf_cache_on = model_settings_mod.hfCache(launch.hf_cache, srv.hf_cache).value;
@@ -931,6 +932,7 @@ test "R3A-05: discoverServeModels honors saved server.hf_cache when models_root 
     const prev_skip_preflight = scheduler_mod.skipMemPreflight();
     const prev_continue_thought = server_state.continueAfterThought();
     const prev_max_concurrent = server_state.maxConcurrentFile();
+    const prev_ban_script = server_state.banScriptFile();
     const prev_update_auto = update_mod.autoCheckOn();
     const pack_update = @import("pack_update.zig");
     const prev_pack_auto = pack_update.autoOn();
@@ -939,6 +941,7 @@ test "R3A-05: discoverServeModels honors saved server.hf_cache when models_root 
         server_state.setMaxRequestMb(null);
         server_state.setWiredMarginFile(null);
         server_state.setMaxConcurrentFile(prev_max_concurrent);
+        server_state.setBanScriptFile(prev_ban_script);
         server_state.setContinueAfterThought(prev_continue_thought);
         update_mod.setAutoCheck(prev_update_auto);
         pack_update.setAuto(prev_pack_auto);

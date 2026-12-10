@@ -49,6 +49,7 @@ test {
     _ = @import("text/tokenizer_deepseek.zig");
     _ = @import("text/pretok_json.zig");
     _ = @import("text/utf8_seq.zig");
+    _ = @import("text/script_ban.zig");
     _ = @import("text/json_text.zig");
     _ = @import("text/row_grammar.zig");
 }

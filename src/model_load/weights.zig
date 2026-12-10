@@ -13,6 +13,8 @@ const dflash_mod = @import("../dflash.zig");
 const round_cost_mod = @import("../round_cost.zig");
 const chip_mod = @import("../chip.zig");
 const sampler = @import("../sampler.zig");
+const server_state = @import("../server_state.zig");
+const setting_source = @import("../setting_source.zig");
 const segment_cache_mod = @import("../text/segment_cache.zig");
 const prompt_tok_cache_mod = @import("../text/prompt_tok_cache.zig");
 const expert_plan = @import("../expert_plan.zig");
@@ -252,7 +254,8 @@ pub fn bindTokenizerRuntime(config: *ModelConfig, tok: *Tokenizer, chat_config: 
     try tok.bindTemplate(chat_config.printedFacts(), config.eosTokenSlice(), &.{ config.image_token_id, config.video_token_id });
     try tok.enableSegmentCache(segment_cache_mod.default_budget);
     try tok.enablePromptTokCache(prompt_tok_cache_mod.DEFAULT_MAX_TOTAL_BYTES);
-    sampler.installSuppressMask(xfm, tok);
+    const ban = server_state.activeBanScript();
+    sampler.installSuppressMaskWith(xfm, tok, config.eosTokenSlice(), ban.value, setting_source.sourceLabel(ban.source, "--ban-script"));
 }
 
 pub const RuntimeSetupArgs = struct {

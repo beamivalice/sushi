@@ -43,6 +43,7 @@ const settings_resolve = @import("settings_resolve.zig");
 const loop_spec = @import("loop_spec.zig");
 const loop_download = @import("loop_download.zig");
 const status_mod = @import("status.zig");
+const script_ban = @import("text/script_ban.zig");
 
 const Edit = model_settings.Edit;
 
@@ -519,6 +520,18 @@ pub fn render(
             try jw.fieldStr("source", if (locks_arg.max_concurrent.set) "flag" else if (srv.max_concurrent != null) "file" else "default");
             try jw.fieldBool("locked", locks_arg.max_concurrent.set);
             try jw.fieldStr("applies", if (locks_arg.max_concurrent.set) max_concurrent_flag_applies else max_concurrent_applies);
+            try jw.endObject();
+
+            try jw.beginObjectField("ban_script");
+            try jw.fieldOptStr("file", if (srv.ban_script) |s| s.wireName() else null);
+            if (locks_arg.ban_script.set) try jw.fieldStr("flag", locks_arg.ban_script.text()) else try jw.fieldNull("flag");
+            try jw.fieldStr("default", script_ban.Script.off.wireName());
+            try jw.beginArrayField("choices");
+            for (script_ban.Script.choices) |c| try jw.elemStr(c);
+            try jw.endArray();
+            try jw.fieldStr("source", if (locks_arg.ban_script.set) "flag" else if (srv.ban_script != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.ban_script.set);
+            try jw.fieldStr("applies", if (locks_arg.ban_script.set) ban_script_flag_applies else ban_script_applies);
             try jw.endObject();
 
             try jw.beginObjectField("port");
@@ -1312,6 +1325,10 @@ fn serverKeyMoves(locks: *const model_settings.LaunchLocks, was: model_settings.
     if (eql(u8, e.key, "max_request_mb")) return differs(u32, was.max_request_mb, now_int, model_settings.default_max_request_mb);
     if (eql(u8, e.key, "wired_margin_gib")) return !locks.wired_margin_gib.set and differs(u32, was.wired_margin_gib, now_int, model_settings.default_wired_margin_gib);
     if (eql(u8, e.key, "max_concurrent")) return !locks.max_concurrent.set and differs(u32, was.max_concurrent, now_int, default_max_concurrent);
+    if (eql(u8, e.key, "ban_script")) {
+        const now_script: ?script_ban.Script = if (e.value) |v| script_ban.Script.parse(v.string) else null;
+        return !locks.ban_script.set and differs(script_ban.Script, was.ban_script, now_script, .off);
+    }
     if (eql(u8, e.key, "hf_cache")) return !locks.hf_cache.set and differs(bool, was.hf_cache, if (e.value) |v| v.bool else null, false);
     return false;
 }
@@ -1343,6 +1360,7 @@ fn applyServerEdit(host: anytype, arena: std.mem.Allocator, locks: *const model_
     if (eql(u8, e.key, "port")) return portMessage(locks);
     if (eql(u8, e.key, "mcp_port")) return mcpPortMessage(locks);
     if (eql(u8, e.key, "max_concurrent")) return applyMaxConcurrent(locks, e.value);
+    if (eql(u8, e.key, "ban_script")) return applyBanScript(locks, e.value);
     if (eql(u8, e.key, "hf_cache")) return host.hfCache(arena);
     return host.modelsDir(arena);
 }
@@ -1443,7 +1461,7 @@ fn savesSsdTier(plan: Plan) bool {
 pub const reachesLoad = settings_schema.reachesLoad;
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
-    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
+    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
     for ([_][]const u8{ "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
@@ -1463,7 +1481,7 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -2080,6 +2098,14 @@ const max_concurrent_flag_applies = "set by --max-concurrent until a start witho
 fn applyMaxConcurrent(locks: *const model_settings.LaunchLocks, value: ?std.json.Value) []const u8 {
     server_state.setMaxConcurrentFile(if (value) |v| std.math.cast(u32, v.integer) else null);
     return if (locks.max_concurrent.set) "saved; --max-concurrent still sets it until a start without it" else max_concurrent_applies;
+}
+
+const ban_script_applies = "applies at each model's next load";
+const ban_script_flag_applies = "set by --ban-script until a start without it";
+
+fn applyBanScript(locks: *const model_settings.LaunchLocks, value: ?std.json.Value) []const u8 {
+    server_state.setBanScriptFile(if (value) |v| script_ban.Script.parse(v.string) else null);
+    return if (locks.ban_script.set) "saved; --ban-script still sets it until a start without it" else ban_script_applies;
 }
 
 fn portMessage(locks: *const model_settings.LaunchLocks) []const u8 {
@@ -5174,4 +5200,99 @@ test "settings api: writeSpec emits reaches_load=false for non-load keys and app
     try testing.expectEqual(@as(u64, 32768), cfg.max_kv_tokens);
     try testing.expectEqual(@as(u32, 16384), cfg.overrides.ctx);
     try testing.expectEqual(@as(u32, 4), cfg.max_concurrent);
+}
+
+test "settings api: ban_script renders default off, choices, flag lock, saves to server_state, and rejects invalid values" {
+    const a = testing.allocator;
+    const saved_locks = model_settings.launch_locks;
+    const saved_file = server_state.banScriptFile();
+    const saved_flag = server_state.ban_script_flag;
+    defer {
+        model_settings.launch_locks = saved_locks;
+        server_state.setBanScriptFile(saved_file);
+        server_state.ban_script_flag = saved_flag;
+    }
+    model_settings.launch_locks = .{};
+    server_state.ban_script_flag = null;
+    server_state.setBanScriptFile(null);
+
+    const view: ServerView = .{ .default_models_dir = "/h/.sushi/models", .boot_roots = &.{}, .ask_bytes = 20 << 30 };
+    var locks: model_settings.LaunchLocks = .{};
+    {
+        var file = try model_settings.parse(a, "{\"server\": {\"ban_script\": \"cjk\"}}");
+        defer file.deinit();
+        const body = try render(a, "/h/s.json", &file, &.{}, &locks, view);
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const bs = parsed.value.object.get("server").?.object.get("ban_script").?.object;
+        try testing.expectEqualStrings("cjk", bs.get("file").?.string);
+        try testing.expectEqualStrings("off", bs.get("default").?.string);
+        try testing.expectEqualStrings("file", bs.get("source").?.string);
+        try testing.expect(!bs.get("locked").?.bool);
+        try testing.expect(bs.get("flag").? == .null);
+        const choices = bs.get("choices").?.array.items;
+        try testing.expectEqual(@as(usize, 2), choices.len);
+        try testing.expectEqualStrings("off", choices[0].string);
+        try testing.expectEqualStrings("cjk", choices[1].string);
+    }
+
+    locks.ban_script.pin("cjk", .{});
+    {
+        var empty = try model_settings.parse(a, "{}");
+        defer empty.deinit();
+        const body = try render(a, "/h/s.json", &empty, &.{}, &locks, view);
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const bs = parsed.value.object.get("server").?.object.get("ban_script").?.object;
+        try testing.expect(bs.get("file").? == .null);
+        try testing.expectEqualStrings("cjk", bs.get("flag").?.string);
+        try testing.expectEqualStrings("flag", bs.get("source").?.string);
+        try testing.expect(bs.get("locked").?.bool);
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const ar = arena_state.allocator();
+    try testing.expectEqualStrings("cjk", parseRequest(ar, "{\"server\":{\"ban_script\":\"cjk\"}}").ok.server_edits[0].value.?.string);
+    try testing.expectEqualStrings("off", parseRequest(ar, "{\"server\":{\"ban_script\":\"off\"}}").ok.server_edits[0].value.?.string);
+    try testing.expect(parseRequest(ar, "{\"server\":{\"ban_script\":null}}").ok.server_edits[0].value == null);
+    try expectRejected("{\"server\":{\"ban_script\":\"latin\"}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"ban_script\":true}}", 400, "invalid_setting");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const path = try std.fmt.allocPrint(ar, "{s}/model-settings.json", .{dir});
+
+    var host: TestHost = .{ .io = testing.io, .path = path };
+    const out1 = try save(&host, ar, testing.io, path, parseRequest(ar, "{\"server\":{\"ban_script\":\"cjk\"}}").ok, "", null);
+    try testing.expect(out1 == .saved);
+    try testing.expectEqual(@as(?script_ban.Script, .cjk), server_state.banScriptFile());
+    try testing.expectEqual(script_ban.Script.cjk, server_state.activeBanScript().value);
+    try testing.expectEqualSlices(TestHost.Event, &.{ .write, .forget_all }, host.events[0..host.n_events]);
+
+    host = .{ .io = testing.io, .path = path };
+    const out2 = try save(&host, ar, testing.io, path, parseRequest(ar, "{\"server\":{\"ban_script\":null}}").ok, "", null);
+    try testing.expect(out2 == .saved);
+    try testing.expectEqual(@as(?script_ban.Script, null), server_state.banScriptFile());
+    try testing.expectEqual(script_ban.Script.off, server_state.activeBanScript().value);
+    try testing.expectEqualSlices(TestHost.Event, &.{ .write, .forget_all }, host.events[0..host.n_events]);
+
+    // When --ban-script pins the launch lock, save() persists to file without triggering forget_all
+    // and returns the flag-lock message while activeBanScript() keeps the flag value.
+    model_settings.launch_locks.ban_script.pin("cjk", .{});
+    server_state.ban_script_flag = .cjk;
+    host = .{ .io = testing.io, .path = path };
+    const out3 = try save(&host, ar, testing.io, path, parseRequest(ar, "{\"server\":{\"ban_script\":\"off\"}}").ok, "", null);
+    try testing.expect(out3 == .saved);
+    try testing.expectEqual(@as(usize, 1), out3.saved.len);
+    try testing.expectEqualStrings("saved; --ban-script still sets it until a start without it", out3.saved[0]);
+    try testing.expectEqualSlices(TestHost.Event, &.{.write}, host.events[0..host.n_events]);
+    try testing.expectEqual(@as(?script_ban.Script, .off), server_state.banScriptFile());
+    const active = server_state.activeBanScript();
+    try testing.expectEqual(script_ban.Script.cjk, active.value);
+    try testing.expect(active.source == .flag);
 }

@@ -68,6 +68,7 @@ function makeServer(opts = {}) {
       port: { file: null, flag: null, default: 12345, source: 'default', locked: false, applies: 'the next start; a running server keeps its port' },
       wired_margin_gib: { file: null, flag: null, default: 0, min: 0, max: 32, source: 'default', locked: false, applies: 'applies at once: the next request and the next load use it' },
       max_concurrent: { file: null, flag: null, default: 1, min: 1, max: 32, source: 'default', locked: false, applies: "applies to each model's next load; a model's own value outranks it" },
+      ban_script: { file: null, flag: null, default: 'off', choices: ['off', 'cjk'], source: 'default', locked: false, applies: "applies at each model's next load" },
       max_request_mb: { file: null, default: 128, min: 1, max: 1024, source: 'default', locked: false, applies: 'applies at once to new requests; uploads already in progress keep their limit' },
     },
     cache: {
@@ -2363,6 +2364,28 @@ async function main() {
       assert.equal(await page.inputValue(`${row('prefix_cache_disk_gb')} input`), 'off');
       assert.equal(await page.isDisabled(`${row('prefix_cache_mem_gb')} input`), true);
       assert.equal(await page.inputValue(`${row('prefix_cache_mem_gb')} input`), '4 GB');
+    });
+    await scenario('Output script suppression lives under Settings Advanced, saves off/cjk/default, and locks under --ban-script', { path: '/settings' }, async ({ page, server }) => {
+      await page.waitForSelector('#aboutCard:not([hidden])');
+      assert.equal(await page.isVisible('#banScriptCard'), false, 'hidden in Compact mode');
+      await page.click('#modeToggle button[data-mode="advanced"]');
+      await page.waitForSelector('#banScriptCard:visible');
+      assert.equal(await page.isVisible('#secAdvanced'), true);
+      assert.equal(await page.getAttribute('.set[data-key="ban_script"] button[data-value="null"]', 'aria-pressed'), 'true');
+      await page.click('.set[data-key="ban_script"] button[data-value="cjk"]');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="ban_script"] button[data-value="cjk"]')?.getAttribute('aria-pressed') === 'true');
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').at(-1).body, { server: { ban_script: 'cjk' } });
+      await page.click('.set[data-key="ban_script"] button[data-value="null"]');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="ban_script"] button[data-value="null"]')?.getAttribute('aria-pressed') === 'true');
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').at(-1).body, { server: { ban_script: null } });
+    });
+    await scenario('--ban-script launch flag locks Output script suppression on Settings Advanced', { path: '/settings', open: { mode: 'advanced' }, setup: (s) => {
+      s.state.server.ban_script = { file: null, flag: 'cjk', default: 'off', choices: ['off', 'cjk'], source: 'flag', locked: true, applies: 'set by --ban-script until a start without it' };
+    } }, async ({ page }) => {
+      await page.waitForSelector('#banScriptCard:visible');
+      assert.equal(await page.isDisabled('.set[data-key="ban_script"] button[data-value="cjk"]'), true);
+      assert.equal(await page.getAttribute('.set[data-key="ban_script"] button[data-value="cjk"]', 'aria-pressed'), 'true');
+      assert.match(await page.textContent('.set[data-key="ban_script"] .help'), /--ban-script cjk/);
     });
     await scenario('Looped reasoning section stays hidden for unsupported arches and shows inline download panel when supported without /loop', { path: '/models#Qwen-A', mode: 'advanced', setup: (s) => {
       s.state.models[0].loop = { supported: false, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
