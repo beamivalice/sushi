@@ -13,7 +13,11 @@ pub const Ops = struct {
         for (self.values[0..self.count]) |value| _ = mlx.mlx_array_free(value);
     }
 
+    /// Arrays made through any `Ops` (a graph-size gauge: MLX pays per node when it evaluates).
+    pub var slots_made: u64 = 0;
+
     pub fn slot(self: *Ops) !*Arr {
+        slots_made += 1;
         if (self.count == self.values.len) return error.GraphTooLarge;
         self.values[self.count] = mlx.mlx_array_new();
         self.count += 1;

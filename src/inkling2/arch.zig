@@ -110,10 +110,10 @@ pub const Mtp = struct {
     since_probe: u32 = 0,
 
     /// The block width to verify next: the one with the most expected tokens per unit of cost. Costs are one
-    /// trunk step over T rows relative to one row (Mini, measured: 1, 1.13, 1.3, 1.72) plus a draft (~0.2).
+    /// trunk step over T rows relative to one row (Mini on an idle Studio: 1, 1.14, 1.41, 1.97) plus a draft (~0.25).
     fn pickWidth(m: *Mtp) usize {
         const widths = [_]usize{ 1, 2, 4, 8 };
-        const costs = [_]f32{ 1.0, 1.33, 1.5, 1.92 };
+        const costs = [_]f32{ 1.0, 1.39, 1.66, 2.22 };
         var best: usize = 1;
         var best_rate: f32 = 1.0;
         for (widths[1..], costs[1..]) |w, c| {
