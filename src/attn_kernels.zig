@@ -1156,7 +1156,7 @@ pub const QSA_ATTN_MERGE_SOURCE =
     \\for (int j = tid; j < NS; j += tg_n) {
     \\  const float lj = pml[(pbase + j) * 2 + 1];
     \\  const float w = (lj > 0.0f) ? metal::exp2(pml[(pbase + j) * 2] - M) : 0.0f;
-    \\  if (j < 64) sw[j] = w;
+    \\  if (NS <= 64) sw[j] = w;
     \\  local_z += w * lj;
     \\}
     \\local_z = metal::simd_sum(local_z);
