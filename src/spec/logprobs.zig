@@ -104,7 +104,7 @@ pub fn rowMaxFinite(row: []const f32) f64 {
 /// 4-lane f64 `exp(x)` for finite `x <= 0`: Cody-Waite range reduction (`ln2_hi` exact for `|k| <= 1024`)
 /// plus degree-13 Estrin polynomial (< 1 ULP on `[-708, 0]`, exact `1.0` at `0.0`). Values `<= -708.0`
 /// flush cleanly to `0.0` (their true magnitude `< 3.3e-308` adds zero bits to any softmax sum `>= 1.0`).
-inline fn expNegF64x4(x: @Vector(4, f64)) @Vector(4, f64) {
+pub inline fn expNegF64x4(x: @Vector(4, f64)) @Vector(4, f64) {
     const F = @Vector(4, f64);
     const I = @Vector(4, i64);
     const U = @Vector(4, u64);

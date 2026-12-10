@@ -27,21 +27,22 @@ pub const PlainToken = struct {
     chars: u32,
 };
 
-/// Probed token entry stored in `TokenBytes.string_body_other` and
-/// `TokenBytes.by_first_multi` (SoA), indexing into `TokenBytes.probe_bytes`.
+/// Probed token entry stored in `TokenBytes.string_body_noquote`,
+/// `TokenBytes.string_body_quote`, and `TokenBytes.by_first_multi` (SoA),
+/// indexing into `TokenBytes.probe_bytes`.
 pub const ProbeToken = struct {
     id: u32,
     off: u32,
     len: u32,
 };
 
-/// Bounded, thread-safe cache of `string_body_other` probe results for the tokens that cannot
-/// close the string (no `"` in their bytes). Inside a string body their acceptance is a pure
-/// function of `room`: the lexer state is content with no escape in flight, the schema only
-/// contributes `maxLength` (already folded into `room`; `minLength` bites only on a closing quote),
-/// so the key is `room` alone and requests with different schemas share entries. Unbounded
-/// strings (`room == maxInt(u32)`) are an ordinary key. A hit skips those probes. Tokens carrying
-/// a quote depend on the enclosing frame and are always probed.
+/// Bounded, thread-safe cache of `string_body_noquote` probe results for tokens that cannot close
+/// the string (no `"` in their bytes). Inside a string body their acceptance is a pure function
+/// of `room`: the lexer state is content with no escape in flight, the schema only contributes
+/// `maxLength` (already folded into `room`; `minLength` bites only on a closing quote), so the
+/// key is `room` alone and requests with different schemas share entries. Unbounded strings
+/// (`room == maxInt(u32)`) are an ordinary key. A hit skips those probes. Tokens carrying a quote
+/// (`string_body_quote`) depend on the enclosing frame and are always probed.
 ///
 /// Direct-mapped by `room`: a colliding room evicts the old entry, so the cache never wedges. One
 /// `TokenBytes` is shared by every connection thread, so each slot is guarded lock-free: readers
@@ -55,7 +56,7 @@ pub const StringBodyCache = struct {
         pins: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
         /// The room the bits describe, plus one (0 is never a key).
         key_room: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-        /// One bit per `string_body_other` entry, in table order (quote-free entries only).
+        /// One bit per `string_body_noquote` entry, in table order.
         bits: []u64 = &.{},
     };
 
@@ -91,19 +92,18 @@ pub const StringBodyCache = struct {
     }
 
     /// Claims `room`'s slot (evicting its old entry; null when another thread is filling it or
-    /// still reads it) and fills it with `probe(grammar, snap, bytes) == true` for every quote-free
-    /// `string_body_other` entry. The returned bits are pinned like a `lookup` hit.
+    /// still reads it) and fills it with `probeToken(grammar, snap, bytes) == true` for every
+    /// `string_body_noquote` entry. The returned bits are pinned like a `lookup` hit.
     pub fn fill(
         self: *StringBodyCache,
         room: u32,
-        other_offs: []const u32,
-        other_lens: []const u32,
-        other_quote: []const bool,
+        noquote_offs: []const u32,
+        noquote_lens: []const u32,
         probe_bytes: []const u8,
         grammar: *Grammar,
         snap: *const Grammar.Snapshot,
         probed: *u32,
-    ) !?Hit {
+    ) ?Hit {
         const want: u64 = @as(u64, room) + 1;
         const slot = self.slotFor(room);
         const prior = slot.state.load(.acquire);
@@ -114,17 +114,11 @@ pub const StringBodyCache = struct {
             slot.state.store(prior, .release);
             return null;
         }
-        // A failed probe drops the half-written entry so it is never left filling.
-        errdefer {
-            slot.key_room.store(0, .monotonic);
-            slot.state.store(0, .release);
-        }
         slot.key_room.store(0, .monotonic);
         @memset(slot.bits, 0);
-        for (other_offs, other_lens, other_quote, 0..) |off, len, quote, k| {
-            if (quote) continue;
+        for (noquote_offs, noquote_lens, 0..) |off, len, k| {
             probed.* += 1;
-            if (try probeToken(grammar, snap, probe_bytes[off..][0..len])) {
+            if (probeToken(grammar, snap, probe_bytes[off..][0..len])) {
                 slot.bits[k >> 6] |= @as(u64, 1) << @intCast(k & 63);
             }
         }
@@ -148,8 +142,9 @@ pub const TokenBytes = struct {
     bytes: []const ?[]const u8,
     /// EOS token id, if known. Allowed only when the grammar's root value is fully parsed.
     eos_id: ?u32,
-    /// Contiguous decoded bytes for all probed tokens: `string_body_other` first,
-    /// followed by each `by_first_multi[b]` bucket in `(b, second_byte)` walk order.
+    /// Contiguous decoded bytes for all probed tokens: `string_body_noquote`,
+    /// `string_body_quote`, followed by each `by_first_multi[b]` bucket in `(b, c)` order
+    /// (2-byte entries before 3+-byte entries within each `(b, c)` run).
     probe_bytes: []const u8,
     /// Single-byte probe-able token ids (non-null, not EOS) grouped by first byte.
     by_first_single: [256][]const u32,
@@ -159,6 +154,10 @@ pub const TokenBytes = struct {
     /// `by_first_multi[b]` slice `second_off[b][c]..second_off[b][c + 1]` is the
     /// run of multi-byte tokens with second byte `c` inside bucket `b`.
     second_off: [256][SECOND_BYTES + 1]u32,
+    /// Partition point inside each `(b, c)` run:
+    /// `[second_off[b][c]..second_two_end[b][c])` holds all `len == 2` tokens (branchless admit);
+    /// `[second_two_end[b][c]..second_off[b][c + 1])` holds all `len >= 3` tokens (probed from `bc_snap`).
+    second_two_end: [256][SECOND_BYTES]u32,
     /// Probe-able tokens legal anywhere in a JSON string body: valid complete
     /// UTF-8 with no quote, backslash, or control byte, sorted ascending by
     /// `chars` in a SoA layout with precomputed UTF-8 character counts.
@@ -171,14 +170,13 @@ pub const TokenBytes = struct {
     string_plain_mask: []const bool,
     /// Maximum `chars` across all entries in `string_plain` (0 when empty).
     max_plain_chars: u32,
-    /// Non-plain probe-able tokens that can legally begin inside a JSON string body
-    /// (excluding tokens provably rejected before any closing `"`), stored in a SoA
-    /// layout indexing into `probe_bytes`.
-    string_body_other: std.MultiArrayList(ProbeToken).Slice,
-    /// `true` where the `string_body_other` entry's bytes carry a closing quote, so its acceptance
-    /// depends on the frame enclosing the string.
-    string_body_other_quote: []const bool,
-    /// Bounded cache of the quote-free `string_body_other` probe results, keyed by `room`.
+    /// Quote-free non-plain probe-able tokens that can legally begin inside a JSON string
+    /// body (cached in `string_body_cache` by `room`), indexing into `probe_bytes`.
+    string_body_noquote: std.MultiArrayList(ProbeToken).Slice,
+    /// Quote-bearing non-plain probe-able tokens that can legally begin inside a JSON string
+    /// body (always probed because a closing `"` depends on the enclosing frame).
+    string_body_quote: std.MultiArrayList(ProbeToken).Slice,
+    /// Bounded cache of the `string_body_noquote` probe results, keyed by `room`.
     /// Held through a pointer so a `*const TokenBytes` can still record a freshly probed set.
     string_body_cache: *StringBodyCache,
     arena: std.heap.ArenaAllocator,
@@ -192,12 +190,13 @@ pub const TokenBytes = struct {
             .by_first_single = @splat(&.{}),
             .by_first_multi = @splat(.empty),
             .second_off = @splat(@splat(0)),
+            .second_two_end = @splat(@splat(0)),
             .string_plain = .empty,
             .plain_chars_off = &.{},
             .string_plain_mask = &.{},
             .max_plain_chars = 0,
-            .string_body_other = .empty,
-            .string_body_other_quote = &.{},
+            .string_body_noquote = .empty,
+            .string_body_quote = .empty,
             .string_body_cache = undefined,
             .arena = arena,
         };
@@ -205,9 +204,11 @@ pub const TokenBytes = struct {
         const a = self.arena.allocator();
 
         var single_counts: [256]u32 = @splat(0);
+        var two_counts: [256][SECOND_BYTES]u32 = @splat(@splat(0));
         var small_char_counts: [256]u32 = @splat(0);
         var n_plain: usize = 0;
-        var n_body_other: usize = 0;
+        var n_body_noquote: usize = 0;
+        var n_body_quote: usize = 0;
         var max_plain_chars: u32 = 0;
         var total_probe_bytes: u64 = 0;
         for (bytes, 0..) |maybe, id| {
@@ -216,6 +217,7 @@ pub const TokenBytes = struct {
                 single_counts[b[0]] += 1;
             } else {
                 self.second_off[b[0]][@as(usize, b[1]) + 1] += 1;
+                if (b.len == 2) two_counts[b[0]][b[1]] += 1;
                 total_probe_bytes += b.len;
             }
             if (isStringPlain(b)) {
@@ -225,18 +227,25 @@ pub const TokenBytes = struct {
                 if (chars > max_plain_chars) max_plain_chars = chars;
                 if (chars < small_char_counts.len) small_char_counts[chars] += 1;
             } else if (canStartInStringBody(b)) {
-                n_body_other += 1;
+                if (std.mem.indexOfScalar(u8, b, '"') != null) {
+                    n_body_quote += 1;
+                } else {
+                    n_body_noquote += 1;
+                }
                 total_probe_bytes += b.len;
             }
         }
         const total_probe_len = std.math.cast(u32, total_probe_bytes) orelse return error.OutOfMemory;
 
-        for (&self.second_off) |*offs| {
+        for (0..256) |b| {
             var acc: u32 = 0;
-            for (offs[1..]) |*slot| {
-                acc += slot.*;
-                slot.* = acc;
+            for (0..SECOND_BYTES) |c| {
+                const cnt = self.second_off[b][c + 1];
+                self.second_off[b][c] = acc;
+                self.second_two_end[b][c] = acc + two_counts[b][c];
+                acc += cnt;
             }
+            self.second_off[b][SECOND_BYTES] = acc;
         }
 
         const plain_chars_off = try a.alloc(u32, @as(usize, max_plain_chars) + 1);
@@ -284,12 +293,18 @@ pub const TokenBytes = struct {
         const plain_ids = plain.items(.id);
         const plain_chars = plain.items(.chars);
 
-        var body_other: std.MultiArrayList(ProbeToken) = .empty;
-        if (n_body_other > 0) try body_other.setCapacity(a, n_body_other);
-        const body_other_quote = try a.alloc(bool, n_body_other);
+        var body_noquote: std.MultiArrayList(ProbeToken) = .empty;
+        if (n_body_noquote > 0) try body_noquote.setCapacity(a, n_body_noquote);
+        var body_quote: std.MultiArrayList(ProbeToken) = .empty;
+        if (n_body_quote > 0) try body_quote.setCapacity(a, n_body_quote);
 
         var single_fill: [256]usize = @splat(0);
-        var probe_cursor: u32 = 0;
+        var two_cur: [256][SECOND_BYTES]u32 = undefined;
+        var long_cur: [256][SECOND_BYTES]u32 = undefined;
+        for (0..256) |b| {
+            @memcpy(&two_cur[b], self.second_off[b][0..SECOND_BYTES]);
+            @memcpy(&long_cur[b], &self.second_two_end[b]);
+        }
 
         for (bytes, 0..) |maybe, id| {
             const b = probeable(maybe, id, eos_id) orelse continue;
@@ -301,8 +316,15 @@ pub const TokenBytes = struct {
             } else {
                 const first_byte = b[0];
                 const second_byte = b[1];
-                const pos = self.second_off[first_byte][second_byte];
-                self.second_off[first_byte][second_byte] = pos + 1;
+                const pos = if (b.len == 2) blk: {
+                    const p = two_cur[first_byte][second_byte];
+                    two_cur[first_byte][second_byte] = p + 1;
+                    break :blk p;
+                } else blk: {
+                    const p = long_cur[first_byte][second_byte];
+                    long_cur[first_byte][second_byte] = p + 1;
+                    break :blk p;
+                };
                 multi_lists[first_byte].items(.id)[pos] = id32;
             }
             if (isStringPlain(b)) {
@@ -313,18 +335,35 @@ pub const TokenBytes = struct {
                 plain_chars[pos] = chars;
                 plain_mask[id] = true;
             } else if (canStartInStringBody(b)) {
-                const tok_len: u32 = @intCast(b.len);
-                @memcpy(probe_buf[probe_cursor..][0..b.len], b);
-                body_other_quote[body_other.len] = std.mem.indexOfScalar(u8, b, '"') != null;
-                body_other.appendAssumeCapacity(.{ .id = id32, .off = probe_cursor, .len = tok_len });
-                probe_cursor += tok_len;
+                if (std.mem.indexOfScalar(u8, b, '"') != null) {
+                    body_quote.appendAssumeCapacity(.{ .id = id32, .off = 0, .len = @intCast(b.len) });
+                } else {
+                    body_noquote.appendAssumeCapacity(.{ .id = id32, .off = 0, .len = @intCast(b.len) });
+                }
             }
         }
         std.debug.assert(plain_chars_off[max_plain_chars] == n_plain);
 
+        // Pack probe_bytes contiguously in exact walk order:
+        // 1) string_body_noquote, 2) string_body_quote, 3) by_first_multi[0..256].
+        var probe_cursor: u32 = 0;
+        for (body_noquote.items(.id), body_noquote.items(.off), body_noquote.items(.len)) |id, *off, *len| {
+            const tok = bytes[id].?;
+            const tok_len: u32 = @intCast(tok.len);
+            @memcpy(probe_buf[probe_cursor..][0..tok.len], tok);
+            off.* = probe_cursor;
+            len.* = tok_len;
+            probe_cursor += tok_len;
+        }
+        for (body_quote.items(.id), body_quote.items(.off), body_quote.items(.len)) |id, *off, *len| {
+            const tok = bytes[id].?;
+            const tok_len: u32 = @intCast(tok.len);
+            @memcpy(probe_buf[probe_cursor..][0..tok.len], tok);
+            off.* = probe_cursor;
+            len.* = tok_len;
+            probe_cursor += tok_len;
+        }
         for (0..256) |b| {
-            std.mem.copyBackwards(u32, self.second_off[b][1 .. SECOND_BYTES + 1], self.second_off[b][0..SECOND_BYTES]);
-            self.second_off[b][0] = 0;
             self.by_first_single[b] = single_buckets[b];
             const slice = multi_lists[b].slice();
             const ids = slice.items(.id);
@@ -347,12 +386,12 @@ pub const TokenBytes = struct {
         self.plain_chars_off = plain_chars_off;
         self.string_plain_mask = plain_mask;
         self.max_plain_chars = max_plain_chars;
-        self.string_body_other = body_other.slice();
-        self.string_body_other_quote = body_other_quote;
+        self.string_body_noquote = body_noquote.slice();
+        self.string_body_quote = body_quote.slice();
         const cache = try a.create(StringBodyCache);
         // `create` leaves the memory undefined: the slots must start empty (state 0), not as stack garbage.
         cache.* = .{};
-        const bits_len = (n_body_other + 63) / 64;
+        const bits_len = (n_body_noquote + 63) / 64;
         if (bits_len > 0) {
             for (&cache.slots_buf) |*slot| slot.bits = try a.alloc(u64, bits_len);
         }
@@ -587,48 +626,43 @@ pub fn buildMask(
     grammar: *Grammar,
     token_bytes: *const TokenBytes,
     mask: []bool,
-) std.mem.Allocator.Error!MaskResult {
-    std.debug.assert(mask.len == token_bytes.bytes.len);
+) MaskResult {
+    std.debug.assert(mask.len >= token_bytes.bytes.len);
+    const active = mask[0..token_bytes.bytes.len];
 
     if (grammar.isDead()) {
-        @memset(mask, true);
-        return .{ .allowed = @intCast(mask.len), .probed = 0 };
+        @memset(active, true);
+        return .{ .allowed = @intCast(active.len), .probed = 0 };
     }
 
-    // Outer snapshot — the per-token loop restores from this each iteration so
-    // we don't pay for per-byte snap/restore inside the grammar.
+    // Outer snapshot in pre-allocated slot 0 — zero heap allocations, 100% infallible.
     var snap: Grammar.Snapshot = undefined;
-    try grammar.snapshotInto(&snap);
-    defer grammar.discardSnapshotPtr(&snap);
+    grammar.snapshotIntoSlot(0, &snap);
 
     var count: u32 = 0;
     var probed: u32 = 0;
     if (grammar.stringBodyRoom()) |room| {
         const ids = token_bytes.string_plain.items(.id);
         if (room >= token_bytes.max_plain_chars) {
-            @memcpy(mask, token_bytes.string_plain_mask);
+            @memcpy(active, token_bytes.string_plain_mask);
             count = @intCast(ids.len);
         } else {
-            @memset(mask, false);
+            @memset(active, false);
             if (room > 0) {
                 const limit = token_bytes.plain_chars_off[room];
-                for (ids[0..limit]) |id| mask[id] = true;
+                for (ids[0..limit]) |id| active[id] = true;
                 count = limit;
             }
         }
-        const other_ids = token_bytes.string_body_other.items(.id);
-        const other_offs = token_bytes.string_body_other.items(.off);
-        const other_lens = token_bytes.string_body_other.items(.len);
-        // The quote-free tokens' acceptance is a pure function of `(room, token table)` (with a
-        // `maxLength` bound the characters typed are `max - room`; unbounded is its own room), so a
-        // room probed before is reused instead of walking every token through the grammar again.
-        // Closing-quote tokens turn on `minLength` and the enclosing frame, so those always probe.
-        const quotes = token_bytes.string_body_other_quote;
-        const hit = token_bytes.string_body_cache.lookup(room) orelse try token_bytes.string_body_cache.fill(
+        const noquote_ids = token_bytes.string_body_noquote.items(.id);
+        const noquote_offs = token_bytes.string_body_noquote.items(.off);
+        const noquote_lens = token_bytes.string_body_noquote.items(.len);
+        // Quote-free tokens' acceptance is a pure function of `(room, token table)`: on cache
+        // hit, iterate only set bits via `@ctz` in O(popcount). Quote-bearing tokens always probe.
+        const hit = token_bytes.string_body_cache.lookup(room) orelse token_bytes.string_body_cache.fill(
             room,
-            other_offs,
-            other_lens,
-            quotes,
+            noquote_offs,
+            noquote_lens,
             token_bytes.probe_bytes,
             grammar,
             &snap,
@@ -636,33 +670,39 @@ pub fn buildMask(
         );
         defer if (hit) |h| h.release();
         if (hit) |h| {
-            const bs = h.bits;
-            for (other_ids, other_offs, other_lens, quotes, 0..) |id, off, len, quote, k| {
-                if (quote) {
-                    probed += 1;
-                    if (try probeToken(grammar, &snap, token_bytes.probe_bytes[off..][0..len])) {
-                        mask[id] = true;
-                        count += 1;
-                    }
-                } else if (bs[k >> 6] & (@as(u64, 1) << @intCast(k & 63)) != 0) {
-                    mask[id] = true;
+            for (h.bits, 0..) |word, wi| {
+                var w = word;
+                const base = wi << 6;
+                while (w != 0) : (w &= w - 1) {
+                    active[noquote_ids[base | @ctz(w)]] = true;
                     count += 1;
                 }
             }
-        } else for (other_ids, other_offs, other_lens) |id, off, len| {
+        } else {
+            for (noquote_ids, noquote_offs, noquote_lens) |id, off, len| {
+                probed += 1;
+                if (probeToken(grammar, &snap, token_bytes.probe_bytes[off..][0..len])) {
+                    active[id] = true;
+                    count += 1;
+                }
+            }
+        }
+        const quote_ids = token_bytes.string_body_quote.items(.id);
+        const quote_offs = token_bytes.string_body_quote.items(.off);
+        const quote_lens = token_bytes.string_body_quote.items(.len);
+        for (quote_ids, quote_offs, quote_lens) |id, off, len| {
             probed += 1;
-            if (try probeToken(grammar, &snap, token_bytes.probe_bytes[off..][0..len])) {
-                mask[id] = true;
+            if (probeToken(grammar, &snap, token_bytes.probe_bytes[off..][0..len])) {
+                active[id] = true;
                 count += 1;
             }
         }
     } else {
-        @memset(mask, false);
-        // Two-level trie walk over set bits (`@ctz`): a token is legal only if its
-        // first byte is, and then only if its second byte is legal in the state the
-        // first byte leaves behind. Single-byte and 2-byte tokens are decided without
-        // probing; 3+-byte tokens probe only `tok[2..]` from the `(b, c)` snapshot.
-        const first = try grammar.allowedBytes();
+        @memset(active, false);
+        // Two-level trie walk over set bits (`@ctz`): single-byte and partitioned 2-byte
+        // tokens (`[lo..two_end)`) are admitted branchlessly; 3+-byte tokens (`[two_end..hi)`)
+        // take `bc_snap` once outside the inner loop and probe only `tok[2..]`.
+        const first = grammar.allowedBytes();
         var b_snap: Grammar.Snapshot = undefined;
         var bc_snap: Grammar.Snapshot = undefined;
         for (0..4) |w1| {
@@ -670,19 +710,19 @@ pub fn buildMask(
             while (bits1 != 0) : (bits1 &= bits1 - 1) {
                 const b: usize = (w1 << 6) | @ctz(bits1);
                 const singles = token_bytes.by_first_single[b];
-                for (singles) |id| mask[id] = true;
+                for (singles) |id| active[id] = true;
                 count += @intCast(singles.len);
                 const multi = token_bytes.by_first_multi[b];
                 if (multi.len == 0) continue;
-                try grammar.restoreFromPtr(&snap);
-                _ = try grammar.acceptByteFast(@intCast(b));
-                try grammar.snapshotInto(&b_snap);
-                defer grammar.discardSnapshotPtr(&b_snap);
-                const second = try grammar.allowedBytes();
+                grammar.restoreFromPtr(&snap);
+                _ = grammar.acceptByteFast(@intCast(b));
+                grammar.snapshotIntoSlot(1, &b_snap);
+                const second = grammar.allowedBytes();
                 const ids = multi.items(.id);
                 const offs = multi.items(.off);
                 const lens = multi.items(.len);
                 const sec_off = token_bytes.second_off[b];
+                const sec_two_end = token_bytes.second_two_end[b];
                 for (0..4) |w2| {
                     var bits2 = second.bits[w2];
                     while (bits2 != 0) : (bits2 &= bits2 - 1) {
@@ -690,24 +730,19 @@ pub fn buildMask(
                         const lo = sec_off[c];
                         const hi = sec_off[c + 1];
                         if (lo == hi) continue;
-                        var have_bc_snap = false;
-                        defer if (have_bc_snap) grammar.discardSnapshotPtr(&bc_snap);
-                        for (ids[lo..hi], offs[lo..hi], lens[lo..hi]) |id, off, len| {
-                            if (len == 2) {
-                                mask[id] = true;
-                                count += 1;
-                                continue;
-                            }
-                            if (!have_bc_snap) {
-                                try grammar.restoreFromPtr(&b_snap);
-                                _ = try grammar.acceptByteFast(@intCast(c));
-                                try grammar.snapshotInto(&bc_snap);
-                                have_bc_snap = true;
-                            }
-                            probed += 1;
-                            if (try probeToken(grammar, &bc_snap, token_bytes.probe_bytes[off + 2 ..][0 .. len - 2])) {
-                                mask[id] = true;
-                                count += 1;
+                        const two_end = sec_two_end[c];
+                        for (ids[lo..two_end]) |id| active[id] = true;
+                        count += two_end - lo;
+                        if (two_end < hi) {
+                            grammar.restoreFromPtr(&b_snap);
+                            _ = grammar.acceptByteFast(@intCast(c));
+                            grammar.snapshotIntoSlot(2, &bc_snap);
+                            for (ids[two_end..hi], offs[two_end..hi], lens[two_end..hi]) |id, off, len| {
+                                probed += 1;
+                                if (probeToken(grammar, &bc_snap, token_bytes.probe_bytes[off + 2 ..][0 .. len - 2])) {
+                                    active[id] = true;
+                                    count += 1;
+                                }
                             }
                         }
                     }
@@ -716,12 +751,12 @@ pub fn buildMask(
         }
     }
 
-    try grammar.restoreFromPtr(&snap);
+    grammar.restoreFromPtr(&snap);
 
-    // Set EOS *after* `@memcpy(mask, string_plain_mask)` / `@memset` and state restore.
+    // Set EOS *after* `@memcpy(active, string_plain_mask)` / `@memset` and state restore.
     if (token_bytes.eos_id) |eos| {
-        if (eos < mask.len and grammar.isComplete()) {
-            mask[eos] = true;
+        if (eos < active.len and grammar.isComplete()) {
+            active[eos] = true;
             count += 1;
         }
     }
@@ -789,10 +824,10 @@ fn charCount(bytes: []const u8) usize {
     return n;
 }
 
-fn probeToken(grammar: *Grammar, snap: *const Grammar.Snapshot, bytes: []const u8) !bool {
-    try grammar.restoreFromPtr(snap);
+inline fn probeToken(grammar: *Grammar, snap: *const Grammar.Snapshot, bytes: []const u8) bool {
+    grammar.restoreFromPtr(snap);
     for (bytes) |b| {
-        if (!try grammar.acceptByteFast(b)) return false;
+        if (!grammar.acceptByteFast(b)) return false;
     }
     return true;
 }
@@ -832,7 +867,7 @@ test "buildMask: only valid first bytes are allowed for object schema" {
     defer tb.deinit();
 
     var mask: [5]bool = undefined;
-    const count = (try buildMask(&g, &tb, &mask)).allowed;
+    const count = (buildMask(&g, &tb, &mask)).allowed;
 
     try testing.expect(mask[0]); // `{` is the start of the object
     try testing.expect(!mask[1]); // `[` not allowed
@@ -849,10 +884,10 @@ test "buildMask: EOS is allowed when grammar is complete" {
     var g = try Grammar.init(testing.allocator, &schema);
     defer g.deinit();
 
-    _ = try g.acceptByte('t');
-    _ = try g.acceptByte('r');
-    _ = try g.acceptByte('u');
-    _ = try g.acceptByte('e');
+    _ = g.acceptByte('t');
+    _ = g.acceptByte('r');
+    _ = g.acceptByte('u');
+    _ = g.acceptByte('e');
     try testing.expect(g.isComplete());
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -867,7 +902,7 @@ test "buildMask: EOS is allowed when grammar is complete" {
     defer tb.deinit();
 
     var mask: [3]bool = undefined;
-    _ = try buildMask(&g, &tb, &mask);
+    _ = buildMask(&g, &tb, &mask);
 
     try testing.expect(!mask[0]); // garbage byte rejected
     try testing.expect(!mask[1]); // no trailing whitespace
@@ -882,7 +917,7 @@ test "buildMask: rejects multi-byte tokens that violate schema" {
 
     var g = try Grammar.init(testing.allocator, &schema);
     defer g.deinit();
-    _ = try g.acceptByte('{');
+    _ = g.acceptByte('{');
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     const a = arena.allocator();
@@ -896,7 +931,7 @@ test "buildMask: rejects multi-byte tokens that violate schema" {
     defer tb.deinit();
 
     var mask: [3]bool = undefined;
-    _ = try buildMask(&g, &tb, &mask);
+    _ = buildMask(&g, &tb, &mask);
 
     try testing.expect(mask[0]);
     try testing.expect(!mask[1]);
@@ -925,7 +960,7 @@ test "buildMask: dead grammar permits everything (graceful fallback)" {
     defer tb.deinit();
 
     var mask: [3]bool = undefined;
-    const count = (try buildMask(&g, &tb, &mask)).allowed;
+    const count = (buildMask(&g, &tb, &mask)).allowed;
 
     try testing.expect(mask[0]);
     try testing.expect(mask[1]);
@@ -947,17 +982,17 @@ fn bruteMask(grammar: *Grammar, tb: *const TokenBytes, mask: []bool) !void {
         const bytes = maybe orelse continue;
         if (bytes.len == 0) continue;
         if (tb.eos_id) |eos| if (id == eos) continue;
-        try grammar.restoreFrom(snap);
+        grammar.restoreFrom(snap);
         var ok = true;
         for (bytes) |b| {
-            if (!try grammar.acceptByteFast(b)) {
+            if (!grammar.acceptByteFast(b)) {
                 ok = false;
                 break;
             }
         }
         mask[id] = ok;
     }
-    try grammar.restoreFrom(snap);
+    grammar.restoreFrom(snap);
 }
 
 /// A vocabulary shaped like a byte-level BPE: every single byte, JSON
@@ -1010,7 +1045,7 @@ test "buildMask: the fast path agrees with the full walk at every byte of a docu
 
     const doc = "{\"name\":\"a\\\"b \\u00e9\",\"age\":-12,\"tags\":[\"x\",\"日本\"],\"color\":\"blue\"}";
     for (doc, 0..) |byte, i| {
-        _ = try buildMask(&g, &tb, fast);
+        _ = buildMask(&g, &tb, fast);
         try bruteMask(&g, &tb, brute);
         for (fast, brute, 0..) |f, b, id| {
             if (f != b) {
@@ -1018,7 +1053,7 @@ test "buildMask: the fast path agrees with the full walk at every byte of a docu
                 return error.MaskMismatch;
             }
         }
-        try testing.expect(try g.acceptByte(byte));
+        try testing.expect(g.acceptByte(byte));
     }
     try testing.expect(g.isComplete());
 }
@@ -1039,12 +1074,12 @@ test "buildMask: a step walks only tokens that can start in the current state" {
     defer testing.allocator.free(mask);
 
     // Structural state: only `{` can start a token.
-    var r = try buildMask(&g, &tb, mask);
+    var r = buildMask(&g, &tb, mask);
     try testing.expect(r.probed < 64);
     // String body: the quote-free majority is admitted without a walk.
-    for ("{\"name\":\"he") |b| try testing.expect(try g.acceptByte(b));
-    r = try buildMask(&g, &tb, mask);
-    try testing.expect(r.probed <= tb.string_body_other.len);
+    for ("{\"name\":\"he") |b| try testing.expect(g.acceptByte(b));
+    r = buildMask(&g, &tb, mask);
+    try testing.expect(r.probed <= tb.string_body_noquote.len + tb.string_body_quote.len);
     try testing.expect(r.allowed > tb.string_plain.len);
 }
 
@@ -1070,11 +1105,11 @@ test "buildMask: a multi-byte token fits a string's room by characters, and agre
     };
     const doc = "\"é日本\"";
     for (doc, 0..) |byte, i| {
-        _ = try buildMask(&g, &tb, fast);
+        _ = buildMask(&g, &tb, fast);
         try bruteMask(&g, &tb, brute);
         try testing.expectEqualSlices(bool, brute, fast);
         if (i == 1) try testing.expect(fast[nihon.?]);
-        try testing.expect(try g.acceptByte(byte));
+        try testing.expect(g.acceptByte(byte));
     }
     try testing.expect(g.isComplete());
 }
@@ -1096,10 +1131,10 @@ test "buildMask: maxLength: 0 rejects continuation-byte tokens and agrees with b
     var tb = try TokenBytes.init(tb_arena, pieces, 4);
     defer tb.deinit();
 
-    try testing.expect(try g.acceptByte('"'));
+    try testing.expect(g.acceptByte('"'));
     var mask: [5]bool = undefined;
     var brute: [5]bool = undefined;
-    _ = try buildMask(&g, &tb, &mask);
+    _ = buildMask(&g, &tb, &mask);
     try bruteMask(&g, &tb, &brute);
 
     try testing.expectEqualSlices(bool, &brute, &mask);
@@ -1259,13 +1294,13 @@ fn naiveStringBodyMask(grammar: *Grammar, tb: *const TokenBytes, mask: []bool) !
                 allowed += 1;
             }
         } else {
-            if (try probeToken(grammar, &snap, b)) {
+            if (probeToken(grammar, &snap, b)) {
                 mask[id] = true;
                 allowed += 1;
             }
         }
     }
-    try grammar.restoreFrom(snap);
+    grammar.restoreFrom(snap);
     return allowed;
 }
 
@@ -1365,10 +1400,10 @@ test "buildMask: SoA parity with naive charCount rule for unbounded and bounded 
         defer schema.deinit();
         var g = try Grammar.init(testing.allocator, &schema);
         defer g.deinit();
-        try testing.expect(try g.acceptByte('"'));
+        try testing.expect(g.acceptByte('"'));
         try testing.expectEqual(@as(?u32, std.math.maxInt(u32)), g.stringBodyRoom());
 
-        const res = try buildMask(&g, &tb, fast);
+        const res = buildMask(&g, &tb, fast);
         const naive_allowed = try naiveStringBodyMask(&g, &tb, naive);
         try bruteMask(&g, &tb, brute);
         try testing.expectEqualSlices(bool, naive, fast);
@@ -1387,7 +1422,7 @@ test "buildMask: SoA parity with naive charCount rule for unbounded and bounded 
         defer schema.deinit();
         var g = try Grammar.init(testing.allocator, &schema);
         defer g.deinit();
-        try testing.expect(try g.acceptByte('"'));
+        try testing.expect(g.acceptByte('"'));
 
         // Walk room from max_len down to 0 by feeding single ASCII characters.
         var step: u32 = 0;
@@ -1395,7 +1430,7 @@ test "buildMask: SoA parity with naive charCount rule for unbounded and bounded 
             const room = g.stringBodyRoom().?;
             try testing.expectEqual(max_len - step, room);
 
-            const res = try buildMask(&g, &tb, fast);
+            const res = buildMask(&g, &tb, fast);
             const naive_allowed = try naiveStringBodyMask(&g, &tb, naive);
             try bruteMask(&g, &tb, brute);
             try testing.expectEqualSlices(bool, naive, fast);
@@ -1415,7 +1450,7 @@ test "buildMask: SoA parity with naive charCount rule for unbounded and bounded 
             }
 
             if (step < max_len) {
-                try testing.expect(try g.acceptByte('x'));
+                try testing.expect(g.acceptByte('x'));
             }
         }
     }
@@ -1453,9 +1488,9 @@ test "buildMask: empty string_plain has max_plain_chars == 0 and matches bruteMa
         defer schema.deinit();
         var g = try Grammar.init(testing.allocator, &schema);
         defer g.deinit();
-        try testing.expect(try g.acceptByte('"'));
+        try testing.expect(g.acceptByte('"'));
 
-        const res = try buildMask(&g, &tb, &fast);
+        const res = buildMask(&g, &tb, &fast);
         const naive_allowed = try naiveStringBodyMask(&g, &tb, &naive);
         try bruteMask(&g, &tb, &brute);
         try testing.expectEqualSlices(bool, &naive, &fast);
@@ -1475,18 +1510,29 @@ fn verifyProbeSoAInvariants(tb: *const TokenBytes) !void {
 
     var cursor: u32 = 0;
 
-    // 1. string_body_other SoA entries occupy the front of `probe_bytes` sequentially.
-    const other_ids = tb.string_body_other.items(.id);
-    const other_offs = tb.string_body_other.items(.off);
-    const other_lens = tb.string_body_other.items(.len);
-    try testing.expectEqual(expected_body_other, tb.string_body_other.len);
-    try testing.expectEqual(tb.string_body_other.len, other_ids.len);
-    try testing.expectEqual(tb.string_body_other.len, other_offs.len);
-    try testing.expectEqual(tb.string_body_other.len, other_lens.len);
-    for (other_ids, other_offs, other_lens) |id, off, len| {
+    // 1. string_body_noquote then string_body_quote occupy the front of `probe_bytes` sequentially.
+    const nq_ids = tb.string_body_noquote.items(.id);
+    const nq_offs = tb.string_body_noquote.items(.off);
+    const nq_lens = tb.string_body_noquote.items(.len);
+    const q_ids = tb.string_body_quote.items(.id);
+    const q_offs = tb.string_body_quote.items(.off);
+    const q_lens = tb.string_body_quote.items(.len);
+    try testing.expectEqual(expected_body_other, tb.string_body_noquote.len + tb.string_body_quote.len);
+    for (nq_ids, nq_offs, nq_lens) |id, off, len| {
         const tok = tb.bytes[id].?;
         try testing.expect(!isStringPlain(tok));
         try testing.expect(canStartInStringBody(tok));
+        try testing.expect(std.mem.indexOfScalar(u8, tok, '"') == null);
+        try testing.expectEqual(cursor, off);
+        try testing.expectEqual(@as(u32, @intCast(tok.len)), len);
+        try testing.expectEqualSlices(u8, tok, tb.probe_bytes[off..][0..len]);
+        cursor += len;
+    }
+    for (q_ids, q_offs, q_lens) |id, off, len| {
+        const tok = tb.bytes[id].?;
+        try testing.expect(!isStringPlain(tok));
+        try testing.expect(canStartInStringBody(tok));
+        try testing.expect(std.mem.indexOfScalar(u8, tok, '"') != null);
         try testing.expectEqual(cursor, off);
         try testing.expectEqual(@as(u32, @intCast(tok.len)), len);
         try testing.expectEqualSlices(u8, tok, tb.probe_bytes[off..][0..len]);
@@ -1526,6 +1572,7 @@ fn verifyProbeSoAInvariants(tb: *const TokenBytes) !void {
         }
         const multi = tb.by_first_multi[b];
         const offs_table = tb.second_off[b];
+        const two_ends = tb.second_two_end[b];
         try testing.expectEqual(@as(u32, 0), offs_table[0]);
         try testing.expectEqual(@as(u32, @intCast(multi.len)), offs_table[SECOND_BYTES]);
         const ids = multi.items(.id);
@@ -1536,11 +1583,23 @@ fn verifyProbeSoAInvariants(tb: *const TokenBytes) !void {
         try testing.expectEqual(multi.len, lens.len);
         for (0..SECOND_BYTES) |c| {
             const lo = offs_table[c];
+            const two_end = two_ends[c];
             const hi = offs_table[c + 1];
-            try testing.expect(lo <= hi);
-            for (ids[lo..hi], offs[lo..hi], lens[lo..hi]) |id, off, len| {
+            try testing.expect(lo <= two_end and two_end <= hi);
+            for (ids[lo..two_end], offs[lo..two_end], lens[lo..two_end]) |id, off, len| {
                 const tok = tb.bytes[id].?;
-                try testing.expect(tok.len >= 2);
+                try testing.expectEqual(@as(usize, 2), tok.len);
+                try testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
+                try testing.expectEqual(@as(u8, @intCast(c)), tok[1]);
+                try testing.expectEqual(cursor, off);
+                try testing.expectEqual(@as(u32, 2), len);
+                try testing.expectEqualSlices(u8, tok, tb.probe_bytes[off..][0..len]);
+                cursor += len;
+                bucket_total += 1;
+            }
+            for (ids[two_end..hi], offs[two_end..hi], lens[two_end..hi]) |id, off, len| {
+                const tok = tb.bytes[id].?;
+                try testing.expect(tok.len >= 3);
                 try testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
                 try testing.expectEqual(@as(u8, @intCast(c)), tok[1]);
                 try testing.expectEqual(cursor, off);
@@ -1686,7 +1745,7 @@ test "TokenBytes ProbeToken SoA: probe_bytes layout, second_off ranges, and byte
         defer tb.deinit();
         try verifyProbeSoAInvariants(&tb);
         try testing.expectEqual(@as(usize, 0), tb.probe_bytes.len);
-        try testing.expectEqual(@as(usize, 0), tb.string_body_other.len);
+        try testing.expectEqual(@as(usize, 0), tb.string_body_noquote.len + tb.string_body_quote.len);
         try testing.expectEqual(@as(usize, 0), tb.string_plain.len);
     }
 }
@@ -1718,16 +1777,16 @@ test "buildMask: ProbeToken SoA bit-exact parity across JSON states, second clas
 
     const doc = "{\"ok\":false,\"num\":-12.5e+2,\"arr\":[0,1,23],\"mode\":\"fast\",\"text\":\"a\\\"b\\\\\\n\\u00e9日本\",\"nested\":{\"flag\":true}}";
     for (doc) |byte| {
-        const res = try buildMask(&g, &tb, fast);
+        const res = buildMask(&g, &tb, fast);
         try bruteMask(&g, &tb, brute);
         try testing.expectEqualSlices(bool, brute, fast);
         try testing.expectEqual(countMaskTrue(brute), res.allowed);
-        try testing.expect(try g.acceptByte(byte));
+        try testing.expect(g.acceptByte(byte));
     }
     try testing.expect(g.isComplete());
 
     // Final complete state (EOS allowed, trailing structural rejected).
-    const final_res = try buildMask(&g, &tb, fast);
+    const final_res = buildMask(&g, &tb, fast);
     try bruteMask(&g, &tb, brute);
     try testing.expectEqualSlices(bool, brute, fast);
     try testing.expectEqual(countMaskTrue(brute), final_res.allowed);
@@ -1784,13 +1843,13 @@ test "buildMask: empty buckets, single-only buckets, multi-only buckets, and dup
 
     const doc = "{\"a\":\"x\\n\",\"b\":true}";
     for (doc) |byte| {
-        const res = try buildMask(&g, &tb, &fast);
+        const res = buildMask(&g, &tb, &fast);
         try bruteMask(&g, &tb, &brute);
         try testing.expectEqualSlices(bool, &brute, &fast);
         try testing.expectEqual(countMaskTrue(&brute), res.allowed);
-        try testing.expect(try g.acceptByte(byte));
+        try testing.expect(g.acceptByte(byte));
     }
-    const final_res = try buildMask(&g, &tb, &fast);
+    const final_res = buildMask(&g, &tb, &fast);
     try bruteMask(&g, &tb, &brute);
     try testing.expectEqualSlices(bool, &brute, &fast);
     try testing.expectEqual(countMaskTrue(&brute), final_res.allowed);
@@ -1931,13 +1990,13 @@ test "canStartInStringBody & buildMask: prefilter drops provably-dead tokens, ke
 
     const doc = "{\"\\u006b\":\"hi\\n\\u00e9日本\",\"free\":[1,true,null]}";
     for (doc) |byte| {
-        const res = try buildMask(&g, &tb, fast);
+        const res = buildMask(&g, &tb, fast);
         try bruteMask(&g, &tb, brute);
         try testing.expectEqualSlices(bool, brute, fast);
         try testing.expectEqual(countMaskTrue(brute), res.allowed);
-        try testing.expect(try g.acceptByte(byte));
+        try testing.expect(g.acceptByte(byte));
     }
-    const final_res = try buildMask(&g, &tb, fast);
+    const final_res = buildMask(&g, &tb, fast);
     try bruteMask(&g, &tb, brute);
     try testing.expectEqualSlices(bool, brute, fast);
     try testing.expectEqual(countMaskTrue(brute), final_res.allowed);
@@ -1954,35 +2013,34 @@ test "buildMask: a bounded string body reuses the probed set for a room it alrea
     const vocab = try syntheticVocab(arena.allocator());
     var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
     defer tb.deinit();
-    try testing.expect(tb.string_body_other.len > 0);
+    const n_other: u32 = @intCast(tb.string_body_noquote.len + tb.string_body_quote.len);
+    const quotes: u32 = @intCast(tb.string_body_quote.len);
+    try testing.expect(n_other > 0);
+    try testing.expect(quotes > 0 and quotes < n_other);
 
     const fast = try testing.allocator.alloc(bool, vocab.len);
     defer testing.allocator.free(fast);
     const brute = try testing.allocator.alloc(bool, vocab.len);
     defer testing.allocator.free(brute);
 
-    var quotes: u32 = 0;
-    for (tb.string_body_other_quote) |q| quotes += @intFromBool(q);
-    try testing.expect(quotes > 0 and quotes < tb.string_body_other.len);
-
-    try testing.expect(try g.acceptByte('"'));
+    try testing.expect(g.acceptByte('"'));
     try testing.expectEqual(@as(?u32, 6), g.stringBodyRoom());
-    const cold = try buildMask(&g, &tb, fast);
-    try testing.expectEqual(@as(u32, @intCast(tb.string_body_other.len)), cold.probed);
-    const warm = try buildMask(&g, &tb, fast);
+    const cold = buildMask(&g, &tb, fast);
+    try testing.expectEqual(n_other, cold.probed);
+    const warm = buildMask(&g, &tb, fast);
     try testing.expectEqual(quotes, warm.probed);
     try testing.expectEqual(cold.allowed, warm.allowed);
     try bruteMask(&g, &tb, brute);
     try testing.expectEqualSlices(bool, brute, fast);
 
     // A second room fills a new slot and agrees with the full walk again.
-    try testing.expect(try g.acceptByte('a'));
+    try testing.expect(g.acceptByte('a'));
     try testing.expectEqual(@as(?u32, 5), g.stringBodyRoom());
-    const room5 = try buildMask(&g, &tb, fast);
-    try testing.expectEqual(@as(u32, @intCast(tb.string_body_other.len)), room5.probed);
+    const room5 = buildMask(&g, &tb, fast);
+    try testing.expectEqual(n_other, room5.probed);
     try bruteMask(&g, &tb, brute);
     try testing.expectEqualSlices(bool, brute, fast);
-    try testing.expectEqual(quotes, (try buildMask(&g, &tb, fast)).probed);
+    try testing.expectEqual(quotes, buildMask(&g, &tb, fast).probed);
     const hit = tb.string_body_cache.lookup(5) orelse return error.TestExpectedEqual;
     hit.release();
 }
@@ -2002,14 +2060,13 @@ test "buildMask: an unbounded string body caches under its own room and a minLen
     const brute = try testing.allocator.alloc(bool, vocab.len);
     defer testing.allocator.free(brute);
 
-    var quotes: u32 = 0;
-    for (tb.string_body_other_quote) |q| quotes += @intFromBool(q);
+    const quotes: u32 = @intCast(tb.string_body_quote.len);
+    const n_other: u32 = @intCast(tb.string_body_noquote.len + tb.string_body_quote.len);
 
-    try testing.expect(try g.acceptByte('"'));
+    try testing.expect(g.acceptByte('"'));
     try testing.expectEqual(@as(?u32, std.math.maxInt(u32)), g.stringBodyRoom());
-    const n_other: u32 = @intCast(tb.string_body_other.len);
-    try testing.expectEqual(n_other, (try buildMask(&g, &tb, fast)).probed);
-    try testing.expectEqual(quotes, (try buildMask(&g, &tb, fast)).probed);
+    try testing.expectEqual(n_other, buildMask(&g, &tb, fast).probed);
+    try testing.expectEqual(quotes, buildMask(&g, &tb, fast).probed);
     try bruteMask(&g, &tb, brute);
     try testing.expectEqualSlices(bool, brute, fast);
     const hit = tb.string_body_cache.lookup(std.math.maxInt(u32)) orelse return error.TestExpectedEqual;
@@ -2025,35 +2082,34 @@ test "buildMask: the room-keyed cache replaces old entries instead of wedging, a
     defer testing.allocator.free(fast);
     const brute = try testing.allocator.alloc(bool, vocab.len);
     defer testing.allocator.free(brute);
-    var quotes: u32 = 0;
-    for (tb.string_body_other_quote) |q| quotes += @intFromBool(q);
+    const quotes: u32 = @intCast(tb.string_body_quote.len);
 
     // Far more distinct rooms than slots: every step must still fill (and agree with the full walk).
     var schema = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":200}");
     defer schema.deinit();
     var g = try Grammar.init(testing.allocator, &schema);
     defer g.deinit();
-    try testing.expect(try g.acceptByte('"'));
+    try testing.expect(g.acceptByte('"'));
     for (0..StringBodyCache.slots * 3) |_| {
-        const res = try buildMask(&g, &tb, fast);
+        const res = buildMask(&g, &tb, fast);
         try testing.expect(res.probed > quotes);
         try bruteMask(&g, &tb, brute);
         try testing.expectEqualSlices(bool, brute, fast);
-        try testing.expect(try g.acceptByte('a'));
+        try testing.expect(g.acceptByte('a'));
     }
     // A different schema with the same room reuses the entry the first one left behind.
-    _ = try buildMask(&g, &tb, fast);
+    _ = buildMask(&g, &tb, fast);
     const room = g.stringBodyRoom().?;
     var other = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":200}");
     defer other.deinit();
     var g2 = try Grammar.init(testing.allocator, &other);
     defer g2.deinit();
-    try testing.expect(try g2.acceptByte('"'));
-    for (0..StringBodyCache.slots * 3) |_| try testing.expect(try g2.acceptByte('a'));
+    try testing.expect(g2.acceptByte('"'));
+    for (0..StringBodyCache.slots * 3) |_| try testing.expect(g2.acceptByte('a'));
     try testing.expectEqual(@as(?u32, room), g2.stringBodyRoom());
     const shared = tb.string_body_cache.lookup(room) orelse return error.TestExpectedEqual;
     shared.release();
-    try testing.expectEqual(quotes, (try buildMask(&g2, &tb, fast)).probed);
+    try testing.expectEqual(quotes, buildMask(&g2, &tb, fast).probed);
     try bruteMask(&g2, &tb, brute);
     try testing.expectEqualSlices(bool, brute, fast);
 }
@@ -2067,26 +2123,62 @@ test "StringBodyCache: a pinned slot is never rewritten, and a collision after r
     defer schema.deinit();
     var g = try Grammar.init(testing.allocator, &schema);
     defer g.deinit();
-    try testing.expect(try g.acceptByte('"'));
+    try testing.expect(g.acceptByte('"'));
     var snap: Grammar.Snapshot = undefined;
-    try g.snapshotInto(&snap);
-    defer g.discardSnapshotPtr(&snap);
+    g.snapshotIntoSlot(0, &snap);
 
     const cache = tb.string_body_cache;
-    const offs = tb.string_body_other.items(.off);
-    const lens = tb.string_body_other.items(.len);
+    const offs = tb.string_body_noquote.items(.off);
+    const lens = tb.string_body_noquote.items(.len);
     var probed: u32 = 0;
-    const first = (try cache.fill(3, offs, lens, tb.string_body_other_quote, tb.probe_bytes, &g, &snap, &probed)).?;
+    const first = cache.fill(3, offs, lens, tb.probe_bytes, &g, &snap, &probed).?;
     // Same slot (3 + slots), pinned by `first`: the filler must back off and leave room 3 intact.
     const clash: u32 = 3 + StringBodyCache.slots;
-    try testing.expect((try cache.fill(clash, offs, lens, tb.string_body_other_quote, tb.probe_bytes, &g, &snap, &probed)) == null);
+    try testing.expect(cache.fill(clash, offs, lens, tb.probe_bytes, &g, &snap, &probed) == null);
     first.release();
     try testing.expect(cache.lookup(clash) == null);
     const hit3 = cache.lookup(3) orelse return error.TestExpectedEqual;
     hit3.release();
-    const second = (try cache.fill(clash, offs, lens, tb.string_body_other_quote, tb.probe_bytes, &g, &snap, &probed)).?;
+    const second = cache.fill(clash, offs, lens, tb.probe_bytes, &g, &snap, &probed).?;
     second.release();
     try testing.expect(cache.lookup(3) == null);
     const hit = cache.lookup(clash) orelse return error.TestExpectedEqual;
     hit.release();
+}
+
+test "buildMask: deep recursive seen_heap (> 8 words) and padded-vocab mask preserve tail and match bruteMask" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    const vocab = try syntheticVocab(arena.allocator());
+    var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
+    defer tb.deinit();
+
+    var schema = try parseSchema(a, "{\"type\":\"object\",\"properties\":{\"a\":{\"$ref\":\"#\"},\"b\":{\"type\":\"string\",\"maxLength\":5}},\"additionalProperties\":false}");
+    defer schema.deinit();
+    var g = try Grammar.init(a, &schema);
+    defer g.deinit();
+    try testing.expect(g.seen_heap != null);
+
+    // Allocate padded mask longer than tb.bytes.len with pre-zeroed tail.
+    const pad_len = vocab.len + 17;
+    const padded = try a.alloc(bool, pad_len);
+    defer a.free(padded);
+    @memset(padded, false);
+    const brute = try a.alloc(bool, vocab.len);
+    defer a.free(brute);
+
+    // Descend 12 levels deep (12 seen words > 8 inline cap) so all 3 snapshot slots exercise seen_heap.
+    for (0..12) |_| {
+        for ("{\"a\":") |ch| try testing.expect(g.acceptByte(ch));
+    }
+    try testing.expect(g.seen_len == 12);
+
+    // Probe non-string and string-body states at depth 12.
+    for ("{\"b\":\"hi\"}") |ch| {
+        _ = buildMask(&g, &tb, padded);
+        try bruteMask(&g, &tb, brute);
+        try testing.expectEqualSlices(bool, brute, padded[0..vocab.len]);
+        for (padded[vocab.len..]) |tail_bit| try testing.expect(!tail_bit);
+        try testing.expect(g.acceptByte(ch));
+    }
 }

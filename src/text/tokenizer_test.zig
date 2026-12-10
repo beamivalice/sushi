@@ -2548,3 +2548,46 @@ test "T7 tokenizer_unicode: 2-stage BMP LUT + supplementary tail + fused ruleWor
         }
     }
 }
+
+test "Tokenizer.tokenHasNewline: L1 bitset bit-exact parity across word boundaries, gaps, and mutated fallback" {
+    const a = testing.allocator;
+    var tok = Tokenizer.initEmpty(a);
+    defer deinitTestTokenizer(&tok);
+
+    // Populate tokens spanning multiple 64-bit bitset words, with gaps and mixed newline/non-newline tokens.
+    const entries = [_]struct { id: u32, text: []const u8, nl: bool }{
+        .{ .id = 0, .text = "hello", .nl = false },
+        .{ .id = 1, .text = "\u{010A}", .nl = true },
+        .{ .id = 63, .text = "end\u{010A}", .nl = true },
+        .{ .id = 64, .text = "\u{010A}start", .nl = true },
+        .{ .id = 65, .text = "plain", .nl = false },
+        .{ .id = 127, .text = "mid\u{010A}dle", .nl = true },
+        .{ .id = 128, .text = "no_nl", .nl = false },
+        .{ .id = 255, .text = "\u{010A}\u{010A}", .nl = true },
+        .{ .id = 256, .text = "tail", .nl = false },
+    };
+    for (entries) |e| try tok.id_to_token.put(e.id, e.text);
+
+    // Before indexSpecials(): unindexed fallback matches directly.
+    try testing.expectEqual(@as(usize, 0), tok.newline_vocab);
+    for (0..300) |id_usize| {
+        const id: u32 = @intCast(id_usize);
+        const ref = if (tok.id_to_token.get(id)) |t| std.mem.indexOf(u8, t, "\u{010A}") != null else false;
+        try testing.expectEqual(ref, tok.tokenHasNewline(id));
+    }
+
+    // After indexSpecials(): L1 bitset is active and agrees on every id (hits, gaps, out-of-range).
+    try tok.indexSpecials();
+    try testing.expectEqual(@as(usize, 257), tok.newline_vocab);
+    try testing.expectEqual(@as(usize, 5), tok.newline_bits.len);
+    for (0..320) |id_usize| {
+        const id: u32 = @intCast(id_usize);
+        const ref = if (tok.id_to_token.get(id)) |t| std.mem.indexOf(u8, t, "\u{010A}") != null else false;
+        try testing.expectEqual(ref, tok.tokenHasNewline(id));
+    }
+
+    // If a test mutates id_to_token after indexSpecials(), count mismatch falls back seamlessly.
+    try tok.id_to_token.put(299, "late\u{010A}");
+    try testing.expect(tok.tokenHasNewline(299));
+    try testing.expect(!tok.tokenHasNewline(298));
+}

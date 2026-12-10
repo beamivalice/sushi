@@ -101,6 +101,10 @@ pub const Prepared = struct {
     up: mlx.mlx_array = .{ .ctx = null },
     down: mlx.mlx_array = .{ .ctx = null },
     remapped: []u16,
+    /// Pool slot index in `remapped_owner.remapped_pool` when `remapped` was served inline
+    /// (zero heap allocation for `K <= 32`); `null` when heap-allocated via `allocator`.
+    remapped_slot: ?u8 = null,
+    remapped_owner: ?*Engine = null,
     raw_gate_up: mlx.mlx_array = .{ .ctx = null },
     raw_down: mlx.mlx_array = .{ .ctx = null },
     quant_raw: [quant.component_count]mlx.mlx_array = @splat(.{ .ctx = null }),
@@ -129,6 +133,17 @@ pub const Prepared = struct {
         self.deinit();
     }
 
+    pub fn freeRemapped(self: *Prepared) void {
+        if (self.remapped_slot) |slot| {
+            self.remapped_owner.?.releaseRemappedSlot(slot);
+            self.remapped_slot = null;
+            self.remapped_owner = null;
+        } else {
+            self.allocator.free(self.remapped);
+        }
+        self.remapped = &.{};
+    }
+
     pub fn deinit(self: *Prepared) void {
         if (self.gate.ctx != null) _ = mlx.mlx_array_free(self.gate);
         if (self.up.ctx != null) _ = mlx.mlx_array_free(self.up);
@@ -154,7 +169,7 @@ pub const Prepared = struct {
             bank.deinit();
             self.allocator.destroy(bank);
         }
-        self.allocator.free(self.remapped);
+        self.freeRemapped();
         self.* = undefined;
     }
 };
@@ -222,6 +237,9 @@ pub const Engine = struct {
     /// Reused per-route buffers for host routes (`prepareSlab`, `prepareGrouped`, `prepareSplit`, `prepareBorrowed`).
     route_scratch: RouteScratch = .{},
     fill_scratch: FillScratch = .{},
+    /// Inline fixed pool for decode `Prepared.remapped` (`K <= 32`), avoiding per-layer heap alloc/free.
+    remapped_pool: [remapped_pool_slots][remapped_inline_cap]u16 = undefined,
+    remapped_pool_free: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
     copy_ns_total: u64 = 0,
     copy_bytes_total: u64 = 0,
     /// Wide routes whose fill the caller staged (`prepareHostStaged`).
@@ -263,6 +281,45 @@ pub const Engine = struct {
     prefill_task: ?*PrefillTask = null,
     prefill_prep: ?Prepared = null,
     prefill_spans: ?[]io_mod.FillSpan = null,
+
+    pub const remapped_inline_cap: usize = 32;
+    pub const remapped_pool_slots: usize = 32;
+
+    pub const RemappedBuf = struct {
+        slice: []u16,
+        slot: ?u8,
+    };
+
+    pub fn allocRemapped(self: *Engine, len: usize) !RemappedBuf {
+        if (len <= remapped_inline_cap) {
+            var free = self.remapped_pool_free.load(.acquire);
+            while (free != 0) {
+                const slot: u5 = @intCast(@ctz(free));
+                const next = free & ~(@as(u32, 1) << slot);
+                if (self.remapped_pool_free.cmpxchgWeak(free, next, .acq_rel, .acquire)) |actual| {
+                    free = actual;
+                } else {
+                    return .{ .slice = self.remapped_pool[slot][0..len], .slot = slot };
+                }
+            }
+        }
+        return .{ .slice = try self.allocator.alloc(u16, len), .slot = null };
+    }
+
+    pub fn releaseRemappedBuf(self: *Engine, buf: RemappedBuf) void {
+        if (buf.slot) |slot| {
+            self.releaseRemappedSlot(slot);
+        } else {
+            self.allocator.free(buf.slice);
+        }
+    }
+
+    pub fn releaseRemappedSlot(self: *Engine, slot: u8) void {
+        std.debug.assert(slot < remapped_pool_slots);
+        const bit: u32 = @as(u32, 1) << @intCast(slot);
+        const prev = self.remapped_pool_free.fetchOr(bit, .release);
+        std.debug.assert((prev & bit) == 0);
+    }
 
     pub const SpecRoute = spec_mod.SpecRoute;
     pub const GroupedSpec = spec_mod.GroupedSpec;

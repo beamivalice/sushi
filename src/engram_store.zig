@@ -413,6 +413,11 @@ pub const RowCache = struct {
     filter_resets: u64 = 0,
     admit_rejects: u64 = 0,
     empty_slots: usize = 0,
+    nsets: u32,
+    nsets_mask: u32,
+    nsets_rcp: u64,
+    nsets_shift: u6,
+    nsets_pow2: bool,
     wl: u32,
     sl: u32,
     tick: u32 = 0,
@@ -462,6 +467,11 @@ pub const RowCache = struct {
         const filter_bits = doorkeeperBitsFor(n);
         const filter_words: usize = @intCast(filter_bits / 64);
         const gen_bits = filter_bits / 2;
+        const nsets: u32 = @intCast(n / WAYS);
+        const nsets_pow2 = std.math.isPowerOfTwo(nsets);
+        const nsets_mask: u32 = if (nsets_pow2) nsets - 1 else 0;
+        const nsets_shift: u6 = if (nsets_pow2) 0 else @intCast(31 - @clz(nsets));
+        const nsets_rcp: u64 = if (nsets_pow2) 0 else (@as(u64, 1) << (@as(u6, 32) + nsets_shift)) / @as(u64, nsets);
         var self: RowCache = .{
             .gpa = gpa,
             .keys = &.{},
@@ -471,6 +481,11 @@ pub const RowCache = struct {
             .filter = &.{},
             .filter_mask = gen_bits - 1,
             .empty_slots = n,
+            .nsets = nsets,
+            .nsets_mask = nsets_mask,
+            .nsets_rcp = nsets_rcp,
+            .nsets_shift = nsets_shift,
+            .nsets_pow2 = nsets_pow2,
             .wl = wl,
             .sl = sl,
         };
@@ -515,12 +530,15 @@ pub const RowCache = struct {
         self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
     }
 
-    /// Fibonacci hash-mixed set index eliminating power-of-2 set collapse on strided/aligned row IDs.
-    inline fn setIndex(self: *const RowCache, id: u32) usize {
-        const nsets = self.keys.len / WAYS;
+    /// Fibonacci hash-mixed set index via power-of-2 mask or exact 32-bit reciprocal (zero `udiv`,
+    /// bit-exact parity with `@as(usize, spread) % nsets`).
+    pub inline fn setIndex(self: *const RowCache, id: u32) usize {
         const mixed: u32 = id *% 0x9E37_79B1;
         const spread: u32 = mixed ^ (mixed >> 16);
-        return @as(usize, spread) % nsets;
+        if (self.nsets_pow2) return @as(usize, spread & self.nsets_mask);
+        const q: u64 = ((@as(u64, spread) * self.nsets_rcp) >> 32) >> self.nsets_shift;
+        const r: u64 = @as(u64, spread) - q * @as(u64, self.nsets);
+        return @intCast(if (r >= self.nsets) r - self.nsets else r);
     }
 
     fn set(self: *const RowCache, id: u32) usize {
@@ -563,18 +581,35 @@ pub const RowCache = struct {
         return .full;
     }
 
+    /// Exact comptime reciprocals for `(@as(u64, dist) << 8) / (freq + 1)` across all 24-bit `dist`
+    /// and 8-bit `freq`: `(@as(u64, dist) * victim_rcp[freq]) >> 32` is bit-exact with zero `udiv`
+    /// and never overflows `u64` (`(2^24 - 1) * 2^40 < 2^64`).
+    const victim_rcp: [256]u64 = blk: {
+        @setEvalBranchQuota(2000);
+        var tbl: [256]u64 = undefined;
+        for (0..256) |freq| {
+            const d: u64 = freq + 1;
+            tbl[freq] = ((@as(u64, 1) << 40) + d - 1) / d;
+        }
+        break :blk tbl;
+    };
+
+    inline fn victimScore(now: u32, packed_age: u32) u64 {
+        const dist: u64 = (now -% (packed_age & AGE_TICK_MASK)) & AGE_TICK_MASK;
+        const freq: usize = packed_age >> AGE_FREQ_SHIFT;
+        return (dist * victim_rcp[freq]) >> 32;
+    }
+
     /// Returns the lowest-index slot in `base..base + WAYS` with the highest frequency-weighted eviction score
     /// `(24-bit wrapping recency distance << 8) / (8-bit LFU freq + 1)`. Reduces to exact 24-bit LRU on equal freq.
     fn oldestVictim(self: *const RowCache, base: usize) usize {
         const now: u32 = self.tick & AGE_TICK_MASK;
+        const ages = self.ages[base..][0..WAYS];
         var best_lane: usize = 0;
-        var best_score: u64 = 0;
-        for (0..WAYS) |lane| {
-            const packed_age = self.ages[base + lane];
-            const dist: u32 = (now -% (packed_age & AGE_TICK_MASK)) & AGE_TICK_MASK;
-            const freq: u64 = @as(u64, packed_age >> AGE_FREQ_SHIFT);
-            const score: u64 = (@as(u64, dist) << 8) / (freq + 1);
-            if (lane == 0 or score > best_score) {
+        var best_score: u64 = victimScore(now, ages[0]);
+        inline for (1..WAYS) |lane| {
+            const score = victimScore(now, ages[lane]);
+            if (score > best_score) {
                 best_score = score;
                 best_lane = lane;
             }
@@ -690,6 +725,45 @@ pub const RowCache = struct {
         return !probe.missed.load(.monotonic);
     }
 
+    const ScaleMode = enum { none, inline_s, ram_s };
+
+    inline fn scaleMode(self: *const RowCache, sdim: u32) ScaleMode {
+        if (self.sl > 0) return .inline_s;
+        if (sdim > 0) return .ram_s;
+        return .none;
+    }
+
+    fn probeSerialSlotsMode(
+        self: *const RowCache,
+        comptime do_prefetch: bool,
+        comptime check_ram_scale: bool,
+        ids: []const u32,
+        slots: []u32,
+        max_scale_id: usize,
+    ) bool {
+        if (comptime do_prefetch) {
+            const pre_end = ids.len - PREFETCH_DIST;
+            for (ids[0..pre_end], slots[0..pre_end], 0..) |id, *slot_out, i| {
+                self.prefetchKeySet(ids[i + PREFETCH_DIST]);
+                const slot = self.find(id) orelse return false;
+                if (comptime check_ram_scale) if (id >= max_scale_id) return false;
+                slot_out.* = @intCast(slot);
+            }
+            for (ids[pre_end..], slots[pre_end..]) |id, *slot_out| {
+                const slot = self.find(id) orelse return false;
+                if (comptime check_ram_scale) if (id >= max_scale_id) return false;
+                slot_out.* = @intCast(slot);
+            }
+            return true;
+        }
+        for (ids, slots) |id, *slot_out| {
+            const slot = self.find(id) orelse return false;
+            if (comptime check_ram_scale) if (id >= max_scale_id) return false;
+            slot_out.* = @intCast(slot);
+        }
+        return true;
+    }
+
     inline fn probeSerialSlotsLocked(
         self: *const RowCache,
         comptime do_prefetch: bool,
@@ -698,18 +772,11 @@ pub const RowCache = struct {
         scales_ram: ?[]const u8,
         sdim: u32,
     ) bool {
-        for (ids, slots, 0..) |id, *slot_out, i| {
-            if (comptime do_prefetch) {
-                if (i + PREFETCH_DIST < ids.len) self.prefetchKeySet(ids[i + PREFETCH_DIST]);
-            }
-            const slot = self.find(id) orelse return false;
-            if (sdim > 0 and self.sl == 0) {
-                const need_end = (@as(u64, id) + 1) * @as(u64, sdim);
-                if (need_end > scales_ram.?.len) return false;
-            }
-            slot_out.* = @intCast(slot);
+        if (sdim > 0 and self.sl == 0) {
+            const max_scale_id = scales_ram.?.len / sdim;
+            return self.probeSerialSlotsMode(do_prefetch, true, ids, slots, max_scale_id);
         }
-        return true;
+        return self.probeSerialSlotsMode(do_prefetch, false, ids, slots, 0);
     }
 
     fn probeAllSlotsLocked(
@@ -726,45 +793,104 @@ pub const RowCache = struct {
             }
             return self.probeSerialSlotsLocked(false, ids, slots, scales_ram, sdim);
         }
+        const check_ram = sdim > 0 and self.sl == 0;
+        const max_scale_id: usize = if (check_ram) scales_ram.?.len / sdim else 0;
         const Probe = struct {
             missed: std.atomic.Value(bool) align(2 * std.atomic.cache_line) = .init(false),
             cache: *const RowCache align(std.atomic.cache_line),
             ids: []const u32,
             slots: []u32,
-            scales_ram: ?[]const u8,
-            sdim: u32,
+            max_scale_id: usize,
+            check_ram: bool,
+
+            fn scan(p: *@This(), comptime do_prefetch: bool, comptime check_ram_scale: bool, slice: []const u32, slot_slice: []u32) void {
+                if (comptime do_prefetch) {
+                    const pre_end = slice.len - PREFETCH_DIST;
+                    for (slice[0..pre_end], slot_slice[0..pre_end], 0..) |id, *slot_out, idx| {
+                        if (p.missed.load(.monotonic)) return;
+                        p.cache.prefetchKeySet(slice[idx + PREFETCH_DIST]);
+                        const slot = p.cache.find(id) orelse return p.missed.store(true, .monotonic);
+                        if (comptime check_ram_scale) if (id >= p.max_scale_id) return p.missed.store(true, .monotonic);
+                        slot_out.* = @intCast(slot);
+                    }
+                    for (slice[pre_end..], slot_slice[pre_end..]) |id, *slot_out| {
+                        if (p.missed.load(.monotonic)) return;
+                        const slot = p.cache.find(id) orelse return p.missed.store(true, .monotonic);
+                        if (comptime check_ram_scale) if (id >= p.max_scale_id) return p.missed.store(true, .monotonic);
+                        slot_out.* = @intCast(slot);
+                    }
+                    return;
+                }
+                for (slice, slot_slice) |id, *slot_out| {
+                    if (p.missed.load(.monotonic)) return;
+                    const slot = p.cache.find(id) orelse return p.missed.store(true, .monotonic);
+                    if (comptime check_ram_scale) if (id >= p.max_scale_id) return p.missed.store(true, .monotonic);
+                    slot_out.* = @intCast(slot);
+                }
+            }
+
             fn run(p: *@This(), part: usize, nparts: usize) void {
                 const lo = part * p.ids.len / nparts;
                 const hi = (part + 1) * p.ids.len / nparts;
                 const slice = p.ids[lo..hi];
                 const slot_slice = p.slots[lo..hi];
-                if (p.cache.keys.len >= PREFETCH_MIN_KEYS and slice.len > PREFETCH_DIST) {
-                    for (slice, slot_slice, 0..) |id, *slot_out, idx| {
-                        if (p.missed.load(.monotonic)) return;
-                        if (idx + PREFETCH_DIST < slice.len) p.cache.prefetchKeySet(slice[idx + PREFETCH_DIST]);
-                        const slot = p.cache.find(id) orelse return p.missed.store(true, .monotonic);
-                        if (p.sdim > 0 and p.cache.sl == 0) {
-                            const need_end = (@as(u64, id) + 1) * @as(u64, p.sdim);
-                            if (need_end > p.scales_ram.?.len) return p.missed.store(true, .monotonic);
-                        }
-                        slot_out.* = @intCast(slot);
-                    }
+                const do_pre = p.cache.keys.len >= PREFETCH_MIN_KEYS and slice.len > PREFETCH_DIST;
+                if (do_pre) {
+                    if (p.check_ram) p.scan(true, true, slice, slot_slice) else p.scan(true, false, slice, slot_slice);
                 } else {
-                    for (slice, slot_slice) |id, *slot_out| {
-                        if (p.missed.load(.monotonic)) return;
-                        const slot = p.cache.find(id) orelse return p.missed.store(true, .monotonic);
-                        if (p.sdim > 0 and p.cache.sl == 0) {
-                            const need_end = (@as(u64, id) + 1) * @as(u64, p.sdim);
-                            if (need_end > p.scales_ram.?.len) return p.missed.store(true, .monotonic);
-                        }
-                        slot_out.* = @intCast(slot);
-                    }
+                    if (p.check_ram) p.scan(false, true, slice, slot_slice) else p.scan(false, false, slice, slot_slice);
                 }
             }
         };
-        var probe: Probe = .{ .cache = self, .ids = ids, .slots = slots, .scales_ram = scales_ram, .sdim = sdim };
+        var probe: Probe = .{ .cache = self, .ids = ids, .slots = slots, .max_scale_id = max_scale_id, .check_ram = check_ram };
         fanOut(parts, &probe, Probe.run);
         return !probe.missed.load(.monotonic);
+    }
+
+    fn copyFromSlotsSerialMode(
+        self: *RowCache,
+        comptime do_prefetch: bool,
+        comptime has_w: bool,
+        comptime mode: ScaleMode,
+        ids: []const u32,
+        slots: []const u32,
+        w: []u8,
+        s: []u8,
+        ram: []const u8,
+        sdim: u32,
+    ) void {
+        const wl = self.wl;
+        const sl = self.sl;
+        var tick = self.tick;
+        const pre_end: usize = if (comptime do_prefetch and has_w) ids.len - PREFETCH_DIST else 0;
+        if (comptime do_prefetch and has_w) {
+            for (ids[0..pre_end], slots[0..pre_end], 0..) |id, slot32, i| {
+                const next_slot: usize = slots[i + PREFETCH_DIST];
+                @prefetch(&self.w[next_slot * wl], .{ .rw = .read, .locality = 1, .cache = .data });
+                const slot: usize = slot32;
+                tick = (tick +% 1) & AGE_TICK_MASK;
+                self.ages[slot] = bumpPackedAge(self.ages[slot], tick);
+                io_util.fastCopy(w[i * wl ..][0..wl], self.w[slot * wl ..][0..wl]);
+                switch (comptime mode) {
+                    .inline_s => io_util.fastCopy(s[i * sl ..][0..sl], self.s[slot * sl ..][0..sl]),
+                    .ram_s => io_util.fastCopy(s[i * sdim ..][0..sdim], ram[@as(usize, id) * sdim ..][0..sdim]),
+                    .none => {},
+                }
+            }
+        }
+        for (ids[pre_end..], slots[pre_end..], pre_end..) |id, slot32, i| {
+            const slot: usize = slot32;
+            tick = (tick +% 1) & AGE_TICK_MASK;
+            self.ages[slot] = bumpPackedAge(self.ages[slot], tick);
+            if (comptime has_w) io_util.fastCopy(w[i * wl ..][0..wl], self.w[slot * wl ..][0..wl]);
+            switch (comptime mode) {
+                .inline_s => io_util.fastCopy(s[i * sl ..][0..sl], self.s[slot * sl ..][0..sl]),
+                .ram_s => io_util.fastCopy(s[i * sdim ..][0..sdim], ram[@as(usize, id) * sdim ..][0..sdim]),
+                .none => {},
+            }
+        }
+        self.tick = tick;
+        self.hits += ids.len;
     }
 
     inline fn copyFromSlotsSerialLocked(
@@ -777,28 +903,21 @@ pub const RowCache = struct {
         scales_ram: ?[]const u8,
         sdim: u32,
     ) void {
-        const wl = self.wl;
-        const sl = self.sl;
-        var tick = self.tick;
-        for (ids, slots, 0..) |id, slot32, i| {
-            if (comptime do_prefetch) {
-                if (wl > 0 and i + PREFETCH_DIST < slots.len) {
-                    const next_slot: usize = slots[i + PREFETCH_DIST];
-                    @prefetch(&self.w[next_slot * wl], .{ .rw = .read, .locality = 1, .cache = .data });
-                }
+        const mode = self.scaleMode(sdim);
+        const ram: []const u8 = if (mode == .ram_s) scales_ram.? else &.{};
+        if (self.wl > 0) {
+            switch (mode) {
+                .none => self.copyFromSlotsSerialMode(do_prefetch, true, .none, ids, slots, w, s, ram, sdim),
+                .inline_s => self.copyFromSlotsSerialMode(do_prefetch, true, .inline_s, ids, slots, w, s, ram, sdim),
+                .ram_s => self.copyFromSlotsSerialMode(do_prefetch, true, .ram_s, ids, slots, w, s, ram, sdim),
             }
-            const slot: usize = slot32;
-            tick = (tick +% 1) & AGE_TICK_MASK;
-            self.ages[slot] = bumpPackedAge(self.ages[slot], tick);
-            if (wl > 0) io_util.fastCopy(w[i * wl ..][0..wl], self.w[slot * wl ..][0..wl]);
-            if (sl > 0) {
-                io_util.fastCopy(s[i * sl ..][0..sl], self.s[slot * sl ..][0..sl]);
-            } else if (sdim > 0) {
-                io_util.fastCopy(s[i * sdim ..][0..sdim], scales_ram.?[@as(usize, id) * sdim ..][0..sdim]);
+        } else {
+            switch (mode) {
+                .none => self.copyFromSlotsSerialMode(do_prefetch, false, .none, ids, slots, w, s, ram, sdim),
+                .inline_s => self.copyFromSlotsSerialMode(do_prefetch, false, .inline_s, ids, slots, w, s, ram, sdim),
+                .ram_s => self.copyFromSlotsSerialMode(do_prefetch, false, .ram_s, ids, slots, w, s, ram, sdim),
             }
         }
-        self.tick = tick;
-        self.hits += ids.len;
     }
 
     fn copyFromSlotsLocked(
@@ -820,35 +939,70 @@ pub const RowCache = struct {
             return;
         }
         const base_tick = self.tick;
+        const mode = self.scaleMode(sdim);
+        const ram_slice: []const u8 = if (mode == .ram_s) scales_ram.? else &.{};
         const Copy = struct {
             cache: *RowCache,
             ids: []const u32,
             slots: []const u32,
             w: []u8,
             s: []u8,
-            scales_ram: ?[]const u8,
+            ram: []const u8,
             sdim: u32,
+            mode: ScaleMode,
             base_tick: u32,
-            inline fn copySlice(c: *const @This(), comptime do_prefetch: bool, slice: []const u32, slot_slice: []const u32, lo: usize) void {
+            fn copySliceMode(
+                c: *const @This(),
+                comptime do_prefetch: bool,
+                comptime has_w: bool,
+                comptime smode: ScaleMode,
+                slice: []const u32,
+                slot_slice: []const u32,
+                lo: usize,
+            ) void {
                 const wl = c.cache.wl;
                 const sl = c.cache.sl;
-                for (slice, slot_slice, lo.., 0..) |id, slot32, i, idx| {
-                    if (comptime do_prefetch) {
-                        if (wl > 0 and idx + PREFETCH_DIST < slot_slice.len) {
-                            const next_slot: usize = slot_slice[idx + PREFETCH_DIST];
-                            @prefetch(&c.cache.w[next_slot * wl], .{ .rw = .read, .locality = 1, .cache = .data });
+                const pre_end: usize = if (comptime do_prefetch and has_w) slice.len - PREFETCH_DIST else 0;
+                if (comptime do_prefetch and has_w) {
+                    for (slice[0..pre_end], slot_slice[0..pre_end], lo.., 0..) |id, slot32, i, idx| {
+                        const next_slot: usize = slot_slice[idx + PREFETCH_DIST];
+                        @prefetch(&c.cache.w[next_slot * wl], .{ .rw = .read, .locality = 1, .cache = .data });
+                        const slot: usize = slot32;
+                        io_util.fastCopy(c.w[i * wl ..][0..wl], c.cache.w[slot * wl ..][0..wl]);
+                        switch (comptime smode) {
+                            .inline_s => io_util.fastCopy(c.s[i * sl ..][0..sl], c.cache.s[slot * sl ..][0..sl]),
+                            .ram_s => io_util.fastCopy(c.s[i * c.sdim ..][0..c.sdim], c.ram[@as(usize, id) * c.sdim ..][0..c.sdim]),
+                            .none => {},
                         }
                     }
+                }
+                for (slice[pre_end..], slot_slice[pre_end..], lo + pre_end..) |id, slot32, i| {
                     const slot: usize = slot32;
-                    if (wl > 0) io_util.fastCopy(c.w[i * wl ..][0..wl], c.cache.w[slot * wl ..][0..wl]);
-                    if (sl > 0) {
-                        io_util.fastCopy(c.s[i * sl ..][0..sl], c.cache.s[slot * sl ..][0..sl]);
-                    } else if (c.sdim > 0) {
-                        io_util.fastCopy(c.s[i * c.sdim ..][0..c.sdim], c.scales_ram.?[@as(usize, id) * c.sdim ..][0..c.sdim]);
+                    if (comptime has_w) io_util.fastCopy(c.w[i * wl ..][0..wl], c.cache.w[slot * wl ..][0..wl]);
+                    switch (comptime smode) {
+                        .inline_s => io_util.fastCopy(c.s[i * sl ..][0..sl], c.cache.s[slot * sl ..][0..sl]),
+                        .ram_s => io_util.fastCopy(c.s[i * c.sdim ..][0..c.sdim], c.ram[@as(usize, id) * c.sdim ..][0..c.sdim]),
+                        .none => {},
+                    }
+                }
+            }
+            inline fn copySlice(c: *const @This(), comptime do_prefetch: bool, slice: []const u32, slot_slice: []const u32, lo: usize) void {
+                if (c.cache.wl > 0) {
+                    switch (c.mode) {
+                        .none => c.copySliceMode(do_prefetch, true, .none, slice, slot_slice, lo),
+                        .inline_s => c.copySliceMode(do_prefetch, true, .inline_s, slice, slot_slice, lo),
+                        .ram_s => c.copySliceMode(do_prefetch, true, .ram_s, slice, slot_slice, lo),
+                    }
+                } else {
+                    switch (c.mode) {
+                        .none => c.copySliceMode(do_prefetch, false, .none, slice, slot_slice, lo),
+                        .inline_s => c.copySliceMode(do_prefetch, false, .inline_s, slice, slot_slice, lo),
+                        .ram_s => c.copySliceMode(do_prefetch, false, .ram_s, slice, slot_slice, lo),
                     }
                 }
             }
             fn run(c: *const @This(), part: usize, nparts: usize) void {
+                std.debug.assert(std.math.isPowerOfTwo(nparts));
                 const lo = part * c.ids.len / nparts;
                 const hi = (part + 1) * c.ids.len / nparts;
                 const slice = c.ids[lo..hi];
@@ -858,15 +1012,16 @@ pub const RowCache = struct {
                 } else {
                     c.copySlice(false, slice, slot_slice, lo);
                 }
+                const part_mask = nparts - 1;
                 for (c.slots, 1..) |slot32, step| {
                     const slot: usize = slot32;
-                    if ((slot >> 3) % nparts == part) {
+                    if (((slot >> 3) & part_mask) == part) {
                         c.cache.ages[slot] = bumpPackedAge(c.cache.ages[slot], c.base_tick +% @as(u32, @truncate(step)));
                     }
                 }
             }
         };
-        const copy: Copy = .{ .cache = self, .ids = ids, .slots = slots, .w = w, .s = s, .scales_ram = scales_ram, .sdim = sdim, .base_tick = base_tick };
+        const copy: Copy = .{ .cache = self, .ids = ids, .slots = slots, .w = w, .s = s, .ram = ram_slice, .sdim = sdim, .mode = mode, .base_tick = base_tick };
         fanOut(parts, &copy, Copy.run);
         self.tick = (base_tick +% @as(u32, @truncate(ids.len))) & AGE_TICK_MASK;
         self.hits += ids.len;
@@ -976,6 +1131,73 @@ pub const RowCache = struct {
         return .{ .w = w, .s = sc };
     }
 
+    fn lookupWithScalesMode(
+        self: *RowCache,
+        comptime do_prefetch: bool,
+        comptime has_w: bool,
+        comptime mode: ScaleMode,
+        ids: []const u32,
+        w: []u8,
+        s: []u8,
+        missed: []u32,
+        ram: []const u8,
+        sdim: u32,
+        max_scale_id: usize,
+    ) usize {
+        const wl = self.wl;
+        const sl = self.sl;
+        var k: usize = 0;
+        const pre_end: usize = if (comptime do_prefetch) ids.len - PREFETCH_DIST else 0;
+        if (comptime do_prefetch) {
+            for (ids[0..pre_end], 0..) |id, i| {
+                self.prefetchKeySet(ids[i + PREFETCH_DIST]);
+                const slot = self.find(id) orelse {
+                    missed[k] = @intCast(i);
+                    k += 1;
+                    continue;
+                };
+                switch (comptime mode) {
+                    .ram_s => {
+                        if (id >= max_scale_id) {
+                            missed[k] = @intCast(i);
+                            k += 1;
+                            continue;
+                        }
+                        io_util.fastCopy(s[i * sdim ..][0..sdim], ram[@as(usize, id) * sdim ..][0..sdim]);
+                    },
+                    .inline_s => io_util.fastCopy(s[i * sl ..][0..sl], self.s[slot * sl ..][0..sl]),
+                    .none => {},
+                }
+                self.bump(slot);
+                if (comptime has_w) io_util.fastCopy(w[i * wl ..][0..wl], self.w[slot * wl ..][0..wl]);
+            }
+        }
+        for (ids[pre_end..], pre_end..) |id, i| {
+            const slot = self.find(id) orelse {
+                missed[k] = @intCast(i);
+                k += 1;
+                continue;
+            };
+            switch (comptime mode) {
+                .ram_s => {
+                    if (id >= max_scale_id) {
+                        missed[k] = @intCast(i);
+                        k += 1;
+                        continue;
+                    }
+                    io_util.fastCopy(s[i * sdim ..][0..sdim], ram[@as(usize, id) * sdim ..][0..sdim]);
+                },
+                .inline_s => io_util.fastCopy(s[i * sl ..][0..sl], self.s[slot * sl ..][0..sl]),
+                .none => {},
+            }
+            self.bump(slot);
+            if (comptime has_w) io_util.fastCopy(w[i * wl ..][0..wl], self.w[slot * wl ..][0..wl]);
+        }
+        self.hits += ids.len - k;
+        self.misses += k;
+        return k;
+    }
+
     inline fn lookupWithScalesLocked(
         self: *RowCache,
         comptime do_prefetch: bool,
@@ -986,38 +1208,26 @@ pub const RowCache = struct {
         scales_ram: ?[]const u8,
         sdim: u32,
     ) usize {
-        var k: usize = 0;
-        for (ids, 0..) |id, i| {
-            if (comptime do_prefetch) {
-                if (i + PREFETCH_DIST < ids.len) self.prefetchKeySet(ids[i + PREFETCH_DIST]);
-            }
-            const slot = self.find(id) orelse {
-                missed[k] = @intCast(i);
-                k += 1;
-                continue;
-            };
-            if (sdim > 0 and self.sl == 0) {
-                const ram = scales_ram orelse {
-                    missed[k] = @intCast(i);
-                    k += 1;
-                    continue;
-                };
-                const need_end = (@as(u64, id) + 1) * @as(u64, sdim);
-                if (need_end > ram.len) {
-                    missed[k] = @intCast(i);
-                    k += 1;
-                    continue;
-                }
-                io_util.fastCopy(s[i * sdim ..][0..sdim], ram[@as(usize, id) * sdim ..][0..sdim]);
-            } else if (self.sl > 0) {
-                io_util.fastCopy(s[i * self.sl ..][0..self.sl], self.s[slot * self.sl ..][0..self.sl]);
-            }
-            self.bump(slot);
-            if (self.wl > 0) io_util.fastCopy(w[i * self.wl ..][0..self.wl], self.w[slot * self.wl ..][0..self.wl]);
+        const mode = self.scaleMode(sdim);
+        if (mode == .ram_s and scales_ram == null) {
+            for (0..ids.len) |i| missed[i] = @intCast(i);
+            self.misses += ids.len;
+            return ids.len;
         }
-        self.hits += ids.len - k;
-        self.misses += k;
-        return k;
+        const ram: []const u8 = if (mode == .ram_s) scales_ram.? else &.{};
+        const max_scale_id: usize = if (mode == .ram_s) ram.len / sdim else 0;
+        if (self.wl > 0) {
+            return switch (mode) {
+                .none => self.lookupWithScalesMode(do_prefetch, true, .none, ids, w, s, missed, ram, sdim, max_scale_id),
+                .inline_s => self.lookupWithScalesMode(do_prefetch, true, .inline_s, ids, w, s, missed, ram, sdim, max_scale_id),
+                .ram_s => self.lookupWithScalesMode(do_prefetch, true, .ram_s, ids, w, s, missed, ram, sdim, max_scale_id),
+            };
+        }
+        return switch (mode) {
+            .none => self.lookupWithScalesMode(do_prefetch, false, .none, ids, w, s, missed, ram, sdim, max_scale_id),
+            .inline_s => self.lookupWithScalesMode(do_prefetch, false, .inline_s, ids, w, s, missed, ram, sdim, max_scale_id),
+            .ram_s => self.lookupWithScalesMode(do_prefetch, false, .ram_s, ids, w, s, missed, ram, sdim, max_scale_id),
+        };
     }
 
     /// Copies each cached row of `ids` into its row of `w` and `s`; the positions of the others go to `missed`, whose
@@ -1099,6 +1309,8 @@ pub const RowCache = struct {
             base_tick: u32,
             filled: [HOST_PARTS_MAX]usize = @splat(0),
             fn run(p: *@This(), part: usize, nparts: usize) void {
+                std.debug.assert(std.math.isPowerOfTwo(nparts));
+                const part_mask = nparts - 1;
                 const wl = p.cache.wl;
                 const sl = p.cache.sl;
                 var local_full = false;
@@ -1107,7 +1319,7 @@ pub const RowCache = struct {
                     const id = p.ids[i];
                     if (id == EMPTY) continue;
                     const si = p.cache.setIndex(id);
-                    if (si % nparts != part) continue;
+                    if ((si & part_mask) != part) continue;
                     const base = si * WAYS;
                     switch (p.cache.probeSet(base, id)) {
                         .present => continue,
@@ -2302,8 +2514,10 @@ pub fn partBounds(start: usize, end: usize, k: usize, parts: usize) struct { lo:
 pub const HOST_PARTS_MAX = 8;
 pub const HOST_PART_ROWS = 16384;
 
+/// Power-of-2 worker count in `{1, 2, 4, 8}` so per-row stripe filters use a 1-cycle bitmask instead of `udiv`.
 pub fn hostParts(rows: usize) usize {
-    return std.math.clamp(rows / HOST_PART_ROWS, 1, HOST_PARTS_MAX);
+    const raw = std.math.clamp(rows / HOST_PART_ROWS, 1, HOST_PARTS_MAX);
+    return std.math.floorPowerOfTwo(usize, raw);
 }
 
 /// Runs `run(ctx, part, parts)` for every part: the caller takes part 0, a thread of its own each of the rest (or the
@@ -3795,5 +4009,65 @@ test "C6: RowCache Fibonacci hash-mix eliminates strided set collapse (+91.7pp),
         // Even though row 100 has older recency than 101..107, its high LFU count protects it from eviction.
         const victim = cache.oldestVictim(0);
         try testing.expect(cache.keys[victim] != 100);
+    }
+}
+
+test "engram_store RowCache division-free invariants: victimScore exactness, Lemire setIndex bounds, power-of-2 hostParts, and ScaleMode lookup parity" {
+    const testing = std.testing;
+    // 1. Exhaustive edge + random parity of victimScore vs `(dist << 8) / (freq + 1)`.
+    for ([_]u32{ 0, 1, 2, 255, 256, 65535, RowCache.AGE_TICK_MASK - 1, RowCache.AGE_TICK_MASK }) |dist| {
+        for (0..256) |freq| {
+            const packed_age: u32 = (@as(u32, @intCast(freq)) << RowCache.AGE_FREQ_SHIFT);
+            const want: u64 = (@as(u64, dist) << 8) / (@as(u64, freq) + 1);
+            try testing.expectEqual(want, RowCache.victimScore(dist, packed_age));
+        }
+    }
+
+    // 2. hostParts always returns a power of 2 in 1..HOST_PARTS_MAX.
+    for ([_]usize{ 0, 1, HOST_PART_ROWS - 1, HOST_PART_ROWS, HOST_PART_ROWS * 2, HOST_PART_ROWS * 3, HOST_PART_ROWS * 5, HOST_PART_ROWS * 7, HOST_PART_ROWS * 8, HOST_PART_ROWS * 20 }) |rows| {
+        const p = hostParts(rows);
+        try testing.expect(p >= 1 and p <= HOST_PARTS_MAX);
+        try testing.expect(std.math.isPowerOfTwo(p));
+    }
+
+    // 3. Division-free setIndex is bit-exact with `spread % nsets` for both power-of-2 and non-power-of-2 set counts.
+    for ([_]usize{ 1, 3, 7, 16, 100, 5000 }) |nsets| {
+        var cache = try RowCache.init(testing.allocator, nsets * RowCache.WAYS, 4, 0);
+        defer cache.deinit();
+        for (0..4096) |id_usize| {
+            const id: u32 = @intCast(id_usize);
+            const mixed: u32 = id *% 0x9E37_79B1;
+            const spread: u32 = mixed ^ (mixed >> 16);
+            try testing.expectEqual(@as(usize, spread) % nsets, cache.setIndex(id));
+        }
+    }
+
+    // 4. ram_s ScaleMode with hoisted max_scale_id rejects out-of-range ids and copies in-range scales accurately.
+    {
+        const sdim: u32 = 2;
+        var cache = try RowCache.init(testing.allocator, 64, 4, 0);
+        defer cache.deinit();
+        const ram = [_]u8{ 10, 11, 20, 21, 30, 31, 40, 41 }; // 4 rows of sdim=2 -> max_scale_id = 4
+        const ins_ids = [_]u32{ 0, 2, 3, 5 };
+        const ins_missed = [_]u32{ 0, 1, 2, 3 };
+        const w_in = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        cache.insert(&ins_ids, &ins_missed, &w_in, &.{});
+
+        var w_out: [16]u8 = @splat(0);
+        var s_out: [8]u8 = @splat(0);
+        var miss_out: [4]u32 = @splat(0);
+        const query = [_]u32{ 0, 2, 5, 3 }; // id=5 exceeds ram.len/sdim=4 -> must miss
+        const nm = cache.lookupWithScales(&query, &w_out, &s_out, &miss_out, &ram, sdim);
+        try testing.expectEqual(@as(usize, 1), nm);
+        try testing.expectEqual(@as(u32, 2), miss_out[0]);
+        try testing.expectEqualSlices(u8, &.{ 10, 11 }, s_out[0..2]);
+        try testing.expectEqualSlices(u8, &.{ 30, 31 }, s_out[2..4]);
+        try testing.expectEqualSlices(u8, &.{ 40, 41 }, s_out[6..8]);
+
+        // tryLookupAllWithScales rejects when id=5 is present, succeeds for valid subset.
+        try testing.expect(!cache.tryLookupAllWithScales(&query, &w_out, &s_out, &ram, sdim));
+        const valid_q = [_]u32{ 0, 2, 3 };
+        try testing.expect(cache.tryLookupAllWithScales(&valid_q, w_out[0..12], s_out[0..6], &ram, sdim));
+        try testing.expectEqualSlices(u8, &.{ 10, 11, 30, 31, 40, 41 }, s_out[0..6]);
     }
 }

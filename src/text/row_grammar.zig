@@ -35,14 +35,14 @@ pub fn advance(v: View, token: u32) Error!Advance {
         .reasoning => {
             const suffix = rp.observeProtocolToken(v.proto.?, v.pstate, token, bytes) orelse return .{};
             if (v.pstate.invalid) return error.InvalidProtocolTransition;
-            for (suffix) |b| if (!try v.grammar.acceptByte(b)) return error.InvalidProtocolPayload;
+            for (suffix) |b| if (!v.grammar.acceptByte(b)) return error.InvalidProtocolPayload;
             v.pstate.phase = .json_body;
             return .{ .crossed = true, .suffix = suffix };
         },
         .json_body => {
             if (v.grammar.dead) return .{};
             for (bytes orelse return .{}) |b| {
-                if (!try v.grammar.acceptByte(b)) {
+                if (!v.grammar.acceptByte(b)) {
                     log.warn("[grammar] token {d} produced byte 0x{x} that was rejected — disabling further mask enforcement\n", .{ token, b });
                     v.grammar.dead = true;
                     break;
@@ -66,7 +66,7 @@ pub fn maskFor(v: View, out: []bool) Error!Mask {
         },
         .json_body => {
             if (v.grammar.dead) return .open;
-            var allowed = (try token_mask.buildMask(v.grammar, v.token_bytes, out)).allowed;
+            var allowed = token_mask.buildMask(v.grammar, v.token_bytes, out).allowed;
             if (v.grammar.isComplete()) for (v.eos_ids) |eos| {
                 if (eos < out.len and !out[eos]) {
                     out[eos] = true;
@@ -101,7 +101,7 @@ pub fn plan(v: View, t1: u32, drafts: []const u32, masks: []bool, stride: usize)
     defer v.grammar.discardSnapshot(snap);
     const saved = v.pstate.*;
     defer {
-        v.grammar.restoreFrom(snap) catch unreachable; // the stack's capacity only grew
+        v.grammar.restoreFrom(snap);
         v.pstate.* = saved;
     }
     _ = try advance(v, t1);
@@ -203,7 +203,7 @@ test "plan: each row takes the mask serial decode builds after the drafts before
     try fx.init(.json_body);
     defer fx.deinit();
     var masks: [4 * Fixture.words.len]bool = undefined;
-    const depth = fx.grammar.stack.items.len;
+    const depth = fx.grammar.stack_len;
 
     const planned = try run(&fx, Fixture.open_brace, &.{ Fixture.quote, Fixture.key_a, Fixture.prose }, &masks);
     try testing.expectEqual(@as(usize, 3), planned.rows);
@@ -211,7 +211,7 @@ test "plan: each row takes the mask serial decode builds after the drafts before
     try testing.expect(rowOf(&masks, 0)[Fixture.quote] and !rowOf(&masks, 0)[Fixture.prose] and !rowOf(&masks, 0)[Fixture.yes]);
     try testing.expect(rowOf(&masks, 1)[Fixture.key_a] and !rowOf(&masks, 1)[Fixture.quote]);
     try testing.expect(rowOf(&masks, 2)[Fixture.quote] and !rowOf(&masks, 2)[Fixture.key_a]);
-    try testing.expectEqual(depth, fx.grammar.stack.items.len);
+    try testing.expectEqual(depth, fx.grammar.stack_len);
     try testing.expect((try maskFor(fx.view(), masks[0..Fixture.words.len])) == .masked);
     try testing.expect(masks[Fixture.open_brace] and !masks[Fixture.quote]);
 }
@@ -298,7 +298,7 @@ test "plan: a complete grammar reuses the row after an EOS draft, which carries 
     try fx.init(.json_body);
     defer fx.deinit();
     // Everything but the closing brace is committed; the pending `}` completes the grammar before row 0.
-    for ("{\"a\":true") |b| try testing.expect(try fx.grammar.acceptByte(b));
+    for ("{\"a\":true") |b| try testing.expect(fx.grammar.acceptByte(b));
     try testing.expect(!fx.grammar.isComplete());
     var masks: [4 * Fixture.words.len]bool = undefined;
     const planned = try run(&fx, Fixture.close_brace, &.{ Fixture.eos, Fixture.prose }, &masks);

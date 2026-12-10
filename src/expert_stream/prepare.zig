@@ -121,15 +121,24 @@ pub fn PrepareFor(comptime Deps: type) type {
             const layer = &self.layers[layer_index];
             if (!layer.active) return error.ExpertLayerAbsent;
             if (layer.borrowed) return error.ExpertDryBorrowed;
-            const remapped = try self.allocator.alloc(u16, occurrences.len);
-            errdefer self.allocator.free(remapped);
+            const remapped_buf = try self.allocRemapped(occurrences.len);
+            errdefer self.releaseRemappedBuf(remapped_buf);
+            const remapped = remapped_buf.slice;
             if (layer.grouped) |gl| {
                 if (workspace and (self.grouped_union.len == 0 or self.grouped_union.len != layer.slabs.len or gl.union_ragged.meta.ctx == null)) return error.ExpertDryNoWorkspace;
                 for (occurrences, remapped) |expert, *d| {
                     const g = gl.groups.groupOf(expert);
                     d.* = @intCast(if (workspace) gl.union_base[g] else gl.slot_base[g]);
                 }
-                return .{ .allocator = self.allocator, .remapped = remapped, .quantized = true, .workspace = workspace, .ragged = if (workspace) &gl.union_ragged else &gl.cache_ragged };
+                return .{
+                    .allocator = self.allocator,
+                    .remapped = remapped,
+                    .remapped_slot = remapped_buf.slot,
+                    .remapped_owner = if (remapped_buf.slot != null) self else null,
+                    .quantized = true,
+                    .workspace = workspace,
+                    .ragged = if (workspace) &gl.union_ragged else &gl.cache_ragged,
+                };
             }
             if (self.store.quantized != null) {
                 if (self.store.layout() == .bf16_individual) return error.ExpertDryUnsupported;
@@ -151,6 +160,8 @@ pub fn PrepareFor(comptime Deps: type) type {
                 return .{
                     .allocator = self.allocator,
                     .remapped = remapped,
+                    .remapped_slot = remapped_buf.slot,
+                    .remapped_owner = if (remapped_buf.slot != null) self else null,
                     .quant_raw = quant_raw,
                     .quantized = true,
                     .owns_quant_views = workspace,
@@ -165,7 +176,17 @@ pub fn PrepareFor(comptime Deps: type) type {
             const down = try layer.slabs[1].borrow();
             errdefer _ = mlx.mlx_array_free(down);
             const views = try splitViews(self, gate_up, down, @intCast(layer.slabs[0].count));
-            return .{ .allocator = self.allocator, .gate = views.gate, .up = views.up, .down = views.down, .remapped = remapped, .raw_gate_up = gate_up, .raw_down = down };
+            return .{
+                .allocator = self.allocator,
+                .gate = views.gate,
+                .up = views.up,
+                .down = views.down,
+                .remapped = remapped,
+                .remapped_slot = remapped_buf.slot,
+                .remapped_owner = if (remapped_buf.slot != null) self else null,
+                .raw_gate_up = gate_up,
+                .raw_down = down,
+            };
         }
 
         /// A dry recording's split bank for a staged wide route: cache + upper-bound spill pools per rate group.
@@ -365,7 +386,7 @@ pub fn PrepareFor(comptime Deps: type) type {
             const mapped = try self.allocator.alloc(u16, occurrences.len);
             errdefer self.allocator.free(mapped);
             for (occurrences, mapped) |e, *d| d.* = prepared.remapped[e];
-            self.allocator.free(prepared.remapped);
+            prepared.freeRemapped();
             prepared.remapped = mapped;
             return prepared;
         }
@@ -506,6 +527,19 @@ pub fn PrepareFor(comptime Deps: type) type {
                         self.route_scratch.local.appendAssumeCapacity(expert - gl.groups.base[resolved]);
                     }
                 }
+                if (self.route_scratch.local.items.len == 0) {
+                    resolutions[resolved] = .{
+                        .union_ids = &.{},
+                        .remapped = &.{},
+                        .bindings = &.{},
+                        .hits = 0,
+                        .misses = 0,
+                        .declined = 0,
+                        .workspace = false,
+                    };
+                    resolved += 1;
+                    continue;
+                }
                 try txn.captureUndo(&gl.caches[resolved], self.route_scratch.local.items, &self.cache_snapshots);
                 resolutions[resolved] = try gl.caches[resolved].resolveInto(&self.route_scratch, self.route_scratch.local.items, false);
                 use_union = use_union or resolutions[resolved].workspace;
@@ -589,8 +623,9 @@ pub fn PrepareFor(comptime Deps: type) type {
                 try txn.publishAndLease(read_set_idx);
             }
 
-            const remapped = try self.allocator.alloc(u16, occurrences.len);
-            errdefer self.allocator.free(remapped);
+            const remapped_buf = try self.allocRemapped(occurrences.len);
+            errdefer self.releaseRemappedBuf(remapped_buf);
+            const remapped = remapped_buf.slice;
             if (use_union) {
                 const position = self.route_scratch.position[0..self.geometry.experts];
                 for (resolutions[0..count], 0..) |resolution, g| {
@@ -628,6 +663,8 @@ pub fn PrepareFor(comptime Deps: type) type {
             return .{
                 .allocator = self.allocator,
                 .remapped = remapped,
+                .remapped_slot = remapped_buf.slot,
+                .remapped_owner = if (remapped_buf.slot != null) self else null,
                 .quantized = true,
                 .workspace = use_union,
                 .ragged = if (use_union) &gl.union_ragged else &gl.cache_ragged,
@@ -932,8 +969,9 @@ pub fn PrepareFor(comptime Deps: type) type {
 
             try txn.publishAndLease(read_set_idx);
 
-            const remapped = try self.allocator.alloc(u16, eff_occurrences.len);
-            errdefer self.allocator.free(remapped);
+            const remapped_buf = try self.allocRemapped(eff_occurrences.len);
+            errdefer self.releaseRemappedBuf(remapped_buf);
+            const remapped = remapped_buf.slice;
             if (use_union) {
                 @memcpy(remapped, resolution.remapped);
             } else {
@@ -995,6 +1033,8 @@ pub fn PrepareFor(comptime Deps: type) type {
                 .up = views.up,
                 .down = views.down,
                 .remapped = remapped,
+                .remapped_slot = remapped_buf.slot,
+                .remapped_owner = if (remapped_buf.slot != null) self else null,
                 .raw_gate_up = if (quantized) .{ .ctx = null } else raws[0],
                 .raw_down = if (quantized) .{ .ctx = null } else raws[1],
                 .quant_raw = if (quantized) raws else @splat(.{ .ctx = null }),

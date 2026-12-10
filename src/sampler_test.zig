@@ -1954,3 +1954,92 @@ fn readFlat(allocator: std.mem.Allocator, arr: mlx.mlx_array, n: usize, s: mlx.m
     @memcpy(out, mlx.mlx_array_data_float32(dense).?[0..n]);
     return out;
 }
+
+test "sampleStep: counted penalties and pre-sized padded grammar mask match uncounted/unpadded with zero per-token alloc" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const defined_vocab: usize = 24;
+    const logits_vocab: usize = 32;
+    var host_logits: [logits_vocab]f32 = undefined;
+    for (&host_logits, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.25 - 2.0;
+    host_logits[10] = 6.0;
+    host_logits[11] = 5.6;
+    host_logits[28] = 99.0; // padding slot past defined_vocab; must stay masked out
+
+    const shape = [_]c_int{ 1, 1, @intCast(logits_vocab) };
+    const logits = try mlx.newData(&host_logits, &shape, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+
+    var short_mask: [defined_vocab]bool = @splat(false);
+    short_mask[10] = true;
+    short_mask[11] = true;
+    short_mask[12] = true;
+
+    var padded_mask: [logits_vocab]bool = @splat(false);
+    @memcpy(padded_mask[0..defined_vocab], &short_mask);
+
+    const generated = [_]u32{ 10, 10, 10, 12 };
+    const sp: SamplingParams = .{
+        .temperature = 0.0,
+        .repeat_penalty = 1.5,
+        .presence_penalty = 0.4,
+        .frequency_penalty = 0.5,
+    };
+
+    const ref_lazy = try sut.sampleStep(a, .{
+        .logits = logits,
+        .sampling = sp,
+        .generated = &generated,
+        .grammar = &short_mask,
+    }, s);
+    defer _ = mlx.mlx_array_free(ref_lazy);
+    try mlx.check(mlx.mlx_array_eval(ref_lazy));
+    var ref_tok: i32 = -1;
+    try mlx.check(mlx.mlx_array_item_int32(&ref_tok, ref_lazy));
+
+    var counter: seen_penalty.Counter = .{};
+    defer counter.deinit();
+    // With pre-sized padded_mask + incremental counter, sampleStep must not touch `allocator` at all!
+    const fast_lazy = try sut.sampleStep(testing.failing_allocator, .{
+        .logits = logits,
+        .sampling = sp,
+        .generated = &generated,
+        .grammar = &padded_mask,
+        .counter = &counter,
+    }, s);
+    defer _ = mlx.mlx_array_free(fast_lazy);
+    try mlx.check(mlx.mlx_array_eval(fast_lazy));
+    var fast_tok: i32 = -1;
+    try mlx.check(mlx.mlx_array_item_int32(&fast_tok, fast_lazy));
+
+    try testing.expectEqual(ref_tok, fast_tok);
+    try testing.expectEqual(@as(i32, 11), fast_tok); // token 10 heavily penalized, padding 28 masked out
+
+    // Second step with one more generated id reuses counter incrementally with zero allocator calls.
+    const generated2 = [_]u32{ 10, 10, 10, 12, 11, 11, 11 };
+    const ref2 = try sut.sampleStep(a, .{
+        .logits = logits,
+        .sampling = sp,
+        .generated = &generated2,
+        .grammar = &short_mask,
+    }, s);
+    defer _ = mlx.mlx_array_free(ref2);
+    try mlx.check(mlx.mlx_array_eval(ref2));
+    var ref2_tok: i32 = -1;
+    try mlx.check(mlx.mlx_array_item_int32(&ref2_tok, ref2));
+
+    const fast2 = try sut.sampleStep(testing.failing_allocator, .{
+        .logits = logits,
+        .sampling = sp,
+        .generated = &generated2,
+        .grammar = &padded_mask,
+        .counter = &counter,
+    }, s);
+    defer _ = mlx.mlx_array_free(fast2);
+    try mlx.check(mlx.mlx_array_eval(fast2));
+    var fast2_tok: i32 = -1;
+    try mlx.check(mlx.mlx_array_item_int32(&fast2_tok, fast2));
+    try testing.expectEqual(ref2_tok, fast2_tok);
+}
