@@ -580,14 +580,13 @@ fn respellPending(sch: *Scheduler) void {
     }
 }
 
-/// Takes this pass's admits out of `pending` into `prefilling` and returns how many (queue_mu held).
-pub fn admitPendingLocked(sch: *Scheduler) usize {
+fn admitPendingLockedInner(sch: *Scheduler, do_respell: bool) usize {
     // Nothing waits: no candidate list to build and no decoding slot to scan.
     if (sch.pending.items.len == 0 or sch.refusingLocked()) return 0;
     // An admitted request takes its ledger lines and reserves its rows in its first unit, which the loop runs next:
     // until then the caps and the memory below would not see it.
     for (sch.prefilling.items) |s| if (s.prefillDriver() == null) return 0;
-    respellPending(sch);
+    if (do_respell) respellPending(sch);
     var planned: [TO_PREFILL_MAX]*Slot = undefined;
     var refused: [64]*Slot = undefined;
     const tick = slot_admission.admitWithinCaps(sch, &planned, &refused);
@@ -603,6 +602,11 @@ pub fn admitPendingLocked(sch: *Scheduler) usize {
         if (slot_admission.queueLogLine(sch, &queue_line, held)) |line| log.info("{s} req={d}\n", .{ line, held.request_id });
     }
     return n_prefill;
+}
+
+/// Takes this pass's admits out of `pending` into `prefilling` and returns how many (queue_mu held).
+pub fn admitPendingLocked(sch: *Scheduler) usize {
+    return admitPendingLockedInner(sch, true);
 }
 
 fn syncParked(m: *LoadedModel) void {
@@ -669,9 +673,13 @@ fn flushDeferredAndSync(models: []*LoadedModel) void {
 /// are spilled/freed and synced to the `.parked` ledger outside `queue_mu` inside each model's
 /// `arch_handle.turnFor` BEFORE `memoryAdmitFilter` checks live GPU or `.parked` memory.
 pub fn admitPending(sch: *Scheduler) usize {
+    var retry: usize = 0;
     var pass: usize = 0;
     while (pass < 4) : (pass += 1) {
         var snap: CandSnap = undefined;
+        var fast_done = false;
+        var fast_admitted: usize = 0;
+        var fast_deferred = false;
         {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
@@ -681,11 +689,21 @@ pub fn admitPending(sch: *Scheduler) usize {
             snap = snapshotCandModelsLocked(sch);
             _ = slot_admission.admitWithinCaps(sch, &.{}, &.{});
             _ = filterChangedModelsLocked(&snap);
+            if (snap.len == 0) {
+                snap = snapshotCandModelsLocked(sch);
+                fast_admitted = admitPendingLockedInner(sch, false);
+                fast_deferred = filterChangedModelsLocked(&snap);
+                fast_done = true;
+            }
         }
-        if (snap.len == 0) break;
+        if (fast_done) {
+            if (snap.len > 0) flushDeferredAndSync(snap.models[0..snap.len]);
+            if (!(fast_admitted == 0 and fast_deferred)) return fast_admitted;
+            retry = 1;
+            break;
+        }
         flushDeferredAndSync(snap.models[0..snap.len]);
     }
-    var retry: usize = 0;
     while (true) : (retry += 1) {
         var snap: CandSnap = undefined;
         var has_deferred = false;
@@ -900,14 +918,14 @@ pub fn publishLiveKvResidency(sch: *Scheduler) void {
         }
     }.add;
     for (sch.prefilling.items) |p| {
-        const b = slotStateBytes(p);
+        const b = slotStateBytesCached(sch, p);
         bytes += b -| slotDonatedBytes(p);
         addLedgerLive(&ledger_live, &n_ledgers, p, b);
         current_billed = current_billed or p.model == sch.current_model;
         if (observe) recordLiveSession(sch, p, .prefill, b);
     }
     for (sch.decoding.items) |s| {
-        const b = slotStateBytes(s);
+        const b = slotStateBytesCached(sch, s);
         bytes += b -| slotDonatedBytes(s);
         addLedgerLive(&ledger_live, &n_ledgers, s, b);
         current_billed = current_billed or s.model == sch.current_model;
@@ -917,7 +935,7 @@ pub fn publishLiveKvResidency(sch: *Scheduler) void {
     // and GPU arrays in `gpu_mem.activeBytes()`).
     var cleanup_cur = sch.cleanup_head;
     while (cleanup_cur) |s| : (cleanup_cur = s.cleanup_next) {
-        addLedgerLive(&ledger_live, &n_ledgers, s, slotStateBytes(s));
+        addLedgerLive(&ledger_live, &n_ledgers, s, slotStateBytesCached(sch, s));
     }
     for (ledger_live[0..n_ledgers]) |entry| {
         entry.l.setLiveSeen(entry.bytes);
@@ -960,12 +978,120 @@ fn recordLiveSession(sch: *Scheduler, s: *const Slot, phase: metrics_mod.Session
     sch.live_session_count += 1;
 }
 
-/// GPU bytes the slot's own state holds: its KV layers, the hybrid's recurrent entries and the
-/// ring restore points it holds. A restored share whose buffer the hot cache still owns is billed
-/// to that entry (`shared_view`), not here.
-pub fn slotStateBytes(s: *const Slot) u64 {
-    var bytes = s.cache.residentBytes();
-    bytes += sched.requestBytes(s);
+inline fn mixU64(h: *u64, v: u64) void {
+    h.* = (h.* ^ v) *% 0x9e3779b97f4a7c15;
+    h.* ^= h.* >> 30;
+}
+
+inline fn optArrCtx(opt: anytype) u64 {
+    return if (opt) |a| @intCast(@intFromPtr(a.ctx)) else 0;
+}
+
+pub fn pointRequestStamp(request_id: u64, r: anytype) ?u64 {
+    const R = @TypeOf(r.*);
+    if (comptime !(@typeInfo(R) == .@"struct" and
+        @hasField(R, "point_fixed") and
+        @hasField(R, "reach") and
+        @hasField(R, "pos") and
+        @hasField(R, "epoch") and
+        @hasField(R, "version") and
+        @hasField(R, "point_takes") and
+        @hasField(R, "logits_fixed")))
+    {
+        return null;
+    }
+    if (r.reach == 0 or r.pos > r.reach) return null;
+    var h: u64 = 0x517cc1b727220a95;
+    mixU64(&h, request_id);
+    mixU64(&h, @intCast(r.reach));
+    mixU64(&h, r.epoch);
+    mixU64(&h, r.version);
+    mixU64(&h, r.point_takes);
+    if (comptime @hasField(R, "model")) {
+        mixU64(&h, if (r.model) |m| @intCast(@intFromPtr(m)) else 0);
+    }
+    if (comptime @hasField(R, "seat")) {
+        mixU64(&h, if (r.seat) |st| @as(u64, st) + 1 else 0);
+    }
+    if (comptime @hasField(R, "num_layers")) {
+        mixU64(&h, @intCast(r.num_layers));
+    }
+    if (comptime @hasField(R, "marked")) {
+        mixU64(&h, @intFromBool(r.marked));
+    }
+    if (comptime @hasField(R, "kv")) {
+        mixU64(&h, @intFromEnum(r.kv.scheme));
+        mixU64(&h, r.kv.bits);
+        mixU64(&h, r.kv.group_size);
+    }
+    for (r.logits_fixed) |opt| mixU64(&h, optArrCtx(opt));
+    if (comptime @hasField(R, "last_hidden")) mixU64(&h, optArrCtx(r.last_hidden));
+    if (comptime @hasField(R, "hidden_fixed")) mixU64(&h, optArrCtx(r.hidden_fixed));
+    if (comptime @hasField(R, "verify_hiddens_fixed")) mixU64(&h, optArrCtx(r.verify_hiddens_fixed));
+    if (comptime @hasField(R, "mark_hidden")) mixU64(&h, optArrCtx(r.mark_hidden));
+    if (comptime @hasField(R, "rows_streams")) mixU64(&h, optArrCtx(r.rows_streams));
+    if (comptime @hasField(R, "mark_fixed")) {
+        if (r.mark_fixed.len > 0 and r.mark_fixed[0].len > 0) mixU64(&h, optArrCtx(r.mark_fixed[0][0]));
+    }
+    for (&r.point_fixed) |*pf| {
+        if (pf.len > 0 and pf[0].len > 0) mixU64(&h, optArrCtx(pf[0][0]));
+    }
+    if (comptime @hasField(R, "mtp_state")) {
+        mixU64(&h, @intCast(r.mtp_state.num_layers));
+        for (0..r.mtp_state.num_layers) |k| {
+            mixU64(&h, optArrCtx(r.mtp_state.tail_h[k]));
+            mixU64(&h, optArrCtx(r.mtp_state.mark_tail_h[k]));
+            for (r.mtp_state.mark_kv[k]) |opt| mixU64(&h, optArrCtx(opt));
+        }
+    }
+    if (comptime @hasField(R, "last_picks") and @hasField(R, "key_journal") and @hasField(R, "picks_rows") and @hasField(R, "picks_fixed")) {
+        const layers: usize = if (r.model) |m| m.config.layers else r.last_picks.len;
+        for (0..@min(layers, r.last_picks.len)) |l| {
+            if (r.last_picks[l]) |pk| {
+                mixU64(&h, @intCast(@intFromPtr(pk.rows.ctx)));
+                mixU64(&h, @intCast(@intFromPtr(pk.keep.ctx)));
+            } else {
+                mixU64(&h, 0);
+            }
+            mixU64(&h, optArrCtx(r.key_journal[l]));
+            mixU64(&h, optArrCtx(r.picks_rows[l][0]));
+            mixU64(&h, optArrCtx(r.picks_rows[l][1]));
+            mixU64(&h, optArrCtx(r.picks_fixed[l][0]));
+        }
+    }
+    return h | 1;
+}
+
+fn requestResidencyStamp(s: *const Slot) ?u64 {
+    const req = &(s.request orelse return null);
+    const ReqWrap = @TypeOf(req.*);
+    if (comptime !@hasField(ReqWrap, "member")) return null;
+    return switch (req.member) {
+        inline else => |*r| pointRequestStamp(s.request_id, r),
+    };
+}
+
+fn cachedRequestBytes(sch: *Scheduler, s: *const Slot) u64 {
+    const stamp = requestResidencyStamp(s) orelse return sched.requestBytes(s);
+    const key: usize = @intFromPtr(s);
+    for (&sch.slot_req_bytes_cache) |*ce| {
+        if (ce.slot == key) {
+            if (ce.stamp == stamp) return ce.bytes;
+            const b = sched.requestBytes(s);
+            ce.stamp = stamp;
+            ce.bytes = b;
+            return b;
+        }
+    }
+    const b = sched.requestBytes(s);
+    const idx = sch.slot_req_bytes_next % sch.slot_req_bytes_cache.len;
+    sch.slot_req_bytes_next +%= 1;
+    sch.slot_req_bytes_cache[idx] = .{ .slot = key, .stamp = stamp, .bytes = b };
+    return b;
+}
+
+fn slotStateBytesWithReqBytes(s: *const Slot, req_bytes: u64) u64 {
+    var bytes = s.cache.residentBytes() + req_bytes;
     if (s.decodeStateConst()) |gen| {
         if (gen.dflash_ctx) |*ctx| bytes += ctx.cache.residentBytes();
     }
@@ -973,6 +1099,17 @@ pub fn slotStateBytes(s: *const Slot) u64 {
         bytes += trunk.ssmEntryBytes(e);
     };
     return bytes + s.ring_cps.bytes() + sched.modelStateBytes(s);
+}
+
+fn slotStateBytesCached(sch: *Scheduler, s: *const Slot) u64 {
+    return slotStateBytesWithReqBytes(s, cachedRequestBytes(sch, s));
+}
+
+/// GPU bytes the slot's own state holds: its KV layers, the hybrid's recurrent entries and the
+/// ring restore points it holds. A restored share whose buffer the hot cache still owns is billed
+/// to that entry (`shared_view`), not here.
+pub fn slotStateBytes(s: *const Slot) u64 {
+    return slotStateBytesWithReqBytes(s, sched.requestBytes(s));
 }
 
 /// The part of `slotStateBytes` that the hot-cache bytes already bill: a donated checkout's buffers, which its

@@ -265,6 +265,7 @@ pub const Checkout = struct {
 
 pub const Entry = struct {
     tokens: []u32,
+    tokens_hash: u64 = 0,
     has_tools: bool,
     vision_key: u64 = 0,
     media_start: ?usize = null,
@@ -330,6 +331,7 @@ pub const TierRows = struct {
 pub const PendingDiskFlush = struct {
     snapshot: KVCacheSnapshot,
     tokens: []u32,
+    tokens_hash: u64 = 0,
     has_tools: bool,
     media: MediaStamp = .{},
     media_chain: []MediaSpan = &.{},
@@ -579,13 +581,24 @@ pub fn freeEntryOwnedState(allocator: std.mem.Allocator, e: *Entry) void {
 
 /// The largest checkpoint whose `pos <= limit` (checkpoints are sorted ascending).
 pub fn highestCheckpointAtOrBelow(cps: []const SSMCheckpoint, limit: usize) ?*const SSMCheckpoint {
-    var picked: ?*const SSMCheckpoint = null;
-    for (cps) |*cp| {
-        if (cp.layers.len == 0 or cp.isReleased()) continue;
-        if (cp.pos > limit) break;
-        picked = cp;
+    var lo: usize = 0;
+    var hi: usize = cps.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (cps[mid].pos <= limit) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
-    return picked;
+    var i = lo;
+    while (i > 0) {
+        i -= 1;
+        const cp = &cps[i];
+        if (cp.layers.len == 0 or cp.isReleased()) continue;
+        return cp;
+    }
+    return null;
 }
 
 /// Reset every SSM entry to the uninitialized (cold) state.

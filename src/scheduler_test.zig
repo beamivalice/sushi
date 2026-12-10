@@ -6441,3 +6441,56 @@ test "verifyTpProfilesWith detects cross-rank profile mismatch before commit and
         model_load.verifyTpProfilesWith(null, FollowerMismatchTransport.bcast, FollowerMismatchTransport.minU32),
     );
 }
+
+test "S2 pointRequestStamp: uncacheable when unreserved or past reach, stable across decode pos, invalidates on any allocation change" {
+    const pointRequestStamp = scheduler.queue_ops_mod.pointRequestStamp;
+    const DummyArr = struct { ctx: ?*anyopaque = null };
+    const MockPointReq = struct {
+        reach: usize = 0,
+        pos: usize = 0,
+        epoch: u64 = 1,
+        version: u64 = 0,
+        point_takes: u64 = 0,
+        num_layers: usize = 2,
+        marked: bool = false,
+        seat: ?u8 = null,
+        kv: trunk.KVQuantConfig = .dense,
+        logits_fixed: [2]?DummyArr = .{ null, null },
+        last_hidden: ?DummyArr = null,
+        hidden_fixed: ?DummyArr = null,
+        mark_fixed: [2][2]?DummyArr = @splat(@splat(null)),
+        point_fixed: [2][2][2]?DummyArr = @splat(@splat(@splat(null))),
+    };
+    var dummy_a: u8 = 0;
+    var dummy_b: u8 = 0;
+    var r: MockPointReq = .{};
+    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &r));
+    r.reach = 1024;
+    r.pos = 128;
+    const s0 = pointRequestStamp(1, &r) orelse return error.TestUnexpectedResult;
+    r.pos = 512;
+    try testing.expectEqual(@as(?u64, s0), pointRequestStamp(1, &r));
+    r.pos = 1024;
+    try testing.expectEqual(@as(?u64, s0), pointRequestStamp(1, &r));
+    r.pos = 1025;
+    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &r));
+    r.pos = 512;
+    try testing.expect(pointRequestStamp(2, &r).? != s0);
+    r.reach = 2048;
+    try testing.expect(pointRequestStamp(1, &r).? != s0);
+    r.reach = 1024;
+    r.epoch += 1;
+    try testing.expect(pointRequestStamp(1, &r).? != s0);
+    r.epoch -= 1;
+    r.point_takes += 1;
+    try testing.expect(pointRequestStamp(1, &r).? != s0);
+    r.point_takes -= 1;
+    r.logits_fixed[0] = .{ .ctx = &dummy_a };
+    const s_log_a = pointRequestStamp(1, &r).?;
+    try testing.expect(s_log_a != s0);
+    r.logits_fixed[0] = .{ .ctx = &dummy_b };
+    try testing.expect(pointRequestStamp(1, &r).? != s_log_a);
+    r.logits_fixed[0] = null;
+    r.marked = true;
+    try testing.expect(pointRequestStamp(1, &r).? != s0);
+}

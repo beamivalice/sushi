@@ -409,15 +409,38 @@ pub const RING_MARKS_MAX: usize = 4;
 pub fn ringMarkPositions(prompt: []const u32, restored: usize, mark_id: u32, backoff: usize, out: *[RING_MARKS_MAX]usize) []usize {
     var buf: [RING_MARKS_MAX + 1]usize = undefined;
     var n: usize = 0;
-    var p = @max(restored + 1, RING_RESTORE_MIN_TOKENS);
-    while (p + backoff < prompt.len) : (p += 1) {
-        if (prompt[p] != mark_id) continue;
-        buf[n] = p;
-        n += 1;
-        if (n > RING_MARKS_MAX) {
-            const k = positionDropIndexUsize(buf[0..n], .min_span);
-            for (k..n - 1) |i| buf[i] = buf[i + 1];
-            n -= 1;
+    const end = prompt.len -| backoff;
+    var p = @max(restored +| 1, RING_RESTORE_MIN_TOKENS);
+    if (p < end) {
+        const W = 8;
+        const V = @Vector(W, u32);
+        const needle: V = @splat(mark_id);
+        while (end - p >= W) : (p += W) {
+            const chunk: V = prompt[p..][0..W].*;
+            const hits = chunk == needle;
+            if (!@reduce(.Or, hits)) continue;
+            var mask: u8 = @bitCast(hits);
+            while (mask != 0) {
+                const lane: usize = @ctz(mask);
+                mask &= mask - 1;
+                buf[n] = p + lane;
+                n += 1;
+                if (n > RING_MARKS_MAX) {
+                    const k = positionDropIndexUsize(buf[0..n], .min_span);
+                    for (k..n - 1) |i| buf[i] = buf[i + 1];
+                    n -= 1;
+                }
+            }
+        }
+        while (p < end) : (p += 1) {
+            if (prompt[p] != mark_id) continue;
+            buf[n] = p;
+            n += 1;
+            if (n > RING_MARKS_MAX) {
+                const k = positionDropIndexUsize(buf[0..n], .min_span);
+                for (k..n - 1) |i| buf[i] = buf[i + 1];
+                n -= 1;
+            }
         }
     }
     @memcpy(out[0..n], buf[0..n]);
@@ -2362,4 +2385,76 @@ test "prefix policy: keepNewestCheckpointEntry drops released placeholders and k
     try t.expect(keepNewestCheckpointEntry(false, 2500, text_len, 3, 2));
     // Released checkpoint past text_len is still dropped.
     try t.expect(!keepNewestCheckpointEntry(true, 2500, text_len, 0, 2));
+}
+
+test "S6 ringMarkPositions: SIMD @Vector(8, u32) matches scalar reference across all lane alignments and edge bounds" {
+    const t = std.testing;
+    const scalarRef = struct {
+        fn run(prompt: []const u32, restored: usize, mark_id: u32, backoff: usize, out: *[RING_MARKS_MAX]usize) []usize {
+            var buf: [RING_MARKS_MAX + 1]usize = undefined;
+            var n: usize = 0;
+            const end = prompt.len -| backoff;
+            var p = @max(restored +| 1, RING_RESTORE_MIN_TOKENS);
+            while (p < end) : (p += 1) {
+                if (prompt[p] != mark_id) continue;
+                buf[n] = p;
+                n += 1;
+                if (n > RING_MARKS_MAX) {
+                    const k = positionDropIndexUsize(buf[0..n], .min_span);
+                    for (k..n - 1) |i| buf[i] = buf[i + 1];
+                    n -= 1;
+                }
+            }
+            @memcpy(out[0..n], buf[0..n]);
+            return out[0..n];
+        }
+    }.run;
+
+    const mark: u32 = 151644;
+    // Empty, short, backoff >= len, restored == maxInt
+    var got_buf: [RING_MARKS_MAX]usize = undefined;
+    var ref_buf: [RING_MARKS_MAX]usize = undefined;
+    for ([_]usize{ 0, 1, 63, 64, 65, 71, 72, 73, 80, 128, 129, 257 }) |len| {
+        const prompt = try t.allocator.alloc(u32, len);
+        defer t.allocator.free(prompt);
+        for (prompt, 0..) |*tok, i| tok.* = @intCast(i + 1);
+        for ([_]usize{ 0, 1, 7, 8, 9, 64, 300 }) |backoff| {
+            for ([_]usize{ 0, 63, 64, 65, 71, 72, 200, std.math.maxInt(usize) }) |restored| {
+                const got = ringMarkPositions(prompt, restored, mark, backoff, &got_buf);
+                const exp = scalarRef(prompt, restored, mark, backoff, &ref_buf);
+                try t.expectEqualSlices(usize, exp, got);
+            }
+        }
+    }
+
+    // Hits at every lane 0..7, all-8 consecutive hits in one vector, hits at end-1/end-8/end-9, and random dense/sparse.
+    var prng = std.Random.DefaultPrng.init(0x56_00_CAFE);
+    const rnd = prng.random();
+    var big: [2048]u32 = undefined;
+    for (0..8) |lane| {
+        @memset(&big, 42);
+        big[RING_RESTORE_MIN_TOKENS + lane] = mark;
+        big[RING_RESTORE_MIN_TOKENS + 64 + lane] = mark;
+        big[2000 - 1] = mark;
+        big[2000 - 8] = mark;
+        big[2000 - 9] = mark;
+        for ([_]usize{ 0, 1, 7, 8, 48 }) |backoff| {
+            for ([_]usize{ 0, 63, 64, 70, 71 }) |restored| {
+                const got = ringMarkPositions(&big, restored, mark, backoff, &got_buf);
+                const exp = scalarRef(&big, restored, mark, backoff, &ref_buf);
+                try t.expectEqualSlices(usize, exp, got);
+            }
+        }
+    }
+    // Consecutive 8-lane burst inside one SIMD chunk + dense random hits exercising thinning.
+    @memset(&big, 7);
+    for (128..136) |idx| big[idx] = mark;
+    for (0..40) |_| big[rnd.uintLessThan(usize, big.len)] = mark;
+    for ([_]usize{ 0, 3, 8, 17, 100 }) |backoff| {
+        for ([_]usize{ 0, 64, 127, 130, 500 }) |restored| {
+            const got = ringMarkPositions(&big, restored, mark, backoff, &got_buf);
+            const exp = scalarRef(&big, restored, mark, backoff, &ref_buf);
+            try t.expectEqualSlices(usize, exp, got);
+        }
+    }
 }

@@ -2905,3 +2905,101 @@ test "R2P-04: ringed SSD restore populates disk_restore while preserving admissi
     try testing.expectEqual(disk_id, hit.disk_restore.?.id);
     try testing.expectEqual(@as(u32, 599), hit.disk_restore.?.rows);
 }
+
+test "S10 highestCheckpointAtOrBelow and highestCoveringCheckpoint: binary search matches linear/retry references" {
+    const prefix_arch = @import("arch/prefix.zig");
+    const linearRef = struct {
+        fn run(cps: []const trunk_mod.SSMCheckpoint, limit: usize) ?*const trunk_mod.SSMCheckpoint {
+            var picked: ?*const trunk_mod.SSMCheckpoint = null;
+            for (cps) |*cp| {
+                if (cp.layers.len == 0 or cp.isReleased()) continue;
+                if (cp.pos > limit) break;
+                picked = cp;
+            }
+            return picked;
+        }
+    }.run;
+    const coverRef = struct {
+        fn run(cps: []const trunk_mod.SSMCheckpoint, limit: usize) ?*const trunk_mod.SSMCheckpoint {
+            var cap = limit;
+            while (linearRef(cps, cap)) |cp| {
+                const src = HotPrefixCache.qsaHistorySource(cps, cp) orelse cp;
+                if (prefix_arch.aux.checkpointQsaCoversPos(cp, src, cp.pos)) return cp;
+                if (cp.pos == 0) break;
+                cap = cp.pos - 1;
+            }
+            return null;
+        }
+    }.run;
+
+    var empty_layers = [_]trunk_mod.SSMCacheEntrySnapshot{};
+    var dummy_layer = [_]trunk_mod.SSMCacheEntrySnapshot{.{
+        .conv_state = .{ .ctx = null },
+        .ssm_state = .{ .ctx = null },
+        .initialized = false,
+    }};
+    var cps: [160]trunk_mod.SSMCheckpoint = undefined;
+    for (&cps, 0..) |*cp, i| {
+        const pos: usize = if (i > 0 and i % 11 == 0) cps[i - 1].pos else (i + 1) * 64;
+        cp.* = .{
+            .pos = pos,
+            .layers = if (i % 13 == 0) &empty_layers else &dummy_layer,
+            .released = (i % 7 == 0),
+        };
+    }
+    for ([_]usize{ 0, 1, 2, 16, 64, 160 }) |n| {
+        const slice = cps[0..n];
+        for ([_]usize{ 0, 63, 64, 65, 512, 704, 1024, 5000, 10_240, 999_999 }) |limit| {
+            try testing.expectEqual(linearRef(slice, limit), HotPrefixCache.highestCheckpointAtOrBelow(slice, limit));
+            try testing.expectEqual(coverRef(slice, limit), HotPrefixCache.highestCoveringCheckpoint(slice, limit));
+        }
+    }
+}
+
+test "S1 recordsStamp: cached tokens_hash moves on token updates while preserving fallback when tokens_hash == 0" {
+    const df = @import("disk_format.zig");
+    const a = testing.allocator;
+    const dense = kv_quant.KVQuantConfig.dense;
+    var cache = HotPrefixCache.init(a, 4);
+    defer cache.deinit();
+
+    const toks_a = try a.dupe(u32, &.{ 10, 20, 30, 40, 50 });
+    const toks_b = try a.dupe(u32, &.{ 10, 20, 99, 40, 50 });
+    defer a.free(toks_b);
+    try cache.entries.append(a, .{
+        .tokens = toks_a,
+        .tokens_hash = df.hashTokens(toks_a),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+        .last_used = 1,
+        .quant_config = dense,
+        .kv_bytes = 0,
+    });
+    const s0 = cache.recordsStamp();
+    try testing.expectEqual(s0, cache.recordsStamp());
+
+    // Update entry tokens + cached hash -> stamp moves.
+    @memcpy(cache.entries.items[0].tokens, toks_b);
+    cache.entries.items[0].tokens_hash = df.hashTokens(cache.entries.items[0].tokens);
+    const s1 = cache.recordsStamp();
+    try testing.expect(s0 != s1);
+
+    // Raw literal with `tokens_hash == 0` still falls back to hashing slice directly.
+    cache.entries.items[0].tokens_hash = 0;
+    const s_raw0 = cache.recordsStamp();
+    cache.entries.items[0].tokens[2] = 777;
+    try testing.expect(s_raw0 != cache.recordsStamp());
+
+    // PendingDiskFlush cached `tokens_hash`.
+    const pd_toks = try a.dupe(u32, &.{ 1, 2, 3, 4, 5 });
+    cache.pending_disk = .{
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+        .tokens = pd_toks,
+        .tokens_hash = df.hashTokens(pd_toks),
+        .has_tools = false,
+    };
+    const s_pd0 = cache.recordsStamp();
+    cache.pending_disk.?.tokens[3] = 888;
+    cache.pending_disk.?.tokens_hash = df.hashTokens(cache.pending_disk.?.tokens);
+    try testing.expect(s_pd0 != cache.recordsStamp());
+}

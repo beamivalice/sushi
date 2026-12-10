@@ -482,20 +482,41 @@ pub fn glmCommitLenFor(
         if (@as(u64, newest) * row_bytes + cps_total + window_bytes <= budget) return newest;
         return pc.HotPrefixCache.trimLenForBudgetPure(budget -| window_bytes, newest, row_bytes, positions, cp_bytes, policy, null);
     }
-    const price = struct {
-        fn at(p: usize, rb: u64, win: u64, pos: []const usize, bytes: []const u64) u64 {
-            var total: u64 = @as(u64, p) * rb + win;
-            for (pos, bytes) |q, b| {
-                if (q <= p) total += b;
-            }
-            return total;
+    var sum_le_newest: u64 = 0;
+    var sum_lt_newest: u64 = 0;
+    var sorted = true;
+    for (positions, cp_bytes, 0..) |q, b, idx| {
+        if (idx > 0 and q < positions[idx - 1]) sorted = false;
+        if (q <= newest) {
+            sum_le_newest += b;
+            if (q < newest) sum_lt_newest += b;
         }
-    }.at;
-    if (price(newest, row_bytes, window_bytes, positions, cp_bytes) <= budget) return newest;
+    }
+    if (@as(u64, newest) * row_bytes + window_bytes + sum_le_newest <= budget) return newest;
+    if (sorted) {
+        var running = sum_lt_newest;
+        var k = positions.len;
+        while (k > 0 and positions[k - 1] >= newest) k -= 1;
+        while (k > 0) {
+            const p = positions[k - 1];
+            if (@as(u64, p) * row_bytes + running <= budget) return p;
+            while (k > 0 and positions[k - 1] == p) {
+                k -= 1;
+                running -= cp_bytes[k];
+            }
+        }
+        return null;
+    }
     var k = positions.len;
     while (k > 0) {
         k -= 1;
-        if (positions[k] < newest and price(positions[k], row_bytes, 0, positions, cp_bytes) <= budget) return positions[k];
+        if (positions[k] < newest) {
+            var total: u64 = @as(u64, positions[k]) * row_bytes;
+            for (positions, cp_bytes) |q, b| {
+                if (q <= positions[k]) total += b;
+            }
+            if (total <= budget) return positions[k];
+        }
     }
     return null;
 }
@@ -971,4 +992,66 @@ test "the request-grid hooks answer the generator's grid, and a slot without a r
     try std.testing.expectEqual(rounds.glm_checkpoint_stride, requestCheckpointStride());
     try std.testing.expectEqual(rounds.glmCaptureSchedule(rounds.glm_capture_stride, 16, 256, 5000).backoff, requestCaptureBackoff(16, 256, 5000));
     try std.testing.expectEqual(rounds.glmChunkEnd(0, 5000, 2048, 2048, 0, true), requestChunkEnd(0, 5000, 2048, 2048, 0, true));
+}
+
+test "S5 glmCommitLenFor(disk=true): O(K) running sum matches O(K^2) price reference across equal positions, bounds, and unsorted inputs" {
+    const refDisk = struct {
+        fn run(budget: u64, newest: usize, row_bytes: u64, window_bytes: u64, positions: []const usize, cp_bytes: []const u64) ?usize {
+            if (newest == 0) return null;
+            if (budget == 0) return newest;
+            const price = struct {
+                fn at(p: usize, rb: u64, win: u64, pos: []const usize, bytes: []const u64) u64 {
+                    var total: u64 = @as(u64, p) * rb + win;
+                    for (pos, bytes) |q, b| {
+                        if (q <= p) total += b;
+                    }
+                    return total;
+                }
+            }.at;
+            if (price(newest, row_bytes, window_bytes, positions, cp_bytes) <= budget) return newest;
+            var k = positions.len;
+            while (k > 0) {
+                k -= 1;
+                if (positions[k] < newest and price(positions[k], row_bytes, 0, positions, cp_bytes) <= budget) return positions[k];
+            }
+            return null;
+        }
+    }.run;
+
+    const eq_pos = [_]usize{ 100, 200, 200, 200, 300, 300, 500 };
+    const eq_bytes = [_]u64{ 1000, 2000, 3000, 4000, 5000, 6000, 7000 };
+    const unsorted_pos = [_]usize{ 300, 100, 200, 200 };
+    const unsorted_bytes = [_]u64{ 3000, 1000, 2000, 2500 };
+    const cases = [_]struct { pos: []const usize, bytes: []const u64 }{
+        .{ .pos = &.{}, .bytes = &.{} },
+        .{ .pos = &.{128}, .bytes = &.{4096} },
+        .{ .pos = &eq_pos, .bytes = &eq_bytes },
+        .{ .pos = &unsorted_pos, .bytes = &unsorted_bytes },
+    };
+    const row_bytes: u64 = 16;
+    for (cases) |c| {
+        for ([_]usize{ 0, 50, 100, 200, 300, 500, 600 }) |newest| {
+            for ([_]u64{ 0, 5000 }) |win| {
+                for ([_]u64{ 0, 1, 2599, 2600, 10_000, 13_199, 13_200, 25_000, 40_000, 1_000_000 }) |budget| {
+                    try testing.expectEqual(
+                        refDisk(budget, newest, row_bytes, win, c.pos, c.bytes),
+                        glmCommitLenFor(.min_span, budget, true, newest, row_bytes, win, c.pos, c.bytes),
+                    );
+                }
+            }
+        }
+    }
+
+    var wide_pos: [192]usize = undefined;
+    var wide_bytes: [192]u64 = undefined;
+    for (0..192) |i| {
+        wide_pos[i] = (i + 1) * 512;
+        wide_bytes[i] = 1024 + @as(u64, i) * 37;
+    }
+    for ([_]u64{ 1, 50_000, 500_000, 1_500_000, 5_000_000 }) |budget| {
+        try testing.expectEqual(
+            refDisk(budget, wide_pos[191], row_bytes, 4096, &wide_pos, &wide_bytes),
+            glmCommitLenFor(.min_span, budget, true, wide_pos[191], row_bytes, 4096, &wide_pos, &wide_bytes),
+        );
+    }
 }
