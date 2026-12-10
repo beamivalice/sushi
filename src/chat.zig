@@ -120,30 +120,51 @@ pub fn orderMessages(model_type: []const u8, messages: []Message) void {
 /// and the raise is a silent generic fallback; MiMo's renders it in place.
 /// Returns the joined buffer the caller owns, null when nothing moved.
 pub fn foldSystemMessages(allocator: std.mem.Allocator, messages: *std.ArrayList(Message)) !?[]const u8 {
+    if (messages.items.len <= 1) return null;
+    const lead_is_system = std.mem.eql(u8, messages.items[0].role, "system");
     var extra: usize = 0;
-    for (messages.items[@min(messages.items.len, 1)..]) |m| {
-        if (std.mem.eql(u8, m.role, "system")) extra += 1;
+    var joined_len: usize = if (lead_is_system) messages.items[0].content.len else 0;
+    for (messages.items[1..]) |m| {
+        if (std.mem.eql(u8, m.role, "system")) {
+            extra += 1;
+            if (joined_len > 0) joined_len += 2;
+            joined_len += m.content.len;
+        }
     }
     if (extra == 0) return null;
-    const lead_is_system = messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system");
-    var joined = std.ArrayList(u8).empty;
-    errdefer joined.deinit(allocator);
-    if (lead_is_system) try joined.appendSlice(allocator, messages.items[0].content);
-    var i: usize = if (lead_is_system) 1 else 0;
-    while (i < messages.items.len) {
-        if (!std.mem.eql(u8, messages.items[i].role, "system")) {
-            i += 1;
-            continue;
-        }
-        if (joined.items.len > 0) try joined.appendSlice(allocator, "\n\n");
-        try joined.appendSlice(allocator, messages.items[i].content);
-        _ = messages.orderedRemove(i);
-    }
-    const text = try joined.toOwnedSlice(allocator);
+
+    const text = try allocator.alloc(u8, joined_len);
+    var pos: usize = 0;
     if (lead_is_system) {
-        messages.items[0].content = text;
+        @memcpy(text[0..messages.items[0].content.len], messages.items[0].content);
+        pos = messages.items[0].content.len;
+    }
+
+    const items = messages.items;
+    var dst: usize = if (lead_is_system) 1 else 0;
+    const start: usize = if (lead_is_system) 1 else 0;
+    for (items[start..]) |m| {
+        if (std.mem.eql(u8, m.role, "system")) {
+            if (pos > 0) {
+                @memcpy(text[pos..][0..2], "\n\n");
+                pos += 2;
+            }
+            @memcpy(text[pos..][0..m.content.len], m.content);
+            pos += m.content.len;
+        } else {
+            items[dst] = m;
+            dst += 1;
+        }
+    }
+    std.debug.assert(pos == joined_len);
+    if (lead_is_system) {
+        items[0].content = text;
+        messages.items.len = dst;
     } else {
-        try messages.insert(allocator, 0, .{ .role = "system", .content = text });
+        // extra >= 1 guarantees dst <= old_len - 1, so items[1 .. dst + 1] stays within items[0..old_len].
+        std.mem.copyBackwards(Message, items[1 .. dst + 1], items[0..dst]);
+        items[0] = .{ .role = "system", .content = text };
+        messages.items.len = dst + 1;
     }
     return text;
 }
@@ -254,7 +275,8 @@ pub const Message = struct {
 
 /// Only a template that reads `preserve_thinking` is handed the switch; `--preserve-thinking` and the per-model key do nothing elsewhere.
 pub fn templateTakesPreserveThinking(chat_config: *const ChatConfig) bool {
-    return asks.preserveThinking(chat_config.facts());
+    const p = chat_config.profile();
+    return p.reads_preserve_thinking or p.reads_preserved_thinking;
 }
 
 /// Chat template configuration loaded from tokenizer_config.json.
@@ -310,6 +332,12 @@ pub const ChatConfig = struct {
     /// `compiledFacts`, for a config that is compiled by contract: every load compiles, a test calls `compile`.
     pub fn facts(self: *const ChatConfig) *const Facts {
         return self.compiledFacts() catch @panic("ChatConfig: a fact asked of a template never compiled; call compile()");
+    }
+
+    fn profile(self: *const ChatConfig) *const TemplateProfile {
+        if (self.compiled) |c| if (c.compiledFrom(self.chat_template)) return &c.profile;
+        if (self.chat_template.len == 0) return &empty_profile;
+        @panic("ChatConfig: a fact asked of a template never compiled; call compile()");
     }
 
     /// What the template may print and where, for the reserved-token mask: null with no template, so suppression
@@ -443,6 +471,62 @@ const ProbeMemo = struct {
     }
 };
 
+/// Precomputed answers to `asks.*` over a compiled template's facts (`Compiled.init`), turning per-request scans
+/// of `facts.emitted` (`asks.thinkOpener`, `Facts.emits`, etc.) into O(1) field reads.
+const TemplateProfile = struct {
+    const EffortDialect = enum {
+        effort_words,
+        scale_style,
+        effort_off_ladder,
+        effort_ladder,
+        no_think_word,
+        reasoning_header,
+        default,
+    };
+
+    effort_dialect: EffortDialect = .default,
+    scale_style: bool = false,
+    reads_preserve_thinking: bool = false,
+    reads_preserved_thinking: bool = false,
+    reads_tools: bool = false,
+    compares_tool: bool = false,
+    reads_effort: bool = false,
+    reads_enable_thinking: bool = false,
+    supports_reasoning: bool = false,
+    think_opener: ?[]const u8 = null,
+
+    fn fromFacts(f: *const Facts) TemplateProfile {
+        const scale_style = asks.thinkingMode(f);
+        const effort_dialect: EffortDialect = if (asks.effortWords(f))
+            .effort_words
+        else if (scale_style)
+            .scale_style
+        else if (asks.effortOffLadder(f))
+            .effort_off_ladder
+        else if (asks.effortLadder(f))
+            .effort_ladder
+        else if (asks.noThinkWord(f))
+            .no_think_word
+        else if (asks.reasoningHeader(f))
+            .reasoning_header
+        else
+            .default;
+        return .{
+            .effort_dialect = effort_dialect,
+            .scale_style = scale_style,
+            .reads_preserve_thinking = f.reads("preserve_thinking"),
+            .reads_preserved_thinking = f.reads("preserved_thinking"),
+            .reads_tools = asks.tools(f),
+            .compares_tool = asks.toolRole(f),
+            .reads_effort = asks.effort(f),
+            .reads_enable_thinking = asks.enableThinking(f),
+            .supports_reasoning = asks.reasoning(f),
+            .think_opener = asks.thinkOpener(f),
+        };
+    }
+};
+const empty_profile: TemplateProfile = .{};
+
 /// A chat template compiled, with the late-system form its arch edits in (`arch_chat.lateSystemTemplate`).
 pub const Compiled = struct {
     main: Tpl,
@@ -450,6 +534,7 @@ pub const Compiled = struct {
     main_text: ?[]const u8,
     late_system: ?Tpl,
     late_text: ?[]const u8,
+    profile: TemplateProfile = .{},
     /// `assistantTurnRenders` of a load's compile, in `turns_arena`; empty for a compile no config keeps.
     turns: TurnRenders = .{ .turns = &.{}, .outside = &.{} },
     turns_arena: ?std.heap.ArenaAllocator = null,
@@ -468,6 +553,7 @@ pub const Compiled = struct {
         const effective_text = c.main_text orelse text;
         c.main = try Tpl.init(allocator, effective_text, at_load);
         errdefer c.main.deinit();
+        c.profile = TemplateProfile.fromFacts(c.facts());
         c.late_text = if (model_type) |m| try arch_chat.lateSystemTemplate(m, allocator, effective_text) else null;
         errdefer if (c.late_text) |t| allocator.free(t);
         c.late_system = if (c.late_text) |t| try Tpl.init(allocator, t, at_load) else null;
@@ -889,7 +975,7 @@ pub fn renderChatSpans(
     const compiled = try templatesOf(allocator, chat_config, &own);
     const main_tpl = &compiled.main;
     const render_tpl: *const Tpl = if (hasLateSystem(msgs)) if (compiled.late_system) |*l| l else main_tpl else main_tpl;
-    const tpl_has_tools = asks.tools(compiled.facts());
+    const tpl_has_tools = compiled.profile.reads_tools;
     const messages_have_tool_content = messagesHaveToolContent(msgs);
     const settings = try templateSettings(allocator, chat_config, enable_thinking, effort);
     switch (settings.reasoning_effort) {
@@ -901,7 +987,7 @@ pub fn renderChatSpans(
     // some templates guard the header to user/assistant/system. Probe only
     // tool-bearing requests; explicit tool branches remain the zero-cost path.
     const tpl_has_tool_role = !messages_have_tool_content or
-        asks.toolRole(compiled.facts()) or
+        compiled.profile.compares_tool or
         try templateProbePreservesToolContent(allocator, main_tpl, &settings);
     const needs_inject_tools = tools_json != null and !tpl_has_tools;
     const needs_rewrite_tool_role = !tpl_has_tool_role and messages_have_tool_content;
@@ -1663,22 +1749,94 @@ pub const max_json_nesting: usize = 256;
 pub fn jsonNestingExceeds(body: []const u8, limit: usize) bool {
     const first = std.mem.indexOfNone(u8, body, " \t\r\n") orelse return false;
     if (body[first] != '{' and body[first] != '[') return false;
+    const V16 = @Vector(16, u8);
+    const v_quote: V16 = @splat('"');
+    const v_bs: V16 = @splat('\\');
+    const v_case: V16 = @splat(0x20);
+    const v_open: V16 = @splat('{'); // '[' | 0x20 == '{' and '{' | 0x20 == '{' (exact)
+    const v_close: V16 = @splat('}'); // ']' | 0x20 == '}' and '}' | 0x20 == '}' (exact)
+
+    const s = body[first..];
+    var i: usize = 0;
     var depth: usize = 0;
     var in_string = false;
-    var escaped = false;
-    for (body[first..]) |c| {
+    while (i < s.len) {
         if (in_string) {
-            if (escaped) escaped = false else if (c == '\\') escaped = true else if (c == '"') in_string = false;
+            while (i + 16 <= s.len) {
+                const v: V16 = s[i..][0..16].*;
+                const hit = (v == v_quote) | (v == v_bs);
+                const raw: u16 = @bitCast(hit);
+                const mask = if (comptime builtin.cpu.arch.endian() == .big) @bitReverse(raw) else raw;
+                if (mask == 0) {
+                    i += 16;
+                    continue;
+                }
+                i += @ctz(mask);
+                if (s[i] == '"') {
+                    in_string = false;
+                    i += 1;
+                    break;
+                }
+                i += 2;
+            } else {
+                while (i < s.len) {
+                    const c = s[i];
+                    if (c == '"') {
+                        in_string = false;
+                        i += 1;
+                        break;
+                    }
+                    if (c == '\\') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
             continue;
         }
-        switch (c) {
-            '"' => in_string = true,
-            '{', '[' => {
-                depth += 1;
-                if (depth > limit) return true;
-            },
-            '}', ']' => depth -|= 1,
-            else => {},
+        while (i + 16 <= s.len) {
+            const v: V16 = s[i..][0..16].*;
+            const folded = v | v_case;
+            const hit = (v == v_quote) | (folded == v_open) | (folded == v_close);
+            const raw: u16 = @bitCast(hit);
+            const mask = if (comptime builtin.cpu.arch.endian() == .big) @bitReverse(raw) else raw;
+            if (mask == 0) {
+                i += 16;
+                continue;
+            }
+            i += @ctz(mask);
+            const c = s[i];
+            i += 1;
+            switch (c) {
+                '"' => {
+                    in_string = true;
+                    break;
+                },
+                '{', '[' => {
+                    depth += 1;
+                    if (depth > limit) return true;
+                },
+                '}', ']' => depth -|= 1,
+                else => unreachable,
+            }
+        } else {
+            while (i < s.len) {
+                const c = s[i];
+                i += 1;
+                switch (c) {
+                    '"' => {
+                        in_string = true;
+                        break;
+                    },
+                    '{', '[' => {
+                        depth += 1;
+                        if (depth > limit) return true;
+                    },
+                    '}', ']' => depth -|= 1,
+                    else => {},
+                }
+            }
         }
     }
     return false;
@@ -1738,9 +1896,20 @@ const Arguments = struct {
 /// `s`, or where it holds ill-formed UTF-8 a copy with U+FFFD for each bad sequence: the engine reads only valid
 /// UTF-8 (a JSON string never held anything else).
 fn utf8Text(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
+    const I32 = @Vector(32, i8);
+    const v_zero: I32 = @splat(0);
     var i: usize = 0;
     while (i < s.len) {
-        if (s[i] < 0x80) {
+        if (i + 32 <= s.len) {
+            const v: I32 = @bitCast(s[i..][0..32].*);
+            if (!@reduce(.Or, v < v_zero)) {
+                i += 32;
+                continue;
+            }
+            const raw: u32 = @bitCast(v < v_zero);
+            const mask = if (comptime builtin.cpu.arch.endian() == .big) @bitReverse(raw) else raw;
+            i += @ctz(mask);
+        } else if (s[i] < 0x80) {
             i += 1;
             continue;
         }
@@ -1748,14 +1917,26 @@ fn utf8Text(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const 
         if (!seq.valid) break;
         i = seq.end;
     } else return s;
+
     var out = try std.ArrayList(u8).initCapacity(arena, s.len + 2);
     out.appendSliceAssumeCapacity(s[0..i]);
     while (i < s.len) {
-        if (s[i] < 0x80) {
-            try out.append(arena, s[i]);
-            i += 1;
-            continue;
+        const ascii_start = i;
+        while (i + 32 <= s.len) {
+            const v: I32 = @bitCast(s[i..][0..32].*);
+            if (!@reduce(.Or, v < v_zero)) {
+                i += 32;
+                continue;
+            }
+            const raw: u32 = @bitCast(v < v_zero);
+            const mask = if (comptime builtin.cpu.arch.endian() == .big) @bitReverse(raw) else raw;
+            i += @ctz(mask);
+            break;
+        } else {
+            while (i < s.len and s[i] < 0x80) : (i += 1) {}
         }
+        if (i > ascii_start) try out.appendSlice(arena, s[ascii_start..i]);
+        if (i >= s.len) break;
         const seq = utf8_seq.utf8Next(s, i);
         try out.appendSlice(arena, if (seq.valid) s[i..seq.end] else "\u{FFFD}");
         i = seq.end;
@@ -1847,13 +2028,14 @@ fn contentParts(arena: std.mem.Allocator, msg: Message, parts: []const MediaPart
 /// are the server's.
 fn atomContent(arena: std.mem.Allocator, msg: Message, parts: []const MediaPart, atom: []const u8) error{OutOfMemory}!template_engine.Str {
     const content = msg.content;
+    const safe_atom = try utf8Text(arena, atom);
     var text: template_engine.Builder = .{};
     var from: usize = 0;
     for (parts) |p| {
         const at = @max(from, @min(p.at, content.len));
         if (p.kind != .image) continue;
         if (at > from) try appendJoined(arena, &text, try contentText(arena, msg, from, at));
-        try appendJoined(arena, &text, .{ .bytes = atom });
+        try appendJoined(arena, &text, .{ .bytes = safe_atom });
         from = at;
     }
     if (from < content.len) try appendJoined(arena, &text, try contentText(arena, msg, from, content.len));
@@ -1914,10 +2096,12 @@ const RenderContext = struct {
 
     fn build(ptr: *const anyopaque, arena: std.mem.Allocator, diag: *template_engine.Diagnostic) template_engine.Error!template_engine.Vars {
         const self: *const RenderContext = @ptrCast(@alignCast(ptr));
+        // `templateMessages` validates/mends every string field via `utf8Text`, so `fromStructAssumeUtf8` avoids a
+        // redundant second full-prompt UTF-8 pass while keeping strict validation on `settings` below.
         const typed = try templateMessages(arena, self.messages, self.image_atom);
         const list = try arena.alloc(template_engine.Value, typed.len);
-        for (typed, self.messages, list) |t, m, *v| v.* = try template_engine.fromInput(arena, t, messageOrigin(m.role), "messages", diag);
-        const messages = try template_engine.fromInput(arena, @as([]const template_engine.Value, list), .template, "messages", diag);
+        for (typed, self.messages, list) |t, m, *v| v.* = try template_engine.fromStructAssumeUtf8(arena, t, messageOrigin(m.role));
+        const messages = try template_engine.fromStructAssumeUtf8(arena, @as([]const template_engine.Value, list), .template);
         var tools: ?template_engine.Value = null;
         if (self.tools) |t| if (t.len > 0) {
             tools = try template_engine.readJson(arena, t, "tools", .input, diag);
@@ -1990,18 +2174,18 @@ fn dictField(d: *const template_engine.Dict, name: []const u8) ?template_engine.
 ///
 /// Read on the KEY, so a family reading a different one is untouched.
 pub fn templateConsumesEffort(chat_config: *const ChatConfig) bool {
-    return asks.effort(chat_config.facts());
+    return chat_config.profile().reads_effort;
 }
 
 /// The model can produce reasoning_content: its template reads `enable_thinking` or prints a think opener (`<think>`).
 pub fn templateSupportsThinking(chat_config: *const ChatConfig) bool {
-    return asks.reasoning(chat_config.facts());
+    return chat_config.profile().supports_reasoning;
 }
 
 /// The one spelling of think opener the template prints. Null when it prints none, or a dynamic or conflicting one:
 /// a generated tag needs one unambiguous literal spelling, else the unsupported-format fallback stays.
 pub fn templateThinkOpener(chat_config: *const ChatConfig) ?[]const u8 {
-    return asks.thinkOpener(chat_config.facts());
+    return chat_config.profile().think_opener;
 }
 
 /// OpenAI's effort vocabulary -> the scale dialect, the JSON value a `thinking_mode` encoder takes (DeepSeek-V4.1):
@@ -2061,33 +2245,27 @@ fn offLadderEffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
 fn templateSettings(allocator: std.mem.Allocator, chat_config: *const ChatConfig, enable_thinking: bool, effort: ?[]const u8) !Settings {
     var own: ?*Compiled = null;
     defer if (own) |c| c.deinit(allocator);
-    const facts = (try templatesOf(allocator, chat_config, &own)).facts();
+    const p = &(try templatesOf(allocator, chat_config, &own)).profile;
     // Templates that ignore `reasoning_effort` get high/no_think. The families
     // that read it each have their own vocabulary (GLM's free word, Qwen3.8's
     // xhigh|medium|low, DeepSeek's low|high|max) and raise on any other string:
     // a raise swaps in fallbackFormatChat (wrong-family tags), so every one is
     // mapped below instead of sent the default.
-    const scale_style = asks.thinkingMode(facts);
-    const reasoning_effort: Settings.Effort = if (asks.effortWords(facts))
+    const reasoning_effort: Settings.Effort = switch (p.effort_dialect) {
         // Sushi defaults to high; depth is a prompt instruction, never a token cap.
-        .{ .word = effort orelse "high" }
-    else if (scale_style)
+        .effort_words => .{ .word = effort orelse "high" },
         // V4.1 renders a numeric budget for every thinking turn, on its own ladder.
-        scaleEffort(scaleEffortFor(effort))
-    else if (asks.effortOffLadder(facts))
+        .scale_style => scaleEffort(scaleEffortFor(effort)),
         // Qwen4's vocabulary (`xhigh|high|low|off`): `enable_thinking=false` requires `off`, and default thinking is `high`.
-        .{ .word = offLadderEffortFor(effort, enable_thinking) }
-    else if (asks.effortLadder(facts))
+        .effort_off_ladder => .{ .word = offLadderEffortFor(effort, enable_thinking) },
         // Qwen3.8's vocabulary, keyed on the literal 'xhigh': every 3.8 template raises on OpenAI's "high".
-        .{ .word = ladderEffortFor(effort, enable_thinking) }
-    else if (asks.noThinkWord(facts))
+        .effort_ladder => .{ .word = ladderEffortFor(effort, enable_thinking) },
         // Hy4-Flash's no_think|high|max: the arm's word as the effort table sends it (xhigh and max send max).
-        .{ .word = if (enable_thinking) effort orelse "high" else "no_think" }
-    else if (asks.reasoningHeader(facts))
+        .no_think_word => .{ .word = if (enable_thinking) effort orelse "high" else "no_think" },
         // Step-5's low|medium|high header (`Reasoning: <word>`): defaults to high, no thinking-off switch.
-        .{ .word = effort orelse "high" }
-    else
-        .{ .word = if (enable_thinking) "high" else "no_think" };
+        .reasoning_header => .{ .word = effort orelse "high" },
+        .default => .{ .word = if (enable_thinking) "high" else "no_think" },
+    };
     return .{
         .bos_token = chat_config.bos_token,
         .eos_token = chat_config.eos_token,
@@ -2095,9 +2273,9 @@ fn templateSettings(allocator: std.mem.Allocator, chat_config: *const ChatConfig
         .reasoning_effort = reasoning_effort,
         // DeepSeek-V4.1's template switches on `thinking_mode` ("chat"|"thinking", the reference encoder's own
         // vocabulary). Only set when the template reads it — other families never see the key.
-        .thinking_mode = if (scale_style) (if (enable_thinking) "thinking" else "chat") else null,
-        .preserve_thinking = if (facts.reads("preserve_thinking")) chat_config.preserve_thinking else null,
-        .preserved_thinking = if (facts.reads("preserved_thinking")) chat_config.preserve_thinking else null,
+        .thinking_mode = if (p.scale_style) (if (enable_thinking) "thinking" else "chat") else null,
+        .preserve_thinking = if (p.reads_preserve_thinking) chat_config.preserve_thinking else null,
+        .preserved_thinking = if (p.reads_preserved_thinking) chat_config.preserve_thinking else null,
     };
 }
 
@@ -2238,7 +2416,7 @@ fn fallbackFormatChat(
     try t(allocator, &result, "<|im_start|>assistant\n");
     var own: ?*Compiled = null;
     defer if (own) |c| c.deinit(allocator);
-    if (asks.enableThinking((try templatesOf(allocator, chat_config, &own)).facts())) {
+    if ((try templatesOf(allocator, chat_config, &own)).profile.reads_enable_thinking) {
         if (enable_thinking) {
             try t(allocator, &result, "<think>\n");
         } else {
@@ -2266,6 +2444,7 @@ pub const test_hooks = if (builtin.is_test) struct {
     pub const fillToolDefKeys = self_mod.fillToolDefKeys;
     pub const scaleEffortFor = self_mod.scaleEffortFor;
     pub const templateSettings = self_mod.templateSettings;
+    pub const utf8Text = self_mod.utf8Text;
     pub const fallbackFormatChat = self_mod.fallbackFormatChat;
     pub const probe_memo_cap = self_mod.ProbeMemo.cap;
     pub fn tplInit(allocator: std.mem.Allocator, text: []const u8, at_load: bool) !self_mod.Tpl {

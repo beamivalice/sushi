@@ -584,17 +584,32 @@ fn affix(r: *Renderer, s: []const u8, args: []const Value, ends: bool) Failure!b
     @setRuntimeSafety(true);
     const what = if (ends) "endswith" else "startswith";
     if (args.len < 1 or args.len > 3) return r.fail("{s}() takes from 1 to 3 arguments ({d} given)", .{ what, args.len });
-    const n: i64 = @intCast(render.cpCount(s));
-    var lo: i64 = 0;
-    var hi: i64 = n;
-    if (args.len > 1 and args[1] != .none) lo = try intArg(r, args[1], what);
-    if (args.len > 2 and args[2] != .none) hi = try intArg(r, args[2], what);
-    if (lo < 0) lo = @max(0, lo + n);
-    if (hi < 0) hi = @max(0, hi + n);
-    hi = @min(hi, n);
-    // A start past the end matches nothing, not even '', as in CPython's tailmatch; each probe is still checked.
-    const none = lo > n or lo > hi;
-    const sub = if (none) "" else render.cpSlice(s, @intCast(lo), @intCast(hi));
+    const has_start = args.len > 1 and args[1] != .none;
+    const has_end = args.len > 2 and args[2] != .none;
+    const start_arg: ?i64 = if (has_start) try intArg(r, args[1], what) else null;
+    const end_arg: ?i64 = if (has_end) try intArg(r, args[2], what) else null;
+    var none = false;
+    var sub: []const u8 = s;
+    if (!has_start and !has_end) {
+        // Direct O(1) slice: avoids 2x full-string codepoint scans on the common 1-arg form.
+    } else if (!has_end and start_arg.? >= 0) {
+        if (render.cpByteOffsetExact(s, @intCast(start_arg.?))) |off| {
+            sub = s[off..];
+        } else {
+            none = true;
+            sub = "";
+        }
+    } else {
+        const n: i64 = @intCast(render.cpCount(s));
+        var lo: i64 = start_arg orelse 0;
+        var hi: i64 = end_arg orelse n;
+        if (lo < 0) lo = @max(0, lo + n);
+        if (hi < 0) hi = @max(0, hi + n);
+        hi = @min(hi, n);
+        // A start past the end matches nothing, not even '', as in CPython's tailmatch; each probe is still checked.
+        none = lo > n or lo > hi;
+        sub = if (none) "" else render.cpSlice(s, @intCast(lo), @intCast(hi));
+    }
     const probes: []const Value = switch (args[0]) {
         .list => |l| if (l.kind == .tuple) l.items.items else return r.fail("{s} first arg must be str or a tuple of str", .{what}),
         else => args[0..1],
@@ -979,8 +994,8 @@ const Step = union(enum) {
 const Lazy = struct {
     source: *value.List,
     step: Step,
-    /// `unique`'s keys so far.
-    seen: std.ArrayListUnmanaged(Value) = .empty,
+    /// `unique`'s keys so far (lazy hash-indexed `Dict` preserving Python equality semantics).
+    seen: value.Dict = .{},
 };
 
 /// `step` over `input`'s items as a generator: made now over a list, a dict or a string, read as it is read over
@@ -994,7 +1009,7 @@ fn generator(r: *Renderer, input: Value, step: Step) Failure!Value {
         l.* = .{ .kind = .generator, .lazy = lazy };
         return .{ .list = l };
     }
-    var seen = std.ArrayListUnmanaged(Value).empty;
+    var seen: value.Dict = .{};
     var out = std.ArrayList(Value).empty;
     // A map that applies a filter nests against the call depth.
     const nests = step == .map_filter;
@@ -1025,7 +1040,7 @@ fn ownStep(r: *Renderer, step: Step) Failure!Step {
 }
 
 /// What `step` makes of `item`; null when it drops it.
-fn stepItem(r: *Renderer, step: Step, seen: *std.ArrayListUnmanaged(Value), item: Value) Failure!?Value {
+fn stepItem(r: *Renderer, step: Step, seen: *value.Dict, item: Value) Failure!?Value {
     @setRuntimeSafety(true);
     switch (step) {
         .map_filter => |f| return try applyFilter(r, f.filter, item, f.args, f.kws),
@@ -1038,9 +1053,8 @@ fn stepItem(r: *Renderer, step: Step, seen: *std.ArrayListUnmanaged(Value), item
         .unique => |f| {
             const k = try keyOf(r, item, f.attr, f.case_sensitive);
             try r.hashable(k);
-            for (seen.items) |s| if (value.eql(&r.meter, s, k, 0) catch |e| return r.named(e)) return null;
-            try seen.append(r.arena, k);
-            return item;
+            const added = seen.insertUnique(&r.meter, r.arena, k) catch |e| return r.named(e);
+            return if (added) item else null;
         },
     }
 }

@@ -3909,3 +3909,305 @@ test "R5C-11: fallback tool-call history re-templating must JSON-escape tc.name 
         try testing.expect(parsed.value.object.get("arguments").? == .object);
     }
 }
+
+test "C1 parity: jsonNestingExceeds SIMD matches scalar reference across alignments, escapes, UTF-8, and boundaries" {
+    const ref = struct {
+        fn call(body: []const u8, limit: usize) bool {
+            const first = std.mem.indexOfNone(u8, body, " \t\r\n") orelse return false;
+            if (body[first] != '{' and body[first] != '[') return false;
+            var depth: usize = 0;
+            var in_string = false;
+            var escaped = false;
+            for (body[first..]) |c| {
+                if (in_string) {
+                    if (escaped) escaped = false else if (c == '\\') escaped = true else if (c == '"') in_string = false;
+                    continue;
+                }
+                switch (c) {
+                    '"' => in_string = true,
+                    '{', '[' => {
+                        depth += 1;
+                        if (depth > limit) return true;
+                    },
+                    '}', ']' => depth -|= 1,
+                    else => {},
+                }
+            }
+            return false;
+        }
+    }.call;
+
+    const a = testing.allocator;
+    const cases = [_][]const u8{
+        "",
+        "   \t\r\n  ",
+        "123",
+        "\"{{{[[[\"",
+        "{}",
+        "[]",
+        "  \n  {\"a\":[{\"b\":1}]}",
+        "{\"s\":\"\\\"{{{{[[[\\\\\"}\"}",
+        "{\"tail_bs\":\"abcdefghijklmno\\",
+        "{\"tail_bs2\":\"abcdefghijklmno\\\\\"}",
+        "{\"utf8\":\"你好世界🚀\\\"{{{{[[[\\\\\"}",
+        "{\"underflow\":}}}}}}[[[[]]]]}",
+        "[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]",
+        // 16B boundary placements for quotes, backslashes, and brackets
+        "{\"0123456789abcde\":\"0123456789abcdef\\\"0123456789abcdef\\\\\"[{}]}",
+        "{\"k\":\"0123456789abcdef0123456789abcdef\",\"nested\":{\"a\":{\"b\":{\"c\":1}}}}",
+    };
+    for (cases) |body| {
+        for ([_]usize{ 0, 1, 2, 3, 4, 8, 19, 20, 256 }) |limit| {
+            try testing.expectEqual(ref(body, limit), jsonNestingExceeds(body, limit));
+        }
+    }
+
+    // Sweep escape and quote offsets across every lane 0..33 inside a JSON string.
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a);
+    for (0..34) |pad| {
+        buf.clearRetainingCapacity();
+        try buf.appendSlice(a, "{\"s\":\"");
+        try buf.appendNTimes(a, 'x', pad);
+        try buf.appendSlice(a, "\\\"{{{[[[\\\\\"");
+        try buf.appendNTimes(a, ' ', pad % 17);
+        try buf.appendSlice(a, ",\"d\":[[[1]]]}");
+        for ([_]usize{ 1, 3, 4, 5 }) |limit| {
+            try testing.expectEqual(ref(buf.items, limit), jsonNestingExceeds(buf.items, limit));
+        }
+    }
+}
+
+test "C6 parity: utf8Text SIMD matches scalar reference across ASCII, CJK, emoji, invalid bytes, and chunk boundaries" {
+    const utf8_seq = @import("text/utf8_seq.zig");
+    const ref = struct {
+        fn call(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
+            var i: usize = 0;
+            while (i < s.len) {
+                if (s[i] < 0x80) {
+                    i += 1;
+                    continue;
+                }
+                const seq = utf8_seq.utf8Next(s, i);
+                if (!seq.valid) break;
+                i = seq.end;
+            } else return s;
+            var out = try std.ArrayList(u8).initCapacity(arena, s.len + 2);
+            out.appendSliceAssumeCapacity(s[0..i]);
+            while (i < s.len) {
+                if (s[i] < 0x80) {
+                    try out.append(arena, s[i]);
+                    i += 1;
+                    continue;
+                }
+                const seq = utf8_seq.utf8Next(s, i);
+                try out.appendSlice(arena, if (seq.valid) s[i..seq.end] else "\u{FFFD}");
+                i = seq.end;
+            }
+            return out.items;
+        }
+    }.call;
+
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const fixed = [_][]const u8{
+        "",
+        "a",
+        "hello world",
+        "0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef!",
+        "你好世界🚀café—resume",
+        "\xff",
+        "\x80\x81\xc0\xc1\xf5\xfe\xff",
+        "valid prefix \xe2\x82 truncated",
+        "prefix \xed\xa0\x80 surrogate \xf0\x9f\x98\x80 emoji \xff tail",
+    };
+    for (fixed) |s| {
+        const want = try ref(aa, s);
+        const got = try hooks.utf8Text(aa, s);
+        try testing.expectEqualStrings(want, got);
+        // Valid UTF-8 must borrow the input slice without copying.
+        if (want.ptr == s.ptr) try testing.expectEqual(s.ptr, got.ptr);
+    }
+
+    // Sweep non-ASCII valid and invalid bytes across all 0..65 offsets (crossing 32B SIMD lanes).
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a);
+    for (0..66) |pad| {
+        // Valid multi-byte at every lane
+        buf.clearRetainingCapacity();
+        try buf.appendNTimes(a, 'a', pad);
+        try buf.appendSlice(a, "中🚀é");
+        try buf.appendNTimes(a, 'b', 40);
+        const want_v = try ref(aa, buf.items);
+        const got_v = try hooks.utf8Text(aa, buf.items);
+        try testing.expectEqualStrings(want_v, got_v);
+        try testing.expectEqual(buf.items.ptr, got_v.ptr);
+
+        // Invalid byte at every lane + long ASCII runs + second invalid byte
+        buf.clearRetainingCapacity();
+        try buf.appendNTimes(a, 'a', pad);
+        try buf.appendSlice(a, "\xff");
+        try buf.appendNTimes(a, 'z', 45);
+        try buf.appendSlice(a, "日本語\xc3\x28tail");
+        try buf.appendNTimes(a, 'q', pad % 33);
+        const want_bad = try ref(aa, buf.items);
+        const got_bad = try hooks.utf8Text(aa, buf.items);
+        try testing.expectEqualStrings(want_bad, got_bad);
+    }
+}
+
+test "C10 parity: foldSystemMessages O(M) compaction matches orderedRemove reference" {
+    const ref = struct {
+        fn call(allocator: std.mem.Allocator, messages: *std.ArrayList(Message)) !?[]const u8 {
+            var extra: usize = 0;
+            for (messages.items[@min(messages.items.len, 1)..]) |m| {
+                if (std.mem.eql(u8, m.role, "system")) extra += 1;
+            }
+            if (extra == 0) return null;
+            const lead_is_system = messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system");
+            var joined = std.ArrayList(u8).empty;
+            errdefer joined.deinit(allocator);
+            if (lead_is_system) try joined.appendSlice(allocator, messages.items[0].content);
+            var i: usize = if (lead_is_system) 1 else 0;
+            while (i < messages.items.len) {
+                if (!std.mem.eql(u8, messages.items[i].role, "system")) {
+                    i += 1;
+                    continue;
+                }
+                if (joined.items.len > 0) try joined.appendSlice(allocator, "\n\n");
+                try joined.appendSlice(allocator, messages.items[i].content);
+                _ = messages.orderedRemove(i);
+            }
+            const text = try joined.toOwnedSlice(allocator);
+            if (lead_is_system) {
+                messages.items[0].content = text;
+            } else {
+                try messages.insert(allocator, 0, .{ .role = "system", .content = text });
+            }
+            return text;
+        }
+    }.call;
+
+    const a = testing.allocator;
+    const cases = [_][]const Message{
+        &.{},
+        &.{.{ .role = "system", .content = "only" }},
+        &.{.{ .role = "user", .content = "u0" }},
+        &.{ .{ .role = "user", .content = "u0" }, .{ .role = "system", .content = "late1" } },
+        &.{ .{ .role = "system", .content = "" }, .{ .role = "system", .content = "s1" }, .{ .role = "user", .content = "u0" } },
+        &.{ .{ .role = "system", .content = "s0" }, .{ .role = "system", .content = "" }, .{ .role = "system", .content = "s2" } },
+        &.{ .{ .role = "system", .content = "" }, .{ .role = "system", .content = "" } },
+        &.{
+            .{ .role = "user", .content = "u0" },
+            .{ .role = "system", .content = "s1-你好" },
+            .{ .role = "assistant", .content = "a1", .reasoning_content = "r1" },
+            .{ .role = "system", .content = "s2" },
+            .{ .role = "tool", .content = "t1", .tool_call_id = "id1" },
+            .{ .role = "system", .content = "" },
+            .{ .role = "user", .content = "u2" },
+        },
+        &.{
+            .{ .role = "system", .content = "lead" },
+            .{ .role = "user", .content = "u1" },
+            .{ .role = "system", .content = "mid" },
+            .{ .role = "assistant", .content = "a1" },
+            .{ .role = "system", .content = "tail" },
+        },
+    };
+
+    for (cases) |msgs| {
+        var list_ref = std.ArrayList(Message).empty;
+        defer list_ref.deinit(a);
+        try list_ref.appendSlice(a, msgs);
+        var list_got = std.ArrayList(Message).empty;
+        defer list_got.deinit(a);
+        try list_got.appendSlice(a, msgs);
+
+        const r_text = try ref(a, &list_ref);
+        defer if (r_text) |t| a.free(t);
+        const g_text = try foldSystemMessages(a, &list_got);
+        defer if (g_text) |t| a.free(t);
+
+        if (r_text) |rt| {
+            try testing.expect(g_text != null);
+            try testing.expectEqualStrings(rt, g_text.?);
+        } else {
+            try testing.expect(g_text == null);
+        }
+        try testing.expectEqual(list_ref.items.len, list_got.items.len);
+        for (list_ref.items, list_got.items) |rm, gm| {
+            try testing.expectEqualStrings(rm.role, gm.role);
+            try testing.expectEqualStrings(rm.content, gm.content);
+            try testing.expectEqual(rm.tool_call_id, gm.tool_call_id);
+            try testing.expectEqual(rm.reasoning_content, gm.reasoning_content);
+        }
+    }
+}
+
+test "C12 parity: Compiled TemplateProfile matches asks.* across dialects, empty template, and real fixtures" {
+    const a = testing.allocator;
+    const templates = [_][]const u8{
+        "",
+        // Plain template with think tag
+        "{% for m in messages %}{{ m.content }}{% endfor %}{% if enable_thinking %}<think>{% endif %}",
+        // GLM effortWords
+        "[gMASK]<sop>{% if effective_reasoning_effort %}{{ effective_reasoning_effort }}{% endif %}{% if tools %}T{% endif %}",
+        // DeepSeek thinkingMode
+        "{% if thinking_mode == 'thinking' %}<think>{% endif %}{{ reasoning_effort }}",
+        // Qwen4 effortOffLadder + preserve_thinking
+        "{% if reasoning_effort == 'xhigh' or reasoning_effort == 'off' %}{% endif %}{% if preserve_thinking %}{% endif %}",
+        // Qwen3.8 effortLadder
+        "{% if reasoning_effort == 'xhigh' %}<think>{% endif %}{% for m in messages %}{% if m.role == 'tool' %}{% endif %}{% endfor %}",
+        // Hy4 noThinkWord + preserved_thinking
+        "{% if reasoning_effort == 'no_think' %}{% endif %}{% if preserved_thinking %}{% endif %}",
+        // Step-5 reasoningHeader
+        "Reasoning: {{ reasoning_effort }}<think>",
+        // Conflicting think openers -> null
+        "{% if enable_thinking %}<think>{% else %}<thought>{% endif %}",
+    };
+
+    for (templates) |tpl| {
+        var cfg = ChatConfig{
+            .chat_template = tpl,
+            .bos_token = "<bos>",
+            .eos_token = "<eos>",
+            .add_bos_token = false,
+            .allocator = a,
+            .preserve_thinking = true,
+        };
+        defer cfg.dropCompiled();
+        try cfg.compile();
+
+        const f = cfg.facts();
+        try testing.expectEqual(asks.preserveThinking(f), templateTakesPreserveThinking(&cfg));
+        try testing.expectEqual(asks.effort(f), templateConsumesEffort(&cfg));
+        try testing.expectEqual(asks.reasoning(f), templateSupportsThinking(&cfg));
+        const want_opener = asks.thinkOpener(f);
+        const got_opener = templateThinkOpener(&cfg);
+        if (want_opener) |wo| {
+            try testing.expect(got_opener != null);
+            try testing.expectEqualStrings(wo, got_opener.?);
+        } else {
+            try testing.expect(got_opener == null);
+        }
+
+        for ([_]bool{ false, true }) |en| {
+            for ([_]?[]const u8{ null, "low", "medium", "high", "xhigh", "max" }) |eff| {
+                const s = try templateSettings(a, &cfg, en, eff);
+                try testing.expectEqual(en, s.enable_thinking);
+                const want_scale = asks.thinkingMode(f);
+                if (want_scale) {
+                    try testing.expectEqualStrings(if (en) "thinking" else "chat", s.thinking_mode.?);
+                } else {
+                    try testing.expect(s.thinking_mode == null);
+                }
+                try testing.expectEqual(if (f.reads("preserve_thinking")) cfg.preserve_thinking else null, s.preserve_thinking);
+                try testing.expectEqual(if (f.reads("preserved_thinking")) cfg.preserve_thinking else null, s.preserved_thinking);
+            }
+        }
+    }
+}

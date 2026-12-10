@@ -897,14 +897,29 @@ pub const Renderer = struct {
         if (stride == 0) return self.fail("slice step cannot be zero", .{});
         switch (obj) {
             .list => |l| {
-                const picks = try sliceIndices(self.arena, l.items.items.len, start, stop, stride);
-                try self.tick(picks.len);
-                const out = try self.arena.alloc(Value, picks.len);
-                for (picks, out) |i, *v| v.* = l.items.items[i];
+                const ij = sliceEnds(l.items.items.len, start, stop, stride);
+                const count = sliceCount(ij, stride);
+                try self.tick(count);
+                value.spend(count);
+                const out = try self.arena.alloc(Value, count);
+                if (count > 0) {
+                    const src = l.items.items;
+                    if (stride == 1) {
+                        @memcpy(out, src[@intCast(ij[0])..][0..count]);
+                    } else if (stride == -1) {
+                        const start_u: usize = @intCast(ij[0]);
+                        for (out, 0..) |*v, k| v.* = src[start_u - k];
+                    } else {
+                        var cur: i128 = ij[0];
+                        for (out) |*v| {
+                            v.* = src[@intCast(cur)];
+                            cur += stride;
+                        }
+                    }
+                }
                 const sliced = try self.newList(out, l.kind);
                 // Python's compute_slice: the new range starts and stops at the old one's i-th and j-th steps.
                 if (l.bounds) |b| {
-                    const ij = sliceEnds(l.items.items.len, start, stop, stride);
                     if (rangeSlice(b.*, ij[0], ij[1], stride)) |nb| {
                         const p = try self.arena.create([3]i128);
                         p.* = nb;
@@ -914,6 +929,15 @@ pub const Renderer = struct {
                 return sliced;
             },
             .string, .markup => |str| {
+                if (stride == 1) {
+                    try self.scan(str.bytes.len);
+                    const byte_range = strSliceByteRange(str.bytes, start, stop);
+                    const sliced: value.Str = if (byte_range[0] < byte_range[1])
+                        try str.slice(self.arena, byte_range[0], byte_range[1])
+                    else
+                        .{ .bytes = "" };
+                    return if (obj == .markup) .{ .markup = sliced } else .{ .string = sliced };
+                }
                 try self.scan(str.bytes.len);
                 const picks = try sliceIndices(self.arena, cpCount(str.bytes), start, stop, stride);
                 // A piece per pick, a step each; the code points walked are those from the first pick to the last.
@@ -990,6 +1014,51 @@ fn sliceEnds(len: usize, start: ?i64, stop: ?i64, step: i64) [2]i64 {
     return .{ clamp(start, n - 1, n, -1, n - 1), clamp(stop, -1, n, -1, n - 1) };
 }
 
+fn sliceCount(ij: [2]i64, stride: i64) usize {
+    @setRuntimeSafety(true);
+    if (stride > 0) {
+        if (ij[0] >= ij[1]) return 0;
+        const diff: i128 = @as(i128, ij[1]) - @as(i128, ij[0]);
+        return @intCast(@divTrunc(diff - 1, stride) + 1);
+    } else {
+        if (ij[0] <= ij[1]) return 0;
+        const diff: i128 = @as(i128, ij[0]) - @as(i128, ij[1]);
+        const step_abs: i128 = -@as(i128, stride);
+        return @intCast(@divTrunc(diff - 1, step_abs) + 1);
+    }
+}
+
+fn strSliceByteRange(bytes: []const u8, start: ?i64, stop: ?i64) [2]usize {
+    @setRuntimeSafety(true);
+    const start_nonneg = start == null or start.? >= 0;
+    const stop_nonneg = stop == null or stop.? >= 0;
+    if (start_nonneg and stop_nonneg) {
+        const max_cp: i64 = @intCast(bytes.len);
+        const lo_cp: usize = if (start) |st| @intCast(@min(st, max_cp)) else 0;
+        if (stop) |sp| {
+            const hi_cp: usize = @intCast(@min(sp, max_cp));
+            if (lo_cp >= hi_cp) return .{ 0, 0 };
+            const byte_lo = cpByteOffset(bytes, lo_cp);
+            if (byte_lo >= bytes.len) return .{ 0, 0 };
+            const byte_hi = byte_lo + cpByteOffset(bytes[byte_lo..], hi_cp - lo_cp);
+            value.spend(byte_hi / 64 + 1);
+            return .{ byte_lo, byte_hi };
+        }
+        if (lo_cp == 0 and (bytes.len == 0 or bytes[0] & 0xC0 != 0x80)) return .{ 0, bytes.len };
+        const byte_lo = cpByteOffset(bytes, lo_cp);
+        value.spend(byte_lo / 64 + 1);
+        return .{ byte_lo, bytes.len };
+    }
+    const cp_len = cpCount(bytes);
+    const ij = sliceEnds(cp_len, start, stop, 1);
+    if (ij[0] >= ij[1]) return .{ 0, 0 };
+    const lo_cp: usize = @intCast(ij[0]);
+    const hi_cp: usize = @intCast(ij[1]);
+    const byte_lo = cpByteOffset(bytes, lo_cp);
+    const byte_hi = if (hi_cp == cp_len) bytes.len else byte_lo + cpByteOffset(bytes[byte_lo..], hi_cp - lo_cp);
+    return .{ byte_lo, byte_hi };
+}
+
 fn sliceIndices(arena: Allocator, len: usize, start: ?i64, stop: ?i64, step: i64) Failure![]const usize {
     @setRuntimeSafety(true);
     const ij = sliceEnds(len, start, stop, step);
@@ -1061,6 +1130,31 @@ fn cpByteOffset(s: []const u8, target: usize) usize {
         n += 1;
     }
     return s.len;
+}
+
+/// Byte offset where code point `target` begins in `s` (or `s.len` when `cpCount(s) == target`),
+/// or `null` when `s` holds strictly fewer than `target` code points.
+pub fn cpByteOffsetExact(s: []const u8, target: usize) ?usize {
+    @setRuntimeSafety(true);
+    if (target == 0 and (s.len == 0 or s[0] & 0xC0 != 0x80)) return 0;
+    if (target > s.len) return null;
+    var i: usize = 0;
+    var n: usize = 0;
+    if (s.len >= 16 and target >= 16) {
+        const I16 = @Vector(16, i8);
+        const min_lead: I16 = @splat(-64);
+        while (i + 16 <= s.len and target - n >= 16) {
+            const v: I16 = @bitCast(s[i..][0..16].*);
+            n += std.simd.countTrues(v >= min_lead);
+            i += 16;
+        }
+    }
+    while (i < s.len) : (i += 1) {
+        if (s[i] & 0xC0 == 0x80) continue;
+        if (n == target) return i;
+        n += 1;
+    }
+    return if (n == target) s.len else null;
 }
 
 /// Code points `from..to` of `s`.
@@ -1177,6 +1271,60 @@ test "template render: SIMD cpCount and cpSlice match scalar reference across le
             const got = cpSlice(lead_cont, from, to);
             try testing.expectEqualStrings(want, got);
             try testing.expectEqual(@intFromPtr(want.ptr), @intFromPtr(got.ptr));
+        }
+    }
+}
+
+test "C8 & C3 parity: strSliceByteRange, sliceCount, and cpByteOffsetExact match reference across UTF-8, bounds, and strides" {
+    @setRuntimeSafety(true);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. sliceCount matches sliceIndices.len for all combinations of len, start, stop, stride (including minInt/maxInt).
+    const lens = [_]usize{ 0, 1, 2, 5, 17 };
+    const bounds = [_]?i64{ null, std.math.minInt(i64), -20, -5, -1, 0, 1, 3, 5, 20, std.math.maxInt(i64) };
+    const strides = [_]i64{ std.math.minInt(i64), -5, -2, -1, 1, 2, 5, std.math.maxInt(i64) };
+    for (lens) |len| {
+        for (bounds) |st| {
+            for (bounds) |sp| {
+                for (strides) |stride| {
+                    const picks = try sliceIndices(a, len, st, sp, stride);
+                    const ij = sliceEnds(len, st, sp, stride);
+                    try testing.expectEqual(picks.len, sliceCount(ij, stride));
+                }
+            }
+        }
+    }
+
+    // 2. strSliceByteRange matches reference codepoint-by-codepoint slice on empty, ASCII, CJK, and emoji strings.
+    const strings = [_][]const u8{
+        "",
+        "a",
+        "hello world 0123456789abcdef",
+        "你好世界🚀café—resume日本語テスト",
+        "0123456789abcdef你好🚀0123456789abcdef",
+    };
+    const str_bounds = [_]?i64{ null, -50, -10, -1, 0, 1, 5, 16, 17, 50, std.math.maxInt(i64) };
+    for (strings) |s| {
+        const total = cpCount(s);
+        for (str_bounds) |st| {
+            for (str_bounds) |sp| {
+                const ij = sliceEnds(total, st, sp, 1);
+                const want = if (ij[0] < ij[1]) cpSliceScalarRef(s, @intCast(ij[0]), @intCast(ij[1])) else "";
+                const r = strSliceByteRange(s, st, sp);
+                const got = if (r[0] < r[1]) s[r[0]..r[1]] else "";
+                try testing.expectEqualStrings(want, got);
+            }
+        }
+
+        // 3. cpByteOffsetExact matches scalar count+offset reference.
+        for (0..total + 4) |target| {
+            const want: ?usize = if (target > total) null else if (target == total) s.len else blk: {
+                const sl = cpSliceScalarRef(s, target, total);
+                break :blk s.len - sl.len;
+            };
+            try testing.expectEqual(want, cpByteOffsetExact(s, target));
         }
     }
 }
