@@ -40,13 +40,56 @@
 
   $('pause').onclick = () => {
     paused = !paused; $('pause').textContent = paused ? 'Resume' : 'Pause';
-    if (paused) { clearTimeout(timer); put($('status'), 'Paused'); $('status').className = ''; $('dot').className = 'dot off'; $('dot').title = 'Paused'; }
-    else restart();
+    if (paused) {
+      clearTimeout(timer);
+      put($('status'), 'Paused');
+      putClass($('status'), '');
+      putClass($('dot'), 'dot off');
+      $('dot').title = 'Paused';
+      setData($('status-pill'), 'tone', 'neutral');
+    } else restart();
   };
 
   // Writes only what changed, so an unchanged poll touches no DOM.
-  const put = (el, text) => { if (el.textContent !== text) el.textContent = text; };
-  const putClass = (el, cls) => { if (el.className !== cls) el.className = cls; };
+  const put = (el, text) => { if (el && el.textContent !== text) el.textContent = text; };
+  const putClass = (el, cls) => { if (el && el.className !== cls) el.className = cls; };
+  const setAttr = (el, k, v) => {
+    if (!el) return;
+    if (v == null || v === false) { if (el.hasAttribute(k)) el.removeAttribute(k); }
+    else { const s = String(v); if (el.getAttribute(k) !== s) el.setAttribute(k, s); }
+  };
+  const setData = (el, k, v) => { if (!el) return; const s = String(v); if (el.dataset[k] !== s) el.dataset[k] = s; };
+  const setHidden = (el, h) => { if (el && el.hidden !== Boolean(h)) el.hidden = Boolean(h); };
+  function syncPill(el, label, tone, dot) {
+    if (!el) return;
+    const lbl = el.querySelector('.ui-pill-label');
+    put(lbl || el, label);
+    if (tone != null) setData(el, 'tone', tone);
+    if (dot !== undefined) {
+      setData(el, 'dot', dot || 'none');
+      const d = el.querySelector('.dot');
+      if (d) { setHidden(d, !dot); putClass(d, dot ? 'dot ' + dot : 'dot'); }
+    }
+  }
+  function syncMeter(wrapEl, fillEl, value, max, thresholds, fallbackTone = 'info') {
+    const v = Number.isFinite(Number(value)) ? Number(value) : 0;
+    const m = Number.isFinite(Number(max)) && Number(max) > 0 ? Number(max) : 0;
+    const pct = m > 0 ? Math.min(100, Math.max(0, Math.round(100 * v / m))) : 0;
+    let tone = fallbackTone;
+    if (thresholds) {
+      if (thresholds.err != null && pct >= thresholds.err) tone = 'err';
+      else if (thresholds.warn != null && pct >= thresholds.warn) tone = 'warn';
+      else tone = 'ok';
+    }
+    if (wrapEl) {
+      setData(wrapEl, 'pct', pct);
+      setData(wrapEl, 'tone', tone);
+      const track = wrapEl.getAttribute('role') === 'meter' ? wrapEl : wrapEl.querySelector('[role="meter"]');
+      if (track) setAttr(track, 'aria-valuenow', pct);
+    }
+    if (fillEl) setWidth(fillEl, pct);
+    return { pct, tone };
+  }
   const fmt = (n, d = 0) => n == null || !isFinite(n) ? '-' : n.toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d });
   const fmtInt = n => fmt(n, 0);
   const compact = n => n >= 999995000 ? fmt(n / 1e9, 2) + 'B' : n >= 999950 ? fmt(n / 1e6, 2) + 'M' : n >= 1e4 ? fmt(n / 1e3, 1) + 'k' : fmtInt(n);
@@ -56,21 +99,50 @@
   // Each unit is picked after rounding, so 59.996 s reads 1m 0s and not 60.00 s.
   const secs = s => !isFinite(s) ? '-' : s < 0.9995 ? fmt(s * 1000, 0) + ' ms' : s < 59.995 ? fmt(s, 2) + ' s' : Math.floor(Math.round(s) / 60) + 'm ' + Math.round(s) % 60 + 's';
   const mean = h => h && h.count ? h.sum / h.count : NaN;
+  // Standard Prometheus linear histogram_quantile interpolation over cumulative bucket_counts.
+  function histogramQuantile(h, q) {
+    if (!h || !h.count || !Number.isFinite(q) || !Array.isArray(h.bounds) || !Array.isArray(h.bucket_counts) || !h.bounds.length || h.bucket_counts.length < h.bounds.length) return null;
+    const total = h.bucket_counts[h.bucket_counts.length - 1] || h.count;
+    if (!(total > 0)) return null;
+    const rank = Math.max(0, Math.min(1, q)) * total;
+    if (rank <= 0) return { value: 0, overflow: false };
+    const n = h.bounds.length;
+    for (let i = 0; i < n; i++) {
+      const hiCount = h.bucket_counts[i];
+      if (hiCount >= rank) {
+        const loCount = i ? h.bucket_counts[i - 1] : 0;
+        const loBound = i ? h.bounds[i - 1] : 0;
+        const hiBound = h.bounds[i];
+        const delta = hiCount - loCount;
+        const frac = delta > 0 ? Math.max(0, Math.min(1, (rank - loCount) / delta)) : 1;
+        return { value: loBound + (hiBound - loBound) * frac, overflow: false };
+      }
+    }
+    return { value: h.bounds[n - 1], overflow: true };
+  }
+  const fmtLatQ = r => !r ? '-' : (r.overflow ? '>' : '') + secs(r.value);
+  const fmtTokQ = r => !r ? '-' : (r.overflow ? '>' : '') + compact(Math.round(r.value));
 
   // tone: false = live, true = an error, 'off' = nothing is wrong, the feed is just not running.
   function setStatus(msg, tone, title) {
     if (paused) return;
     const dot = $('dot'), t = title || msg;
     if (dot.title !== t) dot.title = t;
-    put($('status'), msg); putClass($('status'), tone === true ? 'err' : ''); putClass(dot, 'dot ' + (tone === true ? 'err' : tone === 'off' ? 'off' : 'ok'));
+    put($('status'), msg);
+    putClass($('status'), tone === true ? 'err' : '');
+    putClass(dot, 'dot ' + (tone === true ? 'err' : tone === 'off' ? 'off' : 'ok'));
+    setData($('status-pill'), 'tone', tone === true ? 'err' : tone === 'off' ? 'neutral' : 'ok');
   }
 
   // The server answers 503 on /metrics.json exactly while metrics are off; POST /metrics/enable turns them on.
+  const offBanner = window.SushiUI?.Banner?.bind($('off-error')) || null;
   function syncEnableButton() {
-    if ($('off').hidden === metricsOff) $('off').hidden = !metricsOff;
+    setHidden($('off'), !metricsOff);
     const feed = metricsOff ? 'off' : 'on';
-    if ($('panel').dataset.feed !== feed) $('panel').dataset.feed = feed;
-    if (!metricsOff && !$('off-error').hidden) $('off-error').hidden = true;
+    setData($('panel'), 'feed', feed);
+    if (!metricsOff && !$('off-error').hidden) {
+      if (offBanner) offBanner.clear(); else { $('off-error').hidden = true; setData($('off-error'), 'visible', 'false'); }
+    }
   }
   $('enable-metrics').onclick = async () => {
     const button = $('enable-metrics');
@@ -86,7 +158,9 @@
       restart();
     } catch (e) {
       const why = 'Could not turn on live statistics: ' + (e instanceof TypeError ? 'cannot reach the server' : e.message) + '.';
-      setStatus(why, true); $('off-error').textContent = why; $('off-error').hidden = false;
+      setStatus(why, true);
+      if (offBanner) offBanner.show(why, { tone: 'err' });
+      else { $('off-error').textContent = why; $('off-error').hidden = false; setData($('off-error'), 'visible', 'true'); }
     } finally { button.disabled = false; }
   };
 
@@ -263,125 +337,353 @@
     if (dashActive) render(lastData);
   }
 
+  function renderPrimaryCardPills(d, gen, pre) {
+    const c = d.counters || {}, g = d.gauges || {}, h = d.histograms || {};
+    const sesPre = liveSessionPrefillRate(d.sessions);
+    const livePreRate = sesPre > 0 ? sesPre : pre;
+    const livePre = (g.requests_prefilling || 0) > 0 && livePreRate > 0;
+    const lastPre = lastReq.pre || meanRate(c, h, 'prefill_tokens_total', 'prefill_time_seconds');
+    syncPill($('card-pill-prefill'), livePre ? fmt(livePreRate, 0) + ' tok/s' : lastPre ? fmt(lastPre.rate, 0) + ' tok/s' : 'Idle', livePre ? 'info' : 'neutral');
+
+    const dec = gen > 0 ? { rate: gen, live: true } : lastReq.dec || meanRate(c, h, 'generation_tokens_total', 'decode_time_seconds');
+    syncPill($('card-pill-decode'), dec ? fmt(dec.rate, 1) + ' tok/s' : 'Idle', dec?.live ? 'ok' : 'neutral');
+
+    const gpuPct = g.gpu_utilization_pct;
+    const gpuTone = gpuPct >= 92 ? 'err' : gpuPct >= 75 ? 'warn' : 'ok';
+    const gpuTxt = gpuPct == null ? '-' : fmtInt(gpuPct) + '%' + (clockMax && g.gpu_clock_mhz ? ` · ${fmtInt(g.gpu_clock_mhz)} MHz` : '');
+    syncPill($('card-pill-gpu'), gpuTxt, gpuPct == null ? 'neutral' : gpuTone);
+
+    const used = (g.memory_mb || 0) / 1024, ceil = memCeiling();
+    const memPct = ceil && ceil.gib > 0 ? 100 * used / ceil.gib : 0;
+    const memTone = !ceil ? 'neutral' : memPct >= 92 ? 'err' : memPct >= 80 ? 'warn' : 'ok';
+    syncPill($('card-pill-memory'), g.memory_mb != null ? (ceil ? `${fmt(used, 1)} / ${fmt(ceil.gib, 0)} GiB` : `${fmt(used, 1)} GiB`) : '-', memTone);
+
+    const runN = g.requests_running || 0, waitN = g.requests_waiting || 0;
+    const reqTxt = runN || waitN ? [runN && `${fmtInt(runN)} active`, waitN && `${fmtInt(waitN)} queued`].filter(Boolean).join(' · ') : 'Idle';
+    syncPill($('card-pill-requests'), reqTxt, runN || waitN ? 'info' : 'neutral');
+  }
+
   function render({ d, now, gen, pre, writes, experts }) {
     renderCompact();
-    if (!feedOffline) renderCards(d, writes, experts);
+    if (!feedOffline) {
+      renderPrimaryCardPills(d, gen, pre);
+      renderCards(d, writes, experts);
+    }
     // The Advanced cards are display:none in Compact; they are filled when the toggle shows them.
     if (document.body.dataset.mode === 'compact') { drawAll(); return; }
     if (feedOffline) {
       speedTiles({ d, now, gen, pre }, 't-gen', 't-pre');
       for (const id of ['t-req', 't-gpu', 't-mem', 't-ttft', 't-cache', 't-served']) setValue($(id), '-', '');
+      syncMeter($('t-gpu-meter'), $('t-gpu-bar'), 0, 100, { warn: 75, err: 92 });
+      syncMeter($('t-mem-meter'), $('t-mem-bar'), 0, 100, { warn: 80, err: 92 });
+      syncMeter($('t-cache-meter'), $('t-cache-bar'), 0, 100, null, 'info');
+      syncPill($('kpi-throughput-pill'), 'Offline', 'err');
       drawAll(); return;
     }
     const c = d.counters || {}, g = d.gauges || {}, h = d.histograms || {};
 
     speedTiles({ d, now, gen, pre }, 't-gen', 't-pre');
-    put($('t-req'), `${g.requests_running || 0} / ${g.requests_waiting || 0}`);
+    const runN = g.requests_running || 0, waitN = g.requests_waiting || 0;
+    put($('t-req'), `${runN} / ${waitN}`);
     put($('t-req-s'), g.batched_group_size > 1 ? `running / waiting, ${g.batched_group_size} together` : 'running / waiting');
+    const tpLabel = runN || waitN ? [runN && `${runN} running`, waitN && `${waitN} queued`].filter(Boolean).join(' · ') : 'Idle';
+    syncPill($('kpi-throughput-pill'), tpLabel, runN || waitN ? 'info' : 'neutral');
+
     put($('t-gpu'), fmtInt(g.gpu_utilization_pct) + '%');
     put($('t-gpu-s'), clockMax ? `busy, ${fmtInt(g.gpu_clock_mhz)} MHz` : 'busy');
-    put($('t-mem'), fmt((g.memory_mb || 0) / 1024, 1) + ' GiB');
+    syncMeter($('t-gpu-meter'), $('t-gpu-bar'), g.gpu_utilization_pct || 0, 100, { warn: 75, err: 92 });
+
+    const usedGib = (g.memory_mb || 0) / 1024, ceil = memCeiling();
+    put($('t-mem'), fmt(usedGib, 1) + ' GiB');
+    syncMeter($('t-mem-meter'), $('t-mem-bar'), usedGib, ceil?.gib || 0, { warn: 80, err: 92 });
+    put($('kpi-hw-meta'), ceil ? `${fmt(ceil.gib, 0)} GiB ${ceil.machine ? 'unified' : 'limit'}` : '');
     lastGauges = g;
     if (serverInfo.free == null) put($('t-mem-s'), `${fmt(gib(g.mlx_active_bytes || 0), 1)} GiB in use, ${fmt(gib(g.mlx_cache_bytes || 0), 1)} reusable cache`);
+
     put($('t-ttft'), secs(mean(h.time_to_first_token_seconds)));
     put($('t-ttft-s'), `average wait, ${fmtInt(h.time_to_first_token_seconds?.count || 0)} requests`);
-    const pt = c.prompt_tokens_total || 0;
-    put($('t-cache'), pt ? fmt(100 * (c.prefix_cache_tokens_total || 0) / pt, 0) + '%' : '-');
+    const pt = c.prompt_tokens_total || 0, pctCache = pt ? 100 * (c.prefix_cache_tokens_total || 0) / pt : 0;
+    put($('t-cache'), pt ? fmt(pctCache, 0) + '%' : '-');
     put($('t-cache-s'), 'of prompt tokens came from cache');
+    syncMeter($('t-cache-meter'), $('t-cache-bar'), pt ? pctCache : 0, 100, null, pctCache >= 60 ? 'ok' : 'info');
+    const ct = cacheTiers();
+    put($('kpi-cache-meta'), [ct.ramOn && (ct.ramBudget ? `${bytes(ct.ramBudget)} RAM` : 'RAM on'), ct.cap && `${bytes(ct.cap)} SSD`].filter(Boolean).join(' + '));
     put($('t-served'), compact(g.generation_tokens_live || c.generation_tokens_total || 0));
     put($('t-served-s'), `output tokens, ${compact(pt)} input`);
-    sessions(d.sessions || [], now, g);
+    sessions(d.sessions || [], now, g, c, d.prefix_cache_tiers || {});
     drawAll();
   }
 
-  // The chart cards that are not canvases. A card that is hidden is not filled until it is shown.
+  // The consolidated lower-tier reporting cards (5 cards). A card that is hidden is not filled until it is shown.
   function renderCards(d, writes, experts) {
-    const c = d.counters || {}, g = d.gauges || {}, h = d.histograms || {}, on = cardOn;
+    const c = d.counters || {}, h = d.histograms || {}, on = cardOn;
     const tip = (t, rows, help, term) => ({ t, rows, h: help, term });
     const tc = d.prefix_cache_tiers || {};
-    if (on('cachereuse')) { stacked(); reuse(c, tc); }
-    if (on('cachetiers')) tiers(d.sessions || [], tc);
-    if (on('specaccept')) specModes(d.speculative);
-    if (on('specrows')) specRows(d.speculative && blockRows(d.speculative));
-    if (on('cachewrites')) {
-      const share = v => writes.total ? ` (${fmt(100 * v / writes.total, 0)}%)` : '';
-      const rows = writes ? [...Object.entries(writes.kinds).map(([k, v]) => [WRITE_KINDS[k] || k, v, bytes(v), '--c4', tip(WRITE_KINDS[k] || k, [['Written', bytes(v) + share(v)]], 'Bytes the prompt cache wrote to the SSD for this kind since the server started.', WRITE_TERMS[k])]),
-        ...(writes.failed ? [['Failed or dropped', writes.failed, bytes(writes.failed), '--err', tip('Failed or dropped', [['Bytes', bytes(writes.failed)]], 'Writes that failed or were dropped before they reached the disk.', 'failed_bytes')]] : [])] : [];
-      bars('writes', rows, writes ? 'Nothing written yet' : NOT_REPORTED);
-      const known = writes ? [writes.rate != null && 'SSD writes ' + bytes(writes.rate) + '/s', writes.amplification != null && fmt(writes.amplification, 1) + 'x written per byte kept'].filter(Boolean) : [];
-      put($('writes-foot'), (known.length ? known.join(', ') + '. ' : '') + 'A file written again counts again; this does not measure SSD wear.');
+
+    if (on('latency')) {
+      latency(c, h);
+      outcomesSummary(c);
+      serialHealth(d.decode_serial, tip);
+    }
+    if (on('cachereuse')) {
+      stacked();
+      reuse(c, tc);
+      tiers(d.sessions || [], tc);
+      cacheWritesSection(writes, tip);
+    }
+    if (on('length')) {
+      lengthCard(h);
+    }
+    if (on('specaccept')) {
+      specCard(d.speculative);
     }
     if (on('experts')) {
-      const x = experts, pct = v => v == null ? '-' : fmt(100 * v, 0) + '%';
-      const rows = x?.routes ? [['In memory', x.hits, `${pct(x.hits / x.routes)} · ${compact(x.hits)}`, '--ok', tip('In memory', [['Experts', fmtInt(x.hits)], ['Share', pct(x.hits / x.routes)]], 'Routed experts a forward found already in the expert cache in memory.', 'expert cache hits')],
-        ['Read from the SSD', x.misses, `${pct(x.misses / x.routes)} · ${compact(x.misses)}`, '--warn', tip('Read from the SSD', [['Experts', fmtInt(x.misses)], ['Share', pct(x.misses / x.routes)]], 'Routed experts a forward had to read from the SSD before it could run them.', 'expert cache misses')]] : [];
-      bars('experts', rows, !x ? NOT_REPORTED : x.streaming ? 'No streamed forward yet' : 'No loaded model streams its experts from the SSD', x?.routes);
-      const known = x?.routes ? [x.recent != null && `${pct(x.recent)} in memory lately`, x.readRate != null && 'SSD reads ' + bytes(x.readRate) + '/s',
-        x.waitShare != null && `${pct(x.waitShare)} of forward time waiting on the SSD`, x.cacheBytes > 0 && `cache ${bytes(x.cacheBytes)}`].filter(Boolean) : [];
-      put($('experts-foot'), known.length ? known.join(', ') + '.' : 'Counts each layer\'s distinct experts once per forward.');
+      expertsCard(experts, tip);
     }
-    if (on('outcomes')) {
-      const row = (l, k, color, help) => [l, c[k] || 0, fmtInt(c[k]), color, tip(l, [['Requests', fmtInt(c[k])]], help, k)];
-      bars('outcomes', [row('Succeeded', 'requests_success_total', '--ok', 'Finished and answered.'), row('Cancelled', 'requests_cancelled_total', '--warn', 'Stopped by the client or by Cancel before they finished.'),
-        row('Failed', 'requests_failed_total', '--err', 'Ended with an error.'), row('Refused', 'requests_rejected_total', '--text-3', 'Refused before running, for instance a prompt that does not fit.')], 'No requests yet');
+  }
+
+  function outcomesSummary(c) {
+    const items = [
+      ['Succeeded', c.requests_success_total || 0, '--ok', 'Finished and answered.', 'requests_success_total'],
+      ['Cancelled', c.requests_cancelled_total || 0, '--warn', 'Stopped by the client or by Cancel before they finished.', 'requests_cancelled_total'],
+      ['Failed', c.requests_failed_total || 0, '--err', 'Ended with an error.', 'requests_failed_total'],
+      ['Refused', c.requests_rejected_total || 0, '--text-3', 'Refused before running, for instance a prompt that does not fit.', 'requests_rejected_total'],
+    ];
+    const total = items.reduce((a, x) => a + x[1], 0);
+    const succ = items[0][1];
+    if (total > 0) {
+      const okPct = 100 * succ / total;
+      const tone = okPct >= 98 ? 'ok' : okPct >= 90 ? 'warn' : 'err';
+      syncPill($('card-pill-latency'), `${fmt(okPct, 1)}% ok · ${fmtInt(total)} req`, tone);
+      const bar = items.filter(x => x[1] > 0).map(([, n, col]) => `<i style="flex-grow:${n};background:var(${col})"></i>`).join('');
+      const leg = items.map(([l, n, col, help, term], i) => `<span tabindex="${i ? -1 : 0}" data-tip="${esc(tipText({ t: l, rows: [['Requests', fmtInt(n)]], h: help }))}"${termAttr(term)}><i style="background:var(${col})"></i><b>${fmtInt(n)}</b> ${esc(l)}</span>`).join('');
+      setHtml($('outcomes'), `<div class="dash-sub-head"><span>Outcomes (since start)</span><span class="num">${fmtInt(total)} total</span></div><div class="dash-prop-bar" role="img" aria-label="Request outcomes breakdown">${bar}</div><div class="dash-inline-legend">${leg}</div>`);
+    } else {
+      syncPill($('card-pill-latency'), 'No requests', 'neutral');
+      setHtml($('outcomes'), `<div class="dash-sub-head"><span>Outcomes (since start)</span><span class="num">No requests yet</span></div>`);
     }
-    if (on('latency')) latency(c, h);
-    if (on('length')) {
-      hist('len', [h.prompt_tokens, h.output_tokens]);
-      put($('len-foot'), h.prompt_tokens?.count ? `Average: ${fmtInt(mean(h.prompt_tokens))} prompt tokens, ${fmtInt(mean(h.output_tokens))} generated tokens.` : '');
+  }
+
+  function serialHealth(serialMap, tip) {
+    const entries = Object.entries(serialMap || {}).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+    const total = entries.reduce((a, [, v]) => a + v, 0);
+    const rows = entries.map(([k, v]) => {
+      const l = SERIAL_REASON[k] ?? k.replace(/_/g, ' ');
+      return [l, v, fmtInt(v), '--warn', tip(l, [['Steps', fmtInt(v)]], 'Steps this reason kept a request out of the shared pass, so it ran on its own.', k)];
+    });
+    bars('serial', rows, 'No request had to run alone');
+    if (total > 0) {
+      const topName = SERIAL_REASON[entries[0][0]] ?? entries[0][0].replace(/_/g, ' ');
+      syncPill($('serial-pill'), `${fmtInt(total)} unbatched · ${topName}`, 'warn');
+    } else {
+      syncPill($('serial-pill'), 'All batched cleanly', 'ok');
     }
-    if (on('serial')) {
-      const rows = Object.entries(d.decode_serial || {}).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).map(([k, v]) => { const l = SERIAL_REASON[k] ?? k.replace(/_/g, ' '); return [l, v, fmtInt(v), '--warn', tip(l, [['Steps', fmtInt(v)]], 'Steps this reason kept a request out of the shared pass, so it ran on its own.', k)]; });
-      bars('serial', rows, 'No request had to run alone');
+  }
+
+  function cacheWritesSection(writes, tip) {
+    const share = v => writes.total ? ` (${fmt(100 * v / writes.total, 0)}%)` : '';
+    const rows = writes ? [...Object.entries(writes.kinds).map(([k, v]) => [WRITE_KINDS[k] || k, v, bytes(v), '--c4', tip(WRITE_KINDS[k] || k, [['Written', bytes(v) + share(v)]], 'Bytes the prompt cache wrote to the SSD for this kind since the server started.', WRITE_TERMS[k])]),
+      ...(writes.failed ? [['Failed or dropped', writes.failed, bytes(writes.failed), '--err', tip('Failed or dropped', [['Bytes', bytes(writes.failed)]], 'Writes that failed or were dropped before they reached the disk.', 'failed_bytes')]] : [])] : [];
+    bars('writes', rows, writes ? 'Nothing written yet' : NOT_REPORTED);
+    const known = writes ? [writes.rate != null && 'SSD writes ' + bytes(writes.rate) + '/s', writes.amplification != null && fmt(writes.amplification, 1) + 'x written per byte kept'].filter(Boolean) : [];
+    put($('writes-foot'), (known.length ? known.join(', ') + '. ' : '') + 'A file written again counts again; this does not measure SSD wear.');
+    const sumParts = writes ? [writes.rate != null && bytes(writes.rate) + '/s', writes.amplification != null && fmt(writes.amplification, 1) + '× amp'].filter(Boolean) : [];
+    put($('writes-summary'), sumParts.length ? 'SSD writes · ' + sumParts.join(' · ') : 'SSD writes');
+    if (!writes) syncPill($('writes-pill'), 'Not reported', 'neutral');
+    else if (writes.failed > 0) syncPill($('writes-pill'), bytes(writes.failed) + ' failed', 'err');
+    else syncPill($('writes-pill'), '0 errors', 'ok');
+  }
+
+  function lengthCard(h) {
+    hist('len', [h.prompt_tokens, h.output_tokens]);
+    const ph = h.prompt_tokens, oh = h.output_tokens;
+    const pMean = mean(ph), oMean = mean(oh);
+    const hasCount = Boolean(ph?.count || oh?.count);
+    setHidden($('len-summary'), !hasCount);
+    if (hasCount) {
+      const p50 = histogramQuantile(ph, 0.5), p95 = histogramQuantile(ph, 0.95);
+      const o50 = histogramQuantile(oh, 0.5), o95 = histogramQuantile(oh, 0.95);
+      const topBound = Math.max(1, ...(ph?.bounds || [1]), ...(oh?.bounds || [1]));
+      const logPct = r => !r || !(r.value > 0) ? 0 : Math.min(100, Math.max(4, Math.round(100 * Math.log10(1 + r.value) / Math.log10(1 + topBound))));
+      const box = (label, avgVal, q50, q95, col) => `<div class="dash-len-box"><div class="dash-len-top"><span>${esc(label)}</span><b>${isFinite(avgVal) ? compact(Math.round(avgVal)) + ' avg' : '-'}</b></div><div class="dash-range-track"><span class="dash-range-span" style="width:${logPct(q95)}%;background:var(${col})"></span><span class="dash-range-p50" style="width:${logPct(q50)}%;background:var(${col})"></span></div><div class="dash-len-meta"><span>p50 ${esc(fmtTokQ(q50))}</span><span>p95 ${esc(fmtTokQ(q95))}</span></div></div>`;
+      setHtml($('len-summary'), box('Prompt tokens', pMean, p50, p95, '--c2') + box('Generated tokens', oMean, o50, o95, '--c1'));
+      if (pMean > 0 && oMean > 0) {
+        const ratio = pMean / oMean;
+        const lbl = ratio >= 1 ? `${fmt(ratio, ratio < 10 ? 1 : 0)}:1 in/out` : `1:${fmt(1 / ratio, 1 / ratio < 10 ? 1 : 0)} in/out`;
+        syncPill($('card-pill-length'), lbl, 'neutral');
+      } else {
+        syncPill($('card-pill-length'), `${fmtInt(ph?.count || oh?.count || 0)} req`, 'neutral');
+      }
+      put($('len-foot'), `${fmtInt(ph?.count || oh?.count || 0)} finished requests · Average: ${fmtInt(pMean)} prompt tokens, ${fmtInt(oMean)} generated tokens.`);
+    } else {
+      syncPill($('card-pill-length'), 'No requests', 'neutral');
+      put($('len-foot'), '');
     }
+  }
+
+  function specCard(sp) {
+    specModes(sp);
+    const bRows = sp && blockRows(sp);
+    specRows(bRows);
+    const card = cardOf('specaccept');
+    let totRounds = 0, totDraft = 0, totAcc = 0;
+    if (sp) {
+      for (const [k] of SPEC_MODES) {
+        const m = sp[k];
+        if (m?.rounds) { totRounds += m.rounds; totDraft += m.drafted || 0; totAcc += m.accepted || 0; }
+      }
+    }
+    const active = totRounds > 0 || specReqs.length > 0;
+    setData(card, 'inactive', String(!active));
+    if (!sp) syncPill($('card-pill-spec'), 'Not reported', 'neutral');
+    else if (totRounds > 0 && totDraft > 0) syncPill($('card-pill-spec'), `${fmt(100 * totAcc / totDraft, 0)}% avg · ${fmt(totAcc / totRounds, 1)} tok/rd`, 'ok');
+    else syncPill($('card-pill-spec'), 'Inactive', 'neutral');
+
+    if (!sp) {
+      syncPill($('spec-rows-pill'), 'Not reported', 'neutral');
+    } else {
+      const list = Object.entries(bRows || {}).map(([r, n]) => [+r, n]);
+      const rdTotal = list.reduce((a, [, n]) => a + n, 0);
+      const tokTotal = list.reduce((a, [r, n]) => a + r * n, 0);
+      if (rdTotal > 0) syncPill($('spec-rows-pill'), `avg ${fmt(tokTotal / rdTotal, 2)} tok/rd · ${fmtInt(rdTotal)} rounds`, 'info');
+      else syncPill($('spec-rows-pill'), 'No rounds', 'neutral');
+    }
+  }
+
+  function expertsCard(x, tip) {
+    const card = cardOf('experts');
+    const pct = v => v == null ? '-' : fmt(100 * v, 0) + '%';
+    const inactive = Boolean(x && !x.streaming);
+    setData(card, 'inactive', String(inactive));
+    if (!x) {
+      syncPill($('card-pill-experts'), 'Not reported', 'neutral');
+      setHidden($('experts-stats'), true);
+      bars('experts', [], NOT_REPORTED, 0);
+      put($('experts-foot'), 'Counts each layer\'s distinct experts once per forward.');
+      return;
+    }
+    if (!x.streaming) {
+      syncPill($('card-pill-experts'), 'Resident (100% RAM)', 'neutral');
+      setHidden($('experts-stats'), true);
+      setHtml($('experts'), '<div class="dash-empty-box"><strong>Resident (100% RAM)</strong><p>All routed experts fit in unified memory — no loaded model streams its experts from the SSD.</p></div>');
+      put($('experts-foot'), 'Counts each layer\'s distinct experts once per forward.');
+      return;
+    }
+    if (!x.routes) {
+      syncPill($('card-pill-experts'), 'Streaming · idle', 'info');
+      setHidden($('experts-stats'), true);
+      bars('experts', [], 'No streamed forward yet', 0);
+      put($('experts-foot'), 'Counts each layer\'s distinct experts once per forward.');
+      return;
+    }
+    const hitPct = Math.min(100, Math.max(0, Math.round(100 * x.hits / x.routes)));
+    const hitTone = hitPct >= 85 ? 'ok' : hitPct >= 65 ? 'warn' : 'err';
+    syncPill($('card-pill-experts'), `Streaming · ${hitPct}% RAM hit`, hitTone);
+    setHidden($('experts-stats'), false);
+    const waitPct = x.waitShare != null ? 100 * x.waitShare : null;
+    const waitTone = waitPct == null ? '' : waitPct < 10 ? 'ok' : waitPct <= 25 ? 'warn' : 'err';
+    const statsHtml = `<div class="ui-meter" data-ui="meter-bar" data-pct="${hitPct}" data-tone="${hitTone}"><div class="ui-meter-head"><span class="ui-meter-left">In-memory expert hit rate</span><span class="ui-meter-right ui-meter-pct num">${hitPct}%</span></div><div class="ui-meter-track" role="meter" aria-label="In-memory expert hit rate" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${hitPct}"><span class="ui-meter-fill" style="width:${hitPct}%"></span></div></div>`
+      + `<div class="dash-stat-row">`
+      + `<div class="dash-stat-box"><span class="dash-stat-lab">SSD read rate</span><span class="dash-stat-val num">${x.readRate != null ? esc(bytes(x.readRate) + '/s') : '-'}</span><span class="dash-stat-sub num">${x.recent != null ? esc(pct(x.recent) + ' hit lately') : 'measuring…'}</span></div>`
+      + `<div class="dash-stat-box"><span class="dash-stat-lab">SSD wait share</span><span class="dash-stat-val num"${waitTone ? ` data-tone="${waitTone}"` : ''}>${esc(pct(x.waitShare))}</span><span class="dash-stat-sub">of forward time</span></div>`
+      + `<div class="dash-stat-box"><span class="dash-stat-lab">Expert RAM cache</span><span class="dash-stat-val num">${x.cacheBytes > 0 ? esc(bytes(x.cacheBytes)) : '-'}</span><span class="dash-stat-sub num">${compact(x.hits)} hits · ${compact(x.misses)} SSD</span></div>`
+      + `</div>`;
+    setHtml($('experts-stats'), statsHtml);
+    const rows = [
+      ['In memory', x.hits, `${pct(x.hits / x.routes)} · ${compact(x.hits)}`, '--ok', tip('In memory', [['Experts', fmtInt(x.hits)], ['Share', pct(x.hits / x.routes)]], 'Routed experts a forward found already in the expert cache in memory.', 'expert cache hits')],
+      ['Read from the SSD', x.misses, `${pct(x.misses / x.routes)} · ${compact(x.misses)}`, '--warn', tip('Read from the SSD', [['Experts', fmtInt(x.misses)], ['Share', pct(x.misses / x.routes)]], 'Routed experts a forward had to read from the SSD before it could run them.', 'expert cache misses')],
+    ];
+    bars('experts', rows, 'No streamed forward yet', x.routes);
+    const known = [x.recent != null && `${pct(x.recent)} in memory lately`, x.readRate != null && 'SSD reads ' + bytes(x.readRate) + '/s',
+      x.waitShare != null && `${pct(x.waitShare)} of forward time waiting on the SSD`, x.cacheBytes > 0 && `cache ${bytes(x.cacheBytes)}`].filter(Boolean);
+    put($('experts-foot'), known.length ? known.join(', ') + '.' : 'Counts each layer\'s distinct experts once per forward.');
   }
 
   // The server's reasons a request decoded alone, in words.
   const SERIAL_REASON = { spec_active: 'Speculative decoding', head_release_pending: 'Draft head still busy', grammar: 'Structured output (JSON)', forced_call: 'Forced tool call',
     penalty: 'Repetition penalty', arch: 'Model cannot share a pass', pad_waste: 'Too uneven to share', row_cap: 'Shared pass full', exclusive: 'Model runs one at a time' };
+  function setNone(node, text, tag = 'div') {
+    const key = 'NONE:' + tag + ':' + text;
+    if (node._html === key) return;
+    node._html = key;
+    node.replaceChildren(window.SushiUI.el(tag, { class: 'none', text }));
+  }
   // Horizontal bars with the exact value beside each. rows: [label, value, text, colour var, tip]. The rows are one Tab stop.
   function bars(id, rows, none, full) {
     const max = full ?? Math.max(0, ...rows.map(r => r[1]));
-    setHtml($(id), rows.length && (full || max > 0) ? rows.map(([l, v, text, color, tp], i) =>
-      `<div class="hb" tabindex="${i ? -1 : 0}" data-tip="${esc(tipText(tp))}"${termAttr(tp.term)}><span>${esc(l)}</span><span class="tr"><i style="width:${(100 * Math.min(1, v / max)).toFixed(1)}%;background:var(${color})"></i></span><b>${esc(text)}</b></div>`).join('')
-      : `<div class="none">${esc(none)}</div>`);
+    if (!(rows.length && (full || max > 0))) { setNone($(id), none); return; }
+    setHtml($(id), rows.map(([l, v, text, color, tp], i) =>
+      `<div class="hb" tabindex="${i ? -1 : 0}" data-tip="${esc(tipText(tp))}"${termAttr(tp.term)}><span>${esc(l)}</span><span class="tr"><i style="width:${(100 * Math.min(1, v / max)).toFixed(1)}%;background:var(${color})"></i></span><b>${esc(text)}</b></div>`).join(''));
   }
   const NOT_REPORTED = 'Not reported by this server';
 
   // One stacked bar per recent request: tokens restored from the cache on top of the tokens computed.
   function stacked() {
     const list = reqs.slice(-60), max = Math.max(0, ...list.map(r => r.computed + r.restored));
-    setHtml($('stk'), list.length ? list.map((r, i) => {
+    if (!list.length) setNone($('stk'), 'No request in this window yet');
+    else setHtml($('stk'), list.map((r, i) => {
       const tot = r.computed + r.restored;
       return `<div style="height:${(100 * tot / max).toFixed(1)}%" tabindex="${i ? -1 : 0}" role="img" aria-label="${fmtInt(r.restored)} reused, ${fmtInt(r.computed)} read now" data-tip="${esc(tipText({ t: new Date(r.t).toLocaleTimeString(), rows: [['Prompt tokens', fmtInt(tot)], ['Reused from cache', `${fmtInt(r.restored)} (${fmt(100 * r.restored / tot, 0)}%)`], ['Read now', fmtInt(r.computed)]] }))}"${termAttr('restored (prefix cache hit) and computed (prefill) prompt tokens')}><i style="flex:${r.restored}"></i><i style="flex:${r.computed}"></i></div>`;
-    }).join('') : '<div class="none">No request in this window yet</div>');
+    }).join(''));
     const rest = list.reduce((a, r) => a + r.restored, 0), comp = list.reduce((a, r) => a + r.computed, 0);
     put($('stk-foot'), list.length ? `Last ${list.length} request${list.length === 1 ? '' : 's'}: ${fmtInt(rest)} of ${fmtInt(rest + comp)} prompt tokens reused (${fmt(100 * rest / (rest + comp), 0)}%). Tallest bar: ${fmtInt(max)} tokens.` : '');
   }
 
-  // The share of prompt tokens served from the cache since start, then the share of requests that reused any, by tier.
+  // The share of prompt tokens served from the cache since start, then a compact hit-source proportional bar.
   function reuse(c, tc) {
     const comp = c.prefill_tokens_total || 0, rest = c.prefix_cache_tokens_total || 0, tot = comp + rest, f = tot ? rest / tot : 0;
     const hits = c.prefix_cache_hits_total || 0, qs = c.prefix_cache_queries_total || 0;
     const hot = tc.hits?.hot || 0, held = tc.hits?.held || 0, ssd = tc.hits?.ssd || 0, byTier = hot + held + ssd, hero = $('reuse-hero');
-    setHtml(hero, tot ? `<b>${fmt(100 * f, 0)}%</b><span>of prompt tokens came from the cache since the server started</span>` : '<b>-</b><span>no prompt read since the server started</span>');
     const tip = tot ? `${fmtInt(rest)} of ${fmtInt(tot)} prompt tokens were reused from the prompt cache; the model read ${fmtInt(comp)}.` : 'No prompt read yet.';
-    if (hero.dataset.tip !== tip) { hero.dataset.tip = tip; hero.dataset.term = 'prefix_cache_tokens_total / (prefill + prefix cache tokens)'; }
-    bars('reuse-bars', [valueRow('Requests that reused', qs ? hits / qs : 0, qs ? `${fmtInt(hits)} of ${fmtInt(qs)}` : '-', '--c3', 'Requests that reused any saved tokens, of all that looked.', 'prefix_cache_hits_total / prefix_cache_queries_total'),
-      ...(tc.hits ? [valueRow('Reused from memory', byTier ? hot / byTier : 0, fmtInt(hot), '--c4', 'Requests that reused a conversation kept in memory.', 'hot tier hits'), valueRow('Reused from a held point', byTier ? held / byTier : 0, fmtInt(held), '--c1', 'Requests that reused a restore point of a saved conversation that was still in memory, not yet written to the SSD.', 'held restore point hits'), valueRow('Reused from SSD', byTier ? ssd / byTier : 0, fmtInt(ssd), '--c2', 'Requests that reused a conversation saved on the SSD.', 'SSD tier hits')] : [])], '', 1);
-  }
-  const valueRow = (l, v, text, color, help, term) => [l, v, text, color, { t: l, rows: [['Value', text]], h: help, term }];
+    const tipChanged = hero.dataset.tip !== tip;
+    if (tipChanged) { hero.dataset.tip = tip; hero.dataset.term = 'prefix_cache_tokens_total / (prefill + prefix cache tokens)'; }
+    setHtml(hero, tot ? `<b>${fmt(100 * f, 0)}%</b><span>of prompt tokens came from the cache since the server started</span>` : '<b>-</b><span>no prompt read since the server started</span>');
+    if (tipChanged && (tipState.anchor === hero || (document.activeElement === hero && hero.matches?.('[data-tip]:focus-visible')))) tipOpen(hero);
+    syncPill($('card-pill-cache'), tot ? `${fmt(100 * f, 0)}% reused` : 'No prompts', !tot ? 'neutral' : f >= 0.6 ? 'ok' : 'info');
 
-  // Hot (memory) and SSD tiers as meters, then what each evicted. The hot tier's bytes are the server's; its entries are the idle cached conversations.
+    const hitText = qs ? `${fmtInt(hits)} of ${fmtInt(qs)} requests hit` : (byTier ? `${fmtInt(byTier)} hits` : 'No cache lookups yet');
+    if (tc.hits && byTier > 0) {
+      const srcs = [
+        ['RAM', hot, '--c4', 'Requests that reused a conversation kept in memory.', 'hot tier hits'],
+        ['Held', held, '--c1', 'Requests that reused a restore point of a saved conversation that was still in memory, not yet written to the SSD.', 'held restore point hits'],
+        ['SSD', ssd, '--c2', 'Requests that reused a conversation saved on the SSD.', 'SSD tier hits'],
+      ];
+      const segs = srcs.filter(s => s[1] > 0).map(([, n, col]) => `<i style="flex-grow:${n};background:var(${col})"></i>`).join('');
+      const leg = srcs.map(([lbl, n, col, help, term], i) => `<span tabindex="${i ? -1 : 0}" data-tip="${esc(tipText({ t: lbl, rows: [['Hits', fmtInt(n)], ['Share', fmt(100 * n / byTier, 0) + '%']], h: help }))}"${termAttr(term)}><i style="background:var(${col})"></i>${esc(lbl)} <b>${fmt(100 * n / byTier, 0)}%</b> (${fmtInt(n)})</span>`).join('');
+      setHtml($('reuse-bars'), `<div class="dash-sub-head"><span>Where cache hits came from</span><span class="num">${esc(hitText)}</span></div><div class="dash-prop-bar" role="img" aria-label="Prompt cache hit sources">${segs}</div><div class="dash-inline-legend">${leg}</div>`);
+    } else {
+      setHtml($('reuse-bars'), `<div class="dash-sub-head"><span>Where cache hits came from</span><span class="num">${esc(hitText)}</span></div>`);
+    }
+  }
+
+  // Paired Memory (RAM) and SSD storage tier cards with MeterBars and eviction summaries.
   function tiers(rows, tc) {
-    const t = cacheTiers(), v = t.cap ? t.volume : null, hot = rows.filter(r => r.phase === 'cached'), hotBytes = tc.hot_bytes ?? hot.reduce((a, r) => a + (r.state_bytes || 0), 0);
-    const row = valueRow, noun = n => `${fmtInt(n)} ${n === 1 ? 'entry' : 'entries'}`;
-    const ev = tc.evictions, evBytes = tc.evicted_bytes || {}, evMax = Math.max(1, ev?.hot || 0, ev?.ssd || 0);
-    const evRow = (l, k, color) => row(l, (ev[k] || 0) / evMax, `${fmtInt(ev[k])} (${bytes(evBytes[k] || 0)})`, color, 'Saved conversations dropped to make room (the space ran out, or a new prompt needed the memory) since the server started.', k === 'hot' ? 'evicted (hot tier evictions)' : 'evicted (SSD tier evictions)');
-    bars('tiers', [row('In memory', t.ramOn && t.ramBudget ? hotBytes / t.ramBudget : 0, t.ramOn ? `${bytes(hotBytes)}${t.ramBudget ? ' / ' + bytes(t.ramBudget) : ''}, ${noun(hot.length)}` : t.known ? 'off' : '-', '--c4', 'Conversations kept in memory for the fastest reuse. Off unless sushi was started with memory for it (--prefix-cache-mem).', 'hot tier (--prefix-cache-mem)'),
-      row('SSD', t.cap ? t.ssd / t.cap : 0, t.cap ? `${bytes(t.ssd)} / ${bytes(t.cap)}, ${noun(t.entries)}` : t.known ? 'off' : '-', '--c2', 'Conversations saved on the SSD, against the space assigned to the cache.', 'SSD tier (prefix_cache_disk_gb)'),
-      ...(v?.total_bytes > 0 && v.free_bytes != null ? [row('Disk free', v.free_bytes / v.total_bytes, `${bytes(v.free_bytes)} / ${bytes(v.total_bytes)}`, '--c3', 'Free space on the disk that holds the cache. The cache always leaves 4 GiB free.', 'volume free_bytes')] : []),
-      ...(ev ? [evRow('Dropped from memory', 'hot', '--c4'), evRow('Dropped from SSD', 'ssd', '--c2')] : [])], '', 1);
+    const t = cacheTiers(), hot = rows.filter(r => r.phase === 'cached'), hotBytes = tc.hot_bytes ?? hot.reduce((a, r) => a + (r.state_bytes || 0), 0);
+    const noun = n => `${fmtInt(n)} ${n === 1 ? 'entry' : 'entries'}`;
+    const ev = tc.evictions, evBytes = tc.evicted_bytes || {};
+
+    const ramPct = t.ramOn && t.ramBudget > 0 ? Math.min(100, Math.round(100 * hotBytes / t.ramBudget)) : 0;
+    const ramUsedTxt = t.ramOn ? `${bytes(hotBytes)}${t.ramBudget ? ' / ' + bytes(t.ramBudget) : ''}` : t.known ? 'off' : '-';
+    const ramEvTxt = ev ? ` · Dropped ${fmtInt(ev.hot || 0)} (${bytes(evBytes.hot || 0)})` : '';
+    const ramMeta = t.ramOn ? `${noun(hot.length)}${ramEvTxt}` : (ev && (ev.hot || 0) > 0 ? `Dropped ${fmtInt(ev.hot)} (${bytes(evBytes.hot || 0)})` : (t.known ? 'Memory cache off (--prefix-cache-mem)' : 'Waiting for model info'));
+    const ramTip = tipText({ t: 'Memory (RAM) tier', rows: [['Used', ramUsedTxt], ['Entries', noun(hot.length)], ...(ev ? [['Dropped', `${fmtInt(ev.hot || 0)} (${bytes(evBytes.hot || 0)})`]] : [])], h: 'Conversations kept in memory for the fastest reuse.' });
+
+    const ssdPct = t.cap > 0 ? Math.min(100, Math.round(100 * t.ssd / t.cap)) : 0;
+    const ssdTone = !t.cap ? 'info' : ssdPct >= 95 ? 'err' : ssdPct >= 85 ? 'warn' : 'info';
+    const ssdUsedTxt = t.cap ? `${bytes(t.ssd)} / ${bytes(t.cap)}` : t.known ? 'off' : '-';
+    const ssdEvTxt = ev ? ` · Dropped ${fmtInt(ev.ssd || 0)} (${bytes(evBytes.ssd || 0)})` : '';
+    const ssdMeta = t.cap ? `${noun(t.entries)}${ssdEvTxt}` : (ev && (ev.ssd || 0) > 0 ? `Dropped ${fmtInt(ev.ssd)} (${bytes(evBytes.ssd || 0)})` : (t.known ? 'SSD cache off' : 'Waiting for model info'));
+    const ssdTip = tipText({ t: 'SSD cache tier', rows: [['Used', ssdUsedTxt], ['Entries', noun(t.entries)], ...(ev ? [['Dropped', `${fmtInt(ev.ssd || 0)} (${bytes(evBytes.ssd || 0)})`]] : [])], h: 'Conversations saved on the SSD, against the space assigned to the cache.' });
+
+    const tierBox = (title, usedTxt, pct, tone, meta, tipStr, termStr, tab) =>
+      `<div class="dash-tier-box" tabindex="${tab}" data-tip="${esc(tipStr)}"${termAttr(termStr)}>`
+      + `<div class="dash-tier-top"><span class="dash-tier-name">${esc(title)}</span><span class="dash-tier-val">${esc(usedTxt)}</span></div>`
+      + `<div class="ui-meter" data-ui="meter-bar" data-pct="${pct}" data-tone="${tone}"><div class="ui-meter-track" role="meter" aria-label="${esc(title)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><span class="ui-meter-fill" style="width:${pct}%"></span></div></div>`
+      + `<span class="dash-tier-meta">${esc(meta)}</span></div>`;
+
+    setHtml($('tiers'),
+      tierBox('In memory (RAM)', ramUsedTxt, ramPct, 'accent', ramMeta, ramTip, 'hot tier (--prefix-cache-mem), evicted (hot tier evictions)', 0)
+      + tierBox('SSD cache', ssdUsedTxt, ssdPct, ssdTone, ssdMeta, ssdTip, 'SSD tier (prefix_cache_disk_gb), evicted (SSD tier evictions)', -1));
     put($('tiers-foot'), t.cap ? cacheVolumeText(t.volume) : '');
   }
 
@@ -440,6 +742,20 @@
   function latency(c, h) {
     hist('lat', [h.time_to_first_token_seconds, h.e2e_request_latency_seconds]);
     const ttft = mean(h.time_to_first_token_seconds), pre = mean(h.prefill_time_seconds), dec = mean(h.decode_time_seconds), e2e = mean(h.e2e_request_latency_seconds);
+    const ptime = h.prefill_time_seconds?.sum || 0, dtime = h.decode_time_seconds?.sum || 0;
+    const preRate = ptime ? fmt((c.prefill_tokens_total || 0) / ptime, 0) + ' tok/s' : '-';
+    const genRate = dtime ? fmt((c.generation_tokens_total || 0) / dtime, 1) + ' tok/s' : '-';
+    const ttft50 = histogramQuantile(h.time_to_first_token_seconds, 0.5);
+    const ttft95 = histogramQuantile(h.time_to_first_token_seconds, 0.95);
+    const e2e95 = histogramQuantile(h.e2e_request_latency_seconds, 0.95);
+    const hasStats = Boolean(h.time_to_first_token_seconds?.count || h.e2e_request_latency_seconds?.count);
+    setHidden($('lat-stats'), !hasStats);
+    if (hasStats) {
+      setHtml($('lat-stats'),
+        `<div class="dash-stat-box"><span class="dash-stat-lab">First token (p50)</span><span class="dash-stat-val num">${esc(ttft50 ? fmtLatQ(ttft50) : secs(ttft))}</span><span class="dash-stat-sub num">p95 ${esc(fmtLatQ(ttft95))}</span></div>`
+        + `<div class="dash-stat-box"><span class="dash-stat-lab">Avg total</span><span class="dash-stat-val num">${esc(secs(e2e))}</span><span class="dash-stat-sub num">p95 ${esc(fmtLatQ(e2e95))}</span></div>`
+        + `<div class="dash-stat-box"><span class="dash-stat-lab">Avg speed</span><span class="dash-stat-val num">${esc(genRate)}</span><span class="dash-stat-sub num">prompt ${esc(preRate)}</span></div>`);
+    }
     if (!(e2e > 0)) { setHtml($('lat'), ''); put($('lat-foot'), ''); return; }
     const parts = [['Waiting', Math.max(0, (ttft || 0) - (pre || 0)), '--text-3', 'Time to first token less reading the prompt: waiting in line and the first generated token.', 'TTFT minus prefill'],
       ['Reading prompt', pre || 0, '--c2', 'Time spent reading the prompt.', 'prefill (prefill_time_seconds)'], ['Generating', dec || 0, '--c1', 'Time spent generating, thinking included.', 'decode (decode_time_seconds)']];
@@ -447,7 +763,6 @@
     setHtml($('lat'), `<div class="k" tabindex="0" data-tip="${esc(tipText({ t: 'Average request', rows: [['Total', secs(e2e)], ['First token', secs(ttft)], ['Requests', n]], h: 'From arrival to the last generated token.' }))}"${termAttr('e2e (e2e_request_latency_seconds)')}><span>Average request</span><b>${secs(e2e)}</b></div>`
       + `<div class="seg">${parts.map(([l, v, color, help, term], i) => `<i style="flex-grow:${v.toFixed(4)};background:var(${color})" tabindex="${i ? -1 : 0}" data-tip="${esc(tipText({ t: l, rows: [['Average', secs(v)]], h: help }))}"${termAttr(term)}></i>`).join('')}</div>`
       + `<div class="parts">${parts.map(([l, v, color]) => `<span><i style="background:var(${color})"></i>${l} ${secs(v)}</span>`).join('')}</div>`);
-    const ptime = h.prefill_time_seconds?.sum || 0, dtime = h.decode_time_seconds?.sum || 0;
     put($('lat-foot'), `Average speed: prompt ${ptime ? fmt((c.prefill_tokens_total || 0) / ptime, 0) : '-'} tokens/s, generation ${dtime ? fmt((c.generation_tokens_total || 0) / dtime, 1) : '-'} tokens/s.`);
   }
 
@@ -463,7 +778,7 @@
   // Columns per bucket, one per series side by side; the series share their bounds.
   function hist(id, hgs) {
     const el = $('h-' + id), lb = $('hl-' + id), m = HIST_META[id], known = hgs.filter(hg => hg?.bucket_counts);
-    if (!known.some(hg => hg.count)) { setHtml(el, `<span class="none">${known.length ? 'No finished request yet' : NOT_REPORTED}</span>`); setHtml(lb, ''); delete histData[id]; delete histHover[id]; return; }
+    if (!known.some(hg => hg.count)) { setNone(el, known.length ? 'No finished request yet' : NOT_REPORTED, 'span'); setHtml(lb, ''); delete histData[id]; delete histHover[id]; return; }
     const bounds = known[0].bounds, per = hgs.map(hg => hg?.bucket_counts?.map((v, i) => v - (i ? hg.bucket_counts[i - 1] : 0)));
     const max = Math.max(1, ...per.flatMap(p => p ?? []));
     histData[id] = { bounds, per, cum: hgs.map(hg => hg?.bucket_counts), totals: hgs.map(hg => hg?.count || 0) };
@@ -519,6 +834,7 @@
     if (!window.DOMPurify?.isSupported) { node.textContent = ''; return; }
     if (node._html === html) return;
     node._html = html;
+    if (!html) { node.replaceChildren(); return; }
     const tbody = node.tagName === 'TBODY', t = document.createElement('template');
     t.innerHTML = DOMPurify.sanitize(tbody ? '<table><tbody>' + html + '</tbody></table>' : html);
     const src = tbody ? t.content.querySelector('tbody') ?? t.content : t.content;
@@ -560,10 +876,13 @@
   const PHASE_HELP = {
     prefill: ['Reading prompt', 'The model is reading the prompt before it can answer. Text reused from the prompt cache is skipped, so only the new part is read here. The percentage beside it shows how much is done.'],
     decode: ['Generating', 'The model is generating tokens, thinking and answer alike, one step at a time. It stops at the end of its answer or at the request\'s token limit.'],
+    waiting: ['Waiting', 'The request is queued waiting for a free execution slot.'],
+    finishing: ['Finishing', 'The request has finished generating and is committing its state.'],
     cached: ['Cached', 'Not a running request: a finished conversation kept in memory, so a follow-up can continue without reading the whole prompt again. It leaves this list while a new request uses it.'],
   };
+  const PHASE_TONE = { prefill: 'info', decode: 'ok', waiting: 'neutral', finishing: 'ok', cached: 'neutral' };
   const sess = $('sessions');
-  // The whole Sessions card holds the phase chips: the active table, the cached toggle and the cached table.
+  // The whole Active Requests card holds the phase chips: the active table, the cached toggle and the cached table.
   const sessCard = sess.closest('section');
   let phasePtr = null; // last pointer position over the card, to re-check after each re-render
   function phaseTip(el) {
@@ -574,15 +893,16 @@
     else return;
     placeTip(r.left + r.width / 2, r.top, html, 'phase', r.bottom + 12);
   }
+  const PHASE_SEL = '.phase[data-phase], [data-phase="progress"]';
   // Called after the tables are rebuilt: the hovered chip may have changed or its row may be gone.
   function refreshPhaseTip() {
     if (!phasePtr) return;
-    const el = document.elementFromPoint(phasePtr.x, phasePtr.y)?.closest('[data-phase]');
+    const el = document.elementFromPoint(phasePtr.x, phasePtr.y)?.closest(PHASE_SEL);
     if (el && sessCard.contains(el)) phaseTip(el); else if (tipOwner === 'phase') hideTip();
   }
   sessCard.addEventListener('pointermove', e => { phasePtr = { x: e.clientX, y: e.clientY }; });
-  sessCard.addEventListener('pointerover', e => { phasePtr = { x: e.clientX, y: e.clientY }; const el = e.target.closest('[data-phase]'); if (el) phaseTip(el); });
-  sessCard.addEventListener('pointerout', e => { if (e.target.closest('[data-phase]') && !e.relatedTarget?.closest?.('[data-phase]') && tipOwner === 'phase') hideTip(); });
+  sessCard.addEventListener('pointerover', e => { phasePtr = { x: e.clientX, y: e.clientY }; const el = e.target.closest(PHASE_SEL); if (el) phaseTip(el); });
+  sessCard.addEventListener('pointerout', e => { if (e.target.closest(PHASE_SEL) && !e.relatedTarget?.closest?.(PHASE_SEL) && tipOwner === 'phase') hideTip(); });
   sessCard.addEventListener('pointerleave', () => { phasePtr = null; if (tipOwner === 'phase') hideTip(); });
 
 
@@ -591,17 +911,27 @@
   // The cached conversations bar: closed by default, and its open state survives the poll re-renders.
   let cachedOpen = false, cachedCount = 0;
   function syncCached() {
-    const open = cachedOpen && cachedCount > 0, expanded = open ? 'true' : 'false';
-    const bar = $('cached-bar'), wrap = $('cached-wrap'), toggle = $('cached-toggle');
-    if (bar.hidden !== (cachedCount === 0)) bar.hidden = cachedCount === 0;
-    if (wrap.hidden !== !open) wrap.hidden = !open;
-    if (toggle.getAttribute('aria-expanded') !== expanded) toggle.setAttribute('aria-expanded', expanded);
+    const open = cachedOpen && cachedCount > 0, expanded = open ? 'true' : 'false', st = open ? 'open' : 'closed';
+    const bar = $('cached-bar'), wrap = $('cached-wrap'), toggle = $('cached-toggle'), quick = $('req-cached-quick');
+    setHidden(bar, cachedCount === 0);
+    setHidden(wrap, !open);
+    setData(wrap, 'state', st);
+    setAttr(toggle, 'aria-expanded', expanded);
+    setData(toggle, 'state', st);
+    if (quick) {
+      setHidden(quick, cachedCount === 0);
+      setAttr(quick, 'aria-expanded', expanded);
+      setData(quick, 'state', st);
+      if (cachedCount > 0) put($('req-cached-quick-label'), `${fmtInt(cachedCount)} cached ${open ? '▴' : '▾'}`);
+    }
   }
-  $('cached-toggle').addEventListener('click', () => { cachedOpen = !cachedOpen; syncCached(); refreshPhaseTip(); });
+  const toggleCached = () => { cachedOpen = !cachedOpen; syncCached(); refreshPhaseTip(); };
+  $('cached-toggle').addEventListener('click', toggleCached);
+  $('req-cached-quick')?.addEventListener('click', toggleCached);
   $('cached-wrap').addEventListener('scroll', () => { if (tipOwner === 'phase') hideTip(); }, { passive: true });
 
-  function sessions(rows, now, g = {}) {
-    // Running requests keep the Sessions table; finished conversations kept for a follow-up go under the toggle.
+  function sessions(rows, now, g = {}, c = {}, tc = {}) {
+    // Running requests keep the Active requests table; finished conversations kept for a follow-up go under the toggle.
     const active = rows.filter(r => r.phase !== 'cached'), cached = rows.filter(r => r.phase === 'cached');
     const reading = new Set(active.filter(r => r.phase === 'prefill').map(r => r.request_id));
     for (const id of readAnchors.keys()) if (!reading.has(id)) readAnchors.delete(id);
@@ -610,6 +940,21 @@
     const prefilling = active.filter(r => r.phase === 'prefill').length;
     const exp = g.prefill_tokens_expected || 0, done = Math.min(g.prefill_tokens_live || 0, exp);
     const prefillDone = prefilling === 1 && exp > 0 ? 100 * done / exp : null;
+    // Header status pill & summary stat
+    const activeRunning = active.filter(r => r.phase !== 'waiting').length;
+    const activeWaiting = active.filter(r => r.phase === 'waiting').length;
+    const runN = activeRunning || (g.requests_running || 0);
+    const waitN = Math.max(activeWaiting, g.requests_waiting || 0);
+    if (runN > 0 || waitN > 0) {
+      const parts = [runN && `${fmtInt(runN)} running`, waitN && `${fmtInt(waitN)} queued`].filter(Boolean);
+      syncPill($('req-status-pill'), parts.join(' · '), 'info', 'busy');
+    } else {
+      syncPill($('req-status-pill'), 'Idle', 'neutral', 'off');
+    }
+    const servedN = (c.requests_success_total || 0) + (c.requests_cancelled_total || 0) + (c.requests_failed_total || 0) + (c.requests_rejected_total || 0);
+    const metaParts = [servedN ? `${fmtInt(servedN)} served` : '', cached.length ? `${fmtInt(cached.length)} cached` : ''].filter(Boolean);
+    put($('req-meta'), metaParts.join(' · '));
+
     // A row the server reports its own read for draws that read: its bar and seconds, never the shared percentage.
     const ownRead = (p, id) => {
       const total = Math.max(0, Number(p?.total) || 0);
@@ -617,15 +962,22 @@
       const reported = { total, cache: Math.max(0, Number(p.cache) || 0), processed: Math.min(total, Math.max(0, Number(p.processed) || 0)), time_ms: Math.max(0, Number(p.time_ms) || 0) };
       const anchor = reanchorRead(readAnchors.get(id), reported, now);
       readAnchors.set(id, anchor);
-      const c = carriedRead(anchor, now), cache = c.cache, read = c.processed;
+      const cr = carriedRead(anchor, now), cache = cr.cache, read = cr.processed;
       const work = total - cache;
       const pct = work > 0 ? Math.max(0, Math.min(100, 100 * (read - cache) / work)) : 100;
-      return ` <span class="pbar" data-phase="progress" data-done="${read}" data-exp="${total}"><span class="pbar-track"><span class="pbar-fill" style="width:${pct.toFixed(1)}%"></span></span><span class="pbar-left">${readMeterText(reported, c)}</span></span>`;
+      return ` <span class="pbar" data-phase="progress" data-done="${read}" data-exp="${total}"><span class="pbar-track"><span class="pbar-fill" style="width:${pct.toFixed(1)}%"></span></span><span class="pbar-left">${readMeterText(reported, cr)}</span></span>`;
     };
     const seen = new Set();
     const rowHtml = s => {
       const len = s.context_length || 0, ctx = s.context_tokens || 0;
-      const usedPct = len ? Math.min(100, 100 * ctx / len) : 0, cachePct = len ? Math.min(100, 100 * (s.cached_tokens || 0) / len) : 0;
+      const genToks = s.phase === 'cached' ? 0 : Math.min(ctx, Math.max(0, s.generated_tokens || 0));
+      const promptToks = Math.max(0, ctx - genToks);
+      const effCached = Math.min(promptToks, Math.max(0, s.cached_tokens || 0));
+      const freshToks = Math.max(0, promptToks - effCached);
+      const cachePct = len ? Math.min(100, 100 * effCached / len) : 0;
+      const freshPct = len ? Math.min(100 - cachePct, 100 * freshToks / len) : 0;
+      const genPct = len ? Math.min(100 - cachePct - freshPct, 100 * genToks / len) : 0;
+      const reuseShare = promptToks > 0 && effCached > 0 ? Math.round(100 * effCached / promptToks) : 0;
       let rate = '';
       if (s.phase === 'decode' && s.request_id) {
         seen.add(s.request_id);
@@ -633,26 +985,34 @@
         if (p && now > p.t && s.generated_tokens >= p.gen) rate = fmt((s.generated_tokens - p.gen) / ((now - p.t) / 1000), 1) + ' tok/s';
         lastGen.set(s.request_id, { gen: s.generated_tokens, t: now });
       }
-      const genTxt = s.phase === 'cached' ? '' : fmtInt(s.generated_tokens) + (s.max_tokens ? ` / ${fmtInt(s.max_tokens)}` : '');
-      const canCancel = (s.phase === 'prefill' || s.phase === 'decode') && s.request_id;
+      const genTxt = s.phase === 'cached' ? '' : fmtInt(s.generated_tokens) + (s.max_tokens ? `<span class="req-dim"> / ${fmtInt(s.max_tokens)}</span>` : '');
+      const canCancel = (s.phase === 'prefill' || s.phase === 'decode' || s.phase === 'waiting') && s.request_id;
       const cancelBtn = canCancel
-        ? `<button class="btn xs danger" data-cancel="${esc(s.request_id)}" title="Cancel this in-flight request">Cancel</button>`
+        ? `<button class="btn xs danger ui-btn req-cancel-btn" data-ui="action-button" data-variant="danger" data-cancel="${esc(s.request_id)}" title="Cancel this in-flight request">Cancel</button>`
         : '';
       const read = s.phase === 'prefill' ? ownRead(s.prefill, s.request_id) : null;
-      return `<tr>
-        <td class="rid"${s.request_id ? ` title="Request ${esc(s.request_id)}"` : ''}>${esc(s.request_id || '')}</td>
-        <td title="${esc(s.model)}">${esc(String(s.model).split('/').pop())}</td>
-        <td><span class="phase ${esc(s.phase)}" data-phase="${esc(s.phase)}">${esc(PHASE_HELP[s.phase]?.[0] ?? s.phase)}</span>${read ?? (s.phase === 'prefill' && prefillDone != null ? ` <span class="d-left" data-phase="progress" data-done="${done}" data-exp="${exp}">${fmt(prefillDone, 0)}%</span>` : '')}</td>
-        <td>${fmtInt(ctx)}${len ? ' / ' + compact(len) : ''}</td>
-        <td><div class="bar"><span class="cached" style="width:${cachePct.toFixed(1)}%"></span><span class="used" style="left:${cachePct.toFixed(1)}%;width:${Math.max(0, usedPct - cachePct).toFixed(1)}%"></span></div></td>
-        <td>${fmtInt(s.cached_tokens)}</td>
+      const phaseKey = s.phase || 'decode';
+      const tone = PHASE_TONE[phaseKey] || 'neutral';
+      const idText = s.request_id && String(s.request_id) !== '0' ? String(s.request_id) : '';
+      return `<tr data-row-phase="${esc(phaseKey)}">
+        <td class="rid"${idText ? ` title="Request ${esc(idText)}"` : ''}>${idText ? `<span class="req-id-chip mono">${esc(idText)}</span>` : ''}</td>
+        <td class="req-model-name" title="${esc(s.model)}">${esc(String(s.model).split('/').pop())}</td>
+        <td><span class="phase ui-pill ${esc(phaseKey)}" data-ui="status-pill" data-tone="${tone}" data-phase="${esc(phaseKey)}">${esc(PHASE_HELP[phaseKey]?.[0] ?? phaseKey)}</span>${read ?? (phaseKey === 'prefill' && prefillDone != null ? ` <span class="d-left" data-phase="progress" data-done="${done}" data-exp="${exp}">${fmt(prefillDone, 0)}%</span>` : '')}</td>
+        <td>${fmtInt(ctx)}${len ? `<span class="req-dim"> / ${compact(len)}</span>` : ''}</td>
+        <td><div class="bar"><span class="cached" style="width:${cachePct.toFixed(1)}%"></span><span class="used" style="left:${cachePct.toFixed(1)}%;width:${freshPct.toFixed(1)}%"></span><span class="gen" style="left:${(cachePct + freshPct).toFixed(1)}%;width:${genPct.toFixed(1)}%"></span></div></td>
+        <td>${fmtInt(s.cached_tokens)}${reuseShare > 0 ? `<span class="req-reuse-pct num">${reuseShare}%</span>` : ''}</td>
         <td>${genTxt}</td>
-        <td>${s.phase === 'cached' ? '' : secs(s.elapsed_seconds)}</td>
-        <td>${rate}</td>
+        <td>${phaseKey === 'cached' ? '' : secs(s.elapsed_seconds)}</td>
+        <td${rate ? ' class="req-speed-live"' : ''}>${rate}</td>
         <td>${bytes(s.state_bytes || 0)}</td>
         <td class="n">${cancelBtn}</td></tr>`;
     };
-    const empty = active.length ? '' : `<tr><td colspan="11" class="empty">${cached.length ? 'No requests running.' : 'No requests running and no saved conversations.'}</td></tr>`;
+    const emptySub = cached.length
+      ? `${cached.length === 1 ? '1 cached conversation' : fmtInt(cached.length) + ' cached conversations'} ready for instant reuse${servedN ? ` · ${fmtInt(servedN)} served since start` : ''}`
+      : servedN
+        ? `No saved conversations · ${fmtInt(servedN)} served since start`
+        : 'No saved conversations yet — send a prompt to inspect live request activity.';
+    const empty = active.length ? '' : `<tr class="req-empty-row"><td colspan="11" class="empty"><div class="req-empty-state"><span class="req-empty-icon" aria-hidden="true"><svg width="16" height="16"><use href="#i-pulse"/></svg></span><div class="req-empty-copy"><span class="req-empty-title">Server ready — no active requests</span><span class="req-empty-sub num">${esc(emptySub)}</span></div></div></td></tr>`;
     setHtml(sess, active.map(rowHtml).join('') + empty);
     setHtml($('cached-sessions'), cached.map(rowHtml).join(''));
     for (const id of lastGen.keys()) if (!seen.has(id)) lastGen.delete(id);
@@ -660,6 +1020,14 @@
     if (cachedCount) {
       const mem = cached.reduce((a, r) => a + (r.state_bytes || 0), 0), toks = cached.reduce((a, r) => a + (r.cached_tokens || 0), 0);
       put($('cached-summary'), `${cachedCount === 1 ? '1 cached conversation' : fmtInt(cachedCount) + ' cached conversations'} · ${bytes(mem)} · ${compact(toks)} tokens`);
+      const ct = cacheTiers();
+      const tierBadges = [];
+      if (ct.ramOn || mem > 0) tierBadges.push(`<span class="ui-pill" data-ui="status-pill" data-tone="accent">RAM ${esc(bytes(mem))}</span>`);
+      if (tc.hits?.held > 0) tierBadges.push(`<span class="ui-pill" data-ui="status-pill" data-tone="info">Held ${fmtInt(tc.hits.held)}</span>`);
+      if (ct.cap > 0) tierBadges.push(`<span class="ui-pill" data-ui="status-pill" data-tone="neutral">SSD ${esc(bytes(ct.ssd))}</span>`);
+      setHtml($('cached-tiers'), tierBadges.join(''));
+    } else {
+      setHtml($('cached-tiers'), '');
     }
     syncCached();
     refreshPhaseTip();
@@ -744,10 +1112,10 @@
     const { d, now, gen, pre } = lastData ?? { d: {}, now: Date.now() }, g = d.gauges || {}, c = d.counters || {}, h = d.histograms || {};
     const ready = modelList.filter(m => m.state === 'ready').map(m => shortName(m.id));
     const busy = (g.requests_running || 0) + (g.requests_waiting || 0) > 0;
-    const [state, cls] = feedOffline || modelStore.online === false ? ['Offline', 'err'] : !modelsKnown ? ['Connecting', ''] : modelList.some(m => m.state === 'loading') ? ['Loading', 'busy']
-      : !ready.length ? ['Not loaded', ''] : metricsOff ? ['Ready', ''] : !busy ? ['Idle', 'idle'] : g.requests_prefilling ? ['Reading prompt', 'busy']
-      : g.requests_running ? ['Generating', 'busy'] : ['Waiting', 'busy'];
-    put($('cm-state'), state); putClass($('cm-state'), 'badge ' + cls);
+    const [state, cls, tone] = feedOffline || modelStore.online === false ? ['Offline', 'err', 'err'] : !modelsKnown ? ['Connecting', '', 'neutral'] : modelList.some(m => m.state === 'loading') ? ['Loading', 'busy', 'info']
+      : !ready.length ? ['Not loaded', '', 'neutral'] : metricsOff ? ['Ready', '', 'ok'] : !busy ? ['Idle', 'idle', 'ok'] : g.requests_prefilling ? ['Reading prompt', 'busy', 'info']
+      : g.requests_running ? ['Generating', 'busy', 'info'] : ['Waiting', 'busy', 'warn'];
+    put($('cm-state'), state); putClass($('cm-state'), 'badge ui-pill' + (cls ? ' ' + cls : '')); setData($('cm-state'), 'tone', tone);
     const stateTitle = metricsOff && cls === '' && state === 'Ready' ? 'Live statistics are off, so idle or busy is unknown' : '';
     if ($('cm-state').title !== stateTitle) $('cm-state').title = stateTitle;
     put($('cm-model'), ready.length ? ready[0] + (ready.length > 1 ? ` +${ready.length - 1}` : '') : modelsKnown ? 'No model loaded' : '-');
@@ -758,21 +1126,21 @@
 
     speedTiles(lastData, 'cm-dec', 'cm-pre');
     if (feedOffline) {
-      setValue($('cm-mem'), '-', ''); setWidth($('cm-mem-bar'), 0); put($('cm-mem-s'), UNREACHABLE);
-      setValue($('cm-ssd'), '-', ''); setWidth($('cm-ssd-bar'), 0); put($('cm-ssd-s'), UNREACHABLE);
+      setValue($('cm-mem'), '-', ''); syncMeter($('cm-mem-meter'), $('cm-mem-bar'), 0, 100, { warn: 80, err: 92 }); put($('cm-mem-s'), UNREACHABLE);
+      setValue($('cm-ssd'), '-', ''); syncMeter($('cm-ssd-meter'), $('cm-ssd-bar'), 0, 100, { warn: 85, err: 95 }); put($('cm-ssd-s'), UNREACHABLE);
       setValue($('cm-req'), '-', ''); put($('cm-req-s'), UNREACHABLE);
       return;
     }
 
     const used = (g.memory_mb || 0) / 1024, ceil = memCeiling();
     setValue($('cm-mem'), fmt(used, 1) + (ceil ? ' / ' + fmt(ceil.gib, 0) : ''), 'GiB');
-    setWidth($('cm-mem-bar'), ceil && ceil.gib > 0 ? Math.min(100, Math.max(0, 100 * used / ceil.gib)) : 0);
+    syncMeter($('cm-mem-meter'), $('cm-mem-bar'), used, ceil?.gib || 0, { warn: 80, err: 92 });
     put($('cm-mem-s'), serverInfo.free != null ? bytes(serverInfo.free) + ' available' : 'in use by sushi');
 
     const { ssd, cap, entries, known, volume } = cacheTiers();
     // "off" is a claim about a loaded model's settings; without one (or before /props answers) there is nothing to say.
     setValue($('cm-ssd'), cap ? bytes(ssd) : known ? 'off' : '-', cap ? '/ ' + bytes(cap) : '');
-    setWidth($('cm-ssd-bar'), cap ? Math.min(100, 100 * ssd / cap) : 0);
+    syncMeter($('cm-ssd-meter'), $('cm-ssd-bar'), ssd, cap, { warn: 85, err: 95 });
     put($('cm-ssd-s'), cap ? `${fmtInt(entries)} ${entries === 1 ? 'entry' : 'entries'}` : known ? 'Prompt cache is off' : modelsKnown && !ready.length ? 'no model loaded' : '');
     put($('cm-ssd-volume'), cap ? cacheVolumeText(volume) : '');
     const ssdTitle = volume?.path || '';
@@ -1100,13 +1468,31 @@
   matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', themeChanged);
 
   // Which charts show and in what order is a preference of this browser. Until one is made, Compact shows four and
-  // Advanced all but the block drafters' card.
-  const CHARTS = [['prefill', 'Prompt speed'], ['decode', 'Generation speed'], ['requests', 'Requests'], ['latency', 'Response time'], ['gpu', 'GPU speed and load'], ['memory', 'Memory'],
-    ['cachereuse', 'Prompt cache reuse'], ['cachetiers', 'Prompt cache storage'], ['specaccept', 'Draft acceptance'], ['length', 'Prompt and generated length'], ['outcomes', 'Request outcomes'],
-    ['serial', "Why requests weren't batched"], ['cachewrites', 'Prompt cache writes'], ['specrows', 'Tokens verified per round'], ['experts', 'Expert streaming']];
-  const COMPACT_SET = ['prefill', 'decode', 'memory', 'gpu'], ADVANCED_OFF = ['specrows'], ALL = CHARTS.map(c => c[0]);
+  // Advanced shows all 10 balanced reporting cards (2x5 grid).
+  const CHART_DOMAINS = [
+    ['throughput', 'Speed & Latency'],
+    ['hardware', 'Hardware & Memory'],
+    ['cache', 'Prompt Cache & Volume'],
+    ['engine', 'Engine Accelerators'],
+  ];
+  const CHARTS = [
+    ['prefill', 'Prompt speed', 'throughput'],
+    ['decode', 'Generation speed', 'throughput'],
+    ['gpu', 'GPU speed and load', 'hardware'],
+    ['memory', 'Memory', 'hardware'],
+    ['requests', 'Requests', 'throughput'],
+    ['latency', 'Request latency & health', 'throughput'],
+    ['cachereuse', 'Prompt cache health', 'cache'],
+    ['length', 'Prompt & output length', 'cache'],
+    ['specaccept', 'Speculative drafting', 'engine'],
+    ['experts', 'Expert streaming', 'engine'],
+  ];
+  const COMPACT_SET = ['prefill', 'decode', 'gpu', 'memory'], ADVANCED_OFF = [], ALL = CHARTS.map(c => c[0]);
   // Cards merged into another: a stored choice that names them reads as the card that replaced them.
-  const MERGED = { memsplit: 'memory', specmodes: 'specaccept', cachetok: 'cachereuse', ttft: 'latency', e2e: 'latency', ptok: 'length', otok: 'length' };
+  const MERGED = {
+    memsplit: 'memory', specmodes: 'specaccept', cachetok: 'cachereuse', ttft: 'latency', e2e: 'latency', ptok: 'length', otok: 'length',
+    cachetiers: 'cachereuse', cachewrites: 'cachereuse', outcomes: 'latency', serial: 'latency', specrows: 'specaccept',
+  };
   const grid = $('charts'), cardOf = id => grid.querySelector(`[data-chart="${id}"]`);
   let layout = null; // {order, hidden} once chosen
   try { const j = JSON.parse(store.get('charts', 'null')); if (Array.isArray(j?.order) && Array.isArray(j?.hidden)) layout = migrateLayout(j); } catch { /* a stale value */ }
@@ -1123,9 +1509,14 @@
   const domOrder = () => [...grid.children].map(c => c.dataset.chart);
   const keep = hidden => { layout = { order: domOrder(), hidden }; store.set('charts', JSON.stringify(layout)); };
 
+  function syncPickerCount() {
+    const shown = ALL.filter(cardOn).length;
+    syncPill($('pick-count'), `${shown} / ${ALL.length} shown`, shown === ALL.length ? 'ok' : 'accent');
+  }
   function applyLayout() {
     order().forEach((id, i) => { const c = cardOf(id); if (grid.children[i] !== c) grid.insertBefore(c, grid.children[i] ?? null); c.hidden = !cardOn(id); });
     for (const box of $('pick-list').querySelectorAll('input')) box.checked = cardOn(box.dataset.chart);
+    syncPickerCount();
     markEnds();
     if (dashActive && lastData && !feedOffline) renderCards(lastData.d, lastData.writes, lastData.experts);
     drawAll();
@@ -1183,12 +1574,31 @@
   });
 
   function buildPicker() {
-    $('pick-list').replaceChildren(...order().map(id => {
-      const label = document.createElement('label'), box = document.createElement('input');
-      box.type = 'checkbox'; box.checked = cardOn(id); box.dataset.chart = id;
-      label.append(box, CHARTS.find(c => c[0] === id)[1]);
-      return label;
-    }));
+    const curOrder = order();
+    const groups = CHART_DOMAINS.map(([domId, domTitle]) => {
+      const grp = document.createElement('div');
+      grp.className = 'pick-group';
+      grp.dataset.domain = domId;
+      const head = document.createElement('div');
+      head.className = 'pick-group-h';
+      const pip = document.createElement('span');
+      pip.className = 'kpi-pip';
+      head.append(pip, domTitle);
+      const rowsWrap = document.createElement('div');
+      rowsWrap.className = 'pick-rows';
+      for (const id of curOrder) {
+        const meta = CHARTS.find(c => c[0] === id);
+        if (!meta || meta[2] !== domId) continue;
+        const label = document.createElement('label'), box = document.createElement('input');
+        box.type = 'checkbox'; box.checked = cardOn(id); box.dataset.chart = id;
+        label.append(box, meta[1]);
+        rowsWrap.append(label);
+      }
+      grp.append(head, rowsWrap);
+      return grp;
+    });
+    $('pick-list').replaceChildren(...groups);
+    syncPickerCount();
   }
   $('pick-list').addEventListener('change', e => {
     const id = e.target.dataset.chart; if (!id) return;
@@ -1197,12 +1607,19 @@
   });
   function setConfig(open) {
     if (!open && drag) { drag.card.classList.remove('dragging'); drag.over?.classList.remove('over'); drag = null; }
-    $('picker').hidden = !open; $('charts-btn').setAttribute('aria-expanded', String(open)); grid.toggleAttribute('data-config', open);
+    const st = open ? 'open' : 'closed';
+    setHidden($('picker'), !open);
+    setData($('picker'), 'state', st);
+    setAttr($('charts-btn'), 'aria-expanded', String(open));
+    setData($('charts-btn'), 'state', st);
+    grid.toggleAttribute('data-config', open);
     if (open) { buildPicker(); $('picker').scrollIntoView({ block: 'nearest' }); $('pick-list').querySelector('input')?.focus({ preventScroll: true }); } else $('charts-btn').focus();
   }
   $('charts-btn').onclick = () => setConfig($('picker').hidden);
   $('pick-done').onclick = () => setConfig(false);
   $('pick-reset').onclick = () => { layout = null; store.set('charts', ''); applyLayout(); buildPicker(); };
+  $('pick-essentials')?.addEventListener('click', () => { keep(ALL.filter(id => !COMPACT_SET.includes(id))); applyLayout(); });
+  $('pick-all')?.addEventListener('click', () => { keep([]); applyLayout(); });
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.defaultPrevented && !$('picker').hidden) setConfig(false); });
   applyLayout();
 

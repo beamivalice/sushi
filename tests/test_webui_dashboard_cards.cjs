@@ -1,0 +1,690 @@
+// sushi-test: tier=hermetic needs=node
+// Pure-Node headless unit tests for the Dashboard Page Redesign:
+// 1. 15 -> 10 MERGED layout migration & picker domain grouping
+// 2. Prometheus linear histogramQuantile (p50 / p95 / overflow / edge cases)
+// 3. Upgraded Active & Cached Requests panel (active rows, idle empty state, cached disclosure, XSS escaping)
+// 4. All 5 consolidated lower-tier reporting cards (active + inactive / resident states)
+'use strict';
+
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const { assembleWebuiHtml } = require('./lib/webui_html.cjs');
+const { createMiniDocument } = require('./lib/mini_dom.cjs');
+
+const html = assembleWebuiHtml();
+const primSrc = html.match(/<script id="primitivesScript">([\s\S]*?)<\/script>/)[1];
+const mainScript = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+const dashSrc = html.match(/<script id="dashboardScript">([\s\S]*?)<\/script>/)[1];
+
+// Extract pure read-meter helpers from main script (readMeterText, reanchorRead, carriedRead, liveSessionPrefillRate, historyRates, nextPrefillRun, cacheVolumeText)
+function extractFn(src, startSig, endSig) {
+  const s = src.indexOf(startSig);
+  assert.ok(s >= 0, `could not locate ${startSig}`);
+  const e = src.indexOf(endSig, s);
+  assert.ok(e > s, `could not locate end marker ${endSig}`);
+  return src.slice(s, e);
+}
+
+// 1. Verify histogramQuantile directly via node:vm
+{
+  const qStart = dashSrc.indexOf('function histogramQuantile(');
+  const qEnd = dashSrc.indexOf('const fmtLatQ', qStart);
+  assert.ok(qStart > 0 && qEnd > qStart, 'dashboard.js must define histogramQuantile()');
+  const qCtx = vm.createContext({});
+  vm.runInContext(dashSrc.slice(qStart, qEnd) + '\nthis.histogramQuantile = histogramQuantile;', qCtx);
+  const hq = qCtx.histogramQuantile;
+
+  // Missing / empty / malformed histograms & non-finite quantiles
+  assert.equal(hq(null, 0.5), null);
+  assert.equal(hq({ count: 0, sum: 0, bounds: [0.1, 1], bucket_counts: [0, 0, 0] }, 0.5), null);
+  assert.equal(hq({ count: 5, sum: 1, bounds: [], bucket_counts: [5] }, 0.5), null);
+  assert.equal(hq({ count: 5, sum: 1, bounds: [0.1, 1], bucket_counts: [] }, 0.5), null);
+  assert.equal(hq({ count: 5, sum: 1, bounds: [0.1, 1], bucket_counts: [5] }, 0.5), null);
+  assert.equal(hq({ count: 10, sum: 4, bounds: [0.1, 1.0], bucket_counts: [2, 8, 10] }, NaN), null);
+  assert.equal(hq({ count: 10, sum: 4, bounds: [0.1, 1.0], bucket_counts: [2, 8, 10] }, Infinity), null);
+  assert.equal(hq({ count: 10, sum: 4, bounds: [0.1, 1.0], bucket_counts: [2, 8, 10] }, -Infinity), null);
+
+  // Exact linear interpolation across buckets:
+  // bounds: [0.1, 0.5, 1.0, 5.0]
+  // per-bucket: [2, 6, 1, 1, 0] -> cumulative: [2, 8, 9, 10, 10]
+  const h1 = { count: 10, sum: 4.2, bounds: [0.1, 0.5, 1.0, 5.0], bucket_counts: [2, 8, 9, 10, 10] };
+  const p50 = hq(h1, 0.5); // rank 5 in [2, 8] -> frac 3/6 = 0.5 -> 0.1 + 0.4 * 0.5 = 0.3
+  assert.equal(p50.overflow, false);
+  assert.ok(Math.abs(p50.value - 0.3) < 1e-9, `expected p50=0.3, got ${p50.value}`);
+  const p95 = hq(h1, 0.95); // rank 9.5 in [9, 10] -> frac 0.5 -> 1.0 + 4.0 * 0.5 = 3.0
+  assert.equal(p95.overflow, false);
+  assert.ok(Math.abs(p95.value - 3.0) < 1e-9, `expected p95=3.0, got ${p95.value}`);
+
+  // First bucket interpolation (loBound = 0)
+  const hFirst = { count: 4, sum: 0.2, bounds: [0.1, 1.0], bucket_counts: [4, 4, 4] };
+  const p50First = hq(hFirst, 0.5);
+  assert.equal(p50First.overflow, false);
+  assert.ok(Math.abs(p50First.value - 0.05) < 1e-9, `expected 0.05, got ${p50First.value}`);
+
+  // q = 0 with empty first bucket must return 0 (not bounds[0])
+  const hEmptyFirst = { count: 10, sum: 5, bounds: [0.1, 1.0], bucket_counts: [0, 5, 10] };
+  assert.deepEqual({ ...hq(hEmptyFirst, 0) }, { value: 0, overflow: false });
+  assert.deepEqual({ ...hq(hEmptyFirst, -0.5) }, { value: 0, overflow: false });
+
+  // +Inf overflow bucket (partial and all-in-+Inf)
+  const hOver = { count: 10, sum: 500, bounds: [1, 10], bucket_counts: [1, 5, 10] };
+  const p95Over = hq(hOver, 0.95); // rank 9.5 > bucket_counts[1]=5 -> overflow >10
+  assert.equal(p95Over.overflow, true);
+  assert.equal(p95Over.value, 10);
+  const hAllInf = { count: 10, sum: 500, bounds: [0.1, 1.0], bucket_counts: [0, 0, 10] };
+  assert.deepEqual({ ...hq(hAllInf, 0.5) }, { value: 1.0, overflow: true });
+  assert.deepEqual({ ...hq(hAllInf, 0) }, { value: 0, overflow: false });
+
+  // q clamping
+  assert.equal(hq(h1, -0.2).value, 0);
+  assert.equal(hq(h1, 1.5).value, 5.0);
+}
+
+// 2. Verify 15 -> 10 MERGED migration logic via node:vm
+{
+  const migStart = dashSrc.indexOf('const CHART_DOMAINS =');
+  const migEnd = dashSrc.indexOf('const order = () =>', migStart);
+  assert.ok(migStart > 0 && migEnd > migStart, 'dashboard.js must define CHARTS/MERGED/migrateLayout');
+  const snippet = dashSrc.slice(migStart, migEnd)
+    .replace("const grid = $('charts'), cardOf = id => grid.querySelector(`[data-chart=\"${id}\"]`);", '')
+    .replace("try { const j = JSON.parse(store.get('charts', 'null')); if (Array.isArray(j?.order) && Array.isArray(j?.hidden)) layout = migrateLayout(j); } catch { /* a stale value */ }", '');
+  const saved = {};
+  const ctx = vm.createContext({
+    store: { set(k, v) { saved[k] = v; } },
+  });
+  vm.runInContext(snippet + '\nthis.ALL = ALL; this.MERGED = MERGED; this.COMPACT_SET = COMPACT_SET; this.ADVANCED_OFF = ADVANCED_OFF; this.migrateLayout = migrateLayout;', ctx);
+
+  assert.deepEqual([...ctx.ALL], ['prefill', 'decode', 'gpu', 'memory', 'requests', 'latency', 'cachereuse', 'length', 'specaccept', 'experts']);
+  assert.deepEqual([...ctx.COMPACT_SET], ['prefill', 'decode', 'gpu', 'memory']);
+  assert.deepEqual([...ctx.ADVANCED_OFF], []);
+
+  // All 5 newly merged IDs map to canonical members of ALL
+  for (const [oldId, target] of Object.entries({
+    cachetiers: 'cachereuse',
+    cachewrites: 'cachereuse',
+    outcomes: 'latency',
+    serial: 'latency',
+    specrows: 'specaccept',
+    memsplit: 'memory',
+    specmodes: 'specaccept',
+    cachetok: 'cachereuse',
+    ttft: 'latency',
+    e2e: 'latency',
+    ptok: 'length',
+    otok: 'length',
+  })) {
+    assert.equal(ctx.MERGED[oldId], target, `${oldId} -> ${target}`);
+    assert.ok(ctx.ALL.includes(target), `${target} is canonical`);
+  }
+
+  // Case A: Only some absorbed parts hidden -> merged card stays VISIBLE
+  const resA = ctx.migrateLayout({
+    order: ['cachewrites', 'prefill', 'outcomes', 'specrows', 'specaccept', 'cachetiers', 'serial', 'bogus'],
+    hidden: ['cachewrites', 'specrows', 'serial'],
+  });
+  assert.deepEqual([...resA.order], ['cachereuse', 'prefill', 'latency', 'specaccept'], 'first occurrence wins position');
+  assert.deepEqual([...resA.hidden], [], 'card stays visible if any absorbed part was visible');
+  assert.ok(saved.charts, 'migration persists rewritten layout');
+
+  // Case B: ALL absorbed parts hidden -> merged card is HIDDEN
+  const resB = ctx.migrateLayout({
+    order: ['prefill', 'cachetiers', 'cachewrites', 'outcomes', 'serial', 'latency', 'specrows'],
+    hidden: ['cachetiers', 'cachewrites', 'outcomes', 'serial', 'latency', 'specrows'],
+  });
+  assert.deepEqual([...resB.order], ['prefill', 'cachereuse', 'latency', 'specaccept']);
+  assert.deepEqual([...resB.hidden].sort(), ['cachereuse', 'latency', 'specaccept'], 'hidden only when every absorbed part was hidden');
+
+  // Case C: Already-canonical layout returns unchanged without rewriting store
+  delete saved.charts;
+  const resC = ctx.migrateLayout({ order: ['prefill', 'decode'], hidden: ['experts'] });
+  assert.deepEqual(JSON.parse(JSON.stringify(resC)), { order: ['prefill', 'decode'], hidden: ['experts'] });
+  assert.equal(saved.charts, undefined, 'canonical layout needs no rewrite');
+}
+
+// 3. Full headless Dashboard harness for Requests panel & all 5 consolidated lower-tier cards
+function bootDashboardHarness() {
+  const dashSectionMatch = html.match(/<section id="dashPanel"[\s\S]*?<\/section>\s*<section id="modelsPanel"/);
+  assert.ok(dashSectionMatch, 'assembled HTML must contain #dashPanel before #modelsPanel');
+  const dashHtml = dashSectionMatch[0].replace(/<section id="modelsPanel"$/, '');
+
+  const docHtml = `
+    <header id="appTopbar">
+      <nav id="viewNav">
+        <a id="navDashboard" href="/dashboard">Dashboard</a>
+        <a id="navChat" href="/chat">Chat</a>
+        <a id="navModels" href="/models">Models</a>
+        <a id="navSettings" href="/settings">Settings</a>
+        <a id="navBoard" href="/board">Board</a>
+      </nav>
+      <button id="serverDot"></button>
+      <a id="modelsTabInstalled"></a>
+      <a id="modelsTabAvailable"></a>
+    </header>
+    <main id="appMain">
+      <section id="chatPanel"></section>
+      ${dashHtml}
+    </main>
+  `;
+  const document = createMiniDocument(docHtml);
+  document.body.dataset.mode = 'advanced';
+
+  const origCreate = document.createElement.bind(document);
+  function patchEl(node) {
+    if (!node || node.__dashPatched) return node;
+    node.__dashPatched = true;
+    node.ownerDocument = document;
+    if (node.tagName === 'CANVAS') {
+      node.width = 400;
+      node.height = 200;
+      node.clientWidth = 400;
+      node.clientHeight = 200;
+      node.offsetWidth = 0; // skip 2D canvas draws in pure-Node harness
+      node.getContext = () => ({
+        save() {}, restore() {}, setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+        stroke() {}, fill() {}, arc() {}, rect() {}, clip() {}, closePath() {}, setLineDash() {}, fillText() {},
+      });
+    }
+    if (!('attributes' in node) && node._attrs) {
+      Object.defineProperty(node, 'attributes', {
+        get() { return [...node._attrs.entries()].map(([name, value]) => ({ name, value })); },
+        configurable: true,
+      });
+    }
+    if (!('nodeName' in node)) {
+      Object.defineProperty(node, 'nodeName', {
+        get() { return node.nodeType === 1 ? node.tagName : '#text'; },
+        configurable: true,
+      });
+    }
+    if (node.nodeType === 3 && !('nodeValue' in node)) {
+      Object.defineProperty(node, 'nodeValue', {
+        get() { return node.textContent; },
+        set(v) { node.textContent = String(v); },
+        configurable: true,
+      });
+    }
+    if (node.tagName === 'TEMPLATE') {
+      node.content = createMiniDocument('');
+      Object.defineProperty(node, 'innerHTML', {
+        set(val) {
+          const parsed = createMiniDocument(String(val));
+          patchTree(parsed.body);
+          node.content = parsed.body;
+        },
+        get() { return ''; },
+        configurable: true,
+      });
+    }
+    if (!node.insertAdjacentHTML) {
+      node.insertAdjacentHTML = (pos, markup) => {
+        const parsed = createMiniDocument(String(markup));
+        const kids = [...parsed.body.childNodes];
+        if (pos === 'afterbegin') {
+          const first = node.childNodes[0] || null;
+          for (const k of kids) { patchTree(k); node.insertBefore(k, first); }
+        } else {
+          for (const k of kids) { patchTree(k); node.appendChild(k); }
+        }
+      };
+    }
+    if (!node.getBoundingClientRect) {
+      node.getBoundingClientRect = () => ({ left: 0, top: 0, right: 200, bottom: 100, width: 200, height: 100 });
+    }
+    if (!node.scrollIntoView) node.scrollIntoView = () => {};
+    if (!node.focus) node.focus = () => {};
+    if (!node.toggleAttribute) {
+      node.toggleAttribute = (name, force) => {
+        const has = node.hasAttribute(name);
+        const want = force === undefined ? !has : Boolean(force);
+        if (want && !has) node.setAttribute(name, '');
+        else if (!want && has) node.removeAttribute(name);
+        return want;
+      };
+    }
+    if (!('onclick' in node)) {
+      let fn = null;
+      Object.defineProperty(node, 'onclick', {
+        get() { return fn; },
+        set(v) {
+          if (fn) node.removeEventListener('click', fn);
+          fn = typeof v === 'function' ? v : null;
+          if (fn) node.addEventListener('click', fn);
+        },
+        configurable: true,
+      });
+    }
+    return node;
+  }
+  function patchTree(root) {
+    patchEl(root);
+    if (root.childNodes) for (const ch of root.childNodes) patchTree(ch);
+  }
+  document.createElement = (tag) => patchEl(origCreate(tag));
+  document.elementFromPoint = () => null;
+  patchTree(document.body);
+
+  // Instrument dashboardScript to expose internal render/sessions/update functions for deterministic unit testing
+  const instrumentedDash = dashSrc.replace(
+    'if (!dashActive) tick();',
+    'window.__dash = { update, render, renderCards, sessions, cacheTiers, modelProps, syncModels, setServerInfo: (si) => { serverInfo = si; }, getLayout: () => layout };'
+  );
+
+  let currentMetrics = null;
+  const storeMap = new Map();
+  const win = {
+    document,
+    location: { pathname: '/dashboard' },
+    history: { pushState() {} },
+    navigator: { platform: 'MacIntel' },
+    devicePixelRatio: 1,
+    innerWidth: 1280,
+    innerHeight: 900,
+    CSS: { escape: (s) => String(s) },
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    localStorage: {
+      getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+      setItem: (k, v) => storeMap.set(k, String(v)),
+    },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    getComputedStyle: () => ({ color: 'rgb(100, 100, 100)' }),
+    requestAnimationFrame: () => 0,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    addEventListener: () => {},
+    performance: { now: () => 1000 },
+    MutationObserver: class { observe() {} disconnect() {} },
+    DOMPurify: { isSupported: true, sanitize: (s) => s },
+    // Pure helpers normally provided by core.js
+    historyRates: () => ({ gen: 0, pre: 0 }),
+    nextPrefillRun: (run) => ({ run, rate: 0 }),
+    reanchorRead: (_prev, rep, now) => ({ ...rep, at: now }),
+    carriedRead: (a) => a,
+    readMeterText: (rep) => {
+      const work = Math.max(0, rep.total - rep.cache);
+      const pct = work > 0 ? Math.floor(100 * Math.max(0, rep.processed - rep.cache) / work) : 100;
+      return pct >= 100 ? '100%' : `${pct}% (est. 5 s)`;
+    },
+    liveSessionPrefillRate: () => 0,
+    cacheVolumeText: (v) => v ? `${v.name} · 1.40 TiB free (70%)` : '',
+    modelStore: {
+      list: [{ id: 'org/DeepSeek-V4.1', state: 'ready' }],
+      online: true,
+      subscribe() {},
+      setView() {},
+    },
+    api: async (url) => ({
+      ok: true,
+      status: 200,
+      json: async () => (url.startsWith('/metrics.json') ? (currentMetrics || {}) : {}),
+    }),
+    chatAbort: null,
+    tipState: { anchor: null },
+    tipOpens: [],
+    tipOpen: (el) => { win.tipOpens.push(el); },
+  };
+  win.window = win;
+  win.globalThis = win;
+
+  const ctx = vm.createContext(win);
+  vm.runInContext(primSrc, ctx);
+  vm.runInContext(instrumentedDash, ctx);
+  return { document, win, dash: win.__dash, setMetrics: (m) => { currentMetrics = m; } };
+}
+
+function collectElements(root, pred, out = []) {
+  if (!root) return out;
+  if (root.nodeType === 1 && pred(root)) out.push(root);
+  if (root.childNodes) for (const c of root.childNodes) collectElements(c, pred, out);
+  return out;
+}
+
+// Run all DOM + rendering tests against the real Dashboard code
+{
+  const { document, win, dash } = bootDashboardHarness();
+  const GiB = 1024 ** 3;
+  const now = 1_700_000_000_000;
+
+  // Seed /props model cache info
+  dash.modelProps.set('org/DeepSeek-V4.1', {
+    memory: { available_bytes: 38 * GiB, total_bytes: 256 * GiB },
+    settings: {
+      prefix_cache: {
+        ram_enabled: true,
+        mem_bytes: 6 * GiB,
+        disk_bytes: 20 * GiB,
+        disk_used_bytes: 18 * GiB, // 90% -> warn tone
+        disk_entries: 41,
+        volume: { name: 'Macintosh HD', free_bytes: 1400 * GiB, total_bytes: 2000 * GiB },
+      },
+    },
+  });
+  dash.setServerInfo({ free: 38 * GiB, total: 256 * GiB, peak: 220 * GiB });
+
+  // --- Test 3A: Upgraded Requests panel with active rows (prefill + decode + waiting) + XSS payload ---
+  const xssModel = 'evil/<img src=x onerror=alert(1)>model';
+  const xssReqId = '42"><script>alert(1)</script>';
+  const activePayload = {
+    history: { started_ms: now - 3600_000, samples: [] },
+    gauges: {
+      requests_running: 2,
+      requests_waiting: 1,
+      requests_prefilling: 1,
+      batched_group_size: 2,
+      gpu_utilization_pct: 84,
+      gpu_clock_mhz: 1398,
+      gpu_clock_max_mhz: 1620,
+      memory_mb: 218 * 1024,
+      mlx_active_bytes: 180 * GiB,
+      mlx_cache_bytes: 20 * GiB,
+      generation_tokens_live: 1480000,
+    },
+    counters: {
+      prompt_tokens_total: 100000,
+      prefill_tokens_total: 10000,
+      prefix_cache_tokens_total: 90000,
+      prefix_cache_hits_total: 137,
+      prefix_cache_queries_total: 147,
+      generation_tokens_total: 1480000,
+      requests_success_total: 142,
+      requests_cancelled_total: 4,
+      requests_failed_total: 1,
+      requests_rejected_total: 0,
+    },
+    histograms: {
+      time_to_first_token_seconds: { count: 10, sum: 3.0, bounds: [0.1, 0.5, 1.0, 5.0], bucket_counts: [2, 8, 9, 10, 10] },
+      prefill_time_seconds: { count: 10, sum: 2.0, bounds: [0.1, 0.5, 1.0, 5.0], bucket_counts: [3, 9, 10, 10, 10] },
+      decode_time_seconds: { count: 10, sum: 20.0, bounds: [0.1, 0.5, 1.0, 5.0], bucket_counts: [0, 0, 2, 10, 10] },
+      e2e_request_latency_seconds: { count: 10, sum: 23.0, bounds: [0.1, 0.5, 1.0, 5.0], bucket_counts: [0, 0, 1, 9, 10] },
+      prompt_tokens: { count: 10, sum: 110000, bounds: [256, 2048, 8192, 32768], bucket_counts: [0, 2, 6, 9, 10] },
+      output_tokens: { count: 10, sum: 10000, bounds: [256, 2048, 8192, 32768], bucket_counts: [1, 8, 10, 10, 10] },
+    },
+    decode_serial: { spec_active: 120, pad_waste: 15 },
+    prefix_cache_tiers: {
+      hits: { hot: 79, held: 15, ssd: 43 },
+      evictions: { hot: 6, ssd: 2 },
+      evicted_bytes: { hot: 4 * GiB, ssd: 2 * GiB },
+      hot_bytes: 3.5 * GiB,
+    },
+    prefix_cache_writes: {
+      written_bytes: { kv: 10 * GiB, ssm: 2 * GiB, qsa: 0, spec: 0, ring: 0, meta: 1024 },
+      failed_bytes: 4 * 1048576,
+    },
+    speculative: {
+      mtp: { requests: 4, rounds: 40, drafted: 120, accepted: 84, plain_rounds: 3 },
+      dflash: { requests: 0, rounds: 0, drafted: 0, accepted: 0, plain_rounds: 0 },
+      dspark: { requests: 2, rounds: 20, drafted: 100, accepted: 60, plain_rounds: 5, rows: { 1: 5, 3: 10, 5: 5 } },
+    },
+    expert_stream: {
+      engines: 1,
+      cache_bytes: 24 * GiB,
+      forwards: 100,
+      forward_ns: 10e9,
+      routes: 10000,
+      hits: 9400,
+      fill_bytes: 2 * GiB,
+      fill_ns: 8e8, // 8% -> ok
+      ssd_read_bytes: 4 * GiB,
+    },
+    requests: [
+      { request_id: 1, model: 'org/DeepSeek-V4.1', t_ms: now - 2000, prompt_tokens: 1000, cached_tokens: 9000, prefill_seconds: 0.5, generated_tokens: 500, decode_seconds: 8, outcome: 'ok', spec: { mode: 'mtp', rounds: 10, drafted: 30, accepted: 21 } },
+    ],
+    sessions: [
+      {
+        request_id: xssReqId,
+        model: xssModel,
+        phase: 'prefill',
+        context_length: 32768,
+        context_tokens: 12000,
+        cached_tokens: 9000,
+        generated_tokens: 0,
+        max_tokens: 4096,
+        elapsed_seconds: 4.2,
+        state_bytes: 512 * 1048576,
+        prefill: { total: 12000, cache: 9000, processed: 10500, time_ms: 1500 },
+      },
+      {
+        request_id: 43,
+        model: 'org/DeepSeek-V4.1',
+        phase: 'decode',
+        context_length: 32768,
+        context_tokens: 8500,
+        cached_tokens: 6000,
+        generated_tokens: 500,
+        max_tokens: 4096,
+        elapsed_seconds: 12.5,
+        state_bytes: 768 * 1048576,
+      },
+      {
+        request_id: 101,
+        model: 'org/DeepSeek-V4.1',
+        phase: 'cached',
+        context_length: 32768,
+        context_tokens: 16000,
+        cached_tokens: 16000,
+        generated_tokens: 0,
+        elapsed_seconds: 0,
+        state_bytes: 1 * GiB,
+      },
+    ],
+  };
+
+  dash.update(activePayload, true);
+
+  // Verify Requests panel header pill, summary stat, and quick cached toggle
+  const reqPill = document.getElementById('dashReqStatusPill');
+  assert.equal(reqPill.textContent, '2 running · 1 queued');
+  assert.equal(reqPill.dataset.tone, 'info');
+  assert.equal(reqPill.dataset.dot, 'busy');
+  assert.equal(document.getElementById('dashReqMeta').textContent, '147 served · 1 cached');
+  const quickBtn = document.getElementById('dashReqCachedQuick');
+  assert.equal(quickBtn.hidden, false);
+  assert.equal(quickBtn.textContent, '1 cached ▾');
+
+  // Verify Requests chart card pill
+  assert.equal(document.getElementById('dashCardPillRequests').textContent, '2 active · 1 queued');
+  assert.equal(document.getElementById('dashCardPillRequests').dataset.tone, 'info');
+
+  // Verify active rows structure, semantic accent rail (data-row-phase, NOT data-phase), 3-segment micro-bar, reused% pill, and XSS safety
+  const sessTbody = document.getElementById('dashSessions');
+  const activeTrs = sessTbody.children;
+  assert.equal(activeTrs.length, 2, 'only active rows in #dashSessions');
+  assert.equal(activeTrs[0].dataset.rowPhase, 'prefill');
+  assert.equal(activeTrs[1].dataset.rowPhase, 'decode');
+  assert.equal(activeTrs[0].hasAttribute('data-phase'), false, '<tr> must not carry data-phase (reserved for phase chips)');
+  assert.equal(activeTrs[1].hasAttribute('data-phase'), false, '<tr> must not carry data-phase (reserved for phase chips)');
+  // XSS check: zero <script> or <img> nodes created from malicious model/request IDs!
+  assert.equal(collectElements(sessTbody, (n) => n.tagName === 'SCRIPT' || n.tagName === 'IMG').length, 0, 'XSS payloads must be escaped, never parsed as elements');
+  assert.ok(activeTrs[0].textContent.includes('<script>alert(1)</script>'), 'escaped ID text stays readable');
+  assert.ok(activeTrs[0].textContent.includes('<img src=x onerror=alert(1)>model'), 'escaped model name stays readable');
+  // Prefill progress bar & reused% badge; gen span always emitted (even at 0.0%) to keep DOM shape stable
+  assert.ok(collectElements(activeTrs[0], (n) => n.classList?.contains('pbar')).length === 1, 'prefill row has .pbar');
+  assert.ok(collectElements(activeTrs[0], (n) => n.classList?.contains('req-reuse-pct')).length === 1, 'prefill row has reused% badge');
+  assert.ok(collectElements(activeTrs[0], (n) => n.classList?.contains('gen')).length === 1, '0-token row still emits .gen span for sameShape() stability');
+  // Decode row has 3-segment micro-bar (.cached, .used, .gen)
+  assert.ok(collectElements(activeTrs[1], (n) => n.classList?.contains('gen')).length === 1, 'decode row micro-bar includes generated segment');
+
+  // Keyboard reachability: first legend item in #dashOutcomes and #dashReuseBars is a Tab stop (tabindex="0"), others "-1"
+  const outSpans = collectElements(document.getElementById('dashOutcomes'), (n) => n.tagName === 'SPAN' && n.hasAttribute('data-tip'));
+  assert.deepEqual(outSpans.map((s) => s.getAttribute('tabindex')), ['0', '-1', '-1', '-1'], 'outcomes legend has roving tabindex starting at 0');
+  const reuseSpans = collectElements(document.getElementById('dashReuseBars'), (n) => n.tagName === 'SPAN' && n.hasAttribute('data-tip'));
+  assert.deepEqual(reuseSpans.map((s) => s.getAttribute('tabindex')), ['0', '-1', '-1'], 'reuse-bars legend has roving tabindex starting at 0');
+  const tierBoxes = collectElements(document.getElementById('dashTiers'), (n) => n.classList?.contains('dash-tier-box'));
+  assert.deepEqual(tierBoxes.map((b) => b.getAttribute('tabindex')), ['0', '-1'], 'tiers boxes have roving tabindex');
+
+  // Focus & tooltip preservation across live polls in tiers(), outcomesSummary(), reuse(), and 0 -> 1 generated token row update
+  // First run a warm poll so decode row's rate cell is already populated, then verify 0 -> 1 token keeps the exact <tr> node
+  const warmPoll = structuredClone(activePayload);
+  warmPoll.sessions[1].generated_tokens = 501;
+  dash.update(warmPoll, true);
+  const tierBoxesNow = collectElements(document.getElementById('dashTiers'), (n) => n.classList?.contains('dash-tier-box'));
+  tierBoxesNow[1].focus();
+  win.tipState.anchor = tierBoxesNow[1];
+  win.tipOpens.length = 0;
+  const prefillTrBefore = document.getElementById('dashSessions').children[0];
+  const poll2 = structuredClone(warmPoll);
+  poll2.prefix_cache_tiers.hot_bytes = 4.2 * GiB;
+  poll2.counters.requests_success_total = 143;
+  poll2.prefix_cache_tiers.hits.hot = 80;
+  poll2.sessions[0].generated_tokens = 1; // 0 -> 1 transition should not rebuild tbody
+  dash.update(poll2, true);
+  assert.ok(document.activeElement === tierBoxesNow[1], 'tiers() live poll preserves focus on SSD cache box');
+  assert.ok(document.getElementById('dashTiers').children[1] === tierBoxesNow[1], 'tiers() updates in place via setHtml');
+  assert.ok(win.tipOpens.includes(tierBoxesNow[1]), 'tiers() refreshes active tooltip on live poll');
+  assert.ok(document.getElementById('dashSessions').children[0] === prefillTrBefore, '0 -> 1 generated_tokens transition keeps the same <tr> node');
+
+  // Edge cases: real Zig cached row with request_id: 0, waiting-only pill count, genToks >= ctx bar clamping, and hits > routes clamping
+  const edgePayload = structuredClone(activePayload);
+  edgePayload.gauges.requests_running = 0;
+  edgePayload.gauges.requests_waiting = 1;
+  edgePayload.expert_stream.hits = 10100; // monotonic atomic race > routes (10000)
+  edgePayload.sessions = [
+    {
+      request_id: 55,
+      model: 'org/DeepSeek-V4.1',
+      phase: 'waiting',
+      context_length: 1000,
+      context_tokens: 500,
+      cached_tokens: 500,
+      generated_tokens: 600, // >= ctx (promptToks === 0)
+      max_tokens: 1000,
+      elapsed_seconds: 1.0,
+      state_bytes: 128 * 1048576,
+    },
+    {
+      request_id: 0, // real Zig metrics.zig always emits request_id: 0 for cached rows
+      model: 'org/DeepSeek-V4.1',
+      phase: 'cached',
+      context_length: 32768,
+      context_tokens: 16000,
+      cached_tokens: 16000,
+      generated_tokens: 0,
+      elapsed_seconds: 0,
+      state_bytes: 1 * GiB,
+    },
+  ];
+  dash.update(edgePayload, true);
+  assert.equal(reqPill.textContent, '1 queued', 'single waiting session must not double-count as running');
+  const waitTr = document.getElementById('dashSessions').children[0];
+  assert.equal(waitTr.dataset.rowPhase, 'waiting');
+  const waitBar = collectElements(waitTr, (n) => n.classList?.contains('bar'))[0];
+  const barSpans = waitBar.children;
+  assert.equal(barSpans[0].getAttribute('style'), 'width:0.0%', 'genToks >= ctx yields 0.0% cached segment');
+  assert.equal(barSpans[1].getAttribute('style'), 'left:0.0%;width:0.0%', 'genToks >= ctx yields 0.0% fresh segment');
+  assert.equal(barSpans[2].getAttribute('style'), 'left:0.0%;width:50.0%', 'genToks clamped to ctx (500/1000 = 50.0%, no double-count)');
+  assert.equal(collectElements(waitTr, (n) => n.classList?.contains('req-reuse-pct')).length, 0, 'promptToks === 0 emits no bogus reuse% badge');
+  const cachedTrZero = document.getElementById('dashCachedSessions').children[0];
+  assert.equal(cachedTrZero.children[0].textContent, '', 'cached row with request_id: 0 renders empty ID cell');
+  assert.equal(cachedTrZero.children[0].hasAttribute('title'), false, 'cached row with request_id: 0 has no Request 0 title');
+  assert.equal(collectElements(cachedTrZero, (n) => n.classList?.contains('req-id-chip')).length, 0, 'cached row with request_id: 0 emits no ID chip');
+  assert.equal(document.getElementById('dashCardPillExperts').textContent, 'Streaming · 100% RAM hit', 'hitPct clamps to 100 when hits > routes');
+  const expMeterTrack = collectElements(document.getElementById('dashExpertsStats'), (n) => n.getAttribute?.('role') === 'meter')[0];
+  assert.equal(expMeterTrack.getAttribute('aria-valuenow'), '100', 'expert meter aria-valuenow clamps to 100');
+
+  // Restore activePayload before checking Test 3B assertions
+  dash.update(activePayload, true);
+
+  // Verify Cached Sessions disclosure toggle (CollapsiblePane state + tier badges)
+  const cachedWrap = document.getElementById('dashCachedWrap');
+  assert.equal(cachedWrap.dataset.ui, 'collapsible-pane');
+  assert.equal(cachedWrap.dataset.state, 'closed');
+  assert.equal(cachedWrap.hidden, true);
+  assert.match(document.getElementById('dashCachedSummary').textContent, /^1 cached conversation · 1\.00 GiB · 16\.0k tokens$/);
+  assert.ok(document.getElementById('dashCachedTiers').textContent.includes('RAM 1.00 GiB'), 'tier badge shows RAM footprint');
+  assert.ok(document.getElementById('dashCachedTiers').textContent.includes('SSD 18.00 GiB'), 'tier badge shows SSD footprint');
+  document.getElementById('dashReqCachedQuick').dispatchEvent({ type: 'click' });
+  assert.equal(cachedWrap.hidden, false, 'quick toggle opens cached disclosure');
+  assert.equal(cachedWrap.dataset.state, 'open');
+  assert.equal(document.getElementById('dashCachedToggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(quickBtn.textContent, '1 cached ▴');
+
+  // --- Test 3B: All 5 Consolidated Lower-Tier Cards (Active state) ---
+  // Card 6: latency
+  assert.equal(document.getElementById('dashCardPillLatency').textContent, '96.6% ok · 147 req');
+  assert.equal(document.getElementById('dashCardPillLatency').dataset.tone, 'warn'); // 96.6% in [90, 98)
+  assert.equal(document.getElementById('dashLatStats').hidden, false);
+  assert.ok(document.getElementById('dashLatStats').textContent.includes('300 ms'), 'p50 TTFT computed via histogramQuantile');
+  assert.ok(document.getElementById('dashOutcomes').textContent.includes('142 Succeeded'));
+  assert.equal(document.getElementById('dashSerialPill').dataset.tone, 'warn');
+  assert.ok(document.getElementById('dashSerialPill').textContent.includes('135 unbatched'));
+
+  // Card 7: cachereuse
+  assert.equal(document.getElementById('dashCardPillCache').textContent, '90% reused');
+  assert.equal(document.getElementById('dashCardPillCache').dataset.tone, 'ok');
+  assert.ok(document.getElementById('dashReuseBars').textContent.includes('RAM 58% (79)'));
+  assert.ok(document.getElementById('dashReuseBars').textContent.includes('Held 11% (15)'));
+  assert.ok(document.getElementById('dashReuseBars').textContent.includes('SSD 31% (43)'));
+  const tierMeters = collectElements(document.getElementById('dashTiers'), (n) => n.dataset?.ui === 'meter-bar');
+  assert.equal(tierMeters.length, 2, 'paired RAM & SSD MeterBars');
+  assert.equal(tierMeters[1].dataset.tone, 'warn', 'SSD at 90% escalates to warn');
+  assert.equal(document.getElementById('dashWritesPill').textContent, '4.0 MiB failed');
+  assert.equal(document.getElementById('dashWritesPill').dataset.tone, 'err');
+
+  // Card 8: length
+  assert.equal(document.getElementById('dashCardPillLength').textContent, '11:1 in/out');
+  assert.equal(document.getElementById('dashLenSummary').hidden, false);
+  assert.ok(document.getElementById('dashLenSummary').textContent.includes('11.0k avg'));
+  assert.ok(document.getElementById('dashLenSummary').textContent.includes('p50'));
+  assert.ok(document.getElementById('dashLenSummary').textContent.includes('p95'));
+
+  // Card 9: specaccept
+  const specCard = document.querySelector('[data-chart="specaccept"]');
+  assert.equal(specCard.dataset.inactive, 'false');
+  assert.equal(document.getElementById('dashCardPillSpec').dataset.tone, 'ok');
+  assert.ok(document.getElementById('dashCardPillSpec').textContent.includes('65% avg'));
+  assert.equal(document.getElementById('dashSpecRowsPill').dataset.tone, 'info');
+  assert.ok(document.getElementById('dashSpecRowsPill').textContent.includes('20 rounds'));
+
+  // Card 10: experts (streaming)
+  const expCard = document.querySelector('[data-chart="experts"]');
+  assert.equal(expCard.dataset.inactive, 'false');
+  assert.equal(document.getElementById('dashCardPillExperts').textContent, 'Streaming · 94% RAM hit');
+  assert.equal(document.getElementById('dashCardPillExperts').dataset.tone, 'ok');
+  assert.equal(document.getElementById('dashExpertsStats').hidden, false);
+  assert.ok(document.getElementById('dashExpertsStats').textContent.includes('8%'));
+  assert.ok(document.getElementById('dashExperts').textContent.includes('In memory'));
+
+  // --- Test 3C: Idle Requests empty state + Inactive Speculative + Resident Experts + Clean Batching ---
+  const zeroSpec = { requests: 0, rounds: 0, drafted: 0, accepted: 0, plain_rounds: 0 };
+  dash.update({
+    history: { started_ms: now - 3600_000, samples: [] },
+    gauges: { requests_running: 0, requests_waiting: 0, gpu_utilization_pct: 5, memory_mb: 16 * 1024 },
+    counters: { requests_success_total: 10, requests_cancelled_total: 0, requests_failed_total: 0, requests_rejected_total: 0 },
+    histograms: {},
+    decode_serial: {},
+    prefix_cache_tiers: {},
+    prefix_cache_writes: { written_bytes: { kv: 0, ssm: 0, qsa: 0, spec: 0, ring: 0, meta: 0 }, failed_bytes: 0 },
+    speculative: { mtp: zeroSpec, dflash: zeroSpec, dspark: zeroSpec },
+    expert_stream: { engines: 0, cache_bytes: 0, forwards: 0, forward_ns: 0, routes: 0, hits: 0, fill_bytes: 0, fill_ns: 0, ssd_read_bytes: 0 },
+    requests: [],
+    sessions: [],
+  }, true);
+
+  assert.equal(reqPill.textContent, 'Idle');
+  assert.equal(reqPill.dataset.tone, 'neutral');
+  assert.equal(document.getElementById('dashCardPillRequests').textContent, 'Idle');
+  assert.ok(document.getElementById('dashSessions').textContent.includes('Server ready — no active requests'), 'structured idle empty state');
+  assert.ok(document.getElementById('dashSessions').textContent.includes('10 served since start'));
+  assert.equal(cachedWrap.hidden, true, 'cached disclosure auto-closes when cached drops to 0');
+  assert.equal(cachedWrap.dataset.state, 'closed');
+  assert.equal(quickBtn.hidden, true, 'quick cached toggle hides when 0 cached');
+
+  assert.equal(document.getElementById('dashCardPillLatency').textContent, '100.0% ok · 10 req');
+  assert.equal(document.getElementById('dashCardPillLatency').dataset.tone, 'ok');
+  assert.equal(document.getElementById('dashSerialPill').textContent, 'All batched cleanly');
+  assert.equal(document.getElementById('dashSerialPill').dataset.tone, 'ok');
+  assert.equal(document.getElementById('dashWritesPill').textContent, '0 errors');
+  assert.equal(document.getElementById('dashWritesPill').dataset.tone, 'ok');
+  assert.equal(specCard.dataset.inactive, 'true');
+  assert.equal(document.getElementById('dashCardPillSpec').textContent, 'Inactive');
+  assert.equal(expCard.dataset.inactive, 'true');
+  assert.equal(document.getElementById('dashCardPillExperts').textContent, 'Resident (100% RAM)');
+  assert.equal(document.getElementById('dashExpertsStats').hidden, true);
+  assert.match(document.getElementById('dashExperts').textContent, /streams its experts/);
+
+  // Zero visible "decode" word anywhere in #dashPanel text
+  assert.equal(/\bdecode\b/i.test(document.getElementById('dashPanel').textContent), false, 'no visible "decode" word in Dashboard text');
+}
+
+console.log('Web UI dashboard cards: passed');

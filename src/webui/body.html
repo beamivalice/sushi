@@ -254,7 +254,7 @@
 <section id="dashPanel" class="panel page" aria-label="Dashboard" hidden>
   <div class="page-head"><div class="in">
     <h1>Dashboard</h1>
-    <span class="controls"><span class="dot off" id="dashDot"></span><span id="dashStatus" role="status">Connecting...</span></span>
+    <span class="ui-pill dash-status-pill" id="dashStatusPill" data-ui="status-pill" data-tone="neutral"><span class="dot off" id="dashDot"></span><span id="dashStatus" role="status">Connecting...</span></span>
     <span class="spacer"></span>
     <div class="controls">
       <label class="adv" data-term="poll interval" data-tip="How often the page asks the server for new numbers.">Every <select id="dashInterval" aria-label="Poll interval">
@@ -264,85 +264,199 @@
         <option value="60">1 min</option><option value="300" selected>5 min</option>
         <option value="900">15 min</option><option value="3600">1 h</option></select></label>
       <button id="dashPause" class="btn sm" type="button">Pause</button>
-      <button id="dashChartsBtn" class="btn sm" type="button" aria-expanded="false" aria-controls="dashPicker"><svg width="14" height="14" aria-hidden="true"><use href="#i-sliders"/></svg>Charts</button>
+      <button id="dashChartsBtn" class="btn sm ui-pane-trigger" type="button" aria-expanded="false" aria-controls="dashPicker" data-state="closed"><svg width="14" height="14" aria-hidden="true"><use href="#i-sliders"/></svg>Charts</button>
     </div>
   </div></div>
   <div class="page-body d-main">
-  <section class="card" id="dashPicker" aria-label="Choose the charts" hidden>
-    <div class="pk-h">Charts<span>Tick the ones to show. Drag a chart by its strip, or use its arrows, to reorder.</span></div>
-    <div class="pk-list" id="dashPickList"></div>
-    <div class="pk-f"><button id="dashPickReset" class="btn sm" type="button">Reset</button><button id="dashPickDone" class="btn sm primary" type="button">Done</button></div>
+  <section class="card ui-pane" id="dashPicker" data-ui="collapsible-pane" data-pane-id="dashPicker" data-state="closed" role="region" aria-label="Choose the charts" hidden>
+    <div class="ui-pane-head pk-head">
+      <div class="pk-h-left">
+        <strong class="pk-title">Charts</strong>
+        <span class="ui-pill" id="dashPickCount" data-ui="status-pill" data-tone="ok">10 / 10 shown</span>
+        <span class="pk-sub">Tick reporting cards to show. Drag a card by its strip, or use its arrows, to reorder.</span>
+      </div>
+      <div class="pk-f">
+        <button id="dashPickEssentials" class="btn sm ghost" type="button">Essentials (4)</button>
+        <button id="dashPickAll" class="btn sm ghost" type="button">All 10</button>
+        <button id="dashPickReset" class="btn sm" type="button">Reset</button>
+        <button id="dashPickDone" class="btn sm primary" type="button">Done</button>
+      </div>
+    </div>
+    <div class="ui-pane-body pk-list" id="dashPickList"></div>
   </section>
-  <section class="cmp cm-strip">
-    <span class="badge" id="dashCmState">Not loaded</span>
+  <section class="cm-strip" data-ui="runtime-strip" aria-label="Active runtime">
+    <span class="badge ui-pill" id="dashCmState" data-ui="status-pill" data-tone="neutral">Not loaded</span>
     <h2 class="cm-name" id="dashCmModel">-</h2>
-    <span class="cm-up" id="dashCmUp"></span>
+    <span class="cm-up num" id="dashCmUp"></span>
   </section>
-  <section class="card" id="dashOff" hidden>
-    <h2>Live statistics are off</h2>
-    <div class="muted">This server is not collecting live statistics, so the speed tiles and charts have nothing to show. Turn them on to start.</div>
-    <div class="alert err" id="dashOffError" role="alert" hidden></div>
+  <section class="card dash-off-card" id="dashOff" hidden>
+    <div class="dash-off-head">
+      <span class="dash-off-icon" aria-hidden="true"><svg width="18" height="18"><use href="#i-pulse"/></svg></span>
+      <div>
+        <h2>Live statistics are off</h2>
+        <div class="muted dash-off-sub">This server is not collecting live statistics, so the speed tiles and charts have nothing to show. Turn them on to start.</div>
+      </div>
+    </div>
+    <div class="alert err ui-banner" id="dashOffError" data-ui="banner" data-tone="err" data-visible="false" role="alert" hidden></div>
     <button class="btn primary" id="dashEnableMetrics" type="button">Turn on live statistics</button>
   </section>
-  <section class="cmp tiles tiles-cmp feed">
-    <div class="tile" tabindex="0" data-term="decode (tok/s)" data-tip="How fast the model generates tokens, thinking and answer alike, in tokens per second (a token is about three quarters of a word). Live while generating, otherwise the last request's speed."><div class="k">Generation speed</div><div class="v" id="dashCmDec">-</div><div class="s" id="dashCmDecS">&nbsp;</div></div>
-    <div class="tile" tabindex="0" data-term="prefill (tok/s)" data-tip="How fast the model reads the prompt before it starts answering, in tokens per second. Text reused from the prompt cache is skipped and not counted."><div class="k">Prompt speed</div><div class="v" id="dashCmPre">-</div><div class="s" id="dashCmPreS">&nbsp;</div></div>
-    <div class="tile" tabindex="0" data-term="process footprint (MLX active + MLX cache)" data-tip="Memory sushi uses now (the model, its working memory and GPU buffers), in GiB, out of what it may use. If little is left, long requests may be refused."><div class="k">Memory</div><div class="v" id="dashCmMem">-</div><div class="meterbar"><span id="dashCmMemBar" style="width:0"></span></div><div class="s" id="dashCmMemS">&nbsp;</div></div>
-    <div class="tile" tabindex="0" data-term="SSD prefix cache" data-tip="Saved conversations on the SSD: space used of what is assigned, and how many are saved. A follow-up reuses its saved start instead of reading it again. Size it in Settings."><div class="k">Prompt cache</div><div class="v" id="dashCmSsd">-</div><div class="meterbar"><span id="dashCmSsdBar" style="width:0"></span></div><div class="s" id="dashCmSsdS">&nbsp;</div><div class="s" id="dashCmSsdVolume">&nbsp;</div></div>
-    <div class="tile" tabindex="0" data-term="running / waiting (queued) requests" data-tip="Requests being answered now, and requests waiting their turn. Waiting that does not clear means more requests arrive than the server can answer at once."><div class="k">Requests</div><div class="v" id="dashCmReq">-</div><div class="s" id="dashCmReqS">&nbsp;</div></div>
+  <section class="cmp tiles tiles-cmp feed" aria-label="Compact metrics">
+    <div class="tile" data-domain="throughput" tabindex="0" data-term="decode (tok/s)" data-tip="How fast the model generates tokens, thinking and answer alike, in tokens per second (a token is about three quarters of a word). Live while generating, otherwise the last request's speed."><div class="k">Generation speed</div><div class="v num" id="dashCmDec">-</div><div class="s" id="dashCmDecS">&nbsp;</div></div>
+    <div class="tile" data-domain="throughput" tabindex="0" data-term="prefill (tok/s)" data-tip="How fast the model reads the prompt before it starts answering, in tokens per second. Text reused from the prompt cache is skipped and not counted."><div class="k">Prompt speed</div><div class="v num" id="dashCmPre">-</div><div class="s" id="dashCmPreS">&nbsp;</div></div>
+    <div class="tile" data-domain="hardware" tabindex="0" data-term="process footprint (MLX active + MLX cache)" data-tip="Memory sushi uses now (the model, its working memory and GPU buffers), in GiB, out of what it may use. If little is left, long requests may be refused."><div class="k">Memory</div><div class="v num" id="dashCmMem">-</div><div class="meterbar" id="dashCmMemMeter" data-ui="meter-bar" data-pct="0" data-tone="info" role="meter" aria-label="Memory used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="dashCmMemBar" style="width:0%"></span></div><div class="s" id="dashCmMemS">&nbsp;</div></div>
+    <div class="tile" data-domain="cache" tabindex="0" data-term="SSD prefix cache" data-tip="Saved conversations on the SSD: space used of what is assigned, and how many are saved. A follow-up reuses its saved start instead of reading it again. Size it in Settings."><div class="k">Prompt cache</div><div class="v num" id="dashCmSsd">-</div><div class="meterbar" id="dashCmSsdMeter" data-ui="meter-bar" data-pct="0" data-tone="info" role="meter" aria-label="Prompt cache used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="dashCmSsdBar" style="width:0%"></span></div><div class="s" id="dashCmSsdS">&nbsp;</div><div class="s dash-tile-vol" id="dashCmSsdVolume">&nbsp;</div></div>
+    <div class="tile" data-domain="throughput" tabindex="0" data-term="running / waiting (queued) requests" data-tip="Requests being answered now, and requests waiting their turn. Waiting that does not clear means more requests arrive than the server can answer at once."><div class="k">Requests</div><div class="v num" id="dashCmReq">-</div><div class="s" id="dashCmReqS">&nbsp;</div></div>
   </section>
 
-  <section class="adv tiles feed">
-    <div class="tile" tabindex="0" data-term="decode (tok/s)" data-tip="Generation speed: how fast the model generates tokens, thinking and answer alike, in tokens per second (a token is about three quarters of a word). Live while generating, otherwise the last request's speed."><div class="k">Gen speed</div><div class="v" id="dashTGen">-</div><div class="s" id="dashTGenS">&nbsp;</div></div>
-    <div class="tile" tabindex="0" data-term="prefill (tok/s)" data-tip="How fast the model reads the prompt before it starts answering, in tokens per second. Text reused from the prompt cache is skipped and not counted."><div class="k">Prompt speed</div><div class="v" id="dashTPre">-</div><div class="s" id="dashTPreS">&nbsp;</div></div>
-    <div class="tile" tabindex="0" data-term="running / waiting (queued) requests" data-tip="Running / waiting: requests being answered now, and requests waiting their turn."><div class="k">Requests</div><div class="v" id="dashTReq">-</div><div class="s" id="dashTReqS">running / waiting</div></div>
-    <div class="tile" tabindex="0" data-term="GPU utilization and clock" data-tip="How busy the whole Mac GPU is (not only sushi), and its clock speed when the Mac reports it."><div class="k">GPU</div><div class="v" id="dashTGpu">-</div><div class="s" id="dashTGpuS">busy</div></div>
-    <div class="tile" data-tile="mem" tabindex="0"><div class="k">Memory</div><div class="v" id="dashTMem">-</div><div class="s" id="dashTMemS">used by sushi</div></div>
-    <div class="tile" tabindex="0" data-term="Avg TTFT (time to first token)" data-tip="How long requests waited, on average, from arriving to the first generated token, since the server started."><div class="k">First token</div><div class="v" id="dashTTtft">-</div><div class="s" id="dashTTtftS">average wait</div></div>
-    <div class="tile" data-tile="cache" tabindex="0"><div class="k">Cache reuse</div><div class="v" id="dashTCache">-</div><div class="s" id="dashTCacheS">of prompt tokens</div></div>
-    <div class="tile" tabindex="0" data-term="generation_tokens_total, prefill_tokens_total" data-tip="Tokens generated since the server started, and the prompt tokens it read."><div class="k">Served</div><div class="v" id="dashTServed">-</div><div class="s" id="dashTServedS">output tokens</div></div>
+  <section class="adv tiles kpi-domains feed" aria-label="Key metrics">
+    <div class="kpi-group" data-domain="throughput">
+      <div class="kpi-group-h">
+        <span class="kpi-group-title"><span class="kpi-pip"></span>Throughput &amp; Latency</span>
+        <span class="ui-pill" id="dashKpiThroughputPill" data-ui="status-pill" data-tone="neutral">Idle</span>
+      </div>
+      <div class="kpi-group-tiles">
+        <div class="tile" tabindex="0" data-term="decode (tok/s)" data-tip="Generation speed: how fast the model generates tokens, thinking and answer alike, in tokens per second (a token is about three quarters of a word). Live while generating, otherwise the last request's speed."><div class="k">Gen speed</div><div class="v num" id="dashTGen">-</div><div class="s" id="dashTGenS">&nbsp;</div></div>
+        <div class="tile" tabindex="0" data-term="prefill (tok/s)" data-tip="How fast the model reads the prompt before it starts answering, in tokens per second. Text reused from the prompt cache is skipped and not counted."><div class="k">Prompt speed</div><div class="v num" id="dashTPre">-</div><div class="s" id="dashTPreS">&nbsp;</div></div>
+        <div class="tile" tabindex="0" data-term="Avg TTFT (time to first token)" data-tip="How long requests waited, on average, from arriving to the first generated token, since the server started."><div class="k">First token</div><div class="v num" id="dashTTtft">-</div><div class="s" id="dashTTtftS">average wait</div></div>
+        <div class="tile" tabindex="0" data-term="running / waiting (queued) requests" data-tip="Running / waiting: requests being answered now, and requests waiting their turn."><div class="k">Requests</div><div class="v num" id="dashTReq">-</div><div class="s" id="dashTReqS">running / waiting</div></div>
+      </div>
+    </div>
+    <div class="kpi-group" data-domain="hardware">
+      <div class="kpi-group-h">
+        <span class="kpi-group-title"><span class="kpi-pip"></span>Hardware &amp; Memory</span>
+        <span class="kpi-group-meta num" id="dashKpiHwMeta"></span>
+      </div>
+      <div class="kpi-group-tiles">
+        <div class="tile" tabindex="0" data-term="GPU utilization and clock" data-tip="How busy the whole Mac GPU is (not only sushi), and its clock speed when the Mac reports it."><div class="k">GPU</div><div class="v num" id="dashTGpu">-</div><div class="ui-meter" id="dashTGpuMeter" data-ui="meter-bar" data-pct="0" data-tone="ok"><div class="ui-meter-track" role="meter" aria-label="GPU utilization" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="ui-meter-fill" id="dashTGpuBar" style="width:0%"></span></div></div><div class="s" id="dashTGpuS">busy</div></div>
+        <div class="tile" data-tile="mem" tabindex="0"><div class="k">Memory</div><div class="v num" id="dashTMem">-</div><div class="ui-meter" id="dashTMemMeter" data-ui="meter-bar" data-pct="0" data-tone="ok"><div class="ui-meter-track" role="meter" aria-label="Memory used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="ui-meter-fill" id="dashTMemBar" style="width:0%"></span></div></div><div class="s" id="dashTMemS">used by sushi</div></div>
+      </div>
+    </div>
+    <div class="kpi-group" data-domain="cache">
+      <div class="kpi-group-h">
+        <span class="kpi-group-title"><span class="kpi-pip"></span>Cache &amp; Volume</span>
+        <span class="kpi-group-meta num" id="dashKpiCacheMeta"></span>
+      </div>
+      <div class="kpi-group-tiles">
+        <div class="tile" data-tile="cache" tabindex="0"><div class="k">Cache reuse</div><div class="v num" id="dashTCache">-</div><div class="ui-meter" id="dashTCacheMeter" data-ui="meter-bar" data-pct="0" data-tone="info"><div class="ui-meter-track" role="meter" aria-label="Prompt cache reuse" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="ui-meter-fill" id="dashTCacheBar" style="width:0%"></span></div></div><div class="s" id="dashTCacheS">of prompt tokens</div></div>
+        <div class="tile" tabindex="0" data-term="generation_tokens_total, prefill_tokens_total" data-tip="Tokens generated since the server started, and the prompt tokens it read."><div class="k">Served</div><div class="v num" id="dashTServed">-</div><div class="s" id="dashTServedS">output tokens</div></div>
+      </div>
+    </div>
   </section>
 
-  <section class="card adv feed">
-    <h2><span class="tip-u" tabindex="0" data-term="sessions (active requests and cached conversations)" data-tip="Requests the server is working on now, and finished conversations it keeps in memory for a quick follow-up.">Sessions</span><span class="legend"><span><i style="background:var(--c2)"></i>reused from cache</span><span><i style="background:var(--c1)"></i>new this request</span></span></h2>
-    <div class="tablewrap"><table class="tbl sessions">
-      <colgroup><col style="width:84px"><col><col style="width:130px"><col style="width:120px"><col style="width:130px"><col style="width:90px"><col style="width:120px"><col style="width:90px"><col style="width:96px"><col style="width:96px"><col style="width:100px"></colgroup>
-      <thead><tr><th><span class="tip-u" tabindex="0" data-tip="The request's number, as the server log names it.">ID</span></th><th><span class="tip-u" tabindex="0" data-tip="The model answering this request.">Model</span></th><th><span class="tip-u" tabindex="0" data-term="phase (prefill / decode / cached)" data-tip="What it is doing: reading the prompt, generating, or saved (a finished conversation kept for a quick follow-up).">Step</span></th><th><span class="tip-u" tabindex="0" data-term="context (tokens, of context_length)" data-tip="Tokens in this conversation so far, of the most the model can hold. The bar splits them into reused and new.">Context</span></th><th></th><th><span class="tip-u" tabindex="0" data-term="cached tokens (restored from the prefix cache)" data-tip="Tokens taken from the prompt cache instead of being read again.">Reused</span></th><th><span class="tip-u" tabindex="0" data-term="generated_tokens" data-tip="Tokens generated so far, thinking included, of the request's limit.">Generated</span></th><th><span class="tip-u" tabindex="0" data-tip="How long the request has been running.">Elapsed</span></th><th><span class="tip-u" tabindex="0" data-term="rate (tok/s)" data-tip="How fast it is generating now, in tokens per second.">Speed</span></th><th><span class="tip-u" tabindex="0" data-term="state_bytes (cached KV / recurrent state)" data-tip="Memory this conversation's saved state takes.">Memory</span></th><th></th></tr></thead>
+  <section class="card adv feed dash-requests-card" id="dashRequestsCard" aria-label="Active requests">
+    <div class="req-panel-head">
+      <div class="req-panel-head-l">
+        <h2><span class="tip-u" tabindex="0" data-term="sessions (active requests and cached conversations)" data-tip="Requests the server is working on now, and finished conversations it keeps in memory for a quick follow-up.">Active requests</span></h2>
+        <span class="ui-pill" id="dashReqStatusPill" data-ui="status-pill" data-tone="neutral" data-dot="off"><span class="dot off" aria-hidden="true"></span><span class="ui-pill-label">Idle</span></span>
+        <span class="req-panel-meta num" id="dashReqMeta"></span>
+      </div>
+      <div class="req-panel-head-r">
+        <button class="ui-pill req-cached-quick" id="dashReqCachedQuick" type="button" data-ui="status-pill" data-tone="neutral" aria-expanded="false" aria-controls="dashCachedWrap" hidden><span class="ui-pill-label" id="dashReqCachedQuickLabel"></span></button>
+        <span class="legend"><span><i style="background:var(--c2)"></i>reused</span><span><i style="background:var(--c1)"></i>new</span><span><i style="background:var(--c4)"></i>generated</span></span>
+      </div>
+    </div>
+    <div class="tablewrap ui-table-wrap"><table id="dashReqTable" class="tbl sessions ui-table">
+      <colgroup><col style="width:84px"><col><col style="width:158px"><col style="width:124px"><col style="width:126px"><col style="width:108px"><col style="width:118px"><col style="width:86px"><col style="width:94px"><col style="width:92px"><col style="width:88px"></colgroup>
+      <thead><tr><th><span class="tip-u" tabindex="0" data-tip="The request's number, as the server log names it.">ID</span></th><th><span class="tip-u" tabindex="0" data-tip="The model answering this request.">Model</span></th><th><span class="tip-u" tabindex="0" data-term="phase (prefill / decode / cached)" data-tip="What it is doing: reading the prompt, generating, or saved (a finished conversation kept for a quick follow-up).">Step</span></th><th><span class="tip-u" tabindex="0" data-term="context (tokens, of context_length)" data-tip="Tokens in this conversation so far, of the most the model can hold. The bar splits them into reused, new and generated.">Context</span></th><th></th><th><span class="tip-u" tabindex="0" data-term="cached tokens (restored from the prefix cache)" data-tip="Tokens taken from the prompt cache instead of being read again, with share of prompt reused.">Reused</span></th><th><span class="tip-u" tabindex="0" data-term="generated_tokens" data-tip="Tokens generated so far, thinking included, of the request's limit.">Generated</span></th><th><span class="tip-u" tabindex="0" data-tip="How long the request has been running.">Elapsed</span></th><th><span class="tip-u" tabindex="0" data-term="rate (tok/s)" data-tip="How fast it is generating now, in tokens per second.">Speed</span></th><th><span class="tip-u" tabindex="0" data-term="state_bytes (cached KV / recurrent state)" data-tip="Memory this conversation's saved state takes.">Memory</span></th><th></th></tr></thead>
       <tbody id="dashSessions"></tbody>
     </table></div>
     <div class="cached-bar" id="dashCachedBar" hidden>
       <button class="cached-toggle" id="dashCachedToggle" type="button" aria-expanded="false" aria-controls="dashCachedWrap">
         <svg class="chev" width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="m8 5 7 7-7 7"/></svg>
-        <span class="phase cached" data-phase="cached" aria-hidden="true">Cached</span>
-        <span class="cached-sum" id="dashCachedSummary">Cached conversations</span>
+        <span class="phase cached ui-pill" data-ui="status-pill" data-tone="neutral" data-phase="cached" aria-hidden="true">Cached</span>
+        <span class="cached-sum num" id="dashCachedSummary">Cached conversations</span>
+        <span class="cached-tiers-badges" id="dashCachedTiers"></span>
       </button>
     </div>
-    <div class="cached-wrap" id="dashCachedWrap" hidden>
-      <table class="tbl sessions cached-sessions">
-        <colgroup><col style="width:84px"><col><col style="width:130px"><col style="width:120px"><col style="width:130px"><col style="width:90px"><col style="width:120px"><col style="width:90px"><col style="width:96px"><col style="width:96px"><col style="width:100px"></colgroup>
-        <thead><tr><th><span class="tip-u" tabindex="0" data-tip="The request's number, as the server log names it.">ID</span></th><th><span class="tip-u" tabindex="0" data-tip="The model answering this request.">Model</span></th><th><span class="tip-u" tabindex="0" data-term="phase (prefill / decode / cached)" data-tip="What it is doing: reading the prompt, generating, or saved (a finished conversation kept for a quick follow-up).">Step</span></th><th><span class="tip-u" tabindex="0" data-term="context (tokens, of context_length)" data-tip="Tokens in this conversation so far, of the most the model can hold. The bar splits them into reused and new.">Context</span></th><th></th><th><span class="tip-u" tabindex="0" data-term="cached tokens (restored from the prefix cache)" data-tip="Tokens taken from the prompt cache instead of being read again.">Reused</span></th><th><span class="tip-u" tabindex="0" data-term="generated_tokens" data-tip="Tokens generated so far, thinking included, of the request's limit.">Generated</span></th><th><span class="tip-u" tabindex="0" data-tip="How long the request has been running.">Elapsed</span></th><th><span class="tip-u" tabindex="0" data-term="rate (tok/s)" data-tip="How fast it is generating now, in tokens per second.">Speed</span></th><th><span class="tip-u" tabindex="0" data-term="state_bytes (cached KV / recurrent state)" data-tip="Memory this conversation's saved state takes.">Memory</span></th><th></th></tr></thead>
+    <div class="cached-wrap" id="dashCachedWrap" data-ui="collapsible-pane" data-pane-id="dashCachedWrap" data-state="closed" role="region" aria-label="Cached conversations" hidden>
+      <table class="tbl sessions cached-sessions ui-table">
+        <colgroup><col style="width:84px"><col><col style="width:158px"><col style="width:124px"><col style="width:126px"><col style="width:108px"><col style="width:118px"><col style="width:86px"><col style="width:94px"><col style="width:92px"><col style="width:88px"></colgroup>
+        <thead><tr><th><span class="tip-u" tabindex="0" data-tip="The request's number, as the server log names it.">ID</span></th><th><span class="tip-u" tabindex="0" data-tip="The model answering this request.">Model</span></th><th><span class="tip-u" tabindex="0" data-term="phase (prefill / decode / cached)" data-tip="What it is doing: reading the prompt, generating, or saved (a finished conversation kept for a quick follow-up).">Step</span></th><th><span class="tip-u" tabindex="0" data-term="context (tokens, of context_length)" data-tip="Tokens in this conversation so far, of the most the model can hold. The bar splits them into reused, new and generated.">Context</span></th><th></th><th><span class="tip-u" tabindex="0" data-term="cached tokens (restored from the prefix cache)" data-tip="Tokens taken from the prompt cache instead of being read again.">Reused</span></th><th><span class="tip-u" tabindex="0" data-term="generated_tokens" data-tip="Tokens generated so far, thinking included, of the request's limit.">Generated</span></th><th><span class="tip-u" tabindex="0" data-tip="How long the request has been running.">Elapsed</span></th><th><span class="tip-u" tabindex="0" data-term="rate (tok/s)" data-tip="How fast it is generating now, in tokens per second.">Speed</span></th><th><span class="tip-u" tabindex="0" data-term="state_bytes (cached KV / recurrent state)" data-tip="Memory this conversation's saved state takes.">Memory</span></th><th></th></tr></thead>
         <tbody id="dashCachedSessions"></tbody>
       </table>
     </div>
   </section>
 
-
   <section class="dash-charts feed" id="dashCharts" aria-label="Charts">
-    <div class="card chart" data-chart="prefill"><h2><span class="tip-u" tabindex="0" data-term="prefill speed (tok/s)" data-tip="How fast the model read each prompt before answering, in tokens per second. Each dot is one finished request; a hollow dot was mostly reused from the prompt cache.">Prompt speed (tokens/s)</span><span class="sub">one point per finished request</span></h2><canvas id="dashCCpre" role="img" aria-label="Prompt speed of each finished request"></canvas></div>
-    <div class="card chart" data-chart="decode"><h2><span class="tip-u" tabindex="0" data-term="decode speed (tok/s)" data-tip="How fast tokens were generated, thinking and answer alike, in tokens per second, across all requests. Gaps are idle time.">Generation speed (tokens/s)</span><span class="sub" id="dashCmDecSub">while generating</span></h2><canvas id="dashCCdec" role="img" aria-label="Generation speed while generating"></canvas></div>
-    <div class="card chart" data-chart="requests"><h2><span class="tip-u" tabindex="0" data-term="running (decoding + prefilling) / waiting / batched requests" data-tip="Requests the server held, stacked: generating, reading their prompt, and waiting their turn on top, so the top edge is all of them. The line is how many were answered together in one shared pass.">Requests</span><span class="legend"><span><i style="background:var(--c1)"></i>generating</span><span><i style="background:var(--c2)"></i>reading prompt</span><span><i style="background:var(--text-3)"></i>waiting</span><span><i style="background:var(--c4)"></i>answered together</span></span></h2><canvas id="dashCReq" role="img" aria-label="Requests generating, reading their prompt and waiting, stacked, and answered together"></canvas></div>
-    <div class="card chart" data-chart="latency"><h2><span class="tip-u" tabindex="0" data-term="latency: TTFT, prefill and decode phases, e2e (time_to_first_token_seconds, e2e_request_latency_seconds)" data-tip="How long requests took since the server started. The bar is the average request: waiting, reading the prompt, then generating. The columns count the requests whose first token, and whose last token, came within each time. Lower is better.">Response time</span><span class="legend"><span><i style="background:var(--c4)"></i>first token</span><span><i style="background:var(--c3)"></i>last token</span></span></h2><div class="vis"><div class="avg" id="dashLat"></div><div class="hist" id="dashHLat" tabindex="0" role="img" aria-label="Requests per time bucket, to the first token and to the last token. The arrow keys step through the buckets."></div><div class="histlabels" id="dashHlLat"></div></div><div class="foot" id="dashLatFoot">&nbsp;</div></div>
-    <div class="card chart" data-chart="gpu"><h2><span class="tip-u" tabindex="0" data-term="GPU utilization and clock (share of gpu_clock_max_mhz)" data-tip="How busy the Mac GPU was, and its clock speed as a share of its top speed, on one 0 to 100% scale. The whole GPU counts, not only sushi.">GPU speed and load</span><span class="legend"><span><i style="background:var(--c3)"></i>busy</span><span id="dashCGpucK"><i style="background:var(--c1)"></i>clock speed</span><span id="dashCGpucL" style="color:var(--text-2)"></span></span></h2><canvas id="dashCGpuc" role="img" aria-label="GPU utilization and clock"></canvas></div>
-    <div class="card chart" data-chart="memory"><h2><span class="tip-u" tabindex="0" data-term="process footprint: MLX active, MLX cache, other" data-tip="Memory sushi held over time, split into what is in use (the model and its working memory), freed memory kept as a reusable cache, and the rest. The top edge is all of it; the dashed line is the machine's memory. Close to the line, long requests may be refused.">Memory (GiB)</span><span class="legend"><span><i style="background:var(--c2)"></i>in use</span><span><i style="background:var(--c4)"></i>reusable cache</span><span><i style="background:var(--c1)"></i>other</span><span style="color:var(--text-2)"><i class="dash"></i><span id="dashCmCeilL">machine memory</span></span></span></h2><canvas id="dashCMem" role="img" aria-label="Memory split into in use, reusable cache and other"></canvas></div>
-    <div class="card chart" data-chart="cachereuse"><h2><span class="tip-u" tabindex="0" data-term="prefix cache reuse: restored (hit) vs computed (prefill) prompt tokens, hits by tier" data-tip="How much prompt text came from the prompt cache instead of being read again. Each column is a recent request: the part reused from the cache (fast) under the part the model read now.">Prompt cache reuse</span><span class="legend"><span><i style="background:var(--c2)"></i>reused from cache</span><span><i style="background:var(--c1)"></i>read now</span></span></h2><div class="vis reuse" id="dashReuse"><div class="hero" id="dashReuseHero" tabindex="0">-</div><div class="stk" id="dashStk"></div><div class="foot" id="dashStkFoot">&nbsp;</div><div class="hbs" id="dashReuseBars"></div></div></div>
-    <div class="card chart" data-chart="cachetiers"><h2><span class="tip-u" tabindex="0" data-term="prefix cache storage: hot (memory) and SSD tiers, evictions" data-tip="How full the cache is in memory and on the SSD, the free disk space, and how many saved conversations were dropped to make room.">Prompt cache storage</span><span class="sub">memory and SSD</span></h2><div class="vis" id="dashTiers"></div><div class="foot" id="dashTiersFoot">&nbsp;</div></div>
-    <div class="card chart" data-chart="specaccept"><h2><span class="tip-u" tabindex="0" data-term="draft acceptance (speculative decoding): accepted / drafted, per request and per mode (MTP, DFlash2, DSpark, DFly2)" data-tip="To generate faster, the model drafts a few tokens ahead and verifies them in one step (speculative decoding). Each dot is the share of drafted tokens one request kept; each row below is a drafting method since the server started. Higher means faster generation.">Draft acceptance</span><span class="sub">one point per request that drafted</span></h2><canvas id="dashCSpec" role="img" aria-label="Share of drafted tokens each request kept"></canvas><div class="hbs" id="dashSpecModes"></div><div class="foot" id="dashSpecModesFoot">&nbsp;</div></div>
-    <div class="card chart" data-chart="length"><h2><span class="tip-u" tabindex="0" data-term="prompt_tokens and output_tokens histograms" data-tip="How many requests sent a prompt, and generated tokens (thinking included), of each length, since the server started. A token is about three quarters of a word.">Prompt and generated length</span><span class="legend"><span><i style="background:var(--c2)"></i>prompt</span><span><i style="background:var(--c1)"></i>generated</span></span></h2><div class="vis"><div class="hist" id="dashHLen" tabindex="0" role="img" aria-label="Requests per length bucket, prompt and generated. The arrow keys step through the buckets."></div><div class="histlabels" id="dashHlLen"></div></div><div class="foot" id="dashLenFoot">&nbsp;</div></div>
-    <div class="card chart" data-chart="outcomes"><h2><span class="tip-u" tabindex="0" data-term="requests_success_total, cancelled, failed, rejected" data-tip="How requests ended since the server started: answered, cancelled, failed or refused.">Request outcomes</span><span class="sub">since the server started</span></h2><div class="vis" id="dashOutcomes"></div></div>
-    <div class="card chart" data-chart="serial"><h2><span class="tip-u" tabindex="0" data-term="serial decode reasons (decode_serial)" data-tip="Sushi can answer several requests in one shared pass (batching). These are the reasons a request was not batched and took its own pass instead, which is slower when many are running.">Why requests weren't batched</span><span class="sub">steps a request ran alone while others ran</span></h2><div class="vis" id="dashSerial"></div></div>
-    <div class="card chart" data-chart="cachewrites"><h2><span class="tip-u" tabindex="0" data-term="prefix cache writes (SSD)" data-tip="How much the cache has written to the SSD, by kind of data.">Prompt cache writes</span><span class="sub">SSD, since the server started</span></h2><div class="vis" id="dashWrites"></div><div class="foot" id="dashWritesFoot">A file written again counts again; this does not measure SSD wear.</div></div>
-    <div class="card chart" data-chart="specrows"><h2><span class="tip-u" tabindex="0" data-term="verifier rows per round (DSpark, DFly2)" data-tip="For DSpark and DFly2: how many tokens each verification round covered. One is the model's own next token; each extra one is a drafted token.">Tokens verified per round</span><span class="sub">DSpark and DFly2, rounds by tokens verified</span></h2><div class="vis" id="dashSpecRows"></div></div>
-    <div class="card chart" data-chart="experts"><h2><span class="tip-u" tabindex="0" data-term="expert cache hits (streamed experts)" data-tip="For a model that streams its experts from the SSD: how often a routed expert was already in memory, and what reading the rest cost.">Expert streaming</span><span class="sub">routed experts, since the server started</span></h2><div class="vis" id="dashExperts"></div><div class="foot" id="dashExpertsFoot">Counts each layer's distinct experts once per forward.</div></div>
+    <div class="card chart" data-chart="prefill" data-domain="throughput" data-inactive="false">
+      <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="prefill speed (tok/s)" data-tip="How fast the model read each prompt before answering, in tokens per second. Each dot is one finished request; a hollow dot was mostly reused from the prompt cache.">Prompt speed (tokens/s)</span><span class="chart-head-r"><span class="ui-pill" id="dashCardPillPrefill" data-ui="status-pill" data-tone="neutral">Idle</span><span class="sub">one point per finished request</span></span></h2></div>
+      <div class="chart-body"><canvas id="dashCCpre" role="img" aria-label="Prompt speed of each finished request"></canvas></div>
+    </div>
+    <div class="card chart" data-chart="decode" data-domain="throughput" data-inactive="false">
+      <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="decode speed (tok/s)" data-tip="How fast tokens were generated, thinking and answer alike, in tokens per second, across all requests. Gaps are idle time.">Generation speed (tokens/s)</span><span class="chart-head-r"><span class="ui-pill" id="dashCardPillDecode" data-ui="status-pill" data-tone="neutral">Idle</span><span class="sub" id="dashCmDecSub">while generating</span></span></h2></div>
+      <div class="chart-body"><canvas id="dashCCdec" role="img" aria-label="Generation speed while generating"></canvas></div>
+    </div>
+    <div class="card chart" data-chart="gpu" data-domain="hardware" data-inactive="false">
+      <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="GPU utilization and clock (share of gpu_clock_max_mhz)" data-tip="How busy the Mac GPU was, and its clock speed as a share of its top speed, on one 0 to 100% scale. The whole GPU counts, not only sushi.">GPU speed and load</span><span class="chart-head-r"><span class="ui-pill" id="dashCardPillGpu" data-ui="status-pill" data-tone="neutral">-</span><span class="legend"><span><i style="background:var(--c3)"></i>busy</span><span id="dashCGpucK"><i style="background:var(--c1)"></i>clock speed</span><span id="dashCGpucL" style="color:var(--text-2)"></span></span></span></h2></div>
+      <div class="chart-body"><canvas id="dashCGpuc" role="img" aria-label="GPU utilization and clock"></canvas></div>
+    </div>
+    <div class="card chart" data-chart="memory" data-domain="hardware" data-inactive="false">
+      <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="process footprint: MLX active, MLX cache, other" data-tip="Memory sushi held over time, split into what is in use (the model and its working memory), freed memory kept as a reusable cache, and the rest. The top edge is all of it; the dashed line is the machine's memory. Close to the line, long requests may be refused.">Memory (GiB)</span><span class="chart-head-r"><span class="ui-pill" id="dashCardPillMemory" data-ui="status-pill" data-tone="neutral">-</span><span class="legend"><span><i style="background:var(--c2)"></i>in use</span><span><i style="background:var(--c4)"></i>reusable cache</span><span><i style="background:var(--c1)"></i>other</span><span style="color:var(--text-2)"><i class="dash"></i><span id="dashCmCeilL">machine memory</span></span></span></span></h2></div>
+      <div class="chart-body"><canvas id="dashCMem" role="img" aria-label="Memory split into in use, reusable cache and other"></canvas></div>
+    </div>
+    <div class="card chart" data-chart="requests" data-domain="throughput" data-inactive="false">
+      <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="running (decoding + prefilling) / waiting / batched requests" data-tip="Requests the server held, stacked: generating, reading their prompt, and waiting their turn on top, so the top edge is all of them. The line is how many were answered together in one shared pass.">Requests</span><span class="chart-head-r"><span class="ui-pill" id="dashCardPillRequests" data-ui="status-pill" data-tone="neutral">Idle</span><span class="legend"><span><i style="background:var(--c1)"></i>generating</span><span><i style="background:var(--c2)"></i>reading prompt</span><span><i style="background:var(--text-3)"></i>waiting</span><span><i style="background:var(--c4)"></i>answered together</span></span></span></h2></div>
+      <div class="chart-body"><canvas id="dashCReq" role="img" aria-label="Requests generating, reading their prompt and waiting, stacked, and answered together"></canvas></div>
+    </div>
+    <div class="card chart" data-chart="latency" data-domain="throughput" data-inactive="false">
+      <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="latency: TTFT, prefill and decode phases, e2e (time_to_first_token_seconds, e2e_request_latency_seconds), requests_success_total, decode_serial" data-tip="How fast and reliable requests have been since the server started: first-token and total times, phase breakdown, outcomes, and batching health.">Request latency &amp; health</span><span class="chart-head-r"><span class="ui-pill" id="dashCardPillLatency" data-ui="status-pill" data-tone="neutral">No requests</span><span class="legend"><span><i style="background:var(--c4)"></i>first token</span><span><i style="background:var(--c3)"></i>last token</span></span></span></h2></div>
+      <div class="chart-body"><div class="vis">
+        <div class="dash-stat-row" id="dashLatStats" hidden></div>
+        <div class="avg" id="dashLat"></div>
+        <div class="hist" id="dashHLat" tabindex="0" role="img" aria-label="Requests per time bucket, to the first token and to the last token. The arrow keys step through the buckets."></div>
+        <div class="histlabels" id="dashHlLat"></div>
+        <div class="dash-sub-section" id="dashOutcomes"></div>
+        <details class="dash-details" id="dashSerialDetails" data-sub="serial">
+          <summary><span class="dash-details-l"><span class="dash-details-chev" aria-hidden="true">▸</span><span>Batching &amp; concurrency health</span></span><span class="dash-details-r"><span class="ui-pill" id="dashSerialPill" data-ui="status-pill" data-tone="ok">All batched cleanly</span></span></summary>
+          <div class="dash-details-body"><div id="dashSerial"></div><div class="dash-details-note">Steps a request ran in its own pass while other requests were active.</div></div>
+        </details>
+      </div></div>
+      <div class="foot chart-foot" id="dashLatFoot">&nbsp;</div>
+    </div>
+    <div class="card chart" data-chart="cachereuse" data-domain="cache" data-inactive="false">
+      <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="prefix cache reuse: restored (hit) vs computed (prefill) prompt tokens, hot/held/SSD tiers, evictions, prefix_cache_writes" data-tip="Prompt cache effectiveness, memory and SSD capacity, evictions, and SSD write health. Each column is a recent request: reused tokens under tokens read now.">Prompt cache health</span><span class="chart-head-r"><span class="ui-pill" id="dashCardPillCache" data-ui="status-pill" data-tone="neutral">No prompts</span><span class="legend"><span><i style="background:var(--c2)"></i>reused</span><span><i style="background:var(--c1)"></i>read now</span></span></span></h2></div>
+      <div class="chart-body"><div class="vis reuse" id="dashReuse">
+        <div class="hero" id="dashReuseHero" tabindex="0">-</div>
+        <div class="stk" id="dashStk"></div>
+        <div class="foot dash-inline-foot" id="dashStkFoot">&nbsp;</div>
+        <div class="dash-sub-section" id="dashReuseBars"></div>
+        <div class="dash-tier-grid" id="dashTiers"></div>
+        <details class="dash-details" id="dashWritesDetails" data-sub="writes">
+          <summary><span class="dash-details-l"><span class="dash-details-chev" aria-hidden="true">▸</span><span class="num" id="dashWritesSummary">SSD writes</span></span><span class="dash-details-r"><span class="ui-pill" id="dashWritesPill" data-ui="status-pill" data-tone="neutral">-</span></span></summary>
+          <div class="dash-details-body"><div id="dashWrites"></div><div class="dash-details-note" id="dashWritesFoot">A file written again counts again; this does not measure SSD wear.</div></div>
+        </details>
+      </div></div>
+      <div class="foot chart-foot" id="dashTiersFoot">&nbsp;</div>
+    </div>
+    <div class="card chart" data-chart="length" data-domain="cache" data-inactive="false">
+      <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="prompt_tokens and output_tokens histograms" data-tip="Typical (p50) and tail (p95) prompt and generated token counts, plus the full bucket distribution since the server started. A token is about three quarters of a word.">Prompt &amp; output length</span><span class="chart-head-r"><span class="ui-pill" id="dashCardPillLength" data-ui="status-pill" data-tone="neutral">No requests</span><span class="legend"><span><i style="background:var(--c2)"></i>prompt</span><span><i style="background:var(--c1)"></i>generated</span></span></span></h2></div>
+      <div class="chart-body"><div class="vis">
+        <div class="dash-len-pair" id="dashLenSummary" hidden></div>
+        <div class="hist" id="dashHLen" tabindex="0" role="img" aria-label="Requests per length bucket, prompt and generated. The arrow keys step through the buckets."></div>
+        <div class="histlabels" id="dashHlLen"></div>
+      </div></div>
+      <div class="foot chart-foot" id="dashLenFoot">&nbsp;</div>
+    </div>
+    <div class="card chart" data-chart="specaccept" data-domain="engine" data-inactive="false">
+      <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="draft acceptance (speculative decoding): accepted / drafted, per request and per mode (MTP, DFlash2, DSpark, DFly2), verifier rows per round" data-tip="To generate faster, the model drafts tokens ahead and verifies them in one step. Shows per-request acceptance, per-method stats, and verifier rows per round.">Speculative drafting</span><span class="chart-head-r"><span class="ui-pill" id="dashCardPillSpec" data-ui="status-pill" data-tone="neutral">Inactive</span><span class="sub">one point per request that drafted</span></span></h2></div>
+      <div class="chart-body">
+        <canvas id="dashCSpec" role="img" aria-label="Share of drafted tokens each request kept"></canvas>
+        <div class="hbs" id="dashSpecModes"></div>
+        <details class="dash-details" id="dashSpecRowsDetails" data-sub="specrows">
+          <summary><span class="dash-details-l"><span class="dash-details-chev" aria-hidden="true">▸</span><span>Tokens verified per round</span></span><span class="dash-details-r"><span class="ui-pill" id="dashSpecRowsPill" data-ui="status-pill" data-tone="neutral">No rounds</span></span></summary>
+          <div class="dash-details-body"><div id="dashSpecRows"></div><div class="dash-details-note">1 token is the model's own next token; each extra token is a verified draft token.</div></div>
+        </details>
+      </div>
+      <div class="foot chart-foot" id="dashSpecModesFoot">&nbsp;</div>
+    </div>
+    <div class="card chart" data-chart="experts" data-domain="engine" data-inactive="false">
+      <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="expert cache hits (streamed experts)" data-tip="For a model that streams its experts from the SSD: RAM cache hit rate, SSD read bandwidth, and forward wait time, or resident status when all experts fit in memory.">Expert streaming</span><span class="chart-head-r"><span class="ui-pill" id="dashCardPillExperts" data-ui="status-pill" data-tone="neutral">-</span></span></h2></div>
+      <div class="chart-body"><div class="vis">
+        <div class="dash-experts-stats" id="dashExpertsStats" hidden></div>
+        <div id="dashExperts"></div>
+      </div></div>
+      <div class="foot chart-foot" id="dashExpertsFoot">Counts each layer's distinct experts once per forward.</div>
+    </div>
   </section>
   </div>
 </section>
