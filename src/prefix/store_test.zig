@@ -355,6 +355,71 @@ test "prefix/store: F_PUNCHHOLE reclaims dead extents, coalesces adjacent dead r
     }
 }
 
+test "prefix/store: one sorted span pass feeds overlap detection and gap marking" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+
+    var live: [12288]u8 = undefined;
+    fillPattern(&live, 3);
+    var gone: [16384]u8 = undefined;
+    fillPattern(&gone, 11);
+    var tail: [8192]u8 = undefined;
+    fillPattern(&tail, 17);
+
+    {
+        const s = try Store.open(ta, tio, root, .{});
+        defer s.close();
+        try s.mkdirp("e1");
+        try s.writeBytes("e1/live", .kv, &live);
+        try s.writeBytes("e1/gone", .kv, &gone);
+        try s.writeBytes("e1/tail", .kv, &tail);
+        try s.delete("e1/gone");
+        try s.testCheckDeadRuns();
+        try s.compact();
+    }
+
+    // Reopen: recovery sorts the live block table once; the overlap check accepts this clean pack and
+    // `markGaps` re-derives the deleted run from the same cached sorted spans.
+    {
+        const s = try Store.open(ta, tio, root, .{});
+        defer s.close();
+        // Snapshot-only reopen: the overlap check's sorted spans are reused by `markGaps`, so one sort total.
+        try testing.expectEqual(@as(u32, 1), s.span_sorts);
+        try s.testCheckDeadRuns();
+        try testing.expect(!s.holes_refused);
+        if (!s.holes_refused) {
+            try testing.expect(s.reclaim() >= 16384);
+        }
+        try s.testCheckDeadRuns();
+        const g = try s.readBytes(ta, "e1/tail");
+        defer ta.free(g);
+        try testing.expectEqualSlices(u8, &tail, g);
+    }
+
+    // Post-snapshot journal records that add blocks invalidate the cached spans: recovery must re-sort exactly once
+    // more inside `markGaps` and still derive identical holes.
+    var extra: [8192]u8 = undefined;
+    fillPattern(&extra, 29);
+    {
+        const s = try Store.open(ta, tio, root, .{});
+        defer s.close();
+        try testing.expectEqual(@as(u32, 1), s.span_sorts);
+        try s.writeBytes("e1/extra", .kv, &extra);
+    }
+    {
+        const s = try Store.open(ta, tio, root, .{});
+        defer s.close();
+        try testing.expectEqual(@as(u32, 2), s.span_sorts);
+        try s.testCheckDeadRuns();
+        try testing.expect(!s.holes_refused);
+        const g = try s.readBytes(ta, "e1/extra");
+        defer ta.free(g);
+        try testing.expectEqualSlices(u8, &extra, g);
+    }
+}
+
 test "prefix/store: F_FULLFSYNC durable mode works on APFS and isFullFsyncUnsupported does not mask real I/O errors" {
     try testing.expect(sut.isFullFsyncUnsupported(@backingInt(std.c.E.OPNOTSUPP)));
     try testing.expect(sut.isFullFsyncUnsupported(@backingInt(std.c.E.INVAL)));

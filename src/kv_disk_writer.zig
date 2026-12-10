@@ -22,6 +22,52 @@ pub const Blob = struct {
     op: ?QueuedOp,
 };
 
+/// FIFO ring of staged blobs: `popFront` is O(1) instead of an O(n) shift. `fence`, `fenceTicket` and
+/// `dropStagedBlobLocked` compact it in one `at(keep).* = at(i).*` pass (then set `len`), keeping the FIFO order
+/// of the survivors.
+const BlobQueue = struct {
+    buf: []Blob = &.{},
+    head: usize = 0,
+    len: usize = 0,
+
+    fn at(self: *const BlobQueue, i: usize) *Blob {
+        std.debug.assert(i < self.len);
+        return &self.buf[(self.head + i) % self.buf.len];
+    }
+
+    fn push(self: *BlobQueue, a: std.mem.Allocator, b: Blob) std.mem.Allocator.Error!void {
+        if (self.len == self.buf.len) try self.grow(a, if (self.buf.len == 0) 8 else self.buf.len * 2);
+        self.buf[(self.head + self.len) % self.buf.len] = b;
+        self.len += 1;
+    }
+
+    fn popFront(self: *BlobQueue) ?Blob {
+        if (self.len == 0) return null;
+        const b = self.buf[self.head];
+        self.head = if (self.head + 1 == self.buf.len) 0 else self.head + 1;
+        self.len -= 1;
+        return b;
+    }
+
+    fn grow(self: *BlobQueue, a: std.mem.Allocator, capacity: usize) std.mem.Allocator.Error!void {
+        const bigger = try a.alloc(Blob, capacity);
+        for (0..self.len) |i| bigger[i] = self.at(i).*;
+        a.free(self.buf);
+        self.buf = bigger;
+        self.head = 0;
+    }
+
+    fn clearRetainingCapacity(self: *BlobQueue) void {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    fn deinit(self: *BlobQueue, a: std.mem.Allocator) void {
+        a.free(self.buf);
+        self.* = .{};
+    }
+};
+
 /// Landed bytes of one op, kept until `takeLanding` reads them.
 pub const Landing = struct { ticket: u64, bytes: u64 };
 pub const MAX_LANDINGS: usize = 1024;
@@ -82,7 +128,13 @@ pub const Writer = struct {
     mutex: std.Io.Mutex = .init,
     work: std.Io.Condition = .init,
     done: std.Io.Condition = .init,
-    queue: std.ArrayList(Blob) = .empty,
+    /// FIFO of staged blobs; `popFront` is O(1) (a ring, not a shift).
+    queue: BlobQueue = .{},
+    /// Queued blobs per path, counted so `isPending` is O(1). Keys are clones owned by this map; a path's
+    /// key exists only while its count is nonzero.
+    pending_paths: std.StringHashMapUnmanaged(u32) = .empty,
+    /// False once an allocation failure lost a count: `isPending` then scans the queue instead of trusting it.
+    pending_paths_exact: bool = true,
     pending_bytes: u64 = 0,
     inflight_bytes: u64 = 0,
     /// Valid while `inflight_path != null`; the blob owns the memory.
@@ -173,7 +225,8 @@ pub const Writer = struct {
         if (self.thread) |t| t.join();
         self.thread = null;
         self.mutex.lockUncancelable(self.io);
-        for (self.queue.items) |*b| {
+        for (0..self.queue.len) |qi| {
+            const b = self.queue.at(qi);
             if (b.part != .whole) if (b.op) |o| {
                 if (self.isBrokenAbortedLocked(o.ticket)) {
                     b.op = null;
@@ -187,6 +240,9 @@ pub const Writer = struct {
         self.queue.clearRetainingCapacity();
         self.pending_bytes = 0;
         self.queue.deinit(self.allocator);
+        var pit = self.pending_paths.keyIterator();
+        while (pit.next()) |k| self.allocator.free(k.*);
+        self.pending_paths.deinit(self.allocator);
         for (self.failures.items) |f| self.allocator.free(f.path);
         self.failures.deinit(self.allocator);
         self.landings.deinit(self.allocator);
@@ -237,6 +293,65 @@ pub const Writer = struct {
         });
     }
 
+    /// Caller holds the mutex. One more queued blob for `path`.
+    fn trackPathLocked(self: *Writer, path: []const u8) void {
+        // The queue holds only the blob just pushed, so tracking is empty and can be exact again.
+        if (self.queue.len == 1) self.pending_paths_exact = true;
+        if (!self.pending_paths_exact) return;
+        const gop = self.pending_paths.getOrPut(self.allocator, path) catch {
+            self.invalidatePathTrackingLocked();
+            return;
+        };
+        if (!gop.found_existing) {
+            // The key must outlive the map entry: clone it, since a `Blob` frees its `path` on dequeue.
+            gop.key_ptr.* = self.allocator.dupe(u8, path) catch {
+                _ = self.pending_paths.remove(path);
+                self.invalidatePathTrackingLocked();
+                return;
+            };
+            gop.value_ptr.* = 1;
+            return;
+        }
+        gop.value_ptr.* += 1;
+    }
+
+    /// Caller holds the mutex. An allocation failure lost a count: free every key now (they would otherwise be
+    /// pinned until `deinit`) and fall back to scanning the queue until it next empties.
+    fn invalidatePathTrackingLocked(self: *Writer) void {
+        var it = self.pending_paths.keyIterator();
+        while (it.next()) |k| self.allocator.free(k.*);
+        self.pending_paths.clearRetainingCapacity();
+        self.pending_paths_exact = false;
+    }
+
+    /// Caller holds the mutex. With the queue empty `pending_paths` is empty too, so exact counting resumes and
+    /// `isPending` is O(1) again after a transient allocation failure.
+    fn restoreExactPathsIfIdleLocked(self: *Writer) void {
+        if (self.queue.len == 0) self.pending_paths_exact = true;
+    }
+
+    /// Caller holds the mutex. One fewer queued blob for `path`; frees the key at zero.
+    fn untrackPathLocked(self: *Writer, path: []const u8) void {
+        if (!self.pending_paths_exact) return;
+        const kv = self.pending_paths.getEntry(path) orelse return;
+        if (kv.value_ptr.* > 1) {
+            kv.value_ptr.* -= 1;
+            return;
+        }
+        const key = kv.key_ptr.*;
+        _ = self.pending_paths.remove(path);
+        self.allocator.free(key);
+    }
+
+    /// Caller holds the mutex. Is a queued blob for `path`?
+    fn pathQueuedLocked(self: *const Writer, path: []const u8) bool {
+        if (self.pending_paths_exact) return self.pending_paths.contains(path);
+        for (0..self.queue.len) |qi| {
+            if (std.mem.eql(u8, self.queue.at(qi).path, path)) return true;
+        }
+        return false;
+    }
+
     /// Caller holds the mutex. Drops a blob that failed to enter the queue, coordinating multi-part broken state
     /// and abort-once semantics with any in-flight or queued sibling parts.
     fn dropStagedBlobLocked(self: *Writer, blob: *Blob) void {
@@ -247,20 +362,26 @@ pub const Writer = struct {
             const inflight = self.inflight_ticket != null and ticket == self.inflight_ticket.?;
             if (part == .last) {
                 // No further parts will arrive: discard earlier queued parts of this ticket and clear broken state.
+                // Single-pass compaction: surviving blobs keep their FIFO order.
                 var qi: usize = 0;
-                while (qi < self.queue.items.len) {
-                    const match = if (self.queue.items[qi].op) |qo| qo.ticket == ticket else false;
-                    if (!match) {
-                        qi += 1;
+                var keep: usize = 0;
+                while (qi < self.queue.len) : (qi += 1) {
+                    const cur = self.queue.at(qi).*;
+                    if (cur.op) |qo| if (qo.ticket == ticket) {
+                        self.untrackPathLocked(cur.path);
+                        var earlier = cur;
+                        self.pending_bytes -|= earlier.host_bytes;
+                        self.noteFailed(earlier.host_bytes);
+                        earlier.op = null;
+                        self.freeBlob(&earlier);
+                        self.files_dropped += 1;
                         continue;
-                    }
-                    var earlier = self.queue.orderedRemove(qi);
-                    self.pending_bytes -|= earlier.host_bytes;
-                    self.noteFailed(earlier.host_bytes);
-                    earlier.op = null;
-                    self.freeBlob(&earlier);
-                    self.files_dropped += 1;
+                    };
+                    if (keep != qi) self.queue.at(keep).* = cur;
+                    keep += 1;
                 }
+                self.queue.len = keep;
+                self.restoreExactPathsIfIdleLocked();
                 const already_aborted = self.isBrokenAbortedLocked(ticket);
                 self.clearBrokenTicketLocked(ticket);
                 if (inflight) {
@@ -310,11 +431,12 @@ pub const Writer = struct {
             return;
         }
         blob.epoch = self.epoch;
-        self.queue.append(self.allocator, blob) catch |err| {
+        self.queue.push(self.allocator, blob) catch |err| {
             self.noteFailureLocked(blob.path, @errorName(err));
             self.dropStagedBlobLocked(&blob);
             return;
         };
+        self.trackPathLocked(blob.path);
         self.pending_bytes += cost;
         self.peak_bytes = @max(self.peak_bytes, self.pending_bytes + self.inflight_bytes);
         self.work.signal(self.io);
@@ -395,7 +517,7 @@ pub const Writer = struct {
 
     fn overPermitLocked(self: *const Writer, n: usize) bool {
         return (self.pending_bytes +| self.inflight_bytes +| n) > self.permit_bytes and
-            (self.queue.items.len > 0 or self.inflight_path != null);
+            (self.queue.len > 0 or self.inflight_path != null);
     }
 
     pub fn waitedNs(self: *Writer) u64 {
@@ -429,8 +551,8 @@ pub const Writer = struct {
                 if (std.mem.startsWith(u8, p, pre)) waiting = true;
             }
             if (!waiting) {
-                for (self.queue.items) |b| {
-                    if (std.mem.startsWith(u8, b.path, pre)) {
+                for (0..self.queue.len) |qi| {
+                    if (std.mem.startsWith(u8, self.queue.at(qi).path, pre)) {
                         waiting = true;
                         break;
                     }
@@ -455,8 +577,8 @@ pub const Writer = struct {
         if (self.inflight_path) |p| {
             if (std.mem.startsWith(u8, p, path_prefix)) return true;
         }
-        for (self.queue.items) |b| {
-            if (std.mem.startsWith(u8, b.path, path_prefix)) return true;
+        for (0..self.queue.len) |qi| {
+            if (std.mem.startsWith(u8, self.queue.at(qi).path, path_prefix)) return true;
         }
         return false;
     }
@@ -465,7 +587,7 @@ pub const Writer = struct {
     pub fn drain(self: *Writer) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (self.running and (self.queue.items.len > 0 or self.inflight_path != null)) {
+        while (self.running and (self.queue.len > 0 or self.inflight_path != null)) {
             self.done.waitUncancelable(self.io, &self.mutex);
         }
     }
@@ -477,16 +599,20 @@ pub const Writer = struct {
         self.mutex.lockUncancelable(self.io);
         if (path_prefix == null) self.epoch += 1;
         var deferred_ticket: ?u64 = null;
+        // Single pass: survivors are moved down in order, so the FIFO order of the rest is unchanged.
         var i: usize = 0;
-        while (i < self.queue.items.len) {
-            const b = &self.queue.items[i];
-            const doomed = if (path_prefix) |pre| std.mem.startsWith(u8, b.path, pre) else true;
+        var keep: usize = 0;
+        while (i < self.queue.len) : (i += 1) {
+            const cur = self.queue.at(i).*;
+            const doomed = if (path_prefix) |pre| std.mem.startsWith(u8, cur.path, pre) else true;
             if (!doomed) {
-                i += 1;
+                if (keep != i) self.queue.at(keep).* = cur;
+                keep += 1;
                 continue;
             }
-            self.pending_bytes -|= b.host_bytes;
-            var owned = self.queue.orderedRemove(i);
+            self.untrackPathLocked(cur.path);
+            self.pending_bytes -|= cur.host_bytes;
+            var owned = cur;
             self.noteFailed(owned.host_bytes);
             if (owned.op) |o| {
                 if (owned.part != .whole) {
@@ -512,6 +638,8 @@ pub const Writer = struct {
             self.freeBlob(&owned);
             self.files_dropped += 1;
         }
+        self.queue.len = keep;
+        self.restoreExactPathsIfIdleLocked();
         self.done.broadcast(self.io);
         while (self.running and self.inflight_path != null and (self.inflightUnder(path_prefix) or (deferred_ticket != null and self.inflight_ticket == deferred_ticket))) self.done.waitUncancelable(self.io, &self.mutex);
         self.mutex.unlock(self.io);
@@ -527,13 +655,17 @@ pub const Writer = struct {
         var abort_sink: ?OpSink = null;
         var removed = false;
         var i: usize = 0;
-        while (i < self.queue.items.len) {
-            const match = if (self.queue.items[i].op) |o| o.ticket == ticket else false;
+        var keep: usize = 0;
+        while (i < self.queue.len) : (i += 1) {
+            const cur = self.queue.at(i).*;
+            const match = if (cur.op) |o| o.ticket == ticket else false;
             if (!match) {
-                i += 1;
+                if (keep != i) self.queue.at(keep).* = cur;
+                keep += 1;
                 continue;
             }
-            var owned = self.queue.orderedRemove(i);
+            self.untrackPathLocked(cur.path);
+            var owned = cur;
             self.pending_bytes -|= owned.host_bytes;
             self.noteFailed(owned.host_bytes);
             if (owned.op) |o| {
@@ -544,6 +676,8 @@ pub const Writer = struct {
             self.files_dropped += 1;
             removed = true;
         }
+        self.queue.len = keep;
+        self.restoreExactPathsIfIdleLocked();
         const inflight = self.inflight_ticket != null and self.inflight_ticket.? == ticket;
         if (inflight) {
             self.abort_inflight_ticket = ticket;
@@ -575,10 +709,7 @@ pub const Writer = struct {
         if (self.inflight_path) |p| {
             if (std.mem.eql(u8, p, path)) return true;
         }
-        for (self.queue.items) |b| {
-            if (std.mem.eql(u8, b.path, path)) return true;
-        }
-        return false;
+        return self.pathQueuedLocked(path);
     }
 
     /// Test-only: hold / release the writer thread.
@@ -593,9 +724,9 @@ pub const Writer = struct {
     pub fn stagedPaths(self: *Writer, out: *std.ArrayList([]const u8), a: std.mem.Allocator) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        for (self.queue.items) |b| {
+        for (0..self.queue.len) |qi| {
             try out.ensureUnusedCapacity(a, 1);
-            out.appendAssumeCapacity(try a.dupe(u8, b.path));
+            out.appendAssumeCapacity(try a.dupe(u8, self.queue.at(qi).path));
         }
     }
 
@@ -749,12 +880,14 @@ pub const Writer = struct {
     fn loop(self: *Writer) void {
         while (true) {
             self.mutex.lockUncancelable(self.io);
-            while (self.running and (self.paused or self.queue.items.len == 0)) self.work.waitUncancelable(self.io, &self.mutex);
-            if (!self.running and self.queue.items.len == 0) {
+            while (self.running and (self.paused or self.queue.len == 0)) self.work.waitUncancelable(self.io, &self.mutex);
+            if (!self.running and self.queue.len == 0) {
                 self.mutex.unlock(self.io);
                 return;
             }
-            var blob = self.queue.orderedRemove(0);
+            var blob = self.queue.popFront().?;
+            self.untrackPathLocked(blob.path);
+            self.restoreExactPathsIfIdleLocked();
             const cost = blob.host_bytes;
             self.pending_bytes -|= cost;
             self.inflight_bytes = cost;
@@ -1035,6 +1168,205 @@ test "kv_disk_writer: queue allocation failure invalidates persistence" {
     try testing.expect(writer.takeUnattributed());
     try testing.expectEqual(@as(u64, 0), writer.pendingBytes());
     try testing.expectEqualSlices(u64, &.{1}, fake.aborted.items);
+}
+
+test "kv_disk_writer: a prefix fence keeps the FIFO order of the survivors and its pending path counts" {
+    var fake = FakeSink.init(testing.io);
+    defer fake.deinit();
+    var w = Writer.init(testing.allocator, testing.io);
+    try w.start();
+    defer w.deinit();
+    w.setPaused(true);
+
+    try submitFakeOp(&w, &fake, "c000000", 1, 16, .kv);
+    w.submitOp(try testing.allocator.dupe(u8, "v/e2/meta.json"), fake.sink(), .{ .ticket = 2, .host_bytes = 16, .logical_bytes = 16 }, .meta);
+    try submitFakeOp(&w, &fake, "c000000", 3, 16, .kv);
+    try submitFakeOp(&w, &fake, "qsa.safetensors", 4, 16, .qsa);
+
+    // Two queued ops for one path: pending, and one key counting both.
+    try testing.expect(w.isPending("v/e1/c000000"));
+    try testing.expectEqual(@as(?u32, 2), w.pending_paths.get("v/e1/c000000"));
+    try testing.expectEqual(@as(usize, 3), w.pending_paths.count());
+
+    w.fence("v/e1/");
+
+    // Only the non-doomed blob survives, and the path counts forget the fenced paths.
+    try testing.expect(!w.isPending("v/e1/c000000"));
+    try testing.expect(!w.pendingPrefix("v/e1/"));
+    try testing.expect(w.isPending("v/e2/meta.json"));
+    try testing.expectEqual(@as(usize, 1), w.pending_paths.count());
+    try testing.expectEqual(@as(u64, 3), w.files_dropped);
+
+    var staged: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (staged.items) |p| testing.allocator.free(p);
+        staged.deinit(testing.allocator);
+    }
+    try w.stagedPaths(&staged, testing.allocator);
+    try testing.expectEqual(@as(usize, 1), staged.items.len);
+    try testing.expectEqualStrings("v/e2/meta.json", staged.items[0]);
+
+    w.fence(null);
+    try testing.expectEqual(@as(usize, 0), w.pending_paths.count());
+    for (staged.items) |p| testing.allocator.free(p);
+    staged.clearRetainingCapacity();
+    try w.stagedPaths(&staged, testing.allocator);
+    try testing.expectEqual(@as(usize, 0), staged.items.len);
+    try testing.expectEqual(@as(u64, 0), w.pendingBytes());
+}
+
+test "kv_disk_writer: a ticket fence compacts in one pass and keeps the FIFO order of the rest" {
+    var fake = FakeSink.init(testing.io);
+    defer fake.deinit();
+    var w = Writer.init(testing.allocator, testing.io);
+    try w.start();
+    defer w.deinit();
+    w.setPaused(true);
+
+    // Ticket 7 arrives in parts, interleaved with whole ops of other tickets.
+    w.submitOpPart(try opPath("part.a"), fake.sink(), .{ .ticket = 7, .host_bytes = 16, .logical_bytes = 16 }, .first, .kv);
+    try submitFakeOp(&w, &fake, "keep.1", 8, 16, .kv);
+    w.submitOpPart(try opPath("part.b"), fake.sink(), .{ .ticket = 7, .host_bytes = 16, .logical_bytes = 16 }, .middle, .kv);
+    try submitFakeOp(&w, &fake, "keep.2", 9, 16, .kv);
+    w.submitOpPart(try opPath("part.c"), fake.sink(), .{ .ticket = 7, .host_bytes = 16, .logical_bytes = 16 }, .last, .kv);
+    try submitFakeOp(&w, &fake, "keep.3", 10, 16, .kv);
+
+    try testing.expect(w.fenceTicket(7));
+    try testing.expectEqual(@as(usize, 3), w.pending_paths.count());
+
+    var staged: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (staged.items) |p| testing.allocator.free(p);
+        staged.deinit(testing.allocator);
+    }
+    try w.stagedPaths(&staged, testing.allocator);
+    try testing.expectEqual(@as(usize, 3), staged.items.len);
+    try testing.expectEqualStrings("v/e1/keep.1", staged.items[0]);
+    try testing.expectEqualStrings("v/e1/keep.2", staged.items[1]);
+    try testing.expectEqualStrings("v/e1/keep.3", staged.items[2]);
+    try testing.expectEqualSlices(u64, &.{7}, fake.aborted.items);
+}
+
+test "kv_disk_writer: BlobQueue keeps FIFO order across ring wrap-around and grow" {
+    const a = testing.allocator;
+    var q: BlobQueue = .{};
+    defer q.deinit(a);
+    const mk = struct {
+        fn blob(n: u64) Blob {
+            return .{ .path = &.{}, .epoch = n, .kind = .kv, .host_bytes = 0, .logical_bytes = 0, .op = null };
+        }
+    }.blob;
+    for (0..8) |i| try q.push(a, mk(i));
+    for (0..5) |i| try testing.expectEqual(@as(u64, i), q.popFront().?.epoch);
+    for (8..13) |i| try q.push(a, mk(i)); // head is 5: these wrap past the end of the 8-slot ring
+    try testing.expect(q.head != 0);
+    try testing.expectEqual(@as(usize, 8), q.len);
+    try q.push(a, mk(13)); // full: grow while wrapped linearizes in FIFO order
+    try testing.expectEqual(@as(usize, 0), q.head);
+    try testing.expectEqual(@as(usize, 9), q.len);
+    for (0..9) |i| try testing.expectEqual(@as(u64, 5 + i), q.at(i).epoch);
+}
+
+test "kv_disk_writer: a fence over a wrapped ring keeps the survivors in FIFO order" {
+    var fake = FakeSink.init(testing.io);
+    defer fake.deinit();
+    var w = Writer.init(testing.allocator, testing.io);
+    defer w.deinit();
+    w.running = true; // no thread: the test pops by hand
+
+    const first = [8][]const u8{ "p0", "p1", "p2", "p3", "p4", "k0", "d1", "k2" };
+    for (first, 0..) |n, i| try submitFakeOp(&w, &fake, n, i + 1, 16, .kv);
+    try testing.expectEqual(@as(usize, 8), w.queue.len);
+    for (0..5) |_| {
+        var b = w.queue.popFront().?;
+        w.untrackPathLocked(b.path);
+        w.pending_bytes -|= b.host_bytes;
+        b.op = null;
+        w.freeBlob(&b);
+    }
+    const wrapped = [5][]const u8{ "d3", "k4", "d5", "k6", "d7" };
+    for (wrapped, 0..) |n, i| try submitFakeOp(&w, &fake, n, 20 + i, 16, .kv);
+    try testing.expect(w.queue.head != 0);
+    try testing.expectEqual(@as(usize, 8), w.queue.len);
+
+    // Fence out "d*" blobs on both sides of the wrap point; the survivors keep their FIFO order.
+    w.fence("v/e1/d");
+    try testing.expectEqual(@as(usize, 4), w.queue.len);
+    try testing.expectEqual(@as(usize, 4), w.pending_paths.count());
+    const want = [4][]const u8{ "v/e1/k0", "v/e1/k2", "v/e1/k4", "v/e1/k6" };
+    for (want, 0..) |wp, i| try testing.expectEqualStrings(wp, w.queue.at(i).path);
+    try testing.expectEqual(@as(u64, 4), w.files_dropped);
+    w.fence(null);
+}
+
+test "kv_disk_writer: a path-tracking allocation failure frees the keys and exact counting resumes once the queue empties" {
+    var fake = FakeSink.init(testing.io);
+    defer fake.deinit();
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var w = Writer.init(failing.allocator(), testing.io);
+    defer w.deinit();
+    w.running = true;
+
+    try submitFakeOp(&w, &fake, "one", 1, 16, .kv);
+    try testing.expect(w.pending_paths_exact);
+    try testing.expectEqual(@as(usize, 1), w.pending_paths.count());
+
+    // The next allocation (tracking the second path) fails: every key is freed now, lookups scan the queue.
+    failing.fail_index = failing.alloc_index;
+    try submitFakeOp(&w, &fake, "two", 2, 16, .kv);
+    try testing.expect(!w.pending_paths_exact);
+    try testing.expectEqual(@as(usize, 0), w.pending_paths.count());
+    try testing.expect(w.isPending("v/e1/one"));
+    try testing.expect(w.isPending("v/e1/two"));
+    try testing.expect(!w.isPending("v/e1/three"));
+
+    // While inexact, more submissions are scanned, not counted.
+    failing.fail_index = std.math.maxInt(usize);
+    try submitFakeOp(&w, &fake, "three", 3, 16, .kv);
+    try testing.expect(!w.pending_paths_exact);
+    try testing.expect(w.isPending("v/e1/three"));
+
+    // Dequeue (as the writer thread does) until empty: exactness returns.
+    for (0..3) |_| {
+        var b = w.queue.popFront().?;
+        w.untrackPathLocked(b.path);
+        w.restoreExactPathsIfIdleLocked();
+        w.pending_bytes -|= b.host_bytes;
+        b.op = null;
+        w.freeBlob(&b);
+    }
+    try testing.expect(w.pending_paths_exact);
+    try submitFakeOp(&w, &fake, "four", 4, 16, .kv);
+    try testing.expect(w.pending_paths_exact);
+    try testing.expectEqual(@as(usize, 1), w.pending_paths.count());
+    try testing.expect(w.isPending("v/e1/four"));
+    try testing.expect(!w.isPending("v/e1/one"));
+
+    // A fence that empties the queue also restores exactness after a fresh failure.
+    failing.fail_index = failing.alloc_index;
+    try submitFakeOp(&w, &fake, "five", 5, 16, .kv);
+    try testing.expect(!w.pending_paths_exact);
+    try testing.expectEqual(@as(usize, 0), w.pending_paths.count());
+    failing.fail_index = std.math.maxInt(usize);
+    w.fence(null);
+    try testing.expect(w.pending_paths_exact);
+    try testing.expect(!w.isPending("v/e1/four"));
+}
+
+test "kv_disk_writer: a landed op leaves the pending path counts empty" {
+    var fake = FakeSink.init(testing.io);
+    defer fake.deinit();
+    var w = Writer.init(testing.allocator, testing.io);
+    try w.start();
+    defer w.deinit();
+
+    // The same path staged twice: one key, two counts, gone once both land.
+    try submitFakeOp(&w, &fake, "meta.json", 1, 16, .meta);
+    try submitFakeOp(&w, &fake, "meta.json", 2, 16, .meta);
+    w.drain();
+    try testing.expect(!w.isPending("v/e1/meta.json"));
+    try testing.expectEqual(@as(usize, 0), w.pending_paths.count());
+    try testing.expectEqual(@as(usize, 2), fake.published.items.len);
 }
 
 test "kv_disk_writer: landed ops count under their kind, a rewrite counts its full bytes again" {

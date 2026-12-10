@@ -596,6 +596,11 @@ pub const Store = struct {
 
     pending: ?Pending = null,
     replaying: bool = false,
+    /// Bumped on every insert into / removal from `blocks`; lets recovery tell whether a sorted live-span slice
+    /// taken after the snapshot replay is still exact once the journal has been replayed.
+    blocks_gen: u64 = 0,
+    /// Number of `sortedLiveSpans` passes run on this store (open-time recovery should need exactly one).
+    span_sorts: u32 = 0,
     seen_end: std.AutoHashMapUnmanaged(u32, u64) = .empty,
     scratch: std.ArrayList(u8) = .empty,
 
@@ -654,11 +659,12 @@ pub const Store = struct {
             try createFileNoFollow(vdir, "journal", false);
         errdefer if (self.journal) |j| j.close(io);
 
-        self.recover() catch |e| {
+        const cached_spans = self.recover() catch |e| {
             self.freeState();
             return e;
         };
-        if (!opts.read_only) self.markGaps();
+        defer if (cached_spans) |sp| allocator.free(sp);
+        if (!opts.read_only) self.markGaps(cached_spans);
         return self;
     }
 
@@ -2006,6 +2012,7 @@ pub const Store = struct {
         const id = b.pack;
         const off = b.off;
         _ = self.blocks.remove(e.key());
+        self.blocks_gen +%= 1;
         const p = self.packs.getPtr(id).?;
         p.live_blocks -= 1;
         p.live_bytes -= e.len;
@@ -2091,24 +2098,12 @@ pub const Store = struct {
         if (to > from) self.holes.appendAssumeCapacity(.{ .pack = id, .off = from, .len = to - from });
     }
 
-    fn markGaps(self: *Store) void {
-        const a = self.allocator;
-        const Span = struct {
-            pack: u32,
-            off: u32,
-            end: u32,
-            fn less(_: void, x: @This(), y: @This()) bool {
-                return x.pack < y.pack or (x.pack == y.pack and x.off < y.off);
-            }
-        };
-        const spans = a.alloc(Span, self.blocks.count()) catch return;
-        defer a.free(spans);
-        var it = self.blocks.iterator();
-        var n: usize = 0;
-        while (it.next()) |kv| : (n += 1) {
-            spans[n] = .{ .pack = kv.value_ptr.pack, .off = kv.value_ptr.off, .end = kv.value_ptr.off +| kv.key_ptr.len };
-        }
-        std.mem.sort(Span, spans, {}, Span.less);
+    /// Marks the dead runs between live extents. `cached_spans` is the sorted live-span slice recovery already built
+    /// for the overlap check, valid only if `blocks` has not changed since; with `null` it is sorted here (once).
+    fn markGaps(self: *Store, cached_spans: ?[]const LiveSpan) void {
+        const fresh: ?[]LiveSpan = if (cached_spans == null) (self.sortedLiveSpans() catch return) else null;
+        defer if (fresh) |f| self.allocator.free(f);
+        const spans: []const LiveSpan = cached_spans orelse fresh.?;
         var i: usize = 0;
         while (i < spans.len) {
             const id = spans[i].pack;
@@ -2379,7 +2374,10 @@ pub const Store = struct {
         errdefer if (self.replaying) {
             for (refs[0..added]) |r| {
                 if (self.blocks.get(r.ext.key())) |b| {
-                    if (b.refs == 0) _ = self.blocks.remove(r.ext.key());
+                    if (b.refs == 0) {
+                        _ = self.blocks.remove(r.ext.key());
+                        self.blocks_gen +%= 1;
+                    }
                 }
             }
         };
@@ -2413,6 +2411,7 @@ pub const Store = struct {
         seen.value_ptr.* = @max(seen.value_ptr.*, end);
         _ = try self.packs.getOrPutValue(a, r.pack, .{});
         try self.blocks.put(a, r.ext.key(), .{ .pack = r.pack, .off = r.off, .kind = r.kind, .refs = 0, .verified = false });
+        self.blocks_gen +%= 1;
         self.next_pack = @max(self.next_pack, r.pack +| 1);
     }
 
@@ -2488,19 +2487,25 @@ pub const Store = struct {
 
     // ------------------------------------------------------------ recovery
 
-    fn recover(self: *Store) !void {
+    /// Replays snapshot + journal. Returns the sorted live-span slice (caller frees) built for the snapshot's overlap
+    /// check when the journal replay left `blocks` untouched, so `markGaps` can reuse it without a second sort;
+    /// `null` when there was no valid snapshot or the journal changed the block table.
+    fn recover(self: *Store) !?[]LiveSpan {
         const a = self.allocator;
         self.replaying = true;
         defer self.replaying = false;
         const ro = self.opts.read_only;
         if (!ro) self.vdir.deleteFile(self.io, "snapshot.tmp") catch {};
         var applied: u64 = 0;
+        var spans: ?[]LiveSpan = null;
+        errdefer if (spans) |sp| a.free(sp);
 
         if (readFileNoFollowAlloc(self.vdir, self.io, "snapshot", a, 1 << 32)) |bytes| {
             defer a.free(bytes);
             if (self.replayFramesStrict(bytes)) |r| {
                 self.snapshot_len = bytes.len;
                 applied = r.last_seq;
+                spans = r.spans;
             } else |err| {
                 if (err == error.OutOfMemory) return err;
                 self.recovered.snapshot_dropped = true;
@@ -2520,6 +2525,7 @@ pub const Store = struct {
             else => return err,
         };
         defer if (jbytes_opt) |jb| a.free(jb);
+        const gen_after_snapshot = self.blocks_gen;
         if (jbytes_opt) |jbytes| {
             const r = try self.replayFramesLenient(jbytes, applied, false);
             if (r.valid < jbytes.len) {
@@ -2534,41 +2540,49 @@ pub const Store = struct {
         }
         try self.attachPacks();
         self.seen_end.clearAndFree(a);
+        if (spans != null and self.blocks_gen != gen_after_snapshot) {
+            a.free(spans.?);
+            spans = null;
+        }
+        return spans;
     }
 
-    const Replayed = struct { valid: usize, last_seq: u64 };
+    const Replayed = struct { valid: usize, last_seq: u64, spans: ?[]LiveSpan = null };
     const Lenient = struct { valid: usize, last_seq: u64, saw_state: bool };
 
     fn replayFramesStrict(self: *Store, bytes: []const u8) !Replayed {
         const r = try self.replayFramesLenient(bytes, 0, true);
         if (r.valid != bytes.len or !r.saw_state) return error.VfsCorrupt;
-        if (try self.hasOverlappingLiveBlocks()) return error.VfsCorrupt;
-        return .{ .valid = r.valid, .last_seq = r.last_seq };
+        const spans = try self.sortedLiveSpans();
+        errdefer self.allocator.free(spans);
+        for (1..@max(spans.len, 1)) |i| {
+            if (spans[i].pack == spans[i - 1].pack and spans[i].off < spans[i - 1].end) return error.VfsCorrupt;
+        }
+        return .{ .valid = r.valid, .last_seq = r.last_seq, .spans = spans };
     }
 
-    fn hasOverlappingLiveBlocks(self: *const Store) !bool {
-        const count = self.blocks.count();
-        if (count <= 1) return false;
-        const Span = struct {
-            pack: u32,
-            off: u32,
-            end: u32,
-            fn less(_: void, x: @This(), y: @This()) bool {
-                return x.pack < y.pack or (x.pack == y.pack and x.off < y.off);
-            }
-        };
-        const spans = try self.allocator.alloc(Span, count);
-        defer self.allocator.free(spans);
+    /// One live block extent in its pack.
+    const LiveSpan = struct {
+        pack: u32,
+        off: u32,
+        end: u32,
+        fn less(_: void, x: @This(), y: @This()) bool {
+            return x.pack < y.pack or (x.pack == y.pack and x.off < y.off);
+        }
+    };
+
+    /// Every live block as a `(pack, off, end)` span, sorted by pack then offset: the single sorted pass shared
+    /// by the snapshot overlap check in `replayFramesStrict` and `markGaps`.
+    fn sortedLiveSpans(self: *Store) ![]LiveSpan {
+        self.span_sorts += 1;
+        const spans = try self.allocator.alloc(LiveSpan, self.blocks.count());
         var it = self.blocks.iterator();
         var n: usize = 0;
         while (it.next()) |kv| : (n += 1) {
             spans[n] = .{ .pack = kv.value_ptr.pack, .off = kv.value_ptr.off, .end = kv.value_ptr.off +| kv.key_ptr.len };
         }
-        std.mem.sort(Span, spans, {}, Span.less);
-        for (1..spans.len) |i| {
-            if (spans[i].pack == spans[i - 1].pack and spans[i].off < spans[i - 1].end) return true;
-        }
-        return false;
+        std.mem.sort(LiveSpan, spans, {}, LiveSpan.less);
+        return spans;
     }
 
     fn replayFramesLenient(self: *Store, bytes: []const u8, skip_upto: u64, is_snapshot: bool) !Lenient {
