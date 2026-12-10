@@ -494,7 +494,11 @@ const FPunchhole = extern struct { fp_flags: c_uint = 0, reserved: c_uint = 0, f
 
 fn punchHole(f: File, off: u64, len: u64) std.posix.E {
     var ph: FPunchhole = .{ .fp_offset = @intCast(off), .fp_length = @intCast(len) };
-    return std.posix.errno(std.c.fcntl(f.handle, std.c.F.PUNCHHOLE, &ph));
+    while (true) {
+        const err = std.posix.errno(std.c.fcntl(f.handle, std.c.F.PUNCHHOLE, &ph));
+        if (err == .INTR) continue;
+        return err;
+    }
 }
 
 pub fn isFullFsyncUnsupported(err: c_int) bool {
@@ -588,13 +592,28 @@ pub const Store = struct {
     fail_write_substr: if (builtin.is_test) ?[]const u8 else void = if (builtin.is_test) null else {},
 
     pub fn open(allocator: Allocator, io: std.Io, root: []const u8, opts: Options) !*Store {
-        const packs_path = try std.fmt.allocPrint(allocator, "{s}/v/packs", .{root});
-        defer allocator.free(packs_path);
-        if (!opts.read_only) try io_util.makeDirPath(io, packs_path);
+        if (!opts.read_only) {
+            try io_util.makeDirPath(io, root);
+            var rdir = try Dir.openDirAbsolute(io, root, .{});
+            defer rdir.close(io);
+            rdir.createDir(io, "v", .default_dir) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => return err,
+            };
+        }
         const v_path = try std.fmt.allocPrint(allocator, "{s}/v", .{root});
         defer allocator.free(v_path);
-        var vdir = try Dir.openDirAbsolute(io, v_path, .{ .iterate = true });
+        var vdir = try Dir.openDirAbsolute(io, v_path, .{ .iterate = true, .follow_symlinks = false });
         errdefer vdir.close(io);
+
+        if (!opts.read_only) {
+            vdir.createDir(io, "packs", .default_dir) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => return err,
+            };
+            var pdir = try vdir.openDir(io, "packs", .{ .follow_symlinks = false });
+            pdir.close(io);
+        }
 
         const self = try allocator.create(Store);
         errdefer allocator.destroy(self);
@@ -604,7 +623,7 @@ pub const Store = struct {
         if (fmt_state == .ro_incompatible) return self;
 
         self.journal = if (opts.read_only)
-            vdir.openFile(io, "journal", .{}) catch |err| switch (err) {
+            vdir.openFile(io, "journal", .{ .follow_symlinks = false }) catch |err| switch (err) {
                 error.FileNotFound => null,
                 else => return err,
             }
@@ -690,7 +709,7 @@ pub const Store = struct {
         const want = formatHeaderBytes();
         var buf: [FORMAT_HEADER_BYTES + 4]u8 = undefined;
         const status: enum { valid, missing, mismatch } = blk: {
-            const f = self.vdir.openFile(self.io, "format", .{ .mode = .read_only }) catch |err| switch (err) {
+            const f = self.vdir.openFile(self.io, "format", .{ .mode = .read_only, .follow_symlinks = false }) catch |err| switch (err) {
                 error.FileNotFound => break :blk .missing,
                 else => return err,
             };
@@ -701,11 +720,11 @@ pub const Store = struct {
         };
         if (status == .valid) return .ready;
 
-        const has_legacy = status == .mismatch or self.hasLegacyFiles();
+        const has_legacy = status == .mismatch or try self.hasLegacyFiles();
         if (has_legacy) {
             self.recovered.format_reset = true;
             if (self.opts.read_only) return .ro_incompatible;
-            self.wipeDirectoryContents();
+            try self.wipeDirectoryContents();
             log.info("  [prefix-store] reset legacy/incompatible prefix cache in {s} to format v{d}\n", .{ v_path, FORMAT_VERSION });
         } else if (self.opts.read_only) {
             return .ready;
@@ -714,22 +733,38 @@ pub const Store = struct {
         return .ready;
     }
 
-    fn hasLegacyFiles(self: *Store) bool {
+    fn hasLegacyFiles(self: *Store) !bool {
         for ([_][]const u8{ "journal", "snapshot", "snapshot.tmp" }) |name| {
-            if (self.vdir.statFile(self.io, name, .{})) |_| return true else |_| {}
+            if (self.vdir.statFile(self.io, name, .{ .follow_symlinks = false })) |_| {
+                return true;
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
         }
-        var pdir = self.vdir.openDir(self.io, "packs", .{ .iterate = true }) catch return false;
+        var pdir = self.vdir.openDir(self.io, "packs", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
         defer pdir.close(self.io);
         var it = pdir.iterate();
-        while (it.next(self.io) catch null) |_| return true;
+        while (try it.next(self.io)) |ent| {
+            if (ent.kind == .file) return true;
+        }
         return false;
     }
 
-    fn wipeDirectoryContents(self: *Store) void {
+    fn wipeDirectoryContents(self: *Store) !void {
         for ([_][]const u8{ "format", "format.tmp", "snapshot", "snapshot.tmp", "journal" }) |name| {
-            self.vdir.deleteFile(self.io, name) catch {};
+            self.vdir.deleteFile(self.io, name) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
         }
-        var pdir = self.vdir.openDir(self.io, "packs", .{ .iterate = true }) catch return;
+        var pdir = self.vdir.openDir(self.io, "packs", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
         defer pdir.close(self.io);
         var names: std.ArrayList([]u8) = .empty;
         defer {
@@ -737,12 +772,18 @@ pub const Store = struct {
             names.deinit(self.allocator);
         }
         var it = pdir.iterate();
-        while (it.next(self.io) catch null) |ent| {
+        while (try it.next(self.io)) |ent| {
             if (ent.kind != .file) continue;
-            const copy = self.allocator.dupe(u8, ent.name) catch continue;
-            names.append(self.allocator, copy) catch self.allocator.free(copy);
+            const copy = try self.allocator.dupe(u8, ent.name);
+            errdefer self.allocator.free(copy);
+            try names.append(self.allocator, copy);
         }
-        for (names.items) |nm| pdir.deleteFile(self.io, nm) catch {};
+        for (names.items) |nm| {
+            pdir.deleteFile(self.io, nm) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+        }
     }
 
     fn writeFormatFile(self: *Store, header: *const [FORMAT_HEADER_BYTES]u8) !void {
@@ -754,6 +795,7 @@ pub const Store = struct {
             if (self.opts.sync_journal) try fullSync(f.handle);
         }
         try self.vdir.rename("format.tmp", self.vdir, "format", self.io);
+        if (self.opts.sync_journal) try fullSync(self.vdir.handle);
     }
 
     pub fn lock(self: *Store) void {
@@ -781,9 +823,14 @@ pub const Store = struct {
     /// then sets its logical length to `len`. Unchanged leading `BYTE_BLOCK` blocks are deduplicated
     /// in pack storage and skipped via `keep` in the journal record.
     pub fn writeAt(self: *Store, path: []const u8, truncate: bool, off: u64, bytes: []const u8, len: u64) !void {
+        if (self.opts.read_only) return error.AccessDenied;
+        if (self.isBroken()) return error.VfsBroken;
         const a = self.allocator;
         const end = std.math.add(u64, off, bytes.len) catch return error.Overflow;
-        const buf = try a.alloc(u8, @intCast(@max(len, end)));
+        const cap = std.math.cast(usize, @max(len, end)) orelse return error.Overflow;
+        const out_len = std.math.cast(usize, len) orelse return error.Overflow;
+        const off_usize = std.math.cast(usize, off) orelse return error.Overflow;
+        const buf = try a.alloc(u8, cap);
         defer a.free(buf);
         @memset(buf, 0);
         if (!truncate) {
@@ -796,8 +843,8 @@ pub const Store = struct {
                 @memcpy(buf[0..@min(prev.len, buf.len)], prev[0..@min(prev.len, buf.len)]);
             }
         }
-        @memcpy(buf[@intCast(off)..][0..bytes.len], bytes);
-        try self.writeBytes(path, .meta, buf[0..@intCast(len)]);
+        @memcpy(buf[off_usize..][0..bytes.len], bytes);
+        try self.writeBytes(path, .meta, buf[0..out_len]);
     }
 
     pub fn publish(self: *Store, t: Ticket) !Landed {
@@ -903,6 +950,7 @@ pub const Store = struct {
         defer self.unlock();
         if (self.isBroken()) return error.VfsBroken;
         const st = self.tickets.getPtr(id) orelse return error.UnknownTicket;
+        if (st.hashed != null) return error.NotAppended;
         st.hashed = .{ .payload = payload, .addrs = addrs };
     }
 
@@ -1589,16 +1637,35 @@ pub const Store = struct {
                 continue;
             }
             const use = self.usePack(h.pack) catch break;
+            const flen = use.file.length(self.io) catch {
+                self.releasePack(use);
+                break;
+            };
             done += 1;
-            const err = punchHole(use.file, h.off, h.len);
+            const h_end = h.off + h.len;
+            if (h.off >= flen) {
+                // Dead run past EOF (e.g. unplaced before fill or truncated pack): already unallocated on disk.
+                self.releasePack(use);
+                p.?.holes += h.len;
+                continue;
+            }
+            const punch_end = if (h_end <= flen) h_end else pageDown(flen);
+            const past_eof: u64 = if (h_end > flen) h_end - flen else 0;
+            if (punch_end <= h.off) {
+                self.releasePack(use);
+                p.?.holes += past_eof;
+                continue;
+            }
+            const punch_len = punch_end - h.off;
+            const err = punchHole(use.file, h.off, punch_len);
             self.releasePack(use);
             if (err != .SUCCESS) {
                 self.holes_refused = true;
                 log.warn("  [prefix-store] volume refused F_PUNCHHOLE ({s}): dead bytes will free on pack drop\n", .{@tagName(err)});
                 continue;
             }
-            p.?.holes += h.len;
-            freed += h.len;
+            p.?.holes += punch_len + past_eof;
+            freed += punch_len;
         }
         const left = self.holes.items.len - done;
         std.mem.copyForwards(Hole, self.holes.items[0..left], self.holes.items[done..]);
@@ -1629,7 +1696,9 @@ pub const Store = struct {
     // ------------------------------------------------------------ test seams
 
     pub fn testPackOpen(self: *Store, id: u32) bool {
-        for (self.files.slots) |s| if (s) |sl| if (sl.id == id) return true;
+        self.files.mutex.lockUncancelable(self.io);
+        defer self.files.mutex.unlock(self.io);
+        for (self.files.slots) |s| if (s) |sl| if (sl.id == id and !sl.dropped) return true;
         return false;
     }
 
@@ -1864,7 +1933,7 @@ pub const Store = struct {
             const got = if (make)
                 self.vdir.createFile(self.io, name, .{ .read = true, .truncate = true })
             else
-                self.vdir.openFile(self.io, name, .{ .mode = if (self.opts.read_only) .read_only else .read_write });
+                self.vdir.openFile(self.io, name, .{ .mode = if (self.opts.read_only) .read_only else .read_write, .follow_symlinks = false });
             return got catch |e| {
                 if (e != error.ProcessFdQuotaExceeded or retried or self.closeLru() == null) return e;
                 retried = true;
@@ -1969,6 +2038,7 @@ pub const Store = struct {
             hi = kv.value;
             _ = p.dead.by_end.remove(hi);
         }
+        if (p.dead.by_start.contains(lo) or p.dead.by_end.contains(hi)) return;
         p.dead.by_start.putAssumeCapacityNoClobber(lo, hi);
         p.dead.by_end.putAssumeCapacityNoClobber(hi, lo);
         if (self.holes_refused) return;
@@ -2007,11 +2077,23 @@ pub const Store = struct {
                 continue;
             }
             const limit: u32 = @intCast(@min(p.size, std.math.maxInt(u32)));
-            var at: u32 = 0;
+            const pack_start = i;
+            var overlap = false;
+            var scan_at: u32 = 0;
             while (i < spans.len and spans[i].pack == id) : (i += 1) {
-                const lo = @min(spans[i].off, limit);
+                if (spans[i].off < scan_at) overlap = true;
+                scan_at = @max(scan_at, @min(spans[i].end, limit));
+            }
+            if (overlap) {
+                self.holes_refused = true;
+                log.warn("  [prefix-store] pack {d} has overlapping live extents: disabling F_PUNCHHOLE\n", .{id});
+                continue;
+            }
+            var at: u32 = 0;
+            for (spans[pack_start..i]) |sp| {
+                const lo = @min(sp.off, limit);
                 if (lo > at) self.markDead(id, at, lo - at);
-                at = @max(at, @min(spans[i].end, limit));
+                at = @max(at, @min(sp.end, limit));
             }
             if (limit > at) self.markDead(id, at, limit - at);
         }
@@ -2200,6 +2282,7 @@ pub const Store = struct {
                     break :blk &n.blobs;
                 };
                 if (dst_map.contains(s.to_key)) return error.VfsCorrupt;
+                if (src.refs == std.math.maxInt(u32)) return error.VfsCorrupt;
                 const owned_key = try a.dupe(u8, s.to_key);
                 errdefer a.free(owned_key);
                 try dst_map.put(a, owned_key, src);
@@ -2278,9 +2361,12 @@ pub const Store = struct {
         const a = self.allocator;
         const end: u64 = @as(u64, r.off) + r.ext.len;
         if (r.ext.len == 0 or end > std.math.maxInt(u32)) return error.VfsCorrupt;
+        if (self.blocks.get(r.ext.key())) |existing| {
+            if (existing.pack != r.pack or existing.off != r.off or existing.kind != r.kind) return error.VfsCorrupt;
+            return;
+        }
         const seen = try self.seen_end.getOrPutValue(a, r.pack, 0);
         seen.value_ptr.* = @max(seen.value_ptr.*, end);
-        if (self.blocks.contains(r.ext.key())) return;
         _ = try self.packs.getOrPutValue(a, r.pack, .{});
         try self.blocks.put(a, r.ext.key(), .{ .pack = r.pack, .off = r.off, .kind = r.kind, .refs = 0, .verified = false });
         self.next_pack = @max(self.next_pack, r.pack +| 1);
@@ -2316,6 +2402,7 @@ pub const Store = struct {
             if (self.opts.sync_journal) try fullSync(f.handle);
         }
         try self.vdir.rename("snapshot.tmp", self.vdir, "snapshot", self.io);
+        if (self.opts.sync_journal) try fullSync(self.vdir.handle);
         self.snapshot_len = e.list.items.len;
         try j.setLength(self.io, 0);
         if (self.opts.sync_journal) try fullSync(j.handle);
@@ -2384,18 +2471,23 @@ pub const Store = struct {
             else => return err,
         }
 
-        const jbytes = self.vdir.readFileAlloc(self.io, "journal", a, .limited(1 << 32)) catch |err| switch (err) {
-            error.FileNotFound => if (ro) return else return err,
+        const jbytes_opt: ?[]u8 = self.vdir.readFileAlloc(self.io, "journal", a, .limited(1 << 32)) catch |err| switch (err) {
+            error.FileNotFound => if (ro) null else return err,
             else => return err,
         };
-        defer a.free(jbytes);
-        const r = try self.replayFramesLenient(jbytes, applied);
-        if (r.valid < jbytes.len) {
-            self.recovered.journal_torn_bytes = jbytes.len - r.valid;
-            if (!ro) try self.journal.?.setLength(self.io, r.valid);
+        defer if (jbytes_opt) |jb| a.free(jb);
+        if (jbytes_opt) |jbytes| {
+            const r = try self.replayFramesLenient(jbytes, applied, false);
+            if (r.valid < jbytes.len) {
+                self.recovered.journal_torn_bytes = jbytes.len - r.valid;
+                if (!ro) try self.journal.?.setLength(self.io, r.valid);
+            }
+            self.journal_len = r.valid;
+            self.seq = @max(applied, r.last_seq);
+        } else {
+            self.journal_len = 0;
+            self.seq = applied;
         }
-        self.journal_len = r.valid;
-        self.seq = @max(applied, r.last_seq);
         try self.attachPacks();
         self.seen_end.clearAndFree(a);
     }
@@ -2404,18 +2496,46 @@ pub const Store = struct {
     const Lenient = struct { valid: usize, last_seq: u64, saw_state: bool };
 
     fn replayFramesStrict(self: *Store, bytes: []const u8) !Replayed {
-        const r = try self.replayFramesLenient(bytes, 0);
+        const r = try self.replayFramesLenient(bytes, 0, true);
         if (r.valid != bytes.len or !r.saw_state) return error.VfsCorrupt;
+        if (try self.hasOverlappingLiveBlocks()) return error.VfsCorrupt;
         return .{ .valid = r.valid, .last_seq = r.last_seq };
     }
 
-    fn replayFramesLenient(self: *Store, bytes: []const u8, skip_upto: u64) !Lenient {
+    fn hasOverlappingLiveBlocks(self: *const Store) !bool {
+        const count = self.blocks.count();
+        if (count <= 1) return false;
+        const Span = struct {
+            pack: u32,
+            off: u32,
+            end: u32,
+            fn less(_: void, x: @This(), y: @This()) bool {
+                return x.pack < y.pack or (x.pack == y.pack and x.off < y.off);
+            }
+        };
+        const spans = try self.allocator.alloc(Span, count);
+        defer self.allocator.free(spans);
+        var it = self.blocks.iterator();
+        var n: usize = 0;
+        while (it.next()) |kv| : (n += 1) {
+            spans[n] = .{ .pack = kv.value_ptr.pack, .off = kv.value_ptr.off, .end = kv.value_ptr.off +| kv.key_ptr.len };
+        }
+        std.mem.sort(Span, spans, {}, Span.less);
+        for (1..spans.len) |i| {
+            if (spans[i].pack == spans[i - 1].pack and spans[i].off < spans[i - 1].end) return true;
+        }
+        return false;
+    }
+
+    fn replayFramesLenient(self: *Store, bytes: []const u8, skip_upto: u64, is_snapshot: bool) !Lenient {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         var pos: usize = 0;
         var last_seq = skip_upto;
+        var prev_journal_seq: u64 = 0;
         var saw_state = false;
         while (pos + FRAME_HEAD <= bytes.len) {
+            if (is_snapshot and saw_state) break;
             const len = std.mem.readInt(u32, bytes[pos..][0..4], .little);
             const want = std.mem.readInt(u64, bytes[pos + 4 ..][0..8], .little);
             if (len > bytes.len - pos - FRAME_HEAD) break;
@@ -2426,7 +2546,18 @@ pub const Store = struct {
                 if (err == error.OutOfMemory) return err;
                 break;
             };
-            if (skip_upto == 0 or d.seq > skip_upto) {
+            if (!is_snapshot) {
+                if (d.rec == .state or d.seq == 0 or d.seq <= prev_journal_seq) break;
+                if (d.seq > skip_upto) {
+                    self.apply(d.rec) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        break;
+                    };
+                    last_seq = d.seq;
+                }
+                prev_journal_seq = d.seq;
+            } else {
+                if (d.rec == .state and d.rec.state.last_seq != d.seq) break;
                 self.apply(d.rec) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     break;
@@ -2460,7 +2591,7 @@ pub const Store = struct {
     fn attachPacks(self: *Store) !void {
         const a = self.allocator;
         const ro = self.opts.read_only;
-        var pdir = self.vdir.openDir(self.io, "packs", .{ .iterate = true }) catch |err| switch (err) {
+        var pdir = self.vdir.openDir(self.io, "packs", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => if (ro) return else return err,
             else => return err,
         };
@@ -2475,7 +2606,7 @@ pub const Store = struct {
                 if (!ro) try stray.append(a, id);
                 continue;
             };
-            const f = pdir.openFile(self.io, ent.name, .{ .mode = if (ro) .read_only else .read_write }) catch |err| switch (err) {
+            const f = pdir.openFile(self.io, ent.name, .{ .mode = if (ro) .read_only else .read_write, .follow_symlinks = false }) catch |err| switch (err) {
                 error.FileNotFound => if (ro) continue else return err,
                 else => return err,
             };

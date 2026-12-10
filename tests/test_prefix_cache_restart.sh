@@ -248,13 +248,13 @@ if [ "$FD_ARM" = 1 ]; then
         # chunk's blocks while the server is down, then a fresh boot's first read of them finds it.
         sushi_stop 0
         python3 -I - "$CACHE" <<'PY'
-# Replays the layer's snapshot and journal (prefix_vfs.zig frames) to the block refs of each file, then flips one
-# byte in every block of the longest record's c000002.safetensors.
+# Replays the layer's snapshot and journal (src/prefix/store.zig v2 frames) to the block refs of each blob, then
+# flips one byte in every block of the longest record's c000002.safetensors.
 import struct
 import sys
 from pathlib import Path
 
-TAGS = {1: "mkdir", 2: "put", 3: "edit", 4: "link", 5: "unlink", 6: "rename", 7: "deltree", 8: "touch", 9: "state"}
+TAGS = {1: "create_ns", 2: "put", 3: "share", 4: "delete", 5: "delete_ns", 6: "touch", 7: "state"}
 
 
 class Dec:
@@ -284,6 +284,10 @@ class Dec:
         return keep, out
 
 
+def join_key(ns, key):
+    return f"{ns}/{key}" if ns else key
+
+
 def frames(data):
     pos = 0
     while pos + 12 <= len(data):
@@ -300,27 +304,31 @@ def replay(vdir):
     def apply(payload):
         d = Dec(payload)
         tag, seq = TAGS[d.int("B")], d.int("Q")
-        if tag in ("put", "edit"):
-            path = d.str()
-            if tag == "put":
-                d.int("Q")
-                d.int("q")
-                d.int("B")
-            else:
-                d.int("q")
+        if tag == "create_ns":
+            d.str()
+        elif tag == "put":
+            path = join_key(d.str(), d.str())
+            d.int("Q")
+            d.int("q")
+            d.int("B")
             keep, refs = d.refs()
             files[path] = files.get(path, [])[:keep] + refs
-        elif tag == "link":
-            a, b = d.str(), d.str()
+        elif tag == "share":
+            a = join_key(d.str(), d.str())
+            b = join_key(d.str(), d.str())
             files[b] = list(files.get(a, []))
-        elif tag == "rename":
-            a, b = d.str(), d.str()
-            for k in [k for k in files if k == a or k.startswith(a + "/")]:
-                files[b + k[len(a):]] = files.pop(k)
-        elif tag in ("unlink", "deltree"):
-            p = d.str()
-            for k in [k for k in files if k == p or k.startswith(p + "/")]:
+        elif tag == "delete":
+            p = join_key(d.str(), d.str())
+            files.pop(p, None)
+        elif tag == "delete_ns":
+            ns = d.str()
+            prefix = ns + "/"
+            for k in [k for k in files if k.startswith(prefix)]:
                 del files[k]
+        elif tag == "touch":
+            d.str()
+            d.str()
+            d.int("q")
         elif tag == "state":
             d.int("Q")
             d.int("q")
@@ -332,11 +340,13 @@ def replay(vdir):
         for f in frames(snap.read_bytes()):
             applied = max(applied, apply(f))
     last = applied
-    for f in frames((vdir / "journal").read_bytes()):
-        d = Dec(f)
-        d.int("B")
-        if d.int("Q") > last:
-            apply(f)
+    jpath = vdir / "journal"
+    if jpath.exists():
+        for f in frames(jpath.read_bytes()):
+            d = Dec(f)
+            d.int("B")
+            if d.int("Q") > last:
+                apply(f)
     return files
 
 
