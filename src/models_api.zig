@@ -572,7 +572,7 @@ const ModelRowSnapshot = union(enum) {
 };
 
 /// Renders a captured `ModelRowSnapshot` OUTSIDE `registry.mutex` (performs all disk I/O:
-/// `readStubMeta`, `pack_update.rowFragment`, and `model-settings.json` lookup).
+/// `readStubMetaCached` — stats only on a memo hit —, `pack_update.rowFragment`, and `model-settings.json` lookup).
 fn renderModelSnapshot(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -599,6 +599,7 @@ fn renderModelSnapshot(
             }
             const loop_json = try loopPropsJson(allocator, ready_loop);
             defer allocator.free(loop_json);
+            // Only a row that has not loaded its MTP head asks the disk whether the pack ships one.
             const pack_tail = try std.fmt.allocPrint(allocator, "{s},{s}{s},\"loop\":{s}", .{ s.pack_revision_str, s.defaults_str, pack_update_part, loop_json });
             defer allocator.free(pack_tail);
             return std.fmt.allocPrint(allocator,
@@ -628,7 +629,7 @@ fn renderModelSnapshot(
                 if (s.drafter_loaded) "true" else "false",
                 s.drafter_path_json,
                 if (s.mtp_loaded) "true" else "false",
-                if (s.mtp_loaded or model_discovery.readStubMeta(io, allocator, s.path).has_mtp) "true" else "false",
+                if (s.mtp_loaded or model_discovery.readStubMetaCached(io, allocator, s.path).has_mtp) "true" else "false",
                 s.kv_wire,
                 s.kv_label,
                 s.kv_source,
@@ -658,7 +659,7 @@ fn renderModelSnapshot(
             } else &[_]u8{};
             defer if (err_part.len > 0) allocator.free(err_part);
 
-            const sm = model_discovery.readStubMeta(io, allocator, s.path);
+            const sm = model_discovery.readStubMetaCached(io, allocator, s.path);
             const streaming_geometry = sm.found and sm.hidden_size > 0 and sm.num_hidden_layers > 0 and
                 sm.num_experts > 0 and sm.num_experts_per_tok > 0 and sm.moe_intermediate_size > 0;
             const streaming_precheck = expert_quant.isExpertStreamingArch(s.arch_hint) and streaming_geometry;
@@ -814,7 +815,7 @@ pub fn handleModels(allocator: std.mem.Allocator, stream: *Conn) !void {
     const arena = snap_arena.allocator();
 
     // Snapshot entry metadata in memory under the registry lock, then release before any disk I/O
-    // (`readStubMeta`, `pack_update.rowFragment`, `model-settings.json`) so polls never stall the registry.
+    // (`readStubMetaCached`, `pack_update.rowFragment`, `model-settings.json`) so polls never stall the registry.
     var snaps = std.ArrayList(ModelRowSnapshot).empty;
     var has_stub = false;
     {
@@ -908,6 +909,8 @@ pub fn handleModelsRescan(allocator: std.mem.Allocator, stream: *Conn) !void {
         try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Model rescan failed", 500);
         return;
     };
+    // A rescan means the user changed what is on disk: never serve a memoized stub from before it.
+    model_discovery.clearStubMetaCache(stream.io);
     if (r.added > 0) log.info("[registry] rescan added {d} model(s)\n", .{r.added});
     const body = try std.fmt.allocPrint(allocator, "{{\"added\":{d},\"removed\":{d}}}", .{ r.added, r.removed });
     defer allocator.free(body);
@@ -931,7 +934,7 @@ fn estimateForPreview(
     arch_hint: []const u8,
     streaming_index_complete: bool,
 ) PreviewEstimate {
-    const sm = model_discovery.readStubMeta(io, allocator, path);
+    const sm = model_discovery.readStubMetaCached(io, allocator, path);
     const effective_arch = if (arch_hint.len > 0) arch_hint else sm.modelType();
     const o = settings.lookup(path);
     var probe_cfg = model_mod.ModelConfig{
@@ -2849,6 +2852,70 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "models_api: a stub row reuses its memoized StubMeta and re-reads it when config.json changes" {
+    const a = testing.allocator;
+    const io = testing.io;
+    defer model_discovery.clearStubMetaCache(io);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "m");
+    // Two configs of the SAME size, so only the mtime can tell them apart.
+    const cfg_64 = "{\"model_type\":\"qwen4_exp\",\"hidden_size\":64}";
+    const cfg_99 = "{\"model_type\":\"qwen4_exp\",\"hidden_size\":99}";
+    try testing.expectEqual(cfg_64.len, cfg_99.len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/config.json", .data = cfg_64 });
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+    const model_path = try std.fmt.allocPrint(a, "{s}/m", .{root_abs});
+    defer a.free(model_path);
+
+    const entry = try a.create(LoadedModel);
+    defer a.destroy(entry);
+    entry.* = .{
+        .allocator = a,
+        .id = try a.dupe(u8, "m"),
+        .path = try a.dupe(u8, model_path),
+        .bytes_on_disk = 1 << 20,
+        .arch_hint = .static("qwen4_exp"),
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+    defer {
+        a.free(entry.id);
+        a.free(entry.path);
+    }
+
+    const first = try renderModelEntry(a, io, entry);
+    defer a.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "\"hidden_size\":64") != null);
+
+    // Same size, same mtime: the poll must serve the memo (a re-read would say 99).
+    const before = try tmp.dir.statFile(io, "m/config.json", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/config.json", .data = cfg_99 });
+    try tmp.dir.setTimestamps(io, "m/config.json", .{ .modify_timestamp = .{ .new = before.mtime } });
+    const memo_hit = try renderModelEntry(a, io, entry);
+    defer a.free(memo_hit);
+    try testing.expect(std.mem.indexOf(u8, memo_hit, "\"hidden_size\":64") != null);
+
+    // A real edit invalidates the entry, so the next poll reports the new dims.
+    try tmp.dir.setTimestamps(io, "m/config.json", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = before.mtime.nanoseconds + std.time.ns_per_s } } });
+    const after_edit = try renderModelEntry(a, io, entry);
+    defer a.free(after_edit);
+    try testing.expect(std.mem.indexOf(u8, after_edit, "\"hidden_size\":99") != null);
+}
 
 test "models_api: GET /v1/models and /v1/models/{id} release registry mutex before disk I/O (M-19)" {
     const a = testing.allocator;

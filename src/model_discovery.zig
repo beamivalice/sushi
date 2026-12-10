@@ -22,6 +22,7 @@ const pack_state = @import("pack_state.zig");
 // Only the pure JSON contract predicate is referenced — lazy analysis keeps
 // dflash.zig's mlx FFI out of this filesystem-only module.
 const dflash = @import("dflash.zig");
+const model_settings = @import("model_settings.zig");
 const mtp = @import("mtp.zig");
 const expert_stream_store = @import("expert_stream/store.zig");
 const expert_stream_fixtures = @import("expert_stream_fixtures_test.zig");
@@ -1418,8 +1419,8 @@ pub fn denseMoePrefix(freq: std.json.Value, layers: u32) !u32 {
 
 /// Read `StubMeta` for the model directory at `abs_path` (config.json + a
 /// chat-template-presence check). Best-effort: any I/O / parse failure yields
-/// `.found=false`. Called per unloaded entry from `/v1/models` — cheap (small
-/// JSON files) and that endpoint isn't hot.
+/// `.found=false`. `/v1/models` calls `readStubMetaCached` instead: it re-reads
+/// up to 13 MiB of JSON per unloaded row on a poll loop.
 pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const u8) StubMeta {
     const trimmed = trimTrailingSlash(abs_path);
     const base = std.fs.path.basename(trimmed);
@@ -1429,7 +1430,185 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
     defer parent_dir.close(io);
     var dir = parent_dir.openDir(io, base, .{}) catch return .{};
     defer dir.close(io);
+    return readStubMetaInDir(io, allocator, trimmed, dir);
+}
 
+/// Every file `readStubMeta` inspects, in the order the fingerprint lists them.
+/// An edit to ANY of them must miss the cache, so this list and the readers in
+/// `readStubMeta` / `hasChatTemplate` / `mtp.dirAdvertisesMtp` move together.
+pub const stub_meta_files = [_][]const u8{
+    "config.json",
+    "tokenizer_config.json",
+    "generation_config.json",
+    "chat_template.jinja",
+    "tokenizer-compat/chat_template.jinja",
+    "model.safetensors.index.json",
+};
+
+/// `(present, size, mtime, inode)` of one file a stub's meta depends on.
+/// `present` separates "no file" from "a file that is empty" — a created file
+/// misses. `inode` catches an atomic rename-over (same size and mtime, new file).
+const StubFileStat = struct { present: bool = false, size: u64 = 0, mtime_ns: i128 = 0, inode: u64 = 0 };
+
+fn stubFileStat(st: std.Io.File.Stat) StubFileStat {
+    return .{ .present = st.kind == .file, .size = st.size, .mtime_ns = st.mtime.nanoseconds, .inode = @intCast(st.inode) };
+}
+
+/// A stat fingerprint: one `stub_meta_files` stat each, plus the global
+/// `~/.sushi/model-settings.json` (its `yarn_factor` shapes `context_cap` and
+/// `max_position_embeddings` through `model_parse.parseConfigText`, so ANY
+/// settings write must miss). Two equal fingerprints mean the same bytes would
+/// be read, so the parsed meta is reused.
+pub const StubMetaFingerprint = struct {
+    files: [stub_meta_files.len]StubFileStat = @splat(.{}),
+    settings: StubFileStat = .{},
+
+    pub fn eql(a: *const StubMetaFingerprint, b: *const StubMetaFingerprint) bool {
+        for (a.files, b.files) |x, y| if (!std.meta.eql(x, y)) return false;
+        return std.meta.eql(a.settings, b.settings);
+    }
+};
+
+/// The stat fingerprint of the files `readStubMeta` would read in `dir`.
+/// `dir.statFile` follows symlinks, so an HF Hub snapshot's symlinked blobs
+/// fingerprint the blob itself (a regular file) and stay memoizable.
+fn stubMetaFileStats(io: std.Io, dir: std.Io.Dir) StubMetaFingerprint {
+    var fp: StubMetaFingerprint = .{};
+    for (stub_meta_files, &fp.files) |rel, *out| {
+        if (dir.statFile(io, rel, .{})) |st| out.* = stubFileStat(st) else |_| {}
+    }
+    var settings_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const settings_path = model_settings.defaultPath(&settings_buf);
+    if (settings_path.len > 0) {
+        if (std.Io.Dir.cwd().statFile(io, settings_path, .{})) |st| fp.settings = stubFileStat(st) else |_| {}
+    }
+    return fp;
+}
+
+const StubMetaCacheEntry = struct {
+    /// `path` the entry was read for (`trimTrailingSlash`d), owned.
+    key: []const u8,
+    fp: StubMetaFingerprint,
+    meta: StubMeta,
+};
+
+/// Thread-safe, bounded (oldest-entry eviction) `readStubMeta` memo. `/v1/models` is polled
+/// continuously (WebUI, Board, Settings tab), and every poll re-read and
+/// re-parsed config.json / tokenizer_config.json / generation_config.json /
+/// the chat templates / the safetensors index for EVERY unloaded row. The
+/// fingerprint (`stub_meta_files` stats) turns that into a handful of stats.
+///
+/// `put` owns a copy of `key`; `get` hands back a copy of the flat `StubMeta`
+/// (its model type lives in an inline buffer, so a value copy is complete).
+/// Evicting an entry frees its key through the same allocator.
+pub const StubMetaCache = struct {
+    pub const capacity: usize = 256;
+
+    mu: std.Io.Mutex = .init,
+    entries: std.ArrayList(StubMetaCacheEntry) = .empty,
+
+    pub fn deinit(self: *StubMetaCache, allocator: std.mem.Allocator, io: std.Io) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.deinitLocked(allocator);
+    }
+
+    fn deinitLocked(self: *StubMetaCache, allocator: std.mem.Allocator) void {
+        for (self.entries.items) |e| allocator.free(e.key);
+        self.entries.deinit(allocator);
+        self.entries = .empty;
+    }
+
+    /// The cached meta for `key` at this fingerprint, or null. Read-only: the
+    /// returned copy is the caller's, the entry stays owned by the cache.
+    pub fn get(self: *StubMetaCache, io: std.Io, key: []const u8, fp: *const StubMetaFingerprint) ?StubMeta {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        for (self.entries.items) |e| {
+            if (std.mem.eql(u8, e.key, key) and e.fp.eql(fp)) return e.meta;
+        }
+        return null;
+    }
+
+    /// Stores `meta` for `key`/`fp`. Every fallible step (key copy, capacity
+    /// reserve) runs BEFORE any existing entry is touched, so on failure the
+    /// cache keeps all its entries and the caller's meta is untouched. A full
+    /// cache evicts only its oldest entry.
+    pub fn put(self: *StubMetaCache, allocator: std.mem.Allocator, io: std.Io, key: []const u8, fp: StubMetaFingerprint, meta: StubMeta) !void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        // A same-path entry under another fingerprint is stale: drop it in place.
+        for (self.entries.items, 0..) |e, i| {
+            if (std.mem.eql(u8, e.key, key)) {
+                self.entries.items[i].fp = fp;
+                self.entries.items[i].meta = meta;
+                return;
+            }
+        }
+        const key_copy = try allocator.dupe(u8, key);
+        errdefer allocator.free(key_copy);
+        const full = self.entries.items.len >= capacity;
+        // Full: evicting one entry frees a slot, so nothing more to reserve.
+        if (!full) try self.entries.ensureUnusedCapacity(allocator, 1);
+        if (full) {
+            allocator.free(self.entries.items[0].key);
+            _ = self.entries.orderedRemove(0);
+        }
+        self.entries.appendAssumeCapacity(.{ .key = key_copy, .fp = fp, .meta = meta });
+    }
+};
+
+/// The process-wide memo. The empty default needs no allocator, so no `init` step.
+var stub_meta_cache: StubMetaCache = .{};
+
+/// The memo's own allocator: it outlives every request arena, and `smp_allocator`
+/// keeps a cache hit off a per-thread allocator's lock.
+const stub_meta_cache_gpa = std.heap.smp_allocator;
+
+/// The memo, for tests.
+pub fn stubMetaCache() *StubMetaCache {
+    return &stub_meta_cache;
+}
+
+/// Forgets every memoized stub (the entries' dirs may be gone or rewritten):
+/// `handleModelsRescan` and a settings change call this.
+pub fn clearStubMetaCache(io: std.Io) void {
+    stub_meta_cache.deinit(stub_meta_cache_gpa, io);
+}
+
+/// `readStubMeta`, memoized: when the `stub_meta_files` stats match the cached
+/// fingerprint, NO file is opened and NO JSON is parsed. A path that cannot be
+/// opened at all is not cached (it may be created at any moment).
+pub fn readStubMetaCached(io: std.Io, allocator: std.mem.Allocator, abs_path: []const u8) StubMeta {
+    const trimmed = trimTrailingSlash(abs_path);
+    const base = std.fs.path.basename(trimmed);
+    const parent = std.fs.path.dirname(trimmed) orelse return .{};
+    if (base.len == 0 or parent.len == 0) return .{};
+    var parent_dir = std.Io.Dir.openDirAbsolute(io, parent, .{}) catch return .{};
+    defer parent_dir.close(io);
+    var dir = parent_dir.openDir(io, base, .{}) catch return .{};
+    defer dir.close(io);
+    const fp = stubMetaFileStats(io, dir);
+    // A config.json that is not a regular file once symlinks are followed (a FIFO
+    // a test streams through, a dangling link) is re-read every time: its bytes
+    // are not reusable. A symlink to a regular file (HF Hub blobs) is memoized.
+    const memoizable = fp.files[0].present;
+    if (memoizable) {
+        if (stub_meta_cache.get(io, trimmed, &fp)) |hit| return hit;
+    }
+    const meta = readStubMetaInDir(io, allocator, trimmed, dir);
+    // Only a readable config.json is worth memoizing; `found` is false for a
+    // missing, unreadable or unparseable one, and those may heal at any moment.
+    if (memoizable and meta.found) {
+        stub_meta_cache.put(stub_meta_cache_gpa, io, trimmed, fp, meta) catch {};
+    }
+    return meta;
+}
+
+/// `readStubMeta` over an already-open model dir (`abs_path` is only passed to
+/// the settings-aware config parse, which reads `~/.sushi/model-settings.json`).
+fn readStubMetaInDir(io: std.Io, allocator: std.mem.Allocator, abs_path: []const u8, dir: std.Io.Dir) StubMeta {
+    const trimmed = trimTrailingSlash(abs_path);
     var file = dir.openFile(io, "config.json", .{}) catch return .{};
     defer file.close(io);
     var rbuf: [4096]u8 = undefined;
@@ -2271,6 +2450,146 @@ test "readStubMeta frees the config it parses for the context cap, pack revision
     defer allocator.free(model_dir);
 
     try std.testing.expect(readStubMeta(io, allocator, model_dir).context_cap > 0);
+}
+
+test "readStubMetaCached serves a memo hit and misses when ANY file it reads changes" {
+    try test_note.needArchs(&.{"qwen4"});
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    defer clearStubMetaCache(io);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "m");
+    // Two configs of the SAME size: swapping them under an unchanged mtime must
+    // still serve the memoized meta — the only way that happens is no re-parse.
+    const cfg_64 = "{\"model_type\":\"qwen4_exp\",\"hidden_size\":64}";
+    const cfg_99 = "{\"model_type\":\"qwen4_exp\",\"hidden_size\":99}";
+    try testing.expectEqual(cfg_64.len, cfg_99.len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/config.json", .data = cfg_64 });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    const model_dir = try std.fmt.allocPrint(allocator, "{s}/m", .{path_buf[0..root_len]});
+    defer allocator.free(model_dir);
+
+    try testing.expect(readStubMetaCached(io, allocator, model_dir).found);
+    try testing.expectEqual(@as(u32, 64), readStubMetaCached(io, allocator, model_dir).hidden_size);
+
+    const before = try tmp.dir.statFile(io, "m/config.json", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/config.json", .data = cfg_99 });
+    try tmp.dir.setTimestamps(io, "m/config.json", .{ .modify_timestamp = .{ .new = before.mtime } });
+    // Fingerprint unchanged ⇒ cached meta, and the uncached read proves the file now says 99.
+    try testing.expectEqual(@as(u32, 64), readStubMetaCached(io, allocator, model_dir).hidden_size);
+    try testing.expectEqual(@as(u32, 99), readStubMeta(io, allocator, model_dir).hidden_size);
+
+    // A real edit moves the mtime and misses.
+    try tmp.dir.setTimestamps(io, "m/config.json", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = before.mtime.nanoseconds + std.time.ns_per_s } } });
+    try testing.expectEqual(@as(u32, 99), readStubMetaCached(io, allocator, model_dir).hidden_size);
+
+    // Every other file the fingerprint covers invalidates too.
+    try testing.expect(!readStubMetaCached(io, allocator, model_dir).has_mtp);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/model.safetensors.index.json", .data =
+        \\{"weight_map":{"mtp.fc_hidden.weight":"model-00002.safetensors"}}
+    });
+    try testing.expect(readStubMetaCached(io, allocator, model_dir).has_mtp);
+
+    try testing.expectEqual(@as(?bool, null), readStubMetaCached(io, allocator, model_dir).enable_thinking);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/generation_config.json", .data =
+        \\{"default_chat_template_kwargs":{"enable_thinking":true}}
+    });
+    try testing.expectEqual(@as(?bool, true), readStubMetaCached(io, allocator, model_dir).enable_thinking);
+}
+
+test "readStubMetaCached answers a missing or corrupt dir exactly as the uncached read" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    defer clearStubMetaCache(io);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "m");
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    const model_dir = try std.fmt.allocPrint(allocator, "{s}/m", .{path_buf[0..root_len]});
+    defer allocator.free(model_dir);
+    const gone_dir = try std.fmt.allocPrint(allocator, "{s}/nope", .{path_buf[0..root_len]});
+    defer allocator.free(gone_dir);
+
+    // A dir that is not there yet: no entry is memoized, so creating it reads it.
+    try testing.expect(!readStubMetaCached(io, allocator, gone_dir).found);
+    try testing.expect(!readStubMeta(io, allocator, gone_dir).found);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/config.json", .data = "{\"model_type\":\"qwen4_exp\",\"hidden_size\":64}" });
+    try testing.expect(readStubMetaCached(io, allocator, model_dir).found);
+
+    // A corrupt config.json: both reads say not-found, and the cache keeps nothing
+    // for it (the dir may heal at any moment).
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/config.json", .data = "not json" });
+    const cached = readStubMetaCached(io, allocator, model_dir);
+    const uncached = readStubMeta(io, allocator, model_dir);
+    try testing.expect(!cached.found and !uncached.found);
+    try testing.expectEqual(uncached.hidden_size, cached.hidden_size);
+    try testing.expectEqual(uncached.has_mtp, cached.has_mtp);
+
+    // A config.json that disappears: both reads say not-found again.
+    try tmp.dir.deleteFile(io, "m/config.json");
+    try testing.expect(!readStubMetaCached(io, allocator, model_dir).found);
+    try testing.expect(!readStubMeta(io, allocator, model_dir).found);
+}
+
+test "StubMetaCache bounds itself at capacity and replaces a stale entry in place" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const cap = StubMetaCache.capacity;
+    var cache: StubMetaCache = .{};
+    defer cache.deinit(allocator, io);
+    const fp: StubMetaFingerprint = .{};
+    var key_buf: [32]u8 = undefined;
+
+    var i: u32 = 0;
+    while (i < cap + 3) : (i += 1) {
+        const key = try std.fmt.bufPrint(&key_buf, "/models/m{d}", .{i});
+        try cache.put(allocator, io, key, fp, .{ .found = true, .hidden_size = i });
+    }
+    try testing.expectEqual(cap, cache.entries.items.len);
+    // A full cache evicts its oldest entries one at a time: the newest `cap` stay, the 3 oldest are gone.
+    var last_buf: [32]u8 = undefined;
+    const last = try std.fmt.bufPrint(&last_buf, "/models/m{d}", .{cap + 2});
+    try testing.expectEqual(@as(u32, cap + 2), cache.get(io, last, &fp).?.hidden_size);
+    try testing.expect(cache.get(io, "/models/m0", &fp) == null);
+    try testing.expect(cache.get(io, "/models/m2", &fp) == null);
+    try testing.expectEqual(@as(u32, 3), cache.get(io, "/models/m3", &fp).?.hidden_size);
+
+    // Another fingerprint of the same path misses, and re-putting replaces it in place.
+    var other: StubMetaFingerprint = .{};
+    other.files[0] = .{ .present = true, .size = 7, .mtime_ns = 9 };
+    try testing.expect(cache.get(io, last, &other) == null);
+    try cache.put(allocator, io, last, other, .{ .found = true, .hidden_size = 4096 });
+    try testing.expectEqual(cap, cache.entries.items.len);
+    try testing.expectEqual(@as(u32, 4096), cache.get(io, last, &other).?.hidden_size);
+}
+
+test "StubMetaCache keeps every entry when an insert runs out of memory" {
+    const io = std.testing.io;
+    var cache: StubMetaCache = .{};
+    defer cache.deinit(std.testing.allocator, io);
+    const fp: StubMetaFingerprint = .{};
+    var key_buf: [32]u8 = undefined;
+    var i: u32 = 0;
+    while (i < StubMetaCache.capacity) : (i += 1) {
+        const key = try std.fmt.bufPrint(&key_buf, "/models/m{d}", .{i});
+        try cache.put(std.testing.allocator, io, key, fp, .{ .found = true, .hidden_size = i });
+    }
+    // A full cache whose next key copy fails: nothing may be evicted.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, cache.put(failing.allocator(), io, "/models/new", fp, .{ .found = true }));
+    try std.testing.expectEqual(StubMetaCache.capacity, cache.entries.items.len);
+    try std.testing.expectEqual(@as(u32, 0), cache.get(io, "/models/m0", &fp).?.hidden_size);
+}
+
+test "StubMetaFingerprint misses when only model-settings.json changed" {
+    const a: StubMetaFingerprint = .{};
+    var b: StubMetaFingerprint = .{};
+    try std.testing.expect(a.eql(&b));
+    b.settings = .{ .present = true, .size = 40, .mtime_ns = 5, .inode = 9 };
+    try std.testing.expect(!a.eql(&b));
 }
 
 test "discovery skips a config.json whose root is not an object and drops a size past u32" {
