@@ -32,23 +32,26 @@ pub const StqExperts = struct {
         /// Los expertos del subconjunto en cache (orden del `Ragged` actual), o `null` si `cur` es la
         /// capa entera.
         cur_experts: ?[]const u32 = null,
-    /// Cache LRU multi-capa (`LayerSlabCache`), inicializada perezosamente en el primer acceso a
-    /// cada capa para que los tests de 1 capa no alojen las 48.
-    caches: [inkling2_config.max_layers]?inkling2_experts.LayerSlabCache = @splat(null),
-    /// Fallback de prefill cuando `uniq.len > cache.slots`; liberado antes del siguiente spill y en
-    /// `deinit`.
-    spill: ?exl3.Ragged = null,
-    /// Slabs por capa (`SUSHI_INKLING2_CACHE_SLOTS`, default 192).
-    cache_slots: u32 = 192,
+        /// Cache LRU multi-capa (`LayerSlabCache`), inicializada perezosamente en el primer acceso a
+        /// cada capa para que los tests de 1 capa no alojen las 48.
+        caches: [inkling2_config.max_layers]?inkling2_experts.LayerSlabCache = @splat(null),
+        /// Capas residentes completas (cuando `cache_slots >= n_experts`): cada capa se carga una
+        /// sola vez con `loadLayerExperts` y permanece en GPU sin LRU ni copia de picks al host.
+        resident: [inkling2_config.max_layers]?exl3.Ragged = @splat(null),
+        /// Fallback de prefill cuando `uniq.len > cache.slots`; liberado antes del siguiente spill y en
+        /// `deinit`.
+        spill: ?exl3.Ragged = null,
+        /// Slabs por capa (`SUSHI_INKLING2_CACHE_SLOTS`, default 192).
+        cache_slots: u32 = 192,
     };
 
-/// Slabs por capa del `LayerSlabCache`: `SUSHI_INKLING2_CACHE_SLOTS` si es un entero valido >= 8,
-/// si no 192 (default, ~50% de los 384 expertos residentes por capa).
-fn cacheSlotsFromEnv() u32 {
-    const raw = std.c.getenv("SUSHI_INKLING2_CACHE_SLOTS") orelse return 192;
-    const n = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch return 192;
-    return if (n >= 8) n else 192;
-}
+    /// Slabs por capa del `LayerSlabCache`: `SUSHI_INKLING2_CACHE_SLOTS` si es un entero valido >= 8,
+    /// si no 192 (default, ~50% de los 384 expertos residentes por capa).
+    fn cacheSlotsFromEnv() u32 {
+        const raw = std.c.getenv("SUSHI_INKLING2_CACHE_SLOTS") orelse return 192;
+        const n = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch return 192;
+        return if (n >= 8) n else 192;
+    }
 
     pub fn init(gpa: std.mem.Allocator, pack: []const u8) !*StqExperts {
         const self = try gpa.create(StqExperts);
@@ -56,7 +59,7 @@ fn cacheSlotsFromEnv() u32 {
         const box = try gpa.create(Box);
         errdefer gpa.destroy(box);
         box.* = .{};
-    box.cache_slots = cacheSlotsFromEnv();
+        box.cache_slots = cacheSlotsFromEnv();
         self.* = .{ .gpa = gpa, .pack_dir = pack, .box = box, .dec = try inkling2_experts.packDecode(pack, 0) };
         return self;
     }
@@ -64,12 +67,30 @@ fn cacheSlotsFromEnv() u32 {
     pub fn deinit(self: *StqExperts) void {
         if (self.box.cur) |*rb| rb.deinit();
         if (self.box.cur_experts) |e| self.gpa.free(e);
-    if (self.box.spill) |*rb| rb.deinit();
-    for (&self.box.caches) |*c| {
-        if (c.*) |*cache| cache.deinit();
-    }
+        if (self.box.spill) |*rb| rb.deinit();
+        for (&self.box.caches) |*c| {
+            if (c.*) |*cache| cache.deinit();
+        }
+        for (&self.box.resident) |*r| {
+            if (r.*) |*rb| rb.deinit();
+        }
         self.gpa.destroy(self.box);
         self.gpa.destroy(self);
+    }
+
+    /// `true` cuando todos los expertos de una capa caben en `cache_slots` y conviene mantener la
+    /// capa entera residente en GPU sin LRU ni copia de picks al host.
+    pub fn isResident(self: *const StqExperts, n_experts: usize) bool {
+        return self.box.cache_slots >= n_experts;
+    }
+
+    /// Carga la capa `l` completa una sola vez (`loadLayerExperts`) y la deja residente en GPU.
+    /// El `Ragged` devuelto pertenece al `StqExperts` hasta `deinit`.
+    pub fn residentLayer(self: *const StqExperts, s: mlx.mlx_stream, l: usize) !*const exl3.Ragged {
+        if (self.box.resident[l] == null) {
+            self.box.resident[l] = try inkling2_experts.loadLayerExperts(self.gpa, s, self.pack_dir, @intCast(l));
+        }
+        return &self.box.resident[l].?;
     }
 
     /// El pack de expertos de la capa `l`: lo carga si no está ya cargado y libera el de la capa
