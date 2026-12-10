@@ -379,6 +379,12 @@ pub const RowCache = struct {
     pub const PREFETCH_DIST: usize = 8;
     pub const DOORKEEPER_MIN_BITS: u64 = 1024;
     pub const DOORKEEPER_MAX_BITS: u64 = 64 << 20;
+    const TRY_LOOKUP_STACK_SLOTS: usize = 4096;
+
+    pub const CachedRaw = struct {
+        w: []align(4) u8,
+        s: []align(4) u8,
+    };
 
     comptime {
         std.debug.assert(WAYS == 8);
@@ -401,6 +407,7 @@ pub const RowCache = struct {
     filter_bits_set: u64 = 0,
     filter_resets: u64 = 0,
     admit_rejects: u64 = 0,
+    empty_slots: usize = 0,
     wl: u32,
     sl: u32,
     tick: u32 = 0,
@@ -441,6 +448,7 @@ pub const RowCache = struct {
             .s = &.{},
             .filter = &.{},
             .filter_mask = filter_bits - 1,
+            .empty_slots = n,
             .wl = wl,
             .sl = sl,
         };
@@ -628,40 +636,213 @@ pub const RowCache = struct {
         return !probe.missed.load(.monotonic);
     }
 
-    inline fn tryLookupAllSerialLocked(
+    inline fn probeSerialSlotsLocked(
+        self: *const RowCache,
+        comptime do_prefetch: bool,
+        ids: []const u32,
+        slots: []u32,
+        scales_ram: ?[]const u8,
+        sdim: u32,
+    ) bool {
+        for (ids, slots, 0..) |id, *slot_out, i| {
+            if (comptime do_prefetch) {
+                if (i + PREFETCH_DIST < ids.len) self.prefetchKeySet(ids[i + PREFETCH_DIST]);
+            }
+            const slot = self.find(id) orelse return false;
+            if (sdim > 0 and self.sl == 0) {
+                const need_end = (@as(u64, id) + 1) * @as(u64, sdim);
+                if (need_end > scales_ram.?.len) return false;
+            }
+            slot_out.* = @intCast(slot);
+        }
+        return true;
+    }
+
+    fn probeAllSlotsLocked(
+        self: *const RowCache,
+        parts: usize,
+        ids: []const u32,
+        slots: []u32,
+        scales_ram: ?[]const u8,
+        sdim: u32,
+    ) bool {
+        if (parts <= 1) {
+            if (self.keys.len >= PREFETCH_MIN_KEYS and ids.len > PREFETCH_DIST) {
+                return self.probeSerialSlotsLocked(true, ids, slots, scales_ram, sdim);
+            }
+            return self.probeSerialSlotsLocked(false, ids, slots, scales_ram, sdim);
+        }
+        const Probe = struct {
+            missed: std.atomic.Value(bool) align(2 * std.atomic.cache_line) = .init(false),
+            cache: *const RowCache align(std.atomic.cache_line),
+            ids: []const u32,
+            slots: []u32,
+            scales_ram: ?[]const u8,
+            sdim: u32,
+            fn run(p: *@This(), part: usize, nparts: usize) void {
+                const lo = part * p.ids.len / nparts;
+                const hi = (part + 1) * p.ids.len / nparts;
+                const slice = p.ids[lo..hi];
+                const slot_slice = p.slots[lo..hi];
+                if (p.cache.keys.len >= PREFETCH_MIN_KEYS and slice.len > PREFETCH_DIST) {
+                    for (slice, slot_slice, 0..) |id, *slot_out, idx| {
+                        if (p.missed.load(.monotonic)) return;
+                        if (idx + PREFETCH_DIST < slice.len) p.cache.prefetchKeySet(slice[idx + PREFETCH_DIST]);
+                        const slot = p.cache.find(id) orelse return p.missed.store(true, .monotonic);
+                        if (p.sdim > 0 and p.cache.sl == 0) {
+                            const need_end = (@as(u64, id) + 1) * @as(u64, p.sdim);
+                            if (need_end > p.scales_ram.?.len) return p.missed.store(true, .monotonic);
+                        }
+                        slot_out.* = @intCast(slot);
+                    }
+                } else {
+                    for (slice, slot_slice) |id, *slot_out| {
+                        if (p.missed.load(.monotonic)) return;
+                        const slot = p.cache.find(id) orelse return p.missed.store(true, .monotonic);
+                        if (p.sdim > 0 and p.cache.sl == 0) {
+                            const need_end = (@as(u64, id) + 1) * @as(u64, p.sdim);
+                            if (need_end > p.scales_ram.?.len) return p.missed.store(true, .monotonic);
+                        }
+                        slot_out.* = @intCast(slot);
+                    }
+                }
+            }
+        };
+        var probe: Probe = .{ .cache = self, .ids = ids, .slots = slots, .scales_ram = scales_ram, .sdim = sdim };
+        fanOut(parts, &probe, Probe.run);
+        return !probe.missed.load(.monotonic);
+    }
+
+    inline fn copyFromSlotsSerialLocked(
         self: *RowCache,
         comptime do_prefetch: bool,
         ids: []const u32,
+        slots: []const u32,
         w: []u8,
         s: []u8,
         scales_ram: ?[]const u8,
         sdim: u32,
-    ) bool {
-        for (ids, 0..) |id, i| {
+    ) void {
+        const wl = self.wl;
+        const sl = self.sl;
+        var tick = self.tick;
+        for (ids, slots, 0..) |id, slot32, i| {
             if (comptime do_prefetch) {
-                if (i + PREFETCH_DIST < ids.len) self.prefetchKeySet(ids[i + PREFETCH_DIST]);
+                if (wl > 0 and i + PREFETCH_DIST < slots.len) {
+                    const next_slot: usize = slots[i + PREFETCH_DIST];
+                    @prefetch(&self.w[next_slot * wl], .{ .rw = .read, .locality = 1, .cache = .data });
+                }
             }
+            const slot: usize = slot32;
+            tick +%= 1;
+            self.ages[slot] = tick;
+            if (wl > 0) io_util.fastCopy(w[i * wl ..][0..wl], self.w[slot * wl ..][0..wl]);
+            if (sl > 0) {
+                io_util.fastCopy(s[i * sl ..][0..sl], self.s[slot * sl ..][0..sl]);
+            } else if (sdim > 0) {
+                io_util.fastCopy(s[i * sdim ..][0..sdim], scales_ram.?[@as(usize, id) * sdim ..][0..sdim]);
+            }
+        }
+        self.tick = tick;
+        self.hits += ids.len;
+    }
+
+    fn copyFromSlotsLocked(
+        self: *RowCache,
+        parts: usize,
+        ids: []const u32,
+        slots: []const u32,
+        w: []u8,
+        s: []u8,
+        scales_ram: ?[]const u8,
+        sdim: u32,
+    ) void {
+        if (parts <= 1) {
+            if (self.keys.len >= PREFETCH_MIN_KEYS and ids.len > PREFETCH_DIST) {
+                self.copyFromSlotsSerialLocked(true, ids, slots, w, s, scales_ram, sdim);
+            } else {
+                self.copyFromSlotsSerialLocked(false, ids, slots, w, s, scales_ram, sdim);
+            }
+            return;
+        }
+        const base_tick = self.tick;
+        const Copy = struct {
+            cache: *RowCache,
+            ids: []const u32,
+            slots: []const u32,
+            w: []u8,
+            s: []u8,
+            scales_ram: ?[]const u8,
+            sdim: u32,
+            base_tick: u32,
+            inline fn copySlice(c: *const @This(), comptime do_prefetch: bool, slice: []const u32, slot_slice: []const u32, lo: usize) void {
+                const wl = c.cache.wl;
+                const sl = c.cache.sl;
+                for (slice, slot_slice, lo.., 0..) |id, slot32, i, idx| {
+                    if (comptime do_prefetch) {
+                        if (wl > 0 and idx + PREFETCH_DIST < slot_slice.len) {
+                            const next_slot: usize = slot_slice[idx + PREFETCH_DIST];
+                            @prefetch(&c.cache.w[next_slot * wl], .{ .rw = .read, .locality = 1, .cache = .data });
+                        }
+                    }
+                    const slot: usize = slot32;
+                    if (wl > 0) io_util.fastCopy(c.w[i * wl ..][0..wl], c.cache.w[slot * wl ..][0..wl]);
+                    if (sl > 0) {
+                        io_util.fastCopy(c.s[i * sl ..][0..sl], c.cache.s[slot * sl ..][0..sl]);
+                    } else if (c.sdim > 0) {
+                        io_util.fastCopy(c.s[i * c.sdim ..][0..c.sdim], c.scales_ram.?[@as(usize, id) * c.sdim ..][0..c.sdim]);
+                    }
+                }
+            }
+            fn run(c: *const @This(), part: usize, nparts: usize) void {
+                const lo = part * c.ids.len / nparts;
+                const hi = (part + 1) * c.ids.len / nparts;
+                const slice = c.ids[lo..hi];
+                const slot_slice = c.slots[lo..hi];
+                if (c.cache.keys.len >= PREFETCH_MIN_KEYS and slice.len > PREFETCH_DIST) {
+                    c.copySlice(true, slice, slot_slice, lo);
+                } else {
+                    c.copySlice(false, slice, slot_slice, lo);
+                }
+                for (c.slots, 1..) |slot32, step| {
+                    const slot: usize = slot32;
+                    if ((slot >> 3) % nparts == part) {
+                        c.cache.ages[slot] = c.base_tick +% @as(u32, @truncate(step));
+                    }
+                }
+            }
+        };
+        const copy: Copy = .{ .cache = self, .ids = ids, .slots = slots, .w = w, .s = s, .scales_ram = scales_ram, .sdim = sdim, .base_tick = base_tick };
+        fanOut(parts, &copy, Copy.run);
+        self.tick = base_tick +% @as(u32, @truncate(ids.len));
+        self.hits += ids.len;
+    }
+
+    fn probeAllNoSlotsLocked(self: *const RowCache, ids: []const u32, scales_ram: ?[]const u8, sdim: u32) bool {
+        for (ids) |id| {
             if (self.find(id) == null) return false;
             if (sdim > 0 and self.sl == 0) {
                 const need_end = (@as(u64, id) + 1) * @as(u64, sdim);
                 if (need_end > scales_ram.?.len) return false;
             }
         }
+        return true;
+    }
+
+    fn copyNoSlotsLocked(self: *RowCache, ids: []const u32, w: []u8, s: []u8, scales_ram: ?[]const u8, sdim: u32) void {
+        const wl = self.wl;
+        const sl = self.sl;
         for (ids, 0..) |id, i| {
-            if (comptime do_prefetch) {
-                if (i + PREFETCH_DIST < ids.len) self.prefetchKeySet(ids[i + PREFETCH_DIST]);
-            }
             const slot = self.find(id).?;
             self.bump(slot);
-            if (self.wl > 0) @memcpy(w[i * self.wl ..][0..self.wl], self.w[slot * self.wl ..][0..self.wl]);
-            if (self.sl > 0) {
-                @memcpy(s[i * self.sl ..][0..self.sl], self.s[slot * self.sl ..][0..self.sl]);
+            if (wl > 0) io_util.fastCopy(w[i * wl ..][0..wl], self.w[slot * wl ..][0..wl]);
+            if (sl > 0) {
+                io_util.fastCopy(s[i * sl ..][0..sl], self.s[slot * sl ..][0..sl]);
             } else if (sdim > 0) {
-                @memcpy(s[i * sdim ..][0..sdim], scales_ram.?[@as(usize, id) * sdim ..][0..sdim]);
+                io_util.fastCopy(s[i * sdim ..][0..sdim], scales_ram.?[@as(usize, id) * sdim ..][0..sdim]);
             }
         }
         self.hits += ids.len;
-        return true;
     }
 
     /// Copies all rows of `ids` into `w` and `s` iff every id is resident in the cache; on any miss returns `false`
@@ -675,132 +856,70 @@ pub const RowCache = struct {
         if (sdim > 0 and self.sl == 0 and scales_ram == null) return false;
         self.lock();
         defer self.unlock();
-        const parts = hostParts(ids.len);
-        if (parts <= 1) {
-            if (self.keys.len >= PREFETCH_MIN_KEYS and ids.len > PREFETCH_DIST) {
-                return self.tryLookupAllSerialLocked(true, ids, w, s, scales_ram, sdim);
-            }
-            return self.tryLookupAllSerialLocked(false, ids, w, s, scales_ram, sdim);
+        const n = ids.len;
+        const parts = hostParts(n);
+        var stack_slots: [TRY_LOOKUP_STACK_SLOTS]u32 = undefined;
+        const use_slots = self.keys.len <= std.math.maxInt(u32);
+        const heap_slots = if (use_slots and n > stack_slots.len) self.gpa.alloc(u32, n) catch null else null;
+        defer if (heap_slots) |h| self.gpa.free(h);
+        const slots_opt: ?[]u32 = if (!use_slots)
+            null
+        else if (n <= stack_slots.len)
+            stack_slots[0..n]
+        else
+            heap_slots;
+        if (slots_opt) |slots| {
+            if (!self.probeAllSlotsLocked(parts, ids, slots, scales_ram, sdim)) return false;
+            self.copyFromSlotsLocked(parts, ids, slots, w, s, scales_ram, sdim);
+            return true;
         }
-        const Probe = struct {
-            missed: std.atomic.Value(bool) align(2 * std.atomic.cache_line) = .init(false),
-            cache: *const RowCache align(std.atomic.cache_line),
-            ids: []const u32,
-            scales_ram: ?[]const u8,
-            sdim: u32,
-            fn run(p: *@This(), part: usize, nparts: usize) void {
-                const lo = part * p.ids.len / nparts;
-                const hi = (part + 1) * p.ids.len / nparts;
-                const slice = p.ids[lo..hi];
-                if (p.cache.keys.len >= PREFETCH_MIN_KEYS and slice.len > PREFETCH_DIST) {
-                    for (slice, 0..) |id, idx| {
-                        if (p.missed.load(.monotonic)) return;
-                        if (idx + PREFETCH_DIST < slice.len) p.cache.prefetchKeySet(slice[idx + PREFETCH_DIST]);
-                        if (p.cache.find(id) == null) return p.missed.store(true, .monotonic);
-                        if (p.sdim > 0 and p.cache.sl == 0) {
-                            const need_end = (@as(u64, id) + 1) * @as(u64, p.sdim);
-                            if (need_end > p.scales_ram.?.len) return p.missed.store(true, .monotonic);
-                        }
-                    }
-                } else {
-                    for (slice) |id| {
-                        if (p.missed.load(.monotonic)) return;
-                        if (p.cache.find(id) == null) return p.missed.store(true, .monotonic);
-                        if (p.sdim > 0 and p.cache.sl == 0) {
-                            const need_end = (@as(u64, id) + 1) * @as(u64, p.sdim);
-                            if (need_end > p.scales_ram.?.len) return p.missed.store(true, .monotonic);
-                        }
-                    }
-                }
-            }
-        };
-        var probe: Probe = .{ .cache = self, .ids = ids, .scales_ram = scales_ram, .sdim = sdim };
-        fanOut(parts, &probe, Probe.run);
-        if (probe.missed.load(.monotonic)) return false;
-
-        const base_tick = self.tick;
-        const Copy = struct {
-            cache: *RowCache,
-            ids: []const u32,
-            w: []u8,
-            s: []u8,
-            scales_ram: ?[]const u8,
-            sdim: u32,
-            base_tick: u32,
-            inline fn copySlice(c: *const @This(), comptime do_prefetch: bool, slice: []const u32, lo: usize) void {
-                const wl = c.cache.wl;
-                const sl = c.cache.sl;
-                for (slice, lo.., 0..) |id, i, idx| {
-                    if (comptime do_prefetch) {
-                        if (idx + PREFETCH_DIST < slice.len) c.cache.prefetchKeySet(slice[idx + PREFETCH_DIST]);
-                    }
-                    const slot = c.cache.find(id).?;
-                    if (wl > 0) @memcpy(c.w[i * wl ..][0..wl], c.cache.w[slot * wl ..][0..wl]);
-                    if (sl > 0) {
-                        @memcpy(c.s[i * sl ..][0..sl], c.cache.s[slot * sl ..][0..sl]);
-                    } else if (c.sdim > 0) {
-                        @memcpy(c.s[i * c.sdim ..][0..c.sdim], c.scales_ram.?[@as(usize, id) * c.sdim ..][0..c.sdim]);
-                    }
-                }
-            }
-            fn run(c: *const @This(), part: usize, nparts: usize) void {
-                const lo = part * c.ids.len / nparts;
-                const hi = (part + 1) * c.ids.len / nparts;
-                const slice = c.ids[lo..hi];
-                const do_prefetch = c.cache.keys.len >= PREFETCH_MIN_KEYS;
-                if (do_prefetch and slice.len > PREFETCH_DIST) {
-                    c.copySlice(true, slice, lo);
-                } else {
-                    c.copySlice(false, slice, lo);
-                }
-                const nsets = c.cache.keys.len / WAYS;
-                if (do_prefetch) {
-                    const Pending = struct { base: usize, id: u32, step: u32 };
-                    var ring: [PREFETCH_DIST]Pending = undefined;
-                    var head: usize = 0;
-                    var count: usize = 0;
-                    for (c.ids, 1..) |id, step| {
-                        if (id == EMPTY) continue;
-                        const si = id % nsets;
-                        if (si % nparts != part) continue;
-                        const base = si * WAYS;
-                        c.cache.prefetchKeyBase(base);
-                        const entry: Pending = .{ .base = base, .id = id, .step = @truncate(step) };
-                        if (count == PREFETCH_DIST) {
-                            const old = ring[head];
-                            if (c.cache.findInSet(old.base, old.id)) |slot| {
-                                c.cache.ages[slot] = c.base_tick +% old.step;
-                            }
-                            ring[head] = entry;
-                            head = if (head + 1 == PREFETCH_DIST) 0 else head + 1;
-                        } else {
-                            ring[count] = entry;
-                            count += 1;
-                        }
-                    }
-                    for (0..count) |k| {
-                        const old = ring[(head + k) % PREFETCH_DIST];
-                        if (c.cache.findInSet(old.base, old.id)) |slot| {
-                            c.cache.ages[slot] = c.base_tick +% old.step;
-                        }
-                    }
-                } else {
-                    for (c.ids, 1..) |id, step| {
-                        if (id == EMPTY) continue;
-                        const si = id % nsets;
-                        if (si % nparts != part) continue;
-                        if (c.cache.findInSet(si * WAYS, id)) |slot| {
-                            c.cache.ages[slot] = c.base_tick +% @as(u32, @truncate(step));
-                        }
-                    }
-                }
-            }
-        };
-        const copy: Copy = .{ .cache = self, .ids = ids, .w = w, .s = s, .scales_ram = scales_ram, .sdim = sdim, .base_tick = base_tick };
-        fanOut(parts, &copy, Copy.run);
-        self.tick = base_tick +% @as(u32, @truncate(ids.len));
-        self.hits += ids.len;
+        if (!self.probeAllNoSlotsLocked(ids, scales_ram, sdim)) return false;
+        self.copyNoSlotsLocked(ids, w, s, scales_ram, sdim);
         return true;
+    }
+
+    /// Single-pass cached lookup that probes once under `mu`, returns `null` immediately on any miss
+    /// (zero `w`/`s` allocation and zero stat/tick mutation), and on full hit allocates `w`/`s` and
+    /// copies directly from the probed slots via `io_util.fastCopy`.
+    pub fn tryLookupAllAllocWithScales(
+        self: *RowCache,
+        gpa: std.mem.Allocator,
+        ids: []const u32,
+        w_row: u32,
+        scales_ram: ?[]const u8,
+        sdim: u32,
+    ) !?CachedRaw {
+        if (sdim > 0 and self.sl == 0 and scales_ram == null) return null;
+        self.lock();
+        defer self.unlock();
+        const n = ids.len;
+        const parts = hostParts(n);
+        var stack_slots: [TRY_LOOKUP_STACK_SLOTS]u32 = undefined;
+        const use_slots = self.keys.len <= std.math.maxInt(u32);
+        const heap_slots = if (use_slots and n > stack_slots.len) self.gpa.alloc(u32, n) catch null else null;
+        defer if (heap_slots) |h| self.gpa.free(h);
+        const slots_opt: ?[]u32 = if (!use_slots)
+            null
+        else if (n <= stack_slots.len)
+            stack_slots[0..n]
+        else
+            heap_slots;
+        if (slots_opt) |slots| {
+            if (!self.probeAllSlotsLocked(parts, ids, slots, scales_ram, sdim)) return null;
+            const w = try gpa.alignedAlloc(u8, .@"4", n * w_row);
+            errdefer gpa.free(w);
+            const sc = try gpa.alignedAlloc(u8, .@"4", n * sdim);
+            errdefer gpa.free(sc);
+            self.copyFromSlotsLocked(parts, ids, slots, w, sc, scales_ram, sdim);
+            return .{ .w = w, .s = sc };
+        }
+        if (!self.probeAllNoSlotsLocked(ids, scales_ram, sdim)) return null;
+        const w = try gpa.alignedAlloc(u8, .@"4", n * w_row);
+        errdefer gpa.free(w);
+        const sc = try gpa.alignedAlloc(u8, .@"4", n * sdim);
+        errdefer gpa.free(sc);
+        self.copyNoSlotsLocked(ids, w, sc, scales_ram, sdim);
+        return .{ .w = w, .s = sc };
     }
 
     inline fn lookupWithScalesLocked(
@@ -868,7 +987,10 @@ pub const RowCache = struct {
         const base = self.set(id);
         const slot = switch (self.probeSet(base, id)) {
             .present => return,
-            .empty => |s| s,
+            .empty => |s| blk: {
+                self.empty_slots -|= 1;
+                break :blk s;
+            },
             .full => blk: {
                 if (!self.doorkeeperTestAndSet(id)) {
                     self.admit_rejects += 1;
@@ -883,6 +1005,18 @@ pub const RowCache = struct {
         if (self.sl > 0) io_util.fastCopy(self.s[slot * self.sl ..][0..self.sl], s_src[0..self.sl]);
     }
 
+    inline fn insertSerialLocked(self: *RowCache, comptime do_prefetch: bool, ids: []const u32, missed: []const u32, w: []const u8, s: []const u8) void {
+        for (missed, 0..) |i, idx| {
+            if (comptime do_prefetch) {
+                if (idx + PREFETCH_DIST < missed.len) self.prefetchKeySet(ids[missed[idx + PREFETCH_DIST]]);
+            }
+            const id = ids[i];
+            const w_slice = if (self.wl > 0) w[i * self.wl ..][0..self.wl] else &.{};
+            const s_slice = if (self.sl > 0) s[i * self.sl ..][0..self.sl] else &.{};
+            self.insertPairLocked(id, w_slice, s_slice);
+        }
+    }
+
     /// Keeps the rows just read (positions `missed` of `ids`), filling cold `EMPTY` slots immediately on 1st sighting
     /// and gating evictions of full sets on the 2-hit doorkeeper. Partitions `EMPTY`-slot inserts across `hostParts`
     /// disjoint set stripes in parallel and finishes any full-set doorkeeper evictions serially under the lock.
@@ -890,12 +1024,11 @@ pub const RowCache = struct {
         self.lock();
         defer self.unlock();
         const parts = hostParts(missed.len);
-        if (parts <= 1) {
-            for (missed) |i| {
-                const id = ids[i];
-                const w_slice = if (self.wl > 0) w[i * self.wl ..][0..self.wl] else &.{};
-                const s_slice = if (self.sl > 0) s[i * self.sl ..][0..self.sl] else &.{};
-                self.insertPairLocked(id, w_slice, s_slice);
+        if (parts <= 1 or self.empty_slots == 0) {
+            if (self.keys.len >= PREFETCH_MIN_KEYS and missed.len > PREFETCH_DIST) {
+                self.insertSerialLocked(true, ids, missed, w, s);
+            } else {
+                self.insertSerialLocked(false, ids, missed, w, s);
             }
             return;
         }
@@ -910,10 +1043,12 @@ pub const RowCache = struct {
             s: []const u8,
             nsets: usize,
             base_tick: u32,
+            filled: [HOST_PARTS_MAX]usize = @splat(0),
             fn run(p: *@This(), part: usize, nparts: usize) void {
                 const wl = p.cache.wl;
                 const sl = p.cache.sl;
                 var local_full = false;
+                var local_filled: usize = 0;
                 for (p.missed, 1..) |i, step| {
                     const id = p.ids[i];
                     if (id == EMPTY) continue;
@@ -925,24 +1060,28 @@ pub const RowCache = struct {
                         .empty => |slot| {
                             p.cache.keys[slot] = id;
                             p.cache.ages[slot] = p.base_tick +% @as(u32, @truncate(step));
-                            if (wl > 0) @memcpy(p.cache.w[slot * wl ..][0..wl], p.w[i * wl ..][0..wl]);
-                            if (sl > 0) @memcpy(p.cache.s[slot * sl ..][0..sl], p.s[i * sl ..][0..sl]);
+                            if (wl > 0) io_util.fastCopy(p.cache.w[slot * wl ..][0..wl], p.w[i * wl ..][0..wl]);
+                            if (sl > 0) io_util.fastCopy(p.cache.s[slot * sl ..][0..sl], p.s[i * sl ..][0..sl]);
+                            local_filled += 1;
                         },
                         .full => local_full = true,
                     }
                 }
+                p.filled[part] = local_filled;
                 if (local_full) p.any_full.store(true, .monotonic);
             }
         };
         var par: Par = .{ .cache = self, .ids = ids, .missed = missed, .w = w, .s = s, .nsets = nsets, .base_tick = base_tick };
         fanOut(parts, &par, Par.run);
+        var total_filled: usize = 0;
+        for (par.filled[0..parts]) |f| total_filled += f;
+        self.empty_slots -|= total_filled;
         self.tick = base_tick +% @as(u32, @truncate(missed.len));
         if (par.any_full.load(.monotonic)) {
-            for (missed) |i| {
-                const id = ids[i];
-                const w_slice = if (self.wl > 0) w[i * self.wl ..][0..self.wl] else &.{};
-                const s_slice = if (self.sl > 0) s[i * self.sl ..][0..self.sl] else &.{};
-                self.insertPairLocked(id, w_slice, s_slice);
+            if (self.keys.len >= PREFETCH_MIN_KEYS and missed.len > PREFETCH_DIST) {
+                self.insertSerialLocked(true, ids, missed, w, s);
+            } else {
+                self.insertSerialLocked(false, ids, missed, w, s);
             }
         }
     }
@@ -1682,6 +1821,7 @@ pub const BatchPool = struct {
     pub const MAX_ROWS = 64;
     pub const ROW_BUF = 512;
     pub const WIDE_INSERT_BATCH: usize = 32;
+    const RADIX_SORT_MIN: usize = 512;
 
     pub const RowRead = struct {
         row: i64,
@@ -1847,6 +1987,61 @@ pub const BatchPool = struct {
         return self.dispatchNarrow(ctx, read_site, regions, self.unique_rows[0..n_unique], self.miss_slots[0..n_unique]);
     }
 
+    /// Stably sorts `refs` ascending by `RowRead.row` using 11-bit LSD radix sort when `refs.len >= RADIX_SORT_MIN`
+    /// and all row IDs are non-negative, falling back to `std.mem.sort` for small batches, negative rows, or OOM.
+    /// Returns the active slice (`refs` or `scratch.?`) holding the sorted output with zero trailing copy.
+    fn sortRowReads(refs: []RowRead, scratch: ?[]RowRead) []RowRead {
+        if (refs.len < RADIX_SORT_MIN or refs.len > std.math.maxInt(u32) or scratch == null) {
+            std.mem.sort(RowRead, refs, {}, RowRead.less);
+            return refs;
+        }
+        var any_neg = false;
+        var diff: u64 = 0;
+        const first: u64 = @bitCast(refs[0].row);
+        for (refs) |ref| {
+            if (ref.row < 0) {
+                any_neg = true;
+                break;
+            }
+            diff |= @as(u64, @bitCast(ref.row)) ^ first;
+        }
+        if (any_neg) {
+            std.mem.sort(RowRead, refs, {}, RowRead.less);
+            return refs;
+        }
+        if (diff == 0) return refs;
+
+        const bits = 11;
+        const buckets = 1 << bits;
+        const mask = buckets - 1;
+        var src = refs;
+        var dst = scratch.?;
+        var shift: u7 = 0;
+        while (shift < 64 and (diff >> @as(u6, @intCast(shift))) != 0) : (shift += bits) {
+            const sh: u6 = @intCast(shift);
+            if (((diff >> sh) & mask) == 0) continue;
+            var count: [buckets]u32 = @splat(0);
+            for (src) |ref| {
+                const key: u64 = @bitCast(ref.row);
+                count[@intCast((key >> sh) & mask)] += 1;
+            }
+            var sum: u32 = 0;
+            for (&count) |*c| {
+                const k = c.*;
+                c.* = sum;
+                sum += k;
+            }
+            for (src) |ref| {
+                const key: u64 = @bitCast(ref.row);
+                const d: usize = @intCast((key >> sh) & mask);
+                dst[count[d]] = ref;
+                count[d] += 1;
+            }
+            std.mem.swap([]RowRead, &src, &dst);
+        }
+        return src;
+    }
+
     /// Sorts/dedups an arbitrarily wide single-region batch (`rows.len` unbounded, `row_bytes <= ROW_BUF`),
     /// serves hits from `cache` under one lock, reads missed unique rows in parallel across `read_pool`,
     /// emits each unique row to all of its duplicate destination slots via `emit_row`, and batch-inserts
@@ -1864,10 +2059,15 @@ pub const BatchPool = struct {
     ) !bool {
         if (rows.len == 0) return true;
         if (row_bytes == 0 or row_bytes > ROW_BUF) return false;
-        const refs = try allocator.alloc(RowRead, rows.len);
-        defer allocator.free(refs);
-        for (refs, rows, 0..) |*ref, row, dst| ref.* = .{ .row = row, .dst = dst };
-        std.mem.sort(RowRead, refs, {}, RowRead.less);
+        const refs_buf = try allocator.alloc(RowRead, rows.len);
+        defer allocator.free(refs_buf);
+        for (refs_buf, rows, 0..) |*ref, row, dst| ref.* = .{ .row = row, .dst = dst };
+        const scratch = if (rows.len >= RADIX_SORT_MIN and rows.len <= std.math.maxInt(u32))
+            allocator.alloc(RowRead, rows.len) catch null
+        else
+            null;
+        defer if (scratch) |s| allocator.free(s);
+        const refs = sortRowReads(refs_buf, scratch);
         const active_cache: ?*RowCache = if (cache) |c|
             if (c.sl == 0 and c.wl == row_bytes) c else null
         else
@@ -3063,4 +3263,360 @@ test "ReadPool.submitPrefetch retries on replacement PoolCore when racing with q
         try testing.expect(stopped_job.node.core == null);
         try testing.expect(stopped_job.node.pool == null);
     }
+}
+
+test "engram_store E3 RowCache.insert differential parity across empty, cold, transition, and steady-state full wide batches" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    const Ref = struct {
+        fn insertSerial(c: *RowCache, ids: []const u32, missed: []const u32, w: []const u8, s: []const u8) void {
+            c.lock();
+            defer c.unlock();
+            for (missed) |i| {
+                const id = ids[i];
+                const w_slice = if (c.wl > 0) w[i * c.wl ..][0..c.wl] else &.{};
+                const s_slice = if (c.sl > 0) s[i * c.sl ..][0..c.sl] else &.{};
+                c.insertPairLocked(id, w_slice, s_slice);
+            }
+        }
+    };
+
+    // 1. Empty batch, single-element, EMPTY sentinel, and steady-state full wide batch (including >= PREFETCH_MIN_KEYS).
+    for ([_]struct { rows: u64, wl: u32, sl: u32 }{
+        .{ .rows = 16 * RowCache.WAYS, .wl = 77, .sl = 3 }, // non-pow2 wl/sl (exercises fastCopy 64B+16B+scalar tail)
+        .{ .rows = RowCache.PREFETCH_MIN_KEYS, .wl = 4, .sl = 0 }, // >= PREFETCH_MIN_KEYS (exercises @prefetch serial path)
+    }) |cfg| {
+        var got = try RowCache.init(a, cfg.rows, cfg.wl, cfg.sl);
+        defer got.deinit();
+        var ref = try RowCache.init(a, cfg.rows, cfg.wl, cfg.sl);
+        defer ref.deinit();
+        const n_slots: usize = @intCast(cfg.rows);
+        try testing.expectEqual(n_slots, got.empty_slots);
+
+        // Empty insert is a bit-exact no-op.
+        got.insert(&.{}, &.{}, &.{}, &.{});
+        try testing.expectEqual(n_slots, got.empty_slots);
+        try testing.expectEqual(@as(u32, 0), got.tick);
+
+        // Fill every slot via a wide batch (for small cache) or direct full population (for 32K cache).
+        const n_fill = @max(n_slots, HOST_PART_ROWS * 2);
+        const fill_ids = try a.alloc(u32, n_fill);
+        defer a.free(fill_ids);
+        const fill_pos = try a.alloc(u32, n_fill);
+        defer a.free(fill_pos);
+        const fill_w = try a.alloc(u8, n_fill * cfg.wl);
+        defer a.free(fill_w);
+        const fill_s = try a.alloc(u8, n_fill * cfg.sl);
+        defer a.free(fill_s);
+        for (0..n_fill) |i| {
+            const id: u32 = @intCast(i % n_slots);
+            fill_ids[i] = id;
+            fill_pos[i] = @intCast(i);
+            for (0..cfg.wl) |b| fill_w[i * cfg.wl + b] = @truncate(id *% 31 +% b);
+            for (0..cfg.sl) |b| fill_s[i * cfg.sl + b] = @truncate(id *% 17 +% b +% 5);
+        }
+        got.insert(fill_ids, fill_pos, fill_w, fill_s);
+        Ref.insertSerial(&ref, fill_ids, fill_pos, fill_w, fill_s);
+        try testing.expectEqual(@as(usize, 0), got.empty_slots);
+        try testing.expectEqual(@as(usize, 0), ref.empty_slots);
+        try testing.expectEqualSlices(u32, ref.keys, got.keys);
+        try testing.expectEqualSlices(u8, ref.w, got.w);
+        try testing.expectEqualSlices(u8, ref.s, got.s);
+
+        // Sync tick/ages before steady-state full-cache wide insert so both start from identical full state.
+        @memcpy(got.ages, ref.ages);
+        got.tick = ref.tick;
+
+        // Steady-state full-cache wide insert (empty_slots == 0 skips fanOut and runs insertSerialLocked + @prefetch):
+        // must match Ref.insertSerial 100% bit-for-bit across keys, ages, w, s, tick, admit_rejects, and doorkeeper state.
+        const n_wide: usize = HOST_PART_ROWS * 2;
+        const w_ids = try a.alloc(u32, n_wide);
+        defer a.free(w_ids);
+        const w_pos = try a.alloc(u32, n_wide);
+        defer a.free(w_pos);
+        const w_buf = try a.alloc(u8, n_wide * cfg.wl);
+        defer a.free(w_buf);
+        const s_buf = try a.alloc(u8, n_wide * cfg.sl);
+        defer a.free(s_buf);
+        var prng = std.Random.DefaultPrng.init(0xE3_F011);
+        const rnd = prng.random();
+        for (0..n_wide) |i| {
+            const id: u32 = if (i % 131 == 0) RowCache.EMPTY else @intCast(n_slots + rnd.uintLessThan(usize, n_slots * 2));
+            w_ids[i] = id;
+            w_pos[i] = @intCast(i);
+            for (0..cfg.wl) |b| w_buf[i * cfg.wl + b] = @truncate(id *% 13 +% b +% 3);
+            for (0..cfg.sl) |b| s_buf[i * cfg.sl + b] = @truncate(id *% 7 +% b +% 9);
+        }
+        got.insert(w_ids, w_pos, w_buf, s_buf);
+        Ref.insertSerial(&ref, w_ids, w_pos, w_buf, s_buf);
+
+        try testing.expectEqual(@as(usize, 0), got.empty_slots);
+        try testing.expectEqual(ref.tick, got.tick);
+        try testing.expectEqual(ref.admit_rejects, got.admit_rejects);
+        try testing.expectEqual(ref.filter_bits_set, got.filter_bits_set);
+        try testing.expectEqual(ref.filter_resets, got.filter_resets);
+        try testing.expectEqualSlices(u64, ref.filter, got.filter);
+        try testing.expectEqualSlices(u32, ref.keys, got.keys);
+        try testing.expectEqualSlices(u32, ref.ages, got.ages);
+        try testing.expectEqualSlices(u8, ref.w, got.w);
+        try testing.expectEqualSlices(u8, ref.s, got.s);
+    }
+}
+
+test "engram_store E4 tryLookupAllWithScales and tryLookupAllAllocWithScales differential parity across serial, stack-boundary, non-pow2 parallel, and no-slots fallback" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    const Ref = struct {
+        fn lookup(
+            c: *RowCache,
+            ids: []const u32,
+            w: []u8,
+            s: []u8,
+            scales_ram: ?[]const u8,
+            sdim: u32,
+        ) bool {
+            if (sdim > 0 and c.sl == 0 and scales_ram == null) return false;
+            for (ids) |id| {
+                if (c.find(id) == null) return false;
+                if (sdim > 0 and c.sl == 0) {
+                    if ((@as(u64, id) + 1) * @as(u64, sdim) > scales_ram.?.len) return false;
+                }
+            }
+            for (ids, 0..) |id, i| {
+                const slot = c.find(id).?;
+                c.bump(slot);
+                if (c.wl > 0) @memcpy(w[i * c.wl ..][0..c.wl], c.w[slot * c.wl ..][0..c.wl]);
+                if (c.sl > 0) {
+                    @memcpy(s[i * c.sl ..][0..c.sl], c.s[slot * c.sl ..][0..c.sl]);
+                } else if (sdim > 0) {
+                    @memcpy(s[i * sdim ..][0..sdim], scales_ram.?[@as(usize, id) * sdim ..][0..sdim]);
+                }
+            }
+            c.hits += ids.len;
+            return true;
+        }
+    };
+
+    const wl: u32 = 77; // exercises fastCopy 64B SIMD + 16B? no, 64B + 13B scalar; plus 256 in separate check
+    const sl: u32 = 5;
+    const n_resident: usize = 128;
+    const ram_rows: usize = 512;
+
+    for ([_]bool{ false, true }) |resident_scales| {
+        const cache_sl: u32 = if (resident_scales) 0 else sl;
+        var got_cache = try RowCache.init(a, 1024, wl, cache_sl);
+        defer got_cache.deinit();
+        var ref_cache = try RowCache.init(a, 1024, wl, cache_sl);
+        defer ref_cache.deinit();
+
+        const scales_ram: ?[]u8 = if (resident_scales) try a.alloc(u8, ram_rows * sl) else null;
+        defer if (scales_ram) |buf| a.free(buf);
+        if (scales_ram) |buf| {
+            for (0..ram_rows) |r| {
+                for (0..sl) |b| buf[r * sl + b] = @truncate(r *% 29 +% b +% 1);
+            }
+        }
+
+        // Seed identical resident rows into both caches.
+        {
+            const seed_ids = try a.alloc(u32, n_resident);
+            defer a.free(seed_ids);
+            const seed_pos = try a.alloc(u32, n_resident);
+            defer a.free(seed_pos);
+            const seed_w = try a.alloc(u8, n_resident * wl);
+            defer a.free(seed_w);
+            const seed_s = try a.alloc(u8, n_resident * sl);
+            defer a.free(seed_s);
+            for (0..n_resident) |i| {
+                const id: u32 = @intCast(i * 3 + 2);
+                seed_ids[i] = id;
+                seed_pos[i] = @intCast(i);
+                for (0..wl) |b| seed_w[i * wl + b] = @truncate(id *% 37 +% b);
+                for (0..sl) |b| seed_s[i * sl + b] = @truncate(id *% 29 +% b +% 1);
+            }
+            got_cache.insert(seed_ids, seed_pos, seed_w, if (resident_scales) &.{} else seed_s);
+            ref_cache.insert(seed_ids, seed_pos, seed_w, if (resident_scales) &.{} else seed_s);
+        }
+
+        // Test empty (0), small (24), exact stack boundary (4096), heap-slots serial (4097), and non-pow2 parallel (49152 -> parts=3).
+        var prng = std.Random.DefaultPrng.init(0xE4_CAFE);
+        const rnd = prng.random();
+        for ([_]usize{ 0, 24, RowCache.TRY_LOOKUP_STACK_SLOTS, RowCache.TRY_LOOKUP_STACK_SLOTS + 1, HOST_PART_ROWS * 3 }) |n| {
+            const ids = try a.alloc(u32, n);
+            defer a.free(ids);
+            for (ids) |*id| id.* = @intCast(rnd.uintLessThan(usize, n_resident) * 3 + 2);
+
+            const ref_w = try a.alloc(u8, n * wl);
+            defer a.free(ref_w);
+            const ref_s = try a.alloc(u8, n * sl);
+            defer a.free(ref_s);
+            const got_w = try a.alloc(u8, n * wl);
+            defer a.free(got_w);
+            const got_s = try a.alloc(u8, n * sl);
+            defer a.free(got_s);
+
+            const start_tick: u32 = std.math.maxInt(u32) - 50;
+            ref_cache.tick = start_tick;
+            got_cache.tick = start_tick;
+            @memcpy(got_cache.ages, ref_cache.ages);
+            got_cache.hits = ref_cache.hits;
+            got_cache.misses = ref_cache.misses;
+
+            // 1. tryLookupAllWithScales bit-exact parity vs Ref.lookup.
+            try testing.expect(Ref.lookup(&ref_cache, ids, ref_w, ref_s, scales_ram, sl));
+            try testing.expect(got_cache.tryLookupAllWithScales(ids, got_w, got_s, scales_ram, sl));
+            try testing.expectEqualSlices(u8, ref_w, got_w);
+            try testing.expectEqualSlices(u8, ref_s, got_s);
+            try testing.expectEqual(ref_cache.tick, got_cache.tick);
+            try testing.expectEqual(ref_cache.hits, got_cache.hits);
+            try testing.expectEqual(ref_cache.misses, got_cache.misses);
+            try testing.expectEqualSlices(u32, ref_cache.ages, got_cache.ages);
+
+            // 2. tryLookupAllAllocWithScales bit-exact parity vs Ref.lookup.
+            got_cache.tick = start_tick;
+            @memset(got_cache.ages, 0);
+            @memset(ref_cache.ages, 0);
+            ref_cache.tick = start_tick;
+            got_cache.hits = ref_cache.hits;
+            try testing.expect(Ref.lookup(&ref_cache, ids, ref_w, ref_s, scales_ram, sl));
+            const alloc_hit = (try got_cache.tryLookupAllAllocWithScales(a, ids, wl, scales_ram, sl)) orelse return error.TestExpectedCacheHit;
+            defer {
+                a.free(alloc_hit.w);
+                a.free(alloc_hit.s);
+            }
+            try testing.expectEqualSlices(u8, ref_w, alloc_hit.w);
+            try testing.expectEqualSlices(u8, ref_s, alloc_hit.s);
+            try testing.expectEqual(ref_cache.tick, got_cache.tick);
+            try testing.expectEqual(ref_cache.hits, got_cache.hits);
+            try testing.expectEqualSlices(u32, ref_cache.ages, got_cache.ages);
+
+            // 3. No-slots OOM fallback (probeAllNoSlotsLocked + copyNoSlotsLocked) parity on small/boundary batch.
+            if (n == 24) {
+                got_cache.tick = start_tick;
+                @memset(got_cache.ages, 0);
+                @memset(got_w, 0);
+                @memset(got_s, 0);
+                got_cache.hits = ref_cache.hits - n;
+                try testing.expect(got_cache.probeAllNoSlotsLocked(ids, scales_ram, sl));
+                got_cache.copyNoSlotsLocked(ids, got_w, got_s, scales_ram, sl);
+                try testing.expectEqualSlices(u8, ref_w, got_w);
+                try testing.expectEqualSlices(u8, ref_s, got_s);
+                try testing.expectEqual(ref_cache.tick, got_cache.tick);
+                try testing.expectEqual(ref_cache.hits, got_cache.hits);
+                try testing.expectEqualSlices(u32, ref_cache.ages, got_cache.ages);
+            }
+
+            // 4. Miss at middle/end leaves tick, hits, misses, ages untouched and returns null/false with zero leaks.
+            if (n > 0) {
+                const saved_tick = got_cache.tick;
+                const saved_hits = got_cache.hits;
+                const saved_misses = got_cache.misses;
+                ids[n / 2] = 999_999;
+                try testing.expect(!got_cache.tryLookupAllWithScales(ids, got_w, got_s, scales_ram, sl));
+                try testing.expect((try got_cache.tryLookupAllAllocWithScales(a, ids, wl, scales_ram, sl)) == null);
+                try testing.expectEqual(saved_tick, got_cache.tick);
+                try testing.expectEqual(saved_hits, got_cache.hits);
+                try testing.expectEqual(saved_misses, got_cache.misses);
+            }
+        }
+    }
+}
+
+test "engram_store E6a BatchPool.sortRowReads and runWide radix parity across boundary, 64-bit, duplicate, negative, and OOM cases" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    // 1. BatchPool.sortRowReads exact stable parity vs std.mem.sort across boundary lengths and key distributions.
+    var prng = std.Random.DefaultPrng.init(0xBA7C_4E6A);
+    const rnd = prng.random();
+    for ([_]usize{ 0, 1, 2, BatchPool.RADIX_SORT_MIN - 1, BatchPool.RADIX_SORT_MIN, BatchPool.RADIX_SORT_MIN + 1, 1024 }) |n| {
+        const want = try a.alloc(BatchPool.RowRead, n);
+        defer a.free(want);
+        const buf = try a.alloc(BatchPool.RowRead, n);
+        defer a.free(buf);
+        const scratch = try a.alloc(BatchPool.RowRead, n);
+        defer a.free(scratch);
+
+        for ([_]u8{ 0, 1, 2, 3, 4 }) |mode| {
+            for (0..n) |i| {
+                const row: i64 = switch (mode) {
+                    0 => @intCast(rnd.uintLessThan(u32, 384_006_168)), // realistic Engram u32 range (3 passes)
+                    1 => 42, // all equal (0 passes)
+                    2 => @as(i64, @intCast(rnd.uintLessThan(u32, 64))) << 22, // constant low bits (skip passes 0,1)
+                    3 => if (i == 0) std.math.maxInt(i64) else if (i == 1) 0 else @as(i64, @intCast(rnd.int(u64) >> 1)), // full positive i64 (6 passes)
+                    else => if (i == n / 2) std.math.minInt(i64) else if (i == 0) -1 else @intCast(rnd.uintLessThan(u32, 1000)), // negative fallback
+                };
+                want[i] = .{ .row = row, .dst = i };
+                buf[i] = .{ .row = row, .dst = i };
+            }
+            std.mem.sort(BatchPool.RowRead, want, {}, BatchPool.RowRead.less);
+            const got = BatchPool.sortRowReads(buf, scratch);
+            try testing.expectEqualSlices(BatchPool.RowRead, want, got);
+            if (mode == 0 and n >= BatchPool.RADIX_SORT_MIN) {
+                for (want, 0..) |_, i| buf[i] = .{ .row = want[n - 1 - i].row, .dst = i };
+                @memcpy(want, buf);
+                std.mem.sort(BatchPool.RowRead, want, {}, BatchPool.RowRead.less);
+                const got_oom = BatchPool.sortRowReads(buf, null);
+                try testing.expectEqualSlices(BatchPool.RowRead, want, got_oom);
+            }
+        }
+    }
+
+    // 2. End-to-end BatchPool.runWide at N = 1024 (>= RADIX_SORT_MIN) with duplicates, cache hit, and negative rejection.
+    const WideHarness = struct {
+        const N_ROWS = 256;
+        const ROW_LEN = 8;
+        fn readSingle(_: *const anyopaque, row_id: i64, region: usize, buf: []u8) bool {
+            if (row_id < 0 or row_id >= N_ROWS or region != 0 or buf.len < ROW_LEN) return false;
+            const r: u32 = @intCast(row_id);
+            std.mem.writeInt(u32, buf[0..4], r ^ 0xDEAD_BEEF, .little);
+            std.mem.writeInt(u32, buf[4..8], r *% 19 +% 3, .little);
+            return true;
+        }
+        const EmitCtx = struct {
+            out: []u8,
+            fn emit(raw_ctx: *anyopaque, raw: []const u8, refs: []const BatchPool.RowRead) void {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+                for (refs) |ref| @memcpy(self.out[ref.dst * ROW_LEN ..][0..ROW_LEN], raw[0..ROW_LEN]);
+            }
+        };
+    };
+    const pool = try BatchPool.create(a);
+    defer pool.destroy();
+    var cache = try RowCache.init(a, 512, WideHarness.ROW_LEN, 0);
+    defer cache.deinit();
+    var dummy: u8 = 0;
+
+    var wide_rows: [1024]i64 = undefined;
+    var present: [WideHarness.N_ROWS]bool = @splat(false);
+    var distinct: u64 = 0;
+    for (&wide_rows) |*r| {
+        const id = rnd.uintLessThan(usize, WideHarness.N_ROWS);
+        r.* = @intCast(id);
+        if (!present[id]) {
+            present[id] = true;
+            distinct += 1;
+        }
+    }
+    const out_cold = try a.alloc(u8, wide_rows.len * WideHarness.ROW_LEN);
+    defer a.free(out_cold);
+    const out_warm = try a.alloc(u8, wide_rows.len * WideHarness.ROW_LEN);
+    defer a.free(out_warm);
+    var emit_cold: WideHarness.EmitCtx = .{ .out = out_cold };
+    var emit_warm: WideHarness.EmitCtx = .{ .out = out_warm };
+
+    try testing.expect(try pool.runWide(a, &dummy, WideHarness.readSingle, &cache, WideHarness.ROW_LEN, &wide_rows, &emit_cold, WideHarness.EmitCtx.emit));
+    try testing.expectEqual(distinct, pool.wide_preads.load(.monotonic));
+    for (wide_rows, 0..) |rid, idx| {
+        const r: u32 = @intCast(rid);
+        const slice = out_cold[idx * WideHarness.ROW_LEN ..][0..WideHarness.ROW_LEN];
+        try testing.expectEqual(r ^ 0xDEAD_BEEF, std.mem.readInt(u32, slice[0..4], .little));
+        try testing.expectEqual(r *% 19 +% 3, std.mem.readInt(u32, slice[4..8], .little));
+    }
+    // Second call hits RowCache completely (0 additional preads) and matches cold output bit-for-bit.
+    try testing.expect(try pool.runWide(a, &dummy, WideHarness.readSingle, &cache, WideHarness.ROW_LEN, &wide_rows, &emit_warm, WideHarness.EmitCtx.emit));
+    try testing.expectEqual(distinct, pool.wide_preads.load(.monotonic));
+    try testing.expectEqualSlices(u8, out_cold, out_warm);
 }

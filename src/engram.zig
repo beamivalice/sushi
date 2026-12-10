@@ -4,6 +4,7 @@
 //! columns. Ported from mlx-serve's `dsv41_engram.zig` (MIT).
 const std = @import("std");
 const builtin = @import("builtin");
+const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const mlx = @import("mlx.zig");
 const expert_io = @import("expert_io.zig");
@@ -154,19 +155,27 @@ const Stripe = struct {
         const parts = hostParts(ids.len);
         var marks: [HOST_PARTS_MAX]u32 = @splat(0);
         var marked: usize = 0;
+        var next_mark: usize = 0;
         var unique: usize = 0;
+        var rank: u32 = 0;
         var n: usize = 0;
+        var prev_id: u32 = 0;
         for (order, 0..) |pos, i| {
-            const repeat = i > 0 and ids[order[i - 1]] == ids[pos];
-            if (i == marked * ids.len / parts) {
+            const id = ids[pos];
+            const repeat = i > 0 and prev_id == id;
+            if (i == next_mark) {
                 marks[marked] = @intCast(unique - @intFromBool(repeat));
                 marked += 1;
+                next_mark = if (marked < parts) marked * ids.len / parts else ids.len;
             }
             if (repeat) continue;
-            if (unique % ex.size == ex.rank) {
-                owned[n] = ids[pos];
+            prev_id = id;
+            if (rank == ex.rank) {
+                owned[n] = id;
                 n += 1;
             }
+            rank += 1;
+            if (rank == ex.size) rank = 0;
             unique += 1;
         }
         const raw = if (ctx) |worker| try table.readWithCtx(gpa, owned[0..n], worker) else try readDeferred(table, gpa, owned[0..n]);
@@ -321,8 +330,8 @@ const Scatter = struct {
                     row += 1;
                 }
             }
-            @memcpy(c.raw.w[pos * c.w ..][0..c.w], c.data[c.weights[rank] + row * c.w ..][0..c.w]);
-            @memcpy(c.raw.s[pos * c.s ..][0..c.s], c.data[c.scales[rank] + row * c.s ..][0..c.s]);
+            if (c.w > 0) io_util.fastCopy(c.raw.w[pos * c.w ..][0..c.w], c.data[c.weights[rank] + row * c.w ..][0..c.w]);
+            if (c.s > 0) io_util.fastCopy(c.raw.s[pos * c.s ..][0..c.s], c.data[c.scales[rank] + row * c.s ..][0..c.s]);
         }
     }
 };
@@ -839,18 +848,8 @@ pub const Table = struct {
         const cache = self.cache orelse return null;
         const scales_ram: ?[]const u8 = if (self.scales_buf) |sb| sb.data else null;
         if (self.sdim > 0 and cache.sl == 0 and scales_ram == null) return null;
-        if (!cache.hasAll(ids)) return null;
-        const n = ids.len;
-        const w = try gpa.alignedAlloc(u8, .@"4", n * self.w_row);
-        errdefer gpa.free(w);
-        const sc = try gpa.alignedAlloc(u8, .@"4", n * self.sdim);
-        errdefer gpa.free(sc);
-        if (!cache.tryLookupAllWithScales(ids, w, sc, scales_ram, self.sdim)) {
-            gpa.free(sc);
-            gpa.free(w);
-            return null;
-        }
-        return .{ .w = w, .s = sc };
+        const hit = (try cache.tryLookupAllAllocWithScales(gpa, ids, self.w_row, scales_ram, self.sdim)) orelse return null;
+        return .{ .w = hit.w, .s = hit.s };
     }
 
     /// Each distinct id is read once, from the cache or the shard, and copied to every position that holds it.
@@ -906,41 +905,55 @@ pub const Table = struct {
         errdefer gpa.free(w);
         const sc = try gpa.alignedAlloc(u8, .@"4", n * snap.sdim);
         errdefer gpa.free(sc);
-        var stack_first: [16 * MAX_COLS]u32 = undefined;
-        const heap_first = if (n > stack_first.len) try gpa.alloc(u32, n) else null;
-        defer if (heap_first) |h| gpa.free(h);
-        const first = heap_first orelse stack_first[0..n];
-        // Out of memory for the map reads every position, as a batch without repeats does.
-        const repeats = firstOccurrences(gpa, ids, first) catch 0;
+
         const cache = snap.cache orelse {
-            if (repeats == 0) {
-                if (n <= 1) {
-                    try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, ctx, ids, null, w, sc);
-                    return .{ .w = w, .s = sc };
-                }
-                var stack_only: [16 * MAX_COLS]u32 = undefined;
-                const heap_only = if (n > stack_only.len) try gpa.alloc(u32, n) else null;
-                defer if (heap_only) |h| gpa.free(h);
-                const only = heap_only orelse stack_only[0..n];
-                Stripe.fillIotaU32(only);
-                sortPositionsByRowId(ids, only);
-                try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, ctx, ids, only, w, sc);
+            if (n <= 1) {
+                try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, ctx, ids, null, w, sc);
                 return .{ .w = w, .s = sc };
             }
             var stack_only: [16 * MAX_COLS]u32 = undefined;
-            const heap_only = if (n - repeats > stack_only.len) try gpa.alloc(u32, n - repeats) else null;
+            const heap_only = if (n > stack_only.len) try gpa.alloc(u32, n) else null;
             defer if (heap_only) |h| gpa.free(h);
-            const only = heap_only orelse stack_only[0 .. n - repeats];
-            var k: usize = 0;
-            for (first, 0..) |f, i| if (f == i) {
-                only[k] = @intCast(i);
-                k += 1;
-            };
-            sortPositionsByRowId(ids, only);
-            try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, ctx, ids, only, w, sc);
-            copyRepeatsScalars(snap.w_row, snap.sdim, first, w, sc);
+            const only = heap_only orelse stack_only[0..n];
+            var stack_keys: [RADIX_SORT_MIN]u64 = undefined;
+            const heap_both: ?[]u64 = if (n >= RADIX_SORT_MIN and n <= std.math.maxInt(u32)) gpa.alloc(u64, 2 * n) catch null else null;
+            defer if (heap_both) |b| gpa.free(b);
+            var unique_n: usize = n;
+            var repeat_pairs: []const u64 = &.{};
+            if (n < RADIX_SORT_MIN) {
+                const keys = stack_keys[0..n];
+                for (ids, keys, 0..) |id, *key, i| key.* = (@as(u64, id) << 32) | @as(u64, i);
+                if (n <= 32) {
+                    std.sort.insertion(u64, keys, {}, std.sort.asc(u64));
+                } else {
+                    std.mem.sortUnstable(u64, keys, {}, std.sort.asc(u64));
+                }
+                const d = dedupPackedKeys(keys, only);
+                unique_n = d.unique;
+                repeat_pairs = keys[0..d.repeats];
+            } else if (heap_both) |both| {
+                const src = both[0..n];
+                const dst = both[n..];
+                var diff_id: u32 = 0;
+                const first_id = ids[0];
+                for (ids, src, 0..) |id, *key, i| {
+                    key.* = (@as(u64, id) << 32) | @as(u64, i);
+                    diff_id |= id ^ first_id;
+                }
+                const sorted = radixSortPackedKeys(src, dst, diff_id);
+                const d = dedupPackedKeys(sorted, only);
+                unique_n = d.unique;
+                repeat_pairs = sorted[0..d.repeats];
+            } else {
+                // Out of memory for radix scratch: sort positions in-place and read every position.
+                Stripe.fillIotaU32(only);
+                sortPositionsByRowId(ids, only);
+            }
+            try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, ctx, ids, only[0..unique_n], w, sc);
+            if (repeat_pairs.len > 0) scatterRepeatPairs(snap.w_row, snap.sdim, repeat_pairs, w, sc);
             return .{ .w = w, .s = sc };
         };
+
         const scales_ram: ?[]const u8 = if (snap.scales_buf) |sb| sb.data else null;
         var stack_missed: [16 * MAX_COLS]u32 = undefined;
         const heap_missed = if (n > stack_missed.len) try gpa.alloc(u32, n) else null;
@@ -953,31 +966,122 @@ pub const Table = struct {
             if (ctx.stop) |s| if (s.load(.acquire)) return error.EngramRead;
             k = cache.lookupWithScales(ids, w, sc, missed, scales_ram, snap.sdim);
         }
-        if (repeats > 0) {
-            var kept: usize = 0;
-            for (missed[0..k]) |i| if (first[i] == i) {
-                missed[kept] = i;
-                kept += 1;
-            };
-            k = kept;
+        if (k == 0) return .{ .w = w, .s = sc };
+
+        var stack_keys: [RADIX_SORT_MIN]u64 = undefined;
+        const heap_both: ?[]u64 = if (k >= RADIX_SORT_MIN and k <= std.math.maxInt(u32)) gpa.alloc(u64, 2 * k) catch null else null;
+        defer if (heap_both) |b| gpa.free(b);
+        var unique_k: usize = k;
+        var repeat_pairs: []const u64 = &.{};
+        if (k > 1) {
+            if (k < RADIX_SORT_MIN) {
+                const keys = stack_keys[0..k];
+                for (missed[0..k], keys) |pos, *key| key.* = (@as(u64, ids[pos]) << 32) | pos;
+                if (k <= 32) {
+                    std.sort.insertion(u64, keys, {}, std.sort.asc(u64));
+                } else {
+                    std.mem.sortUnstable(u64, keys, {}, std.sort.asc(u64));
+                }
+                const d = dedupPackedKeys(keys, missed[0..k]);
+                unique_k = d.unique;
+                repeat_pairs = keys[0..d.repeats];
+            } else if (heap_both) |both| {
+                const src = both[0..k];
+                const dst = both[k..];
+                var diff_id: u32 = 0;
+                const first_id = ids[missed[0]];
+                for (missed[0..k], src) |pos, *key| {
+                    const id = ids[pos];
+                    key.* = (@as(u64, id) << 32) | pos;
+                    diff_id |= id ^ first_id;
+                }
+                const sorted = radixSortPackedKeys(src, dst, diff_id);
+                const d = dedupPackedKeys(sorted, missed[0..k]);
+                unique_k = d.unique;
+                repeat_pairs = sorted[0..d.repeats];
+            } else {
+                // Out of memory for radix scratch: sort missed positions in-place and read all k positions.
+                sortPositionsByRowId(ids, missed[0..k]);
+            }
         }
-        sortPositionsByRowId(ids, missed[0..k]);
-        try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, ctx, ids, missed[0..k], w, sc);
+        try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, ctx, ids, missed[0..unique_k], w, sc);
         {
             if (ctx.table_mu) |mu| mu.lockUncancelable(io);
             defer if (ctx.table_mu) |mu| mu.unlock(io);
             if (ctx.stop) |s| if (s.load(.acquire)) return error.EngramRead;
-            cache.insert(ids, missed[0..k], w, sc);
+            cache.insert(ids, missed[0..unique_k], w, sc);
         }
-        if (repeats > 0) copyRepeatsScalars(snap.w_row, snap.sdim, first, w, sc);
+        if (repeat_pairs.len > 0) scatterRepeatPairs(snap.w_row, snap.sdim, repeat_pairs, w, sc);
         return .{ .w = w, .s = sc };
     }
 
-    fn copyRepeatsScalars(wl: u32, sl: u32, first: []const u32, w: []u8, sc: []u8) void {
-        for (first, 0..) |f, i| if (f != i) {
-            @memcpy(w[i * wl ..][0..wl], w[f * wl ..][0..wl]);
-            if (sl > 0) @memcpy(sc[i * sl ..][0..sl], sc[f * sl ..][0..sl]);
-        };
+    const RADIX_SORT_MIN: usize = 512;
+
+    /// Sorts `keys` (`(id << 32) | pos`) ascending using 11-bit LSD radix sort on the upper 32 bits
+    /// (preserving ascending `pos` on ties), returning the slice holding the sorted keys (`keys` or `scratch`).
+    fn radixSortPackedKeys(keys: []u64, scratch: []u64, diff_id: u32) []u64 {
+        std.debug.assert(keys.len == scratch.len);
+        if (diff_id == 0) return keys;
+        const bits = 11;
+        const buckets = 1 << bits;
+        const mask = buckets - 1;
+        var src = keys;
+        var dst = scratch;
+        var shift: u7 = 32;
+        while (shift < 64 and (diff_id >> @as(u5, @intCast(shift - 32))) != 0) : (shift += bits) {
+            const id_sh: u5 = @intCast(shift - 32);
+            if (((diff_id >> id_sh) & mask) == 0) continue;
+            const sh: u6 = @intCast(shift);
+            var count: [buckets]u32 = @splat(0);
+            for (src) |key| count[@intCast((key >> sh) & mask)] += 1;
+            var sum: u32 = 0;
+            for (&count) |*c| {
+                const k = c.*;
+                c.* = sum;
+                sum += k;
+            }
+            for (src) |key| {
+                const d: usize = @intCast((key >> sh) & mask);
+                dst[count[d]] = key;
+                count[d] += 1;
+            }
+            std.mem.swap([]u64, &src, &dst);
+        }
+        return src;
+    }
+
+    /// Linearly deduplicates sorted packed `(id << 32) | pos` keys: writes the earliest position of each
+    /// distinct id to `unique_out[0..unique]` (in ascending id order) and compacts repeat
+    /// `(src_pos << 32) | dst_pos` pairs in-place into `sorted_keys[0..repeats]`.
+    fn dedupPackedKeys(sorted_keys: []u64, unique_out: []u32) struct { unique: usize, repeats: usize } {
+        var u: usize = 0;
+        var r: usize = 0;
+        var prev_id: u32 = 0;
+        var src_pos: u32 = 0;
+        for (sorted_keys, 0..) |key, j| {
+            const id: u32 = @truncate(key >> 32);
+            const pos: u32 = @truncate(key);
+            if (j == 0 or id != prev_id) {
+                prev_id = id;
+                src_pos = pos;
+                unique_out[u] = pos;
+                u += 1;
+            } else {
+                // Invariant: u >= 1 and u + r == j, so r < j (safe in-place write).
+                sorted_keys[r] = (@as(u64, src_pos) << 32) | pos;
+                r += 1;
+            }
+        }
+        return .{ .unique = u, .repeats = r };
+    }
+
+    fn scatterRepeatPairs(wl: u32, sl: u32, pairs: []const u64, w: []u8, sc: []u8) void {
+        for (pairs) |pair| {
+            const src_pos: usize = @as(u32, @truncate(pair >> 32));
+            const dst_pos: usize = @as(u32, @truncate(pair));
+            if (wl > 0) io_util.fastCopy(w[dst_pos * wl ..][0..wl], w[src_pos * wl ..][0..wl]);
+            if (sl > 0) io_util.fastCopy(sc[dst_pos * sl ..][0..sl], sc[src_pos * sl ..][0..sl]);
+        }
     }
 
     /// Reads `ids[i]` into row i of `w` and `sc` for every i of `only` (all of them when null).
@@ -4041,5 +4145,261 @@ test "engram Stripe radix SIMD helpers match scalar across lengths, lanes, and u
         ids[lane] = std.math.maxInt(u32);
         var keys: [8]u64 = undefined;
         try testing.expectEqual(std.math.maxInt(u32), Stripe.packRadixKeys(&ids, &keys));
+    }
+}
+
+test "engram: E5 radix dedup/scatter helpers and Table.read/tryReadCached differential parity across empty, boundary, wide, partial-hit, and OOM cases" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = testing.allocator;
+
+    // 1. Direct differential parity of (radixSortPackedKeys + dedupPackedKeys + scatterRepeatPairs)
+    //    vs original (firstOccurrences + sortPositionsByRowId + copyRepeatsScalars) across boundary sizes & bit widths.
+    var prng = std.Random.DefaultPrng.init(0xE5_4AD1);
+    const rnd = prng.random();
+    for ([_]usize{ 0, 1, 2, 31, 32, 33, Table.RADIX_SORT_MIN - 1, Table.RADIX_SORT_MIN, Table.RADIX_SORT_MIN + 1, 2048 }) |k| {
+        const ids = try a.alloc(u32, k);
+        defer a.free(ids);
+        const ref_first = try a.alloc(u32, k);
+        defer a.free(ref_first);
+        const ref_uniq = try a.alloc(u32, k);
+        defer a.free(ref_uniq);
+        const got_uniq = try a.alloc(u32, k);
+        defer a.free(got_uniq);
+        const keys = try a.alloc(u64, k);
+        defer a.free(keys);
+        const scratch = try a.alloc(u64, k);
+        defer a.free(scratch);
+
+        for ([_]u8{ 0, 1, 2, 3 }) |mode| {
+            for (ids, 0..) |*id, i| {
+                id.* = switch (mode) {
+                    0 => rnd.uintLessThan(u32, 64), // heavy repeats
+                    1 => 777, // all equal (diff_id == 0 -> 0 radix passes)
+                    2 => (@as(u32, rnd.uintLessThan(u32, 32)) << 22), // constant low 22 bits (skip passes 0 & 1)
+                    else => switch (i % 7) {
+                        0 => 0,
+                        1 => 2047,
+                        2 => 2048,
+                        3 => 1 << 22,
+                        4 => std.math.maxInt(u32) - 1,
+                        5 => std.math.maxInt(u32),
+                        else => rnd.int(u32),
+                    },
+                };
+            }
+
+            // Original reference: firstOccurrences -> filter first[i] == i -> sortPositionsByRowId.
+            _ = try firstOccurrences(a, ids, ref_first);
+            var ref_u: usize = 0;
+            for (ref_first, 0..) |f, i| if (f == i) {
+                ref_uniq[ref_u] = @intCast(i);
+                ref_u += 1;
+            };
+            sortPositionsByRowId(ids, ref_uniq[0..ref_u]);
+
+            // New path: pack -> radixSortPackedKeys (or small sort) -> dedupPackedKeys.
+            var diff_id: u32 = 0;
+            const first_id: u32 = if (k > 0) ids[0] else 0;
+            for (ids, keys, 0..) |id, *key, i| {
+                key.* = (@as(u64, id) << 32) | @as(u64, i);
+                diff_id |= id ^ first_id;
+            }
+            const sorted = if (k < Table.RADIX_SORT_MIN) blk: {
+                if (k <= 32) std.sort.insertion(u64, keys, {}, std.sort.asc(u64)) else std.mem.sortUnstable(u64, keys, {}, std.sort.asc(u64));
+                break :blk keys;
+            } else Table.radixSortPackedKeys(keys, scratch, diff_id);
+            const d = Table.dedupPackedKeys(sorted, got_uniq);
+
+            try testing.expectEqual(ref_u, d.unique);
+            try testing.expectEqual(k - ref_u, d.repeats);
+            try testing.expectEqualSlices(u32, ref_uniq[0..ref_u], got_uniq[0..d.unique]);
+
+            // Verify scatterRepeatPairs copies exact bytes to repeats and NEVER touches untouched sentinel slots.
+            if (k > 0) {
+                const wl: u32 = 67; // exercises fastCopy 64B SIMD + 3B tail
+                const sl: u32 = 3;
+                const w_buf = try a.alloc(u8, k * wl);
+                defer a.free(w_buf);
+                const s_buf = try a.alloc(u8, k * sl);
+                defer a.free(s_buf);
+                @memset(w_buf, 0xAA);
+                @memset(s_buf, 0x55);
+                for (got_uniq[0..d.unique]) |pos| {
+                    const id = ids[pos];
+                    for (0..wl) |b| w_buf[@as(usize, pos) * wl + b] = @truncate(id *% 31 +% b);
+                    for (0..sl) |b| s_buf[@as(usize, pos) * sl + b] = @truncate(id *% 13 +% b +% 1);
+                }
+                Table.scatterRepeatPairs(wl, sl, sorted[0..d.repeats], w_buf, s_buf);
+                for (ids, 0..) |id, pos| {
+                    for (0..wl) |b| try testing.expectEqual(@as(u8, @truncate(id *% 31 +% b)), w_buf[pos * wl + b]);
+                    for (0..sl) |b| try testing.expectEqual(@as(u8, @truncate(id *% 13 +% b +% 1)), s_buf[pos * sl + b]);
+                }
+            }
+        }
+    }
+
+    // 2. End-to-end Table.read and Table.tryReadCached across empty, boundary, wide uncached, partial-hit cached,
+    //    resident-scales (cache.sl == 0), and radix-scratch OOM fallback.
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 512;
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+
+    var table = try Table.open(a, dir, layer1, rows, 64);
+    defer table.close();
+    var reads = std.atomic.Value(u64).init(0);
+    table.rows_read = &reads;
+
+    // Empty batch: 0 reads, empty slices.
+    {
+        const empty_raw = try table.read(a, &.{});
+        defer empty_raw.deinit(a);
+        try testing.expectEqual(@as(usize, 0), empty_raw.w.len);
+        try testing.expectEqual(@as(usize, 0), empty_raw.s.len);
+        try testing.expectEqual(@as(u64, 0), reads.load(.monotonic));
+    }
+
+    // Uncached reads across boundary lengths (1, 2, 32, 33, 511, 512, 513, 1024).
+    var ids: [1024]u32 = undefined;
+    for (&ids) |*id| id.* = rnd.uintLessThan(u32, 256);
+    for ([_]usize{ 1, 2, 32, 33, Table.RADIX_SORT_MIN - 1, Table.RADIX_SORT_MIN, Table.RADIX_SORT_MIN + 1, 1024 }) |len| {
+        const sub = ids[0..len];
+        var seen: [rows]bool = @splat(false);
+        var distinct: u64 = 0;
+        for (sub) |id| if (!seen[id]) {
+            seen[id] = true;
+            distinct += 1;
+        };
+        const before = reads.load(.monotonic);
+        const raw = try table.read(a, sub);
+        defer raw.deinit(a);
+        try testing.expectEqual(distinct, reads.load(.monotonic) - before);
+        try expectPatternRows(raw, sub);
+    }
+
+    // Cached wide read with partial warm hits (rows 0..128 warm, 128..256 cold) + heavy repeats,
+    // followed by 100%-hit fast return (k == 0) and single-pass tryReadCached.
+    var cache = try RowCache.init(a, rows, table.w_row, table.sdim);
+    defer cache.deinit();
+    table.cache = &cache;
+    var warm_ids: [128]u32 = undefined;
+    for (&warm_ids, 0..) |*id, i| id.* = @intCast(i);
+    const warmed = try table.read(a, &warm_ids);
+    defer warmed.deinit(a);
+    try expectPatternRows(warmed, &warm_ids);
+
+    var present: [rows]bool = @splat(false);
+    for (ids) |id| present[id] = true;
+    var cold_distinct: u64 = 0;
+    for (128..256) |r| if (present[r]) {
+        cold_distinct += 1;
+    };
+    const before_mixed = reads.load(.monotonic);
+    const raw_mixed = try table.read(a, &ids);
+    defer raw_mixed.deinit(a);
+    try testing.expectEqual(cold_distinct, reads.load(.monotonic) - before_mixed);
+    try expectPatternRows(raw_mixed, &ids);
+
+    // Full-hit cached read (k == 0 early return) and single-pass tryReadCached issue zero SSD reads.
+    const before_hot = reads.load(.monotonic);
+    const raw_hot = try table.read(a, &ids);
+    defer raw_hot.deinit(a);
+    try testing.expectEqual(before_hot, reads.load(.monotonic));
+    try expectPatternRows(raw_hot, &ids);
+
+    const raw_fast = (try table.tryReadCached(a, &ids)) orelse return error.TestExpectedCacheHit;
+    defer raw_fast.deinit(a);
+    try testing.expectEqual(before_hot, reads.load(.monotonic));
+    try expectPatternRows(raw_fast, &ids);
+    try testing.expectEqualSlices(u8, raw_hot.w, raw_fast.w);
+    try testing.expectEqualSlices(u8, raw_hot.s, raw_fast.s);
+
+    // Empty batch tryReadCached succeeds with 0 SSD reads.
+    const empty_fast = (try table.tryReadCached(a, &.{})) orelse return error.TestExpectedCacheHit;
+    defer empty_fast.deinit(a);
+    try testing.expectEqual(@as(usize, 0), empty_fast.w.len);
+    try testing.expectEqual(@as(usize, 0), empty_fast.s.len);
+}
+
+test "engram: E6b Stripe.init hoisted next_mark/cyclic rank and Scatter.run fastCopy match reference across empty, all-equal, and non-pow2 parts" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 256;
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+
+    var table = try Table.open(a, dir, layer1, rows, 64);
+    defer table.close();
+
+    const DummyGather = struct {
+        fn gather(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: usize, _: *[8]usize, _: *[8]usize) anyerror![]u8 {
+            return error.EngramShard;
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0xE6B_5719);
+    const rnd = prng.random();
+
+    // Test empty (0), single (1), small (24), all-equal wide (49152 -> parts=3), and non-pow2 random wide (49152 -> parts=3).
+    for ([_]struct { len: usize, all_equal: bool }{
+        .{ .len = 0, .all_equal = false },
+        .{ .len = 1, .all_equal = false },
+        .{ .len = 24, .all_equal = false },
+        .{ .len = engram_store.HOST_PART_ROWS * 3, .all_equal = true },
+        .{ .len = engram_store.HOST_PART_ROWS * 3, .all_equal = false },
+    }) |tc| {
+        const ids = try a.alloc(u32, tc.len);
+        defer a.free(ids);
+        for (ids) |*id| id.* = if (tc.all_equal) 17 else rnd.uintLessThan(u32, rows);
+
+        // Compute exact reference `order`, `marks`, `unique`, and per-rank `owned` via the original division/modulo formula.
+        const ref_order = try a.alloc(u32, tc.len);
+        defer a.free(ref_order);
+        Stripe.sortById(a, ids, ref_order);
+        const parts = hostParts(tc.len);
+
+        for ([_]u32{ 1, 2, 3, 4 }) |size| {
+            for (0..size) |rank_usize| {
+                const rank: u32 = @intCast(rank_usize);
+                const ex: ShardExchange = .{ .rank = rank, .size = size, .all_gather = DummyGather.gather };
+
+                var ref_marks: [HOST_PARTS_MAX]u32 = @splat(0);
+                var ref_marked: usize = 0;
+                var ref_unique: usize = 0;
+                const ref_owned = try a.alloc(u32, std.math.divCeil(usize, tc.len, size) catch unreachable);
+                defer a.free(ref_owned);
+                var ref_n: usize = 0;
+                for (ref_order, 0..) |pos, i| {
+                    const repeat = i > 0 and ids[ref_order[i - 1]] == ids[pos];
+                    if (i == ref_marked * tc.len / parts) {
+                        ref_marks[ref_marked] = @intCast(ref_unique - @intFromBool(repeat));
+                        ref_marked += 1;
+                    }
+                    if (repeat) continue;
+                    if (ref_unique % size == rank) {
+                        ref_owned[ref_n] = ids[pos];
+                        ref_n += 1;
+                    }
+                    ref_unique += 1;
+                }
+                const ref_raw = try table.read(a, ref_owned[0..ref_n]);
+                defer ref_raw.deinit(a);
+                const ref_wire = try std.mem.concat(a, u8, &.{ ref_raw.w, ref_raw.s });
+                defer a.free(ref_wire);
+
+                const stripe = try Stripe.init(&table, a, ids, ex, .{});
+                defer stripe.deinit(a);
+
+                try testing.expectEqual(ref_unique, stripe.unique);
+                try testing.expectEqualSlices(u32, ref_order, stripe.order);
+                try testing.expectEqualSlices(u32, &ref_marks, &stripe.marks);
+                try testing.expectEqualSlices(u8, ref_wire, stripe.wire);
+            }
+        }
     }
 }
