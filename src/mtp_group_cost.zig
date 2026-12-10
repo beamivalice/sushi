@@ -405,8 +405,9 @@ test "a round's emitted counts follow the canonical row order" {
     shape.rows[0] = GroupShape.row(2, 2, 2, 3, 0, 2, 1);
     shape.rows[1] = GroupShape.row(1, 1, 1, 3, 0, 2, 1);
     shape.rows[2] = GroupShape.row(3, 3, 3, 3, 0, 2, 1);
-    _ = table.observeShape(shape, 40, &.{ 20, 10, 30 }, .round);
-    try testing.expectEqualSlices(u32, &.{ 10, 20, 30 }, table.shapes[0].emitted[0..3]);
+    // Per-row emitted counts (at most width + 1 each); the verdict must accept the round for them to be recorded.
+    try testing.expect(table.observeShape(shape, 40, &.{ 3, 2, 4 }, .round) != .bad_sample);
+    try testing.expectEqualSlices(u32, &.{ 2, 3, 4 }, table.shapes[0].emitted[0..3]);
 }
 
 test "shape meta matches the canonical summaries the planner scans for" {
