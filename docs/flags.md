@@ -100,6 +100,7 @@ The map is the code's: every argument the parsers accept, at `main` 488b7573 les
 | `--top-p` | above 0, at most 1; model config → serve default for requests that omit it (main.zig:452) | operator | help; 1 test | keep |
 | `--top-k` | 0 to 1000; model config → serve default for requests that omit it (main.zig:458) | operator | help; 1 test | keep |
 | `--preserve-thinking` | template default → keep every turn's thinking, `on` or `off`; also in settings (main.zig:599) | user | help, usage; 0 tests (settings test) | keep |
+| `--ban-script <opt>` | `off` → suppress output tokens of a writing script at model load (`off` or `cjk`) via `xfm.suppress_mask` while leaving input tokenization unchanged; settings twin `server.ban_script` (Settings › Advanced), the flag pins it locked | user | help, server-http-apis, server-lifecycle; unit + Web UI tests | keep |
 
 ## Looped reasoning
 

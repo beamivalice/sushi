@@ -463,7 +463,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   };
   const isOff = (flag) => flag === "off" || flag === "false" || flag === "--loop off" || flag === "--loop-depth 1" || flag === "--ds41-mlx-engine" || flag === "--qwen-mlx-engine" || /^--no-/.test(flag);
   // The server may send a flag's whole spelling ("--qwen-mlx-engine") or just its value ("8").
-  const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", mcp_port: "--mcp-port", workspace_root: "--mcp-root", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache" }[key] ?? "";
+  const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", mcp_port: "--mcp-port", workspace_root: "--mcp-root", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache", ban_script: "--ban-script" }[key] ?? "";
   // The model-settings.json key beside its launch flag, after any engineering name the plain label replaced.
   const keyTerm = (key, eng = KEY[key]?.[4]) => `${[eng, key].filter(Boolean).join(", ")}${flagName(key) ? ` (${flagName(key)})` : ""}`;
   const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" || key === "loop" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
@@ -2190,6 +2190,28 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   });
   const TOGGLE_BY_KEY = new Map(TOGGLE_KEYS.map((t) => [t.key, t]));
 
+  const BAN_SCRIPT_CHOICES = [[null, "Default (Off)"], ["off", "Off"], ["cjk", "CJK"]];
+  const banScriptRow = setRow(
+    "ban_script",
+    "Ban script in output",
+    null,
+    "Suppresses output tokens of the selected writing script from sampling at model load while keeping prompt tokenization intact. Applies at each model's next load.",
+    keyTerm("ban_script", "output script suppression"),
+  );
+  const banScriptBtns = BAN_SCRIPT_CHOICES.map(([value, text]) => h("button", {
+    type: "button",
+    "data-value": String(value),
+    text,
+    onclick: (e) => {
+      const button = e.currentTarget;
+      if (A.savingServer.has("ban_script") || A.settings?.server?.ban_script?.locked) return;
+      saveServer("ban_script", value, "Saved.", button, "Saving…");
+    },
+  }));
+  const banScriptTri = h("div", { class: "tri", role: "group", "aria-label": "Ban script in output", "data-ui": "segmented-control" }, ...banScriptBtns);
+  banScriptRow.ctl.append(banScriptTri, banScriptRow.bad);
+  q("banScriptSet").replaceWith(banScriptRow.row);
+
   // The thinking-effort card: one tab per family, a row per effort word.
   const E = { fam: null, drafts: {}, defaults: {}, sel: {}, errs: {}, serr: "", sig: {}, saving: false };
   const effFam = () => A.settings?.effort?.families?.find((f) => f.family === E.fam);
@@ -2397,7 +2419,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     adminAttempt(A.serr, key);
     A.savingServer.add(key);
     let saved = false;
-    const toggleEntry = TOGGLE_BY_KEY.get(key) || null;
+    const toggleEntry = TOGGLE_BY_KEY.get(key) || (key === "ban_script" ? { key: "ban_script", btns: banScriptBtns, tri: banScriptTri } : null);
     const isMcp = key === "mcp_port";
     const runPost = async () => {
       try {
@@ -2456,7 +2478,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
           if (wasText !== null) btn.textContent = wasText;
           if (!isToggleBtn) btn.disabled = false;
         }
-        if (A.settings?.server) renderToggles(A.settings.server);
+        if (A.settings?.server) {
+          if (key === "ban_script" && A.settings.server.ban_script) renderBanScript(A.settings.server.ban_script);
+          else renderToggles(A.settings.server);
+        }
         if (A.view === "models" && !isToggleBtn) renderModels();
       }
       return;
@@ -2503,7 +2528,37 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (s.server.mcp_port && ws) renderMcpWorkspaceRoot(ws, s.server.board?.mcp_root);
     if (s.server.max_request_mb) renderRequestLimit(s.server.max_request_mb);
     if (s.server.max_concurrent) renderConcurrent(s.server.max_concurrent);
+    const hasBanScript = !!s.server.ban_script;
+    setHidden(q("secAdvanced"), !hasBanScript);
+    setHidden(q("banScriptCard"), !hasBanScript);
+    if (hasBanScript) renderBanScript(s.server.ban_script);
     renderToggles(s.server);
+  }
+  function renderBanScript(st) {
+    const locked = !!st.locked, saving = A.savingServer.has("ban_script");
+    const shown = locked ? String(st.flag ?? "off") : String(st.file);
+    badges(banScriptRow.badge, st, st.applies);
+    if (!saving) UI?.patchData(banScriptTri, "value", shown);
+    UI?.patchData(banScriptTri, "locked", String(locked || saving));
+    for (const b of banScriptBtns) {
+      const sel = b.dataset.value === shown;
+      b.disabled = locked || saving;
+      if (!saving) {
+        b.setAttribute("aria-pressed", String(sel));
+        UI?.patchData(b, "selected", String(sel));
+      }
+    }
+    setText(banScriptRow.help, locked
+      ? flagHelp("ban_script", st.flag)
+      : "Suppresses output tokens of the selected writing script from sampling (CJK blocks ideographs, Kana, Bopomofo, and CJK/fullwidth punctuation) while keeping prompt tokenization intact. Applies at each model's next load.");
+    setText(banScriptRow.bad, A.serr.ban_script || "");
+    syncFieldRowState(banScriptRow.row, {
+      source: locked ? "flag" : st.file != null ? "file" : "default",
+      applyMode: applyModeOf(st.applies),
+      dirty: false,
+      invalid: !!banScriptRow.bad.textContent,
+      locked,
+    });
   }
   function renderCacheMem(mem) {
     const busy = (b) => b.getAttribute("aria-busy") === "true";
@@ -2769,7 +2824,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     alertIn(q("modelsAlert"), msg, true);
     alertIn(q("settingsAlert"), msg, true);
     const off = !!msg && !!A.settings;
-    for (const id of ["modelsMd", "wiredCard", "hfCacheCard", "cacheCard", "effortCard", "concurrencyCard", "portCard", "mcpCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard"]) {
+    for (const id of ["modelsMd", "wiredCard", "hfCacheCard", "cacheCard", "effortCard", "concurrencyCard", "portCard", "mcpCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard", "banScriptCard"]) {
       q(id).classList.toggle("stale-view", off);
       if (q(id).inert !== off) q(id).inert = off;
     }

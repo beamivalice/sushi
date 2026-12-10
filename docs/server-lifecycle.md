@@ -318,7 +318,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   batch group, every model's default for requests at once: `--max-concurrent` > the model's key > this key > 1, read at
   each load, which names the source in its `[concurrency]` line; the flag pins this key and each model's). A load resolves
   `max_concurrent` again once its streaming plan sets residency, which a resident load's row cap reads, and logs the
-  line once it is placed (`model_load.logConcurrency`); `continue_after_thought` (bool, default `true`; `--no-continue-after-thought` pins it off; applies at once); and `hf_cache` (bool, default `false`; `--hf-cache` pins it on; saving rescans the Hugging Face Hub cache at once).
+  line once it is placed (`model_load.logConcurrency`); `continue_after_thought` (bool, default `true`; `--no-continue-after-thought` pins it off; applies at once); `hf_cache` (bool, default `false`; `--hf-cache` pins it on; saving rescans the Hugging Face Hub cache at once); and `ban_script` (choice `"off"|"cjk"`, default `"off"`; `--ban-script` pins it; read at each model load by `bindTokenizerRuntime` → `sampler.installSuppressMask` via `server_state.activeBanScript`).
   The order is the same: `--prefix-cache-disk` / `--model-dir` outrank the file, which
   outranks the default; a file value counts as the operator's own number (no formula sizing). `main.zig` records which
   flags were given (`model_settings.launch_locks`), and `GET /v1/settings` reports those keys locked. The web UI edits the

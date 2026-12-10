@@ -449,6 +449,10 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
   assert.match(source, /~\/\.sushi\/workspace/);
   assert.match(source, /const mcpSuggestedPort = \(p\) =>/);
   assert.match(source, /base === srvPort \? \(base === 65535 \? 12345 : base \+ 1\) : base/);
+  // Output script suppression lives under Settings -> Advanced (`ban_script` / `--ban-script`).
+  assert.match(source, /id="secAdvanced"[\s\S]*id="banScriptCard"[\s\S]*id="banScriptSet"/);
+  assert.match(source, /ban_script:\s*"--ban-script"/);
+  assert.match(source, /renderBanScript\(s\.server\.ban_script\)/);
 }
 
 // Pre-load eviction & donor-cede preview formatting (`adminLoadPreviewNote`).

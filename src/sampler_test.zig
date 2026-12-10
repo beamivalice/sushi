@@ -2,6 +2,7 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
+const script_ban = @import("text/script_ban.zig");
 const mtp_mod = @import("mtp.zig");
 const mtp_acceptance = @import("mtp_acceptance.zig");
 const seen_penalty = @import("seen_penalty.zig");
@@ -20,8 +21,10 @@ const applyTopP = sut.applyTopP;
 const argmax = sut.argmax;
 const argmaxOnlyRequest = sut.argmaxOnlyRequest;
 const buildSuppressMask = sut.buildSuppressMask;
+const buildSuppressMaskWith = sut.buildSuppressMaskWith;
 const engineDraws = sut.engineDraws;
 const fillSuppressMask = sut.fillSuppressMask;
+const fillSuppressMaskWith = sut.fillSuppressMaskWith;
 const filterTopKTopP = sut.filterTopKTopP;
 const groupProbsBlock = sut.groupProbsBlock;
 const groupProbsRow = sut.groupProbsRow;
@@ -1138,6 +1141,110 @@ test "suppress_mask: a suppressed id is unreachable from both samplers, everythi
     defer _ = mlx.mlx_array_free(probs);
     try testing.expectEqual(@as(f32, 0.0), try probAt(probs, 3, s));
     try testing.expect(try probAt(probs, 5, s) > 0.99);
+}
+
+test "suppress_mask: fillSuppressMaskWith merges script-banned ids, separates no-op from rollback, and installs cleanly on repeat calls" {
+    var buf: [6]bool = undefined;
+    const added = fillSuppressMaskWith(&buf, &.{1}, &.{ 1, 3, 4, 4, 99 }, 5);
+    try testing.expectEqual(@as(usize, 2), added.extra_applied);
+    try testing.expect(!added.rolled_back);
+    try testing.expectEqualSlices(bool, &.{ false, true, false, true, true, true }, &buf);
+
+    // Extra IDs that are already masked or out of range produce extra_applied=0 WITHOUT rollback.
+    const noop = fillSuppressMaskWith(&buf, &.{1}, &.{ 1, 5, 99 }, 5);
+    try testing.expectEqual(@as(usize, 0), noop.extra_applied);
+    try testing.expect(!noop.rolled_back);
+    try testing.expectEqualSlices(bool, &.{ false, true, false, false, false, true }, &buf);
+
+    // Every unmasked row covered -> must roll back extra_ids, flag rolled_back, and preserve base mask.
+    const rolled = fillSuppressMaskWith(&buf, &.{1}, &.{ 0, 2, 3, 4 }, 5);
+    try testing.expectEqual(@as(usize, 0), rolled.extra_applied);
+    try testing.expect(rolled.rolled_back);
+    try testing.expectEqualSlices(bool, &.{ false, true, false, false, false, true }, &buf);
+}
+
+test "suppress_mask: ban-script cjk blocks CJK and split-BPE tokens while keeping non-CJK, EOS, and input tokenization intact" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+
+    // Real byte-level BPE tokenizer:
+    //   0: "hello" (ASCII)
+    //   1: "äºº" (UTF-8 0xE4 0xBA 0xBA = "人", CJK)
+    //   2: "æ¸"  (UTF-8 0xE6 0xB8 = split-BPE CJK prefix)
+    //   3: "ï¼"  (UTF-8 0xEF 0xBC = split-BPE fullwidth prefix)
+    //   4: "Â«"  (UTF-8 0xC2 0xAB = "«", non-CJK)
+    //   5: "<|endoftext|>" (added EOS token)
+    const raw_tok =
+        \\{
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "ignore_merges": true,
+        \\    "vocab": {
+        \\      "hello": 0,
+        \\      "\u00e4\u00ba\u00ba": 1,
+        \\      "\u00e6\u00b8": 2,
+        \\      "\u00ef\u00bc": 3,
+        \\      "\u00c2\u00ab": 4
+        \\    },
+        \\    "merges": []
+        \\  },
+        \\  "added_tokens": [
+        \\    {"id": 5, "content": "<|endoftext|>", "special": true}
+        \\  ]
+        \\}
+    ;
+    var tok = try tokenizer_mod.parseTokenizerContent(testing.io, a, raw_tok);
+    defer tok.deinit();
+
+    const banned = try script_ban.collectIds(a, &tok, .cjk, &.{5});
+    defer a.free(banned);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, banned);
+
+    // Input tokenization stays completely unchanged: CJK text still encodes to id 1.
+    const encoded = try tok.encode(a, "\u{4EBA}");
+    defer a.free(encoded);
+    try testing.expectEqualSlices(u32, &.{1}, encoded);
+
+    const built = try buildSuppressMaskWith(&.{}, banned, tok.definedVocabSize(), 6, s);
+    defer _ = mlx.mlx_array_free(built.mask);
+    try testing.expectEqual(@as(usize, 3), built.extra_applied);
+
+    // CJK tokens (1, 2, 3) dominate raw logits; non-CJK id 4 ("«") is next highest.
+    var data = [_]f32{ -1000, 100, 90, 80, 50, -1000 };
+    const shape3 = [_]c_int{ 1, 1, 6 };
+    const logits3 = mlx.mlx_array_new_data(&data, &shape3, 3, .float32);
+    defer _ = mlx.mlx_array_free(logits3);
+
+    try testing.expectEqual(@as(u32, 1), try evalLazyToken(try sampleTokenLazy(logits3, .{ .temperature = 0.0 }, s)));
+    try testing.expectEqual(@as(u32, 4), try evalLazyToken(try sampleTokenLazy(logits3, .{ .temperature = 0.0, .suppress_mask = built.mask }, s)));
+    try testing.expectEqual(@as(u32, 4), try evalLazyToken(try sampleTokenLazy(logits3, .{ .temperature = 1.0, .suppress_mask = built.mask }, s)));
+    try testing.expectEqual(@as(u32, 4), (try sampleToken(logits3, .{ .temperature = 0.0, .suppress_mask = built.mask }, null, s)).token_id);
+
+    // EOS id 5 stays unmasked and reachable.
+    var eos_data = [_]f32{ -1000, 100, -1000, -1000, -1000, 60 };
+    const eos_logits = mlx.mlx_array_new_data(&eos_data, &shape3, 3, .float32);
+    defer _ = mlx.mlx_array_free(eos_logits);
+    try testing.expectEqual(@as(u32, 5), try evalLazyToken(try sampleTokenLazy(eos_logits, .{ .temperature = 0.0, .suppress_mask = built.mask }, s)));
+
+    // Repeat calls to installSuppressMaskWith free any pre-existing xfm.suppress_mask cleanly.
+    var xfm = @import("test_support.zig").testTrunk("qwen4_exp");
+    xfm.config.vocab_size = 6;
+    xfm.s = s;
+    xfm.suppress_mask = null;
+    defer if (xfm.suppress_mask) |m| {
+        _ = mlx.mlx_array_free(m);
+    };
+
+    sut.installSuppressMaskWith(&xfm, &tok, &.{5}, .cjk, "--ban-script");
+    try testing.expect(xfm.suppress_mask != null);
+    try testing.expectEqual(@as(u32, 4), try evalLazyToken(try sampleTokenLazy(logits3, .{ .temperature = 0.0, .suppress_mask = xfm.suppress_mask }, s)));
+
+    // Re-installing replaces and frees the prior mask; turning off frees and clears to null.
+    sut.installSuppressMaskWith(&xfm, &tok, &.{5}, .cjk, "--ban-script");
+    try testing.expect(xfm.suppress_mask != null);
+    sut.installSuppressMaskWith(&xfm, &tok, &.{5}, .off, "default");
+    try testing.expect(xfm.suppress_mask == null);
 }
 
 /// Deterministic Gaussian logits (Box-Muller over an xorshift stream): diffuse

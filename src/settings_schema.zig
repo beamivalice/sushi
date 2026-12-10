@@ -13,6 +13,7 @@ const sched_policy = @import("sched_policy.zig");
 const loop_spec = @import("loop_spec.zig");
 const flag_value = @import("flag_value.zig");
 const prefix_policy = @import("prefix_policy.zig");
+const script_ban = @import("text/script_ban.zig");
 
 // ── Shared Defaults & Bounds ──
 
@@ -436,6 +437,7 @@ pub const server_keys = [_]KeySpec{
     .{ .name = "continue_after_thought", .kind = .bool, .reaches_load = false, .cli_neg_flag = "--no-continue-after-thought" },
     .{ .name = "max_concurrent", .kind = .int, .min = 1, .max = sched_policy.MAX_BATCH_GROUP, .reaches_load = true, .cli_flag = "--max-concurrent" },
     .{ .name = "hf_cache", .kind = .bool, .reaches_load = false, .cli_flag = "--hf-cache" },
+    .{ .name = "ban_script", .kind = .choice, .choices = &script_ban.Script.choices, .reaches_load = true, .cli_flag = "--ban-script" },
 };
 
 /// MCP Board keys, nested under the file's `"server"."board"` object.

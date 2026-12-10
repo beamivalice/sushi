@@ -133,6 +133,10 @@ const shared =
     \\                      (otherwise generation_config.json, then 1.0 = off)
     \\  --top-k <n>         Serve-mode default top_k (0 to 1000) for requests that omit it
     \\                      (otherwise generation_config.json, then 0 = off)
+    \\  --ban-script <opt>  Suppress output tokens of a script at model load: off (default)
+    \\                      or cjk (blocks CJK ideographs, Kana, Bopomofo, and CJK/fullwidth
+    \\                      punctuation from sampling while leaving prompt tokenization intact;
+    \\                      outranks model-settings.json `server.ban_script`)
     \\  --timeout <n>       Stall timeout in seconds: abort a request after n seconds
     \\                      WITHOUT producing a token (default: 300, 0=none). A request
     \\                      that keeps generating never times out, however long it runs.

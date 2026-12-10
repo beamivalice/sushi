@@ -57,6 +57,7 @@ const layers = [_]Layer{
     .{ .path = "src/text/tokenizer_nfc.zig", .rank = 1, .kind = .text_only },
     .{ .path = "src/text/tokenizer_deepseek.zig", .rank = 1, .kind = .text_only },
     .{ .path = "src/text/json_schema.zig", .rank = 1, .kind = .text_only },
+    .{ .path = "src/text/script_ban.zig", .rank = 1, .kind = .text_only },
     .{ .path = "src/text/prompt_tok_cache.zig", .rank = 1, .kind = .host_general },
     .{ .path = "src/text/json_grammar.zig", .rank = 2, .kind = .text_only },
     .{ .path = "src/text/tokenizer.zig", .rank = 2, .kind = .host_tokenizer },

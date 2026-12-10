@@ -12,6 +12,7 @@ const kv_disk_writer = @import("kv_disk_writer.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const loop_spec = @import("loop_spec.zig");
 const mcp_http_server = @import("mcp/http_server.zig");
+const script_ban = @import("text/script_ban.zig");
 
 const ModelRegistry = model_registry_mod.ModelRegistry;
 
@@ -474,6 +475,27 @@ pub fn setMaxConcurrentFile(n: ?u32) void {
 pub fn maxConcurrentFile() ?u32 {
     const n = max_concurrent_file.load(.monotonic);
     return if (n == no_max_concurrent_file) null else n;
+}
+
+/// `--ban-script` as given; null = not passed, so `server.ban_script`, else `.off` decides.
+pub var ban_script_flag: ?script_ban.Script = null;
+
+const no_ban_script_file: u8 = std.math.maxInt(u8);
+var ban_script_file = std.atomic.Value(u8).init(no_ban_script_file);
+
+/// The saved `server.ban_script`, read at each model load; the settings API updates it while serving.
+pub fn setBanScriptFile(s: ?script_ban.Script) void {
+    ban_script_file.store(if (s) |v| @backingInt(v) else no_ban_script_file, .monotonic);
+}
+
+pub fn banScriptFile() ?script_ban.Script {
+    const raw = ban_script_file.load(.monotonic);
+    if (raw == no_ban_script_file) return null;
+    return std.enums.fromInt(script_ban.Script, raw);
+}
+
+pub fn activeBanScript() setting_source.Setting(script_ban.Script) {
+    return model_settings.banScript(ban_script_flag, banScriptFile());
 }
 
 /// Extra headroom kept unplanned under the enforced wired limit (default `0 GiB` = auto: leave `GPU_FLOOR_SLACK_BYTES`
