@@ -289,6 +289,10 @@ pub const Telemetry = struct {
     active_tool_started_ms: ?i64 = null,
     /// Elapsed seconds of the currently running tool (refreshed via `refreshStallSecLocked`).
     stall_sec: u64 = 0,
+    /// Accumulated time (ms) spent in `.running` across closed stretches.
+    active_ms: u64 = 0,
+    /// Monotonic awake timestamp (ms) when the current `.running` stretch started (`null` when not running).
+    active_started_ms: ?i64 = null,
     last_event_ms: i64 = 0,
     active_tool: ?[]u8 = null,
     active_tool_args: ?[]u8 = null,
@@ -367,6 +371,37 @@ pub const Telemetry = struct {
         const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
         const elapsed_ms = @max(@as(i64, 0), now_ms - started_ms);
         return @intCast(@divTrunc(elapsed_ms, 1000));
+    }
+
+    /// Sets `state`, starting/stopping the active-time stopwatch on `.running` transitions.
+    pub fn setStateLocked(self: *Telemetry, next: WorkerState) void {
+        const was_running = self.state == .running;
+        if (was_running != (next == .running) or self.active_started_ms != null or next == .running) {
+            const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+            self.advanceActiveLocked(next, now_ms);
+        }
+        self.state = next;
+    }
+
+    fn advanceActiveLocked(self: *Telemetry, next: WorkerState, now_ms: i64) void {
+        if (next == .running) {
+            if (self.active_started_ms == null) self.active_started_ms = now_ms;
+        } else if (self.active_started_ms) |started_ms| {
+            self.active_ms += @intCast(@max(@as(i64, 0), now_ms - started_ms));
+            self.active_started_ms = null;
+        }
+    }
+
+    /// Total active (`.running`) seconds including the live stretch.
+    pub fn activeSecLocked(self: *const Telemetry) u64 {
+        var live_ms: u64 = 0;
+        if (self.state == .running) {
+            if (self.active_started_ms) |started_ms| {
+                const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+                live_ms = @intCast(@max(@as(i64, 0), now_ms - started_ms));
+            }
+        }
+        return (self.active_ms + live_ms) / 1000;
     }
 
     /// Refreshes and returns `self.stall_sec` from `active_tool_started_ms`.
@@ -689,4 +724,38 @@ test "worker_types: WorkerState.paused, context math, compact threshold validati
     try std.testing.expectEqual(@as(?i64, null), tel.active_tool_started_ms);
     try std.testing.expectEqual(@as(u64, 0), tel.currentStallSecLocked());
     try std.testing.expectEqual(@as(u64, 0), tel.stall_sec);
+}
+
+test "worker_types: active time stopwatch accumulates only while running" {
+    var tel: Telemetry = .{ .allocator = std.testing.allocator, .io = std.testing.io, .state = .idle };
+    try std.testing.expectEqual(@as(u64, 0), tel.activeSecLocked());
+
+    tel.setStateLocked(.running);
+    try std.testing.expect(tel.active_started_ms != null);
+    // Rewind the stretch start to simulate 90s of running.
+    tel.active_started_ms = tel.active_started_ms.? - 90_000;
+    try std.testing.expect(tel.activeSecLocked() >= 90);
+
+    tel.setStateLocked(.paused);
+    try std.testing.expect(tel.active_started_ms == null);
+    const frozen = tel.activeSecLocked();
+    try std.testing.expect(frozen >= 90 and frozen < 100);
+    try std.testing.expectEqual(frozen, tel.activeSecLocked());
+
+    tel.setStateLocked(.running);
+    tel.active_started_ms = tel.active_started_ms.? - 60_000;
+    try std.testing.expect(tel.activeSecLocked() >= frozen + 60);
+
+    tel.setStateLocked(.exited);
+    const final = tel.activeSecLocked();
+    try std.testing.expect(final >= frozen + 60);
+    try std.testing.expectEqual(final, tel.activeSecLocked());
+
+    // Future start timestamp (clock skew) clamps to 0.
+    var skew: Telemetry = .{ .allocator = std.testing.allocator, .io = std.testing.io, .state = .idle };
+    skew.setStateLocked(.running);
+    skew.active_started_ms = skew.active_started_ms.? + 1_000_000;
+    try std.testing.expectEqual(@as(u64, 0), skew.activeSecLocked());
+    skew.setStateLocked(.idle);
+    try std.testing.expectEqual(@as(u64, 0), skew.active_ms);
 }
