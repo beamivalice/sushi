@@ -49,20 +49,19 @@ The kernel:
 - Holds both cost rows in threadgroup memory.
 - Stores every step's half costs to device scratch and re-scores the traced state's candidates on traceback, instead of
   keeping backpointers.
-- Hashes each candidate's pair (the low rates, where the 32 KiB of costs leaves no room for the 256 KiB table) or
-  reads a half2 table built on the host from `format.decodePair`.
+- Hashes each candidate's pair (the wide-state low rates `n = 24..30`, 1 tile per threadgroup) or
+  reads a 256 KiB half2 decode table in device memory built on the host from `format.decodePair` (shared across 2–4 tiles per threadgroup).
 
-The per-rate plan (tiles per threadgroup, threads, table rows) does not change the codes. The plan ubench is
-`SUSHI_ENCODER_PAIR1_UBENCH=<n,...>`. It runs every plan against SPEC1 w15 in one process, interleaved, at pin 64:
+The per-rate plan (`tiles`, `threads`, `table_rows` in `pair_kernel.planFor`) does not change the codes; `pair_kernel.isValidPlan` checks admissibility. Time or override plans with `sushi-ubench run enc.pair1` (interleaved against an alternate plan via `--opt plan=<tiles>,<threads>,<table_rows>` and SPEC1 w15, with byte-identity verification):
 
-| n | plan | PAIR1 / SPEC1 w15 |
+| n | plan (`tiles`, `threads`, `table_rows`) | note |
 |---|---|---|
-| 24-30 | 1 tile, 1024 threads (n30 512), hash | 1.26-1.52 |
-| 32 | 2 tiles, 256 threads, table | 0.96 |
-| 34 | 2 tiles, 512 threads, table | 1.07-1.12 |
-| 36-38 | 2 tiles, 128 threads, table | 0.75-0.85 |
+| 24–30 | 1 tile, 1024 threads, hash (`0`) | keeps `best[8]` in registers (`n=30` at 512 threads doubled to `best[16]` and hit a 4.4× spill cliff on M5 Max, #814/#817) |
+| 32–38 | 2 tiles, 256 threads, table (`256`) | `threads >= 256` unlocks `uint4` table loads (`vw = 4`) and halves `best[64]` → `best[32]` vs the old `n=36, 38` (128t) slot |
+| 40–46 | 4 tiles, 256 threads, table (`256`) | `vw = 4` across 4 tiles |
+| 48–64 | 4 tiles, 128 threads, table (`256`) | includes `n=64` (previously fell into `else` at 2 tiles) |
 
-Hashing every edge bounds K1.5 to K1.875 (n24-30): the exact fma order leaves nothing to factor out of an edge.
+Hashing every edge bounds K1.5 to K1.875 (`n = 24..30`): the exact fma order leaves nothing to factor out of an edge.
 
 ## Quantizer
 

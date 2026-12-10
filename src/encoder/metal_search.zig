@@ -827,6 +827,10 @@ fn decodeTable(allocator: std.mem.Allocator, s: mlx.mlx_stream, code: encode.Cod
     return table;
 }
 
+/// Plan override for `enc.pair1` microbenches and plan-invariance tests; validated by `pair_kernel.isValidPlan` and
+/// never changes output codewords.
+pub var pair_plan_override: ?pair_kernel.Plan = null;
+
 const PairKey = struct { n: u32, threads: u32, pin: u32, tiles: u32, table_rows: u32 };
 var pair_keys: [16]PairKey = undefined;
 var pair_kernels: [16]?mlx.mlx_fast_metal_kernel = @splat(null);
@@ -1060,10 +1064,11 @@ pub const Search = struct {
         if (!encode.validPinPass(pin_pass)) return error.PinPassUnsupported;
         if (tiles.len == 0) return error.EmptyTensor;
         if (tiles.len % tile_len != 0) return error.ShapeMismatch;
-        var plan = pair_kernel.planFor(rate.n);
+        var plan = pair_plan_override orelse pair_kernel.planFor(rate.n);
+        if (!pair_kernel.isValidPlan(rate.n, plan)) return error.GeometryUnsupported;
         // Fewer threads each carry more states; the codewords do not change.
         while (plan.threads > cap and plan.threads / 2 >= 32 * plan.tiles) plan.threads /= 2;
-        if (plan.threads > cap) return error.GeometryUnsupported;
+        if (plan.threads > cap or !pair_kernel.isValidPlan(rate.n, plan)) return error.GeometryUnsupported;
         const shape = pair_kernel.shapeOf(rate.n, plan);
         const kernel = try getPairKernel(allocator, rate.n, plan, pin_pass / 2);
         const table = if (plan.table_rows > 0) try pairTable(allocator, rate) else mlx.mlx_array_new_int(0);
@@ -2943,7 +2948,7 @@ test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quan
     var perm: [tile_len]usize = undefined;
     format.tensorCorePerm(&perm);
     for (pair_search.fixtures) |fx| {
-        for ([_]u32{ 24, 28, 30, 32, 34, 36, 40, 48, 64 }) |n| {
+        for ([_]u32{ 24, 28, 30, 32, 34, 36, 38, 40, 48, 64 }) |n| {
             const rate = format.Rate{ .n = n };
             const base = fx.raw[(n - 24) / 2 * per_rate ..][0..per_rate];
             const tiles_b = base[0 .. n_tiles * tile_len * 4];
@@ -3227,5 +3232,54 @@ test "metal_search: 16-lane subRowVec, fmaRowVec, and addRowVec match scalar bit
         for (want, b) |*w, bv| w.* = bv + w.*;
         addRowVec(got, b);
         try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+    }
+}
+
+test "metal_search: pair_plan_override keeps PAIR1 codes byte-identical and refuses invalid plans" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    defer pair_plan_override = null;
+
+    const pair1: format.Decode = .{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const n_tiles: usize = 4;
+    var tiles: [n_tiles * tile_len]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x814_0030);
+    for (&tiles) |*v| v.* = prng.random().floatNorm(f32);
+
+    // Invalid overrides must fail cleanly with GeometryUnsupported before kernel compilation.
+    const bad_cases = [_]struct { n: u32, plan: pair_kernel.Plan }{
+        .{ .n = 30, .plan = .{ .tiles = 0, .threads = 1024, .table_rows = 0 } },
+        .{ .n = 30, .plan = .{ .tiles = 2, .threads = 1024, .table_rows = 0 } },
+        .{ .n = 30, .plan = .{ .tiles = 1, .threads = 192, .table_rows = 0 } },
+        .{ .n = 64, .plan = .{ .tiles = 2, .threads = 512, .table_rows = 256 } },
+    };
+    var bad_out: [n_tiles * 64]u16 = undefined;
+    for (bad_cases) |bc| {
+        pair_plan_override = bc.plan;
+        try t.expectError(error.GeometryUnsupported, encodeTiles(t.allocator, s, .{ .n = bc.n }, pair1, &tiles, bad_out[0 .. n_tiles * bc.n], null, encode.default_pin_pass));
+    }
+
+    // Valid alternative plans must produce byte-identical packed codes and reconstructions.
+    const cases = [_]struct { n: u32, alt: pair_kernel.Plan }{
+        .{ .n = 30, .alt = .{ .tiles = 1, .threads = 512, .table_rows = 0 } },
+        .{ .n = 34, .alt = .{ .tiles = 2, .threads = 512, .table_rows = 256 } },
+        .{ .n = 36, .alt = .{ .tiles = 2, .threads = 128, .table_rows = 256 } },
+        .{ .n = 64, .alt = .{ .tiles = 2, .threads = 128, .table_rows = 256 } },
+    };
+    for (cases) |c| {
+        const rate: format.Rate = .{ .n = c.n };
+        var want_p: [n_tiles * 64]u16 = undefined;
+        var got_p: [n_tiles * 64]u16 = undefined;
+        var want_r: [n_tiles * tile_len]f32 = undefined;
+        var got_r: [n_tiles * tile_len]f32 = undefined;
+
+        pair_plan_override = null;
+        try encodeTiles(t.allocator, s, rate, pair1, &tiles, want_p[0 .. n_tiles * c.n], &want_r, encode.default_pin_pass);
+        pair_plan_override = c.alt;
+        try encodeTiles(t.allocator, s, rate, pair1, &tiles, got_p[0 .. n_tiles * c.n], &got_r, encode.default_pin_pass);
+
+        try t.expectEqualSlices(u16, want_p[0 .. n_tiles * c.n], got_p[0 .. n_tiles * c.n]);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&want_r), std.mem.sliceAsBytes(&got_r));
     }
 }
