@@ -503,7 +503,7 @@ pub fn depthAttend(ops: *Ops, sources: []const Arr, addend: ?Arr, query: Arr, no
     }
     const qs = mlx.getShape(query);
     if (qs.len != 1 or qs[0] != h) return error.ShapeMismatch;
-    if (t >= 1 and t <= 16) return depthAttendDecode(ops, sources, addend, query, normalize_values, @intCast(sources.len), h, t);
+    if (t >= 1 and t <= 16) return depthAttendDecode(ops, sources, addend, query, normalize_values);
     return depthAttendOps(ops, sources, addend, query, normalize_values);
 }
 
@@ -575,16 +575,33 @@ var depthattend_decode_def = metal_def.Def{
     .source = DEPTHATTEND_DECODE_SOURCE,
 };
 
-fn depthAttendDecode(ops: *Ops, sources: []const Arr, addend: ?Arr, query: Arr, normalize_values: bool, n_src: c_int, h: c_int, t: c_int) !Arr {
+fn depthAttendDecode(ops: *Ops, sources: []const Arr, addend: ?Arr, query: Arr, normalize_values: bool) !Arr {
     var srcs: [64]Arr = undefined;
     for (sources, 0..) |src, i| srcs[i] = src;
     if (addend) |ad| srcs[sources.len - 1] = try ops.binary(.add, srcs[sources.len - 1], ad);
     // Cada fuente es `[T, H]`: apiladas como `[1, T, H]` y concatenadas por el eje 0 dan el
     // `[N, T, H]` del kernel (una fila por threadgroup).
+    const all32 = try packSources(ops, srcs[0..sources.len]);
+    return depthAttendPacked(ops, all32, query, normalize_values);
+}
+
+/// The sources `[T, H]` each stacked as the `[N, T, H]` f32 block the decode kernel reads. Sources that stay the same
+/// across calls (the loop's message bank) are packed once and passed to `depthAttendPacked`.
+pub fn packSources(ops: *Ops, sources: []const Arr) !Arr {
+    const first = mlx.getShape(sources[0]);
     var stack: [64]Arr = undefined;
-    for (srcs[0..sources.len], 0..) |src, i| stack[i] = try ops.reshape(src, &.{ 1, t, h });
-    const all = try ops.concat(stack[0..sources.len], 0);
-    const all32 = try ops.contiguous(try ops.cast(all, .float32));
+    for (sources, 0..) |src, i| stack[i] = try ops.reshape(src, &.{ 1, first[0], first[1] });
+    const all = if (sources.len == 1) stack[0] else try ops.concat(stack[0..sources.len], 0);
+    return ops.contiguous(try ops.cast(all, .float32));
+}
+
+/// `depthAttend` (no addend, `1 <= T <= 16`) over sources already packed by `packSources`: `[T, H]`.
+pub fn depthAttendPacked(ops: *Ops, all32: Arr, query: Arr, normalize_values: bool) !Arr {
+    const sh = mlx.getShape(all32);
+    if (sh.len != 3 or sh[1] < 1 or sh[1] > 16) return error.ShapeMismatch;
+    const n_src = sh[0];
+    const t = sh[1];
+    const h = sh[2];
     const q32 = try ops.contiguous(try ops.cast(query, .float32));
     const shape_out = [_]c_int{ t, h };
     const ints = [_]metal_def.Tmpl{
