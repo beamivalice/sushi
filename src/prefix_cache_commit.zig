@@ -2041,6 +2041,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     for (cps) |*cp| merged_ssm_bytes += ssmCheckpointBytes(cp);
                 }
                 e.tokens = tokens_owned;
+                e.stampHead();
                 e.tokens_hash = disk_format.hashTokens(tokens_owned);
                 e.snapshot = new_snap;
                 e.snapshot_gen = types.bumpCounter(&self.counter);
@@ -2119,8 +2120,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const incoming_gen = types.bumpCounter(&self.counter);
             self.disk_only_written_id = null;
             self.disk_only_written_seq = 0;
+            const incoming_head = types.entryHead(tokens_owned);
             const incoming: Entry = .{
                 .tokens = tokens_owned,
+                .head = incoming_head.ids,
+                .head_len = incoming_head.len,
                 .tokens_hash = disk_format.hashTokens(tokens_owned),
                 .has_tools = has_tools,
                 .vision_key = eff_vision_key,

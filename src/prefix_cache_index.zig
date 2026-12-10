@@ -208,6 +208,22 @@ pub fn servedSpan(e: *const Entry, key: RestoreKey, prompt_len: usize) ?usize {
     return @min(@min(e.tokens.len, prompt_len), limit);
 }
 
+/// Tokens of an entry's head the lookup compares inline (`Entry.head`).
+pub const HEAD_PREFILTER_TOKENS = types.HEAD_PREFILTER_TOKENS;
+
+pub const EntryHead = types.EntryHead;
+pub const entryHead = types.entryHead;
+
+/// How many leading tokens of `prompt` the head `head` shares with it, comparing no further than the head holds:
+/// exactly `commonPrefixLen(entry.tokens, prompt, min(prompt.len, HEAD_PREFILTER_TOKENS))`. `prompt` must already
+/// be cut to the served span.
+pub fn headShared(head: []const u32, prompt: []const u32) usize {
+    const n = @min(head.len, prompt.len);
+    var m: usize = 0;
+    while (m < n and head[m] == prompt[m]) m += 1;
+    return m;
+}
+
 pub const RingRestore = struct { len: usize, cp: ?*const KVCacheSnapshot };
 
 /// Where an entry restores a match of `shared` tokens. A ringed entry's own ring holds the
@@ -322,7 +338,18 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var best: prefix_policy.BestMatch = .{};
             for (self.entries.items, 0..) |*e, i| {
                 const max_shared = servedSpan(e, key, prompt_ids.len) orelse continue;
-                const shared = prefix_policy.commonPrefixLen(e.tokens, prompt_ids, max_shared);
+                // The head compare reads the ids inline on the entry; only an entry whose whole head matched walks
+                // the rest of its tokens (from where the head ended), and one whose first token disagrees serves
+                // nothing, so it is counted and skipped without touching `e.tokens`.
+                var fresh: EntryHead = undefined;
+                const head: []const u32 = if (e.head_len == types.HEAD_UNSET) blk: {
+                    fresh = entryHead(e.tokens);
+                    break :blk fresh.ids[0..fresh.len];
+                } else e.head[0..e.head_len];
+                std.debug.assert(std.mem.eql(u32, head, e.tokens[0..head.len]));
+                const h = @min(head.len, max_shared);
+                const head_shared = headShared(head[0..h], prompt_ids[0..h]);
+                const shared = if (head_shared < h) head_shared else h + prefix_policy.commonPrefixLen(e.tokens[h..], prompt_ids[h..], max_shared - h);
 
                 // Record the RAW match before the restorability filter can drop
                 // this candidate — a null return with a long raw match is the
@@ -331,6 +358,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     p.candidates += 1;
                     if (shared > p.best_raw) p.best_raw = shared;
                 }
+                if (h > 0 and head_shared == 0) continue;
 
                 // An un-restorable ringed or QSA-gap candidate stays eligible at 0, so any healthy covering
                 // entry strictly outranks it while a lookup with nothing better still surfaces the named miss/gap.

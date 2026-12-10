@@ -768,7 +768,7 @@ test "a freed MiMo slot returns its KV to the OS, not to MLX's pool" {
     _ = mlx.mlx_clear_cache();
 }
 
-test "the admission pass respells a waiting prompt as its conversation's record before it is admitted, and leaves one sent as token ids, one that bypasses the cache and one run with other tools as sent; a longer spelling takes its tokens from a max_tokens that filled the context" {
+test "the admission pass respells a waiting prompt as its conversation's record before it is admitted, and leaves one sent as token ids, and one that bypasses the cache as sent; one run with other tools is respelled like any other, for tools never partition the records; a longer spelling takes its tokens from a max_tokens that filled the context" {
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -855,7 +855,9 @@ test "the admission pass respells a waiting prompt as its conversation's record 
     try testing.expectEqual(@as(u32, 1), tight.max_tokens);
     try testing.expectEqualSlices(u32, &prompt, ids.full_prompt);
     try testing.expectEqualSlices(u32, &prompt, bypass.full_prompt);
-    try testing.expectEqualSlices(u32, &prompt, tools.full_prompt);
+    // `has_tools` does not partition respelling (tools are rendered into the prompt tokens): it follows the record too.
+    try testing.expectEqual(prompt.len + 2, tools.full_prompt.len);
+    try testing.expectEqualSlices(u32, &record, tools.full_prompt[0..record.len]);
     try testing.expectEqualSlices(u32, &prompt, vkey.full_prompt);
     try testing.expectEqualSlices(u32, &prompt, media.full_prompt);
     // Its max_tokens filled the context: the two tokens the spelling adds come out of it.
@@ -1262,6 +1264,36 @@ test "the scheduler's phase counts are its lists: a queued request is pending al
     // The pass over a slot ends after `decoding` has it: between the two it is one request.
     try sch.prefilling.append(testing.allocator, &slots[6]);
     try testing.expectEqual(metrics_mod.Phases{ .pending = 3, .prefilling = 1, .decoding = 3 }, sch.phaseCounts());
+}
+
+test "the scheduler's phase counts terminate with a decoding list as long as the gauge's hash buckets, probing a prefilling slot that is absent from it" {
+    const queue_ops = scheduler.queue_ops_mod;
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.pending = .empty;
+    sch.prefilling = .empty;
+    sch.decoding = .empty;
+    defer sch.pending.deinit(testing.allocator);
+    defer sch.prefilling.deinit(testing.allocator);
+    defer sch.decoding.deinit(testing.allocator);
+    // Fake addresses stand in for the slots: `gaugeState` only reads the pointer value, nothing dereferences them.
+    const stride = std.mem.alignForward(usize, 16, @alignOf(Slot));
+    const base = std.mem.alignForward(usize, 0x10_0000, @alignOf(Slot));
+    const n = queue_ops.decoding_buckets;
+    // A decoding list of exactly `decoding_buckets` distinct slots: were it hashed into that many buckets, every bucket
+    // would be taken and the probe for an absent slot would never meet an empty one.
+    for (0..n) |i| try sch.decoding.append(testing.allocator, @ptrFromInt(base + i * stride));
+    const absent: *Slot = @ptrFromInt(base + n * stride);
+    try sch.prefilling.append(testing.allocator, absent);
+    try testing.expectEqual(metrics_mod.Phases{ .prefilling = 1, .decoding = n }, sch.phaseCounts());
+    // A prefilling slot that is also decoding is not counted twice, at the hashed size and past it alike.
+    try sch.prefilling.append(testing.allocator, sch.decoding.items[n - 1]);
+    try testing.expectEqual(metrics_mod.Phases{ .prefilling = 1, .decoding = n }, sch.phaseCounts());
+    sch.decoding.shrinkRetainingCapacity(n / 2);
+    try testing.expectEqual(metrics_mod.Phases{ .prefilling = 2, .decoding = n / 2 }, sch.phaseCounts());
+    sch.prefilling.items[1] = sch.decoding.items[n / 2 - 1];
+    try testing.expectEqual(metrics_mod.Phases{ .prefilling = 1, .decoding = n / 2 }, sch.phaseCounts());
 }
 
 test "a decode tick's gauge is the rows of its widest joined forward, whoever dispatched it, and 0 for a tick that joined none" {
@@ -6617,4 +6649,30 @@ test "S2 pointRequestStamp: stable across steady-state decode (pos & version) an
     h4.last_picks[1] = null;
     h4.mark_fixed[1][3] = arr_a;
     try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
+}
+
+test "queue_ops: the decoding set's bucket keeps the two entries a slot and its neighbour hash to" {
+    const queue_ops = scheduler.queue_ops_mod;
+    // `gaugeState` hashes `decoding` into a stack set and probes linearly, comparing pointers: two slots in the same
+    // bucket must both be found, not one overwriting the other. The bucket reads only the address, so two addresses
+    // a whole bucket ring apart stand in for the slots; nothing dereferences them.
+    const ring = (@as(usize, 1) << 4) * queue_ops.decoding_buckets;
+    const base = std.mem.alignForward(usize, 0x10_0000, @alignOf(Slot));
+    const a: *Slot = @ptrFromInt(base);
+    const b: *Slot = @ptrFromInt(base + ring);
+    try std.testing.expectEqual(queue_ops.decodingBucket(a), queue_ops.decodingBucket(b));
+    var buckets: [queue_ops.decoding_buckets]?*Slot = @splat(null);
+    for ([_]*Slot{ a, b }) |slot| {
+        var idx = queue_ops.decodingBucket(slot);
+        while (buckets[idx]) |occupant| : (idx = (idx + 1) & (queue_ops.decoding_buckets - 1)) {
+            if (occupant == slot) break;
+        } else buckets[idx] = slot;
+    }
+    for ([_]*Slot{ a, b }) |slot| {
+        var idx = queue_ops.decodingBucket(slot);
+        const found = while (buckets[idx]) |occupant| : (idx = (idx + 1) & (queue_ops.decoding_buckets - 1)) {
+            if (occupant == slot) break true;
+        } else false;
+        try std.testing.expect(found);
+    }
 }

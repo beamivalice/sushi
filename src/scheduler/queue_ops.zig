@@ -415,14 +415,40 @@ pub fn gaugeState(self: *Scheduler) GaugeState {
     self.queue_mu.lockUncancelable(self.io);
     defer self.queue_mu.unlock(self.io);
     var prefilling: u64 = 0;
-    // A slot is appended to `decoding` before its prefill pass lets go of it.
+    // A slot is appended to `decoding` before its prefill pass lets go of it, so the two lists overlap: a prefilling
+    // slot already decoding is not counted twice. `decoding` is hashed once into a stack set (it is never longer than
+    // half the buckets here, so the open-addressed probe always meets an empty slot; past that the scan is used) so the membership test is O(1) instead of a scan of `decoding`
+    // for every prefilling slot.
+    const decoded: ?[]const *Slot = if (self.decoding.items.len <= decoding_buckets / 2) self.decoding.items else null;
+    var buckets: [decoding_buckets]?*Slot = @splat(null);
+    if (decoded) |list| for (list) |slot| {
+        var idx = decodingBucket(slot);
+        while (buckets[idx]) |occupant| : (idx = (idx + 1) & (decoding_buckets - 1)) {
+            if (occupant == slot) break;
+        } else buckets[idx] = slot;
+    };
     for (self.prefilling.items) |slot| {
-        if (std.mem.indexOfScalar(*Slot, self.decoding.items, slot) == null) prefilling += 1;
+        const also_decoding = if (decoded != null) blk: {
+            var idx = decodingBucket(slot);
+            while (buckets[idx]) |occupant| : (idx = (idx + 1) & (decoding_buckets - 1)) {
+                if (occupant == slot) break :blk true;
+            }
+            break :blk false;
+        } else std.mem.indexOfScalar(*Slot, self.decoding.items, slot) != null;
+        if (!also_decoding) prefilling += 1;
     }
     return .{
         .phases = .{ .pending = self.pending.items.len, .prefilling = prefilling, .decoding = self.decoding.items.len },
         .busy = !self.parked or self.in_flight > 0 or hasWorkPendingLocked(self),
     };
+}
+
+/// Buckets of the stack set `gaugeState` hashes `decoding` into: at most half this many decoding slots are hashed (load
+/// factor <= 50%), so a probe for an absent slot always terminates.
+pub const decoding_buckets = 64;
+
+pub fn decodingBucket(slot: *Slot) usize {
+    return (@intFromPtr(slot) >> 4) & (decoding_buckets - 1);
 }
 
 /// The requests it holds, by where each one is: what the queue gauges publish (`Metrics.setPhases`).
@@ -599,6 +625,9 @@ fn admitPendingLockedInner(sch: *Scheduler, do_respell: bool) usize {
     }
     var queue_line: [192]u8 = undefined;
     for (sch.pending.items) |held| {
+        // Only a slot not yet logged as waiting has a line to print (and `queueLogLine` marks it): the format and the
+        // wait read are skipped for every other held slot, which is all of them on a steady pass.
+        if (held.isQueueLogged()) continue;
         if (slot_admission.queueLogLine(sch, &queue_line, held)) |line| log.info("{s} req={d}\n", .{ line, held.request_id });
     }
     return n_prefill;

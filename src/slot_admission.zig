@@ -22,6 +22,10 @@ const sched = @import("arch/sched.zig");
 const sched_policy = @import("sched_policy.zig");
 const static_bill = @import("billing/static_bill.zig");
 const forward_refusal_mod = @import("forward_refusal.zig");
+const prefix_cache_mod = @import("prefix_cache.zig");
+const prefix_cache_index = @import("prefix_cache_index.zig");
+const RestoreKey = prefix_cache_index.RestoreKey;
+const RestoreMatch = prefix_cache_index.RestoreMatch;
 
 pub const PostEvictionWidth = @import("scheduler/services.zig").PostEvictionWidth;
 
@@ -313,6 +317,18 @@ pub const EntryIdSet = struct {
         }
     }
 
+    /// Entry ids a live slot of `model` restored whole: exactly the entries `hasLiveEntryId` names, so the ones
+    /// `retainedTokensFor` leaves out because a slot's reservation already holds them. A partial restore that still
+    /// shares its donor's buffers is protected from eviction (`addLive`) but is still counted as retained, so it is
+    /// not here.
+    pub fn addWholeLive(self: *EntryIdSet, a: std.mem.Allocator, sch: *Scheduler, model: usize) !void {
+        var it = ActiveSlotIter.init(sch);
+        while (it.next()) |s| {
+            if (@intFromPtr(s.model) != model or !slotHoldsAdmission(s) or !s.restored_whole) continue;
+            try self.add(a, s.restored_entry);
+        }
+    }
+
     /// Entry ids whose buffers another slot of `model` (excluding `exclude`) still shares across
     /// `decoding`, `prefilling`, and `cleanup_head` (even if finished/errored while awaiting `deinit`).
     pub fn addLiveShared(self: *EntryIdSet, a: std.mem.Allocator, sch: *Scheduler, model: usize, exclude: *const Slot) !void {
@@ -327,12 +343,20 @@ pub const EntryIdSet = struct {
 /// Tokens the model's retained hot-cache entries hold in RAM, never an entry a live slot uses (its slot's
 /// reservation holds it) and never a checked-out one. The SSD tier's records hold nothing in the token pool.
 pub fn retainedTokensFor(sch: *Scheduler, model: *const model_registry_mod.LoadedModel) u64 {
+    var live: EntryIdSet = .{};
+    defer live.deinit(sch.allocator);
+    live.addWholeLive(sch.allocator, sch, @intFromPtr(model)) catch {};
+    return retainedTokensForWithLiveSet(model, live.items());
+}
+
+/// `retainedTokensFor` with the model's whole-restored live entry ids (`EntryIdSet.addWholeLive`) read once by the
+/// caller, so a pass over the candidates walks the slots once instead of once per entry.
+pub fn retainedTokensForWithLiveSet(model: *const model_registry_mod.LoadedModel, live_ids: []const u64) u64 {
     const hc = model.prefix_cache orelse return 0;
-    const model_id = @intFromPtr(model);
     var tokens: u64 = 0;
     for (hc.entries.items) |e| {
         if (e.checkout != null) continue;
-        if (hasLiveEntryId(sch, model_id, e.id)) continue;
+        if (e.id != 0 and std.mem.indexOfScalar(u64, live_ids, e.id) != null) continue;
         tokens +|= e.tokens.len;
     }
     return tokens;
@@ -373,7 +397,7 @@ pub fn capWaitLine(buf: []u8, c: sched_policy.AdmitCand, cands: []const sched_po
 }
 
 /// What `s` shares with a retained entry for the lookup to restore from it: the key its own lookup will ask with.
-fn restoreKey(s: *const Slot) @import("prefix_cache_index.zig").RestoreKey {
+fn restoreKey(s: *const Slot) RestoreKey {
     const require_ssm_checkpoint = s.ssm_entries != null or (if (s.model.config) |c| @import("arch/prefix.zig").ownsState(c) else false);
     return .{
         .has_tools = s.has_tools,
@@ -388,6 +412,65 @@ fn restoreKey(s: *const Slot) @import("prefix_cache_index.zig").RestoreKey {
 /// The waiting requests one admission pass reads, in queue order.
 pub const CAND_MAX = 64;
 
+/// One candidate's restore match and prompt, read at most once per admission pass (and again only after a reclaim
+/// pass evicted something) rather than once per reclaim pass. `gen` is the eviction generation `match` was read at;
+/// `uncached` until the first read, so a candidate that never reaches the cache (no `max_kv_tokens`) never reads it.
+const CandMatch = struct {
+    prompt: []const u32,
+    key: RestoreKey,
+    match: RestoreMatch = .{},
+    gen: u32 = uncached,
+
+    const uncached = std.math.maxInt(u32);
+};
+
+/// The match read from the cache, hit or miss, unless a reclaim pass has evicted something since (`eviction_gen`
+/// moved on): then a hit is kept while its entry is still there, and a miss is read again, since evicting a longer
+/// partial match can expose a shorter whole one. `evictOldestForTokensDeferringSpill` is the only mutation a pass
+/// makes, so between evictions every call after the first is a field read.
+fn candMatchNow(cache: *const prefix_cache_mod.HotPrefixCache, cm: *CandMatch, eviction_gen: u32) RestoreMatch {
+    if (cm.gen == eviction_gen) return cm.match;
+    if (cm.gen != CandMatch.uncached and cm.match.id != 0) {
+        var present = false;
+        for (cache.entries.items) |e| if (e.id == cm.match.id) {
+            present = true;
+            break;
+        };
+        if (present) {
+            cm.gen = eviction_gen;
+            return cm.match;
+        }
+    }
+    cm.match = cache.restoreEntry(cm.prompt, cm.key);
+    cm.gen = eviction_gen;
+    return cm.match;
+}
+
+/// Entry ids a live slot of each candidate's model restored whole, read once per admission pass
+/// (`EntryIdSet.addWholeLive`) so a reclaim pass walks the slots once per model instead of once per entry.
+const ModelLiveIds = struct {
+    models: [CAND_MAX]usize = @splat(0),
+    sets: [CAND_MAX]EntryIdSet = @splat(.{}),
+    len: usize = 0,
+
+    fn deinit(self: *ModelLiveIds, a: std.mem.Allocator) void {
+        for (self.sets[0..self.len]) |*set| set.deinit(a);
+    }
+
+    /// The set of `model`'s live entry ids, built on first use.
+    fn get(self: *ModelLiveIds, a: std.mem.Allocator, sch: *Scheduler, model: *LoadedModel) []const u64 {
+        const model_id = @intFromPtr(model);
+        for (self.models[0..self.len], 0..) |m, i| {
+            if (m == model_id) return self.sets[i].items();
+        }
+        if (self.len == self.models.len) return &.{};
+        self.models[self.len] = model_id;
+        self.len += 1;
+        self.sets[self.len - 1].addWholeLive(a, sch, model_id) catch {};
+        return self.sets[self.len - 1].items();
+    }
+};
+
 fn resolveCapVerdictsLocked(
     sch: *Scheduler,
     cand_buf: *[CAND_MAX]sched_policy.AdmitCand,
@@ -395,6 +478,14 @@ fn resolveCapVerdictsLocked(
     n_cands: usize,
 ) void {
     var admit_idx: [16]usize = undefined;
+    // Both read once for the whole reclaim loop: the match a candidate restores from, and its model's live entry
+    // ids (the `retainedTokensFor` scan). `pass` re-reads only what a reclaim eviction could have changed: the match
+    // is read lazily (only a candidate under `max_kv_tokens` asks for it) and `eviction_gen` counts the evictions.
+    var matches: [CAND_MAX]CandMatch = undefined;
+    for (sch.pending.items[0..n_cands], 0..) |s, i| matches[i] = .{ .prompt = s.full_prompt, .key = restoreKey(s) };
+    var eviction_gen: u32 = 0;
+    var live_ids: ModelLiveIds = .{};
+    defer live_ids.deinit(sch.allocator);
     var pass: u8 = 0;
     while (true) : (pass += 1) {
         var live_buf: [32]sched_policy.AdmitCand = undefined;
@@ -405,11 +496,11 @@ fn resolveCapVerdictsLocked(
             const count_gate = if (cfg) |c| c.max_concurrent > 0 else false;
             const kv_cap = if (cfg) |c| c.max_kv_tokens > 0 else false;
             const live = if (kv_cap) liveFor(sch, model) else ModelLive{ .slots = if (count_gate) liveCountFor(sch, model) else 0 };
-            const retained = if (kv_cap) retainedTokensFor(sch, s.model) else 0;
+            const retained = if (kv_cap) retainedTokensForWithLiveSet(s.model, live_ids.get(sch.allocator, sch, s.model)) else 0;
             var own: u64 = 0;
             var own_id: u64 = 0;
             if (kv_cap) if (s.model.prefix_cache) |*cache| {
-                const match = cache.restoreEntry(s.full_prompt, restoreKey(s));
+                const match = candMatchNow(cache, &matches[i], eviction_gen);
                 if (match.id != 0 and !hasLiveEntryId(sch, model, match.id)) {
                     own = match.tokens;
                     own_id = match.id;
@@ -431,7 +522,7 @@ fn resolveCapVerdictsLocked(
         _ = sched_policy.admitPendingTick(cand_buf[0..n_cands], live_buf[0..n_live], &admit_idx, verdicts[0..n_cands]);
         // Retained entries are the only obstacle: give the pool room, then ask again.
         var reclaimed = false;
-        for (sch.pending.items[0..n_cands], verdicts[0..n_cands]) |s, v| {
+        for (sch.pending.items[0..n_cands], verdicts[0..n_cands], 0..) |s, v, i| {
             if (v != .reclaim) continue;
             const cfg = s.model.config orelse continue;
             const hc = if (s.model.prefix_cache) |*h| h else continue;
@@ -442,7 +533,7 @@ fn resolveCapVerdictsLocked(
             protect.addLive(sch.allocator, sch, model_id) catch continue;
             var credited: EntryIdSet = .{};
             defer credited.deinit(sch.allocator);
-            const match = hc.restoreEntry(s.full_prompt, restoreKey(s));
+            const match = candMatchNow(hc, &matches[i], eviction_gen);
             // `own` subtracts only entries actually counted in `retainedTokensFor` (`!hasLiveEntryId`), even when
             // `protect` also shields a partially-restored entry whose buffers a live slot still shares.
             const own = if (match.id != 0 and !hasLiveEntryId(sch, model_id, match.id)) match.tokens else 0;
@@ -452,10 +543,10 @@ fn resolveCapVerdictsLocked(
             var sib_reserved: u64 = 0;
             var sib_own: u64 = 0;
             var protect_oom = false;
-            for (sch.pending.items[0..n_cands], verdicts[0..n_cands]) |o, ov| {
+            for (sch.pending.items[0..n_cands], verdicts[0..n_cands], 0..) |o, ov, j| {
                 if (ov != .admit or o.model != s.model) continue;
                 sib_reserved +|= slotReservation(o);
-                const m = hc.restoreEntry(o.full_prompt, restoreKey(o));
+                const m = candMatchNow(hc, &matches[j], eviction_gen);
                 if (m.id == 0) continue;
                 if (!hasLiveEntryId(sch, model_id, m.id) and !credited.contains(m.id)) {
                     sib_own +|= m.tokens;
@@ -470,12 +561,14 @@ fn resolveCapVerdictsLocked(
                 };
             }
             if (protect_oom) continue;
-            const held = live.reserved +| sib_reserved +| (retainedTokensFor(sch, s.model) -| own -| sib_own) +| slotReservation(s);
+            const retained_now = retainedTokensForWithLiveSet(s.model, live_ids.get(sch.allocator, sch, s.model));
+            const held = live.reserved +| sib_reserved +| (retained_now -| own -| sib_own) +| slotReservation(s);
             const need = held -| cfg.max_kv_tokens;
             // `queue_mu` is held here and we are outside `arch_handle.turnFor`: defer any lazy SSD
             // eviction spills until `admitPending` unlocks `queue_mu` and enters each model's turn.
             if (need == 0 or hc.evictOldestForTokensDeferringSpill(need, protect.items()) == 0) continue;
             reclaimed = true;
+            eviction_gen +%= 1;
         }
         if (!reclaimed or pass >= 8) break;
     }
@@ -1736,6 +1829,12 @@ test "live entry protection and retained token accounting handle more than 64 di
     }
     try testing.expect(saw_live_65);
     try testing.expect(saw_cand_own);
+    // The pass-wide live set reads the same 65 live entries: the helper and the delegating scan agree.
+    var live: EntryIdSet = .{};
+    defer live.deinit(a);
+    try live.addWholeLive(a, &sch, @intFromPtr(&model));
+    try testing.expectEqual(@as(usize, N_LIVE), live.items().len);
+    try testing.expectEqual(retainedTokensFor(&sch, &model), retainedTokensForWithLiveSet(&model, live.items()));
 }
 
 test "memoryAdmitCount omits ledger-reserved prefilling slots for same-ledger candidates while other models still count them" {
