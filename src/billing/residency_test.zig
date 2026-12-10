@@ -576,3 +576,202 @@ test "residency_policy: planDonorCede Pass-2 ranks by post-Pass-1 remaining park
     try testing.expectEqual(@as(u64, 0), out[0].parked_bytes);
     try testing.expectEqual(@as(u64, 10), out[1].parked_bytes);
 }
+
+test "residency_policy: rankDonors, collectPinnedBlockers and planDonorCede keep the reference insertion-sort order bit-exactly" {
+    const rankDonors = residency.rankDonors;
+    const donorBetter = residency.donorBetter;
+
+    // A 40-entry fleet with heavy ties on all four keys and entries in scrambled `entries` order, so any ordering
+    // change (sort, tie-break, or top-K truncation) would show.
+    var fleet: [40]Entry = undefined;
+    for (&fleet, 0..) |*e, i| {
+        const lru: i64 = @intCast((i * 7) % 5);
+        const parked: u64 = ((i * 13) % 4) * 100;
+        e.* = .{
+            .index = 39 - i,
+            .state = if (i % 11 == 3) .unloaded else .ready,
+            .pinned = i % 3 == 0,
+            .is_ledger = i % 9 != 5,
+            .last_used_ns = lru,
+            .bytes_resident = 1000,
+            .cedable_now = ((i * 5) % 3) * 10,
+            .cedable_after_parked = parked +| (((i * 5) % 3) * 10),
+            .ledger_budget = 2000,
+            .ledger_floor = 500,
+        };
+    }
+
+    const Ref = struct {
+        fn eligible(e: Entry, target: ?usize, evicted: []const usize) bool {
+            if (e.state != .ready or !e.is_ledger or e.cedable_after_parked == 0) return false;
+            if (target) |t| if (e.index == t) return false;
+            for (evicted) |v| if (v == e.index) return false;
+            return true;
+        }
+        fn rank(entries: []const Entry, target: ?usize, evicted: []const usize, out: []usize) usize {
+            var count: usize = 0;
+            for (entries) |e| {
+                if (!eligible(e, target, evicted)) continue;
+                if (count < out.len) {
+                    out[count] = e.index;
+                    count += 1;
+                    var j = count - 1;
+                    while (j > 0) : (j -= 1) {
+                        if (!donorBetter(e, byIdx(entries, out[j - 1]))) break;
+                        out[j] = out[j - 1];
+                        out[j - 1] = e.index;
+                    }
+                } else {
+                    if (!donorBetter(e, byIdx(entries, out[count - 1]))) continue;
+                    out[count - 1] = e.index;
+                    var j = count - 1;
+                    while (j > 0) : (j -= 1) {
+                        if (!donorBetter(e, byIdx(entries, out[j - 1]))) break;
+                        out[j] = out[j - 1];
+                        out[j - 1] = e.index;
+                    }
+                }
+            }
+            return count;
+        }
+        fn byIdx(entries: []const Entry, idx: usize) Entry {
+            for (entries) |e| if (e.index == idx) return e;
+            return undefined;
+        }
+        fn pinned(entries: []const Entry, target: ?usize, out: []usize) usize {
+            var count: usize = 0;
+            for (entries) |e| {
+                if (e.state != .ready or !e.pinned) continue;
+                if (target) |t| if (e.index == t) continue;
+                if (count >= out.len) break;
+                out[count] = e.index;
+                count += 1;
+            }
+            var i: usize = 1;
+            while (i < count) : (i += 1) {
+                const key = out[i];
+                const key_e = byIdx(entries, key);
+                var j = i;
+                while (j > 0) : (j -= 1) {
+                    const prev = byIdx(entries, out[j - 1]);
+                    if (prev.last_used_ns < key_e.last_used_ns or
+                        (prev.last_used_ns == key_e.last_used_ns and prev.index <= key_e.index)) break;
+                    out[j] = out[j - 1];
+                }
+                out[j] = key;
+            }
+            return count;
+        }
+    };
+
+    var evicted_buf: [3]usize = undefined;
+    for ([_]usize{ 0, 1, 3 }) |n_evicted| {
+        for (0..n_evicted) |i| evicted_buf[i] = fleet[i * 6].index;
+        const evicted = evicted_buf[0..n_evicted];
+        for ([_]?usize{ null, 0, 7, 39 }) |target| {
+            for ([_]usize{ 1, 2, 5, 16, 64 }) |cap| {
+                var got: [64]usize = undefined;
+                var want: [64]usize = undefined;
+                const n_got = rankDonors(&fleet, target, evicted, got[0..cap]);
+                const n_want = Ref.rank(&fleet, target, evicted, want[0..cap]);
+                try testing.expectEqual(n_want, n_got);
+                try testing.expectEqualSlices(usize, want[0..n_want], got[0..n_got]);
+
+                var pin_got: [64]usize = undefined;
+                var pin_want: [64]usize = undefined;
+                const p_got = collectPinnedBlockers(&fleet, target, pin_got[0..cap]);
+                const p_want = Ref.pinned(&fleet, target, pin_want[0..cap]);
+                try testing.expectEqual(p_want, p_got);
+                try testing.expectEqualSlices(usize, pin_want[0..p_want], pin_got[0..p_got]);
+            }
+
+            // Pass 1 + Pass 2 across every shortfall: the plan must match the reference two-pass allocation.
+            for ([_]u64{ 1, 50, 100, 150, 260, 400, 900, 5000 }) |want_bytes| {
+                var plan_buf: [64]DonorAction = undefined;
+                const plan = planDonorCede(&fleet, target, evicted, want_bytes, &plan_buf);
+
+                var order: [64]usize = undefined;
+                const n_order = Ref.rank(&fleet, target, evicted, order[0..64]);
+
+                var ref_out: [64]DonorAction = undefined;
+                for (order[0..n_order], 0..) |idx, slot| {
+                    const e = Ref.byIdx(&fleet, idx);
+                    ref_out[slot] = .{
+                        .index = idx,
+                        .budget_before = e.ledger_budget,
+                        .budget_after = e.ledger_budget,
+                        .floor_bytes = e.ledger_floor,
+                    };
+                }
+                var ref_left = want_bytes;
+                var ref_idle: u64 = 0;
+                for (ref_out[0..n_order]) |*act| {
+                    if (ref_left == 0) break;
+                    const e = Ref.byIdx(&fleet, act.index);
+                    const take = @min(ref_left, e.cedable_now);
+                    if (take == 0) continue;
+                    act.idle_bytes = take;
+                    act.total_bytes +|= take;
+                    act.budget_after -|= take;
+                    ref_left -= take;
+                    ref_idle +|= take;
+                }
+                var ref_parked: u64 = 0;
+                while (ref_left > 0) {
+                    var best: ?usize = null;
+                    var best_avail: u64 = 0;
+                    var best_lru: i64 = 0;
+                    var best_idx: usize = 0;
+                    for (ref_out[0..n_order], 0..) |act, pos| {
+                        if (act.parked_bytes > 0) continue;
+                        const e = Ref.byIdx(&fleet, act.index);
+                        const avail = e.cedable_after_parked -| e.cedable_now;
+                        if (avail == 0) continue;
+                        const better = if (best == null)
+                            true
+                        else if (avail != best_avail)
+                            avail > best_avail
+                        else if (e.last_used_ns != best_lru)
+                            e.last_used_ns < best_lru
+                        else
+                            e.index < best_idx;
+                        if (better) {
+                            best = pos;
+                            best_avail = avail;
+                            best_lru = e.last_used_ns;
+                            best_idx = e.index;
+                        }
+                    }
+                    const pos = best orelse break;
+                    const take = @min(ref_left, best_avail);
+                    ref_out[pos].parked_bytes = take;
+                    ref_out[pos].total_bytes +|= take;
+                    ref_out[pos].budget_after -|= take;
+                    ref_left -= take;
+                    ref_parked +|= take;
+                }
+                var ref_active: usize = 0;
+                for (ref_out[0..n_order]) |act| {
+                    if (act.total_bytes == 0) continue;
+                    ref_out[ref_active] = act;
+                    ref_active += 1;
+                }
+
+                try testing.expectEqual(ref_active, plan.len);
+                try testing.expectEqual(ref_idle, plan.idle_given);
+                try testing.expectEqual(ref_parked, plan.parked_given);
+                try testing.expectEqual(ref_idle +| ref_parked, plan.total_given);
+                try testing.expectEqual(ref_left, plan.shortfall_remaining);
+                for (ref_out[0..ref_active], plan_buf[0..plan.len]) |want_act, got_act| {
+                    try testing.expectEqual(want_act.index, got_act.index);
+                    try testing.expectEqual(want_act.idle_bytes, got_act.idle_bytes);
+                    try testing.expectEqual(want_act.parked_bytes, got_act.parked_bytes);
+                    try testing.expectEqual(want_act.total_bytes, got_act.total_bytes);
+                    try testing.expectEqual(want_act.budget_before, got_act.budget_before);
+                    try testing.expectEqual(want_act.budget_after, got_act.budget_after);
+                    try testing.expectEqual(want_act.floor_bytes, got_act.floor_bytes);
+                }
+            }
+        }
+    }
+}

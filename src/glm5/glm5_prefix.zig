@@ -460,6 +460,18 @@ fn tierRows(rows: ?MlaRows) ?prefix_arch.Rows {
     return if (rows) |r| prefix_arch.Rows.ofName("glm5", r) else null;
 }
 
+/// A `(position, bytes)` checkpoint pair, priced with the bytes of every checkpoint at or below it.
+const PricedPair = struct {
+    pos: usize,
+    cum: u64,
+    at: usize,
+
+    fn before(_: void, a: PricedPair, b: PricedPair) bool {
+        if (a.pos != b.pos) return a.pos < b.pos;
+        return a.at < b.at;
+    }
+};
+
 /// The MLA rows (a checkpoint position) a GLM commit keeps, chosen before anything is copied.
 /// `budget` 0 keeps every row. A RAM tier keeps the rows, its checkpoints and the window within
 /// `budget`, as `commitImpl`'s trim does, shedding checkpoints to fit; the SSD tier (`disk`)
@@ -507,16 +519,30 @@ pub fn glmCommitLenFor(
         }
         return null;
     }
+    // Unsorted: one sort of `(pos, bytes)` pairs prices every distinct position once, then a linear walk over the
+    // original indices answers exactly what the O(K^2) rescan did: the first (highest) original index under `newest`
+    // whose position and every checkpoint at or below it fit.
+    var pair_buf: [pc.HotPrefixCache.SHED_SIM_MAX]PricedPair = undefined;
+    var cum_at: [pc.HotPrefixCache.SHED_SIM_MAX]u64 = undefined;
+    for (positions, cp_bytes, 0..) |q, b, idx| {
+        pair_buf[idx] = .{ .pos = q, .cum = b, .at = idx };
+    }
+    std.sort.pdq(PricedPair, pair_buf[0..positions.len], {}, PricedPair.before);
+    // `cum` becomes the bytes of every checkpoint at or below `pos`: one ascending pass over the equal positions.
+    var running: u64 = 0;
+    var i: usize = 0;
+    while (i < positions.len) {
+        var j = i;
+        while (j < positions.len and pair_buf[j].pos == pair_buf[i].pos) : (j += 1) running += pair_buf[j].cum;
+        while (i < j) : (i += 1) {
+            pair_buf[i].cum = running;
+            cum_at[pair_buf[i].at] = running;
+        }
+    }
     var k = positions.len;
     while (k > 0) {
         k -= 1;
-        if (positions[k] < newest) {
-            var total: u64 = @as(u64, positions[k]) * row_bytes;
-            for (positions, cp_bytes) |q, b| {
-                if (q <= positions[k]) total += b;
-            }
-            if (total <= budget) return positions[k];
-        }
+        if (positions[k] < newest and @as(u64, positions[k]) * row_bytes + cum_at[k] <= budget) return positions[k];
     }
     return null;
 }
@@ -549,7 +575,7 @@ pub fn glmLenFor(self: *const pc.HotPrefixCache, cps: []const SSMCheckpoint, off
     // Beside an SSD tier the hot entry keeps only its newest checkpoints, so only those are priced.
     if (!disk and budget > 0 and newest > 0 and self.capturesLiveForDisk()) {
         var kept: u64 = 0;
-        for (byte_buf[cps.len -| checkpoint_hot_kept .. cps.len]) |b| kept += b;
+        for (byte_buf[cps.len -| checkpoint_hot_kept..cps.len]) |b| kept += b;
         if (@as(u64, newest) * row_bytes + kept + window_bytes <= budget) return newest;
     }
     return glmCommitLenFor(self.cp_thin, budget, disk, newest, row_bytes, window_bytes, pos_buf[0..cps.len], byte_buf[0..cps.len]);

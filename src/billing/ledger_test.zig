@@ -83,6 +83,48 @@ test "the ledger keeps the most it ever committed: a release lowers the sum, nev
     try t.expectEqual(@as(u64, 1000), l.peak());
 }
 
+fn lineSum(s: Snapshot) u64 {
+    var tot: u64 = 0;
+    for (s.by_line) |b| tot += b;
+    return tot;
+}
+
+test "an over-release is clamped to what its line holds, never wrapping the sum, and is counted" {
+    const t = std.testing;
+    var l: Ledger = .{};
+    l.setBudget(1000);
+    try l.reserveMany(&.{ .{ .weights, 600 }, .{ .state, 300 } }, null);
+    try t.expectEqual(@as(u64, 900), l.committed());
+    try t.expectEqual(@as(u64, 0), l.releaseUnderflows());
+
+    // Releasing past a line's own bytes gives back only those bytes: the sum never wraps toward 2^64.
+    l.release(.state, 301);
+    try t.expectEqual(@as(u64, 1), l.releaseUnderflows());
+    try t.expectEqual(@as(u64, 0), l.of(.state));
+    try t.expectEqual(@as(u64, 600), l.committed());
+    try t.expectEqual(@as(u64, 600), lineSum(l.snapshot()));
+
+    // Releasing a line that holds nothing changes nothing and is still counted.
+    l.release(.media, 4096);
+    try t.expectEqual(@as(u64, 2), l.releaseUnderflows());
+    try t.expectEqual(@as(u64, 0), l.of(.media));
+    try t.expectEqual(@as(u64, 600), l.committed());
+    try t.expectEqual(@as(u64, 600), lineSum(l.snapshot()));
+
+    // A release larger than the whole bill clamps to the line, and every line stays at or below its own bytes.
+    l.release(.weights, std.math.maxInt(u64));
+    try t.expectEqual(@as(u64, 3), l.releaseUnderflows());
+    try t.expectEqual(@as(u64, 0), l.of(.weights));
+    try t.expectEqual(@as(u64, 0), l.committed());
+    try t.expectEqual(@as(u64, 0), lineSum(l.snapshot()));
+
+    // An exact release is not an underflow.
+    try l.reserve(.slots, 50, null);
+    l.release(.slots, 50);
+    try t.expectEqual(@as(u64, 3), l.releaseUnderflows());
+    try t.expectEqual(@as(u64, 0), l.committed());
+}
+
 test "the model bill is the sum of its lines, committed whole or not at all" {
     const t = std.testing;
     const bill: ModelBill = .{ .weights = 600, .slots = 50, .static = 30, .pipelines = 5, .arena = 70, .host = 15, .margin = 10 };
