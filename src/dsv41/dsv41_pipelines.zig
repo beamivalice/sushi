@@ -107,6 +107,7 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
     if (config.loop.spec.isRequested() or config.loop.active) {
         const eff_depth: u32 = if (config.loop.active or config.loop.probed) config.loop.depth else (config.loop.spec.depth orelse 0);
         d.addInt("loop active", 1);
+        if (eff_depth >= 2) d.addInt("loop multi pass", 1);
         d.addInt("loop trained passes", config.loop.trained_passes);
         if (config.loop.folded_rate_n != 0) d.addInt("loop folded rate n", config.loop.folded_rate_n);
         if (config.drafterOn() and config.loop.folded_dspark_rate_n != 0) {
@@ -535,7 +536,19 @@ test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expe
     const s_loop_true = arch.coolerPipelineScope(&loop_drm);
     try testing.expect(!std.mem.eql(u8, &s_loop_false, &s_loop_true));
 
-    // Non-shader runtime knobs (`max_pos`, `yarn_factor`, `prefillStartWidth`, `loop.depth`, `loop.cd_omega`, `loop.spec.dir`)
+    // Multi-pass loop (`depth >= 2`) compiles windowed-indexer pipelines skipped at `depth == 1`,
+    // so `depth == 1` MUST isolate from `depth >= 2`, while `depth == 2`, `3`, `4` share one scope.
+    var loop_d1 = loop_base;
+    loop_d1.loop.depth = 1;
+    loop_d1.loop.spec.depth = 1;
+    try testing.expect(!std.mem.eql(u8, &s_loop_false, &arch.coolerPipelineScope(&loop_d1)));
+
+    var loop_d2_same = loop_base;
+    loop_d2_same.loop.depth = 2;
+    loop_d2_same.loop.spec.depth = 2;
+    try testing.expectEqualSlices(u8, &s_loop_false, &arch.coolerPipelineScope(&loop_d2_same));
+
+    // Non-shader runtime knobs (`max_pos`, `yarn_factor`, `prefillStartWidth`, `loop.depth >= 2`, `loop.cd_omega`, `loop.spec.dir`)
     // share the exact same `coolerPipelineScope`.
     var runtime_tweak = loop_base;
     runtime_tweak.dsv41.?.max_pos = base.dsv41.?.max_pos / 2;

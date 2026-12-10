@@ -1567,6 +1567,7 @@ pub fn Ops(comptime DiskTier: type) type {
         /// Sweep other models' fingerprints under the same base: strays always, LRU once they
         /// collectively exceed one budget's worth. SSD-first only.
         pub fn sweepSiblings(self: *DiskTier) void {
+            self.joinSiblingSweep();
             if (!self.ssd_first) return;
             const base = self.base_dir orelse return;
             refreshDiskBudget(self);

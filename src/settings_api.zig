@@ -1561,6 +1561,9 @@ pub fn applyModelEditsOnEntry(
     const c = entry.config orelse return out;
     const xfm: ?*trunk_mod.Trunk = if (entry.handle) |h| arch_handle.trunk(h) else null;
     const idle = entry.refcount.load(.acquire) == 0;
+    // Non-atomic `entry.config` / `xfm.config` fields are read locklessly by in-flight HTTP handlers
+    // holding a refcount (`refcount > 0`); refuse live config mutations until the model is idle.
+    if (!idle) return out;
     const eql = std.mem.eql;
 
     // Group loop runtime edits (`loop_depth`, `loop_cd_omega`, `loop_cd_ref`, `loop_exit_cos`) so a combined
@@ -1677,6 +1680,8 @@ pub fn applyModelEditsOnEntry(
             if (eng_opt) |eng| {
                 if (!eng.plan.resident) {
                     const old_bias = eng.cache_bias;
+                    const old_label = eng.cache_bias_label;
+                    const old_bias_logged = eng.bias_logged;
                     const has_disk = entry.prefix_cache != null and entry.prefix_cache.?.disk != null;
                     // Preserve exact vs lossy (`-cbias`) SSD prefix cache isolation.
                     if (has_disk and (old_bias > 0) != (new_bias > 0)) continue;
@@ -1710,6 +1715,15 @@ pub fn applyModelEditsOnEntry(
                     }
                     if (!refresh_ok) {
                         eng.cache_bias = old_bias;
+                        eng.cache_bias_label = old_label;
+                        eng.bias_logged = old_bias_logged;
+                        for (eng.layers) |*layer| {
+                            if (!layer.active or layer.borrowed or layer.resident_map.ctx != null) continue;
+                            if (layer.spec_slots.ctx != null) {
+                                layer.spec_dirty = true;
+                                layer.refreshSpec(eng.allocator, eng.s, old_bias) catch {};
+                            }
+                        }
                         continue;
                     }
                 }
@@ -1731,14 +1745,17 @@ pub fn applyModelEditsOnEntry(
                             pf.stop();
                             eng.prefetcher = null;
                         }
-                    } else if (eng.prefetcher != null) {
+                    } else if (eng.prefetcher) |pf| {
                         const lead: u8 = if (entry.handle) |h| arch_handle.prefetchLeadRows(h) else 0;
                         if (lead == 0) continue;
-                        if (eng.prefetcher) |pf| {
-                            pf.stop();
-                            eng.prefetcher = null;
-                        }
-                        if (eng.startPrefetchWithProbe("[reconfig]", new_pct, lead, false) == null) continue;
+                        eng.prefetchQuiesce();
+                        const probe_rate = eng.probeReadRate() catch continue;
+                        if (probe_rate.max_bps <= 0) continue;
+                        const new_credit = @import("expert_stream.zig").PrefetchCredit.init(new_pct, probe_rate.max_bps, eng.prefetchTargets(lead));
+                        const io = std.Io.Threaded.global_single_threaded.io();
+                        pf.mu.lockUncancelable(io);
+                        pf.credit = new_credit;
+                        pf.mu.unlock(io);
                     } else {
                         // Turning `0 -> >0` requires arch-side router bias init and Cooler plan lead-row matching.
                         continue;
@@ -4906,17 +4923,22 @@ test "settings api: writeSpec emits reaches_load=false for non-load keys and app
     try testing.expectEqual(@as(u32, 4), cfg.max_concurrent);
     try testing.expectEqual(@as(u32, 16384), cfg.overrides.ctx);
 
-    // Busy entry (`refcount > 0`) refuses structural edits (`ctx_size`, `max_concurrent`) while still allowing `max_tokens`.
+    // Busy entry (`refcount > 0`) refuses ALL non-atomic config mutations so lockless HTTP readers never race.
     entry.refcount.store(1, .release);
     defer entry.refcount.store(0, .release);
     const busy_edits = [_]Edit{
+        .{ .key = "preserve_thinking", .value = .{ .bool = true } },
         .{ .key = "max_tokens", .value = .{ .integer = 8192 } },
+        .{ .key = "max_kv_tokens", .value = .{ .integer = 16384 } },
+        .{ .key = "prefix_cache_mem_gb", .value = .{ .float = 2.0 } },
         .{ .key = "ctx_size", .value = .{ .integer = 8192 } },
         .{ .key = "max_concurrent", .value = .{ .integer = 2 } },
     };
     const r3 = applyModelEditsOnEntry(a, entry, &busy_edits, &empty_locks);
-    try testing.expectEqual(@as(usize, 1), r3.applied);
-    try testing.expectEqual(@as(?u32, 8192), cfg.overrides.max_tokens);
+    try testing.expectEqual(@as(usize, 0), r3.applied);
+    try testing.expectEqual(@as(?bool, false), cfg.overrides.preserve_thinking);
+    try testing.expectEqual(@as(?u32, 4096), cfg.overrides.max_tokens);
+    try testing.expectEqual(@as(u64, 32768), cfg.max_kv_tokens);
     try testing.expectEqual(@as(u32, 16384), cfg.overrides.ctx);
     try testing.expectEqual(@as(u32, 4), cfg.max_concurrent);
 }
