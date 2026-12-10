@@ -27,6 +27,7 @@ const Tiny = struct {
     cpu: mlx.mlx_stream,
 
     fn openOn(s: ?mlx.mlx_stream) !Tiny {
+        try mlx.requireGpu();
         const dir = std.mem.span(std.c.getenv("STEP5_BF16_TINY") orelse return error.SkipZigTest);
         const a = testing.allocator;
         var t: Tiny = .{
@@ -1141,4 +1142,160 @@ test "R5A-02c step5_plan: runDraftBatch falls back to serial when p.joined < 4 i
     try step5_plan.runDraftBatch(m, &drafter, &ptrs, &t1s, drafter.num_layers, &batch_out);
     defer for (&batch_out) |*b| b.deinit();
     try testing.expectEqual(ref0, core.pool_refusals);
+}
+
+test "tensor api: null/non-Cooler guards, unary/binary promotion, floor_divide, sumAxis, fastRope, and prefix_compat latch" {
+    try mlx.requireGpu();
+    step5_held.releaseHeld();
+    const was_en = mlx.engine.enabled;
+    defer test_support.restoreEngine(was_en);
+
+    // Build a genuine non-Cooler MLX array before entering Cooler scope.
+    mlx.engine.enabled = false;
+    const mlx_raw = blk: {
+        const v = [_]u8{7};
+        break :blk try mlx.newData(&v, &.{1}, .uint8);
+    };
+    defer _ = mlx.mlx_array_free(mlx_raw);
+    try testing.expect(!api.isOurs(mlx_raw));
+
+    mlx.engine.enabled = true;
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    defer {
+        api.engine.close();
+        api.engine.trim();
+    }
+
+    // 1. Null and non-Cooler boundary safety.
+    try testing.expectEqual(@as(usize, 0), api.getShape(api.none).len);
+    try testing.expectEqual(@as(usize, 0), api.ndim(api.none));
+    try testing.expectEqual(@as(usize, 0), api.size(api.none));
+    try testing.expect(!api.isAvailable(api.none));
+    try testing.expect(!api.isAvailable(mlx_raw));
+    try testing.expectError(error.TensorNull, api.eval(api.none));
+    try testing.expectError(error.TensorNull, api.data(f32, api.none));
+    try testing.expectError(error.TensorUnsupported, api.eval(mlx_raw));
+    try testing.expectError(error.TensorUnsupported, api.evalAll(&.{ api.none, mlx_raw }));
+    try testing.expectError(error.TensorUnsupported, api.asyncEval(&.{ api.none, mlx_raw }));
+    try testing.expectError(error.TensorUnsupported, api.data(u8, mlx_raw));
+    try api.evalAll(&.{api.none});
+    try api.asyncEval(&.{api.none});
+
+    // 2. data(T, a) divisibility and alignment guards.
+    const u8_arr = try api.newData(&[_]u8{ 1, 2, 3, 4, 5 }, &.{5}, .uint8);
+    defer api.free(u8_arr);
+    try testing.expectError(error.TensorDtype, api.data(u32, u8_arr));
+    const odd_slice = try api.slice(u8_arr, &.{1}, &.{5}, &.{1});
+    defer api.free(odd_slice);
+    try testing.expectError(error.TensorDtype, api.data(u32, odd_slice));
+
+    // 3. unary float promotion on int32 inputs and bool refusal on .negative.
+    const i_in = try api.newData(&[_]i32{ 0, 1, 4 }, &.{3}, .int32);
+    defer api.free(i_in);
+    const sq = try api.unary(.sqrt, i_in);
+    defer api.free(sq);
+    try testing.expectEqual(api.Dtype.float32, api.dtype(sq));
+    const sq_v = try api.data(f32, sq);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), sq_v[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), sq_v[1], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 2.0), sq_v[2], 1e-5);
+
+    const ex = try api.unary(.exp, i_in);
+    defer api.free(ex);
+    try testing.expectEqual(api.Dtype.float32, api.dtype(ex));
+    try testing.expectApproxEqAbs(@as(f32, 1.0), (try api.data(f32, ex))[0], 1e-5);
+
+    const b_arr = try api.newData(&[_]bool{ true, false }, &.{2}, .bool_);
+    defer api.free(b_arr);
+    try testing.expectError(error.TensorDtype, api.unary(.negative, b_arr));
+
+    // 4. binary promotion + floor_divide signed/unsigned/float/bool edge cases.
+    const si_a = try api.newData(&[_]i32{ -7, 7, -6, -7 }, &.{4}, .int32);
+    defer api.free(si_a);
+    const si_b = try api.newData(&[_]i32{ 3, -3, 3, -3 }, &.{4}, .int32);
+    defer api.free(si_b);
+    const fd_i = try api.binary(.floor_divide, si_a, si_b);
+    defer api.free(fd_i);
+    try testing.expectEqual(api.Dtype.int32, api.dtype(fd_i));
+    try testing.expectEqualSlices(i32, &.{ -3, -3, -2, 2 }, try api.data(i32, fd_i));
+
+    const ui_a = try api.newData(&[_]u32{ 7, 6 }, &.{2}, .uint32);
+    defer api.free(ui_a);
+    const ui_b = try api.newData(&[_]u32{ 3, 3 }, &.{2}, .uint32);
+    defer api.free(ui_b);
+    const fd_u = try api.binary(.floor_divide, ui_a, ui_b);
+    defer api.free(fd_u);
+    try testing.expectEqual(api.Dtype.uint32, api.dtype(fd_u));
+    try testing.expectEqualSlices(u32, &.{ 2, 2 }, try api.data(u32, fd_u));
+
+    const f_a = try api.newData(&[_]f32{ -7.0, 7.0 }, &.{2}, .float32);
+    defer api.free(f_a);
+    const f_b = try api.newData(&[_]f32{ 3.0, -3.0 }, &.{2}, .float32);
+    defer api.free(f_b);
+    const fd_f = try api.binary(.floor_divide, f_a, f_b);
+    defer api.free(fd_f);
+    try testing.expectEqual(api.Dtype.float32, api.dtype(fd_f));
+    const fd_fv = try api.data(f32, fd_f);
+    try testing.expectEqual(@as(f32, -3.0), fd_fv[0]);
+    try testing.expectEqual(@as(f32, -3.0), fd_fv[1]);
+
+    // int32 / int32 true divide promotes to float32; floor_divide on bool is refused.
+    const td = try api.binary(.divide, si_a, si_b);
+    defer api.free(td);
+    try testing.expectEqual(api.Dtype.float32, api.dtype(td));
+    try testing.expectError(error.TensorDtype, api.binary(.floor_divide, b_arr, b_arr));
+
+    // 5. sumAxis dtype promotion (bool/u8 -> i32/u32), negative axis, keepdims.
+    const u8_mat = try api.newData(&[_]u8{ 200, 100, 50, 250 }, &.{ 2, 2 }, .uint8);
+    defer api.free(u8_mat);
+    const sum_keep = try api.sumAxis(u8_mat, -1, true);
+    defer api.free(sum_keep);
+    try testing.expectEqual(api.Dtype.uint32, api.dtype(sum_keep));
+    try testing.expectEqualSlices(c_int, &.{ 2, 1 }, api.getShape(sum_keep));
+    try testing.expectEqualSlices(u32, &.{ 300, 300 }, try api.data(u32, sum_keep));
+
+    const sum_drop = try api.sumAxis(b_arr, -1, false);
+    defer api.free(sum_drop);
+    try testing.expectEqual(api.Dtype.int32, api.dtype(sum_drop));
+    try testing.expectEqual(@as(usize, 0), api.getShape(sum_drop).len);
+    try testing.expectEqualSlices(i32, &.{1}, try api.data(i32, sum_drop));
+
+    // 6. fastRope validation and set self-assignment / copy / partial config refusal.
+    try testing.expectError(error.TensorUnsupported, api.fastRope(f_a, 2, false, null, 1.0, 0, api.none));
+    try testing.expectError(error.TensorUnsupported, api.fastRope(f_a, 2, false, 10000.0, 1.0, 0, f_b));
+    try testing.expectError(error.TensorShape, api.fastRope(f_a, 0, false, 10000.0, 1.0, 0, api.none));
+
+    var self_arr = try api.copy(f_a);
+    defer api.free(self_arr);
+    try api.set(&self_arr, self_arr);
+    try testing.expectEqualSlices(f32, &.{ -7.0, 7.0 }, try api.data(f32, self_arr));
+
+    var partial_cfg: api.KernelConfig = .{ .partial = true };
+    var dummy_out: [1]api.Arr = .{api.none};
+    try testing.expectError(error.TensorUnsupported, api.launch(undefined, &.{}, &partial_cfg, &dummy_out));
+    try testing.expectError(error.TensorUnsupported, api.launchInto(undefined, &.{}, &partial_cfg, api.none));
+    try testing.expectError(error.TensorUnsupported, api.launchInPlace(undefined, &.{}, &partial_cfg, &.{}));
+    try testing.expectError(error.TensorUnsupported, api.launchCounted(undefined, &.{}, &partial_cfg, &dummy_out));
+
+    // 7. prefix_compat error-latch clearing/preservation and boundary array metadata.
+    const P = api.prefix_compat;
+    try testing.expectEqual(@as(usize, 0), P.getShape(api.none).len);
+    try testing.expectEqual(@as(usize, 0), P.mlx_array_size(api.none));
+    try testing.expectEqual(api.Dtype.uint8, P.mlx_array_dtype(mlx_raw));
+    try testing.expectEqualSlices(c_int, &.{1}, P.getShape(mlx_raw));
+    try testing.expectEqual(@as(usize, 1), P.mlx_array_size(mlx_raw));
+    try testing.expectEqual(mlx.memoryRefusals(), P.memoryRefusals());
+
+    try testing.expect(!P.errorPending());
+    mlx.latchErrorForTest("synthetic prefix_compat latch test");
+    try testing.expect(P.errorPending());
+    // When had_error == true, dropLatchedErrorUnless must preserve the pre-existing latch.
+    P.dropLatchedErrorUnless(true);
+    try testing.expect(P.errorPending());
+    // When had_error == false, dropLatchedErrorUnless must clear the newly latched error.
+    P.dropLatchedErrorUnless(false);
+    try testing.expect(!P.errorPending());
+    try testing.expect(!mlx.errorPending());
 }

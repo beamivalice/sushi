@@ -27,9 +27,14 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
             try report.add(tree, imp.token, key, "forbidden non-literal @import(...): Cooler-only prod modules must use static literal imports", .{});
             continue;
         };
-        if (!std.mem.endsWith(u8, target, ".zig")) continue;
+        if (!std.ascii.endsWithIgnoreCase(target, ".zig")) {
+            if (std.ascii.eqlIgnoreCase(target, "mlx")) {
+                try report.add(tree, imp.token, key, "forbidden @import(\"{s}\"): Cooler-only prod modules must use src/tensor/api.zig instead of mlx.zig", .{target});
+            }
+            continue;
+        }
         const resolved = try std.fs.path.resolvePosix(arena, &.{ dir, target });
-        if (std.mem.eql(u8, resolved, "src/mlx.zig")) {
+        if (std.ascii.eqlIgnoreCase(resolved, "src/mlx.zig")) {
             try report.add(tree, imp.token, key, "forbidden @import(\"{s}\"): Cooler-only prod modules must use src/tensor/api.zig instead of mlx.zig", .{target});
         }
     }

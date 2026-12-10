@@ -29,6 +29,7 @@ const Tiny = struct {
     cpu: mlx.mlx_stream,
 
     fn open() !Tiny {
+        try mlx.requireGpu();
         const dir = std.mem.span(std.c.getenv("STEP5_BF16_TINY") orelse return error.SkipZigTest);
         const a = testing.allocator;
         var t: Tiny = .{

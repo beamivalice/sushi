@@ -2656,6 +2656,26 @@ expect_red "step5 prod file importing mlx.zig" 'src/step5/step5_forward.zig:1:13
 expect_red "hy4flash prod file importing mlx.zig" 'src/hy4flash/hy4_model.zig:1:13 \[cooler-no-mlx-import\] -: forbidden @import("../mlx.zig")'
 
 tree
+mkdir -p "$TMP/t/src/step5/sub" "$TMP/t/src/hy4flash" "$TMP/t/src/tensor"
+printf '%s\n' \
+  'const a = @import("./../step5/../mlx.zig");' \
+  'const b = @import("../" ++ "mlx.zig");' \
+  'const c = @import(' '    \\../mlx.zig' ');' \
+  'const p = "../mlx.zig";' \
+  'const d = @import(p);' \
+  'const e = @import("../MLX.zig");' \
+  'const f = @import("mlx");' \
+  'pub fn use() void { _ = .{ a, b, c, d, e, f }; }' > "$TMP/t/src/step5/step5_bypass.zig"
+printf '%s\n' 'pub fn g() void { _ = @import("../../mlx.zig"); }' > "$TMP/t/src/step5/sub/deep.zig"
+expect_red "normalized relative path bypass blocked" 'src/step5/step5_bypass.zig:1:11 \[cooler-no-mlx-import\] -: forbidden @import("./../step5/../mlx.zig")'
+expect_red "concat bypass blocked" 'src/step5/step5_bypass.zig:2:11 \[cooler-no-mlx-import\] -: forbidden @import("../mlx.zig")'
+expect_red "multiline @import bypass blocked" 'src/step5/step5_bypass.zig:3:11 \[cooler-no-mlx-import\] -: forbidden @import("../mlx.zig")'
+expect_red "non-literal const alias bypass blocked" 'src/step5/step5_bypass.zig:7:11 \[cooler-no-mlx-import\] -: forbidden non-literal @import'
+expect_red "case-variant bypass blocked" 'src/step5/step5_bypass.zig:8:11 \[cooler-no-mlx-import\] -: forbidden @import("../MLX.zig")'
+expect_red "named module mlx bypass blocked" 'src/step5/step5_bypass.zig:9:11 \[cooler-no-mlx-import\] -: forbidden @import("mlx")'
+expect_red "nested subdir fn-body relative mlx import blocked" 'src/step5/sub/deep.zig:1:23 \[cooler-no-mlx-import\] g: forbidden @import("../../mlx.zig")'
+
+tree
 mkdir -p "$TMP/t/src/tensor" "$TMP/t/src/step5" "$TMP/t/src/hy4flash"
 printf '%s\n' 'const core = @import("core.zig");' 'pub fn f() void { _ = core; }' > "$TMP/t/src/tensor/api.zig"
 printf '%s\n' 'const api = @import("../tensor/api.zig");' 'pub fn f() void { _ = api; }' > "$TMP/t/src/step5/step5_forward.zig"

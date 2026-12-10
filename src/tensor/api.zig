@@ -130,10 +130,12 @@ pub fn set(dst: *Arr, src: Arr) Error!void {
 }
 
 pub fn getShape(a: Arr) []const c_int {
+    if (a.ctx == null) return &.{};
     return core.of(a).dims();
 }
 
 pub fn ndim(a: Arr) usize {
+    if (a.ctx == null) return 0;
     return core.of(a).ndim;
 }
 
@@ -142,6 +144,7 @@ pub fn dtype(a: Arr) Dtype {
 }
 
 pub fn size(a: Arr) usize {
+    if (a.ctx == null) return 0;
     return core.of(a).size();
 }
 
@@ -150,6 +153,7 @@ pub fn itemsize(a: Arr) usize {
 }
 
 pub fn isAvailable(a: Arr) bool {
+    if (a.ctx == null or !core.isOurs(a)) return false;
     const t = core.of(a);
     return t.pending == null and core.settled(t);
 }
@@ -192,6 +196,8 @@ pub fn newBool(val: bool) Error!Arr {
 
 /// Evaluates `a` and syncs until its bytes are readable on the host.
 pub fn eval(a: Arr) Error!void {
+    if (a.ctx == null) return error.TensorNull;
+    if (!core.isOurs(a)) return core.refusing("a non-Cooler array passed to tensor/api.eval", error.TensorUnsupported);
     const t = try core.ready(a);
     _ = core.hostRead(t) catch |e| switch (e) {
         error.NotRowContiguous => try core.sync(),
@@ -203,7 +209,9 @@ pub fn eval(a: Arr) Error!void {
 /// Evaluates a slice of Cooler tensors and syncs once (no heap-allocated vector wrapper).
 pub fn evalAll(items: []const Arr) Error!void {
     for (items) |a| {
-        if (a.ctx != null) _ = try core.ready(a);
+        if (a.ctx == null) continue;
+        if (!core.isOurs(a)) return core.refusing("a non-Cooler array passed to tensor/api.evalAll", error.TensorUnsupported);
+        _ = try core.ready(a);
     }
     try core.sync();
     try core.evalPoint();
@@ -212,16 +220,26 @@ pub fn evalAll(items: []const Arr) Error!void {
 /// Settles pending slice updates on `items` and submits encoded GPU work without waiting.
 pub fn asyncEval(items: []const Arr) Error!void {
     for (items) |a| {
-        if (a.ctx != null) _ = try core.ready(a);
+        if (a.ctx == null) continue;
+        if (!core.isOurs(a)) return core.refusing("a non-Cooler array passed to tensor/api.asyncEval", error.TensorUnsupported);
+        _ = try core.ready(a);
     }
     try core.submit();
 }
 
 /// Host readback as typed slice over `a`'s contiguous buffer (syncs first if needed).
 pub fn data(comptime T: type, a: Arr) Error![]const T {
+    if (a.ctx == null) return error.TensorNull;
+    if (!core.isOurs(a)) return core.refusing("a non-Cooler array passed to tensor/api.data", error.TensorUnsupported);
     const t = try core.ready(a);
     const bytes = try core.readBytes(t);
     if (bytes.len == 0) return &.{};
+    if (@sizeOf(T) == 0 or bytes.len % @sizeOf(T) != 0) {
+        return core.refusing("host readback element size does not divide tensor byte length", error.TensorDtype);
+    }
+    if (@intFromPtr(bytes.ptr) % @alignOf(T) != 0) {
+        return core.refusing("host readback tensor offset is not aligned to target element type", error.TensorDtype);
+    }
     const ptr: [*]const T = @ptrCast(@alignCast(bytes.ptr));
     return ptr[0 .. bytes.len / @sizeOf(T)];
 }
@@ -268,9 +286,7 @@ pub fn slice(a: Arr, start: []const c_int, stop: []const c_int, step: []const c_
 
 /// Shares `a`'s tensor handle (same semantics as `mlx_copy`).
 pub fn copy(a: Arr) Error!Arr {
-    const x = try core.take(a);
-    defer core.release(x);
-    return core.handle(try core.share(x));
+    return retain(a);
 }
 
 /// Allocates a fresh row-contiguous buffer with a copy of `a`'s values.
@@ -403,10 +419,23 @@ pub fn binary(comptime op: ops.Binary, a: Arr, b: Arr) Error!Arr {
     return core.handle(try binaryOf(op, x, y));
 }
 
+fn unaryOf(comptime op: ops.Unary, x: *Tensor) Error!*Tensor {
+    switch (op) {
+        .exp, .log, .sigmoid, .sqrt, .rsqrt, .erf, .tanh, .cos, .sin, .log1p => {
+            const t = try dtype_rule.as(x, dtype_rule.atLeastFloat(x.dtype));
+            defer core.release(t);
+            return ops.unary(op, t);
+        },
+        .negative => if (x.dtype == .bool_) return core.refusing("negative of a bool, which MLX refuses", error.TensorDtype),
+        .abs, .floor, .square, .sign => {},
+    }
+    return ops.unary(op, x);
+}
+
 pub fn unary(comptime op: ops.Unary, a: Arr) Error!Arr {
     const x = try core.take(a);
     defer core.release(x);
-    return core.handle(try ops.unary(op, x));
+    return core.handle(try unaryOf(op, x));
 }
 
 pub fn fastRope(x: Arr, dims: c_int, traditional: bool, base: ?f32, scale: f32, offset: c_int, freqs: Arr) Error!Arr {
@@ -506,6 +535,7 @@ pub fn freeKernelConfig(c: *KernelConfig) void {
 
 /// Launches `k` directly on Cooler (`kernel.launch`) with zero `mlx_vector_array` heap traffic.
 pub fn launch(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, outputs: []Arr) LaunchError!void {
+    if (cfg.partial) return core.refusing("the config holds more outputs or template arguments than the engine mirrors", error.TensorUnsupported);
     if (inputs.len > kernel.max_inputs or outputs.len != cfg.n_out or cfg.n_out > kernel.max_outputs) {
         return error.TensorShape;
     }
@@ -544,6 +574,7 @@ pub fn launch3(k: Kernel, inputs: []const Arr, cfg: *KernelConfig) LaunchError![
 
 /// Launches a single-output kernel writing over `into` (`kernel.launchInto`), or fresh disjoint when `into.ctx == null`.
 pub fn launchInto(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, into: Arr) LaunchError!Arr {
+    if (cfg.partial) return core.refusing("the config holds more outputs or template arguments than the engine mirrors", error.TensorUnsupported);
     if (inputs.len > kernel.max_inputs or cfg.n_out != 1) return error.TensorShape;
     if (into.ctx != null and !core.isOurs(into)) {
         return core.refusing("the output to write over is not the engine's", error.TensorUnsupported);
@@ -567,6 +598,7 @@ pub fn launchInto(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, into: Arr)
 
 /// Launches `k` writing all outputs directly into pre-allocated Cooler tensors `dsts`.
 pub fn launchInPlace(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, dsts: []const Arr) LaunchError!void {
+    if (cfg.partial) return core.refusing("the config holds more outputs or template arguments than the engine mirrors", error.TensorUnsupported);
     if (inputs.len > kernel.max_inputs or dsts.len > kernel.max_outputs) return error.TensorShape;
     var dst_buf: [kernel.max_outputs]*Tensor = undefined;
     for (dsts, 0..) |d, i| {
@@ -585,6 +617,7 @@ pub fn launchInPlace(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, dsts: [
 
 /// Launches `k` with its last output bound to Cooler's counter page (`kernel.launchCounted`).
 pub fn launchCounted(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, outputs: []Arr) LaunchError!void {
+    if (cfg.partial) return core.refusing("the config holds more outputs or template arguments than the engine mirrors", error.TensorUnsupported);
     if (inputs.len > kernel.max_inputs or outputs.len != cfg.n_out or cfg.n_out > kernel.max_outputs) {
         return error.TensorShape;
     }
@@ -607,13 +640,15 @@ pub const prefix_compat = struct {
     pub const engine = route;
 
     pub fn errorPending() bool {
-        return false;
+        return route.errorPending();
     }
 
-    pub fn dropLatchedErrorUnless(_: bool) void {}
+    pub fn dropLatchedErrorUnless(had_error: bool) void {
+        route.dropLatchedErrorUnless(had_error);
+    }
 
     pub fn memoryRefusals() u64 {
-        return route.poolRefusals();
+        return route.memoryRefusals();
     }
 
     pub fn mlx_array_new() Arr {
@@ -626,8 +661,7 @@ pub const prefix_compat = struct {
     }
 
     pub fn mlx_array_set(dst: *Arr, src: Arr) c_int {
-        set(dst, src) catch return 1;
-        return 0;
+        return route.mlx_array_set(dst, src);
     }
 
     pub fn check(status: c_int) !void {
@@ -635,14 +669,14 @@ pub const prefix_compat = struct {
     }
 
     pub fn mlx_array_dtype(a: Arr) Dtype {
-        return dtype(a);
+        return route.arrayDtype(a);
     }
 
     pub fn getShape(a: Arr) []const c_int {
-        return @import("api.zig").getShape(a);
+        return route.arrayShape(a);
     }
 
     pub fn mlx_array_size(a: Arr) usize {
-        return size(a);
+        return route.arraySize(a);
     }
 };

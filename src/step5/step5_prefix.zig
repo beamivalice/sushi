@@ -237,6 +237,7 @@ test "step5 prefix: disk_checkpoint_cap is 160, restoreEntry rejects released po
 }
 
 test "R3S-09: step5_prefix.pack frees layers and point arrays when m.placeholder is null" {
+    try api.requireGpu();
     const a = std.testing.allocator;
     const c = try step5_config.parseText(@import("step5_fixtures.zig").config);
     var dummy_model: step5_model.Model = undefined;
