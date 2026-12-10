@@ -1478,6 +1478,16 @@ printf '%s\n' 'const pf = @import("prefetch.zig");' 'pub fn f() void { _ = pf; }
 expect_red "expert_stream/txn.zig upward import of prefetch.zig" 'src/expert_stream/txn.zig:1:12 \[expert-stream-leaf-import\] -: forbidden leaf @import("prefetch.zig")'
 
 tree
+mkdir -p "$TMP/t/src/expert_stream"
+printf '%s\n' 'const prep = @import("prepare.zig");' 'pub fn f() void { _ = prep; }' > "$TMP/t/src/expert_stream/prefetch.zig"
+expect_red "expert_stream/prefetch.zig upward import of prepare.zig" 'src/expert_stream/prefetch.zig:1:14 \[expert-stream-leaf-import\] -: forbidden leaf @import("prepare.zig")'
+
+tree
+mkdir -p "$TMP/t/src/expert_stream"
+printf '%s\n' 'const br = @import("borrow.zig");' 'pub fn f() void { _ = br; }' > "$TMP/t/src/expert_stream/prepare.zig"
+expect_red "expert_stream/prepare.zig lateral cross-import of borrow.zig" 'src/expert_stream/prepare.zig:1:12 \[expert-stream-leaf-import\] -: forbidden leaf @import("borrow.zig")'
+
+tree
 printf '%s\n' 'const c = @import("expert_stream/cache.zig");' 'pub fn f() void { _ = c; }' > "$TMP/t/src/expert_plan.zig"
 expect_red "sibling streaming leaf import of expert_stream/cache.zig" 'src/expert_plan.zig:1:11 \[expert-stream-leaf-import\] -: forbidden leaf @import("expert_stream/cache.zig")'
 
@@ -2489,12 +2499,15 @@ expect_red "trunk drafter dsv41_drafter importing generate.zig" 'src/dsv41/dsv41
 expect_red "trunk drafter qwen4_mtp_batch importing mtp_round.zig" 'src/qwen4/qwen4_mtp_batch.zig:1:12 \[spec-layer-import\] -: forbidden upward/cycle @import("../mtp_round.zig")'
 
 tree
+mkdir -p "$TMP/t/src/spec"
 printf '%s\n' 'const mlx = @import("mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/spec_kind.zig"
 printf '%s\n' 'pub fn qwen4Helper() void {}' > "$TMP/t/src/spec_commit.zig"
 printf '%s\n' 'pub const tag = "dsv41";' > "$TMP/t/src/spec_stats.zig"
+printf '%s\n' 'const d = @import("../dsv41/dsv41_forward.zig");' 'pub fn f() void { _ = d; }' > "$TMP/t/src/spec/decode_state.zig"
 expect_red "Rank 0 spec_kind importing mlx.zig" 'src/spec_kind.zig:1:13 \[spec-layer-import\] -: forbidden runtime/arch @import("mlx.zig")'
 expect_red "Rank 2 spec_commit mentioning arch name in identifier" 'src/spec_commit.zig:1:8 \[spec-layer-import\] qwen4Helper: forbidden arch name'
 expect_red "Rank 0 spec_stats mentioning arch name in string literal" 'src/spec_stats.zig:1:17 \[spec-layer-import\] -: forbidden arch name'
+expect_red "spec/decode_state.zig importing concrete arch folder" 'src/spec/decode_state.zig:1:11 \[spec-layer-import\] -: forbidden arch @import("../dsv41/dsv41_forward.zig")'
 
 tree
 mkdir -p "$TMP/t/src/arch" "$TMP/t/src/dsv41" "$TMP/t/src/qwen4" "$TMP/t/src/scheduler"

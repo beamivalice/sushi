@@ -162,6 +162,7 @@ const shared_subdirs = [_][]const u8{
     "qwen4",
     "expert_stream",
     "scheduler",
+    "spec",
     "arch",
     "tensor",
     "exl3",

@@ -502,7 +502,7 @@ pub const Generator = struct {
         } };
         if (self.mtp) |head| return .{ .mtp = .{
             .head = head,
-            .cache = self.mtp_cache,
+            .cache = if (self.mtp_cache) |*c| c else null,
             .disabled = self.spec_disabled_runtime,
         } };
         return .none;

@@ -63,6 +63,7 @@ const shared_subdirs = [_][]const u8{
     "fixtures",
     "kernels",
     "model_load",
+    "spec",
     "scheduler",
     "sushibar",
     "template",

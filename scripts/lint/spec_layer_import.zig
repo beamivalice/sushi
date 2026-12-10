@@ -161,6 +161,8 @@ const arch_neutral_shared = [_][]const u8{
     "src/spec/cost_model.zig",
     "src/spec/planner.zig",
     "src/spec/commit.zig",
+    "src/spec/decode_state.zig",
+    "src/spec/logprobs.zig",
     "src/spec_kind.zig",
     "src/spec_cost_gate.zig",
     "src/spec_stats.zig",

@@ -84,6 +84,7 @@ const prefix_layers = [_]Layer{
 const shared_subdirs = [_][]const u8{
     "billing",
     "scheduler",
+    "spec",
     "arch",
     "tensor",
     "exl3",

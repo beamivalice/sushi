@@ -1325,7 +1325,6 @@ pub const Slot = struct {
         };
     }
 
-    /// The end-of-turn token (or pad) that ended the turn, never pushed or counted.
     /// Returns a mutable pointer to this slot's unified decode state, or null before prefill completes.
     pub fn decodeState(self: *Self) ?*DecodeState {
         return if (self.legacy_gen) |*g| g else null;
@@ -1342,7 +1341,9 @@ pub const Slot = struct {
     }
 
     /// Installs `state` as this slot's owned decode state and returns a pointer to it.
+    /// Asserts no live decode state is overwritten without first being released or cleared.
     pub fn installDecodeState(self: *Self, state: DecodeState) *DecodeState {
+        std.debug.assert(self.legacy_gen == null);
         self.legacy_gen = state;
         return &self.legacy_gen.?;
     }
@@ -1418,6 +1419,7 @@ pub const Slot = struct {
         if (self.decodeState()) |g| g.dropPending();
     }
 
+    /// The end-of-turn token (or pad) that ended the turn, never pushed or counted.
     pub fn stopToken(self: *const Self) ?u32 {
         return if (self.decodeStateConst()) |g| g.stop_token else null;
     }

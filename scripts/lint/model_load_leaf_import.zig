@@ -85,6 +85,7 @@ const shared_subdirs = [_][]const u8{
     "model_load",
     "expert_stream",
     "scheduler",
+    "spec",
     "arch",
     "tensor",
     "exl3",
