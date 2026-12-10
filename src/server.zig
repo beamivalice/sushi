@@ -106,7 +106,7 @@ pub fn requestShutdown() void {
     if (server_state.global_registry) |r| r.beginShutdown();
 }
 
-/// The browser chat page: assembled at comptime from `src/webui/` into one self-contained HTML document.
+/// The browser chat page: assembled and validated at build time from `src/webui/` into one self-contained HTML document.
 const chat_page_html = webui.index_html;
 /// Clickjacking defenses emitted on every served Web UI HTML response.
 const webui_security_headers = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";

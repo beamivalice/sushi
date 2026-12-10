@@ -82,6 +82,7 @@ pub const TestDomain = struct {
     cut: bool = false,
     metallib: bool = true,
     needs_version: bool = false,
+    needs_webui: bool = false,
     needs_encoder: bool = false,
     env: ?[2][]const u8 = null,
     lane: Lane = .gpu,
@@ -94,6 +95,7 @@ pub const HostBucket = struct {
     root: []const u8,
     has_arch_bills: bool = false,
     needs_version: bool = false,
+    needs_webui: bool = false,
     needs_engine_deps: bool = true,
     compile_gib: u64 = 3,
 };
@@ -126,7 +128,7 @@ pub const PlannedStep = struct {
 pub const host_buckets = [_]HostBucket{
     .{ .name = "test-host-text", .root = "src/tests_host_text.zig", .needs_engine_deps = false, .compile_gib = 3 },
     .{ .name = "test-host-bills", .root = "src/tests_host_bills.zig", .has_arch_bills = true, .compile_gib = 4 },
-    .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .compile_gib = 4 },
+    .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .needs_webui = true, .compile_gib = 4 },
 };
 
 const cooler_load_fault_mlx_tests = [_]TestRef{
@@ -270,7 +272,7 @@ pub const test_domains = [_]TestDomain{
     },
     .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 10, .run_gib = 2, .weight = 14 },
     .{ .name = "load", .root = "src/tests.zig", .compile_gib = 8, .run_gib = 7, .weight = 24 },
-    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 3, .weight = 32, .needs_version = true, .needs_encoder = true },
+    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 3, .weight = 32, .needs_version = true, .needs_webui = true, .needs_encoder = true },
     .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .run_gib = 2, .weight = 24 },
 };
 

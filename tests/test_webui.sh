@@ -1,8 +1,8 @@
 #!/bin/bash
 # sushi-test: tier=host
 . "$(dirname "$0")/private_cache.sh"
-# The browser chat page: `GET /`, `GET /chat` and `GET /dashboard` serve the page assembled at
-# comptime from src/webui/ (via src/webui.zig), every other method on those paths is a 405, the API
+# The browser chat page: `GET /`, `GET /chat` and `GET /dashboard` serve the page assembled and
+# validated at build time from src/webui/ (via build/webui_gen.zig and src/webui.zig), every other method on those paths is a 405, the API
 # routes beside it answer as before, and `--api-key` leaves the page open while
 # the API it calls stays behind the key.
 #
@@ -216,7 +216,7 @@ check "the page is under 1 MB" "$([ "$(wc -c < "$PAGE")" -lt 1048576 ] && echo 1
 
 echo "[5/5] the page's own functions (node): effort menu, tool loop, SSD prefix-cache meter, Chat/Dashboard navigator"
 if command -v node >/dev/null 2>&1; then
-    for t in parity primitives models board chat_redesign dashboard_cards effort tools prefix_cache admin expert_stream; do
+    for t in primitives models board chat_redesign dashboard_cards effort tools prefix_cache admin expert_stream; do
         check "tests/test_webui_$t.cjs passes" "$(node "tests/test_webui_$t.cjs" >/dev/null 2>&1 && echo 1 || echo 0)"
     done
     dash_out="$(node tests/test_webui_dashboard.cjs 2>&1)"; dash_rc=$?

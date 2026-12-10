@@ -1,8 +1,7 @@
 // sushi-test: tier=lib
 'use strict';
 // Assemble the single-page Web UI HTML from src/webui/manifest.json.
-// Matches src/webui.zig's comptime assembly byte-for-byte (verified by src/webui.zig tests,
-// tests/test_webui_parity.cjs, and tests/test_webui.sh).
+// Matches build/webui_gen.zig's build-time assembly byte-for-byte (verified by tests/test_webui.sh).
 const fs = require('node:fs');
 const path = require('node:path');
 

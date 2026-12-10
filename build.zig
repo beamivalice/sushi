@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const deps = @import("build/deps_check.zig");
 const metallib = @import("build/metallib.zig");
 const tp = @import("build/test_plan.zig");
+const webui_gen = @import("build/webui_gen.zig");
 
 comptime {
     // 0.16.0's bundled libc++ fails to compile against the macOS 27 SDK
@@ -88,6 +89,7 @@ pub fn build(b: *std.Build) void {
     const stb_mod = addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize, strip);
     const webp_mod = addCHeaderModule(b, .{ .cwd_relative = "/opt/homebrew/include/webp/decode.h" }, .{ .cwd_relative = "/opt/homebrew/include" }, target, optimize, strip);
     const device_mod = addDeviceModule(b, target, optimize, strip);
+    const webui_mod = webui_gen.addWebuiModule(b, target, optimize, strip);
 
     const mod = b.createModule(.{
         .root_source_file = b.path(if (tool != null) "src/tool_root.zig" else "src/main.zig"),
@@ -97,6 +99,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "version_options", .module = version_options_mod },
+            .{ .name = "webui_generated", .module = webui_mod },
             .{ .name = "stb", .module = stb_mod },
             .{ .name = "webp", .module = webp_mod },
             .{ .name = "sushi_device", .module = device_mod },
@@ -137,12 +140,13 @@ pub fn build(b: *std.Build) void {
         .opts_cfg = opts_cfg,
         .build_options_mod = test_options_mod,
         .version_options_mod = version_options_mod,
+        .webui_mod = webui_mod,
         .stb_mod = stb_mod,
         .webp_mod = webp_mod,
         .device_mod = device_mod,
     };
-    const exl3_test_mod = makeMlxTestModule(test_env, "src/tests_exl3_host.zig", false, false, null).exl3;
-    const encoder_mod = makeMlxTestModule(test_env, "src/tests_encoder_host.zig", false, true, null).encoder.?;
+    const exl3_test_mod = makeMlxTestModule(test_env, "src/tests_exl3_host.zig", false, false, false, null).exl3;
+    const encoder_mod = makeMlxTestModule(test_env, "src/tests_encoder_host.zig", false, false, true, null).encoder.?;
 
     const test_filter = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this substring (repeat for several)");
     const test_model = b.option(tp.TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, mimo2: test-mimo, glm5: test-glm, dsv41: test-deepseek, hy4flash: test-hy4, step5: test-step5) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the exl3 or encoder module's");
@@ -196,6 +200,7 @@ pub fn build(b: *std.Build) void {
             },
         });
         if (bucket.needs_version) host_mod.addImport("version_options", version_options_mod);
+        if (bucket.needs_webui) host_mod.addImport("webui_generated", webui_mod);
         if (bucket.needs_engine_deps) {
             _ = addExl3Module(b, host_mod, device_mod, target, optimize, strip);
             host_mod.addImport("stb", stb_mod);
@@ -302,6 +307,7 @@ pub fn build(b: *std.Build) void {
                 test_env,
                 d.root,
                 d.needs_version,
+                d.needs_webui,
                 d.needs_encoder,
                 tp.domainScopedArch(archs, d.scoped_arch),
             ).root;
@@ -600,6 +606,7 @@ const MlxTestEnv = struct {
     opts_cfg: BuildOptionsConfig,
     build_options_mod: *std.Build.Module,
     version_options_mod: *std.Build.Module,
+    webui_mod: *std.Build.Module,
     stb_mod: *std.Build.Module,
     webp_mod: *std.Build.Module,
     device_mod: *std.Build.Module,
@@ -615,6 +622,7 @@ fn makeMlxTestModule(
     env: MlxTestEnv,
     root_path: []const u8,
     needs_version: bool,
+    needs_webui: bool,
     needs_encoder: bool,
     scoped_arch: ?[]const u8,
 ) MlxTestBundle {
@@ -639,6 +647,7 @@ fn makeMlxTestModule(
         },
     });
     if (needs_version) m.addImport("version_options", env.version_options_mod);
+    if (needs_webui) m.addImport("webui_generated", env.webui_mod);
     m.linkSystemLibrary("c++", .{});
     attachEngineDeps(b, m, env.target, env.optimize, env.strip, env.macos_sdk, env.macos_sdk_frameworks);
     const exl3 = addExl3Module(b, m, env.device_mod, env.target, env.optimize, env.strip);
@@ -877,4 +886,5 @@ test {
     _ = deps;
     _ = metallib;
     _ = tp;
+    _ = webui_gen;
 }

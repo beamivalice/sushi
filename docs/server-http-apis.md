@@ -813,8 +813,8 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
 ## Chat page (`GET /`, `GET /chat`, `GET /dashboard`, `GET /models`, `GET /settings`, `GET /downloads`)
 
 - Design rules (tokens, salmon accent, motion, logo, tooltips): [server-webui](server-webui.md).
-- Served as one self-contained HTML document assembled at Zig comptime from modular sources under `src/webui/`
-  (`src/webui.zig` + `src/webui/manifest.json`, CSS, JS and the logo inline, no external fetch) via `@embedFile`,
+- Served as one self-contained HTML document assembled and validated at build time from modular sources under `src/webui/`
+  (`build/webui_gen.zig` + `src/webui/manifest.json` -> `src/webui.zig`, CSS, JS and the logo inline, no external fetch) via `@embedFile`,
   and served as `text/html; charset=utf-8`. Any other method on those six paths is a 405 answered BEFORE
   model resolution, so it can never cold-load a model. `GET /dashboard` serves the same page and is open under
   `--api-key` like the other UI paths. Guards: `tests/test_webui.sh`, the `chat page:` and `dashboard page:` tests.

@@ -1252,7 +1252,26 @@
     return node;
   }
 
+  // Canonical registry of every allowed static `data-ui` token (primitives + documented
+  // structural regions in `body.html` / `admin.js`). Enforced at build time by `build/webui_gen.zig`.
+  const UI_KINDS = Object.freeze([
+    "action-button",
+    "banner",
+    "chat-stage-head",
+    "collapsible-pane",
+    "data-table",
+    "domain-pane",
+    "field-row",
+    "meter-bar",
+    "pixel-avatar",
+    "runtime-strip",
+    "segmented-control",
+    "status-pill",
+    "toast",
+  ]);
+
   const SushiUI = {
+    UI_KINDS,
     el,
     svg,
     icon,
