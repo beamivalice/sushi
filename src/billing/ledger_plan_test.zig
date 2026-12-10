@@ -204,3 +204,198 @@ test "issue #469: expertStreamingPlannedSeq honors session-pinned context on str
         try testing.expectEqual(@as(u32, 4096), checkpointStrideBase(&ds_cfg));
     }
 }
+
+test "bills_ledger: chooseLedgerPrefillChunk probes b.max first and skips b.min when b.max fits at full ceiling" {
+    if (comptime !@hasField(arch_config.Tag, "dsv41")) return;
+    const saved_ctx = launch_state.server_config.max_context_size;
+    defer launch_state.server_config.max_context_size = saved_ctx;
+    launch_state.server_config.max_context_size = 0;
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .max_position_embeddings = 1_000_000,
+        .serve_defaults = .{ .context = 262_144 },
+        .max_concurrent = 1,
+        .dsv41 = .{
+            .layers = 32,
+            .heads = 16,
+            .head_dim = 128,
+            .rope_dim = 64,
+            .window = 4096,
+            .kv_sources = (@as(u64, 1) << 32) - 1,
+        },
+    };
+    cooler_side.forTest(&cfg, true);
+    defer cooler_side.forTest(&cfg, false);
+
+    const bills_policy = @import("policy.zig");
+    const kv = bills_policy.defaultKvBits(&cfg);
+    const bounds: ChunkBounds = .{ .min = 8192, .max = 16384 };
+    const t_max = ledger_plan.ledgerTermsAt(&cfg, kv, bounds.max).?;
+    const t_min = ledger_plan.ledgerTermsAt(&cfg, kv, bounds.min).?;
+    const auto_win = ledger_plan.ledgerAutoWindow(&cfg);
+
+    const SpyArena = struct {
+        calls: [16]u32 = undefined,
+        n: usize = 0,
+        base: u64 = 512 << 20,
+        per_row: u64 = 128 << 10,
+
+        fn arenaBytes(self: *const @This(), chunk: u32) u64 {
+            return self.base + @as(u64, chunk) * self.per_row;
+        }
+
+        pub fn of(self: *@This(), chunk: u32) anyerror!u64 {
+            self.calls[self.n] = chunk;
+            self.n += 1;
+            return self.arenaBytes(chunk);
+        }
+
+        fn reset(self: *@This()) void {
+            self.n = 0;
+        }
+    };
+
+    var spy = SpyArena{};
+    const a_max = spy.arenaBytes(16384);
+    const a_min = spy.arenaBytes(8192);
+
+    // 1a. Auto context, conc=1, roomy box: b.max fits full auto_window -> probes ONLY b.max (1 call, never b.min).
+    {
+        spy.reset();
+        const room = a_max + t_max.at(auto_win);
+        const pick = try ledger_plan.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = room, .arena = &spy });
+        try testing.expectEqual(@as(u32, 16384), pick.chunk);
+        try testing.expectEqualSlices(u32, &.{16384}, spy.calls[0..spy.n]);
+    }
+
+    // 1b. Auto context, conc>1, roomy box: b.max fits max(t(auto_win), conc*t(floor)) -> probes ONLY b.max (1 call).
+    {
+        cfg.max_concurrent = 4;
+        defer cfg.max_concurrent = 1;
+        spy.reset();
+        const floor = @min(@as(u64, auto_win), ledger_plan.AUTO_CONC_FLOOR_TOKENS);
+        const need = @max(t_max.at(auto_win), 4 * t_max.at(floor));
+        const pick = try ledger_plan.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = a_max + need, .arena = &spy });
+        try testing.expectEqual(@as(u32, 16384), pick.chunk);
+        try testing.expectEqualSlices(u32, &.{16384}, spy.calls[0..spy.n]);
+    }
+
+    // 1c. Explicit --ctx-size, roomy box: b.max fits -> probes ONLY b.max (1 call, never b.min).
+    {
+        launch_state.server_config.max_context_size = 65_536;
+        defer launch_state.server_config.max_context_size = 0;
+        spy.reset();
+        const room = a_max + t_max.at(65_536);
+        const pick = try ledger_plan.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = room, .arena = &spy });
+        try testing.expectEqual(@as(u32, 16384), pick.chunk);
+        try testing.expectEqualSlices(u32, &.{16384}, spy.calls[0..spy.n]);
+    }
+
+    // 2. Tight memory (reduced auto context < auto_window): b.max sacrifices context tokens vs b.min,
+    // so it falls back to probing b.min (never probing b.max twice!) and picks b.min identically to before.
+    {
+        spy.reset();
+        const reduced_tokens: u64 = 65_536;
+        // Room gives exactly `reduced_tokens` beside `a_min`, leaving less than `reduced_tokens` beside `a_max`.
+        const tight_room = a_min + t_min.at(reduced_tokens);
+        try testing.expect(a_max + t_max.at(reduced_tokens) > tight_room);
+        const pick = try ledger_plan.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = tight_room, .arena = &spy });
+        try testing.expectEqual(@as(u32, 8192), pick.chunk);
+        // Probed b.max once, then b.min once (never re-probed b.max in the loop).
+        try testing.expectEqualSlices(u32, &.{ 16384, 8192 }, spy.calls[0..spy.n]);
+    }
+
+    // 2b. Tight memory (reduced auto context < auto_window) where b.max has identical arena to b.min:
+    // b.max still wins at the reduced context after falling back to b.min, without re-probing b.max.
+    {
+        var flat_spy = SpyArena{ .base = 512 << 20, .per_row = 0 };
+        const reduced_tokens: u64 = 65_536;
+        const flat_room = flat_spy.arenaBytes(8192) + t_min.at(reduced_tokens);
+        try testing.expect(flat_spy.arenaBytes(16384) + t_max.at(auto_win) > flat_room);
+        const pick = try ledger_plan.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = flat_room, .arena = &flat_spy });
+        try testing.expectEqual(@as(u32, 16384), pick.chunk);
+        try testing.expectEqualSlices(u32, &.{ 16384, 8192 }, flat_spy.calls[0..flat_spy.n]);
+    }
+
+    // 3a. OOM / room too small for even 1 token at b.min -> refuses identically with exact needed/free/context.
+    {
+        spy.reset();
+        const tiny_room = a_min + t_min.at(1) - 1;
+        const pick = try ledger_plan.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = tiny_room, .arena = &spy });
+        try testing.expectEqual(ledger_plan.ContextSource.auto, pick.refused.context);
+        try testing.expectEqual(@as(u32, 8192), pick.refused.min);
+        try testing.expectEqual(a_min + t_min.at(1), pick.refused.needed);
+        try testing.expectEqual(tiny_room, pick.refused.free);
+        try testing.expectEqualSlices(u32, &.{ 16384, 8192 }, spy.calls[0..spy.n]);
+    }
+
+    // 3b. Explicit --ctx-size where b.max does not fit, intermediate rung fits -> probes descending without touching b.min.
+    {
+        launch_state.server_config.max_context_size = 65_536;
+        defer launch_state.server_config.max_context_size = 0;
+        const wide_bounds: ChunkBounds = .{ .min = 512, .max = 16384 };
+        const t_4096 = ledger_plan.ledgerTermsAt(&cfg, kv, 4096).?;
+        const a_4096 = spy.arenaBytes(4096);
+        const room = a_4096 + t_4096.at(65_536);
+        spy.reset();
+        const pick = try ledger_plan.chooseLedgerPrefillChunk(&cfg, wide_bounds, .{ .room = room, .arena = &spy });
+        try testing.expectEqual(@as(u32, 4096), pick.chunk);
+        try testing.expectEqualSlices(u32, &.{ 16384, 8192, 4096 }, spy.calls[0..spy.n]);
+    }
+
+    // 3c. Explicit --ctx-size with conc > 1 where room fits 1 request at b.min but not conc requests -> stays at b.min.
+    {
+        cfg.max_concurrent = 4;
+        defer cfg.max_concurrent = 1;
+        launch_state.server_config.max_context_size = 65_536;
+        defer launch_state.server_config.max_context_size = 0;
+        const room = a_min + t_min.at(65_536);
+        spy.reset();
+        const pick = try ledger_plan.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = room, .arena = &spy });
+        try testing.expectEqual(@as(u32, 8192), pick.chunk);
+        try testing.expectEqualSlices(u32, &.{ 16384, 8192 }, spy.calls[0..spy.n]);
+    }
+
+    // 4a. b.min == b.max (cands.len == 1) -> probes b.min once.
+    {
+        const single: ChunkBounds = .{ .min = 8192, .max = 8192 };
+        spy.reset();
+        const pick = try ledger_plan.chooseLedgerPrefillChunk(&cfg, single, .{ .room = a_min + t_min.at(auto_win), .arena = &spy });
+        try testing.expectEqual(@as(u32, 8192), pick.chunk);
+        try testing.expectEqualSlices(u32, &.{8192}, spy.calls[0..spy.n]);
+    }
+
+    // 4b. Auto context with room == 0 or auto_window == 0 -> skips c_top probe entirely, probes only b.min, refuses.
+    {
+        spy.reset();
+        const pick_zero = try ledger_plan.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = 0, .arena = &spy });
+        try testing.expectEqual(ledger_plan.ContextSource.auto, pick_zero.refused.context);
+        try testing.expectEqualSlices(u32, &.{8192}, spy.calls[0..spy.n]);
+
+        var zero_win_cfg = cfg;
+        zero_win_cfg.serve_defaults.context = 0;
+        zero_win_cfg.max_position_embeddings = 0;
+        spy.reset();
+        const pick_win0 = try ledger_plan.chooseLedgerPrefillChunk(&zero_win_cfg, bounds, .{ .room = a_max + t_max.at(65_536), .arena = &spy });
+        try testing.expectEqual(ledger_plan.ContextSource.auto, pick_win0.refused.context);
+        try testing.expectEqualSlices(u32, &.{8192}, spy.calls[0..spy.n]);
+    }
+
+    // 4c. `.setting` (`overrides.ctx`) and `.pinned` (`pinned_context`) sources: probe ONLY b.max when roomy.
+    {
+        var setting_cfg = cfg;
+        setting_cfg.overrides.ctx = 65_536;
+        spy.reset();
+        const pick_s = try ledger_plan.chooseLedgerPrefillChunk(&setting_cfg, bounds, .{ .room = a_max + t_max.at(65_536), .arena = &spy });
+        try testing.expectEqual(@as(u32, 16384), pick_s.chunk);
+        try testing.expectEqualSlices(u32, &.{16384}, spy.calls[0..spy.n]);
+
+        var pinned_cfg = cfg;
+        pinned_cfg.pinned_context = 65_536;
+        spy.reset();
+        const pick_p = try ledger_plan.chooseLedgerPrefillChunk(&pinned_cfg, bounds, .{ .room = a_max + t_max.at(65_536), .arena = &spy });
+        try testing.expectEqual(@as(u32, 16384), pick_p.chunk);
+        try testing.expectEqualSlices(u32, &.{16384}, spy.calls[0..spy.n]);
+    }
+}

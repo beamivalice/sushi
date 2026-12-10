@@ -266,22 +266,13 @@ pub fn binaryUuid() ?[16]u8 {
     return parseMachoUuid(hdr, null);
 }
 
-/// What turns a recipe into code: the running binary (its in-memory Mach-O `LC_UUID` on macOS, else SHA-256 of the
-/// executable bytes), the metal library's bytes (SHA-256: a kernel whose body changed under its name, or a function
-/// that left, changes the key, where the file's size and mtime need not), the GPU architecture and the OS build.
-pub fn addBuild(d: *Digest, a: std.mem.Allocator, io: std.Io, gpu_arch: []const u8, metallib_path: []const u8) !void {
+/// What turns a recipe into code: the build-time deterministic `engine_digest` (covering non-test engine,
+/// dispatch, billing, and target-arch source files, replacing host-binary Mach-O `LC_UUID`), the metal
+/// library's bytes (SHA-256: a kernel whose body changed under its name, or a function that left, changes
+/// the key, where the file's size and mtime need not), the GPU architecture and the OS build.
+pub fn addBuild(d: *Digest, io: std.Io, engine_digest: []const u8, gpu_arch: []const u8, metallib_path: []const u8) !void {
     d.addInt("manifest version", version);
-    if (binaryUuid()) |uuid| {
-        d.add("binary uuid", &uuid);
-    } else {
-        const exe = try std.process.executablePathAlloc(io, a);
-        defer a.free(exe);
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, exe, a, .limited(1 << 30));
-        defer a.free(bytes);
-        var sum: [digest_len]u8 = undefined;
-        Sha256.hash(bytes, &sum, .{});
-        d.add("binary", &sum);
-    }
+    d.add("engine digest", engine_digest);
     d.add("metallib", &try fileSha256(io, metallib_path));
     d.add("gpu", gpu_arch);
     var os: [64]u8 = undefined;
@@ -1387,8 +1378,12 @@ test "pipeline manifest: a library's hash is its whole bytes' SHA-256, empty, on
 }
 
 fn buildKey(arch: []const u8, lib: []const u8) ![16]u8 {
+    return buildKeyWithDigest("engine-digest-test-v1", arch, lib);
+}
+
+fn buildKeyWithDigest(engine_digest: []const u8, arch: []const u8, lib: []const u8) ![16]u8 {
     var d: Digest = .{};
-    try addBuild(&d, testing.allocator, testing.io, arch, lib);
+    try addBuild(&d, testing.io, engine_digest, arch, lib);
     return d.hex();
 }
 
@@ -1485,7 +1480,7 @@ test "pipeline manifest: addPackFromCatalog and scoped addPack match addPack bit
     try testing.expectEqual(parses0, catalog_mod.shard_parse_count.load(.monotonic));
 }
 
-test "pipeline manifest: binaryUuid is non-zero and deterministic on macOS and addBuild never reads the executable" {
+test "pipeline manifest: binaryUuid is non-zero on macOS and addBuild is zero-allocation and tracks engine_digest" {
     if (comptime @import("builtin").os.tag != .macos) return;
     const uuid_a = binaryUuid() orelse return error.MissingBinaryUuid;
     const uuid_b = binaryUuid() orelse return error.MissingBinaryUuid;
@@ -1496,7 +1491,6 @@ test "pipeline manifest: binaryUuid is non-zero and deterministic on macOS and a
     };
     try testing.expect(any_nonzero);
 
-    // Passing `testing.failing_allocator` proves `addBuild` neither allocates the executable path nor reads the binary.
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1505,11 +1499,12 @@ test "pipeline manifest: binaryUuid is non-zero and deterministic on macOS and a
     const n = try tmp.dir.realPath(io, &root_buf);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const lib = try std.fmt.bufPrint(&path_buf, "{s}/sushi.metallib", .{root_buf[0..n]});
-    var d1: Digest = .{};
-    try addBuild(&d1, testing.failing_allocator, io, "applegpu_g17s", lib);
-    var d2: Digest = .{};
-    try addBuild(&d2, testing.allocator, io, "applegpu_g17s", lib);
-    try testing.expectEqualSlices(u8, &d1.hex(), &d2.hex());
+
+    const k1 = try buildKeyWithDigest("digest-a", "applegpu_g17s", lib);
+    const k2 = try buildKeyWithDigest("digest-a", "applegpu_g17s", lib);
+    const k3 = try buildKeyWithDigest("digest-b", "applegpu_g17s", lib);
+    try testing.expectEqualSlices(u8, &k1, &k2);
+    try testing.expect(!std.mem.eql(u8, &k1, &k3));
 }
 
 test "pipeline manifest: parseMachoUuid validates header magic, load-command bounds, and non-zero LC_UUID" {
@@ -1810,10 +1805,15 @@ test "pipeline manifest: addArchiveBuild excludes LC_UUID, tracks metallib/gpu/o
     try addArchiveBuild(&d_gpu, io, "applegpu_g17s", lib_a);
     try testing.expect(!std.mem.eql(u8, &k1, &d_gpu.hex()));
 
-    // Differs from `addBuild` (which includes Mach-O LC_UUID / binary hash).
-    var d_full: Digest = .{};
-    try addBuild(&d_full, testing.allocator, io, "applegpu_g13d", lib_a);
-    try testing.expect(!std.mem.eql(u8, &k1, &d_full.hex()));
+    // Differs from `addBuild` (which includes `engine_digest`), and changing `engine_digest` leaves `addArchiveBuild` unchanged.
+    var d_full_a: Digest = .{};
+    try addBuild(&d_full_a, io, "digest-a", "applegpu_g13d", lib_a);
+    const full_a = d_full_a.hex();
+    var d_full_b: Digest = .{};
+    try addBuild(&d_full_b, io, "digest-b", "applegpu_g13d", lib_a);
+    const full_b = d_full_b.hex();
+    try testing.expect(!std.mem.eql(u8, &k1, &full_a));
+    try testing.expect(!std.mem.eql(u8, &full_a, &full_b));
 
     // `archiveKeyPath` isolates under `<root>/archives/<scope>-<archive_build>.bin`.
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;

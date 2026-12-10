@@ -1,0 +1,806 @@
+//! Deterministic fail-closed build-time source digests for Cooler pipeline manifests & plan envelopes.
+//!
+//! Replaces host-binary Mach-O `LC_UUID` in `pipeline_manifest.addBuild()` so rebuilding `sushi` after
+//! editing non-engine surfaces (WebUI, MCP, HTTP/SSE/API routes, CLI, chat/templates/tokenizer, metrics,
+//! tests, or another model arch) preserves `.same` manifest hits (`0` warm forwards, `0` dry plan probes),
+//! while ANY edit to shared engine/kernel/billing/arena code or the target arch invalidates the digest.
+//!
+//! Fail-closed invariant:
+//! - Every `.zig`, `.metal`, `.h`, and `.c` file under `src/` is hashed BY DEFAULT unless it is a test/fixture
+//!   file or matches the explicitly audited non-engine allowlist below.
+//! - Any future engine file added under `src/` is automatically included without touching this file.
+//! - Arch folders (`src/<arch>/` containing `arch.zig`, plus `src/kernels/<arch>/`) are discovered dynamically
+//!   and hashed per-arch on top of `common`, so editing `src/qwen4/` never invalidates `dsv41`.
+const std = @import("std");
+const deps = @import("deps_check.zig");
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+const tree_domain = "sushi-engine-tree-v1\x00";
+const common_domain = "sushi-engine-common-v1\x00";
+const arch_domain = "sushi-engine-arch-v1\x00";
+const all_domain = "sushi-engine-all-v1\x00";
+
+/// Explicitly audited non-engine directories directly under `src/` that cannot affect Metal kernel
+/// dispatch, function-constant specialization, or D97 static-bill arena planning.
+pub const excluded_top_dirs = [_][]const u8{
+    "assets",
+    "encoder",
+    "exl3_ubench",
+    "fixtures",
+    "mcp",
+    "prefix",
+    "sushibar",
+    "template",
+    "text",
+    "tool_calls",
+    "webui",
+};
+
+/// Explicitly audited non-engine top-level files directly under `src/` that cannot affect Metal kernel
+/// dispatch, function-constant specialization, or D97 static-bill arena planning.
+/// Note: `setting_source.zig`, `model_settings.zig`, `settings_schema.zig`, `settings_resolve.zig`,
+/// `server_state.zig`, `status.zig`, `ablation.zig`, `arm_trial.zig`, `expert_usage.zig`,
+/// `round_meter.zig`, `imatrix.zig`, `kv_disk_*`, and `prefix_cache_*` are deliberately KEPT IN THE
+/// DIGEST (fail-closed).
+pub const excluded_top_files = [_][]const u8{
+    // HTTP / SSE / WS / OpenAI / Anthropic / Gemini / WebUI routes & request parsing
+    "anthropic.zig",
+    "chat.zig",
+    "chat_completions.zig",
+    "completions.zig",
+    "gemini.zig",
+    "gemini_api.zig",
+    "http.zig",
+    "http_conn.zig",
+    "http_head.zig",
+    "http_routes.zig",
+    "models_api.zig",
+    "reply.zig",
+    "reply_stream.zig",
+    "reply_tags.zig",
+    "request_fields.zig",
+    "request_ingress.zig",
+    "request_log.zig",
+    "request_model.zig",
+    "request_parse.zig",
+    "request_policy.zig",
+    "responses.zig",
+    "responses_api.zig",
+    "server.zig",
+    "settings_api.zig",
+    "stream_pump.zig",
+    "webui.zig",
+    "ws.zig",
+    // CLI / Help / Launch / Downloads / Updates / REPL / Tools / Sushibar / Version
+    "cli.zig",
+    "cli_dispatch.zig",
+    "cli_error.zig",
+    "cli_flags.zig",
+    "cli_offline.zig",
+    "cli_serve.zig",
+    "default_port.zig",
+    "download_progress.zig",
+    "downloads.zig",
+    "help.zig",
+    "hf_pull.zig",
+    "launch.zig",
+    "loop_download.zig",
+    "opencode_persist.zig",
+    "parent_watch.zig",
+    "repl_input.zig",
+    "repl_tools.zig",
+    "sleep_inhibit.zig",
+    "sushibar_main.zig",
+    "tool_root.zig",
+    "update.zig",
+    "version.zig",
+    "web_tools.zig",
+    "workspace_fs.zig",
+    "zcode_launch.zig",
+    // Metrics / Telemetry / Logging
+    "cache_stats.zig",
+    "disk_write_stats.zig",
+    "energy.zig",
+    "expert_stats.zig",
+    "gpu_clock.zig",
+    "gpu_clock_live.zig",
+    "load_clock.zig",
+    "log.zig",
+    "metrics.zig",
+    "metrics_history.zig",
+    "spec_stats.zig",
+    // Chat / Tool parsing / Reasoning / Stop / Effort
+    "effort.zig",
+    "reasoning_protocol.zig",
+    "stop_sequences.zig",
+    "think_tags.zig",
+    "tool_calls.zig",
+    "tool_progress.zig",
+    "tool_reading.zig",
+    "tool_schema.zig",
+    "tool_syntax.zig",
+    // Offline bench / ubench / KLD / repack (never executed in serving warm or plan paths)
+    "bench.zig",
+    "bench_box.zig",
+    "kld.zig",
+    "kld_calib.zig",
+    "kld_capture_util.zig",
+    "kld_fixture.zig",
+    "kld_layer_major.zig",
+    "repack.zig",
+    "repack_stamp.zig",
+    "ubench_main.zig",
+    "ubench_report.zig",
+    "ubench_shared.zig",
+};
+
+pub const BuildKnobs = struct {
+    mlx_c_version: []const u8 = "",
+    mlx_sha: []const u8 = "",
+    host_tier: bool = false,
+    include_test_kernels: bool = false,
+};
+
+pub const ArchHash = struct {
+    name: []const u8,
+    hash: [Sha256.digest_length]u8,
+};
+
+pub const TreeHashes = struct {
+    common: [Sha256.digest_length]u8,
+    arches: []ArchHash,
+    watched_dirs: [][]const u8,
+    watched_files: [][]const u8,
+
+    pub fn deinit(self: *TreeHashes, allocator: std.mem.Allocator) void {
+        for (self.arches) |entry| allocator.free(entry.name);
+        allocator.free(self.arches);
+        for (self.watched_dirs) |d| allocator.free(d);
+        allocator.free(self.watched_dirs);
+        for (self.watched_files) |f| allocator.free(f);
+        allocator.free(self.watched_files);
+        self.* = undefined;
+    }
+};
+
+pub const ResolvedDigests = struct {
+    common: [Sha256.digest_length * 2]u8,
+    all: [Sha256.digest_length * 2]u8,
+    arch_names: [][]const u8,
+    arch_digests: [][Sha256.digest_length * 2]u8,
+
+    pub fn deinit(self: *ResolvedDigests, allocator: std.mem.Allocator) void {
+        for (self.arch_names) |n| allocator.free(n);
+        allocator.free(self.arch_names);
+        allocator.free(self.arch_digests);
+        self.* = undefined;
+    }
+
+    pub fn forArch(self: *const ResolvedDigests, arch_name: ?[]const u8) []const u8 {
+        const name = arch_name orelse return &self.all;
+        for (self.arch_names, self.arch_digests) |n, *d| {
+            if (std.mem.eql(u8, n, name)) return d;
+        }
+        return &self.all;
+    }
+};
+
+/// Scans and hashes `src/` once at configure time and registers build-system directory & file
+/// dependencies for every non-excluded directory and hashed source file.
+pub fn scan(b: *std.Build) TreeHashes {
+    const tree = computeTree(b.graph.io, b.allocator, deps.buildRootHandle(b)) catch |err| {
+        std.debug.panic("[engine-digest] failed to hash src/: {t}", .{err});
+    };
+    for (tree.watched_dirs) |dir_rel| {
+        b.dependOnDirectoryContents(b.path(dir_rel));
+    }
+    for (tree.watched_files) |file_rel| {
+        b.dependOnFileContents(b.path(file_rel));
+    }
+    return tree;
+}
+
+/// Exposes the deterministic common, fallback (`all`), and per-arch digests as a dedicated
+/// `b.addOptions()` module (`engine_digest`).
+pub fn addOptionsModule(
+    b: *std.Build,
+    tree: *const TreeHashes,
+    knobs: BuildKnobs,
+    strip: bool,
+) *std.Build.Module {
+    const resolved = resolve(b.allocator, tree, knobs) catch @panic("OOM");
+    const opts = b.addOptions();
+    opts.addOption([]const u8, "common", b.dupe(&resolved.common));
+    opts.addOption([]const u8, "all", b.dupe(&resolved.all));
+
+    const names = b.allocator.alloc([]const u8, resolved.arch_names.len) catch @panic("OOM");
+    const digests = b.allocator.alloc([]const u8, resolved.arch_digests.len) catch @panic("OOM");
+    for (resolved.arch_names, resolved.arch_digests, 0..) |name, *digest, i| {
+        names[i] = b.dupe(name);
+        digests[i] = b.dupe(digest);
+    }
+    opts.addOption([]const []const u8, "arch_names", names);
+    opts.addOption([]const []const u8, "arch_digests", digests);
+
+    const mod = opts.createModule();
+    mod.strip = strip;
+    return mod;
+}
+
+/// Computes deterministic raw SHA-256 tree hashes over `root_dir/src`:
+/// - `common`: all included non-arch files
+/// - `arches[i]`: all included files under `src/<arch>/` and `src/kernels/<arch>/`
+pub fn computeTree(io: std.Io, allocator: std.mem.Allocator, root_dir: std.Io.Dir) !TreeHashes {
+    var src_dir = try root_dir.openDir(io, "src", .{ .iterate = true });
+    defer src_dir.close(io);
+
+    // 1. Discover arch directories dynamically: any direct child `src/<name>` containing `arch.zig`.
+    var arch_names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (arch_names.items) |n| allocator.free(n);
+        arch_names.deinit(allocator);
+    }
+    {
+        var it = src_dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.name.len == 0 or entry.name[0] == '.') continue;
+            if (entry.kind != .directory and entry.kind != .sym_link) continue;
+            if (isExcludedTopDir(entry.name)) continue;
+            const probe = try std.fmt.allocPrint(allocator, "{s}/arch.zig", .{entry.name});
+            defer allocator.free(probe);
+            src_dir.access(io, probe, .{}) catch |e| switch (e) {
+                error.FileNotFound => continue,
+                else => return e,
+            };
+            const name_copy = try allocator.dupe(u8, entry.name);
+            errdefer allocator.free(name_copy);
+            try arch_names.append(allocator, name_copy);
+        }
+    }
+    sortStrings(arch_names.items);
+
+    // 2. Recursively collect all included source files and watched directories.
+    var watched_dirs: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (watched_dirs.items) |d| allocator.free(d);
+        watched_dirs.deinit(allocator);
+    }
+    var watched_files: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (watched_files.items) |f| allocator.free(f);
+        watched_files.deinit(allocator);
+    }
+    var common_files: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (common_files.items) |f| allocator.free(f);
+        common_files.deinit(allocator);
+    }
+    const arch_file_lists = try allocator.alloc(std.ArrayList([]const u8), arch_names.items.len);
+    for (arch_file_lists) |*l| l.* = .empty;
+    defer {
+        for (arch_file_lists) |*l| {
+            for (l.items) |f| allocator.free(f);
+            l.deinit(allocator);
+        }
+        allocator.free(arch_file_lists);
+    }
+
+    {
+        const root_dir_label = try allocator.dupe(u8, "src");
+        errdefer allocator.free(root_dir_label);
+        try watched_dirs.append(allocator, root_dir_label);
+    }
+    try walkSrc(
+        io,
+        allocator,
+        src_dir,
+        "",
+        arch_names.items,
+        &watched_dirs,
+        &common_files,
+        arch_file_lists,
+    );
+
+    sortStrings(watched_dirs.items);
+    sortStrings(common_files.items);
+    for (arch_file_lists) |*l| sortStrings(l.items);
+
+    // Collect every hashed file (relative to repo root: "src/<rel>") in sorted order for build cache deps.
+    for (common_files.items) |rel| {
+        const full = try std.fmt.allocPrint(allocator, "src/{s}", .{rel});
+        errdefer allocator.free(full);
+        try watched_files.append(allocator, full);
+    }
+    for (arch_file_lists) |l| {
+        for (l.items) |rel| {
+            const full = try std.fmt.allocPrint(allocator, "src/{s}", .{rel});
+            errdefer allocator.free(full);
+            try watched_files.append(allocator, full);
+        }
+    }
+    sortStrings(watched_files.items);
+
+    // 3. Hash common files and each arch's files using a single reusable read buffer.
+    var read_buf: std.ArrayList(u8) = .empty;
+    defer read_buf.deinit(allocator);
+
+    const common_hash = try hashFileList(io, allocator, src_dir, common_files.items, &read_buf);
+    var arches = try allocator.alloc(ArchHash, arch_names.items.len);
+    var arches_init: usize = 0;
+    errdefer {
+        for (arches[0..arches_init]) |entry| allocator.free(entry.name);
+        allocator.free(arches);
+    }
+    for (arch_names.items, arch_file_lists, 0..) |name, l, i| {
+        const duped = try allocator.dupe(u8, name);
+        errdefer allocator.free(duped);
+        const h = try hashFileList(io, allocator, src_dir, l.items, &read_buf);
+        arches[i] = .{ .name = duped, .hash = h };
+        arches_init += 1;
+    }
+
+    const owned_dirs = try watched_dirs.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_dirs) |d| allocator.free(d);
+        allocator.free(owned_dirs);
+    }
+    const owned_files = try watched_files.toOwnedSlice(allocator);
+    return .{
+        .common = common_hash,
+        .arches = arches,
+        .watched_dirs = owned_dirs,
+        .watched_files = owned_files,
+    };
+}
+
+/// Combines raw tree hashes with build knobs into final hex digests (`common`, per-arch, and `all`).
+pub fn resolve(
+    allocator: std.mem.Allocator,
+    tree: *const TreeHashes,
+    knobs: BuildKnobs,
+) !ResolvedDigests {
+    var common_raw: [Sha256.digest_length]u8 = undefined;
+    {
+        var h = Sha256.init(.{});
+        h.update(common_domain);
+        updateKnobs(&h, knobs);
+        h.update(&tree.common);
+        h.final(&common_raw);
+    }
+
+    var arch_names = try allocator.alloc([]const u8, tree.arches.len);
+    var names_init: usize = 0;
+    errdefer {
+        for (arch_names[0..names_init]) |n| allocator.free(n);
+        allocator.free(arch_names);
+    }
+    const arch_digests = try allocator.alloc([Sha256.digest_length * 2]u8, tree.arches.len);
+    errdefer allocator.free(arch_digests);
+
+    var all_h = Sha256.init(.{});
+    all_h.update(all_domain);
+    all_h.update(&common_raw);
+
+    for (tree.arches, 0..) |entry, i| {
+        arch_names[i] = try allocator.dupe(u8, entry.name);
+        names_init += 1;
+
+        var ah = Sha256.init(.{});
+        ah.update(arch_domain);
+        ah.update(entry.name);
+        ah.update("\x00");
+        ah.update(&common_raw);
+        ah.update(&entry.hash);
+        var arch_raw: [Sha256.digest_length]u8 = undefined;
+        ah.final(&arch_raw);
+
+        arch_digests[i] = std.fmt.bytesToHex(arch_raw, .lower);
+
+        all_h.update(entry.name);
+        all_h.update("\x00");
+        all_h.update(&arch_raw);
+    }
+
+    var all_raw: [Sha256.digest_length]u8 = undefined;
+    all_h.final(&all_raw);
+
+    return .{
+        .common = std.fmt.bytesToHex(common_raw, .lower),
+        .all = std.fmt.bytesToHex(all_raw, .lower),
+        .arch_names = arch_names,
+        .arch_digests = arch_digests,
+    };
+}
+
+fn updateKnobs(h: *Sha256, knobs: BuildKnobs) void {
+    h.update(knobs.mlx_c_version);
+    h.update("\x00");
+    h.update(knobs.mlx_sha);
+    h.update("\x00");
+    const flags = [2]u8{ @intFromBool(knobs.host_tier), @intFromBool(knobs.include_test_kernels) };
+    h.update(&flags);
+}
+
+fn walkSrc(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    dir: std.Io.Dir,
+    rel_prefix: []const u8,
+    arch_names: []const []const u8,
+    watched_dirs: *std.ArrayList([]const u8),
+    common_files: *std.ArrayList([]const u8),
+    arch_file_lists: []std.ArrayList([]const u8),
+) !void {
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.name.len == 0 or entry.name[0] == '.') continue;
+        const is_top = rel_prefix.len == 0;
+        const rel = if (is_top)
+            try allocator.dupe(u8, entry.name)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, entry.name });
+        errdefer allocator.free(rel);
+
+        // Resolve symlinks via `statFile` so symlinked directories (e.g. an arch folder) are walked
+        // recursively and broken symlinks fail closed instead of silently hashing zero files.
+        const kind: std.Io.File.Kind = switch (entry.kind) {
+            .sym_link => (try dir.statFile(io, entry.name, .{})).kind,
+            else => entry.kind,
+        };
+        switch (kind) {
+            .directory => {
+                if (isExcludedDir(entry.name, is_top)) {
+                    allocator.free(rel);
+                    continue;
+                }
+                const dir_label = try std.fmt.allocPrint(allocator, "src/{s}", .{rel});
+                errdefer allocator.free(dir_label);
+                try watched_dirs.append(allocator, dir_label);
+                var sub = try dir.openDir(io, entry.name, .{ .iterate = true });
+                defer sub.close(io);
+                try walkSrc(io, allocator, sub, rel, arch_names, watched_dirs, common_files, arch_file_lists);
+                allocator.free(rel);
+            },
+            .file => {
+                if (!shouldHashFile(rel)) {
+                    allocator.free(rel);
+                    continue;
+                }
+                if (archIndexForPath(rel, arch_names)) |idx| {
+                    try arch_file_lists[idx].append(allocator, rel);
+                } else {
+                    try common_files.append(allocator, rel);
+                }
+            },
+            else => allocator.free(rel),
+        }
+    }
+}
+
+pub fn isExcludedDir(name: []const u8, is_top_level: bool) bool {
+    if (std.mem.eql(u8, name, "fixtures") or std.mem.eql(u8, name, "tests")) return true;
+    if (is_top_level) return isExcludedTopDir(name);
+    return false;
+}
+
+fn isExcludedTopDir(name: []const u8) bool {
+    for (excluded_top_dirs) |d| {
+        if (std.mem.eql(u8, name, d)) return true;
+    }
+    return false;
+}
+
+fn isExcludedTopFile(name: []const u8) bool {
+    for (excluded_top_files) |f| {
+        if (std.mem.eql(u8, name, f)) return true;
+    }
+    return false;
+}
+
+pub fn isSourceExtension(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".zig") or
+        std.mem.endsWith(u8, name, ".metal") or
+        std.mem.endsWith(u8, name, ".h") or
+        std.mem.endsWith(u8, name, ".c");
+}
+
+pub fn isTestFile(rel_under_src: []const u8) bool {
+    const base = std.fs.path.basename(rel_under_src);
+    if (std.mem.endsWith(u8, base, "_test.zig")) return true;
+    if (std.mem.eql(u8, base, "arch_tests.zig")) return true;
+    if (std.mem.indexOfScalar(u8, rel_under_src, '/') == null) {
+        if (std.mem.eql(u8, base, "tests.zig")) return true;
+        if (std.mem.startsWith(u8, base, "tests_")) return true;
+        if (std.mem.startsWith(u8, base, "test_")) return true;
+    }
+    return false;
+}
+
+pub fn shouldHashFile(rel_under_src: []const u8) bool {
+    if (!isSourceExtension(rel_under_src)) return false;
+    if (isTestFile(rel_under_src)) return false;
+    if (std.mem.indexOfScalar(u8, rel_under_src, '/') == null) {
+        if (isExcludedTopFile(rel_under_src)) return false;
+    }
+    return true;
+}
+
+fn archIndexForPath(rel_under_src: []const u8, arch_names: []const []const u8) ?usize {
+    const slash = std.mem.indexOfScalar(u8, rel_under_src, '/') orelse return null;
+    const first = rel_under_src[0..slash];
+    if (findArch(first, arch_names)) |idx| return idx;
+    if (std.mem.eql(u8, first, "kernels")) {
+        const rest = rel_under_src[slash + 1 ..];
+        const slash2 = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+        return findArch(rest[0..slash2], arch_names);
+    }
+    return null;
+}
+
+fn findArch(name: []const u8, arch_names: []const []const u8) ?usize {
+    for (arch_names, 0..) |arch, i| {
+        if (std.mem.eql(u8, arch, name)) return i;
+    }
+    return null;
+}
+
+fn hashFileList(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    src_dir: std.Io.Dir,
+    rel_paths: []const []const u8,
+    read_buf: *std.ArrayList(u8),
+) ![Sha256.digest_length]u8 {
+    var h = Sha256.init(.{});
+    h.update(tree_domain);
+    var io_buf: [64 * 1024]u8 = undefined;
+    for (rel_paths) |rel| {
+        read_buf.clearRetainingCapacity();
+        const file = try src_dir.openFile(io, rel, .{});
+        defer file.close(io);
+        var reader = file.reader(io, &io_buf);
+        while (true) {
+            reader.interface.fillMore() catch |e| switch (e) {
+                error.EndOfStream => break,
+                error.ReadFailed => return reader.err orelse e,
+            };
+            const chunk = reader.interface.buffered();
+            try read_buf.appendSlice(allocator, chunk);
+            reader.interface.tossBuffered();
+        }
+
+        h.update(rel);
+        h.update("\x00");
+        var len_le: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_le, read_buf.items.len, .little);
+        h.update(&len_le);
+        h.update(read_buf.items);
+    }
+    var sum: [Sha256.digest_length]u8 = undefined;
+    h.final(&sum);
+    return sum;
+}
+
+fn sortStrings(items: [][]const u8) void {
+    std.mem.sortUnstable([]const u8, items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+}
+
+fn writeTestFile(io: std.Io, dir: std.Io.Dir, rel_path: []const u8, data: []const u8) !void {
+    if (std.fs.path.dirname(rel_path)) |parent| {
+        try dir.createDirPath(io, parent);
+    }
+    try dir.writeFile(io, .{ .sub_path = rel_path, .data = data });
+}
+
+test "engine digest: fail-closed common/per-arch isolation, non-engine exclusion, and collision-free framing" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // Seed a mini src/ tree with shared engine, two arches, arch kernel dir, and non-engine/test files.
+    try writeTestFile(io, tmp.dir, "src/tensor/kernel.zig", "pub const k = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/dsv41/arch.zig", "pub const a = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/dsv41/dsv41_plan.zig", "pub const p = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/dsv41/dsv41_plan_test.zig", "test {}\n");
+    try writeTestFile(io, tmp.dir, "src/kernels/dsv41/attn.metal", "kernel void k() {}\n");
+    try writeTestFile(io, tmp.dir, "src/qwen4/arch.zig", "pub const q = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/webui/js/board.js", "console.log(1);\n");
+    try writeTestFile(io, tmp.dir, "src/mcp/board.zig", "pub const m = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/http.zig", "pub const h = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/cli_serve.zig", "pub const c = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/tests.zig", "test {}\n");
+
+    const knobs: BuildKnobs = .{ .mlx_c_version = "0.1", .mlx_sha = "abc", .host_tier = false, .include_test_kernels = false };
+
+    var t0 = try computeTree(io, a, tmp.dir);
+    defer t0.deinit(a);
+    var r0 = try resolve(a, &t0, knobs);
+    defer r0.deinit(a);
+
+    // Determinism across repeated runs.
+    var t0b = try computeTree(io, a, tmp.dir);
+    defer t0b.deinit(a);
+    var r0b = try resolve(a, &t0b, knobs);
+    defer r0b.deinit(a);
+    try std.testing.expectEqualStrings(&r0.common, &r0b.common);
+    try std.testing.expectEqualStrings(&r0.all, &r0b.all);
+    try std.testing.expectEqualStrings(r0.forArch("dsv41"), r0b.forArch("dsv41"));
+    try std.testing.expectEqualStrings(r0.forArch("qwen4"), r0b.forArch("qwen4"));
+    try std.testing.expect(!std.mem.eql(u8, r0.forArch("dsv41"), r0.forArch("qwen4")));
+
+    // Editing excluded non-engine & test files must NOT change common, all, or any arch digest.
+    try writeTestFile(io, tmp.dir, "src/webui/js/board.js", "console.log(999);\n");
+    try writeTestFile(io, tmp.dir, "src/mcp/board.zig", "pub const m = 999;\n");
+    try writeTestFile(io, tmp.dir, "src/http.zig", "pub const h = 999;\n");
+    try writeTestFile(io, tmp.dir, "src/cli_serve.zig", "pub const c = 999;\n");
+    try writeTestFile(io, tmp.dir, "src/dsv41/dsv41_plan_test.zig", "test { _ = 999; }\n");
+    try writeTestFile(io, tmp.dir, "src/tests.zig", "test { _ = 999; }\n");
+    var t_non = try computeTree(io, a, tmp.dir);
+    defer t_non.deinit(a);
+    var r_non = try resolve(a, &t_non, knobs);
+    defer r_non.deinit(a);
+    try std.testing.expectEqualStrings(&r0.common, &r_non.common);
+    try std.testing.expectEqualStrings(&r0.all, &r_non.all);
+    try std.testing.expectEqualStrings(r0.forArch("dsv41"), r_non.forArch("dsv41"));
+    try std.testing.expectEqualStrings(r0.forArch("qwen4"), r_non.forArch("qwen4"));
+
+    // Editing src/dsv41/* changes ONLY dsv41 and all (common and qwen4 stay identical).
+    try writeTestFile(io, tmp.dir, "src/dsv41/dsv41_plan.zig", "pub const p = 2;\n");
+    var t_ds = try computeTree(io, a, tmp.dir);
+    defer t_ds.deinit(a);
+    var r_ds = try resolve(a, &t_ds, knobs);
+    defer r_ds.deinit(a);
+    try std.testing.expectEqualStrings(&r0.common, &r_ds.common);
+    try std.testing.expectEqualStrings(r0.forArch("qwen4"), r_ds.forArch("qwen4"));
+    try std.testing.expect(!std.mem.eql(u8, r0.forArch("dsv41"), r_ds.forArch("dsv41")));
+    try std.testing.expect(!std.mem.eql(u8, &r0.all, &r_ds.all));
+
+    // Editing src/kernels/dsv41/* also changes ONLY dsv41 and all.
+    try writeTestFile(io, tmp.dir, "src/kernels/dsv41/attn.metal", "kernel void k() { /* v2 */ }\n");
+    var t_dsk = try computeTree(io, a, tmp.dir);
+    defer t_dsk.deinit(a);
+    var r_dsk = try resolve(a, &t_dsk, knobs);
+    defer r_dsk.deinit(a);
+    try std.testing.expectEqualStrings(&r_ds.common, &r_dsk.common);
+    try std.testing.expectEqualStrings(r_ds.forArch("qwen4"), r_dsk.forArch("qwen4"));
+    try std.testing.expect(!std.mem.eql(u8, r_ds.forArch("dsv41"), r_dsk.forArch("dsv41")));
+
+    // Editing src/tensor/* changes common, all, AND every arch.
+    try writeTestFile(io, tmp.dir, "src/tensor/kernel.zig", "pub const k = 2;\n");
+    var t_shared = try computeTree(io, a, tmp.dir);
+    defer t_shared.deinit(a);
+    var r_shared = try resolve(a, &t_shared, knobs);
+    defer r_shared.deinit(a);
+    try std.testing.expect(!std.mem.eql(u8, &r_dsk.common, &r_shared.common));
+    try std.testing.expect(!std.mem.eql(u8, r_dsk.forArch("dsv41"), r_shared.forArch("dsv41")));
+    try std.testing.expect(!std.mem.eql(u8, r_dsk.forArch("qwen4"), r_shared.forArch("qwen4")));
+
+    // Fail-closed: adding a brand-new unknown source file under src/ changes common and every arch.
+    try writeTestFile(io, tmp.dir, "src/new_engine_subsystem.zig", "pub const x = 42;\n");
+    var t_new = try computeTree(io, a, tmp.dir);
+    defer t_new.deinit(a);
+    var r_new = try resolve(a, &t_new, knobs);
+    defer r_new.deinit(a);
+    try std.testing.expect(!std.mem.eql(u8, &r_shared.common, &r_new.common));
+    try std.testing.expect(!std.mem.eql(u8, r_shared.forArch("dsv41"), r_new.forArch("dsv41")));
+    try std.testing.expect(!std.mem.eql(u8, r_shared.forArch("qwen4"), r_new.forArch("qwen4")));
+
+    // Build knobs (include_test_kernels / host_tier / mlx_sha) change resolved digests.
+    var r_test_k = try resolve(a, &t_new, .{ .mlx_c_version = "0.1", .mlx_sha = "abc", .host_tier = false, .include_test_kernels = true });
+    defer r_test_k.deinit(a);
+    try std.testing.expect(!std.mem.eql(u8, r_new.forArch("dsv41"), r_test_k.forArch("dsv41")));
+
+    // Unknown arch falls back cleanly to `all`.
+    try std.testing.expectEqualStrings(&r_new.all, r_new.forArch("unknown_arch"));
+    try std.testing.expectEqualStrings(&r_new.all, r_new.forArch(null));
+}
+
+test "engine digest: framing prevents rename and boundary collisions" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp1 = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp1.cleanup();
+    try writeTestFile(io, tmp1.dir, "src/a.zig", "ab");
+    try writeTestFile(io, tmp1.dir, "src/b.zig", "c");
+
+    var tmp2 = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp2.cleanup();
+    try writeTestFile(io, tmp2.dir, "src/a.zig", "a");
+    try writeTestFile(io, tmp2.dir, "src/b.zig", "bc");
+
+    var tmp3 = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp3.cleanup();
+    try writeTestFile(io, tmp3.dir, "src/a_renamed.zig", "ab");
+    try writeTestFile(io, tmp3.dir, "src/b.zig", "c");
+
+    var t1 = try computeTree(io, a, tmp1.dir);
+    defer t1.deinit(a);
+    var t2 = try computeTree(io, a, tmp2.dir);
+    defer t2.deinit(a);
+    var t3 = try computeTree(io, a, tmp3.dir);
+    defer t3.deinit(a);
+
+    try std.testing.expect(!std.mem.eql(u8, &t1.common, &t2.common));
+    try std.testing.expect(!std.mem.eql(u8, &t1.common, &t3.common));
+}
+
+test "engine digest: real repository src/ scans cleanly with expected arches and exclusions" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tree = try computeTree(io, a, std.Io.Dir.cwd());
+    defer tree.deinit(a);
+    var resolved = try resolve(a, &tree, .{});
+    defer resolved.deinit(a);
+
+    // Every registered arch with an arch.zig is discovered dynamically and gets a distinct digest.
+    try std.testing.expect(tree.arches.len >= 4);
+    try std.testing.expect(!std.mem.eql(u8, resolved.forArch("dsv41"), &resolved.all));
+    try std.testing.expect(!std.mem.eql(u8, resolved.forArch("qwen4"), &resolved.all));
+    try std.testing.expect(!std.mem.eql(u8, resolved.forArch("dsv41"), resolved.forArch("qwen4")));
+
+    // Sanity check watched_files includes real engine + settings files and excludes non-engine & test files.
+    var saw_tensor = false;
+    var saw_dsv41 = false;
+    var saw_setting_source = false;
+    var saw_model_settings = false;
+    var saw_settings_schema = false;
+    var saw_excluded = false;
+    for (tree.watched_files) |f| {
+        if (std.mem.eql(u8, f, "src/tensor/kernel.zig")) saw_tensor = true;
+        if (std.mem.eql(u8, f, "src/dsv41/dsv41_plan.zig")) saw_dsv41 = true;
+        if (std.mem.eql(u8, f, "src/setting_source.zig")) saw_setting_source = true;
+        if (std.mem.eql(u8, f, "src/model_settings.zig")) saw_model_settings = true;
+        if (std.mem.eql(u8, f, "src/settings_schema.zig")) saw_settings_schema = true;
+        if (std.mem.startsWith(u8, f, "src/webui/") or
+            std.mem.startsWith(u8, f, "src/mcp/") or
+            std.mem.eql(u8, f, "src/http.zig") or
+            std.mem.endsWith(u8, f, "_test.zig"))
+        {
+            saw_excluded = true;
+        }
+    }
+    try std.testing.expect(saw_tensor);
+    try std.testing.expect(saw_dsv41);
+    try std.testing.expect(saw_setting_source);
+    try std.testing.expect(saw_model_settings);
+    try std.testing.expect(saw_settings_schema);
+    try std.testing.expect(!saw_excluded);
+}
+
+test "engine digest: symlinked arch dirs are hashed recursively and broken symlinks fail closed" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try writeTestFile(io, tmp.dir, "src/tensor/kernel.zig", "pub const k = 1;\n");
+    try writeTestFile(io, tmp.dir, "ext_arch/arch.zig", "pub const a = 1;\n");
+    try writeTestFile(io, tmp.dir, "ext_arch/plan.zig", "pub const p = 1;\n");
+    try tmp.dir.symLink(io, "../ext_arch", "src/symarch", .{});
+
+    var t0 = try computeTree(io, a, tmp.dir);
+    defer t0.deinit(a);
+    var r0 = try resolve(a, &t0, .{});
+    defer r0.deinit(a);
+    try std.testing.expect(!std.mem.eql(u8, r0.forArch("symarch"), &r0.all));
+
+    // Editing a file inside the symlinked arch directory must change symarch's digest.
+    try writeTestFile(io, tmp.dir, "ext_arch/plan.zig", "pub const p = 2;\n");
+    var t1 = try computeTree(io, a, tmp.dir);
+    defer t1.deinit(a);
+    var r1 = try resolve(a, &t1, .{});
+    defer r1.deinit(a);
+    try std.testing.expectEqualStrings(&r0.common, &r1.common);
+    try std.testing.expect(!std.mem.eql(u8, r0.forArch("symarch"), r1.forArch("symarch")));
+
+    // A broken symlink inside src/ must fail closed rather than silently hashing zero files.
+    try tmp.dir.symLink(io, "does_not_exist.zig", "src/broken.zig", .{});
+    try std.testing.expectError(error.FileNotFound, computeTree(io, a, tmp.dir));
+}

@@ -253,17 +253,73 @@ pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBo
     const room = choice.room;
     const conc: u64 = @max(1, config.max_concurrent);
     const narrow = ledgerTermsAt(config, kv, b.min).?;
-    const narrow_arena = try choice.arena.of(b.min);
     const auto_window = ledgerAutoWindow(config);
-    const ctx = ledgerContext(config, ledger_mod.contextFor(room -| narrow_arena, narrow, auto_window));
-    const tokens: u64 = @max(ctx.tokens, 1);
-    const auto_conc = ctx.source == .auto and conc > 1;
+    const fixed_ctx = ledgerContext(config, 0);
     const auto_conc_floor: u64 = @min(@as(u64, auto_window), AUTO_CONC_FLOOR_TOKENS);
     var buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
-    if (ctx.tokens > 0) {
-        const cands = staticChunkCandidates(b, &buf);
+    const cands = staticChunkCandidates(b, &buf);
+
+    // Probe the widest candidate first when it differs from `b.min`: when `b.max` already fits at
+    // full context ceiling (explicit/pinned `ctx`, or full `auto_window` + concurrent floor), return
+    // it immediately without paying for a redundant `b.min` arena dry-probe.
+    // Note: for auto context, `contextFor(room -| top_arena, narrow, auto_window) > 0` guarantees
+    // `contextFor(room -| narrow_arena, narrow, auto_window) > 0` under the monotonic arena
+    // invariant `arena.of(b.min) <= arena.of(c_top)` (a narrower chunk never needs a larger arena
+    // than a wider one). Gating the probe on `auto_window > 0 and contextFor(room, narrow, auto_window) > 0`
+    // avoids probing `c_top` when zero context fits even without an arena.
+    var probed_top: ?struct { chunk: u32, arena: u64 } = null;
+    if (cands.len > 0 and cands[0] != b.min and
+        (fixed_ctx.source != .auto or (auto_window > 0 and ledger_mod.contextFor(room, narrow, auto_window) > 0)))
+    {
+        const c_top = cands[0];
+        const t_top = ledgerTermsAt(config, kv, c_top).?;
+        const top_arena = try choice.arena.of(c_top);
+        probed_top = .{ .chunk = c_top, .arena = top_arena };
+        if (fixed_ctx.source != .auto) {
+            const tokens: u64 = @max(fixed_ctx.tokens, 1);
+            if (top_arena +| (conc *| t_top.at(tokens)) <= room) return .{ .chunk = c_top };
+        } else if (auto_window > 0) {
+            const req_need_top = if (conc > 1)
+                @max(t_top.at(auto_window), conc *| t_top.at(auto_conc_floor))
+            else
+                t_top.at(auto_window);
+            if (top_arena +| req_need_top <= room and
+                ledger_mod.contextFor(room -| top_arena, narrow, auto_window) > 0)
+            {
+                return .{ .chunk = c_top };
+            }
+        }
+    }
+
+    // For explicit/setting/pinned contexts, `ctx.tokens` is independent of `narrow_arena`, so walk
+    // remaining descending rungs before probing `b.min`.
+    if (fixed_ctx.source != .auto) {
+        const tokens: u64 = @max(fixed_ctx.tokens, 1);
+        var narrow_arena: ?u64 = null;
         for (cands) |c| {
-            const a = if (c == b.min) narrow_arena else try choice.arena.of(c);
+            if (probed_top != null and c == probed_top.?.chunk) continue;
+            const a = try choice.arena.of(c);
+            if (c == b.min) narrow_arena = a;
+            const t = if (c == b.min) narrow else ledgerTermsAt(config, kv, c).?;
+            if (a +| (conc *| t.at(tokens)) <= room) return .{ .chunk = c };
+        }
+        const na = narrow_arena orelse try choice.arena.of(b.min);
+        if (conc > 1 and cands.len > 0 and na +| narrow.at(tokens) <= room) return .{ .chunk = b.min };
+        return .{ .refused = .{ .min = b.min, .needed = na +| narrow.at(tokens), .free = room, .context = fixed_ctx.source } };
+    }
+
+    const narrow_arena = try choice.arena.of(b.min);
+    const ctx = ledgerContext(config, ledger_mod.contextFor(room -| narrow_arena, narrow, auto_window));
+    const tokens: u64 = @max(ctx.tokens, 1);
+    const auto_conc = conc > 1;
+    if (ctx.tokens > 0) {
+        for (cands) |c| {
+            const a = if (c == b.min)
+                narrow_arena
+            else if (probed_top != null and c == probed_top.?.chunk)
+                probed_top.?.arena
+            else
+                try choice.arena.of(c);
             const t = if (c == b.min) narrow else ledgerTermsAt(config, kv, c).?;
             const req_need = if (auto_conc)
                 @max(t.at(auto_window), conc *| t.at(auto_conc_floor))

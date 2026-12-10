@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const deps = @import("build/deps_check.zig");
+const engine_digest = @import("build/engine_digest.zig");
 const metallib = @import("build/metallib.zig");
 const tp = @import("build/test_plan.zig");
 const webui_gen = @import("build/webui_gen.zig");
@@ -86,6 +87,29 @@ pub fn build(b: *std.Build) void {
     const build_options_mod = build_options.createModule();
     build_options_mod.strip = strip;
 
+    // Deterministic fail-closed per-arch engine digests in a dedicated options module so non-engine
+    // edits (WebUI, MCP, HTTP, CLI, chat/templates, tests) preserve `.same` pipeline manifest hits
+    // and never trigger recompilation of `pipeline_manifest` / `cooler_pipelines`.
+    const engine_tree = engine_digest.scan(b);
+    const ship_engine_digest_mod = engine_digest.addOptionsModule(b, &engine_tree, .{
+        .mlx_c_version = mlx_c_version,
+        .mlx_sha = mlx_sha,
+        .host_tier = false,
+        .include_test_kernels = false,
+    }, strip);
+    const test_engine_digest_mod = engine_digest.addOptionsModule(b, &engine_tree, .{
+        .mlx_c_version = mlx_c_version,
+        .mlx_sha = mlx_sha,
+        .host_tier = false,
+        .include_test_kernels = true,
+    }, strip);
+    const host_engine_digest_mod = engine_digest.addOptionsModule(b, &engine_tree, .{
+        .mlx_c_version = mlx_c_version,
+        .mlx_sha = mlx_sha,
+        .host_tier = true,
+        .include_test_kernels = false,
+    }, strip);
+
     const stb_mod = addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize, strip);
     const webp_mod = addCHeaderModule(b, .{ .cwd_relative = "/opt/homebrew/include/webp/decode.h" }, .{ .cwd_relative = "/opt/homebrew/include" }, target, optimize, strip);
     const device_mod = addDeviceModule(b, target, optimize, strip);
@@ -98,6 +122,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .imports = &.{
             .{ .name = "build_options", .module = build_options_mod },
+            .{ .name = "engine_digest", .module = ship_engine_digest_mod },
             .{ .name = "version_options", .module = version_options_mod },
             .{ .name = "webui_generated", .module = webui_mod },
             .{ .name = "stb", .module = stb_mod },
@@ -139,6 +164,7 @@ pub fn build(b: *std.Build) void {
         .macos_sdk_frameworks = macos_sdk_frameworks,
         .opts_cfg = opts_cfg,
         .build_options_mod = test_options_mod,
+        .engine_digest_mod = test_engine_digest_mod,
         .version_options_mod = version_options_mod,
         .webui_mod = webui_mod,
         .stb_mod = stb_mod,
@@ -196,6 +222,7 @@ pub fn build(b: *std.Build) void {
             .strip = strip,
             .imports = &.{
                 .{ .name = "build_options", .module = host_options_mod },
+                .{ .name = "engine_digest", .module = host_engine_digest_mod },
                 .{ .name = "sushi_device", .module = device_mod },
             },
         });
@@ -433,12 +460,12 @@ pub fn build(b: *std.Build) void {
     const ubench_step = b.step("ubench", "Build zig-out/bin/sushi-ubench (always ReleaseFast): the microbenches, which no test step builds");
     ubench_step.dependOn(&install_metallib.step);
     ubench_step.dependOn(&install_ubench_metallib.step);
-    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, target, strip_opt, macos_sdk, macos_sdk_frameworks), .{}).step);
+    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, &engine_tree, opts_cfg, target, strip_opt, macos_sdk, macos_sdk_frameworks), .{}).step);
 
     const host_check_step = b.step("exl3-host-check", "Compile the sushi_exl3 module and its tests against the minimal host root src/exl3/host_min.zig (nothing links or runs)");
-    for (addExl3HostCheck(b, target, strip_opt, build_options)) |check| host_check_step.dependOn(&check.step);
+    for (addExl3HostCheck(b, target, strip_opt, build_options, &engine_tree, opts_cfg)) |check| host_check_step.dependOn(&check.step);
 
-    addArchSlice(b, target, optimize, strip, build_options);
+    addArchSlice(b, target, optimize, strip, build_options, ship_engine_digest_mod);
 }
 
 fn resolveStrip(explicit: ?bool, optimize: std.builtin.OptimizeMode) bool {
@@ -503,7 +530,7 @@ fn sushibarModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
     return mod;
 }
 
-fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, target: std.Build.ResolvedTarget, strip_opt: ?bool, macos_sdk: ?[]const u8, macos_sdk_frameworks: ?[]const u8) *std.Build.Step.Compile {
+fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, engine_tree: *const engine_digest.TreeHashes, opts_cfg: BuildOptionsConfig, target: std.Build.ResolvedTarget, strip_opt: ?bool, macos_sdk: ?[]const u8, macos_sdk_frameworks: ?[]const u8) *std.Build.Step.Compile {
     const ubench_strip = resolveStrip(strip_opt, .ReleaseFast);
     const stamp_run = b.addSystemCommand(&.{ "sh", "-c", stamp_script });
     stamp_run.setCwd(b.path("."));
@@ -514,6 +541,12 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, target: std.
     });
     const opts_mod = build_options.createModule();
     opts_mod.strip = ubench_strip;
+    const ubench_engine_digest_mod = engine_digest.addOptionsModule(b, engine_tree, .{
+        .mlx_c_version = opts_cfg.mlx_c_version,
+        .mlx_sha = opts_cfg.mlx_sha,
+        .host_tier = false,
+        .include_test_kernels = true,
+    }, ubench_strip);
     const ubench_device = addDeviceModule(b, target, .ReleaseFast, ubench_strip);
     const mod = b.createModule(.{
         .root_source_file = b.path("src/ubench_main.zig"),
@@ -523,6 +556,7 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, target: std.
         .link_libcpp = true,
         .imports = &.{
             .{ .name = "build_options", .module = opts_mod },
+            .{ .name = "engine_digest", .module = ubench_engine_digest_mod },
             .{ .name = "ubench_stamp", .module = stamp },
             .{ .name = "sushi_device", .module = ubench_device },
         },
@@ -605,6 +639,7 @@ const MlxTestEnv = struct {
     macos_sdk_frameworks: ?[]const u8,
     opts_cfg: BuildOptionsConfig,
     build_options_mod: *std.Build.Module,
+    engine_digest_mod: *std.Build.Module,
     version_options_mod: *std.Build.Module,
     webui_mod: *std.Build.Module,
     stb_mod: *std.Build.Module,
@@ -641,6 +676,7 @@ fn makeMlxTestModule(
         .link_libcpp = true,
         .imports = &.{
             .{ .name = "build_options", .module = domain_opts_mod },
+            .{ .name = "engine_digest", .module = env.engine_digest_mod },
             .{ .name = "stb", .module = env.stb_mod },
             .{ .name = "webp", .module = env.webp_mod },
             .{ .name = "sushi_device", .module = env.device_mod },
@@ -704,10 +740,16 @@ fn addExl3Module(b: *std.Build, host: *std.Build.Module, device: *std.Build.Modu
     return exl3;
 }
 
-fn addExl3HostCheck(b: *std.Build, target: std.Build.ResolvedTarget, strip_opt: ?bool, build_options: *std.Build.Step.Options) [2]*std.Build.Step.Compile {
+fn addExl3HostCheck(b: *std.Build, target: std.Build.ResolvedTarget, strip_opt: ?bool, build_options: *std.Build.Step.Options, engine_tree: *const engine_digest.TreeHashes, opts_cfg: BuildOptionsConfig) [2]*std.Build.Step.Compile {
     const check_strip = resolveStrip(strip_opt, .Debug);
     const opts_mod = build_options.createModule();
     opts_mod.strip = check_strip;
+    const check_engine_digest_mod = engine_digest.addOptionsModule(b, engine_tree, .{
+        .mlx_c_version = opts_cfg.mlx_c_version,
+        .mlx_sha = opts_cfg.mlx_sha,
+        .host_tier = false,
+        .include_test_kernels = false,
+    }, check_strip);
     const check_device = addDeviceModule(b, target, .Debug, check_strip);
     const files = b.createModule(.{
         .root_source_file = b.path("src/arch_host_stub.zig"),
@@ -716,6 +758,7 @@ fn addExl3HostCheck(b: *std.Build, target: std.Build.ResolvedTarget, strip_opt: 
         .strip = check_strip,
         .imports = &.{
             .{ .name = "build_options", .module = opts_mod },
+            .{ .name = "engine_digest", .module = check_engine_digest_mod },
             .{ .name = "sushi_device", .module = check_device },
         },
     });
@@ -779,7 +822,7 @@ fn countGuard(b: *std.Build, guard: *std.Build.Step.Compile, unit_test: *std.Bui
     return &run.step;
 }
 
-fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, build_options: *std.Build.Step.Options) void {
+fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, build_options: *std.Build.Step.Options, engine_digest_mod: *std.Build.Module) void {
     const step = b.step("arch-slice", "Compile one arch's folder alone against the host stub (-Dslice-arch=<name>); nothing links or runs");
     const arch = b.option([]const u8, "slice-arch", "The architecture folder src/<name> that arch-slice builds") orelse {
         step.dependOn(&b.addFail("arch-slice needs -Dslice-arch=<name>, the folder under src/ that holds an arch.zig").step);
@@ -803,6 +846,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         .strip = strip,
         .imports = &.{
             .{ .name = "build_options", .module = opts_mod },
+            .{ .name = "engine_digest", .module = engine_digest_mod },
             .{ .name = "sushi_device", .module = slice_device },
         },
     });
@@ -815,6 +859,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         .strip = strip,
         .imports = &.{
             .{ .name = "build_options", .module = opts_mod },
+            .{ .name = "engine_digest", .module = engine_digest_mod },
             .{ .name = "arch_host", .module = host },
             .{ .name = "sushi_exl3", .module = exl3 },
             .{ .name = "sushi_device", .module = slice_device },
@@ -884,6 +929,7 @@ test "resolveStrip defaults to true for ReleaseFast/ReleaseSmall and honors expl
 
 test {
     _ = deps;
+    _ = engine_digest;
     _ = metallib;
     _ = tp;
     _ = webui_gen;

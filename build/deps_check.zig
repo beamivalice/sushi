@@ -73,6 +73,7 @@ pub fn readMlxPin(b: *std.Build, key: []const u8) ?[]const u8 {
         b.allocator,
         .limited(256),
     ) catch return null;
+    b.dependOnFileContents(b.path("lib/mlx/.version"));
     var it = std.mem.tokenizeScalar(u8, std.mem.trim(u8, bytes, " \t\r\n"), ' ');
     while (it.next()) |tok| {
         if (std.mem.startsWith(u8, tok, key)) return b.dupe(tok[key.len..]);

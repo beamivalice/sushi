@@ -31,26 +31,74 @@ pub fn addRecipeEnv(d: *manifest.Digest) void {
     d.addInt("int8_moe", @intFromBool(@import("sushi_exl3").kernels.int8MoeActive()));
 }
 
-var cached_build_key: ?[16]u8 = null;
+const BuildKeySlot = struct {
+    /// Canonical `engine_digest` slice (comptime static string from `engine_digest` options).
+    digest: []const u8 = "",
+    valid: bool = false,
+    key: [16]u8 = undefined,
+
+    fn matches(slot: BuildKeySlot, digest: []const u8) bool {
+        return slot.valid and std.mem.eql(u8, slot.digest, digest);
+    }
+};
+
+var build_key_mu: std.Io.Mutex = .init;
+var cached_build_keys: [16]BuildKeySlot = @splat(.{});
 var cached_archive_key: ?[16]u8 = null;
 
-pub fn buildKey(a: std.mem.Allocator, io: std.Io) ![16]u8 {
+/// Deterministic build-time engine source digest for `arch_name` (or the combined fallback digest
+/// when `arch_name` is null or unknown).
+pub fn engineDigestFor(arch_name: ?[]const u8) []const u8 {
+    const ed = @import("engine_digest");
+    const name = arch_name orelse return ed.all;
+    for (ed.arch_names, ed.arch_digests) |n, d| {
+        if (std.mem.eql(u8, n, name)) return d;
+    }
+    return ed.all;
+}
+
+/// Build digest for `arch_name` (`engine_digest(arch)` + `metallib` SHA-256 + GPU arch + OS build).
+/// Independent of Mach-O `LC_UUID` so non-engine or other-arch rebuilds preserve `.same` hits.
+pub fn buildKeyForArch(io: std.Io, arch_name: ?[]const u8) ![16]u8 {
+    const digest = engineDigestFor(arch_name);
     if (!@import("builtin").is_test) {
-        if (cached_build_key) |k| return k;
+        build_key_mu.lockUncancelable(io);
+        defer build_key_mu.unlock(io);
+        for (cached_build_keys) |slot| {
+            if (slot.matches(digest)) return slot.key;
+        }
     }
     var d: manifest.Digest = .{};
     var arch_buf: [64]u8 = undefined;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    try manifest.addBuild(&d, a, io, device.archName(&arch_buf), try mlx.engine.metallibPath(&path_buf));
+    try manifest.addBuild(&d, io, digest, device.archName(&arch_buf), try mlx.engine.metallibPath(&path_buf));
     const key = d.hex();
-    if (!@import("builtin").is_test) cached_build_key = key;
+    if (!@import("builtin").is_test) {
+        build_key_mu.lockUncancelable(io);
+        defer build_key_mu.unlock(io);
+        for (cached_build_keys) |slot| {
+            if (slot.matches(digest)) return slot.key;
+        }
+        for (&cached_build_keys) |*slot| {
+            if (!slot.valid) {
+                slot.* = .{ .digest = digest, .valid = true, .key = key };
+                break;
+            }
+        }
+    }
     return key;
+}
+
+pub fn buildKey(_: std.mem.Allocator, io: std.Io) ![16]u8 {
+    return buildKeyForArch(io, null);
 }
 
 /// Build digest for `MTLBinaryArchive` (`metallib` SHA-256 + GPU arch + OS build, NO host `LC_UUID`),
 /// so rebuilding `sushi` with an unchanged `sushi.metallib` hits the precompiled binary archive at 100%.
 pub fn archiveBuildKey(io: std.Io) ![16]u8 {
     if (!@import("builtin").is_test) {
+        build_key_mu.lockUncancelable(io);
+        defer build_key_mu.unlock(io);
         if (cached_archive_key) |k| return k;
     }
     var d: manifest.Digest = .{};
@@ -58,7 +106,11 @@ pub fn archiveBuildKey(io: std.Io) ![16]u8 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     try manifest.addArchiveBuild(&d, io, device.archName(&arch_buf), try mlx.engine.metallibPath(&path_buf));
     const key = d.hex();
-    if (!@import("builtin").is_test) cached_archive_key = key;
+    if (!@import("builtin").is_test) {
+        build_key_mu.lockUncancelable(io);
+        defer build_key_mu.unlock(io);
+        cached_archive_key = key;
+    }
     return key;
 }
 
@@ -411,10 +463,15 @@ pub const LoadPipelines = struct {
 
     /// The plan of a load whose scope is `scope` (an arch's `coolerPipelineScope`), or none with the reason.
     pub fn beginScope(self: *LoadPipelines, a: std.mem.Allocator, io: std.Io, scope: anyerror![16]u8) Plan {
+        return self.beginScopeForArch(a, io, null, scope);
+    }
+
+    /// Same as `beginScope`, scoping the build digest to `arch_name` so edits to other arches do not invalidate it.
+    pub fn beginScopeForArch(self: *LoadPipelines, a: std.mem.Allocator, io: std.Io, arch_name: ?[]const u8, scope: anyerror![16]u8) Plan {
         const none: manifest.Key = .{ .scope = @splat('0'), .build = @splat('0') };
         const t0 = load_clock.now();
         const s = scope catch |e| return self.begin(a, io, null, @errorName(e), none, 0);
-        const build = buildKey(a, io) catch |e| return self.begin(a, io, null, @errorName(e), none, 0);
+        const build = buildKeyForArch(io, arch_name) catch |e| return self.begin(a, io, null, @errorName(e), none, 0);
         const arch_build = archiveBuildKey(io) catch null;
         const key_ms = (load_clock.now() - t0) / std.time.ns_per_ms;
         var reason: []const u8 = "";
@@ -431,7 +488,7 @@ pub const LoadPipelines = struct {
         const tag = @import("config.zig").tagOf(config) orelse return null;
         return switch (tag) {
             inline else => |t| if (comptime @import("registry.zig").Mod(t).billing_traits.cooler_pipeline_scope) |f|
-                self.beginScope(a, io, f(config))
+                self.beginScopeForArch(a, io, @tagName(t), f(config))
             else
                 null,
         };
@@ -1825,4 +1882,21 @@ test "pipelines: storeAsync writes archive off-path and other_build hits archive
         try t.expect(p.archive_loaded);
         try t.expectEqual(@as(u64, 2), p.made_count);
     }
+}
+
+test "pipelines: engineDigestFor is deterministic, distinct across arches, and falls back for null/unknown" {
+    const t = std.testing;
+    const all = engineDigestFor(null);
+    try t.expectEqual(@as(usize, 64), all.len);
+    try t.expectEqualStrings(all, engineDigestFor("__unknown_arch__"));
+
+    const ed = @import("engine_digest");
+    try t.expect(ed.arch_names.len >= 2);
+    const first = engineDigestFor(ed.arch_names[0]);
+    const second = engineDigestFor(ed.arch_names[1]);
+    try t.expectEqual(@as(usize, 64), first.len);
+    try t.expectEqual(@as(usize, 64), second.len);
+    try t.expectEqualStrings(first, engineDigestFor(ed.arch_names[0]));
+    try t.expect(!std.mem.eql(u8, first, second));
+    try t.expect(!std.mem.eql(u8, first, all));
 }
