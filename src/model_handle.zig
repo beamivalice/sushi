@@ -147,6 +147,11 @@ pub fn setLayerCapture(ctx: *ForwardCtx, input: ?mlx.mlx_array, skip_ple: bool) 
     arch_state.setLayerCapture(&ctx.arch_ctx, input, skip_ple);
 }
 
+/// Prompt tokens the arch's own prefix cache reused this prefill (`arch_request.moduleReusedPrefix`).
+pub fn moduleReusedPrefix(self: *Trunk) usize {
+    return arch_request.moduleReusedPrefix(arch_registry.handleOf(self));
+}
+
 /// Whether this model is single-flight at admission (`slot_admission.modelExclusiveDecode`).
 pub fn ownsModuleDecodeState(self: *const Trunk) bool {
     return arch_request.ownsModuleDecodeState(arch_registry.handleOf(@constCast(self)));

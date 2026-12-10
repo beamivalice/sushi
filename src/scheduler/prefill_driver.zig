@@ -1311,10 +1311,12 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 };
             }
             if (slot.legacy_gen.*) |*g| g.clearPoolBeforeDecode();
-            slot.cached_tokens.* = hot_matched;
+            // An arch with its own prefix cache prefilled the whole prompt from the server's view; report what it reused.
+            const arch_reused: u32 = if (hot_matched == 0) @intCast(@min(xfm_ptr.moduleReusedPrefix(), gen.prompt_tokens)) else 0;
+            slot.cached_tokens.* = hot_matched + arch_reused;
             const pv = slot.prefixSlot();
             prefix_ops.recordKeptRestore(&pv);
-            slot.prompt_tokens.* = gen.prompt_tokens + slot.cached_tokens.*;
+            slot.prompt_tokens.* = gen.prompt_tokens + hot_matched;
             slot.state.* = .decoding;
             if (hot_matched == 0) {
                 const cold_pos = if (slot.moe_seq_offset.* > 0) slot.moe_seq_offset.* else slot.cache.step;

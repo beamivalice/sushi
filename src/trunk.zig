@@ -534,6 +534,7 @@ pub const Trunk = struct {
     pub const defaultCtx = model_handle.defaultCtx;
     pub const outStream = model_handle.outStream;
     pub const ownsModuleDecodeState = model_handle.ownsModuleDecodeState;
+    pub const moduleReusedPrefix = model_handle.moduleReusedPrefix;
     pub const sharesModuleReadonlyState = model_handle.sharesModuleReadonlyState;
     pub const moduleSpecWiring = model_handle.moduleSpecWiring;
     pub const moduleStateSpecRollback = model_handle.moduleStateSpecRollback;
