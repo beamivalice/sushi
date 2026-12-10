@@ -226,10 +226,6 @@ fn row(o: *Ops, a: Arr, r: usize, h: c_int) !Arr {
     return o.reshape(try o.slice(a, 0, ci(r), ci(r + 1)), &.{h});
 }
 
-fn slice3d0(o: *Ops, a: Arr, idx: usize, d1: c_int, d2: c_int) !Arr {
-    return o.reshape(try o.slice(a, 0, ci(idx), ci(idx + 1)), &.{ d1, d2 });
-}
-
 fn need(a: ?Arr) !Arr {
     return a orelse error.ShapeMismatch;
 }
@@ -244,23 +240,48 @@ fn rmsPre(o: *Ops, x: Arr, gamma: Arr, pre: ?Arr, eps: f32) !Arr {
     return o.rms(y, gamma, eps);
 }
 
-/// Mezcla un mensaje del `LoopMessageBank` en un flujo destino (idéntico a `ref_model.mixMessage`):
+/// Mezcla un mensaje del `LoopMessageBank` en `n` flujos destino a la vez (idéntico a `ref_model.mixMessage` por flujo,
+/// ranuras de controller `m0 .. m0+n` de `cd`/`cg`/`cf`):
 ///   1. `msg = depthAttend(bank, null, query, normalize_values=true)`
 ///   2. `both = [plainNorm(dest), plainNorm(msg)]` (RMSNorm sin gamma, eps = 1e-6)
 ///   3. `st = down_w · both`, `forget = tanh(forget_w · st)`, `gain = tanh(gain_w · st)`
 ///   4. `out = (1 - forget) * dest + gain * msg`
-fn mixMessage(o: *Ops, bank: []const Arr, query: Arr, dest: Arr, down_w: Arr, gain_w: Arr, forget_w: Arr) !Arr {
-    const msg = try prim.depthAttend(o, bank, null, query, true);
-    const dest_n = try o.rms(dest, .{}, 1e-6);
-    const msg_n = try o.rms(msg, .{}, 1e-6);
-    const both = try o.concat(&.{ dest_n, msg_n }, 1);
-    const st = try linear(o, both, down_w);
-    const forget = try raw1(o, mlx.mlx_tanh, try linear(o, st, forget_w));
-    const gain = try raw1(o, mlx.mlx_tanh, try linear(o, st, gain_w));
-    const one = try o.scalar(1.0, .float32);
-    const neg_one = try o.scalar(-1.0, .float32);
-    const keep = try o.binary(.add, one, try o.binary(.mul, neg_one, forget));
-    return o.binary(.add, try o.binary(.mul, keep, dest), try o.binary(.mul, gain, msg));
+/// Las proyecciones down, gain y forget corren como un matmul por lotes cada una sobre `[n, T, ·]`.
+fn mixMessages(o: *Ops, bank: []const Arr, packed_bank: ?Arr, queries: []const Arr, dests: []const Arr, cd: Arr, cg: Arr, cf: Arr, m0: usize, out: []Arr) !void {
+    const n = queries.len;
+    var dparts: [4]Arr = undefined;
+    var mparts: [4]Arr = undefined;
+    for (0..n) |i| {
+        const msg = if (packed_bank) |pb| try prim.depthAttendPacked(o, pb, queries[i], true) else try prim.depthAttend(o, bank, null, queries[i], true);
+        const sh = mlx.getShape(dests[i]);
+        dparts[i] = try o.reshape(dests[i], &.{ 1, sh[0], sh[1] });
+        mparts[i] = try o.reshape(msg, &.{ 1, sh[0], sh[1] });
+    }
+    const D = if (n == 1) dparts[0] else try o.concat(dparts[0..n], 0);
+    const M = if (n == 1) mparts[0] else try o.concat(mparts[0..n], 0);
+    const both = try o.concat(&.{ try o.rms(D, .{}, 1e-6), try o.rms(M, .{}, 1e-6) }, 2);
+    const a: c_int = @intCast(m0);
+    const b: c_int = @intCast(m0 + n);
+    const st = try bmm(o, both, try o.slice(cd, 0, a, b));
+    const gain = try raw1(o, mlx.mlx_tanh, try bmm(o, st, try o.slice(cg, 0, a, b)));
+    const forget = try raw1(o, mlx.mlx_tanh, try bmm(o, st, try o.slice(cf, 0, a, b)));
+    const keep = try o.binary(.sub, try o.scalar(1.0, .float32), forget);
+    const mixed = try o.binary(.add, try o.binary(.mul, keep, D), try o.binary(.mul, gain, M));
+    for (0..n) |i| {
+        const r: c_int = @intCast(i);
+        const sh = mlx.getShape(dests[i]);
+        out[i] = try o.reshape(try o.slice(mixed, 0, r, r + 1), &.{ sh[0], sh[1] });
+    }
+}
+
+/// `x [n, T, in] @ w[n]ᵀ` for `w [n, out, in]`, as `linear` does per slice (bf16 weights take bf16 inputs).
+fn bmm(o: *Ops, x: Arr, w: Arr) !Arr {
+    const wt = try o.transpose(w, &.{ 0, 2, 1 });
+    if (mlx.mlx_array_dtype(w) == .bfloat16) {
+        const xb = if (mlx.mlx_array_dtype(x) != .bfloat16) try o.cast(x, .bfloat16) else x;
+        return o.cast(try o.binary(.mm, xb, wt), .float32);
+    }
+    return o.binary(.mm, x, wt);
 }
 
 /// Decodificación incremental: por visita (`cfg.numVisits()`), la historia k/v YA convolucionada en un buffer preasignado
@@ -592,6 +613,8 @@ const StepCtx = struct {
     T: c_int,
     cap: ?Cap = null,
     pos: *PosCache,
+    /// The loop's message bank of the current pass, packed once (`prim.packSources`) for every visit's mixes.
+    bank_packed: *?Arr,
 };
 
 /// Attention's position-only arrays (`prim.posPrep`), built once per step for each layer kind and window start.
@@ -701,14 +724,11 @@ fn runLayer(
         const cd = try need(optLayer(gw.ctrl_down, l));
         const cg = try need(optLayer(gw.ctrl_gain, l));
         const cf = try need(optLayer(gw.ctrl_forget, l));
+        _ = rank;
+        var dests: [3]Arr = undefined;
+        for (0..3) |m| dests[m] = if (is_local) streams[0] else streams[m];
         var mixed: [3]Arr = undefined;
-        for (0..3) |m| {
-            const dest = if (is_local) streams[0] else streams[m];
-            const dw = try slice3d0(&lo, cd, m, rank, 2 * H);
-            const gwm = try slice3d0(&lo, cg, m, H, rank);
-            const fwm = try slice3d0(&lo, cf, m, H, rank);
-            mixed[m] = try mixMessage(&lo, msg_bank, queries[m], dest, dw, gwm, fwm);
-        }
+        try mixMessages(&lo, msg_bank, ctx.bank_packed.*, &queries, &dests, cd, cg, cf, 0, &mixed);
         streams = mixed;
         n_streams = 3;
     }
@@ -811,10 +831,10 @@ fn runLayer(
         const c = l - @as(usize, lc.core_start);
         const rank = ci(lc.gate_rank);
         const q_mlp = try row(&lo, try need(gw.loop_queries), 2 * c + 1, H);
-        const dw = try slice3d0(&lo, try need(optLayer(gw.ctrl_down, l)), 3, rank, 2 * H);
-        const gwm = try slice3d0(&lo, try need(optLayer(gw.ctrl_gain, l)), 3, H, rank);
-        const fwm = try slice3d0(&lo, try need(optLayer(gw.ctrl_forget, l)), 3, H, rank);
-        mlp_raw = try mixMessage(&lo, msg_bank, q_mlp, mlp_raw, dw, gwm, fwm);
+        _ = rank;
+        var one_out: [1]Arr = undefined;
+        try mixMessages(&lo, msg_bank, ctx.bank_packed.*, &.{q_mlp}, &.{mlp_raw}, try need(optLayer(gw.ctrl_down, l)), try need(optLayer(gw.ctrl_gain, l)), try need(optLayer(gw.ctrl_forget, l)), 3, &one_out);
+        mlp_raw = one_out[0];
     }
     const mlp_in = try rmsPre(&lo, mlp_raw, try need(gw.mlp_norm[l]), optLayer(gw.mlp_norm_pre, l), eps);
     // Sincroniza wo/attn_sconv + mlp depthAttend/norm ANTES de la fase 3, para que su GPU no
@@ -907,8 +927,10 @@ fn stepImpl(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
     defer srcs.deinit(allocator);
 
     var pos_cache: PosCache = .{};
+    var bank_packed: ?Arr = null;
     const ctx = StepCtx{
         .pos = &pos_cache,
+        .bank_packed = &bank_packed,
         .so = &so,
         .allocator = allocator,
         .cfg = cfg,
@@ -938,6 +960,7 @@ fn stepImpl(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
                 try bank_buf.appendSlice(allocator, closed);
                 try bank_buf.append(allocator, partial);
                 bank = bank_buf.items;
+                bank_packed = if (T <= 16) try prim.packSources(&so, bank_buf.items) else null;
                 blocks.clearRetainingCapacity();
                 try blocks.appendSlice(allocator, prelude_blocks);
                 partial = prelude_partial;
