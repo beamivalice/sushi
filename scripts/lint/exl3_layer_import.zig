@@ -7,6 +7,7 @@
 //!     Tier 1: `src/exl3/kernels_source_i8.zig`    -> Tier 0 (disjoint from `kernels_source_fused.zig`)
 //!             `src/exl3/kernels_source_fused.zig` -> Tier 0 (disjoint from `kernels_source_i8.zig`)
 //!     Tier 2: `src/exl3/rate_groups_kernels.zig`  -> Tiers 0..1 only
+//!             `src/exl3/project_rows_source.zig`  -> Tier 0 (`kernels_source_f16.zig`) and `policy.zig` only
 //!
 //!   Pure host device/policy leaves (MLX-free, zero `expert_exl3.zig`, zero codegen/dispatch):
 //!     `src/device.zig`      -> `std` / `builtin` only
@@ -35,6 +36,7 @@ const Role = enum {
     source_i8,
     source_fused,
     rg_kernels,
+    project_rows_source,
     device_leaf,
     policy_leaf,
     kernels_dispatch,
@@ -50,6 +52,7 @@ fn roleOf(file: []const u8) ?Role {
     if (std.mem.eql(u8, file, "src/exl3/kernels_source_i8.zig")) return .source_i8;
     if (std.mem.eql(u8, file, "src/exl3/kernels_source_fused.zig")) return .source_fused;
     if (std.mem.eql(u8, file, "src/exl3/rate_groups_kernels.zig")) return .rg_kernels;
+    if (std.mem.eql(u8, file, "src/exl3/project_rows_source.zig")) return .project_rows_source;
     if (std.mem.eql(u8, file, "src/device.zig")) return .device_leaf;
     if (std.mem.eql(u8, file, "src/exl3/policy.zig")) return .policy_leaf;
     if (std.mem.eql(u8, file, "src/exl3/expert_exl3_kernels.zig")) return .kernels_dispatch;
@@ -75,6 +78,11 @@ const allowed_rg_kernels = [_][]const u8{
     "src/exl3/kernels_source_fused.zig",
 };
 
+const allowed_project_rows_source = [_][]const u8{
+    "src/exl3/kernels_source_f16.zig",
+    "src/exl3/policy.zig",
+};
+
 const allowed_policy_modules = [_][]const u8{ "std", "builtin", "sushi_device" };
 
 const forbidden_kernels_dispatch = [_][]const u8{
@@ -84,6 +92,11 @@ const forbidden_kernels_dispatch = [_][]const u8{
     "src/exl3/expert_exl3_kernels_test.zig",
     "src/exl3/geometry_5120x2304_test.zig",
     "src/exl3/project_rows.zig",
+    "src/exl3/project_rows_source.zig",
+    "src/exl3/project_rows_dispatch.zig",
+    "src/exl3/project_rows_finish.zig",
+    "src/exl3/project_rows_i8.zig",
+    "src/exl3/project_rows_test.zig",
     "src/exl3/root.zig",
     "src/exl3/linear.zig",
     "src/exl3/trunk.zig",
@@ -101,6 +114,7 @@ const forbidden_kernels_dispatch = [_][]const u8{
 const forbidden_rate_groups_dispatch = [_][]const u8{
     "src/exl3/expert_exl3_kernels_test.zig",
     "src/exl3/rate_groups_test.zig",
+    "src/exl3/project_rows_test.zig",
     "src/exl3/geometry_5120x2304_test.zig",
     "src/exl3/f32_truth.zig",
     "src/exl3/synth.zig",
@@ -187,6 +201,18 @@ fn violationFor(arena: std.mem.Allocator, role: Role, dir: []const u8, target: [
             }
             if (!contains(&allowed_rg_kernels, resolved)) {
                 return "rate_groups_kernels.zig may only import kernels_source_{f16,i8,fused}.zig (no expert_exl3, policy, dispatch, rate_groups, or arch imports)";
+            }
+            return null;
+        },
+        .project_rows_source => {
+            if (!is_zig) {
+                if (!contains(&std_only_modules, target)) {
+                    return "project_rows_source.zig must stay pure (no mlx_host or external module imports)";
+                }
+                return null;
+            }
+            if (!contains(&allowed_project_rows_source, resolved)) {
+                return "project_rows_source.zig may only import kernels_source_f16.zig and policy.zig (no expert_exl3, dispatch, finish, i8, test, or arch imports)";
             }
             return null;
         },

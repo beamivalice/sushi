@@ -1654,6 +1654,21 @@ expect_red "exl3 expert_exl3_kernels cycle import of project_rows.zig" 'src/exl3
 
 tree
 mkdir -p "$TMP/t/src/exl3"
+printf '%s\n' 'const prd = @import("project_rows_dispatch.zig");' 'pub fn f() void { _ = prd; }' > "$TMP/t/src/exl3/expert_exl3_kernels.zig"
+expect_red "exl3 expert_exl3_kernels cycle import of project_rows_dispatch.zig" 'src/exl3/expert_exl3_kernels.zig:1:13 \[exl3-layer-import\] -: forbidden @import("project_rows_dispatch.zig")'
+
+tree
+mkdir -p "$TMP/t/src/exl3"
+printf '%s\n' 'const mlx = @import("mlx_host");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/exl3/project_rows_source.zig"
+expect_red "exl3 project_rows_source leaf import of mlx_host" 'src/exl3/project_rows_source.zig:1:13 \[exl3-layer-import\] -: forbidden @import("mlx_host")'
+
+tree
+mkdir -p "$TMP/t/src/exl3"
+printf '%s\n' 'const prt = @import("project_rows_test.zig");' 'pub fn f() void { _ = prt; }' > "$TMP/t/src/exl3/rate_groups.zig"
+expect_red "exl3 rate_groups import of project_rows_test.zig" 'src/exl3/rate_groups.zig:1:13 \[exl3-layer-import\] -: forbidden @import("project_rows_test.zig")'
+
+tree
+mkdir -p "$TMP/t/src/exl3"
 printf '%s\n' 'const m = @import("../qwen4/qwen4_model.zig");' 'pub fn f() void { _ = m; }' > "$TMP/t/src/exl3/rate_groups.zig"
 expect_red "exl3 rate_groups import of arch folder" 'src/exl3/rate_groups.zig:1:11 \[exl3-layer-import\] -: forbidden @import("../qwen4/qwen4_model.zig")'
 

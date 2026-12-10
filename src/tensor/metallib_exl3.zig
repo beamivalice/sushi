@@ -29,7 +29,10 @@ pub const CodecMeta = struct {
         return .{
             .cb = dec.codebook,
             .win = dec.window,
-            .digest = if (dec.codebook.tabledHashMask()) (if (dec.table) |ti| tables.tables[ti].digest else null) else null,
+            .digest = if (dec.codebook.tabledHashMask())
+                (if (dec.table) |ti| (if (ti < tables.tables.len) tables.tables[ti].digest else null) else null)
+            else
+                null,
             .fold_out = fold_out,
         };
     }
@@ -466,6 +469,9 @@ pub fn resolveMixedRgTyped(
     out: *Resolved,
 ) bool {
     if (q.resident and !hasResidentArgs(targs)) return false;
+    if (q.rate_masks.g == 0) return false;
+    const is_down = std.mem.eql(u8, q.kind, "down");
+    if (q.clamp_limit < 0 or (q.clamp_limit != 0 and !is_down)) return false;
     const table_id = lookupMixedTableId(q.codec) orelse return false;
     var spec_name_buf: [128]u8 = undefined;
     const spec_name = if (q.group > 0)
@@ -474,8 +480,8 @@ pub fn resolveMixedRgTyped(
         std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}", .{q.kind}) catch return false;
 
     if (!custom.resolveSpecs(&rg.rg_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
-    const is_down_kind = std.mem.eql(u8, q.kind, "down") or std.mem.eql(u8, q.kind, "down_prepared");
-    const clamp_fc: ?i32 = if (std.mem.eql(u8, q.kind, "down")) q.clamp_limit else null;
+    const is_down_kind = is_down or std.mem.eql(u8, q.kind, "down_prepared");
+    const clamp_fc: ?i32 = if (is_down) q.clamp_limit else null;
     if (!appendMixedPartA(out, q.codec, table_id, q.tile_major, q.rate_masks, is_down_kind, clamp_fc)) return false;
     return sortAndFinalize(out);
 }
@@ -601,6 +607,7 @@ pub fn resolveFusedFzTyped(
     out: *Resolved,
 ) bool {
     if (q.resident and !hasResidentArgs(targs)) return false;
+    if (q.rate_masks.g == 0) return false;
     if (!common.admittedSingleRate(q.b_codec.cb, q.b_rate_n)) return false;
     if (common.findIntTarg(targs, "S_NHW") != @as(i32, @intCast(q.b_rate_n))) return false;
 
@@ -758,6 +765,9 @@ pub fn resolveFoldTyped(
     targs: []const RuntimeTarg,
     out: *Resolved,
 ) bool {
+    if (q.clamp_limit < 0 or (q.clamp_limit != 0 and (!q.mixed or q.kind != .down))) return false;
+    if (!q.mixed and q.tile_major) return false;
+    if (q.mixed and q.rate_masks.g == 0) return false;
     const prefix = if (q.mixed) "sushi_rg_fold_" else "sushi_gated_fold_";
     const is_down = (q.kind == .down or q.kind == .down_prepared);
 
@@ -2148,4 +2158,128 @@ test "exl3 typed resolvers match legacy string-name resolution byte-for-byte wit
     }, &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_typ));
     try t.expectEqualStrings(rg_str.fnName(), rg_typ.fnName());
     try t.expectEqualStrings(rg_str.hashKey(), rg_typ.hashKey());
+
+    // 3. Fused DSv41 EXL3 typed resolution (`resolveFusedFzTyped`).
+    const fz_in = [_]RuntimeInput{
+        .{ .name = "prep", .dtype = .float16 },
+        .{ .name = "tg", .dtype = .uint16 },
+        .{ .name = "tu", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .uint32 },
+        .{ .name = "s_xg", .dtype = .float16 },
+        .{ .name = "s_xu", .dtype = .float16 },
+        .{ .name = "s_tg", .dtype = .uint16 },
+        .{ .name = "s_tu", .dtype = .uint16 },
+        .{ .name = "s_slots", .dtype = .uint32 },
+    };
+    const fz_outs = [_]Dtype{ .float32, .float32, .float16, .float16 };
+    const fz_args = [_]RuntimeTarg{
+        .{ .name = "GROUP", .value = .{ .int = 2 } },
+        .{ .name = "OTPT", .value = .{ .int = 1 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+        .{ .name = "TOPK", .value = .{ .int = 8 } },
+        .{ .name = "IDIM", .value = .{ .int = 5120 } },
+        .{ .name = "ODIM", .value = .{ .int = 1536 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+        .{ .name = "NSLOTS", .value = .{ .int = 8 } },
+        .{ .name = "S_IDIM", .value = .{ .int = 5120 } },
+        .{ .name = "S_ODIM", .value = .{ .int = 1536 } },
+        .{ .name = "S_NHW", .value = .{ .int = 64 } },
+        .{ .name = "S_ROWS", .value = .{ .int = 4 } },
+        .{ .name = "S_SHARED_ROWS", .value = .{ .int = 2 } },
+        .{ .name = "FZ_AX", .value = .{ .int = 8 } },
+        .{ .name = "FZ_AY", .value = .{ .int = 8 } },
+        .{ .name = "FZ_BX", .value = .{ .int = 4 } },
+        .{ .name = "FZ_BY", .value = .{ .int = 4 } },
+        .{ .name = "FZ_NA", .value = .{ .int = 64 } },
+        .{ .name = "FZ_NB", .value = .{ .int = 16 } },
+        .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+    };
+    const fz_masks = parseClassRateMasks("64x64", CodecMeta.fromDecode(spec1_dec, true)).?;
+    var fz_str: Resolved = .{};
+    var fz_typ: Resolved = .{};
+    try t.expect(resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_64x64_g2_shared_rows_tm", &fz_in, &fz_outs, &fz_args, &fz_str));
+    try t.expect(resolveFusedFzTyped(.{
+        .is_down = false,
+        .a_codec = CodecMeta.fromDecode(spec1_dec, true),
+        .b_codec = CodecMeta.fromDecode(spec1_dec, true),
+        .b_rate_n = 64,
+        .group = 2,
+        .tile_major = true,
+        .b_mode = .shared_rows,
+        .rate_masks = fz_masks,
+    }, &fz_in, &fz_outs, &fz_args, &fz_typ));
+    try t.expectEqualStrings(fz_str.fnName(), fz_typ.fnName());
+    try t.expectEqualStrings(fz_str.hashKey(), fz_typ.hashKey());
+
+    // 4. Qwen4 folded EXL3 typed resolution (`resolveFoldTyped`).
+    const fold_in = [_]RuntimeInput{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "suhg", .dtype = .float16 },
+        .{ .name = "suhu", .dtype = .float16 },
+        .{ .name = "tg", .dtype = .uint16 },
+        .{ .name = "tu", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "s_x", .dtype = .bfloat16 },
+        .{ .name = "s_trellis", .dtype = .uint16 },
+        .{ .name = "s_suh", .dtype = .float16 },
+        .{ .name = "s_svh", .dtype = .float16 },
+    };
+    const fold_outs = [_]Dtype{ .float32, .float32, .float32 };
+    const fold_args = [_]RuntimeTarg{
+        .{ .name = "NHW", .value = .{ .int = 44 } },
+        .{ .name = "IDIM", .value = .{ .int = 2560 } },
+        .{ .name = "ODIM", .value = .{ .int = 640 } },
+        .{ .name = "TOPK", .value = .{ .int = 10 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+        .{ .name = "OTPT", .value = .{ .int = 2 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+        .{ .name = "FZ_AX", .value = .{ .int = 20 } },
+        .{ .name = "FZ_AY", .value = .{ .int = 40 } },
+        .{ .name = "FZ_BX", .value = .{ .int = 10 } },
+        .{ .name = "FZ_BY", .value = .{ .int = 20 } },
+        .{ .name = "FZ_NA", .value = .{ .int = 800 } },
+        .{ .name = "FZ_NB", .value = .{ .int = 200 } },
+        .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+        .{ .name = "S_IDIM", .value = .{ .int = 2560 } },
+        .{ .name = "S_ODIM", .value = .{ .int = 1280 } },
+        .{ .name = "S_ROWS", .value = .{ .int = 4 } },
+        .{ .name = "S_GROUPS", .value = .{ .int = 1 } },
+        .{ .name = "S_TGRP", .value = .{ .int = 4 } },
+        .{ .name = "S_KPH", .value = .{ .int = 1 } },
+        .{ .name = "S_NSPLIT", .value = .{ .int = 20 } },
+        .{ .name = "S_CHUNK", .value = .{ .int = 128 } },
+        .{ .name = "S_FOLD", .value = .{ .int = 0 } },
+        .{ .name = "S_NHW", .value = .{ .int = 80 } },
+        .{ .name = "S_SB1", .value = .{ .int = 640 } },
+        .{ .name = "S_SB2", .value = .{ .int = 1280 } },
+        .{ .name = "S_SB3", .value = .{ .int = 1280 } },
+        .{ .name = "S_UNR", .value = .{ .int = 1 } },
+        .{ .name = "S_R32", .value = .{ .int = 0 } },
+        .{ .name = "S_SW", .value = .{ .int = 0 } },
+    };
+    const mcg_dec: format.Decode = .{ .codebook = .mcg, .window = .w15 };
+    var fold_str: Resolved = .{};
+    var fold_typ: Resolved = .{};
+    try t.expect(resolve("sushi_gated_fold_pair_mcg_w15_tr_simd_spec1_w15_n80_80_t37f72431", &fold_in, &fold_outs, &fold_args, &fold_str));
+    try t.expect(resolveFoldTyped(.{
+        .mixed = false,
+        .kind = .pair,
+        .a_codec = CodecMeta.fromDecode(mcg_dec, true),
+        .has_tr = true,
+        .tr_simd = true,
+        .b_codec = CodecMeta.fromDecode(spec1_dec, true),
+        .b_rate_n = 80,
+    }, &fold_in, &fold_outs, &fold_args, &fold_typ));
+    try t.expectEqualStrings(fold_str.fnName(), fold_typ.fnName());
+    try t.expectEqualStrings(fold_str.hashKey(), fold_typ.hashKey());
+
+    // 5. Typed query edge guards: OOB decode table index, zero rate_masks.g, invalid clamp_limit/tile_major.
+    const oob_meta = CodecMeta.fromDecode(.{ .codebook = .spec1, .window = .w15, .table = 255 }, true);
+    try t.expect(oob_meta.digest == null);
+    try t.expect(!resolveSingleRateTyped(.{ .base = "sushi_exl3_trunk_dense_nax", .codec = oob_meta }, &trunk_in, &.{.float16}, &trunk_args, &typ_res));
+    try t.expect(!resolveMixedRgTyped(.{ .kind = "pair_prepared", .codec = CodecMeta.fromDecode(pair1_dec, true), .group = 2, .clamp_limit = 6, .rate_masks = masks }, &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_typ));
+    try t.expect(!resolveMixedRgTyped(.{ .kind = "pair_prepared", .codec = CodecMeta.fromDecode(pair1_dec, true), .group = 2, .rate_masks = .{ .g = 0, .u = 0 } }, &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_typ));
+    try t.expect(!resolveFusedFzTyped(.{ .is_down = false, .a_codec = CodecMeta.fromDecode(spec1_dec, true), .b_codec = CodecMeta.fromDecode(spec1_dec, true), .b_rate_n = 64, .group = 2, .rate_masks = .{ .g = 0, .u = 0 } }, &fz_in, &fz_outs, &fz_args, &fz_typ));
+    try t.expect(!resolveFoldTyped(.{ .mixed = false, .kind = .pair, .a_codec = CodecMeta.fromDecode(mcg_dec, true), .tile_major = true, .has_tr = true, .tr_simd = true, .b_codec = CodecMeta.fromDecode(spec1_dec, true), .b_rate_n = 80 }, &fold_in, &fold_outs, &fold_args, &fold_typ));
 }
