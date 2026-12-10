@@ -405,9 +405,8 @@ fn findReplaceTarget(
             }
         }
         if (e.tokens.len <= tokens.len) {
-            var shared: usize = 0;
-            while (shared < e.tokens.len and e.tokens[shared] == tokens[shared]) shared += 1;
-            if (shared == e.tokens.len) {
+            if (e.tokens.len > 0 and e.tokens[e.tokens.len - 1] != tokens[e.tokens.len - 1]) continue;
+            if (prefix_policy.commonPrefixLen(e.tokens, tokens, e.tokens.len) == e.tokens.len) {
                 replace_idx = i;
                 // Keep scanning if `commit_slot` is set and this match is not our own checkout, in case our own
                 // checked-out entry sits later in `entries`.
@@ -1119,12 +1118,14 @@ fn buildPendingDiskRecord(
         log.warn("  [disk-cache] live snapshot failed: {s} — flushing the RAM entry instead\n", .{@errorName(err)});
         return null;
     };
+    const owned_tokens = allocator.dupe(u32, tokens) catch {
+        snap.deinit();
+        return null;
+    };
     var rec: PendingDiskFlush = .{
         .snapshot = snap,
-        .tokens = allocator.dupe(u32, tokens) catch {
-            snap.deinit();
-            return null;
-        },
+        .tokens = owned_tokens,
+        .tokens_hash = disk_format.hashTokens(owned_tokens),
         .has_tools = has_tools,
         .media = MediaStamp.of(vision_key, media_start),
         .media_chain = if (media_chain.len > 0) allocator.dupe(MediaSpan, media_chain) catch &.{} else &.{},
@@ -2040,6 +2041,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     for (cps) |*cp| merged_ssm_bytes += ssmCheckpointBytes(cp);
                 }
                 e.tokens = tokens_owned;
+                e.tokens_hash = disk_format.hashTokens(tokens_owned);
                 e.snapshot = new_snap;
                 e.snapshot_gen = types.bumpCounter(&self.counter);
                 e.has_tools = has_tools;
@@ -2118,6 +2120,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             self.disk_only_written_seq = 0;
             const incoming: Entry = .{
                 .tokens = tokens_owned,
+                .tokens_hash = disk_format.hashTokens(tokens_owned),
                 .has_tools = has_tools,
                 .vision_key = eff_vision_key,
                 .cache_key = cache_key,
@@ -2532,4 +2535,99 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             keepNewestCheckpointsCapAlloc(self.allocator, list, cap, text_len);
         }
     };
+}
+
+test "S4 findReplaceTarget: O(1) tail reject + SIMD commonPrefixLen matches scalar reference" {
+    const t = std.testing;
+    const scalarRef = struct {
+        fn run(
+            entries: []const Entry,
+            tokens: []const u32,
+            has_tools: bool,
+            eff_vision_key: u64,
+            quant_config: kv_quant.KVQuantConfig,
+            commit_slot: ?usize,
+        ) ?usize {
+            var replace_idx: ?usize = null;
+            for (entries, 0..) |*e, i| {
+                if (e.has_tools != has_tools) continue;
+                if (e.vision_key != eff_vision_key) continue;
+                if (!std.meta.eql(e.quant_config, quant_config)) continue;
+                if (e.checkout) |c| {
+                    if (commit_slot) |sid| {
+                        if (c.slot != sid) continue;
+                    }
+                }
+                if (e.tokens.len <= tokens.len) {
+                    var shared: usize = 0;
+                    while (shared < e.tokens.len and e.tokens[shared] == tokens[shared]) shared += 1;
+                    if (shared == e.tokens.len) {
+                        replace_idx = i;
+                        if (commit_slot == null or (e.checkout != null and e.checkout.?.slot == commit_slot.?)) break;
+                    }
+                }
+            }
+            return replace_idx;
+        }
+    }.run;
+
+    const dense = kv_quant.KVQuantConfig.dense;
+    const q4 = kv_quant.KVQuantConfig.affine(4);
+    var empty_kv = [_]trunk_mod.KVCacheEntry{};
+    const snap: KVCacheSnapshot = .{ .entries = &empty_kv, .step = 0, .allocator = t.allocator, .config = dense };
+    var prompt: [64]u32 = undefined;
+    for (&prompt, 0..) |*p, i| p.* = @intCast(i + 100);
+
+    var sib_tail: [33]u32 = undefined;
+    @memcpy(&sib_tail, prompt[0..33]);
+    sib_tail[32] = 999_999; // diverges only at last token
+
+    var sib_mid: [33]u32 = undefined;
+    @memcpy(&sib_mid, prompt[0..33]);
+    sib_mid[16] = 888_888; // diverges in middle, tail matches
+
+    var sib_head: [9]u32 = undefined;
+    @memcpy(&sib_head, prompt[0..9]);
+    sib_head[0] = 777_777; // diverges at index 0, tail matches
+
+    var longer: [65]u32 = undefined;
+    @memcpy(longer[0..64], &prompt);
+    longer[64] = 555;
+
+    var exact_prefix: [33]u32 = undefined;
+    @memcpy(&exact_prefix, prompt[0..33]);
+
+    const entries = [_]Entry{
+        .{ .tokens = &sib_tail, .has_tools = false, .snapshot = snap, .last_used = 1, .quant_config = dense, .kv_bytes = 0 },
+        .{ .tokens = &sib_mid, .has_tools = false, .snapshot = snap, .last_used = 2, .quant_config = dense, .kv_bytes = 0 },
+        .{ .tokens = &sib_head, .has_tools = false, .snapshot = snap, .last_used = 3, .quant_config = dense, .kv_bytes = 0 },
+        .{ .tokens = &longer, .has_tools = false, .snapshot = snap, .last_used = 4, .quant_config = dense, .kv_bytes = 0 },
+        .{ .tokens = &exact_prefix, .has_tools = true, .snapshot = snap, .last_used = 5, .quant_config = dense, .kv_bytes = 0 },
+        .{ .tokens = &exact_prefix, .has_tools = false, .vision_key = 99, .snapshot = snap, .last_used = 6, .quant_config = dense, .kv_bytes = 0 },
+        .{ .tokens = &exact_prefix, .has_tools = false, .snapshot = snap, .last_used = 7, .quant_config = q4, .kv_bytes = 0 },
+        .{ .tokens = &exact_prefix, .has_tools = false, .snapshot = snap, .last_used = 8, .quant_config = dense, .kv_bytes = 0, .checkout = .{ .slot = 11, .kind = .whole } },
+        .{ .tokens = &exact_prefix, .has_tools = false, .snapshot = snap, .last_used = 9, .quant_config = dense, .kv_bytes = 0 },
+        .{ .tokens = &exact_prefix, .has_tools = false, .snapshot = snap, .last_used = 10, .quant_config = dense, .kv_bytes = 0, .checkout = .{ .slot = 42, .kind = .whole } },
+    };
+
+    for ([_]?usize{ null, 11, 42, 99 }) |slot| {
+        for ([_]bool{ false, true }) |tools| {
+            for ([_]u64{ 0, 99 }) |vkey| {
+                for ([_]kv_quant.KVQuantConfig{ dense, q4 }) |qc| {
+                    try t.expectEqual(
+                        scalarRef(&entries, &prompt, tools, vkey, qc, slot),
+                        findReplaceTarget(&entries, &prompt, tools, vkey, qc, slot),
+                    );
+                }
+            }
+        }
+    }
+    // Empty entries & empty e.tokens edge cases.
+    try t.expectEqual(@as(?usize, null), findReplaceTarget(&.{}, &prompt, false, 0, dense, null));
+    var empty_toks = [_]u32{};
+    const empty_tok_entry = [_]Entry{.{ .tokens = &empty_toks, .has_tools = false, .snapshot = snap, .last_used = 1, .quant_config = dense, .kv_bytes = 0 }};
+    try t.expectEqual(
+        scalarRef(&empty_tok_entry, &.{}, false, 0, dense, null),
+        findReplaceTarget(&empty_tok_entry, &.{}, false, 0, dense, null),
+    );
 }

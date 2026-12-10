@@ -106,6 +106,8 @@ pub fn Seat(comptime Request: type) type {
         used: u64 = 0,
         /// The last request seated here.
         turn: Turn = .{},
+        /// Cached `requestHeldBytes(&req)` while parked; invalidated on take/park/drop/trim/lend.
+        cached_bytes: ?u64 = null,
     };
 }
 
@@ -180,6 +182,7 @@ pub fn drop(comptime Request: type, seats: []Seat(Request), i: usize) void {
     if (seat.holder != null) return;
     seat.req.reset();
     seat.turn = .{};
+    seat.cached_bytes = null;
 }
 
 /// Whole-request seat take for models whose `Request` owns its full KV/history state inline:
@@ -200,6 +203,7 @@ pub fn swapTake(
     seat_clock.* += 1;
     seat.used = seat_clock.*;
     seat.holder = r;
+    seat.cached_bytes = null;
     std.mem.swap(Request, r, &seat.req);
     // Logits rings belong to the slot's Request, never to the parked seat: a cancelled slot's
     // Generator may still hold a pending logits view until cleanup/deinit.
@@ -228,6 +232,7 @@ pub fn swapPark(
     std.debug.assert(seat.holder == r);
     if (bound.* == r) bound.* = null;
     seat.holder = null;
+    seat.cached_bytes = null;
     if (r.pos > 0) {
         seat_clock.* += 1;
         seat.used = seat_clock.*;
@@ -1376,6 +1381,7 @@ pub fn PointPrefix(comptime Spec: type) type {
         pub const Live = struct {
             points: std.ArrayList(LivePoint) = .empty,
             tokens: std.ArrayList(u32) = .empty,
+            tokens_hash: u64 = 0,
             has_tools: bool = false,
             kv: kv_quant_mod.KVQuantConfig = .dense,
             vision_key: u64 = 0,
@@ -1395,10 +1401,15 @@ pub fn PointPrefix(comptime Spec: type) type {
                 self.media_chain.deinit(gpa);
             }
 
+            fn hashTokens(tokens: []const u32) u64 {
+                return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(tokens)) | 1;
+            }
+
             pub fn clear(self: *Live, m: State) void {
                 for (self.points.items) |*p| m.releasePoint(p);
                 self.points.clearRetainingCapacity();
                 self.tokens.clearRetainingCapacity();
+                self.tokens_hash = 0;
                 self.media_chain.clearRetainingCapacity();
                 self.kv = .dense;
                 self.vision_key = 0;
@@ -1439,6 +1450,7 @@ pub fn PointPrefix(comptime Spec: type) type {
                 arch_seats.trimOldestToCap(LivePoint, &self.points, record_point_cap, m, releasePoint);
                 self.tokens.clearRetainingCapacity();
                 self.tokens.appendSlice(gpa, tokens) catch return self.clear(m);
+                self.tokens_hash = hashTokens(self.tokens.items);
                 self.media_chain.clearRetainingCapacity();
                 self.media_chain.appendSlice(gpa, chain) catch return self.clear(m);
                 const stamped = pc.truncatedMediaKey(self.media_chain.items, media.key, if (media.start) |v| @as(usize, v) else null, tokens.len);
@@ -1473,7 +1485,10 @@ pub fn PointPrefix(comptime Spec: type) type {
 
             pub fn truncateAfterRollback(self: *Live, m: State, pos: usize) void {
                 self.dropPointsPast(pos, m);
-                if (self.tokens.items.len > pos) self.tokens.shrinkRetainingCapacity(pos);
+                if (self.tokens.items.len > pos) {
+                    self.tokens.shrinkRetainingCapacity(pos);
+                    self.tokens_hash = hashTokens(self.tokens.items);
+                }
                 const stamped = pc.truncatedMediaKey(self.media_chain.items, self.vision_key, if (self.media_start) |v| @as(usize, v) else null, pos);
                 self.vision_key = stamped.key;
                 self.media_start = stamped.start;
@@ -1585,13 +1600,23 @@ pub fn PointPrefix(comptime Spec: type) type {
         pub fn parkedBytes(m: State, hc: ?*pc.HotPrefixCache) u64 {
             if (!m.serves_requests) return heldBytes(m, hc);
             var bytes: u64 = 0;
-            for (0..m.seats.len) |i| bytes += seatBytes(m, i);
+            for (0..m.seats.len) |i| bytes += seatBytesMut(m, i);
             return bytes;
+        }
+
+        fn seatBytesMut(m: State, i: usize) u64 {
+            const seat = &m.seats[i];
+            if (seat.holder != null) return 0;
+            if (seat.cached_bytes) |b| return b;
+            const b = requestHeldBytes(&seat.req);
+            seat.cached_bytes = b;
+            return b;
         }
 
         fn seatBytes(m: *const ModelT, i: usize) u64 {
             const seat = &m.seats[i];
-            return if (seat.holder == null) requestHeldBytes(&seat.req) else 0;
+            if (seat.holder != null) return 0;
+            return seat.cached_bytes orelse requestHeldBytes(&seat.req);
         }
 
         pub fn seatRequest(hc: *pc.HotPrefixCache, m: State, r: *RequestT, kv: kv_quant_mod.KVQuantConfig, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits, request_id: u64) void {
@@ -1600,7 +1625,7 @@ pub fn PointPrefix(comptime Spec: type) type {
 
         fn trimSeat(m: State, i: usize) u64 {
             const seat = &m.seats[i];
-            const before = seatBytes(m, i);
+            const before = seatBytesMut(m, i);
             {
                 const latch = Bridge.Latch.begin();
                 defer latch.drop();
@@ -1611,7 +1636,8 @@ pub fn PointPrefix(comptime Spec: type) type {
                 m.reserveFor(seat.req.pos) catch |e| log.warn(prefix_log_tag ++ " a parked seat keeps its reserve: {s}\n", .{@errorName(e)});
                 mlx.engine.sync() catch |e| log.warn(prefix_log_tag ++ " a parked seat's cut was not synced: {s}\n", .{@errorName(e)});
             }
-            return before -| seatBytes(m, i);
+            seat.cached_bytes = null;
+            return before -| seatBytesMut(m, i);
         }
 
         pub fn releaseSeats(hc: *pc.HotPrefixCache, m: State, want: u64, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits, kv: ?kv_quant_mod.KVQuantConfig) u64 {
@@ -1659,7 +1685,10 @@ pub fn PointPrefix(comptime Spec: type) type {
             if (!m.serves_requests or i >= m.seats.len) return null;
             const seat = &m.seats[i];
             if (seat.holder != null or seat.req.pos == 0) return null;
-            return requestHeldBytes(&seat.req);
+            if (seat.cached_bytes) |b| return b;
+            const b = requestHeldBytes(&seat.req);
+            seat.cached_bytes = b;
+            return b;
         }
 
         pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, pos: usize, to_ssd: bool) !?ssm_cache.SSMCheckpoint {
@@ -1937,6 +1966,7 @@ pub fn PointPrefix(comptime Spec: type) type {
             }
 
             pub fn lendSeat(m: State, i: usize) @TypeOf(m.lend(&m.seats[i].req)) {
+                m.seats[i].cached_bytes = null;
                 return m.lend(&m.seats[i].req);
             }
 
@@ -3716,19 +3746,24 @@ test "Seat/Lent/swapTake/swapPark/ScopedOptBool preserve logits pins, borrow res
     try t.expect(m.bound == null and !m.own_lent);
 
     r1.pos = 15;
+    m.seats[0].cached_bytes = 4096;
     swapPark(MockReq, u32, &m.seats, &m.seat_clock, &m.bound, &r1);
+    try t.expectEqual(@as(?u64, null), m.seats[0].cached_bytes);
     try t.expectEqual(@as(?u8, null), r1.seat);
     try t.expectEqual(@as(usize, 0), r1.pos);
     try t.expectEqual([2]?u32{ 11, 12 }, r1.logits_fixed);
     try t.expectEqual(@as(usize, 15), m.seats[0].req.pos);
     try t.expectEqual(@as(?*MockReq, null), m.seats[0].holder);
 
+    m.seats[0].cached_bytes = 8192;
     drop(MockReq, &m.seats, 0);
+    try t.expectEqual(@as(?u64, null), m.seats[0].cached_bytes);
     try t.expectEqual(@as(usize, 0), m.seats[0].req.pos);
 
-    m.seats[1] = .{};
+    m.seats[1] = .{ .cached_bytes = 12345 };
     var r2: MockReq = .{};
     swapTake(MockReq, MockModel, u32, &m.seats, &m.seat_clock, m.bound, &m, &r2, 1);
+    try t.expectEqual(@as(?u64, null), m.seats[1].cached_bytes);
     try t.expectEqual(@as(?u8, 1), r2.seat);
     try t.expectEqual(@as(?u8, 1), m.seats[1].req.seat);
     try t.expect(isParked(MockReq, &m.seats, &m.seats[1].req));

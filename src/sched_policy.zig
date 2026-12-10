@@ -317,27 +317,14 @@ fn exclusiveClaimed(cands: []const AdmitCand, active: []const AdmitCand, admitte
     return false;
 }
 
-fn recordBlocked(blocked: []usize, n_blocked: *usize, overflow: *bool, model: usize) void {
-    if (n_blocked.* < blocked.len) {
-        blocked[n_blocked.*] = model;
-        n_blocked.* += 1;
-    } else {
-        overflow.* = true;
-    }
-}
-
-fn modelBlocked(
+fn modelBlockedFallback(
     cands: []const AdmitCand,
     verdicts: []const AdmitVerdict,
     active: []const AdmitCand,
     admitted: []const usize,
-    blocked: []const usize,
-    overflow: bool,
     out_full_at: ?usize,
     model: usize,
 ) bool {
-    for (blocked) |m| if (m == model) return true;
-    if (!overflow) return false;
     for (cands[0..verdicts.len], verdicts, 0..) |prev, v, j| {
         if (prev.model != model) continue;
         if (v == .reclaim) return true;
@@ -356,12 +343,28 @@ fn modelBlocked(
 }
 
 pub fn admitPendingTick(cands: []const AdmitCand, active: []const AdmitCand, out: []usize, verdicts: []AdmitVerdict) usize {
+    const ModelState = struct {
+        model: usize,
+        tick_live: u32 = 0,
+        tick_reserved: u64 = 0,
+        tick_own_sum: u64 = 0,
+        tick_own_saturated: bool = false,
+        excl_claimed: bool = false,
+        blocked: bool = false,
+    };
+    const AdmittedOwn = struct {
+        model: usize,
+        own_id: u64,
+        own_retained: u64,
+    };
     var n: usize = 0;
     // FIFO per model: a candidate that waits holds back every later candidate of the same model, so a small request
     // never passes a large one of its own model.
-    var blocked: [MAX_BATCH_GROUP * 2]usize = undefined;
-    var n_blocked: usize = 0;
-    var overflow = false;
+    var models: [MAX_BATCH_GROUP * 2]ModelState = undefined;
+    var n_models: usize = 0;
+    var admitted_owns: [MAX_BATCH_GROUP * 2]AdmittedOwn = undefined;
+    var n_owns: usize = 0;
+    var own_overflow = false;
     var out_full_at: ?usize = if (out.len == 0) 0 else null;
     for (cands, 0..) |c, i| {
         verdicts[i] = .wait;
@@ -369,27 +372,74 @@ pub fn admitPendingTick(cands: []const AdmitCand, active: []const AdmitCand, out
             verdicts[i] = .refuse;
             continue;
         }
-        if (modelBlocked(cands, verdicts[0..i], active, out[0..n], blocked[0..n_blocked], overflow, out_full_at, c.model)) continue;
-        if (c.exclusive and exclusiveClaimed(cands, active, out[0..n], c.model)) continue;
-        var tick_live: u32 = 0;
-        for (out[0..n]) |j| {
-            if (cands[j].model == c.model) tick_live += 1;
-        }
-        if (c.max_concurrent > 0 and c.live +| tick_live >= c.max_concurrent) {
-            recordBlocked(&blocked, &n_blocked, &overflow, c.model);
-            continue;
-        }
-        if (c.max_kv_tokens > 0) {
-            const held_tokens = heldTokensFor(c, cands, verdicts[0 .. i + 1]);
-            const live_tokens = held_tokens.live +| c.reservation;
-            if (live_tokens > c.max_kv_tokens) {
-                recordBlocked(&blocked, &n_blocked, &overflow, c.model);
+        const ms: ?*ModelState = blk: {
+            for (models[0..n_models]) |*m| {
+                if (m.model == c.model) break :blk m;
+            }
+            if (n_models < models.len) {
+                var excl = false;
+                for (active) |a| {
+                    if (a.exclusive and a.model == c.model) {
+                        excl = true;
+                        break;
+                    }
+                }
+                models[n_models] = .{ .model = c.model, .excl_claimed = excl };
+                n_models += 1;
+                break :blk &models[n_models - 1];
+            }
+            break :blk null;
+        };
+        if (ms) |m| {
+            if (m.blocked) continue;
+            if (c.exclusive and m.excl_claimed) continue;
+            if (c.max_concurrent > 0 and c.live +| m.tick_live >= c.max_concurrent) {
+                m.blocked = true;
                 continue;
             }
-            if (held_tokens.retained > 0 and live_tokens +| held_tokens.retained > c.max_kv_tokens) {
-                verdicts[i] = .reclaim;
-                recordBlocked(&blocked, &n_blocked, &overflow, c.model);
-                continue;
+            if (c.max_kv_tokens > 0) {
+                const held_tokens: HeldTokens = if (!own_overflow and !m.tick_own_saturated) blk: {
+                    var tick_own = m.tick_own_sum;
+                    if (c.own_id != 0 and tick_own > 0) {
+                        for (admitted_owns[0..n_owns]) |ao| {
+                            if (ao.model == c.model and ao.own_id == c.own_id) {
+                                tick_own -= ao.own_retained;
+                                break;
+                            }
+                        }
+                    }
+                    break :blk .{
+                        .live = c.reserved +| m.tick_reserved,
+                        .retained = c.retained -| c.own_retained -| tick_own,
+                    };
+                } else heldTokensFor(c, cands, verdicts[0 .. i + 1]);
+                const live_tokens = held_tokens.live +| c.reservation;
+                if (live_tokens > c.max_kv_tokens) {
+                    m.blocked = true;
+                    continue;
+                }
+                if (held_tokens.retained > 0 and live_tokens +| held_tokens.retained > c.max_kv_tokens) {
+                    verdicts[i] = .reclaim;
+                    m.blocked = true;
+                    continue;
+                }
+            }
+        } else {
+            if (modelBlockedFallback(cands, verdicts[0..i], active, out[0..n], out_full_at, c.model)) continue;
+            if (c.exclusive and exclusiveClaimed(cands, active, out[0..n], c.model)) continue;
+            var tick_live: u32 = 0;
+            for (out[0..n]) |j| {
+                if (cands[j].model == c.model) tick_live += 1;
+            }
+            if (c.max_concurrent > 0 and c.live +| tick_live >= c.max_concurrent) continue;
+            if (c.max_kv_tokens > 0) {
+                const held_tokens = heldTokensFor(c, cands, verdicts[0 .. i + 1]);
+                const live_tokens = held_tokens.live +| c.reservation;
+                if (live_tokens > c.max_kv_tokens) continue;
+                if (held_tokens.retained > 0 and live_tokens +| held_tokens.retained > c.max_kv_tokens) {
+                    verdicts[i] = .reclaim;
+                    continue;
+                }
             }
         }
         if (n >= out.len) continue;
@@ -397,6 +447,34 @@ pub fn admitPendingTick(cands: []const AdmitCand, active: []const AdmitCand, out
         out[n] = i;
         n += 1;
         if (n == out.len and out_full_at == null) out_full_at = i + 1;
+        if (ms) |m| {
+            m.tick_live += 1;
+            m.tick_reserved +|= c.reservation;
+            if (c.exclusive) m.excl_claimed = true;
+            if (c.own_id != 0 and !own_overflow) {
+                const seen = for (admitted_owns[0..n_owns]) |ao| {
+                    if (ao.model == c.model and ao.own_id == c.own_id) break true;
+                } else false;
+                if (!seen) {
+                    if (n_owns < admitted_owns.len) {
+                        admitted_owns[n_owns] = .{
+                            .model = c.model,
+                            .own_id = c.own_id,
+                            .own_retained = c.own_retained,
+                        };
+                        n_owns += 1;
+                        const sum, const ov = @addWithOverflow(m.tick_own_sum, c.own_retained);
+                        if (ov != 0) {
+                            m.tick_own_saturated = true;
+                        } else {
+                            m.tick_own_sum = sum;
+                        }
+                    } else {
+                        own_overflow = true;
+                    }
+                }
+            }
+        }
     }
     return n;
 }
@@ -2021,4 +2099,139 @@ test "ModelDecodeShare.pickHosted inserts unseen models to prevent starvation an
     try testing.expectEqual(@as(usize, 2), two_share.len);
     two_share.record(model_b, 50 * ms);
     try testing.expectEqual(@as(?usize, model_a), two_share.pick(&.{ model_a, model_b }));
+}
+
+test "S7 admitPendingTick: O(C) accumulator matches original O(C^3) reference across models, own_ids, caps, saturation, and overflow" {
+    const refAdmit = struct {
+        fn run(cands: []const AdmitCand, active: []const AdmitCand, out: []usize, verdicts: []AdmitVerdict) usize {
+            var n: usize = 0;
+            var blocked: [MAX_BATCH_GROUP * 2]usize = undefined;
+            var n_blocked: usize = 0;
+            var overflow = false;
+            var out_full_at: ?usize = if (out.len == 0) 0 else null;
+            for (cands, 0..) |c, i| {
+                verdicts[i] = .wait;
+                if (c.max_kv_tokens > 0 and c.reservation > c.max_kv_tokens) {
+                    verdicts[i] = .refuse;
+                    continue;
+                }
+                var is_blocked = false;
+                for (blocked[0..n_blocked]) |m| {
+                    if (m == c.model) {
+                        is_blocked = true;
+                        break;
+                    }
+                }
+                if (!is_blocked and overflow) {
+                    is_blocked = modelBlockedFallback(cands, verdicts[0..i], active, out[0..n], out_full_at, c.model);
+                }
+                if (is_blocked) continue;
+                if (c.exclusive and exclusiveClaimed(cands, active, out[0..n], c.model)) continue;
+                var tick_live: u32 = 0;
+                for (out[0..n]) |j| if (cands[j].model == c.model) {
+                    tick_live += 1;
+                };
+                if (c.max_concurrent > 0 and c.live +| tick_live >= c.max_concurrent) {
+                    if (n_blocked < blocked.len) {
+                        blocked[n_blocked] = c.model;
+                        n_blocked += 1;
+                    } else overflow = true;
+                    continue;
+                }
+                if (c.max_kv_tokens > 0) {
+                    const held_tokens = heldTokensFor(c, cands, verdicts[0 .. i + 1]);
+                    const live_tokens = held_tokens.live +| c.reservation;
+                    if (live_tokens > c.max_kv_tokens) {
+                        if (n_blocked < blocked.len) {
+                            blocked[n_blocked] = c.model;
+                            n_blocked += 1;
+                        } else overflow = true;
+                        continue;
+                    }
+                    if (held_tokens.retained > 0 and live_tokens +| held_tokens.retained > c.max_kv_tokens) {
+                        verdicts[i] = .reclaim;
+                        if (n_blocked < blocked.len) {
+                            blocked[n_blocked] = c.model;
+                            n_blocked += 1;
+                        } else overflow = true;
+                        continue;
+                    }
+                }
+                if (n >= out.len) continue;
+                verdicts[i] = .admit;
+                out[n] = i;
+                n += 1;
+                if (n == out.len and out_full_at == null) out_full_at = i + 1;
+            }
+            return n;
+        }
+    }.run;
+
+    var prng = std.Random.DefaultPrng.init(0x57_AD_0001);
+    const rnd = prng.random();
+
+    // 1. Randomized differential fuzz over 1..4 models, own_id dedup, exclusive, active, caps, out.len in {0, 1, 4, 16, 64}.
+    for (0..64) |trial| {
+        const n_cands: usize = if (trial == 0) 0 else rnd.uintLessThan(usize, 64) + 1;
+        const n_active: usize = rnd.uintLessThan(usize, 6);
+        var cands: [64]AdmitCand = undefined;
+        var active: [6]AdmitCand = undefined;
+        for (0..n_active) |a| {
+            active[a] = .{
+                .model = 0x100 + rnd.uintLessThan(usize, 4),
+                .exclusive = rnd.boolean(),
+            };
+        }
+        for (0..n_cands) |i| {
+            const own_id: u64 = if (rnd.uintLessThan(u8, 4) == 0) 0 else 1 + rnd.uintLessThan(u64, 5);
+            const retained: u64 = rnd.uintLessThan(u64, 80);
+            const own_ret: u64 = if (own_id == 0) 0 else rnd.uintLessThan(u64, 30);
+            cands[i] = .{
+                .model = 0x100 + rnd.uintLessThan(usize, 4),
+                .exclusive = rnd.uintLessThan(u8, 5) == 0,
+                .live = rnd.uintLessThan(u32, 3),
+                .reserved = rnd.uintLessThan(u64, 50),
+                .retained = retained,
+                .own_retained = own_ret,
+                .own_id = own_id,
+                .reservation = rnd.uintLessThan(u64, 60),
+                .max_concurrent = rnd.uintLessThan(u32, 5),
+                .max_kv_tokens = if (rnd.uintLessThan(u8, 5) == 0) 0 else 40 + rnd.uintLessThan(u64, 160),
+            };
+        }
+        for ([_]usize{ 0, 1, 4, 16, 64 }) |out_len| {
+            var got_out: [64]usize = undefined;
+            var ref_out: [64]usize = undefined;
+            var got_v: [64]AdmitVerdict = undefined;
+            var ref_v: [64]AdmitVerdict = undefined;
+            const got_n = admitPendingTick(cands[0..n_cands], active[0..n_active], got_out[0..out_len], got_v[0..n_cands]);
+            const ref_n = refAdmit(cands[0..n_cands], active[0..n_active], ref_out[0..out_len], ref_v[0..n_cands]);
+            try testing.expectEqual(ref_n, got_n);
+            try testing.expectEqualSlices(usize, ref_out[0..ref_n], got_out[0..got_n]);
+            try testing.expectEqualSlices(AdmitVerdict, ref_v[0..n_cands], got_v[0..n_cands]);
+        }
+    }
+
+    // 2. Overflow >64 distinct models AND >64 admitted distinct own_ids + u64 own_retained saturation.
+    var big_cands: [76]AdmitCand = undefined;
+    for (&big_cands, 0..) |*c, i| {
+        c.* = .{
+            .model = if (i < 70) 0xA000 else 0xB000 + (i - 70),
+            .exclusive = false,
+            .retained = 1000,
+            .own_retained = if (i < 2) std.math.maxInt(u64) - 5 else 10,
+            .own_id = @intCast(i + 1),
+            .reservation = 1,
+            .max_kv_tokens = 10_000,
+        };
+    }
+    var got_out2: [76]usize = undefined;
+    var ref_out2: [76]usize = undefined;
+    var got_v2: [76]AdmitVerdict = undefined;
+    var ref_v2: [76]AdmitVerdict = undefined;
+    const gn2 = admitPendingTick(&big_cands, &.{}, &got_out2, &got_v2);
+    const rn2 = refAdmit(&big_cands, &.{}, &ref_out2, &ref_v2);
+    try testing.expectEqual(rn2, gn2);
+    try testing.expectEqualSlices(usize, ref_out2[0..rn2], got_out2[0..gn2]);
+    try testing.expectEqualSlices(AdmitVerdict, &ref_v2, &got_v2);
 }

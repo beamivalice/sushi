@@ -240,9 +240,9 @@ pub fn trimLenForBudgetPure(
     policy: trunk_mod.ThinPolicy,
     cps: ?[]const SSMCheckpoint,
 ) ?usize {
+    _ = policy;
     if (positions.len != cp_bytes.len or positions.len > SHED_SIM_MAX) return null;
     if (cps) |list| if (list.len != positions.len) return null;
-    var byte_buf: [SHED_SIM_MAX]u64 = undefined;
     var k = positions.len;
     while (k > 0) {
         k -= 1;
@@ -253,14 +253,11 @@ pub fn trimLenForBudgetPure(
         if (p < MIN_CANCELLED_COMMIT_TOKENS) return null;
         const rows = @as(u64, p) *| row_bytes;
         if (rows > budget) continue;
-        const candidate_bytes = if (cps) |list| blk: {
-            // Only the final survivor inherits the bank; lower checkpoints
-            // keep their original costs throughout the shed simulation.
-            @memcpy(byte_buf[0 .. k + 1], cp_bytes[0 .. k + 1]);
-            byte_buf[k] = trimmedCheckpointBytes(list, k);
-            break :blk byte_buf[0 .. k + 1];
-        } else cp_bytes[0 .. k + 1];
-        if (shedSurvivorBytes(positions[0 .. k + 1], candidate_bytes, budget - rows, policy) != null) return p;
+        // `shedSurvivorBytes` with `protect = null` never drops the newest checkpoint `k`
+        // under any `ThinPolicy` and all checkpoint byte counts are non-negative, so its minimum
+        // achievable byte total (at `n == 1`) is `last_bytes`: `!= null` iff `last_bytes <= budget - rows`.
+        const last_bytes = if (cps) |list| trimmedCheckpointBytes(list, k) else cp_bytes[k];
+        if (last_bytes <= budget - rows) return p;
     }
     return null;
 }
@@ -271,19 +268,52 @@ pub fn trimBillArm(list_len: usize, gated: bool) []const u8 {
     return if (list_len > SHED_SIM_MAX) "all_lower" else "shed";
 }
 
-/// The pre-shed bill (every lower checkpoint), for a list past `SHED_SIM_MAX` or the ungated arm.
-pub fn trimLenBillingAllLower(budget: u64, limit: usize, row_bytes: u64, list: []const SSMCheckpoint) ?usize {
+fn trimLenBillingAllLowerMin(budget: u64, limit: usize, row_bytes: u64, list: []const SSMCheckpoint, min_tokens: usize) ?usize {
+    var cp_bytes_cache: [512]u64 = undefined;
+    var lower_sum: u64 = 0;
+    var lower_at: usize = 0;
+    var lower_ready = false;
+    var lower_saturated = false;
     var k = list.len;
     while (k > 0) {
         k -= 1;
         const p = list[k].pos;
         if (p > limit or list[k].isReleased()) continue;
-        if (p < MIN_CANCELLED_COMMIT_TOKENS) return null;
+        if (p < min_tokens) return null;
+        if (!lower_ready) {
+            for (list[0..k], 0..) |*cp, j| {
+                const b = ssmCheckpointBytes(cp);
+                if (j < cp_bytes_cache.len) cp_bytes_cache[j] = b;
+                const sum, const ov = @addWithOverflow(lower_sum, b);
+                if (ov != 0) {
+                    lower_saturated = true;
+                    break;
+                }
+                lower_sum = sum;
+            }
+            lower_at = k;
+            lower_ready = true;
+        } else if (!lower_saturated) {
+            while (lower_at > k) {
+                lower_at -= 1;
+                const b = if (lower_at < cp_bytes_cache.len) cp_bytes_cache[lower_at] else ssmCheckpointBytes(&list[lower_at]);
+                lower_sum -= b;
+            }
+        }
         var cps_cost: u64 = trimmedCheckpointBytes(list, k);
-        for (list[0..k]) |*cp| cps_cost +|= ssmCheckpointBytes(cp);
+        if (!lower_saturated) {
+            cps_cost +|= lower_sum;
+        } else {
+            for (list[0..k]) |*cp| cps_cost +|= ssmCheckpointBytes(cp);
+        }
         if ((@as(u64, p) *| row_bytes) +| cps_cost <= budget) return p;
     }
     return null;
+}
+
+/// The pre-shed bill (every lower checkpoint), for a list past `SHED_SIM_MAX` or the ungated arm.
+pub fn trimLenBillingAllLower(budget: u64, limit: usize, row_bytes: u64, list: []const SSMCheckpoint) ?usize {
+    return trimLenBillingAllLowerMin(budget, limit, row_bytes, list, MIN_CANCELLED_COMMIT_TOKENS);
 }
 
 /// Restore by move, a whole take: a full-prefix hit, whose commit (prompt and reply) replaces this same entry. A
@@ -355,17 +385,7 @@ pub fn checkpointListBytes(cps: []const SSMCheckpoint) u64 {
 /// The longest restore point of `list` (ascending) at or under `limit` and over the useful minimum
 /// whose prefix, with the checkpoints at or below it, bills at most `allow`. No checkpoint is shed or added.
 pub fn victimTrimLen(allow: u64, limit: usize, row_bytes: u64, list: []const SSMCheckpoint) ?usize {
-    var k = list.len;
-    while (k > 0) {
-        k -= 1;
-        const p = list[k].pos;
-        if (p > limit or list[k].isReleased()) continue;
-        if (p < MIN_TRIMMED_VICTIM_TOKENS) return null;
-        var cps_cost: u64 = trimmedCheckpointBytes(list, k);
-        for (list[0..k]) |*cp| cps_cost +|= ssmCheckpointBytes(cp);
-        if ((@as(u64, p) *| row_bytes) +| cps_cost <= allow) return p;
-    }
-    return null;
+    return trimLenBillingAllLowerMin(allow, limit, row_bytes, list, MIN_TRIMMED_VICTIM_TOKENS);
 }
 
 /// Evict least-recently-used entries until `fits()` says the request fits (#353): a cached
@@ -582,6 +602,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             }
             self.allocator.free(e.tokens);
             e.tokens = tokens;
+            e.tokens_hash = disk_format.hashTokens(tokens);
         }
 
         /// Bytes this cache still bills that `slot_id` now owns (its donated checkout). Inference thread only.
@@ -903,6 +924,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const new_bytes = snapshotBytes(&snap) + ssm;
             self.allocator.free(e.tokens);
             e.tokens = tokens;
+            e.tokens_hash = disk_format.hashTokens(tokens);
             e.snapshot.deinit();
             e.snapshot = snap;
             e.snapshot_gen = types.bumpCounter(&self.counter);

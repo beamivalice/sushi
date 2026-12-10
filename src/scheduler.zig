@@ -643,6 +643,13 @@ pub const StartupState = struct {
     pin: ?*LoadedModel = null,
 };
 
+/// Per-slot cached `sched.requestBytes(s)` entry keyed by `(slot ptr, requestResidencyStamp)`.
+pub const SlotReqBytesCache = struct {
+    slot: usize = 0,
+    stamp: u64 = 0,
+    bytes: u64 = 0,
+};
+
 /// Continuous-batching scheduler. One per server. Owns the inference
 /// thread, the queue of in-flight slots, AND (post-A1) the loaded model
 /// state — Trunk + weights + vision encoder + drafter all live here,
@@ -726,6 +733,9 @@ pub const Scheduler = struct {
     /// KV + recurrent state the live slots own beyond what the hot caches bill, and the state the current model keeps
     /// between requests, once per tick (`/props`).
     resident_live_kv_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Per-slot cached `sched.requestBytes(s)` avoiding per-tick heap `AutoHashMap` rebuilds on steady-state decode.
+    slot_req_bytes_cache: [32]SlotReqBytesCache = @splat(.{}),
+    slot_req_bytes_next: usize = 0,
 
     /// Per-slot context snapshot for `/metrics.json`, published by the inference
     /// thread inside the `queue_mu` holds that already bracket the cull, the
@@ -1097,6 +1107,11 @@ pub const Scheduler = struct {
                     const drop = !s.joinsTick();
                     if (drop and if (out.append(allocator, s)) true else |_| false) {
                         _ = sch.decoding.orderedRemove(i);
+                        const s_key = @intFromPtr(s);
+                        for (&sch.slot_req_bytes_cache) |*ce| if (ce.slot == s_key) {
+                            ce.* = .{};
+                            break;
+                        };
                         // Hold a pass reference across post-unlock finalization so a concurrent
                         // `Scheduler.complete` blocks in `waitPassesOut` until finish/commit/release ends.
                         _ = s.in_pass.fetchAdd(1, .seq_cst);

@@ -242,16 +242,37 @@ pub const StqStream = struct {
 
     fn fillPicks(self: *StqStream, gpa: std.mem.Allocator, ids: []const i32) ![]u16 {
         const host = try scratch(u16, &self.picks, gpa, ids.len);
-        for (host, ids) |*h, id| {
+        var i: usize = 0;
+        const max_u16_bound: u32 = @as(u32, std.math.maxInt(u16)) + 1;
+        if (self.cfg.experts <= max_u16_bound) {
+            const bound: @Vector(8, u32) = @splat(self.cfg.experts);
+            while (i + 8 <= ids.len) : (i += 8) {
+                const v: @Vector(8, i32) = ids[i..][0..8].*;
+                const vu: @Vector(8, u32) = @bitCast(v);
+                if (@reduce(.Or, vu >= bound)) return error.ExpertOutOfRange;
+                const narrow: @Vector(8, u16) = @truncate(vu);
+                host[i..][0..8].* = narrow;
+            }
+        }
+        while (i < ids.len) : (i += 1) {
+            const id = ids[i];
             if (id < 0 or id >= self.cfg.experts) return error.ExpertOutOfRange;
-            h.* = @intCast(id);
+            host[i] = @intCast(id);
         }
         return host;
     }
 
     fn fillSlots(self: *StqStream, gpa: std.mem.Allocator, remapped: []const u16) ![]i32 {
         const slots = try scratch(i32, &self.slots, gpa, remapped.len);
-        for (slots, remapped) |*o, r| o.* = r;
+        var i: usize = 0;
+        while (i + 8 <= remapped.len) : (i += 8) {
+            const v: @Vector(8, u16) = remapped[i..][0..8].*;
+            const wide: @Vector(8, i32) = v;
+            slots[i..][0..8].* = wide;
+        }
+        while (i < remapped.len) : (i += 1) {
+            slots[i] = remapped[i];
+        }
         return slots;
     }
 
@@ -4241,4 +4262,53 @@ test "dsv41 moe.residentLayer respects per-layer layer_resident hook and default
     mock.all = true;
     try testing.expect(moe_mod.residentLayer(ctx_fb, 0));
     try testing.expect(moe_mod.residentLayer(ctx_fb, 2));
+}
+
+test "S9/S9b StqStream.fillPicks and fillSlots: SIMD @Vector(8) matches scalar reference across all lengths, bounds, and OOB lanes" {
+    const a = testing.allocator;
+    for ([_]u32{ 1, 256, 65536 }) |experts| {
+        var cfg: Config = .{ .experts = experts };
+        var stq: StqStream = .{ .engine = undefined, .cfg = &cfg };
+        defer {
+            stq.picks.deinit(a);
+            stq.slots.deinit(a);
+        }
+        for ([_]usize{ 0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 257 }) |n| {
+            const ids = try a.alloc(i32, n);
+            defer a.free(ids);
+            const exp_picks = try a.alloc(u16, n);
+            defer a.free(exp_picks);
+            const exp_slots = try a.alloc(i32, n);
+            defer a.free(exp_slots);
+            for (0..n) |i| {
+                const v: u32 = @intCast((i * 131 + 7) % experts);
+                ids[i] = @intCast(v);
+                exp_picks[i] = @intCast(v);
+                exp_slots[i] = @intCast(v);
+            }
+            if (n > 0) {
+                ids[0] = 0;
+                exp_picks[0] = 0;
+                exp_slots[0] = 0;
+                ids[n - 1] = @intCast(experts - 1);
+                exp_picks[n - 1] = @intCast(experts - 1);
+                exp_slots[n - 1] = @intCast(experts - 1);
+            }
+            const got_picks = try stq.fillPicks(a, ids);
+            try testing.expectEqualSlices(u16, exp_picks, got_picks);
+            const got_slots = try stq.fillSlots(a, got_picks);
+            try testing.expectEqualSlices(i32, exp_slots, got_slots);
+        }
+
+        // OOB detection at every lane 0..7 in a SIMD vector AND in the scalar tail.
+        var bad_ids: [11]i32 = @splat(0);
+        const bad_vals = [_]i32{ -1, std.math.minInt(i32), @intCast(experts), std.math.maxInt(i32) };
+        for (bad_vals) |bv| {
+            for (0..bad_ids.len) |pos| {
+                @memset(&bad_ids, 0);
+                bad_ids[pos] = bv;
+                try testing.expectError(error.ExpertOutOfRange, stq.fillPicks(a, &bad_ids));
+            }
+        }
+    }
 }

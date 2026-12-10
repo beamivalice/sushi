@@ -3031,3 +3031,125 @@ test "R2P-05: retainNewEntry does not shed incoming checkpoints before declineIn
     try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
     try testing.expectEqualSlices(u32, &.{ 128, 256, 512 }, hc.disk.?.entries.items[0].ssm_positions);
 }
+
+test "S3 trimLenForBudgetPure: O(K) formula matches O(K^3) shedSurvivorBytes reference across all policies and budgets" {
+    const SHED_SIM_MAX = HotPrefixCache.SHED_SIM_MAX;
+    const refPure = struct {
+        fn run(
+            budget: u64,
+            limit: usize,
+            row_bytes: u64,
+            positions: []const usize,
+            cp_bytes: []const u64,
+            policy: trunk_mod.ThinPolicy,
+            cps: ?[]const SSMCheckpoint,
+        ) ?usize {
+            if (positions.len != cp_bytes.len or positions.len > SHED_SIM_MAX) return null;
+            if (cps) |list| if (list.len != positions.len) return null;
+            var byte_buf: [SHED_SIM_MAX]u64 = undefined;
+            var k = positions.len;
+            while (k > 0) {
+                k -= 1;
+                const p = positions[k];
+                if (p > limit) continue;
+                if (cps) |list| if (list[k].isReleased()) continue;
+                if (p < MIN_CANCELLED_COMMIT_TOKENS) return null;
+                const rows = @as(u64, p) *| row_bytes;
+                if (rows > budget) continue;
+                const candidate_bytes = if (cps) |list| blk: {
+                    @memcpy(byte_buf[0 .. k + 1], cp_bytes[0 .. k + 1]);
+                    byte_buf[k] = HotPrefixCache.trimmedCheckpointBytes(list, k);
+                    break :blk byte_buf[0 .. k + 1];
+                } else cp_bytes[0 .. k + 1];
+                if (HotPrefixCache.shedSurvivorBytes(positions[0 .. k + 1], candidate_bytes, budget - rows, policy) != null) return p;
+            }
+            return null;
+        }
+    }.run;
+
+    var empty_layers = [_]trunk_mod.SSMCacheEntrySnapshot{};
+    var pos_buf: [SHED_SIM_MAX + 1]usize = undefined;
+    var byte_buf: [SHED_SIM_MAX + 1]u64 = undefined;
+    var cp_buf: [SHED_SIM_MAX + 1]SSMCheckpoint = undefined;
+    var prng = std.Random.DefaultPrng.init(0x53_00_1234);
+    const rnd = prng.random();
+    const policies = [_]trunk_mod.ThinPolicy{ .oldest, .min_span, .min_span_recency };
+    const row_bytes: u64 = 1024;
+    for ([_]usize{ 0, 1, 2, 8, 64, SHED_SIM_MAX, SHED_SIM_MAX + 1 }) |k_len| {
+        for (0..k_len) |i| {
+            pos_buf[i] = 128 + i * 256;
+            byte_buf[i] = 4096 + rnd.uintLessThan(u64, 65536);
+            cp_buf[i] = .{ .pos = pos_buf[i], .layers = &empty_layers, .released = (i % 7 == 3) };
+        }
+        const pos = pos_buf[0..k_len];
+        const bytes = byte_buf[0..k_len];
+        const cps = cp_buf[0..k_len];
+        const budgets = [_]u64{
+            0,
+            1,
+            256 * row_bytes,
+            512 * row_bytes + 5000,
+            2048 * row_bytes + 30_000,
+            10_000 * row_bytes + 100_000,
+            std.math.maxInt(u64),
+        };
+        const limits = [_]usize{ 0, 255, 256, 2048, 50_000, std.math.maxInt(usize) };
+        for (policies) |pol| {
+            for (budgets) |budget| {
+                for (limits) |lim| {
+                    try testing.expectEqual(
+                        refPure(budget, lim, row_bytes, pos, bytes, pol, null),
+                        HotPrefixCache.trimLenForBudgetPure(budget, lim, row_bytes, pos, bytes, pol, null),
+                    );
+                    try testing.expectEqual(
+                        refPure(budget, lim, row_bytes, pos, bytes, pol, cps),
+                        HotPrefixCache.trimLenForBudgetPure(budget, lim, row_bytes, pos, bytes, pol, cps),
+                    );
+                }
+            }
+        }
+    }
+}
+
+test "S5 trimLenBillingAllLower and victimTrimLen: O(K) running sum matches O(K^2) reference" {
+    const refAllLower = struct {
+        fn run(budget: u64, limit: usize, row_bytes: u64, list: []const SSMCheckpoint, min_toks: usize) ?usize {
+            var k = list.len;
+            while (k > 0) {
+                k -= 1;
+                const p = list[k].pos;
+                if (p > limit or list[k].isReleased()) continue;
+                if (p < min_toks) return null;
+                var cps_cost: u64 = HotPrefixCache.trimmedCheckpointBytes(list, k);
+                for (list[0..k]) |*cp| cps_cost +|= ssmCheckpointBytes(cp);
+                if ((@as(u64, p) *| row_bytes) +| cps_cost <= budget) return p;
+            }
+            return null;
+        }
+    }.run;
+
+    var empty_layers = [_]trunk_mod.SSMCacheEntrySnapshot{};
+    var cps: [64]SSMCheckpoint = undefined;
+    for (&cps, 0..) |*cp, i| {
+        cp.* = .{
+            .pos = 128 + i * 128,
+            .layers = &empty_layers,
+            .released = (i % 5 == 2),
+        };
+    }
+    const row_bytes: u64 = 512;
+    for ([_]usize{ 0, 1, 2, 16, 64 }) |n| {
+        for ([_]u64{ 0, 256 * row_bytes, 512 * row_bytes, 2048 * row_bytes, std.math.maxInt(u64) }) |budget| {
+            for ([_]usize{ 0, 255, 512, 4096, 100_000 }) |limit| {
+                try testing.expectEqual(
+                    refAllLower(budget, limit, row_bytes, cps[0..n], MIN_CANCELLED_COMMIT_TOKENS),
+                    HotPrefixCache.trimLenBillingAllLower(budget, limit, row_bytes, cps[0..n]),
+                );
+                try testing.expectEqual(
+                    refAllLower(budget, limit, row_bytes, cps[0..n], pc.MIN_TRIMMED_VICTIM_TOKENS),
+                    HotPrefixCache.victimTrimLen(budget, limit, row_bytes, cps[0..n]),
+                );
+            }
+        }
+    }
+}
