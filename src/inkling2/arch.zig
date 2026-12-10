@@ -183,15 +183,38 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_
     try mlx.check(mlx.mlx_astype(&flat, ids, .uint32, xfm.s));
     try mlx.check(mlx.mlx_array_eval(flat));
     const host = (mlx.mlx_array_data_uint32(flat) orelse return error.InvalidShape)[0..n];
-    // One `Ops` per call; the `[1, T, V]` logits leave it as a shared handle of their own.
-    var o = Ops{ .s = xfm.s };
-    defer o.deinit();
-    const logits = try forward_ops.step(&o, xfm.allocator, rcfg, gw, &st.gpu.?, host, .{ .stq = experts });
-    defer _ = mlx.mlx_array_free(logits);
-    const shp = mlx.getShape(logits);
-    const three = try o.reshape(logits, &.{ 1, shp[0], shp[1] });
+    // A long prompt runs in chunks of `prefill_chunk` rows through the same state the decode uses: one pass over
+    // T rows would build [heads, T, T] attention scores and [T, vocab] logits at once (an agent's system prompt of
+    // ~15k tokens ran the GPU out of memory). Each chunk is evaluated before the next, so its graph and scratch go,
+    // and only the last chunk's logits are returned: the caller reads the last row of a prefill.
+    const chunk = prefillChunk();
+    var off: usize = 0;
+    var last: ?mlx.mlx_array = null;
+    errdefer if (last) |l| {
+        _ = mlx.mlx_array_free(l);
+    };
+    while (off < n) {
+        const end = @min(n, off + chunk);
+        var o = Ops{ .s = xfm.s };
+        defer o.deinit();
+        const logits = try forward_ops.step(&o, xfm.allocator, rcfg, gw, &st.gpu.?, host[off..end], .{ .stq = experts });
+        defer _ = mlx.mlx_array_free(logits);
+        const shp = mlx.getShape(logits);
+        const three = try Ops.share(try o.reshape(logits, &.{ 1, shp[0], shp[1] }));
+        if (end < n) try mlx.check(mlx.mlx_array_eval(three));
+        if (last) |l| _ = mlx.mlx_array_free(l);
+        last = three;
+        off = end;
+    }
     ctx.cache.step += n;
-    return try Ops.share(three);
+    return last orelse error.InvalidShape;
+}
+
+/// Prefill chunk width (`SUSHI_INKLING2_PREFILL_CHUNK`, default 512 rows).
+fn prefillChunk() usize {
+    const raw = std.c.getenv("SUSHI_INKLING2_PREFILL_CHUNK") orelse return 512;
+    const v = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch return 512;
+    return if (v >= 16) v else 512;
 }
 
 pub fn lmHeadForDraft(xfm: Model, x: mlx.mlx_array) !mlx.mlx_array {
