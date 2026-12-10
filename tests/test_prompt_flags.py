@@ -33,13 +33,10 @@ def run(*args, ok=False, timeout=30, gpu=False):
     return result
 
 
+# Flag-conflict and missing-value refusals run in-process in src/cli_flags.zig; keep the
+# cli_serve.zig `requires --model` check and socket/live-model arms here.
 for alias in ("-p", "--prompt"):
-    assert b"expects a value" in run(alias).stderr
     assert b"requires --model" in run(alias, "hello").stderr
-    for conflict in (("--serve",), ("--port", "12345"), ("--host", "0.0.0.0")):
-        assert b"cannot be combined" in run("--model", "/missing-model", alias, "hello", *conflict).stderr
-    assert b"cannot be combined" in run("run", "/missing-model", alias, "hello", "--tool", "on").stderr
-    assert b"only valid with" in run("--model", "/missing-model", alias, "hello", "--tool", "on").stderr
 
 # An unrelated service on the ordinary default port must never receive the prompt.
 with socket.socket() as blocker, tempfile.TemporaryDirectory() as tmp:

@@ -11,7 +11,6 @@ const log = @import("../log.zig");
 
 pub const think_rank = 1;
 pub const think_help = "Step-5 low|medium|high|xhigh|max;\n";
-pub const think_refusal = "Step-5 low|medium|high|xhigh|max";
 
 /// Maximum MTP drafts supported in one Step-5 verify round (3 MTP layers -> 4 verify rows).
 pub const max_verify_drafts: u32 = 3;

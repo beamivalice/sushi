@@ -665,6 +665,83 @@ pub const ModelStatus = struct {
     }
 };
 
+/// Every load error whose identity survives the inference-thread / registry boundary so the HTTP
+/// layer answers with a named 503 (`generation_stream.preservedLoadRefusal`) instead of collapsing
+/// into the generic 500 `LoadFailed`. Adding an error here automatically wires
+/// `ModelRegistry.loadErrorFromName` and requires an exhaustive arm in `preservedLoadRefusal`.
+pub const PreservedLoadError = error{
+    InsufficientMemory,
+    ConflictingBudgetSettings,
+    ContextSizeAboveWindow,
+    ContextSizeAboveKvTokens,
+    LaunchFlagUnsupported,
+    PrefillChunkSettingRefused,
+    GlmKvQuantUnsupported,
+    ArchitectureUnsupported,
+    ModelFormatUnsupported,
+    ExpertCacheDoesNotFit,
+    ExpertStreamingRequired,
+    SsdBudgetBelowResident,
+    SsdBudgetBelowVision,
+    SsdBudgetExceedsWiredLimit,
+    ExpertStreamingMtpUnsupported,
+    MtpHeadMissing,
+    ExpertStreamingUnsupportedLayout,
+    ExpertSlabImportCopied,
+    ExpertLayoutUnsupported,
+    Exl3GroupMissing,
+    Exl3GroupNameInvalid,
+    Exl3MixedGroupLayout,
+    Exl3GroupGeometry,
+    Exl3GroupDtype,
+    Exl3RouterWidthMismatch,
+    Exl3TopKExceedsExperts,
+    Exl3RaggedStreamingUnsupported,
+    Exl3RateGroupsUnsupported,
+    Exl3RouterGroupsUnsupported,
+    Exl3TopKExceedsReduceBank,
+    Exl3TrellisGeometry,
+    Exl3WindowUnsupported,
+    Exl3ShardStampMismatch,
+    Exl3TileOrderUnsupported,
+    Exl3TileOrderMixed,
+    Exl3TileOrderMismatch,
+    Exl3TileOrderNeedsGroups,
+    Exl3RateGroupsStreamingUnsupported,
+    Exl3GateUpRateMismatch,
+    Exl3CodebookTableUnknown,
+    Exl3CodebookTableDigestMismatch,
+    Exl3CodebookTableWindowMismatch,
+    Exl3CodebookTableCodebookMismatch,
+    Exl3CodebookTableRateMissing,
+    Exl3CodebookTableLegacyConfig,
+    Exl3CodebookTableUndecodable,
+    PackRevisionMixed,
+};
+
+pub const LoadErrorAlias = struct {
+    name: []const u8,
+    err: PreservedLoadError,
+};
+
+/// Non-canonical stored error names that resolve onto a canonical `PreservedLoadError`.
+pub const preserved_load_error_aliases = [_]LoadErrorAlias{
+    .{ .name = "OutOfMemory", .err = error.InsufficientMemory },
+    // What a load's budget refuses: a load on the ledger at its chunk or seal, any load at its warm's chunk.
+    .{ .name = "ContextDoesNotFit", .err = error.InsufficientMemory },
+    .{ .name = "ModelBillPastBudget", .err = error.InsufficientMemory },
+    .{ .name = "PrefillChunkDoesNotFit", .err = error.InsufficientMemory },
+    .{ .name = "WarmChunkDoesNotFit", .err = error.InsufficientMemory },
+};
+
+/// Narrows an arbitrary error to `PreservedLoadError`, or null when it is not preserved.
+pub fn asPreservedLoadError(err: anyerror) ?PreservedLoadError {
+    inline for (comptime @typeInfo(PreservedLoadError).error_set.error_names.?) |name| {
+        if (err == @field(PreservedLoadError, name)) return @field(PreservedLoadError, name);
+    }
+    return null;
+}
+
 /// Load failures a setting or the memory limit decides: the entry goes back to `.unloaded`, so the next load re-reads
 /// model-settings.json. Every other failure is the pack's and is stored.
 pub const refusals = [_][]const u8{ "InsufficientMemory", "OutOfMemory", "ConflictingBudgetSettings", "SsdBudgetExceedsWiredLimit", "SsdBudgetBelowResident", "SsdBudgetBelowVision", "ExpertCacheDoesNotFit", "ContextSizeAboveWindow", "ContextSizeAboveKvTokens", "GlmKvQuantUnsupported", "ContextDoesNotFit", "ModelBillPastBudget", "PrefillChunkDoesNotFit", "PrefillChunkSettingRefused", "WarmChunkDoesNotFit" };
@@ -2512,48 +2589,14 @@ pub const ModelRegistry = struct {
     /// (2026-08-08). Merge note: this arm came from the branch's
     /// `scheduler.loadErrorFor`, which this function replaced — the name-based
     /// half survived the refactor, the second name did not.
-    pub fn loadErrorFromName(name: ?[]const u8) error{ LoadFailed, InsufficientMemory, ConflictingBudgetSettings, ContextSizeAboveWindow, ContextSizeAboveKvTokens, LaunchFlagUnsupported, PrefillChunkSettingRefused, GlmKvQuantUnsupported, ArchitectureUnsupported, ModelFormatUnsupported, ExpertCacheDoesNotFit, ExpertStreamingRequired, SsdBudgetBelowResident, SsdBudgetBelowVision, SsdBudgetExceedsWiredLimit, ExpertStreamingMtpUnsupported, MtpHeadMissing, ExpertStreamingUnsupportedLayout, ExpertSlabImportCopied, ExpertLayoutUnsupported, Exl3TopKExceedsReduceBank, Exl3TrellisGeometry, Exl3WindowUnsupported, Exl3ShardStampMismatch, Exl3TileOrderUnsupported, Exl3TileOrderMixed, Exl3TileOrderMismatch, Exl3TileOrderNeedsGroups, Exl3RateGroupsStreamingUnsupported, Exl3GateUpRateMismatch, Exl3CodebookTableUnknown, Exl3CodebookTableDigestMismatch, Exl3CodebookTableWindowMismatch, Exl3CodebookTableCodebookMismatch, Exl3CodebookTableRateMissing, Exl3CodebookTableLegacyConfig, Exl3CodebookTableUndecodable, PackRevisionMixed } {
+    pub fn loadErrorFromName(name: ?[]const u8) (PreservedLoadError || error{LoadFailed}) {
         if (name) |n| {
-            if (std.mem.eql(u8, n, "InsufficientMemory")) return error.InsufficientMemory;
-            if (std.mem.eql(u8, n, "ConflictingBudgetSettings")) return error.ConflictingBudgetSettings;
-            if (std.mem.eql(u8, n, "ContextSizeAboveWindow")) return error.ContextSizeAboveWindow;
-            if (std.mem.eql(u8, n, "ContextSizeAboveKvTokens")) return error.ContextSizeAboveKvTokens;
-            if (std.mem.eql(u8, n, "LaunchFlagUnsupported")) return error.LaunchFlagUnsupported;
-            if (std.mem.eql(u8, n, "PrefillChunkSettingRefused")) return error.PrefillChunkSettingRefused;
-            if (std.mem.eql(u8, n, "GlmKvQuantUnsupported")) return error.GlmKvQuantUnsupported;
-            if (std.mem.eql(u8, n, "ArchitectureUnsupported")) return error.ArchitectureUnsupported;
-            if (std.mem.eql(u8, n, "ModelFormatUnsupported")) return error.ModelFormatUnsupported;
-            if (std.mem.eql(u8, n, "OutOfMemory")) return error.InsufficientMemory;
-            // What a load's budget refuses: a load on the ledger at its chunk or seal, any load at its warm's chunk.
-            if (std.mem.eql(u8, n, "ContextDoesNotFit") or std.mem.eql(u8, n, "ModelBillPastBudget") or std.mem.eql(u8, n, "PrefillChunkDoesNotFit") or std.mem.eql(u8, n, "WarmChunkDoesNotFit")) return error.InsufficientMemory;
-            if (std.mem.eql(u8, n, "ExpertCacheDoesNotFit")) return error.ExpertCacheDoesNotFit;
-            if (std.mem.eql(u8, n, "ExpertStreamingRequired")) return error.ExpertStreamingRequired;
-            if (std.mem.eql(u8, n, "SsdBudgetBelowResident")) return error.SsdBudgetBelowResident;
-            if (std.mem.eql(u8, n, "SsdBudgetBelowVision")) return error.SsdBudgetBelowVision;
-            if (std.mem.eql(u8, n, "SsdBudgetExceedsWiredLimit")) return error.SsdBudgetExceedsWiredLimit;
-            if (std.mem.eql(u8, n, "ExpertStreamingMtpUnsupported")) return error.ExpertStreamingMtpUnsupported;
-            if (std.mem.eql(u8, n, "MtpHeadMissing")) return error.MtpHeadMissing;
-            if (std.mem.eql(u8, n, "ExpertStreamingUnsupportedLayout")) return error.ExpertStreamingUnsupportedLayout;
-            if (std.mem.eql(u8, n, "ExpertSlabImportCopied")) return error.ExpertSlabImportCopied;
-            if (std.mem.eql(u8, n, "ExpertLayoutUnsupported")) return error.ExpertLayoutUnsupported;
-            if (std.mem.eql(u8, n, "Exl3TopKExceedsReduceBank")) return error.Exl3TopKExceedsReduceBank;
-            if (std.mem.eql(u8, n, "Exl3TrellisGeometry")) return error.Exl3TrellisGeometry;
-            if (std.mem.eql(u8, n, "Exl3RateGroupsStreamingUnsupported")) return error.Exl3RateGroupsStreamingUnsupported;
-            if (std.mem.eql(u8, n, "Exl3GateUpRateMismatch")) return error.Exl3GateUpRateMismatch;
-            if (std.mem.eql(u8, n, "Exl3WindowUnsupported")) return error.Exl3WindowUnsupported;
-            if (std.mem.eql(u8, n, "Exl3ShardStampMismatch")) return error.Exl3ShardStampMismatch;
-            if (std.mem.eql(u8, n, "Exl3TileOrderUnsupported")) return error.Exl3TileOrderUnsupported;
-            if (std.mem.eql(u8, n, "Exl3TileOrderMixed")) return error.Exl3TileOrderMixed;
-            if (std.mem.eql(u8, n, "Exl3TileOrderMismatch")) return error.Exl3TileOrderMismatch;
-            if (std.mem.eql(u8, n, "Exl3TileOrderNeedsGroups")) return error.Exl3TileOrderNeedsGroups;
-            if (std.mem.eql(u8, n, "Exl3CodebookTableUnknown")) return error.Exl3CodebookTableUnknown;
-            if (std.mem.eql(u8, n, "Exl3CodebookTableDigestMismatch")) return error.Exl3CodebookTableDigestMismatch;
-            if (std.mem.eql(u8, n, "Exl3CodebookTableWindowMismatch")) return error.Exl3CodebookTableWindowMismatch;
-            if (std.mem.eql(u8, n, "Exl3CodebookTableCodebookMismatch")) return error.Exl3CodebookTableCodebookMismatch;
-            if (std.mem.eql(u8, n, "Exl3CodebookTableRateMissing")) return error.Exl3CodebookTableRateMissing;
-            if (std.mem.eql(u8, n, "Exl3CodebookTableLegacyConfig")) return error.Exl3CodebookTableLegacyConfig;
-            if (std.mem.eql(u8, n, "Exl3CodebookTableUndecodable")) return error.Exl3CodebookTableUndecodable;
-            if (std.mem.eql(u8, n, "PackRevisionMixed")) return error.PackRevisionMixed;
+            inline for (comptime @typeInfo(PreservedLoadError).error_set.error_names.?) |err_name| {
+                if (std.mem.eql(u8, n, err_name)) return @field(PreservedLoadError, err_name);
+            }
+            inline for (preserved_load_error_aliases) |alias| {
+                if (std.mem.eql(u8, n, alias.name)) return alias.err;
+            }
         }
         return error.LoadFailed;
     }
@@ -2642,3 +2685,35 @@ pub const ModelRegistry = struct {
         return a.last_used_ns > b.last_used_ns;
     }
 };
+
+comptime {
+    @setEvalBranchQuota(50_000);
+    for (@typeInfo(PreservedLoadError).error_set.error_names.?) |err_name| {
+        const want = @field(PreservedLoadError, err_name);
+        if (ModelRegistry.loadErrorFromName(err_name) != want) {
+            @compileError("PreservedLoadError '" ++ err_name ++ "' did not round-trip through loadErrorFromName");
+        }
+        const narrowed = asPreservedLoadError(want) orelse {
+            @compileError("PreservedLoadError '" ++ err_name ++ "' failed asPreservedLoadError narrowing");
+        };
+        if (narrowed != want) {
+            @compileError("PreservedLoadError '" ++ err_name ++ "' narrowed to wrong error");
+        }
+    }
+    for (preserved_load_error_aliases) |alias| {
+        if (ModelRegistry.loadErrorFromName(alias.name) != alias.err) {
+            @compileError("preserved_load_error_aliases entry '" ++ alias.name ++ "' did not resolve");
+        }
+    }
+    for (refusals) |name| {
+        if (ModelRegistry.loadErrorFromName(name) == error.LoadFailed) {
+            @compileError("refusals entry '" ++ name ++ "' is not preserved by loadErrorFromName");
+        }
+    }
+    if (ModelRegistry.loadErrorFromName("FileNotFound") != error.LoadFailed) {
+        @compileError("unknown load error must map to error.LoadFailed");
+    }
+    if (ModelRegistry.loadErrorFromName(null) != error.LoadFailed) {
+        @compileError("null load error name must map to error.LoadFailed");
+    }
+}

@@ -47,7 +47,6 @@ pub const help = [_]flags.HelpChunk{
 
 pub const think_rank = 2;
 pub const think_help = "Qwen off|low|medium|xhigh; ";
-pub const think_refusal = "Qwen off|low|medium|xhigh";
 
 /// Vision encodes on static-bill Cooler run in the pre-sized arena (`qwen4_encode_plan`), requiring no pool cap.
 pub const serve = struct {};

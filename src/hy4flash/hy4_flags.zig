@@ -12,7 +12,6 @@ const log = @import("../log.zig");
 
 pub const think_rank = 1;
 pub const think_help = "Hy4 off|high|max;\n";
-pub const think_refusal = "Hy4 off|high|max";
 
 /// Whether the latent cache stores `kv`: the engine's affine kv8 (the default) or BF16.
 pub fn storesKv(kv: kv_quant.KVQuantConfig) bool {

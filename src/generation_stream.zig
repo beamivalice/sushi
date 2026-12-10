@@ -1324,123 +1324,13 @@ pub fn sendCompletionProgressChunk(
     try stream.flush();
 }
 
-test "every load refusal the registry preserves answers under its own name" {
-    const t = std.testing;
-    const names = [_][]const u8{
-        "InsufficientMemory",
-        "OutOfMemory",
-        "ArchitectureUnsupported",
-        "ModelFormatUnsupported",
-        "ExpertCacheDoesNotFit",
-        "ContextSizeAboveWindow",
-        "ContextSizeAboveKvTokens",
-        "LaunchFlagUnsupported",
-        "PrefillChunkSettingRefused",
-        "GlmKvQuantUnsupported",
-        "ExpertStreamingRequired",
-        "ConflictingBudgetSettings",
-        "SsdBudgetBelowResident",
-        "SsdBudgetBelowVision",
-        "SsdBudgetExceedsWiredLimit",
-        "ExpertStreamingMtpUnsupported",
-        "MtpHeadMissing",
-        "ExpertStreamingUnsupportedLayout",
-        "ExpertSlabImportCopied",
-        "ExpertLayoutUnsupported",
-        "Exl3TopKExceedsReduceBank",
-        "Exl3TrellisGeometry",
-        "Exl3WindowUnsupported",
-        "Exl3ShardStampMismatch",
-        "Exl3TileOrderUnsupported",
-        "Exl3TileOrderMixed",
-        "Exl3TileOrderMismatch",
-        "Exl3TileOrderNeedsGroups",
-        "Exl3CodebookTableUnknown",
-        "Exl3CodebookTableDigestMismatch",
-        "Exl3CodebookTableWindowMismatch",
-        "Exl3CodebookTableCodebookMismatch",
-        "Exl3CodebookTableRateMissing",
-        "Exl3CodebookTableLegacyConfig",
-        "Exl3CodebookTableUndecodable",
-        "PackRevisionMixed",
-    };
-    for (names) |name| {
-        const refusal = loadRefusalFor(model_registry_mod.ModelRegistry.loadErrorFromName(name)) orelse {
-            std.debug.print("no named refusal for {s}\n", .{name});
-            return error.TestUnexpectedResult;
-        };
-        try t.expect(refusal.type.len > 0);
-        try t.expect(refusal.message.len > 0);
-    }
-    try t.expectEqualStrings("launch_flag_unsupported", loadRefusalFor(error.LaunchFlagUnsupported).?.type);
-    try t.expectEqualStrings("kv_quant_unsupported", loadRefusalFor(error.GlmKvQuantUnsupported).?.type);
-    try t.expectEqualStrings("context_size_above_window", loadRefusalFor(error.ContextSizeAboveWindow).?.type);
-    try t.expectEqualStrings("architecture_unsupported", loadRefusalFor(error.ArchitectureUnsupported).?.type);
-    try t.expectEqualStrings("model_format_unsupported", loadRefusalFor(error.ModelFormatUnsupported).?.type);
-    try t.expectEqualStrings("expert_streaming_unsupported_layout", loadRefusalFor(error.ExpertStreamingUnsupportedLayout).?.type);
-    try t.expectEqualStrings("expert_slab_import_copied", loadRefusalFor(error.ExpertSlabImportCopied).?.type);
-    try t.expectEqualStrings("expert_layout_unsupported", loadRefusalFor(error.ExpertLayoutUnsupported).?.type);
-    try t.expectEqualStrings("exl3_topk_exceeds_reduce_bank", loadRefusalFor(error.Exl3TopKExceedsReduceBank).?.type);
-    try t.expectEqualStrings("exl3_trellis_geometry", loadRefusalFor(error.Exl3TrellisGeometry).?.type);
-    try t.expectEqualStrings("exl3_window_unsupported", loadRefusalFor(error.Exl3WindowUnsupported).?.type);
-    try t.expectEqualStrings("pack_revision_mixed", loadRefusalFor(error.PackRevisionMixed).?.type);
-    try t.expectEqualStrings("exl3_shard_stamp_mismatch", loadRefusalFor(error.Exl3ShardStampMismatch).?.type);
-    try t.expectEqualStrings("exl3_codebook_table_unknown", loadRefusalFor(error.Exl3CodebookTableUnknown).?.type);
-    try t.expectEqualStrings("exl3_codebook_table_digest_mismatch", loadRefusalFor(error.Exl3CodebookTableDigestMismatch).?.type);
-    try t.expectEqualStrings("exl3_codebook_table_window_mismatch", loadRefusalFor(error.Exl3CodebookTableWindowMismatch).?.type);
-    try t.expectEqualStrings("exl3_codebook_table_codebook_mismatch", loadRefusalFor(error.Exl3CodebookTableCodebookMismatch).?.type);
-    try t.expectEqualStrings("exl3_codebook_table_rate_missing", loadRefusalFor(error.Exl3CodebookTableRateMissing).?.type);
-    try t.expectEqualStrings("exl3_codebook_table_legacy_config", loadRefusalFor(error.Exl3CodebookTableLegacyConfig).?.type);
-    try t.expectEqualStrings("exl3_codebook_table_undecodable", loadRefusalFor(error.Exl3CodebookTableUndecodable).?.type);
-    try t.expectEqualStrings("ssd_budget_below_vision", loadRefusalFor(error.SsdBudgetBelowVision).?.type);
-    try t.expect(std.mem.indexOf(u8, loadRefusalFor(error.SsdBudgetBelowVision).?.message, "--vision") != null);
-    try t.expect(loadRefusalFor(error.LoadFailed) == null);
-    try t.expect(loadRefusalFor(error.UnknownModelId) == null);
-}
-
 pub const LoadRefusal = struct { type: []const u8, message: []const u8, retry_after: ?u32 = null };
 
-test "streaming layout refusal explains MiMo repacking without assuming Qwen" {
-    try test_note.needArchs(&.{"mimo2"});
-    const layout = loadRefusalFor(error.ExpertStreamingUnsupportedLayout).?;
-    try std.testing.expect(std.mem.indexOf(u8, layout.message, "For MiMo, repack") != null);
-    const budget = loadRefusalFor(error.ExpertStreamingRequired).?;
-    try std.testing.expect(std.mem.indexOf(u8, budget.message, "qwen4_exp") == null);
-    try std.testing.expect(std.mem.indexOf(u8, budget.message, "--memory-budget-gb") != null);
-}
-
-test "a fixed refusal text, which knows no pack, offers no smaller pack" {
-    var buf: [384]u8 = undefined;
-    const gib: u64 = 1 << 30;
-    const texts = [_][]const u8{
-        PREFILL_NOFIT_MSG,
-        loadRefusalFor(error.ExpertCacheDoesNotFit).?.message,
-        loadRefusalFor(error.SsdBudgetExceedsWiredLimit).?.message,
-        // Past what this Mac may wire: the process's wired bytes span every loaded model.
-        bills_refusal.userWireWarning(&buf, 117 * gib, .{ 116 * gib, 116 * gib }, 0, 128 * gib).?,
-    };
-    for (texts) |text| {
-        errdefer std.debug.print("{s}\n", .{text});
-        try std.testing.expect(std.mem.indexOf(u8, text, "smaller") == null);
-    }
-}
-
-test "the load refusals list the archs this build serves" {
-    if (arch_packs.gate_order.len != 4) return error.SkipZigTest;
-    try std.testing.expectEqualStrings(
-        "This checkpoint's model_type is not served by this build, which loads qwen4_exp (Qwen3.8-Flash-Next), mimo_v2 (MiMo-V2.6-Flash), glm5_next (GLM-5.3-Flash), and deepseek_v41 (DeepSeek-V4.1-Flash).",
-        loadRefusalFor(error.ArchitectureUnsupported).?.message,
-    );
-    try std.testing.expectEqualStrings(
-        "This checkpoint's file format is not supported. Serve an MLX safetensors checkpoint (qwen4_exp, mimo_v2, glm5_next or deepseek_v41).",
-        loadRefusalFor(error.ModelFormatUnsupported).?.message,
-    );
-}
-
-pub fn loadRefusalFor(err: anyerror) ?LoadRefusal {
+/// Exhaustive refusal mapping for every error preserved across the registry boundary.
+/// Zero `else =>` wildcard: adding an error to `model_registry.PreservedLoadError` fails to compile
+/// until its HTTP refusal type and message are defined here.
+pub fn preservedLoadRefusal(err: model_registry_mod.PreservedLoadError) LoadRefusal {
     return switch (err) {
-        error.NotEnoughMemory => .{ .type = "out_of_memory", .message = http.not_enough_memory_message },
-        error.ResidentModelsCapReached => .{ .type = "resident_models_cap", .message = http.resident_models_cap_message, .retry_after = http.BUSY_RETRY_AFTER_SECS },
         error.InsufficientMemory => .{ .type = "out_of_memory", .message = http.insufficient_free_memory_message },
         error.ContextSizeAboveKvTokens => .{ .type = "context_size_above_kv_tokens", .message = "--ctx-size, or this model's saved ctx_size, is above its max_kv_tokens, the tokens its requests may hold together. Lower it, or raise max_kv_tokens." },
         error.ContextSizeAboveWindow => .{ .type = "context_size_above_window", .message = "--ctx-size, or this model's saved ctx_size, is above the context window the model has under its yarn_factor and --config-overrides. Lower it, or raise yarn_factor." },
@@ -1488,8 +1378,113 @@ pub fn loadRefusalFor(err: anyerror) ?LoadRefusal {
         error.SsdBudgetBelowResident => .{ .type = "ssd_budget_below_resident", .message = "This model's memory budget is too small to load it: raise Memory budget (GiB) in its settings (--memory-budget-gb)." },
         error.SsdBudgetBelowVision => .{ .type = "ssd_budget_below_vision", .message = arch_load.refusalText(.ssd_budget_below_vision) orelse "--memory-budget-gb cannot hold the vision tower (--vision) beside the minimum expert cache. Raise the budget or pass --no-vision." },
         error.SsdBudgetExceedsWiredLimit => .{ .type = "ssd_budget_exceeds_wired_limit", .message = "Not enough memory to load this model: its SSD streaming memory and the context it plans are more than this Mac's GPU memory limit. Lower Memory budget (GiB) in its settings (--memory-budget-gb)." },
+    };
+}
+
+pub fn loadRefusalFor(err: anyerror) ?LoadRefusal {
+    if (model_registry_mod.asPreservedLoadError(err)) |preserved| return preservedLoadRefusal(preserved);
+    return switch (err) {
+        error.NotEnoughMemory => .{ .type = "out_of_memory", .message = http.not_enough_memory_message },
+        error.ResidentModelsCapReached => .{ .type = "resident_models_cap", .message = http.resident_models_cap_message, .retry_after = http.BUSY_RETRY_AFTER_SECS },
         else => null,
     };
+}
+
+comptime {
+    @setEvalBranchQuota(100_000);
+    // Every PreservedLoadError round-trips through loadErrorFromName and carries a non-empty refusal.
+    for (@typeInfo(model_registry_mod.PreservedLoadError).error_set.error_names.?) |err_name| {
+        const err = @field(model_registry_mod.PreservedLoadError, err_name);
+        const refusal = preservedLoadRefusal(err);
+        if (refusal.type.len == 0 or refusal.message.len == 0) {
+            @compileError("PreservedLoadError '" ++ err_name ++ "' has an empty refusal type or message");
+        }
+        if (model_registry_mod.ModelRegistry.loadErrorFromName(err_name) != err) {
+            @compileError("PreservedLoadError '" ++ err_name ++ "' did not survive loadErrorFromName");
+        }
+        const via_any = loadRefusalFor(err) orelse @compileError("loadRefusalFor dropped PreservedLoadError '" ++ err_name ++ "'");
+        if (!std.mem.eql(u8, via_any.type, refusal.type) or !std.mem.eql(u8, via_any.message, refusal.message)) {
+            @compileError("loadRefusalFor disagreed with preservedLoadRefusal for '" ++ err_name ++ "'");
+        }
+    }
+    for (model_registry_mod.preserved_load_error_aliases) |alias| {
+        if (loadRefusalFor(model_registry_mod.ModelRegistry.loadErrorFromName(alias.name)) == null) {
+            @compileError("load error alias '" ++ alias.name ++ "' produced no named refusal");
+        }
+    }
+    if (loadRefusalFor(error.LoadFailed) != null) @compileError("error.LoadFailed must not map to a named refusal");
+    if (loadRefusalFor(error.UnknownModelId) != null) @compileError("error.UnknownModelId must not map to a named refusal");
+
+    // Static wording invariants checked at compile time for every arch subset.
+    if (std.mem.indexOf(u8, preservedLoadRefusal(error.SsdBudgetBelowVision).message, "--vision") == null) {
+        @compileError("SsdBudgetBelowVision refusal must name --vision");
+    }
+    if (std.mem.indexOf(u8, preservedLoadRefusal(error.ExpertStreamingRequired).message, "--memory-budget-gb") == null) {
+        @compileError("ExpertStreamingRequired refusal must name --memory-budget-gb");
+    }
+    if (std.mem.indexOf(u8, preservedLoadRefusal(error.ArchitectureUnsupported).message, arch_packs.served_list) == null) {
+        @compileError("ArchitectureUnsupported refusal must list served_list");
+    }
+    if (std.mem.indexOf(u8, preservedLoadRefusal(error.ModelFormatUnsupported).message, arch_packs.served_types_or) == null) {
+        @compileError("ModelFormatUnsupported refusal must list served_types_or");
+    }
+    for ([_][]const u8{
+        PREFILL_NOFIT_MSG,
+        preservedLoadRefusal(error.ExpertCacheDoesNotFit).message,
+        preservedLoadRefusal(error.SsdBudgetExceedsWiredLimit).message,
+    }) |fixed_msg| {
+        if (std.mem.indexOf(u8, fixed_msg, "smaller") != null) {
+            @compileError("fixed refusal text must not promise a smaller pack");
+        }
+    }
+    const not_enough = loadRefusalFor(error.NotEnoughMemory) orelse @compileError("NotEnoughMemory must map to a refusal");
+    if (!std.mem.eql(u8, not_enough.type, "out_of_memory") or
+        !std.mem.eql(u8, not_enough.message, http.not_enough_memory_message) or
+        not_enough.retry_after != null)
+    {
+        @compileError("NotEnoughMemory refusal contract violated");
+    }
+    if (std.mem.indexOf(u8, http.not_enough_memory_message, "--max-resident-mem") == null or
+        std.mem.indexOf(u8, http.not_enough_memory_message, "resident-model budget") == null or
+        std.mem.indexOf(u8, http.not_enough_memory_message, "retry after current requests") != null or
+        std.mem.indexOf(u8, http.not_enough_memory_message, "free memory") != null)
+    {
+        @compileError("http.not_enough_memory_message wording contract violated");
+    }
+    if (std.mem.indexOf(u8, http.insufficient_free_memory_message, "Skip the memory check before loading") == null or
+        std.mem.indexOf(u8, http.insufficient_free_memory_message, "--skip-mem-preflight") == null)
+    {
+        @compileError("http.insufficient_free_memory_message wording contract violated");
+    }
+    const cap = loadRefusalFor(error.ResidentModelsCapReached) orelse @compileError("ResidentModelsCapReached must map to a refusal");
+    if (std.mem.indexOf(u8, cap.message, "--max-resident-models") == null or
+        std.mem.indexOf(u8, cap.message, "--max-resident-mem") != null or
+        cap.retry_after == null)
+    {
+        @compileError("ResidentModelsCapReached refusal contract violated");
+    }
+}
+
+test "streaming layout refusal explains MiMo repacking without assuming Qwen" {
+    comptime {
+        if (@hasField(@import("arch/registry.zig").Tag, "mimo2")) {
+            const layout = preservedLoadRefusal(error.ExpertStreamingUnsupportedLayout);
+            if (std.mem.indexOf(u8, layout.message, "For MiMo, repack") == null) {
+                @compileError("ExpertStreamingUnsupportedLayout refusal must explain MiMo repacking");
+            }
+            const budget = preservedLoadRefusal(error.ExpertStreamingRequired);
+            if (std.mem.indexOf(u8, budget.message, "qwen4_exp") != null) {
+                @compileError("ExpertStreamingRequired refusal must not hardcode qwen4_exp");
+            }
+        }
+    }
+}
+
+test "userWireWarning, which spans every loaded model, offers no smaller pack" {
+    var buf: [384]u8 = undefined;
+    const gib: u64 = 1 << 30;
+    const text = bills_refusal.userWireWarning(&buf, 117 * gib, .{ 116 * gib, 116 * gib }, 0, 128 * gib).?;
+    try std.testing.expect(std.mem.indexOf(u8, text, "smaller") == null);
 }
 
 pub fn sendNamedLoadRefusal(allocator: std.mem.Allocator, stream: *Conn, scheduler: *scheduler_mod.Scheduler, id: []const u8, err: anyerror, report: *const scheduler_mod.LoadReport) !bool {
@@ -2047,12 +2042,6 @@ test "a tool-call answer keeps the model's visible preamble" {
     const bare = think_tags.splitThinkBlock(.text, "<tool_call>{\"name\":\"w\",\"arguments\":{}}</tool_call>", true, false);
     try t.expectEqualStrings("", visibleToolPreamble(bare.content));
     try t.expectEqualStrings("", visibleToolPreamble("  \n "));
-}
-
-test "sushi coder load refusals retain named group errors" {
-    for ([_]anyerror{ error.Exl3GroupMissing, error.Exl3GroupNameInvalid, error.Exl3MixedGroupLayout, error.Exl3GroupGeometry, error.Exl3GroupDtype, error.Exl3RouterWidthMismatch, error.Exl3TopKExceedsExperts, error.Exl3RaggedStreamingUnsupported, error.Exl3RouterGroupsUnsupported, error.Exl3RateGroupsUnsupported }) |err| {
-        try std.testing.expect(loadRefusalFor(err) != null);
-    }
 }
 
 fn expectSettledAfterEarlyStop(published: u32) !void {
@@ -2925,30 +2914,6 @@ test "Sushi quant memory request refusal prices the actual KV width and MTP, and
     const bare = try mapGenerationError(std.testing.allocator, error.PrefillDoesNotFit);
     defer bare.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings(PREFILL_NOFIT_MSG, bare.message);
-}
-
-test "the out-of-memory 503 names the cap's flag and never blames concurrency" {
-    const testing = std.testing;
-    const m = http.not_enough_memory_message;
-    try testing.expect(std.mem.indexOf(u8, m, "--max-resident-mem") != null);
-    try testing.expect(std.mem.indexOf(u8, m, "retry after current requests") == null);
-    try testing.expect(std.mem.indexOf(u8, m, "free memory") == null);
-    try testing.expect(std.mem.indexOf(u8, m, "resident-model budget") != null);
-
-    const free = http.insufficient_free_memory_message;
-    try testing.expect(std.mem.indexOf(u8, free, "Skip the memory check before loading") != null);
-    try testing.expect(std.mem.indexOf(u8, free, "--skip-mem-preflight") != null);
-
-    try testing.expectEqualStrings("out_of_memory", loadRefusalFor(error.NotEnoughMemory).?.type);
-    try testing.expectEqualStrings(http.not_enough_memory_message, loadRefusalFor(error.NotEnoughMemory).?.message);
-    try testing.expectEqualStrings("out_of_memory", loadRefusalFor(error.InsufficientMemory).?.type);
-    try testing.expectEqualStrings(http.insufficient_free_memory_message, loadRefusalFor(error.InsufficientMemory).?.message);
-
-    const cap = loadRefusalFor(error.ResidentModelsCapReached).?;
-    try testing.expect(std.mem.indexOf(u8, cap.message, "--max-resident-models") != null);
-    try testing.expect(std.mem.indexOf(u8, cap.message, "--max-resident-mem") == null);
-    try testing.expect(cap.retry_after != null);
-    try testing.expect(loadRefusalFor(error.NotEnoughMemory).?.retry_after == null);
 }
 
 test "M-17: 33 simultaneous thought-ending requests at max_concurrent=1 never deadlock the pending queue" {

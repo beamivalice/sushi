@@ -51,45 +51,12 @@ def free_port(start):
     raise RuntimeError("no free port")
 
 
-# A flag's value must be one it can take, and a refusal comes before anything starts.
-refusals = [
-    (("serve", "--port", "70000"), "--port: expected an integer in 1..65535"),
-    (("serve", "--port", "0"), "--port: expected an integer in 1..65535"),
-    (("serve", "--port", "-1"), "--port: expected an integer in 1..65535"),
-    (("serve", "--temp", "-1"), "--temp: expected a number from 0 to 2"),
-    (("serve", "--temp", "3.0"), "--temp: expected a number from 0 to 2"),
-    (("serve", "--top-p", "2"), "--top-p: expected a number above 0 and at most 1"),
-    (("serve", "--top-p", "0"), "--top-p: expected a number above 0 and at most 1"),
-    (("serve", "--top-k", "2000"), "--top-k: expected a whole number from 0 to 1000"),
-    (("serve", "--top-k", "-1"), "--top-k: expected a whole number from 0 to 1000"),
-    (("serve", "--max-tokens", "0"), "--max-tokens: expected a whole number of at least 1"),
-    (("serve", "--api-key", "--port", "18901"), "expects a value"),
-    (("serve", "--model-dir", "--port", "18901"), "expects a value"),
-    (("serve", "--log-file", "--port", "18901"), "expects a value"),
-    (("serve", "--port", "18901", "--api-key-env", "SUSHI_API_KEY_TEST_UNSET"), "SUSHI_API_KEY_TEST_UNSET"),
-    (("serve", "--mtp", "--no-mtp"), "--mtp and --no-mtp conflict; pass one"),
-    (("serve", "--no-mtp", "--mtp"), "--mtp and --no-mtp conflict; pass one"),
-    (("serve", "--api-key", ""), "--api-key: the key is empty"),
-    (("serve", "--max-concurrent", "0"), "--max-concurrent: expected a whole number of at least 1"),
-    (("serve", "--prefix-cache-entries", "2"), "--prefix-cache-entries is removed"),
-    (("serve", "--max-concurrent", "4", "--prefix-cache-entries=2"), "--prefix-cache-entries is removed"),
-    (("serve", "--prefill-decode-share", "0.95"), "--prefill-decode-share: expected a number from 0 to 0.9"),
-    (("serve", "--prefill-decode-share", "inf"), "--prefill-decode-share: expected a number from 0 to 0.9"),
-    (("serve", "--prefill-chunk", "4096"), "--prefill-chunk is removed: use --prefill-chunk-max <n> and --prefill-chunk-min <n> (512, 1024, 2048, 4096, 8192 or 16384 rows)"),
-    (("serve", "--prefill-chunk=4096"), "--prefill-chunk is removed"),
-    (("serve", "--prefill-chunk-max", "3000"), "--prefill-chunk-max: expected 512, 1024, 2048, 4096, 8192 or 16384 rows"),
-    (("serve", "--prefill-chunk-min", "256"), "--prefill-chunk-min: expected 512, 1024, 2048, 4096, 8192 or 16384 rows"),
-    (("serve", "--prefill-chunk-min", "2048", "--prefill-chunk-max", "1024"), "--prefill-chunk-min 2048 is above --prefill-chunk-max 1024"),
-    (("repack",), "a pack is required"),
-]
-for args, message in refusals:
-    code, out, err = run(*args)
-    check(code != 0 and message in err, f"refusal {args}", f"rc={code} {err[-300:]}")
-    check(not any(name in err for name in ("UnknownSubcommand",)), f"no raw error name {args}", err[-300:])
-
-# A set variable passes the key check; the bad --temp after it is what stops the run.
+# Full launch-flag missing-value/bad-value/conflict table runs in-process in src/cli_flags.zig;
+# keep one end-to-end binary exit smoke check + live env-var + log-file non-creation check here.
 code, _, err = run("serve", "--api-key-env", "SUSHI_API_KEY_TEST_SET", "--temp", "-1")
 check(code != 0 and "--temp" in err and "--api-key-env" not in err, "a set --api-key-env is accepted", err[-300:])
+code, _, err = run("serve", "--log-file", "--port", "18901")
+check(code != 0 and "expects a value" in err, "missing --log-file value refused before opening a file", err[-300:])
 check(not (root / "--port 18901").exists(), "--log-file did not take --port as its path")
 
 
@@ -134,6 +101,7 @@ for args, message in [
     (("kld", "bogus"), "unknown subcommand"),
     (("convert", "bogus"), "unknown subcommand"),
     (("bench", "--bogus"), "--bogus: unrecognized argument"),
+    (("repack",), "a pack is required"),
 ]:
     code, out, err = run(*args)
     text = out + err

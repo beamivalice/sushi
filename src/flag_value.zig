@@ -7,29 +7,266 @@ pub fn follows(args: []const []const u8, i: usize) bool {
 }
 
 pub fn isHelp(arg: []const u8) bool {
-    return std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h");
+    return parseLaunchFlag(arg) == .help;
 }
 
-/// The launch flags `cli_flags.parseLaunchArgs` (and `loop_spec`) read a value for. An unparsed argument named here
-/// lacked its value; any other flag is unknown. Arch-owned flags answer through `arch_flags.options`.
-pub const launch_value_flags = [_][]const u8{
-    "--model",             "--port",             "--host",                  "--tool",              "--edit",
-    "--prompt",            "-p",                 "--max-tokens",            "--temp",              "--top-p",
-    "--top-k",             "--ctx-size",         "--config-overrides",      "--timeout",           "--drafter",
-    "--api-key",           "--api-key-env",      "--admin-key",             "--admin-key-env",     "--drafter-min-depth",
-    "--drafter-max-depth", "--mtp-min-depth",    "--mtp-max-depth",         "--max-mtp-ctx",       "--log-level",
-    "--log-file",          "--parent-pid",       "--rank",                  "--world-size",        "--tp-coord",
-    "--ibv-devices",       "--prefix-cache-mem", "--prefix-cache-disk",     "--preserve-thinking", "--ssm-checkpoint-max",
-    "--wired",             "--wired-margin-gib", "--expert-pick-tolerance", "--expert-cache-bias", "--prefill-decode-share",
-    "--max-concurrent",    "--model-dir",        "--max-resident-models",   "--max-resident-mem",  "--gpu-warm-secs",
-    "--idle-evict-secs",   "--kv-quant",         "--memory-budget-gb",      "--ssd-budget-gb",     "--ssd-prefetch",
-    "--loop-depth",        "--loopcd-omega",     "--loopcd-ref",            "--loop-exit-cos",     "--think",
-    "--mcp-port",          "--mcp-root",         "--fast-model",
+/// Metadata for one shared CLI launch flag (`cli_flags.parseLaunchArgs` and `loop_spec`).
+/// Arch-owned flags answer separately through `arch_flags.options`.
+pub const LaunchFlagSpec = struct {
+    name: []const u8,
+    takes_value: bool,
+    in_help: bool = true,
+    short_alias: ?[]const u8 = null,
 };
 
+/// Single declarative source of truth for every shared launch flag parsed by `cli_flags.parseLaunchArgs`
+/// (including `loop_spec` options). Adding a flag here wires `isLaunchValueFlag`, `parseLaunchFlag`,
+/// `cli_flags`'s exhaustive dispatch switch, and `help.zig`'s comptime `--help` coverage check together.
+pub const LaunchFlag = enum {
+    version,
+    guest_manifest,
+    help,
+    model,
+    port,
+    mcp_port,
+    mcp_root,
+    mcp_legacy_tools,
+    fast_model,
+    host,
+    serve,
+    think,
+    tool,
+    edit,
+    stream,
+    prompt,
+    max_tokens,
+    temp,
+    top_p,
+    top_k,
+    ctx_size,
+    config_overrides,
+    timeout,
+    no_vision,
+    vision,
+    vision_bf16,
+    no_prevent_sleep,
+    skip_mem_preflight,
+    no_continue_after_thought,
+    no_tool_autocorrect,
+    no_mtp_lookup,
+    drafter,
+    metrics,
+    no_metrics,
+    api_key,
+    internal_key_file,
+    cache_transfer_key_file,
+    ablation_profiles_dir,
+    ablation_key_file,
+    adaptive_tp,
+    api_key_strict,
+    api_key_env,
+    admin_key,
+    admin_key_env,
+    drafter_min_depth,
+    drafter_max_depth,
+    no_drafter,
+    no_mtp,
+    mtp,
+    mtp_min_depth,
+    mtp_max_depth,
+    max_mtp_ctx,
+    log_level,
+    log_file,
+    parent_pid,
+    no_update_check,
+    hf_cache,
+    rank,
+    world_size,
+    tp_coord,
+    ibv_devices,
+    prefix_cache_mem,
+    prefix_cache_disk,
+    preserve_thinking,
+    ssm_checkpoint_max,
+    wired,
+    wired_margin_gib,
+    expert_pick_tolerance,
+    expert_cache_bias,
+    prefill_decode_share,
+    max_concurrent,
+    model_dir,
+    max_resident_models,
+    max_resident_mem,
+    gpu_warm_secs,
+    idle_evict_secs,
+    kv_quant,
+    memory_budget_gb,
+    ssd_budget_gb,
+    ssd_prefetch,
+    loop,
+    no_loop,
+    loop_depth,
+    loopcd_omega,
+    loopcd_ref,
+    loop_exit_cos,
+};
+
+pub fn launchFlagSpec(flag: LaunchFlag) LaunchFlagSpec {
+    return switch (flag) {
+        .version => .{ .name = "--version", .takes_value = false },
+        .guest_manifest => .{ .name = "--guest-manifest", .takes_value = false },
+        .help => .{ .name = "--help", .takes_value = false, .short_alias = "-h" },
+        .model => .{ .name = "--model", .takes_value = true },
+        .port => .{ .name = "--port", .takes_value = true },
+        .mcp_port => .{ .name = "--mcp-port", .takes_value = true },
+        .mcp_root => .{ .name = "--mcp-root", .takes_value = true },
+        .mcp_legacy_tools => .{ .name = "--mcp-legacy-tools", .takes_value = false },
+        .fast_model => .{ .name = "--fast-model", .takes_value = true },
+        .host => .{ .name = "--host", .takes_value = true },
+        .serve => .{ .name = "--serve", .takes_value = false },
+        .think => .{ .name = "--think", .takes_value = true },
+        .tool => .{ .name = "--tool", .takes_value = true },
+        .edit => .{ .name = "--edit", .takes_value = true },
+        .stream => .{ .name = "--stream", .takes_value = false },
+        .prompt => .{ .name = "--prompt", .takes_value = true, .short_alias = "-p" },
+        .max_tokens => .{ .name = "--max-tokens", .takes_value = true },
+        .temp => .{ .name = "--temp", .takes_value = true },
+        .top_p => .{ .name = "--top-p", .takes_value = true },
+        .top_k => .{ .name = "--top-k", .takes_value = true },
+        .ctx_size => .{ .name = "--ctx-size", .takes_value = true },
+        .config_overrides => .{ .name = "--config-overrides", .takes_value = true },
+        .timeout => .{ .name = "--timeout", .takes_value = true },
+        .no_vision => .{ .name = "--no-vision", .takes_value = false },
+        .vision => .{ .name = "--vision", .takes_value = false },
+        .vision_bf16 => .{ .name = "--vision-bf16", .takes_value = false },
+        .no_prevent_sleep => .{ .name = "--no-prevent-sleep", .takes_value = false },
+        .skip_mem_preflight => .{ .name = "--skip-mem-preflight", .takes_value = false },
+        .no_continue_after_thought => .{ .name = "--no-continue-after-thought", .takes_value = false },
+        .no_tool_autocorrect => .{ .name = "--no-tool-autocorrect", .takes_value = false },
+        .no_mtp_lookup => .{ .name = "--no-mtp-lookup", .takes_value = false },
+        .drafter => .{ .name = "--drafter", .takes_value = true },
+        .metrics => .{ .name = "--metrics", .takes_value = false },
+        .no_metrics => .{ .name = "--no-metrics", .takes_value = false },
+        .api_key => .{ .name = "--api-key", .takes_value = true },
+        .internal_key_file => .{ .name = "--internal-key-file", .takes_value = true },
+        .cache_transfer_key_file => .{ .name = "--cache-transfer-key-file", .takes_value = true },
+        .ablation_profiles_dir => .{ .name = "--ablation-profiles-dir", .takes_value = true },
+        .ablation_key_file => .{ .name = "--ablation-key-file", .takes_value = true },
+        .adaptive_tp => .{ .name = "--adaptive-tp", .takes_value = false },
+        .api_key_strict => .{ .name = "--api-key-strict", .takes_value = false },
+        .api_key_env => .{ .name = "--api-key-env", .takes_value = true },
+        .admin_key => .{ .name = "--admin-key", .takes_value = true },
+        .admin_key_env => .{ .name = "--admin-key-env", .takes_value = true },
+        .drafter_min_depth => .{ .name = "--drafter-min-depth", .takes_value = true },
+        .drafter_max_depth => .{ .name = "--drafter-max-depth", .takes_value = true },
+        .no_drafter => .{ .name = "--no-drafter", .takes_value = false },
+        .no_mtp => .{ .name = "--no-mtp", .takes_value = false },
+        .mtp => .{ .name = "--mtp", .takes_value = false },
+        .mtp_min_depth => .{ .name = "--mtp-min-depth", .takes_value = true },
+        .mtp_max_depth => .{ .name = "--mtp-max-depth", .takes_value = true },
+        .max_mtp_ctx => .{ .name = "--max-mtp-ctx", .takes_value = true },
+        .log_level => .{ .name = "--log-level", .takes_value = true },
+        .log_file => .{ .name = "--log-file", .takes_value = true },
+        .parent_pid => .{ .name = "--parent-pid", .takes_value = true },
+        .no_update_check => .{ .name = "--no-update-check", .takes_value = false },
+        .hf_cache => .{ .name = "--hf-cache", .takes_value = false },
+        .rank => .{ .name = "--rank", .takes_value = true },
+        .world_size => .{ .name = "--world-size", .takes_value = true },
+        .tp_coord => .{ .name = "--tp-coord", .takes_value = true },
+        .ibv_devices => .{ .name = "--ibv-devices", .takes_value = true },
+        .prefix_cache_mem => .{ .name = "--prefix-cache-mem", .takes_value = true },
+        .prefix_cache_disk => .{ .name = "--prefix-cache-disk", .takes_value = true },
+        .preserve_thinking => .{ .name = "--preserve-thinking", .takes_value = true },
+        .ssm_checkpoint_max => .{ .name = "--ssm-checkpoint-max", .takes_value = true },
+        .wired => .{ .name = "--wired", .takes_value = true },
+        .wired_margin_gib => .{ .name = "--wired-margin-gib", .takes_value = true },
+        .expert_pick_tolerance => .{ .name = "--expert-pick-tolerance", .takes_value = true },
+        .expert_cache_bias => .{ .name = "--expert-cache-bias", .takes_value = true },
+        .prefill_decode_share => .{ .name = "--prefill-decode-share", .takes_value = true },
+        .max_concurrent => .{ .name = "--max-concurrent", .takes_value = true },
+        .model_dir => .{ .name = "--model-dir", .takes_value = true },
+        .max_resident_models => .{ .name = "--max-resident-models", .takes_value = true },
+        .max_resident_mem => .{ .name = "--max-resident-mem", .takes_value = true },
+        .gpu_warm_secs => .{ .name = "--gpu-warm-secs", .takes_value = true },
+        .idle_evict_secs => .{ .name = "--idle-evict-secs", .takes_value = true },
+        .kv_quant => .{ .name = "--kv-quant", .takes_value = true },
+        .memory_budget_gb => .{ .name = "--memory-budget-gb", .takes_value = true },
+        .ssd_budget_gb => .{ .name = "--ssd-budget-gb", .takes_value = true },
+        .ssd_prefetch => .{ .name = "--ssd-prefetch", .takes_value = true },
+        // `--loop` takes an optional directory or `off`; bare `--loop` is valid.
+        .loop => .{ .name = "--loop", .takes_value = false },
+        .no_loop => .{ .name = "--no-loop", .takes_value = false },
+        .loop_depth => .{ .name = "--loop-depth", .takes_value = true },
+        .loopcd_omega => .{ .name = "--loopcd-omega", .takes_value = true },
+        .loopcd_ref => .{ .name = "--loopcd-ref", .takes_value = true },
+        .loop_exit_cos => .{ .name = "--loop-exit-cos", .takes_value = true },
+    };
+}
+
+const launch_flag_map = blk: {
+    @setEvalBranchQuota(100_000);
+    const tags = std.meta.tags(LaunchFlag);
+    var count: usize = 0;
+    for (tags) |tag| {
+        count += 1;
+        if (launchFlagSpec(tag).short_alias != null) count += 1;
+    }
+    var entries: [count]struct { []const u8, LaunchFlag } = undefined;
+    var idx: usize = 0;
+    for (tags) |tag| {
+        const spec = launchFlagSpec(tag);
+        entries[idx] = .{ spec.name, tag };
+        idx += 1;
+        if (spec.short_alias) |alias| {
+            entries[idx] = .{ alias, tag };
+            idx += 1;
+        }
+    }
+    break :blk std.StaticStringMap(LaunchFlag).initComptime(entries);
+};
+
+comptime {
+    @setEvalBranchQuota(200_000);
+    const tags = std.meta.tags(LaunchFlag);
+    for (tags, 0..) |tag, i| {
+        const spec = launchFlagSpec(tag);
+        if (!std.mem.startsWith(u8, spec.name, "--")) {
+            @compileError("LaunchFlag '" ++ @tagName(tag) ++ "' name must start with '--': " ++ spec.name);
+        }
+        if (launch_flag_map.get(spec.name) != tag) {
+            @compileError("LaunchFlag '" ++ @tagName(tag) ++ "' failed map lookup for " ++ spec.name);
+        }
+        if (spec.short_alias) |alias| {
+            if (!std.mem.startsWith(u8, alias, "-")) {
+                @compileError("LaunchFlag '" ++ @tagName(tag) ++ "' short_alias must start with '-': " ++ alias);
+            }
+            if (launch_flag_map.get(alias) != tag) {
+                @compileError("LaunchFlag '" ++ @tagName(tag) ++ "' failed map lookup for " ++ alias);
+            }
+        }
+        for (tags[i + 1 ..]) |other| {
+            const os = launchFlagSpec(other);
+            if (std.mem.eql(u8, spec.name, os.name)) {
+                @compileError("duplicate LaunchFlag name: " ++ spec.name);
+            }
+            if (spec.short_alias) |a| {
+                if (std.mem.eql(u8, a, os.name)) @compileError("LaunchFlag alias collides with name: " ++ a);
+                if (os.short_alias) |b| if (std.mem.eql(u8, a, b)) @compileError("duplicate LaunchFlag alias: " ++ a);
+            }
+            if (os.short_alias) |b| {
+                if (std.mem.eql(u8, spec.name, b)) @compileError("LaunchFlag name collides with alias: " ++ b);
+            }
+        }
+    }
+}
+
+pub fn parseLaunchFlag(arg: []const u8) ?LaunchFlag {
+    return launch_flag_map.get(arg);
+}
+
 pub fn isLaunchValueFlag(arg: []const u8) bool {
-    for (launch_value_flags) |f| if (std.mem.eql(u8, arg, f)) return true;
-    return false;
+    const flag = parseLaunchFlag(arg) orelse return false;
+    return launchFlagSpec(flag).takes_value;
 }
 
 /// A whole number written in plain decimal digits: `std.fmt.parseInt` also takes a leading `+` and `_`
@@ -137,7 +374,7 @@ test "flag value: temperature is in [0, 2], top-p is in (0, 1], and top-k is in 
     try t.expectEqual(@as(?u32, null), parseTopK("-1"));
 }
 
-test "flag value: --think is listed in launch_value_flags" {
+test "flag value: LaunchFlag single source covers value flags, aliases, and key-file flags" {
     const t = std.testing;
     try t.expect(isLaunchValueFlag("--think"));
     try t.expect(isLaunchValueFlag("--wired"));
@@ -146,7 +383,20 @@ test "flag value: --think is listed in launch_value_flags" {
     try t.expect(isLaunchValueFlag("--admin-key"));
     try t.expect(isLaunchValueFlag("--admin-key-env"));
     try t.expect(isLaunchValueFlag("--fast-model"));
+    try t.expect(isLaunchValueFlag("--mcp-port"));
+    try t.expect(isLaunchValueFlag("--mcp-root"));
+    try t.expect(isLaunchValueFlag("--internal-key-file"));
+    try t.expect(isLaunchValueFlag("--cache-transfer-key-file"));
+    try t.expect(isLaunchValueFlag("--ablation-profiles-dir"));
+    try t.expect(isLaunchValueFlag("--ablation-key-file"));
+    try t.expect(isLaunchValueFlag("-p"));
+    try t.expect(!isLaunchValueFlag("-h"));
+    try t.expect(!isLaunchValueFlag("--loop"));
+    try t.expect(!isLaunchValueFlag("--mcp-legacy-tools"));
     try t.expect(!isLaunchValueFlag("--no-such-flag"));
+    try t.expect(isHelp("--help"));
+    try t.expect(isHelp("-h"));
+    try t.expect(!isHelp("--host"));
 }
 
 test "flag value: parseFastModel accepts valid model IDs and rejects empty, blank, overlong, or control bytes" {

@@ -4,6 +4,7 @@ const std = @import("std");
 const settings_schema = @import("settings_schema.zig");
 const registry = @import("arch/registry.zig");
 const flags = @import("arch/flags.zig");
+const flag_value = @import("flag_value.zig");
 const packs = @import("arch/config.zig");
 const model_settings = @import("model_settings.zig");
 
@@ -435,13 +436,13 @@ fn insertBefore(comptime body: []const u8, comptime anchor: []const u8, comptime
     return body[0 .. at + 1] ++ chunk ++ body[at + 1 ..];
 }
 
-/// The archs' `--think` parts in `think_rank` order, each `field` text joined by `sep`.
-fn thinkParts(comptime field: []const u8, comptime sep: []const u8) []const u8 {
+/// The archs declaring `think_help` in `think_rank` order.
+fn thinkOrder() []const registry.Tag {
     comptime {
         const tags = std.meta.tags(registry.Tag);
         var order: [tags.len]registry.Tag = undefined;
         var n: usize = 0;
-        for (tags) |t| if (@hasDecl(flagsOf(t), field)) {
+        for (tags) |t| if (@hasDecl(flagsOf(t), "think_help")) {
             order[n] = t;
             n += 1;
         };
@@ -453,8 +454,55 @@ fn thinkParts(comptime field: []const u8, comptime sep: []const u8) []const u8 {
                 order[j - 1] = a;
             }
         }
+        const final = order[0..n].*;
+        return &final;
+    }
+}
+
+/// The archs' `--think` help paragraphs in `think_rank` order.
+fn thinkHelpText() []const u8 {
+    comptime {
         var out: []const u8 = "";
-        for (order[0..n], 0..) |t, i| out = out ++ (if (i == 0) "" else sep) ++ @field(flagsOf(t), field);
+        for (thinkOrder()) |t| out = out ++ flagsOf(t).think_help;
+        return out;
+    }
+}
+
+/// Derives one arch's `--think` refusal phrase directly from `Chat(t).effort` for table-backed
+/// archs, and validates `flagsOf(t).think_refusal` against `Chat(t).effort` for fixed-arm archs.
+fn thinkRefusalFor(comptime t: registry.Tag) []const u8 {
+    comptime {
+        const offer = registry.Chat(t).effort;
+        return switch (offer) {
+            .table => |table| blk: {
+                var out: []const u8 = table.label ++ " ";
+                if (table.off_offerable) out = out ++ "off|";
+                for (table.words, 0..) |w, i| {
+                    if (i > 0) out = out ++ "|";
+                    out = out ++ @tagName(w);
+                }
+                break :blk out;
+            },
+            .fixed => |arms| blk: {
+                if (arms.len == 0 or arms[0].effort != .off) {
+                    @compileError(@tagName(t) ++ ": fixed effort offer must begin with .off");
+                }
+                const words = flagsOf(t).think_refusal;
+                if (std.mem.indexOf(u8, words, "off") == null) {
+                    @compileError(@tagName(t) ++ ": fixed effort think_refusal must name 'off'");
+                }
+                break :blk words;
+            },
+        };
+    }
+}
+
+fn thinkRefusalParts(comptime sep: []const u8) []const u8 {
+    comptime {
+        var out: []const u8 = "";
+        for (thinkOrder(), 0..) |t, i| {
+            out = out ++ (if (i == 0) "" else sep) ++ thinkRefusalFor(t);
+        }
         return out;
     }
 }
@@ -529,8 +577,8 @@ pub const memory_bill_usage =
     \\
 ;
 
-/// `--think`'s accepted words, for the refusal that names them.
-pub const think_values = thinkParts("think_refusal", ", ");
+/// `--think`'s accepted words, derived at comptime from each arch's `Chat(t).effort`.
+pub const think_values = thinkRefusalParts(", ");
 
 /// The commands the launcher takes: its own, the archs', and the rest.
 pub const known_commands = "run, pull, list, launch, mcp, kld, bench, convert, repack, memory-bill, " ++ archCommands() ++ "update, or serve";
@@ -554,64 +602,61 @@ pub const text = blk: {
     const pull_at = std.mem.indexOf(u8, body, pull_placeholder) orelse @compileError("--help has no " ++ pull_placeholder);
     body = body[0..pull_at] ++ pull_help ++ body[pull_at + pull_placeholder.len ..];
     const at = std.mem.indexOf(u8, body, think_marker) orelse @compileError("--help has no " ++ think_marker);
-    break :blk body[0..at] ++ "--think <value>: " ++ indentLines(thinkParts("think_help", "")) ++ body[at + think_marker.len ..];
+    break :blk body[0..at] ++ "--think <value>: " ++ indentLines(thinkHelpText()) ++ body[at + think_marker.len ..];
 };
+
+fn helpDocuments(comptime haystack: []const u8, comptime flag: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, haystack, from, flag)) |at| : (from = at + 1) {
+        const end = at + flag.len;
+        const before_ok = at == 0 or haystack[at - 1] == ' ' or haystack[at - 1] == '\n';
+        const after_ok = end == haystack.len or haystack[end] == ' ' or haystack[end] == ',' or haystack[end] == '\n';
+        if (before_ok and after_ok) return true;
+    }
+    return false;
+}
+
+comptime {
+    @setEvalBranchQuota(50_000_000);
+    if (std.mem.indexOf(u8, text, "{{") != null) {
+        @compileError("--help text contains an unexpanded '{{' format escape");
+    }
+    for (std.meta.tags(flag_value.LaunchFlag)) |tag| {
+        const spec = flag_value.launchFlagSpec(tag);
+        if (!spec.in_help) continue;
+        if (!helpDocuments(text, spec.name)) {
+            @compileError("LaunchFlag '" ++ spec.name ++ "' is marked in_help but missing from --help");
+        }
+        if (spec.short_alias) |alias| {
+            if (!helpDocuments(text, alias)) {
+                @compileError("LaunchFlag alias '" ++ alias ++ "' is marked in_help but missing from --help");
+            }
+        }
+    }
+    for (flags.options) |opt| {
+        if (!helpDocuments(text, opt.name)) {
+            @compileError("arch_flags option '" ++ opt.name ++ "' is missing from --help");
+        }
+    }
+    for (settings_schema.model_keys) |k| {
+        if (k.cli_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema model key flag missing from --help: " ++ f);
+        if (k.cli_neg_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema model neg flag missing from --help: " ++ f);
+    }
+    for (settings_schema.server_keys) |k| {
+        if (k.cli_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema server key flag missing from --help: " ++ f);
+        if (k.cli_neg_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema server neg flag missing from --help: " ++ f);
+    }
+    for (settings_schema.board_keys) |k| {
+        if (k.cli_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema board key flag missing from --help: " ++ f);
+        if (k.cli_neg_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema board neg flag missing from --help: " ++ f);
+    }
+    // Force comptime derivation & fixed-arm validation of `--think` refusal words.
+    if (thinkOrder().len > 0 and think_values.len == 0) @compileError("think_values is empty");
+}
 
 test "--help is byte for byte what it has always printed, every arch built" {
     if (std.meta.tags(registry.Tag).len != 6) return error.SkipZigTest;
     try std.testing.expectEqualStrings(@embedFile("fixtures/help.txt"), text);
-}
-
-test "--help is raw text: no doubled opening brace survives into it" {
-    try std.testing.expect(std.mem.indexOf(u8, text, "{{") == null);
-}
-
-test "--help documents every CLI flag declared in settings_schema" {
-    if (std.meta.tags(registry.Tag).len != 6) return error.SkipZigTest;
-    inline for (settings_schema.model_keys) |k| {
-        if (k.cli_flag) |f| try std.testing.expect(std.mem.indexOf(u8, text, f) != null);
-        if (k.cli_neg_flag) |f| try std.testing.expect(std.mem.indexOf(u8, text, f) != null);
-    }
-    inline for (settings_schema.server_keys) |k| {
-        if (k.cli_flag) |f| try std.testing.expect(std.mem.indexOf(u8, text, f) != null);
-        if (k.cli_neg_flag) |f| try std.testing.expect(std.mem.indexOf(u8, text, f) != null);
-    }
-    inline for (settings_schema.board_keys) |k| {
-        if (k.cli_flag) |f| try std.testing.expect(std.mem.indexOf(u8, text, f) != null);
-        if (k.cli_neg_flag) |f| try std.testing.expect(std.mem.indexOf(u8, text, f) != null);
-    }
-}
-
-test "the --think words follow each arch's effort offer" {
-    inline for (comptime std.meta.tags(registry.Tag)) |t| {
-        if (comptime @hasDecl(flagsOf(t), "think_help")) {
-            const offer = registry.Chat(t).effort;
-            const words = flagsOf(t).think_refusal;
-            switch (offer) {
-                .table => |table| {
-                    try std.testing.expect(std.mem.startsWith(u8, words, table.label));
-                    var rest: []const u8 = words[table.label.len + 1 ..];
-                    if (table.off_offerable) {
-                        try std.testing.expect(std.mem.startsWith(u8, rest, "off|"));
-                        rest = rest["off|".len..];
-                    }
-                    for (table.words, 0..) |w, i| {
-                        if (i > 0) {
-                            try std.testing.expect(rest[0] == '|');
-                            rest = rest[1..];
-                        }
-                        try std.testing.expect(std.mem.startsWith(u8, rest, @tagName(w)));
-                        rest = rest[@tagName(w).len..];
-                    }
-                    try std.testing.expectEqual(@as(usize, 0), rest.len);
-                },
-                .fixed => |arms| {
-                    try std.testing.expect(arms.len > 0 and arms[0].effort == .off);
-                    try std.testing.expect(std.mem.indexOf(u8, words, "off") != null);
-                },
-            }
-        }
-    }
 }
 
 test "the arch gate order and the packs' product names make the refusal lists" {

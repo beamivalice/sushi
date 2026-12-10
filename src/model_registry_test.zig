@@ -23,47 +23,6 @@ const ledgerUnseenOf = sut.ledgerUnseenOf;
 const refusals = sut.refusals;
 const rootsWithFileDir = sut.rootsWithFileDir;
 
-test "a memory refusal keeps its own error out to the client" {
-    // Live 2026-08-08: the image engine refused for memory, the name was
-    // freed, and the pane showed a generic "Model load failed" with an
-    // empty log — the one failure the user could have fixed, rendered
-    // unactionable. Both spellings of "out of memory" have to survive.
-    try std.testing.expectEqual(error.InsufficientMemory, ModelRegistry.loadErrorFromName("InsufficientMemory"));
-    try std.testing.expectEqual(error.InsufficientMemory, ModelRegistry.loadErrorFromName("OutOfMemory"));
-    try std.testing.expectEqual(error.ArchitectureUnsupported, ModelRegistry.loadErrorFromName("ArchitectureUnsupported"));
-    try std.testing.expectEqual(error.ModelFormatUnsupported, ModelRegistry.loadErrorFromName("ModelFormatUnsupported"));
-    try std.testing.expectEqual(error.ExpertCacheDoesNotFit, ModelRegistry.loadErrorFromName("ExpertCacheDoesNotFit"));
-    try std.testing.expectEqual(error.ExpertStreamingRequired, ModelRegistry.loadErrorFromName("ExpertStreamingRequired"));
-    try std.testing.expectEqual(error.SsdBudgetBelowResident, ModelRegistry.loadErrorFromName("SsdBudgetBelowResident"));
-    try std.testing.expectEqual(error.SsdBudgetBelowVision, ModelRegistry.loadErrorFromName("SsdBudgetBelowVision"));
-    try std.testing.expectEqual(error.SsdBudgetExceedsWiredLimit, ModelRegistry.loadErrorFromName("SsdBudgetExceedsWiredLimit"));
-    try std.testing.expectEqual(error.ExpertStreamingMtpUnsupported, ModelRegistry.loadErrorFromName("ExpertStreamingMtpUnsupported"));
-    try std.testing.expectEqual(error.MtpHeadMissing, ModelRegistry.loadErrorFromName("MtpHeadMissing"));
-    try std.testing.expectEqual(error.ExpertStreamingUnsupportedLayout, ModelRegistry.loadErrorFromName("ExpertStreamingUnsupportedLayout"));
-    try std.testing.expectEqual(error.ExpertSlabImportCopied, ModelRegistry.loadErrorFromName("ExpertSlabImportCopied"));
-    try std.testing.expectEqual(error.ExpertLayoutUnsupported, ModelRegistry.loadErrorFromName("ExpertLayoutUnsupported"));
-    try std.testing.expectEqual(error.Exl3TopKExceedsReduceBank, ModelRegistry.loadErrorFromName("Exl3TopKExceedsReduceBank"));
-    try std.testing.expectEqual(error.Exl3TrellisGeometry, ModelRegistry.loadErrorFromName("Exl3TrellisGeometry"));
-    try std.testing.expectEqual(error.Exl3WindowUnsupported, ModelRegistry.loadErrorFromName("Exl3WindowUnsupported"));
-    try std.testing.expectEqual(error.Exl3ShardStampMismatch, ModelRegistry.loadErrorFromName("Exl3ShardStampMismatch"));
-    try std.testing.expectEqual(error.Exl3TileOrderUnsupported, ModelRegistry.loadErrorFromName("Exl3TileOrderUnsupported"));
-    try std.testing.expectEqual(error.Exl3TileOrderMixed, ModelRegistry.loadErrorFromName("Exl3TileOrderMixed"));
-    try std.testing.expectEqual(error.PackRevisionMixed, ModelRegistry.loadErrorFromName("PackRevisionMixed"));
-    try std.testing.expectEqual(error.Exl3TileOrderMismatch, ModelRegistry.loadErrorFromName("Exl3TileOrderMismatch"));
-    try std.testing.expectEqual(error.Exl3TileOrderNeedsGroups, ModelRegistry.loadErrorFromName("Exl3TileOrderNeedsGroups"));
-    try std.testing.expectEqual(error.Exl3CodebookTableUnknown, ModelRegistry.loadErrorFromName("Exl3CodebookTableUnknown"));
-    try std.testing.expectEqual(error.Exl3CodebookTableDigestMismatch, ModelRegistry.loadErrorFromName("Exl3CodebookTableDigestMismatch"));
-    try std.testing.expectEqual(error.Exl3CodebookTableWindowMismatch, ModelRegistry.loadErrorFromName("Exl3CodebookTableWindowMismatch"));
-    try std.testing.expectEqual(error.Exl3CodebookTableCodebookMismatch, ModelRegistry.loadErrorFromName("Exl3CodebookTableCodebookMismatch"));
-    try std.testing.expectEqual(error.Exl3CodebookTableRateMissing, ModelRegistry.loadErrorFromName("Exl3CodebookTableRateMissing"));
-    try std.testing.expectEqual(error.Exl3CodebookTableLegacyConfig, ModelRegistry.loadErrorFromName("Exl3CodebookTableLegacyConfig"));
-    try std.testing.expectEqual(error.Exl3CodebookTableUndecodable, ModelRegistry.loadErrorFromName("Exl3CodebookTableUndecodable"));
-    // Everything else stays a load failure — guessing a diagnosis is worse
-    // than reporting the honest generic one.
-    try std.testing.expectEqual(error.LoadFailed, ModelRegistry.loadErrorFromName("FileNotFound"));
-    try std.testing.expectEqual(error.LoadFailed, ModelRegistry.loadErrorFromName(null));
-}
-
 test "a qwen4_exp config refusal keeps its own name in the 503 text" {
     // Load-time bound checks refuse by NAME; never rewrite them into a memory diagnosis.
     for ([_][]const u8{

@@ -4,7 +4,6 @@ const kv_quant = @import("../kv_quant_config.zig");
 
 pub const think_rank = 0;
 pub const think_help = "GLM low|high|max (default high);\n";
-pub const think_refusal = "GLM low|high|max";
 
 pub const mtp_off_line = "MTP: off (GLM native serving has no integrated MTP head)";
 
