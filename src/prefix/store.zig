@@ -534,6 +534,29 @@ pub fn shouldWarnFailure(count: u64) bool {
     return count % 1024 == 0;
 }
 
+fn createFileNoFollow(dir: Dir, sub_path: []const u8, truncate: bool) !File {
+    var flags: std.posix.O = .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .TRUNC = truncate,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    };
+    if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
+    const fd = try std.posix.openat(dir.handle, sub_path, flags, 0o666);
+    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+}
+
+fn readFileNoFollowAlloc(dir: Dir, io: std.Io, sub_path: []const u8, a: Allocator, max_bytes: usize) ![]u8 {
+    const f = try dir.openFile(io, sub_path, .{ .mode = .read_only, .follow_symlinks = false });
+    defer f.close(io);
+    var r = f.reader(io, &.{});
+    return r.interface.allocRemaining(a, .limited(max_bytes)) catch |err| switch (err) {
+        error.ReadFailed => return r.err orelse error.ReadFailed,
+        error.OutOfMemory, error.StreamTooLong => |e| return e,
+    };
+}
+
 fn formatHeaderBytes() [FORMAT_HEADER_BYTES]u8 {
     var out: [FORMAT_HEADER_BYTES]u8 = undefined;
     @memcpy(out[0..8], &FORMAT_MAGIC);
@@ -628,7 +651,7 @@ pub const Store = struct {
                 else => return err,
             }
         else
-            try vdir.createFile(io, "journal", .{ .read = true, .truncate = false });
+            try createFileNoFollow(vdir, "journal", false);
         errdefer if (self.journal) |j| j.close(io);
 
         self.recover() catch |e| {
@@ -788,7 +811,7 @@ pub const Store = struct {
 
     fn writeFormatFile(self: *Store, header: *const [FORMAT_HEADER_BYTES]u8) !void {
         {
-            const f = try self.vdir.createFile(self.io, "format.tmp", .{ .truncate = true });
+            const f = try createFileNoFollow(self.vdir, "format.tmp", true);
             defer f.close(self.io);
             errdefer self.vdir.deleteFile(self.io, "format.tmp") catch {};
             try f.writePositionalAll(self.io, header, 0);
@@ -1926,20 +1949,28 @@ pub const Store = struct {
 
     fn openPackFile(self: *Store, id: u32, make: bool) !File {
         if (make and self.opts.read_only) return error.AccessDenied;
-        var name_buf: [32]u8 = undefined;
-        const name = packName(&name_buf, id);
+        var leaf_buf: [24]u8 = undefined;
+        const leaf = packLeafName(&leaf_buf, id);
         var retried = false;
         while (true) {
-            const got = if (make)
-                self.vdir.createFile(self.io, name, .{ .read = true, .truncate = true })
-            else
-                self.vdir.openFile(self.io, name, .{ .mode = if (self.opts.read_only) .read_only else .read_write, .follow_symlinks = false });
+            const got = blk: {
+                var pdir = self.vdir.openDir(self.io, "packs", .{ .follow_symlinks = false }) catch |e| break :blk e;
+                defer pdir.close(self.io);
+                break :blk if (make)
+                    createFileNoFollow(pdir, leaf, true)
+                else
+                    pdir.openFile(self.io, leaf, .{ .mode = if (self.opts.read_only) .read_only else .read_write, .follow_symlinks = false });
+            };
             return got catch |e| {
                 if (e != error.ProcessFdQuotaExceeded or retried or self.closeLru() == null) return e;
                 retried = true;
                 continue;
             };
         }
+    }
+
+    fn packLeafName(buf: *[24]u8, id: u32) []const u8 {
+        return std.fmt.bufPrint(buf, "{d}.pack", .{id}) catch unreachable;
     }
 
     fn packName(buf: *[32]u8, id: u32) []const u8 {
@@ -2007,7 +2038,20 @@ pub const Store = struct {
     fn deletePackFile(self: *Store, id: u32, reason: []const u8) void {
         var name_buf: [32]u8 = undefined;
         const name = packName(&name_buf, id);
-        self.vdir.deleteFile(self.io, name) catch |err| switch (err) {
+        var leaf_buf: [24]u8 = undefined;
+        const leaf = packLeafName(&leaf_buf, id);
+        var pdir = self.vdir.openDir(self.io, "packs", .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => {
+                const n = self.pack_delete_failures.fetchAdd(1, .monotonic) + 1;
+                if (shouldWarnFailure(n)) {
+                    log.warn("  [prefix-store] deleting {s} pack {s} failed ({s}, failures={d})\n", .{ reason, name, @errorName(err), n });
+                }
+                return;
+            },
+        };
+        defer pdir.close(self.io);
+        pdir.deleteFile(self.io, leaf) catch |err| switch (err) {
             error.FileNotFound => {},
             else => {
                 const n = self.pack_delete_failures.fetchAdd(1, .monotonic) + 1;
@@ -2395,7 +2439,7 @@ pub const Store = struct {
         try encodeRec(&e, self.seq, .{ .state = .{ .next_id = self.next_id, .last_mtime = clampMtime(self.last_mtime), .last_seq = self.seq } });
 
         {
-            const f = try self.vdir.createFile(self.io, "snapshot.tmp", .{ .truncate = true });
+            const f = try createFileNoFollow(self.vdir, "snapshot.tmp", true);
             defer f.close(self.io);
             errdefer self.vdir.deleteFile(self.io, "snapshot.tmp") catch {};
             try f.writePositionalAll(self.io, e.list.items, 0);
@@ -2452,7 +2496,7 @@ pub const Store = struct {
         if (!ro) self.vdir.deleteFile(self.io, "snapshot.tmp") catch {};
         var applied: u64 = 0;
 
-        if (self.vdir.readFileAlloc(self.io, "snapshot", a, .limited(1 << 32))) |bytes| {
+        if (readFileNoFollowAlloc(self.vdir, self.io, "snapshot", a, 1 << 32)) |bytes| {
             defer a.free(bytes);
             if (self.replayFramesStrict(bytes)) |r| {
                 self.snapshot_len = bytes.len;
@@ -2471,7 +2515,7 @@ pub const Store = struct {
             else => return err,
         }
 
-        const jbytes_opt: ?[]u8 = self.vdir.readFileAlloc(self.io, "journal", a, .limited(1 << 32)) catch |err| switch (err) {
+        const jbytes_opt: ?[]u8 = readFileNoFollowAlloc(self.vdir, self.io, "journal", a, 1 << 32) catch |err| switch (err) {
             error.FileNotFound => if (ro) null else return err,
             else => return err,
         };

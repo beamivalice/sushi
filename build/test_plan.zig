@@ -418,6 +418,7 @@ pub fn stepHolds(domain_steps: []const RunStep, step: RunStep, path: []const u8)
 }
 
 /// The runner's reading of `SUSHI_TEST_SELECT` (scripts/test_runner.zig `isSelected`).
+/// An empty `select` slice represents an unset `SUSHI_TEST_SELECT` (every test selected).
 pub fn selects(select: []const u8, name: []const u8) bool {
     if (select.len == 0) return true;
     var kept = false;
@@ -717,6 +718,7 @@ pub fn planDomainSteps(
     d: TestDomain,
     files: []const []const u8,
     user: ?[]const []const u8,
+    known: ?*TestRuns,
 ) []const PlannedStep {
     if (files.len == 0) return &.{};
     const raw_steps: []const RunStep = if (d.steps.len > 0)
@@ -729,7 +731,6 @@ pub fn planDomainSteps(
 
     for (raw_steps) |s| {
         if (s.rest) rest_count += 1;
-        if (s.again and user != null) continue;
         var select_buf: std.ArrayList(u8) = .empty;
         var step_files: std.ArrayList([]const u8) = .empty;
         if (s.tests.len > 0) {
@@ -752,6 +753,8 @@ pub fn planDomainSteps(
             }
         }
         if (step_files.items.len == 0) continue;
+        if (known) |r| r.registerKnown(s.name, .{ s.group, domain_group, d.alias_group });
+        if (s.again and user != null) continue;
         if (user) |u| {
             if (!filesMatchUserFilter(b, "src", step_files.items, select_buf.items, u)) continue;
         }
@@ -775,6 +778,7 @@ pub fn planDomainSteps(
         if (!containsStr(files, t.file)) continue;
         const pfx = dotPrefix(b, t.file);
         const sel = b.fmt("{s}test.{s}\n", .{ pfx, t.name });
+        if (known) |r| r.registerKnown(t.step, .{ null, null, null });
         if (user) |u| {
             const rel = b.fmt("src/{s}.zig", .{t.file});
             if (!fileHasMatchingTest(b, rel, pfx, sel, u)) continue;
@@ -793,10 +797,11 @@ pub fn planDomainSteps(
 }
 
 /// Plans all run steps for one EXL3 area binary from `area.files` (zero `src/exl3` scraping on unfiltered runs).
-pub fn planExl3Steps(b: *std.Build, area: Exl3Bin, user: ?[]const []const u8) []const PlannedStep {
+pub fn planExl3Steps(b: *std.Build, area: Exl3Bin, user: ?[]const []const u8, known: ?*TestRuns) []const PlannedStep {
     const bin_name = b.fmt("test-exl3-{s}", .{area.area});
     var planned: std.ArrayList(PlannedStep) = .empty;
     if (area.steps.len == 0) {
+        if (known) |r| r.registerKnown(bin_name, .{ null, null, null });
         if (user) |u| {
             if (!filesMatchUserFilter(b, "src/exl3", area.files, "", u)) return &.{};
         }
@@ -831,6 +836,7 @@ pub fn planExl3Steps(b: *std.Build, area: Exl3Bin, user: ?[]const []const u8) []
             }
         }
         if (step_files.items.len == 0) continue;
+        if (known) |r| r.registerKnown(s.name, .{ s.group, bin_name, null });
         if (user) |u| {
             if (!filesMatchUserFilter(b, "src/exl3", step_files.items, select_buf.items, u)) continue;
         }
@@ -861,12 +867,32 @@ pub const TestRuns = struct {
     only: []const []const u8,
     plan: std.ArrayList(PlanRow) = .empty,
     plan_groups: std.ArrayList([3]?[]const u8) = .empty,
+    known: std.ArrayList(KnownStep) = .empty,
 
     const PlanRow = struct { step: []const u8, binary: []const u8, metallib: bool, env: []const [2][]const u8 };
+    pub const KnownStep = struct { name: []const u8, groups: [3]?[]const u8 };
 
     pub fn matchesStep(name: []const u8, groups: [3]?[]const u8, query: []const u8) bool {
         if (std.mem.eql(u8, name, query)) return true;
         for (groups) |g| if (g) |gn| if (std.mem.eql(u8, gn, query)) return true;
+        return false;
+    }
+
+    pub fn registerKnown(self: *TestRuns, name: []const u8, groups: [3]?[]const u8) void {
+        self.registerKnownAlloc(self.b.allocator, name, groups);
+    }
+
+    pub fn registerKnownAlloc(self: *TestRuns, allocator: std.mem.Allocator, name: []const u8, groups: [3]?[]const u8) void {
+        self.known.append(allocator, .{ .name = name, .groups = groups }) catch @panic("OOM");
+    }
+
+    pub fn isKnownStep(self: *const TestRuns, query: []const u8) bool {
+        for (self.plan.items, self.plan_groups.items) |row, grp| {
+            if (matchesStep(row.step, grp, query)) return true;
+        }
+        for (self.known.items) |k| {
+            if (matchesStep(k.name, k.groups, query)) return true;
+        }
         return false;
     }
 
@@ -897,6 +923,7 @@ pub const TestRuns = struct {
         if (holds_cut) all.append(b.allocator, .{ "SUSHI_TEST_FIXTURE_CUT", if (self.fixture_cut) "1" else "0" }) catch @panic("OOM");
         self.plan.append(b.allocator, .{ .step = name, .binary = b.fmt("tests/{s}", .{compile.name}), .metallib = uses_metallib, .env = all.items }) catch @panic("OOM");
         self.plan_groups.append(b.allocator, groups) catch @panic("OOM");
+        self.registerKnown(name, groups);
         if (!self.isSelected(name, groups)) return null;
         const run = b.addRunArtifact(compile);
         run.has_side_effects = true;
@@ -914,14 +941,10 @@ pub const TestRuns = struct {
         for (self.only) |s| for (self.skip) |k| if (std.mem.eql(u8, s, k))
             std.debug.panic("-Dtest-step={s} is also named by -Dtest-skip-step", .{s});
         for (self.skip) |s| {
-            for (self.plan.items, self.plan_groups.items) |row, grp| {
-                if (matchesStep(row.step, grp, s)) break;
-            } else std.debug.panic("-Dtest-skip-step={s} names no test run step", .{s});
+            if (!self.isKnownStep(s)) std.debug.panic("-Dtest-skip-step={s} names no test run step", .{s});
         }
         for (self.only) |s| {
-            for (self.plan.items, self.plan_groups.items) |row, grp| {
-                if (matchesStep(row.step, grp, s)) break;
-            } else std.debug.panic("-Dtest-step={s} names no test run step", .{s});
+            if (!self.isKnownStep(s)) std.debug.panic("-Dtest-step={s} names no test run step", .{s});
         }
         const json = std.json.Stringify.valueAlloc(b.allocator, self.plan.items, .{}) catch @panic("OOM");
         const file = b.addWriteFiles().add("test-plan.json", json);
@@ -993,6 +1016,17 @@ test "split steps claim listed files while .rest claims the rest, and -Dtest-ste
     const only_qwen: TestRuns = .{ .b = undefined, .log = null, .fixture_cut = false, .skip = &.{}, .only = &.{"test-qwen"} };
     try std.testing.expect(!only_qwen.isSelected("test-host-text", .{ "test-host", null, null }));
     try std.testing.expect(only_qwen.isSelected("test-qwen-core", .{ null, "test-qwen", null }));
+
+    // Registered host-only or filter-pruned steps remain known to -Dtest-step / -Dtest-skip-step validation
+    // while typos are still rejected.
+    var known_runs: TestRuns = .{ .b = undefined, .log = null, .fixture_cut = false, .skip = &.{"test-qwen"}, .only = &.{"test-exl3-policy-host"} };
+    defer known_runs.known.deinit(std.testing.allocator);
+    known_runs.registerKnownAlloc(std.testing.allocator, "test-exl3-policy-host", .{ "test-host", null, null });
+    known_runs.registerKnownAlloc(std.testing.allocator, "test-qwen-core", .{ "test-qwen-core", "test-qwen", null });
+    try std.testing.expect(known_runs.isKnownStep("test-exl3-policy-host"));
+    try std.testing.expect(known_runs.isKnownStep("test-host"));
+    try std.testing.expect(known_runs.isKnownStep("test-qwen"));
+    try std.testing.expect(!known_runs.isKnownStep("no-such-step"));
 }
 
 test "domainScopedArch scopes arch-owned domains only when global -Darchs is unset" {

@@ -181,6 +181,7 @@ pub fn build(b: *std.Build) void {
         const bucket_paths = tp.hostBucketPaths(b, bucket, folders, archs);
         const sel = tp.buildHostSelection(b, bucket, bucket_paths);
         if (sel.filters.len == 0) continue;
+        runs.registerKnown(bucket.name, .{ "test-host", null, null });
         if (test_filter) |u| {
             if (!tp.hostBucketMatchesUserFilter(b, bucket, bucket_paths, sel.select, u, folders, archs)) continue;
         }
@@ -228,6 +229,7 @@ pub fn build(b: *std.Build) void {
     }
 
     // Pure, MLX-free host-tier coverage of `src/exl3/policy.zig` under `zig build test-host`.
+    runs.registerKnown("test-exl3-policy-host", .{ "test-host", null, null });
     const run_policy = if (test_filter) |u| tp.fileHasMatchingTest(b, "src/exl3/policy.zig", "policy.", "", u) else true;
     if (run_policy and runs.isSelected("test-exl3-policy-host", .{ "test-host", null, null })) {
         const policy_host_mod = b.createModule(.{
@@ -263,6 +265,7 @@ pub fn build(b: *std.Build) void {
     var count_guards: std.ArrayList(*std.Build.Step) = .empty;
 
     // Top-level `src/device.zig` (`sushi_device` module) unit tests: MLX-free, run in both `test-host` and `test`.
+    runs.registerKnown("test-host-device", .{ "test-host", null, null });
     const run_device = if (test_filter) |u| tp.fileHasMatchingTest(b, "src/device.zig", "device.", "", u) else true;
     if (run_device) {
         const device_test_mod = addDeviceModule(b, target, optimize, strip);
@@ -290,7 +293,7 @@ pub fn build(b: *std.Build) void {
         const non_arch_claims = tp.nonArchDomainClaims(b);
         for (tp.test_domains) |d| {
             const files = tp.domainFiles(b, d, all_host_paths, non_arch_claims, archs, test_model);
-            const steps = tp.planDomainSteps(b, d, files, test_filter);
+            const steps = tp.planDomainSteps(b, d, files, test_filter, &runs);
             if (steps.len == 0) continue;
 
             var filters: std.ArrayList([]const u8) = .empty;
@@ -337,7 +340,7 @@ pub fn build(b: *std.Build) void {
 
     if (test_model == null or test_model == .exl3) {
         for (tp.exl3_test_bins) |area| {
-            const steps = tp.planExl3Steps(b, area, test_filter);
+            const steps = tp.planExl3Steps(b, area, test_filter, &runs);
             if (steps.len == 0) continue;
             var filters: std.ArrayList([]const u8) = .empty;
             for (area.files) |stem| filters.append(b.allocator, b.fmt("{s}.test.", .{stem})) catch @panic("OOM");
@@ -367,6 +370,7 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    if (test_model == null or test_model == .enc) runs.registerKnown("test-encoder", .{ null, null, null });
     const run_encoder = (test_model == null or test_model == .enc) and
         (if (test_filter) |u| tp.encoderMatchesUserFilter(b, u) else true);
     if (run_encoder) {
@@ -384,6 +388,7 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    if (test_model == null) runs.registerKnown("test-sushibar", .{ null, null, null });
     const run_sushibar = test_model == null and
         (if (test_filter) |u| tp.fileHasMatchingTest(b, "src/sushibar_main.zig", "sushibar_main.", "", u) else true);
     if (run_sushibar) {
