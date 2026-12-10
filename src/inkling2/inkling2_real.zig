@@ -400,10 +400,8 @@ fn generateSpec(
 
     var out_ids: std.ArrayList(u32) = .empty;
     defer out_ids.deinit(a);
-    var hist: ?Arr = null;
-    defer if (hist) |h| {
-        _ = mlx.mlx_array_free(h);
-    };
+    var ctxc = try inkling2_drafter.ContextCache.init(a, mtp.layers.len);
+    defer ctxc.deinit();
     // Prefill with taps.
     var t1: u32 = 0;
     {
@@ -416,7 +414,8 @@ fn generateSpec(
         var best: [1]u32 = undefined;
         try argmaxRows(try o.slice(lg, 0, n - 1, n), &best);
         t1 = best[0];
-        hist = taps;
+        defer _ = mlx.mlx_array_free(taps);
+        try drafter.appendContext(&o, &ctxc, taps, 0);
     }
     try out_ids.append(a, t1);
     var rounds: u64 = 0;
@@ -430,7 +429,7 @@ fn generateSpec(
         var o = Ops{ .s = s };
         defer o.deinit();
         const td = load_clock.now();
-        const dr = try drafter.draft(&o, hist.?, t1);
+        const dr = try drafter.draftCached(&o, &ctxc, t1);
         try mlx.check(mlx.mlx_array_eval(dr));
         const dd = (mlx.mlx_array_data_int32(dr) orelse return error.HostRead)[0 .. block - 1];
         var blk: [16]u32 = undefined;
@@ -456,11 +455,7 @@ fn generateSpec(
         const tu = load_clock.now();
         try state.rollback(a, keep);
         undo_ns += load_clock.now() - tu;
-        const kept = try o.slice(btaps, 0, 0, @intCast(keep));
-        const joined = try o.concat(&.{ hist.?, kept }, 0);
-        try mlx.check(mlx.mlx_array_eval(joined));
-        _ = mlx.mlx_array_free(hist.?);
-        hist = try Ops.share(joined);
+        try drafter.appendContext(&o, &ctxc, try o.slice(btaps, 0, 0, @intCast(keep)), ctxc.len);
 
         for (blk[1 .. k + 1]) |v| try out_ids.append(a, v);
         t1 = g[k];
