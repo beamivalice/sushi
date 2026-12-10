@@ -1,6 +1,8 @@
 //! GLM-5.3-Flash forward primitives: mHC collapse/expand and the KDA recurrence.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const metal_def = @import("../metal_def.zig");
+const side_cache = @import("sushi_exl3").side_cache;
 
 pub const HcResult = struct {
     mixed: mlx.mlx_array,
@@ -102,6 +104,22 @@ const HC_EXPAND: [:0]const u8 =
     \\out[i] = OutT(product + value);
 ;
 
+var hc_collapse_cfgs: metal_def.CfgCache = .{};
+var hc_expand_cfgs: metal_def.CfgCache = .{};
+var hc_eps_cache: side_cache.SideCache(u32, 4) = .{};
+
+const ScalarRef = struct { arr: mlx.mlx_array, owned: bool };
+
+fn getHcEps(s: mlx.mlx_stream, epsilon: f32) !ScalarRef {
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    const key: u32 = @bitCast(epsilon);
+    if (hc_eps_cache.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
+    if (mlx.engine.dryOn()) return .{ .arr = mlx.mlx_array_new_float(epsilon), .owned = true };
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    return .{ .arr = try hc_eps_cache.put(side, key, mlx.mlx_array_new_float(epsilon)), .owned = false };
+}
+
 pub fn hcCollapse(x: mlx.mlx_array, mixes: mlx.mlx_array, scale: mlx.mlx_array, base: mlx.mlx_array, iters: c_int, epsilon: f32, s: mlx.mlx_stream) !HcResult {
     const sh = mlx.getShape(x);
     const dtype = mlx.mlx_array_dtype(x);
@@ -113,20 +131,23 @@ pub fn hcCollapse(x: mlx.mlx_array, mixes: mlx.mlx_array, scale: mlx.mlx_array, 
     if (cooperative.enabled()) {
         if (try cooperative.collapse(x, mixes, scale, base, iters, epsilon, s)) |out| return out;
     }
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ sh[0], sh[1], sh[3] }, 3, dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ sh[0], sh[1], 4 }, 3, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ sh[0], sh[1], 4, 4 }, 4, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, rows * 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OutT", dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", sh[3]));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ITERS", iters));
-    const eps = mlx.mlx_array_new_float(epsilon);
-    defer _ = mlx.mlx_array_free(eps);
+    const s0 = [_]c_int{ sh[0], sh[1], sh[3] };
+    const s1 = [_]c_int{ sh[0], sh[1], 4 };
+    const s2 = [_]c_int{ sh[0], sh[1], 4, 4 };
+    const acq = try hc_collapse_cfgs.acquire(
+        &.{ .{ .shape = &s0, .dt = dtype }, .{ .shape = &s1, .dt = .float32 }, .{ .shape = &s2, .dt = .float32 } },
+        .{ @intCast(rows * 256), 1, 1 },
+        .{ 256, 1, 1 },
+        &.{ .{ .name = "D", .v = sh[3] }, .{ .name = "ITERS", .v = iters } },
+        &.{.{ .name = "OutT", .dt = dtype }},
+    );
+    defer acq.release();
+    const eps = try getHcEps(s, epsilon);
+    defer if (eps.owned) {
+        _ = mlx.mlx_array_free(eps.arr);
+    };
     const kernel = try makeKernel(&hc_collapse_kernel, "sushi_glm_hc_collapse", &.{ "x", "mixes", "scale", "base", "eps" }, &.{ "mixed", "post", "comb" }, HC_COLLAPSE);
-    const output = try applyKernel(kernel, &.{ x, mixes, scale, base, eps }, cfg, s);
+    const output = try applyKernel(kernel, &.{ x, mixes, scale, base, eps.arr }, acq.cfg, s);
     defer _ = mlx.mlx_vector_array_free(output);
     var result = HcResult{ .mixed = mlx.mlx_array_new(), .post = mlx.mlx_array_new(), .comb = mlx.mlx_array_new() };
     errdefer result.deinit();
@@ -144,15 +165,16 @@ pub fn hcExpand(residual: mlx.mlx_array, branch: mlx.mlx_array, post: mlx.mlx_ar
     if (!std.mem.eql(c_int, &expected, mlx.getShape(branch)) or mlx.mlx_array_size(post) != @as(usize, @intCast(rows)) * 4 or mlx.mlx_array_size(comb) != @as(usize, @intCast(rows)) * 16) return error.InvalidHcShape;
     const dtype = mlx.mlx_array_dtype(branch);
     if (mlx.mlx_array_dtype(residual) != dtype or mlx.mlx_array_dtype(post) != .float32 or mlx.mlx_array_dtype(comb) != .float32) return error.InvalidHcDtype;
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, 4, dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, rows * 4 * sh[3], 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OutT", dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", sh[3]));
+    const acq = try hc_expand_cfgs.acquire(
+        &.{.{ .shape = sh[0..4], .dt = dtype }},
+        .{ @intCast(rows * 4 * sh[3]), 1, 1 },
+        .{ 256, 1, 1 },
+        &.{.{ .name = "D", .v = sh[3] }},
+        &.{.{ .name = "OutT", .dt = dtype }},
+    );
+    defer acq.release();
     const kernel = try makeKernel(&hc_expand_kernel, "sushi_glm_hc_expand", &.{ "residual", "branch", "post", "comb" }, &.{"out"}, HC_EXPAND);
-    const output = try applyKernel(kernel, &.{ residual, branch, post, comb }, cfg, s);
+    const output = try applyKernel(kernel, &.{ residual, branch, post, comb }, acq.cfg, s);
     defer _ = mlx.mlx_vector_array_free(output);
     var result = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(result);

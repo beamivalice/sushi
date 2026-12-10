@@ -1,6 +1,7 @@
 //! Vector-gated KDA recurrence over parent-indexed verification rows.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const metal_def = @import("../metal_def.zig");
 const primitive = @import("glm5_next.zig");
 const Ops = @import("glm5_model.zig").Ops;
 const Arr = mlx.mlx_array;
@@ -63,6 +64,8 @@ pub fn recurrentLeaf(input: primitive.KdaInputs, parents: []const i32, stream: m
     return recurrentImpl(input, parents, stream, true);
 }
 
+var kda_tree_cfgs: [2]metal_def.CfgCache = .{ .{}, .{} };
+
 fn recurrentImpl(input: primitive.KdaInputs, parents: []const i32, stream: mlx.mlx_stream, keep_leaf: bool) !LeafResult {
     if (!mlx.streamIsGpu(stream)) return error.KdaGpuRequired;
     const q = mlx.getShape(input.q);
@@ -91,23 +94,28 @@ fn recurrentImpl(input: primitive.KdaInputs, parents: []const i32, stream: mlx.m
             return error.MetalKernelCompileFailed;
         }
     }
-    const config = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, v.ptr, 4, dtype));
     const row = cachedLeafRow(parents);
-    if (keep_leaf) {
-        const shape = mlx.getShape(input.state);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, shape.ptr, 4, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "KEEP_ROW", @intCast(row)));
-    }
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, v[3], q[2]));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 4, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "InT", dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "OutT", dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dk", q[3]));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dv", v[3]));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "H", q[2]));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "W", q[1]));
+    const outs_arr: [2]metal_def.OutSpec = .{
+        .{ .shape = v[0..4], .dt = dtype },
+        .{ .shape = mlx.getShape(input.state)[0..4], .dt = .float32 },
+    };
+    const outs_slice: []const metal_def.OutSpec = if (keep_leaf) outs_arr[0..2] else outs_arr[0..1];
+    const ints_arr = [_]metal_def.Tmpl{
+        .{ .name = "Dk", .v = q[3] },
+        .{ .name = "Dv", .v = v[3] },
+        .{ .name = "H", .v = q[2] },
+        .{ .name = "W", .v = q[1] },
+        .{ .name = "KEEP_ROW", .v = @intCast(row) },
+    };
+    const ints_slice: []const metal_def.Tmpl = if (keep_leaf) ints_arr[0..5] else ints_arr[0..4];
+    const acq = try kda_tree_cfgs[@intFromBool(keep_leaf)].acquire(
+        outs_slice,
+        .{ 32, @intCast(v[3]), @intCast(q[2]) },
+        .{ 32, 4, 1 },
+        ints_slice,
+        &.{ .{ .name = "InT", .dt = dtype }, .{ .name = "OutT", .dt = dtype } },
+    );
+    defer acq.release();
     const par = mlx.mlx_array_new_data(parents.ptr, &[_]c_int{q[1]}, 1, .int32);
     defer _ = mlx.mlx_array_free(par);
     const arrays = [_]Arr{ input.q, input.k, input.v, input.decay, input.beta, input.state, par };
@@ -115,7 +123,7 @@ fn recurrentImpl(input: primitive.KdaInputs, parents: []const i32, stream: mlx.m
     defer _ = mlx.mlx_vector_array_free(inputs);
     var outputs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, selected_kernel.*.?, inputs, config, stream));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, selected_kernel.*.?, inputs, acq.cfg, stream));
     var result = LeafResult{ .y = mlx.mlx_array_new(), .row = row };
     errdefer result.deinit();
     try mlx.check(mlx.mlx_vector_array_get(&result.y, outputs, 0));

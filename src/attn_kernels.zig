@@ -4,6 +4,7 @@ const mlx_util = @import("mlx_util.zig");
 pub const sliceAttentionSeq = mlx_util.sliceAttentionSeq;
 const std = @import("std");
 const mlx = @import("mlx.zig");
+const side_cache = @import("sushi_exl3").side_cache;
 const kv_quant = @import("kv_quant.zig");
 const test_support = @import("test_support.zig");
 const attn256MaxAbs = test_support.attn256MaxAbs;
@@ -1452,15 +1453,108 @@ pub fn splitKAttnDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_a
     return splitKAttnLaunch(s, q, blocks, arrays, attn_scale, k);
 }
 
+const ScalarRef = struct { arr: mlx.mlx_array, owned: bool };
+
+var attn_f32_scalars: side_cache.SideCache(u32, 8) = .{};
+var attn_i32_scalars: side_cache.SideCache(i32, 16) = .{};
+var attn_dummy_bools: side_cache.SideCache(void, 1) = .{};
+
+fn getAttnF32Scalar(s: mlx.mlx_stream, v: f32) !ScalarRef {
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    const key: u32 = @bitCast(v);
+    if (attn_f32_scalars.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
+    const one = [_]c_int{1};
+    const data = [_]f32{v};
+    if (mlx.engine.dryOn()) return .{ .arr = try mlx.newData(&data, &one, .float32), .owned = true };
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    return .{ .arr = try attn_f32_scalars.put(side, key, mlx.mlx_array_new_data(&data, &one, 1, .float32)), .owned = false };
+}
+
+fn getAttnI32Scalar(s: mlx.mlx_stream, v: i32) !ScalarRef {
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    if (attn_i32_scalars.get(side, v)) |arr| return .{ .arr = arr, .owned = false };
+    const one = [_]c_int{1};
+    const data = [_]i32{v};
+    if (mlx.engine.dryOn()) return .{ .arr = try mlx.newData(&data, &one, .int32), .owned = true };
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    return .{ .arr = try attn_i32_scalars.put(side, v, mlx.mlx_array_new_data(&data, &one, 1, .int32)), .owned = false };
+}
+
+fn getAttnDummyBool4(s: mlx.mlx_stream) !ScalarRef {
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    if (attn_dummy_bools.get(side, {})) |arr| return .{ .arr = arr, .owned = false };
+    const data = [_]bool{false};
+    const shape = [_]c_int{ 1, 1, 1, 1 };
+    if (mlx.engine.dryOn()) return .{ .arr = try mlx.newData(&data, &shape, .bool_), .owned = true };
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    return .{ .arr = try attn_dummy_bools.put(side, {}, mlx.mlx_array_new_data(&data, &shape, 4, .bool_)), .owned = false };
+}
+
+const AttnPdCfgKey = struct {
+    arm: AttnPdArm,
+    b: c_int,
+    hq: c_int,
+    ql: c_int,
+    bdk: c_int,
+    bdv: c_int,
+    has_mask: bool,
+    has_sinks: bool,
+    final: bool,
+};
+var attn_pd_cfgs = QsaCfgCache(AttnPdCfgKey, 1){};
+
+fn getAttnPdCfg(key: AttnPdCfgKey) !mlx.mlx_fast_metal_kernel_config {
+    if (attn_pd_cfgs.get(key)) |hit| return hit[0];
+    const config = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
+    const one = [_]c_int{1};
+    if (key.final) {
+        const o_shape = [_]c_int{ key.b, key.hq, key.ql, key.bdv };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &o_shape, 4, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &one, 1, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &one, 1, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &one, 1, .float32));
+    } else {
+        const ml_shape = [_]c_int{ key.b, key.hq, key.ql };
+        const oc_shape = [_]c_int{ key.b, key.hq, key.ql, key.bdv };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &one, 1, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ml_shape, 3, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ml_shape, 3, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &oc_shape, 4, .float32));
+    }
+    const nq_tiles: c_int = @divTrunc(key.ql + 63, 64);
+    switch (key.arm) {
+        .simd => {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, nq_tiles * 32, key.hq * 8, key.b));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 8, 1));
+        },
+        .nax => {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, nq_tiles * 128, key.hq, key.b));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 128, 1, 1));
+        },
+    }
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BDK", key.bdk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BDV", key.bdv));
+    if (key.arm == .simd) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QSA", if (key.has_mask) 1 else 0));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SINK", if (key.has_sinks) 1 else 0));
+    attn_pd_cfgs.put(key, .{config});
+    return config;
+}
+
 fn splitKAttnLaunch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_array, arrays: [6]mlx.mlx_array, attn_scale: f32, key: QsaAttnCfgKey) !?mlx.mlx_array {
     const qs = mlx.getShape(q);
     const kernel = getQsaAttnQKernel() catch return null;
     const merge_kernel = getQsaAttnMergeKernel() catch return null;
     const seq_len = qs[2];
-    const scl_data = [_]f32{attn_scale};
-    const one = [_]c_int{1};
-    const scl = try mlx.newData(&scl_data, &one, .float32);
-    defer _ = mlx.mlx_array_free(scl);
+    const scl_ref = try getAttnF32Scalar(s, attn_scale);
+    defer if (scl_ref.owned) {
+        _ = mlx.mlx_array_free(scl_ref.arr);
+    };
+    const scl = scl_ref.arr;
 
     const cfgs: [2]mlx.mlx_fast_metal_kernel_config = qsa_attn_cfgs.get(key) orelse blk: {
         // Split pass: one threadgroup per (row, kv head, split).
@@ -1638,13 +1732,16 @@ fn attnPdDispatch(
     const has_sinks = sinks.ctx != null;
     const kernel = getAttnPdKernel(arm) catch return null;
 
-    const one = [_]c_int{1};
-    const scl_data = [_]f32{scale};
-    const scl = try mlx.newData(&scl_data, &one, .float32);
-    defer _ = mlx.mlx_array_free(scl);
-    const win_data = [_]i32{@intCast(window)};
-    const win = try mlx.newData(&win_data, &one, .int32);
-    defer _ = mlx.mlx_array_free(win);
+    const scl_ref = try getAttnF32Scalar(s, scale);
+    defer if (scl_ref.owned) {
+        _ = mlx.mlx_array_free(scl_ref.arr);
+    };
+    const scl = scl_ref.arr;
+    const win_ref = try getAttnI32Scalar(s, @intCast(window));
+    defer if (win_ref.owned) {
+        _ = mlx.mlx_array_free(win_ref.arr);
+    };
+    const win = win_ref.arr;
 
     // Budgeted kv-axis chunking (CAUSAL arm only — the band arm's in-kernel
     // block skip already bounds per-dispatch work by the window, so chunking
@@ -1660,14 +1757,17 @@ fn attnPdDispatch(
         fused256KvChunkLen(@intCast(qs[0]), @intCast(qs[1]), @intCast(qs[2]), @intCast(kL), fused256DispatchBudget(arm));
 
     // Dummy 1-elem f32 stands in for absent carry inputs / unwritten outputs.
-    const dummy_data = [_]f32{0};
-    const dummy = try mlx.newData(&dummy_data, &one, .float32);
-    defer _ = mlx.mlx_array_free(dummy);
+    const dummy_ref = try getAttnF32Scalar(s, 0);
+    defer if (dummy_ref.owned) {
+        _ = mlx.mlx_array_free(dummy_ref.arr);
+    };
+    const dummy = dummy_ref.arr;
     // 4-D so `mask_strides[..3]` exists for the QSA=0 template too.
-    const dummy_b_data = [_]bool{false};
-    const dummy_b_shape = [_]c_int{ 1, 1, 1, 1 };
-    const dummy_b = try mlx.newData(&dummy_b_data, &dummy_b_shape, .bool_);
-    defer _ = mlx.mlx_array_free(dummy_b);
+    const dummy_b_ref = try getAttnDummyBool4(s);
+    defer if (dummy_b_ref.owned) {
+        _ = mlx.mlx_array_free(dummy_b_ref.arr);
+    };
+    const dummy_b = dummy_b_ref.arr;
     var skip = mlx.mlx_array{ .ctx = null };
     defer if (skip.ctx != null) {
         _ = mlx.mlx_array_free(skip);
@@ -1725,46 +1825,24 @@ fn attnPdDispatch(
             k_slice = try dequantKvSlice(s, pk.k_q, pk.k_scales, pk.k_biases, k0, k1, pk.group_size, pk.bits);
             v_slice = try dequantKvSlice(s, pk.v_q, pk.v_scales, pk.v_biases, k0, k1, pk.group_size, pk.bits);
         }
-        const phase_data = [_]i32{(if (has_carry) @as(i32, 1) else 0) | (if (final) @as(i32, 2) else 0)};
-        const phase = try mlx.newData(&phase_data, &one, .int32);
-        defer _ = mlx.mlx_array_free(phase);
+        const phase_val: i32 = (if (has_carry) @as(i32, 1) else 0) | (if (final) @as(i32, 2) else 0);
+        const phase_ref = try getAttnI32Scalar(s, phase_val);
+        defer if (phase_ref.owned) {
+            _ = mlx.mlx_array_free(phase_ref.arr);
+        };
+        const phase = phase_ref.arr;
 
-        const config = mlx.mlx_fast_metal_kernel_config_new();
-        defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-        if (final) {
-            const o_shape = [_]c_int{ qs[0], qs[1], qs[2], vs[3] };
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &o_shape, 4, .bfloat16));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &one, 1, .float32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &one, 1, .float32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &one, 1, .float32));
-        } else {
-            const ml_shape = [_]c_int{ qs[0], qs[1], qs[2] };
-            const oc_shape = [_]c_int{ qs[0], qs[1], qs[2], vs[3] };
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &one, 1, .bfloat16));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ml_shape, 3, .float32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ml_shape, 3, .float32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &oc_shape, 4, .float32));
-        }
-        // One threadgroup per 64-row q tile per head per batch; grid is in
-        // THREADS (dispatch_threads), padded to whole tiles so every
-        // threadgroup is full (the SIMD kernel's staging loops assume NT=256).
-        // SIMD: (32,8,1), 8 rows per simdgroup; NAX: (128,1,1), 16 rows per simdgroup.
-        const nq_tiles: c_int = @divTrunc(qs[2] + 63, 64);
-        switch (arm) {
-            .simd => {
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, nq_tiles * 32, qs[1] * 8, qs[0]));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 8, 1));
-            },
-            .nax => {
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, nq_tiles * 128, qs[1], qs[0]));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 128, 1, 1));
-            },
-        }
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BDK", qs[3]));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BDV", vs[3]));
-        if (arm == .simd) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QSA", if (mask != null) 1 else 0));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SINK", if (has_sinks) 1 else 0));
+        const config = try getAttnPdCfg(.{
+            .arm = arm,
+            .b = qs[0],
+            .hq = qs[1],
+            .ql = qs[2],
+            .bdk = qs[3],
+            .bdv = vs[3],
+            .has_mask = mask != null,
+            .has_sinks = has_sinks,
+            .final = final,
+        });
 
         const inputs_arr = [_]mlx.mlx_array{
             q,                                if (packed_kv != null) k_slice else k,
@@ -2843,4 +2921,69 @@ test "split-K attention on Sushi Cooler: where the GPU grants the split pass few
     try std.testing.expect(granted > key.nsg and granted * 32 <= 384);
     const n: usize = 8 * 256 * 2;
     try std.testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(want).?[0..n], mlx.mlx_array_data_uint8(got).?[0..n]);
+}
+
+test "metal_def: config cache hits on matching key, misses on field changes, evicts LRU, and deinit clears" {
+    const metal_def = @import("metal_def.zig");
+    const testing = std.testing;
+    var def: metal_def.Def = .{ .name = "test_cfg_cache", .ins = &.{"x"}, .outs = &.{"y"}, .source = "" };
+    defer def.deinit();
+
+    const s1 = [_]c_int{ 1, 128 };
+    const s2 = [_]c_int{ 2, 128 };
+    const outs1 = [_]metal_def.OutSpec{.{ .shape = &s1, .dt = .bfloat16 }};
+    const outs1_into = [_]metal_def.OutSpec{.{ .shape = &s1, .dt = .bfloat16, .into = .{ .ctx = @ptrFromInt(0x1000) } }};
+    const outs2 = [_]metal_def.OutSpec{.{ .shape = &s2, .dt = .bfloat16 }};
+    const ints1 = [_]metal_def.Tmpl{.{ .name = "D", .v = 128 }};
+    const ints2 = [_]metal_def.Tmpl{.{ .name = "D", .v = 256 }};
+    const dts1 = [_]metal_def.TDtype{.{ .name = "T", .dt = .bfloat16 }};
+    const dts2 = [_]metal_def.TDtype{.{ .name = "T", .dt = .float16 }};
+
+    const a = try def.cfgs.acquire(&outs1, .{ 32, 1, 1 }, .{ 32, 1, 1 }, &ints1, &dts1);
+    try testing.expect(a.cached);
+    try testing.expectEqual(@as(usize, 1), def.cfgs.builds);
+
+    // Identical key (even with different OutSpec.into) hits the exact same Config handle.
+    const a_hit = try def.cfgs.acquire(&outs1_into, .{ 32, 1, 1 }, .{ 32, 1, 1 }, &ints1, &dts1);
+    try testing.expect(a_hit.cached);
+    try testing.expectEqual(a.cfg.ctx, a_hit.cfg.ctx);
+    try testing.expectEqual(@as(usize, 1), def.cfgs.builds);
+
+    // Distinct shape, int arg, dtype arg, or grid each miss and build a distinct Config.
+    const b = try def.cfgs.acquire(&outs2, .{ 32, 1, 1 }, .{ 32, 1, 1 }, &ints1, &dts1);
+    const c = try def.cfgs.acquire(&outs1, .{ 32, 1, 1 }, .{ 32, 1, 1 }, &ints2, &dts1);
+    const d = try def.cfgs.acquire(&outs1, .{ 32, 1, 1 }, .{ 32, 1, 1 }, &ints1, &dts2);
+    const e = try def.cfgs.acquire(&outs1, .{ 64, 1, 1 }, .{ 32, 1, 1 }, &ints1, &dts1);
+    try testing.expectEqual(@as(usize, 5), def.cfgs.builds);
+    try testing.expect(b.cfg.ctx != a.cfg.ctx);
+    try testing.expect(c.cfg.ctx != a.cfg.ctx);
+    try testing.expect(d.cfg.ctx != a.cfg.ctx);
+    try testing.expect(e.cfg.ctx != a.cfg.ctx);
+
+    // Fill remaining slots and force LRU eviction while keeping `a` hot.
+    _ = try def.cfgs.acquire(&outs1, .{ 32, 1, 1 }, .{ 32, 1, 1 }, &ints1, &dts1);
+    for (0..metal_def.CFG_CACHE_CAP) |k| {
+        const tm = [_]metal_def.Tmpl{.{ .name = "D", .v = @intCast(1000 + k) }};
+        const r = try def.cfgs.acquire(&outs1, .{ 32, 1, 1 }, .{ 32, 1, 1 }, &tm, &dts1);
+        try testing.expect(r.cached);
+        if (k == 2) {
+            const keep = try def.cfgs.acquire(&outs1, .{ 32, 1, 1 }, .{ 32, 1, 1 }, &ints1, &dts1);
+            try testing.expectEqual(a.cfg.ctx, keep.cfg.ctx);
+        }
+    }
+    try testing.expectEqual(@as(u8, metal_def.CFG_CACHE_CAP), def.cfgs.len);
+    try testing.expect(def.cfgs.evictions >= 5);
+    const still_hot = try def.cfgs.acquire(&outs1, .{ 32, 1, 1 }, .{ 32, 1, 1 }, &ints1, &dts1);
+    try testing.expectEqual(a.cfg.ctx, still_hot.cfg.ctx);
+
+    // Oversized uncacheable args return cached=false so caller frees cleanly.
+    var many_ints: [metal_def.CfgCache.MAX_INTS + 1]metal_def.Tmpl = undefined;
+    for (&many_ints, 0..) |*slot, i| slot.* = .{ .name = "K", .v = @intCast(i) };
+    const uncached = try def.cfgs.acquire(&outs1, .{ 32, 1, 1 }, .{ 32, 1, 1 }, &many_ints, &dts1);
+    try testing.expect(!uncached.cached);
+    _ = mlx.mlx_fast_metal_kernel_config_free(uncached.cfg);
+
+    def.deinit();
+    try testing.expectEqual(@as(u8, 0), def.cfgs.len);
+    try testing.expect(def.built == null);
 }

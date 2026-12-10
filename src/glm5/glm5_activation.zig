@@ -1,8 +1,10 @@
 //! GLM dense/shared FFN activation with source BF16 rounding boundaries.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const metal_def = @import("../metal_def.zig");
 const Arr = mlx.mlx_array;
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
+var swiglu_cfgs: metal_def.CfgCache = .{};
 
 pub fn apply(s: mlx.mlx_stream, gate: Arr, up: Arr, limit: f32) !?Arr {
     if (!mlx.streamIsGpu(s) or gate.ctx == null or up.ctx == null or limit != 10 or
@@ -32,17 +34,14 @@ pub fn apply(s: mlx.mlx_stream, gate: Arr, up: Arr, limit: f32) !?Arr {
         if (k.ctx == null) return error.MetalKernelCompileFailed;
         kernel = k;
     }
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const shape = mlx.getShape(gate);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, shape.ptr, shape.len, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    const acq = try swiglu_cfgs.acquire(&.{.{ .shape = shape, .dt = .bfloat16 }}, .{ n, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{});
+    defer acq.release();
     const inputs = mlx.mlx_vector_array_new_data(&.{ gate, up, try @import("../hc_prefill.zig").sigmoidTable(s) }, 3);
     defer _ = mlx.mlx_vector_array_free(inputs);
     var outputs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, kernel.?, inputs, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, kernel.?, inputs, acq.cfg, s));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));

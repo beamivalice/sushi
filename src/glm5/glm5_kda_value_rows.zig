@@ -2,6 +2,8 @@
 //! FP32 state and each member's original 32-lane reductions remain.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const metal_def = @import("../metal_def.zig");
+const side_cache = @import("sushi_exl3").side_cache;
 const primitive = @import("glm5_next.zig");
 const Ops = @import("glm5_model.zig").Ops;
 const Arr = mlx.mlx_array;
@@ -62,6 +64,19 @@ pub fn resetDispatchCount() void {
 }
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
+var value_rows_cfgs: metal_def.CfgCache = .{};
+var value_rows_len_cache: side_cache.SideCache(c_int, 8) = .{};
+
+const ScalarRef = struct { arr: Arr, owned: bool };
+
+fn getValueRowsLen(s: mlx.mlx_stream, len: c_int) !ScalarRef {
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    if (value_rows_len_cache.get(side, len)) |arr| return .{ .arr = arr, .owned = false };
+    if (mlx.engine.dryOn()) return .{ .arr = mlx.mlx_array_new_int(len), .owned = true };
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    return .{ .arr = try value_rows_len_cache.put(side, len, mlx.mlx_array_new_int(len)), .owned = false };
+}
 
 fn spanFits(shape: []const c_int) bool {
     var count: u64 = 1;
@@ -92,23 +107,24 @@ pub fn run(input: primitive.KdaInputs, rows_per_simd: u32, s: mlx.mlx_stream) !?
         if (k.ctx == null) return error.MetalKernelCompileFailed;
         kernel = k;
     }
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, shape.ptr, 4, dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &state_shape, 4, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, @intCast(128 / rows_per_simd), try std.math.mul(c_int, shape[0], shape[2])));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 4, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "InT", dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OutT", dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", @intCast(rows_per_simd)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", shape[2]));
-    const length = mlx.mlx_array_new_int(shape[1]);
-    defer _ = mlx.mlx_array_free(length);
-    const iv = mlx.mlx_vector_array_new_data(&.{ input.q, input.k, input.v, input.decay, input.beta, input.state, length }, 7);
+    const z_grid = try std.math.mul(c_int, shape[0], shape[2]);
+    const acq = try value_rows_cfgs.acquire(
+        &.{ .{ .shape = shape[0..4], .dt = dtype }, .{ .shape = &state_shape, .dt = .float32 } },
+        .{ 32, 128 / rows_per_simd, @intCast(z_grid) },
+        .{ 32, 4, 1 },
+        &.{ .{ .name = "R", .v = @intCast(rows_per_simd) }, .{ .name = "H", .v = shape[2] } },
+        &.{ .{ .name = "InT", .dt = dtype }, .{ .name = "OutT", .dt = dtype } },
+    );
+    defer acq.release();
+    const len_ref = try getValueRowsLen(s, shape[1]);
+    defer if (len_ref.owned) {
+        _ = mlx.mlx_array_free(len_ref.arr);
+    };
+    const iv = mlx.mlx_vector_array_new_data(&.{ input.q, input.k, input.v, input.decay, input.beta, input.state, len_ref.arr }, 7);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel.?, iv, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel.?, iv, acq.cfg, s));
     var result = primitive.KdaResult{ .y = mlx.mlx_array_new(), .state = mlx.mlx_array_new() };
     errdefer result.deinit();
     try mlx.check(mlx.mlx_vector_array_get(&result.y, ov, 0));

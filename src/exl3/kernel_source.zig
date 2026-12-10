@@ -475,43 +475,185 @@ pub fn codebookKernelWith(slots: *KernelSlots, dec: exl3.Decode, base: [:0]const
     return tableKernel(slot, dec, base, unfolded, ins, outs, source, frags);
 }
 
+fn hashValue(h: *std.hash.Wyhash, val: anytype) void {
+    const T = @TypeOf(val);
+    switch (@typeInfo(T)) {
+        .int, .@"enum", .bool => h.update(std.mem.asBytes(&val)),
+        .float => |f| {
+            const U = std.meta.Int(.unsigned, f.bits);
+            const bits: U = @bitCast(val);
+            h.update(std.mem.asBytes(&bits));
+        },
+        .array => |a| {
+            const elem_info = @typeInfo(a.child);
+            if (elem_info == .int or elem_info == .@"enum" or elem_info == .bool) {
+                h.update(std.mem.sliceAsBytes(&val));
+            } else {
+                for (val) |e| hashValue(h, e);
+            }
+        },
+        .@"struct" => |s| {
+            inline for (s.field_names) |name| hashValue(h, @field(val, name));
+        },
+        .optional => {
+            if (val) |inner| {
+                h.update(&.{1});
+                hashValue(h, inner);
+            } else {
+                h.update(&.{0});
+            }
+        },
+        .@"union" => |u| {
+            if (u.tag_type) |_| {
+                const tag = std.meta.activeTag(val);
+                h.update(std.mem.asBytes(&tag));
+                switch (val) {
+                    inline else => |payload| hashValue(h, payload),
+                }
+            } else {
+                h.update(std.mem.asBytes(&val));
+            }
+        },
+        .pointer => |p| {
+            if (p.size == .slice) {
+                const len: usize = val.len;
+                h.update(std.mem.asBytes(&len));
+                for (val) |e| hashValue(h, e);
+            } else {
+                const addr: usize = @intFromPtr(val);
+                h.update(std.mem.asBytes(&addr));
+            }
+        },
+        .void => {},
+        else => @compileError("CfgCache unsupported key field type: " ++ @typeName(T)),
+    }
+}
+
+fn hashKey(key: anytype) u64 {
+    var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+    hashValue(&h, key);
+    return h.final();
+}
+
 pub fn CfgCache(comptime Key: type, comptime CAP: usize) type {
+    const use_hash = CAP > 16;
+    const TABLE_CAP: usize = if (use_hash) std.math.ceilPowerOfTwoAssert(usize, CAP * 2) else 1;
+    const MASK: usize = TABLE_CAP - 1;
+    const EMPTY: u16 = std.math.maxInt(u16);
+    comptime std.debug.assert(CAP < EMPTY);
+
     return struct {
         const Self = @This();
         keys: [CAP]Key = @splat(std.mem.zeroes(Key)),
         cfgs: [CAP]?mlx.mlx_fast_metal_kernel_config = @splat(null),
         used: [CAP]u64 = @splat(0),
+        hashes: [if (use_hash) CAP else 0]u64 = @splat(0),
+        table: [if (use_hash) TABLE_CAP else 0]u16 = @splat(EMPTY),
+        len: usize = 0,
         tick: u64 = 0,
 
-        pub fn get(self: *Self, key: Key) ?mlx.mlx_fast_metal_kernel_config {
-            for (self.cfgs, 0..) |c, i| {
-                if (c != null and std.meta.eql(self.keys[i], key)) {
-                    self.tick += 1;
-                    self.used[i] = self.tick;
-                    return c.?;
+        fn findSlot(self: *const Self, key: Key, h: u64) ?usize {
+            if (comptime use_hash) {
+                var pos = @as(usize, @truncate(h)) & MASK;
+                while (self.table[pos] != EMPTY) : (pos = (pos + 1) & MASK) {
+                    const idx: usize = self.table[pos];
+                    if (self.hashes[idx] == h and std.meta.eql(self.keys[idx], key)) return idx;
+                }
+                return null;
+            } else {
+                for (0..self.len) |i| {
+                    if (std.meta.eql(self.keys[i], key)) return i;
+                }
+                return null;
+            }
+        }
+
+        fn tableInsert(self: *Self, slot_idx: u16, h: u64) void {
+            if (comptime !use_hash) return;
+            var pos = @as(usize, @truncate(h)) & MASK;
+            while (self.table[pos] != EMPTY) : (pos = (pos + 1) & MASK) {}
+            self.table[pos] = slot_idx;
+        }
+
+        fn tableRemove(self: *Self, slot_idx: u16, h: u64) void {
+            if (comptime !use_hash) return;
+            var pos = @as(usize, @truncate(h)) & MASK;
+            while (self.table[pos] != EMPTY) : (pos = (pos + 1) & MASK) {
+                if (self.table[pos] == slot_idx) {
+                    var hole = pos;
+                    var cur = (pos + 1) & MASK;
+                    while (self.table[cur] != EMPTY) : (cur = (cur + 1) & MASK) {
+                        const home = @as(usize, @truncate(self.hashes[self.table[cur]])) & MASK;
+                        const dist_hole = (hole -% home) & MASK;
+                        const dist_cur = (cur -% home) & MASK;
+                        if (dist_hole < dist_cur) {
+                            self.table[hole] = self.table[cur];
+                            hole = cur;
+                        }
+                    }
+                    self.table[hole] = EMPTY;
+                    return;
                 }
             }
-            return null;
+        }
+
+        pub fn get(self: *Self, key: Key) ?mlx.mlx_fast_metal_kernel_config {
+            if (self.len == 0) return null;
+            const h = if (comptime use_hash) hashKey(key) else 0;
+            const idx = self.findSlot(key, h) orelse return null;
+            self.tick +%= 1;
+            self.used[idx] = self.tick;
+            return self.cfgs[idx].?;
         }
 
         pub fn put(self: *Self, key: Key, cfg: mlx.mlx_fast_metal_kernel_config) void {
-            var victim: usize = 0;
-            var oldest: u64 = std.math.maxInt(u64);
-            for (self.cfgs, 0..) |c, i| {
-                if (c == null) {
-                    victim = i;
-                    break;
-                }
-                if (self.used[i] < oldest) {
-                    oldest = self.used[i];
-                    victim = i;
-                }
+            const h = if (comptime use_hash) hashKey(key) else 0;
+            if (self.findSlot(key, h)) |existing| {
+                if (self.cfgs[existing]) |old| _ = mlx.mlx_fast_metal_kernel_config_free(old);
+                self.cfgs[existing] = cfg;
+                self.keys[existing] = key;
+                self.tick +%= 1;
+                self.used[existing] = self.tick;
+                return;
             }
-            if (self.cfgs[victim]) |old| _ = mlx.mlx_fast_metal_kernel_config_free(old);
+            const victim: usize = if (self.len < CAP) blk: {
+                const pos = self.len;
+                self.len += 1;
+                break :blk pos;
+            } else blk: {
+                var v: usize = 0;
+                var oldest: u64 = self.used[0];
+                for (1..CAP) |i| {
+                    if (self.used[i] < oldest) {
+                        oldest = self.used[i];
+                        v = i;
+                    }
+                }
+                if (comptime use_hash) self.tableRemove(@intCast(v), self.hashes[v]);
+                if (self.cfgs[v]) |old| {
+                    _ = mlx.mlx_fast_metal_kernel_config_free(old);
+                    self.cfgs[v] = null;
+                }
+                break :blk v;
+            };
             self.cfgs[victim] = cfg;
             self.keys[victim] = key;
-            self.tick += 1;
+            if (comptime use_hash) {
+                self.hashes[victim] = h;
+                self.tableInsert(@intCast(victim), h);
+            }
+            self.tick +%= 1;
             self.used[victim] = self.tick;
+        }
+
+        pub fn deinit(self: *Self) void {
+            for (self.cfgs[0..self.len]) |c| if (c) |v| {
+                _ = mlx.mlx_fast_metal_kernel_config_free(v);
+            };
+            self.cfgs = @splat(null);
+            self.len = 0;
+            self.tick = 0;
+            if (comptime use_hash) self.table = @splat(EMPTY);
         }
     };
 }
@@ -1339,4 +1481,51 @@ test "exl3 activeDecode is thread-local and explicit Decode helpers ignore threa
     try t.expect(w.saw_default);
     try t.expect(w.saw_own);
     try t.expectEqual(kernels.SPEC1_W15, kernels.activeDecode());
+}
+
+test "exl3 CfgCache: linear and open-addressed modes match LRU lookup, overwrite, and eviction parity" {
+    const t = std.testing;
+    const K = struct { a: c_int, b: u8, tag: ?u16 };
+    inline for (.{ 8, 32 }) |cap| {
+        var cache: CfgCache(K, cap) = .{};
+        defer cache.deinit();
+
+        try t.expect(cache.get(.{ .a = 1, .b = 0, .tag = null }) == null);
+
+        // Fill to capacity and verify every inserted key hits.
+        var inserted: [cap]mlx.mlx_fast_metal_kernel_config = undefined;
+        for (0..cap) |i| {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            inserted[i] = c;
+            cache.put(.{ .a = @intCast(i), .b = @intCast(i & 7), .tag = if (i % 2 == 0) @intCast(i) else null }, c);
+        }
+        try t.expectEqual(@as(usize, cap), cache.len);
+        for (0..cap) |i| {
+            const got = cache.get(.{ .a = @intCast(i), .b = @intCast(i & 7), .tag = if (i % 2 == 0) @intCast(i) else null });
+            try t.expect(got != null);
+            try t.expectEqual(inserted[i].ctx, got.?.ctx);
+        }
+
+        // Touch key 0 so key 1 becomes the LRU victim; churn well past capacity to exercise backward-shift deletion.
+        _ = cache.get(.{ .a = 0, .b = 0, .tag = 0 });
+        for (0..cap * 3) |j| {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            cache.put(.{ .a = @intCast(1000 + j), .b = @intCast(j & 7), .tag = @intCast(j) }, c);
+            if (j == 0) {
+                try t.expect(cache.get(.{ .a = 1, .b = 1, .tag = null }) == null);
+                try t.expect(cache.get(.{ .a = 0, .b = 0, .tag = 0 }) != null);
+            }
+        }
+        try t.expectEqual(@as(usize, cap), cache.len);
+        // The most recent `cap` churn keys must all be present.
+        for (cap * 2..cap * 3) |j| {
+            try t.expect(cache.get(.{ .a = @intCast(1000 + j), .b = @intCast(j & 7), .tag = @intCast(j) }) != null);
+        }
+        // Overwriting an existing key replaces its config without growing len.
+        const repl = mlx.mlx_fast_metal_kernel_config_new();
+        const k_last: K = .{ .a = @intCast(1000 + cap * 3 - 1), .b = @intCast((cap * 3 - 1) & 7), .tag = @intCast(cap * 3 - 1) };
+        cache.put(k_last, repl);
+        try t.expectEqual(@as(usize, cap), cache.len);
+        try t.expectEqual(repl.ctx, cache.get(k_last).?.ctx);
+    }
 }

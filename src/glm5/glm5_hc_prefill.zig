@@ -1,6 +1,8 @@
 //! Exact multi-output HC mix for prefill rows, plus its fused RMS variant.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const metal_def = @import("../metal_def.zig");
+const side_cache = @import("sushi_exl3").side_cache;
 const Arr = mlx.mlx_array;
 const SOURCE: [:0]const u8 =
     \\const uint row=threadgroup_position_in_grid.y;
@@ -140,24 +142,45 @@ fn rowsKernel() !mlx.mlx_fast_metal_kernel {
     kernels[3] = k;
     return k;
 }
+var rows_cfgs: metal_def.CfgCache = .{};
+var mode_cfgs: metal_def.CfgCache = .{};
+var eps_cache: side_cache.SideCache(u32, 4) = .{};
+
+const ScalarRef = struct { arr: Arr, owned: bool };
+
+fn getPrefillEps(s: mlx.mlx_stream, epsilon: f32) !ScalarRef {
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    const key: u32 = @bitCast(epsilon);
+    if (eps_cache.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
+    if (mlx.engine.dryOn()) return .{ .arr = mlx.mlx_array_new_float(epsilon), .owned = true };
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    return .{ .arr = try eps_cache.put(side, key, mlx.mlx_array_new_float(epsilon)), .owned = false };
+}
+
 fn runRows(s: mlx.mlx_stream, x: Arr, w: Arr, epsilon: f32) !Arr {
     const rows = mlx.getShape(x)[1];
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, rows, 24 }, 3, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", rms_rows));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128, @divTrunc(rows + rms_rows - 1, rms_rows), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    const eps = mlx.mlx_array_new_float(epsilon);
-    defer _ = mlx.mlx_array_free(eps);
+    const out_sh = [_]c_int{ 1, rows, 24 };
+    const acq = try rows_cfgs.acquire(
+        &.{.{ .shape = &out_sh, .dt = .float32 }},
+        .{ 128, @intCast(@divTrunc(rows + rms_rows - 1, rms_rows)), 1 },
+        .{ 128, 1, 1 },
+        &.{.{ .name = "R", .v = rms_rows }},
+        &.{},
+    );
+    defer acq.release();
+    const eps = try getPrefillEps(s, epsilon);
+    defer if (eps.owned) {
+        _ = mlx.mlx_array_free(eps.arr);
+    };
     const count: u32 = @intCast(rows);
     const nrows = mlx.mlx_array_new_data(&count, &.{1}, 1, .uint32);
     defer _ = mlx.mlx_array_free(nrows);
-    const iv = mlx.mlx_vector_array_new_data(&.{ x, w, eps, nrows }, 4);
+    const iv = mlx.mlx_vector_array_new_data(&.{ x, w, eps.arr, nrows }, 4);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try rowsKernel(), iv, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try rowsKernel(), iv, acq.cfg, s));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
@@ -182,20 +205,24 @@ fn runMode(s: mlx.mlx_stream, x: Arr, w: Arr, cols: c_int, epsilon: ?f32) !Arr {
     const sh = mlx.getShape(x);
     const rows = sh[1];
     const width: c_int = if (epsilon != null) 16384 else sh[2];
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, rows, 24 }, 3, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WIDTH", width));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "COLS", cols));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, if (cols == 1) rows * 24 * 128 else @divExact(24, cols) * 128, if (cols == 1) 1 else rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    const eps = mlx.mlx_array_new_float(epsilon orelse 0);
-    defer _ = mlx.mlx_array_free(eps);
-    const iv = if (epsilon != null) mlx.mlx_vector_array_new_data(&.{ x, w, eps }, 3) else mlx.mlx_vector_array_new_data(&.{ x, w }, 2);
+    const out_sh = [_]c_int{ 1, rows, 24 };
+    const acq = try mode_cfgs.acquire(
+        &.{.{ .shape = &out_sh, .dt = .float32 }},
+        .{ @intCast(if (cols == 1) rows * 24 * 128 else @divExact(24, cols) * 128), @intCast(if (cols == 1) 1 else rows), 1 },
+        .{ 128, 1, 1 },
+        &.{ .{ .name = "WIDTH", .v = width }, .{ .name = "COLS", .v = cols } },
+        &.{},
+    );
+    defer acq.release();
+    const eps = if (epsilon) |e| try getPrefillEps(s, e) else ScalarRef{ .arr = .{ .ctx = null }, .owned = false };
+    defer if (eps.owned) {
+        _ = mlx.mlx_array_free(eps.arr);
+    };
+    const iv = if (epsilon != null) mlx.mlx_vector_array_new_data(&.{ x, w, eps.arr }, 3) else mlx.mlx_vector_array_new_data(&.{ x, w }, 2);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try kernel(if (epsilon != null) 2 else @intFromBool(cols != 1)), iv, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try kernel(if (epsilon != null) 2 else @intFromBool(cols != 1)), iv, acq.cfg, s));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));

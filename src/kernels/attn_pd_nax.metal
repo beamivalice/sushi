@@ -82,80 +82,94 @@ int kb = k_begin / BK;
 if (SW > 0) kb = metal::max(kb, metal::max(0, q_lo - SW + 1 - koff) / BK);
 const int kb_min_causal = metal::max(0, q_lo - koff) / BK;
 
-for (; kb < kb_lim; kb++) {
-  const int c0 = kb * BK;
-  const int rows_k = metal::min(BK, kL - c0);
-  const bool full_k = rows_k == BK;
-  ffrag S[TK];
-  SUSHI_UNROLL for (short i = 0; i < TK; ++i) S[i] = ffrag(0.0f);
-  SUSHI_UNROLL for (short ik = 0; ik < TK; ik += 2) {
-    const int kr = c0 + ik * 16 + cc.y;
-    const device T* K0 = Kp + (long)metal::min(kr, kL - 1) * ldk + cc.x;
-    const device T* K1 = Kp + (long)metal::min(kr + 8, kL - 1) * ldk + cc.x;
-    const device T* K2 = Kp + (long)metal::min(kr + 16, kL - 1) * ldk + cc.x;
-    const device T* K3 = Kp + (long)metal::min(kr + 24, kL - 1) * ldk + cc.x;
-#pragma clang loop unroll_count(4)
-    for (short d = 0; d < TDK; ++d) {
-      tfrag qf, k0f, k1f;
-      SushiNax::load2(qf, Q0 + d * 16, Q1 + d * 16);
-      SushiNax::load2(k0f, K0 + d * 16, K1 + d * 16);
-      SushiNax::load2(k1f, K2 + d * 16, K3 + d * 16);
-      SushiNax::mma<float, T, T, false, true>(S[ik], S[ik + 1], qf, k0f, k1f);
-    }
-  }
-  SUSHI_UNROLL for (short i = 0; i < TK; ++i) S[i] *= scale_log2e;
+#define ATTN_PD_NAX_KTILE(LOCKSTEP, FAST_INTERIOR) \
+  do { \
+    const int c0 = kb * BK; \
+    ffrag S[TK]; \
+    SUSHI_UNROLL for (short i = 0; i < TK; ++i) S[i] = ffrag(0.0f); \
+    SUSHI_UNROLL for (short ik = 0; ik < TK; ik += 2) { \
+      const int kr = c0 + ik * 16 + cc.y; \
+      const device T* K0 = Kp + (long)((FAST_INTERIOR) ? kr : metal::min(kr, kL - 1)) * ldk + cc.x; \
+      const device T* K1 = Kp + (long)((FAST_INTERIOR) ? (kr + 8) : metal::min(kr + 8, kL - 1)) * ldk + cc.x; \
+      const device T* K2 = Kp + (long)((FAST_INTERIOR) ? (kr + 16) : metal::min(kr + 16, kL - 1)) * ldk + cc.x; \
+      const device T* K3 = Kp + (long)((FAST_INTERIOR) ? (kr + 24) : metal::min(kr + 24, kL - 1)) * ldk + cc.x; \
+      _Pragma("clang loop unroll_count(4)") \
+      for (short d = 0; d < TDK; ++d) { \
+        tfrag qf, k0f, k1f; \
+        SushiNax::load2(qf, Q0 + d * 16, Q1 + d * 16); \
+        SushiNax::load2(k0f, K0 + d * 16, K1 + d * 16); \
+        SushiNax::load2(k1f, K2 + d * 16, K3 + d * 16); \
+        SushiNax::mma<float, T, T, false, true>(S[ik], S[ik + 1], qf, k0f, k1f); \
+      } \
+    } \
+    SUSHI_UNROLL for (short i = 0; i < TK; ++i) S[i] *= scale_log2e; \
+    if (!(FAST_INTERIOR)) { \
+      const int rows_k = metal::min(BK, kL - c0); \
+      const bool full_k = rows_k == BK; \
+      const bool need_causal = kb >= kb_min_causal; \
+      const bool need_band = (!(LOCKSTEP)) && (koff + c0 <= q_hi - SW); \
+      if (!full_k || need_causal || need_band) { \
+        SUSHI_UNROLL for (short ik = 0; ik < TK; ++ik) SUSHI_UNROLL for (short j = 0; j < 8; ++j) { \
+          const int col = c0 + ik * 16 + cc.x + (j % 4); \
+          const int col_abs = koff + col; \
+          const int ra = (j < 4) ? r_abs0 : r_abs1; \
+          if (col >= kL || ra < col_abs || (!(LOCKSTEP) && (ra - col_abs) >= SW)) S[ik][j] = -INFINITY; \
+        } \
+      } \
+    } \
+    float2 nm = mx_s; \
+    SUSHI_UNROLL for (short ik = 0; ik < TK; ++ik) SUSHI_UNROLL for (short r = 0; r < 2; ++r) { \
+      float t = metal::max(metal::max(S[ik][r * 4], S[ik][r * 4 + 1]), metal::max(S[ik][r * 4 + 2], S[ik][r * 4 + 3])); \
+      t = metal::max(t, metal::simd_shuffle_xor(t, ushort(1))); \
+      t = metal::max(t, metal::simd_shuffle_xor(t, ushort(8))); \
+      nm[r] = metal::max(nm[r], t); \
+    } \
+    SUSHI_UNROLL for (short ik = 0; ik < TK; ++ik) SUSHI_UNROLL for (short j = 0; j < 8; ++j) \
+      S[ik][j] = metal::exp2(S[ik][j] - nm[j / 4]); \
+    float2 rs = float2(0.0f); \
+    SUSHI_UNROLL for (short ik = 0; ik < TK; ++ik) SUSHI_UNROLL for (short r = 0; r < 2; ++r) { \
+      float t = (S[ik][r * 4] + S[ik][r * 4 + 1]) + (S[ik][r * 4 + 2] + S[ik][r * 4 + 3]); \
+      t += metal::simd_shuffle_xor(t, ushort(1)); \
+      t += metal::simd_shuffle_xor(t, ushort(8)); \
+      rs[r] += t; \
+    } \
+    const float2 fac = metal::exp2(mx_s - nm); \
+    mx_s = nm; \
+    sm_s = sm_s * fac + rs; \
+    SUSHI_UNROLL for (short d = 0; d < TDV; ++d) SUSHI_UNROLL for (short j = 0; j < 8; ++j) O[d][j] *= fac[j / 4]; \
+    metal::vec<half, 8> ph[TK]; \
+    SUSHI_UNROLL for (short ik = 0; ik < TK; ++ik) SUSHI_UNROLL for (short j = 0; j < 8; ++j) ph[ik][j] = half(S[ik][j]); \
+    metal::simdgroup_barrier(metal::mem_flags::mem_none); \
+    SUSHI_UNROLL for (short d = 0; d < TDV; d += 2) { \
+      if ((LOCKSTEP) && d == TDV / 2) metal::threadgroup_barrier(metal::mem_flags::mem_none); \
+      SUSHI_UNROLL for (short ik = 0; ik < TK; ++ik) { \
+        const int vr = c0 + ik * 16 + cc.y; \
+        const device T* V0 = Vp + (long)((FAST_INTERIOR) ? vr : metal::min(vr, kL - 1)) * ldv + cc.x + d * 16; \
+        const device T* V1 = Vp + (long)((FAST_INTERIOR) ? (vr + 8) : metal::min(vr + 8, kL - 1)) * ldv + cc.x + d * 16; \
+        tfrag v0f, v1f; \
+        SushiNax::load2(v0f, V0, V1); \
+        SushiNax::load2(v1f, V0 + 16, V1 + 16); \
+        SushiNax::mma<float, half, T, false, false>(O[d], O[d + 1], ph[ik], v0f, v1f); \
+      } \
+    } \
+  } while (0)
 
-  // kL remainder + causal + sliding band, element-wise in cache coordinates.
-  const bool need_causal = kb >= kb_min_causal;
-  const bool need_band = (SW > 0) && (koff + c0 <= q_hi - SW);
-  if (!full_k || need_causal || need_band) {
-    SUSHI_UNROLL for (short ik = 0; ik < TK; ++ik) SUSHI_UNROLL for (short j = 0; j < 8; ++j) {
-      const int col = c0 + ik * 16 + cc.x + (j % 4);
-      const int col_abs = koff + col;
-      const int ra = (j < 4) ? r_abs0 : r_abs1;
-      if (col >= kL || ra < col_abs || (SW > 0 && (ra - col_abs) >= SW)) S[ik][j] = -INFINITY;
-    }
+if (lockstep) {
+  // Dispatch-uniform global causal path: peel interior K-tiles (guaranteed full_k && !need_causal
+  // && !need_band) to eliminate per-tile min clamps, masking branches, and runtime lockstep checks.
+  const int kb_fast_lim = metal::min(kb_lim, metal::min(kL / BK, kb_min_causal));
+  for (; kb < kb_fast_lim; kb++) {
+    ATTN_PD_NAX_KTILE(1, 1);
   }
-
-  float2 nm = mx_s;
-  SUSHI_UNROLL for (short ik = 0; ik < TK; ++ik) SUSHI_UNROLL for (short r = 0; r < 2; ++r) {
-    float t = metal::max(metal::max(S[ik][r * 4], S[ik][r * 4 + 1]), metal::max(S[ik][r * 4 + 2], S[ik][r * 4 + 3]));
-    t = metal::max(t, metal::simd_shuffle_xor(t, ushort(1)));
-    t = metal::max(t, metal::simd_shuffle_xor(t, ushort(8)));
-    nm[r] = metal::max(nm[r], t);
+  for (; kb < kb_lim; kb++) {
+    ATTN_PD_NAX_KTILE(1, 0);
   }
-  SUSHI_UNROLL for (short ik = 0; ik < TK; ++ik) SUSHI_UNROLL for (short j = 0; j < 8; ++j)
-    S[ik][j] = metal::exp2(S[ik][j] - nm[j / 4]);
-  float2 rs = float2(0.0f);
-  SUSHI_UNROLL for (short ik = 0; ik < TK; ++ik) SUSHI_UNROLL for (short r = 0; r < 2; ++r) {
-    float t = (S[ik][r * 4] + S[ik][r * 4 + 1]) + (S[ik][r * 4 + 2] + S[ik][r * 4 + 3]);
-    t += metal::simd_shuffle_xor(t, ushort(1));
-    t += metal::simd_shuffle_xor(t, ushort(8));
-    rs[r] += t;
-  }
-  const float2 fac = metal::exp2(mx_s - nm);
-  mx_s = nm;
-  sm_s = sm_s * fac + rs;
-  SUSHI_UNROLL for (short d = 0; d < TDV; ++d) SUSHI_UNROLL for (short j = 0; j < 8; ++j) O[d][j] *= fac[j / 4];
-
-  // O += P @ V with P in f16: P is in [0, 1], where f16 keeps 11 bits to bf16's 8 (a float P operand
-  // is truncated by the relaxed matmul).
-  metal::vec<half, 8> ph[TK];
-  SUSHI_UNROLL for (short ik = 0; ik < TK; ++ik) SUSHI_UNROLL for (short j = 0; j < 8; ++j) ph[ik][j] = half(S[ik][j]);
-  metal::simdgroup_barrier(metal::mem_flags::mem_none);
-  SUSHI_UNROLL for (short d = 0; d < TDV; d += 2) {
-    if (lockstep && d == TDV / 2) metal::threadgroup_barrier(metal::mem_flags::mem_none);
-    SUSHI_UNROLL for (short ik = 0; ik < TK; ++ik) {
-      const int vr = c0 + ik * 16 + cc.y;
-      const device T* V0 = Vp + (long)metal::min(vr, kL - 1) * ldv + cc.x + d * 16;
-      const device T* V1 = Vp + (long)metal::min(vr + 8, kL - 1) * ldv + cc.x + d * 16;
-      tfrag v0f, v1f;
-      SushiNax::load2(v0f, V0, V1);
-      SushiNax::load2(v1f, V0 + 16, V1 + 16);
-      SushiNax::mma<float, half, T, false, false>(O[d], O[d + 1], ph[ik], v0f, v1f);
-    }
+} else {
+  for (; kb < kb_lim; kb++) {
+    ATTN_PD_NAX_KTILE(0, 0);
   }
 }
+#undef ATTN_PD_NAX_KTILE
 
 // Final chunk: normalize + store bf16. Mid chunk: the raw fp32 state for the next dispatch.
 SUSHI_UNROLL for (short r = 0; r < 2; ++r) {

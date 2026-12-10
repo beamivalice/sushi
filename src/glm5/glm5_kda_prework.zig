@@ -1,6 +1,8 @@
 //! Parallel GLM KDA prework; recurrence and output normalization remain separate.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const metal_def = @import("../metal_def.zig");
+const side_cache = @import("sushi_exl3").side_cache;
 const unary = @import("glm5_kda_fused.zig");
 const Arr = mlx.mlx_array;
 pub const Inputs = struct {
@@ -78,25 +80,40 @@ pub fn applyTree(s: mlx.mlx_stream, in: Inputs, parents: []const i32) !?TreeResu
     const window_ids = mlx.mlx_array_new_data(&windows, &[_]c_int{rows * 4}, 1, .int32);
     defer _ = mlx.mlx_array_free(window_ids);
     const mode = (try unary.unaryModes(s)) orelse return null;
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    for ([_]mlx.mlx_dtype{ .bfloat16, .bfloat16, .bfloat16, .float32 }) |dtype| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, rows, in.heads, 128 }, 4, dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, rows, in.heads }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128 * in.heads, rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", in.heads));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HAS_CONV", @intFromBool(in.conv_state != null)));
-    inline for (.{ "SIG_B", "SIG_F", "EXP_F", "RSQ_F" }, .{ mode.sig_b, mode.sig_f, mode.exp_f, mode.rsq_f }) |name, value| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, name, @intFromBool(value)));
-    const length = mlx.mlx_array_new_int(rows);
-    defer _ = mlx.mlx_array_free(length);
+    const s4 = [_]c_int{ 1, rows, in.heads, 128 };
+    const s3 = [_]c_int{ 1, rows, in.heads };
+    const acq = try prework_tree_cfgs.acquire(
+        &.{
+            .{ .shape = &s4, .dt = .bfloat16 },
+            .{ .shape = &s4, .dt = .bfloat16 },
+            .{ .shape = &s4, .dt = .bfloat16 },
+            .{ .shape = &s4, .dt = .float32 },
+            .{ .shape = &s3, .dt = .bfloat16 },
+        },
+        .{ @intCast(128 * in.heads), @intCast(rows), 1 },
+        .{ 128, 1, 1 },
+        &.{
+            .{ .name = "H", .v = in.heads },
+            .{ .name = "HAS_CONV", .v = @intFromBool(in.conv_state != null) },
+            .{ .name = "SIG_B", .v = @intFromBool(mode.sig_b) },
+            .{ .name = "SIG_F", .v = @intFromBool(mode.sig_f) },
+            .{ .name = "EXP_F", .v = @intFromBool(mode.exp_f) },
+            .{ .name = "RSQ_F", .v = @intFromBool(mode.rsq_f) },
+        },
+        &.{.{ .name = "T", .dt = .bfloat16 }},
+    );
+    defer acq.release();
+    const length_ref = try getPreworkLen(s, rows);
+    defer if (length_ref.owned) {
+        _ = mlx.mlx_array_free(length_ref.arr);
+    };
     const constants = mlx.mlx_array_new_data(&[_]f32{ 1 / @sqrt(@as(f32, 128)), 1e-6, in.lower, 0 }, &[_]c_int{4}, 1, .float32);
     defer _ = mlx.mlx_array_free(constants);
-    const iv = mlx.mlx_vector_array_new_data(&.{ in.qkv, in.a, in.beta, in.conv_weight, in.exp_a, in.dt_bias, in.conv_state orelse in.qkv, length, constants, window_ids }, 10);
+    const iv = mlx.mlx_vector_array_new_data(&.{ in.qkv, in.a, in.beta, in.conv_weight, in.exp_a, in.dt_bias, in.conv_state orelse in.qkv, length_ref.arr, constants, window_ids }, 10);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try getTreeKernel(), iv, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try getTreeKernel(), iv, acq.cfg, s));
     var arrays: [5]Arr = undefined;
     var made: usize = 0;
     errdefer for (arrays[0..made]) |a| {
@@ -110,6 +127,21 @@ pub fn applyTree(s: mlx.mlx_stream, in: Inputs, parents: []const i32) !?TreeResu
     tree_count += 1;
     return .{ .q = arrays[0], .k = arrays[1], .v = arrays[2], .decay = arrays[3], .beta = arrays[4] };
 }
+var prework_tree_cfgs: metal_def.CfgCache = .{};
+var prework_cfgs: metal_def.CfgCache = .{};
+var prework_len_cache: side_cache.SideCache(c_int, 8) = .{};
+
+const ScalarRef = struct { arr: Arr, owned: bool };
+
+fn getPreworkLen(s: mlx.mlx_stream, rows: c_int) !ScalarRef {
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    if (prework_len_cache.get(side, rows)) |arr| return .{ .arr = arr, .owned = false };
+    if (mlx.engine.dryOn()) return .{ .arr = mlx.mlx_array_new_int(rows), .owned = true };
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    return .{ .arr = try prework_len_cache.put(side, rows, mlx.mlx_array_new_int(rows)), .owned = false };
+}
+
 var count: usize = 0;
 var force_reference_for_tests = false;
 pub fn forceReferenceForTest(on: bool) void {
@@ -280,23 +312,39 @@ pub fn apply(s: mlx.mlx_stream, in: Inputs) !?Result {
         !std.mem.eql(c_int, &.{width}, mlx.getShape(in.dt_bias)) or mlx.mlx_array_dtype(in.dt_bias) != .float32) return null;
     if (in.conv_state) |a| if (a.ctx == null or mlx.mlx_array_dtype(a) != .bfloat16 or !std.mem.eql(c_int, &.{ 1, 3, 3 * width }, mlx.getShape(a))) return null;
     const mode = (try unary.unaryModes(s)) orelse return null;
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    for ([_]mlx.mlx_dtype{ .bfloat16, .bfloat16, .bfloat16, .float32 }) |dtype| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, rows, in.heads, 128 }, 4, dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, rows, in.heads }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, 3, 3 * width }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128 * in.heads, rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", in.heads));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HAS_CONV", @intFromBool(in.conv_state != null)));
-    inline for (.{ "SIG_B", "SIG_F", "EXP_F", "RSQ_F" }, .{ mode.sig_b, mode.sig_f, mode.exp_f, mode.rsq_f }) |name, value| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, name, @intFromBool(value)));
-    const length = mlx.mlx_array_new_int(rows);
-    defer _ = mlx.mlx_array_free(length);
+    const s4 = [_]c_int{ 1, rows, in.heads, 128 };
+    const s3 = [_]c_int{ 1, rows, in.heads };
+    const sc3 = [_]c_int{ 1, 3, 3 * width };
+    const acq = try prework_cfgs.acquire(
+        &.{
+            .{ .shape = &s4, .dt = .bfloat16 },
+            .{ .shape = &s4, .dt = .bfloat16 },
+            .{ .shape = &s4, .dt = .bfloat16 },
+            .{ .shape = &s4, .dt = .float32 },
+            .{ .shape = &s3, .dt = .bfloat16 },
+            .{ .shape = &sc3, .dt = .bfloat16 },
+        },
+        .{ @intCast(128 * in.heads), @intCast(rows), 1 },
+        .{ 128, 1, 1 },
+        &.{
+            .{ .name = "H", .v = in.heads },
+            .{ .name = "HAS_CONV", .v = @intFromBool(in.conv_state != null) },
+            .{ .name = "SIG_B", .v = @intFromBool(mode.sig_b) },
+            .{ .name = "SIG_F", .v = @intFromBool(mode.sig_f) },
+            .{ .name = "EXP_F", .v = @intFromBool(mode.exp_f) },
+            .{ .name = "RSQ_F", .v = @intFromBool(mode.rsq_f) },
+        },
+        &.{.{ .name = "T", .dt = .bfloat16 }},
+    );
+    defer acq.release();
+    const length_ref = try getPreworkLen(s, rows);
+    defer if (length_ref.owned) {
+        _ = mlx.mlx_array_free(length_ref.arr);
+    };
     // constants[3] is added to a copied tail row, and -0.0 keeps the sign of a zero as `materializedOwnedCopy` does.
     const constants = mlx.mlx_array_new_data(&[_]f32{ 1 / @sqrt(@as(f32, 128)), 1e-6, in.lower, -0.0 }, &[_]c_int{4}, 1, .float32);
     defer _ = mlx.mlx_array_free(constants);
-    const rest = [_]Arr{ in.a, in.beta, in.conv_weight, in.exp_a, in.dt_bias, in.conv_state orelse sources[0], length, constants };
+    const rest = [_]Arr{ in.a, in.beta, in.conv_weight, in.exp_a, in.dt_bias, in.conv_state orelse sources[0], length_ref.arr, constants };
     var args: [3 + rest.len]Arr = undefined;
     @memcpy(args[0..sources.len], sources);
     @memcpy(args[sources.len..][0..rest.len], &rest);
@@ -304,7 +352,7 @@ pub fn apply(s: mlx.mlx_stream, in: Inputs) !?Result {
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try getKernel(split), iv, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try getKernel(split), iv, acq.cfg, s));
     var arrays: [6]Arr = undefined;
     var made: usize = 0;
     errdefer for (arrays[0..made]) |a| {

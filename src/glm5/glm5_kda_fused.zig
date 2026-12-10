@@ -2,6 +2,8 @@
 //! Adapted from oMLX 6745c39c (Apache-2.0); sigmoid expressions derive from MLX (MIT).
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const metal_def = @import("../metal_def.zig");
+const side_cache = @import("sushi_exl3").side_cache;
 const Arr = mlx.mlx_array;
 const HEADER: [:0]const u8 =
     \\#include <metal_stdlib>
@@ -476,6 +478,21 @@ pub fn step(s: mlx.mlx_stream, in: Inputs) !?Result {
 }
 
 var post_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var post_cfgs: metal_def.CfgCache = .{};
+var post_quant_cfgs: metal_def.CfgCache = .{};
+var post_eps_cache: side_cache.SideCache(u32, 4) = .{};
+
+const ScalarRef = struct { arr: Arr, owned: bool };
+
+fn getKdaPostEps(s: mlx.mlx_stream, epsilon: f32) !ScalarRef {
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    const key: u32 = @bitCast(epsilon);
+    if (post_eps_cache.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
+    if (mlx.engine.dryOn()) return .{ .arr = mlx.mlx_array_new_data(&epsilon, &.{1}, 1, .float32), .owned = true };
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    return .{ .arr = try post_eps_cache.put(side, key, mlx.mlx_array_new_data(&epsilon, &.{1}, 1, .float32)), .owned = false };
+}
 var post_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var post_calls: usize = 0;
 var post_quant_calls: usize = 0;
@@ -535,20 +552,23 @@ pub fn post(s: mlx.mlx_stream, y: Arr, gate: Arr, norm: Arr, epsilon: f32) !?Arr
         if (k.ctx == null) return error.MetalKernelCompileFailed;
         post_kernel = k;
     }
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SIG_F", @intFromBool(mode.sig_f)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RSQ_F", @intFromBool(mode.rsq_f)));
-    const eps = mlx.mlx_array_new_data(&epsilon, &.{1}, 1, .float32);
-    defer _ = mlx.mlx_array_free(eps);
-    const inputs = mlx.mlx_vector_array_new_data(&.{ y, gate, norm, eps }, 4);
+    const acq = try post_cfgs.acquire(
+        &.{.{ .shape = sh, .dt = .bfloat16 }},
+        .{ @intCast(grid), 1, 1 },
+        .{ 32, 1, 1 },
+        &.{ .{ .name = "SIG_F", .v = @intFromBool(mode.sig_f) }, .{ .name = "RSQ_F", .v = @intFromBool(mode.rsq_f) } },
+        &.{},
+    );
+    defer acq.release();
+    const eps = try getKdaPostEps(s, epsilon);
+    defer if (eps.owned) {
+        _ = mlx.mlx_array_free(eps.arr);
+    };
+    const inputs = mlx.mlx_vector_array_new_data(&.{ y, gate, norm, eps.arr }, 4);
     defer _ = mlx.mlx_vector_array_free(inputs);
     var outputs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, post_kernel.?, inputs, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, post_kernel.?, inputs, acq.cfg, s));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
@@ -696,27 +716,35 @@ fn postQuantRun(s: mlx.mlx_stream, y: Arr, gate: Arr, norm: Arr, epsilon: f32, c
         if (mk.ctx == null) return error.MetalKernelCompileFailed;
         post_quant_kernel = mk;
     }
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    if (with_qsum) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, k }, 2, .int8));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, 2 * heads }, 2, .float32));
-    } else {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rpad, k }, 3, .int8));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rpad, heads }, 3, .float32));
-    }
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, rpad, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SIG_F", @intFromBool(mode.sig_f)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RSQ_F", @intFromBool(mode.rsq_f)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WITH_QSUM", @intFromBool(with_qsum)));
-    const eps = mlx.mlx_array_new_data(&epsilon, &.{1}, 1, .float32);
-    defer _ = mlx.mlx_array_free(eps);
-    const inputs = mlx.mlx_vector_array_new_data(&.{ y, gate, norm, eps }, 4);
+    const s_q2 = [_]c_int{ rpad, k };
+    const s_s2 = [_]c_int{ rpad, 2 * heads };
+    const s_q3 = [_]c_int{ 1, rpad, k };
+    const s_s3 = [_]c_int{ 1, rpad, heads };
+    const outs = if (with_qsum)
+        [_]metal_def.OutSpec{ .{ .shape = &s_q2, .dt = .int8 }, .{ .shape = &s_s2, .dt = .float32 } }
+    else
+        [_]metal_def.OutSpec{ .{ .shape = &s_q3, .dt = .int8 }, .{ .shape = &s_s3, .dt = .float32 } };
+    const acq = try post_quant_cfgs.acquire(
+        &outs,
+        .{ @intCast(grid_x), @intCast(rpad), 1 },
+        .{ 32, 1, 1 },
+        &.{
+            .{ .name = "SIG_F", .v = @intFromBool(mode.sig_f) },
+            .{ .name = "RSQ_F", .v = @intFromBool(mode.rsq_f) },
+            .{ .name = "WITH_QSUM", .v = @intFromBool(with_qsum) },
+        },
+        &.{},
+    );
+    defer acq.release();
+    const eps = try getKdaPostEps(s, epsilon);
+    defer if (eps.owned) {
+        _ = mlx.mlx_array_free(eps.arr);
+    };
+    const inputs = mlx.mlx_vector_array_new_data(&.{ y, gate, norm, eps.arr }, 4);
     defer _ = mlx.mlx_vector_array_free(inputs);
     var outputs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, post_quant_kernel.?, inputs, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, post_quant_kernel.?, inputs, acq.cfg, s));
     var xq = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(xq);
     var xs = mlx.mlx_array_new();
@@ -822,12 +850,18 @@ test "GLM SIMD KDA, prework and router arms serve GPUs without NAX" {
     const exp_a = try ops.ones(&.{1}, .float32);
     const dt_bias = try ops.zeros(&.{d}, .float32);
     const body = (try step(s, .{
-        .qkv = try ops.zeros(&.{ 1, 1, 3 * d }, .bfloat16), .beta = try ops.zeros(&.{ 1, 1, 1 }, .bfloat16),
-        .a = try ops.zeros(&.{ 1, 1, d }, .bfloat16),       .gate = try ops.zeros(&.{ 1, 1, d }, .bfloat16),
-        .conv_weight = conv,                                .exp_a = exp_a,
-        .dt_bias = dt_bias,                                 .norm = try ops.ones(&.{128}, .bfloat16),
-        .conv_state = try ops.zeros(&.{ 1, 3, 3 * d }, .bfloat16), .state = try ops.zeros(&.{ 1, 1, 128, 128 }, .float32),
-        .heads = 1,                                         .norm_eps = 1e-5,
+        .qkv = try ops.zeros(&.{ 1, 1, 3 * d }, .bfloat16),
+        .beta = try ops.zeros(&.{ 1, 1, 1 }, .bfloat16),
+        .a = try ops.zeros(&.{ 1, 1, d }, .bfloat16),
+        .gate = try ops.zeros(&.{ 1, 1, d }, .bfloat16),
+        .conv_weight = conv,
+        .exp_a = exp_a,
+        .dt_bias = dt_bias,
+        .norm = try ops.ones(&.{128}, .bfloat16),
+        .conv_state = try ops.zeros(&.{ 1, 3, 3 * d }, .bfloat16),
+        .state = try ops.zeros(&.{ 1, 1, 128, 128 }, .float32),
+        .heads = 1,
+        .norm_eps = 1e-5,
         .lower = -5,
     })) orelse return error.TestExpectedFusedKda;
     body.deinit();

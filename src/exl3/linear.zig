@@ -9,6 +9,7 @@ const device = @import("sushi_device");
 const exl3 = @import("expert_exl3.zig");
 const kernels = @import("expert_exl3_kernels.zig");
 const project_rows = @import("project_rows.zig");
+const project_rows_dispatch = @import("project_rows_dispatch.zig");
 const trunk_gemm = @import("trunk_gemm.zig");
 const root = @import("root.zig");
 
@@ -319,7 +320,11 @@ pub const Geo = struct {
 
     const Key = struct { shape: [4]c_int = @splat(0), dtype: mlx.mlx_dtype = .uint16, bounds: ?[3]c_int = null, nax: bool = false, exact: bool = true, smat_force: ?bool = null };
 
-    pub const Row = struct { g: project_rows.RowsGeom, pin: project_rows.PinnedCfg };
+    pub const Row = struct {
+        g: project_rows.RowsGeom,
+        pin: project_rows.PinnedCfg,
+        counted: project_rows_dispatch.PinnedCounted = .{},
+    };
 
     /// `trellis` is `[1, in/16, out/16, n]`; `bounds` are the segment bounds of a stacked bank. `mode.exact` picks the
     /// arm a row count runs on, so the geo serves only launches of that `exact` (`linearGeo` declines the others). A
@@ -339,7 +344,12 @@ pub const Geo = struct {
         for (&geo.rows, 1..) |*slot, rows| {
             const g = project_rows.rowsGeometry(in, out, @intCast(rows), 1, ts[3], .{ .exact = mode.exact });
             if (rows > project_rows.geomRowsMax(g)) continue;
-            slot.* = .{ .g = g, .pin = try project_rows.pinCfg(.{ .in_dim = in, .out_dim = out, .rows = @intCast(rows), .groups = 1, .n = rate.n, .out_dt = .bfloat16 }, g, bounds) };
+            const l: project_rows.RowsLaunch = .{ .in_dim = in, .out_dim = out, .rows = @intCast(rows), .groups = 1, .n = rate.n, .out_dt = .bfloat16 };
+            slot.* = .{
+                .g = g,
+                .pin = try project_rows.pinCfg(l, g, bounds),
+                .counted = try project_rows_dispatch.pinCountedCfg(l, g, bounds),
+            };
         }
         return geo;
     }
@@ -386,7 +396,11 @@ pub fn linearGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, p: root.Proj,
         l.in_dt = .bfloat16;
         l.out_dt = .float32;
     }
-    if (try project_rows.tryCountedBf16(s, x, p.trellis, p.suh, p.svh, l, r.g, @splat(l.out_dim))) |y| return y;
+    if (geo.key.bounds == null) {
+        if (try project_rows_dispatch.tryPinnedCountedBf16(s, x, p.trellis, p.suh, p.svh, r.g, dec, r.counted, opts.rows.out_f32)) |y| return y;
+    } else {
+        if (try project_rows.tryCountedBf16(s, x, p.trellis, p.suh, p.svh, l, r.g, @splat(l.out_dim))) |y| return y;
+    }
     return try project_rows.launchRows(s, x, p.trellis, p.suh, p.svh, l, r.g, try project_rows.rowsKernel(r.g), null, if (opts.rows.out_f32) null else r.pin);
 }
 
@@ -433,7 +447,10 @@ pub fn linearSharedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, sh: Sha
         l.in_dt = .bfloat16;
         l.out_dt = .float32;
     }
-    const y = (try project_rows.tryCountedBf16(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, l, r.g, bounds)) orelse
+    const y = (if (geo.key.bounds != null and std.mem.eql(c_int, &geo.key.bounds.?, &bounds))
+        try project_rows_dispatch.tryPinnedCountedBf16(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, r.g, dec, r.counted, opts.rows.out_f32)
+    else
+        try project_rows.tryCountedBf16(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, l, r.g, bounds)) orelse
         try project_rows.launchRows(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, l, r.g, try project_rows.rowsKernel(r.g), bounds, if (opts.rows.out_f32) null else r.pin);
     defer _ = mlx.mlx_array_free(y);
     var flat = mlx.mlx_array_new();
@@ -945,7 +962,7 @@ const Host = struct {
                             exl3.f16BitsToF32(tile[r * 16 + 6]), exl3.f16BitsToF32(tile[r * 16 + 7]),
                         };
                         const hi: @Vector(8, f32) = .{
-                            exl3.f16BitsToF32(tile[r * 16 + 8]), exl3.f16BitsToF32(tile[r * 16 + 9]),
+                            exl3.f16BitsToF32(tile[r * 16 + 8]),  exl3.f16BitsToF32(tile[r * 16 + 9]),
                             exl3.f16BitsToF32(tile[r * 16 + 10]), exl3.f16BitsToF32(tile[r * 16 + 11]),
                             exl3.f16BitsToF32(tile[r * 16 + 12]), exl3.f16BitsToF32(tile[r * 16 + 13]),
                             exl3.f16BitsToF32(tile[r * 16 + 14]), exl3.f16BitsToF32(tile[r * 16 + 15]),
@@ -3097,5 +3114,70 @@ test "exl3 linear: decodeDense vectorized tile cast and scale match scalar refer
             for (row, svh) |*v, sv| v.* *= su * exl3.f16BitsToF32(sv);
         }
         for (want, got) |w_v, g_v| try t.expectEqual(@as(u32, @bitCast(w_v)), @as(u32, @bitCast(g_v)));
+    }
+}
+
+test "exl3 linearGeo: pinned counted path hits for decode rows 1..3 and matches unpinned linearWith bit for bit" {
+    const t = std.testing;
+    if (!@hasDecl(mlx, "engine")) return;
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer {
+        kernels.setDecodeParams(.mul1);
+        mlx.engine.enabled = was;
+    }
+    const es = mlx.engine.stream();
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xC0071ED);
+    const rnd = prng.random();
+    const dec = exl3.Decode.mul1;
+
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const in_dim: usize = 512;
+    const out_dim: usize = 512;
+    const rate_n: usize = 48;
+    var h = try Host.init(alloc, rnd, 1, in_dim, out_dim, rate_n);
+    defer h.deinit();
+    const geo = try Geo.init(h.p.trellis, null, .{ .exact = true });
+
+    for ([_]usize{ 1, 2, 3 }) |rows| {
+        const xb = try alloc.alloc(u16, rows * in_dim);
+        for (xb) |*b| b.* = bf16Bits((rnd.float(f32) * 2 - 1) * 2.5);
+        const x = try host_side.made(mlx.mlx_array_new_data(xb.ptr, &.{ @intCast(rows), @intCast(in_dim) }, 2, .bfloat16));
+        defer _ = mlx.mlx_array_free(x);
+
+        inline for (.{ false, true }) |out_f32| {
+            const opts: Opts = .{ .rows = .{ .exact = true, .out_f32 = out_f32 } };
+            const hits0 = project_rows_dispatch.pinned_counted_hits;
+            const y_pin = (try linearGeo(es, x, @intCast(rows), h.p, &geo, dec, opts)) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(y_pin);
+            const hits1 = project_rows_dispatch.pinned_counted_hits;
+            if (geo.row(@intCast(rows)).?.counted.blocks > 0) {
+                try t.expectEqual(hits0 + 1, hits1);
+            }
+            const y_ref = try linearWith(es, x, h.p, dec, opts);
+            defer _ = mlx.mlx_array_free(y_ref);
+
+            const ev = mlx.mlx_vector_array_new_data(&.{ y_pin, y_ref }, 2);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+
+            const n = rows * out_dim;
+            if (out_f32) {
+                const a = (mlx.mlx_array_data_float32(y_pin) orelse return error.Unreadable)[0..n];
+                const b = (mlx.mlx_array_data_float32(y_ref) orelse return error.Unreadable)[0..n];
+                for (a, b) |av, bv| try t.expectEqual(@as(u32, @bitCast(bv)), @as(u32, @bitCast(av)));
+            } else {
+                const a = (mlx.mlx_array_data_bfloat16(y_pin) orelse return error.Unreadable)[0..n];
+                const b = (mlx.mlx_array_data_bfloat16(y_ref) orelse return error.Unreadable)[0..n];
+                try t.expectEqualSlices(u16, b, a);
+            }
+        }
     }
 }

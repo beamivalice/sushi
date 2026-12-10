@@ -2,6 +2,8 @@
 //! latent is BF16, kv8 or kv6 as the request asks (`State.latent_bits`).
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const metal_def = @import("../metal_def.zig");
+const side_cache = @import("sushi_exl3").side_cache;
 const mlx_pages = @import("../mlx_pages.zig");
 const latent_store = @import("glm5_latent.zig");
 const glm5_bill = @import("glm5_bill.zig");
@@ -488,6 +490,27 @@ fn treeScores(scope: *Scope, pooled: Arr, index_q: Arr, weights: Arr, offset: us
     return treeScoresTail(scope, pooled, nil, 0, index_q, weights, offset, pools);
 }
 
+var tree_scores_cfgs: metal_def.CfgCache = .{};
+var rank_top_cfgs: metal_def.CfgCache = .{};
+var expand_cfgs: metal_def.CfgCache = .{};
+var expand_rows_cfgs: metal_def.CfgCache = .{};
+var tree_scores_rows_cfgs: metal_def.CfgCache = .{};
+var attn_chunk_cfgs: metal_def.CfgCache = .{};
+var attn_merge_cfgs: metal_def.CfgCache = .{};
+var attn_scale_cache: side_cache.SideCache(u32, 8) = .{};
+
+const AttnScalarRef = struct { arr: Arr, owned: bool };
+
+fn getAttnScale(s: mlx.mlx_stream, scale: f32) !AttnScalarRef {
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    const key: u32 = @bitCast(scale);
+    if (attn_scale_cache.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
+    if (mlx.engine.dryOn()) return .{ .arr = mlx.mlx_array_new_float(scale), .owned = true };
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    return .{ .arr = try attn_scale_cache.put(side, key, mlx.mlx_array_new_float(scale)), .owned = false };
+}
+
 /// `tail` nil reads every pool from `pooled`; otherwise pools from `tail_base` on come from `tail`.
 fn treeScoresTail(scope: *Scope, pooled: Arr, tail: Arr, tail_base: c_int, index_q: Arr, weights: Arr, offset: usize, pools: c_int) !Arr {
     const sh = mlx.getShape(index_q);
@@ -495,24 +518,24 @@ fn treeScoresTail(scope: *Scope, pooled: Arr, tail: Arr, tail_base: c_int, index
     if (sh[1] > 32 or sh[2] > 128) return error.InvalidGlmAttentionShape;
     // Non-NAX pipelines can cap this kernel below 512 threads.
     const row_group = @min(rows, if (@import("glm5_model.zig").naxArms()) @as(c_int, 16) else 8);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ rows, pools }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(pools + 31, 32) * 32, rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, row_group, 1));
-    try template(cfg, "J", sh[1]);
-    try template(cfg, "I", sh[2]);
-    try template(cfg, "RT", row_group);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "InT", mlx.mlx_array_dtype(index_q)));
+    const out_sh = [_]c_int{ rows, pools };
+    const acq = try tree_scores_cfgs.acquire(
+        &.{.{ .shape = &out_sh, .dt = .float32 }},
+        .{ @intCast(@divTrunc(pools + 31, 32) * 32), @intCast(rows), 1 },
+        .{ 32, @intCast(row_group), 1 },
+        &.{ .{ .name = "J", .v = sh[1] }, .{ .name = "I", .v = sh[2] }, .{ .name = "RT", .v = row_group } },
+        &.{.{ .name = "InT", .dt = mlx.mlx_array_dtype(index_q) }},
+    );
+    defer acq.release();
     const off = try scope.own(mlx.mlx_array_new_int(@intCast(offset)));
     const count = try scope.own(mlx.mlx_array_new_int(pools));
     const ov = if (tail.ctx == null) blk: {
         const k = try kernelWithHeader(&score_kernel, "sushi_glm_index_scores_tree", &.{ "q", "keys", "weights", "offset", "count" }, &.{"out"}, SCORE, SCORE_HEADER ++ SCORE_KEYS);
-        break :blk try apply(k, &.{ index_q, pooled, weights, off, count }, cfg, scope.s);
+        break :blk try apply(k, &.{ index_q, pooled, weights, off, count }, acq.cfg, scope.s);
     } else blk: {
         const first = try scope.own(mlx.mlx_array_new_int(tail_base));
         const k = try kernelWithHeader(&score_tail_kernel, "sushi_glm_index_scores_tree_tail", &.{ "q", "keys", "tail", "weights", "offset", "count", "tail_base" }, &.{"out"}, SCORE, SCORE_HEADER ++ SCORE_TAIL_KEYS);
-        break :blk try apply(k, &.{ index_q, pooled, tail, weights, off, count, first }, cfg, scope.s);
+        break :blk try apply(k, &.{ index_q, pooled, tail, weights, off, count, first }, acq.cfg, scope.s);
     };
     defer _ = mlx.mlx_vector_array_free(ov);
     tree_score_calls += 1;
@@ -625,15 +648,18 @@ var rank_top_calls: usize = 0;
 fn rankTop(scope: *Scope, scores: Arr, key_bits: u8) !Arr {
     const sh = mlx.getShape(scores);
     if (sh.len != 2 or sh[1] < pool_budget or mlx.mlx_array_dtype(scores) != .float32 or (key_bits != 16 and key_bits != 32)) return error.InvalidGlmAttentionShape;
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ sh[0], pool_budget }, 2, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, sh[0] * 1024, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 1024, 1, 1));
-    try template(cfg, "KB", key_bits);
+    const out_sh = [_]c_int{ sh[0], pool_budget };
+    const acq = try rank_top_cfgs.acquire(
+        &.{.{ .shape = &out_sh, .dt = .uint32 }},
+        .{ @intCast(sh[0] * 1024), 1, 1 },
+        .{ 1024, 1, 1 },
+        &.{.{ .name = "KB", .v = key_bits }},
+        &.{},
+    );
+    defer acq.release();
     const count = try scope.own(mlx.mlx_array_new_int(sh[1]));
     const k = try kernelWithHeader(&rank_kernel, "sushi_glm_rank_top512", &.{ "scores", "count" }, &.{"out"}, RANK, RANK_HEADER);
-    const ov = try apply(k, &.{ scores, count }, cfg, scope.s);
+    const ov = try apply(k, &.{ scores, count }, acq.cfg, scope.s);
     defer _ = mlx.mlx_vector_array_free(ov);
     rank_top_calls += 1;
     if (rank_top_calls == 1) @import("../log.zig").info("[glm-index] ranked top-512 engaged\n", .{});
@@ -656,15 +682,17 @@ pub fn selectChunk(scope: *Scope, state: *const State, index_q: Arr, weights: Ar
     const pools: c_int = @intCast(state.processed / 4);
     const off = try scope.own(mlx.mlx_array_new_int(@intCast(offset)));
     const selected = try selectPools(scope, state, index_q, weights, offset);
-    const ec = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(ec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(ec, &.{ rows, selected_width }, 2, .int32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(ec, rows * selected_width, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(ec, 256, 1, 1));
-    try template(ec, "ROWS", rows);
-    try template(ec, "K", @min(pools, pool_budget));
+    const out_sh = [_]c_int{ rows, selected_width };
+    const acq = try expand_cfgs.acquire(
+        &.{.{ .shape = &out_sh, .dt = .int32 }},
+        .{ @intCast(rows * selected_width), 1, 1 },
+        .{ 256, 1, 1 },
+        &.{ .{ .name = "ROWS", .v = rows }, .{ .name = "K", .v = @min(pools, pool_budget) } },
+        &.{},
+    );
+    defer acq.release();
     const ek = try kernel(&expand_kernel, "sushi_glm_expand_pools", &.{ "selected", "offset" }, &.{"out"}, EXPAND);
-    const ev = try apply(ek, &.{ selected, off }, ec, scope.s);
+    const ev = try apply(ek, &.{ selected, off }, acq.cfg, scope.s);
     defer _ = mlx.mlx_vector_array_free(ev);
     return kernelOutput(scope, ev, 0);
 }
@@ -770,15 +798,17 @@ fn selectGroup(rows: []const SelectRow, members: []const usize, out: []Arr, s: m
     const offset_array = try scope.own(mlx.mlx_array_new_data(&offsets, &.{g}, 1, .uint32));
     const scores = try treeScoresRows(&scope, keys, tail, tail_rows, try stacked(&scope, queries[0..members.len]), try stacked(&scope, weights[0..members.len]), offset_array, pools);
     const pools_top = try partitionTop(&scope, scores, g);
-    const ec = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(ec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(ec, &.{ g, selected_width }, 2, .int32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(ec, g * selected_width, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(ec, 256, 1, 1));
-    try template(ec, "ROWS", g);
-    try template(ec, "K", @min(pools, pool_budget));
+    const out_sh = [_]c_int{ g, selected_width };
+    const acq = try expand_rows_cfgs.acquire(
+        &.{.{ .shape = &out_sh, .dt = .int32 }},
+        .{ @intCast(g * selected_width), 1, 1 },
+        .{ 256, 1, 1 },
+        &.{ .{ .name = "ROWS", .v = g }, .{ .name = "K", .v = @min(pools, pool_budget) } },
+        &.{},
+    );
+    defer acq.release();
     const ek = try kernel(&expand_rows_kernel, "sushi_glm_expand_pools_rows", &.{ "selected", "offsets" }, &.{"out"}, EXPAND_ROWS);
-    const ev = try apply(ek, &.{ pools_top, offset_array }, ec, s);
+    const ev = try apply(ek, &.{ pools_top, offset_array }, acq.cfg, s);
     defer _ = mlx.mlx_vector_array_free(ev);
     const tokens = try kernelOutput(&scope, ev, 0);
     for (members, 0..) |j, k| out[j] = try scope.result(try scope.cut(tokens, @intCast(k), @intCast(k + 1)));
@@ -790,20 +820,19 @@ fn treeScoresRows(scope: *Scope, pooled: Arr, tail: Arr, tail_rows: c_int, index
     const rows = sh[0];
     if (sh[1] > 32 or sh[2] > 128) return error.InvalidGlmAttentionShape;
     const row_group = @min(rows, if (@import("glm5_model.zig").naxArms()) @as(c_int, 16) else 8);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ rows, pools }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(pools + 31, 32) * 32, rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, row_group, 1));
-    try template(cfg, "J", sh[1]);
-    try template(cfg, "I", sh[2]);
-    try template(cfg, "RT", row_group);
-    try template(cfg, "TAIL_ROWS", tail_rows);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "InT", mlx.mlx_array_dtype(index_q)));
+    const out_sh = [_]c_int{ rows, pools };
+    const acq = try tree_scores_rows_cfgs.acquire(
+        &.{.{ .shape = &out_sh, .dt = .float32 }},
+        .{ @intCast(@divTrunc(pools + 31, 32) * 32), @intCast(rows), 1 },
+        .{ 32, @intCast(row_group), 1 },
+        &.{ .{ .name = "J", .v = sh[1] }, .{ .name = "I", .v = sh[2] }, .{ .name = "RT", .v = row_group }, .{ .name = "TAIL_ROWS", .v = tail_rows } },
+        &.{.{ .name = "InT", .dt = mlx.mlx_array_dtype(index_q) }},
+    );
+    defer acq.release();
     const count = try scope.own(mlx.mlx_array_new_int(pools));
     const first = try scope.own(mlx.mlx_array_new_int(pools - tail_rows));
     const k = try kernelWithHeader(&score_rows_kernel, "sushi_glm_index_scores_tree_rows", &.{ "q", "keys", "tail", "weights", "offsets", "count", "tail_base" }, &.{"out"}, SCORE_ROWS, SCORE_HEADER ++ SCORE_ROWS_KEYS);
-    const ov = try apply(k, &.{ index_q, pooled, tail, weights, offsets, count, first }, cfg, scope.s);
+    const ov = try apply(k, &.{ index_q, pooled, tail, weights, offsets, count, first }, acq.cfg, scope.s);
     defer _ = mlx.mlx_vector_array_free(ov);
     return kernelOutput(scope, ov, 0);
 }
@@ -827,18 +856,22 @@ pub fn attentionChunk(scope: *Scope, state: *const State, q: Arr, selected: ?Arr
     const dim = sh[2];
     const off = try scope.own(mlx.mlx_array_new_int(@intCast(offset)));
     const length = try scope.own(mlx.mlx_array_new_int(@intCast(state.processed)));
-    const scaling = try scope.own(mlx.mlx_array_new_float(scale));
+    const scaling_ref = try getAttnScale(scope.s, scale);
+    defer if (scaling_ref.owned) {
+        _ = mlx.mlx_array_free(scaling_ref.arr);
+    };
+    const scaling = scaling_ref.arr;
     const indices = selected orelse try scope.zeros(&.{1}, .int32);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ rows, heads, splits, dim }, 4, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ rows, heads, splits, 2 }, 4, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, heads, rows * splits));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
-    try template(cfg, "H", heads);
-    try template(cfg, "D", dim);
-    try template(cfg, "SPLITS", splits);
-    try template(cfg, "SELECTED", @intFromBool(selected != null));
+    const p_sh = [_]c_int{ rows, heads, splits, dim };
+    const st_sh = [_]c_int{ rows, heads, splits, 2 };
+    const acq = try attn_chunk_cfgs.acquire(
+        &.{ .{ .shape = &p_sh, .dt = .float32 }, .{ .shape = &st_sh, .dt = .float32 } },
+        .{ 32, @intCast(heads), @intCast(rows * splits) },
+        .{ 32, 1, 1 },
+        &.{ .{ .name = "H", .v = heads }, .{ .name = "D", .v = dim }, .{ .name = "SPLITS", .v = splits }, .{ .name = "SELECTED", .v = @intFromBool(selected != null) } },
+        &.{},
+    );
+    defer acq.release();
     var partial: Arr = undefined;
     var stats: Arr = undefined;
     if (overlay) |view| {
@@ -855,25 +888,24 @@ pub fn attentionChunk(scope: *Scope, state: *const State, q: Arr, selected: ?Arr
         else
             try kernelWithHeader(slot, latent_store.kernelName("sushi_glm_latent_partial", bits), &.{ "q", "cache", "selected", "offset", "length", "scale" }, &.{ "partial", "stats" }, ATTENTION, latent_store.header(bits));
         const ov = if (cache.quantized())
-            try apply(k, &.{ q, cache.data, cache.scales, cache.biases, indices, off, length, scaling }, cfg, scope.s)
+            try apply(k, &.{ q, cache.data, cache.scales, cache.biases, indices, off, length, scaling }, acq.cfg, scope.s)
         else
-            try apply(k, &.{ q, cache.data, indices, off, length, scaling }, cfg, scope.s);
+            try apply(k, &.{ q, cache.data, indices, off, length, scaling }, acq.cfg, scope.s);
         defer _ = mlx.mlx_vector_array_free(ov);
         partial = try kernelOutput(scope, ov, 0);
         stats = try kernelOutput(scope, ov, 1);
     }
-    const mc = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(mc);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mc, sh.ptr, 3, mlx.mlx_array_dtype(q)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mc, rows * heads * dim, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mc, 256, 1, 1));
-    try template(mc, "ROWS", rows);
-    try template(mc, "H", heads);
-    try template(mc, "D", dim);
-    try template(mc, "SPLITS", splits);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(mc, "OutT", mlx.mlx_array_dtype(q)));
+    const q_dt = mlx.mlx_array_dtype(q);
+    const mc_acq = try attn_merge_cfgs.acquire(
+        &.{.{ .shape = sh[0..3], .dt = q_dt }},
+        .{ @intCast(rows * heads * dim), 1, 1 },
+        .{ 256, 1, 1 },
+        &.{ .{ .name = "ROWS", .v = rows }, .{ .name = "H", .v = heads }, .{ .name = "D", .v = dim }, .{ .name = "SPLITS", .v = splits } },
+        &.{.{ .name = "OutT", .dt = q_dt }},
+    );
+    defer mc_acq.release();
     const mk = try kernel(&merge_kernel, "sushi_glm_latent_merge", &.{ "partial", "stats" }, &.{"out"}, MERGE);
-    const mv = try apply(mk, &.{ partial, stats }, mc, scope.s);
+    const mv = try apply(mk, &.{ partial, stats }, mc_acq.cfg, scope.s);
     defer _ = mlx.mlx_vector_array_free(mv);
     return kernelOutput(scope, mv, 0);
 }

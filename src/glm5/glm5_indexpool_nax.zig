@@ -1,6 +1,7 @@
 //! IndexPool NAX scoring in 2048-pool tiles; top-512 retrieval policy is unchanged.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const metal_def = @import("../metal_def.zig");
 const Ops = @import("glm5_model.zig").Ops;
 const Arr = mlx.mlx_array;
 pub const dot_limit: usize = 4 * 1024 * 1024;
@@ -13,8 +14,12 @@ var calls: usize = 0;
 pub fn enabled() bool {
     return !@import("glm5_model.zig").reference_numerics and @import("glm5_model.zig").naxArms();
 }
-pub fn resetDispatchCount() void { calls = 0; }
-pub fn dispatchCount() usize { return calls; }
+pub fn resetDispatchCount() void {
+    calls = 0;
+}
+pub fn dispatchCount() usize {
+    return calls;
+}
 pub fn transientBudget(chunk: usize, pending_layers: usize) !usize {
     if (!enabled() or chunk <= 8) return 0;
     return std.math.mul(usize, transient_bytes, pending_layers);
@@ -51,6 +56,7 @@ fn kernel(comptime name: [:0]const u8, ins: []const [*:0]const u8, source: [:0]c
     return result;
 }
 var epi_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var epi_cfgs: metal_def.CfgCache = .{};
 fn apply(ops: *Ops, k: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, inputs: []const Arr) !Arr {
     const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -101,14 +107,17 @@ pub fn scores(q: Arr, keys: Arr, weights: Arr, offset: usize, pools: usize, s: m
         const flat = try ops.reshape(try ops.contiguous(q), &.{ rows * 32, 128 });
         const pool = try ops.slice(keys, 0, @intCast(first), @intCast(end));
         const dots = try ops.binary(.mm, flat, try ops.transpose(pool, &.{ 1, 0 }));
-        const cfg = mlx.mlx_fast_metal_kernel_config_new();
-        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ rows, cols }, 2, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, rows * cols, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "InT", .bfloat16));
+        const out_sh = [_]c_int{ rows, cols };
+        const acq = try epi_cfgs.acquire(
+            &.{.{ .shape = &out_sh, .dt = .float32 }},
+            .{ @intCast(rows * cols), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{},
+            &.{.{ .name = "InT", .dt = .bfloat16 }},
+        );
+        defer acq.release();
         if (epi_kernel == null) epi_kernel = try kernel("sushi_glm_index_nax_epilogue", &.{ "dots", "weights", "offset", "first" }, EPILOGUE);
-        const tile = try apply(&ops, epi_kernel.?, cfg, &.{ dots, weights, try scalar(&ops, offset), try scalar(&ops, first) });
+        const tile = try apply(&ops, epi_kernel.?, acq.cfg, &.{ dots, weights, try scalar(&ops, offset), try scalar(&ops, first) });
         try mlx.check(mlx.mlx_vector_array_append_value(parts, tile));
         first = end;
     }
