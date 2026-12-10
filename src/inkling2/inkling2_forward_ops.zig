@@ -556,8 +556,20 @@ fn runLayer(
     const split_sum = 2 * kvhd + qdim + rdim + qdim + ci(cfg.heads);
     const eps = cfg.rms_norm_eps;
     const visit = cfg.convLayerId(l, pass_idx);
-    // Tomas del drafter MTP: el residual que ENTRA a esta visita (antes de attn_input).
-    if (ctx.cap) |c| try captureVisit(c, visit, partial.*);
+    // Tomas del drafter MTP: el residual que ENTRA a esta visita (antes de attn_input). Sus
+    // `target_layer_ids` cuentan visitas en orden de ejecución (preludio, cada pasada del núcleo,
+    // cola), no por las ranuras de estado de `convLayerId` (toda la pasada 0 primero).
+    if (ctx.cap) |c| {
+        const exec_visit: usize = blk: {
+            const lc = cfg.loop_config orelse break :blk l;
+            const cs: usize = lc.core_start;
+            const ce: usize = lc.core_end;
+            if (l < cs) break :blk l;
+            if (l < ce) break :blk cs + pass_idx * (ce - cs) + (l - cs);
+            break :blk cs + @as(usize, lc.num_passes) * (ce - cs) + (l - ce);
+        };
+        try captureVisit(c, exec_visit, partial.*);
+    }
 
     // Wo/attn_sconv/mlp depthAttend/finalize de la capa anterior (y el embed del paso) no
     // tienen fase propia: van al `resto`.
