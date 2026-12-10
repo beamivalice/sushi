@@ -116,7 +116,7 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
             const gl = layer.grouped orelse return null;
             const n = quant.component_count;
             const count: usize = gl.groups.count;
-            if (layer.slabs.len != n or self.grouped_union.len != n) return null;
+            if (layer.slabs.len != n or self.grouped_union.len != n or gl.union_ragged.meta.ctx == null) return null;
             for (layer.slabs) |op| {
                 const slab = op.slab orelse return null;
                 const st = slab.stateOf();

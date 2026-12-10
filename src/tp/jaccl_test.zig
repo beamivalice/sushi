@@ -3113,29 +3113,42 @@ test "jaccl: broadcastVia uses identical collective wire schedule regardless of 
         };
     };
 
-    for ([_]usize{ 8192, 8195 }) |payload_len| {
-        var aligned_storage: [8200]u8 align(8) = undefined;
-        var unaligned_storage: [8204]u8 align(8) = undefined;
-        var scratch0: [8200]u8 = undefined;
-        var scratch1: [8200]u8 = undefined;
+    for ([_]u32{ 0, 1 }) |root| {
+        for ([_]usize{ 0, 1, 3, 4096, 4097, 8192, 8195 }) |payload_len| {
+            var aligned_storage: [8200]u8 align(8) = undefined;
+            var unaligned_storage: [8204]u8 align(8) = undefined;
+            var scratch0: [8200]u8 = undefined;
+            var scratch1: [8200]u8 = undefined;
 
-        const buf0 = aligned_storage[0..payload_len]; // 8-byte aligned
-        const buf1 = unaligned_storage[1..][0..payload_len]; // 1-byte misaligned
-        for (buf0, 0..) |*b, i| b.* = @truncate((i *% 37) +% 11);
-        @memset(buf1, 0xEE);
+            const buf0 = aligned_storage[0..payload_len]; // 8-byte aligned
+            const buf1 = unaligned_storage[1..][0..payload_len]; // 1-byte misaligned
+            if (root == 0) {
+                for (buf0, 0..) |*b, i| b.* = @truncate((i *% 37) +% 11);
+                @memset(buf1, 0xEE);
+            } else {
+                @memset(buf0, 0xDD);
+                for (buf1, 0..) |*b, i| b.* = @truncate((i *% 53) +% 7);
+            }
 
-        var hub = MockCollective{ .peer_bufs = .{ scratch0[0..payload_len], scratch1[0..payload_len] } };
-        var r0 = MockCollective.RankView{ .hub = &hub, .rank = 0 };
-        var r1 = MockCollective.RankView{ .hub = &hub, .rank = 1 };
+            var hub = MockCollective{ .peer_bufs = .{ scratch0[0..payload_len], scratch1[0..payload_len] } };
+            var r0 = MockCollective.RankView{ .hub = &hub, .rank = 0 };
+            var r1 = MockCollective.RankView{ .hub = &hub, .rank = 1 };
 
-        try JacclGroup.broadcastVia(MockCollective.RankView, &r0, 0, buf0.ptr, payload_len, 0);
-        try JacclGroup.broadcastVia(MockCollective.RankView, &r1, 1, buf1.ptr, payload_len, 0);
+            if (root == 0) {
+                try JacclGroup.broadcastVia(MockCollective.RankView, &r0, 0, buf0.ptr, payload_len, root);
+                try JacclGroup.broadcastVia(MockCollective.RankView, &r1, 1, buf1.ptr, payload_len, root);
+            } else {
+                try JacclGroup.broadcastVia(MockCollective.RankView, &r1, 1, buf1.ptr, payload_len, root);
+                try JacclGroup.broadcastVia(MockCollective.RankView, &r0, 0, buf0.ptr, payload_len, root);
+            }
 
-        // Both ranks issued exactly ONE collective of identical wire byte length (no alignment-dependent 4 KiB chunk split).
-        try t.expectEqual(@as(usize, 1), hub.calls[0]);
-        try t.expectEqual(@as(usize, 1), hub.calls[1]);
-        try t.expectEqual(payload_len, hub.last_bytes[0]);
-        try t.expectEqual(payload_len, hub.last_bytes[1]);
-        try t.expectEqualSlices(u8, buf0, buf1);
+            const expected_calls: usize = if (payload_len == 0) 0 else 1;
+            // Both ranks issued the exact same collective wire byte length (no alignment-dependent 4 KiB chunk split).
+            try t.expectEqual(expected_calls, hub.calls[0]);
+            try t.expectEqual(expected_calls, hub.calls[1]);
+            try t.expectEqual(payload_len, hub.last_bytes[0]);
+            try t.expectEqual(payload_len, hub.last_bytes[1]);
+            try t.expectEqualSlices(u8, buf0, buf1);
+        }
     }
 }

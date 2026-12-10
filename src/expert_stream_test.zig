@@ -3478,6 +3478,8 @@ test "expert stream: resident ensureUnionFrom initializes union_ragged below bor
         try t.expect(eng.layers[2].grouped.?.union_ragged.meta.ctx != null);
         try t.expect(eng.layers[1].grouped.?.union_ragged.meta.ctx == null);
         try t.expectError(error.ExpertDryNoWorkspace, eng.prepareDry(1, &.{0}, true));
+        try t.expectError(error.ExpertDryNoWorkspace, eng.prepareDrySplit(1, &.{0}));
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 1 })) == null);
 
         _ = try eng.borrowLayer(1);
         try t.expect(eng.layers[1].grouped.?.union_ragged.meta.ctx != null);
@@ -3485,6 +3487,22 @@ test "expert stream: resident ensureUnionFrom initializes union_ragged below bor
         defer prepared.deinitImmediate();
         try t.expect(prepared.ragged.?.meta.ctx != null);
         try t.expect(prepared.ragged.?.count > 0);
+    }
+
+    // 3. With live grouped_union slabs but null layer-local union_ragged (e.g., partial/deinited union bank),
+    //    prepareDrySplit, overflow prepareHost, split prepareHostWide, and beginDecodeOverlap all refuse cleanly.
+    {
+        var fx: OneSlotPools = undefined;
+        try fx.open(t.allocator);
+        defer fx.close();
+        const eng = &fx.eng;
+        eng.layers[1].grouped.?.union_ragged.deinit();
+        try t.expect(eng.grouped_union.len == quant.component_count);
+        try t.expect(eng.layers[1].grouped.?.union_ragged.meta.ctx == null);
+        try t.expectError(error.ExpertDryNoWorkspace, eng.prepareDrySplit(1, &.{ 0, 1 }));
+        try t.expectError(error.MissingExpertSlab, eng.prepareHost(1, &.{ 0, 1 }));
+        try t.expectError(error.MissingExpertSlab, eng.prepareHostWide(1, &.{ 0, 1 }));
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 1, 2 })) == null);
     }
 }
 

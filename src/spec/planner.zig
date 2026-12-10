@@ -76,6 +76,7 @@ pub const Calibration = struct {
     seen: [BINS]f32 = @splat(0),
 
     fn axis(conf: f32) f32 {
+        if (!std.math.isFinite(conf)) return 0;
         return -std.math.log10(@max(1 - std.math.clamp(conf, 0, 1), 1e-3));
     }
 

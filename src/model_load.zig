@@ -756,6 +756,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     const entry = params.entry;
     @import("arch/handle.zig").stampIdentity(params.config, xfm_ptr, kv_quant_config);
+    // Attach adaptive profiles and verify TP profile parity BEFORE `txn.commit` / `markReadyLocked`
+    // so a startup mismatch rolls back cleanly via `errdefer tp.deinit()` + `errdefer txn.rollback()`
+    // while `entry.state == .loading` (never publishing `.ready` to early HTTP readers), and cold
+    // loads expose attached profiles before `finishLoadRequest` wakes the waiting HTTP thread.
+    try attachLoadedProfiles(xfm_ptr, @TypeOf(params) == LoadParams);
     txn.commit(.{
         .entry = entry,
         .tok = params.tok,
@@ -811,6 +816,30 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 }
 
 // ── Cold-load, eviction, and unload request handlers ──
+
+/// Attaches active adaptive ablation profiles to `xfm_ptr` and, on startup loads (`verify_tp`),
+/// verifies profile-registry fingerprint parity across all TP ranks before committing residency.
+pub fn attachLoadedProfiles(xfm_ptr: *Trunk, verify_tp: bool) !void {
+    const profiles = @import("adaptive_config.zig").active_profiles.load(.acquire);
+    arch_handle.attachProfiles(xfm_ptr, profiles);
+    if (!verify_tp) return;
+    if (!tp.configured() or tp.isLost()) return;
+    try verifyTpProfilesWith(profiles, tp.bcastBytes, tp.minU32);
+}
+
+/// Pure TP profile-fingerprint consensus check factored out for deterministic host testing.
+pub fn verifyTpProfilesWith(
+    profiles: ?*const @import("ablation.zig").Registry,
+    comptime bcast_fn: fn ([]u8) anyerror!void,
+    comptime min_u32_fn: fn (u32) anyerror!u32,
+) !void {
+    const fp: [32]u8 = if (profiles) |reg| reg.fingerprint() else @splat(0);
+    var leader_fp = fp;
+    try bcast_fn(&leader_fp);
+    if (try min_u32_fn(@intFromBool(std.mem.eql(u8, &leader_fp, &fp))) == 0) {
+        return error.SushiTpConfigMismatch;
+    }
+}
 
 /// Propagates a TP-synchronized static prefill chunk to both the load config (installed on
 /// `LoadedModel` and read by warmup, `sealLedger`, and serving prefill) and the trunk's config copy,
