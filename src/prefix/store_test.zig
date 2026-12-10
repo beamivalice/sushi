@@ -655,3 +655,363 @@ test "prefix/store: truncated pack is not reused as active and markDead clamps t
         try testing.expectEqual(@as(usize, 1), try countPacks(root));
     }
 }
+
+fn appendTestFrame(out: *std.ArrayList(u8), a: std.mem.Allocator, payload: []const u8) !void {
+    const xxh3 = @import("../xxh3.zig");
+    var head: [12]u8 = undefined;
+    std.mem.writeInt(u32, head[0..4], @intCast(payload.len), .little);
+    std.mem.writeInt(u64, head[4..12], xxh3.hash(payload), .little);
+    try out.appendSlice(a, &head);
+    try out.appendSlice(a, payload);
+}
+
+fn encodeTestStatePayload(out: *std.ArrayList(u8), a: std.mem.Allocator, seq: u64, next_id: u64, last_mtime: i64, last_seq: u64) !void {
+    try out.append(a, 7); // Tag.state
+    var b8: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b8, seq, .little);
+    try out.appendSlice(a, &b8);
+    std.mem.writeInt(u64, &b8, next_id, .little);
+    try out.appendSlice(a, &b8);
+    std.mem.writeInt(i64, &b8, last_mtime, .little);
+    try out.appendSlice(a, &b8);
+    std.mem.writeInt(u64, &b8, last_seq, .little);
+    try out.appendSlice(a, &b8);
+}
+
+fn encodeTestCreateNsPayload(out: *std.ArrayList(u8), a: std.mem.Allocator, seq: u64, ns: []const u8) !void {
+    try out.append(a, 1); // Tag.create_ns
+    var b8: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b8, seq, .little);
+    try out.appendSlice(a, &b8);
+    var b2: [2]u8 = undefined;
+    std.mem.writeInt(u16, &b2, @intCast(ns.len), .little);
+    try out.appendSlice(a, &b2);
+    try out.appendSlice(a, ns);
+}
+
+fn encodeTestPutSingleRefPayload(
+    out: *std.ArrayList(u8),
+    a: std.mem.Allocator,
+    seq: u64,
+    ns: []const u8,
+    key: []const u8,
+    blob_id: u64,
+    xxh: u64,
+    wy: u64,
+    pack: u32,
+    off: u32,
+    len: u32,
+) !void {
+    try out.append(a, 2); // Tag.put
+    var b8: [8]u8 = undefined;
+    var b4: [4]u8 = undefined;
+    var b2: [2]u8 = undefined;
+    std.mem.writeInt(u64, &b8, seq, .little);
+    try out.appendSlice(a, &b8);
+    std.mem.writeInt(u16, &b2, @intCast(ns.len), .little);
+    try out.appendSlice(a, &b2);
+    try out.appendSlice(a, ns);
+    std.mem.writeInt(u16, &b2, @intCast(key.len), .little);
+    try out.appendSlice(a, &b2);
+    try out.appendSlice(a, key);
+    std.mem.writeInt(u64, &b8, blob_id, .little);
+    try out.appendSlice(a, &b8);
+    std.mem.writeInt(i64, &b8, 100, .little);
+    try out.appendSlice(a, &b8);
+    try out.append(a, 0); // Kind.kv
+    std.mem.writeInt(u32, &b4, 0, .little); // keep
+    try out.appendSlice(a, &b4);
+    std.mem.writeInt(u32, &b4, 1, .little); // n refs
+    try out.appendSlice(a, &b4);
+    std.mem.writeInt(u64, &b8, xxh, .little);
+    try out.appendSlice(a, &b8);
+    std.mem.writeInt(u64, &b8, wy, .little);
+    try out.appendSlice(a, &b8);
+    std.mem.writeInt(u32, &b4, pack, .little);
+    try out.appendSlice(a, &b4);
+    std.mem.writeInt(u32, &b4, off, .little);
+    try out.appendSlice(a, &b4);
+    std.mem.writeInt(u32, &b4, len, .little);
+    try out.appendSlice(a, &b4);
+    try out.append(a, 0); // Kind.kv
+    std.mem.writeInt(u32, &b4, sut.UNTAGGED, .little);
+    try out.appendSlice(a, &b4);
+    std.mem.writeInt(u32, &b4, sut.UNTAGGED, .little);
+    try out.appendSlice(a, &b4);
+}
+
+test "prefix/store: read-only open with snapshot and missing journal attaches packs and reads bit-exact" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+
+    var data: [8192]u8 = undefined;
+    fillPattern(&data, 63);
+    {
+        const s = try Store.open(ta, tio, root, .{});
+        defer s.close();
+        try s.mkdirp("e1");
+        try s.writeBytes("e1/blob", .kv, &data);
+        try s.compact();
+    }
+    // Remove journal completely so only format + snapshot + packs/0.pack remain.
+    try tmp.dir.deleteFile(tio, "v/journal");
+
+    {
+        const ro = try Store.open(ta, tio, root, .{ .read_only = true });
+        defer ro.close();
+        const got = try ro.readBytes(ta, "e1/blob");
+        defer ta.free(got);
+        try testing.expectEqualSlices(u8, &data, got);
+    }
+}
+
+test "prefix/store: legacy reset refuses symlinked v and v/packs without touching outside directory" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, &buf);
+
+    // Create an outside directory with a sentinel file.
+    try tmp.dir.createDirPath(tio, "outside");
+    try tmp.dir.writeFile(tio, .{ .sub_path = "outside/keep.pack", .data = "do-not-delete" });
+    var out_buf: [600]u8 = undefined;
+    const outside_abs = try std.fmt.bufPrint(&out_buf, "{s}/outside", .{base});
+
+    // Case 1: <root1>/v/packs is a symlink to outside, with a legacy journal present.
+    try tmp.dir.createDirPath(tio, "root1/v");
+    try tmp.dir.writeFile(tio, .{ .sub_path = "root1/v/journal", .data = "legacy" });
+    try tmp.dir.symLink(tio, outside_abs, "root1/v/packs", .{ .is_directory = true });
+    var r1_buf: [600]u8 = undefined;
+    const root1 = try std.fmt.bufPrint(&r1_buf, "{s}/root1", .{base});
+    if (Store.open(ta, tio, root1, .{})) |s| {
+        s.close();
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try testing.expect(err == error.NotDir or err == error.SymLinkLoop);
+    }
+    const keep1 = try tmp.dir.readFileAlloc(tio, "outside/keep.pack", ta, .limited(64));
+    defer ta.free(keep1);
+    try testing.expectEqualStrings("do-not-delete", keep1);
+
+    // Case 2: <root2>/v itself is a symlink to outside.
+    try tmp.dir.createDirPath(tio, "root2");
+    try tmp.dir.symLink(tio, outside_abs, "root2/v", .{ .is_directory = true });
+    var r2_buf: [600]u8 = undefined;
+    const root2 = try std.fmt.bufPrint(&r2_buf, "{s}/root2", .{base});
+    if (Store.open(ta, tio, root2, .{})) |s| {
+        s.close();
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try testing.expect(err == error.NotDir or err == error.SymLinkLoop);
+    }
+    // outside/packs must NOT have been created and outside/keep.pack must remain intact.
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(tio, "outside/packs", .{}));
+    const keep2 = try tmp.dir.readFileAlloc(tio, "outside/keep.pack", ta, .limited(64));
+    defer ta.free(keep2);
+    try testing.expectEqualStrings("do-not-delete", keep2);
+}
+
+test "prefix/store: replay rejects duplicate/out-of-order journal seq, spurious journal state, and overlapping snapshot extents" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+
+    {
+        const s = try Store.open(ta, tio, root, .{});
+        defer s.close();
+        try s.mkdirp("e1");
+        try s.writeBytes("e1/good", .meta, "valid");
+    }
+
+    // 1. Append a duplicate-seq frame (seq == 2, matching e1/good) and a spurious .state frame to journal.
+    const j_base = try tmp.dir.readFileAlloc(tio, "v/journal", ta, .limited(1 << 20));
+    defer ta.free(j_base);
+    {
+        var bad_tail: std.ArrayList(u8) = .empty;
+        defer bad_tail.deinit(ta);
+        var p1: std.ArrayList(u8) = .empty;
+        defer p1.deinit(ta);
+        try encodeTestCreateNsPayload(&p1, ta, 2, "dup_seq");
+        try appendTestFrame(&bad_tail, ta, p1.items);
+
+        const jf = try tmp.dir.openFile(tio, "v/journal", .{ .mode = .read_write });
+        defer jf.close(tio);
+        try jf.writePositionalAll(tio, bad_tail.items, j_base.len);
+    }
+    {
+        const s = try Store.open(ta, tio, root, .{});
+        defer s.close();
+        try testing.expect(s.recovered.journal_torn_bytes > 0);
+        try testing.expect(s.stat("dup_seq") == null);
+        const got = try s.readBytes(ta, "e1/good");
+        defer ta.free(got);
+        try testing.expectEqualStrings("valid", got);
+    }
+
+    // 2. Append a spurious .state frame with higher seq to journal: must be rejected as torn tail.
+    const j_clean = try tmp.dir.readFileAlloc(tio, "v/journal", ta, .limited(1 << 20));
+    defer ta.free(j_clean);
+    {
+        var state_frame: std.ArrayList(u8) = .empty;
+        defer state_frame.deinit(ta);
+        var sp: std.ArrayList(u8) = .empty;
+        defer sp.deinit(ta);
+        try encodeTestStatePayload(&sp, ta, 99, 10, 100, 99);
+        try appendTestFrame(&state_frame, ta, sp.items);
+
+        const jf = try tmp.dir.openFile(tio, "v/journal", .{ .mode = .read_write });
+        defer jf.close(tio);
+        try jf.writePositionalAll(tio, state_frame.items, j_clean.len);
+    }
+    {
+        const s = try Store.open(ta, tio, root, .{});
+        defer s.close();
+        try testing.expect(s.recovered.journal_torn_bytes > 0);
+        try testing.expect(s.seq < 99);
+    }
+
+    // 3. Corrupt snapshot containing two overlapping live extents in pack 0 is cleanly dropped.
+    {
+        var snap: std.ArrayList(u8) = .empty;
+        defer snap.deinit(ta);
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(ta);
+
+        try encodeTestCreateNsPayload(&p, ta, 5, "e1");
+        try appendTestFrame(&snap, ta, p.items);
+        p.clearRetainingCapacity();
+
+        try encodeTestPutSingleRefPayload(&p, ta, 5, "e1", "a", 2, 111, 222, 0, 0, 8192);
+        try appendTestFrame(&snap, ta, p.items);
+        p.clearRetainingCapacity();
+
+        try encodeTestPutSingleRefPayload(&p, ta, 5, "e1", "b", 3, 333, 444, 0, 4096, 8192);
+        try appendTestFrame(&snap, ta, p.items);
+        p.clearRetainingCapacity();
+
+        try encodeTestStatePayload(&p, ta, 5, 4, 100, 5);
+        try appendTestFrame(&snap, ta, p.items);
+
+        try tmp.dir.writeFile(tio, .{ .sub_path = "v/snapshot", .data = snap.items });
+        try tmp.dir.writeFile(tio, .{ .sub_path = "v/journal", .data = "" });
+    }
+    {
+        const s = try Store.open(ta, tio, root, .{});
+        defer s.close();
+        try testing.expect(s.recovered.snapshot_dropped);
+        try testing.expect(s.stat("e1/a") == null);
+        try testing.expect(s.stat("e1/b") == null);
+    }
+}
+
+test "prefix/store: aborted unplaced tail past EOF does not trip holes_refused in reclaim" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+
+    const s = try Store.open(ta, tio, root, .{});
+    defer s.close();
+    try s.mkdirp("e1");
+
+    var live: [8192]u8 = undefined;
+    fillPattern(&live, 5);
+    try s.writeBytes("e1/live", .kv, &live);
+
+    // Stage a 16 KiB block through appendBlocks (bumps p.size past on-disk EOF), then abort BEFORE fillBlocks.
+    var phantom: [16384]u8 = undefined;
+    fillPattern(&phantom, 19);
+    const pay = try makeOwnedSegs(ta, .kv, &.{&phantom});
+    const tk = try s.hold("e1/phantom", .create, pay);
+    try s.hashBlocks(tk.id);
+    _ = try s.appendBlocks(tk.id);
+    s.abortTicket(tk.id);
+
+    // Reclaim must handle the unwritten past-EOF hole cleanly without setting holes_refused.
+    _ = s.reclaim();
+    try testing.expect(!s.holes_refused);
+    try s.testCheckDeadRuns();
+
+    // Subsequent dead blocks in the same pack still reclaim normally.
+    var victim: [16384]u8 = undefined;
+    fillPattern(&victim, 29);
+    var anchor: [8192]u8 = undefined;
+    fillPattern(&anchor, 37);
+    try s.writeBytes("e1/victim", .kv, &victim);
+    try s.writeBytes("e1/anchor", .kv, &anchor);
+    try s.delete("e1/victim");
+    const freed = s.reclaim();
+    if (!s.holes_refused) {
+        try testing.expect(freed >= 12288);
+    }
+}
+
+test "prefix/store: concurrent readRun survives pack FD LRU churn and dropPack of deleted file while pinned" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+
+    const s = try Store.open(ta, tio, root, .{ .pack_limit = 512 });
+    defer s.close();
+    try s.mkdirp("e1");
+
+    var first_data: [512]u8 = undefined;
+    fillPattern(&first_data, 1);
+    try s.writeBytes("e1/k0", .kv, &first_data);
+
+    // Pin e1/k0 and start a background readRun that pauses at the read gate before calling usePack/preadv.
+    const pf = try s.pinFile(ta, "e1/k0");
+    var gate: sut.Gate = .{ .at = .read };
+    s.gate = &gate;
+
+    const ReaderCtx = struct {
+        store: *Store,
+        pack: u32,
+        off: u64,
+        out: [512]u8 = undefined,
+        err: ?anyerror = null,
+        fn run(ctx: *@This()) void {
+            const dsts = [_][]u8{&ctx.out};
+            ctx.store.readRun(ctx.pack, ctx.off, &dsts) catch |e| {
+                ctx.err = e;
+            };
+        }
+    };
+    var rctx: ReaderCtx = .{ .store = s, .pack = pf.placed[0].pack, .off = pf.placed[0].off };
+    const th = try std.Thread.spawn(.{}, ReaderCtx.run, .{&rctx});
+
+    var waited: usize = 0;
+    while (!gate.entered.load(.acquire) and waited < 5000) : (waited += 1) {
+        std.Io.sleep(tio, .fromMilliseconds(1), .real) catch {};
+    }
+    try testing.expect(gate.entered.load(.acquire));
+
+    // While reader is paused, delete e1/k0 (pack 0 stays pinned via pf!) and churn > max_open_packs packs.
+    try s.delete("e1/k0");
+    try testing.expect(s.stat("e1/k0") == null);
+    var blk: [512]u8 = undefined;
+    for (1..sut.max_open_packs + 10) |i| {
+        fillPattern(&blk, @truncate(i + 1));
+        var kb: [32]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "e1/k{d}", .{i});
+        try s.writeBytes(k, .kv, &blk);
+        const got = try s.readBytes(ta, k);
+        defer ta.free(got);
+        try testing.expectEqualSlices(u8, &blk, got);
+    }
+
+    // Release reader gate: readRun must open/read pack 0 bit-exact despite delete + LRU churn.
+    gate.open.store(true, .release);
+    th.join();
+    try testing.expect(rctx.err == null);
+    try testing.expectEqualSlices(u8, &first_data, &rctx.out);
+
+    // Unpinning e1/k0 now drops pack 0 and unlinks it cleanly.
+    s.unpinFile(ta, pf, &.{true});
+    try testing.expect(!s.testPackOpen(0));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(tio, "v/packs/0.pack", .{}));
+}
