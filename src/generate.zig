@@ -3009,6 +3009,50 @@ test "rowMaxFinite: the 8-lane scan matches the scalar finite-max over edge leng
     }
 }
 
+test "sumExpFinite: 4-lane Cody-Waite exp matches scalar over edge lengths, extreme logits, and non-finite rows" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 63, 257, 4096 };
+    for (lens) |n| {
+        const row = try a.alloc(f32, n);
+        defer a.free(row);
+        for (0..6) |kind| {
+            var prng = std.Random.DefaultPrng.init(0x517_0001 + @as(u64, n) * 17 + kind);
+            const r = prng.random();
+            for (row, 0..) |*x, i| {
+                x.* = switch (kind) {
+                    0 => (r.float(f32) - 0.5) * 40.0,
+                    1 => std.math.nan(f32),
+                    2 => if (i % 3 == 0) std.math.inf(f32) else if (i % 3 == 1) -std.math.inf(f32) else std.math.nan(f32),
+                    3 => switch (i % 6) {
+                        0 => std.math.nan(f32),
+                        1 => std.math.inf(f32),
+                        2 => -std.math.inf(f32),
+                        3 => -0.0,
+                        4 => -708.0,
+                        else => -@as(f32, @floatFromInt(i % 20)) * 0.75,
+                    },
+                    4 => if (i == 0) std.math.floatMax(f32) else -std.math.floatMax(f32),
+                    else => -@as(f32, @floatFromInt(i % 800)),
+                };
+            }
+            const max_val = rowMaxFinite(row);
+            var want: f64 = 0.0;
+            for (row) |x| {
+                const v: f64 = @floatCast(x);
+                if (std.math.isFinite(v)) want += @exp(v - max_val);
+            }
+            const got = spec_logprobs.sumExpFinite(row, max_val);
+            if (want == 0.0) {
+                try t.expectEqual(@as(f64, 0.0), got);
+            } else {
+                const rel = @abs(got - want) / want;
+                try t.expect(rel < 1e-13);
+            }
+        }
+    }
+}
+
 test "Tokenizer.utf8ReplaceAlloc: maximal subpart U+FFFD replacement matches Python utf-8 replace" {
     const a = testing.allocator;
     const s1 = try Tokenizer.utf8ReplaceAlloc(a, &.{ 'a', 0xF0, 0x9F, 'b' });

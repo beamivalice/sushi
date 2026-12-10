@@ -188,6 +188,18 @@ pub fn isJsonNumber(s: []const u8) bool {
 
 pub fn skipSpace(text: []const u8, from: usize) usize {
     var i = from;
+    if (i >= text.len or !std.ascii.isWhitespace(text[i])) return i;
+    i += 1;
+    if (i >= text.len or !std.ascii.isWhitespace(text[i])) return i;
+    i += 1;
+    const sp: V16 = @splat(' ');
+    const lo: V16 = @splat(0x09);
+    const span: V16 = @splat(0x0D - 0x09);
+    while (i + 16 <= text.len) : (i += 16) {
+        const v: V16 = text[i..][0..16].*;
+        const ws: @Vector(16, bool) = (v == sp) | ((v -% lo) <= span);
+        if (!@reduce(.And, ws)) return i + std.simd.firstTrue(~ws).?;
+    }
     while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
     return i;
 }
@@ -1324,5 +1336,36 @@ test "TC2 parity: JsonCloserCursor, CloserCursor, and backward dsmlValueEndAt ma
                 cc.valueEndAt(inv_buf.items, at),
             );
         }
+    }
+}
+
+test "tool_syntax.skipSpace: 16-lane SIMD matches std.ascii.isWhitespace across all 256 byte values and offsets" {
+    const refSkip = struct {
+        fn of(text: []const u8, from: usize) usize {
+            var i = from;
+            while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
+            return i;
+        }
+    }.of;
+
+    var buf: [96]u8 = undefined;
+    // Exhaustive 256-byte parity at scalar fast-exit, SIMD lane 0..15, and tail positions.
+    const stops = [_]usize{ 0, 1, 2, 3, 17, 18, 33, 47, 64 };
+    for (stops) |stop| {
+        for (0..256) |b| {
+            @memset(&buf, ' ');
+            buf[stop] = @intCast(b);
+            for ([_]usize{ 0, 1, 2, 15, 16 }) |from| {
+                const slice = buf[0 .. stop + 20];
+                if (from > slice.len) continue;
+                try testing.expectEqual(refSkip(slice, from), skipSpace(slice, from));
+            }
+        }
+    }
+    // Mixed whitespace including \v (0x0B) and \f (0x0C) with all-whitespace and empty edges.
+    const ws = [_]u8{ ' ', '\t', '\n', '\r', 0x0B, 0x0C };
+    for (&buf, 0..) |*c, idx| c.* = ws[idx % ws.len];
+    for ([_]usize{ 0, 1, 2, 3, 16, 17, 18, 34, 96 }) |n| {
+        try testing.expectEqual(n, skipSpace(buf[0..n], 0));
     }
 }
