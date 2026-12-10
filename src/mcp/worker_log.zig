@@ -22,6 +22,16 @@ pub const MAX_LIVE_STREAM_BYTES: usize = 16 * 1024;
 pub const MAX_THINKING_PREVIEW_BYTES: usize = 200;
 pub const MAX_KIND_BYTES: usize = 64;
 pub const MAX_TOOL_BYTES: usize = 128;
+pub const MAX_MODEL_BYTES: usize = 128;
+pub const KIND_COMPACTION: []const u8 = "compaction";
+
+/// Structured metadata attached to `kind = "compaction"` worker log entries.
+pub const CompactionMeta = struct {
+    before_tokens: u64,
+    after_tokens: u64,
+    model_used: []const u8,
+    fallback: bool = false,
+};
 
 pub const LogCategory = enum(u8) {
     lifecycle = 0,
@@ -204,6 +214,7 @@ pub const AppendInput = struct {
     duration_ms: ?i64 = null,
     summary: ?[]const u8 = null,
     text: ?[]const u8 = null,
+    compaction: ?CompactionMeta = null,
 };
 
 pub const LiveSnapshot = struct {
@@ -221,6 +232,26 @@ pub const LiveSnapshot = struct {
     active_tool_args: ?[]const u8 = null,
 };
 
+const OwnedCompactionMeta = struct {
+    before_tokens: u64,
+    after_tokens: u64,
+    model_used: []u8,
+    fallback: bool,
+
+    fn asMeta(self: OwnedCompactionMeta) CompactionMeta {
+        return .{
+            .before_tokens = self.before_tokens,
+            .after_tokens = self.after_tokens,
+            .model_used = self.model_used,
+            .fallback = self.fallback,
+        };
+    }
+
+    fn deinit(self: OwnedCompactionMeta, allocator: std.mem.Allocator) void {
+        allocator.free(self.model_used);
+    }
+};
+
 const LogEntry = struct {
     seq: u64,
     ts_ms: i64,
@@ -232,12 +263,14 @@ const LogEntry = struct {
     duration_ms: ?i64 = null,
     summary: ?[]u8 = null,
     text: ?[]u8 = null,
+    compaction: ?OwnedCompactionMeta = null,
 
     fn deinit(self: LogEntry, allocator: std.mem.Allocator) void {
         allocator.free(self.kind);
         if (self.tool) |t| allocator.free(t);
         if (self.summary) |s| allocator.free(s);
         if (self.text) |t| allocator.free(t);
+        if (self.compaction) |c| c.deinit(allocator);
     }
 };
 
@@ -254,6 +287,7 @@ fn writeEntryJson(
     duration_ms: ?i64,
     summary: ?[]const u8,
     text: ?[]const u8,
+    compaction: ?CompactionMeta,
 ) !void {
     try out.print(
         allocator,
@@ -274,6 +308,19 @@ fn writeEntryJson(
     }
     if (duration_ms) |d| {
         try out.print(allocator, ",\"duration_ms\":{d}", .{d});
+    }
+    if (compaction) |cm| {
+        try out.print(
+            allocator,
+            ",\"before_tokens\":{d},\"after_tokens\":{d},\"model_used\":{f},\"elapsed_ms\":{d},\"fallback\":{s}",
+            .{
+                cm.before_tokens,
+                cm.after_tokens,
+                json_text.Str{ .s = cm.model_used },
+                duration_ms orelse 0,
+                if (cm.fallback) "true" else "false",
+            },
+        );
     }
     if (summary) |s| if (s.len > 0) {
         try out.print(allocator, ",\"summary\":{f}", .{json_text.Str{ .s = s }});
@@ -474,6 +521,12 @@ pub const WorkerLog = struct {
         const summary_slice: ?[]const u8 = if (input.summary) |s| (if (s.len > 0) truncateUtf8(s, MAX_SUMMARY_BYTES) else null) else null;
         const mem_text_slice: ?[]const u8 = if (input.text) |t| (if (t.len > 0) truncateUtf8(t, MAX_MEM_TEXT_BYTES) else null) else null;
         const disk_text_slice: ?[]const u8 = if (input.text) |t| (if (t.len > 0) truncateUtf8(t, MAX_DISK_TEXT_BYTES) else null) else null;
+        const compact_slice: ?CompactionMeta = if (input.compaction) |cm| .{
+            .before_tokens = cm.before_tokens,
+            .after_tokens = cm.after_tokens,
+            .model_used = truncateUtf8(cm.model_used, MAX_MODEL_BYTES),
+            .fallback = cm.fallback,
+        } else null;
 
         // Allocate owned ring copies outside the lock so lock hold time stays tiny.
         // Because `append` returns `void`, use an explicit `committed` guard instead of `errdefer`.
@@ -481,16 +534,27 @@ pub const WorkerLog = struct {
         var tool_owned: ?[]u8 = null;
         var summary_owned: ?[]u8 = null;
         var text_owned: ?[]u8 = null;
+        var compact_owned: ?OwnedCompactionMeta = null;
         var committed = false;
         defer if (!committed) {
             a.free(kind_owned);
             if (tool_owned) |t| a.free(t);
             if (summary_owned) |s| a.free(s);
             if (text_owned) |t| a.free(t);
+            if (compact_owned) |c| c.deinit(a);
         };
         if (tool_slice) |t| tool_owned = a.dupe(u8, t) catch return;
         if (summary_slice) |s| summary_owned = a.dupe(u8, s) catch return;
         if (mem_text_slice) |t| text_owned = a.dupe(u8, t) catch return;
+        if (compact_slice) |cm| {
+            const m_owned = a.dupe(u8, cm.model_used) catch return;
+            compact_owned = .{
+                .before_tokens = cm.before_tokens,
+                .after_tokens = cm.after_tokens,
+                .model_used = m_owned,
+                .fallback = cm.fallback,
+            };
+        }
 
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -514,6 +578,7 @@ pub const WorkerLog = struct {
             .duration_ms = input.duration_ms,
             .summary = summary_owned,
             .text = text_owned,
+            .compaction = compact_owned,
         };
 
         if (self.entries.items.len < MAX_LOG_ENTRIES) {
@@ -542,12 +607,50 @@ pub const WorkerLog = struct {
                 input.duration_ms,
                 summary_slice,
                 disk_text_slice,
+                compact_slice,
             )) {
                 if (line_buf.append(a, '\n')) {
                     writeAllFdBestEffort(f.handle, line_buf.items);
                 } else |_| {}
             } else |_| {}
         }
+    }
+
+    /// Emits a structured `compaction` log event recording token reduction, target model,
+    /// elapsed duration, and whether deterministic fallback truncation was used.
+    pub fn appendCompaction(
+        self: *WorkerLog,
+        turn: u64,
+        meta: CompactionMeta,
+        elapsed_ms: i64,
+        detail_text: ?[]const u8,
+    ) void {
+        var sum_buf: [MAX_SUMMARY_BYTES]u8 = undefined;
+        const dur = @max(@as(i64, 0), elapsed_ms);
+        const model_label = if (meta.model_used.len > 0) truncateUtf8(meta.model_used, 64) else "fallback";
+        const sum = if (meta.fallback)
+            std.fmt.bufPrint(&sum_buf, "compacted {d} -> {d} tokens (fallback, model={s}, {d}ms)", .{
+                meta.before_tokens,
+                meta.after_tokens,
+                model_label,
+                dur,
+            }) catch "compacted (fallback)"
+        else
+            std.fmt.bufPrint(&sum_buf, "compacted {d} -> {d} tokens via {s} ({d}ms)", .{
+                meta.before_tokens,
+                meta.after_tokens,
+                model_label,
+                dur,
+            }) catch "compacted";
+        self.append(.{
+            .turn = turn,
+            .category = .lifecycle,
+            .kind = KIND_COMPACTION,
+            .duration_ms = dur,
+            .summary = sum,
+            .text = detail_text,
+            .compaction = meta,
+        });
     }
 
     pub fn queryJsonWithLive(
@@ -648,6 +751,7 @@ pub const WorkerLog = struct {
                 e.duration_ms,
                 e.summary,
                 e.text,
+                if (e.compaction) |c| c.asMeta() else null,
             );
             emitted += 1;
         }
@@ -875,6 +979,69 @@ test "worker_log: append leaks zero memory on allocation failures" {
         } else {
             try std.testing.expectEqual(@as(u64, 1), wl.next_seq);
             try std.testing.expectEqual(@as(usize, 1), wl.entries.items.len);
+            succeeded = true;
+            break;
+        }
+    }
+    try std.testing.expect(succeeded);
+}
+
+test "worker_log: compaction event serializes before/after tokens, model, elapsed_ms, fallback and leaks zero memory on OOM" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var wl = WorkerLog{ .allocator = a, .io = io };
+    defer wl.deinit();
+
+    wl.appendCompaction(5, .{
+        .before_tokens = 118_000,
+        .after_tokens = 24_500,
+        .model_used = "fast-mini-4bpw",
+        .fallback = false,
+    }, 842, "summarized 12 earlier messages");
+    wl.appendCompaction(6, .{
+        .before_tokens = 120_000,
+        .after_tokens = 61_200,
+        .model_used = "primary-model",
+        .fallback = true,
+    }, 30_000, "timeout fallback truncation");
+
+    const json = try wl.queryJsonWithLive(a, "w9", "amber-fox-1", .lifecycle, 0, 10, null);
+    defer a.free(json);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    const entries = parsed.value.object.get("entries").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+
+    const e0 = entries[0].object;
+    try std.testing.expectEqualStrings("compaction", e0.get("kind").?.string);
+    try std.testing.expectEqual(@as(i64, 118_000), e0.get("before_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 24_500), e0.get("after_tokens").?.integer);
+    try std.testing.expectEqualStrings("fast-mini-4bpw", e0.get("model_used").?.string);
+    try std.testing.expectEqual(@as(i64, 842), e0.get("elapsed_ms").?.integer);
+    try std.testing.expectEqual(false, e0.get("fallback").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, e0.get("summary").?.string, "118000 -> 24500") != null);
+
+    const e1 = entries[1].object;
+    try std.testing.expectEqualStrings("compaction", e1.get("kind").?.string);
+    try std.testing.expectEqual(true, e1.get("fallback").?.bool);
+    try std.testing.expectEqual(@as(i64, 30_000), e1.get("elapsed_ms").?.integer);
+
+    // OOM safety when duplicating `compaction.model_used`.
+    var succeeded = false;
+    for (0..12) |fail_idx| {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        var fwl = WorkerLog{ .allocator = fa.allocator(), .io = io };
+        defer fwl.deinit();
+        fwl.appendCompaction(1, .{
+            .before_tokens = 1000,
+            .after_tokens = 200,
+            .model_used = "fast-model",
+            .fallback = false,
+        }, 12, "detail");
+        if (!fa.has_induced_failure) {
+            try std.testing.expectEqual(@as(u64, 1), fwl.next_seq);
             succeeded = true;
             break;
         }

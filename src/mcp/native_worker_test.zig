@@ -2817,3 +2817,1352 @@ test "native_worker: read_only access_mode strips edit_file and bash from prompt
     try std.testing.expect(std.mem.indexOf(u8, gated_req, "\"name\":\"read_file\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, gated_req, "\"name\":\"grep\"") != null);
 }
+
+// ── Wave 2 D1: Compactor, Context Accounting, Overflow Recovery, Anti-Thrash, Pause/Resume Tests ──
+
+fn bindLoopbackListener() !struct { fd: posix.socket_t, port: u16, addr: posix.sockaddr.in } {
+    const lfd_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    if (lfd_raw < 0) return error.SocketFailed;
+    const lfd: posix.socket_t = @intCast(lfd_raw);
+    errdefer _ = std.c.close(lfd);
+    const one: c_int = 1;
+    _ = std.c.setsockopt(lfd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+
+    var addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    if (std.c.bind(lfd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)) != 0) return error.BindFailed;
+    if (std.c.listen(lfd, 16) != 0) return error.ListenFailed;
+
+    var bound_addr: posix.sockaddr.in = undefined;
+    var bound_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    if (std.c.getsockname(lfd, @ptrCast(&bound_addr), &bound_len) != 0) return error.GetSockNameFailed;
+    return .{ .fd = lfd, .port = std.mem.bigToNative(u16, bound_addr.port), .addr = bound_addr };
+}
+
+fn wakeLoopbackListener(bound_addr: posix.sockaddr.in) void {
+    const wake = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    if (wake >= 0) {
+        var wa = bound_addr;
+        _ = std.c.connect(wake, @ptrCast(&wa), @sizeOf(posix.sockaddr.in));
+        _ = std.c.close(wake);
+    }
+}
+
+fn readHttpReqBuf(cfd: posix.fd_t, buf: []u8) ?struct { head: []const u8, body: []const u8 } {
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = std.c.read(cfd, buf[total..].ptr, buf.len - total);
+        if (n <= 0) break;
+        total += @intCast(n);
+        if (std.mem.indexOf(u8, buf[0..total], "\r\n\r\n")) |sep| {
+            var cl: usize = 0;
+            if (std.ascii.findIgnoreCase(buf[0..sep], "content-length:")) |ci| {
+                const rest = buf[ci + "content-length:".len .. sep];
+                const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+                cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
+            }
+            if (total >= sep + 4 + cl) {
+                return .{ .head = buf[0..sep], .body = buf[sep + 4 .. total] };
+            }
+        }
+    }
+    const sep = std.mem.indexOf(u8, buf[0..total], "\r\n\r\n") orelse return null;
+    return .{ .head = buf[0..sep], .body = buf[sep + 4 .. total] };
+}
+
+fn sendJsonHttp(cfd: posix.fd_t, status_line: []const u8, body: []const u8) void {
+    var hbuf: [256]u8 = undefined;
+    const h = std.fmt.bufPrint(
+        &hbuf,
+        "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ status_line, body.len },
+    ) catch return;
+    _ = std.c.write(cfd, h.ptr, h.len);
+    if (body.len > 0) _ = std.c.write(cfd, body.ptr, body.len);
+}
+
+fn sendSseChunk(cfd: posix.fd_t, data: []const u8) void {
+    var hbuf: [32]u8 = undefined;
+    const h = std.fmt.bufPrint(&hbuf, "{x}\r\n", .{data.len}) catch return;
+    _ = std.c.write(cfd, h.ptr, h.len);
+    if (data.len > 0) _ = std.c.write(cfd, data.ptr, data.len);
+    _ = std.c.write(cfd, "\r\n", 2);
+}
+
+fn sendSseHead(cfd: posix.fd_t) void {
+    const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    _ = std.c.write(cfd, hdr.ptr, hdr.len);
+}
+
+fn verifyToolCallPairingInRequest(a: std.mem.Allocator, req_body: []const u8) !void {
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, req_body, .{});
+    defer parsed.deinit();
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    var i: usize = 0;
+    while (i < msgs.len) {
+        const m = msgs[i].object;
+        const role = m.get("role").?.string;
+        if (std.mem.eql(u8, role, "tool")) return error.OrphanToolMessage;
+        if (std.mem.eql(u8, role, "assistant")) {
+            if (m.get("tool_calls")) |tcv| if (tcv == .array and tcv.array.items.len > 0) {
+                const n_calls = tcv.array.items.len;
+                for (0..n_calls) |k| {
+                    const expected_id = tcv.array.items[k].object.get("id").?.string;
+                    if (i + 1 + k >= msgs.len) return error.MissingToolResponse;
+                    const tm = msgs[i + 1 + k].object;
+                    if (!std.mem.eql(u8, tm.get("role").?.string, "tool")) return error.SplitToolPair;
+                    if (!std.mem.eql(u8, tm.get("tool_call_id").?.string, expected_id)) return error.MismatchedToolCallId;
+                }
+                i += 1 + n_calls;
+                continue;
+            };
+        }
+        i += 1;
+    }
+}
+
+fn waitCompactionCount(tel: *Telemetry, io: std.Io, target: u32, timeout_ms: u64) u32 {
+    const deadline_ns = std.Io.Timestamp.now(io, .awake).toNanoseconds() +
+        @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms;
+    tel.mu.lockUncancelable(io);
+    defer tel.mu.unlock(io);
+    while (tel.compactions < target or tel.compacting) {
+        const now_ns = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+        if (now_ns >= deadline_ns) break;
+        const rem_ns = deadline_ns - now_ns;
+        const rem_ms: i64 = @intCast(@max(@as(i96, 1), @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+        tel.cv.waitTimeout(io, &tel.mu, .{
+            .duration = .{ .raw = .fromMilliseconds(rem_ms), .clock = .awake },
+        }) catch {};
+    }
+    return tel.compactions;
+}
+
+test "mcp_native_worker: 90% auto-compaction, /v1/models max_model_len, fast-model resolver, tool-pair boundary, and manual requestCompact" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+    const sample = try std.fs.path.join(a, &.{ root_real, "app.py" });
+    defer a.free(sample);
+    try mcp_http.writeFileAtomic(a, io, sample, "def run():\n    return 42\n");
+
+    const lis = try bindLoopbackListener();
+    defer _ = std.c.close(lis.fd);
+
+    const MockSrv = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        models_hits: std.atomic.Value(u32) = .init(0),
+        stream_turns: std.atomic.Value(u32) = .init(0),
+        compact_calls: std.atomic.Value(u32) = .init(0),
+        compact_used_fast_model: std.atomic.Value(bool) = .init(false),
+        compact_temp_and_off: std.atomic.Value(bool) = .init(false),
+        turn4_saw_summary: std.atomic.Value(bool) = .init(false),
+        turn4_preserved_brief: std.atomic.Value(bool) = .init(false),
+        turn4_pairs_valid: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var buf: [65536]u8 = undefined;
+                const req = readHttpReqBuf(cfd, &buf) orelse continue;
+
+                if (std.mem.startsWith(u8, req.head, "GET /v1/models ")) {
+                    _ = self.models_hits.fetchAdd(1, .acq_rel);
+                    sendJsonHttp(cfd, "200 OK", "{\"data\":[{\"id\":\"primary-70b\",\"loaded\":true,\"max_model_len\":1000}]}");
+                    continue;
+                }
+
+                // Non-streaming compaction request (`"stream":false`).
+                if (std.mem.indexOf(u8, req.body, "\"stream\":false") != null) {
+                    _ = self.compact_calls.fetchAdd(1, .acq_rel);
+                    if (std.mem.indexOf(u8, req.body, "\"model\":\"fast-mini-4bpw\"") != null) {
+                        self.compact_used_fast_model.store(true, .release);
+                    }
+                    if (std.mem.indexOf(u8, req.body, "\"temperature\":0.1") != null and
+                        std.mem.indexOf(u8, req.body, "\"reasoning_effort\":\"none\"") != null and
+                        std.mem.indexOf(u8, req.body, "\"max_tokens\":125") != null)
+                    {
+                        self.compact_temp_and_off.store(true, .release);
+                    }
+                    sendJsonHttp(
+                        cfd,
+                        "200 OK",
+                        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"1. Goal: inspect app.py\\n2. Files: None\\n3. Findings: run() returns 42\\n4. Next: report result\"}}]}",
+                    );
+                    continue;
+                }
+
+                const turn = self.stream_turns.fetchAdd(1, .acq_rel);
+                sendSseHead(cfd);
+                switch (turn) {
+                    0 => {
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"app.py\\\"}\"}}]}}]}\n\n");
+                        sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":20}}\n\n");
+                    },
+                    1 => {
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_2\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"42\\\"}\"}}]}}]}\n\n");
+                        sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":20}}\n\n");
+                    },
+                    2 => {
+                        // Crosses 90% threshold (920 / 1000 = 92%) -> triggers auto-compaction before turn 3!
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_3\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"app.py\\\"}\"}}]}}]}\n\n");
+                        sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":920,\"completion_tokens\":20}}\n\n");
+                    },
+                    else => {
+                        if (std.mem.indexOf(u8, req.body, "<compaction_summary>") != null and
+                            std.mem.indexOf(u8, req.body, "run() returns 42") != null)
+                        {
+                            self.turn4_saw_summary.store(true, .release);
+                        }
+                        if (std.mem.indexOf(u8, req.body, "ORIGINAL_TASK_BRIEF_ALPHA") != null) {
+                            self.turn4_preserved_brief.store(true, .release);
+                        }
+                        if (verifyToolCallPairingInRequest(std.testing.allocator, req.body)) {
+                            self.turn4_pairs_valid.store(true, .release);
+                        } else |_| {}
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"compacted-turn-done\"}}]}\n\n");
+                        sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":280,\"completion_tokens\":10}}\n\n");
+                    },
+                }
+                sendSseChunk(cfd, "data: [DONE]\n\n");
+                sendSseChunk(cfd, "");
+            }
+        }
+    };
+
+    var mock: MockSrv = .{ .lfd = lis.fd };
+    const srv_t = try std.Thread.spawn(.{}, MockSrv.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(lis.fd, std.c.SHUT.RDWR);
+        wakeLoopbackListener(lis.addr);
+        srv_t.join();
+    }
+
+    const FastCtx = struct {
+        fn resolve(_: *anyopaque, _: []const u8, out_buf: []u8) ?[]const u8 {
+            const name = "fast-mini-4bpw";
+            @memcpy(out_buf[0..name.len], name);
+            return out_buf[0..name.len];
+        }
+    };
+    var dummy_ctx: u8 = 0;
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{lis.port});
+    defer a.free(url);
+
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    const nw = try NativeWorker.start(a, io, &tel, .{
+        .worker_id = "cmp1",
+        .worker_name = "amber-fox-1",
+        .cwd = root_real,
+        .cwd_rel = "backend/api",
+        .model = "primary-70b",
+        .sushi_url = url,
+        .initial_prompt = "ORIGINAL_TASK_BRIEF_ALPHA",
+        .query_model_max_context = true,
+        .compact_threshold_pct = 90,
+        .fast_model_resolver = .{ .ctx = &dummy_ctx, .resolveFn = FastCtx.resolve },
+    });
+    defer nw.deinit();
+
+    try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 5000));
+
+    try std.testing.expectEqual(@as(u32, 1), mock.models_hits.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), mock.compact_calls.load(.acquire));
+    try std.testing.expect(mock.compact_used_fast_model.load(.acquire));
+    try std.testing.expect(mock.compact_temp_and_off.load(.acquire));
+    try std.testing.expect(mock.turn4_saw_summary.load(.acquire));
+    try std.testing.expect(mock.turn4_preserved_brief.load(.acquire));
+    try std.testing.expect(mock.turn4_pairs_valid.load(.acquire));
+
+    {
+        tel.mu.lockUncancelable(io);
+        defer tel.mu.unlock(io);
+        try std.testing.expectEqual(@as(u64, 1000), tel.max_context_tokens);
+        try std.testing.expectEqual(@as(u32, 1), tel.compactions);
+        try std.testing.expect(!tel.compacting);
+        try std.testing.expectEqualStrings("fast-mini-4bpw", tel.lastCompactModelLocked());
+        try std.testing.expectEqualStrings("backend/api", tel.cwdRelLocked());
+        try std.testing.expectEqual(@as(u8, 28), tel.ctx_pct);
+        try std.testing.expectEqualStrings("compacted-turn-done", tel.latest_assistant_text.items);
+    }
+
+    // Verify compaction log event exists in WorkerLog with structured metadata.
+    const log_json = try tel.getLog().?.queryJsonWithLive(a, "cmp1", "amber-fox-1", .lifecycle, 0, 50, null);
+    defer a.free(log_json);
+    try std.testing.expect(std.mem.indexOf(u8, log_json, "\"kind\":\"compaction\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_json, "\"model_used\":\"fast-mini-4bpw\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_json, "\"fallback\":false") != null);
+
+    // Manual `requestCompact()` while `.idle` compacts in place without consuming an extra LLM turn!
+    const turns_before_manual = mock.stream_turns.load(.acquire);
+    nw.requestCompact();
+    try std.testing.expectEqual(@as(u32, 2), waitCompactionCount(&tel, io, 2, 3000));
+    try std.testing.expectEqual(turns_before_manual, mock.stream_turns.load(.acquire));
+    {
+        tel.mu.lockUncancelable(io);
+        defer tel.mu.unlock(io);
+        try std.testing.expectEqual(WorkerState.idle, tel.state);
+        try std.testing.expectEqual(@as(u32, 2), tel.compactions);
+    }
+}
+
+test "mcp_native_worker: HTTP 400 context overflow recovery compacts once and retries cleanly" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+    const sample = try std.fs.path.join(a, &.{ root_real, "notes.txt" });
+    defer a.free(sample);
+    try mcp_http.writeFileAtomic(a, io, sample, "some workspace content\n");
+
+    const lis = try bindLoopbackListener();
+    defer _ = std.c.close(lis.fd);
+
+    const Mock400 = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        returned_400: std.atomic.Value(bool) = .init(false),
+        compact_calls: std.atomic.Value(u32) = .init(0),
+        stream_calls: std.atomic.Value(u32) = .init(0),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var buf: [65536]u8 = undefined;
+                const req = readHttpReqBuf(cfd, &buf) orelse continue;
+
+                if (std.mem.indexOf(u8, req.body, "\"stream\":false") != null) {
+                    _ = self.compact_calls.fetchAdd(1, .acq_rel);
+                    // First compaction call simulates a model that refuses `reasoning_effort:"none"` ->
+                    // compactor retries cleanly without `reasoning_effort`!
+                    if (std.mem.indexOf(u8, req.body, "\"reasoning_effort\":\"none\"") != null) {
+                        sendJsonHttp(cfd, "400 Bad Request", "{\"error\":{\"message\":\"reasoning_effort off is not supported by this model\"}}");
+                    } else {
+                        sendJsonHttp(cfd, "200 OK", "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"1. Goal: finish notes\\n2. Files: None\\n3. Findings: read notes.txt\\n4. Next: conclude\"}}]}");
+                    }
+                    continue;
+                }
+
+                const n = self.stream_calls.fetchAdd(1, .acq_rel);
+                if (n == 0) {
+                    sendSseHead(cfd);
+                    sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}}]}}]}\n\n");
+                    sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":10}}\n\n");
+                    sendSseChunk(cfd, "data: [DONE]\n\n");
+                    sendSseChunk(cfd, "");
+                } else if (n == 1) {
+                    // Simulate unexpected HTTP 400 context overflow on Turn 2!
+                    self.returned_400.store(true, .release);
+                    sendJsonHttp(cfd, "400 Bad Request", "{\"error\":{\"message\":\"prompt exceeds max_kv_tokens 1000\"}}");
+                } else {
+                    // Retried Turn 2 must include `<compaction_summary>`!
+                    sendSseHead(cfd);
+                    if (std.mem.indexOf(u8, req.body, "<compaction_summary>") != null) {
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"recovered-from-400-ok\"}}]}\n\n");
+                    } else {
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"missing-summary\"}}]}\n\n");
+                    }
+                    sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":150,\"completion_tokens\":8}}\n\n");
+                    sendSseChunk(cfd, "data: [DONE]\n\n");
+                    sendSseChunk(cfd, "");
+                }
+            }
+        }
+    };
+
+    var mock: Mock400 = .{ .lfd = lis.fd };
+    const srv_t = try std.Thread.spawn(.{}, Mock400.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(lis.fd, std.c.SHUT.RDWR);
+        wakeLoopbackListener(lis.addr);
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{lis.port});
+    defer a.free(url);
+
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    const nw = try NativeWorker.start(a, io, &tel, .{
+        .worker_id = "ovf1",
+        .worker_name = "cobalt-owl-2",
+        .cwd = root_real,
+        .model = "glm-always-think",
+        .sushi_url = url,
+        .initial_prompt = "Read notes.txt and summarize.",
+        .max_context_tokens = 1000,
+        .compact_threshold_pct = 90,
+    });
+    defer nw.deinit();
+
+    try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 5000));
+    try std.testing.expect(mock.returned_400.load(.acquire));
+    // 2 compaction HTTP calls: 1st rejected `reasoning_effort:"none"`, 2nd retried without it and succeeded.
+    try std.testing.expectEqual(@as(u32, 2), mock.compact_calls.load(.acquire));
+    {
+        tel.mu.lockUncancelable(io);
+        defer tel.mu.unlock(io);
+        try std.testing.expectEqual(@as(u32, 1), tel.compactions);
+        try std.testing.expectEqualStrings("glm-always-think", tel.lastCompactModelLocked());
+        try std.testing.expectEqualStrings("recovered-from-400-ok", tel.latest_assistant_text.items);
+    }
+}
+
+test "mcp_native_worker: compaction timeout triggers deterministic fallback without wedging worker" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    // Create a file with ~3 KB body so tool output is large enough to truncate deterministically.
+    const big_file = try std.fs.path.join(a, &.{ root_real, "dump.log" });
+    defer a.free(big_file);
+    const big_body = try a.alloc(u8, 3000);
+    defer a.free(big_body);
+    @memset(big_body, 'L');
+    try mcp_http.writeFileAtomic(a, io, big_file, big_body);
+
+    const lis = try bindLoopbackListener();
+    defer _ = std.c.close(lis.fd);
+
+    const MockTimeout = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        stream_turns: std.atomic.Value(u32) = .init(0),
+        stalled_compact: std.atomic.Value(bool) = .init(false),
+        saw_truncated_tool: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var buf: [65536]u8 = undefined;
+                const req = readHttpReqBuf(cfd, &buf) orelse continue;
+
+                if (std.mem.indexOf(u8, req.body, "\"stream\":false") != null) {
+                    // Stall longer than `compact_timeout_sec = 1` so RCVTIMEO fires, exiting promptly once peer closes!
+                    self.stalled_compact.store(true, .release);
+                    var waited_ms: usize = 0;
+                    while (waited_ms < 2500 and !self.stop.load(.acquire)) : (waited_ms += 25) {
+                        var pfd = [_]posix.pollfd{.{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 }};
+                        if (std.c.poll(&pfd, 1, 25) > 0 and (pfd[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR)) != 0) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                const turn = self.stream_turns.fetchAdd(1, .acq_rel);
+                sendSseHead(cfd);
+                switch (turn) {
+                    0 => {
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"dump.log\\\"}\"}}]}}]}\n\n");
+                        sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":10}}\n\n");
+                    },
+                    1 => {
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t2\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"NOMATCH\\\"}\"}}]}}]}\n\n");
+                        sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1500,\"completion_tokens\":10}}\n\n");
+                    },
+                    2 => {
+                        // Crosses 90% of 2000 -> compaction fires, stalls, times out -> fallback truncates t1!
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t3\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"NOMATCH\\\"}\"}}]}}]}\n\n");
+                        sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1850,\"completion_tokens\":10}}\n\n");
+                    },
+                    else => {
+                        if (std.mem.indexOf(u8, req.body, "compaction fallback: truncated") != null and
+                            std.mem.indexOf(u8, req.body, "ORIGINAL_GOAL_TIMEOUT") != null)
+                        {
+                            self.saw_truncated_tool.store(true, .release);
+                        }
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"survived-timeout-ok\"}}]}\n\n");
+                        sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":10}}\n\n");
+                    },
+                }
+                sendSseChunk(cfd, "data: [DONE]\n\n");
+                sendSseChunk(cfd, "");
+            }
+        }
+    };
+
+    var mock: MockTimeout = .{ .lfd = lis.fd };
+    const srv_t = try std.Thread.spawn(.{}, MockTimeout.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(lis.fd, std.c.SHUT.RDWR);
+        wakeLoopbackListener(lis.addr);
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{lis.port});
+    defer a.free(url);
+
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    const nw = try NativeWorker.start(a, io, &tel, .{
+        .worker_id = "to1",
+        .worker_name = "frost-jay-3",
+        .cwd = root_real,
+        .model = "primary-model",
+        .sushi_url = url,
+        .initial_prompt = "ORIGINAL_GOAL_TIMEOUT",
+        .max_context_tokens = 2000,
+        .compact_threshold_pct = 90,
+        .compact_timeout_sec = 1,
+    });
+    defer nw.deinit();
+
+    try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 8000));
+    try std.testing.expect(mock.stalled_compact.load(.acquire));
+    try std.testing.expect(mock.saw_truncated_tool.load(.acquire));
+    {
+        tel.mu.lockUncancelable(io);
+        defer tel.mu.unlock(io);
+        try std.testing.expectEqual(@as(u32, 1), tel.compactions);
+        try std.testing.expectEqualStrings("survived-timeout-ok", tel.latest_assistant_text.items);
+    }
+
+    const log_json = try tel.getLog().?.queryJsonWithLive(a, "to1", "frost-jay-3", .lifecycle, 0, 50, null);
+    defer a.free(log_json);
+    try std.testing.expect(std.mem.indexOf(u8, log_json, "\"kind\":\"compaction\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_json, "\"fallback\":true") != null);
+}
+
+test "mcp_native_worker: anti-thrash guard posts @coordinator warning and pauses worker after 2 consecutive tight compactions" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+    const sample = try std.fs.path.join(a, &.{ root_real, "data.txt" });
+    defer a.free(sample);
+    try mcp_http.writeFileAtomic(a, io, sample, "ok\n");
+
+    const lis = try bindLoopbackListener();
+    defer _ = std.c.close(lis.fd);
+
+    const MockThrash = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        stream_turns: std.atomic.Value(u32) = .init(0),
+        compact_calls: std.atomic.Value(u32) = .init(0),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var buf: [65536]u8 = undefined;
+                const req = readHttpReqBuf(cfd, &buf) orelse continue;
+
+                if (std.mem.indexOf(u8, req.body, "\"stream\":false") != null) {
+                    _ = self.compact_calls.fetchAdd(1, .acq_rel);
+                    // Return a fairly verbose summary so compacted context remains >= 85% of the tiny 220-token window!
+                    sendJsonHttp(
+                        cfd,
+                        "200 OK",
+                        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"1. Goal: keep checking data.txt thoroughly with all constraints preserved across turns. 2. Files: data.txt inspected repeatedly. 3. Findings: line 1 has ok and details remain large relative to the tiny context window budget. 4. Next: continue inspection.\"}}]}",
+                    );
+                    continue;
+                }
+
+                const turn = self.stream_turns.fetchAdd(1, .acq_rel);
+                sendSseHead(cfd);
+                if (turn < 6) {
+                    var chunk_buf: [256]u8 = undefined;
+                    const c = std.fmt.bufPrint(
+                        &chunk_buf,
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"thr_{d}\",\"function\":{{\"name\":\"read_file\",\"arguments\":\"{{\\\"path\\\":\\\"data.txt\\\"}}\"}}}}]}}}}]}}\n\n",
+                        .{turn},
+                    ) catch unreachable;
+                    sendSseChunk(cfd, c);
+                    // Report 95% usage on every turn so consecutive compactions fire on back-to-back turns.
+                    sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":210,\"completion_tokens\":10}}\n\n");
+                } else {
+                    sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n");
+                    sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":5}}\n\n");
+                }
+                sendSseChunk(cfd, "data: [DONE]\n\n");
+                sendSseChunk(cfd, "");
+            }
+        }
+    };
+
+    var mock: MockThrash = .{ .lfd = lis.fd };
+    const srv_t = try std.Thread.spawn(.{}, MockThrash.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(lis.fd, std.c.SHUT.RDWR);
+        wakeLoopbackListener(lis.addr);
+        srv_t.join();
+    }
+
+    const CaptureBoard = struct {
+        mu: std.Io.Mutex = .init,
+        posted: std.ArrayList(u8) = .empty,
+        post_count: u32 = 0,
+
+        fn post(raw: *anyopaque, alloc: std.mem.Allocator, agent: []const u8, text: []const u8, _: DeliveryMode) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mu.lockUncancelable(std.testing.io);
+            defer self.mu.unlock(std.testing.io);
+            self.post_count += 1;
+            self.posted.clearRetainingCapacity();
+            try self.posted.appendSlice(std.testing.allocator, text);
+            return std.fmt.allocPrint(alloc, "{{\"seq\":1,\"agent\":{f}}}", .{json_text.Str{ .s = agent }});
+        }
+
+        fn read(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: usize) anyerror![]u8 {
+            return alloc.dupe(u8, "{\"head\":0,\"messages\":[]}");
+        }
+    };
+    var board: CaptureBoard = .{};
+    defer board.posted.deinit(a);
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{lis.port});
+    defer a.free(url);
+
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    // Small 220-token window + ~140-token system prompt + verbose summary => compacted context stays >= 85%!
+    const nw = try NativeWorker.start(a, io, &tel, .{
+        .worker_id = "thr1",
+        .worker_name = "jade-lynx-4",
+        .cwd = root_real,
+        .model = "tiny-ctx-model",
+        .sushi_url = url,
+        .system_prompt = "You are a diligent project-agnostic assistant working inside a constrained context window. Always preserve full factual accuracy across steps and inspect files carefully before reporting results.",
+        .initial_prompt = "Read data.txt repeatedly until finished.",
+        .max_context_tokens = 220,
+        .compact_threshold_pct = 90,
+        .board_hooks = .{ .ctx = &board, .postFn = CaptureBoard.post, .readFn = CaptureBoard.read },
+    });
+    defer nw.deinit();
+
+    // Anti-thrash guard must pause the worker instead of looping forever!
+    try std.testing.expectEqual(WorkerState.paused, waitTelNotRunning(&tel, io, 5000));
+    try std.testing.expectEqual(@as(u32, 2), mock.compact_calls.load(.acquire));
+
+    {
+        board.mu.lockUncancelable(io);
+        defer board.mu.unlock(io);
+        try std.testing.expectEqual(@as(u32, 1), board.post_count);
+        try std.testing.expect(std.mem.indexOf(u8, board.posted.items, "@coordinator") != null);
+        // Must be 100% project-agnostic!
+        try std.testing.expect(std.ascii.findIgnoreCase(board.posted.items, "sushi") == null);
+        try std.testing.expect(std.ascii.findIgnoreCase(board.posted.items, "zig") == null);
+    }
+
+    const log_json = try tel.getLog().?.queryJsonWithLive(a, "thr1", "jade-lynx-4", .lifecycle, 0, 50, null);
+    defer a.free(log_json);
+    try std.testing.expect(std.mem.indexOf(u8, log_json, "\"kind\":\"compaction_thrash\"") != null);
+}
+
+test "mcp_native_worker: pause() mid-stream, @steer while paused, and resumePaused() preserve full conversation history" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const lis = try bindLoopbackListener();
+    defer _ = std.c.close(lis.fd);
+
+    const MockPause = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        calls: std.atomic.Value(u32) = .init(0),
+        turn2_streaming: std.atomic.Value(bool) = .init(false),
+        resumed_preserved_history: std.atomic.Value(bool) = .init(false),
+        resumed_board_mention: std.atomic.Value(bool) = .init(false),
+        resumed_from_idle_pause: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var buf: [65536]u8 = undefined;
+                const req = readHttpReqBuf(cfd, &buf) orelse continue;
+
+                const call = self.calls.fetchAdd(1, .acq_rel);
+                sendSseHead(cfd);
+                switch (call) {
+                    0 => {
+                        // Turn 1 completes cleanly and leaves distinctive marker in assistant history.
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"TURN1_ASSISTANT_FACT_987\"}}]}\n\n");
+                        sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10}}\n\n");
+                        sendSseChunk(cfd, "data: [DONE]\n\n");
+                        sendSseChunk(cfd, "");
+                    },
+                    1 => {
+                        // Turn 2 stalls mid-stream so `pause()` cancels it in-flight without killing the worker.
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"halfway-before-pause\"}}]}\n\n");
+                        self.turn2_streaming.store(true, .release);
+                        var w: usize = 0;
+                        while (w < 3000 and !self.stop.load(.acquire)) : (w += 10) {
+                            var pfd = [_]posix.pollfd{.{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 }};
+                            if (std.c.poll(&pfd, 1, 10) > 0 and (pfd[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR)) != 0) {
+                                break;
+                            }
+                        }
+                    },
+                    2 => {
+                        // Turn 3 (after pause -> @steer -> resumePaused) MUST still see Turn 1's assistant fact AND the steer!
+                        if (std.mem.indexOf(u8, req.body, "TURN1_ASSISTANT_FACT_987") != null and
+                            std.mem.indexOf(u8, req.body, "STEER_WHILE_PAUSED_XYZ") != null)
+                        {
+                            self.resumed_preserved_history.store(true, .release);
+                        }
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"resumed-with-steer-ok\"}}]}\n\n");
+                        sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":180,\"completion_tokens\":10}}\n\n");
+                        sendSseChunk(cfd, "data: [DONE]\n\n");
+                        sendSseChunk(cfd, "");
+                    },
+                    3 => {
+                        // Turn 4 drains the board mention queued while paused!
+                        if (std.mem.indexOf(u8, req.body, "TURN1_ASSISTANT_FACT_987") != null and
+                            std.mem.indexOf(u8, req.body, "BOARD_MENTION_WHILE_PAUSED") != null)
+                        {
+                            self.resumed_board_mention.store(true, .release);
+                        }
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"resumed-with-board-mention-ok\"}}]}\n\n");
+                        sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":195,\"completion_tokens\":10}}\n\n");
+                        sendSseChunk(cfd, "data: [DONE]\n\n");
+                        sendSseChunk(cfd, "");
+                    },
+                    else => {
+                        // Turn 5 (after pause while idle -> resumePaused with empty queue).
+                        if (std.mem.indexOf(u8, req.body, "TURN1_ASSISTANT_FACT_987") != null and
+                            std.mem.indexOf(u8, req.body, "Resumed.") != null)
+                        {
+                            self.resumed_from_idle_pause.store(true, .release);
+                        }
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"resumed-from-idle-ok\"}}]}\n\n");
+                        sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":210,\"completion_tokens\":8}}\n\n");
+                        sendSseChunk(cfd, "data: [DONE]\n\n");
+                        sendSseChunk(cfd, "");
+                    },
+                }
+            }
+        }
+    };
+
+    var mock: MockPause = .{ .lfd = lis.fd };
+    const srv_t = try std.Thread.spawn(.{}, MockPause.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(lis.fd, std.c.SHUT.RDWR);
+        wakeLoopbackListener(lis.addr);
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{lis.port});
+    defer a.free(url);
+
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    const nw = try NativeWorker.start(a, io, &tel, .{
+        .worker_id = "pau1",
+        .worker_name = "silver-otter-5",
+        .cwd = root_real,
+        .model = "mock-model",
+        .sushi_url = url,
+        .initial_prompt = "Start task step 1.",
+    });
+    defer nw.deinit();
+
+    // 1. Wait for Turn 1 to finish cleanly to `.idle`.
+    try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
+    // `resumePaused()` on a non-paused worker returns `false`.
+    try std.testing.expect(!nw.resumePaused());
+
+    // 2. Wake with follow-up (Turn 2), wait until mid-stream, then call `pause()`.
+    const fu = try nw.followUp("Start step 2.");
+    a.free(fu);
+    for (0..300) |_| {
+        if (mock.turn2_streaming.load(.acquire)) break;
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expect(mock.turn2_streaming.load(.acquire));
+
+    try std.testing.expect(nw.pause());
+    try std.testing.expectEqual(WorkerState.paused, waitTelNotRunning(&tel, io, 3000));
+
+    // 3. Deliver `@steer` + board mention while `.paused` -> stays `.paused` with messages queued.
+    const st = try nw.steer("STEER_WHILE_PAUSED_XYZ");
+    a.free(st);
+    try std.testing.expectEqual(
+        NativeWorker.DeliverOutcome.skipped,
+        try nw.deliverBoardMessageWithSeqFiltered(10, 0, "skip-running-only", .auto, .only_running),
+    );
+    try std.testing.expectEqual(
+        NativeWorker.DeliverOutcome.queued,
+        try nw.deliverBoardMessageWithSeqFiltered(11, 0, "BOARD_MENTION_WHILE_PAUSED", .auto, .any),
+    );
+    try std.testing.expectEqual(@as(usize, 2), nw.queuedSteers());
+    {
+        tel.mu.lockUncancelable(io);
+        defer tel.mu.unlock(io);
+        try std.testing.expectEqual(WorkerState.paused, tel.state);
+    }
+
+    // 4. `resumePaused()` wakes the worker, drains queued steer + board mention, and preserves Turn 1 history!
+    try std.testing.expect(nw.resumePaused());
+    try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
+    try std.testing.expect(mock.resumed_preserved_history.load(.acquire));
+    try std.testing.expect(mock.resumed_board_mention.load(.acquire));
+    {
+        tel.mu.lockUncancelable(io);
+        defer tel.mu.unlock(io);
+        try std.testing.expectEqualStrings("resumed-with-board-mention-ok", tel.latest_assistant_text.items);
+    }
+
+    // 5. `pause()` while `.idle` transitions immediately to `.paused`; `resumePaused()` with empty queue resumes cleanly.
+    try std.testing.expect(nw.pause());
+    {
+        tel.mu.lockUncancelable(io);
+        defer tel.mu.unlock(io);
+        try std.testing.expectEqual(WorkerState.paused, tel.state);
+    }
+    try std.testing.expect(nw.resumePaused());
+    try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
+    try std.testing.expect(mock.resumed_from_idle_pause.load(.acquire));
+    {
+        tel.mu.lockUncancelable(io);
+        defer tel.mu.unlock(io);
+        try std.testing.expectEqualStrings("resumed-from-idle-ok", tel.latest_assistant_text.items);
+    }
+}
+
+test "mcp_native_worker: SSE usage omission falls back to conservative chars/3.5 context accounting" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const lis = try bindLoopbackListener();
+    defer _ = std.c.close(lis.fd);
+
+    const MockNoUsage = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var buf: [65536]u8 = undefined;
+                _ = readHttpReqBuf(cfd, &buf) orelse continue;
+
+                // Deliberately omit `usage` from SSE stream.
+                sendSseHead(cfd);
+                sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"ok-no-usage\"}}]}\n\n");
+                sendSseChunk(cfd, "data: [DONE]\n\n");
+                sendSseChunk(cfd, "");
+            }
+        }
+    };
+
+    var mock: MockNoUsage = .{ .lfd = lis.fd };
+    const srv_t = try std.Thread.spawn(.{}, MockNoUsage.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(lis.fd, std.c.SHUT.RDWR);
+        wakeLoopbackListener(lis.addr);
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{lis.port});
+    defer a.free(url);
+
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    // 700-byte prompt -> ~200 tokens alone plus system prompt -> ctx_pct clearly > 0 out of 1000!
+    const long_prompt = try a.alloc(u8, 700);
+    defer a.free(long_prompt);
+    @memset(long_prompt, 'P');
+
+    const nw = try NativeWorker.start(a, io, &tel, .{
+        .worker_id = "nou1",
+        .worker_name = "quiet-wren-6",
+        .cwd = root_real,
+        .model = "no-usage-model",
+        .sushi_url = url,
+        .initial_prompt = long_prompt,
+        .max_context_tokens = 1000,
+        .compact_threshold_pct = 90,
+    });
+    defer nw.deinit();
+
+    try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
+    {
+        tel.mu.lockUncancelable(io);
+        defer tel.mu.unlock(io);
+        try std.testing.expect(tel.context_tokens >= 200);
+        try std.testing.expect(tel.ctx_pct >= 20);
+        try std.testing.expectEqualStrings("ok-no-usage", tel.latest_assistant_text.items);
+    }
+}
+
+test "mcp_native_worker: pause() cancels active bash subprocess, preserves tool-call pairing, and resumePaused() continues cleanly" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const lis = try bindLoopbackListener();
+    defer _ = std.c.close(lis.fd);
+
+    const MockBashPause = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        turn: std.atomic.Value(u32) = .init(0),
+        resumed_pairs_valid: std.atomic.Value(bool) = .init(false),
+        saw_second_tool_paused: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var buf: [65536]u8 = undefined;
+                const req = readHttpReqBuf(cfd, &buf) orelse continue;
+
+                const t = self.turn.fetchAdd(1, .acq_rel);
+                sendSseHead(cfd);
+                if (t == 0) {
+                    // Emit 2 tool calls: a slow `bash` sleep + a 2nd `read_file` to verify mid-batch pause pairing!
+                    sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"bp_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 10\\\"}\"}},{\"index\":1,\"id\":\"bp_2\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"missing.txt\\\"}\"}}]}}]}\n\n");
+                    sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}\n\n");
+                } else {
+                    if (verifyToolCallPairingInRequest(std.testing.allocator, req.body)) {
+                        self.resumed_pairs_valid.store(true, .release);
+                    } else |_| {}
+                    if (std.mem.indexOf(u8, req.body, "error: paused") != null) {
+                        self.saw_second_tool_paused.store(true, .release);
+                    }
+                    sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"bash-pause-resumed-ok\"}}]}\n\n");
+                    sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":150,\"completion_tokens\":10}}\n\n");
+                }
+                sendSseChunk(cfd, "data: [DONE]\n\n");
+                sendSseChunk(cfd, "");
+            }
+        }
+    };
+
+    var mock: MockBashPause = .{ .lfd = lis.fd };
+    const srv_t = try std.Thread.spawn(.{}, MockBashPause.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(lis.fd, std.c.SHUT.RDWR);
+        wakeLoopbackListener(lis.addr);
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{lis.port});
+    defer a.free(url);
+
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    const nw = try NativeWorker.start(a, io, &tel, .{
+        .worker_id = "bp1",
+        .worker_name = "brisk-badger-1",
+        .cwd = root_real,
+        .model = "mock-model",
+        .sushi_url = url,
+        .initial_prompt = "Run bash sleep.",
+    });
+    defer nw.deinit();
+
+    // Wait until `active_tool == "bash"` is actually executing.
+    var saw_bash = false;
+    for (0..300) |_| {
+        tel.mu.lockUncancelable(io);
+        const is_bash = if (tel.active_tool) |at| std.mem.eql(u8, at, "bash") else false;
+        tel.mu.unlock(io);
+        if (is_bash) {
+            saw_bash = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expect(saw_bash);
+
+    const t0_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    try std.testing.expect(nw.pause());
+    try std.testing.expectEqual(WorkerState.paused, waitTelNotRunning(&tel, io, 3000));
+    const pause_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0_ms;
+    // Must cancel `sleep 10` promptly (well under 3s) without killing the actor!
+    try std.testing.expect(pause_ms < 3000);
+
+    try std.testing.expect(nw.resumePaused());
+    try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
+    try std.testing.expect(mock.resumed_pairs_valid.load(.acquire));
+    try std.testing.expect(mock.saw_second_tool_paused.load(.acquire));
+    {
+        tel.mu.lockUncancelable(io);
+        defer tel.mu.unlock(io);
+        try std.testing.expectEqualStrings("bash-pause-resumed-ok", tel.latest_assistant_text.items);
+    }
+}
+
+test "mcp_native_worker: pause() immediately followed by resumePaused() never wedges in .paused or sets aborted" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const lis = try bindLoopbackListener();
+    defer _ = std.c.close(lis.fd);
+
+    const MockRace = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        calls: std.atomic.Value(u32) = .init(0),
+        turn1_streaming: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var buf: [65536]u8 = undefined;
+                _ = readHttpReqBuf(cfd, &buf) orelse continue;
+
+                const call = self.calls.fetchAdd(1, .acq_rel);
+                sendSseHead(cfd);
+                if (call == 0) {
+                    sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"mid-stream\"}}]}\n\n");
+                    self.turn1_streaming.store(true, .release);
+                    var w: usize = 0;
+                    while (w < 3000 and !self.stop.load(.acquire)) : (w += 10) {
+                        var pfd = [_]posix.pollfd{.{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 }};
+                        if (std.c.poll(&pfd, 1, 10) > 0 and (pfd[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR)) != 0) {
+                            break;
+                        }
+                    }
+                } else {
+                    sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"immediate-resume-ok\"}}]}\n\n");
+                    sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":6}}\n\n");
+                    sendSseChunk(cfd, "data: [DONE]\n\n");
+                    sendSseChunk(cfd, "");
+                }
+            }
+        }
+    };
+
+    var mock: MockRace = .{ .lfd = lis.fd };
+    const srv_t = try std.Thread.spawn(.{}, MockRace.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(lis.fd, std.c.SHUT.RDWR);
+        wakeLoopbackListener(lis.addr);
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{lis.port});
+    defer a.free(url);
+
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    const nw = try NativeWorker.start(a, io, &tel, .{
+        .worker_id = "pr1",
+        .worker_name = "keen-kestrel-2",
+        .cwd = root_real,
+        .model = "mock-model",
+        .sushi_url = url,
+        .initial_prompt = "Do task.",
+    });
+    defer nw.deinit();
+
+    for (0..300) |_| {
+        if (mock.turn1_streaming.load(.acquire)) break;
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expect(mock.turn1_streaming.load(.acquire));
+
+    // Fire `pause()` immediately followed by `resumePaused()` with zero delay while Turn 1 is unwinding!
+    try std.testing.expect(nw.pause());
+    try std.testing.expect(nw.resumePaused());
+
+    // Must settle cleanly to `.idle` (NOT wedged in `.paused`) with `aborted == false`!
+    try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 4000));
+    {
+        tel.mu.lockUncancelable(io);
+        defer tel.mu.unlock(io);
+        try std.testing.expect(!tel.aborted);
+        try std.testing.expectEqualStrings("immediate-resume-ok", tel.latest_assistant_text.items);
+    }
+}
+
+test "mcp_native_worker: requestCompact() while .paused stays .paused, and pause() cancels in-flight idle requestCompact()" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const lis = try bindLoopbackListener();
+    defer _ = std.c.close(lis.fd);
+
+    const MockCompactCancel = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        stall_next_compact: std.atomic.Value(bool) = .init(false),
+        compact_in_flight: std.atomic.Value(bool) = .init(false),
+        compact_calls: std.atomic.Value(u32) = .init(0),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var buf: [65536]u8 = undefined;
+                const req = readHttpReqBuf(cfd, &buf) orelse continue;
+
+                if (std.mem.indexOf(u8, req.body, "\"stream\":false") != null) {
+                    _ = self.compact_calls.fetchAdd(1, .acq_rel);
+                    if (self.stall_next_compact.load(.acquire)) {
+                        self.compact_in_flight.store(true, .release);
+                        var w: usize = 0;
+                        while (w < 10_000 and !self.stop.load(.acquire)) : (w += 15) {
+                            var pfd = [_]posix.pollfd{.{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 }};
+                            if (std.c.poll(&pfd, 1, 15) > 0 and (pfd[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR)) != 0) {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    sendJsonHttp(cfd, "200 OK", "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"1. Goal: keep going\\n2. Files: None\\n3. Findings: ok\\n4. Next: resume\"}}]}");
+                    continue;
+                }
+
+                sendSseHead(cfd);
+                sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"turn-ok\"}}]}\n\n");
+                sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":8}}\n\n");
+                sendSseChunk(cfd, "data: [DONE]\n\n");
+                sendSseChunk(cfd, "");
+            }
+        }
+    };
+
+    var mock: MockCompactCancel = .{ .lfd = lis.fd };
+    const srv_t = try std.Thread.spawn(.{}, MockCompactCancel.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(lis.fd, std.c.SHUT.RDWR);
+        wakeLoopbackListener(lis.addr);
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{lis.port});
+    defer a.free(url);
+
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    const nw = try NativeWorker.start(a, io, &tel, .{
+        .worker_id = "pc1",
+        .worker_name = "lunar-llama-3",
+        .cwd = root_real,
+        .model = "mock-model",
+        .sushi_url = url,
+        .initial_prompt = "Step 1.",
+        .max_context_tokens = 2000,
+        .compact_timeout_sec = 10,
+    });
+    defer nw.deinit();
+
+    // 1. Settle to `.idle`, then pause and call `requestCompact()` while `.paused` -> compacts & stays `.paused`.
+    try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
+    try std.testing.expect(nw.pause());
+    nw.requestCompact();
+    try std.testing.expectEqual(@as(u32, 1), waitCompactionCount(&tel, io, 1, 3000));
+    {
+        tel.mu.lockUncancelable(io);
+        defer tel.mu.unlock(io);
+        try std.testing.expectEqual(WorkerState.paused, tel.state);
+        try std.testing.expectEqual(@as(u32, 1), tel.compactions);
+    }
+
+    // 2. Resume to `.idle`, start a stalled idle `requestCompact()`, then call `pause()` -> cancels HTTP promptly!
+    try std.testing.expect(nw.resumePaused());
+    try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
+
+    mock.stall_next_compact.store(true, .release);
+    nw.requestCompact();
+    for (0..300) |_| {
+        if (mock.compact_in_flight.load(.acquire)) break;
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expect(mock.compact_in_flight.load(.acquire));
+
+    const t0_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    try std.testing.expect(nw.pause());
+    // Wait for `compacting == false` and `state == .paused`.
+    var reached_paused = false;
+    for (0..300) |_| {
+        tel.mu.lockUncancelable(io);
+        const done_c = !tel.compacting and tel.state == .paused;
+        tel.mu.unlock(io);
+        if (done_c) {
+            reached_paused = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    const cancel_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0_ms;
+    try std.testing.expect(reached_paused);
+    // Must cancel the 10s stalled compaction immediately (<2s), not wait for socket timeout!
+    try std.testing.expect(cancel_ms < 2000);
+}
+
+test "mcp_native_worker: back-to-back HTTP 400 context overflow settles cleanly to error after exactly 1 retry" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const lis = try bindLoopbackListener();
+    defer _ = std.c.close(lis.fd);
+
+    const MockDouble400 = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        stream_400_count: std.atomic.Value(u32) = .init(0),
+        compact_calls: std.atomic.Value(u32) = .init(0),
+        turn1_done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var buf: [65536]u8 = undefined;
+                const req = readHttpReqBuf(cfd, &buf) orelse continue;
+
+                if (std.mem.indexOf(u8, req.body, "\"stream\":false") != null) {
+                    _ = self.compact_calls.fetchAdd(1, .acq_rel);
+                    sendJsonHttp(cfd, "200 OK", "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"1. Goal: retry\\n2. Files: None\\n3. Findings: compacted\\n4. Next: retry\"}}]}");
+                    continue;
+                }
+
+                if (!self.turn1_done.swap(true, .acq_rel)) {
+                    // Turn 1 succeeds so Turn 2 has history to compact.
+                    sendSseHead(cfd);
+                    sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"turn-1-ok\"}}]}\n\n");
+                    sendSseChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":8}}\n\n");
+                    sendSseChunk(cfd, "data: [DONE]\n\n");
+                    sendSseChunk(cfd, "");
+                    continue;
+                }
+
+                // Every Turn 2 attempt returns HTTP 400 context overflow!
+                _ = self.stream_400_count.fetchAdd(1, .acq_rel);
+                sendJsonHttp(cfd, "400 Bad Request", "{\"error\":{\"message\":\"context_length_exceeded: prompt too long\"}}");
+            }
+        }
+    };
+
+    var mock: MockDouble400 = .{ .lfd = lis.fd };
+    const srv_t = try std.Thread.spawn(.{}, MockDouble400.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(lis.fd, std.c.SHUT.RDWR);
+        wakeLoopbackListener(lis.addr);
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{lis.port});
+    defer a.free(url);
+
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    const nw = try NativeWorker.start(a, io, &tel, .{
+        .worker_id = "d400",
+        .worker_name = "maple-mink-4",
+        .cwd = root_real,
+        .model = "mock-model",
+        .sushi_url = url,
+        .initial_prompt = "Step 1.",
+        .max_context_tokens = 1000,
+        .compact_threshold_pct = 90,
+    });
+    defer nw.deinit();
+
+    try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
+    const fu = try nw.followUp("Step 2 triggers persistent 400.");
+    a.free(fu);
+
+    // Must compact ONCE, retry ONCE (2 total 400s), then settle cleanly to `.@"error"` (no infinite loop!).
+    try std.testing.expectEqual(WorkerState.@"error", waitTelNotRunning(&tel, io, 4000));
+    try std.testing.expectEqual(@as(u32, 1), mock.compact_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), mock.stream_400_count.load(.acquire));
+    {
+        tel.mu.lockUncancelable(io);
+        defer tel.mu.unlock(io);
+        try std.testing.expectEqual(@as(u32, 1), tel.compactions);
+        try std.testing.expect(tel.run_had_error);
+    }
+}

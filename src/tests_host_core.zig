@@ -31,6 +31,7 @@ test {
     _ = @import("mcp/http_client.zig");
     _ = @import("mcp/http_server_test.zig");
     _ = @import("mcp/worker_types.zig");
+    _ = @import("mcp/compactor.zig");
     _ = @import("mcp/sse_client.zig");
     _ = @import("mcp/worker_tools.zig");
     _ = @import("mcp/native_worker_test.zig");

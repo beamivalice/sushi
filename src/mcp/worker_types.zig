@@ -23,6 +23,42 @@ pub const TURNS_NUDGE_DEN: u64 = 5;
 pub const STEER_TURN_EXTENSION: u64 = 8;
 pub const MAX_TOOL_CALLS_PER_TURN: usize = 64;
 
+/// Default context window size used when `/v1/models` `max_model_len` is absent or omitted.
+pub const DEFAULT_MAX_CONTEXT_TOKENS: u64 = 131_072;
+/// Default auto-compaction trigger threshold (% of `max_context_tokens`). `0` disables auto-compact.
+pub const DEFAULT_COMPACT_THRESHOLD_PCT: u8 = 90;
+pub const MIN_COMPACT_THRESHOLD_PCT: u8 = 50;
+pub const MAX_COMPACT_THRESHOLD_PCT: u8 = 98;
+/// Default HTTP timeout (seconds) for compaction summarization requests.
+pub const DEFAULT_COMPACT_TIMEOUT_SEC: i64 = 30;
+pub const MAX_COMPACT_MODEL_BYTES: usize = 128;
+pub const MAX_CWD_REL_BYTES: usize = 256;
+
+/// Returns true when `pct` is `0` (disabled) or in `50..=98`.
+pub fn isValidCompactThresholdPct(pct: u8) bool {
+    return pct == 0 or (pct >= MIN_COMPACT_THRESHOLD_PCT and pct <= MAX_COMPACT_THRESHOLD_PCT);
+}
+
+/// Normalizes an auto-compaction threshold percentage (`0` stays `0`, otherwise clamped to `50..=98`).
+pub fn normalizeCompactThresholdPct(pct: u8) u8 {
+    if (pct == 0) return 0;
+    return @min(@max(pct, MIN_COMPACT_THRESHOLD_PCT), MAX_COMPACT_THRESHOLD_PCT);
+}
+
+/// Computes `(context_tokens * 100) / max_context_tokens` clamped to `0..=100` (overflow-safe).
+pub fn computeCtxPct(context_tokens: u64, max_context_tokens: u64) u8 {
+    if (max_context_tokens == 0 or context_tokens == 0) return 0;
+    const pct = (@as(u128, context_tokens) * 100) / @as(u128, max_context_tokens);
+    return if (pct >= 100) 100 else @intCast(pct);
+}
+
+/// Returns true when auto-compaction is enabled (`threshold_pct > 0`) and `context_tokens`
+/// has reached or exceeded `threshold_pct`% of `max_context_tokens` (exact `u128` cross-multiply).
+pub fn shouldAutoCompact(context_tokens: u64, max_context_tokens: u64, threshold_pct: u8) bool {
+    if (threshold_pct == 0 or max_context_tokens == 0 or context_tokens == 0) return false;
+    return @as(u128, context_tokens) * 100 >= @as(u128, max_context_tokens) * @as(u128, threshold_pct);
+}
+
 /// Truncates `s` to at most `max_bytes` without splitting a multi-byte UTF-8 codepoint.
 pub const truncateUtf8 = workspace_fs.truncateUtf8;
 
@@ -58,6 +94,7 @@ pub const AccessMode = enum {
 pub const WorkerState = enum {
     running,
     idle,
+    paused,
     exited,
     @"error",
 
@@ -65,6 +102,7 @@ pub const WorkerState = enum {
         return switch (self) {
             .running => "running",
             .idle => "idle",
+            .paused => "paused",
             .exited => "exited",
             .@"error" => "error",
         };
@@ -193,6 +231,20 @@ pub const BoardHooks = struct {
     unreadInfoFn: ?BoardUnreadFn = null,
 };
 
+/// Optional resolver callback selecting the compaction model for `primary_model`.
+/// Writes the resolved model ID into `out_buf` and returns the active slice, or returns
+/// `null` to fall back to `primary_model`. Keeps `compactor.zig` decoupled and MLX-free.
+pub const FastModelResolveFn = *const fn (
+    ctx: *anyopaque,
+    primary_model: []const u8,
+    out_buf: []u8,
+) ?[]const u8;
+
+pub const FastModelResolver = struct {
+    ctx: *anyopaque,
+    resolveFn: FastModelResolveFn,
+};
+
 // ── Worker Telemetry ────────────────────────────────────────────────────
 
 /// Shared worker telemetry & status state embedded by `worker_pool.Worker` (and usable standalone in tests).
@@ -216,6 +268,27 @@ pub const Telemetry = struct {
     prompt_tokens: u64 = 0,
     completion_tokens: u64 = 0,
     cached_tokens: u64 = 0,
+    /// Model's maximum context length (`max_model_len` from `/v1/models` or `SpawnConfig`).
+    max_context_tokens: u64 = DEFAULT_MAX_CONTEXT_TOKENS,
+    /// Active conversation context size (latest turn's prompt tokens or post-compaction estimate).
+    context_tokens: u64 = 0,
+    /// Active context percentage `(context_tokens * 100) / max_context_tokens`, clamped `0..=100`.
+    ctx_pct: u8 = 0,
+    /// Auto-compaction threshold (`0` = disabled, else `50..=98`, default `90`).
+    compact_threshold_pct: u8 = DEFAULT_COMPACT_THRESHOLD_PCT,
+    /// Lifetime completed compaction count (including deterministic fallbacks).
+    compactions: u32 = 0,
+    /// True while a compaction pass is actively executing.
+    compacting: bool = false,
+    last_compact_model: [MAX_COMPACT_MODEL_BYTES]u8 = @splat(0),
+    last_compact_model_len: usize = 0,
+    /// Relative working subdirectory inside the board workspace root (e.g. `"packages/api"`).
+    cwd_rel: [MAX_CWD_REL_BYTES]u8 = @splat(0),
+    cwd_rel_len: usize = 0,
+    /// Monotonic awake timestamp (ms) when `active_tool` started (`null` when no tool is running).
+    active_tool_started_ms: ?i64 = null,
+    /// Elapsed seconds of the currently running tool (refreshed via `refreshStallSecLocked`).
+    stall_sec: u64 = 0,
     last_event_ms: i64 = 0,
     active_tool: ?[]u8 = null,
     active_tool_args: ?[]u8 = null,
@@ -252,6 +325,56 @@ pub const Telemetry = struct {
         if (self.log.load(.acquire)) |wl| wl.append(input);
     }
 
+    pub fn appendCompactionLog(
+        self: *Telemetry,
+        turn: u64,
+        meta: worker_log.CompactionMeta,
+        elapsed_ms: i64,
+        detail_text: ?[]const u8,
+    ) void {
+        if (self.log.load(.acquire)) |wl| wl.appendCompaction(turn, meta, elapsed_ms, detail_text);
+    }
+
+    pub fn lastCompactModelLocked(self: *const Telemetry) []const u8 {
+        return self.last_compact_model[0..self.last_compact_model_len];
+    }
+
+    pub fn setLastCompactModelLocked(self: *Telemetry, model: []const u8) void {
+        const clean = truncateUtf8(model, self.last_compact_model.len);
+        @memcpy(self.last_compact_model[0..clean.len], clean);
+        self.last_compact_model_len = clean.len;
+    }
+
+    pub fn cwdRelLocked(self: *const Telemetry) []const u8 {
+        return self.cwd_rel[0..self.cwd_rel_len];
+    }
+
+    pub fn setCwdRelLocked(self: *Telemetry, rel: []const u8) void {
+        const clean = truncateUtf8(rel, self.cwd_rel.len);
+        @memcpy(self.cwd_rel[0..clean.len], clean);
+        self.cwd_rel_len = clean.len;
+    }
+
+    pub fn updateContextLocked(self: *Telemetry, cur_context_tokens: u64) void {
+        self.context_tokens = cur_context_tokens;
+        self.ctx_pct = computeCtxPct(cur_context_tokens, self.max_context_tokens);
+    }
+
+    /// Computes live elapsed seconds for the currently running tool (`0` if idle / no tool running).
+    pub fn currentStallSecLocked(self: *const Telemetry) u64 {
+        if (self.active_tool == null) return 0;
+        const started_ms = self.active_tool_started_ms orelse return 0;
+        const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+        const elapsed_ms = @max(@as(i64, 0), now_ms - started_ms);
+        return @intCast(@divTrunc(elapsed_ms, 1000));
+    }
+
+    /// Refreshes and returns `self.stall_sec` from `active_tool_started_ms`.
+    pub fn refreshStallSecLocked(self: *Telemetry) u64 {
+        self.stall_sec = self.currentStallSecLocked();
+        return self.stall_sec;
+    }
+
     pub fn logPath(self: *const Telemetry) ?[]const u8 {
         return if (self.log.load(.acquire)) |wl| wl.logPath() else null;
     }
@@ -281,6 +404,13 @@ pub const Telemetry = struct {
             self.allocator.dupe(u8, worker_log.truncateUtf8(args_summary.?, worker_log.MAX_SUMMARY_BYTES)) catch null
         else
             null;
+        if (self.active_tool != null) {
+            self.active_tool_started_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+            self.stall_sec = 0;
+        } else {
+            self.active_tool_started_ms = null;
+            self.stall_sec = 0;
+        }
     }
 
     pub fn setActiveToolLocked(self: *Telemetry, tool_name: ?[]const u8) void {
@@ -463,6 +593,19 @@ pub const SpawnConfig = struct {
     /// Optional per-worker sampling overrides (all-null = server/model defaults).
     sampling: SamplingParams = .{},
     max_turns: u64 = MAX_TURNS_PER_BURST,
+    /// Optional explicit model context limit (`null` -> default 131072, or queried from `/v1/models`
+    /// when `query_model_max_context` is true).
+    max_context_tokens: ?u64 = null,
+    /// When true and `max_context_tokens` is null, query `/v1/models` `max_model_len` at startup.
+    query_model_max_context: bool = false,
+    /// Auto-compaction threshold percentage (`0` = off, or `50..=98`, default `90`).
+    compact_threshold_pct: u8 = DEFAULT_COMPACT_THRESHOLD_PCT,
+    /// Relative subdir inside the workspace root for UI telemetry (optional).
+    cwd_rel: ?[]const u8 = null,
+    /// Optional fast-model resolver hook used by `compactor.zig` (falls back to `model`).
+    fast_model_resolver: ?FastModelResolver = null,
+    /// HTTP timeout (seconds) for compaction summarization requests (default 30s).
+    compact_timeout_sec: i64 = DEFAULT_COMPACT_TIMEOUT_SEC,
 };
 
 pub const QueuedPrompt = struct {
@@ -490,4 +633,60 @@ test "worker_types: AccessMode parse, name, and allowsWriteTools" {
     try std.testing.expectEqualStrings("full_access", AccessMode.full_access.name());
     try std.testing.expect(!AccessMode.read_only.allowsWriteTools());
     try std.testing.expect(AccessMode.full_access.allowsWriteTools());
+}
+
+test "worker_types: WorkerState.paused, context math, compact threshold validation, and telemetry helpers" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expectEqualStrings("paused", WorkerState.paused.name());
+
+    // Threshold validation & normalization.
+    try std.testing.expect(isValidCompactThresholdPct(0));
+    try std.testing.expect(isValidCompactThresholdPct(50));
+    try std.testing.expect(isValidCompactThresholdPct(90));
+    try std.testing.expect(isValidCompactThresholdPct(98));
+    try std.testing.expect(!isValidCompactThresholdPct(1));
+    try std.testing.expect(!isValidCompactThresholdPct(49));
+    try std.testing.expect(!isValidCompactThresholdPct(99));
+    try std.testing.expectEqual(@as(u8, 0), normalizeCompactThresholdPct(0));
+    try std.testing.expectEqual(@as(u8, 50), normalizeCompactThresholdPct(20));
+    try std.testing.expectEqual(@as(u8, 90), normalizeCompactThresholdPct(90));
+    try std.testing.expectEqual(@as(u8, 98), normalizeCompactThresholdPct(100));
+
+    // Context percentage clamping & auto-compact trigger math.
+    try std.testing.expectEqual(@as(u8, 0), computeCtxPct(0, 1000));
+    try std.testing.expectEqual(@as(u8, 0), computeCtxPct(500, 0));
+    try std.testing.expectEqual(@as(u8, 89), computeCtxPct(899, 1000));
+    try std.testing.expectEqual(@as(u8, 90), computeCtxPct(900, 1000));
+    try std.testing.expectEqual(@as(u8, 100), computeCtxPct(2500, 1000));
+    try std.testing.expect(!shouldAutoCompact(899, 1000, 90));
+    try std.testing.expect(shouldAutoCompact(900, 1000, 90));
+    try std.testing.expect(!shouldAutoCompact(999, 1000, 0));
+    try std.testing.expect(!shouldAutoCompact(0, 1, 90));
+    try std.testing.expect(!shouldAutoCompact(89, 99, 90));
+    try std.testing.expect(shouldAutoCompact(90, 99, 90));
+
+    // Telemetry context, model, cwd_rel, and active-tool stall helpers.
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+    tel.max_context_tokens = 1000;
+    tel.updateContextLocked(920);
+    try std.testing.expectEqual(@as(u64, 920), tel.context_tokens);
+    try std.testing.expectEqual(@as(u8, 92), tel.ctx_pct);
+
+    tel.setLastCompactModelLocked("fast-mini-4bpw");
+    try std.testing.expectEqualStrings("fast-mini-4bpw", tel.lastCompactModelLocked());
+    tel.setCwdRelLocked("services/api");
+    try std.testing.expectEqualStrings("services/api", tel.cwdRelLocked());
+
+    try std.testing.expectEqual(@as(u64, 0), tel.currentStallSecLocked());
+    tel.setActiveToolWithArgsLocked("bash", "pytest");
+    try std.testing.expect(tel.active_tool_started_ms != null);
+    tel.active_tool_started_ms = tel.active_tool_started_ms.? - 125_000;
+    try std.testing.expect(tel.refreshStallSecLocked() >= 125);
+    tel.setActiveToolLocked(null);
+    try std.testing.expectEqual(@as(?i64, null), tel.active_tool_started_ms);
+    try std.testing.expectEqual(@as(u64, 0), tel.currentStallSecLocked());
+    try std.testing.expectEqual(@as(u64, 0), tel.stall_sec);
 }

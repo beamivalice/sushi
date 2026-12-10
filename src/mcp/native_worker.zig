@@ -12,6 +12,7 @@
 const std = @import("std");
 pub const posix = std.posix;
 const json_text = @import("../text/json_text.zig");
+pub const compactor = @import("compactor.zig");
 const mcp_http = @import("http_client.zig");
 const sse_client = @import("sse_client.zig");
 const worker_log = @import("worker_log.zig");
@@ -31,6 +32,18 @@ pub const TURNS_NUDGE_NUM = worker_types.TURNS_NUDGE_NUM;
 pub const TURNS_NUDGE_DEN = worker_types.TURNS_NUDGE_DEN;
 pub const STEER_TURN_EXTENSION = worker_types.STEER_TURN_EXTENSION;
 pub const MAX_TOOL_CALLS_PER_TURN = worker_types.MAX_TOOL_CALLS_PER_TURN;
+pub const DEFAULT_MAX_CONTEXT_TOKENS = worker_types.DEFAULT_MAX_CONTEXT_TOKENS;
+pub const DEFAULT_COMPACT_THRESHOLD_PCT = worker_types.DEFAULT_COMPACT_THRESHOLD_PCT;
+pub const MIN_COMPACT_THRESHOLD_PCT = worker_types.MIN_COMPACT_THRESHOLD_PCT;
+pub const MAX_COMPACT_THRESHOLD_PCT = worker_types.MAX_COMPACT_THRESHOLD_PCT;
+pub const DEFAULT_COMPACT_TIMEOUT_SEC = worker_types.DEFAULT_COMPACT_TIMEOUT_SEC;
+
+pub const isValidCompactThresholdPct = worker_types.isValidCompactThresholdPct;
+pub const normalizeCompactThresholdPct = worker_types.normalizeCompactThresholdPct;
+pub const computeCtxPct = worker_types.computeCtxPct;
+pub const shouldAutoCompact = worker_types.shouldAutoCompact;
+pub const FastModelResolveFn = worker_types.FastModelResolveFn;
+pub const FastModelResolver = worker_types.FastModelResolver;
 
 pub const nudgeTurnFor = worker_types.nudgeTurnFor;
 pub const shouldResetNudge = worker_types.shouldResetNudge;
@@ -129,12 +142,20 @@ pub const NativeWorker = struct {
     board_hooks: ?BoardHooks,
     sampling: SamplingParams = .{},
     max_turns: u64,
+    max_context_tokens: u64 = DEFAULT_MAX_CONTEXT_TOKENS,
+    query_model_max_context: bool = false,
+    compact_threshold_pct: u8 = DEFAULT_COMPACT_THRESHOLD_PCT,
+    fast_model_resolver: ?FastModelResolver = null,
+    compact_timeout_sec: i64 = DEFAULT_COMPACT_TIMEOUT_SEC,
 
-    // Worker-thread-only board unread cursor & turn number (no mutex needed).
+    // Worker-thread-only board unread cursor, turn number, & compaction tracking (no mutex needed).
     last_seen_board_seq: u64 = 0,
     last_notified_board_seq: u64 = 0,
     last_board_clear_gen: u64 = 0,
     current_turn: u64 = 0,
+    last_context_tokens: u64 = 0,
+    last_compaction_turn: ?u64 = null,
+    last_auto_compact_turn: ?u64 = null,
     delivered_mention_seqs: [64]u64 = @splat(0),
     delivered_mention_len: usize = 0,
 
@@ -156,6 +177,10 @@ pub const NativeWorker = struct {
     steer_queue: std.ArrayList(QueuedPrompt) = .empty,
     follow_up_queue: std.ArrayList(QueuedPrompt) = .empty,
     abort_requested: bool = false,
+    pause_requested: bool = false,
+    is_paused: bool = false,
+    resume_requested: bool = false,
+    compact_requested: bool = false,
     terminating: bool = false,
     cmd_seq: u64 = 0,
 
@@ -211,6 +236,12 @@ pub const NativeWorker = struct {
         errdefer allocator.destroy(self);
 
         const init_max_turns = @min(@max(MIN_TURNS_PER_BURST, cfg.max_turns), MAX_TURNS_LIMIT);
+        const init_max_ctx: u64 = if (cfg.max_context_tokens) |mc|
+            (if (mc > 0) mc else DEFAULT_MAX_CONTEXT_TOKENS)
+        else
+            DEFAULT_MAX_CONTEXT_TOKENS;
+        const init_compact_pct = normalizeCompactThresholdPct(cfg.compact_threshold_pct);
+        const init_compact_timeout: i64 = if (cfg.compact_timeout_sec > 0) cfg.compact_timeout_sec else DEFAULT_COMPACT_TIMEOUT_SEC;
 
         self.* = .{
             .allocator = allocator,
@@ -229,6 +260,11 @@ pub const NativeWorker = struct {
             .board_hooks = cfg.board_hooks,
             .sampling = cfg.sampling,
             .max_turns = init_max_turns,
+            .max_context_tokens = init_max_ctx,
+            .query_model_max_context = cfg.query_model_max_context and (cfg.max_context_tokens == null or cfg.max_context_tokens.? == 0),
+            .compact_threshold_pct = init_compact_pct,
+            .fast_model_resolver = cfg.fast_model_resolver,
+            .compact_timeout_sec = init_compact_timeout,
             .abort_pipe = abort_pipe,
         };
         self.follow_up_queue.append(allocator, .{ .text = init_prompt }) catch |err| {
@@ -242,6 +278,11 @@ pub const NativeWorker = struct {
         tel.burst_turns = 0;
         tel.turn_budget = init_max_turns;
         tel.max_turns = init_max_turns;
+        tel.max_context_tokens = init_max_ctx;
+        tel.context_tokens = 0;
+        tel.ctx_pct = 0;
+        tel.compact_threshold_pct = init_compact_pct;
+        if (cfg.cwd_rel) |rel| tel.setCwdRelLocked(rel);
         tel.last_event_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
         tel.mu.unlock(io);
 
@@ -388,6 +429,7 @@ pub const NativeWorker = struct {
         defer if (msg_owned) |m| self.allocator.free(m);
 
         var outcome: DeliverOutcome = .exited;
+        var push_steer = false;
         var turn_snap: u64 = 0;
         {
             self.mailbox_mu.lockUncancelable(self.io);
@@ -409,6 +451,10 @@ pub const NativeWorker = struct {
                     .queued
                 else
                     .steered,
+                .paused => if (filter == .only_running)
+                    .skipped
+                else
+                    .queued,
                 .idle, .@"error" => if (filter == .only_running)
                     .skipped
                 else
@@ -422,7 +468,8 @@ pub const NativeWorker = struct {
                 .board_seq = if (seq != 0) seq else null,
                 .board_clear_gen = clear_gen,
             };
-            if (outcome == .steered) {
+            push_steer = (outcome == .steered) or (self.tel.state == .paused and mode != .follow_up);
+            if (push_steer) {
                 try self.steer_queue.ensureUnusedCapacity(self.allocator, 1);
                 self.steer_queue.appendAssumeCapacity(item);
             } else {
@@ -444,7 +491,7 @@ pub const NativeWorker = struct {
             self.tel.appendLog(.{
                 .turn = turn_snap,
                 .category = .board,
-                .kind = if (outcome == .steered) "steer" else "follow_up",
+                .kind = if (push_steer) "steer" else "follow_up",
                 .summary = sum orelse worker_log.truncateUtf8(message, worker_log.MAX_SUMMARY_BYTES),
                 .text = message,
             });
@@ -550,6 +597,115 @@ pub const NativeWorker = struct {
         return result;
     }
 
+    /// Schedules an immediate non-destructive manual compaction pass.
+    /// Wakes an `.idle` or `.paused` worker cleanly to compact in place without changing its state;
+    /// for a `.running` worker, compacts at the end of the active turn without cancelling generation.
+    pub fn requestCompact(self: *NativeWorker) void {
+        self.mailbox_mu.lockUncancelable(self.io);
+        var wake = false;
+        if (!self.terminating) {
+            self.tel.mu.lockUncancelable(self.io);
+            const alive = self.tel.state != .exited;
+            self.tel.mu.unlock(self.io);
+            if (alive) {
+                self.compact_requested = true;
+                wake = true;
+            }
+        }
+        self.mailbox_mu.unlock(self.io);
+        if (wake) self.mailbox_cv.broadcast(self.io);
+    }
+
+    /// Cancels any in-flight generation / active tool and transitions the worker to `.paused`,
+    /// preserving full conversation history so callers can `@steer`, compact, or resume without
+    /// terminating the actor. Returns `false` if the worker has already exited or is terminating.
+    pub fn pause(self: *NativeWorker) bool {
+        var need_cancel = false;
+        var emit_log = false;
+        var turn_snap: u64 = 0;
+        {
+            self.mailbox_mu.lockUncancelable(self.io);
+            defer self.mailbox_mu.unlock(self.io);
+            if (self.terminating) return false;
+
+            self.tel.mu.lockUncancelable(self.io);
+            defer self.tel.mu.unlock(self.io);
+            if (self.tel.state == .exited) return false;
+            if (self.is_paused and self.tel.state == .paused) return true;
+
+            self.is_paused = true;
+            self.resume_requested = false;
+            turn_snap = self.tel.turns;
+            if (self.tel.state == .running or self.tel.compacting) {
+                self.pause_requested = true;
+                need_cancel = true;
+            } else {
+                self.pause_requested = false;
+                self.tel.thinking_chars = 0;
+                self.tel.clearLiveThinkingLocked();
+                self.tel.stream_text_buf.clearRetainingCapacity();
+                self.tel.setActiveToolLocked(null);
+                self.tel.state = .paused;
+                self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+                self.tel.pushEventLocked("{\"type\":\"paused\"}");
+                emit_log = true;
+            }
+        }
+
+        if (need_cancel) {
+            self.turn_cancel.cancel(self.io);
+            self.pokeAbortPipe();
+            self.signalActiveBash(.TERM);
+        }
+        self.mailbox_cv.broadcast(self.io);
+        self.tel.cv.broadcast(self.io);
+        if (emit_log) {
+            self.tel.appendLog(.{
+                .turn = turn_snap,
+                .category = .lifecycle,
+                .kind = "paused",
+                .summary = "worker paused",
+            });
+        }
+        return true;
+    }
+
+    /// Resumes a `.paused` worker cleanly, preserving full conversation history and draining any
+    /// steers/follow-ups queued while paused. Returns `false` if the worker is not paused or exited.
+    pub fn resumePaused(self: *NativeWorker) bool {
+        var turn_snap: u64 = 0;
+        {
+            self.mailbox_mu.lockUncancelable(self.io);
+            defer self.mailbox_mu.unlock(self.io);
+            if (self.terminating) return false;
+
+            self.tel.mu.lockUncancelable(self.io);
+            defer self.tel.mu.unlock(self.io);
+            if (self.tel.state == .exited) return false;
+            if (!self.is_paused and self.tel.state != .paused) return false;
+
+            self.is_paused = false;
+            self.pause_requested = false;
+            self.resume_requested = true;
+            turn_snap = self.tel.turns;
+            self.tel.state = .running;
+            self.tel.run_had_error = false;
+            self.tel.aborted = false;
+            self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+            self.tel.pushEventLocked("{\"type\":\"resumed\"}");
+        }
+
+        self.mailbox_cv.broadcast(self.io);
+        self.tel.cv.broadcast(self.io);
+        self.tel.appendLog(.{
+            .turn = turn_snap,
+            .category = .lifecycle,
+            .kind = "resumed",
+            .summary = "worker resumed",
+        });
+        return true;
+    }
+
     /// Soft abort (`terminate=false`): cancels the active SSE stream and kills any active `bash` process group,
     /// unwinding the current run cleanly to `idle` while keeping the worker alive for future wakes.
     pub fn softAbort(self: *NativeWorker) ![]u8 {
@@ -559,6 +715,10 @@ pub const NativeWorker = struct {
             return error.WorkerNotRunning;
         }
         self.abort_requested = true;
+        self.pause_requested = false;
+        self.is_paused = false;
+        self.resume_requested = false;
+        self.compact_requested = false;
         for (self.steer_queue.items) |m| self.allocator.free(m.text);
         self.steer_queue.clearRetainingCapacity();
         for (self.follow_up_queue.items) |m| self.allocator.free(m.text);
@@ -647,9 +807,54 @@ pub const NativeWorker = struct {
         return self.terminating or self.abort_requested;
     }
 
+    fn isPauseRequested(self: *NativeWorker) bool {
+        self.mailbox_mu.lockUncancelable(self.io);
+        defer self.mailbox_mu.unlock(self.io);
+        return self.pause_requested;
+    }
+
+    fn isCancelledByControl(self: *NativeWorker) bool {
+        self.mailbox_mu.lockUncancelable(self.io);
+        defer self.mailbox_mu.unlock(self.io);
+        return self.terminating or self.abort_requested or self.pause_requested;
+    }
+
+    fn consumeCompactRequest(self: *NativeWorker) bool {
+        self.mailbox_mu.lockUncancelable(self.io);
+        defer self.mailbox_mu.unlock(self.io);
+        if (!self.compact_requested) return false;
+        self.compact_requested = false;
+        return true;
+    }
+
+    const CancelReason = enum { terminating, aborted, paused, resumed, watchdog };
+
+    /// Classifies why an in-flight SSE stream or compaction HTTP call was cancelled under a
+    /// single atomic `mailbox_mu` lock so concurrent `pause()` -> `resumePaused()` transitions
+    /// never clobber `.running` back to `.paused` or fall through to a spurious `settleAborted()`.
+    fn classifyCancel(self: *NativeWorker, watchdog_tripped: bool) CancelReason {
+        self.mailbox_mu.lockUncancelable(self.io);
+        defer self.mailbox_mu.unlock(self.io);
+        if (self.terminating) return .terminating;
+        if (self.abort_requested) return .aborted;
+        if (self.pause_requested or self.is_paused) return .paused;
+        if (self.resume_requested) return .resumed;
+        if (watchdog_tripped) {
+            self.turn_cancel.reset(self.io);
+            return .watchdog;
+        }
+        return .aborted;
+    }
+
+    fn shouldRunAutoCompactNow(self: *const NativeWorker) bool {
+        if (!shouldAutoCompact(self.last_context_tokens, self.max_context_tokens, self.compact_threshold_pct)) return false;
+        if (self.last_auto_compact_turn) |t| if (t == self.current_turn) return false;
+        return true;
+    }
+
     fn isAbortedErased(raw: *anyopaque) bool {
         const self: *NativeWorker = @ptrCast(@alignCast(raw));
-        return self.isAbortedOrTerminating();
+        return self.isCancelledByControl();
     }
 
     fn isTerminating(self: *NativeWorker) bool {
@@ -1100,28 +1305,37 @@ pub const NativeWorker = struct {
             }
         }
 
+        // Optionally discover model's `max_model_len` from `/v1/models` when not supplied in `SpawnConfig`.
+        if (self.query_model_max_context and !self.isTerminating()) {
+            if (compactor.queryModelMaxContext(a, self.io, self.sushi_url, self.api_key, self.model, &self.turn_cancel)) |discovered| {
+                if (discovered > 0) {
+                    self.max_context_tokens = discovered;
+                    self.tel.mu.lockUncancelable(self.io);
+                    self.tel.max_context_tokens = discovered;
+                    self.tel.updateContextLocked(self.tel.context_tokens);
+                    self.tel.mu.unlock(self.io);
+                }
+            }
+        }
+
         outer: while (true) {
             var next_prompt: ?QueuedPrompt = null;
+            var resuming_burst = false;
             self.mailbox_mu.lockUncancelable(self.io);
             while (true) {
                 if (self.terminating) {
                     self.mailbox_mu.unlock(self.io);
                     break :outer;
                 }
-                _ = self.pruneStaleBoardMailboxLocked();
-                if (self.steer_queue.items.len > 0) {
-                    next_prompt = self.steer_queue.orderedRemove(0);
-                    break;
-                }
-                if (self.follow_up_queue.items.len > 0) {
-                    next_prompt = self.follow_up_queue.orderedRemove(0);
-                    break;
-                }
                 if (self.abort_requested) {
                     self.abort_requested = false;
+                    self.pause_requested = false;
+                    self.is_paused = false;
+                    self.resume_requested = false;
+                    self.compact_requested = false;
                     var logged_abort = false;
                     self.tel.mu.lockUncancelable(self.io);
-                    if (self.tel.state == .running) {
+                    if (self.tel.state == .running or self.tel.state == .paused) {
                         self.tel.aborted = true;
                         self.tel.setActiveToolLocked(null);
                         self.tel.thinking_chars = 0;
@@ -1141,31 +1355,100 @@ pub const NativeWorker = struct {
                         });
                     }
                     self.tel.cv.broadcast(self.io);
-                } else {
+                    continue;
+                }
+                if (self.compact_requested) {
+                    self.compact_requested = false;
+                    self.mailbox_mu.unlock(self.io);
+                    _ = self.runCompaction(&history, true, false);
+                    self.mailbox_mu.lockUncancelable(self.io);
+                    continue;
+                }
+                if (self.is_paused) {
+                    self.pause_requested = false;
+                    var logged_pause = false;
                     self.tel.mu.lockUncancelable(self.io);
-                    if (self.tel.state == .running) {
+                    if (self.tel.state != .paused and self.tel.state != .exited) {
+                        self.tel.thinking_chars = 0;
                         self.tel.setActiveToolLocked(null);
                         self.tel.clearLiveThinkingLocked();
-                        self.tel.state = .idle;
+                        self.tel.stream_text_buf.clearRetainingCapacity();
+                        self.tel.state = .paused;
                         self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+                        self.tel.pushEventLocked("{\"type\":\"paused\"}");
+                        logged_pause = true;
                     }
                     self.tel.mu.unlock(self.io);
+                    if (logged_pause) {
+                        self.tel.appendLog(.{
+                            .turn = self.current_turn,
+                            .category = .lifecycle,
+                            .kind = "paused",
+                            .summary = "worker paused",
+                        });
+                    }
                     self.tel.cv.broadcast(self.io);
+                    self.mailbox_cv.waitUncancelable(self.io, &self.mailbox_mu);
+                    continue;
                 }
+                _ = self.pruneStaleBoardMailboxLocked();
+                if (self.steer_queue.items.len > 0) {
+                    next_prompt = self.steer_queue.orderedRemove(0);
+                    self.resume_requested = false;
+                    break;
+                }
+                if (self.follow_up_queue.items.len > 0) {
+                    next_prompt = self.follow_up_queue.orderedRemove(0);
+                    self.resume_requested = false;
+                    break;
+                }
+                if (self.resume_requested) {
+                    self.resume_requested = false;
+                    resuming_burst = true;
+                    break;
+                }
+                self.tel.mu.lockUncancelable(self.io);
+                if (self.tel.state == .running) {
+                    self.tel.setActiveToolLocked(null);
+                    self.tel.clearLiveThinkingLocked();
+                    self.tel.state = .idle;
+                    self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+                }
+                self.tel.mu.unlock(self.io);
+                self.tel.cv.broadcast(self.io);
                 self.mailbox_cv.waitUncancelable(self.io, &self.mailbox_mu);
             }
             self.abort_requested = false;
+            if (!self.terminating and !self.pause_requested) {
+                self.turn_cancel.reset(self.io);
+            }
             self.mailbox_mu.unlock(self.io);
 
-            self.turn_cancel.reset(self.io);
             self.drainAbortPipe();
 
-            const first_item = next_prompt.?;
-            if (first_item.board_seq) |bs| self.recordDeliveredBoardSeq(bs, first_item.board_clear_gen);
-            history.append(a, .{ .user = first_item.text }) catch {
-                a.free(first_item.text);
+            if (next_prompt) |first_item| {
+                self.last_compaction_turn = null;
+                if (first_item.board_seq) |bs| self.recordDeliveredBoardSeq(bs, first_item.board_clear_gen);
+                history.append(a, .{ .user = first_item.text }) catch {
+                    a.free(first_item.text);
+                    continue;
+                };
+            } else if (resuming_burst) {
+                self.last_compaction_turn = null;
+                const needs_resume_prompt = history.items.len == 0 or switch (history.items[history.items.len - 1]) {
+                    .assistant, .system => true,
+                    .user, .tool => false,
+                };
+                if (needs_resume_prompt) {
+                    const resume_text = a.dupe(u8, "Resumed. Continue your task from where you left off.") catch continue;
+                    history.append(a, .{ .user = resume_text }) catch {
+                        a.free(resume_text);
+                        continue;
+                    };
+                }
+            } else {
                 continue;
-            };
+            }
 
             self.tel.mu.lockUncancelable(self.io);
             self.tel.state = .running;
@@ -1190,6 +1473,32 @@ pub const NativeWorker = struct {
                 if (self.isAbortedOrTerminating()) {
                     self.settleAborted();
                     break;
+                }
+                if (self.isPauseRequested()) {
+                    self.settlePaused(false);
+                    break;
+                }
+                {
+                    const manual_compact = self.consumeCompactRequest();
+                    const auto_compact = self.shouldRunAutoCompactNow();
+                    if (manual_compact or auto_compact) {
+                        switch (self.runCompaction(&history, manual_compact, auto_compact)) {
+                            .compacted, .skipped => {},
+                            .paused_thrash => break :burst,
+                            .cancelled => switch (self.classifyCancel(false)) {
+                                .terminating => break :outer,
+                                .aborted, .watchdog => {
+                                    self.settleAborted();
+                                    break :burst;
+                                },
+                                .paused => {
+                                    self.settlePaused(false);
+                                    break :burst;
+                                },
+                                .resumed => break :burst,
+                            },
+                        }
+                    }
                 }
                 self.tel.mu.lockUncancelable(self.io);
                 const has_budget = burst_turns < self.tel.turn_budget;
@@ -1290,20 +1599,6 @@ pub const NativeWorker = struct {
                     }
                 };
 
-                const req_body = buildChatRequestJson(
-                    a,
-                    self.model,
-                    self.worker_id,
-                    self.thinking,
-                    self.allow.enforceAccessMode(self.access_mode),
-                    history.items,
-                    self.sampling,
-                ) catch |err| {
-                    self.settleError("failed to serialize chat request", err);
-                    break;
-                };
-                defer a.free(req_body);
-
                 var acc: SseTurnAcc = .{
                     .allocator = a,
                     .io = self.io,
@@ -1313,52 +1608,107 @@ pub const NativeWorker = struct {
                 };
                 defer acc.deinit();
 
-                const sse_res = sse_client.streamChatTurn(
-                    a,
-                    self.io,
-                    self.sushi_url,
-                    self.api_key,
-                    req_body,
-                    &self.turn_cancel,
-                    &acc,
-                ) catch |err| {
-                    const thinking_len = acc.thinking.items.len;
-                    acc.flushThinking();
-                    if (err == error.Cancelled) {
-                        if (self.isTerminating()) break :outer;
-                        if (acc.watchdog_tripped and !self.isAbortedOrTerminating()) {
-                            self.turn_cancel.reset(self.io);
-                            if (self.isTerminating()) break :outer;
-                            if (self.isAbortedOrTerminating()) {
-                                self.settleAborted();
-                                break;
+                var overflow_retried = false;
+                var stream_ok = false;
+                while (true) {
+                    const req_body = buildChatRequestJson(
+                        a,
+                        self.model,
+                        self.worker_id,
+                        self.thinking,
+                        self.allow.enforceAccessMode(self.access_mode),
+                        history.items,
+                        self.sampling,
+                    ) catch |err| {
+                        self.settleError("failed to serialize chat request", err);
+                        break;
+                    };
+                    defer a.free(req_body);
+
+                    const sse_res = sse_client.streamChatTurn(
+                        a,
+                        self.io,
+                        self.sushi_url,
+                        self.api_key,
+                        req_body,
+                        &self.turn_cancel,
+                        &acc,
+                    ) catch |err| {
+                        const thinking_len = acc.thinking.items.len;
+                        acc.flushThinking();
+                        if (err == error.Cancelled) {
+                            switch (self.classifyCancel(acc.watchdog_tripped)) {
+                                .terminating => break :outer,
+                                .paused => {
+                                    self.settlePaused(false);
+                                    break :burst;
+                                },
+                                .resumed => break :burst,
+                                .watchdog => {
+                                    const will_recover = watchdog_recoveries < MAX_WATCHDOG_RECOVERIES;
+                                    self.noteWatchdogTrip(turn_no, acc.watchdog_reason, thinking_len, will_recover);
+                                    if (will_recover) {
+                                        watchdog_recoveries += 1;
+                                        const rec = a.dupe(u8, WATCHDOG_RECOVERY_MSG) catch |dupe_err| {
+                                            self.settleError("failed to allocate watchdog recovery prompt", dupe_err);
+                                            break :burst;
+                                        };
+                                        history.append(a, .{ .user = rec }) catch a.free(rec);
+                                        continue :burst;
+                                    }
+                                    self.settleWatchdogExhausted(turn_no);
+                                    break :burst;
+                                },
+                                .aborted => {
+                                    self.settleAborted();
+                                    break :burst;
+                                },
                             }
-                            const will_recover = watchdog_recoveries < MAX_WATCHDOG_RECOVERIES;
-                            self.noteWatchdogTrip(turn_no, acc.watchdog_reason, thinking_len, will_recover);
-                            if (will_recover) {
-                                watchdog_recoveries += 1;
-                                const rec = a.dupe(u8, WATCHDOG_RECOVERY_MSG) catch |dupe_err| {
-                                    self.settleError("failed to allocate watchdog recovery prompt", dupe_err);
-                                    break;
-                                };
-                                history.append(a, .{ .user = rec }) catch a.free(rec);
-                                continue :burst;
-                            }
-                            self.settleWatchdogExhausted(turn_no);
-                            break;
                         }
-                        self.settleAborted();
+                        self.settleError("chat completion stream failed", err);
+                        break :burst;
+                    };
+                    defer sse_res.deinit(a);
+
+                    acc.flushThinking();
+
+                    if (sse_res.status >= 200 and sse_res.status < 300) {
+                        stream_ok = true;
                         break;
                     }
-                    self.settleError("chat completion stream failed", err);
-                    break;
-                };
-                defer sse_res.deinit(a);
 
-                acc.flushThinking();
-
-                if (sse_res.status < 200 or sse_res.status >= 300) {
                     const detail = sse_res.error_body orelse "";
+                    if (!overflow_retried and compactor.isContextOverflowError(sse_res.status, detail)) {
+                        overflow_retried = true;
+                        switch (self.runCompaction(&history, true, true)) {
+                            .compacted => {
+                                acc.deinit();
+                                acc = .{
+                                    .allocator = a,
+                                    .io = self.io,
+                                    .tel = self.tel,
+                                    .turn_no = turn_no,
+                                    .cancel_slot = &self.turn_cancel,
+                                };
+                                continue;
+                            },
+                            .paused_thrash => break :burst,
+                            .cancelled => switch (self.classifyCancel(false)) {
+                                .terminating => break :outer,
+                                .aborted, .watchdog => {
+                                    self.settleAborted();
+                                    break :burst;
+                                },
+                                .paused => {
+                                    self.settlePaused(false);
+                                    break :burst;
+                                },
+                                .resumed => break :burst,
+                            },
+                            .skipped => {},
+                        }
+                    }
+
                     const msg = std.fmt.allocPrint(a, "HTTP {d}: {s}", .{
                         sse_res.status,
                         truncateUtf8(detail, 512),
@@ -1367,13 +1717,22 @@ pub const NativeWorker = struct {
                     self.settleErrorMessage(msg orelse "HTTP error from /v1/chat/completions");
                     break;
                 }
+                if (!stream_ok) break :burst;
 
-                // Commit turn token usage telemetry & log `usage` + `assistant` entries.
+                // Commit turn token usage telemetry & active context accounting (`usage.prompt_tokens`
+                // or conservative `chars / 3.5` fallback if the server omitted usage).
                 const llm_elapsed_ms = @max(@as(i64, 0), std.Io.Timestamp.now(self.io, .awake).toMilliseconds() - turn_start_ms);
+                const turn_ctx_tokens: u64 = if (acc.prompt_tokens > 0)
+                    acc.prompt_tokens
+                else
+                    compactor.estimateHistoryTokens(history.items);
+                self.last_context_tokens = turn_ctx_tokens;
+
                 self.tel.mu.lockUncancelable(self.io);
                 self.tel.prompt_tokens += acc.prompt_tokens;
                 self.tel.completion_tokens += acc.completion_tokens;
                 self.tel.cached_tokens += acc.cached_tokens;
+                self.tel.updateContextLocked(turn_ctx_tokens);
                 self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
                 self.tel.mu.unlock(self.io);
 
@@ -1447,15 +1806,21 @@ pub const NativeWorker = struct {
                     const asst_idx = history.items.len - 1;
                     const saved_calls = history.items[asst_idx].assistant.tool_calls;
                     var aborted_mid_batch = false;
+                    var paused_mid_batch = false;
                     var history_oom = false;
                     for (saved_calls) |tc| {
-                        if (self.isAbortedOrTerminating()) {
-                            aborted_mid_batch = true;
+                        if (self.isCancelledByControl()) {
+                            const is_pause_only = self.isPauseRequested() and !self.isAbortedOrTerminating();
+                            if (is_pause_only) {
+                                paused_mid_batch = true;
+                            } else {
+                                aborted_mid_batch = true;
+                            }
                             const id_c = a.dupe(u8, tc.id) catch {
                                 history_oom = true;
                                 break;
                             };
-                            const body_c = a.dupe(u8, "error: aborted") catch {
+                            const body_c = a.dupe(u8, if (is_pause_only) "error: paused" else "error: aborted") catch {
                                 a.free(id_c);
                                 history_oom = true;
                                 break;
@@ -1557,7 +1922,9 @@ pub const NativeWorker = struct {
                     }
 
                     const tool_turn_dur_ms = @max(@as(i64, 0), std.Io.Timestamp.now(self.io, .awake).toMilliseconds() - turn_start_ms);
+                    self.last_context_tokens = @max(self.last_context_tokens, compactor.estimateHistoryTokens(history.items));
                     self.tel.mu.lockUncancelable(self.io);
+                    self.tel.updateContextLocked(self.last_context_tokens);
                     self.tel.thinking_chars = 0;
                     self.tel.clearLiveThinkingLocked();
                     self.tel.stream_text_buf.clearRetainingCapacity();
@@ -1580,6 +1947,15 @@ pub const NativeWorker = struct {
                         self.settleAborted();
                         break;
                     }
+                    if (paused_mid_batch or self.isPauseRequested()) {
+                        switch (self.classifyCancel(false)) {
+                            .terminating => break :outer,
+                            .aborted => self.settleAborted(),
+                            .paused => self.settlePaused(false),
+                            .resumed, .watchdog => {},
+                        }
+                        break;
+                    }
 
                     var steered_any = false;
                     while (true) {
@@ -1591,6 +1967,11 @@ pub const NativeWorker = struct {
                         if (self.abort_requested) {
                             self.mailbox_mu.unlock(self.io);
                             self.settleAborted();
+                            break :burst;
+                        }
+                        if (self.pause_requested) {
+                            self.mailbox_mu.unlock(self.io);
+                            self.settlePaused(false);
                             break :burst;
                         }
                         _ = self.pruneStaleBoardMailboxLocked();
@@ -1645,6 +2026,32 @@ pub const NativeWorker = struct {
                     self.settleAborted();
                     break;
                 }
+                if (self.isPauseRequested()) {
+                    self.settlePaused(false);
+                    break;
+                }
+                {
+                    const manual_compact = self.consumeCompactRequest();
+                    const auto_compact = self.shouldRunAutoCompactNow();
+                    if (manual_compact or auto_compact) {
+                        switch (self.runCompaction(&history, manual_compact, auto_compact)) {
+                            .compacted, .skipped => {},
+                            .paused_thrash => break :burst,
+                            .cancelled => switch (self.classifyCancel(false)) {
+                                .terminating => break :outer,
+                                .aborted, .watchdog => {
+                                    self.settleAborted();
+                                    break :burst;
+                                },
+                                .paused => {
+                                    self.settlePaused(false);
+                                    break :burst;
+                                },
+                                .resumed => break :burst,
+                            },
+                        }
+                    }
+                }
 
                 self.mailbox_mu.lockUncancelable(self.io);
                 if (self.terminating) {
@@ -1654,6 +2061,11 @@ pub const NativeWorker = struct {
                 if (self.abort_requested) {
                     self.mailbox_mu.unlock(self.io);
                     self.settleAborted();
+                    break :burst;
+                }
+                if (self.pause_requested or self.is_paused) {
+                    self.mailbox_mu.unlock(self.io);
+                    self.settlePaused(false);
                     break :burst;
                 }
                 _ = self.pruneStaleBoardMailboxLocked();
@@ -1727,7 +2139,216 @@ pub const NativeWorker = struct {
         self.tel.cv.broadcast(self.io);
     }
 
-    // ── Settlement Helpers ──────────────────────────────────────────────
+    // ── Compaction & Settlement Helpers ─────────────────────────────────
+
+    const CompactionOutcome = enum { skipped, compacted, paused_thrash, cancelled };
+
+    fn runCompaction(
+        self: *NativeWorker,
+        history: *std.ArrayList(HistoryMsg),
+        force: bool,
+        allow_anti_thrash: bool,
+    ) CompactionOutcome {
+        const a = self.allocator;
+
+        // Atomically verify no terminate/abort/pause cancel is pending before resetting `turn_cancel`.
+        {
+            self.mailbox_mu.lockUncancelable(self.io);
+            defer self.mailbox_mu.unlock(self.io);
+            if (self.terminating or self.abort_requested or self.pause_requested) return .cancelled;
+            self.turn_cancel.reset(self.io);
+        }
+
+        self.tel.mu.lockUncancelable(self.io);
+        self.tel.compacting = true;
+        self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        self.tel.mu.unlock(self.io);
+        self.tel.cv.broadcast(self.io);
+
+        defer {
+            self.tel.mu.lockUncancelable(self.io);
+            self.tel.compacting = false;
+            self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+            self.tel.mu.unlock(self.io);
+            self.tel.cv.broadcast(self.io);
+        }
+
+        const res = compactor.compactHistory(a, self.io, history, .{
+            .sushi_url = self.sushi_url,
+            .api_key = self.api_key,
+            .primary_model = self.model,
+            .max_context_tokens = self.max_context_tokens,
+            .observed_context_tokens = self.last_context_tokens,
+            .fast_model_resolver = self.fast_model_resolver,
+            .timeout_sec = self.compact_timeout_sec,
+            .cancel_slot = &self.turn_cancel,
+            .force = force,
+        }) catch |err| switch (err) {
+            error.Cancelled => return .cancelled,
+            error.OutOfMemory => return .skipped,
+        };
+
+        if (allow_anti_thrash) {
+            self.last_auto_compact_turn = self.current_turn;
+        }
+
+        const model_used = res.modelUsed();
+        if (!res.compacted) {
+            if (res.fallback) {
+                self.tel.appendCompactionLog(
+                    self.current_turn,
+                    .{
+                        .before_tokens = res.before_tokens,
+                        .after_tokens = res.after_tokens,
+                        .model_used = model_used,
+                        .fallback = true,
+                    },
+                    res.elapsed_ms,
+                    "fallback compaction could not shrink context further",
+                );
+                if (allow_anti_thrash) {
+                    const eff_pct = computeCtxPct(self.last_context_tokens, self.max_context_tokens);
+                    const prev_opt = self.last_compaction_turn;
+                    self.last_compaction_turn = self.current_turn;
+                    if (prev_opt) |prev_turn| {
+                        const within_window = (self.current_turn -| prev_turn) <= compactor.ANTI_THRASH_TURN_WINDOW;
+                        if (within_window and eff_pct >= compactor.ANTI_THRASH_PCT) {
+                            self.emitAntiThrashWarning(self.last_context_tokens, eff_pct);
+                            self.settlePaused(true);
+                            return .paused_thrash;
+                        }
+                    }
+                }
+            }
+            return .skipped;
+        }
+
+        self.last_context_tokens = res.after_tokens;
+
+        var after_pct: u8 = 0;
+        self.tel.mu.lockUncancelable(self.io);
+        self.tel.compactions += 1;
+        self.tel.updateContextLocked(res.after_tokens);
+        after_pct = self.tel.ctx_pct;
+        self.tel.setLastCompactModelLocked(model_used);
+        self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        const ev = std.fmt.allocPrint(
+            a,
+            "{{\"type\":\"compaction\",\"before_tokens\":{d},\"after_tokens\":{d},\"model_used\":{f},\"elapsed_ms\":{d},\"fallback\":{s}}}",
+            .{
+                res.before_tokens,
+                res.after_tokens,
+                json_text.Str{ .s = model_used },
+                res.elapsed_ms,
+                if (res.fallback) "true" else "false",
+            },
+        ) catch null;
+        if (ev) |s| {
+            defer a.free(s);
+            self.tel.pushEventLocked(s);
+        }
+        self.tel.mu.unlock(self.io);
+        self.tel.cv.broadcast(self.io);
+
+        self.tel.appendCompactionLog(
+            self.current_turn,
+            .{
+                .before_tokens = res.before_tokens,
+                .after_tokens = res.after_tokens,
+                .model_used = model_used,
+                .fallback = res.fallback,
+            },
+            res.elapsed_ms,
+            null,
+        );
+
+        // Anti-thrash guard: 2 consecutive compactions within 2 turns where compacted context
+        // still exceeds 85% -> warn @coordinator and pause cleanly instead of looping.
+        if (allow_anti_thrash) {
+            const prev_opt = self.last_compaction_turn;
+            self.last_compaction_turn = self.current_turn;
+            if (prev_opt) |prev_turn| {
+                const within_window = (self.current_turn -| prev_turn) <= compactor.ANTI_THRASH_TURN_WINDOW;
+                if (within_window and after_pct >= compactor.ANTI_THRASH_PCT) {
+                    self.emitAntiThrashWarning(res.after_tokens, after_pct);
+                    self.settlePaused(true);
+                    return .paused_thrash;
+                }
+            }
+        }
+        return .compacted;
+    }
+
+    fn emitAntiThrashWarning(self: *NativeWorker, after_tokens: u64, after_pct: u8) void {
+        const a = self.allocator;
+        const warn = std.fmt.allocPrint(
+            a,
+            "@coordinator Compaction anti-thrash paused @{s}: compacted context remains at {d}% ({d}/{d} tokens) after consecutive compactions within 2 turns. Steer, narrow scope, or resume when ready.",
+            .{ self.worker_name, after_pct, after_tokens, self.max_context_tokens },
+        ) catch null;
+        defer if (warn) |w| a.free(w);
+
+        if (self.board_hooks) |hooks| {
+            const msg = warn orelse "@coordinator Compaction anti-thrash paused worker: context still >= 85% after consecutive compactions.";
+            if (hooks.postFn(hooks.ctx, a, self.worker_name, msg, .auto)) |resp| {
+                a.free(resp);
+            } else |_| {}
+        }
+
+        self.tel.mu.lockUncancelable(self.io);
+        const ev = std.fmt.allocPrint(a, "{{\"type\":\"compaction_thrash\",\"ctx_pct\":{d},\"context_tokens\":{d}}}", .{
+            after_pct,
+            after_tokens,
+        }) catch null;
+        if (ev) |s| {
+            defer a.free(s);
+            self.tel.pushEventLocked(s);
+        }
+        self.tel.mu.unlock(self.io);
+
+        self.tel.appendLog(.{
+            .turn = self.current_turn,
+            .category = .lifecycle,
+            .kind = "compaction_thrash",
+            .is_error = true,
+            .summary = warn orelse "compaction anti-thrash paused worker",
+            .text = warn,
+        });
+    }
+
+    fn settlePaused(self: *NativeWorker, force_pause: bool) void {
+        self.mailbox_mu.lockUncancelable(self.io);
+        if (self.terminating or self.abort_requested) {
+            self.mailbox_mu.unlock(self.io);
+            return;
+        }
+        if (!force_pause and !self.is_paused) {
+            // Concurrent `resumePaused()` cleared `is_paused`: never clobber `.running` back to `.paused`.
+            self.mailbox_mu.unlock(self.io);
+            return;
+        }
+        self.pause_requested = false;
+        self.is_paused = true;
+        self.resume_requested = false;
+        self.tel.mu.lockUncancelable(self.io);
+        const turn_snap = self.tel.turns;
+        self.tel.thinking_chars = 0;
+        self.tel.clearLiveThinkingLocked();
+        self.tel.setActiveToolLocked(null);
+        self.tel.stream_text_buf.clearRetainingCapacity();
+        self.tel.state = .paused;
+        self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        self.tel.pushEventLocked("{\"type\":\"paused\"}");
+        self.tel.mu.unlock(self.io);
+        self.mailbox_mu.unlock(self.io);
+        self.tel.appendLog(.{
+            .turn = turn_snap,
+            .category = .lifecycle,
+            .kind = "paused",
+            .summary = "worker paused",
+        });
+        self.tel.cv.broadcast(self.io);
+    }
 
     fn noteWatchdogTrip(self: *NativeWorker, turn_no: u64, reason: []const u8, thinking_len: usize, will_recover: bool) void {
         const a = self.allocator;
