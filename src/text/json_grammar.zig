@@ -75,6 +75,62 @@ pub const ByteMask = struct {
     pub fn isEmpty(self: *const ByteMask) bool {
         return self.bits[0] == 0 and self.bits[1] == 0 and self.bits[2] == 0 and self.bits[3] == 0;
     }
+
+    pub fn merge(self: *ByteMask, other: ByteMask) void {
+        self.bits[0] |= other.bits[0];
+        self.bits[1] |= other.bits[1];
+        self.bits[2] |= other.bits[2];
+        self.bits[3] |= other.bits[3];
+    }
+};
+
+const mask_ws: ByteMask = blk: {
+    var m = ByteMask.empty();
+    m.add(' ');
+    m.add('\t');
+    m.add('\n');
+    m.add('\r');
+    break :blk m;
+};
+
+const mask_digits: ByteMask = blk: {
+    var m = ByteMask.empty();
+    m.addRange('0', '9');
+    break :blk m;
+};
+
+const mask_number_start: ByteMask = blk: {
+    var m = ByteMask.empty();
+    m.add('-');
+    m.addRange('0', '9');
+    break :blk m;
+};
+
+const mask_any_scalar_start: ByteMask = blk: {
+    var m = ByteMask.empty();
+    m.add('"');
+    m.add('t');
+    m.add('f');
+    m.add('n');
+    m.add('-');
+    m.addRange('0', '9');
+    break :blk m;
+};
+
+const mask_json_simple_escapes: ByteMask = blk: {
+    var m = ByteMask.empty();
+    for ("\"\\/bfnrt") |c| m.add(c);
+    break :blk m;
+};
+
+const mask_str_raw_lead: ByteMask = blk: {
+    var m = ByteMask.empty();
+    var b: u16 = 0;
+    while (b < 256) : (b += 1) {
+        const byte: u8 = @intCast(b);
+        if (byte != '"' and byte != '\\' and utf8Lead(byte) != null) m.add(byte);
+    }
+    break :blk m;
 };
 
 fn isWs(b: u8) bool {
@@ -274,23 +330,183 @@ pub const Grammar = struct {
     }
 
     /// Bitset of bytes that would be accepted by the grammar in its current state.
-    /// Implemented by speculative trial: snapshot, try each byte, restore.
+    /// Computed analytically from the top frame (with at most one parent-replay step
+    /// for terminable numbers/enums) in O(1) without heap allocations or snapshots.
     pub fn allowedBytes(self: *Grammar) std.mem.Allocator.Error!ByteMask {
+        if (self.dead) return ByteMask.empty();
+        if (self.stack.items.len == 0) return ByteMask.empty();
+        if (self.stack.items.len == 1 and self.topConst().sub == .accepted) return ByteMask.empty();
+        return self.allowedAt(self.stack.items.len - 1, self.ws_run);
+    }
+
+    fn allowedAt(self: *const Grammar, depth: usize, ws_run: u16) ByteMask {
+        const stack_len = depth + 1;
+        if (stack_len == 1 and self.stack.items[0].sub == .accepted) return ByteMask.empty();
+        if (stack_len > MAX_STACK) return ByteMask.empty();
+
+        const frame = &self.stack.items[depth];
+        const before_root = stack_len == 1 and frame.sub == .expect_value;
+
         var mask = ByteMask.empty();
-        if (self.dead) return mask;
-
-        const snap = try self.snapshot();
-        defer self.discardSnapshot(snap);
-
-        var b: u16 = 0;
-        while (b < 256) : (b += 1) {
-            const byte: u8 = @intCast(b);
-            try self.restoreFrom(snap);
-            if (try self.tryAdvance(byte)) {
-                mask.add(byte);
-            }
+        if (!before_root and ws_run < MAX_FREE_WS and canAcceptFreeWhitespace(frame)) {
+            mask.merge(mask_ws);
         }
-        try self.restoreFrom(snap);
+
+        switch (frame.sub) {
+            .expect_value => mask.merge(allowedExpectValue(frame.schema, stack_len)),
+            .in_keyword => |k| {
+                if (k.pos < k.target.len) mask.add(k.target[k.pos]);
+            },
+            .in_string => |s| {
+                const full = if (frame.schema.str_max_len) |max| s.chars >= max else false;
+                switch (s.lex.phase) {
+                    .content => {
+                        if (s.lex.utf8_cont > 0) {
+                            if (!s.high) mask.addRange(s.lex.utf8_lo, s.lex.utf8_hi);
+                        } else {
+                            if (!s.high and s.chars >= (frame.schema.str_min_len orelse 0)) mask.add('"');
+                            if (s.high or !full) mask.add('\\');
+                            if (!s.high and !full) mask.merge(mask_str_raw_lead);
+                        }
+                    },
+                    .after_backslash => {
+                        mask.add('u');
+                        if (!s.high and !full) mask.merge(mask_json_simple_escapes);
+                    },
+                    .unicode_hex => {
+                        const known: u3 = 5 - s.lex.hex_left;
+                        var d: u16 = 0;
+                        while (d < 16) : (d += 1) {
+                            const next_unit: u16 = (s.lex.unit << 4) | d;
+                            const ok = if (s.high)
+                                admitsSurrogateUnit(true, known, next_unit)
+                            else
+                                (!full and admitsSurrogateUnit(false, known, next_unit));
+                            if (ok) addHexDigit(&mask, @intCast(d));
+                        }
+                    },
+                }
+            },
+            .in_number => |n| {
+                const integer_only = frame.schema.kind == .integer;
+                var can_end = false;
+                switch (n.phase) {
+                    .after_minus => mask.merge(mask_digits),
+                    .leading_zero => {
+                        if (!integer_only) {
+                            mask.add('.');
+                            mask.add('e');
+                            mask.add('E');
+                        }
+                        can_end = true;
+                    },
+                    .int_digits => {
+                        mask.merge(mask_digits);
+                        if (!integer_only) {
+                            mask.add('.');
+                            mask.add('e');
+                            mask.add('E');
+                        }
+                        can_end = true;
+                    },
+                    .after_dot => mask.merge(mask_digits),
+                    .frac_digits => {
+                        mask.merge(mask_digits);
+                        mask.add('e');
+                        mask.add('E');
+                        can_end = true;
+                    },
+                    .after_exp => {
+                        mask.merge(mask_digits);
+                        mask.add('+');
+                        mask.add('-');
+                    },
+                    .after_exp_sign => mask.merge(mask_digits),
+                    .exp_digits => {
+                        mask.merge(mask_digits);
+                        can_end = true;
+                    },
+                }
+                if (can_end and depth > 0) {
+                    mask.merge(self.allowedAt(depth - 1, ws_run));
+                }
+            },
+            .in_enum => |e| {
+                addDistinctBytes(&mask, StringNames{ .names = frame.schema.enum_literals }, e.lo, e.hi, e.pos);
+                if (enumLiteralWhole(frame.schema, e) and depth > 0) {
+                    mask.merge(self.allowedAt(depth - 1, ws_run));
+                }
+            },
+            .in_enum_string => |e| {
+                allowedMatchStr(&mask, e.lex, e.match, StringNames{ .names = frame.schema.enum_strings }, false);
+            },
+            .in_object => |o| {
+                const schema = frame.schema;
+                switch (o.phase) {
+                    .expect_first_key_or_close => {
+                        if (o.required_seen >= schema.obj_required) mask.add('}');
+                        if (keyRemainsAt(self, schema, o, stack_len)) mask.add('"');
+                    },
+                    .expect_key => {
+                        if (keyRemainsAt(self, schema, o, stack_len)) mask.add('"');
+                    },
+                    .in_key => {
+                        const names: PropertyNames = .{
+                            .node = schema,
+                            .seen = self.seen.items[o.seen_at..][0..seenWords(schema.obj_properties.len)],
+                            .stack_len = stack_len,
+                        };
+                        const free = schema.obj_additional and canAcceptChildAt(stack_len, schema.obj_additional_schema orelse anyNode());
+                        allowedMatchStr(&mask, o.key, o.key_match, names, free);
+                    },
+                    .after_key => mask.add(':'),
+                    .expect_value => {
+                        const child = if (o.current_prop) |idx|
+                            schema.obj_properties[idx].schema
+                        else
+                            schema.obj_additional_schema orelse anyNode();
+                        if (canAcceptChildAt(stack_len, child)) {
+                            mask.merge(allowedExpectValue(child, stack_len + 1));
+                        }
+                    },
+                    .after_value => {
+                        if (keyRemainsAt(self, schema, o, stack_len)) mask.add(',');
+                        if (o.required_seen >= schema.obj_required) mask.add('}');
+                    },
+                }
+            },
+            .in_array => |a| {
+                const schema = frame.schema;
+                switch (a.phase) {
+                    .expect_first_value_or_close => {
+                        if (schema.arr_min_items == null or a.count >= schema.arr_min_items.?) mask.add(']');
+                        if (schema.arr_max_items == null or a.count < schema.arr_max_items.?) {
+                            const child = schema.arr_items orelse anyNode();
+                            if (canAcceptChildAt(stack_len, child)) {
+                                mask.merge(allowedExpectValue(child, stack_len + 1));
+                            }
+                        }
+                    },
+                    .expect_value => {
+                        if (schema.arr_max_items == null or a.count < schema.arr_max_items.?) {
+                            const child = schema.arr_items orelse anyNode();
+                            if (canAcceptChildAt(stack_len, child)) {
+                                mask.merge(allowedExpectValue(child, stack_len + 1));
+                            }
+                        }
+                    },
+                    .after_value => {
+                        if ((schema.arr_max_items == null or a.count < schema.arr_max_items.?) and
+                            canAcceptChildAt(stack_len, schema.arr_items orelse anyNode()))
+                        {
+                            mask.add(',');
+                        }
+                        if (schema.arr_min_items == null or a.count >= schema.arr_min_items.?) mask.add(']');
+                    },
+                }
+            },
+            .accepted => {},
+        }
         return mask;
     }
 
@@ -298,10 +514,11 @@ pub const Grammar = struct {
     /// false if rejected (state unchanged).
     pub fn acceptByte(self: *Grammar, byte: u8) std.mem.Allocator.Error!bool {
         if (self.dead) return false;
-        const snap = try self.snapshot();
+        var snap: Snapshot = undefined;
+        try self.snapshotInto(&snap);
         defer self.discardSnapshot(snap);
         const ok = try self.tryAdvance(byte);
-        if (!ok) try self.restoreFrom(snap);
+        if (!ok) try self.restoreFromPtr(&snap);
         return ok;
     }
 
@@ -332,35 +549,66 @@ pub const Grammar = struct {
     }
 
     // ── Snapshot / restore ────────────────────────────────────────────────────
-    // A snapshot is a deep copy of the stack. We use it for both speculative
-    // byte trials (in allowedBytes) and for token-mask probes by external callers.
+    // A snapshot stores the bounded Frame stack inline (`MAX_STACK == 64`) and
+    // keeps up to 8 `seen` words (512 object properties) inline as well, avoiding
+    // heap allocations on the common snapshot/restore path.
 
     pub const Snapshot = struct {
-        stack: []Frame, // owned
-        seen: []u64, // owned
-        dead: bool,
-        ws_run: u16,
+        stack_buf: [MAX_STACK]Frame = undefined,
+        stack_len: u8 = 0,
+        seen_inline: [8]u64 = undefined,
+        seen_heap: ?[]u64 = null,
+        seen_len: u32 = 0,
+        dead: bool = false,
+        ws_run: u16 = 0,
     };
 
-    pub fn snapshot(self: *const Grammar) std.mem.Allocator.Error!Snapshot {
-        const stack = try self.gpa.dupe(Frame, self.stack.items);
-        errdefer self.gpa.free(stack);
-        const seen = try self.gpa.dupe(u64, self.seen.items);
-        return .{ .stack = stack, .seen = seen, .dead = self.dead, .ws_run = self.ws_run };
+    pub fn snapshotInto(self: *const Grammar, out: *Snapshot) std.mem.Allocator.Error!void {
+        const slen = self.stack.items.len;
+        std.debug.assert(slen <= MAX_STACK);
+        out.stack_len = @intCast(slen);
+        if (slen > 0) @memcpy(out.stack_buf[0..slen], self.stack.items);
+        const seen_len = self.seen.items.len;
+        out.seen_len = @intCast(seen_len);
+        if (seen_len <= out.seen_inline.len) {
+            if (seen_len > 0) @memcpy(out.seen_inline[0..seen_len], self.seen.items);
+            out.seen_heap = null;
+        } else {
+            out.seen_heap = try self.gpa.dupe(u64, self.seen.items);
+        }
+        out.dead = self.dead;
+        out.ws_run = self.ws_run;
     }
 
-    pub fn restoreFrom(self: *Grammar, snap: Snapshot) std.mem.Allocator.Error!void {
-        self.stack.clearRetainingCapacity();
-        try self.stack.appendSlice(self.gpa, snap.stack);
-        self.seen.clearRetainingCapacity();
-        try self.seen.appendSlice(self.gpa, snap.seen);
+    pub fn snapshot(self: *const Grammar) std.mem.Allocator.Error!Snapshot {
+        var snap: Snapshot = undefined;
+        try self.snapshotInto(&snap);
+        return snap;
+    }
+
+    pub fn restoreFromPtr(self: *Grammar, snap: *const Snapshot) std.mem.Allocator.Error!void {
+        const stack_slice = snap.stack_buf[0..snap.stack_len];
+        try self.stack.ensureTotalCapacity(self.gpa, stack_slice.len);
+        self.stack.items.len = stack_slice.len;
+        if (stack_slice.len > 0) @memcpy(self.stack.items, stack_slice);
+        const seen_slice = if (snap.seen_heap) |h| h else snap.seen_inline[0..snap.seen_len];
+        try self.seen.ensureTotalCapacity(self.gpa, seen_slice.len);
+        self.seen.items.len = seen_slice.len;
+        if (seen_slice.len > 0) @memcpy(self.seen.items, seen_slice);
         self.dead = snap.dead;
         self.ws_run = snap.ws_run;
     }
 
+    pub fn restoreFrom(self: *Grammar, snap: Snapshot) std.mem.Allocator.Error!void {
+        return self.restoreFromPtr(&snap);
+    }
+
     pub fn discardSnapshot(self: *const Grammar, snap: Snapshot) void {
-        self.gpa.free(snap.stack);
-        self.gpa.free(snap.seen);
+        if (snap.seen_heap) |h| self.gpa.free(h);
+    }
+
+    pub inline fn discardSnapshotPtr(self: *const Grammar, snap: *const Snapshot) void {
+        if (snap.seen_heap) |h| self.gpa.free(h);
     }
 
     fn top(self: *Grammar) *Frame {
@@ -980,10 +1228,169 @@ fn canOpenContainer(g: *const Grammar) bool {
     return g.stack.items.len + need <= MAX_STACK;
 }
 
+/// Analytical allowed-bytes helpers (matching `stepExpectValue` / `stepStr` / `MatchSink`).
+fn allowedExpectValue(schema: *const Node, stack_len: usize) ByteMask {
+    var m = ByteMask.empty();
+    switch (schema.kind) {
+        .null_ => m.add('n'),
+        .boolean => {
+            m.add('t');
+            m.add('f');
+        },
+        .integer, .number => m.merge(mask_number_start),
+        .string => m.add('"'),
+        .array => {
+            const need: usize = @max(@as(usize, 1), schema.min_depth);
+            if (stack_len + need <= MAX_STACK) m.add('[');
+        },
+        .object => {
+            const need: usize = @max(@as(usize, 1), schema.min_depth);
+            if (stack_len + need <= MAX_STACK) m.add('{');
+        },
+        .enum_ => {
+            if (schema.enum_strings.len > 0) m.add('"');
+            if (schema.enum_literals.len > 0) {
+                addDistinctBytes(&m, StringNames{ .names = schema.enum_literals }, 0, @intCast(schema.enum_literals.len), 0);
+            }
+        },
+        .never => {},
+        .any, .any_of => {
+            m.merge(mask_any_scalar_start);
+            if (stack_len + 1 <= MAX_STACK) {
+                m.add('{');
+                m.add('[');
+            }
+        },
+    }
+    return m;
+}
+
+fn addHexDigit(mask: *ByteMask, d: u4) void {
+    if (d < 10) {
+        mask.add('0' + @as(u8, d));
+    } else {
+        mask.add('a' + @as(u8, d - 10));
+        mask.add('A' + @as(u8, d - 10));
+    }
+}
+
+fn addDistinctBytes(mask: *ByteMask, names: anytype, lo: u32, hi: u32, pos: u32) void {
+    var idx = lowerBound(names, lo, hi, pos, 0);
+    while (idx < hi) {
+        const b = names.name(idx)[pos];
+        const next_idx = lowerBound(names, idx, hi, pos, @as(i32, b) + 1);
+        var k = idx;
+        while (k < next_idx) : (k += 1) {
+            if (names.eligible(k)) {
+                mask.add(b);
+                break;
+            }
+        }
+        idx = next_idx;
+    }
+}
+
+fn addDistinctBytesInRange(mask: *ByteMask, names: anytype, lo: u32, hi: u32, pos: u32, min_b: u8, max_b: u8) void {
+    var idx = lowerBound(names, lo, hi, pos, min_b);
+    while (idx < hi) {
+        const b = names.name(idx)[pos];
+        if (b > max_b) break;
+        const next_idx = lowerBound(names, idx, hi, pos, @as(i32, b) + 1);
+        var k = idx;
+        while (k < next_idx) : (k += 1) {
+            if (names.eligible(k)) {
+                mask.add(b);
+                break;
+            }
+        }
+        idx = next_idx;
+    }
+}
+
+fn addDistinctRawLeadBytes(mask: *ByteMask, names: anytype, lo: u32, hi: u32, pos: u32) void {
+    var idx = lowerBound(names, lo, hi, pos, 0x20);
+    while (idx < hi) {
+        const b = names.name(idx)[pos];
+        const next_idx = lowerBound(names, idx, hi, pos, @as(i32, b) + 1);
+        if (mask_str_raw_lead.contains(b)) {
+            var k = idx;
+            while (k < next_idx) : (k += 1) {
+                if (names.eligible(k)) {
+                    mask.add(b);
+                    break;
+                }
+            }
+        }
+        idx = next_idx;
+    }
+}
+
+fn allowedMatchStr(mask: *ByteMask, lex: StrLex, m: Match, names: anytype, free: bool) void {
+    var m_copy = m;
+    const sink: MatchSink(@TypeOf(names)) = .{ .m = &m_copy, .names = names, .free = free };
+    switch (lex.phase) {
+        .content => {
+            if (lex.utf8_cont > 0) {
+                if (m.high == 0) {
+                    if (free) {
+                        mask.addRange(lex.utf8_lo, lex.utf8_hi);
+                    } else {
+                        addDistinctBytesInRange(mask, names, m.lo, m.hi, m.pos, lex.utf8_lo, lex.utf8_hi);
+                    }
+                }
+            } else {
+                if (sink.admitsClose()) mask.add('"');
+                if (sink.admitsUnit(0, 0)) mask.add('\\');
+                if (m.high == 0) {
+                    if (free) {
+                        mask.merge(mask_str_raw_lead);
+                    } else {
+                        addDistinctRawLeadBytes(mask, names, m.lo, m.hi, m.pos);
+                    }
+                }
+            }
+        },
+        .after_backslash => {
+            mask.add('u');
+            if (free) {
+                if (m.high == 0) mask.merge(mask_json_simple_escapes);
+            } else {
+                const simple = [_]struct { ch: u8, unit: u16 }{
+                    .{ .ch = '"', .unit = '"' },
+                    .{ .ch = '\\', .unit = '\\' },
+                    .{ .ch = '/', .unit = '/' },
+                    .{ .ch = 'b', .unit = 0x08 },
+                    .{ .ch = 'f', .unit = 0x0C },
+                    .{ .ch = 'n', .unit = '\n' },
+                    .{ .ch = 'r', .unit = '\r' },
+                    .{ .ch = 't', .unit = '\t' },
+                };
+                inline for (simple) |esc| {
+                    if (sink.admitsUnit(4, esc.unit)) mask.add(esc.ch);
+                }
+            }
+        },
+        .unicode_hex => {
+            const known: u3 = 5 - lex.hex_left;
+            var d: u16 = 0;
+            while (d < 16) : (d += 1) {
+                const next_unit: u16 = (lex.unit << 4) | d;
+                if (sink.admitsUnit(known, next_unit)) addHexDigit(mask, @intCast(d));
+            }
+        },
+    }
+}
+
+/// Whether the container at `stack_len` may push a child frame for `child_schema`
+/// and still have enough frames (`<= MAX_STACK`) to satisfy `child_schema.min_depth`.
+fn canAcceptChildAt(stack_len: usize, child_schema: *const Node) bool {
+    return stack_len + 1 + child_schema.min_depth <= MAX_STACK;
+}
+
 /// Whether the container on top of `g.stack` may push a child frame for `child_schema`
 /// and still have enough frames (`<= MAX_STACK`) to satisfy `child_schema.min_depth`.
 fn canAcceptChild(g: *const Grammar, child_schema: *const Node) bool {
-    return g.stack.items.len + 1 + child_schema.min_depth <= MAX_STACK;
+    return canAcceptChildAt(g.stack.items.len, child_schema);
 }
 
 fn seenWords(n_props: usize) usize {
@@ -1003,17 +1410,21 @@ fn startObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
 }
 
 /// Some key can still be opened: a free-form one, or an eligible property not yet seen.
-fn keyRemains(g: *const Grammar, schema: *const Node, o: ObjectState) bool {
-    if (g.stack.items.len + 1 + schema.obj_max_prop_min_depth <= MAX_STACK) {
+fn keyRemainsAt(g: *const Grammar, schema: *const Node, o: ObjectState, stack_len: usize) bool {
+    if (stack_len + 1 + schema.obj_max_prop_min_depth <= MAX_STACK) {
         return schema.obj_additional or o.seen_count < schema.obj_open;
     }
-    if (g.stack.items.len >= MAX_STACK) return false;
-    if (schema.obj_additional and canAcceptChild(g, schema.obj_additional_schema orelse anyNode())) return true;
+    if (stack_len >= MAX_STACK) return false;
+    if (schema.obj_additional and canAcceptChildAt(stack_len, schema.obj_additional_schema orelse anyNode())) return true;
     const seen = g.seen.items[o.seen_at..][0..seenWords(schema.obj_properties.len)];
     for (schema.obj_properties, 0..) |p, idx| {
-        if (p.schema.kind != .never and !isSeen(seen, @intCast(idx)) and canAcceptChild(g, p.schema)) return true;
+        if (p.schema.kind != .never and !isSeen(seen, @intCast(idx)) and canAcceptChildAt(stack_len, p.schema)) return true;
     }
     return false;
+}
+
+fn keyRemains(g: *const Grammar, schema: *const Node, o: ObjectState) bool {
+    return keyRemainsAt(g, schema, o, g.stack.items.len);
 }
 
 fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
@@ -2046,5 +2457,99 @@ test "R5C-10: JSON grammar must reject invalid lone UTF-16 surrogate escapes tha
     }) |bad_key_json| {
         try testing.expectError(error.SyntaxError, std.json.parseFromSlice(std.json.Value, a, bad_key_json, .{}));
         try testing.expect(!try conforms(a, free_obj, bad_key_json));
+    }
+}
+
+/// Reference brute-force `allowedBytes`: tries every byte 0..255 via `tryAdvance`.
+fn bruteAllowedBytes(g: *Grammar) !ByteMask {
+    var mask = ByteMask.empty();
+    if (g.dead) return mask;
+    const snap = try g.snapshot();
+    defer g.discardSnapshot(snap);
+    var b: u16 = 0;
+    while (b < 256) : (b += 1) {
+        try g.restoreFromPtr(&snap);
+        if (try g.tryAdvance(@intCast(b))) mask.add(@intCast(b));
+    }
+    try g.restoreFromPtr(&snap);
+    return mask;
+}
+
+test "allowedBytes: analytical bit-exact parity with 256-byte trial across schemas, escapes, surrogates, and depth limits" {
+    const a = testing.allocator;
+    const Case = struct { schema: []const u8, doc: []const u8 };
+    const cases = [_]Case{
+        // Declared keys with \uXXXX escapes, surrogates, control chars, quotes, and multi-byte UTF-8
+        .{
+            .schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"a\\nb\":{\"type\":\"null\"},\"a\\\"b\":{\"type\":\"boolean\"},\"é😀\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":3}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            .doc = "{\"\\u0061\": 42, \"a\\nb\": null, \"a\\\"b\": true, \"\\u00e9\\ud83d\\ude00\": \"\\ud83d\\ude00\\n\"}",
+        },
+        // Free-form keys (additionalProperties: true) with escape/surrogate & ineligible key ("x": false)
+        .{
+            .schema = "{\"type\":\"object\",\"properties\":{\"x\":false,\"ok\":{\"type\":\"number\"}},\"additionalProperties\":true}",
+            .doc = "{\"\\u006f\\u006b\": -0.5e+2, \"\\ud83d\\ude00\": [1, \"hi\", {}]}",
+        },
+        // Mixed numeric & string enums with prefix overlap (1, 10, 1.5, "1", "é", "😀", "a\nb")
+        .{
+            .schema = "{\"type\":\"array\",\"items\":{\"enum\":[1,10,1.5,\"1\",\"é\",\"😀\",\"a\\nb\"]},\"minItems\":1,\"maxItems\":5}",
+            .doc = "[1, 10, 1.5, \"\\u0031\", \"\\ud83d\\ude00\"]",
+        },
+        // Unbounded & free whitespace runs up to MAX_FREE_WS
+        .{
+            .schema = "{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\"}},\"required\":[\"v\"],\"additionalProperties\":false}",
+            .doc = "{                \"v\" : 0}",
+        },
+        // Root number / integer / boolean / null / string
+        .{ .schema = "{\"type\":\"integer\"}", .doc = "-123" },
+        .{ .schema = "{\"type\":\"number\"}", .doc = "-0.25E-3" },
+        .{ .schema = "{\"type\":\"boolean\"}", .doc = "false" },
+        .{ .schema = "{\"type\":\"null\"}", .doc = "null" },
+        .{ .schema = "{\"type\":\"string\",\"minLength\":2,\"maxLength\":2}", .doc = "\"é😀\"" },
+    };
+
+    for (cases) |c| {
+        var schema = try parseSchema(a, c.schema);
+        defer schema.deinit();
+        var g = try Grammar.init(a, &schema);
+        defer g.deinit();
+
+        for (c.doc) |byte| {
+            const fast = try g.allowedBytes();
+            const brute = try bruteAllowedBytes(&g);
+            try testing.expectEqual(brute.bits, fast.bits);
+            try testing.expect(try g.acceptByte(byte));
+        }
+        const fast_end = try g.allowedBytes();
+        const brute_end = try bruteAllowedBytes(&g);
+        try testing.expectEqual(brute_end.bits, fast_end.bits);
+    }
+
+    // Heap-fallback Snapshot test (> 512 properties so seen_len > 8 inline words) + allowedBytes parity.
+    var big_src: std.ArrayListUnmanaged(u8) = .empty;
+    defer big_src.deinit(a);
+    try big_src.appendSlice(a, "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{");
+    for (0..600) |i| try big_src.print(a, "{s}\"p{d:0>3}\":{{\"type\":\"integer\"}}", .{ if (i > 0) "," else "", i });
+    try big_src.appendSlice(a, "}}");
+    var big_schema = try parseSchema(a, big_src.items);
+    defer big_schema.deinit();
+    var big_g = try Grammar.init(a, &big_schema);
+    defer big_g.deinit();
+    for ("{\"p000\":1,\"p599\":2}") |byte| {
+        const fast = try big_g.allowedBytes();
+        const brute = try bruteAllowedBytes(&big_g);
+        try testing.expectEqual(brute.bits, fast.bits);
+        try testing.expect(try big_g.acceptByte(byte));
+    }
+
+    // MAX_STACK - 1 nesting boundary parity.
+    {
+        var schema = try parseSchema(a, "{}");
+        defer schema.deinit();
+        var g = try Grammar.init(a, &schema);
+        defer g.deinit();
+        for (0..MAX_STACK - 1) |_| try testing.expect(try g.acceptByte('['));
+        const fast = try g.allowedBytes();
+        const brute = try bruteAllowedBytes(&g);
+        try testing.expectEqual(brute.bits, fast.bits);
     }
 }

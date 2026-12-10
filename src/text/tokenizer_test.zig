@@ -4,6 +4,7 @@ const log = @import("../log.zig");
 const arch_chat = @import("../arch/chat.zig");
 const template_engine = @import("../template/template.zig");
 const utf8_seq = @import("utf8_seq.zig");
+const tokenizer_unicode = @import("tokenizer_unicode.zig");
 const sut = @import("tokenizer.zig");
 const wordRulesFromPreTokenizer = sut.wordRulesFromPreTokenizer;
 const ruleLetter = sut.ruleLetter;
@@ -2231,6 +2232,319 @@ test "tokenizer: SIMD whitespace/newline matchers match scalar reference across 
                     try testing.expectEqual(Scalar.matchRuleTrailing(buf[0..48], 0, rules), matchRuleTrailingWhitespace(buf[0..48], 0, rules));
                 }
             }
+        }
+    }
+}
+
+test "T1 Tokenizer.definedVocabSize: O(1) cache matches linear keyIterator across empty, sparse, indexed, and mutated vocabs" {
+    const a = testing.allocator;
+    const refDefined = struct {
+        fn run(tok: *const Tokenizer) usize {
+            var highest: ?u32 = null;
+            var it = tok.id_to_token.keyIterator();
+            while (it.next()) |id| {
+                if (highest == null or id.* > highest.?) highest = id.*;
+            }
+            return if (highest) |h| @as(usize, h) + 1 else 0;
+        }
+    }.run;
+
+    var tok = Tokenizer.initEmpty(a);
+    defer deinitTestTokenizer(&tok);
+    try testing.expectEqual(@as(usize, 0), tok.definedVocabSize());
+    try testing.expectEqual(refDefined(&tok), tok.definedVocabSize());
+
+    // Unindexed sparse IDs -> fallback matches reference.
+    try tok.id_to_token.put(0, "a");
+    try tok.id_to_token.put(7, "b");
+    try tok.id_to_token.put(42, "c");
+    try testing.expectEqual(refDefined(&tok), tok.definedVocabSize());
+    try testing.expectEqual(@as(usize, 43), tok.definedVocabSize());
+
+    // After indexSpecials -> cached O(1) hit matches reference.
+    try tok.indexSpecials();
+    try testing.expectEqual(tok.id_to_token.count(), tok.defined_vocab_count);
+    try testing.expectEqual(@as(usize, 43), tok.defined_vocab_size);
+    try testing.expectEqual(refDefined(&tok), tok.definedVocabSize());
+
+    // Post-index mutation invalidates cache count -> fallback stays exact.
+    try tok.id_to_token.put(12345, "z");
+    try testing.expectEqual(refDefined(&tok), tok.definedVocabSize());
+    try testing.expectEqual(@as(usize, 12346), tok.definedVocabSize());
+
+    // Re-indexing caches the new max.
+    try tok.indexSpecials();
+    try testing.expectEqual(@as(usize, 12346), tok.defined_vocab_size);
+    try testing.expectEqual(refDefined(&tok), tok.definedVocabSize());
+}
+
+test "T2 SpecialScan 2-byte radix & encodeSpans .input skip: exact parity on 1283-special pack, 1-byte specials, and straddling runs" {
+    const a = testing.allocator;
+
+    // Linear 1-byte reference matching the pre-radix scan semantics.
+    const RefScan = struct {
+        fn matchAt(tok: *const Tokenizer, scan: *const SpecialScan, text: template_engine.Str, pos: usize) ?struct { len: usize, id: u32 } {
+            const bytes = text.bytes;
+            var best_len: usize = 0;
+            var best_id: u32 = 0;
+            for (scan.startingWith(bytes[pos])) |c| {
+                const end = pos + c.bytes.len;
+                if (end > bytes.len or c.bytes.len <= best_len) continue;
+                if (!std.mem.startsWith(u8, bytes[pos..], c.bytes)) continue;
+                // Compute origin strictly on [pos..end).
+                const orig: ?template_engine.Origin = if (text.runs.len == 0)
+                    text.origin
+                else blk: {
+                    var found_orig: ?template_engine.Origin = null;
+                    for (text.runs) |r| {
+                        if (pos < r.end) {
+                            found_orig = if (end <= r.end) r.origin else null;
+                            break;
+                        }
+                    }
+                    break :blk found_orig;
+                };
+                const rec = switch (orig orelse continue) {
+                    .template => true,
+                    .assistant => std.mem.indexOfScalar(u32, tok.assistant_blocked, c.id) == null,
+                    .input => false,
+                };
+                if (rec) {
+                    best_len = c.bytes.len;
+                    best_id = c.id;
+                }
+            }
+            return if (best_len > 0) .{ .len = best_len, .id = best_id } else null;
+        }
+
+        fn encodeRef(allocator: std.mem.Allocator, tok: *const Tokenizer, scan: *const SpecialScan, text: template_engine.Str) ![]u32 {
+            var out: std.ArrayList(u32) = .empty;
+            errdefer out.deinit(allocator);
+            var pos: usize = 0;
+            var seg_start: usize = 0;
+            while (pos < text.bytes.len) {
+                if (matchAt(tok, scan, text, pos)) |m| {
+                    if (pos > seg_start) {
+                        const seg = try tok.encodeByteLevel(allocator, text.bytes[seg_start..pos]);
+                        defer allocator.free(seg);
+                        try out.appendSlice(allocator, seg);
+                    }
+                    try out.append(allocator, m.id);
+                    pos += m.len;
+                    seg_start = pos;
+                } else {
+                    pos += 1;
+                }
+            }
+            if (seg_start < text.bytes.len) {
+                const seg = try tok.encodeByteLevel(allocator, text.bytes[seg_start..]);
+                defer allocator.free(seg);
+                try out.appendSlice(allocator, seg);
+            }
+            return out.toOwnedSlice(allocator);
+        }
+    };
+
+    // 1. Real dsv41 pack (1,283 specials, 1,282 starting with '<') across HTML/code, real specials, and mixed runs.
+    {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        var pack = try sut.packTokenizerForTests(a, arena_state.allocator(), "dsv41");
+        defer deinitTestTokenizer(&pack.tok);
+        const scan = &pack.tok.specials_index.?;
+
+        const s_template = "<｜begin▁of▁sentence｜>";
+        const s_input = "<div>if (a < b && c <= d) return vec<T>; <｜begin▁of▁sentence｜> <|im_start|> << 1</div>";
+        const s_tail = "<｜end▁of▁sentence｜><";
+        const full = s_template ++ s_input ++ s_tail;
+
+        // Mixed .template + .input + .template runs: special inside .input must NOT be recognised.
+        const runs = [_]template_engine.Run{
+            .{ .end = s_template.len, .origin = .template },
+            .{ .end = s_template.len + s_input.len, .origin = .input },
+            .{ .end = full.len, .origin = .template },
+        };
+        for ([_]template_engine.Str{
+            .{ .bytes = full, .origin = .template },
+            .{ .bytes = full, .origin = .input },
+            .{ .bytes = full, .origin = .template, .runs = &runs },
+        }) |str| {
+            const want = try RefScan.encodeRef(a, &pack.tok, scan, str);
+            defer a.free(want);
+            const got = try pack.tok.encodeSpans(a, str);
+            defer a.free(got);
+            try testing.expectEqualSlices(u32, want, got);
+        }
+    }
+
+    // 2. 1-byte specials alongside longer specials sharing the same first byte, including straddling a run boundary.
+    {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{ "<", "<|a|>", "<|ab|>", "$" });
+        defer deinitTestTokenizer(&tok);
+        const scan = &tok.specials_index.?;
+
+        const txt = "<|ab|><|a|><x<$";
+        // Split right inside "<|ab|>" at byte 3 so "<|ab|>" straddles the run boundary and 1-byte "<" must win!
+        const straddle_runs = [_]template_engine.Run{
+            .{ .end = 3, .origin = .template },
+            .{ .end = txt.len, .origin = .template },
+        };
+        for ([_]template_engine.Str{
+            .{ .bytes = txt, .origin = .template },
+            .{ .bytes = txt, .origin = .template, .runs = &straddle_runs },
+            .{ .bytes = "<", .origin = .template },
+            .{ .bytes = "$", .origin = .template },
+            .{ .bytes = "", .origin = .template },
+        }) |str| {
+            const want = try RefScan.encodeRef(a, &tok, scan, str);
+            defer a.free(want);
+            const got = try tok.encodeSpans(a, str);
+            defer a.free(got);
+            try testing.expectEqualSlices(u32, want, got);
+        }
+    }
+}
+
+test "T5 Tokenizer.decode/decodeAppend/decodeTokenForLogprobs: comptime LUT & 1-pass SIMD exact parity with HashMap reference" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tok = try byteTokenizerForTests(a, arena, &.{"<|im_end|>"});
+    defer deinitTestTokenizer(&tok);
+
+    // Reference decoders using only `unicode_to_byte.get(cp)` and 2-pass `decode` / `utf8ReplaceAlloc`.
+    const Ref = struct {
+        fn decodeOne(allocator: std.mem.Allocator, t: *const Tokenizer, token: []const u8, out: *std.ArrayList(u8)) !void {
+            var i: usize = 0;
+            while (i < token.len) {
+                const cp_len = std.unicode.utf8ByteSequenceLength(token[i]) catch 1;
+                const end = @min(i + cp_len, token.len);
+                const cp = utf8_seq.decode(token[i..end]) orelse {
+                    try out.append(allocator, token[i]);
+                    i += 1;
+                    continue;
+                };
+                if (t.unicode_to_byte.get(cp)) |byte| {
+                    try out.append(allocator, byte);
+                } else {
+                    try out.appendSlice(allocator, token[i..end]);
+                }
+                i = end;
+            }
+        }
+
+        fn decodeLogprob(allocator: std.mem.Allocator, t: *const Tokenizer, id: u32) ![]u8 {
+            for (t.added_tokens) |at| if (at.id == id) return allocator.dupe(u8, at.content);
+            const tok_str = t.id_to_token.get(id) orelse return std.fmt.allocPrint(allocator, "<unk:{d}>", .{id});
+            var raw = std.ArrayList(u8).empty;
+            defer raw.deinit(allocator);
+            var i: usize = 0;
+            while (i < tok_str.len) {
+                const cp_len = std.unicode.utf8ByteSequenceLength(tok_str[i]) catch return allocator.dupe(u8, tok_str);
+                if (i + cp_len > tok_str.len) return allocator.dupe(u8, tok_str);
+                const cp = utf8_seq.decode(tok_str[i .. i + cp_len]) orelse return allocator.dupe(u8, tok_str);
+                if (t.unicode_to_byte.get(cp)) |byte| {
+                    try raw.append(allocator, byte);
+                } else {
+                    return allocator.dupe(u8, tok_str);
+                }
+                i += cp_len;
+            }
+            return Tokenizer.utf8ReplaceAlloc(allocator, raw.items);
+        }
+    };
+
+    // Register diverse multi-byte tokens covering:
+    // - `'Ġ'` (0xC4 0xA0) embedded inside >=16B printable runs at various lanes
+    // - unmapped ASCII (0x00, 0x20, 0x7F)
+    // - unmapped 0xC2..0xC5 codepoints (U+0080, U+00AD soft hyphen, U+0144)
+    // - multi-byte raw UTF-8 (Japanese, emoji)
+    // - truncated/invalid UTF-8 decoded bytes (U+FFFD replacement in logprobs)
+    // - >128-byte token (heap buffer fallback in `decodeTokenForLogprobs`)
+    var long_tok: [160]u8 = undefined;
+    @memset(&long_tok, 'a');
+    long_tok[0] = 0xC4;
+    long_tok[1] = 0xA0; // 'Ġ'
+    long_tok[40] = 0xC4;
+    long_tok[41] = 0x8A; // 'Ċ' (\n)
+
+    const samples = [_][]const u8{
+        "",
+        "\xc4\xa0hello",
+        "\xc4\xa0world\xc4\x8a",
+        "0123456789abcdef\xc4\xa0tail",
+        "01234\xc4\xa056789abcdef0123456",
+        "a b\x00\x7f",
+        "\xc2\x80\xc2\xad\xc5\x84", // unmapped U+0080, U+00AD, U+0144
+        "\xc3\x83", // U+00C3 -> decoded byte 0xC3 (truncated UTF-8 -> U+FFFD in logprobs!)
+        "\xe6\x97\xa5\xe6\x9c\xac\xf0\x9f\x98\x80", // raw Japanese + emoji
+        "\xff\x80raw",
+        &long_tok,
+    };
+
+    var sample_ids: [samples.len + 2]u32 = undefined;
+    for (samples, 0..) |s, idx| {
+        const id: u32 = @intCast(300 + idx);
+        try tok.id_to_token.put(id, s);
+        sample_ids[idx] = id;
+    }
+    sample_ids[samples.len] = 256; // `<|im_end|>`
+    sample_ids[samples.len + 1] = 999999; // unknown id
+
+    // 1. Check `decodeAppend` and `decodeTokenForLogprobs` on every single sample + all 256 byte ids.
+    for (sample_ids) |id| {
+        var want_ap = std.ArrayList(u8).empty;
+        defer want_ap.deinit(a);
+        if (tok.id_to_token.get(id)) |t| try Ref.decodeOne(a, &tok, t, &want_ap);
+        var got_ap = std.ArrayList(u8).empty;
+        defer got_ap.deinit(a);
+        try tok.decodeAppend(a, id, &got_ap);
+        try testing.expectEqualSlices(u8, want_ap.items, got_ap.items);
+
+        const want_lp = try Ref.decodeLogprob(a, &tok, id);
+        defer a.free(want_lp);
+        const got_lp = try tok.decodeTokenForLogprobs(a, id);
+        defer a.free(got_lp);
+        try testing.expectEqualSlices(u8, want_lp, got_lp);
+    }
+
+    // 2. Check multi-token 1-pass `decode` across all samples combined + empty slice.
+    {
+        const empty_got = try tok.decode(a, &.{});
+        defer a.free(empty_got);
+        try testing.expectEqual(@as(usize, 0), empty_got.len);
+
+        var want_all = std.ArrayList(u8).empty;
+        defer want_all.deinit(a);
+        for (sample_ids) |id| if (tok.id_to_token.get(id)) |t| try Ref.decodeOne(a, &tok, t, &want_all);
+        const got_all = try tok.decode(a, &sample_ids);
+        defer a.free(got_all);
+        try testing.expectEqualSlices(u8, want_all.items, got_all);
+    }
+
+    // 3. Custom `unicode_to_byte` override (`uses_std_byte_map == false`) must still use HashMap.
+    {
+        var custom = Tokenizer.initEmpty(a);
+        defer deinitTestTokenizer(&custom);
+        for (0..256) |b| try custom.unicode_to_byte.put(@intCast(b), @intCast(b));
+        try custom.id_to_token.put(1, "hello world");
+        const got = try custom.decode(a, &.{1});
+        defer a.free(got);
+        try testing.expectEqualStrings("hello world", got);
+    }
+}
+
+test "T7 tokenizer_unicode: 2-stage BMP LUT + supplementary tail + fused ruleWord exact parity across all 0x000000..0x10FFFF" {
+    try testing.expect(tokenizer_unicode.bmpUniqueBlockCount() <= 64);
+    var cp: u32 = 0;
+    while (cp <= 0x10FFFF) : (cp += 1) {
+        const c: u21 = @intCast(cp);
+        try testing.expectEqual(tokenizer_unicode.categoryBinarySearchRef(c), tokenizer_unicode.category(c));
+        for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| {
+            try testing.expectEqual(ruleLetter(c, rules) or ruleMarkInWord(c, rules), ruleWord(c, rules));
         }
     }
 }

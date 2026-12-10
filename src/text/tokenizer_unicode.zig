@@ -2,16 +2,82 @@
 // Unicode general categories, not language-specific tokenization policy.
 pub const Category = enum { other, letter, mark, number, punct, symbol };
 const Range = struct { first: u21, last: u21, category: Category };
+
+const BmpLut = struct {
+    stage1: [256]u8,
+    stage2: []const [256]Category,
+    supp_ranges: []const Range,
+};
+
+/// Comptime 2-stage 256-codepoint BMP lookup table (`stage1` + deduplicated `stage2` blocks)
+/// plus the supplementary-plane (`>= 0x10000`) tail of `ranges`.
+const bmp_lut: BmpLut = blk: {
+    @setEvalBranchQuota(5_000_000);
+    var blocks: [256][256]Category = @splat(@splat(.other));
+    var first_supp_idx: usize = ranges.len;
+    for (ranges, 0..) |r, idx| {
+        if (r.first >= 0x10000) {
+            first_supp_idx = idx;
+            break;
+        }
+        const end: u32 = @min(@as(u32, r.last), 0xFFFF);
+        var cp: u32 = r.first;
+        while (cp <= end) : (cp += 1) {
+            blocks[cp >> 8][cp & 0xFF] = r.category;
+        }
+    }
+
+    var stage1: [256]u8 = undefined;
+    var unique_buf: [256][256]Category = undefined;
+    var unique_count: usize = 0;
+
+    for (0..256) |b| {
+        var found: ?usize = null;
+        for (0..unique_count) |u| {
+            var eq = true;
+            for (0..256) |k| {
+                if (unique_buf[u][k] != blocks[b][k]) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq) {
+                found = u;
+                break;
+            }
+        }
+        if (found) |u| {
+            stage1[b] = @intCast(u);
+        } else {
+            unique_buf[unique_count] = blocks[b];
+            stage1[b] = @intCast(unique_count);
+            unique_count += 1;
+        }
+    }
+
+    var supp_start: usize = first_supp_idx;
+    if (supp_start > 0 and ranges[supp_start - 1].last >= 0x10000) {
+        supp_start -= 1;
+    }
+
+    const final_stage2 = unique_buf[0..unique_count].*;
+    const final_supp = ranges[supp_start..].*;
+    break :blk .{
+        .stage1 = stage1,
+        .stage2 = &final_stage2,
+        .supp_ranges = &final_supp,
+    };
+};
+
 pub fn category(cp: u21) Category {
-    if (cp < 128) {
-        if ((cp >= 'a' and cp <= 'z') or (cp >= 'A' and cp <= 'Z')) return .letter;
-        if (cp >= '0' and cp <= '9') return .number;
+    if (cp < 0x10000) {
+        return bmp_lut.stage2[bmp_lut.stage1[cp >> 8]][cp & 0xFF];
     }
     var lo: usize = 0;
-    var hi: usize = ranges.len;
+    var hi: usize = bmp_lut.supp_ranges.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        const r = ranges[mid];
+        const r = bmp_lut.supp_ranges[mid];
         if (cp < r.first) hi = mid else if (cp > r.last) lo = mid + 1 else return r.category;
     }
     return .other;
@@ -1600,3 +1666,20 @@ const ranges = [_]Range{
     .{ .first = 0x31350, .last = 0x323af, .category = .letter },
     .{ .first = 0xe0100, .last = 0xe01ef, .category = .mark },
 };
+
+/// Reference binary search over raw `ranges` (used by parity tests in `tokenizer_test.zig`).
+pub fn categoryBinarySearchRef(cp: u21) Category {
+    var lo: usize = 0;
+    var hi: usize = ranges.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const r = ranges[mid];
+        if (cp < r.first) hi = mid else if (cp > r.last) lo = mid + 1 else return r.category;
+    }
+    return .other;
+}
+
+/// Number of deduplicated 256-codepoint BMP blocks in the 2-stage LUT.
+pub fn bmpUniqueBlockCount() usize {
+    return bmp_lut.stage2.len;
+}
