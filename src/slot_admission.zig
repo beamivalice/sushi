@@ -317,6 +317,18 @@ pub const EntryIdSet = struct {
         }
     }
 
+    /// Entry ids a live slot of `model` restored whole: exactly the entries `hasLiveEntryId` names, so the ones
+    /// `retainedTokensFor` leaves out because a slot's reservation already holds them. A partial restore that still
+    /// shares its donor's buffers is protected from eviction (`addLive`) but is still counted as retained, so it is
+    /// not here.
+    pub fn addWholeLive(self: *EntryIdSet, a: std.mem.Allocator, sch: *Scheduler, model: usize) !void {
+        var it = ActiveSlotIter.init(sch);
+        while (it.next()) |s| {
+            if (@intFromPtr(s.model) != model or !slotHoldsAdmission(s) or !s.restored_whole) continue;
+            try self.add(a, s.restored_entry);
+        }
+    }
+
     /// Entry ids whose buffers another slot of `model` (excluding `exclude`) still shares across
     /// `decoding`, `prefilling`, and `cleanup_head` (even if finished/errored while awaiting `deinit`).
     pub fn addLiveShared(self: *EntryIdSet, a: std.mem.Allocator, sch: *Scheduler, model: usize, exclude: *const Slot) !void {
@@ -333,12 +345,12 @@ pub const EntryIdSet = struct {
 pub fn retainedTokensFor(sch: *Scheduler, model: *const model_registry_mod.LoadedModel) u64 {
     var live: EntryIdSet = .{};
     defer live.deinit(sch.allocator);
-    live.addLive(sch.allocator, sch, @intFromPtr(model)) catch {};
+    live.addWholeLive(sch.allocator, sch, @intFromPtr(model)) catch {};
     return retainedTokensForWithLiveSet(model, live.items());
 }
 
-/// `retainedTokensFor` with the model's live entry ids (`EntryIdSet.addLive`) read once by the caller, so a pass
-/// over the candidates walks the slots once instead of once per entry.
+/// `retainedTokensFor` with the model's whole-restored live entry ids (`EntryIdSet.addWholeLive`) read once by the
+/// caller, so a pass over the candidates walks the slots once instead of once per entry.
 pub fn retainedTokensForWithLiveSet(model: *const model_registry_mod.LoadedModel, live_ids: []const u64) u64 {
     const hc = model.prefix_cache orelse return 0;
     var tokens: u64 = 0;
@@ -419,8 +431,8 @@ fn candMatchNow(cache: *const prefix_cache_mod.HotPrefixCache, cm: *CandMatch) R
     return cm.match;
 }
 
-/// Entry ids a live slot of each candidate's model holds, read once per admission pass (`EntryIdSet.addLive`) so a
-/// reclaim pass walks the slots once per model instead of once per entry.
+/// Entry ids a live slot of each candidate's model restored whole, read once per admission pass
+/// (`EntryIdSet.addWholeLive`) so a reclaim pass walks the slots once per model instead of once per entry.
 const ModelLiveIds = struct {
     models: [CAND_MAX]usize = @splat(0),
     sets: [CAND_MAX]EntryIdSet = @splat(.{}),
@@ -439,7 +451,7 @@ const ModelLiveIds = struct {
         if (self.len == self.models.len) return &.{};
         self.models[self.len] = model_id;
         self.len += 1;
-        self.sets[self.len - 1].addLive(a, sch, model_id) catch {};
+        self.sets[self.len - 1].addWholeLive(a, sch, model_id) catch {};
         return self.sets[self.len - 1].items();
     }
 };
@@ -1809,7 +1821,7 @@ test "live entry protection and retained token accounting handle more than 64 di
     // The pass-wide live set reads the same 65 live entries: the helper and the delegating scan agree.
     var live: EntryIdSet = .{};
     defer live.deinit(a);
-    try live.addLive(a, &sch, @intFromPtr(&model));
+    try live.addWholeLive(a, &sch, @intFromPtr(&model));
     try testing.expectEqual(@as(usize, N_LIVE), live.items().len);
     try testing.expectEqual(retainedTokensFor(&sch, &model), retainedTokensForWithLiveSet(&model, live.items()));
 }

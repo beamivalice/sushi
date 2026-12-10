@@ -12,6 +12,7 @@ const kv_disk_cache = @import("kv_disk_cache.zig");
 const kv_disk_fs = @import("kv_disk_fs.zig");
 const cache_stats = @import("cache_stats.zig");
 const pc = @import("prefix_cache.zig");
+const pci = @import("prefix_cache_index.zig");
 const util = @import("prefix_cache_helpers_test.zig");
 
 const KVCache = trunk_mod.KVCache;
@@ -3012,4 +3013,35 @@ test "S1 recordsStamp: cached tokens_hash moves on token updates while preservin
     cache.pending_disk.?.tokens[3] = 888;
     cache.pending_disk.?.tokens_hash = df.hashTokens(cache.pending_disk.?.tokens);
     try testing.expect(s_pd0 != cache.recordsStamp());
+}
+
+test "prefix_cache_index: the head prefilter accepts exactly the pairs commonPrefixLen keeps" {
+    const cases = [_]struct { a: []const u32, b: []const u32, n: usize }{
+        .{ .a = &.{}, .b = &.{ 1, 2, 3 }, .n = 0 }, // empty prompt: no compare, accepted
+        .{ .a = &.{ 1, 2, 3 }, .b = &.{ 9, 2, 3 }, .n = 3 }, // first token differs
+        .{ .a = &.{ 1, 2, 3 }, .b = &.{ 1, 9, 3 }, .n = 3 }, // differs inside the head
+        .{ .a = &.{ 1, 2, 3 }, .b = &.{ 1, 2, 3 }, .n = 3 }, // equal short pair
+        .{ .a = &.{ 1, 2, 3 }, .b = &.{ 1, 2, 3, 4 }, .n = 3 }, // prompt longer than the entry
+        .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .n = 9 }, // equal past the head
+        .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 99 }, .n = 9 }, // diverges past the head
+        .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 7, 8, 9, 10, 11, 99 }, .n = 8 }, // diverges at the head's edge
+        .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .n = 4 }, // cut by the served span
+        .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 99, 8, 9, 10, 11, 12, 13 }, .n = 2 }, // cut before the divergence
+    };
+    for (cases) |c| {
+        const shared = @import("prefix_policy.zig").commonPrefixLen(c.a, c.b, c.n);
+        // An empty compare (nothing served) is always accepted: the walk it skips would find nothing either way.
+        try testing.expectEqual(c.n == 0 or shared > 0, pci.headPrefilterHit(pci.entryHead(c.a), c.b[0..c.n]));
+    }
+}
+
+test "prefix_cache_index: the head prefilter skips the prefix walk of an entry whose head disagrees" {
+    const shared = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    const other = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 90, 10 };
+    const head: pci.EntryHead = pci.entryHead(&shared);
+    try testing.expectEqual(@as(u8, pci.HEAD_PREFILTER_TOKENS), head.len);
+    try testing.expect(pci.headPrefilterHit(head, &shared));
+    try testing.expect(pci.headPrefilterHit(head, &other)); // shares 8 tokens
+    try testing.expect(!pci.headPrefilterHit(head, other[8..])); // cut to the divergence: shares nothing
+    try testing.expect(!pci.headPrefilterHit(pci.entryHead(&.{ 9, 2, 3, 4, 5, 6, 7, 8 }), &shared));
 }

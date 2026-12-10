@@ -419,18 +419,18 @@ pub fn gaugeState(self: *Scheduler) GaugeState {
     // slot already decoding is not counted twice. `decoding` is hashed once into a stack set (it is never longer than
     // the buckets here; past that the scan is used) so the membership test is O(1) instead of a scan of `decoding`
     // for every prefilling slot.
-    const decoded: ?[]const *Slot = if (self.decoding.items.len <= decoding_buckets.len) self.decoding.items else null;
-    var buckets: [decoding_buckets.len]?*Slot = @splat(null);
+    const decoded: ?[]const *Slot = if (self.decoding.items.len <= decoding_buckets) self.decoding.items else null;
+    var buckets: [decoding_buckets]?*Slot = @splat(null);
     if (decoded) |list| for (list) |slot| {
         var idx = decodingBucket(slot);
-        while (buckets[idx]) |occupant| : (idx = (idx + 1) & (decoding_buckets.len - 1)) {
+        while (buckets[idx]) |occupant| : (idx = (idx + 1) & (decoding_buckets - 1)) {
             if (occupant == slot) break;
         } else buckets[idx] = slot;
     };
     for (self.prefilling.items) |slot| {
         const also_decoding = if (decoded != null) blk: {
             var idx = decodingBucket(slot);
-            while (buckets[idx]) |occupant| : (idx = (idx + 1) & (decoding_buckets.len - 1)) {
+            while (buckets[idx]) |occupant| : (idx = (idx + 1) & (decoding_buckets - 1)) {
                 if (occupant == slot) break :blk true;
             }
             break :blk false;
@@ -444,33 +444,10 @@ pub fn gaugeState(self: *Scheduler) GaugeState {
 }
 
 /// Buckets of the stack set `gaugeState` hashes `decoding` into: at most this many decoding slots are hashed.
-const decoding_buckets = 64;
+pub const decoding_buckets = 64;
 
-fn decodingBucket(slot: *Slot) usize {
+pub fn decodingBucket(slot: *Slot) usize {
     return (@intFromPtr(slot) >> 4) & (decoding_buckets - 1);
-}
-
-test "queue_ops: the decoding set's bucket keeps the two entries a slot and its neighbour hash to" {
-    // `gaugeState` hashes `decoding` into a stack set and probes linearly, comparing pointers: two slots in the same
-    // bucket must both be found, not one overwriting the other.
-    var slots: [2]Slot = undefined;
-    const a: *Slot = &slots[0];
-    const b: *Slot = &slots[1];
-    try std.testing.expectEqual(decodingBucket(a), decodingBucket(b));
-    var buckets: [decoding_buckets]?*Slot = @splat(null);
-    for ([_]*Slot{ a, b }) |slot| {
-        var idx = decodingBucket(slot);
-        while (buckets[idx]) |occupant| : (idx = (idx + 1) & (decoding_buckets - 1)) {
-            if (occupant == slot) break;
-        } else buckets[idx] = slot;
-    }
-    for ([_]*Slot{ a, b }) |slot| {
-        var idx = decodingBucket(slot);
-        const found = while (buckets[idx]) |occupant| : (idx = (idx + 1) & (decoding_buckets - 1)) {
-            if (occupant == slot) break true;
-        } else false;
-        try std.testing.expect(found);
-    }
 }
 
 /// The requests it holds, by where each one is: what the queue gauges publish (`Metrics.setPhases`).

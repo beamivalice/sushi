@@ -16,7 +16,6 @@ const prefix_arch = @import("arch/prefix.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const types = @import("prefix_cache_types.zig");
 const prefix_cache_evict = @import("prefix_cache_evict.zig");
-const testing = std.testing;
 
 const KVCache = trunk_mod.KVCache;
 const KVCacheSnapshot = trunk_mod.KVCacheSnapshot;
@@ -1181,34 +1180,4 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             return res.tokens;
         }
     };
-}
-
-test "prefix_cache_index: the head prefilter accepts exactly the pairs commonPrefixLen keeps" {
-    const cases = [_]struct { a: []const u32, b: []const u32, n: usize }{
-        .{ .a = &.{}, .b = &.{ 1, 2, 3 }, .n = 0 }, // empty prompt: no compare, accepted
-        .{ .a = &.{ 1, 2, 3 }, .b = &.{ 9, 2, 3 }, .n = 3 }, // first token differs
-        .{ .a = &.{ 1, 2, 3 }, .b = &.{ 1, 9, 3 }, .n = 3 }, // differs inside the head
-        .{ .a = &.{ 1, 2, 3 }, .b = &.{ 1, 2, 3 }, .n = 3 }, // equal short pair
-        .{ .a = &.{ 1, 2, 3 }, .b = &.{ 1, 2, 3, 4 }, .n = 3 }, // prompt longer than the entry
-        .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .n = 9 }, // equal past the head
-        .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 99 }, .n = 9 }, // diverges past the head
-        .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 7, 8, 9, 10, 11, 99 }, .n = 8 }, // diverges at the head's edge
-        .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .n = 4 }, // cut by the served span
-        .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 99, 8, 9, 10, 11, 12, 13 }, .n = 2 }, // cut before the divergence
-    };
-    for (cases) |c| {
-        const shared = prefix_policy.commonPrefixLen(c.a, c.b, c.n);
-        try testing.expectEqual(shared > 0, headPrefilterHit(entryHead(c.a), c.b[0..c.n]));
-    }
-}
-
-test "prefix_cache_index: the head prefilter skips the prefix walk of an entry whose head disagrees" {
-    const shared = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
-    const other = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 90, 10 };
-    const head: EntryHead = entryHead(&shared);
-    try testing.expectEqual(@as(u8, HEAD_PREFILTER_TOKENS), head.len);
-    try testing.expect(headPrefilterHit(head, &shared));
-    try testing.expect(headPrefilterHit(head, &other)); // shares 8 tokens
-    try testing.expect(!headPrefilterHit(head, &other[8..])); // cut to the divergence: shares nothing
-    try testing.expect(!headPrefilterHit(entryHead(&.{ 9, 2, 3, 4, 5, 6, 7, 8 }), &shared));
 }

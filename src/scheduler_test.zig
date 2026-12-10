@@ -768,7 +768,7 @@ test "a freed MiMo slot returns its KV to the OS, not to MLX's pool" {
     _ = mlx.mlx_clear_cache();
 }
 
-test "the admission pass respells a waiting prompt as its conversation's record before it is admitted, and leaves one sent as token ids, one that bypasses the cache and one run with other tools as sent; a longer spelling takes its tokens from a max_tokens that filled the context" {
+test "the admission pass respells a waiting prompt as its conversation's record before it is admitted, and leaves one sent as token ids, and one that bypasses the cache as sent; one run with other tools is respelled like any other, for tools never partition the records; a longer spelling takes its tokens from a max_tokens that filled the context" {
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -855,7 +855,9 @@ test "the admission pass respells a waiting prompt as its conversation's record 
     try testing.expectEqual(@as(u32, 1), tight.max_tokens);
     try testing.expectEqualSlices(u32, &prompt, ids.full_prompt);
     try testing.expectEqualSlices(u32, &prompt, bypass.full_prompt);
-    try testing.expectEqualSlices(u32, &prompt, tools.full_prompt);
+    // `has_tools` does not partition respelling (tools are rendered into the prompt tokens): it follows the record too.
+    try testing.expectEqual(prompt.len + 2, tools.full_prompt.len);
+    try testing.expectEqualSlices(u32, &record, tools.full_prompt[0..record.len]);
     try testing.expectEqualSlices(u32, &prompt, vkey.full_prompt);
     try testing.expectEqualSlices(u32, &prompt, media.full_prompt);
     // Its max_tokens filled the context: the two tokens the spelling adds come out of it.
@@ -6617,4 +6619,30 @@ test "S2 pointRequestStamp: stable across steady-state decode (pos & version) an
     h4.last_picks[1] = null;
     h4.mark_fixed[1][3] = arr_a;
     try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
+}
+
+test "queue_ops: the decoding set's bucket keeps the two entries a slot and its neighbour hash to" {
+    const queue_ops = scheduler.queue_ops_mod;
+    // `gaugeState` hashes `decoding` into a stack set and probes linearly, comparing pointers: two slots in the same
+    // bucket must both be found, not one overwriting the other. The bucket reads only the address, so two addresses
+    // a whole bucket ring apart stand in for the slots; nothing dereferences them.
+    const ring = (@as(usize, 1) << 4) * queue_ops.decoding_buckets;
+    const base = std.mem.alignForward(usize, 0x10_0000, @alignOf(Slot));
+    const a: *Slot = @ptrFromInt(base);
+    const b: *Slot = @ptrFromInt(base + ring);
+    try std.testing.expectEqual(queue_ops.decodingBucket(a), queue_ops.decodingBucket(b));
+    var buckets: [queue_ops.decoding_buckets]?*Slot = @splat(null);
+    for ([_]*Slot{ a, b }) |slot| {
+        var idx = queue_ops.decodingBucket(slot);
+        while (buckets[idx]) |occupant| : (idx = (idx + 1) & (queue_ops.decoding_buckets - 1)) {
+            if (occupant == slot) break;
+        } else buckets[idx] = slot;
+    }
+    for ([_]*Slot{ a, b }) |slot| {
+        var idx = queue_ops.decodingBucket(slot);
+        const found = while (buckets[idx]) |occupant| : (idx = (idx + 1) & (queue_ops.decoding_buckets - 1)) {
+            if (occupant == slot) break true;
+        } else false;
+        try std.testing.expect(found);
+    }
 }
