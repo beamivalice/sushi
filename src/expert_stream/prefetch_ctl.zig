@@ -351,14 +351,23 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
         }
 
         /// Pick-score penalty (`--expert-cache-bias`) for prefetch ranking; falls back to the last committed
-        /// `spec_host` snapshot while a prefetch job owns the layer so speculative ranking stays bias-consistent.
+        /// `spec_host` snapshot while a prefetch job owns the layer so speculative ranking stays bias-consistent
+        /// (matching `spec.zig`'s `biasedLayer` eligibility checks).
         pub fn prefetchPenalty(self: *Engine, layer_index: u16, out: []f32) bool {
-            if (!(self.cache_bias > 0) or layer_index >= self.layers.len) return false;
+            if (!(self.cache_bias > 0) or self.plan.resident or layer_index >= self.layers.len) return false;
+            const plan_mod = @import("../expert_plan.zig");
+            if (plan_mod.pick_tolerance > 0) return false;
             if (self.prefetcher) |pf| {
                 if (pf.isLayerBusy(layer_index)) {
                     const layer = &self.layers[layer_index];
+                    if (!layer.active or layer.borrowed or layer.resident_map.ctx != null) return false;
+                    if (layer.grouped != null) {
+                        if (layer.slabs.len != quant.component_count) return false;
+                    } else {
+                        if (layer.slabs.len != self.store.componentCount()) return false;
+                    }
                     if (layer.spec_host.len == out.len and layer.spec_host.len > 0) {
-                        @import("../expert_plan.zig").biasPenalty(layer.spec_host, self.cache_bias, out);
+                        plan_mod.biasPenalty(layer.spec_host, self.cache_bias, out);
                         return true;
                     }
                     return false;

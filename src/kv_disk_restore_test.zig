@@ -2106,3 +2106,52 @@ test "C1: DiskTier bestMatchEntries and restorePrefixInto hit 100% across has_to
     try tier.restorePrefixInto(&restored, m.idx, m.usable, s);
     try testing.expectEqual(@as(usize, 512), restored.step);
 }
+
+test "C2: DiskTier restoreCheckpointIntoWithAlt accepts alternate cross-dspark layer count and rejects mismatches" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-c2-alt-layers", 0, 128);
+    defer tier.deinit();
+
+    // Persist a 6-layer SSM checkpoint (e.g. dspark ON: 4 trunk + 2 mtp stage layers).
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try fillCache(&cache, s, 1, 512, 8, 1.0, .float32);
+
+    const cp_layers = try testing.allocator.alloc(trunk.SSMCacheEntrySnapshot, 6);
+    for (cp_layers) |*l| l.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true };
+    var cp_in: trunk.SSMCheckpoint = .{ .pos = 512, .layers = cp_layers };
+    defer cp_in.deinit(testing.allocator);
+    for (cp_layers, 0..) |*l, i| {
+        const val: f32 = @floatFromInt(i + 1);
+        const scalar = mlx.mlx_array_new_float(val);
+        defer _ = mlx.mlx_array_free(scalar);
+        try mlx.check(mlx.mlx_full(&l.conv_state, &[_]c_int{ 2, 4 }, 2, scalar, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(l.conv_state));
+    }
+    const cps = [_]trunk.SSMCheckpoint{cp_in};
+    var tokens: [512]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 10);
+    _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, &cps, s);
+    try testing.expectEqual(@as(usize, 1), tier.entries.items.len);
+
+    var restored = try KVCache.init(testing.allocator, 1);
+    defer restored.deinit();
+
+    // Strict restoreCheckpointInto with n_layers=4 rejects 6-layer file.
+    try testing.expectError(error.DiskCacheSsmLayerMismatch, tier.restoreCheckpointInto(&restored, 0, 512, 4, s));
+
+    // restoreCheckpointIntoWithAlt(n_layers=4, alt_n_layers=6) succeeds with all 6 recorded layers intact!
+    var got = try tier.restoreCheckpointIntoWithAlt(&restored, 0, 512, 4, 6, s);
+    defer got.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 6), got.layers.len);
+    try testing.expectEqual(@as(usize, 512), got.pos);
+    try testing.expectEqual(@as(usize, 512), restored.step);
+
+    // Unrelated alt_n_layers (e.g. 8) still fails cleanly with DiskCacheSsmLayerMismatch.
+    try testing.expectError(error.DiskCacheSsmLayerMismatch, tier.restoreCheckpointIntoWithAlt(&restored, 0, 512, 4, 8, s));
+}

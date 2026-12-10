@@ -532,13 +532,16 @@ const DecodedSsm = struct {
 };
 
 /// Decode a loaded SSM safetensors container into a transient `SSMCheckpoint` (before grown segment join & eval).
-fn decodeSsmLoaded(allocator: std.mem.Allocator, loaded: *safetensors.Loaded, pos: u32, n_layers: usize) !DecodedSsm {
+/// Accepts `alt_n_layers` when non-null (used for cross-`dspark` DSV4.1 restores where stage rings may be present/absent).
+fn decodeSsmLoaded(allocator: std.mem.Allocator, loaded: *safetensors.Loaded, pos: u32, n_layers: usize, alt_n_layers: ?usize) !DecodedSsm {
     const layers_s = loaded.getMeta("layers") orelse return error.DiskCacheCorruptSsm;
     const recorded = std.fmt.parseInt(usize, layers_s, 10) catch return error.DiskCacheCorruptSsm;
-    if (recorded != n_layers) return error.DiskCacheSsmLayerMismatch;
+    if (recorded != n_layers and (alt_n_layers == null or recorded != alt_n_layers.?)) {
+        return error.DiskCacheSsmLayerMismatch;
+    }
     const init_str = loaded.getMeta("init") orelse return error.DiskCacheCorruptSsm;
 
-    const layers = try allocator.alloc(trunk.SSMCacheEntrySnapshot, n_layers);
+    const layers = try allocator.alloc(trunk.SSMCacheEntrySnapshot, recorded);
     for (layers) |*l| l.* = .{
         .conv_state = mlx.mlx_array_new(),
         .ssm_state = mlx.mlx_array_new(),
@@ -581,7 +584,7 @@ fn decodeSsmLoaded(allocator: std.mem.Allocator, loaded: *safetensors.Loaded, po
     var it = std.mem.tokenizeScalar(u8, init_str, ',');
     while (it.next()) |tok| {
         const li = std.fmt.parseInt(usize, tok, 10) catch return error.DiskCacheCorruptSsm;
-        if (li >= n_layers) return error.DiskCacheCorruptSsm;
+        if (li >= recorded) return error.DiskCacheCorruptSsm;
         layers[li].initialized = true;
     }
 
@@ -1127,6 +1130,19 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             n_layers: usize,
             s: mlx.mlx_stream,
         ) !trunk.SSMCheckpoint {
+            return restoreCheckpointIntoWithAlt(self, cache, idx, cp_pos, n_layers, null, s);
+        }
+
+        /// Like `restoreCheckpointInto`, accepting an alternate layer count `alt_n_layers` (e.g. DSV4.1 cross-`dspark`).
+        pub fn restoreCheckpointIntoWithAlt(
+            self: *DiskTier,
+            cache: *KVCache,
+            idx: usize,
+            cp_pos: u32,
+            n_layers: usize,
+            alt_n_layers: ?usize,
+            s: mlx.mlx_stream,
+        ) !trunk.SSMCheckpoint {
             const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
             defer if (owned_wide) |w| w.end();
             defer if (mlx.engine.isStream(s)) mlx.engine.trim();
@@ -1136,7 +1152,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             const e = &self.entries.items[idx];
             if (cp_pos == 0 or cp_pos > e.kv_len) return error.DiskCacheNoCheckpoint;
             if (std.mem.indexOfScalar(u32, e.ssm_positions, cp_pos) == null) return error.DiskCacheNoCheckpoint;
-            var cp = try loadSsmFile(self, e.id, cp_pos, n_layers);
+            var cp = try loadSsmFileWithAlt(self, e.id, cp_pos, n_layers, alt_n_layers);
             errdefer cp.deinit(self.allocator);
             try restoreKvInto(self, cache, e, cp_pos, s);
             e.last_used = index.bump(self);
@@ -1335,6 +1351,11 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
 
         /// Load a persisted SSM checkpoint file into a transient `SSMCheckpoint` (caller frees via `deinit`).
         pub fn loadSsmFile(self: *DiskTier, id: u64, pos: u32, n_layers: usize) !trunk.SSMCheckpoint {
+            return loadSsmFileWithAlt(self, id, pos, n_layers, null);
+        }
+
+        /// Like `loadSsmFile`, also accepting an alternate recorded layer count `alt_n_layers`.
+        pub fn loadSsmFileWithAlt(self: *DiskTier, id: u64, pos: u32, n_layers: usize, alt_n_layers: ?usize) !trunk.SSMCheckpoint {
             const rd = mod.reading(self.arrays_on);
             defer rd.end();
             const cpu = rd.s;
@@ -1349,7 +1370,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             };
             defer loaded.deinit();
 
-            var dec = try decodeSsmLoaded(self.allocator, &loaded, pos, n_layers);
+            var dec = try decodeSsmLoaded(self.allocator, &loaded, pos, n_layers, alt_n_layers);
             errdefer dec.cp.deinit(self.allocator);
             if (!dec.has_qsa_rows_meta) {
                 for (dec.cp.layers) |*l| {

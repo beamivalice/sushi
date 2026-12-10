@@ -946,16 +946,20 @@ const Into = struct {
     }
 };
 
+fn altSnapshotLayers(m: *const model.Model) ?usize {
+    if (m.cfg.n_mtp == 0) return null;
+    const extra = if (model.currentState(m) catch null) |st| st.extra_rings.len else 0;
+    return 2 * store.slotCountWithExtra(&m.cfg, m.dspark == null, extra);
+}
+
 /// Zero-pool Cooler SSD restore, its plan: `m`'s buffers readied for entry `idx`'s point at `pos` (`restoreBegin`)
 /// and the reads that fill them planned, each into the state's own bytes (`restoreDest`).
 fn planDiskInto(d: *kv_disk_cache.DiskTier, m: State, idx: usize, pos: u32, into: *Into) !*kv_disk_cache.DiskTier.PointJob {
     try dsv41_snapshot.restoreBegin(m, pos);
-    const extra = if (model.currentState(m) catch null) |st| st.extra_rings.len else 0;
-    const alt_layers: ?usize = if (m.cfg.n_mtp > 0) 2 * store.slotCountWithExtra(&m.cfg, m.dspark == null, extra) else null;
     return d.beginPoint(idx, pos, snapshotLayers(m), .{
         .ctx = into,
         .dest = Into.dest,
-        .alt_n_layers = alt_layers,
+        .alt_n_layers = altSnapshotLayers(m),
         .on_meta = Into.onMeta,
     }, model.stateStream(m)) catch |e| return into.failed orelse e;
 }
@@ -1399,7 +1403,7 @@ const Adapter = struct {
         sw: Bridge.Timer,
     ) ?pc.LookupResult {
         const s = model.stateStream(m);
-        var cp = d.restoreCheckpointInto(target_cache, idx, cp_pos, snapshotLayers(m), s) catch |err| {
+        var cp = d.restoreCheckpointIntoWithAlt(target_cache, idx, cp_pos, snapshotLayers(m), altSnapshotLayers(m), s) catch |err| {
             log.warn("  [disk-cache] DeepSeek restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
             pc.HotPrefixCache.poisonUnreadable(d, idx, err, refusals);
             target_cache.truncate(0, s) catch {};
@@ -1416,7 +1420,17 @@ const Adapter = struct {
         };
         hc.last_restored_disk_id = entry_id;
         restoredAt(m, cp.pos);
-        if (liveFor(hc, m)) |live| live.keepRestored(hc.allocator, m, &cp, entry_id) catch latch.drop();
+        if (liveFor(hc, m)) |live| {
+            if (cp.layers.len == snapshotLayers(m)) {
+                live.keepRestored(hc.allocator, m, &cp, entry_id) catch latch.drop();
+            } else if (m.onEngine()) {
+                live.keepRestoredFromState(hc.allocator, m, cp.pos, entry_id) catch latch.drop();
+            } else if (capture(hc.allocator, m, cp.pos)) |norm_val| {
+                var norm = norm_val;
+                defer norm.deinit(hc.allocator);
+                live.keepRestored(hc.allocator, m, &norm, entry_id) catch latch.drop();
+            } else |_| latch.drop();
+        }
         log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (dsv41@{d})\n", .{ cp_pos, prompt_ids.len, sw.read() / std.time.ns_per_ms, cp_pos });
         return Bridge.diskLookupResult(entry_id, cp_pos);
     }

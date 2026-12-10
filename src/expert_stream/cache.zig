@@ -266,9 +266,14 @@ pub const GroupCache = struct {
         return if (n <= 1) 0 else @max(@as(usize, 1), (n * 4) / 5);
     }
 
-    /// Demotes lowest-frequency (tie-broken by oldest) protected slots to probationary until the
-    /// protected tier fits within `protectedCap(n)`.
-    fn rebalanceProtected(self: *GroupCache) void {
+    inline fn isPinned(self: *const GroupCache, slot: usize, pinned_last: []const usize) bool {
+        const e = self.slot_to_expert[slot];
+        return e != std.math.maxInt(u16) and pinned_last[e] != std.math.maxInt(usize);
+    }
+
+    /// Demotes lowest-frequency (tie-broken by oldest) unpinned protected slots to probationary until the
+    /// protected tier fits within `protectedCap(n)` (or all remaining protected slots are pinned in this step).
+    fn rebalanceProtected(self: *GroupCache, pinned_last: []const usize) void {
         const n = self.slot_to_expert.len;
         const cap = protectedCap(n);
         var n_prot: usize = 0;
@@ -276,28 +281,30 @@ pub const GroupCache = struct {
             if ((a & PROTECTED_BIT) != 0) n_prot += 1;
         }
         while (n_prot > cap) : (n_prot -= 1) {
-            var victim_slot: usize = 0;
+            var victim_slot: ?usize = null;
             var victim_freq: u8 = std.math.maxInt(u8);
             var victim_age: u64 = std.math.maxInt(u64);
             for (self.ages, 0..) |a, i| {
                 if ((a & PROTECTED_BIT) == 0) continue;
+                if (self.isPinned(i, pinned_last)) continue;
                 const e = self.slot_to_expert[i];
                 const f: u8 = if (e < self.freq.len) self.freq[e] else 0;
                 const raw = a & AGE_MASK;
-                if (f < victim_freq or (f == victim_freq and raw < victim_age)) {
+                if (victim_slot == null or f < victim_freq or (f == victim_freq and raw < victim_age)) {
                     victim_freq = f;
                     victim_age = raw;
                     victim_slot = i;
                 }
             }
-            self.ages[victim_slot] &= AGE_MASK;
+            const vs = victim_slot orelse break;
+            self.ages[vs] &= AGE_MASK;
         }
     }
 
-    /// Picks the lowest-`(freq, age)` probationary victim (falling back to protected only if `n == 1` or none probationary).
-    /// When `ready_only` is true (used by `resolvePrefetch`), skips slots currently filling (`!ready`) so candidates
-    /// admitted earlier in the same prefetch batch never evict each other.
-    fn pickProbationaryVictim(self: *const GroupCache, ready_only: bool) ?struct { slot: u16, protected: bool, freq: u8 } {
+    /// Picks the lowest-`(freq, age)` unpinned probationary victim (falling back to unpinned protected only if
+    /// `n == 1` or no unpinned probationary slot exists). Never returns a slot pinned by the current batch
+    /// (`pinned_last`); when `skip_unready` is true, also skips any pre-existing `!ready` slot.
+    fn pickProbationaryVictim(self: *const GroupCache, pinned_last: []const usize, skip_unready: bool) ?struct { slot: u16, protected: bool, freq: u8 } {
         const n = self.slot_to_expert.len;
         var best_prob: ?u16 = null;
         var best_prob_freq: u8 = std.math.maxInt(u8);
@@ -306,7 +313,8 @@ pub const GroupCache = struct {
         var best_prot_freq: u8 = std.math.maxInt(u8);
         var best_prot_age: u64 = std.math.maxInt(u64);
         for (0..n) |i| {
-            if (ready_only and !self.ready[i]) continue;
+            if (self.isPinned(i, pinned_last)) continue;
+            if (skip_unready and !self.ready[i]) continue;
             const e = self.slot_to_expert[i];
             const f: u8 = if (e < self.freq.len) self.freq[e] else 0;
             const raw = self.ages[i] & AGE_MASK;
@@ -329,10 +337,10 @@ pub const GroupCache = struct {
         return null;
     }
 
-    fn victim(self: *GroupCache) u16 {
+    fn victim(self: *GroupCache, pinned_last: []const usize) u16 {
         if (findEmptySlot(self.slot_to_expert)) |empty_slot| return empty_slot;
-        self.rebalanceProtected();
-        return self.pickProbationaryVictim(false).?.slot;
+        self.rebalanceProtected(pinned_last);
+        return self.pickProbationaryVictim(pinned_last, false).?.slot;
     }
 
     fn victimSlot(slot_to_expert: []const u16, ages: []const u64) u16 {
@@ -397,24 +405,24 @@ pub const GroupCache = struct {
         return slot;
     }
 
-    fn admit(self: *GroupCache, expert: u16) u16 {
-        const slot = self.victim();
+    fn admit(self: *GroupCache, expert: u16, pinned_last: []const usize) u16 {
+        const slot = self.victim(pinned_last);
         return self.installSlot(slot, expert, false);
     }
 
     /// Admission for workspace (prefill-burst) and speculative prefetch paths:
-    /// - Always fills empty slots first and never evicts protected hot experts.
+    /// - Always fills empty slots first, never evicts current-step pinned slots, and never evicts protected hot experts.
     /// - For prefill bursts (`lru_tail == false`): TinyLFU-gates probationary eviction (`incoming_freq >= cand.freq`)
     ///   so 1-shot prefill scans never displace recurring decode experts.
-    /// - For speculative prefetch (`lru_tail == true`): skips `!ready` slots from the same batch and admits
-    ///   into the coldest probationary slot at the LRU tail so accurate prefetches hit on the next step while
-    ///   mispredictions are evicted immediately without disturbing the protected tier.
-    fn admitFiltered(self: *GroupCache, expert: u16, lru_tail: bool) ?u16 {
+    /// - For speculative prefetch (`lru_tail == true`): skips `!ready` slots and admits into the coldest unpinned
+    ///   probationary slot at the LRU tail so accurate prefetches hit on the next step while mispredictions are
+    ///   evicted immediately without disturbing the protected tier.
+    fn admitFiltered(self: *GroupCache, expert: u16, lru_tail: bool, pinned_last: []const usize) ?u16 {
         if (findEmptySlot(self.slot_to_expert)) |empty_slot| {
             return self.installSlot(empty_slot, expert, lru_tail);
         }
-        self.rebalanceProtected();
-        const cand = self.pickProbationaryVictim(lru_tail) orelse return null;
+        self.rebalanceProtected(pinned_last);
+        const cand = self.pickProbationaryVictim(pinned_last, lru_tail) orelse return null;
         if (cand.protected) return null;
         if (!lru_tail) {
             const incoming_freq: u8 = if (expert < self.freq.len) self.freq[expert] else 0;
@@ -508,14 +516,14 @@ pub const GroupCache = struct {
             while (taken > 0) {
                 taken -= 1;
                 const i = order[taken];
-                if (self.admitFiltered(bindings[i].expert, false)) |slot| {
+                if (self.admitFiltered(bindings[i].expert, false, last)) |slot| {
                     bindings[i].slot = slot;
                     admitted += 1;
                 }
             }
         } else {
             for (order[0..admit_count]) |i| {
-                bindings[i].slot = self.admit(bindings[i].expert);
+                bindings[i].slot = self.admit(bindings[i].expert, last);
                 admitted += 1;
             }
         }
@@ -583,6 +591,7 @@ pub const GroupCache = struct {
         var hits: usize = 0;
         var misses: usize = 0;
         var admitted: usize = 0;
+        // Pass 1: record ready hits and clear any stale `!ready` slots for misses in this batch before admitting.
         for (union_ids_borrowed) |expert| {
             const raw_slot = self.expert_to_slot[expert];
             if (raw_slot >= 0 and self.ready[@intCast(raw_slot)]) {
@@ -590,10 +599,16 @@ pub const GroupCache = struct {
                 hits += 1;
             } else {
                 if (raw_slot >= 0) self.evict(@intCast(raw_slot));
-                const slot = self.admitFiltered(expert, true);
-                if (slot != null) admitted += 1;
-                scratch.bindings.appendAssumeCapacity(.{ .expert = expert, .slot = slot, .hit = false });
+                scratch.bindings.appendAssumeCapacity(.{ .expert = expert, .slot = null, .hit = false });
                 misses += 1;
+            }
+        }
+        // Pass 2: admit misses into unpinned probationary slots only (never evicting hits or earlier batch admissions).
+        for (scratch.bindings.items) |*b| {
+            if (b.hit) continue;
+            if (self.admitFiltered(b.expert, true, last)) |slot| {
+                b.slot = slot;
+                admitted += 1;
             }
         }
         const union_ids = try allocator.dupe(u16, union_ids_borrowed);
@@ -1799,4 +1814,137 @@ test "C4: GroupCache SLRU+TinyLFU beats plain LRU on Zipf decode + prefill burst
     // SLRU+TinyLFU + probationary prefetch must decisively outperform plain LRU (probe #63: +6pp..+8.7pp).
     try t.expect(total_lookups > 0);
     try t.expect(slru_hits * 100 >= lru_hits * 100 + total_lookups * 4);
+}
+
+fn assertBindingInvariants(cache: *const GroupCache, bindings: []const Binding) !void {
+    const t = std.testing;
+    const n = cache.slot_to_expert.len;
+    // 1. Bijection between `slot_to_expert` and `expert_to_slot`.
+    for (cache.slot_to_expert, 0..) |e, s| {
+        if (e != std.math.maxInt(u16)) {
+            try t.expectEqual(@as(i32, @intCast(s)), cache.expert_to_slot[e]);
+        }
+    }
+    for (cache.expert_to_slot, 0..) |raw, e| {
+        if (raw >= 0) {
+            try t.expectEqual(@as(u16, @intCast(e)), cache.slot_to_expert[@intCast(raw)]);
+        }
+    }
+    // 2. Every bound slot in this step is unique, maps back to its binding's expert, and hits stay ready.
+    var seen_slots: [64]bool = @splat(false);
+    try t.expect(n <= seen_slots.len);
+    for (bindings) |b| {
+        if (b.slot) |slot| {
+            try t.expect(!seen_slots[slot]);
+            seen_slots[slot] = true;
+            try t.expectEqual(b.expert, cache.slot_to_expert[slot]);
+            try t.expectEqual(@as(i32, @intCast(slot)), cache.expert_to_slot[b.expert]);
+            if (b.hit) try t.expect(cache.ready[slot]);
+        } else {
+            try t.expect(!b.hit);
+        }
+    }
+}
+
+test "C4 regression: GroupCache never evicts or aliases current-step hits or admissions across !workspace, workspace, and resolvePrefetch" {
+    const t = std.testing;
+
+    // 1. Concrete cap=3 counterexample: slot 0 holds low-freq hit `e0`, slots 1 & 2 hold high-freq protected `e3`, `e4`.
+    //    Resolving `{e0, e1, e2}` (!workspace) must keep `e0` pinned in slot 0 and assign distinct slots to `e1`, `e2`.
+    {
+        var cache = try GroupCache.init(t.allocator, 3, 8);
+        defer cache.deinit();
+        var scratch: RouteScratch = .{};
+        defer scratch.deinit(t.allocator);
+
+        // Warm e3, e4 to high frequency (protected), and e0 to low frequency (protected via single hit).
+        for (0..6) |_| {
+            try scratch.begin(t.allocator, 2, 8);
+            const r = try cache.resolveInto(&scratch, &.{ 3, 4 }, false);
+            for (r.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
+            scratch.end();
+        }
+        try scratch.begin(t.allocator, 1, 8);
+        const r0 = try cache.resolveInto(&scratch, &.{0}, false);
+        cache.markReady(r0.bindings[0].slot.?);
+        scratch.end();
+
+        // Now resolve {0, 1, 2}: 0 hits (promoted with freq=1 < freq(3)=freq(4)=6), 1 & 2 miss.
+        try scratch.begin(t.allocator, 3, 8);
+        const r = try cache.resolveInto(&scratch, &.{ 0, 1, 2 }, false);
+        try assertBindingInvariants(&cache, r.bindings);
+        try t.expectEqual(@as(usize, 1), r.hits);
+        try t.expectEqual(@as(usize, 2), r.misses);
+        try t.expectEqual(@as(usize, 0), r.declined);
+        for (r.bindings) |b| if (!b.hit) cache.markReady(b.slot.?);
+        scratch.end();
+
+        // Workspace counterexample on cap=3: {0, 1, 2, 5, 6} where 0 hits with lower freq than other slots.
+        cache.freq[0] = 1;
+        cache.freq[1] = 10;
+        cache.freq[2] = 10;
+        cache.ages[@intCast(cache.expert_to_slot[1])] |= GroupCache.PROTECTED_BIT;
+        cache.ages[@intCast(cache.expert_to_slot[2])] |= GroupCache.PROTECTED_BIT;
+        try scratch.begin(t.allocator, 5, 8);
+        const rw = try cache.resolveInto(&scratch, &.{ 0, 5, 6, 7, 3 }, false);
+        try assertBindingInvariants(&cache, rw.bindings);
+        for (rw.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
+        scratch.end();
+
+        // resolvePrefetch counterexample: hit in probationary slot must NOT be evicted by same-batch prefetch miss.
+        var pf_cache = try GroupCache.init(t.allocator, 3, 8);
+        defer pf_cache.deinit();
+        try scratch.begin(t.allocator, 3, 8);
+        const init_r = try pf_cache.resolveInto(&scratch, &.{ 0, 1, 2 }, false);
+        for (init_r.bindings) |b| pf_cache.markReady(b.slot.?);
+        scratch.end();
+        // Make slot holding 0 oldest probationary, slots 1 & 2 protected.
+        pf_cache.ages[@intCast(pf_cache.expert_to_slot[0])] = 1;
+        pf_cache.ages[@intCast(pf_cache.expert_to_slot[1])] = GroupCache.PROTECTED_BIT | 100;
+        pf_cache.ages[@intCast(pf_cache.expert_to_slot[2])] = GroupCache.PROTECTED_BIT | 100;
+        // Prefetch {5, 0}: 5 misses BEFORE 0 is visited; 0 is a current-batch hit so 5 must NOT evict 0!
+        var pfr = try pf_cache.resolvePrefetch(t.allocator, &.{ 5, 0 });
+        defer pfr.deinit(t.allocator);
+        try assertBindingInvariants(&pf_cache, pfr.bindings);
+        try t.expectEqual(@as(usize, 1), pfr.hits);
+        try t.expectEqual(@as(usize, 1), pfr.declined);
+    }
+
+    // 2. Randomized invariant fuzz across capacities 1..8, !workspace, workspace, and resolvePrefetch.
+    var prng = std.Random.DefaultPrng.init(0xC4_F022);
+    const rng = prng.random();
+    for ([_]u16{ 1, 2, 3, 4, 6, 8 }) |cap| {
+        const E: u16 = cap * 3 + 2;
+        var cache = try GroupCache.init(t.allocator, cap, E);
+        defer cache.deinit();
+        var scratch: RouteScratch = .{};
+        defer scratch.deinit(t.allocator);
+        var occ: [32]u16 = undefined;
+
+        for (0..120) |step| {
+            const kind = step % 3;
+            const len: usize = switch (kind) {
+                0 => 1 + rng.uintLessThan(usize, cap), // !workspace (distinct <= cap)
+                1 => cap + 1 + rng.uintLessThan(usize, @min(@as(usize, 12), @as(usize, E))), // workspace
+                else => 1 + rng.uintLessThan(usize, cap + 1), // resolvePrefetch
+            };
+            for (occ[0..len]) |*e| e.* = rng.uintLessThan(u16, E);
+
+            if (kind == 2) {
+                var pfr = try cache.resolvePrefetch(t.allocator, occ[0..len]);
+                defer pfr.deinit(t.allocator);
+                try assertBindingInvariants(&cache, pfr.bindings);
+                for (pfr.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
+            } else {
+                try scratch.begin(t.allocator, len, E);
+                const r = try cache.resolveInto(&scratch, occ[0..len], true);
+                try assertBindingInvariants(&cache, r.bindings);
+                if (!r.workspace) {
+                    try t.expectEqual(@as(usize, 0), r.declined);
+                }
+                for (r.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
+                scratch.end();
+            }
+        }
+    }
 }
