@@ -1246,8 +1246,9 @@ pub fn visitWeightsFromSchedule(out: []u32, visit_layers: ?[]const u16) bool {
 ///      when no profile exists (`counts == null`), keeping every layer in `[min(floor[i], full[i]), full[i]]` and
 ///      total bytes `<= total`.
 ///   2. Atomically promotes hot loop layers (`visits[i] > min_v`) to `full[i]` (unlocking per-layer GPU resident
-///      dispatch with zero CPU `idswait` syncs) whenever slack plus cooler-layer bytes above a safe reserve
-///      (`max(floor[j], uniform / 2)`) covers the remaining gap.
+///      dispatch with zero CPU `idswait` syncs) only when unspent slack plus cooler layers' bytes above a
+///      high-residency safety reserve (`max(floor[j], uniform / 2, full[j] / 2)`) cover the gap AND (when profiled)
+///      the net extra expected misses stay within `promote_max_extra_miss_frac` (3%) of a layer's profiled accesses.
 pub fn visitWeightedAllot(
     out: []u64,
     counts: ?[]const []const u64,
@@ -1352,8 +1353,34 @@ pub fn visitWeightedAllot(
         }
     }
 
-    // 2. Atomic resident promotion: top off hot loop layers (`visits[i] > min_v`) to exact `full[i]` when
-    //    unspent slack + cooler layers' bytes above a safe reserve (`max(floor[j], uniform / 2)`) cover the gap.
+    // 2. Atomic resident promotion: top off hot loop layers (`visits[i] > min_v`) to exact `full[i]` only when
+    //    unspent slack + cooler layers' bytes above a high-residency reserve (`max(floor[j], uniform / 2, full[j] / 2)`)
+    //    cover the gap AND (when profiled) the net miss-rate increase stays bounded. Never starving donors below 50%
+    //    residency prevents tight streamed `--loop` budgets (e.g. 96 GB + 2.7bpw ~117/384 slots) from collapsing
+    //    prelude/coda rate-group pools into union spills and 4x SSD miss storms, while high-headroom loads (250–300/384)
+    //    still pin all core layers on GPU.
+    const donorReserve = struct {
+        fn of(f: u64, unif: u64, cap: u64) u64 {
+            return @min(@max(f, @max(unif / 2, cap / 2)), cap);
+        }
+    }.of;
+    const promote_max_extra_miss_frac: f64 = 0.03;
+    const trial_cap = 512;
+    var trial_buf: [trial_cap]u64 = undefined;
+    var rejected_buf: [trial_cap]bool = @splat(false);
+    const avg_layer_hits: f64 = if (counts) |rows| blk: {
+        var total_hits: f64 = 0;
+        var valid_rows: usize = 0;
+        for (rows) |row| {
+            if (row.len < 2) continue;
+            var s: u128 = 0;
+            for (row[0 .. row.len - 1]) |h| s += h;
+            total_hits += @floatFromInt(s);
+            valid_rows += 1;
+        }
+        break :blk if (valid_rows > 0) total_hits / @as(f64, @floatFromInt(valid_rows)) else 0;
+    } else 0;
+
     while (true) {
         const slack = total - spent;
         var cand: ?usize = null;
@@ -1362,12 +1389,13 @@ pub fn visitWeightedAllot(
         for (out, visits, full, 0..) |o, v, cap, i| {
             const w = @max(v, 1);
             if (w <= min_v or o >= cap) continue;
+            if (i < trial_cap and rejected_buf[i]) continue;
             const gap = cap - o;
             if (cand != null and (gap > cand_gap or (gap == cand_gap and w <= cand_v))) continue;
             var avail: u64 = 0;
             for (out, visits, floor, full) |do, dv, df, dcap| {
                 if (@max(dv, 1) >= w) continue;
-                const reserve = @min(@max(df, uniform / 2), dcap);
+                const reserve = donorReserve(df, uniform, dcap);
                 avail +|= do -| reserve;
             }
             if (slack +| avail < gap) continue;
@@ -1379,18 +1407,25 @@ pub fn visitWeightedAllot(
         const target_v = @max(visits[ci], 1);
         var need = full[ci] - out[ci];
 
+        const can_trial = counts != null and avg_layer_hits > 0 and n <= trial_cap;
+        const work = if (can_trial) blk: {
+            @memcpy(trial_buf[0..n], out);
+            break :blk trial_buf[0..n];
+        } else out;
+
         const from_slack = @min(need, slack);
-        spent += from_slack;
+        const next_spent = spent + from_slack;
         need -= from_slack;
 
+        var donor_loss_hits: f64 = 0;
         while (need > 0) {
             var donor: ?usize = null;
             var donor_metric: f64 = 0;
             var donor_spare: u64 = 0;
-            for (out, visits, mean, floor, full, 0..) |o, v, m, f, cap, j| {
+            for (work, visits, mean, floor, full, 0..) |o, v, m, f, cap, j| {
                 const w = @max(v, 1);
                 if (w >= target_v) continue;
-                const reserve = @min(@max(f, uniform / 2), cap);
+                const reserve = donorReserve(f, uniform, cap);
                 if (o <= reserve) continue;
                 const spare = o - reserve;
                 if (counts) |rows| {
@@ -1416,12 +1451,41 @@ pub fn visitWeightedAllot(
                 }
             }
             const dj = donor orelse break;
-            const reserve = @min(@max(floor[dj], uniform / 2), full[dj]);
-            const take = @min(need, @min(@max(mean[dj], 1), out[dj] - reserve));
-            out[dj] -= take;
+            const reserve = donorReserve(floor[dj], uniform, full[dj]);
+            const take = @min(need, @min(@max(mean[dj], 1), work[dj] - reserve));
+            if (can_trial) {
+                const row = counts.?[dj];
+                const m = mean[dj];
+                if (row.len >= 2 and m > 0) {
+                    const top_slot: usize = @intCast((work[dj] -| 1) / m);
+                    const hits = row[@min(top_slot, row.len - 2)];
+                    donor_loss_hits += (@as(f64, @floatFromInt(hits)) * @as(f64, @floatFromInt(@max(visits[dj], 1))) * @as(f64, @floatFromInt(take))) / @as(f64, @floatFromInt(m));
+                }
+            }
+            work[dj] -= take;
             need -= take;
         }
         if (need != 0) break;
+
+        if (can_trial) {
+            const row = counts.?[ci];
+            const m = mean[ci];
+            var cand_gain_hits: f64 = 0;
+            if (row.len >= 2 and m > 0) {
+                const start_slot: usize = @intCast(out[ci] / m);
+                var s = start_slot;
+                while (s + 1 < row.len) : (s += 1) {
+                    cand_gain_hits += @as(f64, @floatFromInt(row[s])) * @as(f64, @floatFromInt(target_v));
+                }
+            }
+            const net_extra = @max(0.0, donor_loss_hits - cand_gain_hits);
+            if (net_extra > avg_layer_hits * promote_max_extra_miss_frac) {
+                rejected_buf[ci] = true;
+                continue;
+            }
+            @memcpy(out, work);
+        }
+        spent = next_spent;
         out[ci] = full[ci];
     }
 
@@ -1622,17 +1686,92 @@ test "expert_stream profile visitWeightedAllot: unpromotable middle tier does no
     const t = std.testing;
     const visits = [_]u32{ 1, 2, 3 };
     const mean = [_]u64{ 10, 10, 10 };
-    const full = [_]u64{ 80, 70, 95 };
+    const full = [_]u64{ 80, 70, 105 };
     const floor = [_]u64{ 10, 10, 10 };
     var out: [3]u64 = undefined;
 
-    // After Phase 1 (`total = 140`, `uniform = 40` -> reserve = 20): out = {20, 50, 70}.
-    // Tier-2 layer 1 has smaller gap (20) than tier-3 layer 2 (25), but tier-1 layer 0 has 0 spare above
-    // reserve so layer 1 cannot promote; tier-3 layer 2 CAN borrow 25 from layer 1 (spare 30) and reach full 95.
-    try t.expect(visitWeightedAllot(&out, null, &visits, &mean, &full, &floor, 40, 140));
-    try t.expectEqual(@as(u64, 95), out[2]);
-    try t.expectEqual(@as(u64, 25), out[1]);
-    try t.expectEqual(@as(u64, 20), out[0]);
+    // After Phase 1 (`total = 180`, `uniform = 60`): out = {30, 60, 90}.
+    // Reserves are `max(floor, uniform/2, full/2)` = {40, 35, 52}.
+    // Tier-2 layer 1 has smaller gap (10) than tier-3 layer 2 (15), but tier-1 layer 0 (30 <= 40) has 0 spare
+    // above its 50%-of-full reserve so layer 1 cannot promote; tier-3 layer 2 CAN borrow 15 from layer 1
+    // (spare 60 - 35 = 25) and reach full 105 while keeping layer 1 at 45 >= 35.
+    try t.expect(visitWeightedAllot(&out, null, &visits, &mean, &full, &floor, 60, 180));
+    try t.expectEqual(@as(u64, 105), out[2]);
+    try t.expectEqual(@as(u64, 45), out[1]);
+    try t.expectEqual(@as(u64, 30), out[0]);
+}
+
+test "expert_stream profile visitWeightedAllot: tight streamed loop (117/384) refuses donor starvation below 50% full" {
+    const t = std.testing;
+    const layers = 40;
+    const experts = 384;
+    const expert_bytes: u64 = 1000;
+    const pad_bytes: u64 = 64;
+    const core_start = 24;
+    const core_end = 36;
+    const uniform_117: u64 = 117 * expert_bytes;
+    const budget_117: u64 = uniform_117 * layers;
+
+    var visits: [layers]u32 = @splat(1);
+    for (core_start..core_end) |li| visits[li] = 2;
+    var mean: [layers]u64 = @splat(expert_bytes);
+    var full: [layers]u64 = @splat(experts * expert_bytes + pad_bytes);
+    var floor: [layers]u64 = @splat(@max(expert_bytes + pad_bytes, uniform_117 / 4));
+
+    // Realistic heavy-tailed Zipf profile across all 384 experts (no zero tail).
+    var prof_rows: [layers][experts + 1]u64 = undefined;
+    var prof_slices: [layers][]const u64 = undefined;
+    for (0..layers) |li| {
+        for (0..experts) |s| {
+            prof_rows[li][s] = @as(u64, 100_000) / @as(u64, @intCast(s + 4));
+        }
+        prof_rows[li][experts] = 0;
+        prof_slices[li] = &prof_rows[li];
+    }
+
+    // 1. Plain non-loop baseline (`depth = 1`) vs visit-weighted loop (`depth = 2`) at 117/384.
+    var visits_plain: [layers]u32 = @splat(1);
+    var out_plain: [layers]u64 = undefined;
+    try t.expect(visitWeightedAllot(&out_plain, &prof_slices, &visits_plain, &mean, &full, &floor, uniform_117, budget_117));
+
+    var out_loop: [layers]u64 = undefined;
+    try t.expect(visitWeightedAllot(&out_loop, &prof_slices, &visits, &mean, &full, &floor, uniform_117, budget_117));
+
+    // Phase 2 must NOT raid prelude/coda layers down to uniform/2 (58 slots) to force partial core layers to 384.
+    var hits_plain: u128 = 0;
+    var hits_loop: u128 = 0;
+    for (0..layers) |li| {
+        if (li < core_start or li >= core_end) {
+            try t.expect(out_loop[li] >= 75 * expert_bytes);
+        } else {
+            try t.expect(out_loop[li] > uniform_117);
+            try t.expect(out_loop[li] < full[li]);
+        }
+        const sp: usize = @intCast(@min(out_plain[li] / expert_bytes, experts));
+        const sl: usize = @intCast(@min(out_loop[li] / expert_bytes, experts));
+        for (0..sp) |s| hits_plain += @as(u128, prof_rows[li][s]) * visits[li];
+        for (0..sl) |s| hits_loop += @as(u128, prof_rows[li][s]) * visits[li];
+    }
+    // Visit-weighted loop allotment must strictly improve (not regress!) expected hits vs plain depth=1 allotment.
+    try t.expect(hits_loop > hits_plain);
+
+    // 2. Even when a donor is above 50% of full, a profiled promotion whose net extra donor misses exceed 3%
+    //    of a layer's profiled accesses is rejected without mutating `out`.
+    const v2 = [_]u32{ 1, 2 };
+    const m2 = [_]u64{ 10, 10 };
+    const full2 = [_]u64{ 100, 100 };
+    const floor2 = [_]u64{ 10, 10 };
+    // Layer 0 has uniform high hits across slots 0..9 (1000 each = 10000 total); layer 1 has 1000 on 0..5 and 0 on 6..9.
+    // Total budget = 140 (uniform 70): Phase 1 allocates layer 1 = 60, layer 0 = 80 (above full/2 = 50 -> spare 30,
+    // plus slack 0; gap for layer 1 is 40 > 30 so let total = 150 -> Phase 1 allocates layer 1 = 60, layer 0 = 90,
+    // spare above 50 is 40 == gap 40!). Raiding 40 bytes (4 slots * 1000 = 4000 hits, 50% of avg layer hits 8000!)
+    // to buy 4 zero-hit slots in layer 1 MUST be rejected by the net-miss cost gate.
+    const row_hi = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 0 };
+    const row_tail0 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 0, 0, 0, 0, 0 };
+    const c2 = [_][]const u64{ &row_hi, &row_tail0 };
+    var out2: [2]u64 = undefined;
+    try t.expect(visitWeightedAllot(&out2, &c2, &v2, &m2, &full2, &floor2, 75, 150));
+    try t.expectEqualSlices(u64, &.{ 90, 60 }, &out2);
 }
 
 test "expert_stream GroupCache.victimSlot: SIMD matches scalar across empty, sub-vector, tails, lanes, and tie-breaks" {
