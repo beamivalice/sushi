@@ -346,23 +346,6 @@ const eos_token = "<|content_model_end_sampling|>";
 const inkling2_mtp_load = @import("inkling2_mtp_load.zig");
 const inkling2_drafter = @import("inkling2_drafter.zig");
 
-fn cloneGpu(a: std.mem.Allocator, rcfg: ref_model.Config, g: *const forward_ops.GpuState) !forward_ops.GpuState {
-    var c = try forward_ops.GpuState.initState(a, rcfg);
-    errdefer c.deinit(a);
-    c.pos = g.pos;
-    @memcpy(c.k_len, g.k_len);
-    @memcpy(c.v_len, g.v_len);
-    const src = [_][]?Arr{ g.k_hist, g.v_hist, g.k_state, g.v_state, g.attn_state, g.mlp_state };
-    const dst = [_][]?Arr{ c.k_hist, c.v_hist, c.k_state, c.v_state, c.attn_state, c.mlp_state };
-    for (src, dst) |sl, dl| for (sl, dl) |opt, *d| {
-        if (opt) |x| {
-            try mlx.check(mlx.mlx_array_eval(x));
-            d.* = try Ops.share(x);
-        }
-    };
-    return c;
-}
-
 fn argmaxRows(logits: Arr, out: []u32) !void {
     try mlx.check(mlx.mlx_array_eval(logits));
     const sh = mlx.getShape(logits);
@@ -380,8 +363,7 @@ fn argmaxRows(logits: Arr, out: []u32) !void {
 
 /// Greedy speculative decode with Inkling-2's bundled MTP drafter (`SUSHI_INKLING2_MTP=1`): the drafter proposes
 /// `block - 1` tokens after the committed one, the trunk verifies the block in one step, the longest agreeing prefix
-/// plus the trunk's own next token are committed. Rejected rows are undone by restoring the pre-block state and
-/// replaying the accepted rows (provisional; `GpuState.rollback` replaces it).
+/// plus the trunk's own next token are committed. Rejected rows are undone by `GpuState.rollback`.
 fn generateSpec(
     a: std.mem.Allocator,
     s: mlx.mlx_stream,
@@ -457,8 +439,7 @@ fn generateSpec(
         draft_ns += load_clock.now() - td;
 
         const tv = load_clock.now();
-        var snap = try cloneGpu(a, rcfg, state);
-        defer snap.deinit(a);
+        state.spec = true;
         var btaps: Arr = undefined;
         const lg = try forward_ops.stepTaps(&o, a, rcfg, gw, state, blk[0..block], .{ .stq = experts }, &btaps);
         defer _ = mlx.mlx_array_free(lg);
@@ -473,16 +454,7 @@ fn generateSpec(
         const keep = k + 1; // rows the trunk keeps: t1 and the k accepted drafts
 
         const tu = load_clock.now();
-        if (keep < block) {
-            state.deinit(a);
-            state.* = snap;
-            snap = try forward_ops.GpuState.initState(a, rcfg); // the deferred deinit frees this empty one
-            var o2 = Ops{ .s = s };
-            defer o2.deinit();
-            const rl = try forward_ops.step(&o2, a, rcfg, gw, state, blk[0..keep], .{ .stq = experts });
-            try mlx.check(mlx.mlx_array_eval(rl));
-            _ = mlx.mlx_array_free(rl);
-        }
+        try state.rollback(a, keep);
         undo_ns += load_clock.now() - tu;
         const kept = try o.slice(btaps, 0, 0, @intCast(keep));
         const joined = try o.concat(&.{ hist.?, kept }, 0);

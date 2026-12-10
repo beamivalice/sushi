@@ -279,6 +279,16 @@ pub const GpuState = struct {
     v_state: []?Arr,
     attn_state: []?Arr,
     mlp_state: []?Arr,
+    /// Modo especulativo: con `spec` activo, `step` guarda por cada ranura de conv la ventana
+    /// `concat(cola_previa, entrada_del_bloque)` = `[K-1+T, D]` en el stash correspondiente y
+    /// recuerda `spec_T` (filas del último bloque). `rollback(keep)` reescribe el estado como si
+    /// `step` hubiera corrido solo las primeras `keep` filas del bloque.
+    spec: bool,
+    spec_T: usize,
+    stash_k: []?Arr,
+    stash_v: []?Arr,
+    stash_attn: []?Arr,
+    stash_mlp: []?Arr,
 
     /// Estado vacío listo para el primer trozo: `pos = 0`, historias y colas `null` (las conv
     /// rellenan el inicio con ceros, igual que `prev = null` en el oráculo).
@@ -298,6 +308,12 @@ pub const GpuState = struct {
             .v_state = try allocator.alloc(?Arr, nv),
             .attn_state = try allocator.alloc(?Arr, nv),
             .mlp_state = try allocator.alloc(?Arr, nv),
+            .spec = false,
+            .spec_T = 0,
+            .stash_k = try allocator.alloc(?Arr, nv),
+            .stash_v = try allocator.alloc(?Arr, nv),
+            .stash_attn = try allocator.alloc(?Arr, nv),
+            .stash_mlp = try allocator.alloc(?Arr, nv),
         };
         errdefer s.deinit(allocator);
         @memset(s.k_hist, null);
@@ -308,11 +324,15 @@ pub const GpuState = struct {
         @memset(s.v_state, null);
         @memset(s.attn_state, null);
         @memset(s.mlp_state, null);
+        @memset(s.stash_k, null);
+        @memset(s.stash_v, null);
+        @memset(s.stash_attn, null);
+        @memset(s.stash_mlp, null);
         return s;
     }
 
     pub fn deinit(self: *GpuState, allocator: std.mem.Allocator) void {
-        const lists = [_][]?Arr{ self.k_hist, self.v_hist, self.k_state, self.v_state, self.attn_state, self.mlp_state };
+        const lists = [_][]?Arr{ self.k_hist, self.v_hist, self.k_state, self.v_state, self.attn_state, self.mlp_state, self.stash_k, self.stash_v, self.stash_attn, self.stash_mlp };
         allocator.free(self.k_len);
         allocator.free(self.v_len);
         for (lists) |list| {
@@ -324,6 +344,52 @@ pub const GpuState = struct {
             allocator.free(list);
         }
     }
+
+    /// Rollback del bloque especulativo: deja el estado EXACTAMENTE como si `step` hubiera
+    /// corrido solo las primeras `keep` filas (1 ≤ keep ≤ T) del último bloque. Cada cola de
+    /// conv pasa a ser las filas `[keep, keep+K-1)` de su ventana guardada `[K-1+T, D]` (los
+    /// ceros del inicio cuando no hubo cola previa quedan como hoy); `k_len`/`v_len`/`pos`
+    /// bajan `T-keep`; el stash se limpia. `keep == T` no altera nada. Sin ventana guardada
+    /// (spec apagado o sin bloque desde el último rollback): `error.SpecRollbackUnavailable`.
+    pub fn rollback(self: *GpuState, allocator: std.mem.Allocator, keep: usize) !void {
+        _ = allocator;
+        const T = self.spec_T;
+        if (!self.spec or T == 0 or keep == 0 or keep > T) return error.SpecRollbackUnavailable;
+        const s = mlx.gpuStream();
+        defer _ = mlx.mlx_stream_free(s);
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        const pairs = [_]struct { stash: []?Arr, slot: []?Arr }{
+            .{ .stash = self.stash_k, .slot = self.k_state },
+            .{ .stash = self.stash_v, .slot = self.v_state },
+            .{ .stash = self.stash_attn, .slot = self.attn_state },
+            .{ .stash = self.stash_mlp, .slot = self.mlp_state },
+        };
+        for (pairs) |p| {
+            for (p.stash, p.slot) |opt_win, *slot| {
+                const win = opt_win orelse return error.SpecRollbackUnavailable;
+                const rows = mlx.getShape(win)[0];
+                // Cola nueva = filas [keep, keep+K-1) de la ventana; K-1 = rows - T.
+                const keep_c: c_int = @intCast(keep);
+                const km1: c_int = @intCast(@as(usize, @intCast(rows)) - T);
+                const tail = try o.slice(win, 0, keep_c, keep_c + km1);
+                try putState(slot, tail);
+            }
+        }
+        const drop: u32 = @intCast(T - keep);
+        for (self.k_len) |*l| l.* -= drop;
+        for (self.v_len) |*l| l.* -= drop;
+        self.pos -= drop;
+        for (pairs) |p| {
+            for (p.stash) |*opt| {
+                if (opt.*) |a| {
+                    _ = mlx.mlx_array_free(a);
+                    opt.* = null;
+                }
+            }
+        }
+        self.spec_T = 0;
+    }
 };
 
 /// Guarda `x` como nueva cola del slot, liberando la anterior. `x` pertenece al `Ops` que lo creó;
@@ -331,6 +397,14 @@ pub const GpuState = struct {
 fn putState(slot: *?Arr, x: Arr) !void {
     if (slot.*) |old| _ = mlx.mlx_array_free(old);
     slot.* = try Ops.share(x);
+}
+
+/// Spec: guarda en `slot` la ventana `concat(cola_previa, x)` = `[K-1+T, D]` que la conv ya arma
+/// (ceros cuando no hubo cola previa), como handle propio del estado.
+fn stashWindow(slot: *?Arr, o: *Ops, prev: ?Arr, x: Arr, k: c_int) !void {
+    const d = mlx.getShape(x)[1];
+    const left: Arr = if (prev) |p| p else try o.zeros(&.{ k - 1, d }, .float32);
+    try putState(slot, try o.concat(&.{ left, x }, 0));
 }
 
 /// Escribe el trozo `x [T, kvhd]` en las filas `[len, len+T)` del buffer preasignado `buf
@@ -659,9 +733,11 @@ fn runLayer(
     if (is_local) {
         const ko = try prim.shortConv(&lo, kc, try need(gw.k_sconv_static[l]), state.k_state[visit]);
         k_conv = ko.out;
+        if (state.spec) try stashWindow(&state.stash_k[visit], &lo, state.k_state[visit], kc, K);
         try putState(&state.k_state[visit], ko.tail);
         const vo = try prim.shortConv(&lo, vc, try need(gw.v_sconv_static[l]), state.v_state[visit]);
         v_conv = vo.out;
+        if (state.spec) try stashWindow(&state.stash_v[visit], &lo, state.v_state[visit], vc, K);
         try putState(&state.v_state[visit], vo.tail);
     } else {
         const kvh = ci(cfg.kv_heads);
@@ -669,9 +745,11 @@ fn runLayer(
         const taps_v = try lo.reshape(try linear(&lo, streams[2], try need(gw.v_sconv_proj[l])), &.{ T, kvh, K });
         const ko = try prim.dynamicConv(&lo, kc, kvh, taps_k, try need(gw.k_sconv_static[l]), state.k_state[visit]);
         k_conv = ko.out;
+        if (state.spec) try stashWindow(&state.stash_k[visit], &lo, state.k_state[visit], kc, K);
         try putState(&state.k_state[visit], ko.tail);
         const vo = try prim.dynamicConv(&lo, vc, kvh, taps_v, try need(gw.v_sconv_static[l]), state.v_state[visit]);
         v_conv = vo.out;
+        if (state.spec) try stashWindow(&state.stash_v[visit], &lo, state.v_state[visit], vc, K);
         try putState(&state.v_state[visit], vo.tail);
     }
     // Los T tokens nuevos entran a la historia ya clippeados/normalizados (`attentionPrepped`
@@ -693,7 +771,9 @@ fn runLayer(
     const scales: prim.Scales = .{ .q = gw.q_l2_scale[l], .k = null, .r = gw.r_l2_scale[l] };
     const attn_out = try prim.attentionPrepped(&lo, attnLayer(cfg, l), q, k_view, v_view, r, gate, sinks, scales, try need(gw.rel_proj[l]), ctx.q_pos, ctx.kv_pos[win_start..ctx.total]);
     try real.profile.lap(2, attn_out); // fase 2: atención
-    const aco = try prim.shortConv(&lo, try linear(&lo, attn_out, try need(gw.wo[l])), try need(gw.attn_sconv[l]), state.attn_state[visit]);
+    const attn_in = try linear(&lo, attn_out, try need(gw.wo[l]));
+    const aco = try prim.shortConv(&lo, attn_in, try need(gw.attn_sconv[l]), state.attn_state[visit]);
+    if (state.spec) try stashWindow(&state.stash_attn[visit], &lo, state.attn_state[visit], attn_in, K);
     try putState(&state.attn_state[visit], aco.tail);
     const attention = aco.out;
 
@@ -723,6 +803,7 @@ fn runLayer(
         .stq => |ex| try moeStq(&lo, cfg, gw, l, mlp_in, ex),
     };
     const mco = try prim.shortConv(&lo, mlp_out_moe, try need(gw.mlp_sconv[l]), state.mlp_state[visit]);
+    if (state.spec) try stashWindow(&state.stash_mlp[visit], &lo, state.mlp_state[visit], mlp_out_moe, K);
     try putState(&state.mlp_state[visit], mco.tail);
     const mlp_out = mco.out;
 
@@ -787,6 +868,7 @@ fn stepImpl(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
     if (real.profile.on and ids.len == 1) real.profile.arm();
     const base: usize = state.pos;
     const total = base + ids.len;
+    if (state.spec) state.spec_T = ids.len;
 
     const q_pos = try allocator.alloc(u32, ids.len);
     defer allocator.free(q_pos);
@@ -1414,4 +1496,151 @@ test "inkling2_forward_ops: moeStq residente coincide con el camino de subconjun
         }
         try testing.expect(max_err < 1e-5);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests: rollback del bloque especulativo — `step(bloque T) + rollback(keep)` debe dejar el
+// estado EXACTAMENTE como `step(bloque[0..keep])`.
+// ---------------------------------------------------------------------------------------------
+
+/// Última fila de logits de `logits [T, vocab]`, prestada (vive mientras viva `logits`).
+fn lastLogitsRow(logits: Arr, T: c_int, vocab: usize) ![]const f32 {
+    try mlx.check(mlx.mlx_array_eval(logits));
+    const data = (mlx.mlx_array_data_float32(logits) orelse return error.HostRead);
+    return data[@as(usize, @intCast(T - 1)) * vocab ..][0..vocab];
+}
+
+fn checkSpecRollback(cfg_in: Config, seed: u64, T: usize) !void {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const w = try ref_model.randomWeights(a, cfg_in, seed);
+    defer w.deinit(a);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var o = Ops{ .s = s };
+    defer o.deinit();
+    const gw = try upload(&o, a, cfg_in, w);
+    defer gw.deinit(a);
+
+    const prompt = [_]u32{ 3, 17, 5, 29 };
+    var block: [8]u32 = undefined;
+    for (&block, 0..) |*p, i| p.* = @intCast((i * 7 + 11) % 30);
+    const next = [_]u32{ 0, 11 };
+
+    for (1..T + 1) |keep| {
+        // Estado A: prompt -> spec on -> bloque T -> rollback(keep) -> siguiente token.
+        var stA = try GpuState.initState(a, cfg_in);
+        defer stA.deinit(a);
+        var lg = try step(&o, a, cfg_in, gw, &stA, &prompt, .dense);
+        _ = mlx.mlx_array_free(lg);
+        stA.spec = true;
+        lg = try step(&o, a, cfg_in, gw, &stA, block[0..T], .dense);
+        _ = mlx.mlx_array_free(lg);
+        try stA.rollback(a, keep);
+        const lgA = try step(&o, a, cfg_in, gw, &stA, &next, .dense);
+        defer _ = mlx.mlx_array_free(lgA);
+        const rowA = try lastLogitsRow(lgA, @intCast(next.len), cfg_in.vocab);
+
+        // Estado B: prompt -> bloque[0..keep] -> siguiente token (misma ruta sin spec).
+        var stB = try GpuState.initState(a, cfg_in);
+        defer stB.deinit(a);
+        lg = try step(&o, a, cfg_in, gw, &stB, &prompt, .dense);
+        _ = mlx.mlx_array_free(lg);
+        lg = try step(&o, a, cfg_in, gw, &stB, block[0..keep], .dense);
+        _ = mlx.mlx_array_free(lg);
+        const lgB = try step(&o, a, cfg_in, gw, &stB, &next, .dense);
+        defer _ = mlx.mlx_array_free(lgB);
+        const rowB = try lastLogitsRow(lgB, @intCast(next.len), cfg_in.vocab);
+
+        for (rowA, rowB, 0..) |av, bv, v| {
+            if (v >= cfg_in.unpadded_vocab) {
+                try testing.expect(std.math.isNegativeInf(av) and std.math.isNegativeInf(bv));
+                continue;
+            }
+            if (@abs(av - bv) >= 1e-4) {
+                std.debug.print("spec rollback T={d} keep={d} v={d}: A={d} B={d}\n", .{ T, keep, v, av, bv });
+            }
+            try testing.expectApproxEqAbs(av, bv, 1e-4);
+        }
+        try testing.expectEqual(stB.pos, stA.pos);
+    }
+}
+
+fn checkSpecRollbackFullT(cfg_in: Config, seed: u64, T: usize) !void {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const w = try ref_model.randomWeights(a, cfg_in, seed);
+    defer w.deinit(a);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var o = Ops{ .s = s };
+    defer o.deinit();
+    const gw = try upload(&o, a, cfg_in, w);
+    defer gw.deinit(a);
+
+    const prompt = [_]u32{ 3, 17, 5, 29 };
+    var block: [8]u32 = undefined;
+    for (&block, 0..) |*p, i| p.* = @intCast((i * 7 + 11) % 30);
+
+    // Con rollback(spec off) y con spec on + rollback(T): mismo estado, mismas logits.
+    var stOff = try GpuState.initState(a, cfg_in);
+    defer stOff.deinit(a);
+    var stOn = try GpuState.initState(a, cfg_in);
+    defer stOn.deinit(a);
+    var lg = try step(&o, a, cfg_in, gw, &stOff, &prompt, .dense);
+    _ = mlx.mlx_array_free(lg);
+    lg = try step(&o, a, cfg_in, gw, &stOn, &prompt, .dense);
+    _ = mlx.mlx_array_free(lg);
+    stOn.spec = true;
+    lg = try step(&o, a, cfg_in, gw, &stOff, block[0..T], .dense);
+    _ = mlx.mlx_array_free(lg);
+    lg = try step(&o, a, cfg_in, gw, &stOn, block[0..T], .dense);
+    _ = mlx.mlx_array_free(lg);
+    try stOn.rollback(a, T);
+    try testing.expectEqualSlices(u32, stOff.k_len, stOn.k_len);
+    try testing.expectEqualSlices(u32, stOff.v_len, stOn.v_len);
+    try testing.expectEqual(stOff.pos, stOn.pos);
+
+    const lgOff = try step(&o, a, cfg_in, gw, &stOff, &.{7}, .dense);
+    defer _ = mlx.mlx_array_free(lgOff);
+    const lgOn = try step(&o, a, cfg_in, gw, &stOn, &.{7}, .dense);
+    defer _ = mlx.mlx_array_free(lgOn);
+    const rowOff = try lastLogitsRow(lgOff, 1, cfg_in.vocab);
+    const rowOn = try lastLogitsRow(lgOn, 1, cfg_in.vocab);
+    for (rowOn, rowOff, 0..) |av, bv, v| {
+        if (v >= cfg_in.unpadded_vocab) continue;
+        try testing.expectApproxEqAbs(av, bv, 1e-4);
+    }
+    try testing.expectEqual(stOff.pos, stOn.pos);
+}
+
+fn checkSpecRollbackUnavailable(cfg_in: Config) !void {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    var st = try GpuState.initState(a, cfg_in);
+    defer st.deinit(a);
+    // Spec apagado, y también encendido pero sin bloque corrido todavía.
+    try testing.expectError(error.SpecRollbackUnavailable, st.rollback(a, 1));
+    st.spec = true;
+    try testing.expectError(error.SpecRollbackUnavailable, st.rollback(a, 1));
+}
+
+test "inkling2_forward_ops spec: rollback(keep) == step(bloque[0..keep]) (tiny, T=4 y 8)" {
+    try checkSpecRollback(ref_model.tiny, 1, 4);
+    try checkSpecRollback(ref_model.tiny, 1, 8);
+}
+
+test "inkling2_forward_ops spec loop: rollback(keep) == step(bloque[0..keep]) (tiny_loop, T=4 y 8)" {
+    try checkSpecRollback(ref_model.tiny_loop, 13, 4);
+    try checkSpecRollback(ref_model.tiny_loop, 13, 8);
+}
+
+test "inkling2_forward_ops spec: rollback(keep==T) no altera nada" {
+    try checkSpecRollbackFullT(ref_model.tiny, 1, 4);
+    try checkSpecRollbackFullT(ref_model.tiny_loop, 13, 4);
+}
+
+test "inkling2_forward_ops spec: rollback sin ventana guardada da SpecRollbackUnavailable" {
+    try checkSpecRollbackUnavailable(ref_model.tiny);
+    try checkSpecRollbackUnavailable(ref_model.tiny_loop);
 }
