@@ -112,6 +112,54 @@ pub fn handleResponsesDelete(allocator: std.mem.Allocator, stream: *Conn, id: []
     }
 }
 
+const ResponsesToolIndex = struct {
+    by_name: std.StringHashMapUnmanaged(?[]const u8) = .empty,
+
+    fn init(allocator: std.mem.Allocator, tools_val: ?std.json.Value) !ResponsesToolIndex {
+        var idx: ResponsesToolIndex = .{};
+        errdefer idx.deinit(allocator);
+        const tv = tools_val orelse return idx;
+        if (tv == .array and tv.array.items.len > 0) {
+            const cap: u32 = @intCast(@min(tv.array.items.len, std.math.maxInt(u32)));
+            try idx.by_name.ensureTotalCapacity(allocator, cap);
+        }
+        var it = request_parse.responsesFunctions(tv);
+        while (it.next()) |f| {
+            const holder = if (f.namespace == null) request_parse.functionHolder(f.tool) else f.tool;
+            const n = holder.get("name") orelse continue;
+            if (n != .string) continue;
+            // First declaration wins, matching `request_parse.findResponsesFunction`.
+            const gop = try idx.by_name.getOrPut(allocator, n.string);
+            if (!gop.found_existing) gop.value_ptr.* = f.namespace;
+        }
+        return idx;
+    }
+
+    fn deinit(self: *ResponsesToolIndex, allocator: std.mem.Allocator) void {
+        self.by_name.deinit(allocator);
+    }
+};
+
+const EvaluatedCall = struct {
+    drop_reason: ?[]const u8,
+    namespace: ?[]const u8,
+};
+
+fn evaluateResponsesCall(allocator: std.mem.Allocator, tool_index: *const ResponsesToolIndex, tc: tool_syntax.ParsedToolCall) EvaluatedCall {
+    const ns = tool_index.by_name.get(tc.name) orelse return .{
+        .drop_reason = "undeclared tool call",
+        .namespace = null,
+    };
+    if (!isJsonObjectString(allocator, tc.arguments)) return .{
+        .drop_reason = "tool call with non-object arguments",
+        .namespace = null,
+    };
+    return .{
+        .drop_reason = null,
+        .namespace = ns,
+    };
+}
+
 fn responsesToolExists(tools_val: ?std.json.Value, name: []const u8) bool {
     return request_parse.findResponsesFunction(tools_val, name) != null;
 }
@@ -154,6 +202,16 @@ fn shouldInjectResponsesJsonInstruction(wants_json: bool, tools_active: bool, to
 
 /// The text of the message item, or null when the reply has none: beside a call it is the text before the call,
 /// and a call that survives the two drops of the output loop (an undeclared name, non-object arguments) is one.
+fn responsesMessageTextWithEvals(reading: reply_tags.Reading, opens_think: bool, calls: ?[]const tool_syntax.ParsedToolCall, evals: []const EvaluatedCall, text: []const u8, content: []const u8) ?[]const u8 {
+    const cs = calls orelse return content;
+    for (evals) |ev| {
+        if (ev.drop_reason != null) continue;
+        const preamble = reply_mod.preambleOf(.{ .reading = reading, .dialect = null, .opens_think = opens_think }, text, content, cs);
+        return if (preamble.len > 0) preamble else null;
+    }
+    return content;
+}
+
 fn responsesMessageText(reading: reply_tags.Reading, opens_think: bool, allocator: std.mem.Allocator, tools_val: ?std.json.Value, calls: ?[]const tool_syntax.ParsedToolCall, text: []const u8, content: []const u8) ?[]const u8 {
     for (calls orelse return content) |tc| {
         if (!responsesToolExists(tools_val, tc.name) or !isJsonObjectString(allocator, tc.arguments)) continue;
@@ -186,9 +244,13 @@ fn withJsonInstruction(allocator: std.mem.Allocator, conversation: []const chat_
 }
 
 fn isJsonObjectString(allocator: std.mem.Allocator, text: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch return false;
-    defer parsed.deinit();
-    return parsed.value == .object;
+    var scanner = std.json.Scanner.initCompleteInput(allocator, text);
+    defer scanner.deinit();
+    const first = scanner.peekNextTokenType() catch return false;
+    if (first != .object_begin) return false;
+    scanner.skipValue() catch return false;
+    const end_tok = scanner.next() catch return false;
+    return end_tok == .end_of_document;
 }
 
 /// Compact a conversation into a single opaque, round-trippable item.
@@ -947,21 +1009,38 @@ fn finishResponsesTurn(
         emitted_tool_calls.deinit(allocator);
     }
 
+    const reply_calls: []const tool_syntax.ParsedToolCall = tool_calls orelse &.{};
+    var tool_index: ResponsesToolIndex = .{};
+    defer tool_index.deinit(allocator);
+    var call_evals_buf: [16]EvaluatedCall = undefined;
+    var call_evals_heap: ?[]EvaluatedCall = null;
+    defer if (call_evals_heap) |s| allocator.free(s);
+    const call_evals: []const EvaluatedCall = if (reply_calls.len > 0) blk: {
+        tool_index = try ResponsesToolIndex.init(allocator, root.get("tools"));
+        const evals = if (reply_calls.len <= call_evals_buf.len)
+            call_evals_buf[0..reply_calls.len]
+        else hblk: {
+            const h = try allocator.alloc(EvaluatedCall, reply_calls.len);
+            call_evals_heap = h;
+            break :hblk h;
+        };
+        for (reply_calls, evals) |tc, *ev| ev.* = evaluateResponsesCall(allocator, &tool_index, tc);
+        break :blk evals;
+    } else &.{};
+
     // The message item carries the text before the markup beside any call, as chat does.
-    const raw_message_item = responsesMessageText(reply_ctx.reading, reply_ctx.opens_think, allocator, root.get("tools"), tool_calls, final_text, visible_text);
+    const raw_message_item = responsesMessageTextWithEvals(reply_ctx.reading, reply_ctx.opens_think, tool_calls, call_evals, final_text, visible_text);
     const message_item = try resolvedStreamMessageText(allocator, stream, seq_num, cfg.is_stream, sink, raw_message_item);
     const message_text = message_item orelse "";
 
     var nonstream_tool_stream: tool_progress.Progress = .{};
     defer nonstream_tool_stream.deinit(allocator);
-    const reply_calls: []const tool_syntax.ParsedToolCall = tool_calls orelse &.{};
     const active_tool_stream: *tool_progress.Progress = if (rs_opt.*) |*rs| &rs.tool_stream else &nonstream_tool_stream;
-    try emitResponsesOutputItems(
+    try emitResponsesOutputItemsWithEvals(
         allocator,
         stream,
         seq_num,
         cfg.is_stream,
-        root.get("tools"),
         sink,
         active_tool_stream,
         &out_buf,
@@ -969,6 +1048,7 @@ fn finishResponsesTurn(
         reasoning_text,
         message_item,
         reply_calls,
+        call_evals,
     );
 
     const is_incomplete = std.mem.eql(u8, status_str, "incomplete");
@@ -1670,13 +1750,60 @@ fn emitResponsesOutputItems(
     message_item: ?[]const u8,
     reply_calls: []const tool_syntax.ParsedToolCall,
 ) !void {
+    var tool_index: ResponsesToolIndex = .{};
+    defer tool_index.deinit(allocator);
+    var call_evals_buf: [16]EvaluatedCall = undefined;
+    var call_evals_heap: ?[]EvaluatedCall = null;
+    defer if (call_evals_heap) |s| allocator.free(s);
+    const call_evals: []const EvaluatedCall = if (reply_calls.len > 0) blk: {
+        tool_index = try ResponsesToolIndex.init(allocator, tools_val);
+        const evals = if (reply_calls.len <= call_evals_buf.len)
+            call_evals_buf[0..reply_calls.len]
+        else hblk: {
+            const h = try allocator.alloc(EvaluatedCall, reply_calls.len);
+            call_evals_heap = h;
+            break :hblk h;
+        };
+        for (reply_calls, evals) |tc, *ev| ev.* = evaluateResponsesCall(allocator, &tool_index, tc);
+        break :blk evals;
+    } else &.{};
+    try emitResponsesOutputItemsWithEvals(
+        allocator,
+        stream,
+        seq_num,
+        is_stream,
+        sink,
+        active_tool_stream,
+        out_buf,
+        emitted_tool_calls,
+        reasoning_text,
+        message_item,
+        reply_calls,
+        call_evals,
+    );
+}
+
+fn emitResponsesOutputItemsWithEvals(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    seq_num: *u64,
+    is_stream: bool,
+    sink: *ResponsesSink,
+    active_tool_stream: *tool_progress.Progress,
+    out_buf: *std.ArrayList(u8),
+    emitted_tool_calls: *std.ArrayList(chat_mod.ToolCall),
+    reasoning_text: ?[]const u8,
+    message_item: ?[]const u8,
+    reply_calls: []const tool_syntax.ParsedToolCall,
+    call_evals: []const EvaluatedCall,
+) !void {
     try out_buf.append(allocator, '[');
     var emitted: usize = 0;
     var output_index: u32 = 0;
 
     // The reply's first call that ships: the call the stream opened early is that one, or it is cut.
     var first_kept: ?tool_syntax.ParsedToolCall = null;
-    for (reply_calls) |tc| if (responsesCallDropped(allocator, tools_val, tc) == null) {
+    for (reply_calls, call_evals) |tc, ev| if (ev.drop_reason == null) {
         first_kept = tc;
         break;
     };
@@ -1707,8 +1834,8 @@ fn emitResponsesOutputItems(
         output_index = if (is_stream) sink.next_item_index else output_index + 1;
     }
     var kept: usize = 0;
-    for (reply_calls) |tc| {
-        if (responsesCallDropped(allocator, tools_val, tc)) |why| {
+    for (reply_calls, call_evals) |tc, ev| {
+        if (ev.drop_reason) |why| {
             log.warn("[responses] dropping {s}: {s}\n", .{ why, tc.name });
             continue;
         }
@@ -1726,7 +1853,7 @@ fn emitResponsesOutputItems(
             return err;
         };
         if (emitted > 0) try out_buf.append(allocator, ',');
-        const item: responses_mod.CallItem = .{ .id = fc_id, .call_id = call_id, .name = tc.name, .namespace = responsesCallNamespace(tools_val, tc.name), .arguments = tc.arguments };
+        const item: responses_mod.CallItem = .{ .id = fc_id, .call_id = call_id, .name = tc.name, .namespace = ev.namespace, .arguments = tc.arguments };
         try responses_mod.appendFunctionCallItem(allocator, out_buf, item);
         emitted += 1;
         if (is_stream) switch (owed) {
@@ -5631,4 +5758,118 @@ test "Responses SSE delta emitters: zero heap allocations on normal tokens, bit-
     , .{esc_big});
     defer a.free(want_big);
     try std.testing.expectEqualStrings(want_big, raw_big);
+}
+
+test "H3: isJsonObjectString zero-DOM Scanner and ResponsesToolIndex match reference semantics" {
+    const a = testing.allocator;
+
+    // 1. Differential parity of zero-DOM isJsonObjectString against std.json.parseFromSlice(std.json.Value).
+    const refIsJsonObject = struct {
+        fn check(allocator: std.mem.Allocator, text: []const u8) bool {
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch return false;
+            defer parsed.deinit();
+            return parsed.value == .object;
+        }
+    }.check;
+
+    const json_cases = [_][]const u8{
+        "{}",
+        "  { \"a\" : [1, true, false, null, \"x\\n\\u0041\", {\"nested\": -3.14e2}] }  ",
+        "[]",
+        "123",
+        "\"str\"",
+        "true",
+        "false",
+        "null",
+        "",
+        "   ",
+        "{bad",
+        "{\"a\":}",
+        "{} trailing",
+        "{}{}",
+        "{\"a\":\"\\uD800\"}",
+        "{\"a\":\"\x00\"}",
+        "{\"k\":\"v\",}",
+    };
+    for (json_cases) |s| {
+        try testing.expectEqual(refIsJsonObject(a, s), isJsonObjectString(a, s));
+    }
+
+    // Large nested JSON object (~8 KiB) parity.
+    var big_obj = std.ArrayList(u8).empty;
+    defer big_obj.deinit(a);
+    try big_obj.appendSlice(a, "{\"payload\":\"");
+    try big_obj.appendNTimes(a, 'x', 8192);
+    try big_obj.appendSlice(a, "\",\"ok\":true}");
+    try testing.expectEqual(refIsJsonObject(a, big_obj.items), isJsonObjectString(a, big_obj.items));
+    try testing.expect(isJsonObjectString(a, big_obj.items));
+
+    // 2. ResponsesToolIndex + evaluateResponsesCall + responsesMessageTextWithEvals parity across flat, nested,
+    //    namespaced, duplicate-name (first-declaration-wins), and >16 calls (heap fallback) cases.
+    const tools_json =
+        \\[
+        \\  {"type":"function","name":"flat_tool","parameters":{"type":"object"}},
+        \\  {"type":"function","function":{"name":"nested_tool","parameters":{"type":"object"}}},
+        \\  {"type":"namespace","name":"ns_a","tools":[
+        \\    {"type":"function","name":"ns_tool","parameters":{"type":"object"}},
+        \\    {"type":"function","name":"flat_tool","parameters":{"type":"object"}}
+        \\  ]},
+        \\  {"type":"namespace","name":"ns_b","tools":[
+        \\    {"type":"function","name":"ns_tool","parameters":{"type":"object"}}
+        \\  ]}
+        \\]
+    ;
+    const parsed_tools = try std.json.parseFromSlice(std.json.Value, a, tools_json, .{});
+    defer parsed_tools.deinit();
+
+    var idx = try ResponsesToolIndex.init(a, parsed_tools.value);
+    defer idx.deinit(a);
+
+    var calls: [20]tool_syntax.ParsedToolCall = undefined;
+    for (&calls, 0..) |*c, i| {
+        c.* = switch (i % 5) {
+            0 => .{ .name = "flat_tool", .arguments = "{\"x\":1}" },
+            1 => .{ .name = "nested_tool", .arguments = "{}" },
+            2 => .{ .name = "ns_tool", .arguments = "{\"id\":2}" },
+            3 => .{ .name = "undeclared_tool", .arguments = "{}" },
+            else => .{ .name = "flat_tool", .arguments = "[1,2]" },
+        };
+    }
+
+    var evals: [20]EvaluatedCall = undefined;
+    for (calls, &evals) |tc, *ev| {
+        ev.* = evaluateResponsesCall(a, &idx, tc);
+        const ref_drop = responsesCallDropped(a, parsed_tools.value, tc);
+        if (ref_drop) |want_why| {
+            try testing.expectEqualStrings(want_why, ev.drop_reason.?);
+            try testing.expectEqual(@as(?[]const u8, null), ev.namespace);
+        } else {
+            try testing.expectEqual(@as(?[]const u8, null), ev.drop_reason);
+            const want_ns = responsesCallNamespace(parsed_tools.value, tc.name);
+            if (want_ns) |ns| {
+                try testing.expectEqualStrings(ns, ev.namespace.?);
+            } else {
+                try testing.expectEqual(@as(?[]const u8, null), ev.namespace);
+            }
+        }
+    }
+    // Verify first-declaration precedence on duplicate names (`flat_tool` -> null, `ns_tool` -> "ns_a").
+    try testing.expectEqual(@as(?[]const u8, null), evals[0].namespace);
+    try testing.expectEqualStrings("ns_a", evals[2].namespace.?);
+
+    // Verify responsesMessageTextWithEvals matches responsesMessageText on kept, all-dropped, empty, and null calls.
+    try testing.expectEqual(
+        responsesMessageText(.text, false, a, parsed_tools.value, &calls, "Before", "Before"),
+        responsesMessageTextWithEvals(.text, false, &calls, &evals, "Before", "Before"),
+    );
+    const all_dropped = [_]tool_syntax.ParsedToolCall{ calls[3], calls[4] };
+    const all_dropped_evals = [_]EvaluatedCall{ evals[3], evals[4] };
+    try testing.expectEqual(
+        responsesMessageText(.text, false, a, parsed_tools.value, &all_dropped, "Done.", "Done."),
+        responsesMessageTextWithEvals(.text, false, &all_dropped, &all_dropped_evals, "Done.", "Done."),
+    );
+    try testing.expectEqual(
+        responsesMessageText(.text, false, a, parsed_tools.value, null, "Plain", "Plain"),
+        responsesMessageTextWithEvals(.text, false, null, &.{}, "Plain", "Plain"),
+    );
 }

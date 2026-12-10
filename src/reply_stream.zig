@@ -101,8 +101,11 @@ pub const ReplyStream = struct {
     closed_budget_tokens: usize = 0,
     reasoning_tokens_sent: usize = 0,
     live_hold_tokens: usize = 0,
-    budget_exact_tokens: usize = 0,
+    budget_prefix_tokens: usize = 0,
     budget_safe_floor: usize = 0,
+    budget_special_tok: ?*const Tokenizer = null,
+    budget_has_nl_special: bool = false,
+    budget_has_space_special: bool = false,
     think_tokens: i32 = 0,
     pending_open_tokens: i32 = 0,
     budget_exhausted: bool = false,
@@ -474,19 +477,58 @@ pub const ReplyStream = struct {
                         try self.pending_events.append(allocator, .budget_exhausted);
                         return;
                     }
-                    const upper_tokens = if (self.budget_exact_tokens == 0)
-                        settled.len
-                    else
-                        self.budget_exact_tokens + (settled.len - self.budget_safe_floor);
+                    if (self.budget_safe_floor > settled.len) {
+                        self.budget_safe_floor = 0;
+                        self.budget_prefix_tokens = 0;
+                    }
+                    const upper_tokens = self.budget_prefix_tokens + (settled.len - self.budget_safe_floor);
                     if (tok != null and self.closed_budget_tokens + upper_tokens >= cap) {
-                        const rem: i32 = @intCast(cap - self.closed_budget_tokens);
-                        const tail = try think_tags.unstreamedBudgetedReasoning(allocator, tok, settled, self.reasoning_streamed, rem);
+                        const t = tok.?;
+                        const total_rem = cap - self.closed_budget_tokens;
+                        self.checkBudgetSpecialBoundaries(t);
+                        const next_floor = lastSafeLineFloor(
+                            settled,
+                            self.budget_safe_floor,
+                            !self.budget_has_nl_special,
+                            !self.budget_has_space_special,
+                        );
+                        if (next_floor > self.budget_safe_floor) {
+                            const delta = settled[self.budget_safe_floor..next_floor];
+                            const delta_bare = try reply_tags.withoutLead(allocator, delta);
+                            defer if (delta_bare) |b| allocator.free(b);
+                            const delta_ids = try t.encode(allocator, delta_bare orelse delta);
+                            defer allocator.free(delta_ids);
+                            if (self.budget_prefix_tokens + delta_ids.len < total_rem) {
+                                const old_floor = self.budget_safe_floor;
+                                self.budget_prefix_tokens += delta_ids.len;
+                                self.budget_safe_floor = next_floor;
+                                const upper_after = self.budget_prefix_tokens + (settled.len - self.budget_safe_floor);
+                                if (self.closed_budget_tokens + upper_after < cap) {
+                                    try self.emitReasoning(allocator, fresh);
+                                    self.reasoning_streamed = settled.len;
+                                    self.reasoning_tokens_sent = upper_after;
+                                    return;
+                                }
+                                if (self.reasoning_streamed < next_floor) {
+                                    const delta_clean = delta_bare orelse delta;
+                                    const off = if (delta_bare != null)
+                                        reply_tags.bareLen(settled[old_floor..@max(old_floor, self.reasoning_streamed)])
+                                    else
+                                        self.reasoning_streamed -| old_floor;
+                                    if (off < delta_clean.len) try self.emitReasoning(allocator, delta_clean[off..]);
+                                    self.reasoning_streamed = next_floor;
+                                }
+                            }
+                        }
+                        const floor = self.budget_safe_floor;
+                        const suffix = settled[floor..];
+                        const suffix_already = self.reasoning_streamed -| floor;
+                        const suffix_rem: i32 = if (self.budget_prefix_tokens >= total_rem) 0 else @intCast(total_rem - self.budget_prefix_tokens);
+                        const tail = try think_tags.unstreamedBudgetedReasoning(allocator, tok, suffix, suffix_already, suffix_rem);
                         defer if (tail.capped.owned) allocator.free(tail.capped.text);
                         if (tail.rest) |r| try self.emitReasoning(allocator, r);
                         self.reasoning_streamed = settled.len;
-                        self.reasoning_tokens_sent = tail.capped.total_tokens;
-                        self.budget_exact_tokens = tail.capped.total_tokens;
-                        self.budget_safe_floor = lastSafeLineFloor(settled);
+                        self.reasoning_tokens_sent = self.budget_prefix_tokens + tail.capped.total_tokens;
                         if (tail.capped.truncated or self.closed_budget_tokens + self.reasoning_tokens_sent >= cap) {
                             self.budget_exhausted = true;
                             try self.pending_events.append(allocator, .budget_exhausted);
@@ -530,7 +572,7 @@ pub const ReplyStream = struct {
                 self.reasoning_streamed = 0;
                 self.reasoning_tokens_sent = 0;
                 self.live_hold_tokens = 0;
-                self.budget_exact_tokens = 0;
+                self.budget_prefix_tokens = 0;
                 self.budget_safe_floor = 0;
                 self.content.endPart();
                 if (split.content.len > 0) {
@@ -605,6 +647,8 @@ pub const ReplyStream = struct {
                 }
                 self.text_delivered = self.text_buf.items.len;
                 self.live_hold_tokens = 0;
+                self.budget_prefix_tokens = 0;
+                self.budget_safe_floor = 0;
                 self.thought_scan.reset();
             },
         }
@@ -772,7 +816,7 @@ pub const ReplyStream = struct {
             self.reasoning_streamed = 0;
             self.reasoning_tokens_sent = 0;
             self.live_hold_tokens = 0;
-            self.budget_exact_tokens = 0;
+            self.budget_prefix_tokens = 0;
             self.budget_safe_floor = 0;
             self.think_closed = true;
             self.prefixed_closed_reasoning = true;
@@ -862,13 +906,45 @@ pub const ReplyStream = struct {
             i;
     }
 
-    fn lastSafeLineFloor(settled: []const u8) usize {
-        var i = settled.len;
-        while (i > 1) {
-            i -= 1;
-            if (settled[i - 1] == '\n' and std.ascii.isAlphanumeric(settled[i])) return i;
+    fn checkBudgetSpecialBoundaries(self: *ReplyStream, tok: *const Tokenizer) void {
+        if (self.budget_special_tok == tok) return;
+        self.budget_special_tok = tok;
+        var has_nl = false;
+        var has_space = false;
+        var it = tok.special_tokens.keyIterator();
+        while (it.next()) |kp| {
+            const k = kp.*;
+            if (k.len <= 1) continue;
+            if (!has_nl and std.mem.indexOfScalar(u8, k, '\n') != null) has_nl = true;
+            if (!has_space and std.mem.indexOfScalar(u8, k, ' ') != null) has_space = true;
+            if (has_nl and has_space) break;
         }
-        return 0;
+        self.budget_has_nl_special = has_nl;
+        self.budget_has_space_special = has_space;
+    }
+
+    fn isSafeAfterNewline(settled: []const u8, p: usize) bool {
+        var j = p;
+        while (j < settled.len and (settled[j] == ' ' or settled[j] == '\t')) : (j += 1) {}
+        if (j >= settled.len) return false;
+        const b = settled[j];
+        if (b < 0x80) return b > 0x20 and b < 0x7f;
+        const seq_len: usize = std.unicode.utf8ByteSequenceLength(b) catch return false;
+        if (j + seq_len > settled.len) return false;
+        if (reply_tags.hasLead(settled[j .. j + seq_len])) return false;
+        return !tokenizer_mod.wsAt(settled, j, .letters_marks);
+    }
+
+    fn lastSafeLineFloor(settled: []const u8, min_floor: usize, allow_nl: bool, allow_space: bool) usize {
+        if (!allow_nl and !allow_space) return min_floor;
+        var i = settled.len;
+        const floor_limit = min_floor + 1;
+        while (i > floor_limit) {
+            i -= 1;
+            if (allow_nl and settled[i - 1] == '\n' and isSafeAfterNewline(settled, i)) return i;
+            if (allow_space and settled[i] == ' ' and std.ascii.isAlphabetic(settled[i - 1])) return i;
+        }
+        return min_floor;
     }
 
     fn emitCappedReasoningTail(self: *ReplyStream, allocator: std.mem.Allocator, tok: ?*const Tokenizer, full_reasoning: []const u8) !bool {
@@ -2455,5 +2531,164 @@ test "reply_stream: onKeepalive opens once with flushed thought+preamble and the
         try testing.expectEqual(@as(usize, 1), tick_evs.len);
         try testing.expect(tick_evs[0] == .tool_beat);
         try testing.expectEqual(tool_progress.Beat.tick, tick_evs[0].tool_beat.beat);
+    }
+}
+
+test "reply_stream: H1 incremental surface_budget matches full-buffer unstreamedBudgetedReasoning bit-for-bit" {
+    const a = testing.allocator;
+
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator, tok: *const Tokenizer, full_text: []const u8, chunk_size: usize, cap: i32) !void {
+            var chunks = std.ArrayList([]const u8).empty;
+            defer chunks.deinit(allocator);
+            var pos: usize = 0;
+            while (pos < full_text.len) {
+                const end = @min(pos + chunk_size, full_text.len);
+                try chunks.append(allocator, full_text[pos..end]);
+                pos = end;
+            }
+            var rs = ReplyStream.init(.{
+                .reading = .text,
+                .prompt_opened_think = true,
+                .enable_thinking = true,
+                .surface_budget = cap,
+                .has_tools = true,
+            });
+            defer rs.deinit(allocator);
+            const out = try collectStream(&rs, allocator, tok, chunks.items);
+            defer allocator.free(out.reasoning);
+            defer allocator.free(out.content);
+
+            const got_bare = try reply_tags.withoutLead(allocator, out.reasoning);
+            defer if (got_bare) |b| allocator.free(b);
+            const got_clean = got_bare orelse out.reasoning;
+
+            // Exact streaming differential oracle: runs full-buffer `unstreamedBudgetedReasoning`
+            // on every chunk (the pre-H1 ground truth, without incremental floor caching).
+            var ref_buf = std.ArrayList(u8).empty;
+            defer ref_buf.deinit(allocator);
+            var ref_out = std.ArrayList(u8).empty;
+            defer ref_out.deinit(allocator);
+            var ref_streamed: usize = 0;
+            var ref_exhausted = false;
+            const cap_u: usize = @intCast(cap);
+            for (chunks.items) |ch| {
+                try ref_buf.appendSlice(allocator, ch);
+                if (ref_exhausted) continue;
+                if (cap == 0) {
+                    ref_exhausted = true;
+                    continue;
+                }
+                if (ref_buf.items.len < cap_u) {
+                    try ref_out.appendSlice(allocator, ref_buf.items[ref_streamed..]);
+                    ref_streamed = ref_buf.items.len;
+                    continue;
+                }
+                const tail = try think_tags.unstreamedBudgetedReasoning(allocator, tok, ref_buf.items, ref_streamed, cap);
+                defer if (tail.capped.owned) allocator.free(tail.capped.text);
+                if (tail.rest) |r| try ref_out.appendSlice(allocator, r);
+                ref_streamed = ref_buf.items.len;
+                if (tail.capped.truncated or tail.capped.total_tokens >= cap_u) {
+                    ref_exhausted = true;
+                }
+            }
+            if (!ref_exhausted and ref_buf.items.len > ref_streamed) {
+                const tail = try think_tags.unstreamedBudgetedReasoning(allocator, tok, ref_buf.items, ref_streamed, cap);
+                defer if (tail.capped.owned) allocator.free(tail.capped.text);
+                if (tail.rest) |r| try ref_out.appendSlice(allocator, r);
+                if (tail.capped.truncated) ref_exhausted = true;
+            }
+            const ref_bare = try reply_tags.withoutLead(allocator, ref_out.items);
+            defer if (ref_bare) |b| allocator.free(b);
+            const ref_clean = ref_bare orelse ref_out.items;
+
+            try testing.expectEqualStrings(ref_clean, got_clean);
+            try testing.expectEqual(ref_exhausted, out.exhausts >= 1);
+            const got_ids = try tok.encode(allocator, got_clean);
+            defer allocator.free(got_ids);
+            try testing.expect(got_ids.len <= cap_u);
+        }
+    };
+
+    // 1. BPE tokenizer with multi-byte merges across bulleted, indented, blank-ws, UTF-8/CJK, single-paragraph, and tag_lead inputs.
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var bpe = try tokenizer_mod.byteTokenizerForTests(a, arena.allocator(), &.{"<|im_end|>"});
+        defer tokenizer_mod.deinitTestTokenizer(&bpe);
+        const merges = [_][2][]const u8{
+            .{ "s", "t" },
+            .{ "e", "p" },
+            .{ "st", "ep" },
+            .{ "i", "t" },
+            .{ "e", "m" },
+            .{ "it", "em" },
+            .{ "a", "b" },
+            .{ "c", "d" },
+            .{ "ab", "cd" },
+        };
+        for (merges, 0..) |m, idx| {
+            const joined = try std.mem.concat(arena.allocator(), u8, &.{ m[0], m[1] });
+            const id: u32 = @intCast(300 + idx);
+            try bpe.vocab.put(joined, id);
+            try bpe.id_to_token.put(id, joined);
+            try bpe.merge_ranks.put(.{ .left = m[0], .right = m[1] }, @intCast(idx));
+        }
+
+        const bulleted =
+            "- step 01: check item abcd\n" ++
+            "- step 02: check item abcd\n" ++
+            "* step 03: verify item abcd\n" ++
+            "- step 04: verify item abcd\n" ++
+            "- step 05: final item abcd\n";
+        const indented_and_blank =
+            "plan:\n" ++
+            "  - step item one\n" ++
+            "   \n" ++
+            "\t* step item two\n" ++
+            "    abcd step item three\n" ++
+            "  \n" ++
+            "  - step item four\n";
+        const utf8_cjk =
+            "思考step第一行\n" ++
+            "思考item第二行\n" ++
+            "\u{3000}缩进step行\n" ++
+            "思考abcd第三行\n" ++
+            "思考item第四行\n";
+        const single_paragraph =
+            "step item abcd step item abcd step item abcd step item abcd step item abcd step item abcd";
+        const with_tag_lead = (try reply_tags.tokenOpenersAsText(
+            a,
+            "- step 01: check item\n<tool_call>literal step item\n- step 02: check abcd item\n",
+        )).?;
+        defer a.free(with_tag_lead);
+
+        for ([_][]const u8{ bulleted, indented_and_blank, single_paragraph, with_tag_lead }) |sample| {
+            for ([_]usize{ 1, 4, 13 }) |cs| {
+                for ([_]i32{ 0, 1, 12, 32, 64, 256 }) |cap| {
+                    try Check.run(a, &bpe, sample, cs, cap);
+                }
+            }
+        }
+        // UTF-8 CJK chunks aligned on 3-byte codepoints (matching runtime utf8_carry).
+        for ([_]usize{ 3, 6 }) |cs| {
+            for ([_]i32{ 8, 24, 48, 256 }) |cap| {
+                try Check.run(a, &bpe, utf8_cjk, cs, cap);
+            }
+        }
+    }
+
+    // 2. Adversarial tokenizer with newline- and space-containing special tokens must disable unsafe splits and keep exact parity.
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var sp_tok = try tokenizer_mod.byteTokenizerForTests(a, arena.allocator(), &.{ "<|im_end|>", "\n<|nl|>", " <|sp|>" });
+        defer tokenizer_mod.deinitTestTokenizer(&sp_tok);
+        const text = "alpha <|sp|> beta\n<|nl|>gamma <|sp|> delta\n<|nl|>epsilon";
+        for ([_]usize{ 2, 5 }) |cs| {
+            for ([_]i32{ 5, 12, 24, 64 }) |cap| {
+                try Check.run(a, &sp_tok, text, cs, cap);
+            }
+        }
     }
 }

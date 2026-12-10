@@ -34,7 +34,6 @@ const metrics = @import("status.zig");
 const instr = @import("metrics.zig");
 const update_mod = @import("update.zig");
 const io_util = @import("io_util.zig");
-const ws_mod = @import("ws.zig");
 
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ModelRegistry = model_registry_mod.ModelRegistry;
@@ -902,9 +901,14 @@ fn handleTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn
     const rt = adaptive.current orelse return sendTransfer(a, stream, try transfer.failure(a, error.TransferDisabled));
     const svc = adaptive.service(rt);
     if (svc.key == null) return sendTransfer(a, stream, try transfer.failure(a, error.TransferDisabled));
-    var auth_fields = http_head.fields(head.head(), "Authorization");
-    const auth = auth_fields.next();
-    if (auth_fields.next() != null or !svc.authorizedHeader(auth))
+    const auth_ok = if (head.parsed) |p|
+        !p.authorization_multi and svc.authorizedHeader(p.authorization)
+    else blk: {
+        var auth_fields = http_head.fields(head.head(), "Authorization");
+        const auth = auth_fields.next();
+        break :blk auth_fields.next() == null and svc.authorizedHeader(auth);
+    };
+    if (!auth_ok)
         return sendTransfer(a, stream, try transfer.failure(a, error.Unauthorized));
     var req = transfer.Request.fromHead(head.head(), "") catch return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
     const importing = std.mem.eql(u8, path, "/v1/cache/import");
@@ -922,7 +926,7 @@ fn handleTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn
         if (!std.mem.eql(u8, req.method, "POST")) return sendTransfer(a, stream, try transfer.failure(a, error.MethodNotAllowed));
         const session = req.session_key orelse return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
         if (session.len == 0 or req.deadline_ms == 0) return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
-        const frame = http_head.framing(head.head()) catch return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
+        const frame = (if (head.parsed) |p| p.framing() else http_head.framing(head.head())) catch return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
         limit = switch (frame) {
             .length => |n| n,
             .chunked => return http_conn.sendResponse(stream, "411 Length Required", "application/json", "{}"),
@@ -944,9 +948,15 @@ fn handleTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn
 fn handleInternal(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn.RequestHead, method: []const u8, path: []const u8) !void {
     const rt = adaptive.current orelse return http_conn.sendResponse(stream, "404 Not Found", "application/json", "{}");
     const key = rt.controller.key orelse return http_conn.sendResponse(stream, "404 Not Found", "application/json", "{}");
-    var fields = http_head.fields(head.head(), "Authorization");
-    const auth = fields.next();
-    if (fields.next() != null or !internal.authorized(key, auth)) return http_conn.sendUnauthorized(a, stream);
+    const auth: ?[]const u8 = if (head.parsed) |p| blk: {
+        if (p.authorization_multi or !internal.authorized(key, p.authorization)) return http_conn.sendUnauthorized(a, stream);
+        break :blk p.authorization;
+    } else blk: {
+        var fields = http_head.fields(head.head(), "Authorization");
+        const v = fields.next();
+        if (fields.next() != null or !internal.authorized(key, v)) return http_conn.sendUnauthorized(a, stream);
+        break :blk v;
+    };
     const raw = switch (try http_conn.readBodyWithinLimit(a, stream, head, http_conn.REQUEST_READ_LIMIT_MS, head.header_end + internal.max_body)) {
         .request => |r| r,
         else => return,
@@ -970,9 +980,9 @@ pub fn handleConnection(
         // Answered already, or dropped: nothing to route.
         else => return,
     };
-    const head = req_head.head();
-    // The reader checked the request line (`http_head.check`): it has a method and a target.
-    const line = http_head.requestLine(head);
+    // The reader validated and parsed the request line + known headers in one pass (`http_head.parse`).
+    const parsed_head = req_head.parsed.?;
+    const line = parsed_head.request_line;
     const wire_method = line.method;
     // HEAD is the GET without its body.
     const is_head = std.mem.eql(u8, wire_method, "HEAD");
@@ -1013,19 +1023,19 @@ pub fn handleConnection(
         try handleInternal(allocator, stream, req_head, wire_method, path);
         return;
     }
-    const exempt_get_no_body = is_get and route != null and route.?.auth_exempt_get and switch (http_head.framing(head) catch .chunked) {
+    const exempt_get_no_body = is_get and route != null and route.?.auth_exempt_get and switch (parsed_head.framing() catch .chunked) {
         .length => |n| n == 0,
         .chunked => false,
     };
     const is_admin = if (route) |r| r.isAdmin(method) else false;
-    if (!http_conn.requestAuthorized(
+    if (!http_conn.requestAuthorizedParsed(
         server_state.g_api_key,
         server_state.g_admin_key,
         server_state.g_api_key_strict,
         http_conn.peerIsLoopback(stream),
         exempt_get_no_body,
         is_admin,
-        head,
+        parsed_head,
         raw_path,
     )) {
         log.debug("{s} {s} -> 401 (missing/invalid {s})\n", .{ method, path, if (is_admin and server_state.g_admin_key != null) "admin key" else "API key" });
@@ -1050,15 +1060,12 @@ pub fn handleConnection(
     if (model_admin and adaptive.current != null and adaptive.current.?.distributed.load(.acquire))
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "Release the tensor parallel group before changing models", 503);
 
-    var keys = http_head.fields(head, "X-Ablation-Key");
-    stream.ablation_key = keys.next();
+    stream.ablation_key = if (parsed_head.x_ablation_key_multi) null else parsed_head.x_ablation_key;
     if (adaptive.current) |rt| if (rt.config.profiles) |*p| {
         stream.ablation_profiles = p;
     };
-    if (keys.next() != null) stream.ablation_key = null;
-    var session_fields = http_head.fields(head, "X-Session-Key");
-    if (session_fields.next()) |session| {
-        if (session.len == 0 or session_fields.next() != null) return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Expected one nonempty X-Session-Key", 400);
+    if (parsed_head.x_session_key) |session| {
+        if (session.len == 0 or parsed_head.x_session_key_multi) return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Expected one nonempty X-Session-Key", 400);
         std.crypto.hash.sha2.Sha256.hash(session, &stream.session_tag, .{});
     }
 
@@ -1092,7 +1099,7 @@ pub fn handleConnection(
         return;
     }
 
-    if (http_conn.crossOriginRefusedForPeer(method, path, headers, server_state.listen_host, server_state.listen_port, http_conn.peerIsLoopback(stream), server_state.ownLocalHost())) {
+    if (http_conn.crossOriginRefusedForPeerParsed(method, path, parsed_head, server_state.listen_host, server_state.listen_port, http_conn.peerIsLoopback(stream), server_state.ownLocalHost())) {
         log.debug("{s} {s} -> 403 (foreign Origin)\n", .{ method, path });
         try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "This route accepts browser requests from this server's own page only", 403);
         return;
@@ -1305,7 +1312,7 @@ pub fn handleConnection(
             // `GET /v1/responses` serves WebSocket upgrades only; validate Upgrade before model
             // routing/loading so a plain GET can never trigger `ensureLoaded` or evict models.
             if (is_get) {
-                if (ws_mod.isUpgrade(headers)) {
+                if (parsed_head.isWsUpgrade()) {
                     try responses_api.handleResponsesWebSocket(allocator, stream, headers, .{ .hold = &holdTurnModel, .release = &releaseTurnModel, .controller = if (adaptive.current) |rt| if (rt.controller.key != null) &rt.controller else null else null });
                     return;
                 }
