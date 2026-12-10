@@ -208,6 +208,7 @@
         const raw = await resp.text();
         if (ctx.handleAuthOrOffline(resp.status, raw)) return false;
         if (!resp.ok) {
+          if (resp.status === 409) ctx.refreshWorkers?.();
           ctx.toast(ctx.formatErrorBody(raw, `Turn budget update failed (${resp.status})`), "err");
           return false;
         }
@@ -255,6 +256,7 @@
           return;
         }
         if (!resp.ok) {
+          if (resp.status === 409) ctx.refreshWorkers?.();
           ctx.toast(ctx.formatErrorBody(raw, `Compaction failed (${resp.status})`), "err");
           return;
         }
@@ -302,6 +304,7 @@
           }
           if (ctx.handleAuthOrOffline(resp.status, raw)) return;
           if (!resp.ok) {
+            if (resp.status === 409) ctx.refreshWorkers?.();
             ctx.toast(ctx.formatErrorBody(raw, `Resume failed (${resp.status})`), "err");
             return;
           }
@@ -328,6 +331,7 @@
         }
         if (ctx.handleAuthOrOffline(resp.status, raw)) return;
         if (!resp.ok) {
+          if (resp.status === 409) ctx.refreshWorkers?.();
           ctx.toast(ctx.formatErrorBody(raw, `Pause failed (${resp.status})`), "err");
           return;
         }
@@ -363,6 +367,7 @@
         const raw = await resp.text();
         if (ctx.handleAuthOrOffline(resp.status, raw)) return;
         if (!resp.ok) {
+          if (resp.status === 409) ctx.refreshWorkers?.();
           ctx.toast(ctx.formatErrorBody(raw, `Abort failed (${resp.status})`), "err");
           return;
         }
@@ -395,6 +400,7 @@
           return;
         }
         if (!resp.ok) {
+          if (resp.status === 409) ctx.refreshWorkers?.();
           ctx.toast(ctx.formatErrorBody(raw, `Delete failed (${resp.status})`), "err");
           return;
         }
@@ -460,7 +466,7 @@
         title: `Abort all ${initialActive.length} active workers?`,
         body: "Sends an emergency abort to every running, paused, or idle worker on this board.",
         rows: [["Active workers", String(initialActive.length)]],
-        confirm: "Abort All",
+        confirm: "Abort all",
       });
       if (!ok || ctx.isOffline() || abortAllBusy) return;
       const activeIds = lastWorkers
@@ -490,7 +496,7 @@
         } else {
           if (ctx.handleAuthOrOffline(resp.status, raw)) return;
           if (!resp.ok) {
-            ctx.toast(ctx.formatErrorBody(raw, `Abort All failed (${resp.status})`), "err");
+            ctx.toast(ctx.formatErrorBody(raw, `Abort all failed (${resp.status})`), "err");
             return;
           }
         }
@@ -649,7 +655,7 @@
         value: ts.burst,
         max: ts.budget > 0 ? ts.budget : Math.max(1, ts.turns),
         thresholds: { warn: 80, err: 100 },
-        height: 4,
+        height: 3,
       });
       cell.appendChild(turnMeter.el);
       return cell;
@@ -667,7 +673,7 @@
       };
 
       // 1. Worker cell persistent controllers
-      const avatar = UI.PixelAvatar.create({ name: "worker", size: 32, dead: false });
+      const avatar = UI.PixelAvatar.create({ name: "worker", size: 22, dead: false });
       const pickNameSpan = UI.el("span", { class: "bw-worker-btn-name mono" });
       const pickBtn = UI.el("button", {
         type: "button",
@@ -679,17 +685,14 @@
           ctx.openLogDrawer(tr._wid, tr._name, typeof w.log_path === "string" ? w.log_path : "", String(w.state || "unknown"), w);
         },
       }, pickNameSpan);
-      const accessPill = UI.StatusPill.create({ label: "RO", tone: "ro", mono: true });
+      const accessPill = UI.StatusPill.create({ label: "Read Only", tone: "ro", mono: true });
       const topRow = UI.el("div", { class: "bw-worker-top" }, pickBtn);
-      const cwdSpan = UI.el("span", { class: "bw-cwd mono" });
       const stallPill = UI.StatusPill.create({ label: "", tone: "warn", mono: true });
-      const subRow = UI.el("div", { class: "bw-worker-sub" }, cwdSpan);
-      if (cols.worker) {
-        cols.worker.replaceChildren(UI.el("div", { class: "bw-worker-cell" },
-          avatar.el,
-          UI.el("div", { class: "bw-worker-meta" }, topRow, subRow),
-        ));
-      }
+      const workerCell = UI.el("div", { class: "bw-worker-cell" },
+        avatar.el,
+        UI.el("div", { class: "bw-worker-meta" }, topRow),
+      );
+      if (cols.worker) cols.worker.replaceChildren(workerCell);
 
       // 2. Model cell
       const modelSpan = UI.el("span", { class: "bw-model-name mono" });
@@ -721,7 +724,7 @@
         value: 0,
         max: 1,
         thresholds: { warn: 75, err: 90 },
-        height: 6,
+        height: 4,
         captionLeft: capLeft,
         captionRight: rightSlot,
       });
@@ -761,7 +764,7 @@
 
       const ui = {
         cols,
-        avatar, pickBtn, pickNameSpan, accessPill, topRow, cwdSpan, stallPill, subRow,
+        avatar, pickBtn, pickNameSpan, accessPill, topRow, stallPill, workerCell,
         modelSpan,
         actCell, stPill, toolChip, snippet, lastStateSlug: "",
         compactionsPill, compactBtn, rightSlot, capLeftText, capPctEl, ctxMeter, tokLeft, tokWrap, ctxMode: "",
@@ -798,9 +801,16 @@
       tr._name = name;
 
       const accessRaw = w.access_mode || w.access || "";
-      const cwdText = typeof w.cwd_rel === "string" && w.cwd_rel.trim()
-        ? w.cwd_rel.trim()
-        : (typeof w.cwd === "string" && w.cwd.trim() ? w.cwd.trim() : ".");
+      const cwdRel = typeof w.cwd_rel === "string" && w.cwd_rel.trim() ? w.cwd_rel.trim() : "";
+      const cwdFull = typeof w.cwd === "string" && w.cwd.trim() ? w.cwd.trim() : "";
+      const worktreePath = typeof w.worktree_path === "string" && w.worktree_path.trim()
+        ? w.worktree_path.trim()
+        : (typeof w.worktree === "string" && w.worktree.trim() ? w.worktree.trim() : "");
+      const cwdText = cwdRel || cwdFull || ".";
+      const cwdTip = [
+        `cwd: ${cwdFull || cwdRel || "."}`,
+        worktreePath ? `worktree: ${worktreePath}` : "",
+      ].filter(Boolean).join("\n");
       const stallSec = Number(w.stall_sec);
       const stallMins = !dead && Number.isFinite(stallSec) && stallSec > STALL_WARN_SEC ? Math.floor(stallSec / 60) : -1;
       const modelFull = typeof w.model === "string" && w.model.trim() ? w.model.trim() : "";
@@ -826,7 +836,7 @@
 
       const rowSig = [
         wid, name, state, dead ? 1 : 0, crashed ? 1 : 0, exitDetail, lastError, activeTool,
-        isLogActive ? 1 : 0, isPreserved ? 1 : 0, accessRaw, cwdText, stallMins, w.pid || "",
+        isLogActive ? 1 : 0, isPreserved ? 1 : 0, accessRaw, cwdText, cwdTip, stallMins, w.pid || "",
         modelFull, modelDisplay, compactingState ? 1 : 0, compactingBusy ? 1 : 0,
         thinkPrev, streamCh, thinkCh,
         Number.isFinite(ptok) ? ptok : "", Number.isFinite(ctok) ? ctok : "", Number.isFinite(cached) ? cached : "",
@@ -846,36 +856,38 @@
       const nextRowCls = "bw-row state-" + stateSlug + (lastError ? " has-error" : "") + (isLogActive ? " log-active" : "");
       if (tr.className !== nextRowCls) tr.className = nextRowCls;
 
-      // 1. Worker cell: 32px (64x64@2x) PixelAvatar + @name + RO/RW pill + cwd + stall badge (>120s)
+      // 1. Worker cell: single crisp line — 22px PixelAvatar + @name + Full Access/Read Only pill
+      //    (+ inline stall badge >120s). cwd/worktree live in the hover tooltip only.
       if (ui.cols.worker) {
-        ui.avatar.update({ name, size: 32, dead, title: `Pixel avatar · @${name}` });
+        ui.avatar.update({ name, size: 22, dead, title: `Pixel avatar · @${name}` });
         UI.patchText(ui.pickNameSpan, "@" + name);
-        UI.patchAttr(ui.pickBtn, "title", buildWorkerTooltip(w, wid, name, state, ts, activeTool, lastError, crashed, exitDetail));
+        const workerTip = buildWorkerTooltip(w, wid, name, state, ts, activeTool, lastError, crashed, exitDetail);
+        UI.patchAttr(ui.pickBtn, "title", cwdTip ? `${workerTip}\n${cwdTip}` : workerTip);
+        UI.patchData(ui.workerCell, "cwd", cwdText);
+        UI.patchAttr(ui.workerCell, "title", cwdTip || null);
 
         if (accessRaw === "read_only" || accessRaw === "full_access") {
           const isRo = accessRaw === "read_only";
           ui.accessPill.update({
-            label: isRo ? "RO" : "RW",
+            label: isRo ? "Read Only" : "Full Access",
             tone: isRo ? "ro" : "rw",
             title: isRo
-              ? "Read-only: read_file, grep, board"
-              : "Full-access: read_file, edit_file, bash, grep, board",
+              ? "Read Only: read_file, grep, board"
+              : "Full Access: read_file, edit_file, bash, grep, board",
           });
           if (ui.accessPill.el.parentNode !== ui.topRow) ui.topRow.appendChild(ui.accessPill.el);
         } else if (ui.accessPill.el.parentNode === ui.topRow) {
           ui.accessPill.el.remove();
         }
 
-        UI.patchText(ui.cwdSpan, cwdText);
-        UI.patchAttr(ui.cwdSpan, "title", cwdText);
         if (stallMins >= 0) {
           ui.stallPill.update({
             label: `stalled ${stallMins}m`,
             tone: "warn",
             title: `No progress for ${Math.round(stallSec)}s`,
           });
-          if (ui.stallPill.el.parentNode !== ui.subRow) ui.subRow.appendChild(ui.stallPill.el);
-        } else if (ui.stallPill.el.parentNode === ui.subRow) {
+          if (ui.stallPill.el.parentNode !== ui.topRow) ui.topRow.appendChild(ui.stallPill.el);
+        } else if (ui.stallPill.el.parentNode === ui.topRow) {
           ui.stallPill.el.remove();
         }
       }
@@ -1106,7 +1118,7 @@
       ariaLabel: "Workers",
       className: "bw-table",
       tbodyClass: "bw-tbody",
-      emptyText: "No workers yet. Click + Create above or spawn workers via MCP.",
+      emptyText: "No workers yet. Click + Create Worker above or spawn workers via MCP.",
       columns: [
         { key: "worker", label: "Worker" },
         { key: "model", label: "Model" },

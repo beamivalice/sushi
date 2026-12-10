@@ -2,12 +2,12 @@
    Board Create Worker Module (`src/webui/js/board_create.js`)
    Inline collapsible `Create Worker` pane:
      - Loaded Model select (from `modelStore`)
-     - Access RO/RW SegmentedControl (server-enforced)
-     - 3 project-agnostic role preset chips (Coder RW, Reviewer RO, Researcher RO)
+     - Access Read Only/Full Access SegmentedControl (server-enforced)
+     - 3 project-agnostic role preset chips (Coder Full Access, Reviewer Read Only, Researcher Read Only)
      - Auto-generated worker name (`GET /api/board/namer/suggest` + local fallback)
        + dice/reroll button + live 32px (64x64@2x) PixelAvatar preview
      - Initial task prompt textarea
-     - Collapsible Advanced options (relative cwd, RW-only git worktree,
+     - Always-visible tuning row (relative cwd, Full Access-only git worktree,
        max_turns, compact_at, thinking effort)
    ============================================================================ */
 (() => {
@@ -31,19 +31,19 @@
   const ROLE_PRESETS = [
     {
       id: "coder",
-      label: "Coder (RW)",
+      label: "Coder (Full Access)",
       access: "full_access",
       prompt: "Implement the assigned changes, run the project's lint and test suite, and post a concise summary with verification results to @coordinator.",
     },
     {
       id: "reviewer",
-      label: "Reviewer (RO)",
+      label: "Reviewer (Read Only)",
       access: "read_only",
       prompt: "Audit the target changes read-only for bugs, regressions, security issues, and edge cases; post file:line findings with APPROVE or REQUEST_CHANGES to @coordinator.",
     },
     {
       id: "researcher",
-      label: "Researcher (RO)",
+      label: "Researcher (Read Only)",
       access: "read_only",
       prompt: "Explore the target area read-only, map key files and data flow, and report concrete file:line findings to @coordinator.",
     },
@@ -103,13 +103,13 @@
 
     const accessSeg = UI.SegmentedControl.create({
       id: "boardCreateAccess",
-      label: "Access mode",
+      label: "Access Mode",
       mode: "radiogroup",
       full: true,
       value: "read_only",
       options: [
-        { value: "read_only", label: "Read-only", title: "Read-only tools: read_file, grep, board" },
-        { value: "full_access", label: "Full-access", title: "Full-access tools: read_file, edit_file, bash, grep, board" },
+        { value: "read_only", label: "Read Only", title: "Read Only tools: read_file, grep, board" },
+        { value: "full_access", label: "Full Access", title: "Full Access tools: read_file, edit_file, bash, grep, board" },
       ],
       onChange: (mode) => syncWorktreeVisibility(mode),
     });
@@ -155,7 +155,7 @@
     const mainGrid = q("boardCreateGrid");
     if (mainGrid) mainGrid.replaceChildren(nameRow.el, modelRow.el, accessRow.el, promptRow.el);
 
-    // Collapsible Advanced controls
+    // Always-visible tuning controls (no hidden <details> wrapper)
     const fCwd = UI.el("input", {
       id: "boardCreateCwd",
       type: "text",
@@ -293,7 +293,7 @@
       btn.disabled = off || noModels;
       if (off) btn.title = "MCP message board is offline";
       else if (noModels) btn.title = "Load a model first to create a worker";
-      else btn.title = "Spawn a new worker on this board";
+      else btn.title = "Create a new worker on this board";
       if ((off || noModels) && paneCtrl?.isOpen()) {
         paneCtrl.close({ reason: off ? "offline" : "no-models", focusTrigger: false });
       }
@@ -391,12 +391,7 @@
       const badCompact = !Number.isInteger(compactAt) || (compactAt !== 0 && (compactAt < 50 || compactAt > 98));
       compactRow.setError(badCompact ? "Enter 0 (off) or 50–98." : "");
 
-      if (badName || !prompt || badCwd || badTurns || badCompact) {
-        if ((badCwd || badTurns || badCompact) && q("boardCreateAdvanced")) {
-          q("boardCreateAdvanced").open = true;
-        }
-        return;
-      }
+      if (badName || !prompt || badCwd || badTurns || badCompact) return;
 
       const access = accessSeg.getValue() === "full_access" ? "full_access" : "read_only";
       const worktree = access === "full_access" && Boolean(q("boardCreateWorktree")?.checked);
@@ -430,12 +425,13 @@
           body: JSON.stringify(payload),
         });
         const raw = await resp.text();
+        if (ctx.handleAuthOrOffline(resp.status, raw)) return;
         if (resp.status === 404) {
-          errBanner?.show("This server build does not support UI worker spawning yet (/api/board/workers/spawn returned 404).", { tone: "warn" });
+          errBanner?.show("This server build does not support creating workers from the UI yet (/api/board/workers/spawn returned 404).", { tone: "warn" });
           return;
         }
         if (!resp.ok) {
-          errBanner?.show(ctx.formatErrorBody(raw, `Spawn failed (${resp.status})`), { tone: "err" });
+          errBanner?.show(ctx.formatErrorBody(raw, `Create Worker failed (${resp.status})`), { tone: "err" });
           return;
         }
         let spawnedName = name;
@@ -447,10 +443,10 @@
         fName.value = "";
         nameUserEdited = false;
         paneCtrl?.close({ focusTrigger: true });
-        ctx.toast(`Spawned @${spawnedName}`, "ok");
+        ctx.toast(`Created @${spawnedName}`, "ok");
         ctx.refreshWorkers?.();
       } catch (err) {
-        errBanner?.show(`Failed to spawn worker: ${err?.message || err}`, { tone: "err" });
+        errBanner?.show(`Failed to create worker: ${err?.message || err}`, { tone: "err" });
       } finally {
         spawning = false;
         if (submitBtn) {

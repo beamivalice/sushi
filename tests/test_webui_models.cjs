@@ -981,6 +981,124 @@ async function main() {
     assert.equal(hfBtn.getAttribute('aria-pressed'), 'true');
   }
 
+  // 7B. Verified @bug-03 Regressions: saveModel hidden max_kv_tokens, noteSaved missing settings row, leaveOk .edit-dot, uncapped SSD cache meter
+  {
+    let settingsPostCount = 0;
+    const h = bootModelsHarness({
+      models: [
+        { id: 'Model-HiddenKV', state: 'ready', loaded: true, bytes_on_disk: 16 * GiB, bytes_resident: 16 * GiB, context_length: 131072 },
+        { id: 'Model-ModelsOnly', state: 'unloaded', loaded: false, bytes_on_disk: 8 * GiB, context_length: 32768, keys: ['max_tokens'] },
+      ],
+      settingsModels: [
+        {
+          id: 'Model-HiddenKV', path: '/models/Model-HiddenKV', state: 'ready', bytes_on_disk: 16 * GiB,
+          // Deliberately omit max_kv_tokens from visible keys while ctx_size is locked > max_kv_tokens.file
+          keys: ['ctx_size', 'max_tokens', 'prefix_cache_disk_gb'],
+          settings: allSettings({
+            ctx_size: keyState({ flag: 131072, locked: true, source: 'flag' }),
+            max_kv_tokens: keyState({ file: 65536, source: 'file' }),
+          }),
+        },
+        // Model-ModelsOnly intentionally omitted from /v1/settings models array!
+      ],
+      cacheNamespaces: [
+        // Uncapped tier (cap_bytes: 0) with no prefix_cache_disk_gb override or server effective_bytes
+        { id: 'ns-uncapped', model: 'Model-HiddenKV', bytes: 4 * GiB, entries: 5, newest_mtime: Date.now() / 1000 - 60, stale: false, held_by_other_process: false, tier: { used_bytes: 4 * GiB, cap_bytes: 0, entries: 5, written_bytes: 4 * GiB } },
+      ],
+      handlers: {
+        'GET /v1/settings': ({ state }) => makeResp(200, {
+          server: {
+            models_dir: { file: null, flag: null, locked: false, boot_roots: ['/models'], effective: '/models' },
+            prefix_cache_disk_gb: { file: null, flag: null, locked: false, default: 0, effective_bytes: 0 },
+            prefix_cache_mem_gb: { file: null, flag: null, locked: false, default: 0, effective_bytes: 0 },
+            update_check: { file: null, flag: null, locked: false, default: true },
+            pack_update_check: { file: null, flag: null, locked: false, default: true },
+            skip_mem_preflight: { file: null, flag: null, locked: false, default: false },
+            continue_after_thought: { file: null, flag: null, locked: false, default: true },
+            hf_cache: { file: null, flag: null, locked: false, default: false },
+            port: { file: null, flag: null, locked: false, default: 12345 },
+            mcp_port: { file: null, flag: null, locked: false, default: 0 },
+            wired_margin_gib: { file: null, flag: null, locked: false, default: 0, min: 0, max: 32 },
+            max_concurrent: { file: null, flag: null, locked: false, default: 1, min: 1, max: 64 },
+            max_request_mb: { file: null, default: 128, min: 1, max: 1024 },
+            board: { enabled: { file: null, flag: null, locked: false, default: false } },
+          },
+          model_keys: ALL_24_SPECS.filter((s) => s.name !== 'max_kv_tokens'),
+          models: state.settingsModels,
+        }),
+        'POST /v1/settings': ({ body }) => {
+          settingsPostCount += 1;
+          return makeResp(200, { ok: true, model: body?.model, model_loaded: false, applied: {} });
+        },
+      },
+    });
+
+    h.win.sushiAdmin.show('models');
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    // Uncapped SSD cache tier must NOT show a bogus 100% / err meter
+    const cacheMeter = h.document.querySelector('#modelsDetail .domain-cache-box [data-ui="meter-bar"]');
+    assert.ok(cacheMeter, 'SSD cache meter rendered for ready model');
+    assert.equal(cacheMeter.dataset.pct, '0', 'uncapped SSD cache tier must not display bogus 100% meter');
+    assert.equal(cacheMeter.dataset.tone, 'info', 'uncapped SSD cache tier keeps info tone');
+    assert.match(cacheMeter.textContent, /uncapped/i, 'uncapped SSD cache caption clarifies no cap');
+
+    // saveModel when max_kv_tokens is hidden & ctx_size is locked above max_kv_tokens must NOT throw TypeError
+    const maxTokInp = h.document.querySelector('#modelsDetail .set[data-key="max_tokens"] input');
+    assert.ok(maxTokInp, 'max_tokens input present');
+    maxTokInp.value = '4096';
+    maxTokInp.dispatchEvent({ type: 'input', bubbles: true });
+    await flushMicrotasks();
+
+    const hiddenKvRow = h.document.querySelector('#modelsList .row[data-id="Model-HiddenKV"]');
+    assert.ok(hiddenKvRow?.querySelector('.edit-dot'), 'dirty model shows .edit-dot before save/leave');
+
+    const saveBtn = h.document.querySelector('#modelsDetail .savebar button[data-action="save"]')
+      || [...h.document.querySelectorAll('#modelsDetail .savebar button')].find((b) => b.textContent === 'Save');
+    assert.ok(saveBtn, 'Save button present in savebar');
+    saveBtn.dispatchEvent({ type: 'click', bubbles: true });
+    for (let i = 0; i < 6; i += 1) await flushMicrotasks();
+    assert.equal(settingsPostCount, 0, 'ctx-above-budget refusal blocks POST');
+    const saveErrEl = [...h.document.querySelectorAll('#modelsDetail .model-banners [role="alert"]')].find((el) => !el.hidden && el.textContent.trim());
+    assert.ok(saveErrEl && /Couldn't save:/.test(saveErrEl.textContent) && /above this model's/.test(saveErrEl.textContent),
+      `refusal falls back cleanly to saveErr banner when max_kv_tokens row is hidden (got: ${saveErrEl?.textContent})`);
+
+    // leaveOk clears .edit-dot immediately when discarding unsaved changes to switch models
+    const otherRowLink = h.document.querySelector('#modelsList .row[data-id="Model-ModelsOnly"] .main');
+    assert.ok(otherRowLink, 'Model-ModelsOnly row present in list');
+    otherRowLink.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {} });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(
+      h.document.querySelector('#modelsList .row[data-id="Model-HiddenKV"] .edit-dot'),
+      null,
+      'leaveOk must clear .edit-dot on abandoned model after discarding changes',
+    );
+
+    // noteSaved pushes missing settings row for model only in /v1/models so dirtyKeys clears immediately
+    const onlyMaxTok = h.document.querySelector('#modelsDetail .set[data-key="max_tokens"] input');
+    assert.ok(onlyMaxTok, 'Model-ModelsOnly renders max_tokens input');
+    onlyMaxTok.value = '2048';
+    onlyMaxTok.dispatchEvent({ type: 'input', bubbles: true });
+    await flushMicrotasks();
+    const savebarBefore = h.document.querySelector('#modelsDetail .savebar');
+    assert.equal(savebarBefore.hidden, false, 'savebar visible while Model-ModelsOnly has unsaved edit');
+    const saveBtn2 = [...h.document.querySelectorAll('#modelsDetail .savebar button')].find((b) => b.textContent === 'Save');
+    // Pause invalidate() refresh so we specifically verify noteSaved clears dirty state BEFORE next GET /v1/settings
+    h.win.invalidate = async () => { h.win.sushiAdmin.show('models'); };
+    saveBtn2.dispatchEvent({ type: 'click', bubbles: true });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(settingsPostCount, 1, 'Model-ModelsOnly POSTed /v1/settings');
+    assert.equal(
+      h.document.querySelector('#modelsList .row[data-id="Model-ModelsOnly"] .edit-dot'),
+      null,
+      'noteSaved must push missing settings row and clear dirtyKeys / .edit-dot immediately',
+    );
+    assert.equal(h.document.querySelector('#modelsDetail .savebar').hidden, true, 'savebar hides immediately after noteSaved');
+  }
+
   // 8. Security & CSS Hygiene
   {
     const modelsSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/webui/js/models.js'), 'utf8');

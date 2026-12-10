@@ -59,8 +59,8 @@
       value: "96",
     });
     const sDefaultAccess = UI.el("select", { id: "boardSettingDefaultAccess", "aria-label": "Default worker access mode" },
-      UI.el("option", { value: "read_only", text: "Read-only (RO)" }),
-      UI.el("option", { value: "full_access", text: "Full-access (RW)" }),
+      UI.el("option", { value: "read_only", text: "Read Only" }),
+      UI.el("option", { value: "full_access", text: "Full Access" }),
     );
 
     const fastRow = UI.FieldRow.create({
@@ -97,11 +97,17 @@
     const grid = q("boardSettingsGrid");
     if (grid) grid.replaceChildren(fastRow.el, compactRow.el, turnsRow.el, accessRow.el);
 
-    const markDirty = () => { state.dirty = true; };
-    sFastModel.addEventListener("change", markDirty);
-    sCompactPct.addEventListener("input", markDirty);
-    sMaxTurns.addEventListener("input", markDirty);
-    sDefaultAccess.addEventListener("change", markDirty);
+    const recomputeDirty = () => {
+      state.dirty =
+        sFastModel.value !== state.fastModel ||
+        sCompactPct.value.trim() !== String(state.defaultCompactPct) ||
+        sMaxTurns.value.trim() !== String(state.defaultMaxTurns) ||
+        sDefaultAccess.value !== state.defaultAccess;
+    };
+    sFastModel.addEventListener("change", recomputeDirty);
+    sCompactPct.addEventListener("input", recomputeDirty);
+    sMaxTurns.addEventListener("input", recomputeDirty);
+    sDefaultAccess.addEventListener("change", recomputeDirty);
 
     const errBanner = UI.Banner.bind(q("boardSettingsError"));
 

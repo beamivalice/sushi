@@ -1,6 +1,6 @@
 /* ============================================================================
    Board Live Log Drawer Module (`src/webui/js/board_log.js`)
-   Live session viewer (`#boardLogDrawer`) with 24px PixelAvatar, RO/RW pill,
+   Live session viewer (`#boardLogDrawer`) with 24px PixelAvatar, Full Access/Read Only pill,
    model chip, category filter chips (including `compaction` events), live
    streaming cards (tool / thinking / assistant), direct steer composer, and
    Stop / Terminate controls.
@@ -109,7 +109,7 @@
     const avatarHost = q("boardLogAvatar");
     if (avatarHost) avatarHost.replaceChildren(avatarCtrl.el);
 
-    const accessPill = UI.StatusPill.create({ label: "RO", tone: "ro", mono: true, hidden: true });
+    const accessPill = UI.StatusPill.create({ label: "Read Only", tone: "ro", mono: true, hidden: true });
     const accessHost = q("boardLogAccessHost");
     if (accessHost) accessHost.replaceChildren(accessPill.el);
 
@@ -140,9 +140,9 @@
       if (logWorker.access === "read_only" || logWorker.access === "full_access") {
         const isRo = logWorker.access === "read_only";
         accessPill.update({
-          label: isRo ? "RO" : "RW",
+          label: isRo ? "Read Only" : "Full Access",
           tone: isRo ? "ro" : "rw",
-          title: isRo ? "Read-only" : "Full-access",
+          title: isRo ? "Read Only" : "Full Access",
           hidden: false,
         });
       } else {
@@ -450,6 +450,11 @@
 
       if (!hasAny) {
         if (!container.hidden || container.childNodes.length > 0) {
+          for (const md of container.querySelectorAll(".board-live-md")) {
+            md._frozenText = "";
+            md._tailEl = null;
+            md._rawText = "";
+          }
           UI.patchHidden(container, true);
           container.replaceChildren();
         }
@@ -517,6 +522,11 @@
           thinkUpdated = true;
         }
       } else if (thinkCard) {
+        if (thinkBody) {
+          thinkBody._frozenText = "";
+          thinkBody._tailEl = null;
+          thinkBody._rawText = "";
+        }
         thinkCard.remove();
         thinkBody = null;
       }
@@ -545,6 +555,11 @@
           asstUpdated = true;
         }
       } else if (asstCard) {
+        if (asstBody) {
+          asstBody._frozenText = "";
+          asstBody._tailEl = null;
+          asstBody._rawText = "";
+        }
         asstCard.remove();
         asstBody = null;
       }
@@ -710,11 +725,13 @@
           logHead = serverHead;
         }
       } catch (err) {
-        if (err?.name === "AbortError" || gen !== logGen) return;
+        if ((err?.name === "AbortError" && signal?.aborted) || gen !== logGen) return;
         const list = q("boardLogList");
-        if (list && (reset || domEntryCount === 0)) {
+        if (list && (reset || domEntryCount === 0 || list.children.length === 0)) {
           domEntryCount = 0;
-          list.replaceChildren(UI.el("div", { class: "board-log-empty", text: "Failed to load session." }));
+          if (reset) renderSessionLive(null);
+          const msg = err?.message ? `Failed to load session: ${err.message}` : "Failed to load session.";
+          list.replaceChildren(UI.el("div", { class: "board-log-empty", text: msg }));
         }
       } finally {
         if (logFetchingGen === gen) logFetchingGen = null;

@@ -254,7 +254,7 @@
 <section id="dashPanel" class="panel page" aria-label="Dashboard" hidden>
   <div class="page-head"><div class="in">
     <h1>Dashboard</h1>
-    <span class="ui-pill dash-status-pill" id="dashStatusPill" data-ui="status-pill" data-tone="neutral"><span class="dot off" id="dashDot"></span><span id="dashStatus" role="status">Connecting...</span></span>
+    <span class="ui-pill dash-status-pill" id="dashStatusPill" data-ui="status-pill" data-tone="neutral"><span class="dot off" id="dashDot" aria-hidden="true"></span><span id="dashStatus" role="status">Connecting...</span></span>
     <span class="spacer"></span>
     <div class="controls">
       <label class="adv" data-term="poll interval" data-tip="How often the page asks the server for new numbers.">Every <select id="dashInterval" aria-label="Poll interval">
@@ -595,12 +595,10 @@
       <div class="board-head-actions">
         <span class="board-status" id="boardStatus"><span class="dot" id="boardStatusDot"></span><span id="boardStatusLabel">Idle</span></span>
         <span id="boardFastModelHost" class="board-fast-host"></span>
-        <button class="btn sm primary" id="boardCreateBtn" type="button" aria-expanded="false" aria-controls="boardCreatePane"><svg width="13" height="13" aria-hidden="true"><use href="#i-plus"/></svg>Create</button>
         <button class="btn sm" id="boardSettingsBtn" type="button" aria-expanded="false" aria-controls="boardSettingsPane" title="Configure Fast Model and worker defaults"><svg width="13" height="13" aria-hidden="true"><use href="#i-sliders"/></svg>Board Settings</button>
-        <button class="btn sm danger" id="boardAbortAll" type="button" hidden>Abort All</button>
         <button class="btn sm board-split-toggle" id="boardSplitToggle" type="button" aria-pressed="false" title="Toggle side-by-side worker stream pane"><svg width="13" height="13" aria-hidden="true"><use href="#i-split"/></svg>Split</button>
         <button class="btn sm" id="boardRefresh" type="button"><svg width="13" height="13" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button>
-        <button class="btn sm danger" id="boardClear" type="button" aria-expanded="false" aria-controls="boardClearConfirm"><svg width="13" height="13" aria-hidden="true"><use href="#i-trash"/></svg>Clear</button>
+        <button class="btn sm danger" id="boardClear" type="button" aria-expanded="false" aria-controls="boardClearConfirm"><svg width="13" height="13" aria-hidden="true"><use href="#i-trash"/></svg>Clear board</button>
       </div>
     </div>
     <div id="boardClearConfirm" class="board-clear-confirm" role="region" aria-label="Confirm clear board" hidden>
@@ -625,35 +623,6 @@
       </div>
     </section>
     <div id="boardContent" class="board-layout">
-      <section id="boardCreatePane" class="ui-pane board-top-pane" role="region" aria-label="Create worker" hidden>
-        <div class="ui-pane-head">
-          <div class="board-pane-head-left">
-            <strong class="board-pane-title">Create Worker</strong>
-            <span class="board-pane-sub muted">Presets:</span>
-            <span id="boardPresetChips" class="board-preset-chips"></span>
-          </div>
-          <button id="boardCreateClose" class="btn xs ghost" type="button">Collapse ▴</button>
-        </div>
-        <form id="boardCreateForm" class="ui-pane-body" novalidate>
-          <div id="boardCreateGrid" class="board-grid-form"></div>
-          <details id="boardCreateAdvanced" class="board-create-adv">
-            <summary>Advanced options</summary>
-            <div id="boardCreateAdvGrid" class="board-grid-form board-create-adv-grid"></div>
-            <label id="boardCreateWorktreeRow" class="board-worktree-row" hidden>
-              <input id="boardCreateWorktree" type="checkbox" />
-              <span>Isolate in dedicated git worktree (recommended for parallel Full-access workers)</span>
-            </label>
-          </details>
-          <div id="boardCreateError" hidden></div>
-          <div class="ui-pane-foot">
-            <span class="board-pane-note muted" id="boardCreateHint">The initial assignment is posted to the board as <code>@name</code>.</span>
-            <div class="board-pane-foot-actions">
-              <button id="boardCreateCancel" class="btn sm" type="button">Cancel</button>
-              <button id="boardCreateSubmit" class="btn sm primary" type="submit">Spawn Worker</button>
-            </div>
-          </div>
-        </form>
-      </section>
       <section id="boardSettingsPane" class="ui-pane board-top-pane" role="region" aria-label="Board settings" hidden>
         <div class="ui-pane-head">
           <div class="board-pane-head-left">
@@ -685,12 +654,40 @@
               <span class="board-coord-state" id="boardCoordState">standby</span>
             </button>
             <button type="button" id="boardClearEnded" class="btn xs ghost" title="Remove all finished and aborted workers from the table" hidden>Clear Ended (0)</button>
+            <button class="btn sm primary" id="boardCreateBtn" type="button" aria-expanded="false" aria-controls="boardCreatePane" title="Create a new worker on this board"><svg width="13" height="13" aria-hidden="true"><use href="#i-plus"/></svg>Create Worker</button>
+            <button class="btn sm danger" id="boardAbortAll" type="button" hidden>Abort all</button>
           </div>
           <div class="board-workers-head-right">
             <span class="board-compact-summary muted">Auto-compact: <strong id="boardCompactSummary">90%</strong></span>
           </div>
         </div>
-        <div class="card-b">
+        <section id="boardCreatePane" class="ui-pane board-create-pane" role="region" aria-label="Create worker" hidden>
+          <div class="ui-pane-head">
+            <div class="board-pane-head-left">
+              <strong class="board-pane-title">Create Worker</strong>
+              <span class="board-pane-sub muted">Presets:</span>
+              <span id="boardPresetChips" class="board-preset-chips"></span>
+            </div>
+            <button id="boardCreateClose" class="btn xs ghost" type="button">Collapse ▴</button>
+          </div>
+          <form id="boardCreateForm" class="ui-pane-body" novalidate>
+            <div id="boardCreateGrid" class="board-grid-form"></div>
+            <div id="boardCreateAdvGrid" class="board-grid-form"></div>
+            <label id="boardCreateWorktreeRow" class="board-worktree-row" hidden>
+              <input id="boardCreateWorktree" type="checkbox" />
+              <span>Isolate in dedicated git worktree (recommended for parallel Full Access workers)</span>
+            </label>
+            <div id="boardCreateError" hidden></div>
+            <div class="ui-pane-foot">
+              <span class="board-pane-note muted" id="boardCreateHint">The initial assignment is posted to the board as <code>@name</code>.</span>
+              <div class="board-pane-foot-actions">
+                <button id="boardCreateCancel" class="btn sm" type="button">Cancel</button>
+                <button id="boardCreateSubmit" class="btn sm primary" type="submit">Create Worker</button>
+              </div>
+            </div>
+          </form>
+        </section>
+        <div class="card-b board-workers-scroll">
           <div id="boardWorkers" class="board-workers"></div>
         </div>
       </section>

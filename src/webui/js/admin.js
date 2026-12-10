@@ -813,6 +813,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (ok) {
       Object.assign(per(cur), { texts: {}, errors: {}, refused: {}, badInput: {}, saveError: "" });
       if (A.form?.id === cur) for (const S of A.form.sets.values()) S.control.node.removeAttribute?.("aria-invalid");
+      syncRowEditDot(cur, false);
     }
     return ok;
   }
@@ -1608,15 +1609,18 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     setHidden(F.cacheEmpty, Boolean(m.state === "ready" && ns));
     if (m.state === "ready" && ns) {
       const savedDiskGb = Number(m.settings.prefix_cache_disk_gb?.file);
-      const capBytes = ns.tier?.cap_bytes || (Number.isFinite(savedDiskGb) && savedDiskGb > 0 ? savedDiskGb * GiB : 0) || A.settings?.server?.prefix_cache_disk_gb?.effective_bytes || ns.bytes || 1;
+      const rawCap = Number(ns.tier?.cap_bytes) || (Number.isFinite(savedDiskGb) && savedDiskGb > 0 ? savedDiskGb * GiB : 0) || Number(A.settings?.server?.prefix_cache_disk_gb?.effective_bytes) || 0;
+      const hasCap = Number.isFinite(rawCap) && rawCap > 0;
       const agoStr = adminAgo(ns.newest_mtime, Date.now());
-      const cSig = `${ns.bytes}|${capBytes}|${ns.entries}|${agoStr}`;
+      const cSig = `${ns.bytes}|${hasCap ? rawCap : 0}|${ns.entries}|${agoStr}`;
       if (F.cacheMeterSig !== cSig) {
         F.cacheMeterSig = cSig;
         F.cacheMeter.update({
           value: ns.bytes,
-          max: Math.max(capBytes, 1),
-          captionLeft: `SSD cache used: ${adminBytes(ns.bytes)} / ${adminBytes(capBytes)}`,
+          max: hasCap ? rawCap : 0,
+          thresholds: hasCap ? { warn: 80, err: 95 } : null,
+          tone: "info",
+          captionLeft: hasCap ? `SSD cache used: ${adminBytes(ns.bytes)} / ${adminBytes(rawCap)}` : `SSD cache used: ${adminBytes(ns.bytes)} (uncapped)`,
           captionRight: `${ns.entries} ${ns.entries === 1 ? "entry" : "entries"} · last used ${agoStr}`,
         });
       }
@@ -1744,7 +1748,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   }
   // The page's copy of the file follows a save at once, so the form is clean before the next poll.
   function noteSaved(F, set) {
-    const row = A.settings.models.find((x) => x.id === F.id);
+    let row = A.settings?.models?.find((x) => x.id === F.id);
+    if (!row && Array.isArray(A.settings?.models)) {
+      row = { id: F.id, settings: {} };
+      A.settings.models.push(row);
+    }
     for (const [k, v] of Object.entries(set)) {
       delete per(F.id).texts[k];
       if (row) row.settings[k] = { ...row.settings[k], file: v, source: v === null ? "default" : "file" };
@@ -1777,10 +1785,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     let shown = null;
     adminSaveStarted(P);
     if (lowered && m.settings.ctx_size?.locked) {
-      adminSaveRefused(P, "max_kv_tokens", labelled(lowered));
-      shown = F.sets.get("max_kv_tokens").row;
+      const ctxRow = F.sets.get("max_kv_tokens")?.row;
+      adminSaveRefused(P, ctxRow ? "max_kv_tokens" : null, labelled(lowered));
+      shown = ctxRow ?? F.saveErr;
       await invalidate({ models: true, settings: true });
-      shown.scrollIntoView({ block: "nearest" });
+      shown?.scrollIntoView({ block: "nearest" });
       return;
     }
     const triggerBtn = reloadAfter ? F.saveReload : F.save;
@@ -1800,8 +1809,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         } catch (e) {
           // A refusal that names a setting belongs on that setting's row; either way it is shown there, not as a toast.
           const raw = adminErrorText(e), key = F.specs.find((sp) => new RegExp(`\\b${sp.name}\\b`).test(raw))?.name, text = labelled(raw);
-          adminSaveRefused(P, key, text);
-          shown = key ? F.sets.get(key).row : F.saveErr;
+          const keyRow = key ? F.sets.get(key)?.row : null;
+          adminSaveRefused(P, keyRow ? key : null, text);
+          shown = keyRow ?? F.saveErr;
         }
       });
     } finally {

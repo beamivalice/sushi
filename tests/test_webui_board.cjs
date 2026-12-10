@@ -81,6 +81,8 @@ function bootBoardHarness({ models = [], handlers = {} } = {}) {
     return makeResp(404, { error: 'not found' });
   }
 
+  const timers = new Map();
+  let nextTimerId = 1;
   const win = {
     document,
     AbortController,
@@ -96,8 +98,12 @@ function bootBoardHarness({ models = [], handlers = {} } = {}) {
     JSON,
     Promise,
     localStorage: { getItem: () => null, setItem: () => {} },
-    setTimeout: (fn) => { return 1; },
-    clearTimeout: () => {},
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: (id) => { timers.delete(id); },
     setInterval: () => 1,
     clearInterval: () => {},
     addEventListener: () => {},
@@ -112,7 +118,7 @@ function bootBoardHarness({ models = [], handlers = {} } = {}) {
   vm.runInContext(primitivesCode, ctx);
   vm.runInContext(boardCode, ctx);
   assert.ok(ctx.sushiBoard, 'boardScript must expose window.sushiBoard');
-  return { ctx, win, document, requests, toasts, modelStore };
+  return { ctx, win, document, requests, toasts, modelStore, timers };
 }
 
 async function main() {
@@ -164,6 +170,47 @@ async function main() {
     const settingsPane = document.getElementById('boardSettingsPane');
     assert.equal(createBtn.disabled, false);
 
+    // Worker controls live at the top-left of the Workers table, Board controls in .page-head
+    const workersHead = document.querySelector('.board-workers-head');
+    const headLeft = workersHead.querySelector('.board-workers-head-left');
+    assert.ok(headLeft.contains(createBtn), '#boardCreateBtn sits in .board-workers-head-left');
+    assert.equal(createBtn.textContent.trim(), 'Create Worker', 'trigger label unified to "Create Worker"');
+    const abortAllBtn = document.getElementById('boardAbortAll');
+    assert.ok(headLeft.contains(abortAllBtn), '#boardAbortAll sits in .board-workers-head-left');
+    assert.equal(abortAllBtn.textContent.trim(), 'Abort all');
+    assert.equal(createPane.parentNode?.id, 'boardWorkersCard', '#boardCreatePane is a direct child of #boardWorkersCard');
+    assert.equal(workersHead.contains(createPane), false, '#boardCreatePane is outside .board-workers-head (full-bleed, no .card-h font-weight inheritance)');
+    assert.equal(workersHead.contains(document.getElementById('boardSettingsPane')), false, 'Board Settings stays out of the workers head');
+    assert.equal(workersHead.contains(document.getElementById('boardClearConfirm')), false, 'Clear confirm stays out of the workers head');
+    assert.equal(workersHead.querySelector('.board-workers-head-right #boardCompactSummary') !== null, true, 'Auto-compact stays right-aligned');
+    const pageHead = document.querySelector('#boardPanel .page-head');
+    assert.ok(pageHead.contains(document.getElementById('boardSettingsBtn')), 'Board Settings stays in the top header');
+    assert.ok(pageHead.contains(document.getElementById('boardClear')), 'Clear board stays in the top header');
+    assert.ok(!pageHead.contains(createBtn), 'Create Worker is no longer a Board-level control');
+    assert.equal(document.getElementById('boardCreateSubmit').textContent.trim(), 'Create Worker', 'submit CTA unified');
+    assert.equal(document.querySelector('#boardCreateAdvanced'), null, 'no collapsible Advanced options <details>');
+    for (const id of ['boardCreateCwd', 'boardCreateMaxTurns', 'boardCreateCompactAt', 'boardCreateThinking']) {
+      assert.ok(document.getElementById(id), `${id} rendered`);
+    }
+    assert.equal(document.getElementById('boardCreateAdvGrid').children.length, 4, 'all 4 tuning fields always visible');
+    assert.deepEqual(
+      [...document.getElementById('boardCreateAccess').querySelectorAll('button')].map((b) => b.textContent.trim()),
+      ['Read Only', 'Full Access'],
+      'access control uses Full Access / Read Only',
+    );
+    assert.deepEqual(
+      ['preset-coder', 'preset-reviewer', 'preset-researcher'].map(
+        (a) => createPane.querySelector(`button[data-action="${a}"]`).textContent.trim(),
+      ),
+      ['Coder (Full Access)', 'Reviewer (Read Only)', 'Researcher (Read Only)'],
+      'preset chips unified to Full Access / Read Only',
+    );
+    assert.deepEqual(
+      [...document.getElementById('boardSettingDefaultAccess').options].map((o) => o.textContent.trim()),
+      ['Read Only', 'Full Access'],
+      'Board Settings default access options unified',
+    );
+
     createBtn.click();
     await flushMicrotasks();
     assert.equal(createPane.hidden, false);
@@ -180,7 +227,7 @@ async function main() {
     // Access starts read_only -> git worktree checkbox stays hidden
     assert.equal(document.getElementById('boardCreateWorktreeRow').hidden, true);
 
-    // Clicking Coder (RW) preset switches to full_access, shows worktree, sets project-agnostic prompt
+    // Clicking Coder (Full Access) preset switches to full_access, shows worktree, sets project-agnostic prompt
     const coderBtn = createPane.querySelector('button[data-action="preset-coder"]');
     coderBtn.click();
     assert.equal(document.getElementById('boardCreateAccess').dataset.value, 'full_access');
@@ -265,7 +312,7 @@ async function main() {
     win.sushiBoard.show('dashboard');
   }
 
-  // 2. Workers Table (Table-Only): PixelAvatar, RO/RW, stall badge, Context Meter + Compact,
+  // 2. Workers Table (Table-Only): PixelAvatar, Full Access/Read Only, stall badge, Context Meter + Compact,
   //    preserved inline budget edit, Pause/Resume/Abort/Delete/Clear Ended/Abort All
   {
     const workerData = [
@@ -373,8 +420,16 @@ async function main() {
     // Row 1: prefers active context_tokens (42k / 128k · 33% -> ok) over cumulative prompt_tokens (600k)!
     // Row 2: context_tokens 118k / 131k · 90% -> err tone.
     assert.equal(rows[0].querySelector('[data-ui="pixel-avatar"]').dataset.seed, 'lightning-maggot');
-    assert.ok(rows[0].textContent.includes('RW'));
-    assert.ok(rows[0].textContent.includes('services/auth'));
+    // Single-line worker cell: Full Access pill inline, cwd moved into the tooltip (no 2nd line)
+    assert.ok(rows[0].textContent.includes('Full Access'), 'full_access renders "Full Access" pill');
+    assert.ok(!rows[0].textContent.includes('RW'), 'no RW abbreviation remains');
+    assert.ok(!rows[0].textContent.includes('services/auth'), 'cwd must not occupy a 2nd row line');
+    assert.equal(rows[0].querySelector('.bw-worker-sub'), null, 'worker cell is a crisp single line');
+    assert.match(rows[0].querySelector('.bw-worker-btn').getAttribute('title'), /cwd: services\/auth/, 'cwd lives in the worker tooltip');
+    assert.equal(rows[0].querySelector('.bw-worker-cell').dataset.cwd, 'services/auth', 'data-cwd preserved on the worker cell');
+    assert.equal(rows[0].querySelector('[data-ui="pixel-avatar"]').style.width, '22px', 'compact 22px avatar');
+    assert.equal(rows[0].querySelector('[data-ui="status-pill"][data-tone="rw"]').textContent.trim(), 'Full Access');
+    assert.equal(rows[1].querySelector('[data-ui="status-pill"][data-tone="ro"]').textContent.trim(), 'Read Only');
     assert.ok(rows[0].textContent.includes('stalled 3m'));
     const ctxMeter = rows[0].querySelector('[data-ui="meter-bar"]');
     assert.equal(ctxMeter.dataset.tone, 'ok');
@@ -419,14 +474,14 @@ async function main() {
     win.sushiBoard._modules.workers.render(workerData, true);
     assert.strictEqual(document.querySelector('#boardWorkers .bw-budget-input'), budgetInp, 'poll re-render must preserve live budget input');
 
-    // Opening live log drawer renders 24px PixelAvatar, RW badge, model chip, and real backend
+    // Opening live log drawer renders 24px PixelAvatar, Full Access badge, model chip, and real backend
     // `{ category: 'lifecycle', kind: 'compaction' }` entry styled as `.entry-compaction`!
     document.querySelector('#boardWorkers tr.bw-row[data-worker-id="w1"] .bw-worker-btn').click();
     await flushMicrotasks();
     await flushMicrotasks();
     assert.equal(document.getElementById('boardLogDrawer').hidden, false);
     assert.equal(document.getElementById('boardLogAvatar').querySelector('[data-ui="pixel-avatar"]').dataset.seed, 'lightning-maggot');
-    assert.equal(document.getElementById('boardLogAccessHost').textContent, 'RW');
+    assert.equal(document.getElementById('boardLogAccessHost').textContent, 'Full Access');
     const compEntry = document.querySelector('#boardLogList .entry-compaction');
     assert.ok(compEntry, 'lifecycle+kind=compaction log entry renders with .entry-compaction');
     assert.match(compEntry.textContent, /118k → 24k tok/);
@@ -781,7 +836,7 @@ async function main() {
       currentWorkers[1],
     ], true);
     assert.equal(document.getElementById('boardLogModelChip').textContent, 'Model-B-Updated');
-    assert.equal(document.getElementById('boardLogAccessHost').textContent, 'RW');
+    assert.equal(document.getElementById('boardLogAccessHost').textContent, 'Full Access');
 
     // Live streaming markdown with inline triple-backticks followed by a real fenced code block containing blank lines
     const liveMd = document.querySelector('#boardSessionLive .live-thinking .board-live-md');
@@ -809,6 +864,140 @@ async function main() {
     win.sushiBoard.show('dashboard');
   }
 
+  // 4B. Verified @bug-03 Regressions: board_settings dirty recompute, board_log live reset & catch retry,
+  //     board_create 503 offline handling, board_workers 409 refresh, and #boardCreatePane placement
+  {
+    let logMode = 'error';
+    let workerGetCount = 0;
+    const { win, document, requests, timers } = bootBoardHarness({
+      models: [{ id: 'Model-A', state: 'ready', context_length: 131072 }],
+      handlers: {
+        'GET /api/board/workers': () => {
+          workerGetCount += 1;
+          return makeResp(200, {
+            coordinator_online: true,
+            workers: [{
+              worker_id: 'w1',
+              name: 'alpha-bee-1',
+              model: 'Model-A',
+              access_mode: 'read_only',
+              state: 'running',
+              max_context_tokens: 100000,
+              context_tokens: 12000,
+              turns: 2,
+              turn_budget: 64,
+            }],
+          });
+        },
+        'GET /v1/settings': () => makeResp(200, {
+          server: { board: { default_compact_pct: { file: 90 }, default_max_turns: { file: 96 }, default_access: { file: 'read_only' } } },
+        }),
+        'GET /api/board/namer/suggest': () => makeResp(200, { name: 'cobalt-bee-3' }),
+        'POST /api/board/workers/pause': () => makeResp(409, { error: 'already paused' }),
+        'POST /api/board/workers/spawn': () => makeResp(503, { error: 'MCP offline' }),
+        'GET /api/board/workers/w1/log': () => {
+          if (logMode === 'error') return Promise.reject(new Error('transient socket reset'));
+          if (logMode === 'live') {
+            return makeResp(200, {
+              worker_id: 'w1',
+              name: 'alpha-bee-1',
+              state: 'running',
+              head: 1,
+              counts: { lifecycle: 1, tool: 0, thinking: 0, assistant: 0, board: 0, usage: 0 },
+              live: { turn: 2, thinking_text: 'Frozen paragraph 1\n\nTail fragment', assistant_text: 'Answer p1\n\nAnswer tail' },
+              entries: [{ seq: 1, ts_ms: 1700000000000, turn: 2, category: 'lifecycle', kind: 'turn_start', summary: 'started' }],
+            });
+          }
+          return makeResp(200, {
+            worker_id: 'w1',
+            name: 'alpha-bee-1',
+            state: 'running',
+            head: 1,
+            counts: { lifecycle: 1, tool: 0, thinking: 0, assistant: 0, board: 0, usage: 0 },
+            live: null,
+            entries: [{ seq: 1, ts_ms: 1700000000000, turn: 2, category: 'lifecycle', kind: 'turn_start', summary: 'started' }],
+          });
+        },
+      },
+    });
+
+    // DOM structure: #boardCreatePane is a direct child of #boardWorkersCard (NOT nested inside .card-h)
+    const createPane = document.getElementById('boardCreatePane');
+    assert.equal(createPane.parentNode?.id, 'boardWorkersCard', '#boardCreatePane must be a direct child of #boardWorkersCard');
+    assert.equal(document.querySelector('.board-workers-head #boardCreatePane'), null, '#boardCreatePane must not be nested inside .card-h');
+    assert.equal(document.getElementById('boardCreateAdvGrid').classList.contains('board-create-adv-grid'), false, 'dead board-create-adv-grid class removed');
+
+    win.sushiBoard.show('board');
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    // board_settings: editing then reverting restores dirty=false so external snapshots still sync the open form
+    win.sushiBoard.openSettings();
+    const pctInp = document.getElementById('boardSettingCompactPct');
+    assert.equal(pctInp.value, '90');
+    pctInp.value = '75';
+    pctInp.dispatchEvent({ type: 'input', bubbles: true });
+    pctInp.value = '90';
+    pctInp.dispatchEvent({ type: 'input', bubbles: true });
+    win.sushiBoard._modules.settings.applyServerSnapshot({ board_settings: { default_compact_pct: 82 } });
+    assert.equal(pctInp.value, '82', 'reverting board settings input clears dirty so external snapshot updates the form');
+    win.sushiBoard._modules.settings.close();
+
+    // board_workers: 409 conflict on Pause triggers refreshWorkers() to self-heal cached state
+    const getsBefore409 = workerGetCount;
+    const w1Row = document.querySelector('#boardWorkers tr.bw-row[data-worker-id="w1"]');
+    w1Row.querySelector('button[data-action="pause"]').click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.ok(workerGetCount > getsBefore409, '409 conflict on worker action must trigger refreshWorkers()');
+
+    // board_log: non-abort fetch error shows error notice (never blank) AND schedules retry poll
+    timers.clear();
+    w1Row.querySelector('.bw-worker-btn').click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const errNotice = document.querySelector('#boardLogList .board-log-empty');
+    assert.ok(errNotice && /Failed to load session/.test(errNotice.textContent), 'non-abort log fetch failure must show error notice');
+    assert.ok(timers.size >= 1, 'non-abort log fetch failure must still schedule next retry poll');
+
+    // Retry poll recovers with live markdown -> then live: null clears _frozenText / _tailEl
+    logMode = 'live';
+    const retryCallbacks = [...timers.values()];
+    timers.clear();
+    for (const t of retryCallbacks) t.fn();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const thinkMd = document.querySelector('#boardSessionLive .live-thinking .board-live-md');
+    const asstMd = document.querySelector('#boardSessionLive .live-assistant .board-live-md');
+    assert.ok(thinkMd && thinkMd._frozenText && thinkMd._tailEl, 'live thinking body populates _frozenText and _tailEl');
+    assert.ok(asstMd && asstMd._frozenText && asstMd._tailEl, 'live assistant body populates _frozenText and _tailEl');
+
+    logMode = 'idle';
+    const nextCallbacks = [...timers.values()];
+    timers.clear();
+    for (const t of nextCallbacks) t.fn();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(document.getElementById('boardSessionLive').hidden, true, 'live container hides when live is null');
+    assert.equal(thinkMd._frozenText, '', 'renderSessionLive(null) clears _frozenText on thinking body');
+    assert.equal(thinkMd._tailEl, null, 'renderSessionLive(null) clears _tailEl on thinking body');
+    assert.equal(asstMd._frozenText, '', 'renderSessionLive(null) clears _frozenText on assistant body');
+    assert.equal(asstMd._tailEl, null, 'renderSessionLive(null) clears _tailEl on assistant body');
+
+    // board_create: 503 on /api/board/workers/spawn calls handleAuthOrOffline and transitions Board offline
+    win.sushiBoard.openCreate();
+    await flushMicrotasks();
+    document.getElementById('boardCreateName').value = 'test-bee-1';
+    document.getElementById('boardCreatePrompt').value = 'Check layout.';
+    document.getElementById('boardCreateForm').dispatchEvent({ type: 'submit', preventDefault() {} });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(document.getElementById('boardOffline').hidden, false, 'board_create 503 must transition Board offline via handleAuthOrOffline');
+    assert.equal(document.getElementById('boardCreatePane').hidden, true, 'going offline closes #boardCreatePane');
+
+    win.sushiBoard.show('dashboard');
+  }
+
   // 5. CSS 7-size scale & dark/light token hygiene audit on .ui-* primitives and #boardPanel rules
   {
     const uiSection = stylesCss.slice(
@@ -822,6 +1011,19 @@ async function main() {
     assert.match(stylesCss, /--bg:\s*light-dark\(/, 'light-dark() tokens remain intact');
     assert.match(stylesCss, /\.ui-pane-trigger\[data-state="open"\]/, 'CollapsiblePane trigger open styling present');
     assert.match(stylesCss, /\.ui-meter\[data-tone="err"\]/, 'MeterBar error threshold styling present');
+    assert.match(stylesCss, /#boardPanel #boardWorkersCard > \.board-workers-scroll \{[^}]*scrollbar-gutter: stable/, 'workers scroll container reserves scrollbar gutter');
+    assert.match(stylesCss, /#boardPanel #boardWorkersCard > \.board-workers-scroll \{[^}]*scrollbar-width: thin/, 'workers scroll container uses thin scrollbar');
+    assert.match(stylesCss, /#boardPanel \.board-workers-scroll::-webkit-scrollbar-thumb/, 'workers scroll container styles the webkit scrollbar');
+    assert.match(stylesCss, /#boardPanel \.bw-table tbody td \{[^}]*height: 38px/, 'worker rows are compact single-line height');
+    assert.match(stylesCss, /#boardPanel \.bw-table thead th \{[^}]*position: sticky/, 'workers thead stays sticky while scrolling');
+    assert.match(stylesCss, /#boardPanel #boardWorkers \.ui-table-wrap \{[^}]*overflow: visible/, 'workers table wrapper disables inner overflow so sticky thead works');
+    assert.match(stylesCss, /#boardPanel \.board-create-pane/, 'Create Worker drawer styling present');
+    assert.doesNotMatch(stylesCss, /#boardPanel #boardWorkersCard > \.card-b \{/, 'dead shadowed #boardWorkersCard > .card-b rule removed');
+    assert.doesNotMatch(stylesCss, /\.board-create-adv \{/, 'Advanced options <details> styling removed');
+    assert.match(stylesCss, /@container \(max-width: 500px\) \{[^}]*\.vis \.histlabels span/, 'histogram alternate-label container query activates at <= 500px');
+    assert.doesNotMatch(stylesCss, /font-size:\s*\d+(?:\.\d+)?px/, 'styles.css strictly uses --fs-* 7-size type scale tokens');
+    assert.match(bodyHtml, /id="dashDot"[^>]*aria-hidden="true"/, '#dashDot has aria-hidden="true"');
+    assert.match(bodyHtml, /id="dashReqStatusPill"[^>]*><span class="dot off" aria-hidden="true"/, '#dashReqStatusPill .dot has aria-hidden="true"');
   }
 
   console.log('Web UI board (headless Node): passed (Create, Settings, Workers Table, Log compaction, 404 fallback, CSS tokens)');

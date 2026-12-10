@@ -422,7 +422,7 @@
           }
         } else {
           if (titleNode) titleNode.textContent = "No active workers yet";
-          if (subNode) subNode.textContent = "Click + Create above or spawn workers via MCP to inspect their live stream here.";
+          if (subNode) subNode.textContent = "Click + Create Worker above (or post an assignment to spawn workers via MCP) to inspect their live stream here.";
           if (pickBtn) pickBtn.hidden = true;
         }
       }
