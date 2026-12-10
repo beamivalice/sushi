@@ -124,14 +124,14 @@ pub const PlanOutcome = union(enum) {
 pub const DonorAction = struct {
     index: usize,
     /// Pass 1: idle budget headroom ceded without touching parked prefix state.
-    idle_bytes: u64,
+    idle_bytes: u64 = 0,
     /// Pass 2: budget headroom ceded after flushing parked prefix state above seal floor (D86).
-    parked_bytes: u64,
+    parked_bytes: u64 = 0,
     /// `idle_bytes + parked_bytes`.
-    total_bytes: u64,
-    budget_before: u64,
-    budget_after: u64,
-    floor_bytes: u64,
+    total_bytes: u64 = 0,
+    budget_before: u64 = 0,
+    budget_after: u64 = 0,
+    floor_bytes: u64 = 0,
 };
 
 pub const CedePlan = struct {
@@ -186,34 +186,29 @@ pub fn countPinned(entries: []const Entry, target_index: ?usize) usize {
 
 /// Collects caller indices of `.ready` pinned entries (excluding `target_index`), ordered oldest-used first then index.
 pub fn collectPinnedBlockers(entries: []const Entry, target_index: ?usize, out: []usize) usize {
+    // One collection pass into positions, one sort, then the indices in order: no per-step rescan of `entries`.
+    var pos_stack: [max_donors]usize = undefined;
+    const ranked = pos_stack[0..@min(pos_stack.len, out.len)];
     var count: usize = 0;
-    for (entries) |e| {
+    for (entries, 0..) |e, pos| {
         if (e.state != .ready or !e.pinned or isExcluded(e.index, target_index)) continue;
-        if (count >= out.len) break;
-        out[count] = e.index;
+        if (count >= ranked.len) break;
+        ranked[count] = pos;
         count += 1;
     }
-    // Insertion sort by `(last_used_ns asc, index asc)` for deterministic API output.
-    var i: usize = 1;
-    while (i < count) : (i += 1) {
-        const key_idx = out[i];
-        const key_e = findByIndex(entries, key_idx).?;
-        var j = i;
-        while (j > 0) : (j -= 1) {
-            const prev_e = findByIndex(entries, out[j - 1]).?;
-            if (prev_e.last_used_ns < key_e.last_used_ns or
-                (prev_e.last_used_ns == key_e.last_used_ns and prev_e.index <= key_e.index)) break;
-            out[j] = out[j - 1];
-        }
-        out[j] = key_idx;
-    }
+    std.sort.pdq(usize, ranked[0..count], entries, PinnedPos.before);
+    for (ranked[0..count], 0..) |pos, i| out[i] = entries[pos].index;
     return count;
 }
 
-fn findByIndex(entries: []const Entry, idx: usize) ?Entry {
-    for (entries) |e| if (e.index == idx) return e;
-    return null;
-}
+/// `(last_used_ns asc, index asc)` over entry positions: the deterministic pinned-blocker order.
+const PinnedPos = struct {
+    fn before(entries: []const Entry, a: usize, b: usize) bool {
+        if (entries[a].last_used_ns != entries[b].last_used_ns) return entries[a].last_used_ns < entries[b].last_used_ns;
+        if (entries[a].index != entries[b].index) return entries[a].index < entries[b].index;
+        return a < b;
+    }
+};
 
 /// Sums `post_cede_unseen` across remaining `.ready` entries (excluding `target_index` and any `evicted_indices`).
 pub fn sumPostCedeUnseen(entries: []const Entry, target_index: ?usize, evicted_indices: []const usize) u64 {
@@ -405,6 +400,67 @@ pub fn donorBetter(a: Entry, b: Entry) bool {
     return a.index < b.index;
 }
 
+/// The most donors one ranking holds at once: every caller's `out` buffer is far smaller (64 in the registry).
+const max_donors = 256;
+
+/// The total order donors are ranked in, keyed by position in the entry list.
+const DonorPos = struct {
+    fn before(entries: []const Entry, a: usize, b: usize) bool {
+        // Entry position last: a duplicate caller index keeps the first-seen order the bubble sort had.
+        return donorBetter(entries[a], entries[b]) or
+            (entries[a].cedable_after_parked == entries[b].cedable_after_parked and
+                entries[a].cedable_now == entries[b].cedable_now and
+                entries[a].last_used_ns == entries[b].last_used_ns and
+                entries[a].index == entries[b].index and a < b);
+    }
+};
+
+/// One donor's Pass-2 sort key: remaining parked headroom (`parked_avail` desc, LRU asc, index asc) and its slot in
+/// the ranked action list, so Pass 2 needs one sort and one walk instead of a per-take rescan.
+const ParkedSlot = struct {
+    avail: u64,
+    last_used_ns: i64,
+    index: usize,
+    slot: usize,
+
+    fn before(_: void, a: ParkedSlot, b: ParkedSlot) bool {
+        if (a.avail != b.avail) return a.avail > b.avail;
+        if (a.last_used_ns != b.last_used_ns) return a.last_used_ns < b.last_used_ns;
+        if (a.index != b.index) return a.index < b.index;
+        // Ranked slot last: the first donor in ranked order wins a full tie, as the scan did.
+        return a.slot < b.slot;
+    }
+};
+
+/// Collects the surviving `.ready` ledger donors' entry positions into `pos_stack`, best first, returning how many
+/// were kept. Only the best `keep` (the caller's `out.len`) can matter, so when the stack fills the collection is
+/// compacted in place to its best `keep` and goes on: the result is the exact top-`keep` of ALL `entries`, however
+/// many there are. The ranking is a total order, so a dropped position can never outrank a kept one. A `keep` of
+/// `max_donors` or more cannot be compacted (nothing to drop), and the donors past the first `max_donors` are ignored.
+fn collectDonors(
+    entries: []const Entry,
+    target_index: ?usize,
+    evicted_indices: []const usize,
+    keep: usize,
+    pos_stack: *[max_donors]usize,
+) usize {
+    var count: usize = 0;
+    for (entries, 0..) |e, pos| {
+        if (e.state != .ready or !e.is_ledger or e.cedable_after_parked == 0) continue;
+        if (isExcluded(e.index, target_index)) continue;
+        if (containsIndex(evicted_indices, e.index)) continue;
+        if (count == pos_stack.len) {
+            if (keep >= pos_stack.len) break;
+            std.sort.pdq(usize, pos_stack[0..count], entries, DonorPos.before);
+            count = keep;
+        }
+        pos_stack[count] = pos;
+        count += 1;
+    }
+    std.sort.pdq(usize, pos_stack[0..count], entries, DonorPos.before);
+    return count;
+}
+
 /// Collects and ranks surviving `.ready` ledger donors (`cedable_after_parked > 0`) into `out`,
 /// returning the count written. Works cleanly for arbitrary `entries.len` without heap allocation.
 pub fn rankDonors(
@@ -414,37 +470,12 @@ pub fn rankDonors(
     out: []usize,
 ) usize {
     if (out.len == 0) return 0;
-    var count: usize = 0;
-    for (entries) |e| {
-        if (e.state != .ready or !e.is_ledger or e.cedable_after_parked == 0) continue;
-        if (isExcluded(e.index, target_index)) continue;
-        if (containsIndex(evicted_indices, e.index)) continue;
-
-        if (count < out.len) {
-            out[count] = e.index;
-            count += 1;
-            // Bubble into sorted position.
-            var j = count - 1;
-            while (j > 0) : (j -= 1) {
-                const prev = findByIndex(entries, out[j - 1]).?;
-                if (!donorBetter(e, prev)) break;
-                out[j] = out[j - 1];
-                out[j - 1] = e.index;
-            }
-        } else {
-            const worst = findByIndex(entries, out[count - 1]).?;
-            if (!donorBetter(e, worst)) continue;
-            out[count - 1] = e.index;
-            var j = count - 1;
-            while (j > 0) : (j -= 1) {
-                const prev = findByIndex(entries, out[j - 1]).?;
-                if (!donorBetter(e, prev)) break;
-                out[j] = out[j - 1];
-                out[j - 1] = e.index;
-            }
-        }
-    }
-    return count;
+    // One collection pass into positions (so no `findByIndex` rescan), one sort, then the ranked indices.
+    var pos_stack: [max_donors]usize = undefined;
+    const count = collectDonors(entries, target_index, evicted_indices, out.len, &pos_stack);
+    const n = @min(count, out.len);
+    for (pos_stack[0..n], 0..) |pos, i| out[i] = entries[pos].index;
+    return n;
 }
 
 /// Plans two-pass donor ceding for `want` bytes across surviving `.ready` ledger donors:
@@ -460,53 +491,30 @@ pub fn planDonorCede(
 ) CedePlan {
     if (want == 0 or out.len == 0) return .{ .shortfall_remaining = want };
 
-    // Populate `out` in ranked donor order first (initializing zeroed actions), then run Pass 1 and Pass 2.
-    var n_donors: usize = 0;
-    for (entries) |e| {
-        if (e.state != .ready or !e.is_ledger or e.cedable_after_parked == 0) continue;
-        if (isExcluded(e.index, target_index)) continue;
-        if (containsIndex(evicted_indices, e.index)) continue;
-
-        const action: DonorAction = .{
+    // One collection pass into positions, one sort, then materialize the actions in ranked order: no per-step
+    // rescan of `entries` (was O(E^2) through `findByIndex`).
+    var pos_stack: [max_donors]usize = undefined;
+    const count = collectDonors(entries, target_index, evicted_indices, out.len, &pos_stack);
+    // Keep only the best `out.len` donors, as the buffer bounds.
+    const n_kept = @min(count, out.len);
+    const ranked = pos_stack[0..n_kept];
+    for (ranked, 0..) |pos, slot| {
+        const e = entries[pos];
+        out[slot] = .{
             .index = e.index,
-            .idle_bytes = 0,
-            .parked_bytes = 0,
-            .total_bytes = 0,
             .budget_before = e.ledger_budget,
             .budget_after = e.ledger_budget,
             .floor_bytes = e.ledger_floor,
         };
-        if (n_donors < out.len) {
-            out[n_donors] = action;
-            n_donors += 1;
-            var j = n_donors - 1;
-            while (j > 0) : (j -= 1) {
-                const prev = findByIndex(entries, out[j - 1].index).?;
-                if (!donorBetter(e, prev)) break;
-                out[j] = out[j - 1];
-                out[j - 1] = action;
-            }
-        } else {
-            const worst = findByIndex(entries, out[n_donors - 1].index).?;
-            if (!donorBetter(e, worst)) continue;
-            out[n_donors - 1] = action;
-            var j = n_donors - 1;
-            while (j > 0) : (j -= 1) {
-                const prev = findByIndex(entries, out[j - 1].index).?;
-                if (!donorBetter(e, prev)) break;
-                out[j] = out[j - 1];
-                out[j - 1] = action;
-            }
-        }
     }
+    const n_donors = n_kept;
 
+    // Pass 1: idle headroom only (no parked-state flush), in ranked donor order.
     var left = want;
     var idle_total: u64 = 0;
-    // Pass 1: idle headroom only (no parked-state flush).
-    for (out[0..n_donors]) |*act| {
+    for (out[0..n_donors], ranked[0..n_donors]) |*act, pos| {
         if (left == 0) break;
-        const e = findByIndex(entries, act.index).?;
-        const take = @min(left, e.cedable_now);
+        const take = @min(left, entries[pos].cedable_now);
         if (take == 0) continue;
         act.idle_bytes = take;
         act.total_bytes +|= take;
@@ -515,40 +523,33 @@ pub fn planDonorCede(
         idle_total +|= take;
     }
 
+    // Pass 2: flush parked prefix state above the seal floor for the remaining shortfall, visiting donors in
+    // post-Pass-1 remaining parked order (`parked_avail` desc, LRU asc, index asc) to match
+    // `model_load.cedeDonorsForLoad`'s second `collectLedgerDonors` ranking. `parked_avail` is
+    // `cedable_after_parked -| cedable_now` and does not move with Pass 1, so its order is fixed: one sort, one walk.
+    var pk_stack: [max_donors]ParkedSlot = undefined;
+    const pk = pk_stack[0..n_donors];
+    var n_avail: usize = 0;
+    for (ranked[0..n_donors], 0..) |pos, slot| {
+        const avail = entries[pos].cedable_after_parked -| entries[pos].cedable_now;
+        if (avail == 0) continue;
+        pk[n_avail] = .{
+            .avail = avail,
+            .last_used_ns = entries[pos].last_used_ns,
+            .index = entries[pos].index,
+            .slot = slot,
+        };
+        n_avail += 1;
+    }
+    std.sort.pdq(ParkedSlot, pk[0..n_avail], {}, ParkedSlot.before);
     var parked_total: u64 = 0;
-    // Pass 2: flush parked prefix state above seal floor only for remaining shortfall,
-    // visiting donors in post-Pass-1 remaining parked order (`parked_avail` desc, LRU asc, index asc)
-    // to match `model_load.cedeDonorsForLoad`'s second `collectLedgerDonors` ranking.
-    while (left > 0) {
-        var best_pos: ?usize = null;
-        var best_avail: u64 = 0;
-        var best_lru: i128 = 0;
-        var best_idx: usize = 0;
-        for (out[0..n_donors], 0..) |act, pos| {
-            if (act.parked_bytes > 0) continue;
-            const e = findByIndex(entries, act.index).?;
-            const parked_avail = e.cedable_after_parked -| e.cedable_now;
-            if (parked_avail == 0) continue;
-            const better = if (best_pos == null)
-                true
-            else if (parked_avail != best_avail)
-                parked_avail > best_avail
-            else if (e.last_used_ns != best_lru)
-                e.last_used_ns < best_lru
-            else
-                e.index < best_idx;
-            if (better) {
-                best_pos = pos;
-                best_avail = parked_avail;
-                best_lru = e.last_used_ns;
-                best_idx = e.index;
-            }
-        }
-        const pos = best_pos orelse break;
-        const take = @min(left, best_avail);
-        out[pos].parked_bytes = take;
-        out[pos].total_bytes +|= take;
-        out[pos].budget_after -|= take;
+    for (pk[0..n_avail]) |p| {
+        if (left == 0) break;
+        const take = @min(left, p.avail);
+        const act = &out[p.slot];
+        act.parked_bytes = take;
+        act.total_bytes +|= take;
+        act.budget_after -|= take;
         left -= take;
         parked_total +|= take;
     }

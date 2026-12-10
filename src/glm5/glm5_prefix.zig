@@ -460,6 +460,18 @@ fn tierRows(rows: ?MlaRows) ?prefix_arch.Rows {
     return if (rows) |r| prefix_arch.Rows.ofName("glm5", r) else null;
 }
 
+/// A `(position, bytes)` checkpoint pair, priced with the bytes of every checkpoint at or below it.
+const PricedPair = struct {
+    pos: usize,
+    cum: u64,
+    at: usize,
+
+    fn before(_: void, a: PricedPair, b: PricedPair) bool {
+        if (a.pos != b.pos) return a.pos < b.pos;
+        return a.at < b.at;
+    }
+};
+
 /// The MLA rows (a checkpoint position) a GLM commit keeps, chosen before anything is copied.
 /// `budget` 0 keeps every row. A RAM tier keeps the rows, its checkpoints and the window within
 /// `budget`, as `commitImpl`'s trim does, shedding checkpoints to fit; the SSD tier (`disk`)
@@ -507,16 +519,47 @@ pub fn glmCommitLenFor(
         }
         return null;
     }
+    // Unsorted: one sort of `(pos, bytes)` pairs prices every distinct position once, then a linear walk over the
+    // original indices answers exactly what the O(K^2) rescan did: the first (highest) original index under `newest`
+    // whose position and every checkpoint at or below it fit. Only checkpoints under `newest` can matter, so the rest
+    // never enter the buffers.
+    var pair_buf: [pc.HotPrefixCache.SHED_SIM_MAX]PricedPair = undefined;
+    var cum_at: [pc.HotPrefixCache.SHED_SIM_MAX]u64 = undefined;
+    if (positions.len > pair_buf.len) {
+        // Too many checkpoints for the stack buffers (`glmLenFor` never passes this many, but this is `pub`): the exact
+        // O(K^2) scan, no buffers.
+        var k = positions.len;
+        while (k > 0) {
+            k -= 1;
+            const p = positions[k];
+            if (p >= newest) continue;
+            var cum: u64 = 0;
+            for (positions, cp_bytes) |q, b| {
+                if (q <= p) cum += b;
+            }
+            if (@as(u64, p) * row_bytes + cum <= budget) return p;
+        }
+        return null;
+    }
+    var n: usize = 0;
+    for (positions, cp_bytes, 0..) |q, b, idx| {
+        if (q >= newest) continue;
+        pair_buf[n] = .{ .pos = q, .cum = b, .at = idx };
+        n += 1;
+    }
+    std.sort.pdq(PricedPair, pair_buf[0..n], {}, PricedPair.before);
+    // `cum_at` becomes the bytes of every checkpoint at or below `pos`: one ascending pass over the equal positions.
+    var running: u64 = 0;
+    var i: usize = 0;
+    while (i < n) {
+        var j = i;
+        while (j < n and pair_buf[j].pos == pair_buf[i].pos) : (j += 1) running += pair_buf[j].cum;
+        while (i < j) : (i += 1) cum_at[pair_buf[i].at] = running;
+    }
     var k = positions.len;
     while (k > 0) {
         k -= 1;
-        if (positions[k] < newest) {
-            var total: u64 = @as(u64, positions[k]) * row_bytes;
-            for (positions, cp_bytes) |q, b| {
-                if (q <= positions[k]) total += b;
-            }
-            if (total <= budget) return positions[k];
-        }
+        if (positions[k] < newest and @as(u64, positions[k]) * row_bytes + cum_at[k] <= budget) return positions[k];
     }
     return null;
 }
@@ -549,7 +592,7 @@ pub fn glmLenFor(self: *const pc.HotPrefixCache, cps: []const SSMCheckpoint, off
     // Beside an SSD tier the hot entry keeps only its newest checkpoints, so only those are priced.
     if (!disk and budget > 0 and newest > 0 and self.capturesLiveForDisk()) {
         var kept: u64 = 0;
-        for (byte_buf[cps.len -| checkpoint_hot_kept .. cps.len]) |b| kept += b;
+        for (byte_buf[cps.len -| checkpoint_hot_kept..cps.len]) |b| kept += b;
         if (@as(u64, newest) * row_bytes + kept + window_bytes <= budget) return newest;
     }
     return glmCommitLenFor(self.cp_thin, budget, disk, newest, row_bytes, window_bytes, pos_buf[0..cps.len], byte_buf[0..cps.len]);
@@ -984,6 +1027,49 @@ test "a commit copies MLA rows only through its newest checkpoint" {
     try testing.expectEqual(@as(usize, 8192), commitRows(&.{ cp(2048), cp(8192), cp(4096) }, 9000));
     // A prefill cancelled below its newest checkpoint cannot copy rows it never forwarded.
     try testing.expectEqual(@as(usize, 100), commitRows(&.{cp(128)}, 103));
+}
+
+test "S5 glmCommitLenFor(disk=true): unsorted checkpoint lists past the stack buffers fall back to the exact scan" {
+    // Reference: the first (highest) original index under `newest` whose position and every checkpoint at or below it fit.
+    const ref = struct {
+        fn run(budget: u64, newest: usize, row_bytes: u64, window_bytes: u64, positions: []const usize, cp_bytes: []const u64) ?usize {
+            var total_le: u64 = 0;
+            for (positions, cp_bytes) |q, b| {
+                if (q <= newest) total_le += b;
+            }
+            if (@as(u64, newest) * row_bytes + window_bytes + total_le <= budget) return newest;
+            var k = positions.len;
+            while (k > 0) {
+                k -= 1;
+                if (positions[k] >= newest) continue;
+                var cum: u64 = 0;
+                for (positions, cp_bytes) |q, b| {
+                    if (q <= positions[k]) cum += b;
+                }
+                if (@as(u64, positions[k]) * row_bytes + cum <= budget) return positions[k];
+            }
+            return null;
+        }
+    }.run;
+
+    const row_bytes: u64 = 16;
+    const lens = [_]usize{ pc.HotPrefixCache.SHED_SIM_MAX, pc.HotPrefixCache.SHED_SIM_MAX + 1, 200, 1000 };
+    inline for (lens) |n| {
+        var pos: [n]usize = undefined;
+        var bytes: [n]u64 = undefined;
+        // A stride-coprime permutation of the positions, with some duplicates, so the list is unsorted.
+        for (0..n) |i| {
+            pos[i] = (((i * 7919) % n) / 2 + 1) * 64;
+            bytes[i] = 512 + @as(u64, i % 13) * 101;
+        }
+        const newest: usize = (n / 2 + 4) * 64;
+        for ([_]u64{ 1, 20_000, 200_000, 1_000_000, 3_000_000, 10_000_000 }) |budget| {
+            try testing.expectEqual(
+                ref(budget, newest, row_bytes, 4096, &pos, &bytes),
+                glmCommitLenFor(.min_span, budget, true, newest, row_bytes, 4096, &pos, &bytes),
+            );
+        }
+    }
 }
 
 test "the request-grid hooks answer the generator's grid, and a slot without a request restores anywhere" {

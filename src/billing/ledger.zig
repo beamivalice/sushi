@@ -83,6 +83,9 @@ pub const Ledger = struct {
         unseen: std.atomic.Value(u64) = .init(0),
         /// True once `holdWhole` has published this ledger into `unseen_total`; cleared on `letGo`.
         held_whole: std.atomic.Value(bool) = .init(false),
+        /// Count of `release` calls that asked for more bytes than their line held. Each is clamped to what the line
+        /// held, so a mis-sized release can never wrap `total` or `by_line` and brick admission.
+        release_underflows: std.atomic.Value(u64) = .init(0),
     };
 
     mut: Mutable align(2 * std.atomic.cache_line) = .{},
@@ -184,19 +187,30 @@ pub const Ledger = struct {
         l.storeTotal(have);
     }
 
-    /// Gives back what a `reserve` committed, once the owner has freed it.
+    /// Gives back what a `reserve` committed, once the owner has freed it. A release larger than the line holds is
+    /// clamped to what it holds (and counted in `release_underflows`): no arithmetic here can wrap `u64` past zero.
     pub fn release(l: *Ledger, line: Line, bytes: u64) void {
         const odd = l.writeLock();
-        defer l.writeUnlock(odd);
         const idx = @backingInt(line);
         const prev_line = l.mut.by_line[idx].load(.monotonic);
-        std.debug.assert(prev_line >= bytes);
         const prev_total = l.mut.total.load(.monotonic);
-        std.debug.assert(prev_total >= bytes);
-        const next_line = prev_line - bytes;
-        l.mut.by_line[idx].store(next_line, .seq_cst);
-        l.mut.total.store(prev_total - bytes, .seq_cst);
-        if (line == .state) l.dropLiveSeenLocked(bytes, next_line);
+        const actual = @min(prev_line, bytes);
+        if (actual != bytes) _ = l.mut.release_underflows.fetchAdd(1, .monotonic);
+        l.mut.by_line[idx].store(prev_line - actual, .seq_cst);
+        l.storeTotal(prev_total -| actual);
+        if (line == .state) l.dropLiveSeenLocked(actual, prev_line - actual);
+        l.writeUnlock(odd);
+        // Never do stderr I/O under the seqlock's spinlock: readers and other writers spin on it.
+        if (actual != bytes) {
+            std.log.warn("ledger: release of {d} on line {s} exceeds its {d} held; giving back {d}", .{
+                bytes, @tagName(line), prev_line, actual,
+            });
+        }
+    }
+
+    /// How many `release` calls asked for more than their line held.
+    pub fn releaseUnderflows(l: *const Ledger) u64 {
+        return l.mut.release_underflows.load(.monotonic);
     }
 
     /// Bytes already held go under `to` as `bytes`, the lines in `from` given back, in one step: a request's end parks
