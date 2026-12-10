@@ -174,8 +174,8 @@ pub const NativeWorker = struct {
     // Mailbox (`mailbox_mu` -> `tel.mu` lock order; never reversed).
     mailbox_mu: std.Io.Mutex = .init,
     mailbox_cv: std.Io.Condition = .init,
-    steer_queue: std.ArrayList(QueuedPrompt) = .empty,
-    follow_up_queue: std.ArrayList(QueuedPrompt) = .empty,
+    steer_queue: std.Deque(QueuedPrompt) = .empty,
+    follow_up_queue: std.Deque(QueuedPrompt) = .empty,
     abort_requested: bool = false,
     pause_requested: bool = false,
     is_paused: bool = false,
@@ -267,7 +267,7 @@ pub const NativeWorker = struct {
             .compact_timeout_sec = init_compact_timeout,
             .abort_pipe = abort_pipe,
         };
-        self.follow_up_queue.append(allocator, .{ .text = init_prompt }) catch |err| {
+        self.follow_up_queue.pushBack(allocator, .{ .text = init_prompt }) catch |err| {
             // Cleanup handled by outer errdefers; `follow_up_queue` has 0 items.
             return err;
         };
@@ -344,16 +344,27 @@ pub const NativeWorker = struct {
         }
     }
 
+    /// Frees the owned prompt texts of a queue (both are `std.Deque`, so items are indexed via `at`).
+    fn freeQueuedTexts(self: *NativeWorker, queue: *std.Deque(QueuedPrompt)) void {
+        var it = queue.iterator();
+        while (it.next()) |m| self.allocator.free(m.text);
+    }
+
+    /// Frees every queued prompt text and empties the queue, keeping its capacity.
+    fn clearQueuedTexts(self: *NativeWorker, queue: *std.Deque(QueuedPrompt)) void {
+        while (queue.popFront()) |m| self.allocator.free(m.text);
+    }
+
     pub fn queuedSteers(self: *NativeWorker) usize {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
-        return self.steer_queue.items.len;
+        return self.steer_queue.len;
     }
 
     pub fn queuedFollowUps(self: *NativeWorker) usize {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
-        return self.follow_up_queue.items.len;
+        return self.follow_up_queue.len;
     }
 
     fn enqueueDirectCommand(self: *NativeWorker, message: []const u8, is_steer: bool) ![]u8 {
@@ -380,7 +391,7 @@ pub const NativeWorker = struct {
             const queue = if (is_steer) &self.steer_queue else &self.follow_up_queue;
             try queue.ensureUnusedCapacity(self.allocator, 1);
 
-            queue.appendAssumeCapacity(.{ .text = msg_owned.? });
+            queue.pushBackAssumeCapacity(.{ .text = msg_owned.? });
             msg_owned = null;
             self.cmd_seq = next_seq;
             turn_snap = self.tel.turns;
@@ -471,10 +482,10 @@ pub const NativeWorker = struct {
             push_steer = (outcome == .steered) or (self.tel.state == .paused and mode != .follow_up);
             if (push_steer) {
                 try self.steer_queue.ensureUnusedCapacity(self.allocator, 1);
-                self.steer_queue.appendAssumeCapacity(item);
+                self.steer_queue.pushBackAssumeCapacity(item);
             } else {
                 try self.follow_up_queue.ensureUnusedCapacity(self.allocator, 1);
-                self.follow_up_queue.appendAssumeCapacity(item);
+                self.follow_up_queue.pushBackAssumeCapacity(item);
                 if (outcome == .woken) {
                     self.tel.setStateLocked(.running);
                     self.tel.run_had_error = false;
@@ -551,7 +562,7 @@ pub const NativeWorker = struct {
             self.tel.max_turns = new_max;
             self.tel.turn_budget = new_budget;
             if (should_resume) {
-                self.follow_up_queue.appendAssumeCapacity(.{ .text = wake_msg.? });
+                self.follow_up_queue.pushBackAssumeCapacity(.{ .text = wake_msg.? });
                 wake_msg = null;
                 self.tel.burst_turns = 0;
                 self.tel.setStateLocked(.running);
@@ -719,10 +730,8 @@ pub const NativeWorker = struct {
         self.is_paused = false;
         self.resume_requested = false;
         self.compact_requested = false;
-        for (self.steer_queue.items) |m| self.allocator.free(m.text);
-        self.steer_queue.clearRetainingCapacity();
-        for (self.follow_up_queue.items) |m| self.allocator.free(m.text);
-        self.follow_up_queue.clearRetainingCapacity();
+        self.clearQueuedTexts(&self.steer_queue);
+        self.clearQueuedTexts(&self.follow_up_queue);
         self.cmd_seq += 1;
         const seq = self.cmd_seq;
         self.mailbox_mu.unlock(self.io);
@@ -786,9 +795,9 @@ pub const NativeWorker = struct {
         self.terminateAndJoin();
         _ = std.c.close(self.abort_pipe[0]);
         _ = std.c.close(self.abort_pipe[1]);
-        for (self.steer_queue.items) |m| a.free(m.text);
+        self.freeQueuedTexts(&self.steer_queue);
         self.steer_queue.deinit(a);
-        for (self.follow_up_queue.items) |m| a.free(m.text);
+        self.freeQueuedTexts(&self.follow_up_queue);
         self.follow_up_queue.deinit(a);
         a.free(self.worker_id);
         a.free(self.worker_name);
@@ -866,22 +875,22 @@ pub const NativeWorker = struct {
     pub fn popNextSteer(self: *NativeWorker) ?QueuedPrompt {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
-        if (self.steer_queue.items.len == 0) return null;
-        return self.steer_queue.orderedRemove(0);
+        return self.steer_queue.popFront();
     }
 
     pub fn popNextFollowUp(self: *NativeWorker) ?QueuedPrompt {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
-        if (self.follow_up_queue.items.len == 0) return null;
-        return self.follow_up_queue.orderedRemove(0);
+        return self.follow_up_queue.popFront();
     }
 
     fn queuedBoardSeqLocked(self: *NativeWorker, seq: u64, clear_gen: u64) ?DeliverOutcome {
-        for (self.steer_queue.items) |m| {
+        var steer_it = self.steer_queue.iterator();
+        while (steer_it.next()) |m| {
             if (m.board_seq) |s| if (s == seq and m.board_clear_gen == clear_gen) return .steered;
         }
-        for (self.follow_up_queue.items) |m| {
+        var follow_it = self.follow_up_queue.iterator();
+        while (follow_it.next()) |m| {
             if (m.board_seq) |s| if (s == seq and m.board_clear_gen == clear_gen) return .queued;
         }
         return null;
@@ -892,34 +901,35 @@ pub const NativeWorker = struct {
         const cur_gen = self.last_board_clear_gen;
         var pruned: usize = 0;
 
-        var i: usize = 0;
-        while (i < self.steer_queue.items.len) {
-            const m = self.steer_queue.items[i];
+        // Both queues are `std.Deque` (no `removeAt`), so stale entries are dropped by draining
+        // the front and pushing back the survivors. Order is preserved and capacity never grows
+        // (each pop frees a slot before its push).
+        var steer_len = self.steer_queue.len;
+        while (steer_len > 0) : (steer_len -= 1) {
+            const m = self.steer_queue.popFront() orelse break;
             if (m.board_seq) |s| {
                 const is_stale = (m.board_clear_gen < cur_gen) or (m.board_clear_gen == cur_gen and s <= seen);
                 if (is_stale) {
                     self.allocator.free(m.text);
-                    _ = self.steer_queue.orderedRemove(i);
                     pruned += 1;
                     continue;
                 }
             }
-            i += 1;
+            self.steer_queue.pushBackAssumeCapacity(m);
         }
 
-        i = 0;
-        while (i < self.follow_up_queue.items.len) {
-            const m = self.follow_up_queue.items[i];
+        var follow_len = self.follow_up_queue.len;
+        while (follow_len > 0) : (follow_len -= 1) {
+            const m = self.follow_up_queue.popFront() orelse break;
             if (m.board_seq) |s| {
                 const is_stale = (m.board_clear_gen < cur_gen) or (m.board_clear_gen == cur_gen and s <= seen);
                 if (is_stale) {
                     self.allocator.free(m.text);
-                    _ = self.follow_up_queue.orderedRemove(i);
                     pruned += 1;
                     continue;
                 }
             }
-            i += 1;
+            self.follow_up_queue.pushBackAssumeCapacity(m);
         }
 
         return pruned;
@@ -1392,13 +1402,13 @@ pub const NativeWorker = struct {
                     continue;
                 }
                 _ = self.pruneStaleBoardMailboxLocked();
-                if (self.steer_queue.items.len > 0) {
-                    next_prompt = self.steer_queue.orderedRemove(0);
+                if (self.steer_queue.len > 0) {
+                    next_prompt = self.steer_queue.popFront();
                     self.resume_requested = false;
                     break;
                 }
-                if (self.follow_up_queue.items.len > 0) {
-                    next_prompt = self.follow_up_queue.orderedRemove(0);
+                if (self.follow_up_queue.len > 0) {
+                    next_prompt = self.follow_up_queue.popFront();
                     self.resume_requested = false;
                     break;
                 }
@@ -1506,7 +1516,7 @@ pub const NativeWorker = struct {
                 if (!has_budget) {
                     self.mailbox_mu.lockUncancelable(self.io);
                     _ = self.pruneStaleBoardMailboxLocked();
-                    const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
+                    const has_queued = self.steer_queue.len > 0 or self.follow_up_queue.len > 0;
                     self.tel.mu.lockUncancelable(self.io);
                     if (burst_turns < self.tel.turn_budget) {
                         self.tel.mu.unlock(self.io);
@@ -1978,11 +1988,11 @@ pub const NativeWorker = struct {
                         self.tel.mu.lockUncancelable(self.io);
                         const max_steer_budget = @max(self.tel.turn_budget, extendTurnBudget(self.tel.turn_budget, self.tel.max_turns));
                         self.tel.mu.unlock(self.io);
-                        if (self.steer_queue.items.len == 0 or burst_turns >= max_steer_budget) {
+                        if (self.steer_queue.len == 0 or burst_turns >= max_steer_budget) {
                             self.mailbox_mu.unlock(self.io);
                             break;
                         }
-                        const steer_item = self.steer_queue.orderedRemove(0);
+                        const steer_item = self.steer_queue.popFront().?;
                         self.mailbox_mu.unlock(self.io);
                         steered_any = true;
                         if (steer_item.board_seq) |bs| self.recordDeliveredBoardSeq(bs, steer_item.board_clear_gen);
@@ -2069,14 +2079,14 @@ pub const NativeWorker = struct {
                     break :burst;
                 }
                 _ = self.pruneStaleBoardMailboxLocked();
-                if (self.steer_queue.items.len > 0) {
+                if (self.steer_queue.len > 0) {
                     self.tel.mu.lockUncancelable(self.io);
                     const next_budget = @max(self.tel.turn_budget, extendTurnBudget(self.tel.turn_budget, self.tel.max_turns));
                     const can_continue = burst_turns < next_budget;
                     if (can_continue) self.tel.turn_budget = next_budget;
                     self.tel.mu.unlock(self.io);
                     if (can_continue) {
-                        const sm = self.steer_queue.orderedRemove(0);
+                        const sm = self.steer_queue.popFront().?;
                         self.mailbox_mu.unlock(self.io);
                         if (sm.board_seq) |bs| self.recordDeliveredBoardSeq(bs, sm.board_clear_gen);
                         history.append(a, .{ .user = sm.text }) catch a.free(sm.text);
@@ -2086,8 +2096,8 @@ pub const NativeWorker = struct {
                     self.mailbox_mu.unlock(self.io);
                     continue;
                 }
-                if (self.follow_up_queue.items.len > 0) {
-                    const fm = self.follow_up_queue.orderedRemove(0);
+                if (self.follow_up_queue.len > 0) {
+                    const fm = self.follow_up_queue.popFront().?;
                     self.tel.mu.lockUncancelable(self.io);
                     self.tel.burst_turns = 0;
                     self.tel.turn_budget = self.max_turns;
@@ -2374,7 +2384,7 @@ pub const NativeWorker = struct {
     fn settleWatchdogExhausted(self: *NativeWorker, turn_no: u64) void {
         self.mailbox_mu.lockUncancelable(self.io);
         _ = self.pruneStaleBoardMailboxLocked();
-        const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
+        const has_queued = self.steer_queue.len > 0 or self.follow_up_queue.len > 0;
         self.tel.mu.lockUncancelable(self.io);
         self.tel.thinking_chars = 0;
         self.tel.clearLiveThinkingLocked();
@@ -2402,7 +2412,7 @@ pub const NativeWorker = struct {
         self.mailbox_mu.lockUncancelable(self.io);
         self.abort_requested = false;
         _ = self.pruneStaleBoardMailboxLocked();
-        const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
+        const has_queued = self.steer_queue.len > 0 or self.follow_up_queue.len > 0;
         self.tel.mu.lockUncancelable(self.io);
         const turn_snap = self.tel.turns;
         self.tel.thinking_chars = 0;
@@ -2433,7 +2443,7 @@ pub const NativeWorker = struct {
     fn settleErrorMessage(self: *NativeWorker, msg: []const u8) void {
         self.mailbox_mu.lockUncancelable(self.io);
         _ = self.pruneStaleBoardMailboxLocked();
-        const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
+        const has_queued = self.steer_queue.len > 0 or self.follow_up_queue.len > 0;
         self.tel.mu.lockUncancelable(self.io);
         const turn_snap = self.tel.turns;
         self.tel.thinking_chars = 0;

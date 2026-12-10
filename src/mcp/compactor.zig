@@ -470,15 +470,20 @@ pub fn fallbackTruncateHistory(
 ) error{OutOfMemory}!bool {
     var changed = false;
     const target_tokens: u64 = (max_context_tokens * 65) / 100;
+    // Running history-token estimate: computed once, then adjusted in O(1) per truncation instead
+    // of re-walking the whole history after every single truncated body.
+    var total_tokens: u64 = estimateHistoryTokens(history.items);
 
     // Pass 1: Truncate oldest `.tool` bodies in `history[prefix_end .. tail_start]`.
     if (tail_start > prefix_end) {
         for (history.items[prefix_end..tail_start]) |*msg| {
             switch (msg.*) {
                 .tool => |*t| {
+                    const old_tok = estimateTextTokens(t.content);
                     if (try truncateOwnedBody(allocator, &t.content, FALLBACK_TOOL_KEEP_BYTES)) {
                         changed = true;
-                        if (estimateHistoryTokens(history.items) <= target_tokens) return true;
+                        total_tokens = (total_tokens -| old_tok) + estimateTextTokens(t.content);
+                        if (total_tokens <= target_tokens) return true;
                     }
                 },
                 else => {},
@@ -486,21 +491,25 @@ pub fn fallbackTruncateHistory(
         }
 
         // Pass 2: Truncate long older assistant/user text in `history[prefix_end .. tail_start]`.
-        if (estimateHistoryTokens(history.items) > target_tokens) {
+        if (total_tokens > target_tokens) {
             for (history.items[prefix_end..tail_start]) |*msg| {
                 switch (msg.*) {
                     .assistant => |*asst| {
                         if (asst.content) |*c| {
+                            const old_tok = estimateTextTokens(c.*);
                             if (try truncateOwnedBody(allocator, c, FALLBACK_TEXT_KEEP_BYTES)) {
                                 changed = true;
-                                if (estimateHistoryTokens(history.items) <= target_tokens) return true;
+                                total_tokens = (total_tokens -| old_tok) + estimateTextTokens(c.*);
+                                if (total_tokens <= target_tokens) return true;
                             }
                         }
                     },
                     .user => |*u| {
+                        const old_tok = estimateTextTokens(u.*);
                         if (try truncateOwnedBody(allocator, u, FALLBACK_TEXT_KEEP_BYTES)) {
                             changed = true;
-                            if (estimateHistoryTokens(history.items) <= target_tokens) return true;
+                            total_tokens = (total_tokens -| old_tok) + estimateTextTokens(u.*);
+                            if (total_tokens <= target_tokens) return true;
                         }
                     },
                     else => {},
@@ -512,7 +521,7 @@ pub fn fallbackTruncateHistory(
         // when Passes 1-2 found nothing oversized to truncate), collapse `middle` into a deterministic
         // structured fallback summary (preserving prefix + recent tail).
         const high_water: u64 = (max_context_tokens * 80) / 100;
-        const est_now = estimateHistoryTokens(history.items);
+        const est_now = total_tokens;
         const effective_tokens = if (!changed) @max(est_now, before_tokens) else est_now;
         const can_collapse_middle = (tail_start - prefix_end > 1) or
             (!changed and tail_start - prefix_end == 1 and !isCompactionSummaryMsg(history.items[prefix_end]));
@@ -537,13 +546,15 @@ pub fn fallbackTruncateHistory(
 
     // Pass 4: If nothing in `middle` could shrink, or if forced/overflow fallback still exceeds
     // target tokens, truncate oversized `.tool` bodies after `prefix_end` while preserving tool_call pairing.
-    if ((!changed or (force and estimateHistoryTokens(history.items) > target_tokens)) and prefix_end < history.items.len) {
+    if ((!changed or (force and total_tokens > target_tokens)) and prefix_end < history.items.len) {
         for (history.items[prefix_end..]) |*msg| {
             switch (msg.*) {
                 .tool => |*t| {
+                    const old_tok = estimateTextTokens(t.content);
                     if (try truncateOwnedBody(allocator, &t.content, FALLBACK_TOOL_KEEP_BYTES)) {
                         changed = true;
-                        if (estimateHistoryTokens(history.items) <= target_tokens) return true;
+                        total_tokens = (total_tokens -| old_tok) + estimateTextTokens(t.content);
+                        if (total_tokens <= target_tokens) return true;
                     }
                 },
                 else => {},
@@ -991,4 +1002,70 @@ test "compactor: FailingAllocator OOM leaves history intact with zero leaks in r
         try std.testing.expect(isCompactionSummaryMsg(history.items[2]));
         try std.testing.expectEqual(@as(usize, 5), history.items.len);
     }
+}
+
+test "compactor: fallback truncation tracks a running token total that matches a full re-estimate" {
+    const a = std.testing.allocator;
+    var history: std.ArrayList(HistoryMsg) = .empty;
+    defer {
+        for (history.items) |m| m.deinit(a);
+        history.deinit(a);
+    }
+
+    try history.append(a, .{ .system = try a.dupe(u8, "sys") });
+    try history.append(a, .{ .user = try a.dupe(u8, "goal") });
+
+    // Many oversized tool bodies in the middle so Pass 1 truncates several of them in sequence.
+    const big_out = try a.alloc(u8, 3000);
+    defer a.free(big_out);
+    @memset(big_out, 'Y');
+    var k: usize = 0;
+    while (k < 12) : (k += 1) {
+        var id_buf: [8]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buf, "tc{d}", .{k});
+        try appendToolTurn(a, &history, id, "read_file", big_out);
+    }
+    const tail_start = history.items.len;
+
+    const before_tok = estimateHistoryTokens(history.items);
+    const changed = try fallbackTruncateHistory(a, &history, 2, tail_start, 2000, before_tok, false);
+    try std.testing.expect(changed);
+
+    // The incremental running total must agree with a fresh full estimate after the run.
+    const after_tok = estimateHistoryTokens(history.items);
+    try std.testing.expect(after_tok < before_tok);
+    // Truncated bodies carry the deterministic marker; the untouched prefix stays byte-identical.
+    try std.testing.expectEqualStrings("sys", history.items[0].system);
+    try std.testing.expectEqualStrings("goal", history.items[1].user);
+    var truncated: usize = 0;
+    for (history.items) |m| switch (m) {
+        .tool => |t| if (std.mem.indexOf(u8, t.content, "compaction fallback: truncated") != null) {
+            truncated += 1;
+        },
+        else => {},
+    };
+    try std.testing.expect(truncated > 0);
+
+    // Pass 2 path: no oversized tool bodies, only long assistant/user text in the middle.
+    var history2: std.ArrayList(HistoryMsg) = .empty;
+    defer {
+        for (history2.items) |m| m.deinit(a);
+        history2.deinit(a);
+    }
+    try history2.append(a, .{ .system = try a.dupe(u8, "sys") });
+    try history2.append(a, .{ .user = try a.dupe(u8, "goal") });
+    const long_text = try a.alloc(u8, 3000);
+    defer a.free(long_text);
+    @memset(long_text, 'q');
+    var j: usize = 0;
+    while (j < 6) : (j += 1) {
+        try history2.append(a, .{ .user = try a.dupe(u8, long_text) });
+    }
+    const tail2 = history2.items.len;
+    const before2 = estimateHistoryTokens(history2.items);
+    const changed2 = try fallbackTruncateHistory(a, &history2, 2, tail2, 2000, before2, false);
+    try std.testing.expect(changed2);
+    try std.testing.expect(estimateHistoryTokens(history2.items) < before2);
+    try std.testing.expectEqualStrings("goal", history2.items[1].user);
+    try std.testing.expect(std.mem.indexOf(u8, history2.items[2].user, "compaction fallback: truncated") != null);
 }

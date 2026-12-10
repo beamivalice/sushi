@@ -300,6 +300,8 @@ pub const Telemetry = struct {
     latest_assistant_text: std.ArrayList(u8) = .empty,
     stream_text_buf: std.ArrayList(u8) = .empty,
     live_thinking_buf: std.ArrayList(u8) = .empty,
+    /// Head offset into `live_thinking_buf` marking the start of the live window.
+    live_thinking_start: usize = 0,
     recent_events: std.ArrayList([]u8) = .empty,
     stderr_tail: std.ArrayList(u8) = .empty,
     log: std.atomic.Value(?*worker_log.WorkerLog) = .init(null),
@@ -453,40 +455,58 @@ pub const Telemetry = struct {
     }
 
     /// Maintains a UTF-8-safe rolling tail (up to `MAX_LIVE_STREAM_BYTES = 16 KiB`) of in-progress thinking text.
+    ///
+    /// Appends land at the buffer tail and the window is advanced with the `live_thinking_start`
+    /// head offset, so a per-delta append costs only the append instead of a 16 KiB `memmove`.
+    /// The buffer is compacted back to `start = 0` only once it reaches 2x the window, which
+    /// amortizes the move to roughly one copy per 16 KiB of streamed text.
     pub fn appendLiveThinkingLocked(self: *Telemetry, chunk: []const u8) void {
         const cap = worker_log.MAX_LIVE_STREAM_BYTES;
         if (chunk.len == 0) return;
         if (chunk.len >= cap) {
             self.live_thinking_buf.clearRetainingCapacity();
+            self.live_thinking_start = 0;
             const tail = worker_log.tailUtf8(chunk, cap);
             self.live_thinking_buf.appendSlice(self.allocator, tail) catch {};
             return;
         }
-        if (self.live_thinking_buf.items.len + chunk.len > cap) {
-            const excess = self.live_thinking_buf.items.len + chunk.len - cap;
-            var keep_from = excess;
-            while (keep_from < self.live_thinking_buf.items.len and
-                (self.live_thinking_buf.items[keep_from] & 0xC0) == 0x80) : (keep_from += 1)
-            {}
-            const remaining = self.live_thinking_buf.items.len - keep_from;
+        const tail_off = self.live_thinking_start;
+        self.live_thinking_buf.appendSlice(self.allocator, chunk) catch {};
+        const live_len = self.live_thinking_buf.items.len - tail_off;
+        if (live_len <= cap) return;
+
+        // Drop whole UTF-8 sequences only: advance the window start past continuation bytes.
+        var start = tail_off + (live_len - cap);
+        const items = self.live_thinking_buf.items;
+        while (start < items.len and (items[start] & 0xC0) == 0x80) : (start += 1) {}
+        self.live_thinking_start = start;
+
+        if (items.len >= 2 * cap) {
+            const remaining = items.len - start;
             if (remaining > 0) {
-                std.mem.copyForwards(u8, self.live_thinking_buf.items[0..remaining], self.live_thinking_buf.items[keep_from..]);
+                std.mem.copyForwards(u8, items[0..remaining], items[start..]);
             }
             self.live_thinking_buf.shrinkRetainingCapacity(remaining);
+            self.live_thinking_start = 0;
         }
-        self.live_thinking_buf.appendSlice(self.allocator, chunk) catch {};
     }
 
     pub fn clearLiveThinkingLocked(self: *Telemetry) void {
         self.live_thinking_buf.clearRetainingCapacity();
+        self.live_thinking_start = 0;
     }
 
     pub fn thinkingPreviewLocked(self: *const Telemetry) []const u8 {
-        return worker_log.tailUtf8(self.live_thinking_buf.items, worker_log.MAX_THINKING_PREVIEW_BYTES);
+        return worker_log.tailUtf8(self.liveThinkingLocked(), worker_log.MAX_THINKING_PREVIEW_BYTES);
     }
 
     pub fn liveThinkingTextLocked(self: *const Telemetry) []const u8 {
-        return worker_log.tailUtf8(self.live_thinking_buf.items, worker_log.MAX_LIVE_STREAM_BYTES);
+        return worker_log.tailUtf8(self.liveThinkingLocked(), worker_log.MAX_LIVE_STREAM_BYTES);
+    }
+
+    /// The live thinking window (`items[start..]`) without any further truncation.
+    pub fn liveThinkingLocked(self: *const Telemetry) []const u8 {
+        return self.live_thinking_buf.items[self.live_thinking_start..];
     }
 
     pub fn liveAssistantTextLocked(self: *const Telemetry) []const u8 {
@@ -758,4 +778,46 @@ test "worker_types: active time stopwatch accumulates only while running" {
     try std.testing.expectEqual(@as(u64, 0), skew.activeSecLocked());
     skew.setStateLocked(.idle);
     try std.testing.expectEqual(@as(u64, 0), skew.active_ms);
+}
+
+test "worker_types: live thinking window keeps only the UTF-8-safe tail" {
+    var tel: Telemetry = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer tel.deinit();
+    const cap = worker_log.MAX_LIVE_STREAM_BYTES;
+
+    tel.appendLiveThinkingLocked("hello");
+    try std.testing.expectEqualStrings("hello", tel.liveThinkingTextLocked());
+    try std.testing.expectEqualStrings("hello", tel.thinkingPreviewLocked());
+    try std.testing.expectEqual(@as(usize, 0), tel.live_thinking_start);
+
+    // Stream 8x cap in 1 KiB deltas: the window must stay bounded and the buffer < 2x cap + 1 delta.
+    var chunk: [1024]u8 = undefined;
+    @memset(&chunk, 'a');
+    for (0..8 * 16) |_| {
+        tel.appendLiveThinkingLocked(&chunk);
+        try std.testing.expect(tel.liveThinkingLocked().len <= cap);
+        try std.testing.expect(tel.live_thinking_buf.items.len < 2 * cap + chunk.len);
+    }
+    try std.testing.expectEqual(@as(usize, cap), tel.liveThinkingLocked().len);
+    try std.testing.expectEqual(@as(usize, cap), tel.liveThinkingTextLocked().len);
+
+    // Multi-byte chunk never leaves a dangling continuation byte at the window start.
+    tel.clearLiveThinkingLocked();
+    try std.testing.expectEqual(@as(usize, 0), tel.live_thinking_start);
+    const euro = "\u{20AC}"; // 3-byte sequence.
+    var multi: [cap / 2]u8 = undefined;
+    var k: usize = 0;
+    while (k + euro.len <= multi.len) : (k += euro.len) @memcpy(multi[k..][0..euro.len], euro);
+    tel.appendLiveThinkingLocked(multi[0..k]);
+    tel.appendLiveThinkingLocked(multi[0..k]);
+    const live = tel.liveThinkingLocked();
+    try std.testing.expect(live.len <= cap);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(live));
+
+    // A chunk larger than the window replaces the buffer outright.
+    var huge: [cap + 512]u8 = undefined;
+    @memset(&huge, 'z');
+    tel.appendLiveThinkingLocked(&huge);
+    try std.testing.expectEqual(@as(usize, cap), tel.liveThinkingTextLocked().len);
+    try std.testing.expectEqual(@as(usize, 0), tel.live_thinking_start);
 }

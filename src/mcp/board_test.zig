@@ -783,3 +783,54 @@ test "board: readSeqsJson returns exact stored sequence numbers oldest-first and
     try std.testing.expectEqual(@as(i64, 3), msgs[1].object.get("seq").?.integer);
     try std.testing.expectEqualStrings("third", msgs[1].object.get("text").?.string);
 }
+
+test "board: seq cursor lookups land exactly on the first unread message across the ring" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var board = Board.init(a, io);
+    defer board.deinit();
+
+    var i: usize = 0;
+    while (i < 3) : (i += 1) {
+        var r = try board.post("alice", "tick");
+        r.deinit(a);
+    }
+
+    // Direct cursor positions (front seq, interior seq, head seq, past head).
+    try std.testing.expectEqual(@as(usize, 0), board.firstIndexAfterLocked(0));
+    try std.testing.expectEqual(@as(usize, 1), board.firstIndexAfterLocked(1));
+    try std.testing.expectEqual(@as(usize, 2), board.firstIndexAfterLocked(2));
+    try std.testing.expectEqual(@as(usize, 3), board.firstIndexAfterLocked(3));
+    try std.testing.expectEqual(@as(usize, 3), board.firstIndexAfterLocked(1_000));
+    try std.testing.expectEqual(@as(usize, 0), board.firstIndexAfterLocked(0));
+    try std.testing.expect(!board.hasMatchingAfterLocked(3, null));
+    try std.testing.expect(board.hasMatchingAfterLocked(2, null));
+
+    // Eviction keeps the cursor math valid against a slid front seq.
+    i = 0;
+    while (i < MAX_MESSAGES) : (i += 1) {
+        var r = try board.post("worker-1", "tick");
+        r.deinit(a);
+    }
+    const front = MAX_MESSAGES + 3 + 1 - MAX_MESSAGES; // oldest retained seq.
+    try std.testing.expectEqual(@as(u64, 4), front);
+    try std.testing.expectEqual(@as(usize, 0), board.firstIndexAfterLocked(front - 1));
+    try std.testing.expectEqual(@as(usize, 1), board.firstIndexAfterLocked(front));
+    try std.testing.expectEqual(board.messages.len, board.firstIndexAfterLocked(board.head_seq));
+
+    // `readSeqsJson` still returns only requested, still-stored seqs, oldest first.
+    const j = try board.readSeqsJson(a, &.{ 4, 103, 1, 4 });
+    defer a.free(j);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, j, .{});
+    defer parsed.deinit();
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), msgs.len);
+    try std.testing.expectEqual(@as(i64, 4), msgs[0].object.get("seq").?.integer);
+    try std.testing.expectEqual(@as(i64, 103), msgs[1].object.get("seq").?.integer);
+
+    // `unreadInfo` only counts messages after the cursor authored by other agents.
+    var other = try board.post("bob", "theirs");
+    other.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), board.unreadInfo(board.head_seq, "alice").unread_from_others);
+    try std.testing.expectEqual(@as(usize, 1), board.unreadInfo(board.head_seq - 1, "alice").unread_from_others);
+}

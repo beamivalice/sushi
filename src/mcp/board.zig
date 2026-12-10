@@ -374,9 +374,9 @@ pub const Board = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         var unread: usize = 0;
-        var it = self.messages.iterator();
-        while (it.next()) |m| {
-            if (m.seq <= since_seq) continue;
+        var i = self.firstIndexAfterLocked(since_seq);
+        while (i < self.messages.len) : (i += 1) {
+            const m = self.messages.at(i);
             if (std.mem.eql(u8, m.agent, self_agent)) continue;
             unread += 1;
         }
@@ -396,12 +396,11 @@ pub const Board = struct {
             self.clear_gen,
         });
         var emitted: usize = 0;
-        var it = self.messages.iterator();
-        while (it.next()) |m| {
-            if (m.seq <= since) continue;
+        var i = self.firstIndexAfterLocked(since);
+        while (i < self.messages.len) : (i += 1) {
             if (emitted >= limit) break;
             if (emitted > 0) try out.append(allocator, ',');
-            try appendMessageJson(allocator, &out, m);
+            try appendMessageJson(allocator, &out, self.messages.at(i));
             emitted += 1;
         }
         try out.appendSlice(allocator, "]}");
@@ -420,16 +419,20 @@ pub const Board = struct {
             self.clear_gen,
         });
         var emitted: usize = 0;
-        var it = self.messages.iterator();
-        while (it.next()) |m| {
-            var wanted = false;
-            for (seqs) |s| {
-                if (m.seq == s) {
-                    wanted = true;
-                    break;
-                }
-            }
-            if (!wanted) continue;
+        var last_seq: ?u64 = null;
+        // Sort a bounded copy of the requested seqs, then merge-walk them against the (already
+        // seq-ordered) deque: `O(S log S + S log N)` instead of `O(N * S)`.
+        const sorted = try allocator.alloc(u64, seqs.len);
+        defer allocator.free(sorted);
+        @memcpy(sorted, seqs);
+        std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
+        for (sorted) |seq| {
+            if (last_seq) |prev| if (prev == seq) continue;
+            last_seq = seq;
+            const i = self.firstIndexAfterLocked(seq -| 1);
+            if (i >= self.messages.len) break;
+            const m = self.messages.at(i);
+            if (m.seq != seq) continue;
             if (emitted >= MAX_READ_LIMIT) break;
             if (emitted > 0) try out.append(allocator, ',');
             try appendMessageJson(allocator, &out, m);
@@ -543,12 +546,11 @@ pub const Board = struct {
             if (cancelled) "true" else "false",
         });
         var emitted: usize = 0;
-        var it = self.messages.iterator();
-        while (it.next()) |m| {
-            if (m.seq <= since) continue;
+        var i = self.firstIndexAfterLocked(since);
+        while (i < self.messages.len) : (i += 1) {
             if (emitted >= limit) break;
             if (emitted > 0) try out.append(allocator, ',');
-            try appendMessageJson(allocator, &out, m);
+            try appendMessageJson(allocator, &out, self.messages.at(i));
             emitted += 1;
         }
         try out.appendSlice(allocator, "]}");
@@ -557,16 +559,41 @@ pub const Board = struct {
 
     /// Caller holds `mu`. True when some message after `since` matches `mention` (any message
     /// when `mention` is null).
-    fn hasMatchingAfterLocked(self: *Board, since: u64, mention: ?[]const u8) bool {
-        var it = self.messages.iterator();
-        while (it.next()) |m| {
-            if (m.seq <= since) continue;
+    pub fn hasMatchingAfterLocked(self: *Board, since: u64, mention: ?[]const u8) bool {
+        var i = self.firstIndexAfterLocked(since);
+        while (i < self.messages.len) : (i += 1) {
+            const m = self.messages.at(i);
             if (mention) |target| {
                 if (!textMentionsAgent(m.text, m.agent, target)) continue;
             }
             return true;
         }
         return false;
+    }
+
+    /// Caller holds `mu`. Index (into `messages`) of the first stored message with `seq > since_seq`.
+    /// Stored seqs are strictly contiguous and monotonic (`messages[i].seq == messages[0].seq + i`,
+    /// maintained by `post` appending `next_seq` and `clear`/`deinit` emptying the deque), so the
+    /// position is a plain O(1) subtraction. The binary-search fallback keeps the lookup correct
+    /// even if a future edit ever introduces a gap.
+    pub fn firstIndexAfterLocked(self: *const Board, since_seq: u64) usize {
+        const front_seq = (self.messages.front() orelse return 0).seq;
+        if (since_seq < front_seq) return 0;
+        const delta = since_seq - front_seq;
+        if (delta >= self.messages.len) return self.messages.len;
+        if (self.messages.at(delta).seq == since_seq) return delta + 1;
+        // Gap detected: binary search for the first message with `seq > since_seq`.
+        var lo: usize = 0;
+        var hi: usize = self.messages.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.messages.at(mid).seq <= since_seq) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
     }
 };
 
