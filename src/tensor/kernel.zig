@@ -1294,7 +1294,18 @@ test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero sou
     try testing.expectError(error.TensorShape, canonicalizeFcs(&x_flags, &x_ints, &cf1, &ci1));
     try testing.expectError(error.TensorShape, precompiledPipeline(.{ .fn_name = resolved.fnName(), .flags = &x_flags, .ints = &x_ints }));
 
-    // 6. launchPrecompiledInto with `into == null` binds output 0 disjointly so a follow-up `into` write succeeds cleanly.
+    // 6. launchPrecompiledInto with `into == null` binds output 0 disjointly (`lev_whole == 0`, unlike `.fresh`),
+    //    so a follow-up `into` write shares the buffer cleanly.
+    var fresh_out: [1]*Tensor = undefined;
+    try launchPrecompiled(direct_spec, &.{x}, .{
+        .grid = .{ 4, 1, 1 },
+        .group = .{ 4, 1, 1 },
+        .outs = &.{.{ .shape = &.{4}, .dtype = .float32 }},
+    }, &fresh_out);
+    defer core.release(fresh_out[0]);
+    try testing.expect(fresh_out[0].store.lev_write > 0);
+    try testing.expectEqual(fresh_out[0].store.lev_write, fresh_out[0].store.lev_whole);
+
     var dj_out: [1]*Tensor = undefined;
     try launchPrecompiledInto(direct_spec, &.{x}, .{
         .grid = .{ 4, 1, 1 },
@@ -1302,6 +1313,8 @@ test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero sou
         .outs = &.{.{ .shape = &.{4}, .dtype = .float32 }},
     }, &dj_out, null);
     defer core.release(dj_out[0]);
+    try testing.expect(dj_out[0].store.lev_write > 0);
+    try testing.expectEqual(@as(u32, 0), dj_out[0].store.lev_whole);
     try testing.expectEqual([4]f32{ 174, 175, 176, 177 }, std.mem.bytesAsSlice(f32, try core.hostBytes(dj_out[0]))[0..4].*);
     const x2 = try floats(&.{ 10, 20, 30, 40 });
     defer core.release(x2);
@@ -1312,9 +1325,11 @@ test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero sou
         .outs = &.{.{ .shape = &.{4}, .dtype = .float32 }},
     }, &into_out, dj_out[0]);
     defer core.release(into_out[0]);
+    try testing.expect(into_out[0].store.lev_write > 0);
+    try testing.expectEqual(@as(u32, 0), into_out[0].store.lev_whole);
     try testing.expectEqual([4]f32{ 183, 193, 203, 213 }, std.mem.bytesAsSlice(f32, try core.hostBytes(into_out[0]))[0..4].*);
 
-    // 7. launch and launchInPlace reject non-positive grid dims with error.TensorShape instead of panicking on @intCast.
+    // 7. launch/launchInPlace reject non-positive grid dims and launchInto/launchCounted reject 0-output defs.
     var bad_cfg: Config = .{ .grid = .{ 0, 1, 1 }, .group = .{ 1, 1, 1 } };
     try bad_cfg.addOutput(&.{4}, .float32);
     try bad_cfg.addTemplate("K", .{ .int = 173 });
@@ -1323,4 +1338,8 @@ test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero sou
     bad_cfg.grid = .{ -4, 1, 1 };
     try testing.expectError(error.TensorShape, launch(pre_def, &.{x}, &bad_cfg, &over_out));
     try testing.expectError(error.TensorShape, launchInPlace(pre_def, &.{x}, &bad_cfg, &dsts));
+    const zero_out_def = try Def.createPrecompiled("sushi_test_zero_out_guard", &.{"x"}, &.{}, &.{}, true);
+    var zero_out_cfg: Config = .{ .grid = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } };
+    try testing.expectError(error.TensorShape, launchInto(zero_out_def, &.{x}, &zero_out_cfg, &empty_outs, dst));
+    try testing.expectError(error.TensorShape, launchCounted(zero_out_def, &.{x}, &zero_out_cfg, &empty_outs));
 }

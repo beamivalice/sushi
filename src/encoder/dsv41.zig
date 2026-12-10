@@ -341,7 +341,7 @@ fn convertExperts(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, out: std.
     const hidden: usize = cfg.dim;
     const ids = try readRoutes(a, io, unit.routes_path, unit.experts);
     defer a.free(ids);
-    if (ids.len % unit.top_k != 0) return error.CaptureRowsMismatch;
+    if (unit.top_k == 0 or ids.len % unit.top_k != 0) return error.CaptureRowsMismatch;
     const tokens = ids.len / unit.top_k;
     if (try fileSize(a, unit.rows_path) != tokens * hidden * 2) return error.CaptureRowsMismatch;
     const x = try fileArray(a, unit.rows_path, tokens, hidden, .bfloat16, 2);
@@ -551,6 +551,13 @@ fn readWindows(a: std.mem.Allocator, io: std.Io, capture_dir: []const u8) ![]Win
     return out.toOwnedSlice(a);
 }
 
+fn decodeTokensBin(a: std.mem.Allocator, tok_raw: []const u8) ![]u32 {
+    if (tok_raw.len % @sizeOf(u32) != 0) return error.CaptureRowsMismatch;
+    const all_ids = try a.alloc(u32, tok_raw.len / @sizeOf(u32));
+    for (all_ids, 0..) |*o, i| o.* = std.mem.readInt(u32, tok_raw[i * 4 ..][0..4], .little);
+    return all_ids;
+}
+
 /// Runs the stages over every window's stored main rows; writes `<dspark_dir>/ffn-in-S.bf16`, `route-S.u16` and
 /// `sums.safetensors`, and `done` last.
 fn calibrateStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *const Options, cfg: *const dsv_cfg.Config, dspark_dir: []const u8, sink: ?Sink) !void {
@@ -576,10 +583,8 @@ fn calibrateStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *c
     defer a.free(tokens_path);
     const tok_raw = try readWhole(a, io, tokens_path);
     defer a.free(tok_raw);
-    if (tok_raw.len % @sizeOf(u32) != 0) return error.CaptureRowsMismatch;
-    const all_ids = try a.alloc(u32, tok_raw.len / @sizeOf(u32));
+    const all_ids = try decodeTokensBin(a, tok_raw);
     defer a.free(all_ids);
-    for (all_ids, 0..) |*o, i| o.* = std.mem.readInt(u32, tok_raw[i * 4 ..][0..4], .little);
     const targets = c.dspark.targets[0..c.dspark.n_targets];
     var maps: [dsv_cfg.max_targets]A = undefined;
     var mapped: usize = 0;
@@ -1834,4 +1839,14 @@ test "encoder v41: convertExperts rejects route count not divisible by top_k" {
         .file = "unused.safetensors",
     };
     try testing.expectError(error.CaptureRowsMismatch, convertExperts(a, io, undefined, tmp.dir, undefined, &cfg, &opts, unit));
+}
+
+test "encoder v41: decodeTokensBin handles unaligned little-endian bytes and rejects non-u32-multiple lengths" {
+    const a = testing.allocator;
+    // Offset by 1 byte so the input slice is deliberately misaligned for u32.
+    var raw = [_]u8{ 0xaa, 0x01, 0x02, 0x03, 0x04, 0x78, 0x56, 0x34, 0x12 };
+    const decoded = try decodeTokensBin(a, raw[1..]);
+    defer a.free(decoded);
+    try testing.expectEqualSlices(u32, &.{ 0x04030201, 0x12345678 }, decoded);
+    try testing.expectError(error.CaptureRowsMismatch, decodeTokensBin(a, raw[1..7]));
 }

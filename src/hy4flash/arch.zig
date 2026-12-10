@@ -561,4 +561,8 @@ test "hy4 arch: coolerPipelineScope distinguishes trunk_quant_rate, expert_quant
     var c_tbl = base_cfg;
     c_tbl.expert_quant_table = 1;
     try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&c_tbl)));
+
+    var c_tbl_null = base_cfg;
+    c_tbl_null.expert_quant_table = null;
+    try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&c_tbl_null)));
 }

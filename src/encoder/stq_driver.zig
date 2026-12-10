@@ -701,7 +701,10 @@ pub fn checkCaptureCore(
             if (!std.meta.eql(kind.layer, layer)) continue;
             const key = if (kind.layer) |l| try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ l, kind.name }) else kind.name;
             var rb: [136]u8 = undefined;
-            if (header.root.get(try std.fmt.bufPrint(&rb, "{s}.rows", .{key})) == null) return error.CaptureSumMissing;
+            const rows_v = header.root.get(try std.fmt.bufPrint(&rb, "{s}.rows", .{key})) orelse return error.CaptureSumMissing;
+            const rows_t = try trunk_from.Tensor.of(a, rows_v);
+            defer rows_t.deinit(a);
+            if (!std.mem.eql(u8, rows_t.dtype, "I64") or rows_t.hi - rows_t.lo != 8) return error.CaptureSumShape;
             const gram = try trunk_from.Tensor.of(a, header.root.get(key) orelse return error.CaptureSumMissing);
             defer gram.deinit(a);
             const in = e.value_ptr.shape[1];
@@ -865,8 +868,9 @@ pub fn StqWriter(comptime Arch: type) type {
             const payload_start = std.math.add(u64, 8, header.len) catch return error.TruncatedSafetensors;
             const rows_off = std.math.add(u64, payload_start, rows_t.lo) catch return error.TruncatedSafetensors;
             const gram_off = std.math.add(u64, payload_start, gram_t.lo) catch return error.TruncatedSafetensors;
-            var rows: i64 = 0;
-            if (try f.readPositionalAll(self.io, std.mem.asBytes(&rows), rows_off) != 8) return error.TruncatedSafetensors;
+            var rows_bytes: [8]u8 = undefined;
+            if (try f.readPositionalAll(self.io, &rows_bytes, rows_off) != 8) return error.TruncatedSafetensors;
+            const rows = std.mem.readInt(i64, &rows_bytes, .little);
             if (rows < 0) return error.CaptureSumShape;
             if (@as(u64, @intCast(rows)) < self.opts.min_rows) return .short;
             if (try f.readPositionalAll(self.io, std.mem.sliceAsBytes(h), gram_off) != h.len * 4) return error.TruncatedSafetensors;
@@ -1030,8 +1034,9 @@ pub fn StqWriter(comptime Arch: type) type {
                 const routes_path = try std.fmt.bufPrint(&pb[0], "{s}/route-{d:0>2}.u16", .{ self.opts.capture_dir, layer });
                 const rf = try rowsFile(self.a, &pb[1], self.opts.capture_dir, layer);
                 ids = try readRoutes(self.a, self.io, routes_path, g.experts);
+                if (top_k == 0 or ids.len % top_k != 0) return error.CaptureRowsMismatch;
                 const tokens = ids.len / top_k;
-                if (ids.len % top_k != 0 or try fileSize(self.a, rf.path) != tokens * g.in * rf.itemsize) return error.CaptureRowsMismatch;
+                if (try fileSize(self.a, rf.path) != tokens * g.in * rf.itemsize) return error.CaptureRowsMismatch;
                 x = try fileArray(self.a, rf.path, tokens, g.in, rf.dtype, rf.itemsize);
                 rh = try hessians.RowsHessians.init(self.a, self.s, self.src, layer, false, geom, x.?, ids, top_k);
                 rh.?.arch = Arch.convert_arch;
@@ -1296,6 +1301,12 @@ test "stq_driver: trunkHessian rejects non-I64 rows dtype and negative row count
         pub fn tapKindOf(_: []const u8) ?TapKind {
             return .{ .name = "head_in", .layer = null };
         }
+        pub fn isMoeLayer(_: *const Config, _: u32) bool {
+            return false;
+        }
+        pub fn expertInputDim(_: *const source.SafetensorsSource, _: u32) !usize {
+            return 2;
+        }
         pub fn allowMissingCaptureLayer(_: *const Config, _: u32) bool {
             return false;
         }
@@ -1322,8 +1333,19 @@ test "stq_driver: trunkHessian rejects non-I64 rows dtype and negative row count
     defer w.entries.deinit();
     defer w.rounded.deinit();
 
-    // 1. Non-I64 `.rows` dtype (F64 with 8 bytes) must be rejected with error.CaptureSumShape.
+    // 1. Non-I64 `.rows` dtype (F64 with 8 bytes) must be rejected with error.CaptureSumShape (pre-flight and runtime).
     {
+        try tmp.dir.createDirPath(io, "src");
+        var src_dir = try tmp.dir.openDir(io, "src", .{ .iterate = true });
+        defer src_dir.close(io);
+        var msb = pack.ShardBuilder.init(a);
+        defer msb.deinit();
+        const w_bytes: [8]u8 = @splat(0);
+        try msb.add("lm_head.weight", "BF16", &.{ 2, 2 }, &w_bytes);
+        try msb.flush(io, src_dir, "model.safetensors", &.{});
+        var src = try source.SafetensorsSource.open(a, io, src_dir);
+        defer src.deinit();
+
         var sb = pack.ShardBuilder.init(a);
         defer sb.deinit();
         const gram = [_]f32{ 1, 0, 0, 1 };
@@ -1331,6 +1353,7 @@ test "stq_driver: trunkHessian rejects non-I64 rows dtype and negative row count
         try sb.add("head_in", "F32", &.{ 2, 2 }, std.mem.sliceAsBytes(&gram));
         try sb.add("head_in.rows", "F64", &.{1}, std.mem.asBytes(&bad_rows));
         try sb.flush(io, tmp.dir, "trunk-head.safetensors", &.{});
+        try testing.expectError(error.CaptureSumShape, checkCaptureCore(a, io, &src, dir_path, &.{}, true, 1, &cfg, DummyArch));
         var h_buf: [4]f32 = undefined;
         try testing.expectError(error.CaptureSumShape, w.trunkHessian("lm_head", &h_buf));
     }
