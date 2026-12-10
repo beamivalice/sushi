@@ -600,7 +600,6 @@ fn renderModelSnapshot(
             const loop_json = try loopPropsJson(allocator, ready_loop);
             defer allocator.free(loop_json);
             // Only a row that has not loaded its MTP head asks the disk whether the pack ships one.
-            const mtp_loaded_in_snapshot = s.mtp_loaded;
             const pack_tail = try std.fmt.allocPrint(allocator, "{s},{s}{s},\"loop\":{s}", .{ s.pack_revision_str, s.defaults_str, pack_update_part, loop_json });
             defer allocator.free(pack_tail);
             return std.fmt.allocPrint(allocator,
@@ -630,7 +629,7 @@ fn renderModelSnapshot(
                 if (s.drafter_loaded) "true" else "false",
                 s.drafter_path_json,
                 if (s.mtp_loaded) "true" else "false",
-                if (s.mtp_loaded or (!mtp_loaded_in_snapshot and model_discovery.readStubMetaCached(io, allocator, s.path).has_mtp)) "true" else "false",
+                if (s.mtp_loaded or model_discovery.readStubMetaCached(io, allocator, s.path).has_mtp) "true" else "false",
                 s.kv_wire,
                 s.kv_label,
                 s.kv_source,
@@ -910,6 +909,8 @@ pub fn handleModelsRescan(allocator: std.mem.Allocator, stream: *Conn) !void {
         try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Model rescan failed", 500);
         return;
     };
+    // A rescan means the user changed what is on disk: never serve a memoized stub from before it.
+    model_discovery.clearStubMetaCache(stream.io);
     if (r.added > 0) log.info("[registry] rescan added {d} model(s)\n", .{r.added});
     const body = try std.fmt.allocPrint(allocator, "{{\"added\":{d},\"removed\":{d}}}", .{ r.added, r.removed });
     defer allocator.free(body);
@@ -2855,6 +2856,7 @@ extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 test "models_api: a stub row reuses its memoized StubMeta and re-reads it when config.json changes" {
     const a = testing.allocator;
     const io = testing.io;
+    defer model_discovery.clearStubMetaCache(io);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "m");
