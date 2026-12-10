@@ -1160,6 +1160,9 @@
     openSettings() {
       settingsMod?.open("external");
     },
+    syncSettings(snapshot) {
+      settingsMod?.syncExternalSettings?.(snapshot);
+    },
     openCreate() {
       createMod?.open("external");
     },

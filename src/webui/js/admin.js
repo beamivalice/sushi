@@ -463,7 +463,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   };
   const isOff = (flag) => flag === "off" || flag === "false" || flag === "--loop off" || flag === "--loop-depth 1" || flag === "--ds41-mlx-engine" || flag === "--qwen-mlx-engine" || /^--no-/.test(flag);
   // The server may send a flag's whole spelling ("--qwen-mlx-engine") or just its value ("8").
-  const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", mcp_port: "--mcp-port", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache" }[key] ?? "";
+  const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", mcp_port: "--mcp-port", workspace_root: "--mcp-root", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache" }[key] ?? "";
   // The model-settings.json key beside its launch flag, after any engineering name the plain label replaced.
   const keyTerm = (key, eng = KEY[key]?.[4]) => `${[eng, key].filter(Boolean).join(", ")}${flagName(key) ? ` (${flagName(key)})` : ""}`;
   const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" || key === "loop" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
@@ -479,7 +479,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     get cache() { return this.stores.cache.value; },
     // The cache's failure counts only while the page wants the cache.
     get error() { const e = this.stores.settings.error ?? (needCache() ? this.stores.cache.error : null); return e && adminErrorText(e); },
-    sel: null, auto: null, leaving: false, passNav: false, form: null, listFilter: "all", per: new Map(), props: new Map(), propsSig: new Map(), propsSeq: new Map(), propsApplied: new Map(), previews: new Map(), previewSig: "", previewSeq: 0, previewApplied: 0, rowsRev: 0, savingServer: new Set(), cacheText: null, cacheMemText: null, dirText: null, portText: null, mcpPortText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "",
+    sel: null, auto: null, leaving: false, passNav: false, form: null, listFilter: "all", per: new Map(), props: new Map(), propsSig: new Map(), propsSeq: new Map(), propsApplied: new Map(), previews: new Map(), previewSig: "", previewSeq: 0, previewApplied: 0, rowsRev: 0, savingServer: new Set(), cacheText: null, cacheMemText: null, dirText: null, portText: null, mcpPortText: null, mcpWorkspaceText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "",
     busy: new Set(), wsample: null, rates: new Map() };
   const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, badInput: {}, domainOpen: {}, tuningOpen: {}, domainFilter: "all", saveError: "" }); return A.per.get(id); };
   // Fields owned by live `/v1/settings` (polled for all models) that must never be shadowed by a stale `/props` snapshot.
@@ -636,6 +636,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     // Each store applies its own answer: one failing read never costs the other its good one.
     const [settingsRead, cache] = await Promise.all([A.stores.settings.read(() => apiText("/v1/settings")), wantCache ? A.stores.cache.read(() => apiText("/v1/prefix-cache")) : null, A.view === "models" ? refreshPreviews() : null, A.view === "models" && A.sel ? refreshModelProps(A.sel) : null]);
     const settingsSeq = settingsRead && !settingsRead.stale && !settingsRead.error && !A.stores.settings.error && A.settings ? settingsRead.mine : 0;
+    if (settingsSeq > 0 && A.settings) window.sushiBoard?.syncSettings?.(A.settings);
     if (wantCache && cache && !cache.stale && !cache.error && A.cache) sampleWrites(A.cache, Date.now());
     if (A.error) { clearTimeout(A.retry); A.retry = setTimeout(refresh, 4000); }
     renderAll({ settingsSeq });
@@ -960,18 +961,19 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   }
 
   // The server's sentence for when a setting takes effect, as one word.
-  const whenOf = (applies) => /at once/.test(applies) ? "Now" : /next start/.test(applies) ? "Next start" : "Next load";
+  const whenOf = (applies) => /at once/.test(applies) ? "Now" : /next[- ]start|until a start/.test(applies) ? "Next start" : "Next load";
   const BADGE_TIP = { "Set at launch": "Fixed by an option sushi was started with. Start sushi without that option to change it here.",
+    "Locked by --mcp-root": "Fixed by --mcp-root at launch. Start sushi without --mcp-root to change it here.",
     Saved: "A value of your own is saved here; without it the default applies.", Now: "Takes effect as soon as you save.",
     "Next load": "Takes effect the next time the model loads. If it is loaded now, Reload it.", "Next start": "Takes effect the next time sushi starts." };
-  const BADGE_TERM = { "Set at launch": "launch flag", Saved: "value saved in model-settings.json", Now: "applied live", "Next load": "applied at model load", "Next start": "applied at server start" };
+  const BADGE_TERM = { "Set at launch": "launch flag", "Locked by --mcp-root": "--mcp-root launch flag", Saved: "value saved in model-settings.json", Now: "applied live", "Next load": "applied at model load", "Next start": "applied at server start" };
   const badge = (cls, text, ...kids) => {
     const tone = cls === "flag" ? "warn" : cls === "saved" ? "info" : cls === "live" ? "ok" : "neutral";
     return h("span", { class: `badge ui-pill ${cls}`.trim(), tabindex: "0", "data-ui": "status-pill", "data-tone": tone, "data-tip": BADGE_TIP[text], "data-term": BADGE_TERM[text] }, ...kids, text);
   };
-  function badges(node, st, applies) {
-    const sig = `${st.locked}|${st.file != null}|${applies}`;
-    fill(node, sig, () => [...(st.locked ? [badge("flag", "Set at launch", icon("lock", 11))] : st.file != null ? [badge("saved", "Saved")] : []),
+  function badges(node, st, applies, flagLabel = "Set at launch") {
+    const sig = `${st.locked}|${st.file != null}|${applies}|${flagLabel}`;
+    fill(node, sig, () => [...(st.locked ? [badge("flag", flagLabel, icon("lock", 11))] : st.file != null ? [badge("saved", "Saved")] : []),
       ...(applies && !st.locked ? [badge(/at once/.test(applies) ? "live" : "", whenOf(applies))] : [])]);
   }
   function setRow(key, label, forId, tip, term) {
@@ -1882,7 +1884,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   q("wiredSet").replaceWith(wiredRow.row);
   q("wiredCopy").append(icon("copy", 14));
   q("wiredCopy").addEventListener("click", () => copyText(q("wiredCmd").textContent));
-  const applyModeOf = (applies) => /at once/.test(applies || "") ? "now" : /next start/.test(applies || "") ? "next-start" : "next-load";
+  const applyModeOf = (applies) => /at once/.test(applies || "") ? "now" : /next[- ]start|until a start/.test(applies || "") ? "next-start" : "next-load";
   function syncFieldRowState(rowEl, { source = "default", applyMode = "next-load", dirty = false, invalid = false, locked = false } = {}) {
     if (!rowEl) return;
     UI?.patchData(rowEl, "source", source);
@@ -1968,7 +1970,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const base = p?.suggested ?? 12346, srvPort = mcpServerPort();
     return base === srvPort ? (base === 65535 ? 12345 : base + 1) : base;
   };
-  const mcpPortRow = setRow("mcp_port", "Enable MCP Board", null, "Enable or disable the loopback HTTP MCP Board server (127.0.0.1). Off uses zero threads and 0% idle CPU. All agentic defaults live inside Board → Board Settings.", keyTerm("mcp_port", "MCP message board"));
+  const mcpPortRow = setRow("mcp_port", "Enable MCP Board", null, "Enable or disable the loopback HTTP MCP Board server (127.0.0.1). Enabling automatically uses ~/.sushi/workspace unless a custom absolute workspace path is set below. Off uses zero threads and 0% idle CPU.", keyTerm("mcp_port", "MCP message board"));
   const mcpStatusPill = UI?.StatusPill?.create({ label: "Off · 0% idle CPU", tone: "neutral", dot: "off", mono: true });
   if (mcpStatusPill && q("mcpCardBadgeHost")) q("mcpCardBadgeHost").replaceChildren(mcpStatusPill.el);
   function mcpBoardEnabledFile() {
@@ -2054,6 +2056,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     variant: "ghost",
     size: "xs",
     onClick: () => {
+      if (A.settings) window.sushiBoard?.syncSettings?.(A.settings);
       q("navBoard")?.click();
       window.sushiBoard?.openSettings?.();
     },
@@ -2061,6 +2064,86 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const mcpActions = h("div", { class: "mcp-switch-actions" }, mcpPortToggle, ...(mcpBoardSettingsBtn ? [mcpBoardSettingsBtn.el] : []));
   mcpPortRow.ctl.append(mcpActions, mcpPortRow.bad);
   q("mcpPortSet").replaceWith(mcpPortRow.row);
+
+  function validateWorkspaceRoot(raw) {
+    const text = String(raw ?? "").trim();
+    if (text === "") return { ok: true, value: null, error: "" };
+    if (/[\x00-\x1f\x7f]/.test(text)) return { ok: false, value: null, error: "Path must not contain control characters." };
+    if (!(text.startsWith("/") || text === "~" || text.startsWith("~/"))) return { ok: false, value: null, error: "Enter an absolute path starting with /, ~, or ~/ (or leave blank for ~/.sushi/workspace)." };
+    if (text.split("/").includes("..")) return { ok: false, value: null, error: "Path must not contain '..' segments." };
+    return { ok: true, value: text, error: "" };
+  }
+  const mcpWorkspaceRow = setRow("workspace_root", "Default workspace directory", "mcpWorkspaceRoot", "Absolute path or ~/... directory where MCP Board workers run by default. Leave blank to use ~/.sushi/workspace. Applies at the next start.", keyTerm("workspace_root", "MCP workspace directory"));
+  const mcpWorkspaceIn = h("input", {
+    id: "mcpWorkspaceRoot",
+    class: "mono",
+    type: "text",
+    autocomplete: "off",
+    spellcheck: "false",
+    placeholder: "~/.sushi/workspace",
+    "aria-label": "Default workspace directory",
+    oninput: () => {
+      A.mcpWorkspaceText = mcpWorkspaceIn.value;
+      typed("workspace_root");
+      if (A.settings?.server?.board?.workspace_root) renderMcpWorkspaceRoot(A.settings.server.board.workspace_root, A.settings.server.board.mcp_root);
+    },
+    onkeydown: (e) => enterTo(mcpWorkspaceSave)(e),
+  });
+  const mcpWorkspaceSave = h("button", {
+    class: "btn sm primary",
+    id: "mcpWorkspaceSave",
+    type: "button",
+    text: "Save",
+    onclick: () => {
+      const v = validateWorkspaceRoot(mcpWorkspaceIn.value);
+      if (v.ok) saveMcpWorkspaceRoot(v.value, mcpWorkspaceSave);
+    },
+  });
+  const mcpWorkspaceReset = h("button", {
+    class: "btn sm",
+    id: "mcpWorkspaceReset",
+    type: "button",
+    text: "Reset",
+    title: "Reset to default (~/.sushi/workspace)",
+    onclick: () => saveMcpWorkspaceRoot(null, mcpWorkspaceReset),
+  });
+  mcpWorkspaceRow.ctl.append(h("div", { class: "row-in" }, mcpWorkspaceIn, mcpWorkspaceSave, mcpWorkspaceReset), mcpWorkspaceRow.hint, mcpWorkspaceRow.bad);
+  q("mcpWorkspaceRootSet").replaceWith(mcpWorkspaceRow.row);
+
+  async function saveMcpWorkspaceRoot(value, targetBtn) {
+    const ws = A.settings?.server?.board?.workspace_root;
+    if (A.savingServer.has("workspace_root") || ws?.locked) return;
+    adminAttempt(A.serr, "workspace_root");
+    A.savingServer.add("workspace_root");
+    mcpWorkspaceIn.disabled = true;
+    if (targetBtn !== mcpWorkspaceSave) mcpWorkspaceSave.disabled = true;
+    if (targetBtn !== mcpWorkspaceReset) mcpWorkspaceReset.disabled = true;
+    const label = value === null ? "Resetting…" : "Saving…";
+    const fallbackMsg = value === null
+      ? "Workspace directory reset to default (~/.sushi/workspace). Applies at the next start."
+      : "Workspace directory saved. Applies at the next start.";
+    let saved = false;
+    try {
+      await withBusy(targetBtn, label, async () => {
+        try {
+          const r = await postJson("/v1/settings", { server: { board: { workspace_root: value } } });
+          typed("workspace_root");
+          toast(typeof r.applied?.board === "string" && r.applied.board ? sentence(r.applied.board) : fallbackMsg);
+          A.mcpWorkspaceText = null;
+          saved = true;
+        } catch (e) {
+          A.serr.workspace_root = adminErrorText(e);
+          if (A.view !== "settings") failToast("workspace_root", e);
+        }
+      });
+      await invalidate({ models: true, settings: true, failures: saved });
+    } finally {
+      A.savingServer.delete("workspace_root");
+      if (A.settings?.server?.board?.workspace_root) {
+        renderMcpWorkspaceRoot(A.settings.server.board.workspace_root, A.settings.server.board.mcp_root);
+      }
+    }
+  }
 
   // The range is the server's, so the page never refuses a value the server takes or the reverse.
   const requestSpec = (p) => ({ type: "int", min: p.min, max: p.max });
@@ -2415,6 +2498,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (s.server.port) renderPort(s.server.port);
     setHidden(q("mcpCard"), !s.server.mcp_port);
     if (s.server.mcp_port) renderMcpPort(s.server.mcp_port);
+    const ws = s.server.board?.workspace_root;
+    setHidden(mcpWorkspaceRow.row, !s.server.mcp_port || !ws);
+    if (s.server.mcp_port && ws) renderMcpWorkspaceRoot(ws, s.server.board?.mcp_root);
     if (s.server.max_request_mb) renderRequestLimit(s.server.max_request_mb);
     if (s.server.max_concurrent) renderConcurrent(s.server.max_concurrent);
     renderToggles(s.server);
@@ -2619,7 +2705,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     badges(mcpPortRow.badge, badgeSpec, p.applies);
     setText(mcpPortRow.help, locked
       ? flagHelp("mcp_port", p.flag)
-      : `Single switch in Settings (127.0.0.1:${enabled ? activePort : suggested}). Off uses zero threads and 0% idle CPU. All fleet defaults live inside Board → Board Settings. Applies at the next start.`);
+      : `Single switch in Settings (127.0.0.1:${enabled ? activePort : suggested}). Enabling automatically uses ~/.sushi/workspace unless a custom absolute workspace path is set below. Off uses zero threads and 0% idle CPU. Applies at the next start.`);
     if (mcpStatusPill) {
       mcpStatusPill.update(enabled
         ? { label: `Enabled · 127.0.0.1:${activePort}`, tone: "ok", dot: "ok" }
@@ -2634,6 +2720,48 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     }
     setText(mcpPortRow.bad, A.serr.mcp_port || "");
     syncFieldRowState(mcpPortRow.row, { source: locked ? "flag" : (p.file != null || boardEnabled !== null) ? "file" : "default", applyMode: applyModeOf(p.applies), dirty: false, invalid: !!mcpPortRow.bad.textContent, locked });
+  }
+  function renderMcpWorkspaceRoot(ws, activeRoot) {
+    const locked = !!ws.locked;
+    const saving = A.savingServer.has("workspace_root");
+    const busy = (b) => b.getAttribute("aria-busy") === "true";
+    const file = adminFileText(ws.file);
+    const shown = locked ? adminFileText(ws.flag ?? ws.file) : file;
+    const defPath = (typeof ws.default === "string" && ws.default.trim()) ? ws.default.trim() : "~/.sushi/workspace";
+    const applies = ws.applies || "next start";
+    badges(mcpWorkspaceRow.badge, ws, applies, "Locked by --mcp-root");
+    if (A.mcpWorkspaceText === shown) A.mcpWorkspaceText = null;
+    if ((locked || A.mcpWorkspaceText === null) && mcpWorkspaceIn.value !== shown) mcpWorkspaceIn.value = shown;
+    if (mcpWorkspaceIn.placeholder !== defPath) mcpWorkspaceIn.placeholder = defPath;
+    setText(mcpWorkspaceRow.help, locked
+      ? (ws.flag ? flagHelp("workspace_root", ws.flag) : "Set by --mcp-root at launch. Start sushi without --mcp-root to change it here.")
+      : `Absolute path or ~/... directory where MCP Board workers run by default. Leave blank to use ${defPath}. Applies at the next start.`);
+    const text = mcpWorkspaceIn.value.trim();
+    const parsed = validateWorkspaceRoot(text);
+    const dirty = !locked && text !== file;
+    mcpWorkspaceIn.disabled = locked || saving;
+    setHidden(mcpWorkspaceSave, locked || !dirty);
+    mcpWorkspaceSave.disabled = locked || !dirty || !parsed.ok || saving || busy(mcpWorkspaceSave);
+    if (!busy(mcpWorkspaceSave)) setText(mcpWorkspaceSave, text === "" ? "Use default" : "Save");
+    const showReset = !locked && ws.file != null && text !== "";
+    setHidden(mcpWorkspaceReset, !showReset);
+    mcpWorkspaceReset.disabled = !showReset || saving || busy(mcpWorkspaceReset);
+    const active = typeof activeRoot === "string" && activeRoot.trim() ? activeRoot.trim() : "";
+    const effectiveNext = file || defPath;
+    setText(mcpWorkspaceRow.hint, !locked && active && effectiveNext !== active
+      ? `Active now: ${active} · ${file ? "saved" : "default"} path applies at next start.`
+      : "");
+    setText(mcpWorkspaceRow.bad, (dirty && text && !parsed.ok ? parsed.error : "") || A.serr.workspace_root || "");
+    mcpWorkspaceIn.setAttribute("aria-invalid", String(!!mcpWorkspaceRow.bad.textContent));
+    mcpWorkspaceRow.row.classList.toggle("dirty", dirty);
+    mcpWorkspaceRow.row.classList.toggle("locked", locked);
+    syncFieldRowState(mcpWorkspaceRow.row, {
+      source: locked ? "flag" : ws.file != null ? "file" : "default",
+      applyMode: applyModeOf(applies),
+      dirty,
+      invalid: !!mcpWorkspaceRow.bad.textContent,
+      locked,
+    });
   }
 
   function renderAll({ settingsSeq = 0 } = {}) {
@@ -2852,6 +2980,40 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
 
   window.sushiAdmin = {
     refresh,
+    syncSettings(snapshot) {
+      if (!snapshot || typeof snapshot !== "object") return;
+      const st = A.stores.settings;
+      if (snapshot.server && typeof snapshot.server === "object") {
+        const mine = ++st.seq;
+        st.applied = mine;
+        st.value = snapshot;
+        try { st.text = JSON.stringify(snapshot); } catch { st.text = null; }
+        st.error = null;
+      } else if (snapshot.board_patch && typeof snapshot.board_patch === "object" && st.value?.server?.board) {
+        const bp = snapshot.board_patch;
+        const curBoard = st.value.server.board;
+        const nextBoard = { ...curBoard };
+        if ("workspace_root" in bp && curBoard.workspace_root && typeof curBoard.workspace_root === "object" && !curBoard.workspace_root.locked) {
+          const nextFile = typeof bp.workspace_root === "string" && bp.workspace_root ? bp.workspace_root : null;
+          nextBoard.workspace_root = {
+            ...curBoard.workspace_root,
+            file: nextFile,
+            source: nextFile != null ? "file" : "default",
+          };
+        }
+        const nextVal = { ...st.value, server: { ...st.value.server, board: nextBoard } };
+        const mine = ++st.seq;
+        st.applied = mine;
+        st.value = nextVal;
+        try { st.text = JSON.stringify(nextVal); } catch { st.text = null; }
+        st.error = null;
+      } else {
+        return;
+      }
+      if (A.view !== "settings") A.mcpWorkspaceText = null;
+      if (A.view === "settings") renderSettings();
+      else if (A.view === "models") renderModels();
+    },
     refreshDownloads: () => { if (A.view === "downloads") return refreshDownloads(); },
     shows: (id) => A.view === "models" && A.sel === id,
     show(view) {

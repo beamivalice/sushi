@@ -435,11 +435,18 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
   assert.match(source, /id="secInference"[\s\S]*id="effortCard"[\s\S]*id="concurrencyCard"[\s\S]*id="concurrentSet"[\s\S]*id="secServer"/);
   assert.doesNotMatch(source, /id="requestCard"[\s\S]*?id="concurrentSet"[\s\S]*?<\/section>/);
   assert.match(source, /if \(spec\.name === "max_concurrent"\)[\s\S]*A\.settings\?\.server\?\.max_concurrent/);
-  // MCP server Global Settings control (auto-OFF default 0, non-colliding suggested port, --mcp-port flag lock).
-  assert.match(source, /id="portCard"[\s\S]*id="mcpCard"[\s\S]*id="mcpPortSet"/);
+  // MCP server Global Settings control (auto-OFF default 0, non-colliding suggested port, --mcp-port flag lock,
+  // plus Default workspace directory (`server.board.workspace_root`) with --mcp-root lock & ~/.sushi/workspace copy).
+  assert.match(source, /id="portCard"[\s\S]*id="mcpCard"[\s\S]*id="mcpPortSet"[\s\S]*id="mcpWorkspaceRootSet"/);
   assert.match(source, /mcp_port:\s*"--mcp-port"/);
+  assert.match(source, /workspace_root:\s*"--mcp-root"/);
   assert.match(source, /renderMcpPort\(s\.server\.mcp_port\)/);
+  assert.match(source, /renderMcpWorkspaceRoot\(ws,\s*s\.server\.board\?\.mcp_root\)/);
   assert.match(source, /id:\s*"mcpPortToggle"/);
+  assert.match(source, /id:\s*"mcpWorkspaceRoot"/);
+  assert.match(source, /id:\s*"mcpWorkspaceSave"/);
+  assert.match(source, /id:\s*"mcpWorkspaceReset"/);
+  assert.match(source, /~\/\.sushi\/workspace/);
   assert.match(source, /const mcpSuggestedPort = \(p\) =>/);
   assert.match(source, /base === srvPort \? \(base === 65535 \? 12345 : base \+ 1\) : base/);
 }

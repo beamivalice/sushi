@@ -998,6 +998,226 @@ async function main() {
     win.sushiBoard.show('dashboard');
   }
 
+  // 4b. Board Settings: editable server.board.workspace_root (edit, save, reset, cancel revert,
+  //     absolute/`~/` + `..` validation, "Applies at next start" note, 400 refusal, --mcp-root lock)
+  {
+    let wsFile = '/workspace/custom';
+    let wsLocked = false;
+    let wsFlag = null;
+    let refuseNext = null;
+    const { win, document, requests, toasts } = bootBoardHarness({
+      models: [{ id: 'Model-A', state: 'ready', max_model_len: 131072 }],
+      handlers: {
+        'GET /api/board/workers': () => makeResp(200, {
+          workspace_root: '/workspace/active-now',
+          workers: [],
+        }),
+        'GET /v1/settings': () => makeResp(200, {
+          server: {
+            board: {
+              mcp_root: '/workspace/active-now',
+              fast_model: { file: null, locked: false },
+              workspace_root: {
+                file: wsFile,
+                flag: wsFlag,
+                default: '/Users/demo/.sushi/workspace',
+                source: wsLocked ? 'flag' : wsFile ? 'file' : 'default',
+                locked: wsLocked,
+                applies: wsLocked ? 'set by --mcp-root until a start without it' : 'saved; applies at the next start',
+              },
+              default_compact_pct: { file: 90, default: 90 },
+              default_max_turns: { file: 96, default: 96 },
+              default_access: { file: 'read_only', default: 'read_only' },
+            },
+          },
+        }),
+        'POST /v1/settings': ({ body }) => {
+          if (refuseNext) {
+            const msg = refuseNext;
+            refuseNext = null;
+            return makeResp(400, { error: { type: 'invalid_setting', message: msg } });
+          }
+          if (body?.server?.board && 'workspace_root' in body.server.board) {
+            wsFile = body.server.board.workspace_root;
+          }
+          return makeResp(200, { ok: true, applied: { board: 'saved; applies at the next start' } });
+        },
+      },
+    });
+
+    win.sushiBoard.show('board');
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    // Active root readout shows active mcp_root; opening Board Settings shows saved workspace_root + Saved/Next start pills
+    assert.equal(document.getElementById('boardRootReadout').textContent, '/workspace/active-now');
+    win.sushiBoard.openSettings();
+    const wsIn = document.getElementById('boardSettingWorkspaceRoot');
+    const wsReset = document.getElementById('boardSettingWorkspaceReset');
+    const wsField = document.querySelector('#boardSettingsGrid .ui-field[data-name="workspace_root"]');
+    assert.ok(wsIn && wsReset && wsField, 'workspace_root FieldRow rendered in #boardSettingsGrid');
+    assert.equal(wsIn.value, '/workspace/custom');
+    assert.equal(wsIn.placeholder, '/Users/demo/.sushi/workspace');
+    assert.equal(wsIn.disabled, false);
+    assert.equal(wsReset.hidden, false);
+    assert.match(wsField.textContent, /Saved/);
+    assert.match(wsField.textContent, /Next start/);
+
+    // Editing shows "Applies at next start" note and marks field dirty; Cancel reverts to saved value
+    wsIn.value = '/workspace/draft-change';
+    wsIn.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(wsField.dataset.dirty, 'true');
+    assert.match(wsField.querySelector('.ui-field-warn').textContent, /Applies at next start/i);
+    document.getElementById('boardSettingsCancel').click();
+    assert.equal(document.getElementById('boardSettingsPane').hidden, true);
+    assert.equal(wsIn.value, '/workspace/custom', 'Cancel reverts unsaved workspace_root edit');
+
+    // Client-side validation rejects relative path and .. traversal before POST
+    win.sushiBoard.openSettings();
+    wsIn.value = 'relative/dir';
+    wsIn.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(wsField.dataset.invalid, 'true');
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit', preventDefault() {} });
+    await flushMicrotasks();
+    assert.equal(requests.some((r) => r.method === 'POST' && r.url === '/v1/settings'), false, 'relative path must not submit');
+
+    wsIn.value = '/workspace/../escape';
+    wsIn.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(wsField.dataset.invalid, 'true');
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit', preventDefault() {} });
+    await flushMicrotasks();
+    assert.equal(requests.some((r) => r.method === 'POST' && r.url === '/v1/settings'), false, '.. traversal must not submit');
+
+    // Server 400 refusal surfaces error cleanly without mutating saved state or closing pane
+    refuseNext = 'workspace_root must be an existing directory';
+    wsIn.value = '/workspace/does-not-exist';
+    wsIn.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(wsField.dataset.invalid, 'false');
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit', preventDefault() {} });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(document.getElementById('boardSettingsPane').hidden, false, '400 refusal keeps Board Settings pane open');
+    assert.match(document.getElementById('boardSettingsError').textContent, /must be an existing directory/);
+    assert.equal(wsField.dataset.invalid, 'true');
+    assert.equal(win.sushiBoard._modules.settings.getDefaults().workspaceRootFile, '/workspace/custom');
+
+    // Saving a valid ~/ path succeeds, posts workspace_root, and notifies "applies at next start"
+    wsIn.value = '~/projects/app';
+    wsIn.dispatchEvent({ type: 'input', bubbles: true });
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit', preventDefault() {} });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const savePosts = requests.filter((r) => r.method === 'POST' && r.url === '/v1/settings');
+    assert.equal(savePosts.length, 2);
+    assert.equal(savePosts[1].body.server.board.workspace_root, '~/projects/app');
+    assert.equal(document.getElementById('boardSettingsPane').hidden, true);
+    assert.ok(toasts.some((t) => /applies at next start/i.test(t.msg)), 'toast confirms next-start application');
+
+    // Reset button clears input to blank and saving sends workspace_root: null
+    win.sushiBoard.openSettings();
+    assert.equal(wsIn.value, '~/projects/app');
+    wsReset.click();
+    assert.equal(wsIn.value, '');
+    assert.equal(wsReset.hidden, true);
+    assert.equal(wsReset.disabled, true, 'Reset button disabled when already blank/default');
+    assert.equal(wsField.dataset.dirty, 'true');
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit', preventDefault() {} });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const resetPost = requests.filter((r) => r.method === 'POST' && r.url === '/v1/settings')[2];
+    assert.equal(resetPost.body.server.board.workspace_root, null, 'Reset + Save sends workspace_root: null');
+    assert.equal(win.sushiBoard._modules.settings.getDefaults().workspaceRootFile, '');
+
+    // Should-fix 5: After resetting a custom active root back to default, restart warning remains visible
+    win.sushiBoard.openSettings();
+    assert.equal(wsReset.hidden, true);
+    assert.equal(wsReset.disabled, true);
+    assert.match(wsField.querySelector('.ui-field-warn').textContent, /Default path applies at next start/i);
+
+    // Should-fix 3: Bare `~` is accepted by client validation matching backend checkWorkspaceRootSyntax
+    wsIn.value = '~';
+    wsIn.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(wsField.dataset.invalid, 'false', 'bare ~ must be accepted matching backend');
+    assert.equal(wsReset.hidden, false);
+    assert.equal(wsReset.disabled, false);
+    document.getElementById('boardSettingsCancel').click();
+
+    // Blocker 1: Cross-tab sync while another field is dirty refreshes untouched sWorkspaceRoot
+    // and never clobbers newly saved workspace_root when submitting unrelated Board setting
+    const adminSynced = [];
+    win.sushiAdmin = { syncSettings(snap) { adminSynced.push(snap); } };
+    win.sushiBoard.openSettings();
+    document.getElementById('boardSettingMaxTurns').value = '55';
+    document.getElementById('boardSettingMaxTurns').dispatchEvent({ type: 'input', bubbles: true });
+    wsFile = '/workspace/updated-in-settings';
+    win.sushiBoard.syncSettings({
+      server: {
+        board: {
+          mcp_root: '/workspace/active-now',
+          fast_model: { file: null, locked: false },
+          workspace_root: {
+            file: '/workspace/updated-in-settings',
+            flag: null,
+            default: '/Users/demo/.sushi/workspace',
+            source: 'file',
+            locked: false,
+            applies: 'saved; applies at the next start',
+          },
+          default_compact_pct: { file: 90, default: 90 },
+          default_max_turns: { file: 96, default: 96 },
+          default_access: { file: 'read_only', default: 'read_only' },
+        },
+      },
+    });
+    assert.equal(wsIn.value, '/workspace/updated-in-settings', 'untouched workspace_root refreshes even while another field is dirty');
+    assert.equal(document.getElementById('boardSettingMaxTurns').value, '55', 'dirty unrelated field stays intact');
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit', preventDefault() {} });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const syncSavePost = requests.filter((r) => r.method === 'POST' && r.url === '/v1/settings')[3];
+    assert.equal('workspace_root' in syncSavePost.body.server.board, false, 'must not clobber newly synced workspace_root');
+    assert.equal(syncSavePost.body.server.board.default_max_turns, 55);
+    assert.ok(adminSynced.length >= 1, 'Board settings fetch syncs back to window.sushiAdmin');
+
+    // Locked by --mcp-root disables input, hides Reset, shows pill, and omits workspace_root on save
+    wsLocked = true;
+    wsFlag = '/cli/pinned-root';
+    await win.sushiBoard._modules.settings.fetchSettings();
+    await flushMicrotasks();
+    win.sushiBoard.openSettings();
+    assert.equal(wsIn.disabled, true);
+    assert.equal(wsIn.value, '/cli/pinned-root');
+    assert.equal(wsReset.hidden, true);
+    assert.equal(wsReset.disabled, true);
+    assert.equal(wsField.dataset.locked, 'true');
+    assert.match(wsField.textContent, /Locked by --mcp-root/);
+    document.getElementById('boardSettingMaxTurns').value = '48';
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit', preventDefault() {} });
+    await flushMicrotasks();
+    const lockedPost = requests.filter((r) => r.method === 'POST' && r.url === '/v1/settings')[4];
+    assert.equal('workspace_root' in lockedPost.body.server.board, false, 'locked workspace_root omitted from payload');
+
+    // Should-fix 2: Older server without server.board.workspace_root hides workspaceRow & omits workspace_root
+    win.sushiBoard.syncSettings({
+      server: {
+        board: {
+          mcp_root: '/workspace/active-now',
+          fast_model: { file: null, locked: false },
+          default_compact_pct: { file: 90, default: 90 },
+          default_max_turns: { file: 48, default: 96 },
+          default_access: { file: 'read_only', default: 'read_only' },
+        },
+      },
+    });
+    win.sushiBoard.openSettings();
+    assert.equal(wsField.hidden, true, 'workspaceRow hides when server.board lacks workspace_root');
+    assert.equal(wsReset.hidden, true);
+    assert.equal(wsReset.disabled, true);
+    assert.equal(win.sushiBoard._modules.settings.getDefaults().workspaceRootSupported, false);
+
+    win.sushiBoard.show('dashboard');
+  }
+
   // 5. CSS 7-size scale & dark/light token hygiene audit on .ui-* primitives and #boardPanel rules
   {
     const uiSection = stylesCss.slice(
@@ -1024,6 +1244,8 @@ async function main() {
     assert.doesNotMatch(stylesCss, /font-size:\s*\d+(?:\.\d+)?px/, 'styles.css strictly uses --fs-* 7-size type scale tokens');
     assert.match(bodyHtml, /id="dashDot"[^>]*aria-hidden="true"/, '#dashDot has aria-hidden="true"');
     assert.match(bodyHtml, /id="dashReqStatusPill"[^>]*><span class="dot off" aria-hidden="true"/, '#dashReqStatusPill .dot has aria-hidden="true"');
+    assert.match(stylesCss, /\.ui-field-hint\s*\{[^}]*overflow-wrap:\s*anywhere/, '.ui-field-hint wraps unbreakable path segments');
+    assert.match(stylesCss, /\.set \.ctl \.hint\s*\{[^}]*overflow-wrap:\s*anywhere/, '.set .ctl .hint wraps unbreakable path segments');
   }
 
   console.log('Web UI board (headless Node): passed (Create, Settings, Workers Table, Log compaction, 404 fallback, CSS tokens)');

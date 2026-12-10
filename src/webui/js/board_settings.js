@@ -21,9 +21,24 @@
       defaultMaxTurns: 96,
       defaultAccess: "read_only",
       workspaceRoot: "",
+      workspaceRootFile: "",
+      workspaceRootFlag: "",
+      workspaceRootDefault: "~/.sushi/workspace",
+      workspaceRootLocked: false,
+      workspaceRootSupported: false,
+      wsDirty: false,
       dirty: false,
       saving: false,
     };
+
+    function validateWorkspaceRoot(raw) {
+      const text = String(raw ?? "").trim();
+      if (text === "") return { ok: true, value: null, error: "" };
+      if (/[\x00-\x1f\x7f]/.test(text)) return { ok: false, value: null, error: "Path must not contain control characters." };
+      if (!(text.startsWith("/") || text === "~" || text.startsWith("~/"))) return { ok: false, value: null, error: "Enter an absolute path starting with /, ~, or ~/ (or leave blank for ~/.sushi/workspace)." };
+      if (text.split("/").includes("..")) return { ok: false, value: null, error: "Path must not contain '..' segments." };
+      return { ok: true, value: text, error: "" };
+    }
 
     const fastModelPill = UI.StatusPill.create({
       id: "boardFastModelChip",
@@ -62,6 +77,24 @@
       UI.el("option", { value: "read_only", text: "Read Only" }),
       UI.el("option", { value: "full_access", text: "Full Access" }),
     );
+    const sWorkspaceRoot = UI.el("input", {
+      id: "boardSettingWorkspaceRoot",
+      type: "text",
+      class: "mono",
+      autocomplete: "off",
+      spellcheck: "false",
+      placeholder: "~/.sushi/workspace",
+      "aria-label": "Default workspace directory",
+    });
+    const sWorkspaceReset = UI.el("button", {
+      id: "boardSettingWorkspaceReset",
+      type: "button",
+      class: "btn sm",
+      text: "Reset",
+      title: "Reset to default (~/.sushi/workspace)",
+      hidden: true,
+    });
+    const wsBadgeHost = UI.el("span", { class: "badges" });
 
     const fastRow = UI.FieldRow.create({
       name: "fast_model",
@@ -93,21 +126,101 @@
       className: "board-col-3",
       control: sDefaultAccess,
     });
+    const workspaceRow = UI.FieldRow.create({
+      name: "workspace_root",
+      label: "Default Workspace Directory",
+      forId: "boardSettingWorkspaceRoot",
+      className: "board-col-12",
+      badges: wsBadgeHost,
+      control: sWorkspaceRoot,
+      inlineAction: sWorkspaceReset,
+    });
 
     const grid = q("boardSettingsGrid");
-    if (grid) grid.replaceChildren(fastRow.el, compactRow.el, turnsRow.el, accessRow.el);
+    if (grid) grid.replaceChildren(fastRow.el, compactRow.el, turnsRow.el, accessRow.el, workspaceRow.el);
+
+    let wsBadgeSig = "";
+    function syncWorkspaceRowUi({ validate = false } = {}) {
+      workspaceRow.el.hidden = !state.workspaceRootSupported;
+      if (!state.workspaceRootSupported) {
+        sWorkspaceReset.hidden = true;
+        sWorkspaceReset.disabled = true;
+        workspaceRow.setDirty(false);
+        workspaceRow.setError("");
+        workspaceRow.setWarn("");
+        return;
+      }
+      const locked = Boolean(state.workspaceRootLocked);
+      const text = sWorkspaceRoot.value.trim();
+      const wsDirty = !locked && text !== state.workspaceRootFile;
+      const defPath = state.workspaceRootDefault || "~/.sushi/workspace";
+      const nextSig = `${locked}|${Boolean(state.workspaceRootFile)}`;
+      if (wsBadgeSig !== nextSig) {
+        wsBadgeSig = nextSig;
+        const pills = locked
+          ? [UI.StatusPill.create({ label: "Locked by --mcp-root", tone: "warn" }).el]
+          : [
+              ...(state.workspaceRootFile ? [UI.StatusPill.create({ label: "Saved", tone: "info" }).el] : []),
+              UI.StatusPill.create({ label: "Next start", tone: "neutral" }).el,
+            ];
+        wsBadgeHost.replaceChildren(...pills);
+      }
+      if (sWorkspaceRoot.placeholder !== defPath) sWorkspaceRoot.placeholder = defPath;
+      workspaceRow.setLocked(locked);
+      workspaceRow.setDirty(wsDirty);
+      sWorkspaceReset.hidden = locked || text === "";
+      sWorkspaceReset.disabled = locked || state.saving || text === "";
+      workspaceRow.setHint(locked
+        ? "Locked by --mcp-root launch flag"
+        : `Absolute path or ~/... directory. Leave blank for ${defPath}.`);
+      const effectiveNext = state.workspaceRootFile || (defPath.startsWith("/") ? defPath : "");
+      const differsFromActive = Boolean(effectiveNext && state.workspaceRoot && effectiveNext !== state.workspaceRoot);
+      workspaceRow.setWarn(locked
+        ? ""
+        : wsDirty
+          ? "Applies at next start — active root stays unchanged until sushi restarts."
+          : differsFromActive
+            ? (state.workspaceRootFile
+              ? "Saved for next start — active root changes after restarting sushi."
+              : "Default path applies at next start — active root changes after restarting sushi.")
+            : "");
+      if (validate) {
+        if (wsDirty && text) {
+          const check = validateWorkspaceRoot(text);
+          workspaceRow.setError(check.ok ? "" : check.error);
+        } else {
+          workspaceRow.setError("");
+        }
+      }
+    }
 
     const recomputeDirty = () => {
+      state.wsDirty =
+        state.workspaceRootSupported &&
+        !state.workspaceRootLocked &&
+        sWorkspaceRoot.value.trim() !== state.workspaceRootFile;
       state.dirty =
         sFastModel.value !== state.fastModel ||
         sCompactPct.value.trim() !== String(state.defaultCompactPct) ||
         sMaxTurns.value.trim() !== String(state.defaultMaxTurns) ||
-        sDefaultAccess.value !== state.defaultAccess;
+        sDefaultAccess.value !== state.defaultAccess ||
+        state.wsDirty;
     };
     sFastModel.addEventListener("change", recomputeDirty);
     sCompactPct.addEventListener("input", recomputeDirty);
     sMaxTurns.addEventListener("input", recomputeDirty);
     sDefaultAccess.addEventListener("change", recomputeDirty);
+    sWorkspaceRoot.addEventListener("input", () => {
+      recomputeDirty();
+      syncWorkspaceRowUi({ validate: true });
+    });
+    sWorkspaceReset.addEventListener("click", () => {
+      if (state.workspaceRootLocked || state.saving) return;
+      sWorkspaceRoot.value = "";
+      recomputeDirty();
+      syncWorkspaceRowUi({ validate: true });
+      sWorkspaceRoot.focus?.();
+    });
 
     const errBanner = UI.Banner.bind(q("boardSettingsError"));
 
@@ -187,7 +300,7 @@
       if (!node) return;
       const root = state.workspaceRoot;
       node.textContent = root || "Workspace root not configured";
-      node.title = root || "Start sushi with --mcp-root <path> to set the workspace root";
+      node.title = root || `Uses ${state.workspaceRootDefault || "~/.sushi/workspace"} by default unless a custom directory or --mcp-root is set`;
     }
 
     function syncFormFromState() {
@@ -199,10 +312,16 @@
       sCompactPct.value = String(state.defaultCompactPct);
       sMaxTurns.value = String(state.defaultMaxTurns);
       sDefaultAccess.value = state.defaultAccess;
+      sWorkspaceRoot.value = state.workspaceRootLocked
+        ? (state.workspaceRootFlag || state.workspaceRootFile || state.workspaceRoot || "")
+        : state.workspaceRootFile;
       compactRow.setError("");
       turnsRow.setError("");
+      workspaceRow.setError("");
       errBanner?.clear();
+      state.wsDirty = false;
       state.dirty = false;
+      syncWorkspaceRowUi();
       renderRootReadout();
     }
 
@@ -217,6 +336,7 @@
 
     function applyServerSnapshot(data = {}) {
       if (!data || typeof data !== "object") return;
+      const prevWsDirty = state.wsDirty;
       if (typeof data.workspace_root === "string" && data.workspace_root.trim()) {
         state.workspaceRoot = data.workspace_root.trim();
       } else if (typeof data.mcp_root === "string" && data.mcp_root.trim()) {
@@ -255,10 +375,42 @@
         if (Number.isFinite(mtVal) && mtVal >= 1 && mtVal <= 256) state.defaultMaxTurns = mtVal;
         const accVal = unwrap(bs.default_access);
         if (accVal === "read_only" || accVal === "full_access") state.defaultAccess = accVal;
+        const wsObj = bs.workspace_root && typeof bs.workspace_root === "object" ? bs.workspace_root : null;
+        if (wsObj) {
+          state.workspaceRootSupported = true;
+          if (typeof wsObj.locked === "boolean") state.workspaceRootLocked = wsObj.locked;
+          state.workspaceRootFile = typeof wsObj.file === "string" ? wsObj.file : "";
+          state.workspaceRootFlag = typeof wsObj.flag === "string" ? wsObj.flag : "";
+          if (typeof wsObj.default === "string" && wsObj.default.trim()) state.workspaceRootDefault = wsObj.default.trim();
+        } else if (data.server && typeof data.server === "object") {
+          state.workspaceRootSupported = false;
+          state.workspaceRootLocked = false;
+          state.workspaceRootFile = "";
+          state.workspaceRootFlag = "";
+        }
       }
       renderFastModelChip();
       renderRootReadout();
-      if (paneCtrl?.isOpen() && !state.dirty) syncFormFromState();
+      if (paneCtrl?.isOpen()) {
+        if (!state.dirty) {
+          syncFormFromState();
+        } else if (!prevWsDirty) {
+          sWorkspaceRoot.value = state.workspaceRootLocked
+            ? (state.workspaceRootFlag || state.workspaceRootFile || state.workspaceRoot || "")
+            : state.workspaceRootFile;
+          workspaceRow.setError("");
+          syncWorkspaceRowUi();
+          recomputeDirty();
+        }
+      } else {
+        syncWorkspaceRowUi();
+      }
+    }
+
+    function syncExternalSettings(snapshot) {
+      if (!snapshot || typeof snapshot !== "object") return;
+      settingsAppliedSeq = ++settingsFetchSeq;
+      applyServerSnapshot(snapshot);
     }
 
     async function fetchSettings() {
@@ -281,7 +433,10 @@
         }
         settingsAppliedSeq = mine;
         if (p) applyServerSnapshot(p);
-        if (s) applyServerSnapshot(s);
+        if (s) {
+          applyServerSnapshot(s);
+          window.sushiAdmin?.syncSettings?.(s);
+        }
       } catch {}
     }
 
@@ -297,13 +452,21 @@
       const badTurns = !Number.isInteger(turnsVal) || turnsVal < 1 || turnsVal > 256;
       turnsRow.setError(badTurns ? "Enter a whole number from 1 to 256." : "");
 
-      if (badCompact || badTurns) return;
+      const wsCheck = (!state.workspaceRootSupported || state.workspaceRootLocked)
+        ? { ok: true, value: null, error: "" }
+        : validateWorkspaceRoot(sWorkspaceRoot.value);
+      workspaceRow.setError(wsCheck.ok ? "" : wsCheck.error);
+
+      if (badCompact || badTurns || !wsCheck.ok) return;
 
       const nextFast = sFastModel.value.trim();
       const nextAccess = sDefaultAccess.value === "full_access" ? "full_access" : "read_only";
+      const nextWorkspaceRoot = sWorkspaceRoot.value.trim();
+      const wsChanged = state.workspaceRootSupported && !state.workspaceRootLocked && nextWorkspaceRoot !== state.workspaceRootFile;
       const saveBtn = q("boardSettingsSave");
 
       state.saving = true;
+      sWorkspaceReset.disabled = true;
       errBanner?.clear();
       if (saveBtn) {
         saveBtn.disabled = true;
@@ -317,6 +480,7 @@
           default_access: nextAccess,
         };
         if (!state.fastModelLocked) boardPayload.fast_model = nextFast || null;
+        if (wsChanged) boardPayload.workspace_root = wsCheck.value;
         const resp = await ctx.api("/v1/settings", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -340,13 +504,18 @@
           state.defaultCompactPct = compactVal;
           state.defaultMaxTurns = turnsVal;
           state.defaultAccess = nextAccess;
+          if (wsChanged) state.workspaceRootFile = nextWorkspaceRoot;
+          state.wsDirty = false;
           state.dirty = false;
+          syncWorkspaceRowUi();
           renderFastModelChip();
           errBanner?.show(ctx.formatErrorBody(raw, "Applied for this session (server does not persist board defaults yet)."), { tone: "warn" });
           return;
         }
         if (!resp.ok) {
-          errBanner?.show(ctx.formatErrorBody(raw, `Failed to save board settings (${resp.status})`), { tone: "err" });
+          const msg = ctx.formatErrorBody(raw, `Failed to save board settings (${resp.status})`);
+          errBanner?.show(msg, { tone: "err" });
+          if (wsChanged && /workspace_root|--mcp-root|directory/i.test(msg)) workspaceRow.setError(msg);
           return;
         }
         settingsAppliedSeq = ++settingsFetchSeq;
@@ -354,11 +523,16 @@
         state.defaultCompactPct = compactVal;
         state.defaultMaxTurns = turnsVal;
         state.defaultAccess = nextAccess;
+        if (wsChanged) state.workspaceRootFile = nextWorkspaceRoot;
+        state.wsDirty = false;
         state.dirty = false;
         try {
           const parsed = JSON.parse(raw);
           applyServerSnapshot(parsed);
         } catch {}
+        if (wsChanged) {
+          window.sushiAdmin?.syncSettings?.({ board_patch: { workspace_root: wsCheck.value } });
+        }
         if (!state.fastModelLocked) {
           if (!nextFast) {
             state.fastInfo = { configured: "", active: "", mode: "default_primary" };
@@ -367,15 +541,17 @@
             state.fastInfo = { configured: nextFast, active: nextFast, mode: loaded ? "explicit_loaded" : "explicit_autoloaded" };
           }
         }
+        syncWorkspaceRowUi();
         renderFastModelChip();
         paneCtrl?.close({ focusTrigger: true });
-        ctx.toast("Board settings saved", "ok");
+        ctx.toast(wsChanged ? "Board settings saved — workspace directory applies at next start" : "Board settings saved", "ok");
         fetchSettings();
         ctx.refreshWorkers?.();
       } catch (err) {
         errBanner?.show(`Failed to save board settings: ${err?.message || err}`, { tone: "err" });
       } finally {
         state.saving = false;
+        syncWorkspaceRowUi();
         if (saveBtn) {
           saveBtn.disabled = ctx.isOffline();
           saveBtn.removeAttribute("aria-busy");
@@ -383,7 +559,11 @@
       }
     }
 
+    q("boardSettingsCancel")?.addEventListener("click", () => {
+      syncFormFromState();
+    });
     q("boardSettingsForm")?.addEventListener("submit", saveSettings);
+    syncWorkspaceRowUi();
     renderFastModelChip();
     renderRootReadout();
 
@@ -403,6 +583,7 @@
         rebuildFastModelOptions();
       },
       applyServerSnapshot,
+      syncExternalSettings,
       fetchSettings,
       getDefaults() {
         return {
@@ -411,6 +592,10 @@
           defaultMaxTurns: state.defaultMaxTurns,
           defaultAccess: state.defaultAccess,
           workspaceRoot: state.workspaceRoot,
+          workspaceRootFile: state.workspaceRootFile,
+          workspaceRootDefault: state.workspaceRootDefault,
+          workspaceRootLocked: state.workspaceRootLocked,
+          workspaceRootSupported: state.workspaceRootSupported,
         };
       },
     };

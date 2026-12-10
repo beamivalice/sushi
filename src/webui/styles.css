@@ -127,7 +127,7 @@ button.ui-pill:disabled { opacity: .55; cursor: default; }
 .ui-field[data-layout="row"] .ui-field-ctl { grid-row: 1 / span 2; grid-column: 2; display: flex; flex-direction: column; gap: 4px; align-items: flex-end; }
 .ui-field-ctl-line { display: flex; align-items: center; gap: var(--s2); min-width: 0; flex-wrap: wrap; }
 .ui-field[data-layout="stack"] .ui-field-ctl-line { flex-wrap: nowrap; }
-.ui-field-hint { font-size: var(--fs-xs); color: var(--text-3); }
+.ui-field-hint { font-size: var(--fs-xs); color: var(--text-3); overflow-wrap: anywhere; }
 .ui-field-err { font-size: var(--fs-xs); color: var(--err); font-weight: 550; }
 .ui-field-warn { font-size: var(--fs-xs); color: var(--warn); }
 .ui-field [aria-invalid="true"] { border-color: var(--err); }
@@ -150,6 +150,9 @@ button.ui-pill:disabled { opacity: .55; cursor: default; }
 .ui-banner > span { flex: 1; min-width: 0; white-space: pre-line; overflow-wrap: anywhere; }
 #mcpCard .card-h { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); flex-wrap: wrap; }
 #mcpCard .mcp-switch-actions { display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap; }
+#mcpCard .set[data-key="workspace_root"] { grid-template-columns: minmax(180px, 1fr) minmax(240px, 340px); }
+#mcpCard .set[data-key="workspace_root"] .row-in { flex-wrap: wrap; }
+#mcpCard .set[data-key="workspace_root"] .row-in input { flex: 1 1 180px; min-width: 0; }
 
 /* App shell */
 #appShell { display: flex; flex-direction: column; height: 100dvh; }
@@ -576,7 +579,7 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 .set .ctl, .set.ui-field[data-layout="row"] .ctl.ui-field-ctl { grid-row: 1 / span 2; grid-column: 2; align-self: center; align-items: stretch; display: flex; flex-direction: column; gap: var(--s1); min-width: 0; }
 .set .ctl input, .set .ctl select { height: var(--h-ctl); }
 .set .ctl .row-in { display: flex; align-items: center; gap: var(--s2); }
-.set .ctl .hint { font-size: var(--fs-xs); color: var(--text-3); }
+.set .ctl .hint { font-size: var(--fs-xs); color: var(--text-3); overflow-wrap: anywhere; }
 .set .ctl .bad { font-size: var(--fs-xs); color: var(--err); }
 .set .ctl .warn { font-size: var(--fs-xs); color: var(--warn); }
 .set .ctl input[aria-invalid="true"] { border-color: var(--err); }
@@ -609,7 +612,7 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 .loop-dl .why.err { color: var(--err); font-size: var(--fs-xs); }
 @media (max-width: 640px) {
   .page-head .in, .page-body { padding-left: var(--s4); padding-right: var(--s4); }
-  .set, .set.ui-field[data-layout="row"] { grid-template-columns: 1fr; }
+  .set, .set.ui-field[data-layout="row"], #mcpCard .set[data-key="workspace_root"] { grid-template-columns: 1fr; }
   .set .ctl, .set.ui-field[data-layout="row"] .ctl.ui-field-ctl { grid-row: auto; grid-column: 1; align-items: stretch; }
 }
 
@@ -1136,6 +1139,9 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 #boardPanel .board-pane-head-left { display: flex; align-items: center; flex-wrap: wrap; gap: 6px var(--s2); min-width: 0; }
 #boardPanel .board-pane-title { font-size: var(--fs-sm); font-weight: 650; color: var(--text); }
 #boardPanel .board-pane-sub { font-size: var(--fs-xs); }
+#boardPanel #boardRootReadout { overflow-wrap: anywhere; }
+#boardPanel #boardSettingsPane .ui-field[data-name="workspace_root"] .ui-field-ctl-line input { flex: 1 1 auto; min-width: 0; }
+#boardPanel #boardSettingsPane .ui-field[data-name="workspace_root"] .ui-field-ctl-line button { flex: none; }
 #boardPanel .board-preset-chips { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 #boardPanel .board-grid-form { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--s3); }
 #boardPanel .board-col-2 { grid-column: span 2; }

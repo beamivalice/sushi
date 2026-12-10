@@ -1099,6 +1099,183 @@ async function main() {
     assert.equal(h.document.querySelector('#modelsDetail .savebar').hidden, true, 'savebar hides immediately after noteSaved');
   }
 
+  // 7b. Settings #mcpCard: Default workspace directory (`server.board.workspace_root`)
+  //     save, reset to null, client absolute/`~/` & `..` validation, `--mcp-root` lock, and 400 refusal message
+  {
+    let wsFile = null;
+    let wsLocked = false;
+    let wsFlag = null;
+    let wsActive = '/Users/demo/.sushi/workspace';
+    let wsRefuse = null;
+    const wsPosts = [];
+    const h = bootModelsHarness({
+      models: [{ id: 'm1', state: 'unloaded', context_length: 8192, bytes_on_disk: 2 * GiB }],
+      handlers: {
+        'GET /v1/settings': () => makeResp(200, {
+          file: '/h/.sushi/model-settings.json',
+          model_keys: ALL_24_SPECS,
+          applies: 'next load',
+          server: {
+            models_dir: { default: '/h/.sushi/models', boot_roots: ['/models'], file: null, flag: '', source: 'default', locked: false, applies: 'models are rescanned at once' },
+            prefix_cache_disk_gb: { file: 20, flag: null, source: 'file', locked: false, effective_bytes: 20 * GiB, ask_bytes: 20 * GiB, applies: 'at once' },
+            prefix_cache_mem_gb: { file: null, flag: null, source: 'default', locked: false, ask_bytes: 0, default_bytes: 0, min: 0, max: 512, max_decimals: 1, applies: 'next load' },
+            update_check: { file: null, flag: null, default: true, source: 'default', locked: false, applies: 'applies at once' },
+            pack_update_check: { file: null, flag: null, default: true, source: 'default', locked: false, applies: 'applies at once' },
+            skip_mem_preflight: { file: null, flag: null, default: false, source: 'default', locked: false, applies: 'applies at once' },
+            continue_after_thought: { file: null, flag: null, default: true, source: 'default', locked: false, applies: 'applies at once' },
+            hf_cache: { file: null, flag: null, path: '/h/.cache/hf', default: false, source: 'default', locked: false, applies: 'models are rescanned at once' },
+            port: { file: null, flag: null, default: 12345, source: 'default', locked: false, applies: 'next start' },
+            mcp_port: { file: 12346, flag: null, default: 0, suggested: 12346, source: 'file', locked: false, applies: 'next start' },
+            board: {
+              mcp_root: wsActive,
+              active: true,
+              enabled: { file: true, flag: null, default: true, active: true, source: 'file', locked: false, applies: 'next start' },
+              workspace_root: {
+                file: wsFile,
+                flag: wsFlag,
+                default: '/Users/demo/.sushi/workspace',
+                source: wsLocked ? 'flag' : wsFile != null ? 'file' : 'default',
+                locked: wsLocked,
+                applies: wsLocked ? 'set by --mcp-root until a start without it' : 'saved; applies at the next start',
+              },
+            },
+            wired_margin_gib: { file: null, flag: null, default: 0, min: 0, max: 32, source: 'default', locked: false, applies: 'applies at once' },
+            max_concurrent: { file: null, flag: null, default: 1, min: 1, max: 64, source: 'default', locked: false, applies: 'next load' },
+            max_request_mb: { file: null, default: 128, min: 1, max: 1024, source: 'default', locked: false, applies: 'applies at once' },
+          },
+          models: [{ id: 'm1', keys: ['ctx_size'], settings: allSettings() }],
+        }),
+        'POST /v1/settings': ({ body }) => {
+          wsPosts.push(body);
+          if (wsRefuse) {
+            const msg = wsRefuse;
+            wsRefuse = null;
+            return makeResp(400, { error: { type: 'invalid_setting', message: msg } });
+          }
+          if (body?.server?.board && 'workspace_root' in body.server.board) {
+            wsFile = body.server.board.workspace_root;
+          }
+          return makeResp(200, { ok: true, applied: { board: 'saved; applies at the next start' } });
+        },
+      },
+    });
+
+    h.win.sushiAdmin.show('settings');
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    // #mcpCard copy mentions ~/.sushi/workspace default
+    assert.match(h.document.querySelector('.set[data-key="mcp_port"] .help').textContent, /~\/\.sushi\/workspace/);
+
+    // Default state of workspace_root FieldRow
+    const wsRow = h.document.querySelector('#mcpCard .set[data-key="workspace_root"]');
+    const wsIn = h.document.getElementById('mcpWorkspaceRoot');
+    const wsSave = h.document.getElementById('mcpWorkspaceSave');
+    const wsReset = h.document.getElementById('mcpWorkspaceReset');
+    assert.ok(wsRow && wsIn && wsSave && wsReset, 'workspace_root FieldRow controls exist in #mcpCard');
+    assert.equal(wsRow.dataset.ui, 'field-row');
+    assert.equal(wsRow.dataset.source, 'default');
+    assert.equal(wsRow.dataset.applyMode, 'next-start');
+    assert.equal(wsRow.dataset.dirty, 'false');
+    assert.equal(wsRow.dataset.locked, 'false');
+    assert.equal(wsIn.placeholder, '/Users/demo/.sushi/workspace');
+    assert.equal(wsIn.value, '');
+    assert.equal(wsSave.hidden, true);
+    assert.equal(wsReset.hidden, true);
+    assert.match(wsRow.querySelector('.badges').textContent, /Next start/);
+
+    // Client-side validation rejects relative path and `..` segments
+    wsIn.value = 'projects/foo';
+    wsIn.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(wsRow.dataset.dirty, 'true');
+    assert.equal(wsRow.dataset.invalid, 'true');
+    assert.equal(wsIn.getAttribute('aria-invalid'), 'true');
+    assert.equal(wsSave.hidden, false);
+    assert.equal(wsSave.disabled, true);
+    assert.match(wsRow.querySelector('.bad').textContent, /absolute path|~\//i);
+
+    wsIn.value = '~/work/../secret';
+    wsIn.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(wsRow.dataset.invalid, 'true');
+    assert.equal(wsSave.disabled, true);
+    assert.match(wsRow.querySelector('.bad').textContent, /\.\./);
+
+    // Should-fix 3: Bare `~` is accepted by client validation matching backend checkWorkspaceRootSyntax
+    wsIn.value = '~';
+    wsIn.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(wsRow.dataset.invalid, 'false', 'bare ~ must be accepted matching backend');
+    assert.equal(wsSave.disabled, false);
+
+    // Blocker 1: Settings refresh notifies window.sushiBoard.syncSettings
+    const boardSynced = [];
+    h.win.sushiBoard = { syncSettings(snap) { boardSynced.push(snap); } };
+
+    // Server 400 refusal message surfaces inline without discarding draft
+    wsRefuse = 'workspace_root must be an existing directory';
+    wsIn.value = '/Users/demo/nonexistent';
+    wsIn.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(wsRow.dataset.invalid, 'false');
+    assert.equal(wsSave.disabled, false);
+    wsSave.dispatchEvent({ type: 'click', bubbles: true });
+    for (let i = 0; i < 6; i += 1) await flushMicrotasks();
+    assert.equal(wsPosts.length, 1);
+    assert.equal(wsRow.querySelector('.bad').textContent, 'workspace_root must be an existing directory');
+    assert.equal(wsRow.dataset.invalid, 'true');
+    assert.equal(wsIn.getAttribute('aria-invalid'), 'true');
+    assert.equal(wsIn.value, '/Users/demo/nonexistent', '400 refusal preserves draft for editing');
+
+    // Valid save persists `{ server: { board: { workspace_root } } }`, updates Saved + Next start pills & Reset button
+    wsIn.value = '/Users/demo/projects';
+    wsIn.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(wsRow.querySelector('.bad').textContent, '', 'typing clears previous 400 error');
+    wsSave.dispatchEvent({ type: 'click', bubbles: true });
+    for (let i = 0; i < 6; i += 1) await flushMicrotasks();
+    assert.deepEqual(wsPosts[1], { server: { board: { workspace_root: '/Users/demo/projects' } } });
+    assert.equal(wsRow.dataset.source, 'file');
+    assert.equal(wsRow.dataset.dirty, 'false');
+    assert.equal(wsRow.dataset.invalid, 'false');
+    assert.equal(wsIn.value, '/Users/demo/projects');
+    assert.equal(wsSave.hidden, true);
+    assert.equal(wsReset.hidden, false);
+    assert.match(wsRow.querySelector('.badges').textContent, /Saved/);
+    assert.match(wsRow.querySelector('.badges').textContent, /Next start/);
+    assert.match(wsRow.querySelector('.hint').textContent, /Active now: \/Users\/demo\/\.sushi\/workspace/);
+
+    // Reset button posts `{ server: { board: { workspace_root: null } } }` and clears back to default
+    wsActive = '/Users/demo/projects';
+    wsReset.dispatchEvent({ type: 'click', bubbles: true });
+    for (let i = 0; i < 6; i += 1) await flushMicrotasks();
+    assert.deepEqual(wsPosts[2], { server: { board: { workspace_root: null } } });
+    assert.equal(wsRow.dataset.source, 'default');
+    assert.equal(wsIn.value, '');
+    assert.equal(wsReset.hidden, true);
+    assert.doesNotMatch(wsRow.querySelector('.badges').textContent, /Saved/);
+    // Should-fix 5: When reset to default while custom path is active, hint says "default path applies at next start"
+    assert.match(wsRow.querySelector('.hint').textContent, /Active now: \/Users\/demo\/projects · default path applies at next start\./);
+    assert.ok(boardSynced.length >= 1, 'Settings save/refresh pushes snapshot to window.sushiBoard.syncSettings');
+
+    // Blocker 1: Board save pushes synchronous board_patch into Settings via window.sushiAdmin.syncSettings
+    h.win.sushiAdmin.syncSettings({ board_patch: { workspace_root: '/Users/demo/from-board' } });
+    assert.equal(wsIn.value, '/Users/demo/from-board', 'window.sushiAdmin.syncSettings updates #mcpWorkspaceRoot synchronously');
+    assert.equal(wsRow.dataset.source, 'file');
+
+    // Locked by `--mcp-root`: shows `Locked by --mcp-root` pill, disables input, hides Save & Reset,
+    // and keeps data-apply-mode="next-start" with real backend string "set by --mcp-root until a start without it"
+    wsLocked = true;
+    wsFlag = '/cli/workspace';
+    await h.win.sushiAdmin.refresh();
+    for (let i = 0; i < 4; i += 1) await flushMicrotasks();
+    assert.equal(wsRow.dataset.locked, 'true');
+    assert.equal(wsRow.dataset.source, 'flag');
+    assert.equal(wsRow.dataset.applyMode, 'next-start', 'real backend "until a start" string keeps data-apply-mode="next-start"');
+    assert.equal(wsIn.disabled, true);
+    assert.equal(wsIn.value, '/cli/workspace');
+    assert.equal(wsSave.hidden, true);
+    assert.equal(wsReset.hidden, true);
+    assert.match(wsRow.querySelector('.badges').textContent, /Locked by --mcp-root/);
+    assert.match(wsRow.querySelector('.help').textContent, /--mcp-root \/cli\/workspace/);
+  }
+
   // 8. Security & CSS Hygiene
   {
     const modelsSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/webui/js/models.js'), 'utf8');
