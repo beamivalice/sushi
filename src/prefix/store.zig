@@ -2093,22 +2093,8 @@ pub const Store = struct {
 
     fn markGaps(self: *Store) void {
         const a = self.allocator;
-        const Span = struct {
-            pack: u32,
-            off: u32,
-            end: u32,
-            fn less(_: void, x: @This(), y: @This()) bool {
-                return x.pack < y.pack or (x.pack == y.pack and x.off < y.off);
-            }
-        };
-        const spans = a.alloc(Span, self.blocks.count()) catch return;
+        const spans = self.sortedLiveSpans() catch return;
         defer a.free(spans);
-        var it = self.blocks.iterator();
-        var n: usize = 0;
-        while (it.next()) |kv| : (n += 1) {
-            spans[n] = .{ .pack = kv.value_ptr.pack, .off = kv.value_ptr.off, .end = kv.value_ptr.off +| kv.key_ptr.len };
-        }
-        std.mem.sort(Span, spans, {}, Span.less);
         var i: usize = 0;
         while (i < spans.len) {
             const id = spans[i].pack;
@@ -2549,26 +2535,35 @@ pub const Store = struct {
     fn hasOverlappingLiveBlocks(self: *const Store) !bool {
         const count = self.blocks.count();
         if (count <= 1) return false;
-        const Span = struct {
-            pack: u32,
-            off: u32,
-            end: u32,
-            fn less(_: void, x: @This(), y: @This()) bool {
-                return x.pack < y.pack or (x.pack == y.pack and x.off < y.off);
-            }
-        };
-        const spans = try self.allocator.alloc(Span, count);
+        const spans = try self.sortedLiveSpans();
         defer self.allocator.free(spans);
+        for (1..spans.len) |i| {
+            if (spans[i].pack == spans[i - 1].pack and spans[i].off < spans[i - 1].end) return true;
+        }
+        return false;
+    }
+
+    /// One live block extent in its pack.
+    const LiveSpan = struct {
+        pack: u32,
+        off: u32,
+        end: u32,
+        fn less(_: void, x: @This(), y: @This()) bool {
+            return x.pack < y.pack or (x.pack == y.pack and x.off < y.off);
+        }
+    };
+
+    /// Every live block as a `(pack, off, end)` span, sorted by pack then offset: the single sorted pass shared
+    /// by `hasOverlappingLiveBlocks` and `markGaps`.
+    fn sortedLiveSpans(self: *const Store) ![]LiveSpan {
+        const spans = try self.allocator.alloc(LiveSpan, self.blocks.count());
         var it = self.blocks.iterator();
         var n: usize = 0;
         while (it.next()) |kv| : (n += 1) {
             spans[n] = .{ .pack = kv.value_ptr.pack, .off = kv.value_ptr.off, .end = kv.value_ptr.off +| kv.key_ptr.len };
         }
-        std.mem.sort(Span, spans, {}, Span.less);
-        for (1..spans.len) |i| {
-            if (spans[i].pack == spans[i - 1].pack and spans[i].off < spans[i - 1].end) return true;
-        }
-        return false;
+        std.mem.sort(LiveSpan, spans, {}, LiveSpan.less);
+        return spans;
     }
 
     fn replayFramesLenient(self: *Store, bytes: []const u8, skip_upto: u64, is_snapshot: bool) !Lenient {
