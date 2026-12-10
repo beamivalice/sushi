@@ -107,18 +107,31 @@ pub fn plan(v: View, t1: u32, drafts: []const u32, masks: []bool, stride: usize)
     _ = try advance(v, t1);
     var stop = false;
     var masked = false;
+    // A draft with no plain bytes in the JSON body leaves the grammar and protocol state exactly as
+    // they were, so the next row's mask is the previous row's mask: copy it instead of re-walking the
+    // vocabulary (`buildMask` probes the whole token table).
+    var unchanged = false;
+    var reuse_row: ?usize = null;
     var r: usize = 0;
     while (true) : (r += 1) {
         const row = masks[r * stride ..][0..stride];
-        switch (try maskFor(v, row[0..n])) {
-            .open => @memset(row[0..n], true),
-            .masked => masked = true,
+        if (unchanged) if (reuse_row) |src| {
+            @memcpy(row, masks[src * stride ..][0..stride]);
+        };
+        if (!(unchanged and reuse_row != null)) {
+            switch (try maskFor(v, row[0..n])) {
+                .open => @memset(row[0..n], true),
+                .masked => masked = true,
+            }
+            @memset(row[n..], false);
+            reuse_row = r;
         }
-        @memset(row[n..], false);
         if (stop or r == drafts.len) break;
         const d = drafts[r];
         if (d >= n or !row[d]) break;
         if (v.pstate.phase == .reasoning and (d == 0 or std.mem.indexOfScalar(u32, v.eos_ids, d) != null)) break;
+        const bytes = v.token_bytes.bytes[d];
+        unchanged = v.pstate.phase == .json_body and (bytes == null or bytes.?.len == 0);
         _ = try advance(v, d);
         stop = std.mem.indexOfScalar(u32, v.eos_ids, d) != null;
     }
@@ -264,6 +277,34 @@ test "plan: past the close the rows take the JSON mask" {
     const closes = try run(&fx, Fixture.think_close_json, &.{ Fixture.quote, Fixture.key_a }, &masks);
     try testing.expectEqual(@as(usize, 3), closes.rows);
     try testing.expect(rowOf(&masks, 0)[Fixture.quote] and !rowOf(&masks, 0)[Fixture.prose]);
+}
+
+test "plan: rows behind a draft that cannot move the grammar reuse the previous row's mask" {
+    var fx: Fixture = undefined;
+    try fx.init(.json_body);
+    defer fx.deinit();
+    // A dead grammar masks nothing, so every row is open and every draft advances nothing: the
+    // rows are copies of the first one instead of a fresh full-vocab walk each.
+    fx.grammar.dead = true;
+    var masks: [5 * Fixture.words.len]bool = undefined;
+    const planned = try run(&fx, 0, &.{ 0, 0, 0 }, &masks);
+    try testing.expectEqual(@as(usize, 4), planned.rows);
+    try testing.expect(!planned.masked);
+    for (1..4) |r| try testing.expectEqualSlices(bool, rowOf(&masks, 0), rowOf(&masks, r));
+}
+
+test "plan: a complete grammar reuses the row after an EOS draft, which carries no bytes" {
+    var fx: Fixture = undefined;
+    try fx.init(.json_body);
+    defer fx.deinit();
+    // Everything but the closing brace is committed; the pending `}` completes the grammar before row 0.
+    for ("{\"a\":true") |b| try testing.expect(try fx.grammar.acceptByte(b));
+    try testing.expect(!fx.grammar.isComplete());
+    var masks: [4 * Fixture.words.len]bool = undefined;
+    const planned = try run(&fx, Fixture.close_brace, &.{ Fixture.eos, Fixture.prose }, &masks);
+    try testing.expectEqual(@as(usize, 2), planned.rows);
+    try testing.expectEqualSlices(bool, rowOf(&masks, 0), rowOf(&masks, 1));
+    try testing.expect(rowOf(&masks, 0)[Fixture.eos]);
 }
 
 test "advance: the close reports the payload it carried and the state moves into the body" {

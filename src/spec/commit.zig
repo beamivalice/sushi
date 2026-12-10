@@ -374,13 +374,30 @@ pub const FilteredRow = struct {
         do_p: bool,
         do_m: bool,
     ) !?FilteredRow {
+        // One pass over the vocab: the histogram, plus — when `top_k` alone bounds the row — the
+        // candidate entries themselves. `cut` never reaches 31, so every candidate lives in a bucket
+        // below 31 and can be kept here instead of re-walking the vocab. The `top_p`-only path needs
+        // `rest_exp` accumulated in ascending id order, which needs `cut` first, so it keeps the rescan.
         var counts: [32]u32 = @splat(0);
+        var cands: [shortlist_cap]Cand = undefined;
+        var n_cands: usize = 0;
+        var dropped: [31]u32 = @splat(0);
         for (0..logits.len) |i| {
             const v = scaledVal(logits, suppress, i, inv_t);
             if (!(v > -std.math.inf(f32))) continue;
             const diff = max_val - v;
             const b: usize = if (diff >= 31.0) 31 else @intFromFloat(@max(@as(f32, 0.0), diff));
             counts[b] += 1;
+            if (!do_k or b >= 31) continue;
+            if (n_cands < shortlist_cap) {
+                cands[n_cands] = .{
+                    .id = @intCast(i),
+                    .key = floatKey(v),
+                    .val = v,
+                    .exp_w = @exp(@as(f64, v) - @as(f64, max_val)),
+                };
+                n_cands += 1;
+            } else dropped[b] += 1;
         }
 
         var cut: usize = 31;
@@ -423,26 +440,47 @@ pub const FilteredRow = struct {
         }
         if (cut >= 31 or total == 0 or total > shortlist_cap) return null;
 
-        var cands: [shortlist_cap]Cand = undefined;
-        var n_cands: usize = 0;
         var rest_exp: f64 = 0.0;
-        for (0..logits.len) |i| {
-            const v = scaledVal(logits, suppress, i, inv_t);
-            if (!(v > -std.math.inf(f32))) continue;
-            const diff = max_val - v;
-            const b: usize = if (diff >= 31.0) 31 else @intFromFloat(@max(@as(f32, 0.0), diff));
-            if (b <= cut) {
-                if (n_cands >= shortlist_cap) return null;
-                cands[n_cands] = .{
-                    .id = @intCast(i),
-                    .key = floatKey(v),
-                    .val = v,
-                    .exp_w = @exp(@as(f64, v) - @as(f64, max_val)),
-                };
-                n_cands += 1;
-            } else if (!do_k and do_p) {
-                const d64 = @as(f64, max_val) - @as(f64, v);
-                if (d64 < 89.0) rest_exp += @exp(-d64);
+        // `cut` is only known now, and a bucket-31 entry is never a candidate: the fused pass may have
+        // to be re-walked when an entry the shortlist needed was dropped for want of room.
+        var rescan = !do_k;
+        if (do_k) {
+            for (0..@min(cut + 1, dropped.len)) |b| {
+                if (dropped[b] != 0) rescan = true;
+            }
+            if (!rescan) {
+                var w: usize = 0;
+                for (cands[0..n_cands]) |c| {
+                    const diff = max_val - c.val;
+                    const b: usize = if (diff >= 31.0) 31 else @intFromFloat(@max(@as(f32, 0.0), diff));
+                    if (b <= cut) {
+                        cands[w] = c;
+                        w += 1;
+                    }
+                }
+                n_cands = w;
+            }
+        }
+        if (rescan) {
+            n_cands = 0;
+            for (0..logits.len) |i| {
+                const v = scaledVal(logits, suppress, i, inv_t);
+                if (!(v > -std.math.inf(f32))) continue;
+                const diff = max_val - v;
+                const b: usize = if (diff >= 31.0) 31 else @intFromFloat(@max(@as(f32, 0.0), diff));
+                if (b <= cut) {
+                    if (n_cands >= shortlist_cap) return null;
+                    cands[n_cands] = .{
+                        .id = @intCast(i),
+                        .key = floatKey(v),
+                        .val = v,
+                        .exp_w = @exp(@as(f64, v) - @as(f64, max_val)),
+                    };
+                    n_cands += 1;
+                } else if (!do_k and do_p) {
+                    const d64 = @as(f64, max_val) - @as(f64, v);
+                    if (d64 < 89.0) rest_exp += @exp(-d64);
+                }
             }
         }
         if (n_cands == 0) return .{ .kind = .degenerate };
@@ -809,4 +847,136 @@ pub fn rejectionSampleVerdict(
         .accepted = @intCast(n_drafts),
         .pending = bonus_row.sample(bonus_logits, suppress_mask, u_bonus),
     };
+}
+
+test "FilteredRow: the top_k shortlist keeps the same entries, ids and probabilities as a fresh build" {
+    const allocator = std.testing.allocator;
+    var logits: [257]f32 = undefined;
+    for (&logits, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.5;
+    const sampling: sampler.SamplingParams = .{ .temperature = 1.0, .top_k = 40, .top_p = 1.0, .min_p = 0.0 };
+    var row = try FilteredRow.init(allocator, &logits, null, sampling);
+    defer row.deinit(allocator);
+    const es = row.entries();
+    try std.testing.expectEqual(@as(usize, 40), es.len);
+    var prev_id: u32 = 0;
+    for (es, 0..) |e, k| {
+        if (k > 0) try std.testing.expect(prev_id < e.id);
+        prev_id = e.id;
+    }
+    var total: f64 = 0;
+    for (es) |e| total += @as(f64, e.prob);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), total, 1e-5);
+}
+
+test "FilteredRow: a top_k wider than the shortlist takes the full sorted walk" {
+    const allocator = std.testing.allocator;
+    const n = 1200;
+    const logits = try allocator.alloc(f32, n);
+    defer allocator.free(logits);
+    for (logits, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i));
+    const sampling: sampler.SamplingParams = .{ .temperature = 1.0, .top_k = 1100, .top_p = 1.0, .min_p = 0.0 };
+    var row = try FilteredRow.init(allocator, logits, null, sampling);
+    defer row.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1100), row.entries().len);
+    try std.testing.expectEqual(@as(u32, 100), row.entries()[0].id);
+    try std.testing.expectEqual(@as(u32, 1199), row.entries()[1099].id);
+}
+
+test "FilteredRow: a suppressed bucket-31 tail and top_p still take the full walk" {
+    const allocator = std.testing.allocator;
+    var logits: [200]f32 = undefined;
+    for (&logits, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i));
+    const suppress = try allocator.alloc(bool, logits.len);
+    defer allocator.free(suppress);
+    @memset(suppress, false);
+    suppress[199] = true;
+    const sampling: sampler.SamplingParams = .{ .temperature = 1.0, .top_k = 0, .top_p = 0.9, .min_p = 0.0 };
+    var row = try FilteredRow.init(allocator, &logits, suppress, sampling);
+    defer row.deinit(allocator);
+    try std.testing.expect(row.entries().len > 0);
+    try std.testing.expectEqual(@as(f64, 0.0), row.probOf(&logits, suppress, 199));
+    // The top_p nucleus is the largest unsuppressed logit (id 198); the lowest ids fall outside it.
+    try std.testing.expect(row.probOf(&logits, suppress, 198) > 0.0);
+    for (row.entries()) |e| try std.testing.expect(e.id != 199);
+}
+
+/// Builds `logits`' row through `FilteredRow.init` (single-pass shortlist when it applies) and through
+/// `buildFullSorted`, and requires the same kind, ids and bit-identical probabilities.
+fn expectShortlistParity(allocator: std.mem.Allocator, logits: []const f32, sampling: sampler.SamplingParams) !FilteredRow {
+    const inv_t: f32 = 1.0 / sampling.temperature;
+    var max_val: f32 = -std.math.inf(f32);
+    for (0..logits.len) |i| max_val = @max(max_val, FilteredRow.scaledVal(logits, null, i, inv_t));
+    const do_k = sampling.top_k > 0 and sampling.top_k < logits.len;
+    const do_p = sampling.top_p < 1.0;
+    const do_m = sampling.min_p > 0.0;
+    var want = try FilteredRow.buildFullSorted(allocator, logits, null, sampling, inv_t, max_val, do_k, do_p, do_m);
+    defer want.deinit(allocator);
+    var got = try FilteredRow.init(allocator, logits, null, sampling);
+    errdefer got.deinit(allocator);
+    try std.testing.expectEqual(want.kind, got.kind);
+    const we = want.entries();
+    const ge = got.entries();
+    try std.testing.expectEqual(we.len, ge.len);
+    for (we, ge) |w, g| {
+        try std.testing.expectEqual(w.id, g.id);
+        try std.testing.expectEqual(@as(u32, @bitCast(w.prob)), @as(u32, @bitCast(g.prob)));
+    }
+    return got;
+}
+
+test "FilteredRow: the top_k single-pass shortlist is bit-exact with the full sorted walk" {
+    const allocator = std.testing.allocator;
+    const n = 900;
+    const logits = try allocator.alloc(f32, n);
+    defer allocator.free(logits);
+    var state: u64 = 0x9E3779B97F4A7C15;
+    for (logits) |*v| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        v.* = @as(f32, @floatFromInt(state >> 40)) / @as(f32, 1 << 20) * 12.0 - 6.0;
+    }
+    logits[17] = logits[600]; // an exact tie must break by id in both builds
+    for ([_]sampling_case{
+        .{ .k = 1, .p = 1.0, .m = 0.0 },
+        .{ .k = 8, .p = 1.0, .m = 0.0 },
+        .{ .k = 40, .p = 1.0, .m = 0.0 },
+        .{ .k = 40, .p = 0.9, .m = 0.0 },
+        .{ .k = 40, .p = 1.0, .m = 0.05 },
+        .{ .k = 40, .p = 0.8, .m = 0.02 },
+    }) |c| {
+        for ([_]f32{ 0.7, 1.0, 1.5 }) |temp| {
+            var row = try expectShortlistParity(allocator, logits, .{ .temperature = temp, .top_k = c.k, .top_p = c.p, .min_p = c.m });
+            row.deinit(allocator);
+        }
+    }
+}
+
+const sampling_case = struct { k: u32, p: f32, m: f32 };
+
+test "FilteredRow: top_k entries pushed past the shortlist capacity are recovered by the rescan" {
+    const allocator = std.testing.allocator;
+    // 1100 low-logit entries (bucket 5) fill the 1024 candidate slots first; the three top-bucket
+    // tokens come after index 1024, so the fused pass drops them (`dropped[0] != 0`) and only the
+    // rescan can find them.
+    const n = 1200;
+    const logits = try allocator.alloc(f32, n);
+    defer allocator.free(logits);
+    for (logits[0..1100], 0..) |*v, i| v.* = -5.5 - @as(f32, @floatFromInt(i % 7)) * 0.01;
+    logits[1100] = 0.0;
+    logits[1101] = -0.3;
+    logits[1102] = -0.7;
+    for (logits[1103..], 0..) |*v, i| v.* = -6.5 - @as(f32, @floatFromInt(i)) * 0.001;
+    var row = try expectShortlistParity(allocator, logits, .{ .temperature = 1.0, .top_k = 3, .top_p = 1.0, .min_p = 0.0 });
+    defer row.deinit(allocator);
+    try std.testing.expectEqual(FilteredRow.Kind.sparse, row.kind);
+    const es = row.entries();
+    try std.testing.expectEqual(@as(usize, 3), es.len);
+    try std.testing.expectEqual(@as(u32, 1100), es[0].id);
+    try std.testing.expectEqual(@as(u32, 1101), es[1].id);
+    try std.testing.expectEqual(@as(u32, 1102), es[2].id);
+
+    // The same shape with top_p and min_p on top still agrees with the full walk.
+    var row2 = try expectShortlistParity(allocator, logits, .{ .temperature = 1.0, .top_k = 3, .top_p = 0.9, .min_p = 0.1 });
+    row2.deinit(allocator);
 }
