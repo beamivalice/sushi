@@ -208,6 +208,29 @@ pub fn servedSpan(e: *const Entry, key: RestoreKey, prompt_len: usize) ?usize {
     return @min(@min(e.tokens.len, prompt_len), limit);
 }
 
+/// Tokens of an entry's head the lookup prefilters on, and how many of them it compares.
+pub const HEAD_PREFILTER_TOKENS = 8;
+
+pub const EntryHead = struct { ids: [HEAD_PREFILTER_TOKENS]u32, len: u8 };
+
+/// The compact head of `tokens`: the first `HEAD_PREFILTER_TOKENS` ids, read fresh from the entry's own slice (an
+/// entry that grew in place, a test that swapped `e.tokens`, and a restamped record all agree by construction).
+pub fn entryHead(tokens: []const u32) EntryHead {
+    var head: EntryHead = .{ .ids = @splat(0), .len = 0 };
+    const n = @min(tokens.len, HEAD_PREFILTER_TOKENS);
+    head.len = @intCast(n);
+    @memcpy(head.ids[0..n], tokens[0..n]);
+    return head;
+}
+
+/// Whether an entry whose head is `head` can share a non-zero prefix with `prompt`: true for a short prompt, a short
+/// entry, and every pair whose compared head tokens agree. `prompt` must already be cut to the served span.
+pub fn headPrefilterHit(head: EntryHead, prompt: []const u32) bool {
+    const n = @min(@min(prompt.len, @as(usize, head.len)), HEAD_PREFILTER_TOKENS);
+    if (n == 0) return true;
+    return prefix_policy.commonPrefixLen(head.ids[0..n], prompt[0..n], n) > 0;
+}
+
 pub const RingRestore = struct { len: usize, cp: ?*const KVCacheSnapshot };
 
 /// Where an entry restores a match of `shared` tokens. A ringed entry's own ring holds the
@@ -322,6 +345,10 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var best: prefix_policy.BestMatch = .{};
             for (self.entries.items, 0..) |*e, i| {
                 const max_shared = servedSpan(e, key, prompt_ids.len) orelse continue;
+                // The head prefilter: an entry whose first tokens disagree serves nothing, so the
+                // (vectorized) prefix walk never runs for it. A prompt cut short by `max_shared` is
+                // compared only up to the cut, exactly what `commonPrefixLen` would have read.
+                if (!headPrefilterHit(entryHead(e.tokens), prompt_ids[0..max_shared])) continue;
                 const shared = prefix_policy.commonPrefixLen(e.tokens, prompt_ids, max_shared);
 
                 // Record the RAW match before the restorability filter can drop
@@ -1153,4 +1180,34 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             return res.tokens;
         }
     };
+}
+
+test "prefix_cache_index: the head prefilter accepts exactly the pairs commonPrefixLen keeps" {
+    const cases = [_]struct { a: []const u32, b: []const u32, n: usize }{
+        .{ .a = &.{}, .b = &.{ 1, 2, 3 }, .n = 0 }, // empty prompt: no compare, accepted
+        .{ .a = &.{ 1, 2, 3 }, .b = &.{ 9, 2, 3 }, .n = 3 }, // first token differs
+        .{ .a = &.{ 1, 2, 3 }, .b = &.{ 1, 9, 3 }, .n = 3 }, // differs inside the head
+        .{ .a = &.{ 1, 2, 3 }, .b = &.{ 1, 2, 3 }, .n = 3 }, // equal short pair
+        .{ .a = &.{ 1, 2, 3 }, .b = &.{ 1, 2, 3, 4 }, .n = 3 }, // prompt longer than the entry
+        .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .n = 9 }, // equal past the head
+        .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 99 }, .n = 9 }, // diverges past the head
+        .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 7, 8, 9, 10, 11, 99 }, .n = 8 }, // diverges at the head's edge
+        .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .n = 4 }, // cut by the served span
+        .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 99, 8, 9, 10, 11, 12, 13 }, .n = 2 }, // cut before the divergence
+    };
+    for (cases) |c| {
+        const shared = prefix_policy.commonPrefixLen(c.a, c.b, c.n);
+        try testing.expectEqual(shared > 0, headPrefilterHit(entryHead(c.a), c.b[0..c.n]));
+    }
+}
+
+test "prefix_cache_index: the head prefilter skips the prefix walk of an entry whose head disagrees" {
+    const shared = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    const other = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 90, 10 };
+    const head: EntryHead = entryHead(&shared);
+    try testing.expectEqual(@as(u8, HEAD_PREFILTER_TOKENS), head.len);
+    try testing.expect(headPrefilterHit(head, &shared));
+    try testing.expect(headPrefilterHit(head, &other)); // shares 8 tokens
+    try testing.expect(!headPrefilterHit(head, &other[8..])); // cut to the divergence: shares nothing
+    try testing.expect(!headPrefilterHit(entryHead(&.{ 9, 2, 3, 4, 5, 6, 7, 8 }), &shared));
 }
