@@ -97,6 +97,8 @@ pub const RdmaSync = struct {
         if (slots == 0 or self.stage_slot_bytes == 0) return null;
         const nb = src.nbytes();
         if (nb == 0 or nb > self.stage_slot_bytes or nb > std.math.maxInt(u32)) return null;
+        if (!src.rowContiguous()) return null;
+        if (((@intFromPtr(ptr) | self.stage_slot_bytes) & 3) != 0) return null;
         if (((src.store.at + src.offset) & 3) != 0) return null;
         const slot: usize = @intCast(seq % slots);
         const off = slot * self.stage_slot_bytes;
@@ -1343,9 +1345,27 @@ pub const Scheduler = struct {
         if (env.rdma_cfg == null) return self.submit(env);
         if (self.pass == null) _ = try self.openPass(env, kernel_prof_on);
         const open = self.pass.?;
+        const staged = if (env.rdma_cfg) |rs| rs.stageSlice(src, rdma_seq) else null;
+        // `stage_copy` / `input_coherent` read `src` on the GPU from `encodeSignal`, bypassing `bindBuffer`: give that read the
+        // same fence and buffer-lifetime tracking a bound operand gets. All fallible work runs BEFORE `self.pass = null`, so an
+        // allocation failure leaves the open pass owned by the scheduler instead of orphaning it.
+        const gpu_reads_src = staged != null or env.use_input_coherent;
+        if (gpu_reads_src) {
+            if (src.store.bind_seq != self.seq) self.pass_binds.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
+            // A chained collective's `src` may still be written by an earlier RDMA job: the staging read waits for it.
+            const src_written = src.store.rdma.get().write_seq;
+            if (src_written > self.rdma.gpu_waited_rdma) {
+                self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, src_written);
+            }
+            src.store.seq = self.seq;
+            if (src.store.bind_seq != self.seq) {
+                src.store.bind_seq = self.seq;
+                self.pass_binds.appendAssumeCapacity(src.store);
+            }
+            if (src.store.origin == .mapped) self.appendPassMapped(@intFromPtr(src.store.ptr) + src.offset, src.reach());
+        }
         self.pass = null;
         const src_gpu_seq = if (src.store.seq == self.seq or src.store.bind_seq == self.seq) self.seq else src.store.seq;
-        const staged = if (env.rdma_cfg) |rs| rs.stageSlice(src, rdma_seq) else null;
         if (staged) |st| {
             // Ensure the RDMA worker finished reading the prior job that used this staging slot
             // before `stage_copy` overwrites it on GPU.
@@ -2648,6 +2668,29 @@ test "RdmaSync.stageSlice enforces size/alignment bounds and Scheduler.recordHos
     src_t.offset = 2;
     try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&src_t, 5));
     src_t.offset = 0;
+
+    // Non-contiguous tensors are rejected: the staging kernel copies one flat byte run.
+    var strided_t = src_t;
+    strided_t.shape[0] = 16;
+    strided_t.strides[0] = 2;
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&strided_t, 5));
+    var rows_t = src_t;
+    rows_t.ndim = 2;
+    rows_t.shape[0] = 4;
+    rows_t.shape[1] = 4;
+    rows_t.strides[0] = 8; // row stride wider than the inner dim
+    rows_t.strides[1] = 1;
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&rows_t, 5));
+    rows_t.strides[0] = 4; // dense rows are fine
+    try t.expect(rs.stageSlice(&rows_t, 5) != null);
+
+    // A slot size that is not a multiple of 4 or a misaligned staging base is rejected.
+    var odd_slot = rs;
+    odd_slot.stage_slot_bytes = 62;
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), odd_slot.stageSlice(&src_t, 5));
+    var odd_ptr = rs;
+    odd_ptr.stage_ptr = @as([*]u8, &stage_mem) + 2;
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), odd_ptr.stageSlice(&src_t, 5));
 
     // Oversized tensor (> stage_slot_bytes) is rejected.
     src_t.shape[0] = 65;
