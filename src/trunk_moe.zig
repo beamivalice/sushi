@@ -1825,6 +1825,79 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                     }
                 }
             }
+            // Stack affine `[qkv; z; ab]` along axis 0 into one QMV bank for S=1 decode, replacing
+            // the separate handles with zero-copy row slices and dropping the original weight keys.
+            if (la.qkvz_stack == null and la.ab_w.ctx != null and la.ab_s.ctx != null and la.ab_b.ctx != null and
+                !@import("trunk_stq.zig").isStq(la.qkv_w) and !@import("trunk_stq.zig").isStq(la.z_w))
+            {
+                const qs_w = mlx.getShape(la.qkv_w);
+                const zs_w = mlx.getShape(la.z_w);
+                const abs_w = mlx.getShape(la.ab_w);
+                const affine_ok = mlx.mlx_array_dtype(la.qkv_w) == .uint32 and mlx.mlx_array_dtype(la.z_w) == .uint32 and mlx.mlx_array_dtype(la.ab_w) == .uint32 and
+                    la.qkv_s.ctx != null and la.qkv_b.ctx != null and la.z_s.ctx != null and la.z_b.ctx != null and
+                    qs_w.len == 2 and zs_w.len == 2 and abs_w.len == 2 and
+                    qs_w[1] == zs_w[1] and qs_w[1] == abs_w[1] and
+                    mlx.getShape(la.qkv_s).len == 2 and mlx.getShape(la.z_s).len == 2 and mlx.getShape(la.ab_s).len == 2 and
+                    mlx.getShape(la.qkv_s)[1] == mlx.getShape(la.z_s)[1] and mlx.getShape(la.qkv_s)[1] == mlx.getShape(la.ab_s)[1] and
+                    mlx.mlx_array_dtype(la.qkv_s) == mlx.mlx_array_dtype(la.z_s) and mlx.mlx_array_dtype(la.qkv_s) == mlx.mlx_array_dtype(la.ab_s) and
+                    mlx.getShape(la.qkv_b).len == 2 and mlx.getShape(la.z_b).len == 2 and mlx.getShape(la.ab_b).len == 2 and
+                    mlx.getShape(la.qkv_b)[1] == mlx.getShape(la.z_b)[1] and mlx.getShape(la.qkv_b)[1] == mlx.getShape(la.ab_b)[1] and
+                    mlx.mlx_array_dtype(la.qkv_b) == mlx.mlx_array_dtype(la.z_b) and mlx.mlx_array_dtype(la.qkv_b) == mlx.mlx_array_dtype(la.ab_b);
+                if (affine_ok) {
+                    const cat3 = struct {
+                        fn run(a: mlx.mlx_array, b: mlx.mlx_array, c: mlx.mlx_array, owned: *std.ArrayList(mlx.mlx_array), alloc: std.mem.Allocator, st: mlx.mlx_stream) !mlx.mlx_array {
+                            var out_arr = mlx.mlx_array_new();
+                            errdefer _ = mlx.mlx_array_free(out_arr);
+                            const arrs = [_]mlx.mlx_array{ a, b, c };
+                            const vec = mlx.mlx_vector_array_new_data(&arrs, 3);
+                            defer _ = mlx.mlx_vector_array_free(vec);
+                            try mlx.check(mlx.mlx_concatenate_axis(&out_arr, vec, 0, st));
+                            try owned.append(alloc, out_arr);
+                            return out_arr;
+                        }
+                    }.run;
+                    const slice0 = struct {
+                        fn run(src: mlx.mlx_array, r0: c_int, r1: c_int, owned: *std.ArrayList(mlx.mlx_array), alloc: std.mem.Allocator, st: mlx.mlx_stream) !mlx.mlx_array {
+                            var out_arr = mlx.mlx_array_new();
+                            errdefer _ = mlx.mlx_array_free(out_arr);
+                            const sh = mlx.getShape(src);
+                            try mlx.check(mlx.mlx_slice(&out_arr, src, &.{ r0, 0 }, 2, &.{ r1, sh[1] }, 2, &.{ 1, 1 }, 2, st));
+                            try owned.append(alloc, out_arr);
+                            return out_arr;
+                        }
+                    }.run;
+                    const r_qkv = qs_w[0];
+                    const r_z = zs_w[0];
+                    const r_ab = abs_w[0];
+                    const r_a = mlx.getShape(la.a_w)[0];
+                    la.qkvzab_w = try cat3(la.qkv_w, la.z_w, la.ab_w, &owned_bf16, allocator, s);
+                    la.qkvzab_s = try cat3(la.qkv_s, la.z_s, la.ab_s, &owned_bf16, allocator, s);
+                    la.qkvzab_b = try cat3(la.qkv_b, la.z_b, la.ab_b, &owned_bf16, allocator, s);
+                    la.qkv_rows = r_qkv;
+                    la.z_rows = r_z;
+                    la.ab_rows = r_ab;
+                    la.qkv_w = try slice0(la.qkvzab_w, 0, r_qkv, &owned_bf16, allocator, s);
+                    la.qkv_s = try slice0(la.qkvzab_s, 0, r_qkv, &owned_bf16, allocator, s);
+                    la.qkv_b = try slice0(la.qkvzab_b, 0, r_qkv, &owned_bf16, allocator, s);
+                    la.z_w = try slice0(la.qkvzab_w, r_qkv, r_qkv + r_z, &owned_bf16, allocator, s);
+                    la.z_s = try slice0(la.qkvzab_s, r_qkv, r_qkv + r_z, &owned_bf16, allocator, s);
+                    la.z_b = try slice0(la.qkvzab_b, r_qkv, r_qkv + r_z, &owned_bf16, allocator, s);
+                    la.ab_w = try slice0(la.qkvzab_w, r_qkv + r_z, r_qkv + r_z + r_ab, &owned_bf16, allocator, s);
+                    la.ab_s = try slice0(la.qkvzab_s, r_qkv + r_z, r_qkv + r_z + r_ab, &owned_bf16, allocator, s);
+                    la.ab_b = try slice0(la.qkvzab_b, r_qkv + r_z, r_qkv + r_z + r_ab, &owned_bf16, allocator, s);
+                    la.a_w = try slice0(la.qkvzab_w, r_qkv + r_z, r_qkv + r_z + r_a, &owned_bf16, allocator, s);
+                    la.a_s = try slice0(la.qkvzab_s, r_qkv + r_z, r_qkv + r_z + r_a, &owned_bf16, allocator, s);
+                    la.a_b = try slice0(la.qkvzab_b, r_qkv + r_z, r_qkv + r_z + r_a, &owned_bf16, allocator, s);
+                    la.b_w = try slice0(la.qkvzab_w, r_qkv + r_z + r_a, r_qkv + r_z + r_ab, &owned_bf16, allocator, s);
+                    la.b_s = try slice0(la.qkvzab_s, r_qkv + r_z + r_a, r_qkv + r_z + r_ab, &owned_bf16, allocator, s);
+                    la.b_b = try slice0(la.qkvzab_b, r_qkv + r_z + r_a, r_qkv + r_z + r_ab, &owned_bf16, allocator, s);
+                    inline for (.{ "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b" }) |proj_name| {
+                        inline for (.{ "weight", "scales", "biases" }) |suf| {
+                            weights.drop(std.fmt.bufPrint(name_buf, "{s}.layers.{d}.linear_attn.{s}.{s}", .{ prefix, li, proj_name, suf }) catch unreachable);
+                        }
+                    }
+                }
+            }
         } else if (qkv_split_rows) {
             // MiMo V2 supports both converter-split projections and the HF
             // native fused QKV tensor. The latter is split by explicit row
@@ -1956,6 +2029,90 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                     fa.idx_q_norm = try getLayerWeight(weights, name_buf, prefix, li, "self_attn.indexer.q_layernorm.weight");
                     fa.idx_k_norm = try getLayerWeight(weights, name_buf, prefix, li, "self_attn.indexer.k_layernorm.weight");
                     try maybeTransposeForBf16(&fa.idx_qk_w, fa.idx_qk_s, &owned_bf16, allocator, s);
+                }
+                // Stack affine `[q; k; v; idx_qk?]` along axis 0 into one QMV bank for S=1 decode.
+                if (fa.qkv_stack == null and !@import("trunk_stq.zig").isStq(fa.q_w) and !@import("trunk_stq.zig").isStq(fa.k_w) and !@import("trunk_stq.zig").isStq(fa.v_w)) {
+                    const has_idx = fa.idx_qk_w.ctx != null and !@import("trunk_stq.zig").isStq(fa.idx_qk_w);
+                    const qsw = mlx.getShape(fa.q_w);
+                    const ksw = mlx.getShape(fa.k_w);
+                    const vsw = mlx.getShape(fa.v_w);
+                    const base_ok = mlx.mlx_array_dtype(fa.q_w) == .uint32 and mlx.mlx_array_dtype(fa.k_w) == .uint32 and mlx.mlx_array_dtype(fa.v_w) == .uint32 and
+                        fa.q_s.ctx != null and fa.q_b.ctx != null and fa.k_s.ctx != null and fa.k_b.ctx != null and fa.v_s.ctx != null and fa.v_b.ctx != null and
+                        qsw.len == 2 and ksw.len == 2 and vsw.len == 2 and qsw[1] == ksw[1] and qsw[1] == vsw[1] and
+                        mlx.getShape(fa.q_s).len == 2 and mlx.getShape(fa.k_s).len == 2 and mlx.getShape(fa.v_s).len == 2 and
+                        mlx.getShape(fa.q_s)[1] == mlx.getShape(fa.k_s)[1] and mlx.getShape(fa.q_s)[1] == mlx.getShape(fa.v_s)[1] and
+                        mlx.mlx_array_dtype(fa.q_s) == mlx.mlx_array_dtype(fa.k_s) and mlx.mlx_array_dtype(fa.q_s) == mlx.mlx_array_dtype(fa.v_s) and
+                        mlx.getShape(fa.q_b).len == 2 and mlx.getShape(fa.k_b).len == 2 and mlx.getShape(fa.v_b).len == 2 and
+                        mlx.getShape(fa.q_b)[1] == mlx.getShape(fa.k_b)[1] and mlx.getShape(fa.q_b)[1] == mlx.getShape(fa.v_b)[1] and
+                        mlx.mlx_array_dtype(fa.q_b) == mlx.mlx_array_dtype(fa.k_b) and mlx.mlx_array_dtype(fa.q_b) == mlx.mlx_array_dtype(fa.v_b);
+                    const idx_ok = !has_idx or (mlx.mlx_array_dtype(fa.idx_qk_w) == .uint32 and
+                        fa.idx_qk_s.ctx != null and fa.idx_qk_b.ctx != null and
+                        mlx.getShape(fa.idx_qk_w).len == 2 and mlx.getShape(fa.idx_qk_w)[1] == qsw[1] and
+                        mlx.getShape(fa.idx_qk_s).len == 2 and mlx.getShape(fa.idx_qk_s)[1] == mlx.getShape(fa.q_s)[1] and
+                        mlx.mlx_array_dtype(fa.idx_qk_s) == mlx.mlx_array_dtype(fa.q_s) and
+                        mlx.getShape(fa.idx_qk_b).len == 2 and mlx.getShape(fa.idx_qk_b)[1] == mlx.getShape(fa.q_b)[1] and
+                        mlx.mlx_array_dtype(fa.idx_qk_b) == mlx.mlx_array_dtype(fa.q_b));
+                    if (base_ok and idx_ok) {
+                        const catN = struct {
+                            fn run(arrs: []const mlx.mlx_array, owned: *std.ArrayList(mlx.mlx_array), alloc: std.mem.Allocator, st: mlx.mlx_stream) !mlx.mlx_array {
+                                var out_arr = mlx.mlx_array_new();
+                                errdefer _ = mlx.mlx_array_free(out_arr);
+                                const vec = mlx.mlx_vector_array_new_data(arrs.ptr, arrs.len);
+                                defer _ = mlx.mlx_vector_array_free(vec);
+                                try mlx.check(mlx.mlx_concatenate_axis(&out_arr, vec, 0, st));
+                                try owned.append(alloc, out_arr);
+                                return out_arr;
+                            }
+                        }.run;
+                        const slice0 = struct {
+                            fn run(src: mlx.mlx_array, r0: c_int, r1: c_int, owned: *std.ArrayList(mlx.mlx_array), alloc: std.mem.Allocator, st: mlx.mlx_stream) !mlx.mlx_array {
+                                var out_arr = mlx.mlx_array_new();
+                                errdefer _ = mlx.mlx_array_free(out_arr);
+                                const sh = mlx.getShape(src);
+                                try mlx.check(mlx.mlx_slice(&out_arr, src, &.{ r0, 0 }, 2, &.{ r1, sh[1] }, 2, &.{ 1, 1 }, 2, st));
+                                try owned.append(alloc, out_arr);
+                                return out_arr;
+                            }
+                        }.run;
+                        const rq = qsw[0];
+                        const rk = ksw[0];
+                        const rv = vsw[0];
+                        const ridx: c_int = if (has_idx) mlx.getShape(fa.idx_qk_w)[0] else 0;
+                        const w_parts: []const mlx.mlx_array = if (has_idx) &.{ fa.q_w, fa.k_w, fa.v_w, fa.idx_qk_w } else &.{ fa.q_w, fa.k_w, fa.v_w };
+                        const s_parts: []const mlx.mlx_array = if (has_idx) &.{ fa.q_s, fa.k_s, fa.v_s, fa.idx_qk_s } else &.{ fa.q_s, fa.k_s, fa.v_s };
+                        const b_parts: []const mlx.mlx_array = if (has_idx) &.{ fa.q_b, fa.k_b, fa.v_b, fa.idx_qk_b } else &.{ fa.q_b, fa.k_b, fa.v_b };
+                        fa.qkv_idx_w = try catN(w_parts, &owned_bf16, allocator, s);
+                        fa.qkv_idx_s = try catN(s_parts, &owned_bf16, allocator, s);
+                        fa.qkv_idx_b = try catN(b_parts, &owned_bf16, allocator, s);
+                        fa.q_rows = rq;
+                        fa.k_rows = rk;
+                        fa.v_rows = rv;
+                        fa.idx_qk_rows = ridx;
+                        fa.q_w = try slice0(fa.qkv_idx_w, 0, rq, &owned_bf16, allocator, s);
+                        fa.q_s = try slice0(fa.qkv_idx_s, 0, rq, &owned_bf16, allocator, s);
+                        fa.q_b = try slice0(fa.qkv_idx_b, 0, rq, &owned_bf16, allocator, s);
+                        fa.k_w = try slice0(fa.qkv_idx_w, rq, rq + rk, &owned_bf16, allocator, s);
+                        fa.k_s = try slice0(fa.qkv_idx_s, rq, rq + rk, &owned_bf16, allocator, s);
+                        fa.k_b = try slice0(fa.qkv_idx_b, rq, rq + rk, &owned_bf16, allocator, s);
+                        fa.v_w = try slice0(fa.qkv_idx_w, rq + rk, rq + rk + rv, &owned_bf16, allocator, s);
+                        fa.v_s = try slice0(fa.qkv_idx_s, rq + rk, rq + rk + rv, &owned_bf16, allocator, s);
+                        fa.v_b = try slice0(fa.qkv_idx_b, rq + rk, rq + rk + rv, &owned_bf16, allocator, s);
+                        if (has_idx) {
+                            fa.idx_qk_w = try slice0(fa.qkv_idx_w, rq + rk + rv, rq + rk + rv + ridx, &owned_bf16, allocator, s);
+                            fa.idx_qk_s = try slice0(fa.qkv_idx_s, rq + rk + rv, rq + rk + rv + ridx, &owned_bf16, allocator, s);
+                            fa.idx_qk_b = try slice0(fa.qkv_idx_b, rq + rk + rv, rq + rk + rv + ridx, &owned_bf16, allocator, s);
+                        }
+                        inline for (.{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj" }) |proj_name| {
+                            inline for (.{ "weight", "scales", "biases" }) |suf| {
+                                weights.drop(std.fmt.bufPrint(name_buf, "{s}.layers.{d}.{s}.{s}", .{ prefix, li, proj_name, suf }) catch unreachable);
+                            }
+                        }
+                        if (has_idx) {
+                            inline for (.{ "weight", "scales", "biases" }) |suf| {
+                                weights.drop(std.fmt.bufPrint(name_buf, "{s}.layers.{d}.self_attn.indexer.index_qk_proj.{s}", .{ prefix, li, suf }) catch unreachable);
+                            }
+                        }
+                    }
                 }
             }
         }

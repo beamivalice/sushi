@@ -1119,33 +1119,65 @@ pub const QSA_ATTN_Q_SOURCE =
     \\}
 ;
 
-/// sushi_attn_qsa256_qmerge: the split-K reduction, one threadgroup per (q head, query row).
+/// sushi_attn_qsa256_qmerge: the split-K reduction, split across `DV / tg_n` threadgroups per
+/// (q head, query row) so wide GPUs stay occupied (`64` TGs at `DV=256, hq=16, tg_n=64`).
+/// Each split's `exp2(m_j - M)` is computed once per TG into `sw[64]` instead of per thread.
 /// Standard flash-decoding merge in the log2 domain; `l_j == 0` marks an empty split and is
 /// skipped. NSPLIT, qL and DV ride `pacc_shape`, so the config depends on nothing per token.
 pub const QSA_ATTN_MERGE_SOURCE =
     \\const int DV = pacc_shape[3];
-    \\const int d = int(thread_index_in_threadgroup);
+    \\const int d = int(thread_position_in_grid.x);
+    \\const int tid = int(thread_index_in_threadgroup);
+    \\const int tg_n = int(threads_per_threadgroup.x);
+    \\const int lane = int(thread_index_in_simdgroup);
+    \\const int sg = int(simdgroup_index_in_threadgroup);
+    \\const int nsg = (tg_n + 31) >> 5;
     \\const int s = int(threadgroup_position_in_grid.y);
     \\const int hq = int(threadgroup_position_in_grid.z);
     \\const int qL = pacc_shape[1];
     \\const int NS = pacc_shape[2];
     \\const long pbase = ((long)hq * (long)qL + (long)s) * NS;
     \\
-    \\// Every thread reads all NS (m, l) pairs. The pairs land in cache after
-    \\// the first thread of the threadgroup touches them, which is
-    \\// cheaper than a barrier plus threadgroup storage for two floats.
-    \\float M = -INFINITY;
-    \\for (int j = 0; j < NS; ++j) {
-    \\  if (pml[(pbase + j) * 2 + 1] > 0.0f) M = metal::max(M, pml[(pbase + j) * 2]);
+    \\threadgroup float sw[64];
+    \\threadgroup float sm[8];
+    \\threadgroup float sz[8];
+    \\
+    \\float local_m = -INFINITY;
+    \\for (int j = tid; j < NS; j += tg_n) {
+    \\  if (pml[(pbase + j) * 2 + 1] > 0.0f) local_m = metal::max(local_m, pml[(pbase + j) * 2]);
     \\}
-    \\float Z = 0.0f;
-    \\float acc = 0.0f;
-    \\for (int j = 0; j < NS; ++j) {
+    \\local_m = metal::simd_max(local_m);
+    \\if (lane == 0) sm[sg] = local_m;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\float M = -INFINITY;
+    \\for (int k = 0; k < nsg; ++k) M = metal::max(M, sm[k]);
+    \\
+    \\float local_z = 0.0f;
+    \\for (int j = tid; j < NS; j += tg_n) {
     \\  const float lj = pml[(pbase + j) * 2 + 1];
-    \\  if (lj <= 0.0f) continue;
-    \\  const float w = metal::exp2(pml[(pbase + j) * 2] - M);
-    \\  Z += w * lj;
-    \\  acc += w * pacc[(pbase + j) * DV + d];
+    \\  const float w = (lj > 0.0f) ? metal::exp2(pml[(pbase + j) * 2] - M) : 0.0f;
+    \\  if (j < 64) sw[j] = w;
+    \\  local_z += w * lj;
+    \\}
+    \\local_z = metal::simd_sum(local_z);
+    \\if (lane == 0) sz[sg] = local_z;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\float Z = 0.0f;
+    \\for (int k = 0; k < nsg; ++k) Z += sz[k];
+    \\
+    \\float acc = 0.0f;
+    \\if (NS <= 64) {
+    \\  for (int j = 0; j < NS; ++j) {
+    \\    const float w = sw[j];
+    \\    if (w > 0.0f) acc = metal::fma(w, pacc[(pbase + j) * DV + d], acc);
+    \\  }
+    \\} else {
+    \\  for (int j = 0; j < NS; ++j) {
+    \\    const float lj = pml[(pbase + j) * 2 + 1];
+    \\    if (lj <= 0.0f) continue;
+    \\    const float w = metal::exp2(pml[(pbase + j) * 2] - M);
+    \\    acc = metal::fma(w, pacc[(pbase + j) * DV + d], acc);
+    \\  }
     \\}
     \\out[((long)hq * (long)qL + (long)s) * DV + d] = T(acc / Z);
 ;
@@ -1451,13 +1483,14 @@ fn splitKAttnLaunch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_array, 
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SPARSE", @intFromBool(key.sparse)));
 
-        // Merge pass: one threadgroup per (q head, row), one thread per value element.
+        // Merge pass: 64-thread threadgroups across DV (4 TGs/head at DV=256) so wide GPUs stay occupied.
         const mconfig = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(mconfig);
         const o_shape = [_]c_int{ qs[0], qs[1], seq_len, key.dv };
+        const merge_tg: c_int = if (key.dv >= 64 and @rem(key.dv, 64) == 0) 64 else key.dv;
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mconfig, &o_shape, 4, key.dtype));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mconfig, key.dv, seq_len, qs[1]));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mconfig, key.dv, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mconfig, merge_tg, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(mconfig, "T", key.dtype));
 
         qsa_attn_cfgs.put(key, .{ config, mconfig });

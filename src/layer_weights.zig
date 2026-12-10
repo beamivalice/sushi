@@ -79,6 +79,15 @@ pub const FullAttnWeights = struct {
     sinks: mlx.mlx_array = .{ .ctx = null },
     /// q, k and v as one trellis bank, for the decode widths; `q_w`.. are then views of it.
     qkv_stack: ?trunk_stq.Shared = null,
+    /// Stacked affine `[q; k; v; idx_qk?]` along axis 0 for single-dispatch S=1 decode QMV.
+    qkv_idx_w: mlx.mlx_array = .{ .ctx = null },
+    qkv_idx_s: mlx.mlx_array = .{ .ctx = null },
+    qkv_idx_b: mlx.mlx_array = .{ .ctx = null },
+    qkv_idx: Linear = .absent,
+    q_rows: c_int = 0,
+    k_rows: c_int = 0,
+    v_rows: c_int = 0,
+    idx_qk_rows: c_int = 0,
 };
 
 /// qwen4_exp gated residual ("hyper connection"). `norm_w` is the grouped
@@ -144,6 +153,14 @@ pub const LinearAttnWeights = struct {
     out_b: mlx.mlx_array,
     /// qkv and z as one trellis bank, for the decode widths; `qkv_w` and `z_w` are then views of it.
     qkvz_stack: ?trunk_stq.Shared = null,
+    /// Stacked affine `[qkv; z; a; b]` along axis 0 for single-dispatch S=1 decode QMV.
+    qkvzab_w: mlx.mlx_array = .{ .ctx = null },
+    qkvzab_s: mlx.mlx_array = .{ .ctx = null },
+    qkvzab_b: mlx.mlx_array = .{ .ctx = null },
+    qkvzab: Linear = .absent,
+    qkv_rows: c_int = 0,
+    z_rows: c_int = 0,
+    ab_rows: c_int = 0,
     qkv: Linear = .absent,
     z: Linear = .absent,
     a: Linear = .absent,
