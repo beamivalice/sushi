@@ -277,37 +277,7 @@ pub fn normalize(allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
     var it = std.unicode.Utf8View.initUnchecked(text).iterator();
     while (it.nextCodepoint()) |cp| try decompose(allocator, &cps, cp);
     reorder(cps.items);
-    const RefCompose = struct {
-        fn compositeUnchecked(first: u21, second: u21) ?u21 {
-            if (first >= l_base and first < l_base + l_count and second >= v_base and second < v_base + v_count)
-                return s_base + ((first - l_base) * v_count + (second - v_base)) * t_count;
-            if (first >= s_base and first < s_base + s_count and (first - s_base) % t_count == 0 and second > t_base and second < t_base + t_count)
-                return first + (second - t_base);
-            for (tables.pairs) |p| {
-                if (p.first == first and p.second == second) return p.composite;
-            }
-            return null;
-        }
-        fn composeRef(items: []Entry) usize {
-            if (items.len == 0) return 0;
-            var starter: ?usize = if (items[0].ccc == 0) 0 else null;
-            var last_class: u16 = if (starter == null) 256 else 0;
-            var len: usize = 1;
-            for (items[1..]) |e| {
-                const class = e.ccc;
-                if (starter) |s| if (last_class < class or last_class == 0) if (compositeUnchecked(items[s].cp, e.cp)) |c| {
-                    items[s] = .{ .cp = c, .ccc = 0 };
-                    continue;
-                };
-                if (class == 0) starter = len;
-                last_class = class;
-                items[len] = e;
-                len += 1;
-            }
-            return len;
-        }
-    };
-    const n = RefCompose.composeRef(cps.items);
+    const n = compose(cps.items);
 
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
