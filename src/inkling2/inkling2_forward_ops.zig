@@ -414,9 +414,10 @@ fn moeDense(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr) !Arr {
     return outer.own(try Ops.share(out));
 }
 
-/// The STQ MoE: `prim.route` sobre el gate de la capa, los expertos únicos de la capa en el host,
-/// `StqExperts.resolve` (LRU de slabs GPU por capa: solo los expertos que faltan hacen `pread`),
-/// picks remapeados al slot de cada experto y `inkling2_experts.routed` con ese `Ragged`.
+/// The STQ MoE: `prim.route` sobre el gate de la capa. Cuando toda la capa cabe residente
+/// (`experts.isResident(cfg.experts)`), los picks van directo en GPU a `inkling2_experts.routedDec`
+/// con el `Ragged` residente de la capa sin sincronizar con el host ni remapear; si no, usa
+/// `StqExperts.resolve` (LRU de slabs GPU por capa) y remapea los picks al slot local.
 fn moeStq(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr, experts: *const real.StqExperts) !Arr {
     var scratch = Ops{ .s = outer.s };
     defer scratch.deinit();
@@ -424,6 +425,14 @@ fn moeStq(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr, experts: *
     const k = ci(cfg.top_k);
     real.profile.gap(); // wo/attn_sconv + mlp depthAttend/norm de esta capa: van al `resto`
     const r = try prim.route(o, x, try need(gw.gate_w[l]), try need(gw.gate_bias[l]), k, cfg.route_scale);
+    if (experts.isResident(cfg.experts)) {
+        try real.profile.lap(3, r.picks);
+        const rb = try experts.residentLayer(outer.s, l);
+        try real.profile.lap(4, null);
+        const out = try inkling2_experts.routedDec(outer.s, rb, x, r.picks, r.weights, experts.dec);
+        try real.profile.lap(5, out);
+        return outer.own(out);
+    }
     try mlx.check(mlx.mlx_array_eval(r.picks));
     const t: usize = @intCast(mlx.getShape(r.picks)[0]);
     const picks = (mlx.mlx_array_data_uint32(r.picks) orelse return error.HostRead)[0 .. t * @as(usize, @intCast(k))];
@@ -985,4 +994,100 @@ test "inkling2_forward_ops: linear con x f32 y w bf16 devuelve f32 y coincide co
     const got = (mlx.mlx_array_data_float32(y) orelse return error.HostRead)[0 .. t * out];
     const want = (mlx.mlx_array_data_float32(y_ref) orelse return error.HostRead)[0 .. t * out];
     for (want, got) |wv, gv| try testing.expectApproxEqAbs(wv, gv, 1e-2);
+}
+
+test "inkling2_forward_ops: moeStq residente coincide con el camino de subconjunto sobre Mini capa 0" {
+    const mini_pack = "/Users/chainmakers/models/Inkling-2-Mini-Sushi-STQ-6bpw-expertos";
+    const layer0_z = mini_pack ++ "/layer-0.experts.stq.safetensors";
+    if (std.c.access(layer0_z.ptr, std.c.F_OK) != 0) return error.SkipZigTest;
+    try mlx.requireGpu();
+
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var o = Ops{ .s = s };
+    defer o.deinit();
+
+    const n_e: usize = 128;
+    const hidden: usize = 2304;
+
+    const experts_res = try real.StqExperts.init(a, mini_pack);
+    defer experts_res.deinit();
+    experts_res.box.cache_slots = @intCast(n_e);
+    try testing.expect(experts_res.isResident(n_e));
+
+    const experts_sub = try real.StqExperts.init(a, mini_pack);
+    defer experts_sub.deinit();
+    experts_sub.box.cache_slots = 16;
+    try testing.expect(!experts_sub.isResident(n_e));
+
+    var prng = std.Random.DefaultPrng.init(77);
+    const gw_buf = try a.alloc(f32, n_e * hidden);
+    defer a.free(gw_buf);
+    for (gw_buf) |*v| v.* = @floatCast(prng.random().floatNorm(f64) * 0.05);
+    const gb_buf = try a.alloc(f32, n_e);
+    defer a.free(gb_buf);
+    for (gb_buf) |*v| v.* = @floatCast(prng.random().floatNorm(f64) * 0.1);
+
+    const gate_w0 = try up(&o, gw_buf, &.{ ci(n_e), ci(hidden) });
+    const gate_b0 = try up(&o, gb_buf, &.{ci(n_e)});
+    var gate_w_list = [_]?Arr{gate_w0};
+    var gate_b_list = [_]?Arr{gate_b0};
+
+    var cfg = ref_model.tiny;
+    cfg.hidden = hidden;
+    cfg.experts = n_e;
+    cfg.top_k = 8;
+    cfg.route_scale = 8.0;
+
+    const gw: GpuWeights = .{
+        .embed = .{},
+        .embed_norm = .{},
+        .final_norm = .{},
+        .lm_head = .{},
+        .attn_norm = &.{},
+        .q_input_norm = &.{},
+        .k_input_norm = &.{},
+        .v_input_norm = &.{},
+        .mlp_norm = &.{},
+        .kvqr = &.{},
+        .q_l2_scale = &.{},
+        .r_l2_scale = &.{},
+        .rel_proj = &.{},
+        .k_sconv_static = &.{},
+        .k_sconv_proj = &.{},
+        .v_sconv_static = &.{},
+        .v_sconv_proj = &.{},
+        .wo = &.{},
+        .attn_sconv = &.{},
+        .mlp_sconv = &.{},
+        .gate_w = &gate_w_list,
+        .gate_bias = &gate_b_list,
+        .w13 = &.{},
+        .w2 = &.{},
+        .attn_queries = .{},
+        .mlp_queries = .{},
+        .output_query = .{},
+    };
+
+    for ([_]usize{ 1, 4 }) |t| {
+        const x_buf = try a.alloc(f32, t * hidden);
+        defer a.free(x_buf);
+        for (x_buf) |*v| v.* = @floatCast(prng.random().floatNorm(f64) * 0.5);
+        const x = try up(&o, x_buf, &.{ ci(t), ci(hidden) });
+
+        const y_res = try moeStq(&o, cfg, gw, 0, x, experts_res);
+        const y_sub = try moeStq(&o, cfg, gw, 0, x, experts_sub);
+        try mlx.check(mlx.mlx_array_eval(y_res));
+        try mlx.check(mlx.mlx_array_eval(y_sub));
+
+        const got = (mlx.mlx_array_data_float32(y_res) orelse return error.HostRead)[0 .. t * hidden];
+        const want = (mlx.mlx_array_data_float32(y_sub) orelse return error.HostRead)[0 .. t * hidden];
+        var max_err: f32 = 0;
+        for (want, got) |wv, gv| {
+            try testing.expect(std.math.isFinite(wv) and std.math.isFinite(gv));
+            max_err = @max(max_err, @abs(wv - gv));
+        }
+        try testing.expect(max_err < 1e-5);
+    }
 }
