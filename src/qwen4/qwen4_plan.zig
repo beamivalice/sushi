@@ -12,6 +12,7 @@ const ssm_cache = @import("../ssm_cache.zig");
 const kv_quant = @import("../kv_quant.zig");
 const expert_stream = @import("../expert_stream.zig");
 const log = @import("../log.zig");
+const mrope = @import("../mrope.zig");
 const mtp_mod = @import("../mtp.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const sampler = @import("../sampler.zig");
@@ -401,6 +402,8 @@ const Probe = struct {
     capture_ssm_seq: bool = false,
     accepted: u32 = 0,
     has_img: bool = false,
+    has_mrope: bool = false,
+    tok_i64: bool = false,
     mtp_project: qwen4_mtp.Qwen4MtpProject = .last_row,
 };
 
@@ -515,7 +518,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
         defer clearExecCaches(xfm);
         const gs = try @import("sushi_exl3").linear.GemmScope.begin();
         defer gs.end();
-        try execDryProbeBody(xfm, p, gpa, probe, slots[0..n_slots], tok_ids_arr, mtp_stream_in, vision_emb);
+        try execDryProbeBody(xfm, p, gpa, probe, slots[0..n_slots], tok_ids_arr, mtp_stream_in, vision_emb, null);
     }
     return rec.end() catch |e| {
         if (e == error.PlanEscape) {
@@ -535,6 +538,7 @@ fn execDryProbeBody(
     tok_ids_arr: Arr,
     mtp_stream_in: Arr,
     vision_emb: Arr,
+    mrope_ctx: ?mrope.PositionContext,
 ) !void {
     const s = xfm.s;
     const cfg = &xfm.config;
@@ -565,12 +569,14 @@ fn execDryProbeBody(
             var cl: trunk_mod.CaptureLayers = .{ .ids = &cap_ids, .out = &cap_out, .hc_mean = cfg.hc_count };
             if (probe.capture_layers) ctx.capture_layers = &cl;
             if (probe.has_img and vision_emb.ctx != null) ctx.vision_embeddings = vision_emb;
+            if (mrope_ctx) |mc| ctx.arch_ctx.qwen4.setMrope(mc.pos, mc.total, mc.delta);
             defer {
                 ctx.capture_hidden = null;
                 ctx.capture_hidden_all = null;
                 ctx.arch_ctx.qwen4.capture_stream_all = null;
                 ctx.capture_layers = null;
                 ctx.vision_embeddings = null;
+                if (mrope_ctx != null) ctx.arch_ctx.qwen4.setMrope(null, 0, 0);
             }
             const lg = try qwen4_forward.forwardQwen4With(xfm, ctx, tok_ids_arr);
             _ = mlx.mlx_array_free(lg);
@@ -583,13 +589,13 @@ fn execDryProbeBody(
             }
         },
         .mtp_head => {
-            const out = try qwen4_mtp.qwen4MtpForwardOn(xfm, slots[0].head.?, mtp_stream_in, tok_ids_arr, @intCast(slots[0].head.?.pos_base + @as(c_int, @intCast(slots[0].head.?.seq_offset))), null, probe.mtp_project);
+            const out = try qwen4_mtp.qwen4MtpForwardOn(xfm, slots[0].head.?, mtp_stream_in, tok_ids_arr, @intCast(slots[0].head.?.pos_base + @as(c_int, @intCast(slots[0].head.?.seq_offset))), mrope_ctx, probe.mtp_project);
             if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
             if (out.stream.ctx != null) _ = mlx.mlx_array_free(out.stream);
             if (out.mixed.ctx != null) _ = mlx.mlx_array_free(out.mixed);
         },
         .mtp_history => {
-            const out = try qwen4_mtp.qwen4MtpForwardOn(xfm, slots[0].head.?, mtp_stream_in, tok_ids_arr, @intCast(slots[0].head.?.pos_base + @as(c_int, @intCast(slots[0].head.?.seq_offset))), null, .none);
+            const out = try qwen4_mtp.qwen4MtpForwardOn(xfm, slots[0].head.?, mtp_stream_in, tok_ids_arr, @intCast(slots[0].head.?.pos_base + @as(c_int, @intCast(slots[0].head.?.seq_offset))), mrope_ctx, .none);
             if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
             if (out.stream.ctx != null) _ = mlx.mlx_array_free(out.stream);
             if (out.mixed.ctx != null) _ = mlx.mlx_array_free(out.mixed);
@@ -610,7 +616,7 @@ fn execDryProbeBody(
             var toks: [MAX_BATCH_ROWS]u32 = @splat(1);
             for (0..n_slots) |i| ctxs[i] = &slots[i].ctx;
             var h_out: ?[]Arr = null;
-            const lgs = try qwen4_forward.forwardQwen4DecodeRows(xfm, toks[0..n_slots], ctxs[0..n_slots], &h_out);
+            const lgs = try qwen4_forward.forwardQwen4DecodeRows(xfm, toks[0..n_slots], ctxs[0..n_slots], if (probe.capture_hidden) &h_out else null);
             for (lgs) |a| _ = mlx.mlx_array_free(a);
             xfm.allocator.free(lgs);
             if (h_out) |hs| {
@@ -720,11 +726,49 @@ fn execDryProbeBody(
                 defer _ = mlx.mlx_array_free(sl_exact);
                 try mlx.check(mlx.engine.freshArray(&sl_exact, &[_]c_int{32}, .bfloat16));
                 const sl: mtp_mod.Shortlist = .{ .cands = sl_cands, .exact = sl_exact, .rows = vocab };
+                const sa = try mtp_mod.shortlistArgmax(s, sl);
+                _ = mlx.mlx_array_free(sa);
                 const sd = try sampler.shortlistDraw(sl, sp, s);
                 _ = mlx.mlx_array_free(sd);
                 const sprop = try sampler.shortlistProposal(sl, sp, s);
                 _ = mlx.mlx_array_free(sprop.id);
                 _ = mlx.mlx_array_free(sprop.q);
+                var sp_unseeded = sp;
+                sp_unseeded.seed = null;
+                const sls = [_]mtp_mod.Shortlist{ sl, sl };
+                const row_idxs = [_]usize{ 0, 1 };
+                const row_draws = [_]sampler.SamplingParams{ sp_unseeded, sp_unseeded };
+                const sgrp = try sampler.shortlistProposalRows(&sls, &row_idxs, sp_unseeded, &row_draws, s);
+                for (0..2) |j| {
+                    _ = mlx.mlx_array_free(sgrp.ids[j]);
+                    _ = mlx.mlx_array_free(sgrp.qs[j]);
+                }
+                var amax_in = mlx.mlx_array_new();
+                var amax_owned = true;
+                errdefer if (amax_owned) {
+                    _ = mlx.mlx_array_free(amax_in);
+                };
+                try mlx.check(mlx.engine.freshArray(&amax_in, &[_]c_int{ 1, 1 }, .uint32));
+                amax_owned = false; // `argmaxStepProposal` consumes `amax_in`.
+                const aprop = try sampler.argmaxStepProposal(amax_in, vocab, s);
+                _ = mlx.mlx_array_free(aprop.id);
+                _ = mlx.mlx_array_free(aprop.q);
+                // Opening a greedy MTP round concatenates i32 target token with u32 draft tokens -> i64.
+                var t_i32 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(t_i32);
+                try mlx.check(mlx.engine.freshArray(&t_i32, &[_]c_int{ 1, 1 }, .int32));
+                var t_u32 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(t_u32);
+                try mlx.check(mlx.engine.freshArray(&t_u32, &[_]c_int{ 1, 1 }, .uint32));
+                var t_i64 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(t_i64);
+                try mlx.check(mlx.engine.freshArray(&t_i64, &[_]c_int{ 1, 1 }, .int64));
+                const cat_parts = [_]Arr{ t_i32, t_u32, t_i64 };
+                const cat_vec = mlx.mlx_vector_array_new_data(&cat_parts, cat_parts.len);
+                defer _ = mlx.mlx_vector_array_free(cat_vec);
+                var cat_i64 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cat_i64);
+                try mlx.check(mlx.mlx_concatenate_axis(&cat_i64, cat_vec, 1, s));
             }
             const seen_penalty = @import("../seen_penalty.zig");
             const committed = try seen_penalty.buildCounts(gpa, &.{ 1, 2, 2 }, cfg.vocab_size);
@@ -760,6 +804,7 @@ const DryWarmSession = struct {
     slots_made: usize = 0,
     id_data_buf: []i32 = &.{},
     u32_buf: []u32 = &.{},
+    mrope_pos_buf: []i32 = &.{},
     prep_stage: plan.DryStage,
     run_stage: plan.DryStage,
     probes_ran: usize = 0,
@@ -811,6 +856,10 @@ const DryWarmSession = struct {
             self.gpa.free(self.u32_buf);
             self.u32_buf = &.{};
         }
+        if (self.mrope_pos_buf.len > 0) {
+            self.gpa.free(self.mrope_pos_buf);
+            self.mrope_pos_buf = &.{};
+        }
         self.p.freeFixedBlocks();
         self.p.restoreFixedSnapshot(self.saved_fixed);
         qwen4_plan_exec.dry_logits_cap = self.prev_dry_logits_cap;
@@ -840,6 +889,18 @@ const DryWarmSession = struct {
             const img_id: i32 = @intCast(cfg.image_token_id);
             self.id_data_buf[1] = img_id;
             self.id_data_buf[2] = img_id;
+        }
+        if (probe.has_mrope and cfg.mrope_section[0] != 0) {
+            const mrope_total: usize = if (probe.n == 0) @max(probe.rows, 1) else @min(probe.n, 64);
+            const need_pos = 3 * mrope_total;
+            if (self.mrope_pos_buf.len < need_pos) {
+                const next_pos = try self.gpa.alloc(i32, need_pos);
+                if (self.mrope_pos_buf.len > 0) self.gpa.free(self.mrope_pos_buf);
+                self.mrope_pos_buf = next_pos;
+            }
+            for (self.mrope_pos_buf[0..need_pos], 0..) |*dst, idx| {
+                dst.* = @intCast(idx % mrope_total);
+            }
         }
 
         const PassCtx = struct { s: *DryWarmSession, probe: Probe };
@@ -922,6 +983,13 @@ const DryWarmSession = struct {
                         try mlx.check(mlx.engine.freshArray(st.vision_emb, &[_]c_int{ 1, 2, @intCast(cfg.hidden_size) }, .bfloat16));
                     }
                     st.tok_ids_arr.* = try mlx.newData(sess.id_data_buf.ptr, &[_]c_int{ 1, @intCast(pr.rows) }, .int32);
+                    if (pr.tok_i64) {
+                        var tok64 = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(tok64);
+                        try mlx.check(mlx.mlx_astype(&tok64, st.tok_ids_arr.*, .int64, tr.s));
+                        _ = mlx.mlx_array_free(st.tok_ids_arr.*);
+                        st.tok_ids_arr.* = tok64;
+                    }
                     if (pl.has_mtp) {
                         try mlx.check(mlx.engine.freshArray(st.mtp_stream_in, &[_]c_int{ 1, @intCast(pr.rows), @intCast(cfg.hc_count * cfg.hidden_size) }, .bfloat16));
                     }
@@ -936,6 +1004,10 @@ const DryWarmSession = struct {
             }.prep);
         }
 
+        const mrope_ctx: ?mrope.PositionContext = if (probe.has_mrope and xfm.config.mrope_section[0] != 0) blk: {
+            const mrope_total: usize = if (probe.n == 0) @max(probe.rows, 1) else @min(probe.n, 64);
+            break :blk .{ .pos = self.mrope_pos_buf[0 .. 3 * mrope_total], .total = mrope_total, .delta = 0 };
+        } else null;
         const ExecState = struct {
             xfm: *Trunk,
             p: *Plans,
@@ -945,6 +1017,7 @@ const DryWarmSession = struct {
             tok_ids_arr: Arr,
             mtp_stream_in: Arr,
             vision_emb: Arr,
+            mrope_ctx: ?mrope.PositionContext,
         };
         try stage.recordOne(driver, .zeros, ExecState{
             .xfm = xfm,
@@ -955,6 +1028,7 @@ const DryWarmSession = struct {
             .tok_ids_arr = tok_ids_arr,
             .mtp_stream_in = mtp_stream_in,
             .vision_emb = vision_emb,
+            .mrope_ctx = mrope_ctx,
         }, struct {
             fn exec(es: ExecState) !void {
                 es.xfm.moe_seq_offset = es.probe.n;
@@ -962,7 +1036,7 @@ const DryWarmSession = struct {
                 defer clearExecCaches(es.xfm);
                 const gs = try @import("sushi_exl3").linear.GemmScope.begin();
                 defer gs.end();
-                try execDryProbeBody(es.xfm, es.p, es.gpa, es.probe, es.slots, es.tok_ids_arr, es.mtp_stream_in, es.vision_emb);
+                try execDryProbeBody(es.xfm, es.p, es.gpa, es.probe, es.slots, es.tok_ids_arr, es.mtp_stream_in, es.vision_emb, es.mrope_ctx);
             }
         }.exec);
     }
@@ -1132,6 +1206,57 @@ pub fn warmSpecVerifyDry(xfm: *Trunk, max_width: u32, kv_config: KVQuantConfig) 
     return true;
 }
 
+fn isAffine8Linear(lin: *const @import("../linear.zig").Linear) bool {
+    const a = switch (lin.*) {
+        .affine => |af| af,
+        else => return false,
+    };
+    if (a.w.ctx == null or a.s.ctx == null or a.b.ctx == null) return false;
+    if (a.solvedParams()) |qp| return qp.bits == 8;
+    const ws = mlx.getShape(a.w);
+    const ss = mlx.getShape(a.s);
+    if (ws.len != 2 or ss.len != 2 or ws[1] <= 0 or ss[1] <= 0) return false;
+    // Check standard group sizes (64, 128, 32): 8-bit stores 4 weights per uint32.
+    for ([_]u32{ 64, 128, 32 }) |gs| {
+        const k: usize = @as(usize, @intCast(ss[1])) * gs;
+        if (@import("../expert_quant.zig").affineGeomFromShapes(@intCast(ws[1]), @intCast(ss[1]), k)) |g| {
+            if (g.bits == 8) return true;
+        }
+    }
+    return false;
+}
+
+fn hasAffine8JoinedWeights(xfm: *const Trunk) bool {
+    if (isAffine8Linear(&xfm.head.linear)) return true;
+    if (xfm.moe_layers) |layers| {
+        for (layers) |*lw| {
+            switch (lw.attn) {
+                .full => |*fa| {
+                    if (isAffine8Linear(&fa.q) or isAffine8Linear(&fa.k) or isAffine8Linear(&fa.v) or isAffine8Linear(&fa.o)) return true;
+                },
+                .linear => |*la| {
+                    if (isAffine8Linear(&la.qkv) or isAffine8Linear(&la.z) or isAffine8Linear(&la.a) or isAffine8Linear(&la.b) or isAffine8Linear(&la.ab) or isAffine8Linear(&la.out)) return true;
+                },
+            }
+            switch (lw.mlp) {
+                .moe => |*mw| {
+                    if (isAffine8Linear(&mw.shared_gate) or isAffine8Linear(&mw.shared_up) or isAffine8Linear(&mw.shared_down)) return true;
+                },
+                .dense => {},
+            }
+        }
+    }
+    if (xfm.arch_state.qwen4.mtp) |*m| {
+        switch (m.layer.attn) {
+            .full => |*fa| {
+                if (isAffine8Linear(&fa.q) or isAffine8Linear(&fa.k) or isAffine8Linear(&fa.v) or isAffine8Linear(&fa.o)) return true;
+            },
+            .linear => {},
+        }
+    }
+    return false;
+}
+
 /// Discovers and compiles all served Qwen4 Cooler Metal pipelines dry (`core.dry_makes = true`) across
 /// narrow (`1..narrow_max` cold/deep/QSA boundaries), speculative verify/rollback/MTP/DFlash, wide
 /// (`40`, `41`, `64`, `99`, `100`, `127`, `128`, active INT8/EXL3 cliffs, `beside`, `chunk`, QSA gather
@@ -1167,6 +1292,7 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
 
     const narrow_max: usize = @as(usize, @import("../sampler_draw.zig").max_rows) * 2 + 1;
     const narrow_cap: usize = @min(narrow_max, wide_chunk);
+    const has_affine8 = hasAffine8JoinedWeights(xfm);
     const ratio: usize = @max(cfg.indexer_compress_ratio, 1);
     const budget: usize = cfg.indexer_budget;
     const fused_min_q: usize = @intCast(trunk_mod.FUSED256_MIN_Q_LEN);
@@ -1185,6 +1311,8 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
             const bounds = [_]usize{
                 @min(@as(usize, 1), n_deep),
                 @min(ratio -| 1, n_deep),
+                if (budget >= 1024 and r <= 1024) @min(@as(usize, 1024) - r, n_deep) else 0,
+                if (budget >= r) @min(budget - r, n_deep) else 0,
                 @min(budget -| 1, n_deep),
                 @min(budget + ratio, n_deep),
             };
@@ -1219,13 +1347,26 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
                     .capture_hidden = true,
                     .capture_hidden_all = true,
                 });
-                if (budget > 0 and (vr == 2 or vr == v_max)) {
-                    const n_straddle = @min(budget -| 1, deep -| vr);
-                    if (n_straddle > 0 and n_straddle != deep -| vr) {
+                if (budget > 0) {
+                    // Dense 2-pass SDPA (`1024 <= k_len <= budget`) for every verify width `2..v_max`,
+                    // plus the `k_len == 1024` Max block-count edge and budget-straddle (`budget - 1`).
+                    const v_bounds = [_]usize{
+                        if (budget >= 1024 and (vr == 2 or vr == @min(@as(usize, 8), v_max))) @min(@as(usize, 1024) - vr, deep -| vr) else 0,
+                        if (budget >= 1024 and budget >= vr) @min(budget - vr, deep -| vr) else 0,
+                        if (vr == 2 or vr == v_max) @min(budget -| 1, deep -| vr) else 0,
+                    };
+                    for (v_bounds, 0..) |vn, vi| {
+                        if (vn == 0 or vn == deep -| vr) continue;
+                        var dup = false;
+                        for (v_bounds[0..vi]) |prev| if (prev == vn) {
+                            dup = true;
+                            break;
+                        };
+                        if (dup) continue;
                         try session.runProbe(.{
                             .kind = .verify,
                             .rows = vr,
-                            .n = n_straddle,
+                            .n = vn,
                             .capture_hidden = true,
                             .capture_hidden_all = true,
                         });
@@ -1236,13 +1377,39 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
             if (v_max > 2) {
                 try session.runProbe(.{ .kind = .rollback, .rows = v_max, .n = deep -| v_max, .accepted = @intCast(v_max - 2) });
             }
+            // Greedy MTP rounds promote `i32 + u32` `verify_input` to `i64`; warm `take`/`cast` on `i64` token ids.
+            try session.runProbe(.{
+                .kind = .verify,
+                .rows = 2,
+                .n = deep -| 2,
+                .capture_hidden = true,
+                .capture_hidden_all = true,
+                .tok_i64 = true,
+            });
         }
         const mtp_rows: usize = @min(mtp_mod.MAX_DEPTH + 2, p.reach);
         for ([_]qwen4_mtp.Qwen4MtpProject{ .last_row, .mixed_last_row, .none }) |proj| {
             try session.runProbe(.{ .kind = .mtp_head, .rows = 1, .n = 0, .mtp_project = proj });
+            if (budget >= 1024) {
+                const n_1024 = @min(@as(usize, 1023), deep);
+                if (n_1024 > 0 and n_1024 != deep) {
+                    try session.runProbe(.{ .kind = .mtp_head, .rows = 1, .n = n_1024, .mtp_project = proj });
+                }
+                const n_dense_hi = @min(budget -| 1, deep);
+                if (n_dense_hi > 0 and n_dense_hi != deep and n_dense_hi != n_1024) {
+                    try session.runProbe(.{ .kind = .mtp_head, .rows = 1, .n = n_dense_hi, .mtp_project = proj });
+                }
+            }
             if (deep > 0) try session.runProbe(.{ .kind = .mtp_head, .rows = 1, .n = deep, .mtp_project = proj });
             if (mtp_rows > 1) {
                 try session.runProbe(.{ .kind = .mtp_head, .rows = mtp_rows, .n = deep -| mtp_rows, .mtp_project = proj });
+            }
+        }
+        try session.runProbe(.{ .kind = .mtp_head, .rows = 1, .n = deep, .mtp_project = .mixed_last_row, .tok_i64 = true });
+        if (budget >= 1024 and p.reach >= 2) {
+            const n_hist_dense = @min(budget -| 2, deep -| 2);
+            if (n_hist_dense > 0 and n_hist_dense != deep -| 2) {
+                try session.runProbe(.{ .kind = .mtp_history, .rows = 2, .n = n_hist_dense });
             }
         }
         try session.runProbe(.{ .kind = .draft_select, .rows = 1, .n = deep });
@@ -1345,16 +1512,33 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
             }
         }
     }
+    if (has_affine8) {
+        // `mtp_qmv.matmul` templates on exact row count `M <= 32`; cover trunk prompt widths `narrow_cap+1..32` too.
+        const qmv_lim: usize = @min(@as(usize, 32), wide_chunk);
+        if (qmv_lim > narrow_cap) {
+            for (narrow_cap + 1..qmv_lim + 1) |rw| {
+                try session.runProbe(.{
+                    .kind = .wide,
+                    .rows = rw,
+                    .n = 0,
+                    .skip_lm_head = false,
+                    .capture_hidden = p.has_mtp,
+                    .capture_hidden_all = p.has_mtp,
+                });
+            }
+        }
+    }
     if (p.has_mtp) {
         // Cover dense-KV QSA split-K (`S=2`, `3..4`, `5..15`), `FUSED256_MIN_Q_LEN=16`, MTP-only MoE
-        // width cliffs (`2..17`, `33`, `40`, `41`, `64`, `99`, `100`, `127`, `128`), `beside`, `wide_chunk`,
+        // width cliffs (`2..17`, or `2..32` on affine8 where `mtp_qmv` templates on `M <= 32`, plus
+        // `33`, `40`, `41`, `64`, `99`, `100`, `127`, `128`), `beside`, `wide_chunk`,
         // and pre-threshold INT8 NAX widths at both cold (`n = 0`) and deep (`reach - r`) contexts.
-        const mtp_narrow_lim: usize = @min(@as(usize, 17), wide_chunk);
+        const mtp_narrow_lim: usize = @min(@as(usize, if (has_affine8) 32 else 17), wide_chunk);
         if (mtp_narrow_lim >= 2) {
             for (2..mtp_narrow_lim + 1) |mr| {
                 try session.runProbe(.{ .kind = .mtp_history, .rows = mr, .n = 0 });
                 const n_deep = p.reach -| mr;
-                if (n_deep > 0) try session.runProbe(.{ .kind = .mtp_history, .rows = mr, .n = n_deep });
+                if (n_deep > 0 and mr <= 17) try session.runProbe(.{ .kind = .mtp_history, .rows = mr, .n = n_deep });
             }
         }
         var mtp_pre_buf: [3]usize = undefined;
@@ -1384,20 +1568,52 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
         }
     }
 
-    // 4. Joined decode / batched GDN decode / batched MTP at deep QSA context.
+    // 4. Joined decode / batched GDN decode / grouped verify / batched MTP at dense and deep QSA contexts.
     {
         const deep = p.reach -| 1;
+        const n_dense = @min(@as(usize, 16), deep);
         if (p.joined > 1) {
-            const decode_bns = decodeProbeWidths(p.joined, cfg.num_experts, cfg.num_experts_per_tok);
-            for (decode_bns.vals[0..decode_bns.len]) |bn| {
-                try session.runProbe(.{ .kind = .decode_rows, .rows = 1, .batch_n = bn, .n = deep });
+            // `mtp_qmv.matmul` templates Metal PSOs on exact row count `M` when affine8 weights are active;
+            // non-affine8 (STQ/BF16) models only change kernels at `decodeProbeWidths` boundaries.
+            if (has_affine8) {
+                for (2..p.joined + 1) |bn| {
+                    try session.runProbe(.{ .kind = .decode_rows, .rows = 1, .batch_n = bn, .n = deep, .capture_hidden = true });
+                }
+            } else {
+                const decode_bns = decodeProbeWidths(p.joined, cfg.num_experts, cfg.num_experts_per_tok);
+                for (decode_bns.vals[0..decode_bns.len]) |bn| {
+                    try session.runProbe(.{ .kind = .decode_rows, .rows = 1, .batch_n = bn, .n = deep, .capture_hidden = true });
+                }
+            }
+            try session.runProbe(.{ .kind = .decode_rows, .rows = 1, .batch_n = 2, .n = deep, .capture_hidden = false });
+            if (n_dense != deep) {
+                try session.runProbe(.{ .kind = .decode_rows, .rows = 1, .batch_n = 2, .n = n_dense, .capture_hidden = true });
             }
             if (p.has_mtp) {
                 const mtp_bn: usize = @min(p.joined, qwen4_plan_exec.max_mtp_joined_slots);
-                for ([_]usize{ 2, mtp_bn }, 0..) |bn, bi| {
-                    if (bn < 2 or (bi > 0 and bn == 2)) continue;
+                for (2..mtp_bn + 1) |bn| {
+                    if (!has_affine8 and bn != 2 and bn != 3 and bn != mtp_bn) continue;
                     try session.runProbe(.{ .kind = .mtp_batch, .rows = 1, .batch_n = bn, .n = deep, .mtp_project = .mixed_last_row });
                     try session.runProbe(.{ .kind = .mtp_batch, .rows = 1, .batch_n = bn, .n = deep, .mtp_project = .last_row });
+                }
+                if (n_dense != deep) {
+                    try session.runProbe(.{ .kind = .mtp_batch, .rows = 1, .batch_n = 2, .n = n_dense, .mtp_project = .mixed_last_row });
+                    try session.runProbe(.{ .kind = .mtp_batch, .rows = 1, .batch_n = 2, .n = n_dense, .mtp_project = .last_row });
+                }
+                // Ensure grouped verify (`forwardQwen4VerifyRows`) is covered even when `warmSpecVerifyDry` skipped.
+                const vr_max: usize = @min(@as(usize, 3), p.reach);
+                const vr_bn_max: usize = @min(p.joined, @as(usize, 3));
+                if (vr_max >= 2) {
+                    for (2..vr_bn_max + 1) |bn| {
+                        for (2..vr_max + 1) |vr| {
+                            const vn_short = @min(n_dense, p.reach -| vr);
+                            try session.runProbe(.{ .kind = .verify_rows, .rows = vr, .batch_n = bn, .n = vn_short });
+                            const vn_deep = p.reach -| vr;
+                            if (vn_deep != vn_short) {
+                                try session.runProbe(.{ .kind = .verify_rows, .rows = vr, .batch_n = bn, .n = vn_deep });
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -1409,14 +1625,66 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
         }
     }
 
-    // 5. Vision image splice paths when the pack carries a vision tower.
-    if (cfg.qwen_vision and cfg.image_token_id != 0) {
+    // 5. Vision image splice + M-RoPE prefill/decode/verify/MTP paths when the pack carries a vision tower.
+    if ((cfg.qwen_vision or cfg.keeps_tower) and cfg.image_token_id != 0 and cfg.image_token_id < cfg.vocab_size) {
+        const use_mrope = cfg.mrope_section[0] != 0;
         const img_narrow: usize = @min(wide_chunk, @as(usize, 8));
         if (img_narrow > 4) {
-            try session.runProbe(.{ .kind = .wide, .rows = img_narrow, .n = 0, .has_img = true, .skip_lm_head = false });
+            try session.runProbe(.{
+                .kind = .wide,
+                .rows = img_narrow,
+                .n = 0,
+                .has_img = true,
+                .has_mrope = use_mrope,
+                .skip_lm_head = false,
+                .capture_hidden = p.has_mtp,
+                .capture_hidden_all = p.has_mtp,
+            });
         }
         if (wide_chunk > img_narrow and wide_chunk > 4) {
-            try session.runProbe(.{ .kind = .wide, .rows = wide_chunk, .n = 0, .has_img = true, .skip_lm_head = false });
+            try session.runProbe(.{
+                .kind = .wide,
+                .rows = wide_chunk,
+                .n = 0,
+                .has_img = true,
+                .has_mrope = use_mrope,
+                .skip_lm_head = false,
+                .capture_hidden = p.has_mtp,
+                .capture_hidden_all = p.has_mtp,
+            });
+        }
+        if (use_mrope) {
+            const deep = p.reach -| 1;
+            const n_post = @min(@as(usize, 16), deep);
+            if (n_post > 0) {
+                try session.runProbe(.{ .kind = .decode, .rows = 1, .n = n_post, .has_mrope = true });
+            }
+            if (deep > 0 and deep != n_post) {
+                try session.runProbe(.{ .kind = .decode, .rows = 1, .n = deep, .has_mrope = true });
+            }
+            if (p.has_mtp) {
+                if (p.reach >= 2) {
+                    const vn_post = @min(n_post, p.reach -| 2);
+                    if (vn_post > 0) {
+                        try session.runProbe(.{ .kind = .verify, .rows = 2, .n = vn_post, .has_mrope = true, .capture_hidden = true, .capture_hidden_all = true });
+                    }
+                    const vn_deep = p.reach -| 2;
+                    if (vn_deep > 0 and vn_deep != vn_post) {
+                        try session.runProbe(.{ .kind = .verify, .rows = 2, .n = vn_deep, .has_mrope = true, .capture_hidden = true, .capture_hidden_all = true });
+                    }
+                }
+                if (img_narrow > 1) {
+                    try session.runProbe(.{ .kind = .mtp_history, .rows = img_narrow, .n = 0, .has_mrope = true });
+                }
+                for ([_]qwen4_mtp.Qwen4MtpProject{ .mixed_last_row, .last_row }) |proj| {
+                    if (n_post > 0) {
+                        try session.runProbe(.{ .kind = .mtp_head, .rows = 1, .n = n_post, .has_mrope = true, .mtp_project = proj });
+                    }
+                    if (deep > 0 and deep != n_post) {
+                        try session.runProbe(.{ .kind = .mtp_head, .rows = 1, .n = deep, .has_mrope = true, .mtp_project = proj });
+                    }
+                }
+            }
         }
     }
 
@@ -1859,7 +2127,7 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         // and `p.joined` `projectRowsI8` scratch.
         const decode_bns = decodeProbeWidths(p.joined, cfg.num_experts, cfg.num_experts_per_tok);
         for (decode_bns.vals[0..decode_bns.len]) |bn| {
-            try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode_rows, .rows = 1, .batch_n = bn, .n = deep });
+            try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode_rows, .rows = 1, .batch_n = bn, .n = deep, .capture_hidden = true });
             probes += 1;
             if (p.has_mtp and (bn == 2 or bn == mtp_bn)) {
                 const v_row_cap: usize = @min(mtp_mod.MAX_DEPTH + 1, reach);
