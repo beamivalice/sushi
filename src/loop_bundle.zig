@@ -198,7 +198,9 @@ pub fn metaF32(obj: std.json.ObjectMap, key: []const u8) ?f32 {
     const s = metaStr(obj, key) orelse return null;
     const x = std.fmt.parseFloat(f64, s) catch return null;
     if (!std.math.isFinite(x)) return null;
-    return @floatCast(x);
+    const f: f32 = @floatCast(x);
+    if (!std.math.isFinite(f)) return null;
+    return f;
 }
 
 pub fn metaBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
@@ -680,4 +682,22 @@ test "loop_bundle: rejects path traversal, non-regular files, and out-of-bounds 
         }
     }.f;
     try testing.expectError(error.Shape, readWordTensor2D(a, oob_u16, &.{ 0, 1 }, "BF16", alwaysFinite, 2, 2));
+}
+
+test "loop_bundle: metaF32 rejects f64 values that overflow f32 to infinity" {
+    const a = testing.allocator;
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        a,
+        \\{"ok":"0.5","pos_ovf":"1e40","neg_ovf":"-1e39","nan":"nan","inf":"inf"}
+    ,
+        .{},
+    );
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqual(@as(?f32, 0.5), metaF32(obj, "ok"));
+    try testing.expectEqual(@as(?f32, null), metaF32(obj, "pos_ovf"));
+    try testing.expectEqual(@as(?f32, null), metaF32(obj, "neg_ovf"));
+    try testing.expectEqual(@as(?f32, null), metaF32(obj, "nan"));
+    try testing.expectEqual(@as(?f32, null), metaF32(obj, "inf"));
 }

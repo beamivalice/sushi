@@ -484,6 +484,13 @@ fn canonicalizeFcs(
         }.lt);
         for (1..i_slice.len) |i| if (i_slice[i].index == i_slice[i - 1].index) return error.TensorShape;
     }
+    // Metal `MTLFunctionConstantValues` shares one index namespace across bool and int constants.
+    var fi: usize = 0;
+    var ii: usize = 0;
+    while (fi < f_slice.len and ii < i_slice.len) {
+        if (f_slice[fi].index == i_slice[ii].index) return error.TensorShape;
+        if (f_slice[fi].index < i_slice[ii].index) fi += 1 else ii += 1;
+    }
     return .{ .flags = f_slice, .ints = i_slice };
 }
 
@@ -544,7 +551,7 @@ pub fn launchPrecompiled(spec: Precompiled, inputs: []const *Tensor, opts: Launc
 
 /// `launchPrecompiled` writing output 0 over `into` (disjoint when `into == null`).
 pub fn launchPrecompiledInto(spec: Precompiled, inputs: []const *Tensor, opts: LaunchOpts, outputs: []*Tensor, into: ?*Tensor) LaunchError!void {
-    return launchPrecompiledWith(spec, inputs, opts, outputs, if (into) |t| .{ .into = t } else .fresh);
+    return launchPrecompiledWith(spec, inputs, opts, outputs, if (into) |t| .{ .into = t } else .disjoint);
 }
 
 /// `launchPrecompiled` binding fresh outputs as disjoint for subsequent `launchPrecompiledInto` calls.
@@ -686,6 +693,7 @@ fn bindAndDispatch(pipeline: metal.Pipeline, bound: []const *Tensor, shape_infos
 /// first, and a shared or strided destination is copied first so the write never reaches another holder.
 pub fn launchInPlace(def: *Def, inputs: []const *Tensor, cfg: *Config, dsts: []*Tensor) LaunchError!void {
     if (inputs.len != def.inputs.len or cfg.n_out != def.outputs.len or dsts.len != cfg.n_out) return error.TensorShape;
+    try validateLaunchDims(cfg.grid, cfg.group);
     for (dsts, 0..) |dst, i| {
         if (dst.dtype != cfg.out_dtypes[i]) return error.TensorShape;
     }
@@ -728,6 +736,8 @@ const Outputs = union(enum) { fresh, into: *Tensor, disjoint, counted };
 fn launchWith(def: *Def, inputs: []const *Tensor, cfg: *Config, outputs: []*Tensor, how: Outputs) LaunchError!void {
     if (core.intoArmed()) |dst| for (inputs) |in| if (in.store == dst) return core.refusing("a launch whose output `into` names reads it too", error.TensorUnsupported);
     if (inputs.len != def.inputs.len or cfg.n_out != def.outputs.len or outputs.len != cfg.n_out) return error.TensorShape;
+    if ((how == .into or how == .counted) and cfg.n_out == 0) return error.TensorShape;
+    try validateLaunchDims(cfg.grid, cfg.group);
 
     // A kernel that asks for row-contiguous inputs gets a copy of each input that is not.
     var bound: [max_inputs]*Tensor = undefined;
@@ -1194,9 +1204,10 @@ test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero sou
     try testing.expectEqual([3]bool{ true, false, false }, pre_def.shape_infos[0]);
 
     // 2. Direct launchPrecompiled via catalog.Resolved (fresh + in-place) builds zero instance keys.
+    // Use a distinct constant (173) so `tensor.pipeline_cache`'s cold-compile check for `K = 77` stays isolated.
     var resolved: catalog.Resolved = .{};
     const rt_in = [_]catalog.RuntimeInput{.{ .name = "x", .dtype = .float32 }};
-    const rt_targs = [_]catalog.RuntimeTarg{.{ .name = "K", .value = .{ .int = 77 } }};
+    const rt_targs = [_]catalog.RuntimeTarg{.{ .name = "K", .value = .{ .int = 173 } }};
     try testing.expect(catalog.resolve("sushi_test_add", &rt_in, &.{.float32}, &rt_targs, &resolved));
 
     var flags_buf: [catalog.max_fc_bools]metal.Flag = undefined;
@@ -1214,7 +1225,7 @@ test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero sou
     }, &out);
     defer core.release(out[0]);
     try testing.expectEqual(keys_before, key_builds);
-    try testing.expectEqual([4]f32{ 78, 79, 80, 81 }, std.mem.bytesAsSlice(f32, try core.hostBytes(out[0]))[0..4].*);
+    try testing.expectEqual([4]f32{ 174, 175, 176, 177 }, std.mem.bytesAsSlice(f32, try core.hostBytes(out[0]))[0..4].*);
 
     // 3. Direct launchPrecompiled without pre-built hash_key (stack-formatted FC hash key) + in-place launch.
     const direct_spec: Precompiled = .{
@@ -1227,7 +1238,7 @@ test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero sou
     var dsts = [_]*Tensor{dst};
     try launchPrecompiledInPlace(direct_spec, &.{x}, .{ 4, 1, 1 }, .{ 4, 1, 1 }, &dsts);
     try testing.expectEqual(keys_before, key_builds);
-    try testing.expectEqual([4]f32{ 78, 79, 80, 81 }, std.mem.bytesAsSlice(f32, try core.hostBytes(dst))[0..4].*);
+    try testing.expectEqual([4]f32{ 174, 175, 176, 177 }, std.mem.bytesAsSlice(f32, try core.hostBytes(dst))[0..4].*);
 
     // 4. Slot-cap, non-positive dims, empty-outs into/counted, and duplicate/canonical FC guards on launchPrecompiled.
     const many_shapes: [8][3]bool = @splat(.{ true, true, true });
@@ -1276,4 +1287,40 @@ test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero sou
     const p_from_direct = try precompiledPipeline(direct_spec);
     try testing.expectEqual(p_from_resolved.raw, p_from_direct.raw);
     try testing.expectEqual(p_before_canon, mlx.engine.pipelinesMade().count);
+
+    // 5. Cross-type FC slot collision (bool + int at the same index) must be rejected.
+    const x_flags = [_]metal.Flag{.{ .index = 3, .value = true }};
+    const x_ints = [_]metal.IntConstant{.{ .index = 3, .value = 7 }};
+    try testing.expectError(error.TensorShape, canonicalizeFcs(&x_flags, &x_ints, &cf1, &ci1));
+    try testing.expectError(error.TensorShape, precompiledPipeline(.{ .fn_name = resolved.fnName(), .flags = &x_flags, .ints = &x_ints }));
+
+    // 6. launchPrecompiledInto with `into == null` binds output 0 disjointly so a follow-up `into` write succeeds cleanly.
+    var dj_out: [1]*Tensor = undefined;
+    try launchPrecompiledInto(direct_spec, &.{x}, .{
+        .grid = .{ 4, 1, 1 },
+        .group = .{ 4, 1, 1 },
+        .outs = &.{.{ .shape = &.{4}, .dtype = .float32 }},
+    }, &dj_out, null);
+    defer core.release(dj_out[0]);
+    try testing.expectEqual([4]f32{ 174, 175, 176, 177 }, std.mem.bytesAsSlice(f32, try core.hostBytes(dj_out[0]))[0..4].*);
+    const x2 = try floats(&.{ 10, 20, 30, 40 });
+    defer core.release(x2);
+    var into_out: [1]*Tensor = undefined;
+    try launchPrecompiledInto(direct_spec, &.{x2}, .{
+        .grid = .{ 4, 1, 1 },
+        .group = .{ 4, 1, 1 },
+        .outs = &.{.{ .shape = &.{4}, .dtype = .float32 }},
+    }, &into_out, dj_out[0]);
+    defer core.release(into_out[0]);
+    try testing.expectEqual([4]f32{ 183, 193, 203, 213 }, std.mem.bytesAsSlice(f32, try core.hostBytes(into_out[0]))[0..4].*);
+
+    // 7. launch and launchInPlace reject non-positive grid dims with error.TensorShape instead of panicking on @intCast.
+    var bad_cfg: Config = .{ .grid = .{ 0, 1, 1 }, .group = .{ 1, 1, 1 } };
+    try bad_cfg.addOutput(&.{4}, .float32);
+    try bad_cfg.addTemplate("K", .{ .int = 173 });
+    try testing.expectError(error.TensorShape, launch(pre_def, &.{x}, &bad_cfg, &over_out));
+    try testing.expectError(error.TensorShape, launchInPlace(pre_def, &.{x}, &bad_cfg, &dsts));
+    bad_cfg.grid = .{ -4, 1, 1 };
+    try testing.expectError(error.TensorShape, launch(pre_def, &.{x}, &bad_cfg, &over_out));
+    try testing.expectError(error.TensorShape, launchInPlace(pre_def, &.{x}, &bad_cfg, &dsts));
 }

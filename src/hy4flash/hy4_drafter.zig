@@ -176,3 +176,126 @@ test "hy4 drafter: widthExact enforces hy4_config.verify_rows_max (8) and reject
         try testing.expect(!Hooks.widthExact(&xfm));
     }
 }
+
+test "cooler_kit: finish updates ctx.cache.step before afterFinishVerify error and abort still resets request" {
+    const testing = @import("std").testing;
+    const testTrunk = @import("../test_support.zig").testTrunk;
+    const hy4_model = @import("hy4_model.zig");
+    const hy4_state = @import("hy4_state.zig");
+    const KVCache = @import("../kv_cache.zig").KVCache;
+    const s = api.stream();
+
+    const FailingSpec = struct {
+        pub const arch_field = Spec.arch_field;
+        pub const state_mod = Spec.state_mod;
+        pub const plan_mod = Spec.plan_mod;
+        pub const head_mod = Spec.head_mod;
+        pub const Request = Spec.Request;
+        pub const Draft = Spec.Draft;
+        pub const Verify = Spec.Verify;
+        pub const max_rows = Spec.max_rows;
+        pub const max_batch_slots = Spec.max_batch_slots;
+        pub const max_verdict_rows = Spec.max_verdict_rows;
+        pub const diag_env = Spec.diag_env;
+        pub const copy_narrow = Spec.copy_narrow;
+        pub const ModelMissingErr = Spec.ModelMissingErr;
+        pub const DrafterMissingErr = Spec.DrafterMissingErr;
+        pub const RowsWidthErr = Spec.RowsWidthErr;
+        pub const NoRequestErr = Spec.NoRequestErr;
+        pub const CachePositionMismatchErr = Spec.CachePositionMismatchErr;
+        pub const VerifyOpenErr = Spec.VerifyOpenErr;
+        pub const VerifyNotOpenErr = Spec.VerifyNotOpenErr;
+        pub const widthExact = Spec.widthExact;
+        pub const vocab = Spec.vocab;
+        pub const copyArm = Spec.copyArm;
+
+        pub fn afterFinishVerify(_: *hy4_state.State, _: *hy4_model.Model, _: *hy4_model.Request, _: []const u32) !void {
+            return error.OutOfMemory;
+        }
+    };
+    const FailingKit = cooler_kit.CoolerDrafter(FailingSpec);
+
+    var m = hy4_model.Model{
+        .gpa = testing.allocator,
+        .config = .{ .layers = 0, .window = 4 },
+        .s = s,
+        .embed = api.empty(),
+        .lm_head = api.empty(),
+        .final_norm = api.empty(),
+        .head_mix = .{ .fn_ = api.empty(), .base = api.empty(), .scale = api.empty() },
+    };
+    var req: hy4_model.Request = .{ .gpa = testing.allocator, .model = &m, .pos = 4, .marked = true, .epoch = 1 };
+    defer req.deinit();
+    req.verify = .{
+        .mark = .{ .pos = 2, .span = 2, .epoch = 1, .hidden = false },
+        .ids = @splat(0),
+        .n = 2,
+    };
+
+    var xfm = testTrunk("hy_v4_flash");
+    xfm.s = s;
+    xfm.expert_stream = null;
+    xfm.arch_state.hy4flash.model = &m;
+    defer xfm.arch_state.hy4flash.model = null;
+
+    var kv = try KVCache.init(testing.allocator, 0);
+    defer kv.deinit();
+    kv.step = 2;
+    var off: usize = 0;
+    var ctx = ForwardCtx{ .cache = &kv, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    ctx.arch_ctx.hy4flash.request = &req;
+
+    // `accepted = 1` -> keep == v.n == 2 (no rollback), clears r.verify, updates ctx.cache.step = r.pos, then fails in afterFinishVerify.
+    try testing.expectError(error.OutOfMemory, FailingKit.Hooks.finish(&xfm, &ctx, 1));
+    try testing.expect(req.verify == null);
+    try testing.expect(!req.marked);
+    try testing.expectEqual(@as(usize, 4), req.pos);
+    try testing.expectEqual(@as(usize, 4), kv.step);
+
+    // Caller errdefer Hooks.abort must still reset model request pos to 0 even though r.verify is already null.
+    FailingKit.Hooks.abort(&xfm, &ctx);
+    try testing.expectEqual(@as(usize, 0), req.pos);
+    try testing.expectEqual(@as(usize, 0), kv.step);
+}
+
+test "cooler_kit: UbenchMarks.ubenchMark drops prior mark before replacing it" {
+    const testing = @import("std").testing;
+    const testTrunk = @import("../test_support.zig").testTrunk;
+    const hy4_model = @import("hy4_model.zig");
+    const hy4_load = @import("hy4_load.zig");
+    const s = api.stream();
+
+    var m = hy4_model.Model{
+        .gpa = testing.allocator,
+        .config = .{ .layers = 0, .window = 4 },
+        .s = s,
+        .embed = api.empty(),
+        .lm_head = api.empty(),
+        .final_norm = api.empty(),
+        .head_mix = .{ .fn_ = api.empty(), .base = api.empty(), .scale = api.empty() },
+    };
+    defer m.own.deinit();
+    m.own.gpa = testing.allocator;
+    m.own.model = &m;
+    m.own.pos = 2;
+
+    var xfm = testTrunk("hy_v4_flash");
+    xfm.s = s;
+    xfm.arch_state.hy4flash.model = &m;
+    defer {
+        hy4_load.ubenchDropMark(&xfm);
+        xfm.arch_state.hy4flash.model = null;
+    }
+
+    try testing.expect(try hy4_load.ubenchMark(&xfm));
+    try testing.expect(m.own.marked);
+    const first_epoch = xfm.arch_state.hy4flash.ubench_mark.?.epoch;
+    m.own.pos = 3;
+    // Taking a second mark without dropping the first must cleanly drop the old mark and install the new one.
+    try testing.expect(try hy4_load.ubenchMark(&xfm));
+    try testing.expect(m.own.marked);
+    try testing.expect(xfm.arch_state.hy4flash.ubench_mark.?.epoch != first_epoch or xfm.arch_state.hy4flash.ubench_mark.?.pos == 3);
+    hy4_load.ubenchDropMark(&xfm);
+    try testing.expect(!m.own.marked);
+    try testing.expect(xfm.arch_state.hy4flash.ubench_mark == null);
+}

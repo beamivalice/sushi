@@ -341,6 +341,7 @@ fn convertExperts(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, out: std.
     const hidden: usize = cfg.dim;
     const ids = try readRoutes(a, io, unit.routes_path, unit.experts);
     defer a.free(ids);
+    if (ids.len % unit.top_k != 0) return error.CaptureRowsMismatch;
     const tokens = ids.len / unit.top_k;
     if (try fileSize(a, unit.rows_path) != tokens * hidden * 2) return error.CaptureRowsMismatch;
     const x = try fileArray(a, unit.rows_path, tokens, hidden, .bfloat16, 2);
@@ -575,7 +576,10 @@ fn calibrateStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *c
     defer a.free(tokens_path);
     const tok_raw = try readWhole(a, io, tokens_path);
     defer a.free(tok_raw);
-    const all_ids: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, tok_raw));
+    if (tok_raw.len % @sizeOf(u32) != 0) return error.CaptureRowsMismatch;
+    const all_ids = try a.alloc(u32, tok_raw.len / @sizeOf(u32));
+    defer a.free(all_ids);
+    for (all_ids, 0..) |*o, i| o.* = std.mem.readInt(u32, tok_raw[i * 4 ..][0..4], .little);
     const targets = c.dspark.targets[0..c.dspark.n_targets];
     var maps: [dsv_cfg.max_targets]A = undefined;
     var mapped: usize = 0;
@@ -1797,4 +1801,37 @@ test "encoder v41: Sums.get rejects mismatched Gram dtype, length, rows dtype/le
     try testing.expectError(error.CaptureSumShape, sums.get("bad_rows_dtype", 4));
     try testing.expectError(error.CaptureSumShape, sums.get("neg_rows", 4));
     try testing.expectError(error.CaptureSumShape, sums.get("missing_rows", 4));
+}
+
+test "encoder v41: convertExperts rejects route count not divisible by top_k" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // 3 u16 route IDs (6 bytes) with top_k = 2 -> ids.len % top_k != 0.
+    try tmp.dir.writeFile(io, .{ .sub_path = "route-00.u16", .data = &.{ 0, 0, 1, 0, 2, 0 } });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    const routes_path = try std.fmt.allocPrint(a, "{s}/route-00.u16", .{dir_path});
+    defer a.free(routes_path);
+    const cfg: dsv_cfg.Config = .{ .dim = 128, .moe_inter = 128 };
+    const opts: Options = .{
+        .model_dir = dir_path,
+        .out_dir = dir_path,
+        .capture_dir = dir_path,
+        .rate = .{ .n = 32 },
+        .version = "test",
+    };
+    const unit: ExpertUnit = .{
+        .rows_path = "",
+        .routes_path = routes_path,
+        .layer = 0,
+        .stage = false,
+        .experts = 4,
+        .top_k = 2,
+        .classes = &.{},
+        .nest = "layers.0",
+        .file = "unused.safetensors",
+    };
+    try testing.expectError(error.CaptureRowsMismatch, convertExperts(a, io, undefined, tmp.dir, undefined, &cfg, &opts, unit));
 }

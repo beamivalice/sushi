@@ -837,7 +837,9 @@ test "flags: --prefill-chunk-max and --prefill-chunk-min parse 512, 1024, 2048, 
         try testing.expect(archFlagRefusal(&cfg, .{}) == null);
         try testing.expect(model_settings.applies("prefill_chunk_max", settingsFit(&cfg)));
         try testing.expect(model_settings.applies("prefill_chunk_min", settingsFit(&cfg)));
-        try testing.expectEqual(@as([]const []const u8, &model_settings.chunk_choices), model_settings.findKey(&model_settings.model_keys, "prefill_chunk_max").?.choices);
+        const got_choices = model_settings.findKey(&model_settings.model_keys, "prefill_chunk_max").?.choices;
+        try testing.expectEqual(model_settings.chunk_choices.len, got_choices.len);
+        for (model_settings.chunk_choices, got_choices) |want, got| try testing.expectEqualStrings(want, got);
     }
 }
 
