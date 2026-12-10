@@ -1698,13 +1698,13 @@ test "region: Fit.take skips the gap scan once len is past the longest gap, and 
     try testing.expectEqual(@as(u64, 4096), f.max_gap_len);
     try testing.expectEqual(@as(usize, 1), f.gaps.items.len);
 
-    // A longer ask cannot fit the gap: it lands on the top without the scan, and the bound drops below it.
+    // A longer ask cannot fit the gap: it lands on the top without the scan, which leaves the (still exact) bound alone.
     const big = f.take(8192);
     try testing.expectEqual(@as(u64, 3 * 4096), big.at);
-    try testing.expectEqual(@as(u64, 4096 - 1), f.max_gap_len);
+    try testing.expectEqual(@as(u64, 4096), f.max_gap_len);
     try testing.expectEqual(@as(usize, 1), f.gaps.items.len);
 
-    // A small ask still takes the lowest gap, carrying its mark: the fast path never skips a gap that holds `len`.
+    // An ask the gap holds scans it and takes it, carrying its mark: the fast path never skips a gap that holds `len`.
     const small = f.take(4096);
     try testing.expectEqual(b.at, small.at);
     try testing.expectEqual(@as(u64, 3), small.mark);
@@ -1722,19 +1722,25 @@ test "region: Fit.give finds a diverted shadow by band_at, and reset drops the i
     const gpa = testing.allocator;
     const cap: u64 = 4096;
     const page: u64 = 512;
+    const band: u64 = 3 * page;
     const hot: u64 = 10;
+    // Freed below `hot`, so the cold band's bytes read cold again and a later small ask can divert into them.
+    const cool: u64 = 1;
     var f: Fit = .{};
     defer f.deinit(gpa);
 
-    // Three small hot asks divert into the cold band; each holds its primary shadow at its own offset.
+    // A diversion needs a hot primary slot: take three pages and give them back hot, so the next three small asks
+    // find hot primary gaps and divert into the cold band; each holds its primary shadow at its own offset.
+    const prim = [_]Fit.Taken{ f.take(page), f.take(page), f.take(page) };
+    for (prim) |pr| try f.give(gpa, pr.at, pr.at + page, hot);
     var cold: [3]Fit.Taken = undefined;
-    for (&cold) |*p| p.* = try f.takePreferColdBand(gpa, page, hot, cap, page, page);
+    for (&cold) |*p| p.* = try f.takePreferColdBand(gpa, page, hot, cap, page, band);
     try testing.expectEqual(@as(usize, 3), f.cold.shadows.items.len);
     try testing.expectEqual(@as(usize, 3), f.cold.shadow_at.count());
     for (f.cold.shadows.items, 0..) |sh, i| try testing.expectEqual(i, f.cold.shadow_at.get(sh.band_at).?);
 
     // Freeing the middle one finds its shadow in one probe, releasing both its cold bytes and its primary slot.
-    try f.give(gpa, cold[1].at, cold[1].at + page, hot + 1);
+    try f.give(gpa, cold[1].at, cold[1].at + page, cool);
     try testing.expectEqual(@as(usize, 2), f.cold.shadows.items.len);
     try testing.expectEqual(@as(usize, 2), f.cold.shadow_at.count());
     try testing.expect(f.cold.shadow_at.get(cold[1].at) == null);
@@ -1742,13 +1748,13 @@ test "region: Fit.give finds a diverted shadow by band_at, and reset drops the i
     for (f.cold.shadows.items, 0..) |sh, i| try testing.expectEqual(i, f.cold.shadow_at.get(sh.band_at).?);
 
     // Freeing the rest empties both the list and the index.
-    try f.give(gpa, cold[0].at, cold[0].at + page, hot + 1);
-    try f.give(gpa, cold[2].at, cold[2].at + page, hot + 1);
+    try f.give(gpa, cold[0].at, cold[0].at + page, cool);
+    try f.give(gpa, cold[2].at, cold[2].at + page, cool);
     try testing.expectEqual(@as(usize, 0), f.cold.shadows.items.len);
     try testing.expectEqual(@as(usize, 0), f.cold.shadow_at.count());
 
     // `reset` empties the index with the lists and keeps their capacity.
-    _ = try f.takePreferColdBand(gpa, page, hot, cap, page, page);
+    _ = try f.takePreferColdBand(gpa, page, hot, cap, page, band);
     try testing.expectEqual(@as(usize, 1), f.cold.shadow_at.count());
     f.reset();
     try testing.expectEqual(@as(usize, 0), f.cold.shadows.items.len);

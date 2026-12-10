@@ -1861,12 +1861,14 @@ test "pass Scheduler: dispatchLevel counts a store bound and written once, and s
     sched.seq = probe_seq;
     sched.pass_level_hi = 0;
     const lev = Scheduler.dispatchLevelOf(&sched, in, out);
-    // Nothing was written before this dispatch, so it is the first level; the store bound and written is whole there.
+    // Nothing was written before this dispatch, so it is the first level; the store bound and written is whole there,
+    // while the one only written is not whole (it keeps whatever it held before).
     try t.expectEqual(@as(u32, 1), lev);
     try t.expectEqual(@as(u32, 1), sched.pass_level_hi);
     try t.expectEqual(lev, stores[1].lev_write);
     try t.expectEqual(lev, stores[1].lev_whole);
-    try t.expectEqual(lev, stores[2].lev_whole);
+    try t.expectEqual(lev, stores[2].lev_write);
+    try t.expectEqual(@as(u32, 0), stores[2].lev_whole);
     // A store only bound keeps the read at the level and stays unwritten.
     try t.expectEqual(@as(u32, 0), stores[0].lev_write);
     try t.expectEqual(lev, stores[0].lev_read);
@@ -1875,8 +1877,8 @@ test "pass Scheduler: dispatchLevel counts a store bound and written once, and s
     const in2: []const *Store = &.{ &stores[1], &stores[2] };
     const out2: []const *Store = &.{ &stores[0], &stores[2] };
     const lev2 = Scheduler.dispatchLevelOf(&sched, in2, out2);
-    // The first dispatch wrote `stores[1]` and `stores[2]` whole at level 1: reading them and writing `stores[2]` again
-    // goes one above, and `stores[0]` was read at 1, so writing it goes above that read too.
+    // The first dispatch wrote `stores[1]` and `stores[2]` at level 1: reading them goes one above, and `stores[0]` was
+    // read at 1, so writing it goes above that read too. `stores[2]` is bound and written here, so it is whole now.
     try t.expectEqual(@as(u32, 2), lev2);
     try t.expectEqual(lev2, stores[2].lev_write);
     try t.expectEqual(lev2, stores[2].lev_whole);

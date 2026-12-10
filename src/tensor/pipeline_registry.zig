@@ -362,11 +362,10 @@ test "pipeline registry: settleMarkers compacts markers in one pass and keeps th
     for (names) |n| record(.{ .kind = .stock, .function = n, .key = n });
     settleMarkers(false);
     // Interleave markers between live recipes: a load's warm recorded them after its manifest settled.
-    for (names, 0..) |n, i| {
+    inline for (names) |n| {
         recordMarker("served warm", n);
         record(.{ .kind = .stock_flags, .function = n, .key = n ++ "#1" });
         try testing.expect(markerRecorded(n));
-        _ = i;
     }
     const gen_before = generation;
     settleMarkers(false);
