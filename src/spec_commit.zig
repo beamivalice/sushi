@@ -159,6 +159,8 @@ test "spec_commit: stochasticSpecEligible gates greedy, seeded, degenerate filte
     try testing.expect(!stochasticSpecEligible(.{ .temperature = 0.8, .presence_penalty = 0.3 }));
     var dummy_c: Constraint = undefined;
     try testing.expect(!stochasticSpecEligible(.{ .temperature = 0.8, .constraint = &dummy_c }));
+    var dummy_cf: sampler.CallForce = undefined;
+    try testing.expect(!stochasticSpecEligible(.{ .temperature = 0.8, .call_force = &dummy_cf }));
 }
 
 test "spec_commit: rejectionSampleVerdict recovers exact target marginal P across mismatched Q and filters" {
@@ -313,4 +315,16 @@ test "spec_commit: rejectionSampleVerdict handles q==0, p==0, top_k/top_p/min_p 
         try testing.expectEqual(e_full.id, e_init.id);
         try testing.expectApproxEqAbs(e_full.prob, e_init.prob, 1e-6);
     }
+
+    // 6. Signed-zero parity with GPU `sushi_float_key`: -0.0 and +0.0 tie-break by ascending token id.
+    const signed_zeros = [_]f32{ -0.0, 0.0, -5.0, -5.0 };
+    const sz_sp: sampler.SamplingParams = .{ .temperature = 1.0, .top_k = 1 };
+    var sz_short = try FilteredRow.init(a, &signed_zeros, null, sz_sp);
+    defer sz_short.deinit(a);
+    try testing.expectEqual(@as(usize, 1), sz_short.entries().len);
+    try testing.expectEqual(@as(u32, 0), sz_short.entries()[0].id);
+    var sz_full = try FilteredRow.buildFullSorted(a, &signed_zeros, null, sz_sp, 1.0, 0.0, true, false, false);
+    defer sz_full.deinit(a);
+    try testing.expectEqual(@as(usize, 1), sz_full.entries().len);
+    try testing.expectEqual(@as(u32, 0), sz_full.entries()[0].id);
 }

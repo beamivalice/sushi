@@ -872,10 +872,10 @@ fn launchReject(
     const v_sh = mlx.getShape(v_logits);
     const d_sh = mlx.getShape(d_logits);
     const dtype = mlx.mlx_array_dtype(v_logits);
-    if (v_sh.len != 2 or d_sh.len != 2 or v_sh[1] != d_sh[1] or v_sh[1] < 1) return error.SamplerDrawUnsupported;
+    if (v_sh.len != 2 or d_sh.len != 2 or v_sh[1] != d_sh[1] or v_sh[1] < 1 or d_sh[0] < 0) return error.SamplerDrawUnsupported;
     if (v_sh[0] != @as(c_int, @intCast(keys.len)) or draft_ids.len != keys.len) return error.SamplerDrawUnsupported;
     if (draft_q_rows > @as(u32, @intCast(d_sh[0])) or draft_q_rows >= keys.len) return error.SamplerDrawUnsupported;
-    if (dtype != mlx.mlx_array_dtype(d_logits) or !fits(keys.len, dtype) or !(temperature > 0)) return error.SamplerDrawUnsupported;
+    if (dtype != mlx.mlx_array_dtype(d_logits) or !fits(keys.len, dtype) or !(temperature > 0) or !std.math.isFinite(temperature)) return error.SamplerDrawUnsupported;
     if (tg != 256 and tg != 512 and tg != 1024) return error.SamplerDrawUnsupported;
     if (tg > grant_for_test) return error.SamplerDrawGroupRefused;
     const scope = mlx.engine.enter(s);
@@ -1921,6 +1921,10 @@ test "sampler draw rejectionVerdict: Q == P accepts 100%, p==0/q==0/point-mass/b
         defer _ = mlx.mlx_array_free(v_arr);
         const d_arr = try mlx.newData(&d_data, &[_]c_int{ 3, V }, .float32);
         defer _ = mlx.mlx_array_free(d_arr);
+
+        // Non-finite temperature (+inf) is rejected defensively before launch.
+        const inf_keys = [_][6]u32{ .{ 1, 2, 3, 4, 5, 6 }, .{ 1, 2, 3, 4, 5, 6 }, .{ 1, 2, 3, 4, 5, 6 }, .{ 1, 2, 3, 4, 5, 6 } };
+        try testing.expectError(error.SamplerDrawUnsupported, rejectionVerdict(v_arr, d_arr, &.{ 0, 0, 0, 0 }, 3, std.math.inf(f32), 1.0, 0, 0, &inf_keys, s));
 
         for (0..32) |t| {
             const root: u64 = 0x7777_0000 + t;

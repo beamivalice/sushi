@@ -4200,6 +4200,131 @@ test "dsv41 draftBatch with skip_head initializes all out_drafts safely for dein
     }
 }
 
+test "dsv41 draftMeasured and draftBatch early-return on TP follower after sharded allGatherVocab even with skip_head=false" {
+    const core = @import("../tensor/core.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const tp = @import("../tp.zig");
+    try mlx.requireGpu();
+
+    const was_eng = mlx.engine.enabled;
+    defer @import("../test_support.zig").restoreEngine(was_eng);
+    mlx.engine.enabled = true;
+
+    const saved_rank = tp.rank;
+    const saved_size = tp.size;
+    const saved_planned = tp.planned_size;
+    defer {
+        tp.rank = saved_rank;
+        tp.size = saved_size;
+        tp.setPlannedSize(saved_planned);
+    }
+
+    const s = mlx.engine.stream();
+    const eng_scope = mlx.engine.enter(s);
+    defer eng_scope.end();
+    const vocab: usize = 256;
+    const local_vocab: usize = 128;
+    const dim_sz: usize = 4;
+    const head_plan = try tp.SlicePlan.initWithVocab(1, 2, 2, 256, @intCast(vocab));
+
+    const emb_vals: [vocab * dim_sz]f32 = @splat(0);
+    const emb_w = try mlx.newData(&emb_vals, &[_]c_int{ @intCast(vocab), @intCast(dim_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(emb_w);
+    const head_vals: [local_vocab * dim_sz]f32 = @splat(0);
+    const head_w = try mlx.newData(&head_vals, &[_]c_int{ @intCast(local_vocab), @intCast(dim_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(head_w);
+    const norm_vals: [dim_sz]f32 = @splat(1);
+    const norm_w = try mlx.newData(&norm_vals, &[_]c_int{@intCast(dim_sz)}, .float32);
+    defer _ = mlx.mlx_array_free(norm_w);
+    const mhead_vals: [local_vocab * dim_sz]f32 = @splat(0);
+    const mhead_w = try mlx.newData(&mhead_vals, &[_]c_int{ @intCast(local_vocab), @intCast(dim_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(mhead_w);
+
+    const m = try testing.allocator.create(Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{
+            .layers = 0,
+            .window = 4,
+            .n_mtp = 0,
+            .dim = @intCast(dim_sz),
+            .hc_mult = 2,
+            .vocab = @intCast(vocab),
+            .eps = 1e-6,
+            .dspark = .{ .block = 4, .noise_id = 1 },
+        },
+        .on_engine = true,
+        .serves_rows = true,
+        .skip_head = false,
+        .head_plan = head_plan,
+        .vocab_lo = 128,
+        .vocab_hi = 256,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = emb_w },
+        .head = .{ .w = head_w },
+        .norm = none,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+        .dspark = .{
+            .main_proj = .{ .w = none },
+            .main_norm = none,
+            .norm = norm_w,
+            // Deliberately unset: entering the Markov loop on the follower would fail.
+            .markov_embed = none,
+            .markov_head = mhead_w,
+            .conf = none,
+            .banks = &.{},
+        },
+    };
+    defer m.deinit();
+
+    var req0: Request = .{ .model = m };
+    defer req0.deinit();
+    req0.state = .{ .gpa = testing.allocator, .n = 2, .layers = try testing.allocator.alloc(LState, 0) };
+    var req1: Request = .{ .model = m };
+    defer req1.deinit();
+    req1.state = .{ .gpa = testing.allocator, .n = 3, .layers = try testing.allocator.alloc(LState, 0) };
+
+    tp.size = 2;
+    tp.rank = 1;
+    tp.setPlannedSize(2);
+    try testing.expect(tp.isFollower());
+    try testing.expect(m.vocabSharded());
+
+    var driver: plan.Driver = .{ .gpa = testing.allocator };
+    defer driver.deinit();
+    var rec = plan.Recorder.begin(testing.allocator);
+    defer rec.deinit();
+    try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = .zeros } }, &rec);
+    defer core.endRecording() catch {};
+
+    {
+        const scope = try dsv41_model.enterForward(m, &req0);
+        defer scope.endForward();
+        var d = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
+        defer d.deinit();
+        try testing.expectEqual(@as(usize, 0), d.ids.len);
+        try testing.expectEqual(@as(usize, 0), d.logits.len);
+        try testing.expectEqual(@as(usize, 0), d.conf.len);
+    }
+
+    var sentinel = [_]u32{ 42, 43 };
+    var drafts = [2]dsv41_forward.Draft{
+        .{ .gpa = testing.allocator, .ids = &sentinel, .logits = &.{}, .conf = &.{} },
+        .{ .gpa = testing.allocator, .ids = &sentinel, .logits = &.{}, .conf = &.{} },
+    };
+    try dsv41_forward.draftBatch(m, &.{ &req0, &req1 }, &.{ 0, 2 }, &.{ 2, 2 }, .full, &drafts);
+    for (&drafts) |*d| {
+        try testing.expectEqual(@as(usize, 0), d.ids.len);
+        try testing.expectEqual(@as(usize, 0), d.logits.len);
+        try testing.expectEqual(@as(usize, 0), d.conf.len);
+        d.deinit();
+    }
+}
+
 test "dsv41 sharedApply frees trailing output handles when Scope.keep hits OOM" {
     try mlx.requireGpu();
     const was_eng = mlx.engine.enabled;

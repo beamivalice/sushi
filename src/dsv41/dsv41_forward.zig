@@ -1358,7 +1358,7 @@ fn draftPass(
         const mh_all = try mla.allGatherVocab(&sc, mh_t, m.head_plan.?);
         break :blk try sc.transpose(mh_all, &.{ 1, 0 });
     } else ds.markov_head;
-    if (sharded and !use_packed and m.skip_head) {
+    if (sharded and !use_packed and (m.skip_head or tp.isFollower())) {
         try evalAll(&.{ logits, mhead });
         return .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
     }
@@ -1375,7 +1375,7 @@ fn draftPass(
     else
         none;
     const fixed_blocks: *[2]?A = if (m.bound) |r| &r.logits_fixed else &m.logits_fixed;
-    const can_use_fixed = fixed_blocks[0] != null and B <= @as(usize, @intCast(m.logits_rows));
+    const can_use_fixed = fixed_blocks[0] != null and m.logits_rows > 0 and B <= @as(usize, @intCast(m.logits_rows));
     const keep_gpu_heads = draft_sample != null and
         mlx.streamIsGpu(sc.s) and
         sampler_draw.fits(1, .float32) and
@@ -1596,7 +1596,7 @@ pub fn draftBatch(
         const mh_all = try mla.allGatherVocab(&sc, mh_t, m.head_plan.?);
         break :blk try sc.transpose(mh_all, &.{ 1, 0 });
     } else ds.markov_head;
-    if (sharded and !use_packed and m.skip_head) {
+    if (sharded and !use_packed and (m.skip_head or tp.isFollower())) {
         try evalAll(&.{ logits, mhead });
         for (out_drafts[0..n_reqs]) |*d| d.* = .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
         return;

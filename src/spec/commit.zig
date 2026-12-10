@@ -5,6 +5,7 @@
 const std = @import("std");
 const decode_constraints = @import("../text/decode_constraints.zig");
 const log = @import("../log.zig");
+const metal_keys = @import("../metal_keys.zig");
 const mtp_lookup = @import("../mtp_lookup.zig");
 const round_cost = @import("../round_cost.zig");
 const row_grammar = @import("../text/row_grammar.zig");
@@ -221,6 +222,7 @@ pub fn stochasticSpecEligible(sampling: sampler.SamplingParams) bool {
     if (std.math.isNan(sampling.min_p) or sampling.min_p >= 1.0) return false;
     if (sampler.penaltyActive(sampling)) return false;
     if (sampling.constraint != null) return false;
+    if (sampling.call_force != null) return false;
     return true;
 }
 
@@ -266,8 +268,7 @@ pub const FilteredRow = struct {
     }
 
     inline fn floatKey(x: f32) u32 {
-        const bits: u32 = @bitCast(x);
-        return if ((bits & 0x8000_0000) != 0) ~bits else (bits ^ 0x8000_0000);
+        return metal_keys.floatKey(x, .preserve);
     }
 
     pub fn init(
