@@ -634,6 +634,22 @@ const error_block_descriptor: BlockDescriptor = .{
     .signature = "v16@?0@8",
 };
 
+/// Records `buf` in `bufs` once, keyed by its address in `seen`: a pass binds the same external buffer (a weight, a
+/// mapping) many times, and the linear scan that deduped them made tracking O(B*E).
+fn trackExternalDedup(
+    bufs: *std.ArrayList(id),
+    seen: *std.AutoHashMapUnmanaged(usize, void),
+    buf: id,
+) !void {
+    const key = @intFromPtr(buf);
+    if (seen.contains(key)) return;
+    try seen.put(std.heap.c_allocator, key, {});
+    bufs.append(std.heap.c_allocator, buf) catch {
+        _ = seen.remove(key);
+        @panic("metal: out of memory tracking external buffer");
+    };
+}
+
 const M4Slot = struct {
     allocator: id,
     cmd: id,
@@ -647,6 +663,10 @@ const M4Slot = struct {
     ext_res_set: id = null,
     has_ext_res: bool = false,
     ext_bufs: std.ArrayList(id) = .empty,
+    /// O(1) dedup of `ext_bufs` by raw buffer address: a dispatch binds the same external buffer many times
+    /// (weights, mappings), so the linear scan over `ext_bufs` was O(B*E) per pass. Cleared wherever
+    /// `ext_bufs` is cleared, so the two always hold the same set.
+    ext_seen: std.AutoHashMapUnmanaged(usize, void) = .empty,
     wait_events: [8]EventPoint = undefined,
     wait_event_n: u8 = 0,
     cur_pipe: id = null,
@@ -664,10 +684,8 @@ const M4Slot = struct {
 
     fn trackExternal(self: *M4Slot, raw: id) void {
         const buf = raw orelse return;
-        for (self.ext_bufs.items) |existing| {
-            if (existing == buf) return;
-        }
-        self.ext_bufs.append(std.heap.c_allocator, buf) catch @panic("metal: out of memory tracking external buffer");
+        trackExternalDedup(&self.ext_bufs, &self.ext_seen, buf) catch
+            @panic("metal: out of memory tracking external buffer");
     }
 
     fn ensureParamRoom(self: *M4Slot, needed: usize) void {
@@ -723,6 +741,7 @@ const M4Slot = struct {
 
     fn clearExternalResidency(self: *M4Slot) void {
         self.ext_bufs.clearRetainingCapacity();
+        self.ext_seen.clearRetainingCapacity();
         if (self.has_ext_res) {
             send(void, self.ext_res_set, "removeAllAllocations", .{});
             send(void, self.ext_res_set, "commit", .{});
@@ -746,6 +765,7 @@ const M4Slot = struct {
         }
         self.clearExternalResidency();
         self.ext_bufs.deinit(std.heap.c_allocator);
+        self.ext_seen.deinit(std.heap.c_allocator);
         if (self.ext_res_set) |rs| send(void, rs, "release", .{});
         self.freeStaleBuffers();
         self.stale_bufs.deinit(std.heap.c_allocator);
@@ -973,6 +993,7 @@ const M4State = struct {
         slot.failed_latched = false;
         slot.fb = null;
         slot.ext_bufs.clearRetainingCapacity();
+        slot.ext_seen.clearRetainingCapacity();
         return slot;
     }
 
@@ -2342,6 +2363,32 @@ test "past the most sets a queue takes, a buffer joins the emptiest set, and eve
     try std.testing.expectEqual(before.bytes, residentSets().bytes);
     commitResident();
     try std.testing.expect(!residentDirty());
+}
+
+test "external buffer tracking dedups by address in O(1) and keeps the order the pass bound them in" {
+    const t = std.testing;
+    var bufs: std.ArrayList(id) = .empty;
+    defer bufs.deinit(std.heap.c_allocator);
+    var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    defer seen.deinit(std.heap.c_allocator);
+    // Three distinct buffers, each bound several times, as a pass binds weights and mappings.
+    var dummy: [3]u64 = .{ 0, 0, 0 };
+    const raws = [_]id{ @ptrCast(&dummy[0]), @ptrCast(&dummy[1]), @ptrCast(&dummy[2]) };
+    for (raws) |raw| {
+        trackExternalDedup(&bufs, &seen, raw) catch @panic("test: out of memory");
+        trackExternalDedup(&bufs, &seen, raw) catch @panic("test: out of memory");
+        trackExternalDedup(&bufs, &seen, raw) catch @panic("test: out of memory");
+    }
+    try t.expectEqual(@as(usize, 3), bufs.items.len);
+    try t.expectEqual(@as(usize, 3), seen.count());
+    for (bufs.items, 0..) |buf, i| try t.expectEqual(raws[i], buf);
+    // Clearing both keeps the capacity and starts a fresh pass's set.
+    bufs.clearRetainingCapacity();
+    seen.clearRetainingCapacity();
+    try t.expectEqual(@as(usize, 0), seen.count());
+    trackExternalDedup(&bufs, &seen, raws[1]) catch @panic("test: out of memory");
+    try t.expectEqual(@as(usize, 1), bufs.items.len);
+    try t.expectEqual(raws[1], bufs.items[0]);
 }
 
 test "a wrapped mapping never shares a residency set with a buffer of the pool" {

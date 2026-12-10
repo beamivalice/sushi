@@ -697,6 +697,85 @@ inline fn sliceContains(stores: []const *Store, store: *Store) bool {
     return false;
 }
 
+/// Stores a dispatch's bound and written sets settle for O(1) membership: at most four stores across both lists scan
+/// that list (no stack, the common case), and more than four open-address the two sets on the stack. Either way the
+/// bound-and-written overlap costs O(I + O) instead of the O(I*O) of a `sliceContains` scan per store.
+const DispatchSets = struct {
+    /// Slots a stack set holds: a dispatch binding more stores than this is rare, and its set scans instead.
+    const cap = 64;
+
+    /// Stores at most this many across both lists settle by scanning that list: no stack set is opened.
+    const small = 4;
+
+    const Set = struct {
+        /// Occupied slots, so a probe never reads an unset one and the fast path writes no slot at all.
+        used: u64 = 0,
+        slots: [cap]*Store = undefined,
+        /// More stores than slots: membership scans the list the set was built from.
+        overflow: bool = false,
+
+        inline fn home(store: *Store) usize {
+            return (@intFromPtr(store) >> 4) & (cap - 1);
+        }
+
+        fn add(self: *Set, store: *Store) void {
+            if (self.overflow) return;
+            var i = home(store);
+            var probes: usize = 0;
+            while (probes < cap) : (probes += 1) {
+                const bit = @as(u64, 1) << @intCast(i);
+                if (self.used & bit == 0) {
+                    self.used |= bit;
+                    self.slots[i] = store;
+                    return;
+                }
+                if (self.slots[i] == store) return;
+                i = (i + 1) & (cap - 1);
+            }
+            self.overflow = true;
+        }
+
+        inline fn contains(self: *const Set, store: *Store, stores: []const *Store) bool {
+            if (self.overflow) return sliceContains(stores, store);
+            var i = home(store);
+            var probes: usize = 0;
+            while (probes < cap) : (probes += 1) {
+                const bit = @as(u64, 1) << @intCast(i);
+                if (self.used & bit == 0) return false;
+                if (self.slots[i] == store) return true;
+                i = (i + 1) & (cap - 1);
+            }
+            return false;
+        }
+    };
+
+    scan: bool = true,
+    in_set: Set = .{},
+    out_set: Set = .{},
+
+    fn init(self: *DispatchSets, in_stores: []const *Store, out_stores: []const *Store) void {
+        if (in_stores.len + out_stores.len <= small) {
+            @branchHint(.likely);
+            return;
+        }
+        self.scan = false;
+        for (in_stores) |store| self.in_set.add(store);
+        for (out_stores) |store| self.out_set.add(store);
+    }
+
+    /// Whether the dispatch also binds `store` (one of its written stores).
+    inline fn inSet(self: *const DispatchSets, store: *Store, in_stores: []const *Store) bool {
+        if (self.scan) return sliceContains(in_stores, store);
+        return self.in_set.contains(store, in_stores);
+    }
+
+    /// Whether the dispatch also writes `store` (one of its bound stores).
+    inline fn outSet(self: *DispatchSets, store: *Store, out_stores: []const *Store) bool {
+        if (self.scan) return sliceContains(out_stores, store);
+        return self.out_set.contains(store, out_stores);
+    }
+};
+
 pub const Scheduler = struct {
     const RetiringFence = struct {
         fence: metal.Fence,
@@ -1102,29 +1181,35 @@ pub const Scheduler = struct {
 
     /// The level in the open pass of the dispatch whose stores were just bound (`Scheduler.rec`), noted for its stores.
     fn dispatchLevel(self: *Scheduler) u32 {
-        const in_stores = self.next_in.slice();
-        const out_stores = self.next_out.slice();
+        return dispatchLevelOf(self, self.next_in.slice(), self.next_out.slice());
+    }
+
+    /// The level of a dispatch that binds `in_stores` and writes `out_stores`, noted on both: a store it both binds and
+    /// writes goes above that store's own write, any other store it writes above its whole-level, and a store it only
+    /// binds above its write level.
+    ///
+    /// The bound/written overlap comes from `DispatchSets` (a stack set past four stores), never from a
+    /// `sliceContains` scan per store, so this costs O(I + O) on a dispatch with many stores.
+    fn dispatchLevelOf(self: *Scheduler, in_stores: []const *Store, out_stores: []const *Store) u32 {
+        var sets: DispatchSets = .{};
+        sets.init(in_stores, out_stores);
         var lev: u32 = 0;
         for (in_stores) |store| lev = @max(lev, levOf(store, self.seq).write);
-        var out_is_whole: u16 = 0;
-        for (out_stores, 0..) |store, i| {
+        for (out_stores) |store| {
             const l = levOf(store, self.seq);
-            const whole = sliceContains(in_stores, store);
-            if (i < 16 and whole) out_is_whole |= @as(u16, 1) << @intCast(i);
-            const after = if (whole) l.write else l.whole;
+            const after = if (sets.inSet(store, in_stores)) l.write else l.whole;
             lev = @max(lev, @max(after, l.read));
         }
         lev += 1;
         self.pass_level_hi = @max(self.pass_level_hi, lev);
         for (in_stores) |store| {
-            if (sliceContains(out_stores, store)) continue;
+            if (sets.outSet(store, out_stores)) continue;
             if (store.origin == .arena) noteArenaLevel(store, self.seq, lev);
             levSet(store, self.seq, lev);
         }
-        for (out_stores, 0..) |store, i| {
+        for (out_stores) |store| {
             if (store.origin == .arena) noteArenaLevel(store, self.seq, lev);
-            const whole = if (i < 16) (out_is_whole & (@as(u16, 1) << @intCast(i))) != 0 else sliceContains(in_stores, store);
-            levSetWrite(store, self.seq, lev, whole);
+            levSetWrite(store, self.seq, lev, sets.inSet(store, in_stores));
         }
         return lev;
     }
@@ -1759,6 +1844,106 @@ test "pass Scheduler: earlyKickCondition preserves cold ramp while stopping burs
     try t.expect(!Scheduler.earlyKickCondition(false, false, 0));
     try t.expect(!Scheduler.earlyKickCondition(false, false, 1));
     try t.expect(!Scheduler.earlyKickCondition(false, false, 2));
+}
+
+/// Next pass number a dispatch of the level probe opens: the probe never dispatches, so it walks `seq` alone.
+var probe_seq: u64 = 1;
+
+test "pass Scheduler: dispatchLevel counts a store bound and written once, and skips the cross-product scan" {
+    const t = std.testing;
+    var sched: Scheduler = .{};
+    var stores: [4]Store = undefined;
+    for (&stores) |*s| s.* = .{ .buffer = .{ .raw = null }, .at = 0, .ptr = undefined, .len = 1, .origin = .held };
+    const in: []const *Store = &.{ &stores[0], &stores[1] };
+    const out: []const *Store = &.{ &stores[1], &stores[2] };
+
+    probe_seq += 1;
+    sched.seq = probe_seq;
+    sched.pass_level_hi = 0;
+    const lev = Scheduler.dispatchLevelOf(&sched, in, out);
+    // Nothing was written before this dispatch, so it is the first level; the store bound and written is whole there.
+    try t.expectEqual(@as(u32, 1), lev);
+    try t.expectEqual(@as(u32, 1), sched.pass_level_hi);
+    try t.expectEqual(lev, stores[1].lev_write);
+    try t.expectEqual(lev, stores[1].lev_whole);
+    try t.expectEqual(lev, stores[2].lev_whole);
+    // A store only bound keeps the read at the level and stays unwritten.
+    try t.expectEqual(@as(u32, 0), stores[0].lev_write);
+    try t.expectEqual(lev, stores[0].lev_read);
+
+    // A second dispatch of the same pass reads what the first wrote and writes a store it only read: it goes above.
+    const in2: []const *Store = &.{ &stores[1], &stores[2] };
+    const out2: []const *Store = &.{ &stores[0], &stores[2] };
+    const lev2 = Scheduler.dispatchLevelOf(&sched, in2, out2);
+    // The first dispatch wrote `stores[1]` and `stores[2]` whole at level 1: reading them and writing `stores[2]` again
+    // goes one above, and `stores[0]` was read at 1, so writing it goes above that read too.
+    try t.expectEqual(@as(u32, 2), lev2);
+    try t.expectEqual(lev2, stores[2].lev_write);
+    try t.expectEqual(lev2, stores[2].lev_whole);
+    try t.expectEqual(lev2, stores[0].lev_write);
+}
+
+test "pass Scheduler: dispatchLevel marks the sets past one 64-bit word, with no cross-product scan" {
+    const t = std.testing;
+    var sched: Scheduler = .{};
+    // 65 stores bound and written: more than one mask holds, so the marks carry the overlap and no scan runs.
+    var stores: [65]Store = undefined;
+    for (&stores) |*s| s.* = .{ .buffer = .{ .raw = null }, .at = 0, .ptr = undefined, .len = 1, .origin = .held };
+    var in: [65]*Store = undefined;
+    for (&in, 0..) |*p, i| p.* = &stores[i];
+    probe_seq += 1;
+    sched.seq = probe_seq;
+    sched.pass_level_hi = 0;
+    const lev = Scheduler.dispatchLevelOf(&sched, &in, &in);
+    try t.expectEqual(@as(u32, 1), lev);
+    for (&stores) |*s| {
+        try t.expectEqual(lev, s.lev_write);
+        try t.expectEqual(lev, s.lev_whole);
+        try t.expectEqual(@as(u32, 0), s.lev_read);
+    }
+
+    // 64 bound and 64 written, overlapping in the middle: the store bound only keeps its read, the one written only
+    // is not whole, and the overlap is found by the stack sets, not by a scan per store.
+    probe_seq += 1;
+    sched.seq = probe_seq;
+    var stores2: [65]Store = undefined;
+    for (&stores2) |*s| s.* = .{ .buffer = .{ .raw = null }, .at = 0, .ptr = undefined, .len = 1, .origin = .held };
+    var in2: [64]*Store = undefined;
+    for (&in2, 0..) |*p, i| p.* = &stores2[i];
+    var out2: [64]*Store = undefined;
+    for (&out2, 0..) |*p, i| p.* = &stores2[i + 1];
+    const lev2 = Scheduler.dispatchLevelOf(&sched, &in2, &out2);
+    try t.expectEqual(@as(u32, 1), lev2);
+    try t.expectEqual(@as(u32, 0), stores2[0].lev_write);
+    try t.expectEqual(lev2, stores2[0].lev_read);
+    for (1..64) |i| {
+        try t.expectEqual(lev2, stores2[i].lev_write);
+        try t.expectEqual(lev2, stores2[i].lev_whole);
+        try t.expectEqual(@as(u32, 0), stores2[i].lev_read);
+    }
+    try t.expectEqual(lev2, stores2[64].lev_write);
+    try t.expectEqual(@as(u32, 0), stores2[64].lev_whole);
+    try t.expectEqual(@as(u32, 0), stores2[64].lev_read);
+}
+
+test "pass Scheduler: dispatchLevel puts a dispatch above the write of a store it binds and writes" {
+    const t = std.testing;
+    var sched: Scheduler = .{};
+    var stores: [3]Store = undefined;
+    for (&stores) |*s| s.* = .{ .buffer = .{ .raw = null }, .at = 0, .ptr = undefined, .len = 1, .origin = .held };
+    probe_seq += 1;
+    sched.seq = probe_seq;
+    // A dispatch wrote `stores[0]` at level 5: the next one that binds and writes it goes above.
+    stores[0].lev_seq = sched.seq;
+    stores[0].lev_write = 5;
+    stores[0].lev_whole = 5;
+    const in: []const *Store = &.{&stores[0]};
+    const out: []const *Store = &.{ &stores[0], &stores[1] };
+    sched.pass_level_hi = 0;
+    const lev = Scheduler.dispatchLevelOf(&sched, in, out);
+    try t.expectEqual(@as(u32, 6), lev);
+    try t.expectEqual(lev, stores[0].lev_write);
+    try t.expectEqual(lev, stores[1].lev_write);
 }
 
 test "GPU time is the union of the command buffers' spans, and a short pause between two is idle time" {
