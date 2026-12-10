@@ -602,6 +602,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             }
             self.allocator.free(e.tokens);
             e.tokens = tokens;
+            e.stampHead();
             e.tokens_hash = disk_format.hashTokens(tokens);
         }
 
@@ -948,6 +949,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const new_bytes = snapshotBytes(&snap) + ssm;
             self.allocator.free(e.tokens);
             e.tokens = tokens;
+            e.stampHead();
             e.tokens_hash = disk_format.hashTokens(tokens);
             e.snapshot.deinit();
             e.snapshot = snap;

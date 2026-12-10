@@ -417,9 +417,9 @@ pub fn gaugeState(self: *Scheduler) GaugeState {
     var prefilling: u64 = 0;
     // A slot is appended to `decoding` before its prefill pass lets go of it, so the two lists overlap: a prefilling
     // slot already decoding is not counted twice. `decoding` is hashed once into a stack set (it is never longer than
-    // the buckets here; past that the scan is used) so the membership test is O(1) instead of a scan of `decoding`
+    // half the buckets here, so the open-addressed probe always meets an empty slot; past that the scan is used) so the membership test is O(1) instead of a scan of `decoding`
     // for every prefilling slot.
-    const decoded: ?[]const *Slot = if (self.decoding.items.len <= decoding_buckets) self.decoding.items else null;
+    const decoded: ?[]const *Slot = if (self.decoding.items.len <= decoding_buckets / 2) self.decoding.items else null;
     var buckets: [decoding_buckets]?*Slot = @splat(null);
     if (decoded) |list| for (list) |slot| {
         var idx = decodingBucket(slot);
@@ -443,7 +443,8 @@ pub fn gaugeState(self: *Scheduler) GaugeState {
     };
 }
 
-/// Buckets of the stack set `gaugeState` hashes `decoding` into: at most this many decoding slots are hashed.
+/// Buckets of the stack set `gaugeState` hashes `decoding` into: at most half this many decoding slots are hashed (load
+/// factor <= 50%), so a probe for an absent slot always terminates.
 pub const decoding_buckets = 64;
 
 pub fn decodingBucket(slot: *Slot) usize {
@@ -1117,7 +1118,7 @@ pub fn pointRequestStamp(request_id: u64, r: anytype) ?u64 {
         mixU64(&h, if (r.seat) |st| @as(u64, st) + 1 else 0);
     }
     if (comptime @hasField(R, "kv")) {
-        mixU64(&h, @backingInt(r.kv.scheme));
+        mixU64(&h, @intFromEnum(r.kv.scheme));
         mixU64(&h, r.kv.bits);
         mixU64(&h, r.kv.group_size);
     }

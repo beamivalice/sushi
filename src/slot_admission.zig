@@ -412,22 +412,37 @@ fn restoreKey(s: *const Slot) RestoreKey {
 /// The waiting requests one admission pass reads, in queue order.
 pub const CAND_MAX = 64;
 
-/// One candidate's restore match and prompt, read once per admission pass rather than once per reclaim pass.
-const CandMatch = struct { prompt: []const u32, key: RestoreKey, match: RestoreMatch = .{} };
+/// One candidate's restore match and prompt, read at most once per admission pass (and again only after a reclaim
+/// pass evicted something) rather than once per reclaim pass. `gen` is the eviction generation `match` was read at;
+/// `uncached` until the first read, so a candidate that never reaches the cache (no `max_kv_tokens`) never reads it.
+const CandMatch = struct {
+    prompt: []const u32,
+    key: RestoreKey,
+    match: RestoreMatch = .{},
+    gen: u32 = uncached,
 
-/// The match read from the entry it named, unless a reclaim pass evicted that entry: then it is read again, so the
-/// credit (`own`, `own_id`, `protect`) is the one a fresh read would give. `evictOldestForTokensDeferringSpill` is the
-/// only mutation a pass makes.
-fn candMatchNow(cache: *const prefix_cache_mod.HotPrefixCache, cm: *CandMatch) RestoreMatch {
-    if (cm.match.id != 0) {
+    const uncached = std.math.maxInt(u32);
+};
+
+/// The match read from the cache, hit or miss, unless a reclaim pass has evicted something since (`eviction_gen`
+/// moved on): then a hit is kept while its entry is still there, and a miss is read again, since evicting a longer
+/// partial match can expose a shorter whole one. `evictOldestForTokensDeferringSpill` is the only mutation a pass
+/// makes, so between evictions every call after the first is a field read.
+fn candMatchNow(cache: *const prefix_cache_mod.HotPrefixCache, cm: *CandMatch, eviction_gen: u32) RestoreMatch {
+    if (cm.gen == eviction_gen) return cm.match;
+    if (cm.gen != CandMatch.uncached and cm.match.id != 0) {
         var present = false;
         for (cache.entries.items) |e| if (e.id == cm.match.id) {
             present = true;
             break;
         };
-        if (present) return cm.match;
+        if (present) {
+            cm.gen = eviction_gen;
+            return cm.match;
+        }
     }
     cm.match = cache.restoreEntry(cm.prompt, cm.key);
+    cm.gen = eviction_gen;
     return cm.match;
 }
 
@@ -464,16 +479,11 @@ fn resolveCapVerdictsLocked(
 ) void {
     var admit_idx: [16]usize = undefined;
     // Both read once for the whole reclaim loop: the match a candidate restores from, and its model's live entry
-    // ids (the `retainedTokensFor` scan). `pass` re-reads only what a reclaim eviction could have changed.
+    // ids (the `retainedTokensFor` scan). `pass` re-reads only what a reclaim eviction could have changed: the match
+    // is read lazily (only a candidate under `max_kv_tokens` asks for it) and `eviction_gen` counts the evictions.
     var matches: [CAND_MAX]CandMatch = undefined;
-    for (sch.pending.items[0..n_cands], 0..) |s, i| {
-        const key = restoreKey(s);
-        matches[i] = .{
-            .prompt = s.full_prompt,
-            .key = key,
-            .match = if (s.model.prefix_cache) |*h| h.restoreEntry(s.full_prompt, key) else .{},
-        };
-    }
+    for (sch.pending.items[0..n_cands], 0..) |s, i| matches[i] = .{ .prompt = s.full_prompt, .key = restoreKey(s) };
+    var eviction_gen: u32 = 0;
     var live_ids: ModelLiveIds = .{};
     defer live_ids.deinit(sch.allocator);
     var pass: u8 = 0;
@@ -490,7 +500,7 @@ fn resolveCapVerdictsLocked(
             var own: u64 = 0;
             var own_id: u64 = 0;
             if (kv_cap) if (s.model.prefix_cache) |*cache| {
-                const match = candMatchNow(cache, &matches[i]);
+                const match = candMatchNow(cache, &matches[i], eviction_gen);
                 if (match.id != 0 and !hasLiveEntryId(sch, model, match.id)) {
                     own = match.tokens;
                     own_id = match.id;
@@ -523,7 +533,7 @@ fn resolveCapVerdictsLocked(
             protect.addLive(sch.allocator, sch, model_id) catch continue;
             var credited: EntryIdSet = .{};
             defer credited.deinit(sch.allocator);
-            const match = candMatchNow(hc, &matches[i]);
+            const match = candMatchNow(hc, &matches[i], eviction_gen);
             // `own` subtracts only entries actually counted in `retainedTokensFor` (`!hasLiveEntryId`), even when
             // `protect` also shields a partially-restored entry whose buffers a live slot still shares.
             const own = if (match.id != 0 and !hasLiveEntryId(sch, model_id, match.id)) match.tokens else 0;
@@ -536,7 +546,7 @@ fn resolveCapVerdictsLocked(
             for (sch.pending.items[0..n_cands], verdicts[0..n_cands], 0..) |o, ov, j| {
                 if (ov != .admit or o.model != s.model) continue;
                 sib_reserved +|= slotReservation(o);
-                const m = candMatchNow(hc, &matches[j]);
+                const m = candMatchNow(hc, &matches[j], eviction_gen);
                 if (m.id == 0) continue;
                 if (!hasLiveEntryId(sch, model_id, m.id) and !credited.contains(m.id)) {
                     sib_own +|= m.tokens;
@@ -558,6 +568,7 @@ fn resolveCapVerdictsLocked(
             // eviction spills until `admitPending` unlocks `queue_mu` and enters each model's turn.
             if (need == 0 or hc.evictOldestForTokensDeferringSpill(need, protect.items()) == 0) continue;
             reclaimed = true;
+            eviction_gen +%= 1;
         }
         if (!reclaimed or pass >= 8) break;
     }

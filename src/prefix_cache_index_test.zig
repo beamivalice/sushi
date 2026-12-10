@@ -2774,6 +2774,7 @@ test "HotPrefixCache: #640 respelledPromptWithMedia continues a respelled text r
         const rec_pre = [_]u32{ IM_S, '.', '\n', '\n', IMG, IMG, 'z' };
         a.free(cache.entries.items[0].tokens);
         cache.entries.items[0].tokens = try a.dupe(u32, &rec_pre);
+        cache.entries.items[0].stampHead();
         const prompt_pre = [_]u32{ IM_S, MERGED, IMG, IMG, 'z' };
         const pre_rule: pc.MediaRule = .{ .vision_key = 0xA1, .media_start = 2, .chain = &.{} };
         const res = (try cache.respelledPromptWithMedia(a, &prompt_pre, false, dense, pre_rule, tok.speller())) orelse return error.TestExpectedRespell;
@@ -3015,7 +3016,7 @@ test "S1 recordsStamp: cached tokens_hash moves on token updates while preservin
     try testing.expect(s_pd0 != cache.recordsStamp());
 }
 
-test "prefix_cache_index: the head prefilter accepts exactly the pairs commonPrefixLen keeps" {
+test "prefix_cache_index: the inline head compare plus the tail walk is exactly commonPrefixLen" {
     const cases = [_]struct { a: []const u32, b: []const u32, n: usize }{
         .{ .a = &.{}, .b = &.{ 1, 2, 3 }, .n = 0 }, // empty prompt: no compare, accepted
         .{ .a = &.{ 1, 2, 3 }, .b = &.{ 9, 2, 3 }, .n = 3 }, // first token differs
@@ -3028,20 +3029,49 @@ test "prefix_cache_index: the head prefilter accepts exactly the pairs commonPre
         .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .n = 4 }, // cut by the served span
         .{ .a = &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13 }, .b = &.{ 5, 6, 99, 8, 9, 10, 11, 12, 13 }, .n = 2 }, // cut before the divergence
     };
+    const policy = @import("prefix_policy.zig");
     for (cases) |c| {
-        const shared = @import("prefix_policy.zig").commonPrefixLen(c.a, c.b, c.n);
-        // An empty compare (nothing served) is always accepted: the walk it skips would find nothing either way.
-        try testing.expectEqual(c.n == 0 or shared > 0, pci.headPrefilterHit(pci.entryHead(c.a), c.b[0..c.n]));
+        const head = pci.entryHead(c.a);
+        const hs: []const u32 = head.ids[0..head.len];
+        const h = @min(hs.len, c.n);
+        const hshared = pci.headShared(hs[0..h], c.b[0..h]);
+        // The head compare alone is the whole walk cut to the head ...
+        try testing.expectEqual(policy.commonPrefixLen(c.a, c.b, h), hshared);
+        // ... and the tail walk from where the head ended completes it.
+        const full = if (hshared < h) hshared else h + policy.commonPrefixLen(c.a[h..], c.b[h..], c.n - h);
+        try testing.expectEqual(policy.commonPrefixLen(c.a, c.b, c.n), full);
     }
 }
 
-test "prefix_cache_index: the head prefilter skips the prefix walk of an entry whose head disagrees" {
-    const shared = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
-    const other = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 90, 10 };
-    const head: pci.EntryHead = pci.entryHead(&shared);
-    try testing.expectEqual(@as(u8, pci.HEAD_PREFILTER_TOKENS), head.len);
-    try testing.expect(pci.headPrefilterHit(head, &shared));
-    try testing.expect(pci.headPrefilterHit(head, &other)); // shares 8 tokens
-    try testing.expect(!pci.headPrefilterHit(head, other[8..])); // cut to the divergence: shares nothing
-    try testing.expect(!pci.headPrefilterHit(pci.entryHead(&.{ 9, 2, 3, 4, 5, 6, 7, 8 }), &shared));
+test "prefix_cache_index: lookups count every served entry as a candidate, head-disagreeing or not, as the plain walk did" {
+    const a = testing.allocator;
+    const dense = kv_quant.KVQuantConfig.dense;
+    var cache = HotPrefixCache.init(a, 8);
+    defer cache.deinit();
+    const toks = [_][]const u32{
+        &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 },
+        &.{ 9, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, // first token differs: counted, never walked
+        &.{ 1, 2, 3, 4, 5, 6, 7, 8, 90, 10 }, // shares the head and one token past it
+        &.{ 1, 2, 3 }, // shorter than the head
+    };
+    for (toks, 0..) |t, i| {
+        var e: pc.Entry = .{
+            .tokens = try a.dupe(u32, t),
+            .has_tools = false,
+            .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+            .last_used = i + 1,
+            .quant_config = dense,
+            .kv_bytes = 0,
+        };
+        // Half the entries are stamped, half left to read their head fresh: both must agree.
+        if (i % 2 == 0) e.stampHead();
+        try cache.entries.append(a, e);
+    }
+    const prompt = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+    var probe: pc.MatchProbe = .{};
+    const m = cache.findBestRestorableMatch(&prompt, false, 0, null, &.{}, dense, false, &probe) orelse return error.TestExpectedMatch;
+    try testing.expectEqual(@as(usize, 0), m.idx);
+    try testing.expectEqual(@as(usize, 10), m.shared);
+    try testing.expectEqual(@as(usize, 4), probe.candidates);
+    try testing.expectEqual(@as(usize, 10), probe.best_raw);
 }

@@ -1266,6 +1266,36 @@ test "the scheduler's phase counts are its lists: a queued request is pending al
     try testing.expectEqual(metrics_mod.Phases{ .pending = 3, .prefilling = 1, .decoding = 3 }, sch.phaseCounts());
 }
 
+test "the scheduler's phase counts terminate with a decoding list as long as the gauge's hash buckets, probing a prefilling slot that is absent from it" {
+    const queue_ops = scheduler.queue_ops_mod;
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.pending = .empty;
+    sch.prefilling = .empty;
+    sch.decoding = .empty;
+    defer sch.pending.deinit(testing.allocator);
+    defer sch.prefilling.deinit(testing.allocator);
+    defer sch.decoding.deinit(testing.allocator);
+    // Fake addresses stand in for the slots: `gaugeState` only reads the pointer value, nothing dereferences them.
+    const stride = std.mem.alignForward(usize, 16, @alignOf(Slot));
+    const base = std.mem.alignForward(usize, 0x10_0000, @alignOf(Slot));
+    const n = queue_ops.decoding_buckets;
+    // A decoding list of exactly `decoding_buckets` distinct slots: were it hashed into that many buckets, every bucket
+    // would be taken and the probe for an absent slot would never meet an empty one.
+    for (0..n) |i| try sch.decoding.append(testing.allocator, @ptrFromInt(base + i * stride));
+    const absent: *Slot = @ptrFromInt(base + n * stride);
+    try sch.prefilling.append(testing.allocator, absent);
+    try testing.expectEqual(metrics_mod.Phases{ .prefilling = 1, .decoding = n }, sch.phaseCounts());
+    // A prefilling slot that is also decoding is not counted twice, at the hashed size and past it alike.
+    try sch.prefilling.append(testing.allocator, sch.decoding.items[n - 1]);
+    try testing.expectEqual(metrics_mod.Phases{ .prefilling = 1, .decoding = n }, sch.phaseCounts());
+    sch.decoding.shrinkRetainingCapacity(n / 2);
+    try testing.expectEqual(metrics_mod.Phases{ .prefilling = 2, .decoding = n / 2 }, sch.phaseCounts());
+    sch.prefilling.items[1] = sch.decoding.items[n / 2 - 1];
+    try testing.expectEqual(metrics_mod.Phases{ .prefilling = 1, .decoding = n / 2 }, sch.phaseCounts());
+}
+
 test "a decode tick's gauge is the rows of its widest joined forward, whoever dispatched it, and 0 for a tick that joined none" {
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
     var m = metrics_mod.Metrics.init();
