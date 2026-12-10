@@ -805,17 +805,16 @@ fn gqaExpand(ops: *Ops, x: Arr, n: c_int, kvh: c_int, group: c_int, hd: c_int) !
 /// `[heads*d_rel]`, each null = no scale.
 pub const Scales = struct { q: ?Arr = null, k: ?Arr = null, r: ?Arr = null };
 
-/// Cap de la historia (`nh`) que cabe en la threadgroup memory del kernel de decode. Por encima se
-/// cae a la ruta de ops MLX. 4096 floats = 16 KB, holgado bajo el límite de 32 KB por threadgroup.
-const ATTENTION_DECODE_MAXNH: c_int = 4096;
-
 /// Kernel Metal fusionado del decode (`nq == 1`): un threadgroup por cabeza q (`grid = heads*TG`)
-/// recorre las posiciones kv permitidas y hace scores + máscara + softmax con la columna sink +
-/// mezcla de v + gate sigmoide en un solo dispatch. `qc [heads,hd]`, `kc/vc [nh,kvh,hd]`,
-/// `bias [heads,nh]` (sesgo relativo ya gathereado y cero fuera de extent), `allowed [nh]`
-/// (causal+ventana, 1/0), `sinks [heads]`, `gate [heads,hd]`; salida `out [1,heads*hd]`. Los clips,
-/// tau, `rc @ proj` y el gather del sesgo quedan en ops MLX. `nh`/`kvh` se leen del shape de `kc`
-/// (runtime), así una sola compilación sirve para cualquier longitud de contexto.
+/// recorre el KV por bloques de `BLK` posiciones con softmax en línea (máximo y suma corridos,
+/// reescalando el acumulador de v), sin guardar todos los scores, e integra la columna sink, la
+/// máscara causal + ventana y el gate sigmoide en un solo dispatch. `qc [heads,hd]`,
+/// `kc/vc [nh,kvh,hd]`, `bias [heads,nh]` (sesgo relativo ya gathereado y cero fuera de extent),
+/// `allowed [nh]` (causal+ventana, 1/0), `sinks [heads]`, `gate [heads,hd]`; salida
+/// `out [1,heads*hd]`. Los clips, tau, `rc @ proj` y el gather del sesgo quedan en ops MLX.
+/// `nh`/`kvh` se leen del shape de `kc` (runtime), así una sola compilación sirve para cualquier
+/// longitud de contexto. El softmax arranca con `m = sinks[h]`, `l = 1` (la columna sink sobre una
+/// fila de ceros) y cada bloque entra con `l = l*exp(m-m_new) + suma`, `acc *= exp(m-m_new)`.
 const ATTENTION_DECODE_SOURCE: [:0]const u8 =
     \\const int h = threadgroup_position_in_grid.x;
     \\const int lane = thread_position_in_threadgroup.x;
@@ -823,47 +822,63 @@ const ATTENTION_DECODE_SOURCE: [:0]const u8 =
     \\const int kvh = kc_shape[1];
     \\const int g = h / GROUP;
     \\const float scale = rsqrt(float(HD));
-    \\threadgroup float sc[NH_CAP];
+    \\threadgroup float sc[BLK];
+    \\threadgroup float acc[HD];
     \\threadgroup float red[TG];
-    \\float m = -1e30f;
-    \\for (int j = lane; j < nh; j += TG) {
-    \\  float dot = 0.0f;
+    \\float m = sinks[h];
+    \\float l = 1.0f;
+    \\for (int d = lane; d < HD; d += TG) acc[d] = 0.0f;
+    \\for (int b = 0; b < nh; b += BLK) {
+    \\  const int bhi = min(b + BLK, nh);
+    \\  float lm = -1e30f;
+    \\  for (int j = b + lane; j < bhi; j += TG) {
+    \\    float dot = 0.0f;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int d = 0; d < HD; ++d) dot += qc[size_t(h) * HD + d] * kc[(size_t(j) * kvh + g) * HD + d];
+    \\    float s = dot * scale + bias[size_t(h) * nh + j];
+    \\    s = (allowed[j] > 0.5f) ? s : (s - 1e30f);
+    \\    sc[j - b] = s;
+    \\    lm = max(lm, s);
+    \\  }
+    \\  red[lane] = lm;
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  #pragma clang loop unroll(full)
-    \\  for (int d = 0; d < HD; ++d) dot += qc[size_t(h) * HD + d] * kc[(size_t(j) * kvh + g) * HD + d];
-    \\  float s = dot * scale + bias[size_t(h) * nh + j];
-    \\  s = (allowed[j] > 0.5f) ? s : (s - 1e30f);
-    \\  sc[j] = s;
-    \\  m = max(m, s);
-    \\}
-    \\m = max(m, sinks[h]);
-    \\red[lane] = m;
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\#pragma clang loop unroll(full)
-    \\for (int s2 = TG / 2; s2 > 0; s2 >>= 1) {
-    \\  if (lane < s2) red[lane] = max(red[lane], red[lane + s2]);
+    \\  for (int s2 = TG / 2; s2 > 0; s2 >>= 1) {
+    \\    if (lane < s2) red[lane] = max(red[lane], red[lane + s2]);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\  const float bm = red[0];
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  const float nm = max(m, bm);
+    \\  const float rsc = exp(m - nm);
+    \\  float ls = 0.0f;
+    \\  for (int j = b + lane; j < bhi; j += TG) {
+    \\    const float e = exp(sc[j - b] - nm);
+    \\    sc[j - b] = e;
+    \\    ls += e;
+    \\  }
+    \\  m = nm;
+    \\  red[lane] = ls;
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  #pragma clang loop unroll(full)
+    \\  for (int s2 = TG / 2; s2 > 0; s2 >>= 1) {
+    \\    if (lane < s2) red[lane] += red[lane + s2];
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\  l = l * rsc + red[0];
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  #pragma clang loop unroll(full)
+    \\  for (int d = lane; d < HD; d += TG) {
+    \\    acc[d] *= rsc;
+    \\    float part = 0.0f;
+    \\    for (int j = b; j < bhi; ++j) part += sc[j - b] * vc[(size_t(j) * kvh + g) * HD + d];
+    \\    acc[d] += part;
+    \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\}
-    \\const float mx = red[0];
-    \\float lsum = 0.0f;
-    \\for (int j = lane; j < nh; j += TG) {
-    \\  const float e = exp(sc[j] - mx);
-    \\  sc[j] = e;
-    \\  lsum += e;
-    \\}
-    \\if (lane == 0) lsum += exp(sinks[h] - mx);
-    \\red[lane] = lsum;
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\#pragma clang loop unroll(full)
-    \\for (int s2 = TG / 2; s2 > 0; s2 >>= 1) {
-    \\  if (lane < s2) red[lane] += red[lane + s2];
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\}
-    \\const float denom = red[0];
     \\for (int d = lane; d < HD; d += TG) {
-    \\  float acc = 0.0f;
-    \\  for (int j = 0; j < nh; ++j) acc += sc[j] * vc[(size_t(j) * kvh + g) * HD + d];
     \\  const float gz = gate[size_t(h) * HD + d];
-    \\  out[size_t(h) * HD + d] = acc / denom * (1.0f / (1.0f + exp(-gz)));
+    \\  out[size_t(h) * HD + d] = acc[d] / l * (1.0f / (1.0f + exp(-gz)));
     \\}
 ;
 
@@ -903,7 +918,7 @@ fn attentionDecode(
         .{ .name = "HD", .v = hd },
         .{ .name = "GROUP", .v = group },
         .{ .name = "TG", .v = @intCast(tg) },
-        .{ .name = "NH_CAP", .v = ATTENTION_DECODE_MAXNH },
+        .{ .name = "BLK", .v = 1024 },
     };
     var result: [1]Arr = undefined;
     try metal_def.launch(
@@ -1056,9 +1071,9 @@ fn attentionImpl(
 
     // Caso decode (`nq == 1`): un kernel por cabeza q fusiona scores + máscara + softmax con la
     // columna sink + mezcla de v + gate sigmoide. Los clips, tau, `rc @ proj` y el gather del sesgo
-    // quedan en ops MLX (arriba); el kernel sólo recorre las posiciones kv permitidas. Se toma sólo
-    // si `use_kernel` y la historia cabe en la threadgroup memory (`nh <= MAXNH`); si no, cae a ops.
-    if (use_kernel and nq == 1 and nh <= ATTENTION_DECODE_MAXNH) {
+    // quedan en ops MLX (arriba); el kernel recorre el KV por bloques con softmax en línea, así que
+    // sirve para cualquier `nh`. Se toma sólo si `use_kernel`; el resto cae a ops.
+    if (use_kernel and nq == 1) {
         return attentionDecode(ops, qc, kc, v3, bias, allowed3, sinks, gate, heads, group, hd);
     }
 
@@ -1270,13 +1285,11 @@ fn attendDecodeCase(
     try expectClose(ref_out, (mlx.mlx_array_data_float32(got_ops) orelse return error.HostRead)[0 .. heads * hd]);
 }
 
-test "inkling2_ops: attention decode (nq=1) kernel matches ref_attn and the ops route, global layers, nh=1,7,40" {
+test "inkling2_ops: attention decode (nq=1) kernel matches ref_attn and the ops route, global layers, nh=1,7,40,5000,12000" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const a = testing.allocator;
-    var ops = Ops{ .s = s };
-    defer ops.deinit();
     // GQA 4 q heads / 2 kv heads, extent 3 < las distancias (tau pasado del piso).
     const layer = ref_attn.Layer{
         .heads = 4,
@@ -1290,16 +1303,18 @@ test "inkling2_ops: attention decode (nq=1) kernel matches ref_attn and the ops 
         .alpha = 0.5,
         .v_norm_eps = 1e-6,
     };
-    for ([_]usize{ 1, 7, 40 }) |nh| try attendDecodeCase(a, &ops, layer, nh, 71 + nh, false);
+    for ([_]usize{ 1, 7, 40, 5000, 12000 }) |nh| {
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        try attendDecodeCase(a, &o, layer, nh, 71 + nh, false);
+    }
 }
 
-test "inkling2_ops: attention decode (nq=1) kernel matches ref_attn and the ops route, local window layer, nh=1,7,40" {
+test "inkling2_ops: attention decode (nq=1) kernel matches ref_attn and the ops route, local window layer, nh=1,7,40,5000,12000" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const a = testing.allocator;
-    var ops = Ops{ .s = s };
-    defer ops.deinit();
     // Window 5: las distancias 0..4 se atienden, el resto se corta; posiciones pegadas para que
     // la ventana corte de verdad.
     const layer = ref_attn.Layer{
@@ -1312,5 +1327,9 @@ test "inkling2_ops: attention decode (nq=1) kernel matches ref_attn and the ops 
         .rel_threshold = 1e30,
         .window = 5,
     };
-    for ([_]usize{ 1, 7, 40 }) |nh| try attendDecodeCase(a, &ops, layer, nh, 131 + nh, false);
+    for ([_]usize{ 1, 7, 40, 5000, 12000 }) |nh| {
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        try attendDecodeCase(a, &o, layer, nh, 131 + nh, false);
+    }
 }
