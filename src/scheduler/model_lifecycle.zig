@@ -203,22 +203,20 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     var attempt = self.registry.beginAttempt(entry);
     defer attempt.end();
     const settings = model_settings.overrideFor(self.allocator, self.io, entry.path);
-    const cpu_state = model_load.preloadCpuState(self.allocator, self.io, entry.path) catch |err| {
+    // Parse config.json synchronously (~0.1 ms) and overlap tokenizer + chat-config loading (~90-500 ms)
+    // on a background thread with catalog header parsing, streaming planning, eviction, and `loadTrunk`.
+    const cpu_preload = model_load.AsyncCpuPreload.start(self.allocator, self.io, entry.path) catch |err| {
         attempt.outcome = .{ .failed = err };
         rep.failed = err;
         return ModelRegistry.loadErrorFromName(@errorName(err));
     };
-    // Ownership: on success transfers to the entry inside the
-    // inference thread's `doLoadOnInferenceThread`; on any error from
-    // here on, free them ourselves before returning.
-    var owned = cpu_state;
-    var owned_active: bool = true;
-    defer if (owned_active) model_load.freeCpuState(self.allocator, &owned);
-    load_settings.applyModelSettings(owned.config, settings);
-    load_settings.stampLoopAvailability(self.io, owned.config, entry.path);
-    if (comptime builtin.is_test) if (self.test_on_cooler) |on| cooler_side.forTest(owned.config, on);
+    defer cpu_preload.deinit();
+    const owned_cfg = cpu_preload.config;
+    load_settings.applyModelSettings(owned_cfg, settings);
+    load_settings.stampLoopAvailability(self.io, owned_cfg, entry.path);
+    if (comptime builtin.is_test) if (self.test_on_cooler) |on| cooler_side.forTest(owned_cfg, on);
     var launch_buf: [384]u8 = undefined;
-    if (load_settings.launchRefusal(&launch_buf, owned.config, self.kv_quant, self.ctx_size_flag, trunk.Trunk.mtp_head_kv_quant_flag)) |r| {
+    if (load_settings.launchRefusal(&launch_buf, owned_cfg, self.kv_quant, self.ctx_size_flag, trunk.Trunk.mtp_head_kv_quant_flag)) |r| {
         log.err("{s}\n", .{r.line});
         rep.record(r.line);
         return r.err;
@@ -230,54 +228,54 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     var victims_buf: [16]*LoadedModel = undefined;
     var n_victims: usize = 0;
 
-    if (self.memory_budget_tenths == 0 and self.ssd_budget_bytes == 0 and owned.config.overrides.budget_settings_conflict) {
+    if (self.memory_budget_tenths == 0 and self.ssd_budget_bytes == 0 and owned_cfg.overrides.budget_settings_conflict) {
         log.err("{s}\n", .{streaming_budget.budget_settings_conflict_msg});
         rep.record(streaming_budget.budget_settings_conflict_msg);
         return error.ConflictingBudgetSettings;
     }
     // Single-pass CheckpointCatalog opened ONCE across both the cold-load gate and the
     // inference-thread load (`req.catalog` borrows `&gate_catalog` until `req.done`).
-    var gate_catalog = load_settings.openLoadCatalog(self.io, self.allocator, entry.path, owned.config);
+    var gate_catalog = load_settings.openLoadCatalog(self.io, self.allocator, entry.path, owned_cfg);
     defer if (gate_catalog) |*c| c.deinit();
 
     const settings_choice = streaming_budget.resolveBudget(
         self.memory_budget_tenths,
         self.ssd_budget_bytes,
-        owned.config.overrides.memory_budget_tenths,
-        owned.config.overrides.ssd_budget_gb,
-        owned.config.supportsExpertStreaming(),
+        owned_cfg.overrides.memory_budget_tenths,
+        owned_cfg.overrides.ssd_budget_gb,
+        owned_cfg.supportsExpertStreaming(),
     );
     const settings_budget = settings_choice.bytes;
     const streaming_gate_bytes: ?u64 = blk_gate: {
         const gate_scope = if (gate_catalog) |*c| c.enter() else null;
         defer if (gate_scope) |s| s.end();
         break :blk_gate if (expert_plan.expertStreamingEngaged(
-            owned.config.supportsExpertStreaming(),
-            owned.config.expertStreamingRequired(),
+            owned_cfg.supportsExpertStreaming(),
+            owned_cfg.expertStreamingRequired(),
             settings_budget,
         )) blk: {
-            if (settings_budget == 0 and streaming_budget.ramDefaultTierFor(owned.config) == null) return error.ExpertStreamingRequired;
-            const mtp = load_settings.mtpChoiceFor(self.mtp, owned.config);
+            if (settings_budget == 0 and streaming_budget.ramDefaultTierFor(owned_cfg) == null) return error.ExpertStreamingRequired;
+            const mtp = load_settings.mtpChoiceFor(self.mtp, owned_cfg);
             const head_supported = if (gate_catalog) |*c|
-                load_streaming.streamedHeadSupportedFromCatalog(self.io, self.allocator, c, owned.config)
+                load_streaming.streamedHeadSupportedFromCatalog(self.io, self.allocator, c, owned_cfg)
             else
-                load_streaming.streamedHeadSupportedAt(self.io, self.allocator, owned.config, entry.path);
+                load_streaming.streamedHeadSupportedAt(self.io, self.allocator, owned_cfg, entry.path);
             const verdict = load_settings.mtpStreamingVerdict(mtp, head_supported);
             switch (verdict) {
-                .keep => owned.config.stream_mtp_head = true,
+                .keep => owned_cfg.stream_mtp_head = true,
                 .refuse => return error.ExpertStreamingMtpUnsupported,
-                .drop_settings => owned.config.overrides.mtp = false,
+                .drop_settings => owned_cfg.overrides.mtp = false,
                 .drop_default, .off => {},
             }
-            const assistant_bytes = try load_streaming.streamedAssistantBytes(self.io, self.allocator, owned.config, self.no_drafter, load_settings.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path), entry.path);
+            const assistant_bytes = try load_streaming.streamedAssistantBytes(self.io, self.allocator, owned_cfg, self.no_drafter, load_settings.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path), entry.path);
             const geom = if (gate_catalog) |*c|
-                try load_streaming.computeStreamingGeometry(self.io, self.allocator, c, owned.config)
+                try load_streaming.computeStreamingGeometry(self.io, self.allocator, c, owned_cfg)
             else
-                try load_streaming.computeStreamingGeometryForDir(self.io, self.allocator, entry.path, owned.config);
-            const load_vision = load_settings.coldLoadVision(owned.config, true);
+                try load_streaming.computeStreamingGeometryForDir(self.io, self.allocator, entry.path, owned_cfg);
+            const load_vision = load_settings.coldLoadVision(owned_cfg, true);
             // Stamp `--memory-budget-gb` / `memory_budget_gb` onto a planning copy BEFORE `packFromGeometry`
             // so `admission.residentExtra` prices the exact host RowCache/scale tier runtime allocates.
-            var plan_cfg = owned.config.*;
+            var plan_cfg = owned_cfg.*;
             if (settings_choice.mode == .total_memory) plan_cfg.expert_memory_budget_tenths = settings_choice.tenths;
             const pack = streaming_budget.packFromGeometry(&geom, &plan_cfg, assistant_bytes);
             const gate_budget: streaming_budget.SsdBudgetChoice = if (settings_choice.mode == .total_memory or settings_budget > 0)
@@ -319,23 +317,23 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
         } else if (try sched.coldLoadBill(.{
             .io = self.io,
             .allocator = self.allocator,
-            .config = owned.config,
+            .config = owned_cfg,
             .path = entry.path,
-            .load_vision = load_settings.coldLoadVision(owned.config, false),
-            .mtp_on = load_settings.mtpChoiceFor(self.mtp, owned.config).on,
+            .load_vision = load_settings.coldLoadVision(owned_cfg, false),
+            .mtp_on = load_settings.mtpChoiceFor(self.mtp, owned_cfg).on,
             .no_drafter = self.no_drafter,
             .drafter_dir = load_settings.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
             .load_serving_bill = self.services.storage.load_serving_bill,
         })) |bill|
             bill
-        else if (model_weights.usesSushiQuantMemoryBill(owned.config))
+        else if (model_weights.usesSushiQuantMemoryBill(owned_cfg))
             try load_streaming.residentColdLoadBillBytes(
                 self.io,
                 self.allocator,
-                owned.config,
+                owned_cfg,
                 entry.path,
-                load_settings.coldLoadVision(owned.config, false),
-                load_settings.mtpChoiceFor(self.mtp, owned.config).on,
+                load_settings.coldLoadVision(owned_cfg, false),
+                load_settings.mtpChoiceFor(self.mtp, owned_cfg).on,
                 self.no_drafter,
                 load_settings.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
                 self.services.storage.load_serving_bill,
@@ -343,6 +341,13 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
         else
             null;
     };
+
+    // Fail fast before claiming `.loading` or evicting victims if the background tokenizer load already failed.
+    if (cpu_preload.pollEarlyError()) |err| {
+        attempt.outcome = .{ .failed = err };
+        rep.failed = err;
+        return ModelRegistry.loadErrorFromName(@errorName(err));
+    }
 
     // ── Stage 1 (registry mutex): claim .loading, plan eviction.
     {
@@ -382,14 +387,14 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
         try attempt.claimLocked();
 
         // Estimate post-load bytes (`gateEstimateBytes`).
-        const estimated: u64 = streaming_gate_bytes orelse bills_policy.gateEstimateBytes(entry.bytes_on_disk, owned.config.num_hidden_layers, owned.config.hidden_size);
+        const estimated: u64 = streaming_gate_bytes orelse bills_policy.gateEstimateBytes(entry.bytes_on_disk, owned_cfg.num_hidden_layers, owned_cfg.hidden_size);
 
         // Reserve this load's estimate BEFORE planning eviction, so a
         // concurrent loader sees the pending allocation in its own gate.
         // Without this, two loads can both read a stale resident total
         // (one's bytes not yet committed at markReady), both skip eviction,
         // and oversubscribe GPU memory → Metal OOM → process crash.
-        self.registry.reserveLoadWithLedgerLocked(entry, estimated, static_bill.onLedger(owned.config, true));
+        self.registry.reserveLoadWithLedgerLocked(entry, estimated, static_bill.onLedger(owned_cfg, true));
 
         // Evict LRU victims until both caps hold for this reservation
         // (multi-victim). On failure — every other resident model is pinned
@@ -424,13 +429,15 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     }
 
     // ── Stage 2: build + post LoadRequest, wait for completion.
-    const cold_disk = coldLoadDisk(self.services.storage, owned.config, self.ssm_checkpoint_stride);
-    if (comptime builtin.is_test) owned.config.test_skip_warm = self.test_skip_warm;
+    const cold_disk = coldLoadDisk(self.services.storage, owned_cfg, self.ssm_checkpoint_stride);
+    if (comptime builtin.is_test) owned_cfg.test_skip_warm = self.test_skip_warm;
+    try model_load.attachAsyncCpuPreload(entry, cpu_preload);
+    defer model_load.detachAsyncCpuPreload(entry);
     var req = LoadRequest{
         .entry = entry,
-        .config = owned.config,
-        .tok = owned.tok,
-        .chat_config = owned.chat_config,
+        .config = owned_cfg,
+        .tok = cpu_preload.tok,
+        .chat_config = cpu_preload.chat_config,
         .model_dir = entry.path,
         .catalog = if (gate_catalog) |*c| c else null,
         // Every retained launch setting is re-applied from self.
@@ -438,7 +445,7 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
         // itself is scoped by `coldLoadDrafterDir`.
         .drafter_dir = load_settings.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
         .no_drafter = self.no_drafter,
-        .load_vision = load_settings.coldLoadVision(owned.config, false),
+        .load_vision = load_settings.coldLoadVision(owned_cfg, false),
         .warmup_eager = true,
         .kv_quant = self.kv_quant,
         .prefix_cache_mem_resolver = self.prefix_cache_mem_resolver,
@@ -466,7 +473,7 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     while (!req.done) req.done_cond.waitUncancelable(self.io, &req.done_mu);
     req.done_mu.unlock(self.io);
 
-    // On success the inference thread took ownership of cpu_state; otherwise we still hold it.
+    // On success the inference thread took ownership of cpu_state; otherwise `cpu_preload.deinit` frees it.
     attempt.outcome = req.outcome;
     switch (req.outcome) {
         .pending => unreachable, // `done` comes with an outcome
@@ -483,8 +490,8 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     }
 
     // Success — inference thread installed cpu_state onto the entry.
-    owned_active = false;
-    load_settings.logConcurrency(owned.config);
+    cpu_preload.markCommitted();
+    load_settings.logConcurrency(owned_cfg);
 
     // Already referenced since the claim, so no other load evicted it; only an explicit
     // unload can have claimed it since `markReady`, and that is a 503, not a failed load.

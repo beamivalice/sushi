@@ -253,3 +253,76 @@ test "dsv41 engram: row reuse by cache capacity over a token file (SUSHI_DSV41_E
         std.debug.print("[engram-reuse] {d} docs, {d} rows a table ({d:.0} MB a table at 272 B a row): hit layer 1 {d:.3}, layer 14 {d:.3}\n", .{ d, cap, @as(f64, @floatFromInt(RowCache.bytesFor(cap, 256, 8))) / 1e6, rate[0], rate[1] });
     }
 }
+
+test "L4 differential parity: EngramPreload async loadResidentScales matches synchronous openTable+loadResidentScales byte-for-byte" {
+    const w_mod = @import("dsv41_weights.zig");
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const rows: usize = 64;
+    const head_dim: u32 = 64; // sdim = 2
+    const w_bytes = rows * head_dim;
+    const s_bytes = rows * (head_dim / 32);
+    const data = try a.alloc(u8, (w_bytes + s_bytes) * 2);
+    defer a.free(data);
+    var rng = std.Random.DefaultPrng.init(0xe46a_0004);
+    rng.random().bytes(data);
+
+    const hdr = std.fmt.comptimePrint(
+        "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[64,64],\"data_offsets\":[0,{d}]}},\"layers.1.engram.embed.scale\":{{\"dtype\":\"F8_E8M0\",\"shape\":[64,2],\"data_offsets\":[{d},{d}]}},\"layers.14.engram.embed.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[64,64],\"data_offsets\":[{d},{d}]}},\"layers.14.engram.embed.scale\":{{\"dtype\":\"F8_E8M0\",\"shape\":[64,2],\"data_offsets\":[{d},{d}]}}}}",
+        .{ w_bytes, w_bytes, w_bytes + s_bytes, w_bytes + s_bytes, 2 * w_bytes + s_bytes, 2 * w_bytes + s_bytes, 2 * (w_bytes + s_bytes) },
+    );
+    const raw = try a.alloc(u8, 8 + hdr.len + data.len);
+    defer a.free(raw);
+    std.mem.writeInt(u64, raw[0..8], hdr.len, .little);
+    @memcpy(raw[8..][0..hdr.len], hdr);
+    @memcpy(raw[8 + hdr.len ..], data);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = raw });
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    var geom: engram.Geometry = .{
+        .n = 2,
+        .head_dim = head_dim,
+        .compressed_vocab = 64,
+        .pad_id = 0,
+    };
+    geom.layers[0] = 1;
+    geom.layers[1] = 14;
+    geom.rows[0] = rows;
+    geom.rows[1] = rows;
+
+    // 1. Async preload vs synchronous openTable + loadResidentScales: byte-for-byte identical scales.
+    const forced_plan: engram.HostPlan = .{
+        .cache_rows_per_table = rows,
+        .resident_scales = true,
+        .row_cache_bytes = 0,
+        .scale_bytes = s_bytes * 2,
+    };
+    const preload = try w_mod.EngramPreload.startWithPlan(a, geom, dir, forced_plan, true);
+    defer preload.deinit();
+    preload.join();
+    try testing.expect(preload.open_err == null);
+    try testing.expect(preload.scale_err == null);
+
+    for (0..2) |i| {
+        var sync_tab = try openTable(a, dir, geom.layers[i], rows, head_dim);
+        defer sync_tab.close();
+        try sync_tab.loadResidentScales(a);
+        const async_tab = preload.tables[i].?;
+        try testing.expect(sync_tab.hasResidentScales());
+        try testing.expectEqual(sync_tab.hasResidentScales(), async_tab.hasResidentScales());
+        try testing.expectEqual(sync_tab.residentScaleBytes(), async_tab.residentScaleBytes());
+        try testing.expectEqualSlices(u8, sync_tab.scales_buf.?.data, async_tab.scales_buf.?.data);
+    }
+
+    // 2. Missing table defers open_err cleanly without leaking.
+    var bad_geom = geom;
+    bad_geom.layers[1] = 99;
+    const bad = try w_mod.EngramPreload.startWithPlan(a, bad_geom, dir, forced_plan, true);
+    defer bad.deinit();
+    try testing.expect(bad.open_err != null);
+}

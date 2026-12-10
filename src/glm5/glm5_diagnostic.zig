@@ -4,6 +4,7 @@ const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const expert_io = @import("../expert_io.zig");
+const load_clock = @import("../load_clock.zig");
 const log = @import("../log.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
@@ -161,8 +162,10 @@ pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []cons
     return selectedSplitFromCatalog(&cat, layers, true, true);
 }
 
-/// Upload selected payloads directly from `catalog`, opening ONE shard descriptor at a time so
-/// finely sharded checkpoints stay well below `RLIMIT_NOFILE`.
+/// Upload selected payloads directly from `catalog` into ONE cross-shard `WeightArena`,
+/// batching reads across up to `max_open` shard descriptors per `IoPool.readBatch` wave so
+/// normal checkpoints execute a single cross-shard parallel read+SIMD-FP8-validate pass while
+/// finely sharded checkpoints still stay safely below `RLIMIT_NOFILE`.
 pub fn loadWeightsFromCatalog(
     allocator: std.mem.Allocator,
     catalog: *const CheckpointCatalog,
@@ -183,34 +186,44 @@ pub fn loadWeightsFromCatalog(
 
     var result = model_weights.Weights.init(allocator);
     errdefer result.deinit();
-    var io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers);
-    defer io_pool.deinit();
 
-    const ShardItem = struct {
+    const Item = struct {
+        shard_idx: usize,
         entry: *const catalog_mod.TensorEntry,
         shape: [catalog_mod.MAX_DIMS]c_int = @splat(0),
+        validate: expert_io.ReadValidate = .none,
         slot: ?model_weights.WeightArena.Slot = null,
         region: ?*model_weights.MappedRegion = null,
         host: ?[]u8 = null,
     };
 
-    const own = mlx.engine.own_weights;
-    const floor = model_weights.importFloor(own);
-    var shard_items: std.ArrayList(ShardItem) = .empty;
-    defer shard_items.deinit(allocator);
-    var reads: std.ArrayList(expert_io.ReadOp) = .empty;
-    defer reads.deinit(allocator);
+    var items: std.ArrayList(Item) = .empty;
+    defer {
+        for (items.items) |*it| {
+            if (it.region) |r| model_weights.destroyRegion(r);
+            if (it.host) |h| allocator.free(h);
+        }
+        items.deinit(allocator);
+    }
+
+    var seen_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_names.deinit(allocator);
 
     var bytes: u64 = 0;
-    for (catalog.shards, 0..) |shard, si| {
+    for (catalog.shards, 0..) |_, si| {
         const tensors = catalog.shardTensors(@intCast(si));
-        shard_items.clearRetainingCapacity();
         for (tensors) |*entry| {
             if (!entry.indexed or !keepLoadKey(entry.name, layers, trunk_only, vision)) continue;
             switch (entry.wire_dtype) {
                 .f8_e4m3, .bf16, .f32, .f16, .u16, .u32 => {},
                 else => return error.UnsupportedGlmStorage,
             }
+            const validate: expert_io.ReadValidate = if (entry.wire_dtype == .f8_e4m3)
+                .fp8_codes
+            else if (std.mem.endsWith(u8, entry.name, ".weight_scale_inv")) blk: {
+                if (entry.wire_dtype != .f32) return error.InvalidFp8Scale;
+                break :blk .fp8_scales;
+            } else .none;
             var shape_buf: [catalog_mod.MAX_DIMS]c_int = @splat(0);
             for (0..entry.ndim) |i| {
                 if (entry.shape[i] == 0) return error.InvalidSafetensorsTensor;
@@ -218,14 +231,97 @@ pub fn loadWeightsFromCatalog(
             }
             bytes = try std.math.add(u64, bytes, entry.nbytes);
             if (bytes > max_bytes) return error.GlmResidentBudgetExceeded;
-            if (result.get(entry.name) != null) return error.DuplicateGlmWeight;
-            try shard_items.append(allocator, .{ .entry = entry, .shape = shape_buf });
+            const gop = try seen_names.getOrPut(allocator, entry.name);
+            if (gop.found_existing) return error.DuplicateGlmWeight;
+            try items.append(allocator, .{
+                .shard_idx = si,
+                .entry = entry,
+                .shape = shape_buf,
+                .validate = validate,
+            });
         }
-        if (shard_items.items.len == 0) continue;
+    }
 
+    // Sort across all shards by `(shard_idx, file_offset)` for sequential NVMe throughput.
+    std.mem.sort(Item, items.items, {}, struct {
+        fn lt(_: void, a: Item, b: Item) bool {
+            if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
+            return a.entry.file_offset < b.entry.file_offset;
+        }
+    }.lt);
+
+    const own = mlx.engine.own_weights;
+    const floor = model_weights.importFloor(own);
+    var arena = model_weights.WeightArena.init(allocator);
+    defer arena.deinit();
+
+    var has_deferred_pins = false;
+    for (items.items) |*it| {
+        const nbytes: usize = @intCast(it.entry.nbytes);
+        if (nbytes == 0 or nbytes < floor) {
+            it.host = try allocator.alloc(u8, @max(nbytes, 1));
+        } else if (own and model_weights.WeightArena.packsSize(nbytes)) {
+            it.slot = try arena.reserve(nbytes);
+            has_deferred_pins = true;
+        } else {
+            it.region = try model_weights.ownedRegionDeferredPin(nbytes);
+            has_deferred_pins = true;
+        }
+    }
+    try arena.allocateRegionsDeferred();
+
+    // Respect `RLIMIT_NOFILE` while keeping normal checkpoints in ONE cross-shard `IoPool.readBatch`.
+    var max_open: usize = 64;
+    var lim: std.c.rlimit = undefined;
+    if (std.c.getrlimit(.NOFILE, &lim) == 0 and lim.cur > 0) {
+        const cur: usize = @intCast(@min(lim.cur, @as(@TypeOf(lim.cur), 1024)));
+        max_open = if (cur > 32) @min(cur - 24, 64) else @max(cur / 2, 1);
+    }
+
+    var io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers);
+    defer io_pool.deinit();
+    var reads: std.ArrayList(expert_io.ReadOp) = .empty;
+    defer reads.deinit(allocator);
+    var open_fds: std.ArrayList(std.c.fd_t) = .empty;
+    defer {
+        for (open_fds.items) |fd| _ = std.c.close(fd);
+        open_fds.deinit(allocator);
+    }
+
+    const FlushWave = struct {
+        fn run(pool: *expert_io.IoPool, wave_reads: *std.ArrayList(expert_io.ReadOp), fds: *std.ArrayList(std.c.fd_t), wave_bytes: *u64) !void {
+            defer {
+                for (fds.items) |fd| _ = std.c.close(fd);
+                fds.clearRetainingCapacity();
+                wave_reads.clearRetainingCapacity();
+                wave_bytes.* = 0;
+            }
+            if (wave_reads.items.len == 0) return;
+            const read_t0 = load_clock.now();
+            try pool.readBatch(wave_reads.items);
+            load_clock.readDone(read_t0, wave_bytes.*);
+        }
+    };
+
+    var wave_bytes: u64 = 0;
+    var idx: usize = 0;
+    while (idx < items.items.len) {
+        const si = items.items[idx].shard_idx;
+        var end = idx + 1;
+        while (end < items.items.len and items.items[end].shard_idx == si) : (end += 1) {}
+
+        if (open_fds.items.len >= max_open) {
+            try FlushWave.run(&io_pool, &reads, &open_fds, &wave_bytes);
+        }
+
+        const shard = catalog.shards[si];
         const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ catalog.dir_path, shard.name }, 0);
         defer allocator.free(path);
-        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        var fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0 and std.c._errno().* == @backingInt(std.c.E.MFILE) and open_fds.items.len > 0) {
+            try FlushWave.run(&io_pool, &reads, &open_fds, &wave_bytes);
+            fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        }
         if (fd < 0) {
             const code = std.c._errno().*;
             log.err("[glm-loader] cannot open {s}: errno {d}\n", .{ path, code });
@@ -236,46 +332,14 @@ pub fn loadWeightsFromCatalog(
                 else => error.GlmShardOpenFailed,
             };
         }
-        defer _ = std.c.close(fd);
-        expert_io.applyReadHints(fd, .{ .readahead_off = false });
-
-        // Sort this shard's reads by `file_offset` for sequential NVMe throughput.
-        std.mem.sort(ShardItem, shard_items.items, {}, struct {
-            fn lt(_: void, a: ShardItem, b: ShardItem) bool {
-                return a.entry.file_offset < b.entry.file_offset;
-            }
-        }.lt);
-
-        var arena = model_weights.WeightArena.init(allocator);
-        defer arena.deinit();
-        defer {
-            for (shard_items.items) |*it| {
-                if (it.region) |r| {
-                    model_weights.destroyRegion(r);
-                    it.region = null;
-                }
-                if (it.host) |h| {
-                    allocator.free(h);
-                    it.host = null;
-                }
-            }
+        {
+            errdefer _ = std.c.close(fd);
+            expert_io.applyReadHints(fd, .{ .readahead_off = false });
+            try open_fds.append(allocator, fd);
         }
 
-        for (shard_items.items) |*it| {
-            const nbytes: usize = @intCast(it.entry.nbytes);
-            if (nbytes == 0 or nbytes < floor) {
-                it.host = try allocator.alloc(u8, @max(nbytes, 1));
-            } else if (own and model_weights.WeightArena.packsSize(nbytes)) {
-                it.slot = try arena.reserve(nbytes);
-            } else {
-                it.region = try model_weights.ownedRegion(nbytes);
-            }
-        }
-        try arena.allocateRegions();
-
-        reads.clearRetainingCapacity();
-        try reads.ensureTotalCapacity(allocator, shard_items.items.len);
-        for (shard_items.items) |*it| {
+        try reads.ensureUnusedCapacity(allocator, end - idx);
+        for (items.items[idx..end]) |*it| {
             const nbytes: usize = @intCast(it.entry.nbytes);
             if (nbytes == 0) continue;
             const dst: []u8 = if (it.slot) |slot|
@@ -284,59 +348,44 @@ pub fn loadWeightsFromCatalog(
                 region.ptr[0..nbytes]
             else
                 it.host.?[0..nbytes];
-            reads.appendAssumeCapacity(.{ .fd = fd, .offset = it.entry.file_offset, .dst = dst });
+            reads.appendAssumeCapacity(.{
+                .fd = fd,
+                .offset = it.entry.file_offset,
+                .dst = dst,
+                .validate = it.validate,
+            });
+            wave_bytes += nbytes;
         }
-
-        try io_pool.readBatch(reads.items);
-
-        // Validate FP8 payloads directly from filled destination buffers before committing to Metal.
-        for (shard_items.items) |*it| {
-            const nbytes: usize = @intCast(it.entry.nbytes);
-            const raw: []const u8 = if (nbytes == 0)
-                &.{}
-            else if (it.slot) |slot|
-                arena.sliceBytes(slot, nbytes)
-            else if (it.region) |region|
-                region.ptr[0..nbytes]
-            else
-                it.host.?[0..nbytes];
-            if (it.entry.wire_dtype == .f8_e4m3) {
-                for (raw) |code| if (code & 0x7f == 0x7f) return error.InvalidFp8Value;
-            } else if (std.mem.endsWith(u8, it.entry.name, ".weight_scale_inv")) {
-                if (it.entry.wire_dtype != .f32) return error.InvalidFp8Scale;
-                const bf16_max: f32 = @bitCast(@as(u32, 0x7f7f0000));
-                for (0..raw.len / 4) |i| {
-                    const scale: f32 = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
-                    if (!std.math.isFinite(scale) or @abs(scale) * 448.0 > bf16_max) return error.InvalidFp8Scale;
-                }
-            }
-        }
-
-        try arena.commitToEngine();
-
-        for (shard_items.items) |*it| {
-            const nbytes: usize = @intCast(it.entry.nbytes);
-            const shape = it.shape[0..it.entry.ndim];
-            const read = if (it.slot) |slot|
-                try arena.wrapSlot(slot, nbytes, shape, it.entry.dtype)
-            else if (it.region) |region| blk: {
-                it.region = null;
-                break :blk try model_weights.wrapFilledRegion(region, nbytes, shape, it.entry.dtype);
-            } else blk: {
-                const host = it.host.?;
-                break :blk try model_weights.wrapSmallHostBytes(host, nbytes, shape, it.entry.dtype);
-            };
-            var value = read.array;
-            errdefer if (value.ctx != null) {
-                _ = mlx.mlx_array_free(value);
-            };
-            if (result.get(it.entry.name) != null) return error.DuplicateGlmWeight;
-            const key = try allocator.dupe(u8, it.entry.name);
-            errdefer allocator.free(key);
-            try result.map.put(key, value);
-            value = .{};
-        }
+        idx = end;
     }
+    try FlushWave.run(&io_pool, &reads, &open_fds, &wave_bytes);
+
+    try arena.commitToEngine();
+
+    for (items.items) |*it| {
+        const nbytes: usize = @intCast(it.entry.nbytes);
+        const shape = it.shape[0..it.entry.ndim];
+        const read = if (it.slot) |slot|
+            try arena.wrapSlot(slot, nbytes, shape, it.entry.dtype)
+        else if (it.region) |region| blk: {
+            it.region = null;
+            break :blk try model_weights.wrapFilledRegion(region, nbytes, shape, it.entry.dtype);
+        } else blk: {
+            const host = it.host.?;
+            break :blk try model_weights.wrapSmallHostBytes(host, nbytes, shape, it.entry.dtype);
+        };
+        var value = read.array;
+        errdefer if (value.ctx != null) {
+            _ = mlx.mlx_array_free(value);
+        };
+        if (result.get(it.entry.name) != null) return error.DuplicateGlmWeight;
+        const key = try allocator.dupe(u8, it.entry.name);
+        errdefer allocator.free(key);
+        try result.map.put(key, value);
+        value = .{};
+    }
+
+    if (has_deferred_pins) model_weights.scheduleAsyncPin();
 
     if (result.count() != expected) {
         log.err("[glm-loader] loaded {d}/{d} indexed tensors\n", .{ result.count(), expected });
@@ -350,6 +399,16 @@ pub fn loadWeightsFromCatalog(
         return error.MissingIndexedGlmWeight;
     }
     return result;
+}
+
+/// Loads selected GLM weights for a known `layers` count without re-reading `config.json`.
+pub fn loadWeightsForLayers(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, layers: usize, trunk_only: bool, max_bytes: u64, vision: bool) !model_weights.Weights {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return loadWeightsFromCatalog(allocator, cat, layers, trunk_only, max_bytes, vision);
+    }
+    var cat = try openGlmCatalog(allocator, io, model_dir, layers, trunk_only, vision);
+    defer cat.deinit();
+    return loadWeightsFromCatalog(allocator, &cat, layers, trunk_only, max_bytes, vision);
 }
 
 /// The budget is checked before each selected payload is read or uploaded.
@@ -377,12 +436,7 @@ pub fn loadWeightsBoundedWithVision(io: std.Io, allocator: std.mem.Allocator, mo
     if (layer_value != .integer or layer_value.integer < 1) return error.InvalidGlmConfig;
     const layers: usize = @intCast(layer_value.integer);
 
-    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-        return loadWeightsFromCatalog(allocator, cat, layers, trunk_only, max_bytes, vision);
-    }
-    var cat = try openGlmCatalog(allocator, io, model_dir, layers, trunk_only, vision);
-    defer cat.deinit();
-    return loadWeightsFromCatalog(allocator, &cat, layers, trunk_only, max_bytes, vision);
+    return loadWeightsForLayers(io, allocator, model_dir, layers, trunk_only, max_bytes, vision);
 }
 
 fn fixture(dir: std.Io.Dir, name: []const u8, header: []const u8, data: []const u8) !void {
@@ -603,4 +657,45 @@ test "GLM loader rejects path-traversal shard names with InvalidGlmShardName bef
     defer _ = mlx.mlx_stream_free(cpu);
     try std.testing.expectError(error.InvalidGlmShardName, loadWeights(std.testing.io, a, path, cpu));
     try std.testing.expectError(error.InvalidGlmShardName, residentBytes(std.testing.io, a, path, 1));
+}
+
+test "L2 differential parity: cross-shard loadWeightsForLayers skips config.json, charges load_clock.readDone, and rejects FP8 NaN/scale errors" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // Intentionally omit config.json: loadWeightsForLayers must succeed without reading config.json.
+    const raw_w = try a.alloc(u8, 128 * 128);
+    defer a.free(raw_w);
+    for (raw_w, 0..) |*b, i| b.* = @intCast(i % 0x7f); // all valid FP8 codes
+    var raw_s: [4]u8 = undefined;
+    std.mem.writeInt(u32, &raw_s, @bitCast(@as(f32, 1.5)), .little);
+
+    try fixture(tmp.dir, "s0.safetensors", "{\"model.language_model.layers.0.p.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[128,128],\"data_offsets\":[0,16384]}}", raw_w);
+    try fixture(tmp.dir, "s1.safetensors", "{\"model.language_model.layers.0.p.weight_scale_inv\":{\"dtype\":\"F32\",\"shape\":[1,1],\"data_offsets\":[0,4]}}", &raw_s);
+    try fixture(tmp.dir, "s2.safetensors", "{\"lm_head.weight\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,4]}}", &.{ 0x80, 0x3f, 0x00, 0x40 });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"model.language_model.layers.0.p.weight\":\"s0.safetensors\",\"model.language_model.layers.0.p.weight_scale_inv\":\"s1.safetensors\",\"lm_head.weight\":\"s2.safetensors\"}}",
+    });
+    const path = try tmpPath(tmp);
+    defer a.free(path);
+
+    const saved_clock = load_clock.load;
+    defer load_clock.load = saved_clock;
+    load_clock.begin();
+    var weights = try loadWeightsForLayers(std.testing.io, a, path, 1, false, std.math.maxInt(u64), false);
+    load_clock.end();
+    defer weights.deinit();
+
+    try std.testing.expectEqual(@as(u32, 3), weights.count());
+    try std.testing.expectEqual(@as(u64, 16384 + 4 + 4), load_clock.load.read_bytes);
+    try std.testing.expectEqualSlices(u8, raw_w, mlx.mlx_array_data_uint8(weights.get("model.language_model.layers.0.p.weight").?).?[0..raw_w.len]);
+    try std.testing.expectEqual(@as(f32, 1.5), mlx.mlx_array_data_float32(weights.get("model.language_model.layers.0.p.weight_scale_inv").?).?[0]);
+
+    // Placing 0xff at the last byte of a multi-vector FP8 tensor must fail with InvalidFp8Value.
+    raw_w[raw_w.len - 1] = 0xff;
+    try fixture(tmp.dir, "s0.safetensors", "{\"model.language_model.layers.0.p.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[128,128],\"data_offsets\":[0,16384]}}", raw_w);
+    try std.testing.expectError(error.InvalidFp8Value, loadWeightsForLayers(std.testing.io, a, path, 1, false, std.math.maxInt(u64), false));
+    model_weights.joinAndPinPending();
 }

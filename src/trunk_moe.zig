@@ -60,7 +60,6 @@ const getLayerWeightOpt = layer_weights.getLayerWeightOpt;
 const lastDim = mlx_util.lastDim;
 const loadHcWeights = layer_weights.loadHcWeights;
 const loadPleWeights = layer_weights.loadPleWeights;
-const loadSwitchMlpBank = layer_weights.loadSwitchMlpBank;
 const maybeTransposeForBf16 = layer_weights.maybeTransposeForBf16;
 const moeRouterFusedEnabled = moe_router.moeRouterFusedEnabled;
 const moeRouterTopKGate = moe_router.moeRouterTopKGate;
@@ -1709,6 +1708,11 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
     const hyper_connected = arch_config.hyperConnected(&config);
     const qkv_split_rows = arch_config.fact(&config, "qkv_split_rows");
     const bias_routed_moe = arch_config.fact(&config, "bias_routed_moe");
+    var exl3_idx: ?layer_weights.Exl3LayerIndex = if (config.isMoe() and config.expert_layout == .exl3_k4 and !shouldStreamExpertBank(&config, prefix))
+        try layer_weights.Exl3LayerIndex.build(allocator, weights, prefix)
+    else
+        null;
+    defer if (exl3_idx) |*idx| idx.deinit();
 
     for (0..config.num_hidden_layers) |i| {
         const li: u32 = @intCast(i);
@@ -1973,7 +1977,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 .down_w = mlx.mlx_array_new(),
                 .down_s = mlx.mlx_array_new(),
                 .down_b = mlx.mlx_array_new(),
-            } else try loadSwitchMlpBank(weights, name_buf, prefix, li, exl3, &config, s);
+            } else try layer_weights.loadSwitchMlpBankIndexed(weights, name_buf, prefix, li, exl3, &config, s, if (exl3_idx) |*idx| idx else null);
             if (switch_bank.ragged) |*rb| {
                 errdefer rb.deinit();
                 try rb.handOff(allocator, &owned_bf16);
@@ -2053,7 +2057,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 .down_w = mlx.mlx_array_new(),
                 .down_s = mlx.mlx_array_new(),
                 .down_b = mlx.mlx_array_new(),
-            } else try loadSwitchMlpBank(weights, name_buf, prefix, li, exl3, &config, s);
+            } else try layer_weights.loadSwitchMlpBankIndexed(weights, name_buf, prefix, li, exl3, &config, s, if (exl3_idx) |*idx| idx else null);
             if (switch_bank.ragged) |*rb| {
                 errdefer rb.deinit();
                 try rb.handOff(allocator, &owned_bf16);
