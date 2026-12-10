@@ -63,6 +63,10 @@ const bills = @import("billing/root.zig");
 const bills_policy = @import("billing/policy.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
 const bills_mlx = @import("billing/legacy_mlx.zig");
+const fast_model = @import("fast_model.zig");
+const flag_value = @import("flag_value.zig");
+const mcp_http_server = @import("mcp/http_server.zig");
+const mcp_worker_types = @import("mcp/worker_types.zig");
 const bills_machine = @import("billing/machine.zig");
 const bills_refusal = @import("billing/refusal.zig");
 const streaming_budget = @import("billing/budget.zig");
@@ -256,6 +260,16 @@ pub fn serve(
     defer server_state.global_scheduler = null;
     server_state.global_registry = scheduler.registry;
     defer server_state.global_registry = null;
+    if (server_state.global_mcp_server) |ms| {
+        ms.setServerHooks(.{
+            .ctx = scheduler.registry,
+            .resolve_fast_model = mcpResolveFastModelHook,
+            .fast_model_status = mcpFastModelStatusHook,
+            .resolve_loaded_model = mcpResolveLoadedModelHook,
+            .board_defaults = mcpBoardDefaultsHook,
+        });
+    }
+    defer if (server_state.global_mcp_server) |ms| ms.clearServerHooks();
     adaptive_rt.initServices(scheduler);
     adaptive.current = adaptive_rt;
     adaptive_started = true;
@@ -732,6 +746,108 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
     return true;
 }
 
+fn findReadyModelLocked(reg: *ModelRegistry, requested: ?[]const u8) struct { entry: ?*LoadedModel, any_ready: bool } {
+    var any_ready = false;
+    if (requested) |req_id| {
+        if (reg.entries.get(req_id)) |e| {
+            if (e.state == .ready) return .{ .entry = e, .any_ready = true };
+        }
+        var it = reg.entries.valueIterator();
+        while (it.next()) |ep| {
+            if (ep.*.state == .ready) {
+                any_ready = true;
+                break;
+            }
+        }
+        return .{ .entry = null, .any_ready = any_ready };
+    }
+    if (reg.default_id.len > 0) {
+        if (reg.entries.get(reg.default_id)) |e| {
+            if (e.state == .ready) return .{ .entry = e, .any_ready = true };
+        }
+    }
+    var best: ?*LoadedModel = null;
+    var it = reg.entries.valueIterator();
+    while (it.next()) |ep| {
+        const e = ep.*;
+        if (e.state != .ready) continue;
+        any_ready = true;
+        if (best == null or e.last_used_ns > best.?.last_used_ns) best = e;
+    }
+    return .{ .entry = best, .any_ready = any_ready };
+}
+
+fn mcpResolveFastModelHook(raw_ctx: ?*anyopaque, primary_model: []const u8, out_buf: []u8) ?[]const u8 {
+    const reg: *ModelRegistry = @ptrCast(@alignCast(raw_ctx orelse return null));
+    var cfg_buf: [flag_value.MAX_FAST_MODEL_BYTES]u8 = undefined;
+    const configured = server_state.configuredFastModel(reg.io, &cfg_buf);
+    const res = reg.resolveFastModel(configured, primary_model);
+    const active = res.active orelse return null;
+    if (active.len == 0 or active.len > out_buf.len) return null;
+    @memcpy(out_buf[0..active.len], active);
+    return out_buf[0..active.len];
+}
+
+fn mcpFastModelStatusHook(raw_ctx: ?*anyopaque, cfg_buf: []u8, active_buf: []u8) fast_model.FastModelResolution {
+    const reg: *ModelRegistry = @ptrCast(@alignCast(raw_ctx orelse return .{
+        .configured = null,
+        .active = null,
+        .mode = .default_primary,
+    }));
+    var raw_cfg_buf: [flag_value.MAX_FAST_MODEL_BYTES]u8 = undefined;
+    const configured = server_state.configuredFastModel(reg.io, &raw_cfg_buf);
+    var primary_buf: [256]u8 = undefined;
+    const primary_id: ?[]const u8 = blk: {
+        reg.mutex.lockUncancelable(reg.io);
+        defer reg.mutex.unlock(reg.io);
+        const found = findReadyModelLocked(reg, null);
+        const e = found.entry orelse break :blk null;
+        if (e.id.len > primary_buf.len) break :blk null;
+        @memcpy(primary_buf[0..e.id.len], e.id);
+        break :blk primary_buf[0..e.id.len];
+    };
+    const res = reg.resolveFastModelWithProbe(configured, primary_id, .{ .log_fallback = false });
+    const cfg_copy: ?[]const u8 = if (res.configured) |c| blk: {
+        if (c.len > cfg_buf.len) break :blk null;
+        @memcpy(cfg_buf[0..c.len], c);
+        break :blk cfg_buf[0..c.len];
+    } else null;
+    const active_copy: ?[]const u8 = if (res.active) |a| blk: {
+        if (a.len > active_buf.len) break :blk null;
+        @memcpy(active_buf[0..a.len], a);
+        break :blk active_buf[0..a.len];
+    } else null;
+    return .{ .configured = cfg_copy, .active = active_copy, .mode = res.mode };
+}
+
+fn mcpResolveLoadedModelHook(raw_ctx: ?*anyopaque, requested: ?[]const u8, out_id_buf: []u8) mcp_http_server.LoadedModelQuery {
+    const reg: *ModelRegistry = @ptrCast(@alignCast(raw_ctx orelse return .no_model_loaded));
+    reg.mutex.lockUncancelable(reg.io);
+    defer reg.mutex.unlock(reg.io);
+    const found = findReadyModelLocked(reg, requested);
+    const e = found.entry orelse return if (requested != null) .model_not_loaded else .no_model_loaded;
+    if (e.id.len == 0 or e.id.len > out_id_buf.len) return .model_not_loaded;
+    @memcpy(out_id_buf[0..e.id.len], e.id);
+    const max_ctx: ?u64 = if (e.config) |cfg| blk: {
+        const raw_len: u64 = @intCast(bills_mlx.getEffectiveContextLength(cfg));
+        const capped = if (cfg.max_kv_tokens > 0)
+            (if (raw_len > 0) @min(raw_len, cfg.max_kv_tokens) else cfg.max_kv_tokens)
+        else
+            raw_len;
+        break :blk if (capped > 0) capped else null;
+    } else null;
+    return .{ .ok = .{ .id = out_id_buf[0..e.id.len], .max_context_tokens = max_ctx } };
+}
+
+fn mcpBoardDefaultsHook(_: ?*anyopaque) mcp_http_server.BoardSpawnDefaults {
+    const raw_access = server_state.boardDefaultAccess();
+    return .{
+        .compact_threshold_pct = server_state.boardDefaultCompactPct(),
+        .max_turns = server_state.boardDefaultMaxTurns(),
+        .access_mode = if (raw_access == .full_access) mcp_worker_types.AccessMode.full_access else mcp_worker_types.AccessMode.read_only,
+    };
+}
+
 fn handleConnectionThread(args: *http_conn.ConnThreadArgs) void {
     const conn_io = args.io;
     // Decrement LAST (declared first → runs after every other defer), so the
@@ -1126,7 +1242,22 @@ pub fn handleConnection(
             try handleSlotCancel(allocator, stream, request_body);
             return;
         },
-        .board_messages, .board_wait, .board_post, .board_clear, .board_workers, .board_workers_abort, .board_workers_max_turns, .board_worker_log => {
+        .board_messages,
+        .board_wait,
+        .board_post,
+        .board_clear,
+        .board_namer_suggest,
+        .board_workers,
+        .board_workers_spawn,
+        .board_workers_compact,
+        .board_workers_pause,
+        .board_workers_resume,
+        .board_workers_abort,
+        .board_workers_abort_all,
+        .board_workers_delete,
+        .board_workers_max_turns,
+        .board_worker_log,
+        => {
             if (http_routes.boardRemoteRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
                 try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "permission_error", "MCP message board access from another machine requires --api-key or --admin-key", 403);
                 return;
@@ -1138,11 +1269,18 @@ pub fn handleConnection(
             const query = if (std.mem.indexOfScalar(u8, raw_path, '?')) |qpos| raw_path[qpos + 1 ..] else "";
             const res = switch (r.id) {
                 .board_messages => ms.handleBoardMessages(allocator, query),
-                .board_wait => ms.handleBoardWaitWithPeer(allocator, query, stream.stream.socket.handle, @import("mcp/http_server.zig").WEBUI_MAX_WAIT_MS),
+                .board_wait => ms.handleBoardWaitWithPeer(allocator, query, stream.stream.socket.handle, mcp_http_server.WEBUI_MAX_WAIT_MS),
                 .board_post => ms.handleBoardPost(allocator, request_body),
                 .board_clear => ms.handleBoardClear(allocator),
+                .board_namer_suggest => ms.handleBoardNamerSuggest(allocator),
                 .board_workers => ms.handleBoardWorkers(allocator),
+                .board_workers_spawn => ms.handleBoardWorkerSpawn(allocator, request_body),
+                .board_workers_compact => ms.handleBoardWorkerCompact(allocator, request_body),
+                .board_workers_pause => ms.handleBoardWorkerPause(allocator, request_body),
+                .board_workers_resume => ms.handleBoardWorkerResume(allocator, request_body),
                 .board_workers_abort => ms.handleBoardWorkerAbort(allocator, request_body),
+                .board_workers_abort_all => ms.handleBoardWorkerAbortAll(allocator),
+                .board_workers_delete => ms.handleBoardWorkerDelete(allocator, request_body),
                 .board_workers_max_turns => ms.handleBoardWorkerMaxTurns(allocator, request_body),
                 .board_worker_log => ms.handleBoardWorkerLog(allocator, http_routes.boardWorkerLogId(path) orelse "", query),
                 else => unreachable,

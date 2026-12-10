@@ -375,6 +375,7 @@ pub fn prepareServeEnv(
                 .auth_key = mcp_keys.auth_key,
                 .upstream_api_key = mcp_keys.upstream_api_key,
                 .mcp_root = launch.mcp_root,
+                .legacy_tools = launch.mcp_legacy_tools,
             }) catch |err| {
                 log.err("--mcp-port {d}: failed to bind loopback HTTP MCP listener: {s}\n", .{ launch.mcp_port, @errorName(err) });
                 std.process.exit(1);

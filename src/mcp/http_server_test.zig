@@ -1,5 +1,6 @@
 // Unit tests extracted from src/mcp/http_server.zig.
 const std = @import("std");
+const fast_model = @import("../fast_model.zig");
 const http_head = @import("../http_head.zig");
 const worker_log = @import("worker_log.zig");
 const posix = std.posix;
@@ -215,7 +216,8 @@ test "mcp_http_server: POST /mcp tools/list, Origin guard, Bearer auth, notifica
         try std.testing.expect(std.mem.startsWith(u8, resp_cl, "HTTP/1.1 400 "));
     }
 
-    // 3. Valid Bearer + loopback Origin: tools/list exposes ONLY direct tools (no agent_* when mcp_root == null).
+    // 3. Valid Bearer + loopback Origin: default tools/list exposes ONLY `board` when mcp_root == null
+    //    (no `fleet` or `agent_*`, while legacy `chat` still dispatches with files refused!).
     {
         const body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}";
         const req = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:12345\r\nAuthorization: Bearer s3cr3t-tok\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, body.len, body });
@@ -223,13 +225,17 @@ test "mcp_http_server: POST /mcp tools/list, Origin guard, Bearer auth, notifica
         const resp = try sendRawHttp(a, p, req);
         defer a.free(resp);
         try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
-        try std.testing.expect(std.mem.indexOf(u8, resp, "list_models") != null);
-        try std.testing.expect(std.mem.indexOf(u8, resp, "server_status") != null);
-        try std.testing.expect(std.mem.indexOf(u8, resp, "\"chat\"") != null);
-        try std.testing.expect(std.mem.indexOf(u8, resp, "board_post") != null);
-        try std.testing.expect(std.mem.indexOf(u8, resp, "board_read") != null);
-        try std.testing.expect(std.mem.indexOf(u8, resp, "board_wait") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"name\":\"board\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"name\":\"fleet\"") == null);
         try std.testing.expect(std.mem.indexOf(u8, resp, "agent_spawn") == null);
+
+        // `fleet` is also rejected on `tools/call` when mcp_root == null!
+        const call_fleet = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"status\"}}}";
+        const req_f = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer s3cr3t-tok\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, call_fleet.len, call_fleet });
+        defer a.free(req_f);
+        const resp_f = try sendRawHttp(a, p, req_f);
+        defer a.free(resp_f);
+        try std.testing.expect(std.mem.indexOf(u8, resp_f, "-32602") != null);
     }
 
     // 4. chat with `files` refused when mcp_root == null (filesystem-blind default).
@@ -1424,5 +1430,368 @@ test "mcp_http_server: ST-1 separates inbound admin/auth key from upstream api k
             defer a.free(resp_board);
             try std.testing.expect(std.mem.startsWith(u8, resp_board, pr.expect));
         }
+    }
+}
+
+test "mcp_http_server: 1.10 fleet endpoints (namer/suggest, spawn, enriched workers, compact, pause/resume, abort-all, delete, legacy_tools)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "pkg", .default_dir);
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    // Loopback mock Sushi chat server that finishes each turn cleanly.
+    const lfd_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(lfd_raw >= 0);
+    const lfd: posix.socket_t = @intCast(lfd_raw);
+    defer _ = std.c.close(lfd);
+    const one: c_int = 1;
+    _ = std.c.setsockopt(lfd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var baddr: posix.sockaddr.in = .{ .family = posix.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(lfd, @ptrCast(&baddr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(lfd, 16));
+    var bound: posix.sockaddr.in = undefined;
+    var blen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(lfd, @ptrCast(&bound), &blen));
+    const mock_port = std.mem.bigToNative(u16, bound.port);
+
+    const MockChat = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]posix.pollfd{.{ .fd = self.lfd, .events = posix.POLL.IN, .revents = 0 }};
+                if (std.c.poll(&pfd, 1, 20) <= 0) continue;
+                const cfd_raw = std.c.accept(self.lfd, null, null);
+                if (cfd_raw < 0) continue;
+                const cfd: posix.socket_t = @intCast(cfd_raw);
+                defer _ = std.c.close(cfd);
+                var buf: [8192]u8 = undefined;
+                _ = std.c.read(cfd, &buf, buf.len);
+                const sse =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n" ++
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":20}}\n\n" ++
+                    "data: [DONE]\n\n";
+                var hdr_buf: [256]u8 = undefined;
+                const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{sse.len}) catch continue;
+                writeAllSock(cfd, hdr);
+                writeAllSock(cfd, sse);
+            }
+        }
+    };
+    var mock = MockChat{ .lfd = lfd };
+    const mock_t = try std.Thread.spawn(.{}, MockChat.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        mock_t.join();
+    }
+    const mock_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock_port});
+    defer a.free(mock_url);
+
+    // Mock server hooks toggling loaded model availability & fast_model status.
+    const HookState = struct {
+        has_loaded: std.atomic.Value(bool) = .init(false),
+        fn fastStatus(_: ?*anyopaque, cfg_buf: []u8, act_buf: []u8) fast_model.FastModelResolution {
+            const c = "Fast-Mini-4bpw";
+            @memcpy(cfg_buf[0..c.len], c);
+            @memcpy(act_buf[0..c.len], c);
+            return .{ .configured = cfg_buf[0..c.len], .active = act_buf[0..c.len], .mode = .explicit_loaded };
+        }
+        fn resolveLoaded(raw_ctx: ?*anyopaque, req_id: ?[]const u8, out_buf: []u8) sut.LoadedModelQuery {
+            const st: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            if (!st.has_loaded.load(.acquire)) {
+                return if (req_id != null) .model_not_loaded else .no_model_loaded;
+            }
+            const loaded_id = "Primary-Loaded-4bpw";
+            if (req_id) |r| {
+                if (!std.mem.eql(u8, r, loaded_id)) return .model_not_loaded;
+            }
+            @memcpy(out_buf[0..loaded_id.len], loaded_id);
+            return .{ .ok = .{ .id = out_buf[0..loaded_id.len], .max_context_tokens = 65_536 } };
+        }
+        fn defaults(_: ?*anyopaque) sut.BoardSpawnDefaults {
+            return .{ .compact_threshold_pct = 88, .max_turns = 48, .access_mode = .read_only };
+        }
+    };
+    var hstate = HookState{};
+
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = mock_url,
+        .auth_key = "fleet-key",
+        .mcp_root = root_real,
+        .server_hooks = .{
+            .ctx = &hstate,
+            .fast_model_status = HookState.fastStatus,
+            .resolve_loaded_model = HookState.resolveLoaded,
+            .board_defaults = HookState.defaults,
+        },
+    });
+    defer srv.stopAndDeinit();
+    const p = srv.port();
+
+    // 1. Default tools/list with mcp_root exposes EXACTLY the 2 lean tools: `board` and `fleet`.
+    {
+        const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+        const req = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, body.len, body });
+        defer a.free(req);
+        const resp = try sendRawHttp(a, p, req);
+        defer a.free(resp);
+        const sep = std.mem.indexOf(u8, resp, "\r\n\r\n").?;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, resp[sep + 4 ..], .{});
+        defer parsed.deinit();
+        const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), tools.len);
+        try std.testing.expectEqualStrings("board", tools[0].object.get("name").?.string);
+        try std.testing.expectEqualStrings("fleet", tools[1].object.get("name").?.string);
+    }
+
+    // 2. GET /board/namer/suggest: enforces auth/origin/method and is non-consuming.
+    var suggested_owned: []u8 = undefined;
+    {
+        const r401 = try std.fmt.allocPrint(a, "GET /board/namer/suggest HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{p});
+        defer a.free(r401);
+        const resp401 = try sendRawHttp(a, p, r401);
+        defer a.free(resp401);
+        try std.testing.expect(std.mem.startsWith(u8, resp401, "HTTP/1.1 401 "));
+
+        const r403 = try std.fmt.allocPrint(a, "GET /board/namer/suggest HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer fleet-key\r\n\r\n", .{p});
+        defer a.free(r403);
+        const resp403 = try sendRawHttp(a, p, r403);
+        defer a.free(resp403);
+        try std.testing.expect(std.mem.startsWith(u8, resp403, "HTTP/1.1 403 "));
+
+        const r200 = try std.fmt.allocPrint(a, "GET /board/namer/suggest HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\n\r\n", .{p});
+        defer a.free(r200);
+        const resp1 = try sendRawHttp(a, p, r200);
+        defer a.free(resp1);
+        const resp2 = try sendRawHttp(a, p, r200);
+        defer a.free(resp2);
+        try std.testing.expect(std.mem.startsWith(u8, resp1, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.startsWith(u8, resp2, "HTTP/1.1 200 "));
+        const b1 = resp1[std.mem.indexOf(u8, resp1, "\r\n\r\n").? + 4 ..];
+        const b2 = resp2[std.mem.indexOf(u8, resp2, "\r\n\r\n").? + 4 ..];
+        var p1 = try std.json.parseFromSlice(std.json.Value, a, b1, .{});
+        defer p1.deinit();
+        var p2 = try std.json.parseFromSlice(std.json.Value, a, b2, .{});
+        defer p2.deinit();
+        const n1 = p1.value.object.get("name").?.string;
+        const n2 = p2.value.object.get("name").?.string;
+        try std.testing.expect(std.mem.endsWith(u8, n1, "-1"));
+        try std.testing.expect(std.mem.endsWith(u8, n2, "-1"));
+        suggested_owned = try a.dupe(u8, n2);
+    }
+    defer a.free(suggested_owned);
+
+    // 3. POST /board/workers/spawn: 409 when 0 models loaded, 409 when requested model unloaded, 400 on bad params!
+    {
+        const b_no_model = "{\"prompt\":\"audit codebase\"}";
+        const req = try std.fmt.allocPrint(a, "POST /board/workers/spawn HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, b_no_model.len, b_no_model });
+        defer a.free(req);
+        const resp = try sendRawHttp(a, p, req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 409 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "no_model_loaded") != null);
+    }
+    hstate.has_loaded.store(true, .release);
+    {
+        const b_unloaded = "{\"prompt\":\"audit\",\"model\":\"Other-Unloaded\"}";
+        const req = try std.fmt.allocPrint(a, "POST /board/workers/spawn HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, b_unloaded.len, b_unloaded });
+        defer a.free(req);
+        const resp = try sendRawHttp(a, p, req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 409 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "model_not_loaded") != null);
+    }
+    for ([_][]const u8{
+        "{\"prompt\":\"x\",\"access\":\"read_only\",\"worktree\":true}",
+        "{\"prompt\":\"x\",\"cwd\":\"../outside\"}",
+        "{\"prompt\":\"x\",\"max_turns\":0}",
+        "{\"prompt\":\"x\",\"max_turns\":257}",
+        "{\"prompt\":\"x\",\"compact_threshold_pct\":49}",
+        "{\"prompt\":\"x\",\"compact_threshold_pct\":99}",
+    }) |bad_body| {
+        const req = try std.fmt.allocPrint(a, "POST /board/workers/spawn HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, bad_body.len, bad_body });
+        defer a.free(req);
+        const resp = try sendRawHttp(a, p, req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 "));
+    }
+
+    // 4. Valid spawn uses loaded default model + server.board defaults + posts initial brief to board as @<name>!
+    {
+        const body = try std.fmt.allocPrint(a, "{{\"prompt\":\"check pkg\",\"name\":\"{s}\",\"cwd\":\"pkg\"}}", .{suggested_owned});
+        defer a.free(body);
+        const req = try std.fmt.allocPrint(a, "POST /board/workers/spawn HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, body.len, body });
+        defer a.free(req);
+        const resp = try sendRawHttp(a, p, req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+        const jb = resp[std.mem.indexOf(u8, resp, "\r\n\r\n").? + 4 ..];
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, jb, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(suggested_owned, parsed.value.object.get("name").?.string);
+        try std.testing.expectEqualStrings("Primary-Loaded-4bpw", parsed.value.object.get("model").?.string);
+        try std.testing.expectEqualStrings("read_only", parsed.value.object.get("access_mode").?.string);
+        try std.testing.expectEqualStrings("pkg", parsed.value.object.get("cwd_rel").?.string);
+        try std.testing.expectEqual(@as(i64, 65_536), parsed.value.object.get("max_context_tokens").?.integer);
+        try std.testing.expectEqual(@as(i64, 88), parsed.value.object.get("compact_threshold_pct").?.integer);
+    }
+
+    // Wait for worker turn to finish, then verify board message was posted as `@<name> check pkg`.
+    {
+        const st = try srv.ctx.pool.status(suggested_owned, 3000, 10, null);
+        defer a.free(st);
+        const r_msgs = try std.fmt.allocPrint(a, "GET /board/messages?since=0 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\n\r\n", .{p});
+        defer a.free(r_msgs);
+        const resp_m = try sendRawHttp(a, p, r_msgs);
+        defer a.free(resp_m);
+        try std.testing.expect(std.mem.indexOf(u8, resp_m, suggested_owned) != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp_m, "check pkg") != null);
+        // Because the brief was posted BEFORE `launch()`, worker's initial board cursor already includes it!
+        const w_spawned = srv.ctx.pool.findWorker(suggested_owned) orelse return error.TestUnexpectedResult;
+        defer w_spawned.release();
+        try std.testing.expect(w_spawned.native.?.last_seen_board_seq >= 1);
+    }
+
+    // 5. GET /board/workers returns enriched top-level `fast_model` + `workspace_root` + enriched per-worker telemetry!
+    {
+        const req = try std.fmt.allocPrint(a, "GET /board/workers HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\n\r\n", .{p});
+        defer a.free(req);
+        const resp = try sendRawHttp(a, p, req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+        const jb = resp[std.mem.indexOf(u8, resp, "\r\n\r\n").? + 4 ..];
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, jb, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings(root_real, obj.get("workspace_root").?.string);
+        const fm = obj.get("fast_model").?.object;
+        try std.testing.expectEqualStrings("Fast-Mini-4bpw", fm.get("configured").?.string);
+        try std.testing.expectEqualStrings("Fast-Mini-4bpw", fm.get("active").?.string);
+        try std.testing.expectEqualStrings("explicit_loaded", fm.get("mode").?.string);
+        const w0 = obj.get("workers").?.array.items[0].object;
+        try std.testing.expectEqualStrings("Primary-Loaded-4bpw", w0.get("model").?.string);
+        try std.testing.expectEqualStrings("read_only", w0.get("access_mode").?.string);
+        try std.testing.expectEqualStrings("pkg", w0.get("cwd_rel").?.string);
+        try std.testing.expectEqual(@as(i64, 65_536), w0.get("max_context_tokens").?.integer);
+        try std.testing.expectEqual(@as(i64, 88), w0.get("compact_threshold_pct").?.integer);
+        try std.testing.expect(w0.get("ctx_pct") != null);
+        try std.testing.expect(w0.get("compactions") != null);
+        try std.testing.expect(w0.get("compacting") != null);
+        try std.testing.expect(w0.get("stall_sec") != null);
+    }
+
+    // 6. Pause, compact, delete-refused-while-paused (409), resume (via /pause resume:true), abort-all, delete ended!
+    {
+        const bp = try std.fmt.allocPrint(a, "{{\"worker_id\":\"{s}\"}}", .{suggested_owned});
+        defer a.free(bp);
+        const r_pause = try std.fmt.allocPrint(a, "POST /board/workers/pause HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, bp.len, bp });
+        defer a.free(r_pause);
+        const resp_p = try sendRawHttp(a, p, r_pause);
+        defer a.free(resp_p);
+        try std.testing.expect(std.mem.startsWith(u8, resp_p, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp_p, "\"paused\":true") != null);
+
+        const r_compact = try std.fmt.allocPrint(a, "POST /board/workers/compact HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, bp.len, bp });
+        defer a.free(r_compact);
+        const resp_c = try sendRawHttp(a, p, r_compact);
+        defer a.free(resp_c);
+        try std.testing.expect(std.mem.startsWith(u8, resp_c, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp_c, "\"queued\":true") != null);
+
+        // Delete refuses paused worker with 409 Conflict!
+        const r_del_active = try std.fmt.allocPrint(a, "POST /board/workers/delete HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, bp.len, bp });
+        defer a.free(r_del_active);
+        const resp_da = try sendRawHttp(a, p, r_del_active);
+        defer a.free(resp_da);
+        try std.testing.expect(std.mem.startsWith(u8, resp_da, "HTTP/1.1 409 "));
+
+        // Ergonomic resume via POST /board/workers/pause with resume:true
+        const bres = try std.fmt.allocPrint(a, "{{\"worker_id\":\"{s}\",\"resume\":true}}", .{suggested_owned});
+        defer a.free(bres);
+        const r_res = try std.fmt.allocPrint(a, "POST /board/workers/pause HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, bres.len, bres });
+        defer a.free(r_res);
+        const resp_res = try sendRawHttp(a, p, r_res);
+        defer a.free(resp_res);
+        try std.testing.expect(std.mem.startsWith(u8, resp_res, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp_res, "\"resumed\":true") != null);
+
+        // Dedicated POST /board/workers/resume endpoint: 409 when not paused, 200 after pause, 401/403/405 gated!
+        const st_wait = try srv.ctx.pool.status(suggested_owned, 3000, 10, null);
+        defer a.free(st_wait);
+        const r_res_409 = try std.fmt.allocPrint(a, "POST /board/workers/resume HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, bp.len, bp });
+        defer a.free(r_res_409);
+        const resp_r409 = try sendRawHttp(a, p, r_res_409);
+        defer a.free(resp_r409);
+        try std.testing.expect(std.mem.startsWith(u8, resp_r409, "HTTP/1.1 409 "));
+
+        const resp_p2 = try sendRawHttp(a, p, r_pause);
+        defer a.free(resp_p2);
+        try std.testing.expect(std.mem.startsWith(u8, resp_p2, "HTTP/1.1 200 "));
+
+        const resp_r200 = try sendRawHttp(a, p, r_res_409);
+        defer a.free(resp_r200);
+        try std.testing.expect(std.mem.startsWith(u8, resp_r200, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp_r200, "\"resumed\":true") != null);
+
+        const r_res_401 = try std.fmt.allocPrint(a, "POST /board/workers/resume HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, bp.len, bp });
+        defer a.free(r_res_401);
+        const resp_r401 = try sendRawHttp(a, p, r_res_401);
+        defer a.free(resp_r401);
+        try std.testing.expect(std.mem.startsWith(u8, resp_r401, "HTTP/1.1 401 "));
+
+        const r_res_405 = try std.fmt.allocPrint(a, "GET /board/workers/resume HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\n\r\n", .{p});
+        defer a.free(r_res_405);
+        const resp_r405 = try sendRawHttp(a, p, r_res_405);
+        defer a.free(resp_r405);
+        try std.testing.expect(std.mem.startsWith(u8, resp_r405, "HTTP/1.1 405 "));
+
+        // Emergency stop all via POST /board/workers/abort-all
+        const r_ab = try std.fmt.allocPrint(a, "POST /board/workers/abort-all HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\nContent-Length: 0\r\n\r\n", .{p});
+        defer a.free(r_ab);
+        const resp_ab = try sendRawHttp(a, p, r_ab);
+        defer a.free(resp_ab);
+        try std.testing.expect(std.mem.startsWith(u8, resp_ab, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp_ab, "\"aborted\":1") != null);
+
+        // Bulk delete ended workers while keeping board messages intact!
+        const b_end = "{\"target\":\"ended\"}";
+        const r_del = try std.fmt.allocPrint(a, "POST /board/workers/delete HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, b_end.len, b_end });
+        defer a.free(r_del);
+        const resp_del = try sendRawHttp(a, p, r_del);
+        defer a.free(resp_del);
+        try std.testing.expect(std.mem.startsWith(u8, resp_del, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp_del, "\"deleted\":1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp_del, "\"remaining\":0") != null);
+
+        // Board messages are still intact after deleting workers!
+        const r_msgs2 = try std.fmt.allocPrint(a, "GET /board/messages?since=0 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer fleet-key\r\n\r\n", .{p});
+        defer a.free(r_msgs2);
+        const resp_m2 = try sendRawHttp(a, p, r_msgs2);
+        defer a.free(resp_m2);
+        try std.testing.expect(std.mem.indexOf(u8, resp_m2, "check pkg") != null);
+    }
+
+    // 7. legacy_tools=true advertises legacy tools in tools/list.
+    {
+        const leg_srv = try HttpMcpServer.start(a, io, .{
+            .listen_port = 0,
+            .sushi_url = mock_url,
+            .mcp_root = null,
+            .legacy_tools = true,
+        });
+        defer leg_srv.stopAndDeinit();
+        const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+        const req = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ leg_srv.port(), body.len, body });
+        defer a.free(req);
+        const resp = try sendRawHttp(a, leg_srv.port(), req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"board_post\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"list_models\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"agent_spawn\"") == null);
     }
 }

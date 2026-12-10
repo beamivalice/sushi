@@ -3,6 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const json_text = @import("../text/json_text.zig");
 const mcp_http = @import("http_client.zig");
+const worker_tools = @import("worker_tools.zig");
 const posix = std.posix;
 const sut = @import("stdio.zig");
 const ChatMessage = sut.ChatMessage;
@@ -11,6 +12,8 @@ const MaxTurnsParse = sut.MaxTurnsParse;
 const McpOptions = sut.McpOptions;
 const Responder = sut.Responder;
 const ServerCtx = sut.ServerCtx;
+const minimal_tools = sut.minimal_tools;
+const minimal_direct_tools = sut.minimal_direct_tools;
 const builtin_tools = sut.builtin_tools;
 const direct_only_tools = sut.direct_only_tools;
 const dispatchJsonRpcLineSync = sut.dispatchJsonRpcLineSync;
@@ -1819,5 +1822,237 @@ test "mcp_stdio: dispatchJsonRpcLineSync never drops a JSON-RPC request id into 
         var parsed = try std.json.parseFromSlice(std.json.Value, a, long_line, .{});
         defer parsed.deinit();
         try std.testing.expectEqualStrings(long_id[1 .. long_id.len - 1], parsed.value.object.get("id").?.string);
+    }
+}
+
+test "mcp_stdio: 1.10 minimal 2-tool interface (board + fleet) schemas, worker isolation, all actions, and legacy dispatch" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. CLI flag parsing for `--mcp-legacy-tools`.
+    {
+        const opts_default = try parseOptions(&.{ "--url", "http://127.0.0.1:12345" });
+        try std.testing.expect(!opts_default.legacy_tools);
+        const opts_legacy = try parseOptions(&.{ "--url", "http://127.0.0.1:12345", "--mcp-legacy-tools" });
+        try std.testing.expect(opts_legacy.legacy_tools);
+    }
+
+    // 2. Default tools/list exposes EXACTLY 2 lean tools (`board`, `fleet`); direct-only exposes ONLY `board`.
+    {
+        const full_json = try formatToolsListJson(a, &minimal_tools);
+        defer a.free(full_json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, full_json, .{});
+        defer parsed.deinit();
+        const tools = parsed.value.object.get("tools").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), tools.len);
+        try std.testing.expectEqualStrings("board", tools[0].object.get("name").?.string);
+        try std.testing.expectEqualStrings("fleet", tools[1].object.get("name").?.string);
+
+        const direct_json = try formatToolsListJson(a, minimal_direct_tools);
+        defer a.free(direct_json);
+        var dp = try std.json.parseFromSlice(std.json.Value, a, direct_json, .{});
+        defer dp.deinit();
+        const dtools = dp.value.object.get("tools").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), dtools.len);
+        try std.testing.expectEqualStrings("board", dtools[0].object.get("name").?.string);
+
+        // Hard security invariant: native worker OpenAI tool schemas NEVER expose `fleet`!
+        var worker_schema: std.ArrayList(u8) = .empty;
+        defer worker_schema.deinit(a);
+        try worker_tools.appendToolsJson(a, &worker_schema, worker_tools.ToolAllowlist.parse(null, true));
+        try std.testing.expect(std.mem.indexOf(u8, worker_schema.items, "\"fleet\"") == null);
+    }
+
+    // 3. Spin up loopback mock server answering `/v1/models` and `/v1/chat/completions`.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(listen_raw >= 0);
+    const listen_fd: posix.socket_t = @intCast(listen_raw);
+    defer _ = std.c.close(listen_fd);
+    const one: c_int = 1;
+    _ = std.c.setsockopt(listen_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var baddr: posix.sockaddr.in = .{ .family = posix.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(listen_fd, @ptrCast(&baddr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(listen_fd, 16));
+    var bound: posix.sockaddr.in = undefined;
+    var blen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listen_fd, @ptrCast(&bound), &blen));
+    const mock_port = std.mem.bigToNative(u16, bound.port);
+
+    const MockSrv = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]posix.pollfd{.{ .fd = self.lfd, .events = posix.POLL.IN, .revents = 0 }};
+                if (std.c.poll(&pfd, 1, 20) <= 0) continue;
+                const cfd_raw = std.c.accept(self.lfd, null, null);
+                if (cfd_raw < 0) continue;
+                const cfd: posix.socket_t = @intCast(cfd_raw);
+                defer _ = std.c.close(cfd);
+                var buf: [8192]u8 = undefined;
+                const n = std.c.read(cfd, &buf, buf.len);
+                const req = if (n > 0) buf[0..@intCast(n)] else "";
+                if (std.mem.indexOf(u8, req, "GET /v1/models") != null) {
+                    const body = "{\"object\":\"list\",\"data\":[{\"id\":\"mock-4bpw\",\"loaded\":true,\"max_model_len\":65536}]}";
+                    var hbuf: [256]u8 = undefined;
+                    const hdr = std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch continue;
+                    _ = std.c.write(cfd, hdr.ptr, hdr.len);
+                    _ = std.c.write(cfd, body.ptr, body.len);
+                } else {
+                    const sse =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":10}}\n\n" ++
+                        "data: [DONE]\n\n";
+                    var hbuf: [256]u8 = undefined;
+                    const hdr = std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{sse.len}) catch continue;
+                    _ = std.c.write(cfd, hdr.ptr, hdr.len);
+                    _ = std.c.write(cfd, sse.ptr, sse.len);
+                }
+            }
+        }
+    };
+    var mock = MockSrv{ .lfd = listen_fd };
+    const mt = try std.Thread.spawn(.{}, MockSrv.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        mt.join();
+    }
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock_port});
+    defer a.free(url);
+
+    // 4. `fleet` is strictly rejected when `allow_files == false`.
+    {
+        var restricted = try ServerCtx.init(a, io, url, "", null, minimal_direct_tools, false, null);
+        defer restricted.deinit();
+        var cs: mcp_http.CancelSlot = .{};
+        const r = (try dispatchJsonRpcLineSync(&restricted, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"status\"}}}", &cs)).?;
+        defer a.free(r);
+        try expectContains(r, "-32602", "restricted_fleet_refused");
+    }
+
+    // 5. Full `board` + `fleet` 2-tool dispatch + backwards-compatible legacy tool dispatch on minimal ServerCtx!
+    var ctx = try ServerCtx.init(a, io, url, root_real, null, &minimal_tools, true, null);
+    defer ctx.deinit();
+    ctx.attachBoardHooks();
+    var cs: mcp_http.CancelSlot = .{};
+
+    // `board` post x3 -> `board` read with `seqs: [1, 3]` -> `board` wait with `mentions_only: true`.
+    {
+        const p1 = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"board\",\"arguments\":{\"action\":\"post\",\"agent\":\"alice\",\"text\":\"first\"}}}", &cs)).?;
+        defer a.free(p1);
+        try expectContains(p1, "\"isError\":false", "board:post1");
+        const p2 = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"board\",\"arguments\":{\"action\":\"post\",\"agent\":\"bob\",\"text\":\"second\"}}}", &cs)).?;
+        defer a.free(p2);
+        try expectContains(p2, "\"isError\":false", "board:post2");
+        const p3 = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"board\",\"arguments\":{\"action\":\"post\",\"agent\":\"alice\",\"text\":\"@coordinator third\"}}}", &cs)).?;
+        defer a.free(p3);
+        try expectContains(p3, "\"isError\":false", "board:post3");
+
+        const r_seqs = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"board\",\"arguments\":{\"action\":\"read\",\"seqs\":[1,3]}}}", &cs)).?;
+        defer a.free(r_seqs);
+        try expectContains(r_seqs, "\"isError\":false", "board:read_seqs");
+        try expectContains(r_seqs, "first", "board:read_seqs_1");
+        try expectContains(r_seqs, "third", "board:read_seqs_3");
+        try std.testing.expect(std.mem.indexOf(u8, r_seqs, "second") == null);
+
+        const r_wait = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"board\",\"arguments\":{\"action\":\"wait\",\"since\":0,\"mentions_only\":true,\"timeout_ms\":100}}}", &cs)).?;
+        defer a.free(r_wait);
+        try expectContains(r_wait, "\"isError\":false", "board:wait");
+        try expectContains(r_wait, "\\\"timed_out\\\":false", "board:wait_woke_on_coordinator");
+
+        // Empty `agent: ""` or `mention: ""` with `mentions_only: true` MUST default to `@coordinator`
+        // (and NOT fall back to waking on arbitrary non-coordinator posts)!
+        const p4 = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"board\",\"arguments\":{\"action\":\"post\",\"agent\":\"bob\",\"text\":\"no mention here\"}}}", &cs)).?;
+        defer a.free(p4);
+        const w_empty_agent = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"tools/call\",\"params\":{\"name\":\"board\",\"arguments\":{\"action\":\"wait\",\"since\":3,\"mentions_only\":true,\"agent\":\"\",\"timeout_ms\":30}}}", &cs)).?;
+        defer a.free(w_empty_agent);
+        try expectContains(w_empty_agent, "\\\"timed_out\\\":true", "board:wait_empty_agent_filters");
+        const w_empty_mention = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":53,\"method\":\"tools/call\",\"params\":{\"name\":\"board\",\"arguments\":{\"action\":\"wait\",\"since\":3,\"mentions_only\":true,\"mention\":\"\",\"timeout_ms\":30}}}", &cs)).?;
+        defer a.free(w_empty_mention);
+        try expectContains(w_empty_mention, "\\\"timed_out\\\":true", "board:wait_empty_mention_filters");
+    }
+
+    // `fleet` models, spawn (with explicit model discovering max_model_len=65536), status, steer, budget, compact, pause, resume, log, abort, delete!
+    {
+        const fm = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"models\"}}}", &cs)).?;
+        defer a.free(fm);
+        try expectContains(fm, "\"isError\":false", "fleet:models");
+        try expectContains(fm, "mock-4bpw", "fleet:models_id");
+
+        const fsp = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"spawn\",\"name\":\"scout\",\"model\":\"mock-4bpw\",\"prompt\":\"scan\",\"preset\":\"researcher\",\"compact_at\":85}}}", &cs)).?;
+        defer a.free(fsp);
+        try expectContains(fsp, "\"isError\":false", "fleet:spawn");
+        try expectContains(fsp, "read_only", "fleet:spawn_ro");
+
+        const fst = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"status\",\"target\":\"scout\",\"wait_ms\":3000}}}", &cs)).?;
+        defer a.free(fst);
+        try expectContains(fst, "\"isError\":false", "fleet:status");
+        try expectContains(fst, "\\\"max_context_tokens\\\":65536", "fleet:spawn_discovered_max_ctx");
+
+        const fstr = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"steer\",\"target\":\"scout\",\"text\":\"continue\"}}}", &cs)).?;
+        defer a.free(fstr);
+        try expectContains(fstr, "\"isError\":false", "fleet:steer");
+        const fst2 = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":131,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"status\",\"target\":\"scout\",\"wait_ms\":3000}}}", &cs)).?;
+        defer a.free(fst2);
+
+        const fbud = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"budget\",\"target\":\"scout\",\"delta\":16}}}", &cs)).?;
+        defer a.free(fbud);
+        try expectContains(fbud, "\"isError\":false", "fleet:budget");
+
+        const fpau = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"pause\",\"target\":\"scout\"}}}", &cs)).?;
+        defer a.free(fpau);
+        try expectContains(fpau, "\\\"paused\\\":true", "fleet:pause");
+
+        const fcmp = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"compact\",\"target\":\"scout\"}}}", &cs)).?;
+        defer a.free(fcmp);
+        try expectContains(fcmp, "\\\"queued\\\":true", "fleet:compact");
+
+        const fres = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"resume\",\"target\":\"scout\"}}}", &cs)).?;
+        defer a.free(fres);
+        try expectContains(fres, "\\\"resumed\\\":true", "fleet:resume");
+        const fst3 = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":171,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"status\",\"target\":\"scout\",\"wait_ms\":3000}}}", &cs)).?;
+        defer a.free(fst3);
+
+        const flog = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"log\",\"target\":\"scout\",\"limit\":20}}}", &cs)).?;
+        defer a.free(flog);
+        try expectContains(flog, "\"isError\":false", "fleet:log");
+
+        // Delete refuses live worker; abort target="all" terminates it; delete target="ended" removes it!
+        const fdel_err = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"delete\",\"target\":\"scout\"}}}", &cs)).?;
+        defer a.free(fdel_err);
+        try expectContains(fdel_err, "\"isError\":true", "fleet:delete_active_refused");
+
+        const fab = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"abort\",\"target\":\"all\"}}}", &cs)).?;
+        defer a.free(fab);
+        try expectContains(fab, "\\\"aborted\\\":1", "fleet:abort_all");
+
+        const fdel = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet\",\"arguments\":{\"action\":\"delete\",\"target\":\"ended\"}}}", &cs)).?;
+        defer a.free(fdel);
+        try expectContains(fdel, "\\\"deleted\\\":1", "fleet:delete_ended");
+    }
+
+    // 6. Legacy tool names (`board_post`, `agent_spawn`, `agent_status`, `agent_abort`) STILL dispatch cleanly
+    //    even when ServerCtx advertises ONLY the 2-tool `minimal_tools` surface!
+    {
+        const leg_post = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"coordinator\",\"text\":\"legacy ok\"}}}", &cs)).?;
+        defer a.free(leg_post);
+        try expectContains(leg_post, "\"isError\":false", "legacy:board_post");
+
+        const leg_sp = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"legw\",\"prompt\":\"hi\",\"model\":\"mock-4bpw\"}}}", &cs)).?;
+        defer a.free(leg_sp);
+        try expectContains(leg_sp, "\"isError\":false", "legacy:agent_spawn");
+
+        const leg_st = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"legw\",\"wait_ms\":3000}}}", &cs)).?;
+        defer a.free(leg_st);
+        try expectContains(leg_st, "\"isError\":false", "legacy:agent_status");
+
+        const leg_ab = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_abort\",\"arguments\":{\"worker_id\":\"legw\",\"terminate\":true}}}", &cs)).?;
+        defer a.free(leg_ab);
+        try expectContains(leg_ab, "\"isError\":false", "legacy:agent_abort");
     }
 }

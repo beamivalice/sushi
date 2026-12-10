@@ -408,6 +408,37 @@ pub const Board = struct {
         return out.toOwnedSlice(allocator);
     }
 
+    /// Returns stored messages whose `seq` appears in `seqs`, oldest first (missing/evicted seqs skipped).
+    pub fn readSeqsJson(self: *Board, allocator: std.mem.Allocator, seqs: []const u64) ![]u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.print(allocator, "{{\"head\":{d},\"clear_gen\":{d},\"messages\":[", .{
+            self.head_seq,
+            self.clear_gen,
+        });
+        var emitted: usize = 0;
+        var it = self.messages.iterator();
+        while (it.next()) |m| {
+            var wanted = false;
+            for (seqs) |s| {
+                if (m.seq == s) {
+                    wanted = true;
+                    break;
+                }
+            }
+            if (!wanted) continue;
+            if (emitted >= MAX_READ_LIMIT) break;
+            if (emitted > 0) try out.append(allocator, ',');
+            try appendMessageJson(allocator, &out, m);
+            emitted += 1;
+        }
+        try out.appendSlice(allocator, "]}");
+        return out.toOwnedSlice(allocator);
+    }
+
     /// Long-polls at 0% CPU until a message after `since` mentions `mention_opt` (or `@all`;
     /// `@only-actives`/`@only-idlers` match only a wait naming that group),
     /// the deadline expires, `cancel_slot` fires, or the board shuts down.

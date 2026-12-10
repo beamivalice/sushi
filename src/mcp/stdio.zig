@@ -20,6 +20,7 @@ const mcp_board = @import("board.zig");
 const mcp_http = @import("http_client.zig");
 const native_worker = @import("native_worker.zig");
 const worker_pool = @import("worker_pool.zig");
+const worker_types = @import("worker_types.zig");
 
 pub const MAX_REQUEST_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ACTIVE_WORKERS: usize = 64;
@@ -33,6 +34,8 @@ pub const McpOptions = struct {
     url: []const u8 = "http://127.0.0.1:12345",
     root: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
+    /// When true, advertise the full legacy 14-tool list in `tools/list` instead of the lean 2-tool (`board` + `fleet`) surface.
+    legacy_tools: bool = false,
 };
 
 pub const Responder = struct {
@@ -348,8 +351,35 @@ pub const ServerCtx = struct {
         );
     }
 
+    fn toolsSliceMatches(a: []const ToolDef, b: []const ToolDef) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| {
+            if (!std.mem.eql(u8, x.name, y.name)) return false;
+        }
+        return true;
+    }
+
+    fn isStandardToolTable(tools: []const ToolDef) bool {
+        return toolsSliceMatches(tools, &minimal_tools) or
+            toolsSliceMatches(tools, minimal_direct_tools) or
+            toolsSliceMatches(tools, &builtin_tools) or
+            toolsSliceMatches(tools, direct_only_tools);
+    }
+
     pub fn findTool(self: *const ServerCtx, name: []const u8) ?ToolDef {
         for (self.tools) |tool| {
+            if (std.mem.eql(u8, tool.name, name)) return tool;
+        }
+        // Maintain backwards-compatible `tools/call` dispatch across both the lean 2-tool surface
+        // (`board`, `fleet`) and legacy tool names (`board_*`, `agent_*`, `list_models`, `server_status`, `chat`)
+        // while strictly enforcing `self.allow_files` so `fleet` and `agent_*` are NEVER callable without `--mcp-root`.
+        if (!isStandardToolTable(self.tools)) return null;
+        const min_set = if (self.allow_files) minimal_tools[0..] else minimal_direct_tools;
+        for (min_set) |tool| {
+            if (std.mem.eql(u8, tool.name, name)) return tool;
+        }
+        const leg_set = if (self.allow_files) builtin_tools[0..] else direct_only_tools;
+        for (leg_set) |tool| {
             if (std.mem.eql(u8, tool.name, name)) return tool;
         }
         return null;
@@ -447,6 +477,27 @@ pub const ServerCtx = struct {
 };
 
 // ── Extensible Tool Registry ────────────────────────────────────────────
+
+/// Default lean 2-tool MCP interface (~80% smaller schema footprint, clean privilege split):
+/// - `board`: all members (`post`, `read`, `wait`).
+/// - `fleet`: admin/coordinator ONLY (never exposed to native workers or when `--mcp-root` is unset).
+pub const minimal_tools = [_]ToolDef{
+    .{
+        .name = "board",
+        .description = "Shared message board: post messages (auto-routing @name/@all/@only-actives/@only-idlers), read messages (by since or seqs), or long-poll wait at 0% CPU.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"post\",\"read\",\"wait\"],\"description\":\"Board operation to perform.\"},\"agent\":{\"type\":\"string\",\"description\":\"Sender or wait identity (for post, defaults to 'coordinator').\"},\"text\":{\"type\":\"string\",\"description\":\"Message body for action='post' (include @name, @all, @only-actives, or @only-idlers).\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"auto\",\"steer\",\"follow_up\",\"none\"],\"default\":\"auto\",\"description\":\"Notification delivery mode for action='post'.\"},\"notify\":{\"type\":\"boolean\",\"default\":true,\"description\":\"Set false as shorthand for delivery='none' on action='post'.\"},\"since\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,\"description\":\"Return/wait for messages with seq > since.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":20,\"description\":\"Maximum messages to return (1..100).\"},\"seqs\":{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":1},\"description\":\"Specific message sequence numbers to fetch for action='read'.\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":30000,\"default\":30000,\"description\":\"Maximum wait duration in ms for action='wait' (0..30000).\"},\"mention\":{\"type\":\"string\",\"description\":\"Target agent name to wake for on action='wait'.\"},\"mentions_only\":{\"type\":\"boolean\",\"default\":false,\"description\":\"For action='wait', when true and mention is omitted, wake only for @<agent> (default @coordinator) or @all.\"}}}",
+        .handler = handleBoardTool,
+    },
+    .{
+        .name = "fleet",
+        .description = "Admin/coordinator fleet control: status, models, spawn confined workers (RO/RW, presets, optional git worktree), steer, budget, compact, pause, resume, abort, delete, and log.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"models\",\"spawn\",\"steer\",\"budget\",\"compact\",\"pause\",\"resume\",\"abort\",\"delete\",\"log\"],\"description\":\"Fleet management action.\"},\"target\":{\"type\":\"string\",\"description\":\"Worker id or name (or 'all' for abort, 'ended' for delete; omit for status list).\"},\"prompt\":{\"type\":\"string\",\"description\":\"Initial task brief for action='spawn'.\"},\"name\":{\"type\":\"string\",\"description\":\"Optional worker name for action='spawn' (auto-generated <adj>-<noun>-<seq> when omitted).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model id for action='spawn'.\"},\"access\":{\"type\":\"string\",\"enum\":[\"read_only\",\"full_access\"],\"description\":\"Server-enforced access tier for action='spawn' (read_only blocks edit_file/bash).\"},\"preset\":{\"type\":\"string\",\"enum\":[\"coder\",\"reviewer\",\"researcher\"],\"description\":\"Optional project-agnostic role preset for action='spawn'.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Optional workspace-confined subdirectory for action='spawn'.\"},\"worktree\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Create an isolated git worktree under .sushi-worktrees/<name> (full_access only).\"},\"max_turns\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":512,\"description\":\"Per-burst turn budget (1..256 on spawn; 1..512 on budget).\"},\"compact_at\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":98,\"description\":\"Auto-compaction threshold % for action='spawn' (0=off or 50..98, default 90).\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional reasoning effort for action='spawn'.\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist for action='spawn'.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override for action='spawn'.\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt for action='spawn'.\"},\"text\":{\"type\":\"string\",\"description\":\"Steer or follow-up message text for action='steer'.\"},\"interrupt\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Interrupt active turn immediately before steering on action='steer'.\"},\"follow_up\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Queue as follow-up instead of mid-turn steer on action='steer'.\"},\"delta\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":512,\"description\":\"Turns to add on action='budget' (mutually exclusive with max_turns).\"},\"resume\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Wake idle worker after updating budget on action='budget'.\"},\"terminate\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Permanently stop and join worker on action='abort'.\"},\"wait_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":30000,\"description\":\"Wait up to 30000 ms on action='status'.\"},\"max_events\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":64,\"default\":20,\"description\":\"Max recent events on action='status'.\"},\"category\":{\"type\":\"string\",\"enum\":[\"all\",\"lifecycle\",\"thinking\",\"assistant\",\"tool\",\"board\",\"usage\"],\"default\":\"all\",\"description\":\"Category filter for action='log'.\"},\"since\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,\"description\":\"Return log entries with seq > since on action='log'.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":512,\"default\":200,\"description\":\"Max log entries on action='log'.\"}}}",
+        .handler = handleFleetTool,
+    },
+};
+
+/// Minimal direct-only subset (no `fleet` tool when `--mcp-root` is unset).
+pub const minimal_direct_tools: []const ToolDef = minimal_tools[0..1];
 
 pub const builtin_tools = [_]ToolDef{
     .{
@@ -1392,7 +1443,7 @@ fn parseSamplingU32(
 
 /// Parses the optional `agent_spawn` sampling overrides, rejecting NaN/Inf, wrong types,
 /// and out-of-range values with a precise message in `err_buf`.
-fn parseSamplingParams(
+pub fn parseSamplingParams(
     allocator: std.mem.Allocator,
     args: std.json.ObjectMap,
     err_buf: *std.ArrayList(u8),
@@ -1427,13 +1478,80 @@ pub fn parseMaxTurnsArg(args: std.json.ObjectMap) MaxTurnsParse {
     }
 }
 
-fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
+pub const CompactThresholdParse = union(enum) {
+    ok: ?u8,
+    err: []const u8,
+};
+
+/// Parses optional `compact_threshold_pct` or `compact_at` (`0` = off, or `50..98`).
+pub fn parseCompactThresholdArg(args: std.json.ObjectMap) CompactThresholdParse {
+    const v = args.get("compact_threshold_pct") orelse args.get("compact_at") orelse return .{ .ok = null };
+    switch (v) {
+        .null => return .{ .ok = null },
+        .integer => |n| {
+            const pct = std.math.cast(u8, n) orelse return .{ .err = "'compact_threshold_pct' must be 0 or an integer in 50..98" };
+            if (!worker_types.isValidCompactThresholdPct(pct)) {
+                return .{ .err = "'compact_threshold_pct' must be 0 or an integer in 50..98" };
+            }
+            return .{ .ok = pct };
+        },
+        else => return .{ .err = "'compact_threshold_pct' must be 0 or an integer in 50..98" },
+    }
+}
+
+pub const AccessModeParse = union(enum) {
+    ok: ?worker_types.AccessMode,
+    err: []const u8,
+};
+
+/// Parses optional `access` or `access_mode` (`"read_only"`/`"ro"` or `"full_access"`/`"rw"`).
+pub fn parseAccessModeArg(args: std.json.ObjectMap) AccessModeParse {
+    const v = args.get("access") orelse args.get("access_mode") orelse return .{ .ok = null };
+    switch (v) {
+        .null => return .{ .ok = null },
+        .string => |s| {
+            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+            if (trimmed.len == 0) return .{ .ok = null };
+            const parsed = worker_types.AccessMode.parse(trimmed) orelse
+                return .{ .err = "'access' must be 'read_only' or 'full_access'" };
+            return .{ .ok = parsed };
+        },
+        else => return .{ .err = "'access' must be 'read_only' or 'full_access'" },
+    }
+}
+
+pub const PresetParse = union(enum) {
+    ok: ?worker_pool.RolePreset,
+    err: []const u8,
+};
+
+/// Parses optional project-agnostic `preset` (`"coder"`, `"reviewer"`, `"researcher"`).
+pub fn parsePresetArg(args: std.json.ObjectMap) PresetParse {
+    const v = args.get("preset") orelse return .{ .ok = null };
+    switch (v) {
+        .null => return .{ .ok = null },
+        .string => |s| {
+            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+            if (trimmed.len == 0) return .{ .ok = null };
+            const parsed = worker_pool.RolePreset.parse(trimmed) orelse
+                return .{ .err = "'preset' must be one of: coder, reviewer, researcher" };
+            return .{ .ok = parsed };
+        },
+        else => return .{ .err = "'preset' must be one of: coder, reviewer, researcher" },
+    }
+}
+
+fn spawnWorkerFromArgs(
+    ctx: *ServerCtx,
+    resp_out: Responder,
+    args: std.json.ObjectMap,
+    cancel_slot: *mcp_http.CancelSlot,
+    default_access: ?worker_types.AccessMode,
+    query_model_max_context: bool,
+    tool_label: []const u8,
+) void {
     const a = ctx.allocator;
     ctx.attachBoardHooks();
-    const args = args_opt orelse {
-        resp_out.sendToolText("Missing arguments object ('prompt' is required)", true);
-        return;
-    };
     const prompt = getOptString(args, "prompt") orelse {
         resp_out.sendToolText("'prompt' must be a non-empty string", true);
         return;
@@ -1458,25 +1576,81 @@ fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Ob
             return;
         },
     }
+
+    var compact_pct: u8 = worker_types.DEFAULT_COMPACT_THRESHOLD_PCT;
+    switch (parseCompactThresholdArg(args)) {
+        .ok => |p| if (p) |v| {
+            compact_pct = v;
+        },
+        .err => |msg| {
+            resp_out.sendToolText(msg, true);
+            return;
+        },
+    }
+
+    var preset: ?worker_pool.RolePreset = null;
+    switch (parsePresetArg(args)) {
+        .ok => |p| preset = p,
+        .err => |msg| {
+            resp_out.sendToolText(msg, true);
+            return;
+        },
+    }
+
+    var access_mode: ?worker_types.AccessMode = null;
+    switch (parseAccessModeArg(args)) {
+        .ok => |m| access_mode = m,
+        .err => |msg| {
+            resp_out.sendToolText(msg, true);
+            return;
+        },
+    }
+    if (access_mode == null and preset == null) access_mode = default_access;
+
+    var worktree = false;
+    if (args.get("worktree")) |wv| {
+        switch (wv) {
+            .null => {},
+            .bool => |b| worktree = b,
+            else => {
+                resp_out.sendToolText("'worktree' must be a boolean", true);
+                return;
+            },
+        }
+    }
+
     const res_json = ctx.pool.spawn(.{
         .prompt = prompt,
         .name = getOptString(args, "name"),
         .cwd = getOptString(args, "cwd"),
         .model = getOptString(args, "model"),
         .tools = getOptString(args, "tools"),
+        .access_mode = access_mode,
+        .preset = preset,
+        .worktree = worktree,
         .thinking = getOptString(args, "thinking"),
         .system_prompt = getOptString(args, "system_prompt"),
         .append_system_prompt = getOptString(args, "append_system_prompt"),
         .sampling = sampling,
         .max_turns = max_turns,
+        .query_model_max_context = query_model_max_context,
+        .compact_threshold_pct = compact_pct,
     }, cancel_slot) catch |err| {
-        const msg = std.fmt.allocPrint(a, "agent_spawn failed: {s}", .{@errorName(err)}) catch return;
+        const msg = std.fmt.allocPrint(a, "{s} failed: {s}", .{ tool_label, @errorName(err) }) catch return;
         defer a.free(msg);
         resp_out.sendToolText(msg, true);
         return;
     };
     defer a.free(res_json);
     resp_out.sendToolText(res_json, false);
+}
+
+fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
+    const args = args_opt orelse {
+        resp_out.sendToolText("Missing arguments object ('prompt' is required)", true);
+        return;
+    };
+    spawnWorkerFromArgs(ctx, resp_out, args, cancel_slot, .full_access, false, "agent_spawn");
 }
 
 fn handleAgentSteer(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, _: *mcp_http.CancelSlot) void {
@@ -1791,6 +1965,539 @@ fn handleAgentSetMaxTurns(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.j
     resp_out.sendToolText(res_json, false);
 }
 
+// ── Minimal 2-Tool MCP Handlers (`board` + `fleet`) ─────────────────────
+
+fn handleBoardTool(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    const args = args_opt orelse {
+        resp_out.sendToolText("Missing arguments object ('action' is required: post, read, or wait)", true);
+        return;
+    };
+    const action = getOptString(args, "action") orelse {
+        resp_out.sendToolText("'action' must be one of: post, read, wait", true);
+        return;
+    };
+
+    if (std.mem.eql(u8, action, "post")) {
+        const agent = getOptString(args, "agent") orelse mcp_board.COORDINATOR_NAME;
+        const text = getOptString(args, "text") orelse {
+            resp_out.sendToolText("'text' must be a string", true);
+            return;
+        };
+        const mode = parseDeliveryOptions(args) catch |err| {
+            const msg = switch (err) {
+                error.InvalidDeliveryMode => "'delivery' must be one of: auto, steer, follow_up, none",
+                error.InvalidNotifyFlag => "'notify' must be a boolean",
+            };
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        const res_json = ctx.postToBoardWithMode(a, agent, text, mode) catch |err| {
+            const msg = std.fmt.allocPrint(a, "board post failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
+
+    if (std.mem.eql(u8, action, "read")) {
+        if (args.get("seqs")) |sv| {
+            switch (sv) {
+                .null => {},
+                .array => |arr| {
+                    var seqs_buf: [mcp_board.MAX_READ_LIMIT]u64 = undefined;
+                    if (arr.items.len > seqs_buf.len) {
+                        resp_out.sendToolText("'seqs' may contain at most 100 sequence numbers", true);
+                        return;
+                    }
+                    for (arr.items, 0..) |item, i| {
+                        if (item != .integer or item.integer <= 0) {
+                            resp_out.sendToolText("'seqs' must be an array of positive integers", true);
+                            return;
+                        }
+                        seqs_buf[i] = std.math.cast(u64, item.integer) orelse {
+                            resp_out.sendToolText("'seqs' must be an array of positive integers", true);
+                            return;
+                        };
+                    }
+                    const res_json = ctx.board.readSeqsJson(a, seqs_buf[0..arr.items.len]) catch |err| {
+                        const msg = std.fmt.allocPrint(a, "board read failed: {s}", .{@errorName(err)}) catch return;
+                        defer a.free(msg);
+                        resp_out.sendToolText(msg, true);
+                        return;
+                    };
+                    defer a.free(res_json);
+                    resp_out.sendToolText(res_json, false);
+                    return;
+                },
+                else => {
+                    resp_out.sendToolText("'seqs' must be an array of positive integers", true);
+                    return;
+                },
+            }
+        }
+        handleBoardRead(ctx, resp_out, args, cancel_slot);
+        return;
+    }
+
+    if (std.mem.eql(u8, action, "wait")) {
+        var since: u64 = 0;
+        var mention: ?[]const u8 = null;
+        var mentions_only = false;
+        var limit: usize = mcp_board.DEFAULT_READ_LIMIT;
+        var timeout_ms: u64 = mcp_board.DEFAULT_WAIT_MS;
+        if (args.get("since")) |sv| {
+            if (sv != .integer) {
+                resp_out.sendToolText("'since' must be a non-negative integer", true);
+                return;
+            }
+            since = std.math.cast(u64, sv.integer) orelse {
+                resp_out.sendToolText("'since' must be a non-negative integer", true);
+                return;
+            };
+        }
+        if (args.get("mentions_only")) |mv| {
+            switch (mv) {
+                .null => {},
+                .bool => |b| mentions_only = b,
+                else => {
+                    resp_out.sendToolText("'mentions_only' must be a boolean", true);
+                    return;
+                },
+            }
+        }
+        if (args.get("mention")) |mv| {
+            switch (mv) {
+                .string => |s| mention = if (s.len > 0) s else null,
+                .null => mention = null,
+                else => {
+                    resp_out.sendToolText("'mention' must be a string", true);
+                    return;
+                },
+            }
+        }
+        if (mention == null and mentions_only) {
+            const agent_opt = getOptString(args, "agent");
+            mention = if (agent_opt) |ag| (if (ag.len > 0) ag else mcp_board.COORDINATOR_NAME) else mcp_board.COORDINATOR_NAME;
+        }
+        if (args.get("limit")) |lv| {
+            if (lv != .integer or lv.integer <= 0) {
+                resp_out.sendToolText("'limit' must be a positive integer", true);
+                return;
+            }
+            limit = std.math.cast(usize, lv.integer) orelse mcp_board.MAX_READ_LIMIT;
+        }
+        if (args.get("timeout_ms")) |tv| {
+            if (tv != .integer) {
+                resp_out.sendToolText("'timeout_ms' must be a non-negative integer", true);
+                return;
+            }
+            const parsed = std.math.cast(u64, tv.integer) orelse {
+                resp_out.sendToolText("'timeout_ms' must be a non-negative integer", true);
+                return;
+            };
+            timeout_ms = @min(parsed, mcp_board.DEFAULT_WAIT_MS);
+        }
+        const res_json = ctx.board.waitJson(a, since, mention, limit, timeout_ms, cancel_slot) catch |err| {
+            const msg = std.fmt.allocPrint(a, "board wait failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
+
+    resp_out.sendToolText("Invalid 'action' for board tool (expected one of: post, read, wait)", true);
+}
+
+fn getFleetTarget(args: std.json.ObjectMap) ?[]const u8 {
+    for ([_][]const u8{ "target", "worker_id", "worker", "wid" }) |k| {
+        if (getOptString(args, k)) |s| {
+            if (s.len > 0) return s;
+        }
+    }
+    return null;
+}
+
+fn handleFleetTool(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    if (!ctx.allow_files) {
+        resp_out.sendToolText("fleet tool requires --mcp-root", true);
+        return;
+    }
+    const args = args_opt orelse {
+        resp_out.sendToolText("Missing arguments object ('action' is required)", true);
+        return;
+    };
+    const action = getOptString(args, "action") orelse {
+        resp_out.sendToolText("'action' must be one of: status, models, spawn, steer, budget, compact, pause, resume, abort, delete, log", true);
+        return;
+    };
+
+    if (std.mem.eql(u8, action, "models")) {
+        handleListModels(ctx, resp_out, args, cancel_slot);
+        return;
+    }
+
+    if (std.mem.eql(u8, action, "status")) {
+        var wid: ?[]const u8 = getFleetTarget(args);
+        if (wid) |w| if (std.mem.eql(u8, w, "all")) {
+            wid = null;
+        };
+        var wait_ms: u64 = 0;
+        var max_events: usize = 20;
+        if (args.get("wait_ms")) |wv| {
+            switch (wv) {
+                .null => {},
+                .integer => |iv| {
+                    const u = std.math.cast(u64, iv) orelse {
+                        resp_out.sendToolText("'wait_ms' must be an integer between 0 and 30000", true);
+                        return;
+                    };
+                    if (u > worker_pool.MAX_WAIT_MS) {
+                        resp_out.sendToolText("'wait_ms' must be an integer between 0 and 30000", true);
+                        return;
+                    }
+                    wait_ms = u;
+                },
+                else => {
+                    resp_out.sendToolText("'wait_ms' must be an integer between 0 and 30000", true);
+                    return;
+                },
+            }
+        }
+        if (args.get("max_events")) |mv| {
+            switch (mv) {
+                .null => {},
+                .integer => |iv| {
+                    if (iv < 1) {
+                        resp_out.sendToolText("'max_events' must be an integer between 1 and 64", true);
+                        return;
+                    }
+                    const u = std.math.cast(usize, iv) orelse {
+                        resp_out.sendToolText("'max_events' must be an integer between 1 and 64", true);
+                        return;
+                    };
+                    if (u > worker_pool.MAX_RECENT_EVENTS) {
+                        resp_out.sendToolText("'max_events' must be an integer between 1 and 64", true);
+                        return;
+                    }
+                    max_events = u;
+                },
+                else => {
+                    resp_out.sendToolText("'max_events' must be an integer between 1 and 64", true);
+                    return;
+                },
+            }
+        }
+        const res_json = ctx.pool.status(wid, wait_ms, max_events, cancel_slot) catch |err| {
+            const msg = std.fmt.allocPrint(a, "fleet status failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
+
+    if (std.mem.eql(u8, action, "spawn")) {
+        spawnWorkerFromArgs(ctx, resp_out, args, cancel_slot, .read_only, true, "fleet spawn");
+        return;
+    }
+
+    if (std.mem.eql(u8, action, "steer")) {
+        const target = getFleetTarget(args) orelse {
+            resp_out.sendToolText("'target' must be a non-empty string", true);
+            return;
+        };
+        const text = getOptString(args, "text") orelse getOptString(args, "message") orelse {
+            resp_out.sendToolText("'text' must be a non-empty string", true);
+            return;
+        };
+        var follow_up = false;
+        if (args.get("follow_up")) |fv| {
+            switch (fv) {
+                .null => {},
+                .bool => |b| follow_up = b,
+                else => {
+                    resp_out.sendToolText("'follow_up' must be a boolean", true);
+                    return;
+                },
+            }
+        }
+        var interrupt = false;
+        if (args.get("interrupt")) |iv| {
+            switch (iv) {
+                .null => {},
+                .bool => |b| interrupt = b,
+                else => {
+                    resp_out.sendToolText("'interrupt' must be a boolean", true);
+                    return;
+                },
+            }
+        }
+        const res_json = (if (follow_up)
+            ctx.pool.followUp(target, text)
+        else
+            ctx.pool.steer(target, text, interrupt)) catch |err| {
+            const msg = std.fmt.allocPrint(a, "fleet steer failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
+
+    if (std.mem.eql(u8, action, "budget")) {
+        const target = getFleetTarget(args) orelse {
+            resp_out.sendToolText("'target' must be a non-empty string", true);
+            return;
+        };
+        var delta: ?u64 = null;
+        if (args.get("delta")) |dv| {
+            switch (dv) {
+                .null => {},
+                .integer => |n| {
+                    const u = std.math.cast(u64, n) orelse {
+                        resp_out.sendToolText("'delta' must be an integer in 1..512", true);
+                        return;
+                    };
+                    if (u < native_worker.MIN_TURNS_PER_BURST or u > native_worker.MAX_TURNS_TOPUP_LIMIT) {
+                        resp_out.sendToolText("'delta' must be an integer in 1..512", true);
+                        return;
+                    }
+                    delta = u;
+                },
+                else => {
+                    resp_out.sendToolText("'delta' must be an integer in 1..512", true);
+                    return;
+                },
+            }
+        }
+        var max_turns: ?u64 = null;
+        if (args.get("max_turns")) |mv| {
+            switch (mv) {
+                .null => {},
+                .integer => |n| {
+                    const u = std.math.cast(u64, n) orelse {
+                        resp_out.sendToolText("'max_turns' must be an integer in 1..512", true);
+                        return;
+                    };
+                    if (u < native_worker.MIN_TURNS_PER_BURST or u > native_worker.MAX_TURNS_TOPUP_LIMIT) {
+                        resp_out.sendToolText("'max_turns' must be an integer in 1..512", true);
+                        return;
+                    }
+                    max_turns = u;
+                },
+                else => {
+                    resp_out.sendToolText("'max_turns' must be an integer in 1..512", true);
+                    return;
+                },
+            }
+        }
+        if ((delta != null) == (max_turns != null)) {
+            resp_out.sendToolText("Specify exactly one of 'delta' or 'max_turns' (1..512)", true);
+            return;
+        }
+        var resume_if_idle = false;
+        if (args.get("resume")) |rv| {
+            switch (rv) {
+                .null => {},
+                .bool => |b| resume_if_idle = b,
+                else => {
+                    resp_out.sendToolText("'resume' must be a boolean", true);
+                    return;
+                },
+            }
+        }
+        const res_json = ctx.pool.updateTurnBudget(target, .{
+            .delta = delta,
+            .max_turns = max_turns,
+            .resume_if_idle = resume_if_idle,
+        }) catch |err| {
+            const msg = std.fmt.allocPrint(a, "fleet budget failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
+
+    if (std.mem.eql(u8, action, "compact")) {
+        const target = getFleetTarget(args) orelse {
+            resp_out.sendToolText("'target' must be a non-empty string", true);
+            return;
+        };
+        const res_json = ctx.pool.compactWorker(target) catch |err| {
+            const msg = std.fmt.allocPrint(a, "fleet compact failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
+
+    if (std.mem.eql(u8, action, "pause")) {
+        const target = getFleetTarget(args) orelse {
+            resp_out.sendToolText("'target' must be a non-empty string", true);
+            return;
+        };
+        const res_json = ctx.pool.pauseWorker(target) catch |err| {
+            const msg = std.fmt.allocPrint(a, "fleet pause failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
+
+    if (std.mem.eql(u8, action, "resume")) {
+        const target = getFleetTarget(args) orelse {
+            resp_out.sendToolText("'target' must be a non-empty string", true);
+            return;
+        };
+        const res_json = ctx.pool.resumeWorker(target) catch |err| {
+            const msg = std.fmt.allocPrint(a, "fleet resume failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
+
+    if (std.mem.eql(u8, action, "abort")) {
+        const target = getFleetTarget(args) orelse {
+            resp_out.sendToolText("'target' must be a non-empty string (worker id/name or 'all')", true);
+            return;
+        };
+        if (std.mem.eql(u8, target, "all")) {
+            const res_json = ctx.pool.abortAll() catch |err| {
+                const msg = std.fmt.allocPrint(a, "fleet abort failed: {s}", .{@errorName(err)}) catch return;
+                defer a.free(msg);
+                resp_out.sendToolText(msg, true);
+                return;
+            };
+            defer a.free(res_json);
+            resp_out.sendToolText(res_json, false);
+            return;
+        }
+        var terminate = false;
+        if (args.get("terminate")) |tv| {
+            switch (tv) {
+                .null => {},
+                .bool => |b| terminate = b,
+                else => {
+                    resp_out.sendToolText("'terminate' must be a boolean", true);
+                    return;
+                },
+            }
+        }
+        const res_json = ctx.pool.abort(target, terminate) catch |err| {
+            const msg = std.fmt.allocPrint(a, "fleet abort failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
+
+    if (std.mem.eql(u8, action, "delete")) {
+        const target = getFleetTarget(args) orelse {
+            resp_out.sendToolText("'target' must be a non-empty string (worker id/name or 'ended')", true);
+            return;
+        };
+        const res_json = ctx.pool.deleteWorker(target) catch |err| {
+            const msg = std.fmt.allocPrint(a, "fleet delete failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
+
+    if (std.mem.eql(u8, action, "log")) {
+        const target = getFleetTarget(args) orelse {
+            resp_out.sendToolText("'target' must be a non-empty string", true);
+            return;
+        };
+        var category_opt: ?[]const u8 = null;
+        if (args.get("category")) |cv| {
+            switch (cv) {
+                .null => {},
+                .string => |s| category_opt = s,
+                else => {
+                    resp_out.sendToolText("'category' must be a string", true);
+                    return;
+                },
+            }
+        }
+        var since: u64 = 0;
+        if (args.get("since")) |sv| {
+            switch (sv) {
+                .null => {},
+                .integer => |iv| {
+                    since = std.math.cast(u64, iv) orelse {
+                        resp_out.sendToolText("'since' must be a non-negative integer", true);
+                        return;
+                    };
+                },
+                else => {
+                    resp_out.sendToolText("'since' must be a non-negative integer", true);
+                    return;
+                },
+            }
+        }
+        var limit_opt: ?usize = null;
+        if (args.get("limit")) |lv| {
+            switch (lv) {
+                .null => {},
+                .integer => |iv| {
+                    if (iv <= 0) {
+                        resp_out.sendToolText("'limit' must be a positive integer", true);
+                        return;
+                    }
+                    limit_opt = std.math.cast(usize, iv) orelse @import("worker_log.zig").MAX_LOG_ENTRIES;
+                },
+                else => {
+                    resp_out.sendToolText("'limit' must be a positive integer", true);
+                    return;
+                },
+            }
+        }
+        const res_json = ctx.pool.workerLog(a, target, category_opt, since, limit_opt) catch |err| {
+            const msg = std.fmt.allocPrint(a, "fleet log failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
+
+    resp_out.sendToolText("Invalid 'action' for fleet tool (expected one of: status, models, spawn, steer, budget, compact, pause, resume, abort, delete, log)", true);
+}
+
 // ── Shared Tool Call Execution & Sync Dispatch (used by both stdio & HTTP MCP) ──
 
 fn executeToolsCall(
@@ -2003,6 +2710,8 @@ pub fn parseOptions(args: []const []const u8) !McpOptions {
             opts.api_key = args[i];
         } else if (splitFlagEq(a, "--api-key")) |v| {
             opts.api_key = v;
+        } else if (std.mem.eql(u8, a, "--mcp-legacy-tools")) {
+            opts.legacy_tools = true;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             return error.HelpRequested;
         } else {
@@ -2013,26 +2722,18 @@ pub fn parseOptions(args: []const []const u8) !McpOptions {
 }
 
 pub const usage_text =
-    \\Usage: sushi mcp [--url http://127.0.0.1:12345] [--root <dir>] [--api-key <key>]
+    \\Usage: sushi mcp [--url http://127.0.0.1:12345] [--root <dir>] [--api-key <key>] [--mcp-legacy-tools]
     \\
     \\Runs a workspace-confined stdio JSON-RPC 2.0 MCP server backed by a running `sushi serve`
     \\instance (zero GPU wake).
     \\
-    \\Tools:
-    \\  list_models       Query /v1/models (and /props) on --url
-    \\  server_status     Query /props and /metrics.json on --url
-    \\  chat              Run /v1/chat/completions with optional session_id & confined files
-    \\  board_post        Post a message to the centralized board (auto-steers/wakes @mentions)
-    \\  board_read        Read messages after a sequence number from the centralized board
-    \\  board_wait        Zero-CPU long-poll for new board messages (optional @mention filter)
-    \\  board_clear       Clear all board messages, reset head to 0, and wake board_wait listeners
-    \\  agent_spawn       Spawn a built-in Sushi 6-tool native coding worker pointed at --url
-    \\  agent_steer       Send mid-turn steering (with optional interrupt: true) to a worker
-    \\  agent_follow_up   Send a follow-up prompt (immediate when idle, queued when busy)
-    \\  agent_status      Poll worker state, counters, streaming_text, events, and latest assistant text
-    \\  agent_log         Inspect categorized worker logs and live in-progress streaming state
-    \\  agent_abort         Abort a worker turn (or permanently terminate with terminate: true)
-    \\  agent_set_max_turns Live non-interrupting turn-budget top-up or max_turns update (optional resume)
+    \\Default Tools (lean 2-tool interface):
+    \\  board             Shared message board: action=post|read|wait (auto-routes @mentions, supports seqs & mentions_only)
+    \\  fleet             Admin/coordinator fleet control: action=status|models|spawn|steer|budget|compact|pause|resume|abort|delete|log
+    \\
+    \\Legacy Tool Dispatch (always accepted on tools/call; pass --mcp-legacy-tools to advertise in tools/list):
+    \\  list_models, server_status, chat, board_post, board_read, board_wait, board_clear,
+    \\  agent_spawn, agent_steer, agent_follow_up, agent_status, agent_log, agent_abort, agent_set_max_turns
     \\
 ;
 
@@ -2050,7 +2751,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     if (comptime builtin.os.tag.isDarwin()) {
         _ = std.c.fcntl(stdout_f.handle, std.c.F.SETNOSIGPIPE, @as(c_int, 1));
     }
-    try runWithFiles(allocator, io, opts, &builtin_tools, std.Io.File.stdin(), stdout_f);
+    const advertised: []const ToolDef = if (opts.legacy_tools) &builtin_tools else &minimal_tools;
+    try runWithFiles(allocator, io, opts, advertised, std.Io.File.stdin(), stdout_f);
 }
 
 /// Core stdio NDJSON server loop parameterized over `stdin_file`, `stdout_file`, and `tools`

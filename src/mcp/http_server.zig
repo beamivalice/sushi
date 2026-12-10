@@ -12,13 +12,16 @@
 //! - Blocks inside kernel `poll([listen_fd, wake_pipe_r], -1)` at 0.0% idle CPU and exits in <1ms on `stop()`.
 const std = @import("std");
 pub const posix = std.posix;
+const fast_model = @import("../fast_model.zig");
 const http = @import("../http.zig");
 const http_head = @import("../http_head.zig");
+const json_text = @import("../text/json_text.zig");
 const mcp_board = @import("board.zig");
 const mcp_http = @import("http_client.zig");
 const mcp_stdio = @import("stdio.zig");
 const worker_log = @import("worker_log.zig");
 const worker_pool = @import("worker_pool.zig");
+const worker_types = @import("worker_types.zig");
 
 /// Default suggested port when the user enables the HTTP MCP server (distinct from `sushi serve`'s 12345).
 pub const DEFAULT_ENABLED_PORT: u16 = 12346;
@@ -28,6 +31,33 @@ pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BOARD_POST_BYTES: usize = 64 * 1024;
 pub const WEBUI_MAX_WAIT_MS: u64 = mcp_board.DEFAULT_WAIT_MS;
 pub const MAX_CONCURRENT_HTTP_CALLS: usize = 64;
+
+/// Live board spawn defaults read from `server.board.*` (or fallback defaults in standalone tests).
+pub const BoardSpawnDefaults = struct {
+    compact_threshold_pct: u8 = worker_types.DEFAULT_COMPACT_THRESHOLD_PCT,
+    max_turns: u64 = worker_types.MAX_TURNS_PER_BURST,
+    access_mode: worker_types.AccessMode = .read_only,
+};
+
+/// Result of checking loaded model residency for `POST /api/board/workers/spawn`.
+pub const LoadedModelQuery = union(enum) {
+    ok: struct {
+        id: []const u8,
+        max_context_tokens: ?u64 = null,
+    },
+    no_model_loaded,
+    model_not_loaded,
+};
+
+/// Optional host-server callbacks wired by `server.zig` once `ModelRegistry` is live (and cleared before
+/// `ModelRegistry` teardown). Keeps `src/mcp/*` 100% MLX-free and host-testable.
+pub const ServerHooks = struct {
+    ctx: ?*anyopaque = null,
+    resolve_fast_model: ?*const fn (ctx: ?*anyopaque, primary_model: []const u8, out_buf: []u8) ?[]const u8 = null,
+    fast_model_status: ?*const fn (ctx: ?*anyopaque, cfg_buf: []u8, active_buf: []u8) fast_model.FastModelResolution = null,
+    resolve_loaded_model: ?*const fn (ctx: ?*anyopaque, requested: ?[]const u8, out_id_buf: []u8) LoadedModelQuery = null,
+    board_defaults: ?*const fn (ctx: ?*anyopaque) BoardSpawnDefaults = null,
+};
 
 pub const ResolvedKeys = struct {
     auth_key: ?[]const u8,
@@ -59,8 +89,12 @@ pub const Config = struct {
     /// Optional Bearer token forwarded to `sushi_url` (`/v1/*`) and worker `SUSHI_API_KEY`.
     /// Must never carry `--admin-key` so admin credentials are not exposed to worker `bash` shells.
     upstream_api_key: ?[]const u8 = null,
-    /// Optional workspace root (`--mcp-root`). When null, filesystem (`chat.files`) and `agent_*` tools stay disabled.
+    /// Optional workspace root (`--mcp-root`). When null, filesystem (`chat.files`) and `fleet`/`agent_*` tools stay disabled.
     mcp_root: ?[]const u8 = null,
+    /// When true (`--mcp-legacy-tools`), advertise legacy 14-tool names in `tools/list` instead of the lean 2-tool (`board` + `fleet`) surface.
+    legacy_tools: bool = false,
+    /// Optional server-side registry/settings hooks (or attached later via `setServerHooks`).
+    server_hooks: ServerHooks = .{},
 };
 
 pub const HttpMcpServer = struct {
@@ -74,6 +108,9 @@ pub const HttpMcpServer = struct {
     sushi_url_owned: []u8,
     root_owned: []u8,
     ctx: mcp_stdio.ServerCtx,
+
+    hooks_mu: std.Io.Mutex = .init,
+    server_hooks: ServerHooks = .{},
 
     stopping: std.atomic.Value(bool) = .init(false),
     accept_thread: ?std.Thread = null,
@@ -138,7 +175,10 @@ pub const HttpMcpServer = struct {
         } else try allocator.dupe(u8, "");
         errdefer allocator.free(root_owned);
 
-        const tools: []const mcp_stdio.ToolDef = if (has_root) &mcp_stdio.builtin_tools else mcp_stdio.direct_only_tools;
+        const tools: []const mcp_stdio.ToolDef = if (cfg.legacy_tools)
+            (if (has_root) &mcp_stdio.builtin_tools else mcp_stdio.direct_only_tools)
+        else
+            (if (has_root) &mcp_stdio.minimal_tools else mcp_stdio.minimal_direct_tools);
 
         const self = try allocator.create(HttpMcpServer);
         errdefer allocator.destroy(self);
@@ -153,6 +193,7 @@ pub const HttpMcpServer = struct {
             .upstream_api_key_owned = upstream_api_key_owned,
             .sushi_url_owned = sushi_url_owned,
             .root_owned = root_owned,
+            .server_hooks = cfg.server_hooks,
             .ctx = try mcp_stdio.ServerCtx.init(
                 allocator,
                 io,
@@ -166,11 +207,56 @@ pub const HttpMcpServer = struct {
         };
         errdefer self.ctx.deinit();
 
-        // Attach in-process board hooks for native Sushi workers.
+        // Attach in-process board hooks and fast-model compaction resolver for native Sushi workers.
         self.ctx.attachBoardHooks();
+        self.ctx.pool.setFastModelResolver(.{
+            .ctx = self,
+            .resolveFn = fastModelResolverBridge,
+        });
 
         self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
         return self;
+    }
+
+    /// Attaches live server hooks (fast-model resolver, loaded-model residency check, board defaults).
+    pub fn setServerHooks(self: *HttpMcpServer, hooks: ServerHooks) void {
+        self.hooks_mu.lockUncancelable(self.io);
+        self.server_hooks = hooks;
+        self.hooks_mu.unlock(self.io);
+    }
+
+    /// Clears live server hooks atomically before `ModelRegistry` teardown so no concurrent worker or
+    /// HTTP request can dereference freed registry state.
+    pub fn clearServerHooks(self: *HttpMcpServer) void {
+        self.hooks_mu.lockUncancelable(self.io);
+        self.server_hooks = .{};
+        self.hooks_mu.unlock(self.io);
+    }
+
+    fn fastModelResolverBridge(raw_ctx: *anyopaque, primary_model: []const u8, out_buf: []u8) ?[]const u8 {
+        const self: *HttpMcpServer = @ptrCast(@alignCast(raw_ctx));
+        self.hooks_mu.lockUncancelable(self.io);
+        defer self.hooks_mu.unlock(self.io);
+        const f = self.server_hooks.resolve_fast_model orelse return null;
+        return f(self.server_hooks.ctx, primary_model, out_buf);
+    }
+
+    fn snapshotFastModelStatus(self: *HttpMcpServer, cfg_buf: []u8, active_buf: []u8) fast_model.FastModelResolution {
+        self.hooks_mu.lockUncancelable(self.io);
+        defer self.hooks_mu.unlock(self.io);
+        if (self.server_hooks.fast_model_status) |f| {
+            return f(self.server_hooks.ctx, cfg_buf, active_buf);
+        }
+        return .{ .configured = null, .active = null, .mode = .default_primary };
+    }
+
+    fn snapshotBoardDefaults(self: *HttpMcpServer) BoardSpawnDefaults {
+        self.hooks_mu.lockUncancelable(self.io);
+        defer self.hooks_mu.unlock(self.io);
+        if (self.server_hooks.board_defaults) |f| {
+            return f(self.server_hooks.ctx);
+        }
+        return .{};
     }
 
     pub fn port(self: *const HttpMcpServer) u16 {
@@ -407,18 +493,371 @@ pub const HttpMcpServer = struct {
         return .{ .status_code = 200, .status_line = "200 OK", .body = json, .owned = true };
     }
 
-    /// `GET /board/workers`: the worker list plus the live `@coordinator` presence flag.
-    /// The pool status is `{"workers":[...]}`; we splice `coordinator_online` in right after the brace.
+    /// `GET /api/board/namer/suggest` (and `/board/namer/suggest`): non-consuming preview of the next
+    /// `<adj>-<noun>-<seq>` worker name (does not advance the monotonic sequence counter).
+    pub fn handleBoardNamerSuggest(self: *HttpMcpServer, allocator: std.mem.Allocator) BoardHttpResponse {
+        const nm = self.ctx.pool.suggestName();
+        const json = std.fmt.allocPrint(allocator, "{{\"name\":{f}}}", .{json_text.Str{ .s = nm.slice() }}) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = json, .owned = true };
+    }
+
+    /// `GET /board/workers` (and `GET /api/board/workers`): enriched worker list plus
+    /// `coordinator_online`, `fast_model`, and `workspace_root`.
     pub fn handleBoardWorkers(self: *HttpMcpServer, allocator: std.mem.Allocator) BoardHttpResponse {
         var cancel_slot: mcp_http.CancelSlot = .{};
         const raw = self.ctx.pool.status(null, 0, 10, &cancel_slot) catch {
             return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
         };
         defer self.allocator.free(raw);
-        const json = spliceCoordinatorOnline(allocator, raw, self.ctx.board.isCoordinatorOnline()) catch {
+        var cfg_buf: [256]u8 = undefined;
+        var active_buf: [256]u8 = undefined;
+        const fm = self.snapshotFastModelStatus(&cfg_buf, &active_buf);
+        const ws_root: ?[]const u8 = if (self.ctx.allow_files and self.root_owned.len > 0) self.root_owned else null;
+        const json = formatBoardWorkersEnvelope(
+            allocator,
+            raw,
+            self.ctx.board.isCoordinatorOnline(),
+            fm,
+            ws_root,
+        ) catch {
             return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
         };
         return .{ .status_code = 200, .status_line = "200 OK", .body = json, .owned = true };
+    }
+
+    fn resolveLoadedModelForSpawn(
+        self: *HttpMcpServer,
+        allocator: std.mem.Allocator,
+        requested: ?[]const u8,
+        out_id_buf: []u8,
+        cancel_slot: *mcp_http.CancelSlot,
+    ) LoadedModelQuery {
+        // 1. Prefer direct in-process `ModelRegistry` hook when hosted inside `sushi serve`.
+        {
+            self.hooks_mu.lockUncancelable(self.io);
+            defer self.hooks_mu.unlock(self.io);
+            if (self.server_hooks.resolve_loaded_model) |f| {
+                return f(self.server_hooks.ctx, requested, out_id_buf);
+            }
+        }
+        // 2. Fallback: query `/v1/models` on `self.ctx.url` and verify `"loaded": true`.
+        const resp = mcp_http.requestWithOptions(
+            allocator,
+            self.io,
+            self.ctx.url,
+            "GET",
+            "/v1/models",
+            null,
+            "application/json",
+            self.upstream_api_key_owned,
+            &.{},
+            cancel_slot,
+            .{ .send_timeout_sec = 2, .recv_timeout_sec = 3, .max_response_bytes = 2 * 1024 * 1024 },
+        ) catch return .no_model_loaded;
+        defer resp.deinit(allocator);
+        if (resp.status != 200) return .no_model_loaded;
+        return parseLoadedModelQuery(allocator, resp.body, requested, out_id_buf);
+    }
+
+    fn extractBoardTarget(obj: std.json.ObjectMap) ?[]const u8 {
+        for ([_][]const u8{ "target", "worker_id", "worker", "wid" }) |k| {
+            if (obj.get(k)) |v| {
+                if (v == .string and v.string.len > 0) return v.string;
+            }
+        }
+        return null;
+    }
+
+    fn getOptBoardString(obj: std.json.ObjectMap, key: []const u8) error{InvalidType}!?[]const u8 {
+        const v = obj.get(key) orelse return null;
+        return switch (v) {
+            .null => null,
+            .string => |s| s,
+            else => error.InvalidType,
+        };
+    }
+
+    pub fn handleBoardWorkerSpawn(self: *HttpMcpServer, allocator: std.mem.Allocator, body: []const u8) BoardHttpResponse {
+        if (!self.ctx.allow_files) {
+            return boardError(allocator, 403, "403 Forbidden", "permission_error", "worker control requires --mcp-root");
+        }
+        var req = switch (parseBoardJsonObject(allocator, body, "payload exceeds 64 KiB limit")) {
+            .ok => |p| p,
+            .err => |resp| return resp,
+        };
+        defer req.parsed.deinit();
+        const obj = req.obj;
+
+        const prompt_v = obj.get("prompt") orelse {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing string field 'prompt'");
+        };
+        if (prompt_v != .string or prompt_v.string.len == 0) {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'prompt' must be a non-empty string");
+        }
+
+        const name_opt = getOptBoardString(obj, "name") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'name' must be a string");
+        };
+        const model_req_raw = getOptBoardString(obj, "model") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'model' must be a string");
+        };
+        const model_req: ?[]const u8 = if (model_req_raw) |m| (if (std.mem.trim(u8, m, " \t\r\n").len > 0) std.mem.trim(u8, m, " \t\r\n") else null) else null;
+        const cwd_opt = getOptBoardString(obj, "cwd") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'cwd' must be a string");
+        };
+        const tools_opt = getOptBoardString(obj, "tools") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'tools' must be a string");
+        };
+        const thinking_opt = getOptBoardString(obj, "thinking") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'thinking' must be a string");
+        };
+        const sys_prompt_opt = getOptBoardString(obj, "system_prompt") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'system_prompt' must be a string");
+        };
+        const append_sys_opt = getOptBoardString(obj, "append_system_prompt") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'append_system_prompt' must be a string");
+        };
+
+        var worktree = false;
+        if (obj.get("worktree")) |wv| {
+            switch (wv) {
+                .null => {},
+                .bool => |b| worktree = b,
+                else => return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'worktree' must be a boolean"),
+            }
+        }
+
+        const defaults = self.snapshotBoardDefaults();
+
+        var preset: ?worker_pool.RolePreset = null;
+        switch (mcp_stdio.parsePresetArg(obj)) {
+            .ok => |p| preset = p,
+            .err => |msg| return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", msg),
+        }
+
+        var access_opt: ?worker_types.AccessMode = null;
+        switch (mcp_stdio.parseAccessModeArg(obj)) {
+            .ok => |m| access_opt = m,
+            .err => |msg| return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", msg),
+        }
+        const effective_access: worker_types.AccessMode = access_opt orelse
+            if (preset) |p| p.defaultAccessMode() else defaults.access_mode;
+
+        if (worktree and !effective_access.allowsWriteTools()) {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "isolated git worktrees require full_access mode");
+        }
+
+        var max_turns: u64 = defaults.max_turns;
+        switch (mcp_stdio.parseMaxTurnsArg(obj)) {
+            .ok => |mt| if (mt) |v| {
+                max_turns = v;
+            },
+            .err => |msg| return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", msg),
+        }
+
+        var compact_pct: u8 = defaults.compact_threshold_pct;
+        switch (mcp_stdio.parseCompactThresholdArg(obj)) {
+            .ok => |cp| if (cp) |v| {
+                compact_pct = v;
+            },
+            .err => |msg| return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", msg),
+        }
+
+        var serr: std.ArrayList(u8) = .empty;
+        defer serr.deinit(allocator);
+        const sampling = mcp_stdio.parseSamplingParams(allocator, obj, &serr) catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", if (serr.items.len > 0) serr.items else "invalid sampling parameters");
+        };
+
+        var cancel_slot: mcp_http.CancelSlot = .{};
+        var model_id_buf: [256]u8 = undefined;
+        const resolved_model = switch (self.resolveLoadedModelForSpawn(allocator, model_req, &model_id_buf, &cancel_slot)) {
+            .ok => |info| info,
+            .no_model_loaded => return boardError(allocator, 409, "409 Conflict", "no_model_loaded", "no model is currently loaded; load a model before spawning a worker"),
+            .model_not_loaded => return boardError(allocator, 409, "409 Conflict", "model_not_loaded", "requested model is not currently loaded; load it first or select a loaded model"),
+        };
+
+        const raw = self.ctx.pool.spawn(.{
+            .prompt = prompt_v.string,
+            .name = name_opt,
+            .cwd = cwd_opt,
+            .model = resolved_model.id,
+            .tools = tools_opt,
+            .access_mode = effective_access,
+            .preset = preset,
+            .worktree = worktree,
+            .thinking = thinking_opt,
+            .system_prompt = sys_prompt_opt,
+            .append_system_prompt = append_sys_opt,
+            .sampling = sampling,
+            .max_turns = max_turns,
+            .max_context_tokens = resolved_model.max_context_tokens,
+            .compact_threshold_pct = compact_pct,
+            .post_initial_brief = true,
+            .brief_sender = "user",
+        }, &cancel_slot) catch |err| return switch (err) {
+            error.EmptyPrompt => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'prompt' must be a non-empty string"),
+            error.InvalidWorkerName => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid or reserved worker name"),
+            error.InvalidMaxTurns => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'max_turns' must be an integer in 1..256"),
+            error.InvalidCompactThreshold => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'compact_threshold_pct' must be 0 or an integer in 50..98"),
+            error.WorktreeRequiresFullAccess => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "isolated git worktrees require full_access mode"),
+            error.CwdOutsideWorkspace => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'cwd' must stay inside the configured workspace root"),
+            error.CwdNotDirectory => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'cwd' is not an existing directory"),
+            error.NotAGitRepository => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "isolated git worktrees require the workspace root to be a git repository"),
+            error.GitNoCommits => boardError(allocator, 409, "409 Conflict", "conflict_error", "cannot create git worktree: repository has no commits yet"),
+            error.WorktreeExists => boardError(allocator, 409, "409 Conflict", "conflict_error", "worktree path already exists for this worker name"),
+            error.WorktreeCreateFailed => boardError(allocator, 500, "500 Internal Server Error", "server_error", "failed to create isolated git worktree"),
+            error.DuplicateWorkerName => boardError(allocator, 409, "409 Conflict", "conflict_error", "a live worker with that name already exists"),
+            error.TooManyWorkers => boardError(allocator, 409, "409 Conflict", "conflict_error", "worker pool is at capacity"),
+            error.NameExhausted => boardError(allocator, 409, "409 Conflict", "conflict_error", "unable to allocate a unique worker name"),
+            error.ShuttingDown => boardError(allocator, 503, "503 Service Unavailable", "server_error", "server shutting down"),
+            else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "worker spawn failed"),
+        };
+        defer self.allocator.free(raw);
+
+        const dup = allocator.dupe(u8, raw) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
+    }
+
+    pub fn handleBoardWorkerCompact(self: *HttpMcpServer, allocator: std.mem.Allocator, body: []const u8) BoardHttpResponse {
+        if (!self.ctx.allow_files) {
+            return boardError(allocator, 403, "403 Forbidden", "permission_error", "worker control requires --mcp-root");
+        }
+        var req = switch (parseBoardJsonObject(allocator, body, "payload too large")) {
+            .ok => |p| p,
+            .err => |resp| return resp,
+        };
+        defer req.parsed.deinit();
+        const target = extractBoardTarget(req.obj) orelse {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing non-empty string field 'worker_id' (or 'target')");
+        };
+        const raw = self.ctx.pool.compactWorker(target) catch |err| return switch (err) {
+            error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
+            error.WorkerNotRunning => boardError(allocator, 409, "409 Conflict", "conflict_error", "worker has exited"),
+            else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "worker compact failed"),
+        };
+        defer self.allocator.free(raw);
+        const dup = allocator.dupe(u8, raw) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
+    }
+
+    pub fn handleBoardWorkerPause(self: *HttpMcpServer, allocator: std.mem.Allocator, body: []const u8) BoardHttpResponse {
+        if (!self.ctx.allow_files) {
+            return boardError(allocator, 403, "403 Forbidden", "permission_error", "worker control requires --mcp-root");
+        }
+        var req = switch (parseBoardJsonObject(allocator, body, "payload too large")) {
+            .ok => |p| p,
+            .err => |resp| return resp,
+        };
+        defer req.parsed.deinit();
+        const target = extractBoardTarget(req.obj) orelse {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing non-empty string field 'worker_id' (or 'target')");
+        };
+
+        var do_resume = false;
+        if (req.obj.get("resume")) |rv| {
+            switch (rv) {
+                .null => {},
+                .bool => |b| do_resume = b,
+                else => return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'resume' must be a boolean"),
+            }
+        }
+        if (req.obj.get("action")) |av| {
+            switch (av) {
+                .null => {},
+                .string => |s| {
+                    if (std.mem.eql(u8, s, "resume")) {
+                        do_resume = true;
+                    } else if (std.mem.eql(u8, s, "pause")) {
+                        do_resume = false;
+                    } else {
+                        return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'action' must be 'pause' or 'resume'");
+                    }
+                },
+                else => return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'action' must be 'pause' or 'resume'"),
+            }
+        }
+
+        const raw = (if (do_resume) self.ctx.pool.resumeWorker(target) else self.ctx.pool.pauseWorker(target)) catch |err| return switch (err) {
+            error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
+            error.WorkerNotRunning => boardError(allocator, 409, "409 Conflict", "conflict_error", "worker has exited"),
+            error.WorkerNotPaused => boardError(allocator, 409, "409 Conflict", "conflict_error", "worker is not paused"),
+            else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "worker pause/resume failed"),
+        };
+        defer self.allocator.free(raw);
+        const dup = allocator.dupe(u8, raw) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
+    }
+
+    pub fn handleBoardWorkerResume(self: *HttpMcpServer, allocator: std.mem.Allocator, body: []const u8) BoardHttpResponse {
+        if (!self.ctx.allow_files) {
+            return boardError(allocator, 403, "403 Forbidden", "permission_error", "worker control requires --mcp-root");
+        }
+        var req = switch (parseBoardJsonObject(allocator, body, "payload too large")) {
+            .ok => |p| p,
+            .err => |resp| return resp,
+        };
+        defer req.parsed.deinit();
+        const target = extractBoardTarget(req.obj) orelse {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing non-empty string field 'worker_id' (or 'target')");
+        };
+        const raw = self.ctx.pool.resumeWorker(target) catch |err| return switch (err) {
+            error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
+            error.WorkerNotRunning => boardError(allocator, 409, "409 Conflict", "conflict_error", "worker has exited"),
+            error.WorkerNotPaused => boardError(allocator, 409, "409 Conflict", "conflict_error", "worker is not paused"),
+            else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "worker resume failed"),
+        };
+        defer self.allocator.free(raw);
+        const dup = allocator.dupe(u8, raw) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
+    }
+
+    pub fn handleBoardWorkerAbortAll(self: *HttpMcpServer, allocator: std.mem.Allocator) BoardHttpResponse {
+        if (!self.ctx.allow_files) {
+            return boardError(allocator, 403, "403 Forbidden", "permission_error", "worker control requires --mcp-root");
+        }
+        const raw = self.ctx.pool.abortAll() catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "abort-all failed");
+        };
+        defer self.allocator.free(raw);
+        const dup = allocator.dupe(u8, raw) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
+    }
+
+    pub fn handleBoardWorkerDelete(self: *HttpMcpServer, allocator: std.mem.Allocator, body: []const u8) BoardHttpResponse {
+        if (!self.ctx.allow_files) {
+            return boardError(allocator, 403, "403 Forbidden", "permission_error", "worker control requires --mcp-root");
+        }
+        var req = switch (parseBoardJsonObject(allocator, body, "payload too large")) {
+            .ok => |p| p,
+            .err => |resp| return resp,
+        };
+        defer req.parsed.deinit();
+        const target = extractBoardTarget(req.obj) orelse {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing non-empty string field 'target' (or 'worker_id'/'wid')");
+        };
+        const raw = self.ctx.pool.deleteWorker(target) catch |err| return switch (err) {
+            error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
+            error.WorkerStillActive => boardError(allocator, 409, "409 Conflict", "conflict_error", "cannot delete an active or paused worker; abort/terminate it first"),
+            else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "worker delete failed"),
+        };
+        defer self.allocator.free(raw);
+        const dup = allocator.dupe(u8, raw) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
     }
 
     pub fn handleBoardWorkerAbort(self: *HttpMcpServer, allocator: std.mem.Allocator, body: []const u8) BoardHttpResponse {
@@ -886,23 +1325,35 @@ pub fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
         }
     }
 
-    // 3. Route dispatch: `POST /mcp` + loopback-guarded `/board/{messages,wait,post,clear,workers,workers/abort,workers/max-turns,workers/<id>/log}`.
+    // 3. Route dispatch: `POST /mcp` + loopback-guarded `/board/*` endpoints.
     const is_mcp = std.mem.eql(u8, path, "/mcp");
     const is_board_messages = std.mem.eql(u8, path, "/board/messages");
     const is_board_wait = std.mem.eql(u8, path, "/board/wait");
     const is_board_post = std.mem.eql(u8, path, "/board/post");
     const is_board_clear = std.mem.eql(u8, path, "/board/clear");
+    const is_board_namer_suggest = std.mem.eql(u8, path, "/board/namer/suggest");
     const is_board_workers = std.mem.eql(u8, path, "/board/workers");
+    const is_board_workers_spawn = std.mem.eql(u8, path, "/board/workers/spawn");
+    const is_board_workers_compact = std.mem.eql(u8, path, "/board/workers/compact");
+    const is_board_workers_pause = std.mem.eql(u8, path, "/board/workers/pause");
+    const is_board_workers_resume = std.mem.eql(u8, path, "/board/workers/resume");
     const is_board_workers_abort = std.mem.eql(u8, path, "/board/workers/abort");
+    const is_board_workers_abort_all = std.mem.eql(u8, path, "/board/workers/abort-all");
+    const is_board_workers_delete = std.mem.eql(u8, path, "/board/workers/delete");
     const is_board_workers_max_turns = std.mem.eql(u8, path, "/board/workers/max-turns");
     const board_worker_log_id = extractWorkerLogId(path, "/board/workers/");
 
-    if (!is_mcp and !is_board_messages and !is_board_wait and !is_board_post and !is_board_clear and !is_board_workers and !is_board_workers_abort and !is_board_workers_max_turns and board_worker_log_id == null) {
+    if (!is_mcp and !is_board_messages and !is_board_wait and !is_board_post and !is_board_clear and
+        !is_board_namer_suggest and !is_board_workers and !is_board_workers_spawn and !is_board_workers_compact and
+        !is_board_workers_pause and !is_board_workers_resume and !is_board_workers_abort and
+        !is_board_workers_abort_all and !is_board_workers_delete and !is_board_workers_max_turns and
+        board_worker_log_id == null)
+    {
         sendSimpleResponse(fd, "404 Not Found", "text/plain", "Not Found (use POST /mcp or /board/*)");
         return;
     }
 
-    if (is_board_messages or is_board_wait or is_board_workers or board_worker_log_id != null) {
+    if (is_board_messages or is_board_wait or is_board_namer_suggest or is_board_workers or board_worker_log_id != null) {
         if (!std.mem.eql(u8, method, "GET")) {
             sendSimpleResponse(fd, "405 Method Not Allowed", "text/plain", "Method Not Allowed (use GET)");
             return;
@@ -911,6 +1362,8 @@ pub fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
             self.handleBoardMessages(a, query)
         else if (is_board_wait)
             self.handleBoardWaitWithPeer(a, query, fd, mcp_board.MAX_WAIT_MS)
+        else if (is_board_namer_suggest)
+            self.handleBoardNamerSuggest(a)
         else if (board_worker_log_id) |wid|
             self.handleBoardWorkerLog(a, wid, query)
         else
@@ -920,19 +1373,19 @@ pub fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
         return;
     }
 
-    // Remaining routes (`POST /mcp`, `POST /board/post`, `POST /board/clear`, `POST /board/workers/abort`) require POST.
+    // Remaining routes require POST.
     if (!std.mem.eql(u8, method, "POST")) {
         sendSimpleResponse(fd, "405 Method Not Allowed", "text/plain", "Method Not Allowed (use POST)");
         return;
     }
-    if (is_board_clear) {
+    if (is_board_clear or is_board_workers_abort_all) {
         if (has_content_length and content_length > MAX_BOARD_POST_BYTES) {
             const resp = HttpMcpServer.boardError(a, 413, "413 Payload Too Large", "invalid_request_error", "payload exceeds 64 KiB limit");
             defer resp.deinit(a);
             sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
             return;
         }
-        const resp = self.handleBoardClear(a);
+        const resp = if (is_board_clear) self.handleBoardClear(a) else self.handleBoardWorkerAbortAll(a);
         defer resp.deinit(a);
         sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
         return;
@@ -941,7 +1394,9 @@ pub fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
         sendSimpleResponse(fd, "411 Length Required", "text/plain", "Content-Length required");
         return;
     }
-    const is_board_small_post = is_board_post or is_board_workers_abort or is_board_workers_max_turns;
+    const is_board_small_post = is_board_post or is_board_workers_spawn or is_board_workers_compact or
+        is_board_workers_pause or is_board_workers_resume or is_board_workers_abort or
+        is_board_workers_delete or is_board_workers_max_turns;
     const max_len: usize = if (is_board_small_post) MAX_BOARD_POST_BYTES else MAX_BODY_BYTES;
     if (content_length > max_len) {
         if (is_board_small_post) {
@@ -976,8 +1431,38 @@ pub fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
         sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
         return;
     }
+    if (is_board_workers_spawn) {
+        const resp = self.handleBoardWorkerSpawn(a, body);
+        defer resp.deinit(a);
+        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
+        return;
+    }
+    if (is_board_workers_compact) {
+        const resp = self.handleBoardWorkerCompact(a, body);
+        defer resp.deinit(a);
+        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
+        return;
+    }
+    if (is_board_workers_pause) {
+        const resp = self.handleBoardWorkerPause(a, body);
+        defer resp.deinit(a);
+        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
+        return;
+    }
+    if (is_board_workers_resume) {
+        const resp = self.handleBoardWorkerResume(a, body);
+        defer resp.deinit(a);
+        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
+        return;
+    }
     if (is_board_workers_abort) {
         const resp = self.handleBoardWorkerAbort(a, body);
+        defer resp.deinit(a);
+        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
+        return;
+    }
+    if (is_board_workers_delete) {
+        const resp = self.handleBoardWorkerDelete(a, body);
         defer resp.deinit(a);
         sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
         return;
@@ -1024,4 +1509,81 @@ pub fn spliceCoordinatorOnline(allocator: std.mem.Allocator, raw: []const u8, on
         }
     }
     return std.fmt.allocPrint(allocator, "{{\"coordinator_online\":{s}}}", .{flag});
+}
+
+/// Formats the enriched `GET /api/board/workers` envelope:
+/// `{"coordinator_online":bool,"fast_model":{configured,active,mode},"workspace_root":str|null,"workers":[...]}`.
+pub fn formatBoardWorkersEnvelope(
+    allocator: std.mem.Allocator,
+    raw_pool_json: []const u8,
+    coordinator_online: bool,
+    fm: fast_model.FastModelResolution,
+    workspace_root: ?[]const u8,
+) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.print("{{\"coordinator_online\":{s},\"fast_model\":", .{if (coordinator_online) "true" else "false"});
+    try fast_model.writeFastModelJson(w, fm);
+    try w.writeAll(",\"workspace_root\":");
+    if (workspace_root) |ws| {
+        try w.print("{f}", .{json_text.Str{ .s = ws }});
+    } else {
+        try w.writeAll("null");
+    }
+    const trimmed = std.mem.trim(u8, raw_pool_json, " \t\r\n");
+    if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
+        const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
+        if (inner.len > 0) {
+            try w.writeByte(',');
+            try w.writeAll(inner);
+        }
+    }
+    try w.writeByte('}');
+    return out.toOwnedSlice();
+}
+
+/// Validates loaded model residency from a `/v1/models` JSON response body.
+pub fn parseLoadedModelQuery(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    requested: ?[]const u8,
+    out_id_buf: []u8,
+) LoadedModelQuery {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return .no_model_loaded;
+    defer parsed.deinit();
+    return extractLoadedModelFromJson(parsed.value, requested, out_id_buf);
+}
+
+fn extractLoadedModelFromJson(val: std.json.Value, requested: ?[]const u8, out_id_buf: []u8) LoadedModelQuery {
+    if (val != .object) return .no_model_loaded;
+    const data = val.object.get("data") orelse return .no_model_loaded;
+    if (data != .array) return .no_model_loaded;
+
+    var any_loaded = false;
+    for (data.array.items) |item| {
+        if (item != .object) continue;
+        const id_v = item.object.get("id") orelse continue;
+        if (id_v != .string or id_v.string.len == 0) continue;
+        const loaded = if (item.object.get("loaded")) |lv| (lv == .bool and lv.bool) else false;
+        if (!loaded) continue;
+        any_loaded = true;
+        if (requested) |req_id| {
+            if (!std.mem.eql(u8, id_v.string, req_id)) continue;
+        }
+        if (id_v.string.len > out_id_buf.len) return .model_not_loaded;
+        @memcpy(out_id_buf[0..id_v.string.len], id_v.string);
+        var max_ctx: ?u64 = null;
+        for ([_][]const u8{ "max_model_len", "context_length", "max_context_tokens" }) |k| {
+            if (item.object.get(k)) |cv| {
+                if (cv == .integer and cv.integer > 0) {
+                    max_ctx = std.math.cast(u64, cv.integer);
+                    break;
+                }
+            }
+        }
+        return .{ .ok = .{ .id = out_id_buf[0..id_v.string.len], .max_context_tokens = max_ctx } };
+    }
+    if (requested != null and any_loaded) return .model_not_loaded;
+    return if (requested != null) .model_not_loaded else .no_model_loaded;
 }

@@ -1102,3 +1102,424 @@ test "worker_pool: ST-2 concurrent duplicate-name, at-capacity, and shutdown spa
         try testing.expectEqual(@as(usize, 0), try countJsonlFiles(io, log_tmp.dir));
     }
 }
+
+test "worker_pool: 1.10 namer suggest/reserve, RO enforcement, presets, cwd symlink escape rejection, and enriched status" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    var outer = testing.tmpDir(.{});
+    defer outer.cleanup();
+    try outer.dir.createDir(io, "ws", .default_dir);
+    try outer.dir.createDir(io, "ws/sub", .default_dir);
+    try outer.dir.createDir(io, "outside", .default_dir);
+    const outer_real = try outer.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(outer_real);
+    const root_real = try std.fs.path.join(a, &.{ outer_real, "ws" });
+    defer a.free(root_real);
+    const outside_real = try std.fs.path.join(a, &.{ outer_real, "outside" });
+    defer a.free(outside_real);
+    // Symlink inside workspace pointing outside workspace must be rejected!
+    {
+        var ws_dir = try std.Io.Dir.openDirAbsolute(io, root_real, .{});
+        defer ws_dir.close(io);
+        try ws_dir.symLink(io, outside_real, "escape_link", .{ .is_directory = true });
+    }
+
+    var srv: MockSushiServer = .{ .lfd = -1, .port = 0 };
+    try srv.start();
+    defer srv.shutdown();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.port});
+    defer a.free(url);
+
+    var pool = WorkerPool.init(a, io, url, root_real, null);
+    defer pool.deinit();
+
+    // 1. Namer suggestName is non-consuming (rerolls pair, keeps seq=1); spawn with omitted name reserves it!
+    const s1 = pool.suggestName();
+    const s2 = pool.suggestName();
+    try testing.expect(std.mem.endsWith(u8, s1.slice(), "-1"));
+    try testing.expect(std.mem.endsWith(u8, s2.slice(), "-1"));
+    try testing.expect(!std.mem.eql(u8, s1.slice(), s2.slice()));
+
+    // Reserved names, invalid compact threshold, traversal & symlink escape are rejected WITHOUT burning seq=1!
+    try testing.expectError(error.InvalidWorkerName, pool.spawn(.{ .prompt = "hi", .name = "coordinator" }, null));
+    try testing.expectError(error.InvalidWorkerName, pool.spawn(.{ .prompt = "hi", .name = "user" }, null));
+    try testing.expectError(error.InvalidCompactThreshold, pool.spawn(.{ .prompt = "hi", .compact_threshold_pct = 49 }, null));
+    try testing.expectError(error.InvalidCompactThreshold, pool.spawn(.{ .prompt = "hi", .compact_threshold_pct = 99 }, null));
+    try testing.expectError(error.CwdOutsideWorkspace, pool.spawn(.{ .prompt = "hi", .cwd = "../outside" }, null));
+    try testing.expectError(error.CwdOutsideWorkspace, pool.spawn(.{ .prompt = "hi", .cwd = "escape_link" }, null));
+    try testing.expectError(error.CwdOutsideWorkspace, pool.spawn(.{ .prompt = "hi", .cwd = outside_real }, null));
+    // Sequence number is still 1!
+    try testing.expect(std.mem.endsWith(u8, pool.suggestName().slice(), "-1"));
+
+    // 2. RO worker cannot spawn with worktree=true, and RO preset defaults to read_only + strips edit_file/bash!
+    try testing.expectError(error.WorktreeRequiresFullAccess, pool.spawn(.{
+        .prompt = "audit",
+        .model = "m",
+        .access_mode = .read_only,
+        .worktree = true,
+    }, null));
+    try testing.expectError(error.WorktreeRequiresFullAccess, pool.spawn(.{
+        .prompt = "audit",
+        .model = "m",
+        .preset = .reviewer,
+        .worktree = true,
+    }, null));
+
+    const preview1 = pool.suggestName();
+    const sp_ro = try pool.spawn(.{
+        .prompt = "review subdir",
+        .model = "mock-ro-model",
+        .cwd = "sub",
+        .preset = .reviewer,
+        .tools = "read_file,edit_file,bash,grep",
+        .max_context_tokens = 65_536,
+        .compact_threshold_pct = 85,
+    }, null);
+    defer a.free(sp_ro);
+    var p_ro = try std.json.parseFromSlice(std.json.Value, a, sp_ro, .{});
+    defer p_ro.deinit();
+    const ro_name = p_ro.value.object.get("name").?.string;
+    try testing.expectEqualStrings(preview1.slice(), ro_name);
+    try testing.expectEqualStrings("read_only", p_ro.value.object.get("access_mode").?.string);
+    try testing.expectEqualStrings("sub", p_ro.value.object.get("cwd_rel").?.string);
+    try testing.expectEqual(@as(i64, 65_536), p_ro.value.object.get("max_context_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 85), p_ro.value.object.get("compact_threshold_pct").?.integer);
+
+    // Wait for RO worker to settle and verify server-side RO enforcement at dispatch time!
+    const st_ro = try pool.status(ro_name, 3000, 10, null);
+    defer a.free(st_ro);
+    const w_ro = pool.findWorker(ro_name) orelse return error.TestUnexpectedResult;
+    defer w_ro.release();
+    const nw_ro = w_ro.native.?;
+    try testing.expect(!nw_ro.allow.edit_file);
+    try testing.expect(!nw_ro.allow.bash);
+    try testing.expect(nw_ro.allow.read_file);
+    try testing.expect(nw_ro.allow.grep);
+    const blocked_edit = try nw_ro.dispatchTool("edit_file", "{\"path\":\"x.txt\",\"old_string\":\"\",\"new_string\":\"pwn\"}");
+    defer a.free(blocked_edit.output);
+    try testing.expect(blocked_edit.is_error);
+    const blocked_bash = try nw_ro.dispatchTool("bash", "{\"command\":\"echo pwn\"}");
+    defer a.free(blocked_bash.output);
+    try testing.expect(blocked_bash.is_error);
+
+    // 3. Explicit suggested name consumes & advances monotonic seq to 3!
+    const preview2 = pool.suggestName();
+    try testing.expect(std.mem.endsWith(u8, preview2.slice(), "-2"));
+    const sp_coder = try pool.spawn(.{
+        .prompt = "implement feature",
+        .name = preview2.slice(),
+        .model = "mock-rw-model",
+        .preset = .coder,
+    }, null);
+    defer a.free(sp_coder);
+    var p_coder = try std.json.parseFromSlice(std.json.Value, a, sp_coder, .{});
+    defer p_coder.deinit();
+    try testing.expectEqualStrings("full_access", p_coder.value.object.get("access_mode").?.string);
+    try testing.expect(std.mem.endsWith(u8, pool.suggestName().slice(), "-3"));
+
+    // 4. Enriched list status exposes all 1.10 fields per worker.
+    const list_j = try pool.status(null, 0, 10, null);
+    defer a.free(list_j);
+    var parsed_list = try std.json.parseFromSlice(std.json.Value, a, list_j, .{});
+    defer parsed_list.deinit();
+    const workers = parsed_list.value.object.get("workers").?.array.items;
+    try testing.expectEqual(@as(usize, 2), workers.len);
+    const w0 = workers[0].object;
+    try testing.expectEqualStrings("mock-ro-model", w0.get("model").?.string);
+    try testing.expectEqualStrings("read_only", w0.get("access_mode").?.string);
+    try testing.expectEqualStrings("sub", w0.get("cwd_rel").?.string);
+    try testing.expect(w0.get("worktree_rel").? == .null);
+    try testing.expectEqual(@as(i64, 65_536), w0.get("max_context_tokens").?.integer);
+    try testing.expect(w0.get("context_tokens") != null);
+    try testing.expect(w0.get("prompt_tokens") != null);
+    try testing.expect(w0.get("ctx_pct") != null);
+    try testing.expectEqual(@as(i64, 85), w0.get("compact_threshold_pct").?.integer);
+    try testing.expectEqual(@as(i64, 0), w0.get("compactions").?.integer);
+    try testing.expectEqual(false, w0.get("compacting").?.bool);
+    try testing.expect(w0.get("last_compact_model").? == .null);
+    try testing.expect(w0.get("stall_sec") != null);
+}
+
+test "worker_pool: 1.10 git worktree lifecycle (non-git rejection, create + cleanup on delete and errdefer)" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    var srv: MockSushiServer = .{ .lfd = -1, .port = 0 };
+    try srv.start();
+    defer srv.shutdown();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.port});
+    defer a.free(url);
+
+    // 1. Non-git workspace (strictly outside any parent `.git` repo) gracefully rejects `worktree: true`.
+    {
+        const ts_ns = std.Io.Timestamp.now(io, .real).toNanoseconds();
+        const non_git_path = try std.fmt.allocPrint(a, "/tmp/sushi-nongit-test-{d}", .{ts_ns});
+        defer a.free(non_git_path);
+        var tmp_root = try std.Io.Dir.openDirAbsolute(io, "/tmp", .{});
+        defer tmp_root.close(io);
+        const leaf = std.fs.path.basename(non_git_path);
+        try tmp_root.createDir(io, leaf, .default_dir);
+        defer tmp_root.deleteTree(io, leaf) catch {};
+        const non_git_real_z = try std.Io.Dir.realPathFileAbsoluteAlloc(io, non_git_path, a);
+        defer a.free(non_git_real_z);
+        var pool = WorkerPool.init(a, io, url, non_git_real_z, null);
+        defer pool.deinit();
+        try testing.expect(std.mem.endsWith(u8, pool.suggestName().slice(), "-1"));
+        try testing.expectError(error.NotAGitRepository, pool.spawn(.{
+            .prompt = "edit",
+            .model = "m",
+            .access_mode = .full_access,
+            .worktree = true,
+        }, null));
+        // Failed non-git worktree check MUST NOT burn SessionNamer seq 1!
+        try testing.expect(std.mem.endsWith(u8, pool.suggestName().slice(), "-1"));
+    }
+
+    // 2. Real git repo: creates `<root>/.sushi-worktrees/<name>`, tracks `worktree_rel`, cleans up on delete!
+    {
+        var repo_tmp = testing.tmpDir(.{});
+        defer repo_tmp.cleanup();
+        const repo_real = try repo_tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(repo_real);
+
+        // Initialize minimal project-agnostic git repo with 1 commit.
+        {
+            const cmds = [_][]const []const u8{
+                &.{ "git", "-C", repo_real, "init" },
+                &.{ "git", "-C", repo_real, "config", "user.email", "test@example.com" },
+                &.{ "git", "-C", repo_real, "config", "user.name", "Test User" },
+            };
+            for (cmds) |argv| {
+                const r = try std.process.run(a, io, .{ .argv = argv });
+                a.free(r.stdout);
+                a.free(r.stderr);
+                try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+            }
+            try repo_tmp.dir.writeFile(io, .{ .sub_path = "README.md", .data = "hello\n" });
+            try repo_tmp.dir.createDir(io, "untracked_sub", .default_dir);
+            const r_add = try std.process.run(a, io, .{ .argv = &.{ "git", "-C", repo_real, "add", "README.md" } });
+            a.free(r_add.stdout);
+            a.free(r_add.stderr);
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_add.term);
+            const r_commit = try std.process.run(a, io, .{ .argv = &.{ "git", "-C", repo_real, "commit", "-m", "init" } });
+            a.free(r_commit.stdout);
+            a.free(r_commit.stderr);
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_commit.term);
+        }
+
+        var pool = WorkerPool.init(a, io, url, repo_real, null);
+        defer pool.deinit();
+
+        // Spawn failure when `cwd` is untracked in HEAD must clean up the created worktree via errdefer!
+        try testing.expectError(error.CwdNotDirectory, pool.spawn(.{
+            .prompt = "edit untracked",
+            .name = "wt-fail",
+            .model = "m",
+            .cwd = "untracked_sub",
+            .access_mode = .full_access,
+            .worktree = true,
+        }, null));
+        const failed_wt = try std.fs.path.join(a, &.{ repo_real, ".sushi-worktrees", "wt-fail" });
+        defer a.free(failed_wt);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, failed_wt, .{}));
+
+        // Successful full_access worktree spawn.
+        const sp = try pool.spawn(.{
+            .prompt = "work in isolation",
+            .name = "wt-ok",
+            .model = "m",
+            .access_mode = .full_access,
+            .worktree = true,
+        }, null);
+        defer a.free(sp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, sp, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings(".sushi-worktrees/wt-ok", parsed.value.object.get("worktree_rel").?.string);
+
+        const ok_wt = try std.fs.path.join(a, &.{ repo_real, ".sushi-worktrees", "wt-ok" });
+        defer a.free(ok_wt);
+        try std.Io.Dir.accessAbsolute(io, ok_wt, .{});
+
+        // Cannot delete active worker; must abort/terminate first.
+        try testing.expectError(error.WorkerStillActive, pool.deleteWorker("wt-ok"));
+        const ab = try pool.abort("wt-ok", true);
+        defer a.free(ab);
+
+        // Deleting ended worker removes it from pool AND cleans up its git worktree on disk!
+        const del = try pool.deleteWorker("wt-ok");
+        defer a.free(del);
+        try testing.expect(std.mem.indexOf(u8, del, "\"deleted\":1") != null);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, ok_wt, .{}));
+
+        // Auto-prune at `max_workers = 1` cleanly removes the evicted exited worker's git worktree!
+        pool.max_workers = 1;
+        const sp_evict = try pool.spawn(.{
+            .prompt = "evict me",
+            .name = "wt-evict",
+            .model = "m",
+            .access_mode = .full_access,
+            .worktree = true,
+        }, null);
+        defer a.free(sp_evict);
+        const evict_wt = try std.fs.path.join(a, &.{ repo_real, ".sushi-worktrees", "wt-evict" });
+        defer a.free(evict_wt);
+        try std.Io.Dir.accessAbsolute(io, evict_wt, .{});
+        const ab_ev = try pool.abort("wt-evict", true);
+        defer a.free(ab_ev);
+
+        // Spawning next worker evicts `wt-evict` and cleans up `.sushi-worktrees/wt-evict`!
+        const sp_next = try pool.spawn(.{
+            .prompt = "replacement",
+            .name = "wt-next",
+            .model = "m",
+            .access_mode = .full_access,
+        }, null);
+        defer a.free(sp_next);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, evict_wt, .{}));
+    }
+
+    // 3. `removeGitWorktree` security hardening: refuses "..", ".", leading "-", symlinked `.sushi-worktrees`,
+    //    and symlinked leaf entries without ever deleting external targets or the workspace root!
+    {
+        var outer = testing.tmpDir(.{});
+        defer outer.cleanup();
+        try outer.dir.createDir(io, "ws", .default_dir);
+        try outer.dir.createDir(io, "ws/.sushi-worktrees", .default_dir);
+        try outer.dir.writeFile(io, .{ .sub_path = "ws/keep.txt", .data = "safe\n" });
+        try outer.dir.createDir(io, "ext_target", .default_dir);
+        try outer.dir.writeFile(io, .{ .sub_path = "ext_target/secret.txt", .data = "do-not-delete\n" });
+
+        const outer_real = try outer.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(outer_real);
+        const ws_real = try std.fs.path.join(a, &.{ outer_real, "ws" });
+        defer a.free(ws_real);
+        const ext_real = try std.fs.path.join(a, &.{ outer_real, "ext_target" });
+        defer a.free(ext_real);
+
+        // (a) Traversal & invalid leaf names (`..`, `.`, `-flag`) must be ignored; `ws/keep.txt` stays intact.
+        for ([_][]const u8{ "..", ".", "-bad", "a/b" }) |bad_leaf| {
+            const p = try std.fmt.allocPrint(a, "{s}/.sushi-worktrees/{s}", .{ ws_real, bad_leaf });
+            defer a.free(p);
+            sut.removeGitWorktree(a, io, ws_real, p);
+        }
+        try outer.dir.access(io, "ws/keep.txt", .{});
+
+        // (b) Symlinked leaf inside `.sushi-worktrees/` pointing outside: unlinks ONLY the symlink, target stays intact!
+        {
+            const wt_dir_path = try std.fs.path.join(a, &.{ ws_real, ".sushi-worktrees" });
+            defer a.free(wt_dir_path);
+            var wt_dir = try std.Io.Dir.openDirAbsolute(io, wt_dir_path, .{});
+            defer wt_dir.close(io);
+            try wt_dir.symLink(io, ext_real, "sneaky-leaf", .{ .is_directory = true });
+        }
+        const sneaky_path = try std.fs.path.join(a, &.{ ws_real, ".sushi-worktrees", "sneaky-leaf" });
+        defer a.free(sneaky_path);
+        sut.removeGitWorktree(a, io, ws_real, sneaky_path);
+        // External target MUST remain untouched!
+        try outer.dir.access(io, "ext_target/secret.txt", .{});
+
+        // (c) Swapped `.sushi-worktrees` symlink pointing to an external directory: refused completely!
+        try outer.dir.createDir(io, "ws2", .default_dir);
+        const ws2_real = try std.fs.path.join(a, &.{ outer_real, "ws2" });
+        defer a.free(ws2_real);
+        try outer.dir.createDir(io, "ext_target/victim", .default_dir);
+        try outer.dir.writeFile(io, .{ .sub_path = "ext_target/victim/data.txt", .data = "preserve\n" });
+        {
+            var ws2_dir = try std.Io.Dir.openDirAbsolute(io, ws2_real, .{});
+            defer ws2_dir.close(io);
+            try ws2_dir.symLink(io, ext_real, ".sushi-worktrees", .{ .is_directory = true });
+        }
+        const swapped_path = try std.fs.path.join(a, &.{ ws2_real, ".sushi-worktrees", "victim" });
+        defer a.free(swapped_path);
+        sut.removeGitWorktree(a, io, ws2_real, swapped_path);
+        try outer.dir.access(io, "ext_target/victim/data.txt", .{});
+    }
+}
+
+test "worker_pool: 1.10 pause/resume, compact + FastModelResolver wiring, abortAll, and deleteWorker active refusal + bulk ended" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    var srv: MockSushiServer = .{ .lfd = -1, .port = 0 };
+    try srv.start();
+    defer srv.shutdown();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.port});
+    defer a.free(url);
+
+    var pool = WorkerPool.init(a, io, url, root_real, null);
+    defer pool.deinit();
+
+    // Wire a FastModelResolver callback and confirm it reaches spawned workers!
+    const FastProbe = struct {
+        called: std.atomic.Value(usize) = .init(0),
+        fn resolve(raw_ctx: *anyopaque, _: []const u8, out_buf: []u8) ?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            _ = self.called.fetchAdd(1, .acq_rel);
+            const id = "fast-mini-4bpw";
+            @memcpy(out_buf[0..id.len], id);
+            return out_buf[0..id.len];
+        }
+    };
+    var probe = FastProbe{};
+    pool.setFastModelResolver(.{ .ctx = &probe, .resolveFn = FastProbe.resolve });
+
+    const s1 = try pool.spawn(.{ .prompt = "task1", .name = "p1", .model = "m" }, null);
+    defer a.free(s1);
+    const s2 = try pool.spawn(.{ .prompt = "task2", .name = "p2", .model = "m" }, null);
+    defer a.free(s2);
+
+    // Wait for both to settle idle.
+    const st1 = try pool.status("p1", 3000, 10, null);
+    defer a.free(st1);
+    const st2 = try pool.status("p2", 3000, 10, null);
+    defer a.free(st2);
+
+    // Verify FastModelResolver was wired into NativeWorker.
+    {
+        const w1 = pool.findWorker("p1") orelse return error.TestUnexpectedResult;
+        defer w1.release();
+        var buf: [64]u8 = undefined;
+        const resolved = w1.native.?.fast_model_resolver.?.resolveFn(w1.native.?.fast_model_resolver.?.ctx, "m", &buf);
+        try testing.expectEqualStrings("fast-mini-4bpw", resolved.?);
+        try testing.expectEqual(@as(usize, 1), probe.called.load(.acquire));
+    }
+
+    // Resume on non-paused worker -> WorkerNotPaused.
+    try testing.expectError(error.WorkerNotPaused, pool.resumeWorker("p1"));
+
+    // Pause p1 -> state == "paused"; deleteWorker refuses paused worker!
+    const pj = try pool.pauseWorker("p1");
+    defer a.free(pj);
+    try testing.expect(std.mem.indexOf(u8, pj, "\"paused\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, pj, "\"state\":\"paused\"") != null);
+    try testing.expectError(error.WorkerStillActive, pool.deleteWorker("p1"));
+
+    // Manual compact queues cleanly on paused/idle worker.
+    const cj = try pool.compactWorker("p1");
+    defer a.free(cj);
+    try testing.expect(std.mem.indexOf(u8, cj, "\"queued\":true") != null);
+
+    // Resume p1 -> state transitions back to running/idle.
+    const rj = try pool.resumeWorker("p1");
+    defer a.free(rj);
+    try testing.expect(std.mem.indexOf(u8, rj, "\"resumed\":true") != null);
+    const st1_after = try pool.status("p1", 3000, 10, null);
+    defer a.free(st1_after);
+
+    // abortAll terminates both live workers.
+    const ab_all = try pool.abortAll();
+    defer a.free(ab_all);
+    try testing.expect(std.mem.indexOf(u8, ab_all, "\"aborted\":2") != null);
+
+    // Bulk delete `ended` removes both ended workers!
+    const del_ended = try pool.deleteWorker("ended");
+    defer a.free(del_ended);
+    try testing.expect(std.mem.indexOf(u8, del_ended, "\"deleted\":2") != null);
+    try testing.expect(std.mem.indexOf(u8, del_ended, "\"remaining\":0") != null);
+}

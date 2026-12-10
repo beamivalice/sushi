@@ -70,6 +70,7 @@ pub const LaunchArgs = struct {
     mcp_port_flag: ?u16 = null,
     mcp_port: u16 = 0,
     mcp_root: ?[]const u8 = null,
+    mcp_legacy_tools: bool = false,
     fast_model_flag: ?[]const u8 = null,
     host_flag: ?[]const u8 = null,
     host: []const u8 = "",
@@ -189,6 +190,8 @@ pub fn parseLaunchArgs(
         } else if (std.mem.eql(u8, args[i], "--mcp-root") and flag_value.follows(args, i)) {
             i += 1;
             out.mcp_root = cli_mod.resolveRelativeDir(allocator, io, args[i]) orelse args[i];
+        } else if (std.mem.eql(u8, args[i], "--mcp-legacy-tools")) {
+            out.mcp_legacy_tools = true;
         } else if (std.mem.eql(u8, args[i], "--fast-model") and flag_value.follows(args, i)) {
             i += 1;
             out.fast_model_flag = flag_value.parseFastModel(args[i]) orelse {

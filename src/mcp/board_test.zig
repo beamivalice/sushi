@@ -758,3 +758,28 @@ test "mcp_board: coordinator presence is online while a client is blocked on a c
     try std.testing.expect(board.coordinatorLastSeenMs() >= seen_while_waiting);
     try std.testing.expect(!board.isCoordinatorOnline());
 }
+
+test "board: readSeqsJson returns exact stored sequence numbers oldest-first and skips missing seqs" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var board = Board.init(a, io);
+    defer board.deinit();
+
+    var r1 = try board.post("alice", "first");
+    defer r1.deinit(a);
+    var r2 = try board.post("bob", "second");
+    defer r2.deinit(a);
+    var r3 = try board.post("carol", "third");
+    defer r3.deinit(a);
+
+    const j = try board.readSeqsJson(a, &.{ 3, 999, 1 });
+    defer a.free(j);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, j, .{});
+    defer parsed.deinit();
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), msgs.len);
+    try std.testing.expectEqual(@as(i64, 1), msgs[0].object.get("seq").?.integer);
+    try std.testing.expectEqualStrings("first", msgs[0].object.get("text").?.string);
+    try std.testing.expectEqual(@as(i64, 3), msgs[1].object.get("seq").?.integer);
+    try std.testing.expectEqualStrings("third", msgs[1].object.get("text").?.string);
+}

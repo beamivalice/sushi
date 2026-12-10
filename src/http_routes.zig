@@ -40,8 +40,15 @@ pub const RouteId = enum {
     board_wait,
     board_post,
     board_clear,
+    board_namer_suggest,
     board_workers,
+    board_workers_spawn,
+    board_workers_compact,
+    board_workers_pause,
+    board_workers_resume,
     board_workers_abort,
+    board_workers_abort_all,
+    board_workers_delete,
     board_workers_max_turns,
     board_worker_log,
     tools,
@@ -146,8 +153,15 @@ pub const table = [_]Spec{
     .{ .id = .board_wait, .pattern = "/api/board/wait", .allow = "GET", .admin = true, .cross_origin = .always },
     .{ .id = .board_post, .pattern = "/api/board/post", .allow = "POST", .admin = true, .cross_origin = .always },
     .{ .id = .board_clear, .pattern = "/api/board/clear", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .board_namer_suggest, .pattern = "/api/board/namer/suggest", .allow = "GET, HEAD", .admin = true, .cross_origin = .always },
     .{ .id = .board_workers, .pattern = "/api/board/workers", .allow = "GET, HEAD", .admin = true, .cross_origin = .always },
+    .{ .id = .board_workers_spawn, .pattern = "/api/board/workers/spawn", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .board_workers_compact, .pattern = "/api/board/workers/compact", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .board_workers_pause, .pattern = "/api/board/workers/pause", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .board_workers_resume, .pattern = "/api/board/workers/resume", .allow = "POST", .admin = true, .cross_origin = .always },
     .{ .id = .board_workers_abort, .pattern = "/api/board/workers/abort", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .board_workers_abort_all, .pattern = "/api/board/workers/abort-all", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .board_workers_delete, .pattern = "/api/board/workers/delete", .allow = "POST", .admin = true, .cross_origin = .always },
     .{ .id = .board_workers_max_turns, .pattern = "/api/board/workers/max-turns", .allow = "POST", .admin = true, .cross_origin = .always },
     .{ .id = .tools, .pattern = "/v1/tools", .allow = "POST", .admin = true },
     .{ .id = .update, .pattern = "/v1/update", .allow = "POST", .admin = true },
@@ -472,8 +486,15 @@ test "http_routes: isAdminRoute separates admin/mutating/download/board routes f
         "/api/board/wait",
         "/api/board/post",
         "/api/board/clear",
+        "/api/board/namer/suggest",
         "/api/board/workers",
+        "/api/board/workers/spawn",
+        "/api/board/workers/compact",
+        "/api/board/workers/pause",
+        "/api/board/workers/resume",
         "/api/board/workers/abort",
+        "/api/board/workers/abort-all",
+        "/api/board/workers/delete",
         "/api/board/workers/max-turns",
         "/api/board/workers/w1/log",
         "/v1/tools",
@@ -510,4 +531,36 @@ test "http_routes: isAdminRoute separates admin/mutating/download/board routes f
     }) |p| {
         try testing.expect(!isAdminRoute(p));
     }
+}
+
+test "http_routes: 1.10 fleet endpoints enforce admin=true, CrossOriginGuard.always, CORS restriction, and exact methods" {
+    const cases = [_]struct {
+        path: []const u8,
+        id: RouteId,
+        allow: []const u8,
+        get_ok: bool,
+        post_ok: bool,
+    }{
+        .{ .path = "/api/board/namer/suggest", .id = .board_namer_suggest, .allow = "GET, HEAD", .get_ok = true, .post_ok = false },
+        .{ .path = "/api/board/workers/spawn", .id = .board_workers_spawn, .allow = "POST", .get_ok = false, .post_ok = true },
+        .{ .path = "/api/board/workers/compact", .id = .board_workers_compact, .allow = "POST", .get_ok = false, .post_ok = true },
+        .{ .path = "/api/board/workers/pause", .id = .board_workers_pause, .allow = "POST", .get_ok = false, .post_ok = true },
+        .{ .path = "/api/board/workers/resume", .id = .board_workers_resume, .allow = "POST", .get_ok = false, .post_ok = true },
+        .{ .path = "/api/board/workers/abort-all", .id = .board_workers_abort_all, .allow = "POST", .get_ok = false, .post_ok = true },
+        .{ .path = "/api/board/workers/delete", .id = .board_workers_delete, .allow = "POST", .get_ok = false, .post_ok = true },
+    };
+    for (cases) |c| {
+        const spec = find(c.path) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(c.id, spec.id);
+        try testing.expectEqualStrings(c.allow, spec.allow);
+        try testing.expect(spec.admin);
+        try testing.expect(isAdminRoute(c.path));
+        try testing.expectEqual(CrossOriginGuard.always, spec.cross_origin);
+        try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard(c.path));
+        try testing.expect(restrictsCorsPath(c.path));
+        try testing.expectEqual(c.get_ok, methodAllowed(spec.allow, "GET"));
+        try testing.expectEqual(c.post_ok, methodAllowed(spec.allow, "POST"));
+    }
+    // Prefix `/api/board/workers/<id>/log` still works alongside the new exact worker endpoints.
+    try testing.expectEqual(RouteId.board_worker_log, find("/api/board/workers/honey-bee-2/log").?.id);
 }

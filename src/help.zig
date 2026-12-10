@@ -104,6 +104,8 @@ const shared =
     \\  --mcp-root <dir>    Workspace root enabling confined file reads and
     \\                        built-in Sushi coding workers on the HTTP MCP
     \\                        listener (off by default)
+    \\  --mcp-legacy-tools  Advertise legacy 14-tool names in MCP tools/list
+    \\                        instead of the default 2-tool (board + fleet) surface
     \\  --fast-model <id>   Optional fast model ID for background tasks such as
     \\                        agent context compaction (default: use the active
     \\                        primary model; falls back automatically if RAM
