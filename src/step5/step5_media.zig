@@ -1200,6 +1200,7 @@ test "step5 media: videoResize, normalizeChw, and expandVideo emit overview-only
 }
 
 test "step5 media: Tower.forwardVideo and frame-by-frame step5_encode_plan.run produce matching video embeddings" {
+    try api.requireGpu();
     const testing = std.testing;
     const a = testing.allocator;
     const v: @import("step5_config.zig").VisionConfig = .{

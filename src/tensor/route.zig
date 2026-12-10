@@ -629,6 +629,41 @@ pub fn mlx_array_itemsize(a: A) usize {
     return core.itemSize(core.of(a).dtype);
 }
 
+/// Shape slice of any array handle (Cooler or MLX boundary; empty when null).
+pub fn arrayShape(a: A) []const c_int {
+    if (a.ctx == null) return &.{};
+    if (core.isOurs(a)) return core.of(a).dims();
+    return mlx.getShape(a);
+}
+
+/// Dtype of any array handle (Cooler or MLX boundary).
+pub fn arrayDtype(a: A) mlx.mlx_dtype {
+    if (core.isOurs(a)) return core.of(a).dtype;
+    return mlx.mlx_array_dtype(a);
+}
+
+/// Element count of any array handle (Cooler or MLX boundary; 0 when null).
+pub fn arraySize(a: A) usize {
+    if (a.ctx == null) return 0;
+    if (core.isOurs(a)) return core.of(a).size();
+    return mlx.mlx_array_size(a);
+}
+
+/// Whether MLX/engine's error latch is currently set (`mlx.errorPending`).
+pub fn errorPending() bool {
+    return mlx.errorPending();
+}
+
+/// Clears a newly latched error unless `had_error` was already set (`mlx.dropLatchedErrorUnless`).
+pub fn dropLatchedErrorUnless(had_error: bool) void {
+    mlx.dropLatchedErrorUnless(had_error);
+}
+
+/// Total memory refusals across MLX and Cooler (`mlx.memoryRefusals`).
+pub fn memoryRefusals() u64 {
+    return mlx.memoryRefusals();
+}
+
 /// The bytes are there once the pass that last wrote them has run.
 pub fn mlx_array_eval(a: A) c_int {
     const t = core.ready(a) catch |e| return fail("array_eval", e);

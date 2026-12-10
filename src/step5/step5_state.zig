@@ -127,6 +127,7 @@ pub fn dropVerifyReq(m: *step5_model.Model, r: *step5_model.Request, reset: bool
 }
 
 test "step5 state: takeWeights moves text tensors and leaves vision tower and projector in loader map" {
+    try api.requireGpu();
     const testing = std.testing;
     const a = testing.allocator;
     const cfg = try @import("step5_config.zig").parseText(@import("step5_fixtures.zig").config);
