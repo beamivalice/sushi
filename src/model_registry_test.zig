@@ -12,6 +12,7 @@ const sut = @import("model_registry.zig");
 const ChatConfig = sut.ChatConfig;
 const DefaultSource = sut.DefaultSource;
 const DiskStats = sut.DiskStats;
+const FastModelMode = sut.FastModelMode;
 const LoadState = sut.LoadState;
 const LoadedModel = sut.LoadedModel;
 const MemoryContextRefusal = sut.MemoryContextRefusal;
@@ -2977,4 +2978,204 @@ test "R5B-03: planEvictionsLocked counts full static-ledger floor when l.seen ex
     try testing.expectEqual(@as(?usize, 1), evict_n);
     try testing.expectEqualStrings("donor_a", buf[0].id);
     reg.unmarkEvictingLocked(buf[0]);
+}
+
+test "resolveFastModel: covers all 5 modes, headroom boundary, ledger floor, count cap, and runtime eviction safety" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 3, 180, null);
+    defer reg.deinit();
+    reg.mem_cap_binds_alone = false;
+    reg.static_ceiling_bytes = 220;
+
+    // Primary model A on static ledger: bill 55, budget 215, floor 65, parked 15 -> post-cede commitment = 65.
+    // Remaining headroom under static_ceiling_bytes (220) is 220 - 65 = 155.
+    const primary = try LedgerStub.make(reg, "primary_model", 55, 215);
+    defer primary.release();
+    primary.ledger.sealFloor(55, 131_072, 131_072, 65);
+    try primary.ledger.reserve(.parked, 15, null);
+    primary.ledger.publish();
+
+    // 1. default_primary: unset or empty configured fast_model uses primary_id.
+    const r_unset = reg.resolveFastModel(null, "primary_model");
+    try testing.expectEqual(FastModelMode.default_primary, r_unset.mode);
+    try testing.expect(r_unset.configured == null);
+    try testing.expectEqualStrings("primary_model", r_unset.active.?);
+
+    const r_empty = reg.resolveFastModel("", "primary_model");
+    try testing.expectEqual(FastModelMode.default_primary, r_empty.mode);
+    try testing.expect(r_empty.configured == null);
+    try testing.expectEqualStrings("primary_model", r_empty.active.?);
+
+    // 2. fallback_not_found: unknown fast_model falls back to primary_id.
+    const r_missing = reg.resolveFastModel("no-such-fast-model", "primary_model");
+    try testing.expectEqual(FastModelMode.fallback_not_found, r_missing.mode);
+    try testing.expectEqualStrings("no-such-fast-model", r_missing.configured.?);
+    try testing.expectEqualStrings("primary_model", r_missing.active.?);
+
+    // 3. explicit_autoloaded vs fallback_no_headroom at exact headroom boundary (155 fits, 156 overflows).
+    const fast_small = try reg.registerStub("fast_small", "/tmp/fast_small", 100);
+    const r_exact_fit = reg.resolveFastModelWithProbe("fast_small", "primary_model", .{ .estimate_bytes = 155, .on_ledger = true });
+    try testing.expectEqual(FastModelMode.explicit_autoloaded, r_exact_fit.mode);
+    try testing.expectEqualStrings("fast_small", r_exact_fit.configured.?);
+    try testing.expectEqualStrings("fast_small", r_exact_fit.active.?);
+
+    const r_over_by_one = reg.resolveFastModelWithProbe("fast_small", "primary_model", .{ .estimate_bytes = 156, .on_ledger = true });
+    try testing.expectEqual(FastModelMode.fallback_no_headroom, r_over_by_one.mode);
+    try testing.expectEqualStrings("fast_small", r_over_by_one.configured.?);
+    try testing.expectEqualStrings("primary_model", r_over_by_one.active.?);
+    // Primary model MUST remain untouched & ready (never evicted!).
+    try testing.expectEqual(LoadState.ready, primary.entry.state);
+
+    // Off-ledger fast model enforces max_resident_mem (180) as well as static_ceiling_bytes (220).
+    const r_nl_fit = reg.resolveFastModelWithProbe("fast_small", "primary_model", .{ .estimate_bytes = 155, .on_ledger = false });
+    try testing.expectEqual(FastModelMode.explicit_autoloaded, r_nl_fit.mode);
+    const r_nl_over = reg.resolveFastModelWithProbe("fast_small", "primary_model", .{ .estimate_bytes = 181, .on_ledger = false });
+    try testing.expectEqual(FastModelMode.fallback_no_headroom, r_nl_over.mode);
+
+    // Count cap boundary: max_resident_models == 1 refuses autoload beside loaded primary.
+    reg.max_resident_models = 1;
+    const r_count_cap = reg.resolveFastModelWithProbe("fast_small", "primary_model", .{ .estimate_bytes = 10, .on_ledger = true });
+    try testing.expectEqual(FastModelMode.fallback_no_headroom, r_count_cap.mode);
+    try testing.expectEqualStrings("primary_model", r_count_cap.active.?);
+    reg.max_resident_models = 3;
+
+    // Unknown bytes_on_disk (null) fails closed to fallback_no_headroom when no explicit estimate is supplied.
+    _ = try reg.registerStub("fast_unknown_size", "/tmp/fast_unknown_size", null);
+    const r_unknown = reg.resolveFastModel("fast_unknown_size", "primary_model");
+    try testing.expectEqual(FastModelMode.fallback_no_headroom, r_unknown.mode);
+    try testing.expectEqualStrings("primary_model", r_unknown.active.?);
+
+    // 4. explicit_loaded: once fast_small is loaded (.ready), it resolves immediately even at 0 headroom!
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        reg.markReadyLocked(fast_small, 155);
+    }
+    const r_loaded = reg.resolveFastModel("fast_small", "primary_model");
+    try testing.expectEqual(FastModelMode.explicit_loaded, r_loaded.mode);
+    try testing.expectEqualStrings("fast_small", r_loaded.active.?);
+
+    // 5. Runtime eviction safety: simulate a later user load evicting fast_small and filling memory with big_model.
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        reg.markEvictingLocked(fast_small);
+        // While evicting, resolution already falls back safely to primary_model.
+    }
+    const r_evicting = reg.resolveFastModel("fast_small", "primary_model");
+    try testing.expectEqual(FastModelMode.fallback_no_headroom, r_evicting.mode);
+    try testing.expectEqualStrings("primary_model", r_evicting.active.?);
+
+    const big = try reg.registerStub("big_model", "/tmp/big_model", 150);
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        const old_bytes = fast_small.bytes_resident;
+        fast_small.bytes_resident = 0;
+        reg.accountEvictedLocked(old_bytes);
+        reg.finalizeEvictionLocked(fast_small);
+        reg.markReadyLocked(big, 150);
+    }
+    // Now primary (floor 65) + big (150) = 215, leaving only 5 bytes (< fast_small's 110 default estimate).
+    const r_after_evict = reg.resolveFastModel("fast_small", "big_model");
+    try testing.expectEqual(FastModelMode.fallback_no_headroom, r_after_evict.mode);
+    try testing.expectEqualStrings("fast_small", r_after_evict.configured.?);
+    try testing.expectEqualStrings("big_model", r_after_evict.active.?);
+    try testing.expect(!reg.canFitBesideLoaded("fast_small", .{}));
+}
+
+test "resolveFastModel: in-flight loading reservation and error_state prevent oversubscription" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 3, 200, null);
+    defer reg.deinit();
+    reg.mem_cap_binds_alone = true;
+
+    _ = try makeReadyStub(reg, "primary", 80);
+    const inflight = try reg.registerStub("inflight", "/tmp/inflight", 70);
+    const fast = try reg.registerStub("fast", "/tmp/fast", 60); // default estimate = 66
+
+    // Without in-flight reservation: 80 + 66 = 146 <= 200 -> fits.
+    try testing.expectEqual(FastModelMode.explicit_autoloaded, reg.resolveFastModel("fast", "primary").mode);
+
+    // Reserve 70 for in-flight load: 80 + 70 + 66 = 216 > 200 -> fallback_no_headroom.
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        try testing.expect(reg.tryBeginLoadLocked(inflight));
+        reg.reserveLoadLocked(inflight, 70);
+    }
+    try testing.expectEqual(FastModelMode.fallback_no_headroom, reg.resolveFastModel("fast", "primary").mode);
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        reg.markUnloadedLocked(inflight);
+        _ = inflight.refcount.fetchSub(1, .acq_rel);
+        reg.markErrorLocked(fast, "InsufficientMemory");
+    }
+    // Failed fast model stays on fallback_no_headroom instead of retrying blindly.
+    const r_err = reg.resolveFastModel("fast", "primary");
+    try testing.expectEqual(FastModelMode.fallback_no_headroom, r_err.mode);
+    try testing.expectEqualStrings("primary", r_err.active.?);
+}
+
+test "resolveFastModel: enforces static_ceiling_bytes under --max-resident-mem 0, proportional sub-1GiB reserve, and fallback log dedup" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // Simulate `--max-resident-mem 0`: max_resident_mem == 0, mem_cap_binds_alone == true, static_ceiling_bytes > 0.
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 3, 0, null);
+    defer reg.deinit();
+    reg.mem_cap_binds_alone = true;
+    reg.static_ceiling_bytes = 220;
+
+    const primary = try makeReadyStub(reg, "primary", 100);
+    const fast_a = try reg.registerStub("fast_a", "/tmp/fast_a", 100);
+    const fast_b = try reg.registerStub("fast_b", "/tmp/fast_b", 100);
+
+    // Exact ceiling boundary under `--max-resident-mem 0`: 100 + 120 = 220 fits; 100 + 121 = 221 refuses.
+    try testing.expectEqual(
+        FastModelMode.explicit_autoloaded,
+        reg.resolveFastModelWithProbe("fast_a", "primary", .{ .estimate_bytes = 120, .on_ledger = true }).mode,
+    );
+    try testing.expectEqual(
+        FastModelMode.fallback_no_headroom,
+        reg.resolveFastModelWithProbe("fast_a", "primary", .{ .estimate_bytes = 121, .on_ledger = true, .log_fallback = true }).mode,
+    );
+    const tok_a1 = reg.fast_fallback_logged_token.load(.acquire);
+    try testing.expect(tok_a1 != 0);
+
+    // Repeated fallback with identical (residency_gen, fast_id) keeps token unchanged.
+    _ = reg.resolveFastModelWithProbe("fast_a", "primary", .{ .estimate_bytes = 121, .on_ledger = true, .log_fallback = true });
+    try testing.expectEqual(tok_a1, reg.fast_fallback_logged_token.load(.acquire));
+
+    // Switching fast_model to a different oversized model produces a new dedup token.
+    _ = reg.resolveFastModelWithProbe("fast_b", "primary", .{ .estimate_bytes = 121, .on_ledger = true, .log_fallback = true });
+    const tok_b = reg.fast_fallback_logged_token.load(.acquire);
+    try testing.expect(tok_b != tok_a1);
+
+    // Evicting/unloading a model bumps residency_gen even without loading a new one, rotating the dedup token.
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        reg.markEvictingLocked(primary);
+        primary.bytes_resident = 0;
+        reg.accountEvictedLocked(100);
+        reg.finalizeEvictionLocked(primary);
+    }
+    _ = reg.resolveFastModelWithProbe("fast_b", "primary", .{ .estimate_bytes = 221, .on_ledger = true, .log_fallback = true });
+    const tok_b_after_evict = reg.fast_fallback_logged_token.load(.acquire);
+    try testing.expect(tok_b_after_evict != tok_b);
+
+    // Proportional sub-1 GiB reserve: 512 MiB pack adds 10% + 128 MiB reserve (disk / 4 < 512 MiB cap),
+    // while 4 GiB pack caps extra reserve at DEFAULT_FAST_MODEL_KV_RESERVE_BYTES (512 MiB).
+    const half_gib = try reg.registerStub("half_gib", "/tmp/half_gib", 512 << 20);
+    const four_gib = try reg.registerStub("four_gib", "/tmp/four_gib", 4 << 30);
+    try testing.expectEqual(
+        (512 << 20) + ((512 << 20) / 10) + (128 << 20),
+        sut.defaultFastModelEstimateBytes(half_gib, 0),
+    );
+    try testing.expectEqual(
+        (4 << 30) + ((4 << 30) / 10) + sut.DEFAULT_FAST_MODEL_KV_RESERVE_BYTES,
+        sut.defaultFastModelEstimateBytes(four_gib, 0),
+    );
+    _ = fast_a;
+    _ = fast_b;
 }

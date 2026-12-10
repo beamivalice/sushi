@@ -35,6 +35,40 @@ const generate_mod = @import("generate.zig");
 const log = @import("log.zig");
 const pack_update = @import("pack_update.zig");
 const residency_policy = @import("billing/residency.zig");
+const fast_model_mod = @import("fast_model.zig");
+
+pub const FastModelMode = fast_model_mod.FastModelMode;
+pub const FastModelResolution = fast_model_mod.FastModelResolution;
+
+/// Default KV/context reserve ceiling (512 MiB) added when estimating real (>= 64 MiB) unloaded fast models.
+pub const DEFAULT_FAST_MODEL_KV_RESERVE_BYTES: u64 = 512 << 20;
+const FAST_MODEL_REAL_PACK_THRESHOLD_BYTES: u64 = 64 << 20;
+
+/// Optional sizing & logging parameters for `ModelRegistry.resolveFastModelWithProbe` and `canFitBesideLoaded`.
+pub const FastModelProbe = struct {
+    /// Total estimated footprint (weights + KV/context reserve). Null derives from `defaultFastModelEstimateBytes`.
+    estimate_bytes: ?u64 = null,
+    /// Extra KV/context reserve bytes added when `estimate_bytes` is null (0 = auto proportional up to 512 MiB for >= 64 MiB packs).
+    kv_reserve_bytes: u64 = 0,
+    /// Whether the fast model runs on the static billing ledger (false conservatively enforces both caps).
+    on_ledger: bool = false,
+    /// When true, logs a single info line per `(residency_gen, fast_id)` on `fallback_no_headroom`.
+    log_fallback: bool = false,
+};
+
+/// Conservative footprint estimate for an unloaded fast model: weights + 10% overhead + KV/context reserve.
+/// Returns 0 when `entry.bytes_on_disk` is unknown or zero (which fails closed in headroom checks).
+pub fn defaultFastModelEstimateBytes(entry: *const LoadedModel, kv_reserve_bytes: u64) u64 {
+    const disk = entry.bytes_on_disk orelse return 0;
+    if (disk == 0) return 0;
+    const reserve = if (kv_reserve_bytes > 0)
+        kv_reserve_bytes
+    else if (disk >= FAST_MODEL_REAL_PACK_THRESHOLD_BYTES)
+        @min(DEFAULT_FAST_MODEL_KV_RESERVE_BYTES, disk / 4)
+    else
+        0;
+    return disk +| (disk / 10) +| reserve;
+}
 
 /// Bumped every time a model becomes `.ready`; readers compare against the value they last acted on.
 pub var load_generation = std.atomic.Value(u64).init(0);
@@ -862,6 +896,11 @@ pub const ModelRegistry = struct {
     /// reading the wall clock under the mutex; ordering is all the LRU
     /// pick needs.
     lru_clock: i64,
+    /// Per-registry residency generation bumped on every load/unload/eviction/error state transition.
+    residency_gen: std.atomic.Value(u64) = .init(0),
+    /// Wyhash token of `(residency_gen, fast_id)` for the last `fallback_no_headroom` info log,
+    /// so repeated polls stay silent until residency changes or a different fast model is configured.
+    fast_fallback_logged_token: std.atomic.Value(u64) = .init(0),
 
     /// Create the registry. Takes ownership of `discovery` (if non-null)
     /// and pre-populates entries from it.
@@ -1493,7 +1532,7 @@ pub const ModelRegistry = struct {
     /// set. The returned pointer is borrowed; valid for the registry's
     /// lifetime.
     /// Why `entry` cannot load now (`load_gate`), or null.
-    pub fn loadBlocked(self: *ModelRegistry, buf: []u8, entry: *const LoadedModel) ?[]const u8 {
+    pub fn loadBlocked(self: *const ModelRegistry, buf: []u8, entry: *const LoadedModel) ?[]const u8 {
         const gate = self.load_gate orelse return null;
         const folder = entry.folderNow(self.io) catch return std.fmt.bufPrint(buf, "The folder of {s} is not a usable path", .{entry.id}) catch "The folder of this model is not a usable path";
         return gate(self.io, buf, &folder);
@@ -1600,6 +1639,7 @@ pub const ModelRegistry = struct {
     /// fields should already be cleaned up (or never installed) before
     /// calling.
     pub fn markUnloadedLocked(self: *ModelRegistry, entry: *LoadedModel) void {
+        _ = self.residency_gen.fetchAdd(1, .monotonic);
         self.releaseReservationLocked(entry);
         entry.state = .unloaded;
         entry.bytes_resident = 0;
@@ -1671,6 +1711,7 @@ pub const ModelRegistry = struct {
     /// called on the inference thread. Caller holds `mutex`. Updates the
     /// summed-bytes accounting and flips state to `.unloaded`.
     pub fn finalizeEvictionLocked(self: *ModelRegistry, entry: *LoadedModel) void {
+        _ = self.residency_gen.fetchAdd(1, .monotonic);
         // bytes_resident was zeroed by unloadResident already; we still
         // subtract its previous accounting here. Because we already
         // synced `current_resident_bytes` at markReady time, just clear.
@@ -1925,6 +1966,7 @@ pub const ModelRegistry = struct {
     /// the bookkeeping + state field.
     pub fn markReadyLocked(self: *ModelRegistry, entry: *LoadedModel, bytes_resident: u64) void {
         _ = load_generation.fetchAdd(1, .monotonic);
+        _ = self.residency_gen.fetchAdd(1, .monotonic);
         self.releaseReservationLocked(entry); // pending estimate → actual residency
         entry.bytes_resident = bytes_resident;
         entry.state = .ready;
@@ -2230,6 +2272,171 @@ pub const ModelRegistry = struct {
         }
     }
 
+    /// Strict non-evicting headroom check: returns true iff `entry` is already loaded/loading OR can be
+    /// loaded beside every currently resident/loading model (accounting for each ready ledger's non-cedable
+    /// post-cede commitment and the incoming model's weights + KV/context estimate) with ZERO evictions.
+    /// Caller holds `mutex`.
+    pub fn canFitBesideLoadedLocked(
+        self: *const ModelRegistry,
+        entry: *const LoadedModel,
+        estimate_bytes: u64,
+        on_ledger: bool,
+    ) bool {
+        switch (entry.state) {
+            .ready, .loading => return true,
+            .evicting, .error_state => return false,
+            .unloaded => {},
+        }
+        if (estimate_bytes == 0) return false;
+        var why_buf: [256]u8 = undefined;
+        if (self.loadBlocked(&why_buf, entry) != null) return false;
+
+        var snap: ActiveSnapshot = .{};
+        snap.captureLocked(self, entry.id) catch return false;
+        defer snap.deinit();
+
+        const policy = self.residencyPolicyLocked();
+        const held_count = residency_policy.countHeld(snap.entries, snap.target_index);
+        if (held_count +| 1 > policy.effectiveMaxModels()) return false;
+
+        const totals = self.totalsLocked();
+        const unseen = residency_policy.sumPostCedeUnseen(snap.entries, snap.target_index, &.{});
+        const total_projected = totals.resident_bytes +| totals.reserved_bytes +| unseen +| estimate_bytes;
+
+        var nl_resident: u64 = 0;
+        var nl_reserved: u64 = 0;
+        var max_ledger_budget: u64 = 0;
+        for (snap.entries) |e| {
+            switch (e.state) {
+                .ready => {
+                    if (!e.is_ledger) nl_resident +|= e.bytes_resident;
+                    if (e.ledger_budget > max_ledger_budget) max_ledger_budget = e.ledger_budget;
+                },
+                .evicting => if (!e.is_ledger) {
+                    nl_resident +|= e.bytes_resident;
+                },
+                .loading => if (!e.is_ledger and (snap.target_index == null or e.index != snap.target_index.?)) {
+                    nl_reserved +|= e.load_estimate;
+                },
+                .unloaded, .error_state => {},
+            }
+        }
+        const non_ledger_projected = nl_resident +| nl_reserved +| (if (on_ledger) @as(u64, 0) else estimate_bytes);
+
+        if (policy.max_resident_mem == 0) {
+            // Under `--max-resident-mem 0`, still enforce the wired static ceiling (or active ledger budget)
+            // so fast-model autoload never oversubscribes the GPU ceiling.
+            const fallback_cap = if (policy.static_ceiling_bytes > 0) policy.static_ceiling_bytes else max_ledger_budget;
+            if (fallback_cap > 0 and total_projected > fallback_cap) return false;
+        } else if (policy.mem_cap_binds_alone) {
+            if (total_projected > policy.max_resident_mem) return false;
+        } else {
+            if (non_ledger_projected > policy.max_resident_mem) return false;
+            const static_ceil = policy.effectiveStaticCeiling();
+            if (static_ceil > 0 and total_projected > static_ceil) return false;
+        }
+        return true;
+    }
+
+    /// Public thread-safe wrapper for `canFitBesideLoadedLocked`.
+    pub fn canFitBesideLoaded(self: *ModelRegistry, id: []const u8, probe: FastModelProbe) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.entries.get(id) orelse return false;
+        const est = probe.estimate_bytes orelse defaultFastModelEstimateBytes(entry, probe.kv_reserve_bytes);
+        return self.canFitBesideLoadedLocked(entry, est, probe.on_ledger);
+    }
+
+    /// Headroom-aware fast-model resolution with default sizing probe.
+    /// Never evicts the primary serving model; if `configured_fast_model` is evicted later by another load,
+    /// the next call seamlessly re-evaluates headroom and falls back to `primary_id`.
+    pub fn resolveFastModel(
+        self: *ModelRegistry,
+        configured_fast_model: ?[]const u8,
+        primary_id: ?[]const u8,
+    ) FastModelResolution {
+        return self.resolveFastModelWithProbe(configured_fast_model, primary_id, .{});
+    }
+
+    /// Headroom-aware fast-model resolution with explicit probe parameters (sizing, ledger mode, fallback logging).
+    pub fn resolveFastModelWithProbe(
+        self: *ModelRegistry,
+        configured_fast_model: ?[]const u8,
+        primary_id: ?[]const u8,
+        probe: FastModelProbe,
+    ) FastModelResolution {
+        const primary: ?[]const u8 = if (primary_id) |p| (if (p.len > 0) p else null) else null;
+        const cfg: ?[]const u8 = if (configured_fast_model) |c| (if (c.len > 0) c else null) else null;
+        if (cfg == null) {
+            return .{
+                .configured = null,
+                .active = primary,
+                .mode = .default_primary,
+            };
+        }
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const entry = self.entries.get(cfg.?) orelse return .{
+            .configured = cfg,
+            .active = primary,
+            .mode = .fallback_not_found,
+        };
+
+        switch (entry.state) {
+            .ready => return .{
+                .configured = cfg,
+                .active = entry.id,
+                .mode = .explicit_loaded,
+            },
+            .loading => return .{
+                .configured = cfg,
+                .active = entry.id,
+                .mode = .explicit_autoloaded,
+            },
+            .unloaded => {
+                const est = probe.estimate_bytes orelse defaultFastModelEstimateBytes(entry, probe.kv_reserve_bytes);
+                if (self.canFitBesideLoadedLocked(entry, est, probe.on_ledger)) {
+                    return .{
+                        .configured = cfg,
+                        .active = entry.id,
+                        .mode = .explicit_autoloaded,
+                    };
+                }
+                if (probe.log_fallback) self.logFastFallbackOnce(cfg.?, primary);
+                return .{
+                    .configured = cfg,
+                    .active = primary,
+                    .mode = .fallback_no_headroom,
+                };
+            },
+            .evicting, .error_state => {
+                if (probe.log_fallback) self.logFastFallbackOnce(cfg.?, primary);
+                return .{
+                    .configured = cfg,
+                    .active = primary,
+                    .mode = .fallback_no_headroom,
+                };
+            },
+        }
+    }
+
+    fn logFastFallbackOnce(self: *ModelRegistry, fast_id: []const u8, primary: ?[]const u8) void {
+        var hasher = std.hash.Wyhash.init(0x5f4a_5354_4d4f_444c);
+        const gen = self.residency_gen.load(.monotonic);
+        hasher.update(std.mem.asBytes(&gen));
+        hasher.update(fast_id);
+        const raw = hasher.final();
+        const token: u64 = if (raw == 0) 1 else raw;
+        if (self.fast_fallback_logged_token.swap(token, .acq_rel) != token) {
+            log.info("[fast-model] {s}: insufficient headroom beside loaded models; falling back to {s}\n", .{
+                fast_id,
+                primary orelse "<none>",
+            });
+        }
+    }
+
     /// Binding cap and resident+in-flight bytes beside `exclude_id` (excluding `exclude_id`'s own reservation),
     /// matching the exact bound that tripped `planEvictionsLocked`. Caller holds `mutex`.
     pub fn memCapForRefusalLocked(self: *const ModelRegistry, exclude_id: []const u8, incoming_estimate: u64) struct { cap: u64, held: u64 } {
@@ -2355,6 +2562,7 @@ pub const ModelRegistry = struct {
     /// Future `ensureLoaded` calls fail with `error.LoadFailed` until the
     /// entry is reset to `.unloaded` (Phase D may add a retry path).
     pub fn markErrorLocked(self: *ModelRegistry, entry: *LoadedModel, error_name: []const u8) void {
+        _ = self.residency_gen.fetchAdd(1, .monotonic);
         self.releaseReservationLocked(entry);
         if (entry.error_name) |old| self.allocator.free(old);
         entry.error_name = self.allocator.dupe(u8, error_name) catch null;

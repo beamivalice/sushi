@@ -70,6 +70,7 @@ pub const LaunchArgs = struct {
     mcp_port_flag: ?u16 = null,
     mcp_port: u16 = 0,
     mcp_root: ?[]const u8 = null,
+    fast_model_flag: ?[]const u8 = null,
     host_flag: ?[]const u8 = null,
     host: []const u8 = "",
     port: u16 = 0,
@@ -188,6 +189,12 @@ pub fn parseLaunchArgs(
         } else if (std.mem.eql(u8, args[i], "--mcp-root") and flag_value.follows(args, i)) {
             i += 1;
             out.mcp_root = cli_mod.resolveRelativeDir(allocator, io, args[i]) orelse args[i];
+        } else if (std.mem.eql(u8, args[i], "--fast-model") and flag_value.follows(args, i)) {
+            i += 1;
+            out.fast_model_flag = flag_value.parseFastModel(args[i]) orelse {
+                log.err("--fast-model: expected a non-empty model id (<= {d} bytes, no control characters); got '{s}'\n", .{ flag_value.MAX_FAST_MODEL_BYTES, args[i] });
+                std.process.exit(1);
+            };
         } else if (std.mem.eql(u8, args[i], "--host") and flag_value.follows(args, i)) {
             i += 1;
             out.host_flag = args[i];
@@ -653,6 +660,8 @@ pub fn validateAndFinalize(
     }
 
     server_state.loop_flag = parsed.loop;
+    server_state.mcp_root = parsed.mcp_root;
+    server_state.fast_model_flag = parsed.fast_model_flag;
     pinLaunchFlags(.{
         .ctx_size = parsed.ctx_size,
         .kv_quant = if (parsed.kv_quant_flag) |q| q.wireName() else null,
@@ -665,6 +674,7 @@ pub fn validateAndFinalize(
         .hf_cache = parsed.hf_cache,
         .port = parsed.port_flag,
         .mcp_port = parsed.mcp_port_flag,
+        .fast_model = parsed.fast_model_flag,
         .memory_budget_tenths = parsed.memory_budget_tenths,
         .ssd_budget_bytes = parsed.ssd_budget_bytes,
         .serve_default_max_tokens = parsed.serve_default_max_tokens,
@@ -730,6 +740,7 @@ pub fn pinLaunchFlags(given: struct {
     hf_cache: bool = false,
     port: ?u16 = null,
     mcp_port: ?u16 = null,
+    fast_model: ?[]const u8 = null,
     memory_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64 = 0,
     serve_default_max_tokens: u32 = 0,
@@ -783,6 +794,7 @@ pub fn pinLaunchFlags(given: struct {
     if (given.models_dir) |d| locks.models_dir.pin("{s}", .{d});
     if (given.port) |p| locks.port.pin("{d}", .{p});
     if (given.mcp_port) |p| locks.mcp_port.pin("{d}", .{p});
+    if (given.fast_model) |m| locks.fast_model.pin("{s}", .{m});
     if (given.skip_mem_preflight) locks.skip_mem_preflight.pin("--skip-mem-preflight", .{});
     if (given.no_continue_after_thought) locks.continue_after_thought.pin("--no-continue-after-thought", .{});
     if (given.hf_cache) locks.hf_cache.pin("--hf-cache", .{});
@@ -1230,4 +1242,38 @@ test "issue #790: launch flags --wired sets wired_pin mode for auto, on, and off
         try std.testing.expectEqual(case[1], wired_pin.getMode());
     }
     try std.testing.expect(takesValue("--wired"));
+}
+
+test "launch flags: --fast-model parses model ID and pins server.board.fast_model lock" {
+    const a = std.testing.allocator;
+    const saved_locks = model_settings_mod.launch_locks;
+    const saved_fast = server_state.fast_model_flag;
+    const saved_root = server_state.mcp_root;
+    defer {
+        model_settings_mod.launch_locks = saved_locks;
+        server_state.fast_model_flag = saved_fast;
+        server_state.mcp_root = saved_root;
+    }
+    model_settings_mod.launch_locks = .{};
+    server_state.fast_model_flag = null;
+
+    const args = [_][]const u8{ "sushi", "--serve", "--fast-model", "small-4bpw" };
+    var parsed = switch (parseLaunchArgs(a, std.testing.io, &args, 1)) {
+        .ok => |p| p,
+        else => return error.UnexpectedNonOk,
+    };
+    try std.testing.expectEqualStrings("small-4bpw", parsed.fast_model_flag.?);
+    try validateAndFinalize(a, std.testing.io, &parsed, .{
+        .has_bench_run = false,
+        .has_run_model_dir = false,
+        .use_default_models_root = false,
+    });
+    try std.testing.expectEqualStrings("small-4bpw", server_state.fast_model_flag.?);
+    try std.testing.expect(model_settings_mod.launch_locks.fast_model.set);
+    try std.testing.expectEqualStrings("small-4bpw", model_settings_mod.launch_locks.fast_model.text());
+
+    // Without --fast-model, lock stays unset.
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.fast_model.set);
 }

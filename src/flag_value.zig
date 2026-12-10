@@ -13,19 +13,18 @@ pub fn isHelp(arg: []const u8) bool {
 /// The launch flags `cli_flags.parseLaunchArgs` (and `loop_spec`) read a value for. An unparsed argument named here
 /// lacked its value; any other flag is unknown. Arch-owned flags answer through `arch_flags.options`.
 pub const launch_value_flags = [_][]const u8{
-    "--model",             "--port",                 "--host",               "--tool",              "--edit",
-    "--prompt",            "-p",                     "--max-tokens",         "--temp",              "--top-p",
-    "--top-k",             "--ctx-size",             "--config-overrides",   "--timeout",           "--drafter",
-    "--api-key",           "--api-key-env",          "--admin-key",          "--admin-key-env",     "--drafter-min-depth",
-    "--drafter-max-depth", "--mtp-min-depth",        "--mtp-max-depth",      "--max-mtp-ctx",       "--log-level",
-    "--log-file",          "--parent-pid",
-    "--rank",              "--world-size",           "--tp-coord",           "--ibv-devices",       "--prefix-cache-mem",
-    "--prefix-cache-disk", "--preserve-thinking",    "--ssm-checkpoint-max", "--wired",             "--wired-margin-gib",
-    "--expert-pick-tolerance",
-    "--expert-cache-bias", "--prefill-decode-share", "--max-concurrent",     "--model-dir",         "--max-resident-models",
-    "--max-resident-mem",  "--gpu-warm-secs",        "--idle-evict-secs",    "--kv-quant",          "--memory-budget-gb",
-    "--ssd-budget-gb",     "--ssd-prefetch",         "--loop-depth",         "--loopcd-omega",      "--loopcd-ref",
-    "--loop-exit-cos",     "--think",
+    "--model",             "--port",             "--host",                  "--tool",              "--edit",
+    "--prompt",            "-p",                 "--max-tokens",            "--temp",              "--top-p",
+    "--top-k",             "--ctx-size",         "--config-overrides",      "--timeout",           "--drafter",
+    "--api-key",           "--api-key-env",      "--admin-key",             "--admin-key-env",     "--drafter-min-depth",
+    "--drafter-max-depth", "--mtp-min-depth",    "--mtp-max-depth",         "--max-mtp-ctx",       "--log-level",
+    "--log-file",          "--parent-pid",       "--rank",                  "--world-size",        "--tp-coord",
+    "--ibv-devices",       "--prefix-cache-mem", "--prefix-cache-disk",     "--preserve-thinking", "--ssm-checkpoint-max",
+    "--wired",             "--wired-margin-gib", "--expert-pick-tolerance", "--expert-cache-bias", "--prefill-decode-share",
+    "--max-concurrent",    "--model-dir",        "--max-resident-models",   "--max-resident-mem",  "--gpu-warm-secs",
+    "--idle-evict-secs",   "--kv-quant",         "--memory-budget-gb",      "--ssd-budget-gb",     "--ssd-prefetch",
+    "--loop-depth",        "--loopcd-omega",     "--loopcd-ref",            "--loop-exit-cos",     "--think",
+    "--mcp-port",          "--mcp-root",         "--fast-model",
 };
 
 pub fn isLaunchValueFlag(arg: []const u8) bool {
@@ -65,6 +64,19 @@ pub fn parseTopP(text: []const u8) ?f32 {
 pub fn parseTopK(text: []const u8) ?u32 {
     const n = parseDigits(u32, text) orelse return null;
     return if (n <= 1000) n else null;
+}
+
+/// Maximum byte length of a `--fast-model` / `server.board.fast_model` model identifier.
+pub const MAX_FAST_MODEL_BYTES: usize = 256;
+
+/// A model ID for `--fast-model`: non-empty, <= 256 bytes, no leading/trailing spaces, no ASCII control bytes.
+pub fn parseFastModel(text: []const u8) ?[]const u8 {
+    if (text.len == 0 or text.len > MAX_FAST_MODEL_BYTES) return null;
+    if (text[0] == ' ' or text[text.len - 1] == ' ') return null;
+    for (text) |c| {
+        if (c < 0x20 or c == 0x7f) return null;
+    }
+    return text;
 }
 
 test "flag value: a flag does not take the next flag as its value" {
@@ -133,5 +145,20 @@ test "flag value: --think is listed in launch_value_flags" {
     try t.expect(isLaunchValueFlag("--loop-exit-cos"));
     try t.expect(isLaunchValueFlag("--admin-key"));
     try t.expect(isLaunchValueFlag("--admin-key-env"));
+    try t.expect(isLaunchValueFlag("--fast-model"));
     try t.expect(!isLaunchValueFlag("--no-such-flag"));
+}
+
+test "flag value: parseFastModel accepts valid model IDs and rejects empty, blank, overlong, or control bytes" {
+    const t = std.testing;
+    try t.expectEqualStrings("small-4bpw", parseFastModel("small-4bpw").?);
+    try t.expectEqualStrings("org/small-model", parseFastModel("org/small-model").?);
+    try t.expectEqual(@as(?[]const u8, null), parseFastModel(""));
+    try t.expectEqual(@as(?[]const u8, null), parseFastModel("   "));
+    try t.expectEqual(@as(?[]const u8, null), parseFastModel(" small-4bpw"));
+    try t.expectEqual(@as(?[]const u8, null), parseFastModel("small-4bpw "));
+    try t.expectEqual(@as(?[]const u8, null), parseFastModel("bad\nid"));
+    try t.expectEqual(@as(?[]const u8, null), parseFastModel("bad\x00id"));
+    var overlong: [MAX_FAST_MODEL_BYTES + 1]u8 = @splat('a');
+    try t.expectEqual(@as(?[]const u8, null), parseFastModel(&overlong));
 }

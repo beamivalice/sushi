@@ -42,6 +42,8 @@ const pack_update = @import("pack_update.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 const io_util = @import("io_util.zig");
 const version_mod = @import("version.zig");
+const fast_model = @import("fast_model.zig");
+const flag_value = @import("flag_value.zig");
 const nowSecs = io_util.nowSecs;
 const testing = std.testing;
 const server_state = @import("server_state.zig");
@@ -1679,6 +1681,17 @@ fn volumePropsJson(allocator: std.mem.Allocator, volume: disk_placement.CacheVol
     return std.fmt.allocPrint(allocator, ",\"volume\":{{\"name\":{s},\"path\":{f},{s}}}", .{ name_json, js(volume.path), space_json });
 }
 
+fn resolvePropsFastModel(io: std.Io, primary_id: ?[]const u8, cfg_buf: *[flag_value.MAX_FAST_MODEL_BYTES]u8) fast_model.FastModelResolution {
+    const configured = server_state.configuredFastModel(io, cfg_buf);
+    if (server_state.global_registry) |reg| {
+        return reg.resolveFastModelWithProbe(configured, primary_id, .{ .log_fallback = false });
+    }
+    if (configured) |c| {
+        return .{ .configured = c, .active = primary_id, .mode = .fallback_not_found };
+    }
+    return .{ .configured = null, .active = primary_id, .mode = .default_primary };
+}
+
 fn transferProps(a: std.mem.Allocator, identity: ?@import("cache_transfer.zig").Identity) ![]u8 {
     const adaptive = @import("adaptive_serving.zig");
     const rt = adaptive.current orelse return a.dupe(u8, "");
@@ -1749,7 +1762,10 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     defer allocator.free(revision_json);
     const transfer_json = try transferProps(allocator, config.cache_identity);
     defer allocator.free(transfer_json);
-    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s},\"pack_revision\":{s}", .{ transfer_json, ngram_json, batching_json, settings_json, update_json, fallbacks_json, revision_json });
+    var fast_cfg_buf: [flag_value.MAX_FAST_MODEL_BYTES]u8 = undefined;
+    const fast_model_json = try fast_model.fastModelPropsJson(allocator, resolvePropsFastModel(stream.io, lm.id, &fast_cfg_buf));
+    defer allocator.free(fast_model_json);
+    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s}{s},\"pack_revision\":{s}", .{ transfer_json, ngram_json, batching_json, settings_json, update_json, fallbacks_json, fast_model_json, revision_json });
     defer allocator.free(extra_json);
 
     const body = try renderPropsBody(allocator, config, ctx_str, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, processKvCacheBytes(), process, memory.json, extra_json);
@@ -1846,9 +1862,12 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
     defer allocator.free(update_json);
     const transfer_json = try transferProps(allocator, null);
     defer allocator.free(transfer_json);
+    var fast_cfg_buf: [flag_value.MAX_FAST_MODEL_BYTES]u8 = undefined;
+    const fast_model_json = try fast_model.fastModelPropsJson(allocator, resolvePropsFastModel(stream.io, null, &fast_cfg_buf));
+    defer allocator.free(fast_model_json);
     const body = try std.fmt.allocPrint(allocator,
-        \\{{"total_slots":{d},"memory":{s},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}{s}}}
-    , .{ resolvedTotalSlots(null), memory, sched_policy.MAX_BATCH_GROUP, update_json, transfer_json });
+        \\{{"total_slots":{d},"memory":{s},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}{s}{s}}}
+    , .{ resolvedTotalSlots(null), memory, sched_policy.MAX_BATCH_GROUP, update_json, transfer_json, fast_model_json });
     defer allocator.free(body);
     try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
@@ -3278,4 +3297,87 @@ test "L-51: /v1/models meta.engine reports cooler for Cooler-served models and m
     var p_mlx = try std.json.parseFromSlice(std.json.Value, a, mlx_row, .{});
     defer p_mlx.deinit();
     try testing.expectEqualStrings("mlx", p_mlx.value.object.get("meta").?.object.get("engine").?.string);
+}
+
+test "/props fast_model object reflects configured/active/mode and launch-flag precedence" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const saved_reg = server_state.global_registry;
+    const saved_flag = server_state.fast_model_flag;
+    defer {
+        server_state.global_registry = saved_reg;
+        server_state.fast_model_flag = saved_flag;
+        server_state.applyBoardSettings(io, .{});
+    }
+
+    var reg = try model_registry_mod.ModelRegistry.init(a, io, null, 3, 200, null);
+    defer reg.deinit();
+    reg.mem_cap_binds_alone = true;
+    server_state.global_registry = reg;
+    server_state.fast_model_flag = null;
+    server_state.applyBoardSettings(io, .{});
+
+    const primary = try reg.registerStub("primary-m", "/tmp/primary-m", 100);
+    const small = try reg.registerStub("small-m", "/tmp/small-m", 40);
+    const huge = try reg.registerStub("huge-m", "/tmp/huge-m", 150);
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        reg.markReadyLocked(primary, 100);
+    }
+
+    var cfg = model_mod.ModelConfig{ .model_type = "not_a_served_arch" };
+    var fast_buf: [flag_value.MAX_FAST_MODEL_BYTES]u8 = undefined;
+
+    // 1. default_primary when unset
+    {
+        const frag = try fast_model.fastModelPropsJson(a, resolvePropsFastModel(io, primary.id, &fast_buf));
+        defer a.free(frag);
+        const body = try renderPropsBody(a, &cfg, "4096", 0, 0, 0, 0, 0, 0, .{}, "", frag);
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const fm = parsed.value.object.get("fast_model").?.object;
+        try testing.expect(fm.get("configured").? == .null);
+        try testing.expectEqualStrings("primary-m", fm.get("active").?.string);
+        try testing.expectEqualStrings("default_primary", fm.get("mode").?.string);
+    }
+
+    // 2. server.board.fast_model selects small-m (explicit_autoloaded: 100 + 44 <= 200)
+    server_state.setBoardFastModelFile(io, "small-m");
+    {
+        const res = resolvePropsFastModel(io, primary.id, &fast_buf);
+        try testing.expectEqualStrings("small-m", res.configured.?);
+        try testing.expectEqualStrings("small-m", res.active.?);
+        try testing.expectEqual(fast_model.FastModelMode.explicit_autoloaded, res.mode);
+    }
+
+    // 3. --fast-model launch flag outranks server.board.fast_model -> huge-m hits fallback_no_headroom
+    server_state.fast_model_flag = "huge-m";
+    {
+        const frag = try fast_model.fastModelPropsJson(a, resolvePropsFastModel(io, primary.id, &fast_buf));
+        defer a.free(frag);
+        const body = try renderPropsBody(a, &cfg, "4096", 0, 0, 0, 0, 0, 0, .{}, "", frag);
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const fm = parsed.value.object.get("fast_model").?.object;
+        try testing.expectEqualStrings("huge-m", fm.get("configured").?.string);
+        try testing.expectEqualStrings("primary-m", fm.get("active").?.string);
+        try testing.expectEqualStrings("fallback_no_headroom", fm.get("mode").?.string);
+    }
+
+    // 4. Once small-m is ready, clearing launch flag yields explicit_loaded.
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        reg.markReadyLocked(small, 40);
+    }
+    server_state.fast_model_flag = null;
+    {
+        const res = resolvePropsFastModel(io, primary.id, &fast_buf);
+        try testing.expectEqual(fast_model.FastModelMode.explicit_loaded, res.mode);
+        try testing.expectEqualStrings("small-m", res.active.?);
+    }
+    _ = huge;
 }

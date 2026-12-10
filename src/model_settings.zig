@@ -29,6 +29,16 @@ pub const default_wired_margin_gib = settings_schema.default_wired_margin_gib;
 pub const default_static_wired_margin_gib = settings_schema.default_static_wired_margin_gib;
 pub const wired_margin_gib_min = settings_schema.wired_margin_gib_min;
 pub const wired_margin_gib_max = settings_schema.wired_margin_gib_max;
+pub const BoardAccess = settings_schema.BoardAccess;
+pub const default_board_enabled = settings_schema.default_board_enabled;
+pub const default_board_compact_pct = settings_schema.default_board_compact_pct;
+pub const board_compact_pct_min = settings_schema.board_compact_pct_min;
+pub const board_compact_pct_max = settings_schema.board_compact_pct_max;
+pub const default_board_max_turns = settings_schema.default_board_max_turns;
+pub const board_max_turns_min = settings_schema.board_max_turns_min;
+pub const board_max_turns_max = settings_schema.board_max_turns_max;
+pub const board_access_choices = settings_schema.board_access_choices;
+pub const default_board_access = settings_schema.default_board_access;
 
 /// Cross-model `--expert-cache-bias` preset names; each arch maps them to native router score units.
 pub const CacheBiasPreset = enum {
@@ -415,6 +425,9 @@ fn fromValue(v: std.json.Value) Override {
 
 /// What a key takes, as the clause after "expected" in a rejection line.
 pub fn expectedText(buf: []u8, spec: KeySpec) []const u8 {
+    if (std.mem.eql(u8, spec.name, "default_compact_pct")) {
+        return std.fmt.bufPrint(buf, "0 (off) or a whole number from {d} to {d}", .{ board_compact_pct_min, board_compact_pct_max }) catch "a valid value";
+    }
     return (switch (spec.kind) {
         .bool => std.fmt.bufPrint(buf, "true or false", .{}),
         .int => std.fmt.bufPrint(buf, "a whole number from {d} to {d}", .{ spec.min, spec.max }),
@@ -422,6 +435,7 @@ pub fn expectedText(buf: []u8, spec: KeySpec) []const u8 {
             std.fmt.bufPrint(buf, "a number from {d} to {d} with at most {d} decimal digit{s}", .{ spec.min, spec.max, d, if (d == 1) "" else "s" })
         else
             std.fmt.bufPrint(buf, "a number from {d} to {d}", .{ spec.min, spec.max }),
+        .string => std.fmt.bufPrint(buf, "a non-empty model id", .{}),
         .choice => if (spec.choices.len == 0)
             std.fmt.bufPrint(buf, "an absolute path", .{})
         else blk: {
@@ -500,12 +514,28 @@ pub fn load(alloc: std.mem.Allocator, io: std.Io, path: []const u8) Settings {
     };
 }
 
-/// The HTTP MCP port a server binds without `--mcp-port`: `server.mcp_port`, else `0` (off).
+/// Suggested default HTTP MCP port when `server.board.enabled` is true without a positive `server.mcp_port`.
+pub const default_mcp_board_port: u16 = 12346;
+
+/// Pure resolution of the HTTP MCP port a server binds without `--mcp-port`:
+/// - `server.board.enabled == false` forces off (`0`)
+/// - `server.board.enabled == true` binds `server.mcp_port` if `> 0`, else `default_mcp_board_port` (`12346`)
+/// - `server.board.enabled == null` preserves legacy `server.mcp_port orelse 0`
+pub fn resolveDefaultMcpPort(srv: Server) u16 {
+    if (srv.board.enabled) |en| {
+        if (!en) return 0;
+        if (srv.mcp_port) |p| return if (p > 0) p else default_mcp_board_port;
+        return default_mcp_board_port;
+    }
+    return srv.mcp_port orelse 0;
+}
+
+/// The HTTP MCP port a server binds without `--mcp-port`: honors `server.board.enabled` and `server.mcp_port`.
 pub fn defaultMcpPort(allocator: std.mem.Allocator, io: std.Io) u16 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     var s = load(allocator, io, defaultPath(&path_buf));
     defer s.deinit();
-    return server(&s).mcp_port orelse 0;
+    return resolveDefaultMcpPort(server(&s));
 }
 
 /// The port a server binds and a client targets without `--port`: the file's `server.port`, else the built-in one.
@@ -587,6 +617,7 @@ pub const chunk_choices = settings_schema.chunk_choices;
 pub const loop_cd_ref_choices = settings_schema.loop_cd_ref_choices;
 pub const model_keys = settings_schema.model_keys;
 pub const server_keys = settings_schema.server_keys;
+pub const board_keys = settings_schema.board_keys;
 pub const findKey = settings_schema.findKey;
 const yarnChoice = settings_schema.yarnChoice;
 const chunkChoice = settings_schema.chunkChoice;
@@ -594,6 +625,7 @@ const isLoopKey = settings_schema.isLoopKey;
 const isChunkBound = settings_schema.isChunkBound;
 
 pub const server_section = "server";
+pub const board_subsection = "board";
 
 pub const EditError = error{ UnknownSetting, InvalidSetting };
 
@@ -961,7 +993,17 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
     switch (spec.kind) {
         .bool => if (v != .bool) return error.InvalidSetting,
         .int => switch (v) {
-            .integer => |i| if (@as(f64, @floatFromInt(i)) < spec.min or @as(f64, @floatFromInt(i)) > spec.max) return error.InvalidSetting,
+            .integer => |i| {
+                if (std.mem.eql(u8, spec.name, "default_compact_pct")) {
+                    if (!settings_schema.isValidBoardCompactPct(i)) return error.InvalidSetting;
+                    return;
+                }
+                if (@as(f64, @floatFromInt(i)) < spec.min or @as(f64, @floatFromInt(i)) > spec.max) return error.InvalidSetting;
+            },
+            else => return error.InvalidSetting,
+        },
+        .string => switch (v) {
+            .string => |s| if (!settings_schema.isValidFastModelId(s)) return error.InvalidSetting,
             else => return error.InvalidSetting,
         },
         .number => {
@@ -1029,7 +1071,13 @@ pub fn unlockWrites(io: std.Io) void {
     write_mu.unlock(io);
 }
 
-pub const SectionEdits = struct { section: []const u8, edits: []const Edit };
+pub const SectionEdits = struct {
+    section: []const u8,
+    /// Optional nested object key under `section` (e.g. `"board"` under `"server"`).
+    /// When set, edits merge into that nested object and remove it when emptied.
+    subsection: ?[]const u8 = null,
+    edits: []const Edit,
+};
 
 /// Applies `edits` to the object keyed `section` (a model path, or `server_section`) and rewrites the file through a
 /// temp file and a rename. Keys and sections it does not touch are kept as they are; an emptied section goes.
@@ -1066,11 +1114,27 @@ pub fn writeSectionsLocked(alloc: std.mem.Allocator, io: std.Io, link_path: []co
             if (std.mem.eql(u8, trimSlash(k), trimSlash(one.section))) break k;
         } else one.section;
         var sec: std.json.ObjectMap = if (root.get(key)) |v| (if (v == .object) v.object else .empty) else .empty;
-        for (one.edits) |e| {
-            if (e.value) |v| {
-                try sec.put(arena, try arena.dupe(u8, e.key), v);
+        if (one.subsection) |sub_key| {
+            var sub: std.json.ObjectMap = if (sec.get(sub_key)) |v| (if (v == .object) v.object else .empty) else .empty;
+            for (one.edits) |e| {
+                if (e.value) |v| {
+                    try sub.put(arena, try arena.dupe(u8, e.key), v);
+                } else {
+                    _ = sub.orderedRemove(e.key);
+                }
+            }
+            if (sub.count() == 0) {
+                _ = sec.orderedRemove(sub_key);
             } else {
-                _ = sec.orderedRemove(e.key);
+                try sec.put(arena, try arena.dupe(u8, sub_key), .{ .object = sub });
+            }
+        } else {
+            for (one.edits) |e| {
+                if (e.value) |v| {
+                    try sec.put(arena, try arena.dupe(u8, e.key), v);
+                } else {
+                    _ = sec.orderedRemove(e.key);
+                }
             }
         }
         if (sec.count() == 0) {
@@ -1087,6 +1151,24 @@ pub fn writeSectionsLocked(alloc: std.mem.Allocator, io: std.Io, link_path: []co
     errdefer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
     try std.Io.Dir.renameAbsolute(tmp, path, io);
 }
+
+/// Persisted MCP Board settings under `"server"."board"` in `model-settings.json`.
+pub const Board = struct {
+    enabled: ?bool = null,
+    /// Optional fast model ID for background compaction; borrows from `Settings`.
+    fast_model: ?[]const u8 = null,
+    /// Auto-compaction context threshold percentage: `0` (off) or `50..98` (default `90`).
+    default_compact_pct: ?u8 = null,
+    /// Default turn cap for spawned board workers: `1..256` (default `96`).
+    default_max_turns: ?u16 = null,
+    /// Default access mode for spawned board workers (`read_only` | `full_access`; default `read_only`).
+    default_access: ?BoardAccess = null,
+
+    pub fn isEmpty(b: Board) bool {
+        return b.enabled == null and b.fast_model == null and b.default_compact_pct == null and
+            b.default_max_turns == null and b.default_access == null;
+    }
+};
 
 pub const Server = struct {
     models_dir: ?[]const u8 = null,
@@ -1112,6 +1194,8 @@ pub const Server = struct {
     max_concurrent: ?u32 = null,
     /// Also discover models already downloaded into the Hugging Face Hub cache (read-only); null = off.
     hf_cache: ?bool = null,
+    /// MCP Board settings (`server.board.*`).
+    board: Board = .{},
 };
 
 /// An automatic network look is on unless `--no-update-check` or the file turns it off.
@@ -1166,7 +1250,30 @@ pub fn server(self: *const Settings) Server {
             }
         }
     }
+    if (sec.get(board_subsection)) |bv| if (bv == .object) {
+        out.board = boardFromObject(bv.object);
+    };
     return out;
+}
+
+fn boardFromObject(obj: std.json.ObjectMap) Board {
+    var b: Board = .{};
+    if (obj.get("enabled")) |v| if (v == .bool) {
+        b.enabled = v.bool;
+    };
+    if (obj.get("fast_model")) |v| {
+        b.fast_model = settings_schema.parseFastModelJson(v);
+    }
+    if (obj.get("default_compact_pct")) |v| {
+        b.default_compact_pct = settings_schema.parseBoardCompactPctJson(v);
+    }
+    if (obj.get("default_max_turns")) |v| {
+        b.default_max_turns = settings_schema.parseBoardMaxTurnsJson(v);
+    }
+    if (obj.get("default_access")) |v| {
+        b.default_access = settings_schema.parseBoardAccessJson(v);
+    }
+    return b;
 }
 
 /// The raw per-model object (for the editor), or null.
@@ -1217,6 +1324,9 @@ pub fn loadEffortTables(alloc: std.mem.Allocator, io: std.Io) void {
     defer s.deinit();
     if (s.parsed) |p| if (p.value == .object) if (p.value.object.get(server_section)) |sec| if (sec == .object) {
         _ = warnRejected(server_section, sec.object, &server_keys);
+        if (sec.object.get(board_subsection)) |b| if (b == .object) {
+            _ = warnRejected("server.board", b.object, &board_keys);
+        };
     };
     publishEffortTables(&s);
 }
@@ -1261,6 +1371,7 @@ pub const LaunchLocks = struct {
     continue_after_thought: Lock = .{},
     max_concurrent: Lock = .{},
     hf_cache: Lock = .{},
+    fast_model: Lock = .{},
 
     pub fn model(self: *const LaunchLocks, name: []const u8) ?*const Lock {
         for (model_keys, 0..) |k, i| if (std.mem.eql(u8, k.name, name)) return &self.models[i];
@@ -2474,4 +2585,113 @@ test "model_settings: loop_exit_cos accepts number_string and rejects extreme or
     try bad_float_obj.put(a, "loop_exit_cos", .{ .float = 1e308 });
     const parsed_bad = fromValue(.{ .object = bad_float_obj });
     try t.expectEqual(@as(?f64, null), parsed_bad.loop_exit_cos);
+}
+
+test "model_settings: server.board parses, validates boundaries, and merges subsection edits without clobbering siblings" {
+    const t = std.testing;
+    const io = t.io;
+
+    // Parse valid server.board settings.
+    {
+        var s = try parse(t.allocator,
+            \\{"server":{"port":12345,"board":{"enabled":true,"fast_model":"small-4bpw","default_compact_pct":90,"default_max_turns":96,"default_access":"full_access"}}}
+        );
+        defer s.deinit();
+        const srv = server(&s);
+        try t.expectEqual(@as(?u16, 12345), srv.port);
+        try t.expectEqual(@as(?bool, true), srv.board.enabled);
+        try t.expectEqualStrings("small-4bpw", srv.board.fast_model.?);
+        try t.expectEqual(@as(?u8, 90), srv.board.default_compact_pct);
+        try t.expectEqual(@as(?u16, 96), srv.board.default_max_turns);
+        try t.expectEqual(@as(?BoardAccess, .full_access), srv.board.default_access);
+    }
+
+    // Validate compact_pct boundary: 0 and 50..98 valid; 1..49, -1, 99 rejected.
+    const compact_spec = findKey(&board_keys, "default_compact_pct").?;
+    for ([_]i64{ 0, 50, 90, 98 }) |ok_v| try validate(compact_spec, .{ .integer = ok_v });
+    for ([_]i64{ -1, 1, 49, 99, 100 }) |bad_v| try t.expectError(error.InvalidSetting, validate(compact_spec, .{ .integer = bad_v }));
+    try t.expectError(error.InvalidSetting, validate(compact_spec, .{ .string = "90" }));
+
+    // Validate max_turns boundary: 1..256 valid; 0, 257 rejected.
+    const turns_spec = findKey(&board_keys, "default_max_turns").?;
+    for ([_]i64{ 1, 96, 256 }) |ok_v| try validate(turns_spec, .{ .integer = ok_v });
+    for ([_]i64{ -1, 0, 257 }) |bad_v| try t.expectError(error.InvalidSetting, validate(turns_spec, .{ .integer = bad_v }));
+
+    // Validate default_access & fast_model & enabled.
+    const access_spec = findKey(&board_keys, "default_access").?;
+    try validate(access_spec, .{ .string = "read_only" });
+    try validate(access_spec, .{ .string = "full_access" });
+    try t.expectError(error.InvalidSetting, validate(access_spec, .{ .string = "rw" }));
+
+    const fast_spec = findKey(&board_keys, "fast_model").?;
+    try validate(fast_spec, .{ .string = "org/small-model" });
+    try t.expectError(error.InvalidSetting, validate(fast_spec, .{ .string = "" }));
+    try t.expectError(error.InvalidSetting, validate(fast_spec, .{ .string = "   " }));
+    try t.expectError(error.InvalidSetting, validate(fast_spec, .{ .integer = 7 }));
+
+    var line_buf: [256]u8 = undefined;
+    const rej = rejectionLine(&line_buf, "server.board", compact_spec, .{ .integer = 42 }).?;
+    try t.expect(std.mem.indexOf(u8, rej, "0 (off) or a whole number from 50 to 98") != null);
+
+    // Partial subsection write preserves sibling server.board keys and sibling server keys, and prunes when empty.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var path_buf: [600]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/model-settings.json", .{dir});
+
+    lockWrites(io);
+    try writeSectionsLocked(t.allocator, io, path, &.{
+        .{ .section = server_section, .edits = &.{.{ .key = "port", .value = .{ .integer = 12345 } }} },
+        .{ .section = server_section, .subsection = board_subsection, .edits = &.{
+            .{ .key = "enabled", .value = .{ .bool = true } },
+            .{ .key = "fast_model", .value = .{ .string = "small-4bpw" } },
+            .{ .key = "default_compact_pct", .value = .{ .integer = 85 } },
+        } },
+    });
+    // Partial update of just default_max_turns preserves enabled, fast_model, default_compact_pct, and port.
+    try writeSectionsLocked(t.allocator, io, path, &.{
+        .{ .section = server_section, .subsection = board_subsection, .edits = &.{
+            .{ .key = "default_max_turns", .value = .{ .integer = 128 } },
+        } },
+    });
+    unlockWrites(io);
+
+    {
+        var loaded = load(t.allocator, io, path);
+        defer loaded.deinit();
+        const srv = server(&loaded);
+        try t.expectEqual(@as(?u16, 12345), srv.port);
+        try t.expectEqual(@as(?bool, true), srv.board.enabled);
+        try t.expectEqualStrings("small-4bpw", srv.board.fast_model.?);
+        try t.expectEqual(@as(?u8, 85), srv.board.default_compact_pct);
+        try t.expectEqual(@as(?u16, 128), srv.board.default_max_turns);
+    }
+
+    // Removing all board keys removes "board" while keeping "port".
+    lockWrites(io);
+    try writeSectionsLocked(t.allocator, io, path, &.{
+        .{ .section = server_section, .subsection = board_subsection, .edits = &.{
+            .{ .key = "enabled", .value = null },
+            .{ .key = "fast_model", .value = null },
+            .{ .key = "default_compact_pct", .value = null },
+            .{ .key = "default_max_turns", .value = null },
+        } },
+    });
+    unlockWrites(io);
+
+    var after_clear = load(t.allocator, io, path);
+    defer after_clear.deinit();
+    try t.expectEqual(@as(?u16, 12345), server(&after_clear).port);
+    try t.expect(server(&after_clear).board.isEmpty());
+    try t.expect(after_clear.parsed.?.value.object.get("server").?.object.get("board") == null);
+
+    // resolveDefaultMcpPort honors server.board.enabled while staying backwards-compatible with server.mcp_port.
+    try t.expectEqual(@as(u16, 0), resolveDefaultMcpPort(.{}));
+    try t.expectEqual(@as(u16, 12346), resolveDefaultMcpPort(.{ .mcp_port = 12346 }));
+    try t.expectEqual(@as(u16, default_mcp_board_port), resolveDefaultMcpPort(.{ .board = .{ .enabled = true } }));
+    try t.expectEqual(@as(u16, default_mcp_board_port), resolveDefaultMcpPort(.{ .mcp_port = 0, .board = .{ .enabled = true } }));
+    try t.expectEqual(@as(u16, 12347), resolveDefaultMcpPort(.{ .mcp_port = 12347, .board = .{ .enabled = true } }));
+    try t.expectEqual(@as(u16, 0), resolveDefaultMcpPort(.{ .mcp_port = 12346, .board = .{ .enabled = false } }));
 }

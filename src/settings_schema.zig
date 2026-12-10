@@ -37,13 +37,77 @@ pub const chunk_choices = [_][]const u8{ "512", "1024", "2048", "4096", "8192", 
 /// The LoopCD-Hidden reference pass choices.
 pub const loop_cd_ref_choices = [_][]const u8{ "prev", "first" };
 
+/// MCP Board defaults & bounds (`server.board.*` in `model-settings.json`).
+pub const default_board_enabled = false;
+pub const default_board_compact_pct: u8 = 90;
+pub const board_compact_pct_min: u8 = 50;
+pub const board_compact_pct_max: u8 = 98;
+pub const default_board_max_turns: u16 = 96;
+pub const board_max_turns_min: u16 = 1;
+pub const board_max_turns_max: u16 = 256;
+pub const board_access_choices = [_][]const u8{ "read_only", "full_access" };
+pub const default_board_access: []const u8 = "read_only";
+pub const max_fast_model_id_bytes: usize = flag_value.MAX_FAST_MODEL_BYTES;
+
+/// Default worker filesystem/tool access mode for MCP Board spawns.
+pub const BoardAccess = enum(u8) {
+    read_only = 0,
+    full_access = 1,
+
+    pub fn parse(raw: []const u8) ?BoardAccess {
+        if (std.mem.eql(u8, raw, "read_only")) return .read_only;
+        if (std.mem.eql(u8, raw, "full_access")) return .full_access;
+        return null;
+    }
+
+    pub fn wireName(self: BoardAccess) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub fn isValidFastModelId(s: []const u8) bool {
+    return flag_value.parseFastModel(s) != null;
+}
+
+pub fn isValidBoardCompactPct(v: i64) bool {
+    return v == 0 or (v >= board_compact_pct_min and v <= board_compact_pct_max);
+}
+
+pub fn parseBoardCompactPctJson(v: std.json.Value) ?u8 {
+    return switch (v) {
+        .integer => |i| if (isValidBoardCompactPct(i)) std.math.cast(u8, i) else null,
+        else => null,
+    };
+}
+
+pub fn parseBoardMaxTurnsJson(v: std.json.Value) ?u16 {
+    return switch (v) {
+        .integer => |i| if (i >= board_max_turns_min and i <= board_max_turns_max) std.math.cast(u16, i) else null,
+        else => null,
+    };
+}
+
+pub fn parseBoardAccessJson(v: std.json.Value) ?BoardAccess {
+    return switch (v) {
+        .string => |s| BoardAccess.parse(s),
+        else => null,
+    };
+}
+
+pub fn parseFastModelJson(v: std.json.Value) ?[]const u8 {
+    return switch (v) {
+        .string => |s| flag_value.parseFastModel(s),
+        else => null,
+    };
+}
+
 // ── Unified Setting Key Schema ──
 
 /// One editable per-model or server-wide setting key, with validation bounds, load-reach metadata,
 /// and canonical CLI flag bindings.
 pub const KeySpec = struct {
     name: []const u8,
-    kind: enum { int, bool, number, choice },
+    kind: enum { int, bool, number, choice, string },
     min: f64 = 0,
     max: f64 = 0,
     max_decimals: ?u8 = null,
@@ -275,6 +339,15 @@ pub const server_keys = [_]KeySpec{
     .{ .name = "continue_after_thought", .kind = .bool, .reaches_load = false, .cli_neg_flag = "--no-continue-after-thought" },
     .{ .name = "max_concurrent", .kind = .int, .min = 1, .max = sched_policy.MAX_BATCH_GROUP, .reaches_load = true, .cli_flag = "--max-concurrent" },
     .{ .name = "hf_cache", .kind = .bool, .reaches_load = false, .cli_flag = "--hf-cache" },
+};
+
+/// MCP Board keys, nested under the file's `"server"."board"` object.
+pub const board_keys = [_]KeySpec{
+    .{ .name = "enabled", .kind = .bool, .reaches_load = false },
+    .{ .name = "fast_model", .kind = .string, .reaches_load = false, .cli_flag = "--fast-model" },
+    .{ .name = "default_compact_pct", .kind = .int, .min = 0, .max = board_compact_pct_max, .reaches_load = false },
+    .{ .name = "default_max_turns", .kind = .int, .min = board_max_turns_min, .max = board_max_turns_max, .reaches_load = false },
+    .{ .name = "default_access", .kind = .choice, .choices = &board_access_choices, .reaches_load = false },
 };
 
 pub fn findKey(specs: []const KeySpec, name: []const u8) ?KeySpec {

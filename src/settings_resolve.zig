@@ -869,6 +869,11 @@ test "settings_schema: every model and server key has unique names and coherent 
         for (settings_schema.server_keys[i + 1 ..]) |b| try testing.expect(!std.mem.eql(u8, a.name, b.name));
         if (a.reaches_ssd_tier) try testing.expect(a.reaches_load);
     }
+    for (settings_schema.board_keys, 0..) |a, i| {
+        for (settings_schema.board_keys[i + 1 ..]) |b| try testing.expect(!std.mem.eql(u8, a.name, b.name));
+        try testing.expect(!a.reaches_ssd_tier);
+        try testing.expect(!a.reaches_load);
+    }
     try testing.expect(settings_schema.reachesSsdTier("prefix_cache_disk_gb"));
     try testing.expect(settings_schema.reachesSsdTier("memory_budget_gb"));
     try testing.expect(settings_schema.reachesSsdTier("ssd_budget_gb"));

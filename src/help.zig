@@ -104,6 +104,10 @@ const shared =
     \\  --mcp-root <dir>    Workspace root enabling confined file reads and
     \\                        built-in Sushi coding workers on the HTTP MCP
     \\                        listener (off by default)
+    \\  --fast-model <id>   Optional fast model ID for background tasks such as
+    \\                        agent context compaction (default: use the active
+    \\                        primary model; falls back automatically if RAM
+    \\                        headroom is insufficient)
     \\  --ctx-size <n>      Maximum context length (default and 0: the model's max).
     \\                        A value above the model's window is refused.
     \\  --config-overrides <json>   JSON object deep-merged into EVERY
@@ -567,6 +571,10 @@ test "--help documents every CLI flag declared in settings_schema" {
         if (k.cli_neg_flag) |f| try std.testing.expect(std.mem.indexOf(u8, text, f) != null);
     }
     inline for (settings_schema.server_keys) |k| {
+        if (k.cli_flag) |f| try std.testing.expect(std.mem.indexOf(u8, text, f) != null);
+        if (k.cli_neg_flag) |f| try std.testing.expect(std.mem.indexOf(u8, text, f) != null);
+    }
+    inline for (settings_schema.board_keys) |k| {
         if (k.cli_flag) |f| try std.testing.expect(std.mem.indexOf(u8, text, f) != null);
         if (k.cli_neg_flag) |f| try std.testing.expect(std.mem.indexOf(u8, text, f) != null);
     }

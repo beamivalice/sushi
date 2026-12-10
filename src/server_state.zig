@@ -282,6 +282,95 @@ pub var global_registry: ?*ModelRegistry = null;
 /// and cleared by `ServeEnv.deinit` after `serve()` has drained all connection threads.
 pub var global_mcp_server: ?*mcp_http_server.HttpMcpServer = null;
 
+/// Workspace root passed via `--mcp-root` (null when unset). Read-only after launch.
+pub var mcp_root: ?[]const u8 = null;
+
+/// Optional `--fast-model <id>` launch flag; outranks `server.board.fast_model` when set.
+pub var fast_model_flag: ?[]const u8 = null;
+
+const board_unset_u8: u8 = std.math.maxInt(u8);
+const board_unset_u16: u16 = std.math.maxInt(u16);
+var board_enabled_file = std.atomic.Value(u8).init(board_unset_u8);
+var board_compact_pct_file = std.atomic.Value(u8).init(board_unset_u8);
+var board_max_turns_file = std.atomic.Value(u16).init(board_unset_u16);
+var board_access_file = std.atomic.Value(u8).init(board_unset_u8);
+var board_fast_model_mu: std.Io.Mutex = .init;
+var board_fast_model_buf: [@import("flag_value.zig").MAX_FAST_MODEL_BYTES]u8 = undefined;
+var board_fast_model_len: usize = 0;
+
+pub fn setBoardEnabled(on: ?bool) void {
+    board_enabled_file.store(if (on) |v| @intFromBool(v) else board_unset_u8, .monotonic);
+}
+
+/// True when the MCP Board listener is running in this process (`global_mcp_server != null`),
+/// or when no listener is bound yet, reflects persisted `server.board.enabled`.
+pub fn boardEnabled() bool {
+    if (global_mcp_server != null) return true;
+    const v = board_enabled_file.load(.monotonic);
+    return if (v == board_unset_u8) model_settings.default_board_enabled else v != 0;
+}
+
+pub fn setBoardDefaultCompactPct(pct: ?u8) void {
+    board_compact_pct_file.store(pct orelse board_unset_u8, .monotonic);
+}
+
+pub fn boardDefaultCompactPct() u8 {
+    const v = board_compact_pct_file.load(.monotonic);
+    return if (v == board_unset_u8) model_settings.default_board_compact_pct else v;
+}
+
+pub fn setBoardDefaultMaxTurns(turns: ?u16) void {
+    board_max_turns_file.store(turns orelse board_unset_u16, .monotonic);
+}
+
+pub fn boardDefaultMaxTurns() u16 {
+    const v = board_max_turns_file.load(.monotonic);
+    return if (v == board_unset_u16) model_settings.default_board_max_turns else v;
+}
+
+pub fn setBoardDefaultAccess(access: ?model_settings.BoardAccess) void {
+    board_access_file.store(if (access) |a| @backingInt(a) else board_unset_u8, .monotonic);
+}
+
+pub fn boardDefaultAccess() model_settings.BoardAccess {
+    const v = board_access_file.load(.monotonic);
+    return if (v == @backingInt(model_settings.BoardAccess.full_access)) .full_access else .read_only;
+}
+
+pub fn setBoardFastModelFile(io: std.Io, id: ?[]const u8) void {
+    board_fast_model_mu.lockUncancelable(io);
+    defer board_fast_model_mu.unlock(io);
+    if (id) |s| {
+        const n = @min(s.len, board_fast_model_buf.len);
+        @memcpy(board_fast_model_buf[0..n], s[0..n]);
+        board_fast_model_len = n;
+    } else {
+        board_fast_model_len = 0;
+    }
+}
+
+pub fn boardFastModelFile(io: std.Io, out_buf: *[@import("flag_value.zig").MAX_FAST_MODEL_BYTES]u8) ?[]const u8 {
+    board_fast_model_mu.lockUncancelable(io);
+    defer board_fast_model_mu.unlock(io);
+    if (board_fast_model_len == 0) return null;
+    @memcpy(out_buf[0..board_fast_model_len], board_fast_model_buf[0..board_fast_model_len]);
+    return out_buf[0..board_fast_model_len];
+}
+
+/// Effective configured fast model ID (`--fast-model` launch flag > `server.board.fast_model`), or null if unset.
+pub fn configuredFastModel(io: std.Io, out_buf: *[@import("flag_value.zig").MAX_FAST_MODEL_BYTES]u8) ?[]const u8 {
+    if (fast_model_flag) |f| if (f.len > 0) return f;
+    return boardFastModelFile(io, out_buf);
+}
+
+pub fn applyBoardSettings(io: std.Io, board: model_settings.Board) void {
+    setBoardEnabled(board.enabled);
+    setBoardFastModelFile(io, board.fast_model);
+    setBoardDefaultCompactPct(board.default_compact_pct);
+    setBoardDefaultMaxTurns(board.default_max_turns);
+    setBoardDefaultAccess(board.default_access);
+}
+
 /// `--edit on|off`: whether a new chat on the page starts with its write tools on. Each chat's
 /// Edit chip then switches them for itself.
 pub var g_web_edit: bool = false;

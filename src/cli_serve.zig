@@ -199,6 +199,7 @@ fn applyServerSettings(
     server_state.setWiredMarginFile(srv.wired_margin_gib);
     server_state.setMaxConcurrentFile(srv.max_concurrent);
     server_state.setContinueAfterThought(model_settings_mod.continueAfterThought(launch.no_continue_after_thought, srv.continue_after_thought).value);
+    server_state.applyBoardSettings(io, srv.board);
     const hf_cache_on = model_settings_mod.hfCache(launch.hf_cache, srv.hf_cache).value;
     const serving = launch.serve_mode and launch.prompt == null and bench_run == null;
     if (serving) update_mod.startDailyCheck(io, launch.no_update_check, srv.update_check);

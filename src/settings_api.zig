@@ -82,6 +82,10 @@ pub const ServerView = struct {
     total_ram: u64 = 0,
     wired_in_use: u64 = 0,
     wire_now: bills_machine.WireLimits = .{},
+    /// Workspace root passed via `--mcp-root` (null when unset).
+    mcp_root: ?[]const u8 = null,
+    /// True when the loopback HTTP MCP listener / Board is actively running in this server process.
+    board_active: bool = false,
 };
 
 /// The file value of one key as a JSON value, or null when the file had none.
@@ -213,7 +217,7 @@ fn writeSpec(jw: *JsonWriter, spec: model_settings.KeySpec) !void {
                 try jw.fieldFloat("max", spec.max);
             }
         } else try jw.fieldBool("path", true),
-        .bool => {},
+        .bool, .string => {},
     }
     try jw.endObject();
 }
@@ -528,6 +532,62 @@ pub fn render(
             try jw.fieldStr("applies", port_applies);
             try jw.endObject();
 
+            try jw.beginObjectField("board");
+            try jw.fieldOptStr("mcp_root", view_arg.mcp_root);
+            try jw.fieldBool("active", view_arg.board_active);
+
+            const board_enabled_default = (srv.mcp_port orelse 0) > 0;
+            try jw.beginObjectField("enabled");
+            try jw.fieldValue("file", srv.board.enabled);
+            if (locks_arg.mcp_port.set) try jw.fieldStr("flag", locks_arg.mcp_port.text()) else try jw.fieldNull("flag");
+            try jw.fieldBool("default", board_enabled_default);
+            try jw.fieldBool("active", view_arg.board_active);
+            try jw.fieldStr("source", if (locks_arg.mcp_port.set) "flag" else if (srv.board.enabled != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.mcp_port.set);
+            try jw.fieldStr("applies", if (locks_arg.mcp_port.set) board_enabled_flag_applies else board_enabled_applies);
+            try jw.endObject();
+
+            try jw.beginObjectField("fast_model");
+            try jw.fieldOptStr("file", srv.board.fast_model);
+            if (locks_arg.fast_model.set) try jw.fieldStr("flag", locks_arg.fast_model.text()) else try jw.fieldNull("flag");
+            try jw.fieldNull("default");
+            try jw.fieldStr("source", if (locks_arg.fast_model.set) "flag" else if (srv.board.fast_model != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.fast_model.set);
+            try jw.fieldStr("applies", if (locks_arg.fast_model.set) fast_model_flag_applies else "applies at once");
+            try jw.endObject();
+
+            try jw.beginObjectField("default_compact_pct");
+            try jw.fieldOptInt("file", srv.board.default_compact_pct);
+            try jw.fieldInt("default", model_settings.default_board_compact_pct);
+            try jw.fieldInt("min", model_settings.board_compact_pct_min);
+            try jw.fieldInt("max", model_settings.board_compact_pct_max);
+            try jw.fieldInt("off", @as(u8, 0));
+            try jw.fieldStr("source", if (srv.board.default_compact_pct != null) "file" else "default");
+            try jw.fieldBool("locked", false);
+            try jw.fieldStr("applies", "applies to new workers at once");
+            try jw.endObject();
+
+            try jw.beginObjectField("default_max_turns");
+            try jw.fieldOptInt("file", srv.board.default_max_turns);
+            try jw.fieldInt("default", model_settings.default_board_max_turns);
+            try jw.fieldInt("min", model_settings.board_max_turns_min);
+            try jw.fieldInt("max", model_settings.board_max_turns_max);
+            try jw.fieldStr("source", if (srv.board.default_max_turns != null) "file" else "default");
+            try jw.fieldBool("locked", false);
+            try jw.fieldStr("applies", "applies to new workers at once");
+            try jw.endObject();
+
+            try jw.beginObjectField("default_access");
+            try jw.fieldOptStr("file", if (srv.board.default_access) |a| a.wireName() else null);
+            try jw.fieldStr("default", model_settings.default_board_access);
+            try jw.fieldValue("choices", model_settings.board_access_choices);
+            try jw.fieldStr("source", if (srv.board.default_access != null) "file" else "default");
+            try jw.fieldBool("locked", false);
+            try jw.fieldStr("applies", "applies to new workers at once");
+            try jw.endObject();
+
+            try jw.endObject();
+
             try jw.endObject();
             try writeEffort(jw, view_arg);
             try writeGpuLimit(jw, view_arg);
@@ -597,6 +657,8 @@ pub const EffortPlan = struct {
 
 pub const Plan = struct {
     server_edits: []const Edit = &.{},
+    board_edits: []const Edit = &.{},
+    board_reset: bool = false,
     model_id: ?[]const u8 = null,
     model_edits: []const Edit = &.{},
     effort: [effort_mod.family_count]EffortPlan = @splat(.{}),
@@ -604,6 +666,10 @@ pub const Plan = struct {
     fn namesEffort(self: Plan) bool {
         for (self.effort) |e| if (e.named) return true;
         return false;
+    }
+
+    fn hasBoard(self: Plan) bool {
+        return self.board_reset or self.board_edits.len > 0;
     }
 };
 
@@ -666,6 +732,60 @@ fn collectEffort(arena: std.mem.Allocator, obj: std.json.ObjectMap, plan: *Plan)
     return null;
 }
 
+fn collectBoard(arena: std.mem.Allocator, obj: std.json.ObjectMap, edits: *std.ArrayList(Edit)) ?Parsed {
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        const spec = model_settings.findKey(&model_settings.board_keys, kv.key_ptr.*) orelse
+            return reject(arena, 400, "unknown_setting", "\"board.{s}\" is not a setting this server has", .{kv.key_ptr.*});
+        if (kv.value_ptr.* == .null) {
+            edits.append(arena, .{ .key = spec.name, .value = null }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
+            continue;
+        }
+        // Empty string for fast_model clears it back to Auto (default primary).
+        if (std.mem.eql(u8, spec.name, "fast_model") and kv.value_ptr.* == .string and kv.value_ptr.string.len == 0) {
+            edits.append(arena, .{ .key = spec.name, .value = null }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
+            continue;
+        }
+        model_settings.validate(spec, kv.value_ptr.*) catch
+            return reject(arena, 400, "invalid_setting", "\"board.{s}\" does not take that value", .{spec.name});
+        edits.append(arena, .{ .key = spec.name, .value = model_settings.canonicalValue(spec, kv.value_ptr.*) }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
+    }
+    return null;
+}
+
+fn collectServer(arena: std.mem.Allocator, obj: std.json.ObjectMap, plan: *Plan) ?Parsed {
+    var edits = std.ArrayList(Edit).empty;
+    var board_edits = std.ArrayList(Edit).empty;
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, model_settings.board_subsection)) {
+            if (kv.value_ptr.* == .null) {
+                plan.board_reset = true;
+                continue;
+            }
+            if (kv.value_ptr.* != .object) {
+                return reject(arena, 400, "invalid_request_error", "\"server.board\" must be an object or null", .{});
+            }
+            if (collectBoard(arena, kv.value_ptr.object, &board_edits)) |r| return r;
+            continue;
+        }
+        const spec = model_settings.findKey(&model_settings.server_keys, kv.key_ptr.*) orelse {
+            if (model_settings.removedWhy(kv.key_ptr.*)) |why| return reject(arena, 400, "unknown_setting", "\"{s}\" is removed: {s}", .{ kv.key_ptr.*, why });
+            return reject(arena, 400, "unknown_setting", "\"{s}\" is not a setting this server has", .{kv.key_ptr.*});
+        };
+        if (kv.value_ptr.* == .null) {
+            edits.append(arena, .{ .key = spec.name, .value = null }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
+            continue;
+        }
+        model_settings.validate(spec, kv.value_ptr.*) catch
+            return reject(arena, 400, "invalid_setting", "\"{s}\" does not take that value", .{spec.name});
+        edits.append(arena, .{ .key = spec.name, .value = model_settings.canonicalValue(spec, kv.value_ptr.*) }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
+    }
+    plan.server_edits = edits.items;
+    plan.board_edits = board_edits.items;
+    return null;
+}
+
 /// `{"server": {key: value|null}, "model": "<id>", "set": {key: value|null}, "effort": {...}}`; every key is checked before anything is written.
 pub fn parseRequest(arena: std.mem.Allocator, body: []const u8) Parsed {
     const tree = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch
@@ -679,9 +799,7 @@ pub fn parseRequest(arena: std.mem.Allocator, body: []const u8) Parsed {
         const v = kv.value_ptr.*;
         if (std.mem.eql(u8, k, "server")) {
             if (v != .object) return reject(arena, 400, "invalid_request_error", "\"server\" must be an object", .{});
-            var edits = std.ArrayList(Edit).empty;
-            if (collect(arena, &model_settings.server_keys, v.object, &edits)) |r| return r;
-            plan.server_edits = edits.items;
+            if (collectServer(arena, v.object, &plan)) |r| return r;
         } else if (std.mem.eql(u8, k, "model")) {
             if (v != .string or v.string.len == 0) return reject(arena, 400, "invalid_request_error", "\"model\" must be a model id", .{});
             plan.model_id = v.string;
@@ -701,7 +819,7 @@ pub fn parseRequest(arena: std.mem.Allocator, body: []const u8) Parsed {
         if (collect(arena, &model_settings.model_keys, obj, &edits)) |r| return r;
         plan.model_edits = edits.items;
     }
-    if (plan.server_edits.len == 0 and plan.model_edits.len == 0 and !plan.namesEffort()) return reject(arena, 400, "invalid_request_error", "Nothing to change", .{});
+    if (plan.server_edits.len == 0 and !plan.hasBoard() and plan.model_edits.len == 0 and !plan.namesEffort()) return reject(arena, 400, "invalid_request_error", "Nothing to change", .{});
     return .{ .ok = plan };
 }
 
@@ -907,6 +1025,8 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
         .total_ram = status_mod.getTotalMemBytes(),
         .wired_in_use = bills_machine.ceilingNow().declared orelse 0,
         .wire_now = bills_machine.wireLimitsNow(),
+        .mcp_root = server_state.mcp_root,
+        .board_active = server_state.global_mcp_server != null,
     });
     defer allocator.free(body);
     try http_conn.sendResponse(stream, "200 OK", "application/json", body);
@@ -1051,6 +1171,7 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
             try jw.fieldBool("ok", true);
             try jw.beginObjectField("applied");
             for (p.server_edits, msgs) |e, message| try jw.fieldStr(e.key, message);
+            if (p.hasBoard()) try jw.fieldStr("board", boardMessage(&model_settings.launch_locks, p));
             if (p.namesEffort()) try jw.fieldStr("effort", effortMessage(effort_mod.think_effort_flag, p.effort));
             if (p.model_edits.len > 0) {
                 const model_msg = if (disk_resized)
@@ -1203,6 +1324,11 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
         if (try effortSections(arena, &file, plan.effort, &next, &sections)) |refused| return .{ .refused = refused };
     }
     if (plan.server_edits.len > 0) try sections.append(arena, .{ .section = model_settings.server_section, .edits = plan.server_edits });
+    if (plan.board_reset) {
+        try sections.append(arena, .{ .section = model_settings.server_section, .edits = &.{.{ .key = model_settings.board_subsection, .value = null }} });
+    } else if (plan.board_edits.len > 0) {
+        try sections.append(arena, .{ .section = model_settings.server_section, .subsection = model_settings.board_subsection, .edits = plan.board_edits });
+    }
     if (plan.model_edits.len > 0) try sections.append(arena, .{ .section = model_path, .edits = plan.model_edits });
 
     const messages = try arena.alloc([]const u8, plan.server_edits.len);
@@ -1214,6 +1340,11 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
         const moved = serverKeyMoves(locks, was, e);
         message.* = applyServerEdit(host, arena, locks, e, moved);
         if (moved and reachesLoad(e.key)) forget_all = true;
+    }
+    if (plan.board_reset) {
+        server_state.applyBoardSettings(io, .{});
+    } else {
+        for (plan.board_edits) |e| applyBoardEdit(io, e);
     }
     for (plan.model_edits) |e| {
         if (std.mem.eql(u8, e.key, "prefix_cache_disk_gb")) {
@@ -1416,6 +1547,49 @@ fn applyMaxConcurrent(locks: *const model_settings.LaunchLocks, value: ?std.json
 
 fn portMessage(locks: *const model_settings.LaunchLocks) []const u8 {
     return if (locks.port.set) "saved; the --port flag still sets the port until a start without it" else "saved; applies at the next start";
+}
+
+const fast_model_flag_applies = "set by --fast-model until a start without it";
+const board_enabled_applies = "saved; applies at the next start";
+const board_enabled_flag_applies = "set by --mcp-port until a start without it";
+
+fn applyBoardEdit(io: std.Io, e: Edit) void {
+    const eql = std.mem.eql;
+    if (eql(u8, e.key, "enabled")) {
+        server_state.setBoardEnabled(if (e.value) |v| v.bool else null);
+    } else if (eql(u8, e.key, "fast_model")) {
+        server_state.setBoardFastModelFile(io, if (e.value) |v| v.string else null);
+    } else if (eql(u8, e.key, "default_compact_pct")) {
+        server_state.setBoardDefaultCompactPct(if (e.value) |v| std.math.cast(u8, v.integer) else null);
+    } else if (eql(u8, e.key, "default_max_turns")) {
+        server_state.setBoardDefaultMaxTurns(if (e.value) |v| std.math.cast(u16, v.integer) else null);
+    } else if (eql(u8, e.key, "default_access")) {
+        server_state.setBoardDefaultAccess(if (e.value) |v| model_settings.BoardAccess.parse(v.string) else null);
+    }
+}
+
+fn boardMessage(locks: *const model_settings.LaunchLocks, plan: Plan) []const u8 {
+    var touched_enabled = plan.board_reset;
+    var touched_fast = plan.board_reset;
+    var touched_other = plan.board_reset;
+    for (plan.board_edits) |e| {
+        if (std.mem.eql(u8, e.key, "enabled")) {
+            touched_enabled = true;
+        } else if (std.mem.eql(u8, e.key, "fast_model")) {
+            touched_fast = true;
+        } else {
+            touched_other = true;
+        }
+    }
+    if (touched_fast and locks.fast_model.set) {
+        return "saved; --fast-model still sets the fast model until a start without it";
+    }
+    if (touched_enabled) {
+        if (locks.mcp_port.set) return "saved; --mcp-port still controls the MCP listener until a start without it";
+        if (touched_fast or touched_other) return "saved; board enabled applies at the next start, other board settings apply at once";
+        return board_enabled_applies;
+    }
+    return "applies at once";
 }
 
 fn mcpPortMessage(locks: *const model_settings.LaunchLocks) []const u8 {
@@ -3961,4 +4135,175 @@ test "settings api: writeLimits reports accurate why for max_concurrent and pref
     try testing.expectEqual(@as(i64, 256), tiny_pcm.get("max").?.integer);
     try testing.expectEqual(@as(usize, 0), tiny_pcm.get("choices").?.array.items.len);
     try testing.expectEqualStrings("This model's prefill width reaches at most 256 rows.", tiny_pcm.get("why").?.string);
+}
+
+test "settings api: server.board renders defaults, file values, and --fast-model lock, and validates POST edits" {
+    const a = testing.allocator;
+    for (model_settings.board_keys) |k| try testing.expect(!reachesLoad(k.name));
+
+    // Render with defaults + mcp_root.
+    {
+        var empty = try model_settings.parse(a, "{}");
+        defer empty.deinit();
+        var locks: model_settings.LaunchLocks = .{};
+        const body = try render(a, "/h/s.json", &empty, &.{}, &locks, .{
+            .default_models_dir = "/h",
+            .boot_roots = &.{},
+            .ask_bytes = 20 << 30,
+            .mcp_root = "/workspace/project",
+        });
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const b = parsed.value.object.get("server").?.object.get("board").?.object;
+        try testing.expectEqualStrings("/workspace/project", b.get("mcp_root").?.string);
+        try testing.expectEqual(false, b.get("active").?.bool);
+        try testing.expectEqual(false, b.get("enabled").?.object.get("default").?.bool);
+        try testing.expectEqualStrings("saved; applies at the next start", b.get("enabled").?.object.get("applies").?.string);
+        try testing.expect(b.get("fast_model").?.object.get("file").? == .null);
+        try testing.expect(b.get("fast_model").?.object.get("flag").? == .null);
+        try testing.expectEqualStrings("default", b.get("fast_model").?.object.get("source").?.string);
+        try testing.expectEqual(@as(i64, 90), b.get("default_compact_pct").?.object.get("default").?.integer);
+        try testing.expectEqual(@as(i64, 50), b.get("default_compact_pct").?.object.get("min").?.integer);
+        try testing.expectEqual(@as(i64, 98), b.get("default_compact_pct").?.object.get("max").?.integer);
+        try testing.expectEqual(@as(i64, 0), b.get("default_compact_pct").?.object.get("off").?.integer);
+        try testing.expectEqual(@as(i64, 96), b.get("default_max_turns").?.object.get("default").?.integer);
+        try testing.expectEqualStrings("read_only", b.get("default_access").?.object.get("default").?.string);
+    }
+
+    // Render with persisted file values + --fast-model and --mcp-port launch locks.
+    {
+        var file = try model_settings.parse(a,
+            \\{"server":{"mcp_port":12346,"board":{"enabled":true,"fast_model":"file-fast","default_compact_pct":85,"default_max_turns":128,"default_access":"full_access"}}}
+        );
+        defer file.deinit();
+        var locks: model_settings.LaunchLocks = .{};
+        locks.fast_model.pin("cli-fast", .{});
+        locks.mcp_port.pin("12347", .{});
+        const body = try render(a, "/h/s.json", &file, &.{}, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30, .board_active = true });
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const b = parsed.value.object.get("server").?.object.get("board").?.object;
+        try testing.expectEqual(true, b.get("active").?.bool);
+        try testing.expectEqual(true, b.get("enabled").?.object.get("file").?.bool);
+        try testing.expectEqual(true, b.get("enabled").?.object.get("default").?.bool);
+        try testing.expectEqualStrings("12347", b.get("enabled").?.object.get("flag").?.string);
+        try testing.expectEqualStrings("flag", b.get("enabled").?.object.get("source").?.string);
+        try testing.expect(b.get("enabled").?.object.get("locked").?.bool);
+        try testing.expectEqualStrings("set by --mcp-port until a start without it", b.get("enabled").?.object.get("applies").?.string);
+        try testing.expectEqualStrings("file-fast", b.get("fast_model").?.object.get("file").?.string);
+        try testing.expectEqualStrings("cli-fast", b.get("fast_model").?.object.get("flag").?.string);
+        try testing.expectEqualStrings("flag", b.get("fast_model").?.object.get("source").?.string);
+        try testing.expect(b.get("fast_model").?.object.get("locked").?.bool);
+        try testing.expectEqual(@as(i64, 85), b.get("default_compact_pct").?.object.get("file").?.integer);
+        try testing.expectEqual(@as(i64, 128), b.get("default_max_turns").?.object.get("file").?.integer);
+        try testing.expectEqualStrings("full_access", b.get("default_access").?.object.get("file").?.string);
+    }
+
+    // parseRequest accepts partial updates, empty fast_model clear, and full board reset; rejects invalid bounds/keys.
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const ok = parseRequest(arena_state.allocator(),
+        \\{"server":{"board":{"enabled":true,"fast_model":"","default_compact_pct":0,"default_max_turns":64,"default_access":"read_only"}}}
+    );
+    try testing.expectEqual(@as(usize, 5), ok.ok.board_edits.len);
+    var saw_cleared_fast = false;
+    for (ok.ok.board_edits) |e| {
+        if (std.mem.eql(u8, e.key, "fast_model")) {
+            try testing.expect(e.value == null);
+            saw_cleared_fast = true;
+        }
+    }
+    try testing.expect(saw_cleared_fast);
+
+    const reset = parseRequest(arena_state.allocator(), "{\"server\":{\"board\":null}}");
+    try testing.expect(reset.ok.board_reset);
+
+    try expectRejected("{\"server\":{\"board\":{\"unknown_key\":1}}}", 400, "unknown_setting");
+    try expectRejected("{\"server\":{\"board\":{\"default_compact_pct\":49}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"default_compact_pct\":99}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"default_max_turns\":0}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"default_max_turns\":257}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"default_access\":\"admin\"}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"fast_model\":42}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":123}}", 400, "invalid_request_error");
+    try expectRejected("{\"server\":{\"board\":{}}}", 400, "invalid_request_error");
+}
+
+test "settings api: saving server.board persists to file and updates live server_state" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var path_buf: [600]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/model-settings.json", .{dir});
+
+    const saved_flag = server_state.fast_model_flag;
+    defer {
+        server_state.fast_model_flag = saved_flag;
+        server_state.applyBoardSettings(io, .{});
+    }
+    server_state.fast_model_flag = null;
+    server_state.applyBoardSettings(io, .{});
+
+    const StubHost = struct {
+        io: std.Io,
+        path: []const u8,
+        fn write(self: *@This(), arena: std.mem.Allocator, sections: []const model_settings.SectionEdits) !void {
+            return model_settings.writeSectionsLocked(arena, self.io, self.path, sections);
+        }
+        fn forgetAll(_: *@This()) void {}
+        fn forgetModel(_: *@This()) void {}
+        fn cacheBudget(_: *@This(), _: ?std.json.Value) []const u8 {
+            return "";
+        }
+        fn modelCacheBudget(_: *@This(), _: ?std.json.Value) void {}
+        fn modelsDir(_: *@This(), _: std.mem.Allocator) []const u8 {
+            return "";
+        }
+        fn hfCache(_: *@This(), _: std.mem.Allocator) []const u8 {
+            return "";
+        }
+        fn rearmDisk(_: *@This()) void {}
+    };
+    var host = StubHost{ .io = io, .path = path };
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const plan = parseRequest(arena_state.allocator(),
+        \\{"server":{"board":{"enabled":true,"fast_model":"compact-4bpw","default_compact_pct":80,"default_max_turns":48,"default_access":"full_access"}}}
+    ).ok;
+    const out = try save(&host, arena_state.allocator(), io, path, plan, "", null);
+    try testing.expect(out == .saved);
+
+    // Live server_state reflects all saved board settings immediately.
+    try testing.expect(server_state.boardEnabled());
+    var fast_buf: [@import("flag_value.zig").MAX_FAST_MODEL_BYTES]u8 = undefined;
+    try testing.expectEqualStrings("compact-4bpw", server_state.configuredFastModel(io, &fast_buf).?);
+    try testing.expectEqual(@as(u8, 80), server_state.boardDefaultCompactPct());
+    try testing.expectEqual(@as(u16, 48), server_state.boardDefaultMaxTurns());
+    try testing.expectEqual(model_settings.BoardAccess.full_access, server_state.boardDefaultAccess());
+
+    // Round-trip from disk matches live state.
+    var disk = model_settings.load(a, io, path);
+    defer disk.deinit();
+    const b = model_settings.server(&disk).board;
+    try testing.expectEqual(@as(?bool, true), b.enabled);
+    try testing.expectEqualStrings("compact-4bpw", b.fast_model.?);
+    try testing.expectEqual(@as(?u8, 80), b.default_compact_pct);
+    try testing.expectEqual(@as(?u16, 48), b.default_max_turns);
+    try testing.expectEqual(@as(?model_settings.BoardAccess, .full_access), b.default_access);
+
+    // Board reset clears both file and live server_state back to defaults.
+    const reset_plan = parseRequest(arena_state.allocator(), "{\"server\":{\"board\":null}}").ok;
+    const out2 = try save(&host, arena_state.allocator(), io, path, reset_plan, "", null);
+    try testing.expect(out2 == .saved);
+    try testing.expect(!server_state.boardEnabled());
+    try testing.expect(server_state.configuredFastModel(io, &fast_buf) == null);
+    try testing.expectEqual(@as(u8, 90), server_state.boardDefaultCompactPct());
+    try testing.expectEqual(@as(u16, 96), server_state.boardDefaultMaxTurns());
+    try testing.expectEqual(model_settings.BoardAccess.read_only, server_state.boardDefaultAccess());
 }
