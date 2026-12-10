@@ -245,27 +245,23 @@ fn trunkWarmMarker(scope: [16]u8, kv: @import("../kv_quant.zig").KVQuantConfig) 
     const manifest = @import("../pipeline_manifest.zig");
     var d: manifest.Digest = .{};
     d.add("qwen4 trunk warm", &scope);
-    d.addInt("kv scheme", @backingInt(kv.scheme));
-    d.addInt("kv bits", kv.bits);
-    d.addInt("kv group", kv.group_size);
+    @import("../arch/cooler_pipelines.zig").addKvQuantDigest(&d, kv);
     return d.hex();
 }
 
 pub fn warmup(xfm: Model) !void {
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const on_engine = @import("../cooler_side.zig").onEngine(&xfm.config);
     const kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
-    const marker: ?[16]u8 = if (on_engine) if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope| trunkWarmMarker(scope, kv) else null else null;
-    if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
-        @import("../log.zig").info("[warm] qwen4 trunk warmup skipped: the manifest holds all trunk pipelines\n", .{});
-        return;
-    };
+    const marker: ?[16]u8 = if (on_engine) if (cooler_pipelines.settledScope()) |scope| trunkWarmMarker(scope, kv) else null else null;
+    if (cooler_pipelines.takeWarmMarker(marker, "[warm] qwen4 trunk warmup skipped: the manifest holds all trunk pipelines\n")) return;
     if (on_engine and mlx.engine.isStream(xfm.s) and try qwen4_plan.warmTrunkDry(xfm, kv)) {
-        if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("qwen4 trunk warm", &mk);
+        cooler_pipelines.recordWarmMarker("qwen4 trunk warm", marker);
         return;
     }
     try xfm.warmupTrunk();
     if (!mlx.engine.isStream(xfm.s)) try qwen4_forward.warmMlxProducerInt8Kernels(xfm);
-    if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("qwen4 trunk warm", &mk);
+    cooler_pipelines.recordWarmMarker("qwen4 trunk warm", marker);
 }
 
 pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
@@ -296,13 +292,11 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
         qwen4_plan.envelopeKeyFor(mk, xfm, reach, kv, joined, vision_tower, max_patches, masks.suppress != null)
     else
         null;
-    if (env_key) |ek| {
-        if (cooler_pipelines.loadPlanEnvelope(xfm.allocator, qwen4_plan.envelope_arch, ek)) |loaded_in| {
-            var loaded = loaded_in;
-            defer loaded.deinit(xfm.allocator);
-            qs.recorded = try qwen4_plan.restoreFromEnvelope(xfm, xfm.allocator, reach, kv, joined, masks, &loaded);
-            return;
-        }
+    if (cooler_pipelines.loadCachedPlanEnvelope(xfm.allocator, qwen4_plan.envelope_arch, env_key)) |loaded_in| {
+        var loaded = loaded_in;
+        defer loaded.deinit(xfm.allocator);
+        qs.recorded = try qwen4_plan.restoreFromEnvelope(xfm, xfm.allocator, reach, kv, joined, masks, &loaded);
+        return;
     }
 
     const p = try qwen4_plan.record(xfm, xfm.allocator, reach, kv, joined);

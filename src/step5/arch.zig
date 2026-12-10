@@ -227,8 +227,8 @@ pub fn resetCache(xfm: Model) !void {
 
 pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const c = config.step5 orelse return @splat('0');
-    const exp_rates = config.expert_quant_rates orelse 0;
     const vq_bits: u64 = if (c.vision_config) |v| (if (v.quant) |q| q.bits else 0) else 0;
     const vq_group: u64 = if (c.vision_config) |v| (if (v.quant) |q| q.group else 0) else 0;
     var d: manifest.Digest = .{};
@@ -256,13 +256,6 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "expert resident", @intFromBool(config.expert_resident) },
         .{ "mtp", @intFromBool(drafterOn(config)) },
         .{ "mtp layers", if (drafterOn(config)) @min(c.num_nextn_predict_layers, step5_mtp.max_layers) else 0 },
-        .{ "trunk quant rate", if (config.trunk_quant_rate) |r| r.n else 0 },
-        .{ "expert quant rate", config.expert_quant_rate.n },
-        .{ "expert quant rates lo", @truncate(exp_rates) },
-        .{ "expert quant rates hi", @truncate(exp_rates >> 64) },
-        .{ "expert quant codebook", @backingInt(config.expert_quant_codebook) },
-        .{ "expert quant window", @backingInt(config.expert_quant_window) },
-        .{ "expert quant table", if (config.expert_quant_table) |t| @as(u64, t) + 1 else 0 },
         .{ "ssd prefetch", @intFromBool(config.ssdPrefetchPct() > 0) },
         .{ "vision layers", if (c.vision_config) |v| v.layers else 0 },
         .{ "vision width", if (c.vision_config) |v| v.width else 0 },
@@ -272,6 +265,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "rms norm eps", @as(u32, @bitCast(c.rms_norm_eps)) },
         .{ "router scale", @as(u32, @bitCast(c.moe_router_scaling_factor)) },
     }) |f| d.addInt(f[0], f[1]);
+    cooler_pipelines.addQuantConfigDigest(&d, config);
     const n_total: usize = @min(c.num_hidden_layers + c.num_nextn_predict_layers, config_file.max_layers);
     for (0..n_total) |l| {
         d.addInt("layer type", @backingInt(c.layer_types[l]));
@@ -280,7 +274,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         d.addInt("swiglu limit shared", @as(u32, @bitCast(c.swiglu_limits_shared[l])));
     }
     for (0..c.num_hidden_layers) |l| d.addInt("moe layer", @intFromBool(c.isMoeLayer(l)));
-    @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
+    cooler_pipelines.addRecipeEnv(&d);
     return d.hex();
 }
 
@@ -297,28 +291,15 @@ pub fn archWarmMarkerFor(
     rates: []const u64,
 ) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const c = config.step5;
-    const exp_rates = config.expert_quant_rates orelse 0;
     const vq_bits: u64 = if (c) |sc| (if (sc.vision_config) |v| (if (v.quant) |q| q.bits else 0) else 0) else 0;
     const vq_group: u64 = if (c) |sc| (if (sc.vision_config) |v| (if (v.quant) |q| q.group else 0) else 0) else 0;
     var d: manifest.Digest = .{};
-    d.add("scope", &scope);
-    d.addInt("joined", joined);
-    d.addInt("kv scheme", @backingInt(kv.scheme));
-    d.addInt("kv bits", kv.bits);
-    d.addInt("kv group", kv.group_size);
+    cooler_pipelines.addCommonWarmScope(&d, "scope", scope, joined, kv, engine, config);
     d.addInt("mtp", @intFromBool(drafterOn(config)));
     d.addInt("mtp layers", if (c) |sc| (if (drafterOn(config)) @min(sc.num_nextn_predict_layers, step5_mtp.max_layers) else 0) else 0);
-    d.addInt("vision", @intFromBool(config.keeps_tower));
-    d.addInt("trunk quant rate", if (config.trunk_quant_rate) |r| r.n else 0);
-    d.addInt("expert quant rate", config.expert_quant_rate.n);
-    d.addInt("expert quant rates lo", @truncate(exp_rates));
-    d.addInt("expert quant rates hi", @truncate(exp_rates >> 64));
-    d.addInt("expert quant codebook", @backingInt(config.expert_quant_codebook));
-    d.addInt("expert quant window", @backingInt(config.expert_quant_window));
-    d.addInt("expert quant table", if (config.expert_quant_table) |t| @as(u64, t) + 1 else 0);
-    d.addInt("expert resident", @intFromBool(if (engine) |e| e.plan.resident else config.expert_resident));
-    d.addInt("drop expert", if (engine) |e| e.geometry.drop_n else config.drop_expert);
+    cooler_pipelines.addQuantConfigDigest(&d, config);
     d.addInt("expert cache", config.expert_cache_bytes);
     d.addInt("ssd budget", config.expert_ssd_budget_bytes);
     d.addInt("ssd prefetch", @intFromBool(config.ssdPrefetchPct() > 0));
@@ -362,24 +343,22 @@ fn trunkRates(m: *const step5_model.Model, out: []u64) []const u64 {
 }
 
 pub fn warmup(xfm: Model) !void {
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const joined = step5_plan.joinedRows(&xfm.config);
     const kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
     var rates_buf: [7 * config_file.max_layers + 1]u64 = undefined;
     const rates = if (xfm.arch_state.step5.model) |m| trunkRates(m, &rates_buf) else &.{};
-    const marker: ?[16]u8 = if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope|
+    const marker: ?[16]u8 = if (cooler_pipelines.settledScope()) |scope|
         archWarmMarkerFor(scope, &xfm.config, xfm.expert_stream, joined, kv, rates)
     else
         null;
-    if (marker) |mk| if (api.engine.pipeline_registry.takeMarker(&mk)) {
-        @import("../log.zig").info("[warm] step5 arch warmup skipped: the manifest holds all arch and joined pipelines\n", .{});
-        return;
-    };
+    if (cooler_pipelines.takeWarmMarker(marker, "[warm] step5 arch warmup skipped: the manifest holds all arch and joined pipelines\n")) return;
     if (xfm.arch_state.step5.model) |m| {
         const mtp_drafter: ?*const step5_mtp.Drafter = if (xfm.arch_state.step5.drafter) |*d| d else null;
         try m.warmAll(joined, kv, mtp_drafter);
     }
     try arch_host.warmupHost(xfm);
-    if (marker) |mk| api.engine.pipeline_registry.recordMarker("step5 arch warm", &mk);
+    cooler_pipelines.recordWarmMarker("step5 arch warm", marker);
 }
 
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
@@ -406,14 +385,12 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
         step5_plan.envelopeKeyFor(mk, m, reach, drafter_ptr, kv, has_tower_weight, max_patches, joined, masks.suppress != null)
     else
         null;
-    if (env_key) |ek| {
-        if (cooler_pipelines.loadPlanEnvelope(xfm.allocator, step5_plan.envelope_arch, ek)) |loaded_in| {
-            var loaded = loaded_in;
-            defer loaded.deinit(xfm.allocator);
-            if (try step5_plan.restoreFromEnvelope(m, xfm.allocator, reach, drafter_ptr, kv, joined, masks, &loaded)) |restored| {
-                m.recorded = restored;
-                return;
-            }
+    if (cooler_pipelines.loadCachedPlanEnvelope(xfm.allocator, step5_plan.envelope_arch, env_key)) |loaded_in| {
+        var loaded = loaded_in;
+        defer loaded.deinit(xfm.allocator);
+        if (try step5_plan.restoreFromEnvelope(m, xfm.allocator, reach, drafter_ptr, kv, joined, masks, &loaded)) |restored| {
+            m.recorded = restored;
+            return;
         }
     }
 

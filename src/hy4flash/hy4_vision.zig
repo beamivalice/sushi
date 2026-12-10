@@ -384,10 +384,8 @@ pub const Tower = struct {
         const key = std.fmt.bufPrint(&key_buf, "hy4/{s}/{s}/{d}.{d}.{d}.{d}.{d}.{d}/w2", .{
             if (self.blocks[0].q.affine != null) "q8" else "bf16", @tagName(fwd.products), v.hidden, v.heads, v.inter, v.merge, v.out_hidden, self.attn_rows,
         }) catch return error.Hy4VisionKey;
-        if (api.engine.pipeline_registry.takeMarker(key)) {
-            log.info("[vision] engine tower: pipelines made from the manifest, no warm\n", .{});
-            return;
-        }
+        const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+        if (cooler_pipelines.takeVisionWarmMarker(key)) return;
         const making = @import("../arch/handle.zig").making(true).?;
         defer making.end();
         var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
@@ -421,8 +419,7 @@ pub const Tower = struct {
         try self.warmContext(context_keys);
         api.engine.trim();
         log.info("[vision] engine tower warmed: {d} pipelines, {d} ms\n", .{ api.engine.pipelinesMade().count - made_before, clock.read() / std.time.ns_per_ms });
-        api.engine.pipeline_registry.recordMarker("vision tower", key);
-        @import("../arch/cooler_pipelines.zig").rewriteLate();
+        cooler_pipelines.recordVisionWarmMarker(key);
     }
 
     /// A few query rows' attention over `keys` patches, on operands laid out as `attention` makes them (`splitHeads` of

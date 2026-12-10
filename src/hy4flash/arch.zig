@@ -185,43 +185,47 @@ pub fn resetCache(xfm: Model) !void {
 /// the attention and indexer geometry, the expert layout and whether experts stream, the first chunk's width).
 pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const c = config.hy4flash orelse return @splat('0');
-    const exp_rates = config.expert_quant_rates orelse 0;
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
     for ([_]struct { []const u8, u64 }{
-        .{ "layers", c.layers },                                                              .{ "dim", c.dim },
-        .{ "vocab", config.vocab_size },                                                      .{ "hc mult", c.hc_mult },
-        .{ "sparse heads", c.sparse_heads },                                                  .{ "sliding heads", c.sliding_heads },
-        .{ "kv lora", c.kv_lora },                                                            .{ "q lora", c.q_lora },
-        .{ "rope", c.rope_dim },                                                              .{ "window", c.window },
-        .{ "index group", c.indexer.group },                                                  .{ "index topk", c.indexer.group_topk },
-        .{ "index heads", c.indexer.heads },                                                  .{ "experts", c.experts },
-        .{ "top k", c.top_k },                                                                .{ "expert width", c.moe_inter },
-        .{ "expert layout", @backingInt(config.expert_layout) },                              .{ "tile order", @backingInt(config.expert_tile_order) },
-        .{ "trunk quant rate", if (config.trunk_quant_rate) |r| r.n else 0 },                 .{ "expert quant rate", config.expert_quant_rate.n },
-        .{ "expert quant rates lo", @truncate(exp_rates) },                                   .{ "expert quant rates hi", @truncate(exp_rates >> 64) },
-        .{ "expert quant codebook", @backingInt(config.expert_quant_codebook) },              .{ "expert quant window", @backingInt(config.expert_quant_window) },
-        .{ "expert quant table", if (config.expert_quant_table) |t| @as(u64, t) + 1 else 0 }, .{ "streamed", @intFromBool(config.expert_streaming) },
-        .{ "dfly2", @intFromBool(drafterOn(config)) },                                        .{ "start width", config.prefillStartWidth() },
+        .{ "layers", c.layers },                                 .{ "dim", c.dim },
+        .{ "vocab", config.vocab_size },                         .{ "hc mult", c.hc_mult },
+        .{ "sparse heads", c.sparse_heads },                     .{ "sliding heads", c.sliding_heads },
+        .{ "kv lora", c.kv_lora },                               .{ "q lora", c.q_lora },
+        .{ "rope", c.rope_dim },                                 .{ "window", c.window },
+        .{ "index group", c.indexer.group },                     .{ "index topk", c.indexer.group_topk },
+        .{ "index heads", c.indexer.heads },                     .{ "experts", c.experts },
+        .{ "top k", c.top_k },                                   .{ "expert width", c.moe_inter },
+        .{ "expert layout", @backingInt(config.expert_layout) }, .{ "tile order", @backingInt(config.expert_tile_order) },
+        .{ "streamed", @intFromBool(config.expert_streaming) },  .{ "dfly2", @intFromBool(drafterOn(config)) },
+        .{ "start width", config.prefillStartWidth() },
     }) |f| d.addInt(f[0], f[1]);
-    @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
+    cooler_pipelines.addQuantConfigDigest(&d, config);
+    cooler_pipelines.addRecipeEnv(&d);
     return d.hex();
 }
 
 /// What the arch warm's kernels follow beside the scope: the joined and KV widths, the drafter and its draft count, the
 /// tower, and each trunk bank's packed width (`rates`), which the span tails' kernels are made at.
 fn archWarmMarker(scope: [16]u8, config: *const Config, joined: usize, kv: @import("../kv_quant.zig").KVQuantConfig, rates: []const u64) [16]u8 {
+    return archWarmMarkerFor(scope, config, null, joined, kv, rates);
+}
+
+fn archWarmMarkerFor(
+    scope: [16]u8,
+    config: *const Config,
+    engine: ?*const @import("../expert_stream.zig").Engine,
+    joined: usize,
+    kv: @import("../kv_quant.zig").KVQuantConfig,
+    rates: []const u64,
+) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
     var d: manifest.Digest = .{};
-    d.add("scope", &scope);
-    d.addInt("joined", joined);
-    d.addInt("kv scheme", @backingInt(kv.scheme));
-    d.addInt("kv bits", kv.bits);
-    d.addInt("kv group", kv.group_size);
+    @import("../arch/cooler_pipelines.zig").addCommonWarmScope(&d, "scope", scope, joined, kv, engine, config);
     d.addInt("dfly2", @intFromBool(drafterOn(config)));
     d.addInt("drafts", if (config.hy4flash) |c| c.dfly.draft else 0);
-    d.addInt("vision", @intFromBool(config.keeps_tower));
     for (rates) |r| d.addInt("trunk bank", r);
     return d.hex();
 }
@@ -238,22 +242,23 @@ fn trunkRates(m: *const @import("hy4_model.zig").Model, out: *[2 * config_file.m
 }
 
 pub fn warmup(xfm: Model) !void {
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const joined = @import("hy4_plan.zig").joinedRows(&xfm.config);
     const kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
     var rates_buf: [2 * config_file.max_layers]u64 = undefined;
     const rates = if (xfm.arch_state.hy4flash.model) |m| trunkRates(m, &rates_buf) else &.{};
-    const marker: ?[16]u8 = if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope| archWarmMarker(scope, &xfm.config, joined, kv, rates) else null;
-    if (marker) |mk| if (api.engine.pipeline_registry.takeMarker(&mk)) {
-        @import("../log.zig").info("[warm] hy4 arch warmup skipped: the manifest holds all arch and joined pipelines\n", .{});
-        return;
-    };
+    const marker: ?[16]u8 = if (cooler_pipelines.settledScope()) |scope|
+        archWarmMarkerFor(scope, &xfm.config, xfm.expert_stream, joined, kv, rates)
+    else
+        null;
+    if (cooler_pipelines.takeWarmMarker(marker, "[warm] hy4 arch warmup skipped: the manifest holds all arch and joined pipelines\n")) return;
     const hy4_warm = @import("hy4_warm.zig");
     if (xfm.arch_state.hy4flash.model) |m| {
         const dfly: ?*const @import("hy4_dfly.zig").Drafter = if (xfm.arch_state.hy4flash.drafter) |*d| d else null;
         try hy4_warm.warmAll(m, dfly, joined, kv);
     }
     try arch_host.warmupHost(xfm);
-    if (marker) |mk| api.engine.pipeline_registry.recordMarker("hy4 arch warm", &mk);
+    cooler_pipelines.recordWarmMarker("hy4 arch warm", marker);
 }
 
 /// The load's plans recorded before its warm (D97 everywhere, `hy4_plan.record`), its samples' with them, kept on
@@ -285,14 +290,12 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
         hy4_plan.envelopeKeyFor(mk, m, reach, dfly, kv, has_tower_weight, max_patches, vision_attn_rows, joined, masks.suppress != null)
     else
         null;
-    if (env_key) |ek| {
-        if (cooler_pipelines.loadPlanEnvelope(xfm.allocator, hy4_plan.envelope_arch, ek)) |loaded_in| {
-            var loaded = loaded_in;
-            defer loaded.deinit(xfm.allocator);
-            if (try hy4_plan.restoreFromEnvelope(m, xfm.allocator, reach, dfly, kv, joined, masks, &loaded)) |restored| {
-                m.recorded = restored;
-                return;
-            }
+    if (cooler_pipelines.loadCachedPlanEnvelope(xfm.allocator, hy4_plan.envelope_arch, env_key)) |loaded_in| {
+        var loaded = loaded_in;
+        defer loaded.deinit(xfm.allocator);
+        if (try hy4_plan.restoreFromEnvelope(m, xfm.allocator, reach, dfly, kv, joined, masks, &loaded)) |restored| {
+            m.recorded = restored;
+            return;
         }
     }
 

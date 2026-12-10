@@ -817,7 +817,8 @@ pub fn coveringProbes(
 /// Discovers and compiles all served Metal pipelines across `coveringProbes` dry without GPU execution or SSD reads.
 pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize) !bool {
     const p = m.plans orelse m.recorded orelse return false;
-    if (core.sealed) return false;
+    if (!plan.dryWarmEligibleNow(true, true, false)) return false;
+    if (m.plans) |pl| try pl.host.releaseAliasLease();
     const drafts = p.drafter != null;
     const keep_h = drafts or m.keep_hidden;
     const specs = try coveringProbes(gpa, &m.config, p.reach, chunk, beside, keep_h, drafts);

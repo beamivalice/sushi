@@ -584,10 +584,8 @@ pub const Tower = struct {
         else
             null;
         const key = try warmMarkerKey(v, affine_q, &key_buf);
-        if (api.engine.pipeline_registry.takeMarker(key)) {
-            @import("../log.zig").info("[vision] engine tower: pipelines made from the manifest, no warm\n", .{});
-            return;
-        }
+        const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+        if (cooler_pipelines.takeVisionWarmMarker(key)) return;
         const making = @import("../arch/handle.zig").making(true).?;
         defer making.end();
         const io_util = @import("../io_util.zig");
@@ -613,8 +611,7 @@ pub const Tower = struct {
         }
         api.engine.trim();
         @import("../log.zig").info("[vision] step5 engine tower warmed: {d} pipelines, {d} ms\n", .{ api.engine.pipelinesMade().count - made_before, clock.read() / std.time.ns_per_ms });
-        api.engine.pipeline_registry.recordMarker("vision tower", key);
-        @import("../arch/cooler_pipelines.zig").rewriteLate();
+        cooler_pipelines.recordVisionWarmMarker(key);
     }
 
     /// Encodes overview images and optional crop images, returning flat `[total_image_tokens, out_hidden]` BF16

@@ -14,6 +14,17 @@ pub fn resetRecorder(rec: *plan.Recorder) void {
     rec.reset();
 }
 
+/// Single source of truth for whether a Cooler load may run dry PSO discovery under `core.dry_makes = true`
+/// instead of executing real GPU warmup forwards.
+pub fn dryWarmEligible(is_stream: bool, has_plan: bool, sealed: bool, tp_on: bool, session_off: bool) bool {
+    return is_stream and has_plan and !sealed and !tp_on and session_off;
+}
+
+/// Convenience wrapper over `dryWarmEligible` reading `core.sealed` and `plan.session.mode == .off`.
+pub fn dryWarmEligibleNow(is_stream: bool, has_plan: bool, tp_on: bool) bool {
+    return dryWarmEligible(is_stream, has_plan, core.sealed, tp_on, plan.session.mode == .off);
+}
+
 /// Parameterized RAII guard enabling `Core.dry_makes = true` and restoring the prior value on `end()`.
 /// Host-tier unit tests parameterize over a mock `Core`; production code uses `DryMakesGuard`.
 pub fn DryMakesGuardFor(comptime Core: type) type {
@@ -574,4 +585,36 @@ test "probe_driver: DryStage and runDryPasses explore every choose arm, skip Pla
     try t.expectEqual(MockCore.Fill.ramp, MockCore.last_fill);
     try t.expect(!MockCore.dry_makes);
     try t.expectEqual(plan.Mode.off, plan.session.mode);
+}
+
+test "probe_driver: dryWarmEligible requires stream, plan, unsealed, non-TP, and off session" {
+    const t = std.testing;
+    try t.expect(dryWarmEligible(true, true, false, false, true));
+    try t.expect(!dryWarmEligible(false, true, false, false, true));
+    try t.expect(!dryWarmEligible(true, false, false, false, true));
+    try t.expect(!dryWarmEligible(true, true, true, false, true));
+    try t.expect(!dryWarmEligible(true, true, false, true, true));
+    try t.expect(!dryWarmEligible(true, true, false, false, false));
+
+    const was_sealed = core.sealed;
+    const prev_session = plan.session;
+    defer {
+        core.sealed = was_sealed;
+        plan.session = prev_session;
+    }
+    core.sealed = false;
+    plan.session = .{ .mode = .off };
+    try t.expect(dryWarmEligibleNow(true, true, false));
+    try t.expect(!dryWarmEligibleNow(false, true, false));
+    try t.expect(!dryWarmEligibleNow(true, false, false));
+    try t.expect(!dryWarmEligibleNow(true, true, true));
+
+    core.sealed = true;
+    try t.expect(!dryWarmEligibleNow(true, true, false));
+    core.sealed = false;
+
+    plan.session = .{ .mode = .dry };
+    try t.expect(!dryWarmEligibleNow(true, true, false));
+    plan.session = .{ .mode = .narrow };
+    try t.expect(!dryWarmEligibleNow(true, true, false));
 }

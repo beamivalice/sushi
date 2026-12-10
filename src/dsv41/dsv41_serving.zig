@@ -479,11 +479,12 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
     if (stq) |st| try st.warmSplit(m, eff_width, true);
     const plans = try widePlans(m.gpa, eff_width, m.layers[0].top_k, m.cfg.ratios[0..m.cfg.layers]);
     defer m.gpa.free(plans);
-    const core = @import("../tensor/core.zig");
-    if (m.onEngine() and !tp.on() and !core.sealed) if (m.plans) |p| {
+    const plan_api = @import("../tensor/plan/plan_api.zig");
+    if (plan_api.dryWarmEligibleNow(m.onEngine(), m.plans != null, tp.on())) {
+        const p = m.plans.?;
         try p.releaseAliasLease();
         {
-            const dry = @import("../tensor/plan/plan_api.zig").DryMakesGuard.begin();
+            const dry = plan_api.DryMakesGuard.begin();
             defer dry.end();
             var session = try dsv41_plan.DrySession.init(m, m.gpa, p.reach);
             defer session.deinit();
@@ -516,7 +517,7 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
         }
         try self.resetCache();
         return;
-    };
+    }
     const ids = try m.gpa.alloc(i32, eff_width);
     defer m.gpa.free(ids);
     for (ids, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % m.cfg.vocab);

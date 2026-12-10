@@ -621,10 +621,7 @@ pub const Dsv41Vision = struct {
         const v = self.v;
         const key = std.fmt.bufPrint(&key_buf, "{s}/{d}.{d}.{d}.{d}.{d}.{d}/w1", .{ if (self.blocks[0].wqkv.q != null) "q8" else "bf16", v.hidden, v.heads, v.inter, v.patch, v.downsample, self.out_dim }) catch return error.TensorShape;
         // A manifest of this load's key that holds the warm: its pipelines are made, so the run would find them all.
-        if (mlx.engine.pipeline_registry.takeMarker(key)) {
-            log.info("[vision] engine tower: pipelines made from the manifest, no warm\n", .{});
-            return;
-        }
+        if (cooler_pipelines.takeVisionWarmMarker(key)) return;
         warms += 1;
         const making = @import("../arch/handle.zig").making(true).?;
         defer making.end();
@@ -651,8 +648,7 @@ pub const Dsv41Vision = struct {
         }
         mlx.engine.trim();
         log.info("[vision] engine tower warmed: {d} pipelines, {d} ms\n", .{ mlx.engine.pipelinesMade().count - made_before, clock.read() / std.time.ns_per_ms });
-        mlx.engine.pipeline_registry.recordMarker("vision tower", key);
-        cooler_pipelines.rewriteLate();
+        cooler_pipelines.recordVisionWarmMarker(key);
     }
 
     /// The ViT through its final norm: `[grid_h * grid_w, hidden]`, evaluated; the caller frees it.

@@ -256,9 +256,16 @@ pub fn archWarmMarker(
 ) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
     var d: manifest.Digest = .{};
-    d.add("dsv41 arch warm", &scope);
+    @import("../arch/cooler_pipelines.zig").addCommonWarmScope(
+        &d,
+        "dsv41 arch warm",
+        scope,
+        if (m.serves_rows) m.servedJoinedRows() else 1,
+        null,
+        engine,
+        config,
+    );
     d.addInt("width", width);
-    d.addInt("joined", if (m.serves_rows) m.servedJoinedRows() else 1);
     d.addInt("act", @as(u32, @bitCast(@backingInt(m.act))));
     d.addInt("embed affine", @intFromBool(m.embed.scales.ctx != null));
     d.addInt("embed bits", @intCast(@max(m.embed.bits, 0)));
@@ -291,10 +298,7 @@ pub fn archWarmMarker(
             }
         }
     }
-    d.addInt("vision", @intFromBool(config.keeps_tower));
     d.addInt("spill pools", @intFromBool(m.cfg.spill_pools));
-    d.addInt("engine resident", @intFromBool(if (engine) |e| e.plan.resident else config.expert_resident));
-    d.addInt("engine drop_n", if (engine) |e| e.geometry.drop_n else config.drop_expert);
     d.addInt("lent routes", @intFromBool(if (stq) |st| st.engine.borrow_from < st.engine.layers.len else false));
     d.addInt("wide arms", if (m.cfg.wide_arms) |wa|
         (@as(u64, @intFromBool(wa.expand_fused)) | (@as(u64, @intFromBool(wa.engram_fused)) << 1) | (@as(u64, @intFromBool(wa.grouped_heads)) << 2))
@@ -328,22 +332,20 @@ pub fn warmup(xfm: Model) !void {
     const m = ds.model orelse return xfm.warmupTrunk();
     const load_clock = @import("../load_clock.zig");
     const w: usize = if (xfm.config.static_prefill_chunk > 0) @intCast(xfm.config.static_prefill_chunk) else config_file.warm_width;
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const marker: ?[16]u8 = if (!tp.on())
-        (if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope|
+        (if (cooler_pipelines.settledScope()) |scope|
             archWarmMarker(scope, &xfm.config, m, xfm.expert_stream, ds.stq_experts, w)
         else
             null)
     else
         null;
-    if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
-        log.info("[warm] dsv41 arch warmup skipped: the manifest holds all arch, wide and trunk pipelines\n", .{});
-        return;
-    };
+    if (cooler_pipelines.takeWarmMarker(marker, "[warm] dsv41 arch warmup skipped: the manifest holds all arch, wide and trunk pipelines\n")) return;
     const warm_t0 = load_clock.now();
     const made_before = mlx.engine.pipelinesMade();
     try serving.warmAllAt(xfm, m, ds.stq_experts, .all, w);
     try arch_host.warmupHost(xfm);
-    if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("dsv41 arch warm", &mk);
+    cooler_pipelines.recordWarmMarker("dsv41 arch warm", marker);
     const made = mlx.engine.pipelinesMade();
     load_clock.warmDone(warm_t0, made.ns -| made_before.ns, made.count -| made_before.count);
     mlx.engine.trim();
@@ -378,13 +380,11 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
         dsv41_plan.envelopeKeyFor(mk, m, xfm.expert_stream, reach, 0, joined, vision_tower_ready, vision_quantized, max_patches, masks.suppress != null)
     else
         null;
-    if (env_key) |ek| {
-        if (cooler_pipelines.loadPlanEnvelope(xfm.allocator, dsv41_plan.envelope_arch, ek)) |loaded_in| {
-            var loaded = loaded_in;
-            defer loaded.deinit(xfm.allocator);
-            m.recorded = try dsv41_plan.restoreFromEnvelope(m, xfm.allocator, reach, joined, masks, &loaded);
-            return;
-        }
+    if (cooler_pipelines.loadCachedPlanEnvelope(xfm.allocator, dsv41_plan.envelope_arch, env_key)) |loaded_in| {
+        var loaded = loaded_in;
+        defer loaded.deinit(xfm.allocator);
+        m.recorded = try dsv41_plan.restoreFromEnvelope(m, xfm.allocator, reach, joined, masks, &loaded);
+        return;
     }
 
     const p = try dsv41_plan.record(m, xfm.allocator, reach, 0, joined);

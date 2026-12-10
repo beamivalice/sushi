@@ -42,6 +42,12 @@ pub fn warmKernels(m: *Model) !void {
     return warmKernelsFor(m, .all);
 }
 
+/// True when a Cooler D97 planned load (`plans != null`) can dry-discover Metal PSOs
+/// under `core.dry_makes = true` instead of executing real GPU forwards.
+pub fn canDryWarm(m: *const Model) bool {
+    return plan_api.dryWarmEligibleNow(m.onEngine(), m.plans != null, tp.on());
+}
+
 /// What a warm runs: everything, or only the forwards on MLX, when the engine's pipelines come from a manifest.
 pub const WarmScope = enum { all, mlx };
 
@@ -70,7 +76,7 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
     if (scope == .all or !m.onEngine()) try warmOwnGreedyHead(m);
     var ids: [exl3.kernels.DECODE_ROWS_MAX]u32 = undefined;
     for (&ids, 0..) |*t, i| t.* = @intCast(i % m.cfg.vocab);
-    if (m.onEngine() and scope == .all and m.plans != null and !core.sealed and !tp.on()) {
+    if (scope == .all and canDryWarm(m)) {
         try warmEngineDry(m, ids[0]);
         return;
     }

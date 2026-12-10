@@ -30,11 +30,7 @@ const Request = hy4_model.Request;
 /// True when a Cooler D97 planned load (`plans != null or recorded != null`) can dry-discover Metal PSOs
 /// under `core.dry_makes = true` instead of executing real GPU forwards.
 pub fn canDryWarm(self: *const Model) bool {
-    return api.isStream(self.s) and
-        (self.plans != null or self.recorded != null) and
-        !core.sealed and
-        !tp.on() and
-        plan_api.session.mode == .off;
+    return plan_api.dryWarmEligibleNow(api.isStream(self.s), self.plans != null or self.recorded != null, tp.on());
 }
 
 fn runDryStage(m: *Model, stage: *plan_api.DryStage, ctx: anytype, comptime body: anytype) !void {

@@ -2534,8 +2534,8 @@ pub fn makeGroupPipelines(m: *Model, gpa: std.mem.Allocator) !bool {
 /// Returns false when no plans exist, under TP, or after `core.sealed`.
 pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize) !bool {
     const p = m.plans orelse m.recorded orelse return false;
-    if (!m.onEngine() or core.sealed or tp.on()) return false;
-    if (m.plans != null) try p.releaseAliasLease();
+    if (!plan.dryWarmEligibleNow(m.onEngine(), true, tp.on())) return false;
+    if (m.plans) |pl| try pl.releaseAliasLease();
     if (m.loop != null) try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
 
     const dry = plan.DryMakesGuard.begin();

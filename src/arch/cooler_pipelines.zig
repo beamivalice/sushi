@@ -9,7 +9,9 @@ const log = @import("../log.zig");
 const io_util = @import("../io_util.zig");
 const device = @import("sushi_device");
 const load_clock = @import("../load_clock.zig");
+const kv_quant = @import("../kv_quant.zig");
 const manifest = @import("../pipeline_manifest.zig");
+const ModelConfig = @import("../model.zig").ModelConfig;
 
 const cache = mlx.engine.pipeline_cache;
 const registry = mlx.engine.pipeline_registry;
@@ -29,6 +31,73 @@ pub fn addRecipeEnv(d: *manifest.Digest) void {
     for (recipe_env) |name| if (std.c.getenv(name)) |v| d.add(std.mem.span(name), std.mem.span(v));
     d.addInt("int8_prefill", @intFromBool(@import("sushi_exl3").kernels.int8PrefillActive()));
     d.addInt("int8_moe", @intFromBool(@import("sushi_exl3").kernels.int8MoeActive()));
+}
+
+/// Adds the KV quantization triple (`scheme`, `bits`, `group_size`) to a pipeline scope or warm-marker digest.
+pub fn addKvQuantDigest(d: *manifest.Digest, kv: kv_quant.KVQuantConfig) void {
+    d.addInt("kv scheme", @backingInt(kv.scheme));
+    d.addInt("kv bits", kv.bits);
+    d.addInt("kv group", kv.group_size);
+}
+
+/// Adds the common warm-marker preamble shared across Cooler arches: `scope`, `joined` row count,
+/// optional `kv` quantization config, `keeps_tower` vision flag, and resolved expert-engine residency/drop.
+pub fn addCommonWarmScope(
+    d: *manifest.Digest,
+    comptime scope_label: []const u8,
+    scope: [16]u8,
+    joined: usize,
+    kv: ?kv_quant.KVQuantConfig,
+    engine: ?*const @import("../expert_stream.zig").Engine,
+    config: *const ModelConfig,
+) void {
+    d.add(scope_label, &scope);
+    d.addInt("joined", joined);
+    if (kv) |k| addKvQuantDigest(d, k);
+    d.addInt("vision", @intFromBool(config.keeps_tower));
+    d.addInt("expert resident", @intFromBool(if (engine) |e| e.plan.resident else config.expert_resident));
+    d.addInt("drop expert", if (engine) |e| e.geometry.drop_n else config.drop_expert);
+}
+
+/// Adds the common trunk/expert STQ quantization fields from `config` to a pipeline scope or warm-marker digest.
+pub fn addQuantConfigDigest(d: *manifest.Digest, config: *const ModelConfig) void {
+    const exp_rates = config.expert_quant_rates orelse 0;
+    d.addInt("trunk quant rate", if (config.trunk_quant_rate) |r| r.n else 0);
+    d.addInt("expert quant rate", config.expert_quant_rate.n);
+    d.addInt("expert quant rates lo", @truncate(exp_rates));
+    d.addInt("expert quant rates hi", @truncate(exp_rates >> 64));
+    d.addInt("expert quant codebook", @backingInt(config.expert_quant_codebook));
+    d.addInt("expert quant window", @backingInt(config.expert_quant_window));
+    d.addInt("expert quant table", if (config.expert_quant_table) |t| @as(u64, t) + 1 else 0);
+}
+
+/// Checks whether `marker` is held by the settled manifest; if so, logs `skip_log` and returns true.
+pub fn takeWarmMarker(marker: ?[16]u8, comptime skip_log: []const u8) bool {
+    comptime std.debug.assert(std.mem.endsWith(u8, skip_log, "\n"));
+    const mk = marker orelse return false;
+    if (!registry.takeMarker(&mk)) return false;
+    log.info(skip_log, .{});
+    return true;
+}
+
+/// Records `marker` under `label` in the active pipeline registry when non-null.
+pub fn recordWarmMarker(comptime label: []const u8, marker: ?[16]u8) void {
+    const mk = marker orelse return;
+    registry.recordMarker(label, &mk);
+}
+
+/// Checks whether a vision tower warm marker `key` is already held by the settled manifest;
+/// if so, logs the standard skip message and returns true.
+pub fn takeVisionWarmMarker(key: []const u8) bool {
+    if (!registry.takeMarker(key)) return false;
+    log.info("[vision] engine tower: pipelines made from the manifest, no warm\n", .{});
+    return true;
+}
+
+/// Records a completed vision tower warm marker `key` and triggers a late manifest rewrite (or defers it if in-flight).
+pub fn recordVisionWarmMarker(key: []const u8) void {
+    registry.recordMarker("vision tower", key);
+    rewriteLate();
 }
 
 const BuildKeySlot = struct {
@@ -922,6 +991,12 @@ pub fn planEnvelopeReadAllowed() bool {
 /// Returns null on cold loads, `SUSHI_VERIFY_PLAN=1`, default test builds, missing files, or any corruption/mismatch.
 pub fn loadPlanEnvelope(a: std.mem.Allocator, arch: []const u8, envelope_key: [32]u8) ?manifest.LoadedPlanEnvelope {
     return state.loadPlanEnvelope(a, arch, envelope_key);
+}
+
+/// Convenience wrapper around `loadPlanEnvelope` for optional envelope keys derived from `activeManifestKey()`.
+pub fn loadCachedPlanEnvelope(a: std.mem.Allocator, arch: []const u8, env_key: ?[32]u8) ?manifest.LoadedPlanEnvelope {
+    const ek = env_key orelse return null;
+    return state.loadPlanEnvelope(a, arch, ek);
 }
 
 /// Atomically writes `env` beside the active manifest. Failures are warnings, never fatal load errors.
@@ -1899,4 +1974,83 @@ test "pipelines: engineDigestFor is deterministic, distinct across arches, and f
     try t.expectEqualStrings(first, engineDigestFor(ed.arch_names[0]));
     try t.expect(!std.mem.eql(u8, first, second));
     try t.expect(!std.mem.eql(u8, first, all));
+}
+
+test "pipelines: takeWarmMarker, recordWarmMarker, vision markers, and addCommonWarmScope" {
+    const t = std.testing;
+    registry.resetForTest();
+    defer registry.resetForTest();
+
+    // Null marker is a no-op.
+    try t.expect(!takeWarmMarker(null, "[warm] skipped\n"));
+    recordWarmMarker("test arch warm", null);
+    try t.expectEqual(@as(usize, 0), registry.recipes().len);
+
+    // recordWarmMarker records a marker recipe; takeWarmMarker matches markers settled from a trusted manifest.
+    const mk: [16]u8 = "0123456789abcdef".*;
+    const other: [16]u8 = "fedcba9876543210".*;
+    registry.settleMarkers(false);
+    recordWarmMarker("test arch warm", mk);
+    try t.expectEqual(@as(usize, 1), registry.recipes().len);
+    try t.expectEqual(manifest.Kind.marker, registry.recipes()[0].kind);
+    try t.expectEqualStrings("test arch warm", registry.recipes()[0].function);
+    try t.expectEqualStrings(&mk, registry.recipes()[0].key);
+
+    try registry.putMarker(.{ .kind = .marker, .function = "test arch warm", .key = &mk });
+    registry.settleMarkers(true);
+    try t.expect(takeWarmMarker(mk, "[warm] test skipped\n"));
+    try t.expect(!takeWarmMarker(other, "[warm] test skipped\n"));
+
+    // Vision tower marker round-trip (no published manifest -> rewriteLate is a safe no-op).
+    forget();
+    recordVisionWarmMarker("bf16/test/w1");
+    var found_vision = false;
+    for (registry.recipes()) |r| {
+        if (r.kind == .marker and std.mem.eql(u8, r.function, "vision tower") and std.mem.eql(u8, r.key, "bf16/test/w1")) {
+            found_vision = true;
+            break;
+        }
+    }
+    try t.expect(found_vision);
+    try registry.putMarker(.{ .kind = .marker, .function = "vision tower", .key = "bf16/test/w1" });
+    registry.settleMarkers(true);
+    try t.expect(takeVisionWarmMarker("bf16/test/w1"));
+    try t.expect(!takeVisionWarmMarker("bf16/other/w1"));
+
+    // loadCachedPlanEnvelope returns null cleanly when env_key is null.
+    try t.expect(loadCachedPlanEnvelope(t.allocator, "test_arch", null) == null);
+
+    // addCommonWarmScope perturbs digest on joined, kv, vision, and expert residency/drop.
+    const scope: [16]u8 = @splat('a');
+    const kv8 = kv_quant.KVQuantConfig.engine_default;
+    const cfg: ModelConfig = .{ .keeps_tower = false, .expert_resident = false, .drop_expert = 0 };
+    var d0: manifest.Digest = .{};
+    addCommonWarmScope(&d0, "scope", scope, 1, kv8, null, &cfg);
+    const h0 = d0.hex();
+
+    var d_joined: manifest.Digest = .{};
+    addCommonWarmScope(&d_joined, "scope", scope, 4, kv8, null, &cfg);
+    try t.expect(!std.mem.eql(u8, &h0, &d_joined.hex()));
+
+    var d_kv: manifest.Digest = .{};
+    addCommonWarmScope(&d_kv, "scope", scope, 1, .dense, null, &cfg);
+    try t.expect(!std.mem.eql(u8, &h0, &d_kv.hex()));
+
+    var cfg_v = cfg;
+    cfg_v.keeps_tower = true;
+    var d_v: manifest.Digest = .{};
+    addCommonWarmScope(&d_v, "scope", scope, 1, kv8, null, &cfg_v);
+    try t.expect(!std.mem.eql(u8, &h0, &d_v.hex()));
+
+    var cfg_res = cfg;
+    cfg_res.expert_resident = true;
+    var d_res: manifest.Digest = .{};
+    addCommonWarmScope(&d_res, "scope", scope, 1, kv8, null, &cfg_res);
+    try t.expect(!std.mem.eql(u8, &h0, &d_res.hex()));
+
+    var cfg_drop = cfg;
+    cfg_drop.drop_expert = 2;
+    var d_drop: manifest.Digest = .{};
+    addCommonWarmScope(&d_drop, "scope", scope, 1, kv8, null, &cfg_drop);
+    try t.expect(!std.mem.eql(u8, &h0, &d_drop.hex()));
 }
