@@ -507,6 +507,10 @@ pub const HttpMcpServer = struct {
     /// `coordinator_online`, `fast_model`, and `workspace_root`.
     pub fn handleBoardWorkers(self: *HttpMcpServer, allocator: std.mem.Allocator) BoardHttpResponse {
         var cancel_slot: mcp_http.CancelSlot = .{};
+        self.ctx.registerCall("http-board-workers", &cancel_slot) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        defer self.ctx.unregisterCall(&cancel_slot);
         const raw = self.ctx.pool.status(null, 0, 10, &cancel_slot) catch {
             return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
         };
@@ -672,10 +676,22 @@ pub const HttpMcpServer = struct {
         };
 
         var cancel_slot: mcp_http.CancelSlot = .{};
+        self.ctx.registerCall("http-board-spawn", &cancel_slot) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        defer self.ctx.unregisterCall(&cancel_slot);
+        if (cancel_slot.isCancelled(self.io)) {
+            return boardError(allocator, 503, "503 Service Unavailable", "server_error", "server shutting down");
+        }
         var model_id_buf: [256]u8 = undefined;
         const resolved_model = switch (self.resolveLoadedModelForSpawn(allocator, model_req, &model_id_buf, &cancel_slot)) {
             .ok => |info| info,
-            .no_model_loaded => return boardError(allocator, 409, "409 Conflict", "no_model_loaded", "no model is currently loaded; load a model before spawning a worker"),
+            .no_model_loaded => {
+                if (cancel_slot.isCancelled(self.io)) {
+                    return boardError(allocator, 503, "503 Service Unavailable", "server_error", "server shutting down");
+                }
+                return boardError(allocator, 409, "409 Conflict", "no_model_loaded", "no model is currently loaded; load a model before spawning a worker");
+            },
             .model_not_loaded => return boardError(allocator, 409, "409 Conflict", "model_not_loaded", "requested model is not currently loaded; load it first or select a loaded model"),
         };
 
@@ -712,7 +728,7 @@ pub const HttpMcpServer = struct {
             error.DuplicateWorkerName => boardError(allocator, 409, "409 Conflict", "conflict_error", "a live worker with that name already exists"),
             error.TooManyWorkers => boardError(allocator, 409, "409 Conflict", "conflict_error", "worker pool is at capacity"),
             error.NameExhausted => boardError(allocator, 409, "409 Conflict", "conflict_error", "unable to allocate a unique worker name"),
-            error.ShuttingDown => boardError(allocator, 503, "503 Service Unavailable", "server_error", "server shutting down"),
+            error.ShuttingDown, error.Cancelled => boardError(allocator, 503, "503 Service Unavailable", "server_error", "server shutting down"),
             else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "worker spawn failed"),
         };
         defer self.allocator.free(raw);

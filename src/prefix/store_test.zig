@@ -1015,3 +1015,148 @@ test "prefix/store: concurrent readRun survives pack FD LRU churn and dropPack o
     try testing.expect(!s.testPackOpen(0));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(tio, "v/packs/0.pack", .{}));
 }
+
+test "prefix/store: symlink guard blocks journal, snapshot, format.tmp, and snapshot.tmp without touching external targets" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, &root_buf);
+
+    try tmp.dir.writeFile(tio, .{ .sub_path = "victim.txt", .data = "UNTOUCHED" });
+    const victim_abs = try std.fmt.allocPrint(ta, "{s}/victim.txt", .{base});
+    defer ta.free(victim_abs);
+
+    // 1. Pre-existing v/format.tmp symlink on fresh RW open must fail and leave victim intact.
+    {
+        const sub = try std.fmt.allocPrint(ta, "{s}/c1", .{base});
+        defer ta.free(sub);
+        try tmp.dir.createDirPath(tio, "c1/v");
+        try tmp.dir.symLink(tio, victim_abs, "c1/v/format.tmp", .{});
+        try testing.expectError(error.SymLinkLoop, Store.open(ta, tio, sub, .{}));
+        const after = try tmp.dir.readFileAlloc(tio, "victim.txt", ta, .limited(64));
+        defer ta.free(after);
+        try testing.expectEqualStrings("UNTOUCHED", after);
+    }
+
+    // 2. Pre-existing v/journal symlink on RW open must fail and leave victim intact.
+    {
+        const sub = try std.fmt.allocPrint(ta, "{s}/c2", .{base});
+        defer ta.free(sub);
+        {
+            const s = try Store.open(ta, tio, sub, .{});
+            s.close();
+        }
+        try tmp.dir.deleteFile(tio, "c2/v/journal");
+        try tmp.dir.symLink(tio, victim_abs, "c2/v/journal", .{});
+        try testing.expectError(error.SymLinkLoop, Store.open(ta, tio, sub, .{}));
+        const after = try tmp.dir.readFileAlloc(tio, "victim.txt", ta, .limited(64));
+        defer ta.free(after);
+        try testing.expectEqualStrings("UNTOUCHED", after);
+    }
+
+    // 3. Pre-existing v/snapshot symlink must be rejected in BOTH read_only and read_write opens.
+    {
+        const sub = try std.fmt.allocPrint(ta, "{s}/c3", .{base});
+        defer ta.free(sub);
+        {
+            const s = try Store.open(ta, tio, sub, .{});
+            try s.mkdirp("e1");
+            try s.writeBytes("e1/a", .meta, "hello");
+            s.close();
+        }
+        try tmp.dir.symLink(tio, victim_abs, "c3/v/snapshot", .{});
+        try testing.expectError(error.SymLinkLoop, Store.open(ta, tio, sub, .{ .read_only = true }));
+        try testing.expectError(error.SymLinkLoop, Store.open(ta, tio, sub, .{}));
+        const after = try tmp.dir.readFileAlloc(tio, "victim.txt", ta, .limited(64));
+        defer ta.free(after);
+        try testing.expectEqualStrings("UNTOUCHED", after);
+    }
+
+    // 4. Symlink placed at v/snapshot.tmp before compact() must fail without overwriting victim.
+    {
+        const sub = try std.fmt.allocPrint(ta, "{s}/c4", .{base});
+        defer ta.free(sub);
+        const s = try Store.open(ta, tio, sub, .{});
+        defer s.close();
+        try s.mkdirp("e1");
+        try s.writeBytes("e1/a", .meta, "hello");
+        try tmp.dir.symLink(tio, victim_abs, "c4/v/snapshot.tmp", .{});
+        try testing.expectError(error.SymLinkLoop, s.compact());
+        const after = try tmp.dir.readFileAlloc(tio, "victim.txt", ta, .limited(64));
+        defer ta.free(after);
+        try testing.expectEqualStrings("UNTOUCHED", after);
+    }
+
+    // 5. Symlink placed at v/packs/0.pack before first write must fail without truncating victim.
+    {
+        const sub = try std.fmt.allocPrint(ta, "{s}/c5", .{base});
+        defer ta.free(sub);
+        const s = try Store.open(ta, tio, sub, .{});
+        defer s.close();
+        try s.mkdirp("e1");
+        try tmp.dir.symLink(tio, victim_abs, "c5/v/packs/0.pack", .{});
+        try testing.expectError(error.SymLinkLoop, s.writeBytes("e1/a", .meta, "overwrite"));
+        const after = try tmp.dir.readFileAlloc(tio, "victim.txt", ta, .limited(64));
+        defer ta.free(after);
+        try testing.expectEqualStrings("UNTOUCHED", after);
+    }
+
+    // 6. Crash recovery: stale regular format.tmp and snapshot.tmp files are cleanly truncated and replaced.
+    {
+        const sub = try std.fmt.allocPrint(ta, "{s}/c6", .{base});
+        defer ta.free(sub);
+        try tmp.dir.createDirPath(tio, "c6/v");
+        try tmp.dir.writeFile(tio, .{ .sub_path = "c6/v/format.tmp", .data = "partial-crash" });
+        const s = try Store.open(ta, tio, sub, .{});
+        defer s.close();
+        try s.mkdirp("e1");
+        try s.writeBytes("e1/a", .meta, "hello-crash");
+        try tmp.dir.writeFile(tio, .{ .sub_path = "c6/v/snapshot.tmp", .data = "stale-snap" });
+        try s.compact();
+        const ro = try Store.open(ta, tio, sub, .{ .read_only = true });
+        defer ro.close();
+        const got = try ro.readBytes(ta, "e1/a");
+        defer ta.free(got);
+        try testing.expectEqualStrings("hello-crash", got);
+    }
+
+    // 7. Replacing v/packs with a directory symlink after open blocks both pack creation and read-only pack opens.
+    {
+        try tmp.dir.createDirPath(tio, "outside_packs");
+        const outside_packs_abs = try std.fmt.allocPrint(ta, "{s}/outside_packs", .{base});
+        defer ta.free(outside_packs_abs);
+
+        const sub = try std.fmt.allocPrint(ta, "{s}/c7", .{base});
+        defer ta.free(sub);
+        const s = try Store.open(ta, tio, sub, .{});
+        defer s.close();
+        try s.mkdirp("e1");
+        try tmp.dir.deleteDir(tio, "c7/v/packs");
+        try tmp.dir.symLink(tio, outside_packs_abs, "c7/v/packs", .{ .is_directory = true });
+        if (s.writeBytes("e1/a", .meta, "escape")) {
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try testing.expect(err == error.NotDir or err == error.SymLinkLoop);
+        }
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(tio, "outside_packs/0.pack", .{}));
+
+        const sub_ro = try std.fmt.allocPrint(ta, "{s}/c7_ro", .{base});
+        defer ta.free(sub_ro);
+        {
+            const w = try Store.open(ta, tio, sub_ro, .{});
+            defer w.close();
+            try w.mkdirp("e1");
+            try w.writeBytes("e1/a", .meta, "legit-pack");
+        }
+        const ro = try Store.open(ta, tio, sub_ro, .{ .read_only = true });
+        defer ro.close();
+        try tmp.dir.deleteTree(tio, "c7_ro/v/packs");
+        try tmp.dir.symLink(tio, outside_packs_abs, "c7_ro/v/packs", .{ .is_directory = true });
+        if (ro.readBytes(ta, "e1/a")) |got| {
+            ta.free(got);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try testing.expect(err == error.NotDir or err == error.SymLinkLoop);
+        }
+    }
+}

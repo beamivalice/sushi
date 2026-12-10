@@ -1795,3 +1795,112 @@ test "mcp_http_server: 1.10 fleet endpoints (namer/suggest, spawn, enriched work
         try std.testing.expect(std.mem.indexOf(u8, resp, "\"agent_spawn\"") == null);
     }
 }
+
+test "mcp/http_server: stopAndDeinit cancels in-flight POST /board/workers/spawn probing a stalled upstream immediately" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    // Blackhole upstream server that accepts `/v1/models` and never writes a response.
+    const lfd_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(lfd_raw >= 0);
+    const lfd: posix.socket_t = @intCast(lfd_raw);
+    defer _ = std.c.close(lfd);
+    const one: c_int = 1;
+    _ = std.c.setsockopt(lfd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var laddr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(lfd, @ptrCast(&laddr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(lfd, 8));
+    var bound: posix.sockaddr.in = undefined;
+    var blen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(lfd, @ptrCast(&bound), &blen));
+    const bh_port = std.mem.bigToNative(u16, bound.port);
+
+    const Blackhole = struct {
+        lfd: posix.socket_t,
+        accepted: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        io: std.Io,
+        fn run(self: *@This()) void {
+            while (!self.release.load(.acquire)) {
+                var fds = [_]posix.pollfd{.{ .fd = self.lfd, .events = posix.POLL.IN, .revents = 0 }};
+                const rc = std.c.poll(&fds, fds.len, 20);
+                if (rc <= 0) continue;
+                if ((fds[0].revents & posix.POLL.IN) == 0) continue;
+                const cfd_raw = std.c.accept(self.lfd, null, null);
+                if (cfd_raw < 0) return;
+                const cfd: posix.socket_t = @intCast(cfd_raw);
+                defer _ = std.c.close(cfd);
+                self.accepted.store(true, .release);
+                while (!self.release.load(.acquire)) {
+                    std.Io.sleep(self.io, .fromMilliseconds(10), .real) catch {};
+                }
+                return;
+            }
+        }
+    };
+    var bh: Blackhole = .{ .lfd = lfd, .io = io };
+    const bh_th = try std.Thread.spawn(.{}, Blackhole.run, .{&bh});
+    defer {
+        bh.release.store(true, .release);
+        bh_th.join();
+    }
+
+    const bh_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{bh_port});
+    defer a.free(bh_url);
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = bh_url,
+        .mcp_root = root_real,
+    });
+    var stopped = false;
+    defer if (!stopped) srv.stopAndDeinit();
+
+    const Client = struct {
+        a: std.mem.Allocator,
+        port: u16,
+        resp: ?[]u8 = null,
+        fn run(c: *@This()) void {
+            const body = "{\"prompt\":\"hang test\"}";
+            const req = std.fmt.allocPrint(c.a, "POST /board/workers/spawn HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ c.port, body.len, body }) catch return;
+            defer c.a.free(req);
+            c.resp = sendRawHttp(c.a, c.port, req) catch null;
+        }
+    };
+    var cl: Client = .{ .a = a, .port = srv.port() };
+    const cl_th = try std.Thread.spawn(.{}, Client.run, .{&cl});
+    var cl_joined = false;
+    defer {
+        if (!cl_joined) cl_th.join();
+        if (cl.resp) |resp| a.free(resp);
+    }
+
+    // Wait until the spawn handler's `/v1/models` probe actually hits the stalled blackhole upstream.
+    var waits: usize = 0;
+    while (!bh.accepted.load(.acquire) and waits < 500) : (waits += 1) {
+        std.Io.sleep(io, .fromMilliseconds(5), .real) catch {};
+    }
+    try std.testing.expect(bh.accepted.load(.acquire));
+
+    const t0 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    srv.stopAndDeinit();
+    stopped = true;
+    const elapsed_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0;
+    // Must cancel the in-flight `/v1/models` probe immediately (< 1000ms), never wait out the 3000ms recv timeout.
+    try std.testing.expect(elapsed_ms < 1000);
+
+    cl_th.join();
+    cl_joined = true;
+    if (cl.resp) |resp| {
+        try std.testing.expect(std.mem.indexOf(u8, resp, "503 Service Unavailable") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "no_model_loaded") == null);
+    }
+}
