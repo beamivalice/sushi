@@ -336,8 +336,9 @@ function createStreamingView() {
   let fenceIndent = 0;
   let fenceEpoch = 0;
   // Block context for the commit scan: a blank line only freezes text when the block above cannot resume after it.
-  const blk = { pending: -1, inList: false, inCode: false, prevBlank: true };
-  const resetBlk = () => { blk.pending = -1; blk.inList = false; blk.inCode = false; blk.prevBlank = true; };
+  const blk = { pending: -1, inList: false, inCode: false, inPara: false, prevBlank: true };
+  const resetBlk = () => { blk.pending = -1; blk.inList = false; blk.inCode = false; blk.inPara = false; blk.prevBlank = true; };
+  const NOT_PARA = /^(?:#{1,6}\s|>|\s*([-*_])\s*\1\s*\1[\s\-*_]*$)/;
   let openCodeTextNode = null;
   let openFenceAppendedPos = 0;
   let renderedTextLen = 0;
@@ -372,20 +373,26 @@ function createStreamingView() {
         }
       } else if (!rawLine.trim()) {
         blk.prevBlank = true;
+        blk.inPara = false;
         if (!rawLine) {
           if (blk.inList || blk.inCode) blk.pending = scanPos;
           else commitEnd = scanPos;
         }
       } else {
         const indent = indentOf(rawLine);
+        const deep = isDeep(rawLine);
+        const open = rawLine.match(FENCE_OPEN);
+        const isList = LIST_ITEM.test(rawLine);
+        // Mirrors readList: after a gap only a nested fence or list resumes the item.
+        const listCont = blk.inList && indent >= 2 && (!blk.prevBlank || Boolean(open) || isList);
         if (blk.pending >= 0) {
-          if (!((blk.inList && indent >= 2) || (blk.inCode && indent >= 4))) commitEnd = blk.pending;
+          if (!(listCont || (blk.inCode && deep))) commitEnd = blk.pending;
           blk.pending = -1;
         }
-        const open = rawLine.match(FENCE_OPEN);
-        if (indent >= 4 && !blk.inList && (!open || blk.inCode)) {
-          // Indented code: it starts after a blank line, and a fence-like line inside it is plain code.
-          blk.inCode = blk.inCode || blk.prevBlank;
+        if (deep && !listCont && (!open || blk.inCode)) {
+          // Indented code opens outside a paragraph; a fence-like line inside it is plain code.
+          blk.inList = false;
+          blk.inCode = blk.inCode || !blk.inPara;
         } else {
           blk.inCode = false;
           if (open) {
@@ -393,9 +400,17 @@ function createStreamingView() {
             fenceLen = open[2].length;
             fenceIndent = open[1].length;
             fenceEpoch += 1;
-            if (indent < 2) blk.inList = false;
-          } else if (indent < 2) blk.inList = LIST_ITEM.test(rawLine);
-          else if (indent < 4 && LIST_ITEM.test(rawLine)) blk.inList = true;
+            if (!listCont) blk.inList = false;
+            blk.inPara = false;
+          } else if (isList && (listCont || !deep)) {
+            blk.inList = true;
+            blk.inPara = false;
+          } else if (listCont) {
+            blk.inPara = false;
+          } else {
+            blk.inList = false;
+            blk.inPara = !NOT_PARA.test(rawLine);
+          }
         }
         blk.prevBlank = false;
       }

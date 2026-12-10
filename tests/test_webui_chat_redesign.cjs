@@ -912,6 +912,15 @@ function main() {
     assert.equal(trap.seen[2][1], trap.seen[1][1], 'paragraph committed after indented code stays the same frozen node');
     assert.equal(trap.seen[2][2], trap.seen[1][2], 'later paragraphs freeze too');
     assert.equal(trap.seen[2][0].querySelector('pre code').textContent, '# ex\n```js\nx = 1');
+    // The same trap must not open when indented code follows a list gap, a heading, or a closed fence
+    for (const head of ['- a\n\n', '# H\n', '```js\na = 1\n```\n', '> q\n']) {
+      const flow = streamFlow([`${head}    # ex\n    \`\`\`js\n    x = 1\n\npara one\n\n`, 'para two\n\n', 'para three\n\n']);
+      const paras = (kids) => kids.filter((n) => n.tagName === 'P');
+      assert.equal(paras(flow.seen[2]).length, 3, `${JSON.stringify(head)}: all paragraphs render`);
+      assert.equal(paras(flow.seen[2])[0], paras(flow.seen[1])[0], `${JSON.stringify(head)}: paragraph after indented code freezes`);
+      assert.equal(paras(flow.seen[2])[1], paras(flow.seen[1])[1], `${JSON.stringify(head)}: later paragraph freezes`);
+      assert.ok(flow.seen[2].some((n) => n.querySelector && n.querySelector('pre code')?.textContent === '# ex\n```js\nx = 1'), `${JSON.stringify(head)}: indented block keeps its fence-like line as code`);
+    }
     // (b) blank lines inside streamed indented code and list-nested fences do not split the block
     const codeFlow = streamFlow(['    a\n\n', '    b\n\nafter\n\n']);
     const codeKids = codeFlow.seen[1];
