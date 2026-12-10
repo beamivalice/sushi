@@ -516,7 +516,23 @@ const StepCtx = struct {
     base: usize,
     total: usize,
     T: c_int,
+    cap: ?Cap = null,
 };
+
+/// Captura de tomas del drafter MTP: un slot por id de `cfg.target_layer_ids`. El slot del id
+/// `numVisits()` se llena con la salida final ya normada; el resto, con el residual que ENTRA a
+/// esa visita (`conv_layer_id`). Los slots son handles propios (`Ops.share`); los libera `step`.
+const Cap = struct {
+    ids: []const u32,
+    slots: []?Arr,
+};
+
+fn captureVisit(cap: Cap, visit: usize, x: Arr) !void {
+    const v: u32 = @intCast(visit);
+    for (cap.ids, cap.slots) |id, *slot| {
+        if (slot.* == null and id == v) slot.* = try Ops.share(x);
+    }
+}
 
 fn runLayer(
     ctx: StepCtx,
@@ -540,6 +556,8 @@ fn runLayer(
     const split_sum = 2 * kvhd + qdim + rdim + qdim + ci(cfg.heads);
     const eps = cfg.rms_norm_eps;
     const visit = cfg.convLayerId(l, pass_idx);
+    // Tomas del drafter MTP: el residual que ENTRA a esta visita (antes de attn_input).
+    if (ctx.cap) |c| try captureVisit(c, visit, partial.*);
 
     // Wo/attn_sconv/mlp depthAttend/finalize de la capa anterior (y el embed del paso) no
     // tienen fase propia: van al `resto`.
@@ -717,12 +735,43 @@ fn runLayer(
 /// listo para el siguiente trozo; si falla a mitad, `state` puede quedar parcialmente
 /// actualizado: no reutilizar.
 pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, state: *GpuState, ids: []const u32, moe: Moe) !Arr {
+    return stepImpl(o, allocator, cfg, gw, state, ids, moe, null);
+}
+
+/// Como `step`, pero pide las tomas del drafter MTP: exige `cfg.target_layer_ids` no vacío y
+/// devuelve en `taps.*` un handle propio `[T, ids.len, hidden]` (f32, lo libera el llamador con
+/// `mlx_array_free`): la fila t, columna i es el residual que ENTRA a la visita
+/// `target_layer_ids[i]`, salvo el id `numVisits()`, que es la salida final ya normada (post
+/// final_norm, pre lm_head). La captura no altera los logits.
+pub fn stepTaps(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, state: *GpuState, ids: []const u32, moe: Moe, taps: *Arr) !Arr {
+    return stepImpl(o, allocator, cfg, gw, state, ids, moe, taps);
+}
+
+fn stepImpl(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, state: *GpuState, ids: []const u32, moe: Moe, taps: ?*Arr) !Arr {
     var so = Ops{ .s = o.s };
     defer so.deinit();
     const T = ci(ids.len);
     const eps = cfg.rms_norm_eps;
     if (ids.len == 0) return error.ShapeMismatch;
     try validateLoop(cfg);
+    var cap_slots: []?Arr = &.{};
+    var cap: ?Cap = null;
+    if (taps != null) {
+        const tids = cfg.target_layer_ids;
+        if (tids.len == 0) return error.ShapeMismatch;
+        for (tids) |id| {
+            if (id > cfg.numVisits()) return error.ShapeMismatch;
+        }
+        cap_slots = try allocator.alloc(?Arr, tids.len);
+        errdefer {
+            for (cap_slots) |s| {
+                if (s) |h| _ = mlx.mlx_array_free(h);
+            }
+            if (cap_slots.len > 0) allocator.free(cap_slots);
+        }
+        @memset(cap_slots, null);
+        cap = .{ .ids = tids, .slots = cap_slots };
+    }
     if (real.profile.on and ids.len == 1) real.profile.arm();
     const base: usize = state.pos;
     const total = base + ids.len;
@@ -753,6 +802,7 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
         .base = base,
         .total = total,
         .T = T,
+        .cap = cap,
     };
 
     if (cfg.loop_config) |lc| {
@@ -789,8 +839,29 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
     try srcs.appendSlice(allocator, blocks.items);
     try srcs.append(allocator, partial);
     const hidden = try rmsPre(&so, try prim.depthAttend(&so, srcs.items, null, gw.output_query, cfg.normalize_values), gw.final_norm, gw.final_norm_pre, eps);
+    if (cap) |c| try captureVisit(c, cfg.numVisits(), hidden);
     const logits = try logitHead(&so, cfg, gw, hidden);
     try real.profile.lap(6, logits); // fase 6: salida (output query, lm_head, softcap)
+    if (taps) |t| {
+        const parts = try allocator.alloc(Arr, cap_slots.len);
+        defer allocator.free(parts);
+        const H = ci(cfg.hidden);
+        for (cap_slots, parts) |s, *p| {
+            const h = s orelse return error.ShapeMismatch;
+            p.* = try so.reshape(h, &.{ T, 1, H });
+        }
+        t.* = try Ops.share(try so.concat(parts, 1));
+        for (cap_slots) |*s| {
+            if (s.*) |h| {
+                _ = mlx.mlx_array_free(h);
+                s.* = null;
+            }
+        }
+        if (cap_slots.len > 0) {
+            allocator.free(cap_slots);
+            cap_slots = &.{};
+        }
+    }
     return try Ops.share(logits);
 }
 
@@ -956,6 +1027,247 @@ test "inkling2_forward_ops loop: prefill matches the oracle on several seeds" {
     for ([_]u64{ 1, 11, 13, 17, 23 }) |seed| {
         try checkAgainstOracleTol(ref_model.tiny_loop, seed, &.{ 3, 17, 5, 29, 0, 11 }, 5e-3);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests: tomas del drafter MTP (`step` con `taps` + `cfg.target_layer_ids`).
+// ---------------------------------------------------------------------------------------------
+
+/// Con captura, los logits son bitwise idénticos a los de sin captura, y `taps` tiene forma
+/// `[T, tids.len, hidden]` con una columna por id de `target_layer_ids` (en ese orden).
+fn checkTapsDoNotChangeLogits(cfg_in: Config, seed: u64, ids: []const u32, tids: []const u32) !void {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    var cfg = cfg_in;
+    cfg.target_layer_ids = tids;
+    const w = try ref_model.randomWeights(a, cfg, seed);
+    defer w.deinit(a);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var o = Ops{ .s = s };
+    defer o.deinit();
+    const gw = try upload(&o, a, cfg, w);
+    defer gw.deinit(a);
+
+    var st1 = try GpuState.initState(a, cfg);
+    defer st1.deinit(a);
+    const l1 = try step(&o, a, cfg, gw, &st1, ids, .dense);
+    defer _ = mlx.mlx_array_free(l1);
+
+    var st2 = try GpuState.initState(a, cfg);
+    defer st2.deinit(a);
+    var taps: Arr = undefined;
+    const l2 = try stepTaps(&o, a, cfg, gw, &st2, ids, .dense, &taps);
+    defer _ = mlx.mlx_array_free(l2);
+    defer _ = mlx.mlx_array_free(taps);
+
+    try mlx.check(mlx.mlx_array_eval(l1));
+    try mlx.check(mlx.mlx_array_eval(l2));
+    const n = ids.len * cfg.vocab;
+    const d1 = (mlx.mlx_array_data_float32(l1) orelse return error.HostRead)[0..n];
+    const d2 = (mlx.mlx_array_data_float32(l2) orelse return error.HostRead)[0..n];
+    try testing.expectEqualSlices(f32, d1, d2);
+
+    const shape = mlx.getShape(taps);
+    try testing.expectEqual(@as(usize, 3), shape.len);
+    try testing.expectEqual(@as(c_int, @intCast(ids.len)), shape[0]);
+    try testing.expectEqual(@as(c_int, @intCast(tids.len)), shape[1]);
+    try testing.expectEqual(@as(c_int, @intCast(cfg.hidden)), shape[2]);
+}
+
+/// La toma del id `numVisits()` (salida final ya normada) multiplicada por el lm_head y el
+/// softcap reproduce los logits de `step` (< 1e-4 en las columnas unpadded; el padding es -inf).
+fn checkFinalTap(cfg_in: Config, seed: u64, ids: []const u32) !void {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    var cfg = cfg_in;
+    const nv: u32 = @intCast(cfg.numVisits());
+    cfg.target_layer_ids = &.{nv};
+    const w = try ref_model.randomWeights(a, cfg, seed);
+    defer w.deinit(a);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var o = Ops{ .s = s };
+    defer o.deinit();
+    const gw = try upload(&o, a, cfg, w);
+    defer gw.deinit(a);
+    var st = try GpuState.initState(a, cfg);
+    defer st.deinit(a);
+    var taps: Arr = undefined;
+    const logits = try stepTaps(&o, a, cfg, gw, &st, ids, .dense, &taps);
+    defer _ = mlx.mlx_array_free(logits);
+    defer _ = mlx.mlx_array_free(taps);
+    try mlx.check(mlx.mlx_array_eval(logits));
+    try mlx.check(mlx.mlx_array_eval(taps));
+
+    const T: c_int = @intCast(ids.len);
+    const H: c_int = @intCast(cfg.hidden);
+    const tap = try o.reshape(taps, &.{ T, H });
+    const c = cfg.logit_softcap;
+    const raw = try linear(&o, tap, gw.lm_head);
+    const capped = try o.binary(
+        .mul,
+        try raw1(&o, mlx.mlx_tanh, try o.binary(.mul, raw, try o.scalar(1.0 / c, .float32))),
+        try o.scalar(c, .float32),
+    );
+    try mlx.check(mlx.mlx_array_eval(capped));
+    const got = (mlx.mlx_array_data_float32(capped) orelse return error.HostRead)[0 .. ids.len * cfg.vocab];
+    const want = (mlx.mlx_array_data_float32(logits) orelse return error.HostRead)[0 .. ids.len * cfg.vocab];
+    for (want, got, 0..) |wv, gv, i| {
+        if (i % cfg.vocab >= cfg.unpadded_vocab) {
+            try testing.expect(std.math.isNegativeInf(wv));
+            continue;
+        }
+        try testing.expectApproxEqAbs(wv, gv, 1e-4);
+    }
+}
+
+/// La toma de la visita 0 es el residual que ENTRA a esa visita: `embed_norm(embed(ids))`,
+/// calculado aparte desde los pesos del oráculo (el oráculo no expone los hidden por visita).
+fn checkVisitZeroTap(cfg_in: Config, seed: u64, ids: []const u32) !void {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    var cfg = cfg_in;
+    cfg.target_layer_ids = &.{0};
+    const w = try ref_model.randomWeights(a, cfg, seed);
+    defer w.deinit(a);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var o = Ops{ .s = s };
+    defer o.deinit();
+    const gw = try upload(&o, a, cfg, w);
+    defer gw.deinit(a);
+    var st = try GpuState.initState(a, cfg);
+    defer st.deinit(a);
+    var taps: Arr = undefined;
+    const logits = try stepTaps(&o, a, cfg, gw, &st, ids, .dense, &taps);
+    defer _ = mlx.mlx_array_free(logits);
+    defer _ = mlx.mlx_array_free(taps);
+    try mlx.check(mlx.mlx_array_eval(taps));
+
+    const H = cfg.hidden;
+    const got = (mlx.mlx_array_data_float32(taps) orelse return error.HostRead)[0 .. ids.len * H];
+    const emb = try a.alloc(f32, H);
+    defer a.free(emb);
+    for (ids, 0..) |id, t| {
+        @memcpy(emb, w.embed[@as(usize, id) * H ..][0..H]);
+        var ss: f32 = 0;
+        for (emb) |x| ss += x * x;
+        const r = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(H)) + cfg.rms_norm_eps);
+        for (emb, w.embed_norm) |*x, g| x.* = x.* * r * g;
+        for (emb, 0..) |xv, h| try testing.expectApproxEqAbs(xv, got[t * H + h], 1e-4);
+    }
+}
+
+/// El orden de las columnas de `taps` sigue `target_layer_ids`, no el orden de las visitas:
+/// con `&.{ numVisits, 0 }`, la columna 0 es la toma final (reproduce los logits por lm_head +
+/// softcap) y la columna 1 es la de la visita 0 (`embed_norm(embed(ids))`).
+fn checkTapsOrder(cfg_in: Config, seed: u64, ids: []const u32) !void {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    var cfg = cfg_in;
+    const nv: u32 = @intCast(cfg.numVisits());
+    const tids = [_]u32{ nv, 0 };
+    cfg.target_layer_ids = &tids;
+    const w = try ref_model.randomWeights(a, cfg, seed);
+    defer w.deinit(a);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var o = Ops{ .s = s };
+    defer o.deinit();
+    const gw = try upload(&o, a, cfg, w);
+    defer gw.deinit(a);
+    var st = try GpuState.initState(a, cfg);
+    defer st.deinit(a);
+    var taps: Arr = undefined;
+    const logits = try stepTaps(&o, a, cfg, gw, &st, ids, .dense, &taps);
+    defer _ = mlx.mlx_array_free(logits);
+    defer _ = mlx.mlx_array_free(taps);
+    try mlx.check(mlx.mlx_array_eval(logits));
+    try mlx.check(mlx.mlx_array_eval(taps));
+
+    const T: c_int = @intCast(ids.len);
+    const H: c_int = @intCast(cfg.hidden);
+    const got = (mlx.mlx_array_data_float32(taps) orelse return error.HostRead)[0 .. ids.len * 2 * cfg.hidden];
+    // Columna 1: visita 0 == embed_norm(embed(ids)).
+    const emb = try a.alloc(f32, cfg.hidden);
+    defer a.free(emb);
+    for (ids, 0..) |id, t| {
+        @memcpy(emb, w.embed[@as(usize, id) * cfg.hidden ..][0..cfg.hidden]);
+        var ss: f32 = 0;
+        for (emb) |x| ss += x * x;
+        const r = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(cfg.hidden)) + cfg.rms_norm_eps);
+        for (emb, w.embed_norm) |*x, g| x.* = x.* * r * g;
+        for (emb, 0..) |xv, h| try testing.expectApproxEqAbs(xv, got[t * 2 * cfg.hidden + cfg.hidden + h], 1e-4);
+    }
+    // Columna 0: toma final -> lm_head + softcap == logits.
+    const tap0 = try o.reshape(try o.slice(taps, 1, 0, 1), &.{ T, H });
+    const c = cfg.logit_softcap;
+    const raw = try linear(&o, tap0, gw.lm_head);
+    const capped = try o.binary(
+        .mul,
+        try raw1(&o, mlx.mlx_tanh, try o.binary(.mul, raw, try o.scalar(1.0 / c, .float32))),
+        try o.scalar(c, .float32),
+    );
+    try mlx.check(mlx.mlx_array_eval(capped));
+    const capped_d = (mlx.mlx_array_data_float32(capped) orelse return error.HostRead)[0 .. ids.len * cfg.vocab];
+    const want = (mlx.mlx_array_data_float32(logits) orelse return error.HostRead)[0 .. ids.len * cfg.vocab];
+    for (want, capped_d, 0..) |wv, gv, i| {
+        if (i % cfg.vocab >= cfg.unpadded_vocab) continue;
+        try testing.expectApproxEqAbs(wv, gv, 1e-4);
+    }
+}
+
+test "inkling2_forward_ops taps: con captura los logits no cambian (tiny)" {
+    const nv: u32 = @intCast(ref_model.tiny.numVisits());
+    try checkTapsDoNotChangeLogits(ref_model.tiny, 1, &.{ 3, 17, 5, 29, 0, 11 }, &.{ 0, 2, nv });
+}
+
+test "inkling2_forward_ops taps: con captura los logits no cambian (tiny_loop)" {
+    const nv: u32 = @intCast(ref_model.tiny_loop.numVisits());
+    try checkTapsDoNotChangeLogits(ref_model.tiny_loop, 13, &.{ 3, 17, 5, 29, 0, 11 }, &.{ 1, 5, 9, nv });
+}
+
+test "inkling2_forward_ops taps: la toma final × lm_head + softcap == logits (tiny)" {
+    try checkFinalTap(ref_model.tiny, 1, &.{ 3, 17, 5, 29, 0, 11 });
+}
+
+test "inkling2_forward_ops taps: la toma final × lm_head + softcap == logits (tiny_loop)" {
+    try checkFinalTap(ref_model.tiny_loop, 13, &.{ 3, 17, 5, 29, 0, 11 });
+}
+
+test "inkling2_forward_ops taps: la toma de la visita 0 == embed_norm(embed(ids)) (tiny)" {
+    try checkVisitZeroTap(ref_model.tiny, 1, &.{ 3, 17, 5, 29, 0, 11 });
+}
+
+test "inkling2_forward_ops taps: la toma de la visita 0 == embed_norm(embed(ids)) (tiny_loop)" {
+    try checkVisitZeroTap(ref_model.tiny_loop, 13, &.{ 3, 17, 5, 29, 0, 11 });
+}
+
+test "inkling2_forward_ops taps: el orden de las columnas sigue target_layer_ids" {
+    try checkTapsOrder(ref_model.tiny, 1, &.{ 3, 17, 5, 29, 0, 11 });
+}
+
+test "inkling2_forward_ops taps: id fuera de rango y lista vacía se rechazan" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    var cfg = ref_model.tiny;
+    const w = try ref_model.randomWeights(a, cfg, 1);
+    defer w.deinit(a);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var o = Ops{ .s = s };
+    defer o.deinit();
+    const gw = try upload(&o, a, cfg, w);
+    defer gw.deinit(a);
+    var st = try GpuState.initState(a, cfg);
+    defer st.deinit(a);
+    var taps: Arr = undefined;
+    const ids = [_]u32{ 1, 2 };
+    cfg.target_layer_ids = &.{@intCast(cfg.numVisits() + 1)};
+    try testing.expectError(error.ShapeMismatch, stepTaps(&o, a, cfg, gw, &st, &ids, .dense, &taps));
+    cfg.target_layer_ids = &.{};
+    try testing.expectError(error.ShapeMismatch, stepTaps(&o, a, cfg, gw, &st, &ids, .dense, &taps));
 }
 
 test "inkling2_forward_ops loop: pre_affine (pre_norm + final_norm) prefill y decode == ref_model.forward" {

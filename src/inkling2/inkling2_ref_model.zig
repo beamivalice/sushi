@@ -90,6 +90,9 @@ pub const Config = struct {
     pre_norm_pre_affine: bool = false,
     final_norm_pre_affine: bool = false,
     loop_config: ?LoopConfig = null,
+    /// ids de visita (`conv_layer_id`) que el drafter MTP lee como tomas; `numVisits()` marca la
+    /// salida final ya normada (pre-lm_head). Vacío = el modelo no pide captura.
+    target_layer_ids: []const u32 = &.{},
 
     /// Total de visitas a capas en un forward (`configs/inkling2.py`:188-192 `num_layer_visits`).
     pub fn numVisits(self: Config) usize {
