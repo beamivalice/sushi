@@ -1370,9 +1370,9 @@ test "mcp_native_worker: board cursor fixes (post preserves unread, limited read
     defer {
         _ = std.c.close(nw.abort_pipe[0]);
         _ = std.c.close(nw.abort_pipe[1]);
-        for (nw.steer_queue.items) |m| a.free(m.text);
+        while (nw.steer_queue.popFront()) |m| a.free(m.text);
         nw.steer_queue.deinit(a);
-        for (nw.follow_up_queue.items) |m| a.free(m.text);
+        while (nw.follow_up_queue.popFront()) |m| a.free(m.text);
         nw.follow_up_queue.deinit(a);
         a.free(nw.worker_id);
         a.free(nw.worker_name);
@@ -1648,9 +1648,9 @@ test "mcp_native_worker: stale board follow-ups are pruned once read, newer kept
     defer {
         _ = std.c.close(nw.abort_pipe[0]);
         _ = std.c.close(nw.abort_pipe[1]);
-        for (nw.steer_queue.items) |m| a.free(m.text);
+        while (nw.steer_queue.popFront()) |m| a.free(m.text);
         nw.steer_queue.deinit(a);
-        for (nw.follow_up_queue.items) |m| a.free(m.text);
+        while (nw.follow_up_queue.popFront()) |m| a.free(m.text);
         nw.follow_up_queue.deinit(a);
         a.free(nw.worker_id);
         a.free(nw.worker_name);
@@ -2151,9 +2151,9 @@ test "mcp_native_worker: deliverBoardMessageWithSeq frees msg_copy when a queue 
     defer {
         _ = std.c.close(nw.abort_pipe[0]);
         _ = std.c.close(nw.abort_pipe[1]);
-        for (nw.steer_queue.items) |m| a.free(m.text);
+        while (nw.steer_queue.popFront()) |m| a.free(m.text);
         nw.steer_queue.deinit(a);
-        for (nw.follow_up_queue.items) |m| a.free(m.text);
+        while (nw.follow_up_queue.popFront()) |m| a.free(m.text);
         nw.follow_up_queue.deinit(a);
         a.free(nw.worker_id);
         a.free(nw.worker_name);
@@ -2171,8 +2171,8 @@ test "mcp_native_worker: deliverBoardMessageWithSeq frees msg_copy when a queue 
         try std.testing.expectError(error.OutOfMemory, nw.deliverBoardMessageWithSeq(0, 0, "hello", mode));
         nw.allocator = a;
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-        try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
-        try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+        try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.len);
+        try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.len);
     }
 }
 
@@ -2213,9 +2213,9 @@ test "mcp_native_worker: deliverBoardMessageWithSeqFiltered enforces StateFilter
     defer {
         _ = std.c.close(nw.abort_pipe[0]);
         _ = std.c.close(nw.abort_pipe[1]);
-        for (nw.steer_queue.items) |m| a.free(m.text);
+        while (nw.steer_queue.popFront()) |m| a.free(m.text);
         nw.steer_queue.deinit(a);
-        for (nw.follow_up_queue.items) |m| a.free(m.text);
+        while (nw.follow_up_queue.popFront()) |m| a.free(m.text);
         nw.follow_up_queue.deinit(a);
         a.free(nw.worker_id);
         a.free(nw.worker_name);
@@ -2230,8 +2230,8 @@ test "mcp_native_worker: deliverBoardMessageWithSeqFiltered enforces StateFilter
     try std.testing.expectEqual(NativeWorker.DeliverOutcome.skipped, try nw.deliverBoardMessageWithSeqFiltered(1, 0, "ping", .auto, .only_running));
     try std.testing.expectEqual(NativeWorker.DeliverOutcome.skipped, try nw.deliverBoardMessageWithSeqFiltered(2, 0, "ping", .follow_up, .only_running));
     try std.testing.expectEqual(WorkerState.idle, tel.state);
-    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
-    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.len);
 
     // 2. `.only_running` on `.@"error"` -> `.skipped` (state and error/abort flags untouched, 0 queued, 0 leaks).
     tel.state = .@"error";
@@ -2241,16 +2241,16 @@ test "mcp_native_worker: deliverBoardMessageWithSeqFiltered enforces StateFilter
     try std.testing.expectEqual(WorkerState.@"error", tel.state);
     try std.testing.expect(tel.run_had_error);
     try std.testing.expect(tel.aborted);
-    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
-    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.len);
 
     // 3. `.only_idle` on `.running` -> `.skipped` (never steers or queues a running worker).
     tel.state = .running;
     try std.testing.expectEqual(NativeWorker.DeliverOutcome.skipped, try nw.deliverBoardMessageWithSeqFiltered(4, 0, "ping", .auto, .only_idle));
     try std.testing.expectEqual(NativeWorker.DeliverOutcome.skipped, try nw.deliverBoardMessageWithSeqFiltered(5, 0, "ping", .follow_up, .only_idle));
     try std.testing.expectEqual(WorkerState.running, tel.state);
-    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
-    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.len);
 
     // 4. `.exited` is never woken or steered under any filter.
     tel.state = .exited;
@@ -2258,8 +2258,8 @@ test "mcp_native_worker: deliverBoardMessageWithSeqFiltered enforces StateFilter
         try std.testing.expectEqual(NativeWorker.DeliverOutcome.exited, try nw.deliverBoardMessageWithSeqFiltered(6, 0, "ping", .auto, f));
     }
     try std.testing.expectEqual(WorkerState.exited, tel.state);
-    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
-    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.len);
 
     // None of the skipped/exited attempts above should have written a board log entry.
     {
@@ -2278,14 +2278,14 @@ test "mcp_native_worker: deliverBoardMessageWithSeqFiltered enforces StateFilter
     try std.testing.expectEqual(WorkerState.running, tel.state);
     try std.testing.expect(!tel.run_had_error);
     try std.testing.expect(!tel.aborted);
-    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
-    try std.testing.expectEqual(@as(usize, 1), nw.follow_up_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.len);
+    try std.testing.expectEqual(@as(usize, 1), nw.follow_up_queue.len);
 
     // 6. `.only_running` on `.running` steers (`.auto`) / queues (`.follow_up`).
     try std.testing.expectEqual(NativeWorker.DeliverOutcome.steered, try nw.deliverBoardMessageWithSeqFiltered(8, 0, "steer-run", .auto, .only_running));
     try std.testing.expectEqual(NativeWorker.DeliverOutcome.queued, try nw.deliverBoardMessageWithSeqFiltered(9, 0, "queue-run", .follow_up, .only_running));
-    try std.testing.expectEqual(@as(usize, 1), nw.steer_queue.items.len);
-    try std.testing.expectEqual(@as(usize, 2), nw.follow_up_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 1), nw.steer_queue.len);
+    try std.testing.expectEqual(@as(usize, 2), nw.follow_up_queue.len);
 }
 
 test "mcp_native_worker: rollbackHistoryTo unwinds assistant tool_calls and partial tool results without leaking" {
@@ -2407,9 +2407,9 @@ test "mcp_native_worker: updateTurnBudget live non-interrupting delta, max_turns
     defer {
         _ = std.c.close(nw.abort_pipe[0]);
         _ = std.c.close(nw.abort_pipe[1]);
-        for (nw.steer_queue.items) |m| a.free(m.text);
+        while (nw.steer_queue.popFront()) |m| a.free(m.text);
         nw.steer_queue.deinit(a);
-        for (nw.follow_up_queue.items) |m| a.free(m.text);
+        while (nw.follow_up_queue.popFront()) |m| a.free(m.text);
         nw.follow_up_queue.deinit(a);
         a.free(nw.worker_id);
         a.free(nw.worker_name);
@@ -2436,8 +2436,8 @@ test "mcp_native_worker: updateTurnBudget live non-interrupting delta, max_turns
     try std.testing.expect(!r1.resumed);
     try std.testing.expect(!nw.abort_requested);
     try std.testing.expect(!nw.turn_cancel.isCancelled(io));
-    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
-    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.len);
 
     // Explicit `max_turns` lower than `burst_turns` while running keeps `turn_budget = @max(burst_turns, v)`.
     const r2 = try nw.updateTurnBudget(.{ .max_turns = 6 });
@@ -2469,7 +2469,7 @@ test "mcp_native_worker: updateTurnBudget live non-interrupting delta, max_turns
     try std.testing.expectEqual(@as(u64, 12), r4.turn_budget);
     try std.testing.expectEqual(@as(u64, 12), r4.max_turns);
     try std.testing.expect(!r4.resumed);
-    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.len);
 
     // Idle update WITH `resume_if_idle = true` enqueues wake prompt, resets `burst_turns` to 0 for the fresh burst, and sets `.running`.
     const r5 = try nw.updateTurnBudget(.{ .delta = 64, .resume_if_idle = true });
@@ -2478,8 +2478,8 @@ test "mcp_native_worker: updateTurnBudget live non-interrupting delta, max_turns
     try std.testing.expectEqual(@as(u64, 76), r5.turn_budget);
     try std.testing.expectEqual(@as(u64, 76), r5.max_turns);
     try std.testing.expect(r5.resumed);
-    try std.testing.expectEqual(@as(usize, 1), nw.follow_up_queue.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, nw.follow_up_queue.items[0].text, "Turn budget updated to 76 turns.") != null);
+    try std.testing.expectEqual(@as(usize, 1), nw.follow_up_queue.len);
+    try std.testing.expect(std.mem.indexOf(u8, nw.follow_up_queue.front().?.text, "Turn budget updated to 76 turns.") != null);
 
     // Lowering `max_turns` below stale `burst_turns` while resuming from `.idle` never leaves `burst_turns > turn_budget`.
     tel.state = .idle;
@@ -2533,9 +2533,9 @@ test "mcp_native_worker: steer and followUp never deadlock, leak, or double-free
             defer {
                 _ = std.c.close(nw.abort_pipe[0]);
                 _ = std.c.close(nw.abort_pipe[1]);
-                for (nw.steer_queue.items) |m| fa.allocator().free(m.text);
+                while (nw.steer_queue.popFront()) |m| fa.allocator().free(m.text);
                 nw.steer_queue.deinit(fa.allocator());
-                for (nw.follow_up_queue.items) |m| fa.allocator().free(m.text);
+                while (nw.follow_up_queue.popFront()) |m| fa.allocator().free(m.text);
                 nw.follow_up_queue.deinit(fa.allocator());
             }
             const id = if (is_steer) try nw.steer("hello") else try nw.followUp("hello");
@@ -2570,9 +2570,9 @@ test "mcp_native_worker: steer and followUp never deadlock, leak, or double-free
             defer {
                 _ = std.c.close(nw.abort_pipe[0]);
                 _ = std.c.close(nw.abort_pipe[1]);
-                for (nw.steer_queue.items) |m| fa.allocator().free(m.text);
+                while (nw.steer_queue.popFront()) |m| fa.allocator().free(m.text);
                 nw.steer_queue.deinit(fa.allocator());
-                for (nw.follow_up_queue.items) |m| fa.allocator().free(m.text);
+                while (nw.follow_up_queue.popFront()) |m| fa.allocator().free(m.text);
                 nw.follow_up_queue.deinit(fa.allocator());
             }
             const res = if (is_steer) nw.steer("hello") else nw.followUp("hello");
@@ -2583,8 +2583,8 @@ test "mcp_native_worker: steer and followUp never deadlock, leak, or double-free
                 try std.testing.expectEqual(error.OutOfMemory, err);
                 // Must NOT deadlock: `mailbox_mu` and `tel.mu` must both be unlocked, and state untouched.
                 nw.mailbox_mu.lockUncancelable(io);
-                try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.items.len);
-                try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+                try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.len);
+                try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.len);
                 try std.testing.expectEqual(@as(u64, 0), nw.cmd_seq);
                 nw.mailbox_mu.unlock(io);
                 tel.mu.lockUncancelable(io);
@@ -2654,9 +2654,9 @@ test "mcp_native_worker: steer and followUp never deadlock, leak, or double-free
         defer {
             _ = std.c.close(nw.abort_pipe[0]);
             _ = std.c.close(nw.abort_pipe[1]);
-            for (nw.steer_queue.items) |m| fa.allocator().free(m.text);
+            while (nw.steer_queue.popFront()) |m| fa.allocator().free(m.text);
             nw.steer_queue.deinit(fa.allocator());
-            for (nw.follow_up_queue.items) |m| fa.allocator().free(m.text);
+            while (nw.follow_up_queue.popFront()) |m| fa.allocator().free(m.text);
             nw.follow_up_queue.deinit(fa.allocator());
         }
         try std.testing.expectError(
@@ -2664,7 +2664,7 @@ test "mcp_native_worker: steer and followUp never deadlock, leak, or double-free
             nw.deliverBoardMessageWithSeqFiltered(11, 0, "wake-oom", .auto, .only_idle),
         );
         nw.mailbox_mu.lockUncancelable(io);
-        try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.items.len);
+        try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.len);
         nw.mailbox_mu.unlock(io);
         tel.mu.lockUncancelable(io);
         try std.testing.expectEqual(WorkerState.@"error", tel.state);

@@ -1171,8 +1171,8 @@ pub const WorkerPool = struct {
         if (w.native) |nw| nw.mailbox_mu.lockUncancelable(self.io);
         defer if (w.native) |nw| nw.mailbox_mu.unlock(self.io);
         if (w.native) |nw| {
-            queued_steers = nw.steer_queue.items.len;
-            queued_follow_ups = nw.follow_up_queue.items.len;
+            queued_steers = nw.steer_queue.len;
+            queued_follow_ups = nw.follow_up_queue.len;
         }
 
         w.tel.mu.lockUncancelable(self.io);
