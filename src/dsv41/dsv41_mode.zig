@@ -368,11 +368,10 @@ fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, warm_rope: bool
     }
 }
 
-pub fn warmDsparkSegFfnIn(m: *model.Model) !void {
-    if (!dsparkSharded(m) or !m.fused or !mlx.engine.isStream(m.s)) return;
+fn warmSegFfnInLayer(m: *model.Model, ly: *const weights.Layer, top_k: usize, max_rows: usize, with_map: bool) !void {
     const c = &m.cfg;
-    if (c.dspark.top_k == 0 or c.dspark.block == 0 or m.layers.len <= c.layers) return;
-    const ly = &m.layers[c.layers];
+    if (top_k == 0 or max_rows == 0) return;
+    if (ly.gate_w.ctx == null or ly.hc_ffn.fn_w.ctx == null) return;
     const gate_sh = mlx.getShape(ly.gate_w);
     const fn_sh = mlx.getShape(ly.hc_ffn.fn_w);
     if (gate_sh.len != 2 or gate_sh[0] <= 0 or fn_sh.len == 0 or fn_sh[0] <= 0) return;
@@ -380,12 +379,11 @@ pub fn warmDsparkSegFfnIn(m: *model.Model) !void {
     const kernels = @import("dsv41_kernels.zig");
     const E: usize = @intCast(gate_sh[0]);
     const mix: usize = @intCast(fn_sh[0]);
-    const dmax: usize = @min(@as(usize, c.dspark.block), 6);
-    for (1..dmax + 1) |rows| {
+    for (1..max_rows + 1) |rows| {
         var sc = @import("dsv41_scope.zig").Scope.plain(m.gpa, m.s);
         defer sc.deinit();
         const x = try sc.zeros(&.{ @intCast(rows), @intCast(c.hc_mult), @intCast(c.dim) }, m.act);
-        if (!kernels.segFfnInServes(sc.s, rows, c.dim, E, c.dspark.top_k, c.hc_mult, mix, x, ly.ffn_norm, ly.gate_w)) continue;
+        if (!kernels.segFfnInServes(sc.s, rows, c.dim, E, top_k, c.hc_mult, mix, x, ly.ffn_norm, ly.gate_w)) continue;
         const y = try sc.zeros(&.{ @intCast(rows), @intCast(c.dim) }, m.act);
         const sa = kernels.HcSplit{
             .pre = try sc.zeros(&.{ @intCast(rows), @intCast(c.hc_mult) }, .float32),
@@ -393,8 +391,8 @@ pub fn warmDsparkSegFfnIn(m: *model.Model) !void {
             .comb = try sc.zeros(&.{ @intCast(rows), @intCast(c.hc_mult), @intCast(c.hc_mult) }, .float32),
         };
         const eps = try kernels.hcEps(&sc, c.eps, c.hc_eps);
-        const map = try sc.zeros(&.{@intCast(E)}, .int32);
-        const sfi = try kernels.segFfnIn(&sc, x, y, sa, .{ .fn_w = ly.hc_ffn.fn_w, .scale = ly.hc_ffn.scale, .base = ly.hc_ffn.base }, ly.ffn_norm, ly.gate_w, ly.gate_bias, c.dspark.top_k, c.norm_topk and c.dspark.top_k > 1, c.route_scale, c.hc_iters, eps, map);
+        const map = if (with_map) try sc.zeros(&.{@intCast(E)}, .int32) else mlx.mlx_array_new();
+        const sfi = try kernels.segFfnIn(&sc, x, y, sa, .{ .fn_w = ly.hc_ffn.fn_w, .scale = ly.hc_ffn.scale, .base = ly.hc_ffn.base }, ly.ffn_norm, ly.gate_w, ly.gate_bias, top_k, c.norm_topk and top_k > 1, c.route_scale, c.hc_iters, eps, map);
         const ev_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(ev_vec);
         try mlx.check(mlx.mlx_vector_array_append_value(ev_vec, sfi.x1));
@@ -402,6 +400,19 @@ pub fn warmDsparkSegFfnIn(m: *model.Model) !void {
         try mlx.check(mlx.mlx_vector_array_append_value(ev_vec, sfi.split.pre));
         try mlx.check(mlx.mlx_vector_array_append_value(ev_vec, sfi.routes.wts));
         try mlx.check(mlx.mlx_eval(ev_vec));
+    }
+}
+
+pub fn warmDsparkSegFfnIn(m: *model.Model) !void {
+    if (!dsparkSharded(m) or !m.fused or !mlx.engine.isStream(m.s)) return;
+    const c = &m.cfg;
+    // DSpark layers run with `map = none` (`HAS_MAP = 0`) across `1..min(block, 6)`.
+    if (c.dspark.top_k > 0 and c.dspark.block > 0 and m.layers.len > c.layers) {
+        try warmSegFfnInLayer(m, &m.layers[c.layers], c.dspark.top_k, @min(@as(usize, c.dspark.block), 6), false);
+    }
+    // Main resident layers run with `slot_map` (`HAS_MAP = 1`) across `1..6` (`seg_max_rows = 6`).
+    if (c.top_k > 0 and c.layers > 0 and m.layers.len > 0) {
+        try warmSegFfnInLayer(m, &m.layers[0], c.top_k, 6, true);
     }
 }
 

@@ -378,7 +378,8 @@ pub const REDUCE_FUSED_SOURCE: [:0]const u8 = REDUCE_FUSED_HEAD ++ REDUCE_LOAD_V
 pub const REDUCE_FUSED_REDO_SOURCE: [:0]const u8 = REDUCE_FUSED_HEAD ++ REDUCE_LOAD_REDO ++ REDUCE_FUSED_TAIL;
 
 pub const REDUCE_FUSED_HEAD =
-    \\threadgroup float vals[(uint(TOPK) + 1u) * 128u];
+    \\threadgroup float4 vals4[(uint(TOPK) + 1u) * 32u];
+    \\threadgroup float *vals = (threadgroup float *)vals4;
     \\const uint block = uint(threadgroup_position_in_grid.x);
     \\const uint row = uint(threadgroup_position_in_grid.y);
     \\const uint sg = uint(simdgroup_index_in_threadgroup);
@@ -453,7 +454,7 @@ const REDUCE_TRANSFORM_VEC4 =
     \\  v.w = lower ? v.w + p3 : p3 - v.w;
     \\}
     \\const float4 sv = float4(*(const device half4 *)(scale + sb + lane4));
-    \\((threadgroup float4 *)vals)[sg * 32u + uint(lane)] = (v * scv) * sv;
+    \\vals4[sg * 32u + uint(lane)] = (v * scv) * sv;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
 ;

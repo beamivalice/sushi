@@ -957,11 +957,21 @@ test "adaptive TP prewarm warms DSpark segFfnIn, attnDsparkNax[_ride], and shard
     const dim: usize = 512;
     const hc: usize = 4;
     const mix: usize = (2 + hc) * hc;
+    const main_experts: usize = 16;
     const experts: usize = 8;
     const rank_dim: usize = 16;
     const local_vocab: usize = 256;
 
     var layers: [2]W.Layer = @splat(std.mem.zeroes(W.Layer));
+    const main_ly = &layers[0];
+    main_ly.gate_w = try sc.zeros(&.{ main_experts, dim }, .bfloat16);
+    main_ly.gate_bias = try sc.zeros(&.{main_experts}, .float32);
+    main_ly.ffn_norm = try sc.zeros(&.{dim}, .bfloat16);
+    main_ly.hc_ffn = .{
+        .fn_w = try sc.zeros(&.{ mix, hc * dim }, .float32),
+        .scale = try sc.zeros(&.{3}, .float32),
+        .base = try sc.zeros(&.{mix}, .float32),
+    };
     const ds_ly = &layers[1];
     ds_ly.sink = try sc.zeros(&.{ 1, 64, 1 }, .float32);
     ds_ly.gate_w = try sc.zeros(&.{ experts, dim }, .bfloat16);
@@ -982,7 +992,8 @@ test "adaptive TP prewarm warms DSpark segFfnIn, attnDsparkNax[_ride], and shard
             .dim = dim,
             .hc_mult = hc,
             .hc_iters = 20,
-            .top_k = 1,
+            .experts = main_experts,
+            .top_k = 6,
             .heads = 64,
             .o_groups = 8,
             .moe_inter = 512,
@@ -1031,7 +1042,8 @@ test "adaptive TP prewarm warms DSpark segFfnIn, attnDsparkNax[_ride], and shard
     try t.expectEqual(@as(usize, 3), seen_og_n);
     try t.expect(warmed_markov);
 
-    // Re-running under `seal(true)` for sharded TP4 (`heads=16, o_groups=2`) must produce 0 late PSOs.
+    // Re-running under `seal(true)` for sharded TP4 (`heads=16, o_groups=2`) must produce 0 late PSOs,
+    // including explicit `segFfnIn` calls for DSpark (`HAS_MAP=0`, rows 1..5) and main layers (`HAS_MAP=1`, rows 1..6).
     const late0 = mlx_api.engine.latePipelines();
     mlx_api.engine.seal(true);
     defer mlx_api.engine.seal(false);
@@ -1041,5 +1053,36 @@ test "adaptive TP prewarm warms DSpark segFfnIn, attnDsparkNax[_ride], and shard
     warmed_markov = false;
     try mode.warmDsparkSegFfnIn(&m);
     try mode.warmDsparkSlotKernels(&m, &seen_og, &seen_og_n, &warmed_markov);
+
+    const kernels = @import("dsv41_kernels.zig");
+    const eps = try kernels.hcEps(&sc, m.cfg.eps, m.cfg.hc_eps);
+    const main_map = try sc.zeros(&.{@intCast(main_experts)}, .int32);
+    for (1..7) |rows| {
+        const x = try sc.zeros(&.{ @intCast(rows), @intCast(hc), @intCast(dim) }, .bfloat16);
+        const y = try sc.zeros(&.{ @intCast(rows), @intCast(dim) }, .bfloat16);
+        const sa = kernels.HcSplit{
+            .pre = try sc.zeros(&.{ @intCast(rows), @intCast(hc) }, .float32),
+            .post = try sc.zeros(&.{ @intCast(rows), @intCast(hc) }, .float32),
+            .comb = try sc.zeros(&.{ @intCast(rows), @intCast(hc), @intCast(hc) }, .float32),
+        };
+        if (rows <= m.cfg.dspark.block) {
+            const ds_sfi = try kernels.segFfnIn(&sc, x, y, sa, .{ .fn_w = ds_ly.hc_ffn.fn_w, .scale = ds_ly.hc_ffn.scale, .base = ds_ly.hc_ffn.base }, ds_ly.ffn_norm, ds_ly.gate_w, ds_ly.gate_bias, m.cfg.dspark.top_k, false, m.cfg.route_scale, m.cfg.hc_iters, eps, mlx_api.mlx_array_new());
+            const ev = mlx_api.mlx_vector_array_new();
+            defer _ = mlx_api.mlx_vector_array_free(ev);
+            try mlx_api.check(mlx_api.mlx_vector_array_append_value(ev, ds_sfi.x1));
+            try mlx_api.check(mlx_api.mlx_vector_array_append_value(ev, ds_sfi.h2));
+            try mlx_api.check(mlx_api.mlx_vector_array_append_value(ev, ds_sfi.split.pre));
+            try mlx_api.check(mlx_api.mlx_vector_array_append_value(ev, ds_sfi.routes.wts));
+            try mlx_api.check(mlx_api.mlx_eval(ev));
+        }
+        const main_sfi = try kernels.segFfnIn(&sc, x, y, sa, .{ .fn_w = main_ly.hc_ffn.fn_w, .scale = main_ly.hc_ffn.scale, .base = main_ly.hc_ffn.base }, main_ly.ffn_norm, main_ly.gate_w, main_ly.gate_bias, m.cfg.top_k, m.cfg.norm_topk and m.cfg.top_k > 1, m.cfg.route_scale, m.cfg.hc_iters, eps, main_map);
+        const ev = mlx_api.mlx_vector_array_new();
+        defer _ = mlx_api.mlx_vector_array_free(ev);
+        try mlx_api.check(mlx_api.mlx_vector_array_append_value(ev, main_sfi.x1));
+        try mlx_api.check(mlx_api.mlx_vector_array_append_value(ev, main_sfi.h2));
+        try mlx_api.check(mlx_api.mlx_vector_array_append_value(ev, main_sfi.split.pre));
+        try mlx_api.check(mlx_api.mlx_vector_array_append_value(ev, main_sfi.routes.wts));
+        try mlx_api.check(mlx_api.mlx_eval(ev));
+    }
     try t.expectEqual(late0, mlx_api.engine.latePipelines());
 }

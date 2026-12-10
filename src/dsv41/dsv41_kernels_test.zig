@@ -3334,6 +3334,95 @@ test "dsv41 segFfnIn: counted fused launch matches hcStage + hcSplitZ + gateLogi
     }
 }
 
+test "dsv41 segFfnIn: segGateRouteSplit covers non-r4 (R*E>1536), K_SG=2 (D=512), and odd E boundaries" {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+
+    const HC: usize = 4;
+    const MIX: usize = (2 + HC) * HC;
+    const ITERS: usize = 4;
+    const route_scale: f32 = 1.75;
+
+    const Case = struct { r: usize, d: usize, e: usize, top_k: usize, with_map: bool };
+    for ([_]Case{
+        // Production DS4.1 non-r4 kernel (R*E = 2304 > 1536), K_SG=4 (D % 1024 == 0).
+        .{ .r = 6, .d = 1024, .e = 384, .top_k = 6, .with_map = true },
+        // Non-r4 (R*E = 2310 > 1536) + K_SG=2 (D=512) + odd E (e < E boundary) + HAS_MAP=0.
+        .{ .r = 6, .d = 512, .e = 385, .top_k = 6, .with_map = false },
+        // r4 + K_SG=2 (D=512) + odd E + HAS_MAP=1.
+        .{ .r = 3, .d = 512, .e = 65, .top_k = 8, .with_map = true },
+        // r4 + K_SG=4 (D=1024) + odd E (e < E boundary) + HAS_MAP=1.
+        .{ .r = 2, .d = 1024, .e = 65, .top_k = 8, .with_map = true },
+    }, 0..) |c, ci_idx| {
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+
+        const seed = 0x800 + ci_idx * 16;
+        const x = try trialValues(&sc, &.{ ci(c.r), ci(HC), ci(c.d) }, .bfloat16, seed + 1, 0.5);
+        const y_val = try trialValues(&sc, &.{ ci(c.r), ci(c.d) }, .bfloat16, seed + 2, 0.5);
+        const pre = try trialValues(&sc, &.{ ci(c.r), ci(HC) }, .float32, seed + 3, 0.4);
+        const post = try trialValues(&sc, &.{ ci(c.r), ci(HC) }, .float32, seed + 4, 0.4);
+        const comb = try trialValues(&sc, &.{ ci(c.r), ci(HC), ci(HC) }, .float32, seed + 5, 0.2);
+
+        const fn_w = try trialValues(&sc, &.{ ci(MIX), ci(HC * c.d) }, .float32, seed + 6, 0.02);
+        const scale = try f32Const(&sc, &.{ 0.3, 0.5, 0.7 });
+        const base = try trialValues(&sc, &.{ci(MIX)}, .float32, seed + 7, 0.25);
+        const norm_w = try trialValues(&sc, &.{ci(c.d)}, .bfloat16, seed + 8, 0.5);
+        const gate_w = try trialValues(&sc, &.{ ci(c.e), ci(c.d) }, .bfloat16, seed + 9, 0.15);
+        const bias = try trialValues(&sc, &.{ 1, ci(c.e) }, .float32, seed + 10, 0.05);
+        const eps = try hcEps(&sc, 1e-6, 1e-6);
+
+        var map: A = mlx.mlx_array_new();
+        if (c.with_map) {
+            const map_vals = try testing.allocator.alloc(i32, c.e);
+            defer testing.allocator.free(map_vals);
+            for (map_vals, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % c.e);
+            map = try sc.ints(map_vals, &.{ci(c.e)});
+        }
+
+        const sa: HcSplit = .{ .pre = pre, .post = post, .comb = comb };
+        const hw: HcWeights = .{ .fn_w = fn_w, .scale = scale, .base = base };
+
+        const stg = try hcStage(&sc, x, .{ .y = y_val, .prev = .{ .split = sa } }, pre, norm_w, hw, eps);
+        const x1_ref = try hcExpandFusedDef(&sc, x, y_val, sa.post, sa.comb, true);
+        const st2 = try hcStageFastEx(&sc, x, y_val, sa.post, sa.comb, sa.pre, norm_w, hw, eps);
+        const logits = try gateLogits(&sc, st2.h, gate_w);
+        const rs = if (c.with_map)
+            try routeSplitSlots(&sc, logits, bias, c.top_k, true, route_scale, stg.z, HC, ITERS, eps, map)
+        else
+            try routeSplit(&sc, logits, bias, c.top_k, true, route_scale, stg.z, HC, ITERS, eps);
+
+        try testing.expect(kernels.segGateRouteSplitServes(s, c.r, c.d, c.e, c.top_k, HC, st2.h, gate_w));
+        const grs = try kernels.segGateRouteSplit(&sc, st2.h, gate_w, bias, c.top_k, true, route_scale, st2.z, HC, ITERS, eps, map);
+
+        try testing.expect(bitsEqual(try hostOf(&sc, x1_ref), try hostOf(&sc, st2.x1)));
+        try testing.expect(maxRelDiff(try hostOf(&sc, stg.x1), try hostOf(&sc, st2.x1)) < 2e-2);
+        try testing.expect(maxRelDiff(try hostOf(&sc, stg.h), try hostOf(&sc, st2.h)) < 2e-2);
+        try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.pre), try sc_mod.hostF32(grs.split.pre)) < 1e-3);
+        try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.post), try sc_mod.hostF32(grs.split.post)) < 1e-3);
+        try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.comb), try sc_mod.hostF32(grs.split.comb)) < 1e-3);
+        try testing.expect(bitsEqual(try sc_mod.hostF32(try sc.astype(rs.routes.idx, .float32)), try sc_mod.hostF32(try sc.astype(grs.routes.idx, .float32))));
+        if (c.with_map) {
+            try testing.expect(bitsEqual(try sc_mod.hostF32(try sc.astype(rs.routes.local, .float32)), try sc_mod.hostF32(try sc.astype(grs.routes.local, .float32))));
+        } else {
+            try testing.expect(grs.routes.local.ctx == null);
+        }
+        try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.routes.wts), try sc_mod.hostF32(grs.routes.wts)) < 1e-3);
+
+        // End-to-end `segFfnIn` dispatches to the two-stage path for all four cases as well.
+        try testing.expect(segFfnInServes(s, c.r, c.d, c.e, c.top_k, HC, MIX, x, norm_w, gate_w));
+        const got = try segFfnIn(&sc, x, y_val, sa, hw, norm_w, gate_w, bias, c.top_k, true, route_scale, ITERS, eps, map);
+        try testing.expect(bitsEqual(try sc_mod.hostF32(try sc.astype(grs.routes.idx, .float32)), try sc_mod.hostF32(try sc.astype(got.routes.idx, .float32))));
+        try testing.expect(maxRelDiff(try sc_mod.hostF32(grs.routes.wts), try sc_mod.hostF32(got.routes.wts)) < 1e-5);
+    }
+}
+
 test "dsv41 segFfnIn: -inf and NaN bias keep all top-k picks valid, distinct, and finite without 0x7fffffff OOB" {
     try mlx.requireGpu();
     const was_enabled = mlx.engine.enabled;

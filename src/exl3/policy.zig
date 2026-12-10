@@ -1084,6 +1084,16 @@ test "exl3 policy: overrides, tile-major funnel gate, prefill-only gate, topk ca
         try t.expectEqual(m, gatedFoldMode(g_narrow, 1, .{ .gated_fold = m }));
         try t.expectEqual(GatedFoldMode.fused, gatedFoldMode(.{ .hidden = 5120, .inter = 576 }, 1, .{ .gated_fold = m }));
     }
+
+    // pair_splits override supersedes the Class.d 5120 -> <=640 default (4) across all ragged modes
+    // (while still clamping to PAIR_PREPARED_CAP when forced below the TG buffer cap).
+    const g_tp4: Geometry = .{ .hidden = 5120, .inter = 640, .experts = 384, .topk = 6, .tile_major = true };
+    for ([_]SharedMode{ .none, .ungated_fused, .gated_rider }) |mode| {
+        try t.expectEqual(@as(u32, 4), decodePolicy(mode, g_tp4, 2, 12, prof_m5_ultra, true, .{}).pair_nsplit);
+        try t.expectEqual(@as(u32, 2), decodePolicy(mode, g_tp4, 2, 12, prof_m5_ultra, true, .{ .pair_splits = 2 }).pair_nsplit);
+        try t.expectEqual(@as(u32, 8), decodePolicy(mode, g_tp4, 2, 12, prof_m5_ultra, true, .{ .pair_splits = 8 }).pair_nsplit);
+        try t.expectEqual(@as(u32, 2), decodePolicy(mode, g_tp4, 2, 12, prof_m5_ultra, true, .{ .pair_splits = 1 }).pair_nsplit);
+    }
 }
 
 test "exl3 policy: uniform decode, prepared-mid, prefill routing, splits, layout, and one-row coop" {

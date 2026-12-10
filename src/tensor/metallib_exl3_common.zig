@@ -1085,7 +1085,7 @@ pub fn fcCleanSource(a: std.mem.Allocator, base: []const u8) ![]u8 {
     s = try replaceOptAlloc(a, s, "if constexpr (CLAMP_LIMIT <= 128) {", "if (CLAMP_LIMIT <= 128) {");
     s = try replaceOptAlloc(a, s, "if constexpr (CLAMP_LIMIT > 256) {", "if (CLAMP_LIMIT > 256) {");
     s = try replaceOptAlloc(a, s, "threadgroup float vals[uint(TOPK) * 128u];", std.fmt.comptimePrint("threadgroup float vals[{d}u * 128u];", .{tg_caps.topk}));
-    s = try replaceOptAlloc(a, s, "threadgroup float vals[(uint(TOPK) + 1u) * 128u];", std.fmt.comptimePrint("threadgroup float vals[{d}u * 128u];", .{tg_caps.topk_fused + 1}));
+    s = try replaceOptAlloc(a, s, "threadgroup float4 vals4[(uint(TOPK) + 1u) * 32u];", std.fmt.comptimePrint("threadgroup float4 vals4[{d}u * 32u];", .{tg_caps.topk_fused + 1}));
     s = try replaceOptAlloc(a, s, "threadgroup uint counts[uint(EXPERTS)];", std.fmt.comptimePrint("threadgroup uint counts[{d}u];", .{tg_caps.experts}));
     s = try replaceOptAlloc(a, s, "constexpr uint IT = uint(IDIM) / TILE;", "const uint IT = uint(IDIM) / TILE;");
     s = try replaceOptAlloc(a, s, "constexpr uint KB = uint(IDIM) / 128u;", "const uint KB = uint(IDIM) / 128u;");
