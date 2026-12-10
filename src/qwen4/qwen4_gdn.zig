@@ -4084,6 +4084,64 @@ fn runGdnPrework(
     return out;
 }
 
+const GdnRecurCfgKey = struct {
+    batch: c_int,
+    seq_len: c_int,
+    dk: c_int,
+    dv: c_int,
+    hk: c_int,
+    hv: c_int,
+    in_dt: mlx.mlx_dtype,
+    st_dt: mlx.mlx_dtype,
+    route: GdnRoute,
+    spec_capture: bool,
+};
+var gdn_recur_cfgs = QsaCfgCache(GdnRecurCfgKey, 1){};
+var gdn_seq_scalars: @import("sushi_exl3").side_cache.SideCache(c_int, 8) = .{};
+
+const CachedScalar = struct {
+    arr: mlx.mlx_array,
+    owned: bool,
+};
+
+fn getGdnIntScalar(s: mlx.mlx_stream, v: c_int) !CachedScalar {
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    if (gdn_seq_scalars.get(side, v)) |arr| return .{ .arr = arr, .owned = false };
+    if (mlx.engine.dryOn()) return .{ .arr = try mlx.newInt(v), .owned = true };
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const arr = try gdn_seq_scalars.put(side, v, mlx.mlx_array_new_int(v));
+    return .{ .arr = arr, .owned = false };
+}
+
+fn getGdnRecurCfg(key: GdnRecurCfgKey) !mlx.mlx_fast_metal_kernel_config {
+    if (gdn_recur_cfgs.get(key)) |hit| return hit[0];
+    const config = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
+    const y_shape = [_]c_int{ key.batch, key.seq_len, key.hv, key.dv };
+    const state_shape = [_]c_int{ key.batch, key.hv, key.dv, key.dk };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &y_shape, 4, .bfloat16));
+    if (key.spec_capture) {
+        const state_seq_shape = [_]c_int{ key.seq_len, key.batch, key.hv, key.dv, key.dk };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &state_seq_shape, 5, key.st_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &state_shape, 4, key.st_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, key.dv, key.batch * key.hv));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 4, 1));
+    } else {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &state_shape, 4, key.st_dt));
+        try gdnSetGrid(config, key.route, key.dv, key.hv, key.batch);
+    }
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "InT", key.in_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "StT", key.st_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "OutT", .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dk", key.dk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dv", key.dv));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hk", key.hk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hv", key.hv));
+    gdn_recur_cfgs.put(key, .{config});
+    return config;
+}
+
 /// Stage 4: Initialize recurrent state when cold and dispatch either the spec-capture sequence
 /// kernel or the normal/prefill blocked recurrence kernel.
 fn runGdnRecurrence(
@@ -4110,17 +4168,16 @@ fn runGdnRecurrence(
         }
     }
 
-    const T_scalar = try mlx.newInt(dims.seq_len);
-    defer _ = mlx.mlx_array_free(T_scalar);
+    const t_sc = try getGdnIntScalar(self.s, dims.seq_len);
+    defer if (t_sc.owned) {
+        _ = mlx.mlx_array_free(t_sc.arr);
+    };
+    const T_scalar = t_sc.arr;
 
     const y_shape = [_]c_int{ dims.batch, dims.seq_len, dims.num_v_heads, dims.dv };
     const gdn_in_dtype = mlx.mlx_array_dtype(pre.q_scaled);
     const gdn_in_itemsize = mlx.mlx_array_itemsize(pre.q_scaled);
     const gdn_state_dtype = mlx.mlx_array_dtype(ssm.ssm_state);
-
-    const config = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &y_shape, 4, .bfloat16));
 
     var y_bthd = mlx.mlx_array_new();
     errdefer if (y_bthd.ctx != null) {
@@ -4128,23 +4185,24 @@ fn runGdnRecurrence(
     };
 
     if (self.spec_capture_ssm) {
-        const state_seq_shape = [_]c_int{ dims.seq_len, dims.batch, dims.num_v_heads, dims.dv, dims.dk };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &state_seq_shape, 5, gdn_state_dtype));
-        const state_out_shape = [_]c_int{ dims.batch, dims.num_v_heads, dims.dv, dims.dk };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &state_out_shape, 4, gdn_state_dtype));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, dims.dv, dims.batch * dims.num_v_heads));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 4, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "InT", gdn_in_dtype));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "StT", gdn_state_dtype));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "OutT", .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dk", dims.dk));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dv", dims.dv));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hk", dims.num_k_heads));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hv", dims.num_v_heads));
+        const config = try getGdnRecurCfg(.{
+            .batch = dims.batch,
+            .seq_len = dims.seq_len,
+            .dk = dims.dk,
+            .dv = dims.dv,
+            .hk = dims.num_k_heads,
+            .hv = dims.num_v_heads,
+            .in_dt = gdn_in_dtype,
+            .st_dt = gdn_state_dtype,
+            .route = .stock,
+            .spec_capture = true,
+        });
 
-        const seq_stride = try mlx.newInt(dims.batch * dims.num_v_heads * dims.dv * dims.dk);
-        defer _ = mlx.mlx_array_free(seq_stride);
-        const inputs_arr = [_]mlx.mlx_array{ pre.q_scaled, pre.k_scaled, pre.v_heads, pre.g, pre.beta, ssm.ssm_state, T_scalar, seq_stride };
+        const seq_stride_sc = try getGdnIntScalar(self.s, dims.batch * dims.num_v_heads * dims.dv * dims.dk);
+        defer if (seq_stride_sc.owned) {
+            _ = mlx.mlx_array_free(seq_stride_sc.arr);
+        };
+        const inputs_arr = [_]mlx.mlx_array{ pre.q_scaled, pre.k_scaled, pre.v_heads, pre.g, pre.beta, ssm.ssm_state, T_scalar, seq_stride_sc.arr };
         const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
         defer _ = mlx.mlx_vector_array_free(inputs_vec);
 
@@ -4170,16 +4228,19 @@ fn runGdnRecurrence(
         try storeSsmState(ssm, &final_state, false, self.s);
     } else {
         const state_shape_out = [_]c_int{ dims.batch, dims.num_v_heads, dims.dv, dims.dk };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &state_shape_out, 4, gdn_state_dtype));
         const prefill = gdnPrefillRoute(cfg.model_type, dims.seq_len, dims.dk, dims.dv, dims.num_k_heads, dims.num_v_heads, vector_gate, gdn_in_itemsize);
-        try gdnSetGrid(config, prefill.route, dims.dv, dims.num_v_heads, dims.batch);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "InT", gdn_in_dtype));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "StT", gdn_state_dtype));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "OutT", .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dk", dims.dk));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dv", dims.dv));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hk", dims.num_k_heads));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hv", dims.num_v_heads));
+        const config = try getGdnRecurCfg(.{
+            .batch = dims.batch,
+            .seq_len = dims.seq_len,
+            .dk = dims.dk,
+            .dv = dims.dv,
+            .hk = dims.num_k_heads,
+            .hv = dims.num_v_heads,
+            .in_dt = gdn_in_dtype,
+            .st_dt = gdn_state_dtype,
+            .route = prefill.route,
+            .spec_capture = false,
+        });
 
         const inputs_arr = [_]mlx.mlx_array{ pre.q_scaled, pre.k_scaled, pre.v_heads, pre.g, pre.beta, ssm.ssm_state, T_scalar };
         const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);

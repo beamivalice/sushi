@@ -7,6 +7,7 @@ const int H = q_shape[1];
 const int pos = p0 + l;
 const int lo = metal::max(0, pos - window + 1);
 const int nw = pos - lo + 1;
+const int lo_mod = lo % cap;
 const int Ki = meta[6] > 0 ? metal::min(K, (pos + 1) / meta[6]) : K;
 const int S = int(threadgroups_per_grid.z), sp_idx = threadgroup_position_in_grid.z;
 const int chunk = (nw + Ki + S - 1) / S;
@@ -43,8 +44,11 @@ for (int t0 = t_lo; t0 < t_hi; t0 += KT) {
   const int t = t0 + int(lane % KT);
   int row_source = -1;
   if (t < t_hi) {
-    if (t < nw) row_source = (lo + t) % cap;
-    else {
+    if (t < nw) {
+      // Proof: `0 <= lo_mod < cap` and `0 <= t < nw <= window <= cap` => `0 <= lo_mod + t < 2 * cap`.
+      const int r = lo_mod + t;
+      row_source = r >= cap ? r - cap : r;
+    } else {
       const int c = topk[size_t(l) * K + t - nw];
       if (c >= 0 && c < nc) row_source = -2 - c;
     }

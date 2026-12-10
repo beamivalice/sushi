@@ -161,19 +161,19 @@ if (K > 0 && nc > 0) {
     for (int u0 = 0; u0 < u_end; u0 += KT) {
       const uint w = metal::atomic_load_explicit(&tg_mask[u0 >> 4], metal::memory_order_relaxed);
       if (w == 0u) continue;
-      auto source_row = [&](int j) {
-        const uint bits = (w >> (uint(j) * 2u)) & 3u;
-        return bits != 0u ? (-2 - (u0 + j)) : -1;
-      };
-  const int src0 = source_row(int(nr0)), src1 = source_row(int(nr0) + 8);
+      // Phase-2 union strictly indexes compressed rows `0 <= u < u_end <= nc` (window ring rows were
+      // already processed in Phase 1), so dense-ring loads are unreachable here.
+      const bool has0 = ((w >> (uint(nr0) * 2u)) & 3u) != 0u;
+      const bool has1 = ((w >> (uint(nr0 + 8) * 2u)) & 3u) != 0u;
+      const size_t r0 = size_t(u0 + int(nr0));
+      const size_t r1 = size_t(u0 + int(nr0) + 8);
   T kf[QS_CAP][16];
   #pragma clang loop unroll(full)
   for (int ks = 0; ks < QS_CAP; ++ks) {
     if (ks >= QS) break;
     const int kd = d0 + ks * 32 + int(nc0);
     metal::vec<T, 4> k0 = metal::vec<T, 4>(T(0)), k2 = metal::vec<T, 4>(T(0));
-    if (src0 < -1) {
-      const size_t r0 = size_t(-2 - src0);
+    if (has0) {
       const ushort p0 = dsv41_ld_u16(ccodes + r0 * (D / 2) + kd / 2);
       const ushort p2 = dsv41_ld_u16(ccodes + r0 * (D / 2) + (kd + 16) / 2);
       if (MODE == 2) {
@@ -198,14 +198,9 @@ if (K > 0 && nc > 0) {
         k0 = metal::vec<T, 4>(static_cast<T>(f0[0]), static_cast<T>(f0[1]), static_cast<T>(f0[2]), static_cast<T>(f0[3]));
         k2 = metal::vec<T, 4>(static_cast<T>(f2[0]), static_cast<T>(f2[1]), static_cast<T>(f2[2]), static_cast<T>(f2[3]));
       }
-    } else if (src0 >= 0) {
-      const size_t k_off = size_t(src0) * D + kd;
-      k0 = dsv41_ld4(keys + k_off);
-      k2 = dsv41_ld4(keys + k_off + 16);
     }
     metal::vec<T, 4> k1 = metal::vec<T, 4>(T(0)), k3 = metal::vec<T, 4>(T(0));
-    if (src1 < -1) {
-      const size_t r1 = size_t(-2 - src1);
+    if (has1) {
       const ushort p1 = dsv41_ld_u16(ccodes + r1 * (D / 2) + kd / 2);
       const ushort p3 = dsv41_ld_u16(ccodes + r1 * (D / 2) + (kd + 16) / 2);
       if (MODE == 2) {
@@ -230,10 +225,6 @@ if (K > 0 && nc > 0) {
         k1 = metal::vec<T, 4>(static_cast<T>(f1[0]), static_cast<T>(f1[1]), static_cast<T>(f1[2]), static_cast<T>(f1[3]));
         k3 = metal::vec<T, 4>(static_cast<T>(f3[0]), static_cast<T>(f3[1]), static_cast<T>(f3[2]), static_cast<T>(f3[3]));
       }
-    } else if (src1 >= 0) {
-      const size_t k_off = size_t(src1) * D + kd;
-      k1 = dsv41_ld4(keys + k_off);
-      k3 = dsv41_ld4(keys + k_off + 16);
     }
     kf[ks][0] = k0[0]; kf[ks][1] = k0[1]; kf[ks][2] = k0[2]; kf[ks][3] = k0[3];
     kf[ks][4] = k1[0]; kf[ks][5] = k1[1]; kf[ks][6] = k1[2]; kf[ks][7] = k1[3];

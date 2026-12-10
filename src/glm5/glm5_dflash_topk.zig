@@ -3,6 +3,7 @@
 //! higher index) and their logits widened to FP32.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const metal_def = @import("../metal_def.zig");
 const metal_keys = @import("../metal_keys.zig");
 const Arr = mlx.mlx_array;
 
@@ -48,7 +49,7 @@ const PASS1 =
     \\    }
     \\}
     \\for (uint r = 0; r < K; ++r) {
-    ++ ROUND ++
+++ ROUND ++
     \\    if (tid == 0) {
     \\        const size_t at = (size_t(row) * NB + blk) * K + r;
     \\        part_keys[at] = wk;
@@ -71,7 +72,7 @@ const PASS2 =
     \\keys[0] = tid < NB * K ? part_keys[size_t(row) * NB * K + tid] : 0u;
     \\ids[0] = tid < NB * K ? part_ids[size_t(row) * NB * K + tid] : 0u;
     \\for (uint r = 0; r < K; ++r) {
-    ++ ROUND ++
+++ ROUND ++
     \\    if (tid == 0) {
     \\        const size_t at = size_t(row) * K + (K - 1 - r);
     \\        cands[at] = int(wi);
@@ -95,6 +96,9 @@ fn kernel(slot: usize, name: [:0]const u8, ins: []const [*:0]const u8, outs: []c
     return k;
 }
 
+var topk_pass1_cfgs: metal_def.CfgCache = .{};
+var topk_pass2_cfgs: metal_def.CfgCache = .{};
+
 /// `logits` `[1, m, V]` BF16 → candidate ids (int32) and logits (FP32), both `[1, m, k]`,
 /// in argpartition's order; null where the kernels do not serve the shape.
 pub fn apply(s: mlx.mlx_stream, logits: Arr, k: u32) !?Candidates {
@@ -106,19 +110,25 @@ pub fn apply(s: mlx.mlx_stream, logits: Arr, k: u32) !?Candidates {
     const blocks = std.math.divCeil(u32, vocab, 256 * per_thread) catch unreachable;
     const rows = shape[1];
     const k1 = try kernel(0, "sushi_glm_draft_topk_blocks", &.{"logits"}, &.{ "part_keys", "part_ids" }, PASS1);
-    const c1 = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(c1);
     const part_shape = [_]c_int{ rows, @intCast(blocks * k) };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c1, &part_shape, 2, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c1, &part_shape, 2, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c1, @intCast(256 * blocks), rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c1, 256, 1, 1));
-    inline for (.{ "K", "V", "E", "NB" }, .{ k, vocab, per_thread, blocks }) |name, value| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c1, name, @intCast(value)));
+    const acq1 = try topk_pass1_cfgs.acquire(
+        &.{ .{ .shape = &part_shape, .dt = .uint32 }, .{ .shape = &part_shape, .dt = .uint32 } },
+        .{ 256 * blocks, @intCast(rows), 1 },
+        .{ 256, 1, 1 },
+        &.{
+            .{ .name = "K", .v = @intCast(k) },
+            .{ .name = "V", .v = @intCast(vocab) },
+            .{ .name = "E", .v = @intCast(per_thread) },
+            .{ .name = "NB", .v = @intCast(blocks) },
+        },
+        &.{},
+    );
+    defer acq1.release();
     const in1 = mlx.mlx_vector_array_new_data(&.{logits}, 1);
     defer _ = mlx.mlx_vector_array_free(in1);
     var out1 = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(out1);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out1, k1, in1, c1, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out1, k1, in1, acq1.cfg, s));
     var part_keys = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(part_keys);
     try mlx.check(mlx.mlx_vector_array_get(&part_keys, out1, 0));
@@ -127,19 +137,25 @@ pub fn apply(s: mlx.mlx_stream, logits: Arr, k: u32) !?Candidates {
     try mlx.check(mlx.mlx_vector_array_get(&part_ids, out1, 1));
 
     const k2 = try kernel(1, "sushi_glm_draft_topk_merge", &.{ "logits", "part_keys", "part_ids" }, &.{ "cands", "unary" }, PASS2);
-    const c2 = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(c2);
     const out_shape = [_]c_int{ 1, rows, @intCast(k) };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c2, &out_shape, 3, .int32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c2, &out_shape, 3, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c2, 1024, rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c2, 1024, 1, 1));
-    inline for (.{ "K", "V", "E", "NB" }, .{ k, vocab, 1, blocks }) |name, value| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c2, name, @intCast(value)));
+    const acq2 = try topk_pass2_cfgs.acquire(
+        &.{ .{ .shape = &out_shape, .dt = .int32 }, .{ .shape = &out_shape, .dt = .float32 } },
+        .{ 1024, @intCast(rows), 1 },
+        .{ 1024, 1, 1 },
+        &.{
+            .{ .name = "K", .v = @intCast(k) },
+            .{ .name = "V", .v = @intCast(vocab) },
+            .{ .name = "E", .v = 1 },
+            .{ .name = "NB", .v = @intCast(blocks) },
+        },
+        &.{},
+    );
+    defer acq2.release();
     const in2 = mlx.mlx_vector_array_new_data(&.{ logits, part_keys, part_ids }, 3);
     defer _ = mlx.mlx_vector_array_free(in2);
     var out2 = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(out2);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out2, k2, in2, c2, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out2, k2, in2, acq2.cfg, s));
     var ids = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(ids);
     try mlx.check(mlx.mlx_vector_array_get(&ids, out2, 0));

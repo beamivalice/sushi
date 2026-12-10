@@ -343,16 +343,94 @@ pub fn pairFits(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom) bool {
     return countedFits(s, l, g, .thru);
 }
 
-fn countedCfg(key: CountedKey, l: RowsLaunch, g: RowsGeom, fin_dt: mlx.mlx_dtype) !mlx.mlx_fast_metal_kernel_config {
-    if (rows_counted_cfgs.get(key)) |c| return c;
+fn buildCountedCfg(key: CountedKey, l: RowsLaunch, g: RowsGeom, fin_dt: mlx.mlx_dtype) !mlx.mlx_fast_metal_kernel_config {
     const c = try buildRowsCfg(l, g, key.rows.bounds, .{}, null, true);
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     // A pair's two banks finish into one `[rows, out]`; every other bank finishes its own rows.
     const fin_rows = if (key.kind == .pair) l.rows else l.groups * l.rows;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ fin_rows, l.out_dim }, 2, fin_dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{host_side.counter_page_words}, 1, .uint32));
+    return c;
+}
+
+fn countedCfg(key: CountedKey, l: RowsLaunch, g: RowsGeom, fin_dt: mlx.mlx_dtype) !mlx.mlx_fast_metal_kernel_config {
+    if (rows_counted_cfgs.get(key)) |c| return c;
+    const c = try buildCountedCfg(key, l, g, fin_dt);
     rows_counted_cfgs.put(key, c);
     return c;
+}
+
+/// Process-lifetime pinned counted configs for one-bank BF16 decode launches (`Geo.Row`), never evicted.
+pub const PinnedCounted = struct {
+    stored_cfg: ?mlx.mlx_fast_metal_kernel_config = null,
+    f32_cfg: ?mlx.mlx_fast_metal_kernel_config = null,
+    blocks: usize = 0,
+};
+
+var pinned_counted: std.ArrayList(struct { key: CountedKey, cfg: mlx.mlx_fast_metal_kernel_config }) = .empty;
+
+/// Diagnostic counter incremented whenever `tryPinnedCountedBf16` dispatches through a pre-pinned config.
+pub var pinned_counted_hits: usize = 0;
+
+fn pinOneCountedCfg(key: CountedKey, l: RowsLaunch, g: RowsGeom, fin_dt: mlx.mlx_dtype) !mlx.mlx_fast_metal_kernel_config {
+    for (pinned_counted.items) |p| if (std.meta.eql(p.key, key)) return p.cfg;
+    const c = try buildCountedCfg(key, l, g, fin_dt);
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    try pinned_counted.append(std.heap.page_allocator, .{ .key = key, .cfg = c });
+    return c;
+}
+
+/// Pre-pins the counted `.stored` (bf16) and `.f32_out` (f32) configs for a one-bank BF16 launch at `Geo.init` time
+/// so `linearGeo` / `linearSharedGeo` bypass `countedFits` and `rows_counted_cfgs` on decode rows `1..COUNTED_ROWS_MAX`.
+pub fn pinCountedCfg(l_bf16: RowsLaunch, g: RowsGeom, seg_bounds: ?[3]c_int) !PinnedCounted {
+    if (l_bf16.groups != 1 or l_bf16.rows < 1 or l_bf16.rows > COUNTED_ROWS_MAX) return .{};
+    const bounds: [3]c_int = seg_bounds orelse @splat(l_bf16.out_dim);
+    var res: PinnedCounted = .{};
+    // Probe with a non-`.pair1` codebook; `tryPinnedCountedBf16` checks `dec.codebook != .pair1` at launch time.
+    if (countedKernelFits(l_bf16, g, .stored, .mul1)) {
+        const rk = RowsKey{ .in_dim = l_bf16.in_dim, .out_dim = l_bf16.out_dim, .rows = l_bf16.rows, .groups = 1, .n = l_bf16.n, .in_dt = .bfloat16, .out_dt = .bfloat16, .bounds = bounds, .geom = g, .thru = false };
+        res.stored_cfg = try pinOneCountedCfg(.{ .rows = rk, .kind = .stored }, l_bf16, g, .bfloat16);
+        res.blocks = @intCast(@divFloor(l_bf16.out_dim, 128));
+    }
+    var l_f32 = l_bf16;
+    l_f32.in_dt = .bfloat16;
+    l_f32.out_dt = .float32;
+    if (countedKernelFits(l_f32, g, .f32_out, .mul1)) {
+        const rk = RowsKey{ .in_dim = l_f32.in_dim, .out_dim = l_f32.out_dim, .rows = l_f32.rows, .groups = 1, .n = l_f32.n, .in_dt = .bfloat16, .out_dt = .float32, .bounds = bounds, .geom = g, .thru = false };
+        res.f32_cfg = try pinOneCountedCfg(.{ .rows = rk, .kind = .f32_out }, l_f32, g, .float32);
+        res.blocks = @intCast(@divFloor(l_f32.out_dim, 128));
+    }
+    return res;
+}
+
+fn countedBaseKernel(g: RowsGeom, dec: exl3.Decode) !mlx.mlx_fast_metal_kernel {
+    const arm = countedArm(g);
+    if (g.nax)
+        return kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], dec, "sushi_exl3_rows_nax_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE);
+    if (g.smat)
+        return kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], dec, "sushi_exl3_rows_smat_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_SMAT_THRU_COUNTED_SOURCE, ROWS_SMAT_FRAGS ++ COUNTED_STORE);
+    return kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], dec, "sushi_exl3_rows_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_THRU_COUNTED_SOURCE, ROWS_HELPERS ++ COUNTED_STORE);
+}
+
+/// Fast-path counted BF16 launch using configs pre-pinned in `Geo.Row`, skipping `countedFits` and `rows_counted_cfgs`.
+pub fn tryPinnedCountedBf16(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    g: RowsGeom,
+    dec: exl3.Decode,
+    pinned_c: PinnedCounted,
+    out_f32: bool,
+) !?mlx.mlx_array {
+    if (facade.dyn_rows or dec.codebook == .pair1) return null;
+    const cfg = (if (out_f32) pinned_c.f32_cfg else pinned_c.stored_cfg) orelse return null;
+    if (host_side.counters(s) < pinned_c.blocks) return null;
+    const kernel = try countedBaseKernel(g, dec);
+    const y = try applyCountedRows(s, kernel, &.{ x, trellis, suh, svh }, cfg);
+    if (y != null) pinned_counted_hits += 1;
+    return y;
 }
 
 /// The counted launch of `kernel` over `inputs`: its finished rows, or null, with nothing launched, where the stream
@@ -380,6 +458,10 @@ pub fn launchRowsCountedBounded(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: ml
     if (!countedFits(s, l, g, c)) return error.BadExl3Shape;
     const unsegmented = std.mem.eql(c_int, &bounds, &@as([3]c_int, @splat(l.out_dim)));
     if ((c == .normed or l.groups != 1) and !unsegmented) return error.BadExl3Shape;
+    return launchRowsCountedChecked(s, x, trellis, suh, svh, l, g, bounds, c);
+}
+
+fn launchRowsCountedChecked(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, c: Counted) !?mlx.mlx_array {
     const rk = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
     const dec = kernels.activeDecode();
     const arm = countedArm(g);
@@ -393,12 +475,7 @@ pub fn launchRowsCountedBounded(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: ml
             };
             const fin_dt: mlx.mlx_dtype = if (c == .stored) .bfloat16 else .float32;
             const cfg = try countedCfg(.{ .rows = rk, .kind = kind }, l, g, fin_dt);
-            const kernel = if (g.nax)
-                try kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], dec, "sushi_exl3_rows_nax_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE)
-            else if (g.smat)
-                try kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], dec, "sushi_exl3_rows_smat_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_SMAT_THRU_COUNTED_SOURCE, ROWS_SMAT_FRAGS ++ COUNTED_STORE)
-            else
-                try kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], dec, "sushi_exl3_rows_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_THRU_COUNTED_SOURCE, ROWS_HELPERS ++ COUNTED_STORE);
+            const kernel = try countedBaseKernel(g, dec);
             return applyCountedRows(s, kernel, &.{ x, trellis, suh, svh }, cfg);
         },
         .normed => |n| {
@@ -562,7 +639,7 @@ pub fn tryCountedBf16(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
         else => return null,
     };
     if (!countedFits(s, l, g, kind)) return null;
-    return launchRowsCountedBounded(s, x, trellis, suh, svh, l, g, bounds, kind);
+    return launchRowsCountedChecked(s, x, trellis, suh, svh, l, g, bounds, kind);
 }
 
 /// `y[r] = svh * H128(W . H128(suh * x[r]))` for every row of `x` (`[rows, in]` f16, bf16 or f32, rows 1 to `rowsMax(mode)`), over one

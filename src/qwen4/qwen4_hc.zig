@@ -248,6 +248,42 @@ pub fn hcMixPreQuantEligible(batch: c_int, seq_len: c_int, hc: u32, hidden: u32,
 }
 
 /// Fused `mean(sigmoid(up4) * n4, axis 2)` -> `PreQuantActivation` `(xq, xs)`.
+pub const HcMixInt8CfgKey = struct {
+    rpad: c_int,
+    hidden: c_int,
+    kg: c_int,
+    tx: c_int,
+    hc: c_int,
+    gs_c: c_int,
+    with_qsum: bool,
+};
+var hc_mix_int8_cfgs = trunk.QsaCfgCache(HcMixInt8CfgKey, 1){};
+
+fn getHcMixInt8Cfg(key: HcMixInt8CfgKey) !mlx.mlx_fast_metal_kernel_config {
+    if (hc_mix_int8_cfgs.get(key)) |hit| return hit[0];
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    if (key.with_qsum) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ key.rpad, key.hidden }, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ key.rpad, 2 * key.kg }, 2, .float32));
+    } else {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, key.rpad, key.hidden }, 3, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, key.rpad, key.kg }, 3, .float32));
+    }
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, key.tx, key.rpad, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(key.tx, 256), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+    const ints = .{
+        .{ "HC", key.hc },
+        .{ "H", key.hidden },
+        .{ "GS", key.gs_c },
+        .{ "WITH_QSUM", @as(c_int, @intFromBool(key.with_qsum)) },
+    };
+    inline for (ints) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+    hc_mix_int8_cfgs.put(key, .{cfg});
+    return cfg;
+}
+
 pub fn hcMixPreQuant(s: mlx.mlx_stream, up4: mlx.mlx_array, n4: mlx.mlx_array, batch: c_int, seq_len: c_int, plan: PreQuantPlan) !?PreQuantActivation {
     if (plan == .none or !mlx.streamIsGpu(s) or !nax_gate.verifyQmmNaxAvailable()) return null;
     if (up4.ctx == null or n4.ctx == null or mlx.mlx_array_dtype(up4) != .bfloat16 or mlx.mlx_array_dtype(n4) != .bfloat16) return null;
@@ -272,25 +308,15 @@ pub fn hcMixPreQuant(s: mlx.mlx_stream, up4: mlx.mlx_array, n4: mlx.mlx_array, b
     const rpad: c_int = std.math.cast(c_int, @divTrunc(@as(i64, total_rows) + 63, 64) * 64) orelse return null;
     const tx: c_int = std.math.cast(c_int, @divTrunc(@as(i64, @divExact(hidden, 8)) + 31, 32) * 32) orelse return null;
 
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    if (with_qsum) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, hidden }, 2, .int8));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, 2 * kg }, 2, .float32));
-    } else {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rpad, hidden }, 3, .int8));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rpad, kg }, 3, .float32));
-    }
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tx, rpad, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(tx, 256), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
-    const ints = .{
-        .{ "HC", hc },
-        .{ "H", hidden },
-        .{ "GS", gs_c },
-        .{ "WITH_QSUM", @as(c_int, @intFromBool(with_qsum)) },
-    };
-    inline for (ints) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+    const cfg = try getHcMixInt8Cfg(.{
+        .rpad = rpad,
+        .hidden = hidden,
+        .kg = kg,
+        .tx = tx,
+        .hc = hc,
+        .gs_c = gs_c,
+        .with_qsum = with_qsum,
+    });
 
     const kernel = try getHcMixInt8Kernel();
     const ins = mlx.mlx_vector_array_new_data(&.{ up4, n4, try hc_prefill.sigmoidTable(s) }, 3);

@@ -485,6 +485,7 @@ fn classesOf(rb: *const Ragged, down: bool, out: *[max_groups]rg_kernels.RateCla
 }
 
 const KernelEntry = struct {
+    hash: u64,
     kind: rg_kernels.Kind,
     resident: bool = false,
     group: c_int,
@@ -498,6 +499,21 @@ const KernelEntry = struct {
 
 var kernel_cache: std.ArrayList(KernelEntry) = .empty;
 
+fn hashMixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, limit: c_int, group: c_int, tile_major: bool, resident: bool, dec: exl3.Decode) u64 {
+    var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+    const kind_u8: u8 = @backingInt(kind);
+    const flags: u8 = (@as(u8, @intFromBool(tile_major)) << 1) | @intFromBool(resident);
+    const cb_u8: u8 = @backingInt(dec.codebook);
+    const win_u8: u8 = @backingInt(dec.window);
+    h.update(&.{ kind_u8, flags, cb_u8, win_u8 });
+    h.update(std.mem.asBytes(&limit));
+    h.update(std.mem.asBytes(&group));
+    const tbl: u32 = if (dec.table) |t| @intCast(t) else std.math.maxInt(u32);
+    h.update(std.mem.asBytes(&tbl));
+    h.update(std.mem.sliceAsBytes(classes));
+    return h.final();
+}
+
 fn header(alloc: std.mem.Allocator, dec: exl3.Decode) ![:0]const u8 {
     return kernel_src.codebookHeader(alloc, dec, false, "", "");
 }
@@ -507,11 +523,12 @@ fn header(alloc: std.mem.Allocator, dec: exl3.Decode) ![:0]const u8 {
 fn mixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, limit: c_int, group: c_int, tile_major: bool, resident: bool) !mlx.mlx_fast_metal_kernel {
     const dec = kernels.activeDecode();
     const down = kind.isDown();
+    const h = hashMixedKernel(kind, classes, limit, group, tile_major, resident, dec);
     const slot = for (kernel_cache.items) |*k| {
-        if (k.resident == resident and k.kind == kind and k.group == group and k.limit == limit and k.tile_major == tile_major and k.count == classes.len and std.mem.eql(u8, std.mem.sliceAsBytes(k.classes[0..k.count]), std.mem.sliceAsBytes(classes)) and
+        if (k.hash == h and k.resident == resident and k.kind == kind and k.group == group and k.limit == limit and k.tile_major == tile_major and k.count == classes.len and std.mem.eql(u8, std.mem.sliceAsBytes(k.classes[0..k.count]), std.mem.sliceAsBytes(classes)) and
             k.decode.codebook == dec.codebook and k.decode.window == dec.window and k.decode.table == dec.table) break &k.kernel;
     } else blk: {
-        var e: KernelEntry = .{ .resident = resident, .kind = kind, .group = group, .limit = limit, .tile_major = tile_major, .classes = undefined, .count = classes.len, .decode = dec, .kernel = null };
+        var e: KernelEntry = .{ .hash = h, .resident = resident, .kind = kind, .group = group, .limit = limit, .tile_major = tile_major, .classes = undefined, .count = classes.len, .decode = dec, .kernel = null };
         @memcpy(e.classes[0..classes.len], classes);
         try kernel_cache.append(std.heap.page_allocator, e);
         break :blk &kernel_cache.items[kernel_cache.items.len - 1].kernel;
@@ -1082,18 +1099,41 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
     return .{ .kernel = kernel, .cfg = cfg };
 }
 
-/// The pointer stays valid until the next stage is built.
+const STAGE_MRU_CAP = 8;
+const StageMruEntry = struct { key: FuseKey, stage: FusedStage };
+var stage_mru: [4][STAGE_MRU_CAP]StageMruEntry = undefined;
+var stage_mru_len: [4]usize = @splat(0);
+
+/// The pointer stays valid until the next stage of the same `FuseStage` is built.
 fn stageFor(k_in: FuseKey) !*const FusedStage {
     var k = k_in;
     if (k.nsplit <= 0) k.nsplit = @intCast(kernels.pairSplitCountFor(k.hidden));
-    if (fused_stages.getPtr(k)) |f| return f;
-    const built = try buildStage(std.heap.page_allocator, k);
-    errdefer {
-        _ = mlx.mlx_fast_metal_kernel_free(built.kernel);
-        _ = mlx.mlx_fast_metal_kernel_config_free(built.cfg);
+    const si: usize = @backingInt(k.stage);
+    const mru = &stage_mru[si];
+    const mlen = stage_mru_len[si];
+    for (mru[0..mlen]) |*e| {
+        if (std.meta.eql(e.key, k)) return &e.stage;
     }
-    try fused_stages.put(std.heap.page_allocator, k, built);
-    return fused_stages.getPtr(k).?;
+    const found: FusedStage = if (fused_stages.get(k)) |f| f else blk: {
+        const built = try buildStage(std.heap.page_allocator, k);
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_free(built.kernel);
+            _ = mlx.mlx_fast_metal_kernel_config_free(built.cfg);
+        }
+        try fused_stages.put(std.heap.page_allocator, k, built);
+        break :blk built;
+    };
+    const pos: usize = if (mlen < STAGE_MRU_CAP) blk: {
+        stage_mru_len[si] = mlen + 1;
+        break :blk mlen;
+    } else blk: {
+        // Shift right by 1 so the newest stage lands at slot 0.
+        var j: usize = STAGE_MRU_CAP - 1;
+        while (j > 0) : (j -= 1) mru[j] = mru[j - 1];
+        break :blk 0;
+    };
+    mru[pos] = .{ .key = k, .stage = found };
+    return &mru[pos].stage;
 }
 
 fn applyStage(s: mlx.mlx_stream, f: *const FusedStage, a: []const mlx.mlx_array, b: []const mlx.mlx_array, n_out: usize) !mlx.mlx_vector_array {
@@ -2233,11 +2273,16 @@ pub fn sortAndWindows(s: mlx.mlx_stream, rb: *const Ragged, slots: mlx.mlx_array
     defer _ = mlx.mlx_array_free(p2_arr);
 
     // Pass 1: per-block histograms
-    const c1 = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(c1);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c1, &.{nblocks * stride}, 1, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c1, nblocks * 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c1, 256, 1, 1));
+    const c1_key: SortHistKey = .{ .nblocks = nblocks, .stride = stride };
+    const c1 = sort_hist_cfgs.get(c1_key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{nblocks * stride}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, nblocks * 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        sort_hist_cfgs.put(c1_key, c);
+        break :blk c;
+    };
     const k1 = try kernels.getNamedKernel(&sort_hist_kernel, "sushi_exl3_rg_sort_hist", &.{ "slots", "params" }, &.{"hist"}, rg_kernels.SORT_HIST_SOURCE, "");
     const ov1 = try kernels.applyOuts(s, k1, &.{ slots, p1_arr }, c1, 1);
     defer _ = mlx.mlx_vector_array_free(ov1);
@@ -2245,13 +2290,18 @@ pub fn sortAndWindows(s: mlx.mlx_stream, rb: *const Ragged, slots: mlx.mlx_array
     defer _ = mlx.mlx_array_free(hist);
 
     // Pass 2: prefix scan + window table
-    const c2 = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(c2);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c2, &.{nblocks * stride}, 1, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c2, &.{capacity}, 1, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c2, &.{capacity}, 1, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c2, 512, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c2, 512, 1, 1));
+    const c2_key: SortScanKey = .{ .nblocks = nblocks, .stride = stride, .capacity = capacity };
+    const c2 = sort_scan_cfgs.get(c2_key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{nblocks * stride}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{capacity}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{capacity}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 512, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 512, 1, 1));
+        sort_scan_cfgs.put(c2_key, c);
+        break :blk c;
+    };
     const k2 = try kernels.getNamedKernel(&sort_scan_kernel, "sushi_exl3_rg_sort_scan", &.{ "hist", "meta", "params" }, &.{ "offsets", "starts", "nlives" }, rg_kernels.SORT_SCAN_SOURCE, "");
     const ov2 = try kernels.applyOuts(s, k2, &.{ hist, rb.meta, p2_arr }, c2, 3);
     defer _ = mlx.mlx_vector_array_free(ov2);
@@ -2268,14 +2318,19 @@ pub fn sortAndWindows(s: mlx.mlx_stream, rb: *const Ragged, slots: mlx.mlx_array
     out.w.nlives = try getOut(ov2, 2);
 
     // Pass 3: parallel scatter of sorted, order, inverse, local
-    const c3 = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(c3);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c3, &.{n}, 1, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c3, &.{n}, 1, .int32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c3, &.{n}, 1, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c3, &.{n}, 1, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c3, nblocks * 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c3, 256, 1, 1));
+    const c3_key: SortScatterKey = .{ .n = n, .nblocks = nblocks };
+    const c3 = sort_scatter_cfgs.get(c3_key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{n}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{n}, 1, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{n}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{n}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, nblocks * 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        sort_scatter_cfgs.put(c3_key, c);
+        break :blk c;
+    };
     const k3 = try kernels.getNamedKernel(&sort_scatter_kernel, "sushi_exl3_rg_sort_scatter", &.{ "slots", "offsets", "meta", "params" }, &.{ "sorted", "order", "inverse", "local" }, rg_kernels.SORT_SCATTER_SOURCE, "");
     const ov3 = try kernels.applyOuts(s, k3, &.{ slots, offsets, rb.meta, p1_arr }, c3, 4);
     defer _ = mlx.mlx_vector_array_free(ov3);
@@ -2285,6 +2340,18 @@ pub fn sortAndWindows(s: mlx.mlx_stream, rb: *const Ragged, slots: mlx.mlx_array
     out.w.local = try getOut(ov3, 3);
     return out;
 }
+
+const SortHistKey = struct { nblocks: c_int, stride: c_int };
+const SortScanKey = struct { nblocks: c_int, stride: c_int, capacity: c_int };
+const SortScatterKey = struct { n: c_int, nblocks: c_int };
+const GroupWindowKey = struct { n: c_int, capacity: c_int, e: c_int, win: c_int };
+const CombineKey = struct { rows: c_int, dim: c_int, first: c_int };
+
+var sort_hist_cfgs: kernel_src.CfgCache(SortHistKey, 32) = .{};
+var sort_scan_cfgs: kernel_src.CfgCache(SortScanKey, 32) = .{};
+var sort_scatter_cfgs: kernel_src.CfgCache(SortScatterKey, 32) = .{};
+var group_window_cfgs: kernel_src.CfgCache(GroupWindowKey, 32) = .{};
+var combine_cfgs: kernel_src.CfgCache(CombineKey, 64) = .{};
 
 /// The grid of a launch spreading `n` rows over threadgroups of `e` threads, whole threadgroups.
 pub fn groupWindowGrid(n: c_int, e: c_int) c_int {
@@ -2296,16 +2363,21 @@ pub fn groupWindows(s: mlx.mlx_stream, rb: *const Ragged, sorted: mlx.mlx_array,
     if (rb.experts > PREFILL_MAX_EXPERTS) return error.Exl3RaggedPrefillExperts;
     const per_all = @divTrunc(n + win - 1, win);
     const capacity = @as(c_int, @intCast(rb.count)) * per_all + @as(c_int, @intCast(rb.experts));
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    for (0..2) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{capacity}, 1, .uint32));
-    for (0..2) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{n}, 1, .uint32));
     const e: c_int = @intCast(rb.experts);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, groupWindowGrid(n, e), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, e, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WIN", win));
-    // The expert and group counts of a split bank change per chunk, so they ride in `count`, not the kernel name.
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MAX_EXPERTS", @intCast(PREFILL_MAX_EXPERTS)));
+    const cfg_key: GroupWindowKey = .{ .n = n, .capacity = capacity, .e = e, .win = win };
+    const cfg = group_window_cfgs.get(cfg_key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        for (0..2) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{capacity}, 1, .uint32));
+        for (0..2) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{n}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, groupWindowGrid(n, e), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, e, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "WIN", win));
+        // The expert and group counts of a split bank change per chunk, so they ride in `count`, not the kernel name.
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MAX_EXPERTS", @intCast(PREFILL_MAX_EXPERTS)));
+        group_window_cfgs.put(cfg_key, c);
+        break :blk c;
+    };
     const nn = [2]u32{ @intCast(n), @intCast(rb.count) };
     const count = try host_side.made(mlx.mlx_array_new_data(&nn, &.{2}, 1, .uint32));
     defer _ = mlx.mlx_array_free(count);
@@ -2369,13 +2441,18 @@ fn combine(s: mlx.mlx_stream, planes: []const mlx.mlx_array, sorted: mlx.mlx_arr
             @memcpy(ins[k..][0..rg_kernels.COMBINE_PLANES], PLANE_NAMES[0..rg_kernels.COMBINE_PLANES]);
             break :blk try kernels.getNamedKernel(slot, name.ptr, ins[0 .. k + rg_kernels.COMBINE_PLANES], &.{"y"}, src, "");
         };
-        const cfg = mlx.mlx_fast_metal_kernel_config_new();
-        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, .float16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divExact(sh[1], 4), sh[0], 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(256, @divExact(sh[1], 4)), 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "DIM", sh[1]));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "FIRST", @intCast(first)));
+        const combine_key: CombineKey = .{ .rows = sh[0], .dim = sh[1], .first = @intCast(first) };
+        const cfg = combine_cfgs.get(combine_key) orelse blk: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, sh.ptr, sh.len, .float16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @divExact(sh[1], 4), sh[0], 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, @min(256, @divExact(sh[1], 4)), 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DIM", sh[1]));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "FIRST", @intCast(first)));
+            combine_cfgs.put(combine_key, c);
+            break :blk c;
+        };
         var ins: [rg_kernels.COMBINE_PLANES + 3]mlx.mlx_array = undefined;
         ins[0] = sorted;
         ins[1] = meta;

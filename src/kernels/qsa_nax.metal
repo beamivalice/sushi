@@ -199,10 +199,17 @@ UNROLL for (short i = 0; i < 16; ++i) {
 float max_s[2] = {-FLT_MAX, -FLT_MAX};
 float sum_s[2] = {0.0f, 0.0f};
 
+const int full_steps = nsel / SB;
 auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : complete; };
 int nrow_b[4];
 int ncol_n[2];
-auto fetch = [&](int u0) {
+auto fetch_full = [&](int u0) {
+  UNROLL for (short r = 0; r < 4; ++r) {
+    const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
+    nrow_b[r] = blk[u];
+  }
+};
+auto fetch_tail = [&](int u0) {
   UNROLL for (short r = 0; r < 4; ++r) {
     const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
     nrow_b[r] = u < U ? blk_at(u) : 0;
@@ -212,157 +219,182 @@ auto fetch = [&](int u0) {
     ncol_n[f] = u < nsel ? 4 : (u < U ? ntail : 0);
   }
 };
-fetch(0);
-
-for (int step = 0; step < nsteps; ++step) {
-  uint krow[4];
-  UNROLL for (short r = 0; r < 4; ++r) {
-    krow[r] = uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1));
-  }
-  int nvis[2];
-  UNROLL for (short f = 0; f < 2; ++f) {
-    nvis[f] = ncol_n[f];
-  }
-  if (step + 1 < nsteps) {
-    fetch((step + 1) * SB);
-  }
-
-  auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
-  UNROLL for (short i = 0; i < 16; ++i) {
-    s_ct[i] = 0.0f;
-  }
-  UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
-    const vec<bfloat, 8> qa = *(const device vec<bfloat, 8>*)(qp0 + 32 * jj);
-    const vec<bfloat, 8> qb = r1_ok ? *(const device vec<bfloat, 8>*)(qp1 + 32 * jj) : vec<bfloat, 8>(0);
-    const vec<bfloat, 8> a0 = *(const device vec<bfloat, 8>*)(kb + (krow[0] * skl + 32 * jj));
-    const vec<bfloat, 8> a1 = *(const device vec<bfloat, 8>*)(kb + (krow[1] * skl + 32 * jj));
-    const vec<bfloat, 8> a2 = *(const device vec<bfloat, 8>*)(kb + (krow[2] * skl + 32 * jj));
-    const vec<bfloat, 8> a3 = *(const device vec<bfloat, 8>*)(kb + (krow[3] * skl + 32 * jj));
-    UNROLL for (short j = 0; j < 4; ++j) {
-      qa_ct[j] = qa[j];
-      qa_ct[4 + j] = qb[j];
-      qa_ct[8 + j] = qa[4 + j];
-      qa_ct[12 + j] = qb[4 + j];
-      kb_ct[j] = a0[j];
-      kb_ct[4 + j] = a1[j];
-      kb_ct[8 + j] = a2[j];
-      kb_ct[12 + j] = a3[j];
-      kb_ct[16 + j] = a0[4 + j];
-      kb_ct[20 + j] = a1[4 + j];
-      kb_ct[24 + j] = a2[4 + j];
-      kb_ct[28 + j] = a3[4 + j];
-    }
-    qk_op.run(qa_ct, kb_ct, s_ct);
-  }
-  vec<float, 8> s[2];
-  UNROLL for (short i = 0; i < 8; ++i) {
-    s[0][i] = s_ct[i];
-    s[1][i] = s_ct[8 + i];
-  }
-
-  UNROLL for (short f = 0; f < 2; ++f) {
-    threadgroup float* mine = xchg[dh];
-    const threadgroup float* peer = xchg[1 - dh];
-    UNROLL for (short i = 0; i < 8; ++i) {
-      mine[lane * 8 + i] = s[f][i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    UNROLL for (short i = 0; i < 8; ++i) {
-      s[f][i] += peer[lane * 8 + i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  UNROLL for (short f = 0; f < 2; ++f) {
-    UNROLL for (short j = 0; j < 4; ++j) {
-      const bool ok = j < nvis[f];
-      s[f][j] = ok ? s[f][j] * scale2 : -INFINITY;
-      s[f][4 + j] = ok ? s[f][4 + j] * scale2 : -INFINITY;
-    }
-  }
-  float factor[2];
-  UNROLL for (short i = 0; i < 2; ++i) {
-    float m = -INFINITY;
-    UNROLL for (short f = 0; f < 2; ++f) {
-      m = max(m, max(max(s[f][4 * i], s[f][4 * i + 1]), max(s[f][4 * i + 2], s[f][4 * i + 3])));
-    }
-    m = max(m, simd_shuffle_xor(m, ushort(1)));
-    m = max(m, simd_shuffle_xor(m, ushort(8)));
-    const float new_max = max(max_s[i], m);
-    float rs = 0.0f;
-    UNROLL for (short f = 0; f < 2; ++f) {
-      UNROLL for (short j = 0; j < 4; ++j) {
-        s[f][4 * i + j] = fast::exp2(s[f][4 * i + j] - new_max);
-        rs += s[f][4 * i + j];
-      }
-    }
-    rs += simd_shuffle_xor(rs, ushort(1));
-    rs += simd_shuffle_xor(rs, ushort(8));
-    factor[i] = fast::exp2(max_s[i] - new_max);
-    max_s[i] = new_max;
-    sum_s[i] = sum_s[i] * factor[i] + rs;
-  }
-  if (simd_any(factor[0] != 1.0f || factor[1] != 1.0f)) {
-    UNROLL for (short h = 0; h < 2; ++h) {
-      UNROLL for (short j = 0; j < 4; ++j) {
-        of0[8 * h + j] *= factor[0];
-        of0[8 * h + 4 + j] *= factor[1];
-        of1[8 * h + j] *= factor[0];
-        of1[8 * h + 4 + j] *= factor[1];
-        of2[8 * h + j] *= factor[0];
-        of2[8 * h + 4 + j] *= factor[1];
-        of3[8 * h + j] *= factor[0];
-        of3[8 * h + 4 + j] *= factor[1];
-      }
-    }
-  }
-  UNROLL for (short f = 0; f < 2; ++f) {
-    vec<PT, 8> pc[PV_TERMS];
-    {
-      vec<float, 8> rest = s[f];
-      UNROLL for (short tt = 0; tt < PV_TERMS; ++tt) {
-        UNROLL for (short i = 0; i < 8; ++i) {
-          const PT piece = PT(rest[i]);
-          pc[tt][i] = piece;
-          rest[i] -= float(piece);
-        }
-      }
-    }
-    UNROLL for (short id = 0; id < TDH; id += 2) {
-      const vec<bfloat, 8> ra = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f] * svl + 16 * id));
-      const vec<bfloat, 8> rb = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f + 1] * svl + 16 * id));
-      UNROLL for (short j = 0; j < 4; ++j) {
-        vb_ct[j] = ra[j];
-        vb_ct[4 + j] = rb[j];
-        vb_ct[8 + j] = ra[4 + j];
-        vb_ct[12 + j] = rb[4 + j];
-        if (PV_K == 32) {
-          vb_ct[16 + j] = ra[j];
-          vb_ct[20 + j] = rb[j];
-          vb_ct[24 + j] = ra[4 + j];
-          vb_ct[28 + j] = rb[4 + j];
-        }
-      }
-      UNROLL for (short tt = 0; tt < PV_TERMS; tt += PV_K / 16) {
-        UNROLL for (short i = 0; i < 8; ++i) {
-          pa_ct[i] = pc[tt][i];
-          if (PV_K == 32) {
-            pa_ct[8 + i] = pc[tt + 1][i];
-          }
-        }
-        if (id == 0) {
-          pv_op.run(pa_ct, vb_ct, of0);
-        } else if (id == 2) {
-          pv_op.run(pa_ct, vb_ct, of1);
-        } else if (id == 4) {
-          pv_op.run(pa_ct, vb_ct, of2);
-        } else {
-          pv_op.run(pa_ct, vb_ct, of3);
-        }
-      }
-    }
-  }
+if (full_steps > 0) {
+  fetch_full(0);
+} else if (nsteps > 0) {
+  fetch_tail(0);
 }
+
+#define QSA_NAX_STEP(IS_FULL) \
+  do { \
+    uint krow[4]; \
+    UNROLL for (short r = 0; r < 4; ++r) { \
+      krow[r] = (IS_FULL) ? uint(nrow_b[r] * 4 + (fm & 3)) : uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1)); \
+    } \
+    int nvis[2]; \
+    if (!(IS_FULL)) { \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        nvis[f] = ncol_n[f]; \
+      } \
+    } \
+    if (IS_FULL) { \
+      if (step + 1 < full_steps) { \
+        fetch_full((step + 1) * SB); \
+      } else if (step + 1 < nsteps) { \
+        fetch_tail((step + 1) * SB); \
+      } \
+    } else if (step + 1 < nsteps) { \
+      fetch_tail((step + 1) * SB); \
+    } \
+    auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>(); \
+    UNROLL for (short i = 0; i < 16; ++i) { \
+      s_ct[i] = 0.0f; \
+    } \
+    UNROLL for (short jj = 0; jj < TDH / 2; ++jj) { \
+      const vec<bfloat, 8> qa = *(const device vec<bfloat, 8>*)(qp0 + 32 * jj); \
+      const vec<bfloat, 8> qb = r1_ok ? *(const device vec<bfloat, 8>*)(qp1 + 32 * jj) : vec<bfloat, 8>(0); \
+      const vec<bfloat, 8> a0 = *(const device vec<bfloat, 8>*)(kb + (krow[0] * skl + 32 * jj)); \
+      const vec<bfloat, 8> a1 = *(const device vec<bfloat, 8>*)(kb + (krow[1] * skl + 32 * jj)); \
+      const vec<bfloat, 8> a2 = *(const device vec<bfloat, 8>*)(kb + (krow[2] * skl + 32 * jj)); \
+      const vec<bfloat, 8> a3 = *(const device vec<bfloat, 8>*)(kb + (krow[3] * skl + 32 * jj)); \
+      UNROLL for (short j = 0; j < 4; ++j) { \
+        qa_ct[j] = qa[j]; \
+        qa_ct[4 + j] = qb[j]; \
+        qa_ct[8 + j] = qa[4 + j]; \
+        qa_ct[12 + j] = qb[4 + j]; \
+        kb_ct[j] = a0[j]; \
+        kb_ct[4 + j] = a1[j]; \
+        kb_ct[8 + j] = a2[j]; \
+        kb_ct[12 + j] = a3[j]; \
+        kb_ct[16 + j] = a0[4 + j]; \
+        kb_ct[20 + j] = a1[4 + j]; \
+        kb_ct[24 + j] = a2[4 + j]; \
+        kb_ct[28 + j] = a3[4 + j]; \
+      } \
+      qk_op.run(qa_ct, kb_ct, s_ct); \
+    } \
+    vec<float, 8> s[2]; \
+    UNROLL for (short i = 0; i < 8; ++i) { \
+      s[0][i] = s_ct[i]; \
+      s[1][i] = s_ct[8 + i]; \
+    } \
+    UNROLL for (short f = 0; f < 2; ++f) { \
+      threadgroup float* mine = xchg[dh]; \
+      const threadgroup float* peer = xchg[1 - dh]; \
+      UNROLL for (short i = 0; i < 8; ++i) { \
+        mine[lane * 8 + i] = s[f][i]; \
+      } \
+      threadgroup_barrier(mem_flags::mem_threadgroup); \
+      UNROLL for (short i = 0; i < 8; ++i) { \
+        s[f][i] += peer[lane * 8 + i]; \
+      } \
+      threadgroup_barrier(mem_flags::mem_threadgroup); \
+    } \
+    if (IS_FULL) { \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        s[f] *= scale2; \
+      } \
+    } else { \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        UNROLL for (short j = 0; j < 4; ++j) { \
+          const bool ok = j < nvis[f]; \
+          s[f][j] = ok ? s[f][j] * scale2 : -INFINITY; \
+          s[f][4 + j] = ok ? s[f][4 + j] * scale2 : -INFINITY; \
+        } \
+      } \
+    } \
+    float factor[2]; \
+    UNROLL for (short i = 0; i < 2; ++i) { \
+      float m = -INFINITY; \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        m = max(m, max(max(s[f][4 * i], s[f][4 * i + 1]), max(s[f][4 * i + 2], s[f][4 * i + 3]))); \
+      } \
+      m = max(m, simd_shuffle_xor(m, ushort(1))); \
+      m = max(m, simd_shuffle_xor(m, ushort(8))); \
+      const float new_max = max(max_s[i], m); \
+      float rs = 0.0f; \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        UNROLL for (short j = 0; j < 4; ++j) { \
+          s[f][4 * i + j] = fast::exp2(s[f][4 * i + j] - new_max); \
+          rs += s[f][4 * i + j]; \
+        } \
+      } \
+      rs += simd_shuffle_xor(rs, ushort(1)); \
+      rs += simd_shuffle_xor(rs, ushort(8)); \
+      factor[i] = fast::exp2(max_s[i] - new_max); \
+      max_s[i] = new_max; \
+      sum_s[i] = sum_s[i] * factor[i] + rs; \
+    } \
+    if (simd_any(factor[0] != 1.0f || factor[1] != 1.0f)) { \
+      UNROLL for (short h = 0; h < 2; ++h) { \
+        UNROLL for (short j = 0; j < 4; ++j) { \
+          of0[8 * h + j] *= factor[0]; \
+          of0[8 * h + 4 + j] *= factor[1]; \
+          of1[8 * h + j] *= factor[0]; \
+          of1[8 * h + 4 + j] *= factor[1]; \
+          of2[8 * h + j] *= factor[0]; \
+          of2[8 * h + 4 + j] *= factor[1]; \
+          of3[8 * h + j] *= factor[0]; \
+          of3[8 * h + 4 + j] *= factor[1]; \
+        } \
+      } \
+    } \
+    UNROLL for (short f = 0; f < 2; ++f) { \
+      vec<PT, 8> pc[PV_TERMS]; \
+      { \
+        vec<float, 8> rest = s[f]; \
+        UNROLL for (short tt = 0; tt < PV_TERMS; ++tt) { \
+          UNROLL for (short i = 0; i < 8; ++i) { \
+            const PT piece = PT(rest[i]); \
+            pc[tt][i] = piece; \
+            rest[i] -= float(piece); \
+          } \
+        } \
+      } \
+      UNROLL for (short id = 0; id < TDH; id += 2) { \
+        const vec<bfloat, 8> ra = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f] * svl + 16 * id)); \
+        const vec<bfloat, 8> rb = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f + 1] * svl + 16 * id)); \
+        UNROLL for (short j = 0; j < 4; ++j) { \
+          vb_ct[j] = ra[j]; \
+          vb_ct[4 + j] = rb[j]; \
+          vb_ct[8 + j] = ra[4 + j]; \
+          vb_ct[12 + j] = rb[4 + j]; \
+          if (PV_K == 32) { \
+            vb_ct[16 + j] = ra[j]; \
+            vb_ct[20 + j] = rb[j]; \
+            vb_ct[24 + j] = ra[4 + j]; \
+            vb_ct[28 + j] = rb[4 + j]; \
+          } \
+        } \
+        UNROLL for (short tt = 0; tt < PV_TERMS; tt += PV_K / 16) { \
+          UNROLL for (short i = 0; i < 8; ++i) { \
+            pa_ct[i] = pc[tt][i]; \
+            if (PV_K == 32) { \
+              pa_ct[8 + i] = pc[tt + 1][i]; \
+            } \
+          } \
+          if (id == 0) { \
+            pv_op.run(pa_ct, vb_ct, of0); \
+          } else if (id == 2) { \
+            pv_op.run(pa_ct, vb_ct, of1); \
+          } else if (id == 4) { \
+            pv_op.run(pa_ct, vb_ct, of2); \
+          } else { \
+            pv_op.run(pa_ct, vb_ct, of3); \
+          } \
+        } \
+      } \
+    } \
+  } while (0)
+
+// Peeled interior loop: every block u < full_steps * SB <= nsel has 4 valid keys strictly < kL.
+for (int step = 0; step < full_steps; ++step) {
+  QSA_NAX_STEP(1);
+}
+for (int step = full_steps; step < nsteps; ++step) {
+  QSA_NAX_STEP(0);
+}
+#undef QSA_NAX_STEP
 
 UNROLL for (short i = 0; i < 2; ++i) {
   if (i == 1 && !r1_ok) {

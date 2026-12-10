@@ -1,6 +1,8 @@
 //! Exact mHC coefficients for 1-8 rows: one uniform SIMD32 subgroup per row.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const metal_def = @import("../metal_def.zig");
+const side_cache = @import("sushi_exl3").side_cache;
 const Arr = mlx.mlx_array;
 const Result = @import("glm5_next.zig").HcResult;
 const Ops = @import("glm5_model.zig").Ops;
@@ -97,6 +99,21 @@ pub fn collapse(x: Arr, mixes: Arr, scale: Arr, base: Arr, iters: c_int, epsilon
 pub fn collapseNormalized(x: Arr, mixes: Arr, scale: Arr, base: Arr, iters: c_int, epsilon: f32, s: mlx.mlx_stream, norm: Norm) !?Result {
     return run(x, mixes, scale, base, iters, epsilon, s, norm);
 }
+var collapse_cfgs: metal_def.CfgCache = .{};
+var collapse_eps_cache: side_cache.SideCache(u32, 4) = .{};
+
+const ScalarRef = struct { arr: Arr, owned: bool };
+
+fn getCollapseEps(s: mlx.mlx_stream, epsilon: f32) !ScalarRef {
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    const key: u32 = @bitCast(epsilon);
+    if (collapse_eps_cache.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
+    if (mlx.engine.dryOn()) return .{ .arr = mlx.mlx_array_new_float(epsilon), .owned = true };
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    return .{ .arr = try collapse_eps_cache.put(side, key, mlx.mlx_array_new_float(epsilon)), .owned = false };
+}
+
 fn run(x: Arr, mixes: Arr, scale: Arr, base: Arr, iters: c_int, epsilon: f32, s: mlx.mlx_stream, norm: ?Norm) !?Result {
     if (!mlx.streamIsGpu(s)) return null;
     for ([_]Arr{ x, mixes, scale, base }) |a| if (a.ctx == null) return null;
@@ -118,28 +135,33 @@ fn run(x: Arr, mixes: Arr, scale: Arr, base: Arr, iters: c_int, epsilon: f32, s:
         if (k.ctx == null) return error.MetalKernelCompileFailed;
         kernel.* = k;
     }
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const rows = mlx.getShape(x)[1];
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, rows, 4096 }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, rows, 4 }, 3, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, rows, 4, 4 }, 4, .float32));
-    const threads: c_int = if (norm != null) 1024 else 256;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, rows * threads, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, threads, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OutT", .bfloat16));
-    const eps = mlx.mlx_array_new_float(epsilon);
-    defer _ = mlx.mlx_array_free(eps);
-    const norm_eps = if (norm) |n| mlx.mlx_array_new_float(n.epsilon) else Arr{ .ctx = null };
-    defer if (norm_eps.ctx != null) {
-        _ = mlx.mlx_array_free(norm_eps);
+    const threads: usize = if (norm != null) 1024 else 256;
+    const s0 = [_]c_int{ 1, rows, 4096 };
+    const s1 = [_]c_int{ 1, rows, 4 };
+    const s2 = [_]c_int{ 1, rows, 4, 4 };
+    const acq = try collapse_cfgs.acquire(
+        &.{ .{ .shape = &s0, .dt = .bfloat16 }, .{ .shape = &s1, .dt = .float32 }, .{ .shape = &s2, .dt = .float32 } },
+        .{ @as(usize, @intCast(rows)) * threads, 1, 1 },
+        .{ threads, 1, 1 },
+        &.{},
+        &.{.{ .name = "OutT", .dt = .bfloat16 }},
+    );
+    defer acq.release();
+    const eps = try getCollapseEps(s, epsilon);
+    defer if (eps.owned) {
+        _ = mlx.mlx_array_free(eps.arr);
     };
-    const arrays = [_]Arr{ x, mixes, scale, base, eps, if (norm) |n| n.weight else x, norm_eps };
+    const norm_eps = if (norm) |n| try getCollapseEps(s, n.epsilon) else ScalarRef{ .arr = .{ .ctx = null }, .owned = false };
+    defer if (norm_eps.owned) {
+        _ = mlx.mlx_array_free(norm_eps.arr);
+    };
+    const arrays = [_]Arr{ x, mixes, scale, base, eps.arr, if (norm) |n| n.weight else x, norm_eps.arr };
     const inputs = mlx.mlx_vector_array_new_data(&arrays, if (norm != null) 7 else 5);
     defer _ = mlx.mlx_vector_array_free(inputs);
     var outputs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, kernel.*.?, inputs, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, kernel.*.?, inputs, acq.cfg, s));
     if (mlx.mlx_vector_array_size(outputs) != 3) return error.MetalKernelBadOutputCount;
     var result = Result{ .mixed = mlx.mlx_array_new(), .post = mlx.mlx_array_new(), .comb = mlx.mlx_array_new() };
     errdefer result.deinit();

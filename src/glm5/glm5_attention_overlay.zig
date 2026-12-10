@@ -1,6 +1,7 @@
 //! Verification-only latent prefix plus at most `max_rows` ancestry rows.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const metal_def = @import("../metal_def.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const Ops = @import("glm5_model.zig").Ops;
 const latent_store = @import("glm5_latent.zig");
@@ -78,18 +79,23 @@ pub const Partials = struct {
         _ = mlx.mlx_array_free(self.stats);
     }
 };
+var partials_cfgs: metal_def.CfgCache = .{};
+
 pub fn partials(q: Arr, view: View, ids: Arr, offset: Arr, length: Arr, scale: Arr, splits: c_int, selected: bool, s: mlx.mlx_stream) !Partials {
     try view.validate(q);
     var ops = Ops{ .s = s };
     defer ops.deinit();
     const sh = mlx.getShape(q);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ sh[0], sh[1], splits, sh[2] }, 4, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ sh[0], sh[1], splits, 2 }, 4, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, sh[1], sh[0] * splits));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
-    for ([_][*:0]const u8{ "H", "D", "SPLITS", "SELECTED" }, [_]c_int{ sh[1], sh[2], splits, @intFromBool(selected) }) |name, value| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, name, value));
+    const p_sh = [_]c_int{ sh[0], sh[1], splits, sh[2] };
+    const st_sh = [_]c_int{ sh[0], sh[1], splits, 2 };
+    const acq = try partials_cfgs.acquire(
+        &.{ .{ .shape = &p_sh, .dt = .float32 }, .{ .shape = &st_sh, .dt = .float32 } },
+        .{ 32, @intCast(sh[1]), @intCast(sh[0] * splits) },
+        .{ 32, 1, 1 },
+        &.{ .{ .name = "H", .v = sh[1] }, .{ .name = "D", .v = sh[2] }, .{ .name = "SPLITS", .v = splits }, .{ .name = "SELECTED", .v = @intFromBool(selected) } },
+        &.{},
+    );
+    defer acq.release();
     const cache = view.storage();
     const quantized = cache.quantized();
     const bits = cache.bits();
@@ -116,7 +122,7 @@ pub fn partials(q: Arr, view: View, ids: Arr, offset: Arr, length: Arr, scale: A
     defer _ = mlx.mlx_vector_array_free(inputs);
     var outputs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, slot.*.?, inputs, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, slot.*.?, inputs, acq.cfg, s));
     const pa = try ops.slot();
     const st = try ops.slot();
     try mlx.check(mlx.mlx_vector_array_get(pa, outputs, 0));

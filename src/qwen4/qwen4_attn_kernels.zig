@@ -624,6 +624,45 @@ fn getAttnGateInt8Kernel() !mlx.mlx_fast_metal_kernel {
 /// Fused `[B, H, S, D]` transpose (+ optional sigmoid output gate) -> `PreQuantActivation` `(xq, xs)`
 /// for `fa.o`. When `gated` is true, prefers packed `q_gate_r` (`[B, S, H, 2*D]`) if supplied to avoid
 /// copying a strided split `gate` view; otherwise reads `gate` (`[B, S, H, D]`). Returns null when ineligible.
+const AttnGateInt8CfgKey = struct {
+    rpad: c_int,
+    k: c_int,
+    kg: c_int,
+    tx: c_int,
+    heads: c_int,
+    hd: c_int,
+    gate_mode: c_int,
+    gs_c: c_int,
+    with_qsum: bool,
+};
+var attn_gate_int8_cfgs = QsaCfgCache(AttnGateInt8CfgKey, 1){};
+
+fn getAttnGateInt8Cfg(key: AttnGateInt8CfgKey) !mlx.mlx_fast_metal_kernel_config {
+    if (attn_gate_int8_cfgs.get(key)) |hit| return hit[0];
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    if (key.with_qsum) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ key.rpad, key.k }, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ key.rpad, 2 * key.kg }, 2, .float32));
+    } else {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, key.rpad, key.k }, 3, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, key.rpad, key.kg }, 3, .float32));
+    }
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, key.tx, key.rpad, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(key.tx, 256), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+    const ints = .{
+        .{ "H", key.heads },
+        .{ "D", key.hd },
+        .{ "GATED", key.gate_mode },
+        .{ "GS", key.gs_c },
+        .{ "WITH_QSUM", @as(c_int, @intFromBool(key.with_qsum)) },
+    };
+    inline for (ints) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+    attn_gate_int8_cfgs.put(key, .{cfg});
+    return cfg;
+}
+
 pub fn attnGatePreQuant(
     s: mlx.mlx_stream,
     attn_out: mlx.mlx_array,
@@ -678,26 +717,17 @@ pub fn attnGatePreQuant(
     const kg: c_int = @divExact(k, gs_c);
     const tx: c_int = std.math.cast(c_int, @divTrunc(@as(i64, @divExact(k, 8)) + 31, 32) * 32) orelse return null;
 
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    if (with_qsum) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, k }, 2, .int8));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, 2 * kg }, 2, .float32));
-    } else {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rpad, k }, 3, .int8));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rpad, kg }, 3, .float32));
-    }
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tx, rpad, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(tx, 256), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
-    const ints = .{
-        .{ "H", heads },
-        .{ "D", hd },
-        .{ "GATED", gate_mode },
-        .{ "GS", gs_c },
-        .{ "WITH_QSUM", @as(c_int, @intFromBool(with_qsum)) },
-    };
-    inline for (ints) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+    const cfg = try getAttnGateInt8Cfg(.{
+        .rpad = rpad,
+        .k = k,
+        .kg = kg,
+        .tx = tx,
+        .heads = heads,
+        .hd = hd,
+        .gate_mode = gate_mode,
+        .gs_c = gs_c,
+        .with_qsum = with_qsum,
+    });
 
     const kernel = try getAttnGateInt8Kernel();
     const sigtab = if (gate_mode != 0) try hc_prefill.sigmoidTable(s) else attn_out;

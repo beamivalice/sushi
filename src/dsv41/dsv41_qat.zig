@@ -3,6 +3,7 @@
 //! and rotary tables (`precompute_freqs_cis`) with the rotation itself.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const metal_def = @import("../metal_def.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const A = sc_mod.A;
 const Scope = sc_mod.Scope;
@@ -66,6 +67,7 @@ pub const QAT_SOURCE: [:0]const u8 =
 ;
 
 var qat_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var qat_cfgs: metal_def.CfgCache = .{};
 
 pub fn kernelNew(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, inputs: []const [*:0]const u8, outputs: []const [*:0]const u8, source: [:0]const u8, header: [:0]const u8) !mlx.mlx_fast_metal_kernel {
     if (slot.*) |k| return k;
@@ -111,17 +113,17 @@ pub fn qat(sc: *Scope, x: A, mode: Qat, group: usize) !A {
     const k = try kernelNew(&qat_kernel, "dsv41_qat", &.{"x"}, &.{"y"}, QAT_SOURCE, QAT_HEADER);
     const dt = mlx.mlx_array_dtype(x);
     const ng = n / group;
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const sh = mlx.getShape(x);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(ng), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(@min(ng, 256)), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "G", ci(group)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MODE", @intFromEnum(mode)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    const acq = try qat_cfgs.acquire(
+        &.{.{ .shape = sh, .dt = dt }},
+        .{ ng, 1, 1 },
+        .{ @min(ng, 256), 1, 1 },
+        &.{ .{ .name = "G", .v = ci(group) }, .{ .name = "MODE", .v = @backingInt(mode) } },
+        &.{.{ .name = "T", .dt = dt }},
+    );
+    defer acq.release();
     var o: [1]A = undefined;
-    try applyKernel(sc, k, &.{x}, cfg, &o);
+    try applyKernel(sc, k, &.{x}, acq.cfg, &o);
     return o[0];
 }
 
@@ -257,7 +259,9 @@ pub const UNPACK_SOURCE: [:0]const u8 =
 ;
 
 var pack_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var pack_cfgs: metal_def.CfgCache = .{};
 var unpack_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var unpack_cfgs: metal_def.CfgCache = .{};
 
 pub fn packMode(mode: Qat) c_int {
     return switch (mode) {
@@ -274,16 +278,18 @@ pub fn packFp4(sc: *Scope, x: A, mode: Qat, group: usize) !Packed {
     std.debug.assert(w % group == 0 and group % 2 == 0);
     const k = try kernelNew(&pack_kernel, "dsv41_pack_fp4", &.{"x"}, &.{ "codes", "scales" }, PACK_SOURCE, PACK_HEADER);
     const ng = n * w / group;
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(n), ci(w / 2) }, 2, .uint8));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(n), ci(w / group) }, 2, .uint8));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(@max(ng, 1)), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(@min(@max(ng, 1), 256)), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "G", ci(group)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MODE", packMode(mode)));
+    const s_codes = [_]c_int{ ci(n), ci(w / 2) };
+    const s_scales = [_]c_int{ ci(n), ci(w / group) };
+    const acq = try pack_cfgs.acquire(
+        &.{ .{ .shape = &s_codes, .dt = .uint8 }, .{ .shape = &s_scales, .dt = .uint8 } },
+        .{ @max(ng, 1), 1, 1 },
+        .{ @min(@max(ng, 1), 256), 1, 1 },
+        &.{ .{ .name = "G", .v = ci(group) }, .{ .name = "MODE", .v = packMode(mode) } },
+        &.{},
+    );
+    defer acq.release();
     var o: [2]A = undefined;
-    try applyKernel(sc, k, &.{x}, cfg, &o);
+    try applyKernel(sc, k, &.{x}, acq.cfg, &o);
     return .{ .codes = o[0], .scales = o[1] };
 }
 
@@ -292,16 +298,17 @@ pub fn unpackFp4(sc: *Scope, p: Packed, mode: Qat, group: usize, dt: mlx.mlx_dty
     const n = dim(p.codes, 0);
     const w = dim(p.codes, 1) * 2;
     const k = try kernelNew(&unpack_kernel, "dsv41_unpack_fp4", &.{ "codes", "scales" }, &.{"y"}, UNPACK_SOURCE, PACK_HEADER);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(n), ci(w) }, 2, dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(@max(n * w, 1)), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "G", ci(group)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MODE", packMode(mode)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    const s_out = [_]c_int{ ci(n), ci(w) };
+    const acq = try unpack_cfgs.acquire(
+        &.{.{ .shape = &s_out, .dt = dt }},
+        .{ @max(n * w, 1), 1, 1 },
+        .{ 256, 1, 1 },
+        &.{ .{ .name = "G", .v = ci(group) }, .{ .name = "MODE", .v = packMode(mode) } },
+        &.{.{ .name = "T", .dt = dt }},
+    );
+    defer acq.release();
     var o: [1]A = undefined;
-    try applyKernel(sc, k, &.{ p.codes, p.scales }, cfg, &o);
+    try applyKernel(sc, k, &.{ p.codes, p.scales }, acq.cfg, &o);
     return o[0];
 }
 
@@ -331,6 +338,7 @@ pub const UNPACK_PICKS_SOURCE: [:0]const u8 =
 ;
 
 var unpack_picks_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var unpack_picks_cfgs: metal_def.CfgCache = .{};
 
 pub const UnpackedPicks = struct { rows: A, ids: A };
 
@@ -341,18 +349,18 @@ pub fn unpackPicks(sc: *Scope, codes: A, scales: A, topk: A, mode: Qat, group: u
     const w = dim(codes, 1) * 2;
     std.debug.assert(w % 8 == 0 and group % 8 == 0);
     const k = try kernelNew(&unpack_picks_kernel, "dsv41_unpack_picks", &.{ "codes", "scales", "topk" }, &.{ "y", "ids" }, UNPACK_PICKS_SOURCE, PACK_HEADER);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(n), ci(w) }, 2, dt));
+    const s_y = [_]c_int{ ci(n), ci(w) };
     const sh = mlx.getShape(topk);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, .int32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(@max(n * w / 8, 1)), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "G", ci(group)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MODE", packMode(mode)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    const acq = try unpack_picks_cfgs.acquire(
+        &.{ .{ .shape = &s_y, .dt = dt }, .{ .shape = sh, .dt = .int32 } },
+        .{ @max(n * w / 8, 1), 1, 1 },
+        .{ 256, 1, 1 },
+        &.{ .{ .name = "G", .v = ci(group) }, .{ .name = "MODE", .v = packMode(mode) } },
+        &.{.{ .name = "T", .dt = dt }},
+    );
+    defer acq.release();
     var o: [2]A = undefined;
-    try applyKernel(sc, k, &.{ codes, scales, topk }, cfg, &o);
+    try applyKernel(sc, k, &.{ codes, scales, topk }, acq.cfg, &o);
     return .{ .rows = o[0], .ids = o[1] };
 }
 
@@ -399,6 +407,18 @@ pub const HC_SPLIT_SOURCE: [:0]const u8 =
 ;
 
 var hc_split_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var hc_split_cfgs: metal_def.CfgCache = .{};
+var hc_split_eps: @import("sushi_exl3").side_cache.SideCache(u32, 4) = .{};
+
+fn getHcSplitEps(sc: *Scope, eps: f32) !A {
+    const side: u1 = @intFromBool(mlx.engine.isStream(sc.s));
+    const key: u32 = @bitCast(eps);
+    if (hc_split_eps.get(side, key)) |arr| return arr;
+    if (mlx.engine.dryOn()) return sc.floats(&.{eps}, &.{1});
+    const scope = mlx.engine.enter(sc.s);
+    defer scope.end();
+    return hc_split_eps.put(side, key, mlx.mlx_array_new_data(&eps, &[_]c_int{1}, 1, .float32));
+}
 
 pub const Split = struct { pre: A, post: A, comb: A };
 
@@ -427,16 +447,18 @@ pub fn hcSplit(sc: *Scope, mixes: A, scale: A, base: A, iters: u32, eps: f32) !S
     if (!mlx.streamIsGpu(sc.s)) return hcSplitOps(sc, mixes, scale, base, iters, eps);
     const rows = dim(mixes, 0);
     const k = try kernelNew(&hc_split_kernel, "dsv41_hc_split", &.{ "mixes", "scale", "base", "eps" }, &.{ "pre", "post", "comb" }, HC_SPLIT_SOURCE, "");
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), 4 }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), 4 }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), 4, 4 }, 3, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(rows), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(@min(rows, 64)), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ITERS", @intCast(iters)));
+    const s2 = [_]c_int{ ci(rows), 4 };
+    const s3 = [_]c_int{ ci(rows), 4, 4 };
+    const acq = try hc_split_cfgs.acquire(
+        &.{ .{ .shape = &s2, .dt = .float32 }, .{ .shape = &s2, .dt = .float32 }, .{ .shape = &s3, .dt = .float32 } },
+        .{ rows, 1, 1 },
+        .{ @min(rows, 64), 1, 1 },
+        &.{.{ .name = "ITERS", .v = @intCast(iters) }},
+        &.{},
+    );
+    defer acq.release();
     var o: [3]A = undefined;
-    try applyKernel(sc, k, &.{ mixes, scale, base, try sc.floats(&.{eps}, &.{1}) }, cfg, &o);
+    try applyKernel(sc, k, &.{ mixes, scale, base, try getHcSplitEps(sc, eps) }, acq.cfg, &o);
     return .{ .pre = o[0], .post = o[1], .comb = o[2] };
 }
 
