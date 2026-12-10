@@ -259,7 +259,7 @@ pub fn warmup(xfm: Model) !void {
         @import("../log.zig").info("[warm] qwen4 trunk warmup skipped: the manifest holds all trunk pipelines\n", .{});
         return;
     };
-    if (on_engine and mlx.engine.isStream(xfm.s) and try qwen4_plan.warmTrunkDry(xfm)) {
+    if (on_engine and mlx.engine.isStream(xfm.s) and try qwen4_plan.warmTrunkDry(xfm, kv)) {
         if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("qwen4 trunk warm", &mk);
         return;
     }

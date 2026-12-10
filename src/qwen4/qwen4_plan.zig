@@ -216,6 +216,9 @@ const DrySlot = struct {
                     freeAndNull(&e.conv_state);
                     freeAndNull(&e.ssm_state);
                     freeAndNull(&e.aux_state);
+                    e.conv_turn = 0;
+                    e.ssm_turn = 0;
+                    e.ple_turn = 0;
                     e.initialized = false;
                     e.ple_prev_valid = false;
                     if (n > 0) {
@@ -274,6 +277,9 @@ const DrySlot = struct {
                             ssm_cache.ssmFreeSpecCapture(xe);
                             freeAndNull(&xe.conv_state);
                             freeAndNull(&xe.ssm_state);
+                            xe.conv_turn = 0;
+                            xe.ssm_turn = 0;
+                            xe.ple_turn = 0;
                             xe.initialized = false;
                             if (n > 0) {
                                 xe.initialized = true;
@@ -749,7 +755,7 @@ const DryWarmSession = struct {
     gpa: std.mem.Allocator,
     old_offset: usize,
     saved_fixed: Plans.FixedSnapshot,
-    prev_dry_logits_cap: c_int,
+    prev_dry_logits_cap: ?c_int,
     slots: [MAX_BATCH_ROWS]*DrySlot = undefined,
     slots_made: usize = 0,
     id_data_buf: []i32 = &.{},
@@ -764,6 +770,7 @@ const DryWarmSession = struct {
         const saved_fixed = p.takeFixedSnapshot();
         const prev_dry_logits_cap = qwen4_plan_exec.dry_logits_cap;
         qwen4_plan_exec.dry_logits_cap = saved_fixed.logits_rows;
+        @import("../forward_diag.zig").moe_dump_warmup_depth += 1;
 
         var self: DryWarmSession = .{
             .xfm = xfm,
@@ -810,6 +817,7 @@ const DryWarmSession = struct {
         self.xfm.moe_seq_offset = self.old_offset;
         self.run_stage.deinit();
         self.prep_stage.deinit();
+        @import("../forward_diag.zig").moe_dump_warmup_depth -= 1;
     }
 
     fn runProbe(self: *DryWarmSession, probe: Probe) !void {
@@ -1010,10 +1018,11 @@ pub fn coveringWarmWideWidths(
 }
 
 /// Cooler-only dry trunk warmup (`[1, 1]` decode + `[1, 8]` prefill) on D97 planned loads.
-/// Returns `false` on MLX loads, non-planned loads, TP, or after `core.sealed`, leaving MLX untouched.
-pub fn warmTrunkDry(xfm: *Trunk) !bool {
+/// Returns `false` on MLX loads, non-planned loads, mismatched KV config, TP, or after `core.sealed`.
+pub fn warmTrunkDry(xfm: *Trunk, kv: KVQuantConfig) !bool {
     const p = dryWarmEligible(xfm) orelse return false;
     if (p.reach == 0) return false;
+    if (!std.meta.eql(kv, p.kv) or !std.meta.eql(xfm.cache.config, p.kv)) return false;
     @import("qwen4_qsa_attn.zig").warmQsaEnvCaches();
     if (xfm.arch_state.qwen4.loop) |lp| if (lp.isActive()) {
         try lp.warmPipelines(xfm.s, if (xfm.arch_state.qwen4.stream_f32) .float32 else .bfloat16);
@@ -1093,12 +1102,22 @@ pub fn warmSpecVerifyDry(xfm: *Trunk, max_width: u32, kv_config: KVQuantConfig) 
                 const seq_lim = @min(per_row_cap + 1, p.reach);
                 if (seq_lim >= 2) {
                     for (2..seq_lim + 1) |seq| {
+                        const n_short = @min(prefill_rows, p.reach -| seq);
                         try session.runProbe(.{
                             .kind = .verify_rows,
                             .rows = seq,
                             .batch_n = n,
-                            .n = p.reach -| seq,
+                            .n = n_short,
                         });
+                        const n_deep = p.reach -| seq;
+                        if (n_deep != n_short) {
+                            try session.runProbe(.{
+                                .kind = .verify_rows,
+                                .rows = seq,
+                                .batch_n = n,
+                                .n = n_deep,
+                            });
+                        }
                     }
                 }
             }
@@ -1139,7 +1158,11 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
 
     const made0 = core.pipelines;
     const t0 = @import("../load_clock.zig").now();
-    var session = try DryWarmSession.init(xfm, p, xfm.allocator, wide_chunk);
+    const session_max_rows: usize = @min(
+        p.reach,
+        @max(wide_chunk, @max(mtp_mod.MAX_DEPTH + 2, @import("qwen4_gdn.zig").maxSpecVerifyRowsFor(cfg))),
+    );
+    var session = try DryWarmSession.init(xfm, p, xfm.allocator, session_max_rows);
     defer session.deinit();
 
     const narrow_max: usize = @as(usize, @import("../sampler_draw.zig").max_rows) * 2 + 1;
@@ -1152,10 +1175,11 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
     //    past QSA budget), plus key QSA/GDN leftover and budget-straddle depths.
     for (1..narrow_cap + 1) |r| {
         const k: ProbeKind = if (r == 1) .decode else .wide;
-        try session.runProbe(.{ .kind = k, .rows = r, .n = 0, .skip_lm_head = false });
+        const cap_h = p.has_mtp and r > 1;
+        try session.runProbe(.{ .kind = k, .rows = r, .n = 0, .skip_lm_head = false, .capture_hidden = cap_h, .capture_hidden_all = cap_h });
         const n_deep = p.reach -| r;
         if (n_deep > 0) {
-            try session.runProbe(.{ .kind = k, .rows = r, .n = n_deep, .skip_lm_head = false });
+            try session.runProbe(.{ .kind = k, .rows = r, .n = n_deep, .skip_lm_head = false, .capture_hidden = cap_h, .capture_hidden_all = cap_h });
         }
         if (r == 1 or r == 2 or r == fused_min_q or r == narrow_cap) {
             const bounds = [_]usize{
@@ -1172,7 +1196,7 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
                     break;
                 };
                 if (dup) continue;
-                try session.runProbe(.{ .kind = k, .rows = r, .n = bn, .skip_lm_head = false });
+                try session.runProbe(.{ .kind = k, .rows = r, .n = bn, .skip_lm_head = false, .capture_hidden = cap_h, .capture_hidden_all = cap_h });
             }
         }
     }
@@ -1322,16 +1346,41 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
         }
     }
     if (p.has_mtp) {
-        try session.runProbe(.{ .kind = .mtp_history, .rows = wide_chunk, .n = 0 });
-        if (p.reach > wide_chunk) {
-            try session.runProbe(.{ .kind = .mtp_history, .rows = wide_chunk, .n = p.reach -| wide_chunk });
-        }
-        if (beside_use > 0 and beside_use != wide_chunk) {
-            try session.runProbe(.{ .kind = .mtp_history, .rows = beside_use, .n = p.reach -| beside_use });
+        // Cover dense-KV QSA split-K (`S=2`, `3..4`, `5..15`), `FUSED256_MIN_Q_LEN=16`, MTP-only MoE
+        // width cliffs (`2..17`, `33`, `40`, `41`, `64`, `99`, `100`, `127`, `128`), `beside`, `wide_chunk`,
+        // and pre-threshold INT8 NAX widths at both cold (`n = 0`) and deep (`reach - r`) contexts.
+        const mtp_narrow_lim: usize = @min(@as(usize, 17), wide_chunk);
+        if (mtp_narrow_lim >= 2) {
+            for (2..mtp_narrow_lim + 1) |mr| {
+                try session.runProbe(.{ .kind = .mtp_history, .rows = mr, .n = 0 });
+                const n_deep = p.reach -| mr;
+                if (n_deep > 0) try session.runProbe(.{ .kind = .mtp_history, .rows = mr, .n = n_deep });
+            }
         }
         var mtp_pre_buf: [3]usize = undefined;
-        for (mtpPreThresholdWidths(wctx.r_use, wctx.span_lm, wctx.nax_avail, wctx.affine_on, wctx.fp8_block_on, wctx.mxfp8_on, &mtp_pre_buf)) |r| {
-            try session.runProbe(.{ .kind = .mtp_history, .rows = r, .n = p.reach -| r });
+        const mtp_pre = mtpPreThresholdWidths(wctx.r_use, wctx.span_lm, wctx.nax_avail, wctx.affine_on, wctx.fp8_block_on, wctx.mxfp8_on, &mtp_pre_buf);
+        const mtp_fixed_wide = [_]usize{ 33, 40, 41, 64, 99, 100, 127, 128, beside_use, wide_chunk };
+        var mtp_seen: [16]usize = @splat(0);
+        var mtp_seen_len: usize = 0;
+        for (mtp_fixed_wide) |mr| {
+            if (mr <= mtp_narrow_lim or mr > wide_chunk) continue;
+            if (std.mem.indexOfScalar(usize, mtp_seen[0..mtp_seen_len], mr) != null) continue;
+            mtp_seen[mtp_seen_len] = mr;
+            mtp_seen_len += 1;
+            try session.runProbe(.{ .kind = .mtp_history, .rows = mr, .n = 0 });
+            const n_deep = p.reach -| mr;
+            if (n_deep > 0) try session.runProbe(.{ .kind = .mtp_history, .rows = mr, .n = n_deep });
+        }
+        for (mtp_pre) |mr| {
+            if (mr <= mtp_narrow_lim or mr > wide_chunk) continue;
+            if (std.mem.indexOfScalar(usize, mtp_seen[0..mtp_seen_len], mr) != null) continue;
+            if (mtp_seen_len < mtp_seen.len) {
+                mtp_seen[mtp_seen_len] = mr;
+                mtp_seen_len += 1;
+            }
+            try session.runProbe(.{ .kind = .mtp_history, .rows = mr, .n = 0 });
+            const n_deep = p.reach -| mr;
+            if (n_deep > 0) try session.runProbe(.{ .kind = .mtp_history, .rows = mr, .n = n_deep });
         }
     }
 
@@ -3109,7 +3158,7 @@ test "qwen4 plan: makeWarmPipelines, warmTrunkDry, and warmSpecVerifyDry decline
 
     // 1. Default MLX / unplanned trunk declines cleanly and leaves core.dry_makes untouched.
     try t.expectEqual(false, try makeWarmPipelines(&xfm, 512, 0));
-    try t.expectEqual(false, try warmTrunkDry(&xfm));
+    try t.expectEqual(false, try warmTrunkDry(&xfm, KVQuantConfig.engine_default));
     try t.expectEqual(false, try warmSpecVerifyDry(&xfm, 4, KVQuantConfig.engine_default));
     try t.expectEqual(dry_before, core.dry_makes);
 
@@ -3121,7 +3170,7 @@ test "qwen4 plan: makeWarmPipelines, warmTrunkDry, and warmSpecVerifyDry decline
     core.sealed = true;
     defer core.sealed = sealed_before;
     try t.expectEqual(false, try makeWarmPipelines(&xfm, 512, 256));
-    try t.expectEqual(false, try warmTrunkDry(&xfm));
+    try t.expectEqual(false, try warmTrunkDry(&xfm, KVQuantConfig.engine_default));
     try t.expectEqual(false, try warmSpecVerifyDry(&xfm, 4, KVQuantConfig.engine_default));
     try t.expectEqual(dry_before, core.dry_makes);
 }
