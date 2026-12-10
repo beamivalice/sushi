@@ -810,7 +810,9 @@ pub const CacheUndo = union(enum) {
     pub fn restore(self: *const CacheUndo, aged: []const AgedSlot, cache: *GroupCache) void {
         switch (self.*) {
             .touched => |t| {
-                for (aged[t.first..t.end]) |entry| cache.ages[entry.slot] = entry.age;
+                // Via `setAge`: a hit may have promoted the slot to the protected tier, so restoring the logged
+                // age word must also roll `protected_count` back (a duplicate expert writes the same age twice).
+                for (aged[t.first..t.end]) |entry| cache.setAge(entry.slot, entry.age);
                 cache.tick = t.tick;
             },
             .full => |*snapshot| snapshot.restore(cache),
