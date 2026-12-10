@@ -16,6 +16,7 @@ const prefix_arch = @import("arch/prefix.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const types = @import("prefix_cache_types.zig");
 const prefix_cache_evict = @import("prefix_cache_evict.zig");
+const testing = std.testing;
 
 const KVCache = trunk_mod.KVCache;
 const KVCacheSnapshot = trunk_mod.KVCacheSnapshot;
