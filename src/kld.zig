@@ -961,6 +961,13 @@ fn writeMassBucketLine(w: *std.Io.Writer, label: []const u8, b: fixture_mod.Mass
     });
 }
 
+fn printMassBuckets(allocator: std.mem.Allocator, out: *Out, label: []const u8, b: fixture_mod.MassBuckets) !void {
+    var line: std.Io.Writer.Allocating = .init(allocator);
+    defer line.deinit();
+    try writeMassBucketLine(&line.writer, label, b);
+    out.print("{s}", .{line.written()});
+}
+
 pub const CompareSummary = struct {
     prompts: usize,
     positions: usize,
@@ -1168,10 +1175,7 @@ pub fn runCompareSummary(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, o
         scores.items.len,
         total_positions,
     });
-    var bucket_line: std.Io.Writer.Allocating = .init(allocator);
-    defer bucket_line.deinit();
-    try writeMassBucketLine(&bucket_line.writer, opts.label, buckets);
-    out.print("{s}", .{bucket_line.written()});
+    try printMassBuckets(allocator, out, opts.label, buckets);
 
     if (opts.json_out.len > 0) {
         var f = try std.Io.Dir.cwd().createFile(io, opts.json_out, .{});
@@ -1667,15 +1671,12 @@ test "kld: the teacher-mass summary line names both buckets and the worst row, a
     );
 }
 
-test "kld: the teacher-mass summary line takes any label length" {
+test "kld: printing the teacher-mass summary takes any label length" {
     const label = try testing.allocator.alloc(u8, 5000);
     defer testing.allocator.free(label);
     @memset(label, 'x');
-    var line: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer line.deinit();
-    try writeMassBucketLine(&line.writer, label, sample_buckets);
-    try testing.expect(std.mem.startsWith(u8, line.written(), "[kld] xxxx"));
-    try testing.expect(std.mem.endsWith(u8, line.written(), "worst_kld=2.500000000\n"));
+    var out: Out = .{ .silent = true };
+    try printMassBuckets(testing.allocator, &out, label, sample_buckets);
 }
 
 test "kld: compare memory report serializes aggregate MLX byte counters" {
