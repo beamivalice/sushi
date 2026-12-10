@@ -498,6 +498,12 @@ fn templateKwargsFault(buf: []u8, s: Surface, v: std.json.Value) ?[]const u8 {
     if (s == .messages) if (v.object.get("enable_thinking")) |b| if (b != .null) {
         return "'chat_template_kwargs.enable_thinking' is not read by /v1/messages: send 'thinking' or 'output_config.effort'";
     };
+    if (s != .chat) if (v.object.get("reasoning_effort")) |e| if (e != .null) {
+        return if (s == .messages)
+            "'chat_template_kwargs.reasoning_effort' is not read by /v1/messages: send 'output_config.effort'"
+        else
+            "'chat_template_kwargs.reasoning_effort' is not read by /v1/responses: send 'reasoning.effort'";
+    };
     return null;
 }
 
@@ -902,6 +908,12 @@ test "a bool field is true or false, and chat_template_kwargs and stream_options
         .{ .body = "{\"chat_template_kwargs\":{\"preserve_thinking\":1}}", .field = "chat_template_kwargs.preserve_thinking" },
         .{ .surface = .messages, .body = "{\"chat_template_kwargs\":{\"preserve_thinking\":true}}", .field = null },
         .{ .surface = .messages, .body = "{\"chat_template_kwargs\":{\"enable_thinking\":false}}", .field = "chat_template_kwargs.enable_thinking" },
+        .{ .surface = .messages, .body = "{\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .field = "chat_template_kwargs.reasoning_effort" },
+        .{ .surface = .messages, .body = "{\"chat_template_kwargs\":{\"reasoning_effort\":null}}", .field = null },
+        .{ .surface = .responses, .body = "{\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .field = "chat_template_kwargs.reasoning_effort" },
+        .{ .surface = .responses, .body = "{\"chat_template_kwargs\":{\"reasoning_effort\":null}}", .field = null },
+        .{ .surface = .chat, .body = "{\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .field = null },
+        .{ .surface = .chat, .body = "{\"chat_template_kwargs\":{\"reasoning_effort\":null}}", .field = null },
     });
 }
 

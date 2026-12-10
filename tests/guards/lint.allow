@@ -9,7 +9,6 @@ template-superlinear-std src/template/template.zig:expectLimit a test helper: fi
 template-superlinear-std src/template/template.zig:expectFinderAgrees a test helper: std.mem is the oracle the finder must agree with
 json-unchecked-shape src/completions.zig:completeIds parses the object literal it formats one line above
 json-unchecked-shape src/opencode_persist.zig:merged `generated` is sushi's own provider config, of a fixed shape
-json-unchecked-shape src/chat_completions.zig:handleChatCompletions parseReasoningEffort refuses only a string reasoning_effort
 json-unchecked-shape src/text/tokenizer.zig:packTokenizerForTests test helper over a fixture file
 json-unchecked-shape src/text/tokenizer.zig:checkTokenizerRuleFixtures test helper over a fixture file
 json-unchecked-shape src/dsv41/dsv41_config.zig:parseText test helper over the release config
