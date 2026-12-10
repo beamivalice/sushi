@@ -485,7 +485,30 @@ pub const Hash = struct {
     pad: u32,
     mult: [max_modules][max_ngram]u64 = @splat(@splat(0)),
     primes: [max_modules][MAX_COLS]u64 = @splat(@splat(0)),
+    /// Precomputed 64-bit floor reciprocals & shifts for exact division-free `rolling % primes[l][c]`.
+    recip: [max_modules][MAX_COLS]u64 = @splat(@splat(0)),
+    rshift: [max_modules][MAX_COLS]u6 = @splat(@splat(0)),
     offsets: [max_modules][MAX_COLS]u64 = @splat(@splat(0)),
+
+    const Recip = struct { m: u64, s: u6 };
+
+    /// Computes `(m, s)` such that for every `n: u64` and prime `d >= 2`,
+    /// `q_est = ((u128(n) * m) >> 64) >> s` satisfies `0 <= n - q_est * d < 2 * d`,
+    /// yielding bit-exact `n % d` in one branchless subtract+select (zero `udiv`).
+    fn computeRecip(d: u64) Recip {
+        std.debug.assert(d >= 2);
+        if (d == 2) return .{ .m = @as(u64, 1) << 63, .s = 0 };
+        const s: u6 = @intCast(63 - @clz(d));
+        const m: u64 = @intCast((@as(u128, 1) << (@as(u7, 64) + s)) / d);
+        return .{ .m = m, .s = s };
+    }
+
+    inline fn fastRem(n: u64, d: u64, m: u64, s: u6) u64 {
+        const hi: u64 = @intCast((@as(u128, n) * @as(u128, m)) >> 64);
+        const q: u64 = hi >> s;
+        const r: u64 = n - q * d;
+        return if (r >= d) r - d else r;
+    }
 
     /// `pad` is the compressed id of the config's pad token. Refuses a config whose prime buckets do
     /// not add up to its declared table rows.
@@ -503,6 +526,9 @@ pub const Hash = struct {
                 p += 1;
                 while (!isPrime(p)) p += 1;
                 h.primes[l][c] = p;
+                const rc = computeRecip(p);
+                h.recip[l][c] = rc.m;
+                h.rshift[l][c] = rc.s;
                 h.offsets[l][c] = off;
                 off += p;
             }
@@ -515,13 +541,30 @@ pub const Hash = struct {
         return (self.max_ngram - 1) * self.heads;
     }
 
+    inline fn hashToks(self: *const Hash, toks: [max_ngram]u64, dst_all: []u32) void {
+        const nc = self.cols();
+        for (0..self.n_layers) |l| {
+            const dst = dst_all[l * nc ..][0..nc];
+            var rolling = toks[0] *% self.mult[l][0];
+            for (1..self.max_ngram) |k| {
+                rolling ^= toks[k] *% self.mult[l][k];
+                for (0..self.heads) |hd| {
+                    const c = (k - 1) * self.heads + hd;
+                    dst[c] = @intCast(fastRem(rolling, self.primes[l][c], self.recip[l][c], self.rshift[l][c]) + self.offsets[l][c]);
+                }
+            }
+        }
+    }
+
     /// Row ids of the n-grams ending at each of `ids`, which follow `hist` (the request's earlier
     /// compressed ids). `out` is `[ids.len][n_layers][cols]`. Look-back stops at the sequence start,
     /// where the slots read `pad`.
     pub fn rows(self: *const Hash, hist: []const u32, ids: []const u32, out: []u32) void {
         const nc = self.cols();
-        std.debug.assert(out.len == ids.len * self.n_layers * nc);
-        for (ids, 0..) |_, i| {
+        const stride = self.n_layers * nc;
+        std.debug.assert(out.len == ids.len * stride);
+        const boundary = @min(ids.len, @as(usize, self.max_ngram - 1));
+        for (0..boundary) |i| {
             const pos = hist.len + i;
             var toks: [max_ngram]u64 = undefined;
             var blocked = false;
@@ -530,17 +573,19 @@ pub const Hash = struct {
                 blocked = blocked or t == DEAD;
                 toks[s] = if (blocked) self.pad else t;
             }
-            for (0..self.n_layers) |l| {
-                const dst = out[(i * self.n_layers + l) * nc ..][0..nc];
-                var rolling = toks[0] *% self.mult[l][0];
-                for (1..self.max_ngram) |k| {
-                    rolling ^= toks[k] *% self.mult[l][k];
-                    for (0..self.heads) |hd| {
-                        const c = (k - 1) * self.heads + hd;
-                        dst[c] = @intCast(rolling % self.primes[l][c] + self.offsets[l][c]);
-                    }
-                }
+            self.hashToks(toks, out[i * stride ..][0..stride]);
+        }
+        // Interior steady state (`i >= max_ngram - 1`): lookback stays strictly inside `ids`
+        // (`pos >= s` and `pos - s >= hist.len` hold unconditionally).
+        for (boundary..ids.len) |i| {
+            var toks: [max_ngram]u64 = undefined;
+            var blocked = false;
+            for (0..self.max_ngram) |s| {
+                const t: u32 = ids[i - s];
+                blocked = blocked or t == DEAD;
+                toks[s] = if (blocked) self.pad else t;
             }
+            self.hashToks(toks, out[i * stride ..][0..stride]);
         }
     }
 };
@@ -2404,8 +2449,8 @@ test "engram: a wide TP exchange puts every rank's rows at each position of thei
         distinct += 1;
     };
     for ([_][2]u32{ .{ 2, 0 }, .{ 4, 3 } }) |world| {
-        // Each set of the cache holds exactly its 8 ids of the table, so the cold pass leaves every row warm.
-        var cache = try RowCache.init(gpa, rows, plain.w_row, plain.sdim);
+        // Size cache with headroom above `rows` so Fibonacci set mixing fits all `rows` ids without collision evictions (max_per_set <= 7 < WAYS).
+        var cache = try RowCache.init(gpa, rows * 8, plain.w_row, plain.sdim);
         defer cache.deinit();
         var table = plain;
         table.cache = &cache;
@@ -2678,7 +2723,7 @@ test "engram ReadPool and inline RowCache tryReadCached match Table.read without
     defer table.close();
     const pool = try ReadPool.create(testing.allocator);
     defer pool.destroy();
-    const cache = try RowCache.create(testing.allocator, rows, table.w_row, table.sdim);
+    const cache = try RowCache.create(testing.allocator, rows * 2, table.w_row, table.sdim);
     defer cache.destroy();
     var reads = std.atomic.Value(u64).init(0);
     table.pool = pool;
@@ -2731,7 +2776,7 @@ test "engram: RowCache ignores the EMPTY sentinel so tryReadCached and read reje
     var buf: [512]u8 = undefined;
     var table = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, rows, 64);
     defer table.close();
-    const cache = try RowCache.create(testing.allocator, rows, table.w_row, table.sdim);
+    const cache = try RowCache.create(testing.allocator, rows * 2, table.w_row, table.sdim);
     defer cache.destroy();
     table.cache = cache;
 
@@ -3768,9 +3813,18 @@ test "engram: scan-resistant RowCache doorkeeper blocks 1-hit bursts and ages cl
     var hot_ids: [64]u32 = undefined;
     var hot_w: [64 * 4]u8 = undefined;
     var missed: [64]u32 = undefined;
-    for (&hot_ids, 0..) |*id, i| {
-        id.* = @intCast(i);
-        @memset(hot_w[i * 4 ..][0..4], @intCast(i));
+    // Select 8 ids per set under Fibonacci setIndex so all 64 slots fill cleanly on 1st sighting.
+    var per_set: [8]usize = @splat(0);
+    var filled_hot: usize = 0;
+    var cand_id: u32 = 0;
+    while (filled_hot < hot_ids.len) : (cand_id += 1) {
+        const si = cache.setIndex(cand_id);
+        if (per_set[si] < RowCache.WAYS) {
+            per_set[si] += 1;
+            hot_ids[filled_hot] = cand_id;
+            @memset(hot_w[filled_hot * 4 ..][0..4], @intCast(filled_hot));
+            filled_hot += 1;
+        }
     }
     try testing.expectEqual(@as(usize, 64), cache.lookup(&hot_ids, &hot_w, &.{}, &missed));
     cache.insert(&hot_ids, &missed, &hot_w, &.{});
@@ -4402,4 +4456,98 @@ test "engram: E6b Stripe.init hoisted next_mark/cyclic rank and Scatter.run fast
             }
         }
     }
+}
+
+test "engram Hash.fastRem and peeled Hash.rows: bit-exact equality with u64 modulo across boundary primes & hist" {
+    // 1. Exhaustive edge values + PRNG fuzz of fastRem against `% p` across tiny, production, and 64-bit primes.
+    const test_primes = [_]u64{
+        2,
+        3,
+        5,
+        7,
+        257,
+        65537,
+        129281,
+        129287,
+        248323,
+        1_000_000_007,
+        (1 << 63) + 29,
+        std.math.maxInt(u64) - 58, // largest 64-bit prime
+    };
+    const edge_ns = [_]u64{
+        0,
+        1,
+        2,
+        3,
+        std.math.maxInt(u32),
+        std.math.maxInt(u64) - 1,
+        std.math.maxInt(u64),
+    };
+    var rng: u64 = 0xD1B5_4A32_D192_ED03;
+    for (test_primes) |p| {
+        const rc = Hash.computeRecip(p);
+        for (edge_ns) |n| {
+            try testing.expectEqual(n % p, Hash.fastRem(n, p, rc.m, rc.s));
+        }
+        for ([_]u64{ p - 1, p, p +% 1, (p *% 2) -% 1, p *% 2 }) |n| {
+            try testing.expectEqual(n % p, Hash.fastRem(n, p, rc.m, rc.s));
+        }
+        for (0..1024) |_| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            try testing.expectEqual(rng % p, Hash.fastRem(rng, p, rc.m, rc.s));
+        }
+    }
+
+    // 2. Full Hash.rows parity vs direct scalar `% self.primes[l][c]` with hist, DEAD tokens, and peeled interior.
+    var geom: Geometry = .{
+        .n = 2,
+        .max_ngram = 3,
+        .heads = 4,
+        .vocab_size = 129280,
+        .compressed_vocab = 100000,
+        .seed = 42,
+        .hash_ids = .{ 1, 15, 0, 0 },
+        .rows = .{ 0, 0, 0, 0 },
+    };
+    var p_cur: u64 = geom.vocab_size - 1;
+    for (0..geom.n) |l| {
+        var off: u64 = 0;
+        for (0..8) |_| {
+            p_cur += 1;
+            while (!isPrime(p_cur)) p_cur += 1;
+            off += p_cur;
+        }
+        geom.rows[l] = off;
+    }
+    const h = try Hash.init(geom, 7);
+    const hist = [_]u32{ 11, 22, Hash.DEAD, 33 };
+    const ids = [_]u32{ 44, 55, 66, Hash.DEAD, 77, 88, 99, 100, 101, 102 };
+    const nc = h.cols();
+    var got: [ids.len * 2 * 8]u32 = undefined;
+    var ref: [ids.len * 2 * 8]u32 = undefined;
+    h.rows(&hist, &ids, &got);
+    for (ids, 0..) |_, i| {
+        const pos = hist.len + i;
+        var toks: [max_ngram]u64 = undefined;
+        var blocked = false;
+        for (0..h.max_ngram) |s| {
+            const t: u32 = if (pos < s) h.pad else if (pos - s >= hist.len) ids[pos - s - hist.len] else hist[pos - s];
+            blocked = blocked or t == Hash.DEAD;
+            toks[s] = if (blocked) h.pad else t;
+        }
+        for (0..h.n_layers) |l| {
+            const dst = ref[(i * h.n_layers + l) * nc ..][0..nc];
+            var rolling = toks[0] *% h.mult[l][0];
+            for (1..h.max_ngram) |k| {
+                rolling ^= toks[k] *% h.mult[l][k];
+                for (0..h.heads) |hd| {
+                    const c = (k - 1) * h.heads + hd;
+                    dst[c] = @intCast(rolling % h.primes[l][c] + h.offsets[l][c]);
+                }
+            }
+        }
+    }
+    try testing.expectEqualSlices(u32, &ref, &got);
 }

@@ -438,7 +438,7 @@ pub fn applyChoiceMask(
 ) std.mem.Allocator.Error!u32 {
     var allowed: u32 = 0;
     if (state.open_cursor == 0) {
-        const base = try token_mask.buildMask(grammar, tb, mask);
+        const base = token_mask.buildMask(grammar, tb, mask);
         allowed = base.allowed;
         if (p.opener_atomic) |aid| {
             if (aid < mask.len and !mask[aid]) {
@@ -655,8 +655,8 @@ fn acceptsSuffix(grammar: *json_grammar.Grammar, suffix: []const u8) !bool {
     if (suffix.len == 0) return true;
     const snap = try grammar.snapshot();
     defer grammar.discardSnapshot(snap);
-    defer grammar.restoreFrom(snap) catch unreachable; // original stack capacity is retained
-    for (suffix) |c| if (!try grammar.acceptByteFast(c)) return false;
+    defer grammar.restoreFrom(snap);
+    for (suffix) |c| if (!grammar.acceptByteFast(c)) return false;
     return true;
 }
 
@@ -952,7 +952,7 @@ test "choice: direct JSON token enters the json body without opener bytes" {
     try testing.expectEqual(ChoiceOutcome.json, out);
     try testing.expectEqual(Phase.json_body, state.phase);
     // The caller feeds the grammar; verify "{" advances it.
-    try testing.expect(try g.acceptByte('{'));
+    try testing.expect(g.acceptByte('{'));
 }
 
 test "choice: the atomic opener id resolves without bytes" {
@@ -1278,7 +1278,7 @@ test "choice: whitespace keeps the channel choice ambiguous" {
     // still the accepted first byte.
     var g2 = try json_grammar.Grammar.init(testing.allocator, &schema);
     defer g2.deinit();
-    try testing.expect(try g2.acceptByte('{'));
+    try testing.expect(g2.acceptByte('{'));
 }
 
 test "reasoning mask rejects close-crossing tokens with schema-invalid payloads BEFORE sampling" {

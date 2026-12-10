@@ -49,6 +49,14 @@ pub const RouteScratch = struct {
         buf.* = fresh;
     }
 
+    fn ensureSliceFilled(comptime T: type, allocator: std.mem.Allocator, buf: *[]T, need: usize, comptime fill: T) !void {
+        if (buf.*.len >= need) return;
+        const fresh = try allocator.alloc(T, need);
+        @memset(fresh, fill);
+        if (buf.*.len != 0) allocator.free(buf.*);
+        buf.* = fresh;
+    }
+
     /// Resets scratch cursors and reserves worst-case capacities so `resolveInto` never resizes or fails mid-route.
     pub fn begin(self: *RouteScratch, allocator: std.mem.Allocator, picks: usize, max_experts: usize) !void {
         std.debug.assert(!self.in_route);
@@ -58,8 +66,8 @@ pub const RouteScratch = struct {
         self.bindings.clearRetainingCapacity();
         self.remapped.clearRetainingCapacity();
 
-        try ensureSlice(usize, allocator, &self.last, max_experts);
-        try ensureSlice(u32, allocator, &self.counts, max_experts);
+        try ensureSliceFilled(usize, allocator, &self.last, max_experts, std.math.maxInt(usize));
+        try ensureSliceFilled(u32, allocator, &self.counts, max_experts, 0);
         try ensureSlice(u16, allocator, &self.union_slots, max_experts);
         try ensureSlice(i32, allocator, &self.position, max_experts);
         try ensureSlice(u16, allocator, &self.to_slot, max_experts);
@@ -521,12 +529,18 @@ pub const GroupCache = struct {
         std.debug.assert(scratch.bindings.capacity - scratch.bindings.items.len >= occurrences.len);
         std.debug.assert(scratch.order.capacity >= occurrences.len);
 
+        // `scratch.last` and `scratch.counts` are persistently maintained clean (`maxInt` / `0`)
+        // via sparse-clear of only `union_ids` on exit, eliminating full-`expert_count` `@memset`.
         const last = scratch.last[0..expert_count];
-        @memset(last, std.math.maxInt(usize));
         const counts = scratch.counts[0..expert_count];
-        @memset(counts, 0);
         for (occurrences, 0..) |expert, i| {
-            if (expert >= expert_count) return error.ExpertOutOfRange;
+            if (expert >= expert_count) {
+                for (occurrences[0..i]) |prev| {
+                    last[prev] = std.math.maxInt(usize);
+                    counts[prev] = 0;
+                }
+                return error.ExpertOutOfRange;
+            }
             last[expert] = i;
             counts[expert] += 1;
         }
@@ -536,6 +550,10 @@ pub const GroupCache = struct {
             if (last[expert] == i) scratch.union_ids.appendAssumeCapacity(expert);
         }
         const union_ids = scratch.union_ids.items[union_start..];
+        defer for (union_ids) |expert| {
+            last[expert] = std.math.maxInt(usize);
+            counts[expert] = 0;
+        };
 
         const workspace = union_ids.len > self.slot_to_expert.len;
         const bindings_start = scratch.bindings.items.len;
@@ -639,7 +657,6 @@ pub const GroupCache = struct {
 
         const expert_count = self.expert_to_slot.len;
         const last = scratch.last[0..expert_count];
-        @memset(last, std.math.maxInt(usize));
         for (occurrences, 0..) |expert, i| {
             if (expert >= expert_count) return error.ExpertOutOfRange;
             last[expert] = i;
@@ -2606,5 +2623,36 @@ test "C3.2: pickProbationaryVictim keeps exact lowest-(freq, age) and lowest-ind
             try t.expectEqual((case.ages[c.slot] & P) != 0, c.protected);
             try t.expectEqual(case.freqs[c.slot], c.freq);
         }
+    }
+}
+
+test "GroupCache.resolveInto sparse-clear: scratch.last and scratch.counts stay clean across hits, misses, and ExpertOutOfRange" {
+    const t = std.testing;
+    const E: u16 = 64;
+    var cache = try GroupCache.init(t.allocator, 4, E);
+    defer cache.deinit();
+    var scratch: RouteScratch = .{};
+    defer scratch.deinit(t.allocator);
+
+    // Trigger an out-of-range error mid-slice and verify all prior touched entries are cleaned.
+    try scratch.begin(t.allocator, 8, E);
+    try t.expectError(error.ExpertOutOfRange, cache.resolveInto(&scratch, &.{ 3, 17, 3, E, 5 }, false));
+    for (scratch.last[0..E]) |v| try t.expectEqual(std.math.maxInt(usize), v);
+    for (scratch.counts[0..E]) |c| try t.expectEqual(@as(u32, 0), c);
+    scratch.end();
+
+    // Repeated valid resolves (including workspace spill and duplicates) always restore clean invariant.
+    for ([_][]const u16{
+        &.{ 1, 5, 1, 9 },
+        &.{ 0, 1, 2, 3, 4, 5, 6 },
+        &.{},
+        &.{ 63, 63, 0 },
+    }) |occ| {
+        try scratch.begin(t.allocator, occ.len, E);
+        const r = try cache.resolveInto(&scratch, occ, true);
+        for (r.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
+        for (scratch.last[0..E]) |v| try t.expectEqual(std.math.maxInt(usize), v);
+        for (scratch.counts[0..E]) |c| try t.expectEqual(@as(u32, 0), c);
+        scratch.end();
     }
 }

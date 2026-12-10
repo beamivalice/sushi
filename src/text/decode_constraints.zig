@@ -35,6 +35,12 @@ pub const Constraint = struct {
         const proto = self.proto orelse return true;
         return proto.header_len == 0 and (self.pstate.phase == .reasoning or self.pstate.phase == .json_body);
     }
+
+    /// Defined-vocab prefix of `mask_buf` written by `token_mask.buildMask` and reasoning masks
+    /// (any trailing padding up to `logits_vocab_size` stays permanently `false`).
+    pub inline fn activeMask(self: *const Constraint) []bool {
+        return self.mask_buf[0..self.token_bytes.bytes.len];
+    }
 };
 
 /// Whether a reasoning protocol routes the request's reply (`Constraint.proto`): its payload is authoritative, so marker
@@ -73,6 +79,19 @@ pub const SchemaConstraint = struct {
         schema_value: std.json.Value,
         token_bytes: *const token_mask.TokenBytes,
     ) !void {
+        return self.initFromValueWithVocab(allocator, schema_value, token_bytes, token_bytes.bytes.len);
+    }
+
+    /// Like `initFromValue`, sizing `mask_buf` to `@max(token_bytes.bytes.len, logits_vocab_size)`
+    /// once at init with a pre-zeroed padding tail so `sampler.applyGrammarMask` never allocates
+    /// or copies per token on padded-vocab checkpoints.
+    pub fn initFromValueWithVocab(
+        self: *SchemaConstraint,
+        allocator: std.mem.Allocator,
+        schema_value: std.json.Value,
+        token_bytes: *const token_mask.TokenBytes,
+        logits_vocab_size: usize,
+    ) !void {
         self.allocator = allocator;
         self.schema = try json_schema.parse(allocator, schema_value);
         errdefer self.schema.deinit();
@@ -80,8 +99,12 @@ pub const SchemaConstraint = struct {
         self.grammar = try json_grammar.Grammar.init(allocator, &self.schema);
         errdefer self.grammar.deinit();
 
-        self.mask_buf = try allocator.alloc(bool, token_bytes.bytes.len);
+        const mask_len = @max(token_bytes.bytes.len, logits_vocab_size);
+        self.mask_buf = try allocator.alloc(bool, mask_len);
         errdefer allocator.free(self.mask_buf);
+        if (mask_len > token_bytes.bytes.len) {
+            @memset(self.mask_buf[token_bytes.bytes.len..], false);
+        }
 
         self.constraint = .{
             .grammar = &self.grammar,
@@ -493,4 +516,29 @@ test "SchemaConstraint: initFromValue wires self-referential Constraint and defe
     try testing.expectEqual(rp_mod.Phase.json_body, sc.constraint.pstate.phase);
     try testing.expectEqual(@as(usize, 0), sc.constraint.pending_span.?.token_index);
     try testing.expect(sc.constraint.rowsDraftable());
+}
+
+test "SchemaConstraint: initFromValueWithVocab pre-zeros padding tail and buildMask preserves it" {
+    const a = testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"]}", .{});
+    defer parsed.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    const bytes = try arena.allocator().dupe(?[]const u8, &.{ "{", "}", "\"ok\"", ":", "true", null });
+    var tb = try token_mask.TokenBytes.init(arena, bytes, 5);
+    defer tb.deinit();
+
+    const padded_vocab = bytes.len + 13;
+    var sc: SchemaConstraint = undefined;
+    try sc.initFromValueWithVocab(a, parsed.value, &tb, padded_vocab);
+    defer sc.deinit();
+
+    try testing.expectEqual(padded_vocab, sc.mask_buf.len);
+    try testing.expectEqual(bytes.len, sc.constraint.activeMask().len);
+    for (sc.mask_buf[bytes.len..]) |b| try testing.expect(!b);
+
+    const res = token_mask.buildMask(sc.constraint.grammar, sc.constraint.token_bytes, sc.constraint.mask_buf);
+    try testing.expectEqual(@as(u32, 1), res.allowed);
+    try testing.expect(sc.mask_buf[0]); // "{"
+    for (sc.mask_buf[bytes.len..]) |b| try testing.expect(!b);
 }

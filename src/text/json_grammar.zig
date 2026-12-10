@@ -267,31 +267,70 @@ comptime {
 pub const MAX_FREE_WS = 16;
 
 pub const Grammar = struct {
+    pub const seen_inline_cap: usize = 8;
+
     gpa: std.mem.Allocator,
     schema: *const Schema,
-    stack: std.ArrayListUnmanaged(Frame),
-    /// The seen-property bits of every open object, outermost first: an object's words are pushed when it opens
-    /// and dropped when it closes, so a schema's property count is no limit.
-    seen: std.ArrayListUnmanaged(u64) = .empty,
+    stack_buf: [MAX_STACK]Frame = undefined,
+    stack_len: u8 = 0,
+    /// Inline seen-property words when `schema.max_seen_words <= seen_inline_cap` (zero heap alloc).
+    seen_inline: [seen_inline_cap]u64 = undefined,
+    /// Pre-allocated fixed backing slice when `schema.max_seen_words > seen_inline_cap`:
+    /// `[0..seen_cap)` stores live `seen` bits; `[seen_cap .. 4 * seen_cap)` stores 3 scratch
+    /// snapshot slots so `buildMask` and `acceptByte` never allocate or fail.
+    seen_heap: ?[]u64 = null,
+    seen_cap: u32 = seen_inline_cap,
+    seen_len: u32 = 0,
     /// Set true once all configurations have rejected and recovery is impossible.
     dead: bool = false,
     ws_run: u16 = 0,
 
     pub fn init(gpa: std.mem.Allocator, schema: *const Schema) std.mem.Allocator.Error!Grammar {
+        const need: usize = schema.max_seen_words;
+        var seen_heap: ?[]u64 = null;
+        var seen_cap: u32 = seen_inline_cap;
+        if (need > seen_inline_cap) {
+            seen_heap = try gpa.alloc(u64, need * 4);
+            seen_cap = @intCast(need);
+        }
         var g: Grammar = .{
             .gpa = gpa,
             .schema = schema,
-            .stack = .empty,
+            .seen_heap = seen_heap,
+            .seen_cap = seen_cap,
         };
         // anyOf at the root is relaxed to "any JSON" (see header doc).
         const root = if (schema.root.kind == .any_of) anyNode() else schema.root;
-        try g.stack.append(gpa, .{ .schema = root, .sub = .expect_value });
+        g.stack_buf[0] = .{ .schema = root, .sub = .expect_value };
+        g.stack_len = 1;
         return g;
     }
 
     pub fn deinit(self: *Grammar) void {
-        self.stack.deinit(self.gpa);
-        self.seen.deinit(self.gpa);
+        if (self.seen_heap) |h| self.gpa.free(h);
+    }
+
+    inline fn seenStorage(self: *Grammar) []u64 {
+        return if (self.seen_heap) |h| h[0..self.seen_cap] else &self.seen_inline;
+    }
+
+    inline fn seenStorageConst(self: *const Grammar) []const u64 {
+        return if (self.seen_heap) |h| h[0..self.seen_cap] else &self.seen_inline;
+    }
+
+    inline fn pushFrame(self: *Grammar, frame: Frame) void {
+        std.debug.assert(self.stack_len < MAX_STACK);
+        self.stack_buf[self.stack_len] = frame;
+        self.stack_len += 1;
+    }
+
+    inline fn pushSeenZero(self: *Grammar, words: usize) u32 {
+        const seen_at = self.seen_len;
+        const next_len = seen_at + @as(u32, @intCast(words));
+        std.debug.assert(next_len <= self.seen_cap);
+        if (words > 0) @memset(self.seenStorage()[seen_at..next_len], 0);
+        self.seen_len = next_len;
+        return seen_at;
     }
 
     pub fn isDead(self: *const Grammar) bool {
@@ -301,8 +340,8 @@ pub const Grammar = struct {
     /// True once the root value has been fully parsed. A root number has no
     /// closing byte, so it is complete as soon as it could end.
     pub fn isComplete(self: *const Grammar) bool {
-        if (self.stack.items.len != 1) return false;
-        const root = self.stack.items[0];
+        if (self.stack_len != 1) return false;
+        const root = self.stack_buf[0];
         return switch (root.sub) {
             .accepted => true,
             .in_number => |n| switch (n.phase) {
@@ -332,19 +371,19 @@ pub const Grammar = struct {
     /// Bitset of bytes that would be accepted by the grammar in its current state.
     /// Computed analytically from the top frame (with at most one parent-replay step
     /// for terminable numbers/enums) in O(1) without heap allocations or snapshots.
-    pub fn allowedBytes(self: *Grammar) std.mem.Allocator.Error!ByteMask {
+    pub fn allowedBytes(self: *const Grammar) ByteMask {
         if (self.dead) return ByteMask.empty();
-        if (self.stack.items.len == 0) return ByteMask.empty();
-        if (self.stack.items.len == 1 and self.topConst().sub == .accepted) return ByteMask.empty();
-        return self.allowedAt(self.stack.items.len - 1, self.ws_run);
+        std.debug.assert(self.stack_len >= 1 and self.stack_len <= MAX_STACK);
+        if (self.stack_len == 1 and self.stack_buf[0].sub == .accepted) return ByteMask.empty();
+        return self.allowedAt(self.stack_len - 1, self.ws_run);
     }
 
     fn allowedAt(self: *const Grammar, depth: usize, ws_run: u16) ByteMask {
         const stack_len = depth + 1;
-        if (stack_len == 1 and self.stack.items[0].sub == .accepted) return ByteMask.empty();
-        if (stack_len > MAX_STACK) return ByteMask.empty();
+        if (stack_len == 1 and self.stack_buf[0].sub == .accepted) return ByteMask.empty();
+        std.debug.assert(stack_len <= MAX_STACK);
 
-        const frame = &self.stack.items[depth];
+        const frame = &self.stack_buf[depth];
         const before_root = stack_len == 1 and frame.sub == .expect_value;
 
         var mask = ByteMask.empty();
@@ -453,7 +492,7 @@ pub const Grammar = struct {
                     .in_key => {
                         const names: PropertyNames = .{
                             .node = schema,
-                            .seen = self.seen.items[o.seen_at..][0..seenWords(schema.obj_properties.len)],
+                            .seen = self.seenStorageConst()[o.seen_at..][0..seenWords(schema.obj_properties.len)],
                             .stack_len = stack_len,
                         };
                         const free = schema.obj_additional and canAcceptChildAt(stack_len, schema.obj_additional_schema orelse anyNode());
@@ -512,13 +551,12 @@ pub const Grammar = struct {
 
     /// Try to consume one byte. Returns true if accepted (state advanced),
     /// false if rejected (state unchanged).
-    pub fn acceptByte(self: *Grammar, byte: u8) std.mem.Allocator.Error!bool {
+    pub fn acceptByte(self: *Grammar, byte: u8) bool {
         if (self.dead) return false;
         var snap: Snapshot = undefined;
-        try self.snapshotInto(&snap);
-        defer self.discardSnapshot(snap);
-        const ok = try self.tryAdvance(byte);
-        if (!ok) try self.restoreFromPtr(&snap);
+        self.snapshotIntoSlot(0, &snap);
+        const ok = self.tryAdvance(byte);
+        if (!ok) self.restoreFromPtr(&snap);
         return ok;
     }
 
@@ -526,19 +564,19 @@ pub const Grammar = struct {
     /// On rejection, the grammar may be left in an indeterminate state — the caller
     /// MUST hold an outer snapshot and restore it. Used by the token-mask builder
     /// to amortise away ~100k redundant per-byte allocations.
-    pub fn acceptByteFast(self: *Grammar, byte: u8) std.mem.Allocator.Error!bool {
-        if (self.dead) return false;
-        return try self.tryAdvance(byte);
+    pub inline fn acceptByteFast(self: *Grammar, byte: u8) bool {
+        std.debug.assert(!self.dead);
+        return self.tryAdvance(byte);
     }
 
     /// Internal: advance state by one byte. May replay (e.g., when a number ends
     /// before its actual terminator byte). Returns true on success, false on reject.
-    fn tryAdvance(self: *Grammar, byte: u8) std.mem.Allocator.Error!bool {
+    fn tryAdvance(self: *Grammar, byte: u8) bool {
         var b: u8 = byte;
         // Bounded replay loop: consume at most a few replays per input byte.
         var iter: u32 = 0;
         while (iter < 8) : (iter += 1) {
-            const r = try advanceOne(self, b);
+            const r = advanceOne(self, b);
             switch (r) {
                 .consumed, .consumed_ws => return true,
                 .replay => |nb| b = nb,
@@ -556,25 +594,53 @@ pub const Grammar = struct {
     pub const Snapshot = struct {
         stack_buf: [MAX_STACK]Frame = undefined,
         stack_len: u8 = 0,
-        seen_inline: [8]u64 = undefined,
+        seen_inline: [seen_inline_cap]u64 = undefined,
         seen_heap: ?[]u64 = null,
+        seen_owned: bool = false,
         seen_len: u32 = 0,
         dead: bool = false,
         ws_run: u16 = 0,
     };
 
-    pub fn snapshotInto(self: *const Grammar, out: *Snapshot) std.mem.Allocator.Error!void {
-        const slen = self.stack.items.len;
-        std.debug.assert(slen <= MAX_STACK);
-        out.stack_len = @intCast(slen);
-        if (slen > 0) @memcpy(out.stack_buf[0..slen], self.stack.items);
-        const seen_len = self.seen.items.len;
-        out.seen_len = @intCast(seen_len);
-        if (seen_len <= out.seen_inline.len) {
-            if (seen_len > 0) @memcpy(out.seen_inline[0..seen_len], self.seen.items);
+    /// Infallible snapshot into pre-allocated scratch slot `slot` (`0..2`).
+    /// Valid while `self` is alive and until the same `slot` is overwritten.
+    pub fn snapshotIntoSlot(self: *const Grammar, slot: u2, out: *Snapshot) void {
+        std.debug.assert(slot < 3);
+        const slen = self.stack_len;
+        std.debug.assert(slen >= 1 and slen <= MAX_STACK);
+        out.stack_len = slen;
+        @memcpy(out.stack_buf[0..slen], self.stack_buf[0..slen]);
+        const seen_len = self.seen_len;
+        out.seen_len = seen_len;
+        out.seen_owned = false;
+        if (seen_len <= seen_inline_cap) {
+            if (seen_len > 0) @memcpy(out.seen_inline[0..seen_len], self.seenStorageConst()[0..seen_len]);
             out.seen_heap = null;
         } else {
-            out.seen_heap = try self.gpa.dupe(u64, self.seen.items);
+            const h = self.seen_heap.?;
+            const base = (@as(usize, slot) + 1) * @as(usize, self.seen_cap);
+            const dst = h[base .. base + seen_len];
+            @memcpy(dst, h[0..seen_len]);
+            out.seen_heap = dst;
+        }
+        out.dead = self.dead;
+        out.ws_run = self.ws_run;
+    }
+
+    pub fn snapshotInto(self: *const Grammar, out: *Snapshot) std.mem.Allocator.Error!void {
+        const slen = self.stack_len;
+        std.debug.assert(slen >= 1 and slen <= MAX_STACK);
+        out.stack_len = slen;
+        @memcpy(out.stack_buf[0..slen], self.stack_buf[0..slen]);
+        const seen_len = self.seen_len;
+        out.seen_len = seen_len;
+        if (seen_len <= seen_inline_cap) {
+            if (seen_len > 0) @memcpy(out.seen_inline[0..seen_len], self.seenStorageConst()[0..seen_len]);
+            out.seen_heap = null;
+            out.seen_owned = false;
+        } else {
+            out.seen_heap = try self.gpa.dupe(u64, self.seenStorageConst()[0..seen_len]);
+            out.seen_owned = true;
         }
         out.dead = self.dead;
         out.ws_run = self.ws_run;
@@ -586,37 +652,46 @@ pub const Grammar = struct {
         return snap;
     }
 
-    pub fn restoreFromPtr(self: *Grammar, snap: *const Snapshot) std.mem.Allocator.Error!void {
-        const stack_slice = snap.stack_buf[0..snap.stack_len];
-        try self.stack.ensureTotalCapacity(self.gpa, stack_slice.len);
-        self.stack.items.len = stack_slice.len;
-        if (stack_slice.len > 0) @memcpy(self.stack.items, stack_slice);
-        const seen_slice = if (snap.seen_heap) |h| h else snap.seen_inline[0..snap.seen_len];
-        try self.seen.ensureTotalCapacity(self.gpa, seen_slice.len);
-        self.seen.items.len = seen_slice.len;
-        if (seen_slice.len > 0) @memcpy(self.seen.items, seen_slice);
+    pub fn restoreFromPtr(self: *Grammar, snap: *const Snapshot) void {
+        const slen = snap.stack_len;
+        std.debug.assert(slen >= 1 and slen <= MAX_STACK);
+        self.stack_len = slen;
+        @memcpy(self.stack_buf[0..slen], snap.stack_buf[0..slen]);
+        const seen_len = snap.seen_len;
+        std.debug.assert(seen_len <= self.seen_cap);
+        self.seen_len = seen_len;
+        if (seen_len > 0) {
+            const src = if (snap.seen_heap) |h| h[0..seen_len] else snap.seen_inline[0..seen_len];
+            @memcpy(self.seenStorage()[0..seen_len], src);
+        }
         self.dead = snap.dead;
         self.ws_run = snap.ws_run;
     }
 
-    pub fn restoreFrom(self: *Grammar, snap: Snapshot) std.mem.Allocator.Error!void {
-        return self.restoreFromPtr(&snap);
+    pub fn restoreFrom(self: *Grammar, snap: Snapshot) void {
+        self.restoreFromPtr(&snap);
     }
 
     pub fn discardSnapshot(self: *const Grammar, snap: Snapshot) void {
-        if (snap.seen_heap) |h| self.gpa.free(h);
+        if (snap.seen_owned) {
+            if (snap.seen_heap) |h| self.gpa.free(h);
+        }
     }
 
     pub inline fn discardSnapshotPtr(self: *const Grammar, snap: *const Snapshot) void {
-        if (snap.seen_heap) |h| self.gpa.free(h);
+        if (snap.seen_owned) {
+            if (snap.seen_heap) |h| self.gpa.free(h);
+        }
     }
 
-    fn top(self: *Grammar) *Frame {
-        return &self.stack.items[self.stack.items.len - 1];
+    inline fn top(self: *Grammar) *Frame {
+        std.debug.assert(self.stack_len >= 1 and self.stack_len <= MAX_STACK);
+        return &self.stack_buf[self.stack_len - 1];
     }
 
-    fn topConst(self: *const Grammar) *const Frame {
-        return &self.stack.items[self.stack.items.len - 1];
+    inline fn topConst(self: *const Grammar) *const Frame {
+        std.debug.assert(self.stack_len >= 1 and self.stack_len <= MAX_STACK);
+        return &self.stack_buf[self.stack_len - 1];
     }
 };
 
@@ -629,8 +704,8 @@ const StepResult = union(enum) {
     reject,
 };
 
-fn advanceOne(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
-    const r = try advanceOneInner(g, byte);
+fn advanceOne(g: *Grammar, byte: u8) StepResult {
+    const r = advanceOneInner(g, byte);
     if (r == .consumed) g.ws_run = 0;
     return r;
 }
@@ -643,31 +718,29 @@ fn freeWhitespace(g: *Grammar) StepResult {
     return .consumed_ws;
 }
 
-fn advanceOneInner(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
+fn advanceOneInner(g: *Grammar, byte: u8) StepResult {
     // Nothing outside the root value: whitespace there is a greedy near-tie
     // the model pads with (`\r   \r   \r  {`) or idles on, and it carries no
     // formatting the model prefers. Inside the root its own layout stays.
-    if (g.stack.items.len == 0) return .reject;
-    if (g.stack.items.len == 1 and g.topConst().sub == .accepted) return .reject;
-    const before_root = g.stack.items.len == 1 and g.topConst().sub == .expect_value;
+    std.debug.assert(g.stack_len >= 1 and g.stack_len <= MAX_STACK);
+    if (g.stack_len == 1 and g.stack_buf[0].sub == .accepted) return .reject;
+    const before_root = g.stack_len == 1 and g.stack_buf[0].sub == .expect_value;
 
     // Free whitespace handling for between-token positions.
     if (isWs(byte) and !before_root and canAcceptFreeWhitespace(g.topConst())) {
         return freeWhitespace(g);
     }
 
-    if (g.stack.items.len > MAX_STACK) return .reject;
-
     const frame = g.top();
     return switch (frame.sub) {
-        .expect_value => try stepExpectValue(g, byte),
-        .in_string => try stepString(g, byte),
-        .in_number => try stepNumber(g, byte),
-        .in_object => try stepObject(g, byte),
-        .in_array => try stepArray(g, byte),
-        .in_enum => try stepEnum(g, byte),
-        .in_enum_string => try stepEnumString(g, byte),
-        .in_keyword => try stepKeyword(g, byte),
+        .expect_value => stepExpectValue(g, byte),
+        .in_string => stepString(g, byte),
+        .in_number => stepNumber(g, byte),
+        .in_object => stepObject(g, byte),
+        .in_array => stepArray(g, byte),
+        .in_enum => stepEnum(g, byte),
+        .in_enum_string => stepEnumString(g, byte),
+        .in_keyword => stepKeyword(g, byte),
         .accepted => .reject,
     };
 }
@@ -689,39 +762,39 @@ fn canAcceptFreeWhitespace(frame: *const Frame) bool {
 
 // ── expect_value dispatch ─────────────────────────────────────────────────────
 
-fn stepExpectValue(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
+fn stepExpectValue(g: *Grammar, byte: u8) StepResult {
     const schema = g.top().schema;
     return switch (schema.kind) {
-        .null_ => try startKeyword(g, byte, "null"),
+        .null_ => startKeyword(g, byte, "null"),
         .boolean => switch (byte) {
-            't' => try startKeyword(g, byte, "true"),
-            'f' => try startKeyword(g, byte, "false"),
+            't' => startKeyword(g, byte, "true"),
+            'f' => startKeyword(g, byte, "false"),
             else => .reject,
         },
         .integer, .number => startNumber(g, byte),
         .string => startString(g, byte),
         .array => startArray(g, byte),
-        .object => try startObject(g, byte),
-        .enum_ => try startEnum(g, byte),
+        .object => startObject(g, byte),
+        .enum_ => startEnum(g, byte),
         // The parser keeps `false` only where it forbids a key, so no value is ever asked of it.
         .never => .reject,
         .any, .any_of => blk: {
             // Relaxed: accept any valid JSON value here. A parsed `any` node allows
             // no extra keys, so swap in the free-form one and re-dispatch.
             g.top().schema = anyNode();
-            break :blk try startAnyValue(g, byte);
+            break :blk startAnyValue(g, byte);
         },
     };
 }
 
-fn startAnyValue(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
+fn startAnyValue(g: *Grammar, byte: u8) StepResult {
     return switch (byte) {
         '"' => startString(g, byte),
-        '{' => try startObject(g, byte),
+        '{' => startObject(g, byte),
         '[' => startArray(g, byte),
-        't' => try startKeyword(g, byte, "true"),
-        'f' => try startKeyword(g, byte, "false"),
-        'n' => try startKeyword(g, byte, "null"),
+        't' => startKeyword(g, byte, "true"),
+        'f' => startKeyword(g, byte, "false"),
+        'n' => startKeyword(g, byte, "null"),
         '-', '0'...'9' => startNumber(g, byte),
         else => .reject,
     };
@@ -729,20 +802,20 @@ fn startAnyValue(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
 
 // ── keyword (true/false/null) ─────────────────────────────────────────────────
 
-fn startKeyword(g: *Grammar, byte: u8, target: []const u8) std.mem.Allocator.Error!StepResult {
+fn startKeyword(g: *Grammar, byte: u8, target: []const u8) StepResult {
     if (target.len == 0 or target[0] != byte) return .reject;
     g.top().sub = .{ .in_keyword = .{ .target = target, .pos = 1 } };
-    if (target.len == 1) try popAccepted(g);
+    if (target.len == 1) popAccepted(g);
     return .consumed;
 }
 
-fn stepKeyword(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
+fn stepKeyword(g: *Grammar, byte: u8) StepResult {
     var k = g.top().sub.in_keyword;
     if (k.pos >= k.target.len) return .reject;
     if (k.target[k.pos] != byte) return .reject;
     k.pos += 1;
     g.top().sub = .{ .in_keyword = k };
-    if (k.pos == k.target.len) try popAccepted(g);
+    if (k.pos == k.target.len) popAccepted(g);
     return .consumed;
 }
 
@@ -1077,13 +1150,13 @@ fn startString(g: *Grammar, byte: u8) StepResult {
     return .consumed;
 }
 
-fn stepString(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
+fn stepString(g: *Grammar, byte: u8) StepResult {
     const frame = g.top();
     var s = frame.sub.in_string;
     var sink: LengthSink = .{ .s = &s, .node = frame.schema };
     switch (stepStr(&s.lex, byte, &sink)) {
         .reject => return .reject,
-        .close => try popAccepted(g),
+        .close => popAccepted(g),
         .consumed => frame.sub = .{ .in_string = s },
     }
     return .consumed;
@@ -1103,7 +1176,7 @@ fn startNumber(g: *Grammar, byte: u8) StepResult {
     return .consumed;
 }
 
-fn stepNumber(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
+fn stepNumber(g: *Grammar, byte: u8) StepResult {
     var n = g.top().sub.in_number;
     const integer_only = g.top().schema.kind == .integer;
 
@@ -1115,26 +1188,26 @@ fn stepNumber(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         },
         .leading_zero => switch (byte) {
             '.' => {
-                if (integer_only) return try numberEndAndReplay(g, byte);
+                if (integer_only) return numberEndAndReplay(g, byte);
                 n.phase = .after_dot;
             },
             'e', 'E' => {
-                if (integer_only) return try numberEndAndReplay(g, byte);
+                if (integer_only) return numberEndAndReplay(g, byte);
                 n.phase = .after_exp;
             },
-            else => return try numberEndAndReplay(g, byte),
+            else => return numberEndAndReplay(g, byte),
         },
         .int_digits => switch (byte) {
             '0'...'9' => {},
             '.' => {
-                if (integer_only) return try numberEndAndReplay(g, byte);
+                if (integer_only) return numberEndAndReplay(g, byte);
                 n.phase = .after_dot;
             },
             'e', 'E' => {
-                if (integer_only) return try numberEndAndReplay(g, byte);
+                if (integer_only) return numberEndAndReplay(g, byte);
                 n.phase = .after_exp;
             },
-            else => return try numberEndAndReplay(g, byte),
+            else => return numberEndAndReplay(g, byte),
         },
         .after_dot => switch (byte) {
             '0'...'9' => n.phase = .frac_digits,
@@ -1143,7 +1216,7 @@ fn stepNumber(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         .frac_digits => switch (byte) {
             '0'...'9' => {},
             'e', 'E' => n.phase = .after_exp,
-            else => return try numberEndAndReplay(g, byte),
+            else => return numberEndAndReplay(g, byte),
         },
         .after_exp => switch (byte) {
             '+', '-' => n.phase = .after_exp_sign,
@@ -1156,26 +1229,26 @@ fn stepNumber(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         },
         .exp_digits => switch (byte) {
             '0'...'9' => {},
-            else => return try numberEndAndReplay(g, byte),
+            else => return numberEndAndReplay(g, byte),
         },
     }
     g.top().sub = .{ .in_number = n };
     return .consumed;
 }
 
-fn numberEndAndReplay(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
+fn numberEndAndReplay(g: *Grammar, byte: u8) StepResult {
     const phase = g.top().sub.in_number.phase;
     switch (phase) {
         .after_minus, .after_dot, .after_exp, .after_exp_sign => return .reject,
         else => {},
     }
-    try popAccepted(g);
+    popAccepted(g);
     return .{ .replay = byte };
 }
 
 // ── enum ──────────────────────────────────────────────────────────────────────
 
-fn startEnum(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
+fn startEnum(g: *Grammar, byte: u8) StepResult {
     const schema = g.top().schema;
     if (byte == '"' and schema.enum_strings.len > 0) {
         g.top().sub = .{ .in_enum_string = .{ .match = .{ .lo = 0, .hi = @intCast(schema.enum_strings.len) } } };
@@ -1190,30 +1263,30 @@ fn enumLiteralWhole(schema: *const Node, e: EnumState) bool {
     return e.lo < e.hi and schema.enum_literals[e.lo].len == e.pos;
 }
 
-fn stepEnum(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
+fn stepEnum(g: *Grammar, byte: u8) StepResult {
     const e = g.top().sub.in_enum;
     const schema = g.top().schema;
     const r = narrow(StringNames{ .names = schema.enum_literals }, e.lo, e.hi, e.pos, byte);
     if (r.lo == r.hi) {
         // A whole literal followed by a byte that extends none ends before it: a number's terminator.
         if (!enumLiteralWhole(schema, e)) return .reject;
-        try popAccepted(g);
+        popAccepted(g);
         return .{ .replay = byte };
     }
     const next: EnumState = .{ .lo = r.lo, .hi = r.hi, .pos = e.pos + 1 };
     g.top().sub = .{ .in_enum = next };
     // Done once every literal left ends here.
-    if (schema.enum_literals[next.hi - 1].len == next.pos) try popAccepted(g);
+    if (schema.enum_literals[next.hi - 1].len == next.pos) popAccepted(g);
     return .consumed;
 }
 
-fn stepEnumString(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
+fn stepEnumString(g: *Grammar, byte: u8) StepResult {
     const frame = g.top();
     var e = frame.sub.in_enum_string;
     var sink: MatchSink(StringNames) = .{ .m = &e.match, .names = .{ .names = frame.schema.enum_strings }, .free = false };
     switch (stepStr(&e.lex, byte, &sink)) {
         .reject => return .reject,
-        .close => try popAccepted(g),
+        .close => popAccepted(g),
         .consumed => frame.sub = .{ .in_enum_string = e },
     }
     return .consumed;
@@ -1225,7 +1298,7 @@ fn stepEnumString(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
 /// container has mandatory nested values) so the grammar never enters a dead-end container.
 fn canOpenContainer(g: *const Grammar) bool {
     const need: usize = @max(@as(usize, 1), g.topConst().schema.min_depth);
-    return g.stack.items.len + need <= MAX_STACK;
+    return @as(usize, g.stack_len) + need <= MAX_STACK;
 }
 
 /// Analytical allowed-bytes helpers (matching `stepExpectValue` / `stepStr` / `MatchSink`).
@@ -1390,7 +1463,7 @@ fn canAcceptChildAt(stack_len: usize, child_schema: *const Node) bool {
 /// Whether the container on top of `g.stack` may push a child frame for `child_schema`
 /// and still have enough frames (`<= MAX_STACK`) to satisfy `child_schema.min_depth`.
 fn canAcceptChild(g: *const Grammar, child_schema: *const Node) bool {
-    return canAcceptChildAt(g.stack.items.len, child_schema);
+    return canAcceptChildAt(g.stack_len, child_schema);
 }
 
 fn seenWords(n_props: usize) usize {
@@ -1401,10 +1474,9 @@ fn isSeen(seen: []const u64, i: u32) bool {
     return (seen[i / 64] >> @intCast(i % 64)) & 1 != 0;
 }
 
-fn startObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
+fn startObject(g: *Grammar, byte: u8) StepResult {
     if (byte != '{' or !canOpenContainer(g)) return .reject;
-    const seen_at: u32 = @intCast(g.seen.items.len);
-    try g.seen.appendNTimes(g.gpa, 0, seenWords(g.top().schema.obj_properties.len));
+    const seen_at = g.pushSeenZero(seenWords(g.top().schema.obj_properties.len));
     g.top().sub = .{ .in_object = .{ .phase = .expect_first_key_or_close, .seen_at = seen_at } };
     return .consumed;
 }
@@ -1416,7 +1488,7 @@ fn keyRemainsAt(g: *const Grammar, schema: *const Node, o: ObjectState, stack_le
     }
     if (stack_len >= MAX_STACK) return false;
     if (schema.obj_additional and canAcceptChildAt(stack_len, schema.obj_additional_schema orelse anyNode())) return true;
-    const seen = g.seen.items[o.seen_at..][0..seenWords(schema.obj_properties.len)];
+    const seen = g.seenStorageConst()[o.seen_at..][0..seenWords(schema.obj_properties.len)];
     for (schema.obj_properties, 0..) |p, idx| {
         if (p.schema.kind != .never and !isSeen(seen, @intCast(idx)) and canAcceptChildAt(stack_len, p.schema)) return true;
     }
@@ -1424,10 +1496,10 @@ fn keyRemainsAt(g: *const Grammar, schema: *const Node, o: ObjectState, stack_le
 }
 
 fn keyRemains(g: *const Grammar, schema: *const Node, o: ObjectState) bool {
-    return keyRemainsAt(g, schema, o, g.stack.items.len);
+    return keyRemainsAt(g, schema, o, g.stack_len);
 }
 
-fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
+fn stepObject(g: *Grammar, byte: u8) StepResult {
     var o = g.top().sub.in_object;
     const schema = g.top().schema;
 
@@ -1435,7 +1507,7 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         .expect_first_key_or_close, .expect_key => |phase| {
             if (phase == .expect_first_key_or_close and byte == '}') {
                 if (o.required_seen < schema.obj_required) return .reject;
-                try popAccepted(g);
+                popAccepted(g);
                 return .consumed;
             }
             if (byte != '"') return .reject;
@@ -1450,8 +1522,8 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         .in_key => {
             const names: PropertyNames = .{
                 .node = schema,
-                .seen = g.seen.items[o.seen_at..][0..seenWords(schema.obj_properties.len)],
-                .stack_len = g.stack.items.len,
+                .seen = g.seenStorageConst()[o.seen_at..][0..seenWords(schema.obj_properties.len)],
+                .stack_len = g.stack_len,
             };
             const free = schema.obj_additional and canAcceptChild(g, schema.obj_additional_schema orelse anyNode());
             var sink: MatchSink(PropertyNames) = .{ .m = &o.key_match, .names = names, .free = free };
@@ -1480,13 +1552,13 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             if (!canAcceptChild(g, child)) return .reject;
             if (o.current_prop) |idx| {
                 const prop = schema.obj_properties[idx];
-                g.seen.items[o.seen_at + idx / 64] |= @as(u64, 1) << @intCast(idx % 64);
+                g.seenStorage()[o.seen_at + idx / 64] |= @as(u64, 1) << @intCast(idx % 64);
                 o.seen_count += 1;
                 o.required_seen += @intFromBool(prop.required);
             }
             o.phase = .after_value;
             g.top().sub = .{ .in_object = o };
-            try g.stack.append(g.gpa, .{ .schema = child, .sub = .expect_value });
+            g.pushFrame(.{ .schema = child, .sub = .expect_value });
             return .{ .replay = byte };
         },
         .after_value => {
@@ -1503,7 +1575,7 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             }
             if (byte == '}') {
                 if (o.required_seen < schema.obj_required) return .reject;
-                try popAccepted(g);
+                popAccepted(g);
                 return .consumed;
             }
             return .reject;
@@ -1519,7 +1591,7 @@ fn startArray(g: *Grammar, byte: u8) StepResult {
     return .consumed;
 }
 
-fn stepArray(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
+fn stepArray(g: *Grammar, byte: u8) StepResult {
     var a = g.top().sub.in_array;
     const schema = g.top().schema;
 
@@ -1527,7 +1599,7 @@ fn stepArray(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         .expect_first_value_or_close => {
             if (byte == ']') {
                 if (schema.arr_min_items) |min| if (a.count < min) return .reject;
-                try popAccepted(g);
+                popAccepted(g);
                 return .consumed;
             }
             if (schema.arr_max_items) |max| if (a.count >= max) return .reject;
@@ -1536,7 +1608,7 @@ fn stepArray(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             a.phase = .after_value;
             a.count += 1;
             g.top().sub = .{ .in_array = a };
-            try g.stack.append(g.gpa, .{ .schema = child, .sub = .expect_value });
+            g.pushFrame(.{ .schema = child, .sub = .expect_value });
             return .{ .replay = byte };
         },
         .expect_value => {
@@ -1546,7 +1618,7 @@ fn stepArray(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             a.phase = .after_value;
             a.count += 1;
             g.top().sub = .{ .in_array = a };
-            try g.stack.append(g.gpa, .{ .schema = child, .sub = .expect_value });
+            g.pushFrame(.{ .schema = child, .sub = .expect_value });
             return .{ .replay = byte };
         },
         .after_value => {
@@ -1559,7 +1631,7 @@ fn stepArray(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             }
             if (byte == ']') {
                 if (schema.arr_min_items) |min| if (a.count < min) return .reject;
-                try popAccepted(g);
+                popAccepted(g);
                 return .consumed;
             }
             return .reject;
@@ -1569,13 +1641,16 @@ fn stepArray(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-fn popAccepted(g: *Grammar) std.mem.Allocator.Error!void {
+fn popAccepted(g: *Grammar) void {
     const frame = g.top();
     // A closed object's seen bits are the top of `seen`: objects close innermost first.
-    if (frame.sub == .in_object) g.seen.shrinkRetainingCapacity(frame.sub.in_object.seen_at);
+    if (frame.sub == .in_object) {
+        std.debug.assert(frame.sub.in_object.seen_at <= g.seen_len);
+        g.seen_len = frame.sub.in_object.seen_at;
+    }
     frame.sub = .accepted;
-    if (g.stack.items.len <= 1) return; // root accepted, leave on stack
-    _ = g.stack.pop();
+    if (g.stack_len <= 1) return; // root accepted, leave on stack
+    g.stack_len -= 1;
     // Parent state is already in its post-value phase (e.g., object.after_value);
     // it'll naturally handle the next byte.
 }
@@ -1607,7 +1682,7 @@ fn parseSchema(gpa: std.mem.Allocator, src: []const u8) !Schema {
 
 fn feed(g: *Grammar, input: []const u8) !void {
     for (input) |c| {
-        const ok = try g.acceptByte(c);
+        const ok = g.acceptByte(c);
         if (!ok) return error.GrammarRejected;
     }
 }
@@ -1771,12 +1846,12 @@ test "grammar admits free whitespace inside the root value only" {
 
     var g = try Grammar.init(testing.allocator, &schema);
     defer g.deinit();
-    for (" \t\n\r") |ws| try testing.expect(!(try g.allowedBytes()).contains(ws));
-    try testing.expect(!try g.acceptByte('\n'));
+    for (" \t\n\r") |ws| try testing.expect(!g.allowedBytes().contains(ws));
+    try testing.expect(!g.acceptByte('\n'));
     try feed(&g, "{\n  \"x\" : 42\n}");
     try testing.expect(g.isComplete());
-    for (" \t\n\r") |ws| try testing.expect(!(try g.allowedBytes()).contains(ws));
-    try testing.expect(!try g.acceptByte(' '));
+    for (" \t\n\r") |ws| try testing.expect(!g.allowedBytes().contains(ws));
+    try testing.expect(!g.acceptByte(' '));
 }
 
 test "grammar relaxes anyOf to any-json" {
@@ -1799,7 +1874,7 @@ test "allowedBytes initial returns object opener" {
 
     var g = try Grammar.init(testing.allocator, &schema);
     defer g.deinit();
-    const mask = try g.allowedBytes();
+    const mask = g.allowedBytes();
     try testing.expect(mask.contains('{'));
     try testing.expect(!mask.contains('['));
     try testing.expect(!mask.contains('"'));
@@ -1813,9 +1888,9 @@ test "allowedBytes after { restricts to property prefixes" {
 
     var g = try Grammar.init(testing.allocator, &schema);
     defer g.deinit();
-    _ = try g.acceptByte('{');
-    _ = try g.acceptByte('"');
-    const mask = try g.allowedBytes();
+    _ = g.acceptByte('{');
+    _ = g.acceptByte('"');
+    const mask = g.allowedBytes();
     try testing.expect(mask.contains('n')); // start of "name"
     try testing.expect(mask.contains('a')); // start of "age"
     try testing.expect(!mask.contains('z'));
@@ -1836,12 +1911,12 @@ test "no comma after the last property when additionalProperties is false" {
 
     var g = try Grammar.init(testing.allocator, &schema);
     defer g.deinit();
-    for ("{\"name\":\"a\",\"age\":1") |b| try testing.expect(try g.acceptByte(b));
+    for ("{\"name\":\"a\",\"age\":1") |b| try testing.expect(g.acceptByte(b));
 
-    const mask = try g.allowedBytes();
+    const mask = g.allowedBytes();
     try testing.expect(mask.contains('}'));
     try testing.expect(!mask.contains(','));
-    try testing.expect(!try g.acceptByte(','));
+    try testing.expect(!g.acceptByte(','));
 }
 
 test "comma still allowed while a property remains unseen" {
@@ -1852,9 +1927,9 @@ test "comma still allowed while a property remains unseen" {
 
     var g = try Grammar.init(testing.allocator, &schema);
     defer g.deinit();
-    for ("{\"name\":\"a\"") |b| try testing.expect(try g.acceptByte(b));
+    for ("{\"name\":\"a\"") |b| try testing.expect(g.acceptByte(b));
 
-    const mask = try g.allowedBytes();
+    const mask = g.allowedBytes();
     try testing.expect(mask.contains(','));
     // `}` is not: `age` is required and still unseen.
     try testing.expect(!mask.contains('}'));
@@ -1869,18 +1944,18 @@ test "snapshot/restore roundtrip" {
     var g = try Grammar.init(testing.allocator, &schema);
     defer g.deinit();
 
-    _ = try g.acceptByte('{');
+    _ = g.acceptByte('{');
     const snap = try g.snapshot();
     defer g.discardSnapshot(snap);
 
-    _ = try g.acceptByte('"');
-    _ = try g.acceptByte('a');
-    _ = try g.acceptByte('"');
-    try g.restoreFrom(snap);
+    _ = g.acceptByte('"');
+    _ = g.acceptByte('a');
+    _ = g.acceptByte('"');
+    g.restoreFrom(snap);
 
     // After restore we're back at expect_first_key_or_close. `"` is allowed
     // (start the required key); `}` is NOT allowed because required `a` is unseen.
-    const mask = try g.allowedBytes();
+    const mask = g.allowedBytes();
     try testing.expect(mask.contains('"'));
     try testing.expect(!mask.contains('}'));
 }
@@ -1924,11 +1999,11 @@ test "free whitespace is capped so a masked model cannot idle forever" {
     var g = try Grammar.init(testing.allocator, &schema);
     defer g.deinit();
 
-    try testing.expect(try g.acceptByte('{'));
+    try testing.expect(g.acceptByte('{'));
     var i: usize = 0;
-    while (i < MAX_FREE_WS) : (i += 1) try testing.expect(try g.acceptByte('\n'));
-    try testing.expect(!try g.acceptByte('\n'));
-    const capped = try g.allowedBytes();
+    while (i < MAX_FREE_WS) : (i += 1) try testing.expect(g.acceptByte('\n'));
+    try testing.expect(!g.acceptByte('\n'));
+    const capped = g.allowedBytes();
     try testing.expect(!capped.contains(' '));
     try testing.expect(capped.contains('"'));
 
@@ -1936,16 +2011,16 @@ test "free whitespace is capped so a masked model cannot idle forever" {
     const snap = try g.snapshot();
     defer g.discardSnapshot(snap);
     try feed(&g, "\"x\":");
-    try testing.expect(try g.acceptByte(' '));
-    try g.restoreFrom(snap);
-    try testing.expect(!try g.acceptByte(' '));
+    try testing.expect(g.acceptByte(' '));
+    g.restoreFrom(snap);
+    try testing.expect(!g.acceptByte(' '));
 
     try feed(&g, "\"x\":1}");
     try testing.expect(g.isComplete());
 }
 
 fn expectLegal(g: *Grammar, byte: u8, legal: bool) !void {
-    const mask = try g.allowedBytes();
+    const mask = g.allowedBytes();
     try testing.expectEqual(legal, mask.contains(byte));
 }
 
@@ -2085,7 +2160,7 @@ test "no reachable grammar state is a dead end" {
             defer g.deinit();
             var steps: usize = 0;
             while (steps < 300 and !g.isComplete()) : (steps += 1) {
-                const mask = try g.allowedBytes();
+                const mask = g.allowedBytes();
                 var legal: [256]u8 = undefined;
                 var n: usize = 0;
                 for (0..256) |b| {
@@ -2098,7 +2173,7 @@ test "no reachable grammar state is a dead end" {
                     std.debug.print("dead end: schema {s} seed {d} step {d}\n", .{ src, seed, steps });
                     return error.GrammarDeadEnd;
                 }
-                try testing.expect(try g.acceptByte(legal[rnd.uintLessThan(usize, n)]));
+                try testing.expect(g.acceptByte(legal[rnd.uintLessThan(usize, n)]));
             }
         }
     }
@@ -2158,7 +2233,7 @@ fn conforms(gpa: std.mem.Allocator, schema_src: []const u8, doc: []const u8) !bo
     defer schema.deinit();
     var g = try Grammar.init(gpa, &schema);
     defer g.deinit();
-    for (doc) |b| if (!try g.acceptByte(b)) return false;
+    for (doc) |b| if (!g.acceptByte(b)) return false;
     return g.isComplete();
 }
 
@@ -2257,11 +2332,11 @@ test "nesting at MAX_STACK - 1 masks { and [ so constraints stay alive through c
         var g = try Grammar.init(a, &schema);
         defer g.deinit();
 
-        for (0..MAX_STACK - 1) |_| try testing.expect(try g.acceptByte('['));
-        try testing.expectEqual(@as(usize, MAX_STACK - 1), g.stack.items.len);
+        for (0..MAX_STACK - 1) |_| try testing.expect(g.acceptByte('['));
+        try testing.expectEqual(@as(usize, MAX_STACK - 1), @as(usize, g.stack_len));
         try testing.expect(!g.isDead());
 
-        const mask = try g.allowedBytes();
+        const mask = g.allowedBytes();
         try testing.expect(!mask.contains('['));
         try testing.expect(!mask.contains('{'));
         try testing.expect(mask.contains(']'));
@@ -2269,12 +2344,12 @@ test "nesting at MAX_STACK - 1 masks { and [ so constraints stay alive through c
         try testing.expect(mask.contains('"'));
         try testing.expect(mask.contains('t'));
 
-        try testing.expect(!try g.acceptByte('['));
-        try testing.expect(!try g.acceptByte('{'));
+        try testing.expect(!g.acceptByte('['));
+        try testing.expect(!g.acceptByte('{'));
         try testing.expect(!g.isDead());
 
         try feed(&g, "1");
-        for (0..MAX_STACK - 1) |_| try testing.expect(try g.acceptByte(']'));
+        for (0..MAX_STACK - 1) |_| try testing.expect(g.acceptByte(']'));
         try testing.expect(!g.isDead());
         try testing.expect(g.isComplete());
     }
@@ -2287,22 +2362,22 @@ test "nesting at MAX_STACK - 1 masks { and [ so constraints stay alive through c
         defer g.deinit();
 
         for (0..MAX_STACK - 1) |_| try feed(&g, "{\"a\":");
-        try testing.expectEqual(@as(usize, MAX_STACK - 1), g.stack.items.len);
+        try testing.expectEqual(@as(usize, MAX_STACK - 1), @as(usize, g.stack_len));
         try testing.expect(!g.isDead());
 
-        const mask = try g.allowedBytes();
+        const mask = g.allowedBytes();
         try testing.expect(!mask.contains('{'));
         try testing.expect(!mask.contains('['));
         try testing.expect(mask.contains('t'));
         try testing.expect(mask.contains('"'));
         try testing.expect(mask.contains('1'));
 
-        try testing.expect(!try g.acceptByte('{'));
-        try testing.expect(!try g.acceptByte('['));
+        try testing.expect(!g.acceptByte('{'));
+        try testing.expect(!g.acceptByte('['));
         try testing.expect(!g.isDead());
 
         try feed(&g, "true");
-        for (0..MAX_STACK - 1) |_| try testing.expect(try g.acceptByte('}'));
+        for (0..MAX_STACK - 1) |_| try testing.expect(g.acceptByte('}'));
         try testing.expect(!g.isDead());
         try testing.expect(g.isComplete());
     }
@@ -2314,12 +2389,12 @@ test "nesting at MAX_STACK - 1 masks { and [ so constraints stay alive through c
         var g = try Grammar.init(a, &arr_schema);
         defer g.deinit();
 
-        for (0..MAX_STACK - 1) |_| try testing.expect(try g.acceptByte('['));
-        const mask = try g.allowedBytes();
+        for (0..MAX_STACK - 1) |_| try testing.expect(g.acceptByte('['));
+        const mask = g.allowedBytes();
         try testing.expect(!mask.contains('['));
         try testing.expect(!mask.contains('{'));
         try testing.expect(mask.contains(']'));
-        for (0..MAX_STACK - 1) |_| try testing.expect(try g.acceptByte(']'));
+        for (0..MAX_STACK - 1) |_| try testing.expect(g.acceptByte(']'));
         try testing.expect(!g.isDead());
         try testing.expect(g.isComplete());
     }
@@ -2333,18 +2408,18 @@ test "nesting at MAX_STACK - 1 masks { and [ so constraints stay alive through c
         defer g.deinit();
 
         for (0..MAX_STACK - 2) |_| try feed(&g, "{\"c\":");
-        try testing.expect(try g.acceptByte('{'));
-        try testing.expectEqual(@as(usize, MAX_STACK - 1), g.stack.items.len);
+        try testing.expect(g.acceptByte('{'));
+        try testing.expectEqual(@as(usize, MAX_STACK - 1), @as(usize, g.stack_len));
         // At depth 63, `"c"` requires a nested object at frame 64 and must be masked out; only `"v"` is eligible.
-        try testing.expect(try g.acceptByte('"'));
-        const key_mask = try g.allowedBytes();
+        try testing.expect(g.acceptByte('"'));
+        const key_mask = g.allowedBytes();
         try testing.expect(key_mask.contains('v'));
         try testing.expect(!key_mask.contains('c'));
         try feed(&g, "v\":1");
-        const after_mask = try g.allowedBytes();
+        const after_mask = g.allowedBytes();
         try testing.expect(!after_mask.contains(','));
         try testing.expect(after_mask.contains('}'));
-        try testing.expect(try g.acceptByte('}'));
+        try testing.expect(g.acceptByte('}'));
         for (0..MAX_STACK - 2) |_| try feed(&g, ",\"v\":1}");
         try testing.expect(!g.isDead());
         try testing.expect(g.isComplete());
@@ -2366,19 +2441,19 @@ test "required nested container and minItems>=1 container array stay dead-end-fr
         defer g.deinit();
 
         for (0..MAX_STACK - 3) |_| try feed(&g, "{\"c\":");
-        try testing.expect(try g.acceptByte('{'));
-        try testing.expectEqual(@as(usize, MAX_STACK - 2), g.stack.items.len);
+        try testing.expect(g.acceptByte('{'));
+        try testing.expectEqual(@as(usize, MAX_STACK - 2), @as(usize, g.stack_len));
 
-        try testing.expect(try g.acceptByte('"'));
-        const key_mask = try g.allowedBytes();
+        try testing.expect(g.acceptByte('"'));
+        const key_mask = g.allowedBytes();
         try testing.expect(key_mask.contains('m'));
         try testing.expect(!key_mask.contains('c'));
 
         try feed(&g, "meta\":{}");
-        const after_mask = try g.allowedBytes();
+        const after_mask = g.allowedBytes();
         try testing.expect(!after_mask.contains(','));
         try testing.expect(after_mask.contains('}'));
-        try testing.expect(try g.acceptByte('}'));
+        try testing.expect(g.acceptByte('}'));
         for (0..MAX_STACK - 3) |_| try feed(&g, ",\"meta\":{}}");
         try testing.expect(!g.isDead());
         try testing.expect(g.isComplete());
@@ -2396,16 +2471,16 @@ test "required nested container and minItems>=1 container array stay dead-end-fr
         defer g.deinit();
 
         for (0..MAX_STACK - 3) |_| try feed(&g, "{\"c\":");
-        try testing.expect(try g.acceptByte('{'));
-        try testing.expectEqual(@as(usize, MAX_STACK - 2), g.stack.items.len);
+        try testing.expect(g.acceptByte('{'));
+        try testing.expectEqual(@as(usize, MAX_STACK - 2), @as(usize, g.stack_len));
 
-        try testing.expect(try g.acceptByte('"'));
-        const key_mask = try g.allowedBytes();
+        try testing.expect(g.acceptByte('"'));
+        const key_mask = g.allowedBytes();
         try testing.expect(key_mask.contains('c'));
         try testing.expect(!key_mask.contains('i'));
         try feed(&g, "c\":{}");
-        try testing.expect(try g.acceptByte('}'));
-        for (0..MAX_STACK - 3) |_| try testing.expect(try g.acceptByte('}'));
+        try testing.expect(g.acceptByte('}'));
+        for (0..MAX_STACK - 3) |_| try testing.expect(g.acceptByte('}'));
         try testing.expect(!g.isDead());
         try testing.expect(g.isComplete());
     }
@@ -2468,10 +2543,10 @@ fn bruteAllowedBytes(g: *Grammar) !ByteMask {
     defer g.discardSnapshot(snap);
     var b: u16 = 0;
     while (b < 256) : (b += 1) {
-        try g.restoreFromPtr(&snap);
-        if (try g.tryAdvance(@intCast(b))) mask.add(@intCast(b));
+        g.restoreFromPtr(&snap);
+        if (g.tryAdvance(@intCast(b))) mask.add(@intCast(b));
     }
-    try g.restoreFromPtr(&snap);
+    g.restoreFromPtr(&snap);
     return mask;
 }
 
@@ -2514,12 +2589,12 @@ test "allowedBytes: analytical bit-exact parity with 256-byte trial across schem
         defer g.deinit();
 
         for (c.doc) |byte| {
-            const fast = try g.allowedBytes();
+            const fast = g.allowedBytes();
             const brute = try bruteAllowedBytes(&g);
             try testing.expectEqual(brute.bits, fast.bits);
-            try testing.expect(try g.acceptByte(byte));
+            try testing.expect(g.acceptByte(byte));
         }
-        const fast_end = try g.allowedBytes();
+        const fast_end = g.allowedBytes();
         const brute_end = try bruteAllowedBytes(&g);
         try testing.expectEqual(brute_end.bits, fast_end.bits);
     }
@@ -2535,10 +2610,10 @@ test "allowedBytes: analytical bit-exact parity with 256-byte trial across schem
     var big_g = try Grammar.init(a, &big_schema);
     defer big_g.deinit();
     for ("{\"p000\":1,\"p599\":2}") |byte| {
-        const fast = try big_g.allowedBytes();
+        const fast = big_g.allowedBytes();
         const brute = try bruteAllowedBytes(&big_g);
         try testing.expectEqual(brute.bits, fast.bits);
-        try testing.expect(try big_g.acceptByte(byte));
+        try testing.expect(big_g.acceptByte(byte));
     }
 
     // MAX_STACK - 1 nesting boundary parity.
@@ -2547,9 +2622,61 @@ test "allowedBytes: analytical bit-exact parity with 256-byte trial across schem
         defer schema.deinit();
         var g = try Grammar.init(a, &schema);
         defer g.deinit();
-        for (0..MAX_STACK - 1) |_| try testing.expect(try g.acceptByte('['));
-        const fast = try g.allowedBytes();
+        for (0..MAX_STACK - 1) |_| try testing.expect(g.acceptByte('['));
+        const fast = g.allowedBytes();
         const brute = try bruteAllowedBytes(&g);
         try testing.expectEqual(brute.bits, fast.bits);
+    }
+}
+
+test "Grammar infallibility: zero heap allocs for inline seen, pre-allocated seen_heap for deep recursive nesting" {
+    const a = testing.allocator;
+    // 1. Non-recursive schema with <= 8 seen words: Grammar.init succeeds even with failing_allocator!
+    {
+        var schema = try parseSchema(a, "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"object\",\"properties\":{\"c\":{\"type\":\"string\"}}}},\"required\":[\"a\"]}");
+        defer schema.deinit();
+        try testing.expect(schema.max_seen_words <= Grammar.seen_inline_cap);
+        var g = try Grammar.init(testing.failing_allocator, &schema);
+        defer g.deinit();
+        try testing.expect(g.seen_heap == null);
+        try feed(&g, "{\"a\":1,\"b\":{\"c\":\"ok\"}}");
+        try testing.expect(g.isComplete());
+    }
+
+    // 2. Deep recursive object schema (> 8 simultaneous seen words across 20 nested objects):
+    // Grammar.init pre-allocates seen_heap once; all acceptByte / snapshotIntoSlot / restoreFromPtr
+    // operations execute with zero further heap allocations.
+    {
+        var schema = try parseSchema(a, "{\"type\":\"object\",\"properties\":{\"n\":{\"$ref\":\"#\"},\"v\":{\"type\":\"integer\"}},\"additionalProperties\":false}");
+        defer schema.deinit();
+        try testing.expect(schema.max_seen_words > Grammar.seen_inline_cap);
+        var g = try Grammar.init(a, &schema);
+        defer g.deinit();
+        try testing.expect(g.seen_heap != null);
+
+        // Open 20 nested objects (20 seen words > 8 inline cap) and verify snapshotIntoSlot 0/1/2 + restoreFromPtr.
+        for (0..20) |_| try feed(&g, "{\"n\":");
+        try testing.expect(g.seen_len == 20);
+        var s0: Grammar.Snapshot = undefined;
+        var s1: Grammar.Snapshot = undefined;
+        var s2: Grammar.Snapshot = undefined;
+        g.snapshotIntoSlot(0, &s0);
+        try testing.expect(g.acceptByteFast('{'));
+        g.snapshotIntoSlot(1, &s1);
+        try testing.expect(g.acceptByteFast('"'));
+        g.snapshotIntoSlot(2, &s2);
+        try testing.expect(g.acceptByteFast('v'));
+        // Restore out of order and confirm exact state parity.
+        g.restoreFromPtr(&s2);
+        try testing.expect(g.allowedBytes().contains('v'));
+        g.restoreFromPtr(&s1);
+        try testing.expect(g.allowedBytes().contains('"'));
+        g.restoreFromPtr(&s0);
+        try testing.expectEqual(@as(u32, 20), g.seen_len);
+        // Close all 20 objects cleanly.
+        try feed(&g, "{}");
+        for (0..20) |_| try testing.expect(g.acceptByte('}'));
+        try testing.expect(g.isComplete());
+        try testing.expectEqual(@as(u32, 0), g.seen_len);
     }
 }

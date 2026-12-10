@@ -2552,7 +2552,7 @@ test "expert stream hit-only host route on OneSlotPools makes at most 1 allocati
     defer second.deinit();
 
     try t.expect(!second.workspace);
-    try t.expectEqual(@as(usize, 1), alloc_delta);
+    try t.expectEqual(@as(usize, 0), alloc_delta);
     try t.expectEqual(@as(usize, 0), resize_delta);
 }
 
@@ -3543,4 +3543,46 @@ test "expert stream: borrowLayer and restoreLayer refuse aliased layers with Exp
     try t.expectEqual(@as(usize, quant.component_count), eng.layers[1].slabs.len);
     eng.layers[1].borrowed = false;
     try eng.unaliasToOwnedPools();
+}
+
+test "expert stream: Prepared inline remapped pool (K <= 32), heap fallback (K > 32), and empty rate-group skip parity" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    const gl = eng.layers[1].grouped.?;
+
+    // 1. Single rate group hit (group 1 is empty -> skipped with zero cache_snapshots / resolveInto work)
+    //    uses inline pool slot (remapped_slot != null) and returns it cleanly on deinit.
+    {
+        var warm = try eng.prepareHost(1, &.{0});
+        try t.expect(warm.remapped_slot != null);
+        try t.expectEqual(@as(usize, 1), warm.remapped.len);
+        const expected_slot: u16 = @intCast(gl.slot_base[0] + @as(u32, @intCast(gl.caches[0].expert_to_slot[0])));
+        try t.expectEqual(expected_slot, warm.remapped[0]);
+        warm.deinitImmediate();
+        try t.expectEqual(std.math.maxInt(u32), eng.remapped_pool_free.load(.acquire));
+
+        const snaps_before = eng.cache_snapshots;
+        var hit = try eng.prepareHost(1, &.{ 0, 0 });
+        try t.expect(hit.remapped_slot != null);
+        try t.expectEqualSlices(u16, &.{ expected_slot, expected_slot }, hit.remapped);
+        // Empty group 1 is skipped: only 1 active group can snapshot/touch cache (never 2).
+        try t.expect(eng.cache_snapshots - snaps_before <= 1);
+        hit.deinitImmediate();
+        try t.expectEqual(std.math.maxInt(u32), eng.remapped_pool_free.load(.acquire));
+    }
+
+    // 2. K > 32 falls back cleanly to heap allocation (remapped_slot == null) with exact slot parity.
+    {
+        var wide_occ: [40]u16 = @splat(0);
+        var p = try eng.prepareHost(1, &wide_occ);
+        defer p.deinitImmediate();
+        try t.expect(p.remapped_slot == null);
+        try t.expectEqual(@as(usize, 40), p.remapped.len);
+        const expected_slot: u16 = @intCast(gl.slot_base[0] + @as(u32, @intCast(gl.caches[0].expert_to_slot[0])));
+        for (p.remapped) |slot| try t.expectEqual(expected_slot, slot);
+    }
+    try t.expectEqual(std.math.maxInt(u32), eng.remapped_pool_free.load(.acquire));
 }

@@ -92,6 +92,8 @@ pub const Node = struct {
 pub const Schema = struct {
     arena: std.heap.ArenaAllocator,
     root: *const Node,
+    /// Upper bound on simultaneous `seen` u64 words across all open objects up to depth `max_schema_depth`.
+    max_seen_words: u32 = 0,
     /// The first construct the parser relaxed to `any` (an unresolved `$ref`), named; null when there is none.
     /// The grammar's own best-effort constructs (anyOf, pattern, numeric bounds) are not counted here.
     relaxed: ?[]const u8 = null,
@@ -172,6 +174,7 @@ pub fn parseExplained(gpa: std.mem.Allocator, value: std.json.Value, detail: ?*D
     if (@as(usize, 1) + schema.root.min_depth > max_schema_depth) {
         return ctx.invalid("schema requires nesting deeper than {d} frames", .{max_schema_depth});
     }
+    schema.max_seen_words = try computeMaxSeenWords(gpa, ctx.nodes.items, schema.root);
     schema.relaxed = ctx.relaxed;
     return schema;
 }
@@ -284,6 +287,70 @@ fn computeMinDepths(nodes: []*Node) void {
         }
         n.obj_max_prop_min_depth = max_child;
     }
+}
+
+/// Exact DP upper bound on simultaneous `seen` u64 words across any valid container stack of
+/// depth `<= max_schema_depth` starting at `root`. Non-recursive schemas get their tight path sum
+/// (staying `<= 8` for inline storage); recursive schemas are bounded at depth `max_schema_depth`.
+fn computeMaxSeenWords(gpa: std.mem.Allocator, nodes: []*Node, root: *const Node) ParseError!u32 {
+    if (nodes.len == 0) return 0;
+    var index_map: std.AutoHashMapUnmanaged(*const Node, usize) = .empty;
+    defer index_map.deinit(gpa);
+    try index_map.ensureTotalCapacity(gpa, @intCast(nodes.len));
+    for (nodes, 0..) |n, i| index_map.putAssumeCapacity(n, i);
+
+    const dp_a = try gpa.alloc(u32, nodes.len);
+    defer gpa.free(dp_a);
+    const dp_b = try gpa.alloc(u32, nodes.len);
+    defer gpa.free(dp_b);
+    @memset(dp_a, 0);
+
+    var prev = dp_a;
+    var cur = dp_b;
+    for (0..max_schema_depth) |_| {
+        for (nodes, 0..) |n, i| {
+            var best_child: u32 = 0;
+            switch (n.kind) {
+                .object => {
+                    for (n.obj_properties) |p| {
+                        if (p.schema.kind == .never) continue;
+                        if (index_map.get(p.schema)) |ci| {
+                            if (prev[ci] > best_child) best_child = prev[ci];
+                        }
+                    }
+                    if (n.obj_additional) {
+                        if (n.obj_additional_schema) |s| {
+                            if (index_map.get(s)) |ci| {
+                                if (prev[ci] > best_child) best_child = prev[ci];
+                            }
+                        }
+                    }
+                    const own: u32 = @intCast((n.obj_properties.len + 63) / 64);
+                    cur[i] = own +| best_child;
+                },
+                .array => {
+                    if (n.arr_items) |it| {
+                        if (index_map.get(it)) |ci| best_child = prev[ci];
+                    }
+                    cur[i] = best_child;
+                },
+                .any_of => {
+                    for (n.any_of_options) |opt| {
+                        if (index_map.get(opt)) |ci| {
+                            if (prev[ci] > best_child) best_child = prev[ci];
+                        }
+                    }
+                    cur[i] = best_child;
+                },
+                else => cur[i] = 0,
+            }
+        }
+        const tmp = prev;
+        prev = cur;
+        cur = tmp;
+    }
+    const root_idx = index_map.get(root) orelse return 0;
+    return prev[root_idx];
 }
 
 /// A client's name or value cut to what a message can carry.

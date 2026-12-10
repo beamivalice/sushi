@@ -799,6 +799,7 @@ pub const Step = struct {
     sampling: SamplingParams,
     generated: []const u32 = &.{},
     grammar: ?[]const bool = null,
+    counter: ?*seen_penalty.Counter = null,
 
     pub fn mix(st: Step) Mix {
         var m: Mix = .{ .entry = .step, .suppress = st.sampling.suppress_mask != null, .greedy = isGreedyTemperature(st.sampling.temperature), .grammar = st.grammar != null };
@@ -821,7 +822,7 @@ pub fn sampleStep(allocator: std.mem.Allocator, st: Step, s: mlx.mlx_stream) !ml
         try applyGrammarMask(allocator, &masked, logits, g, s);
         logits = masked;
     }
-    return penalizedSampleLazy(allocator, logits, st.sampling, st.generated, s);
+    return penalizedSampleLazyCounted(allocator, logits, st.sampling, st.generated, st.counter, s);
 }
 
 /// The mix of `sampleToken` over these arguments.
@@ -838,12 +839,29 @@ fn tokenOf(drawn: mlx.mlx_array, vocab: c_int) !u32 {
 
 /// `sampleTokenLazy` under the request's penalties over `generated_ids`.
 pub fn penalizedSampleLazy(allocator: std.mem.Allocator, logits: mlx.mlx_array, sampling: SamplingParams, generated_ids: []const u32, s: mlx.mlx_stream) !mlx.mlx_array {
+    return penalizedSampleLazyCounted(allocator, logits, sampling, generated_ids, null, s);
+}
+
+/// Like `penalizedSampleLazy`, reusing incremental `counter` when non-null to avoid per-token
+/// full-vocab allocation and O(N) recount.
+pub fn penalizedSampleLazyCounted(
+    allocator: std.mem.Allocator,
+    logits: mlx.mlx_array,
+    sampling: SamplingParams,
+    generated_ids: []const u32,
+    counter: ?*seen_penalty.Counter,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
     const host = mlx.engine.enter(s);
     defer host.end();
     if (penaltyActive(sampling) and generated_ids.len > 0) {
         var penalized = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(penalized);
-        try applyPenaltiesWithAllocator(allocator, &penalized, logits, generated_ids, penaltiesOf(sampling), s);
+        if (counter) |c| {
+            try applyPenaltiesCounted(&penalized, logits, generated_ids, c, penaltiesOf(sampling), s);
+        } else {
+            try applyPenaltiesWithAllocator(allocator, &penalized, logits, generated_ids, penaltiesOf(sampling), s);
+        }
         return try sampleTokenLazy(penalized, sampling, s);
     }
     return try sampleTokenLazy(logits, sampling, s);
@@ -1350,12 +1368,15 @@ pub fn applyGrammarMask(allocator: std.mem.Allocator, res: *mlx.mlx_array, logit
     defer host.end();
     const shape = mlx.getShape(logits);
     const vocab_size: usize = @intCast(shape[shape.len - 1]);
-    const logit_mask = try maskForLogitVocab(allocator, mask, vocab_size);
-    defer logit_mask.deinit(allocator);
-
-    // Zig's `bool` is one byte and matches MLX's `.bool_` storage exactly.
     const arr_shape = [_]c_int{@intCast(vocab_size)};
-    const mask_arr = try mlx.newData(@ptrCast(logit_mask.slice.ptr), &arr_shape, .bool_);
+    const mask_arr = if (mask.len == vocab_size)
+        // Fast path: caller pre-sized mask_buf to logit vocab_size (zero alloc/memset/memcpy).
+        try mlx.newData(@ptrCast(mask.ptr), &arr_shape, .bool_)
+    else blk: {
+        const logit_mask = try maskForLogitVocab(allocator, mask, vocab_size);
+        defer logit_mask.deinit(allocator);
+        break :blk try mlx.newData(@ptrCast(logit_mask.slice.ptr), &arr_shape, .bool_);
+    };
     defer _ = mlx.mlx_array_free(mask_arr);
 
     const neg_inf = try mlx.newFloat(-std.math.inf(f32));

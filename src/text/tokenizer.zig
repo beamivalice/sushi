@@ -284,6 +284,12 @@ pub const Tokenizer = struct {
     /// Cached `definedVocabSize()`, valid when `defined_vocab_count == id_to_token.count()`.
     defined_vocab_size: usize = 0,
     defined_vocab_count: usize = 0,
+    /// Load-time flat bitset of vocab IDs carrying byte 0x0A (`\u{010A}` in byte-level BPE):
+    /// `(defined_vocab + 63) / 64` words (~31 KB for 248k vocab, L1D-resident).
+    /// Valid when `newline_vocab > 0 and newline_token_count == id_to_token.count()`.
+    newline_bits: []u64 = &.{},
+    newline_vocab: usize = 0,
+    newline_token_count: usize = 0,
 
     // Dynamic token IDs (populated from tokenizer.json added_tokens)
     bos_id: ?u32,
@@ -415,6 +421,10 @@ pub const Tokenizer = struct {
     fn freeLoadIndexes(self: *Tokenizer) void {
         if (self.specials_index) |*scan| scan.deinit(self.allocator);
         self.specials_index = null;
+        if (self.newline_bits.len > 0) self.allocator.free(self.newline_bits);
+        self.newline_bits = &.{};
+        self.newline_vocab = 0;
+        self.newline_token_count = 0;
         if (self.reserved_ids.len > 0) self.allocator.free(self.reserved_ids);
         if (self.assistant_blocked.len > 0) self.allocator.free(self.assistant_blocked);
         self.reserved_ids = &.{};
@@ -481,13 +491,42 @@ pub const Tokenizer = struct {
         if (cache) |c| c.put(segment, out.items[start..]) catch {};
     }
 
-    /// Builds the special-token matcher every encode reads and caches `definedVocabSize`.
+    /// Builds the special-token matcher every encode reads, caches `definedVocabSize`,
+    /// and precomputes the L1-resident `newline_bits` bitset for `tokenHasNewline`.
     pub fn indexSpecials(self: *Tokenizer) !void {
         const scan = try SpecialScan.init(self, self.allocator);
         if (self.specials_index) |*old| old.deinit(self.allocator);
         self.specials_index = scan;
         self.refreshDefinedVocabSize();
+        try self.buildNewlineBitset();
         if (self.prompt_tok_cache) |c| c.clear();
+    }
+
+    /// Precomputes a flat bitset (`(defined_vocab_size + 63) / 64` words) marking every token
+    /// carrying `\u{010A}` so `tokenHasNewline` runs in O(1) L1 cache without HashMap lookups.
+    pub fn buildNewlineBitset(self: *Tokenizer) !void {
+        if (self.newline_bits.len > 0) {
+            self.allocator.free(self.newline_bits);
+            self.newline_bits = &.{};
+        }
+        self.newline_vocab = 0;
+        self.newline_token_count = 0;
+        const vocab = self.defined_vocab_size;
+        const count = self.id_to_token.count();
+        if (vocab == 0 or count == 0) return;
+        const nwords = (vocab + 63) / 64;
+        const bits = try self.allocator.alloc(u64, nwords);
+        @memset(bits, 0);
+        var it = self.id_to_token.iterator();
+        while (it.next()) |entry| {
+            const id = entry.key_ptr.*;
+            if (id < vocab and std.mem.indexOf(u8, entry.value_ptr.*, "\u{010A}") != null) {
+                bits[id >> 6] |= @as(u64, 1) << @intCast(id & 63);
+            }
+        }
+        self.newline_bits = bits;
+        self.newline_vocab = vocab;
+        self.newline_token_count = count;
     }
 
     /// Recomputes and caches `definedVocabSize()` for O(1) reads during decode/prefill logprobs.
@@ -934,7 +973,13 @@ pub const Tokenizer = struct {
     }
 
     /// Does token `id` carry a line break? Byte-level vocabularies spell byte 0x0A as U+010A.
-    pub fn tokenHasNewline(self: *const Tokenizer, id: u32) bool {
+    /// Uses the load-time L1D bitset when `indexSpecials` built it and `id_to_token` is unchanged;
+    /// falls back to the map scan for unindexed/mutated test tokenizers.
+    pub inline fn tokenHasNewline(self: *const Tokenizer, id: u32) bool {
+        if (self.newline_vocab > 0 and self.newline_token_count == self.id_to_token.count()) {
+            if (id >= self.newline_vocab) return false;
+            return ((self.newline_bits[id >> 6] >> @intCast(id & 63)) & 1) != 0;
+        }
         const token = self.id_to_token.get(id) orelse return false;
         return std.mem.indexOf(u8, token, "\u{010A}") != null;
     }

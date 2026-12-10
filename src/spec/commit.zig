@@ -5,6 +5,7 @@
 const std = @import("std");
 const decode_constraints = @import("../text/decode_constraints.zig");
 const log = @import("../log.zig");
+const logprobs = @import("logprobs.zig");
 const metal_keys = @import("../metal_keys.zig");
 const mtp_lookup = @import("../mtp_lookup.zig");
 const round_cost = @import("../round_cost.zig");
@@ -267,6 +268,217 @@ pub const FilteredRow = struct {
         return if (v == v) @min(v, std.math.floatMax(f32)) else -std.math.inf(f32);
     }
 
+    inline fn scaledScalar(comptime has_suppress: bool, raw: f32, suppressed: bool, inv_t: f32) f32 {
+        if (comptime has_suppress) {
+            if (suppressed) return -std.math.inf(f32);
+        }
+        const v = raw * inv_t;
+        return if (v == v) @min(v, std.math.floatMax(f32)) else -std.math.inf(f32);
+    }
+
+    inline fn scaledVec(
+        comptime N: usize,
+        comptime has_suppress: bool,
+        logits: *const [N]f32,
+        mask: if (has_suppress) *const [N]bool else void,
+        inv_v: @Vector(N, f32),
+        neg_inf: @Vector(N, f32),
+        max_f32: @Vector(N, f32),
+    ) @Vector(N, f32) {
+        const raw: @Vector(N, f32) = logits.*;
+        const v = raw * inv_v;
+        const clamped = @min(v, max_f32);
+        const is_nan: @Vector(N, u1) = @bitCast(v != v);
+        if (comptime has_suppress) {
+            const sup: @Vector(N, u1) = @bitCast(@as(@Vector(N, bool), mask.*));
+            const kill: @Vector(N, bool) = @bitCast(sup | is_nan);
+            return @select(f32, kill, neg_inf, clamped);
+        }
+        return @select(f32, @as(@Vector(N, bool), @bitCast(is_nan)), neg_inf, clamped);
+    }
+
+    fn scaledMaxSlice(comptime has_suppress: bool, logits: []const f32, mask: []const bool, inv_t: f32) f32 {
+        if (comptime has_suppress) std.debug.assert(mask.len == logits.len);
+        const F8 = @Vector(8, f32);
+        const inv_v: F8 = @splat(inv_t);
+        const neg_inf: F8 = @splat(-std.math.inf(f32));
+        const max_f32: F8 = @splat(std.math.floatMax(f32));
+        var acc: F8 = neg_inf;
+        var i: usize = 0;
+        while (i + 8 <= logits.len) : (i += 8) {
+            const v = scaledVec(
+                8,
+                has_suppress,
+                logits[i..][0..8],
+                if (has_suppress) mask[i..][0..8] else {},
+                inv_v,
+                neg_inf,
+                max_f32,
+            );
+            acc = @max(acc, v);
+        }
+        var m: f32 = @reduce(.Max, acc);
+        while (i < logits.len) : (i += 1) {
+            const v = scaledScalar(has_suppress, logits[i], if (has_suppress) mask[i] else false, inv_t);
+            if (v > m) m = v;
+        }
+        return m;
+    }
+
+    fn scaledMax(logits: []const f32, suppress: ?[]const bool, inv_t: f32) f32 {
+        const masked_len: usize = if (suppress) |m| @min(m.len, logits.len) else 0;
+        var max_val: f32 = -std.math.inf(f32);
+        if (masked_len > 0) {
+            const m = suppress.?;
+            max_val = scaledMaxSlice(true, logits[0..masked_len], m[0..masked_len], inv_t);
+        }
+        if (masked_len < logits.len) {
+            const tail_max = scaledMaxSlice(false, logits[masked_len..], &.{}, inv_t);
+            if (tail_max > max_val) max_val = tail_max;
+        }
+        return max_val;
+    }
+
+    fn denseSumExpSlice(comptime has_suppress: bool, logits: []const f32, mask: []const bool, inv_t: f32, max_val: f32) f64 {
+        if (comptime has_suppress) std.debug.assert(mask.len == logits.len);
+        const F4 = @Vector(4, f32);
+        const D4 = @Vector(4, f64);
+        const inv_v: F4 = @splat(inv_t);
+        const neg_inf_f: F4 = @splat(-std.math.inf(f32));
+        const max_f32: F4 = @splat(std.math.floatMax(f32));
+        const max_d: D4 = @splat(@as(f64, max_val));
+        const lim_d: D4 = @splat(89.0);
+        const neg_inf_d: D4 = @splat(-std.math.inf(f64));
+        var acc: D4 = @splat(0.0);
+        var i: usize = 0;
+        while (i + 4 <= logits.len) : (i += 4) {
+            const v = scaledVec(
+                4,
+                has_suppress,
+                logits[i..][0..4],
+                if (has_suppress) mask[i..][0..4] else {},
+                inv_v,
+                neg_inf_f,
+                max_f32,
+            );
+            const valid_f: @Vector(4, u1) = @bitCast(v > neg_inf_f);
+            const v64: D4 = @floatCast(v);
+            const diff = max_d - v64;
+            const lt89: @Vector(4, u1) = @bitCast(diff < lim_d);
+            const keep: @Vector(4, bool) = @bitCast(valid_f & lt89);
+            if (@reduce(.Or, keep)) {
+                acc += logprobs.expNegF64x4(@select(f64, keep, -diff, neg_inf_d));
+            }
+        }
+        var z: f64 = @reduce(.Add, acc);
+        while (i < logits.len) : (i += 1) {
+            const v = scaledScalar(has_suppress, logits[i], if (has_suppress) mask[i] else false, inv_t);
+            if (v > -std.math.inf(f32)) {
+                const diff = @as(f64, max_val) - @as(f64, v);
+                if (diff < 89.0) z += @exp(-diff);
+            }
+        }
+        return z;
+    }
+
+    fn minPCountSlice(
+        comptime has_suppress: bool,
+        logits: []const f32,
+        mask: []const bool,
+        inv_t: f32,
+        max_val: f32,
+        lmp: f32,
+        kept_count: *usize,
+        z: *f64,
+    ) void {
+        if (comptime has_suppress) std.debug.assert(mask.len == logits.len);
+        const F8 = @Vector(8, f32);
+        const inv_v: F8 = @splat(inv_t);
+        const neg_inf: F8 = @splat(-std.math.inf(f32));
+        const max_f32: F8 = @splat(std.math.floatMax(f32));
+        const max_v: F8 = @splat(max_val);
+        const lmp_v: F8 = @splat(lmp);
+        var i: usize = 0;
+        while (i + 8 <= logits.len) : (i += 8) {
+            const v = scaledVec(
+                8,
+                has_suppress,
+                logits[i..][0..8],
+                if (has_suppress) mask[i..][0..8] else {},
+                inv_v,
+                neg_inf,
+                max_f32,
+            );
+            const valid: @Vector(8, u1) = @bitCast(v > neg_inf);
+            const ge: @Vector(8, u1) = @bitCast((v - max_v) >= lmp_v);
+            const keep: @Vector(8, bool) = @bitCast(valid & ge);
+            if (!@reduce(.Or, keep)) continue;
+            inline for (0..8) |l| {
+                if (keep[l]) {
+                    kept_count.* += 1;
+                    z.* += @exp(@as(f64, v[l]) - @as(f64, max_val));
+                }
+            }
+        }
+        while (i < logits.len) : (i += 1) {
+            const v = scaledScalar(has_suppress, logits[i], if (has_suppress) mask[i] else false, inv_t);
+            if (v > -std.math.inf(f32) and v - max_val >= lmp) {
+                kept_count.* += 1;
+                z.* += @exp(@as(f64, v) - @as(f64, max_val));
+            }
+        }
+    }
+
+    fn minPFillSlice(
+        comptime has_suppress: bool,
+        logits: []const f32,
+        mask: []const bool,
+        base: usize,
+        inv_t: f32,
+        max_val: f32,
+        lmp: f32,
+        inv_z: f64,
+        dst: []ProbEntry,
+        w: *usize,
+    ) void {
+        if (comptime has_suppress) std.debug.assert(mask.len == logits.len);
+        const F8 = @Vector(8, f32);
+        const inv_v: F8 = @splat(inv_t);
+        const neg_inf: F8 = @splat(-std.math.inf(f32));
+        const max_f32: F8 = @splat(std.math.floatMax(f32));
+        const max_v: F8 = @splat(max_val);
+        const lmp_v: F8 = @splat(lmp);
+        var i: usize = 0;
+        while (i + 8 <= logits.len) : (i += 8) {
+            const v = scaledVec(
+                8,
+                has_suppress,
+                logits[i..][0..8],
+                if (has_suppress) mask[i..][0..8] else {},
+                inv_v,
+                neg_inf,
+                max_f32,
+            );
+            const valid: @Vector(8, u1) = @bitCast(v > neg_inf);
+            const ge: @Vector(8, u1) = @bitCast((v - max_v) >= lmp_v);
+            const keep: @Vector(8, bool) = @bitCast(valid & ge);
+            if (!@reduce(.Or, keep)) continue;
+            inline for (0..8) |l| {
+                if (keep[l]) {
+                    dst[w.*] = .{ .id = @intCast(base + i + l), .prob = @floatCast(@exp(@as(f64, v[l]) - @as(f64, max_val)) * inv_z) };
+                    w.* += 1;
+                }
+            }
+        }
+        while (i < logits.len) : (i += 1) {
+            const v = scaledScalar(has_suppress, logits[i], if (has_suppress) mask[i] else false, inv_t);
+            if (v > -std.math.inf(f32) and v - max_val >= lmp) {
+                dst[w.*] = .{ .id = @intCast(base + i), .prob = @floatCast(@exp(@as(f64, v) - @as(f64, max_val)) * inv_z) };
+                w.* += 1;
+            }
+        }
+    }
+
     inline fn floatKey(x: f32) u32 {
         return metal_keys.floatKey(x, .preserve);
     }
@@ -281,25 +493,22 @@ pub const FilteredRow = struct {
             return .{ .kind = .degenerate };
         }
         const inv_t: f32 = 1.0 / sampling.temperature;
-        var max_val: f32 = -std.math.inf(f32);
-        for (0..logits.len) |i| {
-            const v = scaledVal(logits, suppress, i, inv_t);
-            if (v > max_val) max_val = v;
-        }
+        const max_val = scaledMax(logits, suppress, inv_t);
         if (!(max_val > -std.math.inf(f32))) return .{ .kind = .degenerate };
 
         const do_k = sampling.top_k > 0 and sampling.top_k < logits.len;
         const do_p = sampling.top_p < 1.0;
         const do_m = sampling.min_p > 0.0;
+        const masked_len: usize = if (suppress) |m| @min(m.len, logits.len) else 0;
 
         if (!do_k and !do_p and !do_m) {
             var z: f64 = 0.0;
-            for (0..logits.len) |i| {
-                const v = scaledVal(logits, suppress, i, inv_t);
-                if (v > -std.math.inf(f32)) {
-                    const diff = @as(f64, max_val) - @as(f64, v);
-                    if (diff < 89.0) z += @exp(-diff);
-                }
+            if (masked_len > 0) {
+                const m = suppress.?;
+                z += denseSumExpSlice(true, logits[0..masked_len], m[0..masked_len], inv_t, max_val);
+            }
+            if (masked_len < logits.len) {
+                z += denseSumExpSlice(false, logits[masked_len..], &.{}, inv_t, max_val);
             }
             if (!(z > 0.0)) return .{ .kind = .degenerate };
             return .{ .kind = .dense, .max_val = max_val, .inv_z = 1.0 / z, .inv_t = inv_t };
@@ -309,24 +518,24 @@ pub const FilteredRow = struct {
             const lmp: f32 = @log(sampling.min_p);
             var kept_count: usize = 0;
             var z: f64 = 0.0;
-            for (0..logits.len) |i| {
-                const v = scaledVal(logits, suppress, i, inv_t);
-                if (v > -std.math.inf(f32) and v - max_val >= lmp) {
-                    kept_count += 1;
-                    z += @exp(@as(f64, v) - @as(f64, max_val));
-                }
+            if (masked_len > 0) {
+                const m = suppress.?;
+                minPCountSlice(true, logits[0..masked_len], m[0..masked_len], inv_t, max_val, lmp, &kept_count, &z);
+            }
+            if (masked_len < logits.len) {
+                minPCountSlice(false, logits[masked_len..], &.{}, inv_t, max_val, lmp, &kept_count, &z);
             }
             if (kept_count == 0 or !(z > 0.0)) return .{ .kind = .degenerate };
             var row: FilteredRow = .{ .kind = .sparse, .len = kept_count };
             const dst = try row.allocDst(allocator, kept_count);
             const inv_z = 1.0 / z;
             var w: usize = 0;
-            for (0..logits.len) |i| {
-                const v = scaledVal(logits, suppress, i, inv_t);
-                if (v > -std.math.inf(f32) and v - max_val >= lmp) {
-                    dst[w] = .{ .id = @intCast(i), .prob = @floatCast(@exp(@as(f64, v) - @as(f64, max_val)) * inv_z) };
-                    w += 1;
-                }
+            if (masked_len > 0) {
+                const m = suppress.?;
+                minPFillSlice(true, logits[0..masked_len], m[0..masked_len], 0, inv_t, max_val, lmp, inv_z, dst, &w);
+            }
+            if (masked_len < logits.len) {
+                minPFillSlice(false, logits[masked_len..], &.{}, masked_len, inv_t, max_val, lmp, inv_z, dst, &w);
             }
             return row;
         }
@@ -363,46 +572,298 @@ pub const FilteredRow = struct {
         return a.id < b.id;
     }
 
-    fn buildShortlist(
+    fn histPassSlice(
+        comptime has_suppress: bool,
+        comptime do_k: bool,
+        logits: []const f32,
+        mask: []const bool,
+        base: usize,
+        inv_t: f32,
+        max_val: f32,
+        counts: *[32]u32,
+        cands: if (do_k) *[shortlist_cap]Cand else void,
+        n_cands: if (do_k) *usize else void,
+        dropped: if (do_k) *[31]u32 else void,
+    ) void {
+        if (comptime has_suppress) std.debug.assert(mask.len == logits.len);
+        const F8 = @Vector(8, f32);
+        const U8 = @Vector(8, u32);
+        const inv_v: F8 = @splat(inv_t);
+        const neg_inf: F8 = @splat(-std.math.inf(f32));
+        const max_f32: F8 = @splat(std.math.floatMax(f32));
+        const max_v: F8 = @splat(max_val);
+        const zero8: F8 = @splat(0.0);
+        const f31_8: F8 = @splat(31.0);
+        const u31_8: U8 = @splat(31);
+
+        var i: usize = 0;
+        while (i + 8 <= logits.len) : (i += 8) {
+            const v = scaledVec(
+                8,
+                has_suppress,
+                logits[i..][0..8],
+                if (has_suppress) mask[i..][0..8] else {},
+                inv_v,
+                neg_inf,
+                max_f32,
+            );
+            const valid = v > neg_inf;
+            const diff = max_v - v;
+            const clamped = @min(@max(diff, zero8), f31_8);
+            const buckets: U8 = @intFromFloat(@select(f32, valid, clamped, f31_8));
+            if (@reduce(.And, valid) and @reduce(.And, buckets == u31_8)) {
+                counts[31] += 8;
+                continue;
+            }
+            inline for (0..8) |l| {
+                if (valid[l]) {
+                    const b: usize = buckets[l];
+                    counts[b] += 1;
+                    if (comptime do_k) {
+                        if (b < 31) {
+                            if (n_cands.* < shortlist_cap) {
+                                cands[n_cands.*] = .{
+                                    .id = @intCast(base + i + l),
+                                    .key = floatKey(v[l]),
+                                    .val = v[l],
+                                    .exp_w = @exp(@as(f64, v[l]) - @as(f64, max_val)),
+                                };
+                                n_cands.* += 1;
+                            } else {
+                                dropped[b] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        while (i < logits.len) : (i += 1) {
+            const v = scaledScalar(has_suppress, logits[i], if (has_suppress) mask[i] else false, inv_t);
+            if (!(v > -std.math.inf(f32))) continue;
+            const diff = max_val - v;
+            const b: usize = if (diff >= 31.0) 31 else @intFromFloat(@max(@as(f32, 0.0), diff));
+            counts[b] += 1;
+            if (comptime do_k) {
+                if (b < 31) {
+                    if (n_cands.* < shortlist_cap) {
+                        cands[n_cands.*] = .{
+                            .id = @intCast(base + i),
+                            .key = floatKey(v),
+                            .val = v,
+                            .exp_w = @exp(@as(f64, v) - @as(f64, max_val)),
+                        };
+                        n_cands.* += 1;
+                    } else {
+                        dropped[b] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn rescanSlice(
+        comptime has_suppress: bool,
+        comptime do_k: bool,
+        comptime do_p: bool,
+        logits: []const f32,
+        mask: []const bool,
+        base: usize,
+        inv_t: f32,
+        max_val: f32,
+        cut: usize,
+        cands: *[shortlist_cap]Cand,
+        n_cands: *usize,
+        rest_exp: *f64,
+    ) bool {
+        if (comptime has_suppress) std.debug.assert(mask.len == logits.len);
+        const cut_f: f32 = @floatFromInt(cut + 1);
+        const track_rest = comptime (!do_k and do_p);
+
+        if (comptime track_rest) {
+            const F4 = @Vector(4, f32);
+            const D4 = @Vector(4, f64);
+            const inv_v: F4 = @splat(inv_t);
+            const neg_inf_f: F4 = @splat(-std.math.inf(f32));
+            const max_f32: F4 = @splat(std.math.floatMax(f32));
+            const max_f4: F4 = @splat(max_val);
+            const cut_v4: F4 = @splat(cut_f);
+            const max_d4: D4 = @splat(@as(f64, max_val));
+            const lim_d4: D4 = @splat(89.0);
+            const neg_inf_d4: D4 = @splat(-std.math.inf(f64));
+            var rest_acc: D4 = @splat(0.0);
+            var rest_scalar: f64 = 0.0;
+            var i: usize = 0;
+            while (i + 4 <= logits.len) : (i += 4) {
+                const v = scaledVec(
+                    4,
+                    has_suppress,
+                    logits[i..][0..4],
+                    if (has_suppress) mask[i..][0..4] else {},
+                    inv_v,
+                    neg_inf_f,
+                    max_f32,
+                );
+                const valid_u: @Vector(4, u1) = @bitCast(v > neg_inf_f);
+                const diff = max_f4 - v;
+                const lt_cut_u: @Vector(4, u1) = @bitCast(diff < cut_v4);
+                const in_cut: @Vector(4, bool) = @bitCast(valid_u & lt_cut_u);
+                if (!@reduce(.Or, in_cut)) {
+                    const v64: D4 = @floatCast(v);
+                    const d64 = max_d4 - v64;
+                    const lt89_u: @Vector(4, u1) = @bitCast(d64 < lim_d4);
+                    const in_tail: @Vector(4, bool) = @bitCast(valid_u & lt89_u);
+                    if (@reduce(.Or, in_tail)) {
+                        rest_acc += logprobs.expNegF64x4(@select(f64, in_tail, -d64, neg_inf_d4));
+                    }
+                } else {
+                    const valid: @Vector(4, bool) = @bitCast(valid_u);
+                    inline for (0..4) |l| {
+                        if (valid[l]) {
+                            if (in_cut[l]) {
+                                if (n_cands.* >= shortlist_cap) return false;
+                                cands[n_cands.*] = .{
+                                    .id = @intCast(base + i + l),
+                                    .key = floatKey(v[l]),
+                                    .val = v[l],
+                                    .exp_w = @exp(@as(f64, v[l]) - @as(f64, max_val)),
+                                };
+                                n_cands.* += 1;
+                            } else {
+                                const d64 = @as(f64, max_val) - @as(f64, v[l]);
+                                if (d64 < 89.0) rest_scalar += @exp(-d64);
+                            }
+                        }
+                    }
+                }
+            }
+            while (i < logits.len) : (i += 1) {
+                const v = scaledScalar(has_suppress, logits[i], if (has_suppress) mask[i] else false, inv_t);
+                if (!(v > -std.math.inf(f32))) continue;
+                const diff = max_val - v;
+                if (diff < cut_f) {
+                    if (n_cands.* >= shortlist_cap) return false;
+                    cands[n_cands.*] = .{
+                        .id = @intCast(base + i),
+                        .key = floatKey(v),
+                        .val = v,
+                        .exp_w = @exp(@as(f64, v) - @as(f64, max_val)),
+                    };
+                    n_cands.* += 1;
+                } else {
+                    const d64 = @as(f64, max_val) - @as(f64, v);
+                    if (d64 < 89.0) rest_scalar += @exp(-d64);
+                }
+            }
+            rest_exp.* += @reduce(.Add, rest_acc) + rest_scalar;
+            return true;
+        }
+
+        const F8 = @Vector(8, f32);
+        const inv_v: F8 = @splat(inv_t);
+        const neg_inf: F8 = @splat(-std.math.inf(f32));
+        const max_f32: F8 = @splat(std.math.floatMax(f32));
+        const max_f8: F8 = @splat(max_val);
+        const cut_v8: F8 = @splat(cut_f);
+        var i: usize = 0;
+        while (i + 8 <= logits.len) : (i += 8) {
+            const v = scaledVec(
+                8,
+                has_suppress,
+                logits[i..][0..8],
+                if (has_suppress) mask[i..][0..8] else {},
+                inv_v,
+                neg_inf,
+                max_f32,
+            );
+            const valid_u: @Vector(8, u1) = @bitCast(v > neg_inf);
+            const lt_cut_u: @Vector(8, u1) = @bitCast((max_f8 - v) < cut_v8);
+            const in_cut: @Vector(8, bool) = @bitCast(valid_u & lt_cut_u);
+            if (!@reduce(.Or, in_cut)) continue;
+            inline for (0..8) |l| {
+                if (in_cut[l]) {
+                    if (n_cands.* >= shortlist_cap) return false;
+                    cands[n_cands.*] = .{
+                        .id = @intCast(base + i + l),
+                        .key = floatKey(v[l]),
+                        .val = v[l],
+                        .exp_w = @exp(@as(f64, v[l]) - @as(f64, max_val)),
+                    };
+                    n_cands.* += 1;
+                }
+            }
+        }
+        while (i < logits.len) : (i += 1) {
+            const v = scaledScalar(has_suppress, logits[i], if (has_suppress) mask[i] else false, inv_t);
+            if (!(v > -std.math.inf(f32))) continue;
+            if (max_val - v < cut_f) {
+                if (n_cands.* >= shortlist_cap) return false;
+                cands[n_cands.*] = .{
+                    .id = @intCast(base + i),
+                    .key = floatKey(v),
+                    .val = v,
+                    .exp_w = @exp(@as(f64, v) - @as(f64, max_val)),
+                };
+                n_cands.* += 1;
+            }
+        }
+        return true;
+    }
+
+    fn buildShortlistImpl(
+        comptime has_suppress: bool,
+        comptime do_k: bool,
+        comptime do_p: bool,
         allocator: std.mem.Allocator,
         logits: []const f32,
         suppress: ?[]const bool,
         sampling: sampler.SamplingParams,
         inv_t: f32,
         max_val: f32,
-        do_k: bool,
-        do_p: bool,
         do_m: bool,
     ) !?FilteredRow {
-        // One pass over the vocab: the histogram, plus — when `top_k` alone bounds the row — the
-        // candidate entries themselves. `cut` never reaches 31, so every candidate lives in a bucket
-        // below 31 and can be kept here instead of re-walking the vocab. The `top_p`-only path needs
-        // `rest_exp` accumulated in ascending id order, which needs `cut` first, so it keeps the rescan.
+        const masked_len: usize = if (comptime has_suppress) @min(suppress.?.len, logits.len) else 0;
         var counts: [32]u32 = @splat(0);
         var cands: [shortlist_cap]Cand = undefined;
         var n_cands: usize = 0;
         var dropped: [31]u32 = @splat(0);
-        for (0..logits.len) |i| {
-            const v = scaledVal(logits, suppress, i, inv_t);
-            if (!(v > -std.math.inf(f32))) continue;
-            const diff = max_val - v;
-            const b: usize = if (diff >= 31.0) 31 else @intFromFloat(@max(@as(f32, 0.0), diff));
-            counts[b] += 1;
-            if (!do_k or b >= 31) continue;
-            if (n_cands < shortlist_cap) {
-                cands[n_cands] = .{
-                    .id = @intCast(i),
-                    .key = floatKey(v),
-                    .val = v,
-                    .exp_w = @exp(@as(f64, v) - @as(f64, max_val)),
-                };
-                n_cands += 1;
-            } else dropped[b] += 1;
+
+        if (comptime has_suppress) {
+            if (masked_len > 0) {
+                const m = suppress.?;
+                histPassSlice(
+                    true,
+                    do_k,
+                    logits[0..masked_len],
+                    m[0..masked_len],
+                    0,
+                    inv_t,
+                    max_val,
+                    &counts,
+                    if (do_k) &cands else {},
+                    if (do_k) &n_cands else {},
+                    if (do_k) &dropped else {},
+                );
+            }
+        }
+        if (masked_len < logits.len) {
+            histPassSlice(
+                false,
+                do_k,
+                logits[masked_len..],
+                &.{},
+                masked_len,
+                inv_t,
+                max_val,
+                &counts,
+                if (do_k) &cands else {},
+                if (do_k) &n_cands else {},
+                if (do_k) &dropped else {},
+            );
         }
 
         var cut: usize = 31;
         var total: usize = 0;
-        if (do_k) {
+        if (comptime do_k) {
             var cc: usize = 0;
             for (0..31) |b| {
                 cc += counts[b];
@@ -441,19 +902,16 @@ pub const FilteredRow = struct {
         if (cut >= 31 or total == 0 or total > shortlist_cap) return null;
 
         var rest_exp: f64 = 0.0;
-        // `cut` is only known now, and a bucket-31 entry is never a candidate: the fused pass may have
-        // to be re-walked when an entry the shortlist needed was dropped for want of room.
         var rescan = !do_k;
-        if (do_k) {
+        if (comptime do_k) {
             for (0..@min(cut + 1, dropped.len)) |b| {
                 if (dropped[b] != 0) rescan = true;
             }
             if (!rescan) {
+                const cut_f: f32 = @floatFromInt(cut + 1);
                 var w: usize = 0;
                 for (cands[0..n_cands]) |c| {
-                    const diff = max_val - c.val;
-                    const b: usize = if (diff >= 31.0) 31 else @intFromFloat(@max(@as(f32, 0.0), diff));
-                    if (b <= cut) {
+                    if (max_val - c.val < cut_f) {
                         cands[w] = c;
                         w += 1;
                     }
@@ -463,32 +921,26 @@ pub const FilteredRow = struct {
         }
         if (rescan) {
             n_cands = 0;
-            for (0..logits.len) |i| {
-                const v = scaledVal(logits, suppress, i, inv_t);
-                if (!(v > -std.math.inf(f32))) continue;
-                const diff = max_val - v;
-                const b: usize = if (diff >= 31.0) 31 else @intFromFloat(@max(@as(f32, 0.0), diff));
-                if (b <= cut) {
-                    if (n_cands >= shortlist_cap) return null;
-                    cands[n_cands] = .{
-                        .id = @intCast(i),
-                        .key = floatKey(v),
-                        .val = v,
-                        .exp_w = @exp(@as(f64, v) - @as(f64, max_val)),
-                    };
-                    n_cands += 1;
-                } else if (!do_k and do_p) {
-                    const d64 = @as(f64, max_val) - @as(f64, v);
-                    if (d64 < 89.0) rest_exp += @exp(-d64);
+            if (comptime has_suppress) {
+                if (masked_len > 0) {
+                    const m = suppress.?;
+                    if (!rescanSlice(true, do_k, do_p, logits[0..masked_len], m[0..masked_len], 0, inv_t, max_val, cut, &cands, &n_cands, &rest_exp)) {
+                        return null;
+                    }
+                }
+            }
+            if (masked_len < logits.len) {
+                if (!rescanSlice(false, do_k, do_p, logits[masked_len..], &.{}, masked_len, inv_t, max_val, cut, &cands, &n_cands, &rest_exp)) {
+                    return null;
                 }
             }
         }
         if (n_cands == 0) return .{ .kind = .degenerate };
         std.mem.sort(Cand, cands[0..n_cands], {}, candBefore);
 
-        var kept: usize = if (do_k) @min(n_cands, sampling.top_k) else n_cands;
-        if (do_p) {
-            var z_all: f64 = if (!do_k) rest_exp else 0.0;
+        var kept: usize = if (comptime do_k) @min(n_cands, sampling.top_k) else n_cands;
+        if (comptime do_p) {
+            var z_all: f64 = if (comptime !do_k) rest_exp else 0.0;
             for (cands[0..kept]) |c| z_all += c.exp_w;
             const pz = @as(f64, @max(sampling.top_p, std.math.floatMin(f32))) * z_all;
             var above: f64 = 0.0;
@@ -497,7 +949,9 @@ pub const FilteredRow = struct {
                 if (above < pz) n_p += 1;
                 above += c.exp_w;
             }
-            if (!do_k and n_p == kept and above < pz and rest_exp > 0.0) return null;
+            if (comptime !do_k) {
+                if (n_p == kept and above < pz and rest_exp > 0.0) return null;
+            }
             kept = @max(@as(usize, 1), n_p);
         }
         if (do_m) {
@@ -519,6 +973,32 @@ pub const FilteredRow = struct {
         }
         std.mem.sort(ProbEntry, dst, {}, entryById);
         return row;
+    }
+
+    fn buildShortlist(
+        allocator: std.mem.Allocator,
+        logits: []const f32,
+        suppress: ?[]const bool,
+        sampling: sampler.SamplingParams,
+        inv_t: f32,
+        max_val: f32,
+        do_k: bool,
+        do_p: bool,
+        do_m: bool,
+    ) !?FilteredRow {
+        const has_suppress = suppress != null and suppress.?.len > 0;
+        if (has_suppress) {
+            if (do_k) {
+                if (do_p) return buildShortlistImpl(true, true, true, allocator, logits, suppress, sampling, inv_t, max_val, do_m);
+                return buildShortlistImpl(true, true, false, allocator, logits, suppress, sampling, inv_t, max_val, do_m);
+            }
+            return buildShortlistImpl(true, false, true, allocator, logits, suppress, sampling, inv_t, max_val, do_m);
+        }
+        if (do_k) {
+            if (do_p) return buildShortlistImpl(false, true, true, allocator, logits, null, sampling, inv_t, max_val, do_m);
+            return buildShortlistImpl(false, true, false, allocator, logits, null, sampling, inv_t, max_val, do_m);
+        }
+        return buildShortlistImpl(false, false, true, allocator, logits, null, sampling, inv_t, max_val, do_m);
     }
 
     pub fn buildFullSorted(
@@ -658,6 +1138,83 @@ pub const FilteredRow = struct {
         };
     }
 
+    inline fn denseProbVec4(
+        comptime has_suppress: bool,
+        logits: *const [4]f32,
+        mask: if (has_suppress) *const [4]bool else void,
+        inv_t: f32,
+        max_val: f32,
+        inv_z: f64,
+    ) @Vector(4, f64) {
+        const F4 = @Vector(4, f32);
+        const D4 = @Vector(4, f64);
+        const neg_inf_f: F4 = @splat(-std.math.inf(f32));
+        const v = scaledVec(4, has_suppress, logits, mask, @splat(inv_t), neg_inf_f, @splat(std.math.floatMax(f32)));
+        const valid_u: @Vector(4, u1) = @bitCast(v > neg_inf_f);
+        const diff = @as(D4, @splat(@as(f64, max_val))) - @as(D4, @floatCast(v));
+        const lt89_u: @Vector(4, u1) = @bitCast(diff < @as(D4, @splat(89.0)));
+        const keep: @Vector(4, bool) = @bitCast(valid_u & lt89_u);
+        if (!@reduce(.Or, keep)) return @splat(0.0);
+        return logprobs.expNegF64x4(@select(f64, keep, -diff, @as(D4, @splat(-std.math.inf(f64))))) * @as(D4, @splat(inv_z));
+    }
+
+    inline fn denseProbScalar(comptime has_suppress: bool, raw: f32, suppressed: bool, inv_t: f32, max_val: f32, inv_z: f64) f64 {
+        const v = scaledScalar(has_suppress, raw, suppressed, inv_t);
+        if (!(v > -std.math.inf(f32))) return 0.0;
+        const diff = @as(f64, max_val) - @as(f64, v);
+        if (diff >= 89.0) return 0.0;
+        return @exp(-diff) * inv_z;
+    }
+
+    fn sampleDenseSlice(
+        self: *const FilteredRow,
+        comptime has_suppress: bool,
+        logits: []const f32,
+        mask: []const bool,
+        base: usize,
+        target: f64,
+        cdf: *f64,
+        last: *u32,
+    ) ?u32 {
+        if (comptime has_suppress) std.debug.assert(mask.len == logits.len);
+        var i: usize = 0;
+        while (i + 4 <= logits.len) : (i += 4) {
+            const p4 = denseProbVec4(
+                has_suppress,
+                logits[i..][0..4],
+                if (has_suppress) mask[i..][0..4] else {},
+                self.inv_t,
+                self.max_val,
+                self.inv_z,
+            );
+            const sum4 = @reduce(.Add, p4);
+            if (sum4 == 0.0) continue;
+            if (cdf.* + sum4 < target) {
+                cdf.* += sum4;
+                inline for (0..4) |l| {
+                    if (p4[l] > 0.0) last.* = @intCast(base + i + l);
+                }
+                continue;
+            }
+            inline for (0..4) |l| {
+                if (p4[l] > 0.0) {
+                    last.* = @intCast(base + i + l);
+                    cdf.* += p4[l];
+                    if (cdf.* >= target) return last.*;
+                }
+            }
+        }
+        while (i < logits.len) : (i += 1) {
+            const p = denseProbScalar(has_suppress, logits[i], if (has_suppress) mask[i] else false, self.inv_t, self.max_val, self.inv_z);
+            if (p > 0.0) {
+                last.* = @intCast(base + i);
+                cdf.* += p;
+                if (cdf.* >= target) return last.*;
+            }
+        }
+        return null;
+    }
+
     pub fn sample(self: *const FilteredRow, logits: []const f32, suppress: ?[]const bool, u: f32) u32 {
         return switch (self.kind) {
             .degenerate => 0,
@@ -677,19 +1234,335 @@ pub const FilteredRow = struct {
                 const target: f64 = @as(f64, u);
                 var cdf: f64 = 0.0;
                 var last: u32 = 0;
-                for (0..logits.len) |i| {
-                    const p = self.probOf(logits, suppress, @intCast(i));
-                    if (p > 0.0) {
-                        last = @intCast(i);
-                        cdf += p;
-                        if (cdf >= target) break :blk last;
-                    }
+                const masked_len: usize = if (suppress) |m| @min(m.len, logits.len) else 0;
+                if (masked_len > 0) {
+                    const m = suppress.?;
+                    if (self.sampleDenseSlice(true, logits[0..masked_len], m[0..masked_len], 0, target, &cdf, &last)) |hit| break :blk hit;
+                }
+                if (masked_len < logits.len) {
+                    if (self.sampleDenseSlice(false, logits[masked_len..], &.{}, masked_len, target, &cdf, &last)) |hit| break :blk hit;
                 }
                 break :blk last;
             },
         };
     }
 };
+
+fn sparseResidualWithQKind(
+    comptime q_kind: FilteredRow.Kind,
+    p_row: *const FilteredRow,
+    p_logits: []const f32,
+    q_row: *const FilteredRow,
+    q_logits: []const f32,
+    suppress: ?[]const bool,
+    u: f32,
+) u32 {
+    const ps = p_row.entries();
+    if (ps.len == 0) return 0;
+    const qs = if (comptime q_kind == .sparse) q_row.entries() else &[_]ProbEntry{};
+    const q_point: u32 = switch (comptime q_kind) {
+        .degenerate => 0,
+        .point_mass => q_row.point_id,
+        else => 0,
+    };
+
+    var total_res: f64 = 0.0;
+    var qi: usize = 0;
+    for (ps) |pe| {
+        const q_val: f64 = switch (comptime q_kind) {
+            .sparse => blk: {
+                while (qi < qs.len and qs[qi].id < pe.id) : (qi += 1) {}
+                break :blk if (qi < qs.len and qs[qi].id == pe.id) @as(f64, qs[qi].prob) else 0.0;
+            },
+            .degenerate, .point_mass => if (pe.id == q_point) 1.0 else 0.0,
+            .dense => q_row.probOf(q_logits, suppress, pe.id),
+        };
+        total_res += @max(0.0, @as(f64, pe.prob) - q_val);
+    }
+    if (!(total_res > 1e-12)) return p_row.sample(p_logits, suppress, u);
+    const target = @as(f64, u) * total_res;
+    var cdf: f64 = 0.0;
+    var last_pos: u32 = ps[ps.len - 1].id;
+    qi = 0;
+    for (ps) |pe| {
+        const q_val: f64 = switch (comptime q_kind) {
+            .sparse => blk: {
+                while (qi < qs.len and qs[qi].id < pe.id) : (qi += 1) {}
+                break :blk if (qi < qs.len and qs[qi].id == pe.id) @as(f64, qs[qi].prob) else 0.0;
+            },
+            .degenerate, .point_mass => if (pe.id == q_point) 1.0 else 0.0,
+            .dense => q_row.probOf(q_logits, suppress, pe.id),
+        };
+        const r = @max(0.0, @as(f64, pe.prob) - q_val);
+        if (r > 0.0) {
+            last_pos = pe.id;
+            cdf += r;
+            if (cdf >= target) return pe.id;
+        }
+    }
+    return last_pos;
+}
+
+fn denseResidualSumSlice(
+    comptime q_kind: FilteredRow.Kind,
+    comptime has_suppress: bool,
+    p_row: *const FilteredRow,
+    p_logits: []const f32,
+    q_row: *const FilteredRow,
+    q_logits: []const f32,
+    mask: []const bool,
+    base: usize,
+    qs: []const ProbEntry,
+    qi: *usize,
+) f64 {
+    if (comptime has_suppress) std.debug.assert(mask.len == p_logits.len);
+    if (comptime q_kind == .dense) std.debug.assert(q_logits.len == p_logits.len);
+    const D4 = @Vector(4, f64);
+    const zero4: D4 = @splat(0.0);
+    const q_point: u32 = switch (comptime q_kind) {
+        .degenerate => 0,
+        .point_mass => q_row.point_id,
+        else => 0,
+    };
+
+    var acc: D4 = zero4;
+    var i: usize = 0;
+    while (i + 4 <= p_logits.len) : (i += 4) {
+        const p4 = FilteredRow.denseProbVec4(
+            has_suppress,
+            p_logits[i..][0..4],
+            if (has_suppress) mask[i..][0..4] else {},
+            p_row.inv_t,
+            p_row.max_val,
+            p_row.inv_z,
+        );
+        const q4: D4 = switch (comptime q_kind) {
+            .dense => FilteredRow.denseProbVec4(
+                has_suppress,
+                q_logits[i..][0..4],
+                if (has_suppress) mask[i..][0..4] else {},
+                q_row.inv_t,
+                q_row.max_val,
+                q_row.inv_z,
+            ),
+            .sparse => blk: {
+                const start_id: u32 = @intCast(base + i);
+                while (qi.* < qs.len and qs[qi.*].id < start_id) : (qi.* += 1) {}
+                if (qi.* >= qs.len or qs[qi.*].id >= start_id + 4) break :blk zero4;
+                var qv = [4]f64{ 0.0, 0.0, 0.0, 0.0 };
+                while (qi.* < qs.len and qs[qi.*].id < start_id + 4) : (qi.* += 1) {
+                    qv[qs[qi.*].id - start_id] = @as(f64, qs[qi.*].prob);
+                }
+                break :blk qv;
+            },
+            .degenerate, .point_mass => blk: {
+                const start_id: u32 = @intCast(base + i);
+                if (q_point < start_id or q_point >= start_id + 4) break :blk zero4;
+                var qv = [4]f64{ 0.0, 0.0, 0.0, 0.0 };
+                qv[q_point - start_id] = 1.0;
+                break :blk qv;
+            },
+        };
+        acc += @max(zero4, p4 - q4);
+    }
+    var total = @reduce(.Add, acc);
+    while (i < p_logits.len) : (i += 1) {
+        const id: u32 = @intCast(base + i);
+        const p_val = FilteredRow.denseProbScalar(has_suppress, p_logits[i], if (has_suppress) mask[i] else false, p_row.inv_t, p_row.max_val, p_row.inv_z);
+        const q_val: f64 = switch (comptime q_kind) {
+            .dense => FilteredRow.denseProbScalar(has_suppress, q_logits[i], if (has_suppress) mask[i] else false, q_row.inv_t, q_row.max_val, q_row.inv_z),
+            .sparse => blk: {
+                while (qi.* < qs.len and qs[qi.*].id < id) : (qi.* += 1) {}
+                break :blk if (qi.* < qs.len and qs[qi.*].id == id) @as(f64, qs[qi.*].prob) else 0.0;
+            },
+            .degenerate, .point_mass => if (id == q_point) 1.0 else 0.0,
+        };
+        total += @max(0.0, p_val - q_val);
+    }
+    return total;
+}
+
+fn denseResidualPickSlice(
+    comptime q_kind: FilteredRow.Kind,
+    comptime has_suppress: bool,
+    p_row: *const FilteredRow,
+    p_logits: []const f32,
+    q_row: *const FilteredRow,
+    q_logits: []const f32,
+    mask: []const bool,
+    base: usize,
+    qs: []const ProbEntry,
+    qi: *usize,
+    target: f64,
+    cdf: *f64,
+    last_pos: *u32,
+) ?u32 {
+    if (comptime has_suppress) std.debug.assert(mask.len == p_logits.len);
+    if (comptime q_kind == .dense) std.debug.assert(q_logits.len == p_logits.len);
+    const D4 = @Vector(4, f64);
+    const zero4: D4 = @splat(0.0);
+    const q_point: u32 = switch (comptime q_kind) {
+        .degenerate => 0,
+        .point_mass => q_row.point_id,
+        else => 0,
+    };
+
+    var i: usize = 0;
+    while (i + 4 <= p_logits.len) : (i += 4) {
+        const p4 = FilteredRow.denseProbVec4(
+            has_suppress,
+            p_logits[i..][0..4],
+            if (has_suppress) mask[i..][0..4] else {},
+            p_row.inv_t,
+            p_row.max_val,
+            p_row.inv_z,
+        );
+        const q4: D4 = switch (comptime q_kind) {
+            .dense => FilteredRow.denseProbVec4(
+                has_suppress,
+                q_logits[i..][0..4],
+                if (has_suppress) mask[i..][0..4] else {},
+                q_row.inv_t,
+                q_row.max_val,
+                q_row.inv_z,
+            ),
+            .sparse => blk: {
+                const start_id: u32 = @intCast(base + i);
+                while (qi.* < qs.len and qs[qi.*].id < start_id) : (qi.* += 1) {}
+                if (qi.* >= qs.len or qs[qi.*].id >= start_id + 4) break :blk zero4;
+                var qv = [4]f64{ 0.0, 0.0, 0.0, 0.0 };
+                while (qi.* < qs.len and qs[qi.*].id < start_id + 4) : (qi.* += 1) {
+                    qv[qs[qi.*].id - start_id] = @as(f64, qs[qi.*].prob);
+                }
+                break :blk qv;
+            },
+            .degenerate, .point_mass => blk: {
+                const start_id: u32 = @intCast(base + i);
+                if (q_point < start_id or q_point >= start_id + 4) break :blk zero4;
+                var qv = [4]f64{ 0.0, 0.0, 0.0, 0.0 };
+                qv[q_point - start_id] = 1.0;
+                break :blk qv;
+            },
+        };
+        const r4 = @max(zero4, p4 - q4);
+        const sum4 = @reduce(.Add, r4);
+        if (sum4 == 0.0) continue;
+        if (cdf.* + sum4 < target) {
+            cdf.* += sum4;
+            inline for (0..4) |l| {
+                if (r4[l] > 0.0) last_pos.* = @intCast(base + i + l);
+            }
+            continue;
+        }
+        inline for (0..4) |l| {
+            if (r4[l] > 0.0) {
+                const id: u32 = @intCast(base + i + l);
+                last_pos.* = id;
+                cdf.* += r4[l];
+                if (cdf.* >= target) return id;
+            }
+        }
+    }
+    while (i < p_logits.len) : (i += 1) {
+        const id: u32 = @intCast(base + i);
+        const p_val = FilteredRow.denseProbScalar(has_suppress, p_logits[i], if (has_suppress) mask[i] else false, p_row.inv_t, p_row.max_val, p_row.inv_z);
+        const q_val: f64 = switch (comptime q_kind) {
+            .dense => FilteredRow.denseProbScalar(has_suppress, q_logits[i], if (has_suppress) mask[i] else false, q_row.inv_t, q_row.max_val, q_row.inv_z),
+            .sparse => blk: {
+                while (qi.* < qs.len and qs[qi.*].id < id) : (qi.* += 1) {}
+                break :blk if (qi.* < qs.len and qs[qi.*].id == id) @as(f64, qs[qi.*].prob) else 0.0;
+            },
+            .degenerate, .point_mass => if (id == q_point) 1.0 else 0.0,
+        };
+        const r = @max(0.0, p_val - q_val);
+        if (r > 0.0) {
+            last_pos.* = id;
+            cdf.* += r;
+            if (cdf.* >= target) return id;
+        }
+    }
+    return null;
+}
+
+fn denseResidualWithQKind(
+    comptime q_kind: FilteredRow.Kind,
+    p_row: *const FilteredRow,
+    p_logits: []const f32,
+    q_row: *const FilteredRow,
+    q_logits: []const f32,
+    suppress: ?[]const bool,
+    u: f32,
+) u32 {
+    const qs = if (comptime q_kind == .sparse) q_row.entries() else &[_]ProbEntry{};
+    const masked_len: usize = if (suppress) |m| @min(m.len, p_logits.len) else 0;
+    const q_len: usize = if (comptime q_kind == .dense) @min(p_logits.len, q_logits.len) else p_logits.len;
+
+    var total_res: f64 = 0.0;
+    var qi: usize = 0;
+    if (comptime q_kind == .dense) {
+        const m_in_q = @min(masked_len, q_len);
+        if (m_in_q > 0) {
+            const m = suppress.?;
+            total_res += denseResidualSumSlice(.dense, true, p_row, p_logits[0..m_in_q], q_row, q_logits[0..m_in_q], m[0..m_in_q], 0, &.{}, &qi);
+        }
+        if (m_in_q < q_len) {
+            total_res += denseResidualSumSlice(.dense, false, p_row, p_logits[m_in_q..q_len], q_row, q_logits[m_in_q..q_len], &.{}, m_in_q, &.{}, &qi);
+        }
+        if (q_len < p_logits.len) {
+            const m_tail = @max(masked_len, q_len);
+            if (q_len < m_tail) {
+                const m = suppress.?;
+                total_res += denseResidualSumSlice(.sparse, true, p_row, p_logits[q_len..m_tail], q_row, &.{}, m[q_len..m_tail], q_len, &.{}, &qi);
+            }
+            if (m_tail < p_logits.len) {
+                total_res += denseResidualSumSlice(.sparse, false, p_row, p_logits[m_tail..], q_row, &.{}, &.{}, m_tail, &.{}, &qi);
+            }
+        }
+    } else {
+        if (masked_len > 0) {
+            const m = suppress.?;
+            total_res += denseResidualSumSlice(q_kind, true, p_row, p_logits[0..masked_len], q_row, &.{}, m[0..masked_len], 0, qs, &qi);
+        }
+        if (masked_len < p_logits.len) {
+            total_res += denseResidualSumSlice(q_kind, false, p_row, p_logits[masked_len..], q_row, &.{}, &.{}, masked_len, qs, &qi);
+        }
+    }
+
+    if (!(total_res > 1e-12)) return p_row.sample(p_logits, suppress, u);
+    const target = @as(f64, u) * total_res;
+    var cdf: f64 = 0.0;
+    var last_pos: u32 = 0;
+    qi = 0;
+    if (comptime q_kind == .dense) {
+        const m_in_q = @min(masked_len, q_len);
+        if (m_in_q > 0) {
+            const m = suppress.?;
+            if (denseResidualPickSlice(.dense, true, p_row, p_logits[0..m_in_q], q_row, q_logits[0..m_in_q], m[0..m_in_q], 0, &.{}, &qi, target, &cdf, &last_pos)) |hit| return hit;
+        }
+        if (m_in_q < q_len) {
+            if (denseResidualPickSlice(.dense, false, p_row, p_logits[m_in_q..q_len], q_row, q_logits[m_in_q..q_len], &.{}, m_in_q, &.{}, &qi, target, &cdf, &last_pos)) |hit| return hit;
+        }
+        if (q_len < p_logits.len) {
+            const m_tail = @max(masked_len, q_len);
+            if (q_len < m_tail) {
+                const m = suppress.?;
+                if (denseResidualPickSlice(.sparse, true, p_row, p_logits[q_len..m_tail], q_row, &.{}, m[q_len..m_tail], q_len, &.{}, &qi, target, &cdf, &last_pos)) |hit| return hit;
+            }
+            if (m_tail < p_logits.len) {
+                if (denseResidualPickSlice(.sparse, false, p_row, p_logits[m_tail..], q_row, &.{}, &.{}, m_tail, &.{}, &qi, target, &cdf, &last_pos)) |hit| return hit;
+            }
+        }
+    } else {
+        if (masked_len > 0) {
+            const m = suppress.?;
+            if (denseResidualPickSlice(q_kind, true, p_row, p_logits[0..masked_len], q_row, &.{}, m[0..masked_len], 0, qs, &qi, target, &cdf, &last_pos)) |hit| return hit;
+        }
+        if (masked_len < p_logits.len) {
+            if (denseResidualPickSlice(q_kind, false, p_row, p_logits[masked_len..], q_row, &.{}, &.{}, masked_len, qs, &qi, target, &cdf, &last_pos)) |hit| return hit;
+        }
+    }
+    return last_pos;
+}
 
 /// Samples a correction token from the exact residual distribution `norm(max(0, P - Q))`,
 /// falling back to `P` when total residual mass is zero.
@@ -701,77 +1574,22 @@ pub fn sampleResidualFromRows(
     suppress: ?[]const bool,
     u: f32,
 ) u32 {
-    switch (p_row.kind) {
-        .degenerate => return 0,
-        .point_mass => return p_row.point_id,
-        .sparse => {
-            const ps = p_row.entries();
-            if (ps.len == 0) return 0;
-            const qs = if (q_row.kind == .sparse) q_row.entries() else &[_]ProbEntry{};
-            var total_res: f64 = 0.0;
-            var qi: usize = 0;
-            for (ps) |pe| {
-                const q_val: f64 = if (q_row.kind == .sparse) blk: {
-                    while (qi < qs.len and qs[qi].id < pe.id) : (qi += 1) {}
-                    break :blk if (qi < qs.len and qs[qi].id == pe.id) @as(f64, qs[qi].prob) else 0.0;
-                } else q_row.probOf(q_logits, suppress, pe.id);
-                const r = @max(0.0, @as(f64, pe.prob) - q_val);
-                total_res += r;
-            }
-            if (!(total_res > 1e-12)) return p_row.sample(p_logits, suppress, u);
-            const target = @as(f64, u) * total_res;
-            var cdf: f64 = 0.0;
-            var last_pos: u32 = ps[ps.len - 1].id;
-            qi = 0;
-            for (ps) |pe| {
-                const q_val: f64 = if (q_row.kind == .sparse) blk: {
-                    while (qi < qs.len and qs[qi].id < pe.id) : (qi += 1) {}
-                    break :blk if (qi < qs.len and qs[qi].id == pe.id) @as(f64, qs[qi].prob) else 0.0;
-                } else q_row.probOf(q_logits, suppress, pe.id);
-                const r = @max(0.0, @as(f64, pe.prob) - q_val);
-                if (r > 0.0) {
-                    last_pos = pe.id;
-                    cdf += r;
-                    if (cdf >= target) return pe.id;
-                }
-            }
-            return last_pos;
+    return switch (p_row.kind) {
+        .degenerate => 0,
+        .point_mass => p_row.point_id,
+        .sparse => switch (q_row.kind) {
+            .degenerate => sparseResidualWithQKind(.degenerate, p_row, p_logits, q_row, q_logits, suppress, u),
+            .point_mass => sparseResidualWithQKind(.point_mass, p_row, p_logits, q_row, q_logits, suppress, u),
+            .sparse => sparseResidualWithQKind(.sparse, p_row, p_logits, q_row, q_logits, suppress, u),
+            .dense => sparseResidualWithQKind(.dense, p_row, p_logits, q_row, q_logits, suppress, u),
         },
-        .dense => {
-            const qs = if (q_row.kind == .sparse) q_row.entries() else &[_]ProbEntry{};
-            var total_res: f64 = 0.0;
-            var qi: usize = 0;
-            for (0..p_logits.len) |i| {
-                const id: u32 = @intCast(i);
-                const p_val = p_row.probOf(p_logits, suppress, id);
-                const q_val: f64 = if (q_row.kind == .sparse) blk: {
-                    while (qi < qs.len and qs[qi].id < id) : (qi += 1) {}
-                    break :blk if (qi < qs.len and qs[qi].id == id) @as(f64, qs[qi].prob) else 0.0;
-                } else q_row.probOf(q_logits, suppress, id);
-                total_res += @max(0.0, p_val - q_val);
-            }
-            if (!(total_res > 1e-12)) return p_row.sample(p_logits, suppress, u);
-            const target = @as(f64, u) * total_res;
-            var cdf: f64 = 0.0;
-            var last_pos: u32 = 0;
-            qi = 0;
-            for (0..p_logits.len) |i| {
-                const id: u32 = @intCast(i);
-                const p_val = p_row.probOf(p_logits, suppress, id);
-                const q_val: f64 = if (q_row.kind == .sparse) blk: {
-                    while (qi < qs.len and qs[qi].id < id) : (qi += 1) {}
-                    break :blk if (qi < qs.len and qs[qi].id == id) @as(f64, qs[qi].prob) else 0.0;
-                } else q_row.probOf(q_logits, suppress, id);
-                const r = @max(0.0, p_val - q_val);
-                if (r > 0.0) {
-                    last_pos = id;
-                    cdf += r;
-                    if (cdf >= target) return id;
-                }
-            }
-            return last_pos;
+        .dense => switch (q_row.kind) {
+            .degenerate => denseResidualWithQKind(.degenerate, p_row, p_logits, q_row, q_logits, suppress, u),
+            .point_mass => denseResidualWithQKind(.point_mass, p_row, p_logits, q_row, q_logits, suppress, u),
+            .sparse => denseResidualWithQKind(.sparse, p_row, p_logits, q_row, q_logits, suppress, u),
+            .dense => denseResidualWithQKind(.dense, p_row, p_logits, q_row, q_logits, suppress, u),
         },
-    }
+    };
 }
 
 /// Samples one draft token on the host from `logits` using the exact same filtered distribution as GPU sampling.
@@ -979,4 +1797,152 @@ test "FilteredRow: top_k entries pushed past the shortlist capacity are recovere
     // The same shape with top_p and min_p on top still agrees with the full walk.
     var row2 = try expectShortlistParity(allocator, logits, .{ .temperature = 1.0, .top_k = 3, .top_p = 0.9, .min_p = 0.1 });
     row2.deinit(allocator);
+}
+
+fn refSampleResidual(
+    p_row: *const FilteredRow,
+    p_logits: []const f32,
+    q_row: *const FilteredRow,
+    q_logits: []const f32,
+    suppress: ?[]const bool,
+    u: f32,
+) u32 {
+    if (p_row.kind == .degenerate) return 0;
+    if (p_row.kind == .point_mass) return p_row.point_id;
+    var total_res: f64 = 0.0;
+    for (0..p_logits.len) |i| {
+        const id: u32 = @intCast(i);
+        total_res += @max(0.0, p_row.probOf(p_logits, suppress, id) - q_row.probOf(q_logits, suppress, id));
+    }
+    if (!(total_res > 1e-12)) return p_row.sample(p_logits, suppress, u);
+    const target = @as(f64, u) * total_res;
+    var cdf: f64 = 0.0;
+    var last_pos: u32 = 0;
+    for (0..p_logits.len) |i| {
+        const id: u32 = @intCast(i);
+        const r = @max(0.0, p_row.probOf(p_logits, suppress, id) - q_row.probOf(q_logits, suppress, id));
+        if (r > 0.0) {
+            last_pos = id;
+            cdf += r;
+            if (cdf >= target) return id;
+        }
+    }
+    return last_pos;
+}
+
+test "FilteredRow: SIMD scaledMax, dense softmax, min_p, top_p and residual parity with suppress & NaN/inf" {
+    const allocator = std.testing.allocator;
+    const n = 263; // non-multiple of 4 and 8
+    const p_logits = try allocator.alloc(f32, n);
+    defer allocator.free(p_logits);
+    const q_logits = try allocator.alloc(f32, n);
+    defer allocator.free(q_logits);
+    var state: u64 = 0x123456789ABCDEF1;
+    for (p_logits, q_logits) |*pv, *qv| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        pv.* = @as(f32, @floatFromInt(state >> 40)) / @as(f32, 1 << 20) * 10.0 - 5.0;
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        qv.* = @as(f32, @floatFromInt(state >> 40)) / @as(f32, 1 << 20) * 10.0 - 5.0;
+    }
+    p_logits[3] = std.math.nan(f32);
+    p_logits[9] = -std.math.inf(f32);
+    p_logits[17] = 1e38;
+    q_logits[5] = std.math.nan(f32);
+    q_logits[17] = -std.math.inf(f32);
+
+    const short_sup = try allocator.alloc(bool, 101);
+    defer allocator.free(short_sup);
+    const full_sup = try allocator.alloc(bool, n + 11);
+    defer allocator.free(full_sup);
+    for (short_sup, 0..) |*b, i| b.* = (i % 7 == 0) or i == 17;
+    for (full_sup, 0..) |*b, i| b.* = (i % 5 == 0) or i == 17;
+
+    const masks = [_]?[]const bool{ null, short_sup, full_sup };
+    for (masks) |mask| {
+        // Dense softmax parity vs scalar reference
+        const dense_s: sampler.SamplingParams = .{ .temperature = 0.85, .top_k = 0, .top_p = 1.0, .min_p = 0.0 };
+        var p_dense = try FilteredRow.init(allocator, p_logits, mask, dense_s);
+        defer p_dense.deinit(allocator);
+        try std.testing.expectEqual(FilteredRow.Kind.dense, p_dense.kind);
+        const inv_t: f32 = 1.0 / dense_s.temperature;
+        var ref_max: f32 = -std.math.inf(f32);
+        for (0..n) |i| ref_max = @max(ref_max, FilteredRow.scaledVal(p_logits, mask, i, inv_t));
+        try std.testing.expectEqual(@as(u32, @bitCast(ref_max)), @as(u32, @bitCast(p_dense.max_val)));
+        var ref_z: f64 = 0.0;
+        for (0..n) |i| {
+            const v = FilteredRow.scaledVal(p_logits, mask, i, inv_t);
+            if (v > -std.math.inf(f32)) {
+                const diff = @as(f64, ref_max) - @as(f64, v);
+                if (diff < 89.0) ref_z += @exp(-diff);
+            }
+        }
+        try std.testing.expectApproxEqRel(1.0 / ref_z, p_dense.inv_z, 1e-14);
+
+        // min_p-only, top_p-only, top_k+top_p+min_p parity vs buildFullSorted
+        for ([_]sampling_case{
+            .{ .k = 0, .p = 1.0, .m = 0.05 },
+            .{ .k = 0, .p = 0.85, .m = 0.0 },
+            .{ .k = 0, .p = 0.85, .m = 0.03 },
+            .{ .k = 32, .p = 1.0, .m = 0.0 },
+            .{ .k = 32, .p = 0.85, .m = 0.02 },
+        }) |c| {
+            const sp: sampler.SamplingParams = .{ .temperature = 0.85, .top_k = c.k, .top_p = c.p, .min_p = c.m };
+            const do_k = sp.top_k > 0 and sp.top_k < n;
+            const do_p = sp.top_p < 1.0;
+            const do_m = sp.min_p > 0.0;
+            var want = try FilteredRow.buildFullSorted(allocator, p_logits, mask, sp, inv_t, ref_max, do_k, do_p, do_m);
+            defer want.deinit(allocator);
+            var got = try FilteredRow.init(allocator, p_logits, mask, sp);
+            defer got.deinit(allocator);
+            try std.testing.expectEqual(want.kind, got.kind);
+            const we = want.entries();
+            const ge = got.entries();
+            try std.testing.expectEqual(we.len, ge.len);
+            for (we, ge) |w, g| {
+                try std.testing.expectEqual(w.id, g.id);
+                try std.testing.expectEqual(@as(u32, @bitCast(w.prob)), @as(u32, @bitCast(g.prob)));
+            }
+        }
+
+        // Residual parity across (dense, sparse) x (dense, sparse, point_mass)
+        var q_dense = try FilteredRow.init(allocator, q_logits, mask, dense_s);
+        defer q_dense.deinit(allocator);
+        const sparse_s: sampler.SamplingParams = .{ .temperature = 0.85, .top_k = 24, .top_p = 0.9, .min_p = 0.0 };
+        var p_sparse = try FilteredRow.init(allocator, p_logits, mask, sparse_s);
+        defer p_sparse.deinit(allocator);
+        var q_sparse = try FilteredRow.init(allocator, q_logits, mask, sparse_s);
+        defer q_sparse.deinit(allocator);
+        const q_point = FilteredRow.pointMass(42);
+
+        for ([_]f32{ 0.05, 0.27, 0.53, 0.81, 0.99 }) |u| {
+            try std.testing.expectEqual(
+                refSampleResidual(&p_dense, p_logits, &q_dense, q_logits, mask, u),
+                sampleResidualFromRows(&p_dense, p_logits, &q_dense, q_logits, mask, u),
+            );
+            try std.testing.expectEqual(
+                refSampleResidual(&p_dense, p_logits, &q_sparse, q_logits, mask, u),
+                sampleResidualFromRows(&p_dense, p_logits, &q_sparse, q_logits, mask, u),
+            );
+            try std.testing.expectEqual(
+                refSampleResidual(&p_dense, p_logits, &q_point, q_logits, mask, u),
+                sampleResidualFromRows(&p_dense, p_logits, &q_point, q_logits, mask, u),
+            );
+            try std.testing.expectEqual(
+                refSampleResidual(&p_sparse, p_logits, &q_dense, q_logits, mask, u),
+                sampleResidualFromRows(&p_sparse, p_logits, &q_dense, q_logits, mask, u),
+            );
+            try std.testing.expectEqual(
+                refSampleResidual(&p_sparse, p_logits, &q_sparse, q_logits, mask, u),
+                sampleResidualFromRows(&p_sparse, p_logits, &q_sparse, q_logits, mask, u),
+            );
+            try std.testing.expectEqual(
+                refSampleResidual(&p_sparse, p_logits, &q_point, q_logits, mask, u),
+                sampleResidualFromRows(&p_sparse, p_logits, &q_point, q_logits, mask, u),
+            );
+        }
+    }
 }
