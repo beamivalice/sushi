@@ -68,11 +68,13 @@ pub fn reservedOutputIds(
 pub const PretokStyle = arch_chat.PretokStyle;
 
 /// Earliest-occurrence, longest-at-a-position matcher over the special tokens: bucketed by first
-/// byte once per call, so a scan is O(text) however many specials the vocabulary has.
+/// byte and 2-byte radix sub-tables once per load, so scanning rejects non-matching `<` / `[`
+/// occurrences in O(1) however many specials share a first byte.
 pub const SpecialScan = struct {
     const Cand = struct { bytes: []const u8, id: u32 };
     /// Maximum distinct first bytes handled by the `@Vector(16, u8)` fast-path.
     const max_vec_starts = 4;
+    const no_sub: u16 = std.math.maxInt(u16);
 
     cands: []Cand,
     /// The length of the allocation `cands` is the front of.
@@ -80,6 +82,11 @@ pub const SpecialScan = struct {
     /// Maximum byte length across all indexed special tokens (0 when empty).
     max_len: usize,
     bucket_start: [257]u32,
+    /// Dense 2-byte radix sub-table index per first byte (`no_sub` if no `len >= 2` special starts with `b0`).
+    b0_to_sub: [256]u16,
+    /// Per-first-byte 2-byte radix offsets into `cands`: `sub[b1]..sub[b1 + 1]` are candidates starting
+    /// with `(b0, b1)` sorted longest-first; `sub[256]..bucket_start[b0 + 1]` holds any 1-byte special `b0`.
+    sub_tables: [][257]u32,
     /// Distinct first bytes across all non-empty buckets (valid when `start_count <= max_vec_starts`).
     start_bytes: [max_vec_starts]u8,
     /// Distinct first-byte count in `0..max_vec_starts`, or `max_vec_starts + 1` when more exist.
@@ -100,9 +107,13 @@ pub const SpecialScan = struct {
         const cands = all[0..i];
         std.mem.sort(Cand, cands, {}, struct {
             fn lessThan(_: void, a: Cand, b: Cand) bool {
-                const ab: u8 = if (a.bytes.len > 0) a.bytes[0] else 0;
-                const bb: u8 = if (b.bytes.len > 0) b.bytes[0] else 0;
-                if (ab != bb) return ab < bb;
+                const a0: u8 = if (a.bytes.len > 0) a.bytes[0] else 0;
+                const b0: u8 = if (b.bytes.len > 0) b.bytes[0] else 0;
+                if (a0 != b0) return a0 < b0;
+                // Group `len >= 2` by second byte `0..255`, placing any 1-byte special (`256`) at the tail.
+                const a1: u16 = if (a.bytes.len >= 2) a.bytes[1] else 256;
+                const b1: u16 = if (b.bytes.len >= 2) b.bytes[1] else 256;
+                if (a1 != b1) return a1 < b1;
                 return a.bytes.len > b.bytes.len;
             }
         }.lessThan);
@@ -110,12 +121,14 @@ pub const SpecialScan = struct {
         var bucket_start: [257]u32 = @splat(0);
         var start_bytes: [max_vec_starts]u8 = @splat(0);
         var start_count: u8 = 0;
+        var n_sub: usize = 0;
         var ci: usize = 0;
         for (0..256) |b| {
             const start = ci;
             bucket_start[b] = @intCast(start);
             while (ci < cands.len and cands[ci].bytes.len > 0 and cands[ci].bytes[0] == b) ci += 1;
             if (ci > start) {
+                if (cands[start].bytes.len >= 2) n_sub += 1;
                 if (start_count < max_vec_starts) {
                     start_bytes[start_count] = @intCast(b);
                     start_count += 1;
@@ -128,11 +141,33 @@ pub const SpecialScan = struct {
         if (start_count >= 1 and start_count <= max_vec_starts) {
             for (start_count..max_vec_starts) |slot| start_bytes[slot] = start_bytes[0];
         }
+
+        var b0_to_sub: [256]u16 = @splat(no_sub);
+        const sub_tables: [][257]u32 = if (n_sub > 0) try allocator.alloc([257]u32, n_sub) else &.{};
+        var sub_idx: usize = 0;
+        for (0..256) |b0| {
+            const b_start: usize = bucket_start[b0];
+            const b_end: usize = bucket_start[b0 + 1];
+            if (b_start == b_end or cands[b_start].bytes.len < 2) continue;
+            b0_to_sub[b0] = @intCast(sub_idx);
+            const sub = &sub_tables[sub_idx];
+            var k: usize = b_start;
+            for (0..256) |b1| {
+                sub[b1] = @intCast(k);
+                while (k < b_end and cands[k].bytes.len >= 2 and cands[k].bytes[1] == b1) k += 1;
+            }
+            sub[256] = @intCast(k);
+            sub_idx += 1;
+        }
+        std.debug.assert(sub_idx == n_sub);
+
         return .{
             .cands = cands,
             .all_len = all.len,
             .max_len = max_len,
             .bucket_start = bucket_start,
+            .b0_to_sub = b0_to_sub,
+            .sub_tables = sub_tables,
             .start_bytes = start_bytes,
             .start_count = start_count,
         };
@@ -140,11 +175,28 @@ pub const SpecialScan = struct {
 
     pub fn deinit(self: *SpecialScan, allocator: std.mem.Allocator) void {
         allocator.free(self.cands.ptr[0..self.all_len]);
+        if (self.sub_tables.len > 0) allocator.free(self.sub_tables);
     }
 
-    /// The specials that start with byte `b`, longest first.
+    /// All specials that start with byte `b`.
     pub fn startingWith(self: *const SpecialScan, b: u8) []const Cand {
         return self.cands[self.bucket_start[b]..self.bucket_start[@as(usize, b) + 1]];
+    }
+
+    /// Specials of length >= 2 that start with `(b0, b1)`, longest first.
+    pub fn startingAt2(self: *const SpecialScan, b0: u8, b1: u8) []const Cand {
+        const sub_idx = self.b0_to_sub[b0];
+        if (sub_idx == no_sub) return &.{};
+        const sub = &self.sub_tables[sub_idx];
+        return self.cands[sub[b1]..sub[@as(usize, b1) + 1]];
+    }
+
+    /// Optional 1-byte special equal to `b0` (checked only after all `len >= 2` specials fail).
+    pub fn singleFor(self: *const SpecialScan, b0: u8) ?Cand {
+        const sub_idx = self.b0_to_sub[b0];
+        const end = self.bucket_start[@as(usize, b0) + 1];
+        const start = if (sub_idx == no_sub) self.bucket_start[b0] else self.sub_tables[sub_idx][256];
+        return if (start < end) self.cands[start] else null;
     }
 
     /// Returns the smallest index `pos >= from` in `bytes` where `bytes[pos]` begins at least one
@@ -226,6 +278,12 @@ pub const Tokenizer = struct {
     byte_to_unicode: [256]u21,
     /// Unicode-to-byte reverse mapping
     unicode_to_byte: std.AutoHashMap(u21, u8),
+    /// True when `unicode_to_byte` holds the standard 256-entry GPT-2 bijection (`unicode_to_byte_lut`),
+    /// allowing O(1) LUT decode without HashMap lookups (custom test overrides stay on `unicode_to_byte`).
+    uses_std_byte_map: bool = false,
+    /// Cached `definedVocabSize()`, valid when `defined_vocab_count == id_to_token.count()`.
+    defined_vocab_size: usize = 0,
+    defined_vocab_count: usize = 0,
 
     // Dynamic token IDs (populated from tokenizer.json added_tokens)
     bos_id: ?u32,
@@ -423,12 +481,30 @@ pub const Tokenizer = struct {
         if (cache) |c| c.put(segment, out.items[start..]) catch {};
     }
 
-    /// Builds the special-token matcher every encode reads.
+    /// Builds the special-token matcher every encode reads and caches `definedVocabSize`.
     pub fn indexSpecials(self: *Tokenizer) !void {
         const scan = try SpecialScan.init(self, self.allocator);
         if (self.specials_index) |*old| old.deinit(self.allocator);
         self.specials_index = scan;
+        self.refreshDefinedVocabSize();
         if (self.prompt_tok_cache) |c| c.clear();
+    }
+
+    /// Recomputes and caches `definedVocabSize()` for O(1) reads during decode/prefill logprobs.
+    pub fn refreshDefinedVocabSize(self: *Tokenizer) void {
+        const n = self.id_to_token.count();
+        if (n == 0) {
+            self.defined_vocab_size = 0;
+            self.defined_vocab_count = 0;
+            return;
+        }
+        var highest: u32 = 0;
+        var it = self.id_to_token.keyIterator();
+        while (it.next()) |id| {
+            if (id.* > highest) highest = id.*;
+        }
+        self.defined_vocab_size = @as(usize, highest) + 1;
+        self.defined_vocab_count = n;
     }
 
     /// The matcher built at load, or when the specials changed since, one built into `temp` for this call.
@@ -568,13 +644,21 @@ pub const Tokenizer = struct {
             var pos = check_from;
             while (self.scan.findNextStart(bytes[0..limit], pos)) |next_pos| {
                 pos = next_pos;
-                for (self.scan.startingWith(bytes[pos])) |c| {
-                    const end = pos + c.bytes.len;
-                    // Candidates in each first-byte bucket are sorted longest-first.
-                    if (end <= lcp) break;
-                    if (end <= bytes.len and std.mem.startsWith(u8, bytes[pos..], c.bytes) and
-                        self.tok.recognised(originOf(self.text, &run, pos, end), c.id))
-                    {
+                if (pos + 1 < bytes.len) {
+                    for (self.scan.startingAt2(bytes[pos], bytes[pos + 1])) |c| {
+                        const end = pos + c.bytes.len;
+                        // Candidates in each 2-byte bucket are sorted longest-first.
+                        if (end <= lcp) break;
+                        if (end <= bytes.len and std.mem.startsWith(u8, bytes[pos..], c.bytes) and
+                            self.tok.recognised(originOf(self.text, &run, pos, end), c.id))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                if (self.scan.singleFor(bytes[pos])) |c| {
+                    const end = pos + 1;
+                    if (end > lcp and self.tok.recognised(originOf(self.text, &run, pos, end), c.id)) {
                         return false;
                     }
                 }
@@ -721,14 +805,43 @@ pub const Tokenizer = struct {
         var seg_run: usize = run;
         var pos: usize = start_pos;
         var seg_start: usize = start_pos;
-        while (scan.findNextStart(bytes, pos)) |next_pos| {
+        // Uniform `.input` text never recognises any special token: skip scanning entirely.
+        if (text.runs.len == 0 and text.origin == .input) {
+            if (seg_start < bytes.len) try self.appendSpanSegment(allocator, &scratch, result, text, &seg_run, seg_start, bytes.len);
+            return;
+        }
+        while (pos < bytes.len) {
+            if (text.runs.len > 0) {
+                while (run < text.runs.len and text.runs[run].end <= pos) run += 1;
+                // No special token is ever recognised inside or starting in an `.input` run.
+                if (run < text.runs.len and text.runs[run].origin == .input) {
+                    pos = @min(bytes.len, text.runs[run].end);
+                    continue;
+                }
+            }
+            const scan_limit = if (text.runs.len > 0 and run < text.runs.len) @min(bytes.len, text.runs[run].end) else bytes.len;
+            const next_pos = scan.findNextStart(bytes[0..scan_limit], pos) orelse {
+                pos = scan_limit;
+                continue;
+            };
             pos = next_pos;
             // The longest special at `pos` that is recognised there: a longer one that is not (it straddles an
             // origin) hides neither a shorter one at the same start nor one that starts inside it.
-            const found: ?SpecialScan.Cand = for (scan.startingWith(bytes[pos])) |c| {
-                const end = pos + c.bytes.len;
-                if (end <= bytes.len and std.mem.startsWith(u8, bytes[pos..], c.bytes) and self.recognised(originOf(text, &run, pos, end), c.id)) break c;
-            } else null;
+            var found: ?SpecialScan.Cand = null;
+            if (pos + 1 < bytes.len) {
+                for (scan.startingAt2(bytes[pos], bytes[pos + 1])) |c| {
+                    const end = pos + c.bytes.len;
+                    if (end <= bytes.len and std.mem.startsWith(u8, bytes[pos..], c.bytes) and self.recognised(originOf(text, &run, pos, end), c.id)) {
+                        found = c;
+                        break;
+                    }
+                }
+            }
+            if (found == null) {
+                if (scan.singleFor(bytes[pos])) |c| {
+                    if (self.recognised(originOf(text, &run, pos, pos + 1), c.id)) found = c;
+                }
+            }
             const m = found orelse {
                 pos += 1;
                 continue;
@@ -840,12 +953,15 @@ pub const Tokenizer = struct {
     /// 0 when nothing is defined (an `initEmpty` tokenizer) — callers
     /// treat that as "no padding known", never as "suppress everything".
     pub fn definedVocabSize(self: *const Tokenizer) usize {
-        var highest: ?u32 = null;
+        const n = self.id_to_token.count();
+        if (n == 0) return 0;
+        if (self.defined_vocab_count == n) return self.defined_vocab_size;
+        var highest: u32 = 0;
         var it = self.id_to_token.keyIterator();
         while (it.next()) |id| {
-            if (highest == null or id.* > highest.?) highest = id.*;
+            if (id.* > highest) highest = id.*;
         }
-        return if (highest) |h| @as(usize, h) + 1 else 0;
+        return @as(usize, highest) + 1;
     }
 
     pub fn encodeByteLevel(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
@@ -944,20 +1060,117 @@ pub const Tokenizer = struct {
         return .{ .ctx = self, .is_special = S.special, .decode = S.decodeInto };
     }
 
-    /// Appends the decoded bytes of a single token `id` directly into `out` without intermediate allocations.
-    pub fn decodeAppend(self: *const Tokenizer, allocator: std.mem.Allocator, id: u32, out: *std.ArrayList(u8)) !void {
-        const token = self.id_to_token.get(id) orelse return;
+    inline fn useStdByteMap(self: *const Tokenizer) bool {
+        return self.uses_std_byte_map and self.unicode_to_byte.count() == 256;
+    }
+
+    /// Appends the decoded bytes of a single token string using the comptime GPT-2 inverse LUT
+    /// (`unicode_to_byte_lut`), with `@Vector(16, u8)` `@ctz(~printableMask)` run copies and
+    /// inline 1-byte ASCII / 2-byte `0xC2..0xC5` decoding (zero HashMap lookups).
+    fn decodeTokenStdInto(out: *std.ArrayList(u8), allocator: std.mem.Allocator, token: []const u8) !void {
+        if (token.len == 0) return;
+        try out.ensureUnusedCapacity(allocator, token.len);
+        const dst_all = out.allocatedSlice();
+        var w: usize = out.items.len;
         var i: usize = 0;
-        while (i < token.len) {
-            // A 16-byte block of printable ASCII is its own reverse-map decode: one append.
-            if (i + 16 <= token.len) {
-                const v: Vec16 = token[i..][0..16].*;
-                if (isPrintableBlock(v)) {
-                    try out.appendSlice(allocator, token[i..][0..16]);
-                    i += 16;
-                    continue;
+
+        while (i + 16 <= token.len) {
+            const v: Vec16 = token[i..][0..16].*;
+            const pm = printableMask(v);
+            if (pm == 0xFFFF) {
+                dst_all[w..][0..16].* = token[i..][0..16].*;
+                w += 16;
+                i += 16;
+                continue;
+            }
+            const run_len: usize = @ctz(~pm);
+            if (run_len > 0) {
+                @memcpy(dst_all[w..][0..run_len], token[i..][0..run_len]);
+                w += run_len;
+                i += run_len;
+            }
+            const b0 = token[i];
+            if (b0 >= 0xC2 and b0 <= 0xC5 and i + 1 < token.len) {
+                const b1 = token[i + 1];
+                if ((b1 & 0xC0) == 0x80) {
+                    const cp: u32 = (@as(u32, b0 & 0x1F) << 6) | @as(u32, b1 & 0x3F);
+                    if (cp < unicode_to_byte_lut.len) {
+                        const mapped = unicode_to_byte_lut[cp];
+                        if (mapped != 0xFFFF) {
+                            dst_all[w] = @intCast(mapped);
+                            w += 1;
+                            i += 2;
+                            continue;
+                        }
+                    }
                 }
             }
+            if (b0 < 0x80) {
+                dst_all[w] = b0;
+                w += 1;
+                i += 1;
+                continue;
+            }
+            const cp_len = std.unicode.utf8ByteSequenceLength(b0) catch 1;
+            const end = @min(i + cp_len, token.len);
+            if (utf8_seq.decode(token[i..end])) |_| {
+                @memcpy(dst_all[w..][0 .. end - i], token[i..end]);
+                w += end - i;
+                i = end;
+            } else {
+                dst_all[w] = b0;
+                w += 1;
+                i += 1;
+            }
+        }
+
+        while (i < token.len) {
+            const b0 = token[i];
+            if (b0 >= '!' and b0 <= '~') {
+                dst_all[w] = b0;
+                w += 1;
+                i += 1;
+                continue;
+            }
+            if (b0 >= 0xC2 and b0 <= 0xC5 and i + 1 < token.len) {
+                const b1 = token[i + 1];
+                if ((b1 & 0xC0) == 0x80) {
+                    const cp: u32 = (@as(u32, b0 & 0x1F) << 6) | @as(u32, b1 & 0x3F);
+                    if (cp < unicode_to_byte_lut.len) {
+                        const mapped = unicode_to_byte_lut[cp];
+                        if (mapped != 0xFFFF) {
+                            dst_all[w] = @intCast(mapped);
+                            w += 1;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if (b0 < 0x80) {
+                dst_all[w] = b0;
+                w += 1;
+                i += 1;
+                continue;
+            }
+            const cp_len = std.unicode.utf8ByteSequenceLength(b0) catch 1;
+            const end = @min(i + cp_len, token.len);
+            if (utf8_seq.decode(token[i..end])) |_| {
+                @memcpy(dst_all[w..][0 .. end - i], token[i..end]);
+                w += end - i;
+                i = end;
+            } else {
+                dst_all[w] = b0;
+                w += 1;
+                i += 1;
+            }
+        }
+        out.items.len = w;
+    }
+
+    fn decodeTokenCustomInto(self: *const Tokenizer, out: *std.ArrayList(u8), allocator: std.mem.Allocator, token: []const u8) !void {
+        var i: usize = 0;
+        while (i < token.len) {
             const cp_len = std.unicode.utf8ByteSequenceLength(token[i]) catch 1;
             const end = @min(i + cp_len, token.len);
             const cp = utf8_seq.decode(token[i..end]) orelse {
@@ -974,6 +1187,15 @@ pub const Tokenizer = struct {
         }
     }
 
+    /// Appends the decoded bytes of a single token `id` directly into `out` without intermediate allocations.
+    pub fn decodeAppend(self: *const Tokenizer, allocator: std.mem.Allocator, id: u32, out: *std.ArrayList(u8)) !void {
+        const token = self.id_to_token.get(id) orelse return;
+        if (self.useStdByteMap()) {
+            return decodeTokenStdInto(out, allocator, token);
+        }
+        return self.decodeTokenCustomInto(out, allocator, token);
+    }
+
     /// Decode a single token ID for OpenAI `logprobs.top_logprobs` keys, matching Python `api-kld.py`:
     /// 1. `added_tokens` return their raw `content` verbatim (no byte-level reverse map).
     /// 2. Regular vocab entries map codepoints through `unicode_to_byte`, then decode UTF-8 with U+FFFD replacement
@@ -984,33 +1206,83 @@ pub const Tokenizer = struct {
         }
         const tok_str = self.id_to_token.get(id) orelse return std.fmt.allocPrint(allocator, "<unk:{d}>", .{id});
 
-        var raw_bytes = std.ArrayList(u8).empty;
-        defer raw_bytes.deinit(allocator);
+        var stack_buf: [128]u8 = undefined;
+        var heap_buf: std.ArrayList(u8) = .empty;
+        defer heap_buf.deinit(allocator);
+
+        const use_stack = tok_str.len <= stack_buf.len;
+        const dst: []u8 = if (use_stack) &stack_buf else blk: {
+            try heap_buf.resize(allocator, tok_str.len);
+            break :blk heap_buf.items;
+        };
+
+        var w: usize = 0;
+        var or_bits: u8 = 0;
         var i: usize = 0;
         var all_mapped = true;
-        while (i < tok_str.len) {
-            const cp_len = std.unicode.utf8ByteSequenceLength(tok_str[i]) catch {
-                all_mapped = false;
-                break;
-            };
-            if (i + cp_len > tok_str.len) {
+
+        if (self.useStdByteMap()) {
+            while (i < tok_str.len) {
+                const b0 = tok_str[i];
+                if (b0 >= '!' and b0 <= '~') {
+                    dst[w] = b0;
+                    w += 1;
+                    or_bits |= b0;
+                    i += 1;
+                    continue;
+                }
+                if (b0 >= 0xC2 and b0 <= 0xC5 and i + 1 < tok_str.len) {
+                    const b1 = tok_str[i + 1];
+                    if ((b1 & 0xC0) == 0x80) {
+                        const cp: u32 = (@as(u32, b0 & 0x1F) << 6) | @as(u32, b1 & 0x3F);
+                        if (cp < unicode_to_byte_lut.len) {
+                            const mapped = unicode_to_byte_lut[cp];
+                            if (mapped != 0xFFFF) {
+                                const byte: u8 = @intCast(mapped);
+                                dst[w] = byte;
+                                w += 1;
+                                or_bits |= byte;
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 all_mapped = false;
                 break;
             }
-            const cp = utf8_seq.decode(tok_str[i .. i + cp_len]) orelse {
-                all_mapped = false;
-                break;
-            };
-            if (self.unicode_to_byte.get(cp)) |byte| {
-                try raw_bytes.append(allocator, byte);
-            } else {
-                all_mapped = false;
-                break;
+        } else {
+            while (i < tok_str.len) {
+                const cp_len = std.unicode.utf8ByteSequenceLength(tok_str[i]) catch {
+                    all_mapped = false;
+                    break;
+                };
+                if (i + cp_len > tok_str.len) {
+                    all_mapped = false;
+                    break;
+                }
+                const cp = utf8_seq.decode(tok_str[i .. i + cp_len]) orelse {
+                    all_mapped = false;
+                    break;
+                };
+                if (self.unicode_to_byte.get(cp)) |byte| {
+                    dst[w] = byte;
+                    w += 1;
+                    or_bits |= byte;
+                } else {
+                    all_mapped = false;
+                    break;
+                }
+                i += cp_len;
             }
-            i += cp_len;
         }
+
         if (!all_mapped) return allocator.dupe(u8, tok_str);
-        return utf8ReplaceAlloc(allocator, raw_bytes.items);
+        const raw = dst[0..w];
+        if (or_bits < 0x80 or std.unicode.utf8ValidateSlice(raw)) {
+            return allocator.dupe(u8, raw);
+        }
+        return utf8ReplaceAlloc(allocator, raw);
     }
 
     fn findAddedToken(added: []const FlaggedSpecial, id: u32) ?[]const u8 {
@@ -1100,49 +1372,31 @@ pub const Tokenizer = struct {
         return out.toOwnedSlice(allocator);
     }
 
-    /// Decode token IDs to text.
+    /// Decode token IDs to text in a single pass directly into `output` (no intermediate `token_str`).
     pub fn decode(self: *const Tokenizer, allocator: std.mem.Allocator, ids: []const u32) ![]u8 {
-        // Collect token strings
+        var output = std.ArrayList(u8).empty;
+        errdefer output.deinit(allocator);
+        if (ids.len == 0) return output.toOwnedSlice(allocator);
+
+        if (self.useStdByteMap()) {
+            try output.ensureTotalCapacity(allocator, ids.len *| 4);
+            for (ids) |id| {
+                if (self.id_to_token.get(id)) |token| {
+                    try decodeTokenStdInto(&output, allocator, token);
+                }
+            }
+            return output.toOwnedSlice(allocator);
+        }
+
+        // Custom `unicode_to_byte` override path (preserves exact multi-token straddle semantics).
         var token_str = std.ArrayList(u8).empty;
         defer token_str.deinit(allocator);
-
         for (ids) |id| {
             if (self.id_to_token.get(id)) |token| {
                 try token_str.appendSlice(allocator, token);
             }
         }
-
-        // Reverse byte-to-unicode mapping: for each unicode char, map back to the original byte
-        var output = std.ArrayList(u8).empty;
-        defer output.deinit(allocator);
-
-        var i: usize = 0;
-        while (i < token_str.items.len) {
-            // A 16-byte block of printable ASCII is its own reverse-map decode: one append.
-            if (i + 16 <= token_str.items.len) {
-                const v: Vec16 = token_str.items[i..][0..16].*;
-                if (isPrintableBlock(v)) {
-                    try output.appendSlice(allocator, token_str.items[i..][0..16]);
-                    i += 16;
-                    continue;
-                }
-            }
-            const cp_len = std.unicode.utf8ByteSequenceLength(token_str.items[i]) catch 1;
-            const end = @min(i + cp_len, token_str.items.len);
-            const cp = utf8_seq.decode(token_str.items[i..end]) orelse {
-                try output.append(allocator, token_str.items[i]);
-                i += 1;
-                continue;
-            };
-            if (self.unicode_to_byte.get(cp)) |byte| {
-                try output.append(allocator, byte);
-            } else {
-                // Not in mapping — output the raw UTF-8 bytes
-                try output.appendSlice(allocator, token_str.items[i..end]);
-            }
-            i = end;
-        }
-
+        try self.decodeTokenCustomInto(&output, allocator, token_str.items);
         return output.toOwnedSlice(allocator);
     }
 
@@ -1758,6 +2012,20 @@ const ByteUtf8 = struct {
     }
 };
 
+/// Comptime inverse LUT of `buildBytesToUnicode()`: maps codepoints `0..323` to their byte `0..255`,
+/// or `0xFFFF` when unmapped (used by `decodeTokenStdInto` and `decodeTokenForLogprobs`).
+pub const unicode_to_byte_lut: [324]u16 = blk: {
+    @setEvalBranchQuota(4000);
+    const cp_table = buildBytesToUnicode();
+    var lut: [324]u16 = @splat(0xFFFF);
+    for (0..256) |b| {
+        const cp = cp_table[b];
+        if (cp >= lut.len) @compileError("GPT-2 byte_to_unicode codepoint exceeds LUT bound");
+        lut[cp] = @intCast(b);
+    }
+    break :blk lut;
+};
+
 /// Comptime GPT-2 byte -> UTF-8 lookup table built directly from `buildBytesToUnicode()`.
 pub const byte_to_utf8: [256]ByteUtf8 = blk: {
     @setEvalBranchQuota(4000);
@@ -2035,6 +2303,7 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
     tok.eos_id = sp.get("<eos>") orelse sp.get("<|im_end|>") orelse sp.get("<|endoftext|>") orelse sp.get("[SEP]");
 
     for (0..256) |b| try tok.unicode_to_byte.put(tok.byte_to_unicode[b], @intCast(b));
+    tok.uses_std_byte_map = true;
 
     log.info("Tokenizer loaded: {d} vocab, {d} merges, {d} special tokens\n", .{
         tok.vocab.count(),
@@ -2199,6 +2468,7 @@ pub fn byteTokenizerForTests(a: std.mem.Allocator, arena: std.mem.Allocator, spe
         try tok.id_to_token.put(@intCast(b), s);
         try tok.unicode_to_byte.put(tok.byte_to_unicode[b], @intCast(b));
     }
+    tok.uses_std_byte_map = true;
     for (specials, 0..) |sp, i| {
         const id: u32 = @intCast(256 + i);
         try tok.special_tokens.put(sp, id);
@@ -2321,7 +2591,14 @@ pub fn ruleMarkInWord(cp: u21, rules: WordRules) bool {
     };
 }
 pub fn ruleWord(cp: u21, rules: WordRules) bool {
-    return ruleLetter(cp, rules) or ruleMarkInWord(cp, rules);
+    return switch (rules) {
+        .legacy => isLetter(cp) or isMark(cp),
+        .letters => unicode_props.category(cp) == .letter,
+        .letters_marks => switch (unicode_props.category(cp)) {
+            .letter, .mark => true,
+            else => false,
+        },
+    };
 }
 pub fn ruleWhitespace(cp: u21, rules: WordRules) bool {
     return if (rules == .legacy) isWhitespaceCp(cp) else unicode_props.whitespace(cp);

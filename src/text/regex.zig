@@ -187,6 +187,8 @@ pub const Nfa = struct {
     accept_state: StateIndex,
     classes: []ByteClass,
     start: StateIndex,
+    /// Precomputed fast start-position prefilter for `search` when `cur.isEmpty()`.
+    prefilter: SearchPrefilter = .none,
 
     /// Number of NFA states.
     pub fn stateCount(self: *const Nfa) usize {
@@ -429,6 +431,261 @@ pub const StateSet = struct {
     }
 };
 
+const SearchPrefilter = union(enum) {
+    none,
+    /// Mandatory literal prefix of length `2..16`, scanned via `std.mem.indexOfPos`.
+    literal: struct {
+        buf: [16]u8,
+        len: u8,
+    },
+    /// 1..4 distinct possible first bytes, scanned via `@Vector(16, u8)`.
+    bytes: struct {
+        vals: [4]u8,
+        len: u8,
+    },
+    /// Single contiguous byte range `[lo, hi]` (`hi - lo <= 32`), scanned via `@Vector(16, u8)`.
+    range: struct {
+        lo: u8,
+        hi: u8,
+    },
+
+    fn findNext(self: SearchPrefilter, haystack: []const u8, start: usize) ?usize {
+        if (start >= haystack.len) return null;
+        return switch (self) {
+            .none => start,
+            .literal => |lit| std.mem.indexOfPos(u8, haystack, start, lit.buf[0..lit.len]),
+            .bytes => |b| findNextBytes(haystack, start, b.vals, b.len),
+            .range => |r| findNextRange(haystack, start, r.lo, r.hi),
+        };
+    }
+};
+
+fn findNextBytes(haystack: []const u8, start: usize, vals: [4]u8, len: u8) ?usize {
+    const V16 = @Vector(16, u8);
+    var i = start;
+    switch (len) {
+        1 => {
+            const b0: V16 = @splat(vals[0]);
+            while (i + 16 <= haystack.len) : (i += 16) {
+                const v: V16 = haystack[i..][0..16].*;
+                const hit = v == b0;
+                if (@reduce(.Or, hit)) return i + std.simd.firstTrue(hit).?;
+            }
+            while (i < haystack.len) : (i += 1) {
+                if (haystack[i] == vals[0]) return i;
+            }
+            return null;
+        },
+        2 => {
+            const b0: V16 = @splat(vals[0]);
+            const b1: V16 = @splat(vals[1]);
+            while (i + 16 <= haystack.len) : (i += 16) {
+                const v: V16 = haystack[i..][0..16].*;
+                const hit = (v == b0) | (v == b1);
+                if (@reduce(.Or, hit)) return i + std.simd.firstTrue(hit).?;
+            }
+            while (i < haystack.len) : (i += 1) {
+                const c = haystack[i];
+                if (c == vals[0] or c == vals[1]) return i;
+            }
+            return null;
+        },
+        3 => {
+            const b0: V16 = @splat(vals[0]);
+            const b1: V16 = @splat(vals[1]);
+            const b2: V16 = @splat(vals[2]);
+            while (i + 16 <= haystack.len) : (i += 16) {
+                const v: V16 = haystack[i..][0..16].*;
+                const hit = (v == b0) | (v == b1) | (v == b2);
+                if (@reduce(.Or, hit)) return i + std.simd.firstTrue(hit).?;
+            }
+            while (i < haystack.len) : (i += 1) {
+                const c = haystack[i];
+                if (c == vals[0] or c == vals[1] or c == vals[2]) return i;
+            }
+            return null;
+        },
+        4 => {
+            const b0: V16 = @splat(vals[0]);
+            const b1: V16 = @splat(vals[1]);
+            const b2: V16 = @splat(vals[2]);
+            const b3: V16 = @splat(vals[3]);
+            while (i + 16 <= haystack.len) : (i += 16) {
+                const v: V16 = haystack[i..][0..16].*;
+                const hit = (v == b0) | (v == b1) | (v == b2) | (v == b3);
+                if (@reduce(.Or, hit)) return i + std.simd.firstTrue(hit).?;
+            }
+            while (i < haystack.len) : (i += 1) {
+                const c = haystack[i];
+                if (c == vals[0] or c == vals[1] or c == vals[2] or c == vals[3]) return i;
+            }
+            return null;
+        },
+        else => unreachable,
+    }
+}
+
+fn findNextRange(haystack: []const u8, start: usize, lo: u8, hi: u8) ?usize {
+    const V16 = @Vector(16, u8);
+    const lo_v: V16 = @splat(lo);
+    const span: V16 = @splat(hi - lo);
+    var i = start;
+    while (i + 16 <= haystack.len) : (i += 16) {
+        const v: V16 = haystack[i..][0..16].*;
+        const hit = (v -% lo_v) <= span;
+        if (@reduce(.Or, hit)) return i + std.simd.firstTrue(hit).?;
+    }
+    while (i < haystack.len) : (i += 1) {
+        if (haystack[i] >= lo and haystack[i] <= hi) return i;
+    }
+    return null;
+}
+
+/// Analyze a compiled NFA once to extract a sound start-position prefilter for `search`:
+/// - `.none` if the empty string can be matched via epsilon/assertion edges,
+/// - `.literal` when every match must begin with a fixed 2..16-byte literal prefix,
+/// - `.bytes` when 1..4 distinct first bytes are possible,
+/// - `.range` when the possible first bytes form a compact contiguous range (`hi - lo <= 32`).
+fn computePrefilter(nfa: *const Nfa) SearchPrefilter {
+    const n_states = nfa.stateCount();
+    if (n_states == 0 or n_states > max_states) return .none;
+
+    var curr = StackBitSet.initZeroed(n_states);
+    var closure = StackBitSet.initZeroed(n_states);
+    var next_set = StackBitSet.initZeroed(n_states);
+    var wl: [max_states]u16 = undefined;
+    const n_words = (n_states + 63) >> 6;
+
+    curr.set(nfa.start);
+
+    var prefix: [16]u8 = undefined;
+    var prefix_len: u8 = 0;
+    var first_bytes = ByteClass.empty();
+    var have_first = false;
+
+    while (prefix_len < prefix.len) {
+        for (0..n_words) |w| closure.words[w] = 0;
+        var sp: usize = 0;
+        for (0..n_words) |w| {
+            var bits = curr.words[w];
+            while (bits != 0) : (bits &= bits - 1) {
+                const s: usize = (w << 6) | @ctz(bits);
+                closure.set(s);
+                wl[sp] = @intCast(s);
+                sp += 1;
+            }
+        }
+        while (sp > 0) {
+            sp -= 1;
+            const s = wl[sp];
+            for (nfa.outEdges(s)) |edge| {
+                switch (edge.kind) {
+                    .epsilon, .assert => {
+                        const t: usize = edge.target;
+                        if (!closure.isSet(t)) {
+                            closure.set(t);
+                            wl[sp] = edge.target;
+                            sp += 1;
+                        }
+                    },
+                    .byte, .class => {},
+                }
+            }
+        }
+
+        if (closure.isSet(nfa.accept_state)) {
+            if (prefix_len == 0) return .none;
+            break;
+        }
+
+        var step_bytes = ByteClass.empty();
+        for (0..n_words) |w| {
+            var bits = closure.words[w];
+            while (bits != 0) : (bits &= bits - 1) {
+                const s: usize = (w << 6) | @ctz(bits);
+                for (nfa.outEdges(s)) |edge| {
+                    switch (edge.kind) {
+                        .byte => step_bytes.add(edge.byteVal()),
+                        .class => {
+                            const cls = &nfa.classes[edge.classIdx()];
+                            for (&step_bytes.bits, cls.bits) |*dst, src| dst.* |= src;
+                        },
+                        .epsilon, .assert => {},
+                    }
+                }
+            }
+        }
+
+        if (!have_first) {
+            first_bytes = step_bytes;
+            have_first = true;
+        }
+
+        var bit_count: u16 = 0;
+        var only_byte: u8 = 0;
+        for (step_bytes.bits, 0..) |byte_mask, idx| {
+            if (byte_mask != 0) {
+                bit_count += @popCount(byte_mask);
+                only_byte = @intCast((idx << 3) | @ctz(byte_mask));
+            }
+        }
+        if (bit_count != 1) break;
+
+        prefix[prefix_len] = only_byte;
+        prefix_len += 1;
+
+        for (0..n_words) |w| next_set.words[w] = 0;
+        var any_next = false;
+        for (0..n_words) |w| {
+            var bits = closure.words[w];
+            while (bits != 0) : (bits &= bits - 1) {
+                const s: usize = (w << 6) | @ctz(bits);
+                for (nfa.outEdges(s)) |edge| {
+                    const matched = switch (edge.kind) {
+                        .byte => edge.byteVal() == only_byte,
+                        .class => nfa.classes[edge.classIdx()].contains(only_byte),
+                        .epsilon, .assert => false,
+                    };
+                    if (matched) {
+                        next_set.set(edge.target);
+                        any_next = true;
+                    }
+                }
+            }
+        }
+        if (!any_next) break;
+        for (0..n_words) |w| curr.words[w] = next_set.words[w];
+    }
+
+    if (prefix_len >= 2) {
+        return .{ .literal = .{ .buf = prefix, .len = prefix_len } };
+    }
+    if (!have_first) return .none;
+
+    var vals: [4]u8 = .{ 0, 0, 0, 0 };
+    var count: u16 = 0;
+    var lo: u16 = 256;
+    var hi: u16 = 0;
+    for (first_bytes.bits, 0..) |byte_mask, idx| {
+        var m = byte_mask;
+        while (m != 0) : (m &= m - 1) {
+            const b: u8 = @intCast((idx << 3) | @ctz(m));
+            if (count < 4) vals[count] = b;
+            count += 1;
+            if (b < lo) lo = b;
+            if (b > hi) hi = b;
+        }
+    }
+    if (count == 0) return .none;
+    if (count <= 4) {
+        return .{ .bytes = .{ .vals = vals, .len = @intCast(count) } };
+    }
+    if (count == hi - lo + 1 and (hi - lo) <= 32) {
+        return .{ .range = .{ .lo = @intCast(lo), .hi = @intCast(hi) } };
+    }
+    return .none;
+}
+
 // ── Compiler ──────────────────────────────────────────────────────────────────
 
 const Frag = struct {
@@ -576,6 +833,7 @@ const Builder = struct {
             .classes = try self.classes.toOwnedSlice(self.arena),
             .start = frag.start,
         };
+        nfa.prefilter = computePrefilter(nfa);
         return nfa;
     }
 };
@@ -1065,6 +1323,9 @@ pub fn search(arena: std.mem.Allocator, nfa: *const Nfa, input: []const u8) Erro
 
     var i: usize = 0;
     while (true) {
+        if (nfa.prefilter != .none and cur.isEmpty()) {
+            i = nfa.prefilter.findNext(input, i) orelse return false;
+        }
         const prev_byte: ?u8 = if (i > 0) input[i - 1] else null;
         const next_byte: ?u8 = if (i < input.len) input[i] else null;
         addClosureAt(nfa, &cur, wl, nfa.start, prev_byte, next_byte);
@@ -1721,5 +1982,108 @@ test "flattened NFA keeps match, streaming, and search results exact (characteri
         const nfa = try compile(a, c.pat);
         try expectFlatLayout(nfa);
         try testing.expectEqual(c.want, try search(a, nfa, c.inp));
+    }
+}
+
+/// Unfiltered reference `search` (original byte-by-byte Thompson NFA simulation).
+fn searchUnfilteredRef(arena: std.mem.Allocator, nfa: *const Nfa, input: []const u8) Error!bool {
+    var cur: StateSet = try .initEmpty(arena, nfa.stateCount());
+    defer cur.deinit(arena);
+    var next: StateSet = try .initEmpty(arena, nfa.stateCount());
+    defer next.deinit(arena);
+
+    var stack_wl: [512]StateIndex = undefined;
+    const heap_wl: ?[]StateIndex = if (nfa.stateCount() > stack_wl.len)
+        try arena.alloc(StateIndex, nfa.stateCount())
+    else
+        null;
+    defer if (heap_wl) |wl| arena.free(wl);
+    const wl: []StateIndex = heap_wl orelse stack_wl[0..nfa.stateCount()];
+
+    var i: usize = 0;
+    while (true) {
+        const prev_byte: ?u8 = if (i > 0) input[i - 1] else null;
+        const next_byte: ?u8 = if (i < input.len) input[i] else null;
+        addClosureAt(nfa, &cur, wl, nfa.start, prev_byte, next_byte);
+        if (nfa.hasAccept(&cur)) return true;
+        if (i == input.len) return false;
+        const after_byte: ?u8 = if (i + 1 < input.len) input[i + 1] else null;
+        nfa.stepAtInto(&cur, input[i], after_byte, &next, wl);
+        std.mem.swap(StateSet, &cur, &next);
+        i += 1;
+    }
+}
+
+test "search: SIMD start-byte, range, and literal-prefix prefilter exact parity across all lanes and anchor cases" {
+    const patterns = [_]struct { pat: []const u8, kind: std.meta.Tag(SearchPrefilter) }{
+        .{ .pat = "fn [a-z_]+\\(", .kind = .literal },
+        .{ .pat = "err(or)?", .kind = .literal },
+        .{ .pat = "^fn\\s+main", .kind = .literal },
+        .{ .pat = "\\Ahello\\b", .kind = .literal },
+        .{ .pat = "end\\z", .kind = .literal },
+        .{ .pat = "abac", .kind = .literal },
+        .{ .pat = "(aa)+b", .kind = .literal },
+        .{ .pat = "TODO|FIXME", .kind = .bytes },
+        .{ .pat = "cat|dog|bat|rat", .kind = .bytes },
+        .{ .pat = "a+b", .kind = .bytes },
+        .{ .pat = "a*b", .kind = .bytes },
+        .{ .pat = "[xyz]", .kind = .bytes },
+        .{ .pat = "[0-9]{4}-[0-9]{2}", .kind = .range },
+        .{ .pat = "[A-Z]+:", .kind = .range },
+        .{ .pat = "a*", .kind = .none },
+        .{ .pat = "^$", .kind = .none },
+        .{ .pat = "foo|", .kind = .none },
+        .{ .pat = "[^a]", .kind = .none },
+    };
+
+    const inputs = [_][]const u8{
+        "",
+        "a",
+        "b",
+        "hello",
+        "say hello",
+        "hello_world",
+        "fn main()",
+        "x\nfn main()",
+        "buffer_slice ffffffffffffffff fn foo(",
+        "ababac",
+        "aaab",
+        "end\n",
+        "foo\nend",
+        "0123456789abcdef_TODO_tail",
+        "0123456789abcdef_FIXME",
+        "no match anywhere in this 64-byte line of normal lowercase text.",
+        "date is 2026-12 here",
+        "HEADER: value",
+        "rat",
+        "dog",
+        "x",
+    };
+
+    for (patterns) |p| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const nfa = try compile(a, p.pat);
+        try testing.expectEqual(p.kind, std.meta.activeTag(nfa.prefilter));
+
+        for (inputs) |inp| {
+            const want = try searchUnfilteredRef(a, nfa, inp);
+            const got = try search(a, nfa, inp);
+            try testing.expectEqual(want, got);
+        }
+
+        // Sweep match placement across all 16 SIMD lane offsets and buffer tail.
+        var buf: [64]u8 = undefined;
+        const needles = [_][]const u8{ "fn foo(", "TODO", "FIXME", "2026-12", "AB:", "abac", "end" };
+        for (needles) |needle| {
+            for ([_]usize{ 0, 1, 7, 14, 15, 16, 17, 31, 32, 48, buf.len - needle.len }) |off| {
+                @memset(&buf, '.');
+                @memcpy(buf[off .. off + needle.len], needle);
+                const want = try searchUnfilteredRef(a, nfa, &buf);
+                const got = try search(a, nfa, &buf);
+                try testing.expectEqual(want, got);
+            }
+        }
     }
 }
