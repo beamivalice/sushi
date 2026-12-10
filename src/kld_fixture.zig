@@ -1522,7 +1522,7 @@ const BUCKET_VOCAB = 512;
 
 /// A teacher row whose softmax puts its mass on `hot` (peaked) or spreads it evenly (flat).
 fn bucketRow(peaked: bool, hot: usize) [BUCKET_VOCAB]f32 {
-    var row: [BUCKET_VOCAB]f32 = @splat(0);
+    var row: [BUCKET_VOCAB]f32 = @splat(0.5);
     if (peaked) row[hot] = 14.0;
     return row;
 }
