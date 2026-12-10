@@ -179,7 +179,7 @@ pub const SpecState = union(enum) {
 
     pub const MtpRef = struct {
         head: drafter.Drafter,
-        cache: ?drafter.Drafter.Cache,
+        cache: ?*drafter.Drafter.Cache,
         disabled: bool,
     };
 
