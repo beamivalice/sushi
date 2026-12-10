@@ -198,7 +198,7 @@ pub const Ledger = struct {
         const actual = @min(prev_line, bytes);
         if (actual != bytes) {
             _ = l.mut.release_underflows.fetchAdd(1, .monotonic);
-            std.log.err("ledger: release of {d} on line {s} exceeds its {d} held; giving back {d}", .{
+            std.log.warn("ledger: release of {d} on line {s} exceeds its {d} held; giving back {d}", .{
                 bytes, @tagName(line), prev_line, actual,
             });
         }
