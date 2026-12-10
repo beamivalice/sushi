@@ -112,10 +112,16 @@ pub const WsBridge = struct {
 /// Pull the value of `"status":"..."` (response-level, not item-level)
 /// from a `response.completed`/`.failed`/`.incomplete` payload.
 fn extractCompletedStatus(allocator: std.mem.Allocator, data: []const u8) ?[]u8 {
-    // Only look in completed/failed/incomplete events.
-    const is_terminal = std.mem.indexOf(u8, data, "\"type\":\"response.completed\"") != null or
-        std.mem.indexOf(u8, data, "\"type\":\"response.failed\"") != null or
-        std.mem.indexOf(u8, data, "\"type\":\"response.incomplete\"") != null;
+    // Only look in completed/failed/incomplete events. Every Responses WS frame
+    // serialized by the server starts at byte 0 with `{"type":"<event>"`, so an
+    // O(1) prefix check skips non-terminal frames without scanning the payload
+    // (and prevents false matches inside model-generated prose).
+    const prefix = "{\"type\":\"response.";
+    if (!std.mem.startsWith(u8, data, prefix)) return null;
+    const rest = data[prefix.len..];
+    const is_terminal = std.mem.startsWith(u8, rest, "completed\"") or
+        std.mem.startsWith(u8, rest, "failed\"") or
+        std.mem.startsWith(u8, rest, "incomplete\"");
     if (!is_terminal) return null;
     // Status field appears after the response object; first match is fine.
     const needle = "\"status\":\"";
@@ -956,27 +962,23 @@ fn parseLoopbackAuthority(raw: []const u8) ?LoopbackAuthority {
     return .{ .host = parsed.host, .port = port };
 }
 
-/// True when `origin` is `http://<loopback>[:<p>]` and the single `Host` header names that exact
+/// True when `origin` is `http://<loopback>[:<p>]` and `raw_host` names that exact
 /// same loopback host and port (handling implicit `:80`). Allows SSH local port forwards such as
 /// `ssh -L 12355:127.0.0.1:12345` while still refusing cross-port local CSRF (`Origin` port !=
 /// `Host` port) and host mismatches.
-fn loopbackForwardedOriginMatches(origin: []const u8, headers: []const u8) bool {
+fn loopbackForwardedOriginMatchesHost(origin: []const u8, raw_host: []const u8) bool {
     if (!std.mem.startsWith(u8, origin, "http://")) return false;
     const origin_auth = parseLoopbackAuthority(origin["http://".len..]) orelse return false;
-    var host_it = http_head.fields(headers, "host");
-    const host_hdr = std.mem.trim(u8, host_it.next() orelse return false, " \t");
-    if (host_it.next() != null) return false;
+    const host_hdr = std.mem.trim(u8, raw_host, " \t");
     const host_auth = parseLoopbackAuthority(host_hdr) orelse return false;
     return origin_auth.host == host_auth.host and origin_auth.port == host_auth.port;
 }
 
 const HostNamePort = struct { name: []const u8, port: ?u16 };
 
-/// Parses a single non-bracketed `Host` header into its hostname and optional explicit port.
-fn hostHeaderNamePort(headers: []const u8) ?HostNamePort {
-    var it = http_head.fields(headers, "host");
-    const raw = std.mem.trim(u8, it.next() orelse return null, " \t");
-    if (it.next() != null) return null;
+/// Parses a single non-bracketed `Host` header value into its hostname and optional explicit port.
+fn hostHeaderNamePortFromValue(raw_host: []const u8) ?HostNamePort {
+    const raw = std.mem.trim(u8, raw_host, " \t");
     if (raw.len == 0 or raw[0] == '[') return null;
     if (std.mem.indexOfScalar(u8, raw, ':')) |colon| {
         const name = raw[0..colon];
@@ -1001,6 +1003,64 @@ fn originMatchesHostCaseInsensitive(origin: []const u8, expected_host: []const u
     return parsed_port == port;
 }
 
+fn crossOriginRefusedCore(
+    origin: []const u8,
+    first_host: ?[]const u8,
+    unique_host: ?[]const u8,
+    host: []const u8,
+    port: u16,
+    peer_is_loopback: bool,
+    own_local_host: ?[]const u8,
+) bool {
+    if (peer_is_loopback) {
+        if (unique_host) |h| if (loopbackForwardedOriginMatchesHost(origin, h)) return false;
+    }
+    // A wildcard bind (`0.0.0.0`, `::`, `[::]`) has no host of its own: a page opened at any IP address the
+    // server answers on, or at this machine's own `.local` mDNS hostname, is its own page. Arbitrary DNS
+    // names remain refused because an external domain can be rebound to this Mac.
+    if (isWildcardHost(host)) {
+        if (first_host) |h| if (hostHeaderIpFromValue(h)) |ip| return !update_mod.originMatches(origin, ip, port);
+        if (own_local_host) |own| {
+            if (own.len > ".local".len and std.ascii.endsWithIgnoreCase(own, ".local")) {
+                if (unique_host) |h| if (hostHeaderNamePortFromValue(h)) |hp| {
+                    if (std.ascii.eqlIgnoreCase(hp.name, own) and (hp.port == null or hp.port.? == port)) {
+                        return !originMatchesHostCaseInsensitive(origin, own, port);
+                    }
+                };
+            }
+        }
+        if (update_mod.originMatches(origin, "127.0.0.1", port)) return false;
+        if (isIpv6WildcardHost(host) and update_mod.originMatches(origin, "[::1]", port)) return false;
+        return true;
+    }
+    var bracket_buf: [64]u8 = undefined;
+    const want = if (std.mem.indexOfScalar(u8, host, ':') != null and host[0] != '[')
+        std.fmt.bufPrint(&bracket_buf, "[{s}]", .{host}) catch host
+    else
+        host;
+    return !update_mod.originMatches(origin, want, port);
+}
+
+/// Cross-origin guard using a pre-parsed `http_head.ParsedHead` (O(1), zero header rescans).
+pub fn crossOriginRefusedForPeerParsed(
+    method: []const u8,
+    path: []const u8,
+    parsed: http_head.ParsedHead,
+    host: []const u8,
+    port: u16,
+    peer_is_loopback: bool,
+    own_local_host: ?[]const u8,
+) bool {
+    const guarded = switch (http_routes.crossOriginGuard(path)) {
+        .none => false,
+        .always => true,
+        .ws_upgrade => std.mem.eql(u8, method, "GET") and parsed.isWsUpgrade(),
+    };
+    if (!guarded) return false;
+    const origin = parsed.origin orelse return false;
+    return crossOriginRefusedCore(origin, parsed.host, parsed.host, host, port, peer_is_loopback, own_local_host);
+}
+
 /// Cross-origin guard with TCP peer locality and this machine's own `.local` mDNS hostname:
 /// - Loopback peers (including `ssh -L <local>:127.0.0.1:<listen>`) are allowed when `Origin` is
 ///   `http://<loopback>[:<p>]` and `Host` names that exact same loopback host and port.
@@ -1023,36 +1083,15 @@ pub fn crossOriginRefusedForPeer(
     };
     if (!guarded) return false;
     const origin = http_head.value(headers, "origin") orelse return false;
-    if (peer_is_loopback and loopbackForwardedOriginMatches(origin, headers)) return false;
-    // A wildcard bind (`0.0.0.0`, `::`, `[::]`) has no host of its own: a page opened at any IP address the
-    // server answers on, or at this machine's own `.local` mDNS hostname, is its own page. Arbitrary DNS
-    // names remain refused because an external domain can be rebound to this Mac.
-    if (isWildcardHost(host)) {
-        if (hostHeaderIp(headers)) |ip| return !update_mod.originMatches(origin, ip, port);
-        if (own_local_host) |own| {
-            if (own.len > ".local".len and std.ascii.endsWithIgnoreCase(own, ".local")) {
-                if (hostHeaderNamePort(headers)) |hp| {
-                    if (std.ascii.eqlIgnoreCase(hp.name, own) and (hp.port == null or hp.port.? == port)) {
-                        return !originMatchesHostCaseInsensitive(origin, own, port);
-                    }
-                }
-            }
-        }
-        if (update_mod.originMatches(origin, "127.0.0.1", port)) return false;
-        if (isIpv6WildcardHost(host) and update_mod.originMatches(origin, "[::1]", port)) return false;
-        return true;
-    }
-    var bracket_buf: [64]u8 = undefined;
-    const want = if (std.mem.indexOfScalar(u8, host, ':') != null and host[0] != '[')
-        std.fmt.bufPrint(&bracket_buf, "[{s}]", .{host}) catch host
-    else
-        host;
-    return !update_mod.originMatches(origin, want, port);
+    var host_it = http_head.fields(headers, "host");
+    const first_host = host_it.next();
+    const unique_host = if (host_it.next() == null) first_host else null;
+    return crossOriginRefusedCore(origin, first_host, unique_host, host, port, peer_is_loopback, own_local_host);
 }
 
 /// The `Host` header's host when it is an IP literal (IPv4, or bracketed IPv6), its port stripped; null otherwise.
-fn hostHeaderIp(headers: []const u8) ?[]const u8 {
-    const h = std.mem.trim(u8, http_head.value(headers, "host") orelse return null, " ");
+fn hostHeaderIpFromValue(raw_host: []const u8) ?[]const u8 {
+    const h = std.mem.trim(u8, raw_host, " ");
     if (h.len == 0) return null;
     if (h[0] == '[') {
         const close = std.mem.indexOfScalar(u8, h, ']') orelse return null;
@@ -1121,6 +1160,7 @@ pub const RequestHead = struct {
     buf: *[MAX_HEAD_BYTES]u8,
     header_end: usize,
     total_read: usize,
+    parsed: ?http_head.ParsedHead = null,
 
     pub fn head(self: RequestHead) []const u8 {
         return self.buf[0..self.header_end];
@@ -1317,8 +1357,8 @@ fn continueAsked(head: []const u8) bool {
 
 /// Refuses an `Expect` the server does not support (417) before any body is read, whether or not the body came with
 /// the head; true when the request may go on.
-fn checkExpect(allocator: std.mem.Allocator, stream: *Conn, head: []const u8) !bool {
-    if (expectSupported(head)) return true;
+fn checkExpectSupported(allocator: std.mem.Allocator, stream: *Conn, supported: bool) !bool {
+    if (supported) return true;
     try sendErrorResponse(allocator, stream, "417 Expectation Failed", "invalid_request_error", "Only Expect: 100-continue is supported", 417);
     return false;
 }
@@ -1339,6 +1379,10 @@ pub fn refuseAtShutdown(allocator: std.mem.Allocator, stream: *Conn, head: []con
 /// Reads a chunked body after `head` (the request line and headers through the blank line); `leftover` is what
 /// already arrived past it. The result holds the head followed by the decoded body.
 pub fn readChunkedRequest(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64, head: []const u8, leftover: []const u8, max_request_bytes: usize) !ReadOutcome {
+    return readChunkedRequestImpl(allocator, stream, limit_ms, head, leftover, max_request_bytes, continueAsked(head));
+}
+
+fn readChunkedRequestImpl(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64, head: []const u8, leftover: []const u8, max_request_bytes: usize, expect_continue: bool) !ReadOutcome {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.appendSlice(allocator, head);
@@ -1378,7 +1422,7 @@ pub fn readChunkedRequest(allocator: std.mem.Allocator, stream: *Conn, limit_ms:
         if (!asked) {
             asked = true;
             // Only a head that asked for it gets the interim answer (RFC 9110 §15.2.1).
-            if (continueAsked(head)) try sendContinue(stream);
+            if (expect_continue) try sendContinue(stream);
         }
         const left = body_deadline -| nowMsMonotonic(stream.io);
         if (left <= 0) {
@@ -1421,8 +1465,9 @@ pub fn readHeadWithin(allocator: std.mem.Allocator, stream: *Conn, hdr_buf: *[MA
             else => return err,
         };
         if (n == 0) return .closed;
+        const prev_read = total_read;
         total_read += n;
-        if (std.mem.indexOf(u8, hdr_buf[0..total_read], "\r\n\r\n")) |he| break he + 4;
+        if (std.mem.indexOfPos(u8, hdr_buf[0..total_read], prev_read -| 3, "\r\n\r\n")) |he| break he + 4;
     } else {
         noteRequestLine(stream, hdr_buf[0..total_read]);
         log.warn("[http] 431: a request head over {d} KB\n", .{MAX_HEAD_BYTES / 1024});
@@ -1431,11 +1476,11 @@ pub fn readHeadWithin(allocator: std.mem.Allocator, stream: *Conn, hdr_buf: *[MA
     };
     const head = hdr_buf[0..header_end_pos];
     noteRequestLine(stream, head);
-    http_head.check(head) catch {
+    const parsed = http_head.parse(head) catch {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "The request head is malformed: a request line, a field line or a line end the HTTP/1.1 grammar does not allow", 400);
         return .bad_framing;
     };
-    return .{ .head = .{ .buf = hdr_buf, .header_end = header_end_pos, .total_read = total_read } };
+    return .{ .head = .{ .buf = hdr_buf, .header_end = header_end_pos, .total_read = total_read, .parsed = parsed } };
 }
 
 /// Phase 2 of request reading: parses body framing (`Content-Length` or `Transfer-Encoding: chunked`)
@@ -1449,7 +1494,10 @@ pub fn readBodyWithinLimit(allocator: std.mem.Allocator, stream: *Conn, req_head
     const head = req_head.head();
     const header_end_pos = req_head.header_end;
     const total_read = req_head.total_read;
-    const length = switch (http_head.framing(head) catch |err| switch (err) {
+    const framing_res = if (req_head.parsed) |p| p.framing() else http_head.framing(head);
+    const expect_ok = if (req_head.parsed) |p| p.expect_supported else expectSupported(head);
+    const expect_continue = if (req_head.parsed) |p| p.expect_100_continue else continueAsked(head);
+    const length = switch (framing_res catch |err| switch (err) {
         error.BadFraming => {
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "The request body's framing is ambiguous: a Content-Length that is not one number, or Transfer-Encoding twice or beside Content-Length", 400);
             return .bad_framing;
@@ -1467,8 +1515,8 @@ pub fn readBodyWithinLimit(allocator: std.mem.Allocator, stream: *Conn, req_head
                 try sendErrorResponse(allocator, stream, "413 Payload Too Large", "invalid_request_error", msg, 413);
                 return .refused;
             }
-            if (!try checkExpect(allocator, stream, head)) return .refused;
-            return readChunkedRequest(allocator, stream, limit_ms, head, req_head.leftover(), max_request_bytes);
+            if (!try checkExpectSupported(allocator, stream, expect_ok)) return .refused;
+            return readChunkedRequestImpl(allocator, stream, limit_ms, head, req_head.leftover(), max_request_bytes, expect_continue);
         },
         .length => |n| n,
     };
@@ -1481,13 +1529,13 @@ pub fn readBodyWithinLimit(allocator: std.mem.Allocator, stream: *Conn, req_head
         return .refused;
     }
     // An expectation the server does not support is refused whether or not the body came with the head.
-    if (!try checkExpect(allocator, stream, head)) return .refused;
+    if (!try checkExpectSupported(allocator, stream, expect_ok)) return .refused;
 
     const buf = try allocator.alloc(u8, @max(total_size, total_read));
     var whole = false;
     defer if (!whole) allocator.free(buf);
     var got = seedRequestBuf(buf, req_head.buf[0..total_read]);
-    if (got < total_size and continueAsked(head)) try sendContinue(stream);
+    if (got < total_size and expect_continue) try sendContinue(stream);
     const body_deadline = nowMsMonotonic(stream.io) +| limit_ms;
     while (got < total_size) {
         const left = body_deadline -| nowMsMonotonic(stream.io);
@@ -1652,21 +1700,18 @@ fn basicAuthMatches(enc: []const u8, key: []const u8) bool {
     return constTimeEql(pass, key);
 }
 
-/// True if the request carries `expected` in any supported credential slot (constant-time compare):
-/// `Authorization: Bearer <key>`, HTTP Basic (key as the password), `x-api-key: <key>` (Anthropic),
-/// `x-goog-api-key: <key>` (Gemini), and `?api_key=` / `?key=`.
-pub fn keyMatches(expected: []const u8, raw_headers: []const u8, raw_path: []const u8) bool {
-    if (http_head.value(raw_headers, "authorization")) |auth| {
+fn keyMatchesValues(expected: []const u8, auth_opt: ?[]const u8, x_api_key_opt: ?[]const u8, x_goog_api_key_opt: ?[]const u8, raw_path: []const u8) bool {
+    if (auth_opt) |auth| {
         if (std.ascii.startsWithIgnoreCase(auth, "Bearer ")) {
             if (constTimeEql(std.mem.trim(u8, auth["Bearer ".len..], " \t"), expected)) return true;
         } else if (std.ascii.startsWithIgnoreCase(auth, "Basic ")) {
             if (basicAuthMatches(std.mem.trim(u8, auth["Basic ".len..], " \t"), expected)) return true;
         }
     }
-    if (http_head.value(raw_headers, "x-api-key")) |xk| {
+    if (x_api_key_opt) |xk| {
         if (constTimeEql(xk, expected)) return true;
     }
-    if (http_head.value(raw_headers, "x-goog-api-key")) |gk| {
+    if (x_goog_api_key_opt) |gk| {
         if (constTimeEql(gk, expected)) return true;
     }
     if (queryParamValue(raw_path, "api_key")) |q| {
@@ -1676,6 +1721,50 @@ pub fn keyMatches(expected: []const u8, raw_headers: []const u8, raw_path: []con
         if (constTimeEql(q, expected)) return true;
     }
     return false;
+}
+
+/// True if the pre-parsed request carries `expected` in any supported credential slot (O(1), zero header rescans).
+pub fn keyMatchesParsed(expected: []const u8, parsed: http_head.ParsedHead, raw_path: []const u8) bool {
+    return keyMatchesValues(expected, parsed.authorization, parsed.x_api_key, parsed.x_goog_api_key, raw_path);
+}
+
+/// True if the request carries `expected` in any supported credential slot (constant-time compare):
+/// `Authorization: Bearer <key>`, HTTP Basic (key as the password), `x-api-key: <key>` (Anthropic),
+/// `x-goog-api-key: <key>` (Gemini), and `?api_key=` / `?key=`.
+pub fn keyMatches(expected: []const u8, raw_headers: []const u8, raw_path: []const u8) bool {
+    return keyMatchesValues(
+        expected,
+        http_head.value(raw_headers, "authorization"),
+        http_head.value(raw_headers, "x-api-key"),
+        http_head.value(raw_headers, "x-goog-api-key"),
+        raw_path,
+    );
+}
+
+/// Request-level authorization decision using a pre-parsed `http_head.ParsedHead` (O(1), zero header rescans).
+pub fn requestAuthorizedParsed(
+    api_key: ?[]const u8,
+    admin_key: ?[]const u8,
+    strict: bool,
+    peer_loopback: bool,
+    exempt_get_no_body: bool,
+    is_admin: bool,
+    parsed: http_head.ParsedHead,
+    raw_path: []const u8,
+) bool {
+    if (exempt_get_no_body) return true;
+    if (peer_loopback and !strict) return true;
+    if (is_admin) {
+        if (admin_key) |ak| return keyMatchesParsed(ak, parsed, raw_path);
+        if (api_key) |k| return keyMatchesParsed(k, parsed, raw_path);
+        return true;
+    }
+    if (api_key) |k| {
+        if (keyMatchesParsed(k, parsed, raw_path)) return true;
+        if (admin_key) |ak| return keyMatchesParsed(ak, parsed, raw_path);
+        return false;
+    }
+    return true;
 }
 
 /// Pure request-level authorization decision across `--api-key`, `--admin-key`, `--api-key-strict`,

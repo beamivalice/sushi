@@ -1257,8 +1257,9 @@ pub fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
             sendSimpleResponse(fd, "431 Request Header Fields Too Large", "text/plain", "Headers too large");
             return;
         }
+        const prev_len = raw.items.len;
         raw.appendSlice(a, rbuf[0..nu]) catch return;
-        if (std.mem.indexOf(u8, raw.items, "\r\n\r\n")) |sep| {
+        if (std.mem.indexOfPos(u8, raw.items, prev_len -| 3, "\r\n\r\n")) |sep| {
             if (sep > MAX_HEADER_BYTES) {
                 sendSimpleResponse(fd, "431 Request Header Fields Too Large", "text/plain", "Headers too large");
                 return;
@@ -1269,11 +1270,11 @@ pub fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
 
     const sep = header_end.?;
     const head = raw.items[0 .. sep + 4];
-    http_head.check(head) catch {
+    const parsed = http_head.parse(head) catch {
         sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Bad request head");
         return;
     };
-    const req_line = http_head.requestLine(head);
+    const req_line = parsed.request_line;
     const method = req_line.method;
     const raw_target = req_line.target;
     const qpos = std.mem.indexOfScalar(u8, raw_target, '?') orelse raw_target.len;
@@ -1281,32 +1282,38 @@ pub fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
     const query = if (qpos < raw_target.len) raw_target[qpos + 1 ..] else "";
 
     // 2. Security gates: Origin & Host DNS-rebinding checks + strict framing guard + optional Bearer auth.
-    var origin_it = http_head.fields(head, "origin");
-    while (origin_it.next()) |val| {
-        // Validate EVERY Origin header immediately so a trailing loopback Origin cannot mask a malicious one.
-        if (!isLoopbackOrigin(val)) {
-            sendSimpleResponse(fd, "403 Forbidden", "text/plain", "Forbidden non-loopback Origin");
-            return;
+    if (parsed.origin) |first_origin| {
+        if (!parsed.origin_multi) {
+            if (!isLoopbackOrigin(first_origin)) {
+                sendSimpleResponse(fd, "403 Forbidden", "text/plain", "Forbidden non-loopback Origin");
+                return;
+            }
+        } else {
+            var origin_it = http_head.fields(head, "origin");
+            while (origin_it.next()) |val| {
+                // Validate EVERY Origin header immediately so a trailing loopback Origin cannot mask a malicious one.
+                if (!isLoopbackOrigin(val)) {
+                    sendSimpleResponse(fd, "403 Forbidden", "text/plain", "Forbidden non-loopback Origin");
+                    return;
+                }
+            }
         }
     }
-    var host_it = http_head.fields(head, "host");
-    while (host_it.next()) |val| {
-        // Validate EVERY Host header against loopback to block DNS rebinding even without Origin.
+    if (parsed.host) |val| {
+        // `http_head.parse` already rejected duplicate Host headers; validate the single Host against loopback.
         if (!isLoopbackHost(val)) {
             sendSimpleResponse(fd, "403 Forbidden", "text/plain", "Forbidden non-loopback Host");
             return;
         }
     }
-    var te_it = http_head.fields(head, "transfer-encoding");
-    if (te_it.next() != null) {
+    if (parsed.transfer_encoding_count > 0) {
         sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Unsupported Transfer-Encoding or duplicate Content-Length");
         return;
     }
     var content_length: usize = 0;
     var has_content_length = false;
-    var cl_it = http_head.fields(head, "content-length");
-    if (cl_it.next()) |cl_val| {
-        if (cl_it.next() != null) {
+    if (parsed.content_length_first) |cl_val| {
+        if (parsed.content_length_count > 1) {
             sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Unsupported Transfer-Encoding or duplicate Content-Length");
             return;
         }
@@ -1317,9 +1324,7 @@ pub fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
         has_content_length = true;
     }
     if (self.auth_key_owned) |key| {
-        var auth_it = http_head.fields(head, "authorization");
-        const auth_hdr = auth_it.next();
-        if (auth_it.next() != null or !bearerMatches(key, auth_hdr)) {
+        if (parsed.authorization_multi or !bearerMatches(key, parsed.authorization)) {
             sendSimpleResponse(fd, "401 Unauthorized", "text/plain", "Unauthorized");
             return;
         }

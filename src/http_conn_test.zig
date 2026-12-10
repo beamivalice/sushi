@@ -1,6 +1,7 @@
 // Unit tests extracted from src/http_conn.zig.
 const std = @import("std");
 const http = @import("http.zig");
+const http_head = @import("http_head.zig");
 const ws_mod = @import("ws.zig");
 const http_routes = @import("http_routes.zig");
 const ByteBudget = @import("byte_budget.zig").ByteBudget;
@@ -2484,5 +2485,128 @@ test "readChunkedRequest: read error mid-chunked body does not double-free out b
 
         var conn: Conn = undefined;
         conn.init(.{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, t.io);
+    }
+}
+
+test "H2: requestAuthorizedParsed, keyMatchesParsed, and crossOriginRefusedForPeerParsed match raw-header implementations" {
+    const t = std.testing;
+    const heads = [_][]const u8{
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer s3cret\r\n\r\n",
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost:12345\r\nx-api-key: s3cret\r\nOrigin: http://localhost:12345\r\n\r\n",
+        "POST /v1beta/models/m:generateContent HTTP/1.1\r\nHost: 192.168.1.5:12345\r\nX-Goog-Api-Key: adm-key\r\nOrigin: http://192.168.1.5:12345\r\n\r\n",
+        "POST /v1/load-model HTTP/1.1\r\nHost: mymac.local:12345\r\nAuthorization: Basic dXNlcjpzM2NyZXQ=\r\nOrigin: http://mymac.local:12345\r\n\r\n",
+        "POST /v1/load-model HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nOrigin: http://evil.test\r\n\r\n",
+        "GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nOrigin: http://evil.test\r\n\r\n",
+        "GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nOrigin: http://evil.test\r\n\r\n",
+        "GET /metrics?api_key=s3cret HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n",
+    };
+
+    for (heads) |h| {
+        const parsed = try http_head.parse(h);
+        const line = parsed.request_line;
+        const path = line.target[0 .. std.mem.indexOfScalar(u8, line.target, '?') orelse line.target.len];
+        for ([_][]const u8{ "s3cret", "adm-key", "wrong" }) |k| {
+            try t.expectEqual(sut.keyMatches(k, h, line.target), sut.keyMatchesParsed(k, parsed, line.target));
+        }
+        for ([_]bool{ false, true }) |strict| {
+            for ([_]bool{ false, true }) |loopback| {
+                for ([_]bool{ false, true }) |is_admin| {
+                    try t.expectEqual(
+                        requestAuthorized("s3cret", "adm-key", strict, loopback, false, is_admin, h, line.target),
+                        sut.requestAuthorizedParsed("s3cret", "adm-key", strict, loopback, false, is_admin, parsed, line.target),
+                    );
+                }
+            }
+        }
+        for ([_][]const u8{ "127.0.0.1", "0.0.0.0", "::" }) |bind_host| {
+            for ([_]bool{ false, true }) |loopback| {
+                try t.expectEqual(
+                    crossOriginRefusedForPeer(line.method, path, h, bind_host, 12345, loopback, "mymac.local"),
+                    sut.crossOriginRefusedForPeerParsed(line.method, path, parsed, bind_host, 12345, loopback, "mymac.local"),
+                );
+            }
+        }
+    }
+}
+
+test "H4: WsBridge.sendText captures terminal response statuses in O(1) and ignores quoted prose" {
+    const a = std.testing.allocator;
+    const t = std.testing;
+    var sent_count: usize = 0;
+    var bridge: WsBridge = .{
+        .impl = &sent_count,
+        .sendTextFn = struct {
+            fn send(ptr: *anyopaque, _: []const u8) anyerror!void {
+                const c: *usize = @ptrCast(@alignCast(ptr));
+                c.* += 1;
+            }
+        }.send,
+        .allocator = a,
+    };
+    defer bridge.reset();
+
+    // Non-terminal frames — including prose quoting terminal JSON — must NOT capture status.
+    try bridge.sendText("");
+    try t.expectEqual(@as(?[]u8, null), bridge.captured_status);
+    try bridge.sendText("{\"type\":\"response.output_text.delta\",\"delta\":\"saw \\\"type\\\":\\\"response.completed\\\",\\\"status\\\":\\\"completed\\\"\"}");
+    try t.expectEqual(@as(?[]u8, null), bridge.captured_status);
+    try bridge.sendText("{\"type\":\"response.output_text.done\",\"text\":\"{\\\"type\\\":\\\"response.failed\\\",\\\"status\\\":\\\"failed\\\"}\"}");
+    try t.expectEqual(@as(?[]u8, null), bridge.captured_status);
+
+    // Real terminal frames capture exact response status.
+    try bridge.sendText("{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}");
+    try t.expectEqualStrings("completed", bridge.captured_status.?);
+    try bridge.sendText("{\"type\":\"response.incomplete\",\"response\":{\"id\":\"r2\",\"status\":\"incomplete\"}}");
+    try t.expectEqualStrings("incomplete", bridge.captured_status.?);
+    try bridge.sendText("{\"type\":\"response.failed\",\"response\":{\"id\":\"r3\",\"status\":\"failed\"}}");
+    try t.expectEqualStrings("failed", bridge.captured_status.?);
+    try t.expectEqual(@as(usize, 6), sent_count);
+}
+
+test "H5: readHeadWithin finds CRLFCRLF across fragmented TCP reads at every boundary" {
+    const a = std.testing.allocator;
+    const t = std.testing;
+    const req_head =
+        "POST /v1/responses HTTP/1.1\r\n" ++
+        "Host: 127.0.0.1:8080\r\n" ++
+        "X-Header-1: alpha\r\n" ++
+        "Content-Length: 5\r\n" ++
+        "\r\n";
+    const full = req_head ++ "hello";
+
+    // Test chunk sizes 1, 2, 3, 5, 7 (splitting `\r\n\r\n` at 1+3, 2+2, 3+1 and splitting earlier `\r\n`s).
+    for ([_]usize{ 1, 2, 3, 5, 7 }) |step| {
+        var wire: TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+
+        const Writer = struct {
+            peer: std.posix.fd_t,
+            data: []const u8,
+            chunk: usize,
+            fn run(w: @This()) void {
+                var off: usize = 0;
+                while (off < w.data.len) {
+                    const end = @min(off + w.chunk, w.data.len);
+                    _ = std.c.send(w.peer, w.data[off..end].ptr, end - off, 0);
+                    off = end;
+                    std.Io.sleep(std.testing.io, .fromMilliseconds(1), .real) catch {};
+                }
+            }
+        };
+        const th = try std.Thread.spawn(.{}, Writer.run, .{Writer{ .peer = wire.peer, .data = full, .chunk = step }});
+        defer th.join();
+
+        var hdr_buf: [MAX_HEAD_BYTES]u8 = undefined;
+        const outcome = try readHeadWithin(a, &wire.conn, &hdr_buf, 5_000);
+        try t.expect(outcome == .head);
+        const h = outcome.head;
+        try t.expectEqual(req_head.len, h.header_end);
+        try t.expectEqualStrings(req_head, h.head());
+        try t.expect(h.parsed != null);
+        try t.expectEqualStrings("POST", h.parsed.?.request_line.method);
+        try t.expectEqualStrings("/v1/responses", h.parsed.?.request_line.target);
+        try t.expectEqualStrings("127.0.0.1:8080", h.parsed.?.host.?);
+        try t.expectEqualStrings("5", h.parsed.?.content_length_first.?);
     }
 }

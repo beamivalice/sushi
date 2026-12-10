@@ -169,6 +169,225 @@ pub const Error = error{
     BadHead,
 };
 
+const KnownHeader = enum {
+    host,
+    origin,
+    authorization,
+    x_api_key,
+    x_goog_api_key,
+    x_ablation_key,
+    x_session_key,
+    content_length,
+    transfer_encoding,
+    expect,
+    upgrade,
+    connection,
+    sec_websocket_key,
+    sec_websocket_version,
+};
+
+const known_headers = std.StaticStringMap(KnownHeader).initComptime(.{
+    .{ "host", .host },
+    .{ "origin", .origin },
+    .{ "authorization", .authorization },
+    .{ "x-api-key", .x_api_key },
+    .{ "x-goog-api-key", .x_goog_api_key },
+    .{ "x-ablation-key", .x_ablation_key },
+    .{ "x-session-key", .x_session_key },
+    .{ "content-length", .content_length },
+    .{ "transfer-encoding", .transfer_encoding },
+    .{ "expect", .expect },
+    .{ "upgrade", .upgrade },
+    .{ "connection", .connection },
+    .{ "sec-websocket-key", .sec_websocket_key },
+    .{ "sec-websocket-version", .sec_websocket_version },
+});
+
+const min_known_header_len = 4;
+const max_known_header_len = 21;
+
+fn lookupKnownHeader(name: []const u8) ?KnownHeader {
+    if (name.len < min_known_header_len or name.len > max_known_header_len) return null;
+    var lower_buf: [max_known_header_len]u8 = undefined;
+    for (name, 0..) |b, i| lower_buf[i] = std.ascii.toLower(b);
+    return known_headers.get(lower_buf[0..name.len]);
+}
+
+fn listHasToken(val: []const u8, token: []const u8) bool {
+    var items = std.mem.splitScalar(u8, val, ',');
+    while (items.next()) |item| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, item, ows), token)) return true;
+    }
+    return false;
+}
+
+/// Request line + known request headers extracted in a single validated pass (`parse`).
+/// Every slice borrows directly from the `head` passed to `parse`.
+pub const ParsedHead = struct {
+    request_line: RequestLine = .{},
+    host: ?[]const u8 = null,
+    origin: ?[]const u8 = null,
+    origin_multi: bool = false,
+    authorization: ?[]const u8 = null,
+    authorization_multi: bool = false,
+    x_api_key: ?[]const u8 = null,
+    x_goog_api_key: ?[]const u8 = null,
+    x_ablation_key: ?[]const u8 = null,
+    x_ablation_key_multi: bool = false,
+    x_session_key: ?[]const u8 = null,
+    x_session_key_multi: bool = false,
+    content_length_first: ?[]const u8 = null,
+    content_length_count: usize = 0,
+    transfer_encoding: ?[]const u8 = null,
+    transfer_encoding_count: usize = 0,
+    expect_supported: bool = true,
+    expect_100_continue: bool = false,
+    upgrade_websocket: bool = false,
+    connection_upgrade: bool = false,
+    sec_websocket_key: ?[]const u8 = null,
+    sec_websocket_version: ?[]const u8 = null,
+    sec_websocket_version_multi: bool = false,
+    framing_result: FramingError!Framing = .{ .length = 0 },
+
+    pub fn framing(self: ParsedHead) FramingError!Framing {
+        return self.framing_result;
+    }
+
+    pub fn isWsUpgrade(self: ParsedHead) bool {
+        return self.upgrade_websocket and self.connection_upgrade;
+    }
+};
+
+/// Validates `head` (through its blank line) and extracts all known request headers + body framing in one pass.
+pub fn parse(head: []const u8) Error!ParsedHead {
+    if (hasBareCrLf(head)) {
+        @branchHint(.unlikely);
+        return error.BadHead;
+    }
+    const text = skipEmptyLines(head);
+    var lines = std.mem.splitSequence(u8, text, "\r\n");
+    const first = lines.next() orelse "";
+    const line = splitLine(first);
+    if (!isToken(line.method) or line.target.len == 0 or first.len != line.method.len + line.target.len + line.version.len + 2) {
+        @branchHint(.unlikely);
+        return error.BadHead;
+    }
+    if (!isTarget(line.target)) {
+        @branchHint(.unlikely);
+        return error.BadHead;
+    }
+    if (!std.mem.eql(u8, line.version, "HTTP/1.1") and !std.mem.eql(u8, line.version, "HTTP/1.0")) {
+        @branchHint(.unlikely);
+        return error.BadHead;
+    }
+
+    var out: ParsedHead = .{ .request_line = line };
+    var hosts: usize = 0;
+    var cl_value: ?usize = null;
+    var cl_bad = false;
+    var it: FieldLines = .{ .lines = lines };
+    while (try it.next()) |field| {
+        const kind = lookupKnownHeader(field.name) orelse continue;
+        switch (kind) {
+            .host => {
+                hosts += 1;
+                if (hosts > 1) {
+                    @branchHint(.unlikely);
+                    return error.BadHead;
+                }
+                out.host = field.value;
+            },
+            .origin => {
+                if (out.origin == null) out.origin = field.value else out.origin_multi = true;
+            },
+            .authorization => {
+                if (out.authorization == null) out.authorization = field.value else out.authorization_multi = true;
+            },
+            .x_api_key => {
+                if (out.x_api_key == null) out.x_api_key = field.value;
+            },
+            .x_goog_api_key => {
+                if (out.x_goog_api_key == null) out.x_goog_api_key = field.value;
+            },
+            .x_ablation_key => {
+                if (out.x_ablation_key == null) out.x_ablation_key = field.value else out.x_ablation_key_multi = true;
+            },
+            .x_session_key => {
+                if (out.x_session_key == null) out.x_session_key = field.value else out.x_session_key_multi = true;
+            },
+            .content_length => {
+                if (out.content_length_first == null) out.content_length_first = field.value;
+                out.content_length_count += 1;
+                if (!cl_bad) {
+                    var items = std.mem.splitScalar(u8, field.value, ',');
+                    while (items.next()) |item| {
+                        const n = digits(std.mem.trim(u8, item, ows), 10) orelse {
+                            cl_bad = true;
+                            break;
+                        };
+                        if (cl_value) |f| if (f != n) {
+                            cl_bad = true;
+                            break;
+                        };
+                        cl_value = n;
+                    }
+                }
+            },
+            .transfer_encoding => {
+                if (out.transfer_encoding == null) out.transfer_encoding = field.value;
+                out.transfer_encoding_count += 1;
+            },
+            .expect => {
+                var items = std.mem.splitScalar(u8, field.value, ',');
+                while (items.next()) |item| {
+                    const tok = std.mem.trim(u8, item, ows);
+                    if (tok.len == 0) continue;
+                    if (std.ascii.eqlIgnoreCase(tok, "100-continue")) {
+                        out.expect_100_continue = true;
+                    } else {
+                        out.expect_supported = false;
+                    }
+                }
+            },
+            .upgrade => {
+                if (!out.upgrade_websocket and listHasToken(field.value, "websocket")) {
+                    out.upgrade_websocket = true;
+                }
+            },
+            .connection => {
+                if (!out.connection_upgrade and listHasToken(field.value, "upgrade")) {
+                    out.connection_upgrade = true;
+                }
+            },
+            .sec_websocket_key => {
+                if (out.sec_websocket_key == null) out.sec_websocket_key = field.value;
+            },
+            .sec_websocket_version => {
+                if (out.sec_websocket_version == null) out.sec_websocket_version = field.value else out.sec_websocket_version_multi = true;
+            },
+        }
+    }
+
+    out.framing_result = blk: {
+        if (out.transfer_encoding_count > 1) break :blk error.BadFraming;
+        if (cl_bad) break :blk error.BadFraming;
+        const c = out.transfer_encoding orelse break :blk .{ .length = cl_value orelse 0 };
+        if (cl_value != null or std.mem.eql(u8, line.version, "HTTP/1.0")) break :blk error.BadFraming;
+        var chunked: usize = 0;
+        var other = false;
+        var last: []const u8 = "";
+        var items = std.mem.splitScalar(u8, c, ',');
+        while (items.next()) |item| {
+            last = std.mem.trim(u8, item, ows);
+            if (std.ascii.eqlIgnoreCase(last, "chunked")) chunked += 1 else other = true;
+        }
+        if (chunked != 1 or !std.ascii.eqlIgnoreCase(last, "chunked")) break :blk error.BadFraming;
+        break :blk if (other) error.UnsupportedCoding else .chunked;
+    };
+
+    return out;
+}
+
 /// Checks `head` (through its blank line) whole.
 pub fn check(head: []const u8) Error!void {
     if (hasBareCrLf(head)) {
@@ -585,4 +804,117 @@ test "http_head: isFieldValue, isTarget, isToken, hasBareCrLf, and check match s
     }
     try dyn.appendSlice(a, "\r\n");
     try check(dyn.items);
+}
+
+test "http_head: single-pass parse matches check, requestLine, framing, value, and hasToken" {
+    const t = std.testing;
+    const head =
+        "POST /v1/responses?x=1 HTTP/1.1\r\n" ++
+        "HOST: 127.0.0.1:8080\r\n" ++
+        "Origin: http://127.0.0.1:8080\r\n" ++
+        "Authorization: Bearer tok\r\n" ++
+        "x-api-key: ak\r\n" ++
+        "X-Goog-Api-Key: gk\r\n" ++
+        "X-Ablation-Key: ab\r\n" ++
+        "X-Session-Key: sess\r\n" ++
+        "Content-Length: 42\r\n" ++
+        "Content-Length: 42\r\n" ++
+        "Expect: 100-Continue\r\n" ++
+        "Connection: keep-alive\r\n" ++
+        "Connection: Upgrade\r\n" ++
+        "Upgrade: WebSocket\r\n" ++
+        "Sec-WebSocket-Key: abc==\r\n" ++
+        "Sec-WebSocket-Version: 13\r\n" ++
+        "X-Unrelated-Header: ignored\r\n\r\n";
+
+    const p = try parse(head);
+    try t.expectEqualStrings("POST", p.request_line.method);
+    try t.expectEqualStrings("/v1/responses?x=1", p.request_line.target);
+    try t.expectEqualStrings("HTTP/1.1", p.request_line.version);
+    try t.expectEqualStrings("127.0.0.1:8080", p.host.?);
+    try t.expectEqualStrings("http://127.0.0.1:8080", p.origin.?);
+    try t.expect(!p.origin_multi);
+    try t.expectEqualStrings("Bearer tok", p.authorization.?);
+    try t.expect(!p.authorization_multi);
+    try t.expectEqualStrings("ak", p.x_api_key.?);
+    try t.expectEqualStrings("gk", p.x_goog_api_key.?);
+    try t.expectEqualStrings("ab", p.x_ablation_key.?);
+    try t.expect(!p.x_ablation_key_multi);
+    try t.expectEqualStrings("sess", p.x_session_key.?);
+    try t.expect(!p.x_session_key_multi);
+    try t.expectEqualStrings("42", p.content_length_first.?);
+    try t.expectEqual(@as(usize, 2), p.content_length_count);
+    try t.expectEqual(Framing{ .length = 42 }, try p.framing());
+    try t.expect(p.expect_supported);
+    try t.expect(p.expect_100_continue);
+    try t.expect(p.isWsUpgrade());
+    try t.expectEqualStrings("abc==", p.sec_websocket_key.?);
+    try t.expectEqualStrings("13", p.sec_websocket_version.?);
+    try t.expect(!p.sec_websocket_version_multi);
+
+    // Duplicate headers set multi flags, unsupported Expect flips expect_supported.
+    const dup = try parse(
+        "GET /x HTTP/1.1\r\n" ++
+            "Origin: http://a\r\nOrigin: http://b\r\n" ++
+            "Authorization: Bearer a\r\nAuthorization: Bearer b\r\n" ++
+            "X-Ablation-Key: a\r\nX-Ablation-Key: b\r\n" ++
+            "X-Session-Key: a\r\nX-Session-Key: b\r\n" ++
+            "Expect: 100-continue, custom\r\n" ++
+            "Transfer-Encoding: gzip, chunked\r\n\r\n",
+    );
+    try t.expect(dup.origin_multi);
+    try t.expect(dup.authorization_multi);
+    try t.expect(dup.x_ablation_key_multi);
+    try t.expect(dup.x_session_key_multi);
+    try t.expect(!dup.expect_supported);
+    try t.expect(dup.expect_100_continue);
+    try t.expectError(error.UnsupportedCoding, dup.framing());
+
+    // Malformed heads fail identically to check().
+    inline for (.{
+        "",
+        "GET\r\n\r\n",
+        "GET  /health HTTP/1.1\r\n\r\n",
+        "GET /health HTTP/2\r\n\r\n",
+        "POST /x HTTP/1.1\r\nHost: a\r\nhost: b\r\n\r\n",
+        "POST /x HTTP/1.1\r\nContent-Length : 16\r\n\r\n",
+        "POST /x HTTP/1.1\r\nContent-Length: 1\r\n 6\r\n\r\n",
+        "POST /x HTTP/1.1\r\nHost: x\nContent-Length: 16\r\n\r\n",
+        "POST /x HTTP/1.1\r\nNo colon here\r\n\r\n",
+        "GET /ok HTTP/1.1\r\nX-A: b\x00c\r\n\r\n",
+    }) |bad| {
+        try t.expectError(error.BadHead, check(bad));
+        try t.expectError(error.BadHead, parse(bad));
+    }
+
+    // Differential parity against check + requestLine + framing + value + hasToken across valid and bad-framing heads.
+    const parity_cases = [_][]const u8{
+        "\r\nGET /health HTTP/1.0\r\n\r\n",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:8080\r\nContent-Length: 0\r\n\r\n",
+        "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: Chunked\r\nExpect: , 100-continue ,\r\n\r\n",
+        "POST /x HTTP/1.1\r\nContent-Length: 16, 16\r\nX-22-Byte-Header-Name!: ok\r\n\r\n",
+        "POST /x HTTP/1.1\r\nContent-Length: 16\r\nContent-Length: 17\r\n\r\n",
+        "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+        "POST /x HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "POST /x HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+        "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
+        "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "GET /v1/responses HTTP/1.1\r\nUpgrade: h2c, websocket\r\nConnection: keep-alive, upgrade\r\n\r\n",
+    };
+    for (parity_cases) |h| {
+        try check(h);
+        const ph = try parse(h);
+        const rl = requestLine(h);
+        try t.expectEqualStrings(rl.method, ph.request_line.method);
+        try t.expectEqualStrings(rl.target, ph.request_line.target);
+        try t.expectEqualStrings(rl.version, ph.request_line.version);
+        try t.expectEqual(value(h, "host"), ph.host);
+        try t.expectEqual(value(h, "origin"), ph.origin);
+        try t.expectEqual(value(h, "authorization"), ph.authorization);
+        try t.expectEqual(value(h, "content-length"), ph.content_length_first);
+        try t.expectEqual(value(h, "transfer-encoding"), ph.transfer_encoding);
+        try t.expectEqual(hasToken(h, "expect", "100-continue"), ph.expect_100_continue);
+        try t.expectEqual(hasToken(h, "upgrade", "websocket") and hasToken(h, "connection", "upgrade"), ph.isWsUpgrade());
+        try t.expectEqual(framing(h), ph.framing());
+    }
 }
