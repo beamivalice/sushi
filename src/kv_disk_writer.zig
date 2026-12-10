@@ -1186,6 +1186,7 @@ test "kv_disk_writer: a prefix fence keeps the FIFO order of the survivors and i
 
     w.fence(null);
     try testing.expectEqual(@as(usize, 0), w.pending_paths.count());
+    for (staged.items) |p| testing.allocator.free(p);
     staged.clearRetainingCapacity();
     try w.stagedPaths(&staged, testing.allocator);
     try testing.expectEqual(@as(usize, 0), staged.items.len);
