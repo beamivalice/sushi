@@ -101,6 +101,65 @@ pub fn rowMaxFinite(row: []const f32) f64 {
     return if (std.math.isFinite(m)) @floatCast(m) else 0.0;
 }
 
+/// 4-lane f64 `exp(x)` for finite `x <= 0`: Cody-Waite range reduction (`ln2_hi` exact for `|k| <= 1024`)
+/// plus degree-13 Estrin polynomial (< 1 ULP on `[-708, 0]`, exact `1.0` at `0.0`). Values `<= -708.0`
+/// flush cleanly to `0.0` (their true magnitude `< 3.3e-308` adds zero bits to any softmax sum `>= 1.0`).
+inline fn expNegF64x4(x: @Vector(4, f64)) @Vector(4, f64) {
+    const F = @Vector(4, f64);
+    const I = @Vector(4, i64);
+    const U = @Vector(4, u64);
+    const S = @Vector(4, u6);
+    const min_x: F = @splat(-708.0);
+    const inv_ln2: F = @splat(1.44269504088896340736);
+    const ln2_hi: F = @splat(0.69314718036912381649017333984375);
+    const ln2_lo: F = @splat(1.90821492927058770002e-10);
+    const xc = @max(x, min_x);
+    const k = @round(xc * inv_ln2);
+    const r = @mulAdd(F, -k, ln2_lo, @mulAdd(F, -k, ln2_hi, xc));
+    const r2 = r * r;
+    const r4 = r2 * r2;
+    const r8 = r4 * r4;
+    const p01 = @mulAdd(F, r, @as(F, @splat(1.0)), @as(F, @splat(1.0)));
+    const p23 = @mulAdd(F, r, @as(F, @splat(1.0 / 6.0)), @as(F, @splat(1.0 / 2.0)));
+    const p45 = @mulAdd(F, r, @as(F, @splat(1.0 / 120.0)), @as(F, @splat(1.0 / 24.0)));
+    const p67 = @mulAdd(F, r, @as(F, @splat(1.0 / 5040.0)), @as(F, @splat(1.0 / 720.0)));
+    const p89 = @mulAdd(F, r, @as(F, @splat(1.0 / 362880.0)), @as(F, @splat(1.0 / 40320.0)));
+    const p1011 = @mulAdd(F, r, @as(F, @splat(1.0 / 39916800.0)), @as(F, @splat(1.0 / 3628800.0)));
+    const p1213 = @mulAdd(F, r, @as(F, @splat(1.0 / 6227020800.0)), @as(F, @splat(1.0 / 479001600.0)));
+    const q0 = @mulAdd(F, r2, p23, p01);
+    const q1 = @mulAdd(F, r2, p67, p45);
+    const q2 = @mulAdd(F, r2, p1011, p89);
+    const s0 = @mulAdd(F, r4, q1, q0);
+    const s1 = @mulAdd(F, r4, p1213, q2);
+    const poly = @mulAdd(F, r8, s1, s0);
+    const ki: I = @intFromFloat(k);
+    const scale_bits: U = @bitCast((ki + @as(I, @splat(1023))) << @as(S, @splat(52)));
+    const res = poly * @as(F, @bitCast(scale_bits));
+    return @select(f64, x <= min_x, @as(F, @splat(0.0)), res);
+}
+
+/// Sum of `exp(v - max_val)` over finite entries of `row`, 4 f64 lanes at a time; requires `max_val >= v` for every
+/// finite `v` in `row` (as returned by `rowMaxFinite`).
+pub fn sumExpFinite(row: []const f32, max_val: f64) f64 {
+    const F = @Vector(4, f64);
+    const max_v: F = @splat(max_val);
+    const inf_v: F = @splat(std.math.inf(f64));
+    const neg_inf: F = @splat(-std.math.inf(f64));
+    var acc: F = @splat(0.0);
+    var i: usize = 0;
+    while (i + 4 <= row.len) : (i += 4) {
+        const v: F = @floatCast(@as(@Vector(4, f32), row[i..][0..4].*));
+        const finite: @Vector(4, bool) = @abs(v) < inf_v;
+        acc += expNegF64x4(@select(f64, finite, v - max_v, neg_inf));
+    }
+    var sum_exp: f64 = @reduce(.Add, acc);
+    while (i < row.len) : (i += 1) {
+        const v: f64 = @floatCast(row[i]);
+        if (std.math.isFinite(v)) sum_exp += @exp(v - max_val);
+    }
+    return sum_exp;
+}
+
 pub fn computeTokenLogprobFromSlice(
     allocator: std.mem.Allocator,
     raw_logits: []const f32,
@@ -110,12 +169,7 @@ pub fn computeTokenLogprobFromSlice(
 ) !TokenLogprob {
     const valid_vocab: usize = if (defined_vocab > 0) @min(raw_logits.len, defined_vocab) else raw_logits.len;
     const max_val: f64 = rowMaxFinite(raw_logits[0..valid_vocab]);
-
-    var sum_exp: f64 = 0.0;
-    for (raw_logits[0..valid_vocab]) |x| {
-        const v: f64 = @floatCast(x);
-        if (std.math.isFinite(v)) sum_exp += @exp(v - max_val);
-    }
+    const sum_exp: f64 = sumExpFinite(raw_logits[0..valid_vocab], max_val);
     const log_z: f64 = max_val + @log(@max(sum_exp, 1e-300));
 
     const chosen_lp: f64 = if (chosen_id < raw_logits.len) blk: {
