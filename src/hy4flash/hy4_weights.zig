@@ -4,7 +4,7 @@
 //! `hy4_stq`, `hy4_embed`) and shared utilities; never imports `hy4_model`, `hy4_kv`, `hy4_moe`, `hy4_joined`,
 //! `hy4_warm`, `hy4_plan`, `hy4_prefix`, `hy4_dfly`, `hy4_sched`, or other architecture folders.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const model_weights = @import("../model_weights.zig");
 const engram_mod = @import("../engram.zig");
 const trunk_stq = @import("../trunk_stq.zig");
@@ -18,9 +18,9 @@ comptime {
     std.debug.assert(hy4_config.engram_cache_ways == engram_mod.RowCache.WAYS);
 }
 
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 const max_layers = hy4_config.max_layers;
-const none: Arr = .{ .ctx = null };
+const none: Arr = api.none;
 
 pub const Ffn = union(enum) {
     dense: struct { sw: fwd.Swiglu, post_norm: Arr },
@@ -55,7 +55,7 @@ pub const Layer = struct {
 pub const LoadCtx = struct {
     gpa: std.mem.Allocator,
     config: hy4_config.Config,
-    s: mlx.mlx_stream,
+    s: api.Stream,
     quant: hy4_stq.Quant,
     streamed: bool,
     stq_owned: *std.ArrayList(Arr),
@@ -97,14 +97,14 @@ pub fn mixAt(w: *const model_weights.Weights, l: usize, comptime which: []const 
 
 /// The identity a load's dense decodes share; a loader that decodes (`initWith`, the drafter's) frees it when done.
 pub fn freeDecodeEye(decode_eye: *?Arr, decode_eye_dim: *usize) void {
-    if (decode_eye.*) |eye| _ = mlx.mlx_array_free(eye);
+    if (decode_eye.*) |eye| api.free(eye);
     decode_eye.* = null;
     decode_eye_dim.* = 0;
 }
 
 /// `a`, owned by the model from here.
 pub fn keepStq(ctx: LoadCtx, a: Arr) !Arr {
-    errdefer _ = mlx.mlx_array_free(a);
+    errdefer api.free(a);
     try ctx.stq_owned.append(ctx.gpa, a);
     return a;
 }
@@ -117,7 +117,7 @@ pub fn bankOf(ctx: LoadCtx, w: *const model_weights.Weights, base: []const u8) !
 pub fn gatherOf(ctx: LoadCtx, w: *model_weights.Weights, base: []const u8) !?hy4_stq.EmbedGather {
     var views: std.ArrayList(Arr) = .empty;
     defer {
-        for (views.items) |v| _ = mlx.mlx_array_free(v);
+        for (views.items) |v| api.free(v);
         views.deinit(ctx.gpa);
     }
     const b = (try hy4_stq.load(w, base, ctx.quant.trunk, &views, ctx.gpa, ctx.s)) orelse return null;
@@ -143,20 +143,20 @@ pub fn denseOf(ctx: LoadCtx, w: *model_weights.Weights, comptime fmt: []const u8
     const base = try std.fmt.bufPrint(&buf, fmt, args);
     var views: std.ArrayList(Arr) = .empty;
     defer {
-        for (views.items) |v| _ = mlx.mlx_array_free(v);
+        for (views.items) |v| api.free(v);
         views.deinit(ctx.gpa);
     }
     if (try hy4_stq.load(w, base, ctx.quant.trunk, &views, ctx.gpa, ctx.s)) |b| {
         const in_dim: usize = @intCast(b.inDim());
         if (ctx.decode_eye.* == null or ctx.decode_eye_dim.* != in_dim) {
-            if (ctx.decode_eye.*) |old| _ = mlx.mlx_array_free(old);
+            if (ctx.decode_eye.*) |old| api.free(old);
             ctx.decode_eye.* = null;
             ctx.decode_eye_dim.* = 0;
             ctx.decode_eye.* = try hy4_stq.makeIdentityBf16(ctx.gpa, ctx.s, in_dim);
             ctx.decode_eye_dim.* = in_dim;
         }
         const dense = try keepStq(ctx, try hy4_stq.decodeDenseWithEye(ctx.s, b, ctx.decode_eye.*.?));
-        ctx.stq_decoded_bytes.* += mlx.mlx_array_size(dense) * mlx.mlx_array_itemsize(dense);
+        ctx.stq_decoded_bytes.* += api.size(dense) * api.itemsize(dense);
         trunk_stq.drop(w, base);
         return dense;
     }
@@ -182,7 +182,7 @@ pub fn freeStq(
         rb.deinit();
         r.* = null;
     };
-    for (stq_owned.items) |a| _ = mlx.mlx_array_free(a);
+    for (stq_owned.items) |a| api.free(a);
     stq_owned.deinit(gpa);
     stq_owned.* = .empty;
 }
@@ -270,8 +270,8 @@ pub fn initEngram(ctx: EngramCtx, w: *const model_weights.Weights, dir: ?[]const
     var c_max: u32 = 0;
     for (e.layers[0..e.n], 0..) |layer, i| {
         const map_arr = try get(w, p ++ "lookup_table", .{layer});
-        try mlx.check(mlx.mlx_array_eval(map_arr));
-        const raw = (mlx.mlx_array_data_int32(map_arr) orelse return error.HostRead)[0..mlx.mlx_array_size(map_arr)];
+        try api.eval(map_arr);
+        const raw = try api.data(i32, map_arr);
         if (i == 0) {
             ctx.token_map.* = try ctx.gpa.alloc(u32, raw.len);
             for (raw, ctx.token_map.*) |v, *dst| {
@@ -361,7 +361,7 @@ pub fn freeEngram(
 
 pub fn initPrefetchBias(
     gpa: std.mem.Allocator,
-    s: mlx.mlx_stream,
+    s: api.Stream,
     config: hy4_config.Config,
     layers: *const [max_layers]Layer,
     router_bias_host: *[max_layers]?[]f32,

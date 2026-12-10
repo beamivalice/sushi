@@ -15,7 +15,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const log = @import("../log.zig");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const model_weights = @import("../model_weights.zig");
@@ -31,7 +31,7 @@ const step5_store = @import("step5_store.zig");
 const step5_stq = @import("step5_stq.zig");
 const step5_model = @import("step5_model.zig");
 const fwd = @import("step5_forward.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 
 pub const max_layers: usize = 3;
 pub const max_batch_slots: usize = fwd.max_joined_slots;
@@ -75,11 +75,11 @@ pub const StepCapture = struct {
 
     pub fn deinit(self: *StepCapture) void {
         if (self.hidden.ctx != null) {
-            _ = mlx.mlx_array_free(self.hidden);
+            api.free(self.hidden);
             self.hidden = none;
         }
         if (self.logits.ctx != null) {
-            _ = mlx.mlx_array_free(self.logits);
+            api.free(self.logits);
             self.logits = none;
         }
     }
@@ -180,9 +180,9 @@ pub const MtpRequestState = struct {
     }
 
     /// Pre-allocates all sliding rings, rollback ring backups, and `[1, H]` tail buffers (`mlx_pages.ringBuffer`).
-    pub fn reserve(self: *MtpRequestState, s: mlx.mlx_stream) !void {
+    pub fn reserve(self: *MtpRequestState, s: api.Stream) !void {
         if (self.num_layers == 0) return;
-        const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+        const owned = if (api.isStream(s)) api.engine.widePhase() else null;
         defer if (owned) |w| w.end();
         const h_shape = [_]c_int{ 1, ci(self.hidden_size) };
         for (0..self.num_layers) |k| {
@@ -190,7 +190,7 @@ pub const MtpRequestState = struct {
             try sl.reserve(s);
             const srcs = slidingBlocks(sl);
             for (0..6) |i| if (srcs[i]) |b| if (self.mark_kv[k][i] == null) {
-                self.mark_kv[k][i] = (try mlx_pages.ringBuffer(mlx.getShape(b), mlx.mlx_array_dtype(b), s)).array;
+                self.mark_kv[k][i] = (try mlx_pages.ringBuffer(api.getShape(b), api.dtype(b), s)).array;
             };
             if (self.tail_h[k] == null) {
                 self.tail_h[k] = (try mlx_pages.ringBuffer(&h_shape, .float32, s)).array;
@@ -202,8 +202,8 @@ pub const MtpRequestState = struct {
     }
 
     /// Dry-mode state setup for D97 `step5_plan` probes: reserves rings/tails and positions every layer at `pos -| (k + 1)`.
-    pub fn dryState(self: *MtpRequestState, pos: usize, s: mlx.mlx_stream) !void {
-        if (!mlx.engine.dryOn()) return error.Step5DryStateNotDry;
+    pub fn dryState(self: *MtpRequestState, pos: usize, s: api.Stream) !void {
+        if (!api.engine.dryOn()) return error.Step5DryStateNotDry;
         self.reset();
         errdefer self.reset();
         try self.reserve(s);
@@ -227,7 +227,7 @@ pub const MtpRequestState = struct {
     }
 
     /// Snapshots all MTP sliding rings and pending tail hiddens into pre-allocated rollback buffers.
-    pub fn mark(self: *MtpRequestState, s: mlx.mlx_stream) !Mark {
+    pub fn mark(self: *MtpRequestState, s: api.Stream) !Mark {
         if (self.marked) return error.Step5MtpMarkHeld;
         var mk: Mark = .{ .committed_pos = self.committed_pos, .epoch = self.epoch };
         const h_shape = [_]c_int{ 1, ci(self.hidden_size) };
@@ -237,7 +237,7 @@ pub const MtpRequestState = struct {
             mk.has_tail[k] = self.has_tail[k];
             const srcs = slidingBlocks(sl);
             for (0..6) |i| if (srcs[i]) |b| {
-                try step5_store.writeFixed(&self.mark_kv[k][i], b, mlx.getShape(b), s);
+                try step5_store.writeFixed(&self.mark_kv[k][i], b, api.getShape(b), s);
             };
             if (self.has_tail[k]) {
                 if (self.tail_h[k]) |th| {
@@ -255,14 +255,14 @@ pub const MtpRequestState = struct {
     }
 
     /// Restores every MTP sliding ring and tail hidden bit-for-bit to `mk`.
-    pub fn rollback(self: *MtpRequestState, mk: *const Mark, s: mlx.mlx_stream) !void {
+    pub fn rollback(self: *MtpRequestState, mk: *const Mark, s: api.Stream) !void {
         if (!self.marked or mk.epoch != self.epoch) return error.Step5MtpMarkMismatch;
         const h_shape = [_]c_int{ 1, ci(self.hidden_size) };
         for (0..self.num_layers) |k| {
             const sl = &self.layers[k].sliding;
             const dsts = slidingBlockPtrs(sl);
             for (0..6) |i| if (self.mark_kv[k][i]) |src| {
-                try step5_store.writeFixed(dsts[i], src, mlx.getShape(src), s);
+                try step5_store.writeFixed(dsts[i], src, api.getShape(src), s);
             };
             sl.pos = mk.layer_pos[k];
             self.has_tail[k] = mk.has_tail[k];
@@ -294,7 +294,7 @@ pub const MtpRequestState = struct {
     ) !void {
         const n = ids.len;
         if (n == 0 or self.num_layers == 0) return;
-        const h_sh = mlx.getShape(h_target);
+        const h_sh = api.getShape(h_target);
         if (h_sh.len != 2 or @as(usize, @intCast(h_sh[0])) != n or @as(usize, @intCast(h_sh[1])) != self.hidden_size) {
             return error.Step5MtpShapeMismatch;
         }
@@ -303,10 +303,8 @@ pub const MtpRequestState = struct {
         const p_new = p_old + n;
         const h_shape = [_]c_int{ 1, ci(self.hidden_size) };
 
-        var cur_h = mlx.mlx_array_new();
-        defer if (cur_h.ctx != null) {
-            _ = mlx.mlx_array_free(cur_h);
-        };
+        var cur_h = api.empty();
+        defer api.free(cur_h);
         {
             var o0: Ops = .{ .s = m.s };
             defer o0.deinit();
@@ -314,15 +312,13 @@ pub const MtpRequestState = struct {
         }
 
         for (0..n_use) |k| {
-            const cur_len: usize = @intCast(mlx.getShape(cur_h)[0]);
+            const cur_len: usize = @intCast(api.getShape(cur_h)[0]);
             if (cur_len == 0) break;
             const stream_len: usize = cur_len + @as(usize, @intFromBool(self.has_tail[k]));
             const run_len = stream_len - 1;
 
             var next_h: Arr = none;
-            errdefer if (next_h.ctx != null) {
-                _ = mlx.mlx_array_free(next_h);
-            };
+            errdefer api.free(next_h);
             if (run_len > 0) {
                 var ok: Ops = .{ .s = m.s };
                 defer ok.deinit();
@@ -339,20 +335,16 @@ pub const MtpRequestState = struct {
 
                 const out_h = try drafter.forwardLayerStep(&ok, m, k, step_ids, step_h, &self.layers[k], s0);
                 if (k + 1 < n_use) {
-                    try mlx.check(mlx.mlx_array_eval(out_h));
+                    try api.eval(out_h);
                     next_h = try ok.result(out_h);
-                } else if (!mlx.engine.isStream(m.s)) {
+                } else if (!api.isStream(m.s)) {
                     var eval_buf: [6]Arr = undefined;
                     var en: usize = 0;
                     for (slidingBlocks(&self.layers[k].sliding)) |opt| if (opt) |b| {
                         eval_buf[en] = b;
                         en += 1;
                     };
-                    if (en > 0) {
-                        const vec = mlx.mlx_vector_array_new_data(&eval_buf, en);
-                        defer _ = mlx.mlx_vector_array_free(vec);
-                        try mlx.check(mlx.mlx_eval(vec));
-                    }
+                    if (en > 0) try api.evalAll(eval_buf[0..en]);
                 }
             }
 
@@ -366,21 +358,10 @@ pub const MtpRequestState = struct {
             }
 
             if (run_len == 0 or k + 1 == n_use) break;
-            _ = mlx.mlx_array_free(cur_h);
+            api.free(cur_h);
             cur_h = next_h;
         }
         self.committed_pos = p_new;
-    }
-
-    pub fn appendEvalArrays(self: *const MtpRequestState, vec: mlx.mlx_vector_array) void {
-        for (0..self.num_layers) |k| {
-            for (slidingBlocks(&self.layers[k].sliding)) |opt| if (opt) |a| {
-                _ = mlx.mlx_vector_array_append_value(vec, a);
-            };
-            if (self.has_tail[k]) if (self.tail_h[k]) |th| {
-                _ = mlx.mlx_vector_array_append_value(vec, th);
-            };
-        }
     }
 };
 
@@ -416,7 +397,7 @@ pub const Drafter = struct {
         cfg: *const step5_config.Config,
         w: *model_weights.Weights,
         quant: step5_stq.Quant,
-        s: mlx.mlx_stream,
+        s: api.Stream,
     ) !?Drafter {
         if (cfg.num_nextn_predict_layers == 0) return null;
         const limit = @min(@as(usize, cfg.num_nextn_predict_layers), max_layers);
@@ -445,7 +426,7 @@ pub const Drafter = struct {
         };
         errdefer d.deinit();
 
-        const on_gpu = mlx.streamIsGpu(s);
+        const on_gpu = api.streamIsGpu(s);
         for (0..count) |k| {
             const l = cfg.num_hidden_layers + k;
             const pfx = "model.layers.{d}.";
@@ -456,12 +437,12 @@ pub const Drafter = struct {
             var qkv_packed: ?Arr = null;
             var kv_packed: ?Arr = null;
             if (on_gpu and q_lin.stq == null and k_lin.stq == null and v_lin.stq == null and
-                mlx.mlx_array_dtype(q_lin.w) == .bfloat16 and mlx.mlx_array_dtype(k_lin.w) == .bfloat16 and mlx.mlx_array_dtype(v_lin.w) == .bfloat16)
+                api.dtype(q_lin.w) == .bfloat16 and api.dtype(k_lin.w) == .bfloat16 and api.dtype(v_lin.w) == .bfloat16)
             {
-                const q_rows = mlx.getShape(q_lin.w)[0];
-                const k_rows = mlx.getShape(k_lin.w)[0];
-                const v_rows = mlx.getShape(v_lin.w)[0];
-                const cols = mlx.getShape(q_lin.w)[1];
+                const q_rows = api.getShape(q_lin.w)[0];
+                const k_rows = api.getShape(k_lin.w)[0];
+                const v_rows = api.getShape(v_lin.w)[0];
+                const cols = api.getShape(q_lin.w)[1];
                 const packed_qkv = try d.packRowsOwned(&.{ q_lin.w, k_lin.w, v_lin.w }, s);
                 q_lin.w = try d.sliceRowsOwned(packed_qkv, 0, q_rows, cols, s);
                 k_lin.w = try d.sliceRowsOwned(packed_qkv, q_rows, q_rows + k_rows, cols, s);
@@ -471,11 +452,11 @@ pub const Drafter = struct {
                 dropWeight(w, pfx ++ "self_attn.v_proj.weight", .{l});
                 qkv_packed = packed_qkv;
             } else if (on_gpu and q_lin.stq != null and k_lin.stq == null and v_lin.stq == null and
-                mlx.mlx_array_dtype(k_lin.w) == .bfloat16 and mlx.mlx_array_dtype(v_lin.w) == .bfloat16)
+                api.dtype(k_lin.w) == .bfloat16 and api.dtype(v_lin.w) == .bfloat16)
             {
-                const k_rows = mlx.getShape(k_lin.w)[0];
-                const v_rows = mlx.getShape(v_lin.w)[0];
-                const cols = mlx.getShape(k_lin.w)[1];
+                const k_rows = api.getShape(k_lin.w)[0];
+                const v_rows = api.getShape(v_lin.w)[0];
+                const cols = api.getShape(k_lin.w)[1];
                 const packed_kv = try d.packRowsOwned(&.{ k_lin.w, v_lin.w }, s);
                 k_lin.w = try d.sliceRowsOwned(packed_kv, 0, k_rows, cols, s);
                 v_lin.w = try d.sliceRowsOwned(packed_kv, k_rows, k_rows + v_rows, cols, s);
@@ -496,7 +477,7 @@ pub const Drafter = struct {
             } else null;
             const attn_inv = try step5_rope.buildInvFreqArray(gpa, rot_span, theta, rs);
             {
-                errdefer _ = mlx.mlx_array_free(attn_inv);
+                errdefer api.free(attn_inv);
                 try d.owned_arrays.append(gpa, attn_inv);
             }
 
@@ -538,33 +519,32 @@ pub const Drafter = struct {
     }
 
     pub fn deinit(self: *Drafter) void {
-        for (self.owned_arrays.items) |a| _ = mlx.mlx_array_free(a);
+        for (self.owned_arrays.items) |a| api.free(a);
         self.owned_arrays.deinit(self.gpa);
         self.num_layers = 0;
     }
 
-    fn packRowsOwned(self: *Drafter, parts: []const Arr, s: mlx.mlx_stream) !Arr {
+    fn packRowsOwned(self: *Drafter, parts: []const Arr, s: api.Stream) !Arr {
         if (try owned_weights.stack(parts, .rows)) |stacked| {
-            errdefer _ = mlx.mlx_array_free(stacked);
+            errdefer api.free(stacked);
             try self.owned_arrays.append(self.gpa, stacked);
             return stacked;
         }
-        const owned_scope = mlx.engine.widePhase();
+        const owned_scope = api.engine.widePhase();
         defer owned_scope.end();
         var o: Ops = .{ .s = s };
         defer o.deinit();
         const cat = try o.result(try o.contiguous(try o.concat(parts, 0)));
-        errdefer _ = mlx.mlx_array_free(cat);
-        try mlx.check(mlx.mlx_array_eval(cat));
+        errdefer api.free(cat);
+        try api.eval(cat);
         try self.owned_arrays.append(self.gpa, cat);
         return cat;
     }
 
-    fn sliceRowsOwned(self: *Drafter, src: Arr, start_row: c_int, stop_row: c_int, cols: c_int, s: mlx.mlx_stream) !Arr {
-        var view = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(view);
-        try mlx.check(mlx.mlx_slice(&view, src, &[_]c_int{ start_row, 0 }, 2, &[_]c_int{ stop_row, cols }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        try mlx.check(mlx.mlx_array_eval(view));
+    fn sliceRowsOwned(self: *Drafter, src: Arr, start_row: c_int, stop_row: c_int, cols: c_int, _: api.Stream) !Arr {
+        const view = try api.slice(src, &.{ start_row, 0 }, &.{ stop_row, cols }, &.{ 1, 1 });
+        errdefer api.free(view);
+        try api.eval(view);
         try self.owned_arrays.append(self.gpa, view);
         return view;
     }
@@ -614,7 +594,7 @@ pub const Drafter = struct {
         self: *Drafter,
         w: *const model_weights.Weights,
         quant: step5_stq.Quant,
-        s: mlx.mlx_stream,
+        s: api.Stream,
         comptime fmt: []const u8,
         args: anytype,
     ) !fwd.Lin {
@@ -636,12 +616,12 @@ pub const Drafter = struct {
             const out = try self.gpa.alloc(f32, ids.len * g.dim);
             defer self.gpa.free(out);
             try g.rows(self.gpa, ids, out);
-            const f32_rows = try o.own(try mlx.newData(out.ptr, &.{ ci(ids.len), ci(g.dim) }, .float32));
+            const f32_rows = try o.own(try api.newData(out.ptr, &.{ ci(ids.len), ci(g.dim) }, .float32));
             return o.cast(f32_rows, .bfloat16);
         }
-        const id_arr = try o.own(try mlx.newData(ids.ptr, &.{ci(ids.len)}, .uint32));
+        const id_arr = try o.own(try api.newData(ids.ptr, &.{ci(ids.len)}, .uint32));
         const raw = try o.take(m.embed, id_arr, 0);
-        return if (mlx.mlx_array_dtype(raw) == .bfloat16) raw else try o.cast(raw, .bfloat16);
+        return if (api.dtype(raw) == .bfloat16) raw else try o.cast(raw, .bfloat16);
     }
 
     /// Runs MTP layer `k` on `(ids[0..T], prev_hidden[T, H] F32)` at `pos`, returning un-normed `[T, H]` F32.
@@ -721,21 +701,19 @@ pub const Drafter = struct {
         errdefer self.gpa.free(conf_out);
         ids_out[0] = t1;
 
-        var prev_rows = mlx.mlx_array_new();
-        defer if (prev_rows.ctx != null) {
-            _ = mlx.mlx_array_free(prev_rows);
-        };
+        var prev_rows = api.empty();
+        defer api.free(prev_rows);
         {
             var o0: Ops = .{ .s = m.s };
             defer o0.deinit();
-            const sh = mlx.getShape(h_row_src);
+            const sh = api.getShape(h_row_src);
             const h_2d = if (sh.len == 2)
                 h_row_src
             else if (sh.len == 1)
                 try o0.reshape(h_row_src, &.{ 1, sh[0] })
             else
                 return error.Step5MtpShapeMismatch;
-            const rows_in = mlx.getShape(h_2d)[0];
+            const rows_in = api.getShape(h_2d)[0];
             const last = if (rows_in > 1) try o0.slice(h_2d, 0, rows_in - 1, rows_in) else h_2d;
             prev_rows = try o0.result(try o0.cast(last, .float32));
         }
@@ -748,7 +726,7 @@ pub const Drafter = struct {
         };
 
         for (0..n_draft) |k| {
-            const prev_len: usize = @intCast(mlx.getShape(prev_rows)[0]);
+            const prev_len: usize = @intCast(api.getShape(prev_rows)[0]);
             const r: usize = prev_len + @as(usize, @intFromBool(k > 0 and state.has_tail[k]));
             const sl = &state.layers[k].sliding;
             const pos0 = sl.pos;
@@ -779,9 +757,9 @@ pub const Drafter = struct {
                 };
 
                 if (k + 1 < n_draft) {
-                    try mlx.check(mlx.mlx_array_eval(h_k));
+                    try api.eval(h_k);
                     const next_prev = try ok.result(h_k);
-                    _ = mlx.mlx_array_free(prev_rows);
+                    api.free(prev_rows);
                     prev_rows = next_prev;
                 }
             }
@@ -835,17 +813,15 @@ pub const Drafter = struct {
 
         // Per-slot `prev_rows[i]` carries step `k-1`'s output `[r_i, H]` FP32 (starts as `[1, H]` `h_targets[i]`).
         var prev_rows: [max_batch_slots]Arr = @splat(none);
-        defer for (prev_rows[0..n]) |a| if (a.ctx != null) {
-            _ = mlx.mlx_array_free(a);
-        };
+        defer for (prev_rows[0..n]) |a| api.free(a);
         {
             var o0: Ops = .{ .s = m.s };
             defer o0.deinit();
             for (0..n) |i| {
                 const ht = h_targets[i];
-                const sh = mlx.getShape(ht);
+                const sh = api.getShape(ht);
                 const h_2d = if (sh.len == 2) ht else if (sh.len == 1) try o0.reshape(ht, &.{ 1, sh[0] }) else return error.Step5MtpShapeMismatch;
-                const rows_in = mlx.getShape(h_2d)[0];
+                const rows_in = api.getShape(h_2d)[0];
                 const last = if (rows_in > 1) try o0.slice(h_2d, 0, rows_in - 1, rows_in) else h_2d;
                 prev_rows[i] = try o0.result(try o0.cast(last, .float32));
             }
@@ -869,7 +845,7 @@ pub const Drafter = struct {
                     try ok.concat(&.{ st.tail_h[k].?, prev_rows[i] }, 0)
                 else
                     prev_rows[i];
-                const r_i: usize = @intCast(mlx.getShape(sh_i)[0]);
+                const r_i: usize = @intCast(api.getShape(sh_i)[0]);
                 row_offs[i] = total_rows;
                 row_lens[i] = r_i;
                 h_parts[i] = sh_i;
@@ -914,15 +890,12 @@ pub const Drafter = struct {
             const h_last_batch = try ok.concat(last_parts[0..n], 0);
             const logits_batch = try self.computeLogits(&ok, m, k, h_last_batch);
 
-            const am = try ok.slot();
-            try mlx.check(mlx.mlx_argmax_axis(am, logits_batch, 1, false, ok.s));
-            const best = try ok.contiguous(try ok.cast(am.*, .uint32));
+            const am = try ok.own(try api.argmaxAxis(logits_batch, 1, false));
+            const best = try ok.contiguous(try ok.cast(am, .uint32));
             const conf = try ok.contiguous(try softmaxMaxBatch(&ok, logits_batch));
-            const vec = mlx.mlx_vector_array_new_data(&[_]Arr{ best, conf }, 2);
-            defer _ = mlx.mlx_vector_array_free(vec);
-            try mlx.check(mlx.mlx_eval(vec));
-            const best_host = try mlx.hostResult(u32, best, m.config.vocab_size);
-            const conf_host = try mlx.hostResult(f32, conf, null);
+            try api.evalAll(&.{ best, conf });
+            const best_host = try api.hostResult(u32, best, m.config.vocab_size);
+            const conf_host = try api.hostResult(f32, conf, null);
             for (0..n) |i| {
                 out_drafts[i].ids[k + 1] = best_host[i];
                 out_drafts[i].conf[k] = conf_host[i];
@@ -932,7 +905,7 @@ pub const Drafter = struct {
                 for (0..n) |i| {
                     const part = try ok.slice(h_k_all, 0, ci(row_offs[i]), ci(row_offs[i] + row_lens[i]));
                     const next_i = try ok.result(part);
-                    _ = mlx.mlx_array_free(prev_rows[i]);
+                    api.free(prev_rows[i]);
                     prev_rows[i] = next_i;
                 }
             }
@@ -963,7 +936,7 @@ pub const Drafter = struct {
         const half: usize = rot_span / 2;
         const eps = cfg.rms_norm_eps;
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
-        const use_gpu = fwd.kernels_on and mlx.streamIsGpu(o.s);
+        const use_gpu = fwd.kernels_on and api.streamIsGpu(o.s);
         const window: usize = cfg.sliding_window;
 
         // 1. Batched QKV + QK-Norm + per-row NeoX RoPE across all `total_t` rows.
@@ -1140,7 +1113,7 @@ const RingTailSave = struct {
     part1: [6]?Arr = @splat(null),
     part2: [6]?Arr = @splat(null),
 
-    fn capture(sl: *const step5_store.SlidingState, count: usize, s: mlx.mlx_stream) !RingTailSave {
+    fn capture(sl: *const step5_store.SlidingState, count: usize, s: api.Stream) !RingTailSave {
         var out: RingTailSave = .{ .old_pos = sl.pos };
         if (sl.pos == 0 or sl.pos + count <= sl.window) return out;
 
@@ -1157,7 +1130,7 @@ const RingTailSave = struct {
         const srcs = slidingBlocks(sl);
         for (srcs, 0..) |opt, i| {
             const b = opt orelse continue;
-            const cols = mlx.getShape(b)[1];
+            const cols = api.getShape(b)[1];
             out.part1[i] = try copyRows(b, start_slot, start_slot + first, cols, s);
             if (rem > 0) out.part2[i] = try copyRows(b, 0, rem, cols, s);
         }
@@ -1174,22 +1147,18 @@ const RingTailSave = struct {
                 en += 1;
             }
         }
-        if (en > 0) {
-            const vec = mlx.mlx_vector_array_new_data(&eval_buf, en);
-            defer _ = mlx.mlx_vector_array_free(vec);
-            try mlx.check(mlx.mlx_eval(vec));
-        }
+        if (en > 0) try api.evalAll(eval_buf[0..en]);
         return out;
     }
 
-    fn restore(self: *RingTailSave, sl: *step5_store.SlidingState, s: mlx.mlx_stream) void {
+    fn restore(self: *RingTailSave, sl: *step5_store.SlidingState, s: api.Stream) void {
         defer self.freeAll();
         if (self.saved) {
             const dsts = slidingBlockPtrs(sl);
             for (0..6) |i| {
                 const dst_slot = dsts[i];
                 const full = dst_slot.* orelse continue;
-                const sh_ref = mlx.getShape(full);
+                const sh_ref = api.getShape(full);
                 const sh = [2]c_int{ sh_ref[0], sh_ref[1] };
                 if (self.part1[i]) |p1| {
                     step5_store.writeFixedAt(dst_slot, p1, self.start_slot, &sh, s) catch {};
@@ -1209,38 +1178,29 @@ const RingTailSave = struct {
     }
 };
 
-fn copyRows(b: Arr, row0: usize, row1: usize, cols: c_int, s: mlx.mlx_stream) !Arr {
-    var view = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(view);
-    try mlx.check(mlx.mlx_slice(&view, b, &[_]c_int{ ci(row0), 0 }, 2, &[_]c_int{ ci(row1), cols }, 2, &[_]c_int{ 1, 1 }, 2, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    // Cooler's `mlx_copy` is a zero-copy share; `copyOwned` makes an independent copy so `b` stays sole and uncorrupted.
-    try mlx.check(if (mlx.engine.isOurs(view)) mlx.engine.copyOwned(&out, view) else mlx.mlx_copy(&out, view, s));
-    return out;
+fn copyRows(b: Arr, row0: usize, row1: usize, cols: c_int, _: api.Stream) !Arr {
+    const view = try api.slice(b, &.{ ci(row0), 0 }, &.{ ci(row1), cols }, &.{ 1, 1 });
+    defer api.free(view);
+    return api.copyOwned(view);
 }
 
 const Pick = struct { id: u32, conf: f32 };
 
 fn argmaxAndConf(o: *Ops, logits: Arr, vocab_size: u32) !Pick {
-    const am = try o.slot();
-    try mlx.check(mlx.mlx_argmax_axis(am, logits, 1, false, o.s));
-    const best = try o.contiguous(try o.cast(am.*, .uint32));
+    const am = try o.own(try api.argmaxAxis(logits, 1, false));
+    const best = try o.contiguous(try o.cast(am, .uint32));
     const conf = try o.contiguous(try softmaxMaxBatch(o, logits));
-    const vec = mlx.mlx_vector_array_new_data(&[_]Arr{ best, conf }, 2);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    try mlx.check(mlx.mlx_eval(vec));
-    const best_host = try mlx.hostResult(u32, best, vocab_size);
-    const conf_host = try mlx.hostResult(f32, conf, null);
+    try api.evalAll(&.{ best, conf });
+    const best_host = try api.hostResult(u32, best, vocab_size);
+    const conf_host = try api.hostResult(f32, conf, null);
     return .{ .id = best_host[0], .conf = conf_host[0] };
 }
 
 /// Computes `max(softmax(logits, axis=-1))` in FP32 for `[B, V]` logits -> `[B]` F32.
 fn softmaxMaxBatch(o: *Ops, logits: Arr) !Arr {
-    const lf = if (mlx.mlx_array_dtype(logits) == .float32) logits else try o.cast(logits, .float32);
-    const max_v = try o.slot();
-    try mlx.check(mlx.mlx_max_axis(max_v, lf, 1, true, o.s));
-    const shifted = try o.binary(.sub, lf, max_v.*);
+    const lf = if (api.dtype(logits) == .float32) logits else try o.cast(logits, .float32);
+    const max_v = try o.own(try api.maxAxis(lf, 1, true));
+    const shifted = try o.binary(.sub, lf, max_v);
     const exps = try o.unary(.exp, shifted);
     const sum_exp = try o.reduce(exps, 1, false, false);
     return o.binary(.div, try o.scalar(1.0, .float32), sum_exp);
@@ -1255,15 +1215,14 @@ fn rmsNorm3dRef(o: *Ops, x: Arr, w: Arr, eps: f32) !Arr {
 }
 
 fn neoxRopeRef(o: *Ops, gpa: std.mem.Allocator, x: Arr, inv_freq: Arr, pos0: usize, rot_span: usize) !Arr {
-    const sh = mlx.getShape(x);
+    const sh = api.getShape(x);
     const t: usize = @intCast(sh[0]);
     const d: usize = @intCast(sh[2]);
     const half = rot_span / 2;
     if (half == 0) return x;
 
     const inv_c = try o.contiguous(try o.cast(inv_freq, .float32));
-    try mlx.check(mlx.mlx_array_eval(inv_c));
-    const inv_d = (mlx.mlx_array_data_float32(inv_c) orelse return error.HostRead)[0..half];
+    const inv_d = (try api.data(f32, inv_c))[0..half];
 
     const cos_host = try gpa.alloc(f32, t * half);
     defer gpa.free(cos_host);
@@ -1277,8 +1236,8 @@ fn neoxRopeRef(o: *Ops, gpa: std.mem.Allocator, x: Arr, inv_freq: Arr, pos0: usi
             sin_host[ti * half + i] = bf16Round(@sin(ang));
         }
     }
-    const cos_b = try o.own(try mlx.newData(cos_host.ptr, &.{ ci(t), 1, ci(half) }, .float32));
-    const sin_b = try o.own(try mlx.newData(sin_host.ptr, &.{ ci(t), 1, ci(half) }, .float32));
+    const cos_b = try o.own(try api.newData(cos_host.ptr, &.{ ci(t), 1, ci(half) }, .float32));
+    const sin_b = try o.own(try api.newData(sin_host.ptr, &.{ ci(t), 1, ci(half) }, .float32));
 
     const real = try o.cast(try o.slice(x, 2, 0, ci(half)), .float32);
     const imag = try o.cast(try o.slice(x, 2, ci(half), ci(rot_span)), .float32);
@@ -1332,7 +1291,7 @@ fn getReq(w: *const model_weights.Weights, comptime fmt: []const u8, args: anyty
 
 fn freeOpt(slot: *?Arr) void {
     if (slot.*) |a| {
-        _ = mlx.mlx_array_free(a);
+        api.free(a);
         slot.* = null;
     }
 }

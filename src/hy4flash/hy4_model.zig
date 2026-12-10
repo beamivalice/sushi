@@ -8,7 +8,7 @@
 const std = @import("std");
 const plan = @import("../tensor/plan/plan_api.zig");
 const fixed_ring = plan.fixed_ring;
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const log = @import("../log.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const ssm_cache = @import("../ssm_cache.zig");
@@ -32,7 +32,7 @@ const hy4_kv = @import("hy4_kv.zig");
 const hy4_moe = @import("hy4_moe.zig");
 const exl3 = @import("sushi_exl3");
 
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 const max_layers = hy4_config.max_layers;
 const none: Arr = .{ .ctx = null };
 const Layer = hy4_weights.Layer;
@@ -174,32 +174,32 @@ pub const Request = struct {
         self.pos = 0;
         self.reach = 0;
         self.rows_base = 0;
-        if (self.last_hidden) |h| _ = mlx.mlx_array_free(h);
+        if (self.last_hidden) |h| api.free(h);
         self.last_hidden = null;
         self.dropPicks();
-        if (self.hidden_fixed) |h| _ = mlx.mlx_array_free(h);
+        if (self.hidden_fixed) |h| api.free(h);
         self.hidden_fixed = null;
         for (&self.picks_fixed) |*pf| for (pf) |*b| if (b.*) |a| {
-            _ = mlx.mlx_array_free(a);
+            api.free(a);
             b.* = null;
         };
         for (&self.picks_rows) |*pf| for (pf) |*b| if (b.*) |a| {
-            _ = mlx.mlx_array_free(a);
+            api.free(a);
             b.* = null;
         };
         for (&self.key_journal) |*b| if (b.*) |a| {
-            _ = mlx.mlx_array_free(a);
+            api.free(a);
             b.* = null;
         };
-        if (self.rows_streams) |h| _ = mlx.mlx_array_free(h);
+        if (self.rows_streams) |h| api.free(h);
         self.rows_streams = null;
         hy4_kv.freeArrays(&self.mark_fixed);
-        if (self.mark_hidden) |h| _ = mlx.mlx_array_free(h);
+        if (self.mark_hidden) |h| api.free(h);
         self.mark_hidden = null;
         self.marked = false;
         for (&self.point_fixed, &self.point_hidden) |*slot, *h| {
             hy4_kv.freeArrays(slot);
-            if (h.*) |a| _ = mlx.mlx_array_free(a);
+            if (h.*) |a| api.free(a);
             h.* = null;
         }
         self.point_take = @splat(0);
@@ -211,7 +211,7 @@ pub const Request = struct {
 
     pub fn freeLogits(self: *Request) void {
         for (&self.logits_fixed) |*b| if (b.*) |a| {
-            _ = mlx.mlx_array_free(a);
+            api.free(a);
             b.* = null;
         };
         self.logits_turn = 0;
@@ -225,7 +225,7 @@ pub const Request = struct {
         const helper = struct {
             fn take(g: std.mem.Allocator, s: *std.AutoHashMapUnmanaged(usize, void), total: *u64, a: Arr) !void {
                 if (a.ctx == null) return;
-                const store = if (mlx.engine.isOurs(a)) mlx.engine.storeKey(a) else @intFromPtr(a.ctx);
+                const store = if (api.engine.isOurs(a)) api.engine.storeKey(a) else @intFromPtr(a.ctx);
                 const fresh = !(try s.getOrPut(g, store)).found_existing;
                 if (fresh) total.* +|= pool_class.poolBytes(@intCast(ssm_cache.arrayBytes(a)));
             }
@@ -265,7 +265,7 @@ pub const Request = struct {
     }
 
     pub fn dropHidden(self: *Request) void {
-        if (self.last_hidden) |h| _ = mlx.mlx_array_free(h);
+        if (self.last_hidden) |h| api.free(h);
         self.last_hidden = null;
     }
 
@@ -273,8 +273,8 @@ pub const Request = struct {
         self.picks_held = @splat(0);
         self.journal_rows = 0;
         for (&self.last_picks) |*pk| if (pk.*) |p| {
-            _ = mlx.mlx_array_free(p.rows);
-            _ = mlx.mlx_array_free(p.keep);
+            api.free(p.rows);
+            api.free(p.keep);
             pk.* = null;
         };
     }
@@ -296,7 +296,7 @@ pub const Request = struct {
 pub const Model = struct {
     gpa: std.mem.Allocator,
     config: hy4_config.Config,
-    s: mlx.mlx_stream,
+    s: api.Stream,
     layers: [max_layers]Layer = undefined,
     /// The embedding [vocab, D] (BF16), or `none` when an STQ pack stores it as a trellis bank, read by 128-id block
     /// (`embed_gpu`, or `embed_gather` off the GPU).
@@ -563,7 +563,7 @@ pub const Model = struct {
 
     /// Resolves every tensor the forward reads from `weights` (the release's names; the arrays stay owned by
     /// `weights`, which must outlive the model). A tensor the geometry needs and the pack lacks is refused by name.
-    pub fn init(gpa: std.mem.Allocator, config: hy4_config.Config, weights: *model_weights.Weights, s: mlx.mlx_stream) !*Model {
+    pub fn init(gpa: std.mem.Allocator, config: hy4_config.Config, weights: *model_weights.Weights, s: api.Stream) !*Model {
         return initWith(gpa, config, weights, s, .{});
     }
 
@@ -579,9 +579,9 @@ pub const Model = struct {
         engram_cache_rows: ?u64 = null,
     };
 
-    pub fn initWith(gpa: std.mem.Allocator, config: hy4_config.Config, weights: *model_weights.Weights, s: mlx.mlx_stream, src: Sources) !*Model {
-        // Its f32 products keep f32 on the engine's stream (`forwardReadout`) and the CPU's; MLX's GPU may take TF32.
-        if (mlx.streamIsGpu(s) and !mlx.engine.isStream(s)) return error.Hy4StreamNotCooler;
+    pub fn initWith(gpa: std.mem.Allocator, config: hy4_config.Config, weights: *model_weights.Weights, s: api.Stream, src: Sources) !*Model {
+        // Hy4-Flash runs strictly on Sushi Cooler's Metal stream (`api.isStream(s)`): non-Cooler streams are refused.
+        if (!api.isStream(s)) return error.Hy4StreamNotCooler;
         const m = try gpa.create(Model);
         errdefer gpa.destroy(m);
         m.* = .{
@@ -611,7 +611,7 @@ pub const Model = struct {
         const lctx = m.loadCtx();
         // A trellis embedding is gathered by 128-id block: on the GPU from its bank, else from the gather's own host
         // copy at its stored bytes, the pack's tensors dropped.
-        if (mlx.streamIsGpu(s)) {
+        if (api.streamIsGpu(s)) {
             if (try hy4_weights.bankOf(lctx, weights, "model.embed_tokens")) |b| m.embed_gpu = .{ .bank = b };
         }
         if (m.embed_gpu == null) {
@@ -635,15 +635,15 @@ pub const Model = struct {
             .engram_pool = &m.engram_pool,
             .engram_cache_rows = src.engram_cache_rows,
         }, weights, src.dir);
-        if (fwd.hc_kernels_on and mlx.streamIsGpu(s)) {
+        if (fwd.hc_kernels_on and api.streamIsGpu(s)) {
             try @import("../hc_kernels.zig").probeIdentity(s, config.hc_mult, config.dim);
-            if (config.hc_mult == 4 and mlx.engine.side(.{s}) == .engine) try @import("hy4_hc.zig").probeForms(s, @intCast(config.dim));
+            if (config.hc_mult == 4 and api.engine.side(.{s}) == .engine) try @import("hy4_hc.zig").probeForms(s, @intCast(config.dim));
         }
-        if (mlx.streamIsGpu(s)) try @import("hy4_index.zig").probeTopk(s);
+        if (api.streamIsGpu(s)) try @import("hy4_index.zig").probeTopk(s);
         {
-            const host = mlx.engine.enter(s);
+            const host = api.enter(s);
             defer host.end();
-            m.placeholder = try mlx.newData(&[_]u8{0}, &[_]c_int{1}, .uint8);
+            m.placeholder = try api.newData(&[_]u8{0}, &.{1}, .uint8);
         }
         return m;
     }
@@ -668,7 +668,7 @@ pub const Model = struct {
             self.plans = null;
         }
         self.freeLogitsBlocks();
-        if (self.ids_fixed) |a| _ = mlx.mlx_array_free(a);
+        if (self.ids_fixed) |a| api.free(a);
         self.ids_fixed = null;
         hy4_moe.dropLastMoeAcc(&self.last_moe_acc);
         self.unpin();
@@ -682,7 +682,7 @@ pub const Model = struct {
             }
         }
         self.gpa.free(self.seats);
-        if (self.placeholder) |a| _ = mlx.mlx_array_free(a);
+        if (self.placeholder) |a| api.free(a);
         hy4_weights.freeEngram(self.gpa, &self.engram_pool, &self.token_map, &self.engram_store);
         hy4_weights.freeStq(self.gpa, self.served, self.quant, &self.embed_gather, &self.stq_experts, &self.stq_owned);
         self.stream_scratch.deinit(self.gpa);
@@ -775,16 +775,13 @@ pub const Model = struct {
         }
         const logits = try self.forwardSpliced(ids, image, readout);
         if (!plan.planned() or self.logits_fixed[0] == null or readout == .none) return logits;
-        defer _ = mlx.mlx_array_free(logits);
+        defer api.free(logits);
         const blocks: *[2]?Arr = if (self.bound) |r| &r.logits_fixed else &self.logits_fixed;
         const turn_ptr: *u1 = if (self.bound) |r| &r.logits_turn else &self.logits_turn;
         const turn = try hy4_kv.pickSolePair(blocks, turn_ptr, self.s);
         const block = &blocks[turn];
         try fixed_ring.writeFixed(block, logits, &.{ self.logits_rows, @intCast(self.config.vocab) }, self.s);
-        var view = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(view);
-        try mlx.check(mlx.mlx_slice(&view, block.*.?, &[_]c_int{ 0, 0 }, 2, mlx.getShape(logits).ptr, 2, &[_]c_int{ 1, 1 }, 2, self.s));
-        return view;
+        return api.slice(block.*.?, &.{ 0, 0 }, api.getShape(logits), &.{ 1, 1 });
     }
 
     /// The logits blocks (D19), made anew.
@@ -801,7 +798,7 @@ pub const Model = struct {
     /// The request's logits pair, made where it has none: every block is `logits_rows` x vocab, whichever path writes it.
     pub fn makeRequestLogits(self: *Model, r: *Request) !void {
         if (r.logits_fixed[0] != null and r.logits_fixed[1] != null) return;
-        const owned = mlx.engine.widePhase();
+        const owned = api.engine.widePhase();
         defer owned.end();
         try fixed_ring.ensureShapeSlice(&r.logits_fixed, &.{ self.logits_rows, @intCast(self.config.vocab) }, .float32, self.s);
     }
@@ -829,7 +826,7 @@ pub const Model = struct {
     /// (a text prompt's, or one the model emitted) is a plain token, and a forward of none is the text forward.
     pub fn splicesImage(self: *const Model, ids: []const u32, image: ?VisionRows) bool {
         const vr = image orelse return false;
-        const n_img = mlx.mlx_array_size(vr.rows) / self.config.dim;
+        const n_img = api.size(vr.rows) / self.config.dim;
         return vr.offset < n_img and std.mem.indexOfScalar(u32, ids, self.config.image_id) != null;
     }
 
@@ -845,7 +842,7 @@ pub const Model = struct {
         defer if (engram_pf) |pf| pf.finish();
         var hs = try self.embedStreamsWith(ids, image);
         errdefer if (hs.ctx != null) {
-            _ = mlx.mlx_array_free(hs);
+            api.free(hs);
         };
         // A layer's rows are appended as it runs, so a forward that fails past its first layer leaves rows no position names.
         errdefer self.reset();
@@ -860,21 +857,21 @@ pub const Model = struct {
             const next = try self.passLayerAhead(l, hs, ahead, rows, t, p0 + t, p0, engram_pf);
             hy4_kv.freeMixed(ahead);
             ahead = next.next;
-            _ = mlx.mlx_array_free(hs);
+            api.free(hs);
             hs = next.hs;
         }
         if (self.keep_hidden) try hy4_kv.keepHidden(self.kvEnv(), req_.kvMut(), hs);
         hy4_moe.dropLastMoeAcc(&self.last_moe_acc);
-        if (readout == .none and !mlx.engine.dryOn()) if (self.experts) |eng| if (eng.pendingReaders() > 0) {
-            try mlx.check(mlx.mlx_array_eval(hs));
+        if (readout == .none and !api.engine.dryOn()) if (self.experts) |eng| if (eng.pendingReaders() > 0) {
+            try api.eval(hs);
             eng.drainPendingReaders();
         };
         const logits = try self.readoutStreams(hs, readout);
         errdefer if (readout != .none) {
-            _ = mlx.mlx_array_free(logits);
+            api.free(logits);
         };
-        _ = mlx.mlx_array_free(hs);
-        hs = mlx.mlx_array_new();
+        api.free(hs);
+        hs = api.none;
         try self.submitState(if (readout == .none) null else logits);
         try hy4_kv.appendHistory(self.kvEnv(), req_.kvMut(), ids);
         req_.pos += ids.len;
@@ -882,7 +879,7 @@ pub const Model = struct {
     }
 
     pub fn startEngramPrefetch(self: *Model, pf_ids: []const u32, total: usize) ?*engram_mod.Prefetch {
-        if (total == 0 or mlx.engine.dryOn()) return null;
+        if (total == 0 or api.engine.dryOn()) return null;
         const hash = self.hash orelse return null;
         const mods = hash.n_layers;
         var tables_buf: [16]*const engram_mod.Table = undefined;
@@ -924,23 +921,20 @@ pub const Model = struct {
     /// wait: the caller's read of the logits is the forward's one.
     fn submitState(self: *Model, logits: ?Arr) !void {
         const req_ = self.req();
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
+        var pending: [1 + max_layers * hy4_kv.max_state_arrays]Arr = undefined;
         var n: usize = 0;
         if (logits) |l| {
-            try mlx.check(mlx.mlx_vector_array_append_value(vec, l));
+            pending[n] = l;
             n += 1;
         }
         var arrays: [hy4_kv.max_state_arrays]Arr = undefined;
         for (req_.state[0..self.config.layers]) |*st| for (hy4_kv.stateArrays(st, &arrays)) |arr| {
-            var ready = false;
-            try mlx.check(mlx._mlx_array_is_available(&ready, arr));
-            if (!ready) {
-                try mlx.check(mlx.mlx_vector_array_append_value(vec, arr));
+            if (!api.isAvailable(arr)) {
+                pending[n] = arr;
                 n += 1;
             }
         };
-        if (n > 0) try mlx.check(mlx.mlx_async_eval(vec));
+        if (n > 0) try api.asyncEval(pending[0..n]);
     }
 
     /// A token id as Engram's history holds it.
@@ -964,15 +958,15 @@ pub const Model = struct {
             const rows = try self.gpa.alloc(f32, ids.len * c.dim);
             defer self.gpa.free(rows);
             try g.rows(self.gpa, ids, rows);
-            const e_rows = try o.own(try mlx.newData(rows.ptr, &[_]c_int{ t, @intCast(c.dim) }, .float32));
+            const e_rows = try o.own(try api.newData(rows.ptr, &.{ t, @intCast(c.dim) }, .float32));
             // Evaluated before `rows` is freed: an array made from host data may read it when it is evaluated.
-            try mlx.check(mlx.mlx_array_eval(e_rows));
+            try api.eval(e_rows);
             break :blk e_rows;
-        } else try o.cast(try o.take(self.embed, try o.own(try mlx.newData(ids.ptr, &[_]c_int{t}, .uint32)), 0), .float32);
-        const n_img: usize = if (vision) |vr| mlx.mlx_array_size(vr.rows) / c.dim else 0;
+        } else try o.cast(try o.take(self.embed, try o.own(try api.newData(ids.ptr, &.{t}, .uint32)), 0), .float32);
+        const n_img: usize = if (vision) |vr| api.size(vr.rows) / c.dim else 0;
         const spliced = if (self.splicesImage(ids, vision)) blk: {
             const vr = vision.?;
-            const total_elems = mlx.mlx_array_size(vr.rows);
+            const total_elems = api.size(vr.rows);
             if (total_elems % c.dim != 0) return error.Hy4ImageRowsShort;
             const pick = try self.gpa.alloc(u32, ids.len);
             defer self.gpa.free(pick);
@@ -985,12 +979,12 @@ pub const Model = struct {
             }
             const end = std.math.add(usize, vr.offset, chunk_img_count) catch return error.Hy4ImageRowsShort;
             if (end > n_img) return error.Hy4ImageRowsShort;
-            const sel = try o.own(try mlx.newData(pick.ptr, &[_]c_int{t}, .uint32));
+            const sel = try o.own(try api.newData(pick.ptr, &.{t}, .uint32));
             const img_all = try o.reshape(vr.rows, &.{ @intCast(n_img), @intCast(c.dim) });
             const img = try o.slice(img_all, 0, @intCast(vr.offset), @intCast(end));
             const out = try o.take(try o.concat(&.{ e, try o.cast(img, .float32) }, 0), sel, 0);
             // Evaluated before `pick` is freed: an array made from host data may read it when it is evaluated.
-            try mlx.check(mlx.mlx_array_eval(out));
+            try api.eval(out);
             break :blk out;
         } else e;
         const hc: c_int = @intCast(c.hc_mult);
@@ -1002,10 +996,10 @@ pub const Model = struct {
     /// array. Reads neither the position nor the history. A tap reads the head's input on every row, whatever is read
     /// out: the rows the head takes when it serves. The caller frees the result.
     pub fn readoutStreams(self: *Model, hs: Arr, readout: Readout) !Arr {
-        const exact = mlx.engine.exactF32();
+        const exact = api.engine.exactF32();
         defer exact.end();
         const c = self.config;
-        const t = mlx.getShape(hs)[0];
+        const t = api.getShape(hs)[0];
         var o: Ops = .{ .s = self.s };
         defer o.deinit();
         const head_in = struct {
@@ -1016,7 +1010,7 @@ pub const Model = struct {
         const all = if (self.tap != null or readout == .all) try head_in(self, &o, hs) else null;
         if (self.tap) |tp| try tp.input(tp.ctx, c.layers, .head_in, all.?);
         return switch (readout) {
-            .none => mlx.mlx_array_new(),
+            .none => api.none,
             .all => o.result(try self.lmHead(&o, all.?)),
             // The read row on its own, as with no tap: a product over one row need not round as one over T.
             .last => o.result(try self.lmHead(&o, try head_in(self, &o, try o.slice(hs, 0, t - 1, t)))),
@@ -1103,7 +1097,7 @@ pub const Model = struct {
                 return fwd.attendStraddleGated(o, sin, qs, cut, try hy4_kv.latentRange(kv, o, &keys, 0, thr), try o.slice(keys.k_pe.?, 0, 0, thr), at, try hy4_kv.latentAt(kv, o, &keys, flat), try o.take(keys.k_pe.?, flat, 0), sel.keep, L.attn, L.geometry, tap);
             }
             const sel = if (sin.index != null and r0 >= sin.index.?.r0)
-                try fwd.recalledPrepared(o, sin.index.?, r0, r1, mlx.getShape(all)[0], ig, at, n)
+                try fwd.recalledPrepared(o, sin.index.?, r0, r1, api.getShape(all)[0], ig, at, n)
             else
                 try fwd.recalledAt(o, try o.slice(x, 0, r0, r1), try o.slice(p.q_resid, 0, r0, r1), all, iw, ig, at, n);
             if (self.keep_hidden and last == n) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, 0, env.journals(n - p0));
@@ -1189,7 +1183,7 @@ pub const Model = struct {
                 return fwd.attendCoreGated(o, sin, qs, .{ .straddle = .{ .cut = cut, .range = .{ .keys = try hy4_kv.keysTo(o, ck, 0, thr), .p0 = at, .window = 0 }, .picks = .{ .keys = ck, .rows = sel.rows, .keep = sel.keep } } }, L.attn, L.geometry, tap);
             }
             const sel = if (sin.index != null and r0 >= sin.index.?.r0)
-                try fwd.recalledPrepared(o, sin.index.?, r0, r1, mlx.getShape(all)[0], ig, at, n)
+                try fwd.recalledPrepared(o, sin.index.?, r0, r1, api.getShape(all)[0], ig, at, n)
             else
                 try fwd.recalledAt(o, try o.slice(x, 0, r0, r1), try o.slice(p.q_resid, 0, r0, r1), all, iw, ig, at, n);
             if (self.keep_hidden and last == n) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, 0, false);
@@ -1203,7 +1197,7 @@ pub const Model = struct {
     /// The state of a request `n` rows deep, reserved for `reach`, as a dry recording leaves it, made without the forwards
     /// that would reach it (docs/bill_redesign.md, "State is dry too"). Only inside a dry recording: its stores hold no bytes.
     pub fn dryState(self: *Model, n: usize, reach: usize) !void {
-        if (!mlx.engine.dryOn()) return error.Hy4DryStateNotDry;
+        if (!api.engine.dryOn()) return error.Hy4DryStateNotDry;
         self.reset();
         errdefer self.reset();
         try self.reserveFor(@max(n, reach));
@@ -1303,7 +1297,7 @@ pub const Model = struct {
 
     pub fn restoreBegin(self: *Model, kv: kv_quant.KVQuantConfig, pos: usize) !void {
         const req_ = try self.liveReq();
-        if (!mlx.engine.isStream(self.s)) return error.Hy4RestoreOffEngine;
+        if (!api.isStream(self.s)) return error.Hy4RestoreOffEngine;
         const reach = req_.reach;
         if (std.meta.eql(kv, req_.kv)) hy4_kv.empty(self.config.layers, req_.kvMut()) else self.reset();
         errdefer self.reset();
@@ -1312,7 +1306,7 @@ pub const Model = struct {
         try self.reserveFor(@max(pos, reach));
     }
 
-    pub fn restoreDest(self: *Model, l: usize, field: usize, row: usize, dtype: mlx.mlx_dtype, shape: []const c_int) ![]u8 {
+    pub fn restoreDest(self: *Model, l: usize, field: usize, row: usize, dtype: api.Dtype, shape: []const c_int) ![]u8 {
         const req_ = try self.liveReq();
         return hy4_kv.restoreDest(self.kvEnv(), req_.kvMut(), l, field, row, dtype, shape);
     }
@@ -1346,7 +1340,7 @@ pub const Model = struct {
         const arrays = hy4_kv.heldBlocks(n, &req_.mark_fixed, &mk.held);
         // A verify's rollback stays inside its request, whose reservation stands (`reach`): nothing to trim.
         try self.rollbackFrom(.{ .pos = mk.pos, .arrays = arrays[0..n], .hidden = if (mk.hidden) req_.mark_hidden else null, .open_rows = mk.open[0..n], .ring_span = mk.span > 0 }, req_.pos);
-        if (replay.len > 0) _ = mlx.mlx_array_free(try @import("hy4_plan.zig").run(self, replay, null, .none));
+        if (replay.len > 0) api.free(try @import("hy4_plan.zig").run(self, replay, null, .none));
     }
 
     pub fn keepRowsApplies(self: *const Model, mk: *const Mark, keep: usize) bool {
@@ -1472,7 +1466,7 @@ pub const Model = struct {
     }
 
     fn passLayerWith(self: *Model, l: usize, hs: Arr, pre: ?fwd.Mixed, rows: ?EngramRows, t: c_int, n: c_int, p0: c_int, ahead: bool, engram_pf: ?*engram_mod.Prefetch) !Passed {
-        const exact = mlx.engine.exactF32();
+        const exact = api.engine.exactF32();
         defer exact.end();
         const front = try self.layerFrontWith(l, hs, pre, rows, t, n, p0, null, engram_pf);
         defer front.deinit();
@@ -1480,7 +1474,7 @@ pub const Model = struct {
         const next: ?fwd.NextMix = if (ahead) .{ .mix = self.layers[l + 1].mix_attn, .n = @intCast(c.hc_mult), .magnitude = c.hc_magnitude, .eps = c.hc_eps, .norm_eps = c.eps, .norm_w = self.layers[l + 1].input_norm } else null;
         const fy = try hy4_moe.ffnFor(self.moeCtx(), l, front.x, .{ .h = front.mid, .post = front.post, .next = next });
         if (fy.expanded) return .{ .hs = fy.y, .next = fy.next };
-        defer _ = mlx.mlx_array_free(fy.y);
+        defer api.free(fy.y);
         return .{ .hs = try self.layerBack(front, fy.y), .next = null };
     }
 
@@ -1492,16 +1486,16 @@ pub const Model = struct {
         x: Arr,
 
         pub fn deinit(self: Front) void {
-            inline for (.{ self.mid, self.post, self.x }) |a| _ = mlx.mlx_array_free(a);
+            inline for (.{ self.mid, self.post, self.x }) |a| api.free(a);
         }
     };
 
     pub fn rowFront(o: *Ops, m: Arr, post: Arr, x: Arr, ri: c_int) !Front {
-        var f: Front = .{ .mid = mlx.mlx_array_new(), .post = mlx.mlx_array_new(), .x = mlx.mlx_array_new() };
+        var f: Front = .{ .mid = api.none, .post = api.none, .x = api.none };
         errdefer f.deinit();
-        try mlx.check(mlx.mlx_array_set(&f.mid, try o.slice(m, 0, ri, ri + 1)));
-        try mlx.check(mlx.mlx_array_set(&f.post, try o.slice(post, 0, ri, ri + 1)));
-        try mlx.check(mlx.mlx_array_set(&f.x, try o.slice(x, 0, ri, ri + 1)));
+        try api.set(&f.mid, try o.slice(m, 0, ri, ri + 1));
+        try api.set(&f.post, try o.slice(post, 0, ri, ri + 1));
+        try api.set(&f.x, try o.slice(x, 0, ri, ri + 1));
         return f;
     }
 
@@ -1512,7 +1506,7 @@ pub const Model = struct {
     }
 
     fn gatherDiskEngram(self: *Model, d: *const engram_mod.Table, module: usize, mine: []const u32, pf: ?*engram_mod.Prefetch) !Arr {
-        if (mlx.engine.dryOn()) return d.dequantDry(self.gpa, mine.len, self.s);
+        if (api.engine.dryOn()) return d.dequantDry(self.gpa, mine.len, self.s);
         if (pf) |p| {
             if (p.take(0, module, 0)) |raw| {
                 defer raw.deinit(self.gpa);
@@ -1537,9 +1531,9 @@ pub const Model = struct {
         const gathered = if (e.disk) |*d|
             try o.own(try self.gatherDiskEngram(d, e.module, mine, pf))
         else
-            try o.take(e.table, try o.own(try mlx.newData(mine.ptr, &[_]c_int{t * cols}, .uint32)), 0);
+            try o.take(e.table, try o.own(try api.newData(mine.ptr, &.{t * cols}, .uint32)), 0);
         const table_rows = try o.reshape(gathered, &.{ t, cols, @intCast(self.config.engram.head_dim) });
-        const live = try o.own(try mlx.newData(r.live.ptr, &[_]c_int{t}, .float32));
+        const live = try o.own(try api.newData(r.live.ptr, &.{t}, .float32));
         return o.result(try fwd.engramAdd(&o, hs, table_rows, live, e.tensors, null));
     }
 
@@ -1557,7 +1551,7 @@ pub const Model = struct {
     /// `layerFront` with `pre`, the attention mix and norm of `hs` the layer before ran (no Engram delta between).
     pub fn layerFrontWith(self: *Model, l: usize, hs: Arr, pre: ?fwd.Mixed, rows: ?EngramRows, t: c_int, n: c_int, p0: c_int, joined: ?FrontIn, engram_pf: ?*engram_mod.Prefetch) !Front {
         // The head, the router, the mixes, the indexer, Engram and the attention's f32 products are held to f32.
-        const exact = mlx.engine.exactF32();
+        const exact = api.engine.exactF32();
         defer exact.end();
         const at: ?fwd.At = if (self.tap) |tp| .{ .tap = tp, .layer = l } else null;
         const c = self.config;
@@ -1597,9 +1591,9 @@ pub const Model = struct {
             const gathered = if (e.disk) |*d|
                 try o.own(try self.gatherDiskEngram(d, e.module, mine, engram_pf))
             else
-                try o.take(e.table, try o.own(try mlx.newData(mine.ptr, &[_]c_int{t * cols}, .uint32)), 0);
+                try o.take(e.table, try o.own(try api.newData(mine.ptr, &.{t * cols}, .uint32)), 0);
             const table_rows = try o.reshape(gathered, &.{ t, cols, @intCast(c.engram.head_dim) });
-            const live = try o.own(try mlx.newData(r.live.ptr, &[_]c_int{t}, .float32));
+            const live = try o.own(try api.newData(r.live.ptr, &.{t}, .float32));
             with_engram = try keep.own(try o.result(try fwd.engramAdd(&o, hs, table_rows, live, e.tensors, at)));
         };
         {
@@ -1627,9 +1621,9 @@ pub const Model = struct {
                     fwd.linearInputDtype(L.attn.kv_a) == .bfloat16 and fwd.linearInputDtype(L.attn.gate) == .bfloat16;
                 xx_bf = if (share_bf) try o.cast(xx, .bfloat16) else xx;
                 // The latent only goes to the cache (BF16), unless a tap reads it as the norm gives it.
-                const q_dt: mlx.mlx_dtype = if (t > 1 and at == null and L.indexer == null and fwd.linearInputDtype(L.attn.q_b) == .bfloat16) .bfloat16 else .float32;
+                const q_dt: api.Dtype = if (t > 1 and at == null and L.indexer == null and fwd.linearInputDtype(L.attn.q_b) == .bfloat16) .bfloat16 else .float32;
                 var into_dst: ?hy4_front.Into = null;
-                if (at == null and mlx.engine.isStream(self.s) and fwd.front_kernel_on and fwd.norm_kernel_on and fwd.rope_kernel_on) {
+                if (at == null and api.isStream(self.s) and fwd.front_kernel_on and fwd.norm_kernel_on and fwd.rope_kernel_on) {
                     if (kv.scheme == .off) {
                         if (L.indexer != null) {
                             if (st.rows == null) st.rows = row_store.Store.init(&.{
@@ -1670,10 +1664,10 @@ pub const Model = struct {
                             const fs = try attn_held.slot();
                             const fb = try attn_held.slot();
                             const fk = try attn_held.slot();
-                            try mlx.check(mlx.engine.freshArray(fc, &.{ t, words }, .uint32));
-                            try mlx.check(mlx.engine.freshArray(fs, &.{ t, groups }, .bfloat16));
-                            try mlx.check(mlx.engine.freshArray(fb, &.{ t, groups }, .bfloat16));
-                            try mlx.check(mlx.engine.freshArray(fk, &.{ t, L.geometry.rope }, .bfloat16));
+                            try api.check(api.engine.freshArray(fc, &.{ t, words }, .uint32));
+                            try api.check(api.engine.freshArray(fs, &.{ t, groups }, .bfloat16));
+                            try api.check(api.engine.freshArray(fb, &.{ t, groups }, .bfloat16));
+                            try api.check(api.engine.freshArray(fk, &.{ t, L.geometry.rope }, .bfloat16));
                             fresh.c = fc.*;
                             fresh.c_scales = fs.*;
                             fresh.c_biases = fb.*;
@@ -1716,7 +1710,7 @@ pub const Model = struct {
             if (L.indexer) |iw| {
                 const ig = self.indexerGeometry();
                 const keys = keys_row orelse try fwd.tokenKeys(&o, xx, iw, ig);
-                if (env.journals(t)) try fixed_ring.writeFixed(&req_.key_journal[l], keys, &.{ fwd.verify_rows_max, mlx.getShape(keys)[1] }, self.s);
+                if (env.journals(t)) try fixed_ring.writeFixed(&req_.key_journal[l], keys, &.{ fwd.verify_rows_max, api.getShape(keys)[1] }, self.s);
                 try hy4_kv.poolClosed(&o, st, keys, iw, ig);
                 if (n > ig.group_topk * ig.ratio) pooled = try attn_held.slice(st.pooled.?.buf(0), 0, 0, @intCast(st.pooled.?.used));
             }
@@ -1769,8 +1763,8 @@ pub const Model = struct {
         // and the spans' gated rows are held until W_o has read them; W_kvb is widened once for every span.
         const span = if (pooled != null) @min(self.span_rows, gathered_span) else self.span_rows;
         const loop_span: c_int = blk: {
-            if (pooled == null or core_keys == null or !mlx.engine.isStream(self.s) or self.span_rows <= span) break :blk span;
-            break :blk self.spanWidth(span, mlx.getShape(pooled.?)[0], p0);
+            if (pooled == null or core_keys == null or !api.isStream(self.s) or self.span_rows <= span) break :blk span;
+            break :blk self.spanWidth(span, api.getShape(pooled.?)[0], p0);
         };
         var held: Ops = .{ .s = self.s };
         defer held.deinit();
@@ -1811,8 +1805,8 @@ pub const Model = struct {
         // On the engine, a chunk of several spans writes each span's gated rows into one block of the chunk's rows at
         // their offset, made before the spans: nothing holds every span's rows and their join at once (D76). MLX's
         // stream joins them, where a write would copy the block.
-        const placed = !in.whole and mlx.engine.isStream(self.s);
-        const fuse_o_norm = mlx.streamIsGpu(self.s) and !in.whole and at == null and fwd.norm_kernel_on and fwd.mix_norm_on and fwd.hc_kernels_on;
+        const placed = !in.whole and api.isStream(self.s);
+        const fuse_o_norm = api.streamIsGpu(self.s) and !in.whole and at == null and fwd.norm_kernel_on and fwd.mix_norm_on and fwd.hc_kernels_on;
         // A chunk whose W_o runs the sorted GEMM takes its rows prepared by the spans that write them.
         const rem_o = @rem(t, span);
         const prep_o = placed and at == null and fuse_o_norm and fwd.chain_kernels_on and L.attn.o.stq != null and
@@ -1820,12 +1814,12 @@ pub const Model = struct {
             @rem(L.geometry.heads * L.geometry.v, 128) == 0 and exl3.trunk.gemmRows(@intCast(t), false);
         var rows_block: ?Arr = null;
         defer if (rows_block) |b| {
-            _ = mlx.mlx_array_free(b);
+            api.free(b);
         };
         if (placed) {
-            var b = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(b);
-            try mlx.check(mlx.engine.freshArray(&b, &.{ t, L.geometry.heads * L.geometry.v }, if (prep_o) .float16 else fwd.linearInputDtype(L.attn.o)));
+            var b = api.none;
+            errdefer api.free(b);
+            try api.check(api.engine.freshArray(&b, &.{ t, L.geometry.heads * L.geometry.v }, if (prep_o) .float16 else fwd.linearInputDtype(L.attn.o)));
             rows_block = b;
         }
         in.dst = if (rows_block != null and at == null) .{ .block = rows_block.?, .row = 0, .suh = if (prep_o) L.attn.o.stq.?.suh else null } else null;
@@ -1848,11 +1842,11 @@ pub const Model = struct {
                 continue;
             };
             const next = blk: {
-                var up = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(up);
+                var up = api.none;
+                errdefer api.free(up);
                 break :blk try mlx_pages.InPlace.adopt(b, .ring).write(&up, rows_out, &.{ span_r0, 0 }, &.{ r1, L.geometry.heads * L.geometry.v }, self.s);
             };
-            _ = mlx.mlx_array_free(b);
+            api.free(b);
             rows_block = next.array;
             if (in.dst) |*dst| dst.block = next.array;
             try next.landed(self.s);
@@ -1867,10 +1861,10 @@ pub const Model = struct {
                 const k = @min(t, w_len);
                 const s0 = t - k;
                 const d0 = @mod(p0 + s0, w_len);
-                if (st.c == null) st.c = (try mlx_pages.ringBuffer(&.{ w_len, mlx.getShape(fresh.c.?)[1] }, .uint32, self.s)).array;
-                if (st.c_scales == null) st.c_scales = (try mlx_pages.ringBuffer(&.{ w_len, mlx.getShape(fresh.c_scales.?)[1] }, .bfloat16, self.s)).array;
-                if (st.c_biases == null) st.c_biases = (try mlx_pages.ringBuffer(&.{ w_len, mlx.getShape(fresh.c_biases.?)[1] }, .bfloat16, self.s)).array;
-                if (st.k_pe == null) st.k_pe = (try mlx_pages.ringBuffer(&.{ w_len, mlx.getShape(fresh.k_pe.?)[1] }, .bfloat16, self.s)).array;
+                if (st.c == null) st.c = (try mlx_pages.ringBuffer(&.{ w_len, api.getShape(fresh.c.?)[1] }, .uint32, self.s)).array;
+                if (st.c_scales == null) st.c_scales = (try mlx_pages.ringBuffer(&.{ w_len, api.getShape(fresh.c_scales.?)[1] }, .bfloat16, self.s)).array;
+                if (st.c_biases == null) st.c_biases = (try mlx_pages.ringBuffer(&.{ w_len, api.getShape(fresh.c_biases.?)[1] }, .bfloat16, self.s)).array;
+                if (st.k_pe == null) st.k_pe = (try mlx_pages.ringBuffer(&.{ w_len, api.getShape(fresh.k_pe.?)[1] }, .bfloat16, self.s)).array;
                 try hy4_latent.copyRing(
                     self.s,
                     .{ fresh.c.?, fresh.c_scales.?, fresh.c_biases.?, fresh.k_pe.? },
@@ -1889,7 +1883,7 @@ pub const Model = struct {
         attn_held.deinit();
         attn_held.count = 0;
         if (joined) |j| if (j.gated) |slot| {
-            try mlx.check(mlx.mlx_array_set(slot, spans[0]));
+            try api.set(slot, spans[0]);
             held.deinit();
             held.count = 0;
             return .{ .mid = none, .post = none, .x = none };
@@ -1912,7 +1906,7 @@ pub const Model = struct {
         }
         held.deinit();
         held.count = 0;
-        if (rows_block) |b| _ = mlx.mlx_array_free(b);
+        if (rows_block) |b| api.free(b);
         rows_block = null;
         // Phase 3: the attention write-back, the FFN mix and norm.
         var mid: Arr = undefined;
@@ -1932,11 +1926,11 @@ pub const Model = struct {
             fx = try keep.own(try o.result(f.x));
             try fwd.At.input(at, .ffn_in, fx);
         }
-        var front: Front = .{ .mid = mlx.mlx_array_new(), .post = mlx.mlx_array_new(), .x = mlx.mlx_array_new() };
+        var front: Front = .{ .mid = api.none, .post = api.none, .x = api.none };
         errdefer front.deinit();
-        try mlx.check(mlx.mlx_array_set(&front.mid, mid));
-        try mlx.check(mlx.mlx_array_set(&front.post, post_f));
-        try mlx.check(mlx.mlx_array_set(&front.x, fx));
+        try api.set(&front.mid, mid);
+        try api.set(&front.post, post_f);
+        try api.set(&front.x, fx);
         return front;
     }
 
@@ -1987,7 +1981,7 @@ pub const Model = struct {
                     core.endRecording() catch {};
                     return e;
                 };
-                _ = mlx.mlx_array_free(lg);
+                api.free(lg);
                 try core.endRecording();
             }
         }

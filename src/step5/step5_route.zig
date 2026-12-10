@@ -9,9 +9,9 @@
 //! - if `renormalize`: `weights = weights / (weights.sum(-1, keepdim=True) + 1e-20)`
 //! - `weights = weights * scaling_factor` (`3.0`)
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const metal_keys = @import("../metal_keys.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 const Kcfg = @import("step5_norm.zig").Kcfg;
 
 pub const max_experts: c_int = 1024;
@@ -156,18 +156,11 @@ const full_sort =
 
 pub const source: [:0]const u8 = head ++ fast_body ++ full_sort;
 
-var kernel: ?mlx.mlx_fast_metal_kernel = null;
+var kernel: ?api.Kernel = null;
 
-fn getKernel() !mlx.mlx_fast_metal_kernel {
+fn getKernel() !api.Kernel {
     if (kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "logits", "bias", "map" };
-    const outs = [_][*:0]const u8{ "picks", "weights", "slots" };
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_route", iv, ov, source, header, true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_route", &.{ "logits", "bias", "map" }, &.{ "picks", "weights", "slots" }, source, header, true, false);
     kernel = k;
     return k;
 }
@@ -176,33 +169,33 @@ pub fn fastPath(e: c_int, k: c_int) bool {
     return e > 256 and e <= 512 and k <= 16;
 }
 
-pub fn applies(s: mlx.mlx_stream, logits: Arr, bias: Arr, k: c_int) bool {
-    const sh = mlx.getShape(logits);
-    const bd = mlx.mlx_array_dtype(bias);
-    return mlx.streamIsGpu(s) and sh.len == 2 and sh[0] >= 1 and mlx.mlx_array_dtype(logits) == .float32 and
+pub fn applies(s: api.Stream, logits: Arr, bias: Arr, k: c_int) bool {
+    const sh = api.getShape(logits);
+    const bd = api.dtype(bias);
+    return api.streamIsGpu(s) and sh.len == 2 and sh[0] >= 1 and api.dtype(logits) == .float32 and
         k >= 1 and k <= max_k and k <= sh[1] and sh[1] <= max_experts and
-        mlx.mlx_array_size(bias) == @as(usize, @intCast(sh[1])) and (bd == .float32 or bd == .bfloat16);
+        api.size(bias) == @as(usize, @intCast(sh[1])) and (bd == .float32 or bd == .bfloat16);
 }
 
-const Key = struct { engine: bool, t: c_int, e: c_int, k: c_int, map: bool, fast: bool, norm: bool, scale: c_int };
+const Key = struct { t: c_int, e: c_int, k: c_int, map: bool, fast: bool, norm: bool, scale: c_int };
 var cfgs: Kcfg.Cache(Key) = .{};
 
 fn build(key: Key) !Kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    for ([_]mlx.mlx_dtype{ .uint32, .float32, .uint32 }) |dt| {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ key.t, key.k }, 2, dt));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    for ([_]api.Dtype{ .uint32, .float32, .uint32 }) |dt| {
+        try cfg.addOutput(&.{ key.t, key.k }, dt);
     }
     const tg: c_int = @intCast(@max(32, std.math.ceilPowerOfTwoAssert(u32, @intCast(key.e))));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tg, key.t, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "E", key.e));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", tg));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", key.k));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "MAP", key.map));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "FAST", key.fast));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "NORM", key.norm));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SCALE", key.scale));
+    cfg.grid = .{ tg, key.t, 1 };
+    cfg.group = .{ tg, 1, 1 };
+    try cfg.addTemplate("E", .{ .int = key.e });
+    try cfg.addTemplate("N", .{ .int = tg });
+    try cfg.addTemplate("K", .{ .int = key.k });
+    try cfg.addTemplate("MAP", .{ .boolean = key.map });
+    try cfg.addTemplate("FAST", .{ .boolean = key.fast });
+    try cfg.addTemplate("NORM", .{ .boolean = key.norm });
+    try cfg.addTemplate("SCALE", .{ .int = key.scale });
     return cfg;
 }
 
@@ -212,22 +205,21 @@ pub const Picked = struct {
     slots: ?Arr,
 
     pub fn deinit(self: Picked) void {
-        _ = mlx.mlx_array_free(self.picks);
-        _ = mlx.mlx_array_free(self.weights);
-        if (self.slots) |sl| _ = mlx.mlx_array_free(sl);
+        api.free(self.picks);
+        api.free(self.weights);
+        if (self.slots) |sl| api.free(sl);
     }
 };
 
 /// Selects top-`k` experts per row of `logits [T, E]` F32 with selection-only `bias [E]`.
-pub fn pick(s: mlx.mlx_stream, logits: Arr, bias: Arr, k: c_int, renormalize: bool, scale: f32, map: ?Arr) !Picked {
-    const sh = mlx.getShape(logits);
+pub fn pick(_: api.Stream, logits: Arr, bias: Arr, k: c_int, renormalize: bool, scale: f32, map: ?Arr) !Picked {
+    const sh = api.getShape(logits);
     const t = sh[0];
     const e = sh[1];
     if (t < 1 or e < 1 or e > max_experts or k < 1 or k > max_k or k > e) return error.Step5RouteBounds;
     const fast = fastPath(e, k);
     const kern = try getKernel();
     const cfg = try cfgs.get(.{
-        .engine = mlx.engine.enabled,
         .t = t,
         .e = e,
         .k = k,
@@ -236,18 +228,8 @@ pub fn pick(s: mlx.mlx_stream, logits: Arr, bias: Arr, k: c_int, renormalize: bo
         .norm = renormalize,
         .scale = Kcfg.bits(scale),
     }, build);
-    const ins = [_]Arr{ logits, bias, map orelse bias };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
-    var out: [3]Arr = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
-    errdefer for (out) |x| {
-        _ = mlx.mlx_array_free(x);
-    };
-    for (&out, 0..) |*o, idx| try mlx.check(mlx.mlx_vector_array_get(o, ov, idx));
-    if (map == null) _ = mlx.mlx_array_free(out[2]);
+    const out = try api.launch3(kern, &.{ logits, bias, map orelse bias }, cfg);
+    if (map == null) api.free(out[2]);
     return .{ .picks = out[0], .weights = out[1], .slots = if (map != null) out[2] else null };
 }
 
@@ -256,9 +238,10 @@ pub fn pick(s: mlx.mlx_stream, logits: Arr, bias: Arr, k: c_int, renormalize: bo
 const testing = std.testing;
 
 test "step5 route: release 352 experts top-8 (fast path) and tiny 8 experts top-2 match reference exactly" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    try api.requireGpu();
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
 
     const cases = [_]struct { e: c_int, k: c_int, t: c_int }{
         .{ .e = 352, .k = 8, .t = 4 },
@@ -276,17 +259,17 @@ test "step5 route: release 352 experts top-8 (fast path) and tiny 8 experts top-
         for (lg) |*v| v.* = @floatCast(prng.random().floatNorm(f64) * 2.0);
         for (bs) |*v| v.* = @floatCast(prng.random().floatNorm(f64) * 0.25);
 
-        const logits = try mlx.newData(lg.ptr, &.{ c.t, c.e }, .float32);
-        defer _ = mlx.mlx_array_free(logits);
-        const bias = try mlx.newData(bs.ptr, &.{c.e}, .float32);
-        defer _ = mlx.mlx_array_free(bias);
+        const logits = try api.newData(lg.ptr, &.{ c.t, c.e }, .float32);
+        defer api.free(logits);
+        const bias = try api.newData(bs.ptr, &.{c.e}, .float32);
+        defer api.free(bias);
 
         const got = try pick(s, logits, bias, c.k, true, 3.0, null);
         defer got.deinit();
-        try mlx.check(mlx.mlx_array_eval(got.picks));
-        try mlx.check(mlx.mlx_array_eval(got.weights));
-        const got_ids = (mlx.mlx_array_data_uint32(got.picks) orelse return error.HostRead)[0 .. tu * ku];
-        const got_w = (mlx.mlx_array_data_float32(got.weights) orelse return error.HostRead)[0 .. tu * ku];
+        try api.eval(got.picks);
+        try api.eval(got.weights);
+        const got_ids = (try api.data(u32, got.picks))[0 .. tu * ku];
+        const got_w = (try api.data(f32, got.weights))[0 .. tu * ku];
 
         const Pair = struct { score: f32, weight: f32, idx: u32 };
         const pairs = try testing.allocator.alloc(Pair, eu);

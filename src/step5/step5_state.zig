@@ -3,7 +3,7 @@
 //! pack's text tensors moved out of the loader's map so `vision_model.*` and `vit_large_projector.*`
 //! remain in the loader's map for `VisionEncoder`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const model_weights = @import("../model_weights.zig");
 const trunk = @import("../trunk.zig");
 const arch_state = @import("../arch/handle.zig");
@@ -137,7 +137,7 @@ test "step5 state: takeWeights moves text tensors and leaves vision tower and pr
         "vit_large_projector.weight",
         "model.embed_tokens.weight",
     }) |k| {
-        try from.map.put(try a.dupe(u8, k), try mlx.newData(&[_]f32{1}, &.{1}, .float32));
+        try from.map.put(try a.dupe(u8, k), try api.newData(&[_]f32{1}, &.{1}, .float32));
     }
     const own = try takeWeights(a, &from, &cfg);
     defer {
@@ -188,7 +188,7 @@ test "step5 state: seat-holder Request.deinit parks conversation and Model.deini
             m.* = .{
                 .gpa = alloc,
                 .config = c,
-                .s = mlx.mlx_default_cpu_stream_new(),
+                .s = api.nonGpuStream(),
                 .serves_requests = true,
             };
             m.own.initServedInPlace(alloc, c, .dense);
@@ -200,8 +200,6 @@ test "step5 state: seat-holder Request.deinit parks conversation and Model.deini
     // 1. Holder deinit without parkSeat parks the conversation onto the seat and clears seat.holder / m.bound.
     {
         const m = try makeShell(a, cfg);
-        const s = m.s;
-        defer _ = mlx.mlx_stream_free(s);
         defer m.deinit();
 
         var r1 = try step5_model.Request.init(a, 0);
@@ -226,8 +224,6 @@ test "step5 state: seat-holder Request.deinit parks conversation and Model.deini
     // 2. Model.deinit while a request still holds a seat detaches the surviving holder cleanly (no UAF on later r.deinit).
     {
         const m = try makeShell(a, cfg);
-        const s = m.s;
-        defer _ = mlx.mlx_stream_free(s);
 
         var holder = try step5_model.Request.init(a, 0);
         defer holder.deinit();
@@ -244,8 +240,7 @@ test "step5 state: seat-holder Request.deinit parks conversation and Model.deini
 test "step5 model: initWith refuses non-whole STQ swiglu_limits and missing tensors with Step-5 named errors" {
     const testing = std.testing;
     const a = testing.allocator;
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
+    const s = api.nonGpuStream();
 
     var w = model_weights.Weights.init(a);
     defer w.deinit();

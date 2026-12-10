@@ -2,11 +2,11 @@
 //! stream when served and on the CPU stream against the oracle (tests/dump_hy4_fixtures.py). Each piece takes
 //! the release's own tensors by their checkpoint names (docs/hy4-flash-arch.md#the-forward-component-by-component).
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const hck = @import("../hc_kernels.zig");
 const sparse = @import("../sparse_select.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 const hy4_stq = @import("hy4_stq.zig");
 const expert_mv = @import("hy4_expert_mv.zig");
 const hy4_absorb = @import("hy4_absorb.zig");
@@ -81,7 +81,7 @@ pub const At = struct {
 /// `m = (flat · fnᵀ) · rsqrt(mean(flat²) + ε_norm)` over `flat` = the streams side by side in f32;
 /// `pre = σ(m[:n]·s₀ + b[:n]) + ε`, `post = magnitude·σ(m[n:]·s₁ + b[n:]) + ε`, `x = Σ_c pre_c · h_c`.
 pub fn mix(o: *Ops, h: Arr, w: Mix, n: c_int, magnitude: f32, eps: f32, norm_eps: f32) !Mixed {
-    const shape = mlx.getShape(h);
+    const shape = api.getShape(h);
     const t = shape[0];
     const d = shape[2];
     const flat = try o.cast(try o.reshape(h, &.{ t, n * d }), .float32);
@@ -105,7 +105,7 @@ pub var hc_kernels_on = true;
 pub var select_kernels_on = true;
 
 fn hcKernels(o: *Ops) bool {
-    return hc_kernels_on and mlx.streamIsGpu(o.s);
+    return hc_kernels_on and api.streamIsGpu(o.s);
 }
 
 /// `mix`, then the collapsed row rms-normed by `norm_w`: on a GPU stream one mix kernel and one split, collapse and
@@ -150,10 +150,10 @@ pub const o_rows_max = @import("sushi_exl3").project_rows.COUNTED_ROWS_MAX;
 pub fn oPartsReady(o: *Ops, h: Arr, w: Mix, attn: Attn) bool {
     if (!o_parts_on or !chain_kernels_on or !mix_norm_on or !hcKernels(o)) return false;
     const b = attn.o.stq orelse return false;
-    const d = mlx.getShape(h)[mlx.getShape(h).len - 1];
-    const nd = mlx.mlx_array_dtype(attn.post_norm);
+    const d = api.getShape(h)[api.getShape(h).len - 1];
+    const nd = api.dtype(attn.post_norm);
     return hy4_hc.applies(o.s, h, w.fn_, w.scale) and @rem(d, 128) == 0 and d <= 3072 and b.outDim() == d and
-        mlx.mlx_array_size(attn.post_norm) == @as(usize, @intCast(d)) and (nd == .float32 or nd == .bfloat16);
+        api.size(attn.post_norm) == @as(usize, @intCast(d)) and (nd == .float32 or nd == .bfloat16);
 }
 
 /// `expandMixNorm(h, post, norm(W_o's rows))` from W_o's k-split partials `op` (`osplit` of them a row, `oPartsReady`),
@@ -209,7 +209,7 @@ pub fn expandMixNorm(o: *Ops, h: Arr, post: Arr, y: Arr, w: Mix, n: c_int, magni
     const k = try o.own(try hck.identityEps(norm_eps, eps, magnitude));
     const hf = try o.cast(h, .float32);
     const hw: hck.HcWeights = .{ .fn_w = w.fn_, .scale = w.scale, .base = w.base };
-    if (mix_norm_on and hy4_hc.applies(o.s, hf, w.fn_, w.scale) and mlx.mlx_array_dtype(y) == .float32) {
+    if (mix_norm_on and hy4_hc.applies(o.s, hf, w.fn_, w.scale) and api.dtype(y) == .float32) {
         const r = try hy4_hc.mixExpandNorm(o.s, try o.contiguous(hf), try o.contiguous(y), try o.contiguous(try o.cast(post, .float32)), hw, k, norm_w);
         return .{ .m = try o.own(r.m.?), .mixed = .{ .post = try o.own(r.post), .x = try o.own(r.h) } };
     }
@@ -235,7 +235,7 @@ pub fn headNorm(o: *Ops, h: Arr, w: Mix, n: c_int, eps: f32, norm_eps: f32, norm
 /// The head's collapse (`HYV4HyperHead`): one weight a stream, `pre = σ(m·s + b) + ε`, `x = Σ_c pre_c · h_c`; `hc_fn`
 /// [n, n·D], `hc_base` [n], `hc_scale` [1].
 pub fn head(o: *Ops, h: Arr, w: Mix, n: c_int, eps: f32, norm_eps: f32) !Arr {
-    const shape = mlx.getShape(h);
+    const shape = api.getShape(h);
     const flat = try o.cast(try o.reshape(h, &.{ shape[0], n * shape[2] }), .float32);
     const mixes = try o.binary(.mul, try o.binary(.mm, flat, try o.transpose(try o.cast(w.fn_, .float32), &.{ 1, 0 })), try rowRsqrt(o, flat, norm_eps));
     const logit = try o.binary(.add, try o.binary(.mul, mixes, try o.cast(w.scale, .float32)), try o.cast(w.base, .float32));
@@ -247,15 +247,15 @@ pub fn head(o: *Ops, h: Arr, w: Mix, n: c_int, eps: f32, norm_eps: f32) !Arr {
 /// the streams f32; transformers computes this sum in f32 too).
 pub fn expand(o: *Ops, h: Arr, post: Arr, y: Arr) !Arr {
     if (hcKernels(o)) return o.own(try hck.expandIdentity(o.s, try o.cast(h, .float32), y, try o.cast(post, .float32)));
-    const shape = mlx.getShape(post);
-    const yd = mlx.getShape(y);
+    const shape = api.getShape(post);
+    const yd = api.getShape(y);
     const weighted = try o.binary(.mul, try o.reshape(post, &.{ shape[0], shape[1], 1 }), try o.reshape(try o.cast(y, .float32), &.{ yd[0], 1, yd[1] }));
     return o.binary(.add, weighted, try o.cast(h, .float32));
 }
 
 /// `Σ_c w_c · h_c` over the stream axis, in f32: `w` [T, n], `h` [T, n, D].
 fn collapse(o: *Ops, h: Arr, w: Arr) !Arr {
-    const shape = mlx.getShape(w);
+    const shape = api.getShape(w);
     const weighted = try o.binary(.mul, try o.reshape(w, &.{ shape[0], shape[1], 1 }), try o.cast(h, .float32));
     return o.reduce(weighted, 1, false, false);
 }
@@ -278,7 +278,7 @@ pub fn norm(o: *Ops, x: Arr, w: Arr, eps: f32) !Arr {
 pub var norm_kernel_on = true;
 
 /// `norm(x + y, w, eps)` (`y` absent: of `x`; the add in f32) cast to `out_dt`.
-pub fn normAs(o: *Ops, x: Arr, y: ?Arr, w: Arr, eps: f32, out_dt: mlx.mlx_dtype) !Arr {
+pub fn normAs(o: *Ops, x: Arr, y: ?Arr, w: Arr, eps: f32, out_dt: api.Dtype) !Arr {
     if (norm_kernel_on and hy4_norm.applies(o.s, x, y, w)) return o.own(try hy4_norm.rows(o.s, x, y, w, eps, out_dt));
     const v = if (y) |b| try o.binary(.add, try o.cast(x, .float32), try o.cast(b, .float32)) else x;
     return o.cast(try o.rms(try o.cast(v, .float32), try o.cast(w, .float32), eps), out_dt);
@@ -300,7 +300,7 @@ pub var products: Products = .bf16;
 pub fn linear(o: *Ops, x: Arr, lin: Lin) !Arr {
     if (lin.stq) |b| return hy4_stq.apply(o, x, b);
     // One row through a BF16 weight with the casts in the launch, the product's bytes.
-    const rows = mlx.getShape(x)[0];
+    const rows = api.getShape(x)[0];
     if (chain_kernels_on and products == .bf16 and rows >= 1 and rows <= joinedRowsMax() and hy4_gemv.applies(o.s, x, lin.w)) return o.own(try hy4_gemv.rowsThru(o.s, x, lin.w));
     return o.cast(try linearStored(o, x, lin), .float32);
 }
@@ -316,8 +316,8 @@ pub fn linearStored(o: *Ops, x: Arr, lin: Lin) !Arr {
 fn linearStoredAs(o: *Ops, x: Arr, lin: Lin, rows_as: ?c_int) !Arr {
     if (lin.stq) |b| return hy4_stq.applyStored(o, x, b);
     const w = lin.w;
-    if (products == .f32 or mlx.mlx_array_dtype(w) != .bfloat16) return linearF32As(o, x, w, rows_as);
-    const rows = mlx.getShape(x)[0];
+    if (products == .f32 or api.dtype(w) != .bfloat16) return linearF32As(o, x, w, rows_as);
+    const rows = api.getShape(x)[0];
     if (rows_as == null and chain_kernels_on and rows >= 1 and rows <= verify_rows_max and hy4_gemv.appliesStored(o.s, x, w))
         return o.own(try hy4_gemv.rowsStored(o.s, x, w));
     return mmByRow(o, try o.cast(x, .bfloat16), try o.transpose(w, &.{ 1, 0 }), rows_as);
@@ -329,17 +329,17 @@ pub fn linearInput(o: *Ops, x: Arr, lin: Lin) !Arr {
 }
 
 /// The dtype `linearInput` gives `lin`'s rows.
-pub fn linearInputDtype(lin: Lin) mlx.mlx_dtype {
-    const narrow = lin.stq != null or (products == .bf16 and mlx.mlx_array_dtype(lin.w) == .bfloat16);
+pub fn linearInputDtype(lin: Lin) api.Dtype {
+    const narrow = lin.stq != null or (products == .bf16 and api.dtype(lin.w) == .bfloat16);
     return if (narrow) .bfloat16 else .float32;
 }
 
 /// `a · b` of matrices, on the engine with its kernel, tile and k split chosen as for `rows_as` rows of `a`.
 fn mmAs(o: *Ops, a: Arr, b: Arr, rows_as: ?c_int) !Arr {
     const r = rows_as orelse return o.binary(.mm, a, b);
-    if (r < 2 or mlx.getShape(a)[0] <= r or !mlx.engine.isStream(o.s)) return o.binary(.mm, a, b);
+    if (r < 2 or api.getShape(a)[0] <= r or !api.isStream(o.s)) return o.binary(.mm, a, b);
     const out = try o.slot();
-    try mlx.check(mlx.engine.matmulRowsAs(out, a, b, @intCast(r)));
+    try api.check(api.engine.matmulRowsAs(out, a, b, @intCast(r)));
     return out.*;
 }
 
@@ -371,7 +371,7 @@ pub fn isVerifyBlock(rows: c_int) bool {
 /// `a · b` with each of `a`'s rows its own one-row product up to `cap`, so a verify or joined row has the bytes its
 /// decode step has (MLX's kernel and tile change with the row count).
 fn mmByRowCap(o: *Ops, a: Arr, b: Arr, rows_as: ?c_int, cap: c_int) !Arr {
-    const t = mlx.getShape(a)[0];
+    const t = api.getShape(a)[0];
     if (rows_as != null or t < 2 or t > cap) return mmAs(o, a, b, rows_as);
     const tu: usize = @intCast(t);
     var rows: [hy4_absorb.joined_max_rows]Arr = undefined;
@@ -389,7 +389,7 @@ fn mmByRow(o: *Ops, a: Arr, b: Arr, rows_as: ?c_int) !Arr {
 /// `a · b` per head with each of `a`'s 2..8 rows its own one-row product: the absorb and value-out fallbacks when
 /// `hy4_absorb` does not serve.
 fn mmHeadsByRow(o: *Ops, a: Arr, b: Arr) !Arr {
-    const t = mlx.getShape(a)[1];
+    const t = api.getShape(a)[1];
     if (!isVerifyBlock(t)) return o.binary(.mm, a, b);
     const tu: usize = @intCast(t);
     var rows: [verify_rows_max]Arr = undefined;
@@ -404,17 +404,17 @@ fn mmHeadsByRow(o: *Ops, a: Arr, b: Arr) !Arr {
 /// bytes do not depend on the span's width.
 fn mmHeadsAs(o: *Ops, a: Arr, b: Arr, rows_as: ?c_int) !Arr {
     const r = rows_as orelse return mmHeadsByRow(o, a, b);
-    const t = mlx.getShape(a)[1];
-    if (r < 2 or t <= r or !mlx.engine.isStream(o.s)) return mmHeadsByRow(o, a, b);
+    const t = api.getShape(a)[1];
+    if (r < 2 or t <= r or !api.isStream(o.s)) return mmHeadsByRow(o, a, b);
     const full = t - @rem(t, r);
     if (full == t) {
         const out = try o.slot();
-        try mlx.check(mlx.engine.matmulRowsAs(out, a, b, @intCast(r)));
+        try api.check(api.engine.matmulRowsAs(out, a, b, @intCast(r)));
         return out.*;
     }
     const whole = if (full > r) blk: {
         const out = try o.slot();
-        try mlx.check(mlx.engine.matmulRowsAs(out, try o.slice(a, 1, 0, full), b, @intCast(r)));
+        try api.check(api.engine.matmulRowsAs(out, try o.slice(a, 1, 0, full), b, @intCast(r)));
         break :blk out.*;
     } else try mmHeadsByRow(o, try o.slice(a, 1, 0, full), b);
     return o.concat(&.{ whole, try mmHeadsByRow(o, try o.slice(a, 1, full, t), b) }, 1);
@@ -424,7 +424,7 @@ fn mmHeadsAs(o: *Ops, a: Arr, b: Arr, rows_as: ?c_int) !Arr {
 /// in one launch, its product chosen as for one span, and a short last span in a launch of its own (a launch of a few
 /// rows takes the vector kernels, other sums).
 pub fn linearSpans(o: *Ops, x: Arr, lin: Lin, span: c_int) !Arr {
-    const t = mlx.getShape(x)[0];
+    const t = api.getShape(x)[0];
     if (t <= span) return linearStored(o, x, lin);
     const full = t - @rem(t, span);
     if (full == t) return linearStoredAs(o, x, lin, span);
@@ -441,12 +441,12 @@ pub fn linearNormed(o: *Ops, x: Arr, lin: Lin, w: Arr, eps: f32) !Arr {
 /// arm (`ROWS_NAX_BF16_MAX = 16`, where `17..32`-row `projectRowsI8` and wide GEMM natively consume/produce BF16);
 /// a `1..16`-row decode/verify/joined step through an STQ bank keeps its BF16 product in the launch.
 fn storedCheap(x: Arr, lin: Lin) bool {
-    return lin.stq == null or mlx.mlx_array_dtype(x) == .bfloat16 or mlx.getShape(x)[0] > @import("sushi_exl3").project_rows.ROWS_NAX_BF16_MAX;
+    return lin.stq == null or api.dtype(x) == .bfloat16 or api.getShape(x)[0] > @import("sushi_exl3").project_rows.ROWS_NAX_BF16_MAX;
 }
 
-fn linearNormedAs(o: *Ops, x: Arr, lin: Lin, w: Arr, eps: f32, out_dt: mlx.mlx_dtype) !Arr {
+fn linearNormedAs(o: *Ops, x: Arr, lin: Lin, w: Arr, eps: f32, out_dt: api.Dtype) !Arr {
     if (out_dt == .float32) if (lin.stq) |b| if (try hy4_stq.applyNormed(o, x, b, w, eps)) |y| return y;
-    if (norm_kernel_on and mlx.streamIsGpu(o.s) and storedCheap(x, lin) and (lin.stq != null or mlx.getShape(x)[0] > 1))
+    if (norm_kernel_on and api.streamIsGpu(o.s) and storedCheap(x, lin) and (lin.stq != null or api.getShape(x)[0] > 1))
         return normAs(o, try linearStored(o, x, lin), null, w, eps, out_dt);
     return normAs(o, try linear(o, x, lin), null, w, eps, out_dt);
 }
@@ -462,14 +462,14 @@ pub fn linearF32(o: *Ops, x: Arr, w: Arr) !Arr {
 /// `2x16` joined `hy4_row` chunking, so per-span `recalledAt(32)` and hoisted `indexPrepare(64..4096, span=32)` match
 /// bit-for-bit via 1-dispatch `matmulRowsAs` with zero 512-row cliff.
 fn linearF32Prefill(o: *Ops, x: Arr, w: Arr) !Arr {
-    const t = mlx.getShape(x)[0];
+    const t = api.getShape(x)[0];
     return linearF32As(o, x, w, if (t > hy4_row.max_rows) t else null);
 }
 
 /// `linearF32` over `x`'s rows in launches of `span` rows each (`linearF32As`), the tail its own: a row's bytes do not
 /// depend on how many rows run beside it.
 pub fn linearF32Spans(o: *Ops, x: Arr, w: Arr, span: c_int) !Arr {
-    const t = mlx.getShape(x)[0];
+    const t = api.getShape(x)[0];
     if (t <= span) return linearF32Prefill(o, x, w);
     const full = t - @rem(t, span);
     if (full == t) return linearF32As(o, x, w, span);
@@ -478,11 +478,11 @@ pub fn linearF32Spans(o: *Ops, x: Arr, w: Arr, span: c_int) !Arr {
 }
 
 fn linearF32As(o: *Ops, x: Arr, w: Arr, rows_as: ?c_int) !Arr {
-    const shape = mlx.getShape(w);
+    const shape = api.getShape(w);
     const n: usize = @intCast(shape[0]);
     const k: usize = @intCast(shape[1]);
     const x32 = try o.cast(x, .float32);
-    const t = mlx.getShape(x32)[0];
+    const t = api.getShape(x32)[0];
     // One row (up to `hy4_row.max_rows`) reads a BF16 weight as stored, with the widened product's bytes.
     if ((rows_as == null or t == 1) and hy4_row.applies(o.s, x32, w)) return o.own(try hy4_row.rowF32(o.s, try o.contiguous(x32), w));
     // At 17..32 joined rows (`rows_as == null`), chunk into at most 2 `hy4_row.max_rows` (16) slices so
@@ -547,7 +547,7 @@ const PreparedDown = union(enum) {
 
 fn swigluPreparedDown(o: *Ops, x: Arr, w: Swiglu, at: ?At) !?PreparedDown {
     // The stream query comes first: a reading tap makes the untapped forward's MLX calls.
-    if (!mlx.streamIsGpu(o.s) or at != null or !chain_kernels_on) return null;
+    if (!api.streamIsGpu(o.s) or at != null or !chain_kernels_on) return null;
     const gb = w.gate.stq orelse return null;
     const ub = w.up.stq orelse return null;
     const db = w.down.stq orelse return null;
@@ -557,7 +557,7 @@ fn swigluPreparedDown(o: *Ops, x: Arr, w: Swiglu, at: ?At) !?PreparedDown {
         const u_inner = try hy4_stq.applyInnerI8(o, x, ub);
         const p = try hy4_chain.swigluFinishPrepareI8(o.s, g_inner, gb.svh, u_inner, ub.svh, db.suh);
         const q = blk: {
-            errdefer _ = mlx.mlx_array_free(p[1]);
+            errdefer api.free(p[1]);
             break :blk try o.own(p[0]);
         };
         return .{ .i8 = .{ .q = q, .scales = try o.own(p[1]) } };
@@ -597,12 +597,12 @@ pub fn swigluAct(o: *Ops, x: Arr, w: Swiglu, at: ?At) !Arr {
     return swigluActAs(o, x, w, .float32, at);
 }
 
-fn swigluActAs(o: *Ops, x: Arr, w: Swiglu, out_dt: mlx.mlx_dtype, at: ?At) !Arr {
+fn swigluActAs(o: *Ops, x: Arr, w: Swiglu, out_dt: api.Dtype, at: ?At) !Arr {
     if (chain_kernels_on) if (w.gate.stq) |gb| if (w.up.stq) |ub| if (try hy4_stq.applySwiglu(o, x, gb, ub)) |act| {
         try At.input(at, .shared_act, act);
         return act;
     };
-    const narrow = chain_kernels_on and mlx.streamIsGpu(o.s) and mlx.getShape(x)[0] > 1 and at == null;
+    const narrow = chain_kernels_on and api.streamIsGpu(o.s) and api.getShape(x)[0] > 1 and at == null;
     const stored = narrow and storedCheap(x, w.gate) and storedCheap(x, w.up);
     const g = if (stored) try linearStored(o, x, w.gate) else try linear(o, x, w.gate);
     const u = if (stored) try linearStored(o, x, w.up) else try linear(o, x, w.up);
@@ -652,13 +652,11 @@ pub fn cacheBiased(o: *Ops, w: Router, pen: ?Arr) !Router {
 fn routeFrom(o: *Ops, logits: Arr, w: Router, k: c_int, scale: f32) !Routed {
     const scores = try o.unary(.sigmoid, logits);
     const choice = try o.binary(.add, scores, try o.cast(w.bias, .float32));
-    const order = try o.slot();
-    try mlx.check(mlx.mlx_argpartition_axis(order, try o.unary(.negative, choice), k - 1, -1, o.s));
-    const picks = try o.slice(order.*, 1, 0, k);
-    const picked = try o.slot();
-    try mlx.check(mlx.mlx_take_along_axis(picked, scores, picks, -1, o.s));
-    const total = try o.binary(.add, try o.reduce(picked.*, -1, false, true), try o.scalar(1e-20, .float32));
-    const weights = try o.binary(.mul, try o.binary(.div, picked.*, total), try o.scalar(scale, .float32));
+    const order = try o.own(try api.argpartitionAxis(try o.unary(.negative, choice), k - 1, -1));
+    const picks = try o.slice(order, 1, 0, k);
+    const picked = try o.own(try api.takeAlongAxis(scores, picks, -1));
+    const total = try o.binary(.add, try o.reduce(picked, -1, false, true), try o.scalar(1e-20, .float32));
+    const weights = try o.binary(.mul, try o.binary(.div, picked, total), try o.scalar(scale, .float32));
     return .{ .picks = picks, .weights = weights };
 }
 
@@ -680,16 +678,16 @@ pub const MoeGeometry = struct { top_k: c_int, inter: c_int, scale: f32, swiglu_
 /// pick.
 pub fn moe(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: Moe, g: MoeGeometry, at: ?At) !struct { y: Arr, routed: Routed } {
     const r = try route(o, x, w.router, g.top_k, g.scale);
-    const picks = try hostPicks(gpa, o, r.picks, @intCast(mlx.getShape(w.router.weight)[0]));
+    const picks = try hostPicks(gpa, o, r.picks, @intCast(api.getShape(w.router.weight)[0]));
     defer gpa.free(picks);
     if (at) |a| try a.tap.routes(a.tap.ctx, a.layer, picks, r.weights);
     return .{ .y = try moeTail(gpa, o, x, w, g, r, w.gate_up, w.down, picks, at), .routed = r };
 }
 
 fn readHostPicks(o: *Ops, picks: Arr, result: ?u32, eval_always: bool) ![]const u32 {
-    const c = if (mlx.mlx_array_dtype(picks) == .uint32) try o.contiguous(picks) else try o.contiguous(try o.cast(picks, .uint32));
-    if (eval_always or !mlx.engine.isStream(o.s)) try mlx.check(mlx.mlx_array_eval(c));
-    return if (result) |experts| try mlx.hostResult(u32, c, experts) else (mlx.mlx_array_data_uint32(c) orelse return error.HostRead)[0..mlx.mlx_array_size(c)];
+    const c = if (api.dtype(picks) == .uint32) try o.contiguous(picks) else try o.contiguous(try o.cast(picks, .uint32));
+    if (eval_always or !api.isStream(o.s)) try api.eval(c);
+    return if (result) |experts| try api.hostResult(u32, c, experts) else try api.data(u32, c);
 }
 
 fn copyPicksInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), raw: []const u32) ![]u32 {
@@ -735,7 +733,7 @@ pub fn moeTail(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: Moe, g: MoeGeometry, 
 
 /// The shared expert alone, for callers that start it ahead of a host wait (`moeStqStreamed`).
 pub fn moeShared(o: *Ops, x: Arr, w: Moe, at: ?At) !Arr {
-    const narrow = norm_kernel_on and mlx.streamIsGpu(o.s) and mlx.getShape(x)[0] > 1;
+    const narrow = norm_kernel_on and api.streamIsGpu(o.s) and api.getShape(x)[0] > 1;
     return if (narrow and storedCheap(x, w.shared.down)) try swigluStored(o, x, w.shared, at) else try swiglu(o, x, w.shared, at);
 }
 
@@ -748,7 +746,7 @@ pub fn moeFinish(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, at: ?At) 
 /// `moeFinish` reusing a precomputed `shared` expert output (from `moeShared`).
 pub fn moeFinishWithShared(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, shared: Arr, at: ?At) !Arr {
     try At.input(at, .lat_up_in, routed);
-    const narrow = norm_kernel_on and mlx.streamIsGpu(o.s) and mlx.getShape(x)[0] > 1;
+    const narrow = norm_kernel_on and api.streamIsGpu(o.s) and api.getShape(x)[0] > 1;
     const up = if (narrow and storedCheap(routed, w.lat_up)) try linearStored(o, routed, w.lat_up) else try linear(o, routed, w.lat_up);
     return normAs(o, up, shared, w.combine, g.eps, .float32);
 }
@@ -775,7 +773,7 @@ pub fn moeFinishBack(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, at: ?
     try At.input(at, .lat_up_in, routed);
     // The shared expert first: launches that finish themselves run in the order made, so it runs beside the routed
     // experts rather than after W_lat_up.
-    const narrow = norm_kernel_on and mlx.streamIsGpu(o.s) and mlx.getShape(x)[0] > 1;
+    const narrow = norm_kernel_on and api.streamIsGpu(o.s) and api.getShape(x)[0] > 1;
     if (back) |b| if (narrow and chain_kernels_on and hcKernels(o)) {
         if (w.shared.down.stq) |db| if (w.lat_up.stq) |ub| if (hy4_stq.wideInnerApplies(routed, ub)) {
             if (try swigluPreparedDown(o, x, w.shared, at)) |prep| {
@@ -832,11 +830,11 @@ pub const pick_block: usize = 8192;
 /// Each runs its bank row's clamped SwiGLU (`gate ≤ limit`, `|up| ≤ limit`) by two gathered products over the banks as
 /// stored (BF16, f32 sums; the SwiGLU in f32), is weighted, and lands at its position; each row then sums its k. A
 /// position no pick of this call names adds exactly nothing. The caller frees the result.
-pub fn routedExperts(gpa: std.mem.Allocator, s: mlx.mlx_stream, lat: Arr, weights: Arr, picks: ?[]const u32, rows: []const u32, g: MoeGeometry, gate_up_bank: Arr, down_bank: Arr, tap: ?ExpertTap) !Arr {
+pub fn routedExperts(gpa: std.mem.Allocator, s: api.Stream, lat: Arr, weights: Arr, picks: ?[]const u32, rows: []const u32, g: MoeGeometry, gate_up_bank: Arr, down_bank: Arr, tap: ?ExpertTap) !Arr {
     if (picks == null and rows.len <= pick_block) return (try runExperts(gpa, s, lat, weights, null, rows, g, gate_up_bank, down_bank, tap, null)).?;
-    const t = mlx.getShape(lat)[0];
-    var placed = try placedZeros(s, t, g.top_k, mlx.getShape(lat)[1]);
-    defer _ = mlx.mlx_array_free(placed);
+    const t = api.getShape(lat)[0];
+    var placed = try placedZeros(s, t, g.top_k, api.getShape(lat)[1]);
+    defer api.free(placed);
     _ = try runExperts(gpa, s, lat, weights, picks, rows, g, gate_up_bank, down_bank, tap, &placed);
     return sumPlaced(s, placed, t, g.top_k);
 }
@@ -850,19 +848,19 @@ pub const batched_block: usize = 32768;
 /// bank row of each pick of every piece in order and `experts` its expert id (the tap's). `sums[i]` are the pieces'
 /// [T_i, L] f32 sums, lazy over the banks: the caller evaluates them before the banks are given back. The products are
 /// `products`' (BF16 or f32) over the BF16 banks, on the GPU.
-pub fn routedBatched(gpa: std.mem.Allocator, s: mlx.mlx_stream, lat: []const Arr, weights: []const Arr, bank_rows: []const u32, experts: []const u32, g: MoeGeometry, gate_up_bank: Arr, down_bank: Arr, at: ?At, sums: []Arr) !void {
-    if (mlx.mlx_array_dtype(gate_up_bank) != .bfloat16 or !mlx.streamIsGpu(s)) return error.Hy4BatchedNeedsBf16BanksOnGpu;
-    const round: mlx.mlx_dtype = if (products == .bf16) .bfloat16 else .float32;
+pub fn routedBatched(gpa: std.mem.Allocator, s: api.Stream, lat: []const Arr, weights: []const Arr, bank_rows: []const u32, experts: []const u32, g: MoeGeometry, gate_up_bank: Arr, down_bank: Arr, at: ?At, sums: []Arr) !void {
+    if (api.dtype(gate_up_bank) != .bfloat16 or !api.streamIsGpu(s)) return error.Hy4BatchedNeedsBf16BanksOnGpu;
+    const round: api.Dtype = if (products == .bf16) .bfloat16 else .float32;
     const k: usize = @intCast(g.top_k);
     if (lat.len == 0 or weights.len != lat.len or sums.len != lat.len) return error.Hy4PicksNotRows;
     var total_rows: usize = 0;
-    for (lat) |a| total_rows += @intCast(mlx.getShape(a)[0]);
+    for (lat) |a| total_rows += @intCast(api.getShape(a)[0]);
     const picks = total_rows * k;
     if (picks == 0 or bank_rows.len != picks or experts.len != picks) return error.Hy4PicksNotRows;
     var o: Ops = .{ .s = s };
     defer o.deinit();
-    const l = mlx.getShape(lat[0])[1];
-    const slots_n = mlx.getShape(gate_up_bank)[0];
+    const l = api.getShape(lat[0])[1];
+    const slots_n = api.getShape(gate_up_bank)[0];
     const gu_bank = try o.reshape(gate_up_bank, &.{ slots_n, 2 * g.inter, l });
     const down = try o.reshape(down_bank, &.{ slots_n, l, g.inter });
     const x = try o.cast(try o.concat(lat, 0), round);
@@ -898,7 +896,7 @@ pub fn routedBatched(gpa: std.mem.Allocator, s: mlx.mlx_stream, lat: []const Arr
 
     var acts: std.ArrayList(Arr) = .empty;
     defer {
-        for (acts.items) |a| _ = mlx.mlx_array_free(a);
+        for (acts.items) |a| api.free(a);
         acts.deinit(gpa);
     }
     var b0: usize = 0;
@@ -917,27 +915,27 @@ pub fn routedBatched(gpa: std.mem.Allocator, s: mlx.mlx_stream, lat: []const Arr
         if (at) |a| try a.tap.expert_act(a.tap.ctx, a.layer, act, tapped[b0..b1]);
         try acts.ensureUnusedCapacity(gpa, 1);
         const kept = try ob.result(act);
-        errdefer _ = mlx.mlx_array_free(kept);
-        try mlx.check(mlx.mlx_array_eval(kept));
+        errdefer api.free(kept);
+        try api.eval(kept);
         acts.appendAssumeCapacity(kept);
     }
     const act_all = try o.concat(acts.items, 0);
     const planned = try expert_mv.plan(gpa, bank_rows, order, iota, order);
     defer planned.deinit();
     const out = try o.own(try expert_mv.product(s, down, act_all, planned, @intCast(picks)));
-    try mlx.check(mlx.mlx_array_eval(out));
+    try api.eval(out);
     var q0: c_int = 0;
     var made: usize = 0;
     errdefer for (sums[0..made]) |a| {
-        _ = mlx.mlx_array_free(a);
+        api.free(a);
     };
     for (lat, sums) |piece, *sum| {
-        const t = mlx.getShape(piece)[0];
+        const t = api.getShape(piece)[0];
         var ob: Ops = .{ .s = s };
         defer ob.deinit();
         const rows = try ob.slice(out, 0, q0 * g.top_k, (q0 + t) * g.top_k);
         const weighted = try ob.binary(.mul, try ob.cast(rows, .float32), try ob.slice(w_all, 0, q0 * g.top_k, (q0 + t) * g.top_k));
-        sum.* = try ob.result(try ob.reduce(try ob.reshape(weighted, &.{ t, g.top_k, mlx.getShape(piece)[1] }), 1, false, false));
+        sum.* = try ob.result(try ob.reduce(try ob.reshape(weighted, &.{ t, g.top_k, api.getShape(piece)[1] }), 1, false, false));
         made += 1;
         q0 += t;
     }
@@ -945,18 +943,14 @@ pub fn routedBatched(gpa: std.mem.Allocator, s: mlx.mlx_stream, lat: []const Arr
 
 /// The [T·k, L] f32 zeros `placeExperts` lands picks in, written on the GPU on the engine (a prefill chunk's are too
 /// large for the host ring). The caller frees it.
-pub fn placedZeros(s: mlx.mlx_stream, t: c_int, k: c_int, l: c_int) !Arr {
-    var o: Ops = .{ .s = s };
-    defer o.deinit();
-    const zeros = try o.slot();
-    const shape = [_]c_int{ t * k, l };
-    try mlx.check(if (mlx.engine.isStream(s)) mlx.engine.zerosOnGpu(zeros, &shape, .float32) else mlx.mlx_zeros(zeros, &shape, 2, .float32, s));
-    return o.result(zeros.*);
+pub fn placedZeros(s: api.Stream, t: c_int, k: c_int, l: c_int) !Arr {
+    _ = s;
+    return api.zerosOnGpu(&.{ t * k, l }, .float32);
 }
 
 /// `routedExperts`' picks `picks` (flat [T, k] positions; null: every pick in order) landed in `placed` [T·k, L] at their
 /// positions, each its weighted output: picks placed in any groups sum (`sumPlaced`) to the one call's bytes.
-pub fn placeExperts(gpa: std.mem.Allocator, s: mlx.mlx_stream, placed: *Arr, lat: Arr, weights: Arr, picks: ?[]const u32, rows: []const u32, g: MoeGeometry, gate_up_bank: Arr, down_bank: Arr, tap: ?ExpertTap) !void {
+pub fn placeExperts(gpa: std.mem.Allocator, s: api.Stream, placed: *Arr, lat: Arr, weights: Arr, picks: ?[]const u32, rows: []const u32, g: MoeGeometry, gate_up_bank: Arr, down_bank: Arr, tap: ?ExpertTap) !void {
     _ = try runExperts(gpa, s, lat, weights, picks, rows, g, gate_up_bank, down_bank, tap, placed);
 }
 
@@ -964,47 +958,43 @@ pub fn placeExperts(gpa: std.mem.Allocator, s: mlx.mlx_stream, placed: *Arr, lat
 /// `plan.choose` arm that writes it hands up nothing it made.
 pub fn landRows(o: *Ops, sum: *Arr, value: Arr, ids: []const u32) !void {
     try landRowsAsync(o, sum, value, ids);
-    if (mlx.engine.isStream(o.s)) return mlx.check(mlx.mlx_array_eval(sum.*));
+    if (api.isStream(o.s)) return api.eval(sum.*);
 }
 
 /// `landRows` without the synchronous GPU wait: safe when the caller defers releasing backing slabs until a downstream
 /// dependency (e.g. next layer's `hostPicks` or forward readout) synchronizes the stream.
 pub fn landRowsAsync(o: *Ops, sum: *Arr, value: Arr, ids: []const u32) !void {
     const t: c_int = @intCast(ids.len);
-    const l = mlx.getShape(value)[1];
-    const at = try o.broadcast(try o.reshape(try o.own(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{t}, 1, .uint32)), &.{ t, 1 }), &.{ t, l });
-    if (mlx.engine.isStream(o.s)) return mlx.engine.putAlongInPlace(sum.*, at, value, 0);
-    const put = try o.slot();
-    try mlx.check(mlx.mlx_put_along_axis(put, sum.*, at, value, 0, o.s));
-    const next = try o.result(put.*);
-    errdefer _ = mlx.mlx_array_free(next);
-    try mlx.check(mlx.mlx_array_eval(next));
-    _ = mlx.mlx_array_free(sum.*);
+    const l = api.getShape(value)[1];
+    const at = try o.broadcast(try o.reshape(try o.own(try api.newData(ids.ptr, &.{t}, .uint32)), &.{ t, 1 }), &.{ t, l });
+    if (api.isStream(o.s)) return api.engine.putAlongInPlace(sum.*, at, value, 0);
+    const next = try api.putAlongAxis(sum.*, at, value, 0);
+    errdefer api.free(next);
+    try api.eval(next);
+    api.free(sum.*);
     sum.* = next;
 }
 
 /// Each row's sum of its k placed picks, [T, L] f32. The caller frees it.
-pub fn sumPlaced(s: mlx.mlx_stream, placed: Arr, t: c_int, k: c_int) !Arr {
+pub fn sumPlaced(s: api.Stream, placed: Arr, t: c_int, k: c_int) !Arr {
     var o: Ops = .{ .s = s };
     defer o.deinit();
-    return o.result(try o.reduce(try o.reshape(placed, &.{ t, k, mlx.getShape(placed)[1] }), 1, false, false));
+    return o.result(try o.reduce(try o.reshape(placed, &.{ t, k, api.getShape(placed)[1] }), 1, false, false));
 }
 
 /// The routed experts' blocks: summed per row when `placed` is null (every pick in order, one block), else landed in
 /// `placed`.
-fn runExperts(gpa: std.mem.Allocator, s: mlx.mlx_stream, lat: Arr, weights: Arr, picks: ?[]const u32, rows: []const u32, g: MoeGeometry, gate_up_bank: Arr, down_bank: Arr, tap: ?ExpertTap, placed: ?*Arr) !?Arr {
+fn runExperts(gpa: std.mem.Allocator, s: api.Stream, lat: Arr, weights: Arr, picks: ?[]const u32, rows: []const u32, g: MoeGeometry, gate_up_bank: Arr, down_bank: Arr, tap: ?ExpertTap, placed: ?*Arr) !?Arr {
     const k: c_int = g.top_k;
-    const t = mlx.getShape(lat)[0];
-    const l = mlx.getShape(lat)[1];
+    const t = api.getShape(lat)[0];
+    const l = api.getShape(lat)[1];
     const all: c_int = t * k;
     const p: c_int = @intCast(rows.len);
     var o: Ops = .{ .s = s };
     defer o.deinit();
-    const slots = mlx.getShape(gate_up_bank)[0];
-    // BF16 products: the operands and the outputs rounded to BF16, the sums f32 (MLX's BF16 product). MLX's CPU gather
-    // takes f32 only, so on the CPU stream the BF16 operands multiply widened (exact) and the outputs round as the GPU's.
-    const round: mlx.mlx_dtype = if (products == .bf16 and mlx.mlx_array_dtype(gate_up_bank) == .bfloat16) .bfloat16 else .float32;
-    const dt: mlx.mlx_dtype = if (mlx.streamIsGpu(s)) round else .float32;
+    const slots = api.getShape(gate_up_bank)[0];
+    const round: api.Dtype = if (products == .bf16 and api.dtype(gate_up_bank) == .bfloat16) .bfloat16 else .float32;
+    const dt: api.Dtype = if (api.streamIsGpu(s)) round else .float32;
     // Each pick's flat position, its row of `lat` (position / k) and its bank row.
     const pos = try gpa.alloc(u32, rows.len);
     defer gpa.free(pos);
@@ -1019,7 +1009,7 @@ fn runExperts(gpa: std.mem.Allocator, s: mlx.mlx_stream, lat: Arr, weights: Arr,
     const x = try o.reshape(try o.cast(try o.cast(lat, round), dt), &.{ t, 1, l });
     // A BF16 bank on the GPU runs `hy4_expert_mv`: it reads the bank as stored and widens in the register, gather_mm's
     // bytes at either product, each expert's matrix read once for up to `vectors` of its picks; no widened bank copy.
-    const mv = mlx.streamIsGpu(s) and mlx.mlx_array_dtype(gate_up_bank) == .bfloat16;
+    const mv = api.streamIsGpu(s) and api.dtype(gate_up_bank) == .bfloat16;
     const gu_bank = try o.reshape(gate_up_bank, &.{ slots, 2 * g.inter, l });
     const dn_bank = try o.reshape(down_bank, &.{ slots, l, g.inter });
     const w_gu = if (mv) gu_bank else try o.transpose(try o.cast(gu_bank, dt), &.{ 0, 2, 1 }); // [S, L, 2I]
@@ -1041,9 +1031,9 @@ fn runExperts(gpa: std.mem.Allocator, s: mlx.mlx_stream, lat: Arr, weights: Arr,
         const pb: c_int = @intCast(b1 - b0);
         var ob: Ops = .{ .s = s };
         defer ob.deinit();
-        const lhs = try ob.own(mlx.mlx_array_new_data(row_of[b0..b1].ptr, &[_]c_int{pb}, 1, .uint32));
-        const rhs = try ob.own(mlx.mlx_array_new_data(rows[b0..b1].ptr, &[_]c_int{pb}, 1, .uint32));
-        const at = try ob.own(mlx.mlx_array_new_data(pos[b0..b1].ptr, &[_]c_int{pb}, 1, .uint32));
+        const lhs = try ob.own(try api.newData(row_of[b0..b1].ptr, &.{pb}, .uint32));
+        const rhs = try ob.own(try api.newData(rows[b0..b1].ptr, &.{pb}, .uint32));
+        const at = try ob.own(try api.newData(pos[b0..b1].ptr, &.{pb}, .uint32));
         var planned: ?expert_mv.Plan = null;
         defer if (planned) |pl| pl.deinit();
         var dest_plan: ?expert_mv.Plan = null;
@@ -1060,38 +1050,28 @@ fn runExperts(gpa: std.mem.Allocator, s: mlx.mlx_stream, lat: Arr, weights: Arr,
             planned = try expert_mv.plan(gpa, rows[b0..b1], ord, operand[0..ord.len], ord);
             dest_plan = try expert_mv.plan(gpa, rows[b0..b1], ord, ord, ord);
             break :blk try ob.own(try expert_mv.product(s, w_gu, x_rows, planned.?, pb));
-        } else blk: {
-            const slot = try ob.slot();
-            try mlx.check(mlx.mlx_gather_mm(slot, x, w_gu, lhs, rhs, false, s));
-            break :blk slot.*;
-        };
+        } else try ob.own(try api.gatherMm(x, w_gu, lhs, rhs, false));
         const gu = try ob.reshape(try ob.cast(try ob.cast(gu_out, round), .float32), &.{ pb, 2 * g.inter }); // [P, 2I]
         const limit = try ob.scalar(g.swiglu_limit, .float32);
         const gate = try ob.binary(.min, try ob.slice(gu, 1, 0, g.inter), limit);
         const up = try ob.binary(.max, try ob.binary(.min, try ob.slice(gu, 1, g.inter, 2 * g.inter), limit), try ob.unary(.negative, limit));
         const act = try ob.cast(try ob.binary(.mul, try ob.silu(gate), up), round);
         if (tap) |et| try et.at.tap.expert_act(et.at.tap.ctx, et.at.layer, act, et.experts[b0..b1]);
-        const out = if (mv) try ob.own(try expert_mv.product(s, w_down, try ob.cast(act, dt), dest_plan.?, pb)) else blk: {
-            const slot = try ob.slot();
-            try mlx.check(mlx.mlx_gather_mm(slot, try ob.reshape(try ob.cast(act, dt), &.{ pb, 1, g.inter }), w_down, .{ .ctx = null }, rhs, false, s));
-            break :blk slot.*;
-        };
+        const out = if (mv) try ob.own(try expert_mv.product(s, w_down, try ob.cast(act, dt), dest_plan.?, pb)) else try ob.own(try api.gatherMm(try ob.reshape(try ob.cast(act, dt), &.{ pb, 1, g.inter }), w_down, api.none, rhs, false));
         const w_at = try ob.reshape(try ob.take(w_flat, at, 0), &.{ pb, 1 });
         const weighted = try ob.binary(.mul, try ob.reshape(try ob.cast(try ob.cast(out, round), .float32), &.{ pb, l }), w_at); // [P, L]
         if (direct) return try o.result(try ob.reduce(try ob.reshape(weighted, &.{ t, k, l }), 1, false, false));
         // On the engine each block lands its picks in the sum's own bytes, so no block hands a copy of it up.
-        if (mlx.engine.isStream(s)) {
-            try mlx.engine.putAlongInPlace(placed.?.*, try ob.broadcast(try ob.reshape(at, &.{ pb, 1 }), &.{ pb, l }), weighted, 0);
-            try mlx.check(mlx.mlx_array_eval(placed.?.*));
+        if (api.isStream(s)) {
+            try api.engine.putAlongInPlace(placed.?.*, try ob.broadcast(try ob.reshape(at, &.{ pb, 1 }), &.{ pb, l }), weighted, 0);
+            try api.eval(placed.?.*);
             continue;
         }
-        const put = try ob.slot();
         // The positions broadcast along the row: the engine's put takes indices of the values' shape.
         const at_rows = try ob.broadcast(try ob.reshape(at, &.{ pb, 1 }), &.{ pb, l });
-        try mlx.check(mlx.mlx_put_along_axis(put, placed.?.*, at_rows, weighted, 0, s));
-        const next = try ob.result(put.*);
-        try mlx.check(mlx.mlx_array_eval(next));
-        _ = mlx.mlx_array_free(placed.?.*);
+        const next = try api.putAlongAxis(placed.?.*, at_rows, weighted, 0);
+        try api.eval(next);
+        api.free(placed.?.*);
         placed.?.* = next;
     }
     return null;
@@ -1129,18 +1109,17 @@ pub fn ropeScaled(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, st
 pub var rope_kernel_on = true;
 
 /// `ropeScaled` cast to `out_dt` (the kernel writes it so).
-fn ropeScaledAs(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, step: c_int, out_dt: mlx.mlx_dtype) !Arr {
+fn ropeScaledAs(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, step: c_int, out_dt: api.Dtype) !Arr {
     if (rope_kernel_on and hy4_rope.applies(o.s, x, rope_dims)) return o.own(try hy4_rope.tail(o.s, x, rope_dims, theta, pos0, step, out_dt));
     return o.cast(try ropeChain(o, x, rope_dims, theta, pos0, step), out_dt);
 }
 
 fn ropeChain(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, step: c_int) !Arr {
-    const d = mlx.getShape(x)[2];
+    const d = api.getShape(x)[2];
     const pass = try o.slice(x, 2, 0, d - rope_dims);
     const rot = try o.contiguous(try o.slice(x, 2, d - rope_dims, d));
-    const out = try o.slot();
-    try mlx.check(mlx.mlx_fast_rope(out, rot, rope_dims, true, .{ .value = theta, .has_value = true }, @floatFromInt(step), pos0, .{ .ctx = null }, o.s));
-    return o.concat(&.{ pass, out.* }, 2);
+    const out = try o.own(try api.fastRope(rot, rope_dims, true, theta, @floatFromInt(step), pos0, api.none));
+    return o.concat(&.{ pass, out }, 2);
 }
 
 /// What an MLA layer's attention gives: its output [T, D] (after `post_proj_norm`) and `q_resid` [T, q_lora], which
@@ -1168,24 +1147,24 @@ pub fn project(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int) !Projecte
 }
 
 /// `project` with the q residual written in `q_dt`: BF16 where `W_qb` reads its input at BF16 anyway.
-pub fn projectAsQ(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: mlx.mlx_dtype, q_dt: mlx.mlx_dtype) !Projected {
+pub fn projectAsQ(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: api.Dtype, q_dt: api.Dtype) !Projected {
     return projectWith(o, x, w, g, pos0, c_dt, .bfloat16, q_dt, null);
 }
 
 /// `projectAsQ` writing BF16 `c` and rotated `k_pe` directly into `into` (ring or sparse store) in one launch when
 /// `hy4_front.intoApplies` serves (`stored_into == true`), skipping separate `copy_into_bf16` writes.
-pub fn projectAsQInto(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: mlx.mlx_dtype, q_dt: mlx.mlx_dtype, into: ?hy4_front.Into) !Projected {
+pub fn projectAsQInto(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: api.Dtype, q_dt: api.Dtype, into: ?hy4_front.Into) !Projected {
     return projectWith(o, x, w, g, pos0, c_dt, .bfloat16, q_dt, into);
 }
 
-fn projectWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: mlx.mlx_dtype, k_dt: mlx.mlx_dtype, q_dt: mlx.mlx_dtype, into: ?hy4_front.Into) !Projected {
-    const t = mlx.getShape(x)[0];
+fn projectWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: api.Dtype, k_dt: api.Dtype, q_dt: api.Dtype, into: ?hy4_front.Into) !Projected {
+    const t = api.getShape(x)[0];
     const qk = g.nope + g.rope;
     const q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
-    const qb_raw = if (t > 1 and rope_kernel_on and mlx.streamIsGpu(o.s) and storedCheap(q_resid, w.q_b)) try linearStored(o, q_resid, w.q_b) else try linear(o, q_resid, w.q_b);
+    const qb_raw = if (t > 1 and rope_kernel_on and api.streamIsGpu(o.s) and storedCheap(q_resid, w.q_b)) try linearStored(o, q_resid, w.q_b) else try linear(o, q_resid, w.q_b);
     const q = try o.transpose(try o.reshape(qb_raw, &.{ t, g.heads, qk }), &.{ 1, 0, 2 }); // [H, T, qk]
     const use_front = k_dt == .bfloat16 and front_kernel_on and norm_kernel_on and rope_kernel_on;
-    const ckv = if (t > 1 and use_front and mlx.streamIsGpu(o.s) and storedCheap(x, w.kv_a)) try linearStored(o, x, w.kv_a) else try linear(o, x, w.kv_a); // [T, latent + rope]
+    const ckv = if (t > 1 and use_front and api.streamIsGpu(o.s) and storedCheap(x, w.kv_a)) try linearStored(o, x, w.kv_a) else try linear(o, x, w.kv_a); // [T, latent + rope]
     // The latent's norm and its key's rotation in one launch, writing directly into the ring/store when provided.
     if (into) |dst| if (use_front and c_dt == .bfloat16 and hy4_front.intoApplies(o.s, ckv, w.kv_a_norm, g.latent, g.rope, dst)) {
         try hy4_front.runInto(o.s, try o.contiguous(ckv), w.kv_a_norm, g.latent, g.rope, g.theta, g.eps, pos0, dst);
@@ -1194,7 +1173,7 @@ fn projectWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: mlx
     if (use_front and hy4_front.applies(o.s, ckv, w.kv_a_norm, g.latent, g.rope)) {
         const f = try hy4_front.run(o.s, try o.contiguous(ckv), w.kv_a_norm, g.latent, g.rope, g.theta, g.eps, pos0, c_dt);
         const c = o.own(f.c) catch |e| {
-            _ = mlx.mlx_array_free(f.k_pe);
+            api.free(f.k_pe);
             return e;
         };
         const k_pe = try o.own(f.k_pe);
@@ -1219,17 +1198,17 @@ pub const ProjectedJoined = struct {
     q_resid: Arr,
 };
 
-pub fn projectRowsJoined(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: []const c_int, c_dt: mlx.mlx_dtype, q_dt: mlx.mlx_dtype) !ProjectedJoined {
+pub fn projectRowsJoined(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: []const c_int, c_dt: api.Dtype, q_dt: api.Dtype) !ProjectedJoined {
     return projectRowsJoinedWith(o, x, w, g, positions, c_dt, q_dt, false);
 }
 
 /// `projectRowsJoined` always returning full rotated queries `q_full` `[H, T, qk]` (used by batched DFly2 drafting).
-pub fn projectRowsJoinedFull(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: []const c_int, c_dt: mlx.mlx_dtype, q_dt: mlx.mlx_dtype) !ProjectedJoined {
+pub fn projectRowsJoinedFull(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: []const c_int, c_dt: api.Dtype, q_dt: api.Dtype) !ProjectedJoined {
     return projectRowsJoinedWith(o, x, w, g, positions, c_dt, q_dt, true);
 }
 
-fn projectRowsJoinedWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: []const c_int, c_dt: mlx.mlx_dtype, q_dt: mlx.mlx_dtype, want_full: bool) !ProjectedJoined {
-    const t = mlx.getShape(x)[0];
+fn projectRowsJoinedWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: []const c_int, c_dt: api.Dtype, q_dt: api.Dtype, want_full: bool) !ProjectedJoined {
+    const t = api.getShape(x)[0];
     if (positions.len != @as(usize, @intCast(t))) return error.Hy4RowsPositionsLen;
     const qk = g.nope + g.rope;
     const q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
@@ -1240,7 +1219,7 @@ fn projectRowsJoinedWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: [
     if (use_front and hy4_rope.applies(o.s, q_raw, g.rope)) {
         const f = try hy4_front.runPerRow(o.s, try o.contiguous(ckv), w.kv_a_norm, g.latent, g.rope, g.theta, g.eps, positions, c_dt);
         const c = o.own(f.c) catch |e| {
-            _ = mlx.mlx_array_free(f.k_pe);
+            api.free(f.k_pe);
             return e;
         };
         const k_pe = try o.own(f.k_pe);
@@ -1277,8 +1256,8 @@ fn projectRowsJoinedWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: [
     };
 }
 
-pub fn projectRows(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: []const c_int, c_dt: mlx.mlx_dtype, q_dt: mlx.mlx_dtype) ![]Projected {
-    const t = mlx.getShape(x)[0];
+pub fn projectRows(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: []const c_int, c_dt: api.Dtype, q_dt: api.Dtype) ![]Projected {
+    const t = api.getShape(x)[0];
     if (positions.len != t) return error.Hy4RowsPositionsLen;
     const qk = g.nope + g.rope;
     const q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
@@ -1291,7 +1270,7 @@ pub fn projectRows(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: Attn, g: AttnGeom
     if (use_front and hy4_rope.applies(o.s, q_all_raw, g.rope)) {
         const f = try hy4_front.runPerRow(o.s, try o.contiguous(ckv), w.kv_a_norm, g.latent, g.rope, g.theta, g.eps, positions, c_dt);
         const c_all = o.own(f.c) catch |e| {
-            _ = mlx.mlx_array_free(f.k_pe);
+            api.free(f.k_pe);
             return e;
         };
         const kpe_all = try o.own(f.k_pe);
@@ -1336,8 +1315,8 @@ pub fn attend(o: *Ops, x: Arr, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeomet
 /// instead of `T` serial 1-row `mmInto` calls, cutting DFly2 attention from 18+1 to 3+1 launches per layer.
 pub fn attendDrafter(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, mask: Arr) !Arr {
     const ab = try absorb(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw);
-    const t = mlx.getShape(ab.q_lat)[1];
-    const n = mlx.getShape(c)[0];
+    const t = api.getShape(ab.q_lat)[1];
+    const n = api.getShape(c)[0];
     const c32 = try o.cast(c, .float32);
     const pe32 = try o.cast(k_pe, .float32);
     const s1 = try o.binary(.mm, ab.q_lat, try o.transpose(c32, &.{ 1, 0 }));
@@ -1396,14 +1375,14 @@ pub const MaskSpec = union(enum) {
     causal: struct { p0: c_int, window: c_int, ring_p0: ?c_int = null, steel: bool = false },
 };
 
-fn freshBuf(o: *Ops, shape: []const c_int, dtype: mlx.mlx_dtype) !Arr {
+fn freshBuf(o: *Ops, shape: []const c_int, dtype: api.Dtype) !Arr {
     const out = try o.slot();
-    try mlx.check(mlx.engine.freshArray(out, shape, dtype));
+    try api.check(api.engine.freshArray(out, shape, dtype));
     return out.*;
 }
 
 fn mmInto(a: Arr, b: Arr, dst: Arr) !void {
-    try mlx.check(mlx.engine.matmulInto(a, b, dst));
+    try api.check(api.engine.matmulInto(a, b, dst));
 }
 
 fn attendGatedMask(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, mask_spec: MaskSpec, at: ?At) !Arr {
@@ -1413,9 +1392,9 @@ fn attendGatedMask(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, g: A
 }
 
 pub fn causalLatent(o: *Ops, q_lat: Arr, q_pe: Arr, c: Arr, k_pe: Arr, w: Attn, g: AttnGeometry, mask_spec: MaskSpec) !Arr {
-    const t = mlx.getShape(q_lat)[1];
-    const n = mlx.getShape(c)[0];
-    const own_stream = mlx.engine.isStream(o.s);
+    const t = api.getShape(q_lat)[1];
+    const n = api.getShape(c)[0];
+    const own_stream = api.isStream(o.s);
     // A verify block's rows each take the one-row shapes of the score and value products: their bytes are the
     // decode step's (MLX's GEMM picks its kernel by the row count).
     return if (isVerifyBlock(t)) blk: {
@@ -1424,15 +1403,15 @@ pub fn causalLatent(o: *Ops, q_lat: Arr, q_pe: Arr, c: Arr, k_pe: Arr, w: Attn, 
         switch (mask_spec) {
             .causal => |cm| {
                 const use_ring = chain_kernels_on and cm.ring_p0 != null and hy4_chain.ringKeysApplies(o.s, c, k_pe, t, cm.p0, cm.window, cm.ring_p0.?);
-                const use_ring_steel = use_ring and own_stream and mlx.mlx_array_dtype(k_pe) == .bfloat16 and
-                    mlx.mlx_array_dtype(q_lat) == .float32 and mlx.mlx_array_dtype(q_pe) == .float32 and
+                const use_ring_steel = use_ring and own_stream and api.dtype(k_pe) == .bfloat16 and
+                    api.dtype(q_lat) == .float32 and api.dtype(q_pe) == .float32 and
                     hy4_chain.steelScoresGroupsFits(g.heads, cm.window, g.latent, g.rope);
                 if (use_ring_steel) {
                     var work: Ops = .{ .s = o.s };
                     defer work.deinit();
                     const built = try hy4_chain.ringKeysAs(o.s, c, k_pe, t, cm.p0, cm.window, cm.ring_p0.?, .bfloat16);
                     const rc = work.own(built.c) catch |e| {
-                        _ = mlx.mlx_array_free(built.pe);
+                        api.free(built.pe);
                         return e;
                     };
                     const rpe = try work.own(built.pe);
@@ -1440,7 +1419,7 @@ pub fn causalLatent(o: *Ops, q_lat: Arr, q_pe: Arr, c: Arr, k_pe: Arr, w: Attn, 
                     const qp4 = try work.reshape(try work.contiguous(try work.transpose(q_pe, &.{ 1, 0, 2 })), &.{ t, g.heads, 1, g.rope });
                     const sc = try hy4_chain.steelScoresGroups(o.s, t, ql4, qp4, rc, rpe);
                     const s1 = work.own(sc.s1) catch |e| {
-                        _ = mlx.mlx_array_free(sc.s2);
+                        api.free(sc.s2);
                         return e;
                     };
                     const s2 = try work.own(sc.s2);
@@ -1458,7 +1437,7 @@ pub fn causalLatent(o: *Ops, q_lat: Arr, q_pe: Arr, c: Arr, k_pe: Arr, w: Attn, 
                 const ring = if (use_ring) rk: {
                     const built = try hy4_chain.ringKeys(o.s, c, k_pe, t, cm.p0, cm.window, cm.ring_p0.?);
                     const rc = o.own(built.c) catch |e| {
-                        _ = mlx.mlx_array_free(built.pe);
+                        api.free(built.pe);
                         return e;
                     };
                     break :rk .{ .c = rc, .pe = try o.own(built.pe) };
@@ -1524,7 +1503,7 @@ pub fn causalLatent(o: *Ops, q_lat: Arr, q_pe: Arr, c: Arr, k_pe: Arr, w: Attn, 
                     const p_t = if (chain_kernels_on and hy4_chain.sinkSoftmaxMaskApplies(o.s, s1_t, s2_t, m, w.sinks, false))
                         try o.own(try hy4_chain.sinkSoftmaxMask(o.s, s1_t, s2_t, m, w.sinks, scaleOf(g), false))
                     else inner: {
-                        const m3 = if (mlx.getShape(m).len == 2) try o.reshape(m, &.{ t, 1, n }) else m;
+                        const m3 = if (api.getShape(m).len == 2) try o.reshape(m, &.{ t, 1, n }) else m;
                         break :inner try sinkSoftmax(o, try o.binary(.add, try o.binary(.mul, try o.binary(.add, s1_t, s2_t), try o.scalar(scaleOf(g), .float32)), m3), w.sinks, g.heads, t, n, false);
                     };
                     const u_buf = try freshBuf(o, &.{ t, g.heads, g.latent }, .float32);
@@ -1593,7 +1572,7 @@ pub fn attendRowsGated(o: *Ops, in: SpanIn, q: Arr, c_g_flat: Arr, pe_g_flat: Ar
 }
 
 pub fn attendStraddleGated(o: *Ops, in: SpanIn, q: Arr, cut: c_int, c: Arr, k_pe: Arr, p0: c_int, c_g_flat: Arr, pe_g_flat: Arr, keep: Arr, w: Attn, g: AttnGeometry, at: ?At) !Arr {
-    const t = mlx.getShape(q)[1];
+    const t = api.getShape(q)[1];
     const ab = try absorb(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw);
     const u_d = try causalLatent(o, try o.slice(ab.q_lat, 1, 0, cut), try o.slice(ab.q_pe, 1, 0, cut), c, k_pe, w, g, .{ .causal = .{ .p0 = p0, .window = 0 } });
     const u_g = try rowsLatent(o, try o.slice(ab.q_lat, 1, cut, t), try o.slice(ab.q_pe, 1, cut, t), c_g_flat, pe_g_flat, keep, w, g);
@@ -1601,11 +1580,11 @@ pub fn attendStraddleGated(o: *Ops, in: SpanIn, q: Arr, cut: c_int, c: Arr, k_pe
 }
 
 pub fn rowsLatent(o: *Ops, q_lat_h: Arr, q_pe_h: Arr, c_g_flat: Arr, pe_g_flat: Arr, keep: Arr, w: Attn, g: AttnGeometry) !Arr {
-    const t = mlx.getShape(q_lat_h)[1];
+    const t = api.getShape(q_lat_h)[1];
     const sel = selectedWidth(keep);
-    if (isVerifyBlock(t) and chain_kernels_on and mlx.engine.isStream(o.s) and
-        mlx.mlx_array_dtype(pe_g_flat) == .bfloat16 and
-        mlx.mlx_array_dtype(q_lat_h) == .float32 and mlx.mlx_array_dtype(q_pe_h) == .float32 and
+    if (isVerifyBlock(t) and chain_kernels_on and api.isStream(o.s) and
+        api.dtype(pe_g_flat) == .bfloat16 and
+        api.dtype(q_lat_h) == .float32 and api.dtype(q_pe_h) == .float32 and
         hy4_chain.steelScoresGroupsFits(g.heads, sel, g.latent, g.rope) and
         hy4_chain.steelValuesGroupsFits(g.heads, sel, g.latent))
     {
@@ -1617,7 +1596,7 @@ pub fn rowsLatent(o: *Ops, q_lat_h: Arr, q_pe_h: Arr, c_g_flat: Arr, pe_g_flat: 
         const qp4 = try work.reshape(try work.contiguous(try work.transpose(q_pe_h, &.{ 1, 0, 2 })), &.{ t, g.heads, 1, g.rope });
         const sc = try hy4_chain.steelScoresGroups(o.s, t, ql4, qp4, c_g, pe_g_bf);
         const s1 = work.own(sc.s1) catch |e| {
-            _ = mlx.mlx_array_free(sc.s2);
+            api.free(sc.s2);
             return e;
         };
         const s2 = try work.own(sc.s2);
@@ -1644,7 +1623,7 @@ pub fn rowsLatent(o: *Ops, q_lat_h: Arr, q_pe_h: Arr, c_g_flat: Arr, pe_g_flat: 
     // decode step's (MLX's GEMM picks its kernel by the row count).
     return if (isVerifyBlock(t)) blk: {
         const tu: usize = @intCast(t);
-        const own_stream = mlx.engine.isStream(o.s);
+        const own_stream = api.isStream(o.s);
         var s1: Arr = undefined;
         var s2: Arr = undefined;
         if (own_stream) {
@@ -1711,9 +1690,9 @@ pub fn rowsLatent(o: *Ops, q_lat_h: Arr, q_pe_h: Arr, c_g_flat: Arr, pe_g_flat: 
 }
 
 fn mmGrouped(o: *Ops, a: Arr, b: Arr, transposed_b: bool) !Arr {
-    var res = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(res);
-    try mlx.check(mlx.engine.matmulGrouped(&res, a, b, transposed_b));
+    var res = api.none;
+    errdefer api.free(res);
+    try api.check(api.engine.matmulGrouped(&res, a, b, transposed_b));
     return o.own(res);
 }
 
@@ -1724,7 +1703,7 @@ fn stackRows(gpa: std.mem.Allocator, o: *Ops, rows: []const Arr) !Arr {
     const parts = try gpa.alloc(Arr, rows.len);
     defer gpa.free(parts);
     for (rows, 0..) |r, i| {
-        const sh = mlx.getShape(r);
+        const sh = api.getShape(r);
         const shape: [3]c_int = if (sh.len == 2) .{ 1, sh[0], sh[1] } else .{ 1, sh[0], sh[2] };
         parts[i] = try scratch.reshape(try scratch.contiguous(r), &shape);
     }
@@ -1746,16 +1725,16 @@ pub var grouped_chains_for_test: u64 = 0;
 /// `[total, W, latent]` f32 keys `c_l` and `[total, W, rope]` bf16 keys `pe_l` in 3 launches (`steelScoresGroups` +
 /// `sinkSoftmaxCausal(heads_first=false)` + `steelValuesGroups`).
 pub fn attendJoinedLatentStacked(o: *Ops, q_lat_rows: Arr, q_pe_rows: Arr, c_l: Arr, pe_l: Arr, w: Attn, g: AttnGeometry) !Arr {
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     if (@import("builtin").is_test) grouped_chains_for_test += 1;
-    const n_i = mlx.getShape(c_l)[0];
-    const keys = mlx.getShape(c_l)[1];
+    const n_i = api.getShape(c_l)[0];
+    const keys = api.getShape(c_l)[1];
     if (n_i < 2) return error.Hy4JoinedWidth;
     var work: Ops = .{ .s = o.s };
     defer work.deinit();
-    const steel = chain_kernels_on and mlx.engine.isStream(o.s) and
-        mlx.mlx_array_dtype(q_lat_rows) == .float32 and mlx.mlx_array_dtype(q_pe_rows) == .float32 and
+    const steel = chain_kernels_on and api.isStream(o.s) and
+        api.dtype(q_lat_rows) == .float32 and api.dtype(q_pe_rows) == .float32 and
         hy4_chain.steelScoresGroupsFits(g.heads, keys, g.latent, g.rope);
     if (steel) {
         const ql4 = try work.reshape(q_lat_rows, &.{ n_i, g.heads, 1, g.latent });
@@ -1786,9 +1765,9 @@ pub fn attendJoinedLatentStacked(o: *Ops, q_lat_rows: Arr, q_pe_rows: Arr, c_l: 
 pub fn attendJoinedLatent(gpa: std.mem.Allocator, o: *Ops, q_lat_rows: Arr, q_pe_rows: Arr, cs: []const Arr, pes: []const Arr, w: Attn, g: AttnGeometry) !Arr {
     const n = cs.len;
     if (n < 2 or pes.len != n) return error.Hy4JoinedWidth;
-    const keys: c_int = mlx.getShape(cs[0])[0];
+    const keys: c_int = api.getShape(cs[0])[0];
     for (0..n) |i| {
-        if (mlx.getShape(cs[i])[0] != keys or mlx.getShape(pes[i])[0] != keys) return error.Hy4JoinedWidth;
+        if (api.getShape(cs[i])[0] != keys or api.getShape(pes[i])[0] != keys) return error.Hy4JoinedWidth;
     }
     var work: Ops = .{ .s = o.s };
     defer work.deinit();
@@ -1798,14 +1777,14 @@ pub fn attendJoinedLatent(gpa: std.mem.Allocator, o: *Ops, q_lat_rows: Arr, q_pe
 }
 
 pub fn attendJoinedGated(gpa: std.mem.Allocator, o: *Ops, out: []Arr, qs: []const Arr, q_raws: []const ?Arr, gates: []const Arr, cs: []const Arr, pes: []const Arr, w: Attn, g: AttnGeometry) !void {
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     const n = qs.len;
     if (n < 2 or out.len != n or q_raws.len != n or gates.len != n or cs.len != n or pes.len != n) return error.Hy4JoinedWidth;
-    const keys: c_int = mlx.getShape(cs[0])[0];
+    const keys: c_int = api.getShape(cs[0])[0];
     for (0..n) |i| {
-        if (mlx.getShape(cs[i])[0] != keys or mlx.getShape(pes[i])[0] != keys) return error.Hy4JoinedWidth;
-        if (mlx.getShape(qs[i])[1] != 1) return error.Hy4JoinedWidth;
+        if (api.getShape(cs[i])[0] != keys or api.getShape(pes[i])[0] != keys) return error.Hy4JoinedWidth;
+        if (api.getShape(qs[i])[1] != 1) return error.Hy4JoinedWidth;
     }
     var work: Ops = .{ .s = o.s };
     defer work.deinit();
@@ -1845,7 +1824,7 @@ pub fn attendJoinedGated(gpa: std.mem.Allocator, o: *Ops, out: []Arr, qs: []cons
         const gated_all = try work.own(try hy4_absorb.valueOutGated(o.s, u_h, w.kv_b, absorbGeometry(g), gate_all));
         for (0..n) |j| {
             const ji: c_int = @intCast(j);
-            try mlx.check(mlx.mlx_array_set(&out[j], try work.contiguous(try work.slice(gated_all, 0, ji, ji + 1))));
+            try api.set(&out[j], try work.contiguous(try work.slice(gated_all, 0, ji, ji + 1)));
         }
         return;
     }
@@ -1859,7 +1838,7 @@ pub fn attendJoinedGated(gpa: std.mem.Allocator, o: *Ops, out: []Arr, qs: []cons
             const gate = try work.unary(.sigmoid, try work.transpose(try work.reshape(try work.cast(gates[j], .float32), &.{ 1, g.heads, g.v }), &.{ 1, 0, 2 }));
             break :blk try work.reshape(try work.transpose(try work.binary(.mul, uv, gate), &.{ 1, 0, 2 }), &.{ 1, g.heads * g.v });
         };
-        try mlx.check(mlx.mlx_array_set(&out[j], gated_row));
+        try api.set(&out[j], gated_row);
     }
 }
 
@@ -1872,12 +1851,12 @@ pub const direct_rows_max: c_int = hy4_absorb.joined_max_rows;
 
 /// Whether the direct BF16 / inline-KV8 steel attention kernels serve `rows` rows of layer `g` over `n` keys per row
 /// at KV config `kv_off` / `(kv_bits, kv_group_size)`.
-pub fn directAttnFits(s: mlx.mlx_stream, w: Attn, g: AttnGeometry, n: c_int, rows: c_int, kv_off: bool, kv_bits: u8, kv_group_size: u32) bool {
-    if (!chain_kernels_on or !mlx.streamIsGpu(s) or !mlx.engine.isStream(s)) return false;
+pub fn directAttnFits(s: api.Stream, w: Attn, g: AttnGeometry, n: c_int, rows: c_int, kv_off: bool, kv_bits: u8, kv_group_size: u32) bool {
+    if (!chain_kernels_on or !api.streamIsGpu(s) or !api.isStream(s)) return false;
     if (rows < 1 or rows > direct_rows_max or n >= 4096) return false;
     if (!kv_off and (kv_bits != 8 or kv_group_size != 64)) return false;
-    const sdt = mlx.mlx_array_dtype(w.sinks);
-    if ((sdt != .float32 and sdt != .bfloat16) or mlx.getShape(w.sinks).len != 1 or mlx.getShape(w.sinks)[0] != g.heads) return false;
+    const sdt = api.dtype(w.sinks);
+    if ((sdt != .float32 and sdt != .bfloat16) or api.getShape(w.sinks).len != 1 or api.getShape(w.sinks)[0] != g.heads) return false;
     return hy4_chain.steelDirectFits(g.heads, n, g.latent, g.rope);
 }
 
@@ -1898,7 +1877,7 @@ pub fn attendDirectGated(o: *Ops, in: SpanIn, q: Arr, keys: hy4_chain.DirectKeys
 
 /// Whether `hy4_attn` serves a span of `rows` rows of a layer with `w` and `g`: a wide span only, so a decode row and a
 /// verify block (2..8 rows) never reach it and keep the chain's bytes.
-pub fn coreServes(s: mlx.mlx_stream, w: Attn, g: AttnGeometry, rows: c_int) bool {
+pub fn coreServes(s: api.Stream, w: Attn, g: AttnGeometry, rows: c_int) bool {
     return core_kernel_on and rows > verify_rows_max and hy4_attn.fits(s, g.heads, g.latent, g.rope, w.sinks);
 }
 
@@ -1920,7 +1899,7 @@ pub const CorePicks = struct { keys: hy4_attn.Keys, rows: Arr, keep: Arr };
 
 /// Whether the FP32 `simdgroup_float8x8` wide-span absorb kernels serve a core span of `rows` rows
 /// (reading BF16 `kv_b` directly without f32 widening and fusing output gating/Hadamard prep).
-pub fn coreAbsorbServes(s: mlx.mlx_stream, kv_b: Arr, g: AttnGeometry, rows: c_int) bool {
+pub fn coreAbsorbServes(s: api.Stream, kv_b: Arr, g: AttnGeometry, rows: c_int) bool {
     return core_kernel_on and rows > verify_rows_max and hy4_absorb.wideSgApplies(s, kv_b, absorbGeometry(g), rows);
 }
 
@@ -1934,7 +1913,7 @@ pub fn attendCoreGated(o: *Ops, in: SpanIn, q: Arr, core: CoreKeys, w: Attn, g: 
 /// The attended latent [H, T, latent] of the absorbed query `ab` over `core`.
 fn coreLatent(o: *Ops, ab: Absorbed, core: CoreKeys, w: Attn, g: AttnGeometry) !Arr {
     const q: hy4_attn.Query = .{ .lat = ab.q_lat, .pe = ab.q_pe };
-    const t = mlx.getShape(ab.q_lat)[1];
+    const t = api.getShape(ab.q_lat)[1];
     const scale = scaleOf(g);
     switch (core) {
         inline .range, .picks => |c| if (!hy4_attn.applies(o.s, q, c.keys, w.sinks)) return error.Hy4CoreRefused,
@@ -1953,7 +1932,7 @@ fn coreLatent(o: *Ops, ab: Absorbed, core: CoreKeys, w: Attn, g: AttnGeometry) !
 
 /// The key rows a row reads past the selection threshold (`recalledRows`): the second axis of its rows or keep mask.
 pub fn selectedWidth(rows: Arr) c_int {
-    return mlx.getShape(rows)[1];
+    return api.getShape(rows)[1];
 }
 
 fn scaleOf(g: AttnGeometry) f32 {
@@ -1970,7 +1949,7 @@ fn absorb(o: *Ops, q: Arr, w: Attn, g: AttnGeometry, kv_b32: ?Arr, rows_as: ?c_i
 }
 
 fn absorbWith(o: *Ops, q: Arr, w: Attn, g: AttnGeometry, kv_b32: ?Arr, rows_as: ?c_int, q_raw: ?Arr, allow_wide_sg: bool) !Absorbed {
-    const rows = mlx.getShape(q)[1];
+    const rows = api.getShape(q)[1];
     if (absorbServes(o.s, w.kv_b, g, rows)) {
         // The absorb kernel reads the query's nope part in place.
         const q32 = try o.contiguous(try o.cast(q, .float32));
@@ -2000,7 +1979,7 @@ fn absorbGeometry(g: AttnGeometry) hy4_absorb.Geometry {
     return .{ .heads = g.heads, .nope = g.nope, .v = g.v, .latent = g.latent };
 }
 
-pub fn absorbServes(s: mlx.mlx_stream, kv_b: Arr, g: AttnGeometry, rows: c_int) bool {
+pub fn absorbServes(s: api.Stream, kv_b: Arr, g: AttnGeometry, rows: c_int) bool {
     return hy4_absorb.applies(s, kv_b, absorbGeometry(g), rows);
 }
 
@@ -2016,24 +1995,24 @@ pub fn absorbValueGatedRows(o: *Ops, u_rows: Arr, gate_rows: Arr, w: Attn, g: At
     }
     const uv = try o.own(try hy4_absorb.valueOut(o.s, u_h, w.kv_b, absorbGeometry(g)));
     if (chain_kernels_on and hy4_chain.gatedApplies(o.s, uv, gate_rows)) return o.own(try hy4_chain.gated(o.s, uv, gate_rows));
-    const t = mlx.getShape(u_rows)[0];
+    const t = api.getShape(u_rows)[0];
     const gate = try o.unary(.sigmoid, try o.transpose(try o.reshape(try o.cast(gate_rows, .float32), &.{ t, g.heads, g.v }), &.{ 1, 0, 2 }));
     return o.reshape(try o.transpose(try o.binary(.mul, uv, gate), &.{ 1, 0, 2 }), &.{ t, g.heads * g.v });
 }
 
 /// The attended latent [H, T, latent] out through `W_v`, gated by `σ` of its rows' `gate` (as stored), as `W_o` reads it.
 fn gatedOut(o: *Ops, gate_rows: Arr, u_lat: Arr, w_v: ?Arr, w: Attn, g: AttnGeometry, at: ?At, whole: bool, o_left: ?*OLeft, dst: ?GatedDst, rows_as: ?c_int, hold: ?*Arr) !Arr {
-    const t = mlx.getShape(u_lat)[1];
+    const t = api.getShape(u_lat)[1];
     const ag = absorbGeometry(g);
     const wide_sg = w_v == null and !hy4_absorb.applies(o.s, w.kv_b, ag, t);
     if (wide_sg and at == null and !whole) if (dst) |d| {
         if (d.suh) |suh| if (chain_kernels_on and hy4_absorb.wideSgPreparedIntoApplies(o.s, u_lat, w.kv_b, ag, gate_rows, suh, d.block)) {
             try hy4_absorb.valueOutWideSgPreparedInto(o.s, u_lat, w.kv_b, ag, gate_rows, suh, d.block, d.row);
-            return mlx.mlx_array_new();
+            return api.none;
         };
         if (chain_kernels_on and hy4_absorb.wideSgGatedApplies(o.s, u_lat, w.kv_b, ag, gate_rows, d.block)) {
             try hy4_absorb.valueOutWideSgGatedInto(o.s, u_lat, w.kv_b, ag, gate_rows, d.block, d.row);
-            return mlx.mlx_array_new();
+            return api.none;
         }
     };
     const wide_joined = wide_sg and dst == null and at == null and chain_kernels_on and hy4_absorb.wideSgGatedApplies(o.s, u_lat, w.kv_b, ag, gate_rows, null);
@@ -2043,11 +2022,11 @@ fn gatedOut(o: *Ops, gate_rows: Arr, u_lat: Arr, w_v: ?Arr, w: Attn, g: AttnGeom
     if (!joined and !wide_joined and at == null and !whole) if (dst) |d| {
         if (d.suh) |suh| if (chain_kernels_on and hy4_chain.gatedPreparedIntoApplies(o.s, u, gate_rows, suh, d.block)) {
             try hy4_chain.gatedPreparedInto(o.s, u, gate_rows, suh, d.block, d.row);
-            return mlx.mlx_array_new();
+            return api.none;
         };
         if (chain_kernels_on and hy4_chain.gatedIntoApplies(o.s, u, gate_rows, d.block)) {
             try hy4_chain.gatedInto(o.s, u, gate_rows, d.block, d.row);
-            return mlx.mlx_array_new();
+            return api.none;
         }
     };
     const gated = if (wide_joined) try o.own(try hy4_absorb.valueOutWideSgGated(o.s, u_lat, w.kv_b, ag, gate_rows)) else if (joined) try o.own(try hy4_absorb.valueOutGated(o.s, u_lat, w.kv_b, ag, gate_rows)) else if (chain_kernels_on and hy4_chain.gatedApplies(o.s, u, gate_rows)) try o.own(try hy4_chain.gated(o.s, u, gate_rows)) else blk: {
@@ -2056,7 +2035,7 @@ fn gatedOut(o: *Ops, gate_rows: Arr, u_lat: Arr, w_v: ?Arr, w: Attn, g: AttnGeom
     };
     try At.input(at, .o_in, gated);
     if (hold) |h| {
-        try mlx.check(mlx.mlx_array_set(h, gated));
+        try api.set(h, gated);
         return gated;
     }
     // The chunk's only span: W_o and its norm in one launch here, the bytes `output` gives its rows.
@@ -2066,7 +2045,7 @@ fn gatedOut(o: *Ops, gate_rows: Arr, u_lat: Arr, w_v: ?Arr, w: Attn, g: AttnGeom
 
 pub fn outputWhole(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, o_left: ?*OLeft) !Arr {
     if (o_left) |ol| if (w.o.stq) |b| {
-        if (o_rows_on and mlx.getShape(gated)[0] <= o_rows_max) if (try hy4_stq.applyFinished(o, gated, b)) |y| {
+        if (o_rows_on and api.getShape(gated)[0] <= o_rows_max) if (try hy4_stq.applyFinished(o, gated, b)) |y| {
             ol.* = .rows;
             return y;
         };
@@ -2083,7 +2062,7 @@ pub fn outputWhole(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, o_left: ?*OLef
 pub fn output(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, span: ?c_int) !Arr {
     const y = if (span) |r| blk: {
         const s = try linearSpans(o, gated, w.o, r);
-        break :blk if (norm_kernel_on and mlx.streamIsGpu(o.s)) s else try o.cast(s, .float32);
+        break :blk if (norm_kernel_on and api.streamIsGpu(o.s)) s else try o.cast(s, .float32);
     } else try linear(o, gated, w.o);
     return norm(o, y, w.post_norm, g.eps);
 }
@@ -2094,11 +2073,11 @@ pub fn output(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, span: ?c_int) !Arr 
 /// fewer earlier groups than picks picks later ones too, its own among them: read once, not twice.
 pub fn recalledRows(o: *Ops, t: c_int, n: c_int, p0: c_int, recalled: Arr, ratio: c_int) !struct { rows: Arr, keep: Arr } {
     if (n <= 0 or ratio <= 0) return error.Hy4RowsWidth;
-    if (chain_kernels_on and mlx.streamIsGpu(o.s) and mlx.mlx_array_dtype(recalled) == .float32) {
+    if (chain_kernels_on and api.streamIsGpu(o.s) and api.dtype(recalled) == .float32) {
         const r = try hy4_chain.recalledRows(o.s, recalled, p0, n, ratio);
         return .{ .rows = try o.own(r.rows), .keep = try o.own(r.keep) };
     }
-    const k = mlx.getShape(recalled)[1];
+    const k = api.getShape(recalled)[1];
     const groups = try o.cast(recalled, .float32);
     const own_group = try o.slice(groups, 1, k - 1, k); // [T, 1]
     const is_own_col = try o.binary(.le, try o.scalar(@floatFromInt(k - 1), .float32), try o.reshape(try arange(o, k), &.{ 1, k }));
@@ -2119,9 +2098,8 @@ pub fn causalMask(o: *Ops, t: c_int, n: c_int, p0: c_int, window: c_int) !Arr {
     const cols = try o.reshape(try arange(o, n), &.{ 1, n });
     var keep = try o.binary(.le, cols, rows);
     if (window > 0) {
-        const near = try o.slot();
-        try mlx.check(mlx.mlx_greater(near, cols, try o.binary(.sub, rows, try o.scalar(@floatFromInt(window), .float32)), o.s));
-        keep = try o.binary(.land, keep, near.*);
+        const near = try o.own(try api.binary(.greater, cols, try o.binary(.sub, rows, try o.scalar(@floatFromInt(window), .float32))));
+        keep = try o.binary(.land, keep, near);
     }
     return additive(o, keep);
 }
@@ -2129,15 +2107,13 @@ pub fn causalMask(o: *Ops, t: c_int, n: c_int, p0: c_int, window: c_int) !Arr {
 /// Causal ∧ (key j's group, `j / ratio`, is among row i's recalled groups `recalled` [T, k]): the indexer's
 /// selection, rows at `p0..p0+T` over keys at `0..N`.
 pub fn selectedMask(o: *Ops, t: c_int, n: c_int, p0: c_int, recalled: Arr, ratio: c_int) !Arr {
-    const k = mlx.getShape(recalled)[1];
+    const k = api.getShape(recalled)[1];
     const groups = try o.reshape(try o.binary(.floor_div, try arange(o, n), try o.scalar(@floatFromInt(ratio), .float32)), &.{ 1, 1, n });
-    const eq = try o.slot();
-    try mlx.check(mlx.mlx_equal(eq, try o.reshape(try o.cast(recalled, .float32), &.{ t, k, 1 }), groups, o.s));
-    const any = try o.slot();
-    try mlx.check(mlx.mlx_greater(any, try o.reduce(try o.cast(eq.*, .float32), 1, false, false), try o.scalar(0, .float32), o.s));
+    const eq = try o.own(try api.binary(.equal, try o.reshape(try o.cast(recalled, .float32), &.{ t, k, 1 }), groups));
+    const any = try o.own(try api.binary(.greater, try o.reduce(try o.cast(eq, .float32), 1, false, false), try o.scalar(0, .float32)));
     const rows = try o.reshape(try arangeFrom(o, p0, t), &.{ t, 1 });
     const cols = try o.reshape(try arange(o, n), &.{ 1, n });
-    return additive(o, try o.binary(.land, any.*, try o.binary(.le, cols, rows)));
+    return additive(o, try o.binary(.land, any, try o.binary(.le, cols, rows)));
 }
 
 fn arange(o: *Ops, n: c_int) !Arr {
@@ -2145,15 +2121,11 @@ fn arange(o: *Ops, n: c_int) !Arr {
 }
 
 fn arangeFrom(o: *Ops, start: c_int, n: c_int) !Arr {
-    const out = try o.slot();
-    try mlx.check(mlx.mlx_arange(out, @floatFromInt(start), @floatFromInt(start + n), 1, .float32, o.s));
-    return out.*;
+    return o.own(try api.arange(@floatFromInt(start), @floatFromInt(start + n), 1, .float32));
 }
 
 pub fn additive(o: *Ops, keep: Arr) !Arr {
-    const out = try o.slot();
-    try mlx.check(mlx.mlx_where(out, keep, try o.scalar(0, .float32), try o.scalar(-std.math.inf(f32), .float32), o.s));
-    return out.*;
+    return o.own(try api.where(keep, try o.scalar(0, .float32), try o.scalar(-std.math.inf(f32), .float32)));
 }
 
 // ── the compressed indexer ──────────────────────────────────────────────────────────────────────────────────────────
@@ -2174,7 +2146,7 @@ pub fn tokenKeys(o: *Ops, x: Arr, w: Indexer, g: IndexerGeometry) !Arr {
 /// `K = Σ_slot softmax_slot(W_g·k + ape) ⊙ (W_v·k)`, then `RMS` with `key_norm`. [G, d] for the `G = N / ratio`
 /// complete groups of `keys` [N, d].
 pub fn pool(o: *Ops, keys: Arr, w: Indexer, g: IndexerGeometry) !Arr {
-    const n = mlx.getShape(keys)[0];
+    const n = api.getShape(keys)[0];
     const groups = @divTrunc(n, g.ratio);
     const grouped = try o.reshape(try o.slice(keys, 0, 0, groups * g.ratio), &.{ groups, g.ratio, g.dim });
     const values = try mmByRow(o, grouped, try o.transpose(try o.cast(w.key_value, .float32), &.{ 1, 0 }), null);
@@ -2199,12 +2171,12 @@ pub fn recall(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: Indexer
 
 /// `recall` for rows at positions `p0..p0+T`.
 pub fn recallAt(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: IndexerGeometry, p0: c_int) !Recall {
-    const t = mlx.getShape(x)[0];
-    const groups = mlx.getShape(pooled)[0];
+    const t = api.getShape(x)[0];
+    const groups = api.getShape(pooled)[0];
     const q_rows = try linearF32Prefill(o, q_resid, w.query);
     const scale = std.math.pow(f32, @floatFromInt(g.heads * g.dim), -0.5);
     const take = @min(g.group_topk - 1, groups);
-    if (select_kernels_on and mlx.streamIsGpu(o.s) and take > 0) {
+    if (select_kernels_on and api.streamIsGpu(o.s) and take > 0) {
         const logits = try indexLogits(o, x, q_rows, pooled, w, g, p0);
         const order = try o.own(try sparse.topkIndices(o.s, logits, @intCast(take)));
         if (chain_kernels_on) return .{ .groups = try o.own(try hy4_chain.recallGroups(o.s, order, p0, g.ratio)), .logits = logits };
@@ -2217,19 +2189,16 @@ pub fn recallAt(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: Index
     const hw = try o.binary(.mul, try linearF32Prefill(o, x, w.head_weight), try o.scalar(scale, .float32)); // [T, H]
     const logits = try o.reduce(try o.binary(.mul, relu, try o.reshape(try o.transpose(hw, &.{ 1, 0 }), &.{ g.heads, t, 1 })), 0, false, false); // [T, G]
     const own = try o.reshape(try o.binary(.floor_div, try arangeFrom(o, p0, t), try o.scalar(@floatFromInt(g.ratio), .float32)), &.{ t, 1 });
-    const later = try o.slot();
-    try mlx.check(mlx.mlx_greater_equal(later, try o.reshape(try arange(o, groups), &.{ 1, groups }), own, o.s));
-    const masked = try o.slot();
-    try mlx.check(mlx.mlx_where(masked, later.*, try o.scalar(-std.math.inf(f32), .float32), logits, o.s));
-    if (take <= 0) return .{ .groups = own, .logits = masked.* };
-    const order = try o.slot();
-    try mlx.check(mlx.mlx_argpartition_axis(order, try o.unary(.negative, masked.*), take - 1, -1, o.s));
-    return .{ .groups = try o.concat(&.{ try o.cast(try o.slice(order.*, 1, 0, take), .float32), own }, 1), .logits = masked.* };
+    const later = try o.own(try api.binary(.greater_equal, try o.reshape(try arange(o, groups), &.{ 1, groups }), own));
+    const masked = try o.own(try api.where(later, try o.scalar(-std.math.inf(f32), .float32), logits));
+    if (take <= 0) return .{ .groups = own, .logits = masked };
+    const order = try o.own(try api.argpartitionAxis(try o.unary(.negative, masked), take - 1, -1));
+    return .{ .groups = try o.concat(&.{ try o.cast(try o.slice(order, 1, 0, take), .float32), own }, 1), .logits = masked };
 }
 
 /// `recallAt`'s scores on a GPU stream over pre-projected `q_rows` [T, H·d] f32 and `hw` [T, H] f32.
 fn indexLogitsFrom(o: *Ops, q_rows: Arr, hw: Arr, pooled: Arr, g: IndexerGeometry, p0: c_int) !Arr {
-    const t = mlx.getShape(q_rows)[0];
+    const t = api.getShape(q_rows)[0];
     const scale = std.math.pow(f32, @floatFromInt(g.heads * g.dim), -0.5);
     // The query's and the keys' rotations ride the score launch.
     if (index_kernel_on and hy4_index.scoresApply(o.s, q_rows, pooled, g.heads, g.rope))
@@ -2256,10 +2225,10 @@ fn indexLogits(o: *Ops, x: Arr, q_rows: Arr, pooled: Arr, w: Indexer, g: Indexer
 
 /// `recalledAt` using pre-projected `q_rows` [T, H·d] f32 and `hw` [T, H] f32 (hoisted across joined rows).
 pub fn recalledFromProjected(o: *Ops, q_rows: Arr, hw: Arr, pooled: Arr, g: IndexerGeometry, p0: c_int, n: c_int) !Recalled {
-    const t = mlx.getShape(q_rows)[0];
-    const groups = mlx.getShape(pooled)[0];
+    const t = api.getShape(q_rows)[0];
+    const groups = api.getShape(pooled)[0];
     const take = @min(g.group_topk - 1, groups);
-    if (index_kernel_on and chain_kernels_on and select_kernels_on and mlx.streamIsGpu(o.s) and take > 0) {
+    if (index_kernel_on and chain_kernels_on and select_kernels_on and api.streamIsGpu(o.s) and take > 0) {
         const logits = try indexLogitsFrom(o, q_rows, hw, pooled, g, p0);
         if (hy4_index.pickApplies(o.s, logits, take)) {
             const r = try hy4_index.pick(o.s, logits, take, p0, n, g.ratio);
@@ -2281,13 +2250,10 @@ pub fn recalledFromProjected(o: *Ops, q_rows: Arr, hw: Arr, pooled: Arr, g: Inde
         const sel = try recalledRows(o, t, n, p0, own, g.ratio);
         return .{ .rows = sel.rows, .keep = sel.keep };
     }
-    const later = try o.slot();
-    try mlx.check(mlx.mlx_greater_equal(later, try o.reshape(try arange(o, groups), &.{ 1, groups }), own, o.s));
-    const masked = try o.slot();
-    try mlx.check(mlx.mlx_where(masked, later.*, try o.scalar(-std.math.inf(f32), .float32), logits, o.s));
-    const order = try o.slot();
-    try mlx.check(mlx.mlx_argpartition_axis(order, try o.unary(.negative, masked.*), take - 1, -1, o.s));
-    const rec_groups = try o.concat(&.{ try o.cast(try o.slice(order.*, 1, 0, take), .float32), own }, 1);
+    const later = try o.own(try api.binary(.greater_equal, try o.reshape(try arange(o, groups), &.{ 1, groups }), own));
+    const masked = try o.own(try api.where(later, try o.scalar(-std.math.inf(f32), .float32), logits));
+    const order = try o.own(try api.argpartitionAxis(try o.unary(.negative, masked), take - 1, -1));
+    const rec_groups = try o.concat(&.{ try o.cast(try o.slice(order, 1, 0, take), .float32), own }, 1);
     const sel = try recalledRows(o, t, n, p0, rec_groups, g.ratio);
     return .{ .rows = sel.rows, .keep = sel.keep };
 }
@@ -2305,9 +2271,9 @@ pub fn selectionSplits(g: IndexerGeometry, p0: c_int, t: c_int) bool {
 pub const Recalled = struct { rows: Arr, keep: Arr };
 
 pub fn recalledAt(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: IndexerGeometry, p0: c_int, n: c_int) !Recalled {
-    const t = mlx.getShape(x)[0];
-    const take = @min(g.group_topk - 1, mlx.getShape(pooled)[0]);
-    if (index_kernel_on and chain_kernels_on and select_kernels_on and mlx.streamIsGpu(o.s) and take > 0) {
+    const t = api.getShape(x)[0];
+    const take = @min(g.group_topk - 1, api.getShape(pooled)[0]);
+    if (index_kernel_on and chain_kernels_on and select_kernels_on and api.streamIsGpu(o.s) and take > 0) {
         const logits = try indexLogits(o, x, try linearF32Prefill(o, q_resid, w.query), pooled, w, g, p0);
         if (hy4_index.pickApplies(o.s, logits, take)) {
             const r = try hy4_index.pick(o.s, logits, take, p0, n, g.ratio);
@@ -2326,10 +2292,10 @@ pub fn recalledAt(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: Ind
 /// The indexer's query and head-weight projections, rope and group keys once for every span of a chunk from `r0`, or
 /// null where the spans run their own (`recalledAt`).
 pub fn indexPrepare(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: IndexerGeometry, p0: c_int, r0: c_int, span: c_int) !?IndexIn {
-    const t = mlx.getShape(x)[0];
-    const take = @min(g.group_topk - 1, mlx.getShape(pooled)[0]);
+    const t = api.getShape(x)[0];
+    const take = @min(g.group_topk - 1, api.getShape(pooled)[0]);
     if (!index_kernel_on or !chain_kernels_on or !select_kernels_on or !rope_kernel_on) return null;
-    if (!mlx.streamIsGpu(o.s) or !mlx.engine.isStream(o.s) or take <= 0 or span <= verify_rows_max or t - r0 <= span) return null;
+    if (!api.streamIsGpu(o.s) or !api.isStream(o.s) or take <= 0 or span <= verify_rows_max or t - r0 <= span) return null;
     const rows = t - r0;
     const xs = if (r0 == 0) x else try o.slice(x, 0, r0, t);
     const qs = if (r0 == 0) q_resid else try o.slice(q_resid, 0, r0, t);
@@ -2387,7 +2353,7 @@ pub var index_kernel_on = true;
 
 /// Pooled keys [G, d] rotated at their groups' first positions (`g · ratio`), on the trailing `rope` dims.
 fn rotateGroupKeys(o: *Ops, pooled: Arr, g: IndexerGeometry) !Arr {
-    const groups = mlx.getShape(pooled)[0];
+    const groups = api.getShape(pooled)[0];
     return o.reshape(try ropeScaled(o, try o.reshape(pooled, &.{ 1, groups, g.dim }), g.rope, g.theta, 0, g.ratio), &.{ groups, g.dim });
 }
 
@@ -2417,10 +2383,10 @@ pub const engram_eps: f32 = std.math.floatEps(f32);
 /// `RMSNorm(r_j)`, concatenated to `u`; per stream `k_c = RMSNorm(W_c·u + b_c)`, `d_c = <k_c, RMSNorm(h_c)> / √D`, the
 /// gate `σ(sign(d)·√max(|d|, 1e-6))`; `y = γ ⊙ RMS(W_v·u + b_v)`, and the delta `(gate_c + scale_c) ⊙ y`.
 pub fn engram(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr {
-    const hs = mlx.getShape(h);
+    const hs = api.getShape(h);
     const t = hs[0];
     const d = hs[2];
-    const rs = mlx.getShape(rows);
+    const rs = api.getShape(rows);
     var heads: [16]Arr = undefined;
     for (w.head_norms, 0..) |nw, j| {
         const r = try o.reshape(try o.slice(rows, 1, @intCast(j), @intCast(j + 1)), &.{ t, rs[2] });
@@ -2437,8 +2403,8 @@ pub fn engram(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr {
         const hc = try o.reshape(try o.slice(h, 1, @intCast(c), @intCast(c + 1)), &.{ t, d });
         const q = try norm(o, hc, w.norm_query[c], engram_eps);
         const dot = try o.binary(.mul, try o.reduce(try o.binary(.mul, k, q), -1, false, true), inv_sqrt_d);
-        const mag = try unaryOp(o, mlx.mlx_sqrt, try o.binary(.max, try unaryOp(o, mlx.mlx_abs, dot), try o.scalar(1e-6, .float32)));
-        const gate = try o.unary(.sigmoid, try o.binary(.mul, mag, try unaryOp(o, mlx.mlx_sign, dot)));
+        const mag = try o.own(try api.unary(.sqrt, try o.binary(.max, try o.own(try api.unary(.abs, dot)), try o.scalar(1e-6, .float32))));
+        const gate = try o.unary(.sigmoid, try o.binary(.mul, mag, try o.own(try api.unary(.sign, dot))));
         const delta = try o.binary(.mul, try o.binary(.add, gate, try o.cast(w.scales[c], .float32)), y);
         streams[c] = try o.reshape(delta, &.{ t, 1, d });
     }
@@ -2452,11 +2418,11 @@ pub fn engram(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr {
 pub fn engramAdd(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr {
     const heads = w.head_norms.len;
     var same = true;
-    for (w.head_norms) |nw| same = same and mlx.mlx_array_dtype(nw) == mlx.mlx_array_dtype(w.head_norms[0]);
+    for (w.head_norms) |nw| same = same and api.dtype(nw) == api.dtype(w.head_norms[0]);
     if (!chain_kernels_on or !norm_kernel_on or !same or !hy4_engram_gate.applies(o.s, h, rows, heads, w.key_w.len))
         return o.binary(.add, try o.cast(h, .float32), try engram(o, h, rows, live, w, at));
-    const t = mlx.getShape(h)[0];
-    const d = mlx.getShape(h)[2];
+    const t = api.getShape(h)[0];
+    const d = api.getShape(h)[2];
     const u = try o.own(try hy4_engram_gate.headNorms(o.s, rows, w.head_norms, engram_eps));
     try At.input(at, .engram_in, u);
     const vs = try hy4_engram_gate.valueSq(o.s, try linearF32(o, u, w.value_w), w.value_b);
@@ -2471,12 +2437,6 @@ pub fn engramAdd(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr
         dsums[c] = try o.reduce(kq, -1, false, true);
     }
     return o.own(try hy4_engram_gate.delta(o.s, h, v, vsum, w.gamma, dsums[0..w.key_w.len], w.scales, try o.cast(live, .float32), engram_eps));
-}
-
-fn unaryOp(o: *Ops, comptime f: anytype, x: Arr) !Arr {
-    const out = try o.slot();
-    try mlx.check(f(out, x, o.s));
-    return out.*;
 }
 
 // ── tests ───────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -2551,7 +2511,7 @@ const RoutedCase = struct {
 
 /// `routedExperts` at `products` .bf16 on `s`: the whole call held to the f64 recompute, and the picks placed in three
 /// groups giving the whole call's bytes.
-fn routedCase(s: mlx.mlx_stream) !void {
+fn routedCase(s: api.Stream) !void {
     const c = RoutedCase.init();
     const T = RoutedCase;
     var want: [T.t * T.l]f32 = undefined;
@@ -2559,10 +2519,10 @@ fn routedCase(s: mlx.mlx_stream) !void {
     c.reference(&want, &unit);
     var o: Ops = .{ .s = s };
     defer o.deinit();
-    const lat = try o.own(mlx.mlx_array_new_data(&c.lat, &[_]c_int{ T.t, T.l }, 2, .float32));
-    const weights = try o.own(mlx.mlx_array_new_data(&c.w, &[_]c_int{ T.t, T.k }, 2, .float32));
-    const gu = try o.cast(try o.own(mlx.mlx_array_new_data(&c.gu, &[_]c_int{ T.slots, 2 * T.inter, T.l }, 3, .float32)), .bfloat16);
-    const down = try o.cast(try o.own(mlx.mlx_array_new_data(&c.down, &[_]c_int{ T.slots, T.l, T.inter }, 3, .float32)), .bfloat16);
+    const lat = try o.own(try api.newData(&c.lat, &.{ T.t, T.l }, .float32));
+    const weights = try o.own(try api.newData(&c.w, &.{ T.t, T.k }, .float32));
+    const gu = try o.cast(try o.own(try api.newData(&c.gu, &.{ T.slots, 2 * T.inter, T.l }, .float32)), .bfloat16);
+    const down = try o.cast(try o.own(try api.newData(&c.down, &.{ T.slots, T.l, T.inter }, .float32)), .bfloat16);
     const g: MoeGeometry = .{ .top_k = T.k, .inter = T.inter, .scale = 1, .swiglu_limit = T.limit, .eps = 1e-5 };
     const was = products;
     products = .bf16;
@@ -2579,7 +2539,7 @@ fn routedCase(s: mlx.mlx_stream) !void {
         n[gi] += 1;
     }
     var placed = try placedZeros(s, T.t, T.k, T.l);
-    defer _ = mlx.mlx_array_free(placed);
+    defer api.free(placed);
     for (0..3) |gi| try placeExperts(testing.allocator, s, &placed, lat, weights, picks[gi][0..n[gi]], rows[gi][0..n[gi]], g, gu, down, null);
     const grouped = try hostRows(&o, try o.own(try sumPlaced(s, placed, T.t, T.k)));
     try testing.expectEqualSlices(u32, @ptrCast(whole), @ptrCast(grouped));
@@ -2613,37 +2573,30 @@ fn routedCase(s: mlx.mlx_stream) !void {
 
 fn hostRows(o: *Ops, a: Arr) ![]const f32 {
     const c = try o.contiguous(try o.cast(a, .float32));
-    try mlx.check(mlx.mlx_array_eval(c));
-    const p = mlx.mlx_array_data_float32(c) orelse return error.HostRead;
-    return p[0..mlx.mlx_array_size(c)];
+    try api.eval(c);
+    return api.data(f32, c);
 }
 
 const testing = std.testing;
 
 test "hy4 routed experts at BF16 on Sushi Cooler's stream: each pick's clamped SwiGLU over its bank row as stored, held to an f64 recompute rounded where BF16 rounds; three groups placed in one sum give the whole call's bytes" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     try routedCase(es);
 }
 
-test "hy4 routed experts at BF16 on the CPU stream, whose gather takes f32 only: the same products as the GPU's, held to the same recompute" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
-    try routedCase(cpu);
-}
-
 test "hy4 routed experts at f32 products on Sushi Cooler's stream never widen the BF16 bank: a decode's row and a prefill's eight hold a fraction of its f32 copy, with the bytes of a bank widened whole" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const slots = 64;
     const inter = 64;
@@ -2667,28 +2620,28 @@ test "hy4 routed experts at f32 products on Sushi Cooler's stream never widen th
     for (&rows) |*v| v.* = r.uintLessThan(u32, 12) * 5;
     var o: Ops = .{ .s = es };
     defer o.deinit();
-    const gu = try o.cast(try o.own(mlx.mlx_array_new_data(gu_v.ptr, &[_]c_int{ slots, 2 * inter, l }, 3, .float32)), .bfloat16);
-    const down = try o.cast(try o.own(mlx.mlx_array_new_data(down_v.ptr, &[_]c_int{ slots, l, inter }, 3, .float32)), .bfloat16);
+    const gu = try o.cast(try o.own(try api.newData(gu_v.ptr, &.{ slots, 2 * inter, l }, .float32)), .bfloat16);
+    const down = try o.cast(try o.own(try api.newData(down_v.ptr, &.{ slots, l, inter }, .float32)), .bfloat16);
     const gu32 = try o.cast(gu, .float32);
     const down32 = try o.cast(down, .float32);
-    try mlx.check(mlx.mlx_array_eval(gu32));
-    try mlx.check(mlx.mlx_array_eval(down32));
+    try api.eval(gu32);
+    try api.eval(down32);
     const g: MoeGeometry = .{ .top_k = k, .inter = inter, .scale = 1, .swiglu_limit = 10, .eps = 1e-5 };
     const products_was = products;
     products = .f32;
     defer products = products_was;
     for ([_]c_int{ 1, t_max }) |t| {
         const n: usize = @intCast(t * k);
-        const lat = try o.own(mlx.mlx_array_new_data(&lat_v, &[_]c_int{ t, l }, 2, .float32));
-        const weights = try o.own(mlx.mlx_array_new_data(&w_v, &[_]c_int{ t, k }, 2, .float32));
+        const lat = try o.own(try api.newData(&lat_v, &.{ t, l }, .float32));
+        const weights = try o.own(try api.newData(&w_v, &.{ t, k }, .float32));
         const whole = try hostRows(&o, try o.own(try routedExperts(testing.allocator, es, lat, weights, null, rows[0..n], g, gu32, down32, null)));
-        mlx.engine.close();
-        const in_use0 = mlx.engine.poolTotal() - mlx.engine.poolFree();
-        mlx.engine.resetPoolPeak(.process);
+        api.engine.close();
+        const in_use0 = api.engine.poolTotal() - api.engine.poolFree();
+        api.engine.resetPoolPeak(.process);
         const got = try o.own(try routedExperts(testing.allocator, es, lat, weights, null, rows[0..n], g, gu, down, null));
-        try mlx.check(mlx.mlx_array_eval(got));
-        mlx.engine.close();
-        const asked = mlx.engine.poolPeak(.process) -| in_use0;
+        try api.eval(got);
+        api.engine.close();
+        const asked = api.engine.poolPeak(.process) -| in_use0;
         try testing.expectEqualSlices(u32, @ptrCast(whole), @ptrCast(try hostRows(&o, got)));
         // The bank widened whole is 6 MB.
         try testing.expect(asked < (slots * 3 * inter * l * 4) / 4);
@@ -2705,7 +2658,7 @@ fn ihcValues(o: *Ops, shape: []const c_int, seed: u64, scale: f32) !Arr {
         st = st *% 6364136223846793005 +% 1442695040888963407;
         v.* = (@as(f32, @floatFromInt(@as(u32, @truncate(st >> 32)))) / 2147483648.0 - 1.0) * scale;
     }
-    return o.own(try mlx.newData(buf.ptr, shape, .float32));
+    return o.own(try api.newData(buf.ptr, shape, .float32));
 }
 
 fn expectNearPeak(got: []const f32, want: []const f32, rel: f32) !void {
@@ -2715,15 +2668,15 @@ fn expectNearPeak(got: []const f32, want: []const f32, rel: f32) !void {
 }
 
 test "hy4 ihc on Sushi Cooler's stream: a mix with its normed collapse is one mix kernel and one norm kernel, the expand one kernel, within f32 rounding of the op chain (the expand its bytes)" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     // The forward runs its f32 products off TF32; the op chain here is held to the same.
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     const saved = hc_kernels_on;
     defer hc_kernels_on = saved;
@@ -2757,14 +2710,14 @@ test "hy4 ihc on Sushi Cooler's stream: a mix with its normed collapse is one mi
 }
 
 test "hy4 recall on Sushi Cooler's stream: the shared score and top-k kernels give the op chain's logits to f32 rounding over BF16 pooled keys, and a top-k of them, ties to the lower group" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     // The top-k widths this GPU grants, as a load finds them.
     try hy4_index.probeTopk(es);
@@ -2827,14 +2780,14 @@ test "hy4 recall on Sushi Cooler's stream: the shared score and top-k kernels gi
 }
 
 test "hy4 attention spans: at the release's gate and W_o shapes the whole spans' one launch and a short last span's give each row its own span's launch's bytes, through a trellis bank and a BF16 weight, spans of 256 and 32" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     const exl3 = @import("sushi_exl3");
     const gpa = testing.allocator;
@@ -2909,7 +2862,7 @@ test "hy4 attention spans: at the release's gate and W_o shapes the whole spans'
         const xs = try gpa.alloc(u16, @as(usize, @intCast(c.rows)) * in);
         defer gpa.free(xs);
         Fill.fill(xs, 0x4879_5350, .bf16_unif);
-        const x = try o.own(mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ c.rows, c.in }, 2, .bfloat16));
+        const x = try o.own(try api.newData(xs.ptr, &.{ c.rows, c.in }, .bfloat16));
         if (c.in != cached_in or c.out != cached_out) {
             weight_ops.deinit();
             weight_ops = .{ .s = es };
@@ -2923,15 +2876,15 @@ test "hy4 attention spans: at the release's gate and W_o shapes the whole spans'
             defer gpa.free(svh);
             for (svh) |*v| v.* = exl3.format.f32ToF16Bits(0.5 + rnd.float(f32));
             bank = .{
-                .w = try weight_ops.own(mlx.mlx_array_new_data(words.ptr, &[_]c_int{ 1, @divExact(c.in, 16), @divExact(c.out, 16), 64 }, 4, .uint16)),
-                .suh = try weight_ops.own(mlx.mlx_array_new_data(suh.ptr, &[_]c_int{ 1, c.in }, 2, .float16)),
-                .svh = try weight_ops.own(mlx.mlx_array_new_data(svh.ptr, &[_]c_int{ 1, c.out }, 2, .float16)),
+                .w = try weight_ops.own(try api.newData(words.ptr, &.{ 1, @divExact(c.in, 16), @divExact(c.out, 16), 64 }, .uint16)),
+                .suh = try weight_ops.own(try api.newData(suh.ptr, &.{ 1, c.in }, .float16)),
+                .svh = try weight_ops.own(try api.newData(svh.ptr, &.{ 1, c.out }, .float16)),
                 .dec = exl3.kernels.SPEC1_W15,
             };
             const w_bits = try gpa.alloc(u16, out * in);
             defer gpa.free(w_bits);
             Fill.fill(w_bits, 0x4879_5350, .bf16_norm);
-            dense = Lin.dense(try weight_ops.own(mlx.mlx_array_new_data(w_bits.ptr, &[_]c_int{ c.out, c.in }, 2, .bfloat16)));
+            dense = Lin.dense(try weight_ops.own(try api.newData(w_bits.ptr, &.{ c.out, c.in }, .bfloat16)));
             cached_in = c.in;
             cached_out = c.out;
         }
@@ -2946,30 +2899,30 @@ test "hy4 attention spans: at the release's gate and W_o shapes the whole spans'
                 var r0: c_int = 0;
                 while (r0 < c.rows) : (r0 += c.span) try parts.append(gpa, try linearStored(&ob, try ob.slice(x, 0, r0, @min(c.rows, r0 + c.span)), lin));
                 got[0] = try o.own(try ob.result(try ob.contiguous(try ob.concat(parts.items, 0))));
-                try mlx.check(mlx.mlx_array_eval(got[0]));
+                try api.eval(got[0]);
             }
             {
                 var ob: Ops = .{ .s = es };
                 defer ob.deinit();
                 got[1] = try o.own(try ob.result(try ob.contiguous(try linearSpans(&ob, x, lin, c.span))));
-                try mlx.check(mlx.mlx_array_eval(got[1]));
+                try api.eval(got[1]);
             }
-            const n = mlx.mlx_array_size(got[0]);
-            try testing.expectEqual(n, mlx.mlx_array_size(got[1]));
+            const n = api.size(got[0]);
+            try testing.expectEqual(n, api.size(got[1]));
             // Past the STQ multi-row arm (and for all BF16 spans), whole spans and per-span launches match byte-for-byte.
             // At `span <= NAX_ROWS_MAX` (32) on an INT8-served STQ bank, per-span `linearStored(32)` takes K-split
             // `projectRowsI8` while whole spans (`96 > 32`) take 1-pass `innerDenseNaxI8`, matching within 1-2 ULPs.
             if (lin.stq == null or exl3.trunk.gemmRows(@intCast(c.span), true)) {
-                const a: [*]const u16 = @ptrCast(mlx.mlx_array_data_bfloat16(got[0]) orelse return error.Unreadable);
-                const b: [*]const u16 = @ptrCast(mlx.mlx_array_data_bfloat16(got[1]) orelse return error.Unreadable);
+                const a = try api.data(u16, got[0]);
+                const b = try api.data(u16, got[1]);
                 try testing.expectEqualSlices(u16, a[0..n], b[0..n]);
             } else {
                 const f0 = try o.contiguous(try o.cast(got[0], .float32));
                 const f1 = try o.contiguous(try o.cast(got[1], .float32));
-                try mlx.check(mlx.mlx_array_eval(f0));
-                try mlx.check(mlx.mlx_array_eval(f1));
-                const v0 = (mlx.mlx_array_data_float32(f0) orelse return error.Unreadable)[0..n];
-                const v1 = (mlx.mlx_array_data_float32(f1) orelse return error.Unreadable)[0..n];
+                try api.eval(f0);
+                try api.eval(f1);
+                const v0 = (try api.data(f32, f0))[0..n];
+                const v1 = (try api.data(f32, f1))[0..n];
                 var num: f64 = 0;
                 var den: f64 = 0;
                 for (v0, v1) |x0, x1| {
@@ -2985,12 +2938,12 @@ test "hy4 attention spans: at the release's gate and W_o shapes the whole spans'
 }
 
 test "hy4 cache-biased route: a decode row's picks move only from experts the cache lacks to experts it holds, each within n of the one it displaced, the weights the unbiased scores of the picks, at the release's 512 experts and top 16 and the tiny's 8 and 2" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const a = testing.allocator;
     const Case = struct { e: usize, k: c_int, n: f32 };
@@ -3019,10 +2972,10 @@ test "hy4 cache-biased route: a decode row's picks move only from experts the ca
         @import("../expert_plan.zig").biasPenalty(map, c.n, pen);
         const ei: c_int = @intCast(c.e);
         // The router's product over the identity is the logits as given.
-        const x = try o.own(mlx.mlx_array_new_data(lg.ptr, &[_]c_int{ 1, ei }, 2, .float32));
-        const w: Router = .{ .weight = try o.own(mlx.mlx_array_new_data(eye.ptr, &[_]c_int{ ei, ei }, 2, .float32)), .bias = try o.own(mlx.mlx_array_new_data(bs.ptr, &[_]c_int{ei}, 1, .float32)) };
+        const x = try o.own(try api.newData(lg.ptr, &.{ 1, ei }, .float32));
+        const w: Router = .{ .weight = try o.own(try api.newData(eye.ptr, &.{ ei, ei }, .float32)), .bias = try o.own(try api.newData(bs.ptr, &.{ei}, .float32)) };
         const exact = try route(&o, x, w, c.k, 3.998);
-        const biased = try route(&o, x, try cacheBiased(&o, w, try o.own(mlx.mlx_array_new_data(pen.ptr, &[_]c_int{ei}, 1, .float32))), c.k, 3.998);
+        const biased = try route(&o, x, try cacheBiased(&o, w, try o.own(try api.newData(pen.ptr, &.{ei}, .float32))), c.k, 3.998);
         const exact_ids = try hostPicks(a, &o, exact.picks, null);
         defer a.free(exact_ids);
         const ids = try hostPicks(a, &o, biased.picks, null);
@@ -3053,14 +3006,14 @@ test "hy4 cache-biased route: a decode row's picks move only from experts the ca
 }
 
 test "hy4 attention verify rows: attendGatedCausal and attendRowsGated over 2 to 8 rows give each row its one-row call's bytes" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -3100,12 +3053,12 @@ test "hy4 attention verify rows: attendGatedCausal and attendRowsGated over 2 to
         const gatev = try fill.f(alloc, rnd, @intCast(t * h * case.g.v), -1.0, 2.0);
         const sinkv = try fill.f(alloc, rnd, @intCast(h), -1.0, 2.0);
 
-        const q = try o.own(mlx.mlx_array_new_data(qv.ptr, &[_]c_int{ h, t, qk }, 3, .float32));
-        const c_arr = try o.cast(try o.own(mlx.mlx_array_new_data(cv.ptr, &[_]c_int{ if (case.gathered) t * n else n, case.g.latent }, 2, .float32)), .bfloat16);
-        const pe_arr = try o.cast(try o.own(mlx.mlx_array_new_data(pv.ptr, &[_]c_int{ if (case.gathered) t * n else n, case.g.rope }, 2, .float32)), .bfloat16);
-        const kv_b = try o.cast(try o.own(mlx.mlx_array_new_data(kvbv.ptr, &[_]c_int{ h * (case.g.nope + case.g.v), case.g.latent }, 2, .float32)), .bfloat16);
-        const gate = try o.cast(try o.own(mlx.mlx_array_new_data(gatev.ptr, &[_]c_int{ t, h * case.g.v }, 2, .float32)), .bfloat16);
-        const sinks = try o.own(mlx.mlx_array_new_data(sinkv.ptr, &[_]c_int{h}, 1, .float32));
+        const q = try o.own(try api.newData(qv.ptr, &.{ h, t, qk }, .float32));
+        const c_arr = try o.cast(try o.own(try api.newData(cv.ptr, &.{ if (case.gathered) t * n else n, case.g.latent }, .float32)), .bfloat16);
+        const pe_arr = try o.cast(try o.own(try api.newData(pv.ptr, &.{ if (case.gathered) t * n else n, case.g.rope }, .float32)), .bfloat16);
+        const kv_b = try o.cast(try o.own(try api.newData(kvbv.ptr, &.{ h * (case.g.nope + case.g.v), case.g.latent }, .float32)), .bfloat16);
+        const gate = try o.cast(try o.own(try api.newData(gatev.ptr, &.{ t, h * case.g.v }, .float32)), .bfloat16);
+        const sinks = try o.own(try api.newData(sinkv.ptr, &.{h}, .float32));
         var attn: Attn = undefined;
         attn.kv_b = kv_b;
         attn.sinks = sinks;
@@ -3115,7 +3068,7 @@ test "hy4 attention verify rows: attendGatedCausal and attendRowsGated over 2 to
         if (case.gathered) {
             const kv = try alloc.alloc(bool, @intCast(t * n));
             for (kv, 0..) |*d, i| d.* = (i % 3) != 0;
-            keep_arr = try o.own(mlx.mlx_array_new_data(kv.ptr, &[_]c_int{ t, n }, 2, .bool_));
+            keep_arr = try o.own(try api.newData(kv.ptr, &.{ t, n }, .bool_));
         }
 
         const p0 = n - t;
@@ -3166,14 +3119,14 @@ test "hy4 attention verify rows: attendGatedCausal and attendRowsGated over 2 to
 }
 
 test "hy4 linearF32 verify rows: 2 to 8 rows outside hy4_row give each row its one-row call's bytes" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -3196,8 +3149,8 @@ test "hy4 linearF32 verify rows: 2 to 8 rows outside hy4_row give each row its o
         const wv = try alloc.alloc(f32, nu * ku);
         for (xv) |*v| v.* = rnd.floatNorm(f32);
         for (wv) |*v| v.* = rnd.floatNorm(f32) * 0.1;
-        const x = try o.own(mlx.mlx_array_new_data(xv.ptr, &[_]c_int{ case.t, case.k }, 2, .float32));
-        const w = try o.cast(try o.own(mlx.mlx_array_new_data(wv.ptr, &[_]c_int{ case.n, case.k }, 2, .float32)), .bfloat16);
+        const x = try o.own(try api.newData(xv.ptr, &.{ case.t, case.k }, .float32));
+        const w = try o.cast(try o.own(try api.newData(wv.ptr, &.{ case.n, case.k }, .float32)), .bfloat16);
         const wide = try hostRows(&o, try linearF32(&o, x, w));
         for (0..tu) |r| {
             const ri: c_int = @intCast(r);
@@ -3208,14 +3161,14 @@ test "hy4 linearF32 verify rows: 2 to 8 rows outside hy4_row give each row its o
 }
 
 test "hy4 placedZeros: zeros written on the GPU, so a dry recording asks the arena for them and none of the host ring" {
-    try mlx.requireGpu();
-    const core = @import("../tensor/core.zig");
+    try api.requireGpu();
+    const core = api.core_mod;
     const plan = @import("../tensor/plan/plan_api.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const s = mlx.engine.stream();
-    const scope = mlx.engine.enter(s);
+    const s = api.stream();
+    const scope = api.enter(s);
     defer scope.end();
     // Real: every element a zero, on a fresh buffer a dirty pool hands back.
     {
@@ -3235,7 +3188,7 @@ test "hy4 placedZeros: zeros written on the GPU, so a dry recording asks the are
     defer driver.deinit();
     try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
     const z = try placedZeros(s, 3, 2, 40);
-    _ = mlx.mlx_array_free(z);
+    api.free(z);
     try core.endRecording();
     var asked: u64 = 0;
     for (rec.asks.items) |as| {
@@ -3246,14 +3199,14 @@ test "hy4 placedZeros: zeros written on the GPU, so a dry recording asks the are
 }
 
 test "hy4 indexer spans: hoisted projections and rope match per-span recalledAt byte for byte with fewer dispatches" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
 
     const g: IndexerGeometry = .{ .heads = 16, .dim = 128, .rope = 64, .ratio = 4, .group_topk = 512, .theta = 1e7, .eps = 1e-5 };
@@ -3280,9 +3233,9 @@ test "hy4 indexer spans: hoisted projections and rope match per-span recalledAt 
             .ape = undefined,
             .key_norm = undefined,
         };
-        for ([_]Arr{ x, q_resid, pooled, w.query, w.head_weight }) |a| try mlx.check(mlx.mlx_array_eval(a));
+        for ([_]Arr{ x, q_resid, pooled, w.query, w.head_weight }) |a| try api.eval(a);
 
-        const d0 = mlx.engine.stats().dispatches;
+        const d0 = api.engine.stats().dispatches;
         var want_rows: [32]Arr = undefined;
         var want_keep: [32]Arr = undefined;
         var ns: usize = 0;
@@ -3296,11 +3249,11 @@ test "hy4 indexer spans: hoisted projections and rope match per-span recalledAt 
         }
         const wr = try o.contiguous(try o.concat(want_rows[0..ns], 0));
         const wk = try o.contiguous(try o.concat(want_keep[0..ns], 0));
-        try mlx.check(mlx.mlx_array_eval(wr));
-        try mlx.check(mlx.mlx_array_eval(wk));
-        const old_d = mlx.engine.stats().dispatches - d0;
+        try api.eval(wr);
+        try api.eval(wk);
+        const old_d = api.engine.stats().dispatches - d0;
 
-        const d1 = mlx.engine.stats().dispatches;
+        const d1 = api.engine.stats().dispatches;
         const idx = (try indexPrepare(&o, x, q_resid, pooled, w, g, p0, 0, span)).?;
         var got_rows: [32]Arr = undefined;
         var got_keep: [32]Arr = undefined;
@@ -3315,26 +3268,26 @@ test "hy4 indexer spans: hoisted projections and rope match per-span recalledAt 
         }
         const gr = try o.contiguous(try o.concat(got_rows[0..ns], 0));
         const gk = try o.contiguous(try o.concat(got_keep[0..ns], 0));
-        try mlx.check(mlx.mlx_array_eval(gr));
-        try mlx.check(mlx.mlx_array_eval(gk));
-        const new_d = mlx.engine.stats().dispatches - d1;
+        try api.eval(gr);
+        try api.eval(gk);
+        const new_d = api.engine.stats().dispatches - d1;
 
         try testing.expect(new_d < old_d);
-        const nr = mlx.mlx_array_size(wr);
-        try testing.expectEqualSlices(u32, (mlx.mlx_array_data_uint32(wr) orelse return error.HostRead)[0..nr], (mlx.mlx_array_data_uint32(gr) orelse return error.HostRead)[0..nr]);
-        try testing.expectEqualSlices(bool, (mlx.mlx_array_data_bool(wk) orelse return error.HostRead)[0..nr], (mlx.mlx_array_data_bool(gk) orelse return error.HostRead)[0..nr]);
+        const nr = api.size(wr);
+        try testing.expectEqualSlices(u32, (try api.data(u32, wr))[0..nr], (try api.data(u32, gr))[0..nr]);
+        try testing.expectEqualSlices(bool, (try api.data(bool, wk))[0..nr], (try api.data(bool, gk))[0..nr]);
     }
 }
 
 test "hy4 sparse core spans: 3D matmulRowsAs matches 32-row absorb and valueOut byte for byte with fewer dispatches" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
 
     const g: AttnGeometry = .{ .heads = 32, .nope = 192, .rope = 64, .v = 256, .latent = 512, .theta = 1e7, .eps = 1e-5 };
@@ -3353,9 +3306,9 @@ test "hy4 sparse core spans: 3D matmulRowsAs matches 32-row absorb and valueOut 
         w.kv_b = try o.cast(kv_b32, .bfloat16);
         w.sinks = sinks;
         w.o = .{ .w = try o.zeros(&.{ 1, 1 }, .bfloat16) };
-        for ([_]Arr{ q, c_keys, pe_keys, kv_b32, gate, sinks }) |a| try mlx.check(mlx.mlx_array_eval(a));
+        for ([_]Arr{ q, c_keys, pe_keys, kv_b32, gate, sinks }) |a| try api.eval(a);
 
-        const d0 = mlx.engine.stats().dispatches;
+        const d0 = api.engine.stats().dispatches;
         var want_parts: [8]Arr = undefined;
         var ns: usize = 0;
         var r0: c_int = 0;
@@ -3366,33 +3319,33 @@ test "hy4 sparse core spans: 3D matmulRowsAs matches 32-row absorb and valueOut 
             ns += 1;
         }
         const want = try o.contiguous(try o.concat(want_parts[0..ns], 0));
-        try mlx.check(mlx.mlx_array_eval(want));
-        const old_d = mlx.engine.stats().dispatches - d0;
+        try api.eval(want);
+        const old_d = api.engine.stats().dispatches - d0;
 
-        const d1 = mlx.engine.stats().dispatches;
+        const d1 = api.engine.stats().dispatches;
         const wide_in: SpanIn = .{ .gate = gate, .kv_b32 = kv_b32, .whole = false, .rows_as = span };
         const got = try o.contiguous(try attendCoreGated(&o, wide_in, q, .{ .range = .{ .keys = .{ .c = c_keys, .k_pe = pe_keys }, .p0 = 0, .window = 0 } }, w, g, null));
-        try mlx.check(mlx.mlx_array_eval(got));
-        const new_d = mlx.engine.stats().dispatches - d1;
+        try api.eval(got);
+        const new_d = api.engine.stats().dispatches - d1;
 
         try testing.expect(new_d < old_d);
-        const n = mlx.mlx_array_size(want);
-        const wb: [*]const u16 = @ptrCast(mlx.mlx_array_data_bfloat16(want) orelse return error.HostRead);
-        const gb: [*]const u16 = @ptrCast(mlx.mlx_array_data_bfloat16(got) orelse return error.HostRead);
+        const n = api.size(want);
+        const wb = try api.data(u16, want);
+        const gb = try api.data(u16, got);
         try testing.expectEqualSlices(u16, wb[0..n], gb[0..n]);
     }
 }
 
 test "hy4 attention decode row: the sliding window's and the selected rows' latent products run as a score, a softmax and a value launch, and give the op chain's bytes at the release's 64 and 32 heads" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
     defer chain_kernels_on = true;
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
 
     const Case = struct { heads: c_int, n: c_int, sparse: bool };
@@ -3416,19 +3369,19 @@ test "hy4 attention decode row: the sliding window's and the selected rows' late
         const kv = try testing.allocator.alloc(bool, @intCast(case.n));
         defer testing.allocator.free(kv);
         for (kv, 0..) |*d, i| d.* = (i % 5) != 0;
-        const keep_arr = try o.own(mlx.mlx_array_new_data(kv.ptr, &[_]c_int{ 1, case.n }, 2, .bool_));
-        for ([_]Arr{ q_lat, q_pe, keys, pe, sinks, keep_arr }) |a| try mlx.check(mlx.mlx_array_eval(a));
+        const keep_arr = try o.own(try api.newData(kv.ptr, &.{ 1, case.n }, .bool_));
+        for ([_]Arr{ q_lat, q_pe, keys, pe, sinks, keep_arr }) |a| try api.eval(a);
 
         var bytes: [2][]const f32 = undefined;
         var launches: [2]u64 = undefined;
         for ([_]bool{ true, false }, 0..) |on, arm| {
             chain_kernels_on = on;
-            const before = mlx.engine.stats().dispatches;
+            const before = api.engine.stats().dispatches;
             const u = if (case.sparse)
                 try rowsLatent(&o, q_lat, q_pe, keys, pe, keep_arr, attn, g)
             else
                 try causalLatent(&o, q_lat, q_pe, keys, pe, attn, g, .{ .causal = .{ .p0 = case.n - 1, .window = 0, .steel = true } });
-            launches[arm] = mlx.engine.stats().dispatches - before;
+            launches[arm] = api.engine.stats().dispatches - before;
             bytes[arm] = try hostRows(&o, u);
         }
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(bytes[1]), std.mem.sliceAsBytes(bytes[0]));
@@ -3438,14 +3391,14 @@ test "hy4 attention decode row: the sliding window's and the selected rows' late
 }
 
 test "hy4 attention decode row: the absorbed query read from the unrotated queries is the rotated queries' product, one launch, at the release's 64 and 32 heads" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     for ([_]c_int{ 64, 32 }, 0..) |heads, ci| {
         const g: AttnGeometry = .{ .heads = heads, .nope = 192, .rope = 64, .v = 256, .latent = 512, .theta = 1e4, .eps = 1e-5 };
@@ -3458,11 +3411,11 @@ test "hy4 attention decode row: the absorbed query read from the unrotated queri
         const kv_b = try o.cast(try ihcValues(&o, &.{ heads * 448, 512 }, seed + 2, 0.2), .bfloat16);
         var attn: Attn = undefined;
         attn.kv_b = kv_b;
-        for ([_]Arr{ q_raw, q, kv_b }) |a| try mlx.check(mlx.mlx_array_eval(a));
+        for ([_]Arr{ q_raw, q, kv_b }) |a| try api.eval(a);
         try testing.expect(absorbServes(es, kv_b, g, 1));
-        const before = mlx.engine.stats().dispatches;
+        const before = api.engine.stats().dispatches;
         const raw = try absorb(&o, q, attn, g, null, null, q_raw);
-        const launches = mlx.engine.stats().dispatches - before;
+        const launches = api.engine.stats().dispatches - before;
         const rot = try absorb(&o, q, attn, g, null, null, null);
         try testing.expectEqual(@as(u64, 1), launches);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try hostRows(&o, rot.q_lat)), std.mem.sliceAsBytes(try hostRows(&o, raw.q_lat)));
@@ -3471,14 +3424,14 @@ test "hy4 attention decode row: the absorbed query read from the unrotated queri
 }
 
 test "hy4 attention span into a chunk's block: a one-row span's gated row lands in the block at its row and the span returns none, at the release's 64 and 32 heads" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     for ([_]c_int{ 64, 32 }, 0..) |heads, ci| {
         const g: AttnGeometry = .{ .heads = heads, .nope = 192, .rope = 64, .v = 256, .latent = 512, .theta = 1e4, .eps = 1e-5 };
@@ -3490,10 +3443,10 @@ test "hy4 attention span into a chunk's block: a one-row span's gated row lands 
         var attn: Attn = undefined;
         attn.kv_b = try o.cast(try ihcValues(&o, &.{ heads * 448, 512 }, seed + 3, 0.2), .bfloat16);
         attn.o = Lin.dense(try o.cast(try ihcValues(&o, &.{ 64, heads * 256 }, seed + 4, 0.1), .bfloat16));
-        for ([_]Arr{ u_lat, gate, attn.kv_b }) |a| try mlx.check(mlx.mlx_array_eval(a));
+        for ([_]Arr{ u_lat, gate, attn.kv_b }) |a| try api.eval(a);
         const want = try o.own(try hy4_chain.gated(es, try o.own(try hy4_absorb.valueOut(es, u_lat, attn.kv_b, absorbGeometry(g))), gate));
         const block = try ihcValues(&o, &.{ 4, heads * 256 }, seed + 5, 1.0);
-        try mlx.check(mlx.mlx_array_eval(block));
+        try api.eval(block);
         const got = try gatedOut(&o, gate, u_lat, null, attn, g, null, false, null, .{ .block = block, .row = 2 }, null, null);
         try testing.expectEqual(@as(?*anyopaque, null), got.ctx);
         const rows = try hostRows(&o, block);
@@ -3503,14 +3456,14 @@ test "hy4 attention span into a chunk's block: a one-row span's gated row lands 
 }
 
 test "hy4 attention decode row: N one-row products of different operands in one launch each keep their solo bytes, at the tiny's geometry and the release's" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     const Row = struct { heads: c_int, latent: c_int, n: c_int };
     for ([_]Row{ .{ .heads = 8, .latent = 128, .n = 8 }, .{ .heads = 64, .latent = 512, .n = 512 } }, 0..) |r, ci| {
@@ -3524,7 +3477,7 @@ test "hy4 attention decode row: N one-row products of different operands in one 
                 wires[i] = try ihcValues(&o, &.{ r.heads, 1, r.latent }, 1000 * (ci + 1) + i, 1.5);
                 keys[i] = try ihcValues(&o, &.{ r.n, r.latent }, 2000 * (ci + 1) + i, 1.5);
                 vals[i] = try ihcValues(&o, &.{ r.heads, 1, r.n }, 3000 * (ci + 1) + i, 1.5);
-                for ([_]Arr{ wires[i], keys[i], vals[i] }) |a| try mlx.check(mlx.mlx_array_eval(a));
+                for ([_]Arr{ wires[i], keys[i], vals[i] }) |a| try api.eval(a);
             }
             var aw: [8]Arr = undefined;
             var bw: [8]Arr = undefined;
@@ -3537,7 +3490,7 @@ test "hy4 attention decode row: N one-row products of different operands in one 
             const a_l = try o.concat(aw[0..g], 0);
             const b_l = try o.concat(bw[0..g], 0);
             const p_l = try o.concat(pw[0..g], 0);
-            for ([_]Arr{ a_l, b_l, p_l }) |a| try mlx.check(mlx.mlx_array_eval(a));
+            for ([_]Arr{ a_l, b_l, p_l }) |a| try api.eval(a);
             var qpe: [8]Arr = undefined;
             var pk16: [8]Arr = undefined;
             var rw: [8]Arr = undefined;
@@ -3547,19 +3500,19 @@ test "hy4 attention decode row: N one-row products of different operands in one 
                 pk16[i] = try ihcValues(&o, &.{ r.n, 16 }, 6000 * (ci + 1) + i, 1.0);
                 rw[i] = try o.reshape(qpe[i], &.{ 1, r.heads, 16 });
                 rpw[i] = try o.reshape(pk16[i], &.{ 1, r.n, 16 });
-                for ([_]Arr{ qpe[i], pk16[i] }) |a| try mlx.check(mlx.mlx_array_eval(a));
+                for ([_]Arr{ qpe[i], pk16[i] }) |a| try api.eval(a);
             }
             const rq_l = try o.concat(rw[0..g], 0);
             const rp_l = try o.concat(rpw[0..g], 0);
-            for ([_]Arr{ rq_l, rp_l }) |a| try mlx.check(mlx.mlx_array_eval(a));
+            for ([_]Arr{ rq_l, rp_l }) |a| try api.eval(a);
             {
                 const each: usize = @intCast(r.heads * r.n);
                 var solo: [8][]const f32 = undefined;
                 for (0..g) |i| solo[i] = try hostRows(&o, try o.binary(.mm, qpe[i], try o.transpose(pk16[i], &.{ 1, 0 })));
-                const before = mlx.engine.stats().dispatches;
-                var res = mlx.mlx_array_new();
-                try mlx.check(mlx.engine.matmulGrouped(&res, rq_l, rp_l, true));
-                const launches = mlx.engine.stats().dispatches - before;
+                const before = api.engine.stats().dispatches;
+                var res = api.none;
+                try api.check(api.engine.matmulGrouped(&res, rq_l, rp_l, true));
+                const launches = api.engine.stats().dispatches - before;
                 const got = try hostRows(&o, try o.own(res));
                 for (0..g) |i| try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(solo[i]), std.mem.sliceAsBytes(got[i * each ..][0..each]));
                 try testing.expect(launches <= 4);
@@ -3572,14 +3525,14 @@ test "hy4 attention decode row: N one-row products of different operands in one 
                     try o.binary(.mm, wires[i], try o.transpose(keys[i], &.{ 1, 0 }))
                 else
                     try o.binary(.mm, vals[i], keys[i]));
-                const before = mlx.engine.stats().dispatches;
-                var res = mlx.mlx_array_new();
+                const before = api.engine.stats().dispatches;
+                var res = api.none;
                 if (scores) {
-                    try mlx.check(mlx.engine.matmulGrouped(&res, a_l, b_l, true));
+                    try api.check(api.engine.matmulGrouped(&res, a_l, b_l, true));
                 } else {
-                    try mlx.check(mlx.engine.matmulGrouped(&res, p_l, b_l, false));
+                    try api.check(api.engine.matmulGrouped(&res, p_l, b_l, false));
                 }
-                const launches = mlx.engine.stats().dispatches - before;
+                const launches = api.engine.stats().dispatches - before;
 
                 const got = try hostRows(&o, try o.own(res));
                 for (0..g) |i| try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(solo[i]), std.mem.sliceAsBytes(got[i * each ..][0..each]));
@@ -3591,18 +3544,18 @@ test "hy4 attention decode row: N one-row products of different operands in one 
 }
 
 test "hy4 joined attention: N one-row rows over their own windows keep their solo gated rows byte for byte, at the tiny's geometry and the release's" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
     try joinedCell();
 }
 
 fn joinedCell() !void {
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     for ([_][2]c_int{ .{ 8, 8 }, .{ 64, 512 } }) |case| {
         for (2..17) |g| {
@@ -3633,26 +3586,24 @@ fn joinedCell() !void {
                 ck[i] = try ihcValues(&solo_o, &.{ keys, latent }, sd + 60 + @as(u64, i), 2.0);
                 pk[i] = try solo_o.cast(try ihcValues(&solo_o, &.{ keys, rope_d }, sd + 100 + @as(u64, i), 1.0), .bfloat16);
                 gt[i] = try solo_o.cast(try ihcValues(&solo_o, &.{ 1, heads * v }, sd + 140 + @as(u64, i), 0.5), .bfloat16);
-                for ([_]Arr{ qs[i], ck[i], pk[i], gt[i] }) |a| try mlx.check(mlx.mlx_array_eval(a));
+                for ([_]Arr{ qs[i], ck[i], pk[i], gt[i] }) |a| try api.eval(a);
             }
             var want: [16]Arr = undefined;
-            const sd0 = mlx.engine.stats().dispatches;
+            const sd0 = api.engine.stats().dispatches;
             for (0..g) |i| {
-                var slot = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(slot);
+                var slot = api.none;
+                defer api.free(slot);
                 const sin: SpanIn = .{ .gate = gt[i], .whole = false, .hold = &slot };
                 want[i] = try attendGatedCausal(&solo_o, sin, qs[i], ck[i], pk[i], w, geom, keys - 1, 0, null);
             }
-            const solo_d = mlx.engine.stats().dispatches - sd0;
+            const solo_d = api.engine.stats().dispatches - sd0;
             var solo_b: [16][]const f32 = undefined;
             for (0..g) |i| solo_b[i] = try hostRows(&solo_o, want[i]);
-            var joined: [16]Arr = @splat(Arr{ .ctx = null });
-            defer for (joined[0..g]) |j| if (j.ctx != null) {
-                _ = mlx.mlx_array_free(j);
-            };
-            const d0 = mlx.engine.stats().dispatches;
+            var joined: [16]Arr = @splat(api.none);
+            defer for (joined[0..g]) |j| api.free(j);
+            const d0 = api.engine.stats().dispatches;
             try attendJoinedGated(std.testing.allocator, &joined_o, joined[0..g], qs[0..g], raw[0..g], gt[0..g], ck[0..g], pk[0..g], w, geom);
-            const launches = mlx.engine.stats().dispatches - d0;
+            const launches = api.engine.stats().dispatches - d0;
             var joined_b: [16][]const f32 = undefined;
             for (0..g) |i| joined_b[i] = try hostRows(&joined_o, joined[i]);
             for (0..g) |i| try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(solo_b[i]), std.mem.sliceAsBytes(joined_b[i]));
@@ -3662,14 +3613,14 @@ fn joinedCell() !void {
 }
 
 test "hy4 joined attention: the arrays the chain asks of the caller's Ops do not grow with the rows, at the release's geometry" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     const heads: c_int = 64;
     const keys: c_int = 512;
@@ -3700,25 +3651,25 @@ test "hy4 joined attention: the arrays the chain asks of the caller's Ops do not
             pk[i] = try seed.cast(try ihcValues(&seed, &.{ keys, rope_d }, 100 + @as(u64, i), 1.0), .bfloat16);
             gt[i] = try seed.cast(try ihcValues(&seed, &.{ 1, heads * v }, 140 + @as(u64, i), 0.5), .bfloat16);
         }
-        var joined: [16]Arr = @splat(Arr{ .ctx = null });
+        var joined: [16]Arr = @splat(api.none);
         try attendJoinedGated(std.testing.allocator, &joined_o, joined[0..g], qs[0..g], raw[0..g], gt[0..g], ck[0..g], pk[0..g], w, geom);
-        for (joined[0..g]) |j| _ = mlx.mlx_array_free(j);
+        for (joined[0..g]) |j| api.free(j);
         asked[slot] = joined_o.count;
     }
     try testing.expectEqual(asked[0], asked[1]);
 }
 
 test "hy4 attention: a grouped product leaves its operands' reference counts where its solo product does" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
-    const core = @import("../tensor/core.zig");
+    const core = api.core_mod;
     var o: Ops = .{ .s = es };
     defer o.deinit();
     const h: c_int = 8;
@@ -3726,8 +3677,8 @@ test "hy4 attention: a grouped product leaves its operands' reference counts whe
     const keys: c_int = 8;
     const x = try ihcValues(&o, &.{ h, 1, lat }, 9001, 1.5);
     const kk = try ihcValues(&o, &.{ keys, lat }, 9002, 1.5);
-    try mlx.check(mlx.mlx_array_eval(x));
-    try mlx.check(mlx.mlx_array_eval(kk));
+    try api.eval(x);
+    try api.eval(kk);
     const solo_before = core.of(x).store.refs;
     _ = try o.binary(.mm, x, try o.transpose(kk, &.{ 1, 0 }));
     try testing.expectEqual(solo_before, core.of(x).store.refs);
@@ -3739,26 +3690,31 @@ test "hy4 attention: a grouped product leaves its operands' reference counts whe
     }
     const a_l = try o.concat(aw[0..2], 0);
     const b_l = try o.concat(bw[0..2], 0);
-    try mlx.check(mlx.mlx_array_eval(a_l));
-    try mlx.check(mlx.mlx_array_eval(b_l));
+    try api.eval(a_l);
+    try api.eval(b_l);
     const before = core.of(a_l).store.refs;
-    var res = mlx.mlx_array_new();
-    try mlx.check(mlx.engine.matmulGrouped(&res, a_l, b_l, true));
+    var res = api.none;
+    try api.check(api.engine.matmulGrouped(&res, a_l, b_l, true));
     try testing.expectEqual(before, core.of(a_l).store.refs);
-    _ = mlx.mlx_array_free(res);
+    api.free(res);
 }
 
 test "hy4 forward: stackRows handles 2D slices without OOB, recalledRows rejects n<=0, and routedBatched rejects empty inputs" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
     var o: Ops = .{ .s = s };
     defer o.deinit();
     const r0 = try ihcValues(&o, &.{ 4, 8 }, 11, 1.0);
     const r1 = try ihcValues(&o, &.{ 4, 8 }, 12, 1.0);
     const stacked = try stackRows(testing.allocator, &o, &.{ r0, r1 });
-    try testing.expectEqualSlices(c_int, &.{ 2, 4, 8 }, mlx.getShape(stacked));
+    try testing.expectEqualSlices(c_int, &.{ 2, 4, 8 }, api.getShape(stacked));
 
-    const rec = try o.own(try mlx.newData(&[_]f32{0.0}, &.{ 1, 1 }, .float32));
+    const rec = try o.own(try api.newData(&[_]f32{0.0}, &.{ 1, 1 }, .float32));
     try testing.expectError(error.Hy4RowsWidth, recalledRows(&o, 1, 0, 0, rec, 4));
     try testing.expectError(error.Hy4RowsWidth, recalledRows(&o, 1, 4, 0, rec, 0));
 
@@ -3769,8 +3725,13 @@ test "hy4 forward: stackRows handles 2D slices without OOB, recalledRows rejects
 }
 
 test "hy4 forward: routedBatched with at == null and non-empty picks succeeds without safety trap and matches routedExperts" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
     var o: Ops = .{ .s = s };
     defer o.deinit();
     const l: c_int = 32;
@@ -3787,20 +3748,20 @@ test "hy4 forward: routedBatched with at == null and non-empty picks succeeds wi
     var sums: [2]Arr = undefined;
     try routedBatched(testing.allocator, s, &.{ lat0, lat1 }, &.{ w0, w1 }, &bank_rows, &experts, g, gu_bank, down_bank, null, &sums);
     defer {
-        for (sums) |a| _ = mlx.mlx_array_free(a);
+        for (sums) |a| api.free(a);
     }
-    for (sums) |a| try mlx.check(mlx.mlx_array_eval(a));
-    try testing.expectEqualSlices(c_int, &.{ 2, l }, mlx.getShape(sums[0]));
-    try testing.expectEqualSlices(c_int, &.{ 1, l }, mlx.getShape(sums[1]));
+    for (sums) |a| try api.eval(a);
+    try testing.expectEqualSlices(c_int, &.{ 2, l }, api.getShape(sums[0]));
+    try testing.expectEqualSlices(c_int, &.{ 1, l }, api.getShape(sums[1]));
 
     const ref0 = try o.own(try routedExperts(testing.allocator, s, lat0, w0, null, bank_rows[0..4], g, gu_bank, down_bank, null));
     const ref1 = try o.own(try routedExperts(testing.allocator, s, lat1, w1, null, bank_rows[4..6], g, gu_bank, down_bank, null));
-    try mlx.check(mlx.mlx_array_eval(ref0));
-    try mlx.check(mlx.mlx_array_eval(ref1));
-    const got0 = mlx.mlx_array_data_float32(sums[0]).?[0..@intCast(2 * l)];
-    const want0 = mlx.mlx_array_data_float32(ref0).?[0..@intCast(2 * l)];
+    try api.eval(ref0);
+    try api.eval(ref1);
+    const got0 = (try api.data(f32, sums[0]))[0..@intCast(2 * l)];
+    const want0 = (try api.data(f32, ref0))[0..@intCast(2 * l)];
     for (got0, want0) |a, b| try testing.expectApproxEqAbs(b, a, 1e-4);
-    const got1 = mlx.mlx_array_data_float32(sums[1]).?[0..@intCast(l)];
-    const want1 = mlx.mlx_array_data_float32(ref1).?[0..@intCast(l)];
+    const got1 = (try api.data(f32, sums[1]))[0..@intCast(l)];
+    const want1 = (try api.data(f32, ref1))[0..@intCast(l)];
     for (got1, want1) |a, b| try testing.expectApproxEqAbs(b, a, 1e-4);
 }

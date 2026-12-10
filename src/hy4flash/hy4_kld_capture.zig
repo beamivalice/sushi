@@ -4,7 +4,6 @@
 const std = @import("std");
 const model = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
-const model_weights = @import("../model_weights.zig");
 const kld = @import("../kld.zig");
 const kv_quant = @import("../kv_quant.zig");
 const layer_major = @import("hy4_layer_major.zig");
@@ -136,7 +135,7 @@ fn servesKv(kv: kv_quant.KVQuantConfig) bool {
 }
 
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const fixture_mod = @import("../kld_fixture.zig");
 const util = @import("../kld_capture_util.zig");
 
@@ -256,38 +255,72 @@ test "kld: the hy_v4_flash capture floor is the least budget the streamed load's
     try testing.expectError(error.SsdBudgetBelowResident, model_load_streaming.planExpertStreaming(io, a, &cfg, dir, floor - 1, false));
 }
 
-/// The tiny's oracle, read on the CPU before any load: its 48 ids and every position's logits [48, vocab].
+/// The tiny's oracle, read directly from `oracle.safetensors` on the host: its 48 ids and every position's logits [48, vocab].
 const Oracle = struct {
     ids: [48]u32,
     logits: []f32,
     vocab: usize,
 
-    fn read(a: std.mem.Allocator, dir: []const u8) !Oracle {
-        const path = try std.fmt.allocPrintSentinel(a, "{s}/oracle.safetensors", .{dir}, 0);
+    fn read(a: std.mem.Allocator, io: std.Io, dir: []const u8) !Oracle {
+        const path = try std.fmt.allocPrint(a, "{s}/oracle.safetensors", .{dir});
         defer a.free(path);
-        const cpu = mlx.mlx_default_cpu_stream_new();
-        defer _ = mlx.mlx_stream_free(cpu);
-        var w = model_weights.Weights.init(a);
-        defer w.deinit();
-        try model_weights.loadSafetensorsFile(a, &w, path.ptr, cpu, true);
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 28));
+        defer a.free(raw);
+        if (raw.len < 8) return error.InvalidSafetensors;
+        const hlen = std.mem.readInt(u64, raw[0..8], .little);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw[8 .. 8 + hlen], .{});
+        defer parsed.deinit();
+        const body = raw[8 + hlen ..];
+        const root = parsed.value.object;
         var o: Oracle = .{ .ids = undefined, .logits = undefined, .vocab = 0 };
-        const ids = try hostF32(a, w.get("ids") orelse return error.Hy4OracleIds, cpu);
+        const ids_meta = (root.get("ids") orelse return error.Hy4OracleIds).object;
+        const ids = try decodeSafetensorF32(a, body, ids_meta, null);
         defer a.free(ids);
         for (&o.ids, ids[0..48]) |*d, v| d.* = @intFromFloat(v);
-        const logits = w.get("logits") orelse return error.Hy4OracleLogits;
-        o.vocab = @intCast(mlx.getShape(logits)[1]);
-        o.logits = try hostF32(a, logits, cpu);
+        const logits_meta = (root.get("logits") orelse return error.Hy4OracleLogits).object;
+        var shape: [4]usize = @splat(0);
+        o.logits = try decodeSafetensorF32(a, body, logits_meta, &shape);
+        o.vocab = shape[1];
         return o;
     }
 };
 
-fn hostF32(a: std.mem.Allocator, x: mlx.mlx_array, s: mlx.mlx_stream) ![]f32 {
-    var c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(c);
-    try mlx.check(mlx.mlx_astype(&c, x, .float32, s));
-    try mlx.check(mlx.mlx_array_eval(c));
-    const p = mlx.mlx_array_data_float32(c) orelse return error.HostRead;
-    return a.dupe(f32, p[0..mlx.mlx_array_size(c)]);
+fn decodeSafetensorF32(a: std.mem.Allocator, body: []const u8, meta: std.json.ObjectMap, shape_out: ?*[4]usize) ![]f32 {
+    const dt = meta.get("dtype").?.string;
+    const off = meta.get("data_offsets").?.array.items;
+    if (shape_out) |sh| {
+        const dims = meta.get("shape").?.array.items;
+        for (dims, 0..) |d, i| if (i < 4) {
+            sh[i] = @intCast(d.integer);
+        };
+    }
+    const bytes = body[@intCast(off[0].integer)..@intCast(off[1].integer)];
+    if (std.mem.eql(u8, dt, "F32")) {
+        const out = try a.alloc(f32, bytes.len / 4);
+        for (out, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little));
+        return out;
+    } else if (std.mem.eql(u8, dt, "BF16")) {
+        const out = try a.alloc(f32, bytes.len / 2);
+        for (out, 0..) |*v, i| v.* = @bitCast(@as(u32, std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little)) << 16);
+        return out;
+    } else if (std.mem.eql(u8, dt, "I32")) {
+        const out = try a.alloc(f32, bytes.len / 4);
+        for (out, 0..) |*v, i| v.* = @floatFromInt(std.mem.readInt(i32, bytes[i * 4 ..][0..4], .little));
+        return out;
+    } else if (std.mem.eql(u8, dt, "U32")) {
+        const out = try a.alloc(f32, bytes.len / 4);
+        for (out, 0..) |*v, i| v.* = @floatFromInt(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little));
+        return out;
+    } else if (std.mem.eql(u8, dt, "I64")) {
+        const out = try a.alloc(f32, bytes.len / 8);
+        for (out, 0..) |*v, i| v.* = @floatFromInt(std.mem.readInt(i64, bytes[i * 8 ..][0..8], .little));
+        return out;
+    } else if (std.mem.eql(u8, dt, "U64")) {
+        const out = try a.alloc(f32, bytes.len / 8);
+        for (out, 0..) |*v, i| v.* = @floatFromInt(std.mem.readInt(u64, bytes[i * 8 ..][0..8], .little));
+        return out;
+    }
+    return error.UnsupportedDtype;
 }
 
 /// The worst |got - want| over a row, as a fraction of the row's peak.
@@ -312,7 +345,7 @@ fn compareJson(a: std.mem.Allocator, io: std.Io, path: []const u8) !Compared {
 
 test "kld: a hy_v4_flash teacher captured streamed holds the oracle's logits, a compare of the same load reads KLD 0, and a kv8 student a small non-zero KLD (HY4_BF16_TINY)" {
     const dir = std.mem.span(std.c.getenv("HY4_BF16_TINY") orelse return error.SkipZigTest);
-    try mlx.requireGpu();
+    try api.requireGpu();
     const fwd = @import("hy4_forward.zig");
     const was = fwd.products;
     defer fwd.products = was;
@@ -321,7 +354,7 @@ test "kld: a hy_v4_flash teacher captured streamed holds the oracle's logits, a 
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const oracle = try Oracle.read(arena, dir);
+    const oracle = try Oracle.read(arena, io, dir);
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

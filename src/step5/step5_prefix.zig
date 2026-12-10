@@ -4,7 +4,7 @@
 //! pre-allocated slots (`Model.point_fixed`) so next-turn rollback costs zero row copies; SSD-first write-through
 //! writes rows once per `row_span` segment via `prefix_controller.PointPrefix`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const trunk = @import("../trunk.zig");
 const pc = @import("../prefix_cache.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
@@ -31,7 +31,7 @@ const snap_slots = [per_layer][2]?usize{ .{ 0, 1 }, .{ 2, 3 }, .{ 4, 5 }, .{ 6, 
 
 const Spec = struct {
     pub const deps = .{
-        .mlx = mlx,
+        .mlx = api.prefix_compat,
         .trunk = trunk,
         .pc = pc,
         .kv_disk_cache = kv_disk_cache,
@@ -79,7 +79,7 @@ const Spec = struct {
         return step5_flags.storesKv(kv);
     }
 
-    pub fn stateArrays(st: anytype, out: *[max_state_arrays]mlx.mlx_array) []mlx.mlx_array {
+    pub fn stateArrays(st: anytype, out: *[max_state_arrays]api.Arr) []api.Arr {
         return step5_model.stateArrays(st, out);
     }
 
@@ -88,7 +88,7 @@ const Spec = struct {
     }
 
     pub fn addRequest(held: anytype, r: *const Request, layers: usize) !void {
-        var arrays: [max_state_arrays]mlx.mlx_array = undefined;
+        var arrays: [max_state_arrays]api.Arr = undefined;
         for (r.state[0..layers]) |*st| for (step5_model.stateArrays(st, &arrays)) |a| try held.take(a, true);
         if (r.last_hidden) |h| try held.take(h, true);
         if (r.hidden_fixed) |h| try held.take(h, true);
@@ -247,7 +247,7 @@ test "R3S-09: step5_prefix.pack frees layers and point arrays when m.placeholder
     defer a.free(points);
     for (points) |*row| row.* = @splat(null);
     var z = [_]u8{42};
-    points[0][0] = try mlx.newData(&z, &.{1}, .uint8);
+    points[0][0] = try api.newData(&z, &.{1}, .uint8);
 
     try std.testing.expectError(error.Step5CheckpointPlaceholder, pack(a, &dummy_model, points, 4));
     try std.testing.expect(points[0][0] == null);

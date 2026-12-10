@@ -5,8 +5,8 @@
 //! `gemv`'s thread layout and its f32 accumulation order (`gemv.h`, `GEMVKernel`: 4 rows per simdgroup, 4 columns a
 //! thread, `simd_shuffle_down` over 32 lanes), so each output element is the one `gather_mm` writes.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
-const Arr = mlx.mlx_array;
+const api = @import("../tensor/api.zig");
+const Arr = api.Arr;
 
 /// Output rows a threadgroup covers: 4 simdgroups of `gemv`'s 4 rows.
 const tile_rows: c_int = 16;
@@ -91,18 +91,11 @@ pub const source: [:0]const u8 =
     \\}
 ;
 
-var kernel: ?mlx.mlx_fast_metal_kernel = null;
+var kernel: ?api.Kernel = null;
 
-fn getKernel() !mlx.mlx_fast_metal_kernel {
+fn getKernel() !api.Kernel {
     if (kernel) |k| return k;
-    const input_names = [_][*:0]const u8{ "bank", "rows", "groups", "picks" };
-    const output_names = [_][*:0]const u8{"out"};
-    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
-    defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
-    defer _ = mlx.mlx_vector_string_free(out_vec);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_hy4_expert_mv", in_vec, out_vec, source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_hy4_expert_mv", &.{ "bank", "rows", "groups", "picks" }, &.{"out"}, source, "", true, false);
     kernel = k;
     return k;
 }
@@ -115,8 +108,8 @@ pub const Plan = struct {
     n_groups: usize,
 
     pub fn deinit(self: Plan) void {
-        _ = mlx.mlx_array_free(self.groups);
-        _ = mlx.mlx_array_free(self.picks);
+        api.free(self.groups);
+        api.free(self.picks);
     }
 };
 
@@ -143,42 +136,35 @@ pub fn plan(gpa: std.mem.Allocator, bank_rows: []const u32, order: []const u32, 
     // The groups follow the picks, a readback: a dry recording plans one a pick, the most there can be.
     const n_groups = @import("../tensor/plan/plan_api.zig").bound(groups.items.len / 3, order.len);
     try groups.appendNTimes(gpa, 0, 3 * n_groups - groups.items.len);
+    const groups_arr = try api.newData(groups.items.ptr, &.{@intCast(groups.items.len)}, .uint32);
+    errdefer api.free(groups_arr);
+    const picks_arr = try api.newData(pairs.ptr, &.{@intCast(pairs.len)}, .uint32);
     return .{
-        .groups = mlx.mlx_array_new_data(groups.items.ptr, &[_]c_int{@intCast(groups.items.len)}, 1, .uint32),
-        .picks = mlx.mlx_array_new_data(pairs.ptr, &[_]c_int{@intCast(pairs.len)}, 1, .uint32),
+        .groups = groups_arr,
+        .picks = picks_arr,
         .n_groups = n_groups,
     };
 }
 
 /// `out[dest j] = bank[e_j] @ rows[operand j]` for every planned pick: `bank` [S, N, K] BF16, `rows` [R, K] BF16 or f32,
 /// `out` [out_rows, N] of the rows' dtype (a row no pick names is unset). N is a multiple of 16.
-pub fn product(s: mlx.mlx_stream, bank: Arr, rows: Arr, p: Plan, out_rows: c_int) !Arr {
-    const bs = mlx.getShape(bank);
-    const dtype = mlx.mlx_array_dtype(rows);
-    if (bs.len != 3 or mlx.mlx_array_dtype(bank) != .bfloat16 or (dtype != .bfloat16 and dtype != .float32)) return error.Hy4ExpertMvOperand;
+pub fn product(_: api.Stream, bank: Arr, rows: Arr, p: Plan, out_rows: c_int) !Arr {
+    const bs = api.getShape(bank);
+    const dtype = api.dtype(rows);
+    if (bs.len != 3 or api.dtype(bank) != .bfloat16 or (dtype != .bfloat16 and dtype != .float32)) return error.Hy4ExpertMvOperand;
     const n = bs[1];
     const k = bs[2];
-    if (@rem(n, tile_rows) != 0 or mlx.getShape(rows)[1] != k) return error.Hy4ExpertMvOperand;
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ out_rows, n }, 2, dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * @as(c_int, @intCast(p.n_groups)), 4 * @divExact(n, tile_rows), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 4, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TW", .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NV", @as(c_int, vectors)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NDIM", n));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KDIM", k));
-    const inputs = [_]Arr{ bank, rows, p.groups, p.picks };
-    const in_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
-    defer _ = mlx.mlx_vector_array_free(in_vec);
-    var outputs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, try getKernel(), in_vec, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
-    return out;
+    if (@rem(n, tile_rows) != 0 or api.getShape(rows)[1] != k) return error.Hy4ExpertMvOperand;
+    var cfg: api.KernelConfig = .{};
+    try cfg.addOutput(&.{ out_rows, n }, dtype);
+    cfg.grid = .{ 32 * @as(c_int, @intCast(p.n_groups)), 4 * @divExact(n, tile_rows), 1 };
+    cfg.group = .{ 32, 4, 1 };
+    try cfg.addTemplate("T", .{ .dtype = dtype });
+    try cfg.addTemplate("TW", .{ .dtype = .bfloat16 });
+    try cfg.addTemplate("NV", .{ .int = @as(c_int, vectors) });
+    try cfg.addTemplate("NDIM", .{ .int = n });
+    try cfg.addTemplate("KDIM", .{ .int = k });
+    return api.launch1(try getKernel(), &.{ bank, rows, p.groups, p.picks }, &cfg);
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────────────────────────
@@ -224,7 +210,7 @@ fn randomBf16(gpa: std.mem.Allocator, rnd: std.Random, n: usize) ![]u16 {
 
 /// The product on random bytes in the shape the layers run, against `gather_mm`, byte for byte,
 /// at both f32 and BF16 rows, sharing the random inputs across the two dtypes.
-fn parityCaseBoth(s: mlx.mlx_stream, n: usize, k: usize, slots: usize, picks: usize, seed: u64) !void {
+fn parityCaseBoth(s: api.Stream, n: usize, k: usize, slots: usize, picks: usize, seed: u64) !void {
     const gpa = testing.allocator;
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
@@ -233,16 +219,16 @@ fn parityCaseBoth(s: mlx.mlx_stream, n: usize, k: usize, slots: usize, picks: us
     const rows_n = picks / 3 + 1;
     const rows_bits = try randomBf16(gpa, rnd, rows_n * k);
     defer gpa.free(rows_bits);
-    const bank = mlx.mlx_array_new_data(bank_host.ptr, &[_]c_int{ @intCast(slots), @intCast(n), @intCast(k) }, 3, .bfloat16);
-    defer _ = mlx.mlx_array_free(bank);
-    const rows_bf16 = mlx.mlx_array_new_data(rows_bits.ptr, &[_]c_int{ @intCast(rows_n), @intCast(k) }, 2, .bfloat16);
-    defer _ = mlx.mlx_array_free(rows_bf16);
+    const bank = try api.newData(bank_host.ptr, &.{ @intCast(slots), @intCast(n), @intCast(k) }, .bfloat16);
+    defer api.free(bank);
+    const rows_bf16 = try api.newData(rows_bits.ptr, &.{ @intCast(rows_n), @intCast(k) }, .bfloat16);
+    defer api.free(rows_bf16);
     // f32 rows hold more than a BF16's bits, as the f32 products' latent rows do.
     const rows_wide = try gpa.alloc(f32, rows_n * k);
     defer gpa.free(rows_wide);
     for (rows_wide, rows_bits, 0..) |*d, bits, i| d.* = @as(f32, @bitCast(@as(u32, bits) << 16)) * (1.0 + @as(f32, @floatFromInt(i % 7)) * 0.0001234);
-    const rows_f32 = mlx.mlx_array_new_data(rows_wide.ptr, &[_]c_int{ @intCast(rows_n), @intCast(k) }, 2, .float32);
-    defer _ = mlx.mlx_array_free(rows_f32);
+    const rows_f32 = try api.newData(rows_wide.ptr, &.{ @intCast(rows_n), @intCast(k) }, .float32);
+    defer api.free(rows_f32);
     const e = try gpa.alloc(u32, picks);
     defer gpa.free(e);
     const src = try gpa.alloc(u32, picks);
@@ -264,39 +250,44 @@ fn parityCaseBoth(s: mlx.mlx_stream, n: usize, k: usize, slots: usize, picks: us
     for (order, operand) |i, *d| d.* = src[i];
     const pl = try plan(gpa, e, order, operand, order);
     defer pl.deinit();
-    for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dtype| {
+    for ([_]api.Dtype{ .float32, .bfloat16 }) |dtype| {
         const rows = if (dtype == .float32) rows_f32 else rows_bf16;
         // The old path: one gemv per pick, `[P, 1, K]` against the transposed bank.
         var o: @import("../mlx_ops.zig").Ops = .{ .s = s };
         defer o.deinit();
-        const lhs = try o.own(mlx.mlx_array_new_data(src.ptr, &[_]c_int{@intCast(picks)}, 1, .uint32));
-        const rhs = try o.own(mlx.mlx_array_new_data(e.ptr, &[_]c_int{@intCast(picks)}, 1, .uint32));
+        const lhs = try o.own(try api.newData(src.ptr, &.{@intCast(picks)}, .uint32));
+        const rhs = try o.own(try api.newData(e.ptr, &.{@intCast(picks)}, .uint32));
         const x = try o.reshape(rows, &.{ @intCast(rows_n), 1, @intCast(k) });
         // At f32 the product runs over the bank widened to f32, as the layer's does.
         const w = try o.transpose(try o.cast(bank, dtype), &.{ 0, 2, 1 });
-        const want = try o.slot();
-        try mlx.check(mlx.mlx_gather_mm(want, x, w, lhs, rhs, false, s));
-        const want_flat = try o.reshape(want.*, &.{ @intCast(picks), @intCast(n) });
-        try mlx.check(mlx.mlx_array_eval(want_flat));
+        const want = try o.own(try api.gatherMm(x, w, lhs, rhs, false));
+        const want_flat = try o.reshape(want, &.{ @intCast(picks), @intCast(n) });
+        try api.eval(want_flat);
         const got = try product(s, bank, rows, pl, @intCast(picks));
-        defer _ = mlx.mlx_array_free(got);
-        try mlx.check(mlx.mlx_array_eval(got));
+        defer api.free(got);
+        try api.eval(got);
         if (dtype == .float32) {
-            const a = (mlx.mlx_array_data_float32(want_flat) orelse return error.MlxArrayDataNull)[0 .. picks * n];
-            const b = (mlx.mlx_array_data_float32(got) orelse return error.MlxArrayDataNull)[0 .. picks * n];
+            const a = try api.data(f32, want_flat);
+            const b = try api.data(f32, got);
             try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
         } else {
-            const a = (mlx.mlx_array_data_bfloat16(want_flat) orelse return error.MlxArrayDataNull)[0 .. picks * n];
-            const b = (mlx.mlx_array_data_bfloat16(got) orelse return error.MlxArrayDataNull)[0 .. picks * n];
+            const a = try api.data(u16, want_flat);
+            const b = try api.data(u16, got);
             try testing.expectEqualSlices(u16, a, b);
         }
     }
 }
 
 test "hy4 expert mv: the product is gather_mm's bytes, at f32 and BF16 rows, at the layers' shapes and at the tiny's" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+    const exact = api.engine.exactF32();
+    defer exact.end();
     try parityCaseBoth(s, 64, 32, 8, 100, 1);
     try parityCaseBoth(s, 32, 32, 8, 37, 2);
     try parityCaseBoth(s, 3072, 1536, 16, 700, 3);

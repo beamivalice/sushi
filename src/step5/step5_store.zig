@@ -8,7 +8,7 @@
 //!   `pending_k_buf`/`pending_z_buf` `[region_size, proxy_dim]` tail buffers (views `pending_k`/`pending_z`
 //!   updated in-place with zero per-forward allocations).
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const row_store = @import("../row_store.zig");
@@ -18,7 +18,7 @@ const plan = @import("../tensor/plan/plan_api.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const step5_kv = @import("step5_kv.zig");
 const step5_index = @import("step5_index.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 
 /// Growth divisor for `row_store.Store` (matches `step5_bill.zig` `rows_grow_div = 16`).
 pub const rows_grow_div: usize = 16;
@@ -29,18 +29,18 @@ fn ci(v: usize) c_int {
 
 /// Writes `src` into `slot.*` starting at `row0` along axis 0 (and 0 along remaining axes), in place when `slot.*`
 /// already holds a compatible `shape` / dtype ring buffer (zero allocation inside forward!).
-pub fn writeFixedAt(slot: *?Arr, src: Arr, row0: usize, shape: []const c_int, s: mlx.mlx_stream) !void {
-    const dt = mlx.mlx_array_dtype(src);
-    if (slot.*) |b| if (mlx.mlx_array_dtype(b) != dt or !std.mem.eql(c_int, mlx.getShape(b), shape)) {
-        _ = mlx.mlx_array_free(b);
+pub fn writeFixedAt(slot: *?Arr, src: Arr, row0: usize, shape: []const c_int, s: api.Stream) !void {
+    const dt = api.dtype(src);
+    if (slot.*) |b| if (api.dtype(b) != dt or !std.mem.eql(c_int, api.getShape(b), shape)) {
+        api.free(b);
         slot.* = null;
     };
     if (slot.* == null) {
-        const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+        const owned = if (api.isStream(s)) api.engine.widePhase() else null;
         defer if (owned) |w| w.end();
         slot.* = (try mlx_pages.ringBuffer(shape, dt, s)).array;
     }
-    const src_sh = mlx.getShape(src);
+    const src_sh = api.getShape(src);
     if (src_sh.len != shape.len) return error.Step5PointMismatch;
     var start: [4]c_int = @splat(0);
     var stop: [4]c_int = @splat(0);
@@ -50,27 +50,24 @@ pub fn writeFixedAt(slot: *?Arr, src: Arr, row0: usize, shape: []const c_int, s:
         stop[0] += ci(row0);
     }
     const next = blk: {
-        var up = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(up);
+        var up = api.empty();
+        errdefer api.free(up);
         break :blk try mlx_pages.InPlace.adopt(slot.*.?, .ring).write(&up, src, start[0..shape.len], stop[0..shape.len], s);
     };
-    _ = mlx.mlx_array_free(slot.*.?);
+    api.free(slot.*.?);
     slot.* = next.array;
     try next.landed(s);
 }
 
 /// Writes `src` into `slot.*` starting at index 0 along every axis.
-pub fn writeFixed(slot: *?Arr, src: Arr, shape: []const c_int, s: mlx.mlx_stream) !void {
+pub fn writeFixed(slot: *?Arr, src: Arr, shape: []const c_int, s: api.Stream) !void {
     return writeFixedAt(slot, src, 0, shape, s);
 }
 
 /// First `rows` rows of a 2D array `b` as a view (caller owns).
-pub fn headRows(b: Arr, rows: usize, s: mlx.mlx_stream) !Arr {
-    const sh = mlx.getShape(b);
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_slice(&out, b, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(rows), sh[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
-    return out;
+pub fn headRows(b: Arr, rows: usize, _: api.Stream) !Arr {
+    const sh = api.getShape(b);
+    return api.slice(b, &.{ 0, 0 }, &.{ ci(rows), sh[1] }, &.{ 1, 1 });
 }
 
 fn bufPoolBytes(a: ?Arr) u64 {
@@ -129,7 +126,7 @@ pub const SlidingState = struct {
     pub fn deinit(self: *SlidingState) void {
         inline for (.{ &self.k_bf16, &self.v_bf16, &self.k_q, &self.k_s, &self.k_b, &self.v_q, &self.v_s, &self.v_b }) |slot| {
             if (slot.*) |a| {
-                _ = mlx.mlx_array_free(a);
+                api.free(a);
                 slot.* = null;
             }
         }
@@ -153,9 +150,9 @@ pub const SlidingState = struct {
     }
 
     /// Pre-allocates ring buffers via `mlx_pages.ringBuffer` so forwards allocate zero state.
-    pub fn reserve(self: *SlidingState, s: mlx.mlx_stream) !void {
+    pub fn reserve(self: *SlidingState, s: api.Stream) !void {
         if (self.kv_cfg.isQuant() and self.head_dim % 64 != 0) return error.Step5KvWidthUnsupported;
-        const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+        const owned = if (api.isStream(s)) api.engine.widePhase() else null;
         defer if (owned) |w| w.end();
         const cols = self.hkv * self.head_dim;
         if (!self.kv_cfg.isQuant()) {
@@ -175,14 +172,14 @@ pub const SlidingState = struct {
 
     pub fn dropNonSole(self: *SlidingState) !void {
         inline for (.{ &self.k_bf16, &self.v_bf16, &self.k_q, &self.k_s, &self.k_b, &self.v_q, &self.v_s, &self.v_b }) |slot| {
-            if (slot.*) |b| if (!try mlx.engine.sole(b)) {
-                _ = mlx.mlx_array_free(b);
+            if (slot.*) |b| if (!try api.engine.sole(b)) {
+                api.free(b);
                 slot.* = null;
             };
         }
     }
 
-    fn ensureAllocated(self: *SlidingState, s: mlx.mlx_stream) !void {
+    fn ensureAllocated(self: *SlidingState, s: api.Stream) !void {
         if (!self.kv_cfg.isQuant()) {
             if (self.k_bf16 != null and self.v_bf16 != null) return;
         } else {
@@ -192,16 +189,15 @@ pub const SlidingState = struct {
         try self.reserve(s);
     }
 
-    fn writeSpan2d(dst: *Arr, src: Arr, start_slot: usize, count: usize, cols: usize, s: mlx.mlx_stream) !void {
-        const w = @as(usize, @intCast(mlx.getShape(dst.*)[0]));
+    fn writeSpan2d(dst: *Arr, src: Arr, start_slot: usize, count: usize, cols: usize, s: api.Stream) !void {
+        const w = @as(usize, @intCast(api.getShape(dst.*)[0]));
         const first = @min(count, w - start_slot);
         {
-            var part = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(part);
-            try mlx.check(mlx.mlx_slice(&part, src, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(first), ci(cols) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            const part = try api.slice(src, &.{ 0, 0 }, &.{ ci(first), ci(cols) }, &.{ 1, 1 });
+            defer api.free(part);
             const written = blk: {
-                var up = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(up);
+                var up = api.empty();
+                errdefer api.free(up);
                 break :blk try mlx_pages.InPlace.adopt(dst.*, .ring).write(
                     &up,
                     part,
@@ -210,18 +206,17 @@ pub const SlidingState = struct {
                     s,
                 );
             };
-            _ = mlx.mlx_array_free(dst.*);
+            api.free(dst.*);
             dst.* = written.array;
             try written.landed(s);
         }
         if (first < count) {
             const rem = count - first;
-            var part = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(part);
-            try mlx.check(mlx.mlx_slice(&part, src, &[_]c_int{ ci(first), 0 }, 2, &[_]c_int{ ci(count), ci(cols) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            const part = try api.slice(src, &.{ ci(first), 0 }, &.{ ci(count), ci(cols) }, &.{ 1, 1 });
+            defer api.free(part);
             const written = blk: {
-                var up = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(up);
+                var up = api.empty();
+                errdefer api.free(up);
                 break :blk try mlx_pages.InPlace.adopt(dst.*, .ring).write(
                     &up,
                     part,
@@ -230,15 +225,15 @@ pub const SlidingState = struct {
                     s,
                 );
             };
-            _ = mlx.mlx_array_free(dst.*);
+            api.free(dst.*);
             dst.* = written.array;
             try written.landed(s);
         }
     }
 
     /// Appends `k [T, hkv, head_dim]` and `v [T, hkv, head_dim]` BF16 into the sliding ring buffer.
-    pub fn append(self: *SlidingState, k_in: Arr, v_in: Arr, s: mlx.mlx_stream) !void {
-        const sh = mlx.getShape(k_in);
+    pub fn append(self: *SlidingState, k_in: Arr, v_in: Arr, s: api.Stream) !void {
+        const sh = api.getShape(k_in);
         const total_t: usize = @intCast(sh[0]);
         if (total_t == 0) return;
         try self.ensureAllocated(s);
@@ -345,7 +340,7 @@ pub const SlidingState = struct {
                 k2 = try o.slice(self.k_bf16.?, 0, 0, ci(live));
                 v2 = try o.slice(self.v_bf16.?, 0, 0, ci(live));
             }
-        } else if (self.kv_cfg.bits == 8 and self.kv_cfg.group_size == 64 and mlx.streamIsGpu(o.s)) {
+        } else if (self.kv_cfg.bits == 8 and self.kv_cfg.group_size == 64 and api.streamIsGpu(o.s)) {
             const start_r: c_int = if (wrapped_real) ci(oldest_real) else 0;
             const rlen: c_int = if (wrapped_real) ci(self.window) else 0;
             k2 = try o.own(try step5_kv.dequantQ8(o.s, self.k_q.?, self.k_s.?, self.k_b.?, ci(live), start_r, rlen));
@@ -441,7 +436,7 @@ pub const DsaState = struct {
         if (self.summary_init) self.summary.deinit();
         inline for (.{ &self.pending_k_buf, &self.pending_z_buf }) |slot| {
             if (slot.*) |a| {
-                _ = mlx.mlx_array_free(a);
+                api.free(a);
                 slot.* = null;
             }
         }
@@ -473,7 +468,7 @@ pub const DsaState = struct {
         return total;
     }
 
-    pub fn storesExceed(self: *const DsaState, reach: usize, s: mlx.mlx_stream) bool {
+    pub fn storesExceed(self: *const DsaState, reach: usize, s: api.Stream) bool {
         const kv_bound = row_store.capBound(reach, rows_grow_div);
         if (self.kv_bf16) |st| if (st.cap > 0 and !st.fitsBill(kv_bound, s)) return true;
         if (self.k_qstore) |st| if (st.cap > 0 and !st.fitsBill(kv_bound, s)) return true;
@@ -486,9 +481,9 @@ pub const DsaState = struct {
     }
 
     /// Pre-allocates growable KV + summary stores and fixed pending tail buffers for `reach` tokens.
-    pub fn reserveFor(self: *DsaState, reach: usize, s: mlx.mlx_stream) !void {
+    pub fn reserveFor(self: *DsaState, reach: usize, s: api.Stream) !void {
         if (self.kv_cfg.isQuant() and self.head_dim % 64 != 0) return error.Step5KvWidthUnsupported;
-        const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+        const owned = if (api.isStream(s)) api.engine.widePhase() else null;
         defer if (owned) |w| w.end();
         if (reach > 0) {
             const kv_bound = row_store.capBound(reach, rows_grow_div);
@@ -521,28 +516,28 @@ pub const DsaState = struct {
     pub fn dropNonSole(self: *DsaState) !void {
         inline for (.{ &self.kv_bf16, &self.k_qstore, &self.v_qstore }) |opt| {
             if (opt.*) |*st| {
-                for (st.bufs[0..st.n]) |b| if (b.array.ctx != null and !try mlx.engine.sole(b.array)) {
+                for (st.bufs[0..st.n]) |b| if (b.array.ctx != null and !try api.engine.sole(b.array)) {
                     st.deinit();
                     break;
                 };
             }
         }
         if (self.summary_init) {
-            for (self.summary.bufs[0..self.summary.n]) |b| if (b.array.ctx != null and !try mlx.engine.sole(b.array)) {
+            for (self.summary.bufs[0..self.summary.n]) |b| if (b.array.ctx != null and !try api.engine.sole(b.array)) {
                 self.summary.deinit();
                 break;
             };
         }
         inline for (.{ &self.pending_k_buf, &self.pending_z_buf }) |slot| {
-            if (slot.*) |b| if (!try mlx.engine.sole(b)) {
-                _ = mlx.mlx_array_free(b);
+            if (slot.*) |b| if (!try api.engine.sole(b)) {
+                api.free(b);
                 slot.* = null;
             };
         }
     }
 
-    pub fn trimTo(self: *DsaState, keep: usize, s: mlx.mlx_stream) !void {
-        const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    pub fn trimTo(self: *DsaState, keep: usize, s: api.Stream) !void {
+        const owned = if (api.isStream(s)) api.engine.widePhase() else null;
         defer if (owned) |w| w.end();
         const kv_billed = if (keep > 0) row_store.capBound(keep, rows_grow_div) else 0;
         if (self.kv_bf16) |*st| if (st.cap > 0 and !st.fitsBill(kv_billed, s)) try st.trim(s);
@@ -556,7 +551,7 @@ pub const DsaState = struct {
 
     /// Sets `pending_k_buf`/`pending_z_buf` from fixed block copies (`[rows, proxy_dim]` or `[region_size, proxy_dim]` BF16)
     /// with `rows` live rows.
-    pub fn setPendingFromBlock(self: *DsaState, src_k: ?Arr, src_z: ?Arr, rows: usize, s: mlx.mlx_stream) !void {
+    pub fn setPendingFromBlock(self: *DsaState, src_k: ?Arr, src_z: ?Arr, rows: usize, s: api.Stream) !void {
         self.pending_len = rows;
         if (rows == 0 or self.proxy_dim == 0 or self.region_size <= 1) return;
         const sk = src_k orelse return error.Step5PointMismatch;
@@ -567,8 +562,8 @@ pub const DsaState = struct {
     }
 
     /// Appends `k [T, hkv, head_dim]` and `v [T, hkv, head_dim]` BF16 into the DSA K/V row store.
-    pub fn appendKv(self: *DsaState, k_in: Arr, v_in: Arr, s: mlx.mlx_stream) !void {
-        const sh = mlx.getShape(k_in);
+    pub fn appendKv(self: *DsaState, k_in: Arr, v_in: Arr, s: api.Stream) !void {
+        const sh = api.getShape(k_in);
         const t: usize = @intCast(sh[0]);
         if (t == 0) return;
         if (self.kv_cfg.isQuant() and self.head_dim % 64 != 0) return error.Step5KvWidthUnsupported;
@@ -581,7 +576,7 @@ pub const DsaState = struct {
         if (!self.kv_cfg.isQuant()) {
             const st = &self.kv_bf16.?;
             if (st.used + t > st.cap) {
-                const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+                const owned = if (api.isStream(s)) api.engine.widePhase() else null;
                 defer if (owned) |w| w.end();
                 try st.reserveAppend(t, s);
             }
@@ -590,12 +585,12 @@ pub const DsaState = struct {
             var ks = &self.k_qstore.?;
             var vs = &self.v_qstore.?;
             if (ks.used + t > ks.cap or vs.used + t > vs.cap) {
-                const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+                const owned = if (api.isStream(s)) api.engine.widePhase() else null;
                 defer if (owned) |w| w.end();
                 try ks.reserveAppend(t, s);
                 try vs.reserveAppend(t, s);
             }
-            const try_fast = self.kv_cfg.bits == 8 and self.kv_cfg.group_size == 64 and mlx.engine.isStream(s);
+            const try_fast = self.kv_cfg.bits == 8 and self.kv_cfg.group_size == 64 and api.isStream(s);
             if (try_fast) {
                 const wrote = try step5_kv.appendQ8InPlace(
                     s,
@@ -625,8 +620,8 @@ pub const DsaState = struct {
     /// Appends `index_k [T, proxy_dim]` and `index_z [T, proxy_dim]` BF16, compressing every completed
     /// `region_size`-token block into FP8 E4M3fn summaries and retaining the ragged `< region_size` tail in-place
     /// inside `pending_k_buf` / `pending_z_buf` (zero per-forward state allocation and zero buffer aliasing!).
-    pub fn appendIndex(self: *DsaState, index_k: Arr, index_z: Arr, s: mlx.mlx_stream, use_gpu_kernel: bool) !void {
-        const sh = mlx.getShape(index_k);
+    pub fn appendIndex(self: *DsaState, index_k: Arr, index_z: Arr, s: api.Stream, use_gpu_kernel: bool) !void {
+        const sh = api.getShape(index_k);
         const t: usize = @intCast(sh[0]);
         if (t == 0) return;
 
@@ -666,12 +661,12 @@ pub const DsaState = struct {
                     try o_full.contiguous(try o_full.slice(z_cur, 0, 0, ci(take_cur)))
                 else
                     z_cur;
-                const sum_fp8 = if (use_gpu_kernel and mlx.streamIsGpu(s))
+                const sum_fp8 = if (use_gpu_kernel and api.streamIsGpu(s))
                     try o_full.own(try step5_index.compressRegions(s, kf, zf, ci(self.region_size)))
                 else
                     try compressRegionsHost(&o_full, kf, zf, n_full, self.region_size, self.proxy_dim);
                 if (self.summary.used + n_full > self.summary.cap) {
-                    const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+                    const owned = if (api.isStream(s)) api.engine.widePhase() else null;
                     defer if (owned) |w| w.end();
                     try self.summary.reserveAppend(n_full, s);
                 }
@@ -722,7 +717,7 @@ pub const DsaState = struct {
         if (!self.kv_cfg.isQuant()) {
             k2 = try o.own(try self.kv_bf16.?.held(0, o.s));
             v2 = try o.own(try self.kv_bf16.?.held(1, o.s));
-        } else if (self.kv_cfg.bits == 8 and self.kv_cfg.group_size == 64 and mlx.streamIsGpu(o.s)) {
+        } else if (self.kv_cfg.bits == 8 and self.kv_cfg.group_size == 64 and api.streamIsGpu(o.s)) {
             const ks = &self.k_qstore.?;
             const vs = &self.v_qstore.?;
             k2 = try o.own(try step5_kv.dequantQ8(o.s, ks.buf(0), ks.buf(1), ks.buf(2), ci(self.pos), 0, 0));
@@ -800,11 +795,11 @@ fn compressRegionsHost(o: *Ops, k: Arr, z: Arr, n_regions: usize, rsize: usize, 
     const gpa = std.heap.c_allocator;
     const kf = try o.contiguous(try o.cast(k, .float32));
     const zf = try o.contiguous(try o.cast(z, .float32));
-    try mlx.check(mlx.mlx_array_eval(kf));
-    try mlx.check(mlx.mlx_array_eval(zf));
+    try api.eval(kf);
+    try api.eval(zf);
     const total = n_regions * rsize * d;
-    const kd = (mlx.mlx_array_data_float32(kf) orelse return error.HostRead)[0..total];
-    const zd = (mlx.mlx_array_data_float32(zf) orelse return error.HostRead)[0..total];
+    const kd = (try api.data(f32, kf))[0..total];
+    const zd = (try api.data(f32, zf))[0..total];
 
     const out = try gpa.alloc(u8, n_regions * d);
     defer gpa.free(out);
@@ -826,7 +821,7 @@ fn compressRegionsHost(o: *Ops, k: Arr, z: Arr, n_regions: usize, rsize: usize, 
             out[r * d + c] = step5_index.hostF32ToE4m3(bf16Round(val));
         }
     }
-    return o.own(try mlx.newData(out.ptr, &.{ ci(n_regions), ci(d) }, .uint8));
+    return o.own(try api.newData(out.ptr, &.{ ci(n_regions), ci(d) }, .uint8));
 }
 
 pub const LayerState = union(enum) {
@@ -847,7 +842,7 @@ pub const LayerState = union(enum) {
         }
     }
 
-    pub fn reserveFor(self: *LayerState, reach: usize, s: mlx.mlx_stream) !void {
+    pub fn reserveFor(self: *LayerState, reach: usize, s: api.Stream) !void {
         switch (self.*) {
             .sliding => |*sl| try sl.reserve(s),
             .dsa => |*d| try d.reserveFor(reach, s),
@@ -868,14 +863,14 @@ pub const LayerState = union(enum) {
         };
     }
 
-    pub fn storesExceed(self: *const LayerState, reach: usize, s: mlx.mlx_stream) bool {
+    pub fn storesExceed(self: *const LayerState, reach: usize, s: api.Stream) bool {
         return switch (self.*) {
             .sliding => false,
             .dsa => |*d| d.storesExceed(reach, s),
         };
     }
 
-    pub fn trimTo(self: *LayerState, keep: usize, s: mlx.mlx_stream) !void {
+    pub fn trimTo(self: *LayerState, keep: usize, s: api.Stream) !void {
         switch (self.*) {
             .sliding => {},
             .dsa => |*d| try d.trimTo(keep, s),
@@ -888,9 +883,13 @@ pub const LayerState = union(enum) {
 const testing = std.testing;
 
 test "step5 store: chunked DSA index compression matches single-chunk compression byte-for-byte" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
 
     const n_tok: usize = 20;
     const d: usize = 64;
@@ -904,8 +903,8 @@ test "step5 store: chunked DSA index compression matches single-chunk compressio
 
     var o: Ops = .{ .s = s };
     defer o.deinit();
-    const k_all = try o.cast(try o.own(try mlx.newData(k_buf.ptr, &.{ ci(n_tok), ci(d) }, .float32)), .bfloat16);
-    const z_all = try o.cast(try o.own(try mlx.newData(z_buf.ptr, &.{ ci(n_tok), ci(d) }, .float32)), .bfloat16);
+    const k_all = try o.cast(try o.own(try api.newData(k_buf.ptr, &.{ ci(n_tok), ci(d) }, .float32)), .bfloat16);
+    const z_all = try o.cast(try o.own(try api.newData(z_buf.ptr, &.{ ci(n_tok), ci(d) }, .float32)), .bfloat16);
 
     // Single chunk of 20 -> 2 complete regions + 4 pending
     var st1 = DsaState.init(4, 192, d, 8, .dense);
@@ -925,17 +924,21 @@ test "step5 store: chunked DSA index compression matches single-chunk compressio
 
     const s1 = try st1.readSummariesFp8(&o);
     const s2 = try st2.readSummariesFp8(&o);
-    try mlx.check(mlx.mlx_array_eval(s1));
-    try mlx.check(mlx.mlx_array_eval(s2));
-    const b1 = (mlx.mlx_array_data_uint8(s1) orelse return error.HostRead)[0 .. 2 * d];
-    const b2 = (mlx.mlx_array_data_uint8(s2) orelse return error.HostRead)[0 .. 2 * d];
+    try api.eval(s1);
+    try api.eval(s2);
+    const b1 = (try api.data(u8, s1))[0 .. 2 * d];
+    const b2 = (try api.data(u8, s2))[0 .. 2 * d];
     try testing.expectEqualSlices(u8, b1, b2);
 }
 
 test "step5 store: DsaState.truncate refuses cross-region mid-block truncation and supports rollback helper" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
 
     const n_tok: usize = 24;
     const d: usize = 64;
@@ -952,9 +955,9 @@ test "step5 store: DsaState.truncate refuses cross-region mid-block truncation a
 
     var o: Ops = .{ .s = s };
     defer o.deinit();
-    const k_all = try o.cast(try o.own(try mlx.newData(k_buf.ptr, &.{ ci(n_tok), ci(d) }, .float32)), .bfloat16);
-    const z_all = try o.cast(try o.own(try mlx.newData(z_buf.ptr, &.{ ci(n_tok), ci(d) }, .float32)), .bfloat16);
-    const kv_all = try o.cast(try o.own(try mlx.newData(kv_buf.ptr, &.{ ci(n_tok), 4, 192 }, .float32)), .bfloat16);
+    const k_all = try o.cast(try o.own(try api.newData(k_buf.ptr, &.{ ci(n_tok), ci(d) }, .float32)), .bfloat16);
+    const z_all = try o.cast(try o.own(try api.newData(z_buf.ptr, &.{ ci(n_tok), ci(d) }, .float32)), .bfloat16);
+    const kv_all = try o.cast(try o.own(try api.newData(kv_buf.ptr, &.{ ci(n_tok), 4, 192 }, .float32)), .bfloat16);
 
     // 1. Exact region multiple (16 toks -> pending_k_buf == null): cross-region mid-block truncate(11) MUST fail!
     var st = DsaState.init(4, 192, d, 8, .dense);
@@ -992,10 +995,10 @@ test "step5 store: DsaState.truncate refuses cross-region mid-block truncation a
     try ref_st.appendIndex(k_all, z_all, s, true);
     const got_sum = try st.readSummariesFp8(&o);
     const want_sum = try ref_st.readSummariesFp8(&o);
-    try mlx.check(mlx.mlx_array_eval(got_sum));
-    try mlx.check(mlx.mlx_array_eval(want_sum));
-    const gb = (mlx.mlx_array_data_uint8(got_sum) orelse return error.HostRead)[0 .. 3 * d];
-    const wb = (mlx.mlx_array_data_uint8(want_sum) orelse return error.HostRead)[0 .. 3 * d];
+    try api.eval(got_sum);
+    try api.eval(want_sum);
+    const gb = (try api.data(u8, got_sum))[0 .. 3 * d];
+    const wb = (try api.data(u8, want_sum))[0 .. 3 * d];
     try testing.expectEqualSlices(u8, wb, gb);
 
     // 3. `truncateForRollback` allows arbitrary rollback (caller immediately restores pending_*_buf).
@@ -1006,9 +1009,13 @@ test "step5 store: DsaState.truncate refuses cross-region mid-block truncation a
 }
 
 test "step5 store: SlidingState.ensureAllocated refills missing scale/bias buffers and KV quant refuses head_dim % 64 != 0" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
 
     // Non-multiple-of-64 head_dim refused on quantized sliding and DSA stores.
     var bad_sl = SlidingState.init(8, 2, 96, kv_quant.KVQuantConfig.affine(8));
@@ -1023,9 +1030,9 @@ test "step5 store: SlidingState.ensureAllocated refills missing scale/bias buffe
     var sl = SlidingState.init(8, 2, 192, kv_quant.KVQuantConfig.affine(8));
     defer sl.deinit();
     try sl.reserve(s);
-    _ = mlx.mlx_array_free(sl.k_s.?);
+    api.free(sl.k_s.?);
     sl.k_s = null;
-    _ = mlx.mlx_array_free(sl.v_b.?);
+    api.free(sl.v_b.?);
     sl.v_b = null;
 
     var o: Ops = .{ .s = s };

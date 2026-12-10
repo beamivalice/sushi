@@ -1,6 +1,6 @@
 //! Step-5 samples on the D97 narrow arena, backed by `sample_binding`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const sample_arena = plan.sample_arena;
 const sample_binding = @import("../tensor/plan/sample_binding.zig");
@@ -64,8 +64,7 @@ pub const record = Binding.record;
 
 test "step5 sample plan: sampleRowsMax covers solo verify_rows_max and grouped joined rows" {
     const testing = std.testing;
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
+    const s = api.nonGpuStream();
     var m = step5_model.Model{
         .gpa = testing.allocator,
         .config = .{ .num_hidden_layers = 0, .sliding_window = 8, .vocab_size = 256, .hidden_size = 128 },

@@ -4,14 +4,14 @@
 //! convolution, and an image newline closing every merged row. The tower is served as stored: BF16, or with its
 //! matrices as MLX affine codes where the pack's `vision_quant` says so (docs/pack-format.md#hy4-stq).
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const model_weights = @import("../model_weights.zig");
 const hy4_config = @import("hy4_config.zig");
 const fwd = @import("hy4_forward.zig");
 const log = @import("../log.zig");
 const io_util = @import("../io_util.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 
 const eps: f32 = 1e-5;
 pub const attn_query_rows: u32 = hy4_config.vision_attn_query_rows;
@@ -241,7 +241,7 @@ pub const Tower = struct {
             .fc2_b = try get(w, l ++ "mlp.dense_4h_to_h.bias", .{i}),
         };
         const pos = try get(w, "vit.embeddings.position_embedding.weight", .{});
-        const rows: u64 = @intCast(mlx.getShape(pos)[0]);
+        const rows: u64 = @intCast(api.getShape(pos)[0]);
         const edge = positionEdge(rows) orelse return error.Hy4VisionPositionTable;
         return .{
             .gpa = gpa,
@@ -279,7 +279,7 @@ pub const Tower = struct {
     /// The image's prompt rows [rowsOf, out_hidden] f32 from its patches [N, 3·P·P] (the processor's row-major
     /// patches, each one's values in (C, P, P) order), `grid_h` x `grid_w` of them.
     pub fn forward(self: *const Tower, o: *Ops, patches: Arr, grid_h: u32, grid_w: u32, stages: ?*Stages) !Arr {
-        const host = mlx.engine.enter(o.s);
+        const host = api.enter(o.s);
         defer host.end();
         const v = self.v;
         const n: c_int = @intCast(grid_h * grid_w);
@@ -294,14 +294,14 @@ pub const Tower = struct {
             break :blk try eo.result(try eo.binary(.add, e, try self.positions(&eo, grid_h, grid_w)));
         };
         {
-            errdefer _ = mlx.mlx_array_free(x);
-            try mlx.check(mlx.mlx_array_eval(x));
+            errdefer api.free(x);
+            try api.eval(x);
             try handOver();
             if (stages) |s| s.embed = try o.own(try o.result(x));
         }
         for (self.blocks, 0..) |*b, i| {
             const next = blk: {
-                errdefer _ = mlx.mlx_array_free(x);
+                errdefer api.free(x);
                 var bo: Ops = .{ .s = o.s };
                 defer bo.deinit();
                 const a = try bo.layerNorm(x, try bo.cast(b.norm1_w, .float32), try bo.cast(b.norm1_b, .float32), eps);
@@ -309,13 +309,13 @@ pub const Tower = struct {
                 const m = try bo.layerNorm(y, try bo.cast(b.norm2_w, .float32), try bo.cast(b.norm2_b, .float32), eps);
                 const h = try geluTanh(&bo, try affine(&bo, m, b.fc1, b.fc1_b));
                 const out = try bo.result(try bo.binary(.add, y, try affine(&bo, h, b.fc2, b.fc2_b)));
-                errdefer _ = mlx.mlx_array_free(out);
-                try mlx.check(mlx.mlx_array_eval(out));
+                errdefer api.free(out);
+                try api.eval(out);
                 break :blk out;
             };
-            _ = mlx.mlx_array_free(x);
+            api.free(x);
             x = next;
-            errdefer _ = mlx.mlx_array_free(x);
+            errdefer api.free(x);
             try handOver();
             if (stages) |s| if (i < s.blocks.len) {
                 s.blocks[i] = try o.own(try o.result(x));
@@ -331,11 +331,11 @@ pub const Tower = struct {
         const feat: usize = 3 * @as(usize, self.v.patch) * self.v.patch;
         if (pixels.len != n * feat * @sizeOf(f32)) return error.Hy4VisionPatches;
         const patches = blk: {
-            const scope = mlx.engine.enter(o.s);
+            const scope = api.enter(o.s);
             defer scope.end();
-            break :blk try mlx.newData(pixels.ptr, &[_]c_int{ @intCast(n), @intCast(feat) }, .float32);
+            break :blk try api.newData(pixels.ptr, &.{ @intCast(n), @intCast(feat) }, .float32);
         };
-        defer _ = mlx.mlx_array_free(patches);
+        defer api.free(patches);
         return self.forward(o, patches, grid_h, grid_w, null);
     }
 
@@ -358,7 +358,7 @@ pub const Tower = struct {
             var co: Ops = .{ .s = o.s };
             defer co.deinit();
             out.* = try o.own(try co.result(try chunkContext(&co, q, kt, vv, scale, r0, @min(n, r0 + rows)))); // [H, rows, hd]
-            try mlx.check(mlx.mlx_array_eval(out.*));
+            try api.eval(out.*);
             try handOver();
         }
         const ctx = if (chunks == 1) outs[0] else try o.concat(outs, 1); // [H, N, hd]
@@ -384,17 +384,17 @@ pub const Tower = struct {
         const key = std.fmt.bufPrint(&key_buf, "hy4/{s}/{s}/{d}.{d}.{d}.{d}.{d}.{d}/w2", .{
             if (self.blocks[0].q.affine != null) "q8" else "bf16", @tagName(fwd.products), v.hidden, v.heads, v.inter, v.merge, v.out_hidden, self.attn_rows,
         }) catch return error.Hy4VisionKey;
-        if (mlx.engine.pipeline_registry.takeMarker(key)) {
+        if (api.engine.pipeline_registry.takeMarker(key)) {
             log.info("[vision] engine tower: pipelines made from the manifest, no warm\n", .{});
             return;
         }
         const making = @import("../arch/handle.zig").making(true).?;
         defer making.end();
         var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
-        const made_before = mlx.engine.pipelinesMade().count;
+        const made_before = api.engine.pipelinesMade().count;
         var one = self.*;
         one.blocks = self.blocks[0..1];
-        const es = mlx.engine.stream();
+        const es = api.stream();
         const feat: usize = 3 * @as(usize, v.patch) * v.patch;
         const cell = v.merge * v.merge;
         const gemv_cells: u32 = @intCast(fwd.joinedRowsMax());
@@ -406,22 +406,22 @@ pub const Tower = struct {
             defer self.gpa.free(zeros);
             @memset(zeros, 0);
             // The engine's own array, made between forwards: the pool's cap rises by it until the encode's replaces it.
-            mlx.engine.room(&.{zeros.len * @sizeOf(f32)});
+            api.engine.room(&.{zeros.len * @sizeOf(f32)});
             const patches = blk: {
-                const scope = mlx.engine.enter(es);
+                const scope = api.enter(es);
                 defer scope.end();
-                break :blk try mlx.newData(zeros.ptr, &[_]c_int{ @intCast(n), @intCast(feat) }, .float32);
+                break :blk try api.newData(zeros.ptr, &.{ @intCast(n), @intCast(feat) }, .float32);
             };
-            defer _ = mlx.mlx_array_free(patches);
+            defer api.free(patches);
             var o: Ops = .{ .s = es };
             defer o.deinit();
             const rows = try one.forward(&o, patches, cells * v.merge, v.merge, null);
-            try mlx.check(mlx.mlx_array_eval(rows));
+            try api.eval(rows);
         }
         try self.warmContext(context_keys);
-        mlx.engine.trim();
-        log.info("[vision] engine tower warmed: {d} pipelines, {d} ms\n", .{ mlx.engine.pipelinesMade().count - made_before, clock.read() / std.time.ns_per_ms });
-        mlx.engine.pipeline_registry.recordMarker("vision tower", key);
+        api.engine.trim();
+        log.info("[vision] engine tower warmed: {d} pipelines, {d} ms\n", .{ api.engine.pipelinesMade().count - made_before, clock.read() / std.time.ns_per_ms });
+        api.engine.pipeline_registry.recordMarker("vision tower", key);
         @import("../arch/cooler_pipelines.zig").rewriteLate();
     }
 
@@ -431,23 +431,22 @@ pub const Tower = struct {
         const heads: c_int = @intCast(self.v.heads);
         const hd: c_int = @intCast(self.v.hidden / self.v.heads);
         const n: c_int = @intCast(keys);
-        const es = mlx.engine.stream();
+        const es = api.stream();
         const width: usize = self.v.hidden;
-        mlx.engine.room(&.{ 4 * @as(usize, keys) * width, 4 * @as(usize, keys) * width, 4 * @as(usize, keys) * width, 4 * @as(usize, @intCast(heads)) * 4 * keys });
-        const scope = mlx.engine.enter(es);
+        api.engine.room(&.{ 4 * @as(usize, keys) * width, 4 * @as(usize, keys) * width, 4 * @as(usize, keys) * width, 4 * @as(usize, @intCast(heads)) * 4 * keys });
+        const scope = api.enter(es);
         defer scope.end();
         var o: Ops = .{ .s = es };
         defer o.deinit();
         var parts: [3]Arr = undefined;
         for (&parts) |*part| {
-            const zeros = try o.slot();
-            try mlx.check(mlx.mlx_zeros(zeros, &[_]c_int{ n, @intCast(width) }, 2, .float32, es));
-            part.* = try splitHeads(&o, zeros.*, n, heads, hd);
+            const zeros = try o.own(try api.zeros(&.{ n, @intCast(width) }, .float32));
+            part.* = try splitHeads(&o, zeros, n, heads, hd);
         }
         const kt = try o.transpose(parts[1], &.{ 0, 2, 1 });
         const scale = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hd))), .float32);
         const ctx = try chunkContext(&o, parts[0], kt, parts[2], scale, 0, 4);
-        try mlx.check(mlx.mlx_array_eval(ctx));
+        try api.eval(ctx);
     }
 
     /// The learned table resampled to the grid as torch's bilinear `interpolate` with `scale_factor (n + 0.1) / edge`
@@ -465,8 +464,8 @@ pub const Tower = struct {
         defer a.free(xs);
         try fillPositionsGrid(a, self.edge, ys, xs, idx, wts);
         const ni: c_int = @intCast(n);
-        const ids = try o.own(try mlx.newData(idx.ptr, &[_]c_int{4 * ni}, .uint32));
-        const ws = try o.own(try mlx.newData(wts.ptr, &[_]c_int{ 4, ni, 1 }, .float32));
+        const ids = try o.own(try api.newData(idx.ptr, &.{4 * ni}, .uint32));
+        const ws = try o.own(try api.newData(wts.ptr, &.{ 4, ni, 1 }, .float32));
         const rows = try o.reshape(try o.cast(try o.take(self.pos, ids, 0), .float32), &.{ 4, ni, @intCast(self.v.hidden) });
         return o.reduce(try o.binary(.mul, rows, ws), 0, false, false);
     }
@@ -506,7 +505,7 @@ fn chunkContext(o: *Ops, q: Arr, kt: Arr, vv: Arr, scale: Arr, r0: c_int, r1: c_
 
 /// Hands the engine's open pass over, so the buffers a scope freed serve the next scope.
 fn handOver() !void {
-    try mlx.engine.submit();
+    try api.engine.submit();
 }
 
 const Tap = struct { lo: u32, hi: u32, t: f32 };
@@ -615,13 +614,12 @@ fn axis(a: std.mem.Allocator, len: u32, edge: u32) ![]Tap {
 /// [out, in]. Affine codes take the BF16 weight's rows: BF16 in and out at `products` .bf16, f32 at .f32.
 fn linear(o: *Ops, x: Arr, lin: Lin) !Arr {
     const q = lin.affine orelse {
-        const w = if (mlx.getShape(lin.w).len == 2) lin.w else try o.reshape(lin.w, &.{ mlx.getShape(lin.w)[0], -1 });
+        const w = if (api.getShape(lin.w).len == 2) lin.w else try o.reshape(lin.w, &.{ api.getShape(lin.w)[0], -1 });
         return fwd.linear(o, x, .{ .w = w });
     };
-    const out = try o.slot();
     const xin = try o.cast(x, if (fwd.products == .bf16) .bfloat16 else .float32);
-    try mlx.check(mlx.mlx_quantized_matmul(out, xin, lin.w, q.scales, q.biases, true, mlx.mlx_optional_int.some(@intCast(q.group)), mlx.mlx_optional_int.some(@intCast(q.bits)), "affine", o.s));
-    return o.cast(out.*, .float32);
+    const out = try o.own(try api.quantizedMatmul(xin, lin.w, q.scales, q.biases, true, q.group, q.bits, .affine));
+    return o.cast(out, .float32);
 }
 
 fn affine(o: *Ops, x: Arr, w: Lin, b: Arr) !Arr {
@@ -639,7 +637,7 @@ fn matrix(v: hy4_config.Vision, w: *const model_weights.Weights, comptime fmt: [
     var gb: [2][168]u8 = undefined;
     const scales = w.get(try std.fmt.bufPrint(&gb[0], "{s}.scales", .{base}));
     const biases = w.get(try std.fmt.bufPrint(&gb[1], "{s}.biases", .{base}));
-    const dtype = mlx.mlx_array_dtype(weight);
+    const dtype = api.dtype(weight);
     const shape = @import("hy4_census.zig").visionAffine(v, name);
     const q = v.quant orelse {
         if (scales != null or biases != null) return refuse(name, "affine grids, and the config has no vision_quant");
@@ -654,9 +652,9 @@ fn matrix(v: hy4_config.Vision, w: *const model_weights.Weights, comptime fmt: [
     const s = scales orelse return refuse(name, "vision_quant stores it affine, and it has no scales");
     const b = biases orelse return refuse(name, "vision_quant stores it affine, and it has no biases");
     const grid = [2]c_int{ @intCast(m[0]), @intCast(m[1] / q.group) };
-    if (dtype != .uint32 or !std.mem.eql(c_int, mlx.getShape(weight), &.{ @intCast(m[0]), @intCast(m[1] * q.bits / 32) }) or
-        mlx.mlx_array_dtype(s) != .bfloat16 or mlx.mlx_array_dtype(b) != .bfloat16 or
-        !std.mem.eql(c_int, mlx.getShape(s), &grid) or !std.mem.eql(c_int, mlx.getShape(b), &grid))
+    if (dtype != .uint32 or !std.mem.eql(c_int, api.getShape(weight), &.{ @intCast(m[0]), @intCast(m[1] * q.bits / 32) }) or
+        api.dtype(s) != .bfloat16 or api.dtype(b) != .bfloat16 or
+        !std.mem.eql(c_int, api.getShape(s), &grid) or !std.mem.eql(c_int, api.getShape(b), &grid))
         return refuse(name, "not the affine codes and BF16 grids vision_quant states");
     return .{ .w = weight, .affine = .{ .scales = s, .biases = b, .bits = q.bits, .group = q.group } };
 }

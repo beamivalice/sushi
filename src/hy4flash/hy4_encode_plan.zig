@@ -1,6 +1,6 @@
 //! Hy4-Flash's image encode on the static bill (docs/bill_redesign.md, D97), backed by `encode_media`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const encode_media = plan.encode_media;
@@ -9,7 +9,7 @@ const hy4_config = @import("hy4_config.zig");
 const hy4_vision = @import("hy4_vision.zig");
 const Tower = hy4_vision.Tower;
 const Plans = @import("hy4_plan.zig").Plans;
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 
 /// What decides an encode's structure, so its probes take each one's largest: whether its attention takes one chunk of
 /// query rows or several, which joins them; its patches and merge cells up to `vector_rows`, each count its own class, where a product of that many rows
@@ -55,7 +55,7 @@ pub fn probeGrids(gpa: std.mem.Allocator, t: *const Tower, max_patches: u64) ![]
     // Each tiled product of the tower: its inner and outer widths, and how many patches make one of its rows.
     const d: u64 = v.hidden;
     const products = [_][3]u64{
-        .{ 3 * @as(u64, v.patch) * v.patch, d, 1 }, .{ d, d, 1 },                 .{ d, v.inter, 1 },
+        .{ 3 * @as(u64, v.patch) * v.patch, d, 1 }, .{ d, d, 1 },                  .{ d, v.inter, 1 },
         .{ v.inter, d, 1 },                         .{ d * cell, d * cell, cell }, .{ d * cell, v.out_hidden, cell },
     };
     for (products) |p| for (@import("../tensor/matmul.zig").steelRowEdges(p[0], p[1])) |rows| {
@@ -112,11 +112,11 @@ pub fn run(plans: ?*const Plans, t: *const Tower, media: *Arr, row0: usize, pixe
 }
 
 fn encodeInto(t: *const Tower, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-    const s = mlx.engine.stream();
+    const s = api.stream();
     var o: Ops = .{ .s = s };
     defer o.deinit();
     const rows = try t.encodeHost(&o, pixels, grid_h, grid_w);
-    const r: c_int = mlx.getShape(rows)[0];
+    const r: c_int = api.getShape(rows)[0];
     const out: c_int = @intCast(t.v.out_hidden);
     const update = try o.reshape(rows, &.{ 1, r, out });
     try encode_media.writeRows(media, row0, update, t.v.out_hidden, s);

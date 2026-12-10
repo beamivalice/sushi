@@ -2,7 +2,7 @@
 //! Cooler-only (`cooler = .{ .opt_out = null }`), `pair_major`-only STQ + `bf16_split` streaming,
 //! D97 Static-Bill-only (`step5_bill.zig`), and native MTP-3 speculative decoding (`step5_drafter.zig`).
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const trunk = @import("../trunk.zig");
 const arch_host = @import("../arch/host.zig");
 const admission = @import("../arch/config.zig");
@@ -121,7 +121,7 @@ pub fn releaseOwn() !OwnConfig {
     return config_file.parseText(step5_fixtures.config);
 }
 
-pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: mlx.mlx_stream) !Trunk {
+pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: api.Stream) !Trunk {
     const own = config.step5 orelse return error.Step5ConfigMissing;
     const model_stream = @import("../cooler_side.zig").stream(&config) orelse s;
     var shell = try arch_host.initHost(allocator, config, model_stream);
@@ -336,7 +336,7 @@ fn trunkRates(m: *const step5_model.Model, out: []u64) []const u64 {
     const push = struct {
         fn add(dst: []u64, idx: *usize, lin: @import("step5_forward.zig").Lin) void {
             if (idx.* >= dst.len) return;
-            const sh: []const c_int = if (lin.stq) |b| mlx.getShape(b.w) else &.{};
+            const sh: []const c_int = if (lin.stq) |b| api.getShape(b.w) else &.{};
             dst[idx.*] = if (sh.len > 0) @intCast(sh[sh.len - 1]) else 0;
             idx.* += 1;
         }
@@ -372,7 +372,7 @@ pub fn warmup(xfm: Model) !void {
         archWarmMarkerFor(scope, &xfm.config, xfm.expert_stream, joined, kv, rates)
     else
         null;
-    if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
+    if (marker) |mk| if (api.engine.pipeline_registry.takeMarker(&mk)) {
         @import("../log.zig").info("[warm] step5 arch warmup skipped: the manifest holds all arch and joined pipelines\n", .{});
         return;
     };
@@ -385,7 +385,7 @@ pub fn warmup(xfm: Model) !void {
         }
     }
     try arch_host.warmupHost(xfm);
-    if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("step5 arch warm", &mk);
+    if (marker) |mk| api.engine.pipeline_registry.recordMarker("step5 arch warm", &mk);
 }
 
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
@@ -447,7 +447,7 @@ pub fn planBuild(xfm: Model) !void {
 }
 
 /// Output logit dtypes emitted by forward passes, preserving sample-arena sizing contracts during warm.
-pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.float32};
+pub const warm_logits_dtypes: []const api.Dtype = &.{.float32};
 
 pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
     return planHost().warmDryPipelines(xfm, chunk, beside);
@@ -457,11 +457,11 @@ pub fn sampleBegin(xfm: Model, mix: @import("../sampler.zig").Mix) !bool {
     return planHost().sampleBegin(xfm, mix);
 }
 
-pub fn sampleToken(xfm: Model, lazy: mlx.mlx_array) !mlx.mlx_array {
+pub fn sampleToken(xfm: Model, lazy: api.Arr) !api.Arr {
     return planHost().sampleToken(xfm, lazy);
 }
 
-pub fn sampleForced(xfm: Model, id: u32) !?mlx.mlx_array {
+pub fn sampleForced(xfm: Model, id: u32) !?api.Arr {
     return planHost().sampleForced(xfm, id);
 }
 
@@ -473,11 +473,11 @@ pub fn sampleFail(xfm: Model) void {
     planHost().sampleFail(xfm);
 }
 
-pub fn forwardIds(xfm: Model, ids: []const i32) !?mlx.mlx_array {
+pub fn forwardIds(xfm: Model, ids: []const i32) !?api.Arr {
     return planHost().forwardIds(xfm, ids);
 }
 
-pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
+pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: api.Arr) !api.Arr {
     return planHost().forward(xfm, ctx, ids);
 }
 
@@ -493,7 +493,7 @@ fn kvWidth(kv: @import("../kv_quant.zig").KVQuantConfig, head_dim: u32) !@import
     return kv;
 }
 
-pub fn lmHeadForDraft(xfm: Model, x: mlx.mlx_array) !mlx.mlx_array {
+pub fn lmHeadForDraft(xfm: Model, x: api.Arr) !api.Arr {
     return planHost().lmHeadForDraft(xfm, x);
 }
 

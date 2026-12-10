@@ -6,8 +6,8 @@
 //! bm1 bn8 tile (`K ≥ 16·N`: the indexer's token key and head weights), the launch is that tile as MLX runs it, the
 //! weight read as stored in place of its widened copy.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
-const Arr = mlx.mlx_array;
+const api = @import("../tensor/api.zig");
+const Arr = api.Arr;
 const kcfg = @import("hy4_kcfg.zig");
 
 /// Output rows a simdgroup sums, and simdgroups a threadgroup: a router's 512 rows are 256 simdgroups.
@@ -180,19 +180,12 @@ pub const wide_source: [:0]const u8 =
     \\}
 ;
 
-var kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var kernels: [2]?api.Kernel = .{ null, null };
 
-fn getKernel(wide: bool) !mlx.mlx_fast_metal_kernel {
+fn getKernel(wide: bool) !api.Kernel {
     const slot = &kernels[@intFromBool(wide)];
     if (slot.*) |k| return k;
-    const ins = [_][*:0]const u8{ "w", "x" };
-    const outs = [_][*:0]const u8{"out"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new(if (wide) "sushi_hy4_row_f32_wide" else "sushi_hy4_row_f32", iv, ov, if (wide) wide_source else source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel(if (wide) "sushi_hy4_row_f32_wide" else "sushi_hy4_row_f32", &.{ "w", "x" }, &.{"out"}, if (wide) wide_source else source, "", true, false);
     slot.* = k;
     return k;
 }
@@ -205,13 +198,13 @@ fn wideTile(n: c_int, k: c_int) bool {
 /// Whether `rowF32` takes `x` [T ≤ 8, K] f32 against `w` [N, K] BF16 on a GPU stream, at the shapes MLX's `gemv` runs
 /// with either tile: more than 64 inputs; under `16·N` inputs a multiple of 128 and under 4096 rows, a multiple of a
 /// threadgroup's; from `16·N` on (bm1 bn8) rows a multiple of 4.
-pub fn applies(s: mlx.mlx_stream, x: Arr, w: Arr) bool {
-    const xs = mlx.getShape(x);
-    const ws = mlx.getShape(w);
+pub fn applies(s: api.Stream, x: Arr, w: Arr) bool {
+    const xs = api.getShape(x);
+    const ws = api.getShape(w);
     if (xs.len != 2 or ws.len != 2 or xs[0] < 1 or xs[0] > max_rows or xs[1] != ws[1]) return false;
     const n = ws[0];
     const k = ws[1];
-    if (!mlx.streamIsGpu(s) or mlx.mlx_array_dtype(w) != .bfloat16 or mlx.mlx_array_dtype(x) != .float32 or k <= 64) return false;
+    if (!api.streamIsGpu(s) or api.dtype(w) != .bfloat16 or api.dtype(x) != .float32 or k <= 64) return false;
     if (wideTile(n, k)) return n >= 4 and @rem(n, 4) == 0;
     return n < 4096 and @rem(n, 16) == 0 and @rem(n, tm * nsg) == 0 and @rem(k, 128) == 0;
 }
@@ -220,45 +213,36 @@ const Key = struct { rows: c_int, n: c_int, k: c_int };
 var cfgs: kcfg.Cache(Key) = .{};
 
 fn build(key: Key) !kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ key.rows, key.n }, 2, .float32));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ key.rows, key.n }, .float32);
     if (wideTile(key.n, key.k)) {
         // MLX's grid: a threadgroup of 8 simdgroups a block of 4 rows.
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * @divExact(key.n, 4), 8, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 8, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", key.k));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", key.n));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", key.rows));
+        cfg.grid = .{ 32 * @divExact(key.n, 4), 8, 1 };
+        cfg.group = .{ 32, 8, 1 };
+        try cfg.addTemplate("K", .{ .int = key.k });
+        try cfg.addTemplate("N", .{ .int = key.n });
+        try cfg.addTemplate("R", .{ .int = key.rows });
         return cfg;
     }
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * @divExact(key.n, tm * nsg), nsg, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, nsg, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TM", tm));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", nsg));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", key.k));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", key.n));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", key.rows));
+    cfg.grid = .{ 32 * @divExact(key.n, tm * nsg), nsg, 1 };
+    cfg.group = .{ 32, nsg, 1 };
+    try cfg.addTemplate("TM", .{ .int = tm });
+    try cfg.addTemplate("NSG", .{ .int = nsg });
+    try cfg.addTemplate("K", .{ .int = key.k });
+    try cfg.addTemplate("N", .{ .int = key.n });
+    try cfg.addTemplate("R", .{ .int = key.rows });
     return cfg;
 }
 
 /// `x · Wᵀ` [T, N] f32 for `applies`' shapes, each row its one-row launch's bytes; `x` contiguous. The caller frees it.
-pub fn rowF32(s: mlx.mlx_stream, x: Arr, w: Arr) !Arr {
-    const xs = mlx.getShape(x);
+pub fn rowF32(_: api.Stream, x: Arr, w: Arr) !Arr {
+    const xs = api.getShape(x);
     if (xs[0] < 1 or xs[0] > max_rows) return error.Hy4RowRows;
-    const ws = mlx.getShape(w);
+    const ws = api.getShape(w);
     const kern = try getKernel(wideTile(ws[0], ws[1]));
     const cfg = try cfgs.get(.{ .rows = xs[0], .n = ws[0], .k = ws[1] }, build);
-    const ins = [_]Arr{ w, x };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    return out;
+    return api.launch1(kern, &.{ w, x }, cfg);
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────────────────────────
@@ -267,7 +251,7 @@ const testing = std.testing;
 const Ops = @import("../mlx_ops.zig").Ops;
 
 /// One row against a random BF16 weight [n, k], against the f32 product over the widened weight, byte for byte.
-fn rowCase(s: mlx.mlx_stream, n: c_int, k: c_int, seed: u64) !void {
+fn rowCase(s: api.Stream, n: c_int, k: c_int, seed: u64) !void {
     const gpa = testing.allocator;
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
@@ -279,29 +263,28 @@ fn rowCase(s: mlx.mlx_stream, n: c_int, k: c_int, seed: u64) !void {
     for (x_host) |*v| v.* = @floatCast(rnd.floatNorm(f64));
     var o: Ops = .{ .s = s };
     defer o.deinit();
-    const w = try o.own(mlx.mlx_array_new_data(w_bits.ptr, &[_]c_int{ n, k }, 2, .bfloat16));
-    const x = try o.own(mlx.mlx_array_new_data(x_host.ptr, &[_]c_int{ 1, k }, 2, .float32));
+    const w = try o.own(try api.newData(w_bits.ptr, &.{ n, k }, .bfloat16));
+    const x = try o.own(try api.newData(x_host.ptr, &.{ 1, k }, .float32));
     try testing.expect(applies(s, x, w));
     const want = try o.binary(.mm, x, try o.transpose(try o.cast(w, .float32), &.{ 1, 0 }));
     const got = try o.own(try rowF32(s, x, w));
-    try mlx.check(mlx.mlx_array_eval(got));
-    try mlx.check(mlx.mlx_array_eval(want));
-    try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
-    const len = mlx.mlx_array_size(want);
-    const a = (mlx.mlx_array_data_float32(want) orelse return error.MlxArrayDataNull)[0..len];
-    const b = (mlx.mlx_array_data_float32(got) orelse return error.MlxArrayDataNull)[0..len];
+    try api.eval(got);
+    try api.eval(want);
+    try testing.expectEqualSlices(c_int, api.getShape(want), api.getShape(got));
+    const a = try api.data(f32, want);
+    const b = try api.data(f32, got);
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
 }
 
 test "hy4 row: one row through a BF16 weight widened in the register is the f32 product's bytes, at the router's, Engram's, the indexer query's, token key's and head weights' shapes and the tiny's" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     try rowCase(es, 512, 3072, 1);
     try rowCase(es, 3072, 1536, 2);
@@ -313,7 +296,7 @@ test "hy4 row: one row through a BF16 weight widened in the register is the f32 
     try rowCase(es, 4, 128, 7);
 }
 
-fn blockCase(s: mlx.mlx_stream, t: c_int, n: c_int, k: c_int, seed: u64) !void {
+fn blockCase(s: api.Stream, t: c_int, n: c_int, k: c_int, seed: u64) !void {
     const gpa = testing.allocator;
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
@@ -325,37 +308,37 @@ fn blockCase(s: mlx.mlx_stream, t: c_int, n: c_int, k: c_int, seed: u64) !void {
     for (x_host) |*v| v.* = @floatCast(rnd.floatNorm(f64));
     var o: Ops = .{ .s = s };
     defer o.deinit();
-    const w = try o.own(mlx.mlx_array_new_data(w_bits.ptr, &[_]c_int{ n, k }, 2, .bfloat16));
-    const x = try o.own(mlx.mlx_array_new_data(x_host.ptr, &[_]c_int{ t, k }, 2, .float32));
+    const w = try o.own(try api.newData(w_bits.ptr, &.{ n, k }, .bfloat16));
+    const x = try o.own(try api.newData(x_host.ptr, &.{ t, k }, .float32));
     try testing.expect(applies(s, x, w));
-    try mlx.check(mlx.mlx_array_eval(w));
-    try mlx.check(mlx.mlx_array_eval(x));
-    const before = mlx.engine.stats().dispatches;
+    try api.eval(w);
+    try api.eval(x);
+    const before = api.engine.stats().dispatches;
     const got = try o.own(try rowF32(s, x, w));
-    try mlx.check(mlx.mlx_array_eval(got));
-    try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
-    try testing.expectEqualSlices(c_int, &[_]c_int{ t, n }, mlx.getShape(got));
-    const got_data = (mlx.mlx_array_data_float32(got) orelse return error.MlxArrayDataNull)[0..@intCast(t * n)];
+    try api.eval(got);
+    try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
+    try testing.expectEqualSlices(c_int, &.{ t, n }, api.getShape(got));
+    const got_data = try api.data(f32, got);
     const nu: usize = @intCast(n);
     const ku: usize = @intCast(k);
     for (0..@intCast(t)) |r| {
-        const xr = try o.own(mlx.mlx_array_new_data(x_host[r * ku ..].ptr, &[_]c_int{ 1, k }, 2, .float32));
+        const xr = try o.own(try api.newData(x_host[r * ku ..].ptr, &.{ 1, k }, .float32));
         const want = try o.own(try rowF32(s, xr, w));
-        try mlx.check(mlx.mlx_array_eval(want));
-        const want_data = (mlx.mlx_array_data_float32(want) orelse return error.MlxArrayDataNull)[0..nu];
+        try api.eval(want);
+        const want_data = try api.data(f32, want);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_data), std.mem.sliceAsBytes(got_data[r * nu ..][0..nu]));
     }
 }
 
 test "hy4 row: 2, 3, 6 and 8 rows through a BF16 weight in one launch equal each row alone through the one-row kernel, at the router's, Engram's, the indexer's and the tiny's shapes" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     const shapes = [_][2]c_int{
         .{ 512, 3072 },

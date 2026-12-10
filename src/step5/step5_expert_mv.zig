@@ -8,9 +8,9 @@
 //! - `topkGather` (`sushi_step5_topk_gather`): exact slot-order (`0..TOP_K-1`) FP32 weighted
 //!   accumulation -> BF16, matching `Step5MoE.forward` (`inference/model.py:2070-2077`).
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const Kcfg = @import("step5_norm.zig").Kcfg;
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 
 /// Output rows covered per threadgroup: 4 simdgroups × 4 rows per simdgroup.
 pub const tile_rows: c_int = 16;
@@ -128,18 +128,11 @@ pub const mv_source: [:0]const u8 =
     \\}
 ;
 
-var mv_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var mv_kernel: ?api.Kernel = null;
 
-fn getMvKernel() !mlx.mlx_fast_metal_kernel {
+fn getMvKernel() !api.Kernel {
     if (mv_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "bank", "rows", "groups", "picks" };
-    const outs = [_][*:0]const u8{"out"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_expert_mv", iv, ov, mv_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_expert_mv", &.{ "bank", "rows", "groups", "picks" }, &.{"out"}, mv_source, "", true, false);
     mv_kernel = k;
     return k;
 }
@@ -299,18 +292,11 @@ pub const gate_up_source: [:0]const u8 =
     \\}
 ;
 
-var gate_up_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gate_up_kernel: ?api.Kernel = null;
 
-fn getGateUpKernel() !mlx.mlx_fast_metal_kernel {
+fn getGateUpKernel() !api.Kernel {
     if (gate_up_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "gate_bank", "up_bank", "rows", "groups", "picks" };
-    const outs = [_][*:0]const u8{"out"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_expert_gate_up_mv", iv, ov, gate_up_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_expert_gate_up_mv", &.{ "gate_bank", "up_bank", "rows", "groups", "picks" }, &.{"out"}, gate_up_source, "", true, false);
     gate_up_kernel = k;
     return k;
 }
@@ -338,18 +324,11 @@ pub const gather_source: [:0]const u8 =
     \\#endif
 ;
 
-var gather_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gather_kernel: ?api.Kernel = null;
 
-fn getGatherKernel() !mlx.mlx_fast_metal_kernel {
+fn getGatherKernel() !api.Kernel {
     if (gather_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "slot_out", "weights" };
-    const outs = [_][*:0]const u8{"out"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_topk_gather", iv, ov, gather_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_topk_gather", &.{ "slot_out", "weights" }, &.{"out"}, gather_source, "", true, false);
     gather_kernel = k;
     return k;
 }
@@ -364,8 +343,8 @@ pub const Plan = struct {
     n_groups: usize,
 
     pub fn deinit(self: Plan) void {
-        _ = mlx.mlx_array_free(self.groups);
-        _ = mlx.mlx_array_free(self.picks);
+        api.free(self.groups);
+        api.free(self.picks);
     }
 };
 
@@ -381,9 +360,9 @@ pub const MoePlan = struct {
     gpa: std.mem.Allocator,
 
     pub fn deinit(self: MoePlan) void {
-        _ = mlx.mlx_array_free(self.groups);
-        _ = mlx.mlx_array_free(self.up_picks);
-        _ = mlx.mlx_array_free(self.down_picks);
+        api.free(self.groups);
+        api.free(self.up_picks);
+        api.free(self.down_picks);
         self.gpa.free(self.experts_sorted);
     }
 
@@ -432,9 +411,9 @@ pub fn plan(
     if (3 * pad_groups > groups.items.len) {
         try groups.appendNTimes(gpa, 0, 3 * pad_groups - groups.items.len);
     }
-    const g_arr = try mlx.newData(groups.items.ptr, &[_]c_int{@intCast(groups.items.len)}, .uint32);
-    errdefer _ = mlx.mlx_array_free(g_arr);
-    const p_arr = try mlx.newData(pairs.ptr, &[_]c_int{@intCast(pairs.len)}, .uint32);
+    const g_arr = try api.newData(groups.items.ptr, &.{@intCast(groups.items.len)}, .uint32);
+    errdefer api.free(g_arr);
+    const p_arr = try api.newData(pairs.ptr, &.{@intCast(pairs.len)}, .uint32);
     return .{ .groups = g_arr, .picks = p_arr, .n_groups = n_groups };
 }
 
@@ -490,11 +469,11 @@ pub fn planMoe(gpa: std.mem.Allocator, ids: []const u32, t: usize, top_k: usize)
     if (3 * pad_groups > groups.items.len) {
         try groups.appendNTimes(gpa, 0, 3 * pad_groups - groups.items.len);
     }
-    const g_arr = try mlx.newData(groups.items.ptr, &[_]c_int{@intCast(groups.items.len)}, .uint32);
-    errdefer _ = mlx.mlx_array_free(g_arr);
-    const u_arr = try mlx.newData(up_pairs.ptr, &[_]c_int{@intCast(up_pairs.len)}, .uint32);
-    errdefer _ = mlx.mlx_array_free(u_arr);
-    const d_arr = try mlx.newData(down_pairs.ptr, &[_]c_int{@intCast(down_pairs.len)}, .uint32);
+    const g_arr = try api.newData(groups.items.ptr, &.{@intCast(groups.items.len)}, .uint32);
+    errdefer api.free(g_arr);
+    const u_arr = try api.newData(up_pairs.ptr, &.{@intCast(up_pairs.len)}, .uint32);
+    errdefer api.free(u_arr);
+    const d_arr = try api.newData(down_pairs.ptr, &.{@intCast(down_pairs.len)}, .uint32);
     return .{
         .groups = g_arr,
         .up_picks = u_arr,
@@ -509,40 +488,30 @@ pub fn planMoe(gpa: std.mem.Allocator, ids: []const u32, t: usize, top_k: usize)
 
 /// `out[dest j] = bank[e_j] @ rows[operand j]` for every planned pick.
 /// `bank`: `[E, N, K]` BF16, `rows`: `[R, K]` BF16/F32, `out`: `[out_rows, N]` `out_dt`.
-pub fn product(s: mlx.mlx_stream, bank: Arr, rows: Arr, p: Plan, out_rows: c_int, out_dt: mlx.mlx_dtype) !Arr {
-    const bs = mlx.getShape(bank);
-    const dtype = mlx.mlx_array_dtype(rows);
-    if (bs.len != 3 or mlx.mlx_array_dtype(bank) != .bfloat16) return error.Step5ExpertMvOperand;
+pub fn product(_: api.Stream, bank: Arr, rows: Arr, p: Plan, out_rows: c_int, out_dt: api.Dtype) !Arr {
+    const bs = api.getShape(bank);
+    const dtype = api.dtype(rows);
+    if (bs.len != 3 or api.dtype(bank) != .bfloat16) return error.Step5ExpertMvOperand;
     if ((dtype != .bfloat16 and dtype != .float32) or (out_dt != .bfloat16 and out_dt != .float32)) return error.Step5ExpertMvOperand;
     const n = bs[1];
     const k = bs[2];
-    if (mlx.getShape(rows)[1] != k) return error.Step5ExpertMvOperand;
+    if (api.getShape(rows)[1] != k) return error.Step5ExpertMvOperand;
     const y_tiles = @divFloor(n + tile_rows - 1, tile_rows);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ out_rows, n }, 2, out_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * @as(c_int, @intCast(@max(p.n_groups, 1))), 4 * y_tiles, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 4, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", out_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NV", @as(c_int, vectors)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NDIM", n));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KDIM", k));
-    const inputs = [_]Arr{ bank, rows, p.groups, p.picks };
-    const in_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
-    defer _ = mlx.mlx_vector_array_free(in_vec);
-    var outputs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, try getMvKernel(), in_vec, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
-    return out;
+    var cfg: api.KernelConfig = .{};
+    try cfg.addOutput(&.{ out_rows, n }, out_dt);
+    cfg.grid = .{ 32 * @as(c_int, @intCast(@max(p.n_groups, 1))), 4 * y_tiles, 1 };
+    cfg.group = .{ 32, 4, 1 };
+    try cfg.addTemplate("T", .{ .dtype = dtype });
+    try cfg.addTemplate("OT", .{ .dtype = out_dt });
+    try cfg.addTemplate("NV", .{ .int = @as(c_int, vectors) });
+    try cfg.addTemplate("NDIM", .{ .int = n });
+    try cfg.addTemplate("KDIM", .{ .int = k });
+    return api.launch1(try getMvKernel(), &.{ bank, rows, p.groups, p.picks }, &cfg);
 }
 
 /// Fused `clamped_swiglu(bf16(gate_bank[e] @ x), bf16(up_bank[e] @ x), limit)` -> `[out_rows, I]` BF16.
 pub fn gateUpSwiglu(
-    s: mlx.mlx_stream,
+    _: api.Stream,
     gate_bank: Arr,
     up_bank: Arr,
     rows: Arr,
@@ -550,85 +519,66 @@ pub fn gateUpSwiglu(
     out_rows: c_int,
     limit: f32,
 ) !Arr {
-    const gs = mlx.getShape(gate_bank);
-    const us = mlx.getShape(up_bank);
-    const dtype = mlx.mlx_array_dtype(rows);
+    const gs = api.getShape(gate_bank);
+    const us = api.getShape(up_bank);
+    const dtype = api.dtype(rows);
     if (gs.len != 3 or us.len != 3) return error.Step5ExpertMvOperand;
-    if (mlx.mlx_array_dtype(gate_bank) != .bfloat16 or mlx.mlx_array_dtype(up_bank) != .bfloat16) return error.Step5ExpertMvOperand;
+    if (api.dtype(gate_bank) != .bfloat16 or api.dtype(up_bank) != .bfloat16) return error.Step5ExpertMvOperand;
     if (dtype != .bfloat16 and dtype != .float32) return error.Step5ExpertMvOperand;
     if (gs[0] != us[0] or gs[1] != us[1] or gs[2] != us[2]) return error.Step5ExpertMvOperand;
     const n = gs[1];
     const k = gs[2];
-    if (mlx.getShape(rows)[1] != k) return error.Step5ExpertMvOperand;
+    if (api.getShape(rows)[1] != k) return error.Step5ExpertMvOperand;
     const y_tiles = @divFloor(n + tile_rows - 1, tile_rows);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ out_rows, n }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * @as(c_int, @intCast(@max(p.n_groups, 1))), 4 * y_tiles, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 4, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NV", @as(c_int, vectors)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NDIM", n));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KDIM", k));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "LIMIT_BITS", Kcfg.bits(limit)));
-    const inputs = [_]Arr{ gate_bank, up_bank, rows, p.groups, p.picks };
-    const in_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
-    defer _ = mlx.mlx_vector_array_free(in_vec);
-    var outputs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, try getGateUpKernel(), in_vec, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
-    return out;
+    var cfg: api.KernelConfig = .{};
+    try cfg.addOutput(&.{ out_rows, n }, .bfloat16);
+    cfg.grid = .{ 32 * @as(c_int, @intCast(@max(p.n_groups, 1))), 4 * y_tiles, 1 };
+    cfg.group = .{ 32, 4, 1 };
+    try cfg.addTemplate("T", .{ .dtype = dtype });
+    try cfg.addTemplate("NV", .{ .int = @as(c_int, vectors) });
+    try cfg.addTemplate("NDIM", .{ .int = n });
+    try cfg.addTemplate("KDIM", .{ .int = k });
+    try cfg.addTemplate("LIMIT_BITS", .{ .int = Kcfg.bits(limit) });
+    return api.launch1(try getGateUpKernel(), &.{ gate_bank, up_bank, rows, p.groups, p.picks }, &cfg);
 }
 
 const GatherKey = struct {
     rows: c_int,
     h: c_int,
     top_k: c_int,
-    in_dt: mlx.mlx_dtype,
-    out_dt: mlx.mlx_dtype,
+    in_dt: api.Dtype,
+    out_dt: api.Dtype,
 };
 var gather_cfgs: Kcfg.Cache(GatherKey) = .{};
 
 fn buildGather(k: GatherKey) !Kcfg.Config {
     const tg: c_int = 256;
     const gx = @divFloor(k.h + tg - 1, tg) * tg;
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.rows, k.h }, 2, k.out_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, k.rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", k.in_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", k.out_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", k.h));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TOP_K", k.top_k));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.rows, k.h }, k.out_dt);
+    cfg.grid = .{ gx, k.rows, 1 };
+    cfg.group = .{ tg, 1, 1 };
+    try cfg.addTemplate("T", .{ .dtype = k.in_dt });
+    try cfg.addTemplate("OT", .{ .dtype = k.out_dt });
+    try cfg.addTemplate("H", .{ .int = k.h });
+    try cfg.addTemplate("TOP_K", .{ .int = k.top_k });
     return cfg;
 }
 
 /// Slot-order FP32 weighted sum of `slot_out [T * top_k, H]` × `weights [T, top_k]` F32 -> `[T, H]` `out_dt`.
-pub fn topkGather(s: mlx.mlx_stream, slot_out: Arr, weights: Arr, out_dt: mlx.mlx_dtype) !Arr {
-    const ss = mlx.getShape(slot_out);
-    const ws = mlx.getShape(weights);
+pub fn topkGather(_: api.Stream, slot_out: Arr, weights: Arr, out_dt: api.Dtype) !Arr {
+    const ss = api.getShape(slot_out);
+    const ws = api.getShape(weights);
     if (ss.len != 2 or ws.len != 2) return error.Step5ExpertMvOperand;
     const rows = ws[0];
     const top_k = ws[1];
     const h = ss[1];
-    if (ss[0] != rows * top_k or mlx.mlx_array_dtype(weights) != .float32) return error.Step5ExpertMvOperand;
-    const in_dt = mlx.mlx_array_dtype(slot_out);
+    if (ss[0] != rows * top_k or api.dtype(weights) != .float32) return error.Step5ExpertMvOperand;
+    const in_dt = api.dtype(slot_out);
     if ((in_dt != .bfloat16 and in_dt != .float32) or (out_dt != .bfloat16 and out_dt != .float32)) return error.Step5ExpertMvOperand;
     const cfg = try gather_cfgs.get(.{ .rows = rows, .h = h, .top_k = top_k, .in_dt = in_dt, .out_dt = out_dt }, buildGather);
-    const inputs = [_]Arr{ slot_out, weights };
-    const in_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
-    defer _ = mlx.mlx_vector_array_free(in_vec);
-    var outputs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, try getGatherKernel(), in_vec, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
-    return out;
+    return api.launch1(try getGatherKernel(), &.{ slot_out, weights }, cfg);
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────────────────────────
@@ -643,9 +593,10 @@ fn bf16RoundHost(x: f32) f32 {
 }
 
 test "step5 expert_mv: gateUpSwiglu, product, and slot-order topkGather match f64 truth for decode and NV=4 batches" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    try api.requireGpu();
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
 
     const e_num: usize = 6;
     const h: usize = 160; // exercises both 128-wide main loop AND 32-element tail!
@@ -666,21 +617,18 @@ test "step5 expert_mv: gateUpSwiglu, product, and slot-order topkGather match f6
     for (up_h) |*v| v.* = bf16RoundHost(@floatCast(rnd.floatNorm(f64) * 0.25));
     for (down_h) |*v| v.* = bf16RoundHost(@floatCast(rnd.floatNorm(f64) * 0.25));
 
-    const gf32 = try mlx.newData(gate_h.ptr, &.{ e_num, inter, h }, .float32);
-    defer _ = mlx.mlx_array_free(gf32);
-    const uf32 = try mlx.newData(up_h.ptr, &.{ e_num, inter, h }, .float32);
-    defer _ = mlx.mlx_array_free(uf32);
-    const df32 = try mlx.newData(down_h.ptr, &.{ e_num, h, inter }, .float32);
-    defer _ = mlx.mlx_array_free(df32);
-    var g_bank = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_bank);
-    var u_bank = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(u_bank);
-    var d_bank = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(d_bank);
-    try mlx.check(mlx.mlx_astype(&g_bank, gf32, .bfloat16, s));
-    try mlx.check(mlx.mlx_astype(&u_bank, uf32, .bfloat16, s));
-    try mlx.check(mlx.mlx_astype(&d_bank, df32, .bfloat16, s));
+    const gf32 = try api.newData(gate_h.ptr, &.{ e_num, inter, h }, .float32);
+    defer api.free(gf32);
+    const uf32 = try api.newData(up_h.ptr, &.{ e_num, inter, h }, .float32);
+    defer api.free(uf32);
+    const df32 = try api.newData(down_h.ptr, &.{ e_num, h, inter }, .float32);
+    defer api.free(df32);
+    const g_bank = try api.astype(gf32, .bfloat16);
+    defer api.free(g_bank);
+    const u_bank = try api.astype(uf32, .bfloat16);
+    defer api.free(u_bank);
+    const d_bank = try api.astype(df32, .bfloat16);
+    defer api.free(d_bank);
 
     // Test both T=1 (decode, tests constant-space small weights/picks!) and T=10 (multi-vector NV=4 groups!).
     for ([_]usize{ 1, 10 }) |t| {
@@ -703,28 +651,26 @@ test "step5 expert_mv: gateUpSwiglu, product, and slot-order topkGather match f6
             w_h[ti * top_k + 1] = 1.2;
         }
 
-        const xf32 = try mlx.newData(x_h.ptr, &.{ @intCast(t), h }, .float32);
-        defer _ = mlx.mlx_array_free(xf32);
-        var x_bf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x_bf);
-        try mlx.check(mlx.mlx_astype(&x_bf, xf32, .bfloat16, s));
-        const w_arr = try mlx.newData(w_h.ptr, &.{ @intCast(t), top_k }, .float32);
-        defer _ = mlx.mlx_array_free(w_arr);
+        const xf32 = try api.newData(x_h.ptr, &.{ @intCast(t), h }, .float32);
+        defer api.free(xf32);
+        const x_bf = try api.astype(xf32, .bfloat16);
+        defer api.free(x_bf);
+        const w_arr = try api.newData(w_h.ptr, &.{ @intCast(t), top_k }, .float32);
+        defer api.free(w_arr);
 
         const pl = try planMoe(testing.allocator, ids, t, top_k);
         defer pl.deinit();
         const act = try gateUpSwiglu(s, g_bank, u_bank, x_bf, pl.upPlan(), @intCast(p_len), limit);
-        defer _ = mlx.mlx_array_free(act);
+        defer api.free(act);
         const slot_out = try product(s, d_bank, act, pl.downPlan(), @intCast(p_len), .bfloat16);
-        defer _ = mlx.mlx_array_free(slot_out);
+        defer api.free(slot_out);
         const out = try topkGather(s, slot_out, w_arr, .bfloat16);
-        defer _ = mlx.mlx_array_free(out);
+        defer api.free(out);
 
-        var of32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(of32);
-        try mlx.check(mlx.mlx_astype(&of32, out, .float32, s));
-        try mlx.check(mlx.mlx_array_eval(of32));
-        const got = (mlx.mlx_array_data_float32(of32) orelse return error.HostRead)[0 .. t * h];
+        const of32 = try api.astype(out, .float32);
+        defer api.free(of32);
+        try api.eval(of32);
+        const got = (try api.data(f32, of32))[0 .. t * h];
 
         var worst: f64 = 0.0;
         var peak: f64 = 1e-30;

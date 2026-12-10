@@ -19,7 +19,7 @@
 //! `SUSHI_STEP5_CAPTURE_LEAN=1` (only with HEAD_ROWS, `mode: "head-rows-lean"`) writes only `tokens.bin`, `layout.json`,
 //! and `head-in.f32` beside the fixture: no mlp-in, route, or trunk sums, and none of their GPU work.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const kld = @import("../kld.zig");
 const fixture_mod = @import("../kld_fixture.zig");
@@ -35,7 +35,7 @@ const step5_bill = @import("step5_bill.zig");
 const step5_model = @import("step5_model.zig");
 const step5_store = @import("step5_store.zig");
 const fwd = @import("step5_forward.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 
 /// Windows a batch holds at most (single FP32 residual stream: 128 x 1024 x 16 KiB = 2 GiB).
 pub const batch_cap: u32 = 128;
@@ -201,7 +201,7 @@ fn useBf16MlpIn() bool {
 pub const Capture = struct {
     lean: bool,
     a: std.mem.Allocator,
-    s: mlx.mlx_stream,
+    s: api.Stream,
     cfg: *const step5_config.Config,
     files: lm.CalibFiles,
     folder: *calib.Folder,
@@ -215,7 +215,7 @@ pub const Capture = struct {
     extra_ns: u64 = 0,
     io: std.Io = std.Io.Threaded.global_single_threaded.io(),
 
-    pub fn open(a: std.mem.Allocator, s: mlx.mlx_stream, cfg: *const step5_config.Config, dir: []const u8, folder: *calib.Folder, bf16: bool, mode: Mode) !Capture {
+    pub fn open(a: std.mem.Allocator, s: api.Stream, cfg: *const step5_config.Config, dir: []const u8, folder: *calib.Folder, bf16: bool, mode: Mode) !Capture {
         const files = try lm.CalibFiles.open(a, dir, cfg.num_hidden_layers, cfg.*, step5_config.Config.isMoeLayer, bf16, mode.head_rows, mode.lean);
         return .{ .lean = mode.lean, .a = a, .s = s, .cfg = cfg, .files = files, .folder = folder };
     }
@@ -282,9 +282,9 @@ pub const Capture = struct {
     /// When `self.files.bf16`, `.bfloat16` writes directly and `.float32` is checked for zero low-16 bits (never rounded).
     fn mlpIn(self: *Capture, layer: usize, x: Arr) !void {
         if (layer != self.layer) return error.Step5CaptureOutOfOrder;
-        const dt = mlx.mlx_array_dtype(x);
+        const dt = api.dtype(x);
         if (dt != .bfloat16 and dt != .float32) return error.Step5CaptureMlpInDtype;
-        const shape = mlx.getShape(x);
+        const shape = api.getShape(x);
         const in: usize = @intCast(shape[shape.len - 1]);
         if (in != self.cfg.hidden_size) return error.Step5CaptureWidth;
         const fd = try self.fileOf(layer, 0);
@@ -304,12 +304,9 @@ pub const Capture = struct {
                 try calib.writeAll(fd, std.mem.sliceAsBytes(halves));
             }
         } else {
-            var wide = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(wide);
-            const src = if (dt == .float32) x else blk: {
-                try mlx.check(mlx.mlx_astype(&wide, x, .float32, self.s));
-                break :blk wide;
-            };
+            const wide = if (dt == .float32) api.empty() else try api.astype(x, .float32);
+            defer api.free(wide);
+            const src = if (dt == .float32) x else wide;
             const bytes = try calib.hostBytes(self.a, self.s, src);
             defer self.a.free(bytes);
             if (bytes.len % (@as(usize, self.cfg.hidden_size) * 4) != 0) return error.Step5CaptureWidth;
@@ -567,11 +564,11 @@ const Run = struct {
         } else {
             var o: Ops = .{ .s = self.m.s };
             defer o.deinit();
-            const id_arr = try o.own(try mlx.newData(ids.ptr, &.{@intCast(ids.len)}, .uint32));
+            const id_arr = try o.own(try api.newData(ids.ptr, &.{@intCast(ids.len)}, .uint32));
             const embeds = try o.take(self.m.embed, id_arr, 0);
             const res = try o.result(try o.cast(embeds, .float32));
-            errdefer _ = mlx.mlx_array_free(res);
-            try mlx.check(mlx.mlx_array_eval(res));
+            errdefer api.free(res);
+            try api.eval(res);
             return res;
         }
     }
@@ -586,12 +583,12 @@ const Run = struct {
             if (!last) {
                 const normed = try fwd.rmsNorm(&o, hs, self.m.final_norm, self.m.config.rms_norm_eps, true, .bfloat16);
                 try fwd.At.input(at, .head_in, normed);
-                return mlx.mlx_array_new();
+                return api.empty();
             }
             const logits = try fwd.forwardHead(&o, &self.m.config, hs, self.m.final_norm, self.m.lm_head, false, at);
             const res = try o.result(logits);
-            errdefer _ = mlx.mlx_array_free(res);
-            try mlx.check(mlx.mlx_array_eval(res));
+            errdefer api.free(res);
+            try api.eval(res);
             return res;
         }
     }
@@ -609,7 +606,7 @@ const Run = struct {
         var clock = expert_metrics.Clock.init();
         var pieces: std.ArrayList(Piece) = .empty;
         defer {
-            for (pieces.items) |*p| _ = mlx.mlx_array_free(p.hs);
+            for (pieces.items) |*p| api.free(p.hs);
             pieces.deinit(a);
         }
         const counts = try a.alloc(usize, end - first);
@@ -661,10 +658,10 @@ const Run = struct {
             k += n;
             for (pieces.items[k - n .. k - 1]) |p| {
                 const drop = try self.readoutPiece(p.hs, false);
-                if (drop.ctx != null) _ = mlx.mlx_array_free(drop);
+                api.free(drop);
             }
             const logits = try self.readoutPiece(pieces.items[k - 1].hs, true);
-            defer _ = mlx.mlx_array_free(logits);
+            defer api.free(logits);
             res.* = try self.writeWindow(index, logits);
         }
         try self.capture.end(first, end);
@@ -685,9 +682,9 @@ const Run = struct {
                 for (pieces[k .. k + n]) |*p| {
                     try interruptForTest();
                     const next = try m.passLayer(li, p.hs, p.p0);
-                    errdefer _ = mlx.mlx_array_free(next);
-                    try mlx.check(mlx.mlx_array_eval(next));
-                    _ = mlx.mlx_array_free(p.hs);
+                    errdefer api.free(next);
+                    try api.eval(next);
+                    api.free(p.hs);
                     p.hs = next;
                 }
                 m.releaseLayer(li);
@@ -719,7 +716,7 @@ const Run = struct {
                 const idx = try self.a.alloc(u32, c.moe_num_experts);
                 defer self.a.free(idx);
                 for (p.remapped, idx) |slot, *dst| dst.* = slot;
-                const idx_arr = try remap_ops.own(try mlx.newData(idx.ptr, &.{@intCast(idx.len)}, .uint32));
+                const idx_arr = try remap_ops.own(try api.newData(idx.ptr, &.{@intCast(idx.len)}, .uint32));
                 g_bank = try remap_ops.contiguous(try remap_ops.take(g_bank, idx_arr, 0));
                 u_bank = try remap_ops.contiguous(try remap_ops.take(u_bank, idx_arr, 0));
                 d_bank = try remap_ops.contiguous(try remap_ops.take(d_bank, idx_arr, 0));
@@ -738,9 +735,9 @@ const Run = struct {
                 var lo: Ops = .{ .s = m.s };
                 defer lo.deinit();
                 const next = try lo.result(try fwd.forwardLayer(&lo, m.gpa, c, &layer, p.hs, &state, p.p0, at, null));
-                errdefer _ = mlx.mlx_array_free(next);
-                try mlx.check(mlx.mlx_array_eval(next));
-                _ = mlx.mlx_array_free(p.hs);
+                errdefer api.free(next);
+                try api.eval(next);
+                api.free(p.hs);
                 p.hs = next;
             }
             k += n;
@@ -945,11 +942,20 @@ fn expectNames(arena: std.mem.Allocator, io: std.Io, path: []const u8, want: []c
 }
 
 test "step5 layer-major calib writer: BF16/F32 mlp-in, trailing dense skip, head-in.f32 BF16 widening, resume truncate, and lean mode" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    const test_support = @import("../test_support.zig");
+    const was = api.engine.enabled;
+    defer test_support.restoreEngine(was);
+    api.engine.enabled = true;
+    defer {
+        api.engine.close();
+        api.engine.trim();
+    }
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
     const c = writerConfig();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -980,36 +986,35 @@ test "step5 layer-major calib writer: BF16/F32 mlp-in, trailing dense skip, head
     }
 
     const feed = struct {
-        fn batch(cap: *Capture, cfg: *const step5_config.Config, st: mlx.mlx_stream, rows: usize, f: []f32, ad: []f32, ash: []f32, h: []f32, p: []u32, w: []f32, from: usize, to: usize) !void {
+        fn batch(cap: *Capture, cfg: *const step5_config.Config, st: api.Stream, rows: usize, f: []f32, ad: []f32, ash: []f32, h: []f32, p: []u32, w: []f32, from: usize, to: usize) !void {
+            _ = st;
             const r: c_int = @intCast(rows);
             for (0..cfg.num_hidden_layers) |li| {
                 cap.begin(li);
-                const xf32 = mlx.mlx_array_new_data(f.ptr, &[_]c_int{ r, @intCast(cfg.hidden_size) }, 2, .float32);
-                defer _ = mlx.mlx_array_free(xf32);
-                var xbf = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(xbf);
-                try mlx.check(mlx.mlx_astype(&xbf, xf32, .bfloat16, st));
+                const xf32 = try api.newData(f.ptr, &.{ r, @intCast(cfg.hidden_size) }, .float32);
+                defer api.free(xf32);
+                const xbf = try api.astype(xf32, .bfloat16);
+                defer api.free(xbf);
                 try cap.input(li, .ffn_in, xbf);
                 if (cfg.isMoeLayer(li)) {
-                    const wa = mlx.mlx_array_new_data(w.ptr, &[_]c_int{ r, @intCast(cfg.moe_top_k) }, 2, .float32);
-                    defer _ = mlx.mlx_array_free(wa);
+                    const wa = try api.newData(w.ptr, &.{ r, @intCast(cfg.moe_top_k) }, .float32);
+                    defer api.free(wa);
                     try cap.routes(li, p, wa);
-                    const sha = mlx.mlx_array_new_data(ash.ptr, &[_]c_int{ r, @intCast(cfg.share_expert_dim) }, 2, .float32);
-                    defer _ = mlx.mlx_array_free(sha);
+                    const sha = try api.newData(ash.ptr, &.{ r, @intCast(cfg.share_expert_dim) }, .float32);
+                    defer api.free(sha);
                     try cap.input(li, .shared_act, sha);
                 } else {
-                    const da = mlx.mlx_array_new_data(ad.ptr, &[_]c_int{ r, @intCast(cfg.intermediate_size) }, 2, .float32);
-                    defer _ = mlx.mlx_array_free(da);
+                    const da = try api.newData(ad.ptr, &.{ r, @intCast(cfg.intermediate_size) }, .float32);
+                    defer api.free(da);
                     try cap.input(li, .shared_act, da);
                 }
                 try cap.end(from, to);
             }
             cap.begin(cfg.num_hidden_layers);
-            const hf32 = mlx.mlx_array_new_data(h.ptr, &[_]c_int{ r, @intCast(cfg.hidden_size) }, 2, .float32);
-            defer _ = mlx.mlx_array_free(hf32);
-            var hbf = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(hbf);
-            try mlx.check(mlx.mlx_astype(&hbf, hf32, .bfloat16, st));
+            const hf32 = try api.newData(h.ptr, &.{ r, @intCast(cfg.hidden_size) }, .float32);
+            defer api.free(hf32);
+            const hbf = try api.astype(hf32, .bfloat16);
+            defer api.free(hbf);
             try cap.input(cfg.num_hidden_layers, .head_in, hbf);
             try cap.end(from, to);
         }
@@ -1030,14 +1035,14 @@ test "step5 layer-major calib writer: BF16/F32 mlp-in, trailing dense skip, head
         // F32 input with non-zero low bits is refused in BF16 mode.
         cap.begin(1);
         var off: [16]f32 = @splat(1.0 + 1.0 / 1024.0);
-        const bad = mlx.mlx_array_new_data(&off, &[_]c_int{ 1, 16 }, 2, .float32);
-        defer _ = mlx.mlx_array_free(bad);
+        const bad = try api.newData(&off, &.{ 1, 16 }, .float32);
+        defer api.free(bad);
         try testing.expectError(error.Step5CaptureInputNotBf16, cap.input(1, .ffn_in, bad));
         // Non-float head_in dtype is refused.
         cap.begin(c.num_hidden_layers);
         var bad_i: [16]i32 = @splat(1);
-        const bad_h = mlx.mlx_array_new_data(&bad_i, &[_]c_int{ 1, 16 }, 2, .int32);
-        defer _ = mlx.mlx_array_free(bad_h);
+        const bad_h = try api.newData(&bad_i, &.{ 1, 16 }, .int32);
+        defer api.free(bad_h);
         try testing.expectError(error.Step5CaptureHeadRowsDtype, cap.input(c.num_hidden_layers, .head_in, bad_h));
     }
 
@@ -1154,7 +1159,7 @@ fn expectSameTreeBut(arena: std.mem.Allocator, io: std.Io, a: []const u8, b: []c
 
 const HeadSink = struct {
     a: std.mem.Allocator,
-    s: mlx.mlx_stream,
+    s: api.Stream,
     bytes: std.ArrayList(u8) = .empty,
     tap: fwd.Tap = undefined,
 
@@ -1167,9 +1172,8 @@ const HeadSink = struct {
         _ = layer;
         const self: *HeadSink = @ptrCast(@alignCast(ctx));
         if (kind != .head_in) return;
-        var wide = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wide);
-        try mlx.check(mlx.mlx_astype(&wide, x, .float32, self.s));
+        const wide = try api.astype(x, .float32);
+        defer api.free(wide);
         const rows = try calib.hostBytes(self.a, self.s, wide);
         defer self.a.free(rows);
         try self.bytes.appendSlice(self.a, rows);
@@ -1186,19 +1190,33 @@ const HeadSink = struct {
 
 test "step5 layer-major capture parity: exact logits, bf16_split union pin, resume across batches, head-rows, and lean mode (STEP5_BF16_TINY)" {
     const dir = std.mem.span(std.c.getenv("STEP5_BF16_TINY") orelse std.c.getenv("STEP5_BF16_TINY_STQ") orelse return error.SkipZigTest);
-    try mlx.requireGpu();
+    try api.requireGpu();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
+    const test_support = @import("../test_support.zig");
+    const was = api.engine.enabled;
+    const was_own = api.engine.own_weights;
+    defer {
+        api.engine.own_weights = was_own;
+        test_support.restoreEngine(was);
+    }
+    api.engine.enabled = true;
+    api.engine.own_weights = true;
+    defer {
+        api.engine.close();
+        api.engine.trim();
+    }
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Parse config and load fixture weights on GPU stream.
+    // Parse config and load fixture weights on Cooler GPU stream.
     const cfg_raw = try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/config.json", .{dir}), arena, .limited(1 << 20));
     const c = try step5_config.parseSlice(a, cfg_raw);
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
     var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const shard_path = try std.fmt.allocPrintSentinel(arena, "{s}/model.safetensors", .{dir}, 0);
@@ -1248,7 +1266,7 @@ test "step5 layer-major capture parity: exact logits, bf16_split union pin, resu
                 var o: Ops = .{ .s = mm.s };
                 defer o.deinit();
                 const drop = try mm.forward(&o, &req, ids[at .. at + chunk], .{ .all_logits = false, .tap = tap });
-                try mlx.check(mlx.mlx_array_eval(drop));
+                try api.eval(drop);
             }
             var o: Ops = .{ .s = mm.s };
             defer o.deinit();
@@ -1461,7 +1479,7 @@ const ShardSliceReader = struct {
     fn readTensor(self: *const ShardSliceReader, a: std.mem.Allocator, name: []const u8) !Arr {
         const entry = self.parsed.value.object.get(name) orelse return error.MissingWeight;
         const dt_str = entry.object.get("dtype").?.string;
-        const dtype: mlx.mlx_dtype = if (std.mem.eql(u8, dt_str, "BF16"))
+        const dt: api.Dtype = if (std.mem.eql(u8, dt_str, "BF16"))
             .bfloat16
         else if (std.mem.eql(u8, dt_str, "F32"))
             .float32
@@ -1476,9 +1494,7 @@ const ShardSliceReader = struct {
         const bytes = try a.alloc(u8, @intCast(hi - lo));
         defer a.free(bytes);
         try preadAll(self.fd, bytes, self.data_offset + lo);
-        const arr = mlx.mlx_array_new_data(bytes.ptr, &shape, @intCast(sh_arr.len), dtype);
-        if (arr.ctx == null) return error.MlxAllocFailed;
-        return arr;
+        return api.newData(bytes.ptr, shape[0..sh_arr.len], dt);
     }
 
     /// Reads only the requested BF16 rows of a 2D `[vocab, hidden]` table directly via `pread` -> `[ids.len, hidden]` F32.
@@ -1498,20 +1514,25 @@ const ShardSliceReader = struct {
             const half = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
             out[i] = @bitCast(@as(u32, half) << 16);
         }
-        const shape = [_]c_int{ @intCast(ids.len), @intCast(hidden) };
-        const arr = mlx.mlx_array_new_data(out.ptr, &shape, 2, .float32);
-        if (arr.ctx == null) return error.MlxAllocFailed;
-        return arr;
+        return api.newData(out.ptr, &.{ @intCast(ids.len), @intCast(hidden) }, .float32);
     }
 };
 
 test "step5 real-shard sanity: real model-00001 layer 0 (sliding+dense) and model-00010 layer 39 (DSA+352-expert MoE via step5_expert_mv) forward 4 tokens cleanly (STEP5_REAL_SHARDS)" {
     const dir = std.mem.span(std.c.getenv("STEP5_REAL_SHARDS") orelse return error.SkipZigTest);
-    try mlx.requireGpu();
+    try api.requireGpu();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     const step5_rope = @import("step5_rope.zig");
+    const test_support = @import("../test_support.zig");
+    const was = api.engine.enabled;
+    defer test_support.restoreEngine(was);
+    api.engine.enabled = true;
+    defer {
+        api.engine.close();
+        api.engine.trim();
+    }
 
     const cfg_path = try std.fmt.allocPrint(a, "{s}/config.json", .{dir});
     defer a.free(cfg_path);
@@ -1523,11 +1544,12 @@ test "step5 real-shard sanity: real model-00001 layer 0 (sliding+dense) and mode
     try testing.expect(c.isSlidingLayer(0) and c.isDenseLayer(0));
     try testing.expect(c.isFullLayer(39) and c.isSparseLayer(39) and c.isMoeLayer(39));
 
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
     var owned: std.ArrayList(Arr) = .empty;
     defer {
-        for (owned.items) |x| _ = mlx.mlx_array_free(x);
+        for (owned.items) |x| api.free(x);
         owned.deinit(a);
     }
 
@@ -1535,7 +1557,7 @@ test "step5 real-shard sanity: real model-00001 layer 0 (sliding+dense) and mode
         fn f(al: std.mem.Allocator, list: *std.ArrayList(Arr), r: *const ShardSliceReader, comptime fmt: []const u8, args: anytype) !Arr {
             var buf: [160]u8 = undefined;
             const arr = try r.readTensor(al, try std.fmt.bufPrint(&buf, fmt, args));
-            errdefer _ = mlx.mlx_array_free(arr);
+            errdefer api.free(arr);
             try list.append(al, arr);
             return arr;
         }
@@ -1551,7 +1573,7 @@ test "step5 real-shard sanity: real model-00001 layer 0 (sliding+dense) and mode
                 .original_max_position_embeddings = @floatFromInt(sc.original_max_position_embeddings),
             } else null;
             const inv = try step5_rope.buildInvFreqArray(al, span, cfg.ropeTheta(l), rs);
-            errdefer _ = mlx.mlx_array_free(inv);
+            errdefer api.free(inv);
             try list.append(al, inv);
             return inv;
         }
@@ -1559,17 +1581,15 @@ test "step5 real-shard sanity: real model-00001 layer 0 (sliding+dense) and mode
 
     // 1. Read real embed rows + layer 0 from model-00001.safetensors and run 4 tokens through layer 0 (sliding+dense 13824).
     const ids = [_]u32{ 1, 42, 1024, 4096 };
-    var hs0: Arr = .{ .ctx = null };
-    defer if (hs0.ctx != null) {
-        _ = mlx.mlx_array_free(hs0);
-    };
+    var hs0: Arr = api.empty();
+    defer api.free(hs0);
     {
         const s1_path = try std.fmt.allocPrint(a, "{s}/model-00001.safetensors", .{dir});
         defer a.free(s1_path);
         var r1 = try ShardSliceReader.open(a, s1_path);
         defer r1.close();
         const emb = try r1.readEmbedRows(a, "model.embed_tokens.weight", &ids, c.hidden_size);
-        defer _ = mlx.mlx_array_free(emb);
+        defer api.free(emb);
 
         const pfx = "model.layers.0.";
         const layer0: fwd.Layer = .{
@@ -1597,8 +1617,8 @@ test "step5 real-shard sanity: real model-00001 layer 0 (sliding+dense) and mode
         var o: Ops = .{ .s = s };
         defer o.deinit();
         const y0 = try o.result(try fwd.forwardLayer(&o, a, &c, &layer0, emb, &state0, 0, null, null));
-        errdefer _ = mlx.mlx_array_free(y0);
-        try mlx.check(mlx.mlx_array_eval(y0));
+        errdefer api.free(y0);
+        try api.eval(y0);
         hs0 = y0;
         const host0 = try calib.hostBytes(a, s, hs0);
         defer a.free(host0);
@@ -1611,7 +1631,7 @@ test "step5 real-shard sanity: real model-00001 layer 0 (sliding+dense) and mode
         }
         try testing.expect(max_abs0 > 1e-3);
         // Free layer 0 arrays before reading 12.4 GiB layer 39 to keep peak RAM low.
-        for (owned.items) |x| _ = mlx.mlx_array_free(x);
+        for (owned.items) |x| api.free(x);
         owned.clearRetainingCapacity();
     }
 

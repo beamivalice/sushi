@@ -2,7 +2,7 @@
 //! block `[t1, mask × draft]` from the model's own state, verifies `[t1, drafts]` through the trunk with a mark taken
 //! before it (`Model.mark`), and keeps the first `accepted + 1` rows by rolling back to the mark and running them again
 //! (`Model.rollbackTo`). There is no head to step: `arch/drafter.zig` answers every head operation with its default.
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const trunk_mod = @import("../trunk.zig");
 const drafter_round = @import("../drafter_round.zig");
 const cooler_kit = @import("../arch/cooler_kit.zig");
@@ -43,7 +43,7 @@ const Spec = struct {
 
     pub fn widthExact(xfm: *Trunk) bool {
         const m = xfm.arch_state.hy4flash.model orelse return false;
-        if (!mlx.engine.isStream(m.s) or !mlx.streamIsGpu(m.s)) return false;
+        if (!api.isStream(m.s) or !api.streamIsGpu(m.s)) return false;
         if (m.quant.trunk == null or m.quant.expert == null) return false;
         if (m.config.dfly.draft + 1 > @import("hy4_config.zig").verify_rows_max) return false;
         if (m.experts) |e| if (e.cache_bias > 0) return false;
@@ -89,17 +89,16 @@ test "hy4 drafter: finish keeps r.verify intact on rollback failure so abort dro
     const hy4_model = @import("hy4_model.zig");
     const hy4_state = @import("hy4_state.zig");
     const KVCache = @import("../kv_cache.zig").KVCache;
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
+    const s = api.stream();
 
     var m = hy4_model.Model{
         .gpa = testing.allocator,
         .config = .{ .layers = 0, .window = 4 },
         .s = s,
-        .embed = mlx.mlx_array_new(),
-        .lm_head = mlx.mlx_array_new(),
-        .final_norm = mlx.mlx_array_new(),
-        .head_mix = .{ .fn_ = mlx.mlx_array_new(), .base = mlx.mlx_array_new(), .scale = mlx.mlx_array_new() },
+        .embed = api.empty(),
+        .lm_head = api.empty(),
+        .final_norm = api.empty(),
+        .head_mix = .{ .fn_ = api.empty(), .base = api.empty(), .scale = api.empty() },
     };
     var req: hy4_model.Request = .{ .gpa = testing.allocator, .model = &m, .pos = 4, .marked = true, .epoch = 1 };
     defer req.deinit();
@@ -140,11 +139,11 @@ test "hy4 drafter: finish keeps r.verify intact on rollback failure so abort dro
 
 test "hy4 drafter: widthExact enforces hy4_config.verify_rows_max (8) and rejects draft=8..15" {
     const testing = @import("std").testing;
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
+    const es = api.stream();
     const testTrunk = @import("../test_support.zig").testTrunk;
     const hy4_model = @import("hy4_model.zig");
     const hy4_config = @import("hy4_config.zig");
@@ -156,10 +155,10 @@ test "hy4 drafter: widthExact enforces hy4_config.verify_rows_max (8) and reject
         .config = .{ .layers = 0, .window = 4 },
         .s = es,
         .quant = .{ .trunk = dec, .expert = dec },
-        .embed = mlx.mlx_array_new(),
-        .lm_head = mlx.mlx_array_new(),
-        .final_norm = mlx.mlx_array_new(),
-        .head_mix = .{ .fn_ = mlx.mlx_array_new(), .base = mlx.mlx_array_new(), .scale = mlx.mlx_array_new() },
+        .embed = api.empty(),
+        .lm_head = api.empty(),
+        .final_norm = api.empty(),
+        .head_mix = .{ .fn_ = api.empty(), .base = api.empty(), .scale = api.empty() },
     };
     var xfm = testTrunk("hy_v4_flash");
     xfm.s = es;

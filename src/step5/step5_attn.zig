@@ -13,11 +13,11 @@
 //! - SIMD arm (`sushi_step5_attn_simd`, M1-M4 / `simdOnly()`): IEEE FP32 `simdgroup_float8x8` MMA with M1 G13-safe
 //!   `threadgroup_barrier(mem_threadgroup)` handoffs.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const metal_def = @import("../metal_def.zig");
 const nax_gate = @import("../nax_gate.zig");
 const step5_store = @import("step5_store.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 const Kcfg = @import("step5_norm.zig").Kcfg;
 
 pub const QuantKv = step5_store.QuantKv;
@@ -1096,64 +1096,42 @@ pub const merge_source: [:0]const u8 =
 
 // ── Launch Plumbing ──────────────────────────────────────────────────────────────────────────────
 
-var nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var simd_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var nax_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var simd_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var merge_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var nax_kernel: ?api.Kernel = null;
+var simd_kernel: ?api.Kernel = null;
+var nax_quant_kernel: ?api.Kernel = null;
+var simd_quant_kernel: ?api.Kernel = null;
+var merge_kernel: ?api.Kernel = null;
 
-fn getAttnKernel(is_nax: bool) !mlx.mlx_fast_metal_kernel {
+fn getAttnKernel(is_nax: bool) !api.Kernel {
     const slot = if (is_nax) &nax_kernel else &simd_kernel;
     if (slot.*) |k| return k;
-    const ins = [_][*:0]const u8{ "q", "k", "v", "packed", "counts", "meta" };
-    const outs = [_][*:0]const u8{ "out", "lse" };
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const name: [*:0]const u8 = if (is_nax) "sushi_step5_attn_nax" else "sushi_step5_attn_simd";
+    const name = if (is_nax) "sushi_step5_attn_nax" else "sushi_step5_attn_simd";
     const src = if (is_nax) nax_source else simd_source;
     const hdr = if (is_nax) nax_header else simd_header;
-    const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, src, hdr, true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel(name, &.{ "q", "k", "v", "packed", "counts", "meta" }, &.{ "out", "lse" }, src, hdr, true, false);
     slot.* = k;
     return k;
 }
 
-fn getQuantAttnKernel(is_nax: bool) !mlx.mlx_fast_metal_kernel {
+fn getQuantAttnKernel(is_nax: bool) !api.Kernel {
     const slot = if (is_nax) &nax_quant_kernel else &simd_quant_kernel;
     if (slot.*) |k| return k;
-    const ins = [_][*:0]const u8{ "q", "k_q", "k_s", "k_b", "v_q", "v_s", "v_b", "packed", "counts", "meta" };
-    const outs = [_][*:0]const u8{ "out", "lse" };
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const name: [*:0]const u8 = if (is_nax) "sushi_step5_attn_nax_q" else "sushi_step5_attn_simd_q";
+    const name = if (is_nax) "sushi_step5_attn_nax_q" else "sushi_step5_attn_simd_q";
     const src = if (is_nax) nax_quant_source else simd_quant_source;
     const hdr = if (is_nax) nax_quant_header else simd_quant_header;
-    const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, src, hdr, true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel(name, &.{ "q", "k_q", "k_s", "k_b", "v_q", "v_s", "v_b", "packed", "counts", "meta" }, &.{ "out", "lse" }, src, hdr, true, false);
     slot.* = k;
     return k;
 }
 
-fn getMergeKernel() !mlx.mlx_fast_metal_kernel {
+fn getMergeKernel() !api.Kernel {
     if (merge_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "partial_out", "partial_lse" };
-    const outs = [_][*:0]const u8{"out"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_attn_merge", iv, ov, merge_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_attn_merge", &.{ "partial_out", "partial_lse" }, &.{"out"}, merge_source, "", true, false);
     merge_kernel = k;
     return k;
 }
 
 const AttnKey = struct {
-    engine: bool,
     is_nax: bool,
     t: c_int,
     g: c_int,
@@ -1161,36 +1139,35 @@ const AttnKey = struct {
     nsg: c_int,
     splits: c_int,
     sparse: bool,
-    out_dt: mlx.mlx_dtype,
+    out_dt: api.Dtype,
 };
 var attn_cfgs: Kcfg.Cache(AttnKey) = .{};
 
 fn buildAttn(k: AttnKey) !Kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
     const d = k.nsg * 32;
     const h = k.g * k.hpg;
     if (k.splits > 1) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.splits, k.t, h, d }, 4, k.out_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.splits, k.t, h }, 3, .float32));
+        try cfg.addOutput(&.{ k.splits, k.t, h, d }, k.out_dt);
+        try cfg.addOutput(&.{ k.splits, k.t, h }, .float32);
     } else {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.t, h, d }, 3, k.out_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .float32));
+        try cfg.addOutput(&.{ k.t, h, d }, k.out_dt);
+        try cfg.addOutput(&.{1}, .float32);
     }
     const tg = k.nsg * 32;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, k.g * tg, k.t, k.splits));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", k.nsg));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "G", k.g));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HPG", k.hpg));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "SPARSE", k.sparse));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "SPLIT", k.splits > 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", k.out_dt));
+    cfg.grid = .{ k.g * tg, k.t, k.splits };
+    cfg.group = .{ tg, 1, 1 };
+    try cfg.addTemplate("NSG", .{ .int = k.nsg });
+    try cfg.addTemplate("G", .{ .int = k.g });
+    try cfg.addTemplate("HPG", .{ .int = k.hpg });
+    try cfg.addTemplate("SPARSE", .{ .boolean = k.sparse });
+    try cfg.addTemplate("SPLIT", .{ .boolean = k.splits > 1 });
+    try cfg.addTemplate("OT", .{ .dtype = k.out_dt });
     return cfg;
 }
 
 const QuantAttnKey = struct {
-    engine: bool,
     is_nax: bool,
     t: c_int,
     g: c_int,
@@ -1199,65 +1176,65 @@ const QuantAttnKey = struct {
     bits: c_int,
     splits: c_int,
     sparse: bool,
-    out_dt: mlx.mlx_dtype,
+    out_dt: api.Dtype,
 };
 var quant_attn_cfgs: Kcfg.Cache(QuantAttnKey) = .{};
 
 fn buildQuantAttn(k: QuantAttnKey) !Kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
     const d = k.nsg * 32;
     const h = k.g * k.hpg;
     if (k.splits > 1) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.splits, k.t, h, d }, 4, k.out_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.splits, k.t, h }, 3, .float32));
+        try cfg.addOutput(&.{ k.splits, k.t, h, d }, k.out_dt);
+        try cfg.addOutput(&.{ k.splits, k.t, h }, .float32);
     } else {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.t, h, d }, 3, k.out_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .float32));
+        try cfg.addOutput(&.{ k.t, h, d }, k.out_dt);
+        try cfg.addOutput(&.{1}, .float32);
     }
     const tg = k.nsg * 32;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, k.g * tg, k.t, k.splits));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", k.nsg));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "G", k.g));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HPG", k.hpg));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BITS", k.bits));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "SPARSE", k.sparse));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "SPLIT", k.splits > 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", k.out_dt));
+    cfg.grid = .{ k.g * tg, k.t, k.splits };
+    cfg.group = .{ tg, 1, 1 };
+    try cfg.addTemplate("NSG", .{ .int = k.nsg });
+    try cfg.addTemplate("G", .{ .int = k.g });
+    try cfg.addTemplate("HPG", .{ .int = k.hpg });
+    try cfg.addTemplate("BITS", .{ .int = k.bits });
+    try cfg.addTemplate("SPARSE", .{ .boolean = k.sparse });
+    try cfg.addTemplate("SPLIT", .{ .boolean = k.splits > 1 });
+    try cfg.addTemplate("OT", .{ .dtype = k.out_dt });
     return cfg;
 }
 
-const MergeKey = struct { engine: bool, t: c_int, h: c_int, d: c_int };
+const MergeKey = struct { t: c_int, h: c_int, d: c_int };
 var merge_cfgs: Kcfg.Cache(MergeKey) = .{};
 
 fn buildMerge(k: MergeKey) !Kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.t, k.h, k.d }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 64, k.h, k.t));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 64, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", k.d));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.t, k.h, k.d }, .bfloat16);
+    cfg.grid = .{ 64, k.h, k.t };
+    cfg.group = .{ 64, 1, 1 };
+    try cfg.addTemplate("D", .{ .int = k.d });
     return cfg;
 }
 
-pub fn applies(s: mlx.mlx_stream, q: Arr, k: Arr, v: Arr) bool {
-    if (!mlx.streamIsGpu(s)) return false;
-    const qs = mlx.getShape(q);
-    const ks = mlx.getShape(k);
-    const vs = mlx.getShape(v);
+pub fn applies(s: api.Stream, q: Arr, k: Arr, v: Arr) bool {
+    if (!api.streamIsGpu(s)) return false;
+    const qs = api.getShape(q);
+    const ks = api.getShape(k);
+    const vs = api.getShape(v);
     if (qs.len != 3 or ks.len != 3 or vs.len != 3) return false;
     if (qs[0] <= 0 or ks[0] <= 0 or ks[0] != vs[0] or ks[1] != vs[1] or ks[2] != vs[2] or qs[2] != ks[2]) return false;
     if (qs[1] <= 0 or ks[1] <= 0 or @rem(qs[1], ks[1]) != 0) return false;
     const hpg = @divExact(qs[1], ks[1]);
     const d = qs[2];
     if (hpg > 16 or (d != 192 and d != 96)) return false;
-    return mlx.mlx_array_dtype(q) == .bfloat16 and mlx.mlx_array_dtype(k) == .bfloat16 and mlx.mlx_array_dtype(v) == .bfloat16;
+    return api.dtype(q) == .bfloat16 and api.dtype(k) == .bfloat16 and api.dtype(v) == .bfloat16;
 }
 
-pub fn quantParamsSupported(s: mlx.mlx_stream, q: Arr, hkv: usize, head_dim: usize, bits: u8, group_size: u32) bool {
-    if (!mlx.streamIsGpu(s)) return false;
-    const qs = mlx.getShape(q);
+pub fn quantParamsSupported(s: api.Stream, q: Arr, hkv: usize, head_dim: usize, bits: u8, group_size: u32) bool {
+    if (!api.streamIsGpu(s)) return false;
+    const qs = api.getShape(q);
     if (qs.len != 3 or qs[0] <= 0 or qs[1] <= 0 or hkv == 0) return false;
     if (@as(usize, @intCast(qs[2])) != head_dim or head_dim != 192) return false;
     const hq: usize = @intCast(qs[1]);
@@ -1266,27 +1243,27 @@ pub fn quantParamsSupported(s: mlx.mlx_stream, q: Arr, hkv: usize, head_dim: usi
     if (hpg == 0 or hpg > 16) return false;
     if (group_size != 64) return false;
     if (bits != 4 and bits != 6 and bits != 8) return false;
-    return mlx.mlx_array_dtype(q) == .bfloat16;
+    return api.dtype(q) == .bfloat16;
 }
 
-pub fn appliesQuant(s: mlx.mlx_stream, q: Arr, kv: QuantKv) bool {
+pub fn appliesQuant(s: api.Stream, q: Arr, kv: QuantKv) bool {
     if (kv.n_kv == 0) return false;
     if (!quantParamsSupported(s, q, kv.hkv, kv.head_dim, kv.bits, kv.group_size)) return false;
-    return mlx.mlx_array_dtype(kv.k_q) == .uint32 and
-        mlx.mlx_array_dtype(kv.k_s) == .bfloat16 and
-        mlx.mlx_array_dtype(kv.k_b) == .bfloat16 and
-        mlx.mlx_array_dtype(kv.v_q) == .uint32 and
-        mlx.mlx_array_dtype(kv.v_s) == .bfloat16 and
-        mlx.mlx_array_dtype(kv.v_b) == .bfloat16;
+    return api.dtype(kv.k_q) == .uint32 and
+        api.dtype(kv.k_s) == .bfloat16 and
+        api.dtype(kv.k_b) == .bfloat16 and
+        api.dtype(kv.v_q) == .uint32 and
+        api.dtype(kv.v_s) == .bfloat16 and
+        api.dtype(kv.v_b) == .bfloat16;
 }
 
 /// Sliding-window or non-causal GQA attention: `q [T, H_q, D]`, `k, v [N_kv, G, D]` BF16 -> `[T, H_q, D]` BF16.
 /// - `window > 0`: causal sliding window of size `window` with query `l` at offset `p0 + l` in `k`/`v`.
 /// - `window == 0`: full causal attention with query `l` at offset `p0 + l`.
 /// - `window < 0`: non-causal full attention over all `N_kv` keys (e.g., decode on unordered ring or ViT).
-pub fn slidingRange(s: mlx.mlx_stream, q: Arr, k: Arr, v: Arr, p0: c_int, window: c_int, scale: f32) !Arr {
-    const qs = mlx.getShape(q);
-    const ks = mlx.getShape(k);
+pub fn slidingRange(s: api.Stream, q: Arr, k: Arr, v: Arr, p0: c_int, window: c_int, scale: f32) !Arr {
+    const qs = api.getShape(q);
+    const ks = api.getShape(k);
     const t = qs[0];
     const hq = qs[1];
     const d = qs[2];
@@ -1294,11 +1271,10 @@ pub fn slidingRange(s: mlx.mlx_stream, q: Arr, k: Arr, v: Arr, p0: c_int, window
     const hpg = @divExact(hq, g);
     const n_kv = ks[0];
     const nsg = @divExact(d, 32);
-    const dummy = try mlx.newInt(0);
-    defer _ = mlx.mlx_array_free(dummy);
-    var d1 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(d1);
-    try mlx.check(mlx.mlx_reshape(&d1, dummy, &[_]c_int{1}, 1, s));
+    const dummy = try api.newInt(0);
+    defer api.free(dummy);
+    const d1 = try api.reshape(dummy, &.{1});
+    defer api.free(d1);
 
     // Use split-K when decoding small T against many keys (>= 256) to saturate GPU cores.
     const splits: c_int = if (t <= 4 and n_kv >= 256) @min(@as(c_int, 16), @divTrunc(n_kv + 63, 64)) else 1;
@@ -1312,7 +1288,7 @@ pub fn slidingRange(s: mlx.mlx_stream, q: Arr, k: Arr, v: Arr, p0: c_int, window
 /// In-kernel quantized (`kv8`/`kv6`/`kv4` g64) sliding-window or causal/full GQA attention with optional ring modulo wrap:
 /// when `ring_len > 0`, logical key `j` reads physical row `(start_slot + j) % ring_len` directly in registers.
 pub fn slidingRangeQuant(
-    s: mlx.mlx_stream,
+    s: api.Stream,
     q: Arr,
     kv: QuantKv,
     p0: c_int,
@@ -1321,7 +1297,7 @@ pub fn slidingRangeQuant(
     ring_len: c_int,
     scale: f32,
 ) !Arr {
-    const qs = mlx.getShape(q);
+    const qs = api.getShape(q);
     const t = qs[0];
     const hq = qs[1];
     const d = qs[2];
@@ -1329,11 +1305,10 @@ pub fn slidingRangeQuant(
     const hpg = @divExact(hq, g);
     const n_kv: c_int = @intCast(kv.n_kv);
     const nsg = @divExact(d, 32);
-    const dummy = try mlx.newInt(0);
-    defer _ = mlx.mlx_array_free(dummy);
-    var d1 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(d1);
-    try mlx.check(mlx.mlx_reshape(&d1, dummy, &[_]c_int{1}, 1, s));
+    const dummy = try api.newInt(0);
+    defer api.free(dummy);
+    const d1 = try api.reshape(dummy, &.{1});
+    defer api.free(d1);
 
     const eff_keys: c_int = if (window > 0) @min(n_kv, window) else n_kv;
     const splits: c_int = if (t <= 4 and eff_keys >= 256) @min(@as(c_int, 16), @divTrunc(eff_keys + 63, 64)) else 1;
@@ -1346,11 +1321,11 @@ pub fn slidingRangeQuant(
 
 /// Sparse DSA GQA attention over per-group packed regions:
 /// `q [T, H_q, D]`, `k, v [N_kv, G, D]` BF16, `packed [G * T, topk + 1]` I32, `counts [G * T]` I32 -> `[T, H_q, D]` BF16.
-pub fn sparseRegions(s: mlx.mlx_stream, q: Arr, k: Arr, v: Arr, packed_regions: Arr, counts: Arr, rsize: c_int, scale: f32) !Arr {
+pub fn sparseRegions(s: api.Stream, q: Arr, k: Arr, v: Arr, packed_regions: Arr, counts: Arr, rsize: c_int, scale: f32) !Arr {
     if (rsize < 1 or rsize > 16 or @rem(16, rsize) != 0) return error.Step5UnsupportedRegionSize;
-    const qs = mlx.getShape(q);
-    const ks = mlx.getShape(k);
-    const ps = mlx.getShape(packed_regions);
+    const qs = api.getShape(q);
+    const ks = api.getShape(k);
+    const ps = api.getShape(packed_regions);
     const t = qs[0];
     const hq = qs[1];
     const d = qs[2];
@@ -1375,10 +1350,10 @@ pub fn sparseRegions(s: mlx.mlx_stream, q: Arr, k: Arr, v: Arr, packed_regions: 
 
 /// In-kernel quantized (`kv8`/`kv6`/`kv4` g64) sparse DSA GQA attention over per-group packed regions.
 /// Reads ONLY the selected region tokens directly from `kv`'s backing buffers (zero full-cache dequantization).
-pub fn sparseRegionsQuant(s: mlx.mlx_stream, q: Arr, kv: QuantKv, packed_regions: Arr, counts: Arr, rsize: c_int, scale: f32) !Arr {
+pub fn sparseRegionsQuant(s: api.Stream, q: Arr, kv: QuantKv, packed_regions: Arr, counts: Arr, rsize: c_int, scale: f32) !Arr {
     if (rsize < 1 or rsize > 16 or @rem(16, rsize) != 0) return error.Step5UnsupportedRegionSize;
-    const qs = mlx.getShape(q);
-    const ps = mlx.getShape(packed_regions);
+    const qs = api.getShape(q);
+    const ps = api.getShape(packed_regions);
     const t = qs[0];
     const hq = qs[1];
     const d = qs[2];
@@ -1400,23 +1375,14 @@ pub fn sparseRegionsQuant(s: mlx.mlx_stream, q: Arr, kv: QuantKv, packed_regions
     return runAttnQuant(s, q, kv, packed_regions, counts, true, t, g, hpg, nsg, 0, 0, n_kv, rsize, scale, slots_per_split, topk_stride, splits, 0, 0);
 }
 
-fn runMerge(s: mlx.mlx_stream, out0: Arr, lse: Arr, t: c_int, h: c_int, d: c_int) !Arr {
+fn runMerge(_: api.Stream, out0: Arr, lse: Arr, t: c_int, h: c_int, d: c_int) !Arr {
     const mk = try getMergeKernel();
-    const mcfg = try merge_cfgs.get(.{ .engine = mlx.engine.enabled, .t = t, .h = h, .d = d }, buildMerge);
-    const mins = [_]Arr{ out0, lse };
-    const miv = mlx.mlx_vector_array_new_data(&mins, mins.len);
-    defer _ = mlx.mlx_vector_array_free(miv);
-    var mov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(mov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&mov, mk, miv, mcfg, s));
-    var merged = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(merged);
-    try mlx.check(mlx.mlx_vector_array_get(&merged, mov, 0));
-    return merged;
+    const mcfg = try merge_cfgs.get(.{ .t = t, .h = h, .d = d }, buildMerge);
+    return api.launch1(mk, &.{ out0, lse }, mcfg);
 }
 
 fn runAttn(
-    s: mlx.mlx_stream,
+    s: api.Stream,
     q: Arr,
     k: Arr,
     v: Arr,
@@ -1438,10 +1404,9 @@ fn runAttn(
 ) !Arr {
     if (splits < 1 or splits > 64) return error.Step5AttnSplits;
     const is_nax = useNax();
-    const out_dt: mlx.mlx_dtype = if (splits > 1) .float32 else .bfloat16;
+    const out_dt: api.Dtype = if (splits > 1) .float32 else .bfloat16;
     const kern = try getAttnKernel(is_nax);
     const cfg = try attn_cfgs.get(.{
-        .engine = mlx.engine.enabled,
         .is_nax = is_nax,
         .t = t,
         .g = g,
@@ -1453,32 +1418,21 @@ fn runAttn(
     }, buildAttn);
 
     const mv = [_]i32{ p0, window, n_kv, rsize, Kcfg.bits(scale), slots_per_split, topk_stride, splits };
-    const meta = try mlx.newData(&mv, &.{8}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
+    const meta = try api.newData(&mv, &.{8}, .int32);
+    defer api.free(meta);
 
-    const ins = [_]Arr{ q, k, v, packed_regions, counts, meta };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
-
-    var out0 = mlx.mlx_array_new();
-    {
-        errdefer _ = mlx.mlx_array_free(out0);
-        try mlx.check(mlx.mlx_vector_array_get(&out0, ov, 0));
-        if (splits == 1) return out0;
+    const out = try api.launch2(kern, &.{ q, k, v, packed_regions, counts, meta }, cfg);
+    if (splits == 1) {
+        api.free(out[1]);
+        return out[0];
     }
-    defer _ = mlx.mlx_array_free(out0);
-
-    var lse = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(lse);
-    try mlx.check(mlx.mlx_vector_array_get(&lse, ov, 1));
-    return runMerge(s, out0, lse, t, g * hpg, nsg * 32);
+    defer api.free(out[0]);
+    defer api.free(out[1]);
+    return runMerge(s, out[0], out[1], t, g * hpg, nsg * 32);
 }
 
 fn runAttnQuant(
-    s: mlx.mlx_stream,
+    s: api.Stream,
     q: Arr,
     kv: QuantKv,
     packed_regions: Arr,
@@ -1501,10 +1455,9 @@ fn runAttnQuant(
 ) !Arr {
     if (splits < 1 or splits > 64) return error.Step5AttnSplits;
     const is_nax = useNax();
-    const out_dt: mlx.mlx_dtype = if (splits > 1) .float32 else .bfloat16;
+    const out_dt: api.Dtype = if (splits > 1) .float32 else .bfloat16;
     const kern = try getQuantAttnKernel(is_nax);
     const cfg = try quant_attn_cfgs.get(.{
-        .engine = mlx.engine.enabled,
         .is_nax = is_nax,
         .t = t,
         .g = g,
@@ -1517,28 +1470,17 @@ fn runAttnQuant(
     }, buildQuantAttn);
 
     const mv = [_]i32{ p0, window, n_kv, rsize, Kcfg.bits(scale), slots_per_split, topk_stride, splits, start_slot, ring_len };
-    const meta = try mlx.newData(&mv, &.{10}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
+    const meta = try api.newData(&mv, &.{10}, .int32);
+    defer api.free(meta);
 
-    const ins = [_]Arr{ q, kv.k_q, kv.k_s, kv.k_b, kv.v_q, kv.v_s, kv.v_b, packed_regions, counts, meta };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
-
-    var out0 = mlx.mlx_array_new();
-    {
-        errdefer _ = mlx.mlx_array_free(out0);
-        try mlx.check(mlx.mlx_vector_array_get(&out0, ov, 0));
-        if (splits == 1) return out0;
+    const out = try api.launch2(kern, &.{ q, kv.k_q, kv.k_s, kv.k_b, kv.v_q, kv.v_s, kv.v_b, packed_regions, counts, meta }, cfg);
+    if (splits == 1) {
+        api.free(out[1]);
+        return out[0];
     }
-    defer _ = mlx.mlx_array_free(out0);
-
-    var lse = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(lse);
-    try mlx.check(mlx.mlx_vector_array_get(&lse, ov, 1));
-    return runMerge(s, out0, lse, t, g * hpg, nsg * 32);
+    defer api.free(out[0]);
+    defer api.free(out[1]);
+    return runMerge(s, out[0], out[1], t, g * hpg, nsg * 32);
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────────────────────────
@@ -1553,9 +1495,10 @@ fn bf16Round(x: f32) f32 {
 }
 
 test "step5 attn: NAX and SIMD arms match f64 truth for sliding causal prefill, decode split-K, and sparse DSA at head_dim=192" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    try api.requireGpu();
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
     defer force_nax = null;
 
     const d: usize = 192;
@@ -1579,21 +1522,18 @@ test "step5 attn: NAX and SIMD arms match f64 truth for sliding causal prefill, 
     for (k_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.5));
     for (v_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.5));
 
-    const qf = try mlx.newData(q_h.ptr, &.{ t, hq, d }, .float32);
-    defer _ = mlx.mlx_array_free(qf);
-    const kf = try mlx.newData(k_h.ptr, &.{ n_kv, g, d }, .float32);
-    defer _ = mlx.mlx_array_free(kf);
-    const vf = try mlx.newData(v_h.ptr, &.{ n_kv, g, d }, .float32);
-    defer _ = mlx.mlx_array_free(vf);
-    var q = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q);
-    try mlx.check(mlx.mlx_astype(&q, qf, .bfloat16, s));
-    var k = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(k);
-    try mlx.check(mlx.mlx_astype(&k, kf, .bfloat16, s));
-    var v = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(v);
-    try mlx.check(mlx.mlx_astype(&v, vf, .bfloat16, s));
+    const qf = try api.newData(q_h.ptr, &.{ t, hq, d }, .float32);
+    defer api.free(qf);
+    const kf = try api.newData(k_h.ptr, &.{ n_kv, g, d }, .float32);
+    defer api.free(kf);
+    const vf = try api.newData(v_h.ptr, &.{ n_kv, g, d }, .float32);
+    defer api.free(vf);
+    const q = try api.astype(qf, .bfloat16);
+    defer api.free(q);
+    const k = try api.astype(kf, .bfloat16);
+    defer api.free(k);
+    const v = try api.astype(vf, .bfloat16);
+    defer api.free(v);
 
     // Build f64 sliding reference
     const ref_slide = try testing.allocator.alloc(f64, t * hq * d);
@@ -1628,31 +1568,28 @@ test "step5 attn: NAX and SIMD arms match f64 truth for sliding causal prefill, 
     for (arms) |is_nax| {
         force_nax = is_nax;
         const out = try slidingRange(s, q, k, v, 0, window, scale);
-        defer _ = mlx.mlx_array_free(out);
-        var of32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(of32);
-        try mlx.check(mlx.mlx_astype(&of32, out, .float32, s));
-        try mlx.check(mlx.mlx_array_eval(of32));
-        const got = (mlx.mlx_array_data_float32(of32) orelse return error.HostRead)[0 .. t * hq * d];
+        defer api.free(out);
+        const of32 = try api.astype(out, .float32);
+        defer api.free(of32);
+        try api.eval(of32);
+        const got = (try api.data(f32, of32))[0 .. t * hq * d];
         var worst: f64 = 0;
         for (got, ref_slide) |gv, rv| worst = @max(worst, @abs(@as(f64, gv) - rv));
         try testing.expect(worst < 1.5e-2);
     }
 }
 
-fn expectBf16Close(s: mlx.mlx_stream, got_arr: Arr, want_arr: Arr, max_abs_bar: f32) !void {
-    var gf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gf);
-    var wf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wf);
-    try mlx.check(mlx.mlx_astype(&gf, got_arr, .float32, s));
-    try mlx.check(mlx.mlx_astype(&wf, want_arr, .float32, s));
-    try mlx.check(mlx.mlx_array_eval(gf));
-    try mlx.check(mlx.mlx_array_eval(wf));
-    const n = mlx.mlx_array_size(gf);
-    try testing.expectEqual(n, mlx.mlx_array_size(wf));
-    const gd = (mlx.mlx_array_data_float32(gf) orelse return error.HostRead)[0..n];
-    const wd = (mlx.mlx_array_data_float32(wf) orelse return error.HostRead)[0..n];
+fn expectBf16Close(_: api.Stream, got_arr: Arr, want_arr: Arr, max_abs_bar: f32) !void {
+    const gf = try api.astype(got_arr, .float32);
+    defer api.free(gf);
+    const wf = try api.astype(want_arr, .float32);
+    defer api.free(wf);
+    try api.eval(gf);
+    try api.eval(wf);
+    const n = api.size(gf);
+    try testing.expectEqual(n, api.size(wf));
+    const gd = (try api.data(f32, gf))[0..n];
+    const wd = (try api.data(f32, wf))[0..n];
     var worst: f32 = 0;
     for (gd, wd) |gv, wv| {
         try testing.expect(!std.math.isNan(gv));
@@ -1662,11 +1599,15 @@ fn expectBf16Close(s: mlx.mlx_stream, got_arr: Arr, want_arr: Arr, max_abs_bar: 
 }
 
 test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and sparse DSA match dequantized BF16 on NAX and SIMD" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     const kv_quant = @import("../kv_quant.zig");
     const Ops = @import("../mlx_ops.zig").Ops;
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
     defer force_nax = null;
 
     const d: usize = 192;
@@ -1694,9 +1635,9 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
     for (k_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
     for (v_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
 
-    const q_dec = try inputs_o.cast(try inputs_o.own(try mlx.newData(q_h.ptr, &.{ 1, hq, d }, .float32)), .bfloat16);
-    const k_bf = try inputs_o.cast(try inputs_o.own(try mlx.newData(k_h.ptr, &.{ @intCast(n_dec), g, d }, .float32)), .bfloat16);
-    const v_bf = try inputs_o.cast(try inputs_o.own(try mlx.newData(v_h.ptr, &.{ @intCast(n_dec), g, d }, .float32)), .bfloat16);
+    const q_dec = try inputs_o.cast(try inputs_o.own(try api.newData(q_h.ptr, &.{ 1, hq, d }, .float32)), .bfloat16);
+    const k_bf = try inputs_o.cast(try inputs_o.own(try api.newData(k_h.ptr, &.{ @intCast(n_dec), g, d }, .float32)), .bfloat16);
+    const v_bf = try inputs_o.cast(try inputs_o.own(try api.newData(v_h.ptr, &.{ @intCast(n_dec), g, d }, .float32)), .bfloat16);
     const k_bf_23 = try inputs_o.slice(k_bf, 0, 0, 23);
     const v_bf_23 = try inputs_o.slice(v_bf, 0, 0, 23);
 
@@ -1704,7 +1645,7 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
     const qw_h = try testing.allocator.alloc(f32, t_w * hq * d);
     defer testing.allocator.free(qw_h);
     for (qw_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
-    const q_wrap = try inputs_o.cast(try inputs_o.own(try mlx.newData(qw_h.ptr, &.{ t_w, hq, d }, .float32)), .bfloat16);
+    const q_wrap = try inputs_o.cast(try inputs_o.own(try api.newData(qw_h.ptr, &.{ t_w, hq, d }, .float32)), .bfloat16);
 
     const n_tok: usize = 512;
     const rsize: usize = 8;
@@ -1715,17 +1656,17 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
     defer testing.allocator.free(vd_h);
     for (kd_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
     for (vd_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
-    const k_dsa = try inputs_o.cast(try inputs_o.own(try mlx.newData(kd_h.ptr, &.{ n_tok, g, d }, .float32)), .bfloat16);
-    const v_dsa = try inputs_o.cast(try inputs_o.own(try mlx.newData(vd_h.ptr, &.{ n_tok, g, d }, .float32)), .bfloat16);
+    const k_dsa = try inputs_o.cast(try inputs_o.own(try api.newData(kd_h.ptr, &.{ n_tok, g, d }, .float32)), .bfloat16);
+    const v_dsa = try inputs_o.cast(try inputs_o.own(try api.newData(vd_h.ptr, &.{ n_tok, g, d }, .float32)), .bfloat16);
 
-    var q_sp: [2]mlx.mlx_array = undefined;
-    var pk: [2]mlx.mlx_array = undefined;
-    var ct: [2]mlx.mlx_array = undefined;
+    var q_sp: [2]Arr = undefined;
+    var pk: [2]Arr = undefined;
+    var ct: [2]Arr = undefined;
     for ([_]usize{ 2, 6 }, 0..) |t_sp, si| {
         const qh = try testing.allocator.alloc(f32, t_sp * hq * d);
         defer testing.allocator.free(qh);
         for (qh) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
-        q_sp[si] = try inputs_o.cast(try inputs_o.own(try mlx.newData(qh.ptr, &.{ @intCast(t_sp), hq, d }, .float32)), .bfloat16);
+        q_sp[si] = try inputs_o.cast(try inputs_o.own(try api.newData(qh.ptr, &.{ @intCast(t_sp), hq, d }, .float32)), .bfloat16);
 
         const pk_h = try testing.allocator.alloc(i32, g * t_sp * topk_stride);
         defer testing.allocator.free(pk_h);
@@ -1741,8 +1682,8 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
             const valid_tail: i32 = @intCast((ti % rsize) + 1);
             pk_h[row * topk_stride + (topk_stride - 1)] = 63 | (valid_tail << 24);
         };
-        pk[si] = try inputs_o.own(try mlx.newData(pk_h.ptr, &.{ @intCast(g * t_sp), @intCast(topk_stride) }, .int32));
-        ct[si] = try inputs_o.own(try mlx.newData(ct_h.ptr, &.{@intCast(g * t_sp)}, .int32));
+        pk[si] = try inputs_o.own(try api.newData(pk_h.ptr, &.{ @intCast(g * t_sp), @intCast(topk_stride) }, .int32));
+        ct[si] = try inputs_o.own(try api.newData(ct_h.ptr, &.{@intCast(g * t_sp)}, .int32));
     }
 
     for ([_]u8{ 8, 6, 4 }) |bits| {
@@ -1769,7 +1710,7 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
             const deq_wrap = try sl_wrap.readBf16(&o, true);
 
             // Batch all (a) outputs across arms, then ONE eval + per-pair compare.
-            var pairs_a: [4][2]mlx.mlx_array = undefined;
+            var pairs_a: [4][2]Arr = undefined;
             var n_a: usize = 0;
             for (arms) |is_nax| {
                 force_nax = is_nax;
@@ -1784,14 +1725,12 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
                 n_a += 1;
             }
             {
-                var arrs: [8]mlx.mlx_array = undefined;
+                var arrs: [8]Arr = undefined;
                 for (pairs_a[0..n_a], 0..) |pair, pi| {
                     arrs[pi * 2] = pair[0];
                     arrs[pi * 2 + 1] = pair[1];
                 }
-                const ev_vec = mlx.mlx_vector_array_new_data(&arrs, @intCast(n_a * 2));
-                defer _ = mlx.mlx_vector_array_free(ev_vec);
-                try mlx.check(mlx.mlx_eval(ev_vec));
+                try api.evalAll(arrs[0 .. n_a * 2]);
             }
             for (pairs_a[0..n_a]) |pair| {
                 try expectBf16Close(s, pair[1], pair[0], 1e-4);
@@ -1811,7 +1750,7 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
             const deq_dsa = try dsa.readAllKvBf16(&o);
 
             // Batch all (b) outputs across t_sp and arms, then ONE eval + per-pair compare.
-            var pairs_b: [4][2]mlx.mlx_array = undefined;
+            var pairs_b: [4][2]Arr = undefined;
             var n_b: usize = 0;
             for ([_]usize{ 2, 6 }, 0..) |_, si| {
                 for (arms) |is_nax| {
@@ -1822,14 +1761,12 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
                 }
             }
             {
-                var arrs: [8]mlx.mlx_array = undefined;
+                var arrs: [8]Arr = undefined;
                 for (pairs_b[0..n_b], 0..) |pair, pi| {
                     arrs[pi * 2] = pair[0];
                     arrs[pi * 2 + 1] = pair[1];
                 }
-                const ev_vec = mlx.mlx_vector_array_new_data(&arrs, @intCast(n_b * 2));
-                defer _ = mlx.mlx_vector_array_free(ev_vec);
-                try mlx.check(mlx.mlx_eval(ev_vec));
+                try api.evalAll(arrs[0 .. n_b * 2]);
             }
             for (pairs_b[0..n_b]) |pair| {
                 try expectBf16Close(s, pair[1], pair[0], 1e-4);
@@ -1839,15 +1776,15 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
 }
 
 test "step5 attn: sushi_step5_attn_merge compiles one PSO across varying split counts on sealed Cooler" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     const core = @import("../tensor/core.zig");
     const kv_quant = @import("../kv_quant.zig");
     const Ops = @import("../mlx_ops.zig").Ops;
-    const was_en = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was_en;
-    const s = mlx.engine.stream();
-    const scope = mlx.engine.enter(s);
+    const was_en = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_en);
+    const s = api.stream();
+    const scope = api.enter(s);
     defer scope.end();
 
     const d: usize = 192;
@@ -1870,17 +1807,17 @@ test "step5 attn: sushi_step5_attn_merge compiles one PSO across varying split c
     qkv.n_kv = 256;
     const w0 = try o.own(try slidingRange(s, q, try o.slice(k_big, 0, 0, 256), try o.slice(v_big, 0, 0, 256), 0, -1, scale));
     const w1 = try o.own(try slidingRangeQuant(s, q, qkv, 0, -1, 0, 0, scale));
-    try mlx.check(mlx.mlx_array_eval(w0));
-    try mlx.check(mlx.mlx_array_eval(w1));
+    try api.eval(w0);
+    try api.eval(w1);
 
     const was_sealed = core.sealed;
     core.sealed = true;
     defer {
         core.sealed = was_sealed;
-        mlx.engine.late_names.clear();
+        api.engine.late_names.clear();
     }
-    const late0 = mlx.engine.latePipelines();
-    mlx.engine.late_names.clear();
+    const late0 = api.engine.latePipelines();
+    api.engine.late_names.clear();
 
     // Sweep split counts 5, 6, 7, 8, 12, 16: zero late PSOs allowed!
     for ([_]c_int{ 320, 384, 448, 512, 768, 1024 }) |n_kv| {
@@ -1889,8 +1826,8 @@ test "step5 attn: sushi_step5_attn_merge compiles one PSO across varying split c
         const ob = try so.own(try slidingRange(s, q, try so.slice(k_big, 0, 0, n_kv), try so.slice(v_big, 0, 0, n_kv), 0, -1, scale));
         qkv.n_kv = @intCast(n_kv);
         const oq = try so.own(try slidingRangeQuant(s, q, qkv, 0, -1, 0, 0, scale));
-        try mlx.check(mlx.mlx_array_eval(ob));
-        try mlx.check(mlx.mlx_array_eval(oq));
+        try api.eval(ob);
+        try api.eval(oq);
     }
-    try testing.expectEqual(late0, mlx.engine.latePipelines());
+    try testing.expectEqual(late0, api.engine.latePipelines());
 }

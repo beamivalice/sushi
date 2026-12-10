@@ -79,7 +79,7 @@ const CatalogSpec = struct {
     }
 
     pub fn embedCacheBytes(config: *const ModelConfig, embed_bank: bool) u64 {
-        if (!embed_bank or !@import("../mlx.zig").noGpuBackend()) return 0;
+        if (!embed_bank or !@import("../tensor/api.zig").noGpuBackend()) return 0;
         const stq = @import("hy4_stq.zig");
         return stq.EmbedGather.cacheBytes(config.hy4flash.?.dim, stq.EmbedGather.block_cache_bytes);
     }

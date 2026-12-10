@@ -1,7 +1,7 @@
 //! What the shared Sushi Cooler contract (`src/cooler_contract_test.zig`) asks of a Hy4-Flash load: its tiny fixture
 //! and the reads only this arch can make. The STQ tiny ships DFly2, so the speculative cells run on it.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const model_mod = @import("../model.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const contract_util = @import("../arch/contract_util.zig");
@@ -64,8 +64,8 @@ fn specRounds(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32, sampl
 
 /// What a forward reads of request state `r`, in a fixed order, each array the caller's to free: every layer's ring and
 /// open group whole, and its row stores' held rows (their reserve holds whatever its buffer last did).
-pub fn stateRead(a: std.mem.Allocator, m: anytype, r: anytype) !std.ArrayList(mlx.mlx_array) {
-    var out: std.ArrayList(mlx.mlx_array) = .empty;
+pub fn stateRead(a: std.mem.Allocator, m: anytype, r: anytype) !std.ArrayList(api.Arr) {
+    var out: std.ArrayList(api.Arr) = .empty;
     errdefer contract_util.freeArrayList(a, &out);
     for (r.state[0..m.config.layers]) |*st| {
         try contract_util.appendOptionalFields(a, &out, st, .{ "c", "c_scales", "c_biases", "k_pe", "open_buf" });

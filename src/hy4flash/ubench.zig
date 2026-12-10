@@ -6,20 +6,20 @@
 //! matrix-unit core (`hy4_attn`: the keys read to bf16 once, one launch a span), the GEMMs of its useful work and a
 //! read of the bytes it must read.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const kv_quant = @import("../kv_quant.zig");
 const fwd = @import("hy4_forward.zig");
 const hy4_latent = @import("hy4_latent.zig");
 const hy4_attn = @import("hy4_attn.zig");
 const report = @import("../ubench_report.zig");
-const api = @import("sushi_exl3");
+const exl3 = @import("sushi_exl3");
 const bench = @import("sushi_exl3_ubench").bench_util;
 
 const joined = @import("ubench_joined.zig");
 
-const kernels = api.kernels;
-const Arr = mlx.mlx_array;
+const kernels = exl3.kernels;
+const Arr = api.Arr;
 
 pub const benches = [_]report.Bench{ span_linears, attn_core, joined.joined_decode, joined.joined_shape };
 
@@ -54,7 +54,7 @@ const COPIES = 2;
 const Bank = struct { w: Arr, suh: Arr, svh: Arr };
 
 const Ctx = struct {
-    s: mlx.mlx_stream,
+    s: api.Stream,
     kind: Kind,
     x0: Arr,
     gate: [COPIES]Bank,
@@ -62,45 +62,39 @@ const Ctx = struct {
     link_ns: f64,
 };
 
-fn project(s: mlx.mlx_stream, x: Arr, b: Bank) !Arr {
-    return api.trunk.matmul(s, x, b.w, b.suh, b.svh, kernels.SPEC1_W15, false);
+fn project(s: api.Stream, x: Arr, b: Bank) !Arr {
+    return exl3.trunk.matmul(s, x, b.w, b.suh, b.svh, kernels.SPEC1_W15, false);
 }
 
 /// One layer's gate then `W_o` over `rows`, a launch of each per span (`per_span`) or over every row at once.
-fn spanStep(c: *const Ctx, s: mlx.mlx_stream, i: usize, x: Arr, per_span: bool) !Arr {
+fn spanStep(c: *const Ctx, s: api.Stream, i: usize, x: Arr, per_span: bool) !Arr {
     const ci = i % COPIES;
-    const t: usize = @intCast(mlx.getShape(x)[0]);
+    const t: usize = @intCast(api.getShape(x)[0]);
     if (!per_span) {
         const g = try project(s, x, c.gate[ci]);
-        defer _ = mlx.mlx_array_free(g);
+        defer api.free(g);
         return project(s, g, c.o[ci]);
     }
     var parts: [128]Arr = undefined;
     var n: usize = 0;
     defer for (parts[0..n]) |p| {
-        _ = mlx.mlx_array_free(p);
+        api.free(p);
     };
     var r0: usize = 0;
     while (r0 < t) : (r0 += c.kind.span) {
-        var xs = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(xs);
-        try mlx.check(mlx.mlx_slice(&xs, x, &[_]c_int{ @intCast(r0), 0 }, 2, &[_]c_int{ @intCast(@min(t, r0 + c.kind.span)), dim }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        const xs = try api.slice(x, &.{ @intCast(r0), 0 }, &.{ @intCast(@min(t, r0 + c.kind.span)), dim }, &.{ 1, 1 });
+        defer api.free(xs);
         const g = try project(s, xs, c.gate[ci]);
-        defer _ = mlx.mlx_array_free(g);
+        defer api.free(g);
         parts[n] = try project(s, g, c.o[ci]);
         n += 1;
     }
-    const vec = mlx.mlx_vector_array_new_data(&parts, n);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    var y = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(y);
-    try mlx.check(mlx.mlx_concatenate_axis(&y, vec, 0, s));
-    return y;
+    return api.concat(parts[0..n], 0);
 }
 
 const ArmCtx = struct { c: *const Ctx, per_span: bool };
 
-fn armStep(ac: ArmCtx, s: mlx.mlx_stream, i: usize, x: Arr) anyerror!Arr {
+fn armStep(ac: ArmCtx, s: api.Stream, i: usize, x: Arr) anyerror!Arr {
     return spanStep(ac.c, s, i, x, ac.per_span);
 }
 
@@ -112,17 +106,17 @@ fn sample(smp: Sample, arm: usize) anyerror!f64 {
     return (@as(f64, @floatFromInt(ns)) - smp.c.link_ns) / @as(f64, @floatFromInt(smp.steps));
 }
 
-fn newBank(a: std.mem.Allocator, rnd: std.Random, s: mlx.mlx_stream, in: usize, out: usize, n: u32, owned: *std.ArrayList(Arr)) !Bank {
+fn newBank(a: std.mem.Allocator, rnd: std.Random, s: api.Stream, in: usize, out: usize, n: u32, owned: *std.ArrayList(Arr)) !Bank {
     const words = try a.alloc(u16, (in / 16) * (out / 16) * n);
     bench.randomWords(rnd, words);
     const suh_v = try a.alloc(u16, in);
-    @memset(suh_v, api.format.f32ToF16Bits(1.0 / @sqrt(@as(f32, @floatFromInt(in)))));
+    @memset(suh_v, exl3.format.f32ToF16Bits(1.0 / @sqrt(@as(f32, @floatFromInt(in)))));
     const svh_v = try a.alloc(u16, out);
-    @memset(svh_v, api.format.f32ToF16Bits(1.0));
+    @memset(svh_v, exl3.format.f32ToF16Bits(1.0));
     const b: Bank = .{
-        .w = mlx.mlx_array_new_data(words.ptr, &[_]c_int{ 1, @intCast(in / 16), @intCast(out / 16), @intCast(n) }, 4, .uint16),
-        .suh = mlx.mlx_array_new_data(suh_v.ptr, &[_]c_int{ 1, @intCast(in) }, 2, .float16),
-        .svh = mlx.mlx_array_new_data(svh_v.ptr, &[_]c_int{ 1, @intCast(out) }, 2, .float16),
+        .w = try api.newData(words.ptr, &.{ 1, @intCast(in / 16), @intCast(out / 16), @intCast(n) }, .uint16),
+        .suh = try api.newData(suh_v.ptr, &.{ 1, @intCast(in) }, .float16),
+        .svh = try api.newData(svh_v.ptr, &.{ 1, @intCast(out) }, .float16),
     };
     try owned.appendSlice(a, &.{ b.w, b.suh, b.svh });
     _ = s;
@@ -130,7 +124,9 @@ fn newBank(a: std.mem.Allocator, rnd: std.Random, s: mlx.mlx_stream, in: usize, 
 }
 
 fn runSpanLinears(run: *report.Run) anyerror!void {
-    const s = mlx.gpuStream();
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
     defer kernels.setDecodeParams(.mul1);
     var prng = std.Random.DefaultPrng.init(0x4879);
     const rnd = prng.random();
@@ -144,23 +140,21 @@ fn runSpanLinears(run: *report.Run) anyerror!void {
             const a = arena.allocator();
             var owned: std.ArrayList(Arr) = .empty;
             defer for (owned.items) |x| {
-                _ = mlx.mlx_array_free(x);
+                api.free(x);
             };
             var c: Ctx = .{ .s = s, .kind = kind, .x0 = undefined, .gate = undefined, .o = undefined, .link_ns = 0 };
             for (0..COPIES) |ci| {
                 c.gate[ci] = try newBank(a, rnd, s, dim, kind.width, n, &owned);
                 c.o[ci] = try newBank(a, rnd, s, kind.width, dim, n, &owned);
             }
-            const ev = mlx.mlx_vector_array_new_data(owned.items.ptr, owned.items.len);
-            defer _ = mlx.mlx_vector_array_free(ev);
-            try mlx.check(mlx.mlx_eval(ev));
+            try api.evalAll(owned.items);
             for (run.axis("rows")) |rows_text| {
                 const rows = try std.fmt.parseInt(usize, rows_text, 10);
                 if (rows / kind.span > 128) return error.TooManySpans;
                 const xs = try a.alloc(u16, rows * dim);
                 for (xs) |*v| v.* = @truncate(@as(u32, @bitCast(rnd.float(f32) - 0.5)) >> 16);
-                c.x0 = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ @intCast(rows), dim }, 2, .bfloat16);
-                defer _ = mlx.mlx_array_free(c.x0);
+                c.x0 = try api.newData(xs.ptr, &.{ @intCast(rows), dim }, .bfloat16);
+                defer api.free(c.x0);
                 const steps = run.steps(4);
                 var t: [5]u64 = undefined;
                 for (&t) |*v| v.* = try bench.chainNs(s, c.x0, steps, {}, bench.linkOnly);
@@ -215,7 +209,7 @@ pub const attn_core: report.Bench = .{
 };
 
 const CoreCtx = struct {
-    s: mlx.mlx_stream,
+    s: api.Stream,
     kind: CoreKind,
     rows: c_int,
     /// The chain's and the core's inputs: the queries [H, T, 256] f32, the keys as the state stores them (kv8 codes, scales,
@@ -244,7 +238,7 @@ fn keysOf(c: *const CoreCtx) c_int {
 }
 
 /// The chain over the chunk, span by span, as `hy4_model.attendSpan` runs it where the core is off.
-fn chain(c: *const CoreCtx, s: mlx.mlx_stream, q: Arr) !Arr {
+fn chain(c: *const CoreCtx, s: api.Stream, q: Arr) !Arr {
     var outer: Ops = .{ .s = s };
     defer outer.deinit();
     var parts: [128]Arr = undefined;
@@ -270,16 +264,11 @@ fn chain(c: *const CoreCtx, s: mlx.mlx_stream, q: Arr) !Arr {
         parts[n] = try outer.own(try o.result(y));
         n += 1;
     }
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    const vec = mlx.mlx_vector_array_new_data(&parts, n);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 0, s));
-    return out;
+    return api.concat(parts[0..n], 0);
 }
 
 /// The matrix-unit core over the same spans: the layer's kv8 rows read to bf16 once, then a launch a span.
-fn fused(c: *const CoreCtx, s: mlx.mlx_stream, q: Arr) !Arr {
+fn fused(c: *const CoreCtx, s: api.Stream, q: Arr) !Arr {
     var outer: Ops = .{ .s = s };
     defer outer.deinit();
     var parts: [128]Arr = undefined;
@@ -302,27 +291,19 @@ fn fused(c: *const CoreCtx, s: mlx.mlx_stream, q: Arr) !Arr {
         parts[n] = try outer.own(try o.result(try fwd.attendCoreGated(&o, in, qs, core, c.attn, c.geo, null)));
         n += 1;
     }
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    const vec = mlx.mlx_vector_array_new_data(&parts, n);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 0, s));
-    return out;
+    return api.concat(parts[0..n], 0);
 }
 
 /// The useful work as four batched GEMMs: absorb, scores, the value sum, value-out.
-fn gemms(g: [6]Arr, s: mlx.mlx_stream) !Arr {
+fn gemms(g: [6]Arr, s: api.Stream) !Arr {
     var o: Ops = .{ .s = s };
     defer o.deinit();
     const a = try o.binary(.mm, g[4], g[5]);
     const sc = try o.binary(.mm, g[0], g[1]);
     const pv = try o.binary(.mm, g[2], g[3]);
     const vo = try o.binary(.mm, pv, try o.slice(try o.slice(g[1], 1, 0, latent), 2, 0, v_dim));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
     // One output that waits on all four.
-    try mlx.check(mlx.mlx_add(&out, try corner(&o, sc), try o.binary(.add, try corner(&o, a), try corner(&o, vo)), s));
-    return out;
+    return api.binary(.add, try corner(&o, sc), try o.binary(.add, try corner(&o, a), try corner(&o, vo)));
 }
 
 /// `x`'s first element of each batch, [H, 1, 1].
@@ -332,7 +313,7 @@ fn corner(o: *Ops, x: Arr) !Arr {
 
 const CoreArm = struct { c: *const CoreCtx, arm: usize };
 
-fn coreStep(ac: CoreArm, s: mlx.mlx_stream, _: usize, x: Arr) anyerror!Arr {
+fn coreStep(ac: CoreArm, s: api.Stream, _: usize, x: Arr) anyerror!Arr {
     return switch (ac.arm) {
         0 => chain(ac.c, s, x),
         1 => fused(ac.c, s, x),
@@ -341,12 +322,7 @@ fn coreStep(ac: CoreArm, s: mlx.mlx_stream, _: usize, x: Arr) anyerror!Arr {
             g[0] = x;
             break :blk gemms(g, s);
         },
-        else => blk: {
-            var y = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(y);
-            try mlx.check(mlx.mlx_sum_axis(&y, x, 0, true, s));
-            break :blk y;
-        },
+        else => api.sumAxis(x, 0, true),
     };
 }
 
@@ -365,26 +341,26 @@ fn coreSample(smp: CoreSample, arm: usize) anyerror!f64 {
     return (@as(f64, @floatFromInt(ns)) - smp.c.link_ns[arm]) / @as(f64, @floatFromInt(smp.steps));
 }
 
-fn hostArr(a: std.mem.Allocator, rnd: std.Random, shape: []const c_int, dt: mlx.mlx_dtype, scale: f32) !Arr {
+fn hostArr(a: std.mem.Allocator, rnd: std.Random, shape: []const c_int, dt: api.Dtype, scale: f32) !Arr {
     var n: usize = 1;
     for (shape) |d| n *= @intCast(d);
     if (dt == .float32) {
         const v = try a.alloc(f32, n);
         for (v) |*e| e.* = rnd.floatNorm(f32) * scale;
-        return mlx.newData(v.ptr, shape, .float32);
+        return api.newData(v.ptr, shape, .float32);
     }
     const v = try a.alloc(u16, n);
     for (v) |*e| e.* = @truncate(@as(u32, @bitCast(rnd.floatNorm(f32) * scale)) >> 16);
-    return mlx.newData(v.ptr, shape, dt);
+    return api.newData(v.ptr, shape, dt);
 }
 
 fn runAttnCore(run: *report.Run) anyerror!void {
     // On for the process from here, as a Cooler load turns it on.
-    mlx.engine.enable();
-    const s = mlx.engine.stream();
-    const scope = mlx.engine.enter(s);
+    api.engine.enable();
+    const s = api.stream();
+    const scope = api.enter(s);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     var prng = std.Random.DefaultPrng.init(0x4879_a77e);
     const rnd = prng.random();
@@ -425,13 +401,13 @@ fn runAttnCore(run: *report.Run) anyerror!void {
             if (kind.gathered) {
                 const idx = try a.alloc(u32, @as(usize, @intCast(rows)) * picks);
                 for (idx, 0..) |*e, i| e.* = rnd.uintLessThan(u32, ctx_keys / 4) * 4 + @as(u32, @intCast(i % 4));
-                c.flat = try o.own(try mlx.newData(idx.ptr, &.{@intCast(idx.len)}, .uint32));
+                c.flat = try o.own(try api.newData(idx.ptr, &.{@intCast(idx.len)}, .uint32));
                 const keep = try a.alloc(bool, idx.len);
                 @memset(keep, true);
-                c.keep = try o.own(try mlx.newData(keep.ptr, &.{ rows, picks }, .bool_));
+                c.keep = try o.own(try api.newData(keep.ptr, &.{ rows, picks }, .bool_));
             }
             const k = keysOf(&c);
-            for (&c.g, [_]mlx.mlx_dtype{ .float32, .bfloat16 }) |*g, dt| g.* = .{
+            for (&c.g, [_]api.Dtype{ .float32, .bfloat16 }) |*g, dt| g.* = .{
                 try o.own(try hostArr(a, rnd, &.{ h, rows, latent + rope }, dt, 0.1)),
                 try o.own(try hostArr(a, rnd, &.{ h, latent + rope, k }, dt, 0.1)),
                 try o.own(try hostArr(a, rnd, &.{ h, rows, k }, dt, 0.01)),
@@ -444,7 +420,7 @@ fn runAttnCore(run: *report.Run) anyerror!void {
             const key_bytes: usize = @as(usize, @intCast(@min(key_rows, if (kind.gathered) ctx_keys else key_rows))) * (latent + latent / 64 * 4 + rope * 2);
             const bytes: usize = @as(usize, @intCast(h * rows * (nope + rope))) * 4 + key_bytes + @as(usize, @intCast(h * (nope + v_dim) * latent)) * 2 + 2 * @as(usize, @intCast(rows * h * v_dim)) * 2;
             c.floor = try o.own(try hostArr(a, rnd, &.{@intCast(bytes / 4)}, .float32, 1));
-            try mlx.check(mlx.mlx_array_eval(c.kv_b32));
+            try api.eval(c.kv_b32);
             const steps = run.steps(2);
             for (0..5) |arm| {
                 var t: [5]u64 = undefined;

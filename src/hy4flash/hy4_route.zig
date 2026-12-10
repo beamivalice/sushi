@@ -5,9 +5,9 @@
 //! the 1e-20, the division and the scale, each in the ops' f32 arithmetic with no contraction. With a slot map (a
 //! resident stream's), the picks' slots are written too, as the take over the map and the casts gave them.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const metal_keys = @import("../metal_keys.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 const kcfg = @import("hy4_kcfg.zig");
 
 /// The most experts one threadgroup ranks.
@@ -176,28 +176,21 @@ const full_sort =
 
 pub const source: [:0]const u8 = head ++ fast_body ++ full_sort;
 
-var kernel: ?mlx.mlx_fast_metal_kernel = null;
+var kernel: ?api.Kernel = null;
 
-fn getKernel() !mlx.mlx_fast_metal_kernel {
+fn getKernel() !api.Kernel {
     if (kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "logits", "bias", "map" };
-    const outs = [_][*:0]const u8{ "picks", "weights", "slots" };
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_hy4_route", iv, ov, source, header, true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_hy4_route", &.{ "logits", "bias", "map" }, &.{ "picks", "weights", "slots" }, source, header, true, false);
     kernel = k;
     return k;
 }
 
 /// Whether `pick` takes a router's `logits` [T, E] f32: a GPU stream, 1 ≤ T ≤ `max_rows`, `k` ≤ E ≤ `max_experts`.
-pub fn applies(s: mlx.mlx_stream, logits: Arr, bias: Arr, k: c_int) bool {
-    const sh = mlx.getShape(logits);
-    const bd = mlx.mlx_array_dtype(bias);
-    return mlx.streamIsGpu(s) and sh.len == 2 and sh[0] >= 1 and mlx.mlx_array_dtype(logits) == .float32 and
-        k >= 1 and k <= max_k and k <= sh[1] and sh[1] <= max_experts and mlx.mlx_array_size(bias) == @as(usize, @intCast(sh[1])) and
+pub fn applies(s: api.Stream, logits: Arr, bias: Arr, k: c_int) bool {
+    const sh = api.getShape(logits);
+    const bd = api.dtype(bias);
+    return api.streamIsGpu(s) and sh.len == 2 and sh[0] >= 1 and api.dtype(logits) == .float32 and
+        k >= 1 and k <= max_k and k <= sh[1] and sh[1] <= max_experts and api.size(bias) == @as(usize, @intCast(sh[1])) and
         (bd == .float32 or bd == .bfloat16);
 }
 
@@ -205,19 +198,19 @@ const Key = struct { t: c_int, e: c_int, k: c_int, map: bool, scale: c_int, fast
 var cfgs: kcfg.Cache(Key) = .{};
 
 fn build(key: Key) !kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    for ([_]mlx.mlx_dtype{ .uint32, .float32, .uint32 }) |dt| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ key.t, key.k }, 2, dt));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    for ([_]api.Dtype{ .uint32, .float32, .uint32 }) |dt| try cfg.addOutput(&.{ key.t, key.k }, dt);
     // One thread a key, the sort's width a power of two and at least a simdgroup.
     const tg: c_int = @intCast(@max(32, std.math.ceilPowerOfTwoAssert(u32, @intCast(key.e))));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tg, key.t, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "E", key.e));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", tg));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", key.k));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "MAP", key.map));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "FAST", key.fast));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SCALE", key.scale));
+    cfg.grid = .{ tg, key.t, 1 };
+    cfg.group = .{ tg, 1, 1 };
+    try cfg.addTemplate("E", .{ .int = key.e });
+    try cfg.addTemplate("N", .{ .int = tg });
+    try cfg.addTemplate("K", .{ .int = key.k });
+    try cfg.addTemplate("MAP", .{ .boolean = key.map });
+    try cfg.addTemplate("FAST", .{ .boolean = key.fast });
+    try cfg.addTemplate("SCALE", .{ .int = key.scale });
     return cfg;
 }
 
@@ -242,35 +235,22 @@ pub fn fastPath(e: c_int, k: c_int) bool {
 
 /// Each row's picks [T, k] uint32 and weights [T, k] f32, and with `map` [E] (int32) the picks' slots [T, k] uint32.
 /// The caller frees them.
-pub fn pick(s: mlx.mlx_stream, logits: Arr, bias: Arr, k: c_int, scale: f32, map: ?Arr) !Picked {
-    const sh = mlx.getShape(logits);
+pub fn pick(s: api.Stream, logits: Arr, bias: Arr, k: c_int, scale: f32, map: ?Arr) !Picked {
+    const sh = api.getShape(logits);
     return pickWith(s, logits, bias, k, scale, map, fastPath(sh[1], k));
 }
 
 /// `pick` with the selection path chosen by the caller (a test's full-sort reference); the bytes are the same either way.
-fn pickWith(s: mlx.mlx_stream, logits: Arr, bias: Arr, k: c_int, scale: f32, map: ?Arr, fast: bool) !Picked {
-    const sh = mlx.getShape(logits);
+fn pickWith(_: api.Stream, logits: Arr, bias: Arr, k: c_int, scale: f32, map: ?Arr, fast: bool) !Picked {
+    const sh = api.getShape(logits);
     const t = sh[0];
     const e = sh[1];
     if (t < 1 or e < 1 or e > max_experts or k < 1 or k > max_k or k > e) return error.Hy4RouteBounds;
     if (fast and (e <= 256 or e > 512 or k > 16)) return error.Hy4RouteBounds;
     const kern = try getKernel();
     const cfg = try cfgs.get(.{ .t = t, .e = e, .k = k, .map = map != null, .scale = kcfg.bits(scale), .fast = fast }, build);
-    const ins = [_]Arr{ logits, bias, map orelse bias };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
-    var out: [3]Arr = undefined;
-    for (&out, 0..) |*o, i| {
-        o.* = mlx.mlx_array_new();
-        mlx.check(mlx.mlx_vector_array_get(o, ov, i)) catch |err| {
-            for (out[0 .. i + 1]) |prev| _ = mlx.mlx_array_free(prev);
-            return err;
-        };
-    }
-    if (map == null) _ = mlx.mlx_array_free(out[2]);
+    const out = try api.launch3(kern, &.{ logits, bias, map orelse bias }, cfg);
+    if (map == null) api.free(out[2]);
     return .{ .picks = out[0], .weights = out[1], .slots = if (map != null) out[2] else null };
 }
 
@@ -281,25 +261,24 @@ const Ops = @import("../mlx_ops.zig").Ops;
 
 fn hostBytes(o: *Ops, a: Arr) ![]const u8 {
     const c = try o.contiguous(a);
-    try mlx.check(mlx.mlx_array_eval(c));
-    const n = mlx.mlx_array_size(c);
-    return switch (mlx.mlx_array_dtype(c)) {
-        .float32 => std.mem.sliceAsBytes((mlx.mlx_array_data_float32(c) orelse return error.HostRead)[0..n]),
-        .uint32 => std.mem.sliceAsBytes((mlx.mlx_array_data_uint32(c) orelse return error.HostRead)[0..n]),
-        .int32 => std.mem.sliceAsBytes((mlx.mlx_array_data_int32(c) orelse return error.HostRead)[0..n]),
+    try api.eval(c);
+    return switch (api.dtype(c)) {
+        .float32 => std.mem.sliceAsBytes(try api.data(f32, c)),
+        .uint32 => std.mem.sliceAsBytes(try api.data(u32, c)),
+        .int32 => std.mem.sliceAsBytes(try api.data(i32, c)),
         else => error.UnexpectedDtype,
     };
 }
 
 test "hy4 route: a decode row's picks, weights and slots in one launch are the ops' bytes, at the release's 512 experts and top 16 and the tiny's 8 and 2, ties among the biased scores broken as the stable sort breaks them" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     const fwd = @import("hy4_forward.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
     defer fwd.chain_kernels_on = true;
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const Case = struct { e: c_int, k: c_int, ties: bool };
     for ([_]Case{ .{ .e = 512, .k = 16, .ties = false }, .{ .e = 512, .k = 16, .ties = true }, .{ .e = 8, .k = 2, .ties = false }, .{ .e = 8, .k = 2, .ties = true } }, 0..) |c, ci| {
@@ -319,31 +298,29 @@ test "hy4 route: a decode row's picks, weights and slots in one launch are the o
             b.* = if (c.ties) 0 else @floatCast(r.random().floatNorm(f64) * 0.1);
             m.* = @intCast((i * 37 + 11) % n);
         }
-        const logits = try o.own(mlx.mlx_array_new_data(lg.ptr, &[_]c_int{ 1, c.e }, 2, .float32));
-        const bias = try o.own(mlx.mlx_array_new_data(bs.ptr, &[_]c_int{c.e}, 1, .float32));
-        const map = try o.own(mlx.mlx_array_new_data(mp.ptr, &[_]c_int{c.e}, 1, .int32));
+        const logits = try o.own(try api.newData(lg.ptr, &.{ 1, c.e }, .float32));
+        const bias = try o.own(try api.newData(bs.ptr, &.{c.e}, .float32));
+        const map = try o.own(try api.newData(mp.ptr, &.{c.e}, .int32));
         // The chain past the logits, as `fwd.route` and the resident route run it.
         const scores = try o.unary(.sigmoid, logits);
         const choice = try o.binary(.add, scores, try o.cast(bias, .float32));
-        const order = try o.slot();
-        try mlx.check(mlx.mlx_argpartition_axis(order, try o.unary(.negative, choice), c.k - 1, -1, es));
-        const want_picks = try o.slice(order.*, 1, 0, c.k);
-        const picked = try o.slot();
-        try mlx.check(mlx.mlx_take_along_axis(picked, scores, want_picks, -1, es));
-        const total = try o.binary(.add, try o.reduce(picked.*, -1, false, true), try o.scalar(1e-20, .float32));
-        const want_w = try o.binary(.mul, try o.binary(.div, picked.*, total), try o.scalar(3.998, .float32));
+        const order = try o.own(try api.argpartitionAxis(try o.unary(.negative, choice), c.k - 1, -1));
+        const want_picks = try o.slice(order, 1, 0, c.k);
+        const picked = try o.own(try api.takeAlongAxis(scores, want_picks, -1));
+        const total = try o.binary(.add, try o.reduce(picked, -1, false, true), try o.scalar(1e-20, .float32));
+        const want_w = try o.binary(.mul, try o.binary(.div, picked, total), try o.scalar(3.998, .float32));
         const want_slots = try o.cast(try o.take(map, try o.cast(want_picks, .int32), 0), .uint32);
         const wp = try hostBytes(&o, want_picks);
         const ww = try hostBytes(&o, want_w);
         const wsl = try hostBytes(&o, want_slots);
         try testing.expect(applies(es, logits, bias, c.k));
-        const before = mlx.engine.stats().dispatches;
+        const before = api.engine.stats().dispatches;
         const got = try pick(es, logits, bias, c.k, 3.998, map);
         _ = try o.own(got.picks);
         _ = try o.own(got.weights);
         _ = try o.own(got.slots.?);
-        try mlx.check(mlx.mlx_array_eval(got.weights));
-        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
+        try api.eval(got.weights);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
         try testing.expectEqualSlices(u8, wp, try hostBytes(&o, got.picks));
         try testing.expectEqualSlices(u8, ww, try hostBytes(&o, got.weights));
         try testing.expectEqualSlices(u8, wsl, try hostBytes(&o, got.slots.?));
@@ -351,12 +328,12 @@ test "hy4 route: a decode row's picks, weights and slots in one launch are the o
 }
 
 test "hy4 route: a NaN score ranks after every number and NaNs by index, so the picks are the stable sort's when the k reach past the numbers" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     // Fewer numbers than k: the last picks are NaNs, lowest index first.
     const Case = struct { e: c_int, k: c_int, numbers: usize };
@@ -373,11 +350,10 @@ test "hy4 route: a NaN score ranks after every number and NaNs by index, so the 
             l.* = if (i % (n / c.numbers) == n / c.numbers - 1) @floatCast(r.random().floatNorm(f64) * 2) else std.math.nan(f32);
             b.* = 0;
         }
-        const logits = try o.own(mlx.mlx_array_new_data(lg.ptr, &[_]c_int{ 1, c.e }, 2, .float32));
-        const bias = try o.own(mlx.mlx_array_new_data(bs.ptr, &[_]c_int{c.e}, 1, .float32));
-        const order = try o.slot();
-        try mlx.check(mlx.mlx_argsort_axis(order, try o.unary(.negative, try o.binary(.add, try o.unary(.sigmoid, logits), bias)), -1, es));
-        const want = try hostBytes(&o, try o.slice(order.*, 1, 0, c.k));
+        const logits = try o.own(try api.newData(lg.ptr, &.{ 1, c.e }, .float32));
+        const bias = try o.own(try api.newData(bs.ptr, &.{c.e}, .float32));
+        const order = try o.own(try api.argsortAxis(try o.unary(.negative, try o.binary(.add, try o.unary(.sigmoid, logits), bias)), -1));
+        const want = try hostBytes(&o, try o.slice(order, 1, 0, c.k));
         const got = try pick(es, logits, bias, c.k, 3.998, null);
         _ = try o.own(got.picks);
         _ = try o.own(got.weights);
@@ -388,12 +364,12 @@ test "hy4 route: a NaN score ranks after every number and NaNs by index, so the 
 }
 
 test "hy4 route: 1 to 8 rows at 512 experts and top 16 (with and without slot map, ties and NaN) match the ops in one launch" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const e: c_int = 512;
     const k: c_int = 16;
@@ -415,29 +391,27 @@ test "hy4 route: 1 to 8 rows at 512 experts and top 16 (with and without slot ma
                 b.* = @floatCast(r.random().floatNorm(f64) * 0.1);
                 m.* = @intCast((i * 37 + 11) % eu);
             }
-            const logits = try o.own(mlx.mlx_array_new_data(lg.ptr, &[_]c_int{ t, e }, 2, .float32));
-            const bias = try o.own(mlx.mlx_array_new_data(bs.ptr, &[_]c_int{e}, 1, .float32));
-            const map: ?Arr = if (with_map) try o.own(mlx.mlx_array_new_data(mp.ptr, &[_]c_int{e}, 1, .int32)) else null;
+            const logits = try o.own(try api.newData(lg.ptr, &.{ t, e }, .float32));
+            const bias = try o.own(try api.newData(bs.ptr, &.{e}, .float32));
+            const map: ?Arr = if (with_map) try o.own(try api.newData(mp.ptr, &.{e}, .int32)) else null;
             const scores = try o.unary(.sigmoid, logits);
             const choice = try o.binary(.add, scores, try o.cast(bias, .float32));
-            const order = try o.slot();
-            try mlx.check(mlx.mlx_argpartition_axis(order, try o.unary(.negative, choice), k - 1, -1, es));
-            const want_picks = try o.slice(order.*, 1, 0, k);
-            const picked = try o.slot();
-            try mlx.check(mlx.mlx_take_along_axis(picked, scores, want_picks, -1, es));
-            const total = try o.binary(.add, try o.reduce(picked.*, -1, false, true), try o.scalar(1e-20, .float32));
-            const want_w = try o.binary(.mul, try o.binary(.div, picked.*, total), try o.scalar(3.998, .float32));
+            const order = try o.own(try api.argpartitionAxis(try o.unary(.negative, choice), k - 1, -1));
+            const want_picks = try o.slice(order, 1, 0, k);
+            const picked = try o.own(try api.takeAlongAxis(scores, want_picks, -1));
+            const total = try o.binary(.add, try o.reduce(picked, -1, false, true), try o.scalar(1e-20, .float32));
+            const want_w = try o.binary(.mul, try o.binary(.div, picked, total), try o.scalar(3.998, .float32));
             const wp = try hostBytes(&o, want_picks);
             const ww = try hostBytes(&o, want_w);
             const wsl: ?[]const u8 = if (map) |m| try hostBytes(&o, try o.cast(try o.take(m, try o.cast(want_picks, .int32), 0), .uint32)) else null;
             try testing.expect(applies(es, logits, bias, k));
-            const before = mlx.engine.stats().dispatches;
+            const before = api.engine.stats().dispatches;
             const got = try pick(es, logits, bias, k, 3.998, map);
             _ = try o.own(got.picks);
             _ = try o.own(got.weights);
             if (got.slots) |sl| _ = try o.own(sl);
-            try mlx.check(mlx.mlx_array_eval(got.weights));
-            try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
+            try api.eval(got.weights);
+            try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
             try testing.expectEqualSlices(u8, wp, try hostBytes(&o, got.picks));
             try testing.expectEqualSlices(u8, ww, try hostBytes(&o, got.weights));
             if (wsl) |ws| {
@@ -473,40 +447,38 @@ test "hy4 route: 1 to 8 rows at 512 experts and top 16 (with and without slot ma
             b.* = 0;
             m.* = @intCast((i * 37 + 11) % eu);
         }
-        const logits = try o.own(mlx.mlx_array_new_data(lg.ptr, &[_]c_int{ t, e }, 2, .float32));
-        const bias = try o.own(mlx.mlx_array_new_data(bs.ptr, &[_]c_int{e}, 1, .float32));
-        const map = try o.own(mlx.mlx_array_new_data(mp.ptr, &[_]c_int{e}, 1, .int32));
+        const logits = try o.own(try api.newData(lg.ptr, &.{ t, e }, .float32));
+        const bias = try o.own(try api.newData(bs.ptr, &.{e}, .float32));
+        const map = try o.own(try api.newData(mp.ptr, &.{e}, .int32));
         const scores = try o.unary(.sigmoid, logits);
         const choice = try o.binary(.add, scores, bias);
-        const order = try o.slot();
-        if (nan_case) {
-            try mlx.check(mlx.mlx_argsort_axis(order, try o.unary(.negative, choice), -1, es));
-        } else {
-            try mlx.check(mlx.mlx_argpartition_axis(order, try o.unary(.negative, choice), k - 1, -1, es));
-        }
-        const want_picks = try o.slice(order.*, 1, 0, k);
+        const order = try o.own(if (nan_case)
+            try api.argsortAxis(try o.unary(.negative, choice), -1)
+        else
+            try api.argpartitionAxis(try o.unary(.negative, choice), k - 1, -1));
+        const want_picks = try o.slice(order, 1, 0, k);
         const wp = try hostBytes(&o, want_picks);
         const wsl = try hostBytes(&o, try o.cast(try o.take(map, try o.cast(want_picks, .int32), 0), .uint32));
         try testing.expect(applies(es, logits, bias, k));
-        const before = mlx.engine.stats().dispatches;
+        const before = api.engine.stats().dispatches;
         const got = try pick(es, logits, bias, k, 3.998, map);
         _ = try o.own(got.picks);
         _ = try o.own(got.weights);
         _ = try o.own(got.slots.?);
-        try mlx.check(mlx.mlx_array_eval(got.weights));
-        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
+        try api.eval(got.weights);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
         try testing.expectEqualSlices(u8, wp, try hostBytes(&o, got.picks));
         try testing.expectEqualSlices(u8, wsl, try hostBytes(&o, got.slots.?));
     }
 }
 
 test "hy4 route: applies bounds k to 32 where the sequential sum matches row_reduce_small" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
 
     const a = testing.allocator;
@@ -523,8 +495,8 @@ test "hy4 route: applies bounds k to 32 where the sequential sum matches row_red
     var r = std.Random.DefaultPrng.init(0x3233);
     for (lg) |*v| v.* = @floatCast(r.random().floatNorm(f64) * 2.0);
     for (bs) |*v| v.* = @floatCast(r.random().floatNorm(f64) * 0.1);
-    const logits = try o.own(mlx.mlx_array_new_data(lg.ptr, &[_]c_int{ t, e }, 2, .float32));
-    const bias = try o.own(mlx.mlx_array_new_data(bs.ptr, &[_]c_int{e}, 1, .float32));
+    const logits = try o.own(try api.newData(lg.ptr, &.{ t, e }, .float32));
+    const bias = try o.own(try api.newData(bs.ptr, &.{e}, .float32));
 
     try testing.expect(applies(es, logits, bias, 32));
     try testing.expect(!applies(es, logits, bias, 33));
@@ -532,13 +504,11 @@ test "hy4 route: applies bounds k to 32 where the sequential sum matches row_red
 
     const scores = try o.unary(.sigmoid, logits);
     const choice = try o.binary(.add, scores, bias);
-    const order = try o.slot();
-    try mlx.check(mlx.mlx_argsort_axis(order, try o.unary(.negative, choice), -1, es));
-    const want_picks = try o.slice(order.*, 1, 0, 32);
-    const picked = try o.slot();
-    try mlx.check(mlx.mlx_take_along_axis(picked, scores, want_picks, -1, es));
-    const total = try o.binary(.add, try o.reduce(picked.*, -1, false, true), try o.scalar(1e-20, .float32));
-    const want_w = try o.binary(.mul, try o.binary(.div, picked.*, total), try o.scalar(3.998, .float32));
+    const order = try o.own(try api.argsortAxis(try o.unary(.negative, choice), -1));
+    const want_picks = try o.slice(order, 1, 0, 32);
+    const picked = try o.own(try api.takeAlongAxis(scores, want_picks, -1));
+    const total = try o.binary(.add, try o.reduce(picked, -1, false, true), try o.scalar(1e-20, .float32));
+    const want_w = try o.binary(.mul, try o.binary(.div, picked, total), try o.scalar(3.998, .float32));
     const got = try pick(es, logits, bias, 32, 3.998, null);
     _ = try o.own(got.picks);
     _ = try o.own(got.weights);
@@ -586,12 +556,12 @@ fn fillPattern(p: usize, row: usize, rng: *std.Random.DefaultPrng, lg: []f32, bs
 }
 
 test "hy4 route: the selection path's picks, weights and slots are the full sort's bytes at 512 experts and top 16, 1 and 8 rows, with and without the map, over ties, NaN, signed zeros, infinities and clustered tops" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const e: c_int = 512;
     const k: c_int = 16;
@@ -612,22 +582,22 @@ test "hy4 route: the selection path's picks, weights and slots are the full sort
                     var r = std.Random.DefaultPrng.init(p * 101 + tu * 7 + @as(usize, @intFromBool(with_map)));
                     for (0..tu) |row| fillPattern(p, row, &r, lg[row * eu ..][0..eu], bs);
                     for (mp, 0..) |*m, i| m.* = @intCast((i * 37 + 11) % eu);
-                    const logits = try o.own(mlx.mlx_array_new_data(lg.ptr, &[_]c_int{ @intCast(tu), e }, 2, .float32));
-                    const bias32 = try o.own(mlx.mlx_array_new_data(bs.ptr, &[_]c_int{e}, 1, .float32));
+                    const logits = try o.own(try api.newData(lg.ptr, &.{ @intCast(tu), e }, .float32));
+                    const bias32 = try o.own(try api.newData(bs.ptr, &.{e}, .float32));
                     const bias = if (bf16_bias) try o.cast(bias32, .bfloat16) else bias32;
-                    const map: ?Arr = if (with_map) try o.own(mlx.mlx_array_new_data(mp.ptr, &[_]c_int{e}, 1, .int32)) else null;
+                    const map: ?Arr = if (with_map) try o.own(try api.newData(mp.ptr, &.{e}, .int32)) else null;
                     try testing.expect(applies(es, logits, bias, k));
                     const want = try pickWith(es, logits, bias, k, 3.998, map, false);
                     _ = try o.own(want.picks);
                     _ = try o.own(want.weights);
                     if (want.slots) |sl| _ = try o.own(sl);
-                    const before = mlx.engine.stats().dispatches;
+                    const before = api.engine.stats().dispatches;
                     const got = try pickWith(es, logits, bias, k, 3.998, map, true);
                     _ = try o.own(got.picks);
                     _ = try o.own(got.weights);
                     if (got.slots) |sl| _ = try o.own(sl);
-                    try mlx.check(mlx.mlx_array_eval(got.weights));
-                    try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
+                    try api.eval(got.weights);
+                    try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
                     try testing.expectEqualSlices(u8, try hostBytes(&o, want.picks), try hostBytes(&o, got.picks));
                     try testing.expectEqualSlices(u8, try hostBytes(&o, want.weights), try hostBytes(&o, got.weights));
                     if (want.slots) |ws| try testing.expectEqualSlices(u8, try hostBytes(&o, ws), try hostBytes(&o, got.slots.?));
@@ -638,12 +608,12 @@ test "hy4 route: the selection path's picks, weights and slots are the full sort
 }
 
 test "hy4 route: wide prefill rows past max_rows run in one launch and match the ops byte for byte" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const e: c_int = 512;
     const k: c_int = 16;
@@ -663,30 +633,28 @@ test "hy4 route: wide prefill rows past max_rows run in one launch and match the
         b.* = @floatCast(r.random().floatNorm(f64) * 0.1);
         m.* = @intCast((i * 37 + 11) % eu);
     }
-    const logits = try o.own(mlx.mlx_array_new_data(lg.ptr, &[_]c_int{ @intCast(tu), e }, 2, .float32));
-    const bias = try o.own(mlx.mlx_array_new_data(bs.ptr, &[_]c_int{e}, 1, .float32));
-    const map = try o.own(mlx.mlx_array_new_data(mp.ptr, &[_]c_int{e}, 1, .int32));
+    const logits = try o.own(try api.newData(lg.ptr, &.{ @intCast(tu), e }, .float32));
+    const bias = try o.own(try api.newData(bs.ptr, &.{e}, .float32));
+    const map = try o.own(try api.newData(mp.ptr, &.{e}, .int32));
     const scores = try o.unary(.sigmoid, logits);
     const choice = try o.binary(.add, scores, bias);
-    const order = try o.slot();
-    try mlx.check(mlx.mlx_argpartition_axis(order, try o.unary(.negative, choice), k - 1, -1, es));
-    const want_picks = try o.slice(order.*, 1, 0, k);
-    const picked = try o.slot();
-    try mlx.check(mlx.mlx_take_along_axis(picked, scores, want_picks, -1, es));
-    const total = try o.binary(.add, try o.reduce(picked.*, -1, false, true), try o.scalar(1e-20, .float32));
-    const want_w = try o.binary(.mul, try o.binary(.div, picked.*, total), try o.scalar(3.998, .float32));
+    const order = try o.own(try api.argpartitionAxis(try o.unary(.negative, choice), k - 1, -1));
+    const want_picks = try o.slice(order, 1, 0, k);
+    const picked = try o.own(try api.takeAlongAxis(scores, want_picks, -1));
+    const total = try o.binary(.add, try o.reduce(picked, -1, false, true), try o.scalar(1e-20, .float32));
+    const want_w = try o.binary(.mul, try o.binary(.div, picked, total), try o.scalar(3.998, .float32));
     const want_slots = try o.cast(try o.take(map, try o.cast(want_picks, .int32), 0), .uint32);
     const wp = try hostBytes(&o, want_picks);
     const ww = try hostBytes(&o, want_w);
     const wsl = try hostBytes(&o, want_slots);
     try testing.expect(applies(es, logits, bias, k));
-    const before = mlx.engine.stats().dispatches;
+    const before = api.engine.stats().dispatches;
     const got = try pick(es, logits, bias, k, 3.998, map);
     _ = try o.own(got.picks);
     _ = try o.own(got.weights);
     _ = try o.own(got.slots.?);
-    try mlx.check(mlx.mlx_array_eval(got.weights));
-    try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
+    try api.eval(got.weights);
+    try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
     try testing.expectEqualSlices(u8, wp, try hostBytes(&o, got.picks));
     try testing.expectEqualSlices(u8, ww, try hostBytes(&o, got.weights));
     try testing.expectEqualSlices(u8, wsl, try hostBytes(&o, got.slots.?));

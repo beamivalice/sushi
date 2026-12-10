@@ -1,7 +1,7 @@
 //! What the shared Sushi Cooler contract (`src/cooler_contract_test.zig`) asks of a Step-5-Preview load:
 //! its tiny fixture (`STEP5_BF16_TINY`), oracle prompt, region ownership audit, and request state readout.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const model_mod = @import("../model.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const contract_util = @import("../arch/contract_util.zig");
@@ -67,8 +67,8 @@ fn specRounds(
 }
 
 /// Deterministic snapshot of everything a Step-5 forward reads from request state `r`.
-pub fn stateRead(a: std.mem.Allocator, m: anytype, r: anytype) !std.ArrayList(mlx.mlx_array) {
-    var out: std.ArrayList(mlx.mlx_array) = .empty;
+pub fn stateRead(a: std.mem.Allocator, m: anytype, r: anytype) !std.ArrayList(api.Arr) {
+    var out: std.ArrayList(api.Arr) = .empty;
     errdefer contract_util.freeArrayList(a, &out);
     for (r.state[0..m.config.num_hidden_layers]) |*st| {
         switch (st.*) {
@@ -79,13 +79,13 @@ pub fn stateRead(a: std.mem.Allocator, m: anytype, r: anytype) !std.ArrayList(ml
                 };
                 if (d.summary_init and d.summary.used > 0) {
                     const view = try d.summary.held(0, m.s);
-                    defer _ = mlx.mlx_array_free(view);
+                    defer api.free(view);
                     try contract_util.appendContiguous(a, &out, view, m.s);
                 }
                 if (d.pending_len > 0) {
-                    for ([_]?mlx.mlx_array{ d.pending_k_buf, d.pending_z_buf }) |maybe| if (maybe) |x| {
+                    for ([_]?api.Arr{ d.pending_k_buf, d.pending_z_buf }) |maybe| if (maybe) |x| {
                         const view = try step5_store.headRows(x, d.pending_len, m.s);
-                        defer _ = mlx.mlx_array_free(view);
+                        defer api.free(view);
                         try contract_util.appendContiguous(a, &out, view, m.s);
                     };
                 }

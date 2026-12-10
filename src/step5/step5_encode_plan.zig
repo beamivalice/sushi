@@ -1,6 +1,6 @@
 //! Step-5-Preview image encode on the D97 static bill, backed by shared `plan.encode_media`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const encode_media = plan.encode_media;
@@ -9,7 +9,7 @@ const step5_config = @import("step5_config.zig");
 const step5_vision = @import("step5_vision.zig");
 const Tower = step5_vision.Tower;
 const Plans = @import("step5_plan.zig").Plans;
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 
 pub const Grid = encode_media.Grid;
 
@@ -45,7 +45,7 @@ pub fn run(plans: ?*const Plans, t: *const Tower, media: *Arr, row0: usize, pixe
 }
 
 fn encodeInto(t: *const Tower, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-    const s = mlx.engine.stream();
+    const s = api.stream();
     var o: Ops = .{ .s = s };
     defer o.deinit();
     const rows_3d = try t.encodeHost(&o, pixels, grid_h, grid_w);

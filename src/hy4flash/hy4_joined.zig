@@ -7,7 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const plan = @import("../tensor/plan/plan_api.zig");
 const fixed_ring = plan.fixed_ring;
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const fwd = @import("hy4_forward.zig");
 const hy4_latent = @import("hy4_latent.zig");
@@ -16,7 +16,7 @@ const hy4_moe = @import("hy4_moe.zig");
 const hy4_model = @import("hy4_model.zig");
 const exl3 = @import("sushi_exl3");
 
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 const none: Arr = .{ .ctx = null };
 const Model = hy4_model.Model;
 const Request = hy4_model.Request;
@@ -29,7 +29,7 @@ pub const Group = struct { request: *Request, ids: []const u32 };
 
 /// The request's next logits block (`forwardServed`'s turn) takes rows `start..stop` of `joined`; `rows` is the load's
 /// `logits_rows`, the one shape every path writes, as another is remade, an ask no plan recorded.
-pub fn writeGroupBlock(req: *Request, joined: Arr, start: c_int, stop: c_int, rows: c_int, s: mlx.mlx_stream) !Arr {
+pub fn writeGroupBlock(req: *Request, joined: Arr, start: c_int, stop: c_int, rows: c_int, s: api.Stream) !Arr {
     return fixed_ring.writeGroupBlock(&req.logits_fixed, &req.logits_turn, joined, start, stop, rows, s) catch |e| switch (e) {
         error.FixedBlocksHeld => error.Hy4LogitsBlocksHeld,
         else => e,
@@ -148,7 +148,7 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
         sg.request.dropPicks();
     }
     var hs = try self.embedStreams(ids_buf[0..n]);
-    defer _ = mlx.mlx_array_free(hs);
+    defer api.free(hs);
     var pf_ids: ?[]u32 = null;
     defer if (pf_ids) |b| self.gpa.free(b);
     const engram_joined = try engramRowsJoined(self, segs, &pf_ids);
@@ -168,12 +168,12 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
         break :blk ok;
     };
     for (0..c.layers) |l| {
-        const exact = mlx.engine.exactF32();
+        const exact = api.engine.exactF32();
         defer exact.end();
         const L = &self.layers[l];
         if (L.engram != null and engram_joined != null) {
             const d = try self.engramDeltaWith(l, hs, engram_joined, @intCast(n), engram_pf);
-            _ = mlx.mlx_array_free(hs);
+            api.free(hs);
             hs = d;
         }
         // Phases 1-3 in a tight Ops scope so attention temporaries release before MoE runs.
@@ -181,9 +181,9 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
         var post_f: Arr = none;
         var fx: Arr = none;
         defer {
-            _ = mlx.mlx_array_free(mid);
-            _ = mlx.mlx_array_free(post_f);
-            _ = mlx.mlx_array_free(fx);
+            api.free(mid);
+            api.free(post_f);
+            api.free(fx);
         }
         {
             var o: Ops = .{ .s = self.s };
@@ -205,14 +205,14 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
                 var u_rows: [max_rows]Arr = @splat(none);
                 var u_made: usize = 0;
                 defer for (u_rows[0..u_made]) |u| {
-                    _ = mlx.mlx_array_free(u);
+                    api.free(u);
                 };
                 if (joined_attn) {
                     var cs: [max_rows]Arr = @splat(none);
                     var pes: [max_rows]Arr = @splat(none);
                     defer for (cs[0..n], pes[0..n]) |a, b| {
-                        _ = mlx.mlx_array_free(a);
-                        _ = mlx.mlx_array_free(b);
+                        api.free(a);
+                        api.free(b);
                     };
                     for (segs, 0..) |sg, i| {
                         var row: Ops = .{ .s = self.s };
@@ -231,7 +231,7 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
                     const u_all = try fwd.attendJoinedLatent(self.gpa, &o, q_lat_rows, proj.q_pe_rows.?, cs[0..n], pes[0..n], L.attn, L.geometry);
                     for (0..n) |i| {
                         const ri: c_int = @intCast(i);
-                        try mlx.check(mlx.mlx_array_set(&u_rows[i], try o.slice(u_all, 0, ri, ri + 1)));
+                        try api.set(&u_rows[i], try o.slice(u_all, 0, ri, ri + 1));
                         u_made = i + 1;
                     }
                 } else {
@@ -242,7 +242,7 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
                         const lent = self.lend(sg.request);
                         defer lent.end();
                         const u_i = try attendLatentSingleRow(self, &row_o, l, q_lat_rows, proj.q_pe_rows.?, proj.c, proj.k_pe, keys_joined, idx_q_joined, idx_hw_joined, ri, p0[i]);
-                        try mlx.check(mlx.mlx_array_set(&u_rows[i], u_i));
+                        try api.set(&u_rows[i], u_i);
                         u_made = i + 1;
                     }
                 }
@@ -252,7 +252,7 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
                 var gated: [max_rows]Arr = undefined;
                 var gated_made: usize = 0;
                 defer for (gated[0..gated_made]) |g| {
-                    _ = mlx.mlx_array_free(g);
+                    api.free(g);
                 };
                 var front: [max_rows]Front = undefined;
                 var front_made: usize = 0;
@@ -265,9 +265,9 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
                     var cs: [max_rows]Arr = @splat(none);
                     var pes: [max_rows]Arr = @splat(none);
                     defer for (cs[0..n], pes[0..n], gts[0..n]) |a, b, d| {
-                        _ = mlx.mlx_array_free(a);
-                        _ = mlx.mlx_array_free(b);
-                        _ = mlx.mlx_array_free(d);
+                        api.free(a);
+                        api.free(b);
+                        api.free(d);
                     };
                     for (segs, 0..) |sg, i| {
                         var row: Ops = .{ .s = self.s };
@@ -335,18 +335,18 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
             next_hs = fy.y;
             next_ahead = fy.next;
         } else {
-            defer _ = mlx.mlx_array_free(fy.y);
+            defer api.free(fy.y);
             var bo: Ops = .{ .s = self.s };
             defer bo.deinit();
             next_hs = try bo.result(try fwd.expand(&bo, mid, post_f, fy.y));
         }
         hy4_kv.freeMixed(ahead);
         ahead = next_ahead;
-        _ = mlx.mlx_array_free(hs);
+        api.free(hs);
         hs = next_hs;
     }
     const logits = try self.readoutStreams(hs, .all);
-    errdefer _ = mlx.mlx_array_free(logits);
+    errdefer api.free(logits);
     const env = self.kvEnv();
     for (segs, 0..) |sg, i| {
         const lent = self.lend(sg.request);
@@ -364,25 +364,21 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
 }
 
 fn submitStates(self: *Model, segs: []const Seg, logits: ?Arr) !void {
-    const vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(vec);
     var count: usize = 0;
     if (logits) |l| {
-        try mlx.check(mlx.mlx_vector_array_append_value(vec, l));
+        _ = try api.core_mod.ready(l);
         count += 1;
     }
     var arrays: [hy4_kv.max_state_arrays]Arr = undefined;
     for (segs) |sg| {
         for (sg.request.state[0..self.config.layers]) |*st| for (hy4_kv.stateArrays(st, &arrays)) |arr| {
-            var ready = false;
-            try mlx.check(mlx._mlx_array_is_available(&ready, arr));
-            if (!ready) {
-                try mlx.check(mlx.mlx_vector_array_append_value(vec, arr));
+            if (!api.isAvailable(arr)) {
+                _ = try api.core_mod.ready(arr);
                 count += 1;
             }
         };
     }
-    if (count > 0) try mlx.check(mlx.mlx_async_eval(vec));
+    if (count > 0) try api.core_mod.submit();
 }
 
 fn engramRowsJoinedGroups(self: *Model, groups: []const Group, total: usize, pf_ids_out: *?[]u32) !?EngramRows {
@@ -458,7 +454,7 @@ fn attendLatentGroup(
         try hy4_kv.appendLatent(kv, &row, st, c_g, kpe_g);
         const ig = self.indexerGeometry();
         const keys_g = try row.slice(keys_joined.?, 0, r0, r1);
-        if (env.journals(t)) try fixed_ring.writeFixed(&req_.key_journal[l], keys_g, &.{ fwd.verify_rows_max, mlx.getShape(keys_g)[1] }, self.s);
+        if (env.journals(t)) try fixed_ring.writeFixed(&req_.key_journal[l], keys_g, &.{ fwd.verify_rows_max, api.getShape(keys_g)[1] }, self.s);
         try hy4_kv.poolClosed(&row, st, keys_g, iw, ig);
         var keys = hy4_kv.sparseKeys(kv, st);
         const thr = ig.group_topk * ig.ratio;
@@ -472,7 +468,7 @@ fn attendLatentGroup(
             const idx_hw_s = try row.slice(idx_hw_joined.?, 0, r0 + cut, r1);
             const sel = try fwd.recalledFromProjected(&row, idx_q_s, idx_hw_s, all, ig, thr, n_pos);
             if (self.keep_hidden) try hy4_kv.keepPicks(self.s, req_.kvMut(), &row, l, sel.rows, sel.keep, cut, env.journals(t));
-            const flat = try row.reshape(sel.rows, &.{ (t - cut) * fwd.selectedWidth(sel.rows) });
+            const flat = try row.reshape(sel.rows, &.{(t - cut) * fwd.selectedWidth(sel.rows)});
             const u_dense = try fwd.causalLatent(&row, try row.slice(ql_g, 1, 0, cut), try row.slice(qp_g, 1, 0, cut), try hy4_kv.latentRange(kv, &row, &keys, 0, thr), try row.slice(keys.k_pe.?, 0, 0, thr), L.attn, L.geometry, .{ .causal = .{ .p0 = p0_i, .window = 0 } });
             const u_sparse = try fwd.rowsLatent(&row, try row.slice(ql_g, 1, cut, t), try row.slice(qp_g, 1, cut, t), try hy4_kv.latentAt(kv, &row, &keys, flat), try row.take(keys.k_pe.?, flat, 0), sel.keep, L.attn, L.geometry);
             break :blk try row.concat(&.{ u_dense, u_sparse }, 1);
@@ -481,7 +477,7 @@ fn attendLatentGroup(
         const idx_hw_g = try row.slice(idx_hw_joined.?, 0, r0, r1);
         const sel = try fwd.recalledFromProjected(&row, idx_q_g, idx_hw_g, all, ig, p0_i, n_pos);
         if (self.keep_hidden) try hy4_kv.keepPicks(self.s, req_.kvMut(), &row, l, sel.rows, sel.keep, 0, env.journals(t));
-        const flat = try row.reshape(sel.rows, &.{ t * fwd.selectedWidth(sel.rows) });
+        const flat = try row.reshape(sel.rows, &.{t * fwd.selectedWidth(sel.rows)});
         break :blk try fwd.rowsLatent(&row, ql_g, qp_g, try hy4_kv.latentAt(kv, &row, &keys, flat), try row.take(keys.k_pe.?, flat, 0), sel.keep, L.attn, L.geometry);
     } else blk: {
         const w: c_int = @intCast(self.config.window);
@@ -538,7 +534,7 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
     }
     start[n] = at;
     var hs = try self.embedStreams(ids_buf[0..total]);
-    defer _ = mlx.mlx_array_free(hs);
+    defer api.free(hs);
     var pf_ids: ?[]u32 = null;
     defer if (pf_ids) |b| self.gpa.free(b);
     const engram_joined = try engramRowsJoinedGroups(self, groups, total, &pf_ids);
@@ -560,21 +556,21 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
     var max_t: c_int = 0;
     for (groups) |g| max_t = @max(max_t, @as(c_int, @intCast(g.ids.len)));
     for (0..c.layers) |l| {
-        const exact = mlx.engine.exactF32();
+        const exact = api.engine.exactF32();
         defer exact.end();
         const L = &self.layers[l];
         if (L.engram != null and engram_joined != null) {
             const d = try self.engramDeltaWith(l, hs, engram_joined, @intCast(total), engram_pf);
-            _ = mlx.mlx_array_free(hs);
+            api.free(hs);
             hs = d;
         }
         var mid: Arr = none;
         var post_f: Arr = none;
         var fx: Arr = none;
         defer {
-            _ = mlx.mlx_array_free(mid);
-            _ = mlx.mlx_array_free(post_f);
-            _ = mlx.mlx_array_free(fx);
+            api.free(mid);
+            api.free(post_f);
+            api.free(fx);
         }
         {
             var o: Ops = .{ .s = self.s };
@@ -599,8 +595,8 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
                         var c_parts: [max_rows]Arr = @splat(none);
                         var pe_parts: [max_rows]Arr = @splat(none);
                         defer for (c_parts[0..n], pe_parts[0..n]) |a, b| {
-                            _ = mlx.mlx_array_free(a);
-                            _ = mlx.mlx_array_free(b);
+                            api.free(a);
+                            api.free(b);
                         };
                         for (groups, 0..) |g, i| {
                             var row: Ops = .{ .s = self.s };
@@ -622,7 +618,7 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
                                 var idx_vals: [fwd.verify_rows_max]u32 = undefined;
                                 const n_save: usize = @intCast(t - 1);
                                 for (0..n_save) |k| idx_vals[k] = @intCast(@mod(p0[i] + 1 + @as(c_int, @intCast(k)), win_w));
-                                const idx_arr = try row.own(try mlx.newData(&idx_vals, &[_]c_int{@intCast(n_save)}, .uint32));
+                                const idx_arr = try row.own(try api.newData(&idx_vals, &[_]c_int{@intCast(n_save)}, .uint32));
                                 const saved_c = try hy4_kv.latentAt(g.request.kv, &row, st, idx_arr);
                                 const saved_pe = try row.take(st.k_pe.?, idx_arr, 0);
                                 try hy4_kv.writeRingLatent(self.s, c.window, g.request.kv, st, c_bf, pe_bf, p0[i], t);
@@ -640,7 +636,7 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
                     var u_rows: [max_rows]Arr = @splat(none);
                     var u_made: usize = 0;
                     defer for (u_rows[0..u_made]) |u| {
-                        _ = mlx.mlx_array_free(u);
+                        api.free(u);
                     };
                     var row_o: Ops = .{ .s = self.s };
                     defer row_o.deinit();
@@ -650,7 +646,7 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
                         const lent = self.lend(g.request);
                         defer lent.end();
                         const u_i = try attendLatentGroup(self, &row_o, l, q_lat_rows, proj.q_pe_rows.?, proj.c, proj.k_pe, keys_joined, idx_q_joined, idx_hw_joined, r0, r1, p0[i]);
-                        try mlx.check(mlx.mlx_array_set(&u_rows[i], u_i));
+                        try api.set(&u_rows[i], u_i);
                         u_made = i + 1;
                     }
                     break :blk_attn try o.concat(u_rows[0..n], 0);
@@ -660,7 +656,7 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
                 var gated: [max_rows]Arr = undefined;
                 var gated_made: usize = 0;
                 defer for (gated[0..gated_made]) |g| {
-                    _ = mlx.mlx_array_free(g);
+                    api.free(g);
                 };
                 var front: [max_rows]Front = undefined;
                 var front_made: usize = 0;
@@ -714,18 +710,18 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
             next_hs = fy.y;
             next_ahead = fy.next;
         } else {
-            defer _ = mlx.mlx_array_free(fy.y);
+            defer api.free(fy.y);
             var bo: Ops = .{ .s = self.s };
             defer bo.deinit();
             next_hs = try bo.result(try fwd.expand(&bo, mid, post_f, fy.y));
         }
         hy4_kv.freeMixed(ahead);
         ahead = next_ahead;
-        _ = mlx.mlx_array_free(hs);
+        api.free(hs);
         hs = next_hs;
     }
     const logits = try self.readoutStreams(hs, .all);
-    errdefer _ = mlx.mlx_array_free(logits);
+    errdefer api.free(logits);
     const env = self.kvEnv();
     for (groups, 0..) |g, i| {
         const lent = self.lend(g.request);
@@ -743,23 +739,19 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
 }
 
 fn submitGroupStates(self: *Model, groups: []const Group, logits: ?Arr) !void {
-    const vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(vec);
     var count: usize = 0;
     if (logits) |l| {
-        try mlx.check(mlx.mlx_vector_array_append_value(vec, l));
+        _ = try api.core_mod.ready(l);
         count += 1;
     }
     var arrays: [hy4_kv.max_state_arrays]Arr = undefined;
     for (groups) |g| {
         for (g.request.state[0..self.config.layers]) |*st| for (hy4_kv.stateArrays(st, &arrays)) |arr| {
-            var ready = false;
-            try mlx.check(mlx._mlx_array_is_available(&ready, arr));
-            if (!ready) {
-                try mlx.check(mlx.mlx_vector_array_append_value(vec, arr));
+            if (!api.isAvailable(arr)) {
+                _ = try api.core_mod.ready(arr);
                 count += 1;
             }
         };
     }
-    if (count > 0) try mlx.check(mlx.mlx_async_eval(vec));
+    if (count > 0) try api.core_mod.submit();
 }

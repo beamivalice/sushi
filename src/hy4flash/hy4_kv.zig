@@ -6,7 +6,7 @@
 const std = @import("std");
 const plan = @import("../tensor/plan/plan_api.zig");
 const fixed_ring = plan.fixed_ring;
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const mlx_pages = @import("../mlx_pages.zig");
 const kv_quant = @import("../kv_quant.zig");
@@ -18,7 +18,7 @@ const hy4_latent = @import("hy4_latent.zig");
 const hy4_attn = @import("hy4_attn.zig");
 const hy4_weights = @import("hy4_weights.zig");
 
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 const max_layers = hy4_config.max_layers;
 const Layer = hy4_weights.Layer;
 
@@ -113,7 +113,7 @@ pub const Back = struct {
 pub const KvEnv = struct {
     gpa: std.mem.Allocator,
     config: hy4_config.Config,
-    s: mlx.mlx_stream,
+    s: api.Stream,
     layers: *const [max_layers]Layer,
     head_mix: fwd.Mix,
     keep_hidden: bool,
@@ -168,7 +168,7 @@ pub const ReqMut = struct {
     point_takes: *u32,
 
     pub fn dropHidden(self: ReqMut) void {
-        if (self.last_hidden.*) |h| _ = mlx.mlx_array_free(h);
+        if (self.last_hidden.*) |h| api.free(h);
         self.last_hidden.* = null;
     }
 
@@ -176,8 +176,8 @@ pub const ReqMut = struct {
         self.picks_held.* = @splat(0);
         self.journal_rows.* = 0;
         for (self.last_picks) |*pk| if (pk.*) |p| {
-            _ = mlx.mlx_array_free(p.rows);
-            _ = mlx.mlx_array_free(p.keep);
+            api.free(p.rows);
+            api.free(p.keep);
             pk.* = null;
         };
     }
@@ -241,7 +241,7 @@ pub const ReqConst = struct {
 
 /// Picks a sole slot from a 2-slot logits ring (`blocks`), preferring `turn_ptr.*` and falling back to `turn_ptr.* ^ 1`
 /// when `turn_ptr.*` is still referenced by a caller view. Advances `turn_ptr.*` past the chosen slot.
-pub fn pickSolePair(blocks: *[2]?Arr, turn_ptr: *u1, s: mlx.mlx_stream) !u1 {
+pub fn pickSolePair(blocks: *[2]?Arr, turn_ptr: *u1, s: api.Stream) !u1 {
     return fixed_ring.pickSolePair(blocks, turn_ptr, s, plan.planned()) catch |e| switch (e) {
         error.FixedBlocksHeld => error.Hy4LogitsBlocksHeld,
         else => e,
@@ -250,44 +250,34 @@ pub fn pickSolePair(blocks: *[2]?Arr, turn_ptr: *u1, s: mlx.mlx_stream) !u1 {
 
 /// A copy of `src` in a buffer of its own, or null: what a point keeps, so the state it was taken from is still the
 /// sole holder of its blocks and writes them in place.
-pub fn copyOf(src: ?Arr, s: mlx.mlx_stream) !?Arr {
+pub fn copyOf(src: ?Arr, _: api.Stream) !?Arr {
     const a = src orelse return null;
-    var c = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(c);
-    // The engine's `mlx_copy` is a share of the buffer; its own copy is `copyOwned`.
-    try mlx.check(if (mlx.engine.isOurs(a)) mlx.engine.copyOwned(&c, a) else mlx.mlx_copy(&c, a, s));
-    return c;
+    return try api.copyOwned(a);
 }
 
 /// An empty store whose parts are `rows`' columns and dtypes.
 fn storeOf(rows: []const Arr) row_store.Store {
     var parts: [row_store.max_parts]row_store.Part = undefined;
-    for (rows, parts[0..rows.len]) |x, *pt| pt.* = .{ .cols = @intCast(mlx.getShape(x)[1]), .dtype = mlx.mlx_array_dtype(x) };
+    for (rows, parts[0..rows.len]) |x, *pt| pt.* = .{ .cols = @intCast(api.getShape(x)[1]), .dtype = api.dtype(x) };
     return row_store.Store.init(parts[0..rows.len], rows_grow_div);
 }
 
 /// `dst` made a new handle on `src`, or null; the old one freed.
 pub fn shareInto(dst: *?Arr, src: ?Arr) !void {
-    if (dst.*) |old| _ = mlx.mlx_array_free(old);
+    if (dst.*) |old| api.free(old);
     dst.* = null;
     const a = src orelse return;
-    var h = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(h);
-    try mlx.check(mlx.mlx_array_set(&h, a));
-    dst.* = h;
+    dst.* = try api.retain(a);
 }
 
 /// The first `n` rows of `buf`, a view.
-pub fn headRows(buf: Arr, n: usize, s: mlx.mlx_stream) !Arr {
-    const cols = mlx.getShape(buf)[1];
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_slice(&out, buf, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ @intCast(n), cols }, 2, &[_]c_int{ 1, 1 }, 2, s));
-    return out;
+pub fn headRows(buf: Arr, n: usize, _: api.Stream) !Arr {
+    const cols = api.getShape(buf)[1];
+    return api.slice(buf, &.{ 0, 0 }, &.{ @intCast(n), cols }, &.{ 1, 1 });
 }
 
 /// `rows` (one array a part) appended to `store`, made on the first append with the parts' columns and dtypes.
-pub fn appendRows(store: *?row_store.Store, rows: []const Arr, s: mlx.mlx_stream) !void {
+pub fn appendRows(store: *?row_store.Store, rows: []const Arr, s: api.Stream) !void {
     if (store.* == null) store.* = storeOf(rows);
     try store.*.?.append(rows, s);
 }
@@ -297,14 +287,14 @@ pub fn appendRows(store: *?row_store.Store, rows: []const Arr, s: mlx.mlx_stream
 /// every token key so far.
 pub fn poolClosed(o: *Ops, st: *LayerState, keys: Arr, w: fwd.Indexer, g: fwd.IndexerGeometry) !void {
     const all = if (st.open) |open| try o.concat(&.{ open, keys }, 0) else keys;
-    const n = mlx.getShape(all)[0];
+    const n = api.getShape(all)[0];
     const closed = @divTrunc(n, g.ratio) * g.ratio;
     if (closed > 0) try appendRows(&st.pooled, &.{try fwd.pool(o, try o.slice(all, 0, 0, closed), w, g)}, o.s);
     // The rows of the group still open go into the layer's open block, in place: the forward keeps nothing of its own.
-    if (st.open) |open| _ = mlx.mlx_array_free(open);
+    if (st.open) |open| api.free(open);
     st.open = null;
     if (closed == n) return;
-    const cols = mlx.getShape(all)[1];
+    const cols = api.getShape(all)[1];
     try fixed_ring.writeFixed(&st.open_buf, try o.slice(all, 0, closed, n), &.{ g.ratio - 1, cols }, o.s);
     st.open = try headRows(st.open_buf.?, @intCast(n - closed), o.s);
 }
@@ -327,7 +317,7 @@ pub fn stateArrays(st: *const LayerState, out: *[max_state_arrays]Arr) []const A
 /// Frees layer state `st`: its ring, its stores and its open group.
 pub fn freeLayer(st: *LayerState) void {
     inline for (.{ "c", "c_scales", "c_biases", "k_pe", "open", "open_buf" }) |f| if (@field(st, f)) |a| {
-        _ = mlx.mlx_array_free(a);
+        api.free(a);
     };
     if (st.rows) |*r| r.deinit();
     if (st.pooled) |*r| r.deinit();
@@ -336,13 +326,13 @@ pub fn freeLayer(st: *LayerState) void {
 
 pub fn freeMixed(m: ?fwd.Mixed) void {
     if (m) |v| inline for (.{ v.post, v.x }) |a| {
-        _ = mlx.mlx_array_free(a);
+        api.free(a);
     };
 }
 
 pub fn freeArrays(arrays: [][point_arrays]?Arr) void {
     for (arrays) |*row| for (row) |*a| if (a.*) |x| {
-        _ = mlx.mlx_array_free(x);
+        api.free(x);
         a.* = null;
     };
 }
@@ -355,11 +345,11 @@ pub fn keysTo(o: *Ops, ck: hy4_attn.Keys, start: c_int, end: c_int) !hy4_attn.Ke
 /// The keys a chunk's wide spans read in the matrix-unit core, held by `keep`: a sliding layer's window rows (`win`,
 /// the ring's rows then the chunk's own) or a sparse layer's rows to the chunk's end, the latent at the dequantize's
 /// width (BF16 as stored, or kv8 read to BF16 once for every span).
-pub fn coreKeys(s: mlx.mlx_stream, kv: kv_quant.KVQuantConfig, keep: *Ops, L: *const Layer, st: *const LayerState, win: *const LayerState) !hy4_attn.Keys {
+pub fn coreKeys(s: api.Stream, kv: kv_quant.KVQuantConfig, keep: *Ops, L: *const Layer, st: *const LayerState, win: *const LayerState) !hy4_attn.Keys {
     var o: Ops = .{ .s = s };
     defer o.deinit();
     const keys: LayerState = if (L.indexer == null) win.* else sparseKeys(kv, st);
-    const rows: c_int = if (L.indexer == null) mlx.getShape(win.k_pe.?)[0] else @intCast(st.rows.?.used);
+    const rows: c_int = if (L.indexer == null) api.getShape(win.k_pe.?)[0] else @intCast(st.rows.?.used);
     const c = try o.slice(keys.c.?, 0, 0, rows);
     const pe = try o.slice(keys.k_pe.?, 0, 0, rows);
     if (kv.scheme == .off) return .{ .c = try keep.own(try o.result(c)), .k_pe = try keep.own(try o.result(pe)) };
@@ -380,9 +370,9 @@ pub fn appendLatent(kv: kv_quant.KVQuantConfig, o: *Ops, st: *LayerState, c: Arr
     const pe = try o.cast(k_pe, .bfloat16);
     if (kv.scheme == .off) return appendRows(&st.rows, &.{ rows, pe }, o.s);
     if (hy4_latent.appendApplies(o.s, rows, pe, kv.group_size, kv.bits, 0)) {
-        const n: usize = @intCast(mlx.getShape(rows)[0]);
-        const width = mlx.getShape(rows)[1];
-        const rope = mlx.getShape(pe)[1];
+        const n: usize = @intCast(api.getShape(rows)[0]);
+        const width = api.getShape(rows)[1];
+        const rope = api.getShape(pe)[1];
         if (st.rows == null) st.rows = row_store.Store.init(&.{
             .{ .cols = @intCast(kv_quant.packedWords(width, kv.bits)), .dtype = .uint32 },
             .{ .cols = @intCast(@divExact(width, @as(c_int, @intCast(kv.group_size)))), .dtype = .bfloat16 },
@@ -427,7 +417,7 @@ pub fn freshRows(kv: kv_quant.KVQuantConfig, o: *Ops, keep: *Ops, c: Arr, k_pe: 
 
 /// The keys a chunk at `p0` reads: the ring's rows for positions `max(0, p0 - window + 1)..p0` in position order,
 /// then the chunk's own `fresh` rows; `base` is the first one's position. Owned by `keep`.
-pub fn windowKeys(s: mlx.mlx_stream, window: usize, keep: *Ops, st: *const LayerState, fresh: *const LayerState, p0: c_int) !LayerState {
+pub fn windowKeys(s: api.Stream, window: usize, keep: *Ops, st: *const LayerState, fresh: *const LayerState, p0: c_int) !LayerState {
     const w: c_int = @intCast(window);
     const held = @min(p0, w - 1);
     var out: LayerState = .{ .base = p0 - held };
@@ -453,12 +443,12 @@ pub fn windowKeys(s: mlx.mlx_stream, window: usize, keep: *Ops, st: *const Layer
 
 /// Writes the last `window` of a forward's `t` new rows at `p0` into the ring, each at its position's row, in
 /// place (the ring's handle is its only reference here).
-pub fn writeRing(s: mlx.mlx_stream, window: usize, st: *LayerState, fresh: *const LayerState, p0: c_int, t: c_int) !void {
+pub fn writeRing(s: api.Stream, window: usize, st: *LayerState, fresh: *const LayerState, p0: c_int, t: c_int) !void {
     const w: c_int = @intCast(window);
     const k = @min(t, w);
     inline for (.{ "c", "c_scales", "c_biases", "k_pe" }) |f| if (@field(fresh, f)) |new| {
-        const cols = mlx.getShape(new)[1];
-        if (@field(st, f) == null) @field(st, f) = (try mlx_pages.ringBuffer(&.{ w, cols }, mlx.mlx_array_dtype(new), s)).array;
+        const cols = api.getShape(new)[1];
+        if (@field(st, f) == null) @field(st, f) = (try mlx_pages.ringBuffer(&.{ w, cols }, api.dtype(new), s)).array;
         var i = t - k;
         while (i < t) {
             const slot = @mod(p0 + i, w);
@@ -467,11 +457,11 @@ pub fn writeRing(s: mlx.mlx_stream, window: usize, st: *LayerState, fresh: *cons
             defer o.deinit();
             const rows = try o.slice(new, 0, i, i + run);
             const next = blk: {
-                var up = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(up);
+                var up = api.empty();
+                errdefer api.free(up);
                 break :blk try mlx_pages.InPlace.adopt(@field(st, f).?, .ring).write(&up, rows, &.{ slot, 0 }, &.{ slot + run, cols }, s);
             };
-            _ = mlx.mlx_array_free(@field(st, f).?);
+            api.free(@field(st, f).?);
             @field(st, f) = next.array;
             // The ring holds the write from here: one that fails to land is still the ring's to release.
             try next.landed(s);
@@ -481,10 +471,10 @@ pub fn writeRing(s: mlx.mlx_stream, window: usize, st: *LayerState, fresh: *cons
     st.ring = p0 + t;
 }
 
-pub fn writeRingLatent(s: mlx.mlx_stream, window: usize, kv: kv_quant.KVQuantConfig, st: *LayerState, c: Arr, k_pe: Arr, p0: c_int, t: c_int) !void {
+pub fn writeRingLatent(s: api.Stream, window: usize, kv: kv_quant.KVQuantConfig, st: *LayerState, c: Arr, k_pe: Arr, p0: c_int, t: c_int) !void {
     const w: c_int = @intCast(window);
-    const width = mlx.getShape(c)[1];
-    const rope = mlx.getShape(k_pe)[1];
+    const width = api.getShape(c)[1];
+    const rope = api.getShape(k_pe)[1];
     const words = kv_quant.packedWords(width, kv.bits);
     const groups = @divExact(width, @as(c_int, @intCast(kv.group_size)));
     if (st.c == null) st.c = (try mlx_pages.ringBuffer(&.{ w, words }, .uint32, s)).array;
@@ -516,9 +506,9 @@ pub fn latentAt(kv: kv_quant.KVQuantConfig, o: *Ops, st: *LayerState, idx: Arr) 
 }
 
 /// Keeps the last of `rows` [T, width] and `keep` [T, width] as layer `l`'s `last_picks`.
-pub fn keepPicks(s: mlx.mlx_stream, req_: ReqMut, o: *Ops, l: usize, rows: Arr, keep: Arr, cut: c_int, journal: bool) !void {
-    const t = mlx.getShape(rows)[0];
-    const width = mlx.getShape(rows)[1];
+pub fn keepPicks(s: api.Stream, req_: ReqMut, o: *Ops, l: usize, rows: Arr, keep: Arr, cut: c_int, journal: bool) !void {
+    const t = api.getShape(rows)[0];
+    const width = api.getShape(rows)[1];
     if (journal) {
         try fixed_ring.writeFixed(&req_.picks_rows[l][0], rows, &.{ fwd.verify_rows_max, width }, s);
         try fixed_ring.writeFixed(&req_.picks_rows[l][1], keep, &.{ fwd.verify_rows_max, width }, s);
@@ -531,18 +521,18 @@ pub fn keepPicks(s: mlx.mlx_stream, req_: ReqMut, o: *Ops, l: usize, rows: Arr, 
 }
 
 /// Layer `l`'s `last_picks` replaced by `r` and `k`.
-pub fn setPicks(s: mlx.mlx_stream, req_: ReqMut, l: usize, r: Arr, k: Arr) !void {
+pub fn setPicks(s: api.Stream, req_: ReqMut, l: usize, r: Arr, k: Arr) !void {
     if (req_.last_picks[l]) |old| {
-        _ = mlx.mlx_array_free(old.rows);
-        _ = mlx.mlx_array_free(old.keep);
+        api.free(old.rows);
+        api.free(old.keep);
     }
     req_.last_picks[l] = null;
     const pf = &req_.picks_fixed[l];
-    try fixed_ring.writeFixed(&pf[0], r, mlx.getShape(r), s);
-    try fixed_ring.writeFixed(&pf[1], k, mlx.getShape(k), s);
+    try fixed_ring.writeFixed(&pf[0], r, api.getShape(r), s);
+    try fixed_ring.writeFixed(&pf[1], k, api.getShape(k), s);
     var kept: [2]?Arr = .{ null, null };
     errdefer for (kept) |h| if (h) |a| {
-        _ = mlx.mlx_array_free(a);
+        api.free(a);
     };
     for (&kept, pf) |*h, b| try shareInto(h, b);
     req_.last_picks[l] = .{ .rows = kept[0].?, .keep = kept[1].? };
@@ -553,7 +543,7 @@ pub fn keepHidden(env: KvEnv, req_: ReqMut, hs: Arr) !void {
     const c = env.config;
     var o: Ops = .{ .s = env.s };
     defer o.deinit();
-    const t = mlx.getShape(hs)[0];
+    const t = api.getShape(hs)[0];
     if (env.journals(t)) {
         try fixed_ring.writeFixed(req_.rows_streams, hs, &.{ fwd.verify_rows_max, @intCast(c.hc_mult), @intCast(c.dim) }, env.s);
         req_.journal_pos.* = req_.pos.*;
@@ -565,9 +555,9 @@ pub fn keepHidden(env: KvEnv, req_: ReqMut, hs: Arr) !void {
 pub fn keepHiddenRow(env: KvEnv, req_: ReqMut, o: *Ops, row: Arr) !void {
     const c = env.config;
     const h = try o.contiguous(try fwd.head(o, row, env.head_mix, @intCast(c.hc_mult), c.hc_eps, c.eps));
-    if (req_.last_hidden.*) |old| _ = mlx.mlx_array_free(old);
+    if (req_.last_hidden.*) |old| api.free(old);
     req_.last_hidden.* = null;
-    try fixed_ring.writeFixed(req_.hidden_fixed, h, mlx.getShape(h), env.s);
+    try fixed_ring.writeFixed(req_.hidden_fixed, h, api.getShape(h), env.s);
     try shareInto(req_.last_hidden, req_.hidden_fixed.*);
 }
 
@@ -580,14 +570,14 @@ pub fn appendHistory(env: KvEnv, req_: ReqMut, ids: []const u32) !void {
 /// Populates `last_hidden` and (past the indexer threshold) `last_picks` directly from the dry state's reserved
 /// handover blocks without running a 42-layer forward. Only inside a dry recording.
 pub fn dryHandover(env: KvEnv, req_: ReqMut) !void {
-    if (!mlx.engine.dryOn()) return error.Hy4DryStateNotDry;
+    if (!api.engine.dryOn()) return error.Hy4DryStateNotDry;
     try shareInto(req_.last_hidden, req_.hidden_fixed.*);
     const thr: usize = @as(usize, env.config.indexer.group_topk) * env.config.indexer.group;
     if (req_.pos.* > thr) {
         for (0..env.config.layers) |l| if (env.layers[l].indexer != null) {
             var kept: [2]?Arr = .{ null, null };
             errdefer for (kept) |h| if (h) |a| {
-                _ = mlx.mlx_array_free(a);
+                api.free(a);
             };
             for (&kept, req_.picks_fixed[l]) |*h, b| try shareInto(h, b);
             req_.last_picks[l] = .{ .rows = kept[0].?, .keep = kept[1].? };
@@ -614,7 +604,7 @@ pub fn storesExceed(env: KvEnv, req_: ReqConst, reach: usize) bool {
 pub fn smallBlocks(env: KvEnv, req_: ReqMut, blocks: *[max_layers][point_arrays]?Arr) !void {
     for (req_.state[0..env.config.layers], blocks[0..env.config.layers]) |*st, *slots| inline for (mark_fields, mark_slots) |f, i| {
         if (@field(st, f)) |b| if (slots[i] == null) {
-            slots[i] = (try mlx_pages.ringBuffer(mlx.getShape(b), mlx.mlx_array_dtype(b), env.s)).array;
+            slots[i] = (try mlx_pages.ringBuffer(api.getShape(b), api.dtype(b), env.s)).array;
         };
     };
 }
@@ -625,7 +615,7 @@ pub fn reserveStoresAndBlocks(env: KvEnv, req_: ReqMut, reach: usize) !void {
     if (reach < req_.pos.*) return error.Hy4ReachBelowState;
     req_.reach.* = reach;
     // The state is its owner's, billed with the request, never the plan's: it passes a closed pool.
-    const owned = mlx.engine.widePhase();
+    const owned = api.engine.widePhase();
     defer owned.end();
     const c = env.config;
     const g: usize = c.indexer.group;
@@ -661,7 +651,7 @@ pub fn reserveStoresAndBlocks(env: KvEnv, req_: ReqMut, reach: usize) !void {
             if (g > 1 and st.open_buf == null) st.open_buf = (try mlx_pages.ringBuffer(&.{ @intCast(g - 1), @intCast(c.indexer.head_dim) }, .float32, env.s)).array;
             continue;
         }
-        const ring = [_]struct { []const u8, c_int, mlx.mlx_dtype }{
+        const ring = [_]struct { []const u8, c_int, api.Dtype }{
             .{ "c", if (dense) latent else words, if (dense) .bfloat16 else .uint32 },
             .{ "c_scales", groups, .bfloat16 },
             .{ "c_biases", groups, .bfloat16 },
@@ -723,8 +713,8 @@ pub fn point(env: KvEnv, req_: ReqMut) !Point {
 fn freeSlot(env: KvEnv, req_: ReqConst) !u8 {
     next: for (req_.point_take, 0..) |take, i| {
         if (take != 0) continue;
-        for (req_.point_fixed[i][0..env.config.layers]) |blocks| for (blocks) |b| if (b) |x| if (!try mlx.engine.sole(x)) continue :next;
-        if (req_.point_hidden[i]) |h| if (!try mlx.engine.sole(h)) continue :next;
+        for (req_.point_fixed[i][0..env.config.layers]) |blocks| for (blocks) |b| if (b) |x| if (!try api.engine.sole(x)) continue :next;
+        if (req_.point_hidden[i]) |h| if (!try api.engine.sole(h)) continue :next;
         return @intCast(i);
     }
     return error.Hy4PointsFull;
@@ -739,15 +729,15 @@ pub fn copySmall(env: KvEnv, req_: ReqMut, blocks: *[max_layers][point_arrays]?A
         // A closed group's block holds no row of the state.
         const src = if (i == 5) (if (st.open != null) st.open_buf else null) else @field(st, f);
         if (src) |b| {
-            try fixed_ring.writeFixed(&slots[i], b, mlx.getShape(b), env.s);
+            try fixed_ring.writeFixed(&slots[i], b, api.getShape(b), env.s);
             held[l] |= 1 << i;
         }
         if (i == 5) if (st.open) |o| {
-            open[l] = @intCast(mlx.getShape(o)[0]);
+            open[l] = @intCast(api.getShape(o)[0]);
         };
     };
     const h = req_.last_hidden.* orelse return false;
-    try fixed_ring.writeFixed(hidden_block, h, mlx.getShape(h), env.s);
+    try fixed_ring.writeFixed(hidden_block, h, api.getShape(h), env.s);
     return true;
 }
 
@@ -761,19 +751,19 @@ pub fn copySmallSpan(env: KvEnv, req_: ReqMut, blocks: *[max_layers][point_array
         if (env.layers[l].indexer != null) {
             if (st.open != null) {
                 if (st.open_buf) |b| {
-                    try fixed_ring.writeFixed(&slots[5], b, mlx.getShape(b), env.s);
+                    try fixed_ring.writeFixed(&slots[5], b, api.getShape(b), env.s);
                     held[l] |= 1 << 5;
                 }
-                open[l] = @intCast(mlx.getShape(st.open.?)[0]);
+                open[l] = @intCast(api.getShape(st.open.?)[0]);
             }
             continue;
         }
         inline for (.{ "c", "k_pe", "c_scales", "c_biases" }, .{ 0, 1, 2, 3 }) |f, idx| if (@field(st, f)) |src| {
-            const sh = mlx.getShape(src);
-            const dt = mlx.mlx_array_dtype(src);
+            const sh = api.getShape(src);
+            const dt = api.dtype(src);
             const cols = sh[1];
-            if (slots[idx]) |b| if (mlx.mlx_array_dtype(b) != dt or !std.mem.eql(c_int, mlx.getShape(b), sh)) {
-                _ = mlx.mlx_array_free(b);
+            if (slots[idx]) |b| if (api.dtype(b) != dt or !std.mem.eql(c_int, api.getShape(b), sh)) {
+                api.free(b);
                 slots[idx] = null;
             };
             if (slots[idx] == null) slots[idx] = (try mlx_pages.ringBuffer(sh, dt, env.s)).array;
@@ -786,11 +776,11 @@ pub fn copySmallSpan(env: KvEnv, req_: ReqMut, blocks: *[max_layers][point_array
                 defer o.deinit();
                 const rows_s = try o.slice(src, 0, slot, slot + run);
                 const next = blk: {
-                    var up = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(up);
+                    var up = api.empty();
+                    errdefer api.free(up);
                     break :blk try mlx_pages.InPlace.adopt(slots[idx].?, .ring).write(&up, rows_s, &.{ slot, 0 }, &.{ slot + run, cols }, env.s);
                 };
-                _ = mlx.mlx_array_free(slots[idx].?);
+                api.free(slots[idx].?);
                 slots[idx] = next.array;
                 try next.landed(env.s);
                 at += @intCast(run);
@@ -799,7 +789,7 @@ pub fn copySmallSpan(env: KvEnv, req_: ReqMut, blocks: *[max_layers][point_array
         };
     }
     const h = req_.last_hidden.* orelse return false;
-    try fixed_ring.writeFixed(hidden_block, h, mlx.getShape(h), env.s);
+    try fixed_ring.writeFixed(hidden_block, h, api.getShape(h), env.s);
     return true;
 }
 
@@ -850,17 +840,17 @@ pub fn rollbackFrom(env: KvEnv, req_: ReqMut, p: Back, for_rows: usize, mutated:
             try restoreRing(env, req_, st, row, p.pos);
         } else {
             // The point's rings written back over the state's own, in place: the point keeps its copy.
-            inline for (.{ "c", "k_pe", "c_scales", "c_biases" }, 0..) |f, i| if (row[i]) |src| try fixed_ring.writeFixed(&@field(st, f), src, mlx.getShape(src), env.s);
+            inline for (.{ "c", "k_pe", "c_scales", "c_biases" }, 0..) |f, i| if (row[i]) |src| try fixed_ring.writeFixed(&@field(st, f), src, api.getShape(src), env.s);
             st.ring = @intCast(p.pos);
         }
     }
     req_.history.shrinkRetainingCapacity(p.pos);
     req_.pos.* = p.pos;
     req_.dropPicks();
-    if (req_.last_hidden.*) |h| _ = mlx.mlx_array_free(h);
+    if (req_.last_hidden.*) |h| api.free(h);
     req_.last_hidden.* = null;
     if (p.hidden) |h| {
-        try fixed_ring.writeFixed(req_.hidden_fixed, h, mlx.getShape(h), env.s);
+        try fixed_ring.writeFixed(req_.hidden_fixed, h, api.getShape(h), env.s);
         try shareInto(req_.last_hidden, req_.hidden_fixed.*);
     }
     var i: usize = 0;
@@ -887,10 +877,10 @@ pub fn rollbackFrom(env: KvEnv, req_: ReqMut, p: Back, for_rows: usize, mutated:
     };
     if (need_trim) {
         // The stores are the request's own, cut to its bill: the cut passes a closed pool, as `reserveFor` does.
-        const owned = mlx.engine.widePhase();
+        const owned = api.engine.widePhase();
         defer owned.end();
-        const cap = mlx.engine.uncapped();
-        defer mlx.engine.capped(cap);
+        const cap = api.engine.uncapped();
+        defer api.engine.capped(cap);
         for (req_.state[0..n], 0..) |*st, l| if (env.layers[l].indexer != null) {
             if (st.rows) |*r| if (!r.fitsBill(rows_billed, env.s)) try r.trim(env.s);
             if (st.pooled) |*r| if (!r.fitsBill(pooled_billed, env.s)) try r.trim(env.s);
@@ -920,12 +910,12 @@ pub fn captureFixed(env: KvEnv, req_: ReqConst, out: [][point_arrays]?Arr) !void
 }
 
 /// A sparse layer's open group made `src`'s rows (or none), written into its open block in place.
-pub fn openFrom(config: hy4_config.Config, s: mlx.mlx_stream, st: *LayerState, src: ?Arr) !void {
-    if (st.open) |o| _ = mlx.mlx_array_free(o);
+pub fn openFrom(config: hy4_config.Config, s: api.Stream, st: *LayerState, src: ?Arr) !void {
+    if (st.open) |o| api.free(o);
     st.open = null;
     const rows = src orelse return;
     if (rows.ctx == null) return error.Hy4PointMismatch;
-    const sh = mlx.getShape(rows);
+    const sh = api.getShape(rows);
     const g: c_int = @intCast(config.indexer.group);
     if (sh.len != 2 or g <= 1 or sh[0] < 0 or sh[0] > g - 1 or sh[1] < 0) return error.Hy4PointMismatch;
     try fixed_ring.writeFixed(&st.open_buf, rows, &.{ g - 1, sh[1] }, s);
@@ -933,12 +923,12 @@ pub fn openFrom(config: hy4_config.Config, s: mlx.mlx_stream, st: *LayerState, s
 }
 
 /// A sparse layer's open block made `src`, whole, its open group its first `rows` (none at 0), in place.
-pub fn openBlockFrom(s: mlx.mlx_stream, st: *LayerState, src: ?Arr, rows: usize) !void {
-    if (st.open) |o| _ = mlx.mlx_array_free(o);
+pub fn openBlockFrom(s: api.Stream, st: *LayerState, src: ?Arr, rows: usize) !void {
+    if (st.open) |o| api.free(o);
     st.open = null;
     const block = src orelse return;
     if (block.ctx == null) return error.Hy4PointMismatch;
-    const sh = mlx.getShape(block);
+    const sh = api.getShape(block);
     if (sh.len != 2 or sh[0] < 0 or sh[1] < 0 or rows > @as(usize, @intCast(sh[0]))) return error.Hy4PointMismatch;
     try fixed_ring.writeFixed(&st.open_buf, block, sh, s);
     if (rows > 0) st.open = try headRows(st.open_buf.?, rows, s);
@@ -965,7 +955,7 @@ pub fn captureRows(env: KvEnv, req_: ReqConst, out: [][point_arrays]?Arr, pos: u
 
 /// The bytes of the state block that holds point array `field` (`point_fields`) of layer `l`, from its row `row` on,
 /// for `t`'s rows: its dtype and columns the block's, its rows within the block (a ring or an open block whole).
-pub fn restoreDest(env: KvEnv, req_: ReqMut, l: usize, field: usize, row: usize, dtype: mlx.mlx_dtype, shape: []const c_int) ![]u8 {
+pub fn restoreDest(env: KvEnv, req_: ReqMut, l: usize, field: usize, row: usize, dtype: api.Dtype, shape: []const c_int) ![]u8 {
     if (l >= env.config.layers or shape.len != 2) return error.Hy4PointMismatch;
     const st = &req_.state[l];
     const sparse = env.layers[l].indexer != null;
@@ -990,14 +980,14 @@ pub fn restoreDest(env: KvEnv, req_: ReqMut, l: usize, field: usize, row: usize,
         else => null,
     };
     const b = block orelse return error.Hy4PointMismatch;
-    const bs = mlx.getShape(b);
-    if (shape[0] < 0 or bs.len != 2 or bs[0] <= 0 or bs[1] != shape[1] or mlx.mlx_array_dtype(b) != dtype) return error.Hy4PointMismatch;
+    const bs = api.getShape(b);
+    if (shape[0] < 0 or bs.len != 2 or bs[0] <= 0 or bs[1] != shape[1] or api.dtype(b) != dtype) return error.Hy4PointMismatch;
     const n: usize = @intCast(shape[0]);
     const cap: usize = @intCast(bs[0]);
     const whole = !sparse or field == 5;
     const end = std.math.add(usize, row, n) catch return error.Hy4PointMismatch;
     if ((whole and row != 0) or (!sparse and n != cap) or end > cap) return error.Hy4PointMismatch;
-    const bytes = try mlx.engine.hostWritable(b);
+    const bytes = try api.engine.hostWritable(b);
     const row_bytes = bytes.len / cap;
     return bytes[row * row_bytes ..][0 .. n * row_bytes];
 }
@@ -1074,7 +1064,7 @@ pub fn keepRowsApplies(env: KvEnv, req_: ReqConst, mk: *const Mark, keep: usize)
 /// The state as a replay of the first `keep` rows past `mk` would leave it, without running them.
 /// Caller handles `errdefer reset()` on error after check succeeds.
 pub fn keepRows(env: KvEnv, req_: ReqMut, mk: *const Mark, keep: usize) !void {
-    const owned = mlx.engine.widePhase();
+    const owned = api.engine.widePhase();
     defer owned.end();
     req_.version.* += 1;
     const n = env.config.layers;
@@ -1104,7 +1094,7 @@ fn keepSparse(env: KvEnv, req_: ReqMut, st: *LayerState, row: [point_arrays]?Arr
     const open0: usize = mk.open[l];
     const rows = pk % g;
     const same_group = pk / g == req_.pos.* / g;
-    if (st.open) |o| _ = mlx.mlx_array_free(o);
+    if (st.open) |o| api.free(o);
     st.open = null;
     if (rows == 0) return;
     if (!same_group) {
@@ -1120,7 +1110,7 @@ fn keepSparse(env: KvEnv, req_: ReqMut, st: *LayerState, row: [point_arrays]?Arr
         parts[np] = try o.slice(req_.key_journal[l].?, 0, @intCast(if (first > open0) first - open0 else 0), @intCast(keep));
         np += 1;
         const value = if (np == 1) parts[0] else try o.concat(parts[0..np], 0);
-        try fixed_ring.writeFixed(&st.open_buf, value, &.{ @as(c_int, @intCast(g)) - 1, mlx.getShape(value)[1] }, env.s);
+        try fixed_ring.writeFixed(&st.open_buf, value, &.{ @as(c_int, @intCast(g)) - 1, api.getShape(value)[1] }, env.s);
     }
     st.open = try headRows(st.open_buf.?, rows, env.s);
 }
@@ -1129,7 +1119,7 @@ fn keepSparse(env: KvEnv, req_: ReqMut, st: *LayerState, row: [point_arrays]?Arr
 fn restoreRing(env: KvEnv, req_: ReqMut, st: *LayerState, row: [point_arrays]?Arr, pk: usize) !void {
     const w: usize = env.config.window;
     inline for (.{ "c", "k_pe", "c_scales", "c_biases" }, 0..) |f, i| if (row[i]) |src| if (@field(st, f) != null) {
-        const cols = mlx.getShape(src)[1];
+        const cols = api.getShape(src)[1];
         var at = pk;
         while (at < req_.pos.*) {
             const slot: c_int = @intCast(at % w);
@@ -1138,11 +1128,11 @@ fn restoreRing(env: KvEnv, req_: ReqMut, st: *LayerState, row: [point_arrays]?Ar
             defer o.deinit();
             const rows = try o.slice(src, 0, slot, slot + run);
             const next = blk: {
-                var up = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(up);
+                var up = api.empty();
+                errdefer api.free(up);
                 break :blk try mlx_pages.InPlace.adopt(@field(st, f).?, .ring).write(&up, rows, &.{ slot, 0 }, &.{ slot + run, cols }, env.s);
             };
-            _ = mlx.mlx_array_free(@field(st, f).?);
+            api.free(@field(st, f).?);
             @field(st, f) = next.array;
             try next.landed(env.s);
             at += @intCast(run);
@@ -1156,23 +1146,23 @@ fn restoreRing(env: KvEnv, req_: ReqMut, st: *LayerState, row: [point_arrays]?Ar
 fn keepHandover(env: KvEnv, req_: ReqMut, keep: usize) !void {
     var o: Ops = .{ .s = env.s };
     defer o.deinit();
-    if (req_.last_hidden.*) |h| _ = mlx.mlx_array_free(h);
+    if (req_.last_hidden.*) |h| api.free(h);
     req_.last_hidden.* = null;
     const c = env.config;
     const h = try o.contiguous(try fwd.head(&o, try o.slice(req_.rows_streams.*.?, 0, @intCast(keep - 1), @intCast(keep)), env.head_mix, @intCast(c.hc_mult), c.hc_eps, c.eps));
-    try fixed_ring.writeFixed(req_.hidden_fixed, h, mlx.getShape(h), env.s);
+    try fixed_ring.writeFixed(req_.hidden_fixed, h, api.getShape(h), env.s);
     try shareInto(req_.last_hidden, req_.hidden_fixed.*);
     for (0..env.config.layers) |l| {
         if (env.layers[l].indexer == null) continue;
         if (req_.last_picks[l]) |old| {
-            _ = mlx.mlx_array_free(old.rows);
-            _ = mlx.mlx_array_free(old.keep);
+            api.free(old.rows);
+            api.free(old.keep);
         }
         req_.last_picks[l] = null;
         const cut: usize = req_.picks_cut[l];
         if (req_.picks_held[l] == 0 or keep - 1 < cut) continue;
         const j: c_int = @intCast(keep - 1 - cut);
-        const width = mlx.getShape(req_.picks_rows[l][0].?)[1];
+        const width = api.getShape(req_.picks_rows[l][0].?)[1];
         const last = try o.scalar(@floatFromInt(req_.pos.* - 1), .float32);
         const r = try o.contiguous(try o.cast(try o.binary(.min, try o.cast(try o.reshape(try o.slice(req_.picks_rows[l][0].?, 0, j, j + 1), &.{width}), .float32), last), .uint32));
         const k = try o.contiguous(try o.slice(req_.picks_rows[l][1].?, 0, j, j + 1));
@@ -1184,13 +1174,13 @@ fn keepHandover(env: KvEnv, req_: ReqMut, keep: usize) !void {
 pub fn dropSharedBlocks(layers_n: usize, req_: ReqMut) !void {
     for (req_.state[0..layers_n]) |*st| {
         inline for (.{ "rows", "pooled" }) |f| if (@field(st, f)) |*r| {
-            for (r.bufs[0..r.n]) |b| if (b.array.ctx != null and !try mlx.engine.sole(b.array)) {
+            for (r.bufs[0..r.n]) |b| if (b.array.ctx != null and !try api.engine.sole(b.array)) {
                 r.deinit();
                 break;
             };
         };
-        inline for (.{ "c", "c_scales", "c_biases", "k_pe", "open_buf" }) |f| if (@field(st, f)) |b| if (!try mlx.engine.sole(b)) {
-            _ = mlx.mlx_array_free(b);
+        inline for (.{ "c", "c_scales", "c_biases", "k_pe", "open_buf" }) |f| if (@field(st, f)) |b| if (!try api.engine.sole(b)) {
+            api.free(b);
             @field(st, f) = null;
         };
     }
@@ -1210,7 +1200,7 @@ pub fn fillRestoredArrays(env: KvEnv, req_: ReqMut, from: []const [point_arrays]
             continue;
         }
         inline for (point_fields, 0..) |f, i| if (comptime i < 4) if (row[i]) |src| {
-            try fixed_ring.writeFixed(&@field(st, f), src, mlx.getShape(src), env.s);
+            try fixed_ring.writeFixed(&@field(st, f), src, api.getShape(src), env.s);
         };
         st.ring = @intCast(pos);
     }
@@ -1227,7 +1217,7 @@ pub fn empty(layers_n: usize, req_: ReqMut) void {
     for (req_.state[0..layers_n]) |*st| {
         if (st.rows) |*r| r.used = 0;
         if (st.pooled) |*r| r.used = 0;
-        if (st.open) |o| _ = mlx.mlx_array_free(o);
+        if (st.open) |o| api.free(o);
         st.open = null;
         st.ring = 0;
     }

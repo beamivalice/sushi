@@ -143,6 +143,9 @@ fn loadInto(w: *model_weights.Weights, dir: []const u8, shard: []const u8, s: ml
 fn loadIntoWith(alloc: std.mem.Allocator, w: *model_weights.Weights, dir: []const u8, shard: []const u8, s: mlx.mlx_stream) !void {
     const path = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}.safetensors", .{ dir, shard }, 0);
     defer alloc.free(path);
+    const own_was = mlx.engine.own_weights;
+    if (mlx.engine.isStream(s)) mlx.engine.own_weights = true;
+    defer mlx.engine.own_weights = own_was;
     try model_weights.loadSafetensorsFile(alloc, w, path.ptr, s, true);
 }
 
@@ -2253,6 +2256,7 @@ test "hy4 rows: batchedForward joins two slots as rows of one forward, each its 
     const hy4_sched = @import("hy4_sched.zig");
     const kv_cache = @import("../kv_cache.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -2365,6 +2369,7 @@ test "hy4 rows: batchedForward joins two slots as rows of one forward, each its 
 test "hy4 rows: a joined forward reads the MoE, head and attention-side banks once, not once per row (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -2506,6 +2511,7 @@ test "hy4 rows: a joined forward reads the MoE, head and attention-side banks on
 test "hy4 rows: projectRows over N rows at distinct positions gives each row its solo projected bytes (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -2612,6 +2618,7 @@ test "hy4 rows: projectRows over N rows at distinct positions gives each row its
 test "hy4 rows: a joined W_o and post_proj_norm over 2 to 8 gated rows gives each row its one-row bytes, W_o's rows up to three and its partials past them (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -2744,6 +2751,7 @@ fn ihcInput(o: *Ops, arm: IhcArm, y: Arr, gated: Arr, attn: fwd.Attn, ri: ?c_int
 test "hy4 rows: a joined iHC write-back and mix over 2 to 8 rows gives each row its one-row bytes, on W_o's normed rows, finished rows and partials (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -2877,6 +2885,7 @@ test "hy4 rows: a load at BF16 KV warms its joined ticks, both attention arms, a
 test "hy4 rows: a joined two-row decode finishes W_o once a layer, not once a row (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -2941,6 +2950,7 @@ test "hy4 rows: a joined two-row decode finishes W_o once a layer, not once a ro
 test "hy4 rows: N requests at different positions, each row's logits and end state its solo one-row step's bytes (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -3071,6 +3081,7 @@ fn joinedTick(a: std.mem.Allocator, m: *@import("hy4_model.zig").Model, ids: []c
 test "hy4 rows: a joined tick of rows all past the window runs its sliding layers' attention once for every row, with each row's bytes (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -3118,6 +3129,7 @@ test "hy4 rows: a joined tick of rows all past the window runs its sliding layer
 test "hy4 rows: groups of 1 to 8 rows at different positions, to a 16-row join, give each group its solo verify's logits, byte for byte (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -3827,6 +3839,7 @@ test "hy4 stq: wide moeFinishBack fuses shared down and lat_up finish into backM
 test "hy4 rows: a joined tick leaves each drafting request the hidden its solo one-row step does (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -4121,8 +4134,13 @@ test "hy4 stq: EmbedGather validates malformed shapes, accounts for Blocks in ca
         try testing.expect(!std.mem.startsWith(u8, sp.name, "hy4_embed_"));
     }
 
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
     const dec = exl3.format.Decode.tabled(.spec1, .w15);
 
     // Live Drift #4: Hy4 now enforces full shape validation (128-alignment, packed rate, scale sizes).

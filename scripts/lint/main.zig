@@ -85,6 +85,7 @@ const rules = .{
     @import("text_layer_import.zig"),
     @import("spec_layer_import.zig"),
     @import("shared_arch_seam.zig"),
+    @import("cooler_no_mlx_import.zig"),
 };
 
 const skipped_dirs = [_][]const u8{ "zig-cache", ".zig-cache", "zig-out", "lib" };

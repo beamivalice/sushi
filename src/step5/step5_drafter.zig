@@ -5,7 +5,7 @@
 //! keeps the first `1 + accepted` rows via `Model.rollbackTo` replay when `keep < v.n`,
 //! and advances per-request `MtpRequestState` on the verified target residuals via `step5_plan.runSyncCommitted`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const trunk_mod = @import("../trunk.zig");
 const drafter_round = @import("../drafter_round.zig");
 const cooler_kit = @import("../arch/cooler_kit.zig");
@@ -65,7 +65,7 @@ const Spec = struct {
 
     pub fn afterFinishVerify(st: *step5_state.State, m: *step5_model.Model, r: *step5_model.Request, kept_ids: []const u32) !void {
         if (st.drafter) |*d| if (m.takeVerifyHiddens(r, kept_ids.len)) |vh| {
-            defer _ = mlx.mlx_array_free(vh);
+            defer api.free(vh);
             const mtp_st = try m.ensureMtpState(r, d.num_layers);
             try step5_plan.runSyncCommitted(m, d, mtp_st, kept_ids, vh);
         };
@@ -73,7 +73,7 @@ const Spec = struct {
 
     pub fn widthExact(xfm: *Trunk) bool {
         const m = xfm.arch_state.step5.model orelse return false;
-        if (!mlx.engine.isStream(m.s) or !mlx.streamIsGpu(m.s)) return false;
+        if (!api.isStream(m.s) or !api.streamIsGpu(m.s)) return false;
         if (m.quant.trunk == null or m.quant.expert == null) return false;
         if (m.experts) |e| if (e.cache_bias > 0) return false;
         return true;
@@ -116,7 +116,7 @@ pub const drafterResumeAfterForced = Kit.drafterResumeAfterForced;
 /// How many trailing tokens of the current forward (`ids.len == n`) should be primed into `MtpRequestState`,
 /// skipping early prefill chunks strictly before the final `step5_mtp.prime_tail_max` (512) prompt tokens.
 pub fn primeTailWant(xfm: *const Trunk, m: *const step5_model.Model, n: usize, prefill_rest: usize, spliced: bool) usize {
-    if (n == 0 or spliced or !m.keep_hidden or xfm.arch_state.step5.drafter == null or mlx.engine.dryOn()) return 0;
+    if (n == 0 or spliced or !m.keep_hidden or xfm.arch_state.step5.drafter == null or api.engine.dryOn()) return 0;
     return @min(n, step5_mtp.prime_tail_max -| prefill_rest);
 }
 
@@ -147,27 +147,16 @@ pub fn primeTail(
     while (off < n_rows) : (off += chunk_max) {
         const k = @min(chunk_max, n_rows - off);
         const f32_slice = h_tail[off * h_dim .. (off + k) * h_dim];
-        if (r.verify_hiddens_fixed) |fixed| if (mlx.engine.isOurs(fixed)) {
-            const dst = std.mem.bytesAsSlice(f32, try mlx.engine.hostWritable(fixed));
+        if (r.verify_hiddens_fixed) |fixed| if (api.isOurs(fixed)) {
+            const dst = std.mem.bytesAsSlice(f32, try api.engine.hostWritable(fixed));
             @memcpy(dst[0 .. k * h_dim], f32_slice);
-            var h_view = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(h_view);
-            try mlx.check(mlx.mlx_slice(
-                &h_view,
-                fixed,
-                &[_]c_int{ 0, 0 },
-                2,
-                &[_]c_int{ @intCast(k), @intCast(h_dim) },
-                2,
-                &[_]c_int{ 1, 1 },
-                2,
-                m.s,
-            ));
+            const h_view = try api.slice(fixed, &.{ 0, 0 }, &.{ @intCast(k), @intCast(h_dim) }, &.{ 1, 1 });
+            defer api.free(h_view);
             try step5_plan.runSyncCommitted(m, d, mtp_st, sync_ids[off .. off + k], h_view);
             continue;
         };
-        const h_chunk = try mlx.newData(f32_slice.ptr, &.{ @intCast(k), @intCast(h_dim) }, .float32);
-        defer _ = mlx.mlx_array_free(h_chunk);
+        const h_chunk = try api.newData(f32_slice.ptr, &.{ @intCast(k), @intCast(h_dim) }, .float32);
+        defer api.free(h_chunk);
         try step5_plan.runSyncCommitted(m, d, mtp_st, sync_ids[off .. off + k], h_chunk);
     }
 }
@@ -197,24 +186,13 @@ pub fn primeAfterForward(
     }
 
     const vh = m.takeVerifyHiddens(r, ids.len) orelse return;
-    defer _ = mlx.mlx_array_free(vh);
+    defer api.free(vh);
     const mtp_st = try m.ensureMtpState(r, d.num_layers);
     if (tail_n < ids.len) {
         if (mtp_st.committed_pos > 0) mtp_st.empty();
-        var sub = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sub);
         const h_dim: c_int = @intCast(m.config.hidden_size);
-        try mlx.check(mlx.mlx_slice(
-            &sub,
-            vh,
-            &[_]c_int{ @intCast(ids.len - tail_n), 0 },
-            2,
-            &[_]c_int{ @intCast(ids.len), h_dim },
-            2,
-            &[_]c_int{ 1, 1 },
-            2,
-            m.s,
-        ));
+        const sub = try api.slice(vh, &.{ @intCast(ids.len - tail_n), 0 }, &.{ @intCast(ids.len), h_dim }, &.{ 1, 1 });
+        defer api.free(sub);
         return step5_plan.runSyncCommitted(m, d, mtp_st, ids[ids.len - tail_n ..], sub);
     }
     return step5_plan.runSyncCommitted(m, d, mtp_st, ids, vh);

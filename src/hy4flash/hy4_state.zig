@@ -123,13 +123,19 @@ pub fn dropVerifyReq(m: *hy4_model.Model, r: *hy4_model.Request, reset: bool) vo
 
 test "hy4 state: the model takes the load's tensors but the vision tower's, which the shared loader's encoder reads" {
     const testing = std.testing;
-    const mlx = @import("../mlx.zig");
+    const api = @import("../tensor/api.zig");
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
     const a = testing.allocator;
     const cfg = try @import("hy4_config.zig").parseText(@import("hy4_config.zig").release_config);
     var from = model_weights.Weights.init(a);
     defer from.deinit();
     for ([_][]const u8{ "vit.embeddings.patch_embedding.weight", "model.embed_tokens.weight" }) |k| {
-        try from.map.put(try a.dupe(u8, k), try mlx.newData(&[_]f32{1}, &.{1}, .float32));
+        try from.map.put(try a.dupe(u8, k), try api.newData(&[_]f32{1}, &.{1}, .float32));
     }
     const own = try takeWeights(a, &from, &cfg);
     defer {

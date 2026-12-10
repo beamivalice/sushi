@@ -5,6 +5,7 @@
 const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
+const test_support = @import("../test_support.zig");
 const model_weights = @import("../model_weights.zig");
 const kv_quant = @import("../kv_quant.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
@@ -17,6 +18,26 @@ const step5_metallib = @import("metallib.zig");
 const fwd = @import("step5_forward.zig");
 const step5_model = @import("step5_model.zig");
 const Arr = mlx.mlx_array;
+
+const CoolerScope = struct {
+    was: bool,
+    scope: mlx.engine.Scope,
+    s: mlx.mlx_stream,
+
+    fn enter() CoolerScope {
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        const s = mlx.engine.stream();
+        return .{ .was = was, .scope = mlx.engine.enter(s), .s = s };
+    }
+
+    fn end(self: CoolerScope) void {
+        self.scope.end();
+        mlx.engine.close();
+        mlx.engine.trim();
+        test_support.restoreEngine(self.was);
+    }
+};
 
 // ── Test Fixture Loader & Helpers ────────────────────────────────────────────────────────────────
 
@@ -85,6 +106,9 @@ fn loadSafetensors(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_
     defer testing.allocator.free(path);
     var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
+    const was_own = mlx.engine.own_weights;
+    mlx.engine.own_weights = true;
+    defer mlx.engine.own_weights = was_own;
     try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
 }
@@ -353,8 +377,9 @@ test "step5 metallib: all 27 custom kernels emit SIMD/NAX Metal units and resolv
 
 fn verifyTextOracle(use_gpu_kernels: bool, force_nax_mode: ?bool, strict_e2e_tokens: bool) !void {
     try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    const cs = CoolerScope.enter();
+    defer cs.end();
+    const s = cs.s;
 
     const prev_k = fwd.kernels_on;
     const prev_nax = step5_attn.force_nax;
@@ -502,8 +527,9 @@ test "step5 oracle: GPU default/NAX attention arm matches PyTorch CPU oracle and
 
     // Direct NAX vs SIMD per-layer attention parity across ALL 8 layers (< 1e-3 L2, ~1 BF16 ULP!).
     try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    const cs = CoolerScope.enter();
+    defer cs.end();
+    const s = cs.s;
     const prev_nax = step5_attn.force_nax;
     defer step5_attn.force_nax = prev_nax;
 
@@ -548,8 +574,9 @@ test "step5 oracle: stock-op reference path matches PyTorch CPU oracle (prefill 
 
 test "step5 oracle: chunked prefill across sliding window and DSA region boundaries matches single-chunk prefill" {
     try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    const cs = CoolerScope.enter();
+    defer cs.end();
+    const s = cs.s;
     const prev_nax = step5_attn.force_nax;
     step5_attn.force_nax = false;
     defer step5_attn.force_nax = prev_nax;
@@ -634,8 +661,9 @@ test "step5 oracle: chunked prefill across sliding window and DSA region boundar
 
 test "step5 oracle: KV quantization (kv8, kv6, kv4) stays close to BF16 prefill and decode" {
     try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    const cs = CoolerScope.enter();
+    defer cs.end();
+    const s = cs.s;
 
     var tiny = try Tiny.open(s, false);
     defer tiny.close();
@@ -712,8 +740,9 @@ test "step5 oracle: KV quantization (kv8, kv6, kv4) stays close to BF16 prefill 
 
 test "step5 oracle: vision tower (overview + bilinear crop), projector, multimodal splice and decode match PyTorch" {
     try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    const cs = CoolerScope.enter();
+    defer cs.end();
+    const s = cs.s;
 
     var tiny = try Tiny.open(s, true);
     defer tiny.close();
@@ -912,8 +941,9 @@ test "step5 forward: dsaScoreSpan caps scratch <= 64 MiB at 1M context, and w_bf
 
     // 2. Verify `Indexer.w_bf16` and `Attn.kv_packed` (qkv=null) match unfused paths on both GPU and CPU ref.
     try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    const cs = CoolerScope.enter();
+    defer cs.end();
+    const s = cs.s;
     const was_k = fwd.kernels_on;
     defer fwd.kernels_on = was_k;
 

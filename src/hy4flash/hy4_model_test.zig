@@ -31,8 +31,13 @@ fn expectSame(o: *Ops, got: Arr, want: Arr) !void {
 }
 
 test "hy4 latent store: at the 8-bit width, rows appended in two chunks read back by range and by gather as one affine round trip" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const cpu = mlx.engine.stream();
+    const scope = mlx.engine.enter(cpu);
+    defer scope.end();
     var o: Ops = .{ .s = cpu };
     defer o.deinit();
     var vals: [10 * 128]f32 = undefined;
@@ -196,8 +201,13 @@ test "hy4 caller scratch: planStqBatches and StreamScratch steady-state calls ma
 }
 
 test "hy4 caller scratch: cachePenalty with cache_bias == 0 makes 0 allocations" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const cpu = mlx.engine.stream();
+    const scope = mlx.engine.enter(cpu);
+    defer scope.end();
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var scratch: StreamScratch = .{};
     defer scratch.deinit(failing.allocator());
@@ -218,8 +228,13 @@ test "hy4 caller scratch: cachePenalty with cache_bias == 0 makes 0 allocations"
 }
 
 test "hy4 caller scratch: cachePenalty with cache_bias > 0 reuses StreamScratch.penalty with 0 steady-state allocations" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const cpu = mlx.engine.stream();
+    const scope = mlx.engine.enter(cpu);
+    defer scope.end();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pack = try expert_stream_fixtures.writeTinyQuantCheckpoint(std.testing.allocator, tmp.dir, 0x51ab, 4, 64, 64, 32, .{ 4, 8, 4 });
@@ -340,8 +355,13 @@ test "hy4 model: wideClass ignores inactive layers beyond config.layers and roll
     try std.testing.expectEqual(h_clean, m.wideClass(4, 2, Model.Readout.last));
 
     // Verify `rollbackFrom` clears stale DFly2 `last_picks` on rollback.
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const cpu = mlx.engine.stream();
+    const scope = mlx.engine.enter(cpu);
+    defer scope.end();
     m.s = cpu;
     m.gpa = std.testing.allocator;
     m.bound = null;
@@ -361,8 +381,13 @@ test "hy4 model: wideClass ignores inactive layers beyond config.layers and roll
 }
 
 test "hy4 writeFixed and openFrom reject null, rank-mismatched, rank>4, and out-of-bounds shapes" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const cpu = mlx.engine.stream();
+    const scope = mlx.engine.enter(cpu);
+    defer scope.end();
     var buf: ?Arr = null;
     defer if (buf) |b| {
         _ = mlx.mlx_array_free(b);
@@ -473,9 +498,14 @@ test "hy4 engram: initEngram wires headroom-gated BF16 RowCache, tryReadCached h
     const dir_len = try tmp.dir.realPath(io, &path_buf);
     const dir = path_buf[0..dir_len];
 
-    // Minimal CPU-only weights map (no Engram table tensor -> forces disk openBf16).
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
+    // Minimal weights map (no Engram table tensor -> forces disk openBf16).
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const cpu = mlx.engine.stream();
+    const scope = mlx.engine.enter(cpu);
+    defer scope.end();
     var w = model_weights.Weights.init(a);
     defer w.deinit();
     var lookup_vals: [16]i32 = undefined;

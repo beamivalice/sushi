@@ -27,6 +27,9 @@ const Fixture = struct {
         errdefer f.w.deinit();
         const path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir}, 0);
         defer a.free(path);
+        const own_was = mlx.engine.own_weights;
+        if (mlx.engine.isStream(s)) mlx.engine.own_weights = true;
+        defer mlx.engine.own_weights = own_was;
         try model_weights.loadSafetensorsFile(a, &f.w, path.ptr, s, true);
         const io = std.Io.Threaded.global_single_threaded.io();
         var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
@@ -117,6 +120,9 @@ fn openStq(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream) !struct {
     }) |shard| {
         const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}.safetensors", .{ dir, shard }, 0);
         defer a.free(path);
+        const own_was = mlx.engine.own_weights;
+        if (mlx.engine.isStream(s)) mlx.engine.own_weights = true;
+        defer mlx.engine.own_weights = own_was;
         try model_weights.loadSafetensorsFile(a, &w, path.ptr, s, true);
     }
     const io = std.Io.Threaded.global_single_threaded.io();

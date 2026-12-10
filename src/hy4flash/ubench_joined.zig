@@ -2,8 +2,8 @@
 //! Times resident joined forwards across request counts and `(requests x width)` shapes at exact `[kv, kv + steps)`
 //! context invariance, with post-rung kernel stage profiling (`--opt stage=1`) and solo parity verification (`--opt verify=1`).
 const std = @import("std");
-const mlx = @import("../mlx.zig");
-const core = @import("../tensor/core.zig");
+const api = @import("../tensor/api.zig");
+const core = api.core_mod;
 const model = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
@@ -173,7 +173,7 @@ const SeededPool = struct {
             defer lent.end();
             try m.reserveFor(reach);
             try seedRequest(m, vocab, kv, i);
-            try mlx.engine.sync();
+            try api.engine.sync();
             pool.pts[i] = try m.point();
         }
         return pool;
@@ -194,7 +194,7 @@ const SeededPool = struct {
             defer lent.end();
             try self.m.rollbackPoint(&self.pts[i], for_rows);
         }
-        try mlx.engine.sync();
+        try api.engine.sync();
     }
 };
 
@@ -210,12 +210,12 @@ fn seedRequest(m: *hy4_model.Model, vocab: u32, kv: usize, req_idx: usize) !void
         if (m.experts) |e| e.beginForward();
         defer if (m.experts) |e| e.finishForward(chunk.len);
         const out = try m.forwardReadout(chunk, .none);
-        _ = mlx.mlx_array_free(out);
+        api.free(out);
         left -= chunk.len;
     }
 }
 
-fn soloStep(m: *hy4_model.Model, req: *hy4_model.Request, id: u32) !mlx.mlx_array {
+fn soloStep(m: *hy4_model.Model, req: *hy4_model.Request, id: u32) !api.Arr {
     const scope = try GemmScope.begin();
     defer scope.end();
     if (m.experts) |e| e.beginForward();
@@ -225,7 +225,7 @@ fn soloStep(m: *hy4_model.Model, req: *hy4_model.Request, id: u32) !mlx.mlx_arra
     return m.forwardReadout(&.{id}, .last);
 }
 
-fn forwardShape(m: *hy4_model.Model, reqs: []hy4_model.Request, ids: []const u32, width: usize) !mlx.mlx_array {
+fn forwardShape(m: *hy4_model.Model, reqs: []hy4_model.Request, ids: []const u32, width: usize) !api.Arr {
     const n_reqs = reqs.len;
     const total = n_reqs * width;
     if (n_reqs == 1) {
@@ -277,27 +277,26 @@ fn sampleForward(s: *Sample, _: usize) !f64 {
     try s.pool.restore(s.n_reqs, s.pool.kv + s.steps * s.width);
     var ids: [max_cap]u32 = undefined;
     var prng = std.Random.DefaultPrng.init(0x4879);
-    const start = mlx.engine.stats();
+    const start = api.engine.stats();
     var clock = @import("../expert_stream/metrics.zig").Clock.init();
     var elapsed: u64 = 0;
     for (0..s.steps) |step| {
         fillStepIds(&prng, s.vocab, ids[0..total]);
         const out = try forwardShape(s.pool.m, s.pool.reqs[0..s.n_reqs], ids[0..total], s.width);
-        defer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_array_eval(out));
+        defer api.free(out);
+        try api.eval(out);
         elapsed += clock.lap();
         if (step == 0 and s.capture_crc and !s.has_crc) {
-            if (mlx.mlx_array_dtype(out) == .float32 and mlx.mlx_array_size(out) == total * s.vocab) {
-                if (mlx.mlx_array_data_uint8(out)) |bytes| {
-                    s.logits_crc = std.hash.Crc32.hash(bytes[0 .. total * @as(usize, s.vocab) * @sizeOf(f32)]);
-                    s.has_crc = true;
-                }
+            if (api.dtype(out) == .float32 and api.size(out) == total * s.vocab) {
+                const bytes = try api.data(u8, out);
+                s.logits_crc = std.hash.Crc32.hash(bytes[0 .. total * @as(usize, s.vocab) * @sizeOf(f32)]);
+                s.has_crc = true;
             }
             _ = clock.lap();
         }
     }
     const steps_f: f64 = @floatFromInt(s.steps);
-    s.dispatches = @as(f64, @floatFromInt(mlx.engine.stats().dispatches - start.dispatches)) / steps_f;
+    s.dispatches = @as(f64, @floatFromInt(api.engine.stats().dispatches - start.dispatches)) / steps_f;
     return @as(f64, @floatFromInt(elapsed)) / steps_f;
 }
 
@@ -333,10 +332,10 @@ fn verifyParity(pool: *SeededPool, vocab: u32, n_reqs: usize, width: usize) !Ver
     fillStepIds(&prng, vocab, ids[0..total]);
 
     const joined = try forwardShape(pool.m, pool.reqs[0..n_reqs], ids[0..total], width);
-    defer _ = mlx.mlx_array_free(joined);
-    try mlx.check(mlx.mlx_array_eval(joined));
-    if (mlx.mlx_array_dtype(joined) != .float32 or mlx.mlx_array_size(joined) != total * vocab_usize) return error.BadLogitShape;
-    const got_bytes = mlx.mlx_array_data_uint8(joined) orelse return error.NoLogits;
+    defer api.free(joined);
+    try api.eval(joined);
+    if (api.dtype(joined) != .float32 or api.size(joined) != total * vocab_usize) return error.BadLogitShape;
+    const got_bytes = try api.data(u8, joined);
     const got_copy = try pool.m.gpa.dupe(u8, got_bytes[0 .. total * stride]);
     defer pool.m.gpa.free(got_copy);
 
@@ -352,10 +351,10 @@ fn verifyParity(pool: *SeededPool, vocab: u32, n_reqs: usize, width: usize) !Ver
         for (0..width) |k| {
             const row = i * width + k;
             const one = try soloStep(pool.m, &pool.reqs[i], ids[row]);
-            defer _ = mlx.mlx_array_free(one);
-            try mlx.check(mlx.mlx_array_eval(one));
-            if (mlx.mlx_array_dtype(one) != .float32 or mlx.mlx_array_size(one) != vocab_usize) return error.BadLogitShape;
-            const want_bytes = mlx.mlx_array_data_uint8(one) orelse return error.NoLogits;
+            defer api.free(one);
+            try api.eval(one);
+            if (api.dtype(one) != .float32 or api.size(one) != vocab_usize) return error.BadLogitShape;
+            const want_bytes = try api.data(u8, one);
             const got_row_bytes = got_copy[row * stride ..][0..stride];
             if (!std.mem.eql(u8, want_bytes[0..stride], got_row_bytes)) res.rows_differing += 1;
 
@@ -498,10 +497,10 @@ fn profileStages(pool: *SeededPool, vocab: u32, n_reqs: usize, width: usize) !St
     for (0..prof_steps) |_| {
         fillStepIds(&prng, vocab, ids[0..total]);
         const out = try forwardShape(pool.m, pool.reqs[0..n_reqs], ids[0..total], width);
-        defer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_array_eval(out));
+        defer api.free(out);
+        try api.eval(out);
     }
-    try mlx.engine.sync();
+    try api.engine.sync();
 
     var totals: StageTotals = .{};
     for (core.kernelProfile()) |k| {

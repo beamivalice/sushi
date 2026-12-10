@@ -222,6 +222,9 @@ fn loadLayers(dir: []const u8, s: mlx.mlx_stream) !model_weights.Weights {
     for (1..6) |l| {
         const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/model-layer-{d:0>2}.safetensors", .{ dir, l }, 0);
         defer testing.allocator.free(path);
+        const own_was = mlx.engine.own_weights;
+        if (mlx.engine.isStream(s)) mlx.engine.own_weights = true;
+        defer mlx.engine.own_weights = own_was;
         try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     }
     return w;
@@ -363,7 +366,6 @@ fn poolsHoldFile(dir: []const u8, slots: u64) !void {
     const stats = engine.fillStats();
     try testing.expect(stats.bytes_read > 0);
     try testing.expectEqual(@as(u64, 0), stats.bytes_reshuffled);
-
 }
 
 test "hy4 pair-major: a streamed load's pools hold the pack's tiles unchanged, every expert resident or through a cache of 4 slots a layer, and its fills reshuffle none (HY4_STQ_TINY)" {

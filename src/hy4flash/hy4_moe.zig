@@ -5,7 +5,7 @@
 //! `hy4_dfly`, `hy4_sched`, or other architecture folders.
 const std = @import("std");
 const plan = @import("../tensor/plan/plan_api.zig");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const expert_stream = @import("../expert_stream.zig");
 const fwd = @import("hy4_forward.zig");
@@ -15,7 +15,7 @@ const hy4_weights = @import("hy4_weights.zig");
 const exl3 = @import("sushi_exl3");
 const prefetch_rows_max: usize = @import("../expert_stream/prefetch.zig").Prefetcher.rows_max;
 
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 const max_layers = hy4_config.max_layers;
 const Layer = hy4_weights.Layer;
 
@@ -62,7 +62,7 @@ pub const StqBatches = struct {
 pub const MoeCtx = struct {
     gpa: std.mem.Allocator,
     config: hy4_config.Config,
-    s: mlx.mlx_stream,
+    s: api.Stream,
     layers: *const [max_layers]Layer,
     experts: ?*expert_stream.Engine,
     stq_experts: *const [max_layers]?exl3.Ragged,
@@ -81,7 +81,7 @@ pub const MoeCtx = struct {
 
 pub fn dropLastMoeAcc(last_moe_acc: *?Arr) void {
     if (last_moe_acc.*) |a| {
-        _ = mlx.mlx_array_free(a);
+        api.free(a);
         last_moe_acc.* = null;
     }
 }
@@ -105,7 +105,7 @@ pub fn ffnOne(ctx: MoeCtx, l: usize, x: Arr) !Arr {
 /// `ffnOne`, and with `back` the streams after the write-back where the FFN's last launch writes them (a resident
 /// STQ MoE's combine norm); `expanded` says which the result is. The caller frees it.
 pub fn ffnFor(ctx: MoeCtx, l: usize, x: Arr, back: ?fwd.Back) !fwd.Fin {
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     const at: ?fwd.At = if (ctx.tap) |tp| .{ .tap = tp, .layer = l } else null;
     var o: Ops = .{ .s = ctx.s };
@@ -116,7 +116,7 @@ pub fn ffnFor(ctx: MoeCtx, l: usize, x: Arr, back: ?fwd.Back) !fwd.Fin {
     };
     const next: ?fwd.Mixed = if (fin.next) |nx| .{ .post = try o.result(nx.post), .x = try o.result(nx.x) } else null;
     errdefer if (next) |v| inline for (.{ v.post, v.x }) |a| {
-        _ = mlx.mlx_array_free(a);
+        api.free(a);
     };
     return .{ .y = try o.result(fin.y), .expanded = fin.expanded, .next = next };
 }
@@ -127,19 +127,19 @@ pub fn ffnBatched(
     layers: *const [max_layers]Layer,
     stq_experts: *const [max_layers]?exl3.Ragged,
     quant: hy4_stq.Quant,
-    s: mlx.mlx_stream,
+    s: api.Stream,
     l: usize,
 ) bool {
     const p = pinned orelse return false;
     return p.layer == l and layers[l].ffn == .moe and stq_experts[l] == null and quant.expert == null and
-        mlx.streamIsGpu(s);
+        api.streamIsGpu(s);
 }
 
 /// Phase 4 over several pieces of layer `l` at once (`ffnBatched`), each piece's `fy[i]` the bytes `ffnOne` gives it: the
 /// route and latent per piece, the routed experts over every piece's rows together, the tail per piece. The taps see
 /// the pieces in order; the caller frees `fy`.
 pub fn ffnBatch(ctx: MoeCtx, l: usize, x: []const Arr, fy: []Arr) !void {
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     const gpa = ctx.gpa;
     const at: ?fwd.At = if (ctx.tap) |tp| .{ .tap = tp, .layer = l } else null;
@@ -151,7 +151,7 @@ pub fn ffnBatch(ctx: MoeCtx, l: usize, x: []const Arr, fy: []Arr) !void {
     defer gpa.free(pieces);
     @memset(pieces, .{});
     defer for (pieces) |p| inline for (.{ p.picks, p.weights, p.lat, p.sum }) |a| if (a.ctx != null) {
-        _ = mlx.mlx_array_free(a);
+        api.free(a);
     };
     for (x, pieces) |xi, *p| {
         var o: Ops = .{ .s = ctx.s };
@@ -162,10 +162,14 @@ pub fn ffnBatch(ctx: MoeCtx, l: usize, x: []const Arr, fy: []Arr) !void {
         p.lat = try o.result(try fwd.linear(&o, xi, m.lat_down));
     }
     {
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        for (pieces) |p| for ([_]Arr{ p.picks, p.weights, p.lat }) |a| try mlx.check(mlx.mlx_vector_array_append_value(vec, a));
-        try mlx.check(mlx.mlx_eval(vec));
+        const evals = try gpa.alloc(Arr, pieces.len * 3);
+        defer gpa.free(evals);
+        for (pieces, 0..) |p, idx| {
+            evals[idx * 3 + 0] = p.picks;
+            evals[idx * 3 + 1] = p.weights;
+            evals[idx * 3 + 2] = p.lat;
+        }
+        try api.evalAll(evals);
     }
     const lats = try gpa.alloc(Arr, x.len);
     defer gpa.free(lats);
@@ -177,7 +181,7 @@ pub fn ffnBatch(ctx: MoeCtx, l: usize, x: []const Arr, fy: []Arr) !void {
     for (pieces, lats, weights) |p, *lat, *w| {
         lat.* = p.lat;
         w.* = p.weights;
-        picks += mlx.mlx_array_size(p.picks);
+        picks += api.size(p.picks);
     }
     const experts = try gpa.alloc(u32, picks);
     defer gpa.free(experts);
@@ -185,7 +189,7 @@ pub fn ffnBatch(ctx: MoeCtx, l: usize, x: []const Arr, fy: []Arr) !void {
     defer gpa.free(rows);
     var off: usize = 0;
     for (pieces) |p| {
-        const host = (mlx.mlx_array_data_int32(p.picks) orelse return error.HostRead)[0..mlx.mlx_array_size(p.picks)];
+        const host = try api.data(i32, p.picks);
         for (host, experts[off..][0..host.len], rows[off..][0..host.len]) |e, *d, *r| {
             d.* = @intCast(e);
             r.* = prepared.remapped[d.*];
@@ -198,11 +202,11 @@ pub fn ffnBatch(ctx: MoeCtx, l: usize, x: []const Arr, fy: []Arr) !void {
     }
     try fwd.routedBatched(gpa, ctx.s, lats, weights, rows, experts, g, prepared.raw_gate_up, prepared.raw_down, at, sums);
     defer for (sums) |a| {
-        _ = mlx.mlx_array_free(a);
+        api.free(a);
     };
     var fy_made: usize = 0;
     errdefer for (fy[0..fy_made]) |a| {
-        _ = mlx.mlx_array_free(a);
+        api.free(a);
     };
     for (x, sums, fy) |xi, sum, *out| {
         var o: Ops = .{ .s = ctx.s };
@@ -210,10 +214,7 @@ pub fn ffnBatch(ctx: MoeCtx, l: usize, x: []const Arr, fy: []Arr) !void {
         out.* = try o.result(try o.contiguous(try fwd.moeFinish(&o, xi, m, g, sum, at)));
         fy_made += 1;
     }
-    const vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(vec);
-    for (fy) |a| try mlx.check(mlx.mlx_vector_array_append_value(vec, a));
-    try mlx.check(mlx.mlx_eval(vec));
+    try api.evalAll(fy);
 }
 
 /// The MoE layer `l` over `x`: its banks resident, or its picks' slots from the expert stream (the picks read to the
@@ -233,7 +234,7 @@ fn moeLayerImpl(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, at: ?fwd.At,
 /// `moeLayerImpl` over a BF16 bank's experts from the stream.
 fn moeLayerRest(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.MoeGeometry, engine: *expert_stream.Engine, at: ?fwd.At) !Arr {
     const r = try fwd.route(o, x, m.router, g.top_k, g.scale);
-    const experts: usize = @intCast(mlx.getShape(m.router.weight)[0]);
+    const experts: usize = @intCast(api.getShape(m.router.weight)[0]);
     // The picks steer the groups: a dry recording makes them up and plans the most groups and picks there can be (D20).
     const host = try fwd.hostPicks(ctx.gpa, o, r.picks, @intCast(experts));
     defer ctx.gpa.free(host);
@@ -258,7 +259,7 @@ fn moeLayerRest(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.MoeGe
 /// place, more each land their picks at their positions in one [T·k, L] sum: a `plan.choose` arm each. The sum is made
 /// before the arm and written in place, and all else an arm makes dies inside it, so either arm leaves first fit as the
 /// other does (`choicesAgree`).
-fn streamedSum(ctx: MoeCtx, s: mlx.mlx_stream, l: usize, lat: Arr, weights: Arr, host: []const u32, experts: usize, g: fwd.MoeGeometry, engine: *expert_stream.Engine, at: ?fwd.At) !Arr {
+fn streamedSum(ctx: MoeCtx, s: api.Stream, l: usize, lat: Arr, weights: Arr, host: []const u32, experts: usize, g: fwd.MoeGeometry, engine: *expert_stream.Engine, at: ?fwd.At) !Arr {
     const slots = engine.slotsPerLayer();
     const groups = try expertGroups(ctx.gpa, host, slots);
     defer ctx.gpa.free(groups);
@@ -272,19 +273,19 @@ fn streamedSum(ctx: MoeCtx, s: mlx.mlx_stream, l: usize, lat: Arr, weights: Arr,
     defer ctx.gpa.free(picks);
     const rows = try ctx.gpa.alloc(u32, host.len);
     defer ctx.gpa.free(rows);
-    const t = mlx.getShape(lat)[0];
+    const t = api.getShape(lat)[0];
     const row_ids = try ctx.gpa.alloc(u32, @intCast(t));
     defer ctx.gpa.free(row_ids);
     for (row_ids, 0..) |*d, i| d.* = @intCast(i);
-    var acc = try fwd.placedZeros(s, t, 1, mlx.getShape(lat)[1]);
-    errdefer _ = mlx.mlx_array_free(acc);
+    var acc = try fwd.placedZeros(s, t, 1, api.getShape(lat)[1]);
+    errdefer api.free(acc);
     const many = if (mostGroups(host.len, experts, slots) > 1) plan.choose(@src(), bool, n_groups > 1) else false;
     // The groups land their picks in one sum made before them.
     var placed: ?Arr = null;
     defer if (placed) |p| {
-        _ = mlx.mlx_array_free(p);
+        api.free(p);
     };
-    if (many) placed = try fwd.placedZeros(s, t, g.top_k, mlx.getShape(lat)[1]);
+    if (many) placed = try fwd.placedZeros(s, t, g.top_k, api.getShape(lat)[1]);
     var gi: u32 = 0;
     while (gi < (if (many) n_groups else 1)) : (gi += 1) {
         var picked: usize = 0;
@@ -323,7 +324,7 @@ fn streamedSum(ctx: MoeCtx, s: mlx.mlx_stream, l: usize, lat: Arr, weights: Arr,
 /// The MoE layer's end after its routed sum `acc` (in the latent): `moeFinish`, evaluated.
 fn moeEnd(o: *Ops, x: Arr, m: fwd.Moe, g: fwd.MoeGeometry, acc: Arr, at: ?fwd.At) !Arr {
     const y = try o.contiguous(try fwd.moeFinish(o, x, m, g, acc, at));
-    try mlx.check(mlx.mlx_array_eval(y));
+    try api.eval(y);
     return y;
 }
 
@@ -335,17 +336,17 @@ fn moeStqRouted(ctx: MoeCtx, o: *Ops, x: Arr, m: fwd.Moe, g: fwd.MoeGeometry, rb
     const rm = try fwd.routeMapped(o, x, m.router, g.top_k, g.scale, slot_map);
     const r = rm.routed;
     if (at) |a| {
-        const host = try fwd.hostPicks(ctx.gpa, o, r.picks, @intCast(mlx.getShape(m.router.weight)[0]));
+        const host = try fwd.hostPicks(ctx.gpa, o, r.picks, @intCast(api.getShape(m.router.weight)[0]));
         defer ctx.gpa.free(host);
         try a.tap.routes(a.tap.ctx, a.layer, host, r.weights);
     }
-    const share_bf = mlx.getShape(x)[0] > 1 and at == null and fwd.linearInputDtype(m.lat_down) == .bfloat16 and
+    const share_bf = api.getShape(x)[0] > 1 and at == null and fwd.linearInputDtype(m.lat_down) == .bfloat16 and
         fwd.linearInputDtype(m.shared.gate) == .bfloat16 and fwd.linearInputDtype(m.shared.up) == .bfloat16;
     const x_bf = if (share_bf) try o.cast(x, .bfloat16) else x;
     const lat = try fwd.expertLatent(o, x_bf, m.lat_down, at);
     try fwd.At.input(at, .expert_in, lat);
     const picks = rm.slots orelse r.picks;
-    const routed_dt: mlx.mlx_dtype = if (mlx.getShape(x)[0] > 1 and at == null and fwd.linearInputDtype(m.lat_up) == .bfloat16) .bfloat16 else .float32;
+    const routed_dt: api.Dtype = if (api.getShape(x)[0] > 1 and at == null and fwd.linearInputDtype(m.lat_up) == .bfloat16) .bfloat16 else .float32;
     const routed = try o.own(try hy4_stq.routedAsWith(o.s, ctx.quant.expert.?, g.swiglu_limit, rb, lat, picks, r.weights, routed_dt, ctx.routed_nax));
     const fin = try fwd.moeFinishBack(o, x_bf, m, g, routed, at, back);
     return .{ .y = try o.contiguous(fin.y), .expanded = fin.expanded, .next = fin.next };
@@ -355,10 +356,10 @@ fn moeStqRouted(ctx: MoeCtx, o: *Ops, x: Arr, m: fwd.Moe, g: fwd.MoeGeometry, rb
 /// cache holds, so a planned forward asks it of its host ring (D102); null where the stream scores none.
 pub fn cachePenalty(gpa: std.mem.Allocator, scratch: *StreamScratch, o: *Ops, engine: *expert_stream.Engine, l: usize, router: fwd.Router) !?Arr {
     if (!(engine.cache_bias > 0)) return null;
-    const experts: usize = @intCast(mlx.getShape(router.weight)[0]);
+    const experts: usize = @intCast(api.getShape(router.weight)[0]);
     const host = try StreamScratch.ensure(f32, &scratch.penalty, gpa, experts);
     if (!try engine.cachePenaltyHost(@intCast(l), host)) return null;
-    return try o.own(try mlx.newData(host.ptr, &[_]c_int{@intCast(experts)}, .float32));
+    return try o.own(try api.newData(host.ptr, &[_]c_int{@intCast(experts)}, .float32));
 }
 
 /// Whether streamed STQ wide prefill retains `last_moe_acc` across the layer boundary (`l -> l+1`).
@@ -390,8 +391,8 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
     std.debug.assert(!ctx.stream_scratch.in_use);
     ctx.stream_scratch.in_use = true;
     defer ctx.stream_scratch.in_use = false;
-    const dry = mlx.engine.dryOn();
-    const rows_in: usize = @intCast(mlx.getShape(x)[0]);
+    const dry = api.engine.dryOn();
+    const rows_in: usize = @intCast(api.getShape(x)[0]);
     const joined_max: usize = @intCast(fwd.joinedRowsMax());
     const pred_rows_max: usize = @min(joined_max, prefetch_rows_max);
     const pred_layer: ?usize = blk: {
@@ -402,40 +403,40 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
         break :blk target;
     };
     // `--expert-cache-bias`: a decode-width pick favours the experts the layer's cache holds; a prefill chunk is exact.
-    if (mlx.engine.isStream(o.s) and !dry and rows_in <= joined_max and engine.cache_bias > 0 and ctx.prefetch_lead_rows > 0 and engine.prefetchPending(@intCast(l))) try mlx.engine.submit();
+    if (api.isStream(o.s) and !dry and rows_in <= joined_max and engine.cache_bias > 0 and ctx.prefetch_lead_rows > 0 and engine.prefetchPending(@intCast(l))) try api.engine.submit();
     const pen = if (rows_in <= joined_max) try cachePenalty(ctx.gpa, ctx.stream_scratch, o, engine, l, m.router) else null;
     const r = try fwd.route(o, x, try fwd.cacheBiased(o, m.router, pen), g.top_k, g.scale);
-    const picks_c = if (mlx.mlx_array_dtype(r.picks) == .uint32) try o.contiguous(r.picks) else try o.contiguous(try o.cast(r.picks, .uint32));
+    const picks_c = if (api.dtype(r.picks) == .uint32) try o.contiguous(r.picks) else try o.contiguous(try o.cast(r.picks, .uint32));
     // Predict layer `l + prefetch_lead_rows` router logits in pass 1 alongside `route(l)` so reading them after
     // `prepareRoute(l)` needs zero GPU wait and lets background SSD prefetch overlap with GPU `routed(l) + Attn(l+1)`.
     const pred_logits: ?Arr = if (pred_layer) |pl|
         try o.contiguous(try fwd.linearF32(o, x, ctx.layers[pl].ffn.moe.router.weight))
     else
         null;
-    if (mlx.engine.isStream(o.s) and !dry) {
+    if (api.isStream(o.s) and !dry) {
         // Flush router before encoding `lat_down` + `moeShared` so `hostPicksAsyncInto` wakes as soon as `router` finishes,
         // overlapping `lat_down` + `moeShared` on GPU with `hostPicksAsyncInto` and SSD fills.
-        try mlx.engine.submit();
+        try api.engine.submit();
     }
-    const experts: usize = @intCast(mlx.getShape(m.router.weight)[0]);
+    const experts: usize = @intCast(api.getShape(m.router.weight)[0]);
     const lat = try fwd.expertLatent(o, x, m.lat_down, at);
     try fwd.At.input(at, .expert_in, lat);
-    const shape = mlx.getShape(r.weights);
+    const shape = api.getShape(r.weights);
     const dec = ctx.quant.expert.?;
     const is_wide = shape[0] > fwd.joinedRowsMax();
     const use_split = at == null and is_wide and engine.grouped_union.len == expert_stream.quant.component_count;
     // Start the independent shared expert before blocking on `hostPicksAsyncInto` so GPU runs it alongside router/SSD wait.
     const shared_opt: ?Arr = if (at == null) try fwd.moeShared(o, x, m, null) else null;
-    if (mlx.engine.isStream(o.s) and !mlx.engine.dryOn()) try mlx.engine.submit();
-    const keep_acc_live = prefillSplitKeepAccLive(use_split, shape[0], mlx.engine.isStream(o.s), engine.geometry.drop != null, engine.warm_cache_only);
-    const pre_async = prefillSplitAsync(use_split, shape[0], mlx.engine.isStream(o.s), dry, engine.geometry.drop != null, engine.warm_cache_only);
+    if (api.isStream(o.s) and !api.engine.dryOn()) try api.engine.submit();
+    const keep_acc_live = prefillSplitKeepAccLive(use_split, shape[0], api.isStream(o.s), engine.geometry.drop != null, engine.warm_cache_only);
+    const pre_async = prefillSplitAsync(use_split, shape[0], api.isStream(o.s), dry, engine.geometry.drop != null, engine.warm_cache_only);
     if (keep_acc_live) {
         if (ctx.last_moe_acc.*) |prev| {
             ctx.last_moe_acc.* = null;
-            defer _ = mlx.mlx_array_free(prev);
-            if (pre_async) try mlx.engine.waitWritten(prev);
+            defer api.free(prev);
+            if (pre_async) try api.engine.waitWritten(prev);
         } else if (pre_async and engine.pendingReaders() > 0) {
-            try mlx.check(mlx.mlx_synchronize(o.s));
+            try api.synchronize(o.s);
         }
         if (pre_async) {
             engine.drainPendingReaders();
@@ -469,13 +470,12 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
         for (prepared.remapped, slots) |v, *d| d.* = v;
         var ko: Ops = .{ .s = o.s };
         defer ko.deinit();
-        const pk = try ko.own(try mlx.newData(slots.ptr, &[_]c_int{ shape[0], shape[1] }, .uint32));
+        const pk = try ko.own(try api.newData(slots.ptr, &[_]c_int{ shape[0], shape[1] }, .uint32));
         const acc = try o.own(try hy4_stq.routed(ko.s, dec, g.swiglu_limit, rb, lat, pk, r.weights));
         if (keep_acc_live and l + 1 < ctx.config.layers) {
-            var keep_acc = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(keep_acc);
-            try mlx.check(mlx.mlx_array_set(&keep_acc, acc));
-            if (pre_async) try mlx.engine.submit();
+            const keep_acc = try api.retain(acc);
+            errdefer api.free(keep_acc);
+            if (pre_async) try api.engine.submit();
             dropLastMoeAcc(ctx.last_moe_acc);
             ctx.last_moe_acc.* = keep_acc;
         }
@@ -505,11 +505,11 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
         for (prepared.remapped, slots) |v, *d| d.* = v;
         var go: Ops = .{ .s = o.s };
         defer go.deinit();
-        const pk = try go.own(try mlx.newData(slots.ptr, &[_]c_int{ shape[0], shape[1] }, .uint32));
+        const pk = try go.own(try api.newData(slots.ptr, &[_]c_int{ shape[0], shape[1] }, .uint32));
         const acc = try o.own(try hy4_stq.routedAsWith(o.s, dec, g.swiglu_limit, rb, lat, pk, r.weights, .float32, ctx.routed_nax));
         const fin = try o.contiguous(try fwd.moeFinishWithShared(o, x, m, g, acc, shared_opt.?, null));
         if (pred_logits) |pl_arr| {
-            if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
+            if (api.isStream(o.s) and !dry) try api.engine.submit();
             issueHy4Prefetch(ctx, engine, pred_layer.?, pl_arr, @intCast(g.top_k));
         }
         return fin;
@@ -517,12 +517,12 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
     const row_ids = try StreamScratch.ensure(u32, &ctx.stream_scratch.row_ids, ctx.gpa, @intCast(shape[0]));
     for (row_ids, 0..) |*d, i| d.* = @intCast(i);
     const mask_v = try StreamScratch.ensure(f32, &ctx.stream_scratch.mask_v, ctx.gpa, host.len);
-    var sum = try fwd.placedZeros(o.s, shape[0], 1, mlx.getShape(lat)[1]);
+    var sum = try fwd.placedZeros(o.s, shape[0], 1, api.getShape(lat)[1]);
     var handed = false;
     errdefer if (!handed) {
-        _ = mlx.mlx_array_free(sum);
+        api.free(sum);
     };
-    if (mlx.engine.isStream(o.s) and !mlx.engine.dryOn()) try mlx.engine.submit();
+    if (api.isStream(o.s) and !api.engine.dryOn()) try api.engine.submit();
     // Every group runs the static [T, k] pick tensors, masking out-of-group picks to sentinel `rb.experts` and weight 0
     // so the prefill sort/window/GEMM chain executes active picks only.
     var gi: u32 = 0;
@@ -548,8 +548,8 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
         {
             var go: Ops = .{ .s = o.s };
             defer go.deinit();
-            const pk = try go.own(try mlx.newData(slots.ptr, &[_]c_int{ shape[0], shape[1] }, .uint32));
-            const mask = try go.own(try mlx.newData(mask_v.ptr, &[_]c_int{ shape[0], shape[1] }, .float32));
+            const pk = try go.own(try api.newData(slots.ptr, &[_]c_int{ shape[0], shape[1] }, .uint32));
+            const mask = try go.own(try api.newData(mask_v.ptr, &[_]c_int{ shape[0], shape[1] }, .float32));
             const w = try go.binary(.mul, r.weights, mask);
             var ko: Ops = .{ .s = o.s };
             defer ko.deinit();
@@ -559,14 +559,14 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
         }
         // Wait after `go`/`ko` free their host asks so `evalPoint` reclaims this batch's host-ring slice
         // before `gi + 1` refills the layer's cache; the last group defers via `pending`.
-        if (gi + 1 < n_groups and mlx.engine.isStream(o.s)) try mlx.check(mlx.mlx_array_eval(sum));
+        if (gi + 1 < n_groups and api.isStream(o.s)) try api.eval(sum);
     }
     handed = true;
     const acc = try o.own(sum);
     if (shared_opt) |sh| {
         const fin = try o.contiguous(try fwd.moeFinishWithShared(o, x, m, g, acc, sh, null));
         if (pred_logits) |pl_arr| {
-            if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
+            if (api.isStream(o.s) and !dry) try api.engine.submit();
             issueHy4Prefetch(ctx, engine, pred_layer.?, pl_arr, @intCast(g.top_k));
         }
         return fin;

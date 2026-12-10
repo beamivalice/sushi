@@ -11,14 +11,14 @@
 //! - `vit_large_projector` (`4D -> text_hidden`, optional bias)
 //! - `getMultimodalEmbeddings`: crops flattened before each overview image.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const log = @import("../log.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const model_weights = @import("../model_weights.zig");
 const step5_config = @import("step5_config.zig");
 const step5_census = @import("step5_census.zig");
 const Kcfg = @import("step5_norm.zig").Kcfg;
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 
 /// Crop patch grid side for a vision tower of `base_grid = image_size / patch_size`:
 /// `36` (`504x504` -> `81` tokens) on release (`52`), `base / 2` on tiny (`8 -> 4`), else `base`.
@@ -121,18 +121,11 @@ pub const rope2d_source: [:0]const u8 =
     \\#endif
 ;
 
-var rope2d_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var rope2d_kernel: ?api.Kernel = null;
 
-fn getRope2dKernel() !mlx.mlx_fast_metal_kernel {
+fn getRope2dKernel() !api.Kernel {
     if (rope2d_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "qkv", "inv_freq", "meta" };
-    const outs = [_][*:0]const u8{ "q_out", "k_out", "v_out" };
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_vit_rope2d", iv, ov, rope2d_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_vit_rope2d", &.{ "qkv", "inv_freq", "meta" }, &.{ "q_out", "k_out", "v_out" }, rope2d_source, "", true, false);
     rope2d_kernel = k;
     return k;
 }
@@ -154,18 +147,11 @@ pub const quick_gelu_source: [:0]const u8 =
     \\#endif
 ;
 
-var quick_gelu_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var quick_gelu_kernel: ?api.Kernel = null;
 
-fn getQuickGeluKernel() !mlx.mlx_fast_metal_kernel {
+fn getQuickGeluKernel() !api.Kernel {
     if (quick_gelu_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "x", "meta" };
-    const outs = [_][*:0]const u8{"out"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_quick_gelu", iv, ov, quick_gelu_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_quick_gelu", &.{ "x", "meta" }, &.{"out"}, quick_gelu_source, "", true, false);
     quick_gelu_kernel = k;
     return k;
 }
@@ -209,18 +195,11 @@ pub const im2col_source: [:0]const u8 =
     \\#endif
 ;
 
-var im2col_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var im2col_kernel: ?api.Kernel = null;
 
-fn getIm2colKernel() !mlx.mlx_fast_metal_kernel {
+fn getIm2colKernel() !api.Kernel {
     if (im2col_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "x", "meta" };
-    const outs = [_][*:0]const u8{"out"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_im2col_3x3_s2_p1", iv, ov, im2col_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_im2col_3x3_s2_p1", &.{ "x", "meta" }, &.{"out"}, im2col_source, "", true, false);
     im2col_kernel = k;
     return k;
 }
@@ -228,14 +207,13 @@ fn getIm2colKernel() !mlx.mlx_fast_metal_kernel {
 // ── Kernel Launchers ─────────────────────────────────────────────────────────────────────────────
 
 const Rope2dKey = struct {
-    engine: bool,
     b: c_int,
     n: c_int,
     h: c_int,
     hd: c_int,
     use_rope: bool,
     use_cls: bool,
-    dt: mlx.mlx_dtype,
+    dt: api.Dtype,
 };
 var rope2d_cfgs: Kcfg.Cache(Rope2dKey) = .{};
 
@@ -243,24 +221,24 @@ fn buildRope2d(k: Rope2dKey) !Kcfg.Config {
     const pairs = k.h * @divExact(k.hd, 2);
     const tg: c_int = 256;
     const gx = @divFloor(pairs + tg - 1, tg) * tg;
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
     const shape = [_]c_int{ k.b, k.h, k.n, k.hd };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, 4, k.dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, 4, k.dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, 4, k.dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, k.b * k.n, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", k.dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", k.h));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HD", k.hd));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "USE_ROPE", k.use_rope));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "USE_CLS", k.use_cls));
+    try cfg.addOutput(&shape, k.dt);
+    try cfg.addOutput(&shape, k.dt);
+    try cfg.addOutput(&shape, k.dt);
+    cfg.grid = .{ gx, k.b * k.n, 1 };
+    cfg.group = .{ tg, 1, 1 };
+    try cfg.addTemplate("T", .{ .dtype = k.dt });
+    try cfg.addTemplate("H", .{ .int = k.h });
+    try cfg.addTemplate("HD", .{ .int = k.hd });
+    try cfg.addTemplate("USE_ROPE", .{ .boolean = k.use_rope });
+    try cfg.addTemplate("USE_CLS", .{ .boolean = k.use_cls });
     return cfg;
 }
 
 pub fn splitQkvRope2dGpu(
-    s: mlx.mlx_stream,
+    _: api.Stream,
     qkv: Arr,
     inv_freq: Arr,
     b: c_int,
@@ -271,10 +249,9 @@ pub fn splitQkvRope2dGpu(
     use_rope: bool,
     use_cls: bool,
 ) !struct { q: Arr, k: Arr, v: Arr } {
-    const dt = mlx.mlx_array_dtype(qkv);
+    const dt = api.dtype(qkv);
     if (dt != .bfloat16 and dt != .float32) return error.Step5VisionOperand;
     const cfg = try rope2d_cfgs.get(.{
-        .engine = mlx.engine.enabled,
         .b = b,
         .n = n,
         .h = h,
@@ -284,61 +261,36 @@ pub fn splitQkvRope2dGpu(
         .dt = dt,
     }, buildRope2d);
     const mv = [_]i32{ b, n, grid_w };
-    const meta = try mlx.newData(&mv, &.{3}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
-    const inputs = [_]Arr{ qkv, inv_freq, meta };
-    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var outputs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, try getRope2dKernel(), iv, cfg, s));
-    var q = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(q);
-    var k = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(k);
-    var v = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(v);
-    try mlx.check(mlx.mlx_vector_array_get(&q, outputs, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&k, outputs, 1));
-    try mlx.check(mlx.mlx_vector_array_get(&v, outputs, 2));
-    return .{ .q = q, .k = k, .v = v };
+    const meta = try api.newData(&mv, &.{3}, .int32);
+    defer api.free(meta);
+    const out = try api.launch3(try getRope2dKernel(), &.{ qkv, inv_freq, meta }, cfg);
+    return .{ .q = out[0], .k = out[1], .v = out[2] };
 }
 
-pub fn quickGeluGpu(s: mlx.mlx_stream, x: Arr) !Arr {
-    const dt = mlx.mlx_array_dtype(x);
+pub fn quickGeluGpu(_: api.Stream, x: Arr) !Arr {
+    const dt = api.dtype(x);
     if (dt != .bfloat16 and dt != .float32) return error.Step5VisionOperand;
-    const shape = mlx.getShape(x);
-    const total: c_int = @intCast(mlx.mlx_array_size(x));
+    const shape = api.getShape(x);
+    const total: c_int = @intCast(api.size(x));
     const tg: c_int = 256;
     const gx = @divFloor(total + tg - 1, tg) * tg;
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, shape.ptr, shape.len, dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    var cfg: api.KernelConfig = .{};
+    try cfg.addOutput(shape, dt);
+    cfg.grid = .{ gx, 1, 1 };
+    cfg.group = .{ tg, 1, 1 };
+    try cfg.addTemplate("T", .{ .dtype = dt });
     const mv = [_]i32{total};
-    const meta = try mlx.newData(&mv, &.{1}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
-    const inputs = [_]Arr{ x, meta };
-    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var outputs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, try getQuickGeluKernel(), iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
-    return out;
+    const meta = try api.newData(&mv, &.{1}, .int32);
+    defer api.free(meta);
+    return api.launch1(try getQuickGeluKernel(), &.{ x, meta }, &cfg);
 }
 
 const Im2colKey = struct {
-    engine: bool,
     b: c_int,
     h_in: c_int,
     w_in: c_int,
     c: c_int,
-    dt: mlx.mlx_dtype,
+    dt: api.Dtype,
 };
 var im2col_cfgs: Kcfg.Cache(Im2colKey) = .{};
 
@@ -349,33 +301,24 @@ fn buildIm2col(k: Im2colKey) !Kcfg.Config {
     const cols = k.c * 9;
     const tg: c_int = 256;
     const gx = @divFloor(cols + tg - 1, tg) * tg;
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, cols }, 2, k.dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", k.dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "C", k.c));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ rows, cols }, k.dt);
+    cfg.grid = .{ gx, rows, 1 };
+    cfg.group = .{ tg, 1, 1 };
+    try cfg.addTemplate("T", .{ .dtype = k.dt });
+    try cfg.addTemplate("C", .{ .int = k.c });
     return cfg;
 }
 
-pub fn im2col3x3S2P1Gpu(s: mlx.mlx_stream, x_nhwc: Arr, b: c_int, h_in: c_int, w_in: c_int, c: c_int) !Arr {
-    const dt = mlx.mlx_array_dtype(x_nhwc);
+pub fn im2col3x3S2P1Gpu(_: api.Stream, x_nhwc: Arr, b: c_int, h_in: c_int, w_in: c_int, c: c_int) !Arr {
+    const dt = api.dtype(x_nhwc);
     if (dt != .bfloat16 and dt != .float32) return error.Step5VisionOperand;
-    const cfg = try im2col_cfgs.get(.{ .engine = mlx.engine.enabled, .b = b, .h_in = h_in, .w_in = w_in, .c = c, .dt = dt }, buildIm2col);
+    const cfg = try im2col_cfgs.get(.{ .b = b, .h_in = h_in, .w_in = w_in, .c = c, .dt = dt }, buildIm2col);
     const mv = [_]i32{ b, h_in, w_in };
-    const meta = try mlx.newData(&mv, &.{3}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
-    const inputs = [_]Arr{ x_nhwc, meta };
-    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var outputs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, try getIm2colKernel(), iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
-    return out;
+    const meta = try api.newData(&mv, &.{3}, .int32);
+    defer api.free(meta);
+    return api.launch1(try getIm2colKernel(), &.{ x_nhwc, meta }, cfg);
 }
 
 // ── Tower Structures & Loader ────────────────────────────────────────────────────────────────────
@@ -466,8 +409,8 @@ pub const Tower = struct {
             const exp = @as(f64, @floatFromInt(2 * j)) / @as(f64, @floatFromInt(half_hd));
             inv_host[j] = @floatCast(1.0 / std.math.pow(f64, v.rope_theta, exp));
         }
-        const inv_freq = try mlx.newData(inv_host.ptr, &[_]c_int{@intCast(quarter)}, .float32);
-        errdefer _ = mlx.mlx_array_free(inv_freq);
+        const inv_freq = try api.newData(inv_host.ptr, &.{@intCast(quarter)}, .float32);
+        errdefer api.free(inv_freq);
 
         return .{
             .gpa = gpa,
@@ -491,7 +434,7 @@ pub const Tower = struct {
     }
 
     pub fn deinit(self: *Tower) void {
-        _ = mlx.mlx_array_free(self.inv_freq);
+        api.free(self.inv_freq);
         self.gpa.free(self.blocks);
     }
 
@@ -499,7 +442,7 @@ pub const Tower = struct {
     /// `vision_model` -> `vit_downsampler1` -> `vit_downsampler2` -> `vit_large_projector`.
     /// Returns `[B, H2 * W2, out_hidden]` BF16.
     pub fn encodeImages(self: *const Tower, o: *Ops, pixel_values: Arr, stages: ?*Stages) !Arr {
-        const ps = mlx.getShape(pixel_values);
+        const ps = api.getShape(pixel_values);
         if (ps.len != 4 or ps[0] <= 0 or ps[1] != @as(c_int, @intCast(self.v.num_channels))) return error.Step5VisionShape;
         const b = ps[0];
         const height = ps[2];
@@ -600,12 +543,8 @@ pub const Tower = struct {
         const c: usize = self.v.num_channels;
         const need = c * h * w * @sizeOf(f32);
         if (pixels.len != need) return error.Step5VisionShape;
-        const pv = blk: {
-            const scope = mlx.engine.enter(o.s);
-            defer scope.end();
-            break :blk try mlx.newData(pixels.ptr, &[_]c_int{ 1, @intCast(c), @intCast(h), @intCast(w) }, .float32);
-        };
-        defer _ = mlx.mlx_array_free(pv);
+        const pv = try api.newData(pixels.ptr, &.{ 1, @intCast(c), @intCast(h), @intCast(w) }, .float32);
+        defer api.free(pv);
         return self.encodeImages(o, pv, null);
     }
 
@@ -645,7 +584,7 @@ pub const Tower = struct {
         else
             null;
         const key = try warmMarkerKey(v, affine_q, &key_buf);
-        if (mlx.engine.pipeline_registry.takeMarker(key)) {
+        if (api.engine.pipeline_registry.takeMarker(key)) {
             @import("../log.zig").info("[vision] engine tower: pipelines made from the manifest, no warm\n", .{});
             return;
         }
@@ -653,10 +592,10 @@ pub const Tower = struct {
         defer making.end();
         const io_util = @import("../io_util.zig");
         var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
-        const made_before = mlx.engine.pipelinesMade().count;
+        const made_before = api.engine.pipelinesMade().count;
         var one = self.*;
         one.blocks = self.blocks[0..1];
-        const es = mlx.engine.stream();
+        const es = api.stream();
         const crop_grid = cropGrid(base);
         var grids: [2]u32 = .{ base, crop_grid };
         const n_grids: usize = if (crop_grid != base and crop_grid > 0) 2 else 1;
@@ -666,15 +605,15 @@ pub const Tower = struct {
             const zeros = try self.gpa.alloc(f32, n_floats);
             defer self.gpa.free(zeros);
             @memset(zeros, 0);
-            mlx.engine.room(&.{n_floats * @sizeOf(f32)});
+            api.engine.room(&.{n_floats * @sizeOf(f32)});
             var o: Ops = .{ .s = es };
             defer o.deinit();
             const out = try one.encodeHost(&o, std.mem.sliceAsBytes(zeros), g, g);
-            try mlx.check(mlx.mlx_array_eval(out));
+            try api.eval(out);
         }
-        mlx.engine.trim();
-        @import("../log.zig").info("[vision] step5 engine tower warmed: {d} pipelines, {d} ms\n", .{ mlx.engine.pipelinesMade().count - made_before, clock.read() / std.time.ns_per_ms });
-        mlx.engine.pipeline_registry.recordMarker("vision tower", key);
+        api.engine.trim();
+        @import("../log.zig").info("[vision] step5 engine tower warmed: {d} pipelines, {d} ms\n", .{ api.engine.pipelinesMade().count - made_before, clock.read() / std.time.ns_per_ms });
+        api.engine.pipeline_registry.recordMarker("vision tower", key);
         @import("../arch/cooler_pipelines.zig").rewriteLate();
     }
 
@@ -687,7 +626,7 @@ pub const Tower = struct {
         crop_pixels: ?Arr,
         num_patches: ?[]const u32,
     ) !Arr {
-        const ov_shape = mlx.getShape(overview_pixels);
+        const ov_shape = api.getShape(overview_pixels);
         const n_ov: usize = @intCast(ov_shape[0]);
         if (num_patches) |np| if (np.len != n_ov) return error.Step5VisionShape;
 
@@ -696,7 +635,7 @@ pub const Tower = struct {
             for (np) |c| total_crops += c;
         }
         if (crop_pixels) |cp| {
-            if (@as(usize, @intCast(mlx.getShape(cp)[0])) != total_crops) return error.Step5VisionShape;
+            if (@as(usize, @intCast(api.getShape(cp)[0])) != total_crops) return error.Step5VisionShape;
         } else if (total_crops != 0) {
             return error.Step5VisionShape;
         }
@@ -712,12 +651,12 @@ pub const Tower = struct {
             const count: c_int = if (num_patches) |np| @intCast(np[i]) else 0;
             if (count > 0) {
                 const c_slice = try o.slice(crops.?, 0, offset, offset + count);
-                const cs = mlx.getShape(c_slice);
+                const cs = api.getShape(c_slice);
                 try parts.append(self.gpa, try o.reshape(c_slice, &.{ cs[0] * cs[1], out_h }));
                 offset += count;
             }
             const ov_i = try o.slice(overview, 0, @intCast(i), @intCast(i + 1));
-            const os = mlx.getShape(ov_i);
+            const os = api.getShape(ov_i);
             try parts.append(self.gpa, try o.reshape(ov_i, &.{ os[1], out_h }));
         }
         if (parts.items.len == 1) return parts.items[0];
@@ -737,7 +676,7 @@ pub const Tower = struct {
         const d: c_int = @intCast(self.v.width);
         const h: c_int = @intCast(self.v.heads);
         const hd: c_int = @intCast(self.v.headDim());
-        const use_gpu = kernels_on and mlx.streamIsGpu(o.s);
+        const use_gpu = kernels_on and api.streamIsGpu(o.s);
 
         // Attention sublayer.
         const h1 = try o.layerNorm(x, blk.ln1_w, blk.ln1_b, self.v.layer_norm_eps);
@@ -838,10 +777,10 @@ pub const Tower = struct {
 
         try fillAbsPosembGrid(self.gpa, base, gh, gw, idx00, idx01, idx10, idx11, w00, w01, w10, w11);
         const n_c: c_int = @intCast(n_dst);
-        const t00 = try o.binary(.mul, try o.take(pos_f32, try o.own(try mlx.newData(idx00.ptr, &[_]c_int{n_c}, .uint32)), 0), try o.own(try mlx.newData(w00.ptr, &[_]c_int{ n_c, 1 }, .float32)));
-        const t01 = try o.binary(.mul, try o.take(pos_f32, try o.own(try mlx.newData(idx01.ptr, &[_]c_int{n_c}, .uint32)), 0), try o.own(try mlx.newData(w01.ptr, &[_]c_int{ n_c, 1 }, .float32)));
-        const t10 = try o.binary(.mul, try o.take(pos_f32, try o.own(try mlx.newData(idx10.ptr, &[_]c_int{n_c}, .uint32)), 0), try o.own(try mlx.newData(w10.ptr, &[_]c_int{ n_c, 1 }, .float32)));
-        const t11 = try o.binary(.mul, try o.take(pos_f32, try o.own(try mlx.newData(idx11.ptr, &[_]c_int{n_c}, .uint32)), 0), try o.own(try mlx.newData(w11.ptr, &[_]c_int{ n_c, 1 }, .float32)));
+        const t00 = try o.binary(.mul, try o.take(pos_f32, try o.own(try api.newData(idx00.ptr, &.{n_c}, .uint32)), 0), try o.own(try api.newData(w00.ptr, &.{ n_c, 1 }, .float32)));
+        const t01 = try o.binary(.mul, try o.take(pos_f32, try o.own(try api.newData(idx01.ptr, &.{n_c}, .uint32)), 0), try o.own(try api.newData(w01.ptr, &.{ n_c, 1 }, .float32)));
+        const t10 = try o.binary(.mul, try o.take(pos_f32, try o.own(try api.newData(idx10.ptr, &.{n_c}, .uint32)), 0), try o.own(try api.newData(w10.ptr, &.{ n_c, 1 }, .float32)));
+        const t11 = try o.binary(.mul, try o.take(pos_f32, try o.own(try api.newData(idx11.ptr, &.{n_c}, .uint32)), 0), try o.own(try api.newData(w11.ptr, &.{ n_c, 1 }, .float32)));
         var resampled = try o.cast(try o.binary(.add, try o.binary(.add, t00, t01), try o.binary(.add, t10, t11)), .bfloat16);
         if (self.v.use_cls_token) {
             const cls_pos = try o.slice(pos_table, 0, 0, 1);
@@ -943,7 +882,7 @@ pub const Tower = struct {
         c_in: c_int,
         c_out: c_int,
     ) !Arr {
-        const use_gpu = kernels_on and mlx.streamIsGpu(o.s);
+        const use_gpu = kernels_on and api.streamIsGpu(o.s);
         const h_out = @divFloor(h_in + 1, 2);
         const w_out = @divFloor(w_in + 1, 2);
         const cols = if (use_gpu)
@@ -990,7 +929,7 @@ pub const Tower = struct {
                     }
                 }
             }
-            const gathered = try o.take(flat, try o.own(try mlx.newData(idx.ptr, &[_]c_int{@intCast(rows)}, .uint32)), 0);
+            const gathered = try o.take(flat, try o.own(try api.newData(idx.ptr, &.{@intCast(rows)}, .uint32)), 0);
             tap_cols[k] = try o.reshape(gathered, &.{ @intCast(rows), c_in, 1 });
         }
         return o.reshape(try o.concat(&tap_cols, 2), &.{ @intCast(rows), c_in * 9 });
@@ -1049,8 +988,8 @@ pub const Tower = struct {
                 }
             }
         }
-        const cf = try o.cast(try o.own(try mlx.newData(cos_host.ptr, &[_]c_int{ 1, 1, n_seq, hd }, .float32)), .bfloat16);
-        const sf = try o.cast(try o.own(try mlx.newData(sin_host.ptr, &[_]c_int{ 1, 1, n_seq, hd }, .float32)), .bfloat16);
+        const cf = try o.cast(try o.own(try api.newData(cos_host.ptr, &.{ 1, 1, n_seq, hd }, .float32)), .bfloat16);
+        const sf = try o.cast(try o.own(try api.newData(sin_host.ptr, &.{ 1, 1, n_seq, hd }, .float32)), .bfloat16);
         q = try applyInterleavedRopeRef(o, q, cf, sf);
         k = try applyInterleavedRopeRef(o, k, cf, sf);
         return .{ .q = q, .k = k, .v = v_arr };
@@ -1065,7 +1004,7 @@ fn bf16Round(x: f32) f32 {
 }
 
 fn applyInterleavedRopeRef(o: *Ops, x: Arr, cf: Arr, sf: Arr) !Arr {
-    const s = mlx.getShape(x);
+    const s = api.getShape(x);
     const pairs = try o.reshape(x, &.{ s[0], s[1], s[2], @divExact(s[3], 2), 2 });
     const x1 = try o.slice(pairs, 4, 0, 1);
     const x2 = try o.slice(pairs, 4, 1, 2);
@@ -1075,27 +1014,15 @@ fn applyInterleavedRopeRef(o: *Ops, x: Arr, cf: Arr, sf: Arr) !Arr {
 }
 
 fn quickGeluRef(o: *Ops, x: Arr) !Arr {
-    const k = try o.scalar(1.702, mlx.mlx_array_dtype(x));
+    const k = try o.scalar(1.702, api.dtype(x));
     return o.binary(.mul, x, try o.unary(.sigmoid, try o.binary(.mul, k, x)));
 }
 
 fn applyLinear(o: *Ops, x: Arr, lin: Lin, bias: ?Arr) !Arr {
-    const prod = if (lin.affine) |q| blk: {
-        const out = try o.slot();
-        try mlx.check(mlx.mlx_quantized_matmul(
-            out,
-            x,
-            lin.w,
-            q.scales,
-            q.biases,
-            true,
-            mlx.mlx_optional_int.some(@intCast(q.group)),
-            mlx.mlx_optional_int.some(@intCast(q.bits)),
-            "affine",
-            o.s,
-        ));
-        break :blk out.*;
-    } else try o.binary(.mm, x, try o.transpose(lin.w, &.{ 1, 0 }));
+    const prod = if (lin.affine) |q|
+        try o.own(try api.quantizedMatmul(x, lin.w, q.scales, q.biases, true, q.group, q.bits, .affine))
+    else
+        try o.binary(.mm, x, try o.transpose(lin.w, &.{ 1, 0 }));
     return if (bias) |b| o.binary(.add, prod, b) else prod;
 }
 
@@ -1135,7 +1062,7 @@ fn loadMatrix(v: step5_config.VisionConfig, w: *const model_weights.Weights, com
 fn putDummyWeight(w: *model_weights.Weights, name: []const u8) !void {
     try w.map.ensureUnusedCapacity(1);
     const key = try w.allocator.dupe(u8, name);
-    w.map.putAssumeCapacity(key, mlx.mlx_array_new());
+    w.map.putAssumeCapacity(key, api.empty());
 }
 
 fn buildDummyVisionWeights(allocator: std.mem.Allocator, v: step5_config.VisionConfig, include_ls: bool, include_affine: bool) !model_weights.Weights {
