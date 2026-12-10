@@ -18,8 +18,6 @@ const recipe_env = [_][*:0]const u8{
     "SUSHI_DSV41_DSPARK_EXACT",
     "SUSHI_DSV41_DSPARK_ROWS",
     "SUSHI_DSV41_HEAD_ROWS",
-    "SUSHI_DSV41_NO_DECODE_ENGRAM_AHEAD",
-    "SUSHI_DSV41_ENGRAM_REUSE",
     "SUSHI_DSV41_STQ_ROUTER_SCALE",
     "SUSHI_DSV41_CAPTURE_LEAN",
     "SUSHI_LOOP_LIVE",
@@ -47,8 +45,6 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         .{ "o lora", c.o_lora },
         .{ "o groups", c.o_groups },
         .{ "window", c.window },
-        .{ "context", c.max_pos },
-        .{ "yarn", @bitCast(c.yarn_factor) },
         .{ "experts", c.experts },
         .{ "top k", c.top_k },
         .{ "moe inter", c.moe_inter },
@@ -90,8 +86,6 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         .{ "rate groups", @max(c.rate_groups, config.expert_rate_groups) },
         .{ "streamed", @intFromBool(config.expert_streaming) },
         .{ "resident", @intFromBool(config.expert_resident) },
-        .{ "dropped experts", config.drop_expert },
-        .{ "start width", config.prefillStartWidth() },
         .{ "has vision", @intFromBool(c.vision != null) },
     }) |f| d.addInt(f[0], f[1]);
     d.add("ratios", c.ratios[0..@min(c.layers, c.ratios.len)]);
@@ -113,9 +107,8 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
     if (config.loop.spec.isRequested() or config.loop.active) {
         const eff_depth: u32 = if (config.loop.active or config.loop.probed) config.loop.depth else (config.loop.spec.depth orelse 0);
         d.addInt("loop active", 1);
-        d.addInt("loop depth", eff_depth);
+        if (eff_depth >= 2) d.addInt("loop multi pass", 1);
         d.addInt("loop trained passes", config.loop.trained_passes);
-        d.addInt("loop cd armed", @intFromBool(config.loop.cd_omega != 0 or config.loop.spec.cd_omega != 0));
         if (config.loop.folded_rate_n != 0) d.addInt("loop folded rate n", config.loop.folded_rate_n);
         if (config.drafterOn() and config.loop.folded_dspark_rate_n != 0) {
             d.addInt("loop folded dspark rate n", config.loop.folded_dspark_rate_n);
@@ -130,7 +123,6 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         if (!@import("../tp.zig").on() and eff_depth >= 3 and early_exit_active) d.addInt("loop early exit", 1);
         const rw = dsv41_loop.ringWindow();
         if (rw != 0) d.addInt("loop ring window", rw);
-        if (config.loop.spec.dir) |dir| d.add("loop dir", dir);
     }
     shared.addRecipeEnv(&d);
     return d.hex();
@@ -458,7 +450,8 @@ test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expe
 
     var dropped = base;
     dropped.drop_expert = 4;
-    try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&dropped)));
+    // Non-shader runtime knobs (`drop_expert`, `max_pos`, `yarn_factor`, `prefillStartWidth`) share compiled MSL kernels.
+    try testing.expectEqualSlices(u8, &s0, &arch.coolerPipelineScope(&dropped));
 
     var pack_order = base;
     pack_order.expert_tile_order = .pack;
@@ -542,4 +535,61 @@ test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expe
     loop_drm.loop.delta_rms_match = true;
     const s_loop_true = arch.coolerPipelineScope(&loop_drm);
     try testing.expect(!std.mem.eql(u8, &s_loop_false, &s_loop_true));
+
+    // Multi-pass loop (`depth >= 2`) compiles windowed-indexer pipelines skipped at `depth == 1`,
+    // so `depth == 1` MUST isolate from `depth >= 2`, while `depth == 2`, `3`, `4` share one scope.
+    var loop_d1 = loop_base;
+    loop_d1.loop.depth = 1;
+    loop_d1.loop.spec.depth = 1;
+    try testing.expect(!std.mem.eql(u8, &s_loop_false, &arch.coolerPipelineScope(&loop_d1)));
+
+    var loop_d2_same = loop_base;
+    loop_d2_same.loop.depth = 2;
+    loop_d2_same.loop.spec.depth = 2;
+    try testing.expectEqualSlices(u8, &s_loop_false, &arch.coolerPipelineScope(&loop_d2_same));
+
+    // Non-shader runtime knobs (`max_pos`, `yarn_factor`, `prefillStartWidth`, `loop.depth >= 2`, `loop.cd_omega`, `loop.spec.dir`)
+    // share the exact same `coolerPipelineScope`.
+    var runtime_tweak = loop_base;
+    runtime_tweak.dsv41.?.max_pos = base.dsv41.?.max_pos / 2;
+    runtime_tweak.dsv41.?.yarn_factor = 4.0;
+    runtime_tweak.drop_expert = 8;
+    runtime_tweak.loop.depth = 4;
+    runtime_tweak.loop.spec.depth = 4;
+    runtime_tweak.loop.cd_omega = 0.35;
+    runtime_tweak.loop.spec.cd_omega = 0.35;
+    runtime_tweak.loop.spec.dir = "/alt/loop/path";
+    try testing.expectEqualSlices(u8, &s_loop_false, &arch.coolerPipelineScope(&runtime_tweak));
+}
+
+test "dsv41 setSeats: resizes idle seats in place and refuses when held or parked" {
+    var m: dsv41_model.Model = undefined;
+    m.gpa = testing.allocator;
+    m.seats = &.{};
+    defer if (m.seats.len > 0) testing.allocator.free(m.seats);
+
+    // Initial allocation, grow in place, idempotent same-size call, and shrink in place while idle.
+    try dsv41_model.setSeats(&m, 2);
+    try testing.expectEqual(@as(usize, 2), m.seats.len);
+    try dsv41_model.setSeats(&m, 4);
+    try testing.expectEqual(@as(usize, 4), m.seats.len);
+    try dsv41_model.setSeats(&m, 4);
+    try testing.expectEqual(@as(usize, 4), m.seats.len);
+    try dsv41_model.setSeats(&m, 2);
+    try testing.expectEqual(@as(usize, 2), m.seats.len);
+    for (m.seats, 0..) |*seat, i| try testing.expectEqual(@as(?u8, @intCast(i)), seat.req.seat);
+
+    // Held seat refuses live resize without corrupting existing seats.
+    var dummy_req: dsv41_model.Request = .{};
+    m.seats[0].holder = &dummy_req;
+    try testing.expectError(error.Dsv41SeatsInUse, dsv41_model.setSeats(&m, 3));
+    try testing.expectEqual(@as(usize, 2), m.seats.len);
+    m.seats[0].holder = null;
+
+    // Parked live state refuses live resize.
+    const parked_state: @TypeOf(m.seats[1].req.state.?) = undefined;
+    m.seats[1].req.state = parked_state;
+    try testing.expectError(error.Dsv41SeatsInUse, dsv41_model.setSeats(&m, 3));
+    try testing.expectEqual(@as(usize, 2), m.seats.len);
+    m.seats[1].req.state = null;
 }

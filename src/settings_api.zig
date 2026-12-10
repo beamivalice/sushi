@@ -18,6 +18,13 @@ const http_conn = @import("http_conn.zig");
 const bills_policy = @import("billing/policy.zig");
 const server_state = @import("server_state.zig");
 const arch_flags = @import("arch/flags.zig");
+const arch_handle = @import("arch/handle.zig");
+const bills_ledger = @import("billing/ledger_plan.zig");
+const static_bill = @import("billing/static_bill.zig");
+const prefix_attach = @import("model_load/prefix_attach.zig");
+const prefix_cache_mod = @import("prefix_cache.zig");
+const kv_disk_cache = @import("kv_disk_cache.zig");
+const trunk_mod = @import("trunk.zig");
 const model_discovery = @import("model_discovery.zig");
 const expert_quant = @import("expert_quant.zig");
 const model_mod = @import("model.zig");
@@ -204,6 +211,7 @@ fn writeSpec(jw: *JsonWriter, spec: model_settings.KeySpec) !void {
     try jw.beginObject();
     try jw.fieldStr("name", spec.name);
     try jw.fieldStr("type", @tagName(spec.kind));
+    if (!spec.reaches_load) try jw.fieldBool("reaches_load", false);
     switch (spec.kind) {
         .int, .number => {
             try jw.fieldFloat("min", spec.min);
@@ -1165,8 +1173,8 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    const response = try json_text.writeAllocating(&out, .{ plan, messages, live.model_disk_resized, model_loaded }, struct {
-        fn build(jw: *JsonWriter, p: Plan, msgs: []const []const u8, disk_resized: bool, loaded: bool) std.Io.Writer.Error!void {
+    const response = try json_text.writeAllocating(&out, .{ plan, messages, live.model_apply, model_loaded }, struct {
+        fn build(jw: *JsonWriter, p: Plan, msgs: []const []const u8, model_apply: LiveModelApply, loaded: bool) std.Io.Writer.Error!void {
             try jw.beginObject();
             try jw.fieldBool("ok", true);
             try jw.beginObjectField("applied");
@@ -1174,12 +1182,16 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
             if (p.hasBoard()) try jw.fieldStr("board", boardMessage(&model_settings.launch_locks, p));
             if (p.namesEffort()) try jw.fieldStr("effort", effortMessage(effort_mod.think_effort_flag, p.effort));
             if (p.model_edits.len > 0) {
-                const model_msg = if (disk_resized)
-                    (if (p.model_edits.len == 1) "applied to the running tier" else "saved; the SSD cache resized now, other settings apply after a reload")
-                else if (loaded)
-                    "saved; the loaded model uses it after a reload"
+                const model_msg = if (!loaded)
+                    "saved; applies at the model's next load"
+                else if (model_apply.applied_count >= p.model_edits.len)
+                    (if (model_apply.disk_resized and p.model_edits.len == 1) "applied to the running tier" else "applied to the running model")
+                else if (model_apply.disk_resized and model_apply.applied_count == 1)
+                    "saved; the SSD cache resized now, other settings apply after a reload"
+                else if (model_apply.applied_count > 0)
+                    "saved; live settings applied now, other settings apply after a reload"
                 else
-                    "saved; applies at the model's next load";
+                    "saved; the loaded model uses it after a reload";
                 try jw.fieldStr("model", model_msg);
             }
             try jw.endObject();
@@ -1190,6 +1202,11 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
     try http_conn.sendResponse(stream, "200 OK", "application/json", response);
 }
 
+pub const LiveModelApply = struct {
+    applied_count: usize = 0,
+    disk_resized: bool = false,
+};
+
 /// What a save reaches beyond its own file: the scheduler's SSD tiers and model rescan, and the registry's stored load
 /// failures. `Live` is the running server's; a test stands in its own.
 const Live = struct {
@@ -1198,7 +1215,7 @@ const Live = struct {
     path: []const u8,
     /// The entry the request resolved: a save reaches it with no second lookup by path.
     model: ?*model_registry_mod.LoadedModel,
-    model_disk_resized: bool = false,
+    model_apply: LiveModelApply = .{},
 
     fn write(self: *Live, arena: std.mem.Allocator, sections: []const model_settings.SectionEdits) !void {
         return model_settings.writeSectionsLocked(arena, self.io, self.path, sections);
@@ -1217,7 +1234,18 @@ const Live = struct {
     }
 
     fn modelCacheBudget(self: *Live, value: ?std.json.Value) void {
-        if (self.model) |entry| self.model_disk_resized = applyModelCacheBudget(self.sch, entry, value);
+        if (self.model) |entry| {
+            const resized = applyModelCacheBudget(self.sch, entry, value);
+            if (resized) {
+                self.model_apply.disk_resized = true;
+                self.model_apply.applied_count += 1;
+            }
+        }
+    }
+
+    fn applyModelEdits(self: *Live, edits: []const Edit) void {
+        const entry = self.model orelse return;
+        self.model_apply = applyModelEditsLive(self.sch, entry, edits);
     }
 
     fn modelsDir(self: *Live, arena: std.mem.Allocator) []const u8 {
@@ -1346,10 +1374,14 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
     } else {
         for (plan.board_edits) |e| applyBoardEdit(io, e);
     }
-    for (plan.model_edits) |e| {
-        if (std.mem.eql(u8, e.key, "prefix_cache_disk_gb")) {
-            host.modelCacheBudget(e.value);
-            break;
+    if (plan.model_edits.len > 0) {
+        if (comptime @hasDecl(@TypeOf(host.*), "applyModelEdits")) {
+            host.applyModelEdits(plan.model_edits);
+        } else for (plan.model_edits) |e| {
+            if (std.mem.eql(u8, e.key, "prefix_cache_disk_gb")) {
+                host.modelCacheBudget(e.value);
+                break;
+            }
         }
     }
     for (effort_mod.families) |f| {
@@ -1500,6 +1532,484 @@ fn applyModelCacheBudget(sch: *@import("scheduler.zig").Scheduler, entry: *model
         orig_cfg.?.prefix_cache.setModelDiskGb(model_gb);
     }
     return true;
+}
+
+/// Applies one or more saved per-model settings directly to a live `LoadedModel` on the inference thread
+/// (caller must hold `registry.mutex` or ensure exclusive access to `entry`). Returns how many edits
+/// applied live without requiring a model reload, plus any detached `DiskTier` to deinit outside locks.
+pub const EntryReconfigResult = struct {
+    applied: usize = 0,
+    detached_disk: ?kv_disk_cache.DiskTier = null,
+};
+
+fn isLocked(locks: *const model_settings.LaunchLocks, key: []const u8) bool {
+    return if (locks.model(key)) |l| l.set else false;
+}
+
+/// Pure, inference-thread-safe hot-reconfig engine over a ready `LoadedModel`.
+/// Never corrupts live inference state: structural knobs require `entry.refcount == 0`,
+/// Cooler-planned envelopes never exceed recorded reach/host-ring bounds, and unsupported
+/// transitions return unapplied so `loaded_with` honestly reports `needsReload = true`.
+pub fn applyModelEditsOnEntry(
+    allocator: std.mem.Allocator,
+    entry: *model_registry_mod.LoadedModel,
+    edits: []const Edit,
+    locks: *const model_settings.LaunchLocks,
+) EntryReconfigResult {
+    var out: EntryReconfigResult = .{};
+    if (entry.state != .ready) return out;
+    const c = entry.config orelse return out;
+    const xfm: ?*trunk_mod.Trunk = if (entry.handle) |h| arch_handle.trunk(h) else null;
+    const idle = entry.refcount.load(.acquire) == 0;
+    // Non-atomic `entry.config` / `xfm.config` fields are read locklessly by in-flight HTTP handlers
+    // holding a refcount (`refcount > 0`); refuse live config mutations until the model is idle.
+    if (!idle) return out;
+    const eql = std.mem.eql;
+
+    // Group loop runtime edits (`loop_depth`, `loop_cd_omega`, `loop_cd_ref`, `loop_exit_cos`) so a combined
+    // save validates and applies atomically in one `reconfigLoopParams` call.
+    var loop_edit_count: usize = 0;
+    var next_loop_depth: ?u32 = c.overrides.loop_depth;
+    var next_loop_omega: ?f64 = c.overrides.loop_cd_omega;
+    var next_loop_ref: ?loop_spec.CdRef = c.overrides.loop_cd_ref;
+    var next_loop_exit: ?f64 = c.overrides.loop_exit_cos;
+    var loop_blocked_by_lock = false;
+
+    for (edits) |e| {
+        if (eql(u8, e.key, "preserve_thinking")) {
+            if (isLocked(locks, e.key)) continue;
+            const val: ?bool = if (e.value) |v| v.bool else null;
+            c.overrides.preserve_thinking = val;
+            if (xfm) |x| x.config.overrides.preserve_thinking = val;
+            out.applied += 1;
+        } else if (eql(u8, e.key, "max_tokens")) {
+            if (isLocked(locks, e.key)) continue;
+            const val: ?u32 = if (e.value) |v| std.math.cast(u32, v.integer) else null;
+            c.overrides.max_tokens = val;
+            if (xfm) |x| x.config.overrides.max_tokens = val;
+            out.applied += 1;
+        } else if (eql(u8, e.key, "max_kv_tokens")) {
+            if (isLocked(locks, e.key)) continue;
+            const val: ?u64 = if (e.value) |v| std.math.cast(u64, v.integer) else null;
+            const cap = val orelse 0;
+            if (c.overrides.ctx > 0 and cap > 0 and c.overrides.ctx > cap) continue;
+            c.overrides.max_kv_tokens = val;
+            c.max_kv_tokens = cap;
+            if (c.pinned_context > 0 and cap > 0 and c.pinned_context > cap) {
+                c.pinned_context = @intCast(@min(cap, std.math.maxInt(u32)));
+            }
+            if (xfm) |x| {
+                x.config.overrides.max_kv_tokens = val;
+                x.config.max_kv_tokens = cap;
+                x.config.pinned_context = c.pinned_context;
+            }
+            if (c.static_ledger) |l| if (l.terms) |terms| {
+                const model_bill = l.model_bill_bytes.load(.acquire);
+                const budget = l.budget();
+                const sc = static_bill.sealContext(c, budget -| model_bill, terms);
+                if (sc.ctx.tokens > 0 and sc.ctx.tokens <= sc.fits) {
+                    l.context.store(sc.fits, .release);
+                    const floor = static_bill.sealFloorBytes(c, budget, model_bill, terms, sc.ctx.tokens);
+                    l.sealFloor(model_bill, sc.ctx.tokens, sc.window, floor);
+                }
+            };
+            out.applied += 1;
+        } else if (eql(u8, e.key, "ctx_size")) {
+            if (isLocked(locks, e.key) or !idle) continue;
+            const new_ctx: u32 = if (e.value) |v| (std.math.cast(u32, v.integer) orelse continue) else 0;
+            if (c.max_kv_tokens > 0 and new_ctx > c.max_kv_tokens) continue;
+            if (c.static_ledger) |l| {
+                const terms = l.terms orelse continue;
+                const old_reach = bills_ledger.recordReach(c);
+                var probe = c.snapshot();
+                probe.overrides.ctx = new_ctx;
+                const model_bill = l.model_bill_bytes.load(.acquire);
+                const budget = l.budget();
+                const sc = static_bill.sealContext(&probe, budget -| model_bill, terms);
+                if (sc.ctx.tokens == 0 or sc.ctx.tokens > sc.fits or sc.ctx.tokens > old_reach) continue;
+                c.overrides.ctx = new_ctx;
+                if (sc.ctx.source == .auto) c.pinned_context = sc.ctx.tokens;
+                if (xfm) |x| {
+                    x.config.overrides.ctx = new_ctx;
+                    x.config.pinned_context = c.pinned_context;
+                }
+                l.context.store(sc.fits, .release);
+                const floor = static_bill.sealFloorBytes(c, budget, model_bill, terms, sc.ctx.tokens);
+                l.sealFloor(model_bill, sc.ctx.tokens, sc.window, floor);
+                out.applied += 1;
+            } else {
+                const cap = c.contextCap();
+                if (new_ctx > 0 and cap > 0 and new_ctx > cap) continue;
+                c.overrides.ctx = new_ctx;
+                if (xfm) |x| x.config.overrides.ctx = new_ctx;
+                out.applied += 1;
+            }
+        } else if (eql(u8, e.key, "prefill_chunk_max") or eql(u8, e.key, "prefill_chunk_min")) {
+            if (isLocked(locks, e.key) or !idle) continue;
+            const val: ?u32 = if (e.value) |v| blk: {
+                const text = settings_schema.chunkChoice(v) orelse break :blk null;
+                break :blk std.fmt.parseInt(u32, text, 10) catch null;
+            } else null;
+            if (e.value != null and val == null) continue;
+            var probe = c.snapshot();
+            if (eql(u8, e.key, "prefill_chunk_max")) probe.overrides.prefill_chunk_max = val else probe.overrides.prefill_chunk_min = val;
+            if (c.static_prefill_chunk != 0) {
+                const bounds = switch (settings_resolve.chunkBounds(&probe)) {
+                    .bounds => |b| b,
+                    .refused => continue,
+                };
+                const eff_max = bills_ledger.effectiveLedgerChunkMax(&probe, bounds);
+                if (c.static_prefill_chunk < bounds.min or c.static_prefill_chunk > eff_max) continue;
+            }
+            if (eql(u8, e.key, "prefill_chunk_max")) {
+                c.overrides.prefill_chunk_max = val;
+                if (xfm) |x| x.config.overrides.prefill_chunk_max = val;
+            } else {
+                c.overrides.prefill_chunk_min = val;
+                if (xfm) |x| x.config.overrides.prefill_chunk_min = val;
+            }
+            out.applied += 1;
+        } else if (eql(u8, e.key, "expert_cache_bias")) {
+            if (isLocked(locks, e.key) or !idle) continue;
+            const val: ?model_settings.ExpertCacheBias = if (e.value) |v| (model_settings.ExpertCacheBias.fromJsonValue(v) orelse continue) else null;
+            var probe = c.snapshot();
+            probe.overrides.expert_cache_bias = val;
+            const new_bias = probe.effectiveExpertCacheBias();
+            const new_label = probe.expertCacheBiasSetting().presetName();
+            const eng_opt = if (xfm) |x| x.expert_stream else null;
+            if (eng_opt) |eng| {
+                if (!eng.plan.resident) {
+                    const old_bias = eng.cache_bias;
+                    const old_label = eng.cache_bias_label;
+                    const old_bias_logged = eng.bias_logged;
+                    const has_disk = entry.prefix_cache != null and entry.prefix_cache.?.disk != null;
+                    // Preserve exact vs lossy (`-cbias`) SSD prefix cache isolation.
+                    if (has_disk and (old_bias > 0) != (new_bias > 0)) continue;
+                    // On sealed Cooler plans (`spec_fixed` / `static_ledger`), toggling `0 -> >0` requires host-ring
+                    // penalty budgeting and `spec_pen` allocation from load time; active -> active updates in ~28 us.
+                    if (old_bias == 0 and new_bias > 0) {
+                        if (c.static_ledger != null) continue;
+                        var missing_pen = false;
+                        for (eng.layers) |*layer| {
+                            if (layer.active and !layer.borrowed and layer.resident_map.ctx == null and layer.spec_fixed and layer.spec_pen.ctx == null) {
+                                missing_pen = true;
+                                break;
+                            }
+                        }
+                        if (missing_pen) continue;
+                    }
+                    eng.prefetchQuiesce();
+                    eng.cache_bias = new_bias;
+                    eng.cache_bias_label = new_label;
+                    eng.bias_logged = false;
+                    var refresh_ok = true;
+                    for (eng.layers) |*layer| {
+                        if (!layer.active or layer.borrowed or layer.resident_map.ctx != null) continue;
+                        if (layer.spec_slots.ctx != null) {
+                            layer.spec_dirty = true;
+                            layer.refreshSpec(eng.allocator, eng.s, new_bias) catch {
+                                refresh_ok = false;
+                                break;
+                            };
+                        }
+                    }
+                    if (!refresh_ok) {
+                        eng.cache_bias = old_bias;
+                        eng.cache_bias_label = old_label;
+                        eng.bias_logged = old_bias_logged;
+                        for (eng.layers) |*layer| {
+                            if (!layer.active or layer.borrowed or layer.resident_map.ctx != null) continue;
+                            if (layer.spec_slots.ctx != null) {
+                                layer.spec_dirty = true;
+                                layer.refreshSpec(eng.allocator, eng.s, old_bias) catch {};
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            c.overrides.expert_cache_bias = val;
+            if (xfm) |x| x.config.overrides.expert_cache_bias = val;
+            out.applied += 1;
+        } else if (eql(u8, e.key, "ssd_prefetch")) {
+            if (isLocked(locks, e.key) or !idle) continue;
+            const val: ?u8 = if (e.value) |v| (std.math.cast(u8, v.integer) orelse continue) else null;
+            var probe = c.snapshot();
+            probe.overrides.ssd_prefetch = val;
+            const new_pct = probe.ssdPrefetchPct();
+            const eng_opt = if (xfm) |x| x.expert_stream else null;
+            if (eng_opt) |eng| {
+                if (!eng.plan.resident) {
+                    if (new_pct == 0) {
+                        if (eng.prefetcher) |pf| {
+                            pf.stop();
+                            eng.prefetcher = null;
+                        }
+                    } else if (eng.prefetcher) |pf| {
+                        const lead: u8 = if (entry.handle) |h| arch_handle.prefetchLeadRows(h) else 0;
+                        if (lead == 0) continue;
+                        eng.prefetchQuiesce();
+                        const probe_rate = eng.probeReadRate() catch continue;
+                        if (probe_rate.max_bps <= 0) continue;
+                        const new_credit = @import("expert_stream.zig").PrefetchCredit.init(new_pct, probe_rate.max_bps, eng.prefetchTargets(lead));
+                        const io = std.Io.Threaded.global_single_threaded.io();
+                        pf.mu.lockUncancelable(io);
+                        pf.credit = new_credit;
+                        pf.mu.unlock(io);
+                    } else {
+                        // Turning `0 -> >0` requires arch-side router bias init and Cooler plan lead-row matching.
+                        continue;
+                    }
+                }
+            }
+            c.overrides.ssd_prefetch = val;
+            if (xfm) |x| x.config.overrides.ssd_prefetch = val;
+            out.applied += 1;
+        } else if (eql(u8, e.key, "prefix_cache_mem_gb")) {
+            if (isLocked(locks, e.key)) continue;
+            const tenths: ?u32 = if (e.value) |v| (model_settings.parsePrefixCacheMemJsonTenths(v) orelse continue) else null;
+            var probe = c.snapshot();
+            probe.overrides.prefix_cache_mem_tenths = tenths;
+            const ram_ask = settings_resolve.ramCacheAsk(&probe);
+            if (entry.prefix_cache) |*hc| {
+                if (hc.seats_ram_enabled) {
+                    // `seat_ram_cap == 0` means uncapped, not disabled; turning parked-seat RAM off needs reload.
+                    if (!ram_ask.enabled) continue;
+                    hc.seat_ram_cap = ram_ask.bytes;
+                    c.prefix_cache.setResolvedRamBytes(ram_ask.bytes);
+                    c.prefix_cache.setRamActive(true);
+                } else if (hc.ssd_first) {
+                    hc.ssd_idle_mem = if (ram_ask.enabled) ram_ask.bytes else 0;
+                    if (ram_ask.enabled) {
+                        c.prefix_cache.setResolvedRamBytes(ram_ask.bytes);
+                        c.prefix_cache.setRamActive(true);
+                    } else {
+                        c.prefix_cache.setRamActive(false);
+                        c.prefix_cache.clearResolvedRamBytes();
+                    }
+                } else if (ram_ask.enabled) {
+                    if (!hc.ram_enabled and !idle) continue;
+                    hc.ram_enabled = true;
+                    hc.setBudget(ram_ask.bytes);
+                    hc.setMaxEntries(prefix_attach.hotCacheMaxEntries(c, ram_ask.bytes));
+                    hc.lazy_disk_persist = prefix_cache_mod.lazyDiskPersistActive(hc.disk != null, hc.ram_enabled, hc.ssd_first);
+                    c.prefix_cache.setResolvedRamBytes(ram_ask.bytes);
+                    c.prefix_cache.setRamActive(true);
+                } else {
+                    if (!idle or hc.hasDirtyEntries()) continue;
+                    hc.invalidateAll("prefix_cache_mem_gb disabled");
+                    hc.ram_enabled = false;
+                    hc.max_kv_bytes = 0;
+                    hc.max_entries = 0;
+                    hc.lazy_disk_persist = false;
+                    c.prefix_cache.setRamActive(false);
+                    c.prefix_cache.clearResolvedRamBytes();
+                }
+                c.prefix_cache.plan.ram = ram_ask;
+                static_bill.syncParked(entry);
+            } else if (ram_ask.enabled) {
+                if (!idle or c.full_attention_interval > 0 or !prefix_cache_mod.HotPrefixCache.shouldUse(c, false)) continue;
+                entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(
+                    allocator,
+                    prefix_attach.hotCacheMaxEntries(c, ram_ask.bytes),
+                    ram_ask.bytes,
+                );
+                entry.prefix_cache.?.session_floor = if (c.static_ledger != null) c.max_concurrent else 1;
+                c.prefix_cache.plan.ram = ram_ask;
+                c.prefix_cache.setResolvedRamBytes(ram_ask.bytes);
+                c.prefix_cache.setRamActive(true);
+            } else {
+                c.prefix_cache.plan.ram = ram_ask;
+                c.prefix_cache.setRamActive(false);
+                c.prefix_cache.clearResolvedRamBytes();
+            }
+            c.overrides.prefix_cache_mem_tenths = tenths;
+            if (xfm) |x| {
+                x.config.overrides.prefix_cache_mem_tenths = tenths;
+                x.config.prefix_cache.plan.ram = c.prefix_cache.plan.ram;
+            }
+            out.applied += 1;
+        } else if (eql(u8, e.key, "prefix_cache_disk_gb")) {
+            // Positive live resize is handled before `applyModelEditsOnEntry` via `applyModelCacheBudget`;
+            // here we additionally support live `>0 -> 0` detach on idle non-SSD-first models.
+            if (isLocked(locks, e.key) or !idle) continue;
+            const model_gb: ?u32 = if (e.value) |v| std.math.cast(u32, v.integer) else null;
+            if (model_gb != @as(?u32, 0)) continue;
+            if (entry.prefix_cache) |*hc| {
+                if (hc.ssd_first) continue;
+                if (hc.disk) |d| {
+                    out.detached_disk = d;
+                    hc.disk = null;
+                    hc.lazy_disk_persist = false;
+                }
+            }
+            entry.disk_stats.publish(.{});
+            c.prefix_cache.setModelDiskGb(0);
+            c.prefix_cache.setDiskDeclined(false);
+            c.overrides.prefix_cache_disk_gb = 0;
+            if (xfm) |x| x.config.overrides.prefix_cache_disk_gb = 0;
+            out.applied += 1;
+        } else if (eql(u8, e.key, "max_concurrent")) {
+            if (isLocked(locks, e.key) or !idle) continue;
+            const val: ?u32 = if (e.value) |v| (std.math.cast(u32, v.integer) orelse continue) else null;
+            var probe = c.snapshot();
+            probe.overrides.max_concurrent = val;
+            settings_resolve.resolveConcurrency(&probe);
+            const new_conc = probe.max_concurrent;
+            if (new_conc == c.max_concurrent) {
+                c.overrides.max_concurrent = val;
+                if (xfm) |x| x.config.overrides.max_concurrent = val;
+                out.applied += 1;
+                continue;
+            }
+            // Under Cooler, crossing `1 <-> >=2` changes joined-row warm & `serves_rows` mode, requiring reload.
+            if (c.static_ledger != null and (c.max_concurrent <= 1) != (new_conc <= 1)) continue;
+            if (entry.handle) |h| {
+                if (!arch_handle.reconfigSeats(h, new_conc)) continue;
+            }
+            c.overrides.max_concurrent = val;
+            c.max_concurrent = new_conc;
+            if (xfm) |x| {
+                x.config.overrides.max_concurrent = val;
+                x.config.max_concurrent = new_conc;
+            }
+            if (entry.prefix_cache) |*hc| {
+                if (!hc.seats_ram_enabled and hc.ram_enabled) {
+                    hc.setMaxEntries(prefix_attach.hotCacheMaxEntries(c, hc.max_kv_bytes));
+                }
+                hc.session_floor = if (c.static_ledger != null) new_conc else 1;
+            }
+            if (c.static_ledger) |l| if (l.terms) |terms| {
+                const model_bill = l.model_bill_bytes.load(.acquire);
+                const served = l.served_context.load(.acquire);
+                const floor = static_bill.sealFloorBytes(c, l.budget(), model_bill, terms, served);
+                l.sealFloor(model_bill, served, l.window.load(.acquire), floor);
+            };
+            out.applied += 1;
+        } else if (eql(u8, e.key, "loop_depth")) {
+            loop_edit_count += 1;
+            if (isLocked(locks, e.key)) {
+                loop_blocked_by_lock = true;
+            } else {
+                next_loop_depth = if (e.value) |v| std.math.cast(u32, v.integer) else null;
+            }
+        } else if (eql(u8, e.key, "loop_cd_omega")) {
+            loop_edit_count += 1;
+            if (isLocked(locks, e.key)) {
+                loop_blocked_by_lock = true;
+            } else {
+                next_loop_omega = if (e.value) |v| switch (v) {
+                    .integer => |i| @as(f64, @floatFromInt(i)),
+                    .float => |f| f,
+                    else => null,
+                } else null;
+            }
+        } else if (eql(u8, e.key, "loop_cd_ref")) {
+            loop_edit_count += 1;
+            if (isLocked(locks, e.key)) {
+                loop_blocked_by_lock = true;
+            } else {
+                next_loop_ref = if (e.value) |v| (if (v == .string) std.meta.stringToEnum(loop_spec.CdRef, v.string) else null) else null;
+            }
+        } else if (eql(u8, e.key, "loop_exit_cos")) {
+            loop_edit_count += 1;
+            if (isLocked(locks, e.key)) {
+                loop_blocked_by_lock = true;
+            } else {
+                next_loop_exit = if (e.value) |v| model_settings.parseExitCosJson(v) else null;
+            }
+        }
+    }
+
+    if (loop_edit_count > 0 and !loop_blocked_by_lock and idle) {
+        const has_disk = entry.prefix_cache != null and entry.prefix_cache.?.disk != null;
+        if (!has_disk) if (entry.handle) |h| {
+            if (arch_handle.reconfigLoopParams(h, allocator, c, next_loop_depth, next_loop_omega, next_loop_ref, next_loop_exit)) {
+                if (entry.prefix_cache) |*hc| {
+                    hc.invalidateAll("loop params reconfigured");
+                    static_bill.syncParked(entry);
+                }
+                c.overrides.loop_depth = next_loop_depth;
+                c.overrides.loop_cd_omega = next_loop_omega;
+                c.overrides.loop_cd_ref = next_loop_ref;
+                c.overrides.loop_exit_cos = next_loop_exit;
+                if (xfm) |x| {
+                    x.config.overrides.loop_depth = next_loop_depth;
+                    x.config.overrides.loop_cd_omega = next_loop_omega;
+                    x.config.overrides.loop_cd_ref = next_loop_ref;
+                    x.config.overrides.loop_exit_cos = next_loop_exit;
+                }
+                out.applied += loop_edit_count;
+            }
+        };
+    }
+    return out;
+}
+
+const ReconfigWork = struct {
+    sch: *scheduler.Scheduler,
+    entry: *model_registry_mod.LoadedModel,
+    edits: []const Edit,
+    applied: usize = 0,
+    done: std.Io.Event = .unset,
+
+    fn run(ctx: *anyopaque) void {
+        const w: *ReconfigWork = @ptrCast(@alignCast(ctx));
+        var detached: ?kv_disk_cache.DiskTier = null;
+        {
+            w.sch.registry.mutex.lockUncancelable(w.sch.io);
+            defer w.sch.registry.mutex.unlock(w.sch.io);
+            if (w.entry.state == .ready and w.entry.config != null) {
+                const turn = arch_handle.turnFor(w.entry.handle, w.entry.config);
+                defer turn.end();
+                const res = applyModelEditsOnEntry(w.sch.allocator, w.entry, w.edits, &model_settings.launch_locks);
+                w.applied = res.applied;
+                detached = res.detached_disk;
+            }
+        }
+        if (detached) |*d| d.deinit();
+        w.done.set(w.sch.io);
+    }
+
+    fn cancel(ctx: *anyopaque) void {
+        const w: *ReconfigWork = @ptrCast(@alignCast(ctx));
+        w.done.set(w.sch.io);
+    }
+};
+
+fn applyModelEditsLive(sch: *scheduler.Scheduler, entry: *model_registry_mod.LoadedModel, edits: []const Edit) LiveModelApply {
+    var result: LiveModelApply = .{};
+    const is_ready = blk: {
+        sch.registry.mutex.lockUncancelable(sch.io);
+        defer sch.registry.mutex.unlock(sch.io);
+        break :blk entry.state == .ready and entry.config != null;
+    };
+    if (!is_ready) return result;
+
+    // 1. Live positive SSD tier cap resize rides the existing `prefixAdmin(.set_cap)` command path.
+    var remaining_buf: [model_settings.model_keys.len]Edit = undefined;
+    var remaining_len: usize = 0;
+    for (edits) |e| {
+        if (std.mem.eql(u8, e.key, "prefix_cache_disk_gb")) {
+            if (applyModelCacheBudget(sch, entry, e.value)) {
+                result.disk_resized = true;
+                result.applied_count += 1;
+                continue;
+            }
+        }
+        if (remaining_len < remaining_buf.len) {
+            remaining_buf[remaining_len] = e;
+            remaining_len += 1;
+        }
+    }
+    if (remaining_len == 0) return result;
+
+    // 2. Dispatch remaining zero-reload / safe in-place edits onto the settled inference thread.
+    var work: ReconfigWork = .{ .sch = sch, .entry = entry, .edits = remaining_buf[0..remaining_len] };
+    sch.postAdmin(.{ .inference_work = .{ .ctx = &work, .run = ReconfigWork.run, .cancel = ReconfigWork.cancel } }) catch return result;
+    work.done.waitUncancelable(sch.io);
+    result.applied_count += work.applied;
+    return result;
 }
 
 /// The loops read the published value before each look, so a toggle needs no restart; null (key removed) is the default, on.
@@ -4306,4 +4816,129 @@ test "settings api: saving server.board persists to file and updates live server
     try testing.expectEqual(@as(u8, 90), server_state.boardDefaultCompactPct());
     try testing.expectEqual(@as(u16, 96), server_state.boardDefaultMaxTurns());
     try testing.expectEqual(model_settings.BoardAccess.read_only, server_state.boardDefaultAccess());
+}
+
+test "settings api: writeSpec emits reaches_load=false for non-load keys and applyModelEditsOnEntry hot-swaps safely" {
+    const a = testing.allocator;
+    const io = testing.io;
+    // 1. `writeSpec` marks `.reaches_load = false` keys explicitly so WebUI `needsReload` skips them.
+    var spec_out: std.Io.Writer.Allocating = .init(a);
+    defer spec_out.deinit();
+    const spec_json = try json_text.writeAllocating(&spec_out, .{}, struct {
+        fn build(jw: *JsonWriter) std.Io.Writer.Error!void {
+            try jw.beginArray();
+            for (model_settings.model_keys) |k| try writeSpec(jw, k);
+            try jw.endArray();
+        }
+    }.build);
+    var parsed_specs = try std.json.parseFromSlice(std.json.Value, a, spec_json, .{});
+    defer parsed_specs.deinit();
+    var seen_pt = false;
+    var seen_mt = false;
+    for (parsed_specs.value.array.items) |item| {
+        const nm = item.object.get("name").?.string;
+        if (std.mem.eql(u8, nm, "preserve_thinking")) {
+            try testing.expectEqual(false, item.object.get("reaches_load").?.bool);
+            seen_pt = true;
+        } else if (std.mem.eql(u8, nm, "max_tokens")) {
+            try testing.expectEqual(false, item.object.get("reaches_load").?.bool);
+            seen_mt = true;
+        } else {
+            try testing.expect(item.object.get("reaches_load") == null);
+        }
+    }
+    try testing.expect(seen_pt and seen_mt);
+
+    // 2. Live hot-reconfig on a ready entry with static ledger + RAM prefix cache.
+    var reg = try model_registry_mod.ModelRegistry.init(a, io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "/tmp/m", 1);
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .max_position_embeddings = 65_536,
+        .max_concurrent = 2,
+        .static_prefill_chunk = 2048,
+    };
+    var ledger: @import("billing/ledger.zig").Ledger = .{};
+    ledger.setBudget(32 << 30);
+    const terms: @import("billing/ledger.zig").RequestTerms = .{ .per_token = 1024, .fixed = 64 << 20, .points = 0 };
+    ledger.terms = terms;
+    const model_bill: u64 = 16 << 30;
+    const init_sc = static_bill.sealContext(&cfg, ledger.budget() - model_bill, terms);
+    ledger.context.store(init_sc.fits, .release);
+    ledger.sealFloor(model_bill, init_sc.ctx.tokens, init_sc.window, static_bill.sealFloorBytes(&cfg, ledger.budget(), model_bill, terms, init_sc.ctx.tokens));
+    cfg.static_ledger = &ledger;
+    defer cfg.static_ledger = null;
+
+    entry.state = .ready;
+    entry.config = &cfg;
+    entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 4, 2 << 30);
+    entry.prefix_cache.?.session_floor = 2;
+    defer {
+        if (entry.prefix_cache) |*hc| hc.deinit();
+        entry.prefix_cache = null;
+        entry.config = null;
+    }
+
+    const empty_locks: model_settings.LaunchLocks = .{};
+    // Zero-reload & in-place knobs all apply immediately (`applied == 7`) and update `loadedWith`.
+    const live_edits = [_]Edit{
+        .{ .key = "preserve_thinking", .value = .{ .bool = false } },
+        .{ .key = "max_tokens", .value = .{ .integer = 4096 } },
+        .{ .key = "max_kv_tokens", .value = .{ .integer = 32768 } },
+        .{ .key = "ctx_size", .value = .{ .integer = 16384 } },
+        .{ .key = "prefill_chunk_max", .value = .{ .string = "4096" } },
+        .{ .key = "prefix_cache_mem_gb", .value = .{ .float = 1.5 } },
+        .{ .key = "max_concurrent", .value = .{ .integer = 4 } },
+    };
+    const r1 = applyModelEditsOnEntry(a, entry, &live_edits, &empty_locks);
+    try testing.expectEqual(@as(usize, live_edits.len), r1.applied);
+    try testing.expectEqual(@as(?bool, false), cfg.overrides.preserve_thinking);
+    try testing.expectEqual(@as(?u32, 4096), cfg.overrides.max_tokens);
+    try testing.expectEqual(@as(u64, 32768), cfg.max_kv_tokens);
+    try testing.expectEqual(@as(u32, 16384), cfg.overrides.ctx);
+    try testing.expectEqual(@as(u32, 16384), ledger.served_context.load(.acquire));
+    try testing.expectEqual(@as(?u32, 4096), cfg.overrides.prefill_chunk_max);
+    try testing.expectEqual(@as(?u32, 15), cfg.overrides.prefix_cache_mem_tenths);
+    try testing.expectEqual(@as(u64, 15 * (1 << 30) / 10), entry.prefix_cache.?.max_kv_bytes);
+    try testing.expectEqual(@as(u32, 4), cfg.max_concurrent);
+    try testing.expectEqual(@as(u32, 4), entry.prefix_cache.?.session_floor);
+
+    // Unsafe / cold-reload-only knobs MUST NOT claim live apply (`applied == 0`):
+    // - Cooler `max_concurrent` crossing `4 -> 1` (changes joined-row mode)
+    // - `prefill_chunk_max = 1024` excluding fixed `static_prefill_chunk = 2048`
+    // - `ctx_size = 65536` exceeding `max_kv_tokens = 32768`
+    // - Cold-reload keys `kv_quant`, `vision`, `mtp`, `yarn_factor`
+    const reload_edits = [_]Edit{
+        .{ .key = "max_concurrent", .value = .{ .integer = 1 } },
+        .{ .key = "prefill_chunk_max", .value = .{ .string = "1024" } },
+        .{ .key = "ctx_size", .value = .{ .integer = 65536 } },
+        .{ .key = "kv_quant", .value = .{ .string = "4" } },
+        .{ .key = "vision", .value = .{ .bool = false } },
+        .{ .key = "mtp", .value = .{ .bool = false } },
+        .{ .key = "yarn_factor", .value = .{ .string = "2" } },
+    };
+    const r2 = applyModelEditsOnEntry(a, entry, &reload_edits, &empty_locks);
+    try testing.expectEqual(@as(usize, 0), r2.applied);
+    try testing.expectEqual(@as(u32, 4), cfg.max_concurrent);
+    try testing.expectEqual(@as(u32, 16384), cfg.overrides.ctx);
+
+    // Busy entry (`refcount > 0`) refuses ALL non-atomic config mutations so lockless HTTP readers never race.
+    entry.refcount.store(1, .release);
+    defer entry.refcount.store(0, .release);
+    const busy_edits = [_]Edit{
+        .{ .key = "preserve_thinking", .value = .{ .bool = true } },
+        .{ .key = "max_tokens", .value = .{ .integer = 8192 } },
+        .{ .key = "max_kv_tokens", .value = .{ .integer = 16384 } },
+        .{ .key = "prefix_cache_mem_gb", .value = .{ .float = 2.0 } },
+        .{ .key = "ctx_size", .value = .{ .integer = 8192 } },
+        .{ .key = "max_concurrent", .value = .{ .integer = 2 } },
+    };
+    const r3 = applyModelEditsOnEntry(a, entry, &busy_edits, &empty_locks);
+    try testing.expectEqual(@as(usize, 0), r3.applied);
+    try testing.expectEqual(@as(?bool, false), cfg.overrides.preserve_thinking);
+    try testing.expectEqual(@as(?u32, 4096), cfg.overrides.max_tokens);
+    try testing.expectEqual(@as(u64, 32768), cfg.max_kv_tokens);
+    try testing.expectEqual(@as(u32, 16384), cfg.overrides.ctx);
+    try testing.expectEqual(@as(u32, 4), cfg.max_concurrent);
 }

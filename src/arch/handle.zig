@@ -74,6 +74,41 @@ pub fn trunk(h: Handle) *Trunk {
     };
 }
 
+/// Resizes an arch's live conversation seats in place when idle (`true` when applied or arch uses no seat array).
+pub fn reconfigSeats(h: Handle, n: u32) bool {
+    return switch (h) {
+        inline else => |m, t| if (comptime rt(t).reconfig_seats) |f|
+            f(if (comptime @TypeOf(m) == *Trunk) m else rt(t).host.?(m), n)
+        else
+            true,
+    };
+}
+
+/// Reconfigures an already-loaded loop adapter's scalar/pass parameters in place when idle (`true` when applied).
+pub fn reconfigLoopParams(
+    h: Handle,
+    allocator: std.mem.Allocator,
+    cfg: *ModelConfig,
+    depth: ?u32,
+    cd_omega: ?f64,
+    cd_ref: ?@import("../loop_spec.zig").CdRef,
+    exit_cos: ?f64,
+) bool {
+    return switch (h) {
+        inline else => |m, t| if (comptime rt(t).reconfig_loop_params) |f|
+            f(allocator, if (comptime @TypeOf(m) == *Trunk) m else rt(t).host.?(m), cfg, depth, cd_omega, cd_ref, exit_cos)
+        else
+            false,
+    };
+}
+
+/// Expert prefetch lead-row count for this arch (0 when arch does not use rate-grouped SSD prefetch).
+pub fn prefetchLeadRows(h: Handle) u8 {
+    return switch (h) {
+        inline else => |_, t| rt(t).prefetch_lead_rows,
+    };
+}
+
 /// The process-wide arrays of side `side` (1 the engine's, 0 MLX's): the EXL3 module's and the trunk's.
 fn dropHostArrays(side: u1) void {
     sushi_exl3.dropHostArrays(side);

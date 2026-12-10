@@ -239,8 +239,8 @@ pub fn initExpertStreamWithOptions(
 }
 
 /// Starts the background streamed expert engine load/warm overlapped with trunk & drafter init.
-/// When rate-grouped expert prefetch is enabled (`ssdPrefetchPct() > 0`), defers cache warming
-/// until after `probeReadRate()` so the read-rate probe runs on an empty layer-0 cache.
+/// `probeReadRate()` safely probes layer 0 even after async cache warming (`warm_done_async` is cleared so
+/// the subsequent `warmCache()` repairs only layer 0's displaced slots while layers 1..N-1 stay 100% hit).
 pub fn startStreamedExperts(
     allocator: std.mem.Allocator,
     config: *const ModelConfig,
@@ -248,14 +248,14 @@ pub fn startStreamedExperts(
     prefetch_lead_rows: u8,
 ) !?*expert_stream_mod.Engine {
     if (!config.expert_streaming) return null;
+    _ = prefetch_lead_rows;
     const skip_warm = if (comptime builtin.is_test) config.test_skip_warm else false;
     var eng: ?*expert_stream_mod.Engine = try newExpertEngineWithOptions(allocator, config, s, .{ .defer_resident_load = true });
     errdefer destroyExpertEngine(allocator, &eng);
     const e = eng.?;
-    const has_prefetch_targets = e.prefetchTargets(prefetch_lead_rows) > 0;
     if (e.plan.resident) {
         try e.startAsyncResidentLoad();
-    } else if (!skip_warm and (!has_prefetch_targets or config.ssdPrefetchPct() == 0)) {
+    } else if (!skip_warm) {
         try e.startAsyncWarmCache();
     }
     return eng;

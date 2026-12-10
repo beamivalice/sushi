@@ -251,6 +251,21 @@ pub fn scanSegsAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root: 
     return null;
 }
 
+pub fn scanSegsOwnedAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root: []const u8, id: u64, letter: u8, sm: disk_format.OwnedSegsMeta) ?ScannedSegs {
+    var ep = EntryPath.init(root, id) catch return null;
+    const list = allocator.alloc(SideSeg, sm.files.len) catch return null;
+    var own: u64 = 0;
+    for (sm.files, list, 0..) |sg_opt, *dst, j| {
+        const sg = sg_opt orelse break;
+        const pp = ep.seg(letter, j) catch break;
+        if (fs.size(pp) != sg.bytes) break;
+        dst.* = sg;
+        if (j >= sm.inherited) own += sg.bytes;
+    } else return .{ .segs = list, .inherited = @min(sm.inherited, @as(u32, @intCast(list.len))), .own_bytes = own };
+    allocator.free(list);
+    return null;
+}
+
 /// Largest persisted SSM checkpoint position ≤ `limit` in an ascending slice; null when none qualifies.
 pub fn highestSsmPosInSlice(ssm_positions: []const u32, limit: u32) ?u32 {
     var best: ?u32 = null;
@@ -949,16 +964,12 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
     const content = fs.readAlloc(allocator, meta_path, 64 * 1024) orelse return null;
     defer allocator.free(content);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return null;
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const obj = parsed.value.object;
-
     // v2 = pure-attention (no ssm field); v3 adds SSM checkpoints; v4
     // adds optional spec snapshots; v5 the in-checkpoint MTP head's QSA half; v6 inherited
     // chunks; v9 ring restore points; v10 the media identity; v11 row segments. All restore; a
     // lower-version entry just carries none of the newer state, and a pre-v10 one holds no media row.
-    const man = disk_format.parseManifest(obj) orelse return null;
+    var man = disk_format.parseManifestSlice(allocator, content) orelse return null;
+    defer man.deinit();
     // v6: the leading `inherited_chunks` chunk files are hard links into a donor's.
     const inherited_rec = man.inherited_chunks;
     var kv_len = man.kv_len;
@@ -982,7 +993,7 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
     // prefix.
     var valid_chunks: u64 = 0;
     while (valid_chunks < n_chunks) : (valid_chunks += 1) {
-        const want = disk_format.valueU64(chunk_bytes_items[@intCast(valid_chunks)]) orelse break;
+        const want = chunk_bytes_items[@intCast(valid_chunks)] orelse break;
         const cp = ep.chunk(valid_chunks) catch return null;
         const have = fs.size(cp) orelse break;
         if (have != want) break;
@@ -995,7 +1006,7 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
     }
 
     const chunk_bytes = allocator.alloc(u64, @intCast(valid_chunks)) catch return null;
-    for (chunk_bytes, 0..) |*cb, i| cb.* = disk_format.valueU64(chunk_bytes_items[i]).?;
+    for (chunk_bytes, 0..) |*cb, i| cb.* = chunk_bytes_items[i].?;
 
     // Token record.
     const tokens_path = ep.file("tokens.bin") catch {
@@ -1027,7 +1038,7 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
 
     // v11 row segments, kept up to the first one whose file is missing or the wrong size: a restore point
     // leaning on a later segment is dropped below.
-    var grown_recorded: []const std.json.Value = &.{};
+    var grown_recorded: []const ?u64 = &.{};
     var grown_valid: usize = 0;
     var grown_span: u32 = 0;
     var grown_rec_span: u32 = 1;
@@ -1037,7 +1048,7 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
         grown_rec_span = gm.span;
         grown_inherited = gm.inherited orelse break :grown_blk;
         for (grown_recorded, 1..) |bv, j| {
-            const want = disk_format.valueU64(bv) orelse break;
+            const want = bv orelse break;
             const gp = ep.grown(j) catch break;
             const have = fs.size(gp) orelse break;
             if (have != want) break;
@@ -1058,8 +1069,7 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
     defer pos_list.deinit(allocator);
     var byte_list = std.ArrayList(u64).empty;
     defer byte_list.deinit(allocator);
-    for (man.ssm) |it_v| {
-        const item = disk_format.ssmItem(it_v) orelse continue;
+    for (man.ssm) |item| {
         const pos = item.pos;
         const szrec = item.bytes;
         if (pos == 0 or pos > kv_len) continue; // beyond the salvaged KV → unusable
@@ -1134,8 +1144,7 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
     if (man.ring.len > 0) {
         var list = std.ArrayList(RingFile).empty;
         defer list.deinit(allocator);
-        for (man.ring) |it_v| {
-            const item = disk_format.ringItem(it_v) orelse continue;
+        for (man.ring) |item| {
             const pos = item.pos;
             const rows = item.rows;
             const szrec = item.bytes;
@@ -1186,7 +1195,7 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
             break :qh_blk;
         }
         if (qh.segs) |sm| {
-            const got = scanSegsAt(allocator, fs, root, id, 'q', sm) orelse {
+            const got = scanSegsOwnedAt(allocator, fs, root, id, 'q', sm) orelse {
                 log.info("  [disk-cache] e{d}: qsa history segment missing or short — dropping the history\n", .{id});
                 break :qh_blk;
             };
@@ -1224,7 +1233,7 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
         // Every listed segment must be whole, or the history is not.
         var seg_total: u64 = 0;
         if (sc.segs) |sm| {
-            const got = scanSegsAt(allocator, fs, root, id, 'p', sm) orelse {
+            const got = scanSegsOwnedAt(allocator, fs, root, id, 'p', sm) orelse {
                 log.info("  [disk-cache] e{d}: spec segment missing or short — dropping the spec\n", .{id});
                 break :parse_spec;
             };
@@ -1265,7 +1274,7 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
         allocator.free(qsa_segs);
         return null;
     };
-    for (grown, grown_recorded[0..grown_valid]) |*g, rec| g.* = disk_format.valueU64(rec).?;
+    for (grown, grown_recorded[0..grown_valid]) |*g, rec| g.* = rec.?;
 
     return .{
         .e = .{
@@ -1558,6 +1567,7 @@ pub fn Ops(comptime DiskTier: type) type {
         /// Sweep other models' fingerprints under the same base: strays always, LRU once they
         /// collectively exceed one budget's worth. SSD-first only.
         pub fn sweepSiblings(self: *DiskTier) void {
+            self.joinSiblingSweep();
             if (!self.ssd_first) return;
             const base = self.base_dir orelse return;
             refreshDiskBudget(self);

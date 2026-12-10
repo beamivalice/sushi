@@ -414,6 +414,12 @@ pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTrait
 
 pub const kernel_traits: traits.KernelTraits = .{};
 
+pub fn reconfigSeats(xfm: Model, n: u32) bool {
+    const m = xfm.arch_state.hy4flash.model orelse return true;
+    m.setSeats(n) catch return false;
+    return true;
+}
+
 pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTraits, .{
     .init = init,
     .deinit = deinit,
@@ -440,6 +446,8 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .load_ubench_mark = load.ubenchMark,
     .load_ubench_rollback = load.ubenchRollback,
     .load_ubench_drop_mark = load.ubenchDropMark,
+    .reconfig_seats = reconfigSeats,
+    .prefetch_lead_rows = prefetch_lead_rows,
 });
 
 pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, prefix.CacheState);

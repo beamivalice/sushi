@@ -534,6 +534,849 @@ pub fn ringItem(v: std.json.Value) ?RingFile {
     return .{ .pos = pos, .rows = rows, .bytes = bytes };
 }
 
+pub const SsmItem = struct { pos: u64, bytes: u64 };
+pub const OwnedSegsMeta = struct { files: []const ?SideSeg, inherited: u32 };
+pub const OwnedGrownMeta = struct { span: u32, bytes: []const ?u64, inherited: ?u32 };
+pub const OwnedQsaHistoryMeta = struct { bytes: u64, rows: u32, inherited: bool, pooled: bool = true, segs: ?OwnedSegsMeta = null };
+pub const OwnedSpecSidecar = struct { bytes: u64, dflash: ?SpecMeta, mtp: ?SpecMeta, segs: ?OwnedSegsMeta = null };
+
+/// Result of single-pass streaming `parseManifestSlice`: owns all slices in its internal arena (zero `std.json.Value` DOM).
+pub const OwnedManifest = struct {
+    arena: std.heap.ArenaAllocator,
+    version: u64,
+    inherited_chunks: u64,
+    kv_len: u64,
+    tokens: u64,
+    chunk_tokens: u64,
+    has_tools: bool,
+    chunk_bytes: []const ?u64,
+    quant: kv_quant.KVQuantConfig,
+    grown: ?OwnedGrownMeta,
+    ssm: []const SsmItem,
+    ring: []const RingFile,
+    qsa_history: ?OwnedQsaHistoryMeta,
+    spec: ?OwnedSpecSidecar,
+    media: ?MediaMeta,
+
+    pub fn deinit(self: *OwnedManifest) void {
+        self.arena.deinit();
+    }
+};
+
+const ScanErr = error{ InvalidJson, OutOfMemory };
+
+fn scanNext(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr!std.json.Token {
+    return scanner.nextAlloc(a, .alloc_if_needed) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJson,
+    };
+}
+
+const SeenKeys = struct {
+    bits: u32 = 0,
+    extra: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn markKnown(self: *SeenKeys, comptime idx: u5) ScanErr!void {
+        const mask = @as(u32, 1) << idx;
+        if (self.bits & mask != 0) return error.InvalidJson;
+        self.bits |= mask;
+    }
+
+    fn markExtra(self: *SeenKeys, a: std.mem.Allocator, key: []const u8) ScanErr!void {
+        const gop = try self.extra.getOrPut(a, key);
+        if (gop.found_existing) return error.InvalidJson;
+    }
+};
+
+fn scanSkip(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr!void {
+    const tok = try scanNext(scanner, a);
+    return scanSkipFromToken(scanner, a, tok);
+}
+
+fn scanSkipFromToken(scanner: *std.json.Scanner, a: std.mem.Allocator, tok: std.json.Token) ScanErr!void {
+    switch (tok) {
+        .object_begin => {
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            while (true) {
+                const ktok = try scanNext(scanner, a);
+                if (ktok == .object_end) break;
+                const key = tokenString(ktok) orelse return error.InvalidJson;
+                const gop = try seen.getOrPut(a, key);
+                if (gop.found_existing) return error.InvalidJson;
+                try scanSkip(scanner, a);
+            }
+        },
+        .array_begin => {
+            while (true) {
+                const etok = try scanNext(scanner, a);
+                if (etok == .array_end) break;
+                try scanSkipFromToken(scanner, a, etok);
+            }
+        },
+        .string, .allocated_string, .number, .allocated_number, .true, .false, .null => {},
+        else => return error.InvalidJson,
+    }
+}
+
+fn tokenString(tok: std.json.Token) ?[]const u8 {
+    return switch (tok) {
+        .string => |s| s,
+        .allocated_string => |s| s,
+        else => null,
+    };
+}
+
+fn tokenNumber(tok: std.json.Token) ?[]const u8 {
+    return switch (tok) {
+        .number => |s| s,
+        .allocated_number => |s| s,
+        else => null,
+    };
+}
+
+fn tokenU64(tok: std.json.Token) ?u64 {
+    const raw = tokenNumber(tok) orelse return null;
+    const i = std.fmt.parseInt(i64, raw, 10) catch return null;
+    if (i < 0) return null;
+    return @intCast(i);
+}
+
+fn tokenInt(comptime T: type, tok: std.json.Token) ?T {
+    const raw = tokenNumber(tok) orelse return null;
+    const i = std.fmt.parseInt(i64, raw, 10) catch return null;
+    return std.math.cast(T, i);
+}
+
+fn quantFromParts(scheme_raw: ?[]const u8, bits_opt: ?u8, gs_opt: ?u32) ?kv_quant.KVQuantConfig {
+    const s = scheme_raw orelse return null;
+    const scheme = std.meta.stringToEnum(kv_quant.Scheme, s) orelse return null;
+    if (scheme == .off) return .{ .scheme = .off, .bits = bits_opt orelse 0, .group_size = gs_opt orelse 0 };
+    if (scheme != .affine) return null;
+    const bits = bits_opt orelse return null;
+    if (!kv_quant.KVQuantConfig.supportedBits(bits)) return null;
+    const gs = gs_opt orelse return null;
+    if (gs == 0) return null;
+    var q = kv_quant.KVQuantConfig.affine(bits);
+    q.group_size = gs;
+    return q;
+}
+
+fn scanOptU64Array(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr![]const ?u64 {
+    var list: std.ArrayList(?u64) = .empty;
+    while (true) {
+        const tok = try scanNext(scanner, a);
+        if (tok == .array_end) break;
+        const val = tokenU64(tok);
+        if (val == null) try scanSkipFromToken(scanner, a, tok);
+        try list.append(a, val);
+    }
+    return list.toOwnedSlice(a);
+}
+
+fn scanSegsObject(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr!?OwnedSegsMeta {
+    var files: ?[]const ?SideSeg = null;
+    var inherited: ?u32 = null;
+    var seen: SeenKeys = .{};
+    while (true) {
+        const ktok = try scanNext(scanner, a);
+        if (ktok == .object_end) break;
+        const key = tokenString(ktok) orelse return error.InvalidJson;
+        if (std.mem.eql(u8, key, "inherited")) {
+            try seen.markKnown(0);
+            const vtok = try scanNext(scanner, a);
+            inherited = tokenInt(u32, vtok);
+            if (inherited == null) try scanSkipFromToken(scanner, a, vtok);
+        } else if (std.mem.eql(u8, key, "files")) {
+            try seen.markKnown(1);
+            const vtok = try scanNext(scanner, a);
+            if (vtok != .array_begin) {
+                files = null;
+                try scanSkipFromToken(scanner, a, vtok);
+                continue;
+            }
+            var list: std.ArrayList(?SideSeg) = .empty;
+            while (true) {
+                const itok = try scanNext(scanner, a);
+                if (itok == .array_end) break;
+                if (itok != .array_begin) {
+                    try scanSkipFromToken(scanner, a, itok);
+                    try list.append(a, null);
+                    continue;
+                }
+                // Expect `[bytes, "hex_hash"]` (exact length 2).
+                var idx: usize = 0;
+                var b_opt: ?u64 = null;
+                var h_opt: ?u64 = null;
+                while (true) {
+                    const etok = try scanNext(scanner, a);
+                    if (etok == .array_end) break;
+                    if (idx == 0) {
+                        b_opt = tokenU64(etok);
+                        if (b_opt == null) try scanSkipFromToken(scanner, a, etok);
+                    } else if (idx == 1) {
+                        if (tokenString(etok)) |hs| {
+                            h_opt = std.fmt.parseInt(u64, hs, 16) catch null;
+                        } else {
+                            try scanSkipFromToken(scanner, a, etok);
+                        }
+                    } else {
+                        try scanSkipFromToken(scanner, a, etok);
+                    }
+                    idx += 1;
+                }
+                if (idx == 2 and b_opt != null and h_opt != null) {
+                    try list.append(a, .{ .bytes = b_opt.?, .hash = h_opt.? });
+                } else {
+                    try list.append(a, null);
+                }
+            }
+            files = try list.toOwnedSlice(a);
+        } else {
+            try seen.markExtra(a, key);
+            try scanSkip(scanner, a);
+        }
+    }
+    const f = files orelse return null;
+    const inh = inherited orelse return null;
+    return .{ .files = f, .inherited = inh };
+}
+
+fn scanSpecHeadObject(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr!?SpecHeadMeta {
+    var pos_base: ?i32 = null;
+    var ratio: ?i32 = null;
+    var pooled: ?bool = null;
+    var rows: i32 = 0;
+    var marks: [HEAD_MARKS_MAX]i32 = @splat(0);
+    var mark_count: u8 = 0;
+    var seen: SeenKeys = .{};
+    while (true) {
+        const ktok = try scanNext(scanner, a);
+        if (ktok == .object_end) break;
+        const key = tokenString(ktok) orelse return error.InvalidJson;
+        if (std.mem.eql(u8, key, "pos_base")) {
+            try seen.markKnown(0);
+            const vtok = try scanNext(scanner, a);
+            pos_base = tokenInt(i32, vtok);
+            if (pos_base == null) try scanSkipFromToken(scanner, a, vtok);
+        } else if (std.mem.eql(u8, key, "ratio")) {
+            try seen.markKnown(1);
+            const vtok = try scanNext(scanner, a);
+            ratio = tokenInt(i32, vtok);
+            if (ratio == null) try scanSkipFromToken(scanner, a, vtok);
+        } else if (std.mem.eql(u8, key, "pooled")) {
+            try seen.markKnown(2);
+            const vtok = try scanNext(scanner, a);
+            switch (vtok) {
+                .true => pooled = true,
+                .false => pooled = false,
+                else => {
+                    pooled = null;
+                    try scanSkipFromToken(scanner, a, vtok);
+                },
+            }
+        } else if (std.mem.eql(u8, key, "rows")) {
+            try seen.markKnown(3);
+            const vtok = try scanNext(scanner, a);
+            if (tokenInt(i32, vtok)) |r| rows = r else {
+                rows = 0;
+                try scanSkipFromToken(scanner, a, vtok);
+            }
+        } else if (std.mem.eql(u8, key, "marks")) {
+            try seen.markKnown(4);
+            const vtok = try scanNext(scanner, a);
+            if (vtok != .array_begin) {
+                mark_count = 0;
+                try scanSkipFromToken(scanner, a, vtok);
+                continue;
+            }
+            mark_count = 0;
+            var stop = false;
+            while (true) {
+                const itok = try scanNext(scanner, a);
+                if (itok == .array_end) break;
+                if (!stop and mark_count < HEAD_MARKS_MAX) {
+                    if (tokenInt(i32, itok)) |m| {
+                        marks[mark_count] = m;
+                        mark_count += 1;
+                    } else {
+                        stop = true;
+                        try scanSkipFromToken(scanner, a, itok);
+                    }
+                } else {
+                    stop = true;
+                    try scanSkipFromToken(scanner, a, itok);
+                }
+            }
+        } else {
+            try seen.markExtra(a, key);
+            try scanSkip(scanner, a);
+        }
+    }
+    const pb = pos_base orelse return null;
+    const rt = ratio orelse return null;
+    if (rt == 0) return null;
+    const pl = pooled orelse return null;
+    return .{ .pos_base = pb, .ratio = rt, .pooled = pl, .rows = rows, .marks = marks, .mark_count = mark_count };
+}
+
+fn scanSpecMetaObject(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr!?SpecMeta {
+    var base: ?u64 = null;
+    var step: ?u32 = null;
+    var layers: ?u32 = null;
+    var scheme_raw: ?[]const u8 = null;
+    var bits_opt: ?u8 = null;
+    var gs_opt: ?u32 = null;
+    var head: ?SpecHeadMeta = null;
+    var seen: SeenKeys = .{};
+    while (true) {
+        const ktok = try scanNext(scanner, a);
+        if (ktok == .object_end) break;
+        const key = tokenString(ktok) orelse return error.InvalidJson;
+        if (std.mem.eql(u8, key, "base")) {
+            try seen.markKnown(0);
+            const vtok = try scanNext(scanner, a);
+            base = tokenU64(vtok);
+            if (base == null) try scanSkipFromToken(scanner, a, vtok);
+        } else if (std.mem.eql(u8, key, "step")) {
+            try seen.markKnown(1);
+            const vtok = try scanNext(scanner, a);
+            step = tokenInt(u32, vtok);
+            if (step == null) try scanSkipFromToken(scanner, a, vtok);
+        } else if (std.mem.eql(u8, key, "layers")) {
+            try seen.markKnown(2);
+            const vtok = try scanNext(scanner, a);
+            layers = tokenInt(u32, vtok);
+            if (layers == null) try scanSkipFromToken(scanner, a, vtok);
+        } else if (std.mem.eql(u8, key, "scheme")) {
+            try seen.markKnown(3);
+            const vtok = try scanNext(scanner, a);
+            scheme_raw = tokenString(vtok);
+            if (scheme_raw == null) try scanSkipFromToken(scanner, a, vtok);
+        } else if (std.mem.eql(u8, key, "bits")) {
+            try seen.markKnown(4);
+            const vtok = try scanNext(scanner, a);
+            bits_opt = tokenInt(u8, vtok);
+            if (bits_opt == null) try scanSkipFromToken(scanner, a, vtok);
+        } else if (std.mem.eql(u8, key, "group_size")) {
+            try seen.markKnown(5);
+            const vtok = try scanNext(scanner, a);
+            gs_opt = tokenInt(u32, vtok);
+            if (gs_opt == null) try scanSkipFromToken(scanner, a, vtok);
+        } else if (std.mem.eql(u8, key, "head")) {
+            try seen.markKnown(6);
+            const vtok = try scanNext(scanner, a);
+            if (vtok == .object_begin) {
+                head = try scanSpecHeadObject(scanner, a);
+            } else {
+                head = null;
+                try scanSkipFromToken(scanner, a, vtok);
+            }
+        } else {
+            try seen.markExtra(a, key);
+            try scanSkip(scanner, a);
+        }
+    }
+    const b = base orelse return null;
+    const st = step orelse return null;
+    const ly = layers orelse return null;
+    if (st == 0 or st > std.math.maxInt(c_int) or ly == 0) return null;
+    const q = quantFromParts(scheme_raw, bits_opt, gs_opt) orelse return null;
+    return .{ .base = b, .step = st, .layers = ly, .quant = q, .head = head };
+}
+
+fn scanGrownObject(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr!?OwnedGrownMeta {
+    var span: ?u32 = null;
+    var bytes: ?[]const ?u64 = null;
+    var inherited: ?u32 = null;
+    var seen: SeenKeys = .{};
+    while (true) {
+        const ktok = try scanNext(scanner, a);
+        if (ktok == .object_end) break;
+        const key = tokenString(ktok) orelse return error.InvalidJson;
+        if (std.mem.eql(u8, key, "span")) {
+            try seen.markKnown(0);
+            const vtok = try scanNext(scanner, a);
+            span = tokenInt(u32, vtok);
+            if (span == null) try scanSkipFromToken(scanner, a, vtok);
+        } else if (std.mem.eql(u8, key, "inherited")) {
+            try seen.markKnown(1);
+            const vtok = try scanNext(scanner, a);
+            inherited = tokenInt(u32, vtok);
+            if (inherited == null) try scanSkipFromToken(scanner, a, vtok);
+        } else if (std.mem.eql(u8, key, "bytes")) {
+            try seen.markKnown(2);
+            const vtok = try scanNext(scanner, a);
+            if (vtok == .array_begin) {
+                bytes = try scanOptU64Array(scanner, a);
+            } else {
+                bytes = null;
+                try scanSkipFromToken(scanner, a, vtok);
+            }
+        } else {
+            try seen.markExtra(a, key);
+            try scanSkip(scanner, a);
+        }
+    }
+    const sp = span orelse return null;
+    const by = bytes orelse return null;
+    if (sp == 0) return null;
+    return .{ .span = sp, .bytes = by, .inherited = inherited };
+}
+
+fn scanSsmArray(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr![]const SsmItem {
+    var list: std.ArrayList(SsmItem) = .empty;
+    while (true) {
+        const itok = try scanNext(scanner, a);
+        if (itok == .array_end) break;
+        if (itok != .object_begin) {
+            try scanSkipFromToken(scanner, a, itok);
+            continue;
+        }
+        var pos: ?u64 = null;
+        var bytes: ?u64 = null;
+        var seen: SeenKeys = .{};
+        while (true) {
+            const ktok = try scanNext(scanner, a);
+            if (ktok == .object_end) break;
+            const key = tokenString(ktok) orelse return error.InvalidJson;
+            if (std.mem.eql(u8, key, "pos")) {
+                try seen.markKnown(0);
+                const vtok = try scanNext(scanner, a);
+                pos = tokenU64(vtok);
+                if (pos == null) try scanSkipFromToken(scanner, a, vtok);
+            } else if (std.mem.eql(u8, key, "bytes")) {
+                try seen.markKnown(1);
+                const vtok = try scanNext(scanner, a);
+                bytes = tokenU64(vtok);
+                if (bytes == null) try scanSkipFromToken(scanner, a, vtok);
+            } else {
+                try seen.markExtra(a, key);
+                try scanSkip(scanner, a);
+            }
+        }
+        if (pos != null and bytes != null) try list.append(a, .{ .pos = pos.?, .bytes = bytes.? });
+    }
+    return list.toOwnedSlice(a);
+}
+
+fn scanRingArray(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr![]const RingFile {
+    var list: std.ArrayList(RingFile) = .empty;
+    while (true) {
+        const itok = try scanNext(scanner, a);
+        if (itok == .array_end) break;
+        if (itok != .object_begin) {
+            try scanSkipFromToken(scanner, a, itok);
+            continue;
+        }
+        var pos: ?u32 = null;
+        var rows: ?u32 = null;
+        var bytes: ?u64 = null;
+        var seen: SeenKeys = .{};
+        while (true) {
+            const ktok = try scanNext(scanner, a);
+            if (ktok == .object_end) break;
+            const key = tokenString(ktok) orelse return error.InvalidJson;
+            if (std.mem.eql(u8, key, "pos")) {
+                try seen.markKnown(0);
+                const vtok = try scanNext(scanner, a);
+                pos = tokenInt(u32, vtok);
+                if (pos == null) try scanSkipFromToken(scanner, a, vtok);
+            } else if (std.mem.eql(u8, key, "rows")) {
+                try seen.markKnown(1);
+                const vtok = try scanNext(scanner, a);
+                rows = tokenInt(u32, vtok);
+                if (rows == null) try scanSkipFromToken(scanner, a, vtok);
+            } else if (std.mem.eql(u8, key, "bytes")) {
+                try seen.markKnown(2);
+                const vtok = try scanNext(scanner, a);
+                bytes = tokenU64(vtok);
+                if (bytes == null) try scanSkipFromToken(scanner, a, vtok);
+            } else {
+                try seen.markExtra(a, key);
+                try scanSkip(scanner, a);
+            }
+        }
+        if (pos != null and rows != null and bytes != null) try list.append(a, .{ .pos = pos.?, .rows = rows.?, .bytes = bytes.? });
+    }
+    return list.toOwnedSlice(a);
+}
+
+fn scanQsaHistoryObject(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr!?OwnedQsaHistoryMeta {
+    var bytes: ?u64 = null;
+    var rows: ?u32 = null;
+    var inherited = false;
+    var pooled = true;
+    var segs: ?OwnedSegsMeta = null;
+    var seen: SeenKeys = .{};
+    while (true) {
+        const ktok = try scanNext(scanner, a);
+        if (ktok == .object_end) break;
+        const key = tokenString(ktok) orelse return error.InvalidJson;
+        if (std.mem.eql(u8, key, "bytes")) {
+            try seen.markKnown(0);
+            const vtok = try scanNext(scanner, a);
+            bytes = tokenU64(vtok);
+            if (bytes == null) try scanSkipFromToken(scanner, a, vtok);
+        } else if (std.mem.eql(u8, key, "rows")) {
+            try seen.markKnown(1);
+            const vtok = try scanNext(scanner, a);
+            rows = tokenInt(u32, vtok);
+            if (rows == null) try scanSkipFromToken(scanner, a, vtok);
+        } else if (std.mem.eql(u8, key, "inherited")) {
+            try seen.markKnown(2);
+            const vtok = try scanNext(scanner, a);
+            switch (vtok) {
+                .true => inherited = true,
+                .false => inherited = false,
+                else => {
+                    inherited = false;
+                    try scanSkipFromToken(scanner, a, vtok);
+                },
+            }
+        } else if (std.mem.eql(u8, key, "pooled")) {
+            try seen.markKnown(3);
+            const vtok = try scanNext(scanner, a);
+            switch (vtok) {
+                .true => pooled = true,
+                .false => pooled = false,
+                else => {
+                    pooled = true;
+                    try scanSkipFromToken(scanner, a, vtok);
+                },
+            }
+        } else if (std.mem.eql(u8, key, "segs")) {
+            try seen.markKnown(4);
+            const vtok = try scanNext(scanner, a);
+            if (vtok == .object_begin) {
+                segs = try scanSegsObject(scanner, a);
+            } else {
+                segs = null;
+                try scanSkipFromToken(scanner, a, vtok);
+            }
+        } else {
+            try seen.markExtra(a, key);
+            try scanSkip(scanner, a);
+        }
+    }
+    const b = bytes orelse return null;
+    const r = rows orelse return null;
+    return .{ .bytes = b, .rows = r, .inherited = inherited, .pooled = pooled, .segs = segs };
+}
+
+fn scanSpecObject(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr!?OwnedSpecSidecar {
+    var bytes: ?u64 = null;
+    var dflash: ?SpecMeta = null;
+    var mtp: ?SpecMeta = null;
+    var segs: ?OwnedSegsMeta = null;
+    var seen: SeenKeys = .{};
+    while (true) {
+        const ktok = try scanNext(scanner, a);
+        if (ktok == .object_end) break;
+        const key = tokenString(ktok) orelse return error.InvalidJson;
+        if (std.mem.eql(u8, key, "bytes")) {
+            try seen.markKnown(0);
+            const vtok = try scanNext(scanner, a);
+            bytes = tokenU64(vtok);
+            if (bytes == null) try scanSkipFromToken(scanner, a, vtok);
+        } else if (std.mem.eql(u8, key, "dflash")) {
+            try seen.markKnown(1);
+            const vtok = try scanNext(scanner, a);
+            if (vtok == .object_begin) {
+                dflash = try scanSpecMetaObject(scanner, a);
+            } else {
+                dflash = null;
+                try scanSkipFromToken(scanner, a, vtok);
+            }
+        } else if (std.mem.eql(u8, key, "mtp")) {
+            try seen.markKnown(2);
+            const vtok = try scanNext(scanner, a);
+            if (vtok == .object_begin) {
+                mtp = try scanSpecMetaObject(scanner, a);
+            } else {
+                mtp = null;
+                try scanSkipFromToken(scanner, a, vtok);
+            }
+        } else if (std.mem.eql(u8, key, "segs")) {
+            try seen.markKnown(3);
+            const vtok = try scanNext(scanner, a);
+            if (vtok == .object_begin) {
+                segs = try scanSegsObject(scanner, a);
+            } else {
+                segs = null;
+                try scanSkipFromToken(scanner, a, vtok);
+            }
+        } else {
+            try seen.markExtra(a, key);
+            try scanSkip(scanner, a);
+        }
+    }
+    const b = bytes orelse return null;
+    return .{ .bytes = b, .dflash = dflash, .mtp = mtp, .segs = segs };
+}
+
+const ParsedManifestFields = struct {
+    version: u64,
+    inherited_chunks: u64,
+    kv_len: u64,
+    tokens: u64,
+    chunk_tokens: u64,
+    has_tools: bool,
+    chunk_bytes: []const ?u64,
+    quant: kv_quant.KVQuantConfig,
+    grown: ?OwnedGrownMeta,
+    ssm: []const SsmItem,
+    ring: []const RingFile,
+    qsa_history: ?OwnedQsaHistoryMeta,
+    spec: ?OwnedSpecSidecar,
+    media: ?MediaMeta,
+};
+
+/// Single-pass streaming `std.json.Scanner` equivalent of `std.json.parseFromSlice` + `parseManifest`.
+/// Avoids building an intermediate `std.json.Value` DOM tree while preserving exact field validation,
+/// partial-salvage semantics, and malformed-JSON rejection.
+pub fn parseManifestSlice(allocator: std.mem.Allocator, content: []const u8) ?OwnedManifest {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    const fields = parseManifestSliceInner(arena_state.allocator(), content) orelse {
+        arena_state.deinit();
+        return null;
+    };
+    return .{
+        .arena = arena_state,
+        .version = fields.version,
+        .inherited_chunks = fields.inherited_chunks,
+        .kv_len = fields.kv_len,
+        .tokens = fields.tokens,
+        .chunk_tokens = fields.chunk_tokens,
+        .has_tools = fields.has_tools,
+        .chunk_bytes = fields.chunk_bytes,
+        .quant = fields.quant,
+        .grown = fields.grown,
+        .ssm = fields.ssm,
+        .ring = fields.ring,
+        .qsa_history = fields.qsa_history,
+        .spec = fields.spec,
+        .media = fields.media,
+    };
+}
+
+fn parseManifestSliceInner(a: std.mem.Allocator, content: []const u8) ?ParsedManifestFields {
+    var scanner = std.json.Scanner.initCompleteInput(a, content);
+    defer scanner.deinit();
+    const first = scanNext(&scanner, a) catch return null;
+    if (first != .object_begin) return null;
+
+    var version: ?u64 = null;
+    var inherited_chunks: u64 = 0;
+    var kv_len: ?u64 = null;
+    var n_tokens: ?u64 = null;
+    var chunk_tokens: ?u64 = null;
+    var has_tools: ?bool = null;
+    var chunk_bytes: ?[]const ?u64 = null;
+    var scheme_raw: ?[]const u8 = null;
+    var bits_opt: ?u8 = null;
+    var gs_opt: ?u32 = null;
+    var grown: ?OwnedGrownMeta = null;
+    var ssm: []const SsmItem = &.{};
+    var ring: []const RingFile = &.{};
+    var qsa_history: ?OwnedQsaHistoryMeta = null;
+    var spec: ?OwnedSpecSidecar = null;
+    var media_seen = false;
+    var media_bad = false;
+    var media_key: ?u64 = null;
+    var media_start: ?u32 = null;
+
+    var seen: SeenKeys = .{};
+    while (true) {
+        const ktok = scanNext(&scanner, a) catch return null;
+        if (ktok == .object_end) break;
+        const key = tokenString(ktok) orelse return null;
+        if (std.mem.eql(u8, key, "v")) {
+            seen.markKnown(0) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            version = tokenU64(vtok);
+            if (version == null) scanSkipFromToken(&scanner, a, vtok) catch return null;
+        } else if (std.mem.eql(u8, key, "inherited_chunks")) {
+            seen.markKnown(1) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            if (tokenU64(vtok)) |ic| inherited_chunks = ic else {
+                inherited_chunks = 0;
+                scanSkipFromToken(&scanner, a, vtok) catch return null;
+            }
+        } else if (std.mem.eql(u8, key, "kv_len")) {
+            seen.markKnown(2) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            kv_len = tokenU64(vtok);
+            if (kv_len == null) scanSkipFromToken(&scanner, a, vtok) catch return null;
+        } else if (std.mem.eql(u8, key, "tokens")) {
+            seen.markKnown(3) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            n_tokens = tokenU64(vtok);
+            if (n_tokens == null) scanSkipFromToken(&scanner, a, vtok) catch return null;
+        } else if (std.mem.eql(u8, key, "chunk_tokens")) {
+            seen.markKnown(4) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            chunk_tokens = tokenU64(vtok);
+            if (chunk_tokens == null) scanSkipFromToken(&scanner, a, vtok) catch return null;
+        } else if (std.mem.eql(u8, key, "has_tools")) {
+            seen.markKnown(5) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            switch (vtok) {
+                .true => has_tools = true,
+                .false => has_tools = false,
+                else => {
+                    has_tools = null;
+                    scanSkipFromToken(&scanner, a, vtok) catch return null;
+                },
+            }
+        } else if (std.mem.eql(u8, key, "scheme")) {
+            seen.markKnown(6) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            scheme_raw = tokenString(vtok);
+            if (scheme_raw == null) scanSkipFromToken(&scanner, a, vtok) catch return null;
+        } else if (std.mem.eql(u8, key, "bits")) {
+            seen.markKnown(7) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            bits_opt = tokenInt(u8, vtok);
+            if (bits_opt == null) scanSkipFromToken(&scanner, a, vtok) catch return null;
+        } else if (std.mem.eql(u8, key, "group_size")) {
+            seen.markKnown(8) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            gs_opt = tokenInt(u32, vtok);
+            if (gs_opt == null) scanSkipFromToken(&scanner, a, vtok) catch return null;
+        } else if (std.mem.eql(u8, key, "chunk_bytes")) {
+            seen.markKnown(9) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            if (vtok == .array_begin) {
+                chunk_bytes = scanOptU64Array(&scanner, a) catch return null;
+            } else {
+                chunk_bytes = null;
+                scanSkipFromToken(&scanner, a, vtok) catch return null;
+            }
+        } else if (std.mem.eql(u8, key, "grown")) {
+            seen.markKnown(10) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            if (vtok == .object_begin) {
+                grown = scanGrownObject(&scanner, a) catch return null;
+            } else {
+                grown = null;
+                scanSkipFromToken(&scanner, a, vtok) catch return null;
+            }
+        } else if (std.mem.eql(u8, key, "ssm")) {
+            seen.markKnown(11) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            if (vtok == .array_begin) {
+                ssm = scanSsmArray(&scanner, a) catch return null;
+            } else {
+                ssm = &.{};
+                scanSkipFromToken(&scanner, a, vtok) catch return null;
+            }
+        } else if (std.mem.eql(u8, key, "ring")) {
+            seen.markKnown(12) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            if (vtok == .array_begin) {
+                ring = scanRingArray(&scanner, a) catch return null;
+            } else {
+                ring = &.{};
+                scanSkipFromToken(&scanner, a, vtok) catch return null;
+            }
+        } else if (std.mem.eql(u8, key, "qsa_history")) {
+            seen.markKnown(13) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            if (vtok == .object_begin) {
+                qsa_history = scanQsaHistoryObject(&scanner, a) catch return null;
+            } else {
+                qsa_history = null;
+                scanSkipFromToken(&scanner, a, vtok) catch return null;
+            }
+        } else if (std.mem.eql(u8, key, "spec")) {
+            seen.markKnown(14) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            if (vtok == .object_begin) {
+                spec = scanSpecObject(&scanner, a) catch return null;
+            } else {
+                spec = null;
+                scanSkipFromToken(&scanner, a, vtok) catch return null;
+            }
+        } else if (std.mem.eql(u8, key, "media")) {
+            seen.markKnown(15) catch return null;
+            media_seen = true;
+            media_bad = false;
+            media_key = null;
+            media_start = null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            if (vtok != .object_begin) {
+                media_bad = true;
+                scanSkipFromToken(&scanner, a, vtok) catch return null;
+                continue;
+            }
+            var media_seen_keys: SeenKeys = .{};
+            while (true) {
+                const mktok = scanNext(&scanner, a) catch return null;
+                if (mktok == .object_end) break;
+                const mkey = tokenString(mktok) orelse return null;
+                if (std.mem.eql(u8, mkey, "key")) {
+                    media_seen_keys.markKnown(0) catch return null;
+                    const mvtok = scanNext(&scanner, a) catch return null;
+                    if (tokenString(mvtok)) |ks| {
+                        media_key = std.fmt.parseInt(u64, ks, 16) catch null;
+                    } else {
+                        media_key = null;
+                        scanSkipFromToken(&scanner, a, mvtok) catch return null;
+                    }
+                } else if (std.mem.eql(u8, mkey, "start")) {
+                    media_seen_keys.markKnown(1) catch return null;
+                    const mvtok = scanNext(&scanner, a) catch return null;
+                    media_start = tokenInt(u32, mvtok);
+                    if (media_start == null) scanSkipFromToken(&scanner, a, mvtok) catch return null;
+                } else {
+                    media_seen_keys.markExtra(a, mkey) catch return null;
+                    scanSkip(&scanner, a) catch return null;
+                }
+            }
+        } else {
+            seen.markExtra(a, key) catch return null;
+            scanSkip(&scanner, a) catch return null;
+        }
+    }
+    const eof = scanNext(&scanner, a) catch return null;
+    if (eof != .end_of_document) return null;
+
+    const ver = version orelse return null;
+    if (ver < 2 or ver > META_VERSION_MAX) return null;
+    const kv = kv_len orelse return null;
+    const toks = n_tokens orelse return null;
+    const ct = chunk_tokens orelse return null;
+    const tools = has_tools orelse return null;
+    const cb = chunk_bytes orelse return null;
+    const quant = quantFromParts(scheme_raw, bits_opt, gs_opt) orelse return null;
+
+    var media: ?MediaMeta = null;
+    if (media_seen) {
+        if (media_bad) return null;
+        const mk = media_key orelse return null;
+        const ms = media_start orelse return null;
+        if (mk == 0 or ms >= toks) return null;
+        media = .{ .key = mk, .start = ms };
+    }
+
+    return .{
+        .version = ver,
+        .inherited_chunks = inherited_chunks,
+        .kv_len = kv,
+        .tokens = toks,
+        .chunk_tokens = ct,
+        .has_tools = tools,
+        .chunk_bytes = cb,
+        .quant = quant,
+        .grown = grown,
+        .ssm = ssm,
+        .ring = ring,
+        .qsa_history = qsa_history,
+        .spec = spec,
+        .media = media,
+    };
+}
+
 /// One `__metadata__` entry. The encoder refuses anything needing JSON escaping.
 pub const MetaPair = struct { key: []const u8, value: []const u8 };
 
@@ -1060,4 +1903,130 @@ test "IndexEntry.tokensHash: non-zero hashTokens and cached vs fallback behavior
     entry.tokens = &toks_b;
     entry.tokens_hash = hashTokens(entry.tokens);
     try testing.expectEqual(hb, entry.tokensHash());
+}
+
+fn expectManifestParity(raw: []const u8) !void {
+    const a = testing.allocator;
+    var dom_parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch {
+        var scan_opt = parseManifestSlice(a, raw);
+        defer if (scan_opt) |*s| s.deinit();
+        try testing.expect(scan_opt == null);
+        return;
+    };
+    defer dom_parsed.deinit();
+    const dom_opt: ?Manifest = if (dom_parsed.value == .object) parseManifest(dom_parsed.value.object) else null;
+    var scan_opt = parseManifestSlice(a, raw);
+    defer if (scan_opt) |*s| s.deinit();
+    if (dom_opt == null) {
+        try testing.expect(scan_opt == null);
+        return;
+    }
+    const dom = dom_opt.?;
+    const sc = scan_opt orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(dom.version, sc.version);
+    try testing.expectEqual(dom.inherited_chunks, sc.inherited_chunks);
+    try testing.expectEqual(dom.kv_len, sc.kv_len);
+    try testing.expectEqual(dom.tokens, sc.tokens);
+    try testing.expectEqual(dom.chunk_tokens, sc.chunk_tokens);
+    try testing.expectEqual(dom.has_tools, sc.has_tools);
+    try testing.expectEqual(dom.quant, sc.quant);
+    try testing.expectEqual(dom.chunk_bytes.len, sc.chunk_bytes.len);
+    for (dom.chunk_bytes, sc.chunk_bytes) |dv, sv| {
+        try testing.expectEqual(valueU64(dv), sv);
+    }
+    try testing.expectEqual(dom.grown != null, sc.grown != null);
+    if (dom.grown) |dg| {
+        const sg = sc.grown.?;
+        try testing.expectEqual(dg.span, sg.span);
+        try testing.expectEqual(dg.inherited, sg.inherited);
+        try testing.expectEqual(dg.bytes.len, sg.bytes.len);
+        for (dg.bytes, sg.bytes) |dv, sv| try testing.expectEqual(valueU64(dv), sv);
+    }
+    var dom_ssm: std.ArrayList(SsmItem) = .empty;
+    defer dom_ssm.deinit(a);
+    for (dom.ssm) |v| if (ssmItem(v)) |it| try dom_ssm.append(a, .{ .pos = it.pos, .bytes = it.bytes });
+    try testing.expectEqualSlices(SsmItem, dom_ssm.items, sc.ssm);
+
+    var dom_ring: std.ArrayList(RingFile) = .empty;
+    defer dom_ring.deinit(a);
+    for (dom.ring) |v| if (ringItem(v)) |it| try dom_ring.append(a, it);
+    try testing.expectEqualSlices(RingFile, dom_ring.items, sc.ring);
+
+    try testing.expectEqual(dom.qsa_history != null, sc.qsa_history != null);
+    if (dom.qsa_history) |dq| {
+        const sq = sc.qsa_history.?;
+        try testing.expectEqual(dq.bytes, sq.bytes);
+        try testing.expectEqual(dq.rows, sq.rows);
+        try testing.expectEqual(dq.inherited, sq.inherited);
+        try testing.expectEqual(dq.pooled, sq.pooled);
+        try testing.expectEqual(dq.segs != null, sq.segs != null);
+        if (dq.segs) |ds| {
+            const ss = sq.segs.?;
+            try testing.expectEqual(ds.inherited, ss.inherited);
+            try testing.expectEqual(ds.files.len, ss.files.len);
+            for (ds.files, ss.files) |df, sf| try testing.expectEqual(segItem(df), sf);
+        }
+    }
+    try testing.expectEqual(dom.spec != null, sc.spec != null);
+    if (dom.spec) |ds| {
+        const ss = sc.spec.?;
+        try testing.expectEqual(ds.bytes, ss.bytes);
+        try testing.expectEqual(ds.dflash, ss.dflash);
+        try testing.expectEqual(ds.mtp, ss.mtp);
+        try testing.expectEqual(ds.segs != null, ss.segs != null);
+        if (ds.segs) |dseg| {
+            const sseg = ss.segs.?;
+            try testing.expectEqual(dseg.inherited, sseg.inherited);
+            try testing.expectEqual(dseg.files.len, sseg.files.len);
+            for (dseg.files, sseg.files) |df, sf| try testing.expectEqual(segItem(df), sf);
+        }
+    }
+    try testing.expectEqual(dom.media, sc.media);
+}
+
+test "parseManifestSlice matches DOM parseManifest bit-for-bit across v2..v12, key orders, salvage, and malformed inputs" {
+    const samples = [_][]const u8{
+        // Full v12 manifest with every optional section, hex media key > maxInt(i64), head marks, and unknown fields.
+        \\{"v":12,"kv_len":512,"tokens":600,"has_tools":true,"scheme":"affine","bits":8,"group_size":64,"chunk_tokens":256,"inherited_chunks":1,"bytes":99999,"extra_nested":{"a":[1,2,{"b":true}]},"chunk_bytes":[4096,4096],"ssm":[{"pos":256,"bytes":128},{"pos":"bad"},{"pos":512,"bytes":256}],"grown":{"span":256,"inherited":1,"bytes":[1024,2048]},"ring":[{"pos":256,"rows":64,"bytes":512},{"pos":512,"rows":64,"bytes":512}],"media":{"key":"fedcba9876543210","start":12},"qsa_history":{"bytes":8192,"rows":512,"inherited":true,"pooled":false,"segs":{"inherited":1,"files":[[512,"abcdef01"],[512,"12345678"]]}},"spec":{"bytes":2048,"segs":{"inherited":0,"files":[[256,"deadbeef"]]},"dflash":{"base":0,"step":16,"layers":4,"scheme":"off","bits":0,"group_size":0},"mtp":{"base":0,"step":32,"layers":2,"scheme":"affine","bits":4,"group_size":64,"head":{"pos_base":0,"ratio":4,"pooled":true,"rows":8,"marks":[16,32]}}}}
+        ,
+        // Minimal v2 pure-attention manifest.
+        \\{"v":2,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","bits":0,"group_size":0,"chunk_tokens":256,"chunk_bytes":[1024]}
+        ,
+        // Reversed key order: media before tokens, bits/group_size before scheme.
+        \\{"media":{"start":4,"key":"1234"},"bits":4,"group_size":64,"scheme":"affine","chunk_bytes":[100,-5,"bad"],"has_tools":false,"chunk_tokens":128,"tokens":200,"kv_len":128,"v":10}
+        ,
+        // Corrupt/malformed optional sections (should null out only the bad optional section, matching DOM).
+        \\{"v":12,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","chunk_tokens":256,"chunk_bytes":[1024],"grown":{"span":0,"bytes":[1]},"qsa_history":123,"spec":{"bytes":"bad"}}
+        ,
+        // Malformed segs entry inside valid qsa_history.
+        \\{"v":12,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","chunk_tokens":256,"chunk_bytes":[1024],"qsa_history":{"bytes":64,"rows":16,"inherited":false,"segs":{"inherited":0,"files":[[10,"abc"],["bad"],[1,2,3]]}}}
+        ,
+        // Duplicate keys (top-level, nested known, and nested unknown): both default DOM (`parseFromSlice(..., .{})`) and `parseManifestSlice` reject them.
+        \\{"v":12,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","bits":0,"group_size":0,"chunk_tokens":256,"inherited_chunks":2,"inherited_chunks":"bad","chunk_bytes":[1024]}
+        ,
+        \\{"v":12,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","bits":0,"group_size":0,"chunk_tokens":256,"chunk_bytes":[1024],"qsa_history":{"bytes":64,"rows":16,"inherited":false,"segs":{"inherited":1,"files":[[10,"abc"]],"files":"bad"}}}
+        ,
+        \\{"v":12,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","bits":0,"group_size":0,"chunk_tokens":256,"chunk_bytes":[1024],"spec":{"bytes":128,"mtp":{"base":0,"step":32,"layers":2,"scheme":"off","bits":0,"group_size":0,"head":{"pos_base":0,"ratio":4,"pooled":true,"rows":8,"rows":"bad","marks":[16,32],"marks":"bad"}}}}
+        ,
+        \\{"v":12,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","bits":0,"group_size":0,"chunk_tokens":256,"chunk_bytes":[1024],"extra":{"x":1,"x":2}}
+        ,
+        // Rejection cases: bad version, missing required field, media start >= tokens, bad media, truncated, trailing garbage, non-object.
+        \\{"v":1,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","chunk_tokens":256,"chunk_bytes":[1024]}
+        ,
+        \\{"v":99,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","chunk_tokens":256,"chunk_bytes":[1024]}
+        ,
+        \\{"v":4,"kv_len":256,"tokens":256,"scheme":"off","chunk_tokens":256,"chunk_bytes":[1024]}
+        ,
+        \\{"v":10,"kv_len":256,"tokens":10,"has_tools":false,"scheme":"off","chunk_tokens":256,"chunk_bytes":[1024],"media":{"key":"abcd","start":10}}
+        ,
+        \\{"v":10,"kv_len":256,"tokens":10,"has_tools":false,"scheme":"off","chunk_tokens":256,"chunk_bytes":[1024],"media":42}
+        ,
+        \\{"v":4,"kv_len":256
+        ,
+        \\{"v":4,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","chunk_tokens":256,"chunk_bytes":[1024]} trailing
+        ,
+        \\[1,2,3]
+        ,
+    };
+    for (samples) |raw| try expectManifestParity(raw);
 }

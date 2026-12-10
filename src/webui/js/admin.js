@@ -632,7 +632,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   // True when the saved file differs from what the loaded model started with.
   // A file value the loader drops (a key the model lacks, a choice it cannot store) is never stamped on a load.
   const dropped = (m, key) => { const lim = m.limits?.[key], file = adminFileText(m.settings[key]?.file); return !!lim?.disabled || (!!lim?.choices && file !== "" && !lim.choices.includes(file)); };
-  const needsReload = (m) => m.state === "ready" && !!m.loaded_with && specsOf(m).some((spec) => !m.settings[spec.name]?.locked && !dropped(m, spec.name) && adminFileText(m.loaded_with[spec.name]) !== adminFileText(m.settings[spec.name]?.file));
+  const needsReload = (m) => m.state === "ready" && !!m.loaded_with && specsOf(m).some((spec) => spec.reaches_load !== false && !m.settings[spec.name]?.locked && !dropped(m, spec.name) && adminFileText(m.loaded_with[spec.name]) !== adminFileText(m.settings[spec.name]?.file));
   const rootsInUse = (d) => [...new Set([...d.boot_roots, ...(!d.locked && d.file ? [d.file] : [])])];
   const savedCount = (m) => specsOf(m).filter((spec) => m.settings[spec.name]?.file != null).length;
 

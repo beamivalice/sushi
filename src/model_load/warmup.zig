@@ -132,7 +132,7 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
         return err;
     };
     arch_cooler.warmEnded(xfm);
-    if (plan) |p| p.store() else cooler_pipelines.finalizeLate();
+    if (plan) |p| p.storeAsync() else cooler_pipelines.finalizeLate();
 }
 
 /// The decode meter's context: `tokens` ids through the model in chunks of 2048, as a served prefill runs them. No

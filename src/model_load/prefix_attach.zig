@@ -136,9 +136,15 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
         if (prefix_cache_mod.ssdFirstActive(config, true, snapshots_ram)) {
             tier.hold_stride = settings.ssdHoldStride(config, effective_stride);
         }
-        // Now that `grown` (`setDiskGrownSpec`) and `hold_stride` are configured, enforce the startup cap so
-        // off-grid points are thinned on the true grid before any whole conversation is evicted.
-        tier.enforceBudget();
+        // Now that `grown` (`setDiskGrownSpec`) and `hold_stride` are configured: on cold load, defer
+        // startup budget unlinks/thinning (`budget_deferred = true`) off the `/health 200` critical path
+        // so the inference thread applies the cap cleanly on the first restore/store/refresh; on idle
+        // `.rearm` (post-ready), enforce immediately.
+        if (mode == .load and tier.entries.items.len > 0 and tier.max_bytes > 0) {
+            tier.budget_deferred = true;
+        } else {
+            tier.enforceBudget();
+        }
     }
     if (cache_applies and (ram_active or disk_prefix_cache)) {
         if (entry.prefix_cache == null) {
@@ -257,8 +263,12 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
                 entry.prefix_cache.?.disk.?.held_cap = bills_policy.heldPointsBudget(config);
                 entry.prefix_cache.?.disk.?.held_slack = bills_policy.heldPointBytes(config);
             }
-            // Startup sweep of strays + root-wide LRU across sibling fingerprints.
-            entry.prefix_cache.?.disk.?.sweepSiblings();
+            // Startup sweep of strays + root-wide LRU across sibling fingerprints off `/health 200` on load.
+            if (mode == .load) {
+                entry.prefix_cache.?.disk.?.startBackgroundSiblingSweep();
+            } else {
+                entry.prefix_cache.?.disk.?.sweepSiblings();
+            }
         }
         entry.ssm_checkpoint_stride = effective_stride;
         const cp_max = prefix_arch.checkpointMax(config, p.ssm_checkpoint_max);
@@ -989,4 +999,46 @@ test "attachPrefixCache: static-ledger SSD-first load preserves requested ssd_id
     try testing.expect(f.entry.prefix_cache.?.ssd_first);
     try testing.expectEqual(ask, f.entry.prefix_cache.?.ssd_idle_mem);
     try testing.expectEqual(ask, f.entry.prefix_cache.?.max_kv_bytes);
+}
+
+test "prefix attach: load mode defers startup enforceBudget and runs background sibling sweep with safe deinit join" {
+    var f: AttachFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.config.model_type = "qwen4_exp";
+    f.setPlan(false, 0, 1 << 30);
+
+    // First attach to determine the real fingerprint directory and create an entry + stray sibling file.
+    var s = AttachFixture.settings();
+    s.ssm_checkpoint_stride = 256;
+    attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
+    const tier_root = try testing.allocator.dupe(u8, f.entry.prefix_cache.?.disk.?.root);
+    defer testing.allocator.free(tier_root);
+    // Write a valid persisted entry via DiskTier so re-attaching scans >= 1 entry.
+    {
+        const d = &f.entry.prefix_cache.?.disk.?;
+        const id = try d.claimEntryId();
+        var ep = try @import("../kv_disk_index.zig").EntryPath.init(d.root, id);
+        var tok_bytes: [16 * 4]u8 = @splat(0);
+        try d.fs.writeInPlace(try ep.file("tokens.bin"), &tok_bytes, .meta);
+        try d.fs.writeInPlace(try ep.chunk(0), "abcdefgh", .kv);
+        var meta_buf: [256]u8 = undefined;
+        const meta = try std.fmt.bufPrint(&meta_buf, "{{\"v\":2,\"kv_len\":16,\"tokens\":16,\"has_tools\":false,\"scheme\":\"off\",\"bits\":0,\"group_size\":0,\"chunk_tokens\":{d},\"inherited_chunks\":0,\"bytes\":72,\"chunk_bytes\":[8],\"ssm\":[]}}", .{d.chunk_tokens});
+        try d.fs.writeInPlace(try ep.file("meta.json"), meta, .meta);
+        d.joinSiblingSweep();
+    }
+    f.entry.prefix_cache.?.deinit();
+    f.entry.prefix_cache = null;
+
+    // Re-attach on `.load`: scanned entry sets `budget_deferred = true` (avoiding synchronous unlinks before /health 200)
+    // and spawns background sibling sweep cleanly joined on `deinit()`.
+    attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
+    const d2 = &f.entry.prefix_cache.?.disk.?;
+    try testing.expectEqual(@as(usize, 1), d2.entries.items.len);
+    try testing.expect(d2.budget_deferred);
+    d2.joinSiblingSweep();
+    try testing.expectEqualStrings(tier_root, d2.root);
+    // Calling `enforceBudget()` clears `budget_deferred`.
+    d2.enforceBudget();
+    try testing.expect(!d2.budget_deferred);
 }

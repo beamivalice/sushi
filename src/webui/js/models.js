@@ -197,14 +197,30 @@
 
   // Whether a key applies live on save (`now`) vs on next model load (`next-load`).
   function keyApplyMode(m, key, effectiveText) {
+    if (m?.state !== "ready") return "next-load";
+    if (m.settings?.[key]?.locked) return "next-load";
+    if (key === "preserve_thinking" || key === "max_tokens" || key === "max_kv_tokens") return "now";
+    if (key === "prefix_cache_mem_gb") return "now";
     if (key === "prefix_cache_disk_gb" && canLiveResizeDiskCache(m)) {
       const t = String(effectiveText ?? "").trim();
       if (/^\d+$/.test(t) && Number(t) > 0) return "now";
     }
+    if (key === "expert_cache_bias") {
+      const loaded = m.loaded_with?.expert_cache_bias;
+      const loadedActive = loaded != null && loaded !== "off" && Number(loaded) !== 0;
+      const t = String(effectiveText ?? "").trim();
+      const nextActive = t !== "" && t !== "off" && Number(t) !== 0;
+      if (loadedActive && nextActive) return "now";
+    }
+    if (key === "ssd_prefetch") {
+      const t = String(effectiveText ?? "").trim();
+      const loaded = Number(m.loaded_with?.ssd_prefetch ?? m.defaults?.ssd_prefetch ?? 0);
+      if (t === "0" || (loaded > 0 && /^\d+$/.test(t) && Number(t) > 0)) return "now";
+    }
     return "next-load";
   }
 
-  // Smart Savebar impact classification: distinguishes invalid, live SSD resize, reload needed, and next load.
+  // Smart Savebar impact classification: distinguishes invalid, live hot-swap, reload needed, and next load.
   function computeSaveImpact(m, dirtyKeys, invalidKeys, texts = {}) {
     const dirty = Array.isArray(dirtyKeys) ? dirtyKeys : [];
     const invalid = Array.isArray(invalidKeys) ? invalidKeys : [];
@@ -230,12 +246,8 @@
         canSaveAndReload: false,
       };
     }
-    const onlyLiveDisk = canLiveResizeDiskCache(m) && dirty.every((k) => {
-      if (k !== "prefix_cache_disk_gb") return false;
-      const t = String(texts[k] ?? "").trim();
-      return /^\d+$/.test(t) && Number(t) > 0;
-    });
-    if (onlyLiveDisk) {
+    const allLive = dirty.every((k) => keyApplyMode(m, k, texts[k]) === "now");
+    if (allLive) {
       return {
         mode: "live",
         label: "Applies immediately",
