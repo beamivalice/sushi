@@ -898,7 +898,12 @@ fn raggedOverrides() policy.Overrides {
         .routed_nax_off = routed_nax_off,
         .gemm_nax_failed = kernels.gemm_nax_failed,
         .shared_first = fused_shared_first,
+        .pair_splits = kernels.pair_splits_force,
     };
+}
+
+pub fn decodePolicyFor(mode: policy.SharedMode, rb: *const Ragged, rows: c_int, topk: c_int, profile: device.Profile, has_shared_scales: bool) policy.DecodePolicy {
+    return policy.decodePolicy(mode, raggedGeometry(rb, topk), rows, rows * topk, profile, has_shared_scales, raggedOverrides());
 }
 
 /// Multi-row NAX shared expert: matmul2d(16, 32, 16) computes 1..16 rows in one weight pass, avoiding
@@ -1903,10 +1908,12 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
     var launches: usize = 3;
 
     const pair_layout = dp.pair_base_layout;
+    const pair_nsplit: c_int = @intCast(dp.pair_nsplit);
     var key: GatedFoldKey = .{
         .kind = pair_kind,
         .rows = rows,
         .topk = topk,
+        .nsplit = pair_nsplit,
         .width = geo.width,
         .group = geo.group,
         .logit_group = geo.logit_group,
@@ -1971,7 +1978,7 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
         _ = mlx.mlx_array_free(m);
     };
     const down_a_len: usize = if (down_kind == .down_prepared) blk: {
-        middle_arr = try midMixedSlots(s, .{ ig, iu }, rb, slots, nslots, 0, 0);
+        middle_arr = try midMixedSlots(s, .{ ig, iu }, rb, slots, nslots, 0, pair_nsplit);
         launches += 1;
         down_in[0..4].* = .{ middle_arr.?, rb.trellis[2], slots, rb.meta };
         break :blk 4;

@@ -12,6 +12,7 @@ const root = @import("root.zig");
 const riders = @import("riders_gated.zig");
 const shared_trellis = @import("shared_trellis.zig");
 const project_rows = @import("project_rows.zig");
+const policy = @import("policy.zig");
 
 const Spec = struct {
     hidden: usize = 256,
@@ -3024,6 +3025,34 @@ test "exl3 rate groups: Flash-Next standalone prepared policy keeps gatedFold ac
     try t.expect(!rg.preparedOnRows(&hy4, 1));
     try t.expect(rg.preparedOnRows(&hy4, 2));
     try t.expect(rg.groupedOn(&hy4));
+}
+
+test "exl3 rate groups: setPairSplitsForTest overrides dp.pair_nsplit on the ragged decode policy path" {
+    const t = std.testing;
+    const device = @import("sushi_device");
+    defer kernels.setPairSplitsForTest(null);
+    const prof_m5_ultra = device.Profile.from("applegpu_g17d", .{ .major = 26, .minor = 4 }, false);
+    const tp4 = std.mem.zeroInit(rg.Ragged, .{ .hidden = 5120, .inter = 640, .experts = 384, .tile_major = true });
+
+    kernels.setPairSplitsForTest(null);
+    for ([_]policy.SharedMode{ .none, .ungated_fused, .gated_rider }) |mode| {
+        try t.expectEqual(@as(u32, 4), rg.decodePolicyFor(mode, &tp4, 2, 6, prof_m5_ultra, true).pair_nsplit);
+    }
+
+    kernels.setPairSplitsForTest(2);
+    for ([_]policy.SharedMode{ .none, .ungated_fused, .gated_rider }) |mode| {
+        try t.expectEqual(@as(u32, 2), rg.decodePolicyFor(mode, &tp4, 2, 6, prof_m5_ultra, true).pair_nsplit);
+    }
+
+    kernels.setPairSplitsForTest(8);
+    for ([_]policy.SharedMode{ .none, .ungated_fused, .gated_rider }) |mode| {
+        try t.expectEqual(@as(u32, 8), rg.decodePolicyFor(mode, &tp4, 2, 6, prof_m5_ultra, true).pair_nsplit);
+    }
+
+    kernels.setPairSplitsForTest(1);
+    for ([_]policy.SharedMode{ .none, .ungated_fused, .gated_rider }) |mode| {
+        try t.expectEqual(@as(u32, 2), rg.decodePolicyFor(mode, &tp4, 2, 6, prof_m5_ultra, true).pair_nsplit);
+    }
 }
 
 test "exl3 rate groups: 2560x640 ungated fused decode skips group=2 just like standalone decode" {

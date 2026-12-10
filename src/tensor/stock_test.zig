@@ -1871,7 +1871,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "FZ_AY", .value = .{ .int = 18 } },
             .{ .name = "FZ_BX", .value = .{ .int = 40 } },
             .{ .name = "FZ_BY", .value = .{ .int = 3 } },
-            .{ .name = "FZ_NA", .value = .{ .int = 1440 } },
+            .{ .name = "FZ_NA", .value = .{ .int = 720 } },
             .{ .name = "FZ_NB", .value = .{ .int = 120 } },
             .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
         };
