@@ -174,6 +174,15 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_
     const gw = st.gw orelse return error.Inkling2StateMissing;
     const experts = st.experts orelse return error.Inkling2StateMissing;
     if (st.gpu == null) return error.Inkling2StateMissing;
+    // The decode state lives in the module (`ownsModuleDecodeState`), and nothing else tells it a new request began:
+    // the slot's cache restarting at step 0 does. Without this, every request appended to the last one's history
+    // and the model read earlier conversations as its own context.
+    if (ctx.cache.step != st.gpu.?.pos) {
+        if (ctx.cache.step != 0) return error.Inkling2StateOutOfSync;
+        st.gpu.?.deinit(xfm.allocator);
+        st.gpu = null;
+        st.gpu = try forward_ops.GpuState.initState(xfm.allocator, rcfg);
+    }
     const shape = mlx.getShape(ids);
     if (shape.len != 2 or shape[0] != 1) return error.InvalidShape;
     const n: usize = @intCast(shape[1]);
