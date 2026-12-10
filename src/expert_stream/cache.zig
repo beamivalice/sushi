@@ -1285,8 +1285,8 @@ pub fn visitWeightedAllot(
                 if (o >= cap or m == 0 or row.len < 2) continue;
                 const step = @min(m, cap - o);
                 if (spent_u +| step > total or step > total - spent_u) continue;
-                const slot: usize = @intCast(o / m);
-                const hits = row[@min(slot, row.len - 2)];
+                const slot: usize = @intCast(@min(o / m, @as(u64, row.len - 2)));
+                const hits = row[slot];
                 const gain = @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(step));
                 if (gain > best_gain) {
                     best = i;
@@ -1316,8 +1316,8 @@ pub fn visitWeightedAllot(
                 if (o >= cap or m == 0 or row.len < 2) continue;
                 const step = @min(m, cap - o);
                 if (step > total - spent) continue;
-                const slot: usize = @intCast(o / m);
-                const hits = row[@min(slot, row.len - 2)];
+                const slot: usize = @intCast(@min(o / m, @as(u64, row.len - 2)));
+                const hits = row[slot];
                 const gain = (@as(f64, @floatFromInt(hits)) * @as(f64, @floatFromInt(@max(v, 1)))) / @as(f64, @floatFromInt(step));
                 if (gain > best_gain) {
                     best = i;
@@ -1362,6 +1362,28 @@ pub fn visitWeightedAllot(
     const donorReserve = struct {
         fn of(f: u64, unif: u64, cap: u64) u64 {
             return @min(@max(f, @max(unif / 2, cap / 2)), cap);
+        }
+    }.of;
+    const byteRangeHits = struct {
+        fn of(row: []const u64, m: u64, lo: u64, hi: u64) f64 {
+            if (row.len < 2 or m == 0 or lo >= hi) return 0;
+            const max_slot: usize = row.len - 2;
+            const tracked_bytes: u64 = @as(u64, row.len - 1) *| m;
+            const tracked_hi = @min(hi, tracked_bytes);
+            var sum: f64 = 0;
+            var pos = lo;
+            while (pos < tracked_hi) {
+                const slot: usize = @intCast(pos / m);
+                const rem = m - (pos % m);
+                const step = @min(tracked_hi - pos, rem);
+                sum += (@as(f64, @floatFromInt(row[slot])) * @as(f64, @floatFromInt(step))) / @as(f64, @floatFromInt(m));
+                pos += step;
+            }
+            if (hi > tracked_hi) {
+                const tail = hi - @max(lo, tracked_hi);
+                sum += (@as(f64, @floatFromInt(row[max_slot])) * @as(f64, @floatFromInt(tail))) / @as(f64, @floatFromInt(m));
+            }
+            return sum;
         }
     }.of;
     const promote_max_extra_miss_frac: f64 = 0.03;
@@ -1430,11 +1452,11 @@ pub fn visitWeightedAllot(
                 const spare = o - reserve;
                 if (counts) |rows| {
                     const row = rows[j];
-                    const loss: f64 = if (row.len >= 2 and m > 0) blk: {
-                        const top_slot: usize = @intCast((o -| 1) / m);
-                        const hits = row[@min(top_slot, row.len - 2)];
-                        break :blk (@as(f64, @floatFromInt(hits)) * @as(f64, @floatFromInt(w))) / @as(f64, @floatFromInt(m));
-                    } else 0;
+                    const step_take = @min(need, @min(@max(m, 1), spare));
+                    const loss: f64 = if (row.len >= 2 and m > 0)
+                        (byteRangeHits(row, m, o - step_take, o) * @as(f64, @floatFromInt(w))) / @as(f64, @floatFromInt(step_take))
+                    else
+                        0;
                     if (donor == null or loss < donor_metric or (loss == donor_metric and spare > donor_spare)) {
                         donor = j;
                         donor_metric = loss;
@@ -1454,13 +1476,7 @@ pub fn visitWeightedAllot(
             const reserve = donorReserve(floor[dj], uniform, full[dj]);
             const take = @min(need, @min(@max(mean[dj], 1), work[dj] - reserve));
             if (can_trial) {
-                const row = counts.?[dj];
-                const m = mean[dj];
-                if (row.len >= 2 and m > 0) {
-                    const top_slot: usize = @intCast((work[dj] -| 1) / m);
-                    const hits = row[@min(top_slot, row.len - 2)];
-                    donor_loss_hits += (@as(f64, @floatFromInt(hits)) * @as(f64, @floatFromInt(@max(visits[dj], 1))) * @as(f64, @floatFromInt(take))) / @as(f64, @floatFromInt(m));
-                }
+                donor_loss_hits += byteRangeHits(counts.?[dj], mean[dj], work[dj] - take, work[dj]) * @as(f64, @floatFromInt(@max(visits[dj], 1)));
             }
             work[dj] -= take;
             need -= take;
@@ -1468,16 +1484,7 @@ pub fn visitWeightedAllot(
         if (need != 0) break;
 
         if (can_trial) {
-            const row = counts.?[ci];
-            const m = mean[ci];
-            var cand_gain_hits: f64 = 0;
-            if (row.len >= 2 and m > 0) {
-                const start_slot: usize = @intCast(out[ci] / m);
-                var s = start_slot;
-                while (s + 1 < row.len) : (s += 1) {
-                    cand_gain_hits += @as(f64, @floatFromInt(row[s])) * @as(f64, @floatFromInt(target_v));
-                }
-            }
+            const cand_gain_hits = byteRangeHits(counts.?[ci], mean[ci], out[ci], full[ci]) * @as(f64, @floatFromInt(target_v));
             const net_extra = @max(0.0, donor_loss_hits - cand_gain_hits);
             if (net_extra > avg_layer_hits * promote_max_extra_miss_frac) {
                 rejected_buf[ci] = true;
@@ -1772,6 +1779,120 @@ test "expert_stream profile visitWeightedAllot: tight streamed loop (117/384) re
     var out2: [2]u64 = undefined;
     try t.expect(visitWeightedAllot(&out2, &c2, &v2, &m2, &full2, &floor2, 75, 150));
     try t.expectEqualSlices(u64, &.{ 90, 60 }, &out2);
+}
+
+test "expert_stream profile visitWeightedAllot: Phase-2 slot-boundary straddling, full-cap gain bound, and multi-candidate skip" {
+    const t = std.testing;
+
+    // 1. Donor straddling a slot boundary (e.g. `pad_bytes = 64`, `work[0] = 6064 -> 5064` with `row0[5] = 1000` and
+    //    `row0[6] = 0`) loses 936/1000 of slot 5 (12.5% of avg_layer_hits 7500 >> 3%) and MUST be rejected rather than
+    //    mis-priced at `top_slot = 6` (`0` hits).
+    {
+        const v = [_]u32{ 1, 2 };
+        const m = [_]u64{ 1000, 1000 };
+        const full = [_]u64{ 10064, 10064 };
+        const floor = [_]u64{ 1064, 1064 };
+        const row0 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 0, 0, 0, 0, 0 };
+        const row1 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 0, 0 };
+        const counts = [_][]const u64{ &row0, &row1 };
+        var out: [2]u64 = undefined;
+        // Phase 1 spends 2128 (floor) + 8000 (layer 1 -> 9064) + 5000 (layer 0 -> 6064) = 15128.
+        try t.expect(visitWeightedAllot(&out, &counts, &v, &m, &full, &floor, 7564, 15128));
+        try t.expectEqualSlices(u64, &.{ 6064, 9064 }, &out);
+    }
+
+    // 2. Donor selection must price the full `step_take` interval, choosing donor 1 (`8000 -> 7000`, losing 50 hits)
+    //    instead of donor 0 (`6064 -> 5064`, whose top byte is in 0-hit slot 6 but 936 bytes sit in 1000-hit slot 5).
+    {
+        const v = [_]u32{ 1, 1, 2 };
+        const m = [_]u64{ 1000, 1000, 1000 };
+        const full = [_]u64{ 10064, 10064, 10064 };
+        const floor = [_]u64{ 1064, 1064, 1064 };
+        const row0 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 0, 0, 0, 0, 0 };
+        const row1 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 50, 50, 0, 0, 0 };
+        const row2 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 0, 0 };
+        const counts = [_][]const u64{ &row0, &row1, &row2 };
+        var out: [3]u64 = undefined;
+        // Phase 1: floor 3192 + layer 2 (8000 -> 9064) + layer 0 (5000 -> 6064) + layer 1 (7000 -> 8064) = 23192.
+        // Phase 2 promotes layer 2 (+1000 -> 10064) by taking 1000 from donor 1 (loss = 46.8 hits <= 3% of ~7033),
+        // leaving donor 0 completely untouched at 6064.
+        try t.expect(visitWeightedAllot(&out, &counts, &v, &m, &full, &floor, 7730, 23192));
+        try t.expectEqualSlices(u64, &.{ 6064, 7064, 10064 }, &out);
+    }
+
+    // 3. `cand_gain_hits` must stop at `full[ci]` when `full[ci] < (row.len - 1) * m` (e.g. dropped experts) so hits
+    //    in unallocated slots beyond `full[ci]` cannot disguise an expensive raid.
+    {
+        const v = [_]u32{ 1, 2 };
+        const m = [_]u64{ 10, 10 };
+        const full = [_]u64{ 100, 60 };
+        const floor = [_]u64{ 10, 10 };
+        const row0 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 0 };
+        // Layer 1 has full = 60 (slots 0..5), with 0 hits on slots 4..5 and huge hits on unreachable slots 6..9.
+        const row1 = [_]u64{ 1000, 1000, 1000, 1000, 0, 0, 9000, 9000, 9000, 9000, 0 };
+        const counts = [_][]const u64{ &row0, &row1 };
+        var out: [2]u64 = undefined;
+        // Phase 1: floor 20 + layer 1 (30 -> 40) + layer 0 (80 -> 90) = 130.
+        // Phase 2 gap for layer 1 is 20 (slots 4..5, 0 hits); raiding 20 from donor 0 loses 2000 hits (> 3% of 25000 = 750).
+        try t.expect(visitWeightedAllot(&out, &counts, &v, &m, &full, &floor, 65, 130));
+        try t.expectEqualSlices(u64, &.{ 90, 40 }, &out);
+    }
+
+    // 4. Rejecting one hot candidate (`rejected_buf[ci] = true`) must NOT block another promotable core candidate.
+    {
+        const v = [_]u32{ 1, 2, 2 };
+        const m = [_]u64{ 10, 10, 10 };
+        const full = [_]u64{ 100, 100, 100 };
+        const floor = [_]u64{ 10, 10, 10 };
+        // Phase 1 (total 240, uniform 80): donor 0 -> 90 (900 > 420*2=840 on slots 6..8), core 1 -> 80 (gap 20), core 2 -> 70 (gap 30).
+        // Phase 2 tries core 1 first (smaller gap 20): donor loss 1800, gain 0 -> rejected (1800 > 3% of ~8620 = 258.6).
+        // Phase 2 then tries core 2 (gap 30): donor loss 2700, gain 3*420*2 = 2520 -> net_extra 180 <= 258.6 -> promoted!
+        const row0 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 900, 900, 900, 900, 0 };
+        const row1 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 0, 0, 0 };
+        const row2 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 1000, 420, 420, 420, 0 };
+        const counts = [_][]const u64{ &row0, &row1, &row2 };
+        var out: [3]u64 = undefined;
+        try t.expect(visitWeightedAllot(&out, &counts, &v, &m, &full, &floor, 80, 240));
+        try t.expectEqualSlices(u64, &.{ 60, 80, 100 }, &out);
+    }
+
+    // 5. Boundary safety: near-maxInt(u64) hit counts, `floor > full` / `full == 0` / `uniform/2 > full`, and
+    //    `n > trial_cap` fallback (`520` layers) must never overflow, panic, or violate reserve/budget invariants.
+    {
+        const v = [_]u32{ 1, 2, 1 };
+        const m = [_]u64{ 10, 10, 10 };
+        const full = [_]u64{ 50, 100, 0 };
+        const floor = [_]u64{ 80, 10, 10 };
+        const hi = std.math.maxInt(u64);
+        const row_max = [_]u64{ hi, hi, hi, hi, hi, hi, hi, hi, hi, hi, 0 };
+        const row_zero = [_]u64{ hi, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        const counts = [_][]const u64{ &row_max, &row_zero, &row_max };
+        var out: [3]u64 = undefined;
+        try t.expect(visitWeightedAllot(&out, &counts, &v, &m, &full, &floor, 120, 110));
+        try t.expectEqualSlices(u64, &.{ 50, 60, 0 }, &out);
+
+        const big_n = 520;
+        var v_big: [big_n]u32 = @splat(1);
+        v_big[big_n - 1] = 2;
+        var m_big: [big_n]u64 = @splat(10);
+        var full_big: [big_n]u64 = @splat(100);
+        var floor_big: [big_n]u64 = @splat(10);
+        const row_donor = [_]u64{ 1000, 900, 800, 700, 600, 500, 400, 300, 200, 100, 0 };
+        const row_core = [_]u64{ 1000, 900, 800, 700, 600, 500, 400, 300, 0, 0, 0 };
+        var counts_big: [big_n][]const u64 = @splat(&row_donor);
+        counts_big[big_n - 1] = &row_core;
+        var out_big: [big_n]u64 = undefined;
+        const uniform_big: u64 = 60;
+        const total_big: u64 = uniform_big * big_n;
+        try t.expect(visitWeightedAllot(&out_big, &counts_big, &v_big, &m_big, &full_big, &floor_big, uniform_big, total_big));
+        var sum_big: u64 = 0;
+        for (out_big, 0..) |o, idx| {
+            try t.expect(o <= full_big[idx]);
+            if (idx + 1 < big_n) try t.expect(o >= 50) else try t.expectEqual(@as(u64, 100), o);
+            sum_big += o;
+        }
+        try t.expect(sum_big <= total_big);
+    }
 }
 
 test "expert_stream GroupCache.victimSlot: SIMD matches scalar across empty, sub-vector, tails, lanes, and tie-breaks" {
