@@ -1231,6 +1231,12 @@ pub const SampleResult = struct {
 /// Sample a token from the last position's logits.
 /// temperature < 0.01 (`isGreedyTemperature`): greedy argmax. Otherwise: scale logits, apply top_p, and sample.
 pub fn sampleToken(logits: mlx.mlx_array, sampling: SamplingParams, generated_ids: ?[]const u32, s: mlx.mlx_stream) !SampleResult {
+    return sampleTokenCounted(logits, sampling, generated_ids, null, s);
+}
+
+/// `sampleToken` whose penalty counts come from the request's `counter` (kept across its ticks, see
+/// `seen_penalty.Counter`) instead of a tally of `generated_ids` made anew; `counter` must follow `generated_ids`.
+pub fn sampleTokenCounted(logits: mlx.mlx_array, sampling: SamplingParams, generated_ids: ?[]const u32, counter: ?*seen_penalty.Counter, s: mlx.mlx_stream) !SampleResult {
     const host = mlx.engine.enter(s);
     defer host.end();
     const shape = mlx.getShape(logits);
@@ -1281,7 +1287,7 @@ pub fn sampleToken(logits: mlx.mlx_array, sampling: SamplingParams, generated_id
     if (penaltyActive(sampling)) {
         if (generated_ids) |ids| {
             if (ids.len > 0) {
-                try applyPenalties(&penalized, current, ids, penaltiesOf(sampling), s);
+                try applyPenaltiesCounted(&penalized, current, ids, counter, penaltiesOf(sampling), s);
                 current = penalized;
                 penalized_owned = true;
             }
@@ -1709,6 +1715,15 @@ pub fn applyTopP(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nucleus
 /// the lazy graph stays intact.
 pub fn applyPenalties(res: *mlx.mlx_array, logits: mlx.mlx_array, generated_ids: []const u32, pen: seen_penalty.Penalties, s: mlx.mlx_stream) !void {
     return applyPenaltiesWithAllocator(std.heap.page_allocator, res, logits, generated_ids, pen, s);
+}
+
+/// `applyPenalties` over the counts `counter` holds for `generated_ids` (a tally made anew when it is null).
+pub fn applyPenaltiesCounted(res: *mlx.mlx_array, logits: mlx.mlx_array, generated_ids: []const u32, counter: ?*seen_penalty.Counter, pen: seen_penalty.Penalties, s: mlx.mlx_stream) !void {
+    const c = counter orelse return applyPenalties(res, logits, generated_ids, pen, s);
+    const shape = mlx.getShape(logits);
+    const counts = try c.array(generated_ids, @intCast(shape[shape.len - 1]));
+    defer _ = mlx.mlx_array_free(counts);
+    try seen_penalty.apply(res, logits, counts, pen, s);
 }
 
 fn applyPenaltiesWithAllocator(allocator: std.mem.Allocator, res: *mlx.mlx_array, logits: mlx.mlx_array, generated_ids: []const u32, pen: seen_penalty.Penalties, s: mlx.mlx_stream) !void {

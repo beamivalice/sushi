@@ -30,6 +30,60 @@ pub fn buildCounts(allocator: std.mem.Allocator, ids: []const u32, vocab: usize)
     return try mlx.newData(buf.ptr, &shape, .int32);
 }
 
+/// Occurrence counts of a request's committed ids that follow the ids as they grow: one `[vocab]` int32 host
+/// buffer kept across ticks, so a tick pays for the ids committed since the last one (`sync`) rather than a fresh
+/// allocation, a zero fill and a pass over every id. Owned by the request's `Generator`; `deinit` frees it. The
+/// `first`/`last`/`synced` witness relies on the ids growing append-only: an in-place overwrite of a middle id that
+/// leaves the length and both ends unchanged is not detected (call `reset`).
+pub const Counter = struct {
+    counts: []i32 = &.{},
+    /// How many of the ids are tallied in `counts`.
+    synced: usize = 0,
+    /// The first and the last tallied id: a cheap witness that the ids are still the ones tallied.
+    first: u32 = 0,
+    last: u32 = 0,
+
+    pub fn deinit(self: *Counter) void {
+        if (self.counts.len != 0) std.heap.page_allocator.free(self.counts);
+        self.* = .{};
+    }
+
+    /// Forgets every tally; the next `sync` starts from zero.
+    pub fn reset(self: *Counter) void {
+        if (self.counts.len != 0) @memset(self.counts, 0);
+        self.synced = 0;
+    }
+
+    /// `counts` equal to a fresh tally of `ids` over `vocab` entries (ids outside the vocab count for nothing).
+    /// Ids that only grew since the last call cost their tail; anything else (shorter, a different first or
+    /// last tallied id, another vocab) starts over.
+    pub fn sync(self: *Counter, ids: []const u32, vocab: usize) !void {
+        if (self.counts.len != vocab) {
+            self.deinit();
+            self.counts = try std.heap.page_allocator.alloc(i32, vocab);
+            @memset(self.counts, 0);
+        }
+        const same = self.synced == 0 or
+            (self.synced <= ids.len and ids[0] == self.first and ids[self.synced - 1] == self.last);
+        if (!same) self.reset();
+        for (ids[self.synced..]) |id| {
+            if (id < vocab) self.counts[id] += 1;
+        }
+        if (ids.len != 0) {
+            self.first = ids[0];
+            self.last = ids[ids.len - 1];
+        }
+        self.synced = ids.len;
+    }
+
+    /// A new `[vocab]` int32 array of the tally of `ids` (`buildCounts`' result); the caller frees it.
+    pub fn array(self: *Counter, ids: []const u32, vocab: usize) !mlx.mlx_array {
+        try self.sync(ids, vocab);
+        const shape = [_]c_int{@intCast(vocab)};
+        return try mlx.newData(self.counts.ptr, &shape, .int32);
+    }
+};
+
 fn asFloat32(out: *mlx.mlx_array, a: mlx.mlx_array, s: mlx.mlx_stream) !void {
     try mlx.check(mlx.mlx_astype(out, a, .float32, s));
 }
@@ -109,7 +163,94 @@ pub fn apply(res: *mlx.mlx_array, logits: mlx.mlx_array, counts: mlx.mlx_array, 
 
 /// Row j of `logits` `[1, L, V]` under the penalties as its serial tick applies them: after the
 /// committed ids (`committed`, `[V]` int32 counts) and `ids[0..j]` (`[1, L]` int32, inclusive, lazy is fine).
+///
+/// Row j differs from `apply(logits, committed)` only at the columns of `ids` (at most L of them), where the
+/// count also holds the occurrences in `ids[0..j]`. So the `[V]` counts penalize the whole block by broadcast,
+/// and the `[1, L, L]` block of those columns is penalized again under its exact counts and written back:
+/// no `[1, L, V]` count tensor. A column named twice gets the same value from both writes (same logit, same
+/// count). An id outside `[0, V)` is clamped to a column it only reads and writes (so it can never read out of the row), and
+/// is masked out of every count, so it penalizes nothing, exactly as in the dense form.
 pub fn shiftRows(out: *mlx.mlx_array, logits: mlx.mlx_array, ids: mlx.mlx_array, committed: mlx.mlx_array, pen: Penalties, s: mlx.mlx_stream) !void {
+    const shape = mlx.getShape(logits);
+    const id_shape = mlx.getShape(ids);
+    if (shape.len != 3 or shape[0] != 1 or id_shape.len != 2 or id_shape[0] != 1 or id_shape[1] != shape[1] or shape[1] == 0 or shape[2] == 0)
+        return shiftRowsDense(out, logits, ids, committed, pen, s);
+    const rows = shape[1];
+    const vocab = shape[2];
+
+    var base = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(base);
+    try apply(&base, logits, committed, pen, s);
+
+    var ids32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ids32);
+    try mlx.check(mlx.mlx_astype(&ids32, ids, .int32, s));
+    const lo = try mlx.newInt(0);
+    defer _ = mlx.mlx_array_free(lo);
+    const hi = try mlx.newInt(vocab - 1);
+    defer _ = mlx.mlx_array_free(hi);
+    var floored = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(floored);
+    try mlx.check(mlx.mlx_maximum(&floored, ids32, lo, s));
+    var safe = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(safe);
+    try mlx.check(mlx.mlx_minimum(&safe, floored, hi, s));
+
+    // The committed count of each drafted id, `[1, 1, L]` along the columns.
+    var committed_at = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(committed_at);
+    try mlx.check(mlx.mlx_take(&committed_at, committed, safe, s));
+    var committed_cols = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(committed_cols);
+    try mlx.check(mlx.mlx_expand_dims(&committed_cols, committed_at, 1, s));
+
+    // hit[1, k, c]: draft k is the id of column c. Summed down k through row j, the occurrences in `ids[0..j]`.
+    var ids_down = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ids_down);
+    try mlx.check(mlx.mlx_expand_dims(&ids_down, safe, 2, s));
+    var ids_across = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ids_across);
+    try mlx.check(mlx.mlx_expand_dims(&ids_across, safe, 1, s));
+    // Only ids that were in range count as occurrences: a clamped stray id must not pose as `0` or `V - 1`.
+    var valid = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(valid);
+    try mlx.check(mlx.mlx_equal(&valid, ids32, safe, s));
+    var valid_down = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(valid_down);
+    try mlx.check(mlx.mlx_expand_dims(&valid_down, valid, 2, s));
+    var same = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(same);
+    try mlx.check(mlx.mlx_equal(&same, ids_down, ids_across, s));
+    var hit = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hit);
+    try mlx.check(mlx.mlx_logical_and(&hit, same, valid_down, s));
+    var hit_i = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hit_i);
+    try mlx.check(mlx.mlx_astype(&hit_i, hit, .int32, s));
+    var through = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(through);
+    try mlx.check(mlx.mlx_cumsum(&through, hit_i, 1, false, true, s));
+    var counts_sub = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(counts_sub);
+    try mlx.check(mlx.mlx_add(&counts_sub, through, committed_cols, s));
+
+    // The raw logits at those columns, row by row: `[1, L, L]`.
+    const block = [_]c_int{ 1, rows, rows };
+    var cols = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cols);
+    try mlx.check(mlx.mlx_broadcast_to(&cols, ids_across, &block, 3, s));
+    var logits_sub = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(logits_sub);
+    try mlx.check(mlx.mlx_take_along_axis(&logits_sub, logits, cols, 2, s));
+    var pen_sub = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pen_sub);
+    try apply(&pen_sub, logits_sub, counts_sub, pen, s);
+
+    try mlx.check(mlx.mlx_put_along_axis(out, base, cols, pen_sub, 2, s));
+}
+
+/// `shiftRows` by the `[1, L, V]` count tensor: any shape, and the reference the block form is tested against.
+pub fn shiftRowsDense(out: *mlx.mlx_array, logits: mlx.mlx_array, ids: mlx.mlx_array, committed: mlx.mlx_array, pen: Penalties, s: mlx.mlx_stream) !void {
     const shape = mlx.getShape(logits);
     var vocab_ids = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(vocab_ids);

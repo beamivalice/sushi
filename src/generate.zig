@@ -186,6 +186,9 @@ pub const Generator = struct {
     stop_token: ?u32 = null,
     eos_token_ids: []const u32,
     generated_ids: std.ArrayList(u32),
+    /// The occurrence counts of `generated_ids` the penalties read, kept across ticks (`seen_penalty.Counter`).
+    /// Host memory only, allocated by the first penalised tick and freed by `deinit`.
+    seen_counter: seen_penalty.Counter = .{},
     /// Degenerate-tail detection must not reconsider a reasoning loop after
     /// its boundary has activated the final-answer grammar. The scheduler
     /// scans only this suffix; a later loop in the answer is still handled by
@@ -1175,6 +1178,7 @@ pub const Generator = struct {
             }
         }
         self.generated_ids.deinit(allocator);
+        self.seen_counter.deinit();
     }
 
     /// Transfer ownership of accumulated SSM checkpoints to the caller.
@@ -1252,7 +1256,7 @@ pub const Generator = struct {
     /// `sampleToken` after the committed ids, the serial draw that reads its token back.
     fn sampleSync(self: *Generator, logits: mlx.mlx_array) !sampler.SampleResult {
         const run = try arch_cooler.beginSample(self.xfm, sampler.syncMix(self.sampling, self.generated_ids.items));
-        const r = sampler.sampleToken(logits, self.sampling, self.generated_ids.items, self.xfm.outStream()) catch |e| {
+        const r = sampler.sampleTokenCounted(logits, self.sampling, self.generated_ids.items, &self.seen_counter, self.xfm.outStream()) catch |e| {
             run.fail();
             return e;
         };
@@ -1291,7 +1295,7 @@ pub const Generator = struct {
             const host = mlx.engine.enter(self.xfm.outStream());
             defer host.end();
             const shape = mlx.getShape(logits.*);
-            const committed = try seen_penalty.buildCounts(std.heap.page_allocator, self.generated_ids.items, @intCast(shape[shape.len - 1]));
+            const committed = try self.seen_counter.array(self.generated_ids.items, @intCast(shape[shape.len - 1]));
             defer _ = mlx.mlx_array_free(committed);
             try seen_penalty.shiftRows(&out, logits.*, ids, committed, sampler.penaltiesOf(self.sampling), self.xfm.outStream());
             try glue.keep(&out);
