@@ -3543,15 +3543,15 @@ test "RDMA coherent staging ring copies aligned and odd-tail GPU writes and fenc
     const stock = @import("stock.zig");
     const ops = @import("ops.zig");
     try core.sync();
-    defer core.sync() catch {};
     const dev = try metal.device();
     const prev_stride = core.rdma_cb_stride;
     defer core.rdma_cb_stride = prev_stride;
-    defer core.setRdmaSync(null);
 
     const slots: u32 = 2;
     const slot_bytes: usize = 32 * 1024;
     const gbuf = try dev.alloc(64);
+    // LIFO: runs after the buffers below are released.
+    defer metal.commitResident();
     defer gbuf.release();
     const rbuf = try dev.alloc(64);
     defer rbuf.release();
@@ -3593,6 +3593,15 @@ test "RDMA coherent staging ring copies aligned and odd-tail GPU writes and fenc
     };
     core.rdma_cb_stride = 1;
     core.setRdmaSync(rs);
+    defer {
+        core.sync() catch {};
+        core.setRdmaSync(null);
+    }
+    // Runs first: releases any GPU `fence_wait` spin so `sync` can retire the passes before the buffers are freed.
+    defer {
+        rdma_ptr.store(10, .release);
+        done_seq.store(10, .release);
+    }
 
     // 1. Aligned 30,720-byte tensor (matching DS-V4.1 3-row bf16 hidden state) staged into slot 1.
     const n_u32: usize = 30720 / 4;
@@ -3655,4 +3664,110 @@ test "RDMA coherent staging ring copies aligned and odd-tail GPU writes and fenc
     const p3 = core.rdmaStagePtr(x3, 3).?;
     const got3 = @as([*]const u32, @ptrCast(@alignCast(p3)))[0..4];
     try t.expectEqualSlices(u32, &[_]u32{ 14, 16, 18, 20 }, got3);
+}
+
+test "RDMA staged submit of a chained collective source fences the prior RDMA write and tracks the GPU read" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const stock = @import("stock.zig");
+    const ops = @import("ops.zig");
+    try core.sync();
+    const dev = try metal.device();
+    const prev_stride = core.rdma_cb_stride;
+    defer core.rdma_cb_stride = prev_stride;
+
+    const slots: u32 = 2;
+    const slot_bytes: usize = 4 * 1024;
+    const gbuf = try dev.alloc(64);
+    // LIFO: runs after the buffers below are released.
+    defer metal.commitResident();
+    defer gbuf.release();
+    const rbuf = try dev.alloc(64);
+    defer rbuf.release();
+    const sbuf = try dev.alloc(slots * slot_bytes);
+    defer sbuf.release();
+    @memset(gbuf.bytes(), 0);
+    @memset(rbuf.bytes(), 0);
+    @memset(sbuf.bytes(), 0xEE);
+
+    const gpu_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(gbuf.bytes().ptr));
+    const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rbuf.bytes().ptr));
+    var done_seq: std.atomic.Value(u64) = .init(0);
+    const Ctx = struct {
+        rdma_ptr: *std.atomic.Value(u32),
+        done_seq: *std.atomic.Value(u64),
+        fn waitFn(ptr: *anyopaque, seq: u64) core.Error!void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            c.rdma_ptr.store(@truncate(seq), .release);
+            c.done_seq.store(seq, .release);
+        }
+    };
+    var ctx: Ctx = .{ .rdma_ptr = rdma_ptr, .done_seq = &done_seq };
+    core.rdma_cb_stride = 1;
+    core.setRdmaSync(.{
+        .gpu_done_buf = gbuf,
+        .rdma_done_buf = rbuf,
+        .gpu_done_ptr = gpu_ptr,
+        .rdma_done_ptr = rdma_ptr,
+        .rdma_done_seq = &done_seq,
+        .fence_wait = try stock.kernel("fence_wait"),
+        .input_coherent = try stock.kernel("input_coherent"),
+        .fence_update = try stock.kernel("sushi_rdma_fence_update"),
+        .stage_copy = try stock.kernel("sushi_rdma_stage_copy"),
+        .stage_buf = sbuf,
+        .stage_ptr = sbuf.bytes().ptr,
+        .stage_slots = slots,
+        .stage_slot_bytes = slot_bytes,
+        .wait_fn = Ctx.waitFn,
+        .ctx = &ctx,
+    });
+    defer {
+        core.sync() catch {};
+        core.setRdmaSync(null);
+    }
+    // Runs first: releases any GPU `fence_wait` spin so `sync` can retire the passes before the buffers are freed.
+    defer {
+        rdma_ptr.store(10, .release);
+        done_seq.store(10, .release);
+    }
+
+    const n: usize = 64;
+    const host_in: [64]u32 = @splat(1);
+    const a = try core.fromHost(std.mem.sliceAsBytes(&host_in), .uint32, &.{@intCast(n)});
+    defer core.release(a);
+    const x = try ops.binary(.add, a, a);
+    defer core.release(x);
+    // `y` is the RDMA destination of job 1 and the source of job 2, with no GPU op in between (`y = sum(x); z = gather(y)`).
+    const y = try core.freshHost(.uint32, &.{@intCast(n)});
+    defer core.release(y);
+    const z = try core.freshHost(.uint32, &.{@intCast(n)});
+    defer core.release(z);
+
+    try core.submitForRdma(x, y, 1);
+    while (gpu_ptr.load(.acquire) < 1) std.atomic.spinLoopHint();
+    const s = try core.test_hooks.getState();
+    try t.expectEqual(@as(u64, 1), y.store.rdma.get().write_seq);
+    try t.expectEqual(@as(u64, 0), s.sched.rdma.gpu_waited_rdma);
+
+    // Job 2 stages `y` on the GPU: the pass must `fence_wait` for job 1's RDMA write before `stage_copy` reads it.
+    try core.submitForRdma(y, z, 2);
+    try t.expectEqual(@as(u64, 1), s.sched.rdma.gpu_waited_rdma);
+    // The staged GPU read is tracked as a bind of the pass it ran in, like any dispatch operand.
+    try t.expectEqual(s.sched.seq - 1, y.store.seq);
+    try t.expectEqual(s.sched.seq - 1, y.store.bind_seq);
+
+    // RDMA job 1 has not finished: the GPU spins in `fence_wait(1)` and has not staged or signaled job 2.
+    const nap: std.c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
+    _ = std.c.nanosleep(&nap, null);
+    try t.expectEqual(@as(u32, 1), gpu_ptr.load(.acquire));
+
+    // The RDMA worker writes `y`, then completes job 1: job 2 must stage these bytes, not the stale zeros.
+    const y_bytes = y.store.ptr[0 .. n * 4];
+    for (y_bytes, 0..) |*b, i| b.* = @intCast(0x40 + (i & 0x3f));
+    rdma_ptr.store(1, .release);
+    done_seq.store(1, .release);
+    while (gpu_ptr.load(.acquire) < 2) std.atomic.spinLoopHint();
+
+    const p2 = core.rdmaStagePtr(y, 2).?;
+    for (0..n * 4) |i| try t.expectEqual(@as(u8, @intCast(0x40 + (i & 0x3f))), p2[i]);
 }

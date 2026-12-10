@@ -534,6 +534,8 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
     }
     const dev = try metal.device();
     const gbuf = try dev.alloc(64);
+    // Registered first, so it runs after any of `gbuf`/`rbuf`/`sbuf` is released (LIFO), as `takeDown` does.
+    errdefer metal.commitResident();
     @memset(gbuf.bytes(), 0);
     gpu_done_buf = gbuf;
     errdefer {
@@ -2986,4 +2988,71 @@ test "tp: workerLoop early ReadySignal wakeup, idempotent fallback fire, and err
     try t.expectEqual(@as(?anyerror, error.JacclPostRecvFailed), rdma_queue.firstError());
     try t.expect(isLost());
     try t.expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 3));
+}
+
+test "tp: workerLoop keeps FIFO order across mixed staged (wait_gpu) and host_synced (no wait_gpu) jobs" {
+    const t = std.testing;
+    defer deinit();
+
+    const MixCtx = struct {
+        gpu_done: std.atomic.Value(u32) = .init(0),
+        rdma_done: std.atomic.Value(u32) = .init(0),
+        order: [3]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0) },
+        calls: std.atomic.Value(usize) = .init(0),
+
+        fn exec(ctx_ptr: ?*anyopaque, job: RdmaJob, _: *const std.atomic.Value(bool), _: *jaccl.ReadySignal) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+            const idx = self.calls.fetchAdd(1, .acq_rel);
+            if (idx < self.order.len) self.order[idx].store(job.seq, .release);
+        }
+
+        fn runWorker(self: *@This()) void {
+            workerLoop(&rdma_queue, &self.gpu_done, &self.rdma_done);
+        }
+
+        fn nap() void {
+            const req: std.c.timespec = .{ .sec = 0, .nsec = 30 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&req, null);
+        }
+    };
+
+    var ctx: MixCtx = .{};
+    size = 2;
+    rank = 0;
+    rdma_seq = 3;
+    rdma_queue = .{
+        .wait_timeout_ns = .init(5 * std.time.ns_per_s),
+        .rdma_done_override = &ctx.rdma_done,
+        .exec_fn = MixCtx.exec,
+        .exec_ctx = &ctx,
+    };
+    // Job 1 and 3 are staged (the worker waits for `gpu_done >= fence_val`); job 2 is `host_synced`
+    // (its source was synchronized on the host, so the worker must not wait for its GPU fence).
+    rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true };
+    rdma_queue.ring[1] = .{ .seq = 2, .fence_val = 2, .wait_gpu = false };
+    rdma_queue.ring[2] = .{ .seq = 3, .fence_val = 3, .wait_gpu = true };
+    rdma_queue.head.store(3, .release);
+    worker_thread = try std.Thread.spawn(.{}, MixCtx.runWorker, .{&ctx});
+
+    // 1. Job 1 gates the queue: the un-gated job 2 behind it must not overtake it.
+    MixCtx.nap();
+    try t.expectEqual(@as(usize, 0), ctx.calls.load(.acquire));
+    try t.expectEqual(@as(u64, 0), rdma_queue.tail.load(.acquire));
+
+    // 2. GPU reaches job 1's fence: job 1 runs, then host_synced job 2 runs without `gpu_done >= 2`.
+    ctx.gpu_done.store(1, .release);
+    while (rdma_queue.tail.load(.acquire) < 2) std.atomic.spinLoopHint();
+    try t.expectEqual(@as(u64, 1), ctx.order[0].load(.acquire));
+    try t.expectEqual(@as(u64, 2), ctx.order[1].load(.acquire));
+    try t.expectEqual(@as(u32, 2), ctx.rdma_done.load(.acquire));
+
+    // 3. Staged job 3 still waits for its own GPU fence.
+    MixCtx.nap();
+    try t.expectEqual(@as(usize, 2), ctx.calls.load(.acquire));
+    try t.expectEqual(@as(u64, 2), rdma_queue.tail.load(.acquire));
+    ctx.gpu_done.store(3, .release);
+    while (rdma_queue.tail.load(.acquire) < 3) std.atomic.spinLoopHint();
+    try t.expectEqual(@as(u64, 3), ctx.order[2].load(.acquire));
+    try t.expectEqual(@as(u32, 3), ctx.rdma_done.load(.acquire));
+    try t.expect(!isLost());
 }
