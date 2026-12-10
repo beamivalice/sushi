@@ -1821,17 +1821,9 @@ const Measure = struct {
     }
 };
 
-fn resetRecorder(r: *plan.Recorder) void {
-    r.asks.clearRetainingCapacity();
-    r.events.clearRetainingCapacity();
-    r.deaths = 0;
-    r.oom = false;
-    r.escape = null;
-}
-
 /// Reusable dry-mode PSO-discovery session: allocates dry state, fixed logit/id blocks, and up to 16 dry
 /// `Request` states ONCE across an entire sweep (`makeGroupPipelines`, `makeWarmPipelines`, dry `warmWide`),
-/// drives every `plan.choose` branch via `plan.Driver`, and skips `rec.end()` trace validation/copies.
+/// drives every `plan.choose` branch via `plan.DryStage`, and skips `rec.end()` trace validation/copies.
 pub const DrySession = struct {
     m: *Model,
     gpa: std.mem.Allocator,
@@ -1852,8 +1844,8 @@ pub const DrySession = struct {
     ids_buf: []u32 = &.{},
     probe_suppress: ?mlx.mlx_array = null,
     settled_sampled: bool = false,
-    prep_rec: plan.Recorder,
-    run_rec: plan.Recorder,
+    prep_stage: plan.DryStage,
+    run_stage: plan.DryStage,
 
     pub fn init(m: *Model, gpa: std.mem.Allocator, reach: usize) !DrySession {
         try ensureSpecFixed(m);
@@ -1874,8 +1866,8 @@ pub const DrySession = struct {
             .held_pick_turn = m.pick_turn,
             .held_ids = m.ids_fixed,
             .held_pf = m.pass_fixed,
-            .prep_rec = plan.Recorder.begin(gpa),
-            .run_rec = plan.Recorder.begin(gpa),
+            .prep_stage = plan.DryStage.init(gpa),
+            .run_stage = plan.DryStage.init(gpa),
         };
         m.logits_fixed = .{ null, null };
         m.pick_fixed = .{ null, null };
@@ -1886,12 +1878,12 @@ pub const DrySession = struct {
 
         var prep_driver: plan.Driver = .{ .gpa = gpa };
         defer prep_driver.deinit();
-        resetRecorder(&self.prep_rec);
-        try core.beginRecording(.{ .dry = .{ .driver = &prep_driver } }, &self.prep_rec);
-        defer core.endRecording() catch {};
-        try m.makeLogitsBlocks();
-        try m.makeIdsBlock();
-        if (self.prep_rec.oom) return error.OutOfMemory;
+        try self.prep_stage.recordOne(&prep_driver, .zeros, m, struct {
+            fn f(mdl: *Model) !void {
+                try mdl.makeLogitsBlocks();
+                try mdl.makeIdsBlock();
+            }
+        }.f);
         return self;
     }
 
@@ -1924,8 +1916,8 @@ pub const DrySession = struct {
         m.route_spec = self.spec_was;
         self.lent.end();
         dsv41_model.ownEnd(m, self.own);
-        self.run_rec.deinit();
-        self.prep_rec.deinit();
+        self.run_stage.deinit();
+        self.prep_stage.deinit();
     }
 
     pub fn run(self: *DrySession, _: *Model, _: std.mem.Allocator, _: usize, probe: Probe) !void {
@@ -1949,104 +1941,112 @@ pub const DrySession = struct {
         m.route_spec = probe.route_spec;
         m.serves_rows = self.serves_was or (probe.phase == .joined or probe.phase == .draft_batch or probe.phase == .finish_verify_joined);
 
-        var driver: plan.Driver = .{ .gpa = self.gpa };
-        defer driver.deinit();
-        while (true) {
-            try self.runPass(probe, ids_kind, &driver);
-            if (!try driver.next()) break;
-        }
+        const PassCtx = struct { s: *DrySession, probe: Probe, ids_kind: Ids };
+        _ = try self.run_stage.runDriven(PassCtx{ .s = self, .probe = probe, .ids_kind = ids_kind }, struct {
+            fn f(c: PassCtx, stage: *plan.DryStage, driver: *plan.Driver) !void {
+                try c.s.runPass(c.probe, c.ids_kind, stage, driver);
+            }
+        }.f);
     }
 
-    fn runPass(self: *DrySession, probe: Probe, ids_kind: Ids, driver: *plan.Driver) !void {
+    fn runPass(self: *DrySession, probe: Probe, ids_kind: Ids, stage: *plan.DryStage, driver: *plan.Driver) !void {
         const m = self.m;
         const gpa = self.gpa;
-        var seg_ids: [16][cfg_mod.ring_slack]u32 = undefined;
-        var segs: [16]dsv41_forward.Seg = undefined;
-        var rptrs: [16]*dsv41_model.Request = undefined;
-        var t1s: [16]u32 = undefined;
-        var accepteds_buf: [16]usize = undefined;
+        const PassState = struct {
+            s: *DrySession,
+            probe: Probe,
+            ids_kind: Ids,
+            seg_ids: [16][cfg_mod.ring_slack]u32 = undefined,
+            segs: [16]dsv41_forward.Seg = undefined,
+            rptrs: [16]*dsv41_model.Request = undefined,
+            t1s: [16]u32 = undefined,
+            accepteds_buf: [16]usize = undefined,
+        };
+        var ps: PassState = .{ .s = self, .probe = probe, .ids_kind = ids_kind };
 
         {
             var prep_driver: plan.Driver = .{ .gpa = gpa };
             defer prep_driver.deinit();
-            resetRecorder(&self.prep_rec);
-            try core.beginRecording(.{ .dry = .{ .driver = &prep_driver } }, &self.prep_rec);
-            defer core.endRecording() catch {};
-
-            switch (probe.phase) {
-                .forward, .wide => {
-                    if (!self.own_seeded) {
-                        try dryState(m, probe.n, self.reach);
-                        self.own_seeded = true;
-                    } else {
-                        try reseedDryState(m, try dsv41_model.ensureState(m), probe.n);
-                    }
-                },
-                .draft => {
-                    if (!self.own_seeded) {
-                        try dryState(m, probe.n, self.reach);
-                        self.own_seeded = true;
-                    } else {
-                        try reseedDryState(m, try dsv41_model.ensureState(m), probe.n);
-                    }
-                    if (probe.draft_sampled and self.probe_suppress == null) {
-                        const owned_mask = mlx.engine.widePhase();
-                        defer owned_mask.end();
-                        self.probe_suppress = (try mlx_pages.ringBuffer(&.{@intCast(m.cfg.vocab)}, .bool_, dsv41_model.stateStream(m))).array;
-                    }
-                },
-                .finish_verify => {
-                    if (!self.own_seeded) {
-                        try dryState(m, probe.n, self.reach);
-                        self.own_seeded = true;
-                    } else {
-                        try reseedDryState(m, try dsv41_model.ensureState(m), probe.n);
-                    }
-                    const st = try dsv41_model.ensureState(m);
-                    if (probe.rows > 1) try dsv41_forward.beginVerifyState(m, st, probe.rows);
-                    try seedDryVerify(m, st, probe.rows);
-                },
-                .joined, .draft_batch, .finish_verify_joined => {
-                    for (0..probe.groups.len) |i| {
-                        const ni = if (i < probe.ns.len) probe.ns[i] else probe.n;
-                        if (i >= self.req_made) {
-                            var req = try dsv41_model.Request.init(gpa, 0);
-                            errdefer {
-                                req.model = null;
-                                req.deinit();
+            try self.prep_stage.recordOne(&prep_driver, .zeros, &ps, struct {
+                fn prep(st_in: *PassState) !void {
+                    const sess = st_in.s;
+                    const mdl = sess.m;
+                    const pr = st_in.probe;
+                    switch (pr.phase) {
+                        .forward, .wide => {
+                            if (!sess.own_seeded) {
+                                try dryState(mdl, pr.n, sess.reach);
+                                sess.own_seeded = true;
+                            } else {
+                                try reseedDryState(mdl, try dsv41_model.ensureState(mdl), pr.n);
                             }
-                            {
-                                const gl = dsv41_model.lend(m, &req);
-                                defer gl.end();
-                                try dryState(m, ni, self.reach);
-                                try m.makeRequestLogits(&req);
+                        },
+                        .draft => {
+                            if (!sess.own_seeded) {
+                                try dryState(mdl, pr.n, sess.reach);
+                                sess.own_seeded = true;
+                            } else {
+                                try reseedDryState(mdl, try dsv41_model.ensureState(mdl), pr.n);
                             }
-                            self.reqs[i] = req;
-                            self.req_made = i + 1;
-                        } else if (self.reqs[i].state) |*st| {
-                            try reseedDryState(m, st, ni);
-                        } else {
-                            const gl = dsv41_model.lend(m, &self.reqs[i]);
-                            defer gl.end();
-                            try dryState(m, ni, self.reach);
-                            try m.makeRequestLogits(&self.reqs[i]);
-                        }
-                        rptrs[i] = &self.reqs[i];
-                        const w: usize = probe.groups[i];
-                        spreadIds(&m.cfg, seg_ids[i][0..w], ids_kind, false);
-                        segs[i] = .{ .request = &self.reqs[i], .ids = seg_ids[i][0..w] };
-                        t1s[i] = seg_ids[i][0];
-                        if ((probe.phase == .joined and w > 1) or probe.phase == .finish_verify_joined) {
-                            if (w > 1) try dsv41_forward.beginVerifyReq(m, &self.reqs[i], w);
-                            accepteds_buf[i] = if (i < probe.accepteds.len) probe.accepteds[i] else 0;
-                        }
-                        if (probe.phase == .finish_verify_joined) {
-                            try seedDryVerify(m, &self.reqs[i].state.?, w);
-                        }
+                            if (pr.draft_sampled and sess.probe_suppress == null) {
+                                const owned_mask = mlx.engine.widePhase();
+                                defer owned_mask.end();
+                                sess.probe_suppress = (try mlx_pages.ringBuffer(&.{@intCast(mdl.cfg.vocab)}, .bool_, dsv41_model.stateStream(mdl))).array;
+                            }
+                        },
+                        .finish_verify => {
+                            if (!sess.own_seeded) {
+                                try dryState(mdl, pr.n, sess.reach);
+                                sess.own_seeded = true;
+                            } else {
+                                try reseedDryState(mdl, try dsv41_model.ensureState(mdl), pr.n);
+                            }
+                            const st = try dsv41_model.ensureState(mdl);
+                            if (pr.rows > 1) try dsv41_forward.beginVerifyState(mdl, st, pr.rows);
+                            try seedDryVerify(mdl, st, pr.rows);
+                        },
+                        .joined, .draft_batch, .finish_verify_joined => {
+                            for (0..pr.groups.len) |i| {
+                                const ni = if (i < pr.ns.len) pr.ns[i] else pr.n;
+                                if (i >= sess.req_made) {
+                                    var req = try dsv41_model.Request.init(sess.gpa, 0);
+                                    errdefer {
+                                        req.model = null;
+                                        req.deinit();
+                                    }
+                                    {
+                                        const gl = dsv41_model.lend(mdl, &req);
+                                        defer gl.end();
+                                        try dryState(mdl, ni, sess.reach);
+                                        try mdl.makeRequestLogits(&req);
+                                    }
+                                    sess.reqs[i] = req;
+                                    sess.req_made = i + 1;
+                                } else if (sess.reqs[i].state) |*st| {
+                                    try reseedDryState(mdl, st, ni);
+                                } else {
+                                    const gl = dsv41_model.lend(mdl, &sess.reqs[i]);
+                                    defer gl.end();
+                                    try dryState(mdl, ni, sess.reach);
+                                    try mdl.makeRequestLogits(&sess.reqs[i]);
+                                }
+                                st_in.rptrs[i] = &sess.reqs[i];
+                                const w: usize = pr.groups[i];
+                                spreadIds(&mdl.cfg, st_in.seg_ids[i][0..w], st_in.ids_kind, false);
+                                st_in.segs[i] = .{ .request = &sess.reqs[i], .ids = st_in.seg_ids[i][0..w] };
+                                st_in.t1s[i] = st_in.seg_ids[i][0];
+                                if ((pr.phase == .joined and w > 1) or pr.phase == .finish_verify_joined) {
+                                    if (w > 1) try dsv41_forward.beginVerifyReq(mdl, &sess.reqs[i], w);
+                                    st_in.accepteds_buf[i] = if (i < pr.accepteds.len) pr.accepteds[i] else 0;
+                                }
+                                if (pr.phase == .finish_verify_joined) {
+                                    try seedDryVerify(mdl, &sess.reqs[i].state.?, w);
+                                }
+                            }
+                        },
                     }
-                },
-            }
-            if (self.prep_rec.oom) return error.OutOfMemory;
+                }
+            }.prep);
         }
 
         defer switch (probe.phase) {
@@ -2056,83 +2056,86 @@ pub const DrySession = struct {
             .joined, .draft_batch, .finish_verify_joined => for (0..probe.groups.len) |i| dsv41_forward.dropVerifyReq(&self.reqs[i]),
         };
 
-        resetRecorder(&self.run_rec);
-        try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = .zeros } }, &self.run_rec);
-        defer core.endRecording() catch {};
-        const scope: ?GemmScope = if (probe.phase == .wide or probe.phase == .joined or probe.phase == .draft or probe.phase == .draft_batch or probe.phase == .finish_verify_joined or (probe.phase == .forward and probe.rows > 1)) try GemmScope.begin() else null;
-        defer if (scope) |sc| sc.end();
+        try stage.recordOne(driver, .zeros, &ps, struct {
+            fn exec(st_in: *PassState) !void {
+                const sess = st_in.s;
+                const mdl = sess.m;
+                const pr = st_in.probe;
+                const scope: ?GemmScope = if (pr.phase == .wide or pr.phase == .joined or pr.phase == .draft or pr.phase == .draft_batch or pr.phase == .finish_verify_joined or (pr.phase == .forward and pr.rows > 1)) try GemmScope.begin() else null;
+                defer if (scope) |sc| sc.end();
 
-        switch (probe.phase) {
-            .forward, .wide => {
-                var vis_arr = mlx.mlx_array_new();
-                defer if (vis_arr.ctx != null) {
-                    _ = mlx.mlx_array_free(vis_arr);
-                };
-                const vr: ?dsv41_model.VisionRows = if (probe.has_img) blk: {
-                    try mlx.check(mlx.mlx_zeros(&vis_arr, &[_]c_int{ @intCast(probe.rows), @intCast(m.cfg.dim) }, 2, m.act, dsv41_model.stateStream(m)));
-                    break :blk .{ .rows = vis_arr, .offset = 0 };
-                } else null;
+                switch (pr.phase) {
+                    .forward, .wide => {
+                        var vis_arr = mlx.mlx_array_new();
+                        defer if (vis_arr.ctx != null) {
+                            _ = mlx.mlx_array_free(vis_arr);
+                        };
+                        const vr: ?dsv41_model.VisionRows = if (pr.has_img) blk: {
+                            try mlx.check(mlx.mlx_zeros(&vis_arr, &[_]c_int{ @intCast(pr.rows), @intCast(mdl.cfg.dim) }, 2, mdl.act, dsv41_model.stateStream(mdl)));
+                            break :blk .{ .rows = vis_arr, .offset = 0 };
+                        } else null;
 
-                const fwd_kind: Model.Forward = if (probe.phase == .wide or probe.rows > exl3.kernels.DECODE_ROWS_MAX) .prefill else .step;
-                if (probe.ced_skip) {
-                    const armed = m.arm(fwd_kind);
-                    defer armed.end();
-                    errdefer dsv41_moe.pipeDrain(m.pipeCtx()) catch {};
-                    try dsv41_forward.extendState(m, self.ids_buf[0..probe.rows], dsv41_weights.SPAN, vr, &.{});
-                    try dsv41_moe.pipeDrain(m.pipeCtx());
-                } else if (probe.verify) {
-                    const lg = try dsv41_forward.verify(m, self.ids_buf[0..probe.rows]);
-                    _ = mlx.mlx_array_free(lg);
-                } else {
-                    const armed = m.arm(fwd_kind);
-                    defer armed.end();
-                    armed.lazyHead(probe.lazy_head);
-                    const lg = try dsv41_model.extendVision(m, self.ids_buf[0..probe.rows], probe.want, dsv41_weights.SPAN, vr);
-                    _ = mlx.mlx_array_free(lg);
+                        const fwd_kind: Model.Forward = if (pr.phase == .wide or pr.rows > exl3.kernels.DECODE_ROWS_MAX) .prefill else .step;
+                        if (pr.ced_skip) {
+                            const armed = mdl.arm(fwd_kind);
+                            defer armed.end();
+                            errdefer dsv41_moe.pipeDrain(mdl.pipeCtx()) catch {};
+                            try dsv41_forward.extendState(mdl, sess.ids_buf[0..pr.rows], dsv41_weights.SPAN, vr, &.{});
+                            try dsv41_moe.pipeDrain(mdl.pipeCtx());
+                        } else if (pr.verify) {
+                            const lg = try dsv41_forward.verify(mdl, sess.ids_buf[0..pr.rows]);
+                            _ = mlx.mlx_array_free(lg);
+                        } else {
+                            const armed = mdl.arm(fwd_kind);
+                            defer armed.end();
+                            armed.lazyHead(pr.lazy_head);
+                            const lg = try dsv41_model.extendVision(mdl, sess.ids_buf[0..pr.rows], pr.want, dsv41_weights.SPAN, vr);
+                            _ = mlx.mlx_array_free(lg);
+                        }
+                    },
+                    .draft => {
+                        var d = if (pr.draft_sampled)
+                            try dsv41_forward.draftMeasuredSampled(mdl, sess.ids_buf[0], @intCast(pr.rows), .{
+                                .sampling = .{
+                                    .temperature = 0.8,
+                                    .top_p = 0.95,
+                                    .top_k = 40,
+                                    .min_p = 0.05,
+                                    .suppress_mask = sess.probe_suppress,
+                                },
+                                .draw_root = 1,
+                                .draw_base = 0,
+                            }, null)
+                        else
+                            try dsv41_forward.draftMeasured(mdl, sess.ids_buf[0], pr.draft_heads, @intCast(pr.rows), null);
+                        d.deinit();
+                    },
+                    .finish_verify => {
+                        try dsv41_forward.finishVerify(mdl, pr.keep - 1);
+                    },
+                    .joined => {
+                        const n = pr.groups.len;
+                        const push = mdl.pushRowsLmHeadNax(if (pr.lm_head_nax) true else null);
+                        defer push.end();
+                        const armed = mdl.arm(.rows);
+                        defer armed.end();
+                        armed.lazyHead(pr.lazy_head);
+                        const joined = try dsv41_forward.extendRows(mdl, st_in.segs[0..n]);
+                        try freeJoinedViewsAndFree(joined, sess.reqs[0..n], st_in.segs[0..n], mdl);
+                    },
+                    .draft_batch => {
+                        const n = pr.groups.len;
+                        var drafts: [16]dsv41_forward.Draft = undefined;
+                        try dsv41_forward.draftBatch(mdl, st_in.rptrs[0..n], st_in.t1s[0..n], pr.groups[0..n], pr.draft_heads, drafts[0..n]);
+                        for (drafts[0..n]) |*d| d.deinit();
+                    },
+                    .finish_verify_joined => {
+                        const n = pr.groups.len;
+                        try dsv41_forward.finishVerifyJoined(mdl, st_in.rptrs[0..n], st_in.accepteds_buf[0..n]);
+                    },
                 }
-            },
-            .draft => {
-                var d = if (probe.draft_sampled)
-                    try dsv41_forward.draftMeasuredSampled(m, self.ids_buf[0], @intCast(probe.rows), .{
-                        .sampling = .{
-                            .temperature = 0.8,
-                            .top_p = 0.95,
-                            .top_k = 40,
-                            .min_p = 0.05,
-                            .suppress_mask = self.probe_suppress,
-                        },
-                        .draw_root = 1,
-                        .draw_base = 0,
-                    }, null)
-                else
-                    try dsv41_forward.draftMeasured(m, self.ids_buf[0], probe.draft_heads, @intCast(probe.rows), null);
-                d.deinit();
-            },
-            .finish_verify => {
-                try dsv41_forward.finishVerify(m, probe.keep - 1);
-            },
-            .joined => {
-                const n = probe.groups.len;
-                const push = m.pushRowsLmHeadNax(if (probe.lm_head_nax) true else null);
-                defer push.end();
-                const armed = m.arm(.rows);
-                defer armed.end();
-                armed.lazyHead(probe.lazy_head);
-                const joined = try dsv41_forward.extendRows(m, segs[0..n]);
-                try freeJoinedViewsAndFree(joined, self.reqs[0..n], segs[0..n], m);
-            },
-            .draft_batch => {
-                const n = probe.groups.len;
-                var drafts: [16]dsv41_forward.Draft = undefined;
-                try dsv41_forward.draftBatch(m, rptrs[0..n], t1s[0..n], probe.groups[0..n], probe.draft_heads, drafts[0..n]);
-                for (drafts[0..n]) |*d| d.deinit();
-            },
-            .finish_verify_joined => {
-                const n = probe.groups.len;
-                try dsv41_forward.finishVerifyJoined(m, rptrs[0..n], accepteds_buf[0..n]);
-            },
-        }
-        if (self.run_rec.oom) return error.OutOfMemory;
+            }
+        }.exec);
     }
 };
 
@@ -2514,9 +2517,8 @@ pub fn makeGroupPipelines(m: *Model, gpa: std.mem.Allocator) !bool {
     if (!m.serves_rows) return true;
     if (m.plans != null) try p.releaseAliasLease();
     if (m.loop != null) try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
-    const was = core.dry_makes;
-    core.dry_makes = true;
-    defer core.dry_makes = was;
+    const dry = plan.DryMakesGuard.begin();
+    defer dry.end();
     const made = core.pipelines;
     const t0 = core.nowNs();
     var session = try DrySession.init(m, gpa, p.reach);
@@ -2536,9 +2538,8 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
     if (m.plans != null) try p.releaseAliasLease();
     if (m.loop != null) try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
 
-    const was_dry = core.dry_makes;
-    core.dry_makes = true;
-    defer core.dry_makes = was_dry;
+    const dry = plan.DryMakesGuard.begin();
+    defer dry.end();
 
     const made0 = core.pipelines;
     const t0 = core.nowNs();

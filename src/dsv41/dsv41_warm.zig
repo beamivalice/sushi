@@ -140,24 +140,16 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
     }
 }
 
-fn runDryStage(m: *Model, rec: *plan_api.Recorder, ctx: anytype, comptime body: anytype) !void {
-    var driver: plan_api.Driver = .{ .gpa = m.gpa };
-    defer driver.deinit();
-    while (true) {
-        rec.asks.clearRetainingCapacity();
-        rec.events.clearRetainingCapacity();
-        rec.deaths = 0;
-        rec.oom = false;
-        rec.escape = null;
-        try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = .zeros } }, rec);
-        defer core.endRecording() catch {};
-        defer dsv41_model.resetState(m);
-        const gemm = try exl3.linear.GemmScope.begin();
-        defer gemm.end();
-        try body(ctx);
-        if (rec.oom) return error.OutOfMemory;
-        if (!try driver.next()) break;
-    }
+fn runDryStage(m: *Model, stage: *plan_api.DryStage, ctx: anytype, comptime body: anytype) !void {
+    const Wrap = struct { m: *Model, inner: @TypeOf(ctx) };
+    _ = try stage.run(Wrap{ .m = m, .inner = ctx }, struct {
+        fn run(w: Wrap) !void {
+            defer dsv41_model.resetState(w.m);
+            const gemm = try exl3.linear.GemmScope.begin();
+            defer gemm.end();
+            try body(w.inner);
+        }
+    }.run);
 }
 
 /// Dry PSO discovery for D97 static-bill loads (`m.plans != null`, `!tp.on()`, `!core.sealed`):
@@ -207,12 +199,11 @@ fn warmEngineDry(m: *Model, t1: u32) !void {
         m.pass_fixed = held_pf;
     }
 
-    const was_dry = core.dry_makes;
-    core.dry_makes = true;
-    defer core.dry_makes = was_dry;
+    const dry = plan_api.DryMakesGuard.begin();
+    defer dry.end();
 
-    var rec = plan_api.Recorder.begin(m.gpa);
-    defer rec.deinit();
+    var stage = plan_api.DryStage.init(m.gpa);
+    defer stage.deinit();
 
     var wide: [256]u32 = undefined;
     for (&wide, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % m.cfg.vocab);
@@ -223,13 +214,13 @@ fn warmEngineDry(m: *Model, t1: u32) !void {
     const T1Ctx = struct { m: *Model, t1: u32 };
     const WideCtx = struct { m: *Model, t1: u32, wide: []const u32, wide_ws: [4]usize };
 
-    try runDryStage(m, &rec, T1Ctx{ .m = m, .t1 = t1 }, struct {
+    try runDryStage(m, &stage, T1Ctx{ .m = m, .t1 = t1 }, struct {
         fn run(c: T1Ctx) !void {
             try warmOwn(c.m, c.t1, .both);
         }
     }.run);
 
-    try runDryStage(m, &rec, WideCtx{ .m = m, .t1 = t1, .wide = &wide, .wide_ws = wide_ws }, struct {
+    try runDryStage(m, &stage, WideCtx{ .m = m, .t1 = t1, .wide = &wide, .wide_ws = wide_ws }, struct {
         fn run(c: WideCtx) !void {
             {
                 const armed = c.m.arm(.prefill);
@@ -259,44 +250,44 @@ fn warmEngineDry(m: *Model, t1: u32) !void {
         }
     }.run);
 
-    try runDryStage(m, &rec, T1Ctx{ .m = m, .t1 = t1 }, struct {
+    try runDryStage(m, &stage, T1Ctx{ .m = m, .t1 = t1 }, struct {
         fn run(c: T1Ctx) !void {
             try warmOwnBlocks(c.m, c.t1);
         }
     }.run);
 
-    try runDryStage(m, &rec, m, struct {
+    try runDryStage(m, &stage, m, struct {
         fn run(mdl: *Model) !void {
             try warmOwnImages(mdl);
         }
     }.run);
 
-    try runDryStage(m, &rec, m, struct {
+    try runDryStage(m, &stage, m, struct {
         fn run(mdl: *Model) !void {
             try warmOwnStream(mdl);
         }
     }.run);
 
-    try runDryStage(m, &rec, m, struct {
+    try runDryStage(m, &stage, m, struct {
         fn run(mdl: *Model) !void {
             try warmOwnSpPicks(mdl);
         }
     }.run);
 
-    try runDryStage(m, &rec, T1Ctx{ .m = m, .t1 = t1 }, struct {
+    try runDryStage(m, &stage, T1Ctx{ .m = m, .t1 = t1 }, struct {
         fn run(c: T1Ctx) !void {
             try warmOwnLoopWindow(c.m, c.t1);
         }
     }.run);
 
     if (m.serves_rows) {
-        try runDryStage(m, &rec, T1Ctx{ .m = m, .t1 = t1 }, struct {
+        try runDryStage(m, &stage, T1Ctx{ .m = m, .t1 = t1 }, struct {
             fn run(c: T1Ctx) !void {
                 try warmOwnRowsPlain(c.m, c.t1, true);
             }
         }.run);
         if (try dsv41_plan.makeGroupPipelines(m, m.gpa)) return;
-        try runDryStage(m, &rec, T1Ctx{ .m = m, .t1 = t1 }, struct {
+        try runDryStage(m, &stage, T1Ctx{ .m = m, .t1 = t1 }, struct {
             fn run(c: T1Ctx) !void {
                 try warmOwnRowsOffPlan(c.m, c.t1, true);
             }

@@ -259,9 +259,17 @@ pub fn warmup(xfm: Model) !void {
         @import("../log.zig").info("[warm] qwen4 trunk warmup skipped: the manifest holds all trunk pipelines\n", .{});
         return;
     };
+    if (on_engine and mlx.engine.isStream(xfm.s) and try qwen4_plan.warmTrunkDry(xfm)) {
+        if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("qwen4 trunk warm", &mk);
+        return;
+    }
     try xfm.warmupTrunk();
     if (!mlx.engine.isStream(xfm.s)) try qwen4_forward.warmMlxProducerInt8Kernels(xfm);
     if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("qwen4 trunk warm", &mk);
+}
+
+pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
+    return qwen4_plan.makeWarmPipelines(xfm, chunk, beside);
 }
 
 const qwen4_plan = @import("qwen4_plan.zig");
@@ -534,6 +542,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .lm_head_for_draft = lmHeadForDraft,
     .owns_module_decode_state = ownsModuleDecodeState,
     .warm_packed_gather = warmPackedGather,
+    .warm_dry_pipelines = warmDryPipelines,
     .warm_logits_dtypes = warm_logits_dtypes,
     .plan_record = planRecord,
     .plan_arena = planArena,

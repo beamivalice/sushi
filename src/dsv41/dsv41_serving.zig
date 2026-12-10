@@ -483,9 +483,8 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
     if (m.onEngine() and !tp.on() and !core.sealed) if (m.plans) |p| {
         try p.releaseAliasLease();
         {
-            const was_dry = core.dry_makes;
-            core.dry_makes = true;
-            defer core.dry_makes = was_dry;
+            const dry = @import("../tensor/plan/plan_api.zig").DryMakesGuard.begin();
+            defer dry.end();
             var session = try dsv41_plan.DrySession.init(m, m.gpa, p.reach);
             defer session.deinit();
             const WideKey = struct { rows: usize, n: usize, ced_skip: bool };

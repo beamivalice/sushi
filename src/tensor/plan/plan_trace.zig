@@ -66,6 +66,15 @@ pub const Recorder = struct {
         r.* = undefined;
     }
 
+    /// Resets the recorder for reuse across dry passes while retaining allocated slice capacity.
+    pub fn reset(r: *Recorder) void {
+        r.asks.clearRetainingCapacity();
+        r.events.clearRetainingCapacity();
+        r.deaths = 0;
+        r.escape = null;
+        r.oom = false;
+    }
+
     pub fn view(r: *const Recorder) View {
         return .{ .asks = r.asks.items, .events = r.events.items };
     }

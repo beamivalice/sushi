@@ -1,11 +1,145 @@
-//! Shared Cooler dry-probe driver, two-fill parity verifier, token-id probe fillers, and region-need folding.
+//! Shared Cooler dry-probe driver, dry-warm stage runner, two-fill parity verifier, token-id probe fillers, and region-need folding.
 //!
-//! Pure host tier: zero MLX imports.
+//! Pure host tier for unit tests via parameterized `DryMakesGuardFor` / `DryStageFor`; production
+//! `DryMakesGuard`, `DryStage`, and `runDryPasses` bind lazily to `../core.zig`.
 const std = @import("std");
 const log = @import("../../log.zig");
+const core = @import("../core.zig");
 const plan = @import("plan_api.zig");
 const plan_trace = @import("plan_trace.zig");
 const region = @import("plan_region.zig");
+
+/// Resets `rec` for reuse across dry passes without freeing retained backing capacity.
+pub fn resetRecorder(rec: *plan.Recorder) void {
+    rec.reset();
+}
+
+/// Parameterized RAII guard enabling `Core.dry_makes = true` and restoring the prior value on `end()`.
+/// Host-tier unit tests parameterize over a mock `Core`; production code uses `DryMakesGuard`.
+pub fn DryMakesGuardFor(comptime Core: type) type {
+    return struct {
+        prev: bool,
+
+        pub fn begin() @This() {
+            const prev = Core.dry_makes;
+            Core.dry_makes = true;
+            return .{ .prev = prev };
+        }
+
+        pub fn end(self: @This()) void {
+            Core.dry_makes = self.prev;
+        }
+    };
+}
+
+/// Production RAII guard enabling `core.dry_makes = true` for dry PSO discovery and restoring the prior value on exit.
+pub const DryMakesGuard = DryMakesGuardFor(core);
+
+/// Parameterized reusable dry-warm stage runner: owns one `plan.Recorder` across passes/stages and drives
+/// a fresh per-stage `plan.Driver` across every reachable `plan.choose` branch under `Core.dry_makes = true`,
+/// resetting `rec` cleanly between passes without `rec.end()` `PlanEscape` validation or trace copies.
+/// Host-tier unit tests parameterize over a mock `Core`; production code uses `DryStage`.
+pub fn DryStageFor(comptime Core: type) type {
+    return struct {
+        const Self = @This();
+
+        gpa: std.mem.Allocator,
+        rec: plan.Recorder,
+
+        pub fn init(gpa: std.mem.Allocator) Self {
+            return .{
+                .gpa = gpa,
+                .rec = plan.Recorder.begin(gpa),
+            };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.rec.deinit();
+            self.* = undefined;
+        }
+
+        /// Executes one dry recording pass under `driver` and `fill`, reusing `self.rec` without
+        /// `rec.end()` `PlanEscape` overhead. Leaves `Core.dry_makes` untouched.
+        pub fn recordOne(
+            self: *Self,
+            driver: *plan.Driver,
+            fill: Core.Fill,
+            ctx: anytype,
+            comptime body: anytype,
+        ) !void {
+            self.rec.reset();
+            try Core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &self.rec);
+            defer Core.endRecording() catch {};
+            try body(ctx);
+            if (self.rec.oom) return error.OutOfMemory;
+        }
+
+        /// Runs `body(ctx)` across every reachable `plan.choose` branch under `Core.dry_makes = true`
+        /// with `.zeros` dry fill. Returns the number of passes executed.
+        pub fn run(self: *Self, ctx: anytype, comptime body: anytype) !usize {
+            return self.runFill(.zeros, ctx, body);
+        }
+
+        /// Same as `run`, with an explicit dry-readback `fill` (`.zeros` or `.ramp`).
+        pub fn runFill(self: *Self, fill: Core.Fill, ctx: anytype, comptime body: anytype) !usize {
+            const dry = DryMakesGuardFor(Core).begin();
+            defer dry.end();
+            var driver: plan.Driver = .{ .gpa = self.gpa };
+            defer driver.deinit();
+            var passes: usize = 0;
+            while (true) {
+                try self.recordOne(&driver, fill, ctx, body);
+                passes += 1;
+                if (!try driver.next()) break;
+            }
+            return passes;
+        }
+
+        /// Runs `pass_fn(ctx, self, &driver)` across every reachable `plan.choose` branch under
+        /// `Core.dry_makes = true` when each pass requires pre-recording setup (e.g. seeding dry
+        /// state via a separate `prep_stage.recordOne`) before calling `stage.recordOne(driver, ...)`.
+        /// Returns the number of passes executed.
+        pub fn runDriven(self: *Self, ctx: anytype, comptime pass_fn: anytype) !usize {
+            const dry = DryMakesGuardFor(Core).begin();
+            defer dry.end();
+            var driver: plan.Driver = .{ .gpa = self.gpa };
+            defer driver.deinit();
+            var passes: usize = 0;
+            while (true) {
+                try pass_fn(ctx, self, &driver);
+                passes += 1;
+                if (!try driver.next()) break;
+            }
+            return passes;
+        }
+    };
+}
+
+/// Production reusable dry-warm stage runner bound to `tensor/core.zig`.
+pub const DryStage = DryStageFor(core);
+
+/// Parameterized one-shot dry-warm pass runner for host-tier unit tests.
+pub fn runDryPassesWith(
+    comptime Core: type,
+    gpa: std.mem.Allocator,
+    ctx: anytype,
+    comptime body: anytype,
+) !usize {
+    var stage = DryStageFor(Core).init(gpa);
+    defer stage.deinit();
+    return stage.run(ctx, body);
+}
+
+/// One-shot convenience wrapper around `DryStage`: runs `body(ctx)` across every reachable
+/// `plan.choose` branch under `core.dry_makes = true` without `rec.end()` `PlanEscape` overhead.
+/// Returns the number of passes executed.
+pub fn runDryPasses(
+    gpa: std.mem.Allocator,
+    ctx: anytype,
+    comptime body: anytype,
+) !usize {
+    return runDryPassesWith(core, gpa, ctx, body);
+}
 
 /// Input token pattern used across two-fill dry-probe parity sweeps.
 pub const Ids = enum { zeros, spread };
@@ -272,4 +406,172 @@ test "probe_driver: fillSpreadIds handles zeros, spread stride, and skips image_
     fillSpreadIds(&ids, .spread, 10, 3, 7);
     // raw: (0*7+3)%10=3 -> skipped to 4; (1*7+3)%10=0; (2*7+3)%10=7; (3*7+3)%10=4; (4*7+3)%10=1.
     try t.expectEqualSlices(u32, &.{ 4, 0, 7, 4, 1 }, &ids);
+}
+
+test "probe_driver: DryMakesGuard restores dry_makes on normal, nested, and error returns" {
+    const t = std.testing;
+    const MockCore = struct {
+        pub var dry_makes: bool = false;
+    };
+    const Guard = DryMakesGuardFor(MockCore);
+
+    MockCore.dry_makes = false;
+    {
+        const g = Guard.begin();
+        defer g.end();
+        try t.expect(MockCore.dry_makes);
+        // Nested guard restores true while outer guard is still active.
+        {
+            const inner = Guard.begin();
+            defer inner.end();
+            try t.expect(MockCore.dry_makes);
+        }
+        try t.expect(MockCore.dry_makes);
+    }
+    try t.expect(!MockCore.dry_makes);
+
+    // Error unwind path restores prior value cleanly (from false and from true).
+    const failUnderGuard = struct {
+        fn f() !void {
+            const g = Guard.begin();
+            defer g.end();
+            if (!MockCore.dry_makes) return error.TestUnexpectedResult;
+            return error.OutOfMemory;
+        }
+    }.f;
+
+    MockCore.dry_makes = false;
+    try t.expectError(error.OutOfMemory, failUnderGuard());
+    try t.expect(!MockCore.dry_makes);
+
+    MockCore.dry_makes = true;
+    defer MockCore.dry_makes = false;
+    try t.expectError(error.OutOfMemory, failUnderGuard());
+    try t.expect(MockCore.dry_makes);
+}
+
+test "probe_driver: DryStage and runDryPasses explore every choose arm, skip PlanEscape, and restore dry_makes on error" {
+    const t = std.testing;
+    const MockCore = struct {
+        pub const Fill = enum { zeros, ramp };
+        pub const How = union(enum) {
+            real,
+            dry: struct { driver: *plan.Driver, fill: Fill = .zeros },
+        };
+
+        pub var dry_makes: bool = false;
+        pub var begin_calls: usize = 0;
+        pub var end_calls: usize = 0;
+        pub var last_fill: Fill = .zeros;
+
+        pub fn beginRecording(how: How, rec: *plan.Recorder) !void {
+            begin_calls += 1;
+            switch (how) {
+                .real => plan.session = .{ .mode = .real, .recorder = rec },
+                .dry => |d| {
+                    last_fill = d.fill;
+                    plan.session = .{ .mode = .dry, .recorder = rec, .driver = d.driver };
+                },
+            }
+        }
+
+        pub fn endRecording() !void {
+            end_calls += 1;
+            plan.session = .{};
+        }
+    };
+
+    const Route = enum { hit, spill, union_pool };
+    const Ctx = struct {
+        seen: *std.AutoHashMapUnmanaged([2]u8, void),
+        fail_on: ?usize = null,
+        oom_on: ?usize = null,
+        calls: *usize,
+    };
+
+    // 1. Explores nested choices, skips rec.end() PlanEscape (deliberately leaves an unfreed ask),
+    //    and restores dry_makes + session cleanly.
+    var seen: std.AutoHashMapUnmanaged([2]u8, void) = .empty;
+    defer seen.deinit(t.allocator);
+    var calls: usize = 0;
+    MockCore.dry_makes = false;
+    MockCore.begin_calls = 0;
+    MockCore.end_calls = 0;
+
+    const passes = try runDryPassesWith(MockCore, t.allocator, Ctx{ .seen = &seen, .calls = &calls }, struct {
+        fn run(c: Ctx) !void {
+            if (!MockCore.dry_makes) return error.TestUnexpectedResult;
+            c.calls.* += 1;
+            // Intentionally allocate without freeing to prove no PlanEscape validation overhead runs.
+            _ = try plan.session.recorder.?.ask(1024, false, false);
+            const arm = plan.choose(@src(), bool, false);
+            const r: u8 = if (arm) @backingInt(plan.choose(@src(), Route, .hit)) else 9;
+            try c.seen.put(t.allocator, .{ @intFromBool(arm), r }, {});
+        }
+    }.run);
+
+    try t.expectEqual(@as(usize, 4), passes);
+    try t.expectEqual(@as(usize, 4), calls);
+    try t.expectEqual(@as(usize, 4), MockCore.begin_calls);
+    try t.expectEqual(@as(usize, 4), MockCore.end_calls);
+    try t.expect(!MockCore.dry_makes);
+    try t.expectEqual(plan.Mode.off, plan.session.mode);
+    for ([_][2]u8{ .{ 0, 9 }, .{ 1, 0 }, .{ 1, 1 }, .{ 1, 2 } }) |want| {
+        try t.expect(seen.contains(want));
+    }
+
+    // 2. Body error mid-sweep calls endRecording and restores dry_makes.
+    var err_calls: usize = 0;
+    try t.expectError(error.TestExpectedError, runDryPassesWith(MockCore, t.allocator, Ctx{
+        .seen = &seen,
+        .fail_on = 1,
+        .calls = &err_calls,
+    }, struct {
+        fn run(c: Ctx) !void {
+            const idx = c.calls.*;
+            c.calls.* += 1;
+            _ = plan.choose(@src(), bool, false);
+            if (c.fail_on) |fo| if (idx == fo) return error.TestExpectedError;
+        }
+    }.run));
+    try t.expectEqual(@as(usize, 2), err_calls);
+    try t.expectEqual(MockCore.begin_calls, MockCore.end_calls);
+    try t.expect(!MockCore.dry_makes);
+    try t.expectEqual(plan.Mode.off, plan.session.mode);
+
+    // 3. Recorder OOM flag propagates as error.OutOfMemory and restores dry_makes.
+    var oom_calls: usize = 0;
+    try t.expectError(error.OutOfMemory, runDryPassesWith(MockCore, t.allocator, Ctx{
+        .seen = &seen,
+        .oom_on = 0,
+        .calls = &oom_calls,
+    }, struct {
+        fn run(c: Ctx) !void {
+            c.calls.* += 1;
+            plan.session.recorder.?.oom = true;
+        }
+    }.run));
+    try t.expectEqual(@as(usize, 1), oom_calls);
+    try t.expectEqual(MockCore.begin_calls, MockCore.end_calls);
+    try t.expect(!MockCore.dry_makes);
+
+    // 4. DryStage.runDriven drives pre-recording setup + recordOne across branches and preserves fill.
+    var stage = DryStageFor(MockCore).init(t.allocator);
+    defer stage.deinit();
+    var prep_count: usize = 0;
+    const driven_passes = try stage.runDriven(&prep_count, struct {
+        fn pass(pc: *usize, st: *DryStageFor(MockCore), driver: *plan.Driver) !void {
+            pc.* += 1;
+            try st.recordOne(driver, .ramp, pc, struct {
+                fn body(_: *usize) !void {
+                    _ = plan.choose(@src(), bool, false);
+                }
+            }.body);
+        }
+    }.pass);
+    try t.expectEqual(@as(usize, 2), driven_passes);
+    try t.expectEqual(@as(usize, 2), prep_count);
+    try t.expectEqual(MockCore.Fill.ramp, MockCore.last_fill);
+    try t.expect(!MockCore.dry_makes);
+    try t.expectEqual(plan.Mode.off, plan.session.mode);
 }

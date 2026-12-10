@@ -93,6 +93,7 @@ const DrySlot = struct {
     ctx: ForwardCtx = undefined,
     head: ?*qwen4_mtp.Qwen4MtpState = null,
     head_live: qwen4_common.Qwen4MtpLive = undefined,
+    reserved: bool = false,
 
     fn init(xfm: *Trunk, gpa: std.mem.Allocator, kv: KVQuantConfig, has_mtp: bool) !*DrySlot {
         const n_layers: u32 = xfm.config.num_hidden_layers;
@@ -128,6 +129,8 @@ const DrySlot = struct {
     }
 
     fn deinit(sl: *DrySlot) void {
+        if (sl.ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(sl.ctx.arch_ctx.qwen4.qsa_blocks);
+        if (sl.ctx.arch_ctx.qwen4.qsa_mask.ctx != null) _ = mlx.mlx_array_free(sl.ctx.arch_ctx.qwen4.qsa_mask);
         if (sl.head) |h| {
             h.deinit();
             sl.gpa.destroy(h);
@@ -144,10 +147,21 @@ const DrySlot = struct {
         sl.gpa.destroy(sl);
     }
 
-    /// Initializes persistent fixed buffers & advances KV/QSA/SSM/PLE metadata to logical depth `n`
-    /// inside an isolated dry state pass (`0 MB` Metal memory).
+    /// Initializes persistent fixed buffers (once per slot) & resets/reseeds KV/QSA/SSM/PLE metadata
+    /// to logical depth `n` inside an isolated dry state pass (`0 MB` Metal memory).
     fn seedAt(sl: *DrySlot, xfm: *Trunk, reach: usize, n: usize) !void {
-        try qwen4_store.reserveFor(xfm, &sl.cache, sl.entries, reach, if (sl.head != null) &sl.head_live else null);
+        if (!sl.reserved) {
+            try qwen4_store.reserveFor(xfm, &sl.cache, sl.entries, reach, if (sl.head != null) &sl.head_live else null);
+            sl.reserved = true;
+        }
+        if (sl.ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) {
+            _ = mlx.mlx_array_free(sl.ctx.arch_ctx.qwen4.qsa_blocks);
+            sl.ctx.arch_ctx.qwen4.qsa_blocks = .{ .ctx = null };
+        }
+        if (sl.ctx.arch_ctx.qwen4.qsa_mask.ctx != null) {
+            _ = mlx.mlx_array_free(sl.ctx.arch_ctx.qwen4.qsa_mask);
+            sl.ctx.arch_ctx.qwen4.qsa_mask = .{ .ctx = null };
+        }
         sl.off = n;
         sl.cache.step = n;
         const ml = xfm.moe_layers orelse return;
@@ -166,20 +180,32 @@ const DrySlot = struct {
         const km1: c_int = @intCast(@max(cfg.linear_conv_kernel_dim, 1) - 1);
         const ple_state_len: c_int = @intCast((cfg.ple_conv_kernel -| 1) * cfg.ngram_size);
         const hc_hidden: c_int = @intCast(cfg.hc_count * cfg.hidden_size);
+        const qsa_st = @import("qwen4_qsa_state.zig");
 
         for (ml[0..n_layers], 0..) |*lw, li| {
+            var e = &sl.entries[li];
+            ssm_cache.ssmFreeSpecCapture(e);
             switch (lw.attn) {
                 .full => |*fa| {
                     sl.cache.entries[li].offset = n;
                     if (fa.idx_qk_w.ctx != null and idx_hd > 0) {
-                        var e = &sl.entries[li];
-                        const qa = @import("qwen4_qsa_state.zig").qsaAccel(e);
+                        const qa = qsa_st.qsaAccel(e);
                         e.qsa_ratio = qsa_ratio;
                         e.qsa_hist_rows = @intCast(n);
-                        if (qsa_keep > 0) try reslice3(qa.key_buf.array, &e.aux_state, qsa_keep, 1, s);
-                        qa.key_rows = qsa_keep;
-                        if (nb > 0) try reslice3(qa.pooled_buf.array, &e.qsa_pooled, nb, 1, s);
-                        qa.pooled_blocks = nb;
+                        freeAndNull(&e.aux_state);
+                        freeAndNull(&e.qsa_pooled);
+                        freeAndNull(&qa.score_bank);
+                        qa.key_rows = 0;
+                        qa.pooled_blocks = 0;
+                        qa.score_blocks = 0;
+                        if (qsa_keep > 0) {
+                            try reslice3(qa.key_buf.array, &e.aux_state, qsa_keep, 1, s);
+                            qa.key_rows = qsa_keep;
+                        }
+                        if (nb > 0) {
+                            try reslice3(qa.pooled_buf.array, &e.qsa_pooled, nb, 1, s);
+                            qa.pooled_blocks = nb;
+                        }
                         if (qa.score_buf.array.ctx != null and nb > 0) {
                             try reslice4(qa.score_buf.array, &qa.score_bank, nb, 3, s);
                             qa.score_blocks = nb;
@@ -187,8 +213,12 @@ const DrySlot = struct {
                     }
                 },
                 .linear => {
+                    freeAndNull(&e.conv_state);
+                    freeAndNull(&e.ssm_state);
+                    freeAndNull(&e.aux_state);
+                    e.initialized = false;
+                    e.ple_prev_valid = false;
                     if (n > 0) {
-                        var e = &sl.entries[li];
                         e.initialized = true;
                         e.conv_state = try sliceAs(e.conv_fixed[0].?, &.{ 1, km1, conv_dim }, s);
                         e.ssm_state = try sliceAs(e.ssm_fixed[0].?, &.{ 1, hv, dv, dk }, s);
@@ -202,7 +232,6 @@ const DrySlot = struct {
         }
         // Seed extra-pass GDN & QSA slots when loop is active so dry probes measure the exact looped arena peak.
         if (xfm.arch_state.qwen4.loop) |lp| if (lp.isActive()) {
-            const qsa_st = @import("qwen4_qsa_state.zig");
             const cs: usize = @min(@as(usize, lp.meta.core_start), n_layers);
             const ce: usize = @min(@as(usize, lp.meta.core_end), n_layers);
             for (cs..ce) |li| {
@@ -215,13 +244,24 @@ const DrySlot = struct {
                         }
                         if (fa.idx_qk_w.ctx != null and idx_hd > 0) {
                             for (le.extra_ssm) |*xe| {
+                                ssm_cache.ssmFreeSpecCapture(xe);
                                 const qa = qsa_st.qsaAccel(xe);
                                 xe.qsa_ratio = qsa_ratio;
                                 xe.qsa_hist_rows = @intCast(n);
-                                if (qsa_keep > 0) try reslice3(qa.key_buf.array, &xe.aux_state, qsa_keep, 1, s);
-                                qa.key_rows = qsa_keep;
-                                if (nb > 0) try reslice3(qa.pooled_buf.array, &xe.qsa_pooled, nb, 1, s);
-                                qa.pooled_blocks = nb;
+                                freeAndNull(&xe.aux_state);
+                                freeAndNull(&xe.qsa_pooled);
+                                freeAndNull(&qa.score_bank);
+                                qa.key_rows = 0;
+                                qa.pooled_blocks = 0;
+                                qa.score_blocks = 0;
+                                if (qsa_keep > 0) {
+                                    try reslice3(qa.key_buf.array, &xe.aux_state, qsa_keep, 1, s);
+                                    qa.key_rows = qsa_keep;
+                                }
+                                if (nb > 0) {
+                                    try reslice3(qa.pooled_buf.array, &xe.qsa_pooled, nb, 1, s);
+                                    qa.pooled_blocks = nb;
+                                }
                                 if (qa.score_buf.array.ctx != null and nb > 0) {
                                     try reslice4(qa.score_buf.array, &qa.score_bank, nb, 3, s);
                                     qa.score_blocks = nb;
@@ -229,17 +269,31 @@ const DrySlot = struct {
                             }
                         }
                     },
-                    .linear => if (n > 0) {
+                    .linear => {
                         for (le.extra_ssm) |*xe| {
-                            xe.initialized = true;
-                            xe.conv_state = try sliceAs(xe.conv_fixed[0].?, &.{ 1, km1, conv_dim }, s);
-                            xe.ssm_state = try sliceAs(xe.ssm_fixed[0].?, &.{ 1, hv, dv, dk }, s);
+                            ssm_cache.ssmFreeSpecCapture(xe);
+                            freeAndNull(&xe.conv_state);
+                            freeAndNull(&xe.ssm_state);
+                            xe.initialized = false;
+                            if (n > 0) {
+                                xe.initialized = true;
+                                xe.conv_state = try sliceAs(xe.conv_fixed[0].?, &.{ 1, km1, conv_dim }, s);
+                                xe.ssm_state = try sliceAs(xe.ssm_fixed[0].?, &.{ 1, hv, dv, dk }, s);
+                            }
                         }
                     },
                 }
             }
         };
         if (sl.head) |h| {
+            ssm_cache.ssmFreeSpecCapture(&h.entry);
+            const hqa = qsa_st.qsaAccel(&h.entry);
+            freeAndNull(&h.entry.aux_state);
+            freeAndNull(&h.entry.qsa_pooled);
+            freeAndNull(&hqa.score_bank);
+            hqa.key_rows = 0;
+            hqa.pooled_blocks = 0;
+            hqa.score_blocks = 0;
             if (n > 0) {
                 const hl = @max(n, 1);
                 h.seq_offset = hl;
@@ -250,11 +304,14 @@ const DrySlot = struct {
                 h.entry.qsa_hist_rows = @intCast(hl);
                 const hq: c_int = @min(@as(c_int, @intCast(hl)), trunk_mod.QSA_RING_ROWS);
                 const hnb: c_int = @divTrunc(@as(c_int, @intCast(hl)), qsa_ratio);
-                const hqa = @import("qwen4_qsa_state.zig").qsaAccel(&h.entry);
-                if (hq > 0) try reslice3(hqa.key_buf.array, &h.entry.aux_state, hq, 1, s);
-                hqa.key_rows = hq;
-                if (hnb > 0) try reslice3(hqa.pooled_buf.array, &h.entry.qsa_pooled, hnb, 1, s);
-                hqa.pooled_blocks = hnb;
+                if (hq > 0) {
+                    try reslice3(hqa.key_buf.array, &h.entry.aux_state, hq, 1, s);
+                    hqa.key_rows = hq;
+                }
+                if (hnb > 0) {
+                    try reslice3(hqa.pooled_buf.array, &h.entry.qsa_pooled, hnb, 1, s);
+                    hqa.pooled_blocks = hnb;
+                }
                 if (hqa.score_buf.array.ctx != null and hnb > 0) {
                     try reslice4(hqa.score_buf.array, &hqa.score_bank, hnb, 3, s);
                     hqa.score_blocks = hnb;
@@ -264,10 +321,19 @@ const DrySlot = struct {
                 h.pos_base = 0;
                 h.cache.step = 0;
                 h.cache.entries[cfg.num_hidden_layers].offset = 0;
+                h.entry.qsa_ratio = qsa_ratio;
+                h.entry.qsa_hist_rows = 0;
             }
         }
     }
 };
+
+fn freeAndNull(arr: *Arr) void {
+    if (arr.ctx != null) {
+        _ = mlx.mlx_array_free(arr.*);
+        arr.* = .{ .ctx = null };
+    }
+}
 
 fn sliceAs(flat_buf: Arr, shape: []const c_int, s: mlx.mlx_stream) !Arr {
     var total: c_int = 1;
@@ -359,18 +425,6 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
     qwen4_plan_exec.dry_logits_cap = saved_fixed.logits_rows;
     defer qwen4_plan_exec.dry_logits_cap = prev_dry_logits_cap;
 
-    var hidden_cap = mlx.mlx_array{ .ctx = null };
-    defer if (hidden_cap.ctx != null) {
-        _ = mlx.mlx_array_free(hidden_cap);
-    };
-    var hidden_all_cap = mlx.mlx_array{ .ctx = null };
-    defer if (hidden_all_cap.ctx != null) {
-        _ = mlx.mlx_array_free(hidden_all_cap);
-    };
-    var stream_cap = mlx.mlx_array{ .ctx = null };
-    defer if (stream_cap.ctx != null) {
-        _ = mlx.mlx_array_free(stream_cap);
-    };
     var tok_ids_arr = mlx.mlx_array{ .ctx = null };
     defer if (tok_ids_arr.ctx != null) {
         _ = mlx.mlx_array_free(tok_ids_arr);
@@ -455,218 +509,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
         defer clearExecCaches(xfm);
         const gs = try @import("sushi_exl3").linear.GemmScope.begin();
         defer gs.end();
-
-        switch (probe.kind) {
-            .decode, .verify, .wide => {
-                defer {
-                    if (hidden_cap.ctx != null) {
-                        _ = mlx.mlx_array_free(hidden_cap);
-                        hidden_cap = .{ .ctx = null };
-                    }
-                    if (hidden_all_cap.ctx != null) {
-                        _ = mlx.mlx_array_free(hidden_all_cap);
-                        hidden_all_cap = .{ .ctx = null };
-                    }
-                    if (stream_cap.ctx != null) {
-                        _ = mlx.mlx_array_free(stream_cap);
-                        stream_cap = .{ .ctx = null };
-                    }
-                }
-                const ctx = &slots[0].ctx;
-                ctx.capture_ssm_seq = (probe.kind == .verify) or probe.capture_ssm_seq;
-                ctx.skip_lm_head = probe.skip_lm_head;
-                defer {
-                    ctx.capture_ssm_seq = false;
-                    ctx.skip_lm_head = false;
-                }
-                if (probe.capture_hidden) ctx.capture_hidden = &hidden_cap;
-                if (probe.capture_hidden_all) ctx.capture_hidden_all = &hidden_all_cap;
-                if (probe.capture_stream) ctx.arch_ctx.qwen4.capture_stream_all = &stream_cap;
-                const cap_ids = [_]u32{0};
-                var cap_out = [_]Arr{mlx.mlx_array_new()};
-                defer _ = mlx.mlx_array_free(cap_out[0]);
-                var cl: trunk_mod.CaptureLayers = .{ .ids = &cap_ids, .out = &cap_out, .hc_mean = cfg.hc_count };
-                if (probe.capture_layers) ctx.capture_layers = &cl;
-                if (probe.has_img and vision_emb.ctx != null) ctx.vision_embeddings = vision_emb;
-                defer {
-                    ctx.capture_hidden = null;
-                    ctx.capture_hidden_all = null;
-                    ctx.arch_ctx.qwen4.capture_stream_all = null;
-                    ctx.capture_layers = null;
-                    ctx.vision_embeddings = null;
-                }
-                const lg = try qwen4_forward.forwardQwen4With(xfm, ctx, tok_ids_arr);
-                _ = mlx.mlx_array_free(lg);
-            },
-            .rollback => {
-                for (slots[0].entries) |*e| {
-                    if (ssm_cache.ssmHasSpecCapture(e)) {
-                        try trunk_mod.ssmRollbackFromCapture(e, probe.accepted, @intCast(probe.rows), s);
-                    }
-                }
-            },
-            .mtp_head => {
-                const out = try qwen4_mtp.qwen4MtpForwardOn(xfm, slots[0].head.?, mtp_stream_in, tok_ids_arr, @intCast(slots[0].head.?.pos_base + @as(c_int, @intCast(slots[0].head.?.seq_offset))), null, probe.mtp_project);
-                if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
-                if (out.stream.ctx != null) _ = mlx.mlx_array_free(out.stream);
-                if (out.mixed.ctx != null) _ = mlx.mlx_array_free(out.mixed);
-            },
-            .mtp_history => {
-                const out = try qwen4_mtp.qwen4MtpForwardOn(xfm, slots[0].head.?, mtp_stream_in, tok_ids_arr, @intCast(slots[0].head.?.pos_base + @as(c_int, @intCast(slots[0].head.?.seq_offset))), null, .none);
-                if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
-                if (out.stream.ctx != null) _ = mlx.mlx_array_free(out.stream);
-                if (out.mixed.ctx != null) _ = mlx.mlx_array_free(out.mixed);
-            },
-            .draft_select => {
-                var mixed_one = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(mixed_one);
-                try mlx.check(mlx.engine.freshArray(&mixed_one, &[_]c_int{ 1, 1, @intCast(cfg.hidden_size) }, .bfloat16));
-                const ds = try qwen4_mtp.qwen4DraftSelect(xfm, mixed_one, xfm.suppress_mask);
-                _ = mlx.mlx_array_free(ds);
-                if (try qwen4_mtp.qwen4DraftShortlist(xfm, mixed_one, xfm.suppress_mask)) |sl_c| {
-                    var sl = sl_c;
-                    sl.deinit();
-                }
-            },
-            .decode_rows => {
-                var ctxs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
-                var toks: [MAX_BATCH_ROWS]u32 = @splat(1);
-                for (0..n_slots) |i| ctxs[i] = &slots[i].ctx;
-                var h_out: ?[]Arr = null;
-                const lgs = try qwen4_forward.forwardQwen4DecodeRows(xfm, toks[0..n_slots], ctxs[0..n_slots], &h_out);
-                for (lgs) |a| _ = mlx.mlx_array_free(a);
-                xfm.allocator.free(lgs);
-                if (h_out) |hs| {
-                    for (hs) |a| _ = mlx.mlx_array_free(a);
-                    xfm.allocator.free(hs);
-                }
-            },
-            .decode_padded => {
-                var ctxs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
-                var toks: [MAX_BATCH_ROWS]u32 = @splat(1);
-                var offs: [MAX_BATCH_ROWS]u32 = @splat(@intCast(probe.n));
-                for (0..n_slots) |i| ctxs[i] = &slots[i].ctx;
-                var h_out: ?[]Arr = null;
-                const lgs = try qwen4_forward.forwardMoeBatchedDecode(xfm, toks[0..n_slots], ctxs[0..n_slots], offs[0..n_slots], if (p.has_mtp) &h_out else null);
-                for (lgs) |a| _ = mlx.mlx_array_free(a);
-                xfm.allocator.free(lgs);
-                if (h_out) |hs| {
-                    for (hs) |a| _ = mlx.mlx_array_free(a);
-                    xfm.allocator.free(hs);
-                }
-            },
-            .verify_rows => {
-                var ctxs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
-                var tok_rows: [MAX_BATCH_ROWS]Arr = undefined;
-                var lgs: [MAX_BATCH_ROWS]Arr = undefined;
-                var lasts: [MAX_BATCH_ROWS]Arr = undefined;
-                var alls: [MAX_BATCH_ROWS]Arr = undefined;
-                for (0..n_slots) |i| {
-                    ctxs[i] = &slots[i].ctx;
-                    tok_rows[i] = tok_ids_arr;
-                }
-                try qwen4_forward.forwardQwen4VerifyRows(xfm, tok_rows[0..n_slots], ctxs[0..n_slots], lgs[0..n_slots], lasts[0..n_slots], alls[0..n_slots]);
-                xfm.releaseJoinedVerifyLogits();
-                for (0..n_slots) |i| {
-                    _ = mlx.mlx_array_free(lgs[i]);
-                    _ = mlx.mlx_array_free(lasts[i]);
-                    _ = mlx.mlx_array_free(alls[i]);
-                }
-            },
-            .mtp_batch => {
-                var brows: [MAX_BATCH_ROWS]qwen4_mtp.Qwen4MtpBatchRow = undefined;
-                for (0..n_slots) |i| {
-                    brows[i] = .{
-                        .st = slots[i].head.?,
-                        .stream = mtp_stream_in,
-                        .token_ids = tok_ids_arr,
-                        .pos_offset = @intCast(slots[i].head.?.pos_base + @as(c_int, @intCast(slots[i].head.?.seq_offset))),
-                    };
-                }
-                const proj = if (probe.mtp_project == .none) qwen4_mtp.Qwen4MtpProject.mixed_last_row else probe.mtp_project;
-                const outs = try qwen4_mtp.qwen4MtpForwardBatched(xfm, brows[0..n_slots], proj, 1);
-                for (outs) |out| {
-                    if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
-                    if (out.stream.ctx != null) _ = mlx.mlx_array_free(out.stream);
-                    if (out.mixed.ctx != null) _ = mlx.mlx_array_free(out.mixed);
-                }
-                xfm.allocator.free(outs);
-                var stacked_x = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(stacked_x);
-                try mlx.check(mlx.engine.freshArray(&stacked_x, &[_]c_int{ @intCast(n_slots), 1, @intCast(cfg.hidden_size) }, .bfloat16));
-                const ids_b = try qwen4_mtp.qwen4DraftSelectBatched(xfm, stacked_x, xfm.suppress_mask);
-                _ = mlx.mlx_array_free(ids_b);
-                var s_out: [MAX_BATCH_ROWS]mtp_mod.Shortlist = undefined;
-                if (try qwen4_mtp.qwen4DraftShortlistsBatched(xfm, stacked_x, xfm.suppress_mask, s_out[0..n_slots])) {
-                    for (s_out[0..n_slots]) |*sl| sl.deinit();
-                }
-            },
-            .glue_ops => {
-                const vocab: c_int = @intCast(cfg.vocab_size);
-                const m_drafts: usize = @min(probe.rows, mtp_mod.MAX_DEPTH);
-                var v_logits = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(v_logits);
-                try mlx.check(mlx.engine.freshArray(&v_logits, &[_]c_int{ 1, @intCast(m_drafts + 1), vocab }, .bfloat16));
-                var argm = try spec_types.verifyArgmax(v_logits, xfm.suppress_mask, s);
-                argm.deinit();
-                var d_logits = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(d_logits);
-                try mlx.check(mlx.engine.freshArray(&d_logits, &[_]c_int{ 1, 1, vocab }, .bfloat16));
-                const sp = sampler.SamplingParams{ .temperature = 0.8, .top_k = 40, .top_p = 0.9, .min_p = 0.05, .repeat_penalty = 1.1, .presence_penalty = 0.5, .draw_root = 1, .draw = 1, .suppress_mask = xfm.suppress_mask };
-                const prop = try sampler.logitsStepProposal(d_logits, sp, s);
-                _ = mlx.mlx_array_free(prop.q);
-                const conf = try @import("../mtp_round.zig").draftConfidenceGraph(d_logits, prop.id, s);
-                _ = mlx.mlx_array_free(conf);
-                _ = mlx.mlx_array_free(prop.id);
-                var d_ids: [mtp_mod.MAX_DEPTH]Arr = undefined;
-                for (0..m_drafts) |k| {
-                    d_ids[k] = mlx.mlx_array_new();
-                    try mlx.check(mlx.engine.freshArray(&d_ids[k], &[_]c_int{1}, .int32));
-                }
-                defer for (0..m_drafts) |k| {
-                    _ = mlx.mlx_array_free(d_ids[k]);
-                };
-                const probs_all = try sampler.probsAllPositions(v_logits, sp, s);
-                defer _ = mlx.mlx_array_free(probs_all);
-                const bg = try @import("../mtp_round.zig").mtpBatchedAcceptGraph(probs_all, d_ids[0..m_drafts], null, @intCast(m_drafts), sp, s);
-                _ = mlx.mlx_array_free(bg.corr_samples);
-                _ = mlx.mlx_array_free(bg.accept_p);
-                if (bg.accept_q.ctx != null) _ = mlx.mlx_array_free(bg.accept_q);
-                // Sampled Cooler rounds draw via `verifyDraws` (position-keyed draws) and `shortlistDraw`/`shortlistProposal`.
-                const v_draws = try sampler.verifyDraws(v_logits, @intCast(m_drafts), sp, s);
-                _ = mlx.mlx_array_free(v_draws);
-                {
-                    var sl_cands = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(sl_cands);
-                    try mlx.check(mlx.engine.freshArray(&sl_cands, &[_]c_int{32}, .uint32));
-                    var sl_exact = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(sl_exact);
-                    try mlx.check(mlx.engine.freshArray(&sl_exact, &[_]c_int{32}, .bfloat16));
-                    const sl: mtp_mod.Shortlist = .{ .cands = sl_cands, .exact = sl_exact, .rows = vocab };
-                    const sd = try sampler.shortlistDraw(sl, sp, s);
-                    _ = mlx.mlx_array_free(sd);
-                    const sprop = try sampler.shortlistProposal(sl, sp, s);
-                    _ = mlx.mlx_array_free(sprop.id);
-                    _ = mlx.mlx_array_free(sprop.q);
-                }
-                const seen_penalty = @import("../seen_penalty.zig");
-                const committed = try seen_penalty.buildCounts(gpa, &.{ 1, 2, 2 }, cfg.vocab_size);
-                defer _ = mlx.mlx_array_free(committed);
-                const rows_c: c_int = @intCast(m_drafts + 1);
-                const v_ids_raw = try gpa.alloc(i32, @intCast(rows_c));
-                defer gpa.free(v_ids_raw);
-                @memset(v_ids_raw, 1);
-                const v_ids = try mlx.newData(v_ids_raw.ptr, &[_]c_int{ 1, rows_c }, .int32);
-                defer _ = mlx.mlx_array_free(v_ids);
-                var shifted = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(shifted);
-                try seen_penalty.shiftRows(&shifted, v_logits, v_ids, committed, .{ .repeat = 1.1, .presence = 0.5, .frequency = 0.25 }, s);
-                try keepGlue(xfm, &shifted);
-                var s_argm = try spec_types.verifyArgmax(shifted, xfm.suppress_mask, s);
-                defer s_argm.deinit();
-                if (s_argm.present()) try keepGlue(xfm, &s_argm.arr);
-            },
-        }
+        try execDryProbeBody(xfm, p, gpa, probe, slots[0..n_slots], tok_ids_arr, mtp_stream_in, vision_emb);
     }
     return rec.end() catch |e| {
         if (e == error.PlanEscape) {
@@ -675,6 +518,862 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
         }
         return e;
     };
+}
+
+fn execDryProbeBody(
+    xfm: *Trunk,
+    p: *Plans,
+    gpa: std.mem.Allocator,
+    probe: Probe,
+    slots: []*DrySlot,
+    tok_ids_arr: Arr,
+    mtp_stream_in: Arr,
+    vision_emb: Arr,
+) !void {
+    const s = xfm.s;
+    const cfg = &xfm.config;
+    const n_slots = slots.len;
+    switch (probe.kind) {
+        .decode, .verify, .wide => {
+            var hidden_cap: Arr = .{ .ctx = null };
+            var hidden_all_cap: Arr = .{ .ctx = null };
+            var stream_cap: Arr = .{ .ctx = null };
+            defer {
+                freeAndNull(&hidden_cap);
+                freeAndNull(&hidden_all_cap);
+                freeAndNull(&stream_cap);
+            }
+            const ctx = &slots[0].ctx;
+            ctx.capture_ssm_seq = (probe.kind == .verify) or probe.capture_ssm_seq;
+            ctx.skip_lm_head = probe.skip_lm_head;
+            defer {
+                ctx.capture_ssm_seq = false;
+                ctx.skip_lm_head = false;
+            }
+            if (probe.capture_hidden) ctx.capture_hidden = &hidden_cap;
+            if (probe.capture_hidden_all) ctx.capture_hidden_all = &hidden_all_cap;
+            if (probe.capture_stream) ctx.arch_ctx.qwen4.capture_stream_all = &stream_cap;
+            const cap_ids = [_]u32{0};
+            var cap_out = [_]Arr{mlx.mlx_array_new()};
+            defer _ = mlx.mlx_array_free(cap_out[0]);
+            var cl: trunk_mod.CaptureLayers = .{ .ids = &cap_ids, .out = &cap_out, .hc_mean = cfg.hc_count };
+            if (probe.capture_layers) ctx.capture_layers = &cl;
+            if (probe.has_img and vision_emb.ctx != null) ctx.vision_embeddings = vision_emb;
+            defer {
+                ctx.capture_hidden = null;
+                ctx.capture_hidden_all = null;
+                ctx.arch_ctx.qwen4.capture_stream_all = null;
+                ctx.capture_layers = null;
+                ctx.vision_embeddings = null;
+            }
+            const lg = try qwen4_forward.forwardQwen4With(xfm, ctx, tok_ids_arr);
+            _ = mlx.mlx_array_free(lg);
+        },
+        .rollback => {
+            for (slots[0].entries) |*e| {
+                if (ssm_cache.ssmHasSpecCapture(e)) {
+                    try trunk_mod.ssmRollbackFromCapture(e, probe.accepted, @intCast(probe.rows), s);
+                }
+            }
+        },
+        .mtp_head => {
+            const out = try qwen4_mtp.qwen4MtpForwardOn(xfm, slots[0].head.?, mtp_stream_in, tok_ids_arr, @intCast(slots[0].head.?.pos_base + @as(c_int, @intCast(slots[0].head.?.seq_offset))), null, probe.mtp_project);
+            if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
+            if (out.stream.ctx != null) _ = mlx.mlx_array_free(out.stream);
+            if (out.mixed.ctx != null) _ = mlx.mlx_array_free(out.mixed);
+        },
+        .mtp_history => {
+            const out = try qwen4_mtp.qwen4MtpForwardOn(xfm, slots[0].head.?, mtp_stream_in, tok_ids_arr, @intCast(slots[0].head.?.pos_base + @as(c_int, @intCast(slots[0].head.?.seq_offset))), null, .none);
+            if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
+            if (out.stream.ctx != null) _ = mlx.mlx_array_free(out.stream);
+            if (out.mixed.ctx != null) _ = mlx.mlx_array_free(out.mixed);
+        },
+        .draft_select => {
+            var mixed_one = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mixed_one);
+            try mlx.check(mlx.engine.freshArray(&mixed_one, &[_]c_int{ 1, 1, @intCast(cfg.hidden_size) }, .bfloat16));
+            const ds = try qwen4_mtp.qwen4DraftSelect(xfm, mixed_one, xfm.suppress_mask);
+            _ = mlx.mlx_array_free(ds);
+            if (try qwen4_mtp.qwen4DraftShortlist(xfm, mixed_one, xfm.suppress_mask)) |sl_c| {
+                var sl = sl_c;
+                sl.deinit();
+            }
+        },
+        .decode_rows => {
+            var ctxs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
+            var toks: [MAX_BATCH_ROWS]u32 = @splat(1);
+            for (0..n_slots) |i| ctxs[i] = &slots[i].ctx;
+            var h_out: ?[]Arr = null;
+            const lgs = try qwen4_forward.forwardQwen4DecodeRows(xfm, toks[0..n_slots], ctxs[0..n_slots], &h_out);
+            for (lgs) |a| _ = mlx.mlx_array_free(a);
+            xfm.allocator.free(lgs);
+            if (h_out) |hs| {
+                for (hs) |a| _ = mlx.mlx_array_free(a);
+                xfm.allocator.free(hs);
+            }
+        },
+        .decode_padded => {
+            var ctxs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
+            var toks: [MAX_BATCH_ROWS]u32 = @splat(1);
+            var offs: [MAX_BATCH_ROWS]u32 = @splat(@intCast(probe.n));
+            for (0..n_slots) |i| ctxs[i] = &slots[i].ctx;
+            var h_out: ?[]Arr = null;
+            const lgs = try qwen4_forward.forwardMoeBatchedDecode(xfm, toks[0..n_slots], ctxs[0..n_slots], offs[0..n_slots], if (p.has_mtp) &h_out else null);
+            for (lgs) |a| _ = mlx.mlx_array_free(a);
+            xfm.allocator.free(lgs);
+            if (h_out) |hs| {
+                for (hs) |a| _ = mlx.mlx_array_free(a);
+                xfm.allocator.free(hs);
+            }
+        },
+        .verify_rows => {
+            var ctxs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
+            var tok_rows: [MAX_BATCH_ROWS]Arr = undefined;
+            var lgs: [MAX_BATCH_ROWS]Arr = undefined;
+            var lasts: [MAX_BATCH_ROWS]Arr = undefined;
+            var alls: [MAX_BATCH_ROWS]Arr = undefined;
+            for (0..n_slots) |i| {
+                ctxs[i] = &slots[i].ctx;
+                tok_rows[i] = tok_ids_arr;
+            }
+            try qwen4_forward.forwardQwen4VerifyRows(xfm, tok_rows[0..n_slots], ctxs[0..n_slots], lgs[0..n_slots], lasts[0..n_slots], alls[0..n_slots]);
+            xfm.releaseJoinedVerifyLogits();
+            for (0..n_slots) |i| {
+                _ = mlx.mlx_array_free(lgs[i]);
+                _ = mlx.mlx_array_free(lasts[i]);
+                _ = mlx.mlx_array_free(alls[i]);
+            }
+        },
+        .mtp_batch => {
+            var brows: [MAX_BATCH_ROWS]qwen4_mtp.Qwen4MtpBatchRow = undefined;
+            for (0..n_slots) |i| {
+                brows[i] = .{
+                    .st = slots[i].head.?,
+                    .stream = mtp_stream_in,
+                    .token_ids = tok_ids_arr,
+                    .pos_offset = @intCast(slots[i].head.?.pos_base + @as(c_int, @intCast(slots[i].head.?.seq_offset))),
+                };
+            }
+            const proj = if (probe.mtp_project == .none) qwen4_mtp.Qwen4MtpProject.mixed_last_row else probe.mtp_project;
+            const outs = try qwen4_mtp.qwen4MtpForwardBatched(xfm, brows[0..n_slots], proj, 1);
+            for (outs) |out| {
+                if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
+                if (out.stream.ctx != null) _ = mlx.mlx_array_free(out.stream);
+                if (out.mixed.ctx != null) _ = mlx.mlx_array_free(out.mixed);
+            }
+            xfm.allocator.free(outs);
+            var stacked_x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(stacked_x);
+            try mlx.check(mlx.engine.freshArray(&stacked_x, &[_]c_int{ @intCast(n_slots), 1, @intCast(cfg.hidden_size) }, .bfloat16));
+            const ids_b = try qwen4_mtp.qwen4DraftSelectBatched(xfm, stacked_x, xfm.suppress_mask);
+            _ = mlx.mlx_array_free(ids_b);
+            var s_out: [MAX_BATCH_ROWS]mtp_mod.Shortlist = undefined;
+            if (try qwen4_mtp.qwen4DraftShortlistsBatched(xfm, stacked_x, xfm.suppress_mask, s_out[0..n_slots])) {
+                for (s_out[0..n_slots]) |*sl| sl.deinit();
+            }
+        },
+        .glue_ops => {
+            const vocab: c_int = @intCast(cfg.vocab_size);
+            const m_drafts: usize = @min(probe.rows, mtp_mod.MAX_DEPTH);
+            var v_logits = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(v_logits);
+            try mlx.check(mlx.engine.freshArray(&v_logits, &[_]c_int{ 1, @intCast(m_drafts + 1), vocab }, .bfloat16));
+            var argm = try spec_types.verifyArgmax(v_logits, xfm.suppress_mask, s);
+            argm.deinit();
+            var d_logits = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(d_logits);
+            try mlx.check(mlx.engine.freshArray(&d_logits, &[_]c_int{ 1, 1, vocab }, .bfloat16));
+            const sp = sampler.SamplingParams{ .temperature = 0.8, .top_k = 40, .top_p = 0.9, .min_p = 0.05, .repeat_penalty = 1.1, .presence_penalty = 0.5, .draw_root = 1, .draw = 1, .suppress_mask = xfm.suppress_mask };
+            const prop = try sampler.logitsStepProposal(d_logits, sp, s);
+            _ = mlx.mlx_array_free(prop.q);
+            const conf = try @import("../mtp_round.zig").draftConfidenceGraph(d_logits, prop.id, s);
+            _ = mlx.mlx_array_free(conf);
+            _ = mlx.mlx_array_free(prop.id);
+            var d_ids: [mtp_mod.MAX_DEPTH]Arr = undefined;
+            for (0..m_drafts) |k| {
+                d_ids[k] = mlx.mlx_array_new();
+                try mlx.check(mlx.engine.freshArray(&d_ids[k], &[_]c_int{1}, .int32));
+            }
+            defer for (0..m_drafts) |k| {
+                _ = mlx.mlx_array_free(d_ids[k]);
+            };
+            const probs_all = try sampler.probsAllPositions(v_logits, sp, s);
+            defer _ = mlx.mlx_array_free(probs_all);
+            const bg = try @import("../mtp_round.zig").mtpBatchedAcceptGraph(probs_all, d_ids[0..m_drafts], null, @intCast(m_drafts), sp, s);
+            _ = mlx.mlx_array_free(bg.corr_samples);
+            _ = mlx.mlx_array_free(bg.accept_p);
+            if (bg.accept_q.ctx != null) _ = mlx.mlx_array_free(bg.accept_q);
+            // Sampled Cooler rounds draw via `verifyDraws` (position-keyed draws) and `shortlistDraw`/`shortlistProposal`.
+            const v_draws = try sampler.verifyDraws(v_logits, @intCast(m_drafts), sp, s);
+            _ = mlx.mlx_array_free(v_draws);
+            {
+                var sl_cands = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sl_cands);
+                try mlx.check(mlx.engine.freshArray(&sl_cands, &[_]c_int{32}, .uint32));
+                var sl_exact = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sl_exact);
+                try mlx.check(mlx.engine.freshArray(&sl_exact, &[_]c_int{32}, .bfloat16));
+                const sl: mtp_mod.Shortlist = .{ .cands = sl_cands, .exact = sl_exact, .rows = vocab };
+                const sd = try sampler.shortlistDraw(sl, sp, s);
+                _ = mlx.mlx_array_free(sd);
+                const sprop = try sampler.shortlistProposal(sl, sp, s);
+                _ = mlx.mlx_array_free(sprop.id);
+                _ = mlx.mlx_array_free(sprop.q);
+            }
+            const seen_penalty = @import("../seen_penalty.zig");
+            const committed = try seen_penalty.buildCounts(gpa, &.{ 1, 2, 2 }, cfg.vocab_size);
+            defer _ = mlx.mlx_array_free(committed);
+            const rows_c: c_int = @intCast(m_drafts + 1);
+            const v_ids_raw = try gpa.alloc(i32, @intCast(rows_c));
+            defer gpa.free(v_ids_raw);
+            @memset(v_ids_raw, 1);
+            const v_ids = try mlx.newData(v_ids_raw.ptr, &[_]c_int{ 1, rows_c }, .int32);
+            defer _ = mlx.mlx_array_free(v_ids);
+            var shifted = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(shifted);
+            try seen_penalty.shiftRows(&shifted, v_logits, v_ids, committed, .{ .repeat = 1.1, .presence = 0.5, .frequency = 0.25 }, s);
+            try keepGlue(xfm, &shifted);
+            var s_argm = try spec_types.verifyArgmax(shifted, xfm.suppress_mask, s);
+            defer s_argm.deinit();
+            if (s_argm.present()) try keepGlue(xfm, &s_argm.arr);
+        },
+    }
+}
+
+/// Reusable dry-mode PSO-discovery session for Qwen4 Cooler loads: allocates dry fixed blocks and
+/// `DrySlot`s ONCE per sweep, drives every `plan.choose` branch via the centralized `plan.DryStage`
+/// without `rec.end()` `PlanEscape` overhead, and restores all real fixed blocks on `deinit()`.
+const DryWarmSession = struct {
+    xfm: *Trunk,
+    p: *Plans,
+    gpa: std.mem.Allocator,
+    old_offset: usize,
+    saved_fixed: Plans.FixedSnapshot,
+    prev_dry_logits_cap: c_int,
+    slots: [MAX_BATCH_ROWS]*DrySlot = undefined,
+    slots_made: usize = 0,
+    id_data_buf: []i32 = &.{},
+    u32_buf: []u32 = &.{},
+    prep_stage: plan.DryStage,
+    run_stage: plan.DryStage,
+    probes_ran: usize = 0,
+    passes_ran: usize = 0,
+
+    fn init(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, max_rows: usize) !DryWarmSession {
+        if (xfm.arch_state.qwen4.plans != null) try p.host.releaseAliasLease();
+        const saved_fixed = p.takeFixedSnapshot();
+        const prev_dry_logits_cap = qwen4_plan_exec.dry_logits_cap;
+        qwen4_plan_exec.dry_logits_cap = saved_fixed.logits_rows;
+
+        var self: DryWarmSession = .{
+            .xfm = xfm,
+            .p = p,
+            .gpa = gpa,
+            .old_offset = xfm.moe_seq_offset,
+            .saved_fixed = saved_fixed,
+            .prev_dry_logits_cap = prev_dry_logits_cap,
+            .prep_stage = plan.DryStage.init(gpa),
+            .run_stage = plan.DryStage.init(gpa),
+        };
+        errdefer self.deinit();
+
+        const InitCtx = struct { xfm: *Trunk, p: *Plans, max_rows: usize };
+        var prep_driver: plan.Driver = .{ .gpa = gpa };
+        defer prep_driver.deinit();
+        try self.prep_stage.recordOne(&prep_driver, .zeros, InitCtx{ .xfm = xfm, .p = p, .max_rows = max_rows }, struct {
+            fn f(c: InitCtx) !void {
+                c.xfm.arch_state.qwen4.exec_caches_owned = true;
+                defer clearExecCaches(c.xfm);
+                c.p.wide_rows_cap = @max(c.p.wide_rows_cap, @as(c_int, @intCast(@max(c.max_rows, 1))));
+                try c.p.makeLogitsBlocks(c.xfm);
+                try c.p.makeIdsBlock(c.xfm);
+                try c.p.makePassFixed(c.xfm);
+            }
+        }.f);
+        return self;
+    }
+
+    fn deinit(self: *DryWarmSession) void {
+        for (self.slots[0..self.slots_made]) |sl| sl.deinit();
+        self.slots_made = 0;
+        if (self.id_data_buf.len > 0) {
+            self.gpa.free(self.id_data_buf);
+            self.id_data_buf = &.{};
+        }
+        if (self.u32_buf.len > 0) {
+            self.gpa.free(self.u32_buf);
+            self.u32_buf = &.{};
+        }
+        self.p.freeFixedBlocks();
+        self.p.restoreFixedSnapshot(self.saved_fixed);
+        qwen4_plan_exec.dry_logits_cap = self.prev_dry_logits_cap;
+        self.xfm.moe_seq_offset = self.old_offset;
+        self.run_stage.deinit();
+        self.prep_stage.deinit();
+    }
+
+    fn runProbe(self: *DryWarmSession, probe: Probe) !void {
+        const cfg = &self.xfm.config;
+        const need_ids = @max(probe.rows, 1);
+        if (self.id_data_buf.len < need_ids) {
+            const next_i32 = try self.gpa.alloc(i32, need_ids);
+            errdefer self.gpa.free(next_i32);
+            const next_u32 = try self.gpa.alloc(u32, need_ids);
+            if (self.id_data_buf.len > 0) self.gpa.free(self.id_data_buf);
+            if (self.u32_buf.len > 0) self.gpa.free(self.u32_buf);
+            self.id_data_buf = next_i32;
+            self.u32_buf = next_u32;
+        }
+        plan.probe.fillSpreadIds(self.u32_buf[0..probe.rows], .spread, cfg.vocab_size, cfg.image_token_id, 7);
+        for (self.id_data_buf[0..probe.rows], self.u32_buf[0..probe.rows]) |*dst, src| {
+            dst.* = @intCast(src);
+        }
+        if (probe.has_img and cfg.image_token_id != 0 and probe.rows > 4) {
+            const img_id: i32 = @intCast(cfg.image_token_id);
+            self.id_data_buf[1] = img_id;
+            self.id_data_buf[2] = img_id;
+        }
+
+        const PassCtx = struct { s: *DryWarmSession, probe: Probe };
+        const passes = try self.run_stage.runDriven(PassCtx{ .s = self, .probe = probe }, struct {
+            fn f(c: PassCtx, stage: *plan.DryStage, driver: *plan.Driver) !void {
+                try c.s.runPass(c.probe, stage, driver);
+            }
+        }.f);
+        self.probes_ran += 1;
+        self.passes_ran += passes;
+    }
+
+    fn runPass(self: *DryWarmSession, probe: Probe, stage: *plan.DryStage, driver: *plan.Driver) !void {
+        const xfm = self.xfm;
+        const p = self.p;
+        const gpa = self.gpa;
+        const n_slots: usize = if (probe.kind == .decode_rows or probe.kind == .decode_padded or probe.kind == .verify_rows or probe.kind == .mtp_batch) probe.batch_n else 1;
+
+        var tok_ids_arr: Arr = .{ .ctx = null };
+        defer freeAndNull(&tok_ids_arr);
+        var mtp_stream_in: Arr = .{ .ctx = null };
+        defer freeAndNull(&mtp_stream_in);
+        var vision_emb: Arr = .{ .ctx = null };
+        defer freeAndNull(&vision_emb);
+        defer if (probe.kind == .decode_padded) {
+            ssm_cache.ssmUnbindAll(&xfm.arch_state.qwen4.ssm_group);
+            xfm.arch_state.qwen4.ssm_group.clear();
+        };
+
+        const PrepState = struct {
+            s: *DryWarmSession,
+            probe: Probe,
+            n_slots: usize,
+            tok_ids_arr: *Arr,
+            mtp_stream_in: *Arr,
+            vision_emb: *Arr,
+        };
+        var ps: PrepState = .{
+            .s = self,
+            .probe = probe,
+            .n_slots = n_slots,
+            .tok_ids_arr = &tok_ids_arr,
+            .mtp_stream_in = &mtp_stream_in,
+            .vision_emb = &vision_emb,
+        };
+
+        {
+            var prep_driver: plan.Driver = .{ .gpa = gpa };
+            defer prep_driver.deinit();
+            try self.prep_stage.recordOne(&prep_driver, .zeros, &ps, struct {
+                fn prep(st: *PrepState) !void {
+                    const sess = st.s;
+                    const tr = sess.xfm;
+                    const pl = sess.p;
+                    const pr = st.probe;
+                    const cfg = &tr.config;
+                    tr.arch_state.qwen4.exec_caches_owned = true;
+                    defer clearExecCaches(tr);
+                    tr.moe_seq_offset = pr.n;
+
+                    for (0..st.n_slots) |i| {
+                        if (i >= sess.slots_made) {
+                            sess.slots[i] = try DrySlot.init(tr, sess.gpa, pl.kv, pl.has_mtp);
+                            sess.slots_made = i + 1;
+                        }
+                        try sess.slots[i].seedAt(tr, pl.reach, pr.n);
+                    }
+                    if (pr.kind == .decode_padded) {
+                        const ml = tr.moe_layers orelse return error.BatchedGdnRequiresMoeLayers;
+                        const kinds = try sess.gpa.alloc(trunk_mod.SsmMergeKind, ml.len);
+                        defer sess.gpa.free(kinds);
+                        for (ml, 0..) |*lw, l| kinds[l] = .{ .linear = lw.is_linear, .ple = lw.ple != null };
+                        var ctxs_prep: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
+                        for (0..st.n_slots) |i| ctxs_prep[i] = &sess.slots[i].ctx;
+                        tr.arch_state.qwen4.ssm_group.allocator = sess.gpa;
+                        _ = try qwen4_ssm_group.ssmBindTickState(sess.gpa, tr.s, &tr.arch_state.qwen4.ssm_group, ctxs_prep[0..st.n_slots], kinds, true);
+                        try qwen4_store.reserveGroupFor(tr, tr.arch_state.qwen4.ssm_group.layers, st.n_slots);
+                    }
+                    if (pr.has_img and cfg.image_token_id != 0 and pr.rows > 4) {
+                        try mlx.check(mlx.engine.freshArray(st.vision_emb, &[_]c_int{ 1, 2, @intCast(cfg.hidden_size) }, .bfloat16));
+                    }
+                    st.tok_ids_arr.* = try mlx.newData(sess.id_data_buf.ptr, &[_]c_int{ 1, @intCast(pr.rows) }, .int32);
+                    if (pl.has_mtp) {
+                        try mlx.check(mlx.engine.freshArray(st.mtp_stream_in, &[_]c_int{ 1, @intCast(pr.rows), @intCast(cfg.hc_count * cfg.hidden_size) }, .bfloat16));
+                    }
+                    if (pr.kind == .rollback) {
+                        const gs = try @import("sushi_exl3").linear.GemmScope.begin();
+                        defer gs.end();
+                        sess.slots[0].ctx.capture_ssm_seq = true;
+                        defer sess.slots[0].ctx.capture_ssm_seq = false;
+                        _ = mlx.mlx_array_free(try qwen4_forward.forwardQwen4With(tr, &sess.slots[0].ctx, st.tok_ids_arr.*));
+                    }
+                }
+            }.prep);
+        }
+
+        const ExecState = struct {
+            xfm: *Trunk,
+            p: *Plans,
+            gpa: std.mem.Allocator,
+            probe: Probe,
+            slots: []*DrySlot,
+            tok_ids_arr: Arr,
+            mtp_stream_in: Arr,
+            vision_emb: Arr,
+        };
+        try stage.recordOne(driver, .zeros, ExecState{
+            .xfm = xfm,
+            .p = p,
+            .gpa = gpa,
+            .probe = probe,
+            .slots = self.slots[0..n_slots],
+            .tok_ids_arr = tok_ids_arr,
+            .mtp_stream_in = mtp_stream_in,
+            .vision_emb = vision_emb,
+        }, struct {
+            fn exec(es: ExecState) !void {
+                es.xfm.moe_seq_offset = es.probe.n;
+                es.xfm.arch_state.qwen4.exec_caches_owned = true;
+                defer clearExecCaches(es.xfm);
+                const gs = try @import("sushi_exl3").linear.GemmScope.begin();
+                defer gs.end();
+                try execDryProbeBody(es.xfm, es.p, es.gpa, es.probe, es.slots, es.tok_ids_arr, es.mtp_stream_in, es.vision_emb);
+            }
+        }.exec);
+    }
+};
+
+fn dryWarmEligible(xfm: *Trunk) ?*Plans {
+    if (!@import("../cooler_side.zig").onEngine(&xfm.config)) return null;
+    if (!mlx.engine.isStream(xfm.s)) return null;
+    const p = xfm.arch_state.qwen4.plans orelse xfm.arch_state.qwen4.recorded orelse return null;
+    if (core.sealed or @import("../tp.zig").on()) return null;
+    if (xfm.moe_layers == null) return null;
+    return p;
+}
+
+/// Deduplicated wide prefill widths `> narrow_cap` and `<= wide_chunk` covering QSA split-K/gather
+/// boundaries (`40`, `41`), GEMM tile/unaligned widths (`64`, `99`, `100`, `127`, `128`), active
+/// INT8 NAX / non-NAX EXL3 cliff widths (`wide_cliffs`), `beside`, and `wide_chunk`.
+pub fn coveringWarmWideWidths(
+    narrow_cap: usize,
+    wide_chunk: usize,
+    beside: usize,
+    wide_cliffs: []const usize,
+    buf: *[18]usize,
+) []const usize {
+    const qsa_packed_max: usize = @intCast(@import("qwen4_qsa_attn.zig").QSA_ATTN_PACKED_MAX_S);
+    const fixed = [_]usize{
+        qsa_packed_max,
+        qsa_packed_max + 1,
+        64,
+        99,
+        100,
+        127,
+        128,
+        beside,
+        wide_chunk,
+    };
+    var len: usize = 0;
+    for (fixed) |rw| {
+        if (rw <= narrow_cap or rw > wide_chunk) continue;
+        if (std.mem.indexOfScalar(usize, buf[0..len], rw) != null) continue;
+        buf[len] = rw;
+        len += 1;
+    }
+    for (wide_cliffs) |rw| {
+        if (rw <= narrow_cap or rw > wide_chunk) continue;
+        if (std.mem.indexOfScalar(usize, buf[0..len], rw) != null) continue;
+        if (len < buf.len) {
+            buf[len] = rw;
+            len += 1;
+        }
+    }
+    return buf[0..len];
+}
+
+/// Cooler-only dry trunk warmup (`[1, 1]` decode + `[1, 8]` prefill) on D97 planned loads.
+/// Returns `false` on MLX loads, non-planned loads, TP, or after `core.sealed`, leaving MLX untouched.
+pub fn warmTrunkDry(xfm: *Trunk) !bool {
+    const p = dryWarmEligible(xfm) orelse return false;
+    if (p.reach == 0) return false;
+    @import("qwen4_qsa_attn.zig").warmQsaEnvCaches();
+    if (xfm.arch_state.qwen4.loop) |lp| if (lp.isActive()) {
+        try lp.warmPipelines(xfm.s, if (xfm.arch_state.qwen4.stream_f32) .float32 else .bfloat16);
+    };
+    const dry = plan.DryMakesGuard.begin();
+    defer dry.end();
+    const made0 = core.pipelines;
+    const t0 = @import("../load_clock.zig").now();
+    const prefill_rows: usize = @min(@as(usize, 8), p.reach);
+    var session = try DryWarmSession.init(xfm, p, xfm.allocator, prefill_rows);
+    defer session.deinit();
+    try session.runProbe(.{ .kind = .decode, .rows = 1, .n = 0 });
+    if (prefill_rows > 1) {
+        try session.runProbe(.{ .kind = .wide, .rows = prefill_rows, .n = 0, .skip_lm_head = false });
+    }
+    const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
+    log.info("[qwen4-plan] dry trunk warm: {d} pipelines from {d} probes ({d} passes) in {d} ms\n", .{ core.pipelines - made0, session.probes_ran, session.passes_ran, ms });
+    return true;
+}
+
+/// Cooler-only dry speculative verify/group/head warmup on D97 planned loads (`qwen4_load.warmVerify`).
+/// Returns `false` on MLX loads, non-planned loads, mismatched KV config, TP, or after `core.sealed`.
+pub fn warmSpecVerifyDry(xfm: *Trunk, max_width: u32, kv_config: KVQuantConfig) !bool {
+    const p = dryWarmEligible(xfm) orelse return false;
+    if (!p.has_mtp or !std.meta.eql(kv_config, p.kv)) return false;
+    if (p.reach < 2) return false;
+    const width_cap: usize = @min(@max(@as(usize, max_width), 1), 8);
+    const prefill_rows: usize = @min(@as(usize, 64), p.reach);
+    const dry = plan.DryMakesGuard.begin();
+    defer dry.end();
+    const made0 = core.pipelines;
+    const t0 = @import("../load_clock.zig").now();
+    var session = try DryWarmSession.init(xfm, p, xfm.allocator, prefill_rows);
+    defer session.deinit();
+
+    // 1. Prefill-shaped stream capture (mirrors `warmupSpecVerify`'s 64-row prefill slot).
+    try session.runProbe(.{
+        .kind = .wide,
+        .rows = prefill_rows,
+        .n = 0,
+        .skip_lm_head = true,
+        .capture_stream = true,
+    });
+    // 2. Solo verify widths 2..width_cap+1 at short and deep contexts.
+    const v_max: usize = @min(width_cap + 1, p.reach);
+    for (2..v_max + 1) |seq| {
+        const n_short = @min(prefill_rows, p.reach -| seq);
+        try session.runProbe(.{
+            .kind = .verify,
+            .rows = seq,
+            .n = n_short,
+            .capture_hidden = true,
+            .capture_hidden_all = true,
+        });
+        const n_deep = p.reach -| seq;
+        if (n_deep != n_short) {
+            try session.runProbe(.{
+                .kind = .verify,
+                .rows = seq,
+                .n = n_deep,
+                .capture_hidden = true,
+                .capture_hidden_all = true,
+            });
+        }
+    }
+    // 3. Grouped verify shapes (`forwardQwen4VerifyRows`) matching `specWarmGroupRows` / `specWarmGroupSeq`.
+    if (p.joined > 1) {
+        const group_cap: usize = if (@import("../nax_gate.zig").verifyQmmNaxAvailable())
+            @min(@import("qwen4_sched.zig").rowCap(&xfm.config) orelse 16, MAX_BATCH_ROWS)
+        else
+            7;
+        const max_group_rows: usize = if (group_cap >= 32) 8 else if (group_cap >= 16) 4 else 3;
+        const n_lim: usize = @min(max_group_rows, @min(p.joined, qwen4_plan_exec.max_mtp_joined_slots));
+        if (n_lim >= 2) {
+            for (2..n_lim + 1) |n| {
+                const per_row_cap = @min(group_cap / n -| 1, width_cap);
+                const seq_lim = @min(per_row_cap + 1, p.reach);
+                if (seq_lim >= 2) {
+                    for (2..seq_lim + 1) |seq| {
+                        try session.runProbe(.{
+                            .kind = .verify_rows,
+                            .rows = seq,
+                            .batch_n = n,
+                            .n = p.reach -| seq,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // 4. MTP head width 1 (`.mixed_last_row` and `.none`).
+    for ([_]qwen4_mtp.Qwen4MtpProject{ .mixed_last_row, .none }) |proj| {
+        try session.runProbe(.{ .kind = .mtp_head, .rows = 1, .n = @min(@as(usize, 1), p.reach -| 1), .mtp_project = proj });
+    }
+    const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
+    log.info("[qwen4-plan] dry spec warm: {d} pipelines from {d} probes ({d} passes) in {d} ms\n", .{ core.pipelines - made0, session.probes_ran, session.passes_ran, ms });
+    return true;
+}
+
+/// Discovers and compiles all served Qwen4 Cooler Metal pipelines dry (`core.dry_makes = true`) across
+/// narrow (`1..narrow_max` cold/deep/QSA boundaries), speculative verify/rollback/MTP/DFlash, wide
+/// (`40`, `41`, `64`, `99`, `100`, `127`, `128`, active INT8/EXL3 cliffs, `beside`, `chunk`, QSA gather
+/// ceilings), joined decode/MTP, and vision splice paths without GPU forwards or SSD expert reads.
+/// Returns `false` on MLX loads, non-planned loads, TP, or after `core.sealed`.
+pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
+    const p = dryWarmEligible(xfm) orelse return false;
+    const cfg = &xfm.config;
+    const wide_chunk: usize = @min(@max(chunk, 1), p.reach);
+    if (wide_chunk == 0) return false;
+    const beside_use: usize = if (beside > 0 and beside < wide_chunk) beside else 0;
+
+    @import("qwen4_qsa_attn.zig").warmQsaEnvCaches();
+    if (core.poolGate() == .open) {
+        try warmWideMlpRows(xfm, wide_chunk, p.reach);
+        if (beside_use > 0) try warmWideMlpRows(xfm, beside_use, p.reach);
+    }
+    if (xfm.arch_state.qwen4.loop) |lp| if (lp.isActive()) {
+        try lp.warmPipelines(xfm.s, if (xfm.arch_state.qwen4.stream_f32) .float32 else .bfloat16);
+    };
+
+    const dry = plan.DryMakesGuard.begin();
+    defer dry.end();
+
+    const made0 = core.pipelines;
+    const t0 = @import("../load_clock.zig").now();
+    var session = try DryWarmSession.init(xfm, p, xfm.allocator, wide_chunk);
+    defer session.deinit();
+
+    const narrow_max: usize = @as(usize, @import("../sampler_draw.zig").max_rows) * 2 + 1;
+    const narrow_cap: usize = @min(narrow_max, wide_chunk);
+    const ratio: usize = @max(cfg.indexer_compress_ratio, 1);
+    const budget: usize = cfg.indexer_budget;
+    const fused_min_q: usize = @intCast(trunk_mod.FUSED256_MIN_Q_LEN);
+
+    // 1. Narrow prompt/tail widths 1..narrow_cap at cold (`n = 0`), deep (`reach - r`, covering `narrow_after`
+    //    past QSA budget), plus key QSA/GDN leftover and budget-straddle depths.
+    for (1..narrow_cap + 1) |r| {
+        const k: ProbeKind = if (r == 1) .decode else .wide;
+        try session.runProbe(.{ .kind = k, .rows = r, .n = 0, .skip_lm_head = false });
+        const n_deep = p.reach -| r;
+        if (n_deep > 0) {
+            try session.runProbe(.{ .kind = k, .rows = r, .n = n_deep, .skip_lm_head = false });
+        }
+        if (r == 1 or r == 2 or r == fused_min_q or r == narrow_cap) {
+            const bounds = [_]usize{
+                @min(@as(usize, 1), n_deep),
+                @min(ratio -| 1, n_deep),
+                @min(budget -| 1, n_deep),
+                @min(budget + ratio, n_deep),
+            };
+            for (bounds, 0..) |bn, bi| {
+                if (bn == 0 or bn == n_deep) continue;
+                var dup = false;
+                for (bounds[0..bi]) |prev| if (prev == bn) {
+                    dup = true;
+                    break;
+                };
+                if (dup) continue;
+                try session.runProbe(.{ .kind = k, .rows = r, .n = bn, .skip_lm_head = false });
+            }
+        }
+    }
+    try session.runProbe(.{ .kind = .decode, .rows = 1, .n = p.reach -| 1, .capture_layers = true });
+    if (p.has_mtp) {
+        try session.runProbe(.{ .kind = .decode, .rows = 1, .n = 0, .capture_hidden = true, .capture_stream = true });
+        try session.runProbe(.{ .kind = .decode, .rows = 1, .n = p.reach -| 1, .capture_hidden = true, .capture_stream = true });
+    }
+
+    // 2. Speculative verify (`capture_ssm_seq`), rollback, MTP head, draft select, glue ops, and DFlash.
+    if (p.has_mtp) {
+        const deep = p.reach -| 1;
+        const v_max: usize = @min(mtp_mod.MAX_DEPTH + 1, p.reach);
+        if (v_max >= 2) {
+            for (2..v_max + 1) |vr| {
+                try session.runProbe(.{
+                    .kind = .verify,
+                    .rows = vr,
+                    .n = deep -| vr,
+                    .capture_hidden = true,
+                    .capture_hidden_all = true,
+                });
+                if (budget > 0 and (vr == 2 or vr == v_max)) {
+                    const n_straddle = @min(budget -| 1, deep -| vr);
+                    if (n_straddle > 0 and n_straddle != deep -| vr) {
+                        try session.runProbe(.{
+                            .kind = .verify,
+                            .rows = vr,
+                            .n = n_straddle,
+                            .capture_hidden = true,
+                            .capture_hidden_all = true,
+                        });
+                    }
+                }
+            }
+            try session.runProbe(.{ .kind = .rollback, .rows = v_max, .n = deep -| v_max, .accepted = 0 });
+            if (v_max > 2) {
+                try session.runProbe(.{ .kind = .rollback, .rows = v_max, .n = deep -| v_max, .accepted = @intCast(v_max - 2) });
+            }
+        }
+        const mtp_rows: usize = @min(mtp_mod.MAX_DEPTH + 2, p.reach);
+        for ([_]qwen4_mtp.Qwen4MtpProject{ .last_row, .mixed_last_row, .none }) |proj| {
+            try session.runProbe(.{ .kind = .mtp_head, .rows = 1, .n = 0, .mtp_project = proj });
+            if (deep > 0) try session.runProbe(.{ .kind = .mtp_head, .rows = 1, .n = deep, .mtp_project = proj });
+            if (mtp_rows > 1) {
+                try session.runProbe(.{ .kind = .mtp_head, .rows = mtp_rows, .n = deep -| mtp_rows, .mtp_project = proj });
+            }
+        }
+        try session.runProbe(.{ .kind = .draft_select, .rows = 1, .n = deep });
+        try session.runProbe(.{ .kind = .glue_ops, .rows = mtp_mod.MAX_DEPTH, .n = deep });
+    }
+    if (cfg.dflash.loaded) {
+        const deep = p.reach -| 1;
+        const dflash_rows: usize = @min(@import("qwen4_gdn.zig").maxSpecVerifyRowsFor(cfg), p.reach);
+        if (dflash_rows >= 2) {
+            try session.runProbe(.{
+                .kind = .wide,
+                .rows = dflash_rows,
+                .n = deep -| dflash_rows,
+                .skip_lm_head = false,
+                .capture_layers = true,
+                .capture_ssm_seq = true,
+            });
+            try session.runProbe(.{ .kind = .rollback, .rows = dflash_rows, .n = deep -| dflash_rows, .accepted = 0 });
+            if (dflash_rows > 2) {
+                try session.runProbe(.{ .kind = .rollback, .rows = dflash_rows, .n = deep -| dflash_rows, .accepted = @intCast(dflash_rows - 2) });
+            }
+        }
+    }
+
+    // 3. Wide prefill chunks: QSA split-K/gather edges (`40`, `41`), `64`, `99`, `100`, `127`, `128`,
+    //    active INT8/EXL3 cliffs, `beside`, and `wide_chunk`, plus QSA gather ceilings & MTP history.
+    const wctx = wideProbeContext(xfm, wide_chunk, p.reach);
+    var cliffs_buf: [9]usize = undefined;
+    const cliffs = wideProbeWidths(wctx.r_use, wctx.span_lm, wctx.no_cadence, wctx.nax_avail, wctx.affine_on, wctx.fp8_block_on, wctx.mxfp8_on, &cliffs_buf);
+    var wide_buf: [18]usize = undefined;
+    const wide_widths = coveringWarmWideWidths(narrow_cap, wide_chunk, beside_use, cliffs, &wide_buf);
+    for (wide_widths) |rw| {
+        const is_chunk_or_beside = rw == wide_chunk or (beside_use > 0 and rw == beside_use);
+        try session.runProbe(.{
+            .kind = .wide,
+            .rows = rw,
+            .n = 0,
+            .skip_lm_head = false,
+            .capture_hidden = p.has_mtp,
+            .capture_hidden_all = p.has_mtp,
+            .capture_layers = cfg.dflash.loaded and rw == wide_chunk,
+        });
+        if (is_chunk_or_beside) {
+            try session.runProbe(.{
+                .kind = .wide,
+                .rows = rw,
+                .n = 0,
+                .skip_lm_head = true,
+                .capture_hidden = p.has_mtp,
+                .capture_hidden_all = p.has_mtp,
+                .capture_layers = cfg.dflash.loaded and rw == wide_chunk,
+            });
+        }
+        const n_deep = p.reach -| rw;
+        if (n_deep > 0) {
+            try session.runProbe(.{
+                .kind = .wide,
+                .rows = rw,
+                .n = n_deep,
+                .skip_lm_head = false,
+                .capture_hidden = p.has_mtp,
+                .capture_hidden_all = p.has_mtp,
+            });
+            if (is_chunk_or_beside) {
+                try session.runProbe(.{
+                    .kind = .wide,
+                    .rows = rw,
+                    .n = n_deep,
+                    .skip_lm_head = true,
+                    .capture_hidden = p.has_mtp,
+                    .capture_hidden_all = p.has_mtp,
+                });
+            }
+        }
+    }
+    if (budget > 0) {
+        const qsa_ceilings = [_]usize{
+            @as(usize, @intCast(qwen4_qsa_gather.QSA_GATHER_MIN_KV_NAX)),
+            @as(usize, @intCast(qwen4_qsa_gather.QSA_GATHER_MIN_KV_DEFAULT)),
+            @as(usize, @intCast(@import("qwen4_qsa_attn.zig").QSA_DENSE_REBUILD_MAX_KV)),
+        };
+        const qsa_tail_rows: usize = @as(usize, @intCast(@import("qwen4_qsa_attn.zig").QSA_ATTN_PACKED_MAX_S)) + 1;
+        const qsa_probe_rows = [_]usize{ wide_chunk, if (qsa_tail_rows <= wide_chunk and qsa_tail_rows != wide_chunk) qsa_tail_rows else 0 };
+        for (qsa_probe_rows) |rw| {
+            if (rw == 0) continue;
+            var seen_n: [3]usize = .{ 0, 0, 0 };
+            var seen_cnt: usize = 0;
+            for (qsa_ceilings) |cap| {
+                const eff = @min(p.reach, cap);
+                if (eff <= rw) continue;
+                const n_at = eff -| rw;
+                if (n_at == 0 or n_at == p.reach -| rw) continue;
+                if (std.mem.indexOfScalar(usize, seen_n[0..seen_cnt], n_at) != null) continue;
+                seen_n[seen_cnt] = n_at;
+                seen_cnt += 1;
+                try session.runProbe(.{ .kind = .wide, .rows = rw, .n = n_at, .skip_lm_head = true });
+                if (p.has_mtp and rw == wide_chunk) {
+                    try session.runProbe(.{ .kind = .mtp_history, .rows = rw, .n = n_at });
+                }
+            }
+        }
+    }
+    if (p.has_mtp) {
+        try session.runProbe(.{ .kind = .mtp_history, .rows = wide_chunk, .n = 0 });
+        if (p.reach > wide_chunk) {
+            try session.runProbe(.{ .kind = .mtp_history, .rows = wide_chunk, .n = p.reach -| wide_chunk });
+        }
+        if (beside_use > 0 and beside_use != wide_chunk) {
+            try session.runProbe(.{ .kind = .mtp_history, .rows = beside_use, .n = p.reach -| beside_use });
+        }
+        var mtp_pre_buf: [3]usize = undefined;
+        for (mtpPreThresholdWidths(wctx.r_use, wctx.span_lm, wctx.nax_avail, wctx.affine_on, wctx.fp8_block_on, wctx.mxfp8_on, &mtp_pre_buf)) |r| {
+            try session.runProbe(.{ .kind = .mtp_history, .rows = r, .n = p.reach -| r });
+        }
+    }
+
+    // 4. Joined decode / batched GDN decode / batched MTP at deep QSA context.
+    {
+        const deep = p.reach -| 1;
+        if (p.joined > 1) {
+            const decode_bns = decodeProbeWidths(p.joined, cfg.num_experts, cfg.num_experts_per_tok);
+            for (decode_bns.vals[0..decode_bns.len]) |bn| {
+                try session.runProbe(.{ .kind = .decode_rows, .rows = 1, .batch_n = bn, .n = deep });
+            }
+            if (p.has_mtp) {
+                const mtp_bn: usize = @min(p.joined, qwen4_plan_exec.max_mtp_joined_slots);
+                for ([_]usize{ 2, mtp_bn }, 0..) |bn, bi| {
+                    if (bn < 2 or (bi > 0 and bn == 2)) continue;
+                    try session.runProbe(.{ .kind = .mtp_batch, .rows = 1, .batch_n = bn, .n = deep, .mtp_project = .mixed_last_row });
+                    try session.runProbe(.{ .kind = .mtp_batch, .rows = 1, .batch_n = bn, .n = deep, .mtp_project = .last_row });
+                }
+            }
+        } else {
+            const loop_active = if (xfm.arch_state.qwen4.loop) |lp| lp.isActive() else false;
+            if (@import("qwen4_sched.zig").batches(cfg) and !loop_active) {
+                const batch_n: usize = @min(@max(@as(usize, cfg.max_concurrent), 2), MAX_BATCH_ROWS);
+                try session.runProbe(.{ .kind = .decode_padded, .rows = 1, .batch_n = batch_n, .n = deep });
+            }
+        }
+    }
+
+    // 5. Vision image splice paths when the pack carries a vision tower.
+    if (cfg.qwen_vision and cfg.image_token_id != 0) {
+        const img_narrow: usize = @min(wide_chunk, @as(usize, 8));
+        if (img_narrow > 4) {
+            try session.runProbe(.{ .kind = .wide, .rows = img_narrow, .n = 0, .has_img = true, .skip_lm_head = false });
+        }
+        if (wide_chunk > img_narrow and wide_chunk > 4) {
+            try session.runProbe(.{ .kind = .wide, .rows = wide_chunk, .n = 0, .has_img = true, .skip_lm_head = false });
+        }
+    }
+
+    const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
+    log.info("[qwen4-plan] dry warm: {d} pipelines from {d} probes ({d} passes) in {d} ms\n", .{ core.pipelines - made0, session.probes_ran, session.passes_ran, ms });
+    return true;
 }
 
 pub fn recordChecked(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe) !Passes {
@@ -2386,4 +3085,43 @@ test "R5A-01b qwen4 plan: DFlash verify (dflash.loaded=true, MTP on, rows=16, ca
     }
     try t.expect(rolled > 0);
     try t.expectEqual(ref0, core.pool_refusals);
+}
+
+test "qwen4 plan: coveringWarmWideWidths deduplicates QSA/GEMM/beside/cliff widths above narrow_cap" {
+    const t = std.testing;
+    var buf: [18]usize = undefined;
+    const ws = coveringWarmWideWidths(33, 512, 256, &.{ 512, 17, 511, 31, 64, 255, 128 }, &buf);
+    try t.expectEqualSlices(usize, &.{ 40, 41, 64, 99, 100, 127, 128, 256, 512, 511, 255 }, ws);
+
+    // Small chunk clamps out wider candidates cleanly without duplicates.
+    const small = coveringWarmWideWidths(33, 64, 0, &.{ 64, 63, 17 }, &buf);
+    try t.expectEqualSlices(usize, &.{ 40, 41, 64, 63 }, small);
+
+    // Chunk <= narrow_cap returns empty slice.
+    const tiny = coveringWarmWideWidths(33, 33, 0, &.{33}, &buf);
+    try t.expectEqualSlices(usize, &.{}, tiny);
+}
+
+test "qwen4 plan: makeWarmPipelines, warmTrunkDry, and warmSpecVerifyDry decline MLX, unplanned, and sealed trunks cleanly" {
+    const t = std.testing;
+    var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
+    const dry_before = core.dry_makes;
+
+    // 1. Default MLX / unplanned trunk declines cleanly and leaves core.dry_makes untouched.
+    try t.expectEqual(false, try makeWarmPipelines(&xfm, 512, 0));
+    try t.expectEqual(false, try warmTrunkDry(&xfm));
+    try t.expectEqual(false, try warmSpecVerifyDry(&xfm, 4, KVQuantConfig.engine_default));
+    try t.expectEqual(dry_before, core.dry_makes);
+
+    // 2. Cooler config with plans but sealed engine declines cleanly.
+    @import("../cooler_side.zig").forTest(&xfm.config, true);
+    var dummy_plan: Plans = .{ .gpa = t.allocator, .reach = 512, .kv = KVQuantConfig.engine_default };
+    xfm.arch_state.qwen4.plans = &dummy_plan;
+    const sealed_before = core.sealed;
+    core.sealed = true;
+    defer core.sealed = sealed_before;
+    try t.expectEqual(false, try makeWarmPipelines(&xfm, 512, 256));
+    try t.expectEqual(false, try warmTrunkDry(&xfm));
+    try t.expectEqual(false, try warmSpecVerifyDry(&xfm, 4, KVQuantConfig.engine_default));
+    try t.expectEqual(dry_before, core.dry_makes);
 }

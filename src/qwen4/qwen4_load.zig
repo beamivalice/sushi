@@ -221,6 +221,10 @@ pub fn warmVerify(config: *const model_mod.ModelConfig, xfm: *Trunk, max_width: 
         log.info("[spec-warmup] skipped: the manifest holds all verify, group and head pipelines\n", .{});
         return;
     };
+    if (on_engine and mlx.engine.isStream(xfm.s) and try @import("qwen4_plan.zig").warmSpecVerifyDry(xfm, max_width, kv_config)) {
+        if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("qwen4 spec warm", &mk);
+        return;
+    }
     try warmupSpecVerify(xfm, max_width, kv_config);
     if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("qwen4 spec warm", &mk);
 }
