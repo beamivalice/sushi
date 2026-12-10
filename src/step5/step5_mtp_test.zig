@@ -827,6 +827,39 @@ test "step5 mtp: step5_drafter slot contract, Rounds instantiation, and rollback
     try testing.expect(!req.marked);
 }
 
+test "step5 drafter: widthExact and copyArm stay enabled under --expert-cache-bias" {
+    try mlx.requireGpu();
+    const exl3 = @import("sushi_exl3");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+
+    const es = api.stream();
+    const dec: exl3.format.Decode = .mul1;
+    var fake_eng: @import("../expert_stream.zig").Engine = undefined;
+    fake_eng.cache_bias = 0.35;
+
+    var m = step5_model.Model{
+        .gpa = testing.allocator,
+        .config = .{ .num_hidden_layers = 0, .sliding_window = 8, .vocab_size = 256, .hidden_size = 128, .num_nextn_predict_layers = 3 },
+        .s = es,
+        .quant = .{ .trunk = dec, .expert = dec },
+        .experts = &fake_eng,
+    };
+    var xfm = test_support.testTrunk("step5_vl");
+    xfm.s = es;
+    xfm.arch_state.step5.model = &m;
+    defer xfm.arch_state.step5.model = null;
+    xfm.arch_state.step5.drafter = .{ .gpa = testing.allocator, .num_layers = 3 };
+    defer {
+        if (xfm.arch_state.step5.drafter) |*dr| dr.deinit();
+        xfm.arch_state.step5.drafter = null;
+    }
+
+    try testing.expect(step5_drafter.Hooks.widthExact(&xfm));
+    try testing.expect(step5_drafter.Hooks.copyArm(&xfm) != null);
+}
+
 // ── 6. End-to-End Speculative Rounds & Grouped Speculative Decode on Cooler (STEP5_BF16_TINY_MTP) ─
 
 const ResidentStep5Mtp = struct {

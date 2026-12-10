@@ -954,8 +954,9 @@ pub const Model = struct {
     }
 
     /// Whether a verify row is bit-exact with its one-row step at every width: trellis linears and experts, no active
-    /// loop early-exit gate (whose batch-wide convergence couples rows), and no cache-dependent streamed routing
-    /// (`--expert-cache-bias` / `--expert-pick-tolerance`).
+    /// loop early-exit gate (whose batch-wide convergence couples rows), and no `--expert-pick-tolerance`. Lossy
+    /// `--expert-cache-bias` is intentionally allowed to keep adaptive verify widths and copy rounds because
+    /// cache-biased routing is already cache-state-dependent across runs.
     pub fn widthExact(self: *const Model) bool {
         if (!self.widthExactLinears()) return false;
         if (self.loop) |lp| if (lp.earlyExitActive()) return false;
@@ -964,9 +965,6 @@ pub const Model = struct {
             .hook => |hk| {
                 const streamed = if (hk.all_resident) |ar| !ar(hk.ctx) else true;
                 if (streamed and @import("../expert_plan.zig").pick_tolerance > 0) return false;
-                if (hk.has_penalty) |hp| {
-                    for (0..self.layers.len) |li| if (hp(hk.ctx, li)) return false;
-                }
             },
         }
         return true;

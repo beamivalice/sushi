@@ -2317,7 +2317,7 @@ test "dsv41 loop mode refuses directional ablation while allowing plain requests
     try t.expectError(error.Dsv41AblationUnsupportedLoop, ProjectionBudget.group(&m, &.{ &plain, &ablated }, &.{ 1, 1 }));
 }
 
-test "dsv41 widthExact and copyArm gate early_exit_cos, streamed bias/tolerance, and TP earlyExitActive" {
+test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while keeping cache_bias enabled" {
     const t = std.testing;
     const dsv41_dspark = @import("dsv41_dspark.zig");
     const dsv41_scope = @import("dsv41_scope.zig");
@@ -2400,7 +2400,8 @@ test "dsv41 widthExact and copyArm gate early_exit_cos, streamed bias/tolerance,
     tp.planned_size = prev_planned;
     lp.early_exit_cos = 0.0;
 
-    // 4. Streamed hook with pick_tolerance > 0 or has_penalty disables widthExact & copyArm.
+    // 4. Streamed hook with pick_tolerance > 0 disables widthExact & copyArm,
+    //    while lossy --expert-cache-bias (has_penalty) keeps adaptive widths & copyArm enabled.
     const MockHook = struct {
         resident: bool = false,
         penalty: bool = false,
@@ -2442,10 +2443,10 @@ test "dsv41 widthExact and copyArm gate early_exit_cos, streamed bias/tolerance,
     mock.resident = false;
     expert_plan.pick_tolerance = 0;
 
-    // Streamed cache_bias penalty disables widthExact & copyArm.
+    // Streamed --expert-cache-bias penalty keeps widthExact & copyArm enabled (both sampled and greedy).
     mock.penalty = true;
-    try t.expect(!m.widthExact());
-    try t.expect(dsv41_dspark.Hooks.copyArm(&xfm) == null);
+    try t.expect(m.widthExact());
+    try t.expect(dsv41_dspark.Hooks.copyArm(&xfm) != null);
     mock.penalty = false;
     try t.expect(m.widthExact());
 }

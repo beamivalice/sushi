@@ -75,7 +75,6 @@ const Spec = struct {
         const m = xfm.arch_state.step5.model orelse return false;
         if (!api.isStream(m.s) or !api.streamIsGpu(m.s)) return false;
         if (m.quant.trunk == null or m.quant.expert == null) return false;
-        if (m.experts) |e| if (e.cache_bias > 0) return false;
         return true;
     }
 
