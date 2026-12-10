@@ -217,3 +217,60 @@ test "step5 load: streamedSplitFromCatalog, residentLoadBytesFromCatalog, and ar
         try std.testing.expectEqual(res_load, res_cli.trunk + res_cli.vision + res_cli.mtp);
     };
 }
+
+test "L9 differential parity: SIMD f32SliceToBf16Rne matches scalar RNE across NaN, Inf, subnormals, ties, overflow, and tail lengths" {
+    const step5_model = @import("step5_model.zig");
+    const scalarRne = struct {
+        fn f(v: f32) u16 {
+            const bits: u32 = @bitCast(v);
+            if ((bits & 0x7f80_0000) == 0x7f80_0000) {
+                const low = bits & 0x007f_ffff;
+                return @truncate((bits >> 16) | (if (low != 0) @as(u32, 0x0040) else 0));
+            }
+            const lsb = (bits >> 16) & 1;
+            const rounded = bits +% (0x7fff + lsb);
+            return @truncate(rounded >> 16);
+        }
+    }.f;
+
+    const edge_bits = [_]u32{
+        0x0000_0000, 0x8000_0000, // +0, -0
+        0x0000_0001, 0x0000_7fff, 0x0000_8000, 0x0000_8001, // subnormal ties (even LSB)
+        0x0001_7fff, 0x0001_8000, 0x0001_8001, // subnormal ties (odd LSB)
+        0x8000_7fff, 0x8000_8000, 0x8001_8000, // negative subnormal ties
+        0x3f80_0000, 0x3f80_7fff, 0x3f80_8000, 0x3f80_8001, // 1.0 ties (even LSB)
+        0x3f81_7fff, 0x3f81_8000, 0x3f81_8001, // odd LSB ties
+        0xbf80_8000, 0xbf81_8000, // negative normal ties
+        0x7f7f_7fff, 0x7f7f_8000, 0x7f7f_ffff, // max finite -> overflow to +Inf
+        0xff7f_7fff, 0xff7f_8000, 0xff7f_ffff, // -max finite -> overflow to -Inf
+        0x7f80_0000, 0xff80_0000, // +Inf, -Inf
+        0x7f80_0001, 0x7f80_7fff, 0x7f80_ffff, 0x7fc0_0000, 0x7fff_ffff, // +sNaN/+qNaN
+        0xff80_0001, 0xff80_ffff, 0xffc0_0000, 0xffff_ffff, // -sNaN/-qNaN
+    };
+
+    // 1. All lengths 0..edge_bits.len (exercises empty, tail-only, exact multiples of 8, and unaligned dst).
+    var src_edge: [edge_bits.len]f32 = undefined;
+    for (edge_bits, 0..) |b, i| src_edge[i] = @bitCast(b);
+    var dst_raw: [edge_bits.len * 2 + 2]u8 = undefined;
+    for (0..edge_bits.len + 1) |len| {
+        const dst = std.mem.bytesAsSlice(u16, dst_raw[1 .. 1 + len * 2]); // intentionally align(1)
+        step5_model.f32SliceToBf16Rne(dst, src_edge[0..len]);
+        for (0..len) |i| {
+            try std.testing.expectEqual(scalarRne(src_edge[i]), dst[i]);
+        }
+    }
+
+    // 2. Broad PRNG differential sweep (4099 elements, non-multiple of 8).
+    const a = std.testing.allocator;
+    const n: usize = 4099;
+    const src = try a.alloc(f32, n);
+    defer a.free(src);
+    const got = try a.alloc(u16, n);
+    defer a.free(got);
+    var rng = std.Random.DefaultPrng.init(0xbf16_2026);
+    for (src) |*v| v.* = @bitCast(rng.random().int(u32));
+    step5_model.f32SliceToBf16Rne(got, src);
+    for (src, got) |v, g| {
+        try std.testing.expectEqual(scalarRne(v), g);
+    }
+}

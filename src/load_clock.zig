@@ -8,6 +8,7 @@ const std = @import("std");
 pub const Phases = struct {
     started: u64 = 0,
     running: bool = false,
+    cpu_preload_ns: u64 = 0,
     catalog_ns: u64 = 0,
     headers_ns: u64 = 0,
     read_ns: u64 = 0,
@@ -24,7 +25,7 @@ pub const Phases = struct {
     catalog_depth: u32 = 0,
 
     fn countedNs(p: *const Phases) u64 {
-        return p.catalog_ns + p.headers_ns + p.read_ns + p.build_ns + p.plan_ns + p.pipelines_ns + p.warm_ns + p.wired_ns + p.cache_ns;
+        return p.cpu_preload_ns + p.catalog_ns + p.headers_ns + p.read_ns + p.build_ns + p.plan_ns + p.pipelines_ns + p.warm_ns + p.wired_ns + p.cache_ns;
     }
 
     /// What the phases leave uncounted: the load's own bookkeeping outside them.
@@ -72,6 +73,10 @@ pub fn beginCatalog() CatalogSpan {
     load.catalog_depth += 1;
     if (load.catalog_depth > 1) return .{ .t0 = 0, .active = false };
     return .{ .t0 = now(), .active = true };
+}
+
+pub fn cpuPreloadDone(t0: u64) void {
+    if (load.running) load.cpu_preload_ns += now() -| t0;
 }
 
 pub fn catalogDone(t0: u64) void {
@@ -157,10 +162,10 @@ fn ms(ns: u64) u64 {
 pub fn line(buf: []u8, p: *const Phases) []const u8 {
     const gb = @as(f64, @floatFromInt(p.read_bytes)) / 1e9;
     const secs = @as(f64, @floatFromInt(p.read_ns)) / 1e9;
-    return std.fmt.bufPrint(buf, "[load] catalog {d} ms, headers {d} ms, read {d} ms ({d:.1} GB, {d:.1} GB/s), build {d} ms, plan {d} ms, pipelines {d} ms (compiled {d}), warm forwards {d} ms, wired {d} ms, expert cache {d} ms, other {d} ms, total {d} ms", .{
-        ms(p.catalog_ns), ms(p.headers_ns),   ms(p.read_ns),   gb,           if (secs > 0) gb / secs else 0,
-        ms(p.build_ns),   ms(p.plan_ns),      ms(p.pipelines_ns), p.compiled,
-        ms(p.warm_ns),    ms(p.wired_ns),     ms(p.cache_ns),  ms(p.otherNs()),
+    return std.fmt.bufPrint(buf, "[load] cpu_preload {d} ms, catalog {d} ms, headers {d} ms, read {d} ms ({d:.1} GB, {d:.1} GB/s), build {d} ms, plan {d} ms, pipelines {d} ms (compiled {d}), warm forwards {d} ms, wired {d} ms, expert cache {d} ms, other {d} ms, total {d} ms", .{
+        ms(p.cpu_preload_ns), ms(p.catalog_ns), ms(p.headers_ns), ms(p.read_ns), gb, if (secs > 0) gb / secs else 0,
+        ms(p.build_ns),       ms(p.plan_ns),    ms(p.pipelines_ns), p.compiled,
+        ms(p.warm_ns),        ms(p.wired_ns),   ms(p.cache_ns),   ms(p.otherNs()),
         ms(p.total_ns),
     }) catch buf[0..0];
 }
@@ -272,4 +277,27 @@ test "pipelinesDone in build keeps outerWarmDone from dropping warmServed pipeli
     try testing.expectEqual(@as(u64, 38 * ms_ns), load.warm_ns);
     try testing.expectEqual(@as(u64, 7), load.compiled);
     try testing.expectEqual(@as(u64, 0), load.otherNs());
+}
+
+test "L6 telemetry: cpuPreloadDone accounts cpu_preload_ns separately from otherNs and formats in load line" {
+    const saved = load;
+    defer load = saved;
+    defer now_for_test = null;
+    const ms_ns = std.time.ns_per_ms;
+
+    now_for_test = 0;
+    begin();
+    const t0 = now();
+    now_for_test = 45 * ms_ns;
+    cpuPreloadDone(t0);
+    now_for_test = 100 * ms_ns;
+    end();
+
+    try testing.expectEqual(@as(u64, 45 * ms_ns), load.cpu_preload_ns);
+    try testing.expectEqual(@as(u64, 55 * ms_ns), load.otherNs());
+    var buf: [512]u8 = undefined;
+    const text = line(&buf, &load);
+    try testing.expect(std.mem.indexOf(u8, text, "cpu_preload 45 ms") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "other 55 ms") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "total 100 ms") != null);
 }

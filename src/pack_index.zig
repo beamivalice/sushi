@@ -188,25 +188,93 @@ pub fn payloadBytes(meta: TensorMeta, expected_dtype: ?DType) !u64 {
     return want;
 }
 
+/// Single O(T) layer-bucketed index over `source.tensors` for `.mlp.switch_mlp.` entries,
+/// eliminating repeated O(L * T) full map scans across `validateExl3Layer` calls.
+pub const Exl3SourceIndex = struct {
+    pub const Entry = struct {
+        suffix: []const u8,
+        meta: TensorMeta,
+    };
+
+    allocator: Allocator,
+    buckets: std.StringHashMapUnmanaged(std.ArrayList(Entry)) = .empty,
+
+    pub fn build(allocator: Allocator, source: *const SourceIndex) !Exl3SourceIndex {
+        var self: Exl3SourceIndex = .{ .allocator = allocator };
+        errdefer self.deinit();
+        const marker = ".mlp.switch_mlp.";
+        var it = source.tensors.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const pos = std.mem.indexOf(u8, key, marker) orelse continue;
+            const layer_prefix = key[0..pos];
+            const suffix = key[pos + marker.len ..];
+            const gop = try self.buckets.getOrPut(allocator, layer_prefix);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(allocator, .{ .suffix = suffix, .meta = entry.value_ptr.* });
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Exl3SourceIndex) void {
+        var it = self.buckets.valueIterator();
+        while (it.next()) |list| list.deinit(self.allocator);
+        self.buckets.deinit(self.allocator);
+    }
+
+    pub fn layerEntries(self: *const Exl3SourceIndex, layer_prefix: []const u8) []const Entry {
+        const list = self.buckets.get(layer_prefix) orelse return &.{};
+        return list.items;
+    }
+};
+
 pub fn validateExl3Layer(source: *const SourceIndex, allocator: Allocator, config: *const model.ModelConfig, layer_prefix: []const u8) !@import("sushi_exl3").GroupLayout {
+    return validateExl3LayerWithIndex(source, null, allocator, config, layer_prefix);
+}
+
+pub fn validateExl3LayerIndexed(source: *const SourceIndex, index: *const Exl3SourceIndex, allocator: Allocator, config: *const model.ModelConfig, layer_prefix: []const u8) !@import("sushi_exl3").GroupLayout {
+    return validateExl3LayerWithIndex(source, index, allocator, config, layer_prefix);
+}
+
+fn validateExl3LayerWithIndex(source: *const SourceIndex, index: ?*const Exl3SourceIndex, allocator: Allocator, config: *const model.ModelConfig, layer_prefix: []const u8) !@import("sushi_exl3").GroupLayout {
     // The experts' own width (`expertGeometry`): Hy4-Flash's run in a latent narrower than the model.
     var plan = @import("sushi_exl3").GroupLayout.init(config.expertGeometry().hidden, config.moe_intermediate_size, config.expert_quant_rate);
     plan.rates = config.expert_quant_rates;
     const layout = arch_config.packLayout(config);
     plan.streams_groups = layout.streams_groups;
-    const prefix = try std.fmt.allocPrint(allocator, "{s}.mlp.switch_mlp.", .{layer_prefix});
-    const router = source.tensors.get(try std.fmt.allocPrint(allocator, "{s}.{s}", .{ layer_prefix, layout.router_suffix })) orelse return error.MissingPackRequiredTensor;
+    var router_buf: [256]u8 = undefined;
+    var router_alloc: ?[]u8 = null;
+    defer if (router_alloc) |a| allocator.free(a);
+    const router_key = std.fmt.bufPrint(&router_buf, "{s}.{s}", .{ layer_prefix, layout.router_suffix }) catch blk: {
+        const s = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ layer_prefix, layout.router_suffix });
+        router_alloc = s;
+        break :blk s;
+    };
+    const router = source.tensors.get(router_key) orelse return error.MissingPackRequiredTensor;
     if (router.shape.len != 2 or router.shape[0] > std.math.maxInt(u32)) return error.Exl3RouterWidthMismatch;
-    var it = source.tensors.iterator();
-    while (it.next()) |entry| {
-        if (!std.mem.startsWith(u8, entry.key_ptr.*, prefix)) continue;
-        const meta = entry.value_ptr.*;
-        _ = try plan.add(entry.key_ptr.*[prefix.len..], meta.shape, switch (meta.dtype) {
-            .u16 => .u16,
-            .f16 => .f16,
-            else => .other,
-        });
-        _ = try payloadBytes(meta, null);
+    if (index) |idx| {
+        for (idx.layerEntries(layer_prefix)) |entry| {
+            _ = try plan.add(entry.suffix, entry.meta.shape, switch (entry.meta.dtype) {
+                .u16 => .u16,
+                .f16 => .f16,
+                else => .other,
+            });
+            _ = try payloadBytes(entry.meta, null);
+        }
+    } else {
+        const prefix = try std.fmt.allocPrint(allocator, "{s}.mlp.switch_mlp.", .{layer_prefix});
+        defer allocator.free(prefix);
+        var it = source.tensors.iterator();
+        while (it.next()) |entry| {
+            if (!std.mem.startsWith(u8, entry.key_ptr.*, prefix)) continue;
+            const meta = entry.value_ptr.*;
+            _ = try plan.add(entry.key_ptr.*[prefix.len..], meta.shape, switch (meta.dtype) {
+                .u16 => .u16,
+                .f16 => .f16,
+                else => .other,
+            });
+            _ = try payloadBytes(meta, null);
+        }
     }
     try plan.finish(@intCast(router.shape[0]), config.num_experts_per_tok, config.expert_streaming, config.num_experts);
     if (config.moe_n_group > 1 and (plan.grouped.? or router.shape[0] != config.num_experts)) return error.Exl3RouterGroupsUnsupported;
@@ -424,34 +492,31 @@ pub fn validateExl3Pack(io: std.Io, allocator: Allocator, model_dir: []const u8,
 pub fn validateExl3Source(source: *const SourceIndex, alloc: Allocator, config: *const model.ModelConfig) !void {
     const layout = arch_config.packLayout(config);
     if (layout.stamped) try validateShardStamps(source, config);
+    var exl3_idx = try Exl3SourceIndex.build(alloc, source);
+    defer exl3_idx.deinit();
     const prefix = layout.prefix;
     const geo = config.expertGeometry();
     for (geo.first_moe_layer..geo.moeEnd()) |layer| {
         const base = try std.fmt.allocPrint(alloc, "{s}.layers.{d}", .{ prefix, layer });
-        _ = try validateExl3Layer(source, alloc, config, base);
+        _ = try validateExl3LayerIndexed(source, &exl3_idx, alloc, config, base);
     }
     switch (layout.head) {
         .none => {},
         .trailing => {
             const layer_end = @as(u64, config.num_hidden_layers) + arch_config.trailingPackLayers(config);
-            var keys = source.tensors.keyIterator();
+            var keys = exl3_idx.buckets.keyIterator();
             const start = try std.fmt.allocPrint(alloc, "{s}.layers.", .{prefix});
-            while (keys.next()) |key| {
-                if (!std.mem.startsWith(u8, key.*, start) or std.mem.indexOf(u8, key.*, ".mlp.switch_mlp.") == null) continue;
-                const rest = key.*[start.len..];
-                const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return error.PackLayerOutOfRange;
+            while (keys.next()) |lp| {
+                if (!std.mem.startsWith(u8, lp.*, start)) continue;
+                const rest = lp.*[start.len..];
+                const dot = std.mem.indexOfScalar(u8, rest, '.') orelse rest.len;
                 const layer = std.fmt.parseInt(u32, rest[0..dot], 10) catch return error.PackLayerOutOfRange;
                 if (layer < config.first_k_dense_replace or @as(u64, layer) >= layer_end) return error.PackLayerOutOfRange;
             }
             for (config.num_hidden_layers..@intCast(layer_end)) |layer| {
                 const base = try std.fmt.allocPrint(alloc, "{s}.layers.{d}", .{ prefix, layer });
-                const probe = try std.fmt.allocPrint(alloc, "{s}.mlp.switch_mlp.", .{base});
-                var parts = source.tensors.keyIterator();
-                while (parts.next()) |key| {
-                    if (std.mem.startsWith(u8, key.*, probe)) {
-                        _ = try validateExl3Layer(source, alloc, config, base);
-                        break;
-                    }
+                if (exl3_idx.layerEntries(base).len > 0) {
+                    _ = try validateExl3LayerIndexed(source, &exl3_idx, alloc, config, base);
                 }
             }
         },
@@ -461,10 +526,83 @@ pub fn validateExl3Source(source: *const SourceIndex, alloc: Allocator, config: 
             while (it.next()) |key| {
                 if (std.mem.startsWith(u8, key.*, probe)) {
                     const head_cfg = config.withMtpExpertQuant();
-                    _ = try validateExl3Layer(source, alloc, &head_cfg, head);
+                    _ = try validateExl3LayerIndexed(source, &exl3_idx, alloc, &head_cfg, head);
                     break;
                 }
             }
         },
     }
+}
+
+test "L7 differential parity: Exl3SourceIndex + validateExl3LayerIndexed matches unindexed validateExl3Layer" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var source = SourceIndex{
+        .weight_map = std.StringHashMap([]const u8).init(alloc),
+        .files = std.StringHashMap(void).init(alloc),
+        .tensors = std.StringHashMap(TensorMeta).init(alloc),
+        .stamps = std.StringHashMap(ShardStamp).init(alloc),
+    };
+    const put = struct {
+        fn f(src: *SourceIndex, key: []const u8, dt: DType, shape: []const u64) !void {
+            var elems: u64 = 1;
+            for (shape) |d| elems *= d;
+            const bpe: u64 = switch (dt) {
+                .bf16, .f16, .u16 => 2,
+                .f32, .u32 => 4,
+                .fp8_e4m3 => 1,
+                .unknown => 1,
+            };
+            try src.tensors.put(key, .{
+                .file = "model-00001.safetensors",
+                .dtype = dt,
+                .shape = shape,
+                .data_base = 64,
+                .data_start = 0,
+                .data_end = elems * bpe,
+            });
+        }
+    }.f;
+
+    const s_router = [_]u64{ 2, 128 };
+    const s_trel = [_]u64{ 2, 8, 8, 64 };
+    const s_rot = [_]u64{ 2, 128 };
+    const s_dist = [_]u64{ 16, 16 };
+
+    for (0..32) |i| {
+        const k = try std.fmt.allocPrint(alloc, "model.layers.{d}.self_attn.q_proj.weight", .{i});
+        try put(&source, k, .bf16, &s_dist);
+    }
+    try put(&source, "model.layers.2.mlp.gate.weight", .bf16, &s_router);
+    for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |proj| {
+        try put(&source, try std.fmt.allocPrint(alloc, "model.layers.2.mlp.switch_mlp.{s}.trellis", .{proj}), .u16, &s_trel);
+        try put(&source, try std.fmt.allocPrint(alloc, "model.layers.2.mlp.switch_mlp.{s}.suh", .{proj}), .f16, &s_rot);
+        try put(&source, try std.fmt.allocPrint(alloc, "model.layers.2.mlp.switch_mlp.{s}.svh", .{proj}), .f16, &s_rot);
+    }
+
+    const cfg = model.ModelConfig{
+        .model_type = "qwen3_next",
+        .hidden_size = 128,
+        .moe_intermediate_size = 128,
+        .num_experts = 2,
+        .num_experts_per_tok = 1,
+        .expert_quant_rate = .{ .n = 64 },
+    };
+
+    var idx = try Exl3SourceIndex.build(alloc, &source);
+    defer idx.deinit();
+
+    const ref_plan = try validateExl3Layer(&source, alloc, &cfg, "model.layers.2");
+    const got_plan = try validateExl3LayerIndexed(&source, &idx, alloc, &cfg, "model.layers.2");
+    try t.expectEqual(ref_plan.count, got_plan.count);
+    try t.expectEqual(ref_plan.grouped, got_plan.grouped);
+
+    // Missing layer returns identical error.
+    try t.expectEqual(
+        validateExl3Layer(&source, alloc, &cfg, "model.layers.5"),
+        validateExl3LayerIndexed(&source, &idx, alloc, &cfg, "model.layers.5"),
+    );
 }

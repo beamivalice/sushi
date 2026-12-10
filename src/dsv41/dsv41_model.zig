@@ -1058,6 +1058,15 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
     qat_mod.invFreqs(freqs[0..half], c.rope_dim, c.yarn_orig, c.compress_rope_theta, c.yarn_factor, c.beta_fast, c.beta_slow);
     m.rope_yarn.freqs = try lc.own(try mlx.newData(&freqs, &[_]c_int{ci(half)}, .float32));
 
+    // Overlap Engram RAM-resident e8m0 scale `pread`s on a background thread while the main thread
+    // builds all layers, expert banks, and DSpark; joined cleanly in `initEngramWithPreload` or
+    // cancelled/cleaned up on any error teardown.
+    const engram_preload: ?*w_mod.EngramPreload = if (c.engram.n > 0)
+        try w_mod.EngramPreload.start(gpa, c.engram, dir_path, opts.engram_headroom_bytes)
+    else
+        null;
+    defer if (engram_preload) |ep| ep.deinit();
+
     m.layers = try gpa.alloc(Layer, c.layers);
     @memset(m.layers, std.mem.zeroes(Layer));
     for (0..c.layers) |li| m.layers[li] = try w_mod.loadLayer(&lc, weights, "layers", li, li);
@@ -1073,7 +1082,7 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
         }
     }
     if (opts.dspark) try w_mod.initDspark(&lc, weights);
-    if (c.engram.n > 0) try w_mod.initEngram(&lc, weights, dir_path);
+    if (c.engram.n > 0) try w_mod.initEngramWithPreload(&lc, weights, dir_path, engram_preload);
     try batch.flush();
     if (mlx.streamIsGpu(s)) try kernels.probeHc(gpa, s, c.hc_mult, c.dim, c.hc_iters);
     if (mlx.streamIsGpu(s)) try kernels.probeTopk(s);

@@ -15,6 +15,7 @@ const model_weights = @import("../model_weights.zig");
 const expert_exl3 = @import("sushi_exl3").format;
 const expert_quant = @import("../expert_quant.zig");
 const expert_io = @import("../expert_io.zig");
+const load_clock = @import("../load_clock.zig");
 const fp8_block = @import("../fp8_block.zig");
 const pack_index = @import("../pack_index.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
@@ -30,7 +31,6 @@ const payloadBytes = pack_index.payloadBytes;
 const shapeProduct = pack_index.shapeProduct;
 const shardPath = pack_index.shardPath;
 const testBf16Bytes = pack_index.testBf16Bytes;
-const validateExl3Layer = pack_index.validateExl3Layer;
 const validateShardStamps = pack_index.validateShardStamps;
 const writeTestIndex = pack_index.writeTestIndex;
 const writeTestShard = pack_index.writeTestShard;
@@ -649,6 +649,12 @@ fn validateRequired(
     try requireKind(source, allocator, config, "lm_head.weight", .resident);
     try requireKind(source, allocator, config, "model.norm.weight", .resident);
 
+    var exl3_idx: ?pack_index.Exl3SourceIndex = if (config.expert_layout == .exl3_k4)
+        try pack_index.Exl3SourceIndex.build(allocator, source)
+    else
+        null;
+    defer if (exl3_idx) |*idx| idx.deinit();
+
     for (0..config.num_hidden_layers) |i| {
         const layer: u32 = @intCast(i);
         const layer_prefix = try std.fmt.allocPrint(allocator, "model.layers.{d}", .{layer});
@@ -671,8 +677,8 @@ fn validateRequired(
         } else {
             try requireKind(source, allocator, config, try std.fmt.allocPrint(allocator, "{s}.mlp.gate.weight", .{layer_prefix}), .resident);
             try requireKind(source, allocator, config, try std.fmt.allocPrint(allocator, "{s}.mlp.gate.e_score_correction_bias", .{layer_prefix}), .resident);
-            if (config.expert_layout == .exl3_k4) {
-                _ = try validateExl3Layer(source, allocator, config, layer_prefix);
+            if (exl3_idx) |*idx| {
+                _ = try pack_index.validateExl3LayerIndexed(source, idx, allocator, config, layer_prefix);
             }
         }
     }
@@ -767,18 +773,11 @@ fn shapeForUpload(meta: TensorMeta, shape: *[4]c_int) ![]const c_int {
 }
 
 fn validateFp8Codes(codes: []const u8) !void {
-    for (codes) |code| {
-        if (code & 0x7f == 0x7f) return error.InvalidFp8Value;
-    }
+    return expert_io.validateFp8Codes(codes);
 }
 
 fn validateFp8Scales(scales: []const u8) !void {
-    if (scales.len % 4 != 0) return error.SafetensorsPayloadMismatch;
-    const bf16_max: f32 = @bitCast(@as(u32, 0x7f7f0000));
-    for (0..scales.len / 4) |i| {
-        const scale: f32 = @bitCast(std.mem.readInt(u32, scales[i * 4 ..][0..4], .little));
-        if (!std.math.isFinite(scale) or @abs(scale) * 448.0 > bf16_max) return error.InvalidFp8Scale;
-    }
+    return expert_io.validateFp8Scales(scales);
 }
 
 /// A NaN code, or a scale whose largest product leaves bf16 (the prefill
@@ -903,16 +902,21 @@ const BatchLoader = struct {
         var arena = model_weights.WeightArena.init(self.allocator);
         defer arena.deinit();
 
+        var total_bytes: u64 = 0;
+        var has_deferred_pins = false;
         for (self.items.items) |*it| {
             if (it.len == 0 or it.len < floor) {
                 it.host = try self.allocator.alloc(u8, @max(it.len, 1));
             } else if (own and model_weights.WeightArena.packsSize(it.len)) {
                 it.slot = try arena.reserve(it.len);
+                has_deferred_pins = true;
             } else {
-                it.region = try model_weights.ownedRegion(it.len);
+                it.region = try model_weights.ownedRegionDeferredPin(it.len);
+                has_deferred_pins = true;
             }
+            total_bytes += it.len;
         }
-        try arena.allocateRegions();
+        try arena.allocateRegionsDeferred();
 
         var reads: std.ArrayList(expert_io.ReadOp) = .empty;
         defer reads.deinit(self.allocator);
@@ -925,28 +929,23 @@ const BatchLoader = struct {
                 region.ptr[0..it.len]
             else
                 it.host.?[0..it.len];
-            reads.appendAssumeCapacity(.{ .fd = self.open_fds.items[it.fd_idx], .offset = it.offset, .dst = dst });
+            reads.appendAssumeCapacity(.{
+                .fd = self.open_fds.items[it.fd_idx],
+                .offset = it.offset,
+                .dst = dst,
+                .validate = switch (it.validate) {
+                    .none => .none,
+                    .fp8_codes => .fp8_codes,
+                    .fp8_scales => .fp8_scales,
+                },
+            });
         }
 
+        const read_t0 = load_clock.now();
         var io_pool = expert_io.IoPool.init(self.allocator, expert_io.IoPool.default_workers);
         defer io_pool.deinit();
         try io_pool.readBatch(reads.items);
-
-        // Validate FP8 payloads directly from filled destination buffers before committing to Metal.
-        for (self.items.items) |*it| {
-            if (it.validate == .none) continue;
-            const raw: []const u8 = if (it.slot) |slot|
-                arena.sliceBytes(slot, it.len)
-            else if (it.region) |region|
-                region.ptr[0..it.len]
-            else
-                it.host.?[0..it.len];
-            switch (it.validate) {
-                .fp8_codes => try validateFp8Codes(raw),
-                .fp8_scales => try validateFp8Scales(raw),
-                .none => {},
-            }
-        }
+        load_clock.readDone(read_t0, total_bytes);
 
         try arena.commitToEngine();
 
@@ -968,6 +967,7 @@ const BatchLoader = struct {
             try putWeight(weights, self.allocator, it.out_key, arr);
             arr = .{};
         }
+        if (has_deferred_pins) model_weights.scheduleAsyncPin();
     }
 };
 
@@ -1965,4 +1965,23 @@ test "MiMo EXL3 streaming CPU bills the FP8 trunk without routed banks" {
 
 test "MiMo EXL3 streaming loads the identical FP8 trunk without routed banks" {
     try checkMimoExl3StreamTrunk(true);
+}
+
+test "L2 telemetry: MiMo BatchLoader records load_clock.readDone bytes on trunk load" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var fix = try makeTinySourceFixture(t.io, a, &tmp);
+    defer fix.deinit();
+
+    const saved_clock = load_clock.load;
+    defer load_clock.load = saved_clock;
+    load_clock.begin();
+    var weights = try loadWeights(t.io, a, fix.path, &fix.config);
+    load_clock.end();
+    defer weights.deinit();
+
+    try t.expect(load_clock.load.read_bytes > 0);
+    model_weights.joinAndPinPending();
 }

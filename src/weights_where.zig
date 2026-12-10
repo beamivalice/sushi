@@ -168,19 +168,25 @@ pub fn loadWhereFromCatalogWithTransientSliced(
     defer arena.deinit();
 
     var total_bytes: u64 = 0;
+    var has_deferred_pins = false;
     for (pending.items) |*p| {
         const nbytes: usize = @intCast(p.entry.nbytes);
+        const transient = isTransientEntry(transient_fn, &p.entry, ctx);
         if (nbytes == 0 or nbytes < floor) {
             p.host = try allocator.alloc(u8, @max(nbytes, 1));
-        } else if (own and model_weights.WeightArena.packsSize(nbytes) and !isTransientEntry(transient_fn, &p.entry, ctx)) {
+        } else if (own and model_weights.WeightArena.packsSize(nbytes) and !transient) {
             p.slot = try arena.reserve(nbytes);
+            has_deferred_pins = true;
+        } else if (transient) {
+            p.region = try model_weights.ownedRegionUnpinned(nbytes);
         } else {
-            p.region = try model_weights.ownedRegion(nbytes);
+            p.region = try model_weights.ownedRegionDeferredPin(nbytes);
+            has_deferred_pins = true;
         }
         total_bytes += nbytes;
     }
 
-    try arena.allocateRegions();
+    try arena.allocateRegionsDeferred();
 
     var reads: std.ArrayList(expert_io.ReadOp) = .empty;
     defer reads.deinit(allocator);
@@ -197,14 +203,14 @@ pub fn loadWhereFromCatalogWithTransientSliced(
         if (p.outer <= 1) {
             try reads.append(allocator, .{ .fd = open_fds.items[p.fd_idx], .offset = p.entry.file_offset, .dst = dst });
         } else {
-            const piece: usize = @intCast(p.piece_bytes);
-            for (0..@as(usize, @intCast(p.outer))) |o| {
-                try reads.append(allocator, .{
-                    .fd = open_fds.items[p.fd_idx],
-                    .offset = p.entry.file_offset + @as(u64, o) * p.run_bytes,
-                    .dst = dst[o * piece ..][0..piece],
-                });
-            }
+            try reads.append(allocator, .{
+                .fd = open_fds.items[p.fd_idx],
+                .offset = p.entry.file_offset,
+                .dst = dst,
+                .outer = @intCast(p.outer),
+                .run_bytes = p.run_bytes,
+                .piece_bytes = @intCast(p.piece_bytes),
+            });
         }
     }
 
@@ -248,6 +254,8 @@ pub fn loadWhereFromCatalogWithTransientSliced(
         value_owned = false;
         key_owned = false;
     }
+
+    if (has_deferred_pins) model_weights.scheduleAsyncPin();
 
     log.info("[" ++ tag ++ "] loaded {d} resident tensors from {d} shards\n", .{ weights.count(), matched_shards });
     return weights;

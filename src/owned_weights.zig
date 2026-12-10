@@ -82,6 +82,25 @@ fn parallelMemcpy(dst: []u8, src: []const u8) void {
     }.run);
 }
 
+/// Vectorized bf16 -> f32 bit widening (`@Vector(8, u16)` -> `@Vector(8, u32)` shifted left 16),
+/// bit-for-bit identical to `@as(u32, b) << 16` for every bf16 bit pattern and arbitrary alignment.
+pub fn widenBf16ToF32Bits(dst: []align(1) u32, src: []align(1) const u16) void {
+    std.debug.assert(dst.len == src.len);
+    const U16x8 = @Vector(8, u16);
+    const U32x8 = @Vector(8, u32);
+    const Shift = @Vector(8, u5);
+    const shift16: Shift = @splat(16);
+    var i: usize = 0;
+    while (i + 8 <= src.len) : (i += 8) {
+        const raw: U16x8 = src[i..][0..8].*;
+        const wide: U32x8 = @as(U32x8, raw) << shift16;
+        dst[i..][0..8].* = @as([8]u32, wide);
+    }
+    while (i < src.len) : (i += 1) {
+        dst[i] = @as(u32, src[i]) << 16;
+    }
+}
+
 /// Bf16 `x` as f32 in an owned region, bit-equal to MLX's `astype`: the f32 bits are the bf16 bits shifted up.
 /// Null when `x` is not bf16 or the f32 copy is under the load's floor (`model.importFloor`); the caller then casts.
 pub fn widenF32(x: A) !?A {
@@ -95,7 +114,7 @@ pub fn widenF32(x: A) !?A {
     const Ctx = struct { dst: []align(1) u32, src: []align(1) const u16 };
     parallelFor(n, 4 << 20, 1 << 20, Ctx{ .dst = dst, .src = src }, struct {
         fn run(c: Ctx, lo: usize, hi: usize) void {
-            for (c.dst[lo..hi], c.src[lo..hi]) |*d, b| d.* = @as(u32, b) << 16;
+            widenBf16ToF32Bits(c.dst[lo..hi], c.src[lo..hi]);
         }
     }.run);
     return try model_weights.wrapOwned(&region, mlx.getShape(x), .float32);
@@ -628,4 +647,32 @@ test "owned weights: stack rejects empty parts and 3D trellis, and matches mlx_c
     const got_c = (try stack(&cols, .cols)).?;
     defer _ = mlx.mlx_array_free(got_c);
     try expectSameBytes(want_c, got_c);
+}
+
+test "L9 differential parity: SIMD widenBf16ToF32Bits matches scalar shift across all 65,536 bf16 bit patterns and unaligned tails" {
+    const a = testing.allocator;
+    // 1. Exhaustive parity over all 65,536 possible u16 bf16 bit patterns.
+    const all_src = try a.alloc(u16, 65536);
+    defer a.free(all_src);
+    const all_got = try a.alloc(u32, 65536);
+    defer a.free(all_got);
+    for (0..65536) |i| all_src[i] = @intCast(i);
+    widenBf16ToF32Bits(all_got, all_src);
+    for (0..65536) |i| {
+        try testing.expectEqual(@as(u32, all_src[i]) << 16, all_got[i]);
+    }
+
+    // 2. Unaligned byte-offset slices and all tail lengths 0..17.
+    var raw_src: [40]u8 = undefined;
+    var raw_dst: [80]u8 = undefined;
+    for (0..raw_src.len) |i| raw_src[i] = @truncate(i * 37 +% 11);
+    for (0..18) |len| {
+        const src_u16 = std.mem.bytesAsSlice(u16, raw_src[1 .. 1 + len * 2]);
+        const dst_u32 = std.mem.bytesAsSlice(u32, raw_dst[1 .. 1 + len * 4]);
+        @memset(raw_dst[0..raw_dst.len], 0xCC);
+        widenBf16ToF32Bits(dst_u32, src_u16);
+        for (0..len) |k| {
+            try testing.expectEqual(@as(u32, src_u16[k]) << 16, dst_u32[k]);
+        }
+    }
 }

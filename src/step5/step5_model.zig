@@ -879,7 +879,7 @@ pub const Model = struct {
             var region: ?*model_weights.MappedRegion = try model_weights.ownedRegion(n * 2);
             errdefer if (region) |r| model_weights.destroyRegion(r);
             const dst = std.mem.bytesAsSlice(u16, region.?.ptr[0 .. n * 2]);
-            for (raw, dst) |v, *d| d.* = f32ToBf16Rne(v);
+            f32SliceToBf16Rne(dst, raw);
             const wrapped = try model_weights.wrapOwned(&region, api.getShape(src), .bfloat16);
             errdefer api.free(wrapped);
             try self.owned_arrays.append(self.gpa, wrapped);
@@ -2867,6 +2867,38 @@ fn f32ToBf16Rne(v: f32) u16 {
     const lsb = (bits >> 16) & 1;
     const rounded = bits +% (0x7fff + lsb);
     return @truncate(rounded >> 16);
+}
+
+/// Vectorized round-to-nearest-even f32 -> bf16 conversion (`@Vector(8, u32)` -> `@Vector(8, u16)`),
+/// bit-for-bit identical to `f32ToBf16Rne` for all finite, subnormal, tie-to-even, Inf, and NaN inputs.
+pub fn f32SliceToBf16Rne(dst: []align(1) u16, src: []const f32) void {
+    std.debug.assert(dst.len == src.len);
+    const U32 = @Vector(8, u32);
+    const U16 = @Vector(8, u16);
+    const Shift = @Vector(8, u5);
+    const exp_mask: U32 = @splat(0x7f80_0000);
+    const mant_mask: U32 = @splat(0x007f_ffff);
+    const qnan_bit: U32 = @splat(0x0040);
+    const zero: U32 = @splat(0);
+    const one: U32 = @splat(1);
+    const round_bias: U32 = @splat(0x7fff);
+    const shift16: Shift = @splat(16);
+
+    var i: usize = 0;
+    while (i + 8 <= src.len) : (i += 8) {
+        const bits: U32 = @bitCast(src[i..][0..8].*);
+        const hi = bits >> shift16;
+        const is_special = (bits & exp_mask) == exp_mask;
+        const has_mant = (bits & mant_mask) != zero;
+        const special_out = hi | @select(u32, has_mant, qnan_bit, zero);
+        const lsb = hi & one;
+        const normal_out = (bits +% (round_bias +% lsb)) >> shift16;
+        const out16: U16 = @truncate(@select(u32, is_special, special_out, normal_out));
+        dst[i..][0..8].* = @as([8]u16, out16);
+    }
+    while (i < src.len) : (i += 1) {
+        dst[i] = f32ToBf16Rne(src[i]);
+    }
 }
 
 /// Ranks speculative next-layer router picks by `sigmoid(logit) + router_bias + cache_penalty`, descending;

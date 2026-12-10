@@ -1490,11 +1490,64 @@ pub fn metadataString(header: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return if (v == .string) v.string else "";
 }
 
-/// One contiguous positioned read target for `IoPool` and `preadBatch`.
+/// Optional post-read validation executed inside `IoPool` workers while freshly read bytes are hot in L1/L2.
+pub const ReadValidate = enum(u8) {
+    none = 0,
+    fp8_codes,
+    fp8_scales,
+};
+
+/// Validates raw FP8 E4M3FN weight code bytes, rejecting any NaN code (`0x7f` / `0xff`),
+/// using 32-byte SIMD (`@Vector(32, u8)`) with an exact scalar tail.
+pub fn validateFp8Codes(codes: []const u8) error{InvalidFp8Value}!void {
+    const V = @Vector(32, u8);
+    const mask: V = @splat(0x7f);
+    var i: usize = 0;
+    while (i + 32 <= codes.len) : (i += 32) {
+        const v: V = codes[i..][0..32].*;
+        if (@reduce(.Or, (v & mask) == mask)) return error.InvalidFp8Value;
+    }
+    for (codes[i..]) |code| {
+        if (code & 0x7f == 0x7f) return error.InvalidFp8Value;
+    }
+}
+
+/// Validates little-endian f32 FP8 block scales (`|scale| * 448.0 <= bf16_max` and finite),
+/// using 8-lane f32 SIMD (`@Vector(8, f32)`) on little-endian targets with an exact scalar tail.
+pub fn validateFp8Scales(scales: []const u8) error{ SafetensorsPayloadMismatch, InvalidFp8Scale }!void {
+    if (scales.len % 4 != 0) return error.SafetensorsPayloadMismatch;
+    const bf16_max: f32 = @bitCast(@as(u32, 0x7f7f0000));
+    const F8 = @Vector(8, f32);
+    const U32x8 = @Vector(8, u32);
+    const max_v: F8 = @splat(bf16_max);
+    const mul_v: F8 = @splat(448.0);
+    const abs_mask: U32x8 = @splat(0x7fff_ffff);
+    var i: usize = 0;
+    if (comptime @import("builtin").cpu.arch.endian() == .little) {
+        while (i + 32 <= scales.len) : (i += 32) {
+            const words: U32x8 = @bitCast(scales[i..][0..32].*);
+            const abs_f: F8 = @bitCast(words & abs_mask);
+            if (!@reduce(.And, abs_f * mul_v <= max_v)) return error.InvalidFp8Scale;
+        }
+    }
+    while (i < scales.len) : (i += 4) {
+        const scale: f32 = @bitCast(std.mem.readInt(u32, scales[i..][0..4], .little));
+        if (!std.math.isFinite(scale) or @abs(scale) * 448.0 > bf16_max) return error.InvalidFp8Scale;
+    }
+}
+
+/// One contiguous or strided positioned read target for `IoPool` and `preadBatch`.
 pub const BatchRead = struct {
     fd: std.c.fd_t,
     offset: u64,
     dst: []u8,
+    validate: ReadValidate = .none,
+    /// When `outer > 1`, reads `outer` rows of `piece_bytes` spaced by `run_bytes` starting at
+    /// `offset` into contiguous `dst[0 .. outer * piece_bytes]`, coalescing small strided reads
+    /// into 2 MiB bounce chunks to avoid per-row `F_NOCACHE` `pread` syscalls.
+    outer: usize = 1,
+    run_bytes: u64 = 0,
+    piece_bytes: usize = 0,
 };
 pub const ReadOp = BatchRead;
 
@@ -1505,11 +1558,13 @@ fn readOpLess(_: void, a: ReadOp, b: ReadOp) bool {
 
 /// Persistent worker pool for sequential offset-sorted direct `pread` batches (`io_util.readExact`).
 /// Sorts jobs by `(fd, offset)` for NVMe throughput, splits reads larger than `chunk_bytes` so huge
-/// tensors parallelize across workers, and reuses persistent helper threads across repeated batches
-/// with zero bounce copies and zero per-tensor thread spawning.
+/// tensors parallelize across workers, coalesces small strided TP reads into 2 MiB bounce chunks,
+/// optionally runs SIMD FP8 validation inside workers while bytes are hot in L1/L2, and reuses
+/// persistent helper threads across repeated batches.
 /// Must not move in memory once `readBatch` / `readOne` has been called; call `deinit` to join workers.
 pub const IoPool = struct {
     pub const default_chunk: usize = 16 << 20;
+    pub const strided_bounce_bytes: usize = 2 << 20;
     pub const default_workers: usize = 8;
     pub const max_workers: usize = 8;
 
@@ -1530,6 +1585,8 @@ pub const IoPool = struct {
     active_helpers: usize = 0,
     done_helpers: usize = 0,
     items: []const ReadOp = &.{},
+    bounce_pool: []u8 = &.{},
+    bounce_stride: usize = 0,
     failed: std.atomic.Value(bool) = .init(false),
     err: anyerror = error.FillReadFailed,
 
@@ -1567,24 +1624,123 @@ pub const IoPool = struct {
         return self.readBatch(&.{.{ .fd = fd, .offset = offset, .dst = dst }});
     }
 
+    fn appendContiguousChunks(self: *IoPool, fd: std.c.fd_t, offset: u64, dst: []u8, validate: ReadValidate) !void {
+        if (dst.len == 0) return;
+        _ = io_util.checkedOffT(offset, dst.len) orelse return error.FillReadFailed;
+        const step: usize = if (validate == .fp8_scales)
+            (if (self.chunk_bytes >= 4) self.chunk_bytes & ~@as(usize, 3) else 4)
+        else
+            self.chunk_bytes;
+        var pos: usize = 0;
+        while (pos < dst.len) {
+            const take = @min(dst.len - pos, step);
+            try self.chunks.append(self.allocator, .{
+                .fd = fd,
+                .offset = offset + pos,
+                .dst = dst[pos .. pos + take],
+                .validate = validate,
+            });
+            pos += take;
+        }
+    }
+
+    fn executeReadOp(item: ReadOp, bounce: []u8) !void {
+        if (item.outer <= 1) {
+            try readExact(item.fd, item.dst, item.offset);
+        } else {
+            const stride: usize = @intCast(item.run_bytes);
+            const piece = item.piece_bytes;
+            const span = (item.outer - 1) * stride + piece;
+            try readExact(item.fd, bounce[0..span], item.offset);
+            for (0..item.outer) |k| {
+                io_util.fastCopy(item.dst[k * piece ..][0..piece], bounce[k * stride ..][0..piece]);
+            }
+        }
+        switch (item.validate) {
+            .none => {},
+            .fp8_codes => try validateFp8Codes(item.dst),
+            .fp8_scales => try validateFp8Scales(item.dst),
+        }
+    }
+
     /// Validates all `(offset, dst.len)` via `io_util.checkedOffT`, splits reads > `chunk_bytes`,
-    /// sorts all chunks by `(fd, offset)`, and reads directly into destination buffers across persistent workers.
+    /// coalesces small strided reads into 2 MiB bounce chunks, sorts all chunks by `(fd, offset)`,
+    /// and reads directly into destination buffers across persistent workers (with optional in-worker
+    /// SIMD FP8 validation).
     pub fn readBatch(self: *IoPool, reads: []const ReadOp) !void {
         if (reads.len == 0) return;
         self.chunks.clearRetainingCapacity();
         try self.chunks.ensureTotalCapacity(self.allocator, reads.len);
+        var max_span: usize = 0;
         for (reads) |r| {
-            if (r.dst.len == 0) continue;
-            _ = io_util.checkedOffT(r.offset, r.dst.len) orelse return error.FillReadFailed;
-            var pos: usize = 0;
-            while (pos < r.dst.len) {
-                const take = @min(r.dst.len - pos, self.chunk_bytes);
-                try self.chunks.append(self.allocator, .{
-                    .fd = r.fd,
-                    .offset = r.offset + pos,
-                    .dst = r.dst[pos .. pos + take],
-                });
-                pos += take;
+            if (r.validate == .fp8_scales and r.dst.len % 4 != 0) return error.SafetensorsPayloadMismatch;
+            if (r.outer == 0) {
+                if (r.dst.len != 0) return error.FillReadFailed;
+                continue;
+            }
+            if (r.outer == 1) {
+                try self.appendContiguousChunks(r.fd, r.offset, r.dst, r.validate);
+                continue;
+            }
+            if (r.piece_bytes == 0) {
+                if (r.dst.len != 0) return error.FillReadFailed;
+                continue;
+            }
+            if (r.validate == .fp8_scales and r.piece_bytes % 4 != 0) return error.SafetensorsPayloadMismatch;
+            if (r.run_bytes < r.piece_bytes) return error.FillReadFailed;
+            const expected_dst = std.math.mul(usize, r.outer, r.piece_bytes) catch return error.FillReadFailed;
+            if (r.dst.len != expected_dst) return error.FillReadFailed;
+            const last_row_off = std.math.mul(u64, @as(u64, r.outer - 1), r.run_bytes) catch return error.FillReadFailed;
+            const total_span = std.math.add(u64, last_row_off, @as(u64, r.piece_bytes)) catch return error.FillReadFailed;
+            _ = io_util.checkedOffT(r.offset, total_span) orelse return error.FillReadFailed;
+
+            if (r.run_bytes == r.piece_bytes) {
+                try self.appendContiguousChunks(r.fd, r.offset, r.dst, r.validate);
+                continue;
+            }
+
+            const can_coalesce = r.run_bytes <= strided_bounce_bytes and
+                r.piece_bytes <= strided_bounce_bytes - r.run_bytes and
+                r.piece_bytes < (256 << 10) and
+                (r.piece_bytes < (16 << 10) or r.run_bytes <= @as(u64, r.piece_bytes) * 16);
+            if (can_coalesce) {
+                const rows_per_chunk: usize = @intCast(((strided_bounce_bytes - r.piece_bytes) / r.run_bytes) + 1);
+                var row0: usize = 0;
+                while (row0 < r.outer) {
+                    const count = @min(r.outer - row0, rows_per_chunk);
+                    const row_off = r.offset + @as(u64, row0) * r.run_bytes;
+                    const row_dst = r.dst[row0 * r.piece_bytes ..][0 .. count * r.piece_bytes];
+                    if (count == 1) {
+                        try self.chunks.append(self.allocator, .{
+                            .fd = r.fd,
+                            .offset = row_off,
+                            .dst = row_dst,
+                            .validate = r.validate,
+                        });
+                    } else {
+                        const span: usize = @intCast(@as(u64, count - 1) * r.run_bytes + @as(u64, r.piece_bytes));
+                        max_span = @max(max_span, span);
+                        try self.chunks.append(self.allocator, .{
+                            .fd = r.fd,
+                            .offset = row_off,
+                            .dst = row_dst,
+                            .validate = r.validate,
+                            .outer = count,
+                            .run_bytes = r.run_bytes,
+                            .piece_bytes = r.piece_bytes,
+                        });
+                    }
+                    row0 += count;
+                }
+            } else {
+                for (0..r.outer) |o| {
+                    try self.appendContiguousChunks(
+                        r.fd,
+                        r.offset + @as(u64, o) * r.run_bytes,
+                        r.dst[o * r.piece_bytes ..][0..r.piece_bytes],
+                        r.validate,
+                    );
+                }
             }
         }
         if (self.chunks.items.len == 0) return;
@@ -1594,8 +1750,10 @@ pub const IoPool = struct {
         }
 
         if (self.chunks.items.len == 1 or self.max_threads == 0) {
+            const bounce: []u8 = if (max_span > 0) try self.allocator.alloc(u8, max_span) else &.{};
+            defer if (bounce.len > 0) self.allocator.free(bounce);
             for (self.chunks.items) |item| {
-                try readExact(item.fd, item.dst, item.offset);
+                try executeReadOp(item, bounce);
             }
             return;
         }
@@ -1610,15 +1768,22 @@ pub const IoPool = struct {
 
         const helpers = @min(self.spawned, want_helpers);
         if (helpers == 0) {
+            const bounce: []u8 = if (max_span > 0) try self.allocator.alloc(u8, max_span) else &.{};
+            defer if (bounce.len > 0) self.allocator.free(bounce);
             for (self.chunks.items) |item| {
-                try readExact(item.fd, item.dst, item.offset);
+                try executeReadOp(item, bounce);
             }
             return;
         }
 
+        const bounce_pool: []u8 = if (max_span > 0) try self.allocator.alloc(u8, (1 + helpers) * max_span) else &.{};
+        defer if (bounce_pool.len > 0) self.allocator.free(bounce_pool);
+
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         self.items = self.chunks.items;
+        self.bounce_pool = bounce_pool;
+        self.bounce_stride = max_span;
         self.next.store(0, .monotonic);
         self.failed.store(false, .monotonic);
         self.err = error.FillReadFailed;
@@ -1628,7 +1793,7 @@ pub const IoPool = struct {
         self.cv.broadcast(io);
         self.mu.unlock(io);
 
-        self.claimAndRun();
+        self.claimAndRun(0);
 
         self.mu.lockUncancelable(io);
         while (self.done_helpers < helpers) {
@@ -1636,19 +1801,24 @@ pub const IoPool = struct {
         }
         self.active_helpers = 0;
         self.items = &.{};
+        self.bounce_pool = &.{};
+        self.bounce_stride = 0;
         const failed = self.failed.load(.acquire);
         const first_err = self.err;
         self.mu.unlock(io);
         if (failed) return first_err;
     }
 
-    fn claimAndRun(self: *IoPool) void {
+    fn claimAndRun(self: *IoPool, worker_slot: usize) void {
         const items = self.items;
+        const bounce: []u8 = if (self.bounce_stride > 0)
+            self.bounce_pool[worker_slot * self.bounce_stride ..][0..self.bounce_stride]
+        else
+            &.{};
         while (!self.failed.load(.acquire)) {
             const idx = self.next.fetchAdd(1, .monotonic);
             if (idx >= items.len) return;
-            const item = items[idx];
-            readExact(item.fd, item.dst, item.offset) catch |e| {
+            executeReadOp(items[idx], bounce) catch |e| {
                 if (self.failed.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) self.err = e;
                 return;
             };
@@ -1670,7 +1840,7 @@ pub const IoPool = struct {
             seen_gen = self.generation;
             self.mu.unlock(io);
 
-            self.claimAndRun();
+            self.claimAndRun(id + 1);
 
             self.mu.lockUncancelable(io);
             self.done_helpers += 1;
@@ -2278,4 +2448,185 @@ test "issue #790: PageSlab pins owned slabs, skips aliased slabs, and retries or
     failed_slab.destroy();
     try t.expectEqual(pin0, wired_pin.pinnedBytes());
     try t.expectEqual(unp0, wired_pin.unpinnedBytes());
+}
+
+test "L2 differential parity: SIMD validateFp8Codes and validateFp8Scales match scalar reference across all lane positions and edge values" {
+    const t = std.testing;
+    const scalarCodes = struct {
+        fn check(codes: []const u8) error{InvalidFp8Value}!void {
+            for (codes) |c| if (c & 0x7f == 0x7f) return error.InvalidFp8Value;
+        }
+    }.check;
+    const scalarScales = struct {
+        fn check(scales: []const u8) error{ SafetensorsPayloadMismatch, InvalidFp8Scale }!void {
+            if (scales.len % 4 != 0) return error.SafetensorsPayloadMismatch;
+            const bf16_max: f32 = @bitCast(@as(u32, 0x7f7f0000));
+            for (0..scales.len / 4) |i| {
+                const scale: f32 = @bitCast(std.mem.readInt(u32, scales[i * 4 ..][0..4], .little));
+                if (!std.math.isFinite(scale) or @abs(scale) * 448.0 > bf16_max) return error.InvalidFp8Scale;
+            }
+        }
+    }.check;
+
+    // 1. All 254 valid FP8 code byte values pass at arbitrary lengths and unaligned offsets.
+    var valid_codes: [264]u8 = undefined;
+    var vc_idx: usize = 0;
+    for (0..256) |b| {
+        if ((b & 0x7f) == 0x7f) continue;
+        valid_codes[vc_idx] = @intCast(b);
+        vc_idx += 1;
+    }
+    for (vc_idx..valid_codes.len) |k| valid_codes[k] = 0x38;
+    for (0..8) |off| {
+        for ([_]usize{ 0, 1, 15, 31, 32, 33, 63, 64, 65, 97, 254 }) |len| {
+            const sl = valid_codes[off .. off + len];
+            try scalarCodes(sl);
+            try validateFp8Codes(sl);
+        }
+    }
+
+    // 2. Both +NaN (0x7f) and -NaN (0xff) rejected at every position 0..len-1 across SIMD + tail boundaries.
+    var code_buf: [137]u8 = @splat(0x38);
+    for ([_]u8{ 0x7f, 0xff }) |bad| {
+        for ([_]usize{ 1, 31, 32, 33, 64, 97, 130 }) |len| {
+            for (0..len) |pos| {
+                const sl = code_buf[3 .. 3 + len]; // intentionally unaligned
+                sl[pos] = bad;
+                defer sl[pos] = 0x38;
+                try t.expectEqual(scalarCodes(sl), validateFp8Codes(sl));
+                try t.expectError(error.InvalidFp8Value, validateFp8Codes(sl));
+            }
+        }
+    }
+
+    // 3. Scale parity: non-multiple-of-4, finite edges, subnormals, overflow boundary, ±Inf, ±NaN at every lane.
+    var bad_len_buf: [7]u8 = @splat(0);
+    for ([_]usize{ 1, 2, 3, 5, 6, 7 }) |n| {
+        try t.expectEqual(scalarScales(bad_len_buf[0..n]), validateFp8Scales(bad_len_buf[0..n]));
+        try t.expectError(error.SafetensorsPayloadMismatch, validateFp8Scales(bad_len_buf[0..n]));
+    }
+
+    const bf16_max: f32 = @bitCast(@as(u32, 0x7f7f0000));
+    const max_valid_scale: f32 = bf16_max / 448.0;
+    const min_invalid_scale: f32 = @bitCast(@as(u32, @bitCast(max_valid_scale)) + 1);
+    const edge_bits = [_]u32{
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x0000_0001, // +min subnormal
+        0x8000_0001, // -min subnormal
+        0x3f80_0000, // +1.0
+        0xbf80_0000, // -1.0
+        @bitCast(max_valid_scale),
+        @bitCast(-max_valid_scale),
+        @bitCast(min_invalid_scale),
+        @bitCast(-min_invalid_scale),
+        0x7f7f_ffff, // +FLT_MAX
+        0xff7f_ffff, // -FLT_MAX
+        0x7f80_0000, // +Inf
+        0xff80_0000, // -Inf
+        0x7fc0_0000, // +qNaN
+        0xffc0_0000, // -qNaN
+        0x7f80_0001, // +sNaN
+        0xff80_0001, // -sNaN
+    };
+
+    var scale_buf: [4 * 35 + 3]u8 = undefined;
+    for ([_]usize{ 0, 1, 7, 8, 9, 16, 17, 33 }) |count| {
+        const sl = scale_buf[3 .. 3 + count * 4]; // unaligned start
+        for (0..count) |i| std.mem.writeInt(u32, sl[i * 4 ..][0..4], 0x3f80_0000, .little);
+        try t.expectEqual(scalarScales(sl), validateFp8Scales(sl));
+        if (count == 0) continue;
+        for (edge_bits) |bits| {
+            for (0..count) |pos| {
+                std.mem.writeInt(u32, sl[pos * 4 ..][0..4], bits, .little);
+                defer std.mem.writeInt(u32, sl[pos * 4 ..][0..4], 0x3f80_0000, .little);
+                try t.expectEqual(scalarScales(sl), validateFp8Scales(sl));
+            }
+        }
+    }
+}
+
+test "L2+L5 differential parity: IoPool.readBatch coalesced strided reads and in-worker FP8 validation match naive per-row pread" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 5.2 MiB deterministic pseudo-random file to span multiple 2 MiB bounce windows and tail remainders.
+    const file_len: usize = 5_400_000;
+    const file_bytes = try a.alloc(u8, file_len);
+    defer a.free(file_bytes);
+    var rng = std.Random.DefaultPrng.init(0x5eed_cafe);
+    rng.random().bytes(file_bytes);
+    // Clear 0x7f/0xff so we can also test valid/invalid FP8 validation on the same file.
+    for (file_bytes) |*b| if ((b.* & 0x7f) == 0x7f) {
+        b.* = 0x38;
+    };
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "matrix.bin", .data = file_bytes });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const full_path = try std.fmt.allocPrintSentinel(a, "{s}/matrix.bin", .{dir_path}, 0);
+    defer a.free(full_path);
+
+    const fd = std.c.open(full_path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try t.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+
+    const Case = struct { off: u64, outer: usize, piece: usize, run: u64 };
+    const cases = [_]Case{
+        .{ .off = 13, .outer = 7, .piece = 3, .run = 5 }, // tiny odd unaligned
+        .{ .off = 0, .outer = 1, .piece = 17, .run = 31 }, // single row
+        .{ .off = 7, .outer = 257, .piece = 4096, .run = 8192 }, // 256-row full 2 MiB bounce + 1-row tail
+        .{ .off = 11, .outer = 600, .piece = 4096, .run = 8192 }, // multi-chunk (~4.9 MiB) across workers
+        .{ .off = 5, .outer = 33, .piece = 513, .run = 513 }, // contiguous stride == piece fast path
+        .{ .off = 19, .outer = 4, .piece = 300 * 1024, .run = 600 * 1024 }, // large piece direct fallback
+    };
+
+    for ([_]usize{ 1, 8 }) |workers| {
+        var pool = IoPool.initWithChunk(a, workers, 64 << 10);
+        defer pool.deinit();
+        for (cases) |c| {
+            const total = c.outer * c.piece;
+            const want = try a.alloc(u8, total);
+            defer a.free(want);
+            const got = try a.alloc(u8, total);
+            defer a.free(got);
+            @memset(got, 0xAA);
+
+            for (0..c.outer) |row| {
+                try readExact(fd, want[row * c.piece ..][0..c.piece], c.off + @as(u64, row) * c.run);
+            }
+            try pool.readBatch(&.{.{
+                .fd = fd,
+                .offset = c.off,
+                .dst = got,
+                .validate = .fp8_codes,
+                .outer = c.outer,
+                .run_bytes = c.run,
+                .piece_bytes = c.piece,
+            }});
+            try t.expectEqualSlices(u8, want, got);
+        }
+    }
+
+    // In-worker FP8 validation catches a single bad code placed deep in a multi-chunk read.
+    file_bytes[199_999] = 0xff;
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad_fp8.bin", .data = file_bytes[0..256_000] });
+    const bad_path = try std.fmt.allocPrintSentinel(a, "{s}/bad_fp8.bin", .{dir_path}, 0);
+    defer a.free(bad_path);
+    const bad_fd = std.c.open(bad_path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try t.expect(bad_fd >= 0);
+    defer _ = std.c.close(bad_fd);
+    const dst = try a.alloc(u8, 256_000);
+    defer a.free(dst);
+    var pool = IoPool.initWithChunk(a, 8, 32 << 10);
+    defer pool.deinit();
+    try t.expectError(error.InvalidFp8Value, pool.readBatch(&.{.{
+        .fd = bad_fd,
+        .offset = 0,
+        .dst = dst,
+        .validate = .fp8_codes,
+    }}));
 }

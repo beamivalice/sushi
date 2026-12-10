@@ -1054,47 +1054,122 @@ pub const SwitchMlpBank = struct {
     down_b: mlx.mlx_array,
 };
 
+/// Single O(T) layer-bucketed index of `{prefix}.layers.{L}.mlp.switch_mlp.{suffix}` tensors in `weights.map`.
+/// Eliminates repeated O(L * T) full map scans across MoE layers in `loadSwitchMlpBankIndexed`.
+pub const Exl3LayerIndex = struct {
+    pub const EntryRef = struct {
+        key: []const u8,
+        suffix: []const u8,
+    };
+
+    allocator: std.mem.Allocator,
+    buckets: std.AutoHashMapUnmanaged(u32, std.ArrayList(EntryRef)) = .empty,
+
+    pub fn build(allocator: std.mem.Allocator, weights: *const Weights, prefix: []const u8) !Exl3LayerIndex {
+        var self: Exl3LayerIndex = .{ .allocator = allocator };
+        errdefer self.deinit();
+        const layers_mid = ".layers.";
+        const switch_mid = ".mlp.switch_mlp.";
+        var it = weights.map.keyIterator();
+        while (it.next()) |key_ptr| {
+            const key = key_ptr.*;
+            if (!std.mem.startsWith(u8, key, prefix)) continue;
+            const after_prefix = key[prefix.len..];
+            if (!std.mem.startsWith(u8, after_prefix, layers_mid)) continue;
+            const after_layers = after_prefix[layers_mid.len..];
+            const dot = std.mem.indexOfScalar(u8, after_layers, '.') orelse continue;
+            const num_str = after_layers[0..dot];
+            // Match exact canonical `{d}` formatting (no leading sign, no leading zeros unless "0").
+            if (num_str.len == 0 or num_str[0] < '0' or num_str[0] > '9' or (num_str.len > 1 and num_str[0] == '0')) continue;
+            const rest = after_layers[dot..];
+            if (!std.mem.startsWith(u8, rest, switch_mid)) continue;
+            const layer = std.fmt.parseInt(u32, num_str, 10) catch continue;
+            const suffix = rest[switch_mid.len..];
+            const gop = try self.buckets.getOrPut(allocator, layer);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(allocator, .{ .key = key, .suffix = suffix });
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Exl3LayerIndex) void {
+        var it = self.buckets.valueIterator();
+        while (it.next()) |list| list.deinit(self.allocator);
+        self.buckets.deinit(self.allocator);
+    }
+
+    pub fn layerEntries(self: *const Exl3LayerIndex, layer: u32) []const EntryRef {
+        const list = self.buckets.get(layer) orelse return &.{};
+        return list.items;
+    }
+};
+
+fn addExl3SwitchEntry(
+    plan: *sushi_exl3.GroupLayout,
+    groups: *[sushi_exl3.group_layout.max_groups]sushi_exl3.Bank,
+    matched_ptrs: *[sushi_exl3.group_layout.max_groups][3][3]?*mlx.mlx_array,
+    suffix: []const u8,
+    value_ptr: *mlx.mlx_array,
+) !void {
+    const arr = value_ptr.*;
+    const shape = mlx.getShape(arr);
+    if (shape.len > 4) return error.Exl3TrellisGeometry;
+    var dims: [4]u64 = undefined;
+    for (shape, 0..) |d, i| {
+        if (d <= 0) return error.Exl3TrellisGeometry;
+        dims[i] = @intCast(d);
+    }
+    const name = plan.add(suffix, dims[0..shape.len], switch (mlx.mlx_array_dtype(arr)) {
+        .uint16 => .u16,
+        .float16 => .f16,
+        else => .other,
+    }) catch |err| {
+        if (err == error.Exl3GroupGeometry) return error.Exl3TrellisGeometry;
+        return err;
+    };
+    const bank = &groups[name.group];
+    const proj = switch (name.projection) {
+        0 => &bank.gate,
+        1 => &bank.up,
+        else => &bank.down,
+    };
+    switch (name.part) {
+        0 => proj.trellis = arr,
+        1 => proj.suh = arr,
+        else => proj.svh = arr,
+    }
+    matched_ptrs[name.group][name.projection][name.part] = value_ptr;
+}
+
 /// A trellis the EXL3 kernels can decode AND the memory plan can price:
 /// `[E, in/16, out/16, n]` at a rate the CONFIG's bill covers. Decode reads n
 /// off the tensor and a layer may carry fewer bits than the pack's widest — a
 /// wider one under-bills, and an under-bill here is an uncatchable Metal OOM.
 pub fn loadSwitchMlpBank(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, exl3: bool, config: *const ModelConfig, s: mlx.mlx_stream) !SwitchMlpBank {
+    return loadSwitchMlpBankIndexed(weights, buf, prefix, layer, exl3, config, s, null);
+}
+
+/// Like `loadSwitchMlpBank`, using a prebuilt `Exl3LayerIndex` (when non-null) to avoid scanning
+/// all of `weights.map` per layer, and updating grouped views directly from captured value pointers.
+pub fn loadSwitchMlpBankIndexed(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, exl3: bool, config: *const ModelConfig, s: mlx.mlx_stream, exl3_index: ?*const Exl3LayerIndex) !SwitchMlpBank {
     if (exl3) {
         // The experts' own width (`expertGeometry`): Hy4-Flash's run in a latent narrower than the model.
         var plan = sushi_exl3.GroupLayout.init(config.expertGeometry().hidden, config.moe_intermediate_size, config.expert_quant_rate);
         plan.rates = config.expert_quant_rates;
         var groups: [sushi_exl3.group_layout.max_groups]sushi_exl3.Bank = undefined;
-        var start_buf: [256]u8 = undefined;
-        const start = try std.fmt.bufPrint(&start_buf, "{s}.layers.{d}.mlp.switch_mlp.", .{ prefix, layer });
-        var it = weights.map.iterator();
-        while (it.next()) |entry| {
-            if (!std.mem.startsWith(u8, entry.key_ptr.*, start)) continue;
-            const arr = entry.value_ptr.*;
-            const shape = mlx.getShape(arr);
-            if (shape.len > 4) return error.Exl3TrellisGeometry;
-            var dims: [4]u64 = undefined;
-            for (shape, 0..) |d, i| {
-                if (d <= 0) return error.Exl3TrellisGeometry;
-                dims[i] = @intCast(d);
+        var matched_ptrs: [sushi_exl3.group_layout.max_groups][3][3]?*mlx.mlx_array = @splat(@splat(@splat(null)));
+        if (exl3_index) |idx| {
+            for (idx.layerEntries(layer)) |ref| {
+                const val_ptr = weights.map.getPtr(ref.key) orelse continue;
+                try addExl3SwitchEntry(&plan, &groups, &matched_ptrs, ref.suffix, val_ptr);
             }
-            const name = plan.add(entry.key_ptr.*[start.len..], dims[0..shape.len], switch (mlx.mlx_array_dtype(arr)) {
-                .uint16 => .u16,
-                .float16 => .f16,
-                else => .other,
-            }) catch |err| {
-                if (err == error.Exl3GroupGeometry) return error.Exl3TrellisGeometry;
-                return err;
-            };
-            const bank = &groups[name.group];
-            const proj = switch (name.projection) {
-                0 => &bank.gate,
-                1 => &bank.up,
-                else => &bank.down,
-            };
-            switch (name.part) {
-                0 => proj.trellis = arr,
-                1 => proj.suh = arr,
-                else => proj.svh = arr,
+        } else {
+            var start_buf: [256]u8 = undefined;
+            const start = try std.fmt.bufPrint(&start_buf, "{s}.layers.{d}.mlp.switch_mlp.", .{ prefix, layer });
+            var it = weights.map.iterator();
+            while (it.next()) |entry| {
+                if (!std.mem.startsWith(u8, entry.key_ptr.*, start)) continue;
+                try addExl3SwitchEntry(&plan, &groups, &matched_ptrs, entry.key_ptr.*[start.len..], entry.value_ptr);
             }
         }
         const router = getLayerWeightOpt(weights, buf, prefix, layer, "mlp.gate.weight");
@@ -1116,25 +1191,20 @@ pub fn loadSwitchMlpBank(weights: *const Weights, buf: *[256]u8, prefix: []const
             errdefer ragged.?.deinit();
             // The pack's group tensors become views of the ragged storage, so the loaded originals
             // are freed once it is evaluated and the layer's bytes stay resident once.
-            var views = weights.map.iterator();
-            while (views.next()) |entry| {
-                if (!std.mem.startsWith(u8, entry.key_ptr.*, start)) continue;
-                const name = try sushi_exl3.group_layout.Name.parse(entry.key_ptr.*[start.len..]);
-                const bank = ragged.?.views[name.group];
-                const proj = switch (name.projection) {
-                    0 => bank.gate,
-                    1 => bank.up,
-                    else => bank.down,
-                };
-                var view = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(view);
-                try mlx.check(mlx.mlx_array_set(&view, switch (name.part) {
-                    0 => proj.trellis,
-                    1 => proj.suh,
-                    else => proj.svh,
-                }));
-                _ = mlx.mlx_array_free(entry.value_ptr.*);
-                entry.value_ptr.* = view;
+            for (0..plan.count) |g_idx| {
+                const bank = ragged.?.views[g_idx];
+                const projs = [3]@TypeOf(bank.gate){ bank.gate, bank.up, bank.down };
+                for (projs, 0..) |proj, p_idx| {
+                    const parts = [3]mlx.mlx_array{ proj.trellis, proj.suh, proj.svh };
+                    for (parts, 0..) |part, part_idx| {
+                        const val_ptr = matched_ptrs[g_idx][p_idx][part_idx] orelse continue;
+                        var view = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(view);
+                        try mlx.check(mlx.mlx_array_set(&view, part));
+                        _ = mlx.mlx_array_free(val_ptr.*);
+                        val_ptr.* = view;
+                    }
+                }
             }
         }
         const g = if (ragged) |rb| rb.views[0] else groups[0];
@@ -2733,4 +2803,110 @@ test "loadHcWeights drops consumed scaled sources from Weights while preserving 
     try mlx.check(mlx.mlx_eval(ev_q_vec));
     try testing.expectApproxEqAbs(@as(f32, 0.25), mlx.mlx_array_data_float32(qs_f32).?[0], 1e-3);
     try testing.expectApproxEqAbs(@as(f32, 0.25), mlx.mlx_array_data_float32(qb_f32).?[0], 1e-3);
+}
+
+test "L7 differential parity: Exl3LayerIndex + loadSwitchMlpBankIndexed matches unindexed loadSwitchMlpBank" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var cfg = exl3SwitchBankConfig(.{ .n = 64 });
+    cfg.num_experts = 3;
+    cfg.num_experts_per_tok = 1;
+
+    const putOnes = struct {
+        fn f(weights: *Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
+            var arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(arr);
+            try mlx.check(mlx.mlx_ones(&arr, shape.ptr, @intCast(shape.len), dt, st));
+            try mlx.check(mlx.mlx_array_eval(arr));
+            const key = try weights.allocator.dupe(u8, name);
+            errdefer weights.allocator.free(key);
+            try weights.map.put(key, arr);
+        }
+    }.f;
+
+    const populate = struct {
+        fn fill(w: *Weights, stream: mlx.mlx_stream) !void {
+            // Distractor tensors + leading-zero edge case that must NOT match layer 0.
+            for (0..64) |i| {
+                var kbuf: [96]u8 = undefined;
+                const k = try std.fmt.bufPrint(&kbuf, "model.layers.{d}.self_attn.q_proj.weight", .{i});
+                try putOnes(w, k, &.{ 16, 16 }, .bfloat16, stream);
+            }
+            try putOnes(w, "model.layers.00.mlp.switch_mlp.gate_proj.trellis", &.{ 3, 8, 8, 64 }, .uint16, stream);
+
+            // Layer 0: single-group EXL3 bank; Layer 3: 2-group ragged EXL3 bank.
+            try putOnes(w, "model.layers.0.mlp.gate.weight", &.{ 3, 128 }, .bfloat16, stream);
+            for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |proj| {
+                var kb: [128]u8 = undefined;
+                try putOnes(w, try std.fmt.bufPrint(&kb, "model.layers.0.mlp.switch_mlp.{s}.trellis", .{proj}), &.{ 3, 8, 8, 48 }, .uint16, stream);
+                try putOnes(w, try std.fmt.bufPrint(&kb, "model.layers.0.mlp.switch_mlp.{s}.suh", .{proj}), &.{ 3, 128 }, .float16, stream);
+                try putOnes(w, try std.fmt.bufPrint(&kb, "model.layers.0.mlp.switch_mlp.{s}.svh", .{proj}), &.{ 3, 128 }, .float16, stream);
+            }
+
+            try putOnes(w, "model.layers.3.mlp.gate.weight", &.{ 3, 128 }, .bfloat16, stream);
+            for (0..2) |g| {
+                const e: c_int = @intCast(g + 1);
+                for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }, 0..) |proj, p| {
+                    const n_tiles: c_int = @intCast(32 + 16 * ((g + p) % 3));
+                    var kb: [128]u8 = undefined;
+                    try putOnes(w, try std.fmt.bufPrint(&kb, "model.layers.3.mlp.switch_mlp.{s}.g{d}.trellis", .{ proj, g }), &.{ e, 8, 8, n_tiles }, .uint16, stream);
+                    try putOnes(w, try std.fmt.bufPrint(&kb, "model.layers.3.mlp.switch_mlp.{s}.g{d}.suh", .{ proj, g }), &.{ e, 128 }, .float16, stream);
+                    try putOnes(w, try std.fmt.bufPrint(&kb, "model.layers.3.mlp.switch_mlp.{s}.g{d}.svh", .{ proj, g }), &.{ e, 128 }, .float16, stream);
+                }
+            }
+        }
+    }.fill;
+
+    var w_ref = Weights.init(alloc);
+    defer w_ref.deinit();
+    try populate(&w_ref, s);
+
+    var w_idx = Weights.init(alloc);
+    defer w_idx.deinit();
+    try populate(&w_idx, s);
+
+    var exl3_idx = try Exl3LayerIndex.build(alloc, &w_idx, "model");
+    defer exl3_idx.deinit();
+    try t.expectEqual(@as(usize, 9), exl3_idx.layerEntries(0).len);
+    try t.expectEqual(@as(usize, 18), exl3_idx.layerEntries(3).len);
+    try t.expectEqual(@as(usize, 0), exl3_idx.layerEntries(1).len);
+
+    var buf: [256]u8 = undefined;
+    // Layer 0 (ungrouped)
+    var ref0 = try loadSwitchMlpBank(&w_ref, &buf, "model", 0, true, &cfg, s);
+    defer if (ref0.ragged) |*rb| rb.deinit();
+    var got0 = try loadSwitchMlpBankIndexed(&w_idx, &buf, "model", 0, true, &cfg, s, &exl3_idx);
+    defer if (got0.ragged) |*rb| rb.deinit();
+    try t.expect(ref0.ragged == null and got0.ragged == null);
+    try t.expectEqualSlices(c_int, mlx.getShape(ref0.gate_w), mlx.getShape(got0.gate_w));
+    try t.expectEqualSlices(c_int, mlx.getShape(ref0.down_b), mlx.getShape(got0.down_b));
+
+    // Layer 3 (grouped ragged + in-place view replacement in weights.map)
+    var ref3 = try loadSwitchMlpBank(&w_ref, &buf, "model", 3, true, &cfg, s);
+    defer if (ref3.ragged) |*rb| rb.deinit();
+    var got3 = try loadSwitchMlpBankIndexed(&w_idx, &buf, "model", 3, true, &cfg, s, &exl3_idx);
+    defer if (got3.ragged) |*rb| rb.deinit();
+    try t.expect(ref3.ragged != null and got3.ragged != null);
+    try t.expectEqual(ref3.ragged.?.count, got3.ragged.?.count);
+    for (0..2) |g| {
+        for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |proj| {
+            for ([_][]const u8{ "trellis", "suh", "svh" }) |part| {
+                var kb: [128]u8 = undefined;
+                const k = try std.fmt.bufPrint(&kb, "model.layers.3.mlp.switch_mlp.{s}.g{d}.{s}", .{ proj, g, part });
+                const ra = w_ref.get(k).?;
+                const ga = w_idx.get(k).?;
+                try t.expectEqual(mlx.mlx_array_dtype(ra), mlx.mlx_array_dtype(ga));
+                try t.expectEqualSlices(c_int, mlx.getShape(ra), mlx.getShape(ga));
+            }
+        }
+    }
+
+    // Missing layer returns identical error.
+    try t.expectEqual(
+        loadSwitchMlpBank(&w_ref, &buf, "model", 1, true, &cfg, s),
+        loadSwitchMlpBankIndexed(&w_idx, &buf, "model", 1, true, &cfg, s, &exl3_idx),
+    );
 }
