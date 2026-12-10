@@ -603,6 +603,10 @@ fn warmRound(m: *Model, t1: u32, w: usize) !void {
     const limit: ?u32 = if (w >= 2 and w <= m.cfg.dspark.block) @intCast(w - 1) else null;
     var d = try dsv41_forward.draftMeasured(m, t1, .conf, limit, null);
     defer d.deinit();
+    if (w == 2) {
+        var full = try dsv41_forward.draftMeasured(m, t1, .full, @min(@as(u32, 2), m.cfg.dspark.block), null);
+        full.deinit();
+    }
     var round: [cfg_mod.ring_slack]u32 = undefined;
     round[0] = t1;
     for (round[1..w], 0..) |*id, i| id.* = d.ids[@min(i, d.ids.len - 1)];

@@ -704,3 +704,85 @@ test "drafter rows: initWithPriors keeps resident step_ms drift near resident pr
     try testing.expect(res.rows(&conf15) >= 8);
     try testing.expect(res.rows(&conf15) > def.rows(&conf15));
 }
+
+test "drafter rows: split calib (k=0) and calib_tail (k>=1) learn tail under-confidence without corrupting k=0 and widen rows" {
+    var p = Policy.initWithPriors(.{}, 5, .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 });
+    // Start neutral on both to isolate pure online split learning from the initial tail prior.
+    p.calib = planner.identityCalibration();
+    p.calib_tail = .{ .identity_prior = true, .seen = @splat(6) };
+    const c_mid = logit(0.55);
+    const block = [_]f32{ c_mid, c_mid, c_mid, c_mid, c_mid };
+    const before_rows = p.rows(&block);
+
+    // 16 rounds where k=0 accepts 50% (matching raw ~0.55) while reached tail drafts (k>=1) accept 100%.
+    for (0..16) |i| {
+        if (i % 2 == 0) {
+            p.observeRound(&block, 6, 5, 3.0, 24.0 + 5 * 2.5);
+        } else {
+            p.observeRound(&block, 6, 0, 3.0, 24.0 + 5 * 2.5);
+        }
+    }
+    try testing.expectApproxEqAbs(@as(f32, 0.55), p.calib.probability(0.55), 0.06);
+    try testing.expect(p.calib_tail.probability(0.55) > 0.80);
+    try testing.expect(p.rows(&block) > before_rows);
+
+    // Stopping-time isolation: accepted == 0 updates only k=0 (calib); accepted == 1 updates k=0 and k=1 only.
+    var iso = Policy{};
+    const c0 = logit(0.95);
+    const c1 = logit(0.55);
+    const c2 = logit(0.20);
+    const tail_seen_before = iso.calib_tail.seen;
+    iso.observeRound(&.{ c0, c1, c2 }, 4, 0, 3.0, 31.5);
+    try testing.expectEqual(tail_seen_before, iso.calib_tail.seen);
+    const tail_bin0_before = iso.calib_tail.seen[0];
+    iso.observeRound(&.{ c0, c1, c2 }, 4, 1, 3.0, 31.5);
+    try testing.expectEqual(tail_bin0_before, iso.calib_tail.seen[0]);
+    try testing.expect(iso.calib_tail.seen[1] > tail_seen_before[1]);
+
+    // Unbiased tail prior on a fresh Policy starts at raw confidence and adapts downward when tail drafts miss.
+    var over = Policy{};
+    try testing.expectApproxEqAbs(@as(f32, 0.55), over.calib_tail.probability(0.55), 1e-4);
+    for (0..20) |_| over.observeRound(&.{ c0, c1, c1 }, 4, 1, 3.0, 31.5);
+    try testing.expect(over.calib_tail.probability(0.55) < 0.40);
+}
+
+test "drafter rows: draftLimit skips short_drafts clamping on fast resident drafters and only counts zero-accept rounds" {
+    const conf = [_]f32{ 0.5, 0.5, 0.5, 0.5, 0.5 };
+    // Fast TP4 resident drafter (draft_ms / plain_ms = 1.4 / 11.5 < 0.20): never clamps to short_drafts.
+    var tp4 = Policy.initWithPriors(.{}, 5, .{ .plain_ms = 11.5, .step_ms = 0.65, .draft_ms = 1.4 });
+    for (0..5) |_| tp4.observeRound(&conf, 4, 0, 1.2, 13.5);
+    try testing.expectEqual(@as(u2, 3), tp4.low_stages);
+    try testing.expectEqual(@as(?u32, null), tp4.draftLimit());
+
+    // Slow/streamed drafter (draft_ms / plain_ms = 6 / 28 >= 0.20): accepted == 1 never advances low_stages,
+    // 3 consecutive zero-accept rounds clamp to short_drafts, and a single accepted draft clears the clamp.
+    var slow = Policy.init(.{}, 5);
+    for (0..6) |_| slow.observeRound(&conf, 4, 1, 6.0, 55.0);
+    try testing.expectEqual(@as(u2, 0), slow.low_stages);
+    try testing.expectEqual(@as(?u32, null), slow.draftLimit());
+    for (0..3) |_| slow.observeRound(&conf, 4, 0, 6.0, 55.0);
+    try testing.expectEqual(@as(?u32, Policy.short_drafts), slow.draftLimit());
+    slow.observeRound(&conf, 3, 1, 6.0, 46.0);
+    try testing.expectEqual(@as(u2, 0), slow.low_stages);
+    try testing.expectEqual(@as(?u32, null), slow.draftLimit());
+}
+
+test "drafter rows: long-context serial probe syncs plain_ms upward and clears pre-probe step_ms inflation" {
+    // Request starts at 32k context with 4k TP4 priors (plain=11.5, step=0.65, draft=1.4),
+    // while actual 32k timings are plain=16.0, step=0.65, draft=1.2.
+    var p = Policy.initWithPriors(.{}, 5, .{ .plain_ms = 11.5, .step_ms = 0.65, .draft_ms = 1.4 });
+    const conf = [_]f32{ logit(0.75), logit(0.55), logit(0.55), logit(0.55), logit(0.55) };
+    for (0..25) |_| {
+        switch (p.next()) {
+            .plain => p.observePipelinedPlain(16.0),
+            .round => {
+                const r = p.rows(&conf);
+                const verify_ms = 16.0 + 0.65 * @as(f32, @floatFromInt(r - 1));
+                p.observeRound(&conf, r, @min(r - 1, 3), 1.2, verify_ms);
+            },
+        }
+    }
+    try testing.expectApproxEqAbs(@as(f32, 16.0), p.cost.plain_ms, 0.2);
+    try testing.expect(p.cost.step_ms < 0.85);
+    try testing.expect(p.rows(&conf) >= 5);
+}

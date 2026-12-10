@@ -20,6 +20,8 @@ pub const Hooks = struct {
     pub const copy_narrow: usize = dsv41_config.route_spec_rows - 1;
     pub const draft = dsv41_serving.dsv41DraftImpl;
     pub const draftMeasured = dsv41_serving.dsv41DraftMeasured;
+    pub const draftMeasuredSampled = dsv41_serving.dsv41DraftMeasuredSampled;
+    pub const stochasticDraftEnabled = dsv41_serving.stochasticDraftEnabled;
     pub const verify = dsv41_serving.dsv41VerifyImpl;
     pub const finish = dsv41_serving.dsv41FinishImpl;
     pub const verdictStream = dsv41_serving.verdictStream;
@@ -50,6 +52,11 @@ pub const Hooks = struct {
         const m = dsv41_state.modelOf(xfm) orelse return null;
         if (m.plans == null) return null;
         return @import("dsv41_plan.zig").verifyMax(m);
+    }
+
+    pub fn drafterWindow(xfm: *Trunk) usize {
+        if (dsv41_state.modelOf(xfm)) |m| if (m.cfg.window > 0) return m.cfg.window;
+        return drafter_round.default_drafter_window;
     }
 };
 

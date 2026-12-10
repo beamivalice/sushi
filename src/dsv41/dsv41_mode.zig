@@ -217,7 +217,12 @@ fn stage(m: *model.Model) !*Modes {
             try projection(&lc, &modes.views[slot].?.head, .output, geo.vocab);
     };
     if (h.resident_views.?.pin) |pin| pin(h.ctx);
-    m.adaptive_modes = .{ .ctx = modes, .full_inter = full.inter.hi, .release = releaseModes };
+    m.adaptive_modes = .{
+        .ctx = modes,
+        .full_inter = full.inter.hi,
+        .full_markov_head = if (shard_ds) modes.views[0].?.markov_head else .{ .ctx = null },
+        .release = releaseModes,
+    };
     return modes;
 }
 

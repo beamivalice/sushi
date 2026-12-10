@@ -27,6 +27,7 @@ const model_weights = @import("../model_weights.zig");
 const log = @import("../log.zig");
 const load_clock = @import("../load_clock.zig");
 const sampler = @import("../sampler.zig");
+const sampler_draw = @import("../sampler_draw.zig");
 const seen_penalty = @import("../seen_penalty.zig");
 const spec_types = @import("../spec_types.zig");
 const io_util_mod = @import("../io_util.zig");
@@ -578,6 +579,26 @@ pub fn warmSampledVerdict(mdl: *dsv41_model.Model) !void {
         const draws = try sampledDraws(.{ .temperature = 0.8, .top_k = 40, .top_p = 0.95, .suppress_mask = mask, .draw_root = warm_root }, logits, rows, s);
         defer _ = mlx.mlx_array_free(draws);
         try mlx.check(mlx.mlx_array_eval(draws));
+        if (rows == 1) {
+            var as_i32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(as_i32);
+            try mlx.check(mlx.mlx_astype(&as_i32, draws, .int32, s));
+            try mlx.check(mlx.mlx_array_eval(as_i32));
+        }
+        if (rows >= 2 and rows <= sampler_draw.max_rows) {
+            const host = mlx.engine.enter(s);
+            defer host.end();
+            const rows2d = try spec_types.verifyRows2d(logits, @intCast(rows - 1), s);
+            defer _ = mlx.mlx_array_free(rows2d);
+            var d_logits = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(d_logits);
+            try mlx.check(mlx.mlx_zeros(&d_logits, &[_]c_int{ @intCast(rows - 1), vocab }, 2, .float32, s));
+            const draft_ids: [sampler_draw.max_rows]u32 = @splat(0);
+            const keys: [sampler_draw.max_rows][6]u32 = @splat(.{ 1, 2, 3, 4, 5, 6 });
+            const rej = try sampler_draw.rejectionVerdict(rows2d, d_logits, draft_ids[0..rows], @intCast(rows - 1), 0.8, 0.95, 40, 0, keys[0..rows], s);
+            defer _ = mlx.mlx_array_free(rej);
+            try mlx.check(mlx.mlx_array_eval(rej));
+        }
     }
 }
 
@@ -1255,12 +1276,36 @@ pub fn dsv41FinishGroupVerify(self: *Trunk, reqs: []const *dsv41_model.Request, 
     try dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
 }
 
+var stochastic_draft_env: ?bool = null;
+
+/// True unless `SUSHI_DSV41_STOCHASTIC_DRAFT=0` explicitly disables stochastic DSpark drafting.
+pub fn stochasticDraftEnabled() bool {
+    if (stochastic_draft_env) |v| return v;
+    const v = if (std.c.getenv("SUSHI_DSV41_STOCHASTIC_DRAFT")) |raw| blk: {
+        const s = std.mem.span(raw);
+        break :blk !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
+    } else true;
+    stochastic_draft_env = v;
+    return v;
+}
+
 /// DeepSeek-V4.1's DSpark round on the request's state (`ctx.cache.step` mirrors it): the drafter's block from `t1`.
 pub fn dsv41DraftImpl(self: *Trunk, ctx: *ForwardCtx, t1: u32) !dsv41_forward.Draft {
     return dsv41DraftMeasured(self, ctx, t1, null, null);
 }
 
 pub fn dsv41DraftMeasured(self: *Trunk, ctx: *ForwardCtx, t1: u32, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !dsv41_forward.Draft {
+    return dsv41DraftMeasuredHeads(self, ctx, t1, .conf, limit, meter);
+}
+
+fn dsv41DraftMeasuredHeads(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    t1: u32,
+    heads_wanted: dsv41_forward.Heads,
+    limit: ?u32,
+    meter: ?*@import("../round_meter.zig").RoundMeter,
+) !dsv41_forward.Draft {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     ProjectionBudget.trimIfPending(m);
     const req = dsv41_state.requestOf(ctx);
@@ -1274,7 +1319,7 @@ pub fn dsv41DraftMeasured(self: *Trunk, ctx: *ForwardCtx, t1: u32, limit: ?u32, 
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         try syncReqStateIfNeeded(m, req, 0);
         if (req) |r| r.tp_led = true;
-        const w = encodeDraftWire(req, t1, limit);
+        const w = encodeDraftWire(req, t1, limit, heads_wanted == .full);
         try tp.lead(.draft, w.hdr, w.body[0..w.len]);
     }
     m.s = self.s;
@@ -1282,8 +1327,45 @@ pub fn dsv41DraftMeasured(self: *Trunk, ctx: *ForwardCtx, t1: u32, limit: ?u32, 
     defer if (m.onEngine()) dsv41_model.ownEnd(m, self.s);
     mlx.engine.phase(2);
     defer mlx.engine.phase(0);
-    if (m.plans != null) return @import("dsv41_plan.zig").runDraft(m, t1, .conf, limit, meter);
-    return dsv41_forward.draftMeasured(m, t1, .conf, limit, meter);
+    if (m.plans != null) return @import("dsv41_plan.zig").runDraft(m, t1, heads_wanted, limit, meter);
+    return dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
+}
+
+pub fn dsv41DraftMeasuredSampled(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    t1: u32,
+    limit: ?u32,
+    sampling: sampler.SamplingParams,
+    draw_root: u64,
+    draw_base: u64,
+    meter: ?*@import("../round_meter.zig").RoundMeter,
+) !dsv41_forward.Draft {
+    const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
+    ProjectionBudget.trimIfPending(m);
+    const req = dsv41_state.requestOf(ctx);
+    const scope = try dsv41_model.enterForward(m, req);
+    defer scope.endForward();
+    if (tp.isLost()) return error.TpLost;
+    const local = if (m.adaptive_tp and tp.isLead() and tp.size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m)) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
+    defer if (local) |scope_local| scope_local.end();
+    const budget = try ProjectionBudget.one(m, req, limit orelse m.cfg.dspark.block);
+    defer budget.end();
+    if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
+        try syncReqStateIfNeeded(m, req, 0);
+        if (req) |r| r.tp_led = true;
+        const w = encodeDraftWire(req, t1, limit, true);
+        try tp.lead(.draft, w.hdr, w.body[0..w.len]);
+    }
+    m.s = self.s;
+    if (m.bound) |r| if (m.logits_fixed[0] != null and r.logits_fixed[0] == null) try m.makeRequestLogits(r);
+    if (m.onEngine()) _ = dsv41_model.ownBegin(m);
+    defer if (m.onEngine()) dsv41_model.ownEnd(m, self.s);
+    mlx.engine.phase(2);
+    defer mlx.engine.phase(0);
+    const dsamp: dsv41_forward.DraftSample = .{ .sampling = sampling, .draw_root = draw_root, .draw_base = draw_base };
+    if (m.plans != null) return @import("dsv41_plan.zig").runDraftSampled(m, t1, limit, dsamp, meter);
+    return dsv41_forward.draftMeasuredSampled(m, t1, limit, dsamp, meter);
 }
 
 /// Advances the request by `ids` (`[t1, drafts...]`) as a chunk `dsv41Finish` trims; returns f32 `[1, L, vocab]`
@@ -1526,16 +1608,19 @@ fn leadForwardRows(gpa: std.mem.Allocator, segs: []const dsv41_forward.Seg, lazy
 }
 
 const draft_batch_entry_words: usize = 7;
+/// `.draft` header bit (above `tp.Header.flag_*` bits 0..3): full-vocab Markov heads (allGatherVocab, no packed argmax).
+const draft_flag_full_heads: u32 = 1 << 4;
 
-fn encodeDraftWire(req: ?*dsv41_model.Request, t1: u32, limit: ?u32) struct { hdr: tp.Header, body: [2]u32, len: usize } {
+fn encodeDraftWire(req: ?*dsv41_model.Request, t1: u32, limit: ?u32, full_heads: bool) struct { hdr: tp.Header, body: [2]u32, len: usize } {
     const rid = reqIdOf(req);
     const step = ablation.tpStepPayload(if (req) |r| r.ablation else null);
+    const full_flag: u32 = if (full_heads) draft_flag_full_heads else 0;
     return .{
         .hdr = .{
             .pos = @truncate(rid),
             .arg = @truncate(rid >> 32),
             .rows = limit orelse 0,
-            .flags = @as(u32, @intFromBool(limit != null)) | step.flags,
+            .flags = @as(u32, @intFromBool(limit != null)) | step.flags | full_flag,
             .strength_bits = step.strength_bits,
         },
         .body = .{ t1, step.profile_idx },
@@ -1543,7 +1628,7 @@ fn encodeDraftWire(req: ?*dsv41_model.Request, t1: u32, limit: ?u32) struct { hd
     };
 }
 
-fn decodeDraftWire(m: *const dsv41_model.Model, hdr: tp.Header, payload: []const u32) !struct { rid: u64, limit: ?u32, t1: u32, active: ?ablation.Active } {
+fn decodeDraftWire(m: *const dsv41_model.Model, hdr: tp.Header, payload: []const u32) !struct { rid: u64, limit: ?u32, full_heads: bool, t1: u32, active: ?ablation.Active } {
     const min_words: usize = if (hdr.hasAblate()) 2 else 1;
     if (payload.len < min_words) return error.Dsv41InvalidTpPayload;
     const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
@@ -1552,6 +1637,7 @@ fn decodeDraftWire(m: *const dsv41_model.Model, hdr: tp.Header, payload: []const
     return .{
         .rid = rid,
         .limit = if ((hdr.flags & 1) != 0) hdr.rows else null,
+        .full_heads = (hdr.flags & draft_flag_full_heads) != 0,
         .t1 = payload[0],
         .active = active,
     };
@@ -1807,7 +1893,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 var ctx = self.defaultCtx();
                 ctx.cache = &fake_cache;
                 ctx.arch_ctx.dsv41.request = req;
-                var dr = try dsv41DraftMeasured(self, &ctx, dw.t1, dw.limit, null);
+                var dr = try dsv41DraftMeasuredHeads(self, &ctx, dw.t1, if (dw.full_heads) .full else .conf, dw.limit, null);
                 dr.deinit();
                 if (dw.active != null and m.onEngine()) mlx.engine.trim();
             },
@@ -3421,29 +3507,41 @@ test "dsv41 serving: syncReqStateIfNeeded handles unbound dec_state and draft/dr
     try t.expect(!req_a.state.?.tp_sync_needed);
     try t.expect(req_a.tp_led);
 
-    // 2. `.draft` wire encode/decode preserves `limit == null` vs `limit != null` alongside `flag_ablate`.
+    // 2. `.draft` wire encode/decode preserves `limit`, `full_heads`, and `flag_ablate` independently.
     var req_plain: dsv41_model.Request = .{};
-    const w_plain = encodeDraftWire(&req_plain, 42, null);
+    const w_plain = encodeDraftWire(&req_plain, 42, null, false);
     try t.expectEqual(@as(usize, 1), w_plain.len);
     const d_plain = try decodeDraftWire(&m, w_plain.hdr, w_plain.body[0..w_plain.len]);
     try t.expectEqual(@intFromPtr(&req_plain), d_plain.rid);
     try t.expectEqual(@as(?u32, null), d_plain.limit);
+    try t.expect(!d_plain.full_heads);
     try t.expectEqual(@as(u32, 42), d_plain.t1);
     try t.expect(d_plain.active == null);
 
-    const w_abl_nolim = encodeDraftWire(&req_a, 77, null);
+    const w_full_plain = encodeDraftWire(&req_plain, 43, 4, true);
+    try t.expectEqual(@as(usize, 1), w_full_plain.len);
+    try t.expect(!w_full_plain.hdr.hasAblate());
+    const d_full_plain = try decodeDraftWire(&m, w_full_plain.hdr, w_full_plain.body[0..w_full_plain.len]);
+    try t.expectEqual(@as(?u32, 4), d_full_plain.limit);
+    try t.expect(d_full_plain.full_heads);
+    try t.expectEqual(@as(u32, 43), d_full_plain.t1);
+    try t.expect(d_full_plain.active == null);
+
+    const w_abl_nolim = encodeDraftWire(&req_a, 77, null, false);
     try t.expectEqual(@as(usize, 2), w_abl_nolim.len);
     try t.expect(w_abl_nolim.hdr.hasAblate());
     try t.expectEqual(@as(u32, 0), w_abl_nolim.hdr.flags & 1);
     const d_abl_nolim = try decodeDraftWire(&m, w_abl_nolim.hdr, w_abl_nolim.body[0..w_abl_nolim.len]);
     try t.expectEqual(@as(?u32, null), d_abl_nolim.limit);
+    try t.expect(!d_abl_nolim.full_heads);
     try t.expectEqual(@as(u32, 77), d_abl_nolim.t1);
     try t.expectApproxEqAbs(@as(f32, 0.75), d_abl_nolim.active.?.strength, 1e-6);
     try t.expectEqual(@as(u32, 0), d_abl_nolim.active.?.profile_idx);
 
-    const w_abl_lim = encodeDraftWire(&req_a, 88, 5);
+    const w_abl_lim = encodeDraftWire(&req_a, 88, 5, true);
     const d_abl_lim = try decodeDraftWire(&m, w_abl_lim.hdr, w_abl_lim.body[0..w_abl_lim.len]);
     try t.expectEqual(@as(?u32, 5), d_abl_lim.limit);
+    try t.expect(d_abl_lim.full_heads);
     try t.expectEqual(@as(u32, 88), d_abl_lim.t1);
     try t.expectEqual(@as(u32, 0), d_abl_lim.active.?.profile_idx);
 

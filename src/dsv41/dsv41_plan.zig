@@ -1683,6 +1683,28 @@ pub fn runDraft(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@
     return drafted;
 }
 
+pub fn runDraftSampled(
+    m: *Model,
+    t1: u32,
+    limit: ?u32,
+    draft_sample: dsv41_forward.DraftSample,
+    meter: ?*@import("../round_meter.zig").RoundMeter,
+) !dsv41_forward.Draft {
+    const region = try ForwardRegion.begin(m, forwardPlans(m));
+    defer region.end();
+    const p = region.plans orelse return dsv41_forward.draftMeasuredSampled(m, t1, limit, draft_sample, meter);
+    var narrow = try p.host.beginNarrow();
+    defer narrow.deinit();
+    var drafted = blk: {
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        break :blk try dsv41_forward.draftMeasuredSampled(m, t1, limit, draft_sample, meter);
+    };
+    errdefer drafted.deinit();
+    try narrow.finish();
+    return drafted;
+}
+
 /// Tests: grouped DSpark ticks a planned load ran in the wide region, off its narrow plans, and the ticks whose
 /// verify blocks it finished on them (`dsv41_sched.groupForward`).
 pub var group_wide_ticks_for_test: usize = 0;

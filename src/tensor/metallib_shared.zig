@@ -689,7 +689,7 @@ const static_specs = [_]KernelSpec{
         .fc_filter = indexScoresFcFilter,
     },
 
-    // ── src/sampler_draw.zig (1 kernel) ──
+    // ── src/sampler_draw.zig (2 kernels) ──
     .{
         .name = "sushi_sampler_draw",
         .header = sampler.HEADER,
@@ -703,6 +703,28 @@ const static_specs = [_]KernelSpec{
         .outputs = &.{
             .{ .name = "tok", .ty = fix(.uint32) },
             .{ .name = "route_of", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "V", .kind = .fc_int },
+            .{ .name = "TG", .kind = .fc_int, .ints = &.{ 256, 512, 1024 } },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
+        },
+        .fc_filter = samplerDrawFcFilter,
+    },
+    .{
+        .name = "sushi_sampler_reject",
+        .header = sampler.HEADER,
+        .source = sampler.REJECT_SOURCE,
+        .inputs = &.{
+            .{ .name = "v_logits", .ty = par("T") },
+            .{ .name = "d_logits", .ty = par("T") },
+            .{ .name = "draft_ids", .ty = fix(.uint32) },
+            .{ .name = "fparams", .ty = fix(.float32) },
+            .{ .name = "uparams", .ty = fix(.uint32) },
+            .{ .name = "keys", .ty = fix(.uint32) },
+        },
+        .outputs = &.{
+            .{ .name = "out", .ty = fix(.uint32) },
         },
         .params = &.{
             .{ .name = "V", .kind = .fc_int },

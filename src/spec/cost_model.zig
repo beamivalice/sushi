@@ -217,7 +217,7 @@ pub const SoloCost = struct {
             return;
         }
         const step = (verify_ms - self.verifyBase()) / @as(f32, @floatFromInt(rows - 1));
-        self.step_ms = std.math.clamp(bounded(self.step_ms, @max(step, 1)), 1, 40);
+        self.step_ms = std.math.clamp(bounded(self.step_ms, @max(step, 0.3)), 0.3, 40);
     }
 
     /// Any tick: the step moves back toward its prior.

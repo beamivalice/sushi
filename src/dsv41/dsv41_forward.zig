@@ -18,6 +18,10 @@ const loop_mod = @import("dsv41_loop.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const tp = @import("../tp.zig");
+const sampler = @import("../sampler.zig");
+const sampler_draw = @import("../sampler_draw.zig");
+const spec_commit = @import("../spec_commit.zig");
+const random = @import("../tensor/random.zig");
 const w_mod = @import("dsv41_weights.zig");
 const mla = @import("dsv41_mla.zig");
 const moe_mod = @import("dsv41_moe.zig");
@@ -1208,17 +1212,22 @@ fn commitMainJoined(sc: *Scope, m: *Model, passes: []Pass) !bool {
 }
 
 /// A drafted block: `ids[0]` the token the draft started from and `ids[1..]` its `block` picks; with the heads' rows
-/// on the host when asked for (`logits` `[block, vocab]`, the Markov-biased scores each pick came from; `conf`
-/// `[block]`, the confidence head's logit of each).
+/// on the host when asked for (`logits` `[block, vocab]`, the Markov-biased scores each pick came from; `logits_gpu`
+/// `[block, vocab]` f32 on GPU for zero-copy stochastic verification; `conf` `[block]`, the confidence head's logit of each).
 pub const Draft = struct {
     gpa: std.mem.Allocator,
     ids: []u32,
     logits: []f32,
+    logits_gpu: A = none,
     conf: []f32,
 
     pub fn deinit(self: *Draft) void {
         self.gpa.free(self.ids);
         self.gpa.free(self.logits);
+        if (self.logits_gpu.ctx != null) {
+            _ = mlx.mlx_array_free(self.logits_gpu);
+            self.logits_gpu = none;
+        }
         self.gpa.free(self.conf);
     }
 };
@@ -1237,15 +1246,36 @@ pub fn draftHeads(m: *Model, t1: u32, heads_wanted: Heads) !Draft {
     return draftMeasured(m, t1, heads_wanted, null, null);
 }
 
+/// Stochastic drafting parameters for `draftMeasuredSampled`: samples each Markov token `d_k ~ Q_k`
+/// using the request's sampling filters and feeds the sampled token into Markov step `k + 1`.
+pub const DraftSample = struct {
+    sampling: sampler.SamplingParams,
+    draw_root: u64,
+    draw_base: u64,
+};
+
 pub fn draftMeasured(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !Draft {
     return draftMeasuredWith(m, t1, heads_wanted, limit, meter, true);
+}
+
+pub fn draftMeasuredSampled(
+    m: *Model,
+    t1: u32,
+    limit: ?u32,
+    draft_sample: DraftSample,
+    meter: ?*@import("../round_meter.zig").RoundMeter,
+) !Draft {
+    const width = @min(m.cfg.dspark.block, limit orelse m.cfg.dspark.block);
+    transient_peak.begin();
+    defer transient_peak.end(.draft, width, null);
+    return draftPass(m, t1, .full, width, draft_sample, meter, true);
 }
 
 fn draftMeasuredWith(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter, warm_engram: bool) !Draft {
     const width = @min(m.cfg.dspark.block, limit orelse m.cfg.dspark.block);
     transient_peak.begin();
     defer transient_peak.end(.draft, width, null);
-    return draftPass(m, t1, heads_wanted, width, meter, warm_engram);
+    return draftPass(m, t1, heads_wanted, width, null, meter, warm_engram);
 }
 
 /// Broadcast the projected embedding into every hyper-connection copy before the first draft stage.
@@ -1257,7 +1287,15 @@ pub fn draftStart(sc: *Scope, m: *const Model, emb: A, rows: usize, active: ?@im
     return sc.keep(start.out(x));
 }
 
-fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("../round_meter.zig").RoundMeter, warm_engram: bool) !Draft {
+fn draftPass(
+    m: *Model,
+    t1: u32,
+    heads_wanted: Heads,
+    B: u32,
+    draft_sample: ?DraftSample,
+    meter: ?*@import("../round_meter.zig").RoundMeter,
+    warm_engram: bool,
+) !Draft {
     const gpa = m.gpa;
     const saved_profile = m.profile;
     m.profile = null;
@@ -1271,7 +1309,7 @@ fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("
     // so B = 9..15 stay on 1x NAX instead of falling into `Arm.gemm` (matching `draftBatch`).
     if (wide_draft) m.rows.lm_head_nax = true;
     const with_conf = heads_wanted != .none;
-    const with_heads = heads_wanted == .full;
+    const with_heads = heads_wanted == .full or draft_sample != null;
     const c = &m.cfg;
     const st = try dsv41_model.ensureState(m);
     const n = st.n;
@@ -1315,10 +1353,15 @@ fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("
     const use_packed = sharded and markov_sharded and !with_heads and fused;
     const logits = if (sharded and !use_packed) try mla.allGatherVocab(&sc, local_logits, m.head_plan.?) else local_logits;
     const mhead = if (markov_sharded and !use_packed) blk: {
+        if (m.adaptive_modes) |am| if (am.full_markov_head.ctx != null) break :blk am.full_markov_head;
         const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
         const mh_all = try mla.allGatherVocab(&sc, mh_t, m.head_plan.?);
         break :blk try sc.transpose(mh_all, &.{ 1, 0 });
     } else ds.markov_head;
+    if (sharded and !use_packed and m.skip_head) {
+        try evalAll(&.{ logits, mhead });
+        return .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
+    }
     if (meter) |timing| {
         if (timing.fence_draft) try evalAll(&.{logits});
         timing.mark(.head);
@@ -1327,7 +1370,64 @@ fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("
     var picks: [cfg_mod.max_block]A = undefined;
     var rows: [cfg_mod.max_block]A = undefined;
     var confs: [cfg_mod.max_block]A = undefined;
+    const neg_inf = if (draft_sample) |dsamp|
+        (if (dsamp.sampling.suppress_mask != null) try sc.f(-std.math.inf(f32)) else none)
+    else
+        none;
+    const fixed_blocks: *[2]?A = if (m.bound) |r| &r.logits_fixed else &m.logits_fixed;
+    const can_use_fixed = fixed_blocks[0] != null and B <= @as(usize, @intCast(m.logits_rows));
+    const keep_gpu_heads = draft_sample != null and
+        mlx.streamIsGpu(sc.s) and
+        sampler_draw.fits(1, .float32) and
+        (!plan_api.planned() or can_use_fixed);
+    const want_host_heads = (heads_wanted == .full and draft_sample == null) or (draft_sample != null and !keep_gpu_heads);
     for (0..B) |k| {
+        if (draft_sample) |dsamp| {
+            const row = if (fused) blk: {
+                const step = try kernels.markovStepWith(&sc, logits, mhead, ds.markov_embed, cur, hout, ds.conf, k, true);
+                if (with_conf) confs[k] = step.conf;
+                break :blk step.row;
+            } else blk: {
+                const me = try sc.astype(try sc.take(ds.markov_embed, cur, 0), .float32);
+                const r = try sc.add(try sc.slice(logits, 0, k, k + 1), try sc.matmul(me, try sc.t2(try sc.astype(mhead, .float32))));
+                if (with_conf) confs[k] = try sc.matmul(try sc.concat(&.{ try sc.slice(try sc.astype(hout, .float32), 0, k, k + 1), me }, -1), try sc.t2(ds.conf));
+                break :blk r;
+            };
+            if (mlx.streamIsGpu(sc.s) and sampler_draw.fits(1, .float32)) {
+                const row_for_draw = if (dsamp.sampling.suppress_mask) |mask| blk: {
+                    const row3d = try sc.reshape(row, &.{ 1, 1, ci(c.vocab) });
+                    const masked3d = try sc.where(mask, neg_inf, row3d);
+                    break :blk try sc.reshape(masked3d, &.{ 1, ci(c.vocab) });
+                } else row;
+                // Keep suppress-masked rows on GPU so `sampler_draw.rejectionVerdict` reads pre-masked `d_logits` directly.
+                rows[k] = if (keep_gpu_heads) row_for_draw else row;
+                const key_k = random.drawKey(dsamp.draw_root ^ spec_commit.DRAFT_DRAW_SALT, dsamp.draw_base +% k);
+                const drawn = try sc.keep(try sampler_draw.rows(
+                    row_for_draw,
+                    dsamp.sampling.temperature,
+                    dsamp.sampling.top_p,
+                    dsamp.sampling.top_k,
+                    dsamp.sampling.min_p,
+                    &.{key_k},
+                    sc.s,
+                ));
+                cur = try sc.astype(drawn, .int32);
+            } else {
+                rows[k] = row;
+                const row_host = try sc_mod.hostResultF32(row);
+                const mask_host: ?[]const bool = if (dsamp.sampling.suppress_mask) |mask| blk: {
+                    const p = mlx.mlx_array_data_bool(mask) orelse blk2: {
+                        try mlx.check(mlx.mlx_array_eval(mask));
+                        break :blk2 mlx.mlx_array_data_bool(mask);
+                    };
+                    break :blk if (p) |ptr| ptr[0..@min(mlx.mlx_array_size(mask), c.vocab)] else null;
+                } else null;
+                const tok = try spec_commit.sampleFromLogits(gpa, row_host[0..c.vocab], mask_host, dsamp.sampling, dsamp.draw_root, dsamp.draw_base +% k);
+                cur = try sc.ints(&.{@intCast(tok)}, &.{1});
+            }
+            picks[k] = cur;
+            continue;
+        }
         if (use_packed) {
             const step = try kernels.markovStepPack(&sc, logits, ds.markov_head, ds.markov_embed, cur, hout, ds.conf, k, m.vocab_lo);
             const gathered = try tp.allGather(&sc, step.packed_pair);
@@ -1358,15 +1458,30 @@ fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("
     const timed_pick = if (meter) |timing| timing.fence_draft else false;
     if (meter) |timing| if (!timed_pick) timing.mark(.markov);
     try evalAll(&.{ all, heads, conf });
-    if (meter) |timing| if (timed_pick) timing.mark(.markov);
-    var out: Draft = .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
+    var out: Draft = .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .logits_gpu = none, .conf = &.{} };
     errdefer out.deinit();
+    if (keep_gpu_heads) {
+        if (can_use_fixed) {
+            const turn_ptr: *u1 = if (m.bound) |r| &r.logits_turn else &m.logits_turn;
+            const turn = try store_mod.pickSolePair(fixed_blocks, turn_ptr, sc.s);
+            const out_blk = &fixed_blocks[turn];
+            try store_mod.writeFixed(out_blk, heads, &.{ m.logits_rows, @intCast(c.vocab) }, sc.s);
+            var view = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(view);
+            try mlx.check(mlx.mlx_slice(&view, out_blk.*.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(B), @intCast(c.vocab) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s));
+            try mlx.check(mlx.mlx_array_eval(view));
+            out.logits_gpu = view;
+        } else {
+            out.logits_gpu = sc.out(heads);
+        }
+    }
+    if (meter) |timing| if (timed_pick) timing.mark(.markov);
     out.ids = try gpa.alloc(u32, B + 1);
     out.ids[0] = t1;
     for (try sc_mod.hostResultI32(all, @intCast(c.vocab)), out.ids[1..]) |v, *o| o.* = @intCast(v);
-    out.logits = try gpa.alloc(f32, if (with_heads) B * c.vocab else 0);
+    out.logits = try gpa.alloc(f32, if (want_host_heads) B * c.vocab else 0);
     out.conf = try gpa.alloc(f32, if (with_conf) B else 0);
-    if (with_heads) @memcpy(out.logits, try sc_mod.hostResultF32(heads));
+    if (want_host_heads) @memcpy(out.logits, try sc_mod.hostResultF32(heads));
     if (with_conf) @memcpy(out.conf, try sc_mod.hostResultF32(conf));
     return out;
 }
@@ -1476,10 +1591,16 @@ pub fn draftBatch(
     const use_packed = sharded and markov_sharded and !with_heads and fused;
     const logits = if (sharded and !use_packed) try mla.allGatherVocab(&sc, local_logits, m.head_plan.?) else local_logits;
     const mhead = if (markov_sharded and !use_packed) blk: {
+        if (m.adaptive_modes) |am| if (am.full_markov_head.ctx != null) break :blk am.full_markov_head;
         const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
         const mh_all = try mla.allGatherVocab(&sc, mh_t, m.head_plan.?);
         break :blk try sc.transpose(mh_all, &.{ 1, 0 });
     } else ds.markov_head;
+    if (sharded and !use_packed and m.skip_head) {
+        try evalAll(&.{ logits, mhead });
+        for (out_drafts[0..n_reqs]) |*d| d.* = .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
+        return;
+    }
 
     var picks_all: [JOINED_NARROW_ROWS]A = undefined;
     var rows_all: [JOINED_NARROW_ROWS]A = undefined;
