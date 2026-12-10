@@ -4499,8 +4499,8 @@ test "dsv41 engine: consecutive low acceptance shortens the stage draft and a re
     const late = mlx.engine.latePipelines();
     for (0..3) |phase| {
         const policy = &gen.drafter_policy;
-        if (phase == 1) for (0..3) |_| policy.observeRound(&.{ 0, 0, 0, 0 }, 2, 0, 1, 1);
-        if (phase == 2) policy.observeRound(&.{ 0, 0 }, 3, 2, 1, 1);
+        if (phase == 1) for (0..3) |_| policy.observeRound(&.{ 0, 0, 0, 0 }, 2, 0, 6, 28);
+        if (phase == 2) policy.observeRound(&.{ 0, 0 }, 3, 2, 6, 28);
         policy.resetGate();
         var meter = dsv41_dspark.RoundMeter.init(io);
         meter.fence_draft = true;

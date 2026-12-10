@@ -7,7 +7,8 @@
 //! - `verdictStream(xfm, s)`, `sampledDraws(sampling, logits, rows, s)`, `vocab(xfm)`, `stageBlock(xfm)`,
 //!   `copyArm(xfm)` (null: no copy rounds), `copy_narrow`, `max_verify_rows`, `diag_env`, `row_grammar`.
 //! - optional: `draftMeasured(xfm, ctx, t1, limit, meter)`, a draft cut to the policy's `limit` drafts and marked on the
-//!   round's meter; `drafterWindow(xfm)`, the drafter's sliding attention window (defaults to `default_drafter_window`).
+//!   round's meter; `drafterWindow(xfm)`, the drafter's sliding attention window (opt-in `?usize`, defaults to `null` —
+//!   blind-zone PLD disabled).
 const std = @import("std");
 const drafter_rows = @import("drafter_rows.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
@@ -34,7 +35,7 @@ pub const RoundMeter = @import("round_meter.zig").RoundMeter;
 /// What a copy round may verify: the widest verify whose rows are the serial step's, and the stage block.
 pub const CopyArm = struct { exact_rows: usize, block: usize };
 
-/// Default attention window of a block drafter when an arch declares no `drafterWindow` hook.
+/// Default sliding attention window for block drafters that opt into blind-zone PLD via `drafterWindow`.
 pub const default_drafter_window: usize = 4096;
 
 fn sigmoid(x: f32) f32 {
@@ -124,9 +125,9 @@ pub fn Rounds(comptime A: type) type {
         const blind_bridge_max_extra: usize = 6;
         const blind_bridge_max_rows: usize = 12;
 
-        fn drafterWindow(xfm: *Trunk) usize {
+        fn drafterWindow(xfm: *Trunk) ?usize {
             if (comptime @hasDecl(A, "drafterWindow")) return A.drafterWindow(xfm);
-            return default_drafter_window;
+            return null;
         }
 
         fn copyVerifyCap(self: *const Generator, arm: CopyArm, buf_len: usize, think_room: ?u32) usize {
@@ -168,7 +169,7 @@ pub fn Rounds(comptime A: type) type {
             if (!self.drafter_copy or self.spec_disabled_runtime or @import("mtp_depth_bounds.zig").active.explicit()) return unchanged;
             if (block_len < 2 or conf.len == 0 or ids.len < 3) return unchanged;
             const arm = A.copyArm(self.xfm) orelse return unchanged;
-            const window = drafterWindow(self.xfm);
+            const window = drafterWindow(self.xfm) orelse return unchanged;
             if (self.mtp_lookup.idx == null and self.prompt_ids_owned.len + self.generated_ids.items.len <= window) return unchanged;
             const cap = copyVerifyCap(self, arm, ids.len, think_room);
             const max_drafts_cap: usize = @min(cap -| 1, blind_agree_max_drafts);
@@ -234,7 +235,10 @@ pub fn Rounds(comptime A: type) type {
             const arm = A.copyArm(self.xfm) orelse return rows;
             const window = drafterWindow(self.xfm);
             const full_block_ok = (rows == block_len or rows >= drafter_rows.default_block + 1) and rows > mtp_lookup.NGRAM;
-            const blind_possible = rows >= 3 and (self.mtp_lookup.idx != null or self.prompt_ids_owned.len + self.generated_ids.items.len > window);
+            const blind_possible = if (window) |w|
+                rows >= 3 and (self.mtp_lookup.idx != null or self.prompt_ids_owned.len + self.generated_ids.items.len > w)
+            else
+                false;
             if (!full_block_ok and !blind_possible) return rows;
             const cap = copyVerifyCap(self, arm, ids.len, think_room);
             const full_extra: usize = if (full_block_ok) @min(cap -| rows, rows - 1) else 0;
@@ -242,7 +246,7 @@ pub fn Rounds(comptime A: type) type {
             const blind_extra_max: usize = if (blind_possible) @min(blind_cap -| rows, blind_bridge_max_extra) else 0;
             if (full_extra == 0 and blind_extra_max < 2) return rows;
             const idx = try self.ensureLookupIndex(allocator);
-            const blind_extra: usize = if (blind_extra_max >= 2 and idx.toks.items.len > window) blind_extra_max else 0;
+            const blind_extra: usize = if (window) |w| (if (blind_extra_max >= 2 and idx.toks.items.len > w) blind_extra_max else 0) else 0;
             const query_extra: usize = @max(full_extra, blind_extra);
             if (query_extra == 0) return rows;
             const match = idx.matchTail(ids[0..rows], @intCast(query_extra)) orelse return rows;
@@ -253,13 +257,13 @@ pub fn Rounds(comptime A: type) type {
                     return rows + n;
                 }
             }
-            if (blind_extra >= 2 and match.age > window and match.suffix >= blind_bridge_min_suffix) {
+            if (window) |w| if (blind_extra >= 2 and match.age > w and match.suffix >= blind_bridge_min_suffix) {
                 const n: usize = @min(match.draft.len, blind_extra);
                 if (n >= 2) {
                     @memcpy(ids[rows..][0..n], match.draft[0..n]);
                     return rows + n;
                 }
-            }
+            };
             return rows;
         }
 
@@ -458,7 +462,7 @@ pub fn Rounds(comptime A: type) type {
                 (self.sampling.draw_root orelse try generate_mod.drawRoot(self.timer.io, self.sampling.seed))
             else
                 0;
-            const stochastic_round_root: u64 = stochastic_base_root ^ (@as(u64, self.drafter_stats.rounds) *% 0x9E37_79B9_7F4A_7C15);
+            const stochastic_round_root: u64 = stochastic_base_root ^ ((@as(u64, self.drafter_stats.rounds) +% 1) *% 0x94D0_49BB_1331_11EB);
             const stochastic_draw_base: u64 = self.sampling.draw;
             ids_buf[0] = t1;
             var conf_buf: [max_drafts]f32 = @splat(0);
@@ -1308,6 +1312,9 @@ test "drafter_round: clamps copy and extendStage verify width to narrowVerifyMax
         pub fn narrowVerifyMax(_: *Trunk) ?usize {
             return State.narrow_cap;
         }
+        pub fn drafterWindow(_: *const Trunk) usize {
+            return default_drafter_window;
+        }
         pub fn widthExact(_: *const Trunk) bool {
             return true;
         }
@@ -1411,6 +1418,9 @@ test "drafter_round: block=15 keeps prompt-copy drafts active above default_bloc
         }
         pub fn copyArm(_: *const Trunk) ?CopyArm {
             return .{ .exact_rows = 16, .block = 15 };
+        }
+        pub fn drafterWindow(_: *const Trunk) usize {
+            return default_drafter_window;
         }
         pub fn widthExact(_: *const Trunk) bool {
             return true;
@@ -1529,6 +1539,9 @@ test "drafter_round: extendStage on pruned wide block isolates calib and clamps 
         }
         pub fn copyArm(_: *const Trunk) ?CopyArm {
             return .{ .exact_rows = 16, .block = 15 };
+        }
+        pub fn drafterWindow(_: *const Trunk) usize {
+            return default_drafter_window;
         }
         pub fn widthExact(_: *const Trunk) bool {
             return true;
@@ -2596,6 +2609,7 @@ test "drafter_round: blind-zone assist extends agreeing d1 and replaces uncertai
 test "drafter_round: blind-zone bridge extends rows=3 only past drafterWindow and respects caps" {
     const State = struct {
         var exact_rows: usize = 16;
+        var window: ?usize = default_drafter_window;
     };
     const StubAdapter = struct {
         pub const Draft = struct {
@@ -2629,6 +2643,9 @@ test "drafter_round: blind-zone bridge extends rows=3 only past drafterWindow an
         }
         pub fn copyArm(_: *const Trunk) ?CopyArm {
             return .{ .exact_rows = State.exact_rows, .block = 5 };
+        }
+        pub fn drafterWindow(_: *const Trunk) ?usize {
+            return State.window;
         }
         pub fn widthExact(_: *const Trunk) bool {
             return true;
@@ -2706,6 +2723,38 @@ test "drafter_round: blind-zone bridge extends rows=3 only past drafterWindow an
     gen.drafter_copy = false;
     ids[0..3].* = .{ 11, 12, 13 };
     try testing.expectEqual(@as(usize, 3), try R.extendStage(&gen, testing.allocator, &ids, 3, 6));
+    gen.drafter_copy = true;
+
+    // 5. Opt-out: drafterWindow returning null (or omitted by arch) skips both blindZoneAssist and blind-zone bridging.
+    State.window = null;
+    defer State.window = default_drafter_window;
+    ids[0..3].* = .{ 11, 12, 13 };
+    try testing.expectEqual(@as(usize, 3), try R.extendStage(&gen, testing.allocator, &ids, 3, 6));
+    ids[0..6].* = .{ 13, 21, 99, 99, 99, 99 };
+    const hi_conf = [_]f32{ 2.0, -3.0, -3.0, -3.0, -3.0 };
+    try testing.expect(!(try R.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 2, 6, null, false)).assisted);
+
+    const NoWindowAdapter = struct {
+        pub const Draft = StubAdapter.Draft;
+        pub const row_grammar = StubAdapter.row_grammar;
+        pub const max_verify_rows = StubAdapter.max_verify_rows;
+        pub const diag_env = StubAdapter.diag_env;
+        pub const copy_narrow = StubAdapter.copy_narrow;
+        pub const draft = StubAdapter.draft;
+        pub const verify = StubAdapter.verify;
+        pub const finish = StubAdapter.finish;
+        pub const verdictStream = StubAdapter.verdictStream;
+        pub const sampledDraws = StubAdapter.sampledDraws;
+        pub const vocab = StubAdapter.vocab;
+        pub const stageBlock = StubAdapter.stageBlock;
+        pub const copyArm = StubAdapter.copyArm;
+        pub const widthExact = StubAdapter.widthExact;
+    };
+    const RNoWin = Rounds(NoWindowAdapter);
+    ids[0..3].* = .{ 11, 12, 13 };
+    try testing.expectEqual(@as(usize, 3), try RNoWin.extendStage(&gen, testing.allocator, &ids, 3, 6));
+    ids[0..6].* = .{ 13, 21, 99, 99, 99, 99 };
+    try testing.expect(!(try RNoWin.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 2, 6, null, false)).assisted);
 }
 
 test "drafter_round: measuredRound blind-zone assist isolates calibration and updates copy backoff" {
@@ -2766,6 +2815,9 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
         }
         pub fn copyArm(_: *const Trunk) ?CopyArm {
             return .{ .exact_rows = 16, .block = 15 };
+        }
+        pub fn drafterWindow(_: *const Trunk) usize {
+            return default_drafter_window;
         }
         pub fn widthExact(_: *const Trunk) bool {
             return true;
@@ -2956,6 +3008,9 @@ test "drafter_round: blind-zone assist and bridge clamp to narrowVerifyMax while
         }
         pub fn narrowVerifyMax(_: *Trunk) ?usize {
             return State.narrow_cap;
+        }
+        pub fn drafterWindow(_: *const Trunk) usize {
+            return default_drafter_window;
         }
         pub fn widthExact(_: *const Trunk) bool {
             return true;

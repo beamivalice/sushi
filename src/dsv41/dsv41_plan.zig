@@ -21,9 +21,11 @@ const dsv41_kernels = @import("dsv41_kernels.zig");
 const mla = @import("dsv41_mla.zig");
 const store_mod = @import("dsv41_store.zig");
 const dsv41_sched = @import("dsv41_sched.zig");
+const dsv41_serving = @import("dsv41_serving.zig");
 const expert_stream = @import("../expert_stream.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+const sampler_draw = @import("../sampler_draw.zig");
 const exl3 = @import("sushi_exl3");
 const GemmScope = exl3.linear.GemmScope;
 
@@ -53,6 +55,7 @@ pub const Probe = struct {
     lazy_head: bool = false,
     lm_head_nax: bool = false,
     draft_heads: Heads = .conf,
+    draft_sampled: bool = false,
     draft_short: bool = false,
     keep: usize = 0,
     groups: []const u32 = &.{},
@@ -243,6 +246,9 @@ pub fn recordPasses(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usiz
 
 fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
     try ensureSpecFixed(m);
+    if (probe.phase == .draft and probe.draft_sampled and m.onEngine()) {
+        try sampler_draw.settle(m.cfg.vocab, .float32, dsv41_model.stateStream(m));
+    }
     const own = dsv41_model.ownBegin(m);
     defer dsv41_model.ownEnd(m, own);
     const lent = dsv41_model.lendOwn(m);
@@ -298,6 +304,11 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
     defer gpa.free(ids_buf);
     spreadIds(&m.cfg, ids_buf[0..probe.rows], ids_kind, probe.has_img);
 
+    var probe_suppress: ?mlx.mlx_array = null;
+    defer if (probe_suppress) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+
     dsv41_model.resetState(m);
     defer dsv41_model.resetState(m);
 
@@ -315,7 +326,15 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
         // `endNarrow()`, so `PassFixed` copies (~111 `sushi_ops_copy_into` dispatches/forward) are redundant.
 
         switch (probe.phase) {
-            .forward, .wide, .draft => try dryState(m, probe.n, reach),
+            .forward, .wide => try dryState(m, probe.n, reach),
+            .draft => {
+                try dryState(m, probe.n, reach);
+                if (probe.draft_sampled) {
+                    const owned_mask = mlx.engine.widePhase();
+                    defer owned_mask.end();
+                    probe_suppress = (try mlx_pages.ringBuffer(&.{@intCast(m.cfg.vocab)}, .bool_, dsv41_model.stateStream(m))).array;
+                }
+            },
             .finish_verify => {
                 try dryState(m, probe.n, reach);
                 const st = try dsv41_model.ensureState(m);
@@ -387,7 +406,20 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
                 }
             },
             .draft => {
-                var d = try dsv41_forward.draftMeasured(m, ids_buf[0], probe.draft_heads, @intCast(probe.rows), null);
+                var d = if (probe.draft_sampled)
+                    try dsv41_forward.draftMeasuredSampled(m, ids_buf[0], @intCast(probe.rows), .{
+                        .sampling = .{
+                            .temperature = 0.8,
+                            .top_p = 0.95,
+                            .top_k = 40,
+                            .min_p = 0.05,
+                            .suppress_mask = probe_suppress,
+                        },
+                        .draw_root = 1,
+                        .draw_base = 0,
+                    }, null)
+                else
+                    try dsv41_forward.draftMeasured(m, ids_buf[0], probe.draft_heads, @intCast(probe.rows), null);
                 d.deinit();
             },
             .finish_verify => {
@@ -658,6 +690,10 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
                 if (width == block_max) {
                     try measureProbe(m, p, .{ .phase = .draft, .rows = width, .n = n_deep, .draft_heads = .full, .draft_short = n_deep < m.cfg.window });
                     probes += 1;
+                    if (dsv41_serving.stochasticDraftEnabled()) {
+                        try measureProbe(m, p, .{ .phase = .draft, .rows = width, .n = n_deep, .draft_heads = .full, .draft_sampled = true, .draft_short = n_deep < m.cfg.window });
+                        probes += 1;
+                    }
                 }
             }
         }
@@ -2117,6 +2153,7 @@ pub const EnvelopeKeyInput = struct {
     lazy_head: bool = true,
     route_spec: bool = true,
     dspark_block: ?u32 = null,
+    stochastic_draft: bool = false,
     has_vision: bool = false,
     encode: ?VisionEncodeKey = null,
     has_suppress: bool = false,
@@ -2238,6 +2275,7 @@ pub fn envelopeKeyFor(
         .lazy_head = m.lazy_head,
         .route_spec = m.route_spec,
         .dspark_block = if (m.dspark != null) m.cfg.dspark.block else null,
+        .stochastic_draft = m.dspark != null and dsv41_serving.stochasticDraftEnabled(),
         .has_vision = has_vision,
         .encode = if (has_encode) .{
             .quantized = vision_quantized,
@@ -2455,6 +2493,22 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     const k_tol = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expect(!std.mem.eql(u8, &k_base, &k_tol));
     try t.expect(!std.mem.eql(u8, &k_bias, &k_tol));
+
+    // Stochastic draft toggle invalidates the envelope key iff DSpark is loaded.
+    const saved_stoch = dsv41_serving.stochastic_draft_for_test;
+    defer dsv41_serving.stochastic_draft_for_test = saved_stoch;
+    dsv41_serving.stochastic_draft_for_test = true;
+    const k_no_ds_on = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+    dsv41_serving.stochastic_draft_for_test = false;
+    const k_no_ds_off = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+    try t.expectEqualSlices(u8, &k_no_ds_on, &k_no_ds_off);
+
+    m.dspark = @as(dsv41_weights.DsparkW, undefined);
+    dsv41_serving.stochastic_draft_for_test = true;
+    const k_ds_on = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+    dsv41_serving.stochastic_draft_for_test = false;
+    const k_ds_off = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_ds_on, &k_ds_off));
 }
 
 test "dsv41 plan: per-mode fixed_sizes keeps CED-only large fixed asks from triggering moving_ask warnings" {

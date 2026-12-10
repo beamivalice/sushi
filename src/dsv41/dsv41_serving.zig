@@ -1277,9 +1277,14 @@ pub fn dsv41FinishGroupVerify(self: *Trunk, reqs: []const *dsv41_model.Request, 
 }
 
 var stochastic_draft_env: ?bool = null;
+/// Test hook: overrides `stochasticDraftEnabled()` when non-null.
+pub var stochastic_draft_for_test: ?bool = null;
 
 /// True unless `SUSHI_DSV41_STOCHASTIC_DRAFT=0` explicitly disables stochastic DSpark drafting.
 pub fn stochasticDraftEnabled() bool {
+    if (comptime @import("builtin").is_test) {
+        if (stochastic_draft_for_test) |v| return v;
+    }
     if (stochastic_draft_env) |v| return v;
     const v = if (std.c.getenv("SUSHI_DSV41_STOCHASTIC_DRAFT")) |raw| blk: {
         const s = std.mem.span(raw);
